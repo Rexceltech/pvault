@@ -1215,6 +1215,32 @@ fn score_dms_vep_indel_mode_preflight_invariants() {
         pre_v5_hdr_pure.vep_indel_mode,
         VepIndelScoringMode::PurePotts
     );
+
+    let v5_umdi_hdr_path = f.tmp.path().join("synthetic_indel_mode_v5_umdi_hdr.pvvep");
+    write_synthetic_v5_model(
+        &v5_umdi_hdr_path,
+        1,
+        1,
+        0xC0DE_5003,
+        pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::UnifiedMdi,
+    );
+    legacy.vep_indel_mode = None;
+    let pre_v5_hdr_umdi =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_umdi_hdr_path), None)
+            .expect("PVVEP05 UnifiedMdi header default succeeds");
+    assert_eq!(
+        pre_v5_hdr_umdi.vep_indel_mode,
+        VepIndelScoringMode::UnifiedMdi
+    );
+
+    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::UnifiedMdi);
+    let pre_v5_override_umdi =
+        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
+            .expect("explicit unified-mdi override on HybridS2 PVVEP05 succeeds");
+    assert_eq!(
+        pre_v5_override_umdi.vep_indel_mode,
+        VepIndelScoringMode::UnifiedMdi
+    );
 }
 
 #[test]

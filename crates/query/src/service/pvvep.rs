@@ -360,6 +360,7 @@ impl MappedPvvepModel {
                 let indel_str = match cfg.fusion.default_indel_mode {
                     Pvvep05DefaultIndelMode::HybridS2 => "hybrid_s2",
                     Pvvep05DefaultIndelMode::PurePotts => "pure_potts",
+                    Pvvep05DefaultIndelMode::UnifiedMdi => "unified_mdi",
                 };
                 VepModelDescriptor {
                     filename: self.filename.clone(),
@@ -379,7 +380,7 @@ impl MappedPvvepModel {
 
     /// Returns the model's wire-configured default indel scoring mode:
     /// - `PVVEP01` defaults to [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
-    /// - `PVVEP05` maps its validated header `default_indel_mode` field (`PurePotts` vs `HybridS2`).
+    /// - `PVVEP05` maps its validated header `default_indel_mode` field (`PurePotts`, `HybridS2`, or `UnifiedMdi`).
     #[inline]
     #[must_use]
     pub const fn default_indel_mode(&self) -> VepIndelScoringMode {
@@ -388,6 +389,7 @@ impl MappedPvvepModel {
             PvvepAnyWeightsProof::V5(p) => match p.config().fusion.default_indel_mode {
                 Pvvep05DefaultIndelMode::PurePotts => VepIndelScoringMode::PurePotts,
                 Pvvep05DefaultIndelMode::HybridS2 => VepIndelScoringMode::Hybrid,
+                Pvvep05DefaultIndelMode::UnifiedMdi => VepIndelScoringMode::UnifiedMdi,
             },
         }
     }

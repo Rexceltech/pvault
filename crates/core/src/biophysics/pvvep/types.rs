@@ -154,8 +154,10 @@ pub const PVVEP05_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
 pub const PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS: u32 = 0;
 /// Wire tag for `default_indel_mode` (`[356..360)`): `HybridS2` (`S2` + analytical Durbin/3D bits).
 pub const PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2: u32 = 1;
+/// Wire tag for `default_indel_mode` (`[356..360)`): `UnifiedMdi` (unified M/D/I + Potts log-odds, zero bolt-on analytical bits).
+pub const PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI: u32 = 2;
 
-/// Closed 2-variant default indel scoring mode encoded in `PVVEP05` header `[356..360)` (`INV-V50-FORMAT-1`).
+/// Closed 3-variant default indel scoring mode encoded in `PVVEP05` header `[356..360)` (`INV-V50-FORMAT-1`, `INV-V60-UNIFIED-SCALE-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +167,9 @@ pub enum Pvvep05DefaultIndelMode {
     /// `HybridS2` (`S2` thermodynamic indels + full analytical Durbin/3D indel physics bits).
     #[default]
     HybridS2 = 1,
+    /// Unified `M/D/I` + Potts generative log-odds in `nats` (`0` bolt-on analytical bits).
+    #[serde(rename = "unified_mdi")]
+    UnifiedMdi = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Pvvep05DefaultIndelMode>() == 1);
@@ -177,6 +182,7 @@ impl Pvvep05DefaultIndelMode {
         match raw {
             PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS => Some(Self::PurePotts),
             PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2 => Some(Self::HybridS2),
+            PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI => Some(Self::UnifiedMdi),
             _ => None,
         }
     }
@@ -187,6 +193,7 @@ impl Pvvep05DefaultIndelMode {
         match self {
             Self::PurePotts => PVVEP05_DEFAULT_INDEL_MODE_PURE_POTTS,
             Self::HybridS2 => PVVEP05_DEFAULT_INDEL_MODE_HYBRID_S2,
+            Self::UnifiedMdi => PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI,
         }
     }
 }

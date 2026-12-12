@@ -579,7 +579,7 @@ fn pvvep05_header_and_payload_validation_fail_closed() {
         Err(PvvepError::NonZeroReservedBytes)
     ));
     assert!(matches!(
-        validate_pvvep05_bytes(patch_v5_header_u32(&base, 356, 2).as_bytes()),
+        validate_pvvep05_bytes(patch_v5_header_u32(&base, 356, 3).as_bytes()),
         Err(PvvepError::InvalidDimensions(_))
     ));
     for (off, val) in [
@@ -1590,4 +1590,358 @@ fn pvvep05_r1_parity_nan_rms_and_none_modality_c3d() {
         c3d_none.iter().all(|&v| v == 0.0_f32),
         "PvvepStructureModality::None must yield c_3d==0: {c3d_none:?}"
     );
+}
+
+#[test]
+fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
+    use super::format_v2::{
+        RawPvvep05Header, compute_pvvep05_header_crc32c, validate_pvvep05_bytes,
+    };
+    use super::kernel_v2::{
+        score_pvvep05_indel_edit, score_pvvep05_indel_edit_span,
+        score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_indel_edit_with_mode,
+        score_pvvep05_multi_mutant,
+    };
+    use super::types::{
+        PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI, PVVEP05_HEADER_BYTES, Pvvep05DefaultIndelMode,
+    };
+
+    assert_eq!(core::mem::size_of::<Pvvep05DefaultIndelMode>(), 1);
+    assert_eq!(core::mem::size_of::<Option<Pvvep05DefaultIndelMode>>(), 1);
+    assert_eq!(
+        Pvvep05DefaultIndelMode::from_u32(PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI),
+        Some(Pvvep05DefaultIndelMode::UnifiedMdi)
+    );
+    assert_eq!(Pvvep05DefaultIndelMode::from_u32(3), None);
+    let ser = serde_json::to_string(&Pvvep05DefaultIndelMode::UnifiedMdi).expect("serde ser");
+    assert_eq!(ser, "\"unified_mdi\"");
+    let de: Pvvep05DefaultIndelMode = serde_json::from_str(&ser).expect("serde de");
+    assert_eq!(de, Pvvep05DefaultIndelMode::UnifiedMdi);
+
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
+        seed: 6006,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid UnifiedMdi v5 buf");
+    assert_eq!(
+        view.config().fusion.default_indel_mode,
+        Pvvep05DefaultIndelMode::UnifiedMdi
+    );
+
+    let mut bad_raw = buf.as_bytes().to_vec();
+    let mut hdr: RawPvvep05Header = bytemuck::pod_read_unaligned(&bad_raw[..PVVEP05_HEADER_BYTES]);
+    hdr.default_indel_mode = 3;
+    bad_raw[..PVVEP05_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+    hdr.header_crc32c = compute_pvvep05_header_crc32c(&bad_raw[..PVVEP05_HEADER_BYTES]);
+    bad_raw[..PVVEP05_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+    let bad_buf = AlignedPvvepBuf::from_slice(&bad_raw);
+    assert!(matches!(
+        validate_pvvep05_bytes(bad_buf.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
+    ));
+
+    let fix = SyntheticV5Fixture::new(28, 4);
+    let mut scratch = Pvvep05Scratch::new();
+    let in_dual = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let fused_dual = infer_pvvep05(&view, &in_dual, &fix.wt_aa, &mut scratch).expect("dual");
+    assert_eq!(
+        fused_dual.default_indel_mode,
+        Pvvep05DefaultIndelMode::UnifiedMdi
+    );
+
+    assert_eq!(
+        score_pvvep05_indel_edit(&fused_dual, &fix.wt_aa, &fix.wt_ascii, &fix.wt_ascii).to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (10, 10), b"").to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (12, 8), b"").to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    let alt_a = (usize::from(fix.wt_aa[5]) + 3) % 20;
+    let alt_b = (usize::from(fix.wt_aa[7]) + 6) % 20;
+    let ins_eq = [AA_BYTES[alt_a], fix.wt_ascii[6], AA_BYTES[alt_b]];
+    let s_eq = score_pvvep05_indel_edit_span(&fused_dual, &fix.wt_aa, (5, 8), &ins_eq);
+    let s_mm = score_pvvep05_multi_mutant(
+        &fused_dual,
+        &fix.wt_aa,
+        &[
+            (5, u8::try_from(alt_a).unwrap_or(0)),
+            (7, u8::try_from(alt_b).unwrap_or(0)),
+        ],
+    );
+    assert_eq!(s_eq.to_bits(), s_mm.to_bits());
+
+    let s_del = score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 9), b"");
+    let s_ins = score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 6), b"GK");
+    let s_delins =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 9), b"GK");
+    assert!(
+        (s_delins - (s_del + s_ins)).abs() < 1e-12,
+        "delins={s_delins} != del({s_del}) + ins({s_ins})"
+    );
+
+    let mut del_seq = Vec::new();
+    del_seq.extend_from_slice(&fix.wt_ascii[..6]);
+    del_seq.extend_from_slice(&fix.wt_ascii[9..]);
+    let s_dispatch = score_pvvep05_indel_edit(&fused_dual, &fix.wt_aa, &fix.wt_ascii, &del_seq);
+    assert_eq!(s_dispatch.to_bits(), s_del.to_bits());
+    let s_s2 = score_pvvep05_indel_edit_with_mode(
+        &fused_dual,
+        &fix.wt_aa,
+        &fix.wt_ascii,
+        &del_seq,
+        Pvvep05DefaultIndelMode::PurePotts,
+    );
+    assert_ne!(s_dispatch.to_bits(), s_s2.to_bits());
+}
+
+fn ref_unified_mdi_tower_del(
+    tower: &super::kernel_v2::Pvvep05TowerOutput,
+    sigma: f32,
+    rms_min: f32,
+    weights: &[f32],
+    wt: &[u8],
+    s: usize,
+    e: usize,
+) -> f64 {
+    use super::kernel_v2::compute_pvvep05_tower_cond_logits;
+
+    let sig = f64::from(sigma.max(rms_min));
+    let clamp_sig = |x: f32| (1.0_f64 / (1.0_f64 + (-f64::from(x)).exp())).clamp(1e-6, 1.0 - 1e-6);
+    let cond = compute_pvvep05_tower_cond_logits(tower, wt);
+    let lse_at = |row: &[f32; 20], aa: usize| -> f64 {
+        let scaled: Vec<f64> = row.iter().map(|&v| f64::from(v) / sig).collect();
+        let mx = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lse = mx + scaled.iter().map(|&v| (v - mx).exp()).sum::<f64>().ln();
+        scaled[aa] - lse
+    };
+    let mut trans = 0.0_f64;
+    for i in s..e {
+        let wi = f64::from(weights[i]);
+        if wi == 0.0 {
+            continue;
+        }
+        let p_md = clamp_sig(tower.indel_hmm_logits[i][0]);
+        let p_mm = 1.0 - p_md;
+        if i == s {
+            trans += wi * (p_md.ln() - p_mm.ln());
+        } else {
+            let p_dd = clamp_sig(tower.indel_hmm_logits[i][1]);
+            trans += wi * (p_dd.ln() - p_mm.ln());
+        }
+    }
+    if e < tower.seq_len {
+        let we = f64::from(weights[e]);
+        if we != 0.0 {
+            let p_dm = 1.0 - clamp_sig(tower.indel_hmm_logits[e][1]);
+            let p_mm = 1.0 - clamp_sig(tower.indel_hmm_logits[e][0]);
+            trans += we * (p_dm.ln() - p_mm.ln());
+        }
+    }
+    let log_unif = (1.0_f64 / 20.0_f64).ln();
+    let mut emit = 0.0_f64;
+    let mut int_j = 0.0_f64;
+    for i in s..e {
+        let wti = usize::from(wt[i]);
+        if wti >= 20 {
+            continue;
+        }
+        let wi = f64::from(weights[i]);
+        if wi != 0.0 {
+            emit -= wi * (lse_at(&cond[i], wti) - log_unif);
+        }
+        for slot in 0..tower.k_neighbors {
+            let ge = i * tower.k_neighbors + slot;
+            if !tower.graph.edge_mask[ge] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[ge] as usize;
+            if j >= s && j < e {
+                let wtj = usize::from(wt[j]);
+                if wtj < 20 {
+                    let wij = f64::midpoint(wi, f64::from(weights[j]));
+                    int_j += wij * f64::from(tower.j_ij[ge * 400 + wti * 20 + wtj]);
+                }
+            }
+        }
+    }
+    let mut hop_corr = 0.0_f64;
+    if let Some(hop) = &tower.hopfield {
+        for i in s..e {
+            let wti = usize::from(wt[i]);
+            if wti >= 20 {
+                continue;
+            }
+            for j in s..e {
+                if j == i {
+                    continue;
+                }
+                let wtj = usize::from(wt[j]);
+                if wtj >= 20 {
+                    continue;
+                }
+                let wij = f64::midpoint(f64::from(weights[i]), f64::from(weights[j]));
+                let mut dot = 0.0_f64;
+                for m in 0..hop.rank {
+                    dot += f64::from(hop.gamma_eff[m])
+                        * f64::from(hop.w[(i * 20 + wti) * hop.rank + m])
+                        * f64::from(hop.w[(j * 20 + wtj) * hop.rank + m]);
+                }
+                hop_corr += 0.5 * wij * dot;
+            }
+        }
+    }
+    trans + emit + (0.5 * int_j + hop_corr) / sig
+}
+
+#[test]
+fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
+    use super::kernel_v2::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::types::Pvvep05DefaultIndelMode;
+
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
+        seed: 6007,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid UnifiedMdi v5 buf");
+    let fix = SyntheticV5Fixture::new(28, 4);
+    let mut scratch = Pvvep05Scratch::new();
+
+    let regimes = [
+        (
+            "3D+MSA",
+            fix.as_input(PvvepStructureModality::Experimental, true, true, true),
+        ),
+        ("3D-only", {
+            let mut inp = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+            inp.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+            inp
+        }),
+        ("MSA-only", {
+            let mut inp = fix.as_input(PvvepStructureModality::None, false, true, true);
+            inp.regime_override = Some(PvvepModalityRegime::MsaOnly);
+            inp
+        }),
+    ];
+    for (label, inp) in regimes {
+        let fused = infer_pvvep05(&view, &inp, &fix.wt_aa, &mut scratch).expect(label);
+        for &(ds, de) in &[(0, 1), (7, 8), (5, 11), (fix.seq_len - 3, fix.seq_len)] {
+            let got = score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (ds, de), b"");
+            let mut expected = 0.0_f64;
+            if let (Some(t), Some(s)) = (&fused.struct3d, fused.sigma_3d) {
+                expected += ref_unified_mdi_tower_del(
+                    t,
+                    s,
+                    fused.rms_min_scale,
+                    &fused.alpha_3d,
+                    &fix.wt_aa,
+                    ds,
+                    de,
+                );
+            }
+            if let (Some(t), Some(s)) = (&fused.evo, fused.sigma_evo) {
+                expected += ref_unified_mdi_tower_del(
+                    t,
+                    s,
+                    fused.rms_min_scale,
+                    &fused.beta_evo,
+                    &fix.wt_aa,
+                    ds,
+                    de,
+                );
+            }
+            assert!(
+                (got - expected).abs() < 1e-11,
+                "{label} del[{ds}..{de}): got={got} expected={expected}"
+            );
+        }
+        let s_ins_n = score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (0, 0), b"A");
+        let s_ins_mid =
+            score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (10, 10), b"GW");
+        let s_ins_c = score_pvvep05_indel_edit_span_unified_mdi(
+            &fused,
+            &fix.wt_aa,
+            (fix.seq_len, fix.seq_len),
+            b"K",
+        );
+        assert!(s_ins_n.is_finite() && s_ins_mid.is_finite() && s_ins_c.is_finite());
+        let _ = label;
+    }
+}
+
+#[test]
+fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
+    use super::kernel_v2::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::types::Pvvep05DefaultIndelMode;
+
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
+        seed: 6008,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid UnifiedMdi v5 buf");
+    let fix = SyntheticV5Fixture::new(28, 4);
+    let mut scratch = Pvvep05Scratch::new();
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let fused_dual = infer_pvvep05(&view, &inp, &fix.wt_aa, &mut scratch).expect("dual");
+    assert!(fused_dual.struct3d_cond_logits.is_some() && fused_dual.evo_cond_logits.is_some());
+    let mut uncached = fused_dual.clone();
+    uncached.struct3d_cond_logits = None;
+    uncached.evo_cond_logits = None;
+    assert_eq!(
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 9), b"GK").to_bits(),
+        score_pvvep05_indel_edit_span_unified_mdi(&uncached, &fix.wt_aa, (6, 9), b"GK").to_bits(),
+        "cached cond_logits must be bit-identical to freshly recomputed cond_logits"
+    );
+
+    let mut extreme = fused_dual.clone();
+    if let Some(t) = extreme.struct3d.as_mut() {
+        for row in &mut t.indel_hmm_logits {
+            *row = [50.0, -50.0, -50.0, 50.0];
+        }
+    }
+    if let Some(t) = extreme.evo.as_mut() {
+        for row in &mut t.indel_hmm_logits {
+            *row = [-50.0, 50.0, 50.0, -50.0];
+        }
+    }
+    let s_ext_del = score_pvvep05_indel_edit_span_unified_mdi(&extreme, &fix.wt_aa, (3, 7), b"");
+    let s_ext_ins = score_pvvep05_indel_edit_span_unified_mdi(&extreme, &fix.wt_aa, (3, 3), b"AA");
+    assert!(s_ext_del.is_finite() && s_ext_ins.is_finite());
+
+    let mut zero_w = fused_dual.clone();
+    zero_w.alpha_3d.fill(0.0);
+    zero_w.beta_evo.fill(0.0);
+    assert_eq!(
+        score_pvvep05_indel_edit_span_unified_mdi(&zero_w, &fix.wt_aa, (4, 8), b"").to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        score_pvvep05_indel_edit_span_unified_mdi(&zero_w, &fix.wt_aa, (4, 4), b"AA").to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    let mut noncanon_wt = fix.wt_aa.clone();
+    noncanon_wt[4] = 20;
+    let s_nc_del =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &noncanon_wt, (4, 5), b"");
+    let s_nc_ins =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_dual, &noncanon_wt, (5, 5), b"A");
+    assert!(s_nc_del.is_finite() && s_nc_ins.is_finite());
 }

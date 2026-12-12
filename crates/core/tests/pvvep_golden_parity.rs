@@ -944,7 +944,7 @@ fn pvvep05_real_model_golden_parity_and_l256_bench() {
             0.0_f32
         };
 
-        // 4. S2 Thermodynamic Indels parity across all edit classes
+        // 4. S2 / UnifiedMdi Thermodynamic Indels parity across all edit classes
         let mut max_indel_err = 0.0_f64;
         for ic in case["indel_cases"].as_array().expect("indel_cases") {
             let iname = ic["name"].as_str().expect("iname");
@@ -956,8 +956,30 @@ fn pvvep05_real_model_golden_parity_and_l256_bench() {
             max_indel_err = max_indel_err.max(err);
             assert!(
                 err < f64::from(tol),
-                "{case_name} S2 indel '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
+                "{case_name} indel '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
             );
+        }
+        if let Some(umdi_cases) = case
+            .get("unified_mdi_indel_cases")
+            .and_then(|v| v.as_array())
+        {
+            for ic in umdi_cases {
+                let iname = ic["name"].as_str().expect("iname");
+                let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
+                let ref_score = ic["score"].as_f64().expect("unified_mdi score");
+                let rust_score = pvault_core::biophysics::pvvep::score_pvvep05_indel_edit_with_mode(
+                    &fused,
+                    &aa_u8,
+                    &wt_ascii,
+                    mut_seq.as_bytes(),
+                    pvault_core::biophysics::pvvep::Pvvep05DefaultIndelMode::UnifiedMdi,
+                );
+                let err = (rust_score - ref_score).abs();
+                assert!(
+                    err < f64::from(tol),
+                    "{case_name} UnifiedMdi indel '{iname}': rust={rust_score:.6} ref={ref_score:.6} |Δ|={err:.3e} >= {tol}"
+                );
+            }
         }
 
         println!(

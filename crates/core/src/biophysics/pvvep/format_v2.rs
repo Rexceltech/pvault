@@ -1270,7 +1270,9 @@ fn validate_v5_header_meta(
         ));
     }
     let default_indel_mode = Pvvep05DefaultIndelMode::from_u32(hdr.default_indel_mode).ok_or(
-        PvvepError::InvalidDimensions("default_indel_mode must be 0 (PurePotts) or 1 (HybridS2)"),
+        PvvepError::InvalidDimensions(
+            "default_indel_mode must be 0 (PurePotts), 1 (HybridS2), or 2 (UnifiedMdi)",
+        ),
     )?;
     if hdr.payload_offset != PVVEP05_HEADER_BYTES as u64 {
         return Err(PvvepError::InvalidDimensions("payload_offset != 512"));

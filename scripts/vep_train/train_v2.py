@@ -68,6 +68,8 @@ from .constants import (
     PVVEP02_DEFAULT_GEMME_SKIP_MAX_SCALE,
     PVVEP02_DEFAULT_JS_SHRINK_K,
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
+    PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    PVVEP05_UNIFIED_MDI_PROB_EPS,
     PVVSHD_V2_VERSION,
     PVVSHD_V3_VERSION,
     PVVSHD_V4_VERSION,
@@ -117,6 +119,7 @@ from .model_v2 import (
     V2_SELECT_METRIC_CHOICES,
     V2LossWeights,
     V2SelectMetric,
+    _compute_same_protein_right_idx_padded,
     build_evo_v2_sample_numpy,
     build_evo_v4_sample_numpy,
     build_struct3d_v2_sample_numpy,
@@ -158,8 +161,30 @@ from .train import (
 )
 
 _KL_EPS: float = 1.0e-7
+_LOG_UNIF_20_F32: float = -math.log(float(NUM_AA_CHANNELS))
+_BACKBONE_MODULE_PREFIXES: tuple[str, ...] = (
+    "node_proj",
+    "node_ln",
+    "edge_proj",
+    "edge_ln",
+    "layers",
+    "out_node_ln",
+    "out_edge_ln",
+)
+_WARM_START_BACKBONE_LR_SCALE: float = 0.1
 DEFAULT_DEV_EVAL_EPOCHS: tuple[int, ...] = (10, 25, 50, 100)
 DEFAULT_MAX_SMOKE_VRAM_GIB: float = 34.0
+
+
+def is_v2_backbone_param_name(name: str) -> bool:
+    """Returns True iff parameter `name` belongs to the GNN backbone (projections/layers/norms), False for heads/skips/aux."""
+    clean = name[len("_orig_mod."):] if name.startswith("_orig_mod.") else name
+    return clean.split(".", 1)[0] in _BACKBONE_MODULE_PREFIXES
+
+
+def _is_v2_aux_state_key(key: str) -> bool:
+    clean = key[len("_orig_mod."):] if key.startswith("_orig_mod.") else key
+    return clean.startswith("aux_") or clean.startswith("head_aux_")
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +896,7 @@ def evaluate_v2_tower_validation(
             "val_deep_msa_kl": None,
             "val_indel_hmm_bce": None,
             "val_ins_aa_kl": None,
+            "val_unified_indel_loss": None,
             "val_logit_rms": None,
             "val_masked_msa_probe_kl": None,
         }
@@ -924,6 +950,10 @@ def evaluate_v2_tower_validation(
     hmm_cnt = 0.0
     ins_kl_sum = 0.0
     ins_cnt = 0.0
+    uni_del_sum = 0.0
+    uni_del_cnt = 0.0
+    uni_ins_sum = 0.0
+    uni_ins_cnt = 0.0
     rms_sum = 0.0
     rms_cnt = 0
 
@@ -1030,6 +1060,74 @@ def evaluate_v2_tower_validation(
             ik = torch.where(q_ins > 0.0, q_ins * (torch.log(q_ic) - ins_lp), torch.zeros_like(ins_lp)).sum(dim=-1)
             ivf = ins_v.to(torch.float32)
 
+            # 6. UnifiedMdi 1-site deletion + insertion log-odds consistency loss (validation telemetry)
+            indel_base_v = res_mask & has_msa.unsqueeze(1) & has_col
+            right_v = _compute_same_protein_right_idx_padded(res_mask)
+            bit_md_v = (hmm_u8 & 1) != 0
+            bit_mi_v = (hmm_u8 & 4) != 0
+            bit_ii_v = (hmm_u8 & 8) != 0
+            fin_md_v = torch.isfinite(hmm_raw[..., 0])
+            fin_mi_v = torch.isfinite(hmm_raw[..., 2])
+            fin_ii_v = torch.isfinite(hmm_raw[..., 3])
+            uni_del_v = indel_base_v & bit_md_v & deep_v & wt_valid & fin_md_v
+            uni_ins_v = (
+                uni_del_v
+                & bit_mi_v
+                & bit_ii_v
+                & torch.gather(deep_v, dim=-1, index=right_v)
+                & torch.gather(wt_valid, dim=-1, index=right_v)
+                & fin_mi_v
+                & fin_ii_v
+            )
+            inv_sig_v = (1.0 / sigmas.clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE))[:, None, None]
+            ell_norm_v = F.log_softmax(wt_cond * inv_sig_v, dim=-1)
+            ell_wt_v = torch.gather(ell_norm_v, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+            c_site_pred_v = ell_wt_v - _LOG_UNIF_20_F32
+            p_deep_wt_v = torch.where(
+                wt_valid & deep_v,
+                torch.gather(deep_aa, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1),
+                torch.full_like(ell_wt_v, 1.0 / float(NUM_AA_CHANNELS)),
+            ).clamp(PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0)
+            c_site_tgt_v = torch.log(p_deep_wt_v) - _LOG_UNIF_20_F32
+
+            p_md_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 0]).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            half_v = torch.full_like(p_md_pred_v, 0.5)
+            pred_del_lo_v = (torch.log(p_md_pred_v) - torch.log(1.0 - p_md_pred_v)) - c_site_pred_v
+            p_md_tgt_v = torch.where(uni_del_v, hmm_raw[..., 0], half_v).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            tgt_del_lo_v = (torch.log(p_md_tgt_v) - torch.log(1.0 - p_md_tgt_v)) - c_site_tgt_v
+            u_del_lmap_v = F.smooth_l1_loss(pred_del_lo_v, tgt_del_lo_v, beta=1.0, reduction="none")
+            udvf = uni_del_v.to(torch.float32)
+
+            c_junc_pred_v = 0.5 * (c_site_pred_v + torch.gather(c_site_pred_v, dim=-1, index=right_v))
+            c_junc_tgt_v = 0.5 * (c_site_tgt_v + torch.gather(c_site_tgt_v, dim=-1, index=right_v))
+            p_mi_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 2]).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            p_ii_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 3]).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            pred_ins_lo_v = (
+                torch.log(p_mi_pred_v) + torch.log(1.0 - p_ii_pred_v) - torch.log(1.0 - p_md_pred_v) - c_junc_pred_v
+            )
+            p_md_ins_t = torch.where(uni_ins_v, hmm_raw[..., 0], half_v).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            p_mi_ins_t = torch.where(uni_ins_v, hmm_raw[..., 2], half_v).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            p_ii_ins_t = torch.where(uni_ins_v, hmm_raw[..., 3], half_v).clamp(
+                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
+            )
+            tgt_ins_lo_v = (
+                torch.log(p_mi_ins_t) + torch.log(1.0 - p_ii_ins_t) - torch.log(1.0 - p_md_ins_t) - c_junc_tgt_v
+            )
+            u_ins_lmap_v = F.smooth_l1_loss(pred_ins_lo_v, tgt_ins_lo_v, beta=1.0, reduction="none")
+            uivf = uni_ins_v.to(torch.float32)
+
             vals = torch.stack(
                 [
                     (wt_nll * wt_vf).sum(),
@@ -1043,6 +1141,10 @@ def evaluate_v2_tower_validation(
                     hf4.sum(),
                     (ik * ivf).sum(),
                     ivf.sum(),
+                    (u_del_lmap_v * udvf).sum(),
+                    udvf.sum(),
+                    (u_ins_lmap_v * uivf).sum(),
+                    uivf.sum(),
                     sigmas.sum(),
                 ]
             ).cpu().tolist()
@@ -1058,7 +1160,11 @@ def evaluate_v2_tower_validation(
             hmm_cnt += vals[8]
             ins_kl_sum += vals[9]
             ins_cnt += vals[10]
-            rms_sum += vals[11]
+            uni_del_sum += vals[11]
+            uni_del_cnt += vals[12]
+            uni_ins_sum += vals[13]
+            uni_ins_cnt += vals[14]
+            rms_sum += vals[15]
             rms_cnt += int(sigmas.numel())
     finally:
         shutdown_dataloader_workers(loader)
@@ -1073,6 +1179,14 @@ def evaluate_v2_tower_validation(
     val_deep_kl = (deep_kl_sum / deep_cnt) if deep_cnt > 0.0 else None
     val_hmm_bce = (hmm_bce_sum / hmm_cnt) if hmm_cnt > 0.0 else None
     val_ins_kl = (ins_kl_sum / ins_cnt) if ins_cnt > 0.0 else None
+    val_uni_del = (uni_del_sum / uni_del_cnt) if uni_del_cnt > 0.0 else None
+    val_uni_ins = (uni_ins_sum / uni_ins_cnt) if uni_ins_cnt > 0.0 else None
+    if val_uni_del is not None and val_uni_ins is not None:
+        val_uni_indel: float | None = 0.5 * (val_uni_del + val_uni_ins)
+    elif val_uni_del is not None:
+        val_uni_indel = val_uni_del
+    else:
+        val_uni_indel = val_uni_ins
     val_logit_rms = (rms_sum / float(rms_cnt)) if rms_cnt > 0 else None
 
     masked_probe: dict[str, Any] | None = None
@@ -1103,6 +1217,7 @@ def evaluate_v2_tower_validation(
         "val_deep_msa_kl": val_deep_kl,
         "val_indel_hmm_bce": val_hmm_bce,
         "val_ins_aa_kl": val_ins_kl,
+        "val_unified_indel_loss": val_uni_indel,
         "val_logit_rms": val_logit_rms,
         "val_masked_msa_probe_kl": val_masked_probe_kl,
         "masked_msa_probe": masked_probe,
@@ -1205,43 +1320,93 @@ class MuonWithAdamW(torch.optim.Optimizer):
         adamw_betas: tuple[float, float] = (0.9, 0.999),
         adamw_eps: float = 1.0e-8,
         adamw_weight_decay: float = 0.01,
+        split_head_backbone: bool = False,
     ) -> None:
-        muon_p, adamw_dec, adamw_nodec = partition_params_for_muon(model)
         groups: list[dict[str, Any]] = []
-        if muon_p:
-            groups.append(
-                {
-                    "params": muon_p,
-                    "use_muon": True,
-                    "lr": float(muon_lr),
-                    "momentum": float(muon_momentum),
-                    "nesterov": bool(muon_nesterov),
-                    "ns_steps": int(muon_ns_steps),
-                    "weight_decay": float(muon_weight_decay),
-                }
-            )
-        if adamw_dec:
-            groups.append(
-                {
-                    "params": adamw_dec,
-                    "use_muon": False,
-                    "lr": float(adamw_lr),
-                    "betas": tuple(float(x) for x in adamw_betas),
-                    "eps": float(adamw_eps),
-                    "weight_decay": float(adamw_weight_decay),
-                }
-            )
-        if adamw_nodec:
-            groups.append(
-                {
-                    "params": adamw_nodec,
-                    "use_muon": False,
-                    "lr": float(adamw_lr),
-                    "betas": tuple(float(x) for x in adamw_betas),
-                    "eps": float(adamw_eps),
-                    "weight_decay": 0.0,
-                }
-            )
+        if split_head_backbone:
+            unwrapped = unwrap_model(model)
+            head_dec: list[nn.Parameter] = []
+            head_nodec: list[nn.Parameter] = []
+            bb_muon: list[nn.Parameter] = []
+            bb_dec: list[nn.Parameter] = []
+            bb_nodec: list[nn.Parameter] = []
+            for name, p in unwrapped.named_parameters():
+                if not p.requires_grad:
+                    continue
+                is_bb = is_v2_backbone_param_name(name)
+                if name.startswith("layers.") and p.ndim == 2 and min(p.shape[0], p.shape[1]) >= 16:
+                    bb_muon.append(p)
+                elif p.ndim >= 2 and ("ln" not in name) and ("norm" not in name) and ("ctmc" not in name):
+                    (bb_dec if is_bb else head_dec).append(p)
+                else:
+                    (bb_nodec if is_bb else head_nodec).append(p)
+            for params_g, wd_g, role_g in (
+                (head_dec, float(adamw_weight_decay), "head"),
+                (head_nodec, 0.0, "head"),
+                (bb_dec, float(adamw_weight_decay), "backbone"),
+                (bb_nodec, 0.0, "backbone"),
+            ):
+                if params_g:
+                    groups.append(
+                        {
+                            "params": params_g,
+                            "use_muon": False,
+                            "param_role": role_g,
+                            "lr": float(adamw_lr),
+                            "betas": tuple(float(x) for x in adamw_betas),
+                            "eps": float(adamw_eps),
+                            "weight_decay": wd_g,
+                        }
+                    )
+            if bb_muon:
+                groups.append(
+                    {
+                        "params": bb_muon,
+                        "use_muon": True,
+                        "param_role": "backbone",
+                        "lr": float(muon_lr),
+                        "momentum": float(muon_momentum),
+                        "nesterov": bool(muon_nesterov),
+                        "ns_steps": int(muon_ns_steps),
+                        "weight_decay": float(muon_weight_decay),
+                    }
+                )
+        else:
+            muon_p, adamw_dec, adamw_nodec = partition_params_for_muon(model)
+            if muon_p:
+                groups.append(
+                    {
+                        "params": muon_p,
+                        "use_muon": True,
+                        "lr": float(muon_lr),
+                        "momentum": float(muon_momentum),
+                        "nesterov": bool(muon_nesterov),
+                        "ns_steps": int(muon_ns_steps),
+                        "weight_decay": float(muon_weight_decay),
+                    }
+                )
+            if adamw_dec:
+                groups.append(
+                    {
+                        "params": adamw_dec,
+                        "use_muon": False,
+                        "lr": float(adamw_lr),
+                        "betas": tuple(float(x) for x in adamw_betas),
+                        "eps": float(adamw_eps),
+                        "weight_decay": float(adamw_weight_decay),
+                    }
+                )
+            if adamw_nodec:
+                groups.append(
+                    {
+                        "params": adamw_nodec,
+                        "use_muon": False,
+                        "lr": float(adamw_lr),
+                        "betas": tuple(float(x) for x in adamw_betas),
+                        "eps": float(adamw_eps),
+                        "weight_decay": 0.0,
+                    }
+                )
         super().__init__(groups, defaults={})
 
     @torch.no_grad()
@@ -1396,6 +1561,8 @@ class V2TrainConfig:
     homolog_k_sub: int = 8
     progressive_crop_len: int | None = None
     progressive_crop_until_epoch: int = 0
+    warm_start_ckpt: str | None = None
+    head_warmup_epochs: int = 2
 
     def __post_init__(self) -> None:
         if not isinstance(self.tower_kind, IndependentTowerKind):
@@ -1426,6 +1593,8 @@ class V2TrainConfig:
             raise ValueError(f"scheduler_kind must be 'cosine' or 'wsd', got {self.scheduler_kind!r}")
         if self.homolog_k_sub < 1:
             raise ValueError(f"homolog_k_sub must be >= 1, got {self.homolog_k_sub}")
+        if self.head_warmup_epochs < 0:
+            raise ValueError(f"head_warmup_epochs must be >= 0, got {self.head_warmup_epochs}")
 
         metric = (
             default_select_metric_for_tower(self.tower_kind)
@@ -1505,6 +1674,8 @@ class V2TrainConfig:
             "homolog_k_sub": self.homolog_k_sub,
             "progressive_crop_len": self.progressive_crop_len,
             "progressive_crop_until_epoch": self.progressive_crop_until_epoch,
+            "warm_start_ckpt": self.warm_start_ckpt,
+            "head_warmup_epochs": self.head_warmup_epochs,
         }
 
 
@@ -1549,7 +1720,73 @@ def _build_v2_model(
     return EvoTowerV2(model_cfg)
 
 
-def _build_v2_optimizer(model: nn.Module, train_cfg: V2TrainConfig) -> torch.optim.Optimizer:
+def _build_adamw_split_head_backbone(
+    model: nn.Module,
+    *,
+    lr: float,
+    weight_decay: float,
+) -> torch.optim.AdamW:
+    """AdamW optimizer partitioned into explicit `(head, backbone)` param groups for warm-start head warmup."""
+    head_dec: list[nn.Parameter] = []
+    head_nodec: list[nn.Parameter] = []
+    bb_dec: list[nn.Parameter] = []
+    bb_nodec: list[nn.Parameter] = []
+    for name, param in unwrap_model(model).named_parameters():
+        if not param.requires_grad:
+            continue
+        no_decay = (
+            param.ndim < 2
+            or name.endswith(".bias")
+            or name.endswith("pssm_blosum_logits")
+            or name.endswith("ctmc_pi_logits")
+            or name.endswith("ctmc_s_raw_sym")
+            or "ln" in name
+            or "norm" in name
+            or "emb" in name
+        )
+        is_bb = is_v2_backbone_param_name(name)
+        if is_bb:
+            (bb_nodec if no_decay else bb_dec).append(param)
+        else:
+            (head_nodec if no_decay else head_dec).append(param)
+
+    param_groups: list[dict[str, Any]] = []
+    for params_g, wd_g, role_g in (
+        (head_dec, float(weight_decay), "head"),
+        (head_nodec, 0.0, "head"),
+        (bb_dec, float(weight_decay), "backbone"),
+        (bb_nodec, 0.0, "backbone"),
+    ):
+        if params_g:
+            param_groups.append({"params": params_g, "weight_decay": wd_g, "param_role": role_g})
+
+    all_params = head_dec + head_nodec + bb_dec + bb_nodec
+    use_fused = bool(all_params) and all(p.is_cuda for p in all_params)
+    if use_fused:
+        try:
+            return torch.optim.AdamW(
+                param_groups,
+                lr=lr,
+                betas=(0.9, 0.98),
+                eps=1.0e-8,
+                fused=True,
+            )
+        except (RuntimeError, ValueError, TypeError):
+            pass
+    return torch.optim.AdamW(
+        param_groups,
+        lr=lr,
+        betas=(0.9, 0.98),
+        eps=1.0e-8,
+    )
+
+
+def _build_v2_optimizer(
+    model: nn.Module,
+    train_cfg: V2TrainConfig,
+    *,
+    split_head_backbone: bool = False,
+) -> torch.optim.Optimizer:
     if train_cfg.optimizer_kind == "muon":
         return MuonWithAdamW(
             model,
@@ -1559,7 +1796,10 @@ def _build_v2_optimizer(model: nn.Module, train_cfg: V2TrainConfig) -> torch.opt
             muon_weight_decay=train_cfg.weight_decay,
             adamw_lr=train_cfg.lr,
             adamw_weight_decay=train_cfg.weight_decay,
+            split_head_backbone=split_head_backbone,
         )
+    if split_head_backbone:
+        return _build_adamw_split_head_backbone(model, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
     return build_optimizer(model, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay)
 
 
@@ -1567,23 +1807,162 @@ def _build_v2_scheduler(
     optimizer: torch.optim.Optimizer,
     train_cfg: V2TrainConfig,
     total_steps_est: int,
+    *,
+    epoch_state: dict[str, int] | None = None,
+    head_warmup_epochs: int = 0,
+    backbone_lr_scale: float = _WARM_START_BACKBONE_LR_SCALE,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     lr_min_ratio = train_cfg.lr_min / train_cfg.lr
-    if train_cfg.scheduler_kind == "wsd":
-        return build_wsd_scheduler(
-            optimizer,
-            total_steps=total_steps_est,
-            warmup_frac=train_cfg.wsd_warmup_frac,
-            decay_frac=train_cfg.wsd_decay_frac,
-            lr_min_ratio=lr_min_ratio,
-            decay_type=train_cfg.wsd_decay_type,
-        )
-    return build_cosine_scheduler(
-        optimizer,
-        warmup_steps=train_cfg.warmup_steps,
-        total_steps=total_steps_est,
-        lr_min_ratio=lr_min_ratio,
+    has_backbone_split = (
+        head_warmup_epochs > 0
+        and epoch_state is not None
+        and any(g.get("param_role") == "backbone" for g in optimizer.param_groups)
     )
+    if not has_backbone_split:
+        if train_cfg.scheduler_kind == "wsd":
+            return build_wsd_scheduler(
+                optimizer,
+                total_steps=total_steps_est,
+                warmup_frac=train_cfg.wsd_warmup_frac,
+                decay_frac=train_cfg.wsd_decay_frac,
+                lr_min_ratio=lr_min_ratio,
+                decay_type=train_cfg.wsd_decay_type,
+            )
+        return build_cosine_scheduler(
+            optimizer,
+            warmup_steps=train_cfg.warmup_steps,
+            total_steps=total_steps_est,
+            lr_min_ratio=lr_min_ratio,
+        )
+
+    tot = max(int(total_steps_est), 1)
+    min_r = float(lr_min_ratio)
+    if train_cfg.scheduler_kind == "wsd":
+        w_steps = max(1, int(round(float(train_cfg.wsd_warmup_frac) * tot))) if tot > 1 else 0
+        d_steps = max(1, int(round(float(train_cfg.wsd_decay_frac) * tot))) if tot > 2 else 0
+        if w_steps + d_steps > tot:
+            d_steps = max(tot - w_steps, 0)
+        stable_end = tot - d_steps
+        d_type = str(train_cfg.wsd_decay_type)
+
+        def _base_lambda(step: int) -> float:
+            s = max(int(step), 0)
+            if w_steps > 0 and s < w_steps:
+                return max(float(s + 1) / float(w_steps), 1.0e-4)
+            if d_steps <= 0 or s < stable_end:
+                return 1.0
+            prog = min(max(float(s - stable_end) / float(max(d_steps, 1)), 0.0), 1.0)
+            rem = (1.0 - math.sqrt(prog)) if d_type == "1-sqrt" else (0.5 * (1.0 + math.cos(math.pi * prog)))
+            return min_r + (1.0 - min_r) * rem
+    else:
+        warm = min(max(int(train_cfg.warmup_steps), 0), tot)
+
+        def _base_lambda(step: int) -> float:
+            s = max(int(step), 0)
+            if warm > 0 and s < warm:
+                return float(s + 1) / float(warm)
+            denom = max(tot - warm, 1)
+            prog = min(max(float(s - warm) / float(denom), 0.0), 1.0)
+            return min_r + 0.5 * (1.0 - min_r) * (1.0 + math.cos(math.pi * prog))
+
+    assert epoch_state is not None
+    hw_ep = int(head_warmup_epochs)
+    bb_sc = float(backbone_lr_scale)
+
+    def _head_lambda(step: int) -> float:
+        return _base_lambda(step)
+
+    def _backbone_lambda(step: int) -> float:
+        mult = bb_sc if int(epoch_state["epoch"]) <= hw_ep else 1.0
+        return _base_lambda(step) * mult
+
+    lambdas = [
+        (_backbone_lambda if g.get("param_role") == "backbone" else _head_lambda)
+        for g in optimizer.param_groups
+    ]
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambdas)
+
+
+def load_warm_start_checkpoint(
+    model: nn.Module,
+    ckpt_path: str | Path,
+    *,
+    tower_kind: IndependentTowerKind,
+    model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config,
+    ema: ModelEma | None = None,
+    device: torch.device | None = None,
+    use_raw_weights: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed warm-start loader (`INV-V60-TRAIN-2`): verifies architecture/keys & initializes EMA from loaded weights."""
+    cp = Path(ckpt_path)
+    ckpt = torch.load(cp, map_location="cpu", weights_only=False)
+    expected_arch = _model_arch_for_cfg(tower_kind, model_cfg)
+    saved_arch = ckpt.get("model_arch")
+    if saved_arch is not None and str(saved_arch) != expected_arch:
+        raise ValueError(
+            f"--warm-start-ckpt model_arch mismatch: checkpoint has {saved_arch!r}, expected {expected_arch!r}"
+        )
+    saved_tower = ckpt.get("tower_kind")
+    if saved_tower is not None and str(saved_tower) != tower_kind.value:
+        raise ValueError(
+            f"--warm-start-ckpt tower_kind mismatch: checkpoint has {saved_tower!r}, expected {tower_kind.value!r}"
+        )
+    saved_m = ckpt.get("model_config")
+    if isinstance(saved_m, dict):
+        cur_m = model_cfg.to_dict()
+        for key in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "num_layers", "k_neighbors"):
+            if key in saved_m and saved_m[key] != cur_m.get(key):
+                raise ValueError(
+                    f"--warm-start-ckpt model_config mismatch on {key}: checkpoint has {saved_m[key]}, current has {cur_m.get(key)}"
+                )
+        if tower_kind is IndependentTowerKind.STRUCT_3D:
+            if "use_gnm_dynamics" in saved_m and bool(saved_m["use_gnm_dynamics"]) != bool(cur_m.get("use_gnm_dynamics")):
+                raise ValueError(
+                    f"--warm-start-ckpt model_config mismatch on use_gnm_dynamics: "
+                    f"checkpoint has {saved_m['use_gnm_dynamics']}, current has {cur_m.get('use_gnm_dynamics')}"
+                )
+        elif tower_kind is IndependentTowerKind.EVO_V4:
+            for key in ("j_low_rank", "hopfield_rank", "use_gauss_dca_skip"):
+                if key in saved_m and saved_m[key] != cur_m.get(key):
+                    raise ValueError(
+                        f"--warm-start-ckpt model_config mismatch on {key}: "
+                        f"checkpoint has {saved_m[key]}, current has {cur_m.get(key)}"
+                    )
+
+    if use_raw_weights or ckpt.get("ema_state_dict") is None:
+        if "model_state_dict" not in ckpt or ckpt["model_state_dict"] is None:
+            raise ValueError(f"--warm-start-ckpt {cp} missing 'model_state_dict'")
+        raw_sd = ckpt["model_state_dict"]
+        weights_source = "raw" if use_raw_weights else str(ckpt.get("weights_source", "model_state_dict"))
+    else:
+        raw_sd = ckpt["ema_state_dict"]
+        weights_source = "ema"
+
+    src_sd = clean_v2_state_dict(raw_sd)
+    missing, unexpected = unwrap_model(model).load_state_dict(src_sd, strict=False)
+    bad_missing = [k for k in missing if not _is_v2_aux_state_key(k)]
+    bad_unexpected = [k for k in unexpected if not _is_v2_aux_state_key(k)]
+    if bad_missing or bad_unexpected:
+        raise ValueError(
+            f"--warm-start-ckpt {cp} unexpected architectural key mismatch: "
+            f"missing_non_aux={bad_missing}, unexpected_non_aux={bad_unexpected}"
+        )
+
+    if ema is not None:
+        dev = device if device is not None else next(unwrap_model(model).parameters()).device
+        live_params = dict(unwrap_model(model).named_parameters())
+        for name, sp in ema.shadow.items():
+            if name in live_params:
+                sp.copy_(live_params[name].detach().to(dtype=torch.float32, device=dev))
+        ema.num_updates = 0
+
+    return {
+        "warm_start_ckpt": str(cp),
+        "weights_source": weights_source,
+        "source_epoch": ckpt.get("epoch"),
+        "missing_aux_keys": list(missing),
+        "unexpected_aux_keys": list(unexpected),
+    }
 
 
 def _estimate_total_steps(train_sampler: V2TokenBudgetBatchSampler, train_cfg: V2TrainConfig) -> int:
@@ -1895,8 +2274,17 @@ def run_v2_smoke_step(
     batch_cpu = _collate_for_tower(tower_kind, pack_tokens=use_pack, pad_multiple=train_cfg.pack_pad_multiple)(items)
 
     model = _build_v2_model(tower_kind, model_cfg).to(device)
+    if train_cfg.warm_start_ckpt is not None:
+        load_warm_start_checkpoint(
+            model,
+            train_cfg.warm_start_ckpt,
+            tower_kind=tower_kind,
+            model_cfg=model_cfg,
+            device=device,
+        )
     model.train()
-    optimizer = _build_v2_optimizer(model, train_cfg)
+    use_head_warmup = (train_cfg.warm_start_ckpt is not None) and (int(train_cfg.head_warmup_epochs) > 0)
+    optimizer = _build_v2_optimizer(model, train_cfg, split_head_backbone=use_head_warmup)
     amp_enabled = (train_cfg.amp == "bf16") and (device.type == "cuda")
     lw = train_cfg.resolved_loss_weights
     use_aux = (
@@ -1989,10 +2377,14 @@ def train_v2_model(
     device: torch.device,
     dev_dir: str | Path | None = None,
     resume_path: str | Path | None = None,
+    warm_start_ckpt: str | Path | None = None,
     hf_checkpoint_repo: str | None = None,
     hf_subdir: str = "checkpoints",
 ) -> dict[str, Any]:
-    """Runs crash-resumable single-tower `PVVEP02`/`PVVEP04` training with WA-1/2/4/5a & dev eval."""
+    """Runs crash-resumable single-tower `PVVEP02`/`PVVEP04` training with WA-1/2/4/5a, warm-start & dev eval."""
+    eff_warm_start = warm_start_ckpt if warm_start_ckpt is not None else train_cfg.warm_start_ckpt
+    if resume_path is not None and eff_warm_start is not None:
+        raise ValueError("--resume and --warm-start-ckpt are mutually exclusive")
     _pin_single_thread_blas_env()
     torch.set_num_threads(1)
     out_p = Path(out_dir)
@@ -2073,6 +2465,38 @@ def train_v2_model(
     model = _build_v2_model(tower_kind, model_cfg).to(device)
     param_counts = count_v2_parameters(model)
     ema = ModelEma(model, decay=train_cfg.ema_decay) if train_cfg.ema_decay > 0.0 else None
+
+    resume_ckpt: dict[str, Any] | None = None
+    persisted_warm_start_ckpt: str | None = str(eff_warm_start) if eff_warm_start is not None else None
+    eff_head_warmup_epochs = int(train_cfg.head_warmup_epochs) if eff_warm_start is not None else 0
+    use_head_warmup = (eff_warm_start is not None) and (eff_head_warmup_epochs > 0)
+    epoch_state: dict[str, int] = {"epoch": 1}
+
+    warm_start_info: dict[str, Any] | None = None
+    if resume_path is not None:
+        rp = Path(resume_path)
+        resume_ckpt = torch.load(rp, map_location="cpu", weights_only=False)
+        validate_v2_resume_compat(resume_ckpt, model_cfg, train_cfg)
+        saved_t = resume_ckpt.get("train_config") or {}
+        saved_opt_groups = (resume_ckpt.get("optimizer_state_dict") or {}).get("param_groups") or []
+        opt_has_roles = any(isinstance(g, dict) and ("param_role" in g) for g in saved_opt_groups)
+        saved_ws_ckpt = saved_t.get("warm_start_ckpt")
+        saved_hw_epochs = int(saved_t.get("head_warmup_epochs", train_cfg.head_warmup_epochs) or 0)
+        if opt_has_roles or (saved_ws_ckpt is not None and saved_hw_epochs > 0):
+            use_head_warmup = True
+            eff_head_warmup_epochs = max(saved_hw_epochs, 0)
+            persisted_warm_start_ckpt = str(saved_ws_ckpt) if saved_ws_ckpt is not None else None
+        epoch_state["epoch"] = int(resume_ckpt["epoch"]) + 1
+    elif eff_warm_start is not None:
+        warm_start_info = load_warm_start_checkpoint(
+            model,
+            eff_warm_start,
+            tower_kind=tower_kind,
+            model_cfg=model_cfg,
+            ema=ema,
+            device=device,
+        )
+
     fwd_callable: Any = (
         torch.compile(model, dynamic=True)
         if (train_cfg.compile_model and hasattr(torch, "compile"))
@@ -2080,8 +2504,14 @@ def train_v2_model(
     )
 
     total_steps_est = _estimate_total_steps(train_sampler, train_cfg)
-    optimizer = _build_v2_optimizer(model, train_cfg)
-    scheduler = _build_v2_scheduler(optimizer, train_cfg, total_steps_est)
+    optimizer = _build_v2_optimizer(model, train_cfg, split_head_backbone=use_head_warmup)
+    scheduler = _build_v2_scheduler(
+        optimizer,
+        train_cfg,
+        total_steps_est,
+        epoch_state=epoch_state if use_head_warmup else None,
+        head_warmup_epochs=eff_head_warmup_epochs if use_head_warmup else 0,
+    )
 
     metrics_path = out_p / "metrics.jsonl"
     last_ckpt_path = out_p / "last.pt"
@@ -2094,40 +2524,37 @@ def train_v2_model(
     best_step: int | None = None
     metrics_rows: list[dict[str, Any]] = []
 
-    if resume_path is not None:
-        rp = Path(resume_path)
-        ckpt = torch.load(rp, map_location="cpu", weights_only=False)
-        validate_v2_resume_compat(ckpt, model_cfg, train_cfg)
-        unwrap_model(model).load_state_dict(clean_v2_state_dict(ckpt["model_state_dict"]), strict=True)
+    if resume_ckpt is not None:
+        unwrap_model(model).load_state_dict(clean_v2_state_dict(resume_ckpt["model_state_dict"]), strict=True)
         if ema is not None:
-            if ckpt.get("ema_meta") is not None:
-                ema.load_state_dict(ckpt["ema_meta"], device=device)
-            elif ckpt.get("ema_state_dict") is not None:
-                ema_sd = clean_v2_state_dict(ckpt["ema_state_dict"])
+            if resume_ckpt.get("ema_meta") is not None:
+                ema.load_state_dict(resume_ckpt["ema_meta"], device=device)
+            elif resume_ckpt.get("ema_state_dict") is not None:
+                ema_sd = clean_v2_state_dict(resume_ckpt["ema_state_dict"])
                 for name, sp in ema.shadow.items():
                     if name in ema_sd:
                         sp.copy_(ema_sd[name].to(dtype=torch.float32, device=device))
-                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
+                ema.num_updates = max(int(resume_ckpt.get("global_step", 0)), 0)
             else:
                 raw_params = dict(unwrap_model(model).named_parameters())
                 for name, sp in ema.shadow.items():
                     if name in raw_params:
                         sp.copy_(raw_params[name].detach().to(dtype=torch.float32, device=device))
-                ema.num_updates = max(int(ckpt.get("global_step", 0)), 0)
-        if ckpt.get("optimizer_state_dict") is not None:
+                ema.num_updates = max(int(resume_ckpt.get("global_step", 0)), 0)
+        if resume_ckpt.get("optimizer_state_dict") is not None:
             if isinstance(optimizer, MuonWithAdamW):
-                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
             else:
-                load_optimizer_state_dict_compat(optimizer, ckpt["optimizer_state_dict"])
-        if ckpt.get("scheduler_state_dict") is not None:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        if ckpt.get("rng_state") is not None:
-            restore_rng_state(ckpt["rng_state"])
-        start_epoch = int(ckpt["epoch"]) + 1
-        global_step = int(ckpt.get("global_step", 0))
-        best_val_metric = float(ckpt.get("best_val_metric", float("inf")))
-        best_epoch = ckpt.get("best_epoch")
-        best_step = ckpt.get("best_step")
+                load_optimizer_state_dict_compat(optimizer, resume_ckpt["optimizer_state_dict"])
+        if resume_ckpt.get("scheduler_state_dict") is not None:
+            scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+        if resume_ckpt.get("rng_state") is not None:
+            restore_rng_state(resume_ckpt["rng_state"])
+        start_epoch = int(resume_ckpt["epoch"]) + 1
+        global_step = int(resume_ckpt.get("global_step", 0))
+        best_val_metric = float(resume_ckpt.get("best_val_metric", float("inf")))
+        best_epoch = resume_ckpt.get("best_epoch")
+        best_step = resume_ckpt.get("best_step")
         metrics_rows = [r for r in load_validated_metrics_jsonl(metrics_path) if int(r.get("epoch", 0)) < start_epoch]
 
     hf_syncer = SingleFlightHfSyncer(hf_checkpoint_repo, out_p, subdir=hf_subdir)
@@ -2166,6 +2593,11 @@ def train_v2_model(
     try:
         for epoch in range(start_epoch, train_cfg.epochs + 1):
             t_ep0 = time.perf_counter()
+            epoch_state["epoch"] = epoch
+            if use_head_warmup:
+                cur_step = max(int(scheduler.last_epoch), 0)
+                for group, base_lr, lr_fn in zip(optimizer.param_groups, scheduler.base_lrs, scheduler.lr_lambdas):
+                    group["lr"] = float(base_lr) * float(lr_fn(cur_step))
             train_ds.set_epoch(epoch)
             train_sampler.set_max_effective_len(train_cfg.effective_crop_len_for_epoch(epoch))
             train_sampler.set_epoch(epoch)
@@ -2278,6 +2710,11 @@ def train_v2_model(
             ema_full_sd = ema.full_model_state_dict(model) if ema is not None else None
             weights_source = "ema" if ema is not None else "raw"
 
+            persisted_train_cfg = train_cfg.to_dict()
+            if use_head_warmup:
+                persisted_train_cfg["warm_start_ckpt"] = persisted_warm_start_ckpt
+                persisted_train_cfg["head_warmup_epochs"] = eff_head_warmup_epochs
+
             last_payload: dict[str, Any] = {
                 "model_arch": model_arch,
                 "tower_kind": tower_kind.value,
@@ -2289,7 +2726,7 @@ def train_v2_model(
                 "best_step": best_step,
                 "weights_source": weights_source,
                 "model_config": model_cfg.to_dict(),
-                "train_config": train_cfg.to_dict(),
+                "train_config": persisted_train_cfg,
                 "param_counts": param_counts,
                 "model_state_dict": raw_sd_cpu,
                 "ema_state_dict": ema_full_sd,
@@ -2366,12 +2803,16 @@ def train_v2_model(
 
             # ---- (d) Atomic `metrics.jsonl` append & background HF sync ----
             ep_elapsed = time.perf_counter() - t_ep0
+            head_lr_val = float(optimizer.param_groups[0]["lr"])
+            bb_groups = [g for g in optimizer.param_groups if g.get("param_role") == "backbone"]
+            bb_lr_val = float(bb_groups[0]["lr"]) if bb_groups else head_lr_val
             row: dict[str, Any] = {
                 "epoch": epoch,
                 "global_step": global_step,
                 "model_arch": model_arch,
                 "tower_kind": tower_kind.value,
-                "lr": float(optimizer.param_groups[0]["lr"]),
+                "lr": head_lr_val,
+                "backbone_lr": bb_lr_val,
                 "train_steps": ep_steps,
                 "train_tokens": ep_tokens,
                 "skipped_nonfinite": ep_skipped_nonfinite,
@@ -2423,9 +2864,17 @@ def train_v2_model(
             elif dev_eval_error is not None:
                 dev_str = f" dev_err={dev_eval_error}"
 
+            uni_str = ""
+            if lw.w_unified_indel > 0.0:
+                v_u = (
+                    f"{val_report['val_unified_indel_loss']:.4f}"
+                    if (val_report is not None and val_report.get("val_unified_indel_loss") is not None)
+                    else "-"
+                )
+                uni_str = f" uni={mean_terms['unified_indel_loss']:.4f}/v{v_u}"
             print(
                 f"[v2-{tower_kind.value} ep {epoch}/{train_cfg.epochs}] step={global_step} "
-                f"L={mean_terms['total']:.4f} val_{select_metric.value}={v_str} best={best_val_metric:.4f} "
+                f"L={mean_terms['total']:.4f}{uni_str} val_{select_metric.value}={v_str} best={best_val_metric:.4f} "
                 f"rms={rms_str} wt_rec={rec_str}{dev_str} "
                 f"tok/s={row['train_tokens_per_sec']:.0f} (train={train_elapsed:.1f}s eval={eval_elapsed:.1f}s)",
                 flush=True,
@@ -2479,6 +2928,7 @@ def train_v2_model(
         "stopped_by_sigterm": stop_requested,
         "last_eval": last_eval,
         "eval_best_finalized": final_eval_best is not None,
+        "warm_start": warm_start_info,
     }
 
 
@@ -2684,6 +3134,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-val-samples", type=int, default=None)
     parser.add_argument("--resume", default=None, help="Path to last.pt for crash-atomic resume")
+    parser.add_argument(
+        "--warm-start-ckpt",
+        default=None,
+        help="Path to pretrained checkpoint (.pt) for fresh-optimizer warm-start fine-tuning (mutually exclusive with --resume)",
+    )
+    parser.add_argument(
+        "--head-warmup-epochs",
+        type=int,
+        default=2,
+        help="Number of initial epochs under --warm-start-ckpt where backbone LR is scaled by 0.1x while heads run at 1.0x (default: 2)",
+    )
     parser.add_argument("--smoke-step", action="store_true", help="Run 1-batch VRAM/finite-grad check and exit")
     parser.add_argument("--max-smoke-vram-gib", type=float, default=DEFAULT_MAX_SMOKE_VRAM_GIB)
     parser.add_argument("--hf-checkpoint-repo", default=None)
@@ -2704,6 +3165,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-deep-msa-kl", type=float, default=None)
     parser.add_argument("--w-indel-hmm", type=float, default=None)
     parser.add_argument("--w-ins-aa", type=float, default=None)
+    parser.add_argument(
+        "--w-unified-indel",
+        type=float,
+        default=None,
+        help="Differentiable 1-site UnifiedMdi deletion log-odds consistency SmoothL1 loss weight (default: 0.0)",
+    )
     parser.add_argument("--w-gauge-l2", type=float, default=None)
     parser.add_argument("--w-h-l2", type=float, default=None)
     parser.add_argument("--w-j-l2", type=float, default=None)
@@ -2801,6 +3268,7 @@ def _cli() -> None:
         w_deep_msa_kl=base_lw.w_deep_msa_kl if args.w_deep_msa_kl is None else args.w_deep_msa_kl,
         w_indel_hmm=base_lw.w_indel_hmm if args.w_indel_hmm is None else args.w_indel_hmm,
         w_ins_aa=base_lw.w_ins_aa if args.w_ins_aa is None else args.w_ins_aa,
+        w_unified_indel=base_lw.w_unified_indel if args.w_unified_indel is None else args.w_unified_indel,
         w_gauge_l2=base_lw.w_gauge_l2 if args.w_gauge_l2 is None else args.w_gauge_l2,
         w_h_l2=base_lw.w_h_l2 if args.w_h_l2 is None else args.w_h_l2,
         w_j_l2=base_lw.w_j_l2 if args.w_j_l2 is None else args.w_j_l2,
@@ -2896,6 +3364,8 @@ def _cli() -> None:
         homolog_k_sub=int(args.homolog_k_sub),
         progressive_crop_len=args.progressive_crop_len,
         progressive_crop_until_epoch=int(args.progressive_crop_until_epoch),
+        warm_start_ckpt=args.warm_start_ckpt,
+        head_warmup_epochs=int(args.head_warmup_epochs),
     )
 
     if args.smoke_step:
@@ -2914,6 +3384,7 @@ def _cli() -> None:
             device=device,
             dev_dir=args.dev_dir,
             resume_path=args.resume,
+            warm_start_ckpt=args.warm_start_ckpt,
             hf_checkpoint_repo=args.hf_checkpoint_repo,
             hf_subdir=args.hf_subdir,
         )

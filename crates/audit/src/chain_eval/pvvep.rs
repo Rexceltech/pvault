@@ -19,8 +19,7 @@ use pvault_core::biophysics::pvvep::{
     Pvvep05ProteinInput, Pvvep05Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
     PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep05_towers, infer_pvvep,
     resolve_pvvep_regime, run_pvvep05_evo_forward, run_pvvep05_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep05_indel_edit, score_pvvep05_indel_edit_span,
-    score_single_mutant_delta_e,
+    score_multi_mutant_delta_e, score_pvvep05_indel_edit_span, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -656,6 +655,83 @@ impl PvvepProteinLandscape {
         self.score_indel_bits_with_span(query_residues, None, pure_potts_override)
     }
 
+    /// Evaluates a single contiguous indel edit `(del_start..del_end, ins_residues)` in 0-based
+    /// cargo coordinates in canonical wire bits (`INV-VEP-CALIBRATION-UNITS-1`,
+    /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`).
+    ///
+    /// Bypasses bolt-on `score_analytical_indel_edit_bits` whenever
+    /// `pure_potts_override || self.default_indel_mode != Pvvep05DefaultIndelMode::HybridS2`
+    /// (so both `PurePotts` and `UnifiedMdi` receive `0` bolt-on analytical bits).
+    #[must_use]
+    pub(crate) fn score_indel_span_bits(
+        &self,
+        del_start: usize,
+        del_end: usize,
+        ins_residues: &[Residue],
+        pure_potts_override: bool,
+    ) -> Option<f32> {
+        let ds0 = del_start.min(self.wt_ascii.len());
+        let de0 = del_end.max(ds0).min(self.wt_ascii.len());
+        let del_len = de0.saturating_sub(ds0);
+        let ins_len = ins_residues.len();
+        if del_len == 0 && ins_len == 0 {
+            return Some(0.0);
+        }
+        let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
+        let score_potts_nats = match &self.neural {
+            LandscapeNeuralOutput::V5(fused) => {
+                score_pvvep05_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
+            }
+            LandscapeNeuralOutput::V1 {
+                potts, single_de, ..
+            } => {
+                let mut mut_ascii = Vec::with_capacity(self.wt_ascii.len() - del_len + ins_len);
+                mut_ascii.extend_from_slice(&self.wt_ascii[..ds0]);
+                mut_ascii.extend_from_slice(&ins_ascii);
+                mut_ascii.extend_from_slice(&self.wt_ascii[de0..]);
+                score_indel_edit(potts, &self.wt_aa, single_de, &self.wt_ascii, &mut_ascii)
+            }
+        };
+        if !score_potts_nats.is_finite() {
+            return None;
+        }
+
+        let bypass_analytical =
+            pure_potts_override || self.default_indel_mode != Pvvep05DefaultIndelMode::HybridS2;
+        let analytical_bits = if bypass_analytical || del_len == ins_len {
+            0.0_f64
+        } else {
+            let (msa_profiles, r_msa) = match self.analytical_msa.as_ref() {
+                Some(a) => (
+                    Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
+                    a.r_msa,
+                ),
+                None => (None, 0.0),
+            };
+            let bundle = self
+                .analytical_3d
+                .as_ref()
+                .map(OwnedAnalyticalIndel3d::as_bundle);
+            score_analytical_indel_edit_bits(
+                &self.ref_residues,
+                (ds0, de0),
+                ins_residues,
+                msa_profiles,
+                r_msa,
+                bundle.as_ref(),
+            )
+        };
+
+        // Plan Section 1.2.2 / `INV-V60-UNIFIED-SCALE-1`:
+        // `delta_e_total (bits) = score_potts_nats * LOG2_E + 2.0 * analytical_bits`
+        // (with `analytical_bits == 0.0` under `PurePotts` and `UnifiedMdi`).
+        let total_bits = score_potts_nats * core::f64::consts::LOG2_E
+            + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits;
+        total_bits
+            .is_finite()
+            .then(|| Self::f64_to_clean_f32(total_bits))
+    }
+
     /// Evaluates an indel edit with an optional explicit 0-based `(del_start, del_end, ins_end)`
     /// span in cargo coordinates, preserving exact flank-homologous deletion spans without
     /// prefix/suffix byte re-alignment (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
@@ -682,67 +758,8 @@ impl PvvepProteinLandscape {
                 (ds0, de0, ie0)
             },
         );
-        let del_len = del_end.saturating_sub(del_start);
-        let ins_len = ins_end.saturating_sub(del_start);
-        if del_len == 0 && ins_len == 0 {
-            return Some(0.0);
-        }
-
-        let score_potts_nats = match &self.neural {
-            LandscapeNeuralOutput::V5(fused) => {
-                if explicit_span.is_some() {
-                    score_pvvep05_indel_edit_span(
-                        fused,
-                        &self.wt_aa,
-                        (del_start, del_end),
-                        &mut_ascii[del_start..ins_end],
-                    )
-                } else {
-                    score_pvvep05_indel_edit(fused, &self.wt_aa, &self.wt_ascii, &mut_ascii)
-                }
-            }
-            LandscapeNeuralOutput::V1 {
-                potts, single_de, ..
-            } => score_indel_edit(potts, &self.wt_aa, single_de, &self.wt_ascii, &mut_ascii),
-        };
-        if !score_potts_nats.is_finite() {
-            return None;
-        }
-
-        let use_pure_potts =
-            pure_potts_override || self.default_indel_mode == Pvvep05DefaultIndelMode::PurePotts;
-        let analytical_bits = if use_pure_potts || del_len == ins_len {
-            0.0_f64
-        } else {
-            let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
-            let (msa_profiles, r_msa) = match self.analytical_msa.as_ref() {
-                Some(a) => (
-                    Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
-                    a.r_msa,
-                ),
-                None => (None, 0.0),
-            };
-            let bundle = self
-                .analytical_3d
-                .as_ref()
-                .map(OwnedAnalyticalIndel3d::as_bundle);
-            score_analytical_indel_edit_bits(
-                &self.ref_residues,
-                (del_start, del_end),
-                ins_slice,
-                msa_profiles,
-                r_msa,
-                bundle.as_ref(),
-            )
-        };
-
-        // Plan Section 1.2.2:
-        // `delta_e_total (bits) = score_pvvep05_indel_edit * LOG2_E + 2.0 * analytical_bits`.
-        let total_bits = score_potts_nats * core::f64::consts::LOG2_E
-            + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits;
-        total_bits
-            .is_finite()
-            .then(|| Self::f64_to_clean_f32(total_bits))
+        let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
+        self.score_indel_span_bits(del_start, del_end, ins_slice, pure_potts_override)
     }
 
     /// Exposes raw nat-scale `[L, 20]` `Struct3dTowerV3` ΔΔG values for `ProssVepGuidance`.
@@ -2577,51 +2594,88 @@ fn resolve_batch_candidate_frame<'a>(
     }
 }
 
-/// Derives the exact minimal enclosing 0-based `(del_start, del_end, ins_end)` span in cargo
-/// coordinates directly from explicit `(q_cargo, p_cargo)` surviving-residue pairs, preventing
-/// prefix/suffix byte re-alignment from sliding across flank-homologous repeats (`Bug 1.6`).
-fn explicit_indel_span_from_pairs(
+/// Collects strictly increasing 0-based `(cand_cargo_idx, ref_cargo_idx)` anchor pairs uniformly
+/// from either `explicit_cargo_pairs` (`mutations`) or `FrameProjection` (`construct_seqs`),
+/// guaranteeing `mutations` vs. `construct_seqs` parity (`INV-V60-AUDIT-INDEL-4`).
+fn collect_aligned_anchor_pairs(
     ref_residues: &[Residue],
     cand_cargo: &[Residue],
-    pairs: &[(u16, u16)],
-) -> Option<(usize, usize, usize)> {
-    let ref_len = ref_residues.len();
-    let cand_len = cand_cargo.len();
-    let mut prefix = 0usize;
-    for &(q_u16, p_u16) in pairs {
-        let (q, p) = (usize::from(q_u16), usize::from(p_u16));
-        if q == prefix && p == prefix && cand_cargo.get(q) == ref_residues.get(p) {
-            prefix += 1;
-        } else {
-            break;
+    explicit_cargo_pairs: Option<&[(u16, u16)]>,
+) -> Vec<(usize, usize)> {
+    let mut anchors = Vec::with_capacity(cand_cargo.len().min(ref_residues.len()));
+    let mut next_q = 0usize;
+    let mut next_p = 0usize;
+    if let Some(pairs) = explicit_cargo_pairs {
+        for &(q_u16, p_u16) in pairs {
+            let (qi, pi) = (usize::from(q_u16), usize::from(p_u16));
+            if qi < cand_cargo.len() && pi < ref_residues.len() && qi >= next_q && pi >= next_p {
+                anchors.push((qi, pi));
+                next_q = qi + 1;
+                next_p = pi + 1;
+            }
+        }
+    } else {
+        let proj = FrameProjection::<Construct, Construct>::build(cand_cargo, ref_residues);
+        for qi in 0..cand_cargo.len() {
+            let Some(p0) = proj.project_raw_0based(qi) else {
+                continue;
+            };
+            let pi = p0.as_usize();
+            if pi < ref_residues.len() && qi >= next_q && pi >= next_p {
+                anchors.push((qi, pi));
+                next_q = qi + 1;
+                next_p = pi + 1;
+            }
         }
     }
-    let mut suffix = 0usize;
-    for &(q_u16, p_u16) in pairs.iter().rev() {
-        let (q, p) = (usize::from(q_u16), usize::from(p_u16));
-        let exp_q = cand_len.checked_sub(suffix + 1);
-        let exp_p = ref_len.checked_sub(suffix + 1);
-        if exp_q == Some(q)
-            && exp_p == Some(p)
-            && q >= prefix
-            && p >= prefix
-            && cand_cargo.get(q) == ref_residues.get(p)
-        {
-            suffix += 1;
-        } else {
-            break;
-        }
-    }
-    let del_start = prefix.min(ref_len);
-    let del_end = ref_len.saturating_sub(suffix).max(del_start);
-    let ins_end = cand_len.saturating_sub(suffix).max(del_start);
-    (del_end > del_start || ins_end > del_start).then_some((del_start, del_end, ins_end))
+    anchors
 }
 
-fn collect_mutation_events_from_explicit_pairs(
+/// Decomposed per-event representation of an `IndelOrMixed` batch candidate: aligned cargo
+/// substitutions (`subs`, scored jointly with full Potts/Hopfield epistasis) plus distinct
+/// contiguous `(del_start, del_end, ins_residues)` gap edits (`INV-V60-AUDIT-INDEL-4`).
+struct DecomposedBatchIndelEdits {
+    subs: Vec<(usize, u8)>,
+    gap_edits: Vec<(usize, usize, Vec<Residue>)>,
+}
+
+fn decompose_indel_or_mixed_edits(
     ref_residues: &[Residue],
     cand_cargo: &[Residue],
-    pairs: &[(u16, u16)],
+    explicit_cargo_pairs: Option<&[(u16, u16)]>,
+) -> DecomposedBatchIndelEdits {
+    let anchors = collect_aligned_anchor_pairs(ref_residues, cand_cargo, explicit_cargo_pairs);
+    let mut subs = Vec::new();
+    let mut gap_edits = Vec::new();
+    let mut prev_q_end = 0usize;
+    let mut prev_p_end = 0usize;
+
+    for (qi, pi) in anchors {
+        if pi > prev_p_end || qi > prev_q_end {
+            gap_edits.push((prev_p_end, pi, cand_cargo[prev_q_end..qi].to_vec()));
+        }
+        if cand_cargo[qi] != ref_residues[pi] {
+            let alt_u8 = u8::try_from(cand_cargo[qi].as_usize()).unwrap_or(20);
+            subs.push((pi, alt_u8));
+        }
+        prev_q_end = qi + 1;
+        prev_p_end = pi + 1;
+    }
+    if ref_residues.len() > prev_p_end || cand_cargo.len() > prev_q_end {
+        gap_edits.push((
+            prev_p_end,
+            ref_residues.len(),
+            cand_cargo[prev_q_end..].to_vec(),
+        ));
+    }
+
+    DecomposedBatchIndelEdits { subs, gap_edits }
+}
+
+fn collect_mutation_events_from_anchor_pairs(
+    ref_residues: &[Residue],
+    cand_cargo: &[Residue],
+    anchors: &[(usize, usize)],
     site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
     span: SiteTrackFrameSpan,
     events: &mut Vec<ConstructMutationEvent>,
@@ -2629,20 +2683,30 @@ fn collect_mutation_events_from_explicit_pairs(
 ) {
     let mut ref_mapped = vec![false; ref_residues.len()];
     let mut prev_q: Option<usize> = None;
-    for &(q_u16, p_u16) in pairs {
-        let (qi, pi) = (usize::from(q_u16), usize::from(p_u16));
+    let mut prev_p: Option<usize> = None;
+    for &(qi, pi) in anchors {
         if qi >= cand_cargo.len() || pi >= ref_residues.len() {
             continue;
         }
         ref_mapped[pi] = true;
-        if let Some(pq) = prev_q
-            && qi > pq + 1
-            && let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(pi))
-        {
-            events.push(ConstructMutationEvent::InsJunction {
-                after_pos1,
-                inserted_len: u16::try_from(qi - pq - 1).unwrap_or(u16::MAX),
-            });
+        match prev_q {
+            None if qi > 0 => {
+                if let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(pi)) {
+                    events.push(ConstructMutationEvent::InsJunction {
+                        after_pos1,
+                        inserted_len: u16::try_from(qi).unwrap_or(u16::MAX),
+                    });
+                }
+            }
+            Some(pq) if qi > pq + 1 => {
+                if let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(pi)) {
+                    events.push(ConstructMutationEvent::InsJunction {
+                        after_pos1,
+                        inserted_len: u16::try_from(qi - pq - 1).unwrap_or(u16::MAX),
+                    });
+                }
+            }
+            _ => {}
         }
         let q_aa = cand_cargo[qi];
         if q_aa != ref_residues[pi]
@@ -2660,6 +2724,26 @@ fn collect_mutation_events_from_explicit_pairs(
             );
         }
         prev_q = Some(qi);
+        prev_p = Some(pi);
+    }
+    match (prev_q, prev_p) {
+        (Some(lq), Some(lp)) if lq + 1 < cand_cargo.len() => {
+            if let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(lp + 1)) {
+                events.push(ConstructMutationEvent::InsJunction {
+                    after_pos1,
+                    inserted_len: u16::try_from(cand_cargo.len() - (lq + 1)).unwrap_or(u16::MAX),
+                });
+            }
+        }
+        (None, None) if !cand_cargo.is_empty() => {
+            if let Ok(after_pos1) = u16::try_from(span.cargo_offset0) {
+                events.push(ConstructMutationEvent::InsJunction {
+                    after_pos1,
+                    inserted_len: u16::try_from(cand_cargo.len()).unwrap_or(u16::MAX),
+                });
+            }
+        }
+        _ => {}
     }
     let mut i = 0usize;
     while i < ref_mapped.len() {
@@ -2705,17 +2789,18 @@ fn collect_mutation_events_and_disulfide_site(
 ) -> (Vec<ConstructMutationEvent>, Option<DisulfideBreakSite>, u16) {
     let mut events = Vec::new();
     let mut disulfide_site: Option<DisulfideBreakSite> = None;
-    if let Some(pairs) = explicit_cargo_pairs {
-        collect_mutation_events_from_explicit_pairs(
+    if explicit_cargo_pairs.is_some() || ref_residues.len() != cand_cargo.len() {
+        let anchors = collect_aligned_anchor_pairs(ref_residues, cand_cargo, explicit_cargo_pairs);
+        collect_mutation_events_from_anchor_pairs(
             ref_residues,
             cand_cargo,
-            pairs,
+            &anchors,
             site_track,
             span,
             &mut events,
             &mut disulfide_site,
         );
-    } else if ref_residues.len() == cand_cargo.len() {
+    } else {
         for (idx, (&wt, &alt)) in ref_residues.iter().zip(cand_cargo).enumerate() {
             if wt != alt
                 && let Some(exp_pos1) =
@@ -2725,15 +2810,6 @@ fn collect_mutation_events_and_disulfide_site(
                 record_sub_disulfide_site(&mut disulfide_site, site_track, span, exp_pos1, wt, alt);
             }
         }
-    } else {
-        collect_indel_mutation_events_and_disulfide_site(
-            ref_residues,
-            cand_cargo,
-            site_track,
-            span,
-            &mut events,
-            &mut disulfide_site,
-        );
     }
     let broken_disulfides = site_track.map_or(0, |track| {
         count_distinct_broken_intrachain_disulfides_aligned(
@@ -2745,81 +2821,6 @@ fn collect_mutation_events_and_disulfide_site(
         )
     });
     (events, disulfide_site, broken_disulfides)
-}
-
-fn collect_indel_mutation_events_and_disulfide_site(
-    ref_residues: &[Residue],
-    cand_cargo: &[Residue],
-    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
-    span: SiteTrackFrameSpan,
-    events: &mut Vec<ConstructMutationEvent>,
-    disulfide_site: &mut Option<DisulfideBreakSite>,
-) {
-    let proj = FrameProjection::<Construct, Construct>::build(cand_cargo, ref_residues);
-    let mut ref_mapped = vec![false; ref_residues.len()];
-    let mut prev_q: Option<usize> = None;
-    for (qi, &q_aa) in cand_cargo.iter().enumerate() {
-        let Some(p0) = proj.project_raw_0based(qi) else {
-            continue;
-        };
-        let pi = p0.as_usize();
-        if pi >= ref_residues.len() {
-            continue;
-        }
-        ref_mapped[pi] = true;
-        if let Some(pq) = prev_q
-            && qi > pq + 1
-            && let Ok(after_pos1) = u16::try_from(span.cargo_offset0.saturating_add(pi))
-        {
-            events.push(ConstructMutationEvent::InsJunction {
-                after_pos1,
-                inserted_len: u16::try_from(qi - pq - 1).unwrap_or(u16::MAX),
-            });
-        }
-        if q_aa != ref_residues[pi]
-            && let Some(exp_pos1) =
-                ConstructPos1::try_from_usize(span.cargo_offset0.saturating_add(pi + 1))
-        {
-            events.push(ConstructMutationEvent::Sub { pos1: exp_pos1 });
-            record_sub_disulfide_site(
-                disulfide_site,
-                site_track,
-                span,
-                exp_pos1,
-                ref_residues[pi],
-                q_aa,
-            );
-        }
-        prev_q = Some(qi);
-    }
-    let mut i = 0usize;
-    while i < ref_mapped.len() {
-        if ref_mapped[i] {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < ref_mapped.len() && !ref_mapped[i] {
-            i += 1;
-        }
-        if let Ok(start1) = u16::try_from(span.cargo_offset0.saturating_add(start + 1))
-            && let Ok(end1) = u16::try_from(span.cargo_offset0.saturating_add(i))
-            && start1 <= end1
-        {
-            events.push(ConstructMutationEvent::DelSpan { start1, end1 });
-            if disulfide_site.is_none()
-                && (start1..=end1).any(|p| {
-                    ConstructPos1::new(p).is_some_and(|exp_pos1| {
-                        lookup_aligned_site_entry(site_track, span, exp_pos1)
-                            .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
-                    })
-                })
-                && let Some(del_span) = ConstructSpan1::from_raw_1based(start1, end1)
-            {
-                *disulfide_site = Some(DisulfideBreakSite::DelSpan { span: del_span });
-            }
-        }
-    }
 }
 
 /// Single-source-of-truth ultraconserved violation counter across both substitution and indel
@@ -2860,39 +2861,79 @@ fn count_ultraconserved_violations(
     let Some(table) = ctx.inp.hoisted_for_ultraconserved else {
         return 0;
     };
-    let ref_residues = &ctx.inp.landscape.ref_residues;
+    let landscape = ctx.inp.landscape;
+    let ref_residues = &landscape.ref_residues;
     let ref_to_col = ctx.ref_to_col;
     let mut count = 0u16;
     for &(pos, alt_u8) in substitutions {
         let Some(col) = ref_to_col.get(pos).copied().flatten() else {
             continue;
         };
-        if col >= table.dms_delta_e.len() || pos >= ref_residues.len() {
+        if pos >= ref_residues.len() {
             continue;
         }
         let Some(alt_aa) = Residue::from_u8(alt_u8) else {
             continue;
         };
-        let (wt_ind, _) = table.site_delta_e_parts(col, ref_residues[pos]);
-        let (alt_ind, _) = table.site_delta_e_parts(col, alt_aa);
-        if table.column_conservation(col) >= 0.90 && (alt_ind - wt_ind) <= -3.0 {
+        if table
+            .ultraconserved_flags
+            .get(col)
+            .copied()
+            .unwrap_or(false)
+            && alt_aa
+                != table
+                    .dominant_residues
+                    .get(col)
+                    .copied()
+                    .unwrap_or(ref_residues[pos])
+        {
             count = count.saturating_add(1);
         }
     }
-    let del_count = count_ultraconserved_del_span_violations(
-        events,
-        ctx.track_span.cargo_offset0,
-        ref_residues.len(),
-        |cargo_pos| {
-            ref_to_col
-                .get(cargo_pos)
-                .copied()
-                .flatten()
-                .is_some_and(|col| {
-                    col < table.dms_delta_e.len() && table.column_conservation(col) >= 0.90
-                })
-        },
-    );
+    let cargo_offset0 = ctx.track_span.cargo_offset0;
+    let ref_len = ref_residues.len();
+    let cargo_end0 = cargo_offset0.saturating_add(ref_len);
+    let is_terminal_unmodeled_3d_del_pos = |cargo_pos: usize| -> bool {
+        if landscape.fitness_source != FitnessSource::PvvepDual3dEvo
+            || !landscape.is_site_unmodeled_3d(cargo_pos)
+        {
+            return false;
+        }
+        events.iter().any(|ev| {
+            let ConstructMutationEvent::DelSpan { start1, end1 } = *ev else {
+                return false;
+            };
+            if start1 == 0 || end1 < start1 {
+                return false;
+            }
+            let s0 = usize::from(start1).saturating_sub(1);
+            let e0 = usize::from(end1).saturating_sub(1);
+            if e0 < cargo_offset0 || s0 >= cargo_end0 {
+                return false;
+            }
+            let s_cargo = s0.saturating_sub(cargo_offset0);
+            let e_cargo = e0
+                .saturating_sub(cargo_offset0)
+                .min(ref_len.saturating_sub(1));
+            let touches_terminus = s_cargo == 0 || e_cargo + 1 >= ref_len;
+            touches_terminus && (s_cargo..=e_cargo).contains(&cargo_pos)
+        })
+    };
+    let del_count =
+        count_ultraconserved_del_span_violations(events, cargo_offset0, ref_len, |cargo_pos| {
+            !is_terminal_unmodeled_3d_del_pos(cargo_pos)
+                && ref_to_col
+                    .get(cargo_pos)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|col| {
+                        table
+                            .ultraconserved_flags
+                            .get(col)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+        });
     count.saturating_add(del_count)
 }
 
@@ -3087,10 +3128,6 @@ fn evaluate_one_batch_candidate(
         broken_disulfides,
         ctx.disulfide_redox,
     );
-    let explicit_indel_span = resolved
-        .explicit_cargo_pairs
-        .as_deref()
-        .and_then(|pairs| explicit_indel_span_from_pairs(ref_res, resolved.cand_cargo, pairs));
     score_single_batch_entry(
         ctx,
         BatchCandidateView {
@@ -3099,7 +3136,6 @@ fn evaluate_one_batch_candidate(
             cand_res: resolved.cand_cargo,
             events: &events,
             explicit_cargo_pairs: resolved.explicit_cargo_pairs.as_deref(),
-            explicit_indel_span,
             cassette_edit_positions: &resolved.cassette_edit_positions,
             disulfide_break_site,
             delta_mass_da,
@@ -3122,7 +3158,6 @@ struct BatchCandidateView<'a> {
     cand_res: &'a [Residue],
     events: &'a [ConstructMutationEvent],
     explicit_cargo_pairs: Option<&'a [(u16, u16)]>,
-    explicit_indel_span: Option<(usize, usize, usize)>,
     cassette_edit_positions: &'a [ConstructPos1],
     disulfide_break_site: Option<DisulfideBreakSite>,
     delta_mass_da: Option<f64>,
@@ -3132,28 +3167,26 @@ fn classify_batch_candidate_edits(
     cand: &BatchCandidateView<'_>,
     ref_residues: &[Residue],
 ) -> PairwiseEditClassification {
-    if cand.explicit_cargo_pairs.is_some() {
-        let has_indel = cand.events.iter().any(|ev| {
-            matches!(
-                ev,
-                ConstructMutationEvent::DelSpan { .. } | ConstructMutationEvent::InsJunction { .. }
-            )
-        });
-        if has_indel {
-            let mutated_positions: u16 = cand
-                .events
-                .iter()
-                .map(|ev| match *ev {
-                    ConstructMutationEvent::Sub { .. } => 1u16,
-                    ConstructMutationEvent::DelSpan { start1, end1 } => {
-                        end1.saturating_sub(start1).saturating_add(1)
-                    }
-                    ConstructMutationEvent::InsJunction { inserted_len, .. } => inserted_len,
-                })
-                .fold(0u16, u16::saturating_add)
-                .max(1);
-            return PairwiseEditClassification::IndelOrMixed { mutated_positions };
-        }
+    let has_indel = cand.events.iter().any(|ev| {
+        matches!(
+            ev,
+            ConstructMutationEvent::DelSpan { .. } | ConstructMutationEvent::InsJunction { .. }
+        )
+    });
+    if has_indel || cand.cand_res.len() != ref_residues.len() {
+        let mutated_positions: u16 = cand
+            .events
+            .iter()
+            .map(|ev| match *ev {
+                ConstructMutationEvent::Sub { .. } => 1u16,
+                ConstructMutationEvent::DelSpan { start1, end1 } => {
+                    end1.saturating_sub(start1).saturating_add(1)
+                }
+                ConstructMutationEvent::InsJunction { inserted_len, .. } => inserted_len,
+            })
+            .fold(0u16, u16::saturating_add)
+            .max(1);
+        return PairwiseEditClassification::IndelOrMixed { mutated_positions };
     }
     classify_pairwise_edits(cand.cand_res, ref_residues)
 }
@@ -3407,12 +3440,161 @@ fn any_indel_event_unmodeled_3d(
     })
 }
 
+fn select_batch_indel_primary_edit(
+    landscape: &PvvepProteinLandscape,
+    cargo_offset0: usize,
+    subs: &[(usize, u8)],
+    sub_scored_opt: Option<LandscapeSubScore>,
+    gap_edits: &[(usize, usize, Vec<Residue>)],
+    gap_scores: &[f32],
+) -> Option<PrimaryEditCandidate> {
+    let mut tracker = PrimaryEditTracker::default();
+    if let Some(sub_combined) = sub_scored_opt
+        && let Some(sub_primary) = select_batch_substitution_primary_edit(
+            landscape,
+            &landscape.ref_residues,
+            cargo_offset0,
+            subs,
+            &sub_combined,
+        )
+    {
+        tracker.observe(sub_primary);
+    }
+    for (&(del_start, del_end, ref ins_residues), &gap_bits) in
+        gap_edits.iter().zip(gap_scores.iter())
+    {
+        if del_end > del_start {
+            if let (Ok(start1), Ok(end1)) = (
+                u16::try_from(cargo_offset0.saturating_add(del_start + 1)),
+                u16::try_from(cargo_offset0.saturating_add(del_end)),
+            ) && let Some(span) = ConstructSpan1::from_raw_1based(start1, end1)
+            {
+                let kind = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
+                    PrimaryEditIndelKind::Struct3dCoreDel { span }
+                } else {
+                    PrimaryEditIndelKind::Del { span }
+                };
+                tracker.observe(PrimaryEditCandidate::Indel {
+                    kind,
+                    score_bits: gap_bits,
+                });
+            }
+        } else if !ins_residues.is_empty()
+            && let Ok(after_raw) = u16::try_from(cargo_offset0.saturating_add(del_start).max(1))
+            && let Some(after) = ConstructPos1::new(after_raw)
+            && let Some(ins_len) =
+                core::num::NonZeroU16::new(u16::try_from(ins_residues.len()).unwrap_or(u16::MAX))
+        {
+            tracker.observe(PrimaryEditCandidate::Indel {
+                kind: PrimaryEditIndelKind::Ins {
+                    after,
+                    inserted_len: ins_len,
+                },
+                score_bits: gap_bits,
+            });
+        }
+    }
+    tracker.resolve()
+}
+
+struct UnscoredIndelEntryInput<'a> {
+    cand: BatchCandidateView<'a>,
+    total_mutated_sites: u16,
+    ultra_viol: u16,
+    unscored_subs: &'a [(usize, u8)],
+    cargo_offset0: usize,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_template_mismatch: bool,
+    site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
+}
+
+fn unscored_indel_batch_entry(inp: UnscoredIndelEntryInput<'_>) -> ConstructBatchRankEntry {
+    let mut unscored_positions = inp.cand.cassette_edit_positions.to_vec();
+    if !inp.unscored_subs.is_empty() {
+        unscored_positions.extend(
+            inp.unscored_subs
+                .iter()
+                .filter_map(|&(p, _)| ConstructPos1::try_from_usize(inp.cargo_offset0 + p + 1)),
+        );
+        unscored_positions.sort_unstable();
+        unscored_positions.dedup();
+    }
+    unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+        construct_idx: inp.cand.construct_idx,
+        construct_label: inp.cand.construct_label,
+        status: BatchVariantStatus::UnscoredOutsideCoverage,
+        mutated_sites: inp.total_mutated_sites,
+        ultraconserved_violations: inp.ultra_viol,
+        unscored_positions,
+        delta_mass_da: inp.cand.delta_mass_da,
+        unmodeled_3d_sites: inp.unmodeled_3d_sites,
+        has_template_mismatch_abstained: inp.has_template_mismatch,
+        site_annotation: inp.site_annotation,
+    })
+}
+
+struct DecomposedIndelScores {
+    sub_scored: Option<LandscapeSubScore>,
+    total_bits: f32,
+    gap_scores: Vec<f32>,
+}
+
+fn score_decomposed_indel_events(
+    landscape: &PvvepProteinLandscape,
+    subs: &[(usize, u8)],
+    gap_edits: &[(usize, usize, Vec<Residue>)],
+) -> Result<DecomposedIndelScores, bool> {
+    let sub_scored = if subs.is_empty() {
+        None
+    } else {
+        Some(landscape.score_substitutions(subs).ok_or(true)?)
+    };
+    let mut total_bits_f64 = sub_scored.map_or(0.0_f64, |s| f64::from(s.delta_e_total));
+    let mut gap_scores: Vec<f32> = Vec::with_capacity(gap_edits.len());
+    for (del_start, del_end, ins_residues) in gap_edits {
+        let gap_bits = landscape
+            .score_indel_span_bits(*del_start, *del_end, ins_residues, false)
+            .ok_or(false)?;
+        total_bits_f64 += f64::from(gap_bits);
+        gap_scores.push(gap_bits);
+    }
+    if !total_bits_f64.is_finite() {
+        return Err(false);
+    }
+    Ok(DecomposedIndelScores {
+        sub_scored,
+        total_bits: PvvepProteinLandscape::f64_to_clean_f32(total_bits_f64),
+        gap_scores,
+    })
+}
+
+fn collect_indel_sub_unscored_and_count(
+    landscape: &PvvepProteinLandscape,
+    cargo_offset0: usize,
+    cassette_edit_positions: &[ConstructPos1],
+    subs: &[(usize, u8)],
+) -> (Vec<ConstructPos1>, usize) {
+    let mut unscored_positions = cassette_edit_positions.to_vec();
+    let mut scored_sub_count = 0usize;
+    for &(p, _) in subs {
+        if landscape.can_score_site(p) {
+            scored_sub_count += 1;
+        } else if let Some(pos1) = ConstructPos1::try_from_usize(cargo_offset0 + p + 1) {
+            unscored_positions.push(pos1);
+        }
+    }
+    unscored_positions.sort_unstable();
+    unscored_positions.dedup();
+    (unscored_positions, scored_sub_count)
+}
+
 fn score_batch_indel_entry(
     ctx: &BatchEntrySharedCtx<'_>,
     cand: BatchCandidateView<'_>,
     mutated_positions: u16,
 ) -> ConstructBatchRankEntry {
     let landscape = ctx.inp.landscape;
+    let cargo_offset0 = ctx.track_span.cargo_offset0;
     let total_mutated_sites = mutated_positions
         .saturating_add(u16::try_from(cand.cassette_edit_positions.len()).unwrap_or(u16::MAX));
     let site_annotation = resolve_batch_site_annotation(
@@ -3421,86 +3603,92 @@ fn score_batch_indel_entry(
         total_mutated_sites,
         ctx.track_span,
     );
-    let ultra_viol = count_ultraconserved_violations(ctx, &[], cand.events);
-    let Some(total_bits) =
-        landscape.score_indel_bits_with_span(cand.cand_res, cand.explicit_indel_span, false)
-    else {
-        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
-            construct_idx: cand.construct_idx,
-            construct_label: cand.construct_label,
-            status: BatchVariantStatus::UnscoredOutsideCoverage,
-            mutated_sites: total_mutated_sites,
-            ultraconserved_violations: ultra_viol,
-            unscored_positions: cand.cassette_edit_positions.to_vec(),
-            delta_mass_da: cand.delta_mass_da,
-            unmodeled_3d_sites: Vec::new(),
-            has_template_mismatch_abstained: false,
-            site_annotation,
-        });
+    let DecomposedBatchIndelEdits { subs, gap_edits } = decompose_indel_or_mixed_edits(
+        &landscape.ref_residues,
+        cand.cand_res,
+        cand.explicit_cargo_pairs,
+    );
+    let unmodeled_3d_sites: Vec<ConstructPos1> = subs
+        .iter()
+        .filter(|&&(p, _)| landscape.is_site_unmodeled_3d(p))
+        .filter_map(|&(p, _)| ConstructPos1::try_from_usize(cargo_offset0 + p + 1))
+        .collect();
+    let has_template_mismatch = subs
+        .iter()
+        .any(|&(p, _)| landscape.is_site_template_mismatch(p));
+    let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
+
+    let scored = match score_decomposed_indel_events(landscape, &subs, &gap_edits) {
+        Ok(s) => s,
+        Err(include_subs) => {
+            return unscored_indel_batch_entry(UnscoredIndelEntryInput {
+                cand,
+                total_mutated_sites,
+                ultra_viol,
+                unscored_subs: if include_subs { &subs } else { &[] },
+                cargo_offset0,
+                unmodeled_3d_sites,
+                has_template_mismatch,
+                site_annotation,
+            });
+        }
     };
-    let guards =
-        if any_indel_event_unmodeled_3d(landscape, cand.events, ctx.track_span.cargo_offset0) {
-            site_annotation.guards.with_unmodeled_3d_gap()
-        } else {
-            site_annotation.guards
-        };
+
+    let (unscored_positions, scored_sub_count) = collect_indel_sub_unscored_and_count(
+        landscape,
+        cargo_offset0,
+        cand.cassette_edit_positions,
+        &subs,
+    );
+    let scored_edit_count = u16::try_from(scored_sub_count.saturating_add(gap_edits.len()))
+        .unwrap_or(u16::MAX)
+        .max(1);
+    let has_unmodeled_3d_gap = any_indel_event_unmodeled_3d(landscape, cand.events, cargo_offset0)
+        || (landscape.fitness_source == FitnessSource::PvvepDual3dEvo
+            && !unmodeled_3d_sites.is_empty());
+    let guards = if has_unmodeled_3d_gap {
+        site_annotation.guards.with_unmodeled_3d_gap()
+    } else {
+        site_annotation.guards
+    };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
-        composite_score: total_bits,
-        msa_total_delta_e: landscape.has_evo().then_some(total_bits),
+        composite_score: scored.total_bits,
+        msa_total_delta_e: landscape.has_evo().then_some(scored.total_bits),
         struct3d_delta_e: None,
         fitness_source: landscape.fitness_source,
         guards,
     });
-    let primary_edit = cand.events.iter().find_map(|ev| match *ev {
-        ConstructMutationEvent::DelSpan { start1, end1 } => {
-            let span = ConstructSpan1::from_raw_1based(start1, end1)?;
-            let kind = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
-                PrimaryEditIndelKind::Struct3dCoreDel { span }
-            } else {
-                PrimaryEditIndelKind::Del { span }
-            };
-            Some(PrimaryEditCandidate::Indel {
-                kind,
-                score_bits: total_bits,
-            })
-        }
-        ConstructMutationEvent::InsJunction {
-            after_pos1,
-            inserted_len,
-        } => {
-            let after = ConstructPos1::new(after_pos1)?;
-            let ins_len = core::num::NonZeroU16::new(inserted_len)?;
-            Some(PrimaryEditCandidate::Indel {
-                kind: PrimaryEditIndelKind::Ins {
-                    after,
-                    inserted_len: ins_len,
-                },
-                score_bits: total_bits,
-            })
-        }
-        ConstructMutationEvent::Sub { .. } => None,
-    });
+    let primary_edit = select_batch_indel_primary_edit(
+        landscape,
+        cargo_offset0,
+        &subs,
+        scored.sub_scored,
+        &gap_edits,
+        &scored.gap_scores,
+    );
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
         construct_label: cand.construct_label,
         ranking_mode: BatchRankingMode::ParentAnchored,
         mutated_sites: total_mutated_sites,
-        scored_edit_count: 1,
+        scored_edit_count,
         scores: ParentAnchoredAxisScores {
-            msa_delta_e: landscape.has_evo().then_some(total_bits),
-            delta_e_epistatic: Some(0.0),
+            msa_delta_e: landscape.has_evo().then_some(scored.total_bits),
+            delta_e_epistatic: Some(scored.sub_scored.map_or(0.0, |s| s.delta_e_epistatic)),
             struct3d_delta_e: None,
-            composite_score: Some(total_bits),
+            composite_score: Some(scored.total_bits),
         },
         ultraconserved_violations: ultra_viol,
         effect_class: Some(effect_class),
-        unscored_positions: cand.cassette_edit_positions.to_vec(),
+        unscored_positions,
         primary_edit,
         disulfide_break_site: cand.disulfide_break_site,
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
-        unmodeled_3d_sites: Vec::new(),
-        has_template_mismatch_abstained: false,
+        unmodeled_3d_sites,
+        has_template_mismatch_abstained: scored
+            .sub_scored
+            .is_some_and(|s| s.has_template_mismatch_abstained),
     })
 }
 

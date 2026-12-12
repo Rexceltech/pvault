@@ -29,16 +29,18 @@ use super::types::{
     PVVEP05_INDEL_SS_CA_BRIDGE_VALID_BIT, PVVEP05_INDEL_SS_CLASS_MAX,
     PVVEP05_NUM_CLOSURE_3D_CHANNELS, PVVEP05_NUM_COFACTOR_GEOM_CHANNELS,
     PVVEP05_NUM_INDEL_HMM_CHANNELS, PVVEP05_STRUCT3D_BASE_NODE_DIM,
-    PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_NODE_IN_DIM, Pvvep05EvoMsaInput,
-    Pvvep05GaussDcaCsr, Pvvep05ProteinInput, Pvvep05Struct3dExtra, PvvepApcMiCsr, PvvepError,
-    PvvepModalityRegime, PvvepStructureModality, STATE3DI_UNMODELED_CODE, VEP_MSA_LOCAL_NEIGHBORS,
-    VEP_NUM_PAIR_ATOMS, VEP_SE3_EDGE_DIM, f16_bits_to_f32, unpack_dssp_3di_u8,
+    PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_NODE_IN_DIM, Pvvep05DefaultIndelMode,
+    Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr, Pvvep05ProteinInput, Pvvep05Struct3dExtra,
+    PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepStructureModality,
+    STATE3DI_UNMODELED_CODE, VEP_MSA_LOCAL_NEIGHBORS, VEP_NUM_PAIR_ATOMS, VEP_SE3_EDGE_DIM,
+    f16_bits_to_f32, unpack_dssp_3di_u8,
 };
 use crate::epistasis::{GaussDcaPairRecord, MIN_POTTS_EFFECTIVE_NEFF, POTTS_BLOCK_LEN};
 use crate::simd::blis_gemm::{
     GemmEpilogue, GemmOutputMode, gelu_in_place, layer_norm_in_place_eps, layer_norm_into_eps,
     matmul_nt_packed_fused, sigmoid_f32,
 };
+use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 
 // Struct3dTowerV3 node feature offsets (`71` base + `9` torsions = `80`)
@@ -125,6 +127,7 @@ pub struct Pvvep05FusedOutput {
     pub seq_len: usize,
     pub rms_min_scale: f32,
     pub indel_reg_policy: IndelRegisterPolicy,
+    pub default_indel_mode: Pvvep05DefaultIndelMode,
     pub struct3d: Option<Pvvep05TowerOutput>,
     pub evo: Option<Pvvep05TowerOutput>,
     pub sigma_3d: Option<f32>,
@@ -141,6 +144,14 @@ pub struct Pvvep05FusedOutput {
     pub s_msa_tilde: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
     /// Precomputed hierarchical 3-pillar fused single-mutant `ΔE` matrix `[L, 20]` (`WT -> 0.0`).
     pub fused_single_de: Vec<[f32; NUM_AA_CHANNELS]>,
+    /// WT amino-acid sequence `[L]` corresponding to `struct3d_cond_logits` and `evo_cond_logits`.
+    pub cached_wt_aa: Vec<u8>,
+    /// Cached WT conditional logits `[L, 20]` for `Struct3dTowerV3`, computed once in
+    /// [`fuse_pvvep05_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
+    pub struct3d_cond_logits: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
+    /// Cached WT conditional logits `[L, 20]` for `EvoTowerV4`, computed once in
+    /// [`fuse_pvvep05_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
+    pub evo_cond_logits: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
 }
 
 /// Decomposed unit-homogeneous `PVVEP05` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
@@ -4708,7 +4719,7 @@ pub fn compute_v5_c3d_gated_additive_cons_weights(
 }
 
 fn build_unified_3d_pillar(
-    s3d: &Pvvep05TowerOutput,
+    cond_3d: &[[f32; NUM_AA_CHANNELS]],
     sigma_3d: f32,
     wt_aa_u8: &[u8],
     c_3d: &[f32],
@@ -4716,8 +4727,8 @@ fn build_unified_3d_pillar(
     input: &Pvvep05ProteinInput<'_>,
     fusion_cfg: Pvvep05FusionConfig,
 ) -> Vec<[f32; NUM_AA_CHANNELS]> {
-    let seq_len = s3d.seq_len;
-    let de_3d = score_pvvep05_tower_single_delta_e(s3d, wt_aa_u8);
+    let seq_len = cond_3d.len();
+    let de_3d = single_delta_e_from_cond_logits(cond_3d, wt_aa_u8);
     let inv_s3d = sigma_3d.max(fusion_cfg.rms_min_scale).recip();
     let mut s_3d_nn = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
     for i in 0..seq_len {
@@ -4846,15 +4857,15 @@ fn sanitize_prod_gemme_matrix(
 }
 
 fn build_unified_msa_pillar(
-    evo: &Pvvep05TowerOutput,
+    cond_evo: &[[f32; NUM_AA_CHANNELS]],
     sigma_evo: f32,
     wt_aa_u8: &[u8],
     evo_site_weights: &[f32],
     input: &Pvvep05ProteinInput<'_>,
     fusion_cfg: Pvvep05FusionConfig,
 ) -> Vec<[f32; NUM_AA_CHANNELS]> {
-    let seq_len = evo.seq_len;
-    let de_evo = score_pvvep05_tower_single_delta_e(evo, wt_aa_u8);
+    let seq_len = cond_evo.len();
+    let de_evo = single_delta_e_from_cond_logits(cond_evo, wt_aa_u8);
     let inv_sevo = sigma_evo.max(fusion_cfg.rms_min_scale).recip();
     let mut s_evo = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
     for i in 0..seq_len {
@@ -5030,19 +5041,24 @@ pub fn fuse_pvvep05_towers(
         },
     );
 
-    let sigma_3d = struct3d.as_ref().map(|s| {
-        compute_pvvep05_tower_rms_scale(
-            s,
-            wt_aa_u8,
+    let struct3d_cond_logits = struct3d
+        .as_ref()
+        .map(|s| compute_pvvep05_tower_cond_logits(s, wt_aa_u8));
+    let evo_cond_logits = evo
+        .as_ref()
+        .map(|e| compute_pvvep05_tower_cond_logits(e, wt_aa_u8));
+
+    let sigma_3d = struct3d_cond_logits.as_deref().map(|cond| {
+        compute_row_centered_weighted_rms_scale(
+            cond,
             fusion_cfg.rms_eps,
             fusion_cfg.rms_min_scale,
             Some(&c_3d),
         )
     });
-    let sigma_evo = evo.as_ref().map(|e| {
-        compute_pvvep05_tower_rms_scale(
-            e,
-            wt_aa_u8,
+    let sigma_evo = evo_cond_logits.as_deref().map(|cond| {
+        compute_row_centered_weighted_rms_scale(
+            cond,
             fusion_cfg.rms_eps,
             fusion_cfg.rms_min_scale,
             Some(&evo_site_weights),
@@ -5074,12 +5090,18 @@ pub fn fuse_pvvep05_towers(
         (None, None) => unreachable!(),
     };
 
-    let s_3d_tilde = struct3d.as_ref().zip(sigma_3d).map(|(s, sig)| {
-        build_unified_3d_pillar(s, sig, wt_aa_u8, &c_3d, &coord_valid, input, fusion_cfg)
-    });
-    let s_msa_tilde = evo.as_ref().zip(sigma_evo).map(|(e, sig)| {
-        build_unified_msa_pillar(e, sig, wt_aa_u8, &evo_site_weights, input, fusion_cfg)
-    });
+    let s_3d_tilde = struct3d_cond_logits
+        .as_deref()
+        .zip(sigma_3d)
+        .map(|(cond, sig)| {
+            build_unified_3d_pillar(cond, sig, wt_aa_u8, &c_3d, &coord_valid, input, fusion_cfg)
+        });
+    let s_msa_tilde = evo_cond_logits
+        .as_deref()
+        .zip(sigma_evo)
+        .map(|(cond, sig)| {
+            build_unified_msa_pillar(cond, sig, wt_aa_u8, &evo_site_weights, input, fusion_cfg)
+        });
     let fused_single_de = combine_unified_pillars(
         seq_len,
         s_3d_tilde.as_deref(),
@@ -5092,6 +5114,7 @@ pub fn fuse_pvvep05_towers(
         seq_len,
         rms_min_scale: fusion_cfg.rms_min_scale,
         indel_reg_policy: fusion_cfg.indel_reg_policy,
+        default_indel_mode: fusion_cfg.default_indel_mode,
         struct3d,
         evo,
         sigma_3d,
@@ -5101,6 +5124,9 @@ pub fn fuse_pvvep05_towers(
         s_3d_tilde,
         s_msa_tilde,
         fused_single_de,
+        cached_wt_aa: wt_aa_u8.to_vec(),
+        struct3d_cond_logits,
+        evo_cond_logits,
     })
 }
 
@@ -5153,17 +5179,13 @@ pub fn infer_pvvep05(
 // Single-Mutant, Exact Multi-Mutant (Local J + Hopfield) & S2 Indel Scorer
 // ---------------------------------------------------------------------------
 
-/// Exact single-tower single-mutant `ΔE[i, a] = cond[i, a] - cond[i, wt_i]` including local
-/// `J_ij` AND Global Rank-8 Hopfield mode (`delta_e[i, wt_i] == 0.0`).
-#[must_use]
-pub fn score_pvvep05_tower_single_delta_e(
-    tower: &Pvvep05TowerOutput,
+fn single_delta_e_from_cond_logits(
+    cond: &[[f32; NUM_AA_CHANNELS]],
     wt_aa_u8: &[u8],
 ) -> Vec<[f32; NUM_AA_CHANNELS]> {
-    let l = tower.seq_len;
-    let cond = compute_pvvep05_tower_cond_logits(tower, wt_aa_u8);
+    let l = cond.len();
     let mut delta_e = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
-    for (i, (de_row, c_row)) in delta_e.iter_mut().zip(&cond).enumerate().take(l) {
+    for (i, (de_row, c_row)) in delta_e.iter_mut().zip(cond).enumerate().take(l) {
         let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
         if usize::from(wt_i) >= NUM_AA_CHANNELS {
             continue;
@@ -5174,6 +5196,17 @@ pub fn score_pvvep05_tower_single_delta_e(
         }
     }
     delta_e
+}
+
+/// Exact single-tower single-mutant `ΔE[i, a] = cond[i, a] - cond[i, wt_i]` including local
+/// `J_ij` AND Global Rank-8 Hopfield mode (`delta_e[i, wt_i] == 0.0`).
+#[must_use]
+pub fn score_pvvep05_tower_single_delta_e(
+    tower: &Pvvep05TowerOutput,
+    wt_aa_u8: &[u8],
+) -> Vec<[f32; NUM_AA_CHANNELS]> {
+    let cond = compute_pvvep05_tower_cond_logits(tower, wt_aa_u8);
+    single_delta_e_from_cond_logits(&cond, wt_aa_u8)
 }
 
 /// Returns a zero-copy borrow of the precomputed hierarchical 3-pillar fused single-mutant score
@@ -5799,20 +5832,347 @@ fn score_s2_insertion_marginalized(
     boltzmann_log_mean_exp_f64(&cand_scores, beta)
 }
 
-/// Full `S2` Thermodynamic Indel Scorer (`INV-V40-INDEL-S2-6`) for `PVVEP05`:
+const UNIFIED_MDI_PROB_MIN: f64 = 1.0e-6;
+const UNIFIED_MDI_PROB_MAX: f64 = 1.0 - 1.0e-6;
+
+#[inline]
+fn clamped_sigmoid_f64(x: f64) -> f64 {
+    let p = if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    };
+    p.clamp(UNIFIED_MDI_PROB_MIN, UNIFIED_MDI_PROB_MAX)
+}
+
+#[inline]
+fn log_softmax_20_scaled_at_f64(logits: &[f32; NUM_AA_CHANNELS], sigma_t: f64, aa: usize) -> f64 {
+    let mut scaled = [0.0_f64; NUM_AA_CHANNELS];
+    let mut max_v = f64::NEG_INFINITY;
+    for a in 0..NUM_AA_CHANNELS {
+        let v = f64::from(logits[a]) / sigma_t;
+        scaled[a] = v;
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return -(NUM_AA_CHANNELS as f64).ln();
+    }
+    let mut sum_exp = 0.0_f64;
+    for &v in &scaled {
+        sum_exp += (v - max_v).exp();
+    }
+    let lse = max_v + sum_exp.ln();
+    scaled[aa] - lse
+}
+
+/// `PVVEP06` `UnifiedMdi` exact single-tower deletion span log-odds (`INV-V60-UNIFIED-SCALE-1`).
+fn score_tower_deletion_span_unified_mdi_f64(
+    ctx: S2TowerSpanCtx<'_>,
+    cond_logits: &[[f32; NUM_AA_CHANNELS]],
+    del_s: usize,
+    del_e: usize,
+) -> f64 {
+    let tower = ctx.tower;
+    let seq_len = tower.seq_len;
+    if seq_len == 0 || del_s >= del_e || del_s >= seq_len {
+        return 0.0;
+    }
+    let del_e = del_e.min(seq_len);
+    let k = tower.k_neighbors;
+    let sigma_t = f64::from(ctx.sigma.max(ctx.rms_min_scale));
+    let log_unif = (1.0_f64 / (NUM_AA_CHANNELS as f64)).ln();
+
+    // 1. Site-weighted HMM transition log-odds vs. WT Match path
+    let mut delta_trans = 0.0_f64;
+    for i in del_s..del_e {
+        let w_i = f64::from(ctx.site_weights[i]);
+        if w_i == 0.0_f64 {
+            continue;
+        }
+        let p_md_i = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[i][0]));
+        let p_mm_i = 1.0_f64 - p_md_i;
+        if i == del_s {
+            delta_trans += w_i * (p_md_i.ln() - p_mm_i.ln());
+        } else {
+            let p_dd_i = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[i][1]));
+            delta_trans += w_i * (p_dd_i.ln() - p_mm_i.ln());
+        }
+    }
+    if del_e < seq_len {
+        let w_e = f64::from(ctx.site_weights[del_e]);
+        if w_e != 0.0_f64 {
+            let p_dd_e = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[del_e][1]));
+            let p_dm_e = 1.0_f64 - p_dd_e;
+            let p_md_e = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[del_e][0]));
+            let p_mm_e = 1.0_f64 - p_md_e;
+            delta_trans += w_e * (p_dm_e.ln() - p_mm_e.ln());
+        }
+    }
+
+    // 2. Normalized Potts WT-Match removal + internal-pair double-counting correction
+    let mut emit_wt_sum = 0.0_f64;
+    let mut internal_j_sum = 0.0_f64;
+    for i in del_s..del_e {
+        let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wi = usize::from(wt_i);
+        let w_i = f64::from(ctx.site_weights[i]);
+        if w_i != 0.0_f64 {
+            let ell_i = log_softmax_20_scaled_at_f64(&cond_logits[i], sigma_t, wi);
+            emit_wt_sum += w_i * (ell_i - log_unif);
+        }
+        let row_e = i * k;
+        for s in 0..k {
+            if !tower.graph.edge_mask[row_e + s] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[row_e + s] as usize;
+            if j < del_s || j >= del_e || j >= seq_len {
+                continue;
+            }
+            let wt_j = ctx.wt_aa_u8.get(j).copied().unwrap_or(20);
+            if usize::from(wt_j) >= NUM_AA_CHANNELS {
+                continue;
+            }
+            let w_ij = f64::midpoint(w_i, f64::from(ctx.site_weights[j]));
+            if w_ij == 0.0_f64 {
+                continue;
+            }
+            let j_val = f64::from(tower.j_ij[(row_e + s) * 400 + wi * 20 + usize::from(wt_j)]);
+            internal_j_sum += w_ij * j_val;
+        }
+    }
+
+    // Exact internal-span Hopfield double-counting correction (vanishes on 1-site deletions)
+    let mut hop_internal = 0.0_f64;
+    if let Some(hop) = &tower.hopfield {
+        let r = hop.rank;
+        for m in 0..r {
+            let mut d_m = 0.0_f64;
+            let mut wd_m = 0.0_f64;
+            let mut qw_m = 0.0_f64;
+            for i in del_s..del_e {
+                let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
+                if usize::from(wt_i) >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let wi = f64::from(hop.w[(i * NUM_AA_CHANNELS + usize::from(wt_i)) * r + m]);
+                let sw = f64::from(ctx.site_weights[i]);
+                d_m += wi;
+                wd_m += sw * wi;
+                qw_m += sw * wi * wi;
+            }
+            hop_internal += -0.5_f64 * f64::from(hop.gamma_eff[m]) * (wd_m * d_m - qw_m);
+        }
+    }
+
+    let delta_emit = -emit_wt_sum + (0.5_f64 * internal_j_sum - hop_internal) / sigma_t;
+    delta_trans + delta_emit
+}
+
+/// `PVVEP06` `UnifiedMdi` exact single-tower insertion span log-odds (`INV-V60-UNIFIED-SCALE-1`).
+fn score_tower_insertion_span_unified_mdi_f64(
+    ctx: S2TowerSpanCtx<'_>,
+    cond_logits: &[[f32; NUM_AA_CHANNELS]],
+    prefix: usize,
+    ins_ascii: &[u8],
+) -> f64 {
+    let tower = ctx.tower;
+    let l = tower.seq_len;
+    let ins_len = ins_ascii.len();
+    if l == 0 || ins_len == 0 {
+        return 0.0;
+    }
+    let left = prefix.saturating_sub(1).min(l - 1);
+    let right = prefix.min(l - 1);
+    let w_junc = f64::midpoint(
+        f64::from(ctx.site_weights[left]),
+        f64::from(ctx.site_weights[right]),
+    );
+    if w_junc == 0.0_f64 {
+        return 0.0;
+    }
+
+    let p_md_left = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[left][0]));
+    let p_mm_left = 1.0_f64 - p_md_left;
+    let p_mi_left = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[left][2]));
+    let p_ii_left = clamped_sigmoid_f64(f64::from(tower.indel_hmm_logits[left][3]));
+    let p_im_left = 1.0_f64 - p_ii_left;
+    let trans_ll =
+        p_mi_left.ln() + ((ins_len - 1) as f64) * p_ii_left.ln() + p_im_left.ln() - p_mm_left.ln();
+
+    let log_probs = log_softmax_20_f64(&tower.ins_aa_logits[left]);
+    let mean_lp: f64 = log_probs.iter().sum::<f64>() * (1.0_f64 / 20.0_f64);
+    let mut emit_ll = 0.0_f64;
+    for &ch in ins_ascii {
+        let a = usize::from(ascii_to_aa_u8(ch));
+        if a < NUM_AA_CHANNELS {
+            emit_ll += log_probs[a] - mean_lp;
+        }
+    }
+
+    let sigma_t = f64::from(ctx.sigma.max(ctx.rms_min_scale));
+    let log_unif = (1.0_f64 / (NUM_AA_CHANNELS as f64)).ln();
+    let wt_left = usize::from(ctx.wt_aa_u8.get(left).copied().unwrap_or(20));
+    let c_left = if wt_left < NUM_AA_CHANNELS {
+        log_softmax_20_scaled_at_f64(&cond_logits[left], sigma_t, wt_left) - log_unif
+    } else {
+        0.0_f64
+    };
+    let c_right = if right == left {
+        c_left
+    } else {
+        let wt_right = usize::from(ctx.wt_aa_u8.get(right).copied().unwrap_or(20));
+        if wt_right < NUM_AA_CHANNELS {
+            log_softmax_20_scaled_at_f64(&cond_logits[right], sigma_t, wt_right) - log_unif
+        } else {
+            0.0_f64
+        }
+    };
+    let c_junc = f64::midpoint(c_left, c_right);
+    w_junc * (trans_ll + emit_ll - c_junc)
+}
+
+#[inline]
+fn borrow_or_compute_tower_cond_logits<'a>(
+    cached_wt_aa: &[u8],
+    cached_cond: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
+    tower: &Pvvep05TowerOutput,
+    wt_aa_u8: &[u8],
+) -> Cow<'a, [[f32; NUM_AA_CHANNELS]]> {
+    if cached_wt_aa == wt_aa_u8
+        && let Some(cond) = cached_cond
+        && cond.len() == tower.seq_len
+    {
+        return Cow::Borrowed(cond);
+    }
+    Cow::Owned(compute_pvvep05_tower_cond_logits(tower, wt_aa_u8))
+}
+
+/// Evaluates a fused `PVVEP06` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
+/// with replacement ASCII residues `ins_ascii` under `INV-V60-UNIFIED-SCALE-1` (`UnifiedMdi`).
+///
+/// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`).
+/// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
+///   [`score_pvvep05_multi_mutant`].
+/// - Deletions, insertions, and mixed `delins` (`del_len != ins_len`) evaluate the exact
+///   single-scale `M/D/I` + normalized Potts generative log-odds in `nats` (`0` bolt-on
+///   analytical bits) with zero per-variant full-sequence scans or heap allocations.
+#[must_use]
+pub fn score_pvvep05_indel_edit_span_unified_mdi(
+    fused: &Pvvep05FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+) -> f64 {
+    let l = fused.seq_len;
+    if l == 0 || wt_aa_u8.len() != l {
+        return 0.0;
+    }
+    let ds0 = del_span.0.min(l);
+    let de0 = del_span.1.max(ds0).min(l);
+    let del_len = de0 - ds0;
+    let ins_len = ins_ascii.len();
+    if del_len == 0 && ins_len == 0 {
+        return 0.0;
+    }
+    if del_len == ins_len {
+        let mut muts: Vec<(usize, u8)> = Vec::with_capacity(del_len);
+        for (offset, &ch) in ins_ascii.iter().enumerate().take(del_len) {
+            let pos = ds0 + offset;
+            let aa = ascii_to_aa_u8(ch);
+            if usize::from(aa) < NUM_AA_CHANNELS && wt_aa_u8[pos] != aa {
+                muts.push((pos, aa));
+            }
+        }
+        return score_pvvep05_multi_mutant(fused, wt_aa_u8, &muts);
+    }
+
+    let mut total = 0.0_f64;
+
+    if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
+        let cond = borrow_or_compute_tower_cond_logits(
+            &fused.cached_wt_aa,
+            fused.struct3d_cond_logits.as_deref(),
+            tower,
+            wt_aa_u8,
+        );
+        let ctx = S2TowerSpanCtx {
+            tower,
+            sigma,
+            rms_min_scale: fused.rms_min_scale,
+            site_weights: &fused.alpha_3d,
+            wt_aa_u8,
+        };
+        if del_len > 0 {
+            total += score_tower_deletion_span_unified_mdi_f64(ctx, &cond, ds0, de0);
+        }
+        if ins_len > 0 {
+            total += score_tower_insertion_span_unified_mdi_f64(ctx, &cond, ds0, ins_ascii);
+        }
+    }
+    if let (Some(tower), Some(sigma)) = (&fused.evo, fused.sigma_evo) {
+        let cond = borrow_or_compute_tower_cond_logits(
+            &fused.cached_wt_aa,
+            fused.evo_cond_logits.as_deref(),
+            tower,
+            wt_aa_u8,
+        );
+        let ctx = S2TowerSpanCtx {
+            tower,
+            sigma,
+            rms_min_scale: fused.rms_min_scale,
+            site_weights: &fused.beta_evo,
+            wt_aa_u8,
+        };
+        if del_len > 0 {
+            total += score_tower_deletion_span_unified_mdi_f64(ctx, &cond, ds0, de0);
+        }
+        if ins_len > 0 {
+            total += score_tower_insertion_span_unified_mdi_f64(ctx, &cond, ds0, ins_ascii);
+        }
+    }
+
+    total
+}
+
+/// Full `S2` / `UnifiedMdi` Thermodynamic Indel Scorer (`INV-V40-INDEL-S2-6`,
+/// `INV-V60-UNIFIED-SCALE-1`) for `PVVEP05` / `PVVEP06`, dispatching on `fused.default_indel_mode`.
 ///
 /// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`).
 /// - Equal-length edits (`del_len == ins_len > 0`) reduce identically to [`score_pvvep05_multi_mutant`].
-/// - Pure deletions & pure insertions marginalize over `(2*R + 1)`-point Boltzmann register shifts
-///   (`δ ∈ [-R, +R]`, `β = indel_reg_beta`) with exact `D->M` gap close, zero-sum centered insertion
-///   log-odds, and exact `O(|D|*R)` Global Hopfield span removal (`min S(δ) <= S_S2 <= max S(δ)`).
-/// - Unequal-length delins sums both deletion and insertion terms cleanly.
+/// - Under `UnifiedMdi`: evaluates exact single-scale `M/D/I` + normalized Potts log-odds.
+/// - Under `PurePotts` / `HybridS2`: preserves bit-identical `S2` Boltzmann register-shift scoring.
 #[must_use]
 pub fn score_pvvep05_indel_edit(
     fused: &Pvvep05FusedOutput,
     wt_aa_u8: &[u8],
     wt_ascii: &[u8],
     mut_ascii: &[u8],
+) -> f64 {
+    score_pvvep05_indel_edit_with_mode(
+        fused,
+        wt_aa_u8,
+        wt_ascii,
+        mut_ascii,
+        fused.default_indel_mode,
+    )
+}
+
+/// Explicit-mode variant of [`score_pvvep05_indel_edit`] allowing callers (such as `score-dms
+/// --vep-indel-mode`) to override the header's `default_indel_mode` cleanly.
+#[must_use]
+pub fn score_pvvep05_indel_edit_with_mode(
+    fused: &Pvvep05FusedOutput,
+    wt_aa_u8: &[u8],
+    wt_ascii: &[u8],
+    mut_ascii: &[u8],
+    mode: Pvvep05DefaultIndelMode,
 ) -> f64 {
     let l = fused.seq_len;
     if l == 0 || wt_ascii.len() != l {
@@ -5835,12 +6195,18 @@ pub fn score_pvvep05_indel_edit(
     let ds0 = prefix.min(l);
     let de0 = wt_ascii.len().saturating_sub(suffix).max(ds0).min(l);
     let ins_end = mut_ascii.len().saturating_sub(suffix).max(prefix);
-    score_pvvep05_indel_edit_span(fused, wt_aa_u8, (ds0, de0), &mut_ascii[prefix..ins_end])
+    score_pvvep05_indel_edit_span_with_mode(
+        fused,
+        wt_aa_u8,
+        (ds0, de0),
+        &mut_ascii[prefix..ins_end],
+        mode,
+    )
 }
 
-/// Evaluates a fused `PVVEP05` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
-/// with replacement ASCII residues `ins_ascii`, bypassing prefix/suffix byte re-alignment on
-/// flank-homologous deletions (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+/// Evaluates a fused `PVVEP05` / `PVVEP06` indel edit at an explicit 0-based `[ds0..de0)` WT
+/// deletion span with replacement ASCII residues `ins_ascii`, dispatching on
+/// `fused.default_indel_mode` (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`, `INV-V60-UNIFIED-SCALE-1`).
 #[must_use]
 pub fn score_pvvep05_indel_edit_span(
     fused: &Pvvep05FusedOutput,
@@ -5848,6 +6214,27 @@ pub fn score_pvvep05_indel_edit_span(
     del_span: (usize, usize),
     ins_ascii: &[u8],
 ) -> f64 {
+    score_pvvep05_indel_edit_span_with_mode(
+        fused,
+        wt_aa_u8,
+        del_span,
+        ins_ascii,
+        fused.default_indel_mode,
+    )
+}
+
+/// Explicit-mode variant of [`score_pvvep05_indel_edit_span`].
+#[must_use]
+pub fn score_pvvep05_indel_edit_span_with_mode(
+    fused: &Pvvep05FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+    mode: Pvvep05DefaultIndelMode,
+) -> f64 {
+    if mode == Pvvep05DefaultIndelMode::UnifiedMdi {
+        return score_pvvep05_indel_edit_span_unified_mdi(fused, wt_aa_u8, del_span, ins_ascii);
+    }
     let l = fused.seq_len;
     if l == 0 || wt_aa_u8.len() != l {
         return 0.0;

@@ -74,12 +74,17 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
             fused_single_de[i][a] = alpha_3d[i] * v3 + beta_evo[i] * ve;
         }
     }
+    let s3d_tower = with_3d.then(|| empty_tower_output(l));
+    let evo_tower = with_evo.then(|| empty_tower_output(l));
+    let struct3d_cond_logits = s3d_tower.as_ref().map(|t| t.h_i.clone());
+    let evo_cond_logits = evo_tower.as_ref().map(|t| t.h_i.clone());
     let fused = Pvvep05FusedOutput {
         seq_len: l,
         rms_min_scale: Pvvep05FusionConfig::default().rms_min_scale,
         indel_reg_policy: IndelRegisterPolicy::default(),
-        struct3d: with_3d.then(|| empty_tower_output(l)),
-        evo: with_evo.then(|| empty_tower_output(l)),
+        default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
+        struct3d: s3d_tower,
+        evo: evo_tower,
         sigma_3d: with_3d.then_some(1.5_f32),
         sigma_evo: with_evo.then_some(2.0_f32),
         alpha_3d,
@@ -87,6 +92,9 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         s_3d_tilde: s3d_tilde,
         s_msa_tilde,
         fused_single_de,
+        cached_wt_aa: wt_aa.clone(),
+        struct3d_cond_logits,
+        evo_cond_logits,
     };
     let struct3d_single_de_nats = fused.struct3d_single_de_nats();
     let fitness_source = match (with_3d, with_evo) {
@@ -969,4 +977,276 @@ fn pvvep_windowed_dms_enforces_column_accounting_centroid_contract_and_ultracons
             && m.centroid_col.is_some()
             && m.construct_pos.map(ConstructPos1::get) != Some(3)
     }));
+}
+
+fn find_entry<'a>(
+    entries: &'a [ConstructBatchRankEntry],
+    label: &str,
+) -> &'a ConstructBatchRankEntry {
+    entries
+        .iter()
+        .find(|e| e.construct_label == label)
+        .expect(label)
+}
+
+fn make_238aa_gfp_like_seq() -> String {
+    // 238-aa non-repetitive synthetic protein with S at 1-based 65, G at 67, D at 100, K at 238.
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut bytes = Vec::with_capacity(238);
+    for i in 0..238 {
+        bytes.push(alphabet[(i * 7 + (i / 11) * 3) % 20]);
+    }
+    bytes[64] = b'S'; // pos 65 -> S65
+    bytes[66] = b'G'; // pos 67 -> G67
+    bytes[99] = b'D'; // pos 100 -> D100
+    bytes[237] = b'K'; // pos 238 -> K238
+    String::from_utf8(bytes).expect("ascii")
+}
+
+#[test]
+fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bounding_box() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let parent = make_238aa_gfp_like_seq();
+    let parent_res = residues_from_ascii(&parent);
+    let land = synthetic_v5_landscape(&parent, true, true);
+
+    let specs = vec![
+        "SUB_S65T=S65T".to_owned(),
+        "DEL_238=del238".to_owned(),
+        "COMBO=S65T:del238".to_owned(),
+    ];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("materialize");
+    let query = ConstructAuditQuery::new(&parent);
+
+    // 1. `mutations` path (`explicit_edits = Some`)
+    let (_m1, entries_mut) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch mut")
+    .expect("ParentAnchored");
+
+    // 2. `construct_seqs` path (`explicit_edits = None`)
+    let (_m2, entries_seq) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: None,
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch seq")
+    .expect("ParentAnchored");
+
+    for (mode, entries) in [
+        ("mutations", &entries_mut),
+        ("construct_seqs", &entries_seq),
+    ] {
+        let s_sub = entries
+            .iter()
+            .find(|e| e.construct_label == "SUB_S65T")
+            .expect("SUB_S65T")
+            .composite_score
+            .expect("sub score");
+        let s_del = entries
+            .iter()
+            .find(|e| e.construct_label == "DEL_238")
+            .expect("DEL_238")
+            .composite_score
+            .expect("del score");
+        let combo = entries
+            .iter()
+            .find(|e| e.construct_label == "COMBO")
+            .expect("COMBO");
+        let s_combo = combo.composite_score.expect("combo score");
+        assert_eq!(combo.mutated_sites, 2, "{mode}: S65T:del238 mutated_sites");
+        assert!(
+            (s_combo - (s_sub + s_del)).abs() < 1e-4,
+            "{mode}: expected decomposed score(S65T:del238)={s_combo} == score(S65T)({s_sub}) + score(del238)({s_del})"
+        );
+    }
+
+    // Confirm naive 174-aa bounding-box would have produced a wildly different score.
+    let (_lbl, combo_res) =
+        parse_labeled_construct_sequence_tolerant(&mat.records[2], 2).expect("parse COMBO");
+    let bbox_score = land
+        .score_indel_bits(&combo_res, false)
+        .expect("bbox score");
+    let decomp_score = find_entry(&entries_mut, "COMBO")
+        .composite_score
+        .expect("combo score");
+    assert!(
+        (bbox_score - decomp_score).abs() > 10.0,
+        "174-aa bounding-box ({bbox_score}) must be wildly different from decomposed ({decomp_score})"
+    );
+}
+
+#[test]
+fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultraconserved_guard() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let parent = make_238aa_gfp_like_seq();
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    // Mark C-terminal tail [230..238) (1-based 231..=238) as unmodeled in 3D under PvvepDual3dEvo.
+    for i in 230..238 {
+        land.ref_to_atom[i] = None;
+        land.struct3d_col_covered[i] = false;
+    }
+
+    // Hoisted table with ultraconserved flags at canonical core G67 (idx 66), internal core D100
+    // (idx 99), AND unmodeled C-term tail pos 235 (idx 234).
+    let mut hoisted = make_test_hoisted_table(&parent_res, 66);
+    hoisted.ultraconserved_flags[99] = true;
+    hoisted.ultraconserved_flags[234] = true;
+
+    let specs = vec![
+        "SUB_G67A=G67A".to_owned(),
+        "TAIL_DEL=del231-238".to_owned(),
+        "CORE_DEL=del100".to_owned(),
+        "MIXED_UC=G67A:del238".to_owned(),
+    ];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("materialize");
+    let query = ConstructAuditQuery::new(&parent);
+
+    let (_m1, entries_mut) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: Some(&hoisted),
+    })
+    .expect("batch mut")
+    .expect("ParentAnchored");
+
+    let (_m2, entries_seq) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: None,
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: Some(&hoisted),
+    })
+    .expect("batch seq")
+    .expect("ParentAnchored");
+
+    for label in ["SUB_G67A", "TAIL_DEL", "CORE_DEL", "MIXED_UC"] {
+        let a = find_entry(&entries_mut, label);
+        let b = find_entry(&entries_seq, label);
+        assert_eq!(
+            a.mutated_sites, b.mutated_sites,
+            "{label}: mutated_sites parity"
+        );
+        assert_eq!(
+            a.ultraconserved_violations, b.ultraconserved_violations,
+            "{label}: ultraconserved_violations parity"
+        );
+        assert_eq!(
+            a.composite_score.map(f32::to_bits),
+            b.composite_score.map(f32::to_bits),
+            "{label}: composite_score parity"
+        );
+    }
+
+    assert_eq!(find_entry(&entries_mut, "TAIL_DEL").mutated_sites, 8);
+    assert_eq!(find_entry(&entries_seq, "TAIL_DEL").mutated_sites, 8);
+    assert_eq!(
+        find_entry(&entries_mut, "TAIL_DEL").ultraconserved_violations,
+        0,
+        "unmodeled 3D terminal tail del231-238 must not trigger ultraconserved_violations"
+    );
+    assert_eq!(
+        find_entry(&entries_mut, "SUB_G67A").ultraconserved_violations,
+        1,
+        "canonical ultraconserved G67A must report 1 violation"
+    );
+    assert_eq!(
+        find_entry(&entries_mut, "CORE_DEL").ultraconserved_violations,
+        1,
+        "internal modeled-3D ultraconserved core deletion del100 must report 1 violation"
+    );
+    assert_eq!(
+        find_entry(&entries_mut, "MIXED_UC").ultraconserved_violations,
+        1,
+        "IndelOrMixed G67A:del238 must pass subs into count_ultraconserved_violations"
+    );
+}
+
+#[test]
+fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
+    use pvault_core::biophysics::pvvep::score_pvvep05_indel_edit_span_unified_mdi;
+
+    let seq = "MDEFGHIKLMNPQRSTVWYD";
+    let mut land_no_an = synthetic_v5_landscape(seq, true, true);
+    land_no_an.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land_no_an.neural {
+        fused.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    }
+
+    let mut land_with_an = synthetic_v5_landscape(seq, true, true);
+    land_with_an.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    if let LandscapeNeuralOutput::V5(ref mut fused) = land_with_an.neural {
+        fused.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    }
+    land_with_an.analytical_msa = Some(OwnedVepAnalyticalMsa {
+        profiles: vec![
+            pvault_core::epistasis::ColumnIndelProfile {
+                match_occupancy: 0.95,
+                del_open_bits: -4.0,
+                del_extend_bits: -0.6,
+                del_close_bits: -1.2,
+                junction_co_occ: 0.95,
+                match_info_bits: 1.8,
+                ins_open_bits: -5.0,
+                ins_extend_bits: -1.0,
+                ins_close_bits: -1.0,
+            };
+            seq.len()
+        ],
+        cov_start: 0,
+        cov_end: seq.len(),
+        r_msa: 0.95,
+    });
+
+    let del_res = residues_from_ascii("MDEFGHKLMNPQRSTVWYD"); // del I7
+    let b_no_an = land_no_an
+        .score_indel_bits(&del_res, false)
+        .expect("UnifiedMdi without analytical");
+    let b_with_an = land_with_an
+        .score_indel_bits(&del_res, false)
+        .expect("UnifiedMdi with analytical");
+    assert_eq!(
+        b_no_an.to_bits(),
+        b_with_an.to_bits(),
+        "UnifiedMdi must bypass bolt-on 2.0 * analytical_bits completely"
+    );
+
+    // Exact match against `score_pvvep05_indel_edit_span_unified_mdi * LOG2_E`.
+    if let LandscapeNeuralOutput::V5(ref fused) = land_no_an.neural {
+        let expected_nats =
+            score_pvvep05_indel_edit_span_unified_mdi(fused, &land_no_an.wt_aa, (6, 7), b"");
+        let expected_bits =
+            PvvepProteinLandscape::f64_to_clean_f32(expected_nats * core::f64::consts::LOG2_E);
+        assert_eq!(b_no_an.to_bits(), expected_bits.to_bits());
+    } else {
+        panic!("expected V5 landscape");
+    }
 }

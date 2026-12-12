@@ -1150,6 +1150,8 @@ pub(crate) enum CliVepIndelMode {
     PurePotts,
     #[value(name = "hybrid")]
     Hybrid,
+    #[value(name = "unified-mdi")]
+    UnifiedMdi,
 }
 
 impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
@@ -1157,6 +1159,7 @@ impl From<CliVepIndelMode> for pvault_query::dms_scoring::VepIndelScoringMode {
         match m {
             CliVepIndelMode::PurePotts => Self::PurePotts,
             CliVepIndelMode::Hybrid => Self::Hybrid,
+            CliVepIndelMode::UnifiedMdi => Self::UnifiedMdi,
         }
     }
 }
@@ -1208,7 +1211,7 @@ pub(crate) struct ScoreDmsArgs {
     /// Force `STRUCT_3D_ONLY` regime when `PVVEP05` / `PVVEP01` is active (opens zero MSA vaults or `.a2m` files)
     #[arg(long = "3d-only", default_value_t = false)]
     pub(crate) struct_3d_only: bool,
-    /// Indel scoring mode when `PVVEP05` / `PVVEP01` is active (`pure-potts` or `hybrid`; defaults to `hybrid` on `PVVEP01` and the wire header's `default_indel_mode` — default `hybrid` `HybridS2` — on `PVVEP05`)
+    /// Indel scoring mode when `PVVEP05` / `PVVEP01` is active (`pure-potts`, `hybrid`, or `unified-mdi`; defaults to `hybrid` on `PVVEP01` and the wire header's `default_indel_mode` on `PVVEP05`)
     #[arg(long = "vep-indel-mode", value_enum)]
     pub(crate) vep_indel_mode: Option<CliVepIndelMode>,
     /// Output column name for the model score

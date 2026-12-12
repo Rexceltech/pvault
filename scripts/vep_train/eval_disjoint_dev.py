@@ -34,6 +34,9 @@ from .constants import (
     ModalityRegime,
     MsaDepthTier,
     NUM_AA_CHANNELS,
+    PVVEP05_INDEL_MODE_HYBRID_S2,
+    PVVEP05_INDEL_MODE_PURE_POTTS,
+    PVVEP05_INDEL_MODE_UNIFIED_MDI,
     PVVEP05_MAGIC,
     PVVEP05_STRUCT3D_NODE_IN_DIM,
     StructureModality,
@@ -43,6 +46,7 @@ from .dataset import PvvshdCorpus
 from .export_pvvep import (
     MmapPvvep05Model,
     MmapPvvepModel,
+    _parse_pvvep05_indel_mode,
     compute_pvvep05_afdb_packing_c3d_numpy,
     load_checkpoint_weights_for_export,
     numpy_blend_evo_with_prod_gemme,
@@ -56,6 +60,8 @@ from .export_pvvep import (
     numpy_pvvep05_tower_rms_scale,
     numpy_single_mutant_delta_e,
     quarantine_struct3d_query_edges_numpy,
+    score_pvvep05_fused_indel_edit_s2_numpy,
+    score_pvvep05_fused_indel_edit_unified_mdi_numpy,
 )
 from .features import (
     CompactSampleRecord,
@@ -277,6 +283,21 @@ class MaveDbMutation:
 
 
 @dataclass(frozen=True)
+class IndelDevVariant:
+    """In-frame indel / delins dev variant evaluated on the unified `nats` scale."""
+
+    accession: str
+    gene_or_assay: str
+    del_start: int | None
+    del_end: int | None
+    ins_aa: str
+    mutated_sequence: str | None
+    target_score: float  # Continuous fitness (higher=better) OR binary ClinVar label (1=Path, 0=Benign)
+    is_binary_pathogenicity: bool
+    indel_kind: str = "indel"
+
+
+@dataclass(frozen=True)
 class DevV2GateVerdict:
     """Typed Stage 1 / Stage 2 promotion gate verdict for `vep_disjoint_dev_v2`."""
 
@@ -320,6 +341,7 @@ class DisjointDevDataset:
     is_v2: bool = False
     clinvar_v2_mutations: tuple[ClinVarV2Mutation, ...] = ()
     mavedb_mutations: tuple[MaveDbMutation, ...] = ()
+    indel_variants: tuple[IndelDevVariant, ...] = ()
 
     def __post_init__(self) -> None:
         if self.pvvshd_dir is None:
@@ -435,10 +457,62 @@ def load_disjoint_dev_dataset(
                     )
                 )
 
+    indel_vars: list[IndelDevVariant] = []
+    uniprot_to_acc = {pm.uniprot_ac: acc for acc, pm in proteins.items() if pm.uniprot_ac}
+    for indel_csv_name in ("indels_dev.csv", "all_indels.csv"):
+        indel_csv = root / indel_csv_name
+        if not indel_csv.is_file():
+            continue
+        with indel_csv.open(newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                acc_raw = (row.get("accession") or "").strip()
+                if not acc_raw:
+                    uac = (row.get("UniProt_ID") or row.get("uniprot_ac") or "").strip()
+                    acc_raw = uniprot_to_acc.get(uac, uac)
+                if not acc_raw:
+                    continue
+                mut_seq = (row.get("mutated_sequence") or "").strip().upper() or None
+                ds_raw = (row.get("del_start") or "").strip()
+                de_raw = (row.get("del_end") or "").strip()
+                del_s = int(ds_raw) if ds_raw else None
+                del_e = int(de_raw) if de_raw else None
+                ins_s = (row.get("ins_aa") or "").strip().upper()
+                if "clinvar_label" in row and (row.get("clinvar_label") or "").strip() != "":
+                    tgt_val = float(row["clinvar_label"])
+                    is_bin = True
+                elif "label" in row and (row.get("label") or "").strip() != "":
+                    tgt_val = float(row["label"])
+                    is_bin = True
+                elif "fitness_score" in row and (row.get("fitness_score") or "").strip() != "":
+                    tgt_val = float(row["fitness_score"])
+                    is_bin = False
+                elif "score" in row and (row.get("score") or "").strip() != "":
+                    tgt_val = float(row["score"])
+                    is_bin = False
+                else:
+                    continue
+                indel_vars.append(
+                    IndelDevVariant(
+                        accession=acc_raw,
+                        gene_or_assay=(
+                            row.get("gene_symbol") or row.get("gene") or row.get("DMS_id") or acc_raw
+                        ).strip(),
+                        del_start=del_s,
+                        del_end=del_e,
+                        ins_aa=ins_s,
+                        mutated_sequence=mut_seq,
+                        target_score=tgt_val,
+                        is_binary_pathogenicity=is_bin,
+                        indel_kind=(row.get("indel_kind") or "indel").strip(),
+                    )
+                )
+        break
+
     is_v2 = (
         manifest.get("schema_version") == "VEP_DISJOINT_DEV_MANIFEST_V2"
         or bool(clin_v2_muts)
         or bool(mavedb_muts)
+        or bool(indel_vars)
     )
 
     return DisjointDevDataset(
@@ -452,6 +526,7 @@ def load_disjoint_dev_dataset(
         is_v2=is_v2,
         clinvar_v2_mutations=tuple(clin_v2_muts),
         mavedb_mutations=tuple(mavedb_muts),
+        indel_variants=tuple(indel_vars),
     )
 
 
@@ -1558,6 +1633,387 @@ def compute_dev_v2_stage1_gate(
     )
 
 
+def _indel_mode_name(mode_u32: int) -> str:
+    if int(mode_u32) == PVVEP05_INDEL_MODE_UNIFIED_MDI:
+        return "unified_mdi"
+    if int(mode_u32) == PVVEP05_INDEL_MODE_PURE_POTTS:
+        return "pure_potts"
+    return "hybrid_s2"
+
+
+def _summary_quantiles_f64(values: list[float] | np.ndarray) -> dict[str, float | int | None]:
+    arr = np.asarray(values, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {
+            "count": 0,
+            "mean": None,
+            "std": None,
+            "q05": None,
+            "q25": None,
+            "q50": None,
+            "q75": None,
+            "q95": None,
+        }
+    q05, q25, q50, q75, q95 = np.quantile(arr, [0.05, 0.25, 0.50, 0.75, 0.95]).tolist()
+    return {
+        "count": int(arr.size),
+        "mean": float(arr.mean()),
+        "std": float(arr.std()),
+        "q05": float(q05),
+        "q25": float(q25),
+        "q50": float(q50),
+        "q75": float(q75),
+        "q95": float(q95),
+    }
+
+
+def _diff_wt_to_edit_span(wt_aa: np.ndarray, mut_seq: str) -> tuple[int, int, np.ndarray]:
+    """Trims common prefix & suffix between WT `aa_u8` and `mut_seq` to `(del_start, del_end, ins_aa_u8)`."""
+    wt_u8 = np.asarray(wt_aa, dtype=np.int64)
+    mut_u8 = np.array([AA_TO_IDX.get(ch, NUM_AA_CHANNELS) for ch in mut_seq], dtype=np.int64)
+    l_wt = int(wt_u8.size)
+    l_mut = int(mut_u8.size)
+    pref = 0
+    lim = min(l_wt, l_mut)
+    while pref < lim and int(wt_u8[pref]) == int(mut_u8[pref]):
+        pref += 1
+    wt_end = l_wt
+    mut_end = l_mut
+    while wt_end > pref and mut_end > pref and int(wt_u8[wt_end - 1]) == int(mut_u8[mut_end - 1]):
+        wt_end -= 1
+        mut_end -= 1
+    return pref, wt_end, mut_u8[pref:mut_end]
+
+
+def _score_pvvep05_regime_edit_span(
+    *,
+    wt_aa: np.ndarray,
+    del_start: int,
+    del_end: int,
+    ins_aa: np.ndarray,
+    fused_single_de: np.ndarray,
+    alpha_3d: np.ndarray,
+    beta_evo: np.ndarray,
+    s3d_tower: dict[str, Any] | None,
+    evo_tower: dict[str, Any] | None,
+    indel_mode: int,
+    rms_min_scale: float,
+    indel_reg_beta: float = 0.5,
+    indel_reg_half_win: int = 3,
+) -> float:
+    """Scores a single edit span on the unified `nats` scale under `UnifiedMdi` (or `S2` for legacy modes)."""
+    if int(indel_mode) == PVVEP05_INDEL_MODE_UNIFIED_MDI:
+        return score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt_aa,
+            del_start=del_start,
+            del_end=del_end,
+            ins_aa=ins_aa,
+            fused_single_de=fused_single_de,
+            alpha_3d=alpha_3d,
+            beta_evo=beta_evo,
+            s3d_tower=s3d_tower,
+            evo_tower=evo_tower,
+            rms_min_scale=rms_min_scale,
+        )
+    return score_pvvep05_fused_indel_edit_s2_numpy(
+        wt_aa=wt_aa,
+        del_start=del_start,
+        del_end=del_end,
+        ins_aa=ins_aa,
+        fused_single_de=fused_single_de,
+        alpha_3d=alpha_3d,
+        beta_evo=beta_evo,
+        s3d_tower=s3d_tower,
+        evo_tower=evo_tower,
+        indel_reg_beta=indel_reg_beta,
+        indel_reg_half_win=indel_reg_half_win,
+        rms_min_scale=rms_min_scale,
+    )
+
+
+def evaluate_unified_mdi_scale_diagnostics(
+    *,
+    regime_smap: dict[str, tuple[np.ndarray, np.ndarray]],
+    s3d_towers: dict[str, dict[str, Any]] | None,
+    evo_towers: dict[str, dict[str, Any]] | None,
+    fusion_weights: dict[str, tuple[np.ndarray, np.ndarray]],
+    c3d_by_acc: dict[str, np.ndarray],
+    coord_mask_by_acc: dict[str, np.ndarray],
+    indel_mode: int = PVVEP05_INDEL_MODE_UNIFIED_MDI,
+    rms_min_scale: float = 1.0e-3,
+    indel_reg_beta: float = 0.5,
+    indel_reg_half_win: int = 3,
+) -> dict[str, Any]:
+    """Computes unified `nats` scale parity diagnostics: sub quantiles, 1-site del quantiles, and IDR/tail vs core del1."""
+    sub_vals: list[np.ndarray] = []
+    del1_all: list[float] = []
+    del1_idr_tail: list[float] = []
+    del1_core: list[float] = []
+    ins1_idr_tail: list[float] = []
+    ins1_core: list[float] = []
+    empty_ins = np.zeros((0,), dtype=np.int64)
+    ala_ins = np.array([0], dtype=np.int64)
+
+    for acc in sorted(regime_smap.keys()):
+        fused_de, wt_aa = regime_smap[acc]
+        seq_len = int(len(wt_aa))
+        if seq_len == 0:
+            continue
+        s3d_t = s3d_towers.get(acc) if s3d_towers is not None else None
+        evo_t = evo_towers.get(acc) if evo_towers is not None else None
+        if s3d_t is None and evo_t is None:
+            continue
+        alpha_3d, beta_evo = fusion_weights[acc]
+
+        # Collect canonical non-WT single substitution scores in unified nats
+        wt_i64 = np.asarray(wt_aa, dtype=np.int64)
+        valid_pos = (wt_i64 >= 0) & (wt_i64 < NUM_AA_CHANNELS)
+        if bool(valid_pos.any()):
+            idx_v = np.flatnonzero(valid_pos)
+            aa_grid = np.arange(NUM_AA_CHANNELS, dtype=np.int64)[None, :]
+            non_wt = aa_grid != wt_i64[idx_v, None]
+            sub_vals.append(np.asarray(fused_de[idx_v], dtype=np.float64)[non_wt])
+
+        c3d = np.asarray(c3d_by_acc.get(acc, np.ones(seq_len, dtype=np.float32)), dtype=np.float64)
+        cm = np.asarray(coord_mask_by_acc.get(acc, np.ones(seq_len, dtype=np.bool_)), dtype=np.bool_)
+        pos_arr = np.arange(seq_len)
+        idr_tail_mask = (~cm) | (c3d < PM08_LOW_PLDDT_C3D_THRESHOLD)
+        if seq_len > 10:
+            core_mask = cm & (c3d >= 0.85) & (pos_arr >= 5) & (pos_arr < seq_len - 5)
+            if not bool(core_mask.any()):
+                core_mask = cm & (c3d >= PM08_LOW_PLDDT_C3D_THRESHOLD) & (pos_arr >= 5) & (pos_arr < seq_len - 5)
+        else:
+            core_mask = cm & (c3d >= PM08_LOW_PLDDT_C3D_THRESHOLD)
+
+        for i in range(seq_len):
+            sc_del = _score_pvvep05_regime_edit_span(
+                wt_aa=wt_i64,
+                del_start=i,
+                del_end=i + 1,
+                ins_aa=empty_ins,
+                fused_single_de=fused_de,
+                alpha_3d=alpha_3d,
+                beta_evo=beta_evo,
+                s3d_tower=s3d_t,
+                evo_tower=evo_t,
+                indel_mode=indel_mode,
+                rms_min_scale=rms_min_scale,
+                indel_reg_beta=indel_reg_beta,
+                indel_reg_half_win=indel_reg_half_win,
+            )
+            del1_all.append(sc_del)
+            if idr_tail_mask[i]:
+                del1_idr_tail.append(sc_del)
+                ins1_idr_tail.append(
+                    _score_pvvep05_regime_edit_span(
+                        wt_aa=wt_i64,
+                        del_start=i,
+                        del_end=i,
+                        ins_aa=ala_ins,
+                        fused_single_de=fused_de,
+                        alpha_3d=alpha_3d,
+                        beta_evo=beta_evo,
+                        s3d_tower=s3d_t,
+                        evo_tower=evo_t,
+                        indel_mode=indel_mode,
+                        rms_min_scale=rms_min_scale,
+                        indel_reg_beta=indel_reg_beta,
+                        indel_reg_half_win=indel_reg_half_win,
+                    )
+                )
+            elif core_mask[i]:
+                del1_core.append(sc_del)
+                ins1_core.append(
+                    _score_pvvep05_regime_edit_span(
+                        wt_aa=wt_i64,
+                        del_start=i,
+                        del_end=i,
+                        ins_aa=ala_ins,
+                        fused_single_de=fused_de,
+                        alpha_3d=alpha_3d,
+                        beta_evo=beta_evo,
+                        s3d_tower=s3d_t,
+                        evo_tower=evo_t,
+                        indel_mode=indel_mode,
+                        rms_min_scale=rms_min_scale,
+                        indel_reg_beta=indel_reg_beta,
+                        indel_reg_half_win=indel_reg_half_win,
+                    )
+                )
+
+    sub_cat = np.concatenate(sub_vals, axis=0) if sub_vals else np.zeros((0,), dtype=np.float64)
+    sub_q = _summary_quantiles_f64(sub_cat)
+    del1_q = _summary_quantiles_f64(del1_all)
+    idr_q = _summary_quantiles_f64(del1_idr_tail)
+    core_q = _summary_quantiles_f64(del1_core)
+    ins_idr_q = _summary_quantiles_f64(ins1_idr_tail)
+    ins_core_q = _summary_quantiles_f64(ins1_core)
+
+    idr_minus_core = (
+        float(idr_q["mean"]) - float(core_q["mean"])
+        if (idr_q["mean"] is not None and core_q["mean"] is not None)
+        else None
+    )
+    del_minus_sub_med = (
+        float(del1_q["q50"]) - float(sub_q["q50"])
+        if (del1_q["q50"] is not None and sub_q["q50"] is not None)
+        else None
+    )
+    sub_iqr = (
+        float(sub_q["q75"]) - float(sub_q["q25"])
+        if (sub_q["q75"] is not None and sub_q["q25"] is not None)
+        else None
+    )
+    del_iqr = (
+        float(del1_q["q75"]) - float(del1_q["q25"])
+        if (del1_q["q75"] is not None and del1_q["q25"] is not None)
+        else None
+    )
+    iqr_ratio = (
+        float(del_iqr / sub_iqr)
+        if (del_iqr is not None and sub_iqr is not None and sub_iqr > 1.0e-12)
+        else None
+    )
+
+    return {
+        "indel_mode": _indel_mode_name(indel_mode),
+        "substitution_quantiles": sub_q,
+        "del1_quantiles": del1_q,
+        "idr_tail_del1_mean": idr_q["mean"],
+        "idr_tail_del1_median": idr_q["q50"],
+        "idr_tail_del1_count": idr_q["count"],
+        "core_del1_mean": core_q["mean"],
+        "core_del1_median": core_q["q50"],
+        "core_del1_count": core_q["count"],
+        "idr_minus_core_del1_delta": idr_minus_core,
+        "del1_median_minus_sub_median": del_minus_sub_med,
+        "del1_to_sub_iqr_ratio": iqr_ratio,
+        "idr_tail_ins1_mean": ins_idr_q["mean"],
+        "core_ins1_mean": ins_core_q["mean"],
+    }
+
+
+def _evaluate_indel_variants_slice(
+    indel_variants: list[IndelDevVariant],
+    regime_smap: dict[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    s3d_towers: dict[str, dict[str, Any]] | None,
+    evo_towers: dict[str, dict[str, Any]] | None,
+    fusion_weights: dict[str, tuple[np.ndarray, np.ndarray]],
+    indel_mode: int = PVVEP05_INDEL_MODE_UNIFIED_MDI,
+    rms_min_scale: float = 1.0e-3,
+    indel_reg_beta: float = 0.5,
+    indel_reg_half_win: int = 3,
+    mavedb_mutations: list[MaveDbMutation] | None = None,
+) -> dict[str, Any]:
+    """Scores `IndelDevVariant` panel on the unified `nats` scale, reporting Spearman, AUROC, and combined sub+indel Spearman."""
+    by_group: dict[str, list[tuple[float, float, bool]]] = defaultdict(list)
+    all_scores: list[float] = []
+    all_targets: list[float] = []
+    bin_scores: list[float] = []
+    bin_labels: list[int] = []
+    cont_by_acc: dict[str, list[tuple[float, float]]] = defaultdict(list)
+
+    for v in indel_variants:
+        if v.accession not in regime_smap:
+            continue
+        fused_de, wt_aa = regime_smap[v.accession]
+        s3d_t = s3d_towers.get(v.accession) if s3d_towers is not None else None
+        evo_t = evo_towers.get(v.accession) if evo_towers is not None else None
+        if s3d_t is None and evo_t is None:
+            continue
+        alpha_3d, beta_evo = fusion_weights[v.accession]
+        if v.del_start is not None and v.del_end is not None:
+            ds0, de0 = int(v.del_start), int(v.del_end)
+            ins_arr = np.array([AA_TO_IDX.get(ch, NUM_AA_CHANNELS) for ch in v.ins_aa], dtype=np.int64)
+        elif v.mutated_sequence is not None:
+            ds0, de0, ins_arr = _diff_wt_to_edit_span(wt_aa, v.mutated_sequence)
+        else:
+            continue
+        sc = _score_pvvep05_regime_edit_span(
+            wt_aa=wt_aa,
+            del_start=ds0,
+            del_end=de0,
+            ins_aa=ins_arr,
+            fused_single_de=fused_de,
+            alpha_3d=alpha_3d,
+            beta_evo=beta_evo,
+            s3d_tower=s3d_t,
+            evo_tower=evo_t,
+            indel_mode=indel_mode,
+            rms_min_scale=rms_min_scale,
+            indel_reg_beta=indel_reg_beta,
+            indel_reg_half_win=indel_reg_half_win,
+        )
+        all_scores.append(sc)
+        all_targets.append(float(v.target_score))
+        by_group[v.gene_or_assay].append((sc, float(v.target_score), v.is_binary_pathogenicity))
+        if v.is_binary_pathogenicity:
+            bin_scores.append(-sc)
+            bin_labels.append(int(round(v.target_score)))
+        else:
+            cont_by_acc[v.accession].append((sc, float(v.target_score)))
+
+    per_group_sp: list[float] = []
+    per_group_auc: list[float] = []
+    for grp_rows in by_group.values():
+        sc_arr = np.array([r[0] for r in grp_rows], dtype=np.float64)
+        tg_arr = np.array([r[1] for r in grp_rows], dtype=np.float64)
+        is_bin_g = all(r[2] for r in grp_rows)
+        sp_val = compute_spearman_numpy(-sc_arr if is_bin_g else sc_arr, tg_arr)
+        if sp_val is not None:
+            per_group_sp.append(sp_val)
+        if is_bin_g:
+            auc_val = compute_auroc_numpy(-sc_arr, (tg_arr > 0.5).astype(np.int64))
+            if auc_val is not None:
+                per_group_auc.append(auc_val)
+
+    all_is_bin = bool(bin_labels) and len(bin_labels) == len(all_scores)
+    sp_pooled = compute_spearman_numpy(
+        np.array(bin_scores, dtype=np.float64) if all_is_bin else np.array(all_scores, dtype=np.float64),
+        np.array(bin_labels if all_is_bin else all_targets, dtype=np.float64),
+    )
+    auc_pooled = (
+        compute_auroc_numpy(np.array(bin_scores, dtype=np.float64), np.array(bin_labels, dtype=np.int64))
+        if bin_labels
+        else None
+    )
+
+    combined_sub_indel_sp: float | None = None
+    if mavedb_mutations and cont_by_acc:
+        comb_preds: list[float] = []
+        comb_tgts: list[float] = []
+        for acc, rows in cont_by_acc.items():
+            for sc, tg in rows:
+                comb_preds.append(sc)
+                comb_tgts.append(tg)
+        for m in mavedb_mutations:
+            if m.accession in cont_by_acc and m.accession in regime_smap:
+                fused_de, _ = regime_smap[m.accession]
+                pos0 = m.pos_1based - 1
+                mi = AA_TO_IDX.get(m.mut_aa, -1)
+                if 0 <= pos0 < fused_de.shape[0] and 0 <= mi < NUM_AA_CHANNELS:
+                    comb_preds.append(float(fused_de[pos0, mi]))
+                    comb_tgts.append(float(m.fitness_score))
+        if len(comb_preds) >= 2:
+            combined_sub_indel_sp = compute_spearman_numpy(
+                np.array(comb_preds, dtype=np.float64), np.array(comb_tgts, dtype=np.float64)
+            )
+
+    return {
+        "indel_mode": _indel_mode_name(indel_mode),
+        "num_groups": len(by_group),
+        "num_variants": len(all_scores),
+        "spearman_pooled": sp_pooled,
+        "spearman_per_group_mean": float(np.mean(per_group_sp)) if per_group_sp else None,
+        "auroc_pooled": auc_pooled,
+        "auroc_per_gene_mean": float(np.mean(per_group_auc)) if per_group_auc else None,
+        "combined_sub_plus_indel_spearman_pooled": combined_sub_indel_sp,
+        "score_quantiles": _summary_quantiles_f64(all_scores),
+    }
+
+
 def evaluate_disjoint_dev(
     *,
     dev_dir: str | Path,
@@ -1570,6 +2026,7 @@ def evaluate_disjoint_dev(
     fusion_cons_lambda: float | None = None,
     fusion_gemme_alpha: float | None = None,
     boltz_wt_gamma0: float | None = None,
+    indel_mode: str | int | None = None,
     drop_hopfield: bool = False,
     prod_gemme_npz: str | Path | None = None,
     use_raw_weights: bool = False,
@@ -1644,6 +2101,13 @@ def evaluate_disjoint_dev(
     eff_fusion_phys_ddg_alpha: float = 0.0
     eff_fusion_msa_ic_floor: float = 1.0
     eff_fusion_afdb_pack_k: float = 0.0
+    eff_indel_mode: int = (
+        _parse_pvvep05_indel_mode(indel_mode)
+        if indel_mode is not None
+        else PVVEP05_INDEL_MODE_UNIFIED_MDI
+    )
+    eff_indel_reg_beta: float = 0.5
+    eff_indel_reg_half_win: int = 3
 
     dev_root_path = Path(dev_dir)
     if pvvep_path is not None:
@@ -1669,6 +2133,13 @@ def evaluate_disjoint_dev(
             eff_fusion_phys_ddg_alpha = float(hdr5.fusion_phys_ddg_alpha)
             eff_fusion_msa_ic_floor = float(hdr5.fusion_msa_ic_floor)
             eff_fusion_afdb_pack_k = float(hdr5.fusion_afdb_pack_k)
+            eff_indel_mode = (
+                int(hdr5.default_indel_mode)
+                if indel_mode is None
+                else _parse_pvvep05_indel_mode(indel_mode)
+            )
+            eff_indel_reg_beta = float(hdr5.indel_reg_beta)
+            eff_indel_reg_half_win = int(hdr5.indel_reg_half_win)
             model_meta = {
                 "backend": "pvvep05_numpy_mmap",
                 "model_arch": "pvvep05_binary",
@@ -1692,6 +2163,7 @@ def evaluate_disjoint_dev(
                 "fusion_msa_ic_floor": eff_fusion_msa_ic_floor,
                 "fusion_afdb_pack_k": eff_fusion_afdb_pack_k,
                 "default_indel_mode": int(hdr5.default_indel_mode),
+                "eval_indel_mode": _indel_mode_name(eff_indel_mode),
                 "payload_sha256_hex": hdr5.payload_sha256.hex(),
             }
             if pvvshd_subdir == "auto":
@@ -2273,10 +2745,13 @@ def evaluate_disjoint_dev(
                 h5 = mmap_v5_model.header
                 raw_de_3d: dict[str, np.ndarray] = {}
                 raw_de_evo: dict[str, np.ndarray] = {}
+                s3d_tower_map: dict[str, dict[str, Any]] = {}
+                evo_tower_map: dict[str, dict[str, Any]] = {}
                 if h5.has_struct3d:
                     t_3d = time.perf_counter()
+                    w_3d_only: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                     for s in v2_samples_3d:
-                        h_np, j_np, _, _ = numpy_infer_pvvep05_struct3d(
+                        h_np, j_np, hmm_3d, ins_3d = numpy_infer_pvvep05_struct3d(
                             mmap_v5_model,
                             base_node_feat=s.base_node_feat,
                             coord_n_ca_c_o=s.coord_n_ca_c_o,
@@ -2316,14 +2791,55 @@ def evaluate_disjoint_dev(
                         raw_de_3d[s.accession] = de_3d
                         smap_3d[s.accession] = (s_3d_pillar, s.aa_u8.copy())
                         sigma_3d_map[s.accession] = sig_3d
+                        s3d_tower_map[s.accession] = {
+                            "h_i": h_np,
+                            "j_ij": j_np,
+                            "nbr_idx": nbr_q,
+                            "edge_mask": em_q,
+                            "indel_hmm_logits": hmm_3d,
+                            "ins_aa_logits": ins_3d,
+                            "cond_logits": cond_3d,
+                            "sigma": sig_3d,
+                        }
+                        w_3d_only[s.accession] = (
+                            np.ones((s.query_len,), dtype=np.float32),
+                            np.zeros((s.query_len,), dtype=np.float32),
+                        )
                     dt_3d = time.perf_counter() - t_3d
                     regime_score_maps["3d_only"] = smap_3d
-                    regime_results["3d_only"] = _pack_regime_result(smap_3d, dt_3d)
+                    res_3d = _pack_regime_result(smap_3d, dt_3d)
+                    res_3d["unified_scale_diagnostics"] = evaluate_unified_mdi_scale_diagnostics(
+                        regime_smap=smap_3d,
+                        s3d_towers=s3d_tower_map,
+                        evo_towers=None,
+                        fusion_weights=w_3d_only,
+                        c3d_by_acc=c3d_by_acc,
+                        coord_mask_by_acc=coord_mask_by_acc,
+                        indel_mode=eff_indel_mode,
+                        rms_min_scale=eff_rms_min_scale,
+                        indel_reg_beta=eff_indel_reg_beta,
+                        indel_reg_half_win=eff_indel_reg_half_win,
+                    )
+                    if ds.indel_variants:
+                        res_3d["indels_dev"] = _evaluate_indel_variants_slice(
+                            list(ds.indel_variants),
+                            smap_3d,
+                            s3d_towers=s3d_tower_map,
+                            evo_towers=None,
+                            fusion_weights=w_3d_only,
+                            indel_mode=eff_indel_mode,
+                            rms_min_scale=eff_rms_min_scale,
+                            indel_reg_beta=eff_indel_reg_beta,
+                            indel_reg_half_win=eff_indel_reg_half_win,
+                            mavedb_mutations=list(ds.mavedb_mutations) if ds.mavedb_mutations else None,
+                        )
+                    regime_results["3d_only"] = res_3d
 
                 if h5.has_evo:
                     t_evo = time.perf_counter()
+                    w_evo_only: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                     for s in v2_samples_evo:
-                        h_np, j_np, hop_w, hop_g, _, _ = numpy_infer_pvvep05_evo(
+                        h_np, j_np, hop_w, hop_g, hmm_e, ins_e = numpy_infer_pvvep05_evo(
                             mmap_v5_model,
                             node_feat=s.node_feat,
                             nbr_idx=s.nbr_idx,
@@ -2338,14 +2854,16 @@ def evaluate_disjoint_dev(
                             gdca_k_rev=s.gdca_k_rev,
                             gdca_j=s.gdca_j,
                         )
+                        hop_w_eff = None if drop_hopfield else hop_w
+                        hop_g_eff = None if drop_hopfield else hop_g
                         cond_e, de_e = numpy_pvvep05_single_mutant_delta_e(
                             h_np,
                             j_np,
                             s.nbr_idx,
                             s.edge_mask,
                             s.aa_u8,
-                            hopfield_w=None if drop_hopfield else hop_w,
-                            hopfield_gamma_eff=None if drop_hopfield else hop_g,
+                            hopfield_w=hop_w_eff,
+                            hopfield_gamma_eff=hop_g_eff,
                         )
                         hmc_acc = has_msa_col_by_acc.get(s.accession, s.node_feat[:, 115] > 0.5)
                         sw_e = hmc_acc.astype(np.float32) if use_conf_rms else None
@@ -2368,13 +2886,56 @@ def evaluate_disjoint_dev(
                         raw_de_evo[s.accession] = de_e
                         smap_evo[s.accession] = (s_msa_pillar, s.aa_u8.copy())
                         sigma_evo_map[s.accession] = sig_e
+                        evo_tower_map[s.accession] = {
+                            "h_i": h_np,
+                            "j_ij": j_np,
+                            "nbr_idx": s.nbr_idx,
+                            "edge_mask": s.edge_mask,
+                            "indel_hmm_logits": hmm_e,
+                            "ins_aa_logits": ins_e,
+                            "cond_logits": cond_e,
+                            "sigma": sig_e,
+                            "hopfield_w": hop_w_eff,
+                            "hopfield_gamma_eff": hop_g_eff,
+                        }
+                        w_evo_only[s.accession] = (
+                            np.zeros((s.seq_len,), dtype=np.float32),
+                            np.ones((s.seq_len,), dtype=np.float32),
+                        )
                     dt_evo = time.perf_counter() - t_evo
                     regime_score_maps["msa_only"] = smap_evo
-                    regime_results["msa_only"] = _pack_regime_result(smap_evo, dt_evo)
+                    res_evo = _pack_regime_result(smap_evo, dt_evo)
+                    res_evo["unified_scale_diagnostics"] = evaluate_unified_mdi_scale_diagnostics(
+                        regime_smap=smap_evo,
+                        s3d_towers=None,
+                        evo_towers=evo_tower_map,
+                        fusion_weights=w_evo_only,
+                        c3d_by_acc=c3d_by_acc,
+                        coord_mask_by_acc=coord_mask_by_acc,
+                        indel_mode=eff_indel_mode,
+                        rms_min_scale=eff_rms_min_scale,
+                        indel_reg_beta=eff_indel_reg_beta,
+                        indel_reg_half_win=eff_indel_reg_half_win,
+                    )
+                    if ds.indel_variants:
+                        res_evo["indels_dev"] = _evaluate_indel_variants_slice(
+                            list(ds.indel_variants),
+                            smap_evo,
+                            s3d_towers=None,
+                            evo_towers=evo_tower_map,
+                            fusion_weights=w_evo_only,
+                            indel_mode=eff_indel_mode,
+                            rms_min_scale=eff_rms_min_scale,
+                            indel_reg_beta=eff_indel_reg_beta,
+                            indel_reg_half_win=eff_indel_reg_half_win,
+                            mavedb_mutations=list(ds.mavedb_mutations) if ds.mavedb_mutations else None,
+                        )
+                    regime_results["msa_only"] = res_evo
 
                 if h5.has_struct3d and h5.has_evo:
                     t_fus = time.perf_counter()
                     smap_dual: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+                    w_dual: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                     for acc in sorted(bimodal_accs):
                         _, aa_u8 = smap_3d[acc]
                         fused_v5 = numpy_pvvep05_fuse_towers(
@@ -2402,9 +2963,39 @@ def evaluate_disjoint_dev(
                             sigma_evo=sigma_evo_map[acc],
                         )
                         smap_dual[acc] = (np.asarray(fused_v5["fused_single_de"], dtype=np.float32), aa_u8)
+                        w_dual[acc] = (
+                            np.asarray(fused_v5["alpha_3d"], dtype=np.float32),
+                            np.asarray(fused_v5["beta_evo"], dtype=np.float32),
+                        )
                     dt_fus = time.perf_counter() - t_fus
                     regime_score_maps["3d_plus_msa"] = smap_dual
-                    regime_results["3d_plus_msa"] = _pack_regime_result(smap_dual, dt_fus)
+                    res_dual = _pack_regime_result(smap_dual, dt_fus)
+                    res_dual["unified_scale_diagnostics"] = evaluate_unified_mdi_scale_diagnostics(
+                        regime_smap=smap_dual,
+                        s3d_towers=s3d_tower_map,
+                        evo_towers=evo_tower_map,
+                        fusion_weights=w_dual,
+                        c3d_by_acc=c3d_by_acc,
+                        coord_mask_by_acc=coord_mask_by_acc,
+                        indel_mode=eff_indel_mode,
+                        rms_min_scale=eff_rms_min_scale,
+                        indel_reg_beta=eff_indel_reg_beta,
+                        indel_reg_half_win=eff_indel_reg_half_win,
+                    )
+                    if ds.indel_variants:
+                        res_dual["indels_dev"] = _evaluate_indel_variants_slice(
+                            list(ds.indel_variants),
+                            smap_dual,
+                            s3d_towers=s3d_tower_map,
+                            evo_towers=evo_tower_map,
+                            fusion_weights=w_dual,
+                            indel_mode=eff_indel_mode,
+                            rms_min_scale=eff_rms_min_scale,
+                            indel_reg_beta=eff_indel_reg_beta,
+                            indel_reg_half_win=eff_indel_reg_half_win,
+                            mavedb_mutations=list(ds.mavedb_mutations) if ds.mavedb_mutations else None,
+                        )
+                    regime_results["3d_plus_msa"] = res_dual
             else:
                 if is_v2_paired or is_v2_single_3d:
                     t_3d = time.perf_counter()
@@ -2576,11 +3167,16 @@ def evaluate_disjoint_dev(
     if pm07_diagnostics is not None:
         report["pm07_diagnostics"] = pm07_diagnostics
     if ds.is_v2 or pm07_diagnostics is not None:
+        prim_r = "3d_plus_msa" if "3d_plus_msa" in regime_results else (
+            "msa_only" if "msa_only" in regime_results else "3d_only"
+        )
+        prim_indels = regime_results.get(prim_r, {}).get("indels_dev")
         verdict = compute_dev_v2_stage1_gate(
             regime_results,
             pm07_diagnostics=pm07_diagnostics,
             baseline_v12_report=baseline_report,
             baseline_v20_report=baseline_v20_report,
+            indels_dev_metrics=prim_indels,
         )
         report["dev_v2_gate"] = verdict.to_dict()
     return report
@@ -2748,6 +3344,38 @@ def _print_summary_table(report: dict[str, Any]) -> None:
                 f"{_fmt(p8['auroc_benign_low_vs_path_high']):>12}"
             )
 
+    if active_regimes and "unified_scale_diagnostics" in report["regimes"][active_regimes[0]]:
+        print("\n--- UnifiedMdi Scale Parity Diagnostics (nats) ---")
+        print(
+            f"{'Regime':<13} {'Mode':<12} {'Sub(q50)':>9} {'Del1(q50)':>10} "
+            f"{'IDR-Del1':>9} {'Core-Del1':>10} {'IDR-Core':>9} {'IQR-Rat':>8}"
+        )
+        for r_name in active_regimes:
+            u = report["regimes"][r_name].get("unified_scale_diagnostics")
+            if not isinstance(u, dict):
+                continue
+            sq50 = (u.get("substitution_quantiles") or {}).get("q50")
+            dq50 = (u.get("del1_quantiles") or {}).get("q50")
+            print(
+                f"{r_name:<13} {str(u.get('indel_mode', '-')):<12} "
+                f"{_fmt(sq50):>9} {_fmt(dq50):>10} "
+                f"{_fmt(u.get('idr_tail_del1_mean')):>9} {_fmt(u.get('core_del1_mean')):>10} "
+                f"{_fmt(u.get('idr_minus_core_del1_delta')):>9} {_fmt(u.get('del1_to_sub_iqr_ratio')):>8}"
+            )
+
+    if active_regimes and "indels_dev" in report["regimes"][active_regimes[0]]:
+        print("\n--- Disjoint Indels Dev (Unified nats) ---")
+        print(f"{'Regime':<13} {'Groups':>6} {'Vars':>6} {'Sp(pool)':>9} {'Sp(mean)':>9} {'AUROC(p)':>9} {'Sub+IndSp':>10}")
+        for r_name in active_regimes:
+            ind = report["regimes"][r_name].get("indels_dev")
+            if not isinstance(ind, dict):
+                continue
+            print(
+                f"{r_name:<13} {ind['num_groups']:6d} {ind['num_variants']:6d} "
+                f"{_fmt(ind.get('spearman_pooled')):>9} {_fmt(ind.get('spearman_per_group_mean')):>9} "
+                f"{_fmt(ind.get('auroc_pooled')):>9} {_fmt(ind.get('combined_sub_plus_indel_spearman_pooled')):>10}"
+            )
+
     pm07 = report.get("pm07_diagnostics")
     if isinstance(pm07, dict):
         print(
@@ -2834,6 +3462,11 @@ def _cli() -> None:
         help="Optional comma-separated gamma0 values to sweep on disjoint dev (e.g. '0.0,0.25,0.5,1.0,2.0')",
     )
     parser.add_argument(
+        "--indel-mode",
+        default=None,
+        help="Override indel scoring mode (pure_potts | hybrid_s2 | unified_mdi | 0 | 1 | 2; default: binary header default_indel_mode)",
+    )
+    parser.add_argument(
         "--drop-hopfield",
         action="store_true",
         help="For PVVEP04 EvoTowerV4: zero global Hopfield clade de-confounder at inference (dHop=0)",
@@ -2890,6 +3523,7 @@ def _cli() -> None:
                 fusion_cons_lambda=args.fusion_cons_lambda,
                 fusion_gemme_alpha=args.fusion_gemme_alpha,
                 boltz_wt_gamma0=g0,
+                indel_mode=args.indel_mode,
                 drop_hopfield=args.drop_hopfield,
                 prod_gemme_npz=args.prod_gemme_npz,
                 use_raw_weights=args.use_raw_weights,
@@ -2934,6 +3568,7 @@ def _cli() -> None:
         fusion_cons_lambda=args.fusion_cons_lambda,
         fusion_gemme_alpha=args.fusion_gemme_alpha,
         boltz_wt_gamma0=args.boltz_wt_gamma0,
+        indel_mode=args.indel_mode,
         drop_hopfield=args.drop_hopfield,
         prod_gemme_npz=args.prod_gemme_npz,
         use_raw_weights=args.use_raw_weights,

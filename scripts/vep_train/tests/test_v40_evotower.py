@@ -925,9 +925,16 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Pvvep05Header.unpack_and_validate(raw_bad_res)
 
-                # 2. default_indel_mode >= 2 (with recomputed header CRC so the mode guard itself triggers!)
+                # 2. default_indel_mode == 2 (UnifiedMdi) is valid; >= 3 fails closed (with recomputed header CRC)
+                raw_uni_mode = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                struct.pack_into("<I", raw_uni_mode, 356, 2)
+                hc_u = crc32c(bytes(raw_uni_mode[:68]) + bytes(raw_uni_mode[72:]))
+                struct.pack_into("<I", raw_uni_mode, 68, hc_u)
+                hdr_u = Pvvep05Header.unpack_and_validate(raw_uni_mode)
+                self.assertEqual(hdr_u.default_indel_mode, 2)
+
                 raw_bad_mode = bytearray(raw[:PVVEP05_HEADER_BYTES])
-                struct.pack_into("<I", raw_bad_mode, 356, 2)
+                struct.pack_into("<I", raw_bad_mode, 356, 3)
                 hc = crc32c(bytes(raw_bad_mode[:68]) + bytes(raw_bad_mode[72:]))
                 struct.pack_into("<I", raw_bad_mode, 68, hc)
                 with self.assertRaisesRegex(ValueError, "default_indel_mode"):
@@ -2252,6 +2259,691 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             check=False,
         )
         assert proc.returncode == 0, f"Zero-torch check failed: {proc.stderr}"
+
+    def test_pvvep06_unified_indel_loss_gradient_and_anticopy_mask(self) -> None:
+        """INV-V60-TRAIN-2 + INV-V2-ANTI-COPY-3: w_unified_indel flows grads to indel+Potts & enforces anti_copy_mask."""
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_dir = Path(tmp) / "shards"
+            specs = [(f"P{i:05d}", 36, i % 3, 256.0) for i in range(6)]
+            _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=6060)
+            drop_cfg = ModalityDropoutConfig(msa_col_mask_prob=0.35, shallow_shell_drop_prob=0.5)
+
+            with PvvshdCorpus(shard_dir) as corpus:
+                views = [corpus[i] for i in range(min(4, len(corpus)))]
+
+                # 1. Struct3dTowerV3 (compute_v2_tower_losses)
+                s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(
+                    hidden_dim=32, num_layers=1, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8
+                )
+                s3d_items = [
+                    build_struct3d_v2_sample_numpy(
+                        v, is_training=True, model_cfg=s3d_cfg, dropout_cfg=drop_cfg,
+                        partner_dropout_prob=0.0, pocket_dropout_prob=0.0, rng=np.random.default_rng(100 + idx),
+                    )
+                    for idx, v in enumerate(views)
+                ]
+                s3d_batch = collate_struct3d_v2_batch(s3d_items)
+                # Ensure valid bit-0 M->D & deep_msa_valid & HAS_MSA_COL on active sites
+                s3d_batch["indel_hmm_valid"] = torch.full_like(s3d_batch["indel_hmm_valid"], 0x0F)
+                s3d_batch["indel_hmm_trans"] = torch.full_like(s3d_batch["indel_hmm_trans"], 0.15)
+                s3d_batch["deep_msa_valid"] = s3d_batch["res_mask"].clone()
+                s3d_batch["deep_aa_target"] = torch.full_like(s3d_batch["deep_aa_target"], 1.0 / 20.0)
+                s3d_batch["aux_site_flags"] = s3d_batch["aux_site_flags"] | int(ResidueAuxBits.HAS_MSA_COL)
+
+                torch.manual_seed(6061)
+                s3d_model = Struct3dTowerV3(s3d_cfg)
+                out_s3d = s3d_model(s3d_batch, return_aux=False)
+                lw_s3d_off = V2LossWeights.for_tower(IndependentTowerKind.STRUCT_3D)
+                lw_s3d_on = replace(
+                    lw_s3d_off,
+                    w_potts_wt=0.0,
+                    w_homolog_nll=0.0,
+                    w_deep_msa_kl=0.0,
+                    w_indel_hmm=0.0,
+                    w_ins_aa=0.0,
+                    w_gauge_l2=0.0,
+                    w_h_l2=0.0,
+                    w_j_l2=0.0,
+                    w_unified_indel=1.0,
+                )
+                bd_off = compute_v2_tower_losses(out_s3d, s3d_batch, lw_s3d_off, tower_kind=IndependentTowerKind.STRUCT_3D)
+                assert float(bd_off.unified_indel_loss.item()) == 0.0
+                bd_on = compute_v2_tower_losses(out_s3d, s3d_batch, lw_s3d_on, tower_kind=IndependentTowerKind.STRUCT_3D)
+                assert math.isfinite(float(bd_on.unified_indel_loss.item()))
+                assert float(bd_on.unified_indel_loss.item()) > 0.0
+                s3d_model.zero_grad()
+                bd_on.total.backward()
+                assert s3d_model.head_indel_hmm.weight.grad is not None
+                assert float(s3d_model.head_indel_hmm.weight.grad.abs().sum().item()) > 0.0
+                assert s3d_model.head_h.weight.grad is not None
+                assert float(s3d_model.head_h.weight.grad.abs().sum().item()) > 0.0
+
+                # 2. EvoTowerV4 (compute_evo_v4_losses, both packed & padded + anti_copy_mask exclusion!)
+                evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                    hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
+                    use_gauss_dca_skip=False, use_priv3d_aux=False,
+                )
+                evo_items = [
+                    build_evo_v4_sample_numpy(
+                        v, is_training=True, model_cfg=evo_cfg, dropout_cfg=drop_cfg,
+                        rng=np.random.default_rng(200 + idx), decoupled_masking=True, masked_view_prob=1.0,
+                    )
+                    for idx, v in enumerate(views)
+                ]
+                for pack_flag, collator in ((False, collate_evo_v4_batch), (True, collate_evo_v4_packed)):
+                    evo_batch = collator(evo_items)
+                    evo_batch["indel_hmm_valid"] = torch.full_like(evo_batch["indel_hmm_valid"], 0x0F)
+                    evo_batch["indel_hmm_trans"] = torch.full_like(evo_batch["indel_hmm_trans"], 0.12)
+                    evo_batch["deep_msa_valid"] = evo_batch["res_mask"].clone()
+                    evo_batch["deep_aa_target"] = torch.full_like(evo_batch["deep_aa_target"], 1.0 / 20.0)
+                    evo_batch["aux_site_flags"] = evo_batch["aux_site_flags"] | int(ResidueAuxBits.HAS_MSA_COL)
+                    evo_batch["is_masked_view"] = torch.ones_like(evo_batch["is_masked_view"])
+
+                    # (a) Strict anti_copy_mask exclusion: unmasked non-superres tokens -> exact 0 loss & 0 grad!
+                    evo_batch_unmasked = dict(evo_batch)
+                    evo_batch_unmasked["msa_col_masked"] = torch.zeros_like(evo_batch["msa_col_masked"])
+                    evo_batch_unmasked["is_superres_tier"] = torch.zeros_like(evo_batch["is_superres_tier"])
+
+                    torch.manual_seed(6062)
+                    evo_model = EvoTowerV4(evo_cfg)
+                    lw_evo_uni_only = V2LossWeights(
+                        w_potts_wt=0.0,
+                        wt_label_smoothing=0.0,
+                        w_homolog_nll=0.0,
+                        w_deep_msa_kl=0.0,
+                        w_indel_hmm=0.0,
+                        w_ins_aa=0.0,
+                        w_unified_indel=1.0,
+                        w_gauge_l2=0.0,
+                        msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+                        w_aux_interface=0.0,
+                        w_aux_func_sites=0.0,
+                        w_aux_dynamics=0.0,
+                        w_aux_pvtopo=0.0,
+                        w_aux_phylo_rate=0.0,
+                    )
+                    out_unm = evo_model(evo_batch_unmasked, return_aux=False)
+                    bd_unm = compute_evo_v4_losses(out_unm, evo_batch_unmasked, lw_evo_uni_only, decoupled_masking=True)
+                    assert float(bd_unm.unified_indel_loss.item()) == 0.0, (
+                        f"anti_copy_mask violation (packed={pack_flag}): got {float(bd_unm.unified_indel_loss.item())}"
+                    )
+                    evo_model.zero_grad()
+                    bd_unm.total.backward()
+                    hmm_g_unm = evo_model.head_indel_hmm.weight.grad
+                    assert hmm_g_unm is None or float(hmm_g_unm.abs().sum().item()) == 0.0
+
+                    # (b) With masked columns active -> positive finite loss & gradients to head_indel_hmm + head_h
+                    evo_batch_masked = dict(evo_batch)
+                    evo_batch_masked["msa_col_masked"] = evo_batch["res_mask"].clone()
+                    out_msk = evo_model(evo_batch_masked, return_aux=False)
+                    bd_msk = compute_evo_v4_losses(out_msk, evo_batch_masked, lw_evo_uni_only, decoupled_masking=True)
+                    assert math.isfinite(float(bd_msk.unified_indel_loss.item()))
+                    assert float(bd_msk.unified_indel_loss.item()) > 0.0
+                    evo_model.zero_grad()
+                    bd_msk.total.backward()
+                    assert evo_model.head_indel_hmm.weight.grad is not None
+                    assert float(evo_model.head_indel_hmm.weight.grad.abs().sum().item()) > 0.0
+                    assert evo_model.head_h.weight.grad is not None
+                    assert float(evo_model.head_h.weight.grad.abs().sum().item()) > 0.0
+
+    def test_pvvep06_warm_start_2epoch_cpu_smoke_and_unified_mdi_dev_eval(self) -> None:
+        """End-to-end 2-epoch (+ unfreeze ep3) CPU warm-start smoke test for Struct3dV3 & EvoV4 + UnifiedMdi dev eval."""
+        from dataclasses import replace
+        import shutil
+        from vep_train.constants import PVVEP05_INDEL_MODE_UNIFIED_MDI
+        from vep_train.model_v2 import EVO_V4_MODEL_ARCH
+        from vep_train.train_v2 import load_warm_start_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            shard_dir = td / "shards"
+            specs = [(f"P{i:05d}", 36, 1 if i >= 8 else 0, 256.0) for i in range(10)]
+            _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=6099)
+
+            # 1. Pretrain / save base checkpoints for Struct3dTowerV3 & EvoTowerV4
+            s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(
+                hidden_dim=32, num_layers=1, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8
+            )
+            evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
+                use_gauss_dca_skip=False, use_priv3d_aux=True,
+            )
+            torch.manual_seed(6100)
+            base_s3d = Struct3dTowerV3(s3d_cfg)
+            base_evo = EvoTowerV4(evo_cfg)
+
+            s3d_pre_ckpt = td / "pre_s3d.pt"
+            evo_pre_ckpt = td / "pre_evo.pt"
+            torch.save(
+                {
+                    "model_arch": STRUCT3D_V3_MODEL_ARCH,
+                    "tower_kind": IndependentTowerKind.STRUCT_3D.value,
+                    "epoch": 45,
+                    "model_config": s3d_cfg.to_dict(),
+                    "model_state_dict": base_s3d.state_dict(),
+                    "ema_state_dict": base_s3d.state_dict(),
+                },
+                s3d_pre_ckpt,
+            )
+            torch.save(
+                {
+                    "model_arch": EVO_V4_MODEL_ARCH,
+                    "tower_kind": IndependentTowerKind.EVO_V4.value,
+                    "epoch": 45,
+                    "model_config": evo_cfg.to_dict(),
+                    "model_state_dict": base_evo.state_dict(),
+                    "ema_state_dict": base_evo.state_dict(),
+                },
+                evo_pre_ckpt,
+            )
+
+            # Fail-closed check: mismatched architecture rejected by load_warm_start_checkpoint
+            with self.assertRaises(ValueError):
+                load_warm_start_checkpoint(
+                    base_s3d,
+                    evo_pre_ckpt,
+                    tower_kind=IndependentTowerKind.STRUCT_3D,
+                    model_cfg=s3d_cfg,
+                )
+
+            # 2. Run 3-epoch CPU warm-start (head_warmup_epochs=2 -> ep1/2 at 0.1x backbone LR, ep3 at 1.0x)
+            cpu_drop = ModalityDropoutConfig(msa_col_mask_prob=0.25, shallow_shell_drop_prob=0.5)
+            s3d_lw = replace(
+                V2LossWeights.for_tower(IndependentTowerKind.STRUCT_3D),
+                w_indel_hmm=1.0,
+                w_ins_aa=0.5,
+                w_unified_indel=0.25,
+                w_aux_phys_ddg=0.1,
+            )
+            s3d_tcfg = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=1,
+                epochs=3,
+                lr=1.0e-3,
+                lr_min=2.0e-5,
+                warmup_steps=0,
+                eval_every=1,
+                dev_eval_epochs=(),
+                amp="none",
+                num_workers=0,
+                seed=6101,
+                batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                dropout_cfg=cpu_drop,
+                loss_weights=s3d_lw,
+                optimizer_kind="adamw",
+                scheduler_kind="cosine",
+                warm_start_ckpt=str(s3d_pre_ckpt),
+                head_warmup_epochs=2,
+            )
+            s3d_out = td / "warm_s3d"
+            s3d_res = train_v2_model(
+                shards_dir=shard_dir,
+                out_dir=s3d_out,
+                model_cfg=s3d_cfg,
+                train_cfg=s3d_tcfg,
+                device=torch.device("cpu"),
+                warm_start_ckpt=s3d_pre_ckpt,
+            )
+            assert s3d_res["epochs_completed"] == 3
+            assert s3d_res["warm_start"] is not None
+            assert s3d_res["warm_start"]["weights_source"] == "ema"
+            s3d_rows = [json.loads(line) for line in (s3d_out / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(s3d_rows) == 3
+            for r in s3d_rows:
+                assert math.isfinite(r["train_loss"])
+                assert math.isfinite(r["train_terms"]["unified_indel_loss"])
+                assert r["eval"] is not None and "val_unified_indel_loss" in r["eval"]
+            assert abs((s3d_rows[0]["backbone_lr"] / s3d_rows[0]["lr"]) - 0.1) < 1.0e-6
+            assert abs((s3d_rows[1]["backbone_lr"] / s3d_rows[1]["lr"]) - 0.1) < 1.0e-6
+            assert abs((s3d_rows[2]["backbone_lr"] / s3d_rows[2]["lr"]) - 1.0) < 1.0e-6
+
+            evo_lw = replace(
+                V2LossWeights.for_tower(IndependentTowerKind.EVO_V4),
+                w_indel_hmm=1.0,
+                w_ins_aa=0.5,
+                w_unified_indel=0.25,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            evo_tcfg = V2TrainConfig(
+                tower_kind=IndependentTowerKind.EVO_V4,
+                val_fold=1,
+                epochs=3,
+                lr=1.0e-3,
+                lr_min=2.0e-5,
+                warmup_steps=0,
+                eval_every=1,
+                dev_eval_epochs=(),
+                amp="none",
+                num_workers=0,
+                seed=6102,
+                batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                dropout_cfg=cpu_drop,
+                loss_weights=evo_lw,
+                optimizer_kind="muon",
+                scheduler_kind="cosine",
+                pack_tokens=True,
+                pack_pad_multiple=64,
+                warm_start_ckpt=str(evo_pre_ckpt),
+                head_warmup_epochs=2,
+            )
+            evo_out = td / "warm_evo"
+            evo_res = train_v2_model(
+                shards_dir=shard_dir,
+                out_dir=evo_out,
+                model_cfg=evo_cfg,
+                train_cfg=evo_tcfg,
+                device=torch.device("cpu"),
+                warm_start_ckpt=evo_pre_ckpt,
+            )
+            assert evo_res["epochs_completed"] == 3
+            assert evo_res["warm_start"] is not None
+            evo_rows = [json.loads(line) for line in (evo_out / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(evo_rows) == 3
+            for r in evo_rows:
+                assert math.isfinite(r["train_loss"])
+                assert math.isfinite(r["train_terms"]["unified_indel_loss"])
+                assert r["eval"] is not None and "val_unified_indel_loss" in r["eval"]
+            assert abs((evo_rows[0]["backbone_lr"] / evo_rows[0]["lr"]) - 0.1) < 1.0e-6
+            assert abs((evo_rows[1]["backbone_lr"] / evo_rows[1]["lr"]) - 0.1) < 1.0e-6
+            assert abs((evo_rows[2]["backbone_lr"] / evo_rows[2]["lr"]) - 1.0) < 1.0e-6
+
+            # 3. Export warm-started dual-tower PVVEP05 binary with default_indel_mode="unified_mdi" & run eval_disjoint_dev
+            out_bin = td / "pvvep06_warm.pvvep"
+            meta = export_pvvep05_binary(
+                struct3d_checkpoints=[s3d_out / "best.pt"],
+                evo_checkpoints=[evo_out / "best.pt"],
+                out_path=out_bin,
+                default_indel_mode="unified_mdi",
+                parity_tol=5.0e-5,
+            )
+            assert meta["default_indel_mode"] == PVVEP05_INDEL_MODE_UNIFIED_MDI
+
+            # Build minimal synthetic dev_dir with s669, clinvar, and indels_dev.csv pointing to our pvvshd04 shards
+            dev_dir = td / "dev_v3_syn"
+            dev_dir.mkdir(parents=True)
+            shutil.copytree(shard_dir, dev_dir / "pvvshd04")
+            (dev_dir / "manifest.json").write_text(
+                json.dumps({"pvvshd01_shards_dir": "pvvshd04", "max_id_to_proteingym_overall": 0.15}),
+                encoding="utf-8",
+            )
+            from vep_train.constants import AA_ALPHABET
+
+            with PvvshdCorpus(shard_dir) as corpus:
+                prots = []
+                s669_rows = []
+                clin_rows = []
+                indel_rows = []
+                for i in range(min(4, len(corpus))):
+                    v = corpus[i]
+                    acc = v.accession
+                    seq = "".join(AA_ALPHABET[int(a)] for a in v.aa_u8)
+                    axis = "s669" if i < 2 else "clinvar"
+                    prots.append(f"{acc},{axis},G{i},P{i:05d},{len(seq)},1,1,fold_1_val,1,0.1,1,0.1")
+                    if axis == "s669":
+                        for pos0 in (5, 10, 15, 20):
+                            wt_c = seq[pos0]
+                            mut_c = AA_ALPHABET[(AA_ALPHABET.index(wt_c) + 1) % 20]
+                            s669_rows.append(f"{acc},{wt_c},{pos0 + 1},{mut_c},{float(pos0) * 0.1:.3f}")
+                    else:
+                        for idx_c, pos0 in enumerate((6, 11, 16, 21)):
+                            wt_c = seq[pos0]
+                            mut_c = AA_ALPHABET[(AA_ALPHABET.index(wt_c) + 2) % 20]
+                            clin_rows.append(f"{acc},G{i},{wt_c},{pos0 + 1},{mut_c},{idx_c % 2},2")
+                    # Add 4 in-frame indels (2 deletions, 1 insertion, 1 delins)
+                    indel_rows.append(f"{acc},G{i},4,5,,0,deletion")
+                    indel_rows.append(f"{acc},G{i},10,12,,1,deletion")
+                    indel_rows.append(f"{acc},G{i},15,15,AG,0,insertion")
+                    indel_rows.append(f"{acc},G{i},20,22,W,1,delins")
+
+            (dev_dir / "dev_proteins.csv").write_text(
+                "accession,axis,gene_or_protein,uniprot_ac,seq_len,has_3d,has_msa,pvvshd01_fold,is_fold_held_out,max_id_to_train_folds,is_unseen_strict,max_id_to_proteingym\n"
+                + "\n".join(prots) + "\n",
+                encoding="utf-8",
+            )
+            (dev_dir / "s669_disjoint.csv").write_text(
+                "accession,wt_aa,pos_1based,mut_aa,ddg_exp\n" + "\n".join(s669_rows) + "\n",
+                encoding="utf-8",
+            )
+            (dev_dir / "clinvar_disjoint_50.csv").write_text(
+                "accession,gene,wt_aa,pos_1based,mut_aa,label,star_tier\n" + "\n".join(clin_rows) + "\n",
+                encoding="utf-8",
+            )
+            (dev_dir / "indels_dev.csv").write_text(
+                "accession,gene,del_start,del_end,ins_aa,clinvar_label,indel_kind\n" + "\n".join(indel_rows) + "\n",
+                encoding="utf-8",
+            )
+
+            rep = evaluate_disjoint_dev(dev_dir=dev_dir, pvvep_path=out_bin)
+            assert rep["model"]["default_indel_mode"] == PVVEP05_INDEL_MODE_UNIFIED_MDI
+            assert rep["model"]["eval_indel_mode"] == "unified_mdi"
+            for r_name in ("3d_only", "msa_only", "3d_plus_msa"):
+                reg = rep["regimes"][r_name]
+                usd = reg["unified_scale_diagnostics"]
+                assert usd["indel_mode"] == "unified_mdi"
+                assert usd["substitution_quantiles"]["count"] > 0
+                assert math.isfinite(usd["substitution_quantiles"]["q50"])
+                assert usd["del1_quantiles"]["count"] > 0
+                assert math.isfinite(usd["del1_quantiles"]["q50"])
+                ind = reg["indels_dev"]
+                assert ind["indel_mode"] == "unified_mdi"
+                assert ind["num_variants"] == 16
+                assert ind["auroc_pooled"] is not None and math.isfinite(ind["auroc_pooled"])
+                assert ind["spearman_pooled"] is not None and math.isfinite(ind["spearman_pooled"])
+
+    def test_pvvep06_warm_start_crash_resume_mid_and_post_head_warmup(self) -> None:
+        """Crash-resume (--resume last.pt) on warm-started runs preserves split param groups & 0.1x -> 1.0x LR transition."""
+        from dataclasses import replace
+        from vep_train.model_v2 import EVO_V4_MODEL_ARCH
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            shard_dir = td / "shards"
+            specs = [(f"P{i:05d}", 36, 1 if i >= 8 else 0, 256.0) for i in range(10)]
+            _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=6200)
+            cpu_drop = ModalityDropoutConfig(msa_col_mask_prob=0.25, shallow_shell_drop_prob=0.5)
+
+            # Test BOTH AdamW (Struct3dTowerV3) and MuonWithAdamW (EvoTowerV4)
+            cases = [
+                (
+                    "s3d_adamw",
+                    IndependentTowerKind.STRUCT_3D,
+                    STRUCT3D_V3_MODEL_ARCH,
+                    Struct3dTowerV3Config.for_hidden_dim(
+                        hidden_dim=32, num_layers=1, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8
+                    ),
+                    "adamw",
+                    False,
+                    replace(V2LossWeights.for_tower(IndependentTowerKind.STRUCT_3D), w_unified_indel=0.25),
+                ),
+                (
+                    "evo_muon",
+                    IndependentTowerKind.EVO_V4,
+                    EVO_V4_MODEL_ARCH,
+                    EvoTowerV4Config.for_hidden_dim(
+                        hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
+                        use_gauss_dca_skip=False, use_priv3d_aux=False,
+                    ),
+                    "muon",
+                    True,
+                    replace(
+                        V2LossWeights.for_tower(IndependentTowerKind.EVO_V4),
+                        w_unified_indel=0.25,
+                        w_aux_interface=0.0,
+                        w_aux_func_sites=0.0,
+                        w_aux_dynamics=0.0,
+                        w_aux_pvtopo=0.0,
+                        w_aux_phylo_rate=0.0,
+                    ),
+                ),
+            ]
+            for tag, tower_kind, arch_str, mcfg, opt_kind, pack_flag, lw in cases:
+                with self.subTest(case=tag):
+                    torch.manual_seed(6201)
+                    base_model = Struct3dTowerV3(mcfg) if tower_kind is IndependentTowerKind.STRUCT_3D else EvoTowerV4(mcfg)
+                    pre_ckpt = td / f"pre_{tag}.pt"
+                    torch.save(
+                        {
+                            "model_arch": arch_str,
+                            "tower_kind": tower_kind.value,
+                            "epoch": 45,
+                            "model_config": mcfg.to_dict(),
+                            "model_state_dict": base_model.state_dict(),
+                            "ema_state_dict": base_model.state_dict(),
+                        },
+                        pre_ckpt,
+                    )
+                    run_dir = td / f"run_{tag}"
+
+                    # Stage 1: Warm-start for 1 epoch (with head_warmup_epochs=2 -> mid-warmup)
+                    cfg_ep1 = V2TrainConfig(
+                        tower_kind=tower_kind,
+                        val_fold=1,
+                        epochs=1,
+                        lr=1.0e-3,
+                        lr_min=2.0e-5,
+                        warmup_steps=0,
+                        eval_every=1,
+                        dev_eval_epochs=(),
+                        amp="none",
+                        num_workers=0,
+                        seed=6202,
+                        batch=TokenBatchConfig(max_tokens=1024, max_batch_size=4, eval_max_tokens=1024),
+                        dropout_cfg=cpu_drop,
+                        loss_weights=lw,
+                        optimizer_kind=opt_kind,
+                        scheduler_kind="cosine",
+                        pack_tokens=pack_flag,
+                        pack_pad_multiple=64,
+                        warm_start_ckpt=str(pre_ckpt),
+                        head_warmup_epochs=2,
+                    )
+                    res1 = train_v2_model(
+                        shards_dir=shard_dir,
+                        out_dir=run_dir,
+                        model_cfg=mcfg,
+                        train_cfg=cfg_ep1,
+                        device=torch.device("cpu"),
+                        warm_start_ckpt=pre_ckpt,
+                    )
+                    assert res1["epochs_completed"] == 1
+
+                    # Stage 2: Resume mid-warmup (epoch 1 -> 2, warm_start_ckpt=None on resume!)
+                    cfg_ep2 = replace(cfg_ep1, epochs=2, warm_start_ckpt=None)
+                    res2 = train_v2_model(
+                        shards_dir=shard_dir,
+                        out_dir=run_dir,
+                        model_cfg=mcfg,
+                        train_cfg=cfg_ep2,
+                        device=torch.device("cpu"),
+                        resume_path=run_dir / "last.pt",
+                    )
+                    assert res2["epochs_completed"] == 2
+                    rows2 = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    assert len(rows2) == 2
+                    assert abs((rows2[0]["backbone_lr"] / rows2[0]["lr"]) - 0.1) < 1.0e-6
+                    assert abs((rows2[1]["backbone_lr"] / rows2[1]["lr"]) - 0.1) < 1.0e-6
+
+                    # Stage 3: Resume post-warmup (epoch 2 -> 3, verifying smooth transition to 1.0x backbone LR!)
+                    cfg_ep3 = replace(cfg_ep1, epochs=3, warm_start_ckpt=None)
+                    res3 = train_v2_model(
+                        shards_dir=shard_dir,
+                        out_dir=run_dir,
+                        model_cfg=mcfg,
+                        train_cfg=cfg_ep3,
+                        device=torch.device("cpu"),
+                        resume_path=run_dir / "last.pt",
+                    )
+                    assert res3["epochs_completed"] == 3
+                    rows3 = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    assert len(rows3) == 3
+                    assert abs((rows3[0]["backbone_lr"] / rows3[0]["lr"]) - 0.1) < 1.0e-6
+                    assert abs((rows3[1]["backbone_lr"] / rows3[1]["lr"]) - 0.1) < 1.0e-6
+                    assert abs((rows3[2]["backbone_lr"] / rows3[2]["lr"]) - 1.0) < 1.0e-6
+                    for r in rows3:
+                        assert math.isfinite(r["train_loss"])
+                        assert math.isfinite(r["train_terms"]["unified_indel_loss"])
+
+    def test_pvvep06_unified_indel_insertion_grad_packed_boundary_and_anticopy(self) -> None:
+        """1-site insertion SmoothL1: grads to ch 0/2/3 + right neighbor, zero packed cross-protein bleed, anti_copy."""
+        from vep_train.model_v2 import (
+            _compute_same_protein_right_idx_packed,
+            _compute_same_protein_right_idx_padded,
+            _compute_unified_mdi_1site_indel_loss,
+        )
+
+        # 1. Direct packed boundary & gradient test: 2 proteins packed [0..5) and [5..10) + 2 tail pad slots [10..12)
+        n_pad = 12
+        res_mask = torch.tensor([True] * 10 + [False] * 2, dtype=torch.bool)
+        batch_id = torch.tensor([0] * 5 + [1] * 5 + [2] * 2, dtype=torch.long)
+        right_packed = _compute_same_protein_right_idx_packed(res_mask, batch_id)
+        assert right_packed.tolist() == [1, 2, 3, 4, 4, 6, 7, 8, 9, 9, 10, 11]
+
+        # Padded boundary check with varying protein lengths (L0=3, L1=5)
+        rm_pad = torch.tensor(
+            [[True, True, True, False, False], [True, True, True, True, True]], dtype=torch.bool
+        )
+        right_pad = _compute_same_protein_right_idx_padded(rm_pad)
+        assert right_pad.tolist() == [[1, 2, 2, 3, 4], [1, 2, 3, 4, 4]]
+
+        torch.manual_seed(6300)
+        hmm_logits = torch.randn((n_pad, 4), dtype=torch.float32, requires_grad=True)
+        wt_cond = torch.randn((n_pad, 20), dtype=torch.float32, requires_grad=True)
+        sigma_t = torch.full((n_pad,), 1.8, dtype=torch.float32)
+        wt_aa = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 20], dtype=torch.long)
+        hmm_raw = torch.full((n_pad, 4), 0.15, dtype=torch.float32)
+        hmm_raw[:, 2] = 0.08
+        hmm_raw[:, 3] = 0.35
+        hmm_valid = torch.full((n_pad,), 0x0F, dtype=torch.long)
+        deep_aa = torch.softmax(torch.randn((n_pad, 20), dtype=torch.float32), dim=-1)
+        deep_v = res_mask.clone()
+
+        # (a) Active ONLY at interior site i=2 (right=3): verify grads flow to hmm ch 0, 2, 3 AND wt_cond[2] & wt_cond[3]!
+        base_ok_int = torch.zeros((n_pad,), dtype=torch.bool)
+        base_ok_int[2] = True
+        loss_int = _compute_unified_mdi_1site_indel_loss(
+            indel_hmm_logits=hmm_logits,
+            wt_cond=wt_cond,
+            sigma_t=sigma_t,
+            wt_aa=wt_aa,
+            indel_hmm_raw=hmm_raw,
+            indel_hmm_valid=hmm_valid,
+            deep_aa_raw=deep_aa,
+            indel_base_ok=base_ok_int,
+            deep_v=deep_v,
+            right_idx=right_packed,
+        )
+        assert math.isfinite(float(loss_int.item())) and float(loss_int.item()) > 0.0
+        loss_int.backward()
+        assert hmm_logits.grad is not None and wt_cond.grad is not None
+        # Channels 0 (p_MD), 2 (p_MI), 3 (p_II) must have non-zero grad at site 2; channel 1 (p_DD) must be 0!
+        assert float(hmm_logits.grad[2, 0].abs().item()) > 0.0
+        assert float(hmm_logits.grad[2, 1].abs().item()) == 0.0
+        assert float(hmm_logits.grad[2, 2].abs().item()) > 0.0
+        assert float(hmm_logits.grad[2, 3].abs().item()) > 0.0
+        # Both site i=2 AND right neighbor i=3 must receive cond_logits grad; site 4 must be 0!
+        assert float(wt_cond.grad[2].abs().sum().item()) > 0.0
+        assert float(wt_cond.grad[3].abs().sum().item()) > 0.0
+        assert float(wt_cond.grad[4].abs().sum().item()) == 0.0
+
+        # (b) Active ONLY at protein-0 boundary site i=4 (next index 5 is protein 1!): ZERO bleed into index 5!
+        hmm_logits.grad = None
+        wt_cond.grad = None
+        base_ok_bnd = torch.zeros((n_pad,), dtype=torch.bool)
+        base_ok_bnd[4] = True
+        loss_bnd = _compute_unified_mdi_1site_indel_loss(
+            indel_hmm_logits=hmm_logits,
+            wt_cond=wt_cond,
+            sigma_t=sigma_t,
+            wt_aa=wt_aa,
+            indel_hmm_raw=hmm_raw,
+            indel_hmm_valid=hmm_valid,
+            deep_aa_raw=deep_aa,
+            indel_base_ok=base_ok_bnd,
+            deep_v=deep_v,
+            right_idx=right_packed,
+        )
+        loss_bnd.backward()
+        assert wt_cond.grad is not None
+        assert float(wt_cond.grad[4].abs().sum().item()) > 0.0
+        assert float(wt_cond.grad[5].abs().sum().item()) == 0.0, "Packed boundary bled gradient into next protein!"
+
+        # Perturbing protein-1 index 5 targets/logits must leave protein-0 boundary loss bit-identical
+        deep_aa_pert = deep_aa.clone()
+        deep_aa_pert[5] = torch.full((20,), 1.0 / 20.0)
+        wt_cond_pert = wt_cond.detach().clone()
+        wt_cond_pert[5] = wt_cond_pert[5] * -7.0 + 3.0
+        loss_bnd_pert = _compute_unified_mdi_1site_indel_loss(
+            indel_hmm_logits=hmm_logits.detach(),
+            wt_cond=wt_cond_pert,
+            sigma_t=sigma_t,
+            wt_aa=wt_aa,
+            indel_hmm_raw=hmm_raw,
+            indel_hmm_valid=hmm_valid,
+            deep_aa_raw=deep_aa_pert,
+            indel_base_ok=base_ok_bnd,
+            deep_v=deep_v,
+            right_idx=right_packed,
+        )
+        self.assertAlmostEqual(float(loss_bnd.item()), float(loss_bnd_pert.item()), places=6)
+
+        # 2. EvoTowerV4 end-to-end: anti_copy_mask blocks BOTH deletion & insertion channels (0, 2, 3) when unmasked,
+        #    and enables non-zero grads to channels 0, 2, 3 when masked.
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_dir = Path(tmp) / "shards"
+            specs = [(f"P{i:05d}", 32, 0, 256.0) for i in range(4)]
+            _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=6301)
+            drop_cfg = ModalityDropoutConfig(msa_col_mask_prob=0.35, shallow_shell_drop_prob=0.5)
+            evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
+                use_gauss_dca_skip=False, use_priv3d_aux=False,
+            )
+            with PvvshdCorpus(shard_dir) as corpus:
+                evo_items = [
+                    build_evo_v4_sample_numpy(
+                        corpus[i], is_training=True, model_cfg=evo_cfg, dropout_cfg=drop_cfg,
+                        rng=np.random.default_rng(300 + i), decoupled_masking=True, masked_view_prob=1.0,
+                    )
+                    for i in range(3)
+                ]
+            batch_pk = collate_evo_v4_packed(evo_items, pad_multiple=64)
+            batch_pk["indel_hmm_valid"] = torch.full_like(batch_pk["indel_hmm_valid"], 0x0F)
+            batch_pk["indel_hmm_trans"] = torch.full_like(batch_pk["indel_hmm_trans"], 0.14)
+            batch_pk["deep_msa_valid"] = batch_pk["res_mask"].clone()
+            batch_pk["deep_aa_target"] = torch.full_like(batch_pk["deep_aa_target"], 1.0 / 20.0)
+            batch_pk["aux_site_flags"] = batch_pk["aux_site_flags"] | int(ResidueAuxBits.HAS_MSA_COL)
+            batch_pk["is_masked_view"] = torch.ones_like(batch_pk["is_masked_view"])
+
+            lw_uni = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=0.0,
+                w_indel_hmm=0.0,
+                w_ins_aa=0.0,
+                w_unified_indel=1.0,
+                w_gauge_l2=0.0,
+                msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            torch.manual_seed(6302)
+            evo_model = EvoTowerV4(evo_cfg)
+
+            # Unmasked non-superres: strict zero loss & zero grad on all HMM channels
+            b_unm = dict(batch_pk)
+            b_unm["msa_col_masked"] = torch.zeros_like(batch_pk["msa_col_masked"])
+            b_unm["is_superres_tier"] = torch.zeros_like(batch_pk["is_superres_tier"])
+            out_unm = evo_model(b_unm, return_aux=False)
+            bd_unm = compute_evo_v4_losses(out_unm, b_unm, lw_uni, decoupled_masking=True)
+            assert float(bd_unm.unified_indel_loss.item()) == 0.0
+            evo_model.zero_grad()
+            bd_unm.total.backward()
+            g_unm = evo_model.head_indel_hmm.weight.grad
+            assert g_unm is None or float(g_unm.abs().sum().item()) == 0.0
+
+            # Masked columns: non-zero gradients on channels 0, 2, 3 (and zero on channel 1!)
+            b_msk = dict(batch_pk)
+            b_msk["msa_col_masked"] = batch_pk["res_mask"].clone()
+            out_msk = evo_model(b_msk, return_aux=False)
+            bd_msk = compute_evo_v4_losses(out_msk, b_msk, lw_uni, decoupled_masking=True)
+            assert float(bd_msk.unified_indel_loss.item()) > 0.0
+            evo_model.zero_grad()
+            bd_msk.total.backward()
+            g_w = evo_model.head_indel_hmm.weight.grad
+            assert g_w is not None
+            assert float(g_w[0].abs().sum().item()) > 0.0
+            assert float(g_w[1].abs().sum().item()) == 0.0
+            assert float(g_w[2].abs().sum().item()) > 0.0
+            assert float(g_w[3].abs().sum().item()) > 0.0
 
 
 if __name__ == "__main__":

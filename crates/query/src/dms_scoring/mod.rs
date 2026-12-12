@@ -114,22 +114,26 @@ impl DmsTrackKind {
     }
 }
 
-/// Closed 2-variant indel scoring mode for [`DmsScoringBackend::NeuralPvvep`]
-/// (`INV-VEP-INDEL-HYBRID-1`).
+/// Closed 3-variant indel scoring mode for [`DmsScoringBackend::NeuralPvvep`]
+/// (`INV-VEP-INDEL-HYBRID-1`, `INV-V60-UNIFIED-SCALE-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VepIndelScoringMode {
-    /// Pure `PVVEP01` Potts Hamiltonian (`score_indel_edit`) with zero analytical indel terms.
+    /// Pure `PVVEP01` / `PVVEP05` Potts `S2` Hamiltonian with zero analytical indel terms.
     PurePotts = 1,
-    /// Hybrid fusion of `PVVEP01` Potts Hamiltonian (nats) + canonical Durbin Profile-HMM
-    /// & 3D structural indel physics (`indel_3d`, converted from bits via `LN_2`).
+    /// Hybrid fusion of `PVVEP01` / `PVVEP05` `S2` Potts Hamiltonian (nats) + canonical Durbin
+    /// Profile-HMM & 3D structural indel physics (`indel_3d`, converted from bits via `LN_2`).
     /// Locked as default after clearing the `>= +0.02` AUROC evidence gate on the strictly
     /// `<30%`-ID disjoint `ClinVar` indels dev panel (`+0.067..+0.073` AUROC Dual/MSA-only,
     /// `+0.045..+0.053` AUROC 3D-only).
     #[default]
     Hybrid = 2,
+    /// `PVVEP06` unified `M/D/I` + normalized Potts generative log-odds in `nats`
+    /// (`0` bolt-on `2.0 * analytical_bits`).
+    UnifiedMdi = 3,
 }
 
+const _: () = assert!(core::mem::size_of::<VepIndelScoringMode>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<VepIndelScoringMode>>() == 1);
 
 impl VepIndelScoringMode {
@@ -139,6 +143,7 @@ impl VepIndelScoringMode {
         match self {
             Self::PurePotts => "pure-potts",
             Self::Hybrid => "hybrid",
+            Self::UnifiedMdi => "unified-mdi",
         }
     }
 

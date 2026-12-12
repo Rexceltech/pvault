@@ -78,12 +78,15 @@ from .constants import (
     PVVEP05_DEFAULT_PSSM_SKIP_EPS,
     PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
     PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP05_DEFAULT_RMS_EPS,
+    PVVEP05_DEFAULT_RMS_MIN_SCALE,
     PVVEP05_EVO_EDGE_SCALAR_DIM,
     PVVEP05_EVO_NODE_IN_DIM,
     PVVEP05_EVO_SKIP_GATE_IN_DIM,
     PVVEP05_STRUCT3D_BASE_NODE_DIM,
     PVVEP05_STRUCT3D_GNM_DIM,
     PVVEP05_STRUCT3D_NODE_IN_DIM,
+    PVVEP05_UNIFIED_MDI_PROB_EPS,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -248,6 +251,7 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
     "aux_dssp_ss",
     "aux_gnm_dynamics",
     "aux_phys_ddg",
+    "unified_indel_loss",
 )
 
 
@@ -3510,6 +3514,7 @@ class V2LossWeights:
     w_deep_msa_kl: float = 1.0
     w_indel_hmm: float = 0.25
     w_ins_aa: float = 0.15
+    w_unified_indel: float = 0.0
     w_gauge_l2: float = 1.0e-4
     # Optional asymmetric Potts L2 overrides (matching v1.2/Phase-1: w_h_l2=1e-3, w_j_l2=2e-2).
     # When None, falls back to symmetric `w_gauge_l2`.
@@ -3638,6 +3643,7 @@ class V2LossBreakdown:
     aux_dssp_ss: Tensor
     aux_gnm_dynamics: Tensor | None = None
     aux_phys_ddg: Tensor | None = None
+    unified_indel_loss: Tensor | None = None
 
     def as_detached_tensor(self) -> Tensor:
         z = self.total.detach() * 0.0
@@ -3661,6 +3667,7 @@ class V2LossBreakdown:
                 self.aux_dssp_ss.detach(),
                 self.aux_gnm_dynamics.detach() if self.aux_gnm_dynamics is not None else z,
                 self.aux_phys_ddg.detach() if self.aux_phys_ddg is not None else z,
+                self.unified_indel_loss.detach() if self.unified_indel_loss is not None else z,
             ]
         ).to(torch.float32)
 
@@ -3671,6 +3678,156 @@ class V2LossBreakdown:
 
 def _zero_grad_scalar(ref: Tensor) -> Tensor:
     return ref.sum() * 0.0
+
+
+_LOG_UNIF_20_F32: float = -math.log(float(NUM_AA_CHANNELS))
+_LOG_UNIF_20_F64: float = -math.log(float(NUM_AA_CHANNELS))
+
+
+def _compute_same_protein_right_idx_padded(res_mask: Tensor) -> Tensor:
+    """Returns `[B, L]` right-neighbor index `min(i + 1, L_b - 1)` strictly within each protein's valid residues."""
+    bsz, seq_len = res_mask.shape
+    if seq_len == 0:
+        return torch.zeros((bsz, 0), device=res_mask.device, dtype=torch.long)
+    idx = torch.arange(seq_len, device=res_mask.device, dtype=torch.long)
+    next_idx = (idx + 1).clamp_max(seq_len - 1)
+    same_next = (idx + 1 < seq_len).unsqueeze(0) & res_mask & res_mask[:, next_idx]
+    return torch.where(
+        same_next,
+        next_idx.unsqueeze(0).expand(bsz, seq_len),
+        idx.unsqueeze(0).expand(bsz, seq_len),
+    )
+
+
+def _compute_same_protein_right_idx_packed(res_mask: Tensor, batch_id: Tensor) -> Tensor:
+    """Returns `[N_pad]` right-neighbor index strictly within the same protein (`batch_id`), zero cross-protein bleed."""
+    n_pad = int(res_mask.shape[0])
+    if n_pad == 0:
+        return torch.zeros((0,), device=res_mask.device, dtype=torch.long)
+    idx = torch.arange(n_pad, device=res_mask.device, dtype=torch.long)
+    next_idx = (idx + 1).clamp_max(n_pad - 1)
+    same_next = (
+        (idx + 1 < n_pad)
+        & res_mask
+        & res_mask.index_select(0, next_idx)
+        & (batch_id == batch_id.index_select(0, next_idx))
+    )
+    return torch.where(same_next, next_idx, idx)
+
+
+def _compute_unified_mdi_1site_indel_loss(
+    *,
+    indel_hmm_logits: Tensor,  # [..., 4] fp32 ([M->D, D->D, M->I, I->I])
+    wt_cond: Tensor,  # [..., 20] fp32 (exact WT conditional logits)
+    sigma_t: Tensor,  # [...] fp32 (per-protein RMS scale)
+    wt_aa: Tensor,  # [...] long
+    indel_hmm_raw: Tensor,  # [..., 4] fp32 (empirical [p_MD, p_DD, p_MI, p_II])
+    indel_hmm_valid: Tensor,  # [...] long bitmask (bits 0..3)
+    deep_aa_raw: Tensor,  # [..., 20] fp32 (empirical deep AA dist)
+    indel_base_ok: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
+    deep_v: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
+    right_idx: Tensor,  # [...] long (same-protein right neighbor: min(i+1, L_b-1))
+    eps: float = PVVEP05_UNIFIED_MDI_PROB_EPS,
+) -> Tensor:
+    """Differentiable 1-site `UnifiedMdi` deletion + insertion log-odds SmoothL1 loss (`INV-V60-TRAIN-2`).
+
+    Deletion (channel 0: `p_MD`, masked on `indel_base_ok & (bit0) & deep_v & wt_valid`):
+      pred = log(p_MD / (1 - p_MD)) - (ell_i(wt_i) - log(1/20))
+      tgt  = log(p_MD_msa / (1 - p_MD_msa)) - (log(P_deep(wt_i)) - log(1/20))
+
+    Insertion (channels 0, 2, 3: `p_MD, p_MI, p_II`, masked on `indel_base_ok & (bit0&bit2&bit3) & deep_v[i] & deep_v[right] & wt_valid[i] & wt_valid[right]`):
+      pred = log(p_MI) + log(1 - p_II) - log(1 - p_MD) - c_junc[i]
+      tgt  = log(p_MI_msa) + log(1 - p_II_msa) - log(1 - p_MD_msa) - c_junc_msa[i]
+      where `c_junc[i] = 0.5 * (c_site[i] + c_site[right])` strictly within the same protein.
+    """
+    wt_valid = (wt_aa >= 0) & (wt_aa < NUM_AA_CHANNELS)
+    bit_md = (indel_hmm_valid & 1) != 0
+    bit_mi = (indel_hmm_valid & 4) != 0
+    bit_ii = (indel_hmm_valid & 8) != 0
+    fin_md = torch.isfinite(indel_hmm_raw[..., 0])
+    fin_mi = torch.isfinite(indel_hmm_raw[..., 2])
+    fin_ii = torch.isfinite(indel_hmm_raw[..., 3])
+
+    del_mask = indel_base_ok & bit_md & deep_v & wt_valid & fin_md
+    deep_v_right = torch.gather(deep_v, dim=-1, index=right_idx)
+    wt_valid_right = torch.gather(wt_valid, dim=-1, index=right_idx)
+    ins_mask = (
+        indel_base_ok
+        & bit_md
+        & bit_mi
+        & bit_ii
+        & deep_v
+        & deep_v_right
+        & wt_valid
+        & wt_valid_right
+        & fin_md
+        & fin_mi
+        & fin_ii
+    )
+
+    has_del = bool(del_mask.any())
+    has_ins = bool(ins_mask.any())
+    if (not has_del) and (not has_ins):
+        return _zero_grad_scalar(indel_hmm_logits) + _zero_grad_scalar(wt_cond)
+
+    safe_wt = torch.where(wt_valid, wt_aa, torch.zeros_like(wt_aa))
+    inv_sig = (1.0 / sigma_t.clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE)).unsqueeze(-1)
+    ell_norm = F.log_softmax(wt_cond * inv_sig, dim=-1)
+    ell_wt = torch.gather(ell_norm, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+    c_site_pred = ell_wt - _LOG_UNIF_20_F32
+
+    deep_aa_wt = torch.gather(deep_aa_raw, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+    p_deep_wt = torch.where(
+        wt_valid & deep_v,
+        deep_aa_wt,
+        torch.full_like(deep_aa_wt, 1.0 / float(NUM_AA_CHANNELS)),
+    ).clamp(float(eps), 1.0)
+    c_site_tgt = torch.log(p_deep_wt) - _LOG_UNIF_20_F32
+
+    p_md_pred = torch.sigmoid(indel_hmm_logits[..., 0]).clamp(float(eps), 1.0 - float(eps))
+    half = torch.full_like(p_md_pred, 0.5)
+
+    del_loss: Tensor | None = None
+    if has_del:
+        pred_del_lo = (torch.log(p_md_pred) - torch.log(1.0 - p_md_pred)) - c_site_pred
+        p_md_tgt = torch.where(del_mask, indel_hmm_raw[..., 0], half).clamp(float(eps), 1.0 - float(eps))
+        tgt_del_lo = (torch.log(p_md_tgt) - torch.log(1.0 - p_md_tgt)) - c_site_tgt
+        del_lmap = F.smooth_l1_loss(pred_del_lo, tgt_del_lo.detach(), beta=1.0, reduction="none")
+        df = del_mask.to(torch.float32)
+        del_loss = (del_lmap * df).sum() / df.sum().clamp_min(1.0)
+
+    ins_loss: Tensor | None = None
+    if has_ins:
+        c_junc_pred = 0.5 * (c_site_pred + torch.gather(c_site_pred, dim=-1, index=right_idx))
+        c_junc_tgt = 0.5 * (c_site_tgt + torch.gather(c_site_tgt, dim=-1, index=right_idx))
+        p_mi_pred = torch.sigmoid(indel_hmm_logits[..., 2]).clamp(float(eps), 1.0 - float(eps))
+        p_ii_pred = torch.sigmoid(indel_hmm_logits[..., 3]).clamp(float(eps), 1.0 - float(eps))
+        pred_ins_lo = (
+            torch.log(p_mi_pred) + torch.log(1.0 - p_ii_pred) - torch.log(1.0 - p_md_pred) - c_junc_pred
+        )
+        p_md_ins_tgt = torch.where(ins_mask, indel_hmm_raw[..., 0], half).clamp(float(eps), 1.0 - float(eps))
+        p_mi_ins_tgt = torch.where(ins_mask, indel_hmm_raw[..., 2], half).clamp(float(eps), 1.0 - float(eps))
+        p_ii_ins_tgt = torch.where(ins_mask, indel_hmm_raw[..., 3], half).clamp(float(eps), 1.0 - float(eps))
+        tgt_ins_lo = (
+            torch.log(p_mi_ins_tgt)
+            + torch.log(1.0 - p_ii_ins_tgt)
+            - torch.log(1.0 - p_md_ins_tgt)
+            - c_junc_tgt
+        )
+        ins_lmap = F.smooth_l1_loss(pred_ins_lo, tgt_ins_lo.detach(), beta=1.0, reduction="none")
+        inf = ins_mask.to(torch.float32)
+        ins_loss = (ins_lmap * inf).sum() / inf.sum().clamp_min(1.0)
+
+    if del_loss is not None and ins_loss is not None:
+        return 0.5 * (del_loss + ins_loss)
+    if del_loss is not None:
+        return del_loss
+    assert ins_loss is not None
+    return ins_loss
+
+
+# Backwards-compatible alias
+_compute_unified_mdi_1site_del_loss = _compute_unified_mdi_1site_indel_loss
 
 
 def compute_v2_tower_losses(
@@ -3886,6 +4043,29 @@ def compute_v2_tower_losses(
             ins_aa_kl = (ins_kl_site * ivf).sum() / ivf.sum().clamp_min(1.0)
         else:
             ins_aa_kl = _zero_grad_scalar(ins_aa_logits)
+
+        # 5b. Differentiable 1-site UnifiedMdi deletion + insertion log-odds consistency loss (`INV-V60-TRAIN-2`)
+        if weights.w_unified_indel > 0.0:
+            z_u = wt_cond - wt_cond.mean(dim=-1, keepdim=True)
+            sq_u = (z_u * z_u).mean(dim=-1)
+            rf_u = res_mask.to(torch.float32)
+            mean_sq_u = (sq_u * rf_u).sum(dim=-1) / rf_u.sum(dim=-1).clamp_min(1.0)
+            sigma_u = torch.sqrt(mean_sq_u + PVVEP05_DEFAULT_RMS_EPS).clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE)
+            right_idx_u = _compute_same_protein_right_idx_padded(res_mask)
+            unified_indel_loss = _compute_unified_mdi_1site_indel_loss(
+                indel_hmm_logits=indel_hmm_logits,
+                wt_cond=wt_cond,
+                sigma_t=sigma_u.unsqueeze(1).expand_as(aa_u8),
+                wt_aa=aa_u8,
+                indel_hmm_raw=indel_hmm_raw,
+                indel_hmm_valid=indel_hmm_v_u8,
+                deep_aa_raw=deep_aa_raw,
+                indel_base_ok=indel_base_ok,
+                deep_v=deep_valid,
+                right_idx=right_idx_u,
+            )
+        else:
+            unified_indel_loss = _zero_grad_scalar(indel_hmm_logits)
 
         # 6. Potts Gauge L2 (`h_i` over valid query residues + pre-shrink `J_ij` over reciprocal query edges)
         eff_w_h = weights.effective_w_h_l2
@@ -4129,6 +4309,7 @@ def compute_v2_tower_losses(
             + weights.w_deep_msa_kl * deep_msa_kl
             + weights.w_indel_hmm * indel_hmm_bce
             + weights.w_ins_aa * ins_aa_kl
+            + weights.w_unified_indel * unified_indel_loss
             + weighted_gauge_l2
             + weighted_h_gnn_l2
             + weighted_unmasked_wt_kl
@@ -4159,6 +4340,7 @@ def compute_v2_tower_losses(
             aux_burial_hse=aux_burial_hse,
             aux_dssp_ss=aux_dssp_ss,
             aux_phys_ddg=aux_phys_ddg,
+            unified_indel_loss=unified_indel_loss,
         )
 
 
@@ -7026,6 +7208,7 @@ def compute_evo_v4_losses(
         num_proteins = int(batch["num_proteins"])
         res_mask_raw = batch["res_mask"].to(device=device, dtype=torch.bool)
         aux_flags_b = batch["aux_flags"].to(device=device, dtype=torch.long)  # [B]
+        has_msa_b = batch["has_msa"].to(device=device, dtype=torch.bool)  # [B]
         is_superres_b = batch["is_superres_tier"].to(device=device, dtype=torch.bool)  # [B]
         is_masked_view_b = batch["is_masked_view"].to(device=device, dtype=torch.bool)  # [B]
         homolog_valid_b = batch["homolog_valid"].to(device=device, dtype=torch.bool)  # [B, K_hom]
@@ -7047,6 +7230,7 @@ def compute_evo_v4_losses(
             gdca_v = batch["gdca_v"].to(device=device, dtype=torch.long)
             gdca_j = batch["gdca_j"].to(device=device, dtype=torch.float32)
 
+            aa_u8 = batch["aa_u8"].to(device=device, dtype=torch.long)
             homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long)  # [K_hom, N_pad]
             deep_aa = batch["deep_aa_target"].to(device=device, dtype=torch.float32)
             deep_msa_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool)
@@ -7096,6 +7280,7 @@ def compute_evo_v4_losses(
             gdca_j = batch["gdca_j"].to(device=device, dtype=torch.float32)
 
             # [B, K_hom, L] -> [K_hom, B*L]
+            aa_u8 = batch["aa_u8"].to(device=device, dtype=torch.long).reshape(n_pad)
             homolog_aa = batch["homolog_aa_u8"].to(device=device, dtype=torch.long).transpose(0, 1).reshape(-1, n_pad)
             deep_aa = batch["deep_aa_target"].to(device=device, dtype=torch.float32).reshape(n_pad, NUM_AA_CHANNELS)
             deep_msa_valid = batch["deep_msa_valid"].to(device=device, dtype=torch.bool).reshape(n_pad)
@@ -7127,6 +7312,8 @@ def compute_evo_v4_losses(
         # Broadcast protein-level flags onto [N_pad] using tail-safe [B+1] lookup
         aux_flags_ext = torch.cat([aux_flags_b, torch.zeros((1,), device=device, dtype=torch.long)], dim=0)
         aux_flags_n = aux_flags_ext.index_select(0, batch_id)
+        has_msa_ext = torch.cat([has_msa_b, torch.zeros((1,), device=device, dtype=torch.bool)], dim=0)
+        has_msa_n = has_msa_ext.index_select(0, batch_id)
         superres_ext = torch.cat([is_superres_b, torch.zeros((1,), device=device, dtype=torch.bool)], dim=0)
         is_superres_n = superres_ext.index_select(0, batch_id)
         mv_ext = torch.cat([is_masked_view_b, torch.zeros((1,), device=device, dtype=torch.bool)], dim=0)
@@ -7231,6 +7418,66 @@ def compute_evo_v4_losses(
                 ins_aa_kl = zero
         else:
             ins_aa_kl = zero
+
+        # 3b. Differentiable 1-site UnifiedMdi deletion + insertion log-odds consistency loss (`INV-V2-ANTI-COPY-3` + `INV-V60-TRAIN-2`)
+        if weights.w_unified_indel > 0.0:
+            has_msa_col_u = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
+            indel_base_ok_u = indel_scope & has_msa_n & has_msa_col_u & anti_copy
+            deep_v_u = kl_view_mask & deep_msa_valid & anti_copy & has_msa_n & torch.all(torch.isfinite(deep_aa), dim=-1)
+            any_valid_u = (
+                indel_base_ok_u
+                & ((indel_hmm_valid & 1) != 0)
+                & deep_v_u
+                & (aa_u8 >= 0)
+                & (aa_u8 < NUM_AA_CHANNELS)
+                & torch.isfinite(indel_hmm_trans[:, 0])
+            )
+            if bool(any_valid_u.any()):
+                wt_cond_u = _packed_lowrank_and_gdca_cond_logits(
+                    h_i=h_i,
+                    j_u_dc=outputs.j_u_dc.to(torch.float32),
+                    j_c_p=outputs.j_c_p.to(torch.float32),
+                    pair_u=pair_u,
+                    pair_v=pair_v,
+                    seqs=aa_u8.unsqueeze(0),
+                    res_mask=res_mask,
+                    hopfield_w=hopfield_w,
+                    hopfield_gamma_eff=outputs.hopfield_gamma_eff,
+                    batch_id=batch_id,
+                    num_proteins=num_proteins,
+                    gdca_u=gdca_u if outputs.gdca_pair_scale_eff is not None else None,
+                    gdca_v=gdca_v if outputs.gdca_pair_scale_eff is not None else None,
+                    gdca_j=gdca_j if outputs.gdca_pair_scale_eff is not None else None,
+                    gdca_scale_eff=outputs.gdca_pair_scale_eff,
+                )[0]  # [N_pad, 20]
+                rm_fu = res_mask.to(torch.float32)
+                z_u = wt_cond_u - wt_cond_u.mean(dim=-1, keepdim=True)
+                sq_u = (z_u * z_u).mean(dim=-1) * rm_fu
+                sq_sum_b = torch.zeros((num_proteins + 1,), device=device, dtype=torch.float32)
+                cnt_b = torch.zeros((num_proteins + 1,), device=device, dtype=torch.float32)
+                sq_sum_b.index_add_(0, batch_id, sq_u)
+                cnt_b.index_add_(0, batch_id, rm_fu)
+                sigma_b = torch.sqrt(
+                    sq_sum_b / cnt_b.clamp_min(1.0) + PVVEP05_DEFAULT_RMS_EPS
+                ).clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE)
+                sigma_n = sigma_b.index_select(0, batch_id)
+                right_idx_u = _compute_same_protein_right_idx_packed(res_mask, batch_id)
+                unified_indel_loss = _compute_unified_mdi_1site_indel_loss(
+                    indel_hmm_logits=indel_logits,
+                    wt_cond=wt_cond_u,
+                    sigma_t=sigma_n,
+                    wt_aa=aa_u8,
+                    indel_hmm_raw=indel_hmm_trans,
+                    indel_hmm_valid=indel_hmm_valid,
+                    deep_aa_raw=deep_aa,
+                    indel_base_ok=indel_base_ok_u,
+                    deep_v=deep_v_u,
+                    right_idx=right_idx_u,
+                )
+            else:
+                unified_indel_loss = zero
+        else:
+            unified_indel_loss = zero
 
         # 4. Gauge L2 (h_i + low-rank J + Hopfield W) & Residual h_gnn L2
         rm_f = res_mask.to(torch.float32)
@@ -7433,6 +7680,7 @@ def compute_evo_v4_losses(
             + weights.w_deep_msa_kl * deep_msa_kl
             + weights.w_indel_hmm * indel_hmm_bce
             + weights.w_ins_aa * ins_aa_kl
+            + weights.w_unified_indel * unified_indel_loss
             + weighted_gauge_l2
             + weighted_h_gnn_l2
             + weights.w_aux_interface * aux_interface
@@ -7464,6 +7712,7 @@ def compute_evo_v4_losses(
             aux_dssp_ss=aux_dssp_ss,
             aux_gnm_dynamics=aux_gnm_dynamics,
             aux_phys_ddg=aux_phys_ddg,
+            unified_indel_loss=unified_indel_loss,
         )
 
 
@@ -7568,4 +7817,371 @@ def score_evo_v4_samples_with_rms(
         if was_training:
             model.train()
     return score_map, sigma_map
+
+
+# ---------------------------------------------------------------------------
+# PVVEP06 (`v6.0`) Exact PyTorch `UnifiedMdi` Scorers (`INV-V60-UNIFIED-SCALE-1`)
+# ---------------------------------------------------------------------------
+
+
+def _clamped_sigmoid_torch_f64(logit: Tensor, eps: float = PVVEP05_UNIFIED_MDI_PROB_EPS) -> Tensor:
+    x = logit.to(torch.float64)
+    x_safe = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+    return torch.sigmoid(x_safe).clamp(float(eps), 1.0 - float(eps))
+
+
+def score_unified_mdi_deletion(
+    cond_logits: Tensor,  # [L, 20]
+    j_ij: Tensor,  # [L, K, 20, 20]
+    nbr_idx: Tensor,  # [L, K]
+    edge_mask: Tensor,  # [L, K] bool
+    indel_hmm_logits: Tensor,  # [L, 4]
+    wt_aa: Tensor,  # [L] long
+    sigma: float | Tensor,
+    del_s: int,
+    del_e: int,
+    *,
+    site_weights: Tensor | None = None,  # [L]
+    hopfield_w: Tensor | None = None,  # [L, 20, R]
+    hopfield_gamma_eff: Tensor | None = None,  # [R]
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> Tensor:
+    """Exact single-tower `UnifiedMdi` deletion score in fp64 matching NumPy & Rust (`INV-V60-UNIFIED-SCALE-1`)."""
+    device = cond_logits.device
+    seq_len = int(cond_logits.shape[0])
+    ds = max(min(int(del_s), seq_len), 0)
+    de = max(min(int(del_e), seq_len), ds)
+    zero = torch.zeros((), device=device, dtype=torch.float64)
+    if seq_len == 0 or ds >= de:
+        return zero
+
+    sw = (
+        torch.ones((seq_len,), device=device, dtype=torch.float64)
+        if site_weights is None
+        else site_weights.to(device=device, dtype=torch.float64)
+    )
+    sig_t = (
+        sigma.to(device=device, dtype=torch.float64)
+        if isinstance(sigma, Tensor)
+        else torch.tensor(float(sigma), device=device, dtype=torch.float64)
+    )
+    inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+
+    wt = wt_aa.to(device=device, dtype=torch.long)
+    em = edge_mask.to(device=device, dtype=torch.bool)
+    nbr = nbr_idx.to(device=device, dtype=torch.long)
+    cond64 = cond_logits.to(torch.float64)
+    j64 = j_ij.to(torch.float64)
+    hmm64 = indel_hmm_logits.to(torch.float64)
+
+    # 1. Site-weighted HMM transition log-odds vs WT Match path
+    span_sw = sw[ds:de]
+    p_md_span = _clamped_sigmoid_torch_f64(hmm64[ds:de, 0])
+    p_mm_span = 1.0 - p_md_span
+    p_dd_span = _clamped_sigmoid_torch_f64(hmm64[ds:de, 1])
+    trans_terms = torch.log(p_dd_span) - torch.log(p_mm_span)
+    trans_terms = torch.cat([(torch.log(p_md_span[:1]) - torch.log(p_mm_span[:1])), trans_terms[1:]], dim=0)
+    delta_trans = torch.where(span_sw != 0.0, span_sw * trans_terms, torch.zeros_like(trans_terms)).sum()
+
+    if de < seq_len:
+        w_e = sw[de]
+        p_md_e = _clamped_sigmoid_torch_f64(hmm64[de, 0])
+        p_mm_e = 1.0 - p_md_e
+        p_dd_e = _clamped_sigmoid_torch_f64(hmm64[de, 1])
+        p_dm_e = 1.0 - p_dd_e
+        delta_trans = delta_trans + torch.where(
+            w_e != 0.0, w_e * (torch.log(p_dm_e) - torch.log(p_mm_e)), zero
+        )
+
+    # 2. Normalized conditional WT emission removal with uniform log(1/20) baseline
+    wt_span = wt[ds:de]
+    valid_span = (wt_span >= 0) & (wt_span < NUM_AA_CHANNELS)
+    safe_wt_span = torch.where(valid_span, wt_span, torch.zeros_like(wt_span))
+    ell_span = F.log_softmax(cond64[ds:de] * inv_sigma, dim=-1)
+    ell_wt_span = torch.gather(ell_span, dim=-1, index=safe_wt_span.unsqueeze(-1)).squeeze(-1)
+    emit_mask = valid_span & (span_sw != 0.0)
+    delta_emit = -torch.where(
+        emit_mask, span_sw * (ell_wt_span - _LOG_UNIF_20_F64), torch.zeros_like(ell_wt_span)
+    ).sum()
+
+    # 3. Exact internal-span reciprocal Potts J_ij double-counting correction
+    nbr_span = nbr[ds:de]  # [span, K]
+    em_span = em[ds:de]  # [span, K]
+    pos_i = torch.arange(ds, de, device=device, dtype=torch.long).unsqueeze(1)
+    in_span = em_span & (nbr_span >= ds) & (nbr_span < de) & (nbr_span != pos_i)
+    safe_j = torch.where(in_span, nbr_span, torch.zeros_like(nbr_span))
+    wt_j = wt[safe_j]
+    pair_ok = in_span & valid_span.unsqueeze(1) & (wt_j >= 0) & (wt_j < NUM_AA_CHANNELS)
+    if bool(pair_ok.any()):
+        safe_wj = torch.where(pair_ok, wt_j, torch.zeros_like(wt_j))
+        j_span = j64[ds:de]  # [span, K, 20, 20]
+        span_len_i = de - ds
+        k_width = int(j_span.shape[1])
+        idx_i = torch.arange(span_len_i, device=device, dtype=torch.long)[:, None].expand(span_len_i, k_width)
+        idx_k = torch.arange(k_width, device=device, dtype=torch.long)[None, :].expand(span_len_i, k_width)
+        idx_wi = safe_wt_span[:, None].expand(span_len_i, k_width)
+        j_vals = j_span[idx_i, idx_k, idx_wi, safe_wj]
+        w_ij = 0.5 * (span_sw[:, None] + sw[safe_j])
+        internal_j_sum = torch.where(pair_ok & (w_ij != 0.0), w_ij * j_vals, torch.zeros_like(j_vals)).sum()
+    else:
+        internal_j_sum = zero
+
+    # 4. Exact Hopfield internal-span double-counting removal: -hop_internal = +0.5 * sum_m gamma_m * (wd_m * d_m - qw_m)
+    hop_internal = zero
+    if hopfield_w is not None and hopfield_gamma_eff is not None and (de - ds) >= 2:
+        w64 = hopfield_w.to(device=device, dtype=torch.float64)
+        g64 = hopfield_gamma_eff.to(device=device, dtype=torch.float64)
+        idx_span = torch.arange(ds, de, device=device, dtype=torch.long)
+        d_slice = w64[idx_span, safe_wt_span, :] * valid_span.unsqueeze(-1).to(torch.float64)
+        sw_d = span_sw.unsqueeze(-1)
+        d_m = d_slice.sum(dim=0)
+        wd_m = (sw_d * d_slice).sum(dim=0)
+        qw_m = (sw_d * d_slice * d_slice).sum(dim=0)
+        hop_internal = -0.5 * (g64 * (wd_m * d_m - qw_m)).sum()
+
+    delta_emit = delta_emit + (0.5 * internal_j_sum - hop_internal) * inv_sigma
+    return delta_trans + delta_emit
+
+
+def score_unified_mdi_insertion(
+    cond_logits: Tensor,  # [L, 20]
+    indel_hmm_logits: Tensor,  # [L, 4]
+    ins_aa_logits: Tensor,  # [L, 20]
+    wt_aa: Tensor,  # [L] long
+    sigma: float | Tensor,
+    prefix: int,
+    ins_aa: Tensor | list[int] | np.ndarray,  # [M]
+    *,
+    site_weights: Tensor | None = None,  # [L]
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> Tensor:
+    """Exact single-tower `UnifiedMdi` insertion score in fp64 matching NumPy & Rust (`INV-V60-UNIFIED-SCALE-1`)."""
+    device = cond_logits.device
+    seq_len = int(cond_logits.shape[0])
+    ins_t = (
+        ins_aa.to(device=device, dtype=torch.long)
+        if isinstance(ins_aa, Tensor)
+        else torch.as_tensor(ins_aa, device=device, dtype=torch.long)
+    )
+    ins_len = int(ins_t.numel())
+    zero = torch.zeros((), device=device, dtype=torch.float64)
+    if seq_len == 0 or ins_len == 0:
+        return zero
+
+    left = min(max(int(prefix) - 1, 0), seq_len - 1)
+    right = min(max(int(prefix), 0), seq_len - 1)
+    sw = (
+        torch.ones((seq_len,), device=device, dtype=torch.float64)
+        if site_weights is None
+        else site_weights.to(device=device, dtype=torch.float64)
+    )
+    w_junc = 0.5 * (sw[left] + sw[right])
+    if float(w_junc.detach().item()) == 0.0:
+        return zero
+
+    hmm64 = indel_hmm_logits.to(torch.float64)
+    p_md_l = _clamped_sigmoid_torch_f64(hmm64[left, 0])
+    p_mm_l = 1.0 - p_md_l
+    p_mi_l = _clamped_sigmoid_torch_f64(hmm64[left, 2])
+    p_ii_l = _clamped_sigmoid_torch_f64(hmm64[left, 3])
+    trans_ll = (
+        torch.log(p_mi_l)
+        + float(ins_len - 1) * torch.log(p_ii_l)
+        + torch.log(1.0 - p_ii_l)
+        - torch.log(p_mm_l)
+    )
+
+    ins_lp = F.log_softmax(ins_aa_logits[left].to(torch.float64), dim=-1)
+    mean_lp = ins_lp.mean()
+    ins_valid = (ins_t >= 0) & (ins_t < NUM_AA_CHANNELS)
+    safe_ins = torch.where(ins_valid, ins_t, torch.zeros_like(ins_t))
+    emit_ll = torch.where(ins_valid, ins_lp[safe_ins] - mean_lp, torch.zeros_like(safe_ins, dtype=torch.float64)).sum()
+
+    sig_t = (
+        sigma.to(device=device, dtype=torch.float64)
+        if isinstance(sigma, Tensor)
+        else torch.tensor(float(sigma), device=device, dtype=torch.float64)
+    )
+    inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+    cond64 = cond_logits.to(torch.float64)
+    wt = wt_aa.to(device=device, dtype=torch.long)
+
+    wl = int(wt[left].item())
+    if 0 <= wl < NUM_AA_CHANNELS:
+        ell_l = F.log_softmax(cond64[left] * inv_sigma, dim=-1)
+        c_left = ell_l[wl] - _LOG_UNIF_20_F64
+    else:
+        c_left = zero
+    if right == left:
+        c_right = c_left
+    else:
+        wr = int(wt[right].item())
+        if 0 <= wr < NUM_AA_CHANNELS:
+            ell_r = F.log_softmax(cond64[right] * inv_sigma, dim=-1)
+            c_right = ell_r[wr] - _LOG_UNIF_20_F64
+        else:
+            c_right = zero
+    c_junc = 0.5 * (c_left + c_right)
+    return w_junc * (trans_ll + emit_ll - c_junc)
+
+
+def score_unified_mdi_edit_span(
+    *,
+    wt_aa: Tensor,  # [L] long
+    del_start: int,
+    del_end: int,
+    ins_aa: Tensor | list[int] | np.ndarray,  # [M]
+    h_i: Tensor,  # [L, 20]
+    j_ij: Tensor,  # [L, K, 20, 20]
+    nbr_idx: Tensor,  # [L, K]
+    edge_mask: Tensor,  # [L, K] bool
+    indel_hmm_logits: Tensor,  # [L, 4]
+    ins_aa_logits: Tensor,  # [L, 20]
+    sigma: float | Tensor,
+    site_weights: Tensor | None = None,  # [L]
+    hopfield_w: Tensor | None = None,  # [L, 20, R]
+    hopfield_gamma_eff: Tensor | None = None,  # [R]
+    register_sub_de: Tensor | None = None,  # optional pre-weighted fused_single_de [L, 20]
+    cond_logits: Tensor | None = None,  # optional precomputed cond_logits [L, 20]
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> Tensor:
+    """Exact single-tower `UnifiedMdi` edit-span scorer in PyTorch fp64 matching NumPy & Rust (`INV-V60-UNIFIED-SCALE-1`)."""
+    device = h_i.device
+    wt = wt_aa.to(device=device, dtype=torch.long)
+    ins_t = (
+        ins_aa.to(device=device, dtype=torch.long)
+        if isinstance(ins_aa, Tensor)
+        else torch.as_tensor(ins_aa, device=device, dtype=torch.long)
+    )
+    seq_len = int(wt.shape[0])
+    ds0 = max(min(int(del_start), seq_len), 0)
+    de0 = max(min(int(del_end), seq_len), ds0)
+    del_len = de0 - ds0
+    ins_len = int(ins_t.numel())
+    zero = torch.zeros((), device=device, dtype=torch.float64)
+
+    if del_len == ins_len and (del_len == 0 or bool(torch.equal(wt[ds0:de0], ins_t))):
+        return zero
+
+    sw = (
+        torch.ones((seq_len,), device=device, dtype=torch.float64)
+        if site_weights is None
+        else site_weights.to(device=device, dtype=torch.float64)
+    )
+    if cond_logits is None:
+        cond32 = potts_conditional_logits(
+            h_i.unsqueeze(0).to(torch.float32),
+            j_ij.unsqueeze(0).to(torch.float32),
+            nbr_idx.unsqueeze(0).to(torch.long),
+            edge_mask.unsqueeze(0).to(torch.bool),
+            wt.unsqueeze(0),
+        )[0]
+        if hopfield_w is not None and hopfield_gamma_eff is not None:
+            g_b = (
+                hopfield_gamma_eff.unsqueeze(0).to(torch.float32)
+                if hopfield_gamma_eff.ndim == 1
+                else hopfield_gamma_eff.to(torch.float32)
+            )
+            cond32 = cond32 + hopfield_conditional_logits_padded(
+                hopfield_w.unsqueeze(0).to(torch.float32),
+                g_b,
+                wt.unsqueeze(0),
+                torch.ones((1, seq_len), device=device, dtype=torch.bool),
+            )[0]
+        cond = cond32
+    else:
+        cond = cond_logits
+
+    sig_t = (
+        sigma.to(device=device, dtype=torch.float64)
+        if isinstance(sigma, Tensor)
+        else torch.tensor(float(sigma), device=device, dtype=torch.float64)
+    )
+    inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+
+    if del_len == ins_len:
+        muts: list[tuple[int, int]] = []
+        wt_list = wt[ds0:de0].detach().cpu().tolist()
+        ins_list = ins_t.detach().cpu().tolist()
+        for t in range(del_len):
+            a = int(ins_list[t])
+            w_t = int(wt_list[t])
+            if 0 <= a < NUM_AA_CHANNELS and 0 <= w_t < NUM_AA_CHANNELS and a != w_t:
+                muts.append((ds0 + t, a))
+        if not muts:
+            return zero
+        cond64 = cond.to(torch.float64)
+        total = zero
+        if register_sub_de is not None:
+            rde64 = register_sub_de.to(device=device, dtype=torch.float64)
+            for p, alt in muts:
+                total = total + rde64[p, alt]
+        else:
+            for p, alt in muts:
+                total = total + sw[p] * (cond64[p, alt] - cond64[p, int(wt[p].item())]) * inv_sigma
+        if len(muts) >= 2:
+            mut_map = dict(muts)
+            em_cpu = edge_mask.detach().cpu().numpy()
+            nbr_cpu = nbr_idx.detach().cpu().numpy()
+            j64 = j_ij.to(torch.float64)
+            epi = zero
+            for u, au in muts:
+                wu = int(wt[u].item())
+                w_u = sw[u]
+                for s in range(int(nbr_idx.shape[1])):
+                    if not em_cpu[u, s]:
+                        continue
+                    v = int(nbr_cpu[u, s])
+                    if v > u and v in mut_map:
+                        wv = int(wt[v].item())
+                        av = mut_map[v]
+                        w_uv = 0.5 * (w_u + sw[v])
+                        jm = j64[u, s]
+                        epi = epi + w_uv * (jm[au, av] - jm[au, wv] - jm[wu, av] + jm[wu, wv])
+            total = total + epi * inv_sigma
+            if hopfield_w is not None and hopfield_gamma_eff is not None:
+                w64 = hopfield_w.to(device=device, dtype=torch.float64)
+                g64 = hopfield_gamma_eff.to(device=device, dtype=torch.float64)
+                dw_sum = torch.zeros_like(g64)
+                w_dw_sum = torch.zeros_like(g64)
+                w_dw_sq_sum = torch.zeros_like(g64)
+                for p, alt in muts:
+                    wp = int(wt[p].item())
+                    dw = w64[p, alt, :] - w64[p, wp, :]
+                    dw_sum = dw_sum + dw
+                    w_dw_sum = w_dw_sum + sw[p] * dw
+                    w_dw_sq_sum = w_dw_sq_sum + sw[p] * dw * dw
+                total = total + 0.5 * (g64 * (w_dw_sum * dw_sum - w_dw_sq_sum)).sum() * inv_sigma
+        return total
+
+    total = zero
+    if del_len > 0:
+        total = total + score_unified_mdi_deletion(
+            cond,
+            j_ij,
+            nbr_idx,
+            edge_mask,
+            indel_hmm_logits,
+            wt,
+            sig_t,
+            ds0,
+            de0,
+            site_weights=sw,
+            hopfield_w=hopfield_w,
+            hopfield_gamma_eff=hopfield_gamma_eff,
+            rms_min_scale=rms_min_scale,
+        )
+    if ins_len > 0:
+        total = total + score_unified_mdi_insertion(
+            cond,
+            indel_hmm_logits,
+            ins_aa_logits,
+            wt,
+            sig_t,
+            ds0,
+            ins_t,
+            site_weights=sw,
+            rms_min_scale=rms_min_scale,
+        )
+    return total
 
