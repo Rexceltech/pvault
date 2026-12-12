@@ -365,7 +365,16 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
         Vec::new(),
         Vec::new(),
     );
+    let ref_dir = dir.path().join(".reference");
+    std::fs::create_dir_all(&ref_dir).expect("mkdir .reference");
+    std::fs::write(
+        ref_dir.join("uniprot_sprot.dat"),
+        "ID   GFP_AEQVI               Reviewed;        238 AA.\nAC   P42212;\nCC   -!- SUBCELLULAR LOCATION: Cytoplasm.\n//\n",
+    )
+    .expect("write uniprot_sprot.dat");
     let svc = build_synthetic_service(dir.path(), &sto, vec![gfp_p3d]);
+    svc.rebuild_and_save_p3d_join_sidecar()
+        .expect("build p3d join sidecar");
 
     // 1. 12-copy flat-titration homomer MUST NOT emit COMPLEX_BUFFER_PH_MISMATCH (`INV-3`).
     let mut homomer_fasta = String::new();
@@ -389,7 +398,7 @@ fn wave5_crosslane_12chain_homomer_buffer_and_compartment_conflict() {
     );
 
     // 2. 12-chain complex (11 cytosolic + 1 SP+ secreted chain) -> MULTIMER_COMPARTMENT_CONFLICT
-    let secreted_chain = format!("{SIGNAL_PEPTIDE_20}{}", &CANONICAL_GFP[..100]);
+    let secreted_chain = format!("{SIGNAL_PEPTIDE_20}{FAB_H_115}");
     let mut mixed_fasta = String::new();
     for i in 1..=11 {
         let _ = writeln!(mixed_fasta, ">cyto_{i}\n{CANONICAL_GFP}");

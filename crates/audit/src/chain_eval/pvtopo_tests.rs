@@ -190,3 +190,82 @@ fn pvtopo_tls_scratch_is_deterministic_and_reentrant_safe() {
     assert_eq!(pred_a.state_path, pred_b.state_path);
     assert_eq!(pred_a.state_posteriors, pred_b.state_posteriors);
 }
+
+#[test]
+fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp_temp() {
+    use pvault_core::biophysics::{
+        BayesianDecisionTier, NtermEvidenceSource, project_nterm_topology_diagnostic_evidence,
+        project_sp_cys_retained_diagnostic_evidence,
+    };
+
+    // Type-I membrane protein: Sec/SPI 1..=20 (p=0.95) followed by TM1 35..=55 (p=0.95).
+    let mut path = vec![CrfState::Outside; 70];
+    for st in &mut path[..20] {
+        *st = CrfState::SecSpi;
+    }
+    for st in &mut path[34..55] {
+        *st = CrfState::AlphaTmOutToIn;
+    }
+    for st in &mut path[55..] {
+        *st = CrfState::Inside;
+    }
+    let mut pred = make_mock_pred(
+        70,
+        TopoProteinClass::AlphaTm,
+        Some(PvTopoSortingSignal {
+            kind: TopoSortingKind::SecSpi,
+            cleavage_end0: 20,
+        }),
+        vec![PvTopoSpan {
+            start_1based: 35,
+            end_1based: 55,
+            orientation: MembraneCrossingOrientation::OutToIn,
+        }],
+        Vec::new(),
+        path,
+    );
+    pred.state_posteriors[0][CrfState::SecSpi.index()] = 0.95;
+    pred.state_posteriors[0][CrfState::Inside.index()] = 0.03;
+    pred.state_posteriors[0][CrfState::Outside.index()] = 0.02;
+    pred.state_posteriors[45][CrfState::AlphaTmOutToIn.index()] = 0.95;
+    pred.state_posteriors[45][CrfState::Inside.index()] = 0.03;
+    pred.state_posteriors[45][CrfState::Outside.index()] = 0.02;
+
+    let cache = PvTopoSpineCache::from_cargo_prediction(&pred, 0, 70, None);
+    let nterm = cache.nterm_topology_evidence(false);
+    assert_eq!(nterm.source, NtermEvidenceSource::Pvtopo01V2);
+    assert!(
+        (nterm.p_sp - 0.95).abs() <= 1e-5,
+        "p_sp must stay 0.95, got {}",
+        nterm.p_sp
+    );
+    assert!(
+        (nterm.p_tm1 - 0.95).abs() <= 1e-5,
+        "p_tm1 must NOT be crushed to 1.0 - p_sp = 0.05, got {}",
+        nterm.p_tm1
+    );
+    assert_eq!(nterm.sp_tier, BayesianDecisionTier::ConfidentPositive);
+    assert_eq!(nterm.tm1_tier, BayesianDecisionTier::ConfidentPositive);
+
+    let wire = project_nterm_topology_diagnostic_evidence(&nterm, false);
+    assert_eq!(wire.evidence_terms.len(), 1);
+    assert_eq!(wire.evidence_terms[0].source, "pvtopo01_v2");
+    assert!(
+        (wire.posterior_probability.expect("pvtopo p") - 0.95).abs() <= 1e-3,
+        "PVTOPO01 v2 must bypass SignalP-HMM T=1.0982"
+    );
+
+    // Out-of-scope diagnostics_view.rs adapter `sp_vs_tm1_posterior` must also avoid simplex crush
+    // and Type-I logit collapse inside `project_sp_cys_retained_diagnostic_evidence`.
+    let compat = cache.sp_vs_tm1_posterior(false);
+    assert!(compat.is_pvtopo01_v2());
+    assert!((compat.p_sp - 0.95).abs() <= 1e-5);
+    assert!((compat.p_tm1_anchor - 0.95).abs() <= 1e-5);
+    let sp_cys = project_sp_cys_retained_diagnostic_evidence(&compat, 0.25, 19);
+    assert_eq!(sp_cys.evidence_terms[0].source, "pvtopo01_v2");
+    assert!(
+        sp_cys.evidence_terms[0].delta_log_odds < -2.5,
+        "Type-I SP+TM1 must not collapse leader_term to 0.0: got {}",
+        sp_cys.evidence_terms[0].delta_log_odds
+    );
+}

@@ -848,6 +848,113 @@ fn has_matching_verified_3d_cofactor(
     })
 }
 
+/// Extracts the exact experimental template sequence identity (`0..=100`) for `dom`, returning
+/// `None` if `dom` has no experimental template evidence (`INV-COFACTOR-ACTUAL-TEMPLATE-ID`).
+///
+/// Handles both multi-segment projections (`provenance_segments` populated) and `SingleSpine`
+/// projections (`provenance_segments` intentionally empty per `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`,
+/// deriving exact aligned identity directly from `dom.residue_map` + `dom.projection` +
+/// `dom.template.active_3d_residues()` with zero heap allocation).
+fn domain_experimental_identity_pct(
+    dom: &crate::structural_model::ProjectedDomain3d,
+    construct_residues: &[Residue],
+) -> Option<u8> {
+    if !dom.provenance_segments.is_empty() {
+        return dom
+            .provenance_segments
+            .iter()
+            .filter(|seg| {
+                seg.template_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                    || (seg.template_source.is_none() && dom.modality.is_experimental())
+            })
+            .map(|seg| seg.identity_pct.min(100))
+            .max();
+    }
+    if !dom.modality.is_experimental() {
+        return None;
+    }
+    let tpl_res = dom.template.active_3d_residues();
+    let mut mapped = 0usize;
+    let mut exact = 0usize;
+    for seg in dom.residue_map.segments() {
+        for rel in 0..seg.len {
+            let local_idx = seg.local_start0 + rel;
+            let construct_idx = seg.construct_start0 + rel;
+            if let Some(atom_idx) = dom.projection.construct_to_atom_usize(local_idx)
+                && let (Some(&q_aa), Some(&t_aa)) =
+                    (construct_residues.get(construct_idx), tpl_res.get(atom_idx))
+            {
+                mapped += 1;
+                if q_aa == t_aa {
+                    exact += 1;
+                }
+            }
+        }
+    }
+    if mapped == 0 {
+        return None;
+    }
+    let pct = (exact.saturating_mul(100) / mapped).min(100);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pct is clamped to 0..=100 which always fits losslessly in u8"
+    )]
+    {
+        Some(pct as u8)
+    }
+}
+
+/// Extracts the actual maximum experimental apo template sequence identity (`0.0..=100.0`) from
+/// `domains`, returning `None` if no apo-authoritative experimental template is present
+/// (`INV-COFACTOR-ACTUAL-TEMPLATE-ID` — never fabricates `100.0`).
+fn max_experimental_apo_template_identity_pct(
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    construct_residues: &[Residue],
+) -> Option<f32> {
+    let mut best: Option<u8> = None;
+    for dom in domains {
+        if !dom.modality.can_assert_apo_negative_cofactor() {
+            continue;
+        }
+        if let Some(pct) = domain_experimental_identity_pct(dom, construct_residues) {
+            best = Some(best.map_or(pct, |cur| cur.max(pct)));
+        }
+    }
+    best.map(f32::from)
+}
+
+/// Extracts the actual maximum sequence identity (`0.0..=100.0`) across holo experimental domains
+/// corroborating `(candidate_label, candidate_class)`, falling back to the maximum experimental
+/// domain identity when `verified_3d_cofactors` came from sibling propagation, or `0.0` when no
+/// experimental domain provenance is attached (`INV-COFACTOR-ACTUAL-TEMPLATE-ID`).
+fn max_matching_holo_template_identity_pct(
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    construct_residues: &[Residue],
+    candidate_label: &str,
+    candidate_class: pvault_core::types::CofactorClass,
+) -> f32 {
+    let mut best_matching: Option<u8> = None;
+    let mut best_exp: Option<u8> = None;
+    for dom in domains {
+        let Some(pct) = domain_experimental_identity_pct(dom, construct_residues) else {
+            continue;
+        };
+        best_exp = Some(best_exp.map_or(pct, |cur| cur.max(pct)));
+        let matches_dom = has_matching_verified_3d_cofactor(
+            &dom.template.resolved_3d.bound_cofactors,
+            candidate_label,
+            candidate_class,
+        ) || dom.verified_cofactor_spans.iter().any(|vc| {
+            has_matching_verified_3d_cofactor(&[vc.code], candidate_label, candidate_class)
+        });
+        if matches_dom {
+            best_matching = Some(best_matching.map_or(pct, |cur| cur.max(pct)));
+        }
+    }
+    best_matching.or(best_exp).map_or(0.0, f32::from)
+}
+
 fn append_bayesian_pdom_cofactors(
     env: &CatalogMotifCollectEnv<'_>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
@@ -860,6 +967,12 @@ fn append_bayesian_pdom_cofactors(
 
     let ctx = env.ctx;
     let mut cached_fe_s_ligation: Option<bool> = None;
+    let construct_residues = ctx.construct_slice.residues();
+    let apo_max_seq_id_pct = ctx
+        .exp_pdb_authority
+        .has_high_res_apo_authority()
+        .then(|| max_experimental_apo_template_identity_pct(ctx.domains, construct_residues))
+        .flatten();
 
     for pfam_cf in ctx.pdom_cofactors {
         let pfam_group = super::holo_propagate::canonical_cofactor_chemical_group(
@@ -894,20 +1007,29 @@ fn append_bayesian_pdom_cofactors(
                 fe_s_ligation_support = crate::dto::FeSLigationSupport::BareFamilyPriorUnverified;
             }
         }
-        let apo_ev = if ctx.exp_pdb_authority.has_high_res_apo_authority() && !has_matching_holo {
-            ExperimentalApoEvidence {
+        let apo_ev = match (apo_max_seq_id_pct, has_matching_holo) {
+            (Some(max_seq_identity_pct), false) => ExperimentalApoEvidence {
                 apo_hit_count: 1,
-                max_seq_identity_pct: 100.0,
-            }
+                max_seq_identity_pct,
+            },
+            _ => ExperimentalApoEvidence::default(),
+        };
+        let holo_max_seq_id_pct = if has_matching_holo {
+            max_matching_holo_template_identity_pct(
+                ctx.domains,
+                construct_residues,
+                pfam_cf.label,
+                pfam_cf.cofactor_class,
+            )
         } else {
-            ExperimentalApoEvidence::default()
+            0.0
         };
         let posterior = fuse_cofactor_posterior(CofactorBayesianInput {
             pfam_eb_prior: Some(f32::from(pfam_cf.posterior_permille) / 1000.0),
             donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
             pdb_holo: PdbHoloHomologEvidence {
                 holo_hit_count: u16::from(has_matching_holo),
-                max_seq_identity_pct: if has_matching_holo { 100.0 } else { 0.0 },
+                max_seq_identity_pct: holo_max_seq_id_pct,
             },
             experimental_apo: apo_ev,
             cost_profile: DecisionCostProfile::LowCostInfoHint,

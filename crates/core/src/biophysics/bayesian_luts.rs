@@ -25,6 +25,12 @@ pub const CHOW_HIGH_FP_POSITIVE_MIN: f32 = 0.80;
 /// Chow (1970) low-cost informational hint positive floor (`p >= 0.50`, `c_FN : c_FP : c_R = 5 : 2 : 1`).
 pub const CHOW_LOW_COST_INFO_POSITIVE_MIN: f32 = 0.50;
 
+/// Exact `f64` Chow (1970) decision-tier cutoffs avoiding `f32 -> f64` widening drift
+/// (`f64::from(0.80_f32) == 0.800000011920929 > 0.80_f64`).
+pub(super) const CHOW_CONFIDENT_NEGATIVE_MAX_F64: f64 = 0.20;
+pub(super) const CHOW_HIGH_FP_POSITIVE_MIN_F64: f64 = 0.80;
+pub(super) const CHOW_LOW_COST_INFO_POSITIVE_MIN_F64: f64 = 0.50;
+
 /// Input Bernoulli probability clamping epsilon (`[1e-6, 1 - 1e-6]`) prior to `logit`.
 pub(super) const BAYES_BERNOULLI_PROB_EPS: f64 = 1.0e-6;
 /// Extreme scalar log-odds magnitude clamp (`±40.0` nats).

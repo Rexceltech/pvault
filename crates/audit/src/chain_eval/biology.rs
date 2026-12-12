@@ -46,6 +46,26 @@ impl CompartmentHintFlags {
     pub(crate) const PROKARYOTIC_EXPLICIT: u32 = 1 << 21;
     pub(crate) const GPI_ANCHORED: u32 = 1 << 22;
 
+    /// Canonical extracellular / secreted / periplasmic bitmask SSOT
+    /// (`INV-MULTIMER-COMPARTMENT-CONSISTENCY`).
+    pub(crate) const EXTRACELLULAR_MASK: u32 = Self::SECRETED | Self::PERIPLASM;
+    /// Canonical membrane & secretory-pathway organelle bitmask SSOT, including both full
+    /// `"endoplasmic reticulum"` (`ER_GOLGI`), short `"er"` / `"er_golgi"` tokens
+    /// (`ER_SHORT_TOKEN`), and `"lumen"` (`LUMEN`) (`INV-MULTIMER-COMPARTMENT-CONSISTENCY`).
+    pub(crate) const MEMBRANE_OR_SECRETORY_ORGANELLE_MASK: u32 = Self::PLASMA_MEMBRANE
+        | Self::OTHER_MEMBRANE
+        | Self::OUTER_MEMBRANE
+        | Self::ER_GOLGI
+        | Self::ER_SHORT_TOKEN
+        | Self::LUMEN
+        | Self::LYSOSOME
+        | Self::SECRETORY_VESICLE_LUMEN;
+    /// Canonical cytoplasmic / cytosolic / explicit intracellular bitmask SSOT.
+    pub(crate) const CYTOPLASMIC_MASK: u32 = Self::CYTOPLASM | Self::INTRACELLULAR_EXPLICIT;
+    /// Canonical non-secretory intracellular organelle bitmask SSOT.
+    pub(crate) const INTRACELLULAR_ORGANELLE_MASK: u32 =
+        Self::NUCLEUS | Self::MITOCHONDRIA | Self::CHLOROPLAST | Self::PEROXISOME;
+
     /// Parses canonical vault / `UniProt` compartment hint strings once into a 4-byte bitmask.
     #[must_use]
     pub(crate) fn from_hint_strings(hints: &[String]) -> Self {
@@ -250,19 +270,9 @@ impl CompartmentHintFlags {
         {
             return false;
         }
-        let disqualifying = Self::SECRETED
-            | Self::PERIPLASM
-            | Self::OUTER_MEMBRANE
-            | Self::ER_GOLGI
-            | Self::LYSOSOME
-            | Self::SECRETORY_VESICLE_LUMEN
-            | Self::OTHER_MEMBRANE;
-        let intracellular = Self::CYTOPLASM
-            | Self::INTRACELLULAR_EXPLICIT
-            | Self::NUCLEUS
-            | Self::MITOCHONDRIA
-            | Self::CHLOROPLAST
-            | Self::PEROXISOME;
+        let disqualifying = Self::EXTRACELLULAR_MASK
+            | (Self::MEMBRANE_OR_SECRETORY_ORGANELLE_MASK & !Self::PLASMA_MEMBRANE);
+        let intracellular = Self::CYTOPLASMIC_MASK | Self::INTRACELLULAR_ORGANELLE_MASK;
         (self.0 & disqualifying) == 0
             && (self.0 & Self::PLASMA_MEMBRANE) != 0
             && (self.0 & intracellular) != 0
@@ -1298,12 +1308,37 @@ mod tests {
         let intra = mk(&["Intracellular", "Cell membrane"]);
         assert!(intra.is_peripheral_inner_leaflet_cytosolic(false, Some(0)));
 
-        for vesicle in ["Vacuole", "Endosome", "Exosome"] {
+        for vesicle in ["Vacuole", "Endosome", "Exosome", "ER", "Lumen"] {
             let f = mk(&["Cytoplasm", "Cell membrane", vesicle]);
             assert!(
                 !f.is_peripheral_inner_leaflet_cytosolic(false, Some(0)),
                 "{vesicle} must disqualify peripheral inner-leaflet cytosolic"
             );
         }
+
+        // INV-MULTIMER-COMPARTMENT-CONSISTENCY: ER_SHORT_TOKEN ("ER", "er_golgi") and LUMEN
+        // ("Lumen") MUST participate in MEMBRANE_OR_SECRETORY_ORGANELLE_MASK so single tokens
+        // classify as MembraneOrSecretoryOrganelle and ["Cytoplasm", "ER"/"Lumen"] NEVER
+        // misclassifies as PureCytoplasmic.
+        for mem_tok in ["ER", "er_golgi", "Lumen", "ER lumen"] {
+            assert_eq!(
+                CompartmentHintClass::from_flags(mk(&[mem_tok])),
+                CompartmentHintClass::MembraneOrSecretoryOrganelle,
+                "{mem_tok} alone must classify as MembraneOrSecretoryOrganelle"
+            );
+            assert_eq!(
+                CompartmentHintClass::from_flags(mk(&["Cytoplasm", mem_tok])),
+                CompartmentHintClass::MixedOrUnknown,
+                "[\"Cytoplasm\", \"{mem_tok}\"] must classify as MixedOrUnknown, never PureCytoplasmic"
+            );
+        }
+        assert_eq!(
+            CompartmentHintClass::from_flags(mk(&["Cytoplasm"])),
+            CompartmentHintClass::PureCytoplasmic
+        );
+        assert_eq!(
+            CompartmentHintClass::from_flags(mk(&["Secreted"])),
+            CompartmentHintClass::PureExtracellular
+        );
     }
 }

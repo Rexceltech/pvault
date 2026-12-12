@@ -2905,11 +2905,74 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
             },
             ..ChainBiologyClass::default()
         });
-    sp_spec.bayesian_evidence.sp_vs_tm1 = Some(sp_post);
+    sp_spec.bayesian_evidence.nterm_topology =
+        Some(pvault_core::biophysics::NtermTopologyEvidence::from_signalp_hmm(sp_post));
     let sp_flat = sp_spec.emit();
     let sp_diag =
         find_code(&sp_flat, AuditConflictCode::SignalPeptideInCytosolic).expect("probabilistic sp");
     assert!(sp_diag.posterior_probability.is_some() && !sp_diag.evidence_terms.is_empty());
+    assert_eq!(sp_diag.evidence_terms[0].source, "signalp_hmm");
+
+    // 4b. PVTOPO01 v2 NtermTopologyEvidence bypasses SignalP-HMM T=1.0982, emits "pvtopo01_v2"
+    //     wire source, and drives PVTOPO01 v2 TM/SP diagnostic prose.
+    let pv_ev = pvault_core::biophysics::NtermTopologyEvidence::from_pvtopo01_v2(
+        0.80,
+        0.05,
+        Some(20),
+        DecisionCostProfile::HighFpCostWarningOrCrop,
+    );
+    let mut pv_spec = TestDiagFixtureSpec::new(&sp_ch)
+        .intent(ConstructCompartmentIntent::Cytosolic)
+        .biology(ChainBiologyClass {
+            topology: ChainTopologyClass::Globular,
+            signal_peptide: ResolvedSignalPeptide::Active {
+                cleavage_pos: cpos(20),
+            },
+            ..ChainBiologyClass::default()
+        });
+    pv_spec.bayesian_evidence.nterm_topology = Some(pv_ev);
+    pv_spec.bayesian_evidence.topology_predictor_source =
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2;
+    let pv_flat = pv_spec.emit();
+    let pv_diag =
+        find_code(&pv_flat, AuditConflictCode::SignalPeptideInCytosolic).expect("pvtopo sp");
+    assert!(
+        (pv_diag.posterior_probability.expect("pvtopo p") - 0.80).abs() <= 1e-3,
+        "PVTOPO01 v2 must not be double-tempered: got {:?}",
+        pv_diag.posterior_probability
+    );
+    assert_eq!(pv_diag.evidence_terms[0].source, "pvtopo01_v2");
+
+    // PVTOPO01 v2 TM prose on Cytosolic & Membrane intents uses "(PVTOPO01 v2)", not "(Hessa ΔG_app)".
+    let mut pv_tm_ch = make_minimal_chain_dto(&seq120);
+    pv_tm_ch.tm_helices = 1;
+    let mut pv_tm_spec =
+        TestDiagFixtureSpec::new(&pv_tm_ch).intent(ConstructCompartmentIntent::Cytosolic);
+    pv_tm_spec.tm_spans = vec![cspan(40, 60)];
+    pv_tm_spec.bayesian_evidence.topology_predictor_source =
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2;
+    let pv_tm_flat = pv_tm_spec.emit();
+    let pv_tm_diag = find_code(&pv_tm_flat, AuditConflictCode::TmInCytosolic).expect("pvtopo tm");
+    assert!(
+        pv_tm_diag.message.contains("PVTOPO01 v2") && !pv_tm_diag.message.contains("Hessa ΔG_app"),
+        "PVTOPO01 v2 TM diagnostic must not hardcode Hessa ΔG_app: {}",
+        pv_tm_diag.message
+    );
+
+    let pv_zero_ch = make_minimal_chain_dto(&seq120);
+    let mut pv_zero_spec =
+        TestDiagFixtureSpec::new(&pv_zero_ch).intent(ConstructCompartmentIntent::Membrane);
+    pv_zero_spec.bayesian_evidence.topology_predictor_source =
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2;
+    let pv_zero_flat = pv_zero_spec.emit();
+    let pv_zero_diag =
+        find_code(&pv_zero_flat, AuditConflictCode::NoTmInMembraneIntent).expect("pvtopo 0tm");
+    assert!(
+        pv_zero_diag.message.contains("PVTOPO01 v2")
+            && !pv_zero_diag.message.contains("Hessa ΔG_app"),
+        "PVTOPO01 v2 0-TM diagnostic must not hardcode Hessa ΔG_app: {}",
+        pv_zero_diag.message
+    );
 }
 
 #[test]
@@ -3201,7 +3264,7 @@ fn eval_compartment_conflict_case(
     sums: &[ChainEvaluatedSummary],
     asms: &[SharedPdbAssemblyDto],
     idxs: &[usize],
-) -> (bool, Vec<TestDiagnosticItem>) {
+) -> (bool, String, Vec<TestDiagnosticItem>) {
     let mut diags = DiagnosticSink::new();
     let ev = AuditSvc(svc).evaluate_complex_pairing_and_compartments(
         sums,
@@ -3221,13 +3284,17 @@ fn eval_compartment_conflict_case(
     crate::diagnostics::multimer::emit_complex_pairing_diagnostic(&ev, &mut diags);
     (
         ev.compartment_conflict,
+        ev.compartment_summary,
         flatten_check_emissions(&diags.into_emissions(), &[]),
     )
 }
 
 #[test]
 fn lane1b_req5_compartment_conflict_table() {
-    // Req 5: Verified co-complex downgrades conflict to Info; <80%, non-bridging 3-chain, and 0-PDB stay Error
+    // Req 5 / INV-MULTIMER-COMPARTMENT-CONSISTENCY: Verified >=80%-ID PDB co-complex resolves to
+    // compartment_conflict=false with zero MultimerCompartmentConflict diagnostics (while carrying
+    // the bridging PDB provenance in compartment_summary); <80%, non-bridging 3-chain, and 0-PDB
+    // remain hard MultimerCompartmentConflict errors.
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let seq60 = parse_res(&"A".repeat(60));
     let mk_comp = |id, hint: &str| {
@@ -3244,20 +3311,25 @@ fn lane1b_req5_compartment_conflict_table() {
         "3DA7",
         &[(1, "C0", 100, 100, 0.98), (2, "C1", 100, 100, 0.98)],
     )];
-    let (conflict_ok, d_ok) = eval_compartment_conflict_case(&svc, &sums_bb, &ver_asms, &[0, 1]);
+    let (conflict_ok, summary_ok, d_ok) =
+        eval_compartment_conflict_case(&svc, &sums_bb, &ver_asms, &[0, 1]);
     assert!(!conflict_ok);
-    let cd = find_code(&d_ok, AuditConflictCode::MultimerCompartmentConflict).expect("conflict");
-    assert_eq!(cd.kind, super::TestFindingKind::Conflict);
-    assert!(cd.message.contains("3DA7"));
+    assert!(summary_ok.contains("3DA7"));
+    assert_no_code(
+        &d_ok,
+        AuditConflictCode::MultimerCompartmentConflict,
+        "verified pdb co-complex must not emit MultimerCompartmentConflict",
+    );
     let r_ok = wrap_report(vec![barnase, barstar], d_ok, ver_asms, conflict_ok, None);
-    assert_eq!(r_ok.detected_conflicts, 1);
+    assert_eq!(r_ok.detected_conflicts, 0);
     assert_coherent(&r_ok, "req5 verified");
 
     let low_asms = vec![mk_shared_pdb(
         "3DA7",
         &[(1, "C0", 100, 100, 0.98), (2, "C1", 79, 100, 0.98)],
     )];
-    let (conflict_low, d_low) = eval_compartment_conflict_case(&svc, &sums_bb, &low_asms, &[0, 1]);
+    let (conflict_low, _, d_low) =
+        eval_compartment_conflict_case(&svc, &sums_bb, &low_asms, &[0, 1]);
     assert!(conflict_low);
     assert_has_code(
         &d_low,
@@ -3274,7 +3346,7 @@ fn lane1b_req5_compartment_conflict_table() {
         "1ABC",
         &[(1, "C0", 100, 100, 0.98), (2, "C1", 100, 100, 0.98)],
     )];
-    let (conflict_3, d_3) = eval_compartment_conflict_case(&svc, &sums_3, &nb_asms, &[0, 1, 2]);
+    let (conflict_3, _, d_3) = eval_compartment_conflict_case(&svc, &sums_3, &nb_asms, &[0, 1, 2]);
     assert!(conflict_3);
     assert_has_code(
         &d_3,
@@ -3282,7 +3354,7 @@ fn lane1b_req5_compartment_conflict_table() {
         "non-bridging",
     );
 
-    let (conflict_0, d_0) = eval_compartment_conflict_case(&svc, &sums_bb, &[], &[0, 1]);
+    let (conflict_0, _, d_0) = eval_compartment_conflict_case(&svc, &sums_bb, &[], &[0, 1]);
     assert!(conflict_0);
     assert_has_code(
         &d_0,
@@ -3351,6 +3423,9 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
     let tm_ch = mk_syn(6, vec![], true, 1, &[(10, 45), (22, 88)]);
     let dual_ch = mk_syn(7, vec!["cytoplasm", "secreted"], false, 0, &[]);
 
+    let mut cyto_annotated = mk_syn(41, vec!["cytoplasm"], false, 0, &[]);
+    cyto_annotated.surface_audit = Some(default_surface_audit());
+
     assert_eq!(
         classify_chain_conflict_compartment(&sp_ch),
         ChainConflictCompartment::PureExtracellular
@@ -3360,33 +3435,43 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
         ChainConflictCompartment::PureExtracellular
     );
     assert_eq!(
-        classify_chain_conflict_compartment(&trx_ch),
-        ChainConflictCompartment::PureIntracellular
-    );
-    assert_eq!(
         classify_chain_conflict_compartment(&non_redox_cxxc_ch),
         ChainConflictCompartment::PureExtracellular
     );
     assert_eq!(
-        classify_chain_conflict_compartment(&cyto_ch),
+        classify_chain_conflict_compartment(&cyto_annotated),
         ChainConflictCompartment::PureIntracellular
     );
-    for abst in [&no3d_ch, &one_ss, &tm_ch, &dual_ch] {
+    // INV-MULTIMER-COMPARTMENT-CONSISTENCY: when compartment_hints are empty, 0 oxidizing
+    // disulfides + absent SP (including mature SP-stripped disulfide-free secreted proteins
+    // and unannotated Trx-like folds) MUST abstain rather than falsely claiming PureIntracellular.
+    for abst in [&trx_ch, &cyto_ch, &no3d_ch, &one_ss, &tm_ch, &dual_ch] {
         assert_eq!(
             classify_chain_conflict_compartment(abst),
             ChainConflictCompartment::Abstain
         );
     }
-    assert!(has_multimer_compartment_conflict(&[
+    assert!(!has_multimer_compartment_conflict(&[
         dis_ch.clone(),
         trx_ch.clone()
     ]));
-    assert!(has_multimer_compartment_conflict(&[sp_ch, cyto_ch.clone()]));
     assert!(!has_multimer_compartment_conflict(&[
-        trx_ch,
+        sp_ch.clone(),
         cyto_ch.clone()
     ]));
-    assert!(!has_multimer_compartment_conflict(&[tm_ch, cyto_ch]));
+    assert!(has_multimer_compartment_conflict(&[
+        dis_ch.clone(),
+        cyto_annotated.clone()
+    ]));
+    assert!(has_multimer_compartment_conflict(&[
+        sp_ch,
+        cyto_annotated.clone()
+    ]));
+    assert!(!has_multimer_compartment_conflict(&[
+        trx_ch,
+        cyto_annotated.clone()
+    ]));
+    assert!(!has_multimer_compartment_conflict(&[tm_ch, cyto_annotated]));
     assert!(!has_multimer_compartment_conflict(&[dual_ch, dis_ch]));
 }
 
@@ -3520,12 +3605,17 @@ fn test_p3djoin_v10_rescues_truncated_heteromer_and_identifies_cluster_compartme
     assert_eq!(rep.chains[1].compartment_hints, ["secreted"]);
     assert!(!rep.compartment_conflict);
     let diags = rep.all_diagnostics();
-    let cd = find_code(&diags, AuditConflictCode::MultimerCompartmentConflict).expect("conflict");
-    assert_eq!(cd.kind, super::TestFindingKind::Conflict);
+    assert_no_code(
+        &diags,
+        AuditConflictCode::MultimerCompartmentConflict,
+        "verified PDB heteromer must not contradict compartment_conflict=false",
+    );
+    let summary = rep.compartment_summary.as_str();
     assert!(
-        cd.message.contains("intracellular: chain #1")
-            && cd.message.contains("secreted/extracellular: chain #2")
-            && cd.message.contains("9XYZ")
+        summary.contains("intracellular: chain #1")
+            && summary.contains("secreted/extracellular: chain #2")
+            && summary.contains("9XYZ"),
+        "expected verified PDB heteromer compartment summary, got {summary:?}"
     );
     assert_coherent(&rep, "p3djoin v10");
     Ok(())

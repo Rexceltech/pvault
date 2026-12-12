@@ -32,8 +32,14 @@ pub(crate) fn emit_complex_pairing_diagnostic(
                 ),
             );
         }
-        ComplexPairingDiagOutcome::CompartmentConflictVerifiedPdb { chain_ids }
-        | ComplexPairingDiagOutcome::CompartmentConflictError { chain_ids } => {
+        ComplexPairingDiagOutcome::CompartmentConflictVerifiedPdb { chain_ids } => {
+            // INV-MULTIMER-COMPARTMENT-CONSISTENCY: experimentally verified PDB co-complexes
+            // (>= 80% subunit identity) set `eval.compartment_conflict = false` and surface the
+            // bridging PDB provenance in `report.compartment_summary`; NEVER emit a hard
+            // `MultimerCompartmentConflict` contradicting `compartment_conflict: false`.
+            let _ = chain_ids.as_slice();
+        }
+        ComplexPairingDiagOutcome::CompartmentConflictError { chain_ids } => {
             sink.emit_conflict(
                 AuditConflictDto::for_complex(
                     AuditConflictCode::MultimerCompartmentConflict,

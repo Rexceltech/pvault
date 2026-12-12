@@ -2013,15 +2013,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &stage3.topology_spans,
             &mut buf_state.cleavage_profile,
         );
-        let sp_vs_tm1_posterior = resolve_probabilistic_sp_vs_tm1_evidence(
+        let nterm_topology = resolve_probabilistic_sp_vs_tm1_evidence(
             input,
             stage1.resolved_sp,
             stage1.expressed_sp_ctx.as_ref(),
             &stage3.topology_spans,
             &buf_state.cleavage_profile,
         );
+        let topology_predictor_source = if input.spine.pvtopo.is_some() {
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+        } else {
+            pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
+        };
         let bayesian_evidence = ChainBayesianEvidence {
-            sp_vs_tm1: sp_vs_tm1_posterior,
+            nterm_topology,
+            topology_predictor_source,
             strongest_tm_helix: (stage1.bio.tm_helices > 0)
                 .then_some(pre_rebase_tm_posterior)
                 .flatten(),
@@ -3496,7 +3502,7 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     expressed_sp_ctx: Option<&ExpressedSpContext>,
     topology_spans: &[TopologySpanDto],
     cleavage_profile: &CleavageMatureProfileDto,
-) -> Option<pvault_core::biophysics::NTermSpVsTm1Posterior> {
+) -> Option<pvault_core::biophysics::NtermTopologyEvidence> {
     if input.chain_kind != EvaluatedChainKind::FullProtein
         || cleavage_profile.canonical_leader.is_some()
         || pvault_core::biophysics::detect_canonical_expression_leader_with_core(
@@ -3509,7 +3515,7 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
         let use_expressed =
             expressed_sp_ctx.is_some_and(|ctx| ctx.origin == ExpressedSpOrigin::ExpressedNterm);
-        let sp_post = pvtopo.sp_vs_tm1_posterior(use_expressed);
+        let nterm_ev = pvtopo.nterm_topology_evidence(use_expressed);
         let raw_has_sp = if use_expressed {
             pvtopo
                 .expressed_leader_pred
@@ -3520,8 +3526,8 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
         };
         let sp_retracted_or_blocked = !resolved_sp.is_active()
             && (raw_has_sp
-                || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
-        return (!sp_retracted_or_blocked).then_some(sp_post);
+                || nterm_ev.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+        return (!sp_retracted_or_blocked).then_some(nterm_ev);
     }
     let sp_start0 = if resolved_sp.is_active() {
         topology_spans
@@ -3547,7 +3553,7 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     if sp_retracted_or_blocked {
         None
     } else {
-        Some(sp_post)
+        Some(pvault_core::biophysics::NtermTopologyEvidence::from_signalp_hmm(sp_post))
     }
 }
 

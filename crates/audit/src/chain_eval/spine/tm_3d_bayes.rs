@@ -720,54 +720,21 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     Tm3dSlabEvidence::Unmodeled
 }
 
-fn pdom_span_is_modeled_globular_3d(
-    pdom_span: ConstructSpan1,
-    tm_span: ConstructSpan1,
-    spine: &PrecomputedChainSpine,
-) -> bool {
-    let (primary, afdb) = spine.tm_3d_tracks();
-    let s0 = usize::from(pdom_span.start_1based().saturating_sub(1));
-    let e0 = usize::from(pdom_span.end_1based());
-    let tm_s0 = usize::from(tm_span.start_1based().saturating_sub(1));
-    let tm_e0 = usize::from(tm_span.end_1based());
-    let dom_len = e0.saturating_sub(s0).max(1);
-    for track in [primary, afdb].into_iter().flatten() {
-        let atoms0 = &track.p3d_ctx.atoms0;
-        let mut modeled = 0usize;
-        let mut n_flank_modeled = 0usize;
-        let mut c_flank_modeled = 0usize;
-        for q0 in s0..e0 {
-            if let Some(a_idx) = track.proj.construct_to_atom_usize(q0)
-                && let Some(atom) = atoms0.get(a_idx)
-                && pvault_3d::math::is_finite_xyz(atom.ca)
-            {
-                modeled += 1;
-                if q0 < tm_s0 {
-                    n_flank_modeled += 1;
-                } else if q0 >= tm_e0 {
-                    c_flank_modeled += 1;
-                }
-            }
-        }
-        if modeled >= 100
-            && modeled.saturating_mul(10) >= dom_len.saturating_mul(7)
-            && n_flank_modeled >= 15
-            && c_flank_modeled >= 15
-        {
-            return true;
-        }
-    }
-    false
-}
-
+/// Classifies globular Pfam / 3D burial context for candidate TM helix `tm_idx`
+/// (`INV-TM-3D-BURIAL-MUTEX`).
+///
+/// Promotes to `InsidePfamAnd3dGlobular` or `Inside3dGlobularFold` strictly when actual 3D
+/// burial evidence (`TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell`) is verified AND
+/// `slab_3d != Tm3dSlabEvidence::DisprovedSolubleNonSlab` so exposed single-pass TM helices
+/// (`ExposedLipidBeltOrTmBundle`) are never falsely penalized by mere Cα existence and 3D
+/// coordinates are never double-counted with `NonSpanningLoop` / β-barrel disproofs.
 fn classify_tm_helix_domain_context(
     tm_idx: usize,
     slab_3d: pvault_core::biophysics::Tm3dSlabEvidence,
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
-    spine: &PrecomputedChainSpine,
     cache: &Tm3dChainEvalCache<'_>,
 ) -> pvault_core::biophysics::TmHelixDomainContext {
-    use pvault_core::biophysics::TmHelixDomainContext;
+    use pvault_core::biophysics::{Tm3dSlabEvidence, TmHelixDomainContext};
 
     if slab_3d.is_corroborated()
         || pre_domak_pdom
@@ -780,8 +747,9 @@ fn classify_tm_helix_domain_context(
         return TmHelixDomainContext::None;
     };
     let tm_span = span_i.span;
-    let is_buried_3d =
-        cache.resolved_env(tm_idx) == TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell;
+    let allow_3d_globular = cache.resolved_env(tm_idx)
+        == TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell
+        && slab_3d != Tm3dSlabEvidence::DisprovedSolubleNonSlab;
     for dom in &pre_domak_pdom.spans {
         let p_s = dom.span.start_1based();
         let p_e = dom.span.end_1based();
@@ -803,14 +771,14 @@ fn classify_tm_helix_domain_context(
             })
             .count();
         if strong_tms_in_pdom < 2 {
-            return if is_buried_3d || pdom_span_is_modeled_globular_3d(dom.span, tm_span, spine) {
+            return if allow_3d_globular {
                 TmHelixDomainContext::InsidePfamAnd3dGlobular
             } else {
                 TmHelixDomainContext::InsideGlobularPfam
             };
         }
     }
-    if is_buried_3d {
+    if allow_3d_globular {
         return TmHelixDomainContext::Inside3dGlobularFold;
     }
     TmHelixDomainContext::None
@@ -857,7 +825,7 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
         .map(|i| classify_tm_helix_3d_slab_evidence(i, rescued_spans, &tm_3d_cache))
         .collect();
     let domains: Vec<TmHelixDomainContext> = (0..span_slice.len())
-        .map(|i| classify_tm_helix_domain_context(i, slabs[i], pre_domak_pdom, spine, &tm_3d_cache))
+        .map(|i| classify_tm_helix_domain_context(i, slabs[i], pre_domak_pdom, &tm_3d_cache))
         .collect();
     let corroborated_or_strong = span_slice
         .iter()
@@ -1159,8 +1127,7 @@ pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior<'s>(
     let mut best: Option<pvault_core::biophysics::TmHelixPosterior> = None;
     for (i, &span) in tm_spans.iter().enumerate() {
         let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, cache);
-        let domain_context =
-            classify_tm_helix_domain_context(i, slab_3d, pre_domak_pdom, spine, cache);
+        let domain_context = classify_tm_helix_domain_context(i, slab_3d, pre_domak_pdom, cache);
         let post = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: -span.peak_score,
