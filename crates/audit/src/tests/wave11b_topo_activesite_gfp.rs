@@ -487,7 +487,7 @@ proptest! {
                     site_track: &track,
                     domains: &[],
                     parent_fitness_3d: None,
-                    has_gfp_family: true,
+                    parent_pf01353_spans: &[cspan(1, 40)],
                     unblended_msa_indep: (!is_3d_only).then_some(evo_indep),
                     unblended_msa_total: (!is_3d_only).then_some(evo_tot),
                     stage2_guards: EffectClassStructuralGuards::EMPTY,
@@ -633,4 +633,245 @@ fn wave11b_buried_gfp_pf01353_excludes_surface_tyg_turn() {
             "buried PF01353 SYG at pos {p} MUST be flagged as chromophore"
         );
     }
+}
+
+fn make_buried_sy_g_template_and_domain(
+    seq: &[Residue],
+    buried_start0: usize,
+) -> (
+    Arc<pvault_query::service::discovery::PrecomputedCluster3d>,
+    ProjectedDomain3d,
+) {
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+        seq,
+        &vec![(-1.0_f32, -0.8_f32, std::f32::consts::PI); seq.len()],
+    );
+    let mut tpl_raw = build_synthetic_precomputed_3d(seq, atoms, None);
+    tpl_raw.resolved_3d.structure_source = Some(pvault_core::types::StructureSource::WwPdb);
+    let tpl = Arc::new(tpl_raw);
+    let mut per_res_hse = vec![
+        ResidueSpatialHotspot {
+            residue_idx: 1,
+            hse_up: 4,
+            hse_down: 4,
+            coord_8a: 4,
+            coord_10a: 8,
+            shannon_entropy_bits: 0.0,
+            contact_entropy_8a: 0.0,
+            quadrant: pvault_3d::HotspotQuadrant::BuriedVariable,
+            sap_8a: 0.0,
+            cys_redox_state: None,
+        };
+        seq.len()
+    ];
+    per_res_hse[buried_start0].hse_up = 16;
+    per_res_hse[buried_start0 + 1].hse_up = 18;
+    per_res_hse[buried_start0 + 2].hse_up = 24;
+    let len_u16 = u16::try_from(seq.len()).expect("len u16");
+    let dom = ProjectedDomain3d {
+        topology: DomainTopologySpan::Contiguous(cspan(1, len_u16)),
+        residue_map: DomainResidueMap::identity(seq.len()),
+        template: Arc::clone(&tpl),
+        projection: crate::projection::AtomConstructProjection::<Construct>::identity(seq.len()),
+        vetted_cofactor_contacts:
+            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
+        verified_cofactor_spans: Vec::new(),
+        direct_fes_cys_construct_indices: Vec::new(),
+        provenance_segments: Vec::new(),
+        per_res_hse,
+        modality: Domain3dModality::classify(&tpl, false),
+    };
+    (tpl, dom)
+}
+
+#[test]
+fn wave11b_chimera_non_pf01353_partner_syg_and_insertion_parity_guards() {
+    // 1. Multi-domain GFP+partner chimera: PF01353 spans aa 1..=60, non-PF01353 partner spans
+    //    aa 61..=120 with a buried SYG at 0-based 90..=92. Mutating partner Y91A MUST NOT fire
+    //    CovalentPtmGap.
+    let mut chimera_parent = parse_res(&"A".repeat(120));
+    chimera_parent[20] = Residue::S;
+    chimera_parent[21] = Residue::Y;
+    chimera_parent[22] = Residue::G;
+    chimera_parent[90] = Residue::S;
+    chimera_parent[91] = Residue::Y;
+    chimera_parent[92] = Residue::G;
+    let (_partner_tpl, partner_dom) = make_buried_sy_g_template_and_domain(&chimera_parent, 90);
+    let mut partner_mut = chimera_parent.clone();
+    partner_mut[91] = Residue::A;
+    let mut sum_partner = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_total: -2.0,
+        struct3d_delta_e: Some(-1.8),
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+        effect_class: Some(MutationalEffectClass::Destabilizing3d),
+        ..Default::default()
+    };
+    let mut verd_partner = FitnessVerdict::DeleteriousWarning;
+    let act_partner = reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed: &partner_mut,
+            parent: &chimera_parent,
+            site_track: &PerResidue3dSiteTrack::empty(120),
+            domains: std::slice::from_ref(&partner_dom),
+            parent_fitness_3d: None,
+            parent_pf01353_spans: &[cspan(1, 60)],
+            unblended_msa_indep: Some(-2.0),
+            unblended_msa_total: Some(-2.0),
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
+        },
+        &mut sum_partner,
+        &mut verd_partner,
+    );
+    assert_eq!(act_partner, SingleGuardReconcileAction::KeepScored);
+    assert_eq!(
+        sum_partner.effect_class,
+        Some(MutationalEffectClass::Destabilizing3d),
+        "buried SYG in non-PF01353 partner domain must NOT trigger CovalentPtmGap"
+    );
+}
+
+fn make_diverse_gfp_test_parent(len: usize, triad_start0: usize) -> Vec<Residue> {
+    const NON_TRIAD_AA: [Residue; 16] = [
+        Residue::A,
+        Residue::C,
+        Residue::D,
+        Residue::E,
+        Residue::F,
+        Residue::H,
+        Residue::I,
+        Residue::K,
+        Residue::L,
+        Residue::M,
+        Residue::N,
+        Residue::P,
+        Residue::Q,
+        Residue::R,
+        Residue::V,
+        Residue::W,
+    ];
+    let mut seq: Vec<Residue> = (0..len)
+        .map(|i| NON_TRIAD_AA[(i * 7 + 3) % NON_TRIAD_AA.len()])
+        .collect();
+    seq[triad_start0] = Residue::S;
+    seq[triad_start0 + 1] = Residue::Y;
+    seq[triad_start0 + 2] = Residue::G;
+    seq
+}
+
+#[test]
+fn wave11b_chromophore_insertion_parity_mixed_does_not_abstain() {
+    let chimera_parent = make_diverse_gfp_test_parent(120, 20);
+    // Mixed chromophore substitution + external insertion (`Y22A + ins100L`) under Pvvep3dOnly
+    // must NOT falsely abstain to AbstainCovalentPtmGap3dOnly because an external edit exists.
+    let (gfp_tpl, gfp_dom) = make_buried_sy_g_template_and_domain(&chimera_parent, 20);
+    let mut mixed_expr = chimera_parent.clone();
+    mixed_expr[21] = Residue::A;
+    mixed_expr.insert(100, Residue::L);
+    let mut sum_mixed = ConstructFitnessSummary {
+        mutated_positions: 2,
+        delta_e_total: -0.4,
+        struct3d_delta_e: Some(-0.4),
+        fitness_source: Some(FitnessSource::Pvvep3dOnly),
+        effect_class: Some(MutationalEffectClass::NearlyNeutral),
+        ..Default::default()
+    };
+    let mut verd_mixed = FitnessVerdict::NeutralOrBeneficial;
+    let act_mixed = reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed: &mixed_expr,
+            parent: &chimera_parent,
+            site_track: &PerResidue3dSiteTrack::empty(mixed_expr.len()),
+            domains: std::slice::from_ref(&gfp_dom),
+            parent_fitness_3d: Some(gfp_tpl.as_ref()),
+            parent_pf01353_spans: &[cspan(1, 60)],
+            unblended_msa_indep: None,
+            unblended_msa_total: None,
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
+        },
+        &mut sum_mixed,
+        &mut verd_mixed,
+    );
+    assert_eq!(
+        act_mixed,
+        SingleGuardReconcileAction::KeepScored,
+        "Y22A + external ins100L must NOT falsely trigger AbstainCovalentPtmGap3dOnly"
+    );
+}
+
+#[test]
+fn wave11b_cross_template_chromophore_insertion_fails_closed_under_3d_only() {
+    let chimera_parent = make_diverse_gfp_test_parent(120, 20);
+    let (gfp_tpl, gfp_dom) = make_buried_sy_g_template_and_domain(&chimera_parent, 20);
+    // Pure strictly-internal chromophore insertion (`ins21_22L`) with empty expressed site_track
+    // (cross-template mismatch: expressed site_track is unflagged while parent_fitness_3d is an
+    // experimental CRO-gap template or buried PF01353 domain) MUST fail closed to
+    // AbstainCovalentPtmGap3dOnly under Pvvep3dOnly.
+    let mut cro_gap_seq = chimera_parent.clone();
+    cro_gap_seq.drain(20..=22); // 3-aa experimental CRO backbone gap at parent pos 20..=22
+    let cro_atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+        &cro_gap_seq,
+        &vec![(-1.0_f32, -0.8_f32, std::f32::consts::PI); cro_gap_seq.len()],
+    );
+    let mut cro_tpl_raw = build_synthetic_precomputed_3d(&cro_gap_seq, cro_atoms, None);
+    cro_tpl_raw.resolved_3d.structure_source = Some(pvault_core::types::StructureSource::WwPdb);
+    let cro_tpl = Arc::new(cro_tpl_raw);
+
+    let mut ins_expr = chimera_parent.clone();
+    ins_expr.insert(21, Residue::L);
+    let mut sum_ins_3d = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_total: 0.8,
+        struct3d_delta_e: Some(0.8),
+        fitness_source: Some(FitnessSource::Pvvep3dOnly),
+        effect_class: Some(MutationalEffectClass::Beneficial),
+        ..Default::default()
+    };
+    let mut verd_ins_3d = FitnessVerdict::NeutralOrBeneficial;
+    let act_ins_3d = reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed: &ins_expr,
+            parent: &chimera_parent,
+            site_track: &PerResidue3dSiteTrack::empty(ins_expr.len()),
+            domains: &[],
+            parent_fitness_3d: Some(cro_tpl.as_ref()),
+            parent_pf01353_spans: &[cspan(1, 60)],
+            unblended_msa_indep: None,
+            unblended_msa_total: None,
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
+        },
+        &mut sum_ins_3d,
+        &mut verd_ins_3d,
+    );
+    assert_eq!(
+        act_ins_3d,
+        SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly,
+        "cross-template pure strictly-internal chromophore insertion under Pvvep3dOnly must fail closed"
+    );
+
+    // Also verify buried modeled-backbone PF01353 domain (HSE reuse path) catches ins21_22L.
+    let mut sum_ins_dom = sum_ins_3d.clone();
+    let mut verd_ins_dom = FitnessVerdict::NeutralOrBeneficial;
+    let act_ins_dom = reconcile_single_construct_structural_guards_core(
+        &SingleConstructGuardReconcileInput {
+            expressed: &ins_expr,
+            parent: &chimera_parent,
+            site_track: &PerResidue3dSiteTrack::empty(ins_expr.len()),
+            domains: std::slice::from_ref(&gfp_dom),
+            parent_fitness_3d: Some(gfp_tpl.as_ref()),
+            parent_pf01353_spans: &[cspan(1, 60)],
+            unblended_msa_indep: None,
+            unblended_msa_total: None,
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
+        },
+        &mut sum_ins_dom,
+        &mut verd_ins_dom,
+    );
+    assert_eq!(
+        act_ins_dom,
+        SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly,
+        "buried PF01353 domain HSE reuse path must also catch pure strictly-internal chromophore insertion"
+    );
 }

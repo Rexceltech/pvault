@@ -1250,3 +1250,70 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
         panic!("expected V5 landscape");
     }
 }
+
+#[test]
+fn wave11b_batch_chromophore_indel_abstains_under_3d_only_and_preserves_non_triad_indel() {
+    use pvault_core::epistasis::{BatchStruct3dStatus, PerResidue3dSiteTrack, Site1dFlags};
+
+    // 20-aa GFP-like sequence with `[STG]YG` chromophore triad at 0-based 9..=11 (`SYG`, 1-based 10..=12).
+    let wt = "MDEFGHIKLSYGPQRSTVWY";
+    let wt_res = residues_from_ascii(wt);
+    let land_3d_only = synthetic_v5_landscape(wt, false, true);
+    assert!(!land_3d_only.has_evo());
+    assert!(land_3d_only.has_3d());
+    let mut track = PerResidue3dSiteTrack::empty(wt_res.len());
+    for entry in &mut track.entries[9..=11] {
+        entry.flags = Site1dFlags::COVALENT_PTM_CHROMOPHORE;
+    }
+
+    let seqs = vec![
+        format!("wt:{wt}"),
+        "y11del:MDEFGHIKLSGPQRSTVWY".to_owned(), // deletes Y11 inside triad -> fail-closed
+        "ins10_11a:MDEFGHIKLSAYGPQRSTVWY".to_owned(), // strictly internal ins inside triad -> fail-closed
+        "del_outside:MDEFGHKLSYGPQRSTVWY".to_owned(), // deletes I7 outside triad -> stays scored
+    ];
+    let query = ConstructAuditQuery::new(wt);
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land_3d_only,
+        query: &query,
+        seqs: &seqs,
+        expressed_parent_residues: Some(&wt_res),
+        site_track: Some(&track),
+        invalid_entry_indices: &[],
+        explicit_edits: None,
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch eval succeeds")
+    .expect("stays ParentAnchored");
+
+    let by_label = |lbl: &str| {
+        entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .unwrap_or_else(|| panic!("missing entry {lbl}"))
+    };
+    for lbl in ["y11del", "ins10_11a"] {
+        let row = by_label(lbl);
+        assert_eq!(
+            row.status,
+            BatchVariantStatus::UnscoredOutsideCoverage,
+            "{lbl} under Pvvep3dOnly must fail closed to UnscoredOutsideCoverage"
+        );
+        assert_eq!(row.rank, None);
+        assert_eq!(row.composite_score, None);
+        assert_eq!(row.struct3d_delta_e, None);
+        assert_eq!(row.effect_class, None);
+        assert_eq!(
+            row.struct3d_status,
+            Some(BatchStruct3dStatus::CovalentPtmGap)
+        );
+    }
+    let outside = by_label("del_outside");
+    assert_eq!(
+        outside.status,
+        BatchVariantStatus::Scored,
+        "non-triad deletion must still be scored under Pvvep3dOnly"
+    );
+    assert!(outside.composite_score.is_some());
+}

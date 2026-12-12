@@ -2871,12 +2871,17 @@ fn triad_within_pf01353_span(
 /// Detects GFP-family (`PF01353`) `[STG]YG` chromophore triad 0-based start coordinates directly
 /// on `parent_residues` against an experimental parent 3D template (`p3d`), covering both
 /// 3-residue experimental `HETATM CRO` backbone gaps (`5N9O_A`) and buried modeled pre-cyclization
-/// coordinates (`1GFL_A`, zero `Surface` & `>= 1` `Core` `HSE-up`; `INV-W11B-GFP-TRIAD-GUARD-4`).
+/// coordinates (`1GFL_A`, strictly gated on `p0..=p0+2` lying inside `parent_pf01353_spans_1based`
+/// with zero `Surface` & `>= 1` `Core` `HSE-up`; `INV-W11B-GFP-TRIAD-GUARD-4`).
+///
+/// Reuses `precomputed_hse` when supplied (avoiding redundant `HSE-up` recomputation on Stage-3
+/// admitted domains).
 #[must_use]
 pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
     parent_residues: &[Residue],
     p3d: &PrecomputedCluster3d,
-    has_gfp_family: bool,
+    parent_pf01353_spans_1based: &[ConstructSpan1],
+    precomputed_hse: Option<&[pvault_3d::ResidueSpatialHotspot]>,
 ) -> Vec<usize> {
     use pvault_core::epistasis::is_gfp_chromophore_triplet;
     use pvault_core::types::{FrameProjection, ModelAtom, Pos0, SecondaryStructure};
@@ -2894,7 +2899,8 @@ pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
     if p3d.atoms0.is_empty() || active_3d.len() != p3d.atoms0.len() {
         return starts;
     }
-    if !has_gfp_family {
+    let has_pf01353_spans = !parent_pf01353_spans_1based.is_empty();
+    if !has_pf01353_spans {
         let states = &p3d.dssp().states;
         let modeled_len = states.len();
         let sheet_count = states
@@ -2906,7 +2912,7 @@ pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
         }
     }
     let proj = FrameProjection::<Construct, ModelAtom>::build(parent_residues, active_3d);
-    let per_res_hse = has_gfp_family.then(|| {
+    let owned_hse = (has_pf01353_spans && precomputed_hse.is_none()).then(|| {
         let (per_res, _) = pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(
             &pvault_3d::HseSapInput {
                 atoms: &p3d.atoms0,
@@ -2932,6 +2938,7 @@ pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
         );
         per_res
     });
+    let per_res_hse = precomputed_hse.or(owned_hse.as_deref());
     for p0 in 1..parent_residues.len().saturating_sub(3) {
         if !is_gfp_chromophore_triplet(
             parent_residues[p0],
@@ -2947,11 +2954,19 @@ pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
         let a_next = proj.project_raw_0based(p0 + 3).map(Pos0::as_usize);
         let is_exact_3aa_gap =
             a_prev.is_some() && a0.is_none() && a1.is_none() && a2.is_none() && a_next.is_some();
-        let is_buried_modeled_pf01353 = has_gfp_family
+        let in_pf01353_span = u16::try_from(p0.saturating_add(1))
+            .ok()
+            .and_then(|s1| s1.checked_add(2).map(|e1| (s1, e1)))
+            .is_some_and(|(s1, e1)| {
+                parent_pf01353_spans_1based
+                    .iter()
+                    .any(|sp| s1 >= sp.start_1based() && e1 <= sp.end_1based())
+            });
+        let is_buried_modeled_pf01353 = in_pf01353_span
             && a0.is_some()
             && a1.is_some()
             && a2.is_some()
-            && per_res_hse.as_deref().is_some_and(|hse| {
+            && per_res_hse.is_some_and(|hse| {
                 a0.zip(a1)
                     .zip(a2)
                     .is_some_and(|((i0, i1), i2)| is_buried_gfp_chromophore_hse(hse, i0, i1, i2))

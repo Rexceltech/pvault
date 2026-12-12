@@ -2406,7 +2406,7 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
     expressed: &[Residue],
     parent: &[Residue],
 ) -> AlignedCoreMutationEvents {
-    extract_aligned_core_and_parent_edits(expressed, parent).0
+    extract_aligned_core_and_parent_edits(expressed, parent).core_muts
 }
 
 /// Maximum short terminal deletion length (`15 aa`) included in parent-frame structural-guard
@@ -2415,17 +2415,28 @@ pub(crate) fn emit_expressed_aligned_core_mutation_events(
 const MAX_SHORT_TERMINAL_GUARD_DEL_AA: usize = 15;
 
 /// Extracts both construct-frame mutation events (for `site_track`) and parent-frame 0-based
-/// substituted/deleted positions (`parent_mut_or_del_pos0`) from a single bidirectional
-/// `FrameProjection(expressed <-> parent)` (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+/// Cohesive parent- and expressed-frame edit projection produced by
+/// [`extract_aligned_core_and_parent_edits`].
+#[derive(Default)]
+struct AlignedParentEditSet {
+    core_muts: AlignedCoreMutationEvents,
+    parent_mut_or_del_pos0: Vec<usize>,
+    parent_ins_after_pos0: Vec<usize>,
+}
+
+/// Projects expressed-frame mutation events (`core_muts`) AND parent-frame
+/// substituted/deleted positions (`parent_mut_or_del_pos0`) and insertion junctions
+/// (`parent_ins_after_pos0`) from a single bidirectional `FrameProjection(expressed <-> parent)`
+/// (`INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
 fn extract_aligned_core_and_parent_edits(
     expressed: &[Residue],
     parent: &[Residue],
-) -> (AlignedCoreMutationEvents, Vec<usize>) {
+) -> AlignedParentEditSet {
     use pvault_core::epistasis::ConstructMutationEvent;
     use pvault_core::types::{FrameProjection, Pos0};
 
     if expressed.is_empty() || parent.is_empty() {
-        return (AlignedCoreMutationEvents::default(), Vec::new());
+        return AlignedParentEditSet::default();
     }
     let proj = FrameProjection::<Construct, Construct>::build(expressed, parent);
     let mut first_q0: Option<usize> = None;
@@ -2439,10 +2450,11 @@ fn extract_aligned_core_and_parent_edits(
         }
     }
     let Some(start_q0) = first_q0 else {
-        return (AlignedCoreMutationEvents::default(), Vec::new());
+        return AlignedParentEditSet::default();
     };
     let mut events = Vec::new();
     let mut parent_mut_or_del_pos0 = Vec::new();
+    let mut parent_ins_after_pos0 = Vec::new();
     let mut has_internal_deletion = false;
     let mut prev_aligned: Option<(usize, usize)> = None;
     let mut first_p0: Option<usize> = None;
@@ -2463,7 +2475,7 @@ fn extract_aligned_core_and_parent_edits(
         }
         last_p0 = p0;
         if pending_ins_len > 0 {
-            if let Some((prev_q0, _)) = prev_aligned
+            if let Some((prev_q0, prev_p0)) = prev_aligned
                 && let (Ok(after_pos1), Ok(inserted_len)) = (
                     u16::try_from(prev_q0.saturating_add(1)),
                     u16::try_from(pending_ins_len),
@@ -2473,6 +2485,7 @@ fn extract_aligned_core_and_parent_edits(
                     after_pos1,
                     inserted_len,
                 });
+                parent_ins_after_pos0.push(prev_p0);
             }
             pending_ins_len = 0;
         }
@@ -2502,13 +2515,16 @@ fn extract_aligned_core_and_parent_edits(
     }
     parent_mut_or_del_pos0.sort_unstable();
     parent_mut_or_del_pos0.dedup();
-    (
-        AlignedCoreMutationEvents {
+    parent_ins_after_pos0.sort_unstable();
+    parent_ins_after_pos0.dedup();
+    AlignedParentEditSet {
+        core_muts: AlignedCoreMutationEvents {
             events,
             has_internal_deletion,
         },
         parent_mut_or_del_pos0,
-    )
+        parent_ins_after_pos0,
+    }
 }
 
 /// Projects substituted and deleted `explicit_parent` positions directly onto Stage-3 admitted
@@ -2634,29 +2650,37 @@ const _: () = assert!(core::mem::size_of::<SingleGuardReconcileAction>() == 1);
 
 /// Evaluates parent-frame chromophore triad disruption across `parent_fitness_3d` and admitted
 /// `domains`, returning `(any_parent_triad_disrupted, all_parent_edits_inside_disrupted_triads)`
-/// (`INV-W11B-GFP-TRIAD-GUARD-4`, covering parent chromophore deletions like `Y66del` and
+/// (`INV-W11B-GFP-TRIAD-GUARD-4`, covering substitutions, deletions like `Y66del`, strictly-internal
+/// insertions like `ins65_66A`, multi-domain GFP chimeras via `parent_pf01353_spans`, and
 /// cross-template parity when `parent_fitness_3d` differs from the construct surface template).
 fn evaluate_parent_frame_chromophore_triad_disruption(
     expressed: &[Residue],
     parent: &[Residue],
-    parent_mut_or_del_pos0: &[usize],
+    edits: &AlignedParentEditSet,
     domains: &[crate::structural_model::ProjectedDomain3d],
     parent_fitness_3d: Option<&PrecomputedCluster3d>,
-    has_gfp_family: bool,
+    parent_pf01353_spans: &[ConstructSpan1],
 ) -> (bool, bool) {
     use pvault_core::epistasis::is_gfp_chromophore_triplet;
     use pvault_core::types::{FrameProjection, Pos0};
 
-    if parent.len() < 5 || parent_mut_or_del_pos0.is_empty() {
+    if parent.len() < 5
+        || (edits.parent_mut_or_del_pos0.is_empty() && edits.parent_ins_after_pos0.is_empty())
+    {
         return (false, false);
     }
     let mut triad_starts: Vec<usize> = Vec::new();
     if let Some(p3d) = parent_fitness_3d {
+        let matching_dom_hse = domains
+            .iter()
+            .find(|d| d.template.chain_id() == p3d.chain_id() && !d.per_res_hse.is_empty())
+            .map(|d| d.per_res_hse.as_slice());
         triad_starts.extend(
             crate::surface_and_rescue::collect_parent_chromophore_triad_starts_from_template(
                 parent,
                 p3d,
-                has_gfp_family,
+                parent_pf01353_spans,
+                matching_dom_hse,
             ),
         );
     }
@@ -2664,11 +2688,13 @@ fn evaluate_parent_frame_chromophore_triad_disruption(
         if parent_fitness_3d.is_some_and(|p| p.chain_id() == dom.template.chain_id()) {
             continue;
         }
+        let dom_hse = (!dom.per_res_hse.is_empty()).then_some(dom.per_res_hse.as_slice());
         triad_starts.extend(
             crate::surface_and_rescue::collect_parent_chromophore_triad_starts_from_template(
                 parent,
                 &dom.template,
-                has_gfp_family,
+                parent_pf01353_spans,
+                dom_hse,
             ),
         );
     }
@@ -2680,8 +2706,11 @@ fn evaluate_parent_frame_chromophore_triad_disruption(
     let p2e = FrameProjection::<Construct, Construct>::build(parent, expressed);
     let mut disrupted: Vec<usize> = Vec::new();
     for p0 in triad_starts {
-        let hit = (p0..=p0 + 2).any(|p| parent_mut_or_del_pos0.binary_search(&p).is_ok());
-        if !hit {
+        let hit_sub_or_del =
+            (p0..=p0 + 2).any(|p| edits.parent_mut_or_del_pos0.binary_search(&p).is_ok());
+        let hit_internal_ins = edits.parent_ins_after_pos0.binary_search(&p0).is_ok()
+            || edits.parent_ins_after_pos0.binary_search(&(p0 + 1)).is_ok();
+        if !hit_sub_or_del && !hit_internal_ins {
             continue;
         }
         let preserved = match (
@@ -2705,10 +2734,60 @@ fn evaluate_parent_frame_chromophore_triad_disruption(
     if disrupted.is_empty() {
         return (false, false);
     }
-    let all_edits_in_disrupted = parent_mut_or_del_pos0
+    let all_sub_or_del_in_disrupted = edits
+        .parent_mut_or_del_pos0
         .iter()
         .all(|&p| disrupted.iter().any(|&t0| p >= t0 && p <= t0 + 2));
-    (true, all_edits_in_disrupted)
+    let all_ins_in_disrupted = edits
+        .parent_ins_after_pos0
+        .iter()
+        .all(|&ins_p0| disrupted.iter().any(|&t0| ins_p0 == t0 || ins_p0 == t0 + 1));
+    (true, all_sub_or_del_in_disrupted && all_ins_in_disrupted)
+}
+
+/// Projects expressed-frame `PF01353` (GFP) domain spans onto 1-based parent coordinates so
+/// buried modeled-backbone chromophore detection stays strictly scoped to `PF01353` domains on
+/// multi-domain GFP chimeras (`INV-W11B-GFP-TRIAD-GUARD-4`).
+fn project_pf01353_spans_to_parent(
+    expressed: &[Residue],
+    parent: &[Residue],
+    domains: &[ConstructDomainSpanDto],
+) -> Vec<ConstructSpan1> {
+    use pvault_core::types::{FrameProjection, Pos0};
+
+    let has_gfp = domains
+        .iter()
+        .any(|d| crate::surface_and_rescue::is_gfp_chromophore_family_label(&d.label));
+    if !has_gfp || expressed.is_empty() || parent.is_empty() {
+        return Vec::new();
+    }
+    let e2p = FrameProjection::<Construct, Construct>::build(expressed, parent);
+    let mut out = Vec::new();
+    for d in domains {
+        if !crate::surface_and_rescue::is_gfp_chromophore_family_label(&d.label) {
+            continue;
+        }
+        let s0 = usize::from(d.span.start_1based().saturating_sub(1)).min(expressed.len());
+        let e0 = usize::from(d.span.end_1based()).min(expressed.len());
+        let mut min_p0: Option<usize> = None;
+        let mut max_p0: usize = 0;
+        for q0 in s0..e0 {
+            if let Some(p0) = e2p.project_raw_0based(q0).map(Pos0::as_usize) {
+                min_p0 = Some(min_p0.map_or(p0, |cur| cur.min(p0)));
+                max_p0 = max_p0.max(p0);
+            }
+        }
+        if let Some(lo) = min_p0
+            && let (Ok(s1), Ok(e1)) = (
+                u16::try_from(lo.saturating_add(1)),
+                u16::try_from(max_p0.saturating_add(1)),
+            )
+            && let Some(span) = ConstructSpan1::from_raw_1based(s1, e1)
+        {
+            out.push(span);
+        }
+    }
+    out
 }
 
 /// Cohesive immutable input bundle for [`reconcile_single_construct_structural_guards_core`].
@@ -2718,15 +2797,15 @@ pub(crate) struct SingleConstructGuardReconcileInput<'a> {
     pub(crate) site_track: &'a pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
     pub(crate) parent_fitness_3d: Option<&'a PrecomputedCluster3d>,
-    pub(crate) has_gfp_family: bool,
+    pub(crate) parent_pf01353_spans: &'a [ConstructSpan1],
     pub(crate) unblended_msa_indep: Option<f32>,
     pub(crate) unblended_msa_total: Option<f32>,
     pub(crate) stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
 
 /// Restores unblended Evo/MSA fitness (or returns `AbstainCovalentPtmGap3dOnly` under `Pvvep3dOnly`
-/// / absent Evo/MSA) when all mutated sites lie inside a disrupted `PF01353` chromophore triad
-/// (`INV-W11B-GFP-TRIAD-GUARD-4`).
+/// / absent or non-finite Evo/MSA) when all mutated sites lie inside a disrupted `PF01353`
+/// chromophore triad (`INV-W11B-GFP-TRIAD-GUARD-4`).
 fn apply_single_construct_chromophore_abstention(
     inp: &SingleConstructGuardReconcileInput<'_>,
     summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
@@ -2736,7 +2815,9 @@ fn apply_single_construct_chromophore_abstention(
     let fitness_source = summary
         .fitness_source
         .unwrap_or(FitnessSource::AnalyticalMsaFallback);
-    if fitness_source == FitnessSource::Pvvep3dOnly || inp.unblended_msa_total.is_none() {
+    if fitness_source == FitnessSource::Pvvep3dOnly
+        || !inp.unblended_msa_total.is_some_and(f32::is_finite)
+    {
         return SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly;
     }
     summary.struct3d_delta_e = None;
@@ -2773,15 +2854,14 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
     if summary.mutated_positions == 0 {
         return SingleGuardReconcileAction::KeepScored;
     }
-    let (core_muts, parent_mut_or_del_pos0) =
-        extract_aligned_core_and_parent_edits(inp.expressed, inp.parent);
+    let edits = extract_aligned_core_and_parent_edits(inp.expressed, inp.parent);
     let triad_mode = ChromophoreTriadCheckMode::ExpressedConstructTrack {
         expressed_residues: inp.expressed,
     };
-    let site_track_guards = if !inp.site_track.is_empty() && !core_muts.events.is_empty() {
+    let site_track_guards = if !inp.site_track.is_empty() && !edits.core_muts.events.is_empty() {
         inp.site_track
             .extract_structural_guards_for_events_with_mode(
-                &core_muts.events,
+                &edits.core_muts.events,
                 inp.expressed.len(),
                 0,
                 inp.expressed.len(),
@@ -2792,17 +2872,17 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
     };
     let parent_template_guards = collect_parent_frame_template_structural_guards(
         inp.parent,
-        &parent_mut_or_del_pos0,
+        &edits.parent_mut_or_del_pos0,
         inp.domains,
     );
     let (parent_triad_disrupted, all_parent_edits_in_disrupted_triad) =
         evaluate_parent_frame_chromophore_triad_disruption(
             inp.expressed,
             inp.parent,
-            &parent_mut_or_del_pos0,
+            &edits,
             inp.domains,
             inp.parent_fitness_3d,
-            inp.has_gfp_family,
+            inp.parent_pf01353_spans,
         );
     let mut guards = inp
         .stage2_guards
@@ -2818,13 +2898,13 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
     {
         return SingleGuardReconcileAction::KeepScored;
     }
-    let track_all_disrupted = !core_muts.has_internal_deletion
+    let track_all_disrupted = !edits.core_muts.has_internal_deletion
         && !inp.site_track.is_empty()
-        && !core_muts.events.is_empty()
+        && !edits.core_muts.events.is_empty()
         && inp
             .site_track
             .all_events_hit_disrupted_chromophore_triad_aligned(
-                &core_muts.events,
+                &edits.core_muts.events,
                 inp.expressed.len(),
                 0,
                 inp.expressed.len(),
@@ -2886,7 +2966,7 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
             site_track,
             domains: &[],
             parent_fitness_3d: None,
-            has_gfp_family: false,
+            parent_pf01353_spans: &[],
             unblended_msa_indep: msa_indep,
             unblended_msa_total: msa_total,
             stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
@@ -2910,10 +2990,11 @@ fn reconcile_single_construct_structural_guards(
     let Some(explicit_parent) = input.explicit_parent else {
         return;
     };
-    let has_gfp_family = domains_and_linkers
-        .domains
-        .iter()
-        .any(|d| crate::surface_and_rescue::is_gfp_chromophore_family_label(&d.label));
+    let parent_pf01353_spans = project_pf01353_spans_to_parent(
+        &input.expressed_chain.residues,
+        &explicit_parent.residues,
+        &domains_and_linkers.domains,
+    );
     let parent_fitness_3d = stage2.parent_fitness_3d.as_deref();
     let abstain_ref = {
         let FitnessEvalOutcome::Scored {
@@ -2935,7 +3016,7 @@ fn reconcile_single_construct_structural_guards(
                 site_track: &structural_model.site_track,
                 domains: &structural_model.domains,
                 parent_fitness_3d,
-                has_gfp_family,
+                parent_pf01353_spans: &parent_pf01353_spans,
                 unblended_msa_indep: *unblended_msa_indep,
                 unblended_msa_total: *unblended_msa_total,
                 stage2_guards: *stage2_guards,

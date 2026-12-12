@@ -3302,17 +3302,8 @@ fn score_batch_sub_with_chromophore_guard(
     guards: EffectClassStructuralGuards,
     triad_mode: ChromophoreTriadCheckMode<'_>,
 ) -> Option<LandscapeSubScore> {
-    let all_muts_disrupt_chromophore = guards.hits_covalent_ptm_gap()
-        && cand.cassette_edit_positions.is_empty()
-        && ctx.inp.site_track.is_some_and(|track| {
-            track.all_events_hit_disrupted_chromophore_triad_aligned(
-                cand.events,
-                ctx.track_span.raw_parent_len,
-                ctx.track_span.cargo_offset0,
-                ctx.track_span.cargo_len,
-                triad_mode,
-            )
-        });
+    let all_muts_disrupt_chromophore =
+        batch_events_all_disrupt_chromophore(ctx, cand, guards, triad_mode);
     ctx.inp
         .landscape
         .score_substitutions(muts)
@@ -3645,11 +3636,16 @@ fn score_decomposed_indel_events(
     landscape: &PvvepProteinLandscape,
     subs: &[(usize, u8)],
     gap_edits: &[(usize, usize, Vec<Residue>)],
+    abstain_sub_3d_chromophore: bool,
 ) -> Result<DecomposedIndelScores, bool> {
     let sub_scored = if subs.is_empty() {
         None
     } else {
-        Some(landscape.score_substitutions(subs).ok_or(true)?)
+        let mut s = landscape.score_substitutions(subs).ok_or(true)?;
+        if abstain_sub_3d_chromophore && !apply_batch_chromophore_triad_abstention(&mut s) {
+            return Err(true);
+        }
+        Some(s)
     };
     let mut total_bits_f64 = sub_scored.map_or(0.0_f64, |s| f64::from(s.delta_e_total));
     let mut gap_scores: Vec<f32> = Vec::with_capacity(gap_edits.len());
@@ -3690,74 +3686,88 @@ fn collect_indel_sub_unscored_and_count(
     (unscored_positions, scored_sub_count)
 }
 
-fn score_batch_indel_entry(
+fn batch_events_all_disrupt_chromophore(
     ctx: &BatchEntrySharedCtx<'_>,
-    cand: BatchCandidateView<'_>,
-    mutated_positions: u16,
-) -> ConstructBatchRankEntry {
-    let landscape = ctx.inp.landscape;
-    let cargo_offset0 = ctx.track_span.cargo_offset0;
-    let total_mutated_sites = mutated_positions
-        .saturating_add(u16::try_from(cand.cassette_edit_positions.len()).unwrap_or(u16::MAX));
-    let DecomposedBatchIndelEdits { subs, gap_edits } = decompose_indel_or_mixed_edits(
-        &landscape.ref_residues,
-        cand.cand_res,
-        cand.explicit_cargo_pairs,
-    );
-    let site_annotation = resolve_batch_site_annotation_with_chromophore(
-        ctx.inp.site_track,
-        cand.events,
+    cand: &BatchCandidateView<'_>,
+    guards: EffectClassStructuralGuards,
+    triad_mode: ChromophoreTriadCheckMode<'_>,
+) -> bool {
+    guards.hits_covalent_ptm_gap()
+        && cand.cassette_edit_positions.is_empty()
+        && ctx.inp.site_track.is_some_and(|track| {
+            track.all_events_hit_disrupted_chromophore_triad_aligned(
+                cand.events,
+                ctx.track_span.raw_parent_len,
+                ctx.track_span.cargo_offset0,
+                ctx.track_span.cargo_len,
+                triad_mode,
+            )
+        })
+}
+
+fn score_batch_indel_with_chromophore_guard(
+    ctx: &BatchEntrySharedCtx<'_>,
+    cand: &BatchCandidateView<'_>,
+    subs: &[(usize, u8)],
+    gap_edits: &[(usize, usize, Vec<Residue>)],
+    guards: EffectClassStructuralGuards,
+    triad_mode: ChromophoreTriadCheckMode<'_>,
+) -> Result<DecomposedIndelScores, bool> {
+    let all_muts_disrupt_chromophore =
+        batch_events_all_disrupt_chromophore(ctx, cand, guards, triad_mode);
+    if all_muts_disrupt_chromophore && !ctx.inp.landscape.has_evo() {
+        return Err(true);
+    }
+    score_decomposed_indel_events(
+        ctx.inp.landscape,
+        subs,
+        gap_edits,
+        all_muts_disrupt_chromophore,
+    )
+}
+
+struct ScoredIndelFinalizeInput<'a> {
+    landscape: &'a PvvepProteinLandscape,
+    cand: BatchCandidateView<'a>,
+    cargo_offset0: usize,
+    total_mutated_sites: u16,
+    ultra_viol: u16,
+    subs: &'a [(usize, u8)],
+    gap_edits: &'a [(usize, usize, Vec<Residue>)],
+    scored: DecomposedIndelScores,
+    site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> ConstructBatchRankEntry {
+    let ScoredIndelFinalizeInput {
+        landscape,
+        cand,
+        cargo_offset0,
         total_mutated_sites,
-        ctx.track_span,
-        ChromophoreTriadCheckMode::BatchParentTrack {
-            parent_cargo_residues: &landscape.ref_residues,
-            cargo_offset0,
-            cargo_subs: &subs,
-        },
-    );
-    let unmodeled_3d_sites: Vec<ConstructPos1> = subs
-        .iter()
-        .filter(|&&(p, _)| landscape.is_site_unmodeled_3d(p))
-        .filter_map(|&(p, _)| ConstructPos1::try_from_usize(cargo_offset0 + p + 1))
-        .collect();
-    let has_template_mismatch = subs
-        .iter()
-        .any(|&(p, _)| landscape.is_site_template_mismatch(p));
-    let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
-
-    let scored = match score_decomposed_indel_events(landscape, &subs, &gap_edits) {
-        Ok(s) => s,
-        Err(include_subs) => {
-            return unscored_indel_batch_entry(UnscoredIndelEntryInput {
-                cand,
-                total_mutated_sites,
-                ultra_viol,
-                unscored_subs: if include_subs { &subs } else { &[] },
-                cargo_offset0,
-                unmodeled_3d_sites,
-                has_template_mismatch,
-                site_annotation,
-            });
-        }
-    };
-
+        ultra_viol,
+        subs,
+        gap_edits,
+        scored,
+        site_annotation,
+        unmodeled_3d_sites,
+    } = inp;
     let (unscored_positions, scored_sub_count) = collect_indel_sub_unscored_and_count(
         landscape,
         cargo_offset0,
         cand.cassette_edit_positions,
-        &subs,
+        subs,
     );
     let scored_edit_count = u16::try_from(scored_sub_count.saturating_add(gap_edits.len()))
         .unwrap_or(u16::MAX)
         .max(1);
-    let has_unmodeled_3d_gap = any_indel_event_unmodeled_3d(landscape, cand.events, cargo_offset0)
+    let mut guards = site_annotation.guards;
+    if any_indel_event_unmodeled_3d(landscape, cand.events, cargo_offset0)
         || (landscape.fitness_source == FitnessSource::PvvepDual3dEvo
-            && !unmodeled_3d_sites.is_empty());
-    let guards = if has_unmodeled_3d_gap {
-        site_annotation.guards.with_unmodeled_3d_gap()
-    } else {
-        site_annotation.guards
-    };
+            && !unmodeled_3d_sites.is_empty())
+    {
+        guards = guards.with_unmodeled_3d_gap();
+    }
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.total_bits,
         msa_total_delta_e: landscape.has_evo().then_some(scored.total_bits),
@@ -3768,9 +3778,9 @@ fn score_batch_indel_entry(
     let primary_edit = select_batch_indel_primary_edit(
         landscape,
         cargo_offset0,
-        &subs,
+        subs,
         scored.sub_scored,
-        &gap_edits,
+        gap_edits,
         &scored.gap_scores,
     );
     scored_batch_rank_entry(ScoredBatchEntrySpec {
@@ -3796,6 +3806,72 @@ fn score_batch_indel_entry(
         has_template_mismatch_abstained: scored
             .sub_scored
             .is_some_and(|s| s.has_template_mismatch_abstained),
+    })
+}
+
+fn score_batch_indel_entry(
+    ctx: &BatchEntrySharedCtx<'_>,
+    cand: BatchCandidateView<'_>,
+    mutated_positions: u16,
+) -> ConstructBatchRankEntry {
+    let landscape = ctx.inp.landscape;
+    let cargo_offset0 = ctx.track_span.cargo_offset0;
+    let total_mutated_sites = mutated_positions
+        .saturating_add(u16::try_from(cand.cassette_edit_positions.len()).unwrap_or(u16::MAX));
+    let DecomposedBatchIndelEdits { subs, gap_edits } = decompose_indel_or_mixed_edits(
+        &landscape.ref_residues,
+        cand.cand_res,
+        cand.explicit_cargo_pairs,
+    );
+    let triad_mode = ChromophoreTriadCheckMode::BatchParentTrack {
+        parent_cargo_residues: &landscape.ref_residues,
+        cargo_offset0,
+        cargo_subs: &subs,
+    };
+    let site_annotation = resolve_batch_site_annotation_with_chromophore(
+        ctx.inp.site_track,
+        cand.events,
+        total_mutated_sites,
+        ctx.track_span,
+        triad_mode,
+    );
+    let unmodeled_3d_sites = collect_unmodeled_3d_batch_sites(landscape, cargo_offset0, &subs);
+    let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
+    let scored = match score_batch_indel_with_chromophore_guard(
+        ctx,
+        &cand,
+        &subs,
+        &gap_edits,
+        site_annotation.guards,
+        triad_mode,
+    ) {
+        Ok(s) => s,
+        Err(include_subs) => {
+            return unscored_indel_batch_entry(UnscoredIndelEntryInput {
+                cand,
+                total_mutated_sites,
+                ultra_viol,
+                unscored_subs: if include_subs { &subs } else { &[] },
+                cargo_offset0,
+                unmodeled_3d_sites,
+                has_template_mismatch: subs
+                    .iter()
+                    .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
+                site_annotation,
+            });
+        }
+    };
+    finalize_scored_batch_indel_entry(ScoredIndelFinalizeInput {
+        landscape,
+        cand,
+        cargo_offset0,
+        total_mutated_sites,
+        ultra_viol,
+        subs: &subs,
+        gap_edits: &gap_edits,
+        scored,
+        site_annotation,
+        unmodeled_3d_sites,
     })
 }
 
