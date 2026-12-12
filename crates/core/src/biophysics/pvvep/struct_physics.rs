@@ -3,7 +3,7 @@
 //! (`pvault_core::biophysics::pvvep::struct_physics`, `INV-V50-WTFREE-2`, `INV-W1-PHYS-UNITS-1`).
 //!
 //! Single source of truth hoisted from `pvault-vep-train::struct_aux` and shared identically
-//! across `PVVSHD04` training shard generation and live `PVVEP05` (`Struct3dTowerV3`) inference
+//! across `PVVSHD04` training shard generation and live `PVVEP07` (`Struct3dTowerV3`) inference
 //! with `#![forbid(unsafe_code)]`, zero extra crate dependencies, and compile-time typed physical
 //! energy units (`RtUnits` vs. `KcalPerMol`).
 

@@ -375,7 +375,7 @@ pub(crate) struct SingleChainAuditOutput {
     pub(crate) site_track: PerResidue3dSiteTrack,
 }
 
-/// Optional `PVVEP05` model and per-chain cache handoff for primary-chain batch & DMS evaluation.
+/// Optional `PVVEP07` model and per-chain cache handoff for primary-chain batch & DMS evaluation.
 pub(crate) struct BatchDmsVepInput<'a> {
     pub(crate) model: Option<&'a pvault_query::service::MappedPvvepModel>,
     pub(crate) handoff: Option<&'a mut pvvep::PrimaryChainVepHandoff>,
@@ -1762,7 +1762,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         // cluster-derived annotations/cofactor hints off into Stage 2 (`INV-P0-3-STAGE2-ANCHOR-SSOT-1`).
         let (stage1, stage1_meta) = self.evaluate_chain_biology_stage1(input);
 
-        // Shared per-chain `PVVEP05` landscape & `.p3d` BioAssembly 1 cache initialized once with
+        // Shared per-chain `PVVEP07` landscape & `.p3d` BioAssembly 1 cache initialized once with
         // monomer exogenous-partner filter (`INV-VEP-LANDSCAPE-REUSE-1`,
         // `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
         let partner_filter = if input.stoichiometry.is_multimer() {
@@ -1777,7 +1777,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
 
         // Stage 2: unified `0..=N` homology, `ResolvedClusterAnchor` SSOT, clade conservation
-        // (`RW-12` `neff` SSOT), & `PVVEP05` fitness.
+        // (`RW-12` `neff` SSOT), & `PVVEP07` fitness.
         let stage2 =
             self.evaluate_chain_homology_stage2(input, &stage1, stage1_meta, &mut vep_cache);
 
@@ -4025,7 +4025,7 @@ fn build_batch_dms_skipped_outcomes(spec: &BatchDmsSkippedSpec<'_>) -> Vec<Batch
         if primary_chain.and_then(|c| c.cluster_id).is_none() && !is_empty_where {
             // INV-P2-2-ORPHAN-DMS-NO-SILENT-PASS-1: an explicit `scan_mutagenesis_span` request
             // on an orphan or Stage-2 demoted unaligned construct that cannot be scored by either
-            // MSA or `PVVEP05` 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
+            // MSA or `PVVEP07` 3D must escalate to `Warning: DMS_WINDOW_UNALIGNED` rather than
             // returning a silent `PASS`, distinguishing missing 3D templates from unavailable VEP.
             let origin = if primary_chain.is_some_and(|c| c.surface_audit.is_some()) {
                 DmsWindowUnalignedOrigin::OrphanVep3dUnavailable { reason }
@@ -4184,7 +4184,7 @@ fn evaluate_pvvep_or_fallback_batch<S: VaultStorage>(
         });
     }
 
-    // Fallback strictly to analytical hoisted MSA when PVVEP05 abstained (`> MAX_VEP_SEQ_LEN`)
+    // Fallback strictly to analytical hoisted MSA when PVVEP07 abstained (`> MAX_VEP_SEQ_LEN`)
     // or routed an unanchored `DivergentOrtholog` clade batch, else emit canonical skip diagnostic.
     if vep_ctx.allow_msa
         && let Some(h_table) = hoisted
@@ -4728,7 +4728,7 @@ fn resolve_dms_redox_regime(
 }
 
 /// Shared expressed-to-cargo frame translation + post-scan expressed-frame coordinate rebasing for
-/// both `PVVEP05` and analytical-MSA windowed DMS (`INV-DMS-FRAME-PARITY-1`, `INV-W1C-6`).
+/// both `PVVEP07` and analytical-MSA windowed DMS (`INV-DMS-FRAME-PARITY-1`, `INV-W1C-6`).
 fn run_windowed_dms_in_frame<'a>(
     dms_frame: Option<DmsConstructFrame<'a>>,
     requested_span: ConstructSpan1,
@@ -5152,7 +5152,7 @@ mod wave2_periodic_and_topology_tests {
         pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
         pvault_query::service::MappedPvvepModel,
     ) {
-        use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
         use pvault_core::types::TopologyMode;
         use pvault_storage::backend::LocalMmapStorage;
         use pvault_storage::writer::VaultWriter;
@@ -5176,7 +5176,7 @@ mod wave2_periodic_and_topology_tests {
         .expect("open");
 
         let model_path = tmp.path().join("v5_evo.pvvep");
-        let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
             num_members_3d: 0,
             num_members_evo: 1,
             hidden_dim: 16,
@@ -5186,7 +5186,7 @@ mod wave2_periodic_and_topology_tests {
             partner_k_neighbors: 2,
             evo_use_gauss_dca_skip: false,
             seed: 0x5404_5404,
-            ..SyntheticPvvep05Spec::default()
+            ..SyntheticPvvep07Spec::default()
         });
         std::fs::write(&model_path, buf.as_bytes()).expect("write model");
         let model = pvault_query::service::MappedPvvepModel::open(&model_path).expect("open model");
@@ -5304,7 +5304,7 @@ mod wave2_periodic_and_topology_tests {
         };
 
         // 1. Giant parent (> 2,048 aa) + cropped cargo (20 aa) on DMS-only request:
-        //    must score cargo via PVVEP05 rather than abstaining on parent's length.
+        //    must score cargo via PVVEP07 rather than abstaining on parent's length.
         let giant_parent = vec![Residue::L; pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN + 32];
         let mut handoff_giant = pvvep::PrimaryChainVepHandoff {
             vep_cache: pvvep::ChainVepCache::default(),

@@ -750,7 +750,7 @@ pub struct ConstructBatchRankEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_delta_e: Option<f32>,
     /// Epistatic $\Delta E$ in bits (`+` = beneficial, `-` = deleterious):
-    /// pairwise `J_ij` + Hopfield cross-terms under `PVVEP05`, or analytical GEMME/Potts terms
+    /// pairwise `J_ij` + Hopfield cross-terms under `PVVEP07`, or analytical GEMME/Potts terms
     /// under `AnalyticalMsaFallback` (`None` when non-`Scored` or unmapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,

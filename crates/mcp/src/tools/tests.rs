@@ -161,7 +161,7 @@ fn sample_loaded_vep_status() -> pvault_query::service::VepRuntimeStatus {
     VepRuntimeStatus::Loaded(VepModelDescriptor {
         filename: CANONICAL_VEP_MODEL_FILENAME.to_owned(),
         file_bytes: 15_412_160,
-        format: "PVVEP05".to_owned(),
+        format: "PVVEP07".to_owned(),
         version: 5,
         num_members_3d: 1,
         num_members_evo: 1,
@@ -267,7 +267,7 @@ fn test_compact_vault_overview_with_all_structure_sources_respects_inv_5_1() {
     .expect("default compact overview");
     assert_eq!(default_compact["entity_kind"], "full_length_protein");
     assert_eq!(default_compact["vep"]["status"], "loaded");
-    assert_eq!(default_compact["vep"]["format"], "PVVEP05");
+    assert_eq!(default_compact["vep"]["format"], "PVVEP07");
     assert_eq!(default_compact["topo"]["status"], "loaded");
     assert_eq!(default_compact["topo"]["format"], "PVTOPO01");
     let mask = OverviewProjectionMask::from_slice(&[

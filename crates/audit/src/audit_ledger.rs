@@ -129,7 +129,7 @@ pub enum AuditCheckStatus {
     /// Modality detected one or more deterministic construct conflicts (never masked by skips/caveats).
     Conflict = 3,
     /// Modality ran partially (construct-specific template caveat, mixed-multimer partial skip,
-    /// PVVEP05 length limit or bypass with analytical MSA scored, or DNA optimization skipped after sequence validation).
+    /// PVVEP07 length limit or bypass with analytical MSA scored, or DNA optimization skipped after sequence validation).
     Partial = 4,
     /// Modality was not evaluated (omitted `host`, missing 3D template, apo cofactor skip, orphan,
     /// or Stage-0 early-exit abort).

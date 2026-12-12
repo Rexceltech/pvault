@@ -615,7 +615,7 @@ fn record_terminal_indel_diffs(
 }
 
 /// Parent cassette boundaries used for unified parent-anchored cassette + cargo diffing across
-/// analytical MSA (`batch_frame.rs`) and neural `PVVEP05` batch ranking (`INV-AUDIT-ADT-TRUST-5`).
+/// analytical MSA (`batch_frame.rs`) and neural `PVVEP07` batch ranking (`INV-AUDIT-ADT-TRUST-5`).
 #[derive(Copy, Clone)]
 pub struct ParentCassetteSpec<'a> {
     pub raw: &'a [Residue],

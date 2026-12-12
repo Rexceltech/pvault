@@ -905,7 +905,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::VepDisabledByFlagSkipped,
-                "Neural variant effect prediction (PVVEP05) was intentionally disabled via --allow-no-vep (PVAULT_ALLOW_NO_VEP); mutational fitness, batch ranking, and DMS fell back to analytical MSA scoring (3D-only scoring skipped).",
+                "Neural variant effect prediction (PVVEP07) was intentionally disabled via --allow-no-vep (PVAULT_ALLOW_NO_VEP); mutational fitness, batch ranking, and DMS fell back to analytical MSA scoring (3D-only scoring skipped).",
             );
         }
         super::VepAuditSkipState::ExceedsResidueLimit => {
@@ -913,7 +913,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                 chain.chain_id,
                 AuditSkippedCode::VepLengthLimitSkipped,
                 format!(
-                    "Neural variant effect prediction (PVVEP05) skipped because the construct/template length ({} residues) exceeds the {}-residue PVVEP ceiling (MAX_VEP_SEQ_LEN); fitness and DMS fell back to analytical MSA scoring.",
+                    "Neural variant effect prediction (PVVEP07) skipped because the construct/template length ({} residues) exceeds the {}-residue PVVEP ceiling (MAX_VEP_SEQ_LEN); fitness and DMS fell back to analytical MSA scoring.",
                     slice.effective_vep_len,
                     pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN,
                 ),
@@ -1010,7 +1010,7 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
 }
 
 /// Emits `STABILITY_FUNCTION_TRADEOFF` observation whenever apo-backbone 3D structural scoring
-/// (`PVVEP05 Struct3dTowerV3`) strongly favors a substitution (`> +0.5`) while Stage 2 internal
+/// (`PVVEP07 Struct3dTowerV3`) strongly favors a substitution (`> +0.5`) while Stage 2 internal
 /// evolutionary conservation guardrails simultaneously detect an escalated catalytic/ultraconserved
 /// defect (`INV-A3-TRADEOFF-DIAG-2`, `INV-DIAG-OFFENDING-SPAN-1`).
 pub(crate) fn append_stability_function_tradeoff_diagnostic(
@@ -1037,7 +1037,7 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
         top_span,
         AuditObservationCode::StabilityFunctionTradeoff,
         format!(
-            "3D apo-backbone stability (PVVEP05 3D ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
+            "3D apo-backbone stability (PVVEP07 3D ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
             signal.format_ddg()
         ),
     ));
@@ -1058,7 +1058,7 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
         ShallowCladeReason::SyntheticOrEngineeredCluster => {
-            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D PVVEP05 scoring where available.".to_owned()
+            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D PVVEP07 scoring where available.".to_owned()
         }
     };
     out.emit_skipped_chain(
@@ -1113,13 +1113,13 @@ fn append_destabilizing_fitness_obs(
             AnchorAuthority::ExplicitParent => "Parent-anchored",
             AnchorAuthority::ExplicitCluster | AnchorAuthority::Unanchored => "Template-referenced",
         };
-        (prefix, "3D structural fitness", "PVVEP05 3D")
+        (prefix, "3D structural fitness", "PVVEP07 3D")
     } else {
         let prefix = match reference.authority() {
             AnchorAuthority::ExplicitParent | AnchorAuthority::ExplicitCluster => "Parent-anchored",
             AnchorAuthority::Unanchored => "Clade-referenced",
         };
-        (prefix, "evolutionary fitness", "Hopf et al., 2017; PVVEP05")
+        (prefix, "evolutionary fitness", "Hopf et al., 2017; PVVEP07")
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
@@ -1184,7 +1184,7 @@ fn append_parent_mutations_outside_domain_diagnostic(
         format!("aa {preview}")
     };
     let scoring_subject = if reference.is_structure_template() {
-        "3D structural ΔE fitness scoring (PVVEP05 3D)"
+        "3D structural ΔE fitness scoring (PVVEP07 3D)"
     } else {
         "Mutational ΔE fitness scoring"
     };
@@ -1242,7 +1242,7 @@ fn append_unanchored_ortholog_fitness_skipped(
     };
     let msg = if reference.is_structure_template() {
         format!(
-            "3D structural ΔE fitness scoring (PVVEP05 3D) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
+            "3D structural ΔE fitness scoring (PVVEP07 3D) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
         )
     } else if hints.has_confirmed_active_site_defect {
         format!(
@@ -1340,7 +1340,7 @@ fn append_scored_fitness_outcome_diagnostic(
             chain.chain_id,
             AuditSkippedCode::EpistasisFitnessSkipped,
             format!(
-                "3D structural fitness (PVVEP05) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
+                "3D structural fitness (PVVEP07) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
             ),
         );
     }
@@ -1435,7 +1435,7 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 chain.chain_id,
                 AuditSkippedCode::EpistasisFitnessSkipped,
                 format!(
-                    "3D structural fitness (PVVEP05 3D) abstained on mutated covalent PTM chromophore triad relative to {ref_label} with no Evo/MSA modality available (covalent_ptm_gap; apo-barrel 3D scores at a disrupted chromophore cyclization triad are omitted rather than fabricated)."
+                    "3D structural fitness (PVVEP07 3D) abstained on mutated covalent PTM chromophore triad relative to {ref_label} with no Evo/MSA modality available (covalent_ptm_gap; apo-barrel 3D scores at a disrupted chromophore cyclization triad are omitted rather than fabricated)."
                 ),
             );
         }

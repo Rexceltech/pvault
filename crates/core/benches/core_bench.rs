@@ -1481,24 +1481,7 @@ fn bench_pvs1_wire(c: &mut Criterion) {
     group.finish();
 }
 
-fn bench_pvvep05_forward(c: &mut Criterion) {
-    use pvault_core::biophysics::pvvep::{
-        Pvvep05ProteinInput, Pvvep05Scratch, Pvvep05WeightsView, PvvepStruct3dInput,
-        PvvepStructureModality, SyntheticPvvep05Spec, build_synthetic_pvvep05_buf,
-        run_pvvep05_struct3d_forward,
-    };
-
-    let seq_len = 192usize;
-    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
-        num_members_3d: 1,
-        num_members_evo: 1,
-        hidden_dim: 128,
-        s3d_num_layers: 3,
-        evo_num_layers: 3,
-        k_neighbors: 32,
-        ..SyntheticPvvep05Spec::default()
-    });
-    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP05");
+fn build_bench_helical_coords(seq_len: usize) -> Vec<f32> {
     let mut coords = vec![0.0_f32; seq_len * 12];
     for idx in 0..seq_len {
         let pos = idx as f32;
@@ -1520,6 +1503,30 @@ fn bench_pvvep05_forward(c: &mut Criterion) {
             cz + 0.2,
         ]);
     }
+    coords
+}
+
+fn bench_pvvep07_s3d_192aa(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    seq_len: usize,
+) {
+    use pvault_core::biophysics::pvvep::{
+        Pvvep07ProteinInput, Pvvep07Scratch, Pvvep07WeightsView, PvvepStruct3dInput,
+        PvvepStructureModality, SyntheticPvvep07Spec, build_synthetic_pvvep07_buf,
+        run_pvvep07_struct3d_forward,
+    };
+
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        hidden_dim: 128,
+        s3d_num_layers: 3,
+        evo_num_layers: 3,
+        k_neighbors: 32,
+        ..SyntheticPvvep07Spec::default()
+    });
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP07");
+    let coords = build_bench_helical_coords(seq_len);
     let coord_mask = vec![true; seq_len];
     let s3d_in = PvvepStruct3dInput {
         coord_n_ca_c_o: &coords,
@@ -1530,7 +1537,7 @@ fn bench_pvvep05_forward(c: &mut Criterion) {
         modality: PvvepStructureModality::AlphaFold,
         resolution_hundredths: 0,
     };
-    let input = Pvvep05ProteinInput {
+    let input = Pvvep07ProteinInput {
         seq_len,
         crop_start: 0,
         orig_len: seq_len,
@@ -1539,19 +1546,86 @@ fn bench_pvvep05_forward(c: &mut Criterion) {
         evo_msa: None,
         regime_override: None,
     };
-
-    let mut group = c.benchmark_group("pvvep05_forward");
-    group.sample_size(20);
-    group.throughput(Throughput::Elements(seq_len as u64));
-    group.bench_function("pvvep05_s3d_192aa_d128_3l_1m", |b| {
-        let mut scratch = Pvvep05Scratch::new();
+    group.bench_function("pvvep07_s3d_192aa_d128_3l_1m", |b| {
+        let mut scratch = Pvvep07Scratch::new();
         b.iter(|| {
             let out =
-                run_pvvep05_struct3d_forward(black_box(&view), black_box(&input), &mut scratch)
-                    .expect("pvvep05 s3d forward");
+                run_pvvep07_struct3d_forward(black_box(&view), black_box(&input), &mut scratch)
+                    .expect("pvvep07 s3d forward");
             black_box(out.h_i[0][0])
         });
     });
+}
+
+fn bench_pvvep07_evo_v5_192aa(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    seq_len: usize,
+) {
+    use pvault_core::biophysics::pvvep::{
+        NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07ProteinInput, Pvvep07Scratch,
+        Pvvep07WeightsView, SyntheticPvvep07Spec, build_synthetic_pvvep07_buf,
+        run_pvvep07_evo_forward,
+    };
+
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 0,
+        num_members_evo: 1,
+        hidden_dim: 128,
+        evo_num_layers: 4,
+        k_neighbors: 24,
+        evo_j_low_rank: 16,
+        evo_hopfield_rank: 8,
+        ..SyntheticPvvep07Spec::default()
+    });
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("view EvoV5");
+    let shell_buf = vec![12u8; seq_len * 20];
+    let shell_refs: [Option<&[u8]>; NUM_PHYLO_SHELLS_V4] = [Some(&shell_buf); NUM_PHYLO_SHELLS_V4];
+    let has_msa_col = vec![true; seq_len];
+    let tier_scalars = vec![0.5_f32; seq_len * 4];
+    let evo_in = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: None,
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: shell_refs,
+            shell_log1p_neff: [3.2, 3.6, 4.0, 4.4, 4.8],
+            tier_neff: 256.0,
+            tier_scalars: Some(&tier_scalars),
+            has_msa_col: &has_msa_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    group.bench_function("pvvep07_evo_v5_192aa_d128_4l_k24_r16_1m", |b| {
+        let mut scratch = Pvvep07Scratch::new();
+        b.iter(|| {
+            let out =
+                run_pvvep07_evo_forward(black_box(&view), black_box(&evo_in), None, &mut scratch)
+                    .expect("pvvep07 evo v5 forward");
+            black_box(out.h_i[0][0])
+        });
+    });
+}
+
+fn bench_pvvep07_forward(c: &mut Criterion) {
+    let seq_len = 192usize;
+    let mut group = c.benchmark_group("pvvep07_forward");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(seq_len as u64));
+    bench_pvvep07_s3d_192aa(&mut group, seq_len);
+    bench_pvvep07_evo_v5_192aa(&mut group, seq_len);
     group.finish();
 }
 
@@ -1564,7 +1638,7 @@ criterion_group!(
     bench_epistasis_batch,
     bench_pv3dcof2,
     bench_pvtopo_a1,
-    bench_pvvep05_forward,
+    bench_pvvep07_forward,
     bench_pvs1_wire
 );
 criterion_main!(benches);

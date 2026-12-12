@@ -24,7 +24,7 @@ use super::common::{
     mutate_ascii, parse_res,
 };
 use pvault_audit::{AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
 use pvault_core::epistasis::{
     ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, BatchRankingMode, ColumnEpistasisReport,
     ConstructFitnessSummary, EpistasisCoordinateFrame, FitnessScope, FitnessSource,
@@ -63,10 +63,10 @@ const TP53_CORE_220: &str = concat!(
 fn write_nonuniform_tiny_pvvep_model(dir: &Path) -> Arc<MappedPvvepModel> {
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
     let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
-    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep05"))
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep07"))
 }
 
 fn make_cluster_stockholm(
@@ -250,7 +250,7 @@ fn verify_hbb_e7v_regime_full_and_absent_3d(label: &str, msa_slice: &str, hbb_e7
             fit_3d.fitness_source,
             Some(FitnessSource::PvvepDual3dEvo | FitnessSource::Pvvep3dOnly)
         ),
-        "[{label}] must score via PVVEP05 (PvvepDual3dEvo or Pvvep3dOnly), got {:?}",
+        "[{label}] must score via PVVEP07 (PvvepDual3dEvo or Pvvep3dOnly), got {:?}",
         fit_3d.fitness_source
     );
     assert!(
@@ -502,7 +502,7 @@ fn canary_batch_wt_struct3d_delta_e_anchored_to_zero_and_rule36() {
     );
     assert!(
         check_report_coherence(&rep).is_empty(),
-        "Anchored batch PVVEP05 report must pass report invariants: {:?}",
+        "Anchored batch PVVEP07 report must pass report invariants: {:?}",
         check_report_coherence(&rep)
     );
 }
@@ -546,7 +546,7 @@ fn canary_batch_wt_analytical_fallback_and_orphan_3d_anchoring() {
         wt_direct.composite_score
     );
 
-    // Orphan 3D-only PVVEP05 batch anchoring check.
+    // Orphan 3D-only PVVEP07 batch anchoring check.
     let unrelated = "ACDEFGHIKLMNPQRSTVWY".repeat(6);
     let sto_orphan = make_cluster_stockholm("UNREL_ORPHAN", "PF99399.1", &unrelated, 8, &[]);
     let model = write_nonuniform_tiny_pvvep_model(tmp.path());
@@ -1069,7 +1069,7 @@ fn test_rm172_vep_disabled_by_flag_emits_skipped_code_on_3d_eval() {
         check_report_coherence(&rep_disabled)
     );
 
-    // 2. When PVVEP05 model is loaded, VepDisabledByFlagSkipped must NOT be emitted.
+    // 2. When PVVEP07 model is loaded, VepDisabledByFlagSkipped must NOT be emitted.
     let models = write_nonuniform_tiny_pvvep_model(dir.path());
     let svc_loaded = build_fixture_service(
         dir.path(),
@@ -1083,7 +1083,7 @@ fn test_rm172_vep_disabled_by_flag_emits_skipped_code_on_3d_eval() {
             .skipped
             .iter()
             .any(|s| s.code == AuditSkippedCode::VepDisabledByFlagSkipped),
-        "Loaded PVVEP05 model must NOT emit VepDisabledByFlagSkipped"
+        "Loaded PVVEP07 model must NOT emit VepDisabledByFlagSkipped"
     );
     assert!(check_report_coherence(&rep_loaded).is_empty());
 }

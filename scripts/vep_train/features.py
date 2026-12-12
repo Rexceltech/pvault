@@ -36,6 +36,7 @@ from .constants import (
     NUM_PHYLO_SHELLS,
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
+    PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
     STATE3DI_UNMODELED_CODE,
@@ -53,6 +54,7 @@ from .constants import (
     VEP_RBF_D_MIN,
     VepCorpusStratum,
     ModalityRegime,
+    dequantize_gauss_dca_j_pair,
 )
 from .dataset import ApcMiCsrView, PvvshdCorpus, PvvshdSampleView, PvvshdShard
 
@@ -1860,3 +1862,240 @@ def collate_vep_batch(items: list[CompactSampleRecord]) -> dict[str, Any]:
         "is_superres_tier": torch.from_numpy(is_superres_tier),
         "deep_t_jet": torch.from_numpy(deep_t_jet),
     }
+
+
+# ---------------------------------------------------------------------------
+# PVVEP07 EvoTowerV5 4D WT-Free GaussDCA Edge Coupling Scalars (Zero Torch)
+# ---------------------------------------------------------------------------
+
+
+def compute_gauss_dca_j_edge_stats_single_numpy(j_block: np.ndarray) -> np.ndarray:
+    """Computes 4 strictly WT-free, AA-permutation-invariant, transpose-invariant edge statistics
+    from a double-centered `20x20` `GaussDCA` coupling block (`INV-V70-EVOV5-GDCA-EDGE-1`).
+
+    Accumulates strictly in fp64 matching Rust `kernel_v2.rs::compute_gauss_dca_j_edge_stats`:
+        s0 = 1.0 (matched GaussDCA J block present)
+        s1 = clamp(ln(1 + F) / 2.0, 0.0, 4.0)   where F = sqrt(sum J_ab^2)
+        s2 = clamp(max(|J_ab|) / F, 0.0, 1.0)   if F > 1e-6 else 0.0
+        s3 = clamp(sum(max(J_ab, 0)^2) / F^2, 0.0, 1.0)  if F > 1e-6 else 0.0
+    """
+    arr = np.asarray(j_block, dtype=np.float64).reshape(-1)
+    if arr.size != NUM_AA_CHANNELS * NUM_AA_CHANNELS:
+        raise ValueError(
+            f"GaussDCA J block must have {NUM_AA_CHANNELS * NUM_AA_CHANNELS} elements, got {arr.size}"
+        )
+    fin = np.isfinite(arr)
+    vals = np.where(fin, arr, 0.0)
+    sq = vals * vals
+    sum_sq = float(sq.sum())
+    pos_sq = float(np.where(vals > 0.0, sq, 0.0).sum())
+    max_abs = float(np.abs(vals).max()) if vals.size > 0 else 0.0
+    frob = math.sqrt(sum_sq)
+    s0 = np.float32(1.0)
+    s1 = np.float32(min(max(math.log1p(frob) * 0.5, 0.0), 4.0))
+    if frob > 1.0e-6:
+        s2 = np.float32(min(max(max_abs / frob, 0.0), 1.0))
+        s3 = np.float32(min(max(pos_sq / sum_sq, 0.0), 1.0))
+    else:
+        s2 = np.float32(0.0)
+        s3 = np.float32(0.0)
+    return np.array([s0, s1, s2, s3], dtype=np.float32)
+
+
+def compute_gauss_dca_j_edge_stats_batch_numpy(j_blocks: np.ndarray) -> np.ndarray:
+    """Vectorized fp64 batch computation of 4D `GaussDCA` edge statistics `[G, 4]` fp32."""
+    arr = np.asarray(j_blocks, dtype=np.float64)
+    if arr.ndim == 2 and arr.shape == (NUM_AA_CHANNELS, NUM_AA_CHANNELS):
+        return compute_gauss_dca_j_edge_stats_single_numpy(arr)[None, :]
+    n = int(arr.shape[0])
+    if n == 0:
+        return np.zeros((0, PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM), dtype=np.float32)
+    flat = arr.reshape(n, NUM_AA_CHANNELS * NUM_AA_CHANNELS)
+    vals = np.where(np.isfinite(flat), flat, 0.0)
+    sq = vals * vals
+    sum_sq = sq.sum(axis=-1)
+    pos_sq = np.where(vals > 0.0, sq, 0.0).sum(axis=-1)
+    max_abs = np.abs(vals).max(axis=-1)
+    frob = np.sqrt(sum_sq)
+    s0 = np.ones((n,), dtype=np.float32)
+    s1 = np.clip(np.log1p(frob) * 0.5, 0.0, 4.0).astype(np.float32)
+    has_norm = frob > 1.0e-6
+    safe_frob = np.where(has_norm, frob, 1.0)
+    safe_sum_sq = np.where(has_norm, sum_sq, 1.0)
+    s2 = np.where(has_norm, np.clip(max_abs / safe_frob, 0.0, 1.0), 0.0).astype(np.float32)
+    s3 = np.where(has_norm, np.clip(pos_sq / safe_sum_sq, 0.0, 1.0), 0.0).astype(np.float32)
+    return np.stack([s0, s1, s2, s3], axis=-1).astype(np.float32)
+
+
+def build_evo_v5_gauss_dca_edge_stats_numpy(
+    seq_len: int,
+    nbr_idx: np.ndarray,  # [L, K] int
+    edge_mask: np.ndarray,  # [L, K] bool
+    col_active: np.ndarray,  # [L] bool (`has_msa_col & ~msa_col_masked`)
+    gauss_dca_j_pairs: np.ndarray | None,
+    *,
+    gdca_active: bool,
+    crop_start: int = 0,
+    collect_arm_b_pairs: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass extraction of `EvoTowerV5` 4D WT-free `GaussDCA` edge stats `[L, K, 4]`
+    and optional Arm B canonical reciprocal `(gdca_u, gdca_v, gdca_k_fwd, gdca_k_rev, gdca_j)`.
+
+    Strictly enforces `INV-V2-ANTI-COPY-3` (`col_active[u] & col_active[v]`) and populates
+    4D stats for BOTH Arm A (`collect_arm_b_pairs=False`) and Arm B (`collect_arm_b_pairs=True`)
+    across all active directed edges matching `gauss_dca_j_pairs`.
+    """
+    k = int(nbr_idx.shape[1]) if nbr_idx.ndim == 2 else 0
+    edge_stats = np.zeros((seq_len, k, PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM), dtype=np.float32)
+    empty_i32 = np.zeros((0,), dtype=np.int32)
+    empty_i16 = np.zeros((0,), dtype=np.int16)
+    empty_j = np.zeros((0, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    if (
+        (not gdca_active)
+        or seq_len == 0
+        or k == 0
+        or gauss_dca_j_pairs is None
+        or len(gauss_dca_j_pairs) == 0
+    ):
+        return edge_stats, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int32)
+    ca = np.asarray(col_active, dtype=np.bool_)
+
+    # Map every unordered active pair (u < v) with both endpoints col_active -> [slot_at_u, slot_at_v]
+    valid_edge = em & ca[:, None] & ca[np.clip(nbr, 0, max(seq_len - 1, 0))]
+    ei, ek = np.nonzero(valid_edge)
+    if ei.size == 0:
+        return edge_stats, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    ej = nbr[ei, ek]
+    pair_slots: dict[tuple[int, int], list[int | None]] = {}
+    for i_val, j_val, k_val in zip(ei.tolist(), ej.tolist(), ek.tolist()):
+        if i_val < j_val:
+            entry = pair_slots.get((i_val, j_val))
+            if entry is None:
+                pair_slots[(i_val, j_val)] = [k_val, None]
+            else:
+                entry[0] = k_val
+        elif j_val < i_val:
+            entry = pair_slots.get((j_val, i_val))
+            if entry is None:
+                pair_slots[(j_val, i_val)] = [None, k_val]
+            else:
+                entry[1] = k_val
+
+    src_arr = (gauss_dca_j_pairs["src"].astype(np.int32) - int(crop_start)).tolist()
+    dst_arr = (gauss_dca_j_pairs["dst"].astype(np.int32) - int(crop_start)).tolist()
+
+    matched_p_idx: list[int] = []
+    matched_u: list[int] = []
+    matched_v: list[int] = []
+    matched_kf: list[int | None] = []
+    matched_kr: list[int | None] = []
+    matched_swapped: list[bool] = []
+    for p_idx, (raw_u, raw_v) in enumerate(zip(src_arr, dst_arr)):
+        if raw_u == raw_v or raw_u < 0 or raw_v < 0 or raw_u >= seq_len or raw_v >= seq_len:
+            continue
+        if raw_u < raw_v:
+            u_loc, v_loc, swapped = raw_u, raw_v, False
+        else:
+            u_loc, v_loc, swapped = raw_v, raw_u, True
+        slots = pair_slots.get((u_loc, v_loc))
+        if slots is not None:
+            matched_p_idx.append(p_idx)
+            matched_u.append(u_loc)
+            matched_v.append(v_loc)
+            matched_kf.append(slots[0])
+            matched_kr.append(slots[1])
+            matched_swapped.append(swapped)
+
+    if not matched_p_idx:
+        return edge_stats, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    keep_np = np.asarray(matched_p_idx, dtype=np.intp)
+    j_blocks = dequantize_gauss_dca_j_pair(
+        gauss_dca_j_pairs["j_i8"][keep_np],
+        gauss_dca_j_pairs["scale_f16"][keep_np],
+    )
+    stats_batch = compute_gauss_dca_j_edge_stats_batch_numpy(j_blocks)
+
+    gdca_u_list: list[int] = []
+    gdca_v_list: list[int] = []
+    gdca_kf_list: list[int] = []
+    gdca_kr_list: list[int] = []
+    gdca_j_list: list[np.ndarray] = []
+
+    for idx_m, (u_loc, v_loc, kf, kr, swapped) in enumerate(
+        zip(matched_u, matched_v, matched_kf, matched_kr, matched_swapped)
+    ):
+        st = stats_batch[idx_m]
+        if kf is not None:
+            edge_stats[u_loc, kf, :] = st
+        if kr is not None:
+            edge_stats[v_loc, kr, :] = st
+        if collect_arm_b_pairs and kf is not None and kr is not None:
+            gdca_u_list.append(u_loc)
+            gdca_v_list.append(v_loc)
+            gdca_kf_list.append(kf)
+            gdca_kr_list.append(kr)
+            jb = j_blocks[idx_m].T.copy() if swapped else j_blocks[idx_m]
+            gdca_j_list.append(jb)
+
+    if gdca_u_list:
+        return (
+            edge_stats,
+            np.asarray(gdca_u_list, dtype=np.int32),
+            np.asarray(gdca_v_list, dtype=np.int32),
+            np.asarray(gdca_kf_list, dtype=np.int16),
+            np.asarray(gdca_kr_list, dtype=np.int16),
+            np.stack(gdca_j_list, axis=0).astype(np.float32),
+        )
+    return edge_stats, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+
+def compute_evo_v5_edge_features_numpy(
+    nbr_idx: np.ndarray,  # [L, K] int
+    edge_mask: np.ndarray,  # [L, K] bool
+    rev_edge_slot: np.ndarray,  # [L, K] int
+    apc_mi_val: np.ndarray,  # [L, K] float32
+    gauss_dca_frob: np.ndarray,  # [L, K] float32
+    is_local_seq: np.ndarray,  # [L, K] float32
+    gauss_dca_edge_stats: np.ndarray | None = None,  # [L, K, 4] float32
+    *,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+) -> np.ndarray:
+    """Pure-NumPy fp32 `PVVEP07` `EvoTowerV5` edge features `[L, K, 75]` (`65` rel-pos + `10` scalars)."""
+    seq_len, k = nbr_idx.shape
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    em_f = em.astype(np.float32)
+    safe_j = np.clip(np.where(em, np.asarray(nbr_idx, dtype=np.int64), 0), 0, max(seq_len - 1, 0))
+    n_pos_bins = 2 * int(max_rel_pos) + 1
+    rel_pos = np.clip(safe_j - np.arange(seq_len, dtype=np.int64)[:, None], -max_rel_pos, max_rel_pos) + max_rel_pos
+    rel_onehot = np.zeros((seq_len, k, n_pos_bins), dtype=np.float32)
+    ii, kk = np.meshgrid(np.arange(seq_len), np.arange(k), indexing="ij")
+    rel_onehot[ii, kk, rel_pos] = em_f
+
+    apc_clean = np.where(em, np.asarray(apc_mi_val, dtype=np.float32), np.float32(0.0))
+    has_apc = ((apc_clean > 0.0) & em).astype(np.float32)
+    gdca_clean = np.where(em, np.asarray(gauss_dca_frob, dtype=np.float32), np.float32(0.0))
+    has_gdca = ((gdca_clean > 0.0) & em).astype(np.float32)
+    local_f = np.where(em, np.asarray(is_local_seq, dtype=np.float32), np.float32(0.0))
+    is_recip = ((np.asarray(rev_edge_slot, dtype=np.int64) >= 0) & em).astype(np.float32)
+    base_scalars = np.stack([apc_clean, has_apc, gdca_clean, has_gdca, local_f, is_recip], axis=-1).astype(np.float32)
+
+    if gauss_dca_edge_stats is not None:
+        st_clean = np.where(
+            em[:, :, None],
+            np.nan_to_num(
+                np.asarray(gauss_dca_edge_stats, dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ),
+            np.float32(0.0),
+        )
+    else:
+        st_clean = np.zeros((seq_len, k, PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM), dtype=np.float32)
+    return np.concatenate([rel_onehot, base_scalars, st_clean], axis=-1).astype(np.float32)

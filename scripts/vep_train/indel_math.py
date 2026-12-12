@@ -28,11 +28,11 @@ if TYPE_CHECKING:
 
 from .constants import (
     NUM_AA_CHANNELS,
-    PVVEP05_DEFAULT_INDEL_REG_BETA,
-    PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
-    PVVEP05_DEFAULT_RMS_MIN_SCALE,
-    PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
-    PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+    PVVEP07_DEFAULT_INDEL_REG_BETA,
+    PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
+    PVVEP07_DEFAULT_RMS_MIN_SCALE,
+    PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS,
+    PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS,
 )
 
 # Symmetric logit clamp matching Rust `indel_scoring.rs::INDEL_LOGIT_CLAMP_ABS`.
@@ -251,8 +251,8 @@ def compute_unified_mdi_1site_indel_loss_torch(
     deep_aa_raw: Tensor,  # [..., 20] fp32 (empirical deep AA dist)
     indel_base_ok: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
     deep_v: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
-    target_hmm_eps: float = PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
-    target_deep_eps: float = PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+    target_hmm_eps: float = PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS,
+    target_deep_eps: float = PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Differentiable 1-site `UnifiedMdi` deletion + insertion SmoothL1 loss strictly in nats
     (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
@@ -400,7 +400,7 @@ def score_tower_deletion_span_unified_mdi_numpy(
     *,
     hopfield_w: np.ndarray | None = None,
     hopfield_gamma_eff: np.ndarray | None = None,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact single-tower `UnifiedMdi` deletion span score in unit-RMS z-units (fp64)."""
     seq_len = int(cond_logits.shape[0])
@@ -480,7 +480,7 @@ def score_tower_insertion_span_unified_mdi_numpy(
     prefix: int,
     ins_aa: np.ndarray,
     *,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact single-tower `UnifiedMdi` insertion span score in unit-RMS z-units (fp64).
 
@@ -643,9 +643,9 @@ def score_indel_edit_unified_mdi_numpy(
     hopfield_gamma_eff: np.ndarray | None = None,
     register_sub_de: np.ndarray | None = None,
     cond_logits: np.ndarray | None = None,
-    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = 0,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact single-tower `UnifiedMdi` edit scorer in unit-RMS z-units (NumPy fp64)."""
     wt = np.asarray(wt_aa, dtype=np.int64)
@@ -781,9 +781,9 @@ def score_fused_indel_edit_unified_mdi_numpy(
     fused: dict[str, Any],
     s3d_out: dict[str, Any] | None,
     evo_out: dict[str, Any] | None,
-    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
-    indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
     """Exact dual-tower fused `UnifiedMdi` indel scorer in unit-RMS z-units matching Rust
     `score_pvvep05_indel_edit_span_unified_mdi` to `< 1e-6`.
@@ -950,7 +950,7 @@ def score_unified_mdi_deletion_torch(
     site_weights: Tensor | None = None,
     hopfield_w: Tensor | None = None,
     hopfield_gamma_eff: Tensor | None = None,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Exact single-tower `UnifiedMdi` deletion score in PyTorch fp64 (unit-RMS z-units)."""
     import torch
@@ -1052,7 +1052,7 @@ def score_unified_mdi_insertion_torch(
     ins_aa: Tensor | list[int] | np.ndarray,  # [M]
     *,
     site_weights: Tensor | None = None,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Exact single-tower `UnifiedMdi` insertion score in PyTorch fp64 (unit-RMS z-units, zero `- c_junc`)."""
     import torch

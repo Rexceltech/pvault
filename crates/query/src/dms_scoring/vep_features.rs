@@ -45,10 +45,10 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::pvvep::{
     CofactorPocketBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_GNM_DYNAMICS_CHANNELS,
-    NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
-    PVVEP05_MAX_PARTNER_RESIDUES, PVVEP05_NUM_CLOSURE_3D_CHANNELS,
-    PVVEP05_NUM_COFACTOR_GEOM_CHANNELS, Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr,
-    Pvvep05PartnerInput, Pvvep05Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
+    NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+    PVVEP07_MAX_PARTNER_RESIDUES, PVVEP07_NUM_CLOSURE_3D_CHANNELS,
+    PVVEP07_NUM_COFACTOR_GEOM_CHANNELS, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
+    Pvvep07PartnerInput, Pvvep07Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
     PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE,
     compute_bounded_gnm_dynamics, compute_pure_physics_ddg_f16, f16_bits_to_f32, f32_to_f16_bits,
     pack_dssp_3di_u8, quantize_simplex_20_u8,
@@ -81,7 +81,7 @@ use std::path::Path;
 /// (Row 0 = anchor + up to 511 homologs; matches `PVVSHD01` `MAX_POOL_ROWS`).
 pub const MAX_VEP_POOL_ROWS: usize = 512;
 
-/// Maximum raw aligned rows materialized for `PVVEP05` / `PVVSHD04` `EvoTowerV4` pooling
+/// Maximum raw aligned rows materialized for `PVVEP07` / `PVVSHD04` `EvoTowerV4` pooling
 /// before `HHfilter -diff` compression down to `512` (`INV-V40-POOLING-ORDER-3`).
 pub const MAX_VEP_V4_POOL_ROWS: usize = 2_048;
 
@@ -145,9 +145,9 @@ impl PartnerBackboneCrop {
             return Self::default();
         }
         let mut entries: Vec<(u16, u16, usize)> =
-            Vec::with_capacity(n.min(PVVEP05_MAX_PARTNER_RESIDUES));
+            Vec::with_capacity(n.min(PVVEP07_MAX_PARTNER_RESIDUES));
         for idx in 0..n {
-            if entries.len() >= PVVEP05_MAX_PARTNER_RESIDUES {
+            if entries.len() >= PVVEP07_MAX_PARTNER_RESIDUES {
                 break;
             }
             let chain_id = partner.chain_ids[idx];
@@ -290,7 +290,7 @@ impl CofactorPocketTrack {
     pub fn zeros(l: usize) -> Self {
         Self {
             class_mask_u16: vec![0u16; l],
-            geom_f16: vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS],
+            geom_f16: vec![0u16; l * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS],
             has_any_cofactor: false,
         }
     }
@@ -410,9 +410,9 @@ impl OwnedPvvepPhyloMsa {
     }
 }
 
-/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP05` closure/cofactor/
+/// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP07` closure/cofactor/
 /// partner/GNM/Phys-ΔΔG feature payload ready to borrow into [`PvvepStruct3dInput`] and
-/// [`Pvvep05Struct3dExtra`].
+/// [`Pvvep07Struct3dExtra`].
 #[derive(Clone, Debug)]
 pub struct OwnedPvvepStruct3d {
     pub modality: PvvepStructureModality,
@@ -422,21 +422,21 @@ pub struct OwnedPvvepStruct3d {
     pub dssp_3di_u8: Vec<u8>,
     pub hse_up_down: Vec<f32>,
     pub plddt: Option<Vec<f32>>,
-    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP05`).
+    /// Sequence-free `[L * 5]` `f16` 3D closure & H-bond tracks (`PVVEP07`).
     pub closure_3d_f16: Vec<u16>,
-    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP05`).
+    /// Sequence-free `[L]` `u8` break-aware `IndelSsClass` | `ca_bridge_valid` (`PVVEP07`).
     pub indel_ss_class_u8: Vec<u8>,
-    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP05`).
+    /// Optional AA-agnostic `[L]` `u16` `PV3DCOF2` pocket bitmask (`PVVEP07`).
     pub cofactor_class_mask_u16: Option<Vec<u16>>,
-    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP05`).
+    /// Optional AA-agnostic `[L * 2]` `f16` `PV3DCOF2` pocket geometry (`PVVEP07`).
     pub cofactor_geom_f16: Option<Vec<u16>>,
-    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP05`).
+    /// Optional `[P * 12]` `f32` `BioAssembly` 1 partner backbone coordinates (`PVVEP07`).
     pub partner_coords_n_ca_c_o_f32: Vec<f32>,
     /// Per-partner-residue validity mask `[P]` (`1u8` for finite partner backbones).
     pub partner_coord_mask_u8: Vec<u8>,
     /// Packed `[P]` partner chain/residue metadata `(chain_id | (orig_res_idx << 16))`.
     pub partner_meta_u32: Vec<u32>,
-    /// Optional bounded pure-Rust GNM spectral dynamics `[L * 3]` `f16` bits (`PVVEP05`).
+    /// Optional bounded pure-Rust GNM spectral dynamics `[L * 3]` `f16` bits (`PVVEP07`).
     pub gnm_dynamics_f16: Option<Vec<u16>>,
     /// Optional pure-physics side-chain `ΔΔG` `[L * 20]` `f16` bits (post-neural 3D pillar fusion only;
     /// NEVER fed to neural `Struct3dTowerV3`, `INV-V50-WTFREE-2`).
@@ -458,22 +458,22 @@ impl OwnedPvvepStruct3d {
         }
     }
 
-    /// Borrows the `PVVEP05` `Struct3dTowerV3` auxiliary 3D geometric tracks (cofactor pocket,
+    /// Borrows the `PVVEP07` `Struct3dTowerV3` auxiliary 3D geometric tracks (cofactor pocket,
     /// sequence-free 3D closure/H-bonds, break-aware `IndelSsClass`, `BioAssembly` 1 partner
-    /// backbones, bounded GNM dynamics, and post-neural `Phys-ΔΔG`) as [`Pvvep05Struct3dExtra`].
+    /// backbones, bounded GNM dynamics, and post-neural `Phys-ΔΔG`) as [`Pvvep07Struct3dExtra`].
     #[must_use]
-    pub fn as_v5_extra(&self) -> Pvvep05Struct3dExtra<'_> {
+    pub fn as_v5_extra(&self) -> Pvvep07Struct3dExtra<'_> {
         let l = self.coord_mask.len();
         let partners = (!self.partner_meta_u32.is_empty()
             && self.partner_coord_mask_u8.len() == self.partner_meta_u32.len()
             && self.partner_coords_n_ca_c_o_f32.len()
                 == self.partner_meta_u32.len() * BACKBONE_COORD_FLOATS)
-            .then_some(Pvvep05PartnerInput {
+            .then_some(Pvvep07PartnerInput {
                 coords_n_ca_c_o_f32: &self.partner_coords_n_ca_c_o_f32,
                 coord_mask_u8: &self.partner_coord_mask_u8,
                 partner_meta_u32: &self.partner_meta_u32,
             });
-        Pvvep05Struct3dExtra {
+        Pvvep07Struct3dExtra {
             cofactor_class_mask_u16: self
                 .cofactor_class_mask_u16
                 .as_deref()
@@ -481,8 +481,8 @@ impl OwnedPvvepStruct3d {
             cofactor_geom_f16: self
                 .cofactor_geom_f16
                 .as_deref()
-                .filter(|s| s.len() == l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS),
-            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP05_NUM_CLOSURE_3D_CHANNELS)
+                .filter(|s| s.len() == l * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS),
+            closure_3d_f16: (self.closure_3d_f16.len() == l * PVVEP07_NUM_CLOSURE_3D_CHANNELS)
                 .then_some(self.closure_3d_f16.as_slice()),
             indel_ss_class_u8: (self.indel_ss_class_u8.len() == l)
                 .then_some(self.indel_ss_class_u8.as_slice()),
@@ -1104,7 +1104,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
     map: &[Option<usize>],
     coord_mask_u8: &[u8],
 ) -> ClosureAndIndelGeomTrack {
-    let mut closure_3d_f16 = vec![0u16; l * PVVEP05_NUM_CLOSURE_3D_CHANNELS];
+    let mut closure_3d_f16 = vec![0u16; l * PVVEP07_NUM_CLOSURE_3D_CHANNELS];
     let mut indel_ss_class_u8 = vec![0u8; l];
     if l == 0 || atoms.is_empty() {
         return ClosureAndIndelGeomTrack {
@@ -1162,7 +1162,7 @@ pub fn compute_sequence_free_closure_and_indel_geom(
         let hb_don = (f32::from(hb.donor) / 2.0).clamp(0.0, 1.0);
         let hb_acc = (f32::from(hb.acceptor) / 2.0).clamp(0.0, 1.0);
 
-        let base = q_idx * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
+        let base = q_idx * PVVEP07_NUM_CLOSURE_3D_CHANNELS;
         closure_3d_f16[base] = f32_to_f16_bits(dist_norm);
         closure_3d_f16[base + 1] = f32_to_f16_bits(excess_norm);
         closure_3d_f16[base + 2] = f32_to_f16_bits(cv_i);
@@ -1224,14 +1224,14 @@ where
         }
     }
 
-    let mut geom_f16 = vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS];
     let mut has_any_cofactor = false;
     for i in 0..l {
         if class_mask_u16[i] != 0 {
             has_any_cofactor = true;
             let min_dist_norm = best_min_dist[i].unwrap_or(COFACTOR_UNKNOWN_DIST_FALLBACK_NORM);
-            geom_f16[i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
-            geom_f16[i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS + 1] =
+            geom_f16[i * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS] = f32_to_f16_bits(min_dist_norm);
+            geom_f16[i * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS + 1] =
                 f32_to_f16_bits(best_donor_density[i]);
         }
     }
@@ -1253,12 +1253,12 @@ fn project_cofactor_pocket_onto_anchor(
     };
     if !src.has_any_cofactor
         || src.class_mask_u16.len() < map.len()
-        || src.geom_f16.len() < map.len() * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS
+        || src.geom_f16.len() < map.len() * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS
     {
         return (None, None);
     }
     let mut class_mask = vec![0u16; l];
-    let mut geom_f16 = vec![0u16; l * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut geom_f16 = vec![0u16; l * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (c_idx, &q_opt) in map.iter().enumerate() {
         let Some(q_idx) = q_opt else {
@@ -1271,8 +1271,8 @@ fn project_cofactor_pocket_onto_anchor(
         if bits == 0 {
             continue;
         }
-        let src_g = c_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
-        let dst_g = q_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
+        let src_g = c_idx * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS;
+        let dst_g = q_idx * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS;
         if class_mask[q_idx] == 0 {
             class_mask[q_idx] = bits;
             geom_f16[dst_g] = src.geom_f16[src_g];
@@ -1593,7 +1593,7 @@ fn resolved_vep_backbone_from_p3d_chain(
     let is_experimental = chain.source.is_experimental();
 
     let (oligomer_interface_mask, oligomer_partner_context, cofactor_pocket) = if is_experimental {
-        let max_total_residues = n_res.saturating_add(PVVEP05_MAX_PARTNER_RESIDUES);
+        let max_total_residues = n_res.saturating_add(PVVEP07_MAX_PARTNER_RESIDUES);
         let (iface, partner) =
             match resolve_pv3dasm2_oligomer_context(p3d, cid, &atoms0, max_total_residues) {
                 Some(ctx) => (ctx.interface_mask, ctx.partner_context),
@@ -2181,7 +2181,7 @@ pub fn build_resolved_vep_fragment_with_indel_3d(
         .filter(|p| {
             p.has_any_cofactor
                 && p.class_mask_u16.len() == n_frag
-                && p.geom_f16.len() == n_frag * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS
+                && p.geom_f16.len() == n_frag * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS
         })
         .cloned();
     let partner_crop = bb
@@ -2244,7 +2244,7 @@ fn project_fragment_cofactor_window(
     }
     let win_len = win_map.len();
     let mut dst_mask = vec![0u16; win_len];
-    let mut dst_geom = vec![0u16; win_len * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS];
+    let mut dst_geom = vec![0u16; win_len * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS];
     let mut any = false;
     for (local_i, &mapped_opt) in win_map.iter().enumerate() {
         let Some(frag_idx_u32) = mapped_opt else {
@@ -2257,8 +2257,8 @@ fn project_fragment_cofactor_window(
         let bits = src.class_mask_u16.get(frag_idx).copied().unwrap_or(0);
         if bits != 0 {
             dst_mask[local_i] = bits;
-            let sg = frag_idx * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
-            let dg = local_i * PVVEP05_NUM_COFACTOR_GEOM_CHANNELS;
+            let sg = frag_idx * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS;
+            let dg = local_i * PVVEP07_NUM_COFACTOR_GEOM_CHANNELS;
             dst_geom[dg] = src.geom_f16[sg];
             dst_geom[dg + 1] = src.geom_f16[sg + 1];
             any = true;
@@ -2322,7 +2322,7 @@ impl ResolvedGiantVep3d {
         let mut hse_up_down = vec![0.0_f32; win_len * 2];
         let mut plddt =
             (frag.modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; win_len]);
-        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP05_NUM_CLOSURE_3D_CHANNELS];
+        let mut closure_3d_f16 = vec![0u16; win_len * PVVEP07_NUM_CLOSURE_3D_CHANNELS];
         let mut indel_ss_class_u8 = vec![0u8; win_len];
         let mut win_wt_to_atom = frag.indel_3d_sites.is_some().then(|| vec![None; win_len]);
 
@@ -2345,11 +2345,11 @@ impl ResolvedGiantVep3d {
             if let (Some(dst_p), Some(src_p)) = (plddt.as_mut(), frag.plddt.as_deref()) {
                 dst_p[local_i] = src_p[frag_idx];
             }
-            let src_cl = frag_idx * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
-            let dst_cl = local_i * PVVEP05_NUM_CLOSURE_3D_CHANNELS;
-            if src_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
-                closure_3d_f16[dst_cl..dst_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
-                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP05_NUM_CLOSURE_3D_CHANNELS],
+            let src_cl = frag_idx * PVVEP07_NUM_CLOSURE_3D_CHANNELS;
+            let dst_cl = local_i * PVVEP07_NUM_CLOSURE_3D_CHANNELS;
+            if src_cl + PVVEP07_NUM_CLOSURE_3D_CHANNELS <= frag.closure_3d_f16.len() {
+                closure_3d_f16[dst_cl..dst_cl + PVVEP07_NUM_CLOSURE_3D_CHANNELS].copy_from_slice(
+                    &frag.closure_3d_f16[src_cl..src_cl + PVVEP07_NUM_CLOSURE_3D_CHANNELS],
                 );
             }
             if let Some(&ss) = frag.indel_ss_class_u8.get(frag_idx) {
@@ -2371,7 +2371,7 @@ impl ResolvedGiantVep3d {
             frag.partner_crop.filter_within_ca_cutoff(
                 &coord_n_ca_c_o,
                 &coord_mask,
-                PVVEP05_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+                PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
             )
         };
         let partner_coord_mask_u8 = vec![1u8; win_partners.len()];
@@ -3772,7 +3772,7 @@ pub fn extract_vault_phylo_msa_for_vep(
 }
 
 // ---------------------------------------------------------------------------
-// PVVEP05 / PVVSHD04 Shared Canonical EvoV4 Feature Extraction (`INV-V40-POOLING-ORDER-3`,
+// PVVEP07 / PVVSHD04 Shared Canonical EvoV4 Feature Extraction (`INV-V40-POOLING-ORDER-3`,
 // `INV-V40-LIVE-TRAIN-PARITY-9`) — Strictly Partitioned From Untouched PVVEP01!
 // ---------------------------------------------------------------------------
 
@@ -3885,7 +3885,7 @@ pub struct EvoV4TierSummary {
     pub presence: EvoV4TrackPresence,
 }
 
-/// Owned Full-tier `PVVEP05` `EvoTowerV4` feature bundle for live standalone and vault inference
+/// Owned Full-tier `PVVEP07` `EvoTowerV4` feature bundle for live standalone and vault inference
 /// (`INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`, strictly separate from untouched `PVVEP01`
 /// [`OwnedPvvepPhyloMsa`]).
 #[derive(Clone, Debug)]
@@ -3921,10 +3921,10 @@ pub struct EvoV5FeatureBundle {
 }
 
 impl EvoV5FeatureBundle {
-    /// Borrows this owned `EvoTowerV4` feature bundle as a zero-copy [`Pvvep05EvoMsaInput`]
+    /// Borrows this owned `EvoTowerV4` feature bundle as a zero-copy [`Pvvep07EvoMsaInput`]
     /// (`INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`).
     #[must_use]
-    pub fn as_v5_input(&self) -> Pvvep05EvoMsaInput<'_> {
+    pub fn as_v5_input(&self) -> Pvvep07EvoMsaInput<'_> {
         let expected_aa = self.seq_len * NUM_AA_CHANNELS;
         let apc_mi = (self.apc_row_offsets.len() == self.seq_len + 1
             && self.apc_edge_dst.len() == self.apc_edge_val.len()
@@ -3940,7 +3940,7 @@ impl EvoV5FeatureBundle {
             && self.gauss_dca_row_offsets.len() == self.seq_len + 1
             && self.gauss_dca_edge_dst.len() == self.gauss_dca_edge_frob_f16.len()
             && !self.gauss_dca_edge_dst.is_empty())
-        .then_some(Pvvep05GaussDcaCsr {
+        .then_some(Pvvep07GaussDcaCsr {
             row_offsets: &self.gauss_dca_row_offsets,
             base_offset: 0,
             edge_dst: &self.gauss_dca_edge_dst,
@@ -3949,7 +3949,7 @@ impl EvoV5FeatureBundle {
         });
         let gauss_dca_j_pairs = (self.has_gauss_dca && !self.gauss_dca_j_pairs.is_empty())
             .then_some(self.gauss_dca_j_pairs.as_slice());
-        Pvvep05EvoMsaInput {
+        Pvvep07EvoMsaInput {
             shell_profiles_u8: [
                 self.shell_profiles_u8[0].as_deref(),
                 self.shell_profiles_u8[1].as_deref(),
@@ -4569,7 +4569,7 @@ fn compute_v4_boltz_apc_and_gauss_dca(
 
 /// Canonical single-tier `EvoTowerV4` feature summarizer implementing `INV-V40-POOLING-ORDER-3`
 /// and `INV-V40-SHARD-V4-2`, called identically by `PVVSHD04` training extraction (`phylo_msa.rs`)
-/// and live `PVVEP05` inference (`vep_features.rs`).
+/// and live `PVVEP07` inference (`vep_features.rs`).
 #[must_use]
 pub fn summarize_evo_v4_tier_from_raw_pool(
     input: &EvoV4RawPoolInput<'_>,
@@ -5338,14 +5338,14 @@ mod tests {
     fn empty_test_dms_vault_bundle() -> DmsVaultBundle {
         use crate::dms_scoring::{DmsScoringBackend, VepModalityPolicy};
         use crate::service::MappedPvvepModel;
-        use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
         use std::sync::OnceLock;
 
         static TEST_MODEL: OnceLock<Arc<MappedPvvepModel>> = OnceLock::new();
         let model = Arc::clone(TEST_MODEL.get_or_init(|| {
-            let tmp = tempfile::tempdir().expect("tempdir for synthetic pvvep05");
+            let tmp = tempfile::tempdir().expect("tempdir for synthetic pvvep07");
             let path = tmp.path().join("test_stub.pvvep");
-            let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+            let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
                 num_members_3d: 1,
                 num_members_evo: 1,
                 hidden_dim: 16,
@@ -5355,10 +5355,10 @@ mod tests {
                 partner_k_neighbors: 2,
                 evo_use_gauss_dca_skip: false,
                 seed: 0x5EED_0505,
-                ..SyntheticPvvep05Spec::default()
+                ..SyntheticPvvep07Spec::default()
             });
-            std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
-            Arc::new(MappedPvvepModel::open(&path).expect("mmap synthetic pvvep05"))
+            std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
+            Arc::new(MappedPvvepModel::open(&path).expect("mmap synthetic pvvep07"))
         }));
         DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
             model,

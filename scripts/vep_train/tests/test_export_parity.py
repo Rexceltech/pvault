@@ -734,19 +734,19 @@ class TestPvvep02ExportAndParityTorch(unittest.TestCase):
 class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
     """PVVEP06 (`INV-V60-UNIFIED-SCALE-1` + `INV-V60-PARITY-3`) PyTorch<->NumPy & header parity tests."""
 
-    def test_pvvep05_header_default_indel_mode_unified_mdi_roundtrip_and_fail_closed(self) -> None:
+    def test_pvvep07_header_default_indel_mode_unified_mdi_roundtrip_and_fail_closed(self) -> None:
         import struct
         from vep_train.constants import (
-            PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI,
-            PVVEP05_INDEL_MODE_HYBRID_S2,
-            PVVEP05_INDEL_MODE_PURE_POTTS,
-            PVVEP05_INDEL_MODE_UNIFIED_MDI,
+            PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI,
+            PVVEP07_INDEL_MODE_HYBRID_S2,
+            PVVEP07_INDEL_MODE_PURE_POTTS,
+            PVVEP07_INDEL_MODE_UNIFIED_MDI,
         )
         from vep_train.export_pvvep import (
-            MmapPvvep05Model,
-            Pvvep05Header,
-            _parse_pvvep05_indel_mode,
-            export_pvvep05_binary,
+            MmapPvvep07Model,
+            Pvvep07Header,
+            _parse_pvvep07_indel_mode,
+            export_pvvep07_binary,
         )
         from vep_train.model_v2 import (
             STRUCT3D_V3_MODEL_ARCH,
@@ -754,10 +754,10 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             Struct3dTowerV3Config,
         )
 
-        self.assertEqual(PVVEP05_INDEL_MODE_PURE_POTTS, 0)
-        self.assertEqual(PVVEP05_INDEL_MODE_HYBRID_S2, 1)
-        self.assertEqual(PVVEP05_INDEL_MODE_UNIFIED_MDI, 2)
-        self.assertEqual(PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI, 2)
+        self.assertEqual(PVVEP07_INDEL_MODE_PURE_POTTS, 0)
+        self.assertEqual(PVVEP07_INDEL_MODE_HYBRID_S2, 1)
+        self.assertEqual(PVVEP07_INDEL_MODE_UNIFIED_MDI, 2)
+        self.assertEqual(PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI, 2)
 
         for raw_mode, expected in (
             (0, 0),
@@ -773,11 +773,11 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             ("unified_mdi", 2),
             ("unified-mdi", 2),
         ):
-            self.assertEqual(_parse_pvvep05_indel_mode(raw_mode), expected)
+            self.assertEqual(_parse_pvvep07_indel_mode(raw_mode), expected)
 
         for bad_mode in (-1, 3, 99, True, "unknown_mode"):
             with self.assertRaises(ValueError):
-                _parse_pvvep05_indel_mode(bad_mode)  # type: ignore[arg-type]
+                _parse_pvvep07_indel_mode(bad_mode)  # type: ignore[arg-type]
 
         torch.manual_seed(6001)
         s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(
@@ -799,14 +799,14 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             )
             for mode_str, expected_u32 in (("pure_potts", 0), ("hybrid_s2", 1), ("unified_mdi", 2)):
                 out_bin = td / f"model_{mode_str}.pvvep"
-                meta = export_pvvep05_binary(
+                meta = export_pvvep07_binary(
                     struct3d_checkpoints=[ckpt_p],
                     out_path=out_bin,
                     default_indel_mode=mode_str,
                     parity_tol=5.0e-5,
                 )
                 self.assertEqual(meta["default_indel_mode"], expected_u32)
-                with MmapPvvep05Model(out_bin) as mm:
+                with MmapPvvep07Model(out_bin) as mm:
                     self.assertEqual(mm.header.default_indel_mode, expected_u32)
                     # Verify raw header bytes [356..360)
                     raw_hdr = out_bin.read_bytes()[:512]
@@ -822,16 +822,16 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             hc = crc32c(bytes(bad_hdr[:68]) + bytes(bad_hdr[72:]))
             struct.pack_into("<I", bad_hdr, 68, hc)
             with self.assertRaisesRegex(ValueError, "default_indel_mode"):
-                Pvvep05Header.unpack_and_validate(bytes(bad_hdr))
+                Pvvep07Header.unpack_and_validate(bytes(bad_hdr))
 
     def test_unified_mdi_pytorch_vs_numpy_parity_and_edge_cases(self) -> None:
         import math
         from vep_train.export_pvvep import (
-            numpy_fuse_pvvep05_multi_mutant,
-            numpy_pvvep05_single_mutant_delta_e,
-            score_pvvep05_fused_indel_edit_unified_mdi_numpy,
-            score_pvvep05_indel_edit_numpy,
-            score_pvvep05_indel_edit_unified_mdi_numpy,
+            numpy_fuse_pvvep07_multi_mutant,
+            numpy_pvvep07_single_mutant_delta_e,
+            score_pvvep07_fused_indel_edit_unified_mdi_numpy,
+            score_pvvep07_indel_edit_numpy,
+            score_pvvep07_indel_edit_unified_mdi_numpy,
         )
         from vep_train.model_v2 import (
             score_unified_mdi_deletion,
@@ -873,7 +873,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         sw = rng.uniform(0.2, 1.0, size=seq_len).astype(np.float64)
         sigma = 2.15
 
-        cond_np, de_np = numpy_pvvep05_single_mutant_delta_e(
+        cond_np, de_np = numpy_pvvep07_single_mutant_delta_e(
             h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
         )
         # Convert tensors
@@ -912,7 +912,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             (4, 7, np.array([(wt[4] + 1) % 20, wt[5], (wt[6] + 3) % 20], dtype=np.int64)),
         ]
         for ds0, de0, ins_arr in test_cases:
-            np_val = score_pvvep05_indel_edit_unified_mdi_numpy(
+            np_val = score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt,
                 del_start=ds0,
                 del_end=de0,
@@ -980,7 +980,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                 cond_t, hmm_t, ins_t, wt_t, sigma, 5, np.array([2], dtype=np.int64), site_weights=sw_t
             ).item()
         )
-        delins_tot = score_pvvep05_indel_edit_unified_mdi_numpy(
+        delins_tot = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=5, del_end=8, ins_aa=np.array([2], dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma,
@@ -991,7 +991,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         # Verify equal-length replacement dispatches directly to Potts multi-mutant (zero HMM gap penalty)
         eq_ins = np.array([(wt[4] + 2) % 20, (wt[5] + 5) % 20], dtype=np.int64)
         fused_single = (sw[:, None] * de_np / sigma).astype(np.float32)
-        ref_mm = numpy_fuse_pvvep05_multi_mutant(
+        ref_mm = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=fused_single,
             wt_aa=wt,
             mutations=[(4, int(eq_ins[0])), (5, int(eq_ins[1]))],
@@ -1000,7 +1000,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             s3d_potts=None,
             evo_potts=(j_ij, nbr_idx, edge_mask, sigma, hop_w, hop_g),
         )
-        got_eq = score_pvvep05_indel_edit_unified_mdi_numpy(
+        got_eq = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=6, ins_aa=eq_ins,
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma,
@@ -1020,7 +1020,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         )
         sw_zero = np.zeros(seq_len, dtype=np.float64)
         self.assertEqual(
-            score_pvvep05_indel_edit_unified_mdi_numpy(
+            score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=4, del_end=7, ins_aa=np.zeros(0, dtype=np.int64),
                 h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
                 indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma, site_weights=sw_zero,
@@ -1028,7 +1028,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             0.0,
         )
         self.assertEqual(
-            score_pvvep05_indel_edit_unified_mdi_numpy(
+            score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([1, 2], dtype=np.int64),
                 h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
                 indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma, site_weights=sw_zero,
@@ -1041,7 +1041,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         wt_noncanon = wt.copy()
         wt_noncanon[5] = 20
         for ds0, de0, ins_arr in ((4, 7, np.zeros(0, dtype=np.int64)), (5, 5, np.array([0, 3], dtype=np.int64))):
-            v_np = score_pvvep05_indel_edit_unified_mdi_numpy(
+            v_np = score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt_noncanon, del_start=ds0, del_end=de0, ins_aa=ins_arr,
                 h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
                 indel_hmm_logits=hmm_ext, ins_aa_logits=ins_l, sigma=sigma,
@@ -1070,17 +1070,17 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             "indel_hmm_logits": hmm_l, "ins_aa_logits": ins_l, "sigma": sigma,
             "hopfield_w": hop_w, "hopfield_gamma_eff": hop_g,
         }
-        s_dual = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        s_dual = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=alpha_3d, beta_evo=beta_evo,
             s3d_tower=tower_3d, evo_tower=tower_evo,
         )
-        s_3d_part = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        s_3d_part = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=alpha_3d, beta_evo=np.zeros_like(beta_evo),
             s3d_tower=tower_3d, evo_tower=None,
         )
-        s_evo_part = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        s_evo_part = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=np.zeros_like(alpha_3d), beta_evo=beta_evo,
             s3d_tower=None, evo_tower=tower_evo,
@@ -1088,7 +1088,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         self.assertAlmostEqual(s_dual, s_3d_part + s_evo_part, places=10)
 
         # Legacy S2 scorer still returns finite value cleanly (untouched)
-        s2_del = score_pvvep05_indel_edit_numpy(
+        s2_del = score_pvvep07_indel_edit_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma,
@@ -1101,9 +1101,9 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         from vep_train.export_pvvep import (
             _score_pvvep04_tower_deletion_span,
             _score_pvvep04_tower_insertion_span,
-            numpy_fuse_pvvep05_multi_mutant,
-            numpy_pvvep05_single_mutant_delta_e,
-            score_pvvep05_fused_indel_edit_s2_numpy,
+            numpy_fuse_pvvep07_multi_mutant,
+            numpy_pvvep07_single_mutant_delta_e,
+            score_pvvep07_fused_indel_edit_s2_numpy,
         )
 
         rng = np.random.Generator(np.random.PCG64(20260602))
@@ -1138,7 +1138,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             if hop_w is not None:
                 hop_w -= hop_w.mean(axis=1, keepdims=True)
             hop_g = r_loc.uniform(0.05, 0.35, size=(rank,)).astype(np.float32) if with_hop else None
-            cond, de = numpy_pvvep05_single_mutant_delta_e(
+            cond, de = numpy_pvvep07_single_mutant_delta_e(
                 h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
             )
             return {
@@ -1164,9 +1164,9 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             + beta_evo[:, None] * (tevo["de"] / float(tevo["sigma"]))  # type: ignore[operator]
         ).astype(np.float32)
 
-        # 1. Equal-length replacement must match numpy_fuse_pvvep05_multi_mutant exactly (zero fused_single_de double-count!)
+        # 1. Equal-length replacement must match numpy_fuse_pvvep07_multi_mutant exactly (zero fused_single_de double-count!)
         eq_ins = np.array([(wt[4] + 2) % 20, (wt[5] + 5) % 20], dtype=np.int64)
-        ref_eq = numpy_fuse_pvvep05_multi_mutant(
+        ref_eq = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=fused_single_de,
             wt_aa=wt,
             mutations=[(4, int(eq_ins[0])), (5, int(eq_ins[1]))],
@@ -1178,7 +1178,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                 tevo["hopfield_w"], tevo["hopfield_gamma_eff"],
             ),  # type: ignore[arg-type]
         )
-        got_eq = score_pvvep05_fused_indel_edit_s2_numpy(
+        got_eq = score_pvvep07_fused_indel_edit_s2_numpy(
             wt_aa=wt,
             del_start=4,
             del_end=6,
@@ -1226,7 +1226,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         arr = np.asarray(cands, dtype=np.float64)
         mx = float(np.max(beta * arr))
         ref_del = (mx + math.log(float(np.mean(np.exp(beta * arr - mx))))) / beta
-        got_del = score_pvvep05_fused_indel_edit_s2_numpy(
+        got_del = score_pvvep07_fused_indel_edit_s2_numpy(
             wt_aa=wt,
             del_start=ds0,
             del_end=de0,
@@ -1274,7 +1274,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         arr_i = np.asarray(cands_i, dtype=np.float64)
         mx_i = float(np.max(beta * arr_i))
         ref_ins = (mx_i + math.log(float(np.mean(np.exp(beta * arr_i - mx_i))))) / beta
-        got_ins = score_pvvep05_fused_indel_edit_s2_numpy(
+        got_ins = score_pvvep07_fused_indel_edit_s2_numpy(
             wt_aa=wt,
             del_start=ds0,
             del_end=ds0,
@@ -1292,11 +1292,11 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
     def test_unified_mdi_unsaturated_margin_shift_invariance_and_register_lme_parity(self) -> None:
         import math
         from vep_train.export_pvvep import (
-            _score_pvvep05_tower_deletion_span_unified_mdi,
-            _score_pvvep05_tower_insertion_span_unified_mdi,
-            numpy_pvvep05_single_mutant_delta_e,
-            score_pvvep05_fused_indel_edit_unified_mdi_numpy,
-            score_pvvep05_indel_edit_unified_mdi_numpy,
+            _score_pvvep07_tower_deletion_span_unified_mdi,
+            _score_pvvep07_tower_insertion_span_unified_mdi,
+            numpy_pvvep07_single_mutant_delta_e,
+            score_pvvep07_fused_indel_edit_unified_mdi_numpy,
+            score_pvvep07_indel_edit_unified_mdi_numpy,
         )
         from vep_train.model_v2 import (
             score_unified_mdi_deletion,
@@ -1330,7 +1330,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         exact_m5 = float(cond[5, wt[5]] - np.mean(cond[5]))
         self.assertGreater(exact_m5, 7.0)  # strictly exceeds ln(20) ~= 2.996!
 
-        del_s5 = _score_pvvep05_tower_deletion_span_unified_mdi(
+        del_s5 = _score_pvvep07_tower_deletion_span_unified_mdi(
             cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 5, 6
         )
         # Under 3-way simplex at hmm_zero: p_MM=p_MD=p_MI=1/3, p_DM=1/2 ->
@@ -1340,20 +1340,20 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
 
         # Constant shift invariance (+12.5 to all 20 entries)
         cond_shifted = cond + np.float32(12.5)
-        del_s5_shift = _score_pvvep05_tower_deletion_span_unified_mdi(
+        del_s5_shift = _score_pvvep07_tower_deletion_span_unified_mdi(
             cond_shifted, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 5, 6
         )
         self.assertAlmostEqual(del_s5, del_s5_shift, places=5)
-        ins_s5 = _score_pvvep05_tower_insertion_span_unified_mdi(
+        ins_s5 = _score_pvvep07_tower_insertion_span_unified_mdi(
             cond, hmm_zero, ins_zero, sw_ones, wt, 1.0, 6, np.array([0], dtype=np.int64)
         )
-        ins_s5_shift = _score_pvvep05_tower_insertion_span_unified_mdi(
+        ins_s5_shift = _score_pvvep07_tower_insertion_span_unified_mdi(
             cond_shifted, hmm_zero, ins_zero, sw_ones, wt, 1.0, 6, np.array([0], dtype=np.int64)
         )
         self.assertAlmostEqual(ins_s5, ins_s5_shift, places=12)
 
         # Flat site (site 3 is all-zero) -> margin == 0.0 -> del_s3 == ln(1.5) (trailing D->M close)
-        del_s3 = _score_pvvep05_tower_deletion_span_unified_mdi(
+        del_s3 = _score_pvvep07_tower_deletion_span_unified_mdi(
             cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 3, 4
         )
         self.assertAlmostEqual(del_s3, close_at_zero, places=12)
@@ -1378,7 +1378,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             if hw is not None:
                 hw -= hw.mean(axis=1, keepdims=True)
             hg = rl.uniform(0.05, 0.35, size=(rank,)).astype(np.float32) if with_hop else None
-            c_l, de_l = numpy_pvvep05_single_mutant_delta_e(
+            c_l, de_l = numpy_pvvep07_single_mutant_delta_e(
                 h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hw, hopfield_gamma_eff=hg
             )
             return {
@@ -1410,7 +1410,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             (6, 6, np.array([2, 14], dtype=np.int64)),
             (5, 8, np.array([4], dtype=np.int64)),  # mixed delins stays unshifted
         ):
-            v_np = score_pvvep05_indel_edit_unified_mdi_numpy(
+            v_np = score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=ins_a,
                 h_i=tevo["h_i"], j_ij=tevo["j_ij"], nbr_idx=nbr_idx, edge_mask=edge_mask,  # type: ignore[arg-type]
                 indel_hmm_logits=tevo["indel_hmm_logits"], ins_aa_logits=tevo["ins_aa_logits"],  # type: ignore[arg-type]
@@ -1453,11 +1453,11 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                     pos, alt = de0 - k_sh + t, int(wt[ds0 - k_sh + t])
                     if int(wt[pos]) != alt:
                         sub_c += float(fused_de[pos, alt])
-            sc3 = _score_pvvep05_tower_deletion_span_unified_mdi(
+            sc3 = _score_pvvep07_tower_deletion_span_unified_mdi(
                 t3d["cond_logits"], t3d["j_ij"], nbr_idx, edge_mask, t3d["indel_hmm_logits"],  # type: ignore[arg-type]
                 alpha_3d, wt, float(t3d["sigma"]), ds, de,  # type: ignore[arg-type]
             )
-            sce = _score_pvvep05_tower_deletion_span_unified_mdi(
+            sce = _score_pvvep07_tower_deletion_span_unified_mdi(
                 tevo["cond_logits"], tevo["j_ij"], nbr_idx, edge_mask, tevo["indel_hmm_logits"],  # type: ignore[arg-type]
                 beta_evo, wt, float(tevo["sigma"]), ds, de,  # type: ignore[arg-type]
                 hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
@@ -1466,7 +1466,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         arr = np.asarray(cands, dtype=np.float64)
         mx = float(np.max(beta * arr))
         ref_fused_del = (mx + math.log(float(np.mean(np.exp(beta * arr - mx))))) / beta
-        got_fused_del = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        got_fused_del = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
             fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
             s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=radius,
@@ -1474,7 +1474,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         self.assertAlmostEqual(got_fused_del, ref_fused_del, places=12)
 
         # half_win == 0 matches exact unshifted sum of both towers
-        got_unshifted = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        got_unshifted = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
             fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
             s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=0,
@@ -1483,11 +1483,11 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
 
     def test_inv_w1_potts_state_1_pillar_nn_scale_multi_mutant_and_equal_len_indel_parity(self) -> None:
         from vep_train.export_pvvep import (
-            numpy_fuse_pvvep05_multi_mutant,
-            numpy_pvvep05_fuse_towers,
-            numpy_pvvep05_single_mutant_delta_e,
-            score_pvvep05_fused_indel_edit_s2_numpy,
-            score_pvvep05_fused_indel_edit_unified_mdi_numpy,
+            numpy_fuse_pvvep07_multi_mutant,
+            numpy_pvvep07_fuse_towers,
+            numpy_pvvep07_single_mutant_delta_e,
+            score_pvvep07_fused_indel_edit_s2_numpy,
+            score_pvvep07_fused_indel_edit_unified_mdi_numpy,
         )
 
         seq_len, k = 16, 2
@@ -1515,7 +1515,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
             j_ij[2, 0, m2, m3] = 4.0 * scale
             j_ij[3, 0, m3, m2] = 4.0 * scale
-            cond, de = numpy_pvvep05_single_mutant_delta_e(h_i, j_ij, nbr_idx, edge_mask, wt)
+            cond, de = numpy_pvvep07_single_mutant_delta_e(h_i, j_ij, nbr_idx, edge_mask, wt)
             return h_i, j_ij, cond, de
 
         h3, j3, c3, de3 = _make_comp_tower(1.0)
@@ -1535,7 +1535,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         hmc = np.ones((seq_len,), dtype=np.bool_)
         shell_cons = np.full((seq_len,), 0.65, dtype=np.float32)
 
-        fus = numpy_pvvep05_fuse_towers(
+        fus = numpy_pvvep07_fuse_towers(
             de_3d=de3,
             de_evo=dee,
             c_3d=c_3d,
@@ -1559,7 +1559,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
 
         # Compensatory double mutant (true Potts ΔE = 0) MUST evaluate to 0.0 (<= 1e-5)
         # in direct multi-mutant scoring AND both equal-length indel edit scorers!
-        mm_val = numpy_fuse_pvvep05_multi_mutant(
+        mm_val = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=fus["fused_single_de"],
             wt_aa=wt,
             mutations=[(2, m2), (3, m3)],
@@ -1595,7 +1595,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             "pillar_nn_scale": pe_scale,
         }
         eq_ins = np.array([m2, m3], dtype=np.int64)
-        mdi_eq = score_pvvep05_fused_indel_edit_unified_mdi_numpy(
+        mdi_eq = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=2,
             del_end=4,
@@ -1606,7 +1606,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             s3d_tower=t3d,
             evo_tower=tevo,
         )
-        s2_eq = score_pvvep05_fused_indel_edit_s2_numpy(
+        s2_eq = score_pvvep07_fused_indel_edit_s2_numpy(
             wt_aa=wt,
             del_start=2,
             del_end=4,

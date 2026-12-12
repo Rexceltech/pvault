@@ -964,7 +964,7 @@ impl<S: VaultStorage> SingleChainFitnessInput<'_, S> {
     }
 }
 
-/// Closed reference mode for unified `PVVEP05` + analytical MSA fallback single-window evaluation.
+/// Closed reference mode for unified `PVVEP07` + analytical MSA fallback single-window evaluation.
 #[derive(Copy, Clone)]
 enum WindowFitnessRefMode<'a> {
     Centroid,

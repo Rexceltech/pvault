@@ -110,7 +110,7 @@ pub fn dauparas_virtual_cb(atom: &BackboneResidueAtoms) -> [f32; 3] {
 }
 
 /// Interface-cropped (`<= 15.0 Å` $C_\alpha$) partner backbone context for multi-chain complex
-/// structural conditioning (`PVVEP05` partner backbone crop & interface auditing).
+/// structural conditioning (`PVVEP07` partner backbone crop & interface auditing).
 ///
 /// All coordinates live in the target chain's coordinate frame (`self_atoms` unchanged), each
 /// partner symmetry copy/chain carries a distinct contiguous `chain_id >= 1`, and non-contiguous

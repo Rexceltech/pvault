@@ -491,7 +491,7 @@ fn wave10_batch_leaderboard_meta_msa_neff_and_epistemic_note_contract() {
         ranking_mode: BatchRankingMode::ParentAnchored,
         fitness_source: FitnessSource::PvvepDual3dEvo,
         msa_neff: Some(42.5),
-        vep_model: Some("pvvep05".to_owned()),
+        vep_model: Some("pvvep07".to_owned()),
         multi_mutant_mode: None,
         epistemic_note: note,
     };

@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 /// before truncating with `;+<rem>` (`INV-AUDIT-STAGE-SSOT-3`).
 pub const MAX_SITE_CTX_SITES: usize = 4;
 
-/// Closed 4-variant outlier taxonomy shared across analytical MSA and `PVVEP05` batch evaluators
+/// Closed 4-variant outlier taxonomy shared across analytical MSA and `PVVEP07` batch evaluators
 /// (`1 byte`, non-zero niche).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -269,7 +269,7 @@ pub struct BatchLeaderboardMeta {
     /// `Pvvep3dOnly`), explicitly distinct from precomputed vault cluster `chains[].neff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
-    /// Active VEP neural model identifier when `PVVEP06` / `PVVEP05` / `PVVEP01` is active (e.g. `"pvvep06_v60_fold1"`).
+    /// Active VEP neural model identifier when `PVVEP06` / `PVVEP07` / `PVVEP01` is active (e.g. `"pvvep07_v70_fold1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vep_model: Option<String>,
     /// Multi-mutant coupling regime (`"additive_single_site"` vs `"pairwise_coupled"`); emitted

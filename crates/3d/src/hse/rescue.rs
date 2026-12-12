@@ -1,5 +1,5 @@
 //! 3D Surface Solubilization Rescue (`INV-CONSTRUCT-RESCUE-3D-1`, `INV-VEP-PROSS-DUAL-5`):
-//! `E16` `PROSS` Evolutionarily Tolerated & `PVVEP05`-Guided Surface-Solubilizing Mutations
+//! `E16` `PROSS` Evolutionarily Tolerated & `PVVEP07`-Guided Surface-Solubilizing Mutations
 //! (Goldenzweig et al., 2016).
 
 use super::dto::{
@@ -23,13 +23,13 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProssRescueSource {
-    /// MSA PSSM log-odds + homolog frequency only (`PVVEP05` weights absent or skipped).
+    /// MSA PSSM log-odds + homolog frequency only (`PVVEP07` weights absent or skipped).
     #[serde(rename = "msa_only")]
     MsaOnly = 1,
-    /// Deep MSA (`Neff >= 20`) combined with `PVVEP05` 3D structural clash veto (`ddg >= 0.0` nats).
+    /// Deep MSA (`Neff >= 20`) combined with `PVVEP07` 3D structural clash veto (`ddg >= 0.0` nats).
     #[serde(rename = "msa_plus_vep")]
     MsaPlusVep = 2,
-    /// Shallow MSA (`Neff < 20`) or orphan construct rescued via pure 3D `PVVEP05` (`ddg >= +1.00` nats)
+    /// Shallow MSA (`Neff < 20`) or orphan construct rescued via pure 3D `PVVEP07` (`ddg >= +1.00` nats)
     /// under strict folded-globular (`pLDDT >= 70`), `HSE <= 12`, `SAP-8Å`, protection, and Bjellqvist colloidal guards.
     #[serde(rename = "vep_3d_only")]
     Vep3dOnly = 3,
@@ -143,11 +143,11 @@ const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
     )
 }
 
-/// Minimum `PVVEP05` `Struct3dTowerV3` ΔΔG (nats) required to clear the 3D steric/electrostatic
+/// Minimum `PVVEP07` `Struct3dTowerV3` ΔΔG (nats) required to clear the 3D steric/electrostatic
 /// clash veto in Mode A (`MsaPlusVep`, `INV-VEP-PROSS-DUAL-5`).
 pub const PROSS_VEP_MODE_A_MIN_DDG_NATS: f32 = 0.0;
 
-/// Minimum `PVVEP05` `Struct3dTowerV3` ΔΔG margin (`1.00 nat`, i.e., $P(\text{alt})/P(\text{WT})
+/// Minimum `PVVEP07` `Struct3dTowerV3` ΔΔG margin (`1.00 nat`, i.e., $P(\text{alt})/P(\text{WT})
 /// \ge e \approx 2.72\times$) required for pure 3D-only Mode B rescue (`Vep3dOnly`) on
 /// shallow-MSA / orphan globular constructs (`INV-VEP-PROSS-DUAL-5`).
 pub const PROSS_VEP_MODE_B_MIN_DDG_NATS: f32 = 1.00;
@@ -238,14 +238,14 @@ impl ProssColloidalChargeSignPolicy {
     }
 }
 
-/// Dual-mode `PVVEP05` `Struct3dTowerV3` 3D structural guidance attached to
+/// Dual-mode `PVVEP07` `Struct3dTowerV3` 3D structural guidance attached to
 /// [`ProssRescueOptions`] (`INV-VEP-PROSS-DUAL-5`).
 #[derive(Copy, Clone, Debug)]
 pub enum ProssVepGuidance<'a> {
     /// Mode A (`Neff >= 20`): MSA PSSM + 3D structural clash veto (`vep_ddg >= 0.0` nats),
     /// selecting per-position targets by bit-homogeneous `pssm_log2_odds + vep_ddg / LN_2`.
     MsaPlusVep { ddg_log_odds: &'a [[f32; 20]] },
-    /// Mode B (`Neff < 20` or orphan): pure 3D `PVVEP05` rescue (`vep_ddg >= +1.00` nats)
+    /// Mode B (`Neff < 20` or orphan): pure 3D `PVVEP07` rescue (`vep_ddg >= +1.00` nats)
     /// under strict folded-globular quality (`pLDDT >= 70` / non-mobile B-factor), `HSE <= 12`,
     /// `SAP-8Å`, protection, and partial-MSA ultraconserved guards.
     Vep3dOnly {
@@ -284,7 +284,7 @@ pub struct ProssGateRejectionCounts {
     pub cys_redox_locked: u16,
     /// `SAP`-qualifying sites rejected by MSA coverage, occupancy, conservation, or PSSM compatibility.
     pub msa_conserved_or_low_occ: u16,
-    /// `SAP`-qualifying sites rejected by `PVVEP05` 3D clash veto or globular quality gate.
+    /// `SAP`-qualifying sites rejected by `PVVEP07` 3D clash veto or globular quality gate.
     pub vep_vetoed: u16,
     /// `SAP`-qualifying sites where no solubilizing target cleared `delta_sap <= -0.15` (or non-canonical WT).
     pub insufficient_delta_sap: u16,
@@ -743,7 +743,7 @@ fn evaluate_pross_site_with_gates(
 }
 
 /// Proposes all ranked evolutionarily and/or structurally tolerated surface-solubilizing point
-/// mutations (`E16`, Goldenzweig et al. 2016 PROSS + `PVVEP05` 3D guidance) without
+/// mutations (`E16`, Goldenzweig et al. 2016 PROSS + `PVVEP07` 3D guidance) without
 /// applying [`MAX_REPORTED_PROSS_MUTATIONS`], returning a typed [`ProssRescueOutcome`] with
 /// mutually-exclusive per-gate site accounting (`INV-LANE1-PROSS-SAP-4`,
 /// `INV-VEP-PROSS-DUAL-5`, `INV-T1-2`).

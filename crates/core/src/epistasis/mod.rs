@@ -40,13 +40,13 @@ pub const FLAT_MSA_GAP_BYTE: u8 = 20;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FitnessSource {
-    /// `PVVEP05` evolutionary tower (`EvoTowerV4 + prod_gemme`) only (no 3D structure available).
+    /// `PVVEP07` evolutionary tower (`EvoTowerV4 + prod_gemme`) only (no 3D structure available).
     #[serde(rename = "pvvep_evo_only")]
     PvvepEvoOnly = 1,
-    /// `PVVEP05` 3D structural tower (`Struct3dTowerV3 + Phys-ΔΔG`) only (orphan/de novo construct).
+    /// `PVVEP07` 3D structural tower (`Struct3dTowerV3 + Phys-ΔΔG`) only (orphan/de novo construct).
     #[serde(rename = "pvvep_3d_only")]
     Pvvep3dOnly = 2,
-    /// `PVVEP05` independent dual-tower fusion (`Struct3dTowerV3 + EvoTowerV4`).
+    /// `PVVEP07` independent dual-tower fusion (`Struct3dTowerV3 + EvoTowerV4`).
     #[serde(rename = "pvvep_dual_3d_evo")]
     PvvepDual3dEvo = 3,
     /// Analytical MSA (`prod_gemme` / `HoistedClusterEpistasisTable`) fallback when `--allow-no-vep`

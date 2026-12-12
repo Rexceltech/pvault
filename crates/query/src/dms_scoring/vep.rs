@@ -28,11 +28,11 @@ use super::{
 };
 use crate::service::MappedPvvepModel;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep05DefaultIndelMode, Pvvep05FusedOutput, Pvvep05ProteinInput,
-    Pvvep05Scratch, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput,
-    PvvepScratch, fuse_pvvep05_towers, infer_pvvep, resolve_pvvep_regime, run_pvvep05_evo_forward,
-    run_pvvep05_struct3d_forward, score_indel_edit, score_multi_mutant_delta_e,
-    score_pvvep05_indel_edit_with_mode, score_pvvep05_multi_mutant, score_pvvep05_single_mutant,
+    MAX_VEP_SEQ_LEN, Pvvep07DefaultIndelMode, Pvvep07FusedOutput, Pvvep07ProteinInput,
+    Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput,
+    PvvepScratch, fuse_pvvep07_towers, infer_pvvep, resolve_pvvep_regime, run_pvvep07_evo_forward,
+    run_pvvep07_struct3d_forward, score_indel_edit, score_multi_mutant_delta_e,
+    score_pvvep07_indel_edit_with_mode, score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
     score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
@@ -42,28 +42,28 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Fixed power-of-two scale factor converting canonical analytical indel bits (`LN_2 * bits`)
-/// into `PVVEP01` / `PVVEP05` Potts nat units under [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
+/// into `PVVEP01` / `PVVEP07` Potts nat units under [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
 pub const VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT: f64 = 2.0;
 
-/// Per-worker reusable inference scratch bundle covering both `PVVEP01` and `PVVEP05`.
+/// Per-worker reusable inference scratch bundle covering both `PVVEP01` and `PVVEP07`.
 struct VepModelScratch {
     v1: PvvepScratch,
-    v5: Pvvep05Scratch,
+    v5: Pvvep07Scratch,
 }
 
 impl VepModelScratch {
     fn new() -> Self {
         Self {
             v1: PvvepScratch::new(),
-            v5: Pvvep05Scratch::new(),
+            v5: Pvvep07Scratch::new(),
         }
     }
 }
 
-/// Closed 2-variant per-window neural output unifying `PVVEP01` and `PVVEP05` dual-tower scoring.
+/// Closed 2-variant per-window neural output unifying `PVVEP01` and `PVVEP07` dual-tower scoring.
 enum WindowNeuralOutput {
     V1(Box<PvvepPottsOutput>),
-    V5(Box<Pvvep05FusedOutput>),
+    V7(Box<Pvvep07FusedOutput>),
 }
 
 impl WindowNeuralOutput {
@@ -71,7 +71,7 @@ impl WindowNeuralOutput {
     fn seq_len(&self) -> usize {
         match self {
             Self::V1(p) => p.seq_len,
-            Self::V5(f) => f.seq_len,
+            Self::V7(f) => f.seq_len,
         }
     }
 }
@@ -150,7 +150,7 @@ struct ParsedSubRow {
     parsed: Option<(Vec<(usize, u8)>, f64)>,
 }
 
-/// Output of a single `PVVEP01` / `PVVEP05` window forward pass.
+/// Output of a single `PVVEP01` / `PVVEP07` window forward pass.
 struct WindowPottsResult {
     wt_aa: Vec<u8>,
     output: WindowNeuralOutput,
@@ -321,10 +321,10 @@ fn resolve_window_msa_v5(
     }
 }
 
-/// Wire-version-dispatched window MSA payload (`PVVEP01` 3-shell vs `PVVEP05` 5-shell `EvoV5`).
+/// Wire-version-dispatched window MSA payload (`PVVEP01` 3-shell vs `PVVEP07` 5-shell `EvoV5`).
 enum WindowResolvedMsa {
     V1(Box<OwnedPvvepPhyloMsa>),
-    V5(Box<EvoV5FeatureBundle>),
+    V7(Box<EvoV5FeatureBundle>),
 }
 
 impl WindowResolvedMsa {
@@ -332,7 +332,7 @@ impl WindowResolvedMsa {
     fn n_eff_full(&self) -> f32 {
         match self {
             Self::V1(m) => m.n_eff_full,
-            Self::V5(b) => b.n_eff_full,
+            Self::V7(b) => b.n_eff_full,
         }
     }
 }
@@ -400,9 +400,9 @@ fn run_window_pvvep_v1(
 
 fn run_window_pvvep_v5(
     ctx: VepRunContext<'_>,
-    v5_view: &pvault_core::biophysics::pvvep::Pvvep05WeightsView<'_>,
+    v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
     prep: WindowPreparedInputs<'_>,
-    scratch: &mut Pvvep05Scratch,
+    scratch: &mut Pvvep07Scratch,
 ) -> anyhow::Result<Option<WindowInferenceTuple>> {
     let win_len = prep.span.end - prep.span.start;
     let v5_cfg = v5_view.config();
@@ -432,7 +432,7 @@ fn run_window_pvvep_v5(
         .then(|| prep.evo_v5.map(EvoV5FeatureBundle::as_v5_input))
         .flatten();
 
-    let input = Pvvep05ProteinInput {
+    let input = Pvvep07ProteinInput {
         seq_len: win_len,
         crop_start: prep.span.start,
         orig_len: ctx.wt.len(),
@@ -444,9 +444,9 @@ fn run_window_pvvep_v5(
 
     let s3d_out = if run_3d {
         Some(
-            run_pvvep05_struct3d_forward(v5_view, &input, scratch).map_err(|err| {
+            run_pvvep07_struct3d_forward(v5_view, &input, scratch).map_err(|err| {
                 anyhow::anyhow!(
-                    "PVVEP05 Struct3dTowerV3 inference failed for '{}': {err}",
+                    "PVVEP07 Struct3dTowerV3 inference failed for '{}': {err}",
                     ctx.entry.dms_id
                 )
             })?,
@@ -456,9 +456,9 @@ fn run_window_pvvep_v5(
     };
     let evo_out = if run_evo {
         Some(
-            run_pvvep05_evo_forward(v5_view, &input, Some(prep.wt_aa), scratch).map_err(|err| {
+            run_pvvep07_evo_forward(v5_view, &input, Some(prep.wt_aa), scratch).map_err(|err| {
                 anyhow::anyhow!(
-                    "PVVEP05 EvoTowerV4 inference failed for '{}': {err}",
+                    "PVVEP07 EvoTowerV4 inference failed for '{}': {err}",
                     ctx.entry.dms_id
                 )
             })?,
@@ -466,18 +466,18 @@ fn run_window_pvvep_v5(
     } else {
         None
     };
-    let fused = fuse_pvvep05_towers(s3d_out, evo_out, prep.wt_aa, &input, v5_cfg.fusion).map_err(
+    let fused = fuse_pvvep07_towers(s3d_out, evo_out, prep.wt_aa, &input, v5_cfg.fusion).map_err(
         |err| {
             anyhow::anyhow!(
-                "PVVEP05 dual-tower fusion failed for '{}': {err}",
+                "PVVEP07 dual-tower fusion failed for '{}': {err}",
                 ctx.entry.dms_id
             )
         },
     )?;
     scratch.release_oversized(win_len);
-    let single_de = score_pvvep05_single_mutant(&fused).to_vec();
+    let single_de = score_pvvep07_single_mutant(&fused).to_vec();
     Ok(Some((
-        WindowNeuralOutput::V5(Box::new(fused)),
+        WindowNeuralOutput::V7(Box::new(fused)),
         single_de,
         run_evo,
         run_3d,
@@ -537,9 +537,9 @@ fn run_window_pvvep(
     let skip_msa = ctx.modality.is_force_3d_only() || !ctx.model.has_evo();
     let (resolved_msa, analytical_msa) = if skip_msa {
         (None, None)
-    } else if ctx.model.is_v5() {
+    } else if ctx.model.is_v7() {
         resolve_window_msa_v5(ctx, span, msa_scratch).map_or((None, None), |(b, a)| {
-            (Some(WindowResolvedMsa::V5(Box::new(b))), a)
+            (Some(WindowResolvedMsa::V7(Box::new(b))), a)
         })
     } else {
         resolve_window_msa(ctx, span, anchor_cid, msa_scratch).map_or((None, None), |(m, a)| {
@@ -567,7 +567,7 @@ fn run_window_pvvep(
     let wt_aa = residues_to_aa_u8(win_wt);
     let (phylo_msa_ref, evo_v5_ref) = match resolved_msa.as_ref() {
         Some(WindowResolvedMsa::V1(m)) => (Some(m.as_ref()), None),
-        Some(WindowResolvedMsa::V5(b)) => (None, Some(b.as_ref())),
+        Some(WindowResolvedMsa::V7(b)) => (None, Some(b.as_ref())),
         None => (None, None),
     };
     let prep = WindowPreparedInputs {
@@ -588,7 +588,7 @@ fn run_window_pvvep(
         PvvepAnyWeightsView::V1(v1_view) => {
             run_window_pvvep_v1(ctx, &v1_view, prep, &mut vep_scratch.v1)?
         }
-        PvvepAnyWeightsView::V5(v5_view) => {
+        PvvepAnyWeightsView::V7(v5_view) => {
             let Some(tuple) = run_window_pvvep_v5(ctx, &v5_view, prep, &mut vep_scratch.v5)? else {
                 return Ok(None);
             };
@@ -632,8 +632,8 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
             WindowNeuralOutput::V1(potts) => {
                 score_multi_mutant_delta_e(potts, &win.wt_aa, &win.single_de, local_muts)
             }
-            WindowNeuralOutput::V5(fused) => {
-                score_pvvep05_multi_mutant(fused, &win.wt_aa, local_muts)
+            WindowNeuralOutput::V7(fused) => {
+                score_pvvep07_multi_mutant(fused, &win.wt_aa, local_muts)
             }
         }
     };
@@ -976,13 +976,13 @@ fn score_single_indel_in_potts(
         WindowNeuralOutput::V1(potts) => {
             score_indel_edit(potts, eval.wt_aa, eval.single_de, wb, mb)
         }
-        WindowNeuralOutput::V5(fused) => {
+        WindowNeuralOutput::V7(fused) => {
             let v5_mode = match eval.indel_mode {
-                VepIndelScoringMode::PurePotts => Pvvep05DefaultIndelMode::PurePotts,
-                VepIndelScoringMode::Hybrid => Pvvep05DefaultIndelMode::HybridS2,
-                VepIndelScoringMode::UnifiedMdi => Pvvep05DefaultIndelMode::UnifiedMdi,
+                VepIndelScoringMode::PurePotts => Pvvep07DefaultIndelMode::PurePotts,
+                VepIndelScoringMode::Hybrid => Pvvep07DefaultIndelMode::HybridS2,
+                VepIndelScoringMode::UnifiedMdi => Pvvep07DefaultIndelMode::UnifiedMdi,
             };
-            score_pvvep05_indel_edit_with_mode(fused, eval.wt_aa, wb, mb, v5_mode)
+            score_pvvep07_indel_edit_with_mode(fused, eval.wt_aa, wb, mb, v5_mode)
         }
     };
     if !score_potts_nats.is_finite() {
@@ -1600,9 +1600,9 @@ mod tests {
     }
 
     #[test]
-    fn pvvep05_live_query_wires_evo_v5_bundle_boltz_loo_hopfield_and_s2_indels() {
+    fn pvvep07_live_query_wires_evo_v5_bundle_boltz_loo_hopfield_and_s2_indels() {
         use pvault_core::biophysics::pvvep::{
-            Pvvep05WeightsView, SyntheticPvvep05Spec, build_synthetic_pvvep05_buf, infer_pvvep05,
+            Pvvep07WeightsView, SyntheticPvvep07Spec, build_synthetic_pvvep07_buf, infer_pvvep07,
         };
 
         let l = 24usize;
@@ -1613,16 +1613,16 @@ mod tests {
         assert_eq!(evo_in.e_ind_wtfree_f16.map(<[u16]>::len), Some(l * 20));
         assert_eq!(evo_in.tkf91_indel_f16.map(<[u16]>::len), Some(l * 4));
 
-        let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
             num_members_3d: 0,
             num_members_evo: 1,
             evo_use_gauss_dca_skip: false,
             boltz_wt_gamma0: 0.25,
-            ..SyntheticPvvep05Spec::default()
+            ..SyntheticPvvep07Spec::default()
         });
-        let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid v5 view");
+        let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v5 view");
         let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
-        let input = Pvvep05ProteinInput {
+        let input = Pvvep07ProteinInput {
             seq_len: l,
             crop_start: 0,
             orig_len: l,
@@ -1631,21 +1631,21 @@ mod tests {
             evo_msa: Some(evo_in),
             regime_override: None,
         };
-        let mut scratch = Pvvep05Scratch::new();
+        let mut scratch = Pvvep07Scratch::new();
         let fused_with_boltz =
-            infer_pvvep05(&view, &input, &wt_aa, &mut scratch).expect("v5 infer with boltz");
+            infer_pvvep07(&view, &input, &wt_aa, &mut scratch).expect("v5 infer with boltz");
         let mut evo_no_boltz = evo_in;
         evo_no_boltz.boltz_loo_b4_f16 = None;
         evo_no_boltz.boltz_loo_b16_f16 = None;
         evo_no_boltz.e_ind_wtfree_f16 = None;
-        let input_no_boltz = Pvvep05ProteinInput {
+        let input_no_boltz = Pvvep07ProteinInput {
             evo_msa: Some(evo_no_boltz),
             ..input
         };
-        let fused_no_boltz = infer_pvvep05(&view, &input_no_boltz, &wt_aa, &mut scratch)
+        let fused_no_boltz = infer_pvvep07(&view, &input_no_boltz, &wt_aa, &mut scratch)
             .expect("v5 infer without boltz");
-        let de_with = score_pvvep05_single_mutant(&fused_with_boltz);
-        let de_without = score_pvvep05_single_mutant(&fused_no_boltz);
+        let de_with = score_pvvep07_single_mutant(&fused_with_boltz);
+        let de_without = score_pvvep07_single_mutant(&fused_no_boltz);
         let mut max_diff = 0.0_f32;
         for i in 0..l {
             for a in 0..20 {
@@ -1662,13 +1662,13 @@ mod tests {
             .collect();
         let del_str = format!("{}{}", &wt_str[..8], &wt_str[10..]);
         let ins_str = format!("{}AG{}", &wt_str[..8], &wt_str[8..]);
-        let s_del = pvault_core::biophysics::pvvep::score_pvvep05_indel_edit(
+        let s_del = pvault_core::biophysics::pvvep::score_pvvep07_indel_edit(
             &fused_with_boltz,
             &wt_aa,
             wt_str.as_bytes(),
             del_str.as_bytes(),
         );
-        let s_ins = pvault_core::biophysics::pvvep::score_pvvep05_indel_edit(
+        let s_ins = pvault_core::biophysics::pvvep::score_pvvep07_indel_edit(
             &fused_with_boltz,
             &wt_aa,
             wt_str.as_bytes(),
@@ -1680,7 +1680,7 @@ mod tests {
     }
 
     fn assert_unified_mdi_and_mode_overrides(
-        mut fused_umdi: Pvvep05FusedOutput,
+        mut fused_umdi: Pvvep07FusedOutput,
         wt_aa: &[u8],
         wt_str: &str,
         del_str: &str,
@@ -1688,8 +1688,8 @@ mod tests {
     ) {
         let wt_res = seq_str_to_residues(wt_str);
         let single_de = fused_umdi.fused_single_de.clone();
-        fused_umdi.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
-        let win_out = WindowNeuralOutput::V5(Box::new(fused_umdi));
+        fused_umdi.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
+        let win_out = WindowNeuralOutput::V7(Box::new(fused_umdi));
         let mut ins_buf = Vec::new();
         let eval_mode = |mode, msa: Option<&OwnedVepAnalyticalMsa>, buf: &mut Vec<Residue>| {
             score_single_indel_in_potts(

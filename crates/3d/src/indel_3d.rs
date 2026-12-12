@@ -4,7 +4,7 @@
 //! Splits template-invariant 3D geometry ([`BaseIndel3dAtomGeom`]: $C_\alpha$ coordinates,
 //! `u32` unbroken polymer `chain_seg_id`, and break-aware Kabsch–Sander DSSP interior/cap/turn/loop
 //! [`IndelSsClass`]) from reference- and conditioning-sequence-dependent overlays
-//! ([`SiteFusionReliability`] membrane/patch metadata and optional `PVVEP05` `Struct3d` Shannon
+//! ([`SiteFusionReliability`] membrane/patch metadata and optional `PVVEP07` `Struct3d` Shannon
 //! structural constraint `I_3D(a) = log2(20) - H_2(p_3D,a)`),
 //! preventing cross-reference cache poisoning between single-construct and batch
 //! scoring while reusing precomputed `HSE-up`/`CV_i` without extra `CaBlockAabb` passes.
@@ -47,7 +47,7 @@ pub struct Indel3dProfileInput<'a> {
     pub gap_runs: &'a [PolymerGapRun],
     /// Precomputed per-atom [`SiteFusionReliability`] (`len == atoms.len()`), reusing `HSE-up`/`CV_i`.
     pub reliability: &'a [SiteFusionReliability],
-    /// Optional `PVVEP05` `Struct3dTowerV3` single-mutant ΔΔG tensor `[n_atoms][20]` in nats.
+    /// Optional `PVVEP07` `Struct3dTowerV3` single-mutant ΔΔG tensor `[n_atoms][20]` in nats.
     pub struct3d_ddg_nats: Option<&'a [[f32; 20]]>,
 }
 
@@ -242,7 +242,7 @@ pub fn build_base_indel_3d_geom(
     build_base_indel_3d_geom_with_hbonds(atoms, native_residues, gap_runs).0
 }
 
-/// Overlays per-reference [`SiteFusionReliability`] and optional `PVVEP05` `Struct3d` `ddg_nats`
+/// Overlays per-reference [`SiteFusionReliability`] and optional `PVVEP07` `Struct3d` `ddg_nats`
 /// onto cached template-invariant [`BaseIndel3dAtomGeom`] in a single $O(L)$ pass (`~1–5 µs`).
 #[must_use]
 pub fn finalize_indel_3d_atom_sites(

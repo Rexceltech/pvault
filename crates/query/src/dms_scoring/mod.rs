@@ -1,7 +1,7 @@
 //! Dual-mode `ProteinGym`-compatible zero-shot DMS & Clinical variant scoring engine
 //! (`pvault_query::dms_scoring`).
 //!
-//! Powered exclusively by pure-Rust zero-copy `PVVEP05` / `PVVEP01` neural models (`Struct3dTowerV3`
+//! Powered exclusively by pure-Rust zero-copy `PVVEP07` / `PVVEP01` neural models (`Struct3dTowerV3`
 //! + `EvoTowerV4` + `HybridS2` indels):
 //! - **Standalone (`--mode standalone`)**: consumes pre-built `.a2m`/`.a3m` alignments and
 //!   optional standalone `.pdb`/`.cif` structures for apples-to-apples benchmark parity (strictly
@@ -119,9 +119,9 @@ impl DmsTrackKind {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VepIndelScoringMode {
-    /// Pure `PVVEP01` / `PVVEP05` Potts `S2` Hamiltonian with zero analytical indel terms.
+    /// Pure `PVVEP01` / `PVVEP07` Potts `S2` Hamiltonian with zero analytical indel terms.
     PurePotts = 1,
-    /// Hybrid fusion of `PVVEP01` / `PVVEP05` `S2` Potts Hamiltonian (nats) + canonical Durbin
+    /// Hybrid fusion of `PVVEP01` / `PVVEP07` `S2` Potts Hamiltonian (nats) + canonical Durbin
     /// Profile-HMM & 3D structural indel physics (`indel_3d`, converted from bits via `LN_2`).
     /// Locked as default after clearing the `>= +0.02` AUROC evidence gate on the strictly
     /// `<30%`-ID disjoint `ClinVar` indels dev panel (`+0.067..+0.073` AUROC Dual/MSA-only,
@@ -149,8 +149,8 @@ impl VepIndelScoringMode {
 
     /// Resolves an optional explicit `--vep-indel-mode` override against the model's wire-configured
     /// default (`MappedPvvepModel::default_indel_mode`):
-    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP05`.
-    /// - `None` delegates to `model_default` (`Hybrid` on `PVVEP01`, or the `PVVEP05` header's
+    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP07`.
+    /// - `None` delegates to `model_default` (`Hybrid` on `PVVEP01`, or the `PVVEP07` header's
     ///   `default_indel_mode`, which defaults to `Hybrid` / `HybridS2`).
     #[inline]
     #[must_use]
@@ -170,9 +170,9 @@ pub enum VepModalityPolicy {
     /// Automatic modality routing based on available 3D/MSA inputs and model towers.
     #[default]
     Auto = 1,
-    /// Force `MSA_ONLY` regime (`EvoTowerV4` only on `PVVEP05`); skips all 3D structure sources.
+    /// Force `MSA_ONLY` regime (`EvoTowerV4` only on `PVVEP07`); skips all 3D structure sources.
     ForceMsaOnly = 2,
-    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV3` only on `PVVEP05`); skips all MSA sources.
+    /// Force `STRUCT_3D_ONLY` regime (`Struct3dTowerV3` only on `PVVEP07`); skips all MSA sources.
     Force3dOnly = 3,
 }
 
@@ -192,10 +192,10 @@ impl VepModalityPolicy {
     }
 }
 
-/// DMS/Clinical neural VEP scoring backend (`PVVEP05` / `PVVEP01`, `INV-VEP-RUST-MODALITY-1`).
+/// DMS/Clinical neural VEP scoring backend (`PVVEP07` / `PVVEP01`, `INV-VEP-RUST-MODALITY-1`).
 #[derive(Clone, Debug)]
 pub enum DmsScoringBackend {
-    /// Pure-Rust zero-copy `PVVEP05` / `PVVEP01` multimodal neural Potts + native indel engine.
+    /// Pure-Rust zero-copy `PVVEP07` / `PVVEP01` multimodal neural Potts + native indel engine.
     NeuralPvvep {
         model: Arc<MappedPvvepModel>,
         /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
@@ -1340,12 +1340,12 @@ ACDEFGHIKLMNPQRSTVWF
 
     fn make_synthetic_vep_bundle(dir: &Path) -> DmsVaultBundle {
         let model_path = dir.join("synthetic.pvvep");
-        let buf = pvault_core::biophysics::pvvep::build_synthetic_pvvep05_buf(
-            pvault_core::biophysics::pvvep::SyntheticPvvep05Spec {
+        let buf = pvault_core::biophysics::pvvep::build_synthetic_pvvep07_buf(
+            pvault_core::biophysics::pvvep::SyntheticPvvep07Spec {
                 num_members_3d: 1,
                 num_members_evo: 1,
                 evo_use_gauss_dca_skip: false,
-                ..pvault_core::biophysics::pvvep::SyntheticPvvep05Spec::default()
+                ..pvault_core::biophysics::pvvep::SyntheticPvvep07Spec::default()
             },
         );
         fs::write(&model_path, buf.as_bytes()).expect("write synthetic pvvep");
@@ -1397,7 +1397,7 @@ ACDEFGHIKLMNPQRSTVWF
             },
             &vep_bundle,
         )
-        .expect("standalone pure-MSA PVVEP05 subs scoring succeeds");
+        .expect("standalone pure-MSA PVVEP07 subs scoring succeeds");
         assert_eq!(sub_summary.assays_scored, 1);
         assert_eq!(sub_summary.assays_with_msa, 1);
         assert_eq!(sub_summary.assays_with_3d, 0);
@@ -1437,7 +1437,7 @@ ACDEFGHIKLMNPQRSTVWF
             },
             &vep_bundle,
         )
-        .expect("standalone pure-MSA PVVEP05 indels scoring succeeds");
+        .expect("standalone pure-MSA PVVEP07 indels scoring succeeds");
         assert_eq!(indel_summary.assays_scored, 1);
         assert_eq!(indel_summary.assays_with_msa, 1);
         assert_eq!(indel_summary.assays_with_3d, 0);

@@ -1,4 +1,4 @@
-//! Single-Pass `PVVEP05` Dual-Tower Protein Landscape Cache, Generic Storage MSA/3D Feature
+//! Single-Pass `PVVEP07` Dual-Tower Protein Landscape Cache, Generic Storage MSA/3D Feature
 //! Extraction, and Construct Audit Fitness/Batch/DMS Scorer (`pvault_audit::chain_eval::pvvep`,
 //! `INV-VEP-CALIBRATION-UNITS-1`, `INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-NO-DUP-SEARCH-1`).
 
@@ -15,11 +15,11 @@ use pvault_3d::indel_3d::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep05DecomposedVariantScore, Pvvep05DefaultIndelMode, Pvvep05FusedOutput,
-    Pvvep05ProteinInput, Pvvep05Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
-    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep05_towers, infer_pvvep,
-    resolve_pvvep_regime, run_pvvep05_evo_forward, run_pvvep05_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep05_indel_edit_span, score_single_mutant_delta_e,
+    MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07DefaultIndelMode, Pvvep07FusedOutput,
+    Pvvep07ProteinInput, Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
+    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep07_towers, infer_pvvep,
+    resolve_pvvep_regime, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward, score_indel_edit,
+    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -305,9 +305,9 @@ impl LandscapeCacheKey {
     }
 }
 
-/// Closed neural output carrier unifying `PVVEP05` dual-tower and legacy `PVVEP01` Potts landscapes.
+/// Closed neural output carrier unifying `PVVEP07` dual-tower and legacy `PVVEP01` Potts landscapes.
 enum LandscapeNeuralOutput {
-    V5(Box<Pvvep05FusedOutput>),
+    V7(Box<Pvvep07FusedOutput>),
     V1 {
         potts: Box<PvvepPottsOutput>,
         single_de: Vec<[f32; 20]>,
@@ -316,14 +316,14 @@ enum LandscapeNeuralOutput {
     },
 }
 
-/// Reusable single-pass neural `PVVEP05` (or `PVVEP01`) mutational landscape for one parent protein
+/// Reusable single-pass neural `PVVEP07` (or `PVVEP01`) mutational landscape for one parent protein
 /// (`INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
 pub(crate) struct PvvepProteinLandscape {
     pub(crate) ref_residues: Vec<Residue>,
     wt_aa: Vec<u8>,
     wt_ascii: Vec<u8>,
     neural: LandscapeNeuralOutput,
-    default_indel_mode: Pvvep05DefaultIndelMode,
+    default_indel_mode: Pvvep07DefaultIndelMode,
     #[cfg(test)]
     pub(crate) struct3d_single_de_nats: Option<Vec<[f32; 20]>>,
     pub(crate) ref_to_atom: Vec<Option<usize>>,
@@ -440,9 +440,9 @@ impl PvvepProteinLandscape {
         mutations: &[(usize, u8)],
         covered_msa_count: usize,
         covered_3d_count: usize,
-    ) -> Pvvep05DecomposedVariantScore {
+    ) -> Pvvep07DecomposedVariantScore {
         match &self.neural {
-            LandscapeNeuralOutput::V5(fused) => fused.score_substitutions_decomposed_with_masks(
+            LandscapeNeuralOutput::V7(fused) => fused.score_substitutions_decomposed_with_masks(
                 &self.wt_aa,
                 mutations,
                 self.has_3d()
@@ -463,7 +463,7 @@ impl PvvepProteinLandscape {
                     })
                     .collect();
                 if covered_muts.is_empty() {
-                    return Pvvep05DecomposedVariantScore::default();
+                    return Pvvep07DecomposedVariantScore::default();
                 }
                 let indep_nats: f64 = covered_muts
                     .iter()
@@ -478,7 +478,7 @@ impl PvvepProteinLandscape {
                 let indep_bits = indep_nats * core::f64::consts::LOG2_E;
                 let epi_bits = epi_nats * core::f64::consts::LOG2_E;
                 let emit_evo = *has_evo && !*has_3d && covered_msa_count > 0;
-                Pvvep05DecomposedVariantScore {
+                Pvvep07DecomposedVariantScore {
                     delta_e_indep_bits: indep_bits,
                     delta_e_epistatic_bits: epi_bits,
                     delta_e_total_bits: indep_bits + epi_bits,
@@ -620,7 +620,7 @@ impl PvvepProteinLandscape {
 
     fn clamp_cofactor_blind_scores(
         has_evo: bool,
-        raw: &Pvvep05DecomposedVariantScore,
+        raw: &Pvvep07DecomposedVariantScore,
         struct3d_nats: &mut Option<f32>,
         delta_e_indep: &mut f32,
         delta_e_epistatic: &mut f32,
@@ -645,7 +645,7 @@ impl PvvepProteinLandscape {
     }
 
     /// Evaluates an arbitrary in-frame deletion, insertion, truncation, or mixed indel via
-    /// `PVVEP05` `HybridS2` (or `PurePotts` when configured by the model header) in canonical wire
+    /// `PVVEP07` `HybridS2` (or `PurePotts` when configured by the model header) in canonical wire
     /// bits (`INV-VEP-CALIBRATION-UNITS-1`).
     #[must_use]
     pub(crate) fn score_indel_bits(
@@ -661,7 +661,7 @@ impl PvvepProteinLandscape {
     /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`).
     ///
     /// Bypasses bolt-on `score_analytical_indel_edit_bits` whenever
-    /// `pure_potts_override || self.default_indel_mode != Pvvep05DefaultIndelMode::HybridS2`
+    /// `pure_potts_override || self.default_indel_mode != Pvvep07DefaultIndelMode::HybridS2`
     /// (so both `PurePotts` and `UnifiedMdi` receive `0` bolt-on analytical bits).
     #[must_use]
     pub(crate) fn score_indel_span_bits(
@@ -680,8 +680,8 @@ impl PvvepProteinLandscape {
         }
         let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
         let score_potts_nats = match &self.neural {
-            LandscapeNeuralOutput::V5(fused) => {
-                score_pvvep05_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
+            LandscapeNeuralOutput::V7(fused) => {
+                score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
             }
             LandscapeNeuralOutput::V1 {
                 potts, single_de, ..
@@ -698,7 +698,7 @@ impl PvvepProteinLandscape {
         }
 
         let bypass_analytical =
-            pure_potts_override || self.default_indel_mode != Pvvep05DefaultIndelMode::HybridS2;
+            pure_potts_override || self.default_indel_mode != Pvvep07DefaultIndelMode::HybridS2;
         let analytical_bits = if bypass_analytical || del_len == ins_len {
             0.0_f64
         } else {
@@ -731,8 +731,8 @@ impl PvvepProteinLandscape {
         // - Legacy `HybridS2` / `PurePotts` non-equal-length indels and `V1` retain
         //   `score_potts_nats * LOG2_E + 2.0 * analytical_bits` until Wave 3 `RM-185`.
         let total_bits = match &self.neural {
-            LandscapeNeuralOutput::V5(fused)
-                if self.default_indel_mode == Pvvep05DefaultIndelMode::UnifiedMdi
+            LandscapeNeuralOutput::V7(fused)
+                if self.default_indel_mode == Pvvep07DefaultIndelMode::UnifiedMdi
                     || del_len == ins_len =>
             {
                 score_potts_nats * fused.scale_bits()
@@ -834,14 +834,14 @@ pub(crate) struct PvvepLandscapeRequest<'a, S: VaultStorage> {
     pub(crate) allow_3d: bool,
 }
 
-/// Per-chain `PVVEP05` landscape and shared 3D geometry/oligomer cache
+/// Per-chain `PVVEP07` landscape and shared 3D geometry/oligomer cache
 /// (`INV-VEP-LANDSCAPE-REUSE-1`, replacing `ChainMpnnCache`).
 #[derive(Default)]
 pub(crate) struct ChainVepCache {
     landscapes: Vec<(LandscapeCacheKey, Arc<PvvepProteinLandscape>)>,
     msa_scratch: VepPhyloMsaScratch,
     v1_scratch: PvvepScratch,
-    v5_scratch: Pvvep05Scratch,
+    v5_scratch: Pvvep07Scratch,
     p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     tax_reader: Option<Arc<TaxPvtaxView>>,
     partner_filter: AssemblyPartnerFilter,
@@ -925,7 +925,7 @@ impl ChainVepCache {
     }
 
     /// Resolves and caches the fused `PV3DASM2` Biological Assembly 1 oligomer context
-    /// (`8.0 Å` interface mask + `15.0 Å` partner backbone context) shared between `PVVEP05`
+    /// (`8.0 Å` interface mask + `15.0 Å` partner backbone context) shared between `PVVEP07`
     /// `Struct3dTowerV3` and `surface_and_rescue::build_per_residue_3d_site_track`.
     pub(crate) fn resolve_or_cache_oligomer_context(
         &mut self,
@@ -1158,7 +1158,7 @@ impl ChainVepCache {
         });
 
         match view {
-            PvvepAnyWeightsView::V5(v5_view) => {
+            PvvepAnyWeightsView::V7(v5_view) => {
                 self.build_v5_landscape(&v5_view, ref_residues, staged_pool.as_ref(), prep)
             }
             PvvepAnyWeightsView::V1(v1_view) => {
@@ -1210,13 +1210,13 @@ impl ChainVepCache {
 
     fn run_v5_towers_and_fuse(
         &mut self,
-        v5_view: &pvault_core::biophysics::pvvep::Pvvep05WeightsView<'_>,
+        v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
         struct_3d_opt: Option<&OwnedPvvepStruct3d>,
         evo_bundle_opt: Option<&pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle>,
         wt_aa: &[u8],
-    ) -> Option<Pvvep05FusedOutput> {
+    ) -> Option<Pvvep07FusedOutput> {
         let seq_len = wt_aa.len();
-        let input = Pvvep05ProteinInput {
+        let input = Pvvep07ProteinInput {
             seq_len,
             crop_start: 0,
             orig_len: seq_len,
@@ -1227,24 +1227,24 @@ impl ChainVepCache {
             regime_override: None,
         };
         let s3d_out = if struct_3d_opt.is_some() {
-            Some(run_pvvep05_struct3d_forward(v5_view, &input, &mut self.v5_scratch).ok()?)
+            Some(run_pvvep07_struct3d_forward(v5_view, &input, &mut self.v5_scratch).ok()?)
         } else {
             None
         };
         let evo_out = if evo_bundle_opt.is_some() {
-            Some(run_pvvep05_evo_forward(v5_view, &input, Some(wt_aa), &mut self.v5_scratch).ok()?)
+            Some(run_pvvep07_evo_forward(v5_view, &input, Some(wt_aa), &mut self.v5_scratch).ok()?)
         } else {
             None
         };
         let fused =
-            fuse_pvvep05_towers(s3d_out, evo_out, wt_aa, &input, v5_view.config().fusion).ok()?;
+            fuse_pvvep07_towers(s3d_out, evo_out, wt_aa, &input, v5_view.config().fusion).ok()?;
         self.v5_scratch.release_oversized(seq_len);
         Some(fused)
     }
 
     fn build_v5_landscape(
         &mut self,
-        v5_view: &pvault_core::biophysics::pvvep::Pvvep05WeightsView<'_>,
+        v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
         ref_residues: &[Residue],
         staged_pool: Option<&StagedSequencePool<'_>>,
         prep: PreparedLandscapeInputs,
@@ -1253,7 +1253,7 @@ impl ChainVepCache {
         let v5_cfg = v5_view.config();
         let (evo_bundle_opt, analytical_msa) = staged_pool
             .and_then(|pool| {
-                // Pass `0.0_f32` so `run_pvvep05_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
+                // Pass `0.0_f32` so `run_pvvep07_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
                 // exactly once post-hoc on the f16-rounded tracks (`kernel_v2.rs`), maintaining
                 // bit-for-bit parity with `dms_scoring::vep` and `sci-oracles::fitness_shared`.
                 summarize_evo_v5_from_staged_pool(
@@ -1314,7 +1314,7 @@ impl ChainVepCache {
             ref_residues: ref_residues.to_vec(),
             wt_aa: prep.wt_aa,
             wt_ascii: prep.wt_ascii,
-            neural: LandscapeNeuralOutput::V5(Box::new(fused)),
+            neural: LandscapeNeuralOutput::V7(Box::new(fused)),
             default_indel_mode: v5_cfg.fusion.default_indel_mode,
             #[cfg(test)]
             struct3d_single_de_nats,
@@ -1326,7 +1326,7 @@ impl ChainVepCache {
             cofactor_blind_atom_mask: prep.cofactor_blind,
             template_mismatch_atom_mask: prep.template_mismatch,
             fitness_source,
-            vep_model_label: "PVVEP05".to_owned(),
+            vep_model_label: "PVVEP07".to_owned(),
             neff,
         })
     }
@@ -1415,7 +1415,7 @@ impl ChainVepCache {
                 has_evo,
                 has_3d: prep.has_3d,
             },
-            default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
+            default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             #[cfg(test)]
             struct3d_single_de_nats,
             ref_to_atom: prep.ref_to_atom,
@@ -1785,7 +1785,7 @@ fn classify_pairwise_edits(query: &[Residue], reference: &[Residue]) -> Pairwise
     }
 }
 
-/// Cohesive inputs for live `PVVEP05` single-construct evaluation on a clustered protein
+/// Cohesive inputs for live `PVVEP07` single-construct evaluation on a clustered protein
 /// (`PvvepDual3dEvo` or `PvvepEvoOnly`).
 pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
     pub(crate) model: &'a MappedPvvepModel,
@@ -1805,7 +1805,7 @@ pub(super) struct PvvepSingleScoredResult {
     pub(crate) stage2_guards: EffectClassStructuralGuards,
 }
 
-/// Evaluates single-construct mutational fitness using `PVVEP05` (`PvvepDual3dEvo` /
+/// Evaluates single-construct mutational fitness using `PVVEP07` (`PvvepDual3dEvo` /
 /// `PvvepEvoOnly` / `Pvvep3dOnly`), bypassing the neural forward pass on exact-WT single-construct
 /// queries when `preserve_exact_wt_zero_nn == true` (`INV-VEP-LANDSCAPE-REUSE-1`).
 pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
@@ -2388,7 +2388,7 @@ pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     }
 
     // Unanchored terminal-truncation-only subcase (`total_mutated_positions == 0 && aligned_positions
-    // < active_3d.len()`): score via `PVVEP05` `HybridS2` 3D-only so zero-point WT checks stay exact.
+    // < active_3d.len()`): score via `PVVEP07` `HybridS2` 3D-only so zero-point WT checks stay exact.
     let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest {
         model: inp.vep_model,
         ref_residues: active_3d,
@@ -2415,7 +2415,7 @@ pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     })
 }
 
-/// Cohesive inputs for Stage-4 `ParentAnchored` `PVVEP05` batch leaderboard scoring.
+/// Cohesive inputs for Stage-4 `ParentAnchored` `PVVEP07` batch leaderboard scoring.
 pub(crate) struct PvvepBatchEvalInput<'a> {
     pub(crate) landscape: &'a PvvepProteinLandscape,
     pub(crate) query: &'a ConstructAuditQuery<'a>,

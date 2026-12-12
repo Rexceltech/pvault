@@ -1623,7 +1623,7 @@ impl ConstructAuditDefaults {
     ///   `target == AuditTargetKind::ClusterOrWhereOnly`. Both `sequence=` and `parent=` classify
     ///   as `AuditTargetKind::Sequence` and default `include_epistasis == false` (reserving
     ///   `include_epistasis` strictly for Potts DCA `top_couplings`, while `FullAdaptive` +
-    ///   `PVVEP05` runs unconditionally on both `sequence=` and `parent=`;
+    ///   `PVVEP07` runs unconditionally on both `sequence=` and `parent=`;
     ///   `INV-CORE-UNIFIED-PIPELINE-7`).
     #[inline]
     #[must_use]

@@ -73,7 +73,7 @@ pub struct VaultOverviewDto {
     /// (`INV-HIST-SPARKLINE-MCP-BOUND-5`); always stripped from MCP responses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub column_distributions: Vec<pvault_core::column_stats::ColumnDistributionSummaryDto>,
-    /// Closed runtime availability & descriptor for zero-copy `PVVEP05` / `PVVEP01` variant-effect
+    /// Closed runtime availability & descriptor for zero-copy `PVVEP07` / `PVVEP01` variant-effect
     /// weights (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vep: Option<super::pvvep::VepRuntimeStatus>,

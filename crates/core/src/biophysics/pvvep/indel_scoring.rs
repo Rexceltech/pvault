@@ -12,12 +12,12 @@
 //! - Insertions omit `- c_junc` (flanking WT residues are not deleted during an insertion).
 //! - Legacy `S2` (`HybridS2` / `PurePotts`) scoring remains intact until Wave 3 `RM-185`.
 
-use super::fusion::{Pvvep05FusedOutput, score_pvvep05_multi_mutant};
+use super::fusion::{Pvvep07FusedOutput, score_pvvep07_multi_mutant};
 use super::kernel::log_sigmoid_f64;
-use super::kernel_v2::{HopfieldGlobalMode, Pvvep05TowerOutput, compute_pvvep05_tower_cond_logits};
+use super::kernel_v2::{HopfieldGlobalMode, Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
-    IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP05_MAX_INDEL_REG_HALF_WIN,
-    PVVEP05_NUM_INDEL_HMM_CHANNELS, Pvvep05DefaultIndelMode,
+    IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
+    PVVEP07_NUM_INDEL_HMM_CHANNELS, Pvvep07DefaultIndelMode,
 };
 use std::borrow::Cow;
 
@@ -129,9 +129,9 @@ impl RegisterShiftWindow {
         let IndelRegisterPolicy::BoltzmannMarginalized { half_window, beta } = policy;
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "PVVEP05_MAX_INDEL_REG_HALF_WIN (16) fits losslessly in u8"
+            reason = "PVVEP07_MAX_INDEL_REG_HALF_WIN (16) fits losslessly in u8"
         )]
-        let hw = usize::from(half_window).min(PVVEP05_MAX_INDEL_REG_HALF_WIN) as u8;
+        let hw = usize::from(half_window).min(PVVEP07_MAX_INDEL_REG_HALF_WIN) as u8;
         let clean_beta = if beta.is_finite() && beta > 0.0 {
             beta
         } else {
@@ -226,7 +226,7 @@ impl IndelTransitionSimplex {
     /// 4 wire HMM channels `[z_MD, z_DD, z_MI, z_II]`.
     #[inline]
     #[must_use]
-    pub fn from_raw_logits(raw: [f32; PVVEP05_NUM_INDEL_HMM_CHANNELS]) -> Self {
+    pub fn from_raw_logits(raw: [f32; PVVEP07_NUM_INDEL_HMM_CHANNELS]) -> Self {
         let z_md = sanitize_logit_f64(raw[0]);
         let z_dd = sanitize_logit_f64(raw[1]);
         let z_mi = sanitize_logit_f64(raw[2]);
@@ -323,7 +323,7 @@ fn ascii_to_aa_u8(ch: u8) -> u8 {
 
 #[derive(Copy, Clone)]
 struct TowerSpanCtx<'a> {
-    tower: &'a Pvvep05TowerOutput,
+    tower: &'a Pvvep07TowerOutput,
     sigma: f32,
     rms_min_scale: f32,
     site_weights: &'a [f32],
@@ -337,9 +337,9 @@ impl TowerSpanCtx<'_> {
     }
 }
 
-/// Evaluates equal-length replacement (`del_len == ins_len > 0`) via [`score_pvvep05_multi_mutant`].
+/// Evaluates equal-length replacement (`del_len == ins_len > 0`) via [`score_pvvep07_multi_mutant`].
 fn score_equal_length_replacement(
-    fused: &Pvvep05FusedOutput,
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     span: IndelSpan,
     ins_ascii: &[u8],
@@ -353,7 +353,7 @@ fn score_equal_length_replacement(
             muts.push((pos, aa));
         }
     }
-    score_pvvep05_multi_mutant(fused, wt_aa_u8, &muts)
+    score_pvvep07_multi_mutant(fused, wt_aa_u8, &muts)
 }
 
 /// Computes substitution cost for a signed deletion register shift `delta` around `span0`.
@@ -584,7 +584,7 @@ fn score_tower_insertion_span_unified_mdi_f64(
 fn borrow_or_compute_tower_cond_logits<'a>(
     cached_wt_aa: &[u8],
     cached_cond: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
-    tower: &Pvvep05TowerOutput,
+    tower: &Pvvep07TowerOutput,
     wt_aa_u8: &[u8],
 ) -> Cow<'a, [[f32; NUM_AA_CHANNELS]]> {
     if cached_wt_aa == wt_aa_u8
@@ -593,7 +593,7 @@ fn borrow_or_compute_tower_cond_logits<'a>(
     {
         return Cow::Borrowed(cond);
     }
-    Cow::Owned(compute_pvvep05_tower_cond_logits(tower, wt_aa_u8))
+    Cow::Owned(compute_pvvep07_tower_cond_logits(tower, wt_aa_u8))
 }
 
 struct UnifiedMdiTowerSlot<'a> {
@@ -607,7 +607,7 @@ struct UnifiedMdiTowerViews<'a> {
 }
 
 impl<'a> UnifiedMdiTowerViews<'a> {
-    fn build(fused: &'a Pvvep05FusedOutput, wt_aa_u8: &'a [u8], need_del_cond: bool) -> Self {
+    fn build(fused: &'a Pvvep07FusedOutput, wt_aa_u8: &'a [u8], need_del_cond: bool) -> Self {
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
             (Some(tower), Some(sigma)) => {
                 let cond = need_del_cond.then(|| {
@@ -702,7 +702,7 @@ fn score_unified_mdi_deletion_marginalized(
 ) -> f64 {
     let l = wt_aa_u8.len();
     let radius = window.radius_isize();
-    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(shifted) = span0.shifted(delta, l) else {
@@ -735,7 +735,7 @@ fn score_unified_mdi_insertion_marginalized(
             wt_aa_u8[idx - ins_len]
         }
     };
-    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(p) = ds0.checked_add_signed(delta) else {
@@ -765,15 +765,15 @@ fn score_unified_mdi_insertion_marginalized(
 ///
 /// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`).
 /// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
-///   [`score_pvvep05_multi_mutant`].
+///   [`score_pvvep07_multi_mutant`].
 /// - Pure deletions and pure insertions marginalize over `(2*R + 1)`-point Boltzmann register
 ///   shifts (`fused.indel_reg_policy`) using exact 3-way softmax `(p_MM, p_MD, p_MI)` transitions,
 ///   uniform `1 / sigma_t` scaling, zero `- c_junc` on insertions, and zero per-variant heap
 ///   allocations.
 /// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + insertion.
 #[must_use]
-pub fn score_pvvep05_indel_edit_span_unified_mdi(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_indel_edit_span_unified_mdi(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     del_span: (usize, usize),
     ins_ascii: &[u8],
@@ -1002,7 +1002,7 @@ struct S2FusedIndelCaches {
 }
 
 impl S2FusedIndelCaches {
-    fn build(fused: &Pvvep05FusedOutput, wt_aa_u8: &[u8], need_ins: bool) -> Self {
+    fn build(fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], need_ins: bool) -> Self {
         Self {
             s3d_hop_s: fused
                 .struct3d
@@ -1019,7 +1019,7 @@ impl S2FusedIndelCaches {
                     fused
                         .struct3d
                         .as_ref()
-                        .map(|t| compute_pvvep05_tower_cond_logits(t, wt_aa_u8))
+                        .map(|t| compute_pvvep07_tower_cond_logits(t, wt_aa_u8))
                 })
                 .flatten(),
             evo_cond: need_ins
@@ -1027,13 +1027,13 @@ impl S2FusedIndelCaches {
                     fused
                         .evo
                         .as_ref()
-                        .map(|t| compute_pvvep05_tower_cond_logits(t, wt_aa_u8))
+                        .map(|t| compute_pvvep07_tower_cond_logits(t, wt_aa_u8))
                 })
                 .flatten(),
         }
     }
 
-    fn eval_del(&self, fused: &Pvvep05FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
+    fn eval_del(&self, fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
             let ctx = TowerSpanCtx {
@@ -1060,7 +1060,7 @@ impl S2FusedIndelCaches {
 
     fn eval_ins(
         &self,
-        fused: &Pvvep05FusedOutput,
+        fused: &Pvvep07FusedOutput,
         wt_aa_u8: &[u8],
         pref: usize,
         ins_slice: &[u8],
@@ -1095,7 +1095,7 @@ impl S2FusedIndelCaches {
 }
 
 fn score_s2_deletion_marginalized(
-    fused: &Pvvep05FusedOutput,
+    fused: &Pvvep07FusedOutput,
     caches: &S2FusedIndelCaches,
     wt_aa_u8: &[u8],
     single_delta_e: &[[f32; NUM_AA_CHANNELS]],
@@ -1104,7 +1104,7 @@ fn score_s2_deletion_marginalized(
 ) -> f64 {
     let l = fused.seq_len;
     let radius = window.radius_isize();
-    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(shifted) = span0.shifted(delta, l) else {
@@ -1118,7 +1118,7 @@ fn score_s2_deletion_marginalized(
 }
 
 fn score_s2_insertion_marginalized(
-    fused: &Pvvep05FusedOutput,
+    fused: &Pvvep07FusedOutput,
     caches: &S2FusedIndelCaches,
     wt_aa_u8: &[u8],
     single_delta_e: &[[f32; NUM_AA_CHANNELS]],
@@ -1134,7 +1134,7 @@ fn score_s2_insertion_marginalized(
     mut_aa.extend_from_slice(ins_aa);
     mut_aa.extend_from_slice(&wt_aa_u8[ds0..l]);
 
-    let mut cand_scores = [0.0_f64; PVVEP05_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(p) = ds0.checked_add_signed(delta) else {
@@ -1160,13 +1160,13 @@ fn score_s2_insertion_marginalized(
 
 /// Full `S2` / `UnifiedMdi` thermodynamic indel scorer dispatching on `fused.default_indel_mode`.
 #[must_use]
-pub fn score_pvvep05_indel_edit(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_indel_edit(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     wt_ascii: &[u8],
     mut_ascii: &[u8],
 ) -> f64 {
-    score_pvvep05_indel_edit_with_mode(
+    score_pvvep07_indel_edit_with_mode(
         fused,
         wt_aa_u8,
         wt_ascii,
@@ -1175,22 +1175,22 @@ pub fn score_pvvep05_indel_edit(
     )
 }
 
-/// Explicit-mode variant of [`score_pvvep05_indel_edit`] allowing callers (such as `score-dms
+/// Explicit-mode variant of [`score_pvvep07_indel_edit`] allowing callers (such as `score-dms
 /// --vep-indel-mode`) to override the header's `default_indel_mode` cleanly.
 #[must_use]
-pub fn score_pvvep05_indel_edit_with_mode(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_indel_edit_with_mode(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     wt_ascii: &[u8],
     mut_ascii: &[u8],
-    mode: Pvvep05DefaultIndelMode,
+    mode: Pvvep07DefaultIndelMode,
 ) -> f64 {
     let l = fused.seq_len;
     if l == 0 || wt_ascii.len() != l {
         return 0.0;
     }
     let (span, ins_slice) = IndelSpan::from_ascii_diff(wt_ascii, mut_ascii);
-    score_pvvep05_indel_edit_span_with_mode(
+    score_pvvep07_indel_edit_span_with_mode(
         fused,
         wt_aa_u8,
         (span.start(), span.end()),
@@ -1202,13 +1202,13 @@ pub fn score_pvvep05_indel_edit_with_mode(
 /// Evaluates an indel edit at an explicit 0-based `[ds0..de0)` WT deletion span with replacement
 /// ASCII residues `ins_ascii`, dispatching on `fused.default_indel_mode`.
 #[must_use]
-pub fn score_pvvep05_indel_edit_span(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_indel_edit_span(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     del_span: (usize, usize),
     ins_ascii: &[u8],
 ) -> f64 {
-    score_pvvep05_indel_edit_span_with_mode(
+    score_pvvep07_indel_edit_span_with_mode(
         fused,
         wt_aa_u8,
         del_span,
@@ -1217,17 +1217,17 @@ pub fn score_pvvep05_indel_edit_span(
     )
 }
 
-/// Explicit-mode variant of [`score_pvvep05_indel_edit_span`].
+/// Explicit-mode variant of [`score_pvvep07_indel_edit_span`].
 #[must_use]
-pub fn score_pvvep05_indel_edit_span_with_mode(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_indel_edit_span_with_mode(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     del_span: (usize, usize),
     ins_ascii: &[u8],
-    mode: Pvvep05DefaultIndelMode,
+    mode: Pvvep07DefaultIndelMode,
 ) -> f64 {
-    if mode == Pvvep05DefaultIndelMode::UnifiedMdi {
-        return score_pvvep05_indel_edit_span_unified_mdi(fused, wt_aa_u8, del_span, ins_ascii);
+    if mode == Pvvep07DefaultIndelMode::UnifiedMdi {
+        return score_pvvep07_indel_edit_span_unified_mdi(fused, wt_aa_u8, del_span, ins_ascii);
     }
     let l = fused.seq_len;
     if l == 0 || wt_aa_u8.len() != l {

@@ -16,7 +16,7 @@ use crate::common::{
     make_experimental_p3d_chain, mutate_ascii, parse_res, place_atom_with_cb,
 };
 use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::dna::{
     DnaCodonHost, DnaInputMode, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
@@ -51,13 +51,13 @@ const P53_DISTINCT_100: &str = concat!(
     "DEAPRMPEAAPPVAPAPAAPTPAAPAPAPSWPLSSSVPSQ"
 );
 
-fn write_tiny_pvvep05_model(dir: &std::path::Path) -> Arc<MappedPvvepModel> {
+fn write_tiny_pvvep07_model(dir: &std::path::Path) -> Arc<MappedPvvepModel> {
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec::default());
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
     let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep05");
-    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep05"))
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep07"))
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn bug1_5_sequence_and_parent_unified_pipeline_and_gap2_9b_tev_p1_prime_invarian
         CAH2_WT_120,
         1.50,
     )];
-    let vep = write_tiny_pvvep05_model(tmp.path());
+    let vep = write_tiny_pvvep07_model(tmp.path());
     let svc = build_sto_p3d_service(tmp.path(), &sto, p3d).with_vep_model(vep);
 
     // 1. Bug 1.5: bare `sequence=` vs `parent="P42212"` must produce identical cluster, homologs,

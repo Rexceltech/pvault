@@ -163,7 +163,7 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) vault_name: Option<Arc<str>>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
-    /// Optional zero-copy `Arc<Mmap>` `PVVEP05` / `PVVEP01` neural VEP weights (`None` when disabled -> `0 B`).
+    /// Optional zero-copy `Arc<Mmap>` `PVVEP07` / `PVVEP01` neural VEP weights (`None` when disabled -> `0 B`).
     pub(crate) vep_model: Option<Arc<MappedPvvepModel>>,
     /// Closed runtime `PVVEP` availability & descriptor state (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     pub(crate) vep_status: VepRuntimeStatus,
@@ -420,7 +420,7 @@ impl<S: VaultStorage> VaultService<S> {
         self.p3d_join_policy
     }
 
-    /// Attaches a validated zero-copy `Arc<Mmap>` `PVVEP05` / `PVVEP01` model (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+    /// Attaches a validated zero-copy `Arc<Mmap>` `PVVEP07` / `PVVEP01` model (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     #[must_use]
     pub fn with_vep_model(mut self, model: Arc<MappedPvvepModel>) -> Self {
         self.vep_status = VepRuntimeStatus::Loaded(model.descriptor());

@@ -111,7 +111,7 @@ fn pfam_seed_fixture() -> &'static PfamSeedAuditFixture {
             None,
             pvault_query::service::VepLoadPolicy::FailClosed,
         )
-        .expect("PVVEP05 bundle required for pfam_seed audit_bench");
+        .expect("PVVEP07 bundle required for pfam_seed audit_bench");
         let topo_bundle = pvault_query::service::resolve_topo_bundle_for_base_dir(
             &data,
             None,
@@ -215,7 +215,7 @@ fn sprot_fixture() -> &'static SprotAuditFixture {
             None,
             pvault_query::service::VepLoadPolicy::FailClosed,
         )
-        .expect("PVVEP05 bundle required for sprot audit_bench");
+        .expect("PVVEP07 bundle required for sprot audit_bench");
         let topo_bundle = pvault_query::service::resolve_topo_bundle_for_base_dir(
             &data_dir(),
             None,
@@ -287,7 +287,7 @@ fn u30_fixture() -> &'static U30AuditFixture {
             None,
             pvault_query::service::VepLoadPolicy::FailClosed,
         )
-        .expect("PVVEP05 bundle resolution for u30 audit_bench");
+        .expect("PVVEP07 bundle resolution for u30 audit_bench");
         let topo_bundle = pvault_query::service::resolve_topo_bundle_for_base_dir(
             &data,
             None,

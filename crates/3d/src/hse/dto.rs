@@ -497,7 +497,7 @@ impl Default for ResidueEvolutionaryPrior {
 pub use super::rescue::ProssRescueSource;
 
 /// Evolutionarily and/or structurally tolerated surface-solubilizing point mutation (`E16`,
-/// Goldenzweig et al. 2016 PROSS + `PVVEP05` 3D structural guidance) targeting a solvent-exposed
+/// Goldenzweig et al. 2016 PROSS + `PVVEP07` 3D structural guidance) targeting a solvent-exposed
 /// hydrophobic aggregation patch (`SAP-8Å >= 0.85` or hydrophobic WT `>= 0.45`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = ""))]
@@ -512,7 +512,7 @@ pub struct ProssRescueMutationDto<S = Construct> {
     pub wt_sap_8a: f32,
     /// Predicted direct $\Delta\text{SAP}_{8\text{\AA}}$ reduction (`< 0.0`) upon substitution.
     pub predicted_delta_sap_8a: f32,
-    /// Homolog PSSM log-odds (`log2(p_mut / p_wt)`); `None` in orphan 3D-only `PVVEP05` rescue.
+    /// Homolog PSSM log-odds (`log2(p_mut / p_wt)`); `None` in orphan 3D-only `PVVEP07` rescue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pssm_log2_odds: Option<f32>,
     /// Empirical homolog frequency (`0..=100%`) of `target_aa` at this MSA column; `None` when unaligned.
@@ -521,7 +521,7 @@ pub struct ProssRescueMutationDto<S = Construct> {
     /// MSA column Shannon entropy in bits; `None` when unaligned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shannon_entropy_bits: Option<f32>,
-    /// `PVVEP05` `Struct3dTowerV3` 3D single-mutant ΔΔG in nats; `None` when 3D VEP did not run.
+    /// `PVVEP07` `Struct3dTowerV3` 3D single-mutant ΔΔG in nats; `None` when 3D VEP did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vep_ddg_log_odds: Option<f32>,
 }

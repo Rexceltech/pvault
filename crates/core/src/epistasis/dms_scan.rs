@@ -461,7 +461,7 @@ pub fn validate_dms_window_span(
     })
 }
 
-/// Canonical `top_k` cap shared across analytical MSA and `PVVEP05` windowed DMS scans
+/// Canonical `top_k` cap shared across analytical MSA and `PVVEP07` windowed DMS scans
 /// (`0 -> DEFAULT_DMS_TOP_K`, otherwise clamped to `MAX_DMS_WINDOW_COLS * 19 = 1216`).
 #[inline]
 #[must_use]

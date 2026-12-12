@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Comprehensive unit & parity tests for PVVSHD04, EvoTowerV4, Struct3dTowerV3 (80D), WA-1/2/4/5a Muon+WSD, PVVEP05, 3-Pillar Fusion, and S2 indels."""
+"""Comprehensive unit & parity tests for PVVSHD04, EvoTowerV4, Struct3dTowerV3 (80D), WA-1/2/4/5a Muon+WSD, PVVEP07, 3-Pillar Fusion, and S2 indels."""
 
 from __future__ import annotations
 
@@ -34,14 +34,14 @@ from vep_train.constants import (
     NUM_INDEL_HMM_CHANNELS,
     NUM_PHYLO_SHELLS_V4,
     NUM_TKF91_INDEL_CHANNELS,
-    PVVEP05_HEADER_BYTES,
-    PVVEP05_INDEL_MODE_HYBRID_S2,
-    PVVEP05_INDEL_MODE_PURE_POTTS,
-    PVVEP05_MAGIC,
-    PVVEP05_MAX_FILE_BYTES,
-    PVVEP05_STRUCT3D_BASE_NODE_DIM,
-    PVVEP05_STRUCT3D_NODE_IN_DIM,
-    PVVEP05_VERSION,
+    PVVEP07_HEADER_BYTES,
+    PVVEP07_INDEL_MODE_HYBRID_S2,
+    PVVEP07_INDEL_MODE_PURE_POTTS,
+    PVVEP07_MAGIC,
+    PVVEP07_MAX_FILE_BYTES,
+    PVVEP07_STRUCT3D_BASE_NODE_DIM,
+    PVVEP07_STRUCT3D_NODE_IN_DIM,
+    PVVEP07_VERSION,
     PVVSHD_SECTION_ALIGN,
     PVVSHD_V4_HEADER_BYTES,
     PVVSHD_V4_MAGIC,
@@ -62,22 +62,22 @@ from vep_train.constants import (
 from vep_train.dataset import PvvshdCorpus, PvvshdShard
 from vep_train.eval_disjoint_dev import evaluate_disjoint_dev
 from vep_train.export_pvvep import (
-    MmapPvvep05Model,
-    Pvvep05Header,
-    compute_pvvep05_afdb_packing_c3d_numpy,
-    compute_pvvep05_fusion_weights_numpy,
-    export_pvvep05_binary,
-    numpy_fuse_pvvep05_multi_mutant,
-    numpy_infer_pvvep05_evo,
-    numpy_infer_pvvep05_struct3d,
-    numpy_pvvep05_fuse_3d_pillar,
-    numpy_pvvep05_fuse_msa_pillar,
-    numpy_pvvep05_fuse_towers,
-    numpy_pvvep05_multi_mutant_delta_e,
-    numpy_pvvep05_row_centered_rms,
-    numpy_pvvep05_single_mutant_delta_e,
-    numpy_pvvep05_tower_rms_scale,
-    score_pvvep05_indel_edit_numpy,
+    MmapPvvep07Model,
+    Pvvep07Header,
+    compute_pvvep07_afdb_packing_c3d_numpy,
+    compute_pvvep07_fusion_weights_numpy,
+    export_pvvep07_binary,
+    numpy_fuse_pvvep07_multi_mutant,
+    numpy_infer_pvvep07_evo,
+    numpy_infer_pvvep07_struct3d,
+    numpy_pvvep07_fuse_3d_pillar,
+    numpy_pvvep07_fuse_msa_pillar,
+    numpy_pvvep07_fuse_towers,
+    numpy_pvvep07_multi_mutant_delta_e,
+    numpy_pvvep07_row_centered_rms,
+    numpy_pvvep07_single_mutant_delta_e,
+    numpy_pvvep07_tower_rms_scale,
+    score_pvvep07_indel_edit_numpy,
 )
 from vep_train.features import ModalityDropoutConfig, TokenBatchConfig
 from vep_train.model_v2 import (
@@ -473,7 +473,7 @@ def _write_synthetic_pvvshd04_corpus(
     return out_dir
 
 
-class TestV40AndV50Pvvep05(unittest.TestCase):
+class TestV40AndV50Pvvep07(unittest.TestCase):
     def test_pvvshd04_roundtrip_zero_copy_and_verifier(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -830,26 +830,30 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             atol=1.0e-5,
         )
 
-    def test_pvvep05_export_size_zero_aux_offsets_parity_and_corruption(self) -> None:
+    def test_pvvep07_export_size_zero_aux_offsets_parity_and_corruption(self) -> None:
         for use_gauss_dca_skip in (False, True):
             with self.subTest(use_gauss_dca_skip=use_gauss_dca_skip), tempfile.TemporaryDirectory() as td:
                 tmp_path = Path(td)
                 torch.manual_seed(5050 + int(use_gauss_dca_skip))
+                from vep_train.evo_v5 import EVO_V5_MODEL_ARCH, EvoTowerV5, EvoTowerV5Config
+
                 s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(128, num_layers=4, dropout=0.0)
-                assert s3d_cfg.node_in_dim == PVVEP05_STRUCT3D_NODE_IN_DIM == 80
-                assert s3d_cfg.base_node_dim == PVVEP05_STRUCT3D_BASE_NODE_DIM == 71
+                assert s3d_cfg.node_in_dim == PVVEP07_STRUCT3D_NODE_IN_DIM == 80
+                assert s3d_cfg.base_node_dim == PVVEP07_STRUCT3D_BASE_NODE_DIM == 71
                 assert s3d_cfg.model_arch == STRUCT3D_V3_MODEL_ARCH
-                evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                evo_cfg = EvoTowerV5Config.for_hidden_dim(
                     128,
-                    num_layers=3,
+                    num_layers=4,
+                    k_neighbors=24,
                     dropout=0.0,
-                    j_low_rank=8,
+                    j_low_rank=16,
                     hopfield_rank=8,
                     use_gauss_dca_skip=use_gauss_dca_skip,
                     use_priv3d_aux=True,
                 )
+                assert evo_cfg.edge_in_dim == 75
                 s3d_m = Struct3dTowerV3(s3d_cfg)
-                evo_m = EvoTowerV4(evo_cfg)
+                evo_m = EvoTowerV5(evo_cfg)
 
                 # Confirm inference param counts exclude ALL aux heads (incl. head_aux_phys_ddg!)
                 s3d_counts = count_v2_parameters(s3d_m)
@@ -859,18 +863,18 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 assert evo_counts["aux_params"] > 0
 
                 s3d_ckpt = tmp_path / "s3d_v3.pt"
-                evo_ckpt = tmp_path / f"evo_v4_gdca_{int(use_gauss_dca_skip)}.pt"
+                evo_ckpt = tmp_path / f"evo_v5_gdca_{int(use_gauss_dca_skip)}.pt"
                 torch.save(
                     {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()},
                     s3d_ckpt,
                 )
                 torch.save(
-                    {"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()},
+                    {"model_arch": EVO_V5_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()},
                     evo_ckpt,
                 )
 
-                out_bin = tmp_path / f"pvvep05_arm_{'B' if use_gauss_dca_skip else 'A'}.pvvep"
-                meta = export_pvvep05_binary(
+                out_bin = tmp_path / f"pvvep07_arm_{'B' if use_gauss_dca_skip else 'A'}.pvvep"
+                meta = export_pvvep07_binary(
                     struct3d_checkpoints=[s3d_ckpt],
                     evo_checkpoints=[evo_ckpt],
                     out_path=out_bin,
@@ -884,22 +888,24 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     parity_tol=5.0e-5,
                     auto_synthetic_verify=True,
                 )
-                assert meta["format"] == "PVVEP05"
-                assert meta["version"] == PVVEP05_VERSION
+                assert meta["format"] == "PVVEP07"
+                assert meta["version"] == PVVEP07_VERSION == 7
                 assert meta["s3d_node_in_dim"] == 80
-                assert meta["file_bytes"] <= PVVEP05_MAX_FILE_BYTES  # <= 16.0 MiB budget!
+                assert meta["evo_edge_in_dim"] == 75
+                assert meta["evo_j_low_rank"] == 16
+                assert meta["file_bytes"] <= PVVEP07_MAX_FILE_BYTES
                 assert meta["s3d_aux_exported"] == 0
                 assert meta["evo_aux_exported"] == 0
                 assert meta["evo_use_gauss_dca_skip"] is use_gauss_dca_skip
-                assert meta["parity"]["evo_v4"]["max_abs_delta_e_diff"] < 5.0e-5
+                assert meta["parity"]["evo_v5"]["max_abs_delta_e_diff"] < 5.0e-5
                 assert meta["parity"]["struct3d"]["max_abs_h_diff"] < 5.0e-5
                 assert meta["parity"]["struct3d"]["max_abs_j_diff"] < 5.0e-5
 
-                # Exact byte-offset audit of [332..360) and [360..512) matching Rust RawPvvep05Header
+                # Exact byte-offset audit of [332..360) and [360..512) matching Rust RawPvvep07Header
                 raw = bytearray(out_bin.read_bytes())
-                assert len(raw[:PVVEP05_HEADER_BYTES]) == 512
-                assert raw[0:8] == PVVEP05_MAGIC
-                assert struct.unpack_from("<I", raw, 8)[0] == 5
+                assert len(raw[:PVVEP07_HEADER_BYTES]) == 512
+                assert raw[0:8] == PVVEP07_MAGIC
+                assert struct.unpack_from("<I", raw, 8)[0] == 7
                 f_gemme, f_nmid, f_gpow, f_pddg, f_ic, f_pack, d_indel = struct.unpack_from("<6fI", raw, 332)
                 self.assertAlmostEqual(f_gemme, 0.35, places=6)
                 self.assertAlmostEqual(f_nmid, 24.0, places=6)
@@ -907,10 +913,10 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 self.assertAlmostEqual(f_pddg, 0.20, places=6)
                 self.assertAlmostEqual(f_ic, 0.25, places=6)
                 self.assertAlmostEqual(f_pack, 4.0, places=6)
-                self.assertEqual(d_indel, PVVEP05_INDEL_MODE_HYBRID_S2)
+                self.assertEqual(d_indel, PVVEP07_INDEL_MODE_HYBRID_S2)
                 assert all(b == 0 for b in raw[360:512])
 
-                with MmapPvvep05Model(out_bin, verify_checksums=True) as mm:
+                with MmapPvvep07Model(out_bin, verify_checksums=True) as mm:
                     assert mm.header.has_struct3d and mm.header.has_evo
                     assert mm.header.s3d_node_in_dim == 80
                     for k in mm.evo_members[0].tensors:
@@ -921,40 +927,40 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 # Fail-closed header corruption tests
                 # 1. Non-zero byte in [360..512)
                 raw_bad_res = bytearray(raw)
-                raw_bad_res[PVVEP05_HEADER_BYTES - 1] ^= 0x01
+                raw_bad_res[PVVEP07_HEADER_BYTES - 1] ^= 0x01
                 with self.assertRaises(ValueError):
-                    Pvvep05Header.unpack_and_validate(raw_bad_res)
+                    Pvvep07Header.unpack_and_validate(raw_bad_res)
 
                 # 2. default_indel_mode == 2 (UnifiedMdi) is valid; >= 3 fails closed (with recomputed header CRC)
-                raw_uni_mode = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                raw_uni_mode = bytearray(raw[:PVVEP07_HEADER_BYTES])
                 struct.pack_into("<I", raw_uni_mode, 356, 2)
                 hc_u = crc32c(bytes(raw_uni_mode[:68]) + bytes(raw_uni_mode[72:]))
                 struct.pack_into("<I", raw_uni_mode, 68, hc_u)
-                hdr_u = Pvvep05Header.unpack_and_validate(raw_uni_mode)
+                hdr_u = Pvvep07Header.unpack_and_validate(raw_uni_mode)
                 self.assertEqual(hdr_u.default_indel_mode, 2)
 
-                raw_bad_mode = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                raw_bad_mode = bytearray(raw[:PVVEP07_HEADER_BYTES])
                 struct.pack_into("<I", raw_bad_mode, 356, 3)
                 hc = crc32c(bytes(raw_bad_mode[:68]) + bytes(raw_bad_mode[72:]))
                 struct.pack_into("<I", raw_bad_mode, 68, hc)
                 with self.assertRaisesRegex(ValueError, "default_indel_mode"):
-                    Pvvep05Header.unpack_and_validate(raw_bad_mode)
+                    Pvvep07Header.unpack_and_validate(raw_bad_mode)
 
                 # 3. Invalid fusion_gemme_neff_mid <= 0
-                raw_bad_nmid = bytearray(raw[:PVVEP05_HEADER_BYTES])
+                raw_bad_nmid = bytearray(raw[:PVVEP07_HEADER_BYTES])
                 struct.pack_into("<f", raw_bad_nmid, 336, 0.0)
                 hc2 = crc32c(bytes(raw_bad_nmid[:68]) + bytes(raw_bad_nmid[72:]))
                 struct.pack_into("<I", raw_bad_nmid, 68, hc2)
                 with self.assertRaisesRegex(ValueError, "fusion_gemme_neff_mid"):
-                    Pvvep05Header.unpack_and_validate(raw_bad_nmid)
+                    Pvvep07Header.unpack_and_validate(raw_bad_nmid)
 
                 # 4. Payload CRC-32C / SHA-256 corruption
                 bad_payload_p = tmp_path / "corrupt.pvvep"
                 raw_bad_p = bytearray(raw)
-                raw_bad_p[PVVEP05_HEADER_BYTES + 16] ^= 0xFF
+                raw_bad_p[PVVEP07_HEADER_BYTES + 16] ^= 0xFF
                 bad_payload_p.write_bytes(raw_bad_p)
                 with self.assertRaisesRegex(ValueError, "CRC-32C"):
-                    MmapPvvep05Model(bad_payload_p, verify_checksums=True)
+                    MmapPvvep07Model(bad_payload_p, verify_checksums=True)
 
     def test_struct3d_v3_80d_wt_invariance_gnm_parity_and_phys_ddg_aux(self) -> None:
         """INV-V50-FORMAT-1 & INV-V50-WTFREE-2: exact 80D GNM parity, WT-invariance, and SmoothL1 phys_ddg aux."""
@@ -1025,16 +1031,16 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert float(torch.max(torch.abs(out_a.indel_hmm_logits - out_b.indel_hmm_logits)).item()) == 0.0
             assert float(torch.max(torch.abs(out_a.ins_aa_logits - out_b.ins_aa_logits)).item()) == 0.0
 
-            # Export to PVVEP05 and verify raw-input GNM (67D base + raw_gnm_dynamics) matches PyTorch < 5e-5!
+            # Export to PVVEP07 and verify raw-input GNM (67D base + raw_gnm_dynamics) matches PyTorch < 5e-5!
             ckpt_p = tmp_path / "s3d_v3_only.pt"
             torch.save(
                 {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": cfg.to_dict(), "model_state_dict": m.state_dict()},
                 ckpt_p,
             )
             bin_p = tmp_path / "s3d_v3_only.pvvep"
-            export_pvvep05_binary(struct3d_checkpoints=[ckpt_p], out_path=bin_p, parity_tol=5.0e-5)
-            with MmapPvvep05Model(bin_p, verify_checksums=True) as mm:
-                h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep05_struct3d(
+            export_pvvep07_binary(struct3d_checkpoints=[ckpt_p], out_path=bin_p, parity_tol=5.0e-5)
+            with MmapPvvep07Model(bin_p, verify_checksums=True) as mm:
+                h_np, j_np, hmm_np, ins_np = numpy_infer_pvvep07_struct3d(
                     mm,
                     base_node_feat=rec.base_node_feat[:, :67],
                     coord_n_ca_c_o=rec.coord_n_ca_c_o,
@@ -1200,7 +1206,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert saved_ckpt["model_arch"] == STRUCT3D_V3_MODEL_ARCH
             assert saved_ckpt["model_config"]["use_gnm_dynamics"] is True
 
-    def test_pvvep05_hierarchical_3pillar_fusion_and_gating_edge_cases(self) -> None:
+    def test_pvvep07_hierarchical_3pillar_fusion_and_gating_edge_cases(self) -> None:
         """INV-V50-FUSION-3: continuity as alpha->0+, packing gate, abstention, MSA IC gate, IDR dual-zero, un-diluted multi-mutants."""
         rng = np.random.Generator(np.random.PCG64(20260505))
         seq_len = 24
@@ -1219,18 +1225,18 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         hmc = np.ones(seq_len, dtype=np.bool_)
 
         # 1. Exact alpha -> 0+ continuity for BOTH 3D Pillar & MSA Pillar (row-centered RMS!)
-        s3d_0, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+        s3d_0, _, _, _ = numpy_pvvep07_fuse_3d_pillar(
             de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_ddg, fusion_phys_ddg_alpha=0.0
         )
-        s3d_eps, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+        s3d_eps, _, _, _ = numpy_pvvep07_fuse_3d_pillar(
             de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_ddg, fusion_phys_ddg_alpha=1.0e-6
         )
         assert float(np.max(np.abs(s3d_0 - s3d_eps))) < 2.0e-5
 
-        smsa_0, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+        smsa_0, _, _, _ = numpy_pvvep07_fuse_msa_pillar(
             de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=prod_gemme, fusion_gemme_alpha_max=0.0
         )
-        smsa_eps, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+        smsa_eps, _, _, _ = numpy_pvvep07_fuse_msa_pillar(
             de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=prod_gemme, fusion_gemme_alpha_max=1.0e-6
         )
         assert float(np.max(np.abs(smsa_0 - smsa_eps))) < 2.0e-5
@@ -1240,13 +1246,13 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         t = np.arange(seq_len, dtype=np.float32)
         ca_helix = np.stack([2.3 * np.cos(t * 1.7), 2.3 * np.sin(t * 1.7), 3.8 * t], axis=-1)
         plddt_hi = np.full(seq_len, 90.0, dtype=np.float32)
-        c3d_k0 = compute_pvvep05_afdb_packing_c3d_numpy(
+        c3d_k0 = compute_pvvep07_afdb_packing_c3d_numpy(
             ca_helix, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=0.0
         )
         assert np.all(np.isfinite(c3d_k0))
         assert float(np.max(np.abs(c3d_k0 - 0.90))) < 1.0e-6
 
-        c3d_iso = compute_pvvep05_afdb_packing_c3d_numpy(
+        c3d_iso = compute_pvvep07_afdb_packing_c3d_numpy(
             ca_helix, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=4.0
         )
         assert np.all(np.isfinite(c3d_iso))
@@ -1256,14 +1262,14 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         phi = np.linspace(0.0, 4.0 * np.pi, seq_len, dtype=np.float32)
         z_glob = np.linspace(-3.0, 3.0, seq_len, dtype=np.float32)
         ca_glob = np.stack([3.5 * np.cos(phi), 3.5 * np.sin(phi), z_glob], axis=-1)
-        c3d_glob = compute_pvvep05_afdb_packing_c3d_numpy(
+        c3d_glob = compute_pvvep07_afdb_packing_c3d_numpy(
             ca_glob, cm, modality=int(StructureModality.ALPHAFOLD), plddt=plddt_hi, fusion_afdb_pack_k=4.0
         )
         assert np.all(np.isfinite(c3d_glob))
         assert np.all(c3d_glob > 0.0) and np.all(c3d_glob < 0.90)
 
         # Experimental structure ignores packing gate -> exact 1.0
-        c3d_exp = compute_pvvep05_afdb_packing_c3d_numpy(
+        c3d_exp = compute_pvvep07_afdb_packing_c3d_numpy(
             ca_helix, cm, modality=int(StructureModality.EXPERIMENTAL), plddt=plddt_hi, fusion_afdb_pack_k=4.0
         )
         assert np.all(c3d_exp == 1.0)
@@ -1272,14 +1278,14 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         phys_abst = phys_ddg.copy()
         phys_abst[0] = 0.0  # all-zero abstaining site
         phys_abst[1, :] = float("nan")  # all-NaN abstaining site
-        s3d_abst, _, _, sig_u3d = numpy_pvvep05_fuse_3d_pillar(
+        s3d_abst, _, _, sig_u3d = numpy_pvvep07_fuse_3d_pillar(
             de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=phys_abst, fusion_phys_ddg_alpha=0.50
         )
         # On abstaining sites 0 & 1, u_3d == 1.0 * s_3d_nn (NO (1 - 0.5) attenuation!)
         assert np.allclose(s3d_abst[0] * sig_u3d, s3d_0[0], atol=1.0e-5)
         assert np.allclose(s3d_abst[1] * sig_u3d, s3d_0[1], atol=1.0e-5)
         # All-zero phys_ddg globally -> exact fallback to s_3d_nn
-        s3d_all0, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+        s3d_all0, _, _, _ = numpy_pvvep07_fuse_3d_pillar(
             de_3d, c_3d=c_3d, coord_mask=cm, phys_ddg=np.zeros_like(phys_ddg), fusion_phys_ddg_alpha=0.50
         )
         assert np.allclose(s3d_all0, s3d_0, atol=1.0e-6)
@@ -1287,14 +1293,14 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         gemme_abst = prod_gemme.copy()
         gemme_abst[2] = 0.0
         gemme_abst[3, :] = float("nan")
-        smsa_abst, _, _, sig_umsa = numpy_pvvep05_fuse_msa_pillar(
+        smsa_abst, _, _, sig_umsa = numpy_pvvep07_fuse_msa_pillar(
             de_evo, has_msa_col=hmc, neff=128.0, prod_gemme_delta_e=gemme_abst, fusion_gemme_alpha_max=0.60
         )
         assert np.allclose(smsa_abst[2] * sig_umsa, smsa_0[2], atol=1.0e-5)
         assert np.allclose(smsa_abst[3] * sig_umsa, smsa_0[3], atol=1.0e-5)
 
         # 4. Targeted Fix B: MSA IC gate (`mean_shell_cons = 0`, empty `has_msa_col`, `w_eff <= 0`, IDR dual-zero guard!)
-        a_empty, b_empty = compute_pvvep05_fusion_weights_numpy(
+        a_empty, b_empty = compute_pvvep07_fusion_weights_numpy(
             c_3d=c_3d,
             shell_cons=np.zeros(seq_len, dtype=np.float32),
             has_msa_col=np.zeros(seq_len, dtype=np.bool_),
@@ -1306,7 +1312,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         assert np.all(b_empty == 0.0)
 
         # IDR dual-zero guard: c_3d == 0.0 everywhere, shell_cons == 0.0, lambda == 1.0, has_msa == True -> beta_evo > 0!
-        a_idr, b_idr = compute_pvvep05_fusion_weights_numpy(
+        a_idr, b_idr = compute_pvvep07_fusion_weights_numpy(
             c_3d=np.zeros(seq_len, dtype=np.float32),
             shell_cons=np.zeros(seq_len, dtype=np.float32),
             has_msa_col=hmc,
@@ -1335,7 +1341,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         j_ev[2, 0] = me
         j_ev[5, 0] = me.T
 
-        fus_no_ana = numpy_pvvep05_fuse_towers(
+        fus_no_ana = numpy_pvvep07_fuse_towers(
             de_3d=de_3d,
             de_evo=de_evo,
             c_3d=c_3d,
@@ -1346,7 +1352,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             fusion_phys_ddg_alpha=0.0,
             fusion_gemme_alpha_max=0.0,
         )
-        fus_with_ana = numpy_pvvep05_fuse_towers(
+        fus_with_ana = numpy_pvvep07_fuse_towers(
             de_3d=de_3d,
             de_evo=de_evo,
             c_3d=c_3d,
@@ -1360,7 +1366,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             fusion_gemme_alpha_max=0.50,
         )
         muts = [(2, (int(wt[2]) + 1) % 20), (5, (int(wt[5]) + 2) % 20)]
-        mm_no_ana = numpy_fuse_pvvep05_multi_mutant(
+        mm_no_ana = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=fus_no_ana["fused_single_de"],
             wt_aa=wt,
             mutations=muts,
@@ -1369,7 +1375,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             s3d_potts=(j_3d, nbr, em, fus_no_ana["sigma_3d"]),
             evo_potts=(j_ev, nbr, em, fus_no_ana["sigma_evo"], None, None),
         )
-        mm_with_ana = numpy_fuse_pvvep05_multi_mutant(
+        mm_with_ana = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=fus_with_ana["fused_single_de"],
             wt_aa=wt,
             mutations=muts,
@@ -1432,7 +1438,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         mut_seq = wt.copy()
         for p, a in muts:
             mut_seq[p] = a
-        de_fast = numpy_pvvep05_multi_mutant_delta_e(
+        de_fast = numpy_pvvep07_multi_mutant_delta_e(
             h_i, j_ij, nbr_idx, edge_mask, wt, muts, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
         )
         de_brute = _brute_energy(mut_seq) - _brute_energy(wt)
@@ -1440,13 +1446,13 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
 
         hmm_logits = rng.normal(-2.0, 0.5, size=(seq_len, 4)).astype(np.float32)
         ins_logits = rng.normal(0.0, 0.5, size=(seq_len, 20)).astype(np.float32)
-        cond, _ = numpy_pvvep05_single_mutant_delta_e(
+        cond, _ = numpy_pvvep07_single_mutant_delta_e(
             h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
         )
-        sigma = numpy_pvvep05_tower_rms_scale(cond)
+        sigma = numpy_pvvep07_tower_rms_scale(cond)
 
         assert (
-            score_pvvep05_indel_edit_numpy(
+            score_pvvep07_indel_edit_numpy(
                 wt_aa=wt,
                 del_start=4,
                 del_end=7,
@@ -1465,7 +1471,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         )
 
         sub_ins = np.array([(int(wt[5]) + 1) % 20, (int(wt[6]) + 2) % 20], dtype=np.int64)
-        sc_eq = score_pvvep05_indel_edit_numpy(
+        sc_eq = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=5,
             del_end=7,
@@ -1481,7 +1487,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             hopfield_gamma_eff=hop_g,
         )
         expected_eq = (
-            numpy_pvvep05_multi_mutant_delta_e(
+            numpy_pvvep07_multi_mutant_delta_e(
                 h_i,
                 j_ij,
                 nbr_idx,
@@ -1496,7 +1502,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         assert abs(sc_eq - expected_eq) < 1.0e-5
 
         zero_hmm = np.zeros_like(hmm_logits)
-        sc_del_with_hop = score_pvvep05_indel_edit_numpy(
+        sc_del_with_hop = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=5,
             del_end=8,
@@ -1512,7 +1518,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             hopfield_gamma_eff=hop_g,
             indel_reg_half_win=0,
         )
-        sc_del_no_hop = score_pvvep05_indel_edit_numpy(
+        sc_del_no_hop = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=5,
             del_end=8,
@@ -1535,7 +1541,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     brute_hop_rem += float(np.sum(hop_g * hop_w[i, wt[i]] * hop_w[j, wt[j]]))
         assert abs((sc_del_no_hop - sc_del_with_hop) - brute_hop_rem) < 1.0e-5
 
-        s_reg = score_pvvep05_indel_edit_numpy(
+        s_reg = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=6,
             del_end=8,
@@ -1552,7 +1558,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             indel_reg_beta=0.5,
             indel_reg_half_win=3,
         )
-        s_ins = score_pvvep05_indel_edit_numpy(
+        s_ins = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=7,
             del_end=7,
@@ -1703,7 +1709,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert res2["epochs_completed"] == 2
             assert res2["global_step"] > res1["global_step"]
 
-    def test_boltz_wt_gamma0_and_eval_disjoint_dev_pvvshd04_pvvep05(self) -> None:
+    def test_boltz_wt_gamma0_and_eval_disjoint_dev_pvvshd04_pvvep07(self) -> None:
         phi0 = np.array([[-2.0, -1.0, 0.5] + [-0.5] * 17], dtype=np.float32)
         wt = np.array([0], dtype=np.uint8)
         t_jet = np.array([0.8], dtype=np.float32)
@@ -1752,17 +1758,19 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     mut_c = "A" if wt_c != "A" else "G"
                     w.writerow(["DEV_C1", "C1", wt_c, pos, mut_c, lbl, 2])
 
+            from vep_train.evo_v5 import EVO_V5_MODEL_ARCH, EvoTowerV5, EvoTowerV5Config
+
             torch.manual_seed(99)
             s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(32, num_layers=1, dropout=0.0)
-            evo_cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=1, dropout=0.0, use_priv3d_aux=False)
+            evo_cfg = EvoTowerV5Config.for_hidden_dim(32, num_layers=1, k_neighbors=24, j_low_rank=8, dropout=0.0, use_priv3d_aux=False)
             s3d_ckpt = tmp_path / "s3d_v3_dev.pt"
-            evo_ckpt = tmp_path / "evo_v4_dev.pt"
+            evo_ckpt = tmp_path / "evo_v5_dev.pt"
             torch.save(
                 {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": Struct3dTowerV3(s3d_cfg).state_dict()},
                 s3d_ckpt,
             )
             torch.save(
-                {"model_arch": "pvvep04_evo", "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV4(evo_cfg).state_dict()},
+                {"model_arch": EVO_V5_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV5(evo_cfg).state_dict()},
                 evo_ckpt,
             )
 
@@ -1781,7 +1789,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert "3d_plus_msa" in rep_pt["regimes"]
 
             out_bin = tmp_path / "dev_model_v5.pvvep"
-            export_pvvep05_binary(
+            export_pvvep07_binary(
                 struct3d_checkpoints=[s3d_ckpt],
                 evo_checkpoints=[evo_ckpt],
                 out_path=out_bin,
@@ -1793,7 +1801,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 pvvep_path=out_bin,
                 pvvshd_subdir="auto",
             )
-            assert rep_bin["model"]["backend"] == "pvvep05_numpy_mmap"
+            assert rep_bin["model"]["backend"] == "pvvep07_numpy_mmap"
             assert rep_bin["model"]["fusion_weight"] == 2.0
             assert rep_bin["model"]["fusion_mode"] == "c3d_gated_additive_cons"
             assert abs(
@@ -1801,7 +1809,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 - rep_pt["regimes"]["3d_plus_msa"]["s669"]["all"]["spearman_pooled"]
             ) < 1.0e-5
 
-            # Verify drop_hopfield=True matches PyTorch <-> PVVEP05 binary
+            # Verify drop_hopfield=True matches PyTorch <-> PVVEP07 binary
             rep_pt_dh0 = evaluate_disjoint_dev(
                 dev_dir=dev_dir,
                 checkpoint_path=s3d_ckpt,
@@ -1814,7 +1822,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 device="cpu",
             )
             out_bin_dh0 = tmp_path / "dev_model_v5_dh0.pvvep"
-            meta_dh0 = export_pvvep05_binary(
+            meta_dh0 = export_pvvep07_binary(
                 struct3d_checkpoints=[s3d_ckpt],
                 evo_checkpoints=[evo_ckpt],
                 out_path=out_bin_dh0,
@@ -1823,7 +1831,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 parity_tol=5.0e-5,
             )
             assert meta_dh0["evo_drop_hopfield"] is True
-            with MmapPvvep05Model(out_bin_dh0, verify_checksums=True) as m_dh0:
+            with MmapPvvep07Model(out_bin_dh0, verify_checksums=True) as m_dh0:
                 assert np.all(m_dh0.evo_members[0].tensors["hopfield_gamma"] == 0.0)
             rep_bin_dh0 = evaluate_disjoint_dev(
                 dev_dir=dev_dir,
@@ -1840,8 +1848,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 - rep_pt_dh0["regimes"]["msa_only"]["s669"]["all"]["spearman_pooled"]
             ) < 1.0e-5
 
-    def test_eval_disjoint_dev_pvvep05_3pillar_header_fusion_parity(self) -> None:
-        """eval_disjoint_dev on PVVEP05 binary honors all header 3-pillar & gating knobs to < 1e-5."""
+    def test_eval_disjoint_dev_pvvep07_3pillar_header_fusion_parity(self) -> None:
+        """eval_disjoint_dev on PVVEP07 binary honors all header 3-pillar & gating knobs to < 1e-5."""
         import csv
 
         from vep_train.constants import (
@@ -1853,27 +1861,29 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         from vep_train.dataset import PvvshdCorpus
         from vep_train.eval_disjoint_dev import AA_TO_IDX, evaluate_disjoint_dev
         from vep_train.export_pvvep import (
-            MmapPvvep05Model,
-            compute_pvvep05_afdb_packing_c3d_numpy,
-            export_pvvep05_binary,
-            numpy_infer_pvvep05_evo,
-            numpy_infer_pvvep05_struct3d,
-            numpy_pvvep05_fuse_3d_pillar,
-            numpy_pvvep05_fuse_msa_pillar,
-            numpy_pvvep05_fuse_towers,
-            numpy_pvvep05_single_mutant_delta_e,
-            numpy_pvvep05_tower_rms_scale,
+            MmapPvvep07Model,
+            compute_pvvep07_afdb_packing_c3d_numpy,
+            export_pvvep07_binary,
+            numpy_infer_pvvep07_evo,
+            numpy_infer_pvvep07_struct3d,
+            numpy_pvvep07_fuse_3d_pillar,
+            numpy_pvvep07_fuse_msa_pillar,
+            numpy_pvvep07_fuse_towers,
+            numpy_pvvep07_single_mutant_delta_e,
+            numpy_pvvep07_tower_rms_scale,
             quarantine_struct3d_query_edges_numpy,
+        )
+        from vep_train.evo_v5 import (
+            EVO_V5_MODEL_ARCH,
+            EvoTowerV5,
+            EvoTowerV5Config,
+            build_evo_v5_sample_numpy,
         )
         from vep_train.features import ModalityDropoutConfig
         from vep_train.model_v2 import (
-            EVO_V4_MODEL_ARCH,
             STRUCT3D_V3_MODEL_ARCH,
-            EvoTowerV4,
-            EvoTowerV4Config,
             Struct3dTowerV3,
             Struct3dTowerV3Config,
-            build_evo_v4_sample_numpy,
             build_struct3d_v2_sample_numpy,
         )
 
@@ -1936,20 +1946,20 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             np.savez(gemme_npz, **prod_gemme_map)
 
             s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(32, num_layers=1, dropout=0.0)
-            evo_cfg = EvoTowerV4Config.for_hidden_dim(32, num_layers=1, dropout=0.0, use_priv3d_aux=False)
+            evo_cfg = EvoTowerV5Config.for_hidden_dim(32, num_layers=1, k_neighbors=24, j_low_rank=8, dropout=0.0, use_priv3d_aux=False)
             s3d_ckpt = tmp_path / "s3d_v3.pt"
-            evo_ckpt = tmp_path / "evo_v4.pt"
+            evo_ckpt = tmp_path / "evo_v5.pt"
             torch.save(
                 {"model_arch": STRUCT3D_V3_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": Struct3dTowerV3(s3d_cfg).state_dict()},
                 s3d_ckpt,
             )
             torch.save(
-                {"model_arch": EVO_V4_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV4(evo_cfg).state_dict()},
+                {"model_arch": EVO_V5_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": EvoTowerV5(evo_cfg).state_dict()},
                 evo_ckpt,
             )
 
             out_bin = tmp_path / "v5_3pillar.pvvep"
-            export_pvvep05_binary(
+            export_pvvep07_binary(
                 struct3d_checkpoints=[s3d_ckpt],
                 evo_checkpoints=[evo_ckpt],
                 out_path=out_bin,
@@ -1981,9 +1991,9 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert abs(m_meta["fusion_msa_ic_floor"] - 0.20) < 1e-6
             assert abs(m_meta["fusion_afdb_pack_k"] - 4.0) < 1e-6
 
-            # Compute independent direct reference predictions via numpy_pvvep05_fuse_towers
+            # Compute independent direct reference predictions via numpy_pvvep07_fuse_towers
             ref_by_regime: dict[str, dict[str, np.ndarray]] = {"3d_only": {}, "msa_only": {}, "3d_plus_msa": {}}
-            with MmapPvvep05Model(out_bin, verify_checksums=True) as mm, PvvshdCorpus(shd_dir) as corpus:
+            with MmapPvvep07Model(out_bin, verify_checksums=True) as mm, PvvshdCorpus(shd_dir) as corpus:
                 h5 = mm.header
                 drop = ModalityDropoutConfig()
                 for idx in range(len(corpus)):
@@ -1997,7 +2007,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                         if v.coord_qual_f16 is not None
                         else None
                     )
-                    c3d = compute_pvvep05_afdb_packing_c3d_numpy(
+                    c3d = compute_pvvep07_afdb_packing_c3d_numpy(
                         coords[:, 1, :],
                         valid_12,
                         modality=int(v.record["modality"]),
@@ -2007,8 +2017,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     s3d = build_struct3d_v2_sample_numpy(
                         v, is_training=False, model_cfg=s3d_cfg, dropout_cfg=drop, partner_dropout_prob=0.0, pocket_dropout_prob=0.0
                     )
-                    sevo = build_evo_v4_sample_numpy(v, is_training=False, model_cfg=evo_cfg, dropout_cfg=drop)
-                    h3, j3, _, _ = numpy_infer_pvvep05_struct3d(
+                    sevo = build_evo_v5_sample_numpy(v, is_training=False, model_cfg=evo_cfg, dropout_cfg=drop)
+                    h3, j3, _, _ = numpy_infer_pvvep07_struct3d(
                         mm,
                         base_node_feat=s3d.base_node_feat,
                         coord_n_ca_c_o=s3d.coord_n_ca_c_o,
@@ -2024,10 +2034,10 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     nq, eq, _ = quarantine_struct3d_query_edges_numpy(
                         s3d.nbr_idx, s3d.edge_mask, s3d.rev_edge_slot, s3d.same_chain, s3d.query_len, h5.s3d_k_neighbors
                     )
-                    c3, de3 = numpy_pvvep05_single_mutant_delta_e(h3, j3, nq, eq, s3d.aa_u8)
-                    sig3 = numpy_pvvep05_tower_rms_scale(c3, site_weights=c3d, eps=h5.rms_eps, min_scale=h5.rms_min_scale)
+                    c3, de3 = numpy_pvvep07_single_mutant_delta_e(h3, j3, nq, eq, s3d.aa_u8)
+                    sig3 = numpy_pvvep07_tower_rms_scale(c3, site_weights=c3d, eps=h5.rms_eps, min_scale=h5.rms_min_scale)
 
-                    he, je, hw, hg, _, _ = numpy_infer_pvvep05_evo(
+                    he, je, hw, hg, _, _ = numpy_infer_pvvep07_evo(
                         mm,
                         node_feat=sevo.node_feat,
                         nbr_idx=sevo.nbr_idx,
@@ -2036,17 +2046,18 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                         apc_mi_val=sevo.apc_mi_val,
                         gauss_dca_frob=sevo.gauss_dca_frob,
                         is_local_seq=sevo.is_local_seq,
+                        gauss_dca_edge_stats=sevo.gauss_dca_edge_stats,
                         gdca_u=sevo.gdca_u,
                         gdca_v=sevo.gdca_v,
                         gdca_k_fwd=sevo.gdca_k_fwd,
                         gdca_k_rev=sevo.gdca_k_rev,
                         gdca_j=sevo.gdca_j,
                     )
-                    ce, dee = numpy_pvvep05_single_mutant_delta_e(
+                    ce, dee = numpy_pvvep07_single_mutant_delta_e(
                         he, je, sevo.nbr_idx, sevo.edge_mask, sevo.aa_u8, hopfield_w=hw, hopfield_gamma_eff=hg
                     )
                     hmc = sevo.node_feat[:, 115] > 0.5
-                    sige = numpy_pvvep05_tower_rms_scale(ce, site_weights=hmc.astype(np.float32), eps=h5.rms_eps, min_scale=h5.rms_min_scale)
+                    sige = numpy_pvvep07_tower_rms_scale(ce, site_weights=hmc.astype(np.float32), eps=h5.rms_eps, min_scale=h5.rms_min_scale)
                     phys = (
                         np.asarray(v.phys_ddg_f16, dtype=np.float32)
                         if ((int(v.record["aux_flags"]) & int(AuxPresenceFlags.HAS_PHYS_DDG)) != 0 and v.phys_ddg_f16 is not None)
@@ -2057,17 +2068,17 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                     sh_cons = compute_evo_v4_shell_conservation_from_node_feat_numpy(sevo.node_feat)
                     neff = float(v.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
 
-                    s3_ref, _, _, _ = numpy_pvvep05_fuse_3d_pillar(
+                    s3_ref, _, _, _ = numpy_pvvep07_fuse_3d_pillar(
                         de3, c_3d=c3d, coord_mask=valid_12, phys_ddg=phys, fusion_phys_ddg_alpha=h5.fusion_phys_ddg_alpha,
                         rms_eps=h5.rms_eps, rms_min_scale=h5.rms_min_scale, sigma_3d=sig3,
                     )
-                    sm_ref, _, _, _ = numpy_pvvep05_fuse_msa_pillar(
+                    sm_ref, _, _, _ = numpy_pvvep07_fuse_msa_pillar(
                         dee, has_msa_col=hmc, neff=neff, gap_frac=gf, prod_gemme_delta_e=prod_gemme_map[acc],
                         fusion_gemme_alpha_max=h5.fusion_gemme_alpha_max, fusion_gemme_neff_mid=h5.fusion_gemme_neff_mid,
                         fusion_gemme_gap_power=h5.fusion_gemme_gap_power, rms_eps=h5.rms_eps, rms_min_scale=h5.rms_min_scale,
                         sigma_evo=sige,
                     )
-                    fus_ref = numpy_pvvep05_fuse_towers(
+                    fus_ref = numpy_pvvep07_fuse_towers(
                         de_3d=de3, de_evo=dee, c_3d=c3d, coord_mask=valid_12, phys_ddg=phys, shell_cons=sh_cons,
                         has_msa_col=hmc, gap_frac=gf, prod_gemme_delta_e=prod_gemme_map[acc], neff=neff,
                         fusion_weight=h5.fusion_weight, neff_ramp_k=h5.neff_ramp_k, rms_eps=h5.rms_eps,
@@ -2097,9 +2108,9 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
     def test_s2_equal_length_indel_nonuniform_weights_and_rms_min_scale_parity(self) -> None:
         """Equal-length S2 indels with non-uniform site_weights & rms_min_scale match Rust multi-mutant bit-for-bit."""
         from vep_train.export_pvvep import (
-            numpy_fuse_pvvep05_multi_mutant,
-            numpy_pvvep05_single_mutant_delta_e,
-            score_pvvep05_indel_edit_numpy,
+            numpy_fuse_pvvep07_multi_mutant,
+            numpy_pvvep07_single_mutant_delta_e,
+            score_pvvep07_indel_edit_numpy,
         )
 
         rng = np.random.Generator(np.random.PCG64(9091))
@@ -2143,11 +2154,11 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         ins_eq = np.array([a0, a1], dtype=np.int64)
 
         # (a) Default register_sub_de=None: must match per-site weighted single ΔE / rms_floor + midpoint Potts/Hopfield
-        _, de_mat = numpy_pvvep05_single_mutant_delta_e(
+        _, de_mat = numpy_pvvep07_single_mutant_delta_e(
             h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g
         )
         single_weighted = sw.astype(np.float64)[:, None] * de_mat.astype(np.float64) / rms_floor
-        ref_eq = numpy_fuse_pvvep05_multi_mutant(
+        ref_eq = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=single_weighted,
             wt_aa=wt,
             mutations=[(p0, a0), (p1, a1)],
@@ -2156,7 +2167,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
             rms_min_scale=rms_floor,
         )
-        got_eq = score_pvvep05_indel_edit_numpy(
+        got_eq = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=p0,
             del_end=p1 + 1,
@@ -2178,7 +2189,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         # (b) Custom 3-pillar register_sub_de: must use per-site register_sub_de + exact midpoint Potts/Hopfield cross-terms
         custom_fused = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
         custom_fused[np.arange(seq_len), wt] = 0.0
-        ref_custom = numpy_fuse_pvvep05_multi_mutant(
+        ref_custom = numpy_fuse_pvvep07_multi_mutant(
             fused_single_de=custom_fused,
             wt_aa=wt,
             mutations=[(p0, a0), (p1, a1)],
@@ -2187,7 +2198,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
             rms_min_scale=rms_floor,
         )
-        got_custom = score_pvvep05_indel_edit_numpy(
+        got_custom = score_pvvep07_indel_edit_numpy(
             wt_aa=wt,
             del_start=p0,
             del_end=p1 + 1,
@@ -2208,13 +2219,13 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         assert abs(got_custom - ref_custom) < 1.0e-12, f"Custom register_sub_de S2 mismatch: {got_custom} vs {ref_custom}"
 
         # (c) Pure deletion & insertion spans also honor non-default rms_min_scale
-        del_floor_hi = score_pvvep05_indel_edit_numpy(
+        del_floor_hi = score_pvvep07_indel_edit_numpy(
             wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
             hopfield_w=hop_w, hopfield_gamma_eff=hop_g, rms_min_scale=rms_floor,
         )
-        del_floor_lo = score_pvvep05_indel_edit_numpy(
+        del_floor_lo = score_pvvep07_indel_edit_numpy(
             wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
@@ -2222,13 +2233,13 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         )
         assert abs(del_floor_hi - del_floor_lo) > 1.0e-3
 
-        ins_floor_hi = score_pvvep05_indel_edit_numpy(
+        ins_floor_hi = score_pvvep07_indel_edit_numpy(
             wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
             rms_min_scale=rms_floor,
         )
-        ins_floor_lo = score_pvvep05_indel_edit_numpy(
+        ins_floor_lo = score_pvvep07_indel_edit_numpy(
             wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
@@ -2392,8 +2403,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
         """End-to-end 2-epoch (+ unfreeze ep3) CPU warm-start smoke test for Struct3dV3 & EvoV4 + UnifiedMdi dev eval."""
         from dataclasses import replace
         import shutil
-        from vep_train.constants import PVVEP05_INDEL_MODE_UNIFIED_MDI
-        from vep_train.model_v2 import EVO_V4_MODEL_ARCH
+        from vep_train.constants import PVVEP07_INDEL_MODE_UNIFIED_MDI
+        from vep_train.evo_v5 import EVO_V5_MODEL_ARCH, EvoTowerV5, EvoTowerV5Config
         from vep_train.train_v2 import load_warm_start_checkpoint
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2402,17 +2413,17 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             specs = [(f"P{i:05d}", 36, 1 if i >= 8 else 0, 256.0) for i in range(10)]
             _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=6099)
 
-            # 1. Pretrain / save base checkpoints for Struct3dTowerV3 & EvoTowerV4
+            # 1. Pretrain / save base checkpoints for Struct3dTowerV3 & EvoTowerV5
             s3d_cfg = Struct3dTowerV3Config.for_hidden_dim(
                 hidden_dim=32, num_layers=1, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8
             )
-            evo_cfg = EvoTowerV4Config.for_hidden_dim(
+            evo_cfg = EvoTowerV5Config.for_hidden_dim(
                 hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
                 use_gauss_dca_skip=False, use_priv3d_aux=True,
             )
             torch.manual_seed(6100)
             base_s3d = Struct3dTowerV3(s3d_cfg)
-            base_evo = EvoTowerV4(evo_cfg)
+            base_evo = EvoTowerV5(evo_cfg)
 
             s3d_pre_ckpt = td / "pre_s3d.pt"
             evo_pre_ckpt = td / "pre_evo.pt"
@@ -2429,8 +2440,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             )
             torch.save(
                 {
-                    "model_arch": EVO_V4_MODEL_ARCH,
-                    "tower_kind": IndependentTowerKind.EVO_V4.value,
+                    "model_arch": EVO_V5_MODEL_ARCH,
+                    "tower_kind": IndependentTowerKind.EVO_V5.value,
                     "epoch": 45,
                     "model_config": evo_cfg.to_dict(),
                     "model_state_dict": base_evo.state_dict(),
@@ -2500,7 +2511,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert abs((s3d_rows[2]["backbone_lr"] / s3d_rows[2]["lr"]) - 1.0) < 1.0e-6
 
             evo_lw = replace(
-                V2LossWeights.for_tower(IndependentTowerKind.EVO_V4),
+                V2LossWeights.for_tower(IndependentTowerKind.EVO_V5),
                 w_indel_hmm=1.0,
                 w_ins_aa=0.5,
                 w_unified_indel=0.25,
@@ -2511,7 +2522,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
                 w_aux_phylo_rate=0.0,
             )
             evo_tcfg = V2TrainConfig(
-                tower_kind=IndependentTowerKind.EVO_V4,
+                tower_kind=IndependentTowerKind.EVO_V5,
                 val_fold=1,
                 epochs=3,
                 lr=1.0e-3,
@@ -2553,16 +2564,16 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             assert abs((evo_rows[1]["backbone_lr"] / evo_rows[1]["lr"]) - 0.1) < 1.0e-6
             assert abs((evo_rows[2]["backbone_lr"] / evo_rows[2]["lr"]) - 1.0) < 1.0e-6
 
-            # 3. Export warm-started dual-tower PVVEP05 binary with default_indel_mode="unified_mdi" & run eval_disjoint_dev
+            # 3. Export warm-started dual-tower PVVEP07 binary with default_indel_mode="unified_mdi" & run eval_disjoint_dev
             out_bin = td / "pvvep06_warm.pvvep"
-            meta = export_pvvep05_binary(
+            meta = export_pvvep07_binary(
                 struct3d_checkpoints=[s3d_out / "best.pt"],
                 evo_checkpoints=[evo_out / "best.pt"],
                 out_path=out_bin,
                 default_indel_mode="unified_mdi",
                 parity_tol=5.0e-5,
             )
-            assert meta["default_indel_mode"] == PVVEP05_INDEL_MODE_UNIFIED_MDI
+            assert meta["default_indel_mode"] == PVVEP07_INDEL_MODE_UNIFIED_MDI
 
             # Build minimal synthetic dev_dir with s669, clinvar, and indels_dev.csv pointing to our pvvshd04 shards
             dev_dir = td / "dev_v3_syn"
@@ -2620,7 +2631,7 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             )
 
             rep = evaluate_disjoint_dev(dev_dir=dev_dir, pvvep_path=out_bin)
-            assert rep["model"]["default_indel_mode"] == PVVEP05_INDEL_MODE_UNIFIED_MDI
+            assert rep["model"]["default_indel_mode"] == PVVEP07_INDEL_MODE_UNIFIED_MDI
             assert rep["model"]["eval_indel_mode"] == "unified_mdi"
             for r_name in ("3d_only", "msa_only", "3d_plus_msa"):
                 reg = rep["regimes"][r_name]
@@ -2948,8 +2959,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
 
         # 3. Verify Bayesian Laplace target floors (1e-3 HMM, 5e-3 deep AA) & unsaturated target margin m_i_msa
         from vep_train.constants import (
-            PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
-            PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+            PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS,
+            PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS,
         )
 
         # Single valid site with raw p_MD=p_MI=0.0, one-hot P_deep(wt)=1.0 (others 0.0), and bits 0+2 valid (del only)
@@ -2977,8 +2988,8 @@ class TestV40AndV50Pvvep05(unittest.TestCase):
             right_idx=one_right,
         )
         # Expected target: log(1e-3 / (1 - 2e-3)) - (log(1.0) - (19/20)*log(5e-3))
-        t_hmm = PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
-        t_deep = PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS
+        t_hmm = PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS
+        t_deep = PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS
         expected_m_msa = math.log(1.0) - (19.0 / 20.0) * math.log(t_deep)
         expected_tgt = math.log(t_hmm / (1.0 - 2.0 * t_hmm)) - expected_m_msa
         expected_smooth_l1 = abs(0.0 - expected_tgt) - 0.5  # |diff| > beta=1.0

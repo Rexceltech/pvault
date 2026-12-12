@@ -1770,7 +1770,7 @@ fn masked_anchor_for_cand(
     }
 }
 
-/// Named 4-axis return ADT for [`compute_parent_anchored_axis_scores`] and `PVVEP05` batch
+/// Named 4-axis return ADT for [`compute_parent_anchored_axis_scores`] and `PVVEP07` batch
 /// leaderboard assembly, eliminating positional tuple transposition risk across MSA independent,
 /// MSA epistatic, 3D structural, and composite axes.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1782,7 +1782,7 @@ pub struct ParentAnchoredAxisScores {
 }
 
 /// Validates batch candidate slice bounds (`1..=MAX_CONSTRUCT_BATCH_SIZE`) identically across
-/// analytical MSA and neural `PVVEP05` batch evaluators.
+/// analytical MSA and neural `PVVEP07` batch evaluators.
 pub fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow::Result<()> {
     if construct_seqs.is_empty() {
         anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
@@ -1797,7 +1797,7 @@ pub fn validate_batch_construct_seqs(construct_seqs: &[String]) -> anyhow::Resul
 }
 
 /// Detects whether any `Scored` batch entry mutates `>= 2` sites, returning
-/// [`BatchMultiMutantMode::PairwiseCoupled`] when pairwise couplings (`PVVEP05` `J_ij` or Potts)
+/// [`BatchMultiMutantMode::PairwiseCoupled`] when pairwise couplings (`PVVEP07` `J_ij` or Potts)
 /// were evaluated on at least one `ParentAnchored` multi-mutant (`INV-3`) and
 /// [`BatchMultiMutantMode::AdditiveSingleSite`] otherwise.
 #[inline]
@@ -2040,7 +2040,7 @@ pub(super) struct VariantVerdict {
 }
 
 /// Cohesive specification for assembling a `Scored` [`ConstructBatchRankEntry`] shared across
-/// analytical MSA (`batch_eval.rs`) and neural `PVVEP05` batch evaluation.
+/// analytical MSA (`batch_eval.rs`) and neural `PVVEP07` batch evaluation.
 pub struct ScoredBatchEntrySpec {
     pub construct_idx: u16,
     pub construct_label: String,

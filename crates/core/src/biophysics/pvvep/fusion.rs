@@ -1,13 +1,13 @@
-//! Hierarchical 3-Pillar `PVVEP05` Tower Fusion, Canonical Per-Pillar Neural Attenuation Slabs,
+//! Hierarchical 3-Pillar `PVVEP07` Tower Fusion, Canonical Per-Pillar Neural Attenuation Slabs,
 //! and Exact Multi-Mutant Potts + Global Hopfield Scoring (`pvault_core::biophysics::pvvep::fusion`,
 //! `INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`).
 
 use super::features::{dist_sq3, nan_to_num};
-use super::format_v2::Pvvep05FusionConfig;
-use super::kernel_v2::{Pvvep05TowerOutput, compute_pvvep05_tower_cond_logits};
+use super::format_v2::Pvvep07FusionConfig;
+use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS,
-    Pvvep05DefaultIndelMode, Pvvep05EvoMsaInput, Pvvep05ProteinInput, PvvepError,
+    Pvvep07DefaultIndelMode, Pvvep07EvoMsaInput, Pvvep07ProteinInput, PvvepError,
     PvvepStructureModality, f16_bits_to_f32,
 };
 
@@ -16,19 +16,19 @@ const AFDB_PACK_CUTOFF_SQ_A2: f32 = 100.0;
 /// Minimum sequence separation `|i - j| >= 6` for non-local AF2 packing contacts (`INV-V50-FUSION-3`).
 const AFDB_PACK_MIN_SEQ_SEP: usize = 6;
 
-/// Fused independent dual-tower `PVVEP05` output bundling `Struct3dTowerV3` and `EvoTowerV4`
+/// Fused independent dual-tower `PVVEP07` output bundling `Struct3dTowerV3` and `EvoTowerV4`
 /// Potts/Hopfield/HMM models, per-tower WT-free RMS scales, hierarchical 3-pillar fused
 /// single-mutant scores (`fused_single_de`), per-residue fusion weights `(alpha_3d, beta_evo)`,
 /// canonical per-pillar neural attenuation slabs `(pillar_3d_nn_scale, pillar_evo_nn_scale)`,
 /// and `S2` register marginalization policy (`INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`).
 #[derive(Clone, Debug)]
-pub struct Pvvep05FusedOutput {
+pub struct Pvvep07FusedOutput {
     pub seq_len: usize,
     pub rms_min_scale: f32,
     pub indel_reg_policy: IndelRegisterPolicy,
-    pub default_indel_mode: Pvvep05DefaultIndelMode,
-    pub struct3d: Option<Pvvep05TowerOutput>,
-    pub evo: Option<Pvvep05TowerOutput>,
+    pub default_indel_mode: Pvvep07DefaultIndelMode,
+    pub struct3d: Option<Pvvep07TowerOutput>,
+    pub evo: Option<Pvvep07TowerOutput>,
     pub sigma_3d: Option<f32>,
     pub sigma_evo: Option<f32>,
     pub alpha_3d: Vec<f32>,
@@ -54,16 +54,16 @@ pub struct Pvvep05FusedOutput {
     /// WT amino-acid sequence `[L]` corresponding to `struct3d_cond_logits` and `evo_cond_logits`.
     pub cached_wt_aa: Vec<u8>,
     /// Cached WT conditional logits `[L, 20]` for `Struct3dTowerV3`, computed once in
-    /// [`fuse_pvvep05_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
+    /// [`fuse_pvvep07_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
     pub struct3d_cond_logits: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
     /// Cached WT conditional logits `[L, 20]` for `EvoTowerV4`, computed once in
-    /// [`fuse_pvvep05_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
+    /// [`fuse_pvvep07_towers`] and borrowed zero-allocation across `UnifiedMdi` indel scoring.
     pub evo_cond_logits: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
 }
 
-/// Decomposed unit-homogeneous `PVVEP05` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
+/// Decomposed unit-homogeneous `PVVEP07` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct Pvvep05DecomposedVariantScore {
+pub struct Pvvep07DecomposedVariantScore {
     /// Independent additive fused `ΔE` in wire bit units (`sum(fused_single_de) * scale_bits`).
     pub delta_e_indep_bits: f64,
     /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units.
@@ -81,7 +81,7 @@ pub struct Pvvep05DecomposedVariantScore {
 #[derive(Copy, Clone)]
 struct TowerDecompView<'a> {
     tilde: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
-    tower: Option<&'a Pvvep05TowerOutput>,
+    tower: Option<&'a Pvvep07TowerOutput>,
     sigma: Option<f32>,
     site_weights: &'a [f32],
     pillar_nn_scale: &'a [f32],
@@ -98,7 +98,7 @@ fn clean_nonneg_weight(slab: &[f32], pos: usize, default_val: f32) -> f64 {
     }
 }
 
-impl Pvvep05FusedOutput {
+impl Pvvep07FusedOutput {
     /// Computes the strictly positive per-protein reference scale `sigma_ref_nats` converting
     /// unit-RMS fused scores back to natural log-odds units (`INV-VEP-CALIBRATION-UNITS-1`).
     #[must_use]
@@ -233,7 +233,7 @@ impl Pvvep05FusedOutput {
         &self,
         wt_aa_u8: &[u8],
         mutations: &[(usize, u8)],
-    ) -> Pvvep05DecomposedVariantScore {
+    ) -> Pvvep07DecomposedVariantScore {
         self.score_substitutions_decomposed_with_masks(wt_aa_u8, mutations, None, None)
     }
 
@@ -335,14 +335,14 @@ impl Pvvep05FusedOutput {
         mutations: &[(usize, u8)],
         struct3d_active_mask: Option<&[bool]>,
         msa_active_mask: Option<&[bool]>,
-    ) -> Pvvep05DecomposedVariantScore {
+    ) -> Pvvep07DecomposedVariantScore {
         let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
         if dedup.is_empty() {
-            return Pvvep05DecomposedVariantScore {
+            return Pvvep07DecomposedVariantScore {
                 evo_indep_bits: self.s_msa_tilde.as_ref().map(|_| 0.0),
                 evo_total_bits: self.s_msa_tilde.as_ref().map(|_| 0.0),
                 struct3d_total_nats: self.s_3d_tilde.as_ref().map(|_| 0.0),
-                ..Pvvep05DecomposedVariantScore::default()
+                ..Pvvep07DecomposedVariantScore::default()
             };
         }
         let is_3d_active = |pos: usize| -> bool {
@@ -405,7 +405,7 @@ impl Pvvep05FusedOutput {
             )
             .map(|(_, tot)| tot);
 
-        Pvvep05DecomposedVariantScore {
+        Pvvep07DecomposedVariantScore {
             delta_e_indep_bits,
             delta_e_epistatic_bits,
             delta_e_total_bits: delta_e_indep_bits + delta_e_epistatic_bits,
@@ -450,7 +450,7 @@ impl Pvvep05FusedOutput {
 /// Computes exact canonical row-centered weighted RMS scale and variance indicator
 /// `(sigma, has_nonzero_var)` (`INV-V50-FUSION-3`):
 /// - Skips any row containing non-finite entries from BOTH weighted and unweighted denominators
-///   (matching `export_pvvep.py::numpy_pvvep05_row_centered_rms` bit-for-bit).
+///   (matching `export_pvvep.py::numpy_pvvep07_row_centered_rms` bit-for-bit).
 /// - `z_c(i, a) = x(i, a) - mean_b x(i, b)`, `sigma = max(sqrt(weighted_mean(z_c^2) + rms_eps), rms_min_scale)`.
 /// - `has_nonzero_var = (mean_sq > 0.0) && (sigma > rms_min_scale)`.
 ///
@@ -531,10 +531,10 @@ pub fn compute_row_centered_weighted_rms_scale(
 }
 
 /// Computes exact per-protein WT-free centered conditional-logit RMS scale matching
-/// `export_pvvep.py::numpy_pvvep05_tower_rms_scale`.
+/// `export_pvvep.py::numpy_pvvep07_tower_rms_scale`.
 #[must_use]
-pub fn compute_pvvep05_tower_rms_scale(
-    tower: &Pvvep05TowerOutput,
+pub fn compute_pvvep07_tower_rms_scale(
+    tower: &Pvvep07TowerOutput,
     wt_aa_u8: &[u8],
     rms_eps: f32,
     rms_min_scale: f32,
@@ -543,7 +543,7 @@ pub fn compute_pvvep05_tower_rms_scale(
     if tower.seq_len == 0 {
         return rms_min_scale;
     }
-    let cond = compute_pvvep05_tower_cond_logits(tower, wt_aa_u8);
+    let cond = compute_pvvep07_tower_cond_logits(tower, wt_aa_u8);
     compute_row_centered_weighted_rms_scale(&cond, rms_eps, rms_min_scale, site_weights)
 }
 
@@ -571,7 +571,7 @@ pub fn compute_v5_neff_gate(n_eff_full: f32, has_msa: bool, neff_ramp_k: f32) ->
 #[must_use]
 pub fn compute_v5_shell_conservation(
     seq_len: usize,
-    msa: Option<&Pvvep05EvoMsaInput<'_>>,
+    msa: Option<&Pvvep07EvoMsaInput<'_>>,
 ) -> Vec<f32> {
     let mut out = vec![0.0_f32; seq_len];
     let Some(msa) = msa else {
@@ -658,7 +658,7 @@ pub fn compute_v5_shell_conservation(
 
 pub(super) fn compute_s3d_c3d_site_weights(
     seq_len: usize,
-    input: &Pvvep05ProteinInput<'_>,
+    input: &Pvvep07ProteinInput<'_>,
     fusion_afdb_pack_k: f32,
 ) -> (Vec<f32>, Vec<bool>) {
     let Some(s3d) = input.struct_3d else {
@@ -742,7 +742,7 @@ pub(super) fn compute_s3d_c3d_site_weights(
     (c_3d, valid)
 }
 
-/// Computes `PVVEP05` 5-shell `C3dGatedAdditiveCons` per-residue fusion weights `(alpha_3d, beta_evo)`
+/// Computes `PVVEP07` 5-shell `C3dGatedAdditiveCons` per-residue fusion weights `(alpha_3d, beta_evo)`
 /// with NaN-safe MSA information-content gating (`fusion_msa_ic_floor`) and AF2 IDR dual-zero guard
 /// (`INV-V50-FUSION-3`).
 #[must_use]
@@ -753,7 +753,7 @@ pub fn compute_v5_c3d_gated_additive_cons_weights(
     has_msa_col: Option<&[bool]>,
     n_eff_full: f32,
     has_msa: bool,
-    fusion_cfg: Pvvep05FusionConfig,
+    fusion_cfg: Pvvep07FusionConfig,
 ) -> (Vec<f32>, Vec<f32>) {
     let mut valid_cnt = 0usize;
     let mut cons_sum = 0.0_f64;
@@ -877,7 +877,7 @@ fn renorm_pillar_and_nn_scale(
     u_mat: &mut [[f32; NUM_AA_CHANNELS]],
     site_weights: &[f32],
     a_analytical: &[f32],
-    fusion_cfg: Pvvep05FusionConfig,
+    fusion_cfg: Pvvep07FusionConfig,
 ) -> Option<Vec<f32>> {
     let (sigma_u, has_var) = compute_row_centered_weighted_rms_scale_with_var(
         u_mat,
@@ -915,8 +915,8 @@ fn build_unified_3d_pillar(
     wt_aa_u8: &[u8],
     c_3d: &[f32],
     coord_valid: &[bool],
-    input: &Pvvep05ProteinInput<'_>,
-    fusion_cfg: Pvvep05FusionConfig,
+    input: &Pvvep07ProteinInput<'_>,
+    fusion_cfg: Pvvep07FusionConfig,
 ) -> (Vec<[f32; NUM_AA_CHANNELS]>, Vec<f32>) {
     let seq_len = cond_3d.len();
     let de_3d = single_delta_e_from_cond_logits(cond_3d, wt_aa_u8);
@@ -989,7 +989,7 @@ fn build_unified_3d_pillar(
 
 fn sanitize_prod_gemme_matrix(
     seq_len: usize,
-    msa: &Pvvep05EvoMsaInput<'_>,
+    msa: &Pvvep07EvoMsaInput<'_>,
 ) -> Option<(Vec<[f32; NUM_AA_CHANNELS]>, Vec<bool>)> {
     let gemme_raw = msa.prod_gemme_delta_e.filter(|g| g.len() == seq_len)?;
     let mut gemme_mat = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
@@ -1022,8 +1022,8 @@ fn build_unified_msa_pillar(
     sigma_evo: f32,
     wt_aa_u8: &[u8],
     evo_site_weights: &[f32],
-    input: &Pvvep05ProteinInput<'_>,
-    fusion_cfg: Pvvep05FusionConfig,
+    input: &Pvvep07ProteinInput<'_>,
+    fusion_cfg: Pvvep07FusionConfig,
 ) -> (Vec<[f32; NUM_AA_CHANNELS]>, Vec<f32>) {
     let seq_len = cond_evo.len();
     let de_evo = single_delta_e_from_cond_logits(cond_evo, wt_aa_u8);
@@ -1114,8 +1114,8 @@ fn build_unified_msa_pillar(
 }
 
 fn resolve_fused_seq_len(
-    struct3d: Option<&Pvvep05TowerOutput>,
-    evo: Option<&Pvvep05TowerOutput>,
+    struct3d: Option<&Pvvep07TowerOutput>,
+    evo: Option<&Pvvep07TowerOutput>,
 ) -> Result<usize, PvvepError> {
     match (struct3d, evo) {
         (Some(s), Some(e)) => {
@@ -1172,8 +1172,8 @@ fn resolve_tower_fusion_weights(
     has_struct3d: bool,
     has_evo: bool,
     c_3d: &[f32],
-    input: &Pvvep05ProteinInput<'_>,
-    fusion_cfg: Pvvep05FusionConfig,
+    input: &Pvvep07ProteinInput<'_>,
+    fusion_cfg: Pvvep07FusionConfig,
 ) -> (Vec<f32>, Vec<f32>) {
     match (has_struct3d, has_evo) {
         (true, false) => (vec![1.0_f32; seq_len], vec![0.0_f32; seq_len]),
@@ -1205,13 +1205,13 @@ fn resolve_tower_fusion_weights(
 /// `prod_gemme`) outputs via canonical row-centered unit-RMS 3-pillar fusion, persisting exact
 /// per-pillar neural attenuation slabs `(pillar_3d_nn_scale, pillar_evo_nn_scale)` and NaN-safe
 /// AF2 packing + MSA IC gating (`INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`).
-pub fn fuse_pvvep05_towers(
-    struct3d: Option<Pvvep05TowerOutput>,
-    evo: Option<Pvvep05TowerOutput>,
+pub fn fuse_pvvep07_towers(
+    struct3d: Option<Pvvep07TowerOutput>,
+    evo: Option<Pvvep07TowerOutput>,
     wt_aa_u8: &[u8],
-    input: &Pvvep05ProteinInput<'_>,
-    fusion_cfg: Pvvep05FusionConfig,
-) -> Result<Pvvep05FusedOutput, PvvepError> {
+    input: &Pvvep07ProteinInput<'_>,
+    fusion_cfg: Pvvep07FusionConfig,
+) -> Result<Pvvep07FusedOutput, PvvepError> {
     let seq_len = resolve_fused_seq_len(struct3d.as_ref(), evo.as_ref())?;
     let (c_3d, coord_valid) =
         compute_s3d_c3d_site_weights(seq_len, input, fusion_cfg.fusion_afdb_pack_k);
@@ -1232,10 +1232,10 @@ pub fn fuse_pvvep05_towers(
 
     let struct3d_cond_logits = struct3d
         .as_ref()
-        .map(|s| compute_pvvep05_tower_cond_logits(s, wt_aa_u8));
+        .map(|s| compute_pvvep07_tower_cond_logits(s, wt_aa_u8));
     let evo_cond_logits = evo
         .as_ref()
-        .map(|e| compute_pvvep05_tower_cond_logits(e, wt_aa_u8));
+        .map(|e| compute_pvvep07_tower_cond_logits(e, wt_aa_u8));
 
     let sigma_3d = struct3d_cond_logits.as_deref().map(|cond| {
         compute_row_centered_weighted_rms_scale(
@@ -1295,7 +1295,7 @@ pub fn fuse_pvvep05_towers(
         &beta_evo,
     );
 
-    Ok(Pvvep05FusedOutput {
+    Ok(Pvvep07FusedOutput {
         seq_len,
         rms_min_scale: fusion_cfg.rms_min_scale,
         indel_reg_policy: fusion_cfg.indel_reg_policy,
@@ -1339,11 +1339,11 @@ fn single_delta_e_from_cond_logits(
 /// Exact single-tower single-mutant `ΔE[i, a] = cond[i, a] - cond[i, wt_i]` including local
 /// `J_ij` AND Global Rank-8 Hopfield mode (`delta_e[i, wt_i] == 0.0`).
 #[must_use]
-pub fn score_pvvep05_tower_single_delta_e(
-    tower: &Pvvep05TowerOutput,
+pub fn score_pvvep07_tower_single_delta_e(
+    tower: &Pvvep07TowerOutput,
     wt_aa_u8: &[u8],
 ) -> Vec<[f32; NUM_AA_CHANNELS]> {
-    let cond = compute_pvvep05_tower_cond_logits(tower, wt_aa_u8);
+    let cond = compute_pvvep07_tower_cond_logits(tower, wt_aa_u8);
     single_delta_e_from_cond_logits(&cond, wt_aa_u8)
 }
 
@@ -1351,12 +1351,12 @@ pub fn score_pvvep05_tower_single_delta_e(
 /// matrix `[L, 20]` (`INV-V50-FUSION-3`).
 #[inline]
 #[must_use]
-pub fn score_pvvep05_single_mutant(fused: &Pvvep05FusedOutput) -> &[[f32; NUM_AA_CHANNELS]] {
+pub fn score_pvvep07_single_mutant(fused: &Pvvep07FusedOutput) -> &[[f32; NUM_AA_CHANNELS]] {
     &fused.fused_single_de
 }
 
 fn tower_multi_mutant_epistasis_f64(
-    tower: &Pvvep05TowerOutput,
+    tower: &Pvvep07TowerOutput,
     sigma: f32,
     rms_min_scale: f32,
     weight_at: impl Fn(usize) -> f64,
@@ -1446,10 +1446,10 @@ fn tower_multi_mutant_epistasis_f64(
 }
 
 /// Exact single-tower unscaled multi-mutant `ΔE` (local `J_ij` + exact `O(|M| * R)` Global Hopfield)
-/// matching `export_pvvep.py::numpy_pvvep05_multi_mutant_delta_e` bit-for-bit.
+/// matching `export_pvvep.py::numpy_pvvep07_multi_mutant_delta_e` bit-for-bit.
 #[must_use]
-pub fn score_pvvep05_tower_multi_mutant_unscaled(
-    tower: &Pvvep05TowerOutput,
+pub fn score_pvvep07_tower_multi_mutant_unscaled(
+    tower: &Pvvep07TowerOutput,
     wt_aa_u8: &[u8],
     mutations: &[(usize, u8)],
 ) -> f64 {
@@ -1474,7 +1474,7 @@ pub fn score_pvvep05_tower_multi_mutant_unscaled(
     if dedup.is_empty() {
         return 0.0;
     }
-    let cond = compute_pvvep05_tower_cond_logits(tower, wt_aa_u8);
+    let cond = compute_pvvep07_tower_cond_logits(tower, wt_aa_u8);
     let mut total = 0.0_f64;
     for &(pos, aa) in &dedup {
         total += f64::from(cond[pos][usize::from(aa)])
@@ -1491,10 +1491,10 @@ pub fn score_pvvep05_tower_multi_mutant_unscaled(
 /// plus consistently attenuated pairwise cross-terms from `J_ij^{3D}` (weighted by
 /// `alpha_3d[i] * pillar_3d_nn_scale[i] / sigma_3d`) and `J_ij^{evo}` / Hopfield (weighted by
 /// `beta_evo[i] * pillar_evo_nn_scale[i] / sigma_evo`), sharing one SSOT epistasis path with
-/// [`Pvvep05FusedOutput::score_substitutions_decomposed`].
+/// [`Pvvep07FusedOutput::score_substitutions_decomposed`].
 #[must_use]
-pub fn score_pvvep05_multi_mutant(
-    fused: &Pvvep05FusedOutput,
+pub fn score_pvvep07_multi_mutant(
+    fused: &Pvvep07FusedOutput,
     wt_aa_u8: &[u8],
     mutations: &[(usize, u8)],
 ) -> f64 {

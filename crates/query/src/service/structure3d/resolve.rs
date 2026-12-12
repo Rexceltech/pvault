@@ -309,7 +309,7 @@ impl BioHoloPriority {
 }
 
 /// Explicit policy governing which `PV3DASM2` Biological Assembly 1 partner chains are admitted
-/// into oligomer interface contact flagging and multichain `PVVEP05` backbone conditioning
+/// into oligomer interface contact flagging and multichain `PVVEP07` backbone conditioning
 /// (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -321,7 +321,7 @@ pub enum AssemblyPartnerFilter {
     /// On single-chain monomer audits, keep homomeric symmetry mates (`partner_cid == self_cid`)
     /// and same-species native partners, while excluding heterologous cross-species partner chains
     /// (different canonical species `TaxId`, e.g., exogenous inhibitor BLIP, camelid nanobody,
-    /// murine Fab) from `PVVEP05` partner conditioning and `iface:` contact flags.
+    /// murine Fab) from `PVVEP07` partner conditioning and `iface:` contact flags.
     ExcludeCrossSpeciesPartners = 1,
 }
 
@@ -3062,7 +3062,7 @@ fn prepare_assembly1_self_frame(
 }
 
 /// Resolves both the `<= 8.0 Å` $C_\alpha$/$C_\beta$ `PV3DASM2` Biological Assembly 1 oligomeric
-/// interface contact mask AND the `<= 15.0 Å` $C_\alpha$ multi-chain `PVVEP05` partner
+/// interface contact mask AND the `<= 15.0 Å` $C_\alpha$ multi-chain `PVVEP07` partner
 /// backbone context in a **single fused pass** over Biological Assembly 1 partner ops
 /// (`INV-PVVEP-MULTICHAIN-ASM-1`).
 ///
@@ -3187,7 +3187,7 @@ impl OligomerInterfaceAccum {
     }
 }
 
-/// Resolves `PV3DASM2` Biological Assembly 1 oligomer interface contacts and `PVVEP05`
+/// Resolves `PV3DASM2` Biological Assembly 1 oligomer interface contacts and `PVVEP07`
 /// multichain backbone partner context for `chain_id`, admitting all Assembly 1 partners.
 ///
 /// For single-chain monomer audits that exclude cross-species exogenous partners, use

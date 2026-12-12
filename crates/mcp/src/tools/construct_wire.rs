@@ -1377,7 +1377,7 @@ mod tests {
             ranking_mode: BatchRankingMode::ParentAnchored,
             fitness_source: FitnessSource::PvvepDual3dEvo,
             msa_neff: Some(42.0),
-            vep_model: Some("PVVEP05".to_owned()),
+            vep_model: Some("PVVEP07".to_owned()),
             multi_mutant_mode: None,
             epistemic_note: None,
         });

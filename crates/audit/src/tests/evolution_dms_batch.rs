@@ -617,7 +617,7 @@ fn build_deep_stockholm_with_members(
 #[test]
 fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
 
     let wt_egfp_str = diverse_seq(90, 76);
     let wt_egfp = parse_res(&wt_egfp_str);
@@ -683,7 +683,7 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     assert!(
         warn_msg.contains("Template-referenced 3D structural fitness")
             && warn_msg.contains("3D template '6L27_A'")
-            && warn_msg.contains("PVVEP05")
+            && warn_msg.contains("PVVEP07")
             && !warn_msg.contains("Parent-anchored")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
@@ -699,7 +699,7 @@ struct Pr3Req1MpnnFixture {
 }
 
 fn build_pr3_req1_mpnn_fixture(dir: &Path) -> Pr3Req1MpnnFixture {
-    let models = write_tiny_pvvep05_model(dir);
+    let models = write_tiny_pvvep07_model(dir);
     let full_parent_str = diverse_seq(120, 101);
     let full_parent = parse_res(&full_parent_str);
     let parent_obj = ResolvedParentChain {
@@ -796,7 +796,7 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     assert!(
         warn_msg.contains("Parent-anchored 3D structural fitness")
             && warn_msg.contains("parent 'P01116'")
-            && warn_msg.contains("PVVEP05")
+            && warn_msg.contains("PVVEP07")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -1179,7 +1179,7 @@ fn pr3_req3_multidomain_explicit_parent_and_chimera_unrelated_domain_isolation()
 #[test]
 fn pr3_cr1_explicit_parent_domain_scoped_and_chimera_zero_mut_partner_isolation() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     let dom1 = diverse_seq(80, 501);
     let full_parent = format!("{dom1}{}", diverse_seq(80, 502));
     let query_seq = flip_aa(&full_parent, &[19, 139], b'P', b'W');
@@ -1972,7 +1972,7 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     );
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
 
     let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG";
     let sto = format!(
@@ -2068,7 +2068,7 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
 #[test]
 fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     let core_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let core_res = parse_res(core_str);
     let p3d = Arc::new(synth_helix_p3d(&core_res, "1ORPH_A", false));
@@ -2145,7 +2145,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
 #[test]
 fn rm145_wave2_r1_terminal_truncation_authority() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     // Explicit-parent terminal truncation scores Destabilizing; without explicit parent,
     // non-exact `.p3d` template comparison abstains.
     let long_res = parse_res(
@@ -2189,7 +2189,7 @@ fn rm145_wave2_r1_terminal_truncation_authority() {
 #[test]
 fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     let core_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let core_res = parse_res(core_str);
     let p3d = Arc::new(synth_helix_p3d(&core_res, "1ORPH_A", false));
@@ -2275,7 +2275,7 @@ struct Rm158IndelFixture {
 }
 
 fn build_rm158_3d_indel_fixture(dir: &Path) -> Rm158IndelFixture {
-    let models = write_tiny_pvvep05_model(dir);
+    let models = write_tiny_pvvep07_model(dir);
     let wt_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let wt_res = parse_res(wt_str);
     let sto = format!(
@@ -2319,7 +2319,7 @@ fn rm158_audit_batch_with_3d_indel() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let fx = build_rm158_3d_indel_fixture(tmp.path());
 
-    // Batch mode: no-3D vs geom-only 3D vs PVVEP05+3D
+    // Batch mode: no-3D vs geom-only 3D vs PVVEP07+3D
     let (mut del_helix, mut del_coil) = (fx.wt_str.to_owned(), fx.wt_str.to_owned());
     del_helix.replace_range(28..30, "");
     del_coil.replace_range(6..8, "");
@@ -2421,7 +2421,7 @@ fn rm158_audit_batch_with_3d_indel() {
 #[test]
 fn pvtopo01_attached_service_runs_stage1_topology_cleanly() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let vep = write_tiny_pvvep05_model(tmp.path());
+    let vep = write_tiny_pvvep07_model(tmp.path());
     let topo = write_tiny_pvtopo01_model(tmp.path());
     let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let sto = format!(
@@ -2977,7 +2977,7 @@ fn build_synthetic_m1_kinase_fixture(dir: &Path) -> SyntheticM1KinaseFixture {
         Vec::new(),
         Vec::new(),
     );
-    let mpnn = write_tiny_pvvep05_model(dir);
+    let mpnn = write_tiny_pvvep07_model(dir);
     let svc =
         build_service_in_dir(dir, &sto, vec![p3d_chain], false).with_vep_model(Arc::clone(&mpnn));
     SyntheticM1KinaseFixture {
@@ -5609,7 +5609,7 @@ fn p0_3_and_p2_2_denovo_unanchored_unaligned_demotes_to_orphan_and_warns_dms() {
 #[test]
 fn p0_3_rejected_partial_p3d_fragment_orphan_dms_fails_closed_across_full_and_summary() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     // Long orphan construct (180 aa) with only a 32-aa partial `.p3d` fragment (~18% coverage < 50%),
     // which fails Stage 3 `has_sufficient_surface_3d_coverage` (`surface_audit == None`).
     let orphan_180 = diverse_seq(180, 913);
@@ -5746,8 +5746,8 @@ fn p2_2_orphan_with_admitted_p3d_template_without_mpnn_weights_warns_truthfully(
     assert!(
         dms_obs
             .message
-            .contains("PVVEP05 3D scoring was unavailable"),
-        "diagnostic should explain PVVEP05 3D unavailability: {}",
+            .contains("PVVEP07 3D scoring was unavailable"),
+        "diagnostic should explain PVVEP07 3D unavailability: {}",
         dms_obs.message
     );
     assert_coherent(&rep, "orphan admitted p3d no mpnn");
@@ -5758,7 +5758,7 @@ fn p2_2_tagged_orphan_mpnn_3d_dms_inside_tag_preserves_source_and_coherence() {
     use pvault_core::epistasis::FitnessSource;
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     // His6-TEV tagged de novo orphan with an admitted full-coverage `.p3d` template and `.pvmpnn`
     // weights; requesting `dms_span = 1..=6` strictly inside the N-terminal tag must preserve
     // `fitness_source = Some(Mpnn3dOnly)` on the 0-col unaligned DMS report and pass coherence Rule 41.
@@ -6469,7 +6469,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
 #[test]
 fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let models = write_tiny_pvvep05_model(tmp.path());
+    let models = write_tiny_pvvep07_model(tmp.path());
     // 24-aa hydrophobic SP + 66-aa mature domain (total 90 aa; mature 3D covers 66/66 = 100% of
     // mature core, and mutant template residue at mature pos 6 triggers TemplateMismatchAbstained).
     let sp = "MALWMRLLPLLALLALWGPDPAAA";

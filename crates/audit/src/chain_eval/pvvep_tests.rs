@@ -1,7 +1,7 @@
 use super::*;
 use pvault_core::biophysics::pvvep::{
-    DualGraphTensors, IndelRegisterPolicy, Pvvep05DefaultIndelMode, Pvvep05FusionConfig,
-    Pvvep05TowerOutput,
+    DualGraphTensors, IndelRegisterPolicy, Pvvep07DefaultIndelMode, Pvvep07FusionConfig,
+    Pvvep07TowerOutput,
 };
 
 fn residues_from_ascii(s: &str) -> Vec<Residue> {
@@ -10,8 +10,8 @@ fn residues_from_ascii(s: &str) -> Vec<Residue> {
         .collect()
 }
 
-fn empty_tower_output(l: usize) -> Pvvep05TowerOutput {
-    Pvvep05TowerOutput {
+fn empty_tower_output(l: usize) -> Pvvep07TowerOutput {
+    Pvvep07TowerOutput {
         seq_len: l,
         k_neighbors: 0,
         h_i: vec![[0.0_f32; 20]; l],
@@ -78,11 +78,11 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
     let evo_tower = with_evo.then(|| empty_tower_output(l));
     let struct3d_cond_logits = s3d_tower.as_ref().map(|t| t.h_i.clone());
     let evo_cond_logits = evo_tower.as_ref().map(|t| t.h_i.clone());
-    let fused = Pvvep05FusedOutput {
+    let fused = Pvvep07FusedOutput {
         seq_len: l,
-        rms_min_scale: Pvvep05FusionConfig::default().rms_min_scale,
+        rms_min_scale: Pvvep07FusionConfig::default().rms_min_scale,
         indel_reg_policy: IndelRegisterPolicy::default(),
-        default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
+        default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
         struct3d: s3d_tower,
         evo: evo_tower,
         sigma_3d: with_3d.then_some(1.5_f32),
@@ -109,8 +109,8 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         ref_residues,
         wt_aa,
         wt_ascii,
-        neural: LandscapeNeuralOutput::V5(Box::new(fused)),
-        default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
+        neural: LandscapeNeuralOutput::V7(Box::new(fused)),
+        default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
         struct3d_single_de_nats,
         ref_to_atom: (0..l).map(Some).collect(),
         struct3d_col_covered: vec![with_3d; l],
@@ -120,7 +120,7 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         cofactor_blind_atom_mask: vec![false; l],
         template_mismatch_atom_mask: vec![false; l],
         fitness_source,
-        vep_model_label: "PVVEP05".to_owned(),
+        vep_model_label: "PVVEP07".to_owned(),
         neff: if with_evo { 25.0 } else { 1.0 },
     }
 }
@@ -243,7 +243,7 @@ fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     // Construct a benign first mutation (pos 0 -> A = +0.5 nats) and a catastrophic second
     // mutation (pos 1 -> A = -4.0 nats) under `Pvvep3dOnly`.
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land_3d.neural {
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_3d.neural {
         fused.sigma_3d = Some(1.0);
         fused.alpha_3d.fill(1.0);
         fused.beta_evo.fill(0.0);
@@ -462,11 +462,11 @@ fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
 }
 
 fn eval_v5_evo_m1a_bits(
-    v5_view: &pvault_core::biophysics::pvvep::Pvvep05WeightsView<'_>,
+    v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
     wt_aa: &[u8],
     bundle: &pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle,
 ) -> f64 {
-    let inp = Pvvep05ProteinInput {
+    let inp = Pvvep07ProteinInput {
         seq_len: wt_aa.len(),
         crop_start: 0,
         orig_len: wt_aa.len(),
@@ -475,11 +475,11 @@ fn eval_v5_evo_m1a_bits(
         evo_msa: Some(bundle.as_v5_input()),
         regime_override: None,
     };
-    let mut v5_scratch = Pvvep05Scratch::new();
+    let mut v5_scratch = Pvvep07Scratch::new();
     let evo =
-        run_pvvep05_evo_forward(v5_view, &inp, Some(wt_aa), &mut v5_scratch).expect("evo forward");
+        run_pvvep07_evo_forward(v5_view, &inp, Some(wt_aa), &mut v5_scratch).expect("evo forward");
     let fused =
-        fuse_pvvep05_towers(None, Some(evo), wt_aa, &inp, v5_view.config().fusion).expect("fuse");
+        fuse_pvvep07_towers(None, Some(evo), wt_aa, &inp, v5_view.config().fusion).expect("fuse");
     fused
         .score_substitutions_decomposed(wt_aa, &[(0, 0)])
         .delta_e_total_bits
@@ -493,7 +493,7 @@ fn build_gamma_test_vault_and_model(
     VaultReader<pvault_storage::backend::LocalMmapStorage>,
     MappedPvvepModel,
 ) {
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep05Spec, build_synthetic_pvvep05_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
     use pvault_core::types::TopologyMode;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::writer::VaultWriter;
@@ -515,7 +515,7 @@ fn build_gamma_test_vault_and_model(
         VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open vault");
 
     let model_path = tmp.path().join("v5_gamma025.pvvep");
-    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         num_members_3d: 0,
         num_members_evo: 1,
         hidden_dim: 16,
@@ -526,7 +526,7 @@ fn build_gamma_test_vault_and_model(
         evo_use_gauss_dca_skip: false,
         boltz_wt_gamma0,
         seed: 0x6A44_A025,
-        ..SyntheticPvvep05Spec::default()
+        ..SyntheticPvvep07Spec::default()
     });
     std::fs::write(&model_path, buf.as_bytes()).expect("write model");
     let model = MappedPvvepModel::open(&model_path).expect("open model");
@@ -588,7 +588,7 @@ fn build_v5_landscape_applies_boltz_wt_gamma0_once_matching_vep_parity() {
         ref_msa_scratch.mi_scratch_mut(),
     )
     .expect("double bundle");
-    let PvvepAnyWeightsView::V5(v5_view) = model.view().expect("v5 view") else {
+    let PvvepAnyWeightsView::V7(v5_view) = model.view().expect("v5 view") else {
         panic!("expected v5");
     };
     let wt_aa = residues_to_aa_u8(&ref_res);
@@ -617,7 +617,7 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
     land.ref_to_atom[1] = None;
     land.struct3d_col_covered[1] = false;
     land.msa_col_covered[2] = false;
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land.neural {
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land.neural {
         fused.alpha_3d[1] = 0.0;
         fused.beta_evo[1] = 1.0;
         fused.alpha_3d[2] = 1.0;
@@ -698,7 +698,7 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     land_3d.ref_to_atom[1] = None;
     land_3d.struct3d_col_covered[1] = false;
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land_3d.neural {
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_3d.neural {
         assert_eq!(fused.alpha_3d[1], 1.0);
         if let Some(ref mut s3d) = fused.s_3d_tilde {
             s3d[1][0] = -7.5;
@@ -740,7 +740,7 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
     //    into `delta_e_total` and batch entry MUST report `unscored_positions = [2]`, `scored_edit_count = 1`.
     let mut land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
     land_evo.msa_col_covered[1] = false;
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land_evo.neural {
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_evo.neural {
         assert_eq!(fused.beta_evo[1], 1.0);
         if let Some(ref mut smsa) = fused.s_msa_tilde {
             smsa[1][0] = -8.0;
@@ -1194,19 +1194,19 @@ fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultrac
 
 #[test]
 fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
-    use pvault_core::biophysics::pvvep::score_pvvep05_indel_edit_span_unified_mdi;
+    use pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_span_unified_mdi;
 
     let seq = "MDEFGHIKLMNPQRSTVWYD";
     let mut land_no_an = synthetic_v5_landscape(seq, true, true);
-    land_no_an.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land_no_an.neural {
-        fused.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    land_no_an.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_no_an.neural {
+        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
     }
 
     let mut land_with_an = synthetic_v5_landscape(seq, true, true);
-    land_with_an.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
-    if let LandscapeNeuralOutput::V5(ref mut fused) = land_with_an.neural {
-        fused.default_indel_mode = Pvvep05DefaultIndelMode::UnifiedMdi;
+    land_with_an.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_with_an.neural {
+        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
     }
     land_with_an.analytical_msa = Some(OwnedVepAnalyticalMsa {
         profiles: vec![
@@ -1241,11 +1241,11 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
         "UnifiedMdi must bypass bolt-on 2.0 * analytical_bits completely"
     );
 
-    // Exact match against `score_pvvep05_indel_edit_span_unified_mdi * fused.scale_bits()`
+    // Exact match against `score_pvvep07_indel_edit_span_unified_mdi * fused.scale_bits()`
     // (`INV-V70-UNIT-HOMOGENEITY-1`: single-tower `sigma_t / sigma_t = 1` exact bit recovery).
-    if let LandscapeNeuralOutput::V5(ref fused) = land_no_an.neural {
+    if let LandscapeNeuralOutput::V7(ref fused) = land_no_an.neural {
         let expected_z =
-            score_pvvep05_indel_edit_span_unified_mdi(fused, &land_no_an.wt_aa, (6, 7), b"");
+            score_pvvep07_indel_edit_span_unified_mdi(fused, &land_no_an.wt_aa, (6, 7), b"");
         let expected_bits =
             PvvepProteinLandscape::f64_to_clean_f32(expected_z * fused.scale_bits());
         assert_eq!(b_no_an.to_bits(), expected_bits.to_bits());

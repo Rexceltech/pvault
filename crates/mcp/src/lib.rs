@@ -160,7 +160,7 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
-    /// Attaches a zero-copy `mmap`'d `.pvvep` (`PVVEP05` / `PVVEP01`) neural VEP model to both the
+    /// Attaches a zero-copy `mmap`'d `.pvvep` (`PVVEP07` / `PVVEP01`) neural VEP model to both the
     /// default service and every vault registered in the internal [`VaultCatalog`].
     #[must_use]
     pub fn with_vep_model(

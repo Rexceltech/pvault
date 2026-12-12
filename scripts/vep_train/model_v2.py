@@ -65,31 +65,31 @@ from .constants import (
     PVVEP02_DEFAULT_PSSM_BLOSUM_K,
     PVVEP02_EVO_GEMME_WTFREE_DIM,
     PVVEP02_EVO_NODE_IN_DIM_V3,
-    PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN,
-    PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
-    PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN,
-    PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE,
-    PVVEP05_DEFAULT_CTMC_K,
-    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
-    PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
-    PVVEP05_DEFAULT_HOPFIELD_RANK,
-    PVVEP05_DEFAULT_INDEL_REG_BETA,
-    PVVEP05_DEFAULT_J_LOW_RANK,
-    PVVEP05_DEFAULT_JS_SHRINK_K,
-    PVVEP05_DEFAULT_PSSM_SKIP_EPS,
-    PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN,
-    PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE,
-    PVVEP05_DEFAULT_RMS_EPS,
-    PVVEP05_DEFAULT_RMS_MIN_SCALE,
-    PVVEP05_EVO_EDGE_SCALAR_DIM,
-    PVVEP05_EVO_NODE_IN_DIM,
-    PVVEP05_EVO_SKIP_GATE_IN_DIM,
-    PVVEP05_STRUCT3D_BASE_NODE_DIM,
-    PVVEP05_STRUCT3D_GNM_DIM,
-    PVVEP05_STRUCT3D_NODE_IN_DIM,
-    PVVEP05_UNIFIED_MDI_PROB_EPS,
-    PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
-    PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+    PVVEP07_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
+    PVVEP07_DEFAULT_CLADE_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_CLADE_SKIP_MAX_SCALE,
+    PVVEP07_DEFAULT_CTMC_K,
+    PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
+    PVVEP07_DEFAULT_HOPFIELD_RANK,
+    PVVEP07_DEFAULT_INDEL_REG_BETA,
+    PVVEP07_DEFAULT_JS_SHRINK_K,
+    PVVEP07_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE,
+    PVVEP07_DEFAULT_RMS_EPS,
+    PVVEP07_DEFAULT_RMS_MIN_SCALE,
+    PVVEP07_EVO_NODE_IN_DIM,
+    PVVEP07_EVO_SKIP_GATE_IN_DIM,
+    PVVEP07_EVO_V4_DEFAULT_J_LOW_RANK,
+    PVVEP07_EVO_V4_EDGE_SCALAR_DIM,
+    PVVEP07_STRUCT3D_BASE_NODE_DIM,
+    PVVEP07_STRUCT3D_GNM_DIM,
+    PVVEP07_STRUCT3D_NODE_IN_DIM,
+    PVVEP07_UNIFIED_MDI_PROB_EPS,
+    PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS,
+    PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS,
     PVVEP_DEFAULT_LN_EPS,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
@@ -108,7 +108,7 @@ from .constants import (
     apply_boltz_wt_gamma0_numpy,
     compute_evo_v4_cross_shell_jsd_dh_numpy,
     compute_evo_v4_shell_conservation_from_node_feat_numpy,
-    compute_pvvep05_evo_edge_in_dim,
+    compute_pvvep07_evo_v4_edge_in_dim,
     compute_yang_gamma4_rates_numpy,
     dequantize_gauss_dca_j_pair,
     encode_struct3d_v3_gnm_block_numpy,
@@ -149,16 +149,18 @@ from .model import (
 # ---------------------------------------------------------------------------
 
 STRUCT3D_V2_MODEL_ARCH: str = "pvvep02_struct3d"
-STRUCT3D_V3_MODEL_ARCH: str = "pvvep05_struct3d"
+STRUCT3D_V3_MODEL_ARCH: str = "pvvep07_struct3d"
 EVO_V2_MODEL_ARCH: str = "pvvep02_evo"
 EVO_V4_MODEL_ARCH: str = "pvvep04_evo"
+EVO_V5_MODEL_ARCH: str = "pvvep07_evo"
 V2_MODEL_ARCHES: tuple[str, ...] = (
     STRUCT3D_V2_MODEL_ARCH,
     STRUCT3D_V3_MODEL_ARCH,
     EVO_V2_MODEL_ARCH,
     EVO_V4_MODEL_ARCH,
+    EVO_V5_MODEL_ARCH,
 )
-V5_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V3_MODEL_ARCH, EVO_V4_MODEL_ARCH)
+V7_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V3_MODEL_ARCH, EVO_V5_MODEL_ARCH)
 
 # Struct3dTowerV2 (76D) & Struct3dTowerV3 (80D = 76D + 4D sequence-free GNM [67..71)) exact channel layout (zero MSA inputs!)
 STRUCT3D_V2_GEOM_DIM: int = 35
@@ -178,11 +180,11 @@ STRUCT3D_V2_BASE_NODE_DIM: int = (
     + STRUCT3D_V2_PARTNER_FLAG_DIM
 )  # 67
 STRUCT3D_V2_NODE_IN_DIM: int = STRUCT3D_V2_BASE_NODE_DIM + VEP_TORSION_DIM  # 76
-STRUCT3D_V3_GNM_DIM: int = PVVEP05_STRUCT3D_GNM_DIM  # 4
+STRUCT3D_V3_GNM_DIM: int = PVVEP07_STRUCT3D_GNM_DIM  # 4
 STRUCT3D_V3_BASE_NODE_DIM: int = STRUCT3D_V2_BASE_NODE_DIM + STRUCT3D_V3_GNM_DIM  # 71
 STRUCT3D_V3_NODE_IN_DIM: int = STRUCT3D_V3_BASE_NODE_DIM + VEP_TORSION_DIM  # 80
-assert STRUCT3D_V3_BASE_NODE_DIM == PVVEP05_STRUCT3D_BASE_NODE_DIM
-assert STRUCT3D_V3_NODE_IN_DIM == PVVEP05_STRUCT3D_NODE_IN_DIM
+assert STRUCT3D_V3_BASE_NODE_DIM == PVVEP07_STRUCT3D_BASE_NODE_DIM
+assert STRUCT3D_V3_NODE_IN_DIM == PVVEP07_STRUCT3D_NODE_IN_DIM
 STRUCT3D_V2_EDGE_SCALAR_DIM: int = 3  # [has_3d_edge, is_reciprocal, same_chain]
 
 # Exact channel offsets inside `Struct3dTowerV2` (67D) / `Struct3dTowerV3` (71D) base node features:
@@ -210,11 +212,11 @@ EVO_V3_NODE_IN_DIM: int = PVVEP02_EVO_NODE_IN_DIM_V3  # 159
 EVO_V3_GEMME_CLAMP_ABS: float = 20.0
 EVO_V2_EDGE_SCALAR_DIM: int = 4  # [apc_mi_val, has_apc_mi, is_local_seq, is_reciprocal]
 
-# EvoTowerV4 (`PVVEP05`) exact channel layout (`238` node / `71` edge / `10` skip-gate)
-EVO_V4_NODE_IN_DIM: int = PVVEP05_EVO_NODE_IN_DIM  # 238
-EVO_V4_EDGE_SCALAR_DIM: int = PVVEP05_EVO_EDGE_SCALAR_DIM  # 6
-EVO_V4_EDGE_IN_DIM: int = compute_pvvep05_evo_edge_in_dim(VEP_DEFAULT_MAX_REL_POS)  # 71
-EVO_V4_SKIP_GATE_IN_DIM: int = PVVEP05_EVO_SKIP_GATE_IN_DIM  # 10
+# EvoTowerV4 (`PVVEP04`) exact channel layout (`238` node / `71` edge / `10` skip-gate)
+EVO_V4_NODE_IN_DIM: int = PVVEP07_EVO_NODE_IN_DIM  # 238
+EVO_V4_EDGE_SCALAR_DIM: int = PVVEP07_EVO_V4_EDGE_SCALAR_DIM  # 6
+EVO_V4_EDGE_IN_DIM: int = compute_pvvep07_evo_v4_edge_in_dim(VEP_DEFAULT_MAX_REL_POS)  # 71
+EVO_V4_SKIP_GATE_IN_DIM: int = PVVEP07_EVO_SKIP_GATE_IN_DIM  # 10
 EVO_V4_MSA_ALL_DIM: int = 232  # [0..232) atomically zeroed on msa_col_masked; [232..238) 6 pos channels
 EVO_V4_OFF_SHELLS: int = 0  # [0..100) Hellinger 5-shell sqrt(p)
 EVO_V4_OFF_SHELL_PRESENT: int = 100  # [100..105)
@@ -265,11 +267,12 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
 
 
 class IndependentTowerKind(str, Enum):
-    """Closed discriminant for strictly independent `PVVEP02` / `PVVEP04` towers."""
+    """Closed discriminant for strictly independent `PVVEP02` / `PVVEP07` towers."""
 
     STRUCT_3D = "struct3d"
     EVO_MSA = "evo"
     EVO_V4 = "evo_v4"
+    EVO_V5 = "evo_v5"
 
     @property
     def model_arch(self) -> str:
@@ -277,11 +280,21 @@ class IndependentTowerKind(str, Enum):
             return STRUCT3D_V2_MODEL_ARCH
         if self is IndependentTowerKind.EVO_V4:
             return EVO_V4_MODEL_ARCH
+        if self is IndependentTowerKind.EVO_V5:
+            return EVO_V5_MODEL_ARCH
         return EVO_V2_MODEL_ARCH
 
     @property
     def is_evo(self) -> bool:
-        return self in (IndependentTowerKind.EVO_MSA, IndependentTowerKind.EVO_V4)
+        return self in (
+            IndependentTowerKind.EVO_MSA,
+            IndependentTowerKind.EVO_V4,
+            IndependentTowerKind.EVO_V5,
+        )
+
+    @property
+    def is_evo_v4_or_v5(self) -> bool:
+        return self in (IndependentTowerKind.EVO_V4, IndependentTowerKind.EVO_V5)
 
 
 TOWER_KIND_CHOICES: tuple[str, ...] = tuple(k.value for k in IndependentTowerKind)
@@ -3756,9 +3769,9 @@ def _compute_unified_mdi_1site_indel_loss(
     indel_base_ok: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
     deep_v: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
     right_idx: Tensor | None = None,  # unused: `- c_junc` dropped in PVVEP07
-    eps: float = PVVEP05_UNIFIED_MDI_PROB_EPS,
-    target_hmm_eps: float = PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
-    target_deep_eps: float = PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+    eps: float = PVVEP07_UNIFIED_MDI_PROB_EPS,
+    target_hmm_eps: float = PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS,
+    target_deep_eps: float = PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS,
 ) -> Tensor:
     """Delegates strictly to `indel_math.compute_unified_mdi_1site_indel_loss_torch` (Python SSOT)."""
     _ = (sigma_t, right_idx, eps)
@@ -4739,6 +4752,12 @@ def load_v2_tower_checkpoint_for_eval(
         cfg = EvoTowerV4Config.from_dict(raw_cfg)
         model = EvoTowerV4(cfg)
         tower_kind = IndependentTowerKind.EVO_V4
+    elif arch == EVO_V5_MODEL_ARCH:
+        from .evo_v5 import EvoTowerV5, EvoTowerV5Config
+
+        cfg = EvoTowerV5Config.from_dict(raw_cfg)
+        model = EvoTowerV5(cfg)
+        tower_kind = IndependentTowerKind.EVO_V5
     else:
         cfg = EvoTowerV2Config.from_dict(raw_cfg)
         model = EvoTowerV2(cfg)
@@ -4939,20 +4958,20 @@ class EvoTowerV4Config:
     max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS
     dropout: float = 0.1
     ln_eps: float = PVVEP_DEFAULT_LN_EPS
-    j_low_rank: int = PVVEP05_DEFAULT_J_LOW_RANK  # 8
-    hopfield_rank: int = PVVEP05_DEFAULT_HOPFIELD_RANK  # 8
-    pssm_skip_eps: float = PVVEP05_DEFAULT_PSSM_SKIP_EPS  # 1e-3
-    pssm_skip_max_scale: float = PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE  # 2.0
-    pssm_skip_hidden: int = PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN  # 16
-    clade_skip_max_scale: float = PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE  # 2.0
-    clade_skip_hidden: int = PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN  # 16
-    boltz_skip_max_scale: float = PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE  # 3.0
-    boltz_skip_hidden: int = PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN  # 16
+    j_low_rank: int = PVVEP07_EVO_V4_DEFAULT_J_LOW_RANK  # 8
+    hopfield_rank: int = PVVEP07_DEFAULT_HOPFIELD_RANK  # 8
+    pssm_skip_eps: float = PVVEP07_DEFAULT_PSSM_SKIP_EPS  # 1e-3
+    pssm_skip_max_scale: float = PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE  # 2.0
+    pssm_skip_hidden: int = PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN  # 16
+    clade_skip_max_scale: float = PVVEP07_DEFAULT_CLADE_SKIP_MAX_SCALE  # 2.0
+    clade_skip_hidden: int = PVVEP07_DEFAULT_CLADE_SKIP_HIDDEN  # 16
+    boltz_skip_max_scale: float = PVVEP07_DEFAULT_BOLTZ_SKIP_MAX_SCALE  # 3.0
+    boltz_skip_hidden: int = PVVEP07_DEFAULT_BOLTZ_SKIP_HIDDEN  # 16
     use_gauss_dca_skip: bool = False  # False = Arm A, True = Arm B
-    gauss_dca_skip_hidden: int = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN  # 16
-    gauss_dca_skip_max_scale: float = PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE  # 1.0
-    ctmc_k: float = PVVEP05_DEFAULT_CTMC_K  # 16.0
-    js_shrink_k: float = PVVEP05_DEFAULT_JS_SHRINK_K  # 64.0
+    gauss_dca_skip_hidden: int = PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN  # 16
+    gauss_dca_skip_max_scale: float = PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE  # 1.0
+    ctmc_k: float = PVVEP07_DEFAULT_CTMC_K  # 16.0
+    js_shrink_k: float = PVVEP07_DEFAULT_JS_SHRINK_K  # 64.0
     use_priv3d_aux: bool = True
 
     def __post_init__(self) -> None:
@@ -5002,12 +5021,12 @@ class EvoTowerV4Config:
         k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
         max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
         dropout: float = 0.1,
-        j_low_rank: int = PVVEP05_DEFAULT_J_LOW_RANK,
-        hopfield_rank: int = PVVEP05_DEFAULT_HOPFIELD_RANK,
+        j_low_rank: int = PVVEP07_EVO_V4_DEFAULT_J_LOW_RANK,
+        hopfield_rank: int = PVVEP07_DEFAULT_HOPFIELD_RANK,
         use_gauss_dca_skip: bool = False,
         use_priv3d_aux: bool = True,
-        ctmc_k: float = PVVEP05_DEFAULT_CTMC_K,
-        js_shrink_k: float = PVVEP05_DEFAULT_JS_SHRINK_K,
+        ctmc_k: float = PVVEP07_DEFAULT_CTMC_K,
+        js_shrink_k: float = PVVEP07_DEFAULT_JS_SHRINK_K,
     ) -> EvoTowerV4Config:
         return cls(
             hidden_dim=hidden_dim,
@@ -5033,7 +5052,7 @@ class EvoTowerV4Config:
 
     @property
     def edge_in_dim(self) -> int:
-        return compute_pvvep05_evo_edge_in_dim(self.max_rel_pos)
+        return compute_pvvep07_evo_v4_edge_in_dim(self.max_rel_pos)
 
     def as_mpnn_cfg(self) -> VepModelConfig:
         return VepModelConfig(
@@ -5094,22 +5113,22 @@ class EvoTowerV4Config:
             max_rel_pos=int(data["max_rel_pos"]),
             dropout=float(data.get("dropout", 0.1)),
             ln_eps=float(data.get("ln_eps", PVVEP_DEFAULT_LN_EPS)),
-            j_low_rank=int(data.get("j_low_rank", PVVEP05_DEFAULT_J_LOW_RANK)),
-            hopfield_rank=int(data.get("hopfield_rank", PVVEP05_DEFAULT_HOPFIELD_RANK)),
-            pssm_skip_eps=float(data.get("pssm_skip_eps", PVVEP05_DEFAULT_PSSM_SKIP_EPS)),
-            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", PVVEP05_DEFAULT_PSSM_SKIP_MAX_SCALE)),
-            pssm_skip_hidden=int(data.get("pssm_skip_hidden", PVVEP05_DEFAULT_PSSM_SKIP_HIDDEN)),
-            clade_skip_max_scale=float(data.get("clade_skip_max_scale", PVVEP05_DEFAULT_CLADE_SKIP_MAX_SCALE)),
-            clade_skip_hidden=int(data.get("clade_skip_hidden", PVVEP05_DEFAULT_CLADE_SKIP_HIDDEN)),
-            boltz_skip_max_scale=float(data.get("boltz_skip_max_scale", PVVEP05_DEFAULT_BOLTZ_SKIP_MAX_SCALE)),
-            boltz_skip_hidden=int(data.get("boltz_skip_hidden", PVVEP05_DEFAULT_BOLTZ_SKIP_HIDDEN)),
+            j_low_rank=int(data.get("j_low_rank", PVVEP07_EVO_V4_DEFAULT_J_LOW_RANK)),
+            hopfield_rank=int(data.get("hopfield_rank", PVVEP07_DEFAULT_HOPFIELD_RANK)),
+            pssm_skip_eps=float(data.get("pssm_skip_eps", PVVEP07_DEFAULT_PSSM_SKIP_EPS)),
+            pssm_skip_max_scale=float(data.get("pssm_skip_max_scale", PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE)),
+            pssm_skip_hidden=int(data.get("pssm_skip_hidden", PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN)),
+            clade_skip_max_scale=float(data.get("clade_skip_max_scale", PVVEP07_DEFAULT_CLADE_SKIP_MAX_SCALE)),
+            clade_skip_hidden=int(data.get("clade_skip_hidden", PVVEP07_DEFAULT_CLADE_SKIP_HIDDEN)),
+            boltz_skip_max_scale=float(data.get("boltz_skip_max_scale", PVVEP07_DEFAULT_BOLTZ_SKIP_MAX_SCALE)),
+            boltz_skip_hidden=int(data.get("boltz_skip_hidden", PVVEP07_DEFAULT_BOLTZ_SKIP_HIDDEN)),
             use_gauss_dca_skip=bool(data.get("use_gauss_dca_skip", False)),
-            gauss_dca_skip_hidden=int(data.get("gauss_dca_skip_hidden", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
+            gauss_dca_skip_hidden=int(data.get("gauss_dca_skip_hidden", PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN)),
             gauss_dca_skip_max_scale=float(
-                data.get("gauss_dca_skip_max_scale", PVVEP05_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE)
+                data.get("gauss_dca_skip_max_scale", PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE)
             ),
-            ctmc_k=float(data.get("ctmc_k", PVVEP05_DEFAULT_CTMC_K)),
-            js_shrink_k=float(data.get("js_shrink_k", PVVEP05_DEFAULT_JS_SHRINK_K)),
+            ctmc_k=float(data.get("ctmc_k", PVVEP07_DEFAULT_CTMC_K)),
+            js_shrink_k=float(data.get("js_shrink_k", PVVEP07_DEFAULT_JS_SHRINK_K)),
             use_priv3d_aux=bool(data.get("use_priv3d_aux", True)),
         )
 
@@ -5680,6 +5699,52 @@ class EvoTowerV4(nn.Module):
             "phys_ddg_pred": self.aux_phys_ddg(h32) * rm_f,
         }
 
+    def _encode_edge_features(
+        self,
+        *,
+        nbr_idx: Tensor,
+        edge_mask: Tensor,
+        rev_edge_slot: Tensor,
+        apc_mi_val: Tensor,
+        gauss_dca_frob: Tensor,
+        is_local_seq: Tensor,
+        gauss_dca_edge_stats: Tensor | None = None,
+    ) -> Tensor:
+        del gauss_dca_edge_stats
+        return compute_evo_v4_edge_features_torch(
+            nbr_idx=nbr_idx,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            max_rel_pos=self.cfg.max_rel_pos,
+        )
+
+    def _encode_edge_features_packed(
+        self,
+        *,
+        local_pos: Tensor,
+        nbr_local_idx: Tensor,
+        edge_mask: Tensor,
+        rev_edge_slot: Tensor,
+        apc_mi_val: Tensor,
+        gauss_dca_frob: Tensor,
+        is_local_seq: Tensor,
+        gauss_dca_edge_stats: Tensor | None = None,
+    ) -> Tensor:
+        del gauss_dca_edge_stats
+        return compute_evo_v4_edge_features_packed_torch(
+            local_pos=local_pos,
+            nbr_local_idx=nbr_local_idx,
+            edge_mask=edge_mask,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            max_rel_pos=self.cfg.max_rel_pos,
+        )
+
     def encode_backbone(
         self,
         node_feat: Tensor,  # [B, L, 238]
@@ -5690,18 +5755,19 @@ class EvoTowerV4(nn.Module):
         apc_mi_val: Tensor,  # [B, L, K] float32
         gauss_dca_frob: Tensor,  # [B, L, K] float32
         is_local_seq: Tensor,  # [B, L, K] float32
+        gauss_dca_edge_stats: Tensor | None = None,  # [B, L, K, 4] float32 (EvoTowerV5)
     ) -> tuple[Tensor, Tensor]:
         rm = res_mask.to(torch.bool)
         em = edge_mask.to(torch.bool)
         node_in = node_feat.to(torch.float32) * rm.unsqueeze(-1).to(torch.float32)
-        edge_in = compute_evo_v4_edge_features_torch(
+        edge_in = self._encode_edge_features(
             nbr_idx=nbr_idx,
             edge_mask=em,
             rev_edge_slot=rev_edge_slot,
             apc_mi_val=apc_mi_val,
             gauss_dca_frob=gauss_dca_frob,
             is_local_seq=is_local_seq,
-            max_rel_pos=self.cfg.max_rel_pos,
+            gauss_dca_edge_stats=gauss_dca_edge_stats,
         )
         h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
         e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
@@ -5726,11 +5792,12 @@ class EvoTowerV4(nn.Module):
         is_local_seq: Tensor,  # [N_pad, K] float32
         batch_id: Tensor,  # [N_pad] long in [0, num_proteins]
         num_proteins: int,
+        gauss_dca_edge_stats: Tensor | None = None,  # [N_pad, K, 4] float32 (EvoTowerV5)
     ) -> tuple[Tensor, Tensor]:
         rm = res_mask.to(torch.bool)
         em = edge_mask.to(torch.bool)
         node_in = node_feat.to(torch.float32) * rm.unsqueeze(-1).to(torch.float32)
-        edge_in = compute_evo_v4_edge_features_packed_torch(
+        edge_in = self._encode_edge_features_packed(
             local_pos=local_pos,
             nbr_local_idx=nbr_local_idx,
             edge_mask=em,
@@ -5738,7 +5805,7 @@ class EvoTowerV4(nn.Module):
             apc_mi_val=apc_mi_val,
             gauss_dca_frob=gauss_dca_frob,
             is_local_seq=is_local_seq,
-            max_rel_pos=self.cfg.max_rel_pos,
+            gauss_dca_edge_stats=gauss_dca_edge_stats,
         )
         h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
         e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
@@ -5776,6 +5843,7 @@ class EvoTowerV4(nn.Module):
             is_local_seq=batch["is_local_seq"],
             batch_id=batch_id,
             num_proteins=num_proteins,
+            gauss_dca_edge_stats=batch.get("gauss_dca_edge_stats"),
         )
 
         with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
@@ -5887,6 +5955,7 @@ class EvoTowerV4(nn.Module):
             apc_mi_val=batch["apc_mi_val"],
             gauss_dca_frob=batch["gauss_dca_frob"],
             is_local_seq=batch["is_local_seq"],
+            gauss_dca_edge_stats=batch.get("gauss_dca_edge_stats"),
         )
 
         do_materialize = (not self.training) if materialize_dense_j is None else bool(materialize_dense_j)
@@ -6205,7 +6274,7 @@ class EvoV4SampleRecord:
     phys_ddg_target: np.ndarray  # [L, 20] float32
 
 
-def build_evo_v4_sample_numpy(
+def _build_evo_v4_sample_with_ctx_numpy(
     sample: PvvshdSampleView,
     *,
     is_training: bool,
@@ -6217,8 +6286,9 @@ def build_evo_v4_sample_numpy(
     masked_view_prob: float = 0.50,
     boltz_wt_gamma0: float = 0.0,
     eval_msa_col_mask_prob: float = 0.0,
-) -> EvoV4SampleRecord:
-    """Builds a pure-MSA `PVVSHD04` `EvoV4SampleRecord` (`238` node / `71` edge, WA-2 decoupled masking)."""
+    skip_gdca_pairs: bool = False,
+) -> tuple[EvoV4SampleRecord, int, np.ndarray, bool]:
+    """Shared EvoV4/EvoV5 sample builder returning `(EvoV4SampleRecord, crop_start, col_active, gdca_active)`."""
     rec = sample.record
     orig_len = int(rec["seq_len"])
     aux_flags = int(rec["aux_flags"])
@@ -6462,7 +6532,8 @@ def build_evo_v4_sample_numpy(
     gdca_kr_list: list[int] = []
     gdca_keep_idx: list[int] = []
     if (
-        model_cfg.use_gauss_dca_skip
+        (not skip_gdca_pairs)
+        and model_cfg.use_gauss_dca_skip
         and gdca_active
         and sample.gauss_dca_j_pairs is not None
         and len(sample.gauss_dca_j_pairs) > 0
@@ -6557,7 +6628,7 @@ def build_evo_v4_sample_numpy(
     else:
         phys_ddg_target = np.zeros((crop_len, NUM_AA_CHANNELS), dtype=np.float32)
 
-    return EvoV4SampleRecord(
+    rec_out = EvoV4SampleRecord(
         accession=sample.accession,
         stratum=stratum,
         aux_flags=aux_flags,
@@ -6598,6 +6669,37 @@ def build_evo_v4_sample_numpy(
         gnm_dynamics_target=gnm_dynamics_target,
         phys_ddg_target=phys_ddg_target,
     )
+    return rec_out, crop_start, col_active, gdca_active
+
+
+def build_evo_v4_sample_numpy(
+    sample: PvvshdSampleView,
+    *,
+    is_training: bool,
+    model_cfg: EvoTowerV4Config = EvoTowerV4Config(),
+    dropout_cfg: ModalityDropoutConfig = ModalityDropoutConfig(),
+    rng: np.random.Generator | None = None,
+    homolog_k_sub: int = 8,
+    decoupled_masking: bool = True,
+    masked_view_prob: float = 0.50,
+    boltz_wt_gamma0: float = 0.0,
+    eval_msa_col_mask_prob: float = 0.0,
+) -> EvoV4SampleRecord:
+    """Builds a pure-MSA `PVVSHD04` `EvoV4SampleRecord` (`238` node / `71` edge, WA-2 decoupled masking)."""
+    rec_out, _, _, _ = _build_evo_v4_sample_with_ctx_numpy(
+        sample,
+        is_training=is_training,
+        model_cfg=model_cfg,
+        dropout_cfg=dropout_cfg,
+        rng=rng,
+        homolog_k_sub=homolog_k_sub,
+        decoupled_masking=decoupled_masking,
+        masked_view_prob=masked_view_prob,
+        boltz_wt_gamma0=boltz_wt_gamma0,
+        eval_msa_col_mask_prob=eval_msa_col_mask_prob,
+        skip_gdca_pairs=False,
+    )
+    return rec_out
 
 
 def collate_evo_v4_batch(items: list[EvoV4SampleRecord]) -> dict[str, Any]:
@@ -7726,7 +7828,12 @@ def score_evo_v4_samples_with_rms(
     model.eval()
     try:
         for b_samples in batches:
-            batch_cpu = collate_evo_v4_batch(b_samples)
+            if hasattr(b_samples[0], "gauss_dca_edge_stats"):
+                from .evo_v5 import collate_evo_v5_batch
+
+                batch_cpu = collate_evo_v5_batch(b_samples)  # type: ignore[arg-type]
+            else:
+                batch_cpu = collate_evo_v4_batch(b_samples)
             batch = {
                 k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                 for k, v in batch_cpu.items()
@@ -7753,7 +7860,7 @@ def score_evo_v4_samples_with_rms(
 # ---------------------------------------------------------------------------
 
 
-def _clamped_sigmoid_torch_f64(logit: Tensor, eps: float = PVVEP05_UNIFIED_MDI_PROB_EPS) -> Tensor:
+def _clamped_sigmoid_torch_f64(logit: Tensor, eps: float = PVVEP07_UNIFIED_MDI_PROB_EPS) -> Tensor:
     x = logit.to(torch.float64)
     x_safe = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
     return torch.sigmoid(x_safe).clamp(float(eps), 1.0 - float(eps))
@@ -7773,7 +7880,7 @@ def score_unified_mdi_deletion(
     site_weights: Tensor | None = None,  # [L]
     hopfield_w: Tensor | None = None,  # [L, 20, R]
     hopfield_gamma_eff: Tensor | None = None,  # [R]
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Delegates strictly to `indel_math.score_unified_mdi_deletion_torch` (Python SSOT)."""
     return score_unified_mdi_deletion_torch(
@@ -7803,7 +7910,7 @@ def score_unified_mdi_insertion(
     ins_aa: Tensor | list[int] | np.ndarray,  # [M]
     *,
     site_weights: Tensor | None = None,  # [L]
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Delegates strictly to `indel_math.score_unified_mdi_insertion_torch` (Python SSOT)."""
     _ = (cond_logits, wt_aa)
@@ -7836,9 +7943,9 @@ def score_unified_mdi_edit_span(
     hopfield_gamma_eff: Tensor | None = None,  # [R]
     register_sub_de: Tensor | None = None,  # optional pre-weighted fused_single_de [L, 20]
     cond_logits: Tensor | None = None,  # optional precomputed cond_logits [L, 20]
-    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = 0,
-    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Exact single-tower `UnifiedMdi` edit-span scorer in PyTorch fp64 matching NumPy & Rust (`INV-V60-UNIFIED-SCALE-1`)."""
     device = h_i.device

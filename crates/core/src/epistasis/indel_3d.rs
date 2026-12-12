@@ -8,7 +8,7 @@
 //!   break-aware Kabsch–Sander DSSP secondary-structure interior vs. cap vs. turn/loop log-odds.
 //! - **Term C** (*Eriksson et al. 1992*; *Zamyatnin 1972* / *Richards 1974*; *Pace & Scholtz 1998*;
 //!   *Hamelryck 2005*; *Mezei 2003*; *Dutton et al. 2024*): burial-weighted cavity volume and
-//!   optional `PVVEP05` `Struct3d` Shannon structural constraint `I_3D(a)` in `[0, log2(20)]`
+//!   optional `PVVEP07` `Struct3d` Shannon structural constraint `I_3D(a)` in `[0, log2(20)]`
 //!   for deletions; steric buried volume, buried charge desolvation, and Pace–Scholtz helix/sheet
 //!   breaker disruption over the actual inserted residue slice for insertions.
 //! - **Term D** (*Hopf et al. 2017*; *Rost 1999*; *Jumper et al. 2021*): single-count per-site
