@@ -1,7 +1,7 @@
 //! Zero-Allocation `.rodata` Named Motif Catalog (`@<motif>`, `INV-NAMED-MOTIF-CATALOG`).
 //!
 //! Provides $O(1)$ / $O(\log N)$ lookup and substring/fuzzy search across:
-//! - [`CURATED_MOTIFS`]: `89` curated biological, construct-liability, protease-cleavage,
+//! - [`CURATED_MOTIFS`]: `90` curated biological, construct-liability, protease-cleavage,
 //!   trafficking, `SLiM`, and 3Di structural motifs across 7 domain categories.
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.

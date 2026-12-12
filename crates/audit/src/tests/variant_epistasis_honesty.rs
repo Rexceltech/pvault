@@ -457,10 +457,12 @@ fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
     acc.push_with_msa(
         &n239y_win,
         Some(0.0),
+        Some(0.0),
         pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     );
     acc.push_with_msa(
         &wt_win,
+        Some(0.0),
         Some(0.0),
         pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     );

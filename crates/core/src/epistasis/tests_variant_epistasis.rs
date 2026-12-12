@@ -431,6 +431,10 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
     let ordered = [
         (MutationalEffectClass::Destabilizing3d, "destabilizing_3d"),
         (
+            MutationalEffectClass::ActiveSiteDisruption,
+            "active_site_disruption",
+        ),
+        (
             MutationalEffectClass::EvolutionarilyIntolerant,
             "evolutionarily_intolerant",
         ),
@@ -597,6 +601,16 @@ proptest::proptest! {
             guards,
         });
 
+        // 0. Active-site or direct metal-ligand disruption with composite < -1.0 (and no disulfide
+        //    break) takes precedence over 3D destabilization (`INV-W11B-ACTIVE-SITE-CLASS-2`).
+        if composite_score < -1.0
+            && !guards.breaks_3d_disulfide()
+            && (guards.hits_active_site() || guards.hits_metal_ligand())
+        {
+            proptest::prop_assert_eq!(cls, MutationalEffectClass::ActiveSiteDisruption);
+            proptest::prop_assert!(cls.is_deleterious());
+        }
+
         // 1. Unmodeled 3D gap + composite < -1.0 + no 3D score + no hard lock/PTM/active-site
         //    + non-3D-only must classify as MsaDisfavoredUnmodeled3d.
         if composite_score < -1.0
@@ -625,12 +639,14 @@ proptest::proptest! {
             proptest::prop_assert_eq!(cls, MutationalEffectClass::DiscordantMsa3d);
         }
 
-        // 3. Modeled 3D (>= -1.0) + composite < -1.0 + no disulfide/PTM lock + non-3D-only
-        //    + not strong Direction-B discordant -> EvolutionarilyIntolerant.
+        // 3. Modeled 3D (>= -1.0) + composite < -1.0 + no disulfide/PTM/active-site/metal lock
+        //    + non-3D-only + not strong Direction-B discordant -> EvolutionarilyIntolerant.
         if composite_score < -1.0
             && struct3d_delta_e.is_some_and(|d| d >= -1.0)
             && fitness_source != FitnessSource::Pvvep3dOnly
             && !guards.breaks_3d_disulfide()
+            && !guards.hits_active_site()
+            && !guards.hits_metal_ligand()
             && !guards.hits_covalent_ptm_gap()
             && !strong_dir_b_discordant
         {
@@ -639,7 +655,8 @@ proptest::proptest! {
         }
 
         // 4. Catalytic active-site / metal-ligand lock under dual-mode intolerant MSA (< -1.0)
-        //    with non-destabilizing 3D (>= -1.0) -> EvolutionarilyIntolerant regardless of composite.
+        //    with non-destabilizing 3D (>= -1.0) -> ActiveSiteDisruption when composite < -1.0,
+        //    or EvolutionarilyIntolerant when composite >= -1.0.
         if fitness_source == FitnessSource::PvvepDual3dEvo
             && msa_total_delta_e.is_some_and(|m| m < -1.0)
             && struct3d_delta_e.is_some_and(|d| d >= -1.0)
@@ -647,19 +664,24 @@ proptest::proptest! {
             && !guards.hits_covalent_ptm_gap()
             && (guards.hits_metal_ligand() || guards.hits_active_site())
         {
-            proptest::prop_assert_eq!(cls, MutationalEffectClass::EvolutionarilyIntolerant);
+            let expected = if composite_score < -1.0 {
+                MutationalEffectClass::ActiveSiteDisruption
+            } else {
+                MutationalEffectClass::EvolutionarilyIntolerant
+            };
+            proptest::prop_assert_eq!(cls, expected);
             proptest::prop_assert!(cls.is_deleterious());
         }
 
         // 5. Conservative/neutral substitutions (msa >= -1.0 && composite >= -1.0 && s3d >= -1.0)
-        //    at active-site/metal sites must NEVER be forced to EvolutionarilyIntolerant.
+        //    at active-site/metal sites must NEVER be forced to deleterious classes.
         if composite_score >= -1.0
             && msa_total_delta_e.is_none_or(|m| m >= -1.0)
             && struct3d_delta_e.is_none_or(|d| d >= -1.0)
             && !guards.breaks_3d_disulfide()
             && !guards.hits_covalent_ptm_gap()
         {
-            proptest::prop_assert_ne!(cls, MutationalEffectClass::EvolutionarilyIntolerant);
+            proptest::prop_assert!(!cls.is_deleterious());
         }
     }
 }

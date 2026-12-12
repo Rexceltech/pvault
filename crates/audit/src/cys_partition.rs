@@ -93,6 +93,54 @@ impl RedoxCxxcPolicy {
         Self::NonRedoxFold
     }
 
+    /// Stage-3 cargo-frame equivalent of [`Self::resolve`] using pre-DOMAK `.pdom` spans and
+    /// verified 3D cofactor codes so Stage-4 TM disulfide sidedness excludes cytosolic catalytic
+    /// `CXXC`/`CxxxxC` redox dithiols before full motif/domain rebasing (`INV-W11B-TOPO-SIDEDNESS-1`).
+    #[must_use]
+    pub(crate) fn resolve_from_stage3(
+        pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
+        verified_3d_cofactors: &[pvault_core::types::CofactorCode],
+        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+        cargo_residues: &[Residue],
+    ) -> Self {
+        let mut has_redox_pdom = false;
+        let mut has_flavoprotein_pdom = false;
+        let mut has_any_pdom = false;
+        for sp in pdom_spans {
+            if let Some(label) = sp.family_name.as_deref() {
+                has_any_pdom = true;
+                if pvault_core::types::is_pfam_redox_cxxc_fold(label) {
+                    has_redox_pdom = true;
+                    if is_pfam_flavoprotein_disulfide_reductase(label) {
+                        has_flavoprotein_pdom = true;
+                    }
+                }
+            }
+        }
+        let has_flavin = verified_3d_cofactors
+            .iter()
+            .any(|c| matches!(c.as_str(), "FAD" | "FMN"));
+        let has_nad = verified_3d_cofactors
+            .iter()
+            .any(|c| matches!(c.as_str(), "NAD" | "NAP" | "NDP" | "NAI"));
+        if has_flavoprotein_pdom
+            || has_flavin
+            || (has_nad && has_class1_oxidoreductase_cxxxxc_in_sequence(cargo_residues))
+        {
+            return Self::FlavoproteinRedoxFold;
+        }
+        if has_redox_pdom {
+            return Self::RedoxFoldAnnotated;
+        }
+        if !has_any_pdom
+            && (has_prosite_trx_or_grx_motif(matched_motifs)
+                || has_canonical_trx_or_grx_active_site_sequence(cargo_residues))
+        {
+            return Self::RedoxFoldAnnotated;
+        }
+        Self::NonRedoxFold
+    }
+
     /// Returns `true` iff `(res_i_1based, res_j_1based)` is a catalytic redox dithiol under this
     /// policy (`|i - j| == 3` for redox folds; `|i - j| == 3` or `5` for flavoprotein redox folds).
     #[inline]

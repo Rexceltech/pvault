@@ -1045,9 +1045,12 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
     if let Some(ref em) = ch.exact_mass {
         append_exact_mass_profile_text(out, em);
     }
+    let tm_orient_suffix = ch
+        .tm_orientation
+        .map_or(String::new(), |o| format!(" tm_orientation={}", o.as_str()));
     let _ = writeln!(
         out,
-        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={}",
+        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={}{tm_orient_suffix} coiled_coils={}",
         ch.has_signal_peptide,
         ch.signal_peptide_cleavage_pos
             .map(pvault_core::types::Pos1::get),

@@ -100,7 +100,11 @@ fn pvtopo_spine_cache_derives_crf_loop_orientation_and_organelle_transit() {
     );
     let cache = PvTopoSpineCache::from_cargo_prediction(&pred, 0, 50, None);
     assert_eq!(
-        cache.n_term_membrane_topology(&cache.alpha_tm_spans, false),
+        cache.n_term_membrane_topology(
+            &cache.alpha_tm_spans,
+            false,
+            DisulfideSidednessAnchor::None
+        ),
         MembraneNTermTopology::CytosolicInside
     );
 

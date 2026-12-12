@@ -3,7 +3,7 @@
 
 use super::FitnessSource;
 use super::evaluator::BatchRankingMode;
-use crate::types::ConstructPos1;
+use crate::types::{ConstructPos1, Residue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write as _;
 
@@ -952,18 +952,216 @@ pub fn count_distinct_broken_intrachain_disulfides_aligned(
     u16::try_from(broken_bonds.len()).unwrap_or(u16::MAX)
 }
 
+/// Canonical GFP-family (`PF01353`) chromophore cyclization triad predicate (`[STG]YG`,
+/// Tsien 1998 *Annu. Rev. Biochem.* 67:509–544; `INV-W11B-GFP-TRIAD-GUARD-4`).
+///
+/// Substitutions within the cyclizing consensus (e.g., `S65T` `SYG -> TYG` in eGFP, `S65G`
+/// `SYG -> GYG`) preserve chromophore cyclization, whereas mutations breaking `[STG]YG`
+/// (e.g., `Y66A`, `G67A`, `S65A`, `S65P`) disrupt p-HBI chromophore maturation.
+#[inline]
+#[must_use]
+pub const fn is_gfp_chromophore_triplet(r0: Residue, r1: Residue, r2: Residue) -> bool {
+    matches!(r0, Residue::S | Residue::T | Residue::G)
+        && matches!(r1, Residue::Y)
+        && matches!(r2, Residue::G)
+}
+
+/// Frame-explicit evaluation mode for `Site1dFlags::COVALENT_PTM_CHROMOPHORE` triad preservation
+/// vs. disruption (`INV-W11B-GFP-TRIAD-GUARD-4`).
+///
+/// Eliminates coordinate-frame split-brain between batch (`site_track` in parent frame) and
+/// single-construct `parent + sequence` (`site_track` in expressed construct frame) callers.
+#[derive(Copy, Clone, Debug)]
+pub enum ChromophoreTriadCheckMode<'a> {
+    /// Legacy flag-only check (used only when residue sequences are unavailable in isolated tests).
+    FlagOnly,
+    /// Batch parent-frame mode (`site_track` and `events` are in parent/reference coordinates):
+    /// reconstructs post-substitution triplets by applying `cargo_subs` (`(cargo_pos0, alt_aa_u8)`)
+    /// onto `parent_cargo_residues` at `cargo_offset0`, immune to upstream indels (`del5:S65T`).
+    BatchParentTrack {
+        parent_cargo_residues: &'a [Residue],
+        cargo_offset0: usize,
+        cargo_subs: &'a [(usize, u8)],
+    },
+    /// Single-construct expressed-frame mode (`site_track` and `events` are in expressed construct
+    /// coordinates): reads the final construct triplet directly from `expressed_residues[t0..=t0+2]`.
+    ExpressedConstructTrack { expressed_residues: &'a [Residue] },
+}
+
+/// Returns `true` iff `ev` touches or disrupts a flagged `COVALENT_PTM_CHROMOPHORE` 3-residue
+/// triad `[t0, t0+1, t0+2]` (in `track` 0-based coordinates) under `mode`.
+///
+/// - Overlapping `DelSpan` (`start1..=end1` overlapping `t0+1..=t0+3`) always disrupts the triad.
+/// - Strictly internal `InsJunction` (`after_pos1 == t0+1 || after_pos1 == t0+2`) always disrupts
+///   the triad, whereas flanking insertions immediately before `t0+1` or after `t0+3` do NOT.
+/// - Substitutions hitting `t0+1..=t0+3` disrupt the triad strictly when the resulting triplet
+///   fails [`is_gfp_chromophore_triplet`].
+#[must_use]
+fn triad_is_disrupted_by_events(
+    t0: usize,
+    events: &[ConstructMutationEvent],
+    off: usize,
+    mode: ChromophoreTriadCheckMode<'_>,
+) -> bool {
+    let Ok(triad_s1) = u16::try_from(t0.saturating_add(1)) else {
+        return false;
+    };
+    let Some(triad_e1) = triad_s1.checked_add(2) else {
+        return false;
+    };
+    let Ok(off_u16) = u16::try_from(off) else {
+        return false;
+    };
+    let mut sub_hits_triad = false;
+    for &ev in events {
+        match ev {
+            ConstructMutationEvent::Sub { pos1 } => {
+                if let Some(local1) = pos1.get().checked_sub(off_u16)
+                    && local1 >= triad_s1
+                    && local1 <= triad_e1
+                {
+                    sub_hits_triad = true;
+                }
+            }
+            ConstructMutationEvent::DelSpan { start1, end1 } => {
+                let s_loc = start1.saturating_sub(off_u16);
+                let e_loc = end1.saturating_sub(off_u16);
+                if end1 >= off_u16.saturating_add(triad_s1)
+                    && s_loc <= triad_e1
+                    && e_loc >= triad_s1
+                {
+                    return true;
+                }
+            }
+            ConstructMutationEvent::InsJunction { after_pos1, .. } => {
+                if let Some(local_after) = after_pos1.checked_sub(off_u16)
+                    && (local_after == triad_s1 || local_after == triad_s1.saturating_add(1))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if !sub_hits_triad {
+        return false;
+    }
+    match mode {
+        ChromophoreTriadCheckMode::FlagOnly => true,
+        ChromophoreTriadCheckMode::ExpressedConstructTrack { expressed_residues } => {
+            if t0.saturating_add(2) >= expressed_residues.len() {
+                return true;
+            }
+            !is_gfp_chromophore_triplet(
+                expressed_residues[t0],
+                expressed_residues[t0 + 1],
+                expressed_residues[t0 + 2],
+            )
+        }
+        ChromophoreTriadCheckMode::BatchParentTrack {
+            parent_cargo_residues,
+            cargo_offset0,
+            cargo_subs,
+        } => {
+            // Convert track-frame 0-based `t0` into parent-cargo 0-based coordinate:
+            // track coordinate `t0` corresponds to expressed coordinate `t0 + off`, so cargo
+            // coordinate is `(t0 + off) - cargo_offset0`.
+            let expr0 = t0.saturating_add(off);
+            let Some(c0) = expr0.checked_sub(cargo_offset0) else {
+                return true;
+            };
+            if c0.saturating_add(2) >= parent_cargo_residues.len() {
+                return true;
+            }
+            let mut triplet = [
+                parent_cargo_residues[c0],
+                parent_cargo_residues[c0 + 1],
+                parent_cargo_residues[c0 + 2],
+            ];
+            for &(sub_c0, alt_u8) in cargo_subs {
+                if sub_c0 >= c0
+                    && sub_c0 <= c0 + 2
+                    && let Some(alt_res) = Residue::from_u8(alt_u8)
+                {
+                    triplet[sub_c0 - c0] = alt_res;
+                }
+            }
+            !is_gfp_chromophore_triplet(triplet[0], triplet[1], triplet[2])
+        }
+    }
+}
+
+/// Calls `f(t0)` for every maximal contiguous 3-residue `COVALENT_PTM_CHROMOPHORE` run
+/// `[t0, t0+1, t0+2]` in `track`.
+fn for_each_chromophore_triad(track: &PerResidue3dSiteTrack, mut f: impl FnMut(usize)) {
+    let entries = &track.entries;
+    let mut i = 0usize;
+    while i < entries.len() {
+        if !entries[i]
+            .flags
+            .contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)
+        {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < entries.len()
+            && entries[i]
+                .flags
+                .contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)
+        {
+            i += 1;
+        }
+        if i - start == 3 {
+            f(start);
+        }
+    }
+}
+
+/// Returns `true` iff `ev` lies strictly inside `[t0..=t0+2]` (1-based `t0+1..=t0+3`) of a
+/// disrupted chromophore triad.
+#[inline]
+fn event_inside_triad(ev: ConstructMutationEvent, off: usize, t0: usize) -> bool {
+    let Ok(triad_s1) = u16::try_from(t0.saturating_add(1)) else {
+        return false;
+    };
+    let Some(triad_e1) = triad_s1.checked_add(2) else {
+        return false;
+    };
+    let Ok(off_u16) = u16::try_from(off) else {
+        return false;
+    };
+    match ev {
+        ConstructMutationEvent::Sub { pos1 } => pos1
+            .get()
+            .checked_sub(off_u16)
+            .is_some_and(|loc| loc >= triad_s1 && loc <= triad_e1),
+        ConstructMutationEvent::DelSpan { start1, end1 } => {
+            start1
+                .checked_sub(off_u16)
+                .is_some_and(|s| s >= triad_s1 && s <= triad_e1)
+                && end1
+                    .checked_sub(off_u16)
+                    .is_some_and(|e| e >= triad_s1 && e <= triad_e1)
+        }
+        ConstructMutationEvent::InsJunction { after_pos1, .. } => after_pos1
+            .checked_sub(off_u16)
+            .is_some_and(|a| a == triad_s1 || a == triad_s1.saturating_add(1)),
+    }
+}
+
 impl PerResidue3dSiteTrack {
     /// Evaluates structural effect-class guards (`DISULFIDE`, `METAL_LIGAND`,
-    /// `COVALENT_PTM_CHROMOPHORE`) for `events` strictly in the coordinate frame of `self`
-    /// (`A6`, shared single source of truth between batch `mutations` and single-construct
-    /// `parent + sequence` evaluation). Fails closed (`EMPTY`) on frame length mismatch.
+    /// `COVALENT_PTM_CHROMOPHORE`, `ACTIVE_SITE`) for `events` strictly in the coordinate frame of
+    /// `self`, applying biochemical `[STG]YG` chromophore triad preservation vs. disruption under
+    /// `triad_mode` (`A6`, `INV-W11B-GFP-TRIAD-GUARD-4`). Fails closed (`EMPTY`) on frame mismatch.
     #[must_use]
-    pub fn extract_structural_guards_for_events(
+    pub fn extract_structural_guards_for_events_with_mode(
         &self,
         events: &[ConstructMutationEvent],
         raw_len: usize,
         cargo_offset0: usize,
         cargo_len: usize,
+        triad_mode: ChromophoreTriadCheckMode<'_>,
     ) -> super::types::EffectClassStructuralGuards {
         let mut guards = super::types::EffectClassStructuralGuards::EMPTY;
         if events.is_empty() || self.entries.is_empty() {
@@ -984,9 +1182,30 @@ impl PerResidue3dSiteTrack {
         {
             guards = guards.with_metal_ligand();
         }
-        if events.iter().any(|&ev| {
-            event_hits_site_flag_with_offset(self, ev, off, Site1dFlags::COVALENT_PTM_CHROMOPHORE)
-        }) {
+        let mut chromophore_disrupted = false;
+        match triad_mode {
+            ChromophoreTriadCheckMode::FlagOnly => {
+                chromophore_disrupted = events.iter().any(|&ev| {
+                    event_hits_site_flag_with_offset(
+                        self,
+                        ev,
+                        off,
+                        Site1dFlags::COVALENT_PTM_CHROMOPHORE,
+                    )
+                });
+            }
+            ChromophoreTriadCheckMode::BatchParentTrack { .. }
+            | ChromophoreTriadCheckMode::ExpressedConstructTrack { .. } => {
+                for_each_chromophore_triad(self, |t0| {
+                    if !chromophore_disrupted
+                        && triad_is_disrupted_by_events(t0, events, off, triad_mode)
+                    {
+                        chromophore_disrupted = true;
+                    }
+                });
+            }
+        }
+        if chromophore_disrupted {
             guards = guards.with_covalent_ptm_gap();
         }
         if events
@@ -996,6 +1215,58 @@ impl PerResidue3dSiteTrack {
             guards = guards.with_active_site();
         }
         guards
+    }
+
+    /// Evaluates structural effect-class guards (`DISULFIDE`, `METAL_LIGAND`,
+    /// `COVALENT_PTM_CHROMOPHORE`, `ACTIVE_SITE`) for `events` using flag-only chromophore mode.
+    #[must_use]
+    pub fn extract_structural_guards_for_events(
+        &self,
+        events: &[ConstructMutationEvent],
+        raw_len: usize,
+        cargo_offset0: usize,
+        cargo_len: usize,
+    ) -> super::types::EffectClassStructuralGuards {
+        self.extract_structural_guards_for_events_with_mode(
+            events,
+            raw_len,
+            cargo_offset0,
+            cargo_len,
+            ChromophoreTriadCheckMode::FlagOnly,
+        )
+    }
+
+    /// Returns `true` iff `events` is non-empty AND **every** event lies strictly inside a
+    /// disrupted `COVALENT_PTM_CHROMOPHORE` triad under `triad_mode` (`INV-W11B-GFP-TRIAD-GUARD-4`).
+    #[must_use]
+    pub fn all_events_hit_disrupted_chromophore_triad_aligned(
+        &self,
+        events: &[ConstructMutationEvent],
+        raw_len: usize,
+        cargo_offset0: usize,
+        cargo_len: usize,
+        triad_mode: ChromophoreTriadCheckMode<'_>,
+    ) -> bool {
+        if events.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let Some(off) = site_track_offset0_aligned(self, raw_len, cargo_offset0, cargo_len) else {
+            return false;
+        };
+        let mut disrupted_triads: Vec<usize> = Vec::new();
+        for_each_chromophore_triad(self, |t0| {
+            if triad_is_disrupted_by_events(t0, events, off, triad_mode) {
+                disrupted_triads.push(t0);
+            }
+        });
+        if disrupted_triads.is_empty() {
+            return false;
+        }
+        events.iter().all(|&ev| {
+            disrupted_triads
+                .iter()
+                .any(|&t0| event_inside_triad(ev, off, t0))
+        })
     }
 
     /// Returns `true` iff `events` is non-empty AND **every** event hits `flag` in `self`'s

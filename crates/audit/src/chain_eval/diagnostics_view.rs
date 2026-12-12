@@ -339,6 +339,7 @@ fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     liability_motif_strings: Vec<String>,
     nglyc_sequon_spans: Vec<ConstructSpan1>,
+    raw_membrane_n_term_topology: MembraneNTermTopology,
 ) -> ChainViabilityDto {
     let input = parts.input;
     let chain = input.expressed_chain;
@@ -399,6 +400,11 @@ fn build_initial_chain_viability_dto(
         has_signal_peptide: parts.biology.signal_peptide.is_active(),
         signal_peptide_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
         tm_helices: bio.tm_helices,
+        tm_orientation: (bio.tm_helices > 0).then(|| {
+            pvault_core::biophysics::TmOrientation::from_n_term_topology(
+                raw_membrane_n_term_topology,
+            )
+        }),
         coiled_coils: bio.coiled_coils,
         max_hydro_19: Some(mature_bio.max_hydro_19),
         gravy: Some(mature_bio.gravy),
@@ -1162,6 +1168,14 @@ fn resolve_pending_multimer_odd_cys_secreted(
     })
 }
 
+fn collect_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<ConstructSpan1> {
+    topology_spans
+        .iter()
+        .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|ts| ts.span)
+        .collect()
+}
+
 pub(super) fn assemble_and_finalize_chain_viability(
     mut parts: ChainViabilityBuildParts<'_>,
     nglyc_sequon_spans: Vec<ConstructSpan1>,
@@ -1186,8 +1200,12 @@ pub(super) fn assemble_and_finalize_chain_viability(
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
     let mut summary =
         build_chain_evaluated_summary(&parts, raw_mature_view.map(MatureCargoView::residues));
-    let dto =
-        build_initial_chain_viability_dto(&mut parts, liability_motif_strings, nglyc_sequon_spans);
+    let dto = build_initial_chain_viability_dto(
+        &mut parts,
+        liability_motif_strings,
+        nglyc_sequon_spans,
+        raw_membrane_n_term_topology,
+    );
     let active_site_free_cys_labels =
         tag_active_sites_and_collect_free_cys_labels(&mut parts, dto.surface_audit.as_ref());
     let raw_post_sp_cys_count = count_secreted_lumenal_cysteines(
@@ -1244,12 +1262,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         unmodeled_secreted_cys_guard,
         &sp_cys_adjustment,
     );
-    let tm_spans: Vec<ConstructSpan1> = parts
-        .topology_spans
-        .iter()
-        .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
-        .map(|ts| ts.span)
-        .collect();
+    let tm_spans = collect_tm_spans_from_topology(&parts.topology_spans);
     let sink = emit_slice_for_parts(
         &parts,
         &SliceEmissionSpec {

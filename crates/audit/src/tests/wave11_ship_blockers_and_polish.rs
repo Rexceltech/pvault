@@ -412,6 +412,8 @@ proptest! {
         });
         if guards.breaks_3d_disulfide() {
             prop_assert_eq!(class, MutationalEffectClass::Destabilizing3d);
+        } else if comp < -1.0 && (guards.hits_metal_ligand() || guards.hits_active_site()) {
+            prop_assert_eq!(class, MutationalEffectClass::ActiveSiteDisruption);
         } else if !guards.hits_covalent_ptm_gap() && s3d >= 1.0 && msa < -1.0 {
             if guards.hits_metal_ligand() || guards.hits_active_site() {
                 prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
@@ -425,7 +427,7 @@ proptest! {
         {
             prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
         } else if !guards.hits_covalent_ptm_gap() && s3d >= -1.0 && msa >= -1.0 && comp >= -1.0 {
-            prop_assert_ne!(class, MutationalEffectClass::EvolutionarilyIntolerant);
+            prop_assert!(!class.is_deleterious());
         }
     }
 }
@@ -954,6 +956,9 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             parent: &parent_tem1,
             site_track: &PerResidue3dSiteTrack::empty(mut_s45a.len()),
             domains: &[],
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: Some(-3.5),
             unblended_msa_total: Some(-3.5),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -984,6 +989,9 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             parent: &parent_tem1,
             site_track: &PerResidue3dSiteTrack::empty(del_s45.len()),
             domains: &[],
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: Some(-4.0),
             unblended_msa_total: Some(-4.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1051,6 +1059,9 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             parent: &metal_parent,
             site_track: &PerResidue3dSiteTrack::empty(metal_del.len()),
             domains: std::slice::from_ref(&dom),
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1081,6 +1092,9 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             parent: &metal_parent,
             site_track: &PerResidue3dSiteTrack::empty(inhib_mut.len()),
             domains: std::slice::from_ref(&dom),
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1143,6 +1157,9 @@ fn wave11_single_construct_double_cys_disulfide_knockout_parity() {
             parent: &ss_parent,
             site_track: &PerResidue3dSiteTrack::empty(40),
             domains: std::slice::from_ref(&ss_dom),
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: Some(-0.5),
             unblended_msa_total: Some(-0.5),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },

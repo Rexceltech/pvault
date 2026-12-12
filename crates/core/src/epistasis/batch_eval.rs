@@ -1912,11 +1912,12 @@ pub struct BatchSiteAnnotation {
 }
 
 #[must_use]
-pub fn resolve_batch_site_annotation(
+pub fn resolve_batch_site_annotation_with_chromophore(
     site_track: Option<&PerResidue3dSiteTrack>,
     events: &[super::site_context::ConstructMutationEvent],
     mutated_sites: u16,
     span: SiteTrackFrameSpan,
+    triad_mode: super::site_context::ChromophoreTriadCheckMode<'_>,
 ) -> BatchSiteAnnotation {
     let Some(track) = site_track.filter(|_| mutated_sites > 0) else {
         return BatchSiteAnnotation::default();
@@ -1928,13 +1929,30 @@ pub fn resolve_batch_site_annotation(
         span.cargo_offset0,
         span.cargo_len,
     );
-    let guards = track.extract_structural_guards_for_events(
+    let guards = track.extract_structural_guards_for_events_with_mode(
         events,
         span.raw_parent_len,
         span.cargo_offset0,
         span.cargo_len,
+        triad_mode,
     );
     BatchSiteAnnotation { site, guards }
+}
+
+#[must_use]
+pub fn resolve_batch_site_annotation(
+    site_track: Option<&PerResidue3dSiteTrack>,
+    events: &[super::site_context::ConstructMutationEvent],
+    mutated_sites: u16,
+    span: SiteTrackFrameSpan,
+) -> BatchSiteAnnotation {
+    resolve_batch_site_annotation_with_chromophore(
+        site_track,
+        events,
+        mutated_sites,
+        span,
+        super::site_context::ChromophoreTriadCheckMode::FlagOnly,
+    )
 }
 
 /// Canonical fail-closed status when a mutated/non-finite candidate has no finite composite score.
@@ -2219,6 +2237,70 @@ fn diff_parent_anchored_cand(
     )
 }
 
+fn collect_analytical_batch_cargo_subs(
+    frame: &ParentConstructFrame<'_>,
+    cand: &EvaluatedBatchCandidate,
+    explicit_edits: Option<&[ExplicitParentEditAlignment]>,
+) -> Vec<(usize, u8)> {
+    let s_end = cand
+        .stripped_offset0
+        .saturating_add(cand.stripped_len)
+        .min(cand.raw_residues.len());
+    let cand_stripped = cand
+        .raw_residues
+        .get(cand.stripped_offset0..s_end)
+        .unwrap_or(&cand.raw_residues);
+    let mut subs = Vec::new();
+    if let Some(ea) = explicit_edits
+        .and_then(|edits| edits.get(usize::from(cand.construct_idx)))
+        .filter(|e| e.matches_lengths(frame.raw.len(), cand.raw_residues.len()))
+    {
+        for &(c0_u16, p0_u16) in &ea.cand_to_parent_pairs {
+            let p0 = usize::from(p0_u16);
+            let c0 = usize::from(c0_u16);
+            if p0 >= frame.strip_offset0
+                && let Some(cargo_p0) = p0.checked_sub(frame.strip_offset0)
+                && cargo_p0 < frame.stripped.len()
+                && let (Some(&p_aa), Some(&c_aa)) =
+                    (frame.stripped.get(cargo_p0), cand.raw_residues.get(c0))
+                && p_aa != c_aa
+                && let Ok(alt_u8) = u8::try_from(c_aa.as_usize())
+                && alt_u8 < 20
+            {
+                subs.push((cargo_p0, alt_u8));
+            }
+        }
+        return subs;
+    }
+    if cand_stripped.len() == frame.stripped.len() {
+        for (i, (&p_aa, &c_aa)) in frame.stripped.iter().zip(cand_stripped.iter()).enumerate() {
+            if p_aa != c_aa
+                && let Ok(alt_u8) = u8::try_from(c_aa.as_usize())
+                && alt_u8 < 20
+            {
+                subs.push((i, alt_u8));
+            }
+        }
+        return subs;
+    }
+    let proj =
+        crate::types::FrameProjection::<crate::types::Construct, crate::types::Construct>::build(
+            frame.stripped,
+            cand_stripped,
+        );
+    for (i, &p_aa) in frame.stripped.iter().enumerate() {
+        if let Some(c_pos) = proj.project_raw_0based(i)
+            && let Some(&c_aa) = cand_stripped.get(c_pos.as_usize())
+            && p_aa != c_aa
+            && let Ok(alt_u8) = u8::try_from(c_aa.as_usize())
+            && alt_u8 < 20
+        {
+            subs.push((i, alt_u8));
+        }
+    }
+    subs
+}
+
 fn build_parent_anchored_entry(
     table: &HoistedClusterEpistasisTable,
     cand: EvaluatedBatchCandidate,
@@ -2236,8 +2318,22 @@ fn build_parent_anchored_entry(
         cargo_offset0: frame.strip_offset0,
         cargo_len: frame.stripped.len(),
     };
-    let site_annotation =
-        resolve_batch_site_annotation(ctx.site_track, &diff.events, diff.mutated_sites, site_span);
+    let cargo_subs = if ctx.site_track.is_some() && diff.mutated_sites > 0 {
+        collect_analytical_batch_cargo_subs(frame, &cand, ctx.explicit_edits)
+    } else {
+        Vec::new()
+    };
+    let site_annotation = resolve_batch_site_annotation_with_chromophore(
+        ctx.site_track,
+        &diff.events,
+        diff.mutated_sites,
+        site_span,
+        super::site_context::ChromophoreTriadCheckMode::BatchParentTrack {
+            parent_cargo_residues: frame.stripped,
+            cargo_offset0: frame.strip_offset0,
+            cargo_subs: &cargo_subs,
+        },
+    );
     let broken_intrachain_ss = if ctx.disulfide_redox.is_oxidized() && diff.mutated_sites > 0 {
         ctx.site_track.map_or(0, |t| {
             super::site_context::count_distinct_broken_intrachain_disulfides_aligned(

@@ -512,6 +512,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             label: "6LU7_A".to_owned(),
         },
         aligned_cols_in_mature: 300,
+        unblended_msa_indep: Some(0.4),
         unblended_msa_total: Some(0.4),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };

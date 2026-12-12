@@ -172,12 +172,13 @@ pub struct MutationalEffectClassInput {
     pub guards: EffectClassStructuralGuards,
 }
 
-/// Closed 7-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
-/// `AUDIT-KI-14`, `Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`).
+/// Closed 9-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
+/// `AUDIT-KI-14`, `Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W11B-ACTIVE-SITE-CLASS-2`).
 ///
-/// Ordered from most severe to most favorable (`Destabilizing3d < EvolutionarilyIntolerant <
-/// MsaDisfavoredUnmodeled3d < CovalentPtmGap < DiscordantMsa3d < Unmodeled3d < NearlyNeutral <
-/// Beneficial`) so `.min()` preserves the worst deleterious/caution classification.
+/// Ordered from most severe to most favorable (`Destabilizing3d < ActiveSiteDisruption <
+/// EvolutionarilyIntolerant < MsaDisfavoredUnmodeled3d < CovalentPtmGap < DiscordantMsa3d <
+/// Unmodeled3d < NearlyNeutral < Beneficial`) so `.min()` preserves the worst deleterious/caution
+/// classification.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -187,35 +188,40 @@ pub enum MutationalEffectClass {
     /// pure `Pvvep3dOnly` $\Delta E < -1.0$, or verified 3D disulfide disruption).
     #[serde(rename = "destabilizing_3d")]
     Destabilizing3d = 1,
+    /// $\Delta E < -1.0$ directly disrupting a verified catalytic active-site residue or direct
+    /// 3D metal-coordinating ligand (excluding structural disulfides, which remain
+    /// `Destabilizing3d`; `INV-W11B-ACTIVE-SITE-CLASS-2`).
+    #[serde(rename = "active_site_disruption")]
+    ActiveSiteDisruption = 2,
     /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
     /// fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or modeled `struct3d_delta_e >= -1.0`,
-    /// e.g., catalytic/DNA-contact or metal-binding residues).
-    EvolutionarilyIntolerant = 2,
+    /// e.g., DNA-contact or non-catalytic conserved functional surfaces).
+    EvolutionarilyIntolerant = 3,
     /// $\Delta E < -1.0$ in an unmodeled 3D backbone gap / IDR (`struct3d_delta_e == None` under
     /// active 3D scoring, without a hard disulfide or metal-ligand lock): reflects cross-species
     /// MSA conservation only (3D structure and human population allele frequency / clinical
     /// pathogenicity are not evaluated).
     #[serde(rename = "msa_disfavored_unmodeled_3d")]
-    MsaDisfavoredUnmodeled3d = 3,
-    /// Mutation hits a covalent post-translational modification / chromophore backbone gap
-    /// (e.g., GFP-family `[STG]YG` triad cyclized into `HETATM CRO`) without confirmed 3D
+    MsaDisfavoredUnmodeled3d = 4,
+    /// Mutation disrupts a covalent post-translational modification / chromophore cyclization triad
+    /// (e.g., GFP-family `PF01353` `[STG]YG` triad cyclized into `CRO`) without confirmed 3D
     /// unfolding at a modeled co-mutated site.
-    CovalentPtmGap = 4,
+    CovalentPtmGap = 5,
     /// Evolutionary MSA and 3D structure scoring disagree sharply in direction:
     /// either MSA is neutral/stabilizing (`>= -0.5`) while fixed-backbone 3D imposes a bounded
     /// steric clash (`< -1.0`, `composite_score >= -2.0`), or MSA is strongly intolerant (`< -1.0`)
     /// while ligand-blind apo 3D is favorable (`> 0.5`, pulling `composite_score >= -1.0`)
     /// without a hard disulfide/metal structural lock.
     #[serde(rename = "discordant_msa_3d")]
-    DiscordantMsa3d = 5,
+    DiscordantMsa3d = 6,
     /// Active 3D scoring encountered a general unmodeled 3D backbone gap on a mutated site while
     /// MSA alone did not establish evolutionary intolerance (`-1.0 <= composite_score <= 0.5`).
     #[serde(rename = "unmodeled_3d")]
-    Unmodeled3d = 6,
+    Unmodeled3d = 7,
     /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
-    NearlyNeutral = 7,
+    NearlyNeutral = 8,
     /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
-    Beneficial = 8,
+    Beneficial = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<MutationalEffectClass>() == 1);
@@ -249,9 +255,10 @@ impl MutationalEffectClass {
         }
     }
 
-    /// Canonical single-source-of-truth 7-state classifier incorporating dual-modality
-    /// discordance, covalent PTM gaps, unmodeled 3D gaps, and hard disulfide/metal structural
-    /// locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
+    /// Canonical single-source-of-truth 9-state classifier incorporating catalytic/metal
+    /// active-site disruption, dual-modality discordance, covalent PTM gaps, unmodeled 3D gaps,
+    /// and hard disulfide/metal structural locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`,
+    /// `INV-VEP-CALIBRATION-UNITS-1`, `INV-W11B-ACTIVE-SITE-CLASS-2`).
     #[inline]
     #[must_use]
     pub fn classify(inp: MutationalEffectClassInput) -> Self {
@@ -260,6 +267,11 @@ impl MutationalEffectClass {
         }
         if !inp.composite_score.is_finite() {
             return Self::NearlyNeutral;
+        }
+        if inp.composite_score < -1.0
+            && (inp.guards.hits_active_site() || inp.guards.hits_metal_ligand())
+        {
+            return Self::ActiveSiteDisruption;
         }
         let finite_3d = inp.struct3d_delta_e.filter(|m| m.is_finite());
         let finite_msa = inp.msa_total_delta_e.filter(|m| m.is_finite());
@@ -351,13 +363,17 @@ impl MutationalEffectClass {
         }
     }
 
-    /// Returns `true` iff this class is confirmed deleterious (`Destabilizing3d` or
-    /// `EvolutionarilyIntolerant`). Epistemic caution classes (`MsaDisfavoredUnmodeled3d`,
-    /// `CovalentPtmGap`, `DiscordantMsa3d`, `Unmodeled3d`) return `false`.
+    /// Returns `true` iff this class is confirmed deleterious (`Destabilizing3d`,
+    /// `ActiveSiteDisruption`, or `EvolutionarilyIntolerant`). Epistemic caution classes
+    /// (`MsaDisfavoredUnmodeled3d`, `CovalentPtmGap`, `DiscordantMsa3d`, `Unmodeled3d`) return
+    /// `false`.
     #[inline]
     #[must_use]
     pub const fn is_deleterious(self) -> bool {
-        matches!(self, Self::Destabilizing3d | Self::EvolutionarilyIntolerant)
+        matches!(
+            self,
+            Self::Destabilizing3d | Self::ActiveSiteDisruption | Self::EvolutionarilyIntolerant
+        )
     }
 
     /// Returns the canonical lowercase `snake_case` wire string.
@@ -366,6 +382,7 @@ impl MutationalEffectClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Destabilizing3d => "destabilizing_3d",
+            Self::ActiveSiteDisruption => "active_site_disruption",
             Self::EvolutionarilyIntolerant => "evolutionarily_intolerant",
             Self::MsaDisfavoredUnmodeled3d => "msa_disfavored_unmodeled_3d",
             Self::CovalentPtmGap => "covalent_ptm_gap",

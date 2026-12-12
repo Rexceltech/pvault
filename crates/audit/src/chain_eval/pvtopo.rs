@@ -51,6 +51,192 @@ const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
 /// (`INV-W11-SP-POSTERIOR-SSOT-2`).
 pub(crate) const SP_HARD_CONFLICT_MIN_POSTERIOR: f32 = 0.50;
 
+/// Minimum calibrated `PVTOPO01 v2` orientation posterior probability (`0.85`, Chow 1970 optimal
+/// reject option) required to commit `CytosolicInside` or `LumenalOrPeriplasmicOutside` when
+/// neither an active `Sec/SPI` signal peptide nor verified 3D structural disulfide sidedness
+/// anchors membrane orientation (`INV-W11B-TOPO-SIDEDNESS-1`).
+pub(crate) const PVTOPO_ORIENTATION_MIN_CONFIDENCE: f32 = 0.85;
+
+/// Closed 1-byte physical sidedness anchor derived from verified Stage-3 3D structural disulfide
+/// pairs strictly outside `TransmembraneHelix` spans (`INV-W11B-TOPO-SIDEDNESS-1`,
+/// Bulleid & Ellgaard 2011).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum DisulfideSidednessAnchor {
+    /// Zero qualifying extra-TM structural 3D disulfides.
+    #[default]
+    None = 1,
+    /// `>= 1` qualifying extra-TM disulfide pair and ALL pairs reside on even TM-alternating
+    /// segments (`seg_idx % 2 == 0`) => ER-lumenal/extracellular side is even => N-term Outside.
+    ConsistentOutsideEven = 2,
+    /// `>= 1` qualifying extra-TM disulfide pair and ALL pairs reside on odd TM-alternating
+    /// segments (`seg_idx % 2 == 1`) => ER-lumenal/extracellular side is odd => N-term Inside.
+    ConsistentOutsideOdd = 3,
+    /// Qualifying disulfides appear on BOTH alternating sides OR a pair bridges opposite parities
+    /// across an odd number of TM spans => fail safe to `MembraneNTermTopology::Indeterminate`.
+    Conflicting = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideSidednessAnchor>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideSidednessAnchor>>() == 1);
+
+impl DisulfideSidednessAnchor {
+    /// Resolves this physical disulfide anchor into an explicit [`MembraneNTermTopology`] when
+    /// informative (`ConsistentOutsideEven` -> `Outside`, `ConsistentOutsideOdd` -> `Inside`,
+    /// `Conflicting` -> `Indeterminate`), or `None` when zero qualifying extra-TM disulfides exist.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn resolve_topology(self) -> Option<MembraneNTermTopology> {
+        match self {
+            Self::None => None,
+            Self::ConsistentOutsideEven => Some(MembraneNTermTopology::LumenalOrPeriplasmicOutside),
+            Self::ConsistentOutsideOdd => Some(MembraneNTermTopology::CytosolicInside),
+            Self::Conflicting => Some(MembraneNTermTopology::Indeterminate),
+        }
+    }
+}
+
+/// Evaluates [`DisulfideSidednessAnchor`] from verified 3D `disulfide_pairs` against sorted
+/// 1-based `tm_spans` in the same coordinate frame (`INV-W11B-TOPO-SIDEDNESS-1`), excluding:
+/// - pairs touching any `metal_coordinated_residues` (e.g., cytosolic Zn-fingers),
+/// - catalytic redox `CXXC`/`CxxxxC` pairs under `redox_policy`, and
+/// - pairs where either cysteine lies inside any `TransmembraneHelix` span.
+#[must_use]
+pub(crate) fn evaluate_disulfide_sidedness_anchor(
+    disulfide_pairs: &[pvault_3d::DisulfideCysPairDto],
+    sorted_tm_spans: &[ConstructSpan1],
+    metal_coordinated_residues: &[pvault_core::types::ConstructPos1],
+    redox_policy: crate::cys_partition::RedoxCxxcPolicy,
+) -> DisulfideSidednessAnchor {
+    if disulfide_pairs.is_empty() || sorted_tm_spans.is_empty() {
+        return DisulfideSidednessAnchor::None;
+    }
+    let in_any_tm = |pos1: u16| -> bool {
+        sorted_tm_spans
+            .iter()
+            .any(|sp| pos1 >= sp.start_1based() && pos1 <= sp.end_1based())
+    };
+    let seg_parity = |pos1: u16| -> usize {
+        sorted_tm_spans
+            .iter()
+            .filter(|sp| sp.end_1based() < pos1)
+            .count()
+            % 2
+    };
+    let mut saw_even = false;
+    let mut saw_odd = false;
+    for pair in disulfide_pairs {
+        let ri = pair.res_i_1based;
+        let rj = pair.res_j_1based;
+        if redox_policy.is_catalytic_pair(ri, rj)
+            || metal_coordinated_residues.contains(&ri)
+            || metal_coordinated_residues.contains(&rj)
+            || in_any_tm(ri.get())
+            || in_any_tm(rj.get())
+        {
+            continue;
+        }
+        let pi = seg_parity(ri.get());
+        let pj = seg_parity(rj.get());
+        if pi != pj {
+            return DisulfideSidednessAnchor::Conflicting;
+        }
+        if pi == 0 {
+            saw_even = true;
+        } else {
+            saw_odd = true;
+        }
+        if saw_even && saw_odd {
+            return DisulfideSidednessAnchor::Conflicting;
+        }
+    }
+    match (saw_even, saw_odd) {
+        (true, false) => DisulfideSidednessAnchor::ConsistentOutsideEven,
+        (false, true) => DisulfideSidednessAnchor::ConsistentOutsideOdd,
+        (true, true) => DisulfideSidednessAnchor::Conflicting,
+        (false, false) => DisulfideSidednessAnchor::None,
+    }
+}
+
+/// Compact 4-byte per-residue polarity-separated CRF orientation posterior (`4 B/res` vs.
+/// `52 B/res` full `[f32; 13]` matrix; `INV-W11B-TOPO-ORIENTATION-ANCHOR-1`).
+///
+/// Strictly decouples loop-side posteriors (`loop_in`, `loop_out`) from directed TM-crossing
+/// posteriors (`tm_in_to_out`, `tm_out_to_in`) — each stored as an 8-bit quantized probability
+/// `round(p * 255)` — so post-TM1 opposite-side loops on `RM-177` slab overhangs or CRF edge
+/// transitions never invert or dilute TM1 crossing confidence.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OrientationPosteriorQ8 {
+    pub(crate) loop_in: u8,
+    pub(crate) loop_out: u8,
+    pub(crate) tm_in_to_out: u8,
+    pub(crate) tm_out_to_in: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<OrientationPosteriorQ8>() == 4);
+
+impl OrientationPosteriorQ8 {
+    #[inline]
+    #[must_use]
+    fn quantize_prob(p: f32) -> u8 {
+        if !p.is_finite() {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped finite probability in [0.0, 1.0] * 255.0 rounded fits exactly in u8 (0..=255)"
+        )]
+        {
+            (p.clamp(0.0, 1.0) * 255.0).round() as u8
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn from_crf_row(row: &[f32; PVTOPO_NUM_CRF_STATES]) -> Self {
+        let loop_in = row[CrfState::Inside.index()] + row[CrfState::OmpPeriplasm.index()];
+        let loop_out = row[CrfState::Outside.index()]
+            + row[CrfState::OmpOutside.index()]
+            + row[CrfState::SecSpi.index()];
+        let tm_in_to_out =
+            row[CrfState::AlphaTmInToOut.index()] + row[CrfState::BetaOmpInToOut.index()];
+        let tm_out_to_in =
+            row[CrfState::AlphaTmOutToIn.index()] + row[CrfState::BetaOmpOutToIn.index()];
+        Self {
+            loop_in: Self::quantize_prob(loop_in),
+            loop_out: Self::quantize_prob(loop_out),
+            tm_in_to_out: Self::quantize_prob(tm_in_to_out),
+            tm_out_to_in: Self::quantize_prob(tm_out_to_in),
+        }
+    }
+
+    fn rebase_from_cargo_posteriors(
+        posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+        offset: usize,
+        eval_len: usize,
+    ) -> Vec<Self> {
+        if posteriors.is_empty() || eval_len == 0 {
+            return Vec::new();
+        }
+        let prefix_q8 = Self::from_crf_row(&posteriors[0]);
+        let suffix_q8 = posteriors.last().map_or(prefix_q8, Self::from_crf_row);
+        let mut out_q8 = vec![suffix_q8; eval_len];
+        for slot in out_q8.iter_mut().take(offset.min(eval_len)) {
+            *slot = prefix_q8;
+        }
+        let p_copy = posteriors.len().min(eval_len.saturating_sub(offset));
+        for (dst, row) in out_q8[offset..offset + p_copy]
+            .iter_mut()
+            .zip(posteriors[..p_copy].iter())
+        {
+            *dst = Self::from_crf_row(row);
+        }
+        out_q8
+    }
+}
+
 /// Single-authority Stage-1 gate for `PVTOPO01 v2` `Sec/SPI` predictions: accepts
 /// `TopoSortingKind::SecSpi` strictly when the calibrated N-terminal marginal posterior
 /// `p_sec_spi` is finite and `>= SP_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`), preventing
@@ -121,6 +307,7 @@ impl ExpressedLeaderPvTopoSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PvTopoSpineCache {
     pub(crate) eval_len: usize,
+    pub(crate) cargo_offset_in_eval: u16,
     pub(crate) regime: ModalityRegime,
     pub(crate) primary_class: TopoProteinClass,
     pub(crate) sorting_signal: Option<PvTopoSortingSignal>,
@@ -129,6 +316,7 @@ pub(crate) struct PvTopoSpineCache {
     pub(crate) alpha_tm_spans: Vec<ConstructSpan1>,
     pub(crate) beta_omp_spans: Vec<ConstructSpan1>,
     pub(crate) state_path: Vec<CrfState>,
+    pub(crate) orientation_posteriors_q8: Vec<OrientationPosteriorQ8>,
     pub(crate) p_sec_spi: f32,
     pub(crate) p_tm1: f32,
     pub(crate) sec_spi_marginals: Vec<f32>,
@@ -200,6 +388,12 @@ impl PvTopoSpineCache {
         let copy_len = pred.state_path.len().min(eval_len.saturating_sub(offset));
         state_path[offset..offset + copy_len].copy_from_slice(&pred.state_path[..copy_len]);
 
+        let orientation_posteriors_q8 = OrientationPosteriorQ8::rebase_from_cargo_posteriors(
+            &pred.state_posteriors,
+            offset,
+            eval_len,
+        );
+
         let (p_sec_spi, p_tm1, cargo_marginals) = extract_nterm_posteriors(&pred.state_posteriors);
         let marginal_len = eval_len.min(MAX_PVTOPO_SP_MARGINAL_PREFIX);
         let mut sec_spi_marginals = vec![0.0f32; marginal_len];
@@ -217,6 +411,7 @@ impl PvTopoSpineCache {
 
         Self {
             eval_len,
+            cargo_offset_in_eval,
             regime: pred.regime,
             primary_class: pred.primary_class,
             sorting_signal,
@@ -224,6 +419,7 @@ impl PvTopoSpineCache {
             alpha_tm_spans,
             beta_omp_spans,
             state_path,
+            orientation_posteriors_q8,
             p_sec_spi,
             p_tm1,
             sec_spi_marginals,
@@ -289,13 +485,24 @@ impl PvTopoSpineCache {
         self.primary_class == TopoProteinClass::BetaOmp || !self.beta_omp_spans.is_empty()
     }
 
-    /// Derives [`MembraneNTermTopology`] directly from `PVTOPO01 v2`'s CRF `Inside`/`Outside`
-    /// state path on the N-terminal flanking region preceding the first TM helix (or active Sec/SPI).
+    /// Derives [`MembraneNTermTopology`] via strict zero-heuristic physical & Bayesian precedence
+    /// (`INV-W11B-TOPO-SIDEDNESS-1`):
+    /// 1. Active `Sec/SPI` signal peptide (`has_active_sp == true`) => `LumenalOrPeriplasmicOutside`.
+    /// 2. Empty `tm_spans` => `Indeterminate`.
+    /// 3. Verified Stage-3 3D structural disulfide sidedness (`disulfide_anchor`): consistent
+    ///    even-side => `LumenalOrPeriplasmicOutside`, consistent odd-side => `CytosolicInside`,
+    ///    conflicting both-sides / cross-TM pair => fail-safe `Indeterminate`.
+    /// 4. Calibrated `PVTOPO01 v2` orientation confidence floor (`>= 0.85`, Chow 1970 reject
+    ///    option) over strictly polarity-separated TM1 directed crossing positions (excluding
+    ///    `RM-177` loop overhangs) or cargo-frame N-tail (`cargo_offset_in_eval..s0`, excluding
+    ///    stripped N-tags); fails closed to `Indeterminate` on empty windows, absent posteriors,
+    ///    or confidence `< 0.85`.
     #[must_use]
     pub(crate) fn n_term_membrane_topology(
         &self,
         tm_spans: &[ConstructSpan1],
         has_active_sp: bool,
+        disulfide_anchor: DisulfideSidednessAnchor,
     ) -> MembraneNTermTopology {
         if has_active_sp {
             return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
@@ -303,38 +510,110 @@ impl PvTopoSpineCache {
         let Some(first_tm) = tm_spans.first() else {
             return MembraneNTermTopology::Indeterminate;
         };
+        if let Some(anchored) = disulfide_anchor.resolve_topology() {
+            return anchored;
+        }
+        if self.orientation_posteriors_q8.len() != self.state_path.len()
+            || self.orientation_posteriors_q8.is_empty()
+        {
+            return MembraneNTermTopology::Indeterminate;
+        }
         let s0 = usize::from(first_tm.start_1based().saturating_sub(1)).min(self.state_path.len());
         let e0 = usize::from(first_tm.end_1based()).min(self.state_path.len());
-        // First inspect the directed CRF crossing orientation inside TM1 itself.
+        // Primary: inspect strictly directed CRF crossing positions inside TM1 (`s0..e0`),
+        // ignoring opposite-side loop overhang residues contributed by RM-177 slab boundaries.
         let mut in_to_out = 0usize;
         let mut out_to_in = 0usize;
-        for &st in &self.state_path[s0..e0] {
+        let mut sum_tm_in_to_out_q8 = 0u64;
+        let mut sum_tm_out_to_in_q8 = 0u64;
+        let mut directed_count = 0u64;
+        for t in s0..e0 {
+            let st = self.state_path[t];
             match st {
-                CrfState::AlphaTmInToOut | CrfState::BetaOmpInToOut => in_to_out += 1,
-                CrfState::AlphaTmOutToIn | CrfState::BetaOmpOutToIn => out_to_in += 1,
+                CrfState::AlphaTmInToOut | CrfState::BetaOmpInToOut => {
+                    in_to_out += 1;
+                    directed_count += 1;
+                    let q = self.orientation_posteriors_q8[t];
+                    sum_tm_in_to_out_q8 += u64::from(q.tm_in_to_out);
+                    sum_tm_out_to_in_q8 += u64::from(q.tm_out_to_in);
+                }
+                CrfState::AlphaTmOutToIn | CrfState::BetaOmpOutToIn => {
+                    out_to_in += 1;
+                    directed_count += 1;
+                    let q = self.orientation_posteriors_q8[t];
+                    sum_tm_in_to_out_q8 += u64::from(q.tm_in_to_out);
+                    sum_tm_out_to_in_q8 += u64::from(q.tm_out_to_in);
+                }
                 _ => {}
             }
         }
-        if in_to_out > out_to_in {
-            return MembraneNTermTopology::CytosolicInside;
+        if in_to_out != out_to_in && directed_count > 0 {
+            let (cand, sum_q8) = if in_to_out > out_to_in {
+                (MembraneNTermTopology::CytosolicInside, sum_tm_in_to_out_q8)
+            } else {
+                (
+                    MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+                    sum_tm_out_to_in_q8,
+                )
+            };
+            return Self::accept_orientation_above_floor(cand, sum_q8, directed_count);
         }
-        if out_to_in > in_to_out {
-            return MembraneNTermTopology::LumenalOrPeriplasmicOutside;
+        // Fallback: vote over cargo-frame CRF loop states preceding TM1 (`cargo_start..s0`),
+        // excluding stripped N-tag prefix (`0..cargo_offset_in_eval`).
+        let cargo_start = usize::from(self.cargo_offset_in_eval).min(s0);
+        if cargo_start >= s0 {
+            return MembraneNTermTopology::Indeterminate;
         }
-        // Fallback: vote over CRF loop states preceding TM1 (`0..s0`).
         let mut inside = 0usize;
         let mut outside = 0usize;
-        for &st in &self.state_path[..s0] {
-            match st {
+        let mut sum_loop_in_q8 = 0u64;
+        let mut sum_loop_out_q8 = 0u64;
+        let mut loop_count = 0u64;
+        for t in cargo_start..s0 {
+            match self.state_path[t] {
                 CrfState::Inside | CrfState::OmpPeriplasm => inside += 1,
                 CrfState::Outside | CrfState::OmpOutside | CrfState::SecSpi => outside += 1,
                 _ => {}
             }
+            let q = self.orientation_posteriors_q8[t];
+            sum_loop_in_q8 += u64::from(q.loop_in);
+            sum_loop_out_q8 += u64::from(q.loop_out);
+            loop_count += 1;
         }
         match inside.cmp(&outside) {
-            std::cmp::Ordering::Greater => MembraneNTermTopology::CytosolicInside,
-            std::cmp::Ordering::Less => MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            std::cmp::Ordering::Greater => Self::accept_orientation_above_floor(
+                MembraneNTermTopology::CytosolicInside,
+                sum_loop_in_q8,
+                loop_count,
+            ),
+            std::cmp::Ordering::Less => Self::accept_orientation_above_floor(
+                MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+                sum_loop_out_q8,
+                loop_count,
+            ),
             std::cmp::Ordering::Equal => MembraneNTermTopology::Indeterminate,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn accept_orientation_above_floor(
+        candidate: MembraneNTermTopology,
+        sum_q8: u64,
+        count: u64,
+    ) -> MembraneNTermTopology {
+        if count == 0 {
+            return MembraneNTermTopology::Indeterminate;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "sum_q8 <= 255 * 65_535 < 2^24 and count <= 65_535 < 2^24, both exact in f32"
+        )]
+        let mean_p = (sum_q8 as f32) / ((count as f32) * 255.0);
+        if mean_p.is_finite() && mean_p >= PVTOPO_ORIENTATION_MIN_CONFIDENCE {
+            candidate
+        } else {
+            MembraneNTermTopology::Indeterminate
         }
     }
 

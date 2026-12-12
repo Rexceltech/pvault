@@ -23,24 +23,25 @@ use pvault_core::biophysics::pvvep::{
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
-    CompartmentRedoxRegime, ConstructBatchRankEntry, ConstructFitnessSummary,
-    ConstructMutationEvent, DisulfideBreakSite, DisulfideRedoxState, DmsSingleMutantEntry,
-    DmsWindowTarget, EffectClassStructuralGuards, ExplicitParentEditAlignment, FitnessScope,
-    FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite, Indel3dContext,
-    MIN_BATCH_CLADE_HOMOLOGY_PCT, MsaFusionContext, MutationalEffectClass,
-    MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy, PrimaryEditCandidate,
-    PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker, Residue3dSiteEntry,
-    ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability, SiteTrackFrameSpan,
-    UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask, clean_zero_f32,
-    compute_cand_delta_mass_da_with_redox, compute_pairwise_indel_consistent_identity,
+    ChromophoreTriadCheckMode, CompartmentRedoxRegime, ConstructBatchRankEntry,
+    ConstructFitnessSummary, ConstructMutationEvent, DisulfideBreakSite, DisulfideRedoxState,
+    DmsSingleMutantEntry, DmsWindowTarget, EffectClassStructuralGuards,
+    ExplicitParentEditAlignment, FitnessScope, FitnessSource, HoistedClusterEpistasisTable,
+    Indel3dAtomSite, Indel3dContext, MIN_BATCH_CLADE_HOMOLOGY_PCT, MsaFusionContext,
+    MutationalEffectClass, MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy,
+    PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker,
+    Residue3dSiteEntry, ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability,
+    SiteTrackFrameSpan, UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask,
+    clean_zero_f32, compute_cand_delta_mass_da_with_redox,
+    compute_pairwise_indel_consistent_identity,
     count_distinct_broken_intrachain_disulfides_aligned, detect_batch_multi_mutant_mode,
     effective_dms_top_k, finalize_dms_redox_cys_note, min_batch_aligned_cols,
     monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
     project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
-    resolve_batch_site_annotation, score_analytical_indel_edit_bits, scored_batch_rank_entry,
-    site_track_offset0_aligned, sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles,
-    strip_non_homologous_terminal_cassette_detailed, unscored_batch_rank_entry,
-    validate_batch_construct_seqs, validate_dms_window_span,
+    resolve_batch_site_annotation_with_chromophore, score_analytical_indel_edit_bits,
+    scored_batch_rank_entry, site_track_offset0_aligned, sort_and_rank_batch_entries,
+    sort_truncate_and_rank_dms_singles, strip_non_homologous_terminal_cassette_detailed,
+    unscored_batch_rank_entry, validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
     CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1, ConstructSpan1,
@@ -1785,6 +1786,7 @@ pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
 /// Result of scoring a single construct against a cached [`PvvepProteinLandscape`].
 pub(super) struct PvvepSingleScoredResult {
     pub(crate) summary: ConstructFitnessSummary,
+    pub(crate) evo_indep_bits: Option<f32>,
     pub(crate) evo_total_bits: Option<f32>,
     pub(crate) stage2_guards: EffectClassStructuralGuards,
 }
@@ -1832,6 +1834,7 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
             },
+            evo_indep_bits: has_evo.then_some(0.0),
             evo_total_bits: has_evo.then_some(0.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         });
@@ -1875,6 +1878,7 @@ fn score_single_construct_on_landscape(
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
             },
+            evo_indep_bits: landscape.has_evo().then_some(0.0),
             evo_total_bits: landscape.has_evo().then_some(0.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         }),
@@ -1920,6 +1924,7 @@ fn score_single_construct_on_landscape(
                     fitness_scope: None,
                     unscored_out_of_domain_positions: Vec::new(),
                 },
+                evo_indep_bits: scored.evo_indep_bits,
                 evo_total_bits: scored.evo_total_bits,
                 stage2_guards: guards,
             })
@@ -1947,6 +1952,7 @@ fn score_single_construct_on_landscape(
                     fitness_scope: None,
                     unscored_out_of_domain_positions: Vec::new(),
                 },
+                evo_indep_bits: landscape.has_evo().then_some(total_bits),
                 evo_total_bits: landscape.has_evo().then_some(total_bits),
                 stage2_guards: EffectClassStructuralGuards::EMPTY,
             })
@@ -3252,6 +3258,83 @@ fn score_single_batch_entry(
     }
 }
 
+/// Applies apo-barrel 3D abstention for batch substitutions whose mutated sites all disrupt a
+/// `COVALENT_PTM_CHROMOPHORE` triad (`INV-W11B-GFP-TRIAD-GUARD-4`):
+/// - When Evo/MSA is active & finite, clears `struct3d_delta_e` to `None` and restores exact
+///   unblended `delta_e_indep + delta_e_epistatic == delta_e_total` so triad-breaking mutations
+///   (`Y66A`, `G67A`) retain strongly deleterious ranking and returns `true`.
+/// - When Evo/MSA is absent (`Pvvep3dOnly`), returns `false` so the caller fails closed to
+///   `UnscoredOutsideCoverage` without leaking a rejected apo-barrel 3D score.
+#[must_use]
+fn apply_batch_chromophore_triad_abstention(scored: &mut LandscapeSubScore) -> bool {
+    if let (Some(evo_indep), Some(evo_tot)) = (
+        scored.evo_indep_bits.filter(|v| v.is_finite()),
+        scored.evo_total_bits.filter(|v| v.is_finite()),
+    ) {
+        scored.struct3d_delta_e = None;
+        scored.delta_e_indep = evo_indep;
+        scored.delta_e_epistatic =
+            PvvepProteinLandscape::f64_to_clean_f32(f64::from(evo_tot) - f64::from(evo_indep));
+        scored.delta_e_total = evo_tot;
+        true
+    } else {
+        false
+    }
+}
+
+fn collect_sorted_batch_unscored_positions(
+    cassette_edit_positions: &[ConstructPos1],
+    cargo_offset0: usize,
+    muts: impl Iterator<Item = usize>,
+) -> Vec<ConstructPos1> {
+    let mut unscored_positions: Vec<ConstructPos1> = cassette_edit_positions.to_vec();
+    unscored_positions
+        .extend(muts.filter_map(|p| ConstructPos1::try_from_usize(cargo_offset0 + p + 1)));
+    unscored_positions.sort_unstable();
+    unscored_positions.dedup();
+    unscored_positions
+}
+
+fn score_batch_sub_with_chromophore_guard(
+    ctx: &BatchEntrySharedCtx<'_>,
+    cand: &BatchCandidateView<'_>,
+    muts: &[(usize, u8)],
+    guards: EffectClassStructuralGuards,
+    triad_mode: ChromophoreTriadCheckMode<'_>,
+) -> Option<LandscapeSubScore> {
+    let all_muts_disrupt_chromophore = guards.hits_covalent_ptm_gap()
+        && cand.cassette_edit_positions.is_empty()
+        && ctx.inp.site_track.is_some_and(|track| {
+            track.all_events_hit_disrupted_chromophore_triad_aligned(
+                cand.events,
+                ctx.track_span.raw_parent_len,
+                ctx.track_span.cargo_offset0,
+                ctx.track_span.cargo_len,
+                triad_mode,
+            )
+        });
+    ctx.inp
+        .landscape
+        .score_substitutions(muts)
+        .and_then(|mut s| {
+            if all_muts_disrupt_chromophore && !apply_batch_chromophore_triad_abstention(&mut s) {
+                return None;
+            }
+            Some(s)
+        })
+}
+
+fn collect_unmodeled_3d_batch_sites(
+    landscape: &PvvepProteinLandscape,
+    cargo_offset0: usize,
+    muts: &[(usize, u8)],
+) -> Vec<ConstructPos1> {
+    muts.iter()
+        .filter(|&&(p, _)| landscape.is_site_unmodeled_3d(p))
+        .filter_map(|&(p, _)| ConstructPos1::try_from_usize(cargo_offset0 + p + 1))
+        .collect()
+}
+
 fn score_batch_substitution_entry(
     ctx: &BatchEntrySharedCtx<'_>,
     cand: BatchCandidateView<'_>,
@@ -3264,28 +3347,33 @@ fn score_batch_substitution_entry(
             .saturating_add(cand.cassette_edit_positions.len()),
     )
     .unwrap_or(u16::MAX);
-    let site_annotation = resolve_batch_site_annotation(
+    let triad_mode = ChromophoreTriadCheckMode::BatchParentTrack {
+        parent_cargo_residues: ref_res,
+        cargo_offset0: ctx.track_span.cargo_offset0,
+        cargo_subs: muts,
+    };
+    let site_annotation = resolve_batch_site_annotation_with_chromophore(
         ctx.inp.site_track,
         cand.events,
         total_mutated_sites,
         ctx.track_span,
+        triad_mode,
     );
-    let unmodeled_3d_sites: Vec<ConstructPos1> = muts
-        .iter()
-        .filter(|&&(p, _)| landscape.is_site_unmodeled_3d(p))
-        .filter_map(|&(p, _)| ConstructPos1::try_from_usize(ctx.track_span.cargo_offset0 + p + 1))
-        .collect();
-    let has_template_mismatch = muts
-        .iter()
-        .any(|&(p, _)| landscape.is_site_template_mismatch(p));
+    let unmodeled_3d_sites =
+        collect_unmodeled_3d_batch_sites(landscape, ctx.track_span.cargo_offset0, muts);
     let ultra_viol = count_ultraconserved_violations(ctx, muts, &[]);
-    let Some(scored) = landscape.score_substitutions(muts) else {
-        let mut unscored_positions: Vec<ConstructPos1> = cand.cassette_edit_positions.to_vec();
-        unscored_positions.extend(muts.iter().filter_map(|&(p, _)| {
-            ConstructPos1::try_from_usize(ctx.track_span.cargo_offset0 + p + 1)
-        }));
-        unscored_positions.sort_unstable();
-        unscored_positions.dedup();
+    let Some(scored) = score_batch_sub_with_chromophore_guard(
+        ctx,
+        &cand,
+        muts,
+        site_annotation.guards,
+        triad_mode,
+    ) else {
+        let unscored_positions = collect_sorted_batch_unscored_positions(
+            cand.cassette_edit_positions,
+            ctx.track_span.cargo_offset0,
+            muts.iter().map(|&(p, _)| p),
+        );
         return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
             construct_idx: cand.construct_idx,
             construct_label: cand.construct_label,
@@ -3295,29 +3383,25 @@ fn score_batch_substitution_entry(
             unscored_positions,
             delta_mass_da: cand.delta_mass_da,
             unmodeled_3d_sites,
-            has_template_mismatch_abstained: has_template_mismatch,
+            has_template_mismatch_abstained: muts
+                .iter()
+                .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
             site_annotation,
         });
     };
-    let mut unscored_positions: Vec<ConstructPos1> = cand.cassette_edit_positions.to_vec();
-    unscored_positions.extend(
+    let unscored_positions = collect_sorted_batch_unscored_positions(
+        cand.cassette_edit_positions,
+        ctx.track_span.cargo_offset0,
         muts.iter()
             .filter(|&&(p, _)| !landscape.can_score_site(p))
-            .filter_map(|&(p, _)| {
-                ConstructPos1::try_from_usize(ctx.track_span.cargo_offset0 + p + 1)
-            }),
+            .map(|&(p, _)| p),
     );
-    unscored_positions.sort_unstable();
-    unscored_positions.dedup();
     let scored_edit_count = total_mutated_sites
         .saturating_sub(u16::try_from(unscored_positions.len()).unwrap_or(u16::MAX));
-    let guards = if landscape.fitness_source == FitnessSource::PvvepDual3dEvo
-        && !unmodeled_3d_sites.is_empty()
-    {
-        site_annotation.guards.with_unmodeled_3d_gap()
-    } else {
-        site_annotation.guards
-    };
+    let mut guards = site_annotation.guards;
+    if landscape.fitness_source == FitnessSource::PvvepDual3dEvo && !unmodeled_3d_sites.is_empty() {
+        guards = guards.with_unmodeled_3d_gap();
+    }
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.delta_e_total,
         msa_total_delta_e: scored.evo_total_bits,
@@ -3403,9 +3487,22 @@ fn select_batch_substitution_primary_edit(
         let Some(alt) = Residue::from_u8(alt_u8) else {
             continue;
         };
-        let Some(site) = landscape.score_substitutions(&[(pos, alt_u8)]) else {
+        let Some(mut site) = landscape.score_substitutions(&[(pos, alt_u8)]) else {
             continue;
         };
+        if combined.struct3d_delta_e.is_none()
+            && landscape.has_3d()
+            && let (Some(evo_indep), Some(evo_tot)) = (
+                site.evo_indep_bits.filter(|v| v.is_finite()),
+                site.evo_total_bits.filter(|v| v.is_finite()),
+            )
+        {
+            site.struct3d_delta_e = None;
+            site.delta_e_indep = evo_indep;
+            site.delta_e_epistatic =
+                PvvepProteinLandscape::f64_to_clean_f32(f64::from(evo_tot) - f64::from(evo_indep));
+            site.delta_e_total = evo_tot;
+        }
         tracker.observe(PrimaryEditCandidate::Substitution {
             ref_aa: ref_res[pos],
             pos: pos1,
@@ -3602,16 +3699,21 @@ fn score_batch_indel_entry(
     let cargo_offset0 = ctx.track_span.cargo_offset0;
     let total_mutated_sites = mutated_positions
         .saturating_add(u16::try_from(cand.cassette_edit_positions.len()).unwrap_or(u16::MAX));
-    let site_annotation = resolve_batch_site_annotation(
-        ctx.inp.site_track,
-        cand.events,
-        total_mutated_sites,
-        ctx.track_span,
-    );
     let DecomposedBatchIndelEdits { subs, gap_edits } = decompose_indel_or_mixed_edits(
         &landscape.ref_residues,
         cand.cand_res,
         cand.explicit_cargo_pairs,
+    );
+    let site_annotation = resolve_batch_site_annotation_with_chromophore(
+        ctx.inp.site_track,
+        cand.events,
+        total_mutated_sites,
+        ctx.track_span,
+        ChromophoreTriadCheckMode::BatchParentTrack {
+            parent_cargo_residues: &landscape.ref_residues,
+            cargo_offset0,
+            cargo_subs: &subs,
+        },
     );
     let unmodeled_3d_sites: Vec<ConstructPos1> = subs
         .iter()

@@ -302,10 +302,11 @@ pub use self::potts::*;
 pub use self::pvep_wire::*;
 pub use self::site_context::{
     BatchEvalResult, BatchLeaderboardMeta, BatchMultiMutantMode, BatchOutlierKind,
-    BatchStruct3dStatus, BatchVariantStatus, ConstructMutationEvent, MAX_SITE_CTX_SITES,
-    PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass, ResidueDsspClass, Site1dFlags,
-    SiteLigandPrefix, SmallAsciiTag, count_distinct_broken_intrachain_disulfides_aligned,
-    format_bounded_site_context, site_track_offset0_aligned,
+    BatchStruct3dStatus, BatchVariantStatus, ChromophoreTriadCheckMode, ConstructMutationEvent,
+    MAX_SITE_CTX_SITES, PerResidue3dSiteTrack, Residue3dSiteEntry, ResidueBurialClass,
+    ResidueDsspClass, Site1dFlags, SiteLigandPrefix, SmallAsciiTag,
+    count_distinct_broken_intrachain_disulfides_aligned, format_bounded_site_context,
+    is_gfp_chromophore_triplet, site_track_offset0_aligned,
 };
 pub use self::site_reliability::{
     ADAPTIVE_FUSION_LONG_COIL_MIN_LEN, ADAPTIVE_FUSION_NEFF_HALF_SAT,

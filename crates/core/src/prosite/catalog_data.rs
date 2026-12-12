@@ -6,7 +6,7 @@
 use super::catalog::{CuratedMotifEntry, MotifCategory, PrositeCatalogEntry};
 
 /// `90` curated biological, construct-engineering, cleavage, trafficking, `SLiM`, and 3Di motifs.
-pub static CURATED_MOTIFS: [CuratedMotifEntry; 89] = [
+pub static CURATED_MOTIFS: [CuratedMotifEntry; 90] = [
     CuratedMotifEntry {
         id: "walker_a",
         category: MotifCategory::Catalytic,
@@ -158,6 +158,14 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 89] = [
         pattern: "H-D-[LIVMFY]-x-H-x-[AG]-x(2)-[NQ]-x-[LIVMFY]",
         prosite_accession: Some("PS00126"),
         description: "Metal-dependent HD-domain 3',5'-cyclic nucleotide phosphodiesterase catalytic His-Asp dyad (PROSITE PS00126)",
+    },
+    CuratedMotifEntry {
+        id: "beta_lactamase_a_omega",
+        category: MotifCategory::Catalytic,
+        name: "Class-A Beta-Lactamase Omega-Loop Glu166 Active Site",
+        pattern: "[DE]-R-[WYF]-E-[PT]-[DEQ]-L-N",
+        prosite_accession: None,
+        description: "Ambler class-A beta-lactamase omega-loop deacylation general-base Glu166/Asn170 catalytic motif (Ambler 1980; Matagne et al. 1998)",
     },
     CuratedMotifEntry {
         id: "radical_sam_cxxxcyyc",

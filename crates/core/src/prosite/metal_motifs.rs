@@ -739,7 +739,7 @@ pub fn extract_curated_structural_metal_clusters(
 /// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
 /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
 /// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
-/// fixed 89-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
+/// fixed 90-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
 fn append_nifq_mofes_raw_candidates(residues: &[Residue], out: &mut Vec<RawMetalCandidateSpan>) {
     let n = residues.len();
     if n < 24 {

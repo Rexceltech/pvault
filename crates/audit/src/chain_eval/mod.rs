@@ -171,6 +171,9 @@ pub(crate) struct ChainHomologyStage2 {
     pub(crate) anchor: ResolvedClusterAnchor,
     pub(crate) fitness_outcome: FitnessEvalOutcome,
     pub(crate) domain_evo_cache: Vec<CachedDomainEvoEntry>,
+    /// Parent-anchored primary 3D template resolved strictly when `explicit_parent.is_some()` and
+    /// `explicit_parent.residues != cargo_chain.residues` (`INV-W11B-PARENT-FITNESS-3D-SSOT-3`).
+    pub(crate) parent_fitness_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
 }
 
 /// **Stage 3** read-only producer output: 3.1 Admission + Per-Domain Holo + `.pdom` Backfill +
@@ -942,10 +945,35 @@ pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
     (override_fusion.loops, n_term_topo)
 }
 
+fn compute_stage3_disulfide_sidedness_anchor(
+    input: &SingleChainAuditInput<'_>,
+    stage3: &ChainStructureStage3,
+    sorted_tm_spans: &[ConstructSpan1],
+) -> pvtopo::DisulfideSidednessAnchor {
+    let Some(surf) = stage3.structural_model.surface_audit.as_ref() else {
+        return pvtopo::DisulfideSidednessAnchor::None;
+    };
+    if surf.disulfide_pairs.is_empty() || sorted_tm_spans.is_empty() {
+        return pvtopo::DisulfideSidednessAnchor::None;
+    }
+    let redox_policy = crate::cys_partition::RedoxCxxcPolicy::resolve_from_stage3(
+        &stage3.final_pdom.spans,
+        &stage3.structural_model.verified_3d_cofactors,
+        &input.spine.matched_motifs,
+        &input.chain.residues,
+    );
+    pvtopo::evaluate_disulfide_sidedness_anchor(
+        &surf.disulfide_pairs,
+        sorted_tm_spans,
+        &surf.metal_coordinated_residues,
+        redox_policy,
+    )
+}
+
 fn evaluate_loop_sidedness_for_chain<'a>(
     input: &SingleChainAuditInput<'a>,
     frame: CargoToExpressedFrame,
-    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+    stage3: &ChainStructureStage3,
     rescued_tm_spans: &[ConstructSpan1],
     resolved_sp: ResolvedSignalPeptide,
     tm_3d_cache: &mut Option<spine::Tm3dChainEvalCache<'a>>,
@@ -953,16 +981,29 @@ fn evaluate_loop_sidedness_for_chain<'a>(
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
     MembraneNTermTopology,
 ) {
+    let topology_spans = stage3.topology_spans.as_slice();
+    let mut tm_spans: Vec<ConstructSpan1> = topology_spans
+        .iter()
+        .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|ts| ts.span)
+        .collect();
+    tm_spans.sort_unstable_by_key(|s| (s.start_1based(), s.end_1based()));
+    let disulfide_anchor = compute_stage3_disulfide_sidedness_anchor(input, stage3, &tm_spans);
+
     if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
-        let tm_spans: Vec<ConstructSpan1> = topology_spans
-            .iter()
-            .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
-            .map(|ts| ts.span)
-            .collect();
         return (
             Vec::new(),
-            pvtopo.n_term_membrane_topology(&tm_spans, resolved_sp.is_active()),
+            pvtopo.n_term_membrane_topology(&tm_spans, resolved_sp.is_active(), disulfide_anchor),
         );
+    }
+    if resolved_sp.is_active() {
+        return (
+            Vec::new(),
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+        );
+    }
+    if let Some(anchored) = disulfide_anchor.resolve_topology() {
+        return (Vec::new(), anchored);
     }
     let cargo_sp_end0 = compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len());
     let (base_loops, base_n_term_topo) = spine::evaluate_chain_tm_loop_sidedness_posteriors(
@@ -1003,7 +1044,7 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
     let (_, raw_membrane_n_term_topology) = evaluate_loop_sidedness_for_chain(
         input,
         stage1.frame,
-        &stage3.topology_spans,
+        stage3,
         &stage1.rescued_tm_spans,
         stage1.resolved_sp,
         &mut stage1.tm_3d_cache,
@@ -2216,6 +2257,7 @@ fn finalize_explicit_parent_mismatch_outcome(
         FitnessEvalOutcome::Scored { .. }
         | FitnessEvalOutcome::ExplicitParentMismatch(_)
         | FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain { .. }
+        | FitnessEvalOutcome::AbstainedCovalentPtmGap3dOnly { .. }
         | FitnessEvalOutcome::AbstainedLowCoverage { .. } => return,
         FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id,
@@ -2576,41 +2618,175 @@ pub(crate) fn collect_parent_frame_template_structural_guards(
     guards
 }
 
+/// Closed 1-byte post-reconciliation action returned by
+/// [`reconcile_single_construct_structural_guards_core`] (`INV-W11B-GFP-TRIAD-GUARD-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SingleGuardReconcileAction {
+    /// Keep `FitnessEvalOutcome::Scored` with updated `summary` and `verdict`.
+    KeepScored = 1,
+    /// All mutated sites disrupt a covalent PTM chromophore triad under `Pvvep3dOnly` (no Evo/MSA
+    /// available): fail closed to `FitnessEvalOutcome::AbstainedCovalentPtmGap3dOnly`.
+    AbstainCovalentPtmGap3dOnly = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SingleGuardReconcileAction>() == 1);
+
+/// Evaluates parent-frame chromophore triad disruption across `parent_fitness_3d` and admitted
+/// `domains`, returning `(any_parent_triad_disrupted, all_parent_edits_inside_disrupted_triads)`
+/// (`INV-W11B-GFP-TRIAD-GUARD-4`, covering parent chromophore deletions like `Y66del` and
+/// cross-template parity when `parent_fitness_3d` differs from the construct surface template).
+fn evaluate_parent_frame_chromophore_triad_disruption(
+    expressed: &[Residue],
+    parent: &[Residue],
+    parent_mut_or_del_pos0: &[usize],
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    parent_fitness_3d: Option<&PrecomputedCluster3d>,
+    has_gfp_family: bool,
+) -> (bool, bool) {
+    use pvault_core::epistasis::is_gfp_chromophore_triplet;
+    use pvault_core::types::{FrameProjection, Pos0};
+
+    if parent.len() < 5 || parent_mut_or_del_pos0.is_empty() {
+        return (false, false);
+    }
+    let mut triad_starts: Vec<usize> = Vec::new();
+    if let Some(p3d) = parent_fitness_3d {
+        triad_starts.extend(
+            crate::surface_and_rescue::collect_parent_chromophore_triad_starts_from_template(
+                parent,
+                p3d,
+                has_gfp_family,
+            ),
+        );
+    }
+    for dom in domains {
+        if parent_fitness_3d.is_some_and(|p| p.chain_id() == dom.template.chain_id()) {
+            continue;
+        }
+        triad_starts.extend(
+            crate::surface_and_rescue::collect_parent_chromophore_triad_starts_from_template(
+                parent,
+                &dom.template,
+                has_gfp_family,
+            ),
+        );
+    }
+    triad_starts.sort_unstable();
+    triad_starts.dedup();
+    if triad_starts.is_empty() {
+        return (false, false);
+    }
+    let p2e = FrameProjection::<Construct, Construct>::build(parent, expressed);
+    let mut disrupted: Vec<usize> = Vec::new();
+    for p0 in triad_starts {
+        let hit = (p0..=p0 + 2).any(|p| parent_mut_or_del_pos0.binary_search(&p).is_ok());
+        if !hit {
+            continue;
+        }
+        let preserved = match (
+            p2e.project_raw_0based(p0).map(Pos0::as_usize),
+            p2e.project_raw_0based(p0 + 1).map(Pos0::as_usize),
+            p2e.project_raw_0based(p0 + 2).map(Pos0::as_usize),
+        ) {
+            (Some(e0), Some(e1), Some(e2))
+                if e1 == e0.saturating_add(1)
+                    && e2 == e0.saturating_add(2)
+                    && e2 < expressed.len() =>
+            {
+                is_gfp_chromophore_triplet(expressed[e0], expressed[e1], expressed[e2])
+            }
+            _ => false,
+        };
+        if !preserved {
+            disrupted.push(p0);
+        }
+    }
+    if disrupted.is_empty() {
+        return (false, false);
+    }
+    let all_edits_in_disrupted = parent_mut_or_del_pos0
+        .iter()
+        .all(|&p| disrupted.iter().any(|&t0| p >= t0 && p <= t0 + 2));
+    (true, all_edits_in_disrupted)
+}
+
 /// Cohesive immutable input bundle for [`reconcile_single_construct_structural_guards_core`].
 pub(crate) struct SingleConstructGuardReconcileInput<'a> {
     pub(crate) expressed: &'a [Residue],
     pub(crate) parent: &'a [Residue],
     pub(crate) site_track: &'a pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
+    pub(crate) parent_fitness_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) has_gfp_family: bool,
+    pub(crate) unblended_msa_indep: Option<f32>,
     pub(crate) unblended_msa_total: Option<f32>,
     pub(crate) stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
 
+/// Restores unblended Evo/MSA fitness (or returns `AbstainCovalentPtmGap3dOnly` under `Pvvep3dOnly`
+/// / absent Evo/MSA) when all mutated sites lie inside a disrupted `PF01353` chromophore triad
+/// (`INV-W11B-GFP-TRIAD-GUARD-4`).
+fn apply_single_construct_chromophore_abstention(
+    inp: &SingleConstructGuardReconcileInput<'_>,
+    summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
+) -> SingleGuardReconcileAction {
+    use pvault_core::epistasis::{FitnessSource, clean_zero_f32};
+
+    let fitness_source = summary
+        .fitness_source
+        .unwrap_or(FitnessSource::AnalyticalMsaFallback);
+    if fitness_source == FitnessSource::Pvvep3dOnly || inp.unblended_msa_total.is_none() {
+        return SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly;
+    }
+    summary.struct3d_delta_e = None;
+    if let Some(evo_tot) = inp.unblended_msa_total.filter(|v| v.is_finite()) {
+        let evo_indep = inp
+            .unblended_msa_indep
+            .filter(|v| v.is_finite())
+            .unwrap_or(evo_tot);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "difference of two finite f32 MSA bit-scores fits cleanly in finite f32"
+        )]
+        let evo_epi = clean_zero_f32((f64::from(evo_tot) - f64::from(evo_indep)) as f32);
+        summary.delta_e_indep = evo_indep;
+        summary.delta_e_epistatic = evo_epi;
+        summary.delta_e_total = evo_tot;
+    }
+    SingleGuardReconcileAction::KeepScored
+}
+
 /// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap_core`] and
 /// Stage-4 [`reconcile_single_construct_structural_guards`] (`A6`, `INV-W4A-3`,
-/// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+/// `INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
 pub(crate) fn reconcile_single_construct_structural_guards_core(
     inp: &SingleConstructGuardReconcileInput<'_>,
     summary: &mut pvault_core::epistasis::ConstructFitnessSummary,
     verdict: &mut outcomes::FitnessVerdict,
-) {
+) -> SingleGuardReconcileAction {
     use pvault_core::epistasis::{
-        EffectClassStructuralGuards, FitnessSource, MutationalEffectClass,
-        MutationalEffectClassInput, Site1dFlags, apply_3d_disulfide_break_penalty,
+        ChromophoreTriadCheckMode, EffectClassStructuralGuards, FitnessSource,
+        MutationalEffectClass, MutationalEffectClassInput, apply_3d_disulfide_break_penalty,
     };
 
     if summary.mutated_positions == 0 {
-        return;
+        return SingleGuardReconcileAction::KeepScored;
     }
     let (core_muts, parent_mut_or_del_pos0) =
         extract_aligned_core_and_parent_edits(inp.expressed, inp.parent);
+    let triad_mode = ChromophoreTriadCheckMode::ExpressedConstructTrack {
+        expressed_residues: inp.expressed,
+    };
     let site_track_guards = if !inp.site_track.is_empty() && !core_muts.events.is_empty() {
-        inp.site_track.extract_structural_guards_for_events(
-            &core_muts.events,
-            inp.expressed.len(),
-            0,
-            inp.expressed.len(),
-        )
+        inp.site_track
+            .extract_structural_guards_for_events_with_mode(
+                &core_muts.events,
+                inp.expressed.len(),
+                0,
+                inp.expressed.len(),
+                triad_mode,
+            )
     } else {
         EffectClassStructuralGuards::EMPTY
     };
@@ -2619,30 +2795,47 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
         &parent_mut_or_del_pos0,
         inp.domains,
     );
-    let guards = inp
+    let (parent_triad_disrupted, all_parent_edits_in_disrupted_triad) =
+        evaluate_parent_frame_chromophore_triad_disruption(
+            inp.expressed,
+            inp.parent,
+            &parent_mut_or_del_pos0,
+            inp.domains,
+            inp.parent_fitness_3d,
+            inp.has_gfp_family,
+        );
+    let mut guards = inp
         .stage2_guards
         .union(site_track_guards)
         .union(parent_template_guards);
+    if parent_triad_disrupted {
+        guards = guards.with_covalent_ptm_gap();
+    }
     if !guards.breaks_3d_disulfide()
         && !guards.hits_covalent_ptm_gap()
         && !guards.hits_metal_ligand()
         && !guards.hits_active_site()
     {
-        return;
+        return SingleGuardReconcileAction::KeepScored;
     }
-    if guards.hits_covalent_ptm_gap()
-        && !core_muts.has_internal_deletion
+    let track_all_disrupted = !core_muts.has_internal_deletion
         && !inp.site_track.is_empty()
         && !core_muts.events.is_empty()
-        && inp.site_track.all_events_hit_site_flag_aligned(
-            &core_muts.events,
-            inp.expressed.len(),
-            0,
-            inp.expressed.len(),
-            Site1dFlags::COVALENT_PTM_CHROMOPHORE,
-        )
+        && inp
+            .site_track
+            .all_events_hit_disrupted_chromophore_triad_aligned(
+                &core_muts.events,
+                inp.expressed.len(),
+                0,
+                inp.expressed.len(),
+                triad_mode,
+            );
+    if guards.hits_covalent_ptm_gap()
+        && (track_all_disrupted || all_parent_edits_in_disrupted_triad)
+        && apply_single_construct_chromophore_abstention(inp, summary)
+            == SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly
     {
-        summary.struct3d_delta_e = None;
+        return SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly;
     }
     if guards.breaks_3d_disulfide() {
         summary.delta_e_total = apply_3d_disulfide_break_penalty(summary.delta_e_total);
@@ -2660,6 +2853,7 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
         },
     ));
     *verdict = outcomes::FitnessVerdict::from_evaluated_summary(summary);
+    SingleGuardReconcileAction::KeepScored
 }
 
 /// Pure reconciliation kernel retained for existing `CovalentPtmGap` unit tests (`A6`, `INV-W4A-3`).
@@ -2674,22 +2868,26 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
     let fitness_source = summary
         .fitness_source
         .unwrap_or(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback);
-    let msa_total = (fitness_source != pvault_core::epistasis::FitnessSource::Pvvep3dOnly
+    let msa_indep = (fitness_source != pvault_core::epistasis::FitnessSource::Pvvep3dOnly
         && summary.delta_e_indep.is_finite())
-    .then(|| {
+    .then_some(summary.delta_e_indep);
+    let msa_total = msa_indep.map(|indep| {
         let epi = if summary.delta_e_epistatic.is_finite() {
             summary.delta_e_epistatic
         } else {
             0.0
         };
-        summary.delta_e_indep + epi
+        indep + epi
     });
-    reconcile_single_construct_structural_guards_core(
+    let _ = reconcile_single_construct_structural_guards_core(
         &SingleConstructGuardReconcileInput {
             expressed,
             parent,
             site_track,
             domains: &[],
+            parent_fitness_3d: None,
+            has_gfp_family: false,
+            unblended_msa_indep: msa_indep,
             unblended_msa_total: msa_total,
             stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
         },
@@ -2702,37 +2900,55 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
 /// `DISULFIDE_BREAK`, `METAL_LIGAND`, `COVALENT_PTM_GAP`, preserved `UNMODELED_3D_GAP`) against
 /// both the expressed-frame `site_track` and parent-frame template/motif facts, refreshing
 /// [`outcomes::FitnessVerdict`] in lockstep (`A6`, `INV-W4A-3`,
-/// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+/// `INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
 fn reconcile_single_construct_structural_guards(
     input: &SingleChainAuditInput<'_>,
     structural_model: &ChainStructuralModel,
-    fitness_outcome: &mut FitnessEvalOutcome,
+    domains_and_linkers: &super::linkers_orthologs::ChainDomainsAndLinkers,
+    stage2: &mut ChainHomologyStage2,
 ) {
     let Some(explicit_parent) = input.explicit_parent else {
         return;
     };
-    let FitnessEvalOutcome::Scored {
-        summary,
-        verdict,
-        unblended_msa_total,
-        stage2_guards,
-        ..
-    } = fitness_outcome
-    else {
-        return;
+    let has_gfp_family = domains_and_linkers
+        .domains
+        .iter()
+        .any(|d| crate::surface_and_rescue::is_gfp_chromophore_family_label(&d.label));
+    let parent_fitness_3d = stage2.parent_fitness_3d.as_deref();
+    let abstain_ref = {
+        let FitnessEvalOutcome::Scored {
+            summary,
+            verdict,
+            reference,
+            unblended_msa_indep,
+            unblended_msa_total,
+            stage2_guards,
+            ..
+        } = &mut stage2.fitness_outcome
+        else {
+            return;
+        };
+        let action = reconcile_single_construct_structural_guards_core(
+            &SingleConstructGuardReconcileInput {
+                expressed: &input.expressed_chain.residues,
+                parent: &explicit_parent.residues,
+                site_track: &structural_model.site_track,
+                domains: &structural_model.domains,
+                parent_fitness_3d,
+                has_gfp_family,
+                unblended_msa_indep: *unblended_msa_indep,
+                unblended_msa_total: *unblended_msa_total,
+                stage2_guards: *stage2_guards,
+            },
+            summary,
+            verdict,
+        );
+        (action == SingleGuardReconcileAction::AbstainCovalentPtmGap3dOnly)
+            .then(|| reference.clone())
     };
-    reconcile_single_construct_structural_guards_core(
-        &SingleConstructGuardReconcileInput {
-            expressed: &input.expressed_chain.residues,
-            parent: &explicit_parent.residues,
-            site_track: &structural_model.site_track,
-            domains: &structural_model.domains,
-            unblended_msa_total: *unblended_msa_total,
-            stage2_guards: *stage2_guards,
-        },
-        summary,
-        verdict,
-    );
+    if let Some(reference) = abstain_ref {
+        stage2.fitness_outcome = FitnessEvalOutcome::AbstainedCovalentPtmGap3dOnly { reference };
+    }
 }
 
 /// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over
@@ -2883,7 +3099,8 @@ fn assemble_stage4_chain_output(
     reconcile_single_construct_structural_guards(
         input,
         &stage3.structural_model,
-        &mut stage2.fitness_outcome,
+        &bundle.domains_and_linkers,
+        &mut stage2,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
         (&input.chain.residues, stage1.has_omp_beta_barrel),

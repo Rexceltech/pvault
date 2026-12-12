@@ -94,7 +94,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://catalog/motifs/curated",
                 "name": "Curated Named Motifs (@<motif>)",
                 "mimeType": "application/json",
-                "description": "89 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
+                "description": "90 curated biological, catalytic, cofactor, liability, cleavage, trafficking, SLiM, and 3Di motifs (@walker_a, @n_glycosylation, @zinc_finger_c2h2, @tev_protease). Read 'pvault://catalog/motifs/curated/<category>' for patterns."
             },
             {
                 "uri": "pvault://catalog/motifs/prosite/1",
@@ -169,7 +169,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://catalog/motifs/lookup/{query}",
                 "name": "Search or Resolve Named Motif / PROSITE Handle",
                 "mimeType": "application/json",
-                "description": "Search all 1,393 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
+                "description": "Search all 1,394 curated + ExPASy PROSITE motifs by @handle, PSxxxxx accession, or substring keyword."
             },
             {
                 "uriTemplate": "pvault://schema/where-dsl/{tier}",
@@ -1796,7 +1796,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage={homology,domains,structure_3d}; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE. effect_class: destabilizing_3d (3D fold/surface) | evolutionarily_intolerant (modeled 3D/MSA) | msa_disfavored_unmodeled_3d (IDR MSA-only) | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "coverage_and_effect": "evidence_coverage={homology,domains,structure_3d}; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation (n_out|n_in|indeterminate when tm_helices>0). effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
             "intentionally_omitted": "No status/severity prose, continuum 3D electrostatics, drug ligands in cofactors[], opt-in @motifs, bare KR/RR (Furin on eukaryotic secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, compartment-hint prescriptions, AFDB-over-PDB erasure, or Assembly-1 oligomer guesses."
         }
     })
@@ -2219,8 +2219,8 @@ mod tests {
             "MCC=0.841",
             "~9.7%",
             "~9% TM1 FPR",
-            "90 curated",
-            "1,394",
+            "89 curated",
+            "1,393",
         ];
 
         let payloads = [
@@ -2560,6 +2560,7 @@ mod tests {
             .expect("coverage_and_effect");
         for effect_class in [
             "destabilizing_3d",
+            "active_site_disruption",
             "evolutionarily_intolerant",
             "msa_disfavored_unmodeled_3d",
             "discordant_msa_3d",

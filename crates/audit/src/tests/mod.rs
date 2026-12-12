@@ -12,6 +12,7 @@ mod topology_crop_idr;
 mod variant_epistasis_honesty;
 mod wave10_vep_ux_and_guardrails;
 mod wave11_ship_blockers_and_polish;
+mod wave11b_topo_activesite_gfp;
 mod wave3_templates_and_physics;
 mod wave5b_epistemic_invariants;
 mod wave6_trust_and_seams;

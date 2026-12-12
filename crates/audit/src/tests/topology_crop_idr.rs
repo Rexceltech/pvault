@@ -2180,7 +2180,7 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
 
 #[test]
 fn wave4b_5_sumo_ulp1_retired_homopolymer_cofactor_and_pyroglutamate_hygiene() {
-    assert_eq!(CURATED_MOTIFS.len(), 89);
+    assert_eq!(CURATED_MOTIFS.len(), 90);
     assert!(
         !CURATED_MOTIFS
             .iter()

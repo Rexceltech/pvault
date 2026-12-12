@@ -1993,6 +1993,59 @@ pub enum MembraneNTermTopology {
 const _: () = assert!(core::mem::size_of::<MembraneNTermTopology>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<MembraneNTermTopology>>() == 1);
 
+/// Closed 1-byte wire-facing transmembrane N-terminal orientation emitted on
+/// `ChainViabilityDto::tm_orientation` strictly when `tm_helices > 0`
+/// (`INV-W11B-TOPO-SIDEDNESS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum TmOrientation {
+    /// N-terminus faces the ER lumen, extracellular space, or periplasm (`"n_out"`).
+    #[serde(rename = "n_out")]
+    NOut = 1,
+    /// N-terminus faces the cytosol / intracellular space (`"n_in"`).
+    #[serde(rename = "n_in")]
+    NIn = 2,
+    /// Orientation abstained (low `PVTOPO01` confidence `< 0.85`, conflicting 3D disulfide
+    /// sidedness, or uninformative orientation; `"indeterminate"`).
+    #[serde(rename = "indeterminate")]
+    Indeterminate = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<TmOrientation>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TmOrientation>>() == 1);
+
+impl TmOrientation {
+    /// Converts internal [`MembraneNTermTopology`] into its canonical wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn from_n_term_topology(topo: MembraneNTermTopology) -> Self {
+        match topo {
+            MembraneNTermTopology::LumenalOrPeriplasmicOutside => Self::NOut,
+            MembraneNTermTopology::CytosolicInside => Self::NIn,
+            MembraneNTermTopology::Indeterminate => Self::Indeterminate,
+        }
+    }
+
+    /// Returns the canonical lowercase wire string (`"n_out"` | `"n_in"` | `"indeterminate"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NOut => "n_out",
+            Self::NIn => "n_in",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+impl From<MembraneNTermTopology> for TmOrientation {
+    #[inline]
+    fn from(topo: MembraneNTermTopology) -> Self {
+        Self::from_n_term_topology(topo)
+    }
+}
+
 #[inline]
 fn count_basic_kr(slice: &[Residue]) -> usize {
     slice

@@ -49,7 +49,7 @@ pub use dto::{
     CovalentComplexBufferComponentDto, DiagnosticActionKind, DnaEmitMode, DomainCoverageTier,
     EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier, MAX_FINDING_SPANS,
     PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    Structure3dCoverageTier, VaultLabel, opt_structure_source_wire,
+    Structure3dCoverageTier, TmOrientation, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,

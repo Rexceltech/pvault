@@ -353,6 +353,7 @@ pub(crate) fn pre_reduce_multidomain_cluster_plans(
 pub(crate) struct MultiDomainFitnessAccumulator {
     pub(crate) summary: ConstructFitnessSummary,
     worst_mutated_tier: Option<MutationalEffectClass>,
+    msa_indep_acc: Option<f32>,
     msa_total_acc: Option<f32>,
     stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
@@ -360,11 +361,13 @@ pub(crate) struct MultiDomainFitnessAccumulator {
 impl MultiDomainFitnessAccumulator {
     #[cfg(test)]
     pub(crate) fn push(&mut self, win_fit: &ConstructFitnessSummary) {
-        let unblended_msa = (win_fit.fitness_source
-            != Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly))
-        .then_some(win_fit.delta_e_total);
+        let is_3d_only =
+            win_fit.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
+        let unblended_indep = (!is_3d_only).then_some(win_fit.delta_e_indep);
+        let unblended_msa = (!is_3d_only).then_some(win_fit.delta_e_total);
         self.push_with_msa(
             win_fit,
+            unblended_indep,
             unblended_msa,
             pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
         );
@@ -373,6 +376,7 @@ impl MultiDomainFitnessAccumulator {
     pub(crate) fn push_with_msa(
         &mut self,
         win_fit: &ConstructFitnessSummary,
+        unblended_msa_indep: Option<f32>,
         unblended_msa_total: Option<f32>,
         win_guards: pvault_core::epistasis::EffectClassStructuralGuards,
     ) {
@@ -384,6 +388,9 @@ impl MultiDomainFitnessAccumulator {
         self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
         self.summary.delta_e_total += win_fit.delta_e_total;
         self.stage2_guards = self.stage2_guards.union(win_guards);
+        if let Some(indep_val) = unblended_msa_indep.filter(|v| v.is_finite()) {
+            self.msa_indep_acc = Some(self.msa_indep_acc.unwrap_or(0.0) + indep_val);
+        }
         if let Some(msa_val) = unblended_msa_total.filter(|v| v.is_finite()) {
             self.msa_total_acc = Some(self.msa_total_acc.unwrap_or(0.0) + msa_val);
         }
@@ -566,6 +573,7 @@ fn build_multidomain_explicit_parent_fitness_outcome(
         summary,
         anchor,
         aligned_u16,
+        inp.acc_fitness.msa_indep_acc,
         inp.acc_fitness.msa_total_acc,
         inp.acc_fitness.stage2_guards,
     )
@@ -586,16 +594,20 @@ impl MultiDomainFitnessInput<'_> {
     }
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+struct Stage2FitnessProvenance {
+    unblended_msa_indep: Option<f32>,
+    unblended_msa_total: Option<f32>,
+    stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
+}
+
 fn finalize_scored_or_unanchored_fitness_outcome(
     summary: ConstructFitnessSummary,
     explicit_cluster: bool,
     aligned_pct_id: f32,
     anchor: ReferenceAnchor,
     aligned_cols: usize,
-    stage2_provenance: (
-        Option<f32>,
-        pvault_core::epistasis::EffectClassStructuralGuards,
-    ),
+    stage2_provenance: Stage2FitnessProvenance,
 ) -> FitnessEvalOutcome {
     if !explicit_cluster
         && !summary
@@ -612,8 +624,9 @@ fn finalize_scored_or_unanchored_fitness_outcome(
             summary,
             anchor,
             aligned_u16,
-            stage2_provenance.0,
-            stage2_provenance.1,
+            stage2_provenance.unblended_msa_indep,
+            stage2_provenance.unblended_msa_total,
+            stage2_provenance.stage2_guards,
         )
     }
 }
@@ -664,6 +677,7 @@ pub(crate) fn build_multidomain_fitness_outcome(
             Ok(scope) => scope,
             Err(abstained) => return abstained,
         };
+    let msa_indep_acc = inp.acc_fitness.msa_indep_acc;
     let msa_total_acc = inp.acc_fitness.msa_total_acc;
     let stage2_guards = inp.acc_fitness.stage2_guards;
     let mut summary = inp.acc_fitness.summary;
@@ -678,7 +692,11 @@ pub(crate) fn build_multidomain_fitness_outcome(
         inp.aligned_pct_id,
         anchor,
         inp.mature_fitness_aligned_cols,
-        (msa_total_acc, stage2_guards),
+        Stage2FitnessProvenance {
+            unblended_msa_indep: msa_indep_acc,
+            unblended_msa_total: msa_total_acc,
+            stage2_guards,
+        },
     )
 }
 
@@ -701,7 +719,7 @@ fn is_explicitly_anchored_input(input: &SingleChainAuditInput<'_>) -> bool {
 }
 
 fn finalize_multidomain_stage2(
-    input: &SingleChainAuditInput<'_>,
+    ctx: &Stage2WindowCtx<'_>,
     stage1_meta: Stage1ClusterMetadata,
     any_evaluated: bool,
     clade_outcome: CladeEvalOutcome,
@@ -709,6 +727,7 @@ fn finalize_multidomain_stage2(
     primary_bundle: Option<PrimaryDomainEvoBundle>,
     domain_evo_cache: Vec<CachedDomainEvoEntry>,
 ) -> ChainHomologyStage2 {
+    let input = ctx.input;
     let (clade_profile, aligned_query_cols, hoisted_tuple) = match (any_evaluated, primary_bundle) {
         (true, Some(primary)) => (
             Some(primary.clade_profile),
@@ -739,6 +758,7 @@ fn finalize_multidomain_stage2(
         anchor,
         fitness_outcome,
         domain_evo_cache,
+        parent_fitness_3d: ctx.parent_fitness_3d.clone(),
     }
 }
 
@@ -965,6 +985,7 @@ struct WindowMsaVepEvalSpec<'a, S: VaultStorage> {
 
 struct WindowMsaVepEvalOutcome {
     summary: ConstructFitnessSummary,
+    unblended_msa_indep: Option<f32>,
     unblended_msa_total: Option<f32>,
     stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
@@ -993,6 +1014,7 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
     {
         return WindowMsaVepEvalOutcome {
             summary: scored.summary,
+            unblended_msa_indep: scored.evo_indep_bits,
             unblended_msa_total: scored.evo_total_bits,
             stage2_guards: scored.stage2_guards,
         };
@@ -1040,9 +1062,11 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
         }
     };
     let raw_msa_total = fit.delta_e_indep + fit.delta_e_epistatic;
+    let unblended_msa_indep = fit.delta_e_indep.is_finite().then_some(fit.delta_e_indep);
     let unblended_msa_total = raw_msa_total.is_finite().then_some(raw_msa_total);
     WindowMsaVepEvalOutcome {
         summary: fit,
+        unblended_msa_indep,
         unblended_msa_total,
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     }
@@ -1072,7 +1096,8 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
     let ref_acc = accession
         .map(str::to_owned)
         .or_else(|| inp.centroid_acc.clone());
-    let (mut summary, unblended_msa_total, stage2_guards) = if let Some(model) = inp.vep_model
+    let (mut summary, unblended_msa_indep, unblended_msa_total, stage2_guards) = if let Some(model) =
+        inp.vep_model
         && let Some(scored) = crate::chain_eval::pvvep::try_evaluate_pvvep_single_fitness(
             &crate::chain_eval::pvvep::PvvepSingleConstructInput {
                 model,
@@ -1085,7 +1110,12 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
             },
             vep_cache,
         ) {
-        (scored.summary, scored.evo_total_bits, scored.stage2_guards)
+        (
+            scored.summary,
+            scored.evo_indep_bits,
+            scored.evo_total_bits,
+            scored.stage2_guards,
+        )
     } else {
         (
             ConstructFitnessSummary {
@@ -1102,6 +1132,7 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
                 unscored_out_of_domain_positions: Vec::new(),
             },
             Some(0.0),
+            Some(0.0),
             pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
         )
     };
@@ -1112,6 +1143,7 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
         summary,
         anchor,
         aligned_u16,
+        unblended_msa_indep,
         unblended_msa_total,
         stage2_guards,
     )
@@ -1295,7 +1327,11 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
         pref.effective_pct_id,
         pref.anchor,
         inp.mature_aligned_cols,
-        (win_eval.unblended_msa_total, win_eval.stage2_guards),
+        Stage2FitnessProvenance {
+            unblended_msa_indep: win_eval.unblended_msa_indep,
+            unblended_msa_total: win_eval.unblended_msa_total,
+            stage2_guards: win_eval.stage2_guards,
+        },
     )
 }
 
@@ -1396,6 +1432,7 @@ fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
         fit,
         anchor,
         aligned_u16,
+        win_eval.unblended_msa_indep,
         win_eval.unblended_msa_total,
         win_eval.stage2_guards,
     )
@@ -1555,6 +1592,7 @@ fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
     );
     state.acc_fitness.push_with_msa(
         &win_eval.summary,
+        win_eval.unblended_msa_indep,
         win_eval.unblended_msa_total,
         win_eval.stage2_guards,
     );
@@ -1672,6 +1710,7 @@ fn process_window_mature_fitness_or_coverage<S: VaultStorage>(
         );
         state.acc_fitness.push_with_msa(
             &win_eval.summary,
+            win_eval.unblended_msa_indep,
             win_eval.unblended_msa_total,
             win_eval.stage2_guards,
         );
@@ -1713,6 +1752,19 @@ struct Stage2WindowCtx<'a> {
     target_core: Option<TargetCoreView<'a>>,
     mature_bounds: Option<(usize, usize)>,
     has_explicit_reference_parent: bool,
+    /// Parent-anchored primary 3D template resolved strictly when `explicit_parent.is_some()` and
+    /// `explicit_parent.residues != cargo_chain.residues` (`INV-W11B-PARENT-FITNESS-3D-SSOT-3`).
+    parent_fitness_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+}
+
+impl Stage2WindowCtx<'_> {
+    #[inline]
+    #[must_use]
+    fn fitness_3d_opt(&self) -> Option<&PrecomputedCluster3d> {
+        self.parent_fitness_3d
+            .as_deref()
+            .or(self.input.spine.pre_resolved_3d.as_deref())
+    }
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -1743,10 +1795,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         for pending in pending_windows {
             let seg = &segments[pending.seg_idx];
             let entry = &table_cache[pending.cache_idx];
-            let p3d_opt = seg
-                .is_primary
-                .then_some(input.spine.pre_resolved_3d.as_deref())
-                .flatten();
+            let p3d_opt = seg.is_primary.then_some(ctx.fitness_3d_opt()).flatten();
             if let Some(ref cols) = pending.win_cols_opt {
                 debug_assert_eq!(cols.len(), pending.residue_map.domain_len());
             }
@@ -2010,7 +2059,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             true,
             &Vep3dFallbackArgs {
                 target_core,
-                p3d_opt: input.spine.pre_resolved_3d.as_deref(),
+                p3d_opt: ctx.fitness_3d_opt(),
                 vep_model: self.vep_model(),
                 explicit_parent: input.explicit_parent,
                 preserve_exact_wt_zero_nn,
@@ -2025,7 +2074,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut stage1_meta.annotations,
         );
         finalize_multidomain_stage2(
-            input,
+            ctx,
             stage1_meta,
             state.any_evaluated,
             clade_outcome,
@@ -2183,14 +2232,83 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         pending_windows
     }
 
-    /// Unified Stage 2 homology, clade conservation, and mutational fitness evaluator over
-    /// `0..=N` domain segments (`INV-W3-UNIFIED-N1-NGE2-5`, `INV-W3-FORWARD-DAG-1`).
-    ///
-    /// - `N >= 2` (`domain_arch.segments().len() >= 2 && query.cluster_selector.is_none()`):
-    ///   executes the Phase-A/Phase-B per-segment loop over each segment's [`DomainResidueMap`].
-    /// - `N <= 1` (or explicit `--cluster-id`/`--family` pin): preserves full-construct
-    ///   `DomainResidueMap::identity(L)` parent matching, radical buried-core gating, violation
-    ///   severity capping, and `outside_domain_only = false` MPNN 3D fallback (`N = 0` or `N = 1`).
+    /// Resolves the explicit parent's primary 3D template for `parent + sequence` mutational
+    /// fitness scoring (`INV-W11B-PARENT-TEMPLATE-FITNESS-SSOT-3`), strictly when
+    /// `explicit_parent.is_some()` and `explicit_parent.residues != input.chain.residues`
+    /// (`0` overhead on unparented or exact-WT audits).
+    fn resolve_parent_fitness_3d_template(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        stage1: &ChainBiologyStage1<'_>,
+    ) -> Option<std::sync::Arc<PrecomputedCluster3d>> {
+        let parent = input.explicit_parent?;
+        if parent.residues.is_empty() || parent.residues == input.chain.residues {
+            return None;
+        }
+        match &parent.source {
+            crate::dto::ResolvedParentSource::P3dTemplate { chain_id, .. } => self
+                .load_p3d_chain_as_precomputed(*chain_id)
+                .map(std::sync::Arc::new),
+            crate::dto::ResolvedParentSource::VaultSequence {
+                seq_id, cluster_id, ..
+            } => {
+                let p3d = self.structure_vault()?;
+                let target_cid = (*cluster_id).or_else(|| stage1.domain_arch.primary_cluster_id());
+                let exact_anchor = Some(crate::ExactMemberAnchor {
+                    seq_id: *seq_id,
+                    match_frame: crate::search_seed::ExactMemberMatchFrame::FullLengthVerbatim,
+                    scope: crate::search_seed::ExactAnchorClusterScope::InPrimaryCluster,
+                });
+                let structural_hits = self.resolve_audit_p3d_novelty_hits(
+                    p3d,
+                    &parent.label,
+                    &parent.residues,
+                    input.cluster_hits,
+                    false,
+                );
+                self.resolve_primary_3d_template_only(
+                    &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+                        header: &parent.label,
+                        construct_slice: pvault_core::types::PolypeptideSlice::full_length(
+                            &parent.residues,
+                        ),
+                        sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                        leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
+                        target_cid,
+                        exact_member_anchor: exact_anchor,
+                        structural_hits: &structural_hits,
+                        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+                    },
+                )
+            }
+            crate::dto::ResolvedParentSource::RawSequence { .. } => {
+                let p3d = self.structure_vault()?;
+                let target_cid = stage1.domain_arch.primary_cluster_id();
+                let structural_hits = self.resolve_audit_p3d_novelty_hits(
+                    p3d,
+                    &parent.label,
+                    &parent.residues,
+                    input.cluster_hits,
+                    false,
+                );
+                self.resolve_primary_3d_template_only(
+                    &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+                        header: &parent.label,
+                        construct_slice: pvault_core::types::PolypeptideSlice::full_length(
+                            &parent.residues,
+                        ),
+                        sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+                        leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
+                        target_cid,
+                        exact_member_anchor: None,
+                        structural_hits: &structural_hits,
+                        monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+                    },
+                )
+            }
+        }
+    }
+
     pub(in crate::chain_eval) fn evaluate_chain_homology_stage2(
         self,
         input: &SingleChainAuditInput<'_>,
@@ -2211,16 +2329,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 }),
                 fitness_outcome: FitnessEvalOutcome::NotApplicable,
                 domain_evo_cache: Vec::new(),
+                parent_fitness_3d: None,
             };
         }
         let target_core = target_core_view_from_stage1(input.chain, stage1);
         let mature_bounds = target_core_bounds_0based(target_core);
+        let parent_fitness_3d = self.resolve_parent_fitness_3d_template(input, stage1);
         let ctx = Stage2WindowCtx {
             input,
             stage1,
             target_core,
             mature_bounds,
             has_explicit_reference_parent: input.query.cluster_selector.is_some(),
+            parent_fitness_3d,
         };
         if stage1.domain_arch.segments().len() >= 2 && input.query.cluster_selector.is_none() {
             let is_empty_where = input
@@ -2446,7 +2567,7 @@ fn build_single_chain_clade_outcome<S: VaultStorage>(
         );
     }
     let input = ctx.input;
-    let p3d_opt = input.spine.pre_resolved_3d.as_deref();
+    let p3d_opt = ctx.fitness_3d_opt();
     let raw_aligned_clade_cols = resolved
         .aligned_query_cols
         .map_or(0, |cols| cols.iter().filter(|c| c.is_some()).count());
@@ -2669,7 +2790,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             maybe_eval_vep_3d_only::<S>(
                 &Vep3dFallbackArgs {
                     target_core: ctx.target_core,
-                    p3d_opt: input.spine.pre_resolved_3d.as_deref(),
+                    p3d_opt: ctx.fitness_3d_opt(),
                     vep_model,
                     explicit_parent: input.explicit_parent,
                     preserve_exact_wt_zero_nn,
@@ -2695,6 +2816,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }),
             fitness_outcome,
             domain_evo_cache: Vec::new(),
+            parent_fitness_3d: ctx.parent_fitness_3d.clone(),
         }
     }
 
@@ -2760,7 +2882,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             false,
             &Vep3dFallbackArgs {
                 target_core: ctx.target_core,
-                p3d_opt: input.spine.pre_resolved_3d.as_deref(),
+                p3d_opt: ctx.fitness_3d_opt(),
                 vep_model,
                 explicit_parent: input.explicit_parent,
                 preserve_exact_wt_zero_nn,
@@ -2779,6 +2901,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }),
             fitness_outcome,
             domain_evo_cache: Vec::new(),
+            parent_fitness_3d: ctx.parent_fitness_3d.clone(),
         }
     }
 
@@ -2946,6 +3069,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }),
             fitness_outcome,
             domain_evo_cache: Vec::new(),
+            parent_fitness_3d: ctx.parent_fitness_3d.clone(),
         }
     }
 }

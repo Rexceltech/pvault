@@ -3,6 +3,7 @@
 
 use crate::audit_ledger::{AuditChecksLedgerDto, AuditScope, TemplateCaveatKind};
 use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
+pub use pvault_core::biophysics::TmOrientation;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, EffectiveExpressionHost,
     ExpressionHost, IsoelectricBufferAuditDto,
@@ -830,6 +831,11 @@ pub struct ChainViabilityDto {
     pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub tm_helices: u8,
+    /// Calibrated N-terminal transmembrane orientation (`"n_out"` | `"n_in"` | `"indeterminate"`),
+    /// emitted strictly when `tm_helices > 0` (`0 B` overhead on soluble chains;
+    /// `INV-W11B-TOPO-SIDEDNESS-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_orientation: Option<TmOrientation>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub coiled_coils: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -911,6 +917,7 @@ impl ChainViabilityDto {
             has_signal_peptide: false,
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
+            tm_orientation: None,
             coiled_coils: 0,
             max_hydro_19: None,
             gravy: None,

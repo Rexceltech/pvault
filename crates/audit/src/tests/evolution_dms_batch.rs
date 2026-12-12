@@ -1466,6 +1466,7 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
             66,
         ),
         domain_evo_cache: Vec::new(),
+        parent_fitness_3d: None,
     };
     let mut stage3 = crate::chain_eval::ChainStructureStage3::default();
     frame.rebase_stage2_and_stage3(&mut stage2, &mut stage3);
@@ -1811,6 +1812,7 @@ fn make_tradeoff_fit(
         verdict,
         reference,
         aligned_cols_in_mature: 306,
+        unblended_msa_indep: None,
         unblended_msa_total: None,
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     }
@@ -6382,6 +6384,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ref_anchor,
         aligned_cols_in_mature: 86,
+        unblended_msa_indep: Some(0.0),
         unblended_msa_total: Some(0.0),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };
@@ -6456,6 +6459,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
             label: "P01308".to_owned(),
         },
         aligned_cols_in_mature: 86,
+        unblended_msa_indep: Some(0.0),
         unblended_msa_total: Some(0.0),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
     };

@@ -510,6 +510,10 @@ pub(crate) enum FitnessEvalOutcome {
         /// used by [`Self::for_cropped_span`] for non-inflating post-crop coverage projection
         /// (`INV-PR4-FITNESS-SCOPE-1`).
         aligned_cols_in_mature: u16,
+        /// Exact unblended MSA independent `ΔE` (bits/nats) preserved across the Stage-2 -> Stage-4
+        /// seam alongside `unblended_msa_total` so Evo/MSA chromophore-abstention fallback restores
+        /// exact `delta_e_indep + delta_e_epistatic == delta_e_total` (`INV-W11B-GFP-TRIAD-GUARD-4`).
+        unblended_msa_indep: Option<f32>,
         /// Exact unblended MSA `ΔE` (bits/nats) preserved across the Stage-2 -> Stage-4 seam so
         /// Stage-4 structural-guard reconciliation passes raw evolutionary intolerance under
         /// `PvvepDual3dEvo` rather than blended `delta_e_indep + delta_e_epistatic` (internal;
@@ -551,6 +555,10 @@ pub(crate) enum FitnessEvalOutcome {
         unscored_positions: Vec<ConstructPos1>,
         reference: ReferenceAnchor,
     },
+    /// All mutated sites disrupt a covalent PTM chromophore triad (`PF01353` `[STG]YG`) under
+    /// `Pvvep3dOnly` (no Evo/MSA available), so 3D abstention fails closed without fabricating
+    /// a `composite_score` from the rejected apo-barrel 3D score (`INV-W11B-GFP-TRIAD-GUARD-4`).
+    AbstainedCovalentPtmGap3dOnly { reference: ReferenceAnchor },
     #[default]
     NotApplicable,
 }
@@ -568,6 +576,8 @@ impl FitnessEvalOutcome {
     ) -> Self {
         let is_3d_only =
             summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
+        let unblended_msa_indep =
+            (!is_3d_only && summary.delta_e_indep.is_finite()).then_some(summary.delta_e_indep);
         let unblended_msa_total = (!is_3d_only && summary.delta_e_indep.is_finite()).then(|| {
             let epi = if summary.delta_e_epistatic.is_finite() {
                 summary.delta_e_epistatic
@@ -580,20 +590,22 @@ impl FitnessEvalOutcome {
             summary,
             reference,
             aligned_cols_in_mature,
+            unblended_msa_indep,
             unblended_msa_total,
             pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
         )
     }
 
-    /// Constructs a [`Self::Scored`] outcome preserving Stage-2's unblended MSA `ΔE` and
-    /// `EffectClassStructuralGuards` across the Stage-2 -> Stage-4 seam
-    /// (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+    /// Constructs a [`Self::Scored`] outcome preserving Stage-2's unblended MSA `ΔE` (indep +
+    /// total) and `EffectClassStructuralGuards` across the Stage-2 -> Stage-4 seam
+    /// (`INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
     #[inline]
     #[must_use]
     pub(crate) fn scored_with_stage2_provenance(
         summary: ConstructFitnessSummary,
         reference: ReferenceAnchor,
         aligned_cols_in_mature: u16,
+        unblended_msa_indep: Option<f32>,
         unblended_msa_total: Option<f32>,
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
     ) -> Self {
@@ -603,6 +615,7 @@ impl FitnessEvalOutcome {
             verdict,
             reference,
             aligned_cols_in_mature,
+            unblended_msa_indep,
             unblended_msa_total,
             stage2_guards,
         }
@@ -619,6 +632,7 @@ impl FitnessEvalOutcome {
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchoredOrtholog { .. }
             | Self::AbstainedParentMutationsOutsideDomain { .. }
+            | Self::AbstainedCovalentPtmGap3dOnly { .. }
             | Self::NotApplicable => None,
         }
     }

@@ -6,7 +6,7 @@ use super::{
     AuditConflictCode, AuditObservationCode, AuditSkippedCode, AuditedSlice, PreviewOverflow,
     format_capped_preview, format_capped_preview_with_policy,
 };
-use crate::chain_eval::outcomes::DisulfideCytosolicActionPolicy;
+use crate::chain_eval::outcomes::{DisulfideCytosolicActionPolicy, ReferenceAnchor};
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, EvaluatedChainKind, FitnessEvalOutcome, FitnessVerdict,
     InterchainDisulfideCoverage, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
@@ -1125,7 +1125,19 @@ fn append_destabilizing_fitness_obs(
         Some(pvault_core::epistasis::MutationalEffectClass::Destabilizing3d) => {
             "is fold-destabilizing in 3D"
         }
-        _ => "is evolutionarily intolerant",
+        Some(pvault_core::epistasis::MutationalEffectClass::ActiveSiteDisruption) => {
+            "disrupts a catalytic active site or metal-coordinating ligand"
+        }
+        Some(
+            pvault_core::epistasis::MutationalEffectClass::EvolutionarilyIntolerant
+            | pvault_core::epistasis::MutationalEffectClass::MsaDisfavoredUnmodeled3d
+            | pvault_core::epistasis::MutationalEffectClass::CovalentPtmGap
+            | pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d
+            | pvault_core::epistasis::MutationalEffectClass::Unmodeled3d
+            | pvault_core::epistasis::MutationalEffectClass::NearlyNeutral
+            | pvault_core::epistasis::MutationalEffectClass::Beneficial,
+        )
+        | None => "is evolutionarily intolerant",
     };
     out.emit_observation(AuditObservationDto::for_chain(
         chain.chain_id,
@@ -1290,6 +1302,33 @@ fn format_explicit_parent_mismatch_message(
     }
 }
 
+fn append_scored_fitness_outcome_diagnostic(
+    chain: &ChainViabilityDto,
+    summary: &pvault_core::epistasis::ConstructFitnessSummary,
+    verdict: FitnessVerdict,
+    reference: &ReferenceAnchor,
+    out: &mut DiagnosticSink,
+) {
+    if verdict == FitnessVerdict::DeleteriousWarning
+        && summary
+            .effect_class
+            .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
+    {
+        append_destabilizing_fitness_obs(chain, summary, reference, out);
+    } else if summary.effect_class
+        == Some(pvault_core::epistasis::MutationalEffectClass::CovalentPtmGap)
+    {
+        let ref_label = reference.format_score_reference_label();
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::EpistasisFitnessSkipped,
+            format!(
+                "3D structural fitness (PVVEP05) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
+            ),
+        );
+    }
+}
+
 pub(crate) fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
@@ -1304,26 +1343,7 @@ pub(crate) fn append_fitness_outcome_diagnostic(
             verdict,
             reference,
             ..
-        } => {
-            if *verdict == FitnessVerdict::DeleteriousWarning
-                && summary
-                    .effect_class
-                    .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
-            {
-                append_destabilizing_fitness_obs(chain, summary, reference, out);
-            } else if summary.effect_class
-                == Some(pvault_core::epistasis::MutationalEffectClass::CovalentPtmGap)
-            {
-                let ref_label = reference.format_score_reference_label();
-                out.emit_skipped_chain(
-                    chain.chain_id,
-                    AuditSkippedCode::EpistasisFitnessSkipped,
-                    format!(
-                        "3D structural fitness (PVVEP05) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
-                    ),
-                );
-            }
-        }
+        } => append_scored_fitness_outcome_diagnostic(chain, summary, *verdict, reference, out),
         FitnessEvalOutcome::ExplicitParentMismatch(kind) => {
             let msg = format_explicit_parent_mismatch_message(kind);
             out.emit_observation(AuditObservationDto::for_chain(
@@ -1390,6 +1410,16 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 reference,
                 vault_depth,
                 out,
+            );
+        }
+        FitnessEvalOutcome::AbstainedCovalentPtmGap3dOnly { reference } => {
+            let ref_label = reference.format_score_reference_label();
+            out.emit_skipped_chain(
+                chain.chain_id,
+                AuditSkippedCode::EpistasisFitnessSkipped,
+                format!(
+                    "3D structural fitness (PVVEP05 3D) abstained on mutated covalent PTM chromophore triad relative to {ref_label} with no Evo/MSA modality available (covalent_ptm_gap; apo-barrel 3D scores at a disrupted chromophore cyclization triad are omitted rather than fabricated)."
+                ),
             );
         }
     }
