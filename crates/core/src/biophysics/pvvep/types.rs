@@ -234,6 +234,9 @@ pub const PVVEP05_EVO_TKF91_CLAMP_ABS: f32 = 10.0;
 
 /// `PVVEP05` affine Durbin Profile-HMM, pocket, closure, skip-gate, rank, and partner limits.
 pub const PVVEP05_NUM_INDEL_HMM_CHANNELS: usize = 4;
+/// Number of frozen non-negative 3D buried backbone H-bond residual weights (`[w_hb_del, w_hb_ins]`)
+/// inside `Struct3dTowerV3`'s `indel_hmm` head (`RM-184`, `INV-V70-3D-HBOND-INDEL-1`).
+pub const PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS: usize = 2;
 pub const PVVEP05_NUM_COFACTOR_GEOM_CHANNELS: usize = 2;
 pub const PVVEP05_NUM_CLOSURE_3D_CHANNELS: usize = 5;
 pub const PVVEP05_INDEL_SS_CLASS_MAX: u8 = 6;

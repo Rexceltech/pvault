@@ -1,0 +1,279 @@
+"""Unit & invariant tests for `indel_math.py` 3-way simplex SSOT and `RM-184` 3D H-bond indel head."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vep_train.indel_math import (
+    compute_indel_hmm_simplex_loss_torch,
+    compute_unified_mdi_1site_indel_loss_torch,
+    indel_transition_simplex_numpy,
+    indel_transition_simplex_torch,
+    project_m_simplex_targets_torch,
+    score_tower_deletion_span_unified_mdi_numpy,
+    score_tower_insertion_span_unified_mdi_numpy,
+    score_unified_mdi_deletion_torch,
+    score_unified_mdi_insertion_torch,
+)
+from vep_train.model_v2 import Struct3dTowerV3, Struct3dTowerV3Config
+
+
+def test_simplex_conservation_and_no_positive_insertion_reward() -> None:
+    cases = [
+        [0.0, 0.0, 0.0, 0.0],
+        [-2.5, 0.8, -3.1, -0.4],
+        # Legacy PVVEP06 counterexample where `log(p_MI) - log(1 - p_MD)` turned positive
+        [1.4, 0.2, -0.8, -1.2],
+        [25.0, -30.0, -25.0, 30.0],
+        [-50.0, 50.0, 50.0, -50.0],
+        [float("nan"), float("inf"), float("-inf"), float("nan")],
+        [-0.01, -0.5, -0.02, -0.5],
+    ]
+    t_raw = torch.tensor(cases, dtype=torch.float64)
+    sx_t = indel_transition_simplex_torch(t_raw)
+    for idx, raw in enumerate(cases):
+        lmm, lmd, lmi, ldd, ldm, lii, lim = indel_transition_simplex_numpy(raw)
+        assert abs(math.exp(lmm) + math.exp(lmd) + math.exp(lmi) - 1.0) < 1e-14
+        assert abs(math.exp(ldd) + math.exp(ldm) - 1.0) < 1e-14
+        assert abs(math.exp(lii) + math.exp(lim) - 1.0) < 1e-14
+        assert abs(lmm - float(sx_t["log_p_mm"][idx].item())) < 1e-14
+        assert abs(lmd - float(sx_t["log_p_md"][idx].item())) < 1e-14
+        assert abs(lmi - float(sx_t["log_p_mi"][idx].item())) < 1e-14
+        assert abs(ldd - float(sx_t["log_p_dd"][idx].item())) < 1e-14
+        assert abs(ldm - float(sx_t["log_p_dm"][idx].item())) < 1e-14
+        assert abs(lii - float(sx_t["log_p_ii"][idx].item())) < 1e-14
+        assert abs(lim - float(sx_t["log_p_im"][idx].item())) < 1e-14
+        if lmi < lmm:
+            for ins_len in range(1, 6):
+                trans_lo = (lmi - lmm) + (ins_len - 1) * lii + lim
+                assert trans_lo < 0.0, f"Positive insertion reward {trans_lo} for {raw}"
+
+
+def test_project_m_simplex_targets_preserves_valid_and_rescales_overflow() -> None:
+    p_md = torch.tensor([0.10, 0.70, 0.90], dtype=torch.float32)
+    p_mi = torch.tensor([0.20, 0.60, 0.30], dtype=torch.float32)
+    q_mm, q_md, q_mi = project_m_simplex_targets_torch(p_md, p_mi, mm_floor=1e-3, open_floor=1e-3)
+    assert torch.allclose(q_mm + q_md + q_mi, torch.ones_like(q_mm), atol=1e-6)
+    assert bool((q_mm >= 1e-3 - 1e-7).all())
+    # Site 0 is untouched
+    assert abs(float(q_md[0]) - 0.10) < 1e-6
+    assert abs(float(q_mi[0]) - 0.20) < 1e-6
+    assert abs(float(q_mm[0]) - 0.70) < 1e-6
+    # Site 1 preserves ratio 7:6 while hitting q_mm == 1e-3
+    assert abs(float(q_md[1] / q_mi[1]) - (0.70 / 0.60)) < 1e-5
+    assert abs(float(q_mm[1]) - 1e-3) < 1e-6
+
+
+def test_simplex_hmm_loss_full_and_partial_marginal_validity() -> None:
+    # 3 sites: [0] both md&mi valid, [1] only md valid (C-term), [2] only mi valid (N-term)
+    logits = torch.zeros((1, 3, 4), dtype=torch.float32, requires_grad=True)
+    raw = torch.tensor(
+        [[[0.2, 0.5, 0.1, 0.4], [0.3, 0.0, 0.0, 0.0], [0.0, 0.0, 0.25, 0.0]]],
+        dtype=torch.float32,
+    )
+    valid = torch.tensor([[15, 1, 4]], dtype=torch.long)
+    base_ok = torch.ones((1, 3), dtype=torch.bool)
+
+    mean_loss, loss_sum, cnt = compute_indel_hmm_simplex_loss_torch(
+        indel_hmm_logits=logits,
+        indel_hmm_raw=raw,
+        indel_hmm_valid=valid,
+        indel_base_ok=base_ok,
+    )
+    # 3 M-state sites + 1 dd + 1 ii = 5 valid terms
+    assert abs(float(cnt.item()) - 5.0) < 1e-6
+    assert torch.isfinite(mean_loss) and float(mean_loss.item()) > 0.0
+    mean_loss.backward()
+    assert logits.grad is not None and bool(torch.all(torch.isfinite(logits.grad)))
+
+    # Verify exact stationary minimum at the true logits for site 0:
+    # p_mm=0.7, p_md=0.2, p_mi=0.1 -> z_md=log(2/7), z_mi=log(1/7), z_dd=logit(0.5)=0, z_ii=logit(0.4)
+    opt_logits = torch.tensor(
+        [[[math.log(0.2 / 0.7), 0.0, math.log(0.1 / 0.7), math.log(0.4 / 0.6)]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    opt_loss, _, _ = compute_indel_hmm_simplex_loss_torch(
+        indel_hmm_logits=opt_logits,
+        indel_hmm_raw=raw[:, :1, :],
+        indel_hmm_valid=torch.tensor([[15]], dtype=torch.long),
+        indel_base_ok=torch.ones((1, 1), dtype=torch.bool),
+    )
+    opt_loss.backward()
+    assert opt_logits.grad is not None
+    assert float(opt_logits.grad.abs().max().item()) < 1e-6
+
+
+def test_unified_mdi_1site_loss_observability_masks_and_zero_c_junc() -> None:
+    # Site 0: bit_md=1, bit_mi=0 -> MUST be excluded from del_mask (prevents q_MM bias!)
+    # Site 1: bit_md=1, bit_mi=1, bit_ii=1, deep_v=False, wt_aa=20 (gap) -> MUST be included in ins_mask!
+    logits = torch.tensor(
+        [[[-1.5, 0.0, -2.0, -0.5], [-1.2, 0.1, -1.8, -0.3]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    wt_cond = torch.randn((1, 2, 20), dtype=torch.float32)
+    wt_aa = torch.tensor([[3, 20]], dtype=torch.long)
+    hmm_raw = torch.tensor(
+        [[[0.15, 0.4, 0.0, 0.3], [0.10, 0.4, 0.08, 0.25]]],
+        dtype=torch.float32,
+    )
+    hmm_valid = torch.tensor([[1, 13]], dtype=torch.long)  # site0: bit_md only; site1: md+mi+ii
+    deep_aa = torch.full((1, 2, 20), 1.0 / 20.0, dtype=torch.float32)
+    base_ok = torch.ones((1, 2), dtype=torch.bool)
+    deep_v = torch.tensor([[True, False]], dtype=torch.bool)
+
+    loss, _dsum, dcnt, _isum, icnt = compute_unified_mdi_1site_indel_loss_torch(
+        indel_hmm_logits=logits,
+        wt_cond=wt_cond,
+        wt_aa=wt_aa,
+        indel_hmm_raw=hmm_raw,
+        indel_hmm_valid=hmm_valid,
+        deep_aa_raw=deep_aa,
+        indel_base_ok=base_ok,
+        deep_v=deep_v,
+    )
+    assert float(dcnt.item()) == 0.0, "bit_md & ~bit_mi site must be excluded from del_mask"
+    assert float(icnt.item()) == 1.0, "ins_mask must not require deep_v or wt_valid when - c_junc is dropped"
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert logits.grad is not None and float(logits.grad[0, 0].abs().sum().item()) == 0.0
+
+
+def test_torch_numpy_unified_mdi_span_parity_and_unit_scaling() -> None:
+    rng = np.random.default_rng(707)
+    seq_len, k = 16, 4
+    cond = rng.normal(0.0, 1.5, size=(seq_len, 20)).astype(np.float32)
+    j_ij = rng.normal(0.0, 0.3, size=(seq_len, k, 20, 20)).astype(np.float32)
+    nbr_idx = np.clip(np.arange(seq_len)[:, None] + np.array([[-2, -1, 1, 2]]), 0, seq_len - 1).astype(np.int64)
+    edge_mask = np.ones((seq_len, k), dtype=np.bool_)
+    hmm = rng.normal(-1.0, 1.0, size=(seq_len, 4)).astype(np.float32)
+    ins_aa_logits = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
+    wt_aa = rng.integers(0, 20, size=(seq_len,), dtype=np.int64)
+    sw = rng.uniform(0.2, 1.0, size=(seq_len,)).astype(np.float64)
+    hop_w = rng.normal(0.0, 0.2, size=(seq_len, 20, 4)).astype(np.float32)
+    hop_g = np.array([0.2, 0.3, 0.1, 0.4], dtype=np.float32)
+
+    sigma = 2.75
+    del_np = score_tower_deletion_span_unified_mdi_numpy(
+        cond, j_ij, nbr_idx, edge_mask, hmm, sw, wt_aa, sigma, 4, 8,
+        hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+    )
+    del_pt = float(
+        score_unified_mdi_deletion_torch(
+            torch.from_numpy(cond),
+            torch.from_numpy(j_ij),
+            torch.from_numpy(nbr_idx),
+            torch.from_numpy(edge_mask),
+            torch.from_numpy(hmm),
+            torch.from_numpy(wt_aa),
+            sigma,
+            4,
+            8,
+            site_weights=torch.from_numpy(sw),
+            hopfield_w=torch.from_numpy(hop_w),
+            hopfield_gamma_eff=torch.from_numpy(hop_g),
+        ).item()
+    )
+    assert abs(del_np - del_pt) < 1e-12
+
+    ins_seq = np.array([0, 7, 14], dtype=np.int64)
+    ins_np = score_tower_insertion_span_unified_mdi_numpy(hmm, ins_aa_logits, sw, sigma, 6, ins_seq)
+    ins_pt = float(
+        score_unified_mdi_insertion_torch(
+            torch.from_numpy(hmm),
+            torch.from_numpy(ins_aa_logits),
+            sigma,
+            6,
+            ins_seq,
+            site_weights=torch.from_numpy(sw),
+        ).item()
+    )
+    assert abs(ins_np - ins_pt) < 1e-12
+
+    # Uniform 1/sigma scaling: doubling sigma halves both deletion & insertion scores identically
+    del_2x = score_tower_deletion_span_unified_mdi_numpy(
+        cond, j_ij, nbr_idx, edge_mask, hmm, sw, wt_aa, sigma * 2.0, 4, 8,
+        hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+    )
+    ins_2x = score_tower_insertion_span_unified_mdi_numpy(hmm, ins_aa_logits, sw, sigma * 2.0, 6, ins_seq)
+    assert abs(del_np - 2.0 * del_2x) < 1e-12
+    assert abs(ins_np - 2.0 * ins_2x) < 1e-12
+
+
+def test_rm184_struct3d_v3_hbond_residual_monotonicity_and_grad() -> None:
+    torch.manual_seed(42)
+    cfg = Struct3dTowerV3Config(
+        hidden_dim=16,
+        msg_dim=32,
+        ffn_dim=64,
+        j_head_hidden=32,
+        global_ctx_bottleneck=16,
+        num_layers=1,
+        k_neighbors=8,
+        partner_k_neighbors=0,
+        dropout=0.0,
+    )
+    model = Struct3dTowerV3(cfg).eval()
+    assert model.indel_hb_weight_raw is not None
+    w_init = F.softplus(model.indel_hb_weight_raw).detach()
+    assert torch.allclose(w_init, torch.full((2,), 0.5), atol=1e-5)
+
+    l_q = 12
+    base_node = torch.zeros((1, l_q, 71), dtype=torch.float32)
+    base_node[:, :, 34] = 1.0  # coord_mask
+    # Site 2: buried H-bonded helix interior (cv=0.8, hb_don=0.6, hb_acc=0.4 -> hb_cv=0.4)
+    base_node[0, 2, 55] = 0.8
+    base_node[0, 2, 56] = 0.6
+    base_node[0, 2, 57] = 0.4
+    # Site 3: loop (cv=0.8, hb_don=0.0, hb_acc=0.0 -> hb_cv=0.0)
+    base_node[0, 3, 55] = 0.8
+    # Site 4: exposed (cv=0.0, hb_don=0.5, hb_acc=0.5 -> hb_cv=0.0)
+    base_node[0, 4, 56] = 0.5
+    base_node[0, 4, 57] = 0.5
+
+    coords = torch.randn((1, l_q, 4, 3), dtype=torch.float32)
+    nbr_idx = torch.arange(l_q).unsqueeze(1).repeat(1, 8).unsqueeze(0)
+    for i in range(l_q):
+        for s in range(8):
+            nbr_idx[0, i, s] = (i + s + 1) % l_q
+    batch = {
+        "base_node_feat": base_node,
+        "coord_n_ca_c_o": coords,
+        "coord_mask": torch.ones((1, l_q), dtype=torch.bool),
+        "torsion_pair_contig": torch.ones((1, l_q - 1), dtype=torch.bool),
+        "query_mask": torch.ones((1, l_q), dtype=torch.bool),
+        "partner_mask": torch.zeros((1, l_q), dtype=torch.bool),
+        "query_lengths": torch.tensor([l_q], dtype=torch.long),
+        "nbr_idx": nbr_idx,
+        "edge_mask": torch.ones((1, l_q, 8), dtype=torch.bool),
+        "has_3d_edge": torch.ones((1, l_q, 8), dtype=torch.bool),
+        "rev_edge_slot": torch.full((1, l_q, 8), -1, dtype=torch.long),
+        "same_chain": torch.ones((1, l_q, 8), dtype=torch.bool),
+    }
+
+    with torch.no_grad():
+        model.indel_hb_weight_raw.fill_(-50.0)  # softplus ~= 0
+        out0 = model(batch, return_aux=False).indel_hmm_logits.clone()
+        model.indel_hb_weight_raw.copy_(torch.tensor([math.log(math.expm1(1.5)), math.log(math.expm1(2.25))]))
+    out1 = model(batch, return_aux=False).indel_hmm_logits
+
+    hb_cv_2 = 0.5 * (0.6 + 0.4) * 0.8
+    assert abs(float((out0[0, 2, 0] - out1[0, 2, 0]).item()) - 1.5 * hb_cv_2) < 1e-5
+    assert abs(float((out0[0, 2, 2] - out1[0, 2, 2]).item()) - 2.25 * hb_cv_2) < 1e-5
+    assert float((out0[0, 2, 1] - out1[0, 2, 1]).abs().item()) == 0.0
+    assert float((out0[0, 2, 3] - out1[0, 2, 3]).abs().item()) == 0.0
+    # Loop (site 3) & exposed (site 4): exact zero shift
+    assert torch.equal(out0[0, 3], out1[0, 3])
+    assert torch.equal(out0[0, 4], out1[0, 4])
+
+    # Gradient flows cleanly to indel_hb_weight_raw
+    out1.sum().backward()
+    assert model.indel_hb_weight_raw.grad is not None
+    assert bool(torch.all(torch.isfinite(model.indel_hb_weight_raw.grad)))
+    assert float(model.indel_hb_weight_raw.grad.abs().sum().item()) > 0.0

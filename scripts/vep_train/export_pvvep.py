@@ -156,6 +156,10 @@ from .features import (
     build_compact_sample_numpy,
     compute_geom_features_numpy,
 )
+from .indel_math import (
+    score_tower_deletion_span_unified_mdi_numpy,
+    score_tower_insertion_span_unified_mdi_numpy,
+)
 
 # Exact 256-byte #[repr(C)] naturally aligned PVVEP01 header (zero implicit padding).
 _PVVEP_HEADER_STRUCT = struct.Struct("<8sIIQQQII32s12I3f2I108s")
@@ -421,8 +425,9 @@ def _tensor_specs_for_pvvep02_struct3d(
     num_layers: int,
     node_in_dim: int = PVVEP02_STRUCT3D_NODE_IN_DIM,
     edge_in_dim: int = compute_pvvep02_struct3d_edge_in_dim(),
+    include_indel_hb_weights: bool = False,
 ) -> tuple[TensorSpec, ...]:
-    """Canonical ordered tensor specs for one inference-only `Struct3dTowerV2` member (strictly 0 aux heads)."""
+    """Canonical ordered tensor specs for one inference-only `Struct3dTowerV2`/`V3` member (0 aux heads)."""
     d = hidden_dim
     m = msg_dim
     ffn = ffn_dim
@@ -444,6 +449,8 @@ def _tensor_specs_for_pvvep02_struct3d(
     specs.extend(_lin_specs("head_j1", jh, d, True))
     specs.extend(_lin_specs("head_j2", NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, True))
     specs.extend(_lin_specs("head_indel_hmm", NUM_INDEL_HMM_CHANNELS, d, True))
+    if include_indel_hb_weights:
+        specs.append(TensorSpec("indel_hb_weights", 2, raw_shape=(2,)))
     specs.extend(_lin_specs("head_ins_aa", NUM_AA_CHANNELS, d, True))
     return tuple(specs)
 
@@ -2561,6 +2568,13 @@ def _infer_single_pvvep02_struct3d_member_numpy(
     indel_hmm = blis_linear_numpy(
         h_out_q, t["head_indel_hmm.weight"], t["head_indel_hmm.bias"], NUM_INDEL_HMM_CHANNELS, d
     ).astype(np.float32)
+    if "indel_hb_weights" in t:
+        hb_w = np.asarray(t["indel_hb_weights"], dtype=np.float32).reshape(2)
+        base_q = np.asarray(node_in[:l_q], dtype=np.float32)
+        hb_cv = np.float32(0.5) * (base_q[:, 56] + base_q[:, 57]) * base_q[:, 55]
+        indel_hmm = indel_hmm.copy()
+        indel_hmm[:, 0] -= hb_w[0] * hb_cv
+        indel_hmm[:, 2] -= hb_w[1] * hb_cv
     ins_aa = blis_linear_numpy(h_out_q, t["head_ins_aa.weight"], t["head_ins_aa.bias"], NUM_AA_CHANNELS, d).astype(
         np.float32
     )
@@ -5189,6 +5203,7 @@ class MmapPvvep05Model:
                         num_layers=self.header.s3d_num_layers,
                         node_in_dim=self.header.s3d_node_in_dim,
                         edge_in_dim=self.header.s3d_edge_in_dim,
+                        include_indel_hb_weights=True,
                     )
                     _, s3d_stride = compute_member_layout(s3d_specs)
                     if s3d_stride != self.header.s3d_member_stride_bytes:
@@ -5198,17 +5213,18 @@ class MmapPvvep05Model:
                     s3d_list: list[PvvepMemberView] = []
                     for m_idx in range(self.header.num_members_3d):
                         base = self.header.s3d_payload_offset + m_idx * s3d_stride
-                        s3d_list.append(
-                            _read_member_view(
-                                mm,
-                                view,
-                                base,
-                                s3d_stride,
-                                s3d_specs,
-                                self.path.name,
-                                f"struct3d member {m_idx}",
-                            )
+                        mv = _read_member_view(
+                            mm,
+                            view,
+                            base,
+                            s3d_stride,
+                            s3d_specs,
+                            self.path.name,
+                            f"struct3d member {m_idx}",
                         )
+                        if bool(np.any(mv.tensors["indel_hb_weights"] < 0.0)):
+                            raise ValueError(f"{self.path}: struct3d member {m_idx} has negative indel_hb_weights")
+                        s3d_list.append(mv)
                     self.s3d_members = tuple(s3d_list)
 
                 if self.header.has_evo:
@@ -6916,129 +6932,47 @@ def _score_pvvep05_tower_deletion_span_unified_mdi(
     hopfield_gamma_eff: np.ndarray | None = None,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
-    """Exact `UnifiedMdi` single-tower deletion log-odds in fp64 (`INV-V60-UNIFIED-SCALE-1`)."""
-    seq_len = int(cond_logits.shape[0])
-    ds = max(min(int(del_s), seq_len), 0)
-    de = max(min(int(del_e), seq_len), ds)
-    if seq_len == 0 or ds >= de:
-        return 0.0
-
-    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    em = np.asarray(edge_mask, dtype=np.bool_)
-    nbr = np.asarray(nbr_idx, dtype=np.int64)
-    sw = np.asarray(site_weights, dtype=np.float64)
-
-    delta_trans = 0.0
-    delta_emit = 0.0
-    internal_j_sum = 0.0
-
-    for i in range(ds, de):
-        w_i = float(sw[i])
-        if w_i != 0.0:
-            p_md_i = _clamped_sigmoid_f64(float(indel_hmm_logits[i, 0]))
-            p_mm_i = 1.0 - p_md_i
-            if i == ds:
-                delta_trans += w_i * (math.log(p_md_i) - math.log(p_mm_i))
-            else:
-                p_dd_i = _clamped_sigmoid_f64(float(indel_hmm_logits[i, 1]))
-                delta_trans += w_i * (math.log(p_dd_i) - math.log(p_mm_i))
-
-        wi = int(wt[i])
-        if wi < 0 or wi >= NUM_AA_CHANNELS:
-            continue
-        if w_i != 0.0:
-            delta_emit -= w_i * _potts_wt_margin_f64(cond_logits[i], wi, inv_sigma)
-        for s in range(nbr.shape[1]):
-            if not em[i, s]:
-                continue
-            j = int(nbr[i, s])
-            if ds <= j < de and j != i:
-                wj = int(wt[j])
-                if 0 <= wj < NUM_AA_CHANNELS:
-                    w_ij = 0.5 * (w_i + float(sw[j]))
-                    if w_ij != 0.0:
-                        internal_j_sum += w_ij * float(j_ij[i, s, wi, wj])
-
-    # Trailing D->M close vs M->M when deletion ends strictly before C-terminus (e < L)
-    if de < seq_len:
-        w_e = float(sw[de])
-        if w_e != 0.0:
-            p_md_e = _clamped_sigmoid_f64(float(indel_hmm_logits[de, 0]))
-            p_mm_e = 1.0 - p_md_e
-            p_dd_e = _clamped_sigmoid_f64(float(indel_hmm_logits[de, 1]))
-            p_dm_e = 1.0 - p_dd_e
-            delta_trans += w_e * (math.log(p_dm_e) - math.log(p_mm_e))
-
-    # Exact Hopfield internal-span double-counting removal (`-hop_internal = +0.5 * sum_m gamma_m * (wd_m * d_m - qw_m)`)
-    hop_internal = 0.0
-    if hopfield_w is not None and hopfield_gamma_eff is not None and (de - ds) >= 2:
-        w64 = np.asarray(hopfield_w, dtype=np.float64)
-        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
-        wt_d = wt[ds:de]
-        valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS)
-        safe_d = np.where(valid_d, wt_d, 0)
-        d_slice = w64[np.arange(ds, de), safe_d, :] * valid_d[:, None].astype(np.float64)
-        sw_d = sw[ds:de, None]
-        d_m = d_slice.sum(axis=0)
-        wd_m = (sw_d * d_slice).sum(axis=0)
-        qw_m = (sw_d * d_slice * d_slice).sum(axis=0)
-        hop_internal = -0.5 * float(np.sum(g64 * (wd_m * d_m - qw_m)))
-
-    delta_emit += (0.5 * internal_j_sum - hop_internal) * inv_sigma
-    return float(delta_trans + delta_emit)
+    """Delegates strictly to `indel_math.score_tower_deletion_span_unified_mdi_numpy` (Python SSOT)."""
+    return score_tower_deletion_span_unified_mdi_numpy(
+        cond_logits,
+        j_ij,
+        nbr_idx,
+        edge_mask,
+        indel_hmm_logits,
+        site_weights,
+        wt_aa,
+        sigma,
+        del_s,
+        del_e,
+        hopfield_w=hopfield_w,
+        hopfield_gamma_eff=hopfield_gamma_eff,
+        rms_min_scale=rms_min_scale,
+    )
 
 
 def _score_pvvep05_tower_insertion_span_unified_mdi(
-    cond_logits: np.ndarray,
+    cond_logits: np.ndarray | None,
     indel_hmm_logits: np.ndarray,
     ins_aa_logits: np.ndarray,
     site_weights: np.ndarray,
-    wt_aa: np.ndarray,
+    wt_aa: np.ndarray | None,
     sigma: float,
     prefix: int,
     ins_aa: np.ndarray,
     *,
     rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
 ) -> float:
-    """Exact `UnifiedMdi` single-tower insertion log-odds in fp64 (`INV-V60-UNIFIED-SCALE-1`)."""
-    seq_len = int(cond_logits.shape[0])
-    ins = np.asarray(ins_aa, dtype=np.int64)
-    ins_len = int(len(ins))
-    if seq_len == 0 or ins_len == 0:
-        return 0.0
-    left = min(max(int(prefix) - 1, 0), seq_len - 1)
-    right = min(max(int(prefix), 0), seq_len - 1)
-    sw = np.asarray(site_weights, dtype=np.float64)
-    w_junc = 0.5 * (float(sw[left]) + float(sw[right]))
-    if w_junc == 0.0:
-        return 0.0
-
-    p_md_l = _clamped_sigmoid_f64(float(indel_hmm_logits[left, 0]))
-    p_mm_l = 1.0 - p_md_l
-    p_mi_l = _clamped_sigmoid_f64(float(indel_hmm_logits[left, 2]))
-    p_ii_l = _clamped_sigmoid_f64(float(indel_hmm_logits[left, 3]))
-    trans_ll = (
-        math.log(p_mi_l)
-        + float(ins_len - 1) * math.log(p_ii_l)
-        + math.log(1.0 - p_ii_l)
-        - math.log(p_mm_l)
+    """Delegates strictly to `indel_math.score_tower_insertion_span_unified_mdi_numpy` (Python SSOT)."""
+    _ = (cond_logits, wt_aa)
+    return score_tower_insertion_span_unified_mdi_numpy(
+        indel_hmm_logits,
+        ins_aa_logits,
+        site_weights,
+        sigma,
+        prefix,
+        ins_aa,
+        rms_min_scale=rms_min_scale,
     )
-
-    log_probs = _log_softmax_20_f64(ins_aa_logits[left])
-    mean_lp = float(np.mean(log_probs))
-    emit_ll = 0.0
-    for a_raw in ins:
-        a = int(a_raw)
-        if 0 <= a < NUM_AA_CHANNELS:
-            emit_ll += float(log_probs[a]) - mean_lp
-
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-    c_left = _potts_wt_margin_f64(cond_logits[left], int(wt[left]), inv_sigma)
-    c_right = c_left if right == left else _potts_wt_margin_f64(cond_logits[right], int(wt[right]), inv_sigma)
-    c_junc = 0.5 * (c_left + c_right)
-    return float(w_junc * (trans_ll + emit_ll - c_junc))
 
 
 def score_pvvep05_indel_edit_unified_mdi_numpy(
@@ -7656,6 +7590,7 @@ def _verify_pvvep05_pytorch_vs_numpy_parity(
         EvoTowerV4Config,
         Struct3dTowerV2,
         Struct3dTowerV2Config,
+        Struct3dTowerV3,
         collate_evo_v4_batch,
         collate_struct3d_v2_batch,
     )
@@ -7665,7 +7600,7 @@ def _verify_pvvep05_pytorch_vs_numpy_parity(
         cfg_s = Struct3dTowerV2Config.from_dict(s3d_ref_cfg)
         models_s: list[Struct3dTowerV2] = []
         for sd in s3d_state_dicts:
-            m = Struct3dTowerV2(cfg_s)
+            m = Struct3dTowerV3(cfg_s) if cfg_s.use_gnm_dynamics else Struct3dTowerV2(cfg_s)
             missing, unexpected = m.load_state_dict(
                 {k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False
             )
@@ -7865,11 +7800,25 @@ def export_pvvep05_binary(
             num_layers=int(s3d_ref_cfg["num_layers"]),
             node_in_dim=PVVEP05_STRUCT3D_NODE_IN_DIM,
             edge_in_dim=s3d_edge_in,
+            include_indel_hb_weights=True,
         )
         _, s3d_stride = compute_member_layout(s3d_specs)
         s3d_payload_offset = PVVEP05_HEADER_BYTES + len(payload)
         for idx, sd in enumerate(s3d_raw_sds):
-            _pack_member_into_payload(payload, sd, s3d_specs, s3d_stride, f"s3d_v3[{idx}]")
+            sd_exp = dict(sd)
+            if "indel_hb_weight_raw" in sd_exp:
+                raw_hb = np.asarray(sd_exp.pop("indel_hb_weight_raw"), dtype=np.float64).reshape(2)
+                sd_exp["indel_hb_weights"] = np.where(
+                    raw_hb > 20.0, raw_hb, np.log1p(np.exp(raw_hb))
+                ).astype(np.float32)
+            elif "indel_hb_weights" in sd_exp:
+                hb_w = np.asarray(sd_exp["indel_hb_weights"], dtype=np.float32).reshape(2)
+                if not (bool(np.all(np.isfinite(hb_w))) and bool(np.all(hb_w >= 0.0))):
+                    raise ValueError(f"s3d_v3[{idx}]: indel_hb_weights must be finite >= 0, got {hb_w!r}")
+                sd_exp["indel_hb_weights"] = hb_w
+            else:
+                raise ValueError(f"s3d_v3[{idx}]: missing RM-184 indel_hb_weight_raw / indel_hb_weights")
+            _pack_member_into_payload(payload, sd_exp, s3d_specs, s3d_stride, f"s3d_v3[{idx}]")
 
     evo_ref_cfg: dict[str, Any] | None = None
     evo_raw_sds: list[dict[str, np.ndarray]] = []

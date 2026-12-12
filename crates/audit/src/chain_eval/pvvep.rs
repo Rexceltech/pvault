@@ -723,11 +723,25 @@ impl PvvepProteinLandscape {
             )
         };
 
-        // Plan Section 1.2.2 / `INV-V60-UNIFIED-SCALE-1`:
-        // `delta_e_total (bits) = score_potts_nats * LOG2_E + 2.0 * analytical_bits`
-        // (with `analytical_bits == 0.0` under `PurePotts` and `UnifiedMdi`).
-        let total_bits = score_potts_nats * core::f64::consts::LOG2_E
-            + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits;
+        // `INV-V70-UNIT-HOMOGENEITY-1` / `INV-VEP-CALIBRATION-UNITS-1`:
+        // - Under `UnifiedMdi` and all equal-length replacements (`del_len == ins_len > 0`),
+        //   the dual-tower scorer returns unit-RMS z-units -> multiply by `fused.scale_bits()`
+        //   (`fused.sigma_ref_nats() * LOG2_E`) with zero analytical bits, matching
+        //   `score_substitutions_decomposed_with_masks` identically.
+        // - Legacy `HybridS2` / `PurePotts` non-equal-length indels and `V1` retain
+        //   `score_potts_nats * LOG2_E + 2.0 * analytical_bits` until Wave 3 `RM-185`.
+        let total_bits = match &self.neural {
+            LandscapeNeuralOutput::V5(fused)
+                if self.default_indel_mode == Pvvep05DefaultIndelMode::UnifiedMdi
+                    || del_len == ins_len =>
+            {
+                score_potts_nats * fused.scale_bits()
+            }
+            _ => {
+                score_potts_nats * core::f64::consts::LOG2_E
+                    + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits
+            }
+        };
         total_bits
             .is_finite()
             .then(|| Self::f64_to_clean_f32(total_bits))

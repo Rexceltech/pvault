@@ -28,10 +28,11 @@ use super::types::{
     PVVEP05_FLAG_HAS_STRUCT3D, PVVEP05_HEADER_BYTES, PVVEP05_HEADER_RESERVED_BYTES, PVVEP05_MAGIC,
     PVVEP05_MAX_FILE_BYTES, PVVEP05_MAX_HOPFIELD_RANK, PVVEP05_MAX_INDEL_REG_HALF_WIN,
     PVVEP05_MAX_MEMBERS, PVVEP05_MAX_PARTNER_K_NEIGHBORS, PVVEP05_MAX_PARTNER_RESIDUES,
-    PVVEP05_MAX_SKIP_HIDDEN, PVVEP05_NUM_INDEL_HMM_CHANNELS, PVVEP05_STRUCT3D_NODE_IN_DIM,
-    PVVEP05_VERSION, PVVEP05_WEIGHT_DTYPE_FP32_BLIS, Pvvep05DefaultIndelMode, Pvvep05HeaderFlags,
-    PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
-    VEP_RBF_D_MIN, compute_pvvep05_evo_edge_in_dim, compute_pvvep05_struct3d_edge_in_dim,
+    PVVEP05_MAX_SKIP_HIDDEN, PVVEP05_NUM_INDEL_HMM_CHANNELS, PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS,
+    PVVEP05_STRUCT3D_NODE_IN_DIM, PVVEP05_VERSION, PVVEP05_WEIGHT_DTYPE_FP32_BLIS,
+    Pvvep05DefaultIndelMode, Pvvep05HeaderFlags, PvvepEnsembleMode, PvvepError,
+    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
+    compute_pvvep05_evo_edge_in_dim, compute_pvvep05_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
 use core::num::NonZeroU8;
@@ -419,6 +420,9 @@ pub struct Pvvep05Struct3dMemberView<'a> {
     pub head_j1: PvvepLinearView<'a>,
     pub head_j2: PvvepLinearView<'a>,
     pub head_indel_hmm: PvvepLinearView<'a>,
+    /// Frozen non-negative 3D buried backbone H-bond residual weights `[w_hb_del, w_hb_ins]`
+    /// (`RM-184`, `INV-V70-3D-HBOND-INDEL-1`).
+    pub indel_hb_weights: &'a [f32],
     pub head_ins_aa: PvvepLinearView<'a>,
 }
 
@@ -777,6 +781,7 @@ pub fn compute_pvvep05_struct3d_member_stride_u64(
     let mut total = compute_mpnn_backbone_bytes_u64(dims)?;
     total = add_linear_bytes(total, aa * aa, dims.jh, true)?;
     total = add_linear_bytes(total, ind_hmm, dims.d, true)?;
+    total = add_tensor_bytes(total, PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS as u64)?;
     total = add_linear_bytes(total, aa, dims.d, true)?;
     Ok(total)
 }
@@ -1415,6 +1420,16 @@ fn parse_s3d_member(
     let head_j1 = cur.next_linear(jh, d, true)?;
     let head_j2 = cur.next_linear(NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true)?;
     let head_indel_hmm = cur.next_linear(PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true)?;
+    let indel_hb_weights = cur.next_f32(PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS)?;
+    if verify
+        && indel_hb_weights
+            .iter()
+            .any(|&v| !v.is_finite() || v < 0.0_f32)
+    {
+        return Err(PvvepError::InvalidDimensions(
+            "s3d indel_hb_weights must be finite >= 0",
+        ));
+    }
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
 
     if cur.cursor() != cur.bytes_len() {
@@ -1433,6 +1448,7 @@ fn parse_s3d_member(
         head_j1,
         head_j2,
         head_indel_hmm,
+        indel_hb_weights,
         head_ins_aa,
     })
 }
@@ -1720,6 +1736,7 @@ pub struct SyntheticPvvep05Spec {
     pub fusion_msa_ic_floor: f32,
     pub fusion_afdb_pack_k: f32,
     pub default_indel_mode: Pvvep05DefaultIndelMode,
+    pub s3d_indel_hb_weights: [f32; PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS],
     pub seed: u64,
 }
 
@@ -1749,6 +1766,7 @@ impl Default for SyntheticPvvep05Spec {
             fusion_msa_ic_floor: PVVEP05_DEFAULT_FUSION_MSA_IC_FLOOR,
             fusion_afdb_pack_k: PVVEP05_DEFAULT_FUSION_AFDB_PACK_K,
             default_indel_mode: Pvvep05DefaultIndelMode::HybridS2,
+            s3d_indel_hb_weights: [0.5_f32, 0.5_f32],
             seed: 42,
         }
     }
@@ -2081,6 +2099,7 @@ pub fn build_synthetic_pvvep05_buf(spec: SyntheticPvvep05Spec) -> AlignedPvvepBu
         );
         rng.push_lin(&mut payload, NUM_AA_CHANNELS * NUM_AA_CHANNELS, jh, true);
         rng.push_lin(&mut payload, PVVEP05_NUM_INDEL_HMM_CHANNELS, d, true);
+        SyntheticRng::push_f32_slab(&mut payload, &spec.s3d_indel_hb_weights);
         rng.push_lin(&mut payload, NUM_AA_CHANNELS, d, true);
         if idx == 0 {
             s3d_stride = payload.len() - start;

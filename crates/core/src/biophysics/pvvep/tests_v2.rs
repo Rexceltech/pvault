@@ -1618,11 +1618,11 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     use super::format_v2::{
         RawPvvep05Header, compute_pvvep05_header_crc32c, validate_pvvep05_bytes,
     };
-    use super::kernel_v2::{
+    use super::indel_scoring::{
         score_pvvep05_indel_edit, score_pvvep05_indel_edit_span,
         score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_indel_edit_with_mode,
-        score_pvvep05_multi_mutant,
     };
+    use super::kernel_v2::score_pvvep05_multi_mutant;
     use super::types::{
         PVVEP05_DEFAULT_INDEL_MODE_UNIFIED_MDI, PVVEP05_HEADER_BYTES, Pvvep05DefaultIndelMode,
     };
@@ -1736,36 +1736,36 @@ fn ref_unified_mdi_tower_del(
     use super::kernel_v2::compute_pvvep05_tower_cond_logits;
 
     let sig = f64::from(sigma.max(rms_min));
-    let clamp_sig = |x: f32| (1.0_f64 / (1.0_f64 + (-f64::from(x)).exp())).clamp(1e-6, 1.0 - 1e-6);
     let cond = compute_pvvep05_tower_cond_logits(tower, wt);
-    let margin_at = |row: &[f32; 20], aa: usize| -> f64 {
+    let margin_nats_at = |row: &[f32; 20], aa: usize| -> f64 {
         let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0;
-        (f64::from(row[aa]) - mean) / sig
+        f64::from(row[aa]) - mean
     };
-    let mut trans = 0.0_f64;
+    let mut trans_nats = 0.0_f64;
     for i in s..e {
         let wi = f64::from(weights[i]);
         if wi == 0.0 {
             continue;
         }
-        let p_md = clamp_sig(tower.indel_hmm_logits[i][0]);
-        let p_mm = 1.0 - p_md;
+        let sx = super::indel_scoring::IndelTransitionSimplex::from_raw_logits(
+            tower.indel_hmm_logits[i],
+        );
         if i == s {
-            trans += wi * (p_md.ln() - p_mm.ln());
+            trans_nats += wi * (sx.log_p_md - sx.log_p_mm);
         } else {
-            let p_dd = clamp_sig(tower.indel_hmm_logits[i][1]);
-            trans += wi * (p_dd.ln() - p_mm.ln());
+            trans_nats += wi * (sx.log_p_dd - sx.log_p_mm);
         }
     }
     if e < tower.seq_len {
         let we = f64::from(weights[e]);
         if we != 0.0 {
-            let p_dm = 1.0 - clamp_sig(tower.indel_hmm_logits[e][1]);
-            let p_mm = 1.0 - clamp_sig(tower.indel_hmm_logits[e][0]);
-            trans += we * (p_dm.ln() - p_mm.ln());
+            let sx = super::indel_scoring::IndelTransitionSimplex::from_raw_logits(
+                tower.indel_hmm_logits[e],
+            );
+            trans_nats += we * (sx.log_p_dm - sx.log_p_mm);
         }
     }
-    let mut emit = 0.0_f64;
+    let mut emit_nats = 0.0_f64;
     let mut int_j = 0.0_f64;
     for i in s..e {
         let wti = usize::from(wt[i]);
@@ -1774,7 +1774,7 @@ fn ref_unified_mdi_tower_del(
         }
         let wi = f64::from(weights[i]);
         if wi != 0.0 {
-            emit -= wi * margin_at(&cond[i], wti);
+            emit_nats -= wi * margin_nats_at(&cond[i], wti);
         }
         for slot in 0..tower.k_neighbors {
             let ge = i * tower.k_neighbors + slot;
@@ -1782,7 +1782,7 @@ fn ref_unified_mdi_tower_del(
                 continue;
             }
             let j = tower.graph.nbr_idx[ge] as usize;
-            if j >= s && j < e {
+            if j >= s && j < e && j != i {
                 let wtj = usize::from(wt[j]);
                 if wtj < 20 {
                     let wij = f64::midpoint(wi, f64::from(weights[j]));
@@ -1817,12 +1817,12 @@ fn ref_unified_mdi_tower_del(
             }
         }
     }
-    trans + emit + (0.5 * int_j + hop_corr) / sig
+    (trans_nats + emit_nats + 0.5 * int_j + hop_corr) / sig
 }
 
 #[test]
 fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
-    use super::kernel_v2::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::indel_scoring::score_pvvep05_indel_edit_span_unified_mdi;
     use super::types::Pvvep05DefaultIndelMode;
 
     let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
@@ -1911,9 +1911,8 @@ fn boltzmann_lme_ref(cands: &[f64], beta: f64) -> f64 {
 
 #[test]
 fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
-    use super::kernel_v2::{
-        score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_single_mutant,
-    };
+    use super::indel_scoring::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::kernel_v2::score_pvvep05_single_mutant;
     use super::types::{IndelRegisterPolicy, Pvvep05DefaultIndelMode};
 
     let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
@@ -2011,7 +2010,7 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
 
 #[test]
 fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
-    use super::kernel_v2::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::indel_scoring::score_pvvep05_indel_edit_span_unified_mdi;
     use super::types::Pvvep05DefaultIndelMode;
 
     let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
@@ -2263,5 +2262,191 @@ fn inv_w1_header_reserved_1_fail_closed_all_152_tail_bytes() {
     assert!(matches!(
         validate_pvvep05_bytes(patch_v5_header_u32(&base, 288, (-0.0_f32).to_bits()).as_bytes()),
         Err(PvvepError::NonZeroReservedBytes)
+    ));
+}
+
+#[test]
+fn inv_v70_simplex_mdi_conservation_and_no_positive_insertion_reward() {
+    use super::indel_scoring::IndelTransitionSimplex;
+
+    let cases: [[f32; 4]; 7] = [
+        [0.0, 0.0, 0.0, 0.0],
+        [-2.5, 0.8, -3.1, -0.4],
+        // Legacy PVVEP06 counterexample: high deletion open (p_MD > 0.7) + moderate insertion open
+        // where old `log(p_MI) - log(1 - p_MD)` spuriously turned positive!
+        [1.4, 0.2, -0.8, -1.2],
+        [25.0, -30.0, -25.0, 30.0],
+        [-50.0, 50.0, 50.0, -50.0],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+        [-0.01, -0.5, -0.02, -0.5],
+    ];
+    for raw in cases {
+        let sx = IndelTransitionSimplex::from_raw_logits(raw);
+        let sum_m = sx.log_p_mm.exp() + sx.log_p_md.exp() + sx.log_p_mi.exp();
+        let sum_d = sx.log_p_dd.exp() + sx.log_p_dm.exp();
+        let sum_i = sx.log_p_ii.exp() + sx.log_p_im.exp();
+        assert!(
+            (sum_m - 1.0).abs() < 1e-14,
+            "3-way M simplex sum={sum_m} != 1.0 for {raw:?}"
+        );
+        assert!(
+            (sum_d - 1.0).abs() < 1e-14,
+            "D simplex sum={sum_d} != 1.0 for {raw:?}"
+        );
+        assert!(
+            (sum_i - 1.0).abs() < 1e-14,
+            "I simplex sum={sum_i} != 1.0 for {raw:?}"
+        );
+        if sx.log_p_mi < sx.log_p_mm {
+            for ins_len in 1..=5 {
+                let lo = sx.ins_span_log_odds(ins_len);
+                assert!(
+                    lo < 0.0,
+                    "ins_span_log_odds({ins_len})={lo} must be strictly negative when p_MI < p_MM ({raw:?})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
+    use super::indel_scoring::score_pvvep05_indel_edit_span_unified_mdi;
+    use super::types::{IndelRegisterPolicy, Pvvep05DefaultIndelMode};
+
+    let buf = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        indel_reg_half_win: 0,
+        default_indel_mode: Pvvep05DefaultIndelMode::UnifiedMdi,
+        seed: 7001,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let view = Pvvep05WeightsView::from_bytes(buf.as_bytes()).expect("valid s3d buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let mut scratch = Pvvep05Scratch::new();
+    let mut inp = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    inp.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+    let mut fused = infer_pvvep05(&view, &inp, &fix.wt_aa, &mut scratch).expect("s3d fused");
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+
+    // 1. Single-tower sigma cancellation: scaling sigma_3d by 3.0 scales z-score by 1/3, so
+    //    `score * sigma_ref_nats()` is invariant to sigma_3d!
+    let mut fused_3x = fused.clone();
+    fused_3x.sigma_3d = fused.sigma_3d.map(|s| s * 3.0);
+    let del_1x_nats = score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (5, 8), b"")
+        * fused.sigma_ref_nats();
+    let del_3x_nats = score_pvvep05_indel_edit_span_unified_mdi(&fused_3x, &fix.wt_aa, (5, 8), b"")
+        * fused_3x.sigma_ref_nats();
+    assert!(
+        (del_1x_nats - del_3x_nats).abs() < 1e-10,
+        "single-tower deletion nat recovery must cancel sigma_t: {del_1x_nats} vs {del_3x_nats}"
+    );
+    let ins_1x_nats = score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (7, 7), b"GK")
+        * fused.sigma_ref_nats();
+    let ins_3x_nats =
+        score_pvvep05_indel_edit_span_unified_mdi(&fused_3x, &fix.wt_aa, (7, 7), b"GK")
+            * fused_3x.sigma_ref_nats();
+    assert!(
+        (ins_1x_nats - ins_3x_nats).abs() < 1e-10,
+        "single-tower insertion nat recovery must cancel sigma_t: {ins_1x_nats} vs {ins_3x_nats}"
+    );
+
+    // 2. Zero `- c_junc` invariance: perturbing flanking WT conditional logits leaves pure
+    //    UnifiedMdi insertion scores bit-identical!
+    let mut perturbed = fused.clone();
+    if let Some(cond) = perturbed.struct3d_cond_logits.as_mut() {
+        cond[6][usize::from(fix.wt_aa[6])] += 12.5;
+        cond[7][usize::from(fix.wt_aa[7])] -= 9.25;
+    }
+    let ins_base = score_pvvep05_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (7, 7), b"GK");
+    let ins_pert = score_pvvep05_indel_edit_span_unified_mdi(&perturbed, &fix.wt_aa, (7, 7), b"GK");
+    assert_eq!(
+        ins_base.to_bits(),
+        ins_pert.to_bits(),
+        "pure UnifiedMdi insertions must not subtract flanking WT margin (- c_junc)"
+    );
+}
+
+#[test]
+fn inv_v70_3d_hbond_indel_head_residual_and_fail_closed_validation() {
+    let buf_zero = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        s3d_indel_hb_weights: [0.0, 0.0],
+        seed: 7002,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let buf_pos = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        s3d_indel_hb_weights: [1.5, 2.25],
+        seed: 7002,
+        ..SyntheticPvvep05Spec::default()
+    });
+    let v_zero = Pvvep05WeightsView::from_bytes(buf_zero.as_bytes()).expect("valid zero hb");
+    let v_pos = Pvvep05WeightsView::from_bytes(buf_pos.as_bytes()).expect("valid pos hb");
+
+    let mut fix = SyntheticV5Fixture::new(24, 0);
+    // Site 3: buried H-bonded helix interior (cv=0.8, hb_don=0.6, hb_acc=0.4 -> hb_cv=0.4)
+    fix.closure_3d_f16[3 * 5 + 2] = f32_to_f16_bits(0.8);
+    fix.closure_3d_f16[3 * 5 + 3] = f32_to_f16_bits(0.6);
+    fix.closure_3d_f16[3 * 5 + 4] = f32_to_f16_bits(0.4);
+    // Site 4: exposed loop (cv=0.0, hb_don=0.0, hb_acc=0.0 -> hb_cv=0.0)
+    fix.closure_3d_f16[4 * 5 + 2] = f32_to_f16_bits(0.0);
+    fix.closure_3d_f16[4 * 5 + 3] = f32_to_f16_bits(0.0);
+    fix.closure_3d_f16[4 * 5 + 4] = f32_to_f16_bits(0.0);
+    // Site 5: unmodeled residue -> hb_cv=0.0 even if closure bits are non-zero
+    fix.cmask[5] = false;
+    fix.closure_3d_f16[5 * 5 + 2] = f32_to_f16_bits(1.0);
+    fix.closure_3d_f16[5 * 5 + 3] = f32_to_f16_bits(1.0);
+    fix.closure_3d_f16[5 * 5 + 4] = f32_to_f16_bits(1.0);
+
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    let mut scratch = Pvvep05Scratch::new();
+    let out_zero = run_pvvep05_struct3d_forward(&v_zero, &inp, &mut scratch).expect("s3d zero");
+    let out_pos = run_pvvep05_struct3d_forward(&v_pos, &inp, &mut scratch).expect("s3d pos");
+
+    let expected_hb_cv = f32::midpoint(
+        f16_bits_to_f32(fix.closure_3d_f16[3 * 5 + 3]),
+        f16_bits_to_f32(fix.closure_3d_f16[3 * 5 + 4]),
+    ) * f16_bits_to_f32(fix.closure_3d_f16[3 * 5 + 2]);
+    let dz_md = out_zero.indel_hmm_logits[3][0] - out_pos.indel_hmm_logits[3][0];
+    let dz_mi = out_zero.indel_hmm_logits[3][2] - out_pos.indel_hmm_logits[3][2];
+    assert!(
+        (dz_md - 1.5 * expected_hb_cv).abs() < 1e-5,
+        "z_MD shift={dz_md} != 1.5 * {expected_hb_cv}"
+    );
+    assert!(
+        (dz_mi - 2.25 * expected_hb_cv).abs() < 1e-5,
+        "z_MI shift={dz_mi} != 2.25 * {expected_hb_cv}"
+    );
+    // D->D and I->I channels remain bit-identical
+    assert_eq!(
+        out_zero.indel_hmm_logits[3][1].to_bits(),
+        out_pos.indel_hmm_logits[3][1].to_bits()
+    );
+    assert_eq!(
+        out_zero.indel_hmm_logits[3][3].to_bits(),
+        out_pos.indel_hmm_logits[3][3].to_bits()
+    );
+    // Exposed loop (site 4) & unmodeled site (site 5) remain exact 0 shift
+    assert_eq!(out_zero.indel_hmm_logits[4], out_pos.indel_hmm_logits[4]);
+    assert_eq!(out_zero.indel_hmm_logits[5], out_pos.indel_hmm_logits[5]);
+
+    // Negative `s3d_indel_hb_weights` must fail closed at validate_pvvep05_bytes!
+    let bad_neg = build_synthetic_pvvep05_buf(SyntheticPvvep05Spec {
+        num_members_3d: 1,
+        num_members_evo: 0,
+        s3d_indel_hb_weights: [-0.25, 0.5],
+        seed: 7002,
+        ..SyntheticPvvep05Spec::default()
+    });
+    assert!(matches!(
+        validate_pvvep05_bytes(bad_neg.as_bytes()),
+        Err(PvvepError::InvalidDimensions(_))
     ));
 }

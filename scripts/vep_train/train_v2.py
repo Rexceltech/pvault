@@ -83,6 +83,10 @@ from .fold_override import (
     load_fold_override,
     validate_fold_override_sha256_match,
 )
+from .indel_math import (
+    compute_indel_hmm_simplex_loss_torch,
+    compute_unified_mdi_1site_indel_loss_torch,
+)
 from .eval_disjoint_dev import (
     DisjointDevDataset,
     S669_HIGH_NEFF_THRESHOLD,
@@ -1065,19 +1069,17 @@ def evaluate_v2_tower_validation(
             dk = torch.where(safe_q > 0.0, safe_q * (torch.log(q_c) - wt_log_p), torch.zeros_like(wt_log_p)).sum(dim=-1)
             df = deep_v.to(torch.float32)
 
-            # 4. Affine Durbin Profile-HMM BCE
+            # 4. Affine Durbin Profile-HMM 3-way simplex CE + D->D / I->I BCE (`indel_math.py` SSOT)
             has_col = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
             hmm_raw = batch["indel_hmm_trans"]
             hmm_u8 = batch["indel_hmm_valid"].to(torch.long)
-            shifts = torch.arange(NUM_INDEL_HMM_CHANNELS, device=device, dtype=torch.long)
-            hmm_v4 = (
-                (res_mask & has_msa.unsqueeze(1) & has_col).unsqueeze(-1)
-                & (((hmm_u8.unsqueeze(-1) >> shifts) & 1) != 0)
-                & torch.isfinite(hmm_raw)
+            indel_base_v = res_mask & has_msa.unsqueeze(1) & has_col
+            _, hmm_loss_sum_v, hmm_cnt_v = compute_indel_hmm_simplex_loss_torch(
+                indel_hmm_logits=outputs.indel_hmm_logits,
+                indel_hmm_raw=hmm_raw,
+                indel_hmm_valid=hmm_u8,
+                indel_base_ok=indel_base_v,
             )
-            safe_hmm = torch.where(hmm_v4, hmm_raw, torch.zeros_like(hmm_raw)).clamp(0.0, 1.0)
-            bce4 = F.binary_cross_entropy_with_logits(outputs.indel_hmm_logits, safe_hmm, reduction="none")
-            hf4 = hmm_v4.to(torch.float32)
 
             # 5. Insertion AA KL
             ins_u8 = batch["indel_ins_aa_u8"].to(torch.long)
@@ -1090,74 +1092,19 @@ def evaluate_v2_tower_validation(
             ik = torch.where(q_ins > 0.0, q_ins * (torch.log(q_ic) - ins_lp), torch.zeros_like(ins_lp)).sum(dim=-1)
             ivf = ins_v.to(torch.float32)
 
-            # 6. UnifiedMdi 1-site deletion + insertion log-odds consistency loss (validation telemetry)
-            indel_base_v = res_mask & has_msa.unsqueeze(1) & has_col
-            right_v = _compute_same_protein_right_idx_padded(res_mask)
-            bit_md_v = (hmm_u8 & 1) != 0
-            bit_mi_v = (hmm_u8 & 4) != 0
-            bit_ii_v = (hmm_u8 & 8) != 0
-            fin_md_v = torch.isfinite(hmm_raw[..., 0])
-            fin_mi_v = torch.isfinite(hmm_raw[..., 2])
-            fin_ii_v = torch.isfinite(hmm_raw[..., 3])
-            uni_del_v = indel_base_v & bit_md_v & deep_v & wt_valid & fin_md_v
-            uni_ins_v = (
-                uni_del_v
-                & bit_mi_v
-                & bit_ii_v
-                & torch.gather(deep_v, dim=-1, index=right_v)
-                & torch.gather(wt_valid, dim=-1, index=right_v)
-                & fin_mi_v
-                & fin_ii_v
+            # 6. UnifiedMdi 1-site deletion + insertion log-odds consistency loss (strictly in nats, `indel_math.py` SSOT)
+            _, u_del_sum_v, u_del_cnt_v, u_ins_sum_v, u_ins_cnt_v = compute_unified_mdi_1site_indel_loss_torch(
+                indel_hmm_logits=outputs.indel_hmm_logits,
+                wt_cond=wt_cond,
+                wt_aa=aa_u8,
+                indel_hmm_raw=hmm_raw,
+                indel_hmm_valid=hmm_u8,
+                deep_aa_raw=deep_aa,
+                indel_base_ok=indel_base_v,
+                deep_v=deep_v,
+                target_hmm_eps=PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+                target_deep_eps=PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
             )
-            inv_sig_v = (1.0 / sigmas.clamp_min(PVVEP05_DEFAULT_RMS_MIN_SCALE))[:, None]
-            wt_cond_wt_v = torch.gather(wt_cond, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-            c_site_pred_v = (wt_cond_wt_v - wt_cond.mean(dim=-1)) * inv_sig_v
-            deep_aa_safe_v = torch.where(
-                (wt_valid & deep_v).unsqueeze(-1),
-                deep_aa,
-                torch.full_like(deep_aa, 1.0 / float(NUM_AA_CHANNELS)),
-            ).clamp(PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS, 1.0)
-            log_deep_all_v = torch.log(deep_aa_safe_v)
-            log_deep_wt_v = torch.gather(log_deep_all_v, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
-            c_site_tgt_v = log_deep_wt_v - log_deep_all_v.mean(dim=-1)
-
-            p_md_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 0]).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
-            )
-            half_v = torch.full_like(p_md_pred_v, 0.5)
-            pred_del_lo_v = (torch.log(p_md_pred_v) - torch.log(1.0 - p_md_pred_v)) - c_site_pred_v
-            p_md_tgt_v = torch.where(uni_del_v, hmm_raw[..., 0], half_v).clamp(
-                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
-            )
-            tgt_del_lo_v = (torch.log(p_md_tgt_v) - torch.log(1.0 - p_md_tgt_v)) - c_site_tgt_v
-            u_del_lmap_v = F.smooth_l1_loss(pred_del_lo_v, tgt_del_lo_v, beta=1.0, reduction="none")
-            udvf = uni_del_v.to(torch.float32)
-
-            c_junc_pred_v = 0.5 * (c_site_pred_v + torch.gather(c_site_pred_v, dim=-1, index=right_v))
-            c_junc_tgt_v = 0.5 * (c_site_tgt_v + torch.gather(c_site_tgt_v, dim=-1, index=right_v))
-            p_mi_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 2]).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
-            )
-            p_ii_pred_v = torch.sigmoid(outputs.indel_hmm_logits[..., 3]).clamp(
-                PVVEP05_UNIFIED_MDI_PROB_EPS, 1.0 - PVVEP05_UNIFIED_MDI_PROB_EPS
-            )
-            pred_ins_lo_v = (
-                torch.log(p_mi_pred_v) + torch.log(1.0 - p_ii_pred_v) - torch.log(1.0 - p_md_pred_v) - c_junc_pred_v
-            )
-            p_md_ins_t = torch.where(uni_ins_v, hmm_raw[..., 0], half_v).clamp(
-                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
-            )
-            p_mi_ins_t = torch.where(uni_ins_v, hmm_raw[..., 2], half_v).clamp(
-                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
-            )
-            p_ii_ins_t = torch.where(uni_ins_v, hmm_raw[..., 3], half_v).clamp(
-                PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS, 1.0 - PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS
-            )
-            tgt_ins_lo_v = (
-                torch.log(p_mi_ins_t) + torch.log(1.0 - p_ii_ins_t) - torch.log(1.0 - p_md_ins_t) - c_junc_tgt_v
-            )
-            u_ins_lmap_v = F.smooth_l1_loss(pred_ins_lo_v, tgt_ins_lo_v, beta=1.0, reduction="none")
-            uivf = uni_ins_v.to(torch.float32)
 
             vals = torch.stack(
                 [
@@ -1168,14 +1115,14 @@ def evaluate_v2_tower_validation(
                     h_cnt_acc,
                     (dk * df).sum(),
                     df.sum(),
-                    (bce4 * hf4).sum(),
-                    hf4.sum(),
+                    hmm_loss_sum_v,
+                    hmm_cnt_v,
                     (ik * ivf).sum(),
                     ivf.sum(),
-                    (u_del_lmap_v * udvf).sum(),
-                    udvf.sum(),
-                    (u_ins_lmap_v * uivf).sum(),
-                    uivf.sum(),
+                    u_del_sum_v,
+                    u_del_cnt_v,
+                    u_ins_sum_v,
+                    u_ins_cnt_v,
                     sigmas.sum(),
                 ]
             ).cpu().tolist()

@@ -1241,13 +1241,31 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
         "UnifiedMdi must bypass bolt-on 2.0 * analytical_bits completely"
     );
 
-    // Exact match against `score_pvvep05_indel_edit_span_unified_mdi * LOG2_E`.
+    // Exact match against `score_pvvep05_indel_edit_span_unified_mdi * fused.scale_bits()`
+    // (`INV-V70-UNIT-HOMOGENEITY-1`: single-tower `sigma_t / sigma_t = 1` exact bit recovery).
     if let LandscapeNeuralOutput::V5(ref fused) = land_no_an.neural {
-        let expected_nats =
+        let expected_z =
             score_pvvep05_indel_edit_span_unified_mdi(fused, &land_no_an.wt_aa, (6, 7), b"");
         let expected_bits =
-            PvvepProteinLandscape::f64_to_clean_f32(expected_nats * core::f64::consts::LOG2_E);
+            PvvepProteinLandscape::f64_to_clean_f32(expected_z * fused.scale_bits());
         assert_eq!(b_no_an.to_bits(), expected_bits.to_bits());
+
+        // Equal-length replacement routed through `score_indel_span_bits` must match
+        // `score_substitutions_decomposed_with_masks` identically.
+        let mut repl_res = residues_from_ascii(seq);
+        repl_res[5] = Residue::A;
+        repl_res[6] = Residue::W;
+        let eq_bits = land_no_an
+            .score_indel_span_bits(5, 7, &repl_res[5..7], false)
+            .expect("equal-length replacement bits");
+        let decomp = land_no_an
+            .score_substitutions(&[(5, Residue::A.as_u8()), (6, Residue::W.as_u8())])
+            .expect("decomposed substitution bits");
+        assert!(
+            (f64::from(eq_bits) - f64::from(decomp.delta_e_total)).abs() < 1e-5,
+            "equal-length indel span ({eq_bits}) must match substitution scorer ({})",
+            decomp.delta_e_total
+        );
     } else {
         panic!("expected V5 landscape");
     }

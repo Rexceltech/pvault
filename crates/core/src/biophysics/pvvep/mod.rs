@@ -15,6 +15,7 @@ pub mod features;
 pub mod format;
 pub mod format_v2;
 pub mod fusion;
+pub mod indel_scoring;
 pub mod kernel;
 pub mod kernel_v2;
 pub mod optimize;
@@ -54,6 +55,11 @@ pub use fusion::{
     score_pvvep05_single_mutant, score_pvvep05_tower_multi_mutant_unscaled,
     score_pvvep05_tower_single_delta_e,
 };
+pub use indel_scoring::{
+    IndelSpan, IndelTransitionSimplex, RegisterShiftWindow, score_pvvep05_indel_edit,
+    score_pvvep05_indel_edit_span, score_pvvep05_indel_edit_span_unified_mdi,
+    score_pvvep05_indel_edit_span_with_mode, score_pvvep05_indel_edit_with_mode,
+};
 pub use kernel::{
     PvvepPottsOutput, PvvepScratch, infer_pvvep, infer_pvvep_from_precomputed_graph,
     log_sigmoid_f64, resolve_pvvep_regime, score_indel_edit, score_multi_mutant_delta_e,
@@ -65,9 +71,7 @@ pub use kernel_v2::{
     compute_evo_v4_cross_shell_jsd_dh_site, compute_pvvep05_tower_cond_logits,
     dequantize_gauss_dca_j_pair_double_centered, infer_pvvep05, run_pvvep05_evo_forward,
     run_pvvep05_evo_from_precomputed, run_pvvep05_struct3d_forward,
-    run_pvvep05_struct3d_from_precomputed, score_pvvep05_indel_edit, score_pvvep05_indel_edit_span,
-    score_pvvep05_indel_edit_span_unified_mdi, score_pvvep05_indel_edit_span_with_mode,
-    score_pvvep05_indel_edit_with_mode,
+    run_pvvep05_struct3d_from_precomputed,
 };
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
@@ -108,17 +112,17 @@ pub use types::{
     PVVEP05_MAX_INDEL_REG_HALF_WIN, PVVEP05_MAX_MEMBERS, PVVEP05_MAX_PARTNER_K_NEIGHBORS,
     PVVEP05_MAX_PARTNER_RESIDUES, PVVEP05_MAX_SKIP_HIDDEN, PVVEP05_NUM_CLOSURE_3D_CHANNELS,
     PVVEP05_NUM_COFACTOR_GEOM_CHANNELS, PVVEP05_NUM_INDEL_HMM_CHANNELS,
-    PVVEP05_STRUCT3D_BASE_NODE_DIM, PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_GNM_DIM,
-    PVVEP05_STRUCT3D_NODE_IN_DIM, PVVEP05_VERSION, PVVEP05_WEIGHT_DTYPE_FP32_BLIS,
-    Pvvep05DefaultIndelMode, Pvvep05EvoMsaInput, Pvvep05GaussDcaCsr, Pvvep05HeaderFlags,
-    Pvvep05PartnerInput, Pvvep05ProteinInput, Pvvep05Struct3dExtra, PvvepApcMiCsr,
-    PvvepEnsembleMode, PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput,
-    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE, UNKNOWN_OR_GAP_AA_U8,
-    VEP_BASE_NODE_DIM, VEP_DEFAULT_K_NEIGHBORS, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF,
-    VEP_DUAL_3D_NEIGHBORS, VEP_DUAL_APCMI_NEIGHBORS, VEP_EDGE_SCALAR_DIM, VEP_MSA_APCMI_NEIGHBORS,
-    VEP_MSA_LOCAL_NEIGHBORS, VEP_NODE_IN_DIM, VEP_NUM_INDEL_CHANNELS, VEP_NUM_PAIR_ATOMS,
-    VEP_RBF_D_MAX, VEP_RBF_D_MIN, VEP_SE3_EDGE_DIM, VEP_TORSION_DIM,
-    compute_pvvep05_evo_edge_in_dim, compute_pvvep05_struct3d_edge_in_dim, compute_vep_edge_in_dim,
-    f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
-    unpack_dssp_3di_u8,
+    PVVEP05_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP05_STRUCT3D_BASE_NODE_DIM,
+    PVVEP05_STRUCT3D_EDGE_SCALAR_DIM, PVVEP05_STRUCT3D_GNM_DIM, PVVEP05_STRUCT3D_NODE_IN_DIM,
+    PVVEP05_VERSION, PVVEP05_WEIGHT_DTYPE_FP32_BLIS, Pvvep05DefaultIndelMode, Pvvep05EvoMsaInput,
+    Pvvep05GaussDcaCsr, Pvvep05HeaderFlags, Pvvep05PartnerInput, Pvvep05ProteinInput,
+    Pvvep05Struct3dExtra, PvvepApcMiCsr, PvvepEnsembleMode, PvvepError, PvvepModalityRegime,
+    PvvepPhyloMsaInput, PvvepProteinInput, PvvepStruct3dInput, PvvepStructureModality,
+    STATE3DI_UNMODELED_CODE, UNKNOWN_OR_GAP_AA_U8, VEP_BASE_NODE_DIM, VEP_DEFAULT_K_NEIGHBORS,
+    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_DUAL_3D_NEIGHBORS, VEP_DUAL_APCMI_NEIGHBORS,
+    VEP_EDGE_SCALAR_DIM, VEP_MSA_APCMI_NEIGHBORS, VEP_MSA_LOCAL_NEIGHBORS, VEP_NODE_IN_DIM,
+    VEP_NUM_INDEL_CHANNELS, VEP_NUM_PAIR_ATOMS, VEP_RBF_D_MAX, VEP_RBF_D_MIN, VEP_SE3_EDGE_DIM,
+    VEP_TORSION_DIM, compute_pvvep05_evo_edge_in_dim, compute_pvvep05_struct3d_edge_in_dim,
+    compute_vep_edge_in_dim, f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits,
+    pack_dssp_3di_u8, quantize_simplex_20_u8, unpack_dssp_3di_u8,
 };

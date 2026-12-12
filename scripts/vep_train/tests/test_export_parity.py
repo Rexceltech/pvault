@@ -1333,8 +1333,10 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         del_s5 = _score_pvvep05_tower_deletion_span_unified_mdi(
             cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 5, 6
         )
-        # With hmm_zero -> p_MD=p_MM=p_DM=0.5 -> delta_trans == 0 -> score == -m_5!
-        self.assertAlmostEqual(del_s5, -exact_m5, places=6)
+        # Under 3-way simplex at hmm_zero: p_MM=p_MD=p_MI=1/3, p_DM=1/2 ->
+        # open log(p_MD/p_MM)=0, trailing close log(p_DM/p_MM)=ln(1.5) -> score == ln(1.5) - m_5!
+        close_at_zero = math.log(1.5)
+        self.assertAlmostEqual(del_s5, close_at_zero - exact_m5, places=6)
 
         # Constant shift invariance (+12.5 to all 20 entries)
         cond_shifted = cond + np.float32(12.5)
@@ -1348,13 +1350,13 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         ins_s5_shift = _score_pvvep05_tower_insertion_span_unified_mdi(
             cond_shifted, hmm_zero, ins_zero, sw_ones, wt, 1.0, 6, np.array([0], dtype=np.int64)
         )
-        self.assertAlmostEqual(ins_s5, ins_s5_shift, places=5)
+        self.assertAlmostEqual(ins_s5, ins_s5_shift, places=12)
 
-        # Flat site (site 3 is all-zero) -> margin == 0.0 -> del_s3 == 0.0 (since hmm_zero)
+        # Flat site (site 3 is all-zero) -> margin == 0.0 -> del_s3 == ln(1.5) (trailing D->M close)
         del_s3 = _score_pvvep05_tower_deletion_span_unified_mdi(
             cond, j_zero, nbr_idx, edge_mask, hmm_zero, sw_ones, wt, 1.0, 3, 4
         )
-        self.assertAlmostEqual(del_s3, 0.0, places=12)
+        self.assertAlmostEqual(del_s3, close_at_zero, places=12)
 
         # 2. Register-shift Boltzmann LME parity: PyTorch vs NumPy (single tower) + Fused dual-tower manual LME
         def _make_tower(seed_off: int, with_hop: bool) -> dict[str, object]:

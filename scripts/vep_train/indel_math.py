@@ -1,0 +1,1101 @@
+"""Single Source of Truth (SSOT) for `PVVEP07` 3-Way Simplex `UnifiedMdi` Indel Math
+(PyTorch training/validation losses & fp64 PyTorch/NumPy scorers matching Rust `indel_scoring.rs`,
+`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`).
+
+All outgoing Match-state transitions form an exact 3-way softmax simplex with fixed reference
+logit `z_MM = 0`:
+    log_z_m  = logsumexp(0, z_MD, z_MI)
+    log_p_mm = -log_z_m
+    log_p_md = z_MD - log_z_m
+    log_p_mi = z_MI - log_z_m
+    p_MM + p_MD + p_MI == 1.0 identically, and log(p_MI / p_MM) = z_MI < 0 whenever p_MI < p_MM.
+
+All single-tower `UnifiedMdi` span log-odds (HMM transitions, unsaturated Potts WT margins,
+internal `J_ij` / Hopfield corrections, and zero-sum insertion AA emissions) are accumulated in
+nats and divided uniformly by `sigma_t = max(sigma, rms_min_scale)` to match unit-RMS fused
+substitutions and Boltzmann register-shift `sub_cost`. Insertions omit `- c_junc`.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+from .constants import (
+    NUM_AA_CHANNELS,
+    PVVEP05_DEFAULT_INDEL_REG_BETA,
+    PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+    PVVEP05_DEFAULT_RMS_MIN_SCALE,
+    PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+    PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+)
+
+# Symmetric logit clamp matching Rust `indel_scoring.rs::INDEL_LOGIT_CLAMP_ABS`.
+INDEL_LOGIT_CLAMP_ABS: float = 20.0
+_SIMPLEX_CE_MM_FLOOR: float = 1.0e-6
+
+
+def _zero_grad_scalar(t: Tensor) -> Tensor:
+    import torch
+
+    return (t.sum() * 0.0).to(torch.float32)
+
+
+def _log_sigmoid_f64(x: float) -> float:
+    if x >= 0.0:
+        return -math.log1p(math.exp(-x))
+    return x - math.log1p(math.exp(x))
+
+
+def _sanitize_logit_f64(raw: float) -> float:
+    if not math.isfinite(raw):
+        return 0.0
+    if raw > INDEL_LOGIT_CLAMP_ABS:
+        return INDEL_LOGIT_CLAMP_ABS
+    if raw < -INDEL_LOGIT_CLAMP_ABS:
+        return -INDEL_LOGIT_CLAMP_ABS
+    return raw
+
+
+def indel_transition_simplex_numpy(
+    raw_logits: np.ndarray | list[float] | tuple[float, float, float, float],
+) -> tuple[float, float, float, float, float, float, float]:
+    """Exact fp64 mirror of Rust `IndelTransitionSimplex::from_raw_logits`.
+
+    Returns `(log_p_mm, log_p_md, log_p_mi, log_p_dd, log_p_dm, log_p_ii, log_p_im)`.
+    """
+    z_md = _sanitize_logit_f64(float(raw_logits[0]))
+    z_dd = _sanitize_logit_f64(float(raw_logits[1]))
+    z_mi = _sanitize_logit_f64(float(raw_logits[2]))
+    z_ii = _sanitize_logit_f64(float(raw_logits[3]))
+
+    m_max = max(0.0, z_md, z_mi)
+    log_z_m = m_max + math.log(math.exp(-m_max) + math.exp(z_md - m_max) + math.exp(z_mi - m_max))
+
+    return (
+        -log_z_m,
+        z_md - log_z_m,
+        z_mi - log_z_m,
+        _log_sigmoid_f64(z_dd),
+        _log_sigmoid_f64(-z_dd),
+        _log_sigmoid_f64(z_ii),
+        _log_sigmoid_f64(-z_ii),
+    )
+
+
+def indel_transition_simplex_torch(indel_hmm_logits: Tensor) -> dict[str, Tensor]:
+    """Exact differentiable 3-way Match simplex + affine D/I log-probabilities from `[..., 4]` logits."""
+    import torch
+    import torch.nn.functional as F
+
+    z_clean = torch.where(
+        torch.isfinite(indel_hmm_logits),
+        indel_hmm_logits,
+        torch.zeros_like(indel_hmm_logits),
+    ).clamp(-INDEL_LOGIT_CLAMP_ABS, INDEL_LOGIT_CLAMP_ABS)
+    z_md = z_clean[..., 0]
+    z_dd = z_clean[..., 1]
+    z_mi = z_clean[..., 2]
+    z_ii = z_clean[..., 3]
+    z_zero = torch.zeros_like(z_md)
+
+    m_logits = torch.stack((z_zero, z_md, z_mi), dim=-1)
+    log_z_m = torch.logsumexp(m_logits, dim=-1)
+
+    return {
+        "z_md": z_md,
+        "z_dd": z_dd,
+        "z_mi": z_mi,
+        "z_ii": z_ii,
+        "log_z_m": log_z_m,
+        "log_p_mm": -log_z_m,
+        "log_p_md": z_md - log_z_m,
+        "log_p_mi": z_mi - log_z_m,
+        "log_p_dd": F.logsigmoid(z_dd),
+        "log_p_dm": F.logsigmoid(-z_dd),
+        "log_p_ii": F.logsigmoid(z_ii),
+        "log_p_im": F.logsigmoid(-z_ii),
+    }
+
+
+def project_m_simplex_targets_torch(
+    p_md_raw: Tensor,
+    p_mi_raw: Tensor,
+    *,
+    mm_floor: float = _SIMPLEX_CE_MM_FLOOR,
+    open_floor: float = 0.0,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Projects raw empirical `(p_MD, p_MI)` onto the valid 3-simplex `(q_MM, q_MD, q_MI)`.
+
+    Preserves exact `(p_MD, p_MI)` whenever `p_MD + p_MI <= 1 - mm_floor`, and rescales
+    `(p_MD, p_MI)` proportionally on rare hyper-gapped `PVVSHD04` columns where raw independent
+    counts sum above `1 - mm_floor`, guaranteeing `q_MM >= mm_floor` and `q_MM + q_MD + q_MI == 1`.
+    """
+    import torch
+
+    hi_single = 1.0 - float(mm_floor) - float(open_floor)
+    p_md = torch.where(torch.isfinite(p_md_raw), p_md_raw, torch.zeros_like(p_md_raw)).clamp(
+        float(open_floor), hi_single
+    )
+    p_mi = torch.where(torch.isfinite(p_mi_raw), p_mi_raw, torch.zeros_like(p_mi_raw)).clamp(
+        float(open_floor), hi_single
+    )
+    max_open = 1.0 - float(mm_floor)
+    s_open = p_md + p_mi
+    scale = torch.where(s_open > max_open, max_open / s_open.clamp_min(1.0e-12), torch.ones_like(s_open))
+    q_md = p_md * scale
+    q_mi = p_mi * scale
+    q_mm = (1.0 - q_md - q_mi).clamp_min(float(mm_floor))
+    return q_mm, q_md, q_mi
+
+
+def compute_indel_hmm_simplex_loss_torch(
+    *,
+    indel_hmm_logits: Tensor,  # [..., 4] fp32
+    indel_hmm_raw: Tensor,  # [..., 4] fp32 ([p_MD, p_DD, p_MI, p_II])
+    indel_hmm_valid: Tensor,  # [...] long bitmask (bits 0..3)
+    indel_base_ok: Tensor,  # [...] bool
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Exact 3-way simplex M-state cross-entropy + D->D / I->I BCE loss (`INV-V70-SIMPLEX-MDI-1`).
+
+    Handles all 3 M-state validity cases via exact marginal likelihood:
+    - `bit_md & bit_mi`: 3-way categorical cross-entropy `-(q_MM log p_MM + q_MD log p_MD + q_MI log p_MI)`
+    - `bit_md & ~bit_mi`: exact marginal CE `-q_MD log p_MD - (1 - q_MD) log(p_MM + p_MI)`
+    - `bit_mi & ~bit_md`: exact marginal CE `-q_MI log p_MI - (1 - q_MI) log(p_MM + p_MD)`
+    - `bit_dd` / `bit_ii`: exact Bernoulli `binary_cross_entropy_with_logits`.
+
+    Returns `(mean_loss, loss_sum, valid_count_sum)`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    logits32 = indel_hmm_logits.to(torch.float32)
+    raw32 = indel_hmm_raw.to(torch.float32)
+    valid_bits = indel_hmm_valid.to(torch.long)
+    base_ok = indel_base_ok.to(torch.bool)
+
+    bit_md = (valid_bits & 1) != 0
+    bit_dd = (valid_bits & 2) != 0
+    bit_mi = (valid_bits & 4) != 0
+    bit_ii = (valid_bits & 8) != 0
+
+    fin_md = torch.isfinite(raw32[..., 0])
+    fin_dd = torch.isfinite(raw32[..., 1])
+    fin_mi = torch.isfinite(raw32[..., 2])
+    fin_ii = torch.isfinite(raw32[..., 3])
+
+    ok_md = base_ok & bit_md & fin_md
+    ok_mi = base_ok & bit_mi & fin_mi
+    ok_both_m = ok_md & ok_mi
+    ok_only_md = ok_md & (~ok_mi)
+    ok_only_mi = ok_mi & (~ok_md)
+    ok_dd = base_ok & bit_dd & fin_dd
+    ok_ii = base_ok & bit_ii & fin_ii
+
+    any_valid = bool((ok_both_m | ok_only_md | ok_only_mi | ok_dd | ok_ii).any())
+    if not any_valid:
+        z = _zero_grad_scalar(logits32)
+        return z, z, torch.zeros((), device=logits32.device, dtype=torch.float32)
+
+    sx = indel_transition_simplex_torch(logits32)
+    z_zero = torch.zeros_like(sx["z_md"])
+
+    q_mm, q_md, q_mi = project_m_simplex_targets_torch(raw32[..., 0], raw32[..., 2])
+    ce_both = -(q_mm * sx["log_p_mm"] + q_md * sx["log_p_md"] + q_mi * sx["log_p_mi"])
+
+    p_md_marg = torch.where(ok_only_md, raw32[..., 0], z_zero).clamp(0.0, 1.0)
+    log_not_md = torch.logsumexp(torch.stack((z_zero, sx["z_mi"]), dim=-1), dim=-1) - sx["log_z_m"]
+    ce_only_md = -(p_md_marg * sx["log_p_md"] + (1.0 - p_md_marg) * log_not_md)
+
+    p_mi_marg = torch.where(ok_only_mi, raw32[..., 2], z_zero).clamp(0.0, 1.0)
+    log_not_mi = torch.logsumexp(torch.stack((z_zero, sx["z_md"]), dim=-1), dim=-1) - sx["log_z_m"]
+    ce_only_mi = -(p_mi_marg * sx["log_p_mi"] + (1.0 - p_mi_marg) * log_not_mi)
+
+    safe_dd = torch.where(ok_dd, raw32[..., 1], z_zero).clamp(0.0, 1.0)
+    bce_dd = F.binary_cross_entropy_with_logits(sx["z_dd"], safe_dd, reduction="none")
+
+    safe_ii = torch.where(ok_ii, raw32[..., 3], z_zero).clamp(0.0, 1.0)
+    bce_ii = F.binary_cross_entropy_with_logits(sx["z_ii"], safe_ii, reduction="none")
+
+    zeros_f = torch.zeros_like(ce_both)
+    loss_sum = (
+        torch.where(ok_both_m, ce_both, zeros_f).sum()
+        + torch.where(ok_only_md, ce_only_md, zeros_f).sum()
+        + torch.where(ok_only_mi, ce_only_mi, zeros_f).sum()
+        + torch.where(ok_dd, bce_dd, zeros_f).sum()
+        + torch.where(ok_ii, bce_ii, zeros_f).sum()
+    )
+    count_sum = (
+        ok_both_m.to(torch.float32).sum()
+        + ok_only_md.to(torch.float32).sum()
+        + ok_only_mi.to(torch.float32).sum()
+        + ok_dd.to(torch.float32).sum()
+        + ok_ii.to(torch.float32).sum()
+    )
+    mean_loss = loss_sum / count_sum.clamp_min(1.0)
+    return mean_loss, loss_sum, count_sum
+
+
+def compute_unified_mdi_1site_indel_loss_torch(
+    *,
+    indel_hmm_logits: Tensor,  # [..., 4] fp32 ([z_MD, z_DD, z_MI, z_II])
+    wt_cond: Tensor,  # [..., 20] fp32 (exact WT conditional logits in nats)
+    wt_aa: Tensor,  # [...] long
+    indel_hmm_raw: Tensor,  # [..., 4] fp32 (empirical [p_MD, p_DD, p_MI, p_II])
+    indel_hmm_valid: Tensor,  # [...] long bitmask (bits 0..3)
+    deep_aa_raw: Tensor,  # [..., 20] fp32 (empirical deep AA dist)
+    indel_base_ok: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
+    deep_v: Tensor,  # [...] bool (includes anti_copy_mask on Evo towers)
+    target_hmm_eps: float = PVVEP06_UNIFIED_MDI_TARGET_HMM_EPS,
+    target_deep_eps: float = PVVEP06_UNIFIED_MDI_TARGET_DEEP_EPS,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Differentiable 1-site `UnifiedMdi` deletion + insertion SmoothL1 loss strictly in nats
+    (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
+
+    - Deletion mask requires `bit_md & bit_mi & fin_md & fin_mi & deep_v & wt_valid` so both
+      `p_MD` and `p_MI` are observed before projecting `(q_MM, q_MD, q_MI)` onto the 3-simplex.
+    - Insertion mask requires `bit_md & bit_mi & bit_ii & fin_md & fin_mi & fin_ii` (zero
+      `- c_junc`, so `deep_v`, `wt_valid`, and `right_idx` are unnecessary).
+    - Both predicted and target log-odds are strictly in nats (zero `1/sigma_t` mismatch).
+
+    Returns `(combined_loss, del_loss_sum, del_cnt, ins_loss_sum, ins_cnt)`.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    logits32 = indel_hmm_logits.to(torch.float32)
+    cond32 = wt_cond.to(torch.float32)
+    raw32 = indel_hmm_raw.to(torch.float32)
+    valid_bits = indel_hmm_valid.to(torch.long)
+    base_ok = indel_base_ok.to(torch.bool)
+    deep_ok = deep_v.to(torch.bool)
+
+    wt_valid = (wt_aa >= 0) & (wt_aa < NUM_AA_CHANNELS)
+    bit_md = (valid_bits & 1) != 0
+    bit_mi = (valid_bits & 4) != 0
+    bit_ii = (valid_bits & 8) != 0
+    fin_md = torch.isfinite(raw32[..., 0])
+    fin_mi = torch.isfinite(raw32[..., 2])
+    fin_ii = torch.isfinite(raw32[..., 3])
+
+    both_m_obs = base_ok & bit_md & bit_mi & fin_md & fin_mi
+    del_mask = both_m_obs & deep_ok & wt_valid
+    ins_mask = both_m_obs & bit_ii & fin_ii
+
+    has_del = bool(del_mask.any())
+    has_ins = bool(ins_mask.any())
+    zero_f = torch.zeros((), device=logits32.device, dtype=torch.float32)
+    if (not has_del) and (not has_ins):
+        zg = _zero_grad_scalar(logits32) + _zero_grad_scalar(cond32)
+        return zg, zg, zero_f, zg, zero_f
+
+    sx = indel_transition_simplex_torch(logits32)
+    t_eps = float(target_hmm_eps)
+    q_mm_tgt, q_md_tgt, q_mi_tgt = project_m_simplex_targets_torch(
+        raw32[..., 0],
+        raw32[..., 2],
+        mm_floor=t_eps,
+        open_floor=t_eps,
+    )
+
+    del_loss: Tensor | None = None
+    del_loss_sum = zero_f
+    del_cnt = zero_f
+    if has_del:
+        safe_wt = torch.where(wt_valid, wt_aa, torch.zeros_like(wt_aa))
+        wt_cond_wt = torch.gather(cond32, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+        c_site_pred_nats = wt_cond_wt - cond32.mean(dim=-1)
+
+        deep_aa_safe = torch.where(
+            (wt_valid & deep_ok).unsqueeze(-1),
+            deep_aa_raw.to(torch.float32),
+            torch.full_like(deep_aa_raw, 1.0 / float(NUM_AA_CHANNELS), dtype=torch.float32),
+        ).clamp(float(target_deep_eps), 1.0)
+        log_deep_all = torch.log(deep_aa_safe)
+        log_deep_wt = torch.gather(log_deep_all, dim=-1, index=safe_wt.unsqueeze(-1)).squeeze(-1)
+        c_site_tgt_nats = log_deep_wt - log_deep_all.mean(dim=-1)
+
+        pred_del_lo = (sx["log_p_md"] - sx["log_p_mm"]) - c_site_pred_nats
+        tgt_del_lo = (torch.log(q_md_tgt) - torch.log(q_mm_tgt)) - c_site_tgt_nats
+        del_lmap = F.smooth_l1_loss(pred_del_lo, tgt_del_lo.detach(), beta=1.0, reduction="none")
+        df = del_mask.to(torch.float32)
+        del_loss_sum = (del_lmap * df).sum()
+        del_cnt = df.sum()
+        del_loss = del_loss_sum / del_cnt.clamp_min(1.0)
+
+    ins_loss: Tensor | None = None
+    ins_loss_sum = zero_f
+    ins_cnt = zero_f
+    if has_ins:
+        pred_ins_lo = sx["log_p_mi"] + sx["log_p_im"] - sx["log_p_mm"]
+        half = torch.full_like(raw32[..., 3], 0.5)
+        p_ii_tgt = torch.where(ins_mask, raw32[..., 3], half).clamp(t_eps, 1.0 - t_eps)
+        tgt_ins_lo = torch.log(q_mi_tgt) + torch.log(1.0 - p_ii_tgt) - torch.log(q_mm_tgt)
+        ins_lmap = F.smooth_l1_loss(pred_ins_lo, tgt_ins_lo.detach(), beta=1.0, reduction="none")
+        inf = ins_mask.to(torch.float32)
+        ins_loss_sum = (ins_lmap * inf).sum()
+        ins_cnt = inf.sum()
+        ins_loss = ins_loss_sum / ins_cnt.clamp_min(1.0)
+
+    if del_loss is not None and ins_loss is not None:
+        combined = 0.5 * (del_loss + ins_loss)
+    elif del_loss is not None:
+        combined = del_loss
+    else:
+        assert ins_loss is not None
+        combined = ins_loss
+    return combined, del_loss_sum, del_cnt, ins_loss_sum, ins_cnt
+
+
+# ============================================================================
+# Shared NumPy fp64 UnifiedMdi Scorers (Parity SSOT with Rust `indel_scoring.rs`)
+# ============================================================================
+
+
+def _log_softmax_20_f64_numpy(logits: np.ndarray) -> np.ndarray:
+    x = np.asarray(logits, dtype=np.float64)
+    m = float(np.max(x))
+    if not math.isfinite(m):
+        return np.full((NUM_AA_CHANNELS,), -math.log(float(NUM_AA_CHANNELS)), dtype=np.float64)
+    lse = m + math.log(float(np.sum(np.exp(x - m))))
+    return x - lse
+
+
+def _zero_sum_wt_margin_nats_numpy(cond_row: np.ndarray, aa_idx: int) -> float:
+    if aa_idx < 0 or aa_idx >= NUM_AA_CHANNELS:
+        return 0.0
+    row = np.asarray(cond_row, dtype=np.float64)
+    if not bool(np.all(np.isfinite(row))):
+        return 0.0
+    return float(row[aa_idx] - np.mean(row))
+
+
+def boltzmann_log_mean_exp_numpy(cand_scores: list[float] | np.ndarray, beta: float) -> float:
+    """Stabilized Boltzmann log-mean-exp `(1 / beta) * log(mean_k exp(beta * s_k))`."""
+    arr = np.asarray(cand_scores, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    b = float(beta)
+    scaled = b * arr
+    m_max = float(np.max(scaled))
+    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / b)
+
+
+def score_tower_deletion_span_unified_mdi_numpy(
+    cond_logits: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    indel_hmm_logits: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    sigma: float,
+    del_s: int,
+    del_e: int,
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Exact single-tower `UnifiedMdi` deletion span score in unit-RMS z-units (fp64)."""
+    seq_len = int(cond_logits.shape[0])
+    ds = max(min(int(del_s), seq_len), 0)
+    de = max(min(int(del_e), seq_len), ds)
+    if seq_len == 0 or ds >= de:
+        return 0.0
+
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    sw = np.asarray(site_weights, dtype=np.float64)
+
+    delta_trans_nats = 0.0
+    emit_wt_sum_nats = 0.0
+    internal_j_sum_nats = 0.0
+
+    for i in range(ds, de):
+        w_i = float(sw[i])
+        if w_i != 0.0:
+            log_p_mm, log_p_md, _log_p_mi, log_p_dd, _log_p_dm, _log_p_ii, _log_p_im = (
+                indel_transition_simplex_numpy(indel_hmm_logits[i])
+            )
+            if i == ds:
+                delta_trans_nats += w_i * (log_p_md - log_p_mm)
+            else:
+                delta_trans_nats += w_i * (log_p_dd - log_p_mm)
+
+        wi = int(wt[i])
+        if wi < 0 or wi >= NUM_AA_CHANNELS:
+            continue
+        if w_i != 0.0:
+            emit_wt_sum_nats += w_i * _zero_sum_wt_margin_nats_numpy(cond_logits[i], wi)
+        for s in range(nbr.shape[1]):
+            if not em[i, s]:
+                continue
+            j = int(nbr[i, s])
+            if ds <= j < de and j != i:
+                wj = int(wt[j])
+                if 0 <= wj < NUM_AA_CHANNELS:
+                    w_ij = 0.5 * (w_i + float(sw[j]))
+                    if w_ij != 0.0:
+                        internal_j_sum_nats += w_ij * float(j_ij[i, s, wi, wj])
+
+    if de < seq_len:
+        w_e = float(sw[de])
+        if w_e != 0.0:
+            log_p_mm_e, _md, _mi, _dd, log_p_dm_e, _ii, _im = indel_transition_simplex_numpy(
+                indel_hmm_logits[de]
+            )
+            delta_trans_nats += w_e * (log_p_dm_e - log_p_mm_e)
+
+    hop_internal_nats = 0.0
+    if hopfield_w is not None and hopfield_gamma_eff is not None and (de - ds) >= 2:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        wt_d = wt[ds:de]
+        valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS)
+        safe_d = np.where(valid_d, wt_d, 0)
+        d_slice = w64[np.arange(ds, de), safe_d, :] * valid_d[:, None].astype(np.float64)
+        sw_d = sw[ds:de, None]
+        d_m = d_slice.sum(axis=0)
+        wd_m = (sw_d * d_slice).sum(axis=0)
+        qw_m = (sw_d * d_slice * d_slice).sum(axis=0)
+        hop_internal_nats = -0.5 * float(np.sum(g64 * (wd_m * d_m - qw_m)))
+
+    delta_emit_nats = -emit_wt_sum_nats + 0.5 * internal_j_sum_nats - hop_internal_nats
+    return float((delta_trans_nats + delta_emit_nats) * inv_sigma)
+
+
+def score_tower_insertion_span_unified_mdi_numpy(
+    indel_hmm_logits: np.ndarray,
+    ins_aa_logits: np.ndarray,
+    site_weights: np.ndarray,
+    sigma: float,
+    prefix: int,
+    ins_aa: np.ndarray,
+    *,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Exact single-tower `UnifiedMdi` insertion span score in unit-RMS z-units (fp64).
+
+    Omits `- c_junc` and divides both 3-way simplex transition log-odds and zero-sum insertion
+    AA emission log-odds uniformly by `sigma_t`.
+    """
+    seq_len = int(indel_hmm_logits.shape[0])
+    ins = np.asarray(ins_aa, dtype=np.int64)
+    ins_len = int(len(ins))
+    if seq_len == 0 or ins_len == 0:
+        return 0.0
+    left = min(max(int(prefix) - 1, 0), seq_len - 1)
+    right = min(max(int(prefix), 0), seq_len - 1)
+    sw = np.asarray(site_weights, dtype=np.float64)
+    w_junc = 0.5 * (float(sw[left]) + float(sw[right]))
+    if w_junc == 0.0:
+        return 0.0
+
+    log_p_mm, _md, log_p_mi, _dd, _dm, log_p_ii, log_p_im = indel_transition_simplex_numpy(
+        indel_hmm_logits[left]
+    )
+    trans_ll_nats = (log_p_mi - log_p_mm) + float(ins_len - 1) * log_p_ii + log_p_im
+
+    log_probs = _log_softmax_20_f64_numpy(ins_aa_logits[left])
+    mean_lp = float(np.mean(log_probs))
+    emit_ll_nats = 0.0
+    for a_raw in ins:
+        a = int(a_raw)
+        if 0 <= a < NUM_AA_CHANNELS:
+            emit_ll_nats += float(log_probs[a]) - mean_lp
+
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
+    return float(w_junc * (trans_ll_nats + emit_ll_nats) * inv_sigma)
+
+
+def _numpy_tower_cond_and_single_de(
+    h_i: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    wt: np.ndarray,
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    seq_len = int(h_i.shape[0])
+    cond = np.asarray(h_i, dtype=np.float64).copy()
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+    for i in range(seq_len):
+        for s in range(nbr.shape[1]):
+            if not em[i, s]:
+                continue
+            j = int(nbr[i, s])
+            if 0 <= j < seq_len:
+                wj = int(wt[j])
+                if 0 <= wj < NUM_AA_CHANNELS:
+                    cond[i] += j64[i, s, :, wj]
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        valid = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+        safe_wt = np.where(valid, wt, 0)
+        w_wt = w64[np.arange(seq_len), safe_wt, :] * valid[:, None].astype(np.float64)
+        s_tot = w_wt.sum(axis=0)  # [R]
+        for i in range(seq_len):
+            s_excl = s_tot - w_wt[i]
+            cond[i] += w64[i] @ (g64 * s_excl)
+    cond32 = cond.astype(np.float32)
+    valid_wt = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+    safe_wt = np.where(valid_wt, wt, 0)
+    wt_val = cond32[np.arange(seq_len), safe_wt][:, None]
+    de_mat = np.where(valid_wt[:, None], cond32 - wt_val, np.float32(0.0)).astype(np.float32)
+    return cond32, de_mat
+
+
+def _numpy_tower_multi_epistasis(
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    wt: np.ndarray,
+    muts: list[tuple[int, int]],
+    site_weights: np.ndarray,
+    inv_sigma: float,
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+    pillar_nn_scale: np.ndarray | None = None,
+) -> float:
+    if len(muts) < 2:
+        return 0.0
+    mut_map = {p: a for p, a in muts}
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+    sw = np.asarray(site_weights, dtype=np.float64)
+    pnn = (
+        np.ones_like(sw)
+        if pillar_nn_scale is None
+        else np.asarray(pillar_nn_scale, dtype=np.float64)
+    )
+    epi = 0.0
+    for p, alt_p in muts:
+        wt_p = int(wt[p])
+        c_p = float(sw[p]) * float(pnn[p])
+        for s in range(nbr.shape[1]):
+            if not em[p, s]:
+                continue
+            q = int(nbr[p, s])
+            if q > p and q in mut_map:
+                alt_q = mut_map[q]
+                wt_q = int(wt[q])
+                c_q = float(sw[q]) * float(pnn[q])
+                w_pq = 0.5 * (c_p + c_q)
+                if w_pq == 0.0:
+                    continue
+                delta_j = (
+                    j64[p, s, alt_p, alt_q]
+                    - j64[p, s, alt_p, wt_q]
+                    - j64[p, s, wt_p, alt_q]
+                    + j64[p, s, wt_p, wt_q]
+                )
+                epi += w_pq * float(delta_j) * inv_sigma
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        for idx_a in range(len(muts)):
+            p, alt_p = muts[idx_a]
+            wt_p = int(wt[p])
+            dv_p = w64[p, alt_p] - w64[p, wt_p]
+            c_p = float(sw[p]) * float(pnn[p])
+            for idx_b in range(idx_a + 1, len(muts)):
+                q, alt_q = muts[idx_b]
+                wt_q = int(wt[q])
+                dv_q = w64[q, alt_q] - w64[q, wt_q]
+                c_q = float(sw[q]) * float(pnn[q])
+                w_pq = 0.5 * (c_p + c_q)
+                if w_pq == 0.0:
+                    continue
+                epi += w_pq * float(np.sum(g64 * dv_p * dv_q)) * inv_sigma
+    return float(epi)
+
+
+def score_indel_edit_unified_mdi_numpy(
+    *,
+    wt_aa: np.ndarray,
+    del_start: int,
+    del_end: int,
+    ins_aa: np.ndarray,
+    h_i: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    indel_hmm_logits: np.ndarray,
+    ins_aa_logits: np.ndarray,
+    sigma: float,
+    site_weights: np.ndarray | None = None,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+    register_sub_de: np.ndarray | None = None,
+    cond_logits: np.ndarray | None = None,
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = 0,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Exact single-tower `UnifiedMdi` edit scorer in unit-RMS z-units (NumPy fp64)."""
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    ins = np.asarray(ins_aa, dtype=np.int64)
+    seq_len = int(len(wt))
+    ds0 = max(min(int(del_start), seq_len), 0)
+    de0 = max(min(int(del_end), seq_len), ds0)
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+
+    if del_len == ins_len and (del_len == 0 or np.array_equal(wt[ds0:de0], ins)):
+        return 0.0
+
+    sw = np.ones(seq_len, dtype=np.float64) if site_weights is None else np.asarray(site_weights, dtype=np.float64)
+    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
+
+    if cond_logits is None:
+        cond, de_mat = _numpy_tower_cond_and_single_de(
+            h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
+        )
+    else:
+        cond = np.asarray(cond_logits, dtype=np.float32)
+        valid_wt = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+        safe_wt = np.where(valid_wt, wt, 0)
+        wt_val = cond[np.arange(seq_len), safe_wt][:, None]
+        de_mat = np.where(valid_wt[:, None], cond - wt_val, np.float32(0.0)).astype(np.float32)
+
+    if del_len == ins_len:
+        muts = [
+            (ds0 + t, int(ins[t]))
+            for t in range(del_len)
+            if 0 <= int(ins[t]) < NUM_AA_CHANNELS and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS and int(ins[t]) != int(wt[ds0 + t])
+        ]
+        if not muts:
+            return 0.0
+        total = 0.0
+        if register_sub_de is not None:
+            for p, alt in muts:
+                total += float(register_sub_de[p, alt])
+        else:
+            for p, alt in muts:
+                total += float(sw[p]) * float(de_mat[p, alt]) * inv_sigma
+        total += _numpy_tower_multi_epistasis(
+            j_ij, nbr_idx, edge_mask, wt, muts, sw, inv_sigma,
+            hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
+        )
+        return float(total)
+
+    sub_de = (
+        np.asarray(register_sub_de, dtype=np.float64)
+        if register_sub_de is not None
+        else (sw[:, None] * de_mat.astype(np.float64) * inv_sigma)
+    )
+
+    hw = max(int(indel_reg_half_win), 0)
+    if hw == 0 or (del_len > 0 and ins_len > 0):
+        total = 0.0
+        if del_len > 0:
+            total += score_tower_deletion_span_unified_mdi_numpy(
+                cond, j_ij, nbr_idx, edge_mask, indel_hmm_logits, sw, wt, sigma, ds0, de0,
+                hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff, rms_min_scale=rms_min_scale,
+            )
+        if ins_len > 0:
+            total += score_tower_insertion_span_unified_mdi_numpy(
+                indel_hmm_logits, ins_aa_logits, sw, sigma, ds0, ins, rms_min_scale=rms_min_scale,
+            )
+        return float(total)
+
+    cand_scores: list[float] = []
+    if del_len > 0:
+        for delta in range(-hw, hw + 1):
+            ds = ds0 + delta
+            de = de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(wt[de0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_de[pos, alt_aa])
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = de0 - k_sh + t
+                    alt_aa = int(wt[ds0 - k_sh + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_de[pos, alt_aa])
+            cand_scores.append(
+                score_tower_deletion_span_unified_mdi_numpy(
+                    cond, j_ij, nbr_idx, edge_mask, indel_hmm_logits, sw, wt, sigma, ds, de,
+                    hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff, rms_min_scale=rms_min_scale,
+                )
+                + sub_cost
+            )
+    else:
+        mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
+        for delta in range(-hw, hw + 1):
+            p = ds0 + delta
+            if p < 0 or p > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(mut_aa[ds0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_de[pos, alt_aa])
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = ds0 - k_sh + t
+                    alt_aa = int(mut_aa[ds0 - k_sh + ins_len + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(sub_de[pos, alt_aa])
+            cand_scores.append(
+                score_tower_insertion_span_unified_mdi_numpy(
+                    indel_hmm_logits, ins_aa_logits, sw, sigma, p, mut_aa[p : p + ins_len],
+                    rms_min_scale=rms_min_scale,
+                )
+                + sub_cost
+            )
+    return boltzmann_log_mean_exp_numpy(cand_scores, indel_reg_beta)
+
+
+def score_fused_indel_edit_unified_mdi_numpy(
+    *,
+    wt_aa: np.ndarray,
+    del_start: int,
+    del_end: int,
+    ins_aa: np.ndarray,
+    fused: dict[str, Any],
+    s3d_out: dict[str, Any] | None,
+    evo_out: dict[str, Any] | None,
+    indel_reg_beta: float = PVVEP05_DEFAULT_INDEL_REG_BETA,
+    indel_reg_half_win: int = PVVEP05_DEFAULT_INDEL_REG_HALF_WIN,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> float:
+    """Exact dual-tower fused `UnifiedMdi` indel scorer in unit-RMS z-units matching Rust
+    `score_pvvep05_indel_edit_span_unified_mdi` to `< 1e-6`.
+    """
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    ins = np.asarray(ins_aa, dtype=np.int64)
+    seq_len = int(len(wt))
+    ds0 = max(min(int(del_start), seq_len), 0)
+    de0 = max(min(int(del_end), seq_len), ds0)
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+    if seq_len == 0 or (del_len == ins_len and (del_len == 0 or np.array_equal(wt[ds0:de0], ins))):
+        return 0.0
+
+    fused_de = np.asarray(fused["fused_single_de"], dtype=np.float64)
+    alpha_3d = np.asarray(fused["alpha_3d"], dtype=np.float64)
+    beta_evo = np.asarray(fused["beta_evo"], dtype=np.float64)
+    p3d_nn = fused.get("pillar_3d_nn_scale")
+    pevo_nn = fused.get("pillar_evo_nn_scale")
+
+    if del_len == ins_len:
+        muts = [
+            (ds0 + t, int(ins[t]))
+            for t in range(del_len)
+            if 0 <= int(ins[t]) < NUM_AA_CHANNELS and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS and int(ins[t]) != int(wt[ds0 + t])
+        ]
+        if not muts:
+            return 0.0
+        total = sum(float(fused_de[p, alt]) for p, alt in muts)
+        if s3d_out is not None and fused.get("sigma_3d") is not None:
+            inv_s3 = 1.0 / max(float(fused["sigma_3d"]), float(rms_min_scale))
+            total += _numpy_tower_multi_epistasis(
+                s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"], wt, muts, alpha_3d, inv_s3,
+                pillar_nn_scale=p3d_nn,
+            )
+        if evo_out is not None and fused.get("sigma_evo") is not None:
+            inv_se = 1.0 / max(float(fused["sigma_evo"]), float(rms_min_scale))
+            total += _numpy_tower_multi_epistasis(
+                evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"], wt, muts, beta_evo, inv_se,
+                hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                pillar_nn_scale=pevo_nn,
+            )
+        return float(total)
+
+    s3d_cond = None
+    evo_cond = None
+    if del_len > 0:
+        if s3d_out is not None and fused.get("sigma_3d") is not None:
+            s3d_cond = fused.get("s3d_cond_logits")
+            if s3d_cond is None:
+                s3d_cond, _ = _numpy_tower_cond_and_single_de(
+                    s3d_out["h_i"], s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"], wt
+                )
+        if evo_out is not None and fused.get("sigma_evo") is not None:
+            evo_cond = fused.get("evo_cond_logits")
+            if evo_cond is None:
+                evo_cond, _ = _numpy_tower_cond_and_single_de(
+                    evo_out["h_i"], evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"], wt,
+                    hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                )
+
+    def _eval_del(ds: int, de: int) -> float:
+        sc = 0.0
+        if s3d_out is not None and s3d_cond is not None and fused.get("sigma_3d") is not None:
+            sc += score_tower_deletion_span_unified_mdi_numpy(
+                s3d_cond, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                s3d_out["indel_hmm_logits"], alpha_3d, wt, float(fused["sigma_3d"]), ds, de,
+                rms_min_scale=rms_min_scale,
+            )
+        if evo_out is not None and evo_cond is not None and fused.get("sigma_evo") is not None:
+            sc += score_tower_deletion_span_unified_mdi_numpy(
+                evo_cond, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                evo_out["indel_hmm_logits"], beta_evo, wt, float(fused["sigma_evo"]), ds, de,
+                hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                rms_min_scale=rms_min_scale,
+            )
+        return sc
+
+    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
+        sc = 0.0
+        if s3d_out is not None and fused.get("sigma_3d") is not None:
+            sc += score_tower_insertion_span_unified_mdi_numpy(
+                s3d_out["indel_hmm_logits"], s3d_out["ins_aa_logits"], alpha_3d,
+                float(fused["sigma_3d"]), pref, ins_slice, rms_min_scale=rms_min_scale,
+            )
+        if evo_out is not None and fused.get("sigma_evo") is not None:
+            sc += score_tower_insertion_span_unified_mdi_numpy(
+                evo_out["indel_hmm_logits"], evo_out["ins_aa_logits"], beta_evo,
+                float(fused["sigma_evo"]), pref, ins_slice, rms_min_scale=rms_min_scale,
+            )
+        return sc
+
+    hw = max(int(indel_reg_half_win), 0)
+    if hw == 0 or (del_len > 0 and ins_len > 0):
+        total = 0.0
+        if del_len > 0:
+            total += _eval_del(ds0, de0)
+        if ins_len > 0:
+            total += _eval_ins(ds0, ins)
+        return float(total)
+
+    cand_scores: list[float] = []
+    if del_len > 0:
+        for delta in range(-hw, hw + 1):
+            ds = ds0 + delta
+            de = de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(wt[de0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(fused_de[pos, alt_aa])
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = de0 - k_sh + t
+                    alt_aa = int(wt[ds0 - k_sh + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(fused_de[pos, alt_aa])
+            cand_scores.append(_eval_del(ds, de) + sub_cost)
+    else:
+        mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
+        for delta in range(-hw, hw + 1):
+            p = ds0 + delta
+            if p < 0 or p > seq_len:
+                continue
+            sub_cost = 0.0
+            if delta > 0:
+                for t in range(delta):
+                    pos = ds0 + t
+                    alt_aa = int(mut_aa[ds0 + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(fused_de[pos, alt_aa])
+            elif delta < 0:
+                k_sh = -delta
+                for t in range(k_sh):
+                    pos = ds0 - k_sh + t
+                    alt_aa = int(mut_aa[ds0 - k_sh + ins_len + t])
+                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
+                        sub_cost += float(fused_de[pos, alt_aa])
+            cand_scores.append(_eval_ins(p, mut_aa[p : p + ins_len]) + sub_cost)
+    return boltzmann_log_mean_exp_numpy(cand_scores, indel_reg_beta)
+
+
+# ============================================================================
+# Shared PyTorch fp64 UnifiedMdi Scorers (Exact Parity with NumPy & Rust)
+# ============================================================================
+
+
+def score_unified_mdi_deletion_torch(
+    cond_logits: Tensor,  # [L, 20]
+    j_ij: Tensor,  # [L, K, 20, 20]
+    nbr_idx: Tensor,  # [L, K]
+    edge_mask: Tensor,  # [L, K] bool
+    indel_hmm_logits: Tensor,  # [L, 4]
+    wt_aa: Tensor,  # [L] long
+    sigma: float | Tensor,
+    del_s: int,
+    del_e: int,
+    *,
+    site_weights: Tensor | None = None,
+    hopfield_w: Tensor | None = None,
+    hopfield_gamma_eff: Tensor | None = None,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> Tensor:
+    """Exact single-tower `UnifiedMdi` deletion score in PyTorch fp64 (unit-RMS z-units)."""
+    import torch
+
+    device = cond_logits.device
+    seq_len = int(cond_logits.shape[0])
+    ds = max(min(int(del_s), seq_len), 0)
+    de = max(min(int(del_e), seq_len), ds)
+    zero = torch.zeros((), device=device, dtype=torch.float64)
+    if seq_len == 0 or ds >= de:
+        return zero
+
+    sw = (
+        torch.ones((seq_len,), device=device, dtype=torch.float64)
+        if site_weights is None
+        else site_weights.to(device=device, dtype=torch.float64)
+    )
+    sig_t = (
+        sigma.to(device=device, dtype=torch.float64)
+        if isinstance(sigma, torch.Tensor)
+        else torch.tensor(float(sigma), device=device, dtype=torch.float64)
+    )
+    inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+
+    wt = wt_aa.to(device=device, dtype=torch.long)
+    em = edge_mask.to(device=device, dtype=torch.bool)
+    nbr = nbr_idx.to(device=device, dtype=torch.long)
+    cond64 = cond_logits.to(torch.float64)
+    j64 = j_ij.to(torch.float64)
+    hmm64 = indel_hmm_logits.to(torch.float64)
+
+    sx_span = indel_transition_simplex_torch(hmm64[ds:de])
+    span_sw = sw[ds:de]
+    trans_terms = sx_span["log_p_dd"] - sx_span["log_p_mm"]
+    trans_terms = torch.cat(
+        [(sx_span["log_p_md"][:1] - sx_span["log_p_mm"][:1]), trans_terms[1:]],
+        dim=0,
+    )
+    delta_trans_nats = torch.where(span_sw != 0.0, span_sw * trans_terms, torch.zeros_like(trans_terms)).sum()
+
+    if de < seq_len:
+        w_e = sw[de]
+        sx_e = indel_transition_simplex_torch(hmm64[de])
+        delta_trans_nats = delta_trans_nats + torch.where(
+            w_e != 0.0, w_e * (sx_e["log_p_dm"] - sx_e["log_p_mm"]), zero
+        )
+
+    wt_span = wt[ds:de]
+    valid_span = (wt_span >= 0) & (wt_span < NUM_AA_CHANNELS)
+    safe_wt_span = torch.where(valid_span, wt_span, torch.zeros_like(wt_span))
+    cond_span = cond64[ds:de]
+    cond_wt_span = torch.gather(cond_span, dim=-1, index=safe_wt_span.unsqueeze(-1)).squeeze(-1)
+    margin_span_nats = cond_wt_span - cond_span.mean(dim=-1)
+    emit_mask = valid_span & (span_sw != 0.0) & torch.all(torch.isfinite(cond_span), dim=-1)
+    delta_emit_nats = -torch.where(emit_mask, span_sw * margin_span_nats, torch.zeros_like(margin_span_nats)).sum()
+
+    nbr_span = nbr[ds:de]
+    em_span = em[ds:de]
+    pos_i = torch.arange(ds, de, device=device, dtype=torch.long).unsqueeze(1)
+    in_span = em_span & (nbr_span >= ds) & (nbr_span < de) & (nbr_span != pos_i)
+    safe_j = torch.where(in_span, nbr_span, torch.zeros_like(nbr_span))
+    wt_j = wt[safe_j]
+    pair_ok = in_span & valid_span.unsqueeze(1) & (wt_j >= 0) & (wt_j < NUM_AA_CHANNELS)
+    if bool(pair_ok.any()):
+        safe_wj = torch.where(pair_ok, wt_j, torch.zeros_like(wt_j))
+        j_span = j64[ds:de]
+        span_len_i = de - ds
+        k_width = int(j_span.shape[1])
+        idx_i = torch.arange(span_len_i, device=device, dtype=torch.long)[:, None].expand(span_len_i, k_width)
+        idx_k = torch.arange(k_width, device=device, dtype=torch.long)[None, :].expand(span_len_i, k_width)
+        idx_wi = safe_wt_span[:, None].expand(span_len_i, k_width)
+        j_vals = j_span[idx_i, idx_k, idx_wi, safe_wj]
+        w_ij = 0.5 * (span_sw[:, None] + sw[safe_j])
+        internal_j_sum_nats = torch.where(pair_ok & (w_ij != 0.0), w_ij * j_vals, torch.zeros_like(j_vals)).sum()
+    else:
+        internal_j_sum_nats = zero
+
+    hop_internal_nats = zero
+    if hopfield_w is not None and hopfield_gamma_eff is not None and (de - ds) >= 2:
+        w64 = hopfield_w.to(device=device, dtype=torch.float64)
+        g64 = hopfield_gamma_eff.to(device=device, dtype=torch.float64)
+        idx_span = torch.arange(ds, de, device=device, dtype=torch.long)
+        d_slice = w64[idx_span, safe_wt_span, :] * valid_span.unsqueeze(-1).to(torch.float64)
+        sw_d = span_sw.unsqueeze(-1)
+        d_m = d_slice.sum(dim=0)
+        wd_m = (sw_d * d_slice).sum(dim=0)
+        qw_m = (sw_d * d_slice * d_slice).sum(dim=0)
+        hop_internal_nats = -0.5 * (g64 * (wd_m * d_m - qw_m)).sum()
+
+    delta_emit_nats = delta_emit_nats + 0.5 * internal_j_sum_nats - hop_internal_nats
+    return (delta_trans_nats + delta_emit_nats) * inv_sigma
+
+
+def score_unified_mdi_insertion_torch(
+    indel_hmm_logits: Tensor,  # [L, 4]
+    ins_aa_logits: Tensor,  # [L, 20]
+    sigma: float | Tensor,
+    prefix: int,
+    ins_aa: Tensor | list[int] | np.ndarray,  # [M]
+    *,
+    site_weights: Tensor | None = None,
+    rms_min_scale: float = PVVEP05_DEFAULT_RMS_MIN_SCALE,
+) -> Tensor:
+    """Exact single-tower `UnifiedMdi` insertion score in PyTorch fp64 (unit-RMS z-units, zero `- c_junc`)."""
+    import torch
+    import torch.nn.functional as F
+
+    device = indel_hmm_logits.device
+    seq_len = int(indel_hmm_logits.shape[0])
+    ins_t = (
+        ins_aa.to(device=device, dtype=torch.long)
+        if isinstance(ins_aa, torch.Tensor)
+        else torch.as_tensor(ins_aa, device=device, dtype=torch.long)
+    )
+    ins_len = int(ins_t.numel())
+    zero = torch.zeros((), device=device, dtype=torch.float64)
+    if seq_len == 0 or ins_len == 0:
+        return zero
+
+    left = min(max(int(prefix) - 1, 0), seq_len - 1)
+    right = min(max(int(prefix), 0), seq_len - 1)
+    sw = (
+        torch.ones((seq_len,), device=device, dtype=torch.float64)
+        if site_weights is None
+        else site_weights.to(device=device, dtype=torch.float64)
+    )
+    w_junc = 0.5 * (sw[left] + sw[right])
+    if float(w_junc.detach().item()) == 0.0:
+        return zero
+
+    sx = indel_transition_simplex_torch(indel_hmm_logits[left].to(torch.float64))
+    trans_ll_nats = (sx["log_p_mi"] - sx["log_p_mm"]) + float(ins_len - 1) * sx["log_p_ii"] + sx["log_p_im"]
+
+    ins_lp = F.log_softmax(ins_aa_logits[left].to(torch.float64), dim=-1)
+    mean_lp = ins_lp.mean()
+    ins_valid = (ins_t >= 0) & (ins_t < NUM_AA_CHANNELS)
+    safe_ins = torch.where(ins_valid, ins_t, torch.zeros_like(ins_t))
+    emit_ll_nats = torch.where(
+        ins_valid, ins_lp[safe_ins] - mean_lp, torch.zeros_like(safe_ins, dtype=torch.float64)
+    ).sum()
+
+    sig_t = (
+        sigma.to(device=device, dtype=torch.float64)
+        if isinstance(sigma, torch.Tensor)
+        else torch.tensor(float(sigma), device=device, dtype=torch.float64)
+    )
+    inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+    return w_junc * (trans_ll_nats + emit_ll_nats) * inv_sigma
