@@ -598,7 +598,7 @@ impl ProjectedSeedMsa {
 
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Derived gap_open is explicitly clamped to [-14.0, -7.0] before casting to i8"
+        reason = "Derived gap_open is explicitly clamped to [-14.0, -9.0] before casting to i8"
     )]
     fn derive_col_gap_penalties(&self, q_len: usize) -> Vec<QueryColGapPenalty> {
         let n_rows = self.row_meta.len();
@@ -620,7 +620,9 @@ impl ProjectedSeedMsa {
             };
             let indel = del_rate + ins_rate;
             let penalty = if indel >= 0.15 {
-                let open = (-11.0 + (indel * 16.0).round()).clamp(-11.0, -7.0) as i8;
+                // Keep gap-open strictly within NCBI's logarithmic Karlin-Altschul regime
+                // (`gap_open <= -9`, i.e., penalty >= 9; Waterman et al. 1987; Altschul & Gish 1996).
+                let open = (-11.0 + (indel * 16.0).round()).clamp(-11.0, -9.0) as i8;
                 QueryColGapPenalty {
                     gap_open: open,
                     gap_ext: -1,
@@ -678,72 +680,226 @@ impl PartialEq for QueryPssmProfile {
 
 impl Eq for QueryPssmProfile {}
 
-fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
-    if rows.is_empty() {
+/// Safeguarded Newton-Raphson solver on the strictly convex log-MGF `ln(M_0(lam) * inv_denom) = 0`
+/// over `[0.05, 1.50]` with exact boundary clamping when the root falls outside `[0.05, 1.50]`.
+fn solve_log_mgf_bracketed(inv_denom: f64, mut eval_mgf: impl FnMut(f64) -> (f64, f64)) -> f64 {
+    const LO_BOUND: f64 = 0.05;
+    const HI_BOUND: f64 = 1.50;
+    let mut lo = LO_BOUND;
+    let mut hi = HI_BOUND;
+    let mut lam = BLOSUM62_UNGAPPED_LAMBDA;
+    for _ in 0..16 {
+        let (m0, m1) = eval_mgf(lam);
+        let norm_m0 = m0 * inv_denom;
+        if !(norm_m0 > 0.0 && norm_m0.is_finite()) {
+            lam = f64::midpoint(lo, hi);
+            continue;
+        }
+        let f_val = norm_m0.ln();
+        if f_val > 0.0 {
+            hi = lam;
+        } else {
+            lo = lam;
+        }
+        if f_val.abs() < 1e-11 || (hi - lo) < 1e-10 {
+            return lam;
+        }
+        let df = m1 / m0;
+        let next = if df.is_finite() && df > 1e-15 {
+            lam - f_val / df
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if next <= lo && (lo - LO_BOUND).abs() == 0.0 && eval_mgf(LO_BOUND).0 * inv_denom >= 1.0 {
+            return LO_BOUND;
+        }
+        if next >= hi && (hi - HI_BOUND).abs() == 0.0 && eval_mgf(HI_BOUND).0 * inv_denom <= 1.0 {
+            return HI_BOUND;
+        }
+        lam = if next > lo && next < hi {
+            next
+        } else {
+            f64::midpoint(lo, hi)
+        };
+    }
+    lam
+}
+
+/// Fast safeguarded Newton-Raphson log-MGF solver over a compact contiguous integer score range
+/// `[-16, +15]` using a single geometric recurrence (`e_cur *= e_step`) (`INV-PERF-KARLIN-2`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Score histogram weights and q_len <= 1,000,000 fit in f64 mantissa"
+)]
+fn solve_ungapped_karlin_lambda_compact(q_len: usize, hist_permil: &[u32; 32]) -> f64 {
+    const MIN_SCORE: i32 = -16;
+    if q_len == 0 {
         return BLOSUM62_UNGAPPED_LAMBDA;
     }
-    let mut pos_check = 0.0f64;
-    let mut mean_score = 0.0f64;
-    // Stack-only score-weight histogram over all 256 possible `i8` scores (`INV-PERF-KARLIN-2`).
-    let mut hist = [0.0f64; 256];
-    let mut min_bucket = 255usize;
-    let mut max_bucket = 0usize;
-    for r in rows {
-        for a in 0..20 {
-            let p = f64::from(BLOSUM62_BG_PROBS[a]);
-            let s_i8 = r[a];
-            let s = f64::from(s_i8);
-            mean_score += p * s;
-            if s > 0.0 {
-                pos_check += p * s;
-            }
-            let bucket = usize::from(s_i8.wrapping_sub(i8::MIN).cast_unsigned());
-            hist[bucket] += p;
-            min_bucket = min_bucket.min(bucket);
-            max_bucket = max_bucket.max(bucket);
+    let mut min_idx = 32usize;
+    let mut max_idx = 0usize;
+    let mut mean_permil = 0i64;
+    let mut pos_permil = 0i64;
+    for (idx, &w) in hist_permil.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        min_idx = min_idx.min(idx);
+        max_idx = max_idx.max(idx);
+        let s = i64::from(MIN_SCORE) + i64::try_from(idx).unwrap_or(0);
+        let term = i64::from(w) * s;
+        mean_permil += term;
+        if s > 0 {
+            pos_permil += term;
         }
     }
-    if pos_check <= 0.0 || mean_score >= -1e-6 {
+    if min_idx > max_idx || pos_permil <= 0 || mean_permil >= 0 {
         return BLOSUM62_UNGAPPED_LAMBDA;
     }
-    let inv_len = 1.0 / (rows.len() as f64);
-    let mut lo = 0.05f64;
-    let mut hi = 1.50f64;
-    for _ in 0..24 {
-        let mid = f64::midpoint(lo, hi);
-        let mut sum = 0.0f64;
-        for (bucket, &weight) in hist
+
+    let inv_denom = 1.0 / ((q_len as f64) * 1000.0);
+    let min_s = f64::from(MIN_SCORE + i32::try_from(min_idx).unwrap_or(0));
+    let slice = &hist_permil[min_idx..=max_idx];
+    solve_log_mgf_bracketed(inv_denom, |lam| {
+        let e_step = lam.exp();
+        let mut e_cur = (lam * min_s).exp();
+        let mut s = min_s;
+        let mut m0 = 0.0f64;
+        let mut m1 = 0.0f64;
+        for &w_u32 in slice {
+            if w_u32 != 0 {
+                let w_e = f64::from(w_u32) * e_cur;
+                m0 += w_e;
+                m1 += w_e * s;
+            }
+            e_cur *= e_step;
+            s += 1.0;
+        }
+        (m0, m1)
+    })
+}
+
+/// Full-range `i8` (`[-128, +127]`) fallback solver when a synthetic PSSM contains scores outside
+/// the compact `[-16, +15]` range.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Score histogram weights and q_len fit in f64 mantissa"
+)]
+fn solve_ungapped_karlin_lambda_wide(rows: &[[i8; Residue::COUNT]]) -> f64 {
+    let mut hist_permil = [0u64; 256];
+    for r in rows {
+        for (a, &p_permil) in BLOSUM62_BG_PERMIL.iter().enumerate() {
+            let bucket = usize::from(r[a].wrapping_sub(i8::MIN).cast_unsigned());
+            hist_permil[bucket] += u64::from(p_permil.cast_unsigned());
+        }
+    }
+    let mut min_bucket = 255usize;
+    let mut max_bucket = 0usize;
+    let mut mean_permil = 0i128;
+    let mut pos_permil = 0i128;
+    for (bucket, &w) in hist_permil.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        min_bucket = min_bucket.min(bucket);
+        max_bucket = max_bucket.max(bucket);
+        let s = i128::try_from(bucket).unwrap_or(128) - 128;
+        let term = i128::from(w) * s;
+        mean_permil += term;
+        if s > 0 {
+            pos_permil += term;
+        }
+    }
+    if min_bucket > max_bucket || pos_permil <= 0 || mean_permil >= 0 {
+        return BLOSUM62_UNGAPPED_LAMBDA;
+    }
+
+    let inv_denom = 1.0 / ((rows.len() as f64) * 1000.0);
+    solve_log_mgf_bracketed(inv_denom, |lam| {
+        let mut m0 = 0.0f64;
+        let mut m1 = 0.0f64;
+        for (bucket, &w_u64) in hist_permil
             .iter()
             .enumerate()
             .take(max_bucket + 1)
             .skip(min_bucket)
         {
-            if weight == 0.0 {
+            if w_u64 == 0 {
                 continue;
             }
             let s = f64::from(i16::try_from(bucket).unwrap_or(128) - 128);
-            sum += weight * (mid * s).exp();
+            let w_e = (w_u64 as f64) * (lam * s).exp();
+            m0 += w_e;
+            m1 += w_e * s;
         }
-        if sum * inv_len > 1.0 {
-            hi = mid;
-        } else {
-            lo = mid;
+        (m0, m1)
+    })
+}
+
+fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
+    if rows.is_empty() {
+        return BLOSUM62_UNGAPPED_LAMBDA;
+    }
+    if rows.len() > 1_000_000 {
+        return solve_ungapped_karlin_lambda_wide(rows);
+    }
+    // 128-byte (2 cache lines) branchless stack fast path for canonical score range [-16, +15].
+    let mut hist_permil = [0u32; 32];
+    let mut oob = 0u8;
+    for r in rows {
+        for (a, &p_permil) in BLOSUM62_BG_PERMIL.iter().enumerate() {
+            let shifted = r[a].wrapping_sub(-16).cast_unsigned();
+            oob |= shifted & !31;
+            hist_permil[usize::from(shifted & 31)] += p_permil.cast_unsigned();
         }
     }
-    f64::midpoint(lo, hi)
+    if oob != 0 {
+        return solve_ungapped_karlin_lambda_wide(rows);
+    }
+    solve_ungapped_karlin_lambda_compact(rows.len(), &hist_permil)
+}
+
+/// Fast `O(L + 400)` exact Karlin-Altschul `lambda_u` solver for unaligned BLOSUM62 prior rows,
+/// bit-for-bit equivalent to [`solve_ungapped_karlin_lambda`] over materialized `BLOSUM62_SCORES`.
+fn solve_ungapped_karlin_lambda_blosum62_query(query: &[Residue]) -> f64 {
+    if query.is_empty() {
+        return BLOSUM62_UNGAPPED_LAMBDA;
+    }
+    if query.len() > 1_000_000 {
+        let rows: Vec<[i8; Residue::COUNT]> = query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        return solve_ungapped_karlin_lambda_wide(&rows);
+    }
+    let mut aa_counts = [0u32; Residue::COUNT];
+    for &q in query {
+        aa_counts[q.as_usize()] = aa_counts[q.as_usize()].saturating_add(1);
+    }
+    let mut hist_permil = [0u32; 32];
+    for (q_idx, &cnt) in aa_counts.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let row = &BLOSUM62_SCORES[q_idx];
+        for (a, &p_permil) in BLOSUM62_BG_PERMIL.iter().enumerate() {
+            let shifted = row[a].wrapping_sub(-16).cast_unsigned();
+            hist_permil[usize::from(shifted)] += cnt.saturating_mul(p_permil.cast_unsigned());
+        }
+    }
+    solve_ungapped_karlin_lambda_compact(query.len(), &hist_permil)
 }
 
 /// Published NCBI BLAST `blast_stat.c` (`blosum62_values`, `gap_ext = -1`; Altschul & Gish 1996;
-/// Altschul et al. 2001) softened gapped-$\lambda$ constants (paired with canonical
-/// [`BLOSUM62_GAPPED_LAMBDA_11_1`]).
+/// Altschul et al. 2001) softened gapped-$\lambda$ constants strictly inside the logarithmic
+/// Karlin-Altschul regime (`gap_open <= -9`, paired with canonical [`BLOSUM62_GAPPED_LAMBDA_11_1`]).
 const BLOSUM62_GAPPED_LAMBDA_10_1: f64 = 0.243;
 const BLOSUM62_GAPPED_LAMBDA_9_1: f64 = 0.206;
 
-/// Concave tangent continuation below NCBI's published `(-9, -1)` logarithmic-to-linear
-/// phase-transition limit using the exact boundary slope `Delta = 0.206 - 0.243 = -0.037/unit`
-/// (preserving strict monotonicity and global concavity `Delta_2 <= 0`).
-const BLOSUM62_GAPPED_LAMBDA_8_1_CONT: f64 = 0.169;
-const BLOSUM62_GAPPED_LAMBDA_7_1_CONT: f64 = 0.132;
+/// Softest permissible per-column gap-open penalty (`gap_open <= -9`, i.e., penalty magnitude `>= 9`)
+/// keeping BLOSUM62 (`gap_ext = -1`) strictly inside the logarithmic Karlin-Altschul EVD regime
+/// (Waterman et al. 1987; Altschul & Gish 1996).
+const MIN_LOGARITHMIC_GAP_OPEN_PENALTY: i8 = -9;
 
 /// Sentinel consensus code for uninformative/masked PSSM columns (`max_{a<20} row[a] <= 0`).
 const UNINFORMATIVE_PROFILE_AA: u8 = u8::MAX;
@@ -930,22 +1086,23 @@ const fn col_gap_lambda_ratio(gap: QueryColGapPenalty) -> f64 {
     match gap.gap_open {
         ..=-11 => 1.0,
         -10 => BLOSUM62_GAPPED_LAMBDA_10_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
-        -9 => BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
-        -8 => BLOSUM62_GAPPED_LAMBDA_8_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1,
-        -7.. => BLOSUM62_GAPPED_LAMBDA_7_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1,
+        -9.. => BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
     }
 }
 
 /// Computes the position-specific gap-softening $\lambda$-attenuation multiplier
-/// $\gamma_{\text{gap}} = 1 - f_{\text{soft}} \cdot \bar{d} \in [r(-7), 1.0]$, where
-/// $f_{\text{soft}} = N_{\text{soft}} / L$ is the fraction of softened columns (`gap_open > -11`)
-/// and $\bar{d} = \frac{1}{L}\sum_{i}(1 - r(g_{\text{open},i}))$ is the mean per-column gapped-$\lambda$
-/// ratio deficit (`INV-PSSM-GAP-LAMBDA-CALIB-1`).
+/// $\gamma_{\text{gap}} = 1 - \frac{1}{L}\sum_{i=1}^{L}(1 - r(g_{\text{open},i}))
+/// = 1 - f_{\text{soft}} \cdot \bar{d}_{\text{soft}} \in [r(-9), 1.0]$ (`INV-PSSM-GAP-LAMBDA-CALIB-1`),
+/// where $r(g)$ is the NCBI BLAST `blast_stat.c` logarithmic-regime gapped-$\lambda$ ratio for
+/// `gap_open <= -9`.
 ///
-/// Exact at both endpoints (`== 1.0` bit-identically when `N_soft == 0` including tightened core
-/// columns `-14/-2`; equals exact `r(g)` when all `L` columns share uniform softened `gap_open = g`)
-/// while reflecting that localized loop softening flanked by tightened core helices does not cause
-/// the uniform-softening global phase-transition collapse of $\lambda$.
+/// Strictly linear in softened fraction $f_{\text{soft}} = N_{\text{soft}} / L$ and exact at both
+/// endpoints (`== 1.0` bit-identically when `N_soft == 0` including tightened core columns `-14/-2`;
+/// equals exact `r(g)` when all `L` columns share uniform softened `gap_open = g`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Query length q_len <= 16,384 fits exactly in f64 mantissa"
+)]
 fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty]) -> f64 {
     if q_len == 0 {
         return 1.0;
@@ -961,11 +1118,9 @@ fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty])
     if n_soft == 0 {
         return 1.0;
     }
-    let q_len_f = q_len as f64;
-    let f_soft = (n_soft as f64) / q_len_f;
-    let mean_deficit = deficit / q_len_f;
-    let floor = BLOSUM62_GAPPED_LAMBDA_7_1_CONT / BLOSUM62_GAPPED_LAMBDA_11_1;
-    (1.0 - f_soft * mean_deficit).clamp(floor, 1.0)
+    let mean_deficit = deficit / (q_len as f64);
+    let floor = BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1;
+    (1.0 - mean_deficit).clamp(floor, 1.0)
 }
 
 #[expect(
@@ -973,51 +1128,45 @@ fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty])
     clippy::cast_sign_loss,
     reason = "Clamped to [0.25, 1.50] * 1024.0 ([256, 1536]) before casting to u16"
 )]
-fn compute_pssm_score_scale_q10(
-    query: &[Residue],
-    rows: &[[i8; Residue::COUNT]],
-    col_gaps: &[QueryColGapPenalty],
-) -> u16 {
-    if query.is_empty() || rows.len() != query.len() {
-        return 1024;
-    }
-    let gamma_gap = compute_gap_lambda_attenuation(rows.len(), col_gaps);
-    let is_exact_b62 = query
-        .iter()
-        .zip(rows.iter())
-        .all(|(&q, r)| *r == BLOSUM62_SCORES[q.as_usize()]);
-    if is_exact_b62 && (gamma_gap - 1.0).abs() == 0.0 {
-        return 1024;
-    }
-    let ungapped_ratio = if is_exact_b62 {
-        1.0
+fn quantize_pssm_score_scale_q10(lambda_pssm: f64, gamma_gap: f64) -> u16 {
+    let ungapped_ratio = if lambda_pssm > 0.0 && lambda_pssm.is_finite() {
+        lambda_pssm / BLOSUM62_UNGAPPED_LAMBDA
     } else {
-        let b62_rows: Vec<[i8; Residue::COUNT]> = query
-            .iter()
-            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
-            .collect();
-        let lambda_b62 = solve_ungapped_karlin_lambda(&b62_rows);
-        let lambda_pssm = solve_ungapped_karlin_lambda(rows);
-        if lambda_b62 > 0.0 && lambda_pssm > 0.0 {
-            lambda_pssm / lambda_b62
-        } else {
-            1.0
-        }
+        1.0
     };
     let ratio = (ungapped_ratio * gamma_gap).clamp(0.25, 1.50);
     (ratio * 1024.0).round() as u16
 }
 
+/// Computes the Q10 score rescaling multiplier normalizing PSSM raw scores directly to canonical
+/// NCBI `BLOSUM62_UNGAPPED_LAMBDA = 0.3176` per Schäffer et al. (2001, *NAR* 29:2994–3005, Eq. 3),
+/// combined with linear per-column gap-softening $\lambda$-attenuation (`gamma_gap`).
+fn compute_pssm_score_scale_q10(
+    rows: &[[i8; Residue::COUNT]],
+    col_gaps: &[QueryColGapPenalty],
+) -> u16 {
+    if rows.is_empty() {
+        return 1024;
+    }
+    let gamma_gap = compute_gap_lambda_attenuation(rows.len(), col_gaps);
+    let lambda_pssm = solve_ungapped_karlin_lambda(rows);
+    quantize_pssm_score_scale_q10(lambda_pssm, gamma_gap)
+}
+
 impl QueryPssmProfile {
-    fn from_rows_and_gaps(
-        query: &[Residue],
+    fn from_rows_gaps_and_scale(
         rows: Vec<[i8; Residue::COUNT]>,
-        col_gaps: Vec<QueryColGapPenalty>,
+        mut col_gaps: Vec<QueryColGapPenalty>,
+        precomputed_scale_q10: Option<u16>,
     ) -> Self {
         let q_len = rows.len();
+        for gap in &mut col_gaps {
+            gap.gap_open = gap.gap_open.min(MIN_LOGARITHMIC_GAP_OPEN_PENALTY);
+        }
         let mut local_comp_bias = Vec::with_capacity(q_len);
         compute_profile_local_composition_bias(&rows, &mut local_comp_bias);
-        let score_scale_q10 = compute_pssm_score_scale_q10(query, &rows, &col_gaps);
+        let score_scale_q10 =
+            precomputed_scale_q10.unwrap_or_else(|| compute_pssm_score_scale_q10(&rows, &col_gaps));
 
         let mut simd_rows_unbiased = Vec::with_capacity(q_len);
         let mut simd_rows_local_bias = Vec::with_capacity(q_len);
@@ -1056,6 +1205,14 @@ impl QueryPssmProfile {
             simd_rows_unbiased,
             simd_rows_local_bias,
         }
+    }
+
+    fn from_rows_and_gaps(
+        _query: &[Residue],
+        rows: Vec<[i8; Residue::COUNT]>,
+        col_gaps: Vec<QueryColGapPenalty>,
+    ) -> Self {
+        Self::from_rows_gaps_and_scale(rows, col_gaps, None)
     }
 
     fn build_striped_profile(&self, comp_bias: &[i8]) -> Option<StripedPssmProfileI16> {
@@ -1449,7 +1606,16 @@ impl QueryPssmProfile {
         for &q_res in query {
             rows.push(BLOSUM62_SCORES[q_res.as_usize()]);
         }
-        Self::from_rows_and_gaps(query, rows, vec![QueryColGapPenalty::DEFAULT; q_len])
+        let scale_q10 = if q_len == 0 {
+            1024
+        } else {
+            quantize_pssm_score_scale_q10(solve_ungapped_karlin_lambda_blosum62_query(query), 1.0)
+        };
+        Self::from_rows_gaps_and_scale(
+            rows,
+            vec![QueryColGapPenalty::DEFAULT; q_len],
+            Some(scale_q10),
+        )
     }
 
     /// Computes the mean canonical column diversity (`mean_N_c` in `[1.0, 20.0]`) across query
@@ -2384,7 +2550,7 @@ mod tests {
 
     #[test]
     fn test_karlin_lambda_histogram_matches_naive_oracle_and_i8_bounds() {
-        use super::{BLOSUM62_BG_PROBS, solve_ungapped_karlin_lambda};
+        use super::{BLOSUM62_BG_PERMIL, solve_ungapped_karlin_lambda};
 
         fn naive_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
             if rows.is_empty() {
@@ -2393,8 +2559,8 @@ mod tests {
             let mut pos_check = 0.0f64;
             let mut mean_score = 0.0f64;
             for r in rows {
-                for a in 0..20 {
-                    let p = f64::from(BLOSUM62_BG_PROBS[a]);
+                for (a, &p_permil) in BLOSUM62_BG_PERMIL.iter().enumerate() {
+                    let p = f64::from(p_permil) * 0.001;
                     let s = f64::from(r[a]);
                     mean_score += p * s;
                     if s > 0.0 {
@@ -2408,12 +2574,12 @@ mod tests {
             let inv_len = 1.0 / (rows.len() as f64);
             let mut lo = 0.05f64;
             let mut hi = 1.50f64;
-            for _ in 0..24 {
+            for _ in 0..52 {
                 let mid = f64::midpoint(lo, hi);
                 let mut sum = 0.0f64;
                 for r in rows {
-                    for a in 0..20 {
-                        sum += f64::from(BLOSUM62_BG_PROBS[a]) * (mid * f64::from(r[a])).exp();
+                    for (a, &p_permil) in BLOSUM62_BG_PERMIL.iter().enumerate() {
+                        sum += (f64::from(p_permil) * 0.001) * (mid * f64::from(r[a])).exp();
                     }
                 }
                 if sum * inv_len > 1.0 {
@@ -2434,7 +2600,7 @@ mod tests {
         let lam_hist = solve_ungapped_karlin_lambda(&rows);
         let lam_naive = naive_karlin_lambda(&rows);
         assert!(
-            (lam_hist - lam_naive).abs() < 1e-12,
+            (lam_hist - lam_naive).abs() < 1e-10,
             "histogram lambda {lam_hist} drifted from naive oracle {lam_naive}"
         );
 
@@ -2446,7 +2612,7 @@ mod tests {
         let lam_ext_hist = solve_ungapped_karlin_lambda(&extreme_rows);
         let lam_ext_naive = naive_karlin_lambda(&extreme_rows);
         assert!(
-            (lam_ext_hist - lam_ext_naive).abs() < 1e-12,
+            (lam_ext_hist - lam_ext_naive).abs() < 1e-10,
             "extreme i8 histogram lambda {lam_ext_hist} drifted from naive oracle {lam_ext_naive}"
         );
 
@@ -3372,32 +3538,39 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Test expected Q10 ratios are clamped to [0.25, 1.50] * 1024.0 ([256, 1536]) before u16 cast"
+    )]
     fn test_pssm_gap_lambda_ncbi_table_concavity_and_uniform_exactness() {
         use super::{
-            BLOSUM62_GAPPED_LAMBDA_7_1_CONT, BLOSUM62_GAPPED_LAMBDA_8_1_CONT,
             BLOSUM62_GAPPED_LAMBDA_9_1, BLOSUM62_GAPPED_LAMBDA_10_1, BLOSUM62_GAPPED_LAMBDA_11_1,
-            col_gap_lambda_ratio, compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
+            BLOSUM62_UNGAPPED_LAMBDA, MIN_LOGARITHMIC_GAP_OPEN_PENALTY, col_gap_lambda_ratio,
+            compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
+            solve_ungapped_karlin_lambda,
         };
 
         let lambdas = [
             BLOSUM62_GAPPED_LAMBDA_11_1,
             BLOSUM62_GAPPED_LAMBDA_10_1,
             BLOSUM62_GAPPED_LAMBDA_9_1,
-            BLOSUM62_GAPPED_LAMBDA_8_1_CONT,
-            BLOSUM62_GAPPED_LAMBDA_7_1_CONT,
         ];
         for w in lambdas.windows(2) {
             assert!(w[1] < w[0]);
         }
-        for w in lambdas.windows(3) {
-            assert!((w[2] - w[1]) <= (w[1] - w[0]) + 1e-12);
-        }
+        assert!((lambdas[2] - lambdas[1]) <= (lambdas[1] - lambdas[0]) + 1e-12);
 
         let query: Vec<Residue> = (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
         let b62_rows: Vec<[i8; Residue::COUNT]> = query
             .iter()
             .map(|&q| BLOSUM62_SCORES[q.as_usize()])
             .collect();
+        assert_eq!(
+            super::solve_ungapped_karlin_lambda_blosum62_query(&query).to_bits(),
+            solve_ungapped_karlin_lambda(&b62_rows).to_bits()
+        );
+        let ungapped_ratio = solve_ungapped_karlin_lambda(&b62_rows) / BLOSUM62_UNGAPPED_LAMBDA;
         let default_gaps = vec![QueryColGapPenalty::DEFAULT; 40];
         let tight_gaps = vec![
             QueryColGapPenalty {
@@ -3414,22 +3587,24 @@ mod tests {
             compute_gap_lambda_attenuation(40, &tight_gaps).to_bits(),
             1.0f64.to_bits()
         );
+        let expected_default_q10 = (ungapped_ratio.clamp(0.25, 1.50) * 1024.0).round() as u16;
         assert_eq!(
-            compute_pssm_score_scale_q10(&query, &b62_rows, &default_gaps),
-            1024
+            compute_pssm_score_scale_q10(&b62_rows, &default_gaps),
+            expected_default_q10
         );
         assert_eq!(
-            compute_pssm_score_scale_q10(&query, &b62_rows, &tight_gaps),
-            1024
+            compute_pssm_score_scale_q10(&b62_rows, &tight_gaps),
+            expected_default_q10
         );
 
-        for &(open, expected_lam, expected_q10) in &[
-            (-11i8, BLOSUM62_GAPPED_LAMBDA_11_1, 1024u16),
-            (-10, BLOSUM62_GAPPED_LAMBDA_10_1, 932),
-            (-9, BLOSUM62_GAPPED_LAMBDA_9_1, 790),
-            (-8, BLOSUM62_GAPPED_LAMBDA_8_1_CONT, 648),
-            (-7, BLOSUM62_GAPPED_LAMBDA_7_1_CONT, 506),
-            (-4, BLOSUM62_GAPPED_LAMBDA_7_1_CONT, 506),
+        // Softened gap-open values clamp strictly at the -9/-1 logarithmic Karlin-Altschul floor
+        for &(open, expected_lam) in &[
+            (-11i8, BLOSUM62_GAPPED_LAMBDA_11_1),
+            (-10, BLOSUM62_GAPPED_LAMBDA_10_1),
+            (-9, BLOSUM62_GAPPED_LAMBDA_9_1),
+            (-8, BLOSUM62_GAPPED_LAMBDA_9_1),
+            (-7, BLOSUM62_GAPPED_LAMBDA_9_1),
+            (-4, BLOSUM62_GAPPED_LAMBDA_9_1),
         ] {
             let gaps = vec![
                 QueryColGapPenalty {
@@ -3439,38 +3614,98 @@ mod tests {
                 40
             ];
             let expected_ratio = expected_lam / BLOSUM62_GAPPED_LAMBDA_11_1;
+            let expected_q10 =
+                ((ungapped_ratio * expected_ratio).clamp(0.25, 1.50) * 1024.0).round() as u16;
             assert!((compute_gap_lambda_attenuation(40, &gaps) - expected_ratio).abs() < 1e-12);
             assert!((col_gap_lambda_ratio(gaps[0]) - expected_ratio).abs() < 1e-12);
-            assert_eq!(
-                compute_pssm_score_scale_q10(&query, &b62_rows, &gaps),
-                expected_q10
-            );
+            assert_eq!(compute_pssm_score_scale_q10(&b62_rows, &gaps), expected_q10);
+
+            // Profile construction enforces gap_open <= -9 even when passed -7/-4
+            let pssm = QueryPssmProfile::from_rows_and_gaps(&query, b62_rows.clone(), gaps);
+            for qi in 0..40 {
+                assert!(
+                    pssm.col_gap_penalty(qi).gap_open <= MIN_LOGARITHMIC_GAP_OPEN_PENALTY,
+                    "column {qi} gap_open {} escaped logarithmic floor {MIN_LOGARITHMIC_GAP_OPEN_PENALTY}",
+                    pssm.col_gap_penalty(qi).gap_open
+                );
+            }
         }
     }
 
     #[test]
-    fn test_pssm_gap_lambda_monotonicity_and_rescale_inverse() {
-        use super::{compute_gap_lambda_attenuation, compute_pssm_score_scale_q10};
+    fn test_pssm_gap_lambda_linear_attenuation_and_schaffer_composition_preservation() {
+        use super::{
+            BLOSUM62_GAPPED_LAMBDA_9_1, BLOSUM62_GAPPED_LAMBDA_11_1,
+            compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
+        };
 
+        // 1. Strictly linear in f_soft (NOT quadratic f_soft^2)
+        let d_9 = 1.0 - (BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1);
+        for &(n_soft, q_len) in &[(0usize, 100usize), (20, 100), (50, 100), (100, 100)] {
+            let mut gaps = vec![QueryColGapPenalty::DEFAULT; q_len];
+            for g in &mut gaps[..n_soft] {
+                g.gap_open = -9;
+            }
+            let f_soft = (n_soft as f64) / (q_len as f64);
+            let expected = 1.0 - f_soft * d_9;
+            let got = compute_gap_lambda_attenuation(q_len, &gaps);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "f_soft={f_soft}: expected linear gamma={expected}, got {got}"
+            );
+        }
+
+        // 2. Schaffer et al. (2001) Eq. 3 rescaling preserves query composition against 0.3176:
+        //    hydrophobic TM query -> q10 < 1024; basic nuclear query -> q10 > 1024.
+        let mut tm_query = Vec::with_capacity(100);
+        tm_query.extend(std::iter::repeat_n(Residue::L, 50));
+        tm_query.extend(std::iter::repeat_n(Residue::I, 25));
+        tm_query.extend(std::iter::repeat_n(Residue::V, 25));
+        let tm_rows: Vec<[i8; Residue::COUNT]> = tm_query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        let default_100 = vec![QueryColGapPenalty::DEFAULT; 100];
+        let tm_q10 = compute_pssm_score_scale_q10(&tm_rows, &default_100);
+        assert!(
+            tm_q10 < 980,
+            "hydrophobic TM query must rescale strictly below 1024 (got {tm_q10})"
+        );
+
+        let mut basic_query = Vec::with_capacity(100);
+        basic_query.extend(std::iter::repeat_n(Residue::K, 35));
+        basic_query.extend(std::iter::repeat_n(Residue::R, 35));
+        basic_query.extend(std::iter::repeat_n(Residue::A, 15));
+        basic_query.extend(std::iter::repeat_n(Residue::S, 15));
+        let basic_rows: Vec<[i8; Residue::COUNT]> = basic_query
+            .iter()
+            .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+            .collect();
+        let basic_q10 = compute_pssm_score_scale_q10(&basic_rows, &default_100);
+        assert!(
+            basic_q10 > 1070,
+            "basic nuclear query must rescale strictly above 1024 (got {basic_q10})"
+        );
+
+        // 3. Monotonicity & rescale/inverse roundtrip
         let query: Vec<Residue> = (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
         let b62_rows: Vec<[i8; Residue::COUNT]> = query
             .iter()
             .map(|&q| BLOSUM62_SCORES[q.as_usize()])
             .collect();
         let mut prev_gamma = 1.0f64;
-        let mut prev_q10 = 1024u16;
+        let mut prev_q10 = u16::MAX;
         for n_soft in [0usize, 4, 10, 20, 30, 40] {
             let mut gaps = vec![QueryColGapPenalty::DEFAULT; 40];
             for g in &mut gaps[..n_soft] {
                 g.gap_open = -9;
             }
             let gamma = compute_gap_lambda_attenuation(40, &gaps);
-            let q10 = compute_pssm_score_scale_q10(&query, &b62_rows, &gaps);
+            let q10 = compute_pssm_score_scale_q10(&b62_rows, &gaps);
             assert!(gamma <= prev_gamma);
             assert!(q10 <= prev_q10);
             if n_soft > 0 {
                 assert!(gamma < 1.0);
-                assert!(q10 < 1024);
             }
             prev_gamma = gamma;
             prev_q10 = q10;

@@ -1140,10 +1140,10 @@ pub(super) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralS
         mismatches_1d: 0,
         gap_opens: 0,
         cigar: format!("{l}M"),
-        tm_score: 0.95,
+        tm_score: Some(0.95),
         superposed_rmsd_angstroms: Some(0.5),
         lddt: Some(0.95),
-        fold_similarity_class: "same_fold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     }
 }
 

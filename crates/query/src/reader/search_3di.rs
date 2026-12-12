@@ -229,16 +229,111 @@ struct PreparedStructuralQuery<'a> {
     w_3di: i32,
 }
 
-#[inline]
-pub(super) fn estimate_alignment_tm_score(pct_id: u8, cov_query: u8, cov_target: u8) -> f32 {
-    (f32::from(pct_id) * 0.007 + f32::from(cov_query.min(cov_target)) * 0.003).clamp(0.05, 1.0)
+/// Explicit fail-closed 3D rigid-body superposition outcome shared across `search_3di` and
+/// `pssm_p1d_templates` (`INV-SCI-EXTERNAL-ORACLE-1(c)`): guarantees `tm_score` and
+/// `fold_similarity_class` are populated strictly from genuine Kabsch superposition over `>= 3`
+/// aligned $C_\alpha$ pairs and cleanly abstain (`None`) when 3D coordinates are absent.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) enum SuperpositionOutcome {
+    Superposed {
+        tm_score: f32,
+        superposed_rmsd: f32,
+        lddt: f32,
+        fold_class: FoldSimilarityClass,
+    },
+    UnverifiedNo3d,
+    CorruptOrMissingTargetFrame,
 }
 
-#[inline]
-fn estimate_joint_alignment_tm_score(aln: &Joint3DiAlignment) -> (f32, FoldSimilarityClass) {
-    let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
-    let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
-    (est_tm, FoldSimilarityClass::from_tm_score(est_tm))
+impl SuperpositionOutcome {
+    #[inline]
+    pub(super) const fn to_dto_fields(
+        self,
+    ) -> (
+        Option<f32>,
+        Option<f32>,
+        Option<f32>,
+        Option<FoldSimilarityClass>,
+    ) {
+        match self {
+            Self::Superposed {
+                tm_score,
+                superposed_rmsd,
+                lddt,
+                fold_class,
+            } => (
+                Some(tm_score),
+                Some(superposed_rmsd),
+                Some(lddt),
+                Some(fold_class),
+            ),
+            Self::UnverifiedNo3d | Self::CorruptOrMissingTargetFrame => (None, None, None, None),
+        }
+    }
+}
+
+/// Evaluates Zhang & Skolnick (2004) fixed-alignment Kabsch TM-score and Mariani et al. (2013)
+/// $C_\alpha$-lDDT for `cid` against `query_atoms` over `aligned_pairs`, returning an explicit
+/// [`SuperpositionOutcome`] with zero synthetic TM-score fallback.
+pub(super) fn evaluate_aligned_pair_superposition<S: VaultStorage>(
+    p3d: &StructureVaultReader<S>,
+    cid: P3dChainId,
+    query_atoms: Option<Query3dAtomsView<'_>>,
+    aligned_pairs: &[(u16, u16)],
+    paired_q: &mut Vec<BackboneResidueAtoms>,
+    paired_t: &mut Vec<BackboneResidueAtoms>,
+    dense_pairs: &mut Vec<(u16, u16)>,
+) -> SuperpositionOutcome {
+    let Some(q_atoms_view) = query_atoms else {
+        return SuperpositionOutcome::UnverifiedNo3d;
+    };
+    if aligned_pairs.len() < 3 {
+        return SuperpositionOutcome::UnverifiedNo3d;
+    }
+    let Ok((t_frame, _, _)) = p3d.load_state0_frame(cid) else {
+        return SuperpositionOutcome::CorruptOrMissingTargetFrame;
+    };
+    let Ok(t_res) = p3d.unpack_chain_residues(cid) else {
+        return SuperpositionOutcome::CorruptOrMissingTargetFrame;
+    };
+    if t_res.len() != t_frame.len() {
+        return SuperpositionOutcome::CorruptOrMissingTargetFrame;
+    }
+    let Ok(t_atoms) = t_frame.reconstruct_full(&t_res) else {
+        return SuperpositionOutcome::CorruptOrMissingTargetFrame;
+    };
+    paired_q.clear();
+    paired_t.clear();
+    dense_pairs.clear();
+    paired_q.reserve(aligned_pairs.len());
+    paired_t.reserve(aligned_pairs.len());
+    dense_pairs.reserve(aligned_pairs.len());
+    for &(qp, tp) in aligned_pairs {
+        if let (Some((dense_qp, qa)), Some(&ta)) = (
+            q_atoms_view.lookup_query_pos(qp),
+            t_atoms.get(usize::from(tp)),
+        ) {
+            paired_q.push(qa);
+            paired_t.push(ta);
+            dense_pairs.push((dense_qp, tp));
+        }
+    }
+    if paired_q.len() < 3 {
+        return SuperpositionOutcome::UnverifiedNo3d;
+    }
+    let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
+    let lddt_res = compute_ca_lddt_normalized(
+        q_atoms_view.dense_slice(),
+        &t_atoms,
+        dense_pairs,
+        LddtInclusionRadius::default(),
+    );
+    SuperpositionOutcome::Superposed {
+        tm_score: tm_res.tm_score,
+        superposed_rmsd: tm_res.superposed_rmsd,
+        lddt: lddt_res.global_lddt,
+        fold_class: tm_res.fold_class,
+    }
 }
 
 pub(super) struct ChainDtoProvenance {
@@ -657,7 +752,7 @@ trait StructureVaultSearchInternal {
         paired_q: &mut Vec<BackboneResidueAtoms>,
         paired_t: &mut Vec<BackboneResidueAtoms>,
         dense_pairs: &mut Vec<(u16, u16)>,
-    ) -> anyhow::Result<(f32, Option<f32>, Option<f32>, FoldSimilarityClass)>;
+    ) -> SuperpositionOutcome;
 
     fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>);
 
@@ -1209,48 +1304,16 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         paired_q: &mut Vec<BackboneResidueAtoms>,
         paired_t: &mut Vec<BackboneResidueAtoms>,
         dense_pairs: &mut Vec<(u16, u16)>,
-    ) -> anyhow::Result<(f32, Option<f32>, Option<f32>, FoldSimilarityClass)> {
-        if let Some(q_atoms_view) = query_atoms
-            && aln.aligned_pairs.len() >= 3
-            && let Ok((t_frame, _, _)) = self.load_state0_frame(cid)
-            && let Ok(t_res) = self.unpack_chain_residues(cid)
-            && t_res.len() == t_frame.len()
-        {
-            let t_atoms = t_frame.reconstruct_full(&t_res)?;
-            paired_q.clear();
-            paired_t.clear();
-            dense_pairs.clear();
-            paired_q.reserve(aln.aligned_pairs.len());
-            paired_t.reserve(aln.aligned_pairs.len());
-            dense_pairs.reserve(aln.aligned_pairs.len());
-            for &(qp, tp) in &aln.aligned_pairs {
-                if let (Some((dense_qp, qa)), Some(&ta)) = (
-                    q_atoms_view.lookup_query_pos(qp),
-                    t_atoms.get(usize::from(tp)),
-                ) {
-                    paired_q.push(qa);
-                    paired_t.push(ta);
-                    dense_pairs.push((dense_qp, tp));
-                }
-            }
-            if paired_q.len() >= 3 {
-                let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
-                let lddt_res = compute_ca_lddt_normalized(
-                    q_atoms_view.dense_slice(),
-                    &t_atoms,
-                    dense_pairs,
-                    LddtInclusionRadius::default(),
-                );
-                return Ok((
-                    tm_res.tm_score,
-                    Some(tm_res.superposed_rmsd),
-                    Some(lddt_res.global_lddt),
-                    tm_res.fold_class,
-                ));
-            }
-        }
-        let (est_tm, fold_class) = estimate_joint_alignment_tm_score(aln);
-        Ok((est_tm, None, None, fold_class))
+    ) -> SuperpositionOutcome {
+        evaluate_aligned_pair_superposition(
+            self,
+            cid,
+            query_atoms,
+            &aln.aligned_pairs,
+            paired_q,
+            paired_t,
+            dense_pairs,
+        )
     }
 
     fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>) {
@@ -1331,7 +1394,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                         paired_q,
                         paired_t,
                         dense_pairs,
-                    )?;
+                    );
                     let hdr = self.resolve_chain_header_and_tax(chain_ord);
                     let sec = self.secondary_accession(cid).map(str::to_owned);
                     Ok(build_stage3_hit_dto(Stage3HitParts {
@@ -1437,13 +1500,14 @@ struct Stage3HitParts {
     prov: ChainDtoProvenance,
     ka: (f32, f64),
     aln: Joint3DiAlignment,
-    sup: (f32, Option<f32>, Option<f32>, FoldSimilarityClass),
+    sup: SuperpositionOutcome,
 }
 
 fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitDto> {
     let (accession, description, tax_id) = parts.hdr;
     let (bit_score, e_value) = parts.ka;
-    let (tm_score, superposed_rmsd_angstroms, lddt, fold_class) = parts.sup;
+    let (tm_score, superposed_rmsd_angstroms, lddt, fold_similarity_class) =
+        parts.sup.to_dto_fields();
     let aln = parts.aln;
     let lca = aln.alignment?;
     let prov = parts.prov;
@@ -1476,7 +1540,7 @@ fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitD
         tm_score,
         superposed_rmsd_angstroms,
         lddt,
-        fold_similarity_class: fold_class.as_str().to_owned(),
+        fold_similarity_class,
     })
 }
 
@@ -1488,7 +1552,7 @@ fn sort_and_dedup_stage3_hits<S: VaultStorage>(
     filter_ctx: P3dSearchFilterCtx<'_>,
 ) {
     results.sort_unstable_by(|a, b| {
-        let ka = Structural3DiRankKey::from_metrics(
+        let ka = Structural3DiRankKey::from_optional_metrics(
             a.bit_score,
             a.e_value,
             a.tm_score,
@@ -1496,7 +1560,7 @@ fn sort_and_dedup_stage3_hits<S: VaultStorage>(
             a.alignment_score,
             a.chain_id,
         );
-        let kb = Structural3DiRankKey::from_metrics(
+        let kb = Structural3DiRankKey::from_optional_metrics(
             b.bit_score,
             b.e_value,
             b.tm_score,
@@ -2195,19 +2259,14 @@ fn prefetch_and_superpose_direct_candidates<S: VaultStorage>(
                     c_idx,
                     confs.get(entry.first_conf_id as usize),
                 );
-                let sup = p3d
-                    .evaluate_candidate_superposition(
-                        cid,
-                        query_atoms_view,
-                        &aln,
-                        paired_q,
-                        paired_t,
-                        dense_pairs,
-                    )
-                    .unwrap_or_else(|_| {
-                        let (est_tm, fc) = estimate_joint_alignment_tm_score(&aln);
-                        (est_tm, None, None, fc)
-                    });
+                let sup = p3d.evaluate_candidate_superposition(
+                    cid,
+                    query_atoms_view,
+                    &aln,
+                    paired_q,
+                    paired_t,
+                    dense_pairs,
+                );
                 let hdr = p3d.resolve_chain_header_and_tax(chain_ord);
                 let sec = p3d.secondary_accession(cid).map(str::to_owned);
                 build_stage3_hit_dto(Stage3HitParts {
@@ -2238,7 +2297,8 @@ mod tests {
     use std::f32::consts::PI;
 
     #[test]
-    fn batch5b_no_atom_sequence_only_3di_search_uses_eff_pct_tm_score() -> anyhow::Result<()> {
+    fn no_atom_sequence_only_3di_search_abstains_from_tm_score_and_fold_class() -> anyhow::Result<()>
+    {
         let chain_seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
         let chain_res: Vec<Residue> = chain_seq_str
             .bytes()
@@ -2294,14 +2354,18 @@ mod tests {
         )?;
         assert_eq!(hits_1d.len(), 1);
         assert!(hits_1d[0].pct_id_1d >= 90);
-        assert!(
-            hits_1d[0].tm_score >= 0.90,
-            "No-atom BySequenceOnly fallback must yield tm_score >= 0.90, got {}",
-            hits_1d[0].tm_score
+        assert_eq!(
+            hits_1d[0].tm_score, None,
+            "No-atom BySequenceOnly must abstain from fabricating tm_score"
+        );
+        assert_eq!(hits_1d[0].superposed_rmsd_angstroms, None);
+        assert_eq!(hits_1d[0].lddt, None);
+        assert_eq!(
+            hits_1d[0].fold_similarity_class, None,
+            "No-atom BySequenceOnly must abstain from fabricating fold_similarity_class"
         );
 
-        // No-atom `BySequenceAnd3Di` with orthogonal 3Di states (`pct_id_3di == 0`, `pct_id_1d == 100`)
-        // exercises `evaluate_candidate_superposition` fallback where `pct_id_3di == 0` while `pct_id_1d == 100`.
+        // No-atom `BySequenceAnd3Di` also abstains cleanly from TM-score & fold_similarity_class.
         let mismatched_3di = vec![State3Di::Unknown; chain_res.len()];
         let hits_no_atoms = p3d.search_3di_homologs_with_params(
             P3dStructuralQueryInput::BySequenceAnd3Di {
@@ -2316,15 +2380,10 @@ mod tests {
         let hit = &hits_no_atoms[0];
         assert_eq!(hit.pct_id_3di, 0);
         assert_eq!(hit.pct_id_1d, 100);
-        assert!(
-            hit.tm_score >= 0.95,
-            "No-atom fallback must use eff_pct = max(pct_id_1d, pct_id_3di) instead of collapsing on pct_id_3di, got tm_score={}",
-            hit.tm_score
-        );
-        assert_eq!(
-            hit.fold_similarity_class,
-            FoldSimilarityClass::SameGlobalFold.as_str()
-        );
+        assert_eq!(hit.tm_score, None);
+        assert_eq!(hit.superposed_rmsd_angstroms, None);
+        assert_eq!(hit.lddt, None);
+        assert_eq!(hit.fold_similarity_class, None);
         Ok(())
     }
 
@@ -2432,11 +2491,15 @@ mod tests {
             "fixture must verify TRUE_3D_FOLD had lower raw DP score than DECOY_HIGH_DP"
         );
         assert!(
-            hits[0].tm_score > 0.9 && hits[0].lddt.unwrap_or(0.0) > 0.9,
+            hits[0].tm_score.is_some_and(|tm| tm > 0.9) && hits[0].lddt.unwrap_or(0.0) > 0.9,
             "TRUE_3D_FOLD must superpose with high TM-score and lDDT"
         );
+        assert_eq!(
+            hits[0].fold_similarity_class,
+            Some(FoldSimilarityClass::SameGlobalFold)
+        );
         assert!(
-            hits[1].tm_score < 0.5,
+            hits[1].tm_score.is_some_and(|tm| tm < 0.5),
             "extended strand decoy must score low TM-score"
         );
         assert_hits_match_pairwise_ka(

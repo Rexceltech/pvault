@@ -534,7 +534,7 @@ impl Structural3DiSortOrder {
     pub fn sort_hits(self, hits: &mut [P3dStructuralSearchHitDto]) {
         if self == Self::StructuralScoreDesc {
             hits.sort_unstable_by(|a, b| {
-                let ka = pvault_core::search::Structural3DiRankKey::from_metrics(
+                let ka = pvault_core::search::Structural3DiRankKey::from_optional_metrics(
                     a.bit_score,
                     a.e_value,
                     a.tm_score,
@@ -542,7 +542,7 @@ impl Structural3DiSortOrder {
                     a.alignment_score,
                     a.chain_id,
                 );
-                let kb = pvault_core::search::Structural3DiRankKey::from_metrics(
+                let kb = pvault_core::search::Structural3DiRankKey::from_optional_metrics(
                     b.bit_score,
                     b.e_value,
                     b.tm_score,
@@ -557,7 +557,11 @@ impl Structural3DiSortOrder {
         hits.sort_unstable_by(|a, b| {
             let primary = match self {
                 Self::StructuralScoreDesc => unreachable!("handled above"),
-                Self::TmScoreDesc => b.tm_score.total_cmp(&a.tm_score),
+                Self::TmScoreDesc => {
+                    let tm_a = a.tm_score.filter(|v| v.is_finite()).unwrap_or(-1.0);
+                    let tm_b = b.tm_score.filter(|v| v.is_finite()).unwrap_or(-1.0);
+                    tm_b.total_cmp(&tm_a)
+                }
                 Self::LddtDesc => b.lddt.unwrap_or(0.0).total_cmp(&a.lddt.unwrap_or(0.0)),
                 Self::BitScoreDesc => b.bit_score.total_cmp(&a.bit_score),
                 Self::EValueAsc => a.e_value.total_cmp(&b.e_value),

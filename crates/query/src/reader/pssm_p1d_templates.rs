@@ -2,14 +2,10 @@
 //! (`pvault_query::reader::pssm_p1d_templates`, `INV-TEMPLATE-PSSM-P1D-PASS2`).
 
 use super::search_3di::{
-    CompactedProjectedAtoms, Query3dAtomsView, estimate_alignment_tm_score,
-    resolve_chain_dto_provenance, resolve_chain_header_and_tax,
+    CompactedProjectedAtoms, Query3dAtomsView, SuperpositionOutcome,
+    evaluate_aligned_pair_superposition, resolve_chain_dto_provenance,
+    resolve_chain_header_and_tax,
 };
-use pvault_3d::metrics::{
-    FoldSimilarityClass, LddtInclusionRadius, compute_ca_lddt_normalized,
-    compute_kabsch_tm_score_normalized,
-};
-use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, KarlinAltschulParams, KarlinAltschulStats, LocalCigarAlignment,
@@ -127,19 +123,6 @@ pub(crate) struct PssmP1dDiscoveredCandidate {
     pub(crate) cov_target: u8,
     pub(crate) alignment: LocalCigarAlignment<Construct, ModelAtom>,
     pub(crate) aligned_pairs: Vec<(u16, u16)>,
-}
-
-/// Explicit fail-closed 3D superposition outcome for Mode-1/Mode-2 PSSM template materialization.
-#[derive(Copy, Clone, Debug)]
-enum PssmSuperpositionOutcome {
-    Verified {
-        tm_score: f32,
-        rmsd: f32,
-        lddt: f32,
-        fold_class: FoldSimilarityClass,
-    },
-    UnmodeledAbstention,
-    CorruptOrMissingTargetFrame,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -587,95 +570,20 @@ pub(super) fn search_pssm_p1d_template_candidates_impl<S: VaultStorage>(
     )
 }
 
-fn evaluate_pssm_candidate_superposition<S: VaultStorage>(
-    p3d: &StructureVaultReader<S>,
-    cand: &PssmP1dDiscoveredCandidate,
-    query_atoms: Option<Query3dAtomsView<'_>>,
-    paired_q: &mut Vec<BackboneResidueAtoms>,
-    paired_t: &mut Vec<BackboneResidueAtoms>,
-    dense_pairs: &mut Vec<(u16, u16)>,
-) -> PssmSuperpositionOutcome {
-    let Some(q_atoms_view) = query_atoms else {
-        return PssmSuperpositionOutcome::UnmodeledAbstention;
-    };
-    if cand.aligned_pairs.len() < 3 {
-        return PssmSuperpositionOutcome::UnmodeledAbstention;
-    }
-    let Ok((t_frame, _, _)) = p3d.load_state0_frame(cand.chain_id) else {
-        return PssmSuperpositionOutcome::CorruptOrMissingTargetFrame;
-    };
-    let Ok(t_res) = p3d.unpack_chain_residues(cand.chain_id) else {
-        return PssmSuperpositionOutcome::CorruptOrMissingTargetFrame;
-    };
-    if t_res.len() != t_frame.len() {
-        return PssmSuperpositionOutcome::CorruptOrMissingTargetFrame;
-    }
-    let Ok(t_atoms) = t_frame.reconstruct_full(&t_res) else {
-        return PssmSuperpositionOutcome::CorruptOrMissingTargetFrame;
-    };
-    paired_q.clear();
-    paired_t.clear();
-    dense_pairs.clear();
-    paired_q.reserve(cand.aligned_pairs.len());
-    paired_t.reserve(cand.aligned_pairs.len());
-    dense_pairs.reserve(cand.aligned_pairs.len());
-    for &(qp, tp) in &cand.aligned_pairs {
-        if let (Some((dense_qp, qa)), Some(&ta)) = (
-            q_atoms_view.lookup_query_pos(qp),
-            t_atoms.get(usize::from(tp)),
-        ) {
-            paired_q.push(qa);
-            paired_t.push(ta);
-            dense_pairs.push((dense_qp, tp));
-        }
-    }
-    if paired_q.len() < 3 {
-        return PssmSuperpositionOutcome::UnmodeledAbstention;
-    }
-    let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
-    let lddt_res = compute_ca_lddt_normalized(
-        q_atoms_view.dense_slice(),
-        &t_atoms,
-        dense_pairs,
-        LddtInclusionRadius::default(),
-    );
-    PssmSuperpositionOutcome::Verified {
-        tm_score: tm_res.tm_score,
-        rmsd: tm_res.superposed_rmsd,
-        lddt: lddt_res.global_lddt,
-        fold_class: tm_res.fold_class,
-    }
-}
-
 fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
     view: &P3dPinnedIndexView<'_>,
     cand: &PssmP1dDiscoveredCandidate,
-    outcome: PssmSuperpositionOutcome,
+    outcome: SuperpositionOutcome,
 ) -> Option<P3dStructuralSearchHitDto> {
     let chain_ord = cand.chain_id.get();
     let c_idx = chain_ord as usize;
     let entry = view.chains().get(c_idx)?;
-    let (tm_score, rmsd_opt, lddt_opt, fold_class, require_seq_only_gate) = match outcome {
-        PssmSuperpositionOutcome::CorruptOrMissingTargetFrame => return None,
-        PssmSuperpositionOutcome::Verified {
-            tm_score,
-            rmsd,
-            lddt,
-            fold_class,
-        } => (tm_score, Some(rmsd), Some(lddt), fold_class, false),
-        PssmSuperpositionOutcome::UnmodeledAbstention => {
-            let est_tm =
-                estimate_alignment_tm_score(cand.pct_id_1d, cand.cov_query, cand.cov_target);
-            (
-                est_tm,
-                None,
-                None,
-                FoldSimilarityClass::from_tm_score(est_tm),
-                true,
-            )
-        }
-    };
+    if matches!(outcome, SuperpositionOutcome::CorruptOrMissingTargetFrame) {
+        return None;
+    }
+    let require_seq_only_gate = matches!(outcome, SuperpositionOutcome::UnverifiedNo3d);
+    let (tm_score, rmsd_opt, lddt_opt, fold_similarity_class) = outcome.to_dto_fields();
     let soa = view.soa_3d();
     let prov =
         resolve_chain_dto_provenance(&soa, c_idx, view.confs().get(entry.first_conf_id as usize));
@@ -710,7 +618,7 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
         tm_score,
         superposed_rmsd_angstroms: rmsd_opt,
         lddt: lddt_opt,
-        fold_similarity_class: fold_class.as_str().to_owned(),
+        fold_similarity_class,
     };
     if !crate::service::colabfold::passes_template_hit_gate(&dto) {
         return None;
@@ -722,7 +630,7 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
     // confirm a genuine 3D fold (Xu & Zhang 2010 TM >= 0.45, local superposition lDDT >= 0.50 &&
     // RMSD <= 4.5 Å, or a statistically significant E <= 0.1 multi-domain rigid domain already
     // verified by `passes_template_hit_gate`).
-    let strong_3d_fold = dto.tm_score >= 0.45
+    let strong_3d_fold = dto.tm_score.is_some_and(|tm| tm >= 0.45)
         || (dto.lddt.is_some_and(|l| l >= 0.50)
             && dto.superposed_rmsd_angstroms.is_some_and(|r| r <= 4.5))
         || (dto.e_value <= 0.1
@@ -732,7 +640,7 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
 }
 
 /// Materializes and gates [`PssmP1dDiscoveredCandidate`] records into [`P3dStructuralSearchHitDto`]s
-/// with offset-sorted `.p3d.pack` prefetching and explicit fail-closed `PssmSuperpositionOutcome`
+/// with offset-sorted `.p3d.pack` prefetching and explicit fail-closed [`SuperpositionOutcome`]
 /// enforcement (`INV-TEMPLATE-PSSM-P1D-PASS2`).
 pub(super) fn materialize_pssm_template_hits_impl<S: VaultStorage>(
     p3d: &StructureVaultReader<S>,
@@ -767,10 +675,11 @@ pub(super) fn materialize_pssm_template_hits_impl<S: VaultStorage>(
         .map_init(
             || (Vec::new(), Vec::new(), Vec::new()),
             |(paired_q, paired_t, dense_pairs), cand| {
-                let outcome = evaluate_pssm_candidate_superposition(
+                let outcome = evaluate_aligned_pair_superposition(
                     p3d,
-                    cand,
+                    cand.chain_id,
                     query_atoms_view,
+                    &cand.aligned_pairs,
                     paired_q,
                     paired_t,
                     dense_pairs,

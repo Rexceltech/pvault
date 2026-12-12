@@ -1969,7 +1969,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
         matches_1d: 365,
         mismatches_1d: 28,
         cigar: "393M".to_owned(),
-        tm_score: 0.94,
+        tm_score: Some(0.94),
         superposed_rmsd_angstroms: Some(1.1),
         lddt: Some(0.91),
         ..make_pdb_hit(1, "", 1)
@@ -2056,7 +2056,7 @@ fn wave1_req5_pdb_already_solved_novelty_prose() {
         matches_1d: u16::from(pid) * 40 / 100,
         mismatches_1d: 40 - u16::from(pid) * 40 / 100,
         cigar: "40M".to_owned(),
-        tm_score: 0.98,
+        tm_score: Some(0.98),
         ..make_pdb_hit(1, "", 1)
     };
     for (p1, c1, p2, c2, expected_sub) in [
@@ -3684,7 +3684,7 @@ fn d1_3_paralog_competition_heteromer_vs_isoforms() {
         aln_len: 50,
         matches_1d: 50,
         cigar: "50M".to_owned(),
-        tm_score: 0.92,
+        tm_score: Some(0.92),
         superposed_rmsd_angstroms: Some(0.8),
         lddt: Some(0.95),
         ..make_pdb_hit(1, "", 1)
@@ -4195,7 +4195,7 @@ fn wave3c_pdb_hit(
         pct_id_3di: pid,
         cov_query: cov_q,
         cov_target: cov_t,
-        tm_score: tm,
+        tm_score: Some(tm),
         ..make_pdb_hit(cid, acc, 60)
     }
 }

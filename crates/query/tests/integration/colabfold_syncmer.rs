@@ -620,14 +620,14 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
     assert_eq!(hits_sel[0].accession, "P0A6F5");
     assert_eq!(hits_sel[0].pct_id_3di, 100);
     assert_eq!(hits_sel[0].pct_id_1d, 100);
-    assert!((hits_sel[0].tm_score - 1.0).abs() < 1e-4);
+    assert!((hits_sel[0].tm_score.expect("tm_score") - 1.0).abs() < 1e-4);
     assert!((hits_sel[0].lddt.expect("lddt") - 1.0).abs() < 1e-4);
 
     let svc = VaultService::new(Arc::clone(&reader)).with_structure_vault(Arc::clone(&p3d_reader));
     let hits_pv = svc.search_3di_by_query_str("P0A6F5/1-32", 20, NonZeroU32::new(5).unwrap())?;
     assert!(!hits_pv.is_empty());
     assert_eq!(hits_pv[0].accession, "P0A6F5");
-    assert!((hits_pv[0].tm_score - 1.0).abs() < 1e-4);
+    assert!((hits_pv[0].tm_score.expect("tm_score") - 1.0).abs() < 1e-4);
 
     let hits_raw = svc.search_3di_by_query_str(
         "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMN",
@@ -646,7 +646,8 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
     assert!(!hits_beta_mutant.is_empty());
     assert_eq!(hits_beta_mutant[0].accession, "Q99999");
     assert!(hits_beta_mutant[0].pct_id_1d >= 95);
-    assert!(hits_beta_mutant[0].tm_score > 0.90);
+    assert!(hits_beta_mutant[0].tm_score.is_none());
+    assert!(hits_beta_mutant[0].fold_similarity_class.is_none());
     assert!(hits_beta_mutant[0].superposed_rmsd_angstroms.is_none());
 
     // ColabFold 3D template synthesis (pdb70.m8 + .cif in .tar.gz)

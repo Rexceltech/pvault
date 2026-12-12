@@ -140,10 +140,10 @@ fn boost_shared_quaternary_template_hits_promotes_shared_pdb_complex() {
         mismatches_1d: 10,
         gap_opens: 0,
         cigar: "50M".to_owned(),
-        tm_score: 0.85,
+        tm_score: Some(0.85),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.9),
-        fold_similarity_class: "SameFold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     };
 
     let mut per_chain = ChainStructuralHitCsr::with_chain_capacity(2);
@@ -189,10 +189,10 @@ fn template_hit_composite_score_rewards_modality_specific_quality() {
         mismatches_1d: 15,
         gap_opens: 0,
         cigar: "100M".to_owned(),
-        tm_score: 0.90,
+        tm_score: Some(0.90),
         superposed_rmsd_angstroms: Some(1.1),
         lddt: Some(0.92),
-        fold_similarity_class: "same_fold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     };
     let mut low_res_exp = base_exp.clone();
     low_res_exp.resolution_angstroms = Some(3.4);
@@ -206,6 +206,29 @@ fn template_hit_composite_score_rewards_modality_specific_quality() {
     let mut pred_low = pred_high.clone();
     pred_low.mean_plddt = Some(55);
     assert!(template_hit_composite_score(&pred_high) > template_hit_composite_score(&pred_low));
+
+    // Non-finite tm_score / lddt must fail closed to the same baseline floor as None.
+    let mut none_3d = base_exp.clone();
+    none_3d.tm_score = None;
+    none_3d.lddt = None;
+    let baseline_none = template_hit_composite_score(&none_3d);
+
+    let mut inf_tm = none_3d.clone();
+    inf_tm.tm_score = Some(f32::INFINITY);
+    let mut nan_tm = none_3d.clone();
+    nan_tm.tm_score = Some(f32::NAN);
+    let mut inf_lddt = none_3d.clone();
+    inf_lddt.lddt = Some(f32::INFINITY);
+
+    for corrupt in [&inf_tm, &nan_tm, &inf_lddt] {
+        let score = template_hit_composite_score(corrupt);
+        assert!(score.is_finite());
+        assert!(
+            (score - baseline_none).abs() < 1e-6,
+            "non-finite 3D metric must fail closed to None baseline ({baseline_none}), got {score}"
+        );
+        assert!(template_hit_composite_score(&base_exp) > score);
+    }
 }
 
 #[test]
@@ -381,10 +404,10 @@ fn make_cf_test_hit(
         mismatches_1d: len.saturating_sub((len * 85) / 100),
         gap_opens: 0,
         cigar: format!("{len}M"),
-        tm_score: 0.85,
+        tm_score: Some(0.85),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.9),
-        fold_similarity_class: "SameFold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     }
 }
 
@@ -936,7 +959,7 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
     let mut false_fold = base.clone();
     false_fold.pct_id_1d = 12;
     false_fold.pct_id_3di = 30;
-    false_fold.tm_score = 0.22;
+    false_fold.tm_score = Some(0.22);
     false_fold.lddt = Some(0.28);
     false_fold.superposed_rmsd_angstroms = Some(7.8);
     assert!(
@@ -946,7 +969,7 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
 
     // 2. Kabsch-verified <20% id true remote fold (TM >= 0.45) -> ADMITTED.
     let mut remote_true = false_fold.clone();
-    remote_true.tm_score = 0.52;
+    remote_true.tm_score = Some(0.52);
     remote_true.superposed_rmsd_angstroms = Some(2.4);
     assert!(
         passes_template_hit_gate(&remote_true),
@@ -960,7 +983,7 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
     larger_multidomain.cov_query = 100;
     larger_multidomain.cov_target = 33;
     larger_multidomain.pct_id_1d = 18;
-    larger_multidomain.tm_score = 0.31;
+    larger_multidomain.tm_score = Some(0.31);
     larger_multidomain.lddt = Some(0.85);
     larger_multidomain.superposed_rmsd_angstroms = Some(1.2);
     assert!(
@@ -977,7 +1000,7 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
     md_x_md.cov_target = 40;
     md_x_md.pct_id_1d = 32;
     md_x_md.bit_score = 60.0;
-    md_x_md.tm_score = 0.27;
+    md_x_md.tm_score = Some(0.27);
     md_x_md.lddt = Some(0.25);
     md_x_md.superposed_rmsd_angstroms = Some(1.5);
     assert!(
@@ -999,7 +1022,7 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
     peptide.cov_target = 100;
     peptide.pct_id_1d = 88;
     peptide.bit_score = 32.0;
-    peptide.tm_score = 0.15;
+    peptide.tm_score = Some(0.15);
     peptide.lddt = Some(0.40);
     peptide.superposed_rmsd_angstroms = Some(1.2);
     assert!(
@@ -1017,8 +1040,10 @@ fn passes_template_hit_gate_enforces_kabsch_tm_lddt_multidomain_peptide_and_unve
     unverified_backdoor.pct_id_3di = 22;
     unverified_backdoor.bit_score = 45.0;
     unverified_backdoor.e_value = 1e-2;
+    unverified_backdoor.tm_score = None;
     unverified_backdoor.superposed_rmsd_angstroms = None;
     unverified_backdoor.lddt = None;
+    unverified_backdoor.fold_similarity_class = None;
     assert!(
         !passes_template_hit_gate(&unverified_backdoor),
         "Unverified <15% id hit must not bypass gate via meets_local_domain cov_target>=70"
@@ -1042,7 +1067,7 @@ fn template_hit_gate_indel_invariant_q_len_est_and_monotonic_short_query_bounds(
     gapped_2m13.pct_id_3di = 36;
     gapped_2m13.bit_score = 42.0;
     gapped_2m13.e_value = 1e-5;
-    gapped_2m13.tm_score = 0.42;
+    gapped_2m13.tm_score = Some(0.42);
     gapped_2m13.lddt = Some(0.48);
     gapped_2m13.superposed_rmsd_angstroms = Some(3.9);
     assert_eq!(estimate_template_query_len(&gapped_2m13), 66);
@@ -1063,7 +1088,7 @@ fn template_hit_gate_indel_invariant_q_len_est_and_monotonic_short_query_bounds(
     ehb_fp.pct_id_3di = 32;
     ehb_fp.bit_score = 48.0;
     ehb_fp.e_value = 1e-5;
-    ehb_fp.tm_score = 0.34;
+    ehb_fp.tm_score = Some(0.34);
     ehb_fp.lddt = Some(0.52);
     ehb_fp.superposed_rmsd_angstroms = Some(3.8);
     assert!(
@@ -1092,7 +1117,7 @@ fn template_hit_gate_indel_invariant_q_len_est_and_monotonic_short_query_bounds(
                         h.pct_id_3di = 35;
                         h.bit_score = 60.0;
                         h.e_value = 1e-6;
-                        h.tm_score = tm;
+                        h.tm_score = Some(tm);
                         h.lddt = Some(lddt);
                         h.superposed_rmsd_angstroms = Some(rmsd);
                         passes_template_hit_gate(&h)
@@ -1250,8 +1275,8 @@ fn projected_query_3di_seed_compacted_atoms_verify_kabsch_and_exclude_unmodeled_
         self_hit.superposed_rmsd_angstroms
     );
     assert!(
-        self_hit.tm_score >= 0.99 && self_hit.lddt.is_some_and(|l| l >= 0.99),
-        "Compacted lDDT must exclude None residue 0 and score >= 0.99 (got tm={}, lddt={:?})",
+        self_hit.tm_score.is_some_and(|tm| tm >= 0.99) && self_hit.lddt.is_some_and(|l| l >= 0.99),
+        "Compacted lDDT must exclude None residue 0 and score >= 0.99 (got tm={:?}, lddt={:?})",
         self_hit.tm_score,
         self_hit.lddt
     );
@@ -1490,7 +1515,7 @@ fn rm146_pssm_p1d_mode1_kabsch_verifies_same_fold_rejects_wrong_fold_and_guards_
     let m1_hits = p3d.materialize_pssm_template_hits(&m1_cands, seed.projected_atoms());
     assert!(m1_hits.iter().any(|h| h.accession == "2REM_A"
         && h.superposed_rmsd_angstroms.is_some_and(|r| r < 0.5)
-        && h.tm_score >= 0.90));
+        && h.tm_score.is_some_and(|tm| tm >= 0.90)));
     assert!(!m1_hits.iter().any(|h| h.accession == "9WRG_A"));
 
     let short_pssm = QueryPssmProfile::from_query_blosum62_prior(&query[..4]);
@@ -1569,10 +1594,10 @@ fn make_rm146_dedup_hit(
         mismatches_1d: u16::from(96u8.saturating_sub(pct_id)),
         gap_opens: 0,
         cigar: "96M".to_owned(),
-        tm_score: 0.90,
+        tm_score: Some(0.90),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.90),
-        fold_similarity_class: "SameFold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     }
 }
 

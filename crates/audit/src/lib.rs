@@ -1159,10 +1159,12 @@ fn merge_pooled_p3d_hits(
         }
     }
     base.sort_by(|a, b| {
+        let tm_a = a.tm_score.filter(|v| v.is_finite()).unwrap_or(-1.0);
+        let tm_b = b.tm_score.filter(|v| v.is_finite()).unwrap_or(-1.0);
         b.pct_id_1d
             .cmp(&a.pct_id_1d)
             .then_with(|| b.cov_query.cmp(&a.cov_query))
-            .then_with(|| b.tm_score.total_cmp(&a.tm_score))
+            .then_with(|| tm_b.total_cmp(&tm_a))
             .then_with(|| a.chain_id.cmp(&b.chain_id))
     });
 }

@@ -684,7 +684,7 @@ fn merge_and_dedup_federated_3di_hits(
 ) -> Vec<P3dStructuralSearchHitDto> {
     let mut merged: Vec<P3dStructuralSearchHitDto> = batches.into_iter().flatten().collect();
     merged.sort_unstable_by(|a, b| {
-        let ka = Structural3DiRankKey::from_metrics(
+        let ka = Structural3DiRankKey::from_optional_metrics(
             a.bit_score,
             a.e_value,
             a.tm_score,
@@ -692,7 +692,7 @@ fn merge_and_dedup_federated_3di_hits(
             a.alignment_score,
             a.chain_id,
         );
-        let kb = Structural3DiRankKey::from_metrics(
+        let kb = Structural3DiRankKey::from_optional_metrics(
             b.bit_score,
             b.e_value,
             b.tm_score,

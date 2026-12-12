@@ -686,20 +686,21 @@ pub fn min_template_hit_bit_score(h: &P3dStructuralSearchHitDto) -> f64 {
 fn passes_verified_template_3d_fold_gate(
     h: &P3dStructuralSearchHitDto,
     rmsd: f32,
+    tm_score: f32,
     q_len_est: u64,
     is_larger_multidomain_target: bool,
 ) -> bool {
-    if !rmsd.is_finite() || !h.tm_score.is_finite() {
+    if !rmsd.is_finite() || !tm_score.is_finite() {
         return false;
     }
     if h.pct_id_1d < 10 {
-        return h.tm_score >= 0.50;
+        return tm_score >= 0.50;
     }
     if h.pct_id_1d < 20 {
         if q_len_est < SHORT_TEMPLATE_QUERY_LEN {
-            return h.tm_score >= 0.50;
+            return tm_score >= 0.50;
         }
-        return h.tm_score >= 0.45
+        return tm_score >= 0.45
             || (is_larger_multidomain_target
                 && h.lddt.is_some_and(|l| l.is_finite() && l >= 0.50)
                 && rmsd <= 4.5);
@@ -710,15 +711,15 @@ fn passes_verified_template_3d_fold_gate(
             .min(h.span_len)
             .max(1),
     );
-    let tm_aligned_span = h.tm_score * (f32::from(h.span_len) / aln_span_denom);
+    let tm_aligned_span = tm_score * (f32::from(h.span_len) / aln_span_denom);
     if q_len_est < SHORT_TEMPLATE_QUERY_LEN && h.pct_id_1d < 25 {
-        return h.tm_score >= 0.45
+        return tm_score >= 0.45
             || (is_larger_multidomain_target
                 && h.lddt.is_some_and(|l| l.is_finite() && l >= 0.55)
                 && rmsd <= 3.5
                 && tm_aligned_span >= 0.50);
     }
-    if h.tm_score >= 0.35 {
+    if tm_score >= 0.35 {
         return true;
     }
     let larger_target_rescue = is_larger_multidomain_target
@@ -736,10 +737,11 @@ fn passes_template_3d_fold_gate(
     q_len_est: u64,
     is_larger_multidomain_target: bool,
 ) -> bool {
-    if let Some(rmsd) = h.superposed_rmsd_angstroms {
+    if let (Some(rmsd), Some(tm_score)) = (h.superposed_rmsd_angstroms, h.tm_score) {
         return passes_verified_template_3d_fold_gate(
             h,
             rmsd,
+            tm_score,
             q_len_est,
             is_larger_multidomain_target,
         );
@@ -2146,7 +2148,9 @@ pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32
     };
     let bit_term = (h.bit_score.max(0.0) / 300.0).min(1.0);
     let seq_id_term = (f32::from(h.pct_id_1d) / 100.0) * 1.5;
-    let fold_quality = h.tm_score.max(h.lddt.unwrap_or(0.0)).max(0.05);
+    let tm = h.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let lddt = h.lddt.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let fold_quality = tm.max(lddt).max(0.05);
     (fold_quality * 1.5 + bit_term + seq_id_term) * cov_factor * quality_bonus
 }
 

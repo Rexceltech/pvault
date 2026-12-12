@@ -526,7 +526,11 @@ fn monomer_novelty_hit_rank_key(
         ),
         authority: rk.monomer_authority_tier(),
         tie: rk.post_identity_tie_key(),
-        tm_milli: core::cmp::Reverse(tm_milli_i32(hit.tm_score)),
+        tm_milli: core::cmp::Reverse(
+            hit.tm_score
+                .filter(|v| v.is_finite())
+                .map_or(-1, tm_milli_i32),
+        ),
         chain_id: hit.chain_id,
     }
 }

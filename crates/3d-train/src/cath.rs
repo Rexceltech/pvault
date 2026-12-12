@@ -12,7 +12,8 @@ use pvault_3d::state3di_weights::{
 };
 use pvault_core::search::{
     AlignerScratch, JointScoringWeights, KarlinAltschulParams,
-    compute_local_pairwise_karlin_altschul_stats, score_joint_1d_3di_with_scores_into_scratch,
+    align_joint_1d_3di_with_scores_into_scratch, compute_local_pairwise_karlin_altschul_stats,
+    score_joint_1d_3di_with_scores_into_scratch, solve_joint_1d_3di_ungapped_karlin_params,
 };
 use pvault_core::types::{
     ByteExtent, P3dChainId, PolymerGapRun, Residue, SeqHash64, SeqId, State3Di, StructureSource,
@@ -998,17 +999,27 @@ fn build_normalized_cdf<const N: usize>(probs: &[f64; N], floor: f64) -> [f64; N
     cdf
 }
 
-fn fit_gumbel_mle_from_scores(scores: &[f64], seq_len: usize) -> KarlinAltschulParams {
+#[derive(Copy, Clone, Debug)]
+struct EvdAlignmentSample {
+    score: f64,
+    aln_span_len: f64,
+}
+
+fn fit_gumbel_mle_from_samples(
+    samples: &[EvdAlignmentSample],
+    seq_len: usize,
+    h_u_cand: Option<f64>,
+) -> KarlinAltschulParams {
     #[expect(
         clippy::cast_precision_loss,
         reason = "EVD sample count is <= 4096, exact in f64"
     )]
-    let n_f = scores.len() as f64;
-    let mean = scores.iter().sum::<f64>() / n_f;
-    let var = scores
+    let n_f = samples.len() as f64;
+    let mean = samples.iter().map(|s| s.score).sum::<f64>() / n_f;
+    let var = samples
         .iter()
-        .map(|&s| {
-            let d = s - mean;
+        .map(|s| {
+            let d = s.score - mean;
             d * d
         })
         .sum::<f64>()
@@ -1022,8 +1033,8 @@ fn fit_gumbel_mle_from_scores(scores: &[f64], seq_len: usize) -> KarlinAltschulP
         let mut s0 = 0.0f64;
         let mut s1 = 0.0f64;
         let mut s2 = 0.0f64;
-        for &x in scores {
-            let shifted = (x - mean).clamp(-400.0, 400.0);
+        for sample in samples {
+            let shifted = (sample.score - mean).clamp(-400.0, 400.0);
             let e = (-lambda * shifted).exp();
             s0 += e;
             s1 += shifted * e;
@@ -1048,9 +1059,15 @@ fn fit_gumbel_mle_from_scores(scores: &[f64], seq_len: usize) -> KarlinAltschulP
     }
 
     let mut sum_exp = 0.0f64;
-    for &x in scores {
-        let shifted = (x - mean).clamp(-400.0, 400.0);
+    let mut sum_pos_score = 0.0f64;
+    let mut sum_pos_len = 0.0f64;
+    for sample in samples {
+        let shifted = (sample.score - mean).clamp(-400.0, 400.0);
         sum_exp += (-lambda * shifted).exp();
+        if sample.score > 0.0 && sample.aln_span_len > 0.0 {
+            sum_pos_score += sample.score;
+            sum_pos_len += sample.aln_span_len;
+        }
     }
     let mu = mean - (sum_exp / n_f).max(1e-300).ln() / lambda;
     #[expect(
@@ -1060,16 +1077,29 @@ fn fit_gumbel_mle_from_scores(scores: &[f64], seq_len: usize) -> KarlinAltschulP
     let m_n = (seq_len as f64) * (seq_len as f64);
     let k = ((lambda * mu).exp() / m_n).clamp(0.005, 0.25);
 
-    KarlinAltschulParams {
-        lambda,
-        k,
-        h: 0.140,
-    }
+    // Estimate empirical gapped relative entropy H_g = lambda * E[S_ali] / E[L_ali]
+    // (Altschul et al. 2001, NAR 29:351-361) with total, non-panicking Gibbs bounds 0 < H_g <= H_u^cand.
+    let raw_h_emp = if sum_pos_len > 0.0 && sum_pos_score > 0.0 {
+        let est = lambda * (sum_pos_score / sum_pos_len);
+        (est.is_finite() && est > 0.0).then_some(est)
+    } else {
+        None
+    };
+    let h = match h_u_cand.filter(|&hu| hu.is_finite() && hu > 0.0) {
+        Some(h_upper) => {
+            let h_lower = 0.05_f64.min(h_upper);
+            raw_h_emp.unwrap_or(0.5 * h_upper).clamp(h_lower, h_upper)
+        }
+        None => raw_h_emp.map_or(0.05, |est| est.clamp(0.05, 4.0)),
+    };
+
+    KarlinAltschulParams { lambda, k, h }
 }
 
 /// Calibrates Altschul-Gish (1996) Gumbel extreme-value distribution parameters `(\lambda, K, H)`
 /// for a candidate `scores_3di` matrix and `(w_1d, w_3di)` weighting via Newton-Raphson Gumbel MLE
-/// over deterministic random non-homologous Local Smith-Waterman alignments.
+/// and empirical alignment-length relative entropy estimation over deterministic random
+/// non-homologous Local Smith-Waterman alignments.
 #[must_use]
 pub fn calibrate_gumbel_evd_params(
     scores_3di: &[[i8; 21]; 21],
@@ -1096,7 +1126,7 @@ pub fn calibrate_gumbel_evd_params(
         scores_3di,
     };
 
-    let scores: Vec<f64> = (0..n)
+    let samples: Vec<EvdAlignmentSample> = (0..n)
         .into_par_iter()
         .map_init(AlignerScratch::new, |scratch, sample_idx| {
             let mut rng = SplitMix64::new(
@@ -1113,15 +1143,25 @@ pub fn calibrate_gumbel_evd_params(
                 q_3di[k] = State3Di::ALL[sample_categorical_20(&cdf_3di, &mut rng)];
                 t_3di[k] = State3Di::ALL[sample_categorical_20(&cdf_3di, &mut rng)];
             }
-            let dp = score_joint_1d_3di_with_scores_into_scratch(
+            let aln = align_joint_1d_3di_with_scores_into_scratch(
                 &q_aa, &q_3di, &t_aa, &t_3di, weights, scratch,
-            )
-            .map_or(0, |s| s.0);
-            f64::from(dp)
+            );
+            let aln_span_len = aln.alignment.as_ref().map_or(0.0, |lca| {
+                let q_len = u16::try_from(lca.query_span.len()).unwrap_or(u16::MAX);
+                let t_len = u16::try_from(lca.target_span.len()).unwrap_or(u16::MAX);
+                f64::midpoint(f64::from(q_len), f64::from(t_len))
+            });
+            EvdAlignmentSample {
+                score: f64::from(aln.score),
+                aln_span_len,
+            }
         })
         .collect();
 
-    fit_gumbel_mle_from_scores(&scores, SEQ_LEN)
+    let h_u_cand =
+        solve_joint_1d_3di_ungapped_karlin_params(w_1d, w_3di, scores_3di, marginal_3di_probs)
+            .map(|(_, h_u)| h_u);
+    fit_gumbel_mle_from_samples(&samples, SEQ_LEN, h_u_cand)
 }
 
 struct CathEvalContext<'a> {
@@ -1294,5 +1334,51 @@ pub fn evaluate_cath_validation_panel(
         k_joint: (ka_joint.k * 10_000.0).round() / 10_000.0,
         lambda_pure_3di: (ka_pure.lambda * 10_000.0).round() / 10_000.0,
         k_pure_3di: (ka_pure.k * 10_000.0).round() / 10_000.0,
+    }
+}
+
+#[cfg(test)]
+mod evd_h_tests {
+    use super::{EvdAlignmentSample, calibrate_gumbel_evd_params, fit_gumbel_mle_from_samples};
+    use pvault_core::blosum::FOLDSEEK_3DI_SCORES;
+    use pvault_core::search::solve_joint_1d_3di_ungapped_karlin_params;
+
+    #[test]
+    fn calibrate_gumbel_evd_params_estimates_empirical_gapped_h_within_candidate_gibbs_bound() {
+        let uniform = [0.05f64; 20];
+        let ka_joint = calibrate_gumbel_evd_params(&FOLDSEEK_3DI_SCORES, &uniform, 1, 2, 128);
+        let (_, hu_joint) =
+            solve_joint_1d_3di_ungapped_karlin_params(1, 2, &FOLDSEEK_3DI_SCORES, &uniform)
+                .expect("joint ungapped KA");
+        assert!(
+            ka_joint.h > 0.30 && ka_joint.h <= hu_joint + 1e-9,
+            "joint empirical H ({}) must exceed BLOSUM62 0.140 and respect Gibbs bound ({hu_joint})",
+            ka_joint.h
+        );
+
+        let ka_pure = calibrate_gumbel_evd_params(&FOLDSEEK_3DI_SCORES, &uniform, 0, 2, 128);
+        let (_, hu_pure) =
+            solve_joint_1d_3di_ungapped_karlin_params(0, 2, &FOLDSEEK_3DI_SCORES, &uniform)
+                .expect("pure ungapped KA");
+        assert!(
+            ka_pure.h > 0.25 && ka_pure.h <= hu_pure + 1e-9,
+            "pure 3Di empirical H ({}) must exceed BLOSUM62 0.140 and respect Gibbs bound ({hu_pure})",
+            ka_pure.h
+        );
+
+        // Degenerate zero matrix (E[S] >= 0, no ungapped KA root) and tiny h_u < 0.05 never panic
+        let zero_mat = [[0i8; 21]; 21];
+        let ka_zero = calibrate_gumbel_evd_params(&zero_mat, &uniform, 0, 2, 128);
+        assert!(ka_zero.h.is_finite() && ka_zero.h > 0.0);
+
+        let samples = vec![
+            EvdAlignmentSample {
+                score: 50.0,
+                aln_span_len: 10.0,
+            };
+            128
+        ];
+        let ka_tiny_hu = fit_gumbel_mle_from_samples(&samples, 200, Some(0.01));
+        assert!(ka_tiny_hu.h.is_finite() && ka_tiny_hu.h > 0.0 && ka_tiny_hu.h <= 0.01 + 1e-12);
     }
 }

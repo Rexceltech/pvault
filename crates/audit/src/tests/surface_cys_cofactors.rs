@@ -1240,7 +1240,7 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         matches_1d: 134,
         mismatches_1d: 146,
         cigar: "280M".to_owned(),
-        tm_score: 0.82,
+        tm_score: Some(0.82),
         superposed_rmsd_angstroms: Some(1.8),
         lddt: Some(0.80),
         ..make_pdb_hit(cid, acc, 280)

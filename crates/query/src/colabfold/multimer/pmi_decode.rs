@@ -1744,7 +1744,8 @@ const MAX_PMI_CHAIN_PAIRS: usize = 28;
 /// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`,
 /// `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`, `INV-CF-CHAIN-PLAN-DEDUP-4`, `INV-CF-PAIRGREEDY-COVERAGE-RANK-5`).
 pub(super) struct InterChainPmiModel {
-    /// Global column indices (`0..total_q_len`) of selected anchor positions per unique chain.
+    /// Global column indices (`0..total_q_len`) of selected anchor positions per unique chain (test introspection only).
+    #[cfg(test)]
     unique_anchor_cols: Vec<Vec<usize>>,
     /// Unordered distinct unique-chain pair `(u1, u2)` anchor-pair leave-pair-out
     /// APC-corrected PMI weights and marginal log-odds tables.
@@ -1870,8 +1871,10 @@ impl InterChainPmiModel {
             }
         }
 
+        #[cfg(test)]
         let unique_anchor_cols = selections.into_iter().map(|s| s.abs_cols).collect();
         Self {
+            #[cfg(test)]
             unique_anchor_cols,
             pair_blocks,
         }
@@ -1888,6 +1891,11 @@ impl InterChainPmiModel {
     #[cfg(test)]
     pub(super) fn unique_anchor_col_counts(&self) -> Vec<usize> {
         self.unique_anchor_cols.iter().map(Vec::len).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn unique_anchor_cols(&self) -> &[Vec<usize>] {
+        &self.unique_anchor_cols
     }
 
     #[expect(
@@ -1966,7 +1974,6 @@ impl InterChainPmiModel {
     }
 
     pub(super) fn score_concatenated_row(&self, ref_cols: &[u8]) -> f32 {
-        let _ = &self.unique_anchor_cols;
         let mut total_score = 0.0f32;
         let mut total_weight = 0.0f32;
         for block in &self.pair_blocks {
@@ -2056,6 +2063,97 @@ pub(super) fn compute_leave_pair_out_apc_weights(
     pair_weights
 }
 
+/// Computes continuous Shannon-entropy coevolutionary informativeness score for an MSA column.
+///
+/// Peaks smoothly around $H \approx 1.55\text{ bits}$ (moderately variable co-evolving sites),
+/// gracefully down-weights hypervariable noise ($H > 3\text{ bits}$), and retains a small
+/// `0.01 * occ` fallback for strictly invariant columns ($H = 0$) so short synthetic chains
+/// (`chain_len <= MAX_ANCHOR_COLS_PER_CHAIN`) still supply `>= 2` anchor columns for leave-pair-out APC.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Per-column residue counts <= 32,768 fit exactly in f32 mantissa"
+)]
+#[inline]
+fn column_anchor_info_score(occ: f32, counts: &[u32; 20], non_gap: u32) -> f32 {
+    if non_gap == 0 {
+        return 0.0;
+    }
+    let inv_n = 1.0 / (non_gap as f32);
+    let mut h_bits = 0.0f32;
+    for &c in counts {
+        if c > 0 {
+            let p = (c as f32) * inv_n;
+            h_bits -= p * p.log2();
+        }
+    }
+    let h_pos = h_bits.max(0.0);
+    let centered = h_pos - 1.5;
+    let info_weight = (h_pos / (h_pos + 0.25)) * (-0.5 * centered * centered).exp();
+    occ * (0.01 + info_weight)
+}
+
+/// Selects up to [`MAX_ANCHOR_COLS_PER_CHAIN`] anchor columns via uniform spatial stratification
+/// across `0..chain_len` (Pass 1: best-scoring column per bin with symmetric bin-midpoint tie-break;
+/// Pass 2: global backfill for any empty bins), eliminating N-terminal collapse on uniform-occupancy MSAs.
+fn stratify_anchor_columns(scored: &[(f32, usize)], chain_len: usize) -> Vec<usize> {
+    if scored.len() <= MAX_ANCHOR_COLS_PER_CHAIN {
+        let mut rel_cols: Vec<usize> = scored.iter().map(|&(_, c)| c).collect();
+        rel_cols.sort_unstable();
+        return rel_cols;
+    }
+
+    // Pass 1: 1 best-scoring anchor per uniform spatial bin across [0, chain_len)
+    let mut bin_best: [Option<(f32, usize, usize)>; MAX_ANCHOR_COLS_PER_CHAIN] =
+        [None; MAX_ANCHOR_COLS_PER_CHAIN];
+    for &(score, col) in scored {
+        let bin = ((col.saturating_mul(MAX_ANCHOR_COLS_PER_CHAIN)) / chain_len)
+            .min(MAX_ANCHOR_COLS_PER_CHAIN - 1);
+        let bin_start = (bin * chain_len) / MAX_ANCHOR_COLS_PER_CHAIN;
+        let bin_end = ((bin + 1) * chain_len) / MAX_ANCHOR_COLS_PER_CHAIN;
+        let dist_mid_x2 = (2 * col + 1).abs_diff(bin_start + bin_end);
+        let replace = match bin_best[bin] {
+            None => true,
+            Some((best_s, best_d, best_c)) => {
+                score > best_s
+                    || (score.to_bits() == best_s.to_bits()
+                        && (dist_mid_x2 < best_d || (dist_mid_x2 == best_d && col < best_c)))
+            }
+        };
+        if replace {
+            bin_best[bin] = Some((score, dist_mid_x2, col));
+        }
+    }
+
+    let mut rel_cols = Vec::with_capacity(MAX_ANCHOR_COLS_PER_CHAIN);
+    for (_, _, col) in bin_best.into_iter().flatten() {
+        rel_cols.push(col);
+    }
+
+    // Pass 2: Backfill any remaining slots (from empty/all-gap bins) by global score descending
+    if rel_cols.len() < MAX_ANCHOR_COLS_PER_CHAIN {
+        let mut remaining: Vec<(f32, usize, usize)> = scored
+            .iter()
+            .filter(|&&(_, col)| !rel_cols.contains(&col))
+            .map(|&(score, col)| {
+                let dist_chain_mid_x2 = (2 * col + 1).abs_diff(chain_len);
+                (score, dist_chain_mid_x2, col)
+            })
+            .collect();
+        remaining.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let need = MAX_ANCHOR_COLS_PER_CHAIN - rel_cols.len();
+        for (_, _, col) in remaining.into_iter().take(need) {
+            rel_cols.push(col);
+        }
+    }
+
+    rel_cols.sort_unstable();
+    rel_cols
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Row count <= 32,768 fits in f32"
@@ -2072,7 +2170,7 @@ fn select_unique_chain_anchor_columns(
         return (Vec::new(), Vec::new());
     }
     let mut non_gap = vec![0u32; chain_len];
-    let mut aa_mask = vec![0u32; chain_len];
+    let mut aa_counts = vec![[0u32; 20]; chain_len];
     let mut present_rows = 0u32;
     let bit = 1u32 << rep_chain_idx;
 
@@ -2089,7 +2187,8 @@ fn select_unique_chain_anchor_columns(
         for (rel_col, &aa) in row_buf.iter().enumerate().take(chain_len) {
             if aa < 20 {
                 non_gap[rel_col] = non_gap[rel_col].saturating_add(1);
-                aa_mask[rel_col] |= 1u32 << aa;
+                aa_counts[rel_col][usize::from(aa)] =
+                    aa_counts[rel_col][usize::from(aa)].saturating_add(1);
             }
         }
     }
@@ -2104,23 +2203,11 @@ fn select_unique_chain_anchor_columns(
         if occ < 0.5 {
             continue;
         }
-        let distinct = aa_mask[rel_col].count_ones();
-        let diversity_bonus = if (2..=12).contains(&distinct) {
-            1.0
-        } else {
-            0.5
-        };
-        scored_cols.push((occ * diversity_bonus, rel_col));
+        let score = column_anchor_info_score(occ, &aa_counts[rel_col], non_gap[rel_col]);
+        scored_cols.push((score, rel_col));
     }
 
-    scored_cols.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    scored_cols.truncate(MAX_ANCHOR_COLS_PER_CHAIN);
-    let mut rel_cols: Vec<usize> = scored_cols.into_iter().map(|(_, c)| c).collect();
-    rel_cols.sort_unstable();
+    let rel_cols = stratify_anchor_columns(&scored_cols, chain_len);
     let abs_cols: Vec<usize> = rel_cols.iter().map(|&c| col_offset + c).collect();
     (rel_cols, abs_cols)
 }

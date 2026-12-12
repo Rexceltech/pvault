@@ -552,10 +552,10 @@ fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
         mismatches_1d: u16::from(100 - spec.pct_id),
         gap_opens: 0,
         cigar: "100M".to_owned(),
-        tm_score: spec.tm,
+        tm_score: Some(spec.tm),
         superposed_rmsd_angstroms: None,
         lddt: None,
-        fold_similarity_class: "same_fold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     };
     super::TemplateRankKey::from_structural_hit(
         &hit,
@@ -1727,10 +1727,10 @@ fn make_pass1_rank_hit(s: &Pass1HitSpec<'_>) -> pvault_storage::p3d::P3dStructur
         mismatches_1d: 0,
         gap_opens: 0,
         cigar: String::new(),
-        tm_score: s.tm,
+        tm_score: Some(s.tm),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.95),
-        fold_similarity_class: "same_fold".to_owned(),
+        fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
     }
 }
 

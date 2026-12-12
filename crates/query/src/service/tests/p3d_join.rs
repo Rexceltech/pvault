@@ -1004,8 +1004,9 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
         "Inline 20-aa domain .pdb query must match homologous 30-aa .p3d chains"
     );
     assert!(
-        slice_hits[0].tm_score >= 0.65 && slice_hits[0].lddt.unwrap_or(0.0) >= 0.95,
-        "20-aa slice against 30-aa chain should have TM-score >= 0.65 (got {}) and lDDT >= 0.95 (got {:?})",
+        slice_hits[0].tm_score.is_some_and(|tm| tm >= 0.65)
+            && slice_hits[0].lddt.unwrap_or(0.0) >= 0.95,
+        "20-aa slice against 30-aa chain should have TM-score >= 0.65 (got {:?}) and lDDT >= 0.95 (got {:?})",
         slice_hits[0].tm_score,
         slice_hits[0].lddt
     );
@@ -1014,8 +1015,9 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
     let full_hits = service.search_3di_by_query_str(&exported_full_pdb, 50, limit_10)?;
     assert!(!full_hits.is_empty());
     assert!(
-        full_hits[0].tm_score >= 0.98 && full_hits[0].lddt.unwrap_or(0.0) >= 0.98,
-        "Full 30-aa self-exported .pdb should have TM-score >= 0.98 (got {}) and lDDT >= 0.98 (got {:?})",
+        full_hits[0].tm_score.is_some_and(|tm| tm >= 0.98)
+            && full_hits[0].lddt.unwrap_or(0.0) >= 0.98,
+        "Full 30-aa self-exported .pdb should have TM-score >= 0.98 (got {:?}) and lDDT >= 0.98 (got {:?})",
         full_hits[0].tm_score,
         full_hits[0].lddt
     );

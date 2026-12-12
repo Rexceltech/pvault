@@ -39,24 +39,28 @@ fn write_3di_search_results(
     }
     if matches!(args.format, Some(CliOutputFormat::Tsv)) {
         for h in hits {
+            let tm_str = h
+                .tm_score
+                .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
+            let fold_str = h
+                .fold_similarity_class
+                .map_or("-", pvault_3d::FoldSimilarityClass::as_str);
             writeln!(
                 out,
-                "{}\t{}\t{:.3}\t{}\t{}\t{:.1}\t{:.2e}\t{}\t{}",
-                h.chain_id,
-                h.accession,
-                h.tm_score,
-                h.pct_id_3di,
-                h.pct_id_1d,
-                h.bit_score,
-                h.e_value,
-                h.fold_similarity_class,
-                h.cigar
+                "{}\t{}\t{tm_str}\t{}\t{}\t{:.1}\t{:.2e}\t{fold_str}\t{}",
+                h.chain_id, h.accession, h.pct_id_3di, h.pct_id_1d, h.bit_score, h.e_value, h.cigar
             )?;
         }
         return Ok(());
     }
     writeln!(out, "Found {} 3Di structural homologs", hits.len())?;
     for h in hits {
+        let tm_str = h
+            .tm_score
+            .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
+        let fold_str = h
+            .fold_similarity_class
+            .map_or("unverified", pvault_3d::FoldSimilarityClass::as_str);
         let rmsd_str = h
             .superposed_rmsd_angstroms
             .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}A"));
@@ -70,11 +74,9 @@ fn write_3di_search_results(
         };
         writeln!(
             out,
-            "  chain_id={} acc={} tm={:.3} ({}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
+            "  chain_id={} acc={} tm={tm_str} ({fold_str}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
             h.chain_id,
             h.accession,
-            h.tm_score,
-            h.fold_similarity_class,
             h.pct_id_3di,
             h.pct_id_1d,
             h.alignment_score,

@@ -1114,9 +1114,12 @@ pub fn compute_kabsch_tm_score(
 
 /// Computes optimal proper rigid-body $C_\alpha$ superposition over the $L_{\text{ali}}$ aligned pairs
 /// (`aligned_q`, `aligned_t`), retaining the global all-pair Kabsch RMSD (`superposed_rmsd`) while maximizing
-/// `tm_score` via Zhang & Skolnick (2004/2005) iterative distance-filtered Kabsch superposition normalized by
-/// `d_0(L_target) = max(0.5, 1.24 * cbrt(max(L_target, 15) - 15) - 1.8)`
+/// fixed-alignment `tm_score` via Zhang & Skolnick (2004) iterative distance-filtered Kabsch superposition
+/// normalized by `d_0(L_target) = max(0.5, 1.24 * cbrt(max(L_target, 15) - 15) - 1.8)`
 /// and outer `1 / L_target` sum by `target_norm_len.max(L_ali)` (`Zhang & Skolnick, 2004`, `INV-TMSCORE-TARGET-NORM`).
+///
+/// Note: optimizes rigid-body superposition on a fixed residue pairing (TM-score, Zhang & Skolnick 2004),
+/// unlike TM-align (Zhang & Skolnick 2005) which re-runs Needleman-Wunsch alignment per iteration.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -1130,11 +1133,10 @@ pub fn compute_kabsch_tm_score_normalized(
 ) -> KabschTmReport {
     let num_res = aligned_q.len().min(aligned_t.len());
     if num_res == 0 {
-        let tm_score = if target_norm_len == 0 { 1.0 } else { 0.0 };
         return KabschTmReport {
             superposed_rmsd: 0.0,
-            tm_score,
-            fold_class: FoldSimilarityClass::from_tm_score(tm_score),
+            tm_score: 0.0,
+            fold_class: FoldSimilarityClass::RandomTopology,
             rotation: UnitQuaternion::IDENTITY,
             translation: [0.0; 3],
         };
@@ -1165,7 +1167,7 @@ pub fn compute_kabsch_tm_score_normalized(
     let superposed_rmsd = (sum_sq_err * inv_n).max(0.0).sqrt() as f32;
     let mut best_sup = initial_sup;
 
-    // Zhang & Skolnick (2004/2005) iterative distance-filtered superposition over multi-scale seed fragments
+    // Zhang & Skolnick (2004) iterative distance-filtered fixed-alignment superposition over multi-scale seed fragments
     if num_res >= 4 && sum_sq_err > 1e-10 {
         let mut ctx = TmRefineContext {
             d0,
@@ -1335,6 +1337,20 @@ mod tests {
             "Expected unequal-slice compute_ca_lddt(400, 12) to have lDDT < 0.15, got {}",
             lddt_slice.global_lddt
         );
+    }
+
+    #[test]
+    fn empty_chain_tm_score_returns_zero_random_topology() {
+        let empty: &[BackboneResidueAtoms] = &[];
+        let rep0 = compute_kabsch_tm_score_normalized(empty, empty, 0);
+        assert_eq!(rep0.tm_score, 0.0);
+        assert_eq!(rep0.fold_class, FoldSimilarityClass::RandomTopology);
+        let rep_full = compute_kabsch_tm_score(empty, empty);
+        assert_eq!(rep_full.tm_score, 0.0);
+        assert_eq!(rep_full.fold_class, FoldSimilarityClass::RandomTopology);
+        let rep_norm = compute_kabsch_tm_score_normalized(empty, empty, 100);
+        assert_eq!(rep_norm.tm_score, 0.0);
+        assert_eq!(rep_norm.fold_class, FoldSimilarityClass::RandomTopology);
     }
 
     #[test]
