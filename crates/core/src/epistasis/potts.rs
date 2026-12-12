@@ -48,10 +48,11 @@ pub const MIN_POTTS_ACTIVE_COLS: usize = 2;
 /// Minimum effective MSA depth (`N_eff >= 64.0`) gating Potts inversion (`INV-EPISTASIS-NEFF64-GATE-1`).
 pub const MIN_POTTS_EFFECTIVE_NEFF: f32 = MIN_EPISTASIS_PAIRWISE_NEFF;
 
-/// Empirical-Bayes / James–Stein finite-sample half-saturation depth ($N_{0,\text{epi}} = 200.0$,
-/// James & Stein 1961; Hopf et al. 2017) governing smooth pairwise/global epistatic shrinkage
-/// $w_{\text{depth}}(N_{\text{eff}}) = N_{\text{eff}} / (N_{\text{eff}} + N_{0,\text{epi}})$
-/// (`INV-MSA-POOL-QUALITY-1`).
+/// Empirical-Bayes / Dirichlet-style finite-sample shrinkage half-saturation depth
+/// ($N_{0,\text{epi}} = 200.0$; Hopf et al. 2017) governing smooth linear empirical-Bayes
+/// shrinkage toward zero,
+/// $w_{\text{depth}}(N_{\text{eff}}) = N_{\text{eff}} / (N_{\text{eff}} + N_{0,\text{epi}})$,
+/// for pairwise and global epistatic terms (`INV-MSA-POOL-QUALITY-1`).
 pub const EPISTATIC_NEFF_SHRINKAGE_HALF_SAT: f32 = 200.0;
 
 /// Canonical smooth empirical-Bayes depth-shrinkage weight
@@ -210,8 +211,9 @@ const POTTS_CHOLESKY_PIVOT_EPS: f64 = 1e-10;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PottsColumnScope {
     /// Select all non-gappy polymorphic columns (`occ >= 0.50`) across the full alignment,
-    /// retaining every qualifying column when `count <= max_active_cols` and truncating by
-    /// descending `occ * entropy` only for giant single domains exceeding `max_active_cols`.
+    /// retaining every qualifying column when `count <= max_active_cols` and, when truncating
+    /// `count > max_active_cols`, demoting near-invariant noise (`H < 0.15 bits`) strictly below
+    /// polymorphic columns ranked by informative entropy-band score (`occ * H_band`).
     #[default]
     FullOccupancyFiltered,
     /// Restrict Potts Markov-blanket column selection strictly to the inclusive `CentroidCol`-frame
@@ -1046,14 +1048,125 @@ pub fn validate_active_cols_bitmask_support(
     Ok(())
 }
 
+/// Entropy floor (`0.15 bits`) separating informative polymorphic columns from near-invariant
+/// singleton noise (e.g. `199:1`, `H ≈ 0.045 bits`) when truncating `> max_active_cols`
+/// (`INV-W1-POTTS-COLSEL-1`).
+const POTTS_COLSEL_MIN_ENTROPY_BITS: f32 = 0.15;
+
+/// Center (`1.5 bits`, ~2.83 effective states) of the 2–4-state coevolution entropy band used by
+/// the single-pass SSOT Potts column selector (`INV-W1-POTTS-COLSEL-1`).
+const POTTS_COLSEL_ENTROPY_BAND_CENTER: f32 = 1.5;
+
+/// Width (`1.0 bits`) of the Gaussian coevolution entropy band, peaking cleanly across 2–4-state
+/// switches (`H ∈ [1.0, 2.0]`) while demoting hyper-variable loops (`H → log2(20)`).
+const POTTS_COLSEL_ENTROPY_BAND_SIGMA: f32 = 1.0;
+
+/// Compact per-column MSA summary consumed by the single canonical `O(L_cols)` SSOT Potts
+/// active-column selector (`INV-W1-POTTS-COLSEL-1`).
+#[derive(Copy, Clone, Debug)]
+struct PottsColSummary {
+    col_idx: u16,
+    active_states: u8,
+    occ: f32,
+    entropy_bits: f32,
+    minor_allele_frac: f32,
+}
+
+impl PottsColSummary {
+    /// Informative entropy-band score `occ * H_band(H)` peaking across the 2–4-state coevolution
+    /// band (`H ∈ [1.0, 2.0] bits`).
+    #[inline]
+    fn band_score(self) -> f32 {
+        let z = (self.entropy_bits - POTTS_COLSEL_ENTROPY_BAND_CENTER)
+            / POTTS_COLSEL_ENTROPY_BAND_SIGMA;
+        let h_band = (-0.5 * z * z).exp();
+        let score = self.occ * h_band;
+        if score.is_finite() {
+            score.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn above_entropy_floor(self) -> bool {
+        self.entropy_bits >= POTTS_COLSEL_MIN_ENTROPY_BITS
+    }
+}
+
+/// Builds a [`PottsColSummary`] from canonical 20-AA non-gap counts when the column passes exact
+/// `>= 50%` non-gap occupancy (`2 * n_non_gap >= n_rows`) and `>= 2` active states.
+#[inline]
+fn summarize_potts_column(
+    col_idx: u16,
+    counts: &[u32; POTTS_NON_GAP_STATES],
+    n_non_gap: u32,
+    n_rows: usize,
+) -> Option<PottsColSummary> {
+    // Exact integer occupancy >= 0.50 check (`2 * n_non_gap >= n_rows`) avoiding f32 rounding drift.
+    if n_non_gap < 2 || (n_non_gap as usize).saturating_mul(2) < n_rows {
+        return None;
+    }
+    let inv_ng = 1.0 / (n_non_gap as f32);
+    let mut active_states = 0u8;
+    let mut max_count = 0u32;
+    let mut entropy = 0.0f32;
+    for &c in counts {
+        if c > 0 {
+            active_states += 1;
+            max_count = max_count.max(c);
+            let p = (c as f32) * inv_ng;
+            entropy -= p * p.log2();
+        }
+    }
+    if active_states < 2 {
+        return None;
+    }
+    let occ = (n_non_gap as f32) / (n_rows as f32);
+    let minor_allele_frac = (1.0 - (max_count as f32) * inv_ng).clamp(0.0, 1.0);
+    Some(PottsColSummary {
+        col_idx,
+        active_states,
+        occ,
+        entropy_bits: entropy.max(0.0),
+        minor_allele_frac,
+    })
+}
+
+/// Canonical `O(L_cols log L_cols)` SSOT Potts active-column selector (`INV-W1-POTTS-COLSEL-1`).
+///
+/// Retains every qualifying polymorphic column when `summaries.len() <= cap`. When truncating
+/// `> cap`, strictly demotes sub-floor noise (`H < 0.15 bits`) below polymorphic columns
+/// (`H >= 0.15 bits`), ranks within each tier by descending informative entropy-band score
+/// `occ * H_band(H)` (with `minor_allele_frac` and ascending `col_idx` tie-breakers), and returns
+/// selected column indices sorted strictly ascending.
+fn select_potts_active_columns_from_summaries(
+    mut summaries: Vec<PottsColSummary>,
+    cap: usize,
+) -> Vec<u16> {
+    if summaries.len() > cap {
+        summaries.sort_unstable_by(|a, b| {
+            b.above_entropy_floor()
+                .cmp(&a.above_entropy_floor())
+                .then_with(|| b.band_score().total_cmp(&a.band_score()))
+                .then_with(|| b.minor_allele_frac.total_cmp(&a.minor_allele_frac))
+                .then_with(|| b.active_states.cmp(&a.active_states))
+                .then_with(|| a.col_idx.cmp(&b.col_idx))
+        });
+        summaries.truncate(cap);
+    }
+    summaries.sort_unstable_by_key(|s| s.col_idx);
+    summaries.into_iter().map(|s| s.col_idx).collect()
+}
+
 /// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` polymorphic columns satisfying
 /// canonical `>= 50%` non-gap occupancy (`2 * n_non_gap >= n_rows`, `>= 2` canonical AA states)
 /// within `scope` from `col_residue_masks`, returned sorted ascending by column index
-/// (`INV-POTTS-OCC50-SCOPE-4`).
+/// (`INV-POTTS-OCC50-SCOPE-4`, `INV-W1-POTTS-COLSEL-1`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
+    reason = "Active column indices are clamped to < u16::MAX by PottsColumnScope::col_range"
 )]
 pub fn select_potts_active_columns_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
@@ -1073,8 +1186,7 @@ pub fn select_potts_active_columns_from_bitmasks(
         return Vec::new();
     }
     let words_needed = n_rows.div_ceil(64);
-    let inv_rows = 1.0 / (n_rows as f32);
-    let mut scored: Vec<(u16, f32)> = Vec::new();
+    let mut summaries = Vec::with_capacity(col_hi - col_lo);
 
     for (col_idx, masks) in col_residue_masks
         .iter()
@@ -1092,50 +1204,32 @@ pub fn select_potts_active_columns_from_bitmasks(
             let valid = valid_row_word_mask(w_idx, n_rows);
             n_non_gap += (word & valid).count_ones();
         }
-        // Exact integer occupancy >= 0.50 check (`2 * n_non_gap >= n_rows`) avoiding f32 rounding drift.
         if n_non_gap < 2 || (n_non_gap as usize).saturating_mul(2) < n_rows {
             continue;
         }
-        let occ = (n_non_gap as f32) * inv_rows;
-        let inv_ng = 1.0 / (n_non_gap as f32);
-        let mut active_states = 0usize;
-        let mut entropy = 0.0f32;
-        for aa_mask in &masks[..POTTS_NON_GAP_STATES] {
+        let mut counts = [0u32; POTTS_NON_GAP_STATES];
+        for (aa_idx, aa_mask) in masks[..POTTS_NON_GAP_STATES].iter().enumerate() {
             let mut c = 0u32;
             for (w_idx, &word) in aa_mask.0.iter().enumerate().take(words_needed) {
                 c += (word & valid_row_word_mask(w_idx, n_rows)).count_ones();
             }
-            if c > 0 {
-                active_states += 1;
-                let p = (c as f32) * inv_ng;
-                entropy -= p * p.log2();
-            }
+            counts[aa_idx] = c;
         }
-        if active_states >= 2 {
-            // Rank by Schneider & Stephens (1990) column information content (`occ * (log2(20) - H)`):
-            // retains high-occupancy conserved & co-evolving structured core sites inside K <= 256
-            // so any excluded columns beyond 256 are low-occupancy hyper-variable loops where
-            // Delta H == 0.0 is biologically neutral (preventing conserved-vs-variable inversion).
-            let info_bits = (occ * (4.321_928_f32 - entropy).max(0.0)).max(0.0);
-            scored.push((col_idx as u16, info_bits));
+        if let Some(summary) = summarize_potts_column(col_idx as u16, &counts, n_non_gap, n_rows) {
+            summaries.push(summary);
         }
     }
-    if scored.len() > cap {
-        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(cap);
-    }
-    scored.sort_unstable_by_key(|&(col, _)| col);
-    scored.into_iter().map(|(col, _)| col).collect()
+    select_potts_active_columns_from_summaries(summaries, cap)
 }
 
 /// Selects up to `max_active_cols.min(MAX_POTTS_ACTIVE_COLS)` polymorphic columns satisfying
 /// canonical `>= 50%` non-gap occupancy (`2 * n_non_gap >= n_rows`, `>= 2` canonical AA states)
 /// within `scope` from a row-major `n_rows × c_len` flat MSA, returned sorted ascending by column
-/// index (`INV-POTTS-OCC50-SCOPE-4`).
+/// index (`INV-POTTS-OCC50-SCOPE-4`, `INV-W1-POTTS-COLSEL-1`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Sampled row counts <= 1024 fit losslessly in f32 and active column indices are filtered to < u16::MAX"
+    reason = "Active column indices are clamped to < u16::MAX by PottsColumnScope::col_range"
 )]
 pub fn select_potts_active_columns_from_flat_msa(
     flat_msa: &[u8],
@@ -1167,35 +1261,15 @@ pub fn select_potts_active_columns_from_flat_msa(
             }
         }
     }
-    let inv_rows = 1.0 / (n_rows as f32);
-    let mut scored: Vec<(u16, f32)> = Vec::new();
+    let mut summaries = Vec::with_capacity(span_len);
     for rel in 0..span_len {
-        let ng = non_gaps[rel];
-        if ng < 2 || (ng as usize).saturating_mul(2) < n_rows {
-            continue;
-        }
-        let occ = (ng as f32) * inv_rows;
-        let inv_ng = 1.0 / (ng as f32);
-        let mut active_states = 0usize;
-        let mut entropy = 0.0f32;
-        for &cnt in &counts[rel] {
-            if cnt > 0 {
-                active_states += 1;
-                let p = (cnt as f32) * inv_ng;
-                entropy -= p * p.log2();
-            }
-        }
-        if active_states >= 2 {
-            let info_bits = (occ * (4.321_928_f32 - entropy).max(0.0)).max(0.0);
-            scored.push(((col_lo + rel) as u16, info_bits));
+        if let Some(summary) =
+            summarize_potts_column((col_lo + rel) as u16, &counts[rel], non_gaps[rel], n_rows)
+        {
+            summaries.push(summary);
         }
     }
-    if scored.len() > cap {
-        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(cap);
-    }
-    scored.sort_unstable_by_key(|&(col, _)| col);
-    scored.into_iter().map(|(col, _)| col).collect()
+    select_potts_active_columns_from_summaries(summaries, cap)
 }
 
 /// Unpacks strictly the `active_cols` (`K <= 64`) from `col_residue_masks` over rows `0..n_rows`
@@ -3540,6 +3614,107 @@ mod potts_unit_tests {
         assert!(
             found_2_18,
             "strongly coupled long-range pair (2, 18) must appear in top-8 reciprocal J_Gauss pairs"
+        );
+    }
+
+    #[test]
+    fn test_potts_colsel_ssot_retains_40_coevolving_over_260_singleton_noise() {
+        // Synthetic 300-column, 200-row MSA (`INV-W1-POTTS-COLSEL-1`):
+        // - 260 singleton-noise columns (`199:1`, H ≈ 0.045 bits < 0.15 floor)
+        // - 40 coevolving 2-state switch columns (`100:100`, H = 1.0 bits >= 0.15 floor)
+        // Placed at the tail (cols 260..300) so tie-breaking cannot accidentally rescue them.
+        let n_rows = 200usize;
+        let c_len = 300usize;
+        let mut flat = vec![0u8; n_rows * c_len];
+        let mut bitmasks = vec![[SampledRowBitmask::default(); 21]; c_len];
+
+        for r in 0..n_rows {
+            // 260 singleton-noise columns: 199 rows AA=0, 1 row (r == 0) AA=1.
+            for c in 0..260 {
+                let aa = u8::from(r == 0);
+                flat[r * c_len + c] = aa;
+                bitmasks[c][usize::from(aa)].set(r);
+                bitmasks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+            // 40 coevolving switch columns: 100 rows AA=2, 100 rows AA=3.
+            let switch_aa = if r < 100 { 2u8 } else { 3u8 };
+            for c in 260..300 {
+                flat[r * c_len + c] = switch_aa;
+                bitmasks[c][usize::from(switch_aa)].set(r);
+                bitmasks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+
+        let sel_flat = select_potts_active_columns_from_flat_msa(
+            &flat,
+            n_rows,
+            c_len,
+            MAX_POTTS_ACTIVE_COLS,
+            PottsColumnScope::FullOccupancyFiltered,
+        );
+        let sel_mask = select_potts_active_columns_from_bitmasks(
+            &bitmasks,
+            n_rows,
+            MAX_POTTS_ACTIVE_COLS,
+            PottsColumnScope::FullOccupancyFiltered,
+        );
+        assert_eq!(
+            sel_flat, sel_mask,
+            "bitmask and flat-MSA Potts column selectors must be bit-identical"
+        );
+        assert_eq!(sel_flat.len(), MAX_POTTS_ACTIVE_COLS);
+        assert!(
+            sel_flat.windows(2).all(|w| w[0] < w[1]),
+            "selected columns must be strictly ascending"
+        );
+        let retained_coevolving = (260u16..300u16)
+            .filter(|c| sel_flat.binary_search(c).is_ok())
+            .count();
+        assert_eq!(
+            retained_coevolving, 40,
+            "SSOT selector must retain all 40/40 coevolving switches over 260 singleton-noise columns"
+        );
+
+        // Also verify 2-4 state coevolution columns outrank 20-state hyper-variable uniform loops
+        // when both are above the H >= 0.15 floor and total > 256.
+        let mut flat_hv = vec![0u8; n_rows * c_len];
+        let mut mask_hv = vec![[SampledRowBitmask::default(); 21]; c_len];
+        for r in 0..n_rows {
+            // 260 uniform 20-state hyper-variable columns (H = log2(20) ≈ 4.32 bits).
+            let hv_aa = u8::try_from(r % 20).expect("mod 20");
+            for c in 0..260 {
+                flat_hv[r * c_len + c] = hv_aa;
+                mask_hv[c][usize::from(hv_aa)].set(r);
+                mask_hv[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+            // 40 2-state coevolving switches (H = 1.0 bits).
+            let sw_aa = if r < 100 { 4u8 } else { 5u8 };
+            for c in 260..300 {
+                flat_hv[r * c_len + c] = sw_aa;
+                mask_hv[c][usize::from(sw_aa)].set(r);
+                mask_hv[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+        let sel_hv_flat = select_potts_active_columns_from_flat_msa(
+            &flat_hv,
+            n_rows,
+            c_len,
+            MAX_POTTS_ACTIVE_COLS,
+            PottsColumnScope::FullOccupancyFiltered,
+        );
+        let sel_hv_mask = select_potts_active_columns_from_bitmasks(
+            &mask_hv,
+            n_rows,
+            MAX_POTTS_ACTIVE_COLS,
+            PottsColumnScope::FullOccupancyFiltered,
+        );
+        assert_eq!(sel_hv_flat, sel_hv_mask);
+        let retained_over_hv = (260u16..300u16)
+            .filter(|c| sel_hv_flat.binary_search(c).is_ok())
+            .count();
+        assert_eq!(
+            retained_over_hv, 40,
+            "entropy-band selector must retain all 40/40 2-state switches over 20-state uniform loops"
         );
     }
 }
