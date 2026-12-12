@@ -78,6 +78,11 @@ from .constants import (
     ResidueAuxBits,
 )
 from .dataset import PvvshdCorpus, PvvshdShard
+from .fold_override import (
+    FoldOverrideMap,
+    load_fold_override,
+    validate_fold_override_sha256_match,
+)
 from .eval_disjoint_dev import (
     DisjointDevDataset,
     S669_HIGH_NEFF_THRESHOLD,
@@ -227,11 +232,18 @@ def scan_v2_corpus_metadata(
     max_samples: int | None = None,
     max_partner_nodes: int = MAX_PARTNER_RESIDUES,
     verify_checksums: bool = False,
+    fold_override: FoldOverrideMap | str | Path | None = None,
 ) -> tuple[tuple[str, ...], list[V2SampleIndexMeta]]:
-    """Reads `PVVSHD02`/`PVVSHD03` record headers in a single pass, failing closed on `PVVSHD01` shards."""
+    """Reads `PVVSHD02`/`PVVSHD03`/`PVVSHD04` record headers in a single pass, failing closed on `PVVSHD01` shards.
+
+    When `fold_override` is supplied, validates exact corpus shard coverage, record counts, and
+    per-shard `seq_hash64` SHA-256 digests fail-closed BEFORE sampling any record (never silently
+    falling back to embedded shard `fold_id`).
+    """
     root = Path(shard_dir)
     manifest_path = root / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
     allowed_versions = (PVVSHD_V2_VERSION, PVVSHD_V3_VERSION, PVVSHD_V4_VERSION)
     if manifest.get("format_version") is not None and int(manifest["format_version"]) not in allowed_versions:
         raise ValueError(
@@ -239,6 +251,19 @@ def scan_v2_corpus_metadata(
             f"got manifest format_version={manifest.get('format_version')} in {manifest_path}"
         )
     shard_files = tuple(str(entry["filename"]) for entry in manifest["shards"])
+    resolved_override_folds: dict[str, list[int]] | None = None
+    if fold_override is not None:
+        override_map = (
+            fold_override
+            if isinstance(fold_override, FoldOverrideMap)
+            else load_fold_override(fold_override, expected_num_folds=NUM_CV_FOLDS)
+        )
+        resolved_override_folds = override_map.validate_corpus_complete(
+            root,
+            shard_files,
+            manifest_bytes=manifest_bytes,
+            verify_checksums=verify_checksums,
+        )
     metas: list[V2SampleIndexMeta] = []
 
     for s_idx, fname in enumerate(shard_files):
@@ -249,7 +274,10 @@ def scan_v2_corpus_metadata(
                     f"got format_version={shard.format_version} in shard {fname!r}"
                 )
             n_rec = len(shard)
-            fold_list = shard.records["fold_id"].tolist()
+            if resolved_override_folds is not None:
+                fold_list = resolved_override_folds[fname]
+            else:
+                fold_list = shard.records["fold_id"].tolist()
             len_list = shard.records["seq_len"].tolist()
             partner_list = shard.records["partner_count"].tolist()
             stratum_list = shard.records["stratum"].tolist()
@@ -1566,6 +1594,8 @@ class V2TrainConfig:
     progressive_crop_until_epoch: int = 0
     warm_start_ckpt: str | None = None
     head_warmup_epochs: int = 2
+    fold_override: str | None = None
+    fold_override_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.tower_kind, IndependentTowerKind):
@@ -1679,6 +1709,8 @@ class V2TrainConfig:
             "progressive_crop_until_epoch": self.progressive_crop_until_epoch,
             "warm_start_ckpt": self.warm_start_ckpt,
             "head_warmup_epochs": self.head_warmup_epochs,
+            "fold_override": self.fold_override,
+            "fold_override_sha256": self.fold_override_sha256,
         }
 
 
@@ -1994,6 +2026,8 @@ def validate_v2_resume_compat(
     ckpt: dict[str, Any],
     model_cfg: Struct3dTowerV2Config | EvoTowerV2Config | EvoTowerV4Config,
     train_cfg: V2TrainConfig,
+    *,
+    current_fold_override_sha256: str | None = None,
 ) -> None:
     """Fail-closed `--resume` compatibility check over `(model_arch, tower_kind, model_config, val_fold, select_metric_name)`."""
     expected_arch = _model_arch_for_cfg(train_cfg.tower_kind, model_cfg)
@@ -2079,6 +2113,14 @@ def validate_v2_resume_compat(
             f"--resume select_metric_name mismatch: checkpoint has {saved_metric!r}, "
             f"current has {train_cfg.resolved_select_metric.value!r}"
         )
+
+    saved_fo_sha = ckpt.get("fold_override_sha256") or saved_t.get("fold_override_sha256")
+    eff_cur_fo_sha = (
+        current_fold_override_sha256
+        if current_fold_override_sha256 is not None
+        else train_cfg.fold_override_sha256
+    )
+    validate_fold_override_sha256_match(saved_fo_sha, eff_cur_fo_sha, context="--resume")
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -2188,6 +2230,8 @@ def finalize_v2_eval_best_json(
             ),
             "select_metric_name": best_ckpt.get("select_metric_name"),
             "best_val_metric": best_ckpt.get("best_val_metric"),
+            "fold_override_sha256": best_ckpt.get("fold_override_sha256")
+            or (best_ckpt.get("train_config") or {}).get("fold_override_sha256"),
         },
         "param_counts": count_v2_parameters(eval_model),
         "val": val_report,
@@ -2219,12 +2263,24 @@ def run_v2_smoke_step(
     use_pack = (tower_kind is IndependentTowerKind.EVO_V4) and bool(train_cfg.pack_tokens)
     max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dTowerV2Config) else 0
     train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
+    active_fold_override: FoldOverrideMap | None = (
+        load_fold_override(train_cfg.fold_override, expected_num_folds=NUM_CV_FOLDS)
+        if train_cfg.fold_override is not None
+        else None
+    )
+    if active_fold_override is not None and train_cfg.fold_override_sha256 is not None:
+        validate_fold_override_sha256_match(
+            train_cfg.fold_override_sha256,
+            active_fold_override.sha256_hex,
+            context="--smoke-step",
+        )
     shard_files, train_metas = scan_v2_corpus_metadata(
         shards_dir,
         tower_kind=tower_kind,
         folds=train_folds,
         max_samples=train_cfg.max_train_samples,
         max_partner_nodes=max_p,
+        fold_override=active_fold_override,
     )
     if not train_metas:
         raise ValueError(f"No {tower_kind.value} training records found in {shards_dir} for folds={sorted(train_folds)}")
@@ -2416,12 +2472,29 @@ def train_v2_model(
         torch.backends.cudnn.allow_tf32 = True
 
     train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
+    active_fold_override: FoldOverrideMap | None = (
+        load_fold_override(train_cfg.fold_override, expected_num_folds=NUM_CV_FOLDS)
+        if train_cfg.fold_override is not None
+        else None
+    )
+    if active_fold_override is not None and train_cfg.fold_override_sha256 is not None:
+        validate_fold_override_sha256_match(
+            train_cfg.fold_override_sha256,
+            active_fold_override.sha256_hex,
+            context="--fold-override",
+        )
+    active_fo_sha: str | None = (
+        active_fold_override.sha256_hex
+        if active_fold_override is not None
+        else train_cfg.fold_override_sha256
+    )
     shard_files, train_metas = scan_v2_corpus_metadata(
         shards_dir,
         tower_kind=tower_kind,
         folds=train_folds,
         max_samples=train_cfg.max_train_samples,
         max_partner_nodes=max_p,
+        fold_override=active_fold_override,
     )
     _, val_metas = scan_v2_corpus_metadata(
         shards_dir,
@@ -2429,6 +2502,7 @@ def train_v2_model(
         folds={train_cfg.val_fold},
         max_samples=train_cfg.max_val_samples,
         max_partner_nodes=max_p,
+        fold_override=active_fold_override,
     )
     if not train_metas:
         raise ValueError(f"No {tower_kind.value} training records found in {shards_dir} for folds={sorted(train_folds)}")
@@ -2479,7 +2553,12 @@ def train_v2_model(
     if resume_path is not None:
         rp = Path(resume_path)
         resume_ckpt = torch.load(rp, map_location="cpu", weights_only=False)
-        validate_v2_resume_compat(resume_ckpt, model_cfg, train_cfg)
+        validate_v2_resume_compat(
+            resume_ckpt,
+            model_cfg,
+            train_cfg,
+            current_fold_override_sha256=active_fo_sha,
+        )
         saved_t = resume_ckpt.get("train_config") or {}
         saved_opt_groups = (resume_ckpt.get("optimizer_state_dict") or {}).get("param_groups") or []
         opt_has_roles = any(isinstance(g, dict) and ("param_role" in g) for g in saved_opt_groups)
@@ -2714,6 +2793,7 @@ def train_v2_model(
             weights_source = "ema" if ema is not None else "raw"
 
             persisted_train_cfg = train_cfg.to_dict()
+            persisted_train_cfg["fold_override_sha256"] = active_fo_sha
             if use_head_warmup:
                 persisted_train_cfg["warm_start_ckpt"] = persisted_warm_start_ckpt
                 persisted_train_cfg["head_warmup_epochs"] = eff_head_warmup_epochs
@@ -2728,6 +2808,7 @@ def train_v2_model(
                 "best_epoch": best_epoch,
                 "best_step": best_step,
                 "weights_source": weights_source,
+                "fold_override_sha256": active_fo_sha,
                 "model_config": model_cfg.to_dict(),
                 "train_config": persisted_train_cfg,
                 "param_counts": param_counts,
@@ -2751,8 +2832,9 @@ def train_v2_model(
                     "best_epoch": best_epoch,
                     "best_step": best_step,
                     "weights_source": weights_source,
+                    "fold_override_sha256": active_fo_sha,
                     "model_config": model_cfg.to_dict(),
-                    "train_config": train_cfg.to_dict(),
+                    "train_config": persisted_train_cfg,
                     "param_counts": param_counts,
                     "model_state_dict": ema_full_sd if ema_full_sd is not None else raw_sd_cpu,
                     "ema_state_dict": ema_full_sd,
@@ -2773,8 +2855,9 @@ def train_v2_model(
                     "best_epoch": best_epoch,
                     "best_step": best_step,
                     "weights_source": weights_source,
+                    "fold_override_sha256": active_fo_sha,
                     "model_config": model_cfg.to_dict(),
-                    "train_config": train_cfg.to_dict(),
+                    "train_config": persisted_train_cfg,
                     "param_counts": param_counts,
                     "model_state_dict": ema_full_sd if ema_full_sd is not None else raw_sd_cpu,
                     "ema_state_dict": ema_full_sd,
@@ -2960,6 +3043,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Independent tower to train: struct3d | evo",
     )
     parser.add_argument("--val-fold", type=int, default=1)
+    parser.add_argument(
+        "--fold-override",
+        default=None,
+        help="Optional PVVSHD_FOLD_OVERRIDE_V2 JSON path (fail-closed zero-shard-rebuild fold reassignment)",
+    )
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument(
         "--num-layers",
@@ -3369,6 +3457,7 @@ def _cli() -> None:
         progressive_crop_until_epoch=int(args.progressive_crop_until_epoch),
         warm_start_ckpt=args.warm_start_ckpt,
         head_warmup_epochs=int(args.head_warmup_epochs),
+        fold_override=args.fold_override,
     )
 
     if args.smoke_step:

@@ -43,6 +43,11 @@ from .constants import (
     compute_evo_v4_shell_conservation_from_node_feat_numpy,
 )
 from .dataset import PvvshdCorpus
+from .fold_override import (
+    FoldOverrideMap,
+    load_fold_override,
+    validate_fold_override_sha256_match,
+)
 from .export_pvvep import (
     MmapPvvep05Model,
     MmapPvvepModel,
@@ -566,27 +571,36 @@ def _load_pytorch_checkpoint_model(
         device = torch.device(device_str)
 
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_fo_sha = payload.get("fold_override_sha256") or (payload.get("train_config") or {}).get(
+        "fold_override_sha256"
+    )
     model_arch = payload.get("model_arch") or (payload.get("model_config") or {}).get("model_arch")
     if model_arch == "dual_tower_v2":
         from .model_dual_tower import load_dual_tower_checkpoint_for_eval
 
-        return load_dual_tower_checkpoint_for_eval(
+        m_dt, d_dt, meta_dt = load_dual_tower_checkpoint_for_eval(
             ckpt_path,
             payload=payload,
             use_raw_weights=use_raw_weights,
             device_str=device_str,
             amp_mode=amp_mode,
         )
+        if ckpt_fo_sha is not None:
+            meta_dt["fold_override_sha256"] = ckpt_fo_sha
+        return m_dt, d_dt, meta_dt
     if model_arch in ("pvvep02_struct3d", "pvvep05_struct3d", "pvvep02_evo", "pvvep04_evo"):
         from .model_v2 import load_v2_tower_checkpoint_for_eval
 
-        return load_v2_tower_checkpoint_for_eval(
+        m_v2, d_v2, meta_v2 = load_v2_tower_checkpoint_for_eval(
             ckpt_path,
             payload=payload,
             use_raw_weights=use_raw_weights,
             device_str=device_str,
             amp_mode=amp_mode,
         )
+        if ckpt_fo_sha is not None:
+            meta_v2["fold_override_sha256"] = ckpt_fo_sha
+        return m_v2, d_v2, meta_v2
 
     ref_cfg, np_sd = load_checkpoint_weights_for_export(ckpt_path, use_raw_weights=use_raw_weights)
     cfg = VepModelConfig.from_dict(ref_cfg)
@@ -617,6 +631,7 @@ def _load_pytorch_checkpoint_model(
         "device": str(device),
         "amp": amp_mode,
         "model_config": ref_cfg,
+        "fold_override_sha256": ckpt_fo_sha,
     }
     return model, device, model_meta
 
@@ -2039,6 +2054,7 @@ def evaluate_disjoint_dev(
     baseline_json: str | Path | None = None,
     baseline_v20_json: str | Path | None = None,
     eval_json: str | Path | None = None,
+    fold_override: FoldOverrideMap | str | Path | None = None,
 ) -> dict[str, Any]:
     """Runs disjoint-dev evaluation across v1 (S669 + Disjoint ClinVar 50) and optional v2
     (`clinvar_v2_idr` + `mavedb_dms_v2` + mechanistic `PM-07/08` diagnostics) on the bimodal cohort.
@@ -2073,6 +2089,14 @@ def evaluate_disjoint_dev(
         raise ValueError(f"fusion_gemme_alpha must be finite in [0.0, 1.0], got {fusion_gemme_alpha!r}")
     if evo_checkpoint_path is not None and pvvep_path is not None:
         raise ValueError("--evo-checkpoint cannot be combined with --pvvep")
+
+    active_fold_override: FoldOverrideMap | None = None
+    if fold_override is not None:
+        active_fold_override = (
+            fold_override
+            if isinstance(fold_override, FoldOverrideMap)
+            else load_fold_override(fold_override)
+        )
 
     prod_gemme_by_acc: dict[str, np.ndarray] = {}
     if prod_gemme_npz is not None:
@@ -2295,7 +2319,31 @@ def evaluate_disjoint_dev(
             )
 
     try:
+        if active_fold_override is not None:
+            ckpt_fo_sha = model_meta.get("fold_override_sha256")
+            if ckpt_fo_sha is not None:
+                validate_fold_override_sha256_match(
+                    ckpt_fo_sha,
+                    active_fold_override.sha256_hex,
+                    context="--fold-override vs checkpoint",
+                )
+            evo_meta_dict = model_meta.get("evo_model")
+            if isinstance(evo_meta_dict, dict) and evo_meta_dict.get("fold_override_sha256") is not None:
+                validate_fold_override_sha256_match(
+                    evo_meta_dict.get("fold_override_sha256"),
+                    active_fold_override.sha256_hex,
+                    context="--fold-override vs evo_checkpoint",
+                )
+
         ds = load_disjoint_dev_dataset(dev_dir, pvvshd_subdir=resolved_subdir)
+        if active_fold_override is not None:
+            dev_fo_sha = ds.manifest.get("fold_override_sha256")
+            if dev_fo_sha is not None:
+                validate_fold_override_sha256_match(
+                    dev_fo_sha,
+                    active_fold_override.sha256_hex,
+                    context="--fold-override vs dev manifest",
+                )
     except Exception:
         if mmap_model is not None:
             mmap_model.close()
@@ -3158,6 +3206,7 @@ def evaluate_disjoint_dev(
         "model": model_meta,
         "evaluated_regimes": list(evaluated_regimes),
         "single_tower_mode": single_tower_mode,
+        "fold_override": active_fold_override.to_metadata_dict() if active_fold_override is not None else None,
         "strictly_non_proteingym": True,
         "max_id_to_proteingym_overall": ds.manifest.get("max_id_to_proteingym_overall"),
         "bimodal_cohort_counts": cohort_counts,
@@ -3497,6 +3546,11 @@ def _cli() -> None:
         default=None,
         help="Optional evaluate.py JSON report supplying monotonicity_gate.passed for v1.2 promotion gate",
     )
+    parser.add_argument(
+        "--fold-override",
+        default=None,
+        help="Optional PVVSHD_FOLD_OVERRIDE_V2 JSON path for fail-closed fold-split provenance verification",
+    )
     parser.add_argument("--out-json", default=None, help="Optional path to write full JSON metrics report")
     parser.add_argument("--out-preds-csv", default=None, help="Optional path to write per-variant delta_e CSV")
     parser.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of summary table")
@@ -3535,6 +3589,7 @@ def _cli() -> None:
                 baseline_json=args.baseline_json,
                 baseline_v20_json=args.baseline_v20_json,
                 eval_json=args.eval_json,
+                fold_override=args.fold_override,
             )
             primary_reg = "3d_plus_msa" if "3d_plus_msa" in rep_g["regimes"] else next(iter(rep_g["regimes"]))
             reg_d = rep_g["regimes"][primary_reg]
@@ -3581,6 +3636,7 @@ def _cli() -> None:
         baseline_json=args.baseline_json,
         baseline_v20_json=args.baseline_v20_json,
         eval_json=args.eval_json,
+        fold_override=args.fold_override,
     )
     if args.out_json is not None:
         out_p = Path(args.out_json)

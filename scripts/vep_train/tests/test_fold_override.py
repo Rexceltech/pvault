@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Unit tests for canonical fail-closed `--fold-override` (`INV-W1-FOLD-OVERRIDE-1`)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from vep_train.dataset import PvvshdShard
+from vep_train.fold_override import (
+    FOLD_OVERRIDE_SCHEMA_VERSION,
+    compute_seq_hash64_sha256,
+    load_fold_override,
+    validate_fold_override_sha256_match,
+)
+from vep_train.tests.test_pvvshd02 import _write_v2_corpus
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+def _build_override_json(
+    shard_dir: Path,
+    override_folds_by_shard: list[list[int]],
+    *,
+    out_path: Path,
+    include_manifest_sha: bool = True,
+    corrupt_seq_sha_shard: int | None = None,
+) -> Path:
+    manifest_bytes = (shard_dir / "manifest.json").read_bytes()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    shard_entries = []
+    total_records = 0
+    for s_idx, entry in enumerate(manifest["shards"]):
+        fname = str(entry["filename"])
+        with PvvshdShard(shard_dir / fname) as shard:
+            seq_sha = compute_seq_hash64_sha256(shard.records["seq_hash64"])
+            n_rec = len(shard)
+        if corrupt_seq_sha_shard == s_idx:
+            seq_sha = "0" * 64
+        fids = list(override_folds_by_shard[s_idx])
+        assert len(fids) == n_rec
+        shard_entries.append(
+            {
+                "shard_index": s_idx,
+                "filename": fname,
+                "num_records": n_rec,
+                "seq_hash64_sha256": seq_sha,
+                "fold_ids": fids,
+            }
+        )
+        total_records += n_rec
+
+    payload = {
+        "schema_version": FOLD_OVERRIDE_SCHEMA_VERSION,
+        "num_folds": 5,
+        "total_records": total_records,
+        "num_shards": len(shard_entries),
+        "source_manifest_sha256": (
+            hashlib.sha256(manifest_bytes).hexdigest() if include_manifest_sha else None
+        ),
+        "shards": shard_entries,
+    }
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+    return out_path
+
+
+class TestFoldOverrideLoader(unittest.TestCase):
+    def test_valid_override_loads_and_validates_corpus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 0, 0])
+            ov_path = _build_override_json(shard_dir, [[1, 2, 4]], out_path=root / "ov.json")
+
+            ov = load_fold_override(ov_path, expected_num_folds=5)
+            self.assertEqual(ov.total_records, 3)
+            self.assertEqual(ov.num_shards, 1)
+            self.assertEqual(len(ov.sha256_hex), 64)
+
+            manifest_bytes = (shard_dir / "manifest.json").read_bytes()
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+            shard_files = [str(e["filename"]) for e in manifest["shards"]]
+            resolved = ov.validate_corpus_complete(
+                shard_dir, shard_files, manifest_bytes=manifest_bytes
+            )
+            self.assertEqual(resolved[shard_files[0]], [1, 2, 4])
+
+    def test_rejects_bad_schema_and_out_of_range_folds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 1, 2])
+            ov_path = _build_override_json(shard_dir, [[0, 1, 2]], out_path=root / "ov.json")
+
+            # Bad schema version
+            data = json.loads(ov_path.read_text(encoding="utf-8"))
+            bad_schema = root / "bad_schema.json"
+            bad_schema.write_text(
+                json.dumps({**data, "schema_version": "LEGACY_V1"}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                load_fold_override(bad_schema)
+
+            # Out-of-range fold ID
+            bad_fold_data = json.loads(ov_path.read_text(encoding="utf-8"))
+            bad_fold_data["shards"][0]["fold_ids"][1] = 5
+            bad_fold = root / "bad_fold.json"
+            bad_fold.write_text(json.dumps(bad_fold_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "out-of-range"):
+                load_fold_override(bad_fold)
+
+            # Boolean fold ID must not silently pass as int
+            bool_fold_data = json.loads(ov_path.read_text(encoding="utf-8"))
+            bool_fold_data["shards"][0]["fold_ids"][0] = True
+            bool_fold = root / "bool_fold.json"
+            bool_fold.write_text(json.dumps(bool_fold_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "out-of-range"):
+                load_fold_override(bool_fold)
+
+            # Total record count mismatch
+            bad_cnt_data = json.loads(ov_path.read_text(encoding="utf-8"))
+            bad_cnt_data["total_records"] = 99
+            bad_cnt = root / "bad_cnt.json"
+            bad_cnt.write_text(json.dumps(bad_cnt_data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "total_records"):
+                load_fold_override(bad_cnt)
+
+    def test_rejects_seq_hash64_and_manifest_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 0, 0])
+            bad_seq_ov = _build_override_json(
+                shard_dir,
+                [[1, 2, 3]],
+                out_path=root / "bad_seq.json",
+                corrupt_seq_sha_shard=0,
+            )
+            ov = load_fold_override(bad_seq_ov)
+            manifest_bytes = (shard_dir / "manifest.json").read_bytes()
+            shard_files = [str(e["filename"]) for e in json.loads(manifest_bytes)["shards"]]
+            with self.assertRaisesRegex(ValueError, "seq_hash64 SHA-256 mismatch"):
+                ov.validate_corpus_complete(shard_dir, shard_files, manifest_bytes=manifest_bytes)
+
+            good_ov_path = _build_override_json(
+                shard_dir, [[1, 2, 3]], out_path=root / "good.json"
+            )
+            good_ov = load_fold_override(good_ov_path)
+            with self.assertRaisesRegex(ValueError, "source_manifest_sha256 mismatch"):
+                good_ov.validate_corpus_complete(
+                    shard_dir, shard_files, manifest_bytes=manifest_bytes + b" "
+                )
+
+    def test_sha256_match_helper_is_fail_closed(self) -> None:
+        a = "a" * 64
+        b = "b" * 64
+        validate_fold_override_sha256_match(None, None)
+        validate_fold_override_sha256_match(a, a.upper())
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
+            validate_fold_override_sha256_match(a, b)
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
+            validate_fold_override_sha256_match(a, None)
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
+            validate_fold_override_sha256_match(None, a)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch required for train_v2 integration tests")
+class TestTrainV2FoldOverrideIntegration(unittest.TestCase):
+    def test_scan_v2_corpus_metadata_overrides_embedded_folds_and_fails_closed(self) -> None:
+        from vep_train.model_v2 import IndependentTowerKind
+        from vep_train.train_v2 import scan_v2_corpus_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            # Embed ALL 3 records in fold 0 on disk.
+            _write_v2_corpus(shard_dir, fold_ids=[0, 0, 0])
+            # Reassign record 0 -> fold 1 (val), records 1,2 -> folds 2,3 (train).
+            ov_path = _build_override_json(shard_dir, [[1, 2, 3]], out_path=root / "ov.json")
+
+            # Without override, fold 1 has 0 records.
+            _, val_no_ov = scan_v2_corpus_metadata(
+                shard_dir, tower_kind=IndependentTowerKind.STRUCT_3D, folds={1}
+            )
+            self.assertEqual(len(val_no_ov), 0)
+
+            # With override, record 0 (which has 3D) moves cleanly into fold 1.
+            _, val_ov = scan_v2_corpus_metadata(
+                shard_dir,
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                folds={1},
+                fold_override=ov_path,
+            )
+            self.assertEqual([m.record_idx for m in val_ov], [0])
+            self.assertEqual([m.fold_id for m in val_ov], [1])
+
+            # Corrupt seq_hash64 MUST fail closed even when max_samples=1.
+            bad_ov = _build_override_json(
+                shard_dir,
+                [[1, 2, 3]],
+                out_path=root / "bad_ov.json",
+                corrupt_seq_sha_shard=0,
+            )
+            with self.assertRaisesRegex(ValueError, "seq_hash64 SHA-256 mismatch"):
+                scan_v2_corpus_metadata(
+                    shard_dir,
+                    tower_kind=IndependentTowerKind.STRUCT_3D,
+                    folds={1},
+                    max_samples=1,
+                    fold_override=bad_ov,
+                )
+
+    def test_resume_compatibility_enforces_fold_override_sha256(self) -> None:
+        from vep_train.model_v2 import IndependentTowerKind, Struct3dTowerV2Config
+        from vep_train.train_v2 import V2TrainConfig, validate_v2_resume_compat
+
+        model_cfg = Struct3dTowerV2Config.for_hidden_dim(hidden_dim=32, num_layers=1)
+        sha_a = "1" * 64
+        sha_b = "2" * 64
+        train_cfg = V2TrainConfig(
+            tower_kind=IndependentTowerKind.STRUCT_3D,
+            val_fold=1,
+            fold_override_sha256=sha_a,
+        )
+        ckpt = {
+            "model_arch": model_cfg.model_arch,
+            "tower_kind": IndependentTowerKind.STRUCT_3D.value,
+            "select_metric_name": train_cfg.resolved_select_metric.value,
+            "fold_override_sha256": sha_a,
+            "model_config": model_cfg.to_dict(),
+            "train_config": train_cfg.to_dict(),
+        }
+
+        # Exact match passes.
+        validate_v2_resume_compat(ckpt, model_cfg, train_cfg, current_fold_override_sha256=sha_a)
+
+        # Different override fails closed.
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
+            validate_v2_resume_compat(ckpt, model_cfg, train_cfg, current_fold_override_sha256=sha_b)
+
+        # Resuming an override checkpoint WITHOUT --fold-override fails closed.
+        train_cfg_no_ov = V2TrainConfig(
+            tower_kind=IndependentTowerKind.STRUCT_3D,
+            val_fold=1,
+            fold_override_sha256=None,
+        )
+        with self.assertRaisesRegex(ValueError, "fold_override_sha256 mismatch"):
+            validate_v2_resume_compat(ckpt, model_cfg, train_cfg_no_ov, current_fold_override_sha256=None)
+
+
+class TestEvalDisjointDevFoldOverrideGuard(unittest.TestCase):
+    def test_eval_disjoint_dev_fails_closed_on_invalid_or_mismatched_fold_override(self) -> None:
+        from vep_train.eval_disjoint_dev import evaluate_disjoint_dev
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Missing override file fails closed before loading shards or model.
+            with self.assertRaises(FileNotFoundError):
+                evaluate_disjoint_dev(
+                    dev_dir=root / "nonexistent_dev",
+                    pvvep_path=root / "nonexistent.pvvep",
+                    fold_override=root / "missing_override.json",
+                )
+
+            # Malformed override JSON fails closed before loading shards or model.
+            bad_ov = root / "bad_override.json"
+            bad_ov.write_text(json.dumps({"schema_version": "WRONG"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                evaluate_disjoint_dev(
+                    dev_dir=root / "nonexistent_dev",
+                    pvvep_path=root / "nonexistent.pvvep",
+                    fold_override=bad_ov,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
