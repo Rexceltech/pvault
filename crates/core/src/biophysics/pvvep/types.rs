@@ -87,8 +87,10 @@ pub const PVVEP07_VERSION: u32 = 7;
 pub const PVVEP07_ALIGN: usize = 64;
 /// Exact fixed `PVVEP07` wire header size in bytes (`512 B`).
 pub const PVVEP07_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[360..512)` in `RawPvvep07Header` (`152 B`).
-pub const PVVEP07_HEADER_RESERVED_BYTES: usize = 152;
+/// Exact reserved tail bytes at `[364..512)` in `RawPvvep07Header` (`148 B`).
+pub const PVVEP07_HEADER_RESERVED_BYTES: usize = 148;
+/// Default `PVVEP07` pure-3D thermodynamic indel prior weight (`0.0` = pure neural `UnifiedMdi`).
+pub const PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA: f32 = 0.0;
 /// Maximum supported ensemble members per tower in `PVVEP07` (`5` folds).
 pub const PVVEP07_MAX_MEMBERS: usize = 5;
 /// Multi-member file footprint ceiling (`128.0 MiB`; single `1+1` Option 1A binary is `~16.81 MiB`).

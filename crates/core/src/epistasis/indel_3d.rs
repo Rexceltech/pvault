@@ -1384,6 +1384,210 @@ fn score_analytical_indel_with_msa(
     }
 }
 
+/// Thermodynamic thermal energy inverse `1 / (R * T)` at `T = 298.15 K`
+/// (`R = 1.9872e-3 kcal/(mol·K)` -> `RT = 0.59248 kcal/mol`, `1/RT = 1.6878 nats/(kcal/mol)`).
+const INV_RT_NATS_PER_KCAL: f64 = 1.0 / 0.592_48;
+
+/// Scores pure 3D structural folding free energy (`<= 0.0` in exact `nats = ΔG / RT`) for an
+/// internal deletion or insertion inside folded secondary-structure cores, gated per-site by
+/// `alpha_3d[i]` (`0.0` on unmodeled sites, floating AF2 disordered tails, exposed loops/turns,
+/// chain termini, and equal-length substitutions; zero MSA HMM double-counting;
+/// `INV-V70-INDEL-PHYS3D-1`).
+///
+/// Supplies strictly the 3D folding mechanics that a wild-type-backbone MSA-gap-trained neural
+/// head cannot observe:
+/// 1. Ordered secondary-structure interior/cap disruption (`Helix/Sheet` only; `Turn`/`CoilLoop`
+///    pay `0.0`).
+/// 2. Hydrophobic core cavity creation on deletions (`-β² · vol`) and backbone `Cα(i-1)–Cα(i+1)`
+///    loop-closure strain (`compute_deletion_bridge_3d`).
+/// 3. Inserted-residue steric volume clash, buried charge desolvation, and exact `1 / RT`
+///    Pace & Scholtz (1998) `α`-helix propensity (plus `SheetInterior` Proline disruption) on
+///    internal insertions.
+#[inline]
+fn pure_3d_site_weight(alpha_3d: &[f32], pos: usize, c_3d: f32) -> f64 {
+    let a = alpha_3d.get(pos).copied().unwrap_or(c_3d);
+    if a.is_finite() && a > 0.0 && c_3d.is_finite() && c_3d > 0.0 {
+        f64::from(a.min(c_3d).clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+fn score_pure_3d_del_phys_nats(
+    wt_residues: &[Residue],
+    del_start: usize,
+    del_end: usize,
+    ctx: Indel3dContext<'_>,
+    alpha_3d: &[f32],
+) -> f64 {
+    let l = wt_residues.len();
+    let ln2 = core::f64::consts::LN_2;
+    let mut p_ss_sum = 0.0_f64;
+    let mut p_ss_min = 0.0_f64;
+    let mut cav_nats = 0.0_f64;
+    for (r, &wt_res) in wt_residues.iter().enumerate().take(del_end).skip(del_start) {
+        let Some(site) = ctx.site_at_col(r) else {
+            continue;
+        };
+        let w = pure_3d_site_weight(alpha_3d, r, site.reliability.confidence.confidence_factor());
+        if w <= 0.0 {
+            continue;
+        }
+        let ss_bits = match site.ss_class {
+            IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+            cls => f64::from(cls.deletion_penalty_bits()),
+        };
+        let p_ss = w * ss_bits * ln2;
+        p_ss_sum += p_ss;
+        if p_ss < p_ss_min {
+            p_ss_min = p_ss;
+        }
+        let beta = f64::from(site.reliability.burial_fraction());
+        let vol = f64::from(normalized_residue_volume(wt_res));
+        cav_nats -= w * f64::from(INDEL_3D_DEL_CAVITY_BITS) * ln2 * (beta * beta) * vol;
+    }
+    let ss_nats = p_ss_min + f64::from(INDEL_3D_SS_DEL_EXTEND_FACTOR) * (p_ss_sum - p_ss_min);
+    let bridge_nats = if let Some(env_bounds) = Span0::<Construct>::from_half_open_usize(0, l) {
+        let bridge = compute_deletion_bridge_3d(del_start, del_end - 1, env_bounds, ctx);
+        if bridge.closure_bits < 0.0 && del_start > 0 && del_end < l {
+            let w_l = alpha_3d
+                .get(del_start - 1)
+                .copied()
+                .unwrap_or(bridge.confidence);
+            let w_r = alpha_3d.get(del_end).copied().unwrap_or(bridge.confidence);
+            let w_b = f64::from(w_l.min(w_r).min(bridge.confidence).clamp(0.0, 1.0));
+            w_b * f64::from(bridge.closure_bits) * ln2
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    (ss_nats + cav_nats + bridge_nats).min(0.0)
+}
+
+fn score_pure_3d_ins_phys_nats(
+    left_r: usize,
+    right_r: usize,
+    inserted_residues: &[Residue],
+    ctx: Indel3dContext<'_>,
+    alpha_3d: &[f32],
+) -> f64 {
+    let ln2 = core::f64::consts::LN_2;
+    let (Some(a_left), Some(a_right)) = (ctx.atom_idx_at_col(left_r), ctx.atom_idx_at_col(right_r))
+    else {
+        return 0.0;
+    };
+    if a_left >= a_right {
+        return 0.0;
+    }
+    let left_site = ctx.sites[a_left];
+    let right_site = ctx.sites[a_right];
+    if left_site.chain_seg_id != right_site.chain_seg_id {
+        return 0.0;
+    }
+    let w_l = pure_3d_site_weight(
+        alpha_3d,
+        left_r,
+        left_site.reliability.confidence.confidence_factor(),
+    );
+    let w_r = pure_3d_site_weight(
+        alpha_3d,
+        right_r,
+        right_site.reliability.confidence.confidence_factor(),
+    );
+    let w_junc = w_l.min(w_r);
+    if w_junc <= 0.0 {
+        return 0.0;
+    }
+    let s_l = match left_site.ss_class {
+        IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+        cls => f64::from(cls.insertion_penalty_bits()),
+    };
+    let s_r = match right_site.ss_class {
+        IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+        cls => f64::from(cls.insertion_penalty_bits()),
+    };
+    let s_junc = s_l.max(s_r);
+    let ins_len = inserted_residues.len();
+    let ss_nats =
+        s_junc * (1.0 + f64::from(INDEL_3D_SS_INS_EXTEND_FACTOR) * ((ins_len - 1) as f64)) * ln2;
+    let beta_junc = f64::midpoint(
+        f64::from(left_site.reliability.burial_fraction()),
+        f64::from(right_site.reliability.burial_fraction()),
+    );
+    let beta_sq = beta_junc * beta_junc;
+    let helix_w = match (left_site.ss_class, right_site.ss_class) {
+        (IndelSsClass::HelixInterior, IndelSsClass::HelixInterior) => 1.0_f64,
+        (a, b) if a.is_helix() && b.is_helix() => 0.45_f64,
+        _ => 0.0_f64,
+    };
+    let is_sheet_int = left_site.ss_class == IndelSsClass::SheetInterior
+        && right_site.ss_class == IndelSsClass::SheetInterior;
+    let mut chem_nats = 0.0_f64;
+    for &res in inserted_residues {
+        let vol = f64::from(normalized_residue_volume(res));
+        chem_nats -= f64::from(INDEL_3D_INS_STERIC_BITS) * ln2 * beta_sq * vol;
+        if is_charged_residue(res) {
+            chem_nats -= f64::from(INDEL_3D_INS_CHARGE_BURIAL_BITS) * ln2 * beta_sq;
+        }
+        if helix_w > 0.0
+            && let Some(aa_idx) = canonical_aa_index(res)
+        {
+            chem_nats -= INV_RT_NATS_PER_KCAL
+                * helix_w
+                * f64::from(PACE_SCHOLTZ_HELIX_PROPENSITY_KCAL[aa_idx]);
+        } else if is_sheet_int && res == Residue::P {
+            chem_nats -= f64::from(INDEL_3D_INS_SHEET_PRO_BITS) * ln2;
+        }
+    }
+    w_junc * (ss_nats + chem_nats).min(0.0)
+}
+
+#[must_use]
+pub fn score_pure_3d_indel_phys_nats(
+    wt_residues: &[Residue],
+    del_span: (usize, usize),
+    inserted_residues: &[Residue],
+    bundle: &Indel3dBundle<'_>,
+    alpha_3d: &[f32],
+) -> f64 {
+    let l = wt_residues.len();
+    let (del_start, del_end) = del_span;
+    if l == 0
+        || del_start > del_end
+        || del_end > l
+        || bundle.sites.is_empty()
+        || bundle.wt_to_atom.len() != l
+    {
+        return 0.0;
+    }
+    let del_len = del_end - del_start;
+    let ins_len = inserted_residues.len();
+    // Identity, equal-length substitutions, and pure terminal insertions pay strictly 0.0.
+    if del_len == ins_len || (del_len == 0 && (del_start == 0 || del_start == l)) {
+        return 0.0;
+    }
+    let ctx = Indel3dContext {
+        sites: bundle.sites,
+        col_to_atom: bundle.wt_to_atom,
+        msa_context: MsaFusionContext::ZERO,
+    };
+    let mut total_nats = 0.0_f64;
+    if del_len > 0 {
+        total_nats += score_pure_3d_del_phys_nats(wt_residues, del_start, del_end, ctx, alpha_3d);
+    }
+    if ins_len > 0 && del_start > 0 && del_end < l {
+        total_nats +=
+            score_pure_3d_ins_phys_nats(del_start - 1, del_end, inserted_residues, ctx, alpha_3d);
+    }
+    if total_nats.is_finite() {
+        total_nats.min(0.0)
+    } else {
+        0.0
+    }
+}
+
 fn score_analytical_indel_3d_only(
     wt_residues: &[Residue],
     del_span: (usize, usize),
@@ -2883,5 +3087,117 @@ mod tests {
             Some(&sub_bundle),
         );
         assert_eq!(rebased_cov.to_bits(), direct_sub.to_bits());
+    }
+
+    #[test]
+    fn inv_v70_indel_phys3d_1_pure_3d_prior_invariants() {
+        let l = 12;
+        let wt = parse_seq("AAALLLFFFAAA");
+        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let all_one = vec![1.0_f32; l];
+        let all_zero = vec![0.0_f32; l];
+
+        // Build a buried helix bundle (sites 0..12, buried contact_count = 16).
+        let ord = SiteStructuralConfidence::ExperimentalOrdered;
+        let helix_sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 3.8,
+                    0,
+                    IndelSsClass::HelixInterior,
+                    16,
+                    ord,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        let helix_bundle = Indel3dBundle {
+            sites: &helix_sites,
+            wt_to_atom: &wt_to_atom,
+        };
+
+        // Build a solvent-exposed coil/loop bundle (`contact_count = 0`, tight loop with Cα(i-1)–Cα(i+1) = 3.6 Å <= 3.8 Å):
+        // must score exact 0.0 on deletions, insertions, and terminal trims.
+        let exposed_coil_sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| {
+                make_site(
+                    (i as f32) * 1.8,
+                    0,
+                    IndelSsClass::CoilLoop,
+                    0,
+                    ord,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        let exposed_coil_bundle = Indel3dBundle {
+            sites: &exposed_coil_sites,
+            wt_to_atom: &wt_to_atom,
+        };
+
+        // 1. Substitutions (del_len == ins_len) -> exact 0.0.
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (5, 6), &[Residue::P], &helix_bundle, &all_one),
+            0.0
+        );
+
+        // 2. Pure terminal insertions & unmodeled (alpha_3d == 0) indels -> exact 0.0.
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (0, 0), &[Residue::P], &helix_bundle, &all_one),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (l, l), &[Residue::P], &helix_bundle, &all_one),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (5, 6), &[], &helix_bundle, &all_zero),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (5, 5), &[Residue::P], &helix_bundle, &all_zero),
+            0.0
+        );
+
+        // 3. Solvent-exposed coils/turns/tails -> exact 0.0 on internal & terminal deletions and insertions.
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (5, 6), &[], &exposed_coil_bundle, &all_one),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(
+                &wt,
+                (5, 5),
+                &[Residue::P],
+                &exposed_coil_bundle,
+                &all_one
+            ),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (0, 2), &[], &exposed_coil_bundle, &all_one),
+            0.0
+        );
+        assert_eq!(
+            score_pure_3d_indel_phys_nats(&wt, (l - 2, l), &[], &exposed_coil_bundle, &all_one),
+            0.0
+        );
+
+        // 4. Buried helix interior deletion and insertion are strictly negative.
+        let del_core = score_pure_3d_indel_phys_nats(&wt, (6, 7), &[], &helix_bundle, &all_one);
+        assert!(
+            del_core < -1.0,
+            "buried helix core del={del_core} must be strongly negative"
+        );
+
+        // 5. Exact 1/RT Pace-Scholtz helix breaker chemistry: Proline insertion << Alanine insertion.
+        let ins_ala =
+            score_pure_3d_indel_phys_nats(&wt, (6, 6), &[Residue::A], &helix_bundle, &all_one);
+        let ins_pro =
+            score_pure_3d_indel_phys_nats(&wt, (6, 6), &[Residue::P], &helix_bundle, &all_one);
+        assert!(
+            ins_ala < 0.0 && ins_pro < ins_ala - 4.0,
+            "ins_pro={ins_pro} vs ins_ala={ins_ala}"
+        );
     }
 }

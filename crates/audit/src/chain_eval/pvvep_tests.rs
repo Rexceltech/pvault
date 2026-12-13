@@ -83,6 +83,7 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         rms_min_scale: Pvvep07FusionConfig::default().rms_min_scale,
         indel_reg_policy: IndelRegisterPolicy::default(),
         default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
+        fusion_indel_phys3d_alpha: 0.0,
         struct3d: s3d_tower,
         evo: evo_tower,
         sigma_3d: with_3d.then_some(1.5_f32),

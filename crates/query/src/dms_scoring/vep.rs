@@ -35,7 +35,9 @@ use pvault_core::biophysics::pvvep::{
     score_pvvep07_indel_edit_with_mode, score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
     score_single_mutant_delta_e,
 };
-use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
+use pvault_core::epistasis::{
+    Indel3dBundle, score_analytical_indel_edit_bits, score_pure_3d_indel_phys_nats,
+};
 use pvault_core::types::Residue;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -499,7 +501,10 @@ fn resolve_window_struct_3d(
     match struct_source {
         WindowStruct3dSource::NormalBackbone(bb_opt) => {
             let anchor_cid = bb_opt.and_then(|bb| bb.p3d_chain_id);
-            if ctx.task.hoist_analytical() {
+            let hoist_3d_indel = ctx.task.hoist_analytical()
+                || (ctx.task.indel_mode() == VepIndelScoringMode::UnifiedMdi
+                    && ctx.model.fusion_indel_phys3d_alpha() > 0.0);
+            if hoist_3d_indel {
                 let (s3d, a3d) = bb_opt
                     .and_then(|bb| build_vep_struct_3d_and_indel_from_backbone(win_wt, bb))
                     .map_or((None, None), |(s, a)| (Some(s), Some(a)));
@@ -989,9 +994,33 @@ fn score_single_indel_in_potts(
         return None;
     }
 
-    // Equal-length substitution (`del_len == ins_len`), `PurePotts`, and `UnifiedMdi` bypass
-    // bolt-on analytical indel penalties completely; only `Hybrid` adds `+ 2.0 * LN_2 * analytical_bits`.
-    if eval.indel_mode != VepIndelScoringMode::Hybrid || del_len == ins_len {
+    // Equal-length substitution (`del_len == ins_len`) and `PurePotts` bypass all analytical /
+    // 3D-phys indel terms. Under `UnifiedMdi`, optionally add the pure-3D thermodynamic indel
+    // prior (`fusion_indel_phys3d_alpha > 0.0`, strictly 0.0 on coils/loops/tails/MSA-only,
+    // zero MSA HMM double-counting, unit-aligned in z-units via `1 / sigma_ref_nats()`).
+    if del_len == ins_len || eval.indel_mode == VepIndelScoringMode::PurePotts {
+        return Some(score_potts_nats);
+    }
+    if eval.indel_mode == VepIndelScoringMode::UnifiedMdi {
+        if let WindowNeuralOutput::V7(fused) = eval.output
+            && fused.fusion_indel_phys3d_alpha > 0.0
+            && let Some(bundle) = eval.analytical_3d
+        {
+            ins_buf.clear();
+            for &b in &mb[del_start..ins_end] {
+                ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
+            }
+            let phys3d_nats = score_pure_3d_indel_phys_nats(
+                eval.wt_residues,
+                (del_start, del_end),
+                ins_buf,
+                bundle,
+                &fused.alpha_3d,
+            );
+            let total = score_potts_nats
+                + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats / fused.sigma_ref_nats();
+            return total.is_finite().then_some(total);
+        }
         return Some(score_potts_nats);
     }
 
@@ -1029,11 +1058,18 @@ fn score_giant_indel_windows_vep(
     let mut used_msa = false;
     let mut used_3d = false;
     let mut max_neff = 0.0_f32;
-    let is_hybrid = ctx.task.hoist_analytical();
+    let hoist_3d_indel = ctx.task.hoist_analytical()
+        || (ctx.task.indel_mode() == VepIndelScoringMode::UnifiedMdi
+            && ctx.model.fusion_indel_phys3d_alpha() > 0.0);
     let indel_mode = ctx.task.indel_mode();
     let skip_3d = ctx.modality.is_force_msa_only() || !ctx.model.has_struct3d();
     let giant_3d_opt = resolve_giant_vep_assay_3d_with_indel(
-        ctx.cfg, ctx.vaults, ctx.entry, ctx.wt, skip_3d, is_hybrid,
+        ctx.cfg,
+        ctx.vaults,
+        ctx.entry,
+        ctx.wt,
+        skip_3d,
+        hoist_3d_indel,
     );
     let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
 

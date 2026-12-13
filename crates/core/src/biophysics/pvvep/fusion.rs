@@ -27,6 +27,8 @@ pub struct Pvvep07FusedOutput {
     pub rms_min_scale: f32,
     pub indel_reg_policy: IndelRegisterPolicy,
     pub default_indel_mode: Pvvep07DefaultIndelMode,
+    /// Pure-3D thermodynamic indel prior weight (`0.0` = pure neural `UnifiedMdi`, `[0.0, 2.0]`).
+    pub fusion_indel_phys3d_alpha: f32,
     pub struct3d: Option<Pvvep07TowerOutput>,
     pub evo: Option<Pvvep07TowerOutput>,
     pub sigma_3d: Option<f32>,
@@ -1300,6 +1302,7 @@ pub fn fuse_pvvep07_towers(
         rms_min_scale: fusion_cfg.rms_min_scale,
         indel_reg_policy: fusion_cfg.indel_reg_policy,
         default_indel_mode: fusion_cfg.default_indel_mode,
+        fusion_indel_phys3d_alpha: fusion_cfg.fusion_indel_phys3d_alpha,
         struct3d,
         evo,
         sigma_3d,

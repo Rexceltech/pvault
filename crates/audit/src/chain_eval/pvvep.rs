@@ -39,9 +39,10 @@ use pvault_core::epistasis::{
     monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
     project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
     resolve_batch_site_annotation_with_chromophore, score_analytical_indel_edit_bits,
-    scored_batch_rank_entry, site_track_offset0_aligned, sort_and_rank_batch_entries,
-    sort_truncate_and_rank_dms_singles, strip_non_homologous_terminal_cassette_detailed,
-    unscored_batch_rank_entry, validate_batch_construct_seqs, validate_dms_window_span,
+    score_pure_3d_indel_phys_nats, scored_batch_rank_entry, site_track_offset0_aligned,
+    sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles,
+    strip_non_homologous_terminal_cassette_detailed, unscored_batch_rank_entry,
+    validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
     CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1, ConstructSpan1,
@@ -681,7 +682,26 @@ impl PvvepProteinLandscape {
         let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
         let score_potts_nats = match &self.neural {
             LandscapeNeuralOutput::V7(fused) => {
-                score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
+                let mut s =
+                    score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii);
+                if !pure_potts_override
+                    && self.default_indel_mode == Pvvep07DefaultIndelMode::UnifiedMdi
+                    && del_len != ins_len
+                    && fused.fusion_indel_phys3d_alpha > 0.0
+                    && let Some(a3d) = self.analytical_3d.as_ref()
+                {
+                    let bundle = a3d.as_bundle();
+                    let phys3d_nats = score_pure_3d_indel_phys_nats(
+                        &self.ref_residues,
+                        (ds0, de0),
+                        ins_residues,
+                        &bundle,
+                        &fused.alpha_3d,
+                    );
+                    s += f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats
+                        / fused.sigma_ref_nats();
+                }
+                s
             }
             LandscapeNeuralOutput::V1 {
                 potts, single_de, ..

@@ -394,6 +394,16 @@ impl MappedPvvepModel {
         }
     }
 
+    /// Returns the `PVVEP07` pure-3D thermodynamic indel prior weight (`0.0` for `PVVEP01` or pure neural `UnifiedMdi`).
+    #[inline]
+    #[must_use]
+    pub const fn fusion_indel_phys3d_alpha(&self) -> f32 {
+        match self.proof {
+            PvvepAnyWeightsProof::V1(_) => 0.0,
+            PvvepAnyWeightsProof::V7(p) => p.config().fusion.fusion_indel_phys3d_alpha,
+        }
+    }
+
     /// Returns `true` iff this model supports 3D structure scoring (`true` for `PVVEP01`;
     /// tower-specific for `PVVEP07`).
     #[inline]

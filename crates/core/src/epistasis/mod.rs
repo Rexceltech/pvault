@@ -281,7 +281,7 @@ pub use self::indel_3d::{
     INDEL_3D_SS_INS_EXTEND_FACTOR, INDEL_BOLTZMANN_BETA_BITS, Indel3dAtomSite, Indel3dBundle,
     Indel3dContext, IndelSsClass, LOG2_20_BITS, MAX_BOLTZMANN_REGISTERS,
     PACE_SCHOLTZ_HELIX_PROPENSITY_KCAL, TRANS_PEPTIDE_CA_CONTOUR_A, ZAMYATNIN_RESIDUE_VOLUMES_A3,
-    indel_3d_fusion_weight, score_analytical_indel_edit_bits,
+    indel_3d_fusion_weight, score_analytical_indel_edit_bits, score_pure_3d_indel_phys_nats,
 };
 pub use self::indel_hmm::{
     ColumnIndelProfile, ColumnInsertionCounts, FlatMsaInsertionInput, HMM_OCC_CONCENTRATION,

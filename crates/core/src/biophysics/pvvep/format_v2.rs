@@ -15,24 +15,24 @@ use super::types::{
     PVVEP07_DEFAULT_CLADE_SKIP_HIDDEN, PVVEP07_DEFAULT_CLADE_SKIP_MAX_SCALE,
     PVVEP07_DEFAULT_CTMC_K, PVVEP07_DEFAULT_FUSION_AFDB_PACK_K, PVVEP07_DEFAULT_FUSION_CONS_LAMBDA,
     PVVEP07_DEFAULT_FUSION_GEMME_ALPHA_MAX, PVVEP07_DEFAULT_FUSION_GEMME_GAP_POWER,
-    PVVEP07_DEFAULT_FUSION_GEMME_NEFF_MID, PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
-    PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA, PVVEP07_DEFAULT_FUSION_WEIGHT,
-    PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN, PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE,
-    PVVEP07_DEFAULT_HOPFIELD_RANK, PVVEP07_DEFAULT_INDEL_REG_BETA,
-    PVVEP07_DEFAULT_INDEL_REG_HALF_WIN, PVVEP07_DEFAULT_J_LOW_RANK, PVVEP07_DEFAULT_JS_SHRINK_K,
-    PVVEP07_DEFAULT_NEFF_RAMP_K, PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
-    PVVEP07_DEFAULT_PSSM_SKIP_EPS, PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
-    PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP07_DEFAULT_RMS_EPS, PVVEP07_DEFAULT_RMS_MIN_SCALE,
-    PVVEP07_ENSEMBLE_MEAN_POTTS, PVVEP07_EVO_CTMC_NUM_GAMMA_RATES, PVVEP07_EVO_NODE_IN_DIM,
-    PVVEP07_EVO_SKIP_GATE_IN_DIM, PVVEP07_FLAG_EVO_USE_GAUSS_DCA_SKIP, PVVEP07_FLAG_HAS_EVO,
-    PVVEP07_FLAG_HAS_STRUCT3D, PVVEP07_HEADER_BYTES, PVVEP07_HEADER_RESERVED_BYTES, PVVEP07_MAGIC,
-    PVVEP07_MAX_FILE_BYTES, PVVEP07_MAX_HOPFIELD_RANK, PVVEP07_MAX_INDEL_REG_HALF_WIN,
-    PVVEP07_MAX_MEMBERS, PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES,
-    PVVEP07_MAX_SKIP_HIDDEN, PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS,
-    PVVEP07_STRUCT3D_NODE_IN_DIM, PVVEP07_VERSION, PVVEP07_WEIGHT_DTYPE_FP32_BLIS,
-    Pvvep07DefaultIndelMode, Pvvep07HeaderFlags, PvvepEnsembleMode, PvvepError,
-    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
-    compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim,
+    PVVEP07_DEFAULT_FUSION_GEMME_NEFF_MID, PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+    PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR, PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA,
+    PVVEP07_DEFAULT_FUSION_WEIGHT, PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE, PVVEP07_DEFAULT_HOPFIELD_RANK,
+    PVVEP07_DEFAULT_INDEL_REG_BETA, PVVEP07_DEFAULT_INDEL_REG_HALF_WIN, PVVEP07_DEFAULT_J_LOW_RANK,
+    PVVEP07_DEFAULT_JS_SHRINK_K, PVVEP07_DEFAULT_NEFF_RAMP_K,
+    PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP07_DEFAULT_PSSM_SKIP_EPS,
+    PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN, PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP07_DEFAULT_RMS_EPS,
+    PVVEP07_DEFAULT_RMS_MIN_SCALE, PVVEP07_ENSEMBLE_MEAN_POTTS, PVVEP07_EVO_CTMC_NUM_GAMMA_RATES,
+    PVVEP07_EVO_NODE_IN_DIM, PVVEP07_EVO_SKIP_GATE_IN_DIM, PVVEP07_FLAG_EVO_USE_GAUSS_DCA_SKIP,
+    PVVEP07_FLAG_HAS_EVO, PVVEP07_FLAG_HAS_STRUCT3D, PVVEP07_HEADER_BYTES,
+    PVVEP07_HEADER_RESERVED_BYTES, PVVEP07_MAGIC, PVVEP07_MAX_FILE_BYTES,
+    PVVEP07_MAX_HOPFIELD_RANK, PVVEP07_MAX_INDEL_REG_HALF_WIN, PVVEP07_MAX_MEMBERS,
+    PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES, PVVEP07_MAX_SKIP_HIDDEN,
+    PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_NODE_IN_DIM,
+    PVVEP07_VERSION, PVVEP07_WEIGHT_DTYPE_FP32_BLIS, Pvvep07DefaultIndelMode, Pvvep07HeaderFlags,
+    PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
+    VEP_RBF_D_MIN, compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
 use core::num::NonZeroU8;
@@ -123,7 +123,8 @@ pub struct RawPvvep07Header {
     pub fusion_msa_ic_floor: f32,
     pub fusion_afdb_pack_k: f32,
     pub default_indel_mode: u32,
-    // Zero reserved tail [360..512) (152 B)
+    pub fusion_indel_phys3d_alpha: f32,
+    // Zero reserved tail [364..512) (148 B)
     pub reserved: [u8; PVVEP07_HEADER_RESERVED_BYTES],
 }
 
@@ -160,7 +161,8 @@ const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_phys_ddg_al
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_msa_ic_floor) == 348);
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_afdb_pack_k) == 352);
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, default_indel_mode) == 356);
-const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, reserved) == 360);
+const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_indel_phys3d_alpha) == 360);
+const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, reserved) == 364);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
 /// `export_pvvep.py::Pvvep07Header.pack`.
@@ -270,8 +272,10 @@ pub struct Pvvep07FusionConfig {
     pub fusion_msa_ic_floor: f32,
     /// AF2 non-local packing contact gate scale (`>= 0`; `0.0` = disabled).
     pub fusion_afdb_pack_k: f32,
-    /// Default indel scoring mode (`PurePotts` vs `HybridS2`) encoded in header `[356..360)`.
+    /// Default indel scoring mode (`PurePotts`, `HybridS2`, or `UnifiedMdi`) encoded in header `[356..360)`.
     pub default_indel_mode: Pvvep07DefaultIndelMode,
+    /// Pure-3D thermodynamic indel prior weight (`[0.0, 2.0]`, `0.0` = pure neural `UnifiedMdi`) encoded in `[360..364)`.
+    pub fusion_indel_phys3d_alpha: f32,
 }
 
 impl Default for Pvvep07FusionConfig {
@@ -292,6 +296,7 @@ impl Default for Pvvep07FusionConfig {
             fusion_msa_ic_floor: PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
             default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
+            fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
         }
     }
 }
@@ -1209,6 +1214,37 @@ fn validate_evo_v4_header_block(
     })
 }
 
+fn v5_fusion_floats_valid(hdr: &RawPvvep07Header) -> bool {
+    hdr.fusion_weight.is_finite()
+        && hdr.fusion_weight >= 0.0
+        && hdr.neff_ramp_k.is_finite()
+        && hdr.neff_ramp_k > 0.0
+        && hdr.rms_eps.is_finite()
+        && hdr.rms_eps > 0.0
+        && hdr.rms_min_scale.is_finite()
+        && hdr.rms_min_scale > 0.0
+        && hdr.fusion_cons_lambda.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_cons_lambda)
+        && hdr.boltz_wt_gamma0.is_finite()
+        && hdr.boltz_wt_gamma0 >= 0.0
+        && hdr.indel_reg_beta.is_finite()
+        && hdr.indel_reg_beta > 0.0
+        && hdr.fusion_gemme_alpha_max.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_gemme_alpha_max)
+        && hdr.fusion_gemme_neff_mid.is_finite()
+        && hdr.fusion_gemme_neff_mid > 0.0
+        && hdr.fusion_gemme_gap_power.is_finite()
+        && hdr.fusion_gemme_gap_power >= 0.0
+        && hdr.fusion_phys_ddg_alpha.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_phys_ddg_alpha)
+        && hdr.fusion_msa_ic_floor.is_finite()
+        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_msa_ic_floor)
+        && hdr.fusion_afdb_pack_k.is_finite()
+        && hdr.fusion_afdb_pack_k >= 0.0
+        && hdr.fusion_indel_phys3d_alpha.is_finite()
+        && (0.0_f32..=2.0_f32).contains(&hdr.fusion_indel_phys3d_alpha)
+}
+
 fn validate_v5_header_meta(
     hdr: &RawPvvep07Header,
 ) -> Result<(Pvvep07HeaderFlags, Pvvep07FusionConfig), PvvepError> {
@@ -1243,33 +1279,7 @@ fn validate_v5_header_meta(
         PVVEP07_MAX_INDEL_REG_HALF_WIN,
         "indel_reg_half_win",
     )?;
-    if !(hdr.fusion_weight.is_finite()
-        && hdr.fusion_weight >= 0.0
-        && hdr.neff_ramp_k.is_finite()
-        && hdr.neff_ramp_k > 0.0
-        && hdr.rms_eps.is_finite()
-        && hdr.rms_eps > 0.0
-        && hdr.rms_min_scale.is_finite()
-        && hdr.rms_min_scale > 0.0
-        && hdr.fusion_cons_lambda.is_finite()
-        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_cons_lambda)
-        && hdr.boltz_wt_gamma0.is_finite()
-        && hdr.boltz_wt_gamma0 >= 0.0
-        && hdr.indel_reg_beta.is_finite()
-        && hdr.indel_reg_beta > 0.0
-        && hdr.fusion_gemme_alpha_max.is_finite()
-        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_gemme_alpha_max)
-        && hdr.fusion_gemme_neff_mid.is_finite()
-        && hdr.fusion_gemme_neff_mid > 0.0
-        && hdr.fusion_gemme_gap_power.is_finite()
-        && hdr.fusion_gemme_gap_power >= 0.0
-        && hdr.fusion_phys_ddg_alpha.is_finite()
-        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_phys_ddg_alpha)
-        && hdr.fusion_msa_ic_floor.is_finite()
-        && (0.0_f32..=1.0_f32).contains(&hdr.fusion_msa_ic_floor)
-        && hdr.fusion_afdb_pack_k.is_finite()
-        && hdr.fusion_afdb_pack_k >= 0.0)
-    {
+    if !v5_fusion_floats_valid(hdr) {
         return Err(PvvepError::InvalidDimensions(
             "invalid PVVEP07 fusion/gating/indel float hyperparameters",
         ));
@@ -1308,6 +1318,7 @@ fn validate_v5_header_meta(
             fusion_msa_ic_floor: hdr.fusion_msa_ic_floor,
             fusion_afdb_pack_k: hdr.fusion_afdb_pack_k,
             default_indel_mode,
+            fusion_indel_phys3d_alpha: hdr.fusion_indel_phys3d_alpha,
         },
     ))
 }
@@ -1736,6 +1747,7 @@ pub struct SyntheticPvvep07Spec {
     pub fusion_msa_ic_floor: f32,
     pub fusion_afdb_pack_k: f32,
     pub default_indel_mode: Pvvep07DefaultIndelMode,
+    pub fusion_indel_phys3d_alpha: f32,
     pub s3d_indel_hb_weights: [f32; PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS],
     pub seed: u64,
 }
@@ -1766,6 +1778,7 @@ impl Default for SyntheticPvvep07Spec {
             fusion_msa_ic_floor: PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
             default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
+            fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
             s3d_indel_hb_weights: [0.5_f32, 0.5_f32],
             seed: 42,
         }
@@ -2063,6 +2076,7 @@ fn build_synthetic_pvvep07_header(
     hdr.fusion_msa_ic_floor = spec.fusion_msa_ic_floor;
     hdr.fusion_afdb_pack_k = spec.fusion_afdb_pack_k;
     hdr.default_indel_mode = spec.default_indel_mode.as_u32();
+    hdr.fusion_indel_phys3d_alpha = spec.fusion_indel_phys3d_alpha;
     hdr.header_crc32c = compute_pvvep07_header_crc32c(bytemuck::bytes_of(&hdr));
     hdr
 }

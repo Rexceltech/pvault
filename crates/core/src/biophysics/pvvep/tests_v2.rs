@@ -575,7 +575,7 @@ fn pvvep07_header_and_payload_validation_fail_closed() {
         Err(PvvepError::UnsupportedFlags(_))
     ));
     assert!(matches!(
-        validate_pvvep07_bytes(patch_v5_header_u32(&base, 360, 1).as_bytes()),
+        validate_pvvep07_bytes(patch_v5_header_u32(&base, 364, 1).as_bytes()),
         Err(PvvepError::NonZeroReservedBytes)
     ));
     assert!(matches!(
@@ -2235,15 +2235,15 @@ fn inv_w1_potts_state_1_decomposed_parity_and_compensatory_double_mutant() {
 }
 
 #[test]
-fn inv_w1_header_reserved_1_fail_closed_all_152_tail_bytes() {
+fn inv_w1_header_reserved_1_fail_closed_all_148_tail_bytes() {
     let base = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
     assert!(
         validate_pvvep07_bytes(base.as_bytes()).is_ok(),
-        "all-zero reserved header tail [360..512) must pass"
+        "all-zero reserved header tail [364..512) must pass"
     );
 
-    // Every single reserved byte offset in [360..512) must fail closed even with a valid recomputed header CRC.
-    for off in 360..PVVEP07_HEADER_BYTES {
+    // Every single reserved byte offset in [364..512) must fail closed even with a valid recomputed header CRC.
+    for off in 364..PVVEP07_HEADER_BYTES {
         let mut raw = base.as_bytes().to_vec();
         raw[off] = 0x01;
         let hcrc = compute_pvvep07_header_crc32c(&raw[..PVVEP07_HEADER_BYTES]);
@@ -2255,6 +2255,22 @@ fn inv_w1_header_reserved_1_fail_closed_all_152_tail_bytes() {
                 Err(PvvepError::NonZeroReservedBytes)
             ),
             "reserved header byte at offset {off} must fail closed with NonZeroReservedBytes"
+        );
+    }
+
+    // Verify fusion_indel_phys3d_alpha at [360..364) round-trips valid [0.0, 2.0] and rejects invalid values.
+    let valid_alpha = patch_v5_header_u32(&base, 360, 0.75_f32.to_bits());
+    let parsed_valid = validate_pvvep07_bytes(valid_alpha.as_bytes()).expect("0.75 must pass");
+    assert_eq!(
+        parsed_valid.config().fusion.fusion_indel_phys3d_alpha,
+        0.75_f32
+    );
+
+    for bad_alpha in [-0.01_f32, 2.01_f32, f32::NAN, f32::INFINITY] {
+        let bad_buf = patch_v5_header_u32(&base, 360, bad_alpha.to_bits());
+        assert!(
+            validate_pvvep07_bytes(bad_buf.as_bytes()).is_err(),
+            "fusion_indel_phys3d_alpha={bad_alpha} must fail closed"
         );
     }
 
