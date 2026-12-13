@@ -617,7 +617,7 @@ struct UnifiedMdiTowerViews<'a> {
 
 impl<'a> UnifiedMdiTowerViews<'a> {
     fn build(fused: &'a Pvvep07FusedOutput, wt_aa_u8: &'a [u8], need_del_cond: bool) -> Self {
-        let sigma_ref = fused.sigma_ref_nats();
+        let sigma_ref = fused.sigma_cal_ref_nats();
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
             (Some(tower), Some(sigma)) => {
                 let cond = need_del_cond.then(|| {
@@ -1046,7 +1046,7 @@ impl S2FusedIndelCaches {
     }
 
     fn eval_del(&self, fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
-        let sigma_ref = fused.sigma_ref_nats();
+        let sigma_ref = fused.sigma_cal_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
             let ctx = TowerSpanCtx {
@@ -1080,7 +1080,7 @@ impl S2FusedIndelCaches {
         pref: usize,
         ins_slice: &[u8],
     ) -> f64 {
-        let sigma_ref = fused.sigma_ref_nats();
+        let sigma_ref = fused.sigma_cal_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(cond), Some(sigma)) =
             (&fused.struct3d, self.s3d_cond.as_deref(), fused.sigma_3d)

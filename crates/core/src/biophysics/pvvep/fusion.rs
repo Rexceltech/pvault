@@ -29,6 +29,10 @@ pub struct Pvvep07FusedOutput {
     pub default_indel_mode: Pvvep07DefaultIndelMode,
     /// Pure-3D thermodynamic indel prior weight (`0.0` = pure neural `UnifiedMdi`, `[0.0, 2.0]`).
     pub fusion_indel_phys3d_alpha: f32,
+    /// Unsupervised `val_fold_1` `Struct3dTowerV3` Potts calibration temperature (`> 0`, default `1.0`).
+    pub s3d_potts_temp: f32,
+    /// Unsupervised `val_fold_1` `EvoTowerV5` Potts calibration temperature (`> 0`, default `1.0`).
+    pub evo_potts_temp: f32,
     pub struct3d: Option<Pvvep07TowerOutput>,
     pub evo: Option<Pvvep07TowerOutput>,
     pub sigma_3d: Option<f32>,
@@ -136,6 +140,57 @@ impl Pvvep07FusedOutput {
             && s3.is_finite()
         {
             f64::from(s3).max(floor)
+        } else {
+            1.0
+        }
+    }
+
+    /// Computes the unsupervised temperature-calibrated per-protein Potts reference scale
+    /// `sigma_cal_ref = sum_t w_t * (sigma_t / T_potts,t)` in true `T = 1.0` physical nats
+    /// (`INV-V72-TEMP-CALIB-1`). Identical to [`Self::sigma_ref_nats`] when both temperatures are `1.0`.
+    #[must_use]
+    pub fn sigma_cal_ref_nats(&self) -> f64 {
+        let floor = f64::from(self.rms_min_scale).max(1.0e-3);
+        let t3 = if self.s3d_potts_temp.is_finite() && self.s3d_potts_temp > 0.0 {
+            f64::from(self.s3d_potts_temp)
+        } else {
+            1.0_f64
+        };
+        let te = if self.evo_potts_temp.is_finite() && self.evo_potts_temp > 0.0 {
+            f64::from(self.evo_potts_temp)
+        } else {
+            1.0_f64
+        };
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for i in 0..self.seq_len {
+            let a = f64::from(self.alpha_3d.get(i).copied().unwrap_or(0.0).max(0.0));
+            let b = f64::from(self.beta_evo.get(i).copied().unwrap_or(0.0).max(0.0));
+            if let Some(s3) = self.sigma_3d
+                && s3.is_finite()
+                && a > 0.0
+            {
+                num += a * (f64::from(s3.max(self.rms_min_scale)) / t3);
+                den += a;
+            }
+            if let Some(se) = self.sigma_evo
+                && se.is_finite()
+                && b > 0.0
+            {
+                num += b * (f64::from(se.max(self.rms_min_scale)) / te);
+                den += b;
+            }
+        }
+        if den > 0.0 {
+            (num / den).max(floor)
+        } else if let Some(se) = self.sigma_evo
+            && se.is_finite()
+        {
+            (f64::from(se) / te).max(floor)
+        } else if let Some(s3) = self.sigma_3d
+            && s3.is_finite()
+        {
+            (f64::from(s3) / t3).max(floor)
         } else {
             1.0
         }
@@ -1219,17 +1274,7 @@ pub fn fuse_pvvep07_towers(
         compute_s3d_c3d_site_weights(seq_len, input, fusion_cfg.fusion_afdb_pack_k);
     let evo_site_weights: Vec<f32> = input.evo_msa.map_or_else(
         || vec![0.0_f32; seq_len],
-        |m| {
-            (0..seq_len)
-                .map(|i| {
-                    if m.has_msa_col.get(i).copied().unwrap_or(false) {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
-                .collect()
-        },
+        |m| (0..seq_len).map(|i| f32::from(u8::from(m.has_msa_col.get(i).copied().unwrap_or(false)))).collect(),
     );
 
     let struct3d_cond_logits = struct3d
@@ -1303,6 +1348,8 @@ pub fn fuse_pvvep07_towers(
         indel_reg_policy: fusion_cfg.indel_reg_policy,
         default_indel_mode: fusion_cfg.default_indel_mode,
         fusion_indel_phys3d_alpha: fusion_cfg.fusion_indel_phys3d_alpha,
+        s3d_potts_temp: fusion_cfg.s3d_potts_temp,
+        evo_potts_temp: fusion_cfg.evo_potts_temp,
         struct3d,
         evo,
         sigma_3d,

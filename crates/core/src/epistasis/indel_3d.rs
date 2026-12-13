@@ -1405,9 +1405,12 @@ const INV_RT_NATS_PER_KCAL: f64 = 1.0 / 0.592_48;
 ///    internal insertions.
 #[inline]
 fn pure_3d_site_weight(alpha_3d: &[f32], pos: usize, c_3d: f32) -> f64 {
+    // Gate modeled vs unmodeled residues on `alpha_3d > 0.0` (exact 0.0 on unmodeled tails),
+    // but weight modeled residues by physical 3D structural confidence `c_3d` rather than
+    // attenuating 3D backbone physics by MSA-depth fusion weight `alpha_3d` (`INV-V72-PHYS3D-CONF-1`).
     let a = alpha_3d.get(pos).copied().unwrap_or(c_3d);
     if a.is_finite() && a > 0.0 && c_3d.is_finite() && c_3d > 0.0 {
-        f64::from(a.min(c_3d).clamp(0.0, 1.0))
+        f64::from(c_3d.clamp(0.0, 1.0))
     } else {
         0.0
     }
@@ -1455,7 +1458,11 @@ fn score_pure_3d_del_phys_nats(
                 .copied()
                 .unwrap_or(bridge.confidence);
             let w_r = alpha_3d.get(del_end).copied().unwrap_or(bridge.confidence);
-            let w_b = f64::from(w_l.min(w_r).min(bridge.confidence).clamp(0.0, 1.0));
+            let w_b = if w_l.is_finite() && w_l > 0.0 && w_r.is_finite() && w_r > 0.0 {
+                f64::from(bridge.confidence.clamp(0.0, 1.0))
+            } else {
+                0.0
+            };
             w_b * f64::from(bridge.closure_bits) * ln2
         } else {
             0.0

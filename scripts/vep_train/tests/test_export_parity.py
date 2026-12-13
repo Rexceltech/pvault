@@ -824,22 +824,32 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "default_indel_mode"):
                 Pvvep07Header.unpack_and_validate(bytes(bad_hdr))
 
-            # Round-trip fusion_indel_phys3d_alpha at [360..364) and verify fail-closed validation
+            # Round-trip fusion_indel_phys3d_alpha [360..364) & Potts temps [364..372) and verify fail-closed validation
             out_phys = td / "model_phys3d.pvvep"
             meta_phys = export_pvvep07_binary(
                 struct3d_checkpoints=[ckpt_p],
                 out_path=out_phys,
                 default_indel_mode="unified_mdi",
                 fusion_indel_phys3d_alpha=0.625,
+                s3d_potts_temp=1.314,
+                evo_potts_temp=2.255,
                 parity_tol=5.0e-5,
             )
             self.assertAlmostEqual(meta_phys["fusion_indel_phys3d_alpha"], 0.625, places=6)
+            self.assertAlmostEqual(meta_phys["s3d_potts_temp"], 1.314, places=5)
+            self.assertAlmostEqual(meta_phys["evo_potts_temp"], 2.255, places=5)
             with MmapPvvep07Model(out_phys) as mm:
                 self.assertAlmostEqual(mm.header.fusion_indel_phys3d_alpha, 0.625, places=6)
+                self.assertAlmostEqual(mm.header.s3d_potts_temp, 1.314, places=5)
+                self.assertAlmostEqual(mm.header.evo_potts_temp, 2.255, places=5)
                 raw_hdr = out_phys.read_bytes()[:512]
                 (raw_f32,) = struct.unpack_from("<f", raw_hdr, 360)
+                (raw_t3,) = struct.unpack_from("<f", raw_hdr, 364)
+                (raw_te,) = struct.unpack_from("<f", raw_hdr, 368)
                 self.assertAlmostEqual(raw_f32, 0.625, places=6)
-                self.assertEqual(raw_hdr[364:512], b"\x00" * 148)
+                self.assertAlmostEqual(raw_t3, 1.314, places=5)
+                self.assertAlmostEqual(raw_te, 2.255, places=5)
+                self.assertEqual(raw_hdr[372:512], b"\x00" * 140)
 
             for bad_alpha in (-0.1, 2.5, float("nan")):
                 bad_hdr2 = bytearray(out_phys.read_bytes()[:512])

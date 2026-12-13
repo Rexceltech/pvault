@@ -575,7 +575,7 @@ fn pvvep07_header_and_payload_validation_fail_closed() {
         Err(PvvepError::UnsupportedFlags(_))
     ));
     assert!(matches!(
-        validate_pvvep07_bytes(patch_v5_header_u32(&base, 364, 1).as_bytes()),
+        validate_pvvep07_bytes(patch_v5_header_u32(&base, 372, 1).as_bytes()),
         Err(PvvepError::NonZeroReservedBytes)
     ));
     assert!(matches!(
@@ -2237,15 +2237,15 @@ fn inv_w1_potts_state_1_decomposed_parity_and_compensatory_double_mutant() {
 }
 
 #[test]
-fn inv_w1_header_reserved_1_fail_closed_all_148_tail_bytes() {
+fn inv_w1_header_reserved_1_fail_closed_all_140_tail_bytes() {
     let base = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
     assert!(
         validate_pvvep07_bytes(base.as_bytes()).is_ok(),
-        "all-zero reserved header tail [364..512) must pass"
+        "all-zero reserved header tail [372..512) must pass"
     );
 
-    // Every single reserved byte offset in [364..512) must fail closed even with a valid recomputed header CRC.
-    for off in 364..PVVEP07_HEADER_BYTES {
+    // Every single reserved byte offset in [372..512) must fail closed even with a valid recomputed header CRC.
+    for off in 372..PVVEP07_HEADER_BYTES {
         let mut raw = base.as_bytes().to_vec();
         raw[off] = 0x01;
         let hcrc = compute_pvvep07_header_crc32c(&raw[..PVVEP07_HEADER_BYTES]);
@@ -2274,6 +2274,27 @@ fn inv_w1_header_reserved_1_fail_closed_all_148_tail_bytes() {
             validate_pvvep07_bytes(bad_buf.as_bytes()).is_err(),
             "fusion_indel_phys3d_alpha={bad_alpha} must fail closed"
         );
+    }
+
+    // Verify s3d_potts_temp [364..368) and evo_potts_temp [368..372): legacy 0.0 -> 1.0, valid (0, 10] round-trip, invalid fail-closed.
+    let legacy_zero = patch_v5_header_u32(&patch_v5_header_u32(&base, 364, 0.0_f32.to_bits()), 368, 0.0_f32.to_bits());
+    let parsed_legacy = validate_pvvep07_bytes(legacy_zero.as_bytes()).expect("legacy 0.0 temps must map to 1.0");
+    assert_eq!(parsed_legacy.config().fusion.s3d_potts_temp, 1.0_f32);
+    assert_eq!(parsed_legacy.config().fusion.evo_potts_temp, 1.0_f32);
+
+    let custom_temps = patch_v5_header_u32(&patch_v5_header_u32(&base, 364, 1.314_f32.to_bits()), 368, 2.255_f32.to_bits());
+    let parsed_temps = validate_pvvep07_bytes(custom_temps.as_bytes()).expect("valid temps must pass");
+    assert_eq!(parsed_temps.config().fusion.s3d_potts_temp, 1.314_f32);
+    assert_eq!(parsed_temps.config().fusion.evo_potts_temp, 2.255_f32);
+
+    for off in [364usize, 368usize] {
+        for bad_t in [-0.5_f32, 10.5_f32, f32::NAN, f32::INFINITY] {
+            let bad_buf = patch_v5_header_u32(&base, off, bad_t.to_bits());
+            assert!(
+                validate_pvvep07_bytes(bad_buf.as_bytes()).is_err(),
+                "potts_temp={bad_t} at offset {off} must fail closed"
+            );
+        }
     }
 
     // Also verify evo_reserved_f32 [288..292) fails closed when non-zero (including -0.0f32!).

@@ -642,13 +642,10 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
             }
         }
     };
-    // Convert `PVVEP07` unit-RMS z-units onto true cross-protein log-odds nats (`* sigma_ref_nats`,
-    // `INV-V71-TRUE-NAT-1`), 100% rank-invariant within every protein and aligned with `pvault audit`.
-    let val = match &win.output {
-        WindowNeuralOutput::V1(_) => raw_val,
-        WindowNeuralOutput::V7(fused) => raw_val * fused.sigma_ref_nats(),
-    };
-    val.is_finite().then_some(val)
+    // Return cross-gene unit-RMS standardized scores in `score-dms` (`INV-V72-CROSS-GENE-UNIT-RMS-1`),
+    // preserving exact within-protein ranking while preventing high-sigma genes from swamping
+    // shallow/IDR genes in multi-gene pooled ROC curves (single-construct `pvault audit` scales to nats/bits).
+    raw_val.is_finite().then_some(raw_val)
 }
 
 /// Greedily covers mutated 0-based positions and in-span multi-mutants of a giant protein
@@ -1001,22 +998,15 @@ fn score_single_indel_in_potts(
     }
 
     // Equal-length substitution (`del_len == ins_len`) and `PurePotts` bypass all analytical /
-    // 3D-phys indel terms. Under `UnifiedMdi` (and `PVVEP07` equal-length substitutions), convert
-    // unit-RMS z-units onto exact cross-protein physical nats via `* sigma_ref_nats()`
-    // (`INV-V71-TRUE-NAT-1`), matching `pvault audit` and adding `phys3d_nats` directly at 1:1 scale.
+    // 3D-phys indel terms, returning unit-RMS cross-gene standardized scores (`INV-V72-CROSS-GENE-UNIT-RMS-1`).
     if del_len == ins_len {
-        let sub_val = match eval.output {
-            WindowNeuralOutput::V1(_) => score_potts_nats,
-            WindowNeuralOutput::V7(fused) => score_potts_nats * fused.sigma_ref_nats(),
-        };
-        return sub_val.is_finite().then_some(sub_val);
+        return score_potts_nats.is_finite().then_some(score_potts_nats);
     }
     if eval.indel_mode == VepIndelScoringMode::PurePotts {
         return Some(score_potts_nats);
     }
     if eval.indel_mode == VepIndelScoringMode::UnifiedMdi {
         if let WindowNeuralOutput::V7(fused) = eval.output {
-            let base_nats = score_potts_nats * fused.sigma_ref_nats();
             if fused.fusion_indel_phys3d_alpha > 0.0
                 && let Some(bundle) = eval.analytical_3d
             {
@@ -1031,10 +1021,12 @@ fn score_single_indel_in_potts(
                     bundle,
                     &fused.alpha_3d,
                 );
-                let total = base_nats + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats;
+                let total = score_potts_nats
+                    + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats
+                        / fused.sigma_cal_ref_nats();
                 return total.is_finite().then_some(total);
             }
-            return base_nats.is_finite().then_some(base_nats);
+            return score_potts_nats.is_finite().then_some(score_potts_nats);
         }
         return Some(score_potts_nats);
     }

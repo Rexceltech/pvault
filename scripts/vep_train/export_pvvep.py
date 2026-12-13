@@ -86,6 +86,8 @@ from .constants import (
     PVVEP07_DEFAULT_FUSION_GEMME_GAP_POWER,
     PVVEP07_DEFAULT_FUSION_GEMME_NEFF_MID,
     PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+    PVVEP07_DEFAULT_POTTS_TEMP,
+    PVVEP07_MAX_POTTS_TEMP,
     PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
     PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA,
     PVVEP07_DEFAULT_FUSION_WEIGHT,
@@ -4575,10 +4577,12 @@ def export_pvvep02_binary(
 #              [352..356) fusion_afdb_pack_k: f32 (>= 0, default 0.0)
 #              [356..360) default_indel_mode: u32 (0=PurePotts, 1=HybridS2, 2=UnifiedMdi, >=3 fail-closed)
 #              [360..364) fusion_indel_phys3d_alpha: f32 (in [0, 2], default 0.0)
-#   [364..512) reserved: [u8; 148] (all zeros, fail-closed)
-_PVVEP07_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f18I9f3I7f6fIf148s")
+#              [364..368) s3d_potts_temp: f32 (in (0, 10], 0.0 legacy -> 1.0)
+#              [368..372) evo_potts_temp: f32 (in (0, 10], 0.0 legacy -> 1.0)
+#   [372..512) reserved: [u8; 140] (all zeros, fail-closed)
+_PVVEP07_HEADER_STRUCT = struct.Struct("<8sIIQQQQQQII32s16I4f18I9f3I7f6fI3f140s")
 assert _PVVEP07_HEADER_STRUCT.size == PVVEP07_HEADER_BYTES
-_ZERO_RESERVED_148 = b"\x00" * PVVEP07_HEADER_RESERVED_BYTES
+_ZERO_RESERVED_140 = b"\x00" * PVVEP07_HEADER_RESERVED_BYTES
 
 
 def _parse_pvvep07_indel_mode(mode: int | str) -> int:
@@ -4851,6 +4855,8 @@ class Pvvep07Header:
     fusion_afdb_pack_k: float = PVVEP07_DEFAULT_FUSION_AFDB_PACK_K
     default_indel_mode: int = PVVEP07_DEFAULT_INDEL_MODE
     fusion_indel_phys3d_alpha: float = PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA
+    s3d_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP
+    evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP
 
     @property
     def has_struct3d(self) -> bool:
@@ -4943,7 +4949,9 @@ class Pvvep07Header:
             self.fusion_afdb_pack_k,
             self.default_indel_mode,
             self.fusion_indel_phys3d_alpha,
-            _ZERO_RESERVED_148,
+            self.s3d_potts_temp,
+            self.evo_potts_temp,
+            _ZERO_RESERVED_140,
         )
         h_crc = crc32c(raw_zero_crc[:68] + raw_zero_crc[72:])
         return raw_zero_crc[:68] + struct.pack("<I", h_crc) + raw_zero_crc[72:]
@@ -5045,6 +5053,8 @@ class Pvvep07Header:
             fusion_afdb_pack_k=float(vals[74]),
             default_indel_mode=int(vals[75]),
             fusion_indel_phys3d_alpha=float(vals[76]),
+            s3d_potts_temp=float(vals[77]) if float(vals[77]) != 0.0 else PVVEP07_DEFAULT_POTTS_TEMP,
+            evo_potts_temp=float(vals[78]) if float(vals[78]) != 0.0 else PVVEP07_DEFAULT_POTTS_TEMP,
         )
         if hdr.payload_offset != PVVEP07_HEADER_BYTES:
             raise ValueError(f"PVVEP07 payload_offset must be {PVVEP07_HEADER_BYTES}, got {hdr.payload_offset}")
@@ -5115,6 +5125,10 @@ class Pvvep07Header:
             raise ValueError(f"Invalid PVVEP07 default_indel_mode={hdr.default_indel_mode} (expected 0, 1, or 2)")
         if (not math.isfinite(hdr.fusion_indel_phys3d_alpha)) or not (0.0 <= hdr.fusion_indel_phys3d_alpha <= 2.0):
             raise ValueError(f"fusion_indel_phys3d_alpha must be finite in [0, 2]: {hdr.fusion_indel_phys3d_alpha}")
+        if (not math.isfinite(hdr.s3d_potts_temp)) or not (0.0 < hdr.s3d_potts_temp <= PVVEP07_MAX_POTTS_TEMP):
+            raise ValueError(f"s3d_potts_temp must be finite in (0, {PVVEP07_MAX_POTTS_TEMP}]: {hdr.s3d_potts_temp}")
+        if (not math.isfinite(hdr.evo_potts_temp)) or not (0.0 < hdr.evo_potts_temp <= PVVEP07_MAX_POTTS_TEMP):
+            raise ValueError(f"evo_potts_temp must be finite in (0, {PVVEP07_MAX_POTTS_TEMP}]: {hdr.evo_potts_temp}")
         return hdr
 
     def to_metadata_dict(self) -> dict[str, Any]:
@@ -5164,6 +5178,8 @@ class Pvvep07Header:
             "fusion_afdb_pack_k": self.fusion_afdb_pack_k,
             "default_indel_mode": self.default_indel_mode,
             "fusion_indel_phys3d_alpha": self.fusion_indel_phys3d_alpha,
+            "s3d_potts_temp": self.s3d_potts_temp,
+            "evo_potts_temp": self.evo_potts_temp,
             "s3d_aux_exported": self.s3d_aux_exported,
             "evo_aux_exported": self.evo_aux_exported,
         }
@@ -7630,6 +7646,8 @@ def export_pvvep07_binary(
     fusion_afdb_pack_k: float = PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
     default_indel_mode: int | str = PVVEP07_DEFAULT_INDEL_MODE,
     fusion_indel_phys3d_alpha: float = PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+    s3d_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
+    evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
@@ -7891,6 +7909,8 @@ def export_pvvep07_binary(
         fusion_afdb_pack_k=float(fusion_afdb_pack_k),
         default_indel_mode=indel_mode_u32,
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
+        s3d_potts_temp=float(s3d_potts_temp),
+        evo_potts_temp=float(evo_potts_temp),
     )
     packed_hdr = header.pack()
     # Fail-closed validation of all header invariants before touching disk
@@ -8111,6 +8131,18 @@ def _cli() -> None:
         help="PVVEP07 pure-3D thermodynamic indel prior weight in [0, 2] stamped in header [360..364) (default: 0.0)",
     )
     parser.add_argument(
+        "--s3d-potts-temp",
+        type=float,
+        default=PVVEP07_DEFAULT_POTTS_TEMP,
+        help="PVVEP07 unsupervised val_fold_1 Struct3dTowerV3 Potts calibration temperature in (0, 10] stamped at [364..368) (default: 1.0)",
+    )
+    parser.add_argument(
+        "--evo-potts-temp",
+        type=float,
+        default=PVVEP07_DEFAULT_POTTS_TEMP,
+        help="PVVEP07 unsupervised val_fold_1 EvoTowerV5 Potts calibration temperature in (0, 10] stamped at [368..372) (default: 1.0)",
+    )
+    parser.add_argument(
         "--drop-hopfield",
         action="store_true",
         help="PVVEP07: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
@@ -8244,6 +8276,8 @@ def _cli() -> None:
                 fusion_afdb_pack_k=args.fusion_afdb_pack_k,
                 default_indel_mode=args.default_indel_mode,
                 fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
+                s3d_potts_temp=args.s3d_potts_temp,
+                evo_potts_temp=args.evo_potts_temp,
                 drop_hopfield=args.drop_hopfield,
                 use_raw_weights=args.use_raw_weights,
                 verify_struct3d_samples=s3d_samples_v5 or None,

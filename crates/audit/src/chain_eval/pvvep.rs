@@ -699,7 +699,7 @@ impl PvvepProteinLandscape {
                         &fused.alpha_3d,
                     );
                     s += f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats
-                        / fused.sigma_ref_nats();
+                        / fused.sigma_cal_ref_nats();
                 }
                 s
             }

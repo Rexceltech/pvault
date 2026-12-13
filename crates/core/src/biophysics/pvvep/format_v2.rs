@@ -21,14 +21,16 @@ use super::types::{
     PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE, PVVEP07_DEFAULT_HOPFIELD_RANK,
     PVVEP07_DEFAULT_INDEL_REG_BETA, PVVEP07_DEFAULT_INDEL_REG_HALF_WIN, PVVEP07_DEFAULT_J_LOW_RANK,
     PVVEP07_DEFAULT_JS_SHRINK_K, PVVEP07_DEFAULT_NEFF_RAMP_K,
-    PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP07_DEFAULT_PSSM_SKIP_EPS,
-    PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN, PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP07_DEFAULT_RMS_EPS,
+    PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP07_DEFAULT_POTTS_TEMP,
+    PVVEP07_DEFAULT_PSSM_SKIP_EPS, PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP07_DEFAULT_RMS_EPS,
     PVVEP07_DEFAULT_RMS_MIN_SCALE, PVVEP07_ENSEMBLE_MEAN_POTTS, PVVEP07_EVO_CTMC_NUM_GAMMA_RATES,
     PVVEP07_EVO_NODE_IN_DIM, PVVEP07_EVO_SKIP_GATE_IN_DIM, PVVEP07_FLAG_EVO_USE_GAUSS_DCA_SKIP,
     PVVEP07_FLAG_HAS_EVO, PVVEP07_FLAG_HAS_STRUCT3D, PVVEP07_HEADER_BYTES,
     PVVEP07_HEADER_RESERVED_BYTES, PVVEP07_MAGIC, PVVEP07_MAX_FILE_BYTES,
     PVVEP07_MAX_HOPFIELD_RANK, PVVEP07_MAX_INDEL_REG_HALF_WIN, PVVEP07_MAX_MEMBERS,
-    PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES, PVVEP07_MAX_SKIP_HIDDEN,
+    PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES, PVVEP07_MAX_POTTS_TEMP,
+    PVVEP07_MAX_SKIP_HIDDEN,
     PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_NODE_IN_DIM,
     PVVEP07_VERSION, PVVEP07_WEIGHT_DTYPE_FP32_BLIS, Pvvep07DefaultIndelMode, Pvvep07HeaderFlags,
     PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
@@ -124,7 +126,10 @@ pub struct RawPvvep07Header {
     pub fusion_afdb_pack_k: f32,
     pub default_indel_mode: u32,
     pub fusion_indel_phys3d_alpha: f32,
-    // Zero reserved tail [364..512) (148 B)
+    // Unsupervised held-out Potts likelihood temperatures [364..372) (0.0 legacy -> 1.0)
+    pub s3d_potts_temp: f32,
+    pub evo_potts_temp: f32,
+    // Zero reserved tail [372..512) (140 B)
     pub reserved: [u8; PVVEP07_HEADER_RESERVED_BYTES],
 }
 
@@ -162,7 +167,9 @@ const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_msa_ic_floo
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_afdb_pack_k) == 352);
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, default_indel_mode) == 356);
 const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, fusion_indel_phys3d_alpha) == 360);
-const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, reserved) == 364);
+const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, s3d_potts_temp) == 364);
+const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, evo_potts_temp) == 368);
+const _: () = assert!(core::mem::offset_of!(RawPvvep07Header, reserved) == 372);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
 /// `export_pvvep.py::Pvvep07Header.pack`.
@@ -276,6 +283,10 @@ pub struct Pvvep07FusionConfig {
     pub default_indel_mode: Pvvep07DefaultIndelMode,
     /// Pure-3D thermodynamic indel prior weight (`[0.0, 2.0]`, `0.0` = pure neural `UnifiedMdi`) encoded in `[360..364)`.
     pub fusion_indel_phys3d_alpha: f32,
+    /// Unsupervised `val_fold_1` `Struct3dTowerV3` Potts likelihood temperature (`(0, 10]`, `0.0` legacy -> `1.0`) at `[364..368)`.
+    pub s3d_potts_temp: f32,
+    /// Unsupervised `val_fold_1` `EvoTowerV5` Potts likelihood temperature (`(0, 10]`, `0.0` legacy -> `1.0`) at `[368..372)`.
+    pub evo_potts_temp: f32,
 }
 
 impl Default for Pvvep07FusionConfig {
@@ -297,6 +308,8 @@ impl Default for Pvvep07FusionConfig {
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
             default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+            s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
+            evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
         }
     }
 }
@@ -1243,6 +1256,10 @@ fn v5_fusion_floats_valid(hdr: &RawPvvep07Header) -> bool {
         && hdr.fusion_afdb_pack_k >= 0.0
         && hdr.fusion_indel_phys3d_alpha.is_finite()
         && (0.0_f32..=2.0_f32).contains(&hdr.fusion_indel_phys3d_alpha)
+        && hdr.s3d_potts_temp.is_finite()
+        && (0.0_f32..=PVVEP07_MAX_POTTS_TEMP).contains(&hdr.s3d_potts_temp)
+        && hdr.evo_potts_temp.is_finite()
+        && (0.0_f32..=PVVEP07_MAX_POTTS_TEMP).contains(&hdr.evo_potts_temp)
 }
 
 fn validate_v5_header_meta(
@@ -1319,6 +1336,16 @@ fn validate_v5_header_meta(
             fusion_afdb_pack_k: hdr.fusion_afdb_pack_k,
             default_indel_mode,
             fusion_indel_phys3d_alpha: hdr.fusion_indel_phys3d_alpha,
+            s3d_potts_temp: if hdr.s3d_potts_temp == 0.0_f32 {
+                PVVEP07_DEFAULT_POTTS_TEMP
+            } else {
+                hdr.s3d_potts_temp
+            },
+            evo_potts_temp: if hdr.evo_potts_temp == 0.0_f32 {
+                PVVEP07_DEFAULT_POTTS_TEMP
+            } else {
+                hdr.evo_potts_temp
+            },
         },
     ))
 }
@@ -1748,6 +1775,8 @@ pub struct SyntheticPvvep07Spec {
     pub fusion_afdb_pack_k: f32,
     pub default_indel_mode: Pvvep07DefaultIndelMode,
     pub fusion_indel_phys3d_alpha: f32,
+    pub s3d_potts_temp: f32,
+    pub evo_potts_temp: f32,
     pub s3d_indel_hb_weights: [f32; PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS],
     pub seed: u64,
 }
@@ -1779,6 +1808,8 @@ impl Default for SyntheticPvvep07Spec {
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
             default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+            s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
+            evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
             s3d_indel_hb_weights: [0.5_f32, 0.5_f32],
             seed: 42,
         }
@@ -2077,6 +2108,8 @@ fn build_synthetic_pvvep07_header(
     hdr.fusion_afdb_pack_k = spec.fusion_afdb_pack_k;
     hdr.default_indel_mode = spec.default_indel_mode.as_u32();
     hdr.fusion_indel_phys3d_alpha = spec.fusion_indel_phys3d_alpha;
+    hdr.s3d_potts_temp = spec.s3d_potts_temp;
+    hdr.evo_potts_temp = spec.evo_potts_temp;
     hdr.header_crc32c = compute_pvvep07_header_crc32c(bytemuck::bytes_of(&hdr));
     hdr
 }
