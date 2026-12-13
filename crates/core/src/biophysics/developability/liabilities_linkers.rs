@@ -126,13 +126,13 @@ struct LinkerSliceSpec {
     origin: LinkerOrigin,
 }
 
-/// Identifies 1D coiled-coil heptad repeat (`a-b-c-d-e-f-g`) core positions using the exact
-/// Delorenzi & Speed (2002) `MARCOIL` 64-state windowless HMM with Lupas (1996) `MTIDK` 2.5×
-/// core-weighted normalized emissions and unified posterior `a`/`d` marginal classification
-/// (`post_a[t] + post_d[t] >= 0.50 * post_cc[t]` within validated segments, `INV-CC-MARCOIL-PARITY-4`),
-/// marking `a` and `d` core positions in `mask` as `true` so oligomerization interfaces are
-/// protected from `SAP-8Å` warnings and `PROSS`/`SERp` mutations without false-masking globular
-/// amphipathic $\alpha$-helices (`RM-116`).
+/// Identifies 1D coiled-coil heptad repeat (`a-b-c-d-e-f-g`) core positions using the
+/// Delorenzi & Speed (2002) `MARCOIL` 64-state windowless MRF-HMM (`CoCoNat`-trained `w_ad = 1.35`
+/// emissions plus pairwise `d in {1, 3, 4}` heptad correlation factors) and unified posterior
+/// `a`/`d` marginal classification (`post_a[t] + post_d[t] >= 0.50 * post_cc[t]` within validated
+/// segments, `INV-CC-MARCOIL-PARITY-4`), marking `a` and `d` core positions in `mask` as `true` so
+/// oligomerization interfaces are protected from `SAP-8Å` warnings and `PROSS`/`SERp` mutations
+/// without false-masking globular amphipathic $\alpha$-helices (`RM-116`).
 pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]) {
     super::super::coiled_coil_hmm::mark_coiled_coil_heptad_core_mask_hmm(residues, mask);
 }

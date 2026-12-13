@@ -230,7 +230,9 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             total_mature_cys_count: 1,
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],
-            redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+            redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
+                crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+            ),
         },
     );
     assert!(

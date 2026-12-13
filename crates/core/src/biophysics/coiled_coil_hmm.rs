@@ -181,7 +181,8 @@ pub struct CoiledCoilSegment {
     pub peak_posterior: f32,
     /// Saturating count of internal non-canonical MAP register transitions (stutters/stammers/skips).
     pub heptad_stutters: u8,
-    /// Harbury (1993) / Woolfson `LOGICOIL` oligomerization state from unified `a`/`d` core counts.
+    /// Harbury et al. (1993) heptad `a`/`d` `{I, V, L, N}` packing oligomerization state
+    /// (`ParallelDimer`, `Trimer`, or `Tetramer`).
     pub oligomer_state: Option<CoiledCoilOligomerState>,
 }
 
@@ -269,9 +270,9 @@ impl HmmSeqElem for u8 {
     }
 }
 
-/// Canonical Harbury (1993) *Science* 262:1401–1407 / Woolfson `LOGICOIL` oligomerization core
-/// residue accumulator tracking `Ile` (`i_at_d`) and `Val` (`v_at_d`) separately at heptad `d`
-/// so `GCN4-pLI` (`a=L, d=I` -> `Tetramer`) and `GCN4-pLV` (`a=L, d=V` -> `Trimer`) are
+/// Canonical Harbury et al. (1993) *Science* 262:1401–1407 heptad `a`/`d` `{I, V, L, N}` packing
+/// oligomerization accumulator tracking `Ile` (`i_at_d`) and `Val` (`v_at_d`) separately at heptad
+/// `d` so `GCN4-pLI` (`a=L, d=I` -> `Tetramer`) and `GCN4-pLV` (`a=L, d=V` -> `Trimer`) are
 /// distinguished accurately.
 #[derive(Copy, Clone, Debug, Default)]
 struct HarburyCoreCounts {

@@ -481,3 +481,53 @@ fn tm_3d_cache_matches_spans_reuses_unchanged_and_invalidates_changed() {
     assert_eq!(rebuilt.tm_spans.len(), 1);
     assert!(rebuilt.matches_spans(&spans_pruned));
 }
+
+#[test]
+fn resolve_loop_bp_sp_posterior_is_smooth_without_discontinuous_080_020_clamping() {
+    use crate::chain_eval::biology::ResolvedSignalPeptide;
+    use pvault_core::biophysics::resolve_signal_peptide_posterior_residues;
+
+    // Cytosolic globular sequence with non-trivial low SP posterior (no artificial 0.80 jump when
+    // active, and smooth passthrough below CHOW_LOW_COST_INFO_POSITIVE_MIN when absent).
+    let seq: Vec<Residue> = "MGSAKRDEQSTNGHIKLMNPQALVVMGSAKRDEQSTNGHIKLMNPQALVV"
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("res"))
+        .collect();
+    let spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+    let expected_raw = resolve_signal_peptide_posterior_residues(
+        PolypeptideSlice::full_length(&seq),
+        SignalPeptideOverride::Predicted,
+    )
+    .posterior
+    .p_sp;
+    let p_absent = resolve_loop_bp_sp_posterior(&ChainLoopSidednessInput {
+        cargo_slice: PolypeptideSlice::full_length(&seq),
+        expressed_slice: PolypeptideSlice::full_length(&seq),
+        topology_spans: &[],
+        rescued_tm_spans: &[],
+        resolved_sp: ResolvedSignalPeptide::Absent,
+        expressed_sp_override: SignalPeptideOverride::Predicted,
+        cargo_sp_end0: 0,
+        spine: &spine,
+    });
+    assert!(
+        (p_absent - expected_raw).abs() < 1e-6,
+        "Sub-threshold absent SP must pass smooth raw p_sp={expected_raw}, got {p_absent}"
+    );
+    let p_active_raw = resolve_loop_bp_sp_posterior(&ChainLoopSidednessInput {
+        cargo_slice: PolypeptideSlice::full_length(&seq),
+        expressed_slice: PolypeptideSlice::full_length(&seq),
+        topology_spans: &[],
+        rescued_tm_spans: &[],
+        resolved_sp: ResolvedSignalPeptide::Active {
+            cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("20"),
+        },
+        expressed_sp_override: SignalPeptideOverride::Predicted,
+        cargo_sp_end0: 20,
+        spine: &spine,
+    });
+    assert!(
+        (p_active_raw - expected_raw).abs() < 1e-6,
+        "Active SP must NOT discontinuously jump to 0.80: expected {expected_raw}, got {p_active_raw}"
+    );
+}

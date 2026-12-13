@@ -1842,16 +1842,17 @@ impl crate::chain_eval::SurfaceCysEval {
                 lipobox_cys_status:
                     crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
                 active_site_free_cys_labels: &[],
-                redox_policy: {
+                redox_scope: &{
                     let resolved =
                         crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofactors, &[], &[]);
-                    if resolved == crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold
+                    let policy = if resolved == crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold
                         && surf.is_some_and(|s| s.catalytic_cxxc_pairs_count > 0)
                     {
                         crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated
                     } else {
                         resolved
-                    }
+                    };
+                    crate::cys_partition::RedoxCxxcScope::chain_wide(policy)
                 },
             },
         )

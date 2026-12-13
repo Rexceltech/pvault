@@ -213,7 +213,9 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
             total_mature_cys_count: 10, // > modeled (4) to verify (M/T Cys modeled; U unmodeled)
             lipobox_cys_status: LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &active_labels,
-            redox_policy: crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated,
+            redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
+                crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated,
+            ),
         },
     );
     let diags = TestDiagFixtureSpec::new(&chain)
@@ -333,7 +335,9 @@ fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
                 total_mature_cys_count: 7,
                 lipobox_cys_status: lipobox,
                 active_site_free_cys_labels: &[],
-                redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+                redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
+                    crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+                ),
             },
         )
         .evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, 7)
@@ -403,7 +407,9 @@ fn eval_lipobox_parity_case(
             total_mature_cys_count: total,
             lipobox_cys_status: status,
             active_site_free_cys_labels: &[],
-            redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+            redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
+                crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+            ),
         },
     )
     .evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, total)

@@ -98,14 +98,14 @@ impl DisulfideSidednessAnchor {
 /// Evaluates [`DisulfideSidednessAnchor`] from verified 3D `disulfide_pairs` against sorted
 /// 1-based `tm_spans` in the same coordinate frame (`INV-W11B-TOPO-SIDEDNESS-1`), excluding:
 /// - pairs touching any `metal_coordinated_residues` (e.g., cytosolic Zn-fingers),
-/// - catalytic redox `CXXC`/`CxxxxC` pairs under `redox_policy`, and
+/// - catalytic redox `CXXC`/`CxxxxC` pairs inside domain-scoped `redox_scope`, and
 /// - pairs where either cysteine lies inside any `TransmembraneHelix` span.
 #[must_use]
 pub(crate) fn evaluate_disulfide_sidedness_anchor(
     disulfide_pairs: &[pvault_3d::DisulfideCysPairDto],
     sorted_tm_spans: &[ConstructSpan1],
     metal_coordinated_residues: &[pvault_core::types::ConstructPos1],
-    redox_policy: crate::cys_partition::RedoxCxxcPolicy,
+    redox_scope: &crate::cys_partition::RedoxCxxcScope,
 ) -> DisulfideSidednessAnchor {
     if disulfide_pairs.is_empty() || sorted_tm_spans.is_empty() {
         return DisulfideSidednessAnchor::None;
@@ -127,7 +127,7 @@ pub(crate) fn evaluate_disulfide_sidedness_anchor(
     for pair in disulfide_pairs {
         let ri = pair.res_i_1based;
         let rj = pair.res_j_1based;
-        if redox_policy.is_catalytic_pair(ri, rj)
+        if redox_scope.is_catalytic_pair(ri, rj)
             || metal_coordinated_residues.contains(&ri)
             || metal_coordinated_residues.contains(&rj)
             || in_any_tm(ri.get())

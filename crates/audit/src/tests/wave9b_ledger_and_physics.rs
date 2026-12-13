@@ -8,7 +8,9 @@ use crate::chain_eval::biology::IgBiologyClass;
 use crate::chain_eval::motifs::{
     ContextualMotifContext, ExpPdbCoverageAuthority, partition_chain_motifs,
 };
-use crate::cys_partition::{Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcPolicy};
+use crate::cys_partition::{
+    Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcPolicy, RedoxCxxcScope,
+};
 use crate::diagnostics::multimer::{
     CofactorApoAuthority, ComplexCofactorDiagContext, ExcisedActiveSiteState,
     emit_complex_cofactor_diagnostics,
@@ -484,7 +486,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
         raw_exposed_free_cys: &[],
-        redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+        redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });
     assert_eq!(part_dpp4.catalytic_cxxc_pairs_count, 0);
     assert_eq!(part_dpp4.disulfide_pairs.len(), 1);
@@ -506,7 +508,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
         raw_exposed_free_cys: &[],
-        redox_policy: RedoxCxxcPolicy::RedoxFoldAnnotated,
+        redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::RedoxFoldAnnotated),
     });
     assert_eq!(part_trx.catalytic_cxxc_pairs_count, 1);
 }
@@ -530,7 +532,7 @@ fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
         interchain_disulfide_mask: &adh_false,
         raw_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
-        redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+        redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });
     assert_eq!(part_adh.metal_coordinated_cysteines_count, 6);
     assert_eq!(

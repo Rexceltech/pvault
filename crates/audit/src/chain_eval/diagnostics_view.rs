@@ -1233,7 +1233,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
             total_mature_cys_count: raw_post_sp_cys_count,
             lipobox_cys_status,
             active_site_free_cys_labels: &active_site_free_cys_labels,
-            redox_policy: parts.redox_policy,
+            redox_scope: &parts.redox_scope,
         },
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);

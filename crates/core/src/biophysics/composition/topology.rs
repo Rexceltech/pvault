@@ -745,9 +745,16 @@ fn hessa_slice_meets_entropy_floor<T: HessaSeqElem>(sub: &[T]) -> bool {
 }
 
 /// Evaluates the per-window and interior bilayer-core (`[HESSA_CORE_FLANK..L - HESSA_CORE_FLANK]`)
-/// Wootton–Federhen Shannon entropy applicability floor (`INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`),
-/// rejecting pure homopolymers and tag-fused homopolymers (`PolyC_20`, `His6-TEV-C80`) while
+/// Wootton–Federhen (1993) Shannon entropy applicability floor (`INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`),
+/// rejecting pure synthetic homopolymers and tag-fused homopolymers (`PolyC_20`, `PolyC_80`,
+/// `PolyL_19`, `PolyL_180`, `His6-TEV-C80`) during whole-sequence TM span scanning while
 /// preserving flank-extension monotonicity on genuine multi-residue TM helices.
+///
+/// Note on synthetic Hessa et al. (2007) reference segments: pure poly-Leu (`L_19`, $H = 0.0\text{ bits}$)
+/// is intentionally filtered out by whole-sequence TM scanning under `INV-PR3-SYN5-TM-ENTROPY-FLOOR-3`
+/// to prevent homopolymer false positives across proteomic vaults; direct thermodynamic evaluation
+/// of an isolated synthetic helix (e.g., `L_19`, $\Delta G_{\text{app}} \approx -7.50\text{ kcal/mol}$)
+/// remains available unmodified via [`hessa_segment_dg_kcal`].
 #[inline]
 fn hessa_window_meets_entropy_floor<T: HessaSeqElem>(win: &[T]) -> bool {
     hessa_slice_meets_entropy_floor(win)
@@ -2219,5 +2226,25 @@ mod commit5_signalp_hmm_tests {
                 "single-threshold SP/TM hint parity must hold for every sequence"
             );
         }
+    }
+
+    #[test]
+    fn hessa_synthetic_poly_leu_l19_raw_dg_vs_entropy_floor_explicit_contract() {
+        // Direct thermodynamic Hessa (2007) Eq. 1+2 Gaussian-weighted evaluation of synthetic
+        // L_19 yields the exact strongly inserting positive reference (-7.495 kcal/mol), while
+        // whole-sequence TM span scanning explicitly suppresses pure homopolymers under
+        // INV-PR3-SYN5-TM-ENTROPY-FLOOR-3.
+        let l19 = vec![Residue::L; 19];
+        let raw_dg = hessa_segment_dg_kcal(&l19).expect("L_19 raw Hessa dG_app");
+        assert!(
+            (raw_dg - (-7.495)).abs() < 0.05,
+            "L_19 raw Hessa (2007) dG_app must match exact Gaussian-weighted -7.495 kcal/mol, got {raw_dg}"
+        );
+        let mut scanned = Vec::new();
+        visit_hessa_tm_spans_residues(&l19, |sp| scanned.push(sp));
+        assert!(
+            scanned.is_empty(),
+            "whole-sequence Hessa TM scan must explicitly suppress pure homopolymer L_19 (H=0 bits)"
+        );
     }
 }

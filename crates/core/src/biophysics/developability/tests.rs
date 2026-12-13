@@ -168,7 +168,8 @@ fn test_terminal_boundary_cap_hydrophobic_overhang() {
     let poly_pro = parse_seq("MGSAKRDEQSTNGHIKLMNPQPPPPPP");
     let pro_len = u16::try_from(poly_pro.len()).unwrap();
     let pro_audit = evaluate_terminal_boundary_caps(full(&poly_pro), 1, pro_len);
-    assert!(pro_audit.cuts_structured_element);
+    assert!(!pro_audit.cuts_structured_element);
+    assert!(pro_audit.disordered_proline_overhang);
     assert!(pro_audit.has_cap_defect());
     let snapped = pro_audit.snapped_span.expect("snapped_span");
     assert_eq!(snapped.start_1based(), 1);
@@ -234,7 +235,8 @@ fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
     // Terminal boundary cap audit flags uncleaved SP (1..27) and C-terminal PPPYVPP proline overhang
     let cap = evaluate_terminal_boundary_caps(full(&dag1), 1, 895);
     assert!(cap.hydrophobic_overhang);
-    assert!(cap.cuts_structured_element);
+    assert!(!cap.cuts_structured_element);
+    assert!(cap.disordered_proline_overhang);
     let cap_snapped = cap.snapped_span.expect("snapped_span");
     assert_eq!(cap_snapped.start_1based(), 28);
     assert!(cap_snapped.end_1based() < 895);

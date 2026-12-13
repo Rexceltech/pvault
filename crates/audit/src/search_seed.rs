@@ -514,6 +514,17 @@ const fn compute_blosum62_bg_pair_mu() -> f64 {
 
 const BLOSUM62_BG_PAIR_MU: f64 = compute_blosum62_bg_pair_mu();
 
+/// Exact ungapped Karlin-Altschul scale `lambda_u_bg` solving
+/// `sum_{a,b<20} p_bg[a] * p_bg[b] * exp(lambda_u * BLOSUM62[a][b]) = 1`
+/// directly on normalized `BLOSUM62_BG_PROBS` and `BLOSUM62_SCORES` (`Altschul et al., 2001`, Eq. 2).
+/// Using the exact MGF root of `BLOSUM62_BG_PROBS` (distinct from the rounded 4-digit NCBI constant
+/// `0.3176`) guarantees exact `lambda_scale_ratio == 1.0` (`< 1e-12`) on canonical background composition.
+const BLOSUM62_BG_EXACT_LAMBDA_U: f64 = 0.320_785_298_332_895_2;
+
+/// Minimum integer score in `BLOSUM62_SCORES[0..20][0..20]` (`-4`) and histogram span (`[-4, +11]`).
+const BLOSUM62_SCORE_MIN: i32 = -4;
+const BLOSUM62_SCORE_HIST_LEN: usize = 16;
+
 /// Closed 1-byte rejection reason for audit-seam Composition-Based Statistics (CBS) homolog
 /// admission gating (`INV-5`, `size_of::<CbsRejectionReason>() == 1`).
 #[repr(u8)]
@@ -532,8 +543,8 @@ const _: () = assert!(core::mem::size_of::<CbsRejectionReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CbsRejectionReason>>() == 1);
 
 /// Stack-only diagnostic summary of a single alignment's Composition-Based Statistics evaluation
-/// (`INV-5`), preserving exact half-bit BLOSUM62 scale, aligned-substitution-column counts, and
-/// `LocalSlidingWindow20` residual deduplication.
+/// (`INV-5`, Altschul et al. 2001 Eq. 2 $\lambda_u$-rescaling with zero-double-penalization
+/// `LocalSlidingWindow20` accounting).
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct CbsAlignmentEval {
     aligned_sub_cols: usize,
@@ -544,10 +555,134 @@ struct CbsAlignmentEval {
     mu_comp: f64,
     delta_mu_bias: f64,
     local_bias_deducted_mean: f64,
-    delta_mu_residual: f64,
+    lambda_u: f64,
+    lambda_scale_ratio: f64,
     cbs_bit_score: f64,
     cbs_e_value: f64,
     id_kappa: f64,
+}
+
+/// Evaluates the collapsed 16-bin BLOSUM62 MGF `f(lambda) = sum_{s=-4..=11} w[s] * exp(lambda * s) - 1`
+/// and its derivative `f'(lambda) = sum_{s=-4..=11} s * w[s] * exp(lambda * s)` using a single
+/// `f64::exp` call and sequential multiplications (zero heap allocation).
+#[inline]
+fn eval_blosum62_hist_mgf(hist: &[f64; BLOSUM62_SCORE_HIST_LEN], lam: f64) -> (f64, f64) {
+    let r = lam.exp();
+    let inv_r = 1.0_f64 / r;
+    let mut f = hist[4] - 1.0_f64; // s = 0 term
+    let mut df = 0.0_f64;
+
+    let mut p_neg = inv_r;
+    for k in 1..=4usize {
+        let w = hist[4 - k];
+        if w > 0.0 {
+            let term = w * p_neg;
+            f += term;
+            df -= (k as f64) * term;
+        }
+        p_neg *= inv_r;
+    }
+
+    let mut p_pos = r;
+    for k in 1..=11usize {
+        let w = hist[4 + k];
+        if w > 0.0 {
+            let term = w * p_pos;
+            f += term;
+            df += (k as f64) * term;
+        }
+        p_pos *= r;
+    }
+    (f, df)
+}
+
+/// Solves the exact 20x20 BLOSUM62 composition-specific ungapped Karlin-Altschul scale
+/// `lambda_u > 0` satisfying `sum_{a,b<20} p_q[a] * p_t[b] * exp(lambda_u * BLOSUM62[a][b]) = 1`
+/// (Altschul et al., *Nucleic Acids Res.* 2001, Eq. 2) via bracketed safeguarded Newton-Raphson
+/// over the collapsed 16-bin integer score histogram (`< 1 us`, zero heap allocation).
+///
+/// Returns `(lambda_u, mu_comp, p_id_comp)`; returns `lambda_u = 0.0` whenever `mu_comp >= 0.0`
+/// or no positive-scoring residue pair exists in the `(p_q, p_t)` support.
+#[must_use]
+fn solve_blosum62_composition_lambda_u(p_q: &[f64; 20], p_t: &[f64; 20]) -> (f64, f64, f64) {
+    let mut hist = [0.0_f64; BLOSUM62_SCORE_HIST_LEN];
+    let mut mu_comp = 0.0_f64;
+    let mut p_id_comp = 0.0_f64;
+    for a in 0..20 {
+        let pa = p_q[a];
+        if pa == 0.0 {
+            continue;
+        }
+        p_id_comp += pa * p_t[a];
+        let row = &BLOSUM62_SCORES[a];
+        for b in 0..20 {
+            let pb = p_t[b];
+            if pb > 0.0 {
+                let s = i32::from(row[b]);
+                let w = pa * pb;
+                #[expect(
+                    clippy::cast_sign_loss,
+                    reason = "BLOSUM62_SCORES[0..20][0..20] values lie strictly in [-4, +11], so s - (-4) is in 0..=15"
+                )]
+                let idx = (s - BLOSUM62_SCORE_MIN) as usize;
+                hist[idx] += w;
+                mu_comp += w * f64::from(s);
+            }
+        }
+    }
+
+    let has_pos = hist[5..].iter().any(|&w| w > 0.0);
+    if mu_comp >= 0.0 || !has_pos {
+        return (0.0, mu_comp, p_id_comp);
+    }
+
+    let mut lo = 0.0_f64;
+    let mut hi = BLOSUM62_BG_EXACT_LAMBDA_U;
+    while hi < 64.0 {
+        let (f_hi, _) = eval_blosum62_hist_mgf(&hist, hi);
+        if f_hi.is_finite() && f_hi > 0.0 {
+            break;
+        }
+        if !f_hi.is_finite() {
+            break;
+        }
+        lo = hi;
+        hi *= 2.0;
+    }
+
+    let mut lam = if eval_blosum62_hist_mgf(&hist, hi).0.is_finite() {
+        hi
+    } else {
+        f64::midpoint(lo, hi)
+    };
+    for _ in 0..32 {
+        let (f, df) = eval_blosum62_hist_mgf(&hist, lam);
+        if !f.is_finite() || !df.is_finite() {
+            hi = lam;
+            lam = f64::midpoint(lo, hi);
+            continue;
+        }
+        if f.abs() <= 1.0e-13 {
+            break;
+        }
+        if f > 0.0 {
+            hi = lam;
+        } else {
+            lo = lam;
+        }
+        let newton = if df > 0.0 { lam - f / df } else { -1.0 };
+        let next = if newton > lo && newton < hi {
+            newton
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if (next - lam).abs() <= 1.0e-13 * lam.max(1.0) {
+            lam = next;
+            break;
+        }
+        lam = next;
+    }
+    (lam.max(0.0), mu_comp, p_id_comp)
 }
 
 fn shannon_entropy_and_top4_frac(probs: &[f64; 20]) -> (f64, f64) {
@@ -662,11 +797,12 @@ fn accumulate_cbs_aligned_sub_columns(
     tallies
 }
 
-/// Evaluates residual aligned-substitution-column Composition-Based Statistics (Yu & Altschul 2005;
-/// Altschul et al. 2001, 2005; Wootton & Federhen 1993) for a single cluster hit (`INV-5`).
+/// Evaluates exact Altschul et al. (2001) Eq. 2 $\lambda_u$-rescaling Composition-Based Statistics
+/// (`Wootton & Federhen 1993`; `Altschul et al., Nucleic Acids Res. 2001`) for a single cluster hit
+/// (`INV-5`).
 ///
 /// Walks `hit.query_to_centroid.ops` strictly over `DeltaOp::Match | DeltaOp::Substitute` columns
-/// so histograms, `mu_comp`, and pre-deducted `LocalSlidingWindow20` `mean(|delta_Q|)`
+/// so query/target residue frequencies, `lambda_u`, and `LocalSlidingWindow20` non-double-penalization
 /// share exact 1-to-1 domain parity with `seq_dp.rs`/`pssm_dp.rs` and exhibit strict indel invariance.
 #[must_use]
 fn evaluate_alignment_cbs(
@@ -691,11 +827,10 @@ fn evaluate_alignment_cbs(
         return None;
     }
 
-    let (n_cols_f, local_bias_deducted_mean, exact_f) = (
-        aligned_sub_cols as f64,
-        (tallies.local_bias_abs_sum as f64) / (aligned_sub_cols as f64),
-        tallies.exact_canon_matches as f64,
-    );
+    let n_cols_f = aligned_sub_cols as f64;
+    let local_bias_sum_f = tallies.local_bias_abs_sum as f64;
+    let local_bias_deducted_mean = local_bias_sum_f / n_cols_f;
+    let exact_f = tallies.exact_canon_matches as f64;
     let inv_n = 1.0_f64 / n_cols_f;
 
     let mut p_q = [0.0_f64; 20];
@@ -707,35 +842,35 @@ fn evaluate_alignment_cbs(
     let (query_entropy_bits, query_top4_frac) = shannon_entropy_and_top4_frac(&p_q);
     let (target_entropy_bits, target_top4_frac) = shannon_entropy_and_top4_frac(&p_t);
 
-    let mut mu_comp = 0.0_f64;
-    let mut p_id_comp = 0.0_f64;
-    for a in 0..20 {
-        let pa = p_q[a];
-        if pa == 0.0 {
-            continue;
-        }
-        p_id_comp += pa * p_t[a];
-        let row = &BLOSUM62_SCORES[a];
-        for b in 0..20 {
-            let pb = p_t[b];
-            if pb > 0.0 {
-                mu_comp += pa * pb * f64::from(row[b]);
-            }
-        }
-    }
-
+    let (lambda_u, mu_comp, p_id_comp) = solve_blosum62_composition_lambda_u(&p_q, &p_t);
     let delta_mu_bias = (mu_comp - BLOSUM62_BG_PAIR_MU).max(0.0);
-    let delta_mu_residual = (delta_mu_bias - local_bias_deducted_mean).max(0.0);
-    let lambda_b62 = KarlinAltschulParams::BLOSUM62_GAPPED.lambda;
-    let delta_bits_residual = (lambda_b62 / core::f64::consts::LN_2) * n_cols_f * delta_mu_residual;
-    let cbs_bit_score = f64::from(hit.bit_score) - delta_bits_residual;
-    let cbs_e_value = compute_cbs_database_e_value(
-        cbs_bit_score,
-        full_query_len,
-        hit.centroid_len,
-        db_space.0,
-        db_space.1,
-    );
+    let lambda_scale_ratio = (lambda_u / BLOSUM62_BG_EXACT_LAMBDA_U).clamp(0.0, 1.0);
+
+    let ka = KarlinAltschulParams::BLOSUM62_GAPPED;
+    let ln_k = ka.k.ln();
+    let s_dp = ((f64::from(hit.bit_score) * core::f64::consts::LN_2 + ln_k) / ka.lambda).max(0.0);
+    let s_raw = s_dp + local_bias_sum_f;
+    let s_adj = if lambda_scale_ratio == 0.0 || s_dp <= 0.0 {
+        0.0
+    } else {
+        s_dp.min(s_raw * lambda_scale_ratio)
+    };
+    let cbs_bit_score = if s_adj <= 0.0 {
+        0.0
+    } else {
+        ((ka.lambda * s_adj - ln_k) / core::f64::consts::LN_2).max(0.0)
+    };
+    let cbs_e_value = if cbs_bit_score <= 0.0 {
+        f64::INFINITY
+    } else {
+        compute_cbs_database_e_value(
+            cbs_bit_score,
+            full_query_len,
+            hit.centroid_len,
+            db_space.0,
+            db_space.1,
+        )
+    };
     let p_id_obs = exact_f * inv_n;
     let id_kappa = (p_id_obs - p_id_comp) / (1.0_f64 - p_id_comp).max(1.0e-6);
 
@@ -748,7 +883,8 @@ fn evaluate_alignment_cbs(
         mu_comp,
         delta_mu_bias,
         local_bias_deducted_mean,
-        delta_mu_residual,
+        lambda_u,
+        lambda_scale_ratio,
         cbs_bit_score,
         cbs_e_value,
         id_kappa,

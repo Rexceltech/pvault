@@ -3023,7 +3023,7 @@ fn eval_cytosolic_surface_cys_diags(
                 .unwrap_or(u16::MAX),
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],
-            redox_policy: crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofs, &[], seq),
+            redox_scope: &crate::cys_partition::RedoxCxxcScope::resolve(&[], cofs, &[], seq),
         },
     );
     run_surface_diag_fixture(&ch, Intent::Cytosolic, ChainBiologyClass::default(), &sc)
@@ -4565,8 +4565,12 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
         ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(Some(&surf)),
         Some(20)
     );
-    let (sec_struct_cnt, _) = sec_state
-        .classify_structural_pairs(&surf, crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold);
+    let (sec_struct_cnt, _) = sec_state.classify_structural_pairs(
+        &surf,
+        &crate::cys_partition::RedoxCxxcScope::chain_wide(
+            crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+        ),
+    );
     assert_eq!(sec_struct_cnt, 18);
 
     // Cytosolic: active redox bonds = 0 (strictly reduced mass/A280), while structural/oxidizing
@@ -4582,8 +4586,12 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
     assert_eq!(cyt_state.active_interchain_disulfide_cys_count, 0);
     assert_eq!(cyt_state.raw_interchain_disulfide_cys_count, 2);
     assert_eq!(cyt_state.oxidizing_3d_disulfides, Some(20));
-    let (cyt_struct_cnt, _) = cyt_state
-        .classify_structural_pairs(&surf, crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold);
+    let (cyt_struct_cnt, _) = cyt_state.classify_structural_pairs(
+        &surf,
+        &crate::cys_partition::RedoxCxxcScope::chain_wide(
+            crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+        ),
+    );
     assert_eq!(cyt_struct_cnt, 18);
 
     // SURFACE_3D_SKIPPED under Secreted: strictly 0 active disulfides (zero DefaultByIntent).
