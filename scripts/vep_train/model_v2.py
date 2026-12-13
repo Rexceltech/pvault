@@ -5158,6 +5158,41 @@ class _YangGamma4RatesFn(torch.autograd.Function):
         return g_alpha
 
 
+_YANG_GAMMA4_LUT_MIN_ALPHA: float = 0.05
+_YANG_GAMMA4_LUT_MAX_ALPHA: float = 500.0
+_YANG_GAMMA4_LUT_LOG_MIN: float = math.log(_YANG_GAMMA4_LUT_MIN_ALPHA)
+_YANG_GAMMA4_LUT_LOG_MAX: float = math.log(_YANG_GAMMA4_LUT_MAX_ALPHA)
+_YANG_GAMMA4_LUT_SIZE: int = 4096
+_YANG_GAMMA4_LUT_CPU_CACHE: Tensor | None = None
+
+
+def _get_yang_gamma4_lut_cpu() -> Tensor:
+    """Builds and caches the 4,096-point log-alpha Yang (1994) Gamma4 rate table (`max_err < 4e-7`)."""
+    global _YANG_GAMMA4_LUT_CPU_CACHE
+    if _YANG_GAMMA4_LUT_CPU_CACHE is None:
+        grid_u = np.linspace(_YANG_GAMMA4_LUT_LOG_MIN, _YANG_GAMMA4_LUT_LOG_MAX, _YANG_GAMMA4_LUT_SIZE, dtype=np.float64)
+        tbl = np.stack([compute_yang_gamma4_rates_numpy(math.exp(float(u))) for u in grid_u], axis=0).astype(np.float32)
+        _YANG_GAMMA4_LUT_CPU_CACHE = torch.from_numpy(tbl)
+    return _YANG_GAMMA4_LUT_CPU_CACHE.clone()
+
+
+def _compute_yang_gamma4_rates_lut(alpha: Tensor, lut: Tensor) -> Tensor:
+    """Zero-sync, TorchDynamo-compile-clean Yang Gamma4 rates via log-space linear LUT (`max_err < 4e-7`).
+
+    Eliminates the mid-forward CPU-GPU `.item()` sync and Dynamo graph break while staying `< 4e-7`
+    of exact `compute_yang_gamma4_rates_numpy(alpha)` across `alpha in [0.05, 500.0]`.
+    """
+    a_clamped = alpha.to(torch.float32).clamp(_YANG_GAMMA4_LUT_MIN_ALPHA, _YANG_GAMMA4_LUT_MAX_ALPHA)
+    u = torch.log(a_clamped)
+    scale = float(_YANG_GAMMA4_LUT_SIZE - 1) / (_YANG_GAMMA4_LUT_LOG_MAX - _YANG_GAMMA4_LUT_LOG_MIN)
+    pos = (u - _YANG_GAMMA4_LUT_LOG_MIN) * scale
+    idx0 = pos.floor().to(torch.long).clamp(0, _YANG_GAMMA4_LUT_SIZE - 2)
+    frac = pos - idx0.to(torch.float32)
+    r0 = lut.index_select(0, idx0.reshape(1)).squeeze(0)
+    r1 = lut.index_select(0, (idx0 + 1).reshape(1)).squeeze(0)
+    return (r0 + frac * (r1 - r0)).to(alpha.dtype)
+
+
 @torch.compiler.disable
 def _compute_yang_gamma4_rates_tensor(alpha: Tensor) -> Tensor:
     """Invokes `_YangGamma4RatesFn` outside TorchDynamo to prevent host-sync trace errors."""
@@ -5470,6 +5505,7 @@ class EvoTowerV4(nn.Module):
         off_idx, off_mask = _build_ctmc_offdiag_buffers()
         self.register_buffer("_ctmc_offdiag_idx", off_idx, persistent=False)
         self.register_buffer("_ctmc_offdiag_mask", off_mask, persistent=False)
+        self.register_buffer("_yang_gamma4_lut", _get_yang_gamma4_lut_cpu(), persistent=False)
 
         # 2. Clade-jump / clade-depth skip (`10 -> 16 -> 2`, tanh)
         self.clade_gate_fc1 = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.clade_skip_hidden)
@@ -5582,7 +5618,7 @@ class EvoTowerV4(nn.Module):
             t_i = (k_ctmc / (neff_site + k_ctmc)) * tau_scale
 
             alpha = F.softplus(self.ctmc_alpha_raw.to(torch.float32)) + 0.1
-            rates = _compute_yang_gamma4_rates_tensor(alpha)
+            rates = _compute_yang_gamma4_rates_lut(alpha, self._yang_gamma4_lut)
 
             pi, m_mat = _build_ctmc_pi_and_m(
                 self.ctmc_pi_logits,

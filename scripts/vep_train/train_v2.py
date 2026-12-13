@@ -1305,6 +1305,26 @@ def zeropower_via_newtonschulz5(g: Tensor, steps: int = 5) -> Tensor:
     return x.to(g.dtype)
 
 
+def zeropower_via_newtonschulz5_batched(g_batch: Tensor, steps: int = 5) -> Tensor:
+    """Batched `[B, m, n]` quintic Newton-Schulz orthogonalization via `torch.bmm` (exact mirror of 2D)."""
+    assert g_batch.ndim == 3
+    a, b, c = 3.4445, -4.7750, 2.0315
+    work_dtype = torch.bfloat16 if g_batch.is_cuda else torch.float32
+    x = g_batch.to(work_dtype)
+    transposed = x.shape[1] > x.shape[2]
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+    norms = x.flatten(1).norm(dim=1).view(-1, 1, 1)
+    x = x / (norms + 1.0e-7)
+    for _ in range(int(steps)):
+        a_mat = torch.bmm(x, x.transpose(1, 2))
+        b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
+        x = a * x + torch.bmm(b_mat, x)
+    if transposed:
+        x = x.transpose(1, 2).contiguous()
+    return x.to(g_batch.dtype)
+
+
 def partition_params_for_muon(
     model: nn.Module,
 ) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
@@ -1452,6 +1472,7 @@ class MuonWithAdamW(torch.optim.Optimizer):
                 mom = float(group["momentum"])
                 nesterov = bool(group["nesterov"])
                 ns_steps = int(group["ns_steps"])
+                buckets: dict[tuple[torch.device, torch.dtype, tuple[int, int]], list[tuple[Tensor, Tensor, Tensor]]] = {}
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -1460,16 +1481,25 @@ class MuonWithAdamW(torch.optim.Optimizer):
                     if "momentum_buffer" not in st:
                         st["momentum_buffer"] = torch.zeros_like(g)
                     buf = st["momentum_buffer"]
-                    buf.mul_(mom).add_(g)
-                    u = g.add(buf, alpha=mom) if nesterov else buf
-                    u = zeropower_via_newtonschulz5(u, steps=ns_steps)
-                    rms_scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
+                    buckets.setdefault((p.device, p.dtype, (int(p.shape[0]), int(p.shape[1]))), []).append((p, g, buf))
+                for (_dev, p_dtype, shape_mn), items in buckets.items():
+                    ps = [it[0] for it in items]
+                    gs = [it[1] for it in items]
+                    bufs = [it[2] for it in items]
+                    torch._foreach_mul_(bufs, mom)
+                    torch._foreach_add_(bufs, gs)
+                    us = torch._foreach_add(gs, bufs, alpha=mom) if nesterov else bufs
+                    u_stack = torch.stack(us, dim=0)
+                    u_ortho = zeropower_via_newtonschulz5_batched(u_stack, steps=ns_steps)
+                    u_updates = [t.to(p_dtype) for t in u_ortho.unbind(0)]
+                    rms_scale = math.sqrt(max(1.0, float(shape_mn[0]) / float(shape_mn[1])))
                     if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(u.to(p.dtype), alpha=-lr * rms_scale)
+                        torch._foreach_mul_(ps, 1.0 - lr * wd)
+                    torch._foreach_add_(ps, u_updates, alpha=-lr * rms_scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = float(group["eps"])
+                adam_buckets: dict[tuple[torch.device, torch.dtype, int], list[tuple[Tensor, Tensor, Tensor, Tensor]]] = {}
                 for p in group["params"]:
                     if p.grad is None:
                         continue
@@ -1481,16 +1511,31 @@ class MuonWithAdamW(torch.optim.Optimizer):
                         st["exp_avg_sq"] = torch.zeros_like(g)
                     st["step"] += 1
                     step_t = int(st["step"])
-                    exp_avg = st["exp_avg"]
-                    exp_avg_sq = st["exp_avg_sq"]
-                    exp_avg.mul_(beta1).add_(g, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    adam_buckets.setdefault((p.device, p.dtype, step_t), []).append(
+                        (p, g, st["exp_avg"], st["exp_avg_sq"])
+                    )
+                for (_dev, p_dtype, step_t), items in adam_buckets.items():
+                    ps = [it[0] for it in items]
+                    gs = [it[1] for it in items]
+                    exp_avgs = [it[2] for it in items]
+                    exp_avg_sqs = [it[3] for it in items]
+                    torch._foreach_mul_(exp_avgs, beta1)
+                    torch._foreach_add_(exp_avgs, gs, alpha=1.0 - beta1)
+                    torch._foreach_mul_(exp_avg_sqs, beta2)
+                    torch._foreach_addcmul_(exp_avg_sqs, gs, gs, value=1.0 - beta2)
                     bc1 = 1.0 - (beta1**step_t)
                     bc2 = 1.0 - (beta2**step_t)
                     if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    p.addcdiv_(exp_avg.to(p.dtype), denom.to(p.dtype), value=-lr / bc1)
+                        torch._foreach_mul_(ps, 1.0 - lr * wd)
+                    denoms = torch._foreach_sqrt(exp_avg_sqs)
+                    torch._foreach_div_(denoms, math.sqrt(bc2))
+                    torch._foreach_add_(denoms, eps)
+                    if p_dtype == torch.float32:
+                        torch._foreach_addcdiv_(ps, exp_avgs, denoms, value=-lr / bc1)
+                    else:
+                        ea_cast = [t.to(p_dtype) for t in exp_avgs]
+                        dn_cast = [t.to(p_dtype) for t in denoms]
+                        torch._foreach_addcdiv_(ps, ea_cast, dn_cast, value=-lr / bc1)
         return loss
 
 
