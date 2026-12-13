@@ -10,6 +10,7 @@
 //! entropy (`>= 0.50 bits`, `INV-W4C-POLYALA-ENTROPY-4`) + Szymkiewicz–Simpson `< 80%`
 //! containment-redundancy / self-hit exclusion.
 
+use crate::reader::conservation::compute_ekeberg_weights_and_neff;
 use crate::reader::epistasis_pool::{
     POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT, POOLED_EPISTASIS_EXCISED_MAX_HOST_CENTROID_LEN,
     POOLED_EPISTASIS_EXCISED_MAX_QUERY_LEN,
@@ -170,8 +171,13 @@ pub struct StructuralMsaRetrievalResult {
     pub resolved_3d_ca_coords: Option<Vec<Option<[f32; 3]>>>,
 }
 
-/// Strictly monotonic linear `TM-score -> weight multiplier` mapping in `[0.20, 0.50]`
+/// Conservative engineering linear `TM-score -> weight multiplier` discount in `[0.20, 0.50]`
 /// (`0.20` at `TM = 0.50`, `0.50` at `TM = 1.00`, fail-closed `0.20` on non-finite input).
+///
+/// This is a locally tuned conservative down-weighting heuristic (not a peer-reviewed thermodynamic
+/// or phylogenetic weight) ensuring remote 3D structural analogs (`TM >= 0.50`) augment shallow
+/// sequence pools without outweighing direct sequence homologs (`1.0`) in downstream DCA/epistasis
+/// site-frequency estimates.
 #[inline]
 #[must_use]
 pub fn structural_row_weight_multiplier(tm_score: f32) -> f32 {
@@ -626,6 +632,120 @@ fn prefetch_and_verify_stage3_candidates<S: VaultStorage>(
     verified
 }
 
+/// Computes the genuine post-augmentation Ekeberg-reweighted effective depth (`post_neff`)
+/// matching `epistasis_pool.rs` bit-for-bit (`INV-3DI-STRUCTURAL-MSA-AUG-1`):
+/// - When `existing_flat_msa` supplies `valid_existing_rows > 0` full-width rows, merges those
+///   sequence rows (multiplier `1.0`) with `rows.flat_aa` (per-row `rows.weight_multipliers[r]`)
+///   and evaluates [`compute_ekeberg_weights_and_neff`].
+/// - When `valid_existing_rows == 0 && pre_neff == 0.0` (true zero-sequence orphan), pins encoded
+///   `anchor_residues` as row `0` (multiplier `1.0`) ahead of `rows.flat_aa` before Ekeberg
+///   reweighting, matching `epistasis_pool.rs` and guaranteeing physically valid `post_neff >= 1.0`.
+/// - When `valid_existing_rows == 0 && pre_neff > 0.0` (caller supplied precomputed `pre_neff`
+///   without raw sequence rows), evaluates Ekeberg weights over `rows.flat_aa` scaled by
+///   `rows.weight_multipliers` and adds `pre_neff`.
+#[must_use]
+fn compute_augmented_effective_neff(
+    anchor_residues: &[Residue],
+    existing_flat_msa: &[u8],
+    existing_n_rows: usize,
+    pre_neff: f32,
+    rows: &AugmentedStructuralRows,
+) -> f32 {
+    let anchor_len = anchor_residues.len();
+    if anchor_len == 0 || rows.n_rows == 0 {
+        return pre_neff;
+    }
+    let valid_existing_rows = existing_n_rows.min(existing_flat_msa.len() / anchor_len);
+    let struct_rows = rows.n_rows.min(rows.flat_aa.len() / anchor_len);
+    if struct_rows == 0 {
+        return pre_neff;
+    }
+    let struct_bytes = &rows.flat_aa[..struct_rows * anchor_len];
+
+    if valid_existing_rows > 0 {
+        let total_rows = valid_existing_rows + struct_rows;
+        let mut combined = Vec::with_capacity(total_rows * anchor_len);
+        combined.extend_from_slice(&existing_flat_msa[..valid_existing_rows * anchor_len]);
+        combined.extend_from_slice(struct_bytes);
+        let ekeberg = compute_ekeberg_weights_and_neff(&combined, total_rows, anchor_len);
+        let mut total_neff = 0.0f32;
+        for (r, &w_ek) in ekeberg.weights.iter().enumerate() {
+            let mult = if r < valid_existing_rows {
+                1.0
+            } else {
+                rows.weight_multipliers
+                    .get(r - valid_existing_rows)
+                    .copied()
+                    .unwrap_or(0.20)
+            };
+            total_neff += w_ek * mult;
+        }
+        return total_neff;
+    }
+
+    if pre_neff == 0.0 {
+        let total_rows = 1 + struct_rows;
+        let mut combined = Vec::with_capacity(total_rows * anchor_len);
+        combined.extend(
+            anchor_residues
+                .iter()
+                .map(|r| r.as_u8().min(FLAT_MSA_GAP_BYTE)),
+        );
+        combined.extend_from_slice(struct_bytes);
+        let ekeberg = compute_ekeberg_weights_and_neff(&combined, total_rows, anchor_len);
+        let mut total_neff = 0.0f32;
+        for (r, &w_ek) in ekeberg.weights.iter().enumerate() {
+            let mult = if r == 0 {
+                1.0
+            } else {
+                rows.weight_multipliers.get(r - 1).copied().unwrap_or(0.20)
+            };
+            total_neff += w_ek * mult;
+        }
+        return total_neff;
+    }
+
+    let ekeberg = compute_ekeberg_weights_and_neff(struct_bytes, struct_rows, anchor_len);
+    let struct_neff: f32 = ekeberg
+        .weights
+        .iter()
+        .enumerate()
+        .map(|(r, &w_ek)| w_ek * rows.weight_multipliers.get(r).copied().unwrap_or(0.20))
+        .sum();
+    pre_neff + struct_neff
+}
+
+#[must_use]
+fn build_augmented_outcome(
+    anchor_residues: &[Residue],
+    existing_flat_msa: &[u8],
+    existing_n_rows: usize,
+    pre_neff: f32,
+    rows: &AugmentedStructuralRows,
+) -> StructuralAugmentationOutcome {
+    if rows.n_rows == 0 {
+        return StructuralAugmentationOutcome::NoFoldPureHomologsFound;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "rows.n_rows <= max_augmented_rows (128) fits losslessly in f32"
+    )]
+    let mean_tm = rows.tm_scores.iter().copied().sum::<f32>() / (rows.n_rows as f32);
+    let post_neff = compute_augmented_effective_neff(
+        anchor_residues,
+        existing_flat_msa,
+        existing_n_rows,
+        pre_neff,
+        rows,
+    );
+    StructuralAugmentationOutcome::Augmented {
+        pre_neff,
+        post_neff,
+        added_rows: rows.n_rows,
+        mean_tm_score: mean_tm,
+    }
+}
+
 fn abstained_retrieval(outcome: StructuralAugmentationOutcome) -> StructuralMsaRetrievalResult {
     StructuralMsaRetrievalResult {
         rows: AugmentedStructuralRows::default(),
@@ -727,21 +847,13 @@ pub fn retrieve_structural_msa_homologs<S: VaultStorage>(
         config,
     );
     let rows = collect_verified_structural_rows(verified, config.max_augmented_rows);
-    let outcome = if rows.n_rows == 0 {
-        StructuralAugmentationOutcome::NoFoldPureHomologsFound
-    } else {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "rows.n_rows <= max_augmented_rows (128) fits losslessly in f32"
-        )]
-        let mean_tm = rows.tm_scores.iter().copied().sum::<f32>() / (rows.n_rows as f32);
-        StructuralAugmentationOutcome::Augmented {
-            pre_neff,
-            post_neff: pre_neff,
-            added_rows: rows.n_rows,
-            mean_tm_score: mean_tm,
-        }
-    };
+    let outcome = build_augmented_outcome(
+        anchor_residues,
+        existing_flat_msa,
+        existing_n_rows,
+        pre_neff,
+        &rows,
+    );
     StructuralMsaRetrievalResult {
         rows,
         outcome,
@@ -972,14 +1084,10 @@ mod tests {
         // 1. Deep family (`pre_neff >= 30.0`) and non-finite/negative Neff fail closed immediately.
         for bad_neff in [45.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
             let res = retrieve_structural_msa_homologs(&anchor, &[], 0, bad_neff, false, &input);
-            assert!(
-                matches!(
-                    res.outcome,
-                    StructuralAugmentationOutcome::SkippedAlreadyDeep { .. }
-                ),
-                "expected fail-closed SkippedAlreadyDeep for pre_neff={bad_neff}, got {:?}",
-                res.outcome
-            );
+            assert!(matches!(
+                res.outcome,
+                StructuralAugmentationOutcome::SkippedAlreadyDeep { .. }
+            ));
             assert_eq!(res.rows.n_rows, 0);
         }
 
@@ -997,22 +1105,19 @@ mod tests {
         // 3. Shallow family (`pre_neff = 2.0`): SELF_FULL, SELF_TRUNC, and POLY_ALA are all
         //    rejected; ONLY REMOTE_FOLD survives with TM >= 0.50, lDDT >= 0.40, and mult in [0.20, 0.50].
         let shallow = retrieve_structural_msa_homologs(&anchor, &[], 0, 2.0, false, &input);
-        assert_eq!(
-            shallow.rows.n_rows, 1,
-            "expected strictly 1 remote fold-pure homolog, outcome={:?}",
-            shallow.outcome
-        );
+        assert_eq!(shallow.rows.n_rows, 1);
         assert!(matches!(
             shallow.outcome,
-            StructuralAugmentationOutcome::Augmented { added_rows: 1, .. }
+            StructuralAugmentationOutcome::Augmented {
+                added_rows: 1,
+                pre_neff,
+                post_neff,
+                ..
+            } if post_neff > pre_neff + 0.19
         ));
         assert!(shallow.rows.tm_scores[0] >= 0.50);
         assert!(shallow.rows.lddts[0] >= 0.40);
-        assert!(
-            (0.20..=0.50).contains(&shallow.rows.weight_multipliers[0]),
-            "multiplier out of [0.20, 0.50]: {}",
-            shallow.rows.weight_multipliers[0]
-        );
+        assert!((0.20..=0.50).contains(&shallow.rows.weight_multipliers[0]));
         assert!(shallow.resolved_3d_ca_coords.is_some());
 
         // 4. When REMOTE_FOLD is already present in `existing_flat_msa`, Phase 3a pre-filters all
@@ -1029,6 +1134,66 @@ mod tests {
             StructuralAugmentationOutcome::NoFoldPureHomologsFound
         );
         assert!(all_redundant.resolved_3d_ca_coords.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_structural_msa_aug_post_neff_seeded_and_orphan_parity() -> anyhow::Result<()> {
+        let query_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let remote_seq = "LRSVYVTNKKDITFLKTHYTRKMDDRIGMIDIQTPVLTRIGNGTRENMTQ";
+        let anchor = residues_from_str(query_seq);
+        let atoms50 = synthetic_helix_atoms(&anchor);
+        let (_dir, p3d) = build_synthetic_p3d(&[SyntheticP3dChain {
+            accession: "REMOTE_FOLD",
+            seq: remote_seq,
+            atoms: atoms50.clone(),
+            source: StructureSource::WwPdb,
+            quality_q: Vec::new(),
+        }])?;
+        let ev = Query3dStructureEvidence {
+            residues: Cow::Borrowed(&anchor),
+            atoms0: Cow::Borrowed(&atoms50),
+            gap_runs: Cow::Borrowed(&[]),
+            quality_q: Cow::Borrowed(&[]),
+            is_experimental: true,
+            precomputed_3di: None,
+        };
+        let input = StructuralMsaAugInput {
+            p3d: &p3d,
+            query_3d: Query3dEvidenceSource::Precomputed(ev),
+            config: StructuralMsaAugConfig::default(),
+        };
+
+        let anchor_bytes: Vec<u8> = anchor
+            .iter()
+            .map(|r| r.as_u8().min(FLAT_MSA_GAP_BYTE))
+            .collect();
+        let seeded =
+            retrieve_structural_msa_homologs(&anchor, &anchor_bytes, 1, 1.0, false, &input);
+        let orphan = retrieve_structural_msa_homologs(&anchor, &[], 0, 0.0, false, &input);
+        match (seeded.outcome, orphan.outcome) {
+            (
+                StructuralAugmentationOutcome::Augmented {
+                    post_neff: seeded_post,
+                    ..
+                },
+                StructuralAugmentationOutcome::Augmented {
+                    post_neff: orphan_post,
+                    ..
+                },
+            ) => {
+                let expected = 1.0 + seeded.rows.weight_multipliers[0];
+                assert!(
+                    (seeded_post - expected).abs() < 1e-5,
+                    "seeded post_neff ({seeded_post}) must match exact Ekeberg weighted sum ({expected})"
+                );
+                assert!(
+                    (seeded_post - orphan_post).abs() < 1e-6,
+                    "zero-sequence orphan must pin anchor_residues as row 0 ({seeded_post} vs {orphan_post})"
+                );
+            }
+            other => panic!("expected Augmented for seeded & orphan, got {other:?}"),
+        }
         Ok(())
     }
 }

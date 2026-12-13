@@ -2,7 +2,8 @@
 //! Correspondence Refinement (`pvault_storage::p3d::train_3di::corpus_join`).
 
 use super::cath::{
-    ChainExclusionReason, TrainingExclusionSet, ZeroLeakageStats, positive_pfam_probe_stems,
+    ChainExclusionReason, SeqHomologyScreenScratch, TrainingExclusionSet, ZeroLeakageStats,
+    positive_pfam_probe_stems,
 };
 use super::{
     CandidateDomainPair, DOMAIN_PAIR_CHUNK_SIZE, DomainPairOrigin, HomologousDescriptorPair,
@@ -25,7 +26,7 @@ use pvault_storage::p3d::format::{P3dCanonicalSpan, P3dPinnedIndexView};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroU32;
@@ -163,6 +164,7 @@ struct AtomicExclusionCounters {
     uniprot: AtomicUsize,
     seq_hash: AtomicUsize,
     cath_val: AtomicUsize,
+    cath_test: AtomicUsize,
 }
 
 impl AtomicExclusionCounters {
@@ -172,6 +174,7 @@ impl AtomicExclusionCounters {
             uniprot: AtomicUsize::new(0),
             seq_hash: AtomicUsize::new(0),
             cath_val: AtomicUsize::new(0),
+            cath_test: AtomicUsize::new(0),
         }
     }
 
@@ -189,6 +192,11 @@ impl AtomicExclusionCounters {
             ChainExclusionReason::HeldOutCathValChain => {
                 self.cath_val.fetch_add(1, Ordering::Relaxed);
             }
+            ChainExclusionReason::HeldOutCathTestChain => {
+                self.cath_test.fetch_add(1, Ordering::Relaxed);
+            }
+            ChainExclusionReason::ExcludedPfamFamilyOrClan
+            | ChainExclusionReason::ExcludedSeqHomology30Pct => {}
         }
     }
 
@@ -197,6 +205,7 @@ impl AtomicExclusionCounters {
         stats.excluded_p3d_chains_by_uniprot += self.uniprot.load(Ordering::Relaxed);
         stats.excluded_p3d_chains_by_seq_hash += self.seq_hash.load(Ordering::Relaxed);
         stats.excluded_cath_val_chains += self.cath_val.load(Ordering::Relaxed);
+        stats.excluded_cath_test_chains += self.cath_test.load(Ordering::Relaxed);
     }
 }
 
@@ -368,17 +377,166 @@ fn scan_vault_primary_and_secondary_joins(
     all_refs
 }
 
-/// Joins `.p3d` chains (predicted chains with `mean_plddt >= min_plddt` and experimental chains with
-/// `resolution <= 3.5 Å` or NMR) against one or more Pfam `.pvault` readers, strictly filtering out
-/// every chain rejected by `exclusions` (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`) and grouping joined domain
-/// slices by canonical Pfam family accession (`PFxxxxx`).
-pub fn join_p3d_with_pfam_vaults_filtered(
+const MAX_DOMAINS_PER_PFAM_FAMILY: usize = 24;
+
+/// Discovers all Pfam families mapped to any held-out `Validation + Test` CATH chain (or bare
+/// `UniProt` AC in `exclusions.excluded_uniprot_acs`) across `pfam_vaults`, then computes the full
+/// transitive Pfam-Clan closure via `pfam_to_clan` (`INV-3DI-TRAIN-PFAM-CLAN-EXCLUSION-2`).
+fn discover_blocked_pfam_families_and_clans<S: std::hash::BuildHasher>(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pfam_vaults: &[VaultReader<LocalMmapStorage>],
+    pfam_to_clan: &HashMap<String, String, S>,
+    exclusions: &TrainingExclusionSet,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut blocked_families: HashSet<String> = exclusions.excluded_pfam_families.clone();
+    let mut blocked_clans: HashSet<String> = exclusions.excluded_pfam_clans.clone();
+
+    let p3d_meta = p3d.metadata();
+    let mut probe_stems: HashSet<String> =
+        HashSet::with_capacity(exclusions.excluded_uniprot_acs.len() + 64);
+    for ac in &exclusions.excluded_uniprot_acs {
+        if !ac.is_empty() {
+            probe_stems.insert(ac.clone());
+        }
+    }
+    for &cid in exclusions
+        .held_out_val_chains
+        .iter()
+        .chain(exclusions.held_out_test_chains.iter())
+    {
+        if let Some(sid) = pvault_core::types::SeqId::new(cid.get())
+            && let Ok(acc) = p3d_meta.get_accession(sid)
+        {
+            let (p_main, p_entry) = positive_pfam_probe_stems(&acc);
+            if !p_main.is_empty() {
+                probe_stems.insert(p_main.to_owned());
+            }
+            if let Some(e) = p_entry
+                && !e.is_empty()
+            {
+                probe_stems.insert(e.to_owned());
+            }
+        }
+        if let Some(sec) = p3d.secondary_accession(cid) {
+            let (p_sec, p_entry) = positive_pfam_probe_stems(sec);
+            if !p_sec.is_empty() {
+                probe_stems.insert(p_sec.to_owned());
+            }
+            if let Some(e) = p_entry
+                && !e.is_empty()
+            {
+                probe_stems.insert(e.to_owned());
+            }
+        }
+    }
+
+    if !probe_stems.is_empty() {
+        let mut sorted_stems: Vec<String> = probe_stems.into_iter().collect();
+        sorted_stems.sort_unstable();
+        for vault in pfam_vaults {
+            let v_view = vault.index_view();
+            let v_meta = vault.metadata();
+            let mut cursor = SortedStemJoinCursor::new(v_meta);
+            for stem in &sorted_stems {
+                cursor.scan_stem_matches(stem, DOMAIN_SCAN_LIMIT, |stem_entry| {
+                    let pa = stem_entry.to_domain_query();
+                    if pa.stem_without_range != stem.as_str() && pa.bare_accession != stem.as_str()
+                    {
+                        return;
+                    }
+                    if let Some(cid) = v_view.cluster_id_for_seq(stem_entry.seq_id)
+                        && let Some((_, fam_cow)) = vault.family_for_cluster(cid)
+                    {
+                        let fam_stem = fam_cow.split('.').next().unwrap_or(&fam_cow);
+                        if !fam_stem.is_empty() {
+                            blocked_families.insert(fam_stem.to_owned());
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    for fam in &blocked_families {
+        if let Some(clan) = pfam_to_clan.get(fam) {
+            blocked_clans.insert(clan.clone());
+        }
+    }
+    if !blocked_clans.is_empty() {
+        for (fam, clan) in pfam_to_clan {
+            if blocked_clans.contains(clan) {
+                blocked_families.insert(fam.clone());
+            }
+        }
+    }
+    (blocked_families, blocked_clans)
+}
+
+fn screen_and_cap_family_domains(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    mut list: Vec<JoinedPfamDomainRef>,
+    exclusions: &TrainingExclusionSet,
+    scratch: &mut SeqHomologyScreenScratch,
+    excluded_homolog_counter: &AtomicUsize,
+) -> Vec<JoinedPfamDomainRef> {
+    list.sort_unstable_by(|a, b| {
+        b.is_centroid
+            .cmp(&a.is_centroid)
+            .then_with(|| a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid))
+            .then_with(|| a.priority_key.cmp(&b.priority_key))
+            .then_with(|| a.p3d_chain_id.get().cmp(&b.p3d_chain_id.get()))
+    });
+    if !exclusions.has_seq_homology_index() {
+        list.truncate(MAX_DOMAINS_PER_PFAM_FAMILY);
+        return list;
+    }
+
+    let mut kept = Vec::with_capacity(list.len().min(MAX_DOMAINS_PER_PFAM_FAMILY));
+    for dom in list {
+        if kept.len() >= MAX_DOMAINS_PER_PFAM_FAMILY {
+            break;
+        }
+        let Ok(full_res) = p3d.unpack_chain_residues(dom.p3d_chain_id) else {
+            continue;
+        };
+        let start = usize::from(dom.dom_start0);
+        let end = start.saturating_add(usize::from(dom.dom_len));
+        let Some(slice) = full_res.get(start..end) else {
+            continue;
+        };
+        if exclusions.is_slice_hash_excluded(SeqHash64::compute(slice))
+            || exclusions.is_sequence_homologous_to_held_out(slice, scratch)
+        {
+            excluded_homolog_counter.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        kept.push(dom);
+    }
+    kept
+}
+
+/// Joins `.p3d` chains (predicted chains with `mean_plddt >= min_plddt` and experimental chains with
+/// `resolution <= 3.5 Å` or NMR) against one or more Pfam `.pvault` readers, enforcing the full
+/// 4-stage zero-leakage exclusion pipeline (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`,
+/// `INV-3DI-TRAIN-PFAM-CLAN-EXCLUSION-2`):
+/// 1. Held-out `Validation + Test` Pfam-family discovery & transitive `pfam_to_clan` closure;
+/// 2. Chain-level exact exclusion (`pdb4`, `UniProt` AC, `SeqHash64`, `Val`/`Test` chain IDs);
+/// 3. Pfam-family and Clan-closure rejection;
+/// 4. Priority-ordered bounded `24`-domain-per-family diagonal-banded `>= 30%`-ID sequence-homology
+///    screening against all held-out `Validation + Test` CATH domain slices.
+pub fn join_p3d_with_pfam_vaults_filtered<S: std::hash::BuildHasher>(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pfam_vaults: &[VaultReader<LocalMmapStorage>],
+    pfam_to_clan: &HashMap<String, String, S>,
     min_plddt: u8,
     exclusions: &TrainingExclusionSet,
     stats: &mut ZeroLeakageStats,
 ) -> HashMap<String, Vec<JoinedPfamDomainRef>> {
+    let (blocked_families, blocked_clans) =
+        discover_blocked_pfam_families_and_clans(p3d, pfam_vaults, pfam_to_clan, exclusions);
+    stats.excluded_pfam_families = blocked_families.len();
+    stats.excluded_pfam_clans = blocked_clans.len();
+
     let mut family_domains: HashMap<String, Vec<JoinedPfamDomainRef>> =
         HashMap::with_capacity(16_384);
 
@@ -400,6 +558,14 @@ pub fn join_p3d_with_pfam_vaults_filtered(
             if fam_stem.is_empty() {
                 continue;
             }
+            if blocked_families.contains(fam_stem)
+                || pfam_to_clan
+                    .get(fam_stem)
+                    .is_some_and(|c| blocked_clans.contains(c))
+            {
+                stats.excluded_p3d_chains_by_pfam_or_clan += 1;
+                continue;
+            }
             let list = family_domains.entry(fam_stem.to_owned()).or_default();
             // Deduplicate identical (p3d_chain_id, dom_start0, dom_len) across seed and full
             if !list.iter().any(|existing| {
@@ -412,20 +578,23 @@ pub fn join_p3d_with_pfam_vaults_filtered(
         }
     }
 
-    for list in family_domains.values_mut() {
-        list.sort_unstable_by(|a, b| {
-            b.is_centroid
-                .cmp(&a.is_centroid)
-                .then_with(|| a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid))
-                .then_with(|| a.priority_key.cmp(&b.priority_key))
-                .then_with(|| a.p3d_chain_id.get().cmp(&b.p3d_chain_id.get()))
-        });
-        if list.len() > 24 {
-            list.truncate(24);
-        }
-    }
-
-    family_domains
+    let excluded_homolog_counter = AtomicUsize::new(0);
+    let screened: HashMap<String, Vec<JoinedPfamDomainRef>> = family_domains
+        .into_par_iter()
+        .map_init(SeqHomologyScreenScratch::new, |scratch, (fam, list)| {
+            let kept = screen_and_cap_family_domains(
+                p3d,
+                list,
+                exclusions,
+                scratch,
+                &excluded_homolog_counter,
+            );
+            (fam, kept)
+        })
+        .filter(|(_, kept)| !kept.is_empty())
+        .collect();
+    stats.excluded_p3d_chains_by_seq_homology += excluded_homolog_counter.load(Ordering::Relaxed);
+    screened
 }
 
 /// Joins `.p3d` chains against Pfam `.pvault` readers with an empty [`TrainingExclusionSet`]
@@ -436,8 +605,16 @@ pub fn join_p3d_with_pfam_vaults(
     min_plddt: u8,
 ) -> HashMap<String, Vec<JoinedPfamDomainRef>> {
     let empty_excl = TrainingExclusionSet::default();
+    let empty_clans: HashMap<String, String> = HashMap::new();
     let mut stats = ZeroLeakageStats::default();
-    join_p3d_with_pfam_vaults_filtered(p3d, pfam_vaults, min_plddt, &empty_excl, &mut stats)
+    join_p3d_with_pfam_vaults_filtered(
+        p3d,
+        pfam_vaults,
+        &empty_clans,
+        min_plddt,
+        &empty_excl,
+        &mut stats,
+    )
 }
 
 fn sample_within_family_pairs<S1: std::hash::BuildHasher>(

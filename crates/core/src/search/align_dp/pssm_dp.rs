@@ -491,41 +491,26 @@ impl ProjectedSeedMsa {
     }
 
     /// Computes normalized Henikoff & Henikoff (1994) position-based sequence weights scaled by
-    /// `1 + 0.25 * ilog2(weight_member_count)` (`INV-PSSM-HENIKOFF-1`) alongside per-row mean
-    /// canonical column diversity $\bar{R}_s$ (Altschul et al. 1997 / Schäffer et al. 2001) in
-    /// $O(L \cdot S)$ (`INV-PSSM-NEFF-LINEAR-2`).
+    /// `1 + 0.25 * ilog2(weight_member_count)` (`INV-PSSM-HENIKOFF-1`) in $O(L \cdot S)$.
     ///
-    /// Index `0` of `weights` is the query sequence; indices `1..=row_meta.len()` correspond to kept rows.
-    /// `seed_mean_diversity` has length `row_meta.len()`.
-    fn compute_sequence_weights_and_diversity(&self, query: &[Residue]) -> (Vec<f32>, Vec<f32>) {
+    /// Index `0` of the returned vector is the query sequence; indices `1..=row_meta.len()`
+    /// correspond to kept rows.
+    fn compute_sequence_weights(&self, query: &[Residue]) -> Vec<f32> {
         let q_len = query.len();
         let n_rows = self.row_meta.len();
         let n_seqs = n_rows + 1;
         let mut henikoff_accum = vec![0.0f32; n_seqs];
         let mut aligned_cols = vec![0u32; n_seqs];
-        let mut col_canon_diversity = vec![0u8; q_len];
 
         for (qi, &q_res) in query.iter().enumerate() {
             let mut c_col = [0u16; Residue::COUNT];
             let q_aa = q_res.as_usize();
             c_col[q_aa] = 1;
-            let mut canon_mask = if q_aa < 20 { 1u32 << q_aa } else { 0u32 };
             for s_idx in 0..n_rows {
-                let aa = self.aligned_aa[s_idx * q_len + qi];
-                let aa_u = aa as usize;
+                let aa_u = usize::from(self.aligned_aa[s_idx * q_len + qi]);
                 if aa_u < Residue::COUNT {
                     c_col[aa_u] = c_col[aa_u].saturating_add(1);
-                    if aa_u < 20 {
-                        canon_mask |= 1u32 << aa_u;
-                    }
                 }
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "canon_mask has at most 20 bits set, so count_ones() <= 20 fits in u8"
-            )]
-            {
-                col_canon_diversity[qi] = canon_mask.count_ones() as u8;
             }
             let r_col: u16 = c_col.iter().map(|&c| u16::from(c > 0)).sum();
             if r_col == 0 {
@@ -536,9 +521,9 @@ impl ProjectedSeedMsa {
             aligned_cols[0] += 1;
 
             for s_idx in 0..n_rows {
-                let aa = self.aligned_aa[s_idx * q_len + qi];
-                if (aa as usize) < Residue::COUNT {
-                    let count_aa = c_col[aa as usize];
+                let aa_u = usize::from(self.aligned_aa[s_idx * q_len + qi]);
+                if aa_u < Residue::COUNT {
+                    let count_aa = c_col[aa_u];
                     henikoff_accum[s_idx + 1] += 1.0 / (r_f32 * f32::from(count_aa));
                     aligned_cols[s_idx + 1] += 1;
                 }
@@ -575,25 +560,120 @@ impl ProjectedSeedMsa {
                 *w_slot *= scale;
             }
         }
+        weights
+    }
 
-        // Per-row mean canonical column diversity across each row's aligned canonical columns.
-        let mut seed_mean_diversity = vec![1.0f32; n_rows];
-        for (s_idx, mean_slot) in seed_mean_diversity.iter_mut().enumerate() {
-            let row = &self.aligned_aa[s_idx * q_len..(s_idx + 1) * q_len];
-            let mut sum_r = 0u32;
-            let mut cnt_r = 0u32;
-            for (&aa, &r_col) in row.iter().zip(&col_canon_diversity) {
-                if aa < 20 && r_col > 0 {
-                    sum_r += u32::from(r_col);
-                    cnt_r += 1;
-                }
-            }
-            if cnt_r > 0 {
-                *mean_slot = (sum_r as f32) / (cnt_r as f32);
+    /// Computes exact Altschul et al. (1997) / Schäffer et al. (2001) per-column reduced-MSA
+    /// independent observation counts `N_c` in `[1.0, min(20.0, |S_c| + 1)]` via an $O(L \cdot S)$
+    /// aligned-extent sweep line (`INV-PSSM-NEFF-LINEAR-2`).
+    ///
+    /// For each column `c`, let `S_c = { s | row_start[s] <= c <= row_end[s] }` be the set of
+    /// homolog rows spanning `c`, and let
+    /// `C_c = [max_{s in S_c} row_start[s], min_{s in S_c} row_end[s]]` be their common aligned
+    /// column block (always containing `c`). `N_c` is the mean distinct canonical amino acid count
+    /// (`0..20`, excluding gaps) across canonical columns in `C_c` evaluated strictly over
+    /// `S_c U {query}`, guaranteeing zero cross-domain leakage from disjoint deep domains into
+    /// sparse 1-homolog domains, exact row-permutation invariance, exact clone invariance, and
+    /// provable $\Theta(L \cdot S)$ worst-case complexity (at most `min(L, 2 * S)` enter/exit
+    /// transitions regardless of interior deletions).
+    fn compute_column_subset_eff_obs(&self, query: &[Residue]) -> Vec<f32> {
+        let q_len = query.len();
+        if q_len == 0 {
+            return Vec::new();
+        }
+        let n_rows = self.row_meta.len();
+        if n_rows == 0 {
+            return vec![1.0f32; q_len];
+        }
+
+        let (row_start, row_end) = self.compute_row_extents(q_len);
+        let events = build_extent_sweep_events(q_len, &row_start, &row_end);
+
+        let mut active_aa_counts = vec![0u32; q_len.saturating_mul(20)];
+        let mut active_col_div = vec![0u8; q_len];
+        for (j, &q_res) in query.iter().enumerate() {
+            let q_aa = q_res.as_usize();
+            if q_aa < 20 {
+                active_aa_counts[j * 20 + q_aa] = 1;
+                active_col_div[j] = 1;
             }
         }
 
-        (weights, seed_mean_diversity)
+        let mut is_active = vec![0u8; n_rows];
+        let mut active_count = 0usize;
+        let mut cached_nc = 1.0f32;
+        let mut out = vec![1.0f32; q_len];
+
+        for (c, out_slot) in out.iter_mut().enumerate() {
+            let enter_slice = events.enter_at(c);
+            let exit_slice = events.exit_at(c);
+            if !enter_slice.is_empty() || !exit_slice.is_empty() {
+                for &row_u32 in enter_slice {
+                    let s = row_u32 as usize;
+                    let row = &self.aligned_aa[s * q_len..(s + 1) * q_len];
+                    apply_row_to_active_counts(
+                        row,
+                        row_start[s],
+                        row_end[s],
+                        RowSweepDelta::Enter,
+                        &mut active_aa_counts,
+                        &mut active_col_div,
+                    );
+                    is_active[s] = 1;
+                    active_count += 1;
+                }
+                for &row_u32 in exit_slice {
+                    let s = row_u32 as usize;
+                    let row = &self.aligned_aa[s * q_len..(s + 1) * q_len];
+                    apply_row_to_active_counts(
+                        row,
+                        row_start[s],
+                        row_end[s],
+                        RowSweepDelta::Exit,
+                        &mut active_aa_counts,
+                        &mut active_col_div,
+                    );
+                    is_active[s] = 0;
+                    active_count = active_count.saturating_sub(1);
+                }
+                cached_nc = if active_count == 0 {
+                    1.0
+                } else {
+                    compute_active_block_mean_diversity(
+                        &is_active,
+                        &row_start,
+                        &row_end,
+                        &active_col_div,
+                    )
+                };
+            }
+            if self.match_sub_count[c] > 0 {
+                *out_slot = cached_nc;
+            }
+        }
+        out
+    }
+
+    fn compute_row_extents(&self, q_len: usize) -> (Vec<usize>, Vec<usize>) {
+        let n_rows = self.row_meta.len();
+        let mut row_start = vec![usize::MAX; n_rows];
+        let mut row_end = vec![0usize; n_rows];
+        for s_idx in 0..n_rows {
+            let row = &self.aligned_aa[s_idx * q_len..(s_idx + 1) * q_len];
+            let mut first = usize::MAX;
+            let mut last = 0usize;
+            for (qi, &aa) in row.iter().enumerate() {
+                if usize::from(aa) < Residue::COUNT {
+                    if first == usize::MAX {
+                        first = qi;
+                    }
+                    last = qi;
+                }
+            }
+            row_start[s_idx] = first;
+            row_end[s_idx] = last;
+        }
+        (row_start, row_end)
     }
 
     #[expect(
@@ -644,6 +724,169 @@ impl ProjectedSeedMsa {
             out.push(penalty);
         }
         out
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RowSweepDelta {
+    Enter,
+    Exit,
+}
+
+struct ExtentSweepEvents {
+    enter_offsets: Vec<u32>,
+    enter_rows: Vec<u32>,
+    exit_offsets: Vec<u32>,
+    exit_rows: Vec<u32>,
+}
+
+impl ExtentSweepEvents {
+    #[inline]
+    fn enter_at(&self, col: usize) -> &[u32] {
+        let s = self.enter_offsets[col] as usize;
+        let e = self.enter_offsets[col + 1] as usize;
+        &self.enter_rows[s..e]
+    }
+
+    #[inline]
+    fn exit_at(&self, col: usize) -> &[u32] {
+        let s = self.exit_offsets[col] as usize;
+        let e = self.exit_offsets[col + 1] as usize;
+        &self.exit_rows[s..e]
+    }
+}
+
+fn build_extent_sweep_events(
+    q_len: usize,
+    row_start: &[usize],
+    row_end: &[usize],
+) -> ExtentSweepEvents {
+    let mut enter_counts = vec![0u32; q_len];
+    let mut exit_counts = vec![0u32; q_len];
+    for (&start, &end) in row_start.iter().zip(row_end.iter()) {
+        if start < q_len {
+            enter_counts[start] = enter_counts[start].saturating_add(1);
+            let exit_col = end.saturating_add(1);
+            if exit_col < q_len {
+                exit_counts[exit_col] = exit_counts[exit_col].saturating_add(1);
+            }
+        }
+    }
+
+    let mut enter_offsets = vec![0u32; q_len + 1];
+    let mut exit_offsets = vec![0u32; q_len + 1];
+    let mut run_enter = 0u32;
+    let mut run_exit = 0u32;
+    for col in 0..q_len {
+        enter_offsets[col] = run_enter;
+        exit_offsets[col] = run_exit;
+        run_enter = run_enter.saturating_add(enter_counts[col]);
+        run_exit = run_exit.saturating_add(exit_counts[col]);
+    }
+    enter_offsets[q_len] = run_enter;
+    exit_offsets[q_len] = run_exit;
+
+    let mut enter_rows = vec![0u32; run_enter as usize];
+    let mut exit_rows = vec![0u32; run_exit as usize];
+    let mut enter_cursor = enter_offsets[..q_len].to_vec();
+    let mut exit_cursor = exit_offsets[..q_len].to_vec();
+
+    for (s_idx, (&start, &end)) in row_start.iter().zip(row_end.iter()).enumerate() {
+        let Ok(row_u32) = u32::try_from(s_idx) else {
+            continue;
+        };
+        if start < q_len {
+            let pos = enter_cursor[start] as usize;
+            enter_rows[pos] = row_u32;
+            enter_cursor[start] += 1;
+            let exit_col = end.saturating_add(1);
+            if exit_col < q_len {
+                let epos = exit_cursor[exit_col] as usize;
+                exit_rows[epos] = row_u32;
+                exit_cursor[exit_col] += 1;
+            }
+        }
+    }
+
+    ExtentSweepEvents {
+        enter_offsets,
+        enter_rows,
+        exit_offsets,
+        exit_rows,
+    }
+}
+
+#[inline]
+fn apply_row_to_active_counts(
+    row: &[u8],
+    start: usize,
+    end: usize,
+    delta: RowSweepDelta,
+    active_aa_counts: &mut [u32],
+    active_col_div: &mut [u8],
+) {
+    match delta {
+        RowSweepDelta::Enter => {
+            for (j, &aa_b) in row.iter().enumerate().take(end + 1).skip(start) {
+                let aa = usize::from(aa_b);
+                if aa < 20 {
+                    let slot = &mut active_aa_counts[j * 20 + aa];
+                    if *slot == 0 {
+                        active_col_div[j] = active_col_div[j].saturating_add(1);
+                    }
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+        RowSweepDelta::Exit => {
+            for (j, &aa_b) in row.iter().enumerate().take(end + 1).skip(start) {
+                let aa = usize::from(aa_b);
+                if aa < 20 {
+                    let slot = &mut active_aa_counts[j * 20 + aa];
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 {
+                        active_col_div[j] = active_col_div[j].saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sum_div <= 20 * q_len <= 327,680 and canon_cols <= q_len <= 16,384 fit exactly in f32 mantissa"
+)]
+fn compute_active_block_mean_diversity(
+    is_active: &[u8],
+    row_start: &[usize],
+    row_end: &[usize],
+    active_col_div: &[u8],
+) -> f32 {
+    let mut left_c = 0usize;
+    let mut right_c = active_col_div.len().saturating_sub(1);
+    for (s, &active) in is_active.iter().enumerate() {
+        if active != 0 {
+            left_c = left_c.max(row_start[s]);
+            right_c = right_c.min(row_end[s]);
+        }
+    }
+    if left_c > right_c {
+        return 1.0;
+    }
+    let mut sum_div = 0u32;
+    let mut canon_cols = 0u32;
+    for &d in &active_col_div[left_c..=right_c] {
+        if d > 0 {
+            sum_div += u32::from(d);
+            canon_cols += 1;
+        }
+    }
+    if canon_cols > 0 {
+        ((sum_div as f32) / (canon_cols as f32)).max(1.0)
+    } else {
+        1.0
     }
 }
 
@@ -1714,7 +1957,8 @@ impl QueryPssmProfile {
         if q_len == 0 || n_rows == 0 {
             return Self::from_query_blosum62_prior(query);
         }
-        let (seq_weights, seed_mean_diversity) = msa.compute_sequence_weights_and_diversity(query);
+        let seq_weights = msa.compute_sequence_weights(query);
+        let col_eff_obs = msa.compute_column_subset_eff_obs(query);
         let col_gaps = msa.derive_col_gap_penalties(q_len);
 
         let mut rows = Vec::with_capacity(q_len);
@@ -1725,25 +1969,16 @@ impl QueryPssmProfile {
             }
             let mut col_weights = [0.0f32; Residue::COUNT];
             col_weights[q_res.as_usize()] += seq_weights[0];
-            let mut div_weight_sum = 0.0f32;
-            let mut div_weighted_r = 0.0f32;
             for s_idx in 0..n_rows {
                 let aa = msa.aligned_aa[s_idx * q_len + qi];
                 if (aa as usize) < Residue::COUNT {
-                    let w = seq_weights[s_idx + 1];
-                    col_weights[aa as usize] += w;
-                    div_weighted_r += w * seed_mean_diversity[s_idx];
-                    div_weight_sum += w;
+                    col_weights[aa as usize] += seq_weights[s_idx + 1];
                 }
             }
-            // Altschul et al. (1997) / Schäffer et al. (2001) PSI-BLAST independent-observation
-            // count N_c (alpha = N_c - 1) computed from Henikoff-weighted participating-row mean
-            // distinct residue types per column (prevents redundant clones from swamping beta = 10).
-            let eff_obs = if div_weight_sum > 0.0 {
-                (div_weighted_r / div_weight_sum).max(1.0)
-            } else {
-                1.0
-            };
+            // Exact Altschul et al. (1997) / Schäffer et al. (2001) per-column reduced-MSA
+            // independent observation count N_c (alpha = N_c - 1) over the column block C_c of
+            // sequences spanning column qi (`INV-PSSM-NEFF-LINEAR-2`).
+            let eff_obs = col_eff_obs[qi];
             rows.push(Self::column_from_weighted_counts(
                 q_res,
                 &col_weights,
@@ -4273,5 +4508,199 @@ mod tests {
             masked.score,
             unmasked.score
         );
+    }
+
+    #[test]
+    fn test_column_subset_eff_obs_eliminates_cross_domain_leakage_in_two_domain_protein() {
+        use super::{
+            PSSM_PROJECTED_GAP_BYTE, ProjectedSeedMsa, PssmProjectedMemberSlab,
+            PssmProjectedRowMeta,
+        };
+
+        // 2-domain query: Domain A (`0..50`, sparse 1-homolog) + Domain B (`50..150`, deep 40-homolog).
+        let dom_a_len = 50usize;
+        let dom_b_len = 100usize;
+        let q_len = dom_a_len + dom_b_len;
+        let query: Vec<Residue> = (0..q_len).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
+
+        // Single full-length multi-domain homolog spanning BOTH Domain A and Domain B (identical to query).
+        let full_row: Vec<u8> = query.iter().map(|r| r.as_u8()).collect();
+        let full_meta = PssmProjectedRowMeta {
+            weight_member_count: 1,
+            pct_id_aligned: 100,
+            parent_seed_idx: None,
+        };
+
+        // Case 1: Only the single full-length homolog (no Domain B depth).
+        let msa_sparse = ProjectedSeedMsa::from_seeds_and_members(
+            q_len,
+            &[],
+            PssmProjectedMemberSlab {
+                aligned_aa: &full_row,
+                row_meta: &[full_meta],
+            },
+        );
+        let nc_sparse = msa_sparse.compute_column_subset_eff_obs(&query);
+        for (c, &nc) in nc_sparse.iter().enumerate() {
+            assert!(
+                (nc - 1.0).abs() < 1e-6,
+                "single identical full-length homolog must yield N_c = 1.0 at col {c}, got {nc}"
+            );
+        }
+
+        // Case 2: Same single full-length homolog PLUS 40 hypervariable Domain-B-only homologs
+        // (`0..50` all gaps, `50..150` spanning 18 distinct canonical residues per column).
+        let mut slab = Vec::with_capacity(41 * q_len);
+        let mut meta = Vec::with_capacity(41);
+        slab.extend_from_slice(&full_row);
+        meta.push(full_meta);
+        for h in 0..40usize {
+            let mut row = vec![PSSM_PROJECTED_GAP_BYTE; q_len];
+            for (qi, slot) in row.iter_mut().enumerate().skip(dom_a_len) {
+                // Conserve col 60 while varying all other Domain B columns across 18 distinct AAs.
+                *slot = if qi == 60 {
+                    query[qi].as_u8()
+                } else {
+                    Residue::ALL[(qi + h) % 18].as_u8()
+                };
+            }
+            slab.extend_from_slice(&row);
+            meta.push(PssmProjectedRowMeta {
+                weight_member_count: 1,
+                pct_id_aligned: 35,
+                parent_seed_idx: None,
+            });
+        }
+        let msa_deep_b = ProjectedSeedMsa::from_seeds_and_members(
+            q_len,
+            &[],
+            PssmProjectedMemberSlab {
+                aligned_aa: &slab,
+                row_meta: &meta,
+            },
+        );
+        let nc_deep_b = msa_deep_b.compute_column_subset_eff_obs(&query);
+
+        // Domain A (`0..50`) MUST remain strictly bounded at ~1.0 (bit-identical to sparse case),
+        // completely insulated from the 40 hypervariable Domain B homologs!
+        for (c, &nc_val) in nc_deep_b.iter().enumerate().take(dom_a_len) {
+            assert!(
+                (nc_val - 1.0).abs() < 1e-6,
+                "Domain A col {c} leaked Domain B diversity: N_c={nc_val} (expected 1.0)"
+            );
+        }
+        // Domain B (`50..150`) MUST reflect deep Domain B diversity (> 10.0) undiluted by Domain A!
+        for (c, &nc_val) in nc_deep_b.iter().enumerate().skip(dom_a_len) {
+            assert!(
+                nc_val > 10.0,
+                "Domain B col {c} must reflect deep Domain B diversity (> 10.0), got {nc_val}"
+            );
+        }
+
+        // Verify end-to-end PSSM rows: Domain A stays at BLOSUM62 prior while conserved Domain B col 60 lifts!
+        let prior = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let pssm_deep_b = QueryPssmProfile::from_seeds_and_projected_members(
+            &query,
+            &[],
+            PssmProjectedMemberSlab {
+                aligned_aa: &slab,
+                row_meta: &meta,
+            },
+        );
+        for c in 0..dom_a_len {
+            assert_eq!(
+                pssm_deep_b.row(c),
+                prior.row(c),
+                "Domain A col {c} with N_c = 1.0 (alpha = 0) must equal BLOSUM62 prior"
+            );
+        }
+        let q60 = query[60].as_usize();
+        assert!(
+            pssm_deep_b.row(60)[q60] > prior.row(60)[q60],
+            "Conserved Domain B col 60 must lift above BLOSUM62 prior ({} vs {})",
+            pssm_deep_b.row(60)[q60],
+            prior.row(60)[q60]
+        );
+    }
+
+    #[test]
+    fn test_column_subset_eff_obs_large_gapped_linear_invariance_and_all_x_safety() {
+        use super::{
+            PSSM_PROJECTED_GAP_BYTE, ProjectedSeedMsa, PssmProjectedMemberSlab,
+            PssmProjectedRowMeta,
+        };
+
+        // L = 1,024, S = 80 (> 64 rows) with staggered domain extents and scattered interior gaps.
+        let q_len = 1_024usize;
+        let n_rows = 80usize;
+        let mut query: Vec<Residue> = (0..q_len)
+            .map(|i| Residue::ALL[(i * 11 + 5) % 20])
+            .collect();
+        // Mark an all-X tract to verify zero division-by-zero / NaN.
+        for slot in query.iter_mut().take(16) {
+            *slot = Residue::X;
+        }
+
+        let mut rows_vec: Vec<Vec<u8>> = Vec::with_capacity(n_rows);
+        for s in 0..n_rows {
+            let mut row = vec![PSSM_PROJECTED_GAP_BYTE; q_len];
+            let start = (s * 7) % 300;
+            let end = (start + 200 + (s * 13) % 500).min(q_len);
+            for (qi, slot) in row.iter_mut().enumerate().take(end).skip(start) {
+                // Scattered interior deletions every 17th position.
+                if (qi + s) % 17 == 0 {
+                    continue;
+                }
+                *slot = if qi < 16 {
+                    Residue::X.as_u8()
+                } else {
+                    Residue::ALL[(qi + s * 3) % 20].as_u8()
+                };
+            }
+            rows_vec.push(row);
+        }
+
+        let build_nc = |ordered_rows: &[Vec<u8>]| -> Vec<f32> {
+            let mut slab = Vec::with_capacity(ordered_rows.len() * q_len);
+            let mut meta = Vec::with_capacity(ordered_rows.len());
+            for r in ordered_rows {
+                slab.extend_from_slice(r);
+                meta.push(PssmProjectedRowMeta {
+                    weight_member_count: 1,
+                    pct_id_aligned: 40,
+                    parent_seed_idx: None,
+                });
+            }
+            let msa = ProjectedSeedMsa::from_seeds_and_members(
+                q_len,
+                &[],
+                PssmProjectedMemberSlab {
+                    aligned_aa: &slab,
+                    row_meta: &meta,
+                },
+            );
+            msa.compute_column_subset_eff_obs(&query)
+        };
+
+        let nc_fwd = build_nc(&rows_vec);
+        let mut rev_rows = rows_vec.clone();
+        rev_rows.reverse();
+        let nc_rev = build_nc(&rev_rows);
+
+        assert_eq!(nc_fwd.len(), q_len);
+        for (c, (&a, &b)) in nc_fwd.iter().zip(nc_rev.iter()).enumerate() {
+            assert!(a.is_finite() && (1.0..=20.0).contains(&a), "col {c}: {a}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "row-permutation invariance violated at col {c}: {a} vs {b}"
+            );
+        }
+
+        // Duplicate clones of existing rows must leave N_c bit-identical.
+        let mut cloned_rows = rows_vec.clone();
+        cloned_rows.push(rows_vec[0].clone());
+        cloned_rows.push(rows_vec[40].clone());
+        let nc_cloned = build_nc(&cloned_rows);
+        assert_eq!(nc_fwd, nc_cloned, "cloning rows must leave N_c invariant");
     }
 }
