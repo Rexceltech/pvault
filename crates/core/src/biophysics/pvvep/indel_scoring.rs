@@ -19,6 +19,8 @@ use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
     PVVEP07_NUM_INDEL_HMM_CHANNELS, Pvvep07DefaultIndelMode,
 };
+use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
+use crate::types::Residue;
 use std::borrow::Cow;
 
 /// Symmetric logit clamp preserving exact `f64` simplex conservation (`p_MM + p_MD + p_MI == 1.0`)
@@ -317,8 +319,16 @@ fn zero_sum_wt_margin_nats_f64(logits: &[f32; NUM_AA_CHANNELS], aa: usize) -> f6
 
 #[inline]
 fn ascii_to_aa_u8(ch: u8) -> u8 {
-    crate::types::Residue::from_ascii(ch.to_ascii_uppercase())
-        .map_or(20u8, crate::types::Residue::as_u8)
+    Residue::from_ascii(ch.to_ascii_uppercase()).map_or(20u8, Residue::as_u8)
+}
+
+#[inline]
+fn aa_u8_to_residue(aa: u8) -> Residue {
+    if usize::from(aa) < NUM_AA_CHANNELS {
+        Residue::from_u8(aa).unwrap_or(Residue::X)
+    } else {
+        Residue::X
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -610,13 +620,66 @@ struct UnifiedMdiTowerSlot<'a> {
     cond: Option<Cow<'a, [[f32; NUM_AA_CHANNELS]]>>,
 }
 
+#[derive(Copy, Clone)]
+struct UnifiedMdiPhys3dCtx<'a> {
+    wt_residues: &'a [Residue],
+    bundle: &'a Indel3dBundle<'a>,
+    alpha_3d: &'a [f32],
+    scale_per_nat: f64,
+}
+
+impl UnifiedMdiPhys3dCtx<'_> {
+    fn eval_span(self, span: IndelSpan, ins_len: usize, ins_aa_at: impl Fn(usize) -> u8) -> f64 {
+        const STACK_CAP: usize = 32;
+        let phys3d_nats = if ins_len == 0 {
+            score_pure_3d_indel_phys_nats(
+                self.wt_residues,
+                (span.start(), span.end()),
+                &[],
+                self.bundle,
+                self.alpha_3d,
+            )
+        } else if ins_len <= STACK_CAP {
+            let mut buf = [Residue::X; STACK_CAP];
+            for (idx, slot) in buf.iter_mut().take(ins_len).enumerate() {
+                *slot = aa_u8_to_residue(ins_aa_at(idx));
+            }
+            score_pure_3d_indel_phys_nats(
+                self.wt_residues,
+                (span.start(), span.end()),
+                &buf[..ins_len],
+                self.bundle,
+                self.alpha_3d,
+            )
+        } else {
+            let buf: Vec<Residue> = (0..ins_len)
+                .map(|idx| aa_u8_to_residue(ins_aa_at(idx)))
+                .collect();
+            score_pure_3d_indel_phys_nats(
+                self.wt_residues,
+                (span.start(), span.end()),
+                &buf,
+                self.bundle,
+                self.alpha_3d,
+            )
+        };
+        self.scale_per_nat * phys3d_nats
+    }
+}
+
 struct UnifiedMdiTowerViews<'a> {
     s3d: Option<UnifiedMdiTowerSlot<'a>>,
     evo: Option<UnifiedMdiTowerSlot<'a>>,
+    phys3d: Option<UnifiedMdiPhys3dCtx<'a>>,
 }
 
 impl<'a> UnifiedMdiTowerViews<'a> {
-    fn build(fused: &'a Pvvep07FusedOutput, wt_aa_u8: &'a [u8], need_del_cond: bool) -> Self {
+    fn build(
+        fused: &'a Pvvep07FusedOutput,
+        wt_aa_u8: &'a [u8],
+        need_del_cond: bool,
+        phys3d_input: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+    ) -> Self {
         let sigma_ref = fused.sigma_cal_ref_nats();
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
             (Some(tower), Some(sigma)) => {
@@ -662,10 +725,22 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             }
             _ => None,
         };
-        Self { s3d, evo }
+        let phys3d = phys3d_input.and_then(|(wt_residues, bundle)| {
+            let alpha = f64::from(fused.fusion_indel_phys3d_alpha);
+            let denom = sigma_ref.max(f64::from(fused.rms_min_scale));
+            (alpha > 0.0 && alpha.is_finite() && wt_residues.len() == fused.seq_len).then_some(
+                UnifiedMdiPhys3dCtx {
+                    wt_residues,
+                    bundle,
+                    alpha_3d: &fused.alpha_3d,
+                    scale_per_nat: alpha / denom,
+                },
+            )
+        });
+        Self { s3d, evo, phys3d }
     }
 
-    fn eval_del(&self, span: IndelSpan) -> f64 {
+    fn eval_del_neural(&self, span: IndelSpan) -> f64 {
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d
             && let Some(cond) = slot.cond.as_deref()
@@ -680,7 +755,15 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         sc
     }
 
-    fn eval_ins<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
+    fn eval_del(&self, span: IndelSpan) -> f64 {
+        let mut sc = self.eval_del_neural(span);
+        if let Some(p3d) = self.phys3d {
+            sc += p3d.eval_span(span, 0, |_| 20);
+        }
+        sc
+    }
+
+    fn eval_ins_neural<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: &F) -> f64
     where
         F: Fn(usize) -> u8,
     {
@@ -690,7 +773,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 slot.ctx,
                 prefix,
                 ins_len,
-                (0..ins_len).map(&ins_aa_at),
+                (0..ins_len).map(ins_aa_at),
             );
         }
         if let Some(slot) = &self.evo {
@@ -698,8 +781,19 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 slot.ctx,
                 prefix,
                 ins_len,
-                (0..ins_len).map(&ins_aa_at),
+                (0..ins_len).map(ins_aa_at),
             );
+        }
+        sc
+    }
+
+    fn eval_ins<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
+    where
+        F: Fn(usize) -> u8,
+    {
+        let mut sc = self.eval_ins_neural(prefix, ins_len, &ins_aa_at);
+        if let Some(p3d) = self.phys3d {
+            sc += p3d.eval_span(IndelSpan { start: prefix, end: prefix }, ins_len, ins_aa_at);
         }
         sc
     }
@@ -790,6 +884,24 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi(
     del_span: (usize, usize),
     ins_ascii: &[u8],
 ) -> f64 {
+    score_pvvep07_indel_edit_span_unified_mdi_with_3d(fused, wt_aa_u8, del_span, ins_ascii, None)
+}
+
+/// Evaluates a fused `UnifiedMdi` indel edit at `[ds0..de0)` with optional pure-3D structural
+/// physics (`score_pure_3d_indel_phys_nats`) marginalized **inside** the Boltzmann register-shift
+/// loop (`INV-V72-PHYS3D-BOLTZMANN-1`).
+///
+/// Evaluating `phys3d` inside the Boltzmann sum guarantees that repeats and helix/sheet-edge
+/// indels explore the complete free energy (`HMM + Potts + Phys3D + SubCost`) at every register,
+/// eliminating spurious left-alignment helix penalties when an equivalent loop register exists.
+#[must_use]
+pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
+    fused: &Pvvep07FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+    phys3d: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+) -> f64 {
     let l = fused.seq_len;
     if l == 0 || wt_aa_u8.len() != l {
         return 0.0;
@@ -803,18 +915,21 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi(
         return score_equal_length_replacement(fused, wt_aa_u8, span, ins_ascii);
     }
 
-    let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8, !span.is_empty());
+    let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8, !span.is_empty(), phys3d);
     let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
 
     if window.is_disabled() || (!span.is_empty() && ins_len > 0) {
         let mut total = 0.0_f64;
         if !span.is_empty() {
-            total += views.eval_del(span);
+            total += views.eval_del_neural(span);
         }
         if ins_len > 0 {
-            total += views.eval_ins(span.start(), ins_len, |offset| {
+            total += views.eval_ins_neural(span.start(), ins_len, &|offset| {
                 ascii_to_aa_u8(ins_ascii[offset])
             });
+        }
+        if let Some(p3d) = views.phys3d {
+            total += p3d.eval_span(span, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
         }
         return total;
     }

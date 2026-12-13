@@ -2660,3 +2660,144 @@ fn pvvep07_4d_gauss_dca_edge_invariants_and_arm_a_sensitivity() {
     assert_eq!(out_with_j.h_i, out_with_j_2.h_i);
     assert_eq!(out_with_j.j_ij, out_with_j_2.j_ij);
 }
+
+fn build_helix_loop_3d_sites(len: usize, helix_end: usize) -> Vec<crate::epistasis::Indel3dAtomSite> {
+    use crate::epistasis::{
+        Indel3dAtomSite, IndelSsClass, OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext,
+        SiteStructuralConfidence,
+    };
+    (0..len)
+        .map(|i| {
+            let is_helix = i < helix_end;
+            let x = if is_helix {
+                (i as f32) * 3.8
+            } else {
+                30.0 + ((i - helix_end) as f32) * 1.8
+            };
+            Indel3dAtomSite {
+                ca_xyz: [x, 0.0, 0.0],
+                chain_seg_id: 0,
+                reliability: SiteFusionReliability {
+                    hse_up: if is_helix { 16 } else { 0 },
+                    confidence: SiteStructuralConfidence::ExperimentalOrdered,
+                    membrane: SiteMembraneContext::SOLUBLE,
+                    circular_variance: OptionalUnitQ8::NONE,
+                    patch_conservation: OptionalUnitQ8::NONE,
+                },
+                ss_class: if is_helix {
+                    IndelSsClass::HelixInterior
+                } else {
+                    IndelSsClass::CoilLoop
+                },
+                struct3d_info_unit: OptionalUnitQ8::NONE,
+            }
+        })
+        .collect()
+}
+
+fn ref_del_shift_sub_cost(
+    wt_aa: &[u8],
+    single_de: &[[f32; NUM_AA_CHANNELS]],
+    ds0: usize,
+    de0: usize,
+    delta: isize,
+) -> f64 {
+    let mut sub_cost = 0.0_f64;
+    if delta > 0 {
+        for t in 0..delta.cast_unsigned() {
+            let pos = ds0 + t;
+            let alt = usize::from(wt_aa[de0 + t]);
+            if alt < 20 && usize::from(wt_aa[pos]) != alt {
+                sub_cost += f64::from(single_de[pos][alt]);
+            }
+        }
+    } else if delta < 0 {
+        let k_sh = (-delta).cast_unsigned();
+        for t in 0..k_sh {
+            let pos = de0 - k_sh + t;
+            let alt = usize::from(wt_aa[ds0 - k_sh + t]);
+            if alt < 20 && usize::from(wt_aa[pos]) != alt {
+                sub_cost += f64::from(single_de[pos][alt]);
+            }
+        }
+    }
+    sub_cost
+}
+
+#[test]
+fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
+    use super::indel_scoring::{
+        RegisterShiftWindow, score_pvvep07_indel_edit_span_unified_mdi,
+        score_pvvep07_indel_edit_span_unified_mdi_with_3d,
+    };
+    use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
+    use crate::types::Residue;
+
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        fusion_indel_phys3d_alpha: 1.0,
+        seed: 7272,
+        ..SyntheticPvvep07Spec::default()
+    });
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v72 buf");
+    let mut fix = SyntheticV5Fixture::new(20, 0);
+    // Boundary repeat `AA` across sites 7 (HelixInterior) and 8 (CoilLoop).
+    fix.wt_aa[7] = Residue::A.as_u8();
+    fix.wt_aa[8] = Residue::A.as_u8();
+    let wt_residues: Vec<Residue> = fix
+        .wt_aa
+        .iter()
+        .map(|&idx| Residue::from_u8(idx).unwrap_or(Residue::X))
+        .collect();
+
+    let inp = fix.as_input(PvvepStructureModality::AlphaFold, true, true, true);
+    let mut scratch = Pvvep07Scratch::new();
+    let mut fused = infer_pvvep07(&view, &inp, &fix.wt_aa, &mut scratch).expect("infer dual");
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 2,
+        beta: 0.5,
+    };
+
+    let sites = build_helix_loop_3d_sites(20, 8);
+    let wt_to_atom: Vec<Option<usize>> = (0..20usize).map(Some).collect();
+    let bundle = Indel3dBundle { sites: &sites, wt_to_atom: &wt_to_atom };
+    let p3d = Some((wt_residues.as_slice(), &bundle));
+    let umdi = score_pvvep07_indel_edit_span_unified_mdi;
+    let umdi3d = score_pvvep07_indel_edit_span_unified_mdi_with_3d;
+
+    // 1. Substitutions, `phys3d = None`, and `alpha = 0.0` are strictly bit-identical.
+    assert_eq!(umdi(&fused, &fix.wt_aa, (5, 6), b"P").to_bits(), umdi3d(&fused, &fix.wt_aa, (5, 6), b"P", p3d).to_bits());
+    assert_eq!(umdi(&fused, &fix.wt_aa, (7, 8), b"").to_bits(), umdi3d(&fused, &fix.wt_aa, (7, 8), b"", None).to_bits());
+    let mut fused_alpha0 = fused.clone();
+    fused_alpha0.fusion_indel_phys3d_alpha = 0.0;
+    assert_eq!(umdi(&fused_alpha0, &fix.wt_aa, (7, 8), b"").to_bits(), umdi3d(&fused_alpha0, &fix.wt_aa, (7, 8), b"", p3d).to_bits());
+
+    // 2. `half_window = 0` matches exact unshifted `neural + alpha * phys3d / sigma_cal_ref`.
+    let mut fused_hw0 = fused.clone();
+    fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized { half_window: 0, beta: 0.5 };
+    let scale = f64::from(fused_hw0.fusion_indel_phys3d_alpha) / fused_hw0.sigma_cal_ref_nats();
+    let p3d_at = |sp, ins: &[Residue]| scale * score_pure_3d_indel_phys_nats(&wt_residues, sp, ins, &bundle, &fused.alpha_3d);
+    assert!((umdi3d(&fused_hw0, &fix.wt_aa, (7, 8), b"", p3d) - (umdi(&fused_hw0, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[]))).abs() < 1e-12);
+
+    // 3. Exact identity with manual Boltzmann LogMeanExp over `delta in -2..=2` + boundary relief.
+    let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
+    let del_cands: Vec<f64> = (-2isize..=2isize)
+        .map(|delta| {
+            let ds = (7isize + delta).cast_unsigned();
+            umdi(&fused_hw0, &fix.wt_aa, (ds, ds + 1), b"")
+                + p3d_at((ds, ds + 1), &[])
+                + ref_del_shift_sub_cost(&fix.wt_aa, &fused.fused_single_de, 7, 8, delta)
+        })
+        .collect();
+    let del_boltz = umdi3d(&fused, &fix.wt_aa, (7, 8), b"", p3d);
+    assert!((del_boltz - window.marginalize_f64(&del_cands)).abs() < 1e-12);
+    assert!(del_boltz > umdi(&fused, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[]) + 0.1);
+
+    // 4. Insertion Boltzmann+3D relaxes boundary Proline insertion & mixed delins matches anchors.
+    let ins_boltz = umdi3d(&fused, &fix.wt_aa, (7, 7), b"P", p3d);
+    assert!(ins_boltz.is_finite() && ins_boltz > umdi(&fused, &fix.wt_aa, (7, 7), b"P") + p3d_at((7, 7), &[Residue::P]));
+    let delins_got = umdi3d(&fused, &fix.wt_aa, (6, 8), b"G", p3d);
+    let delins_exp = umdi(&fused, &fix.wt_aa, (6, 8), b"G") + p3d_at((6, 8), &[Residue::G]);
+    assert!((delins_got - delins_exp).abs() < 1e-12);
+}

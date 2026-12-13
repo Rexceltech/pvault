@@ -32,12 +32,10 @@ use pvault_core::biophysics::pvvep::{
     Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput,
     PvvepScratch, fuse_pvvep07_towers, infer_pvvep, resolve_pvvep_regime, run_pvvep07_evo_forward,
     run_pvvep07_struct3d_forward, score_indel_edit, score_multi_mutant_delta_e,
-    score_pvvep07_indel_edit_with_mode, score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
-    score_single_mutant_delta_e,
+    score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_pvvep07_indel_edit_with_mode,
+    score_pvvep07_multi_mutant, score_pvvep07_single_mutant, score_single_mutant_delta_e,
 };
-use pvault_core::epistasis::{
-    Indel3dBundle, score_analytical_indel_edit_bits, score_pure_3d_indel_phys_nats,
-};
+use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
 use pvault_core::types::Residue;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -980,6 +978,20 @@ fn score_single_indel_in_potts(
         return Some(0.0);
     }
 
+    if eval.indel_mode == VepIndelScoringMode::UnifiedMdi
+        && let WindowNeuralOutput::V7(fused) = eval.output
+    {
+        let phys3d = eval.analytical_3d.map(|bundle| (eval.wt_residues, bundle));
+        let score = score_pvvep07_indel_edit_span_unified_mdi_with_3d(
+            fused,
+            eval.wt_aa,
+            (del_start, del_end),
+            &mb[del_start..ins_end],
+            phys3d,
+        );
+        return score.is_finite().then_some(score);
+    }
+
     let score_potts_nats = match eval.output {
         WindowNeuralOutput::V1(potts) => {
             score_indel_edit(potts, eval.wt_aa, eval.single_de, wb, mb)
@@ -997,37 +1009,12 @@ fn score_single_indel_in_potts(
         return None;
     }
 
-    // Equal-length substitution (`del_len == ins_len`) and `PurePotts` bypass all analytical /
-    // 3D-phys indel terms, returning unit-RMS cross-gene standardized scores (`INV-V72-CROSS-GENE-UNIT-RMS-1`).
-    if del_len == ins_len {
-        return score_potts_nats.is_finite().then_some(score_potts_nats);
-    }
-    if eval.indel_mode == VepIndelScoringMode::PurePotts {
+    // Equal-length substitution (`del_len == ins_len`) and `PurePotts` bypass all analytical
+    // indel terms, returning unit-RMS cross-gene standardized scores (`INV-V72-CROSS-GENE-UNIT-RMS-1`).
+    if del_len == ins_len || eval.indel_mode == VepIndelScoringMode::PurePotts {
         return Some(score_potts_nats);
     }
     if eval.indel_mode == VepIndelScoringMode::UnifiedMdi {
-        if let WindowNeuralOutput::V7(fused) = eval.output {
-            if fused.fusion_indel_phys3d_alpha > 0.0
-                && let Some(bundle) = eval.analytical_3d
-            {
-                ins_buf.clear();
-                for &b in &mb[del_start..ins_end] {
-                    ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
-                }
-                let phys3d_nats = score_pure_3d_indel_phys_nats(
-                    eval.wt_residues,
-                    (del_start, del_end),
-                    ins_buf,
-                    bundle,
-                    &fused.alpha_3d,
-                );
-                let total = score_potts_nats
-                    + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats
-                        / fused.sigma_cal_ref_nats();
-                return total.is_finite().then_some(total);
-            }
-            return score_potts_nats.is_finite().then_some(score_potts_nats);
-        }
         return Some(score_potts_nats);
     }
 

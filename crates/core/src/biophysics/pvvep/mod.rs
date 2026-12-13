@@ -58,7 +58,8 @@ pub use fusion::{
 pub use indel_scoring::{
     IndelSpan, IndelTransitionSimplex, RegisterShiftWindow, score_pvvep07_indel_edit,
     score_pvvep07_indel_edit_span, score_pvvep07_indel_edit_span_unified_mdi,
-    score_pvvep07_indel_edit_span_with_mode, score_pvvep07_indel_edit_with_mode,
+    score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_pvvep07_indel_edit_span_with_mode,
+    score_pvvep07_indel_edit_with_mode,
 };
 pub use kernel::{
     PvvepPottsOutput, PvvepScratch, infer_pvvep, infer_pvvep_from_precomputed_graph,

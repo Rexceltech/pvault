@@ -19,7 +19,8 @@ use pvault_core::biophysics::pvvep::{
     Pvvep07ProteinInput, Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
     PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep07_towers, infer_pvvep,
     resolve_pvvep_regime, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span, score_single_mutant_delta_e,
+    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span,
+    score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -39,7 +40,7 @@ use pvault_core::epistasis::{
     monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
     project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
     resolve_batch_site_annotation_with_chromophore, score_analytical_indel_edit_bits,
-    score_pure_3d_indel_phys_nats, scored_batch_rank_entry, site_track_offset0_aligned,
+    scored_batch_rank_entry, site_track_offset0_aligned,
     sort_and_rank_batch_entries, sort_truncate_and_rank_dms_singles,
     strip_non_homologous_terminal_cassette_detailed, unscored_batch_rank_entry,
     validate_batch_construct_seqs, validate_dms_window_span,
@@ -682,26 +683,20 @@ impl PvvepProteinLandscape {
         let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
         let score_potts_nats = match &self.neural {
             LandscapeNeuralOutput::V7(fused) => {
-                let mut s =
-                    score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii);
-                if !pure_potts_override
-                    && self.default_indel_mode == Pvvep07DefaultIndelMode::UnifiedMdi
-                    && del_len != ins_len
-                    && fused.fusion_indel_phys3d_alpha > 0.0
-                    && let Some(a3d) = self.analytical_3d.as_ref()
-                {
-                    let bundle = a3d.as_bundle();
-                    let phys3d_nats = score_pure_3d_indel_phys_nats(
-                        &self.ref_residues,
+                if self.default_indel_mode == Pvvep07DefaultIndelMode::UnifiedMdi {
+                    let bundle = (!pure_potts_override)
+                        .then(|| self.analytical_3d.as_ref().map(OwnedAnalyticalIndel3d::as_bundle))
+                        .flatten();
+                    score_pvvep07_indel_edit_span_unified_mdi_with_3d(
+                        fused,
+                        &self.wt_aa,
                         (ds0, de0),
-                        ins_residues,
-                        &bundle,
-                        &fused.alpha_3d,
-                    );
-                    s += f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats
-                        / fused.sigma_cal_ref_nats();
+                        &ins_ascii,
+                        bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
+                    )
+                } else {
+                    score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
                 }
-                s
             }
             LandscapeNeuralOutput::V1 {
                 potts, single_de, ..
