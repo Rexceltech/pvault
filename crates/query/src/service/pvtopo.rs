@@ -43,8 +43,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Canonical production `PVTOPO01 v2` 5-fold ensemble filename (`8.46 MiB`).
-pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo01_v2_a1_5fold.pvtopo";
+/// Canonical production `PVTOPO01 v3` (`RM-188`, `D_min = 10` semi-Markov CRF, Axis-5 `<30%`-ID
+/// quarantined) 5-fold ensemble filename (`8.46 MiB`).
+pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo01_v3_a1_5fold.pvtopo";
 
 /// Environment variable overriding implicit `.pvtopo` model auto-discovery.
 pub const PVAULT_TOPO_MODEL_ENV: &str = "PVAULT_TOPO_MODEL";
@@ -129,7 +130,7 @@ impl TopoLoadPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TopoModelDescriptor {
-    /// Canonical model filename (e.g. `"pvtopo01_v2_a1_5fold.pvtopo"`).
+    /// Canonical model filename (e.g. `"pvtopo01_v3_a1_5fold.pvtopo"`).
     pub filename: String,
     /// Mapped model snapshot size in bytes.
     pub file_bytes: u64,
@@ -402,9 +403,9 @@ fn read_env_topo_model() -> Option<PathBuf> {
 
 /// Builds the canonical deduplicated implicit `.pvtopo` probe path list for one or more base
 /// directories (`INV-VEP-TOPO-FAIL-CLOSED-1`):
-/// 1. `<dir>/models/pvtopo01_v2_a1_5fold.pvtopo`
-/// 2. `<dir>/topo-train-runs/v2-stage3/pvtopo01_v2_a1_5fold.pvtopo`
-/// 3. `<dir>/pvtopo01_v2_a1_5fold.pvtopo`
+/// 1. `<dir>/models/pvtopo01_v3_a1_5fold.pvtopo`
+/// 2. `<dir>/topo-train-runs/v3-stage3/pvtopo01_v3_a1_5fold.pvtopo`
+/// 3. `<dir>/pvtopo01_v3_a1_5fold.pvtopo`
 #[must_use]
 pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(base_dirs.len() * 3);
@@ -417,7 +418,7 @@ pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(dir.join("models").join(CANONICAL_TOPO_MODEL_FILENAME));
         push_unique(
             dir.join("topo-train-runs")
-                .join("v2-stage3")
+                .join("v3-stage3")
                 .join(CANONICAL_TOPO_MODEL_FILENAME),
         );
         push_unique(dir.join(CANONICAL_TOPO_MODEL_FILENAME));
@@ -1375,9 +1376,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probes = canonical_topo_probe_paths(&[dir.path().to_path_buf()]);
         assert_eq!(probes.len(), 3);
-        assert!(probes[0].ends_with("models/pvtopo01_v2_a1_5fold.pvtopo"));
-        assert!(probes[1].ends_with("topo-train-runs/v2-stage3/pvtopo01_v2_a1_5fold.pvtopo"));
-        assert!(probes[2].ends_with("pvtopo01_v2_a1_5fold.pvtopo"));
+        assert!(probes[0].ends_with("models/pvtopo01_v3_a1_5fold.pvtopo"));
+        assert!(probes[1].ends_with("topo-train-runs/v3-stage3/pvtopo01_v3_a1_5fold.pvtopo"));
+        assert!(probes[2].ends_with("pvtopo01_v3_a1_5fold.pvtopo"));
 
         let err = resolve_topo_bundle_with_env_and_probe_paths(
             None,

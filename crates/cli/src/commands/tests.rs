@@ -741,7 +741,7 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
         .expect_err("audit without PVTOPO01 must fail closed")
         .to_string();
     assert!(
-        err_topo.contains("pvtopo01_v2_a1_5fold.pvtopo") && err_topo.contains("--allow-no-topo")
+        err_topo.contains("pvtopo01_v3_a1_5fold.pvtopo") && err_topo.contains("--allow-no-topo")
     );
 
     // 3. Contradictory explicit `--vep-model` + `--allow-no-vep` fails closed.
@@ -817,7 +817,7 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
             && svc_disabled.topo_status().is_disabled_by_flag()
     );
 
-    // 2. Canonical `<dir>/models/{pvvep07_v70_fold1.pvvep,pvtopo01_v2_a1_5fold.pvtopo}` loads fail-closed.
+    // 2. Canonical `<dir>/models/{pvvep07_v70_fold1.pvvep,pvtopo01_v3_a1_5fold.pvtopo}` loads fail-closed.
     write_test_cli_synthetic_models(tmp.path());
     (args.allow_no_vep, args.allow_no_topo) = (false, false);
     build_cli_audit_report_and_json(&args, CliModelOverrides::default())

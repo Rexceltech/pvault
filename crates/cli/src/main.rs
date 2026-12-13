@@ -389,7 +389,7 @@ struct Cli {
     /// Optional `PVVEP06` / `PVVEP07` / `PVVEP01` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep07_v70_fold1.pvvep` when omitted)
     #[arg(long = "vep-model", global = true)]
     vep_model: Option<PathBuf>,
-    /// Optional `PVTOPO01` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo01_v2_a1_5fold.pvtopo` when omitted)
+    /// Optional `PVTOPO01` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo01_v3_a1_5fold.pvtopo` when omitted)
     #[arg(long = "topo-model", global = true)]
     topo_model: Option<PathBuf>,
 
