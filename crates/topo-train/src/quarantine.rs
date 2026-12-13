@@ -282,9 +282,19 @@ impl QuarantineIndex {
     /// `70 aa`) against all indexed quarantined oracle sequences using reusable per-thread scratch.
     #[must_use]
     pub fn check_local_homolog(&self, seq: &[Residue], scratch: &mut LocalHomologScratch) -> bool {
+        self.find_local_homolog_match(seq, scratch).is_some()
+    }
+
+    /// Returns the first Axis-5 oracle match detail for `seq`, if any.
+    #[must_use]
+    pub fn find_local_homolog_match(
+        &self,
+        seq: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> Option<crate::quarantine_homolog::LocalHomologMatch> {
         self.homolog_index
             .as_ref()
-            .is_some_and(|idx| idx.matches_any_oracle(seq, scratch))
+            .and_then(|idx| idx.find_oracle_match(seq, scratch))
     }
 
     /// Checks all 5 quarantine axes (Axes 1–4 exact/cluster + Axis 5 local alignment).

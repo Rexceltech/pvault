@@ -329,27 +329,28 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
     );
 
     if let Some(ref mut scan_stats) = p3d_scan_stats {
-        let eval_ctx = P3dBetaEvalCtx {
-            p3d_reader: &p3d_reader,
-            u30_reader: &u30_reader,
-            sprot_reader: &sprot_reader,
-            tax_view: &tax_view,
-            slab_gate: cfg.slab_gate,
-        };
-        let direct_hits =
-            evaluate_p3d_beta_survivors(&surviving_p3d_beta, &eval_ctx, scan_stats, &mut skipped);
-        for hit in direct_hits {
-            admitted.push(admitted_from_direct_beta_hit(hit, cfg.shard_format));
-        }
+        append_direct_p3d_beta_hits(
+            &surviving_p3d_beta,
+            &P3dBetaEvalCtx {
+                p3d_reader: &p3d_reader,
+                u30_reader: &u30_reader,
+                sprot_reader: &sprot_reader,
+                tax_view: &tax_view,
+                quarantine: &quarantine,
+                slab_gate: cfg.slab_gate,
+            },
+            cfg.shard_format,
+            scan_stats,
+            &mut skipped,
+            &mut q_summary.dropped_by_local_homolog_30pct,
+            &mut admitted,
+        );
     }
-
     admitted.sort_unstable_by(|a, b| a.accession.cmp(&b.accession));
-
     let bias_report = compute_bias_audit_report(&audit_samples, cfg.slab_gate);
     if let Some(report_path) = cfg.bias_audit_report_path {
         write_text_file_atomic(report_path, &render_bias_audit_markdown(&bias_report))?;
     }
-
     let fold_ids = assign_folds_for_admitted(&admitted);
 
     let mut staging = StagedShardSet::new(cfg.out_dir)?;
@@ -390,6 +391,28 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
             t0,
         },
     )
+}
+
+fn append_direct_p3d_beta_hits(
+    surviving_p3d_beta: &[StageBCandidateMeta],
+    eval_ctx: &P3dBetaEvalCtx<'_>,
+    shard_format: PvtshdFormatVersion,
+    scan_stats: &mut P3dBetaScanStats,
+    skipped: &mut SkippedCounters,
+    dropped_local_homolog: &mut usize,
+    admitted: &mut Vec<AdmittedProtein>,
+) {
+    let hits = evaluate_p3d_beta_survivors(
+        surviving_p3d_beta,
+        eval_ctx,
+        scan_stats,
+        skipped,
+        dropped_local_homolog,
+    );
+    admitted.extend(
+        hits.into_iter()
+            .map(|h| admitted_from_direct_beta_hit(h, shard_format)),
+    );
 }
 
 fn assign_folds_for_admitted(admitted: &[AdmittedProtein]) -> Vec<u8> {
@@ -712,17 +735,12 @@ fn apply_post_closure_quarantine_drops(
 
     let mut surviving_p3d_beta = Vec::with_capacity(pre_quarantine_p3d.len());
     for meta in pre_quarantine_p3d {
-        let hit = quarantine
-            .check_candidate(
-                &meta.accession,
-                meta.seq_hash64,
-                meta.u30_cid,
-                meta.sprot_cid,
-            )
-            .or_else(|| {
-                meta.is_local_homolog_30pct
-                    .then_some(QuarantineHitReason::LocalHomolog30Pct)
-            });
+        let hit = quarantine.check_candidate(
+            &meta.accession,
+            meta.seq_hash64,
+            meta.u30_cid,
+            meta.sprot_cid,
+        );
         if let Some(reason) = hit {
             skipped.skipped_quarantined += 1;
             if let Some(ref mut st) = p3d_scan_stats {

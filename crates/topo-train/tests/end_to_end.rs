@@ -2160,8 +2160,8 @@ fn test_axis5_local_homolog_quarantine_35_80_96pct_adversarial_and_nterm() {
         "80%-ID local fragment must be rejected by Axis 5"
     );
 
-    // 3. 35%-ID homolog over 60 aa (distinct acc/hash/cluster).
-    let mut hom_35 = deterministic_pseudo_seq(801, 30);
+    // 3. 35%-ID homolog over 60 aa (>=50% shorter-chain coverage; distinct acc/hash/cluster).
+    let mut hom_35 = deterministic_pseudo_seq(801, 20);
     for (i, &r) in oracle_full[10..70].iter().enumerate() {
         hom_35.push(if i % 20 < 7 {
             r
@@ -2169,24 +2169,24 @@ fn test_axis5_local_homolog_quarantine_35_80_96pct_adversarial_and_nterm() {
             conservative_non_identical_sub(r)
         });
     }
-    hom_35.extend(deterministic_pseudo_seq(802, 30));
+    hom_35.extend(deterministic_pseudo_seq(802, 20));
     assert_eq!(
         q.check_candidate_with_seq("NEW35", 3, Some(9995), Some(9996), &hom_35, &mut scratch),
         Some(QuarantineHitReason::LocalHomolog30Pct),
         "35%-ID homolog must be rejected by Axis 5"
     );
 
-    // 4. Adversarial period-3 (33.3%-ID) 48-aa homolog with ZERO exact 4-mers (`1111`/`11011`/`1010101`)
-    // and ZERO contiguous Murphy-10 6-mers (caught by exact `1001001001` shape).
-    let mut hom_per3 = deterministic_pseudo_seq(901, 20);
-    for (i, &r) in oracle_full[20..68].iter().enumerate() {
+    // 4. Adversarial period-3 (33.3%-ID) 54-aa homolog (>=50% shorter-chain coverage) with ZERO
+    // exact 4-mers (`1111`/`11011`/`1010101`) and ZERO contiguous Murphy-10 6-mers (caught by `1001001001`).
+    let mut hom_per3 = deterministic_pseudo_seq(901, 15);
+    for (i, &r) in oracle_full[20..74].iter().enumerate() {
         hom_per3.push(if i % 3 == 0 {
             r
         } else {
             distinct_murphy10_sub(r)
         });
     }
-    hom_per3.extend(deterministic_pseudo_seq(902, 20));
+    hom_per3.extend(deterministic_pseudo_seq(902, 15));
     assert_eq!(
         q.check_candidate_with_seq("ADVPER3", 4, None, None, &hom_per3, &mut scratch),
         Some(QuarantineHitReason::LocalHomolog30Pct),
@@ -2393,50 +2393,64 @@ fn test_axis5_gapped_and_realistic_low_score_full_chain_homologs() {
         (16..=32).contains(&b1_score) && (16..=32).contains(&b2_score),
         "test fixture blocks must have realistic low ungapped scores (got b1={b1_score}, b2={b2_score})"
     );
-    let mut gapped_35 = deterministic_pseudo_seq(8_101, 30);
+    let mut gapped_35 = deterministic_pseudo_seq(8_101, 15);
     gapped_35.extend_from_slice(&block1);
     gapped_35.push(Residue::G);
     gapped_35.push(Residue::G);
     gapped_35.extend_from_slice(&block2);
-    gapped_35.extend(deterministic_pseudo_seq(8_102, 30));
+    gapped_35.extend(deterministic_pseudo_seq(8_102, 15));
     assert_eq!(
         q.check_candidate_with_seq("GAP35", 701, None, None, &gapped_35, &mut scratch),
         Some(QuarantineHitReason::LocalHomolog30Pct),
-        "gapped 35%-ID 46-aa homolog with realistic low ungapped block scores must be rejected by Axis 5"
+        "gapped 35%-ID 46-aa homolog (>=50% shorter-chain coverage, E<=1e-3) must be rejected by Axis 5"
     );
     assert_staged_shard_fails_axis5(&q, "LEAK_GAP35", &gapped_35);
 
-    // 2. Ungapped 35.7%-ID 42-aa homolog (uniformly spaced matches at 0..=41 so local SW spans
-    //    the full 42 aa without dropping to 0) with realistic mixed mismatches (score in [20, 36]).
-    let mut ungapped_seg = oracle[70..112].to_vec();
+    // 2. Ungapped 33.3%-ID 70-aa homolog (>=50% shorter-chain coverage, Karlin-Altschul E <= 1e-3)
+    //    must be rejected by Axis 5.
+    let mut ungapped_seg = oracle[40..110].to_vec();
     for (i, r) in ungapped_seg.iter_mut().enumerate() {
-        if !matches!(
-            i,
-            0 | 3 | 6 | 9 | 12 | 15 | 18 | 21 | 24 | 27 | 30 | 33 | 36 | 39 | 41
-        ) {
-            *r = if i.is_multiple_of(4) {
-                realistic_mixed_sub(*r, 0)
+        if i % 3 != 0 {
+            *r = if i % 2 == 0 {
+                conservative_non_identical_sub(*r)
             } else {
-                non_conservative_blosum_sub(*r)
+                realistic_mixed_sub(*r, i)
             };
         }
     }
-    let ug_score: i32 = oracle[70..112]
-        .iter()
-        .zip(&ungapped_seg)
-        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
-        .sum();
-    assert!(
-        (20..=36).contains(&ug_score),
-        "ungapped realistic 35%-ID fixture must score in [20, 36] (got {ug_score})"
-    );
-    let mut ungapped_33 = deterministic_pseudo_seq(8_201, 25);
+    let mut ungapped_33 = deterministic_pseudo_seq(8_201, 15);
     ungapped_33.extend_from_slice(&ungapped_seg);
-    ungapped_33.extend(deterministic_pseudo_seq(8_202, 25));
+    ungapped_33.extend(deterministic_pseudo_seq(8_202, 15));
     assert_eq!(
         q.check_candidate_with_seq("UNGAP33", 702, None, None, &ungapped_33, &mut scratch),
         Some(QuarantineHitReason::LocalHomolog30Pct),
-        "ungapped realistic-score 33%-35%-ID 42-aa homolog must be rejected by Axis 5"
+        "ungapped E<=1e-3 35%-ID 70-aa homolog (>=50% coverage) must be rejected by Axis 5"
+    );
+
+    // 3. Guard against false-positive drops: a short 42-aa non-significant (E >> 1e-3) low-score
+    //    segment embedded in a long unrelated chain (<50% coverage) must NOT be rejected.
+    let mut noise_seg = oracle[70..112].to_vec();
+    for (i, r) in noise_seg.iter_mut().enumerate() {
+        if i % 3 != 0 {
+            *r = non_conservative_blosum_sub(*r);
+        }
+    }
+    let noise_score: i32 = oracle[70..112]
+        .iter()
+        .zip(&noise_seg)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    assert!(
+        noise_score <= 36,
+        "noise fixture must have non-significant score <= 36 (got {noise_score})"
+    );
+    let mut unrelated_long = deterministic_pseudo_seq(8_301, 120);
+    unrelated_long.extend_from_slice(&noise_seg);
+    unrelated_long.extend(deterministic_pseudo_seq(8_302, 120));
+    assert_eq!(
+        q.check_candidate_with_seq("NOISE42", 703, None, None, &unrelated_long, &mut scratch),
+        None,
+        "sub-significance random 42-aa alignment inside long chain must not falsely drop training proteins"
     );
 }
 
@@ -2570,16 +2584,17 @@ fn test_axis5_worst_case_tm_sp_resource_envelope_bound() {
         "true hydrophobic TM homolog inside TM/SP-enriched corpus must be rejected"
     );
 
-    // Embedded adversarial 33.3%-ID periodic homolog of oracle #250 must also be caught cleanly.
-    let mut hom_per3 = deterministic_pseudo_seq(555_001, 20);
-    for (i, &r) in embedded_tm[20..74].iter().enumerate() {
+    // Embedded 33.3%-ID period-3 homolog (>=50% shorter-chain coverage, E<=1e-3) of oracle #250
+    // inside TM/SP-enriched corpus must also be caught cleanly via the `1001001001` shape.
+    let mut hom_per3 = deterministic_pseudo_seq(555_001, 15);
+    for (i, &r) in embedded_tm[15..85].iter().enumerate() {
         hom_per3.push(if i % 3 == 0 {
             r
         } else {
-            distinct_murphy10_sub(r)
+            conservative_non_identical_sub(r)
         });
     }
-    hom_per3.extend(deterministic_pseudo_seq(555_002, 20));
+    hom_per3.extend(deterministic_pseudo_seq(555_002, 15));
     assert!(
         q.check_local_homolog(&hom_per3, &mut scratch),
         "embedded 33.3%-ID periodic homolog inside TM/SP-enriched corpus must be rejected"

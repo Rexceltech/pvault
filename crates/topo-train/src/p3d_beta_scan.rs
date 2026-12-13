@@ -133,7 +133,6 @@ pub(crate) struct StageBCandidateMeta {
     pub tax_id: u32,
     pub afdb_cids: Vec<P3dChainId>,
     pub pdb_cids: Vec<P3dChainId>,
-    pub is_local_homolog_30pct: bool,
 }
 
 /// Admitted direct-mined β-OMP candidate returned by Stage C for unified shard emission.
@@ -299,12 +298,9 @@ fn decode_stage_b_chunks(
 ) -> Vec<StageBCandidateMeta> {
     let mut out = Vec::new();
     for chunk in tasks.chunks(SCAN_CHUNK_SIZE) {
-        let q_ref: &QuarantineIndex = quarantine;
         let decoded: Vec<StageBDecodeRes> = chunk
             .par_iter()
-            .map_init(LocalHomologScratch::default, |scratch, task| {
-                decode_one_stage_b_task(task, ctx, q_ref, scratch)
-            })
+            .map(|task| decode_one_stage_b_task(task, ctx))
             .collect();
         for res in decoded {
             match res {
@@ -337,8 +333,6 @@ fn decode_stage_b_chunks(
 fn decode_one_stage_b_task(
     task: &StageBDecodeTask,
     ctx: &P3dBetaPrepareCtx<'_>,
-    quarantine: &QuarantineIndex,
-    scratch: &mut LocalHomologScratch,
 ) -> StageBDecodeRes {
     let Some(seq) = task
         .sprot_seq_id
@@ -386,7 +380,6 @@ fn decode_one_stage_b_task(
                 .and_then(|sid| ctx.u30_reader.metadata().seq_tax_id(sid))
         })
         .map_or(0, pvault_core::types::TaxId::get);
-    let is_local_homolog_30pct = quarantine.check_local_homolog(&seq, scratch);
     StageBDecodeRes::Ready(Box::new(StageBCandidateMeta {
         accession: task.accession.clone(),
         sprot_seq_id: task.sprot_seq_id,
@@ -397,7 +390,6 @@ fn decode_one_stage_b_task(
         tax_id,
         afdb_cids: task.afdb_cids.clone(),
         pdb_cids: task.pdb_cids.clone(),
-        is_local_homolog_30pct,
     }))
 }
 
@@ -548,11 +540,16 @@ pub(crate) struct P3dBetaEvalCtx<'a> {
     pub u30_reader: &'a VaultReader<LocalMmapStorage>,
     pub sprot_reader: &'a VaultReader<LocalMmapStorage>,
     pub tax_view: &'a TaxPvtaxView,
+    pub quarantine: &'a QuarantineIndex,
     pub slab_gate: SlabConfidenceGate,
 }
 
 enum StageCEvalOutcome {
     Admitted(Box<DirectBetaOmpHit>),
+    QuarantinedLocalHomolog {
+        dssp_passed: bool,
+        slab_detected: bool,
+    },
     UnsatisfiableMask {
         dssp_passed: bool,
         slab_detected: bool,
@@ -564,12 +561,13 @@ enum StageCEvalOutcome {
 }
 
 /// Executes Stage C over quarantined Stage B survivors in bounded `4,096`-accession chunks,
-/// returning admitted `BetaOmp` `SilverSlab3d` hits and updating `stats` / `skipped`.
+/// returning admitted `BetaOmp` `SilverSlab3d` hits and updating `stats` / `skipped` / `q_summary`.
 pub(crate) fn evaluate_p3d_beta_survivors(
     survivors: &[StageBCandidateMeta],
     ctx: &P3dBetaEvalCtx<'_>,
     stats: &mut P3dBetaScanStats,
     skipped: &mut SkippedCounters,
+    dropped_local_homolog: &mut usize,
 ) -> Vec<DirectBetaOmpHit> {
     let t0 = Instant::now();
     let mut hits = Vec::new();
@@ -577,7 +575,9 @@ pub(crate) fn evaluate_p3d_beta_survivors(
     for chunk in survivors.chunks(SCAN_CHUNK_SIZE) {
         let chunk_res: Vec<StageCEvalOutcome> = chunk
             .par_iter()
-            .map(|meta| evaluate_one_beta_candidate(meta, ctx))
+            .map_init(LocalHomologScratch::default, |scratch, meta| {
+                evaluate_one_beta_candidate(meta, ctx, scratch)
+            })
             .collect();
         for outcome in chunk_res {
             match outcome {
@@ -590,6 +590,20 @@ pub(crate) fn evaluate_p3d_beta_survivors(
                         .entry(hit.coarse_tax.as_str().to_owned())
                         .or_insert(0) += 1;
                     hits.push(*hit);
+                }
+                StageCEvalOutcome::QuarantinedLocalHomolog {
+                    dssp_passed,
+                    slab_detected,
+                } => {
+                    if dssp_passed {
+                        stats.dssp_strand_prefilter_passed += 1;
+                    }
+                    if slab_detected {
+                        stats.beta_omp_slab_detected += 1;
+                    }
+                    stats.quarantine_skipped_accs += 1;
+                    skipped.skipped_quarantined += 1;
+                    *dropped_local_homolog += 1;
                 }
                 StageCEvalOutcome::UnsatisfiableMask {
                     dssp_passed,
@@ -692,6 +706,7 @@ fn select_winning_beta_omp_slab(
 fn evaluate_one_beta_candidate(
     meta: &StageBCandidateMeta,
     ctx: &P3dBetaEvalCtx<'_>,
+    scratch: &mut LocalHomologScratch,
 ) -> StageCEvalOutcome {
     let Some(seq) = meta
         .sprot_seq_id
@@ -739,6 +754,15 @@ fn evaluate_one_beta_candidate(
     // capsid/spike false positives; admit strictly Bacteria + Eukaryota (mito/chloroplast OMPs).
     if !matches!(coarse_tax, CoarseTaxonomy::Bac | CoarseTaxonomy::Euk) {
         return StageCEvalOutcome::Rejected {
+            dssp_passed,
+            slab_detected,
+        };
+    }
+
+    // Apply Axis-5 local-alignment homology quarantine strictly to verified β-OMP survivors
+    // (`~50–100` chains instead of `266k` non-β-barrel `.p3d` chains), before CRF admission.
+    if ctx.quarantine.check_local_homolog(&seq, scratch) {
+        return StageCEvalOutcome::QuarantinedLocalHomolog {
             dssp_passed,
             slab_detected,
         };
