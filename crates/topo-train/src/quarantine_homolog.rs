@@ -28,16 +28,16 @@ const EXACT_3MER_BUCKETS: usize = 20 * 20 * 20; // 8,000
 const MAX_SEED_BUCKET_POSTINGS: usize = 4_096;
 const FULL_DIAG_BAND_AA: i32 = 24;
 const FULL_EXACT4_MIN_SEP_AA: u32 = 4;
-const FULL_MURPHY6_MIN_SEP_AA: u32 = 7;
+const FULL_MURPHY6_MIN_SEP_AA: u32 = 4;
 const NTERM_DIAG_BAND_AA: i32 = 16;
-const NTERM_MIN_MULTI_HIT_SEP_AA: u32 = 5;
+const NTERM_MIN_MULTI_HIT_SEP_AA: u32 = 3;
 
 const UNGAPPED_XDROP: i32 = 16;
 const UNGAPPED_MAX_HALF_EXT: usize = 70;
-const UNGAPPED_SCORE_SINGLE_HIT: i32 = 38;
-const UNGAPPED_SCORE_MULTI_HIT: i32 = 28;
-const UNGAPPED_SCORE_NTERM_SINGLE: i32 = 34;
-const UNGAPPED_SCORE_NTERM_MULTI: i32 = 26;
+const UNGAPPED_SCORE_EXACT4_SINGLE: i32 = 20;
+const UNGAPPED_SCORE_MULTI_HIT: i32 = 15;
+const UNGAPPED_SCORE_NTERM_SINGLE: i32 = 18;
+const UNGAPPED_SCORE_NTERM_MULTI: i32 = 18;
 const SW_PASS1_MIN_SCORE: i32 = 20;
 const SW_GAP_OPEN: i32 = 11;
 const SW_GAP_EXTEND: i32 = 1;
@@ -178,26 +178,54 @@ impl SeedCsrTable {
 }
 
 #[inline]
+fn exact_4mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 4]) -> Option<usize> {
+    if pos + shape[3] >= seq.len() {
+        return None;
+    }
+    let (a, b, c, d) = (
+        canonical_aa20(seq[pos + shape[0]])?,
+        canonical_aa20(seq[pos + shape[1]])?,
+        canonical_aa20(seq[pos + shape[2]])?,
+        canonical_aa20(seq[pos + shape[3]])?,
+    );
+    // Exclude 1-AA homopolymers (e.g., LLLL, AAAA, GGGG) to prevent poly-Leu SP/TM bucket collapse.
+    if a == b && b == c && c == d {
+        return None;
+    }
+    Some(((a * 20 + b) * 20 + c) * 20 + d)
+}
+
+#[inline]
 fn visit_exact_4mers(seq: &[Residue], shape: [usize; 4], emit: &mut dyn FnMut(usize, usize)) {
     let span = shape[3] + 1;
     if seq.len() < span {
         return;
     }
     for pos in 0..=(seq.len() - span) {
-        if let (Some(a), Some(b), Some(c), Some(d)) = (
-            canonical_aa20(seq[pos + shape[0]]),
-            canonical_aa20(seq[pos + shape[1]]),
-            canonical_aa20(seq[pos + shape[2]]),
-            canonical_aa20(seq[pos + shape[3]]),
-        ) {
-            // Exclude 1-AA homopolymers (e.g., LLLL, AAAA, GGGG) to prevent poly-Leu SP/TM bucket collapse.
-            if a == b && b == c && c == d {
-                continue;
-            }
-            let key = ((a * 20 + b) * 20 + c) * 20 + d;
+        if let Some(key) = exact_4mer_key_at(seq, pos, shape) {
             emit(pos, key);
         }
     }
+}
+
+#[inline]
+fn murphy10_6mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 6]) -> Option<usize> {
+    if pos + shape[5] >= seq.len() {
+        return None;
+    }
+    let (c0, c1, c2, c3, c4, c5) = (
+        murphy10_code(seq[pos + shape[0]])?,
+        murphy10_code(seq[pos + shape[1]])?,
+        murphy10_code(seq[pos + shape[2]])?,
+        murphy10_code(seq[pos + shape[3]])?,
+        murphy10_code(seq[pos + shape[4]])?,
+        murphy10_code(seq[pos + shape[5]])?,
+    );
+    // Exclude 1-class reduced-alphabet homopolymers ({L,V,I,M}^6, {E,D,N,Q}^6, etc.).
+    if c0 == c1 && c1 == c2 && c2 == c3 && c3 == c4 && c4 == c5 {
+        return None;
+    }
+    Some(((((c0 * 10 + c1) * 10 + c2) * 10 + c3) * 10 + c4) * 10 + c5)
 }
 
 #[inline]
@@ -207,22 +235,27 @@ fn visit_murphy10_6mers(seq: &[Residue], shape: [usize; 6], emit: &mut dyn FnMut
         return;
     }
     for pos in 0..=(seq.len() - span) {
-        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
-            murphy10_code(seq[pos + shape[0]]),
-            murphy10_code(seq[pos + shape[1]]),
-            murphy10_code(seq[pos + shape[2]]),
-            murphy10_code(seq[pos + shape[3]]),
-            murphy10_code(seq[pos + shape[4]]),
-            murphy10_code(seq[pos + shape[5]]),
-        ) {
-            // Exclude 1-class reduced-alphabet homopolymers ({L,V,I,M}^6, {E,D,N,Q}^6, etc.).
-            if a == b && b == c && c == d && d == e && e == f {
-                continue;
-            }
-            let key = ((((a * 10 + b) * 10 + c) * 10 + d) * 10 + e) * 10 + f;
+        if let Some(key) = murphy10_6mer_key_at(seq, pos, shape) {
             emit(pos, key);
         }
     }
+}
+
+#[inline]
+fn exact_3mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 3]) -> Option<usize> {
+    if pos + shape[2] >= seq.len() {
+        return None;
+    }
+    let (a, b, c) = (
+        canonical_aa20(seq[pos + shape[0]])?,
+        canonical_aa20(seq[pos + shape[1]])?,
+        canonical_aa20(seq[pos + shape[2]])?,
+    );
+    // Exclude 1-AA homopolymers (e.g., LLL, AAA) from 3-mer N-term seeding.
+    if a == b && b == c {
+        return None;
+    }
+    Some((a * 20 + b) * 20 + c)
 }
 
 #[inline]
@@ -232,28 +265,26 @@ fn visit_exact_3mers(seq: &[Residue], shape: [usize; 3], emit: &mut dyn FnMut(us
         return;
     }
     for pos in 0..=(seq.len() - span) {
-        if let (Some(a), Some(b), Some(c)) = (
-            canonical_aa20(seq[pos + shape[0]]),
-            canonical_aa20(seq[pos + shape[1]]),
-            canonical_aa20(seq[pos + shape[2]]),
-        ) {
-            // Exclude 1-AA homopolymers (e.g., LLL, AAA) from 3-mer N-term seeding.
-            if a == b && b == c {
-                continue;
-            }
-            let key = (a * 20 + b) * 20 + c;
+        if let Some(key) = exact_3mer_key_at(seq, pos, shape) {
             emit(pos, key);
         }
     }
 }
 
 /// Fast $O(\text{window})$ ungapped BLOSUM62 X-drop diagonal extension around `(q_pos, t_pos)`.
+/// Returns `(best_blosum62_score, exact_matches_in_best_segment, best_segment_len)`.
 #[inline]
-fn ungapped_blosum62_xdrop(q: &[Residue], t: &[Residue], q_pos: usize, t_pos: usize) -> i32 {
+fn ungapped_blosum62_xdrop(
+    q: &[Residue],
+    t: &[Residue],
+    q_pos: usize,
+    t_pos: usize,
+) -> (i32, u32, u32) {
     if q_pos >= q.len() || t_pos >= t.len() {
-        return 0;
+        return (0, 0, 0);
     }
     let seed_s = i32::from(BLOSUM62_SCORES[q[q_pos].as_usize()][t[t_pos].as_usize()]);
+    let seed_m = u32::from(q[q_pos] == t[t_pos]);
 
     // Extend right
     let max_r = (q.len() - 1 - q_pos)
@@ -261,10 +292,18 @@ fn ungapped_blosum62_xdrop(q: &[Residue], t: &[Residue], q_pos: usize, t_pos: us
         .min(UNGAPPED_MAX_HALF_EXT);
     let mut cur_r = 0i32;
     let mut best_r = 0i32;
+    let mut cur_r_m = 0u32;
+    let mut best_r_m = 0u32;
+    let mut best_r_len = 0u32;
     for step in 1..=max_r {
-        cur_r += i32::from(BLOSUM62_SCORES[q[q_pos + step].as_usize()][t[t_pos + step].as_usize()]);
+        let qa = q[q_pos + step];
+        let ta = t[t_pos + step];
+        cur_r += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
+        cur_r_m += u32::from(qa == ta);
         if cur_r > best_r {
             best_r = cur_r;
+            best_r_m = cur_r_m;
+            best_r_len = u32::try_from(step).unwrap_or(u32::MAX);
         } else if best_r - cur_r >= UNGAPPED_XDROP {
             break;
         }
@@ -274,25 +313,98 @@ fn ungapped_blosum62_xdrop(q: &[Residue], t: &[Residue], q_pos: usize, t_pos: us
     let max_l = q_pos.min(t_pos).min(UNGAPPED_MAX_HALF_EXT);
     let mut cur_l = 0i32;
     let mut best_l = 0i32;
+    let mut cur_l_m = 0u32;
+    let mut best_l_m = 0u32;
+    let mut best_l_len = 0u32;
     for step in 1..=max_l {
-        cur_l += i32::from(BLOSUM62_SCORES[q[q_pos - step].as_usize()][t[t_pos - step].as_usize()]);
+        let qa = q[q_pos - step];
+        let ta = t[t_pos - step];
+        cur_l += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
+        cur_l_m += u32::from(qa == ta);
         if cur_l > best_l {
             best_l = cur_l;
+            best_l_m = cur_l_m;
+            best_l_len = u32::try_from(step).unwrap_or(u32::MAX);
         } else if best_l - cur_l >= UNGAPPED_XDROP {
             break;
         }
     }
 
-    (seed_s + best_l + best_r).max(0)
+    let score = seed_s + best_l + best_r;
+    if score <= 0 {
+        (0, 0, 0)
+    } else {
+        (
+            score,
+            seed_m + best_l_m + best_r_m,
+            1 + best_l_len + best_r_len,
+        )
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
 struct DiagTracker {
     gen_stamp: u32,
-    last_diag: i32,
-    last_q_pos: u32,
-    sep_hits: u8,
     sw_checked_gen: u32,
+    diag0: i32,
+    q_pos0: u32,
+    diag1: i32,
+    q_pos1: u32,
+    used_slots: u8,
+    next_evict: u8,
+}
+
+impl DiagTracker {
+    /// Records `(diag, q_pos)` in a fixed 2-slot ring for the active `epoch` and returns `true`
+    /// iff a previous hit on a band-compatible diagonal occurred at `>= min_sep` query separation.
+    #[inline]
+    fn record_hit(
+        &mut self,
+        epoch: u32,
+        diag: i32,
+        q_pos: u32,
+        max_diag_delta: u32,
+        min_sep: u32,
+    ) -> bool {
+        if self.gen_stamp != epoch {
+            self.gen_stamp = epoch;
+            self.diag0 = diag;
+            self.q_pos0 = q_pos;
+            self.used_slots = 1;
+            self.next_evict = 1;
+            return false;
+        }
+        if diag.abs_diff(self.diag0) <= max_diag_delta {
+            if q_pos.abs_diff(self.q_pos0) >= min_sep {
+                self.diag0 = diag;
+                self.q_pos0 = q_pos;
+                return true;
+            }
+            return false;
+        }
+        if self.used_slots >= 2 && diag.abs_diff(self.diag1) <= max_diag_delta {
+            if q_pos.abs_diff(self.q_pos1) >= min_sep {
+                self.diag1 = diag;
+                self.q_pos1 = q_pos;
+                return true;
+            }
+            return false;
+        }
+        if self.used_slots < 2 {
+            self.diag1 = diag;
+            self.q_pos1 = q_pos;
+            self.used_slots = 2;
+        } else if self.next_evict == 0 {
+            self.diag0 = diag;
+            self.q_pos0 = q_pos;
+            self.next_evict = 1;
+        } else {
+            self.diag1 = diag;
+            self.q_pos1 = q_pos;
+            self.next_evict = 0;
+        }
+        false
+    }
 }
 
 /// Reusable per-thread workspace for Axis-5 local-alignment homology screening
@@ -308,6 +420,10 @@ pub struct LocalHomologScratch {
     pub last_postings_visited: usize,
     /// Diagnostic counter of exact Smith–Waterman invocations during the most recent query.
     pub last_sw_calls: usize,
+    /// Diagnostic counter of full-chain Smith–Waterman invocations during the most recent query.
+    pub last_full_sw_calls: usize,
+    /// Diagnostic counter of N-terminal 70-aa Smith–Waterman invocations during the most recent query.
+    pub last_nterm_sw_calls: usize,
 }
 
 impl LocalHomologScratch {
@@ -332,6 +448,8 @@ impl LocalHomologScratch {
         self.shortlist_nterm.clear();
         self.last_postings_visited = 0;
         self.last_sw_calls = 0;
+        self.last_full_sw_calls = 0;
+        self.last_nterm_sw_calls = 0;
         epoch
     }
 }
@@ -383,6 +501,8 @@ struct SeedScanPolicy {
     min_sep: u32,
     single_ungapped_floor: i32,
     multi_ungapped_floor: i32,
+    single_min_matches: u32,
+    multi_min_matches: u32,
     allow_single_hit: bool,
     nterm_mode: bool,
 }
@@ -504,29 +624,13 @@ impl LocalHomologIndex {
                 continue;
             };
             let diag = t_pos_i32.saturating_sub(q_pos_i32);
+            let is_sep_multi =
+                slot.record_hit(epoch, diag, q_pos_u32, max_diag_delta, policy.min_sep);
 
-            let mut is_sep_multi = false;
-            if slot.gen_stamp != epoch {
-                slot.gen_stamp = epoch;
-                slot.last_diag = diag;
-                slot.last_q_pos = q_pos_u32;
-                slot.sep_hits = 1;
-            } else if diag.abs_diff(slot.last_diag) <= max_diag_delta
-                && q_pos_u32.abs_diff(slot.last_q_pos) >= policy.min_sep
-            {
-                slot.sep_hits = slot.sep_hits.saturating_add(1);
-                slot.last_diag = diag;
-                slot.last_q_pos = q_pos_u32;
-                is_sep_multi = true;
-            } else if q_pos_u32.abs_diff(slot.last_q_pos) >= policy.min_sep {
-                slot.last_diag = diag;
-                slot.last_q_pos = q_pos_u32;
-            }
-
-            let min_ungapped = if is_sep_multi {
-                policy.multi_ungapped_floor
+            let (min_ungapped, min_matches) = if is_sep_multi {
+                (policy.multi_ungapped_floor, policy.multi_min_matches)
             } else if policy.allow_single_hit {
-                policy.single_ungapped_floor
+                (policy.single_ungapped_floor, policy.single_min_matches)
             } else {
                 continue;
             };
@@ -537,7 +641,12 @@ impl LocalHomologIndex {
             } else {
                 target_full
             };
-            if ungapped_blosum62_xdrop(query, target, q_pos, t_pos) >= min_ungapped {
+            let (ug_score, ug_matches, ug_len) =
+                ungapped_blosum62_xdrop(query, target, q_pos, t_pos);
+            // Any >=30%-ID alignment has at least one ungapped block >=30%-ID; checking >=25%
+            // (`ug_matches * 4 >= ug_len`) preserves boundary tolerance while filtering pure
+            // hydrophobic-composition BLOSUM62 false alarms across unrelated TM helices.
+            if ug_score >= min_ungapped && ug_matches >= min_matches && ug_matches * 4 >= ug_len {
                 slot.sw_checked_gen = epoch;
                 if let Ok(o_u32) = u32::try_from(o_idx) {
                     if policy.nterm_mode {
@@ -559,44 +668,50 @@ impl LocalHomologIndex {
         let exact4_policy = SeedScanPolicy {
             diag_band: FULL_DIAG_BAND_AA,
             min_sep: FULL_EXACT4_MIN_SEP_AA,
-            single_ungapped_floor: UNGAPPED_SCORE_SINGLE_HIT,
+            single_ungapped_floor: UNGAPPED_SCORE_EXACT4_SINGLE,
             multi_ungapped_floor: UNGAPPED_SCORE_MULTI_HIT,
+            single_min_matches: 4,
+            multi_min_matches: 4,
             allow_single_hit: true,
             nterm_mode: false,
         };
-        for (idx, shape) in SHAPE_4_EXACT.iter().enumerate() {
-            let table = &self.exact_4mer[idx];
-            visit_exact_4mers(query, *shape, &mut |q_pos, key| {
-                self.process_bucket(
-                    table.bucket(key),
-                    query,
-                    q_pos,
-                    epoch,
-                    &exact4_policy,
-                    scratch,
-                );
-            });
-        }
         let murphy6_policy = SeedScanPolicy {
             diag_band: FULL_DIAG_BAND_AA,
             min_sep: FULL_MURPHY6_MIN_SEP_AA,
-            single_ungapped_floor: UNGAPPED_SCORE_SINGLE_HIT,
+            single_ungapped_floor: UNGAPPED_SCORE_EXACT4_SINGLE,
             multi_ungapped_floor: UNGAPPED_SCORE_MULTI_HIT,
-            allow_single_hit: true,
+            single_min_matches: 6,
+            multi_min_matches: 4,
+            allow_single_hit: false,
             nterm_mode: false,
         };
-        for (idx, shape) in SHAPE_6_MURPHY10.iter().enumerate() {
-            let table = &self.murphy10_6mer[idx];
-            visit_murphy10_6mers(query, *shape, &mut |q_pos, key| {
-                self.process_bucket(
-                    table.bucket(key),
-                    query,
-                    q_pos,
-                    epoch,
-                    &murphy6_policy,
-                    scratch,
-                );
-            });
+        // Position-first scan across all spaced shapes guarantees monotone `q_pos` progression
+        // so cross-shape hits in the same homologous region combine without tail clobbering.
+        for q_pos in 0..query.len() {
+            for (idx, &shape) in SHAPE_4_EXACT.iter().enumerate() {
+                if let Some(key) = exact_4mer_key_at(query, q_pos, shape) {
+                    self.process_bucket(
+                        self.exact_4mer[idx].bucket(key),
+                        query,
+                        q_pos,
+                        epoch,
+                        &exact4_policy,
+                        scratch,
+                    );
+                }
+            }
+            for (idx, &shape) in SHAPE_6_MURPHY10.iter().enumerate() {
+                if let Some(key) = murphy10_6mer_key_at(query, q_pos, shape) {
+                    self.process_bucket(
+                        self.murphy10_6mer[idx].bucket(key),
+                        query,
+                        q_pos,
+                        epoch,
+                        &murphy6_policy,
+                        scratch,
+                    );
+                }
+            }
         }
     }
 
@@ -611,45 +726,55 @@ impl LocalHomologIndex {
             min_sep: NTERM_MIN_MULTI_HIT_SEP_AA,
             single_ungapped_floor: UNGAPPED_SCORE_NTERM_SINGLE,
             multi_ungapped_floor: UNGAPPED_SCORE_NTERM_MULTI,
+            single_min_matches: 4,
+            multi_min_matches: 4,
             allow_single_hit: false,
             nterm_mode: true,
         };
-        for (idx, shape) in SHAPE_3_NTERM.iter().enumerate() {
-            let table = &self.nterm_3mer[idx];
-            visit_exact_3mers(q_n, *shape, &mut |q_pos, key| {
-                self.process_bucket(table.bucket(key), q_n, q_pos, epoch, &multi_policy, scratch);
-            });
-        }
-
-        // Also allow single exact 4-mer hit inside N-term 70-aa (catches short 15..25 aa identical SPs).
         let single_4mer_policy = SeedScanPolicy {
             diag_band: NTERM_DIAG_BAND_AA,
             min_sep: NTERM_MIN_MULTI_HIT_SEP_AA,
             single_ungapped_floor: UNGAPPED_SCORE_NTERM_SINGLE,
             multi_ungapped_floor: UNGAPPED_SCORE_NTERM_MULTI,
+            single_min_matches: 4,
+            multi_min_matches: 4,
             allow_single_hit: true,
             nterm_mode: true,
         };
         let table0 = &self.exact_4mer[0];
-        visit_exact_4mers(q_n, SHAPE_4_EXACT[0], &mut |q_pos, key| {
-            let bucket = table0.bucket(key);
-            if bucket.is_empty() || bucket.len() > MAX_SEED_BUCKET_POSTINGS {
-                return;
-            }
-            for &posting in bucket {
-                let (_, t_pos) = unpack_posting(posting);
-                if t_pos < NTERM_WINDOW_AA {
+        // Position-first N-terminal scan across all 4 spaced 3-mer shapes + contiguous 4-mer.
+        for q_pos in 0..q_n.len() {
+            for (idx, &shape) in SHAPE_3_NTERM.iter().enumerate() {
+                if let Some(key) = exact_3mer_key_at(q_n, q_pos, shape) {
                     self.process_bucket(
-                        &[posting],
+                        self.nterm_3mer[idx].bucket(key),
                         q_n,
                         q_pos,
                         epoch,
-                        &single_4mer_policy,
+                        &multi_policy,
                         scratch,
                     );
                 }
             }
-        });
+            if let Some(key) = exact_4mer_key_at(q_n, q_pos, SHAPE_4_EXACT[0]) {
+                let bucket = table0.bucket(key);
+                if !bucket.is_empty() && bucket.len() <= MAX_SEED_BUCKET_POSTINGS {
+                    for &posting in bucket {
+                        let (_, t_pos) = unpack_posting(posting);
+                        if t_pos < NTERM_WINDOW_AA {
+                            self.process_bucket(
+                                &[posting],
+                                q_n,
+                                q_pos,
+                                epoch,
+                                &single_4mer_policy,
+                                scratch,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn verify_full_chain_shortlist(
@@ -678,6 +803,7 @@ impl LocalHomologIndex {
             let o_idx = scratch.shortlist_full[idx] as usize;
             idx += 1;
             scratch.last_sw_calls += 1;
+            scratch.last_full_sw_calls += 1;
             let target = self.oracle_seq(o_idx);
             if let Some(hit) =
                 align_query_local_sw_centroid(query, target, spec, &mut scratch.aligner)
@@ -716,6 +842,7 @@ impl LocalHomologIndex {
             let o_idx = scratch.shortlist_nterm[idx] as usize;
             idx += 1;
             scratch.last_sw_calls += 1;
+            scratch.last_nterm_sw_calls += 1;
             let target_full = self.oracle_seq(o_idx);
             let t_n = &target_full[..target_full.len().min(NTERM_WINDOW_AA)];
             let min_n = q_n.len().min(t_n.len());

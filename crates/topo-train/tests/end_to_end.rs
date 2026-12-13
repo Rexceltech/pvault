@@ -2281,6 +2281,217 @@ fn test_axis5_staged_shard_verifier_fails_closed_on_local_homolog_leak() {
     );
 }
 
+fn non_conservative_blosum_sub(res: Residue) -> Residue {
+    // Maps each AA to a genuinely non-conservative BLOSUM62 mismatch (-2 to -3),
+    // modeling real divergent 30%-35%-ID homologs without artificially inflated positive scores.
+    match res {
+        Residue::A | Residue::G | Residue::S | Residue::T | Residue::P => Residue::W,
+        Residue::D | Residue::E | Residue::N | Residue::Q => Residue::I,
+        Residue::K | Residue::R | Residue::H => Residue::F,
+        _ => Residue::D,
+    }
+}
+
+fn realistic_mixed_sub(res: Residue, idx: usize) -> Residue {
+    // Mixes mildly negative/neutral BLOSUM62 mismatches (1/3) with genuinely non-conservative
+    // mismatches (2/3, -2..-3) so 33%-35%-ID homologs have realistic low ungapped scores in [18, 32].
+    if idx.is_multiple_of(3) {
+        match res {
+            Residue::A | Residue::S => Residue::T,
+            Residue::T | Residue::N | Residue::Q | Residue::H => Residue::S,
+            Residue::K | Residue::R => Residue::E,
+            Residue::D | Residue::E => Residue::K,
+            Residue::F | Residue::Y | Residue::W => Residue::L,
+            Residue::M | Residue::C => Residue::V,
+            _ => Residue::A,
+        }
+    } else {
+        non_conservative_blosum_sub(res)
+    }
+}
+
+fn assert_staged_shard_fails_axis5(q: &QuarantineIndex, accession: &str, leaked_seq: &[Residue]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut staging = StagedShardSet::new(dir.path()).expect("staging");
+    let mut builder = PvtshdShardBuilder::new(0);
+    let leaked_aa: Vec<u8> = leaked_seq
+        .iter()
+        .map(|r| u8::try_from(r.as_usize().min(20)).expect("aa"))
+        .collect();
+    let len = leaked_aa.len();
+    let item = ExtractedProteinItem {
+        accession: accession.to_owned(),
+        record: RawTopoRecord {
+            seq_hash64: 0xCAFE_BABE,
+            cluster_id: 99_991,
+            sprot_cluster_id: 99_992,
+            tax_id: 9606,
+            msa_depth: 1,
+            n_eff: 1.0,
+            slab_energy: 0.0,
+            seq_len: u16::try_from(len).expect("len"),
+            primary_class: TopoProteinClass::Globular as u8,
+            label_tier: LabelSourceTier::Gold269 as u8,
+            coarse_tax: CoarseTaxonomy::Euk as u8,
+            afdb_mean_plddt: 255,
+            ..RawTopoRecord::default()
+        },
+        aa_u8: leaked_aa,
+        label_mask_u16: vec![crf_state::INSIDE; len],
+        col_flags_u8: vec![0u8; len],
+        msa_profile_f32: vec![0.0f32; len * MSA_PROFILE_CHANNELS],
+        struct_3d_f32: vec![0.0f32; len * STRUCT_3D_CHANNELS],
+    };
+    builder.push(&item).expect("push leaked");
+    let (tmp_path, final_name) = staging.register_shard(0);
+    builder
+        .write_staged_file(&tmp_path, final_name)
+        .expect("write staged");
+    let err = verify_staged_shards_zero_leakage(&staging.staged_paths(), q)
+        .expect_err("staged verifier must fail closed on Axis-5 local homolog leak");
+    assert!(
+        err.to_string().contains("local_homolog_30pct=1"),
+        "error message must report Axis-5 count: {err}"
+    );
+}
+
+#[test]
+fn test_axis5_gapped_and_realistic_low_score_full_chain_homologs() {
+    use pvault_core::blosum::BLOSUM62_SCORES;
+
+    let oracle = deterministic_pseudo_seq(777, 140);
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle).expect("add oracle");
+    q.build_homolog_index().expect("build homolog index");
+    let mut scratch = LocalHomologScratch::default();
+
+    // 1. Gapped 35%-ID 46-aa homolog: two 22-aa blocks separated by a 2-aa insertion,
+    //    with realistic mixed mismatches (each block has 8/22 matches, ungapped score ~20-27).
+    let mut block1 = oracle[20..42].to_vec();
+    let mut block2 = oracle[42..64].to_vec();
+    for (i, r) in block1.iter_mut().enumerate() {
+        if !matches!(i, 0 | 2 | 4 | 6 | 12 | 14 | 16 | 18) {
+            *r = realistic_mixed_sub(*r, i);
+        }
+    }
+    for (i, r) in block2.iter_mut().enumerate() {
+        if !matches!(i, 1 | 3 | 5 | 7 | 13 | 15 | 17 | 19) {
+            *r = realistic_mixed_sub(*r, i + 1);
+        }
+    }
+    let b1_score: i32 = oracle[20..42]
+        .iter()
+        .zip(&block1)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    let b2_score: i32 = oracle[42..64]
+        .iter()
+        .zip(&block2)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    assert!(
+        (16..=32).contains(&b1_score) && (16..=32).contains(&b2_score),
+        "test fixture blocks must have realistic low ungapped scores (got b1={b1_score}, b2={b2_score})"
+    );
+    let mut gapped_35 = deterministic_pseudo_seq(8_101, 30);
+    gapped_35.extend_from_slice(&block1);
+    gapped_35.push(Residue::G);
+    gapped_35.push(Residue::G);
+    gapped_35.extend_from_slice(&block2);
+    gapped_35.extend(deterministic_pseudo_seq(8_102, 30));
+    assert_eq!(
+        q.check_candidate_with_seq("GAP35", 701, None, None, &gapped_35, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "gapped 35%-ID 46-aa homolog with realistic low ungapped block scores must be rejected by Axis 5"
+    );
+    assert_staged_shard_fails_axis5(&q, "LEAK_GAP35", &gapped_35);
+
+    // 2. Ungapped 35.7%-ID 42-aa homolog (uniformly spaced matches at 0..=41 so local SW spans
+    //    the full 42 aa without dropping to 0) with realistic mixed mismatches (score in [20, 36]).
+    let mut ungapped_seg = oracle[70..112].to_vec();
+    for (i, r) in ungapped_seg.iter_mut().enumerate() {
+        if !matches!(
+            i,
+            0 | 3 | 6 | 9 | 12 | 15 | 18 | 21 | 24 | 27 | 30 | 33 | 36 | 39 | 41
+        ) {
+            *r = if i.is_multiple_of(4) {
+                realistic_mixed_sub(*r, 0)
+            } else {
+                non_conservative_blosum_sub(*r)
+            };
+        }
+    }
+    let ug_score: i32 = oracle[70..112]
+        .iter()
+        .zip(&ungapped_seg)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    assert!(
+        (20..=36).contains(&ug_score),
+        "ungapped realistic 35%-ID fixture must score in [20, 36] (got {ug_score})"
+    );
+    let mut ungapped_33 = deterministic_pseudo_seq(8_201, 25);
+    ungapped_33.extend_from_slice(&ungapped_seg);
+    ungapped_33.extend(deterministic_pseudo_seq(8_202, 25));
+    assert_eq!(
+        q.check_candidate_with_seq("UNGAP33", 702, None, None, &ungapped_33, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "ungapped realistic-score 33%-35%-ID 42-aa homolog must be rejected by Axis 5"
+    );
+}
+
+#[test]
+fn test_axis5_nterm_35pct_no_4mer_and_decoy_diag_homolog() {
+    let oracle = deterministic_pseudo_seq(777, 140);
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle).expect("add oracle");
+    q.build_homolog_index().expect("build homolog index");
+    let mut scratch = LocalHomologScratch::default();
+
+    // N-terminal 70-aa 34.3%-ID SP/TM1 homolog with NO contiguous 4-mer, realistic mixed mismatches,
+    // and an unrelated decoy 3-mer at the tail of the 70-aa window (different diagonal).
+    let mut nterm_70 = oracle[..70].to_vec();
+    for (i, r) in nterm_70.iter_mut().enumerate() {
+        let keep = matches!(
+            i,
+            0 | 2
+                | 4
+                | 6
+                | 8
+                | 10
+                | 14
+                | 16
+                | 18
+                | 22
+                | 24
+                | 26
+                | 30
+                | 32
+                | 34
+                | 38
+                | 40
+                | 42
+                | 46
+                | 48
+                | 50
+                | 54
+                | 56
+                | 58
+        );
+        if !keep {
+            *r = realistic_mixed_sub(*r, i);
+        }
+    }
+    nterm_70[64..67].copy_from_slice(&oracle[10..13]);
+    let mut nterm_cand = nterm_70;
+    nterm_cand.extend(deterministic_pseudo_seq(8_301, 60));
+    assert_eq!(
+        q.check_candidate_with_seq("NTERM35", 703, None, None, &nterm_cand, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "35%-ID N-term 70-aa homolog without contiguous 4-mers must be rejected by Axis 5"
+    );
+}
+
 #[test]
 fn test_axis5_worst_case_tm_sp_resource_envelope_bound() {
     // 500 unrelated hydrophobic TM/SP-enriched oracles (realistic hydrophobic-enriched SP + TM composition).
@@ -2339,12 +2550,15 @@ fn test_axis5_worst_case_tm_sp_resource_envelope_bound() {
         scratch.last_sw_calls, scratch.last_postings_visited
     );
     assert!(
-        scratch.last_sw_calls < 40,
-        "unrelated SP/TM query must not trigger quadratic SW blowup (sw_calls={})",
-        scratch.last_sw_calls
+        scratch.last_full_sw_calls < 200 && scratch.last_nterm_sw_calls < 200,
+        "unrelated SP/TM query must stay bounded (full_sw={}, nterm_sw={}, total_sw={}, postings={})",
+        scratch.last_full_sw_calls,
+        scratch.last_nterm_sw_calls,
+        scratch.last_sw_calls,
+        scratch.last_postings_visited
     );
     assert!(
-        scratch.last_postings_visited < 25_000,
+        scratch.last_postings_visited < 10_000,
         "unrelated SP/TM query postings must remain sub-linear (postings={})",
         scratch.last_postings_visited
     );
