@@ -629,7 +629,7 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
             return None;
         }
     }
-    let val = if local_muts.len() == 1 {
+    let raw_val = if local_muts.len() == 1 {
         let (p, aa) = local_muts[0];
         f64::from(win.single_de[p][usize::from(aa)])
     } else {
@@ -641,6 +641,12 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
                 score_pvvep07_multi_mutant(fused, &win.wt_aa, local_muts)
             }
         }
+    };
+    // Convert `PVVEP07` unit-RMS z-units onto true cross-protein log-odds nats (`* sigma_ref_nats`,
+    // `INV-V71-TRUE-NAT-1`), 100% rank-invariant within every protein and aligned with `pvault audit`.
+    let val = match &win.output {
+        WindowNeuralOutput::V1(_) => raw_val,
+        WindowNeuralOutput::V7(fused) => raw_val * fused.sigma_ref_nats(),
     };
     val.is_finite().then_some(val)
 }
@@ -995,31 +1001,40 @@ fn score_single_indel_in_potts(
     }
 
     // Equal-length substitution (`del_len == ins_len`) and `PurePotts` bypass all analytical /
-    // 3D-phys indel terms. Under `UnifiedMdi`, optionally add the pure-3D thermodynamic indel
-    // prior (`fusion_indel_phys3d_alpha > 0.0`, strictly 0.0 on coils/loops/tails/MSA-only,
-    // zero MSA HMM double-counting, unit-aligned in z-units via `1 / sigma_ref_nats()`).
-    if del_len == ins_len || eval.indel_mode == VepIndelScoringMode::PurePotts {
+    // 3D-phys indel terms. Under `UnifiedMdi` (and `PVVEP07` equal-length substitutions), convert
+    // unit-RMS z-units onto exact cross-protein physical nats via `* sigma_ref_nats()`
+    // (`INV-V71-TRUE-NAT-1`), matching `pvault audit` and adding `phys3d_nats` directly at 1:1 scale.
+    if del_len == ins_len {
+        let sub_val = match eval.output {
+            WindowNeuralOutput::V1(_) => score_potts_nats,
+            WindowNeuralOutput::V7(fused) => score_potts_nats * fused.sigma_ref_nats(),
+        };
+        return sub_val.is_finite().then_some(sub_val);
+    }
+    if eval.indel_mode == VepIndelScoringMode::PurePotts {
         return Some(score_potts_nats);
     }
     if eval.indel_mode == VepIndelScoringMode::UnifiedMdi {
-        if let WindowNeuralOutput::V7(fused) = eval.output
-            && fused.fusion_indel_phys3d_alpha > 0.0
-            && let Some(bundle) = eval.analytical_3d
-        {
-            ins_buf.clear();
-            for &b in &mb[del_start..ins_end] {
-                ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
+        if let WindowNeuralOutput::V7(fused) = eval.output {
+            let base_nats = score_potts_nats * fused.sigma_ref_nats();
+            if fused.fusion_indel_phys3d_alpha > 0.0
+                && let Some(bundle) = eval.analytical_3d
+            {
+                ins_buf.clear();
+                for &b in &mb[del_start..ins_end] {
+                    ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
+                }
+                let phys3d_nats = score_pure_3d_indel_phys_nats(
+                    eval.wt_residues,
+                    (del_start, del_end),
+                    ins_buf,
+                    bundle,
+                    &fused.alpha_3d,
+                );
+                let total = base_nats + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats;
+                return total.is_finite().then_some(total);
             }
-            let phys3d_nats = score_pure_3d_indel_phys_nats(
-                eval.wt_residues,
-                (del_start, del_end),
-                ins_buf,
-                bundle,
-                &fused.alpha_3d,
-            );
-            let total = score_potts_nats
-                + f64::from(fused.fusion_indel_phys3d_alpha) * phys3d_nats / fused.sigma_ref_nats();
-            return total.is_finite().then_some(total);
+            return base_nats.is_finite().then_some(base_nats);
         }
         return Some(score_potts_nats);
     }

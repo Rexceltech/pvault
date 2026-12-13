@@ -325,6 +325,7 @@ fn ascii_to_aa_u8(ch: u8) -> u8 {
 struct TowerSpanCtx<'a> {
     tower: &'a Pvvep07TowerOutput,
     sigma: f32,
+    sigma_ref: f64,
     rms_min_scale: f32,
     site_weights: &'a [f32],
     wt_aa_u8: &'a [u8],
@@ -334,6 +335,11 @@ impl TowerSpanCtx<'_> {
     #[inline]
     fn inv_sigma_f64(self) -> f64 {
         1.0_f64 / f64::from(self.sigma.max(self.rms_min_scale))
+    }
+
+    #[inline]
+    fn inv_sigma_ref_f64(self) -> f64 {
+        1.0_f64 / self.sigma_ref.max(f64::from(self.rms_min_scale))
     }
 }
 
@@ -534,8 +540,11 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
+    // Exact 1:1 physical nats (`INV-V71-TRUE-NAT-1`): calibrated HMM transition log-odds divide
+    // by shared `sigma_ref` (so `score * sigma_ref == delta_trans_nats` identically across towers
+    // and proteins), while Potts emissions divide by tower `sigma_t` matching `fused_single_de`.
     let delta_emit_nats = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats - hop_internal_nats;
-    (delta_trans_nats + delta_emit_nats) * ctx.inv_sigma_f64()
+    delta_trans_nats * ctx.inv_sigma_ref_f64() + delta_emit_nats * ctx.inv_sigma_f64()
 }
 
 /// Exact single-tower `UnifiedMdi` insertion span score in unit-RMS z-units
@@ -577,7 +586,7 @@ fn score_tower_insertion_span_unified_mdi_f64(
         }
     }
 
-    w_junc * (trans_ll_nats + emit_ll_nats) * ctx.inv_sigma_f64()
+    w_junc * (trans_ll_nats + emit_ll_nats) * ctx.inv_sigma_ref_f64()
 }
 
 #[inline]
@@ -608,6 +617,7 @@ struct UnifiedMdiTowerViews<'a> {
 
 impl<'a> UnifiedMdiTowerViews<'a> {
     fn build(fused: &'a Pvvep07FusedOutput, wt_aa_u8: &'a [u8], need_del_cond: bool) -> Self {
+        let sigma_ref = fused.sigma_ref_nats();
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
             (Some(tower), Some(sigma)) => {
                 let cond = need_del_cond.then(|| {
@@ -621,6 +631,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 let ctx = TowerSpanCtx {
                     tower,
                     sigma,
+                    sigma_ref,
                     rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.alpha_3d,
                     wt_aa_u8,
@@ -642,6 +653,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 let ctx = TowerSpanCtx {
                     tower,
                     sigma,
+                    sigma_ref,
                     rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.beta_evo,
                     wt_aa_u8,
@@ -1034,11 +1046,13 @@ impl S2FusedIndelCaches {
     }
 
     fn eval_del(&self, fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
+        let sigma_ref = fused.sigma_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
             let ctx = TowerSpanCtx {
                 tower,
                 sigma,
+                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.alpha_3d,
                 wt_aa_u8,
@@ -1049,6 +1063,7 @@ impl S2FusedIndelCaches {
             let ctx = TowerSpanCtx {
                 tower,
                 sigma,
+                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.beta_evo,
                 wt_aa_u8,
@@ -1065,6 +1080,7 @@ impl S2FusedIndelCaches {
         pref: usize,
         ins_slice: &[u8],
     ) -> f64 {
+        let sigma_ref = fused.sigma_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(cond), Some(sigma)) =
             (&fused.struct3d, self.s3d_cond.as_deref(), fused.sigma_3d)
@@ -1072,6 +1088,7 @@ impl S2FusedIndelCaches {
             let ctx = TowerSpanCtx {
                 tower,
                 sigma,
+                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.alpha_3d,
                 wt_aa_u8,
@@ -1084,6 +1101,7 @@ impl S2FusedIndelCaches {
             let ctx = TowerSpanCtx {
                 tower,
                 sigma,
+                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.beta_evo,
                 wt_aa_u8,

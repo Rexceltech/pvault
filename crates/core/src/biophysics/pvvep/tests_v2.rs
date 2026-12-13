@@ -1727,15 +1727,16 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
 fn ref_unified_mdi_tower_del(
     tower: &super::kernel_v2::Pvvep07TowerOutput,
     sigma: f32,
+    sigma_ref: f64,
     rms_min: f32,
     weights: &[f32],
     wt: &[u8],
-    s: usize,
-    e: usize,
+    (s, e): (usize, usize),
 ) -> f64 {
     use super::kernel_v2::compute_pvvep07_tower_cond_logits;
 
     let sig = f64::from(sigma.max(rms_min));
+    let sig_ref = sigma_ref.max(f64::from(rms_min));
     let cond = compute_pvvep07_tower_cond_logits(tower, wt);
     let margin_nats_at = |row: &[f32; 20], aa: usize| -> f64 {
         let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0;
@@ -1817,7 +1818,7 @@ fn ref_unified_mdi_tower_del(
             }
         }
     }
-    (trans_nats + emit_nats + 0.5 * int_j + hop_corr) / sig
+    trans_nats / sig_ref + (emit_nats + 0.5 * int_j + hop_corr) / sig
 }
 
 #[test]
@@ -1859,26 +1860,27 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
         for &(ds, de) in &[(0, 1), (7, 8), (5, 11), (fix.seq_len - 3, fix.seq_len)] {
             let got = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (ds, de), b"");
             let mut expected = 0.0_f64;
+            let sig_ref = fused.sigma_ref_nats();
             if let (Some(t), Some(s)) = (&fused.struct3d, fused.sigma_3d) {
                 expected += ref_unified_mdi_tower_del(
                     t,
                     s,
+                    sig_ref,
                     fused.rms_min_scale,
                     &fused.alpha_3d,
                     &fix.wt_aa,
-                    ds,
-                    de,
+                    (ds, de),
                 );
             }
             if let (Some(t), Some(s)) = (&fused.evo, fused.sigma_evo) {
                 expected += ref_unified_mdi_tower_del(
                     t,
                     s,
+                    sig_ref,
                     fused.rms_min_scale,
                     &fused.beta_evo,
                     &fix.wt_aa,
-                    ds,
-                    de,
+                    (ds, de),
                 );
             }
             assert!(
@@ -2384,6 +2386,32 @@ fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
         ins_base.to_bits(),
         ins_pert.to_bits(),
         "pure UnifiedMdi insertions must not subtract flanking WT margin (- c_junc)"
+    );
+
+    // 3. Dual-tower true-nat symmetry (`INV-V71-TRUE-NAT-1`): calibrated HMM transitions and
+    //    insertion emissions divide by shared `sigma_ref` so swapping asymmetric `(sigma_3d,
+    //    sigma_evo)` leaves `score * sigma_ref_nats()` bit-invariant on insertions!
+    let mut dual_a = fused.clone();
+    dual_a.evo = dual_a.struct3d.clone();
+    dual_a.evo_cond_logits = dual_a.struct3d_cond_logits.clone();
+    dual_a.alpha_3d = vec![0.5_f32; dual_a.seq_len];
+    dual_a.beta_evo = vec![0.5_f32; dual_a.seq_len];
+    dual_a.sigma_3d = Some(1.2_f32);
+    dual_a.sigma_evo = Some(3.6_f32);
+    let mut dual_b = dual_a.clone();
+    dual_b.sigma_3d = Some(3.6_f32);
+    dual_b.sigma_evo = Some(1.2_f32);
+    let ins_a_nats = score_pvvep07_indel_edit_span_unified_mdi(&dual_a, &fix.wt_aa, (7, 7), b"GK")
+        * dual_a.sigma_ref_nats();
+    let ins_b_nats = score_pvvep07_indel_edit_span_unified_mdi(&dual_b, &fix.wt_aa, (7, 7), b"GK")
+        * dual_b.sigma_ref_nats();
+    assert!(
+        (ins_a_nats - ins_b_nats).abs() < 1e-12,
+        "dual-tower insertion true-nat score must be invariant to asymmetric sigma_3d/sigma_evo swap: {ins_a_nats} vs {ins_b_nats}"
+    );
+    assert!(
+        (ins_a_nats - ins_1x_nats).abs() < 1e-12,
+        "equal-weight dual identical towers must match single-tower true nats: {ins_a_nats} vs {ins_1x_nats}"
     );
 }
 
