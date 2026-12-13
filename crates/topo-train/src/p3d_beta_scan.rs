@@ -13,7 +13,7 @@
 //!   AFDB 10-channel feature reuse (`0` `PDB100` 3D features), and `BetaOmp` Anti-SP-Poisoning
 //!   N-terminal `SEC_SPI` marginalization.
 
-use crate::crf_labels::{CrfMaskBuildSpec, build_crf_label_masks};
+use crate::crf_labels::{CrfMaskBuildSpec, SilverSlabNonTmPolicy, build_crf_label_masks};
 use crate::features_3d::{
     Afdb3dFeaturesV2, AfdbV2FeatureInputs, ChainSlabProjectionInput, MIN_BETA_BARREL_SHEET_AA,
     ProjectedChainSlab, SlabConfidenceGate, build_atom_to_precursor_map,
@@ -23,6 +23,7 @@ use crate::features_3d::{
     passes_strict_unannotated_beta_barrel_gate, project_evaluated_chain_slab,
 };
 use crate::quarantine::{QuarantineIndex, batch_resolve_vault_clusters};
+use crate::quarantine_homolog::LocalHomologScratch;
 use crate::shard_io::SkippedCounters;
 use crate::types::{CoarseTaxonomy, SlabSourceKind, TopoProteinClass};
 use crate::uniprot_tsv::normalize_accession_stem;
@@ -132,6 +133,7 @@ pub(crate) struct StageBCandidateMeta {
     pub tax_id: u32,
     pub afdb_cids: Vec<P3dChainId>,
     pub pdb_cids: Vec<P3dChainId>,
+    pub is_local_homolog_30pct: bool,
 }
 
 /// Admitted direct-mined β-OMP candidate returned by Stage C for unified shard emission.
@@ -297,9 +299,12 @@ fn decode_stage_b_chunks(
 ) -> Vec<StageBCandidateMeta> {
     let mut out = Vec::new();
     for chunk in tasks.chunks(SCAN_CHUNK_SIZE) {
+        let q_ref: &QuarantineIndex = quarantine;
         let decoded: Vec<StageBDecodeRes> = chunk
             .par_iter()
-            .map(|task| decode_one_stage_b_task(task, ctx))
+            .map_init(LocalHomologScratch::default, |scratch, task| {
+                decode_one_stage_b_task(task, ctx, q_ref, scratch)
+            })
             .collect();
         for res in decoded {
             match res {
@@ -332,6 +337,8 @@ fn decode_stage_b_chunks(
 fn decode_one_stage_b_task(
     task: &StageBDecodeTask,
     ctx: &P3dBetaPrepareCtx<'_>,
+    quarantine: &QuarantineIndex,
+    scratch: &mut LocalHomologScratch,
 ) -> StageBDecodeRes {
     let Some(seq) = task
         .sprot_seq_id
@@ -379,6 +386,7 @@ fn decode_one_stage_b_task(
                 .and_then(|sid| ctx.u30_reader.metadata().seq_tax_id(sid))
         })
         .map_or(0, pvault_core::types::TaxId::get);
+    let is_local_homolog_30pct = quarantine.check_local_homolog(&seq, scratch);
     StageBDecodeRes::Ready(Box::new(StageBCandidateMeta {
         accession: task.accession.clone(),
         sprot_seq_id: task.sprot_seq_id,
@@ -389,6 +397,7 @@ fn decode_one_stage_b_task(
         tax_id,
         afdb_cids: task.afdb_cids.clone(),
         pdb_cids: task.pdb_cids.clone(),
+        is_local_homolog_30pct,
     }))
 }
 
@@ -735,7 +744,8 @@ fn evaluate_one_beta_candidate(
         };
     }
 
-    // Enforce `BetaOmp` Anti-SP-Poisoning N-terminal `SEC_SPI` marginalization (`has_rule_only_sorting = true`).
+    // Enforce `BetaOmp` Anti-SP-Poisoning N-terminal `SEC_SPI` marginalization (`has_rule_only_sorting = true`)
+    // and v3 `SilverSlab3d` barrel-domain non-strand partial masking (`D4 P2-3`).
     let mask_spec = CrfMaskBuildSpec {
         seq_len: seq.len(),
         primary_class: TopoProteinClass::BetaOmp,
@@ -746,6 +756,8 @@ fn evaluate_one_beta_candidate(
         topo_doms: &[],
         intramems: &[],
         slab_observed: Some(&slab.slab_observed),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&mask_spec) else {
         return StageCEvalOutcome::UnsatisfiableMask {

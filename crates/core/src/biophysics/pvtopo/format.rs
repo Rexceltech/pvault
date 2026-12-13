@@ -4,8 +4,8 @@
 use super::types::{
     PVTOPO_ALIGN, PVTOPO_ALL_VALID_CRF_MASK, PVTOPO_FEATURE_DIM, PVTOPO_HEADER_BYTES, PVTOPO_MAGIC,
     PVTOPO_MAX_BLOCKS, PVTOPO_MAX_CHANNELS, PVTOPO_MAX_EXPAND_RATIO, PVTOPO_MAX_KERNEL_SIZE,
-    PVTOPO_MAX_MEMBERS, PVTOPO_NUM_CRF_STATES, PVTOPO_TEMP_MAX, PVTOPO_TEMP_MIN, PVTOPO_VERSION,
-    PvTopoArchId, PvTopoError,
+    PVTOPO_MAX_MEMBERS, PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_NUM_CRF_STATES, PVTOPO_TEMP_MAX,
+    PVTOPO_TEMP_MIN, PVTOPO_VERSION_V1, PVTOPO_VERSION_V2, PvTopoArchId, PvTopoError,
 };
 use crate::sha256::Sha256Hasher;
 
@@ -38,7 +38,10 @@ pub struct RawPvTopoHeader {
     pub expand_ratio: u8,
     pub layer_norm_eps: f32,
     pub flags: u32,
-    pub reserved: [u8; 96],
+    /// Minimum α-TM helix residency duration in residues (`version == 1` requires `0` -> runtime `1`;
+    /// `version == 2` requires `1..=32`, canonical v3 = `10`).
+    pub min_tm_duration_aa: u8,
+    pub reserved: [u8; 95],
 }
 
 const _: () = assert!(core::mem::size_of::<RawPvTopoHeader>() == PVTOPO_HEADER_BYTES);
@@ -53,7 +56,8 @@ const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, next_state_masks) =
 const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, num_members) == 146);
 const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, layer_norm_eps) == 152);
 const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, flags) == 156);
-const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, reserved) == 160);
+const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, min_tm_duration_aa) == 160);
+const _: () = assert!(core::mem::offset_of!(RawPvTopoHeader, reserved) == 161);
 
 /// Computes the exact 252-byte `header_crc32c` over `header[0..60] || header[64..256]` matching
 /// `export_pvtopo.py` (`crc32c(buf[64:256], init=crc32c(buf[0:60]))`).
@@ -67,6 +71,7 @@ pub fn compute_header_crc32c(header_bytes: &[u8]) -> u32 {
 /// Validated architectural hyperparameters extracted from [`RawPvTopoHeader`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PvTopoConfig {
+    pub format_version: u32,
     pub arch_id: PvTopoArchId,
     pub num_members: usize,
     pub input_dim: usize,
@@ -78,6 +83,7 @@ pub struct PvTopoConfig {
     pub dilations: [usize; PVTOPO_MAX_BLOCKS],
     pub layer_norm_eps: f32,
     pub member_stride_bytes: usize,
+    pub min_tm_duration_aa: usize,
 }
 
 impl PvTopoConfig {
@@ -123,6 +129,25 @@ impl PvTopoGrammar {
     #[must_use]
     pub const fn trans_allowed(&self, u: usize, v: usize) -> bool {
         ((self.next_state_masks[u] >> v) & 1) != 0
+    }
+
+    /// Returns `true` iff `self` is a valid graph-disjoint subgraph of [`Self::CANONICAL`]:
+    /// zero transitions outside `CANONICAL.next_state_masks` and zero end-state bits on sorting
+    /// states `4..=8`. Guarantees exact 8-class partition identity `LSE(log Z_c) == log Z_all`.
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical_subgraph(&self) -> bool {
+        if (self.legal_end_mask & !Self::CANONICAL.legal_end_mask) != 0 {
+            return false;
+        }
+        let mut u = 0usize;
+        while u < PVTOPO_NUM_CRF_STATES {
+            if (self.next_state_masks[u] & !Self::CANONICAL.next_state_masks[u]) != 0 {
+                return false;
+            }
+            u += 1;
+        }
+        true
     }
 }
 
@@ -485,18 +510,48 @@ pub fn compute_a1_member_stride_u64(
     Ok(total)
 }
 
+fn resolve_header_version_and_duration(hdr: &RawPvTopoHeader) -> Result<(u32, usize), PvTopoError> {
+    match hdr.version {
+        PVTOPO_VERSION_V1 => {
+            if hdr.min_tm_duration_aa != 0 {
+                return Err(PvTopoError::InvalidMinTmDuration {
+                    version: PVTOPO_VERSION_V1,
+                    value: hdr.min_tm_duration_aa,
+                });
+            }
+            Ok((PVTOPO_VERSION_V1, 1))
+        }
+        PVTOPO_VERSION_V2 => {
+            if hdr.min_tm_duration_aa == 0 || hdr.min_tm_duration_aa > PVTOPO_MAX_MIN_TM_DURATION_AA
+            {
+                return Err(PvTopoError::InvalidMinTmDuration {
+                    version: PVTOPO_VERSION_V2,
+                    value: hdr.min_tm_duration_aa,
+                });
+            }
+            Ok((PVTOPO_VERSION_V2, usize::from(hdr.min_tm_duration_aa)))
+        }
+        found => Err(PvTopoError::UnsupportedVersion {
+            found,
+            expected: PVTOPO_VERSION_V2,
+        }),
+    }
+}
+
+struct ValidatedHeaderArch {
+    format_version: u32,
+    min_tm_duration_aa: usize,
+    arch_id: PvTopoArchId,
+    dilations: [usize; PVTOPO_MAX_BLOCKS],
+}
+
 fn validate_header_arch_and_dims(
     hdr: &RawPvTopoHeader,
-) -> Result<(PvTopoArchId, [usize; PVTOPO_MAX_BLOCKS]), PvTopoError> {
+) -> Result<ValidatedHeaderArch, PvTopoError> {
     if hdr.magic != PVTOPO_MAGIC {
         return Err(PvTopoError::InvalidMagic(hdr.magic));
     }
-    if hdr.version != PVTOPO_VERSION {
-        return Err(PvTopoError::UnsupportedVersion {
-            found: hdr.version,
-            expected: PVTOPO_VERSION,
-        });
-    }
+    let (format_version, min_tm_duration_aa) = resolve_header_version_and_duration(hdr)?;
     let arch_id =
         PvTopoArchId::from_u32(hdr.arch_id).ok_or(PvTopoError::UnsupportedArchId(hdr.arch_id))?;
     if hdr.flags != 0 {
@@ -564,13 +619,23 @@ fn validate_header_arch_and_dims(
             ));
         }
     }
-    Ok((arch_id, dilations))
+    Ok(ValidatedHeaderArch {
+        format_version,
+        min_tm_duration_aa,
+        arch_id,
+        dilations,
+    })
 }
 
 fn validate_header_fields(
     hdr: &RawPvTopoHeader,
 ) -> Result<(PvTopoConfig, PvTopoGrammar), PvTopoError> {
-    let (arch_id, dilations) = validate_header_arch_and_dims(hdr)?;
+    let ValidatedHeaderArch {
+        format_version,
+        min_tm_duration_aa,
+        arch_id,
+        dilations,
+    } = validate_header_arch_and_dims(hdr)?;
     for (idx, &t) in hdr.temperatures_f32.iter().enumerate() {
         if !t.is_finite() || !(PVTOPO_TEMP_MIN..=PVTOPO_TEMP_MAX).contains(&t) {
             return Err(PvTopoError::InvalidTemperature {
@@ -615,6 +680,7 @@ fn validate_header_fields(
 
     Ok((
         PvTopoConfig {
+            format_version,
             arch_id,
             num_members: usize::from(hdr.num_members),
             input_dim: usize::from(hdr.input_dim),
@@ -626,6 +692,7 @@ fn validate_header_fields(
             dilations,
             layer_norm_eps: hdr.layer_norm_eps,
             member_stride_bytes,
+            min_tm_duration_aa,
         },
         grammar,
     ))
@@ -897,8 +964,19 @@ fn slice_member_view_o1<'a>(
     })
 }
 
-/// Deterministic synthetic `PVTOPO01` `A1` binary image builder for unit tests and Criterion
-/// microbenchmarks (`C = channels`, `num_blocks = 6`, `expand_ratio = 2`, `num_members = 1..=5`).
+struct SyntheticA1Spec<'a> {
+    num_members: u8,
+    channels: u16,
+    num_blocks: u8,
+    dilations: &'a [u16],
+    temperatures_f32: [f32; 4],
+    version: u32,
+    min_tm_duration_aa: u8,
+}
+
+/// Deterministic synthetic `PVTOPO01` `A1` binary image builder (`version = 1`, `D = 1`) for unit
+/// tests and Criterion microbenchmarks (`C = channels`, `num_blocks = 6`, `expand_ratio = 2`,
+/// `num_members = 1..=5`).
 pub fn build_synthetic_a1_pvtopo_buf(
     num_members: u8,
     channels: u16,
@@ -906,6 +984,50 @@ pub fn build_synthetic_a1_pvtopo_buf(
     dilations: &[u16],
     temperatures_f32: [f32; 4],
 ) -> Result<AlignedPvTopoBuf, PvTopoError> {
+    build_synthetic_a1_pvtopo_buf_inner(&SyntheticA1Spec {
+        num_members,
+        channels,
+        num_blocks,
+        dilations,
+        temperatures_f32,
+        version: PVTOPO_VERSION_V1,
+        min_tm_duration_aa: 0,
+    })
+}
+
+/// Deterministic synthetic `PVTOPO01` `A1` `version = 2` (semi-Markov duration-tied CRF) binary
+/// image builder with explicit `min_tm_duration_aa` (`1..=32`, canonical v3 = `10`).
+pub fn build_synthetic_a1_pvtopo_buf_v2(
+    num_members: u8,
+    channels: u16,
+    num_blocks: u8,
+    dilations: &[u16],
+    temperatures_f32: [f32; 4],
+    min_tm_duration_aa: u8,
+) -> Result<AlignedPvTopoBuf, PvTopoError> {
+    build_synthetic_a1_pvtopo_buf_inner(&SyntheticA1Spec {
+        num_members,
+        channels,
+        num_blocks,
+        dilations,
+        temperatures_f32,
+        version: PVTOPO_VERSION_V2,
+        min_tm_duration_aa,
+    })
+}
+
+fn build_synthetic_a1_pvtopo_buf_inner(
+    spec: &SyntheticA1Spec<'_>,
+) -> Result<AlignedPvTopoBuf, PvTopoError> {
+    let SyntheticA1Spec {
+        num_members,
+        channels,
+        num_blocks,
+        dilations,
+        temperatures_f32,
+        version,
+        min_tm_duration_aa,
+    } = *spec;
     let input_dim = u16::try_from(PVTOPO_FEATURE_DIM)
         .map_err(|_| PvTopoError::InvalidDimensions("input_dim"))?;
     let stem_k = 5u8;
@@ -961,7 +1083,7 @@ pub fn build_synthetic_a1_pvtopo_buf(
 
     let mut hdr = RawPvTopoHeader {
         magic: PVTOPO_MAGIC,
-        version: PVTOPO_VERSION,
+        version,
         arch_id: u32::from(PvTopoArchId::A1 as u8),
         payload_offset: PVTOPO_HEADER_BYTES as u64,
         payload_bytes: payload_len as u64,
@@ -984,7 +1106,8 @@ pub fn build_synthetic_a1_pvtopo_buf(
         expand_ratio,
         layer_norm_eps: 1.0e-5,
         flags: 0,
-        reserved: [0u8; 96],
+        min_tm_duration_aa,
+        reserved: [0u8; 95],
     };
     let hdr_bytes_zero = bytemuck::bytes_of(&hdr);
     hdr.header_crc32c = compute_header_crc32c(hdr_bytes_zero);

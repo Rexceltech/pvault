@@ -17,22 +17,25 @@ pub mod types;
 mod tests;
 
 pub use crf::{
-    CrfPotentials, CrfScratch, DecodedCrfPathMetadata, crf_forward_backward, crf_viterbi_decode,
-    decode_path_metadata,
+    CrfLattice, CrfPotentials, CrfScratch, DecodedCrfPathMetadata, crf_class_log_partitions,
+    crf_class_posteriors, crf_forward_backward, crf_forward_backward_lattice, crf_viterbi_decode,
+    crf_viterbi_decode_lattice, decode_path_metadata,
 };
 pub use format::{
     AlignedPvTopoBuf, PvTopoBlockView, PvTopoConfig, PvTopoGrammar, PvTopoMemberView,
     PvTopoWeightsProof, PvTopoWeightsView, RawPvTopoHeader, build_synthetic_a1_pvtopo_buf,
-    compute_a1_member_stride_u64, compute_header_crc32c, validate_pvtopo_bytes,
+    build_synthetic_a1_pvtopo_buf_v2, compute_a1_member_stride_u64, compute_header_crc32c,
+    validate_pvtopo_bytes,
 };
 pub use kernel::{PvTopoScratch, build_features_into, infer_pvtopo, resolve_modality_regime};
 pub use types::{
     CoarseTaxonomy, CrfState, MembraneCrossingOrientation, ModalityRegime, PVTOPO_ALIGN,
-    PVTOPO_ALL_VALID_CRF_MASK, PVTOPO_COARSE_TAX_CHANNELS, PVTOPO_FEATURE_DIM, PVTOPO_HEADER_BYTES,
-    PVTOPO_MAGIC, PVTOPO_MAX_BLOCKS, PVTOPO_MAX_CHANNELS, PVTOPO_MAX_EXPAND_RATIO,
-    PVTOPO_MAX_KERNEL_SIZE, PVTOPO_MAX_MEMBERS, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_AA_TOKENS,
+    PVTOPO_ALL_VALID_CRF_MASK, PVTOPO_COARSE_TAX_CHANNELS, PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    PVTOPO_FEATURE_DIM, PVTOPO_HEADER_BYTES, PVTOPO_MAGIC, PVTOPO_MAX_BLOCKS, PVTOPO_MAX_CHANNELS,
+    PVTOPO_MAX_EXPAND_RATIO, PVTOPO_MAX_KERNEL_SIZE, PVTOPO_MAX_MEMBERS,
+    PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_AA_TOKENS,
     PVTOPO_NUM_CRF_STATES, PVTOPO_POS_ENC_CHANNELS, PVTOPO_STRUCT_3D_CHANNELS, PVTOPO_TEMP_MAX,
-    PVTOPO_TEMP_MIN, PVTOPO_UNKNOWN_AA_U8, PVTOPO_VERSION, PvTopo3dInput, PvTopoArchId,
-    PvTopoError, PvTopoInput, PvTopoMsaInput, PvTopoPrediction, PvTopoSequence,
-    PvTopoSortingSignal, PvTopoSpan, TopoProteinClass, TopoSortingKind,
+    PVTOPO_TEMP_MIN, PVTOPO_UNKNOWN_AA_U8, PVTOPO_VERSION, PVTOPO_VERSION_V1, PVTOPO_VERSION_V2,
+    PvTopo3dInput, PvTopoArchId, PvTopoError, PvTopoInput, PvTopoMsaInput, PvTopoPrediction,
+    PvTopoSequence, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass, TopoSortingKind,
 };

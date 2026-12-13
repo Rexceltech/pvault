@@ -19,11 +19,17 @@ from torch import Tensor
 
 from .biophys_1d import compute_biophys_1d_features
 from .constants import (
+    ALL_SORTING_MASK,
     ALL_VALID_CRF_MASK,
+    ALPHA_LOOP_MASK,
+    ALPHA_TM_MASK,
+    ALPHA_WILDCARD_MASK,
+    BETA_OMP_MASK,
     ClassLossWeights,
     ClusterSourceKind,
     CoarseTaxonomy,
     ColFlags,
+    CrfState,
     DEFAULT_CLASS_WEIGHTS,
     DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
@@ -33,6 +39,7 @@ from .constants import (
     MSA_PROFILE_CHANNELS,
     ModalityRegime,
     NUM_CV_FOLDS,
+    OMP_LOOP_MASK,
     PVTSHD_HEADER_BYTES,
     PVTSHD_NUM_SECTIONS,
     PVTSHD_RECORD_BYTES,
@@ -55,7 +62,7 @@ from .constants import (
     crc32c,
     feature_layout_for_struct3d_channels,
 )
-from .crf import CrfGrammar
+from .crf import CrfGrammar, validate_min_tm_duration_aa
 
 _HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIQHHI20sI")
 _SECTION_DESC_STRUCT = struct.Struct("<QQII")
@@ -114,6 +121,10 @@ class SamplerConfig:
     epoch_samples: int = 4096
     class_temp_alpha: float = 0.35
     alpha_tm_curated_cluster_boost: float = 3.0
+    euk_oriented_alpha_tm_cluster_boost: float = 1.0
+    euk_alpha_tm_cluster_boost: float = 1.0
+    beta_omp_curated_cluster_boost: float = 1.0
+    tat_curated_cluster_boost: float = 1.0
     beta_omp_quota_boost: float = 1.0
     tat_quota_boost: float = 1.0
     mtp_quota_boost: float = 1.0
@@ -127,6 +138,12 @@ class SamplerConfig:
         if not math.isfinite(self.class_temp_alpha) or self.class_temp_alpha < 0.0:
             raise ValueError(f"class_temp_alpha must be finite and >= 0.0, got {self.class_temp_alpha!r}")
         _require_pos_float("alpha_tm_curated_cluster_boost", self.alpha_tm_curated_cluster_boost)
+        _require_pos_float(
+            "euk_oriented_alpha_tm_cluster_boost", self.euk_oriented_alpha_tm_cluster_boost
+        )
+        _require_pos_float("euk_alpha_tm_cluster_boost", self.euk_alpha_tm_cluster_boost)
+        _require_pos_float("beta_omp_curated_cluster_boost", self.beta_omp_curated_cluster_boost)
+        _require_pos_float("tat_curated_cluster_boost", self.tat_curated_cluster_boost)
         _require_pos_float("beta_omp_quota_boost", self.beta_omp_quota_boost)
         _require_pos_float("tat_quota_boost", self.tat_quota_boost)
         _require_pos_float("mtp_quota_boost", self.mtp_quota_boost)
@@ -1000,6 +1017,249 @@ def build_protein_feature_array(
     return feats, label_mask_u16
 
 
+def apply_silver_slab_non_tm_mask(
+    label_mask_u16: np.ndarray,
+    ref: ProteinIndexRef,
+    *,
+    min_boundary_dist_aa: int = 3,
+) -> np.ndarray:
+    """Applies topology-disjoint partial-label widening on SilverSlab3d non-TM regions (D4 P2-3).
+
+    - Gold269 / SilverNonRule / non-membrane records are returned untouched.
+    - SilverSlab3d AlphaTM: unannotated non-TM residues >= min_boundary_dist_aa away from detected
+      TM boundaries widen to ALPHA_WILDCARD_MASK (preserving sorting bits, never adding BetaOmp).
+    - SilverSlab3d BetaOMP: unannotated non-strand residues inside the barrel domain
+      [first_strand_start .. last_strand_end) >= min_boundary_dist_aa from detected strands widen
+      to OMP_WILDCARD_MASK (preserving soluble outer domains and sorting bits, never adding AlphaTM).
+    - 100% idempotent when applied to already-masked v3 shards.
+    """
+    if ref.label_tier != int(LabelSourceTier.SILVER_SLAB_3D):
+        return label_mask_u16
+    if ref.primary_class == int(TopoProteinClass.ALPHA_TM):
+        loop_mask = ALPHA_LOOP_MASK
+        tm_mask = ALPHA_TM_MASK
+        restrict_barrel = False
+    elif ref.primary_class == int(TopoProteinClass.BETA_OMP):
+        loop_mask = OMP_LOOP_MASK
+        tm_mask = BETA_OMP_MASK
+        restrict_barrel = True
+    else:
+        return label_mask_u16
+
+    m = np.asarray(label_mask_u16, dtype=np.uint16)
+    seq_len = int(m.shape[0])
+    if seq_len == 0:
+        return m
+
+    strict_tm = ((m & tm_mask) != 0) & ((m & loop_mask) == 0)
+    tm_indices = np.flatnonzero(strict_tm)
+    if tm_indices.size == 0:
+        return m
+
+    collar = max(0, int(min_boundary_dist_aa) - 1)
+    near_span = strict_tm.copy()
+    for shift in range(1, collar + 1):
+        if shift < seq_len:
+            near_span[:-shift] |= strict_tm[shift:]
+            near_span[shift:] |= strict_tm[:-shift]
+
+    base = m & np.uint16(~ALL_SORTING_MASK & 0xFFFF)
+    eligible = (~near_span) & (base == np.uint16(loop_mask))
+    if restrict_barrel:
+        first_s = int(tm_indices[0])
+        last_e = int(tm_indices[-1]) + 1
+        in_barrel = np.zeros((seq_len,), dtype=np.bool_)
+        in_barrel[first_s:last_e] = True
+        eligible &= in_barrel
+
+    if not bool(np.any(eligible)):
+        return m
+    out = m.copy()
+    out[eligible] |= np.uint16(tm_mask)
+    return out
+
+
+def verify_mask_satisfiable_with_min_tm_duration(
+    label_mask_u16: np.ndarray,
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> bool:
+    """Verifies that label_mask_u16 admits >= 1 legal start-to-end path under duration D."""
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    masks = [int(v) for v in np.asarray(label_mask_u16, dtype=np.uint16).tolist()]
+    if not masks:
+        return False
+    first = masks[0]
+    if first == 0 or (first & ~ALL_VALID_CRF_MASK) != 0:
+        return False
+    if d_min == 1:
+        reach = first & grammar.legal_start_mask
+        if reach == 0:
+            return False
+        for m in masks[1:]:
+            if m == 0 or (m & ~ALL_VALID_CRF_MASK) != 0:
+                return False
+            nxt = 0
+            for u, adj in enumerate(grammar.next_state_masks):
+                if (reach >> u) & 1:
+                    nxt |= adj
+            reach = nxt & m
+            if reach == 0:
+                return False
+        return (reach & grammar.legal_end_mask) != 0
+
+    tm9_bit = 1 << int(CrfState.ALPHA_TM_IN_TO_OUT)
+    tm10_bit = 1 << int(CrfState.ALPHA_TM_OUT_TO_IN)
+    alpha_tm_bits = tm9_bit | tm10_bit
+    start_allowed = first & grammar.legal_start_mask
+    reach_non_tm = start_allowed & ~alpha_tm_bits
+    reach_tm9 = 1 if (start_allowed & tm9_bit) else 0
+    reach_tm10 = 1 if (start_allowed & tm10_bit) else 0
+    if reach_non_tm == 0 and reach_tm9 == 0 and reach_tm10 == 0:
+        return False
+
+    full_bit = 1 << (d_min - 1)
+    step_mask = (1 << d_min) - 1
+    next_masks = grammar.next_state_masks
+    for m in masks[1:]:
+        if m == 0 or (m & ~ALL_VALID_CRF_MASK) != 0:
+            return False
+        tm9_c = (reach_tm9 & full_bit) != 0
+        tm10_c = (reach_tm10 & full_bit) != 0
+        eff_prev = reach_non_tm | (tm9_bit if tm9_c else 0) | (tm10_bit if tm10_c else 0)
+        next_from_base = 0
+        next_from_non_tm = 0
+        for u, adj in enumerate(next_masks):
+            b = 1 << u
+            if eff_prev & b:
+                next_from_base |= adj
+            if reach_non_tm & b:
+                next_from_non_tm |= adj
+        next_non_tm = next_from_base & ~alpha_tm_bits & m
+        next_tm9 = ((reach_tm9 << 1) & step_mask) | (full_bit if tm9_c else 0)
+        if next_from_non_tm & tm9_bit:
+            next_tm9 |= 1
+        if (m & tm9_bit) == 0:
+            next_tm9 = 0
+        next_tm10 = ((reach_tm10 << 1) & step_mask) | (full_bit if tm10_c else 0)
+        if next_from_non_tm & tm10_bit:
+            next_tm10 |= 1
+        if (m & tm10_bit) == 0:
+            next_tm10 = 0
+        reach_non_tm, reach_tm9, reach_tm10 = next_non_tm, next_tm9, next_tm10
+        if reach_non_tm == 0 and reach_tm9 == 0 and reach_tm10 == 0:
+            return False
+
+    eff_end = (
+        reach_non_tm
+        | (tm9_bit if (reach_tm9 & full_bit) else 0)
+        | (tm10_bit if (reach_tm10 & full_bit) else 0)
+    )
+    return (eff_end & grammar.legal_end_mask) != 0
+
+
+def ensure_mask_satisfiable_for_min_tm_duration(
+    label_mask_u16: np.ndarray,
+    primary_class: int,
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> np.ndarray:
+    """Deterministic multi-step AlphaTM duration-satisfiability relaxation for training & OOF NLL."""
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    m = np.asarray(label_mask_u16, dtype=np.uint16)
+    if d_min == 1 or primary_class != int(TopoProteinClass.ALPHA_TM):
+        return m
+    if verify_mask_satisfiable_with_min_tm_duration(m, grammar, d_min):
+        return m
+
+    out = m.copy()
+    seq_len = int(out.shape[0])
+    if seq_len < d_min:
+        # Degenerate < D synthetic sequence: widen AlphaTM positions so NLL never crashes.
+        out[(out & np.uint16(ALPHA_TM_MASK)) != 0] |= np.uint16(ALPHA_WILDCARD_MASK)
+        return out
+
+    def _is_strict_tm(val: int) -> bool:
+        return (val & ALPHA_TM_MASK) != 0 and (val & ALPHA_LOOP_MASK) == 0
+
+    def _is_junction(val: int) -> bool:
+        return (val & ALPHA_TM_MASK) != 0 and (val & ALPHA_LOOP_MASK) != 0
+
+    runs: list[tuple[int, int]] = []
+    i = 0
+    while i < seq_len:
+        if _is_strict_tm(int(out[i])):
+            s = i
+            while i < seq_len and _is_strict_tm(int(out[i])):
+                i += 1
+            runs.append((s, i))
+        else:
+            i += 1
+
+    # Pass 1: asymmetric outward collar expansion for short or junction-adjacent runs.
+    for s, e in runs:
+        run_len = e - s
+        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
+            e < seq_len and _is_junction(int(out[e]))
+        )
+        needed = d_min + 1 if touches_j else d_min
+        if run_len >= needed:
+            continue
+        deficit = needed - run_len
+        left_avail = s
+        right_avail = seq_len - e
+        left_take = min(deficit // 2, left_avail)
+        right_take = min(deficit - left_take, right_avail)
+        if left_take + right_take < deficit:
+            left_take = min(deficit - right_take, left_avail)
+        if left_take > 0:
+            out[s - left_take : s] |= np.uint16(ALPHA_WILDCARD_MASK)
+        if right_take > 0:
+            out[e : e + right_take] |= np.uint16(ALPHA_WILDCARD_MASK)
+
+    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
+        return out
+
+    # Pass 2: widen remaining short/junction runs themselves (topology-disjoint ALPHA_WILDCARD_MASK).
+    for s, e in runs:
+        run_len = e - s
+        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
+            e < seq_len and _is_junction(int(out[e]))
+        )
+        if run_len < d_min or (touches_j and run_len <= d_min + 1):
+            out[s:e] |= np.uint16(ALPHA_WILDCARD_MASK)
+    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
+        return out
+
+    # Pass 3: final safety net on conflicting oriented labels (never adds BetaOmp).
+    out |= np.uint16(ALPHA_WILDCARD_MASK)
+    return out
+
+
+def _extract_nterm_orient_targets(
+    label_mask_u16: np.ndarray,
+    ref: ProteinIndexRef,
+) -> np.ndarray:
+    """Extracts pre-TM1 strict Inside(0)/Outside(1) targets (-1 ignore) for oriented AlphaTM chains."""
+    seq_len = ref.seq_len
+    targets = np.full((seq_len,), -1, dtype=np.int8)
+    if ref.primary_class != int(TopoProteinClass.ALPHA_TM):
+        return targets
+    if (ref.presence_flags & int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)) == 0:
+        return targets
+    m = np.asarray(label_mask_u16, dtype=np.uint16)
+    strict_tm = np.flatnonzero(((m & np.uint16(ALPHA_TM_MASK)) != 0) & ((m & np.uint16(ALPHA_LOOP_MASK)) == 0))
+    first_tm = int(strict_tm[0]) if strict_tm.size > 0 else seq_len
+    if first_tm <= 0:
+        return targets
+    prefix = m[:first_tm]
+    in_bit = np.uint16(1 << int(CrfState.INSIDE))
+    out_bit = np.uint16(1 << int(CrfState.OUTSIDE))
+    targets[:first_tm][prefix == in_bit] = 0
+    targets[:first_tm][prefix == out_bit] = 1
+    return targets
+
+
 @dataclass(frozen=True)
 class PaddedBatch:
     """Contiguous padded batch ready for model forward + fp32 partial-label CRF."""
@@ -1010,6 +1270,8 @@ class PaddedBatch:
     tier_weights: Tensor  # [B] float32
     refs: tuple[ProteinIndexRef, ...]
     gold_cleavage_targets: Tensor  # [B] int64 (-1 if not HAS_GOLD269_CLEAVAGE; else cleavage_pos - 1)
+    nterm_orient_targets: Tensor  # [B, T_max] int8 (-1 ignore, 0 strict Inside, 1 strict Outside)
+    is_euk: Tensor  # [B] bool
 
 
 def collate_protein_batch(
@@ -1024,10 +1286,15 @@ def collate_protein_batch(
     adversarial_mask_nterm_3d_aa: int = 0,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     mask_slab_channels: bool = False,
+    mask_silver_slab_non_tm: bool = False,
+    min_tm_duration_aa: int = 1,
+    euk_tm_orientation_weight: float = 1.0,
 ) -> PaddedBatch:
     """Materializes a padded batch tensor directly from zero-copy shard views."""
     if not refs:
         raise ValueError("Cannot collate an empty batch")
+    _require_pos_float("euk_tm_orientation_weight", euk_tm_orientation_weight)
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     batch_size = len(refs)
     t_max = max(r.seq_len for r in refs)
     feat_dim = feature_cfg.resolve_for_shard_channels(corpus.struct3d_channels)[0]
@@ -1035,11 +1302,14 @@ def collate_protein_batch(
     mask_buf = np.ones((batch_size, t_max), dtype=np.int32)  # safe dummy pad mask (Inside=1)
     lengths_buf = np.empty(batch_size, dtype=np.int64)
     gold_cleave_buf = np.full(batch_size, -1, dtype=np.int64)
+    nterm_orient_buf = np.full((batch_size, t_max), -1, dtype=np.int8)
+    is_euk_buf = np.zeros((batch_size,), dtype=np.bool_)
     tier_lut = tier_weights_cfg.as_array()
     class_lut = class_weights_cfg.as_array()
     weights_buf = np.empty(batch_size, dtype=np.float32)
 
     gold_flag = int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
+    orient_flag = int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)
     for b, ref in enumerate(refs):
         feats, lmask = build_protein_feature_array(
             corpus,
@@ -1052,10 +1322,26 @@ def collate_protein_batch(
             mask_slab_channels=mask_slab_channels,
         )
         seq_len = ref.seq_len
+        nterm_orient_buf[b, :seq_len] = _extract_nterm_orient_targets(lmask, ref)
+        if mask_silver_slab_non_tm:
+            lmask = apply_silver_slab_non_tm_mask(lmask, ref)
+        if d_min > 1:
+            lmask = ensure_mask_satisfiable_for_min_tm_duration(
+                lmask, ref.primary_class, corpus.grammar, d_min
+            )
         feat_buf[b, :seq_len, :] = feats
         mask_buf[b, :seq_len] = lmask.astype(np.int32, copy=False)
         lengths_buf[b] = seq_len
-        weights_buf[b] = tier_lut[ref.label_tier] * class_lut[ref.primary_class]
+        row_w = float(tier_lut[ref.label_tier] * class_lut[ref.primary_class])
+        is_euk = ref.coarse_tax == int(CoarseTaxonomy.EUK)
+        is_euk_buf[b] = is_euk
+        if (
+            is_euk
+            and ref.primary_class == int(TopoProteinClass.ALPHA_TM)
+            and (ref.presence_flags & orient_flag) != 0
+        ):
+            row_w *= float(euk_tm_orientation_weight)
+        weights_buf[b] = row_w
         if (ref.presence_flags & gold_flag) != 0 and 1 <= ref.cleavage_pos <= seq_len:
             gold_cleave_buf[b] = ref.cleavage_pos - 1
 
@@ -1066,6 +1352,8 @@ def collate_protein_batch(
         tier_weights=torch.from_numpy(weights_buf),
         refs=tuple(refs),
         gold_cleavage_targets=torch.from_numpy(gold_cleave_buf),
+        nterm_orient_targets=torch.from_numpy(nterm_orient_buf),
+        is_euk=torch.from_numpy(is_euk_buf),
     )
 
 
@@ -1109,12 +1397,32 @@ class ClusterBalancedEpochSampler:
                 cls_weight *= config.mtp_quota_boost
             raw_weights[cls_id] = cls_weight
 
-            # Within AlphaTM, boost Swiss-Prot curated (Gold269/SilverNonRule) clusters for TOPO_DOM supervision.
+            # Within-class cluster weighting: boost curated Gold269/SilverNonRule & eukaryotic oriented AlphaTM.
             c_weights = np.ones(len(cluster_lists), dtype=np.float64)
+            curated_tiers = (int(LabelSourceTier.GOLD_269), int(LabelSourceTier.SILVER_NON_RULE))
+            orient_flag = int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)
             if cls_id == int(TopoProteinClass.ALPHA_TM):
                 for idx, members in enumerate(cluster_lists):
-                    if any(m.label_tier in (LabelSourceTier.GOLD_269, LabelSourceTier.SILVER_NON_RULE) for m in members):
-                        c_weights[idx] = config.alpha_tm_curated_cluster_boost
+                    w = 1.0
+                    if any(m.label_tier in curated_tiers for m in members):
+                        w *= config.alpha_tm_curated_cluster_boost
+                    if any(m.coarse_tax == int(CoarseTaxonomy.EUK) for m in members):
+                        w *= config.euk_alpha_tm_cluster_boost
+                    if any(
+                        m.coarse_tax == int(CoarseTaxonomy.EUK)
+                        and (m.presence_flags & orient_flag) != 0
+                        for m in members
+                    ):
+                        w *= config.euk_oriented_alpha_tm_cluster_boost
+                    c_weights[idx] = w
+            elif cls_id == int(TopoProteinClass.BETA_OMP):
+                for idx, members in enumerate(cluster_lists):
+                    if any(m.label_tier in curated_tiers for m in members):
+                        c_weights[idx] = config.beta_omp_curated_cluster_boost
+            elif cls_id == int(TopoProteinClass.TAT):
+                for idx, members in enumerate(cluster_lists):
+                    if any(m.label_tier in curated_tiers for m in members):
+                        c_weights[idx] = config.tat_curated_cluster_boost
             c_weights /= c_weights.sum()
             self._class_cluster_weights[cls_id] = c_weights
 

@@ -2,7 +2,8 @@
 //! (`pvault_core::biophysics::pvtopo::kernel`, `INV-TOPO-RUST-INFERENCE-1`).
 
 use super::crf::{
-    CrfPotentials, CrfScratch, crf_forward_backward, crf_viterbi_decode, decode_path_metadata,
+    CrfLattice, CrfPotentials, CrfScratch, MAX_EXP_STATES, crf_class_posteriors,
+    crf_forward_backward_lattice, crf_viterbi_decode_lattice, decode_path_metadata,
 };
 use super::format::{PvTopoBlockView, PvTopoConfig, PvTopoMemberView, PvTopoWeightsView};
 use super::types::{
@@ -80,16 +81,16 @@ impl PvTopoScratch {
             self.emissions_sum.clear();
             self.emissions_sum.shrink_to_fit();
         }
-        let cap_bp = max_retained_len.saturating_mul(S);
-        if self.crf.backpointers.capacity() > cap_bp {
+        let cap_crf = max_retained_len.saturating_mul(MAX_EXP_STATES);
+        if self.crf.backpointers.capacity() > cap_crf {
             self.crf.backpointers.clear();
             self.crf.backpointers.shrink_to_fit();
         }
-        if self.crf.alpha.capacity() > max_retained_len {
+        if self.crf.alpha.capacity() > cap_crf {
             self.crf.alpha.clear();
             self.crf.alpha.shrink_to_fit();
         }
-        if self.crf.alpha_valid.capacity() > max_retained_len {
+        if self.crf.alpha_valid.capacity() > cap_crf {
             self.crf.alpha_valid.clear();
             self.crf.alpha_valid.shrink_to_fit();
         }
@@ -526,17 +527,14 @@ pub fn infer_pvtopo(
         end: &end_bar,
         transitions: &trans_bar,
     };
-    let state_path = crf_viterbi_decode(&emissions, potentials, &grammar, &mut scratch.crf)?;
+    let lattice = CrfLattice::with_min_tm_duration(potentials, &grammar, cfg.min_tm_duration_aa);
+    let state_path = crf_viterbi_decode_lattice(&emissions, &lattice, &mut scratch.crf)?;
     let temperature = weights.temperatures_f32()[regime.index()];
-    let (state_posteriors, log_z) = crf_forward_backward(
-        &emissions,
-        potentials,
-        &grammar,
-        temperature,
-        &mut scratch.crf,
-    )?;
+    let (state_posteriors, log_z) =
+        crf_forward_backward_lattice(&emissions, &lattice, temperature, &mut scratch.crf)?;
+    let class_posteriors = crf_class_posteriors(&emissions, &lattice, temperature)?;
 
-    let meta = decode_path_metadata(&state_path, &state_posteriors);
+    let meta = decode_path_metadata(&state_path, &class_posteriors);
     let cleavage_end0 = meta.sorting_signal.map(|s| s.cleavage_end0);
 
     Ok(PvTopoPrediction {

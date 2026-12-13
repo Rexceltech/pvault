@@ -24,6 +24,7 @@ pub mod features_msa;
 pub mod folds;
 pub mod p3d_beta_scan;
 pub mod quarantine;
+pub mod quarantine_homolog;
 pub mod shard_io;
 pub mod types;
 pub mod uniprot_tsv;
@@ -31,7 +32,9 @@ pub mod uniprot_tsv;
 use crate::bias_audit::{
     BiasAuditSample, SlabAuditObs, compute_bias_audit_report, render_bias_audit_markdown,
 };
-use crate::crf_labels::{CrfMaskBuildSpec, SortingPrefixSpec, Span1Based, build_crf_label_masks};
+use crate::crf_labels::{
+    CrfMaskBuildSpec, SilverSlabNonTmPolicy, SortingPrefixSpec, Span1Based, build_crf_label_masks,
+};
 use crate::features_3d::{
     Afdb3dFeaturesV2, Protein3dEval, SlabConfidenceGate, evaluate_protein_3d,
     passes_silver_slab_gate, passes_strict_unannotated_beta_barrel_gate,
@@ -45,6 +48,7 @@ use crate::p3d_beta_scan::{
 use crate::quarantine::{
     QuarantineHitReason, QuarantineIndex, QuarantineSummary, batch_resolve_vault_clusters,
 };
+use crate::quarantine_homolog::LocalHomologScratch;
 use crate::shard_io::{
     ClassTierFoldCounts, ExtractedProteinItem, ExtractionTelemetry, ModalityCoverageSummary,
     PvtshdShardBuilder, SkippedCounters, StagedShardSet, TopoTrainManifest,
@@ -281,9 +285,9 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
         tax_view,
     } = open_pipeline_vaults(cfg)?;
 
-    // 1. Seed 4-axis quarantine index & expand to vault clusters.
+    // 1. Seed 5-axis quarantine index, expand to vault clusters, and compile Axis-5 homology index.
     let mut quarantine = QuarantineIndex::from_files(cfg.exclude_tsvs, cfg.exclude_fastas)?;
-    quarantine.expand_vault_clusters(&u30_reader, &sprot_reader);
+    quarantine.expand_vault_clusters(&u30_reader, &sprot_reader)?;
 
     // 2. Parse primary + supplemental Swiss-Prot candidate TSVs.
     let mut parse_stats = CandidateParseStats::default();
@@ -658,6 +662,7 @@ fn record_quarantine_hit(q_summary: &mut QuarantineSummary, reason: QuarantineHi
         QuarantineHitReason::SeqHash64 => q_summary.dropped_by_seq_hash += 1,
         QuarantineHitReason::UniRef30Cluster => q_summary.dropped_by_u30_cluster += 1,
         QuarantineHitReason::SprotCluster => q_summary.dropped_by_sprot_cluster += 1,
+        QuarantineHitReason::LocalHomolog30Pct => q_summary.dropped_by_local_homolog_30pct += 1,
     }
 }
 
@@ -675,19 +680,29 @@ fn apply_post_closure_quarantine_drops(
         seq_hash_count: quarantine.seq_hashes.len(),
         u30_cluster_count: quarantine.u30_clusters.len(),
         sprot_cluster_count: quarantine.sprot_clusters.len(),
+        oracle_seq_count: quarantine.oracle_seq_count(),
         dropped_by_u30_cluster: pre_dropped.0,
         dropped_by_sprot_cluster: pre_dropped.1,
         ..QuarantineSummary::default()
     };
 
-    let mut surviving_tsv = Vec::with_capacity(pre_quarantine_tsv.len());
-    for cand in pre_quarantine_tsv {
-        if let Some(reason) = quarantine.check_candidate(
-            &cand.accession,
-            cand.seq_hash64,
-            cand.u30_cid,
-            cand.sprot_cid,
-        ) {
+    let tsv_checked: Vec<(ResolvedCandidate, Option<QuarantineHitReason>)> = pre_quarantine_tsv
+        .into_par_iter()
+        .map_init(LocalHomologScratch::default, |scratch, cand| {
+            let reason = quarantine.check_candidate_with_seq(
+                &cand.accession,
+                cand.seq_hash64,
+                cand.u30_cid,
+                cand.sprot_cid,
+                &cand.seq,
+                scratch,
+            );
+            (cand, reason)
+        })
+        .collect();
+    let mut surviving_tsv = Vec::with_capacity(tsv_checked.len());
+    for (cand, hit) in tsv_checked {
+        if let Some(reason) = hit {
             skipped.skipped_quarantined += 1;
             record_quarantine_hit(&mut q_summary, reason);
             continue;
@@ -697,12 +712,18 @@ fn apply_post_closure_quarantine_drops(
 
     let mut surviving_p3d_beta = Vec::with_capacity(pre_quarantine_p3d.len());
     for meta in pre_quarantine_p3d {
-        if let Some(reason) = quarantine.check_candidate(
-            &meta.accession,
-            meta.seq_hash64,
-            meta.u30_cid,
-            meta.sprot_cid,
-        ) {
+        let hit = quarantine
+            .check_candidate(
+                &meta.accession,
+                meta.seq_hash64,
+                meta.u30_cid,
+                meta.sprot_cid,
+            )
+            .or_else(|| {
+                meta.is_local_homolog_30pct
+                    .then_some(QuarantineHitReason::LocalHomolog30Pct)
+            });
+        if let Some(reason) = hit {
             skipped.skipped_quarantined += 1;
             if let Some(ref mut st) = p3d_scan_stats {
                 st.quarantine_skipped_accs += 1;
@@ -1115,6 +1136,8 @@ fn admit_pure_sorting_protein(
         topo_doms: &[],
         intramems: &[],
         slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&spec) else {
         return EvalOutcome::Skipped(SkipReason::UnsatisfiableMask, audit);
@@ -1466,6 +1489,47 @@ struct MembraneAdmitSpec<'a> {
     shard_format: PvtshdFormatVersion,
 }
 
+fn compute_membrane_presence_flags(
+    primary_class: TopoProteinClass,
+    compatible_sorting: Option<&SortingResolution>,
+    has_oriented_topo_dom: bool,
+    has_intramem: bool,
+    slab_source: SlabSourceKind,
+    f3d_flag: u16,
+) -> (u16, u16) {
+    let mut flags = f3d_flag;
+    if primary_class == TopoProteinClass::BetaOmp {
+        flags |= presence_flags::HAS_BETA_OMP;
+    } else {
+        flags |= presence_flags::HAS_ALPHA_TM;
+    }
+    let cleavage_pos = if let Some(s) = compatible_sorting {
+        flags |= s.presence_bit;
+        let cp = s.prefix.exact_end_1based.unwrap_or(0);
+        if cp > 0 {
+            flags |= presence_flags::HAS_EXACT_CLEAVAGE;
+            if s.cleavage_is_gold269 {
+                flags |= presence_flags::HAS_GOLD269_CLEAVAGE;
+            }
+        }
+        cp
+    } else {
+        0
+    };
+    if has_oriented_topo_dom {
+        flags |= presence_flags::HAS_ORIENTED_TOPO_DOM;
+    }
+    if has_intramem {
+        flags |= presence_flags::HAS_INTRAMEM;
+    }
+    match slab_source {
+        SlabSourceKind::Pdb100 => flags |= presence_flags::HAS_PDB_SLAB_LABEL,
+        SlabSourceKind::Afdb => flags |= presence_flags::HAS_AFDB_SLAB_LABEL,
+        SlabSourceKind::None => {}
+    }
+    (flags, cleavage_pos)
+}
+
 fn finalize_membrane_admitted(
     cand: ResolvedCandidate,
     eval_3d: Protein3dEval,
@@ -1495,6 +1559,11 @@ fn finalize_membrane_admitted(
         }
     });
 
+    let silver_slab_non_tm_policy = if label_tier == LabelSourceTier::SilverSlab3d {
+        SilverSlabNonTmPolicy::DEFAULT_V3
+    } else {
+        SilverSlabNonTmPolicy::StrictLoop
+    };
     let spec = CrfMaskBuildSpec {
         seq_len: cand.seq.len(),
         primary_class,
@@ -1505,6 +1574,8 @@ fn finalize_membrane_admitted(
         topo_doms,
         intramems,
         slab_observed,
+        silver_slab_non_tm_policy,
+        min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&spec) else {
         return EvalOutcome::Skipped(SkipReason::UnsatisfiableMask, audit);
@@ -1513,36 +1584,14 @@ fn finalize_membrane_admitted(
     let len = cand.seq.len();
     let (struct_3d, has_3d_col, afdb_mean_plddt, afdb_slab_class, f3d_flag) =
         unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
-    let mut flags = f3d_flag;
-    if primary_class == TopoProteinClass::BetaOmp {
-        flags |= presence_flags::HAS_BETA_OMP;
-    } else {
-        flags |= presence_flags::HAS_ALPHA_TM;
-    }
-    let cleavage_pos = if let Some(ref s) = compatible_sorting {
-        flags |= s.presence_bit;
-        let cp = s.prefix.exact_end_1based.unwrap_or(0);
-        if cp > 0 {
-            flags |= presence_flags::HAS_EXACT_CLEAVAGE;
-            if s.cleavage_is_gold269 {
-                flags |= presence_flags::HAS_GOLD269_CLEAVAGE;
-            }
-        }
-        cp
-    } else {
-        0
-    };
-    if mask_res.has_oriented_topo_dom {
-        flags |= presence_flags::HAS_ORIENTED_TOPO_DOM;
-    }
-    if !intramems.is_empty() {
-        flags |= presence_flags::HAS_INTRAMEM;
-    }
-    match slab_source {
-        SlabSourceKind::Pdb100 => flags |= presence_flags::HAS_PDB_SLAB_LABEL,
-        SlabSourceKind::Afdb => flags |= presence_flags::HAS_AFDB_SLAB_LABEL,
-        SlabSourceKind::None => {}
-    }
+    let (flags, cleavage_pos) = compute_membrane_presence_flags(
+        primary_class,
+        compatible_sorting.as_ref(),
+        mask_res.has_oriented_topo_dom,
+        !intramems.is_empty(),
+        slab_source,
+        f3d_flag,
+    );
 
     let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
     let tm_span_count = u16::try_from(tm_spans.len()).unwrap_or(u16::MAX);

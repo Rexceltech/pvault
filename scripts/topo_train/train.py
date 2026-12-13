@@ -29,9 +29,11 @@ from .constants import (
     FeatureConfig,
     LabelSourceTier,
     ModalityRegime,
+    PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     STRUCT_3D_CHANNELS_V2,
     TierLossWeights,
 )
+from .crf import validate_min_tm_duration_aa
 from .dataset import (
     ClusterBalancedEpochSampler,
     ModalityDropoutConfig,
@@ -49,6 +51,7 @@ from .models import (
     build_model,
     compute_gold_cleavage_aux_loss,
     compute_model_flops_and_budget,
+    compute_nterm_orientation_aux_loss,
     count_parameters,
 )
 from .quantize import estimate_weight_footprint
@@ -126,6 +129,10 @@ class TrainConfig:
     use_bf16: bool = True
     feature_config: FeatureConfig = DEFAULT_FEATURE_CONFIG
     aux_cleavage_weight: float = 0.0
+    min_tm_duration_aa: int = 1
+    mask_silver_slab_non_tm: bool = False
+    euk_tm_orientation_weight: float = 1.0
+    nterm_orientation_aux_weight: float = 0.0
     dilations: tuple[int, ...] | None = None
     sampler: SamplerConfig = SamplerConfig()
     modality_dropout: ModalityDropoutConfig = ModalityDropoutConfig()
@@ -158,6 +165,19 @@ class TrainConfig:
             raise ValueError(
                 f"aux_cleavage_weight must be finite and >= 0.0, got {self.aux_cleavage_weight!r}"
             )
+        validate_min_tm_duration_aa(self.min_tm_duration_aa)
+        if not math.isfinite(self.euk_tm_orientation_weight) or self.euk_tm_orientation_weight <= 0.0:
+            raise ValueError(
+                f"euk_tm_orientation_weight must be finite and > 0.0, got {self.euk_tm_orientation_weight!r}"
+            )
+        if (
+            not math.isfinite(self.nterm_orientation_aux_weight)
+            or self.nterm_orientation_aux_weight < 0.0
+        ):
+            raise ValueError(
+                "nterm_orientation_aux_weight must be finite and >= 0.0, "
+                f"got {self.nterm_orientation_aux_weight!r}"
+            )
         if self.dilations is not None:
             if len(self.dilations) == 0 or any(int(d) < 1 for d in self.dilations):
                 raise ValueError(f"dilations must be non-empty positive ints, got {self.dilations!r}")
@@ -181,6 +201,10 @@ class TrainConfig:
             "use_bf16": self.use_bf16,
             "feature_config": self.feature_config.to_dict(),
             "aux_cleavage_weight": self.aux_cleavage_weight,
+            "min_tm_duration_aa": self.min_tm_duration_aa,
+            "mask_silver_slab_non_tm": self.mask_silver_slab_non_tm,
+            "euk_tm_orientation_weight": self.euk_tm_orientation_weight,
+            "nterm_orientation_aux_weight": self.nterm_orientation_aux_weight,
             "dilations": list(self.dilations) if self.dilations is not None else None,
             "sampler": asdict(self.sampler),
             "modality_dropout": asdict(self.modality_dropout),
@@ -342,6 +366,7 @@ def train_candidate(
             dropout=cfg.dropout,
             dilations=cfg.dilations,
             use_aux_cleavage_head=use_aux_head,
+            min_tm_duration_aa=cfg.min_tm_duration_aa,
         )
         ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
@@ -389,6 +414,9 @@ def train_candidate(
                     dropout_cfg=cfg.modality_dropout,
                     rng=batch_rng,
                     feature_cfg=effective_feature_cfg,
+                    mask_silver_slab_non_tm=cfg.mask_silver_slab_non_tm,
+                    min_tm_duration_aa=cfg.min_tm_duration_aa,
+                    euk_tm_orientation_weight=cfg.euk_tm_orientation_weight,
                 )
                 optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
@@ -400,6 +428,7 @@ def train_candidate(
                 crf_loss = model.crf.weighted_loss(
                     emissions, batch.label_masks, batch.lengths, batch.tier_weights
                 )
+                loss = crf_loss
                 if use_aux_head and aux_logits is not None:
                     aux_loss = compute_gold_cleavage_aux_loss(
                         aux_logits,
@@ -407,10 +436,15 @@ def train_candidate(
                         batch.lengths,
                         batch.tier_weights,
                     )
-                    loss = crf_loss + cfg.aux_cleavage_weight * aux_loss
+                    loss = loss + cfg.aux_cleavage_weight * aux_loss
                     aux_loss_sum += float(aux_loss.item())
-                else:
-                    loss = crf_loss
+                if cfg.nterm_orientation_aux_weight > 0.0:
+                    orient_aux = compute_nterm_orientation_aux_loss(
+                        emissions,
+                        batch.nterm_orient_targets,
+                        batch.tier_weights,
+                    )
+                    loss = loss + cfg.nterm_orientation_aux_weight * orient_aux
                 if not bool(torch.isfinite(loss).item()):
                     raise RuntimeError(
                         f"Non-finite training loss ({loss.item()}) at epoch={epoch} step={global_step}"
@@ -459,6 +493,7 @@ def train_candidate(
                             "feature_config": effective_feature_cfg.to_dict(),
                             "dilations": list(model.dilations) if model.dilations else None,
                             "use_aux_cleavage_head": use_aux_head,
+                            "min_tm_duration_aa": model.min_tm_duration_aa,
                             "dropout": cfg.dropout,
                             "grammar": corpus.grammar.to_manifest_dict(),
                             "model_state_dict": model.state_dict(),
@@ -511,6 +546,7 @@ def train_candidate(
                 "feature_config": effective_feature_cfg.to_dict(),
                 "dilations": list(model.dilations) if model.dilations else None,
                 "use_aux_cleavage_head": use_aux_head,
+                "min_tm_duration_aa": model.min_tm_duration_aa,
                 "val_fold": cfg.val_fold,
                 "train_proteins": len(train_refs),
                 "raw_train_proteins": len(raw_train_refs),
@@ -604,6 +640,54 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Training-only Gold269-exact cleavage boundary auxiliary CE loss weight (0 disables)",
+    )
+    parser.add_argument(
+        "--min-tm-duration",
+        type=int,
+        default=PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+        help="Minimum contiguous AlphaTM helix duration in semi-Markov CRF (1=first-order, 10=v3 default)",
+    )
+    parser.add_argument(
+        "--mask-silver-slab-non-tm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable topology-disjoint partial-label masking of unannotated SilverSlab3d non-TM regions",
+    )
+    parser.add_argument(
+        "--euk-tm-orientation-weight",
+        type=float,
+        default=1.5,
+        help="Multiplicative training loss weight for eukaryotic oriented AlphaTM chains",
+    )
+    parser.add_argument(
+        "--nterm-orientation-aux-weight",
+        type=float,
+        default=0.25,
+        help="Training-only Inside/Outside auxiliary CE loss weight on pre-TM1 oriented AlphaTM loops (0 disables)",
+    )
+    parser.add_argument(
+        "--euk-oriented-alpha-tm-boost",
+        type=float,
+        default=2.0,
+        help="Within-AlphaTM cluster boost for eukaryotic oriented TOPO_DOM clusters",
+    )
+    parser.add_argument(
+        "--euk-alpha-tm-boost",
+        type=float,
+        default=1.5,
+        help="Within-AlphaTM cluster boost for eukaryotic AlphaTM clusters",
+    )
+    parser.add_argument(
+        "--beta-omp-curated-boost",
+        type=float,
+        default=3.0,
+        help="Within-BetaOMP cluster boost for Gold269/SilverNonRule curated clusters",
+    )
+    parser.add_argument(
+        "--tat-curated-boost",
+        type=float,
+        default=2.0,
+        help="Within-Tat cluster boost for Gold269/SilverNonRule curated clusters",
     )
     parser.add_argument(
         "--dilations",
@@ -712,9 +796,17 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
             use_biophys_1d=bool(args.use_biophys_1d),
         ),
         aux_cleavage_weight=float(args.aux_cleavage_weight),
+        min_tm_duration_aa=int(args.min_tm_duration),
+        mask_silver_slab_non_tm=bool(args.mask_silver_slab_non_tm),
+        euk_tm_orientation_weight=float(args.euk_tm_orientation_weight),
+        nterm_orientation_aux_weight=float(args.nterm_orientation_aux_weight),
         dilations=dilations_override,
         sampler=SamplerConfig(
             epoch_samples=args.epoch_samples,
+            euk_oriented_alpha_tm_cluster_boost=float(args.euk_oriented_alpha_tm_boost),
+            euk_alpha_tm_cluster_boost=float(args.euk_alpha_tm_boost),
+            beta_omp_curated_cluster_boost=float(args.beta_omp_curated_boost),
+            tat_curated_cluster_boost=float(args.tat_curated_boost),
             beta_omp_quota_boost=args.beta_omp_boost,
             tat_quota_boost=args.tat_boost,
             mtp_quota_boost=args.mtp_boost,

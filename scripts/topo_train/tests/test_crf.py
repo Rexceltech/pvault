@@ -10,8 +10,13 @@ import unittest
 import numpy as np
 import torch
 
-from topo_train.constants import ALPHA_TM_MASK, BETA_OMP_MASK, CrfState
-from topo_train.crf import CrfGrammar, PartialLabelCrf
+from topo_train.constants import ALPHA_LOOP_MASK, ALPHA_TM_MASK, BETA_OMP_MASK, CrfState, TopoProteinClass
+from topo_train.crf import (
+    CrfGrammar,
+    PartialLabelCrf,
+    crf_class_log_partitions_from_potentials,
+    crf_class_posteriors_from_potentials,
+)
 
 
 def _brute_force_crf_reference(
@@ -281,6 +286,197 @@ class TestPartialLabelCrf(unittest.TestCase):
         paths = crf.viterbi_decode(proj(x), lengths)
         self.assertEqual(paths[0], [int(CrfState.INSIDE)] * 12)
         self.assertEqual(paths[1], [int(CrfState.SEC_SPI)] * 4 + [int(CrfState.OUTSIDE)] * 8)
+
+    def test_semi_markov_duration_bruteforce_and_gradients(self) -> None:
+        for d_min in (2, 3):
+            crf = PartialLabelCrf(self.grammar, min_tm_duration_aa=d_min)
+            with torch.no_grad():
+                crf.start_scores.uniform_(-0.5, 0.5)
+                crf.end_scores.uniform_(-0.5, 0.5)
+                crf.transitions.uniform_(-0.4, 0.5)
+
+            rng = np.random.default_rng(100 + d_min)
+            seq_len = 5
+            emit_np = rng.normal(0.0, 0.5, size=(seq_len, 13)).astype(np.float32)
+            ss = crf.start_scores.detach().numpy()
+            es = crf.end_scores.detach().numpy()
+            tr = crf.transitions.detach().numpy()
+
+            # Enumerate all legal paths with all AlphaTM runs >= d_min
+            legal_paths: list[tuple[list[int], float]] = []
+            for path in itertools.product(range(13), repeat=seq_len):
+                p_list = list(path)
+                if not self.grammar.is_legal_path(p_list, min_tm_duration_aa=d_min):
+                    continue
+                sc = float(ss[p_list[0]] + emit_np[0, p_list[0]])
+                for t in range(1, seq_len):
+                    sc += float(tr[p_list[t - 1], p_list[t]] + emit_np[t, p_list[t]])
+                sc += float(es[p_list[-1]])
+                legal_paths.append((p_list, sc))
+
+            max_sc = max(sc for _, sc in legal_paths)
+            weights = [math.exp(sc - max_sc) for _, sc in legal_paths]
+            z_shift = sum(weights)
+            ref_lz = max_sc + math.log(z_shift)
+            ref_best_path = max(legal_paths, key=lambda kv: kv[1])[0]
+            ref_post = np.zeros((seq_len, 13), dtype=np.float64)
+            ref_cls_w = np.zeros((8,), dtype=np.float64)
+            for (p_list, _), w in zip(legal_paths, weights):
+                prob = w / z_shift
+                for t, st in enumerate(p_list):
+                    ref_post[t, st] += prob
+                if any(s in (11, 12) for s in p_list):
+                    cls = int(TopoProteinClass.BETA_OMP)
+                elif any(s in (9, 10) for s in p_list):
+                    cls = int(TopoProteinClass.ALPHA_TM)
+                elif p_list[0] == 4:
+                    cls = int(TopoProteinClass.SEC_SPI)
+                elif p_list[0] == 5:
+                    cls = int(TopoProteinClass.SEC_SPII)
+                elif p_list[0] == 6:
+                    cls = int(TopoProteinClass.TAT)
+                elif p_list[0] == 7:
+                    cls = int(TopoProteinClass.MTP)
+                elif p_list[0] == 8:
+                    cls = int(TopoProteinClass.CTP)
+                else:
+                    cls = int(TopoProteinClass.GLOBULAR)
+                ref_cls_w[cls] += prob
+
+            e_t = torch.from_numpy(emit_np).unsqueeze(0)
+            lens = torch.tensor([seq_len], dtype=torch.int64)
+            got_post, got_lz = crf.marginal_posteriors(e_t, lens, temperature=1.0)
+            got_path = crf.viterbi_decode(e_t, lens)[0]
+            got_cls = crf.class_posteriors(e_t, lens, temperature=1.0)[0].numpy()
+
+            self.assertLess(abs(float(got_lz[0].item()) - ref_lz), 1.0e-5)
+            self.assertLess(float(np.max(np.abs(got_post[0].numpy() - ref_post))), 1.0e-5)
+            self.assertEqual(got_path, ref_best_path)
+            self.assertLess(float(np.max(np.abs(got_cls - ref_cls_w))), 1.0e-5)
+
+        # Central finite-difference gradient check for PartialLabelCrf(..., min_tm_duration_aa=3)
+        crf_fd = PartialLabelCrf(self.grammar, min_tm_duration_aa=3)
+        with torch.no_grad():
+            crf_fd.start_scores.uniform_(-0.3, 0.3)
+            crf_fd.end_scores.uniform_(-0.3, 0.3)
+            crf_fd.transitions.uniform_(-0.3, 0.3)
+        rng = np.random.default_rng(77)
+        emit0 = torch.from_numpy(rng.normal(0.0, 0.4, size=(1, 6, 13)).astype(np.float32))
+        masks0 = torch.tensor(
+            [[ALPHA_LOOP_MASK, ALPHA_TM_MASK, ALPHA_TM_MASK, ALPHA_TM_MASK, ALPHA_LOOP_MASK, ALPHA_LOOP_MASK]],
+            dtype=torch.int32,
+        )
+        lens0 = torch.tensor([6], dtype=torch.int64)
+        w0 = torch.tensor([1.0], dtype=torch.float32)
+
+        e_req = emit0.clone().requires_grad_(True)
+        loss = crf_fd.weighted_loss(e_req, masks0, lens0, w0)
+        loss.backward()
+        assert e_req.grad is not None and crf_fd.transitions.grad is not None
+        assert crf_fd.start_scores.grad is not None and crf_fd.end_scores.grad is not None
+
+        eps = 1.0e-3
+        for t, s in [(0, 0), (1, 9), (2, 9), (3, 10), (4, 1)]:
+            with torch.no_grad():
+                ep = emit0.clone()
+                ep[0, t, s] += eps
+                em = emit0.clone()
+                em[0, t, s] -= eps
+                fd = float(
+                    (crf_fd.weighted_loss(ep, masks0, lens0, w0) - crf_fd.weighted_loss(em, masks0, lens0, w0)).item()
+                ) / (2.0 * eps)
+            self.assertAlmostEqual(float(e_req.grad[0, t, s].item()), fd, places=3)
+
+        for u, v in [(0, 9), (9, 9), (9, 1), (1, 10), (10, 10), (10, 0)]:
+            with torch.no_grad():
+                orig = float(crf_fd.transitions[u, v].item())
+                crf_fd.transitions[u, v] = orig + eps
+                lp = float(crf_fd.weighted_loss(emit0, masks0, lens0, w0).item())
+                crf_fd.transitions[u, v] = orig - eps
+                lm = float(crf_fd.weighted_loss(emit0, masks0, lens0, w0).item())
+                crf_fd.transitions[u, v] = orig
+                fd = (lp - lm) / (2.0 * eps)
+            self.assertAlmostEqual(float(crf_fd.transitions.grad[u, v].item()), fd, places=3)
+
+    def test_semi_markov_d10_blocks_short_tm_spikes_and_admits_10aa(self) -> None:
+        crf = PartialLabelCrf(self.grammar, min_tm_duration_aa=10)
+        seq_len = 60
+        lengths = torch.tensor([seq_len], dtype=torch.int64)
+        for spike_len in (1, 5, 9):
+            emit = torch.zeros((1, seq_len, 13), dtype=torch.float32)
+            emit[0, :, int(CrfState.INSIDE)] = 10.0
+            emit[0, 20 : 20 + spike_len, int(CrfState.ALPHA_TM_IN_TO_OUT)] = 50.0
+            emit[0, 20 + spike_len :, int(CrfState.OUTSIDE)] = 10.0
+            path = crf.viterbi_decode(emit, lengths)[0]
+            self.assertTrue(
+                self.grammar.is_legal_path(path, min_tm_duration_aa=10),
+                f"Decoded illegal <10 aa TM path for spike_len={spike_len}: {path}",
+            )
+            # Verify zero <10 aa TM runs
+            tm_count = sum(1 for s in path if s in (9, 10))
+            self.assertTrue(tm_count == 0 or tm_count >= 10)
+
+        # 10-aa spike MUST decode cleanly as a 10-aa AlphaTM helix!
+        emit_10 = torch.zeros((1, seq_len, 13), dtype=torch.float32)
+        emit_10[0, :20, int(CrfState.INSIDE)] = 10.0
+        emit_10[0, 20:30, int(CrfState.ALPHA_TM_IN_TO_OUT)] = 50.0
+        emit_10[0, 30:, int(CrfState.OUTSIDE)] = 10.0
+        path_10 = crf.viterbi_decode(emit_10, lengths)[0]
+        self.assertTrue(self.grammar.is_legal_path(path_10, min_tm_duration_aa=10))
+        self.assertEqual(path_10[20:30], [int(CrfState.ALPHA_TM_IN_TO_OUT)] * 10)
+
+    def test_exact_class_posteriors_partition_identity_and_non_canonical_guard(self) -> None:
+        rng = np.random.default_rng(2026)
+        for d_min in (1, 10):
+            crf = PartialLabelCrf(self.grammar, min_tm_duration_aa=d_min)
+            with torch.no_grad():
+                crf.start_scores.uniform_(-0.4, 0.4)
+                crf.end_scores.uniform_(-0.4, 0.4)
+                crf.transitions.uniform_(-0.3, 0.5)
+            for seq_len in (1, 5, 40, 200):
+                emit = torch.from_numpy(rng.normal(0.0, 0.8, size=(1, seq_len, 13)).astype(np.float32))
+                lens = torch.tensor([seq_len], dtype=torch.int64)
+                _, log_z_all = crf.marginal_posteriors(emit, lens, temperature=1.3)
+                cls_lz, cls_valid = crf_class_log_partitions_from_potentials(
+                    emit,
+                    crf.start_scores,
+                    crf.end_scores,
+                    crf.transitions,
+                    lens,
+                    self.grammar,
+                    temperature=1.3,
+                    min_tm_duration_aa=d_min,
+                )
+                cls_p = crf.class_posteriors(emit, lens, temperature=1.3)[0].numpy()
+                self.assertAlmostEqual(float(cls_p.sum()), 1.0, places=5)
+                if d_min > 1 and seq_len < d_min:
+                    self.assertFalse(bool(cls_valid[0, int(TopoProteinClass.ALPHA_TM)].item()))
+                    self.assertEqual(float(cls_p[int(TopoProteinClass.ALPHA_TM)]), 0.0)
+                valid_vals = cls_lz[0][cls_valid[0]].numpy().astype(np.float64)
+                m = float(np.max(valid_vals))
+                lse_classes = m + math.log(float(np.sum(np.exp(valid_vals - m))))
+                self.assertLess(abs(lse_classes - float(log_z_all[0].item())), 1.0e-4)
+
+        # Non-canonical custom grammar (cross-edge AlphaTM -> BetaOMP) MUST fail closed!
+        bad_next = list(self.grammar.next_state_masks)
+        bad_next[int(CrfState.ALPHA_TM_IN_TO_OUT)] |= 1 << int(CrfState.BETA_OMP_IN_TO_OUT)
+        bad_grammar = CrfGrammar(
+            num_states=13,
+            state_names=self.grammar.state_names,
+            legal_start_mask=self.grammar.legal_start_mask,
+            legal_end_mask=self.grammar.legal_end_mask,
+            next_state_masks=tuple(bad_next),
+        )
+        self.assertFalse(bad_grammar.is_canonical_subgraph())
+        with self.assertRaises(ValueError):
+            crf_class_posteriors_from_potentials(
+                torch.zeros((1, 10, 13)),
+                torch.zeros((13,)),
+                torch.zeros((13,)),
+                torch.zeros((13, 13)),
+                torch.tensor([10]),
+                bad_grammar,
+            )
 
 
 if __name__ == "__main__":

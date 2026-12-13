@@ -13,6 +13,10 @@ import unittest
 import numpy as np
 
 from topo_train.constants import (
+    ALPHA_LOOP_MASK,
+    ALPHA_TM_MASK,
+    ALPHA_WILDCARD_MASK,
+    BETA_OMP_MASK,
     ClusterSourceKind,
     CoarseTaxonomy,
     ColFlags,
@@ -23,6 +27,8 @@ from topo_train.constants import (
     LabelSourceTier,
     MSA_PROFILE_CHANNELS,
     ModalityRegime,
+    OMP_LOOP_MASK,
+    OMP_WILDCARD_MASK,
     PVTSHD_HEADER_BYTES,
     PVTSHD_MAGIC,
     PVTSHD_NUM_SECTIONS,
@@ -45,12 +51,16 @@ from topo_train.crf import CrfGrammar
 from topo_train.dataset import (
     ClusterBalancedEpochSampler,
     ModalityDropoutConfig,
+    ProteinIndexRef,
     SamplerConfig,
     TopoShardCorpus,
+    apply_silver_slab_non_tm_mask,
     build_protein_feature_array,
     collate_protein_batch,
     crc32c,
+    ensure_mask_satisfiable_for_min_tm_duration,
     open_pvtshd_shard,
+    verify_mask_satisfiable_with_min_tm_duration,
 )
 
 _HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIQHHI20sI")
@@ -517,6 +527,122 @@ class TestTopoShardDataset(unittest.TestCase):
                 self.assertEqual(v1_corpus.format_version, PVTSHD_VERSION)
                 self.assertEqual(v1_corpus.struct3d_channels, STRUCT_3D_CHANNELS)
                 self.assertEqual(v1_corpus.feature_dim, FEATURE_DIM_V1)
+
+    def test_silver_slab_non_tm_partial_masking_idempotence_and_gold_strictness(self) -> None:
+        # 1. SilverSlab3d AlphaTM: collar [28..30) and [50..52) stay ALPHA_LOOP_MASK; >=3 aa widen.
+        alpha_raw = np.full((100,), ALPHA_LOOP_MASK, dtype=np.uint16)
+        alpha_raw[30:50] = ALPHA_TM_MASK
+        ref_alpha_silver = ProteinIndexRef(
+            shard_idx=0,
+            rec_idx=0,
+            seq_len=100,
+            primary_class=int(TopoProteinClass.ALPHA_TM),
+            label_tier=int(LabelSourceTier.SILVER_SLAB_3D),
+            coarse_tax=int(CoarseTaxonomy.EUK),
+            cv_fold=1,
+            presence_flags=0,
+            cleavage_pos=0,
+            seq_hash64=1,
+            cluster_key=(1, 1),
+        )
+        masked = apply_silver_slab_non_tm_mask(alpha_raw, ref_alpha_silver)
+        self.assertEqual(int(masked[10]), ALPHA_WILDCARD_MASK)
+        self.assertEqual(int(masked[27]), ALPHA_WILDCARD_MASK)
+        self.assertEqual(int(masked[28]), ALPHA_LOOP_MASK)
+        self.assertEqual(int(masked[29]), ALPHA_LOOP_MASK)
+        self.assertEqual(int(masked[30]), ALPHA_TM_MASK)
+        self.assertEqual(int(masked[49]), ALPHA_TM_MASK)
+        self.assertEqual(int(masked[50]), ALPHA_LOOP_MASK)
+        self.assertEqual(int(masked[51]), ALPHA_LOOP_MASK)
+        self.assertEqual(int(masked[52]), ALPHA_WILDCARD_MASK)
+        # Zero leakage into BetaOMP bits
+        self.assertEqual(int(np.bitwise_or.reduce(masked) & OMP_WILDCARD_MASK), 0)
+        # Bit-identical idempotence on already-masked shards
+        masked_twice = apply_silver_slab_non_tm_mask(masked, ref_alpha_silver)
+        self.assertTrue(np.array_equal(masked, masked_twice))
+
+        # 2. SilverSlab3d BetaOMP: barrel [25..80) widens >=3 aa from strands; outside stays OMP_LOOP_MASK.
+        beta_raw = np.full((100,), OMP_LOOP_MASK, dtype=np.uint16)
+        beta_raw[25:35] = BETA_OMP_MASK
+        beta_raw[70:80] = BETA_OMP_MASK
+        ref_beta_silver = ProteinIndexRef(
+            shard_idx=0,
+            rec_idx=1,
+            seq_len=100,
+            primary_class=int(TopoProteinClass.BETA_OMP),
+            label_tier=int(LabelSourceTier.SILVER_SLAB_3D),
+            coarse_tax=int(CoarseTaxonomy.BAC),
+            cv_fold=1,
+            presence_flags=0,
+            cleavage_pos=0,
+            seq_hash64=2,
+            cluster_key=(1, 2),
+        )
+        b_masked = apply_silver_slab_non_tm_mask(beta_raw, ref_beta_silver)
+        self.assertEqual(int(b_masked[5]), OMP_LOOP_MASK)
+        self.assertEqual(int(b_masked[35]), OMP_LOOP_MASK)
+        self.assertEqual(int(b_masked[36]), OMP_LOOP_MASK)
+        self.assertEqual(int(b_masked[37]), OMP_WILDCARD_MASK)
+        self.assertEqual(int(b_masked[67]), OMP_WILDCARD_MASK)
+        self.assertEqual(int(b_masked[68]), OMP_LOOP_MASK)
+        self.assertEqual(int(b_masked[69]), OMP_LOOP_MASK)
+        self.assertEqual(int(b_masked[90]), OMP_LOOP_MASK)
+        self.assertEqual(int(np.bitwise_or.reduce(b_masked) & ALPHA_WILDCARD_MASK), 0)
+        self.assertTrue(np.array_equal(b_masked, apply_silver_slab_non_tm_mask(b_masked, ref_beta_silver)))
+
+        # 3. Gold269 & SilverNonRule receive ZERO widening.
+        for tier in (LabelSourceTier.GOLD_269, LabelSourceTier.SILVER_NON_RULE):
+            ref_strict = ProteinIndexRef(
+                shard_idx=0,
+                rec_idx=2,
+                seq_len=100,
+                primary_class=int(TopoProteinClass.ALPHA_TM),
+                label_tier=int(tier),
+                coarse_tax=int(CoarseTaxonomy.EUK),
+                cv_fold=1,
+                presence_flags=0,
+                cleavage_pos=0,
+                seq_hash64=3,
+                cluster_key=(1, 3),
+            )
+            self.assertTrue(np.array_equal(apply_silver_slab_non_tm_mask(alpha_raw, ref_strict), alpha_raw))
+
+    def test_duration_10_mask_satisfiability_and_relaxation_edge_cases(self) -> None:
+        grammar = CrfGrammar.canonical()
+        # 1. Interior 6-aa TM span under D=10
+        m_int = np.full((50,), ALPHA_LOOP_MASK, dtype=np.uint16)
+        m_int[20:26] = ALPHA_TM_MASK
+        self.assertFalse(verify_mask_satisfiable_with_min_tm_duration(m_int, grammar, 10))
+        r_int = ensure_mask_satisfiable_for_min_tm_duration(
+            m_int, int(TopoProteinClass.ALPHA_TM), grammar, 10
+        )
+        self.assertTrue(verify_mask_satisfiable_with_min_tm_duration(r_int, grammar, 10))
+
+        # 2. Boundary-clipped 6-aa TM span at start=0
+        m_clip = np.full((30,), ALPHA_LOOP_MASK, dtype=np.uint16)
+        m_clip[0:6] = ALPHA_TM_MASK
+        r_clip = ensure_mask_satisfiable_for_min_tm_duration(
+            m_clip, int(TopoProteinClass.ALPHA_TM), grammar, 10
+        )
+        self.assertTrue(verify_mask_satisfiable_with_min_tm_duration(r_clip, grammar, 10))
+
+        # 3. 0-gap adjacent 10 aa + 10 aa junction (directed In->Out + Out->In with junction wildcard)
+        m_adj = np.full((60,), 1 << int(CrfState.INSIDE), dtype=np.uint16)
+        m_adj[14:23] = 1 << int(CrfState.ALPHA_TM_IN_TO_OUT)
+        m_adj[23:25] = ALPHA_WILDCARD_MASK
+        m_adj[25:34] = 1 << int(CrfState.ALPHA_TM_OUT_TO_IN)
+        self.assertFalse(verify_mask_satisfiable_with_min_tm_duration(m_adj, grammar, 10))
+        r_adj = ensure_mask_satisfiable_for_min_tm_duration(
+            m_adj, int(TopoProteinClass.ALPHA_TM), grammar, 10
+        )
+        self.assertTrue(verify_mask_satisfiable_with_min_tm_duration(r_adj, grammar, 10))
+
+        # 4. Degenerate L < 10 synthetic sequence never crashes OOF/training
+        m_short = np.full((6,), ALPHA_TM_MASK, dtype=np.uint16)
+        r_short = ensure_mask_satisfiable_for_min_tm_duration(
+            m_short, int(TopoProteinClass.ALPHA_TM), grammar, 10
+        )
+        self.assertTrue(verify_mask_satisfiable_with_min_tm_duration(r_short, grammar, 10))
 
 
 if __name__ == "__main__":

@@ -20,6 +20,26 @@ pub struct SortingPrefixSpec {
     pub exact_end_1based: Option<u16>,
 }
 
+/// Policy controlling non-TM background masking on `SilverSlab3d` records (`D4 P2-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SilverSlabNonTmPolicy {
+    /// Keep all observed non-TM positions strictly supervised as loop states
+    /// (mandatory for `Gold269` and `SilverNonRule`, and legacy v2 controls).
+    StrictLoop,
+    /// Widen unannotated observed non-TM residues at distance `>= min_boundary_dist_aa`
+    /// from detected TM/strand boundaries to topology-disjoint partial wildcards
+    /// (`ALPHA_WILDCARD_MASK` for `AlphaTM`; `OMP_WILDCARD_MASK` inside the barrel domain
+    /// `[first_strand_start .. last_strand_end)` for `BetaOMP`).
+    PartialWildcard { min_boundary_dist_aa: u8 },
+}
+
+impl SilverSlabNonTmPolicy {
+    /// Default v3 `SilverSlab3d` partial masking policy (`>= 3 aa` from detected TM boundaries).
+    pub const DEFAULT_V3: Self = Self::PartialWildcard {
+        min_boundary_dist_aa: 3,
+    };
+}
+
 /// Input specification for constructing a verified 13-state partial-label CRF mask vector.
 #[derive(Clone, Debug)]
 pub struct CrfMaskBuildSpec<'a> {
@@ -40,6 +60,10 @@ pub struct CrfMaskBuildSpec<'a> {
     /// Per-residue `RM-177` slab observability mask (`Some(slice)` for `SilverSlab3d`, `None` for Swiss-Prot).
     /// Residues with `slab_observed[i] == false` receive partial-label wildcards (`Loop | TM*`).
     pub slab_observed: Option<&'a [bool]>,
+    /// Policy for unannotated observed non-TM regions on `SilverSlab3d` records.
+    pub silver_slab_non_tm_policy: SilverSlabNonTmPolicy,
+    /// Minimum contiguous `AlphaTM` duration enforced by the semi-Markov CRF (`1` = first-order, `10` = v3).
+    pub min_tm_duration_aa: u8,
 }
 
 /// Outcome of building a 13-state CRF label mask vector.
@@ -55,9 +79,109 @@ pub struct CrfMaskBuildResult {
 /// under the canonical 13-state graph-disjoint CRF transition grammar (`INV-TOPO-CRF-SATISFIABLE-1`).
 #[must_use]
 pub fn verify_label_mask_satisfiable(masks: &[u16]) -> bool {
-    if masks.is_empty() {
+    verify_label_mask_satisfiable_with_min_tm_duration(masks, 1)
+}
+
+/// Verifies that `masks` admits at least one legal start-to-end path under the canonical 13-state
+/// graph-disjoint semi-Markov CRF grammar with minimum contiguous `AlphaTM` duration
+/// `min_tm_duration_aa` (`1..=32`, `INV-TOPO-V3-CRF-DURATION-AND-EUK-BALANCE-1`).
+#[must_use]
+pub fn verify_label_mask_satisfiable_with_min_tm_duration(
+    masks: &[u16],
+    min_tm_duration_aa: usize,
+) -> bool {
+    if masks.is_empty() || min_tm_duration_aa == 0 || min_tm_duration_aa > 32 {
         return false;
     }
+    if min_tm_duration_aa == 1 {
+        return verify_label_mask_satisfiable_d1(masks);
+    }
+    let first = masks[0];
+    if first == 0 || (first & !crf_state::ALL_VALID_MASK) != 0 {
+        return false;
+    }
+    let alpha_tm_bits = crf_state::ALPHA_TM_IN_TO_OUT | crf_state::ALPHA_TM_OUT_TO_IN;
+    let start_allowed = first & crf_state::LEGAL_START_MASK;
+    let mut reach_non_tm = start_allowed & !alpha_tm_bits;
+    let mut reach_tm9: u64 = u64::from((start_allowed & crf_state::ALPHA_TM_IN_TO_OUT) != 0);
+    let mut reach_tm10: u64 = u64::from((start_allowed & crf_state::ALPHA_TM_OUT_TO_IN) != 0);
+    if reach_non_tm == 0 && reach_tm9 == 0 && reach_tm10 == 0 {
+        return false;
+    }
+
+    let full_bit = 1u64 << (min_tm_duration_aa - 1);
+    let step_mask = (1u64 << min_tm_duration_aa) - 1;
+    for &mask in &masks[1..] {
+        if mask == 0 || (mask & !crf_state::ALL_VALID_MASK) != 0 {
+            return false;
+        }
+        let tm9_complete = (reach_tm9 & full_bit) != 0;
+        let tm10_complete = (reach_tm10 & full_bit) != 0;
+        let eff_prev = reach_non_tm
+            | if tm9_complete {
+                crf_state::ALPHA_TM_IN_TO_OUT
+            } else {
+                0
+            }
+            | if tm10_complete {
+                crf_state::ALPHA_TM_OUT_TO_IN
+            } else {
+                0
+            };
+
+        let mut next_from_base = 0u16;
+        let mut next_from_non_tm = 0u16;
+        for (u, &adj) in crf_state::NEXT_STATES.iter().enumerate() {
+            let bit = 1u16 << u;
+            if (eff_prev & bit) != 0 {
+                next_from_base |= adj;
+            }
+            if (reach_non_tm & bit) != 0 {
+                next_from_non_tm |= adj;
+            }
+        }
+
+        let next_non_tm = next_from_base & !alpha_tm_bits & mask;
+        let mut next_tm9 = ((reach_tm9 << 1) & step_mask) | if tm9_complete { full_bit } else { 0 };
+        if (next_from_non_tm & crf_state::ALPHA_TM_IN_TO_OUT) != 0 {
+            next_tm9 |= 1;
+        }
+        if (mask & crf_state::ALPHA_TM_IN_TO_OUT) == 0 {
+            next_tm9 = 0;
+        }
+
+        let mut next_tm10 =
+            ((reach_tm10 << 1) & step_mask) | if tm10_complete { full_bit } else { 0 };
+        if (next_from_non_tm & crf_state::ALPHA_TM_OUT_TO_IN) != 0 {
+            next_tm10 |= 1;
+        }
+        if (mask & crf_state::ALPHA_TM_OUT_TO_IN) == 0 {
+            next_tm10 = 0;
+        }
+
+        reach_non_tm = next_non_tm;
+        reach_tm9 = next_tm9;
+        reach_tm10 = next_tm10;
+        if reach_non_tm == 0 && reach_tm9 == 0 && reach_tm10 == 0 {
+            return false;
+        }
+    }
+
+    let eff_end = reach_non_tm
+        | if (reach_tm9 & full_bit) != 0 {
+            crf_state::ALPHA_TM_IN_TO_OUT
+        } else {
+            0
+        }
+        | if (reach_tm10 & full_bit) != 0 {
+            crf_state::ALPHA_TM_OUT_TO_IN
+        } else {
+            0
+        };
+    (eff_end & crf_state::LEGAL_END_MASK) != 0
+}
+
+fn verify_label_mask_satisfiable_d1(masks: &[u16]) -> bool {
     let first = masks[0];
     if first == 0 || (first & !crf_state::ALL_VALID_MASK) != 0 {
         return false;
@@ -199,6 +323,13 @@ fn apply_sorting_prefix(
 
 fn build_membrane_masks(spec: &CrfMaskBuildSpec<'_>, is_beta: bool) -> Option<CrfMaskBuildResult> {
     let len = spec.seq_len;
+    let min_d = usize::from(spec.min_tm_duration_aa.max(1));
+    if min_d > 32 {
+        return None;
+    }
+    if !is_beta && len < min_d {
+        return None;
+    }
     let loop_mask = if is_beta {
         crf_state::OMP_LOOP_MASK
     } else {
@@ -259,6 +390,16 @@ fn build_membrane_masks(spec: &CrfMaskBuildSpec<'_>, is_beta: bool) -> Option<Cr
         apply_intramem_masks(&mut masks, spec.intramems, &loop_side_mask, len);
     }
 
+    // 5b. Apply `SilverSlab3d` non-TM partial wildcarding (strictly on `SilverSlab3d`, never `Gold269`/`SilverNonRule`).
+    apply_silver_slab_non_tm_wildcard(
+        &mut masks,
+        &cleaned_spans,
+        spec,
+        loop_mask,
+        wildcard_mask,
+        is_beta,
+    );
+
     // 6. Anti-SP-Poisoning N-terminal marginalization (`INV-TOPO-CRF-SATISFIABLE-1`).
     let n_term_sorting_marginalized =
         apply_anti_sp_poisoning_marginalization(&mut masks, spec, &cleaned_spans, is_beta);
@@ -267,8 +408,13 @@ fn build_membrane_masks(spec: &CrfMaskBuildSpec<'_>, is_beta: bool) -> Option<Cr
     let adjacent_tm_junctions_relaxed =
         relax_adjacent_tm_junctions(&mut masks, &cleaned_spans, loop_mask, tm_mask);
 
+    // 7b. Relax `< D` aa or junction-shortened `AlphaTM` spans for semi-Markov duration `D >= 2`.
+    if !is_beta && min_d > 1 {
+        let _ = relax_alpha_tm_masks_for_min_duration(&mut masks, min_d);
+    }
+
     // 8. Verify CRF path satisfiability; if `TOPO_DOM` conflicts, relax oriented labels to partial-label.
-    if verify_label_mask_satisfiable(&masks) {
+    if verify_label_mask_satisfiable_with_min_tm_duration(&masks, min_d) {
         return Some(CrfMaskBuildResult {
             label_masks: masks,
             has_oriented_topo_dom: has_oriented,
@@ -281,7 +427,7 @@ fn build_membrane_masks(spec: &CrfMaskBuildSpec<'_>, is_beta: bool) -> Option<Cr
     let mut relaxed_spec = spec.clone();
     relaxed_spec.topo_doms = &[];
     let mut fallback = build_unoriented_membrane_masks(&relaxed_spec, &cleaned_spans, is_beta);
-    if !verify_label_mask_satisfiable(&fallback.label_masks) {
+    if !verify_label_mask_satisfiable_with_min_tm_duration(&fallback.label_masks, min_d) {
         return None;
     }
     fallback.n_term_sorting_marginalized =
@@ -414,16 +560,147 @@ fn build_unoriented_membrane_masks(
             }
         }
     }
+    apply_silver_slab_non_tm_wildcard(
+        &mut masks,
+        cleaned_spans,
+        spec,
+        loop_mask,
+        wildcard_mask,
+        is_beta,
+    );
     let n_term_sorting_marginalized =
         apply_anti_sp_poisoning_marginalization(&mut masks, spec, cleaned_spans, is_beta);
     let adjacent_tm_junctions_relaxed =
         relax_adjacent_tm_junctions(&mut masks, cleaned_spans, loop_mask, tm_mask);
+    let min_d = usize::from(spec.min_tm_duration_aa.max(1));
+    if !is_beta && min_d > 1 {
+        let _ = relax_alpha_tm_masks_for_min_duration(&mut masks, min_d);
+    }
     CrfMaskBuildResult {
         label_masks: masks,
         has_oriented_topo_dom: false,
         n_term_sorting_marginalized,
         adjacent_tm_junctions_relaxed,
     }
+}
+
+fn apply_silver_slab_non_tm_wildcard(
+    masks: &mut [u16],
+    cleaned_spans: &[Span1Based],
+    spec: &CrfMaskBuildSpec<'_>,
+    loop_mask: u16,
+    wildcard_mask: u16,
+    is_beta: bool,
+) {
+    if spec.slab_observed.is_none() || cleaned_spans.is_empty() {
+        return;
+    }
+    let SilverSlabNonTmPolicy::PartialWildcard {
+        min_boundary_dist_aa,
+    } = spec.silver_slab_non_tm_policy
+    else {
+        return;
+    };
+    let len = masks.len();
+    let collar = usize::from(min_boundary_dist_aa.saturating_sub(1));
+    let (domain_start, domain_end) = if is_beta {
+        let first_s = usize::from(cleaned_spans[0].start_1based - 1);
+        let last_e = usize::from(cleaned_spans[cleaned_spans.len() - 1].end_1based).min(len);
+        (first_s, last_e)
+    } else {
+        (0, len)
+    };
+    if domain_start >= domain_end {
+        return;
+    }
+    let mut near_span = vec![false; len];
+    for sp in cleaned_spans {
+        let s0 = usize::from(sp.start_1based - 1);
+        let e0 = usize::from(sp.end_1based).min(len);
+        let lo = s0.saturating_sub(collar);
+        let hi = e0.saturating_add(collar).min(len);
+        for slot in &mut near_span[lo..hi] {
+            *slot = true;
+        }
+    }
+    for i in domain_start..domain_end {
+        if !near_span[i] && masks[i] == loop_mask {
+            masks[i] = wildcard_mask;
+        }
+    }
+}
+
+/// Deterministic multi-step duration-satisfiability relaxation for `AlphaTM` masks under
+/// semi-Markov minimum duration `min_d >= 2` (handles `< D`-aa spans, boundary-clipped spans,
+/// and 0-gap `D + D` junctions).
+pub fn relax_alpha_tm_masks_for_min_duration(masks: &mut [u16], min_d: usize) -> bool {
+    if verify_label_mask_satisfiable_with_min_tm_duration(masks, min_d) {
+        return true;
+    }
+    let len = masks.len();
+    if len < min_d {
+        return false;
+    }
+
+    // Collect strict AlphaTM runs (positions requiring AlphaTM and forbidding loops).
+    let is_strict_tm =
+        |m: u16| (m & crf_state::ALPHA_TM_MASK) != 0 && (m & crf_state::ALPHA_LOOP_MASK) == 0;
+    let is_junction =
+        |m: u16| (m & crf_state::ALPHA_TM_MASK) != 0 && (m & crf_state::ALPHA_LOOP_MASK) != 0;
+
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        if is_strict_tm(masks[i]) {
+            let s = i;
+            while i < len && is_strict_tm(masks[i]) {
+                i += 1;
+            }
+            runs.push((s, i));
+        } else {
+            i += 1;
+        }
+    }
+
+    // Pass 1: expand collars asymmetrically around any short or junction-adjacent strict TM run.
+    for &(s, e) in &runs {
+        let run_len = e - s;
+        let touches_j = (s > 0 && is_junction(masks[s - 1])) || (e < len && is_junction(masks[e]));
+        let needed = if touches_j { min_d + 1 } else { min_d };
+        if run_len >= needed {
+            continue;
+        }
+        let deficit = needed - run_len;
+        let left_avail = s;
+        let right_avail = len - e;
+        let left_want = deficit / 2;
+        let mut left_take = left_want.min(left_avail);
+        let right_take = (deficit - left_take).min(right_avail);
+        if left_take + right_take < deficit {
+            left_take = (deficit - right_take).min(left_avail);
+        }
+        for slot in &mut masks[s - left_take..s] {
+            *slot |= crf_state::ALPHA_WILDCARD_MASK;
+        }
+        for slot in &mut masks[e..e + right_take] {
+            *slot |= crf_state::ALPHA_WILDCARD_MASK;
+        }
+    }
+    if verify_label_mask_satisfiable_with_min_tm_duration(masks, min_d) {
+        return true;
+    }
+
+    // Pass 2: if still unsatisfiable (e.g., tightly packed short spans), widen the short runs themselves.
+    for &(s, e) in &runs {
+        let run_len = e - s;
+        let touches_j = (s > 0 && is_junction(masks[s - 1])) || (e < len && is_junction(masks[e]));
+        if run_len < min_d || (touches_j && run_len <= min_d + 1) {
+            for slot in &mut masks[s..e] {
+                *slot |= crf_state::ALPHA_WILDCARD_MASK;
+            }
+        }
+    }
+    verify_label_mask_satisfiable_with_min_tm_duration(masks, min_d)
 }
 
 fn map_topo_dom_bit(side: TopoDomSide, is_beta: bool) -> u16 {
