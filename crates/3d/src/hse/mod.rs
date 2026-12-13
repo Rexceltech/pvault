@@ -1,8 +1,9 @@
 //! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$),
 //! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
-//! Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., 2009), 3D Cysteine Disulfide vs.
-//! Exposed Free-Thiol (`-SH`) & Metal Coordination Audit (`INV-CYS-DISULFIDE-EXPOSED-3D-1`,
-//! `INV-WAVE3-METAL-COORD-3D-1`), and `PROSS` / `SERp` Surface Rescue (`E16`, `E18`).
+//! `SAP-8Å` backbone `HSE-up` hydrophobic-exposure proxy (inspired by Chennamsetty et al., 2009),
+//! 3D Cysteine Disulfide vs. Exposed Free-Thiol (`-SH`) & Metal Coordination Audit
+//! (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WAVE3-METAL-COORD-3D-1`), and `PROSS` / `SERp` Surface
+//! Rescue (`E16`, `E18`).
 //!
 //! Operates in a single fused upper-triangle $0 \le i < j < L$ distance pass over `BackboneResidueAtoms`
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,

@@ -754,3 +754,70 @@ fn slab_prefix_sum_matches_exact_two_pointer_sweep() {
         );
     }
 }
+
+#[test]
+fn wimley_white_1999_whole_residue_table_exact_values_and_hessa_polarity() {
+    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+
+    // Verbatim negated dG_woct from White & Wimley (1999) Annu. Rev. Biophys. Biomol. Struct. 28:319-365 Table 2
+    // (physiological pH 7.4 charged D-/E-/K+/R+ and neutral H0), paired with negated Hessa et al. (2007)
+    // Nature 450:1026 Table 1 center-of-membrane biological transfer energies for polarity verification.
+    let expected: [(Residue, f32, f32, f32); 20] = [
+        (Residue::A, -0.50, 0.0, -0.11),
+        (Residue::C, 0.02, 0.0, 0.13),
+        (Residue::D, -3.64, 0.0, -3.49),
+        (Residue::E, -3.63, 0.0, -2.68),
+        (Residue::F, 1.71, 1.13, 0.32),
+        (Residue::G, -1.15, 0.0, -0.74),
+        (Residue::H, -0.11, 0.0, -2.06),
+        (Residue::I, 1.12, 0.0, 0.60),
+        (Residue::K, -2.80, 0.0, -2.71),
+        (Residue::L, 1.25, 0.0, 0.55),
+        (Residue::M, 0.67, 0.0, 0.10),
+        (Residue::N, -0.85, 0.0, -2.05),
+        (Residue::P, -0.14, 0.0, -2.23),
+        (Residue::Q, -0.77, 0.0, -2.36),
+        (Residue::R, -1.81, 0.0, -2.58),
+        (Residue::S, -0.46, 0.0, -0.84),
+        (Residue::T, -0.25, 0.0, -0.52),
+        (Residue::V, 0.46, 0.0, 0.31),
+        (Residue::W, 2.09, 1.85, -0.30),
+        (Residue::Y, 0.71, 0.94, -0.68),
+    ];
+
+    let mut ww_vals = [0.0_f64; 20];
+    let mut hessa_vals = [0.0_f64; 20];
+    for (i, &(res, exp_oct, exp_aro, neg_hessa)) in expected.iter().enumerate() {
+        let got_oct = transfer_energy_kcal(res);
+        let got_aro = aromatic_belt_bonus_kcal(res);
+        assert!(
+            (got_oct - exp_oct).abs() < 1e-6,
+            "WW99 octanol-to-water mismatch for {res:?}: got {got_oct}, expected {exp_oct}"
+        );
+        assert!(
+            (got_aro - exp_aro).abs() < 1e-6,
+            "WW96 interface mismatch for {res:?}: got {got_aro}, expected {exp_aro}"
+        );
+        ww_vals[i] = f64::from(got_oct);
+        hessa_vals[i] = f64::from(neg_hessa);
+    }
+    // Non-canonical residues must fail safe to 0.0
+    assert!((transfer_energy_kcal(Residue::X)).abs() < 1e-6);
+    assert!((aromatic_belt_bonus_kcal(Residue::X)).abs() < 1e-6);
+
+    // Verify positive Pearson correlation against negated Hessa (2007) biological membrane scale
+    let mean_ww = ww_vals.iter().sum::<f64>() / 20.0;
+    let mean_hessa = hessa_vals.iter().sum::<f64>() / 20.0;
+    let cov: f64 = ww_vals
+        .iter()
+        .zip(&hessa_vals)
+        .map(|(&w, &h)| (w - mean_ww) * (h - mean_hessa))
+        .sum();
+    let var_ww: f64 = ww_vals.iter().map(|&w| (w - mean_ww).powi(2)).sum();
+    let var_hessa: f64 = hessa_vals.iter().map(|&h| (h - mean_hessa).powi(2)).sum();
+    let r = cov / (var_ww * var_hessa).sqrt();
+    assert!(
+        r > 0.80,
+        "Expected strong positive polarity correlation with negated Hessa 2007, got r = {r:.4}"
+    );
+}

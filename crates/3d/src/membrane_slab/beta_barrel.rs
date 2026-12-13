@@ -62,17 +62,18 @@ const MAX_AZIMUTHAL_GAP_RAD: f64 = 160.0 * (core::f64::consts::PI / 180.0);
 /// admitting the mandatory single parallel closure seam on odd-stranded `VDAC`/`Tom40` (`18/19`).
 const MIN_ANTIPARALLEL_RING_PCT: usize = 70;
 
-/// Inside-out amphipathic β-barrel sidechain polarity thresholds (`Wimley 2003`; `Schulz 2002`).
-/// Each traversing β-strand exposes ~4–6 outward lipid-facing residues across the 22–32 Å outer
-/// membrane core, requiring both a net hydrophobic outward face (`mean_out >= 0.55 kcal/mol`),
+/// Inside-out amphipathic β-barrel sidechain polarity thresholds (`Wimley 2003`; `Schulz 2002`),
+/// calibrated empirically on the White & Wimley (1999) whole-residue octanol + interfacial aromatic
+/// scale. Each traversing β-strand exposes ~4–6 outward lipid-facing residues across the 22–32 Å
+/// outer membrane core, requiring a net hydrophobic outward face (`mean_out >= 0.35 kcal/mol`),
 /// inside-out polarity contrast (`mean_out - mean_in >= 0.50 kcal/mol`), and a per-strand lipid
-/// stabilization floor (`>= 2.6 kcal/mol/strand`, excluding large hydrophilic β-propellers).
+/// stabilization floor (`>= 1.8 kcal/mol/strand`, excluding large hydrophilic β-propellers).
 const MIN_OUTWARD_SC_ATOMS: usize = 16;
 const MIN_INWARD_SC_ATOMS: usize = 10;
-const MIN_OUTWARD_MEAN_E_KCAL: f32 = 0.55;
+const MIN_OUTWARD_MEAN_E_KCAL: f32 = 0.35;
 const MIN_POLARITY_CONTRAST_KCAL: f32 = 0.50;
-const MIN_BETA_SLAB_ENERGY_KCAL: f32 = 18.0;
-const MIN_BETA_ENERGY_PER_STRAND_KCAL: f32 = 2.6;
+const MIN_BETA_SLAB_ENERGY_KCAL: f32 = 12.0;
+const MIN_BETA_ENERGY_PER_STRAND_KCAL: f32 = 1.8;
 
 const TOP_COARSE_CANDIDATES: usize = 3;
 const COARSE_BASIN_SEP_COS: f64 = 0.85;
@@ -627,6 +628,10 @@ fn validate_beta_barrel_plane(
         return None;
     }
     let c_ring = validate_ring_geometry_and_centroid(chain, &mut traversing, normal)?;
+    let ring_z_center = dot_f64(c_ring, normal);
+    if !ring_z_center.is_finite() {
+        return None;
+    }
 
     let half_h = f64::from(win.half_thickness_a);
     let mut out_e_sum = 0.0_f32;
@@ -650,19 +655,19 @@ fn validate_beta_barrel_plane(
                 continue;
             }
             let radial_cos = dot_f64(r_perp, a.sc_dir) / r_len;
-            let z_abs = (dot_f64(a.ca_rel, normal) - win.z_center_rel).abs();
+            let z_abs = (dot_f64(a.ca_rel, normal) - ring_z_center).abs();
             if radial_cos > 0.15 && a.hse_up <= SURFACE_LIABILITY_HSE_UP_MAX {
-                if z_abs <= half_h {
+                if z_abs <= half_h + 1e-4 {
                     out_e_sum += a.core_e;
                     out_cnt += 1;
                     span_out_e += a.core_e;
                     total_slab_e += a.core_e;
                 }
-                if (z_abs - half_h).abs() <= AROMATIC_BELT_HALF_BAND_A {
+                if (z_abs - half_h).abs() <= AROMATIC_BELT_HALF_BAND_A + 1e-4 {
                     total_slab_e += a.aro_e;
                     span_out_e += a.aro_e;
                 }
-            } else if radial_cos < -0.15 && z_abs <= half_h {
+            } else if radial_cos < -0.15 && z_abs <= half_h + 1e-4 {
                 in_e_sum += a.core_e;
                 in_cnt += 1;
             }
@@ -696,11 +701,49 @@ fn validate_beta_barrel_plane(
     Some(MembraneSlabResult {
         class: MembraneSlabClass::BetaOmp,
         normal,
-        z_center_a: dot_f64(chain.centroid, normal) + win.z_center_rel,
+        z_center_a: dot_f64(chain.centroid, normal) + ring_z_center,
         half_thickness_a: win.half_thickness_a,
         slab_energy: total_slab_e,
         spans,
     })
+}
+
+fn refine_and_validate_beta_candidates(
+    ctx: BetaComponentCtx<'_>,
+    top: Vec<([f64; 3], SlabWindow1d)>,
+    principal_axis: Option<[f64; 3]>,
+    scratch: &mut SlabSweepScratch,
+) -> Option<MembraneSlabResult> {
+    // Rank validated barrel candidates by alignment-weighted fine slab score first (matching Stage 1
+    // SO(3) orientation selection and preventing tilted planes from outscoring the true barrel axis),
+    // and snap on flat plateaus to the exact SO(3)-equivariant strand-orientation principal axis.
+    let mut best: Option<(f32, MembraneSlabResult)> = None;
+    for (seed_n, seed_w) in top {
+        let (ref_n, _) = refine_normal_tangent_plane(seed_n, seed_w, |n| {
+            eval_component_coarse_plane(ctx, n, scratch)
+        });
+        let fine_w = eval_component_fine_plane(ctx, ref_n, scratch);
+        if let Some(res) =
+            validate_beta_barrel_plane(ctx.chain, ctx.strands, ctx.comp_strands, ref_n, fine_w)
+            && best
+                .as_ref()
+                .is_none_or(|(b_score, _)| fine_w.score > *b_score + 1e-6)
+        {
+            best = Some((fine_w.score, res));
+        }
+    }
+    if let Some(eig_n) = principal_axis {
+        let eig_w = eval_component_fine_plane(ctx, eig_n, scratch);
+        if let Some(eig_res) =
+            validate_beta_barrel_plane(ctx.chain, ctx.strands, ctx.comp_strands, eig_n, eig_w)
+            && best
+                .as_ref()
+                .is_none_or(|(b_score, _)| eig_w.score + 1e-3 >= *b_score)
+        {
+            best = Some((eig_w.score, eig_res));
+        }
+    }
+    best.map(|(_, res)| res)
 }
 
 fn evaluate_beta_component(
@@ -762,7 +805,7 @@ fn evaluate_beta_component(
     };
 
     let mut top = Vec::with_capacity(TOP_COARSE_CANDIDATES);
-    if let Some((_, eig_axes)) = jacobi_eigenvectors_sym3x3(tensor) {
+    let principal_axis = jacobi_eigenvectors_sym3x3(tensor).map(|(_, eig_axes)| {
         for eig_n in eig_axes {
             let win = eval_component_coarse_plane(ctx, eig_n, scratch);
             if win.score > 0.0 {
@@ -775,7 +818,8 @@ fn evaluate_beta_component(
                 );
             }
         }
-    }
+        eig_axes[0]
+    });
     for &n in hemi_dirs {
         let win = eval_component_coarse_plane(ctx, n, scratch);
         if win.score > 0.0 {
@@ -789,22 +833,7 @@ fn evaluate_beta_component(
         }
     }
     top.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
-
-    let mut best: Option<MembraneSlabResult> = None;
-    for (seed_n, seed_w) in top {
-        let (ref_n, _) = refine_normal_tangent_plane(seed_n, seed_w, |n| {
-            eval_component_coarse_plane(ctx, n, scratch)
-        });
-        let fine_w = eval_component_fine_plane(ctx, ref_n, scratch);
-        if let Some(res) = validate_beta_barrel_plane(chain, strands, comp_strands, ref_n, fine_w)
-            && best
-                .as_ref()
-                .is_none_or(|b| res.slab_energy > b.slab_energy + 1e-6)
-        {
-            best = Some(res);
-        }
-    }
-    best
+    refine_and_validate_beta_candidates(ctx, top, principal_axis, scratch)
 }
 
 /// Executes Branch B (decoupled AABB-pruned β-sheet component isolation + two-stage lumen-immune

@@ -4,8 +4,9 @@
 
 use super::dto::{
     CysRedoxState, HOTSPOT_ENTROPY_THRESHOLD_BITS, MAX_REPORTED_PROSS_MUTATIONS,
-    PerResidue3dQuality, ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
+    PerResidue3dQuality, ProssEvidenceTier, ProssRescueMutationDto, ResidueEvolutionaryPrior,
+    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX,
+    compute_experimental_bfactor_z_scores,
 };
 use crate::math::{cross, dist_sq, dot, is_finite_xyz, sub};
 use crate::nerf::{BackboneResidueAtoms, dihedral_angle, has_peptide_bond_continuity};
@@ -239,11 +240,13 @@ impl ProssColloidalChargeSignPolicy {
 }
 
 /// Dual-mode `PVVEP07` `Struct3dTowerV3` 3D structural guidance attached to
-/// [`ProssRescueOptions`] (`INV-VEP-PROSS-DUAL-5`).
+/// [`ProssRescueOptions`] (`INV-VEP-PROSS-DUAL-5`, `INV-W3-PROSS-DUAL-3`).
 #[derive(Copy, Clone, Debug)]
 pub enum ProssVepGuidance<'a> {
-    /// Mode A (`Neff >= 20`): MSA PSSM + 3D structural clash veto (`vep_ddg >= 0.0` nats),
-    /// selecting per-position targets by bit-homogeneous `pssm_log2_odds + vep_ddg / LN_2`.
+    /// Mode A (`Neff >= 20`): Goldenzweig et al. (2016) PROSS independent dual-gate admission
+    /// (`pssm_log2_odds >= 0.0 && homolog_freq_pct >= 5` AND `vep_ddg >= 0.0` nats; both must
+    /// individually pass), selecting per-position targets by structural stability (`vep_ddg_nats`
+    /// descending, then `pssm_log2_odds` descending) without uncalibrated additive log-odds blending.
     MsaPlusVep { ddg_log_odds: &'a [[f32; 20]] },
     /// Mode B (`Neff < 20` or orphan): pure 3D `PVVEP07` rescue (`vep_ddg >= +1.00` nats)
     /// under strict folded-globular quality (`pLDDT >= 70` / non-mobile B-factor), `HSE <= 12`,
@@ -369,11 +372,27 @@ enum ProssSiteGateReject {
 #[derive(Copy, Clone)]
 struct ProssCandidateScore {
     target_res: Residue,
-    combined_bits: f32,
+    evidence_tier: ProssEvidenceTier,
     pssm_log2_odds: Option<f32>,
     homolog_freq_pct: Option<u8>,
     vep_ddg_nats: Option<f32>,
     delta_sap: f32,
+}
+
+impl ProssCandidateScore {
+    /// Non-additive primary/secondary margins (`FilterScan` hierarchy: 3D stability first, then PSSM).
+    #[inline]
+    fn non_additive_margins(self) -> (f32, f32) {
+        match self.evidence_tier {
+            ProssEvidenceTier::MsaPlusVep => (
+                self.vep_ddg_nats.unwrap_or(f32::NEG_INFINITY),
+                self.pssm_log2_odds.unwrap_or(f32::NEG_INFINITY),
+            ),
+            ProssEvidenceTier::MsaOnly => (self.pssm_log2_odds.unwrap_or(f32::NEG_INFINITY), 0.0),
+            ProssEvidenceTier::Vep3dOnly => (self.vep_ddg_nats.unwrap_or(f32::NEG_INFINITY), 0.0),
+            ProssEvidenceTier::Unscored => (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        }
+    }
 }
 
 #[inline]
@@ -383,8 +402,12 @@ fn round_2dp(val: f32) -> f32 {
 
 #[inline]
 fn is_better_pross_candidate(cand: ProssCandidateScore, best: ProssCandidateScore) -> bool {
-    cand.combined_bits
-        .total_cmp(&best.combined_bits)
+    let (cand_primary, cand_secondary) = cand.non_additive_margins();
+    let (best_primary, best_secondary) = best.non_additive_margins();
+    cand.evidence_tier
+        .cmp(&best.evidence_tier)
+        .then_with(|| cand_primary.total_cmp(&best_primary))
+        .then_with(|| cand_secondary.total_cmp(&best_secondary))
         .then_with(|| {
             cand.homolog_freq_pct
                 .unwrap_or(0)
@@ -411,12 +434,15 @@ fn select_pross_mode_a_target(
             continue;
         }
         let t_idx = target_res.as_usize();
+        // Independent Gate 1 (Goldenzweig et al. 2016): evolutionary PSSM tolerance + homolog freq.
         let log2_odds = prior.aa_log2_odds[t_idx];
         let freq_pct = prior.aa_freq_pct[t_idx];
         if !log2_odds.is_finite() || log2_odds < 0.0 || freq_pct < 5 {
             continue;
         }
         any_evo_passed = true;
+        // Independent Gate 2 (Goldenzweig et al. 2016): structural stability margin when 3D VEP is
+        // available; a favorable PSSM score can never rescue a destabilizing 3D term (or vice versa).
         let vep_ddg_nats = match vep_row {
             Some(row) => {
                 let ddg = row[t_idx];
@@ -437,10 +463,14 @@ fn select_pross_mode_a_target(
         if !colloidal_policy.allows_target(target_res) {
             continue;
         }
-        let combined_bits = log2_odds + vep_ddg_nats.unwrap_or(0.0) / core::f32::consts::LN_2;
+        let evidence_tier = if vep_ddg_nats.is_some() {
+            ProssEvidenceTier::MsaPlusVep
+        } else {
+            ProssEvidenceTier::MsaOnly
+        };
         let cand = ProssCandidateScore {
             target_res,
-            combined_bits,
+            evidence_tier,
             pssm_log2_odds: Some(log2_odds),
             homolog_freq_pct: Some(freq_pct),
             vep_ddg_nats,
@@ -508,10 +538,9 @@ fn select_pross_mode_b_target(
         if !colloidal_policy.allows_target(target_res) {
             continue;
         }
-        let combined_bits = ddg / core::f32::consts::LN_2;
         let cand = ProssCandidateScore {
             target_res,
-            combined_bits,
+            evidence_tier: ProssEvidenceTier::Vep3dOnly,
             pssm_log2_odds: prior
                 .has_msa_coverage
                 .then_some(prior.aa_log2_odds[t_idx])
@@ -784,14 +813,14 @@ pub fn propose_pross_surface_rescue_ranked_with_options(
     }
 
     proposals.sort_by(|a, b| {
+        let (a_tier, a_pri, a_sec) = a.dto.independent_evidence_rank_key();
+        let (b_tier, b_pri, b_sec) = b.dto.independent_evidence_rank_key();
         a.dto
             .predicted_delta_sap_8a
             .total_cmp(&b.dto.predicted_delta_sap_8a)
-            .then_with(|| {
-                b.dto
-                    .combined_favorability_bits()
-                    .total_cmp(&a.dto.combined_favorability_bits())
-            })
+            .then_with(|| b_tier.cmp(&a_tier))
+            .then_with(|| b_pri.total_cmp(&a_pri))
+            .then_with(|| b_sec.total_cmp(&a_sec))
             .then_with(|| a.dto.position_1based.cmp(&b.dto.position_1based))
     });
     let accepted = filter_same_sign_electrostatic_clashes(

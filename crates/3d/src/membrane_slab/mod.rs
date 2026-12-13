@@ -417,7 +417,7 @@ fn is_polymer_continuous_with_prev(
 /// Exact Cauchy-Schwarz + positive-energy upper-bound prefilter for Branch A (`AlphaTm`):
 /// returns `true` only if at least one maximal post-SP kink-bridged (`<= 2 aa`) structured
 /// `DSSP::Helix` run can mathematically satisfy `helix_aa >= 12`, `axial_span >= 15.0 Å`, and
-/// `lipid_exposure_energy >= 5.5 kcal/mol` along some unit normal $\mathbf{n} \in S^2$.
+/// `lipid_exposure_energy >= 3.5 kcal/mol` (White & Wimley 1999 octanol) along some unit normal $\mathbf{n} \in S^2$.
 fn has_possible_alpha_seed_run(
     atoms_slice: &[BackboneResidueAtoms],
     residues_slice: &[Residue],
@@ -427,7 +427,7 @@ fn has_possible_alpha_seed_run(
     sp_cleavage_end0: usize,
 ) -> bool {
     const MIN_DIAG_SQ: f64 = 15.0 * 15.0 - 0.1;
-    const MIN_POS_E: f32 = 5.49;
+    const MIN_POS_E: f32 = 3.49;
     let n = atoms_slice.len();
     let is_helix = |idx: usize| {
         idx >= sp_cleavage_end0 && valid_mask[idx] && dssp[idx] == SecondaryStructure::Helix

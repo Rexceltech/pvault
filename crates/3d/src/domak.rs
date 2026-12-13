@@ -1,9 +1,13 @@
 //! Contiguous-Plateau Modality-Aware DOMAK 3D Multi-Globule Segmentation
-//! (`Siddiqui & Barton, Protein Sci. 1995`, `RM-116` Wave 6).
+//! (adapted from Siddiqui & Barton, *Protein Sci.* 1995, 4:872–884; `RM-116` Wave 6).
 //!
-//! Segments unannotated multi-domain constructs into non-overlapping 1-based construct domain
-//! spans (`ConstructSpan1`) using `CaBlockAabb`-accelerated $8.0\text{ \AA}$ $C_\alpha$ contact
-//! prefix sums over `PerResidue3dQuality::is_globular_structured_at` atoms, and provides
+//! **Contact-Graph Approximation Note**: Canonical Siddiqui & Barton (1995) defines residue–residue
+//! contacts over all heavy atoms within `5.0 Å` (`d_heavy <= 5.0 Å`), on which `SV >= 50.0` was
+//! originally calibrated. Because `.p3d` torsion frames reconstruct backbone + $C_\beta$ coordinates
+//! without full sidechain heavy atoms, this module adapts the contact graph to $d(C_\alpha, C_\alpha)
+//! \le 8.0\text{ \AA}$ with polymer sequence separation $|i - j| \ge 5$, retaining `SV >= 50.0`
+//! (1-cut) and empirical `SV >= 200.0` (2-cut discontinuous) thresholds on `CaBlockAabb`-accelerated
+//! contact prefix sums over `PerResidue3dQuality::is_globular_structured_at` atoms. Also provides
 //! single-pass DOMAK-partitioned template completeness, interior DSSP secondary-structure deletion,
 //! and crop-induced domain truncation checks.
 
@@ -60,8 +64,12 @@ const MIN_DOMAK_GLOBULE_ATOMS: usize = 40;
 const MIN_DOMAK_DISCONT_SEG_ATOMS: usize = 25;
 const MIN_DOMAK_2CUT_INSERT_ATOMS: usize = 45;
 const MIN_DOMAK_DISCONT_STITCH_CONTACTS: u32 = 20;
+/// Backbone $C_\alpha\text{–}C_\alpha$ contact cutoff (`8.0 Å`, $|i - j| \ge 5$) adapting Siddiqui
+/// & Barton (1995)'s all-heavy-atom `<= 5.0 Å` contact graph to `.p3d` backbone coordinates.
 const DOMAK_CA_CUTOFF_A: f32 = 8.0;
 const DOMAK_MIN_SEQ_SEP: usize = 5;
+/// Split-value threshold (`SV >= 50.0`) retained from Siddiqui & Barton (1995) under the `8.0 Å`
+/// $C_\alpha$ contact-graph adaptation.
 const DOMAK_MIN_SPLIT_SCORE: f64 = 50.0;
 // Stricter autonomy & globular-core criteria for O(L^2) 2-cut discontinuous splits
 // (Siddiqui & Barton 1995): compensates for the quadratic cut-pair hypothesis space, prevents

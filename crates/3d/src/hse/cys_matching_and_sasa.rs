@@ -38,15 +38,19 @@ pub const DISULFIDE_SG_IDEAL_A: f32 = 2.033;
 /// Petersen et al. 1999 *Protein Eng.* 12:535–548).
 pub const DISULFIDE_CB_IDEAL_A: f32 = 3.80;
 
-/// Symmetric inward quantized-NeRF fallback floor (`1.00 Å`) below [`DISULFIDE_SG_MIN_A`]
-/// (matching the outward fallback ceiling `2.95 Å` around `2.033 Å`), recovering true disulfides
-/// whose 8-bit quantized `chi_1` angles slightly undershoot `1.40 Å` (e.g., HSA `1N5U_A` `Cys302–Cys313`).
-pub const DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A: f32 = 1.00;
+/// Physical lower bound (`1.50 Å`) on reconstructed covalent $S_\gamma - S_\gamma$ distance below
+/// [`DISULFIDE_SG_MIN_A`] (`1.70 Å`), covering Petersen et al. (1999) $2.033 \pm 0.05\text{ \AA}$
+/// minus realistic experimental/AFDB coordinate uncertainty and ideal-angle `NeRF` `CA–CB–SG` /
+/// virtual `CA–CB` reconstruction deviations (`~0.5 Å`), while strictly rejecting severe nuclear/steric
+/// overlaps (`< 1.50 Å`). Note: `.p3d` stores 16-bit `QuantizedAngle(i16)` torsions (`~7.9e-5 Å`
+/// max single-`SG` quantization shift), so deviations in `[1.50, 1.70) Å` arise from unmodeled
+/// sidechain bond-angle residuals or structural strain rather than `chi_1` quantization.
+pub const DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A: f32 = 1.50;
 
-/// Minimum non-clashing $C_\alpha - C_\alpha$ separation (`3.00 Å`) required for inward quantized-NeRF fallback.
+/// Minimum non-clashing $C_\alpha - C_\alpha$ separation (`3.00 Å`) required for inward `SG` fallback.
 pub const DISULFIDE_FALLBACK_MIN_CA_A: f32 = 3.00;
 
-/// Minimum non-clashing $C_\beta - C_\beta$ separation (`2.50 Å`) required for inward quantized-NeRF fallback.
+/// Minimum non-clashing $C_\beta - C_\beta$ separation (`2.50 Å`) required for inward `SG` fallback.
 pub const DISULFIDE_FALLBACK_MIN_CB_A: f32 = 2.50;
 
 #[derive(Copy, Clone)]

@@ -1,10 +1,11 @@
-//! Apo Structural Metal-Binding Motif 3D $C_\beta$ Coordination-Shell Geometry
+//! Apo Structural Metal-Binding Motif 3D $C_\beta$ Coordination-Shell Geometric Screening
 //! (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
 //!
 //! Corroborates or refutes 1D multi-knuckle `{Cys, His}` structural metal motifs
 //! (`Mononuclear4Symmetric`, `Mononuclear4Asymmetric3Plus1` `NifQ`, `Binuclear8` `PHD` hexad, and
-//! default-knuckle fallback) directly in 3D $C_\beta$ coordinates with fail-closed bounds checking
-//! and per-atom/per-pair finiteness validation.
+//! default-knuckle fallback) directly in apo 3D $C_\beta$ coordinates (without `HETATM` metal ion
+//! coordinates) using empirically bounded tetrahedral/cluster $C_\beta$ distance envelopes with
+//! fail-closed bounds checking and per-atom/per-pair finiteness validation.
 
 use crate::math::{dist_sq_finite, is_finite_xyz};
 use crate::nerf::BackboneResidueAtoms;
