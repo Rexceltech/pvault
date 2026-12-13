@@ -11,8 +11,10 @@ use pvault_3d::state3di_weights::{
     AlignedTransposedVqVaeWeights, VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
 };
 use pvault_core::search::{
-    AlignerScratch, JointScoringWeights, KarlinAltschulParams,
-    align_joint_1d_3di_with_scores_into_scratch, compute_local_pairwise_karlin_altschul_stats,
+    AlignerScratch, CentroidAlignment, CompositionBiasMode, JointScoringWeights,
+    KarlinAltschulParams, Murphy5Mer, RollingMurphy5Mer, ScoringMode, SeqAlignmentOptions,
+    SeqLocalCentroidSpec, TargetCompBiasMode, align_joint_1d_3di_with_scores_into_scratch,
+    align_query_local_sw_centroid, compute_local_pairwise_karlin_altschul_stats,
     score_joint_1d_3di_with_scores_into_scratch, solve_joint_1d_3di_ungapped_karlin_params,
 };
 use pvault_core::types::{
@@ -45,6 +47,61 @@ pub const MIN_CATH_COVERAGE_PCT: usize = 75;
 /// Maximum experimental resolution (`3.50 Å`) admitted for CATH v4.3.0 training/validation domains.
 pub const MAX_CATH_RESOLUTION_HUNDREDTHS: u16 = 350;
 
+/// 3-level CATH Topology (Fold) classification key (`C.A.T`, `6 bytes`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CathTopologyKey {
+    pub class: u8,
+    pub arch: u16,
+    pub topo: u16,
+}
+
+/// Closed 3-way CATH `T`-topology (fold) partition (`1 byte`, niche-optimized,
+/// `INV-3DI-TRAIN-TFOLD-SPLIT-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CathTopologySplit {
+    /// Training folds (`80%` default; `bucket >= val_pct + test_pct`).
+    Train = 1,
+    /// Held-out validation folds (`10%` default; `bucket < val_pct`, strictly for seed selection).
+    Validation = 2,
+    /// Untouched blind test folds (`10%` default; `val_pct <= bucket < val_pct + test_pct`,
+    /// evaluated strictly once on the winning seed after selection).
+    Test = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CathTopologySplit>>() == 1);
+
+impl CathTopologyKey {
+    /// Deterministic fold-level hash bucket (`0..100`) hashing strictly `(C, A, T)`
+    /// (`INV-3DI-TRAIN-TFOLD-SPLIT-1`).
+    #[inline]
+    #[must_use]
+    pub fn split_bucket_pct(self) -> u8 {
+        let packed =
+            (u64::from(self.class) << 32) | (u64::from(self.arch) << 16) | u64::from(self.topo);
+        let mut rng = SplitMix64::new(packed ^ 0x4341_5448_544F_504F);
+        (rng.next_u64() % 100) as u8
+    }
+
+    /// Assigns this entire `C.A.T` topology atomically to `Train`, `Validation`, or `Test`.
+    ///
+    /// Both `val_pct` and `test_pct` are clamped to `<= 25` so total holdout never exceeds `50%`.
+    #[inline]
+    #[must_use]
+    pub fn classify_split(self, val_pct: u8, test_pct: u8) -> CathTopologySplit {
+        let v = val_pct.min(25);
+        let t = test_pct.min(25);
+        let bucket = self.split_bucket_pct();
+        if v > 0 && bucket < v {
+            CathTopologySplit::Validation
+        } else if t > 0 && bucket < v.saturating_add(t) {
+            CathTopologySplit::Test
+        } else {
+            CathTopologySplit::Train
+        }
+    }
+}
+
 /// 4-level CATH classification key (`C.A.T.H`, `8 bytes`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CathSuperfamilyKey {
@@ -55,6 +112,17 @@ pub struct CathSuperfamilyKey {
 }
 
 impl CathSuperfamilyKey {
+    /// Extracts the parent 3-level CATH Topology (Fold) key (`C.A.T`).
+    #[inline]
+    #[must_use]
+    pub const fn topology_key(self) -> CathTopologyKey {
+        CathTopologyKey {
+            class: self.class,
+            arch: self.arch,
+            topo: self.topo,
+        }
+    }
+
     /// Returns `true` when `self` and `other` share the same CATH Topology (`C.A.T`).
     #[inline]
     #[must_use]
@@ -69,16 +137,12 @@ impl CathSuperfamilyKey {
         self.same_topology(other) && self.homol == other.homol
     }
 
-    /// Deterministic hash bucket (`0..100`) for whole-superfamily `train / val` partitioning.
+    /// Deterministic `T`-topology (fold) hash bucket (`0..100`) hashing strictly `(C, A, T)`
+    /// (`INV-3DI-TRAIN-TFOLD-SPLIT-1`).
     #[inline]
     #[must_use]
-    pub fn split_bucket_pct(self) -> u8 {
-        let packed = (u64::from(self.class) << 48)
-            | (u64::from(self.arch) << 32)
-            | (u64::from(self.topo) << 16)
-            | u64::from(self.homol);
-        let mut rng = SplitMix64::new(packed ^ 0x4341_5448_5350_4C54);
-        (rng.next_u64() % 100) as u8
+    pub fn topology_split_bucket_pct(self) -> u8 {
+        self.topology_key().split_bucket_pct()
     }
 }
 
@@ -117,6 +181,11 @@ pub struct ZeroLeakageStats {
     pub excluded_p3d_chains_by_seq_hash: usize,
     pub excluded_cath_val_chains: usize,
     pub excluded_domain_slices_by_seq_hash: usize,
+    pub excluded_cath_test_chains: usize,
+    pub excluded_pfam_families: usize,
+    pub excluded_pfam_clans: usize,
+    pub excluded_p3d_chains_by_pfam_or_clan: usize,
+    pub excluded_p3d_chains_by_seq_homology: usize,
 }
 
 /// Extracts a 4-character ASCII-lowercased PDB ID from a `.p3d` experimental accession (`"1OAI_A"` -> `*b"1oai"`).
@@ -208,7 +277,7 @@ pub fn positive_pfam_probe_stems(raw: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Reason a `.p3d` chain was rejected by [`TrainingExclusionSet`].
+/// Reason a `.p3d` chain or Pfam domain slice was rejected by [`TrainingExclusionSet`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ChainExclusionReason {
@@ -216,39 +285,427 @@ pub enum ChainExclusionReason {
     ExcludedUniProtAc = 3,
     ExcludedSeqHash = 4,
     HeldOutCathValChain = 5,
+    HeldOutCathTestChain = 6,
+    ExcludedPfamFamilyOrClan = 7,
+    ExcludedSeqHomology30Pct = 8,
 }
 
-/// Complete training exclusion set capturing **100% of raw held-out CATH validation domains**
-/// (strictly prior to S35 deduplication and panel capping).
+const EXACT_3MER_SPACE: usize = 8_000;
+/// Minimum BLOSUM62 `(11, 1)` local Smith-Waterman raw score required alongside `>= 30%` local
+/// sequence identity to declare homology (`INV-3DI-TRAIN-PFAM-CLAN-EXCLUSION-2`).
+///
+/// Under Karlin–Altschul BLOSUM62 gapped parameters (`lambda = 0.267, K = 0.041`), `S = 55`
+/// corresponds to `25.8 bits` (`E ~ 9e-4` for a `100 x 500` domain pair), preventing extreme-value
+/// false-positive exclusions of unrelated chains while preserving `>= 30%`-ID twilight-zone recall.
+const HOMOLOGY_MIN_SW_SCORE: i32 = 55;
+const HOMOLOGY_MIN_SLICE_LEN: usize = 16;
+const HOMOLOGY_STAGE0_SHORTLIST_CAP: usize = 32;
+const MAX_INDEXED_HELD_OUT_DOMAINS: usize = 1 << 24;
+
+/// Reusable per-thread scratch state for diagonal-banded [`HeldOutSeqHomologyIndex`] screening.
+#[derive(Default)]
+pub struct SeqHomologyScreenScratch {
+    hits: Vec<u32>,
+    shortlist: Vec<(u16, u32)>,
+    aligner: AlignerScratch,
+}
+
+impl SeqHomologyScreenScratch {
+    /// Creates an empty reusable scratch buffer (`0 B` upfront until first screen).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Diagonal-banded dual flat-CSR sequence-homology exclusion index over deduplicated held-out
+/// `Validation + Test` CATH domain slices (`INV-3DI-TRAIN-PFAM-CLAN-EXCLUSION-2`).
+///
+/// Combines dense 15-bit `MurphyGroup` 5-mer (`32,768` buckets) and exact canonical 20-AA 3-mer
+/// (`8,000` buckets) CSR inverted indices packing `(dom_idx << 8) | ((h_pos >> 3).min(255))`
+/// (`4 B/posting`) with adjacent 2-band diagonal-coherent Stage-0 peak ranking (eliminating
+/// length-bias recall collapse on `400..600 aa` decoys) feeding exact Stage-1 Local Smith–Waterman
+/// DP (`align_query_local_sw_centroid`).
+#[derive(Clone, Debug, Default)]
+pub struct HeldOutSeqHomologyIndex {
+    seq_offsets: Vec<u32>,
+    seq_residues: Vec<Residue>,
+    seen_hashes: HashSet<SeqHash64>,
+    m5_offsets: Vec<u32>,
+    m5_postings: Vec<u32>,
+    e3_offsets: Vec<u32>,
+    e3_postings: Vec<u32>,
+}
+
+impl HeldOutSeqHomologyIndex {
+    /// Returns the number of unique held-out domain slices indexed (`>= 16 aa`).
+    #[inline]
+    #[must_use]
+    pub fn num_domains(&self) -> usize {
+        self.seq_offsets.len().saturating_sub(1)
+    }
+
+    /// Appends a unique held-out domain residue slice (`len >= 16`) without rebuilding CSR tables.
+    pub fn push_domain_slice(&mut self, residues: &[Residue]) {
+        if residues.len() < HOMOLOGY_MIN_SLICE_LEN {
+            return;
+        }
+        if self.num_domains() >= MAX_INDEXED_HELD_OUT_DOMAINS {
+            return;
+        }
+        let sh = SeqHash64::compute(residues);
+        if !self.seen_hashes.insert(sh) {
+            return;
+        }
+        if self.seq_offsets.is_empty() {
+            self.seq_offsets.push(0);
+        }
+        let next_end = self.seq_residues.len().saturating_add(residues.len());
+        let Ok(end_u32) = u32::try_from(next_end) else {
+            return;
+        };
+        self.seq_residues.extend_from_slice(residues);
+        self.seq_offsets.push(end_u32);
+    }
+
+    /// Rebuilds both diagonal-banded flat 1D CSR inverted indices from all registered slices.
+    pub fn rebuild_csr(&mut self) {
+        let n_doms = self.num_domains();
+        if n_doms == 0 {
+            self.m5_offsets.clear();
+            self.m5_postings.clear();
+            self.e3_offsets.clear();
+            self.e3_postings.clear();
+            return;
+        }
+        let (m5_offsets, m5_postings) =
+            build_diagonal_banded_m5_csr(&self.seq_offsets, &self.seq_residues);
+        let (e3_offsets, e3_postings) =
+            build_diagonal_banded_e3_csr(&self.seq_offsets, &self.seq_residues);
+        self.m5_offsets = m5_offsets;
+        self.m5_postings = m5_postings;
+        self.e3_offsets = e3_offsets;
+        self.e3_postings = e3_postings;
+    }
+
+    #[inline]
+    fn domain_slice(&self, dom_idx: usize) -> &[Residue] {
+        let start = self.seq_offsets[dom_idx] as usize;
+        let end = self.seq_offsets[dom_idx + 1] as usize;
+        &self.seq_residues[start..end]
+    }
+
+    /// Returns `true` iff `cand` aligns to any indexed held-out `Val`/`Test` domain slice at
+    /// `>= 30%` local sequence identity via diagonal-banded Stage-0 -> Local SW Stage-1 DP.
+    #[must_use]
+    pub fn is_homologous(&self, cand: &[Residue], scratch: &mut SeqHomologyScreenScratch) -> bool {
+        if self.num_domains() == 0
+            || self.m5_offsets.len() != Murphy5Mer::SPACE + 1
+            || self.e3_offsets.len() != EXACT_3MER_SPACE + 1
+            || cand.len() < HOMOLOGY_MIN_SLICE_LEN
+        {
+            return false;
+        }
+        self.collect_stage0_diagonal_hits(cand, &mut scratch.hits);
+        if scratch.hits.is_empty() {
+            return false;
+        }
+        let min_peak = if cand.len() < 50 { 1u16 } else { 2u16 };
+        reduce_diagonal_hits_to_shortlist(&mut scratch.hits, min_peak, &mut scratch.shortlist);
+        if scratch.shortlist.is_empty() {
+            return false;
+        }
+
+        let spec = SeqLocalCentroidSpec {
+            opts: SeqAlignmentOptions {
+                min_pct_id: 0,
+                min_score: HOMOLOGY_MIN_SW_SCORE,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+                precomputed_comp_bias: None,
+            },
+            pass1_profile: None,
+            target_comp_bias: TargetCompBiasMode::Disabled,
+        };
+        for &(_peak, dom_idx_u32) in &scratch.shortlist {
+            let ref_slice = self.domain_slice(dom_idx_u32 as usize);
+            if let Some(aln) =
+                align_query_local_sw_centroid(cand, ref_slice, spec, &mut scratch.aligner)
+                && alignment_is_homologous_30pct(cand.len(), ref_slice.len(), &aln)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_stage0_diagonal_hits(&self, cand: &[Residue], hits: &mut Vec<u32>) {
+        hits.clear();
+        let mut m5_roller = RollingMurphy5Mer::new();
+        for (idx, &res) in cand.iter().enumerate() {
+            if let Some(m5) = m5_roller.push(res) {
+                let q_pos = idx - (RollingMurphy5Mer::WINDOW - 1);
+                let q_band = u32::try_from((q_pos >> 3) & 63).unwrap_or(0);
+                let b = m5.as_usize();
+                let s = self.m5_offsets[b] as usize;
+                let e = self.m5_offsets[b + 1] as usize;
+                for &p in &self.m5_postings[s..e] {
+                    let dom_idx = p >> 8;
+                    let h_band = p & 255;
+                    let diag6 = q_band.wrapping_sub(h_band) & 63;
+                    hits.push((dom_idx << 6) | diag6);
+                }
+            }
+        }
+
+        if cand.len() >= 3 {
+            for (q_pos, win) in cand.windows(3).enumerate() {
+                let (a0, a1, a2) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+                if a0 < 20 && a1 < 20 && a2 < 20 {
+                    let q_band = u32::try_from((q_pos >> 3) & 63).unwrap_or(0);
+                    let b = a0 * 400 + a1 * 20 + a2;
+                    let s = self.e3_offsets[b] as usize;
+                    let e = self.e3_offsets[b + 1] as usize;
+                    for &p in &self.e3_postings[s..e] {
+                        let dom_idx = p >> 8;
+                        let h_band = p & 255;
+                        let diag6 = q_band.wrapping_sub(h_band) & 63;
+                        hits.push((dom_idx << 6) | diag6);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "dom_idx < 1<<24 and (pos >> 3).min(255) <= 255 fit cleanly into (dom_idx << 8) | h_band"
+)]
+fn pack_dom_band_posting(dom_idx: usize, pos: usize) -> u32 {
+    let dom_u32 = dom_idx as u32;
+    let band_u32 = (pos >> 3).min(255) as u32;
+    (dom_u32 << 8) | band_u32
+}
+
+fn build_diagonal_banded_m5_csr(
+    seq_offsets: &[u32],
+    seq_residues: &[Residue],
+) -> (Vec<u32>, Vec<u32>) {
+    let n_doms = seq_offsets.len().saturating_sub(1);
+    let mut counts = vec![0u32; Murphy5Mer::SPACE];
+    let mut last_seen = vec![u32::MAX; Murphy5Mer::SPACE];
+
+    for dom_idx in 0..n_doms {
+        let slice = &seq_residues[seq_offsets[dom_idx] as usize..seq_offsets[dom_idx + 1] as usize];
+        let mut roller = RollingMurphy5Mer::new();
+        for (idx, &res) in slice.iter().enumerate() {
+            if let Some(m5) = roller.push(res) {
+                let pos = idx - (RollingMurphy5Mer::WINDOW - 1);
+                let posting = pack_dom_band_posting(dom_idx, pos);
+                let b = m5.as_usize();
+                if last_seen[b] != posting {
+                    last_seen[b] = posting;
+                    counts[b] = counts[b].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut offsets = vec![0u32; Murphy5Mer::SPACE + 1];
+    let mut running = 0u32;
+    for (b, &cnt) in counts.iter().enumerate() {
+        offsets[b] = running;
+        running = running.saturating_add(cnt);
+    }
+    offsets[Murphy5Mer::SPACE] = running;
+
+    let mut postings = vec![0u32; running as usize];
+    let mut cursor = offsets[..Murphy5Mer::SPACE].to_vec();
+    last_seen.fill(u32::MAX);
+
+    for dom_idx in 0..n_doms {
+        let slice = &seq_residues[seq_offsets[dom_idx] as usize..seq_offsets[dom_idx + 1] as usize];
+        let mut roller = RollingMurphy5Mer::new();
+        for (idx, &res) in slice.iter().enumerate() {
+            if let Some(m5) = roller.push(res) {
+                let pos = idx - (RollingMurphy5Mer::WINDOW - 1);
+                let posting = pack_dom_band_posting(dom_idx, pos);
+                let b = m5.as_usize();
+                if last_seen[b] != posting {
+                    last_seen[b] = posting;
+                    let slot = cursor[b] as usize;
+                    postings[slot] = posting;
+                    cursor[b] += 1;
+                }
+            }
+        }
+    }
+    (offsets, postings)
+}
+
+fn build_diagonal_banded_e3_csr(
+    seq_offsets: &[u32],
+    seq_residues: &[Residue],
+) -> (Vec<u32>, Vec<u32>) {
+    let n_doms = seq_offsets.len().saturating_sub(1);
+    let mut counts = vec![0u32; EXACT_3MER_SPACE];
+    let mut last_seen = vec![u32::MAX; EXACT_3MER_SPACE];
+
+    for dom_idx in 0..n_doms {
+        let slice = &seq_residues[seq_offsets[dom_idx] as usize..seq_offsets[dom_idx + 1] as usize];
+        for (pos, win) in slice.windows(3).enumerate() {
+            let (a0, a1, a2) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+            if a0 < 20 && a1 < 20 && a2 < 20 {
+                let posting = pack_dom_band_posting(dom_idx, pos);
+                let b = a0 * 400 + a1 * 20 + a2;
+                if last_seen[b] != posting {
+                    last_seen[b] = posting;
+                    counts[b] = counts[b].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut offsets = vec![0u32; EXACT_3MER_SPACE + 1];
+    let mut running = 0u32;
+    for (b, &cnt) in counts.iter().enumerate() {
+        offsets[b] = running;
+        running = running.saturating_add(cnt);
+    }
+    offsets[EXACT_3MER_SPACE] = running;
+
+    let mut postings = vec![0u32; running as usize];
+    let mut cursor = offsets[..EXACT_3MER_SPACE].to_vec();
+    last_seen.fill(u32::MAX);
+
+    for dom_idx in 0..n_doms {
+        let slice = &seq_residues[seq_offsets[dom_idx] as usize..seq_offsets[dom_idx + 1] as usize];
+        for (pos, win) in slice.windows(3).enumerate() {
+            let (a0, a1, a2) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+            if a0 < 20 && a1 < 20 && a2 < 20 {
+                let posting = pack_dom_band_posting(dom_idx, pos);
+                let b = a0 * 400 + a1 * 20 + a2;
+                if last_seen[b] != posting {
+                    last_seen[b] = posting;
+                    let slot = cursor[b] as usize;
+                    postings[slot] = posting;
+                    cursor[b] += 1;
+                }
+            }
+        }
+    }
+    (offsets, postings)
+}
+
+fn reduce_diagonal_hits_to_shortlist(
+    hits: &mut [u32],
+    min_peak: u16,
+    shortlist: &mut Vec<(u16, u32)>,
+) {
+    hits.sort_unstable();
+    shortlist.clear();
+    let mut i = 0usize;
+    while i < hits.len() {
+        let dom_idx = hits[i] >> 6;
+        let mut bins = [0u16; 64];
+        while i < hits.len() && (hits[i] >> 6) == dom_idx {
+            let diag6 = (hits[i] & 63) as usize;
+            bins[diag6] = bins[diag6].saturating_add(1);
+            i += 1;
+        }
+        let mut peak = 0u16;
+        for d in 0..64usize {
+            let adj = bins[d].saturating_add(bins[(d + 1) & 63]);
+            if adj > peak {
+                peak = adj;
+            }
+        }
+        if peak >= min_peak {
+            shortlist.push((peak, dom_idx));
+        }
+    }
+    let cmp_desc = |a: &(u16, u32), b: &(u16, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+    if shortlist.len() > HOMOLOGY_STAGE0_SHORTLIST_CAP {
+        shortlist.select_nth_unstable_by(HOMOLOGY_STAGE0_SHORTLIST_CAP, cmp_desc);
+        shortlist.truncate(HOMOLOGY_STAGE0_SHORTLIST_CAP);
+    }
+    shortlist.sort_unstable_by(cmp_desc);
+}
+
+#[inline]
+fn alignment_is_homologous_30pct(cand_len: usize, ref_len: usize, aln: &CentroidAlignment) -> bool {
+    if aln.score < HOMOLOGY_MIN_SW_SCORE {
+        return false;
+    }
+    let Some(ref loc) = aln.alignment else {
+        return false;
+    };
+    let matches = usize::from(loc.matches_1d);
+    let aln_cols = matches.saturating_add(usize::from(loc.mismatches_1d));
+    let min_len = cand_len.min(ref_len);
+    let min_cols = if min_len < 60 {
+        (min_len / 2).max(20)
+    } else {
+        30
+    };
+    let cov_ok = aln_cols >= 35 || aln_cols.saturating_mul(100) >= min_len.saturating_mul(40);
+    let id_ok = matches.saturating_mul(100) >= aln_cols.saturating_mul(30);
+    aln_cols >= min_cols && cov_ok && id_ok
+}
+
+/// Complete training exclusion set capturing **100% of raw held-out CATH `Validation + Test`
+/// domains** (strictly prior to S35 deduplication and panel capping), plus Pfam-family/Clan
+/// exclusions and a diagonal-banded `>= 30%`-ID sequence-homology exclusion index
+/// (`INV-3DI-TRAIN-ZERO-LEAKAGE-1`, `INV-3DI-TRAIN-PFAM-CLAN-EXCLUSION-2`).
 #[derive(Clone, Debug, Default)]
 pub struct TrainingExclusionSet {
     pub held_out_val_chains: HashSet<P3dChainId>,
+    pub held_out_test_chains: HashSet<P3dChainId>,
     pub excluded_pdb4: HashSet<[u8; 4]>,
     pub excluded_uniprot_acs: HashSet<String>,
     pub excluded_seq_hashes: HashSet<SeqHash64>,
+    pub excluded_pfam_families: HashSet<String>,
+    pub excluded_pfam_clans: HashSet<String>,
+    pub seq_homology_index: HeldOutSeqHomologyIndex,
 }
 
 impl TrainingExclusionSet {
-    /// Registers **100% of raw joined CATH domains** belonging to held-out validation superfamilies
-    /// strictly before S35 deduplication or `<= 2_048` panel capping, capturing `p3d_chain_id`,
-    /// `pdb4`, Exclusion-Normalized `UniProt` stems, full-chain `SeqHash64`, and sliced domain `SeqHash64`.
-    pub fn add_raw_held_out_cath_domains(
+    /// Registers **100% of raw joined CATH domains** belonging to a held-out split (`Validation`
+    /// or `Test`) strictly before S35 deduplication or panel capping, capturing `p3d_chain_id`,
+    /// `pdb4`, Exclusion-Normalized `UniProt` stems, full-chain `SeqHash64`, sliced domain
+    /// `SeqHash64`, and diagonal-banded `>= 30%`-ID sequence-homology slices.
+    pub fn add_raw_held_out_cath_domains_for_split(
         &mut self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        raw_val_domains: &[JoinedCathDomain],
+        raw_held_out_domains: &[JoinedCathDomain],
+        split: CathTopologySplit,
     ) {
+        if raw_held_out_domains.is_empty() {
+            return;
+        }
         let view = p3d.index_view();
         let chains = view.chains();
         let meta = p3d.metadata();
 
-        let mut unique_cids: HashSet<P3dChainId> = HashSet::with_capacity(raw_val_domains.len());
-        for dom in raw_val_domains {
-            self.held_out_val_chains.insert(dom.slice.p3d_chain_id);
+        let mut unique_cids: HashSet<P3dChainId> =
+            HashSet::with_capacity(raw_held_out_domains.len());
+        for dom in raw_held_out_domains {
+            match split {
+                CathTopologySplit::Validation => {
+                    self.held_out_val_chains.insert(dom.slice.p3d_chain_id);
+                }
+                CathTopologySplit::Test => {
+                    self.held_out_test_chains.insert(dom.slice.p3d_chain_id);
+                }
+                CathTopologySplit::Train => {}
+            }
             self.excluded_pdb4.insert(dom.pdb4_lower);
             unique_cids.insert(dom.slice.p3d_chain_id);
         }
 
-        // Collect full-chain metadata + Exclusion-Normalized UniProt ACs for all raw held-out chains
         for &cid in &unique_cids {
             let idx = cid.get() as usize;
             if let Some(entry) = chains.get(idx)
@@ -269,18 +726,35 @@ impl TrainingExclusionSet {
             }
         }
 
-        // Compute sliced domain SeqHash64 in parallel across all raw held-out validation domains
-        let slice_hashes: Vec<SeqHash64> = raw_val_domains
+        // Extract sliced domain residues + SeqHash64 in parallel across raw held-out domains
+        let extracted: Vec<(SeqHash64, Vec<Residue>)> = raw_held_out_domains
             .par_iter()
             .filter_map(|dom| {
                 let residues = p3d.unpack_chain_residues(dom.slice.p3d_chain_id).ok()?;
                 let start = usize::from(dom.slice.dom_start0);
                 let end = start.saturating_add(usize::from(dom.slice.dom_len));
                 let sub = residues.get(start..end)?;
-                (!sub.is_empty()).then(|| SeqHash64::compute(sub))
+                (!sub.is_empty()).then(|| (SeqHash64::compute(sub), sub.to_vec()))
             })
             .collect();
-        self.excluded_seq_hashes.extend(slice_hashes);
+        for (sh, sub) in extracted {
+            self.excluded_seq_hashes.insert(sh);
+            self.seq_homology_index.push_domain_slice(&sub);
+        }
+        self.seq_homology_index.rebuild_csr();
+    }
+
+    /// Convenience wrapper registering raw held-out CATH domains into the `Validation` split.
+    pub fn add_raw_held_out_cath_domains(
+        &mut self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        raw_val_domains: &[JoinedCathDomain],
+    ) {
+        self.add_raw_held_out_cath_domains_for_split(
+            p3d,
+            raw_val_domains,
+            CathTopologySplit::Validation,
+        );
     }
 
     /// Evaluates whether a `.p3d` chain is excluded from training (Pfam or CATH).
@@ -295,6 +769,9 @@ impl TrainingExclusionSet {
     ) -> Option<ChainExclusionReason> {
         if self.held_out_val_chains.contains(&cid) {
             return Some(ChainExclusionReason::HeldOutCathValChain);
+        }
+        if self.held_out_test_chains.contains(&cid) {
+            return Some(ChainExclusionReason::HeldOutCathTestChain);
         }
         if let Some(p4) = extract_pdb4_from_p3d_acc(primary_acc)
             && self.excluded_pdb4.contains(&p4)
@@ -321,11 +798,31 @@ impl TrainingExclusionSet {
     }
 
     /// Returns `true` if a sliced domain's canonical `SeqHash64` collides with any excluded chain or
-    /// held-out validation domain slice.
+    /// held-out validation/test domain slice.
     #[inline]
     #[must_use]
     pub fn is_slice_hash_excluded(&self, slice_hash: SeqHash64) -> bool {
         self.excluded_seq_hashes.contains(&slice_hash)
+    }
+
+    /// Returns `true` if `seq_homology_index` contains at least one held-out domain slice.
+    #[inline]
+    #[must_use]
+    pub fn has_seq_homology_index(&self) -> bool {
+        self.seq_homology_index.num_domains() > 0
+    }
+
+    /// Returns `true` if `cand_residues` aligns at `>= 30%` local identity to any held-out
+    /// `Validation + Test` CATH domain slice.
+    #[inline]
+    #[must_use]
+    pub fn is_sequence_homologous_to_held_out(
+        &self,
+        cand_residues: &[Residue],
+        scratch: &mut SeqHomologyScreenScratch,
+    ) -> bool {
+        self.seq_homology_index
+            .is_homologous(cand_residues, scratch)
     }
 }
 
@@ -604,30 +1101,46 @@ pub fn join_p3d_with_cath(
     by_superfamily
 }
 
-/// Deterministic whole-superfamily split into CATH training superfamilies (`100 - val_pct`) and
-/// raw held-out CATH validation domains (`val_pct`), retaining only multi-`S35` superfamilies for
-/// held-out validation.
+/// Disjoint 3-way CATH `T`-topology (fold) split (`Train` / `Validation` / `Test`,
+/// `INV-3DI-TRAIN-TFOLD-SPLIT-1`).
+pub struct CathTopologySplits<S = std::collections::hash_map::RandomState> {
+    pub train_cath: HashMap<CathSuperfamilyKey, Vec<JoinedCathDomain>, S>,
+    pub raw_val_domains: Vec<JoinedCathDomain>,
+    pub raw_test_domains: Vec<JoinedCathDomain>,
+}
+
+/// Deterministic atomic `T`-topology (fold) 3-way split into CATH `Train` (`100 - val_pct - test_pct`),
+/// `Validation` (`val_pct`, seed selection), and untouched `Test` (`test_pct`, final evaluation)
+/// (`INV-3DI-TRAIN-TFOLD-SPLIT-1`).
+///
+/// Partitions **entire `C.A.T` topologies atomically** (including single-`S35` superfamilies inside
+/// held-out folds) so zero `T`-topology overlap can occur between `Train`, `Validation`, and `Test`.
 #[must_use]
-pub fn split_cath_train_and_validation<S: std::hash::BuildHasher + Default>(
+pub fn split_cath_train_val_test<S: std::hash::BuildHasher + Default>(
     all_cath: HashMap<CathSuperfamilyKey, Vec<JoinedCathDomain>, S>,
     val_fraction_pct: u8,
-) -> (
-    HashMap<CathSuperfamilyKey, Vec<JoinedCathDomain>, S>,
-    Vec<JoinedCathDomain>,
-) {
-    let val_pct = val_fraction_pct.min(50);
-    let mut train_map = HashMap::with_capacity_and_hasher(all_cath.len(), S::default());
+    test_fraction_pct: u8,
+) -> CathTopologySplits<S> {
+    let val_pct = val_fraction_pct.min(25);
+    let test_pct = test_fraction_pct.min(25);
+    let mut train_cath = HashMap::with_capacity_and_hasher(all_cath.len(), S::default());
     let mut raw_val_domains = Vec::new();
+    let mut raw_test_domains = Vec::new();
 
     for (h_key, doms) in all_cath {
-        let distinct_s35: HashSet<CathS35ClusterId> = doms.iter().map(|d| d.s35).collect();
-        if val_pct > 0 && distinct_s35.len() >= 2 && h_key.split_bucket_pct() < val_pct {
-            raw_val_domains.extend(doms);
-        } else {
-            train_map.insert(h_key, doms);
+        match h_key.topology_key().classify_split(val_pct, test_pct) {
+            CathTopologySplit::Validation => raw_val_domains.extend(doms),
+            CathTopologySplit::Test => raw_test_domains.extend(doms),
+            CathTopologySplit::Train => {
+                train_cath.insert(h_key, doms);
+            }
         }
     }
-    (train_map, raw_val_domains)
+    CathTopologySplits {
+        train_cath,
+        raw_val_domains,
+        raw_test_domains,
+    }
 }
 
 /// Samples remote cross-`S35` pairs (same `C.A.T.H`, strictly different `S35` cluster -> `< 35%`

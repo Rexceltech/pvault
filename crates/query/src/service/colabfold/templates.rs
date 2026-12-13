@@ -682,6 +682,14 @@ pub fn min_template_hit_bit_score(h: &P3dStructuralSearchHitDto) -> f64 {
     (search_area.log2() + 13.287_712_379_549_45_f64).max(25.0)
 }
 
+/// Empirical engineering fold-purity admission policy for verified 3D-superposed templates
+/// (`INV-TEMPLATE-SHORT-ORPHAN-TM-GATE-3`).
+///
+/// Anchored at low identity (`pct_id_1d < 10`) on the Xu & Zhang (2010) `TM-score >= 0.50`
+/// same-fold threshold and stratified across Rost (1999) twilight-zone sequence-identity regimes
+/// with length-aware stringency (`SHORT_TEMPLATE_QUERY_LEN = 80`) and explicit multi-domain /
+/// rigid-subspan / short-peptide rescue branches. This is a deterministic monotonic admission
+/// heuristic rather than a calibrated `HHsearch` posterior homology probability.
 #[inline]
 fn passes_verified_template_3d_fold_gate(
     h: &P3dStructuralSearchHitDto,
@@ -2133,6 +2141,17 @@ pub fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
     }
 }
 
+/// Local dimensionless heuristic template-ordering score for ranking admitted `ColabFold`
+/// template candidates (`INV-TEMPLATE-PSSM-P1D-PASS2`).
+///
+/// **Not an `HHsearch` posterior homology probability or calibrated physical energy**: linearly
+/// combines verified 3D fold quality (`max(TM-score, lDDT)` when finite, else `0.05` floor),
+/// capped Karlin–Altschul bit-score (`min(bit_score / 300.0, 1.0)`, fail-closed `0.0` if
+/// non-finite), 1D sequence identity (`1.5 * pct_id_1d / 100.0`), query coverage
+/// (`clamp(cov_query / 100.0, 0.2, 1.0)`), and a `1.05x` tie-breaking preference for
+/// high-resolution experimental structures (`<= 2.5 Å` or `B <= 40`) or confident predicted
+/// models (`pLDDT >= 70`). All candidates have already passed statistical bit-score and
+/// fold-purity admission gates (`passes_template_hit_gate`).
 pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
     let cov_factor = (f32::from(h.cov_query.max(20)) / 100.0).clamp(0.2, 1.0);
     let is_exp = StructureSource::is_experimental_label(&h.source);
@@ -2146,7 +2165,11 @@ pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32
     } else {
         1.0
     };
-    let bit_term = (h.bit_score.max(0.0) / 300.0).min(1.0);
+    let bit_term = if h.bit_score.is_finite() {
+        (h.bit_score.max(0.0) / 300.0).min(1.0)
+    } else {
+        0.0
+    };
     let seq_id_term = (f32::from(h.pct_id_1d) / 100.0) * 1.5;
     let tm = h.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
     let lddt = h.lddt.filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -2155,8 +2178,9 @@ pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32
 }
 
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
-/// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
-/// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
+/// in a multimer request and applies a heuristic `1.35x` co-complex ordering boost to
+/// [`template_hit_composite_score`] so shared quaternary complexes float to the top of each
+/// participating chain's already-gated template list (`INV-CF-QUATERNARY-EXP-5`).
 pub fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructuralHitCsr) {
     let num_chains = per_chain_hits.num_chains();
     let mut stem_chain_mask: std::collections::HashMap<String, (u64, HashSet<String>)> =

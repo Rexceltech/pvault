@@ -11,10 +11,19 @@ use core::num::NonZeroU16;
 // Reduced-Alphabet 5-mer & Exact 3-mer Diagonal Prefilter
 // ============================================================================
 
-/// 8-class physicochemical amino acid grouping (Murphy-8 equivalence classes).
+/// Modified 8-class physicochemical amino acid grouping inspired by Murphy et al. (2000,
+/// *Protein Eng.* 13:149–152).
 ///
-/// Uses `#[repr(u8)]` with discriminants `0..=7`, providing 248 compiler niches
-/// (`size_of::<Option<MurphyGroup>>() == 1`) and 3-bit packing (`5 * 3 = 15 bits` per 5-mer).
+/// Compared to Murphy et al. (2000) Table I (`LVIMC, AG, ST, P, FYW, EDNQ, KR, H`), this alphabet
+/// intentionally makes two structural-motif adaptations:
+/// 1. Isolates Cysteine (`C`) into its own class (rather than merging with `LVIM`) to preserve
+///    disulfide and metal-binding motif specificity.
+/// 2. Merges Histidine (`H`) into `Basic` (`[H, K, R, O]`) rather than isolating `H`.
+///
+/// Extended IUPAC ambiguity codes map deterministically as `J -> Aliphatic`, `U -> Polar`,
+/// `B/Z/X -> AcidicAmide`, and `O -> Basic`. Uses `#[repr(u8)]` with discriminants `0..=7`,
+/// providing 248 compiler niches (`size_of::<Option<MurphyGroup>>() == 1`) and 3-bit packing
+/// (`5 * 3 = 15 bits` per 5-mer).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MurphyGroup {
@@ -479,6 +488,12 @@ pub struct IndexedQueryKmers {
 
 /// Maximum CSR posting list entries visited per centroid position to guarantee strict `O(L_C)`
 /// worst-case runtime even on pathological homopolymer queries.
+///
+/// Recall trade-off: when a single reduced 5-mer appears `> 16` times in the query, only `16`
+/// uniformly strided query positions are retained per bucket (potentially dropping true hits on
+/// highly repetitive low-complexity seeds). Prefilter truncation is omitted from downstream
+/// Karlin–Altschul database size $N_{\text{db}}$ (standard BLAST/MMseqs2 conservative E-value
+/// convention).
 const MAX_POSTINGS_PER_KMER: usize = 16;
 
 /// Reduced-alphabet 5-mer diagonal & exact 3-mer prefilter index over a query sequence `Q`.
@@ -771,8 +786,12 @@ impl QueryKmerScorer {
             return PrefilterOutcome::ShortSequenceBypass;
         }
 
-        // Conservative threshold scaling with min_pct_id to preserve sensitivity while pruning unrelated families:
-        // At >= 50% identity, require stronger diagonal coherence; at lower identity, accept >= 1 diagonal 5-mer or >= 2 exact 3-mers.
+        // Empirical step thresholds scaling diagonal coherence with `min_pct_id`:
+        // - `min_pct_id >= 70`: require `clamp(15% * min(L_q, L_c), 2, 64)` diagonal 5-mer hits
+        // - `min_pct_id >= 40`: require `clamp(5% * min(L_q, L_c), 1, 32)` diagonal 5-mer hits
+        // - `min_pct_id < 40`: accept `>= 1` diagonal 5-mer hit or `>= 2` exact 3-mer hits
+        // These cutoffs are heuristic recall/speed ceilings; prefilter pruning is intentionally not
+        // subtracted from Karlin-Altschul database search space (conservative E-value convention).
         let min_diag: u16 = if min_pct_id >= 70 {
             u16::try_from(((shorter * 15) / 100).clamp(2, 64)).unwrap_or(64)
         } else if min_pct_id >= 40 {

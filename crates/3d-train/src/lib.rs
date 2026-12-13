@@ -28,13 +28,14 @@ pub mod corpus_join;
 pub mod vqvae;
 
 pub use self::cath::{
-    CathDomainSpec, CathS35ClusterId, CathSuperfamilyKey, CathValidationPanel,
-    CathValidationReport, ChainExclusionReason, JoinedCathDomain, TrainingExclusionSet,
+    CathDomainSpec, CathS35ClusterId, CathSuperfamilyKey, CathTopologyKey, CathTopologySplit,
+    CathTopologySplits, CathValidationPanel, CathValidationReport, ChainExclusionReason,
+    HeldOutSeqHomologyIndex, JoinedCathDomain, SeqHomologyScreenScratch, TrainingExclusionSet,
     ZeroLeakageStats, calibrate_gumbel_evd_params, compute_cath_tie_averaged_roc1,
     evaluate_cath_validation_panel, extract_pdb4_from_p3d_acc, join_p3d_with_cath,
     normalize_uniprot_ac_for_exclusion, parse_cath_boundaries_seqreschopping,
     parse_cath_domain_specs, positive_pfam_probe_stems, project_cath_seqres_domain_slice,
-    sample_cath_cross_s35_pairs, split_cath_train_and_validation,
+    sample_cath_cross_s35_pairs, split_cath_train_val_test,
 };
 pub use self::codegen::{
     atomic_write_file, format_foldseek_3di_scores_const, format_state3di_weights_rs,
@@ -192,6 +193,7 @@ pub struct Train3diReport {
     pub zero_leakage: ZeroLeakageStats,
     pub joined_cath_train_superfamilies: usize,
     pub joined_cath_train_domains: usize,
+    pub joined_cath_test_domains: usize,
     pub joined_pfam_families: usize,
     pub joined_pfam_clans: usize,
     pub joined_domains_total: usize,
@@ -211,6 +213,8 @@ pub struct Train3diReport {
     pub min_centroid_occupancy_pct: f64,
     pub max_centroid_occupancy_pct: f64,
     pub cath_validation: Option<CathValidationReport>,
+    /// Final one-shot evaluation of the winning seed on the untouched `T`-fold-disjoint `Test` split.
+    pub cath_test: Option<CathValidationReport>,
     pub substitution_matrix: [[i8; 21]; 21],
     pub wrote_weights_path: Option<String>,
     pub wrote_blosum_path: Option<String>,
@@ -364,8 +368,10 @@ struct PreparedTrainingSources {
     zero_leakage: ZeroLeakageStats,
     cath_train_sfams: usize,
     cath_train_domains: usize,
+    cath_test_domains: usize,
     cath_pairs: Vec<(JoinedDomainSlice, JoinedDomainSlice, DomainPairOrigin)>,
     cath_val_panel: Option<CathValidationPanel>,
+    cath_test_panel: Option<CathValidationPanel>,
 }
 
 fn prepare_cath_and_exclusion_sources(
@@ -374,32 +380,51 @@ fn prepare_cath_and_exclusion_sources(
 ) -> anyhow::Result<PreparedTrainingSources> {
     let zero_leakage = ZeroLeakageStats::default();
 
-    let (train_cath, raw_val_domains) =
+    let splits =
         if let (Some(list_p), Some(bounds_p)) = (cfg.cath_list_path, cfg.cath_boundaries_path) {
             let specs = parse_cath_domain_specs(list_p, bounds_p)?;
             let joined = join_p3d_with_cath(p3d, &specs);
-            split_cath_train_and_validation(joined, cfg.cath_val_fraction_pct)
+            let val_pct = cfg.cath_val_fraction_pct.min(25);
+            split_cath_train_val_test(joined, val_pct, val_pct)
         } else {
-            (HashMap::new(), Vec::new())
+            CathTopologySplits {
+                train_cath: HashMap::new(),
+                raw_val_domains: Vec::new(),
+                raw_test_domains: Vec::new(),
+            }
         };
 
-    // INV-3DI-TRAIN-ZERO-LEAKAGE-1: register 100% of raw held-out CATH domains BEFORE
-    // S35 deduplication, panel capping, and Pfam/Clan vault joining!
+    // INV-3DI-TRAIN-ZERO-LEAKAGE-1 & INV-3DI-TRAIN-TFOLD-SPLIT-1: register 100% of BOTH raw
+    // held-out Validation AND Test CATH domains BEFORE S35 deduplication, panel capping, and
+    // Pfam/Clan vault joining!
     let mut exclusions = TrainingExclusionSet::default();
-    exclusions.add_raw_held_out_cath_domains(p3d, &raw_val_domains);
+    exclusions.add_raw_held_out_cath_domains_for_split(
+        p3d,
+        &splits.raw_val_domains,
+        CathTopologySplit::Validation,
+    );
+    exclusions.add_raw_held_out_cath_domains_for_split(
+        p3d,
+        &splits.raw_test_domains,
+        CathTopologySplit::Test,
+    );
 
-    let cath_val_panel = CathValidationPanel::build(p3d, &raw_val_domains);
-    let cath_train_sfams = train_cath.len();
-    let cath_train_domains: usize = train_cath.values().map(Vec::len).sum();
-    let cath_pairs = sample_cath_cross_s35_pairs(&train_cath, cfg.max_domain_pairs);
+    let cath_val_panel = CathValidationPanel::build(p3d, &splits.raw_val_domains);
+    let cath_test_panel = CathValidationPanel::build(p3d, &splits.raw_test_domains);
+    let cath_train_sfams = splits.train_cath.len();
+    let cath_train_domains: usize = splits.train_cath.values().map(Vec::len).sum();
+    let cath_test_domains = splits.raw_test_domains.len();
+    let cath_pairs = sample_cath_cross_s35_pairs(&splits.train_cath, cfg.max_domain_pairs);
 
     Ok(PreparedTrainingSources {
         exclusions,
         zero_leakage,
         cath_train_sfams,
         cath_train_domains,
+        cath_test_domains,
         cath_pairs,
         cath_val_panel,
+        cath_test_panel,
     })
 }
 
@@ -459,6 +484,7 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
     let family_domains = join_p3d_with_pfam_vaults_filtered(
         &p3d,
         &pfam_vaults,
+        &pfam_to_clan,
         cfg.min_plddt,
         &prep.exclusions,
         &mut prep.zero_leakage,
@@ -505,6 +531,15 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
 
     let (winner, cath_validation) =
         select_winning_seed_candidate(&trained_candidates, prep.cath_val_panel.as_ref())?;
+    // Evaluate the single winning seed strictly ONCE on the untouched T-fold-disjoint Test panel!
+    let cath_test = prep.cath_test_panel.as_ref().map(|test_panel| {
+        evaluate_cath_validation_panel(
+            test_panel,
+            &winner.codebook.weights,
+            &winner.codebook.substitution_matrix,
+            &winner.codebook.marginal_probs,
+        )
+    });
     let (wrote_weights_path, wrote_blosum_path) = write_trained_artifacts(cfg, &winner.codebook)?;
     let (matrix_min_score, matrix_max_score, matrix_mean_diag) =
         summarize_matrix_bounds(&winner.codebook.substitution_matrix);
@@ -513,6 +548,7 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
         zero_leakage: prep.zero_leakage,
         joined_cath_train_superfamilies: prep.cath_train_sfams,
         joined_cath_train_domains: prep.cath_train_domains,
+        joined_cath_test_domains: prep.cath_test_domains,
         joined_pfam_families,
         joined_pfam_clans,
         joined_domains_total,
@@ -533,6 +569,7 @@ pub fn run_train_3di_pipeline(cfg: &Train3diConfig<'_>) -> anyhow::Result<Train3
         min_centroid_occupancy_pct: (winner.codebook.min_occupancy_pct * 100.0).round() / 100.0,
         max_centroid_occupancy_pct: (winner.codebook.max_occupancy_pct * 100.0).round() / 100.0,
         cath_validation,
+        cath_test,
         substitution_matrix: winner.codebook.substitution_matrix,
         wrote_weights_path,
         wrote_blosum_path,
@@ -1004,5 +1041,296 @@ mod tests {
         let mut starts: Vec<(u16, u16)> = refs.iter().map(|r| (r.dom_start0, r.dom_len)).collect();
         starts.sort_unstable();
         assert_eq!(starts, vec![(20, 100), (101, 100)]);
+    }
+
+    #[test]
+    fn test_cath_t_fold_3way_split_zero_topology_overlap_including_single_s35() {
+        use pvault_storage::p3d::format::{
+            ChainCoverageTier, ChainPriorityRankKey, StructuralAccuracyTier,
+        };
+        use std::collections::HashSet;
+
+        let mut all_cath: HashMap<CathSuperfamilyKey, Vec<JoinedCathDomain>> = HashMap::new();
+        let dummy_cid = P3dChainId::new(0).expect("cid");
+        let dummy_priority = ChainPriorityRankKey {
+            coverage_tier: ChainCoverageTier::FullOrNearFull,
+            accuracy_tier: StructuralAccuracyTier::HighResExperimental,
+            source_rank: 0,
+            exact_len_mismatch: 0,
+            quality_key: 180,
+            secondary_quality_penalty: 0,
+            neg_span_len: std::cmp::Reverse(80),
+            chain_id: 0,
+        };
+        // Populate 200 distinct T-topologies, each with 2 H-superfamilies:
+        // H=10 has 2 S35 clusters, H=20 has ONLY 1 S35 cluster (previously leaked into train!).
+        for topo in 1u16..=200 {
+            for &(homol, n_s35) in &[(10u16, 2u32), (20u16, 1u32)] {
+                let h_key = CathSuperfamilyKey {
+                    class: 1,
+                    arch: 10,
+                    topo,
+                    homol,
+                };
+                let doms: Vec<JoinedCathDomain> = (1..=n_s35)
+                    .map(|s35_id| JoinedCathDomain {
+                        slice: JoinedDomainSlice {
+                            p3d_chain_id: dummy_cid,
+                            dom_start0: 0,
+                            dom_len: 80,
+                            priority_key: dummy_priority,
+                        },
+                        pdb4_lower: *b"1abc",
+                        h_key,
+                        s35: CathS35ClusterId(s35_id),
+                        resolution_hundredths: 180,
+                    })
+                    .collect();
+                all_cath.insert(h_key, doms);
+            }
+        }
+
+        let splits = split_cath_train_val_test(all_cath, 10, 10);
+        let train_topos: HashSet<CathTopologyKey> =
+            splits.train_cath.keys().map(|h| h.topology_key()).collect();
+        let val_topos: HashSet<CathTopologyKey> = splits
+            .raw_val_domains
+            .iter()
+            .map(|d| d.h_key.topology_key())
+            .collect();
+        let test_topos: HashSet<CathTopologyKey> = splits
+            .raw_test_domains
+            .iter()
+            .map(|d| d.h_key.topology_key())
+            .collect();
+
+        assert!(!train_topos.is_empty());
+        assert!(!val_topos.is_empty());
+        assert!(!test_topos.is_empty());
+        assert!(train_topos.is_disjoint(&val_topos), "Train/Val T-overlap");
+        assert!(train_topos.is_disjoint(&test_topos), "Train/Test T-overlap");
+        assert!(val_topos.is_disjoint(&test_topos), "Val/Test T-overlap");
+        assert_eq!(train_topos.len() + val_topos.len() + test_topos.len(), 200);
+    }
+
+    #[test]
+    fn test_held_out_seq_homology_index_diagonal_banded_resists_long_decoy_length_bias() {
+        let mut idx = HeldOutSeqHomologyIndex::default();
+        let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_0001);
+        // Add 120 long unrelated 500-aa decoys (far beyond any small-N bypass).
+        for _ in 0..120usize {
+            let decoy: Vec<Residue> = (0..500).map(|_| Residue::ALL[rng.next_usize(20)]).collect();
+            idx.push_domain_slice(&decoy);
+        }
+        // Add 1 held-out 100-aa target domain.
+        let held_out_target: Vec<Residue> =
+            (0..100).map(|_| Residue::ALL[rng.next_usize(20)]).collect();
+        idx.push_domain_slice(&held_out_target);
+        idx.rebuild_csr();
+        assert_eq!(idx.num_domains(), 121);
+
+        // Construct a realistic stochastic ~35%-ID twilight-zone homolog (preserving ~35% exact
+        // amino acid identity and ~60% Murphy-8 biochemical group conservation, without artificial
+        // periodic spacing that eliminates all k-mers).
+        let mut homolog_35 = held_out_target.clone();
+        for slot in &mut homolog_35 {
+            let draw = rng.next_usize(100);
+            if draw >= 36 {
+                *slot = if draw < 62 {
+                    match *slot {
+                        Residue::L => Residue::I,
+                        Residue::I => Residue::V,
+                        Residue::V | Residue::M => Residue::L,
+                        Residue::A => Residue::G,
+                        Residue::G => Residue::A,
+                        Residue::S => Residue::T,
+                        Residue::T => Residue::S,
+                        Residue::F => Residue::Y,
+                        Residue::Y => Residue::W,
+                        Residue::W => Residue::F,
+                        Residue::D => Residue::E,
+                        Residue::E => Residue::D,
+                        Residue::N => Residue::Q,
+                        Residue::Q => Residue::N,
+                        Residue::K => Residue::R,
+                        Residue::R | Residue::H => Residue::K,
+                        other => Residue::ALL[(other.as_usize() + 5) % 20],
+                    }
+                } else {
+                    Residue::ALL[(slot.as_usize() + 7) % 20]
+                };
+            }
+        }
+        let exact_matches = held_out_target
+            .iter()
+            .zip(homolog_35.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        assert!(
+            (30..=42).contains(&exact_matches),
+            "test fixture must sit squarely in 30-42% twilight-zone ID (got {exact_matches}%)"
+        );
+        let unrelated: Vec<Residue> = (0..100).map(|_| Residue::ALL[rng.next_usize(20)]).collect();
+
+        let mut scratch = SeqHomologyScreenScratch::new();
+        assert!(
+            idx.is_homologous(&homolog_35, &mut scratch),
+            "diagonal-banded Stage-0 + Local SW must catch 35%-ID homolog despite 120 500-aa decoys"
+        );
+        assert!(
+            !idx.is_homologous(&unrelated, &mut scratch),
+            "unrelated 100-aa sequence must not be falsely excluded"
+        );
+    }
+
+    fn build_pfam_clan_exclusion_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
+        let mk_seq = |r: &mut SplitMix64| -> Vec<Residue> {
+            (0..90).map(|_| Residue::ALL[r.next_usize(20)]).collect()
+        };
+        let to_str = |s: &[Residue]| -> String {
+            s.iter().map(|r| char::from(r.to_ascii_upper())).collect()
+        };
+
+        let held_val_seq = mk_seq(&mut rng);
+        let pf_a_other_seq = mk_seq(&mut rng);
+        let pf_b_clan_seq = mk_seq(&mut rng);
+        let pf_c_clean_seq = mk_seq(&mut rng);
+        let pf_d_clean_seq = mk_seq(&mut rng);
+        let mut pf_d_homolog_seq = held_val_seq.clone();
+        for (pos, slot) in pf_d_homolog_seq.iter_mut().enumerate() {
+            if pos % 2 == 1 {
+                *slot = Residue::ALL[(slot.as_usize() + 5) % 20];
+            }
+        }
+
+        let p3d_path = dir.join("pfam_clan_excl.p3d");
+        let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+        for spec in [
+            TestChainSpec {
+                acc: "2ABC_A",
+                sec: Some("P11111"),
+                src: StructureSource::WwPdb,
+                res_ang: Some(1.6),
+                seq: held_val_seq.clone(),
+            },
+            TestChainSpec {
+                acc: "sp|P22222|PFA_OTHER",
+                sec: None,
+                src: StructureSource::AfdbSwissProt,
+                res_ang: None,
+                seq: pf_a_other_seq.clone(),
+            },
+            TestChainSpec {
+                acc: "sp|P33333|PFB_CLAN",
+                sec: None,
+                src: StructureSource::AfdbSwissProt,
+                res_ang: None,
+                seq: pf_b_clan_seq.clone(),
+            },
+            TestChainSpec {
+                acc: "sp|P44444|PFC_CLEAN",
+                sec: None,
+                src: StructureSource::AfdbSwissProt,
+                res_ang: None,
+                seq: pf_c_clean_seq.clone(),
+            },
+            TestChainSpec {
+                acc: "sp|P55555|PFD_HOM",
+                sec: None,
+                src: StructureSource::AfdbSwissProt,
+                res_ang: None,
+                seq: pf_d_homolog_seq.clone(),
+            },
+            TestChainSpec {
+                acc: "sp|P66666|PFD_CLEAN",
+                sec: None,
+                src: StructureSource::AfdbSwissProt,
+                res_ang: None,
+                seq: pf_d_clean_seq.clone(),
+            },
+        ] {
+            push_test_chain(&mut pw, spec);
+        }
+        pw.finish(&p3d_path).expect("finish p3d");
+
+        let stockholm = format!(
+            "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF99001.1\nP11111/1-90 {}\nP22222/1-90 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF99002.1\nP33333/1-90 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID FamC\n#=GF AC PF99003.1\nP44444/1-90 {}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID FamD\n#=GF AC PF99004.1\nP55555/1-90 {}\nP66666/1-90 {}\n//\n",
+            to_str(&held_val_seq),
+            to_str(&pf_a_other_seq),
+            to_str(&pf_b_clan_seq),
+            to_str(&pf_c_clean_seq),
+            to_str(&pf_d_homolog_seq),
+            to_str(&pf_d_clean_seq),
+        );
+        let vault_path = dir.join("pfam_clan_excl.pvault");
+        let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| vw.add_cluster(c))
+            .expect("parse stockholm");
+        vw.finish(&vault_path).expect("finish vault");
+        (p3d_path, vault_path)
+    }
+
+    #[test]
+    fn test_pfam_family_clan_and_seq_homology_exclusion_inside_join_filtered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (p3d_path, vault_path) = build_pfam_clan_exclusion_fixture(dir.path());
+        let p3d = StructureVaultReader::open_path(&p3d_path).expect("open p3d");
+        let vault = VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open"))
+            .expect("open vault");
+        let held_cid = p3d
+            .resolve_primary_chain_id_for_selector("2ABC_A")
+            .expect("2ABC_A");
+
+        let mut exclusions = TrainingExclusionSet::default();
+        exclusions.add_raw_held_out_cath_domains_for_split(
+            &p3d,
+            &[JoinedCathDomain {
+                slice: JoinedDomainSlice {
+                    p3d_chain_id: held_cid,
+                    dom_start0: 0,
+                    dom_len: 90,
+                    priority_key: p3d.index_view().chain_priority_key(held_cid, Some(90)),
+                },
+                pdb4_lower: *b"2abc",
+                h_key: CathSuperfamilyKey {
+                    class: 1,
+                    arch: 10,
+                    topo: 8,
+                    homol: 10,
+                },
+                s35: CathS35ClusterId(1),
+                resolution_hundredths: 160,
+            }],
+            CathTopologySplit::Test,
+        );
+
+        let mut pfam_to_clan: HashMap<String, String> = HashMap::new();
+        pfam_to_clan.insert("PF99001".to_owned(), "CL0001".to_owned());
+        pfam_to_clan.insert("PF99002".to_owned(), "CL0001".to_owned());
+        pfam_to_clan.insert("PF99003".to_owned(), "CL0002".to_owned());
+
+        let mut stats = ZeroLeakageStats::default();
+        let joined = join_p3d_with_pfam_vaults_filtered(
+            &p3d,
+            &[vault],
+            &pfam_to_clan,
+            70,
+            &exclusions,
+            &mut stats,
+        );
+
+        assert!(!joined.contains_key("PF99001"));
+        assert!(!joined.contains_key("PF99002"));
+        assert_eq!(joined.get("PF99003").map(Vec::len), Some(1));
+        assert_eq!(joined.get("PF99004").map(Vec::len), Some(1));
+        assert!(stats.excluded_cath_test_chains >= 1);
+        assert!(stats.excluded_pfam_families >= 2);
+        assert_eq!(stats.excluded_pfam_clans, 1);
+        assert!(stats.excluded_p3d_chains_by_pfam_or_clan >= 2);
+        assert_eq!(stats.excluded_p3d_chains_by_seq_homology, 1);
     }
 }

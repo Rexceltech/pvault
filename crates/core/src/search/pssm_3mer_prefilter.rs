@@ -5,6 +5,7 @@
 //! 2017, *Nat. Biotechnol.* 35:1026–1028; `INV-TEMPLATE-PSSM-P1D-PASS2`) shared canonically
 //! across `.p3d.p1d` template discovery and Pass-2/3 `CentroidArena` homolog prefiltering.
 
+use crate::blosum::BLOSUM62_BG_PROBS;
 use crate::packed::unpack_residue_at;
 use crate::search::align_dp::QueryPssmProfile;
 use crate::simd::{max_u16_64, visit_packed_residue_blocks_5bit};
@@ -241,6 +242,41 @@ impl Pssm3MerDiagonalPrefilter {
         }
     }
 
+    /// Computes the exact Robinson & Robinson (1991) background-weighted expected LUT score per
+    /// target residue `E_p[S_lut(a0, a1, a2)] = sum_{a0,a1,a2 < 20} p(a0) * p(a1) * p(a2) * (s0 + s1)`
+    /// alongside the populated posting count (`0..=16_000`).
+    ///
+    /// Uses factored nested sums skipping empty LUT entries (`pair[0] == 0`, since `insert_kmer_posting`
+    /// always populates slot `0` before slot `1`), replacing the biased uniform `(1/20)^3` assumption
+    /// (`LLL` is `7.76x` above uniform and `WWW` is `56.9x` below uniform under `BLOSUM62_BG_PROBS`).
+    #[must_use]
+    fn compute_rr_expected_score_and_postings(lut: &[[u16; 2]; Self::SPACE]) -> (f64, u32) {
+        let mut expected_score_per_res = 0.0f64;
+        let mut populated_postings = 0u32;
+        for (a0, &p0) in BLOSUM62_BG_PROBS.iter().enumerate().take(20) {
+            let mut sum_a1 = 0.0f64;
+            let base0 = a0 * 400;
+            for (a1, &p1) in BLOSUM62_BG_PROBS.iter().enumerate().take(20) {
+                let mut sum_a2 = 0.0f64;
+                let row = &lut[base0 + a1 * 20..base0 + a1 * 20 + 20];
+                for (&p2, pair) in BLOSUM62_BG_PROBS[..20].iter().zip(row.iter()) {
+                    if pair[0] != 0 {
+                        let score_sum = u32::from(pair[0] >> 6) + u32::from(pair[1] >> 6);
+                        sum_a2 += f64::from(p2) * f64::from(score_sum);
+                        populated_postings += 1 + u32::from(pair[1] != 0);
+                    }
+                }
+                if sum_a2 > 0.0 {
+                    sum_a1 += f64::from(p1) * sum_a2;
+                }
+            }
+            if sum_a1 > 0.0 {
+                expected_score_per_res += f64::from(p0) * sum_a1;
+            }
+        }
+        (expected_score_per_res, populated_postings)
+    }
+
     /// Builds an L1D-resident (`31.25 KiB`) direct-mapped 2-slot PSSM 3-mer diagonal prefilter
     /// from `pssm`, using `pssm.local_comp_bias()` to suppress low-complexity 3-mer spam.
     ///
@@ -248,7 +284,8 @@ impl Pssm3MerDiagonalPrefilter {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "q_band < 64 fits in u16; total_lut_score <= 8000*2*255 so total_lut_score/950 <= 4294 fits in u32"
+        clippy::cast_sign_loss,
+        reason = "q_band < 64 fits in u16; expected_score_per_res <= 510.0 so (expected * 8.4).floor().max(16.0) <= 4284.0 fits losslessly in u32"
     )]
     pub fn build(pssm: &QueryPssmProfile) -> Self {
         let q_len = pssm.len();
@@ -288,18 +325,12 @@ impl Pssm3MerDiagonalPrefilter {
             );
         }
 
-        // Exact expected random 2-band score per 256 target residues:
-        // E[score/res in 2 of 64 bins] = (sum_lut_scores / 8000) * (2 / 64); scale by 1.05 * 256 ~= 269.
-        // 269 / (8000 * 32) ~= 1 / 950.
-        let mut total_lut_score: u64 = 0;
-        let mut populated_postings: u32 = 0;
-        for pair in &*lut {
-            let s0 = pair[0] >> 6;
-            let s1 = pair[1] >> 6;
-            total_lut_score += u64::from(s0) + u64::from(s1);
-            populated_postings += u32::from(pair[0] != 0) + u32::from(pair[1] != 0);
-        }
-        let bg_per_256_res = (total_lut_score / 950).max(16) as u32;
+        // Exact Robinson-Robinson (1991) expected random 2-band score per 256 target residues:
+        // E[score/res in 2 of 64 bins] = E_RR[score/res] * (2 / 64);
+        // scale by 1.05 * 256 => (2 / 64) * 1.05 * 256 = 8.4.
+        let (expected_score_per_res, populated_postings) =
+            Self::compute_rr_expected_score_and_postings(&lut);
+        let bg_per_256_res = (expected_score_per_res * 8.4).floor().max(16.0) as u32;
 
         Self {
             lut: Some(lut),
@@ -524,5 +555,121 @@ mod tests {
                 &deterministic_residues(40, 0x1234, false),
             ));
         assert!(globular.has_postings());
+    }
+
+    #[test]
+    fn test_pssm_3mer_prefilter_robinson_robinson_background_weights_lll_vs_www() {
+        let l_idx = Residue::L.as_usize();
+        let w_idx = Residue::W.as_usize();
+        let lll_kmer = l_idx * 400 + l_idx * 20 + l_idx;
+        let www_kmer = w_idx * 400 + w_idx * 20 + w_idx;
+        let packed_score = 20u16 << 6;
+
+        let mut lut_lll: Box<[[u16; 2]; Pssm3MerDiagonalPrefilter::SPACE]> =
+            vec![[0u16; 2]; Pssm3MerDiagonalPrefilter::SPACE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("8000-entry LUT");
+        lut_lll[lll_kmer][0] = packed_score;
+        let (e_lll, cnt_lll) =
+            Pssm3MerDiagonalPrefilter::compute_rr_expected_score_and_postings(&lut_lll);
+
+        let mut lut_www: Box<[[u16; 2]; Pssm3MerDiagonalPrefilter::SPACE]> =
+            vec![[0u16; 2]; Pssm3MerDiagonalPrefilter::SPACE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("8000-entry LUT");
+        lut_www[www_kmer][0] = packed_score;
+        let (e_www, cnt_www) =
+            Pssm3MerDiagonalPrefilter::compute_rr_expected_score_and_postings(&lut_www);
+
+        assert_eq!(cnt_lll, 1);
+        assert_eq!(cnt_www, 1);
+
+        let p_l = f64::from(BLOSUM62_BG_PROBS[l_idx]);
+        let p_w = f64::from(BLOSUM62_BG_PROBS[w_idx]);
+        let uniform = 1.0 / 8_000.0;
+        let expected_lll = 20.0 * p_l * p_l * p_l;
+        let expected_www = 20.0 * p_w * p_w * p_w;
+
+        assert!((e_lll - expected_lll).abs() < 1e-12);
+        assert!((e_www - expected_www).abs() < 1e-12);
+
+        // LLL is ~7.76x above uniform (1/20)^3 and WWW is ~56.9x below uniform; ratio ~441.7x.
+        let lll_vs_uniform = (p_l * p_l * p_l) / uniform;
+        let uniform_vs_www = uniform / (p_w * p_w * p_w);
+        assert!(
+            lll_vs_uniform > 7.5 && lll_vs_uniform < 8.0,
+            "expected LLL ~7.76x above uniform, got {lll_vs_uniform}"
+        );
+        assert!(
+            uniform_vs_www > 55.0 && uniform_vs_www < 59.0,
+            "expected WWW ~56.9x below uniform, got {uniform_vs_www}"
+        );
+        assert!(
+            (e_lll / e_www - (p_l / p_w).powi(3)).abs() < 1e-6,
+            "expected LLL/WWW background ratio == (p_L/p_W)^3"
+        );
+
+        // Verify full-profile background calibration on diverse (high-complexity, non-periodic)
+        // 240-aa profiles so local composition bias does not suppress postings:
+        // - Frequent-residue-rich profile (L,A,G,V,S,E,K,I,D,T): RR bg > 16 and > uniform estimate.
+        // - Rare-residue-rich profile (W,C,H,M,Y,F): RR expected score strictly below uniform, and
+        //   strictly lower bg_per_256_res than the frequent-residue profile.
+        let freq_aas = [
+            Residue::L,
+            Residue::A,
+            Residue::G,
+            Residue::V,
+            Residue::S,
+            Residue::E,
+            Residue::K,
+            Residue::I,
+            Residue::D,
+            Residue::T,
+        ];
+        let rare_aas = [
+            Residue::W,
+            Residue::C,
+            Residue::H,
+            Residue::M,
+            Residue::Y,
+            Residue::F,
+        ];
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let q_freq: Vec<Residue> = (0..240)
+            .map(|_| {
+                let idx = usize::try_from(next_u64() % (freq_aas.len() as u64)).expect("in bounds");
+                freq_aas[idx]
+            })
+            .collect();
+        let q_rare: Vec<Residue> = (0..240)
+            .map(|_| {
+                let idx = usize::try_from(next_u64() % (rare_aas.len() as u64)).expect("in bounds");
+                rare_aas[idx]
+            })
+            .collect();
+        let pre_freq =
+            Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(&q_freq));
+        let pre_rare =
+            Pssm3MerDiagonalPrefilter::build(&QueryPssmProfile::from_query_blosum62_prior(&q_rare));
+        assert!(
+            pre_freq.bg_per_256_res() > 16,
+            "frequent-residue 240-aa PSSM should exceed the 16-floor (got {})",
+            pre_freq.bg_per_256_res()
+        );
+        assert!(
+            pre_freq.bg_per_256_res() > pre_rare.bg_per_256_res(),
+            "frequent-residue PSSM bg_per_256_res ({}) must strictly exceed rare-residue PSSM ({})",
+            pre_freq.bg_per_256_res(),
+            pre_rare.bg_per_256_res()
+        );
     }
 }

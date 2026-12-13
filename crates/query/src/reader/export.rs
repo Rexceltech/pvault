@@ -60,8 +60,8 @@ pub enum MsaHeaderFormat {
 pub enum MsaPoolingStrategy {
     /// Retain the unpruned homolog pool verbatim (used when `N_raw <= 512`).
     RawFullPool,
-    /// Pure-Rust Steinegger `HHfilter -diff`-style tile-coverage-balanced diversity compression
-    /// operating strictly on homolog-only rows (`rows 1..N_raw`).
+    /// Custom `hhfilter -diff`-inspired (Söding HH-suite) tile-coverage-balanced diversity
+    /// compression operating strictly on homolog-only rows (`rows 1..N_raw`).
     HhfilterTileBalanced {
         max_id: Percentage,
         target_depth: NonZeroU16,
@@ -268,8 +268,8 @@ fn suppress_redundant_neighbors(
     }
 }
 
-/// Pure-Rust Steinegger `HHfilter -diff` tile-coverage-balanced diversity selection operating
-/// strictly on **homolog-only** rows (`homolog_msa` = `n_homologs × l_cols`, Row 0 already
+/// Custom `hhfilter -diff`-inspired (Söding HH-suite) tile-coverage-balanced diversity selection
+/// operating strictly on **homolog-only** rows (`homolog_msa` = `n_homologs × l_cols`, Row 0 already
 /// stripped) with deterministic tie-breaking seeded strictly by [`compute_homolog_pool_digest`]
 /// (NEVER anchor `seq_hash64`; `INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
 ///
@@ -2028,9 +2028,14 @@ where
     Some((ref_cols_len, match_cols_flat))
 }
 
-/// Working-pool cap for two-stage `hhfilter` (`-id` + farthest-point `-diff N`) selection,
-/// bounding Stage-1 pairwise scans and the Stage-2 1D `max_sim_to_selected: Vec<u8>` buffer
-/// (`<= 2,047 B`) even on full `16,384`-row `ColabFold` MSAs (`INV-1`).
+/// Working-pool cap for two-stage `hhfilter`-inspired (`-id` + coverage-deficit / farthest-point
+/// `-diff N`) selection, bounding Stage-1 pairwise scans and the Stage-2 1D
+/// `max_sim_to_selected: Vec<u8>` buffer (`<= 2,047 B`) even on full `16,384`-row `ColabFold` MSAs
+/// (`INV-1`).
+///
+/// Approximation disclosure: when `num_rows > 2_048 && max_depth < 2_048`, rows `1..num_rows` are
+/// deterministically uniform-index-strided down to `2,048` rows prior to Stage-1 identity pruning;
+/// rare remote clades falling between strided indices on ultra-deep MSAs are not visited by Stage 2.
 const HHFILTER_MAX_POOL_ROWS: usize = 2_048;
 
 struct HhfilterMatchPool {
@@ -2372,9 +2377,13 @@ impl<'a> HhfilterStage2State<'a> {
     }
 }
 
-/// Canonical Steinegger et al. (2019) `hhfilter -diff` Stage-2 selection over the Stage-1
-/// non-redundant pool using flat 1D per-column coverage water-filling with overhang immunity and
-/// diversity-first selection (`INV-HHFILTER-COLDIFF-2`).
+/// Custom `hhfilter -diff`-inspired (Söding HH-suite; not Steinegger et al. 2019) Stage-2
+/// diversity selection over the Stage-1 non-redundant pool (`INV-HHFILTER-COLDIFF-2`).
+///
+/// Executes a two-phase heuristic tailored for multi-domain coverage: (1) flat 1D per-column
+/// coverage-deficit water-filling (`target_col_cov = clamp(max_depth / 2, 2, max_depth)`,
+/// `min_domain_cols = clamp(L / 10, 1, 15)`) with overhang immunity, transitioning to
+/// (2) greedy farthest-point sequence diversity once all coverable domain blocks reach target depth.
 fn hhfilter_stage2_per_column_diff(
     pool: &HhfilterMatchPool,
     nr_pool: &[usize],
