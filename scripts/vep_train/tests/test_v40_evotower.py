@@ -2987,16 +2987,85 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             deep_v=one_mask,
             right_idx=one_right,
         )
-        # Expected target: log(1e-3 / (1 - 2e-3)) - (log(1.0) - (19/20)*log(5e-3))
+        # Expected target under `INV-V70-UNBIASED-INS-MASK-1` (`ins_mask = both_m_obs`, `has_ii = False`):
+        # - Deletion target: log(1e-3 / (1 - 2e-3)) - (log(1.0) - (19/20)*log(5e-3))
+        # - Insertion open target: log(1e-3 / (1 - 2e-3)) (no `bit_ii` gating bias!)
         t_hmm = PVVEP07_UNIFIED_MDI_TARGET_HMM_EPS
         t_deep = PVVEP07_UNIFIED_MDI_TARGET_DEEP_EPS
         expected_m_msa = math.log(1.0) - (19.0 / 20.0) * math.log(t_deep)
-        expected_tgt = math.log(t_hmm / (1.0 - 2.0 * t_hmm)) - expected_m_msa
-        expected_smooth_l1 = abs(0.0 - expected_tgt) - 0.5  # |diff| > beta=1.0
+        expected_ins_tgt = math.log(t_hmm / (1.0 - 2.0 * t_hmm))
+        expected_del_tgt = expected_ins_tgt - expected_m_msa
+        expected_del_sl1 = abs(0.0 - expected_del_tgt) - 0.5  # |diff| > beta=1.0
+        expected_ins_sl1 = abs(0.0 - expected_ins_tgt) - 0.5  # |diff| > beta=1.0
+        expected_smooth_l1 = 0.5 * (expected_del_sl1 + expected_ins_sl1)
         self.assertAlmostEqual(float(loss_lap.item()), expected_smooth_l1, places=4)
         # Verify m_i_msa exceeds ln(20) ~= 2.996 (unsaturated ~5.033) and target is NOT spiked to -13.82!
         assert expected_m_msa > 5.0
-        assert expected_tgt > -12.5
+        assert expected_del_tgt > -12.5
+
+    def test_v71_indel_hmm_and_ins_aa_supervise_unmasked_columns_while_deep_kl_keeps_anticopy(self) -> None:
+        """INV-V71-INDEL-UNMASKED-SCOPE-1: `indel_hmm_bce` and `ins_aa_kl` MUST supervise unmasked
+        full-depth columns (their targets are absent from `node_feat`) so inference is in-distribution,
+        while `deep_msa_kl` and `unified_indel_loss` strictly preserve `anti_copy`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_dir = Path(tmp) / "shards"
+            specs = [(f"P{i:05d}", 32, 0, 256.0) for i in range(3)]
+            _write_synthetic_pvvshd04_corpus(shard_dir, specs=specs, seed=7101)
+            drop_cfg = ModalityDropoutConfig(msa_col_mask_prob=0.15, shallow_shell_drop_prob=0.5)
+            evo_cfg = EvoTowerV4Config.for_hidden_dim(
+                hidden_dim=32, num_layers=1, k_neighbors=8, j_low_rank=4, hopfield_rank=4,
+                use_gauss_dca_skip=False, use_priv3d_aux=False,
+            )
+            with PvvshdCorpus(shard_dir) as corpus:
+                evo_items = [
+                    build_evo_v4_sample_numpy(
+                        corpus[i], is_training=True, model_cfg=evo_cfg, dropout_cfg=drop_cfg,
+                        rng=np.random.default_rng(710 + i), decoupled_masking=True, masked_view_prob=0.0,
+                    )
+                    for i in range(2)
+                ]
+            batch_pk = collate_evo_v4_packed(evo_items, pad_multiple=64)
+            batch_pk["indel_hmm_valid"] = torch.full_like(batch_pk["indel_hmm_valid"], 0x0F)
+            batch_pk["indel_hmm_trans"] = torch.full_like(batch_pk["indel_hmm_trans"], 0.10)
+            batch_pk["indel_ins_aa_u8"] = torch.full_like(batch_pk["indel_ins_aa_u8"], 20)
+            batch_pk["deep_msa_valid"] = batch_pk["res_mask"].clone()
+            batch_pk["deep_aa_target"] = torch.full_like(batch_pk["deep_aa_target"], 1.0 / 20.0)
+            batch_pk["aux_site_flags"] = batch_pk["aux_site_flags"] | int(ResidueAuxBits.HAS_MSA_COL)
+            # Fully unmasked, non-superres, non-masked-view batch (exact inference distribution)
+            batch_pk["msa_col_masked"] = torch.zeros_like(batch_pk["msa_col_masked"])
+            batch_pk["is_superres_tier"] = torch.zeros_like(batch_pk["is_superres_tier"])
+            batch_pk["is_masked_view"] = torch.zeros_like(batch_pk["is_masked_view"])
+
+            lw = V2LossWeights(
+                w_potts_wt=0.0,
+                wt_label_smoothing=0.0,
+                w_homolog_nll=0.0,
+                w_deep_msa_kl=1.0,
+                w_indel_hmm=0.50,
+                w_ins_aa=0.25,
+                w_unified_indel=1.0,
+                w_gauge_l2=0.0,
+                msa_supervision_policy=MsaSupervisionPolicy.NO_UNMASKED_FULL_COPY,
+                w_aux_interface=0.0,
+                w_aux_func_sites=0.0,
+                w_aux_dynamics=0.0,
+                w_aux_pvtopo=0.0,
+                w_aux_phylo_rate=0.0,
+            )
+            torch.manual_seed(7102)
+            evo_model = EvoTowerV4(evo_cfg)
+            out = evo_model(batch_pk, return_aux=False)
+            bd = compute_evo_v4_losses(out, batch_pk, lw, decoupled_masking=True)
+            assert float(bd.deep_msa_kl.item()) == 0.0
+            assert float(bd.unified_indel_loss.item()) == 0.0
+            assert float(bd.indel_hmm_bce.item()) > 0.0
+            assert float(bd.ins_aa_kl.item()) > 0.0
+            evo_model.zero_grad()
+            bd.total.backward()
+            assert evo_model.head_indel_hmm.weight.grad is not None
+            assert float(evo_model.head_indel_hmm.weight.grad.abs().sum().item()) > 0.0
+            assert evo_model.head_ins_aa.weight.grad is not None
+            assert float(evo_model.head_ins_aa.weight.grad.abs().sum().item()) > 0.0
 
 
 if __name__ == "__main__":

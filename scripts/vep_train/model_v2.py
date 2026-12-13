@@ -7476,7 +7476,12 @@ def compute_evo_v4_losses(
             deep_msa_kl = zero
 
         # 3. Indel HMM 3-way simplex CE + D->D/I->I BCE & Insertion AA KL (`indel_math.py` SSOT)
-        indel_scope = kl_view_mask & (anti_copy if decoupled_masking else torch.ones_like(res_mask, dtype=torch.bool))
+        # Neither `[p_MD, p_DD, p_MI, p_II]` nor `indel_ins_aa` is present in `node_feat`; supervise
+        # across all valid residues (`res_mask`, both unmasked full-depth inference-distribution
+        # columns and masked/subsampled columns) so `indel_hmm_logits` is calibrated at inference
+        # (`INV-V71-INDEL-UNMASKED-SCOPE-1`). `w_unified_indel` below still intersects with
+        # `kl_view_mask & anti_copy` because it backpropagates through Potts `wt_cond`.
+        indel_scope = res_mask
         if weights.w_indel_hmm > 0.0:
             indel_hmm_bce, _, _ = compute_indel_hmm_simplex_loss_torch(
                 indel_hmm_logits=indel_logits,
@@ -7509,7 +7514,7 @@ def compute_evo_v4_losses(
         # 3b. Differentiable 1-site UnifiedMdi deletion + insertion loss strictly in nats (`indel_math.py` SSOT)
         if weights.w_unified_indel > 0.0:
             has_msa_col_u = (aux_site_flags & int(ResidueAuxBits.HAS_MSA_COL)) != 0
-            indel_base_ok_u = indel_scope & has_msa_n & has_msa_col_u & anti_copy
+            indel_base_ok_u = kl_view_mask & has_msa_n & has_msa_col_u & anti_copy
             deep_v_u = kl_view_mask & deep_msa_valid & anti_copy & has_msa_n & torch.all(torch.isfinite(deep_aa), dim=-1)
             both_m_u = (
                 indel_base_ok_u
