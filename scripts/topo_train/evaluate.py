@@ -63,6 +63,9 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
     raw_dilations = raw.get("dilations")
     dilations = tuple(int(d) for d in raw_dilations) if raw_dilations else None
     use_aux_head = bool(raw.get("use_aux_cleavage_head", False))
+    min_tm_duration_aa = int(
+        raw.get("min_tm_duration_aa", raw.get("config", {}).get("min_tm_duration_aa", 1))
+    )
     model = build_model(
         arch,
         grammar,
@@ -70,6 +73,7 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
         dropout=dropout,
         dilations=dilations,
         use_aux_cleavage_head=use_aux_head,
+        min_tm_duration_aa=min_tm_duration_aa,
     )
     model.load_state_dict(raw["model_state_dict"])
     model.eval()
@@ -250,6 +254,7 @@ def evaluate_checkpoint_full(
             "in_channels": model.in_channels,
             "feature_config": feature_cfg.to_dict(),
             "dilations": list(model.dilations) if model.dilations else None,
+            "min_tm_duration_aa": model.min_tm_duration_aa,
             "checkpoint": str(ckpt_path),
             "best_epoch": int(raw_ckpt.get("best_epoch", -1)),
             "val_fold": val_fold,

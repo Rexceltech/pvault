@@ -16,9 +16,27 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
-from .constants import ALL_VALID_CRF_MASK, NUM_CRF_STATES
+from .constants import (
+    ALL_VALID_CRF_MASK,
+    CrfState,
+    NUM_CRF_STATES,
+    PVTOPO_MAX_MIN_TM_DURATION_AA,
+    TopoProteinClass,
+)
 
 _MASKED_SENTINEL = -1.0e30
+_ALPHA_TM_IN_TO_OUT = int(CrfState.ALPHA_TM_IN_TO_OUT)
+_ALPHA_TM_OUT_TO_IN = int(CrfState.ALPHA_TM_OUT_TO_IN)
+
+
+def validate_min_tm_duration_aa(min_tm_duration_aa: int) -> int:
+    """Validates semi-Markov minimum AlphaTM duration D in 1..=32."""
+    d_val = int(min_tm_duration_aa)
+    if d_val < 1 or d_val > PVTOPO_MAX_MIN_TM_DURATION_AA:
+        raise ValueError(
+            f"min_tm_duration_aa must be in 1..={PVTOPO_MAX_MIN_TM_DURATION_AA}, got {min_tm_duration_aa!r}"
+        )
+    return d_val
 
 
 @dataclass(frozen=True)
@@ -125,8 +143,24 @@ class CrfGrammar:
         ]
         return torch.tensor(mat, dtype=torch.bool)
 
-    def is_legal_path(self, path: list[int] | Tensor) -> bool:
-        """Checks whether a decoded state sequence satisfies start, transition, and end grammar."""
+    def is_canonical_subgraph(self) -> bool:
+        """Returns True iff this grammar is a graph-disjoint subgraph of CrfGrammar.canonical()."""
+        canon = CrfGrammar.canonical()
+        if (self.legal_end_mask & ~canon.legal_end_mask) != 0:
+            return False
+        for mask, canon_mask in zip(self.next_state_masks, canon.next_state_masks):
+            if (mask & ~canon_mask) != 0:
+                return False
+        return True
+
+    def is_legal_path(
+        self,
+        path: list[int] | Tensor,
+        *,
+        min_tm_duration_aa: int = 1,
+    ) -> bool:
+        """Checks whether a decoded state sequence satisfies start, transition, end, and duration grammar."""
+        d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
         seq = path.tolist() if isinstance(path, Tensor) else list(path)
         if not seq:
             return False
@@ -139,7 +173,242 @@ class CrfGrammar:
             if ((self.next_state_masks[prev_s] >> curr_s) & 1) == 0:
                 return False
         last = seq[-1]
-        return ((self.legal_end_mask >> last) & 1) != 0
+        if ((self.legal_end_mask >> last) & 1) == 0:
+            return False
+        if d_min >= 2:
+            i = 0
+            n = len(seq)
+            while i < n:
+                s = seq[i]
+                if s in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+                    j = i + 1
+                    while j < n and seq[j] == s:
+                        j += 1
+                    if (j - i) < d_min:
+                        return False
+                    i = j
+                else:
+                    i += 1
+        return True
+
+
+def build_expanded_crf_spec(
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Builds expanded-state semi-Markov CRF mapping & boolean masks for D = min_tm_duration_aa.
+
+    Returns (exp_to_base [E], start_allowed_exp [E], end_allowed_exp [E], trans_allowed_exp [E, E]).
+    When D == 1, E == 13 and tensors equal the canonical base grammar identically.
+    """
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    base_start = grammar.start_allowed_bool()
+    base_end = grammar.end_allowed_bool()
+    base_trans = grammar.trans_allowed_bool()
+    if d_min == 1:
+        return (
+            torch.arange(grammar.num_states, dtype=torch.long),
+            base_start,
+            base_end,
+            base_trans,
+        )
+
+    num_base = grammar.num_states
+    num_exp = num_base + 2 * (d_min - 1)
+    exp_to_base = list(range(num_base))
+    tm9_steps = [_ALPHA_TM_IN_TO_OUT]
+    for _ in range(1, d_min):
+        tm9_steps.append(len(exp_to_base))
+        exp_to_base.append(_ALPHA_TM_IN_TO_OUT)
+    tm10_steps = [_ALPHA_TM_OUT_TO_IN]
+    for _ in range(1, d_min):
+        tm10_steps.append(len(exp_to_base))
+        exp_to_base.append(_ALPHA_TM_OUT_TO_IN)
+    assert len(exp_to_base) == num_exp
+
+    start_exp = torch.zeros((num_exp,), dtype=torch.bool)
+    end_exp = torch.zeros((num_exp,), dtype=torch.bool)
+    trans_exp = torch.zeros((num_exp, num_exp), dtype=torch.bool)
+
+    for b in range(num_base):
+        start_exp[b] = base_start[b]
+        if b not in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+            end_exp[b] = base_end[b]
+    end_exp[tm9_steps[-1]] = base_end[_ALPHA_TM_IN_TO_OUT]
+    end_exp[tm10_steps[-1]] = base_end[_ALPHA_TM_OUT_TO_IN]
+
+    # Non-TM -> Non-TM and Non-TM -> TM[0]
+    for u in range(num_base):
+        if u in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+            continue
+        for v in range(num_base):
+            if bool(base_trans[u, v]):
+                trans_exp[u, v] = True
+
+    # Duration progression, completion self-loop, and completion exit for TM9 & TM10
+    for tm_base, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_steps), (_ALPHA_TM_OUT_TO_IN, tm10_steps)):
+        if bool(base_trans[tm_base, tm_base]):
+            for k in range(d_min - 1):
+                trans_exp[steps[k], steps[k + 1]] = True
+            trans_exp[steps[-1], steps[-1]] = True
+        for v in range(num_base):
+            if v != tm_base and bool(base_trans[tm_base, v]):
+                trans_exp[steps[-1], v] = True
+
+    return (
+        torch.tensor(exp_to_base, dtype=torch.long),
+        start_exp,
+        end_exp,
+        trans_exp,
+    )
+
+
+def _build_class_automaton_spec(
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int,
+    protein_class: TopoProteinClass,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Constructs exact zero-subtraction forward automaton for one TopoProteinClass."""
+    base_start = grammar.start_allowed_bool()
+    base_end = grammar.end_allowed_bool()
+    base_trans = grammar.trans_allowed_bool()
+
+    def _subset_spec(states: list[int], allowed_starts: set[int]) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        k = len(states)
+        s_mask = torch.tensor(
+            [bool(base_start[b]) and (b in allowed_starts) for b in states],
+            dtype=torch.bool,
+        )
+        e_mask = torch.tensor([bool(base_end[b]) for b in states], dtype=torch.bool)
+        t_mask = torch.zeros((k, k), dtype=torch.bool)
+        for i, u in enumerate(states):
+            for j, v in enumerate(states):
+                if bool(base_trans[u, v]):
+                    t_mask[i, j] = True
+        return torch.tensor(states, dtype=torch.long), s_mask, e_mask, t_mask
+
+    if protein_class is TopoProteinClass.GLOBULAR:
+        return _subset_spec([0, 1, 2, 3], {0, 1, 2, 3})
+    if protein_class is TopoProteinClass.SEC_SPI:
+        return _subset_spec([4, 1, 2], {4})
+    if protein_class is TopoProteinClass.SEC_SPII:
+        return _subset_spec([5, 1], {5})
+    if protein_class is TopoProteinClass.TAT:
+        return _subset_spec([6, 1], {6})
+    if protein_class is TopoProteinClass.MTP:
+        return _subset_spec([7, 0, 1], {7})
+    if protein_class is TopoProteinClass.CTP:
+        return _subset_spec([8, 0, 1], {8})
+    if protein_class is TopoProteinClass.ALPHA_TM:
+        # 1-bit has_seen_tm product automaton:
+        # pre: [0_pre, 1_pre, 4, 5, 6, 7, 8] -> TM9[0..D-1], TM10[0..D-1] -> post: [0_post, 1_post]
+        d_min = min_tm_duration_aa
+        pre_bases = [0, 1, 4, 5, 6, 7, 8]
+        exp_to_base: list[int] = list(pre_bases)
+        pre_idx = {b: i for i, b in enumerate(pre_bases)}
+        tm9_idx: list[int] = []
+        for _ in range(d_min):
+            tm9_idx.append(len(exp_to_base))
+            exp_to_base.append(_ALPHA_TM_IN_TO_OUT)
+        tm10_idx: list[int] = []
+        for _ in range(d_min):
+            tm10_idx.append(len(exp_to_base))
+            exp_to_base.append(_ALPHA_TM_OUT_TO_IN)
+        post0 = len(exp_to_base)
+        exp_to_base.append(0)
+        post1 = len(exp_to_base)
+        exp_to_base.append(1)
+        post_idx = {0: post0, 1: post1}
+
+        n_st = len(exp_to_base)
+        s_mask = torch.zeros((n_st,), dtype=torch.bool)
+        e_mask = torch.zeros((n_st,), dtype=torch.bool)
+        t_mask = torch.zeros((n_st, n_st), dtype=torch.bool)
+
+        for b, idx in pre_idx.items():
+            s_mask[idx] = base_start[b]
+        s_mask[tm9_idx[0]] = base_start[_ALPHA_TM_IN_TO_OUT]
+        s_mask[tm10_idx[0]] = base_start[_ALPHA_TM_OUT_TO_IN]
+
+        e_mask[tm9_idx[-1]] = base_end[_ALPHA_TM_IN_TO_OUT]
+        e_mask[tm10_idx[-1]] = base_end[_ALPHA_TM_OUT_TO_IN]
+        e_mask[post0] = base_end[0]
+        e_mask[post1] = base_end[1]
+
+        # Pre -> Pre and Pre -> TM[0]
+        for u_b, u_i in pre_idx.items():
+            for v_b, v_i in pre_idx.items():
+                if bool(base_trans[u_b, v_b]):
+                    t_mask[u_i, v_i] = True
+            if bool(base_trans[u_b, _ALPHA_TM_IN_TO_OUT]):
+                t_mask[u_i, tm9_idx[0]] = True
+            if bool(base_trans[u_b, _ALPHA_TM_OUT_TO_IN]):
+                t_mask[u_i, tm10_idx[0]] = True
+
+        # TM progression, self-loop, and exit to post loop states
+        for tm_b, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_idx), (_ALPHA_TM_OUT_TO_IN, tm10_idx)):
+            if bool(base_trans[tm_b, tm_b]):
+                for k in range(d_min - 1):
+                    t_mask[steps[k], steps[k + 1]] = True
+                t_mask[steps[-1], steps[-1]] = True
+            for v_b, v_i in post_idx.items():
+                if bool(base_trans[tm_b, v_b]):
+                    t_mask[steps[-1], v_i] = True
+
+        # Post -> Post and Post -> TM[0]
+        for u_b, u_i in post_idx.items():
+            for v_b, v_i in post_idx.items():
+                if bool(base_trans[u_b, v_b]):
+                    t_mask[u_i, v_i] = True
+            if bool(base_trans[u_b, _ALPHA_TM_IN_TO_OUT]):
+                t_mask[u_i, tm9_idx[0]] = True
+            if bool(base_trans[u_b, _ALPHA_TM_OUT_TO_IN]):
+                t_mask[u_i, tm10_idx[0]] = True
+
+        return torch.tensor(exp_to_base, dtype=torch.long), s_mask, e_mask, t_mask
+
+    # TopoProteinClass.BETA_OMP: 1-bit has_seen_beta product automaton:
+    # pre: [2_pre, 3_pre, 4] -> [11, 12] -> post: [2_post, 3_post]
+    exp_to_base = [2, 3, 4, 11, 12, 2, 3]
+    pre_idx = {2: 0, 3: 1, 4: 2}
+    beta_idx = {11: 3, 12: 4}
+    post_idx = {2: 5, 3: 6}
+    n_st = len(exp_to_base)
+    s_mask = torch.zeros((n_st,), dtype=torch.bool)
+    e_mask = torch.zeros((n_st,), dtype=torch.bool)
+    t_mask = torch.zeros((n_st, n_st), dtype=torch.bool)
+
+    for b, idx in pre_idx.items():
+        s_mask[idx] = base_start[b]
+    for b, idx in beta_idx.items():
+        s_mask[idx] = base_start[b]
+        e_mask[idx] = base_end[b]
+    for b, idx in post_idx.items():
+        e_mask[idx] = base_end[b]
+
+    for u_b, u_i in pre_idx.items():
+        for v_b, v_i in pre_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+        for v_b, v_i in beta_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+    for u_b, u_i in beta_idx.items():
+        for v_b, v_i in beta_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+        for v_b, v_i in post_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+    for u_b, u_i in post_idx.items():
+        for v_b, v_i in post_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+        for v_b, v_i in beta_idx.items():
+            if bool(base_trans[u_b, v_b]):
+                t_mask[u_i, v_i] = True
+
+    return torch.tensor(exp_to_base, dtype=torch.long), s_mask, e_mask, t_mask
 
 
 def unpack_label_mask_u16(label_masks: Tensor, num_states: int = NUM_CRF_STATES) -> Tensor:
@@ -428,8 +697,11 @@ def crf_viterbi_from_potentials(
     transitions: Tensor,
     lengths: Tensor,
     grammar: CrfGrammar,
+    *,
+    min_tm_duration_aa: int = 1,
 ) -> list[list[int]]:
     """Exact fp32 legal-path Viterbi decoding from explicit potential tensors."""
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
         emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
         t_max = emit_t.shape[0]
@@ -438,30 +710,43 @@ def crf_viterbi_from_potentials(
         if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
             raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
         dev = emit_t.device
+        exp_to_base, start_al, end_al, trans_al = build_expanded_crf_spec(grammar, d_min)
+        exp_to_base_dev = exp_to_base.to(dev)
+        start_f = start_scores.to(device=dev, dtype=torch.float32)
+        end_f = end_scores.to(device=dev, dtype=torch.float32)
+        trans_f = transitions.to(device=dev, dtype=torch.float32)
+        if d_min > 1:
+            emit_exp = emit_t.index_select(2, exp_to_base_dev).contiguous()
+            start_exp = start_f.index_select(0, exp_to_base_dev)
+            end_exp = end_f.index_select(0, exp_to_base_dev)
+            trans_exp = trans_f[exp_to_base_dev[:, None], exp_to_base_dev[None, :]].contiguous()
+        else:
+            emit_exp, start_exp, end_exp, trans_exp = emit_t, start_f, end_f, trans_f
         best_last, valid_end, backpointers = _viterbi_dp_script(
-            emit_t,
-            start_scores.to(device=dev, dtype=torch.float32),
-            end_scores.to(device=dev, dtype=torch.float32),
-            transitions.to(device=dev, dtype=torch.float32),
+            emit_exp,
+            start_exp,
+            end_exp,
+            trans_exp,
             lengths,
-            grammar.start_allowed_bool().to(dev),
-            grammar.end_allowed_bool().to(dev),
-            grammar.trans_allowed_bool().to(dev),
+            start_al.to(dev),
+            end_al.to(dev),
+            trans_al.to(dev),
         )
         if not bool(valid_end.all().item()):
             raise ValueError("No legal end state reachable during Viterbi decode")
         bp_cpu = backpointers.cpu().numpy()
         last_list = best_last.cpu().tolist()
         lengths_list = lengths.cpu().tolist()
+        base_map = exp_to_base.tolist()
 
         paths: list[list[int]] = []
         for b, seq_len_raw in enumerate(lengths_list):
             seq_len = int(seq_len_raw)
             curr = int(last_list[b])
-            rev_path = [curr]
+            rev_path = [base_map[curr]]
             for t in range(seq_len - 1, 0, -1):
                 curr = int(bp_cpu[t, b, curr])
-                rev_path.append(curr)
+                rev_path.append(base_map[curr])
             rev_path.reverse()
             paths.append(rev_path)
         return paths
@@ -477,9 +762,11 @@ def crf_marginals_from_potentials(
     grammar: CrfGrammar,
     *,
     temperature: float = 1.0,
+    min_tm_duration_aa: int = 1,
 ) -> tuple[Tensor, Tensor]:
-    """Exact fp32 Forward-Backward marginals [B, T, S] and log Z(x) [B] at Gibbs temperature T."""
+    """Exact fp32 Forward-Backward collapsed base marginals [B, T, 13] and log Z(x) [B] at temperature T."""
     t_val = _require_positive_temperature(temperature)
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     inv_t = 1.0 / t_val
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
         emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
@@ -489,19 +776,130 @@ def crf_marginals_from_potentials(
         if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
             raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
         dev = emit_t.device
-        post, log_z, end_any = _crf_marginals_dp_script(
-            emit_t * inv_t,
-            start_scores.to(device=dev, dtype=torch.float32) * inv_t,
-            end_scores.to(device=dev, dtype=torch.float32) * inv_t,
-            transitions.to(device=dev, dtype=torch.float32) * inv_t,
+        exp_to_base, start_al, end_al, trans_al = build_expanded_crf_spec(grammar, d_min)
+        exp_to_base_dev = exp_to_base.to(dev)
+        start_f = start_scores.to(device=dev, dtype=torch.float32) * inv_t
+        end_f = end_scores.to(device=dev, dtype=torch.float32) * inv_t
+        trans_f = transitions.to(device=dev, dtype=torch.float32) * inv_t
+        emit_s = emit_t * inv_t
+        if d_min > 1:
+            emit_exp = emit_s.index_select(2, exp_to_base_dev).contiguous()
+            start_exp = start_f.index_select(0, exp_to_base_dev)
+            end_exp = end_f.index_select(0, exp_to_base_dev)
+            trans_exp = trans_f[exp_to_base_dev[:, None], exp_to_base_dev[None, :]].contiguous()
+        else:
+            emit_exp, start_exp, end_exp, trans_exp = emit_s, start_f, end_f, trans_f
+        post_exp, log_z, end_any = _crf_marginals_dp_script(
+            emit_exp,
+            start_exp,
+            end_exp,
+            trans_exp,
             lengths,
-            grammar.start_allowed_bool().to(dev),
-            grammar.end_allowed_bool().to(dev),
-            grammar.trans_allowed_bool().to(dev),
+            start_al.to(dev),
+            end_al.to(dev),
+            trans_al.to(dev),
         )
         if not bool(end_any.all().item()):
             raise ValueError("No legal end state reachable during Forward-Backward marginals")
-        return post, log_z
+        if d_min == 1:
+            return post_exp, log_z
+        post_base = torch.zeros(
+            (post_exp.shape[0], post_exp.shape[1], grammar.num_states),
+            dtype=torch.float32,
+            device=dev,
+        )
+        post_base.index_add_(2, exp_to_base_dev, post_exp)
+        return post_base, log_z
+
+
+@torch.no_grad()
+def crf_class_log_partitions_from_potentials(
+    emissions: Tensor,
+    start_scores: Tensor,
+    end_scores: Tensor,
+    transitions: Tensor,
+    lengths: Tensor,
+    grammar: CrfGrammar,
+    *,
+    temperature: float = 1.0,
+    min_tm_duration_aa: int = 1,
+) -> tuple[Tensor, Tensor]:
+    """Computes exact constrained forward log-partitions [B, 8] and validity mask [B, 8]."""
+    if not grammar.is_canonical_subgraph():
+        raise ValueError(
+            "crf_class_posteriors requires a graph-disjoint subgraph of CrfGrammar.canonical()"
+        )
+    t_val = _require_positive_temperature(temperature)
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    inv_t = 1.0 / t_val
+    with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        t_max, batch_size, _ = emit_t.shape
+        if t_max == 0:
+            raise ValueError("CRF cannot compute class partitions on 0-length sequences")
+        if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
+            raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+        dev = emit_t.device
+        emit_s = emit_t * inv_t
+        start_s = start_scores.to(device=dev, dtype=torch.float32) * inv_t
+        end_s = end_scores.to(device=dev, dtype=torch.float32) * inv_t
+        trans_s = transitions.to(device=dev, dtype=torch.float32) * inv_t
+
+        class_log_z = torch.zeros((batch_size, len(TopoProteinClass)), dtype=torch.float32, device=dev)
+        class_valid = torch.zeros((batch_size, len(TopoProteinClass)), dtype=torch.bool, device=dev)
+        for cls in TopoProteinClass:
+            e2b, s_al, e_al, t_al = _build_class_automaton_spec(grammar, d_min, cls)
+            e2b_dev = e2b.to(dev)
+            emit_c = emit_s.index_select(2, e2b_dev).contiguous()
+            ones_c = torch.ones_like(emit_c, dtype=torch.bool)
+            lz_c, valid_c, _, _ = _crf_forward_dp_script(
+                emit_c,
+                start_s.index_select(0, e2b_dev),
+                end_s.index_select(0, e2b_dev),
+                trans_s[e2b_dev[:, None], e2b_dev[None, :]].contiguous(),
+                lengths,
+                ones_c,
+                s_al.to(dev),
+                e_al.to(dev),
+                t_al.to(dev),
+            )
+            class_log_z[:, int(cls)] = lz_c
+            class_valid[:, int(cls)] = valid_c
+        return class_log_z, class_valid
+
+
+@torch.no_grad()
+def crf_class_posteriors_from_potentials(
+    emissions: Tensor,
+    start_scores: Tensor,
+    end_scores: Tensor,
+    transitions: Tensor,
+    lengths: Tensor,
+    grammar: CrfGrammar,
+    *,
+    temperature: float = 1.0,
+    min_tm_duration_aa: int = 1,
+) -> Tensor:
+    """Computes exact sequence-level class posteriors P(class | x) [B, 8] via partition ratios."""
+    class_log_z, class_valid = crf_class_log_partitions_from_potentials(
+        emissions,
+        start_scores,
+        end_scores,
+        transitions,
+        lengths,
+        grammar,
+        temperature=temperature,
+        min_tm_duration_aa=min_tm_duration_aa,
+    )
+    if not bool(class_valid.any(dim=1).all().item()):
+        raise ValueError("No legal CRF path exists during class posterior computation")
+    sentinel = torch.full_like(class_log_z, _MASKED_SENTINEL)
+    safe = torch.where(class_valid, class_log_z, sentinel)
+    row_max = safe.max(dim=1, keepdim=True).values
+    shifted = torch.where(class_valid, safe - row_max, sentinel)
+    weights = torch.where(class_valid, torch.exp(shifted), torch.zeros_like(class_log_z))
+    denom = weights.sum(dim=1, keepdim=True).clamp_min(1.0e-38)
+    return weights / denom
 
 
 class _CrfLogPartitionFn(torch.autograd.Function):
@@ -582,16 +980,21 @@ class _CrfLogPartitionFn(torch.autograd.Function):
 
 
 class PartialLabelCrf(nn.Module):
-    """Exact fp32 partial-label linear-chain CRF with hard grammar masking."""
+    """Exact fp32 partial-label linear-chain / duration-tied semi-Markov CRF with hard grammar masking."""
 
     start_allowed: Tensor
     end_allowed: Tensor
     trans_allowed: Tensor
+    exp_to_base: Tensor
+    start_allowed_exp: Tensor
+    end_allowed_exp: Tensor
+    trans_allowed_exp: Tensor
 
-    def __init__(self, grammar: CrfGrammar) -> None:
+    def __init__(self, grammar: CrfGrammar, *, min_tm_duration_aa: int = 1) -> None:
         super().__init__()
         self.grammar = grammar
         self.num_states = grammar.num_states
+        self.min_tm_duration_aa = validate_min_tm_duration_aa(min_tm_duration_aa)
 
         self.start_scores = nn.Parameter(torch.zeros(self.num_states, dtype=torch.float32))
         self.end_scores = nn.Parameter(torch.zeros(self.num_states, dtype=torch.float32))
@@ -603,10 +1006,36 @@ class PartialLabelCrf(nn.Module):
         self.register_buffer("end_allowed", grammar.end_allowed_bool())
         self.register_buffer("trans_allowed", grammar.trans_allowed_bool())
 
+        e2b, s_exp, e_exp, t_exp = build_expanded_crf_spec(grammar, self.min_tm_duration_aa)
+        self.register_buffer("exp_to_base", e2b, persistent=False)
+        self.register_buffer("start_allowed_exp", s_exp, persistent=False)
+        self.register_buffer("end_allowed_exp", e_exp, persistent=False)
+        self.register_buffer("trans_allowed_exp", t_exp, persistent=False)
+
         with torch.no_grad():
             for s in range(self.num_states):
                 if bool(self.trans_allowed[s, s]):
                     self.transitions[s, s] = 1.0
+
+    def _expand_potentials(
+        self,
+        emit_t: Tensor,
+        allowed_t: Tensor,
+        inv_t: float = 1.0,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        start_f = self.start_scores.to(torch.float32) * inv_t
+        end_f = self.end_scores.to(torch.float32) * inv_t
+        trans_f = self.transitions.to(torch.float32) * inv_t
+        emit_s = emit_t * inv_t if inv_t != 1.0 else emit_t
+        if self.min_tm_duration_aa == 1:
+            return emit_s, start_f, end_f, trans_f, allowed_t
+        e2b = self.exp_to_base
+        emit_exp = emit_s.index_select(2, e2b).contiguous()
+        allowed_exp = allowed_t.index_select(2, e2b).contiguous()
+        start_exp = start_f.index_select(0, e2b)
+        end_exp = end_f.index_select(0, e2b)
+        trans_exp = trans_f[e2b[:, None], e2b[None, :]].contiguous()
+        return emit_exp, start_exp, end_exp, trans_exp, allowed_exp
 
     def _run_partition(self, emit_t: Tensor, lengths: Tensor, allowed_t: Tensor) -> Tensor:
         t_max = emit_t.shape[0]
@@ -614,16 +1043,19 @@ class PartialLabelCrf(nn.Module):
             raise ValueError("CRF cannot evaluate 0-length sequences")
         if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
             raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+        emit_exp, start_exp, end_exp, trans_exp, allowed_exp = self._expand_potentials(
+            emit_t, allowed_t
+        )
         out: Tensor = _CrfLogPartitionFn.apply(
-            emit_t,
-            self.start_scores.to(torch.float32),
-            self.end_scores.to(torch.float32),
-            self.transitions.to(torch.float32),
+            emit_exp,
+            start_exp,
+            end_exp,
+            trans_exp,
             lengths,
-            allowed_t,
-            self.start_allowed,
-            self.end_allowed,
-            self.trans_allowed,
+            allowed_exp,
+            self.start_allowed_exp,
+            self.end_allowed_exp,
+            self.trans_allowed_exp,
         )
         return out
 
@@ -695,21 +1127,23 @@ class PartialLabelCrf(nn.Module):
                 unpack_label_mask_u16(label_masks, num_states).transpose(0, 1).contiguous()
             )
             ones_t = torch.ones((t_max, batch_size, num_states), dtype=torch.bool, device=emit_t.device)
-            emit_scaled = emit_t * inv_t
-            emit_both = torch.cat([emit_scaled, emit_scaled], dim=1)
+            emit_both = torch.cat([emit_t, emit_t], dim=1)
             allowed_both = torch.cat([ones_t, allowed_constrained_t], dim=1)
             lengths_both = torch.cat([lengths, lengths], dim=0)
+            emit_exp, start_exp, end_exp, trans_exp, allowed_exp = self._expand_potentials(
+                emit_both, allowed_both, inv_t=inv_t
+            )
 
             log_z_both, end_any, _, _ = _crf_forward_dp_script(
-                emit_both,
-                self.start_scores.to(torch.float32) * inv_t,
-                self.end_scores.to(torch.float32) * inv_t,
-                self.transitions.to(torch.float32) * inv_t,
+                emit_exp,
+                start_exp,
+                end_exp,
+                trans_exp,
                 lengths_both,
-                allowed_both,
-                self.start_allowed,
-                self.end_allowed,
-                self.trans_allowed,
+                allowed_exp,
+                self.start_allowed_exp,
+                self.end_allowed_exp,
+                self.trans_allowed_exp,
             )
             if not bool(end_any.all().item()):
                 bad = (~end_any).nonzero(as_tuple=False).flatten().tolist()
@@ -727,7 +1161,7 @@ class PartialLabelCrf(nn.Module):
         *,
         temperature: float = 1.0,
     ) -> tuple[Tensor, Tensor]:
-        """Exact fp32 Forward-Backward marginal posteriors [B, T, S] and log Z_T(x) [B].
+        """Exact fp32 Forward-Backward collapsed marginal posteriors [B, T, 13] and log Z_T(x) [B].
 
         Scales all CRF potentials uniformly by 1 / temperature so Viterbi argmax is invariant.
         """
@@ -740,19 +1174,51 @@ class PartialLabelCrf(nn.Module):
                 raise ValueError("CRF cannot compute marginals on 0-length sequences")
             if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
                 raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
-            post, log_z, end_any = _crf_marginals_dp_script(
-                emit_t * inv_t,
-                self.start_scores.to(torch.float32) * inv_t,
-                self.end_scores.to(torch.float32) * inv_t,
-                self.transitions.to(torch.float32) * inv_t,
+            ones_t = torch.ones_like(emit_t, dtype=torch.bool)
+            emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(
+                emit_t, ones_t, inv_t=inv_t
+            )
+            post_exp, log_z, end_any = _crf_marginals_dp_script(
+                emit_exp,
+                start_exp,
+                end_exp,
+                trans_exp,
                 lengths,
-                self.start_allowed,
-                self.end_allowed,
-                self.trans_allowed,
+                self.start_allowed_exp,
+                self.end_allowed_exp,
+                self.trans_allowed_exp,
             )
             if not bool(end_any.all().item()):
                 raise ValueError("No legal end state reachable during Forward-Backward marginals")
-            return post, log_z
+            if self.min_tm_duration_aa == 1:
+                return post_exp, log_z
+            post_base = torch.zeros(
+                (post_exp.shape[0], post_exp.shape[1], self.num_states),
+                dtype=torch.float32,
+                device=emit_t.device,
+            )
+            post_base.index_add_(2, self.exp_to_base, post_exp)
+            return post_base, log_z
+
+    @torch.no_grad()
+    def class_posteriors(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        temperature: float = 1.0,
+    ) -> Tensor:
+        """Exact sequence-level class posteriors P(class | x) [B, 8] via constrained forward ratios."""
+        return crf_class_posteriors_from_potentials(
+            emissions,
+            self.start_scores,
+            self.end_scores,
+            self.transitions,
+            lengths,
+            self.grammar,
+            temperature=temperature,
+            min_tm_duration_aa=self.min_tm_duration_aa,
+        )
 
     def weighted_loss(
         self,
@@ -776,30 +1242,33 @@ class PartialLabelCrf(nn.Module):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
             if emit_t.shape[0] == 0:
                 raise ValueError("CRF cannot Viterbi-decode 0-length sequences")
+            ones_t = torch.ones_like(emit_t, dtype=torch.bool)
+            emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(emit_t, ones_t)
             best_last, valid_end, backpointers = _viterbi_dp_script(
-                emit_t,
-                self.start_scores.to(torch.float32),
-                self.end_scores.to(torch.float32),
-                self.transitions.to(torch.float32),
+                emit_exp,
+                start_exp,
+                end_exp,
+                trans_exp,
                 lengths,
-                self.start_allowed,
-                self.end_allowed,
-                self.trans_allowed,
+                self.start_allowed_exp,
+                self.end_allowed_exp,
+                self.trans_allowed_exp,
             )
             if not bool(valid_end.all().item()):
                 raise ValueError("No legal end state reachable during Viterbi decode")
             bp_cpu = backpointers.cpu().numpy()
             last_list = best_last.cpu().tolist()
             lengths_list = lengths.cpu().tolist()
+            base_map = self.exp_to_base.cpu().tolist()
 
             paths: list[list[int]] = []
             for b in range(len(lengths_list)):
                 seq_len = int(lengths_list[b])
                 curr = int(last_list[b])
-                rev_path = [curr]
+                rev_path = [base_map[curr]]
                 for t in range(seq_len - 1, 0, -1):
                     curr = int(bp_cpu[t, b, curr])
-                    rev_path.append(curr)
+                    rev_path.append(base_map[curr])
                 rev_path.reverse()
                 paths.append(rev_path)
             return paths

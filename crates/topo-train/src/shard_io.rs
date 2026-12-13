@@ -6,6 +6,7 @@ use crate::bias_audit::BiasAuditReport;
 use crate::features_3d::SlabConfidenceGate;
 use crate::p3d_beta_scan::P3dBetaScanStats;
 use crate::quarantine::{QuarantineIndex, QuarantineOverlapReceipt, QuarantineSummary};
+use crate::quarantine_homolog::LocalHomologScratch;
 use crate::types::{
     CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA,
     PVTSHD_NUM_SECTIONS, PVTSHD_SECTION_ALIGN, PvtshdFormatVersion, RawTopoRecord,
@@ -14,6 +15,8 @@ use crate::types::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use pvault_core::sha256::Sha256Hasher;
+use pvault_core::types::Residue;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -516,12 +519,18 @@ fn validate_shard_relational_invariants(
 }
 
 /// Independent post-build verifier re-reading EVERY staged `.tmp_shard_*.pvtshd` file via
-/// [`PvtshdShardView::parse_and_validate`] and asserting `0` overlaps across all 4 quarantine axes
-/// (`INV-TOPO-ZERO-LEAKAGE-1`).
+/// [`PvtshdShardView::parse_and_validate`] and asserting `0` overlaps across all 5 quarantine axes
+/// (exact accession stem, exact `SeqHash64`, `UniRef30` cluster, `sprot` cluster, and Axis-5
+/// `>= 30%`-ID local alignment homology; `INV-TOPO-ZERO-LEAKAGE-1`).
 pub fn verify_staged_shards_zero_leakage(
     staged_paths: &[PathBuf],
     quarantine: &QuarantineIndex,
 ) -> Result<QuarantineOverlapReceipt> {
+    ensure!(
+        quarantine.is_homolog_index_ready(),
+        "INV-TOPO-ZERO-LEAKAGE-1: Axis-5 local-homology index is not compiled; \
+         call QuarantineIndex::build_homolog_index() before staged shard verification"
+    );
     let mut receipt = QuarantineOverlapReceipt::default();
     for path in staged_paths {
         let bytes = fs::read(path)
@@ -529,34 +538,75 @@ pub fn verify_staged_shards_zero_leakage(
         let view = PvtshdShardView::parse_and_validate(&bytes).with_context(|| {
             format!("Staged shard {} failed PVTSHD01 validation", path.display())
         })?;
-        for (idx, rec) in view.records.iter().enumerate() {
-            let acc = view.accession(idx).unwrap_or("");
-            if quarantine.acc_stems.contains(acc) {
-                receipt.overlap_acc += 1;
-            }
-            if quarantine.seq_hashes.contains(&rec.seq_hash64) {
-                receipt.overlap_seq_hash += 1;
-            }
-            if rec.cluster_id != UNMAPPED_CLUSTER_ID
-                && quarantine.u30_clusters.contains(&rec.cluster_id)
-            {
-                receipt.overlap_u30_cluster += 1;
-            }
-            if rec.sprot_cluster_id != UNMAPPED_CLUSTER_ID
-                && quarantine.sprot_clusters.contains(&rec.sprot_cluster_id)
-            {
-                receipt.overlap_sprot_cluster += 1;
-            }
-        }
+        let shard_receipt = view
+            .records
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || (LocalHomologScratch::default(), Vec::<Residue>::new()),
+                |(scratch, seq_buf), (idx, rec)| {
+                    let mut local = QuarantineOverlapReceipt::default();
+                    let acc = view.accession(idx).unwrap_or("");
+                    if quarantine.acc_stems.contains(acc) {
+                        local.overlap_acc = 1;
+                    }
+                    if quarantine.seq_hashes.contains(&rec.seq_hash64) {
+                        local.overlap_seq_hash = 1;
+                    }
+                    if rec.cluster_id != UNMAPPED_CLUSTER_ID
+                        && quarantine.u30_clusters.contains(&rec.cluster_id)
+                    {
+                        local.overlap_u30_cluster = 1;
+                    }
+                    if rec.sprot_cluster_id != UNMAPPED_CLUSTER_ID
+                        && quarantine.sprot_clusters.contains(&rec.sprot_cluster_id)
+                    {
+                        local.overlap_sprot_cluster = 1;
+                    }
+                    if quarantine.oracle_seq_count() > 0 {
+                        let start = usize::try_from(rec.res_offset).unwrap_or(view.aa_u8.len());
+                        let end = start
+                            .saturating_add(usize::from(rec.seq_len))
+                            .min(view.aa_u8.len());
+                        seq_buf.clear();
+                        seq_buf.extend(view.aa_u8[start..end].iter().map(|&b| {
+                            if b < 20 {
+                                Residue::ALL[usize::from(b)]
+                            } else {
+                                Residue::X
+                            }
+                        }));
+                        if quarantine.check_local_homolog(seq_buf, scratch) {
+                            local.overlap_local_homolog_30pct = 1;
+                        }
+                    }
+                    local
+                },
+            )
+            .reduce(QuarantineOverlapReceipt::default, |mut a, b| {
+                a.overlap_acc += b.overlap_acc;
+                a.overlap_seq_hash += b.overlap_seq_hash;
+                a.overlap_u30_cluster += b.overlap_u30_cluster;
+                a.overlap_sprot_cluster += b.overlap_sprot_cluster;
+                a.overlap_local_homolog_30pct += b.overlap_local_homolog_30pct;
+                a
+            });
+        receipt.overlap_acc += shard_receipt.overlap_acc;
+        receipt.overlap_seq_hash += shard_receipt.overlap_seq_hash;
+        receipt.overlap_u30_cluster += shard_receipt.overlap_u30_cluster;
+        receipt.overlap_sprot_cluster += shard_receipt.overlap_sprot_cluster;
+        receipt.overlap_local_homolog_30pct += shard_receipt.overlap_local_homolog_30pct;
     }
     if !receipt.is_zero() {
         bail!(
             "INV-TOPO-ZERO-LEAKAGE-1 VIOLATION: staged shards contain quarantine overlaps \
-             (acc={}, seq_hash={}, u30_cluster={}, sprot_cluster={}); aborting commit",
+             (acc={}, seq_hash={}, u30_cluster={}, sprot_cluster={}, local_homolog_30pct={}); \
+             aborting commit",
             receipt.overlap_acc,
             receipt.overlap_seq_hash,
             receipt.overlap_u30_cluster,
-            receipt.overlap_sprot_cluster
+            receipt.overlap_sprot_cluster,
+            receipt.overlap_local_homolog_30pct
         );
     }
     Ok(receipt)

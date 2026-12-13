@@ -33,6 +33,7 @@ from .dataset import (
     ProteinIndexRef,
     TopoShardCorpus,
     collate_protein_batch,
+    ensure_mask_satisfiable_for_min_tm_duration,
     make_eval_batches,
 )
 from .evaluate import _check_monotonicity, infer_feature_config_from_checkpoint, load_checkpoint
@@ -189,10 +190,11 @@ class CachedFoldEmissions:
 
     fold_idx: int
     emit_slab: np.ndarray  # [total_fold_res, 13] float32
-    label_mask_slab: np.ndarray  # [total_fold_res] uint16
+    label_mask_slab: np.ndarray  # [total_fold_res] uint16 (raw unmodified shard masks for eval metrics)
     res_offsets: np.ndarray  # [N_fold + 1] int64
     seq_lens: np.ndarray  # [N_fold] int32
     eval_batches: list[list[int]]  # local protein indices grouped by length
+    nll_label_mask_slab: np.ndarray | None = None  # [total_fold_res] uint16 (duration-satisfiable for OOF NLL)
 
 
 def _build_local_batches(
@@ -231,6 +233,11 @@ def _eval_pooled_oof_crf_nll(
     total_res = 0
     for cache in fold_caches:
         crf = fold_models[cache.fold_idx].crf
+        nll_slab = (
+            cache.nll_label_mask_slab
+            if cache.nll_label_mask_slab is not None
+            else cache.label_mask_slab
+        )
         for batch_indices in cache.eval_batches:
             bsz = len(batch_indices)
             lens = [int(cache.seq_lens[i]) for i in batch_indices]
@@ -242,7 +249,7 @@ def _eval_pooled_oof_crf_nll(
                 e = int(cache.res_offsets[idx + 1])
                 slen = e - s
                 emit_buf[b, :slen, :] = cache.emit_slab[s:e]
-                mask_buf[b, :slen] = cache.label_mask_slab[s:e].astype(np.int32, copy=False)
+                mask_buf[b, :slen] = nll_slab[s:e].astype(np.int32, copy=False)
             nll_vec = crf.per_sequence_nll_at_temperature(
                 torch.from_numpy(emit_buf),
                 torch.from_numpy(mask_buf),
@@ -394,8 +401,10 @@ def _collect_fold_oof_emissions_and_samples(
     total_res = sum(r.seq_len for r in val_refs)
     emit_slab = np.empty((total_res, NUM_CRF_STATES), dtype=np.float32)
     mask_slab = np.empty((total_res,), dtype=np.uint16)
+    nll_mask_slab = np.empty((total_res,), dtype=np.uint16)
     res_offsets = np.empty((n_prot + 1,), dtype=np.int64)
     seq_lens = np.empty((n_prot,), dtype=np.int32)
+    d_min = model.min_tm_duration_aa
 
     batches = make_eval_batches(val_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
     samples: list[EvaluatedSample] = []
@@ -419,8 +428,16 @@ def _collect_fold_oof_emissions_and_samples(
             slen = ref.seq_len
             _, lmask, _, _, _ = corpus.slice_protein_views(ref)
             lmask_copy = lmask.copy()
+            nll_mask = (
+                ensure_mask_satisfiable_for_min_tm_duration(
+                    lmask_copy, ref.primary_class, corpus.grammar, d_min
+                )
+                if d_min > 1
+                else lmask_copy
+            )
             emit_slab[res_cursor : res_cursor + slen, :] = emit_np[b, :slen, :]
             mask_slab[res_cursor : res_cursor + slen] = lmask_copy
+            nll_mask_slab[res_cursor : res_cursor + slen] = nll_mask
             res_cursor += slen
             prot_cursor += 1
             res_offsets[prot_cursor] = res_cursor
@@ -435,6 +452,7 @@ def _collect_fold_oof_emissions_and_samples(
         res_offsets=res_offsets,
         seq_lens=seq_lens,
         eval_batches=_build_local_batches(seq_lens, max_tokens_per_batch=max_tokens_per_batch),
+        nll_label_mask_slab=nll_mask_slab,
     )
     return samples, cache
 
@@ -514,6 +532,7 @@ def evaluate_5fold_oof(
     ref_feature_cfg: FeatureConfig | None = None
     ref_in_channels: int | None = None
     ref_dilations: tuple[int, ...] | None = None
+    ref_min_tm_duration_aa: int | None = None
     seen_folds: set[int] = set()
 
     for expected_fold, ckpt_path in enumerate(fold_checkpoints):
@@ -534,6 +553,7 @@ def evaluate_5fold_oof(
             ref_feature_cfg = ckpt_feature_cfg
             ref_in_channels = model.in_channels
             ref_dilations = model.dilations
+            ref_min_tm_duration_aa = model.min_tm_duration_aa
         else:
             if model.crf.grammar != ref_grammar:
                 raise ValueError(f"Fold {expected_fold} grammar disagrees with fold 0")
@@ -548,6 +568,11 @@ def evaluate_5fold_oof(
             if model.dilations != ref_dilations:
                 raise ValueError(
                     f"Fold {expected_fold} dilations {model.dilations} disagrees with fold 0 {ref_dilations}"
+                )
+            if model.min_tm_duration_aa != ref_min_tm_duration_aa:
+                raise ValueError(
+                    f"Fold {expected_fold} min_tm_duration_aa {model.min_tm_duration_aa} "
+                    f"disagrees with fold 0 {ref_min_tm_duration_aa}"
                 )
         fold_models.append(model)
         fold_meta.append(
@@ -735,6 +760,7 @@ def evaluate_5fold_oof(
             "in_channels": ref_in_channels,
             "feature_config": ref_feature_cfg.to_dict(),
             "dilations": list(ref_dilations) if ref_dilations else None,
+            "min_tm_duration_aa": ref_min_tm_duration_aa,
             "num_folds": NUM_CV_FOLDS,
             "total_proteins": len(corpus.refs),
             "total_clusters": len(unique_clusters),

@@ -26,6 +26,9 @@ from topo_train.constants import (
     NUM_CRF_STATES,
     PVTOPO_ALIGN,
     PVTOPO_HEADER_BYTES,
+    PVTOPO_VERSION_V1,
+    PVTOPO_VERSION_V2,
+    TopoProteinClass,
     TopoSuperstate,
     crc32c,
 )
@@ -706,6 +709,150 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
             m_v2 = build_model(ArchKind.A1_V2, self.grammar, in_channels=FEATURE_DIM, dropout=0.0)
             with self.assertRaises(ValueError):
                 export_pvtopo_from_models([m_v2], tmp / "reject_v2.pvtopo")
+
+    def test_pvtopo_v2_d10_export_header_corruption_oof_calibration_and_parity(self) -> None:
+        from topo_train.ensemble import evaluate_5fold_oof
+        from topo_train.export_pvtopo import export_pvtopo_from_checkpoints
+        from topo_train.tests.test_dataset import _write_synthetic_shard_dir
+
+        # 1. Build 5 synthetic A1 checkpoints with min_tm_duration_aa=10 + shard with a <10 aa AlphaTM span!
+        m_short_tm = np.full((32,), ALPHA_LOOP_MASK, dtype=np.uint16)
+        m_short_tm[10:16] = ALPHA_TM_MASK  # 6-aa AlphaTM span (< D=10) to prove OOF NLL relaxation works!
+        specs = [
+            {
+                "acc": f"D10P{i:02d}",
+                "seq_len": 32,
+                "seq_hash64": 88_000 + i,
+                "cluster_id": 8_800 + i,
+                "primary_class": TopoProteinClass.ALPHA_TM if i % 2 == 0 else TopoProteinClass.GLOBULAR,
+                "label_masks": m_short_tm if i % 2 == 0 else None,
+                "cv_fold": i % 5,
+            }
+            for i in range(10)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            shards_dir = tmp / "shards_d10"
+            _write_synthetic_shard_dir(shards_dir, specs)
+
+            ckpts_d10: list[Path] = []
+            for f in range(5):
+                torch.manual_seed(600 + f)
+                m = build_model(
+                    ArchKind.A1,
+                    self.grammar,
+                    in_channels=FEATURE_DIM,
+                    dropout=0.0,
+                    min_tm_duration_aa=10,
+                )
+                with torch.no_grad():
+                    m.crf.start_scores.uniform_(-0.25, 0.25)
+                    m.crf.end_scores.uniform_(-0.25, 0.25)
+                    m.crf.transitions.uniform_(-0.2, 0.35)
+                m.eval()
+                cp = tmp / f"d10_f{f}.pt"
+                torch.save(
+                    {
+                        "arch": ArchKind.A1.value,
+                        "in_channels": FEATURE_DIM,
+                        "min_tm_duration_aa": 10,
+                        "dropout": 0.0,
+                        "grammar": self.grammar.to_manifest_dict(),
+                        "model_state_dict": m.state_dict(),
+                        "config": {"val_fold": f, "seed": 42 + f, "min_tm_duration_aa": 10},
+                    },
+                    cp,
+                )
+                ckpts_d10.append(cp)
+
+            # 2. OOF evaluation & temperature calibration succeeds cleanly with D=10 on <10 aa spans!
+            oof = evaluate_5fold_oof(
+                ckpts_d10, shards_dir, threads=1, verify_sha256=True, recompute_transitive_folds=True
+            )
+            self.assertEqual(oof["min_tm_duration_aa"], 10)
+            temps = tuple(float(t) for t in oof["temperatures_f32"])
+
+            # 3. Cross-fold min_tm_duration_aa mismatch fails closed!
+            m_d1 = build_model(ArchKind.A1, self.grammar, in_channels=FEATURE_DIM, dropout=0.0, min_tm_duration_aa=1)
+            cp_d1 = tmp / "d1_f1.pt"
+            torch.save(
+                {
+                    "arch": ArchKind.A1.value,
+                    "in_channels": FEATURE_DIM,
+                    "min_tm_duration_aa": 1,
+                    "dropout": 0.0,
+                    "grammar": self.grammar.to_manifest_dict(),
+                    "model_state_dict": m_d1.state_dict(),
+                    "config": {"val_fold": 1, "seed": 43, "min_tm_duration_aa": 1},
+                },
+                cp_d1,
+            )
+            with self.assertRaises(ValueError):
+                evaluate_5fold_oof(
+                    [ckpts_d10[0], cp_d1, ckpts_d10[2], ckpts_d10[3], ckpts_d10[4]],
+                    shards_dir,
+                    threads=1,
+                )
+
+            # 4. Export version=2 (.pvtopo v3, D=10) & verify PyTorch <-> Pure-NumPy parity (< 1e-4)
+            p1 = tmp / "v2_d10_fold0.pvtopo"
+            p5 = tmp / "v2_d10_5fold.pvtopo"
+            golden = tmp / "v2_d10_golden.json"
+            meta1 = export_pvtopo_from_checkpoints([ckpts_d10[0]], p1, temperatures_f32=temps)
+            meta5 = export_pvtopo_from_checkpoints(ckpts_d10, p5, temperatures_f32=temps)
+            self.assertEqual(meta1["version"], PVTOPO_VERSION_V2)
+            self.assertEqual(meta1["min_tm_duration_aa"], 10)
+            self.assertEqual(meta5["version"], PVTOPO_VERSION_V2)
+            self.assertEqual(meta5["min_tm_duration_aa"], 10)
+
+            parity = generate_golden_parity_fixture(
+                fold_checkpoints=ckpts_d10,
+                fold0_pvtopo_path=p1,
+                ensemble_pvtopo_path=p5,
+                out_json_path=golden,
+                shards_dir=None,
+            )
+            self.assertEqual(parity["num_cases"], 8)
+            self.assertTrue(parity["all_viterbi_exact"])
+            self.assertLess(parity["fold0_max_abs_emissions"], 1.0e-4)
+            self.assertLess(parity["ensemble_max_abs_posteriors"], 1.0e-4)
+            # Confirm L=1 case in golden fixture has exact simplex class_posteriors and P(AlphaTM)=0
+            golden_data = json.loads(golden.read_text(encoding="utf-8"))
+            l1_cases = [c for c in golden_data["cases"] if c["seq_len"] == 1]
+            self.assertEqual(len(l1_cases), 1)
+            l1_cls = l1_cases[0]["ensemble_5fold_ref"]["class_posteriors"]
+            self.assertAlmostEqual(sum(l1_cls), 1.0, places=5)
+            self.assertEqual(l1_cls[int(TopoProteinClass.ALPHA_TM)], 0.0)
+
+            # 5. Header corruption checks for version=1 and version=2 byte 160 & reserved[95]
+            raw_v2 = bytearray(p1.read_bytes())
+            # 5a. v2 with byte[160] = 0 -> fail closed
+            bad_zero = bytearray(raw_v2)
+            bad_zero[160] = 0
+            _recompute_header_crc(bad_zero)
+            with self.assertRaises(ValueError):
+                PvtopoHeader.from_bytes(bad_zero)
+            # 5b. v2 with byte[160] = 33 (> 32) -> fail closed
+            bad_hi = bytearray(raw_v2)
+            bad_hi[160] = 33
+            _recompute_header_crc(bad_hi)
+            with self.assertRaises(ValueError):
+                PvtopoHeader.from_bytes(bad_hi)
+            # 5c. v2 with reserved[95] non-zero -> fail closed
+            bad_res = bytearray(raw_v2)
+            bad_res[161] = 1
+            _recompute_header_crc(bad_res)
+            with self.assertRaises(ValueError):
+                PvtopoHeader.from_bytes(bad_res)
+            # 5d. v1 with byte[160] != 0 -> fail closed
+            p_v1 = tmp / "v1_d1.pvtopo"
+            export_pvtopo_from_models([m_d1], p_v1, temperatures_f32=temps)
+            raw_v1 = bytearray(p_v1.read_bytes())
+            self.assertEqual(PvtopoHeader.from_bytes(raw_v1).version, PVTOPO_VERSION_V1)
+            raw_v1[160] = 10
+            _recompute_header_crc(raw_v1)
+            with self.assertRaises(ValueError):
+                PvtopoHeader.from_bytes(raw_v1)
 
     def test_export_pvtopo_pure_numpy_imports_zero_torch(self) -> None:
         import os

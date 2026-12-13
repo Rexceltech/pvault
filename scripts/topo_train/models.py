@@ -304,14 +304,59 @@ def compute_gold_cleavage_aux_loss(
         return (sel_weights * per_row_ce).sum() / denom
 
 
+def compute_nterm_orientation_aux_loss(
+    emissions: Tensor,
+    nterm_orient_targets: Tensor,
+    tier_weights: Tensor,
+) -> Tensor:
+    """Exact fp32 auxiliary Inside(0)/Outside(1) CE on pre-TM1 oriented AlphaTM N-terminal loops.
+
+    Operates directly on existing emissions[..., 0:2] (0 extra inference params, 0 extra FLOPs).
+    Returns exact 0.0 (with finite 0.0 gradient) when no oriented pre-TM1 residues exist in batch.
+    """
+    with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+        emit32 = emissions.to(torch.float32)
+        valid_pos = nterm_orient_targets >= 0
+        if not bool(valid_pos.any().item()):
+            return emit32.sum() * 0.0
+
+        logits_io = emit32[:, :, :2]  # [B, T, 2]: state 0 = Inside, state 1 = Outside
+        targets = nterm_orient_targets.to(dtype=torch.long, device=emit32.device)
+        safe_targets = targets.clamp_min(0)
+        tok_ce = F.cross_entropy(
+            logits_io.reshape(-1, 2),
+            safe_targets.reshape(-1),
+            reduction="none",
+        ).reshape_as(targets)
+        valid_f = valid_pos.to(dtype=torch.float32, device=emit32.device)
+        row_counts = valid_f.sum(dim=1)
+        has_row = row_counts > 0.0
+        row_mean_ce = (tok_ce * valid_f).sum(dim=1) / row_counts.clamp_min(1.0)
+        w = tier_weights.to(dtype=torch.float32, device=emit32.device)
+        w_sel = torch.where(has_row, w, torch.zeros_like(w))
+        denom = w.sum().clamp_min(1.0e-8)
+        return (w_sel * row_mean_ce).sum() / denom
+
+
 class TopoCrfModel(nn.Module):
     """Complete sorting & membrane topology model combining backbone + exact fp32 CRF."""
 
-    def __init__(self, arch: ArchKind, backbone: nn.Module, grammar: CrfGrammar) -> None:
+    def __init__(
+        self,
+        arch: ArchKind,
+        backbone: nn.Module,
+        grammar: CrfGrammar,
+        *,
+        min_tm_duration_aa: int = 1,
+    ) -> None:
         super().__init__()
         self.arch = arch
         self.backbone = backbone
-        self.crf = PartialLabelCrf(grammar)
+        self.crf = PartialLabelCrf(grammar, min_tm_duration_aa=min_tm_duration_aa)
+
+    @property
+    def min_tm_duration_aa(self) -> int:
+        return self.crf.min_tm_duration_aa
 
     @property
     def in_channels(self) -> int:
@@ -369,6 +414,7 @@ def build_model(
     dropout: float = 0.1,
     dilations: tuple[int, ...] | None = None,
     use_aux_cleavage_head: bool = False,
+    min_tm_duration_aa: int = 1,
 ) -> TopoCrfModel:
     """Instantiates a v1 or v2 candidate architecture with exact target param/FLOP budget."""
     if in_channels < 1:
@@ -432,7 +478,12 @@ def build_model(
         )
     else:
         raise ValueError(f"Unsupported architecture: {arch}")
-    return TopoCrfModel(arch=arch, backbone=backbone, grammar=grammar)
+    return TopoCrfModel(
+        arch=arch,
+        backbone=backbone,
+        grammar=grammar,
+        min_tm_duration_aa=min_tm_duration_aa,
+    )
 
 
 def count_parameters(model: nn.Module) -> int:

@@ -37,9 +37,12 @@ from .constants import (
     PVTOPO_MAGIC,
     PVTOPO_MAX_BLOCKS,
     PVTOPO_MAX_MEMBERS,
+    PVTOPO_MAX_MIN_TM_DURATION_AA,
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
     PVTOPO_VERSION,
+    PVTOPO_VERSION_V1,
+    PVTOPO_VERSION_V2,
     PvtopoArchId,
     SLICE_3D,
     SLICE_AA,
@@ -54,10 +57,15 @@ from .constants import (
 )
 
 # Exact 256-byte #[repr(C)] naturally aligned header (zero implicit padding).
-_PVTOPO_HEADER_STRUCT = struct.Struct("<8sIIQQQ4fII32s8HHHHH13HBBBBBBfI96s")
+# Byte 160 = min_tm_duration_aa (u8: 0 for v1 => D=1; 1..=32 for v2), bytes 161..256 = reserved[95].
+_PVTOPO_HEADER_STRUCT = struct.Struct("<8sIIQQQ4fII32s8HHHHH13HBBBBBBfIB95s")
 assert _PVTOPO_HEADER_STRUCT.size == PVTOPO_HEADER_BYTES
 
-_ZERO_RESERVED_96 = b"\x00" * 96
+_ZERO_RESERVED_95 = b"\x00" * 95
+_CANONICAL_LEGAL_END_MASK = 7695
+_CANONICAL_NEXT_STATE_MASKS = (513, 1026, 2052, 4104, 3094, 34, 66, 1667, 1795, 514, 1025, 2056, 4100)
+_ALPHA_TM_IN_TO_OUT = int(CrfState.ALPHA_TM_IN_TO_OUT)
+_ALPHA_TM_OUT_TO_IN = int(CrfState.ALPHA_TM_OUT_TO_IN)
 _NEG_INF_F32 = np.float32(-1.0e30)
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _VEC_ERF = np.frompyfunc(math.erf, 1, 1)
@@ -195,10 +203,26 @@ class PvtopoHeader:
     expand_ratio: int
     layer_norm_eps: float
     flags: int = 0
+    min_tm_duration_aa: int = 1
 
     def __post_init__(self) -> None:
-        if self.version != PVTOPO_VERSION:
-            raise ValueError(f"PVTOPO01 unsupported version {self.version} (expected {PVTOPO_VERSION})")
+        if self.version not in (PVTOPO_VERSION_V1, PVTOPO_VERSION_V2):
+            raise ValueError(
+                f"PVTOPO01 unsupported version {self.version} "
+                f"(expected {PVTOPO_VERSION_V1} or {PVTOPO_VERSION_V2})"
+            )
+        if self.version == PVTOPO_VERSION_V1 and self.min_tm_duration_aa != 1:
+            raise ValueError(
+                f"PVTOPO01 v1 requires resolved min_tm_duration_aa=1, got {self.min_tm_duration_aa}"
+            )
+        if (
+            self.min_tm_duration_aa < 1
+            or self.min_tm_duration_aa > PVTOPO_MAX_MIN_TM_DURATION_AA
+        ):
+            raise ValueError(
+                f"PVTOPO01 min_tm_duration_aa {self.min_tm_duration_aa} "
+                f"out of 1..={PVTOPO_MAX_MIN_TM_DURATION_AA}"
+            )
         if self.arch_id is not PvtopoArchId.A1:
             raise ValueError(f"PVTOPO01 unsupported arch_id {self.arch_id!r}")
         if self.flags != 0:
@@ -276,6 +300,7 @@ class PvtopoHeader:
 
     def pack(self) -> bytes:
         """Serializes the 256-byte header and populates exact Castagnoli header_crc32c."""
+        hdr_min_tm_byte = 0 if self.version == PVTOPO_VERSION_V1 else self.min_tm_duration_aa
         raw_zero_crc = _PVTOPO_HEADER_STRUCT.pack(
             PVTOPO_MAGIC,
             self.version,
@@ -301,7 +326,8 @@ class PvtopoHeader:
             self.expand_ratio,
             self.layer_norm_eps,
             self.flags,
-            _ZERO_RESERVED_96,
+            hdr_min_tm_byte,
+            _ZERO_RESERVED_95,
         )
         hdr_crc = crc32c(raw_zero_crc[64:256], init=crc32c(raw_zero_crc[0:60]))
         return raw_zero_crc[0:60] + struct.pack("<I", hdr_crc) + raw_zero_crc[64:256]
@@ -343,15 +369,35 @@ class PvtopoHeader:
         expand_ratio = int(fields[43])
         layer_norm_eps = float(fields[44])
         flags = int(fields[45])
-        reserved = bytes(fields[46])
+        raw_min_tm = int(fields[46])
+        reserved = bytes(fields[47])
 
         actual_hdr_crc = crc32c(buf[64:256], init=crc32c(buf[0:60]))
         if actual_hdr_crc != stored_hdr_crc:
             raise ValueError(
                 f"PVTOPO01 header CRC32C mismatch (stored {stored_hdr_crc:#010x}, actual {actual_hdr_crc:#010x})"
             )
-        if reserved != _ZERO_RESERVED_96:
-            raise ValueError("PVTOPO01 header reserved[96] bytes must all be zero")
+        if reserved != _ZERO_RESERVED_95:
+            raise ValueError("PVTOPO01 header reserved[95] bytes must all be zero")
+
+        if version == PVTOPO_VERSION_V1:
+            if raw_min_tm != 0:
+                raise ValueError(
+                    f"PVTOPO01 v1 header byte[160] min_tm_duration_aa must be 0, got {raw_min_tm}"
+                )
+            resolved_min_tm = 1
+        elif version == PVTOPO_VERSION_V2:
+            if raw_min_tm < 1 or raw_min_tm > PVTOPO_MAX_MIN_TM_DURATION_AA:
+                raise ValueError(
+                    f"PVTOPO01 v2 header min_tm_duration_aa {raw_min_tm} "
+                    f"out of 1..={PVTOPO_MAX_MIN_TM_DURATION_AA}"
+                )
+            resolved_min_tm = raw_min_tm
+        else:
+            raise ValueError(
+                f"PVTOPO01 unsupported version {version} "
+                f"(expected {PVTOPO_VERSION_V1} or {PVTOPO_VERSION_V2})"
+            )
 
         return cls(
             version=version,
@@ -377,12 +423,14 @@ class PvtopoHeader:
             expand_ratio=expand_ratio,
             layer_norm_eps=layer_norm_eps,
             flags=flags,
+            min_tm_duration_aa=resolved_min_tm,
         )
 
     def to_metadata_dict(self) -> dict[str, Any]:
         return {
             "magic": PVTOPO_MAGIC.decode("ascii"),
             "version": self.version,
+            "min_tm_duration_aa": self.min_tm_duration_aa,
             "arch_id": int(self.arch_id),
             "arch_name": self.arch_id.name,
             "num_members": self.num_members,
@@ -800,6 +848,58 @@ def _numpy_grammar_bools(header: PvtopoHeader) -> tuple[np.ndarray, np.ndarray, 
     return start_allowed, end_allowed, trans_allowed
 
 
+def _numpy_expand_crf_spec(
+    start_allowed: np.ndarray,
+    end_allowed: np.ndarray,
+    trans_allowed: np.ndarray,
+    min_tm_duration_aa: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    num_base = int(start_allowed.shape[0])
+    if min_tm_duration_aa <= 1:
+        return np.arange(num_base, dtype=np.int64), start_allowed, end_allowed, trans_allowed
+
+    d_min = int(min_tm_duration_aa)
+    exp_to_base = list(range(num_base))
+    tm9_steps = [_ALPHA_TM_IN_TO_OUT]
+    for _ in range(1, d_min):
+        tm9_steps.append(len(exp_to_base))
+        exp_to_base.append(_ALPHA_TM_IN_TO_OUT)
+    tm10_steps = [_ALPHA_TM_OUT_TO_IN]
+    for _ in range(1, d_min):
+        tm10_steps.append(len(exp_to_base))
+        exp_to_base.append(_ALPHA_TM_OUT_TO_IN)
+
+    num_exp = len(exp_to_base)
+    s_exp = np.zeros((num_exp,), dtype=np.bool_)
+    e_exp = np.zeros((num_exp,), dtype=np.bool_)
+    t_exp = np.zeros((num_exp, num_exp), dtype=np.bool_)
+
+    for b in range(num_base):
+        s_exp[b] = bool(start_allowed[b])
+        if b not in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+            e_exp[b] = bool(end_allowed[b])
+    e_exp[tm9_steps[-1]] = bool(end_allowed[_ALPHA_TM_IN_TO_OUT])
+    e_exp[tm10_steps[-1]] = bool(end_allowed[_ALPHA_TM_OUT_TO_IN])
+
+    for u in range(num_base):
+        if u in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+            continue
+        for v in range(num_base):
+            if bool(trans_allowed[u, v]):
+                t_exp[u, v] = True
+
+    for tm_b, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_steps), (_ALPHA_TM_OUT_TO_IN, tm10_steps)):
+        if bool(trans_allowed[tm_b, tm_b]):
+            for k in range(d_min - 1):
+                t_exp[steps[k], steps[k + 1]] = True
+            t_exp[steps[-1], steps[-1]] = True
+        for v in range(num_base):
+            if v != tm_b and bool(trans_allowed[tm_b, v]):
+                t_exp[steps[-1], v] = True
+
+    return np.asarray(exp_to_base, dtype=np.int64), s_exp, e_exp, t_exp
+
+
 def _numpy_crf_viterbi(
     emissions: np.ndarray,
     start_scores: np.ndarray,
@@ -808,17 +908,30 @@ def _numpy_crf_viterbi(
     start_allowed: np.ndarray,
     end_allowed: np.ndarray,
     trans_allowed: np.ndarray,
+    *,
+    min_tm_duration_aa: int = 1,
 ) -> list[int]:
-    seq_len, num_states = emissions.shape
+    exp_to_base, s_al, e_al, t_al = _numpy_expand_crf_spec(
+        start_allowed, end_allowed, trans_allowed, min_tm_duration_aa
+    )
+    if min_tm_duration_aa > 1:
+        emit_e = emissions[:, exp_to_base]
+        start_e = start_scores[exp_to_base]
+        end_e = end_scores[exp_to_base]
+        trans_e = transitions[np.ix_(exp_to_base, exp_to_base)]
+    else:
+        emit_e, start_e, end_e, trans_e = emissions, start_scores, end_scores, transitions
+
+    seq_len, num_states = emit_e.shape
     neg_inf = np.full((num_states,), _NEG_INF_F32, dtype=np.float32)
     neg_ss = np.full((num_states, num_states), _NEG_INF_F32, dtype=np.float32)
-    valid = start_allowed.copy()
-    score = np.where(valid, start_scores + emissions[0], neg_inf)
+    valid = s_al.copy()
+    score = np.where(valid, start_e + emit_e[0], neg_inf)
     backpointers = np.zeros((seq_len, num_states), dtype=np.int64)
 
     for t in range(1, seq_len):
-        cand = score[:, None] + transitions + emissions[t][None, :]
-        cand_v = valid[:, None] & trans_allowed
+        cand = score[:, None] + trans_e + emit_e[t][None, :]
+        cand_v = valid[:, None] & t_al
         safe = np.where(cand_v, cand, neg_ss)
         best_prev = np.argmax(safe, axis=0)
         best_scores = safe[best_prev, np.arange(num_states)]
@@ -827,15 +940,15 @@ def _numpy_crf_viterbi(
         valid = next_valid
         backpointers[t] = best_prev
 
-    final_valid = valid & end_allowed
+    final_valid = valid & e_al
     if not bool(np.any(final_valid)):
         raise ValueError("No legal end state reachable during pure-NumPy Viterbi decode")
-    final_scores = np.where(final_valid, score + end_scores, neg_inf)
+    final_scores = np.where(final_valid, score + end_e, neg_inf)
     curr = int(np.argmax(final_scores))
-    rev_path = [curr]
+    rev_path = [int(exp_to_base[curr])]
     for t in range(seq_len - 1, 0, -1):
         curr = int(backpointers[t, curr])
-        rev_path.append(curr)
+        rev_path.append(int(exp_to_base[curr]))
     rev_path.reverse()
     return rev_path
 
@@ -850,41 +963,54 @@ def _numpy_crf_marginals(
     trans_allowed: np.ndarray,
     *,
     temperature: float,
+    min_tm_duration_aa: int = 1,
 ) -> tuple[np.ndarray, float]:
-    seq_len, num_states = emissions.shape
+    num_base = int(emissions.shape[1])
+    exp_to_base, s_al, e_al, t_al = _numpy_expand_crf_spec(
+        start_allowed, end_allowed, trans_allowed, min_tm_duration_aa
+    )
     inv_t = np.float32(1.0 / temperature)
-    emit_s = (emissions * inv_t).astype(np.float32, copy=False)
-    start_s = (start_scores * inv_t).astype(np.float32, copy=False)
-    end_s = (end_scores * inv_t).astype(np.float32, copy=False)
-    trans_s = (transitions * inv_t).astype(np.float32, copy=False)
+    emit_b = (emissions * inv_t).astype(np.float32, copy=False)
+    start_b = (start_scores * inv_t).astype(np.float32, copy=False)
+    end_b = (end_scores * inv_t).astype(np.float32, copy=False)
+    trans_b = (transitions * inv_t).astype(np.float32, copy=False)
 
+    if min_tm_duration_aa > 1:
+        emit_s = emit_b[:, exp_to_base]
+        start_s = start_b[exp_to_base]
+        end_s = end_b[exp_to_base]
+        trans_s = trans_b[np.ix_(exp_to_base, exp_to_base)]
+    else:
+        emit_s, start_s, end_s, trans_s = emit_b, start_b, end_b, trans_b
+
+    seq_len, num_states = emit_s.shape
     zeros_s = np.zeros((num_states,), dtype=np.float32)
     alpha = np.zeros((seq_len, num_states), dtype=np.float32)
     alpha_v = np.zeros((seq_len, num_states), dtype=np.bool_)
 
-    alpha_v[0] = start_allowed
-    alpha[0] = np.where(start_allowed, start_s + emit_s[0], zeros_s)
+    alpha_v[0] = s_al
+    alpha[0] = np.where(s_al, start_s + emit_s[0], zeros_s)
     for t in range(1, seq_len):
         cand = alpha[t - 1][:, None] + trans_s + emit_s[t][None, :]
-        cand_v = alpha_v[t - 1][:, None] & trans_allowed
+        cand_v = alpha_v[t - 1][:, None] & t_al
         alpha[t], alpha_v[t] = _numpy_masked_lse_axis(cand, cand_v, axis=0)
 
-    last_v = alpha_v[seq_len - 1] & end_allowed
+    last_v = alpha_v[seq_len - 1] & e_al
     log_z_arr, end_any = _numpy_masked_lse_axis(alpha[seq_len - 1] + end_s, last_v, axis=0)
     if not bool(end_any):
         raise ValueError("No legal end state reachable during pure-NumPy Forward-Backward")
     log_z = float(log_z_arr)
 
-    post = np.zeros((seq_len, num_states), dtype=np.float32)
+    post_exp = np.zeros((seq_len, num_states), dtype=np.float32)
     beta_next = zeros_s
     beta_next_v = np.zeros((num_states,), dtype=np.bool_)
     for t in range(seq_len - 1, -1, -1):
         if t == seq_len - 1:
-            beta_cur = np.where(end_allowed, end_s, zeros_s)
-            beta_cur_v = end_allowed
+            beta_cur = np.where(e_al, end_s, zeros_s)
+            beta_cur_v = e_al
         else:
             cand_b = trans_s + (emit_s[t + 1] + beta_next)[None, :]
-            cand_bv = trans_allowed & beta_next_v[None, :]
+            cand_bv = t_al & beta_next_v[None, :]
             beta_cur, beta_cur_v = _numpy_masked_lse_axis(cand_b, cand_bv, axis=1)
 
         st_v = alpha_v[t] & beta_cur_v
@@ -895,11 +1021,227 @@ def _numpy_crf_marginals(
             shifted = np.where(st_v, safe_joint - row_max, _NEG_INF_F32)
             weights = np.where(st_v, np.exp(shifted), zeros_s)
             row_sum = np.maximum(np.sum(weights), np.float32(1.0e-38))
-            post[t] = np.where(st_v, weights / row_sum, zeros_s)
+            post_exp[t] = np.where(st_v, weights / row_sum, zeros_s)
         beta_next = beta_cur
         beta_next_v = beta_cur_v
 
-    return post, log_z
+    if min_tm_duration_aa <= 1:
+        return post_exp, log_z
+
+    post_base = np.zeros((seq_len, num_base), dtype=np.float32)
+    for e_idx, b_idx in enumerate(exp_to_base.tolist()):
+        post_base[:, b_idx] += post_exp[:, e_idx]
+    return post_base, log_z
+
+
+def _numpy_forward_log_z_only(
+    emit_s: np.ndarray,
+    start_s: np.ndarray,
+    end_s: np.ndarray,
+    trans_s: np.ndarray,
+    s_al: np.ndarray,
+    e_al: np.ndarray,
+    t_al: np.ndarray,
+) -> tuple[float, bool]:
+    seq_len, num_states = emit_s.shape
+    zeros_s = np.zeros((num_states,), dtype=np.float32)
+    prev_v = s_al.copy()
+    prev_a = np.where(prev_v, start_s + emit_s[0], zeros_s)
+    for t in range(1, seq_len):
+        cand = prev_a[:, None] + trans_s + emit_s[t][None, :]
+        cand_v = prev_v[:, None] & t_al
+        prev_a, prev_v = _numpy_masked_lse_axis(cand, cand_v, axis=0)
+    last_v = prev_v & e_al
+    lz, valid = _numpy_masked_lse_axis(prev_a + end_s, last_v, axis=0)
+    return float(lz), bool(valid)
+
+
+def _numpy_is_canonical_subgraph(header: PvtopoHeader) -> bool:
+    if (header.legal_end_mask & ~_CANONICAL_LEGAL_END_MASK) != 0:
+        return False
+    for mask, cmask in zip(header.next_state_masks, _CANONICAL_NEXT_STATE_MASKS):
+        if (mask & ~cmask) != 0:
+            return False
+    return True
+
+
+def _numpy_class_automaton_spec(
+    start_allowed: np.ndarray,
+    end_allowed: np.ndarray,
+    trans_allowed: np.ndarray,
+    min_tm_duration_aa: int,
+    protein_class: TopoProteinClass,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _subset(states: list[int], allowed_starts: set[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        k = len(states)
+        s_m = np.array([bool(start_allowed[b]) and (b in allowed_starts) for b in states], dtype=np.bool_)
+        e_m = np.array([bool(end_allowed[b]) for b in states], dtype=np.bool_)
+        t_m = np.zeros((k, k), dtype=np.bool_)
+        for i, u in enumerate(states):
+            for j, v in enumerate(states):
+                if bool(trans_allowed[u, v]):
+                    t_m[i, j] = True
+        return np.asarray(states, dtype=np.int64), s_m, e_m, t_m
+
+    if protein_class is TopoProteinClass.GLOBULAR:
+        return _subset([0, 1, 2, 3], {0, 1, 2, 3})
+    if protein_class is TopoProteinClass.SEC_SPI:
+        return _subset([4, 1, 2], {4})
+    if protein_class is TopoProteinClass.SEC_SPII:
+        return _subset([5, 1], {5})
+    if protein_class is TopoProteinClass.TAT:
+        return _subset([6, 1], {6})
+    if protein_class is TopoProteinClass.MTP:
+        return _subset([7, 0, 1], {7})
+    if protein_class is TopoProteinClass.CTP:
+        return _subset([8, 0, 1], {8})
+    if protein_class is TopoProteinClass.ALPHA_TM:
+        d_min = int(min_tm_duration_aa)
+        pre_bases = [0, 1, 4, 5, 6, 7, 8]
+        e2b: list[int] = list(pre_bases)
+        pre_idx = {b: i for i, b in enumerate(pre_bases)}
+        tm9_idx: list[int] = []
+        for _ in range(d_min):
+            tm9_idx.append(len(e2b))
+            e2b.append(_ALPHA_TM_IN_TO_OUT)
+        tm10_idx: list[int] = []
+        for _ in range(d_min):
+            tm10_idx.append(len(e2b))
+            e2b.append(_ALPHA_TM_OUT_TO_IN)
+        post0 = len(e2b)
+        e2b.append(0)
+        post1 = len(e2b)
+        e2b.append(1)
+        post_idx = {0: post0, 1: post1}
+
+        n_st = len(e2b)
+        s_m = np.zeros((n_st,), dtype=np.bool_)
+        e_m = np.zeros((n_st,), dtype=np.bool_)
+        t_m = np.zeros((n_st, n_st), dtype=np.bool_)
+
+        for b, idx in pre_idx.items():
+            s_m[idx] = bool(start_allowed[b])
+        s_m[tm9_idx[0]] = bool(start_allowed[_ALPHA_TM_IN_TO_OUT])
+        s_m[tm10_idx[0]] = bool(start_allowed[_ALPHA_TM_OUT_TO_IN])
+        e_m[tm9_idx[-1]] = bool(end_allowed[_ALPHA_TM_IN_TO_OUT])
+        e_m[tm10_idx[-1]] = bool(end_allowed[_ALPHA_TM_OUT_TO_IN])
+        e_m[post0] = bool(end_allowed[0])
+        e_m[post1] = bool(end_allowed[1])
+
+        for u_b, u_i in pre_idx.items():
+            for v_b, v_i in pre_idx.items():
+                if bool(trans_allowed[u_b, v_b]):
+                    t_m[u_i, v_i] = True
+            if bool(trans_allowed[u_b, _ALPHA_TM_IN_TO_OUT]):
+                t_m[u_i, tm9_idx[0]] = True
+            if bool(trans_allowed[u_b, _ALPHA_TM_OUT_TO_IN]):
+                t_m[u_i, tm10_idx[0]] = True
+        for tm_b, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_idx), (_ALPHA_TM_OUT_TO_IN, tm10_idx)):
+            if bool(trans_allowed[tm_b, tm_b]):
+                for k in range(d_min - 1):
+                    t_m[steps[k], steps[k + 1]] = True
+                t_m[steps[-1], steps[-1]] = True
+            for v_b, v_i in post_idx.items():
+                if bool(trans_allowed[tm_b, v_b]):
+                    t_m[steps[-1], v_i] = True
+        for u_b, u_i in post_idx.items():
+            for v_b, v_i in post_idx.items():
+                if bool(trans_allowed[u_b, v_b]):
+                    t_m[u_i, v_i] = True
+            if bool(trans_allowed[u_b, _ALPHA_TM_IN_TO_OUT]):
+                t_m[u_i, tm9_idx[0]] = True
+            if bool(trans_allowed[u_b, _ALPHA_TM_OUT_TO_IN]):
+                t_m[u_i, tm10_idx[0]] = True
+        return np.asarray(e2b, dtype=np.int64), s_m, e_m, t_m
+
+    # BetaOmp 1-bit has_seen_beta product automaton
+    e2b = [2, 3, 4, 11, 12, 2, 3]
+    pre_idx = {2: 0, 3: 1, 4: 2}
+    beta_idx = {11: 3, 12: 4}
+    post_idx = {2: 5, 3: 6}
+    n_st = len(e2b)
+    s_m = np.zeros((n_st,), dtype=np.bool_)
+    e_m = np.zeros((n_st,), dtype=np.bool_)
+    t_m = np.zeros((n_st, n_st), dtype=np.bool_)
+    for b, idx in pre_idx.items():
+        s_m[idx] = bool(start_allowed[b])
+    for b, idx in beta_idx.items():
+        s_m[idx] = bool(start_allowed[b])
+        e_m[idx] = bool(end_allowed[b])
+    for b, idx in post_idx.items():
+        e_m[idx] = bool(end_allowed[b])
+    for u_b, u_i in pre_idx.items():
+        for v_b, v_i in pre_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+        for v_b, v_i in beta_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+    for u_b, u_i in beta_idx.items():
+        for v_b, v_i in beta_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+        for v_b, v_i in post_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+    for u_b, u_i in post_idx.items():
+        for v_b, v_i in post_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+        for v_b, v_i in beta_idx.items():
+            if bool(trans_allowed[u_b, v_b]):
+                t_m[u_i, v_i] = True
+    return np.asarray(e2b, dtype=np.int64), s_m, e_m, t_m
+
+
+def _numpy_crf_class_posteriors(
+    emissions: np.ndarray,
+    start_scores: np.ndarray,
+    end_scores: np.ndarray,
+    transitions: np.ndarray,
+    start_allowed: np.ndarray,
+    end_allowed: np.ndarray,
+    trans_allowed: np.ndarray,
+    *,
+    header: PvtopoHeader,
+    temperature: float,
+) -> np.ndarray:
+    if not _numpy_is_canonical_subgraph(header):
+        raise ValueError(
+            "Pure-NumPy class posteriors require a graph-disjoint subgraph of CrfGrammar.canonical()"
+        )
+    inv_t = np.float32(1.0 / temperature)
+    emit_b = (emissions * inv_t).astype(np.float32, copy=False)
+    start_b = (start_scores * inv_t).astype(np.float32, copy=False)
+    end_b = (end_scores * inv_t).astype(np.float32, copy=False)
+    trans_b = (transitions * inv_t).astype(np.float32, copy=False)
+
+    log_zs = np.zeros((len(TopoProteinClass),), dtype=np.float32)
+    valids = np.zeros((len(TopoProteinClass),), dtype=np.bool_)
+    for cls in TopoProteinClass:
+        e2b, s_m, e_m, t_m = _numpy_class_automaton_spec(
+            start_allowed, end_allowed, trans_allowed, header.min_tm_duration_aa, cls
+        )
+        lz, ok = _numpy_forward_log_z_only(
+            emit_b[:, e2b],
+            start_b[e2b],
+            end_b[e2b],
+            trans_b[np.ix_(e2b, e2b)],
+            s_m,
+            e_m,
+            t_m,
+        )
+        log_zs[int(cls)] = np.float32(lz)
+        valids[int(cls)] = ok
+
+    if not bool(np.any(valids)):
+        raise ValueError("No legal CRF path reachable during pure-NumPy class posterior calculation")
+    safe = np.where(valids, log_zs, _NEG_INF_F32)
+    max_lz = np.max(safe)
+    shifted = np.where(valids, safe - max_lz, _NEG_INF_F32)
+    weights = np.where(valids, np.exp(shifted), np.float32(0.0)).astype(np.float32, copy=False)
+    denom = np.maximum(np.sum(weights), np.float32(1.0e-38))
+    return (weights / denom).astype(np.float32, copy=False)
 
 
 def _predict_primary_class_from_path(path: list[int]) -> TopoProteinClass:
@@ -925,6 +1267,8 @@ class EnsembleInferenceOutput:
     state_posteriors_f32: np.ndarray  # [L, 13]
     predicted_class: TopoProteinClass
     temperature: float
+    class_posteriors_f32: np.ndarray  # [8]
+    class_confidence: float
 
 
 def numpy_infer_pvtopo(
@@ -972,6 +1316,7 @@ def numpy_infer_pvtopo(
         start_allowed,
         end_allowed,
         trans_allowed,
+        min_tm_duration_aa=header.min_tm_duration_aa,
     )
     temperature = float(header.temperatures_f32[regime_index])
     posteriors, log_z = _numpy_crf_marginals(
@@ -983,14 +1328,29 @@ def numpy_infer_pvtopo(
         end_allowed,
         trans_allowed,
         temperature=temperature,
+        min_tm_duration_aa=header.min_tm_duration_aa,
+    )
+    pred_class = _predict_primary_class_from_path(viterbi_path)
+    class_posteriors = _numpy_crf_class_posteriors(
+        emissions,
+        start_bar,
+        end_bar,
+        trans_bar,
+        start_allowed,
+        end_allowed,
+        trans_allowed,
+        header=header,
+        temperature=temperature,
     )
     return EnsembleInferenceOutput(
         emissions_f32=emissions,
         viterbi_path=viterbi_path,
         log_z=log_z,
         state_posteriors_f32=posteriors,
-        predicted_class=_predict_primary_class_from_path(viterbi_path),
+        predicted_class=pred_class,
         temperature=temperature,
+        class_posteriors_f32=class_posteriors,
+        class_confidence=float(class_posteriors[int(pred_class)]),
     )
 
 
@@ -1109,6 +1469,7 @@ def _extract_packed_a1_member_tensors(model: Any) -> tuple[dict[str, np.ndarray]
         "dilations": dilations + (0,) * (PVTOPO_MAX_BLOCKS - num_blocks),
         "layer_norm_eps": ln_eps,
         "grammar": grammar,
+        "min_tm_duration_aa": int(getattr(model, "min_tm_duration_aa", 1)),
     }
     return packed, meta
 
@@ -1182,8 +1543,10 @@ def export_pvtopo_from_models(
 
     payload_crc = crc32c(payload_buf)
     payload_sha = hashlib.sha256(payload_buf).digest()
+    min_tm_duration_aa = int(ref_meta["min_tm_duration_aa"])
+    wire_version = PVTOPO_VERSION_V2 if min_tm_duration_aa >= 2 else PVTOPO_VERSION_V1
     header = PvtopoHeader(
-        version=PVTOPO_VERSION,
+        version=wire_version,
         arch_id=PvtopoArchId.A1,
         payload_offset=PVTOPO_HEADER_BYTES,
         payload_bytes=payload_bytes,
@@ -1206,6 +1569,7 @@ def export_pvtopo_from_models(
         expand_ratio=ref_meta["expand_ratio"],
         layer_norm_eps=ref_meta["layer_norm_eps"],
         flags=0,
+        min_tm_duration_aa=min_tm_duration_aa,
     )
     header_bytes = header.pack()
     full_bytes = bytearray(PVTOPO_HEADER_BYTES + payload_bytes)
@@ -1251,13 +1615,23 @@ def pytorch_infer_ensemble(
     """Exact fp32 PyTorch Mean-Potential Product-of-Experts ensemble inference reference."""
     import torch
 
-    from .crf import crf_marginals_from_potentials, crf_viterbi_from_potentials
+    from .crf import (
+        crf_class_posteriors_from_potentials,
+        crf_marginals_from_potentials,
+        crf_viterbi_from_potentials,
+    )
 
     if not models:
         raise ValueError("models list must be non-empty")
     feats_t = torch.from_numpy(np.ascontiguousarray(features, dtype=np.float32)).unsqueeze(0)
     lengths_t = torch.tensor([features.shape[0]], dtype=torch.int64)
     grammar = models[0].crf.grammar
+    min_tm_duration_aa = int(getattr(models[0], "min_tm_duration_aa", 1))
+    for idx, model in enumerate(models[1:], start=1):
+        if int(getattr(model, "min_tm_duration_aa", 1)) != min_tm_duration_aa:
+            raise ValueError(
+                f"Ensemble member {idx} min_tm_duration_aa disagrees with member 0 ({min_tm_duration_aa})"
+            )
 
     with torch.no_grad():
         emit_sum = torch.zeros((1, features.shape[0], grammar.num_states), dtype=torch.float32)
@@ -1278,7 +1652,13 @@ def pytorch_infer_ensemble(
         trans_bar = trans_sum * inv_k
 
         paths = crf_viterbi_from_potentials(
-            emit_bar, start_bar, end_bar, trans_bar, lengths_t, grammar
+            emit_bar,
+            start_bar,
+            end_bar,
+            trans_bar,
+            lengths_t,
+            grammar,
+            min_tm_duration_aa=min_tm_duration_aa,
         )
         post_t, log_z_t = crf_marginals_from_potentials(
             emit_bar,
@@ -1288,16 +1668,31 @@ def pytorch_infer_ensemble(
             lengths_t,
             grammar,
             temperature=temperature,
+            min_tm_duration_aa=min_tm_duration_aa,
+        )
+        cls_post_t = crf_class_posteriors_from_potentials(
+            emit_bar,
+            start_bar,
+            end_bar,
+            trans_bar,
+            lengths_t,
+            grammar,
+            temperature=temperature,
+            min_tm_duration_aa=min_tm_duration_aa,
         )
 
     viterbi_path = paths[0]
+    pred_class = _predict_primary_class_from_path(viterbi_path)
+    cls_post_np = cls_post_t[0].cpu().numpy().astype(np.float32, copy=True)
     return EnsembleInferenceOutput(
         emissions_f32=emit_bar[0].cpu().numpy().astype(np.float32, copy=True),
         viterbi_path=viterbi_path,
         log_z=float(log_z_t[0].item()),
         state_posteriors_f32=post_t[0].cpu().numpy().astype(np.float32, copy=True),
-        predicted_class=_predict_primary_class_from_path(viterbi_path),
+        predicted_class=pred_class,
         temperature=float(temperature),
+        class_posteriors_f32=cls_post_np,
+        class_confidence=float(cls_post_np[int(pred_class)]),
     )
 
 
@@ -1310,6 +1705,8 @@ def _encode_ref_output(out: EnsembleInferenceOutput) -> dict[str, Any]:
         "state_posteriors": out.state_posteriors_f32.tolist(),
         "predicted_class": int(out.predicted_class),
         "predicted_class_name": out.predicted_class.display_name,
+        "class_posteriors": out.class_posteriors_f32.tolist(),
+        "class_confidence": out.class_confidence,
     }
 
 
@@ -1653,6 +2050,21 @@ def verify_golden_parity_fixture_numpy(
                         f"Parity tolerance {max_tol} exceeded on {cid} ({prefix}): "
                         f"d_emit={d_emit:.3e}, d_log_z={d_log_z:.3e}, d_post={d_post:.3e}"
                     )
+                if "class_posteriors" in ref:
+                    ref_cls = np.asarray(ref["class_posteriors"], dtype=np.float32)
+                    d_cls = float(np.max(np.abs(got.class_posteriors_f32 - ref_cls)))
+                    if d_cls >= max_tol:
+                        raise AssertionError(
+                            f"Class posterior parity tolerance {max_tol} exceeded on {cid} ({prefix}): "
+                            f"d_cls={d_cls:.3e}"
+                        )
+                if "class_confidence" in ref:
+                    d_conf = abs(got.class_confidence - float(ref["class_confidence"]))
+                    if d_conf >= max_tol:
+                        raise AssertionError(
+                            f"Class confidence parity tolerance {max_tol} exceeded on {cid} ({prefix}): "
+                            f"d_conf={d_conf:.3e}"
+                        )
                 if got.viterbi_path != list(ref["viterbi_path"]):
                     raise AssertionError(f"Viterbi path mismatch on {cid} ({prefix})")
                 if int(got.predicted_class) != int(ref["predicted_class"]):

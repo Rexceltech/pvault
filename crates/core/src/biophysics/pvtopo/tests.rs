@@ -396,6 +396,8 @@ struct GoldenRef {
     log_z: f32,
     state_posteriors: Vec<Vec<f32>>,
     predicted_class: u8,
+    #[serde(default)]
+    class_confidence: Option<f32>,
 }
 
 fn locate_golden_dir() -> Option<PathBuf> {
@@ -424,6 +426,7 @@ fn verify_model_against_golden(
     let mut max_emit_err = 0.0_f32;
     let mut max_logz_err = 0.0_f32;
     let mut max_post_err = 0.0_f32;
+    let mut max_conf_err = 0.0_f32;
 
     for case in cases {
         let msa_flat: Vec<f32> = case
@@ -474,6 +477,16 @@ fn verify_model_against_golden(
             "{label} {} predicted_class mismatch",
             case.case_id
         );
+        if let Some(gold_conf) = gold.class_confidence {
+            let conf_err = (pred.class_confidence - gold_conf).abs();
+            max_conf_err = max_conf_err.max(conf_err);
+            assert!(
+                conf_err < 1e-4,
+                "{label} {} class_confidence err {conf_err} >= 1e-4 (got {}, ref {gold_conf})",
+                case.case_id,
+                pred.class_confidence
+            );
+        }
 
         let lz_err = (pred.log_z - gold.log_z).abs();
         max_logz_err = max_logz_err.max(lz_err);
@@ -506,7 +519,7 @@ fn verify_model_against_golden(
     }
 
     eprintln!(
-        "[PVTOPO01 GOLDEN PARITY PASS] {label}: cases={}/{}, max |Δ emissions|={max_emit_err:.3e}, max |Δ log_z|={max_logz_err:.3e}, max |Δ posteriors|={max_post_err:.3e}",
+        "[PVTOPO01 GOLDEN PARITY PASS] {label}: cases={}/{}, max |Δ emissions|={max_emit_err:.3e}, max |Δ log_z|={max_logz_err:.3e}, max |Δ posteriors|={max_post_err:.3e}, max |Δ class_conf|={max_conf_err:.3e}",
         cases.len(),
         cases.len()
     );
@@ -568,4 +581,356 @@ fn pvtopo_scratch_shrink_if_oversized_preserves_determinism() {
     assert_eq!(after_shrink.state_path, from_fresh.state_path);
     assert_eq!(after_shrink.emissions, from_fresh.emissions);
     assert_eq!(after_shrink.state_posteriors, from_fresh.state_posteriors);
+    assert!((after_shrink.class_confidence - from_fresh.class_confidence).abs() < 1e-6);
+}
+
+#[test]
+fn v1_and_v2_header_min_tm_duration_validation_fails_closed() {
+    // Valid v1: byte 160 == 0 -> runtime min_tm_duration_aa == 1
+    let v1 = tiny_buf(1);
+    let v1_view = v1.as_view().expect("v1 valid");
+    assert_eq!(v1_view.config().format_version, PVTOPO_VERSION_V1);
+    assert_eq!(v1_view.config().min_tm_duration_aa, 1);
+
+    // Corrupted v1: byte 160 != 0 -> InvalidMinTmDuration
+    let mut bad_v1 = v1.clone();
+    bad_v1.as_bytes_mut()[160] = 10;
+    let crc = compute_header_crc32c(&bad_v1.as_bytes()[..PVTOPO_HEADER_BYTES]);
+    bad_v1.as_bytes_mut()[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        bad_v1.validate(),
+        Err(PvTopoError::InvalidMinTmDuration {
+            version: 1,
+            value: 10
+        })
+    ));
+
+    // Valid v2: min_tm_duration_aa = 10
+    let v2 = build_synthetic_a1_pvtopo_buf_v2(
+        2,
+        16,
+        2,
+        &[1, 2],
+        [0.95, 0.92, 0.88, 0.85],
+        PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    )
+    .expect("build synthetic v2");
+    let v2_view = v2.as_view().expect("v2 valid");
+    assert_eq!(v2_view.config().format_version, PVTOPO_VERSION_V2);
+    assert_eq!(v2_view.config().min_tm_duration_aa, 10);
+
+    // Invalid v2: min_tm_duration_aa = 0 or 33 -> InvalidMinTmDuration
+    for bad_d in [0u8, PVTOPO_MAX_MIN_TM_DURATION_AA + 1] {
+        let mut bad_v2 = v2.clone();
+        bad_v2.as_bytes_mut()[160] = bad_d;
+        let crc = compute_header_crc32c(&bad_v2.as_bytes()[..PVTOPO_HEADER_BYTES]);
+        bad_v2.as_bytes_mut()[60..64].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            bad_v2.validate(),
+            Err(PvTopoError::InvalidMinTmDuration {
+                version: 2,
+                value
+            }) if value == bad_d
+        ));
+    }
+
+    // Invalid v2: reserved[95] (byte 161) non-zero -> NonZeroReservedBytes
+    let mut bad_res = v2.clone();
+    bad_res.as_bytes_mut()[161] = 1;
+    let crc = compute_header_crc32c(&bad_res.as_bytes()[..PVTOPO_HEADER_BYTES]);
+    bad_res.as_bytes_mut()[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        bad_res.validate(),
+        Err(PvTopoError::NonZeroReservedBytes)
+    ));
+}
+
+fn path_has_valid_alpha_tm_duration(path: &[usize], min_d: usize) -> bool {
+    let mut i = 0usize;
+    while i < path.len() {
+        let st = path[i];
+        if st == CrfState::AlphaTmInToOut.index() || st == CrfState::AlphaTmOutToIn.index() {
+            let start = i;
+            while i < path.len() && path[i] == st {
+                i += 1;
+            }
+            if i - start < min_d {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn classify_path_idx(path: &[usize]) -> usize {
+    if path.iter().any(|&s| s == 11 || s == 12) {
+        return TopoProteinClass::BetaOmp as usize;
+    }
+    if path.iter().any(|&s| s == 9 || s == 10) {
+        return TopoProteinClass::AlphaTm as usize;
+    }
+    match path.first().copied() {
+        Some(4) => TopoProteinClass::SecSpi as usize,
+        Some(5) => TopoProteinClass::SecSpii as usize,
+        Some(6) => TopoProteinClass::Tat as usize,
+        Some(7) => TopoProteinClass::Mtp as usize,
+        Some(8) => TopoProteinClass::Ctp as usize,
+        _ => TopoProteinClass::Globular as usize,
+    }
+}
+
+fn brute_force_crf_reference_with_duration(
+    emissions: &[[f32; S]],
+    potentials: CrfPotentials<'_>,
+    grammar: &PvTopoGrammar,
+    min_d: usize,
+    temp: f32,
+) -> (Vec<usize>, f64, Vec<[f64; S]>, [f64; 8]) {
+    let seq_len = emissions.len();
+    let total = S.pow(u32::try_from(seq_len).expect("small L"));
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_path = Vec::new();
+    let mut scaled_scores = Vec::new();
+    let mut legal_paths = Vec::new();
+    let mut cur = vec![0usize; seq_len];
+
+    for mut code in 0..total {
+        for slot in cur.iter_mut().rev() {
+            *slot = code % S;
+            code /= S;
+        }
+        if !grammar.start_allowed(cur[0]) || !grammar.end_allowed(cur[seq_len - 1]) {
+            continue;
+        }
+        if (1..seq_len).any(|t| !grammar.trans_allowed(cur[t - 1], cur[t])) {
+            continue;
+        }
+        if !path_has_valid_alpha_tm_duration(&cur, min_d) {
+            continue;
+        }
+        let mut sc = f64::from(potentials.start[cur[0]]) + f64::from(emissions[0][cur[0]]);
+        for t in 1..seq_len {
+            sc += f64::from(potentials.transitions[cur[t - 1]][cur[t]])
+                + f64::from(emissions[t][cur[t]]);
+        }
+        sc += f64::from(potentials.end[cur[seq_len - 1]]);
+        if sc > best_score {
+            best_score = sc;
+            best_path.clone_from(&cur);
+        }
+        scaled_scores.push(sc / f64::from(temp));
+        legal_paths.push(cur.clone());
+    }
+
+    let max_sc = scaled_scores
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let z_sum: f64 = scaled_scores.iter().map(|&v| (v - max_sc).exp()).sum();
+    let ref_log_z = max_sc + z_sum.ln();
+    let mut ref_post = vec![[0.0_f64; S]; seq_len];
+    let mut ref_cls = [0.0_f64; 8];
+    for (p, &sc) in legal_paths.iter().zip(&scaled_scores) {
+        let prob = (sc - ref_log_z).exp();
+        ref_cls[classify_path_idx(p)] += prob;
+        for (t, &st) in p.iter().enumerate() {
+            ref_post[t][st] += prob;
+        }
+    }
+    (best_path, ref_log_z, ref_post, ref_cls)
+}
+
+#[test]
+fn semi_markov_crf_and_class_posteriors_match_bruteforce_for_d2_and_d3() {
+    let grammar = PvTopoGrammar::CANONICAL;
+    let mut start_s = [0.0_f32; S];
+    let mut end_s = [0.0_f32; S];
+    let mut trans_s = [[0.0_f32; S]; S];
+    for (u, row) in trans_s.iter_mut().enumerate() {
+        if grammar.start_allowed(u) {
+            start_s[u] = ((u as f32) * 0.17 - 0.5).sin();
+        }
+        if grammar.end_allowed(u) {
+            end_s[u] = ((u as f32) * 0.23 - 0.2).cos();
+        }
+        for (v, dst) in row.iter_mut().enumerate() {
+            if grammar.trans_allowed(u, v) {
+                *dst = (((u * 7 + v * 5) as f32) * 0.19).sin() * 0.55;
+            }
+        }
+    }
+    let potentials = CrfPotentials {
+        start: &start_s,
+        end: &end_s,
+        transitions: &trans_s,
+    };
+    let mut scratch = CrfScratch::default();
+
+    for min_d in [1usize, 2usize, 3usize] {
+        let seq_len = 5usize;
+        let mut emissions = vec![[0.0_f32; S]; seq_len];
+        for (t, row) in emissions.iter_mut().enumerate() {
+            for (s, val) in row.iter_mut().enumerate() {
+                *val = (((t * 13 + s * 9 + min_d * 3) as f32) * 0.29).cos() * 0.85;
+            }
+        }
+        let temp = 0.91_f32;
+        let (ref_path, ref_lz, ref_post, ref_cls) =
+            brute_force_crf_reference_with_duration(&emissions, potentials, &grammar, min_d, temp);
+
+        let lattice = CrfLattice::with_min_tm_duration(potentials, &grammar, min_d);
+        let got_path = crf_viterbi_decode_lattice(&emissions, &lattice, &mut scratch).expect("vit");
+        let (got_post, got_lz) =
+            crf_forward_backward_lattice(&emissions, &lattice, temp, &mut scratch).expect("fb");
+        let got_cls = crf_class_posteriors(&emissions, &lattice, temp).expect("cls");
+        let (cls_lz, cls_v) = crf_class_log_partitions(&emissions, &lattice, temp).expect("cls_lz");
+
+        let got_idx: Vec<usize> = got_path.iter().map(|s| s.index()).collect();
+        assert_eq!(got_idx, ref_path, "Viterbi mismatch for D={min_d}");
+        assert!(
+            (f64::from(got_lz) - ref_lz).abs() < 1e-4,
+            "log_z mismatch for D={min_d}: got={got_lz}, ref={ref_lz}"
+        );
+        for t in 0..seq_len {
+            let row_sum: f32 = got_post[t].iter().sum();
+            assert!((row_sum - 1.0).abs() < 1e-5);
+            for s in 0..S {
+                let err = (f64::from(got_post[t][s]) - ref_post[t][s]).abs();
+                assert!(
+                    err < 1e-5,
+                    "posterior mismatch D={min_d} t={t} s={s}: got={}, ref={}",
+                    got_post[t][s],
+                    ref_post[t][s]
+                );
+            }
+        }
+        let cls_sum: f32 = got_cls.iter().sum();
+        assert!((cls_sum - 1.0).abs() < 1e-5, "class posterior sum != 1");
+        for c in 0..8 {
+            let err = (f64::from(got_cls[c]) - ref_cls[c]).abs();
+            assert!(
+                err < 1e-5,
+                "class posterior mismatch D={min_d} c={c}: got={}, ref={}",
+                got_cls[c],
+                ref_cls[c]
+            );
+        }
+        // Verify exact partition identity LSE(log Z_c) == log Z_all.
+        let max_clz = cls_lz
+            .iter()
+            .zip(cls_v.iter())
+            .filter(|&(_, &v)| v)
+            .map(|(&z, _)| f64::from(z))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let sum_exp: f64 = cls_lz
+            .iter()
+            .zip(cls_v.iter())
+            .filter(|&(_, &v)| v)
+            .map(|(&z, _)| (f64::from(z) - max_clz).exp())
+            .sum();
+        let lse_cls = max_clz + sum_exp.ln();
+        assert!(
+            (lse_cls - f64::from(got_lz)).abs() < 1e-4,
+            "LSE(log_z_class)={lse_cls} != log_z_all={got_lz}"
+        );
+    }
+}
+
+#[test]
+fn semi_markov_d10_blocks_short_tm_spikes_and_preserves_partition_identity() {
+    let grammar = PvTopoGrammar::CANONICAL;
+    let start_s = [0.0_f32; S];
+    let end_s = [0.0_f32; S];
+    let mut trans_s = [[0.0_f32; S]; S];
+    for (u, row) in trans_s.iter_mut().enumerate() {
+        for (v, dst) in row.iter_mut().enumerate() {
+            if grammar.trans_allowed(u, v) {
+                *dst = if u == v { 0.25 } else { -0.25 };
+            }
+        }
+    }
+    let potentials = CrfPotentials {
+        start: &start_s,
+        end: &end_s,
+        transitions: &trans_s,
+    };
+    let lattice = CrfLattice::with_min_tm_duration(potentials, &grammar, 10);
+    let mut scratch = CrfScratch::default();
+
+    // 1. Adversarial 1-aa, 5-aa, and 9-aa massive +50.0 TM spikes MUST NEVER emit a <10-aa helix.
+    for spike_len in [1usize, 5usize, 9usize] {
+        let mut emit = vec![[-10.0_f32; S]; 60];
+        for row in &mut emit[..20] {
+            row[CrfState::Outside.index()] = 4.0;
+            row[CrfState::Inside.index()] = 1.0;
+        }
+        for row in &mut emit[20..20 + spike_len] {
+            row[CrfState::AlphaTmOutToIn.index()] = 50.0;
+            row[CrfState::Inside.index()] = 0.0;
+            row[CrfState::Outside.index()] = 0.0;
+        }
+        for row in &mut emit[20 + spike_len..] {
+            row[CrfState::Inside.index()] = 4.0;
+            row[CrfState::Outside.index()] = 1.0;
+        }
+        let path = crf_viterbi_decode_lattice(&emit, &lattice, &mut scratch).expect("vit");
+        let meta = decode_path_metadata(
+            &path,
+            &crf_class_posteriors(&emit, &lattice, 1.0).expect("cls"),
+        );
+        for span in &meta.alpha_tm_spans {
+            let span_len = usize::from(span.end_1based - span.start_1based + 1);
+            assert!(
+                span_len >= 10,
+                "D=10 violated for spike_len={spike_len}: decoded span len {span_len}"
+            );
+        }
+    }
+
+    // 2. A true 10-aa spike decodes cleanly as an exact >= 10-aa TM helix.
+    let mut emit10 = vec![[-10.0_f32; S]; 60];
+    for row in &mut emit10[..20] {
+        row[CrfState::Outside.index()] = 4.0;
+    }
+    for row in &mut emit10[20..30] {
+        row[CrfState::AlphaTmOutToIn.index()] = 20.0;
+    }
+    for row in &mut emit10[30..] {
+        row[CrfState::Inside.index()] = 4.0;
+    }
+    let path10 = crf_viterbi_decode_lattice(&emit10, &lattice, &mut scratch).expect("vit10");
+    let cls10 = crf_class_posteriors(&emit10, &lattice, 1.0).expect("cls10");
+    let meta10 = decode_path_metadata(&path10, &cls10);
+    assert_eq!(meta10.primary_class, TopoProteinClass::AlphaTm);
+    assert_eq!(meta10.alpha_tm_spans.len(), 1);
+    assert!(meta10.alpha_tm_spans[0].end_1based - meta10.alpha_tm_spans[0].start_1based + 1 >= 10);
+    assert!(meta10.class_confidence > 0.99);
+
+    // 3. Short sequences L < D (including L = 1) have P(AlphaTm) == 0.0 and valid simplex sum == 1.0.
+    for short_len in [1usize, 5usize, 9usize] {
+        let emit_s = vec![[0.1_f32; S]; short_len];
+        let cls = crf_class_posteriors(&emit_s, &lattice, 1.0).expect("short cls");
+        assert_eq!(cls[TopoProteinClass::AlphaTm as usize], 0.0);
+        let sum: f32 = cls.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "short L={short_len} sum={sum}");
+    }
+
+    // 4. Non-canonical custom grammar fails closed in crf_class_posteriors.
+    let mut bad_cross = PvTopoGrammar::CANONICAL;
+    bad_cross.next_state_masks[9] |= 1 << 11; // illegal AlphaTm -> BetaOmp cross edge
+    let bad_lat = CrfLattice::with_min_tm_duration(potentials, &bad_cross, 10);
+    assert!(matches!(
+        crf_class_posteriors(&emit10, &bad_lat, 1.0),
+        Err(PvTopoError::InvalidGrammarMask(_))
+    ));
+
+    let mut bad_end = PvTopoGrammar::CANONICAL;
+    bad_end.legal_end_mask |= 1 << 4; // illegal SecSpi end state
+    let bad_end_lat = CrfLattice::with_min_tm_duration(potentials, &bad_end, 10);
+    assert!(matches!(
+        crf_class_posteriors(&emit10, &bad_end_lat, 1.0),
+        Err(PvTopoError::InvalidGrammarMask(_))
+    ));
 }

@@ -17,8 +17,8 @@ use pvault_storage::p3d::writer::StructureVaultWriter;
 use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
 use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
 use pvault_topo_train::crf_labels::{
-    CrfMaskBuildSpec, SortingPrefixSpec, Span1Based, build_crf_label_masks,
-    verify_label_mask_satisfiable,
+    CrfMaskBuildSpec, SilverSlabNonTmPolicy, SortingPrefixSpec, Span1Based, build_crf_label_masks,
+    verify_label_mask_satisfiable, verify_label_mask_satisfiable_with_min_tm_duration,
 };
 use pvault_topo_train::features_3d::{
     AfdbV2FeatureInputs, ProjectedChainSlab, compute_in_slab_ss_fractions,
@@ -27,7 +27,8 @@ use pvault_topo_train::features_3d::{
 };
 use pvault_topo_train::features_msa::summarize_flat_msa;
 use pvault_topo_train::folds::{FoldCandidateKey, assign_cluster_stratified_folds};
-use pvault_topo_train::quarantine::QuarantineIndex;
+use pvault_topo_train::quarantine::{QuarantineHitReason, QuarantineIndex};
+use pvault_topo_train::quarantine_homolog::LocalHomologScratch;
 use pvault_topo_train::shard_io::{
     ExtractedProteinItem, PvtshdShardBuilder, PvtshdShardView, StagedShardSet, TopoTrainManifest,
     verify_staged_shards_zero_leakage,
@@ -123,6 +124,8 @@ fn test_crf_13state_disjoint_graph_bipartite_adjacent_intramem_and_anti_sp_poiso
         }],
         intramems: &[],
         slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 1,
     })
     .expect("immediate SecSpi->AlphaTmOutToIn must be satisfiable");
     assert!(verify_label_mask_satisfiable(&imm_res.label_masks));
@@ -168,6 +171,8 @@ fn test_crf_adjacent_tm_junctions_and_intramem_masks() {
             evidence: FtEvidenceTier::NonRule,
         }],
         slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 1,
     })
     .expect("adjacent TM + same-side INTRAMEM must be satisfiable");
     assert_eq!(adj_res.adjacent_tm_junctions_relaxed, 1);
@@ -198,6 +203,8 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         topo_doms: &[],
         intramems: &[],
         slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 1,
     })
     .expect("rule-only-SP BetaOMP must be satisfiable");
     assert!(beta_res.n_term_sorting_marginalized);
@@ -225,6 +232,8 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         topo_doms: &[],
         intramems: &[],
         slab_observed: Some(&obs_afdb),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 1,
     })
     .expect("AFDB slab unobserved N-term");
     assert!(afdb_slab_res.n_term_sorting_marginalized);
@@ -252,6 +261,8 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         topo_doms: &[],
         intramems: &[],
         slab_observed: Some(&obs_internal),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 1,
     })
     .expect("internal unobserved span");
     assert!(!int_slab_res.n_term_sorting_marginalized);
@@ -823,7 +834,7 @@ fn build_synthetic_e2e_fixture(dir: &Path) -> SyntheticEndToEndFixture {
     let seq_glob = make_seq("ACDEFGHIKLMNPQRSTVWY", 85);
     let seq_sp = make_seq("MKLLLLLLLLLLLLLAAAQEDKRS", 90);
     let seq_tm_nonrule = make_seq("MDKRSQAAALLLLLLLLLLLLLLLIIIVVVGGKRSQ", 95);
-    let seq_q_acc = make_seq("MKKDEKRSQVVVAAALLLKKK", 82);
+    let seq_q_acc = make_seq("MHHWWFFYYCCPPGGNNTT", 82);
     let seq_q_hash_renamed = make_seq("MTTTTQQQQEEEERRRRDDDD", 84);
     let seq_q_sibling = seq_q_hash_renamed[..83].to_vec();
     let seq_rule_tm_plus_sp = make_seq("MKKLLLLLLAAASQDEKRSQVVV", 88);
@@ -929,7 +940,7 @@ fn write_synthetic_e2e_tsvs(
     .expect("write soluble.tsv");
 
     let exc_tsv = dir.join("oracle.tsv");
-    fs::write(&exc_tsv, "Entry\tSequence\nQ9ACC1\tMKKDEKRSQVVVAAALLLKKK\n").expect("write exc tsv");
+    fs::write(&exc_tsv, "Entry\tSequence\nQ9ACC1\tMHHWWFFYYCCPPGGNNTT\n").expect("write exc tsv");
     let exc_fasta = dir.join("oracle.3line.fasta");
     let ren_str = seq_to_string(seq_q_hash_renamed);
     let lbl_str = format!(">{}", "U".repeat(ren_str.len() - 1));
@@ -1830,9 +1841,10 @@ fn build_beta_mining_fixture(dir: &Path) -> BetaMiningFixture {
     let pvtax = build_synthetic_tax(dir);
     let (mut seq_afdb_beta, atoms_afdb, anc_afdb) = build_nerf_dssp_beta_barrel(20);
     seq_afdb_beta[0] = Residue::M;
-    let mut seq_oracle_p3d = seq_afdb_beta.clone();
+    let mut seq_oracle_p3d = deterministic_pseudo_seq(42_000, seq_afdb_beta.len());
+    seq_oracle_p3d[0] = Residue::M;
     seq_oracle_p3d[1] = Residue::Y;
-    let mut seq_p3d_sib = seq_afdb_beta.clone();
+    let mut seq_p3d_sib = seq_oracle_p3d.clone();
     seq_p3d_sib[1] = Residue::F;
     let seq_tsv_sib = make_seq("MKLLLLLLLLLLLLLAAAQEDKRST", 80);
 
@@ -2038,4 +2050,741 @@ fn test_strict_unannotated_beta_barrel_gate_rejects_pt_barrel_and_admits_multido
     assert!(!passes_strict_unannotated_beta_barrel_gate(&base_proj(
         h_pt, e_pt
     )));
+}
+
+fn deterministic_pseudo_seq(seed: u64, len: usize) -> Vec<Residue> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx = usize::try_from((state >> 32) % 20).expect("aa20");
+        out.push(Residue::ALL[idx]);
+    }
+    out
+}
+
+fn mutate_with_exact_identity(
+    src: &[Residue],
+    keep_num: usize,
+    keep_den: usize,
+    seed: u64,
+) -> Vec<Residue> {
+    let mut state = seed.wrapping_add(0xA5A5_5A5A);
+    let mut out = Vec::with_capacity(src.len());
+    for (i, &r) in src.iter().enumerate() {
+        if (i * keep_num) % keep_den < keep_num {
+            out.push(r);
+        } else {
+            // Substitute with a distinct amino acid (preferring conservative swaps so BLOSUM62 >= 20).
+            state = state
+                .wrapping_mul(2_862_933_555_777_941_757)
+                .wrapping_add(1);
+            let cur = r.as_usize();
+            let alt = (cur + 1 + usize::try_from((state >> 32) % 3).expect("alt")) % 20;
+            out.push(Residue::ALL[alt]);
+        }
+    }
+    out
+}
+
+fn conservative_non_identical_sub(r: Residue) -> Residue {
+    match r {
+        Residue::L | Residue::V => Residue::I,
+        Residue::I | Residue::M => Residue::L,
+        Residue::F | Residue::W => Residue::Y,
+        Residue::Y => Residue::F,
+        Residue::D => Residue::E,
+        Residue::E => Residue::D,
+        Residue::K => Residue::R,
+        Residue::R => Residue::K,
+        Residue::N | Residue::H => Residue::Q,
+        Residue::Q => Residue::N,
+        Residue::S => Residue::T,
+        Residue::T | Residue::A | Residue::C => Residue::S,
+        _ => Residue::A,
+    }
+}
+
+fn distinct_murphy10_sub(r: Residue) -> Residue {
+    match r {
+        Residue::A => Residue::S,
+        Residue::S | Residue::T => Residue::N,
+        Residue::E | Residue::D | Residue::N | Residue::Q => Residue::K,
+        Residue::K | Residue::R | Residue::H => Residue::Q,
+        Residue::F | Residue::Y | Residue::W => Residue::H,
+        _ => Residue::A,
+    }
+}
+
+#[test]
+fn test_axis5_local_homolog_quarantine_35_80_96pct_adversarial_and_nterm() {
+    let oracle_full = deterministic_pseudo_seq(101, 120);
+    // Hydrophobic TM-helix-rich oracle (diverse L/I/V/M/F/A/G/W/Y transmembrane core).
+    let oracle_tm: Vec<Residue> = "MKKDPQRAVLIFMVGAIWLYVFMAILGSKRDTNEQAVLIMFVWGYILMAVFGSRKDPQEN"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    // Signal-peptide oracle for N-terminal 70-aa check.
+    let oracle_sp = deterministic_pseudo_seq(303, 180);
+
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle_full)
+        .expect("add oracle_full");
+    q.add_oracle_sequence(&oracle_tm).expect("add oracle_tm");
+    q.add_oracle_sequence(&oracle_sp).expect("add oracle_sp");
+    q.build_homolog_index().expect("build homolog index");
+    assert_eq!(q.oracle_seq_count(), 3);
+
+    let mut scratch = LocalHomologScratch::default();
+
+    // 1. 95.9%-ID paralog (OmpA-like, 5 substitutions in 120 aa), different acc/hash/cluster.
+    let mut hom_96 = oracle_full.clone();
+    for pos in [10, 35, 60, 85, 110] {
+        hom_96[pos] = Residue::ALL[(hom_96[pos].as_usize() + 1) % 20];
+    }
+    assert_eq!(
+        q.check_candidate_with_seq("NEW96", 1, Some(9991), Some(9992), &hom_96, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "95.9%-ID paralog must be rejected by Axis 5"
+    );
+
+    // 2. 80%-ID fragment (60 aa embedded inside unrelated flanking domains).
+    let mut hom_80 = deterministic_pseudo_seq(701, 40);
+    hom_80.extend(mutate_with_exact_identity(&oracle_full[20..80], 4, 5, 17));
+    hom_80.extend(deterministic_pseudo_seq(702, 40));
+    assert_eq!(
+        q.check_candidate_with_seq("NEW80", 2, Some(9993), Some(9994), &hom_80, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "80%-ID local fragment must be rejected by Axis 5"
+    );
+
+    // 3. 35%-ID homolog over 60 aa (distinct acc/hash/cluster).
+    let mut hom_35 = deterministic_pseudo_seq(801, 30);
+    for (i, &r) in oracle_full[10..70].iter().enumerate() {
+        hom_35.push(if i % 20 < 7 {
+            r
+        } else {
+            conservative_non_identical_sub(r)
+        });
+    }
+    hom_35.extend(deterministic_pseudo_seq(802, 30));
+    assert_eq!(
+        q.check_candidate_with_seq("NEW35", 3, Some(9995), Some(9996), &hom_35, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "35%-ID homolog must be rejected by Axis 5"
+    );
+
+    // 4. Adversarial period-3 (33.3%-ID) 48-aa homolog with ZERO exact 4-mers (`1111`/`11011`/`1010101`)
+    // and ZERO contiguous Murphy-10 6-mers (caught by exact `1001001001` shape).
+    let mut hom_per3 = deterministic_pseudo_seq(901, 20);
+    for (i, &r) in oracle_full[20..68].iter().enumerate() {
+        hom_per3.push(if i % 3 == 0 {
+            r
+        } else {
+            distinct_murphy10_sub(r)
+        });
+    }
+    hom_per3.extend(deterministic_pseudo_seq(902, 20));
+    assert_eq!(
+        q.check_candidate_with_seq("ADVPER3", 4, None, None, &hom_per3, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "Adversarial period-3 (33.3%-ID, zero contiguous 4-mers) homolog must be rejected"
+    );
+
+    // 5. Hydrophobic TM-helix homolog (50% ID across 60 aa TM segment).
+    let hom_tm = mutate_with_exact_identity(&oracle_tm, 1, 2, 42);
+    assert_eq!(
+        q.check_candidate_with_seq("NEWTM", 5, None, None, &hom_tm, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "Hydrophobic TM-helix homolog must be rejected by Axis 5"
+    );
+
+    // 6. N-terminal 70-aa SP/TM1 homolog (50%-ID in first 35 aa, completely unrelated C-term 35..200).
+    let mut hom_nterm = mutate_with_exact_identity(&oracle_sp[..40], 1, 2, 99);
+    hom_nterm.extend(deterministic_pseudo_seq(950, 160));
+    assert_eq!(
+        q.check_candidate_with_seq("NEWNTERM", 6, None, None, &hom_nterm, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "N-terminal 70-aa SP/TM1 homolog must be rejected by Axis 5"
+    );
+
+    // 7. Unrelated control (including unrelated poly-Leu SP h-region) must NOT be rejected.
+    let mut unrelated = "MKLLLLLLLLLLLAAGA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect::<Vec<_>>();
+    unrelated.extend(deterministic_pseudo_seq(123_456, 140));
+    assert_eq!(
+        q.check_candidate_with_seq("UNREL1", 7, None, None, &unrelated, &mut scratch),
+        None,
+        "Unrelated sequence with generic poly-Leu SP must not trigger false Axis-5 rejection"
+    );
+}
+
+#[test]
+fn test_axis5_staged_shard_verifier_fails_closed_on_local_homolog_leak() {
+    let oracle_full = deterministic_pseudo_seq(101, 120);
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle_full)
+        .expect("add oracle_full");
+    q.build_homolog_index().expect("build homolog index");
+
+    let mut hom_96 = oracle_full.clone();
+    for pos in [10, 35, 60, 85, 110] {
+        hom_96[pos] = Residue::ALL[(hom_96[pos].as_usize() + 1) % 20];
+    }
+
+    // verify_staged_shards_zero_leakage MUST fail closed when a staged shard leaks a >=30%-ID homolog!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut staging = StagedShardSet::new(dir.path()).expect("staging");
+    let mut builder = PvtshdShardBuilder::new(0);
+    let leaked_aa: Vec<u8> = hom_96
+        .iter()
+        .map(|r| u8::try_from(r.as_usize().min(20)).expect("aa"))
+        .collect();
+    let len = leaked_aa.len();
+    let item = ExtractedProteinItem {
+        accession: "LEAK96".to_owned(),
+        record: RawTopoRecord {
+            seq_hash64: 0xDEAD_BEEF,
+            cluster_id: 88_888,
+            sprot_cluster_id: 88_889,
+            tax_id: 9606,
+            msa_depth: 1,
+            n_eff: 1.0,
+            slab_energy: 0.0,
+            seq_len: u16::try_from(len).expect("len"),
+            primary_class: TopoProteinClass::Globular as u8,
+            label_tier: LabelSourceTier::Gold269 as u8,
+            coarse_tax: CoarseTaxonomy::Euk as u8,
+            afdb_mean_plddt: 255,
+            ..RawTopoRecord::default()
+        },
+        aa_u8: leaked_aa,
+        label_mask_u16: vec![crf_state::INSIDE; len],
+        col_flags_u8: vec![0u8; len],
+        msa_profile_f32: vec![0.0f32; len * MSA_PROFILE_CHANNELS],
+        struct_3d_f32: vec![0.0f32; len * STRUCT_3D_CHANNELS],
+    };
+    builder.push(&item).expect("push leaked");
+    let (tmp_path, final_name) = staging.register_shard(0);
+    builder
+        .write_staged_file(&tmp_path, final_name)
+        .expect("write staged");
+    let err = verify_staged_shards_zero_leakage(&staging.staged_paths(), &q)
+        .expect_err("staged verifier must fail closed on Axis-5 local homolog leak");
+    assert!(
+        err.to_string().contains("local_homolog_30pct=1"),
+        "error message must report Axis-5 count: {err}"
+    );
+}
+
+fn non_conservative_blosum_sub(res: Residue) -> Residue {
+    // Maps each AA to a genuinely non-conservative BLOSUM62 mismatch (-2 to -3),
+    // modeling real divergent 30%-35%-ID homologs without artificially inflated positive scores.
+    match res {
+        Residue::A | Residue::G | Residue::S | Residue::T | Residue::P => Residue::W,
+        Residue::D | Residue::E | Residue::N | Residue::Q => Residue::I,
+        Residue::K | Residue::R | Residue::H => Residue::F,
+        _ => Residue::D,
+    }
+}
+
+fn realistic_mixed_sub(res: Residue, idx: usize) -> Residue {
+    // Mixes mildly negative/neutral BLOSUM62 mismatches (1/3) with genuinely non-conservative
+    // mismatches (2/3, -2..-3) so 33%-35%-ID homologs have realistic low ungapped scores in [18, 32].
+    if idx.is_multiple_of(3) {
+        match res {
+            Residue::A | Residue::S => Residue::T,
+            Residue::T | Residue::N | Residue::Q | Residue::H => Residue::S,
+            Residue::K | Residue::R => Residue::E,
+            Residue::D | Residue::E => Residue::K,
+            Residue::F | Residue::Y | Residue::W => Residue::L,
+            Residue::M | Residue::C => Residue::V,
+            _ => Residue::A,
+        }
+    } else {
+        non_conservative_blosum_sub(res)
+    }
+}
+
+fn assert_staged_shard_fails_axis5(q: &QuarantineIndex, accession: &str, leaked_seq: &[Residue]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut staging = StagedShardSet::new(dir.path()).expect("staging");
+    let mut builder = PvtshdShardBuilder::new(0);
+    let leaked_aa: Vec<u8> = leaked_seq
+        .iter()
+        .map(|r| u8::try_from(r.as_usize().min(20)).expect("aa"))
+        .collect();
+    let len = leaked_aa.len();
+    let item = ExtractedProteinItem {
+        accession: accession.to_owned(),
+        record: RawTopoRecord {
+            seq_hash64: 0xCAFE_BABE,
+            cluster_id: 99_991,
+            sprot_cluster_id: 99_992,
+            tax_id: 9606,
+            msa_depth: 1,
+            n_eff: 1.0,
+            slab_energy: 0.0,
+            seq_len: u16::try_from(len).expect("len"),
+            primary_class: TopoProteinClass::Globular as u8,
+            label_tier: LabelSourceTier::Gold269 as u8,
+            coarse_tax: CoarseTaxonomy::Euk as u8,
+            afdb_mean_plddt: 255,
+            ..RawTopoRecord::default()
+        },
+        aa_u8: leaked_aa,
+        label_mask_u16: vec![crf_state::INSIDE; len],
+        col_flags_u8: vec![0u8; len],
+        msa_profile_f32: vec![0.0f32; len * MSA_PROFILE_CHANNELS],
+        struct_3d_f32: vec![0.0f32; len * STRUCT_3D_CHANNELS],
+    };
+    builder.push(&item).expect("push leaked");
+    let (tmp_path, final_name) = staging.register_shard(0);
+    builder
+        .write_staged_file(&tmp_path, final_name)
+        .expect("write staged");
+    let err = verify_staged_shards_zero_leakage(&staging.staged_paths(), q)
+        .expect_err("staged verifier must fail closed on Axis-5 local homolog leak");
+    assert!(
+        err.to_string().contains("local_homolog_30pct=1"),
+        "error message must report Axis-5 count: {err}"
+    );
+}
+
+#[test]
+fn test_axis5_gapped_and_realistic_low_score_full_chain_homologs() {
+    use pvault_core::blosum::BLOSUM62_SCORES;
+
+    let oracle = deterministic_pseudo_seq(777, 140);
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle).expect("add oracle");
+    q.build_homolog_index().expect("build homolog index");
+    let mut scratch = LocalHomologScratch::default();
+
+    // 1. Gapped 35%-ID 46-aa homolog: two 22-aa blocks separated by a 2-aa insertion,
+    //    with realistic mixed mismatches (each block has 8/22 matches, ungapped score ~20-27).
+    let mut block1 = oracle[20..42].to_vec();
+    let mut block2 = oracle[42..64].to_vec();
+    for (i, r) in block1.iter_mut().enumerate() {
+        if !matches!(i, 0 | 2 | 4 | 6 | 12 | 14 | 16 | 18) {
+            *r = realistic_mixed_sub(*r, i);
+        }
+    }
+    for (i, r) in block2.iter_mut().enumerate() {
+        if !matches!(i, 1 | 3 | 5 | 7 | 13 | 15 | 17 | 19) {
+            *r = realistic_mixed_sub(*r, i + 1);
+        }
+    }
+    let b1_score: i32 = oracle[20..42]
+        .iter()
+        .zip(&block1)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    let b2_score: i32 = oracle[42..64]
+        .iter()
+        .zip(&block2)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    assert!(
+        (16..=32).contains(&b1_score) && (16..=32).contains(&b2_score),
+        "test fixture blocks must have realistic low ungapped scores (got b1={b1_score}, b2={b2_score})"
+    );
+    let mut gapped_35 = deterministic_pseudo_seq(8_101, 30);
+    gapped_35.extend_from_slice(&block1);
+    gapped_35.push(Residue::G);
+    gapped_35.push(Residue::G);
+    gapped_35.extend_from_slice(&block2);
+    gapped_35.extend(deterministic_pseudo_seq(8_102, 30));
+    assert_eq!(
+        q.check_candidate_with_seq("GAP35", 701, None, None, &gapped_35, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "gapped 35%-ID 46-aa homolog with realistic low ungapped block scores must be rejected by Axis 5"
+    );
+    assert_staged_shard_fails_axis5(&q, "LEAK_GAP35", &gapped_35);
+
+    // 2. Ungapped 35.7%-ID 42-aa homolog (uniformly spaced matches at 0..=41 so local SW spans
+    //    the full 42 aa without dropping to 0) with realistic mixed mismatches (score in [20, 36]).
+    let mut ungapped_seg = oracle[70..112].to_vec();
+    for (i, r) in ungapped_seg.iter_mut().enumerate() {
+        if !matches!(
+            i,
+            0 | 3 | 6 | 9 | 12 | 15 | 18 | 21 | 24 | 27 | 30 | 33 | 36 | 39 | 41
+        ) {
+            *r = if i.is_multiple_of(4) {
+                realistic_mixed_sub(*r, 0)
+            } else {
+                non_conservative_blosum_sub(*r)
+            };
+        }
+    }
+    let ug_score: i32 = oracle[70..112]
+        .iter()
+        .zip(&ungapped_seg)
+        .map(|(a, b)| i32::from(BLOSUM62_SCORES[a.as_usize()][b.as_usize()]))
+        .sum();
+    assert!(
+        (20..=36).contains(&ug_score),
+        "ungapped realistic 35%-ID fixture must score in [20, 36] (got {ug_score})"
+    );
+    let mut ungapped_33 = deterministic_pseudo_seq(8_201, 25);
+    ungapped_33.extend_from_slice(&ungapped_seg);
+    ungapped_33.extend(deterministic_pseudo_seq(8_202, 25));
+    assert_eq!(
+        q.check_candidate_with_seq("UNGAP33", 702, None, None, &ungapped_33, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "ungapped realistic-score 33%-35%-ID 42-aa homolog must be rejected by Axis 5"
+    );
+}
+
+#[test]
+fn test_axis5_nterm_35pct_no_4mer_and_decoy_diag_homolog() {
+    let oracle = deterministic_pseudo_seq(777, 140);
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle).expect("add oracle");
+    q.build_homolog_index().expect("build homolog index");
+    let mut scratch = LocalHomologScratch::default();
+
+    // N-terminal 70-aa 34.3%-ID SP/TM1 homolog with NO contiguous 4-mer, realistic mixed mismatches,
+    // and an unrelated decoy 3-mer at the tail of the 70-aa window (different diagonal).
+    let mut nterm_70 = oracle[..70].to_vec();
+    for (i, r) in nterm_70.iter_mut().enumerate() {
+        let keep = matches!(
+            i,
+            0 | 2
+                | 4
+                | 6
+                | 8
+                | 10
+                | 14
+                | 16
+                | 18
+                | 22
+                | 24
+                | 26
+                | 30
+                | 32
+                | 34
+                | 38
+                | 40
+                | 42
+                | 46
+                | 48
+                | 50
+                | 54
+                | 56
+                | 58
+        );
+        if !keep {
+            *r = realistic_mixed_sub(*r, i);
+        }
+    }
+    nterm_70[64..67].copy_from_slice(&oracle[10..13]);
+    let mut nterm_cand = nterm_70;
+    nterm_cand.extend(deterministic_pseudo_seq(8_301, 60));
+    assert_eq!(
+        q.check_candidate_with_seq("NTERM35", 703, None, None, &nterm_cand, &mut scratch),
+        Some(QuarantineHitReason::LocalHomolog30Pct),
+        "35%-ID N-term 70-aa homolog without contiguous 4-mers must be rejected by Axis 5"
+    );
+}
+
+#[test]
+fn test_axis5_worst_case_tm_sp_resource_envelope_bound() {
+    // 500 unrelated hydrophobic TM/SP-enriched oracles (realistic hydrophobic-enriched SP + TM composition).
+    let tm_aa: Vec<Residue> = "LLIIVVAFFMGSTYWCPQ"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mk_sp_tm = |seed: u64| -> Vec<Residue> {
+        let mut s = seed.wrapping_add(0x517C_C1B7_2722_0A95);
+        let mut next_u64 = || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            s
+        };
+        let mut seq = Vec::with_capacity(126);
+        seq.push(Residue::M);
+        seq.push(if next_u64().is_multiple_of(2) {
+            Residue::K
+        } else {
+            Residue::R
+        });
+        // 14-aa hydrophobic-enriched SP h-region
+        for _ in 0..14 {
+            let idx = usize::try_from((next_u64() >> 32) % (tm_aa.len() as u64)).expect("sp");
+            seq.push(tm_aa[idx]);
+        }
+        seq.extend(deterministic_pseudo_seq(10_000 + seed, 44));
+        // 22-aa hydrophobic-enriched TM helix core
+        for _ in 0..22 {
+            let idx = usize::try_from((next_u64() >> 32) % (tm_aa.len() as u64)).expect("tm");
+            seq.push(tm_aa[idx]);
+        }
+        seq.extend(deterministic_pseudo_seq(20_000 + seed, 44));
+        seq
+    };
+
+    let mut q = QuarantineIndex::default();
+    let mut embedded_tm = Vec::new();
+    for i in 0..500u64 {
+        let seq = mk_sp_tm(i);
+        if i == 250 {
+            embedded_tm = seq.clone();
+        }
+        q.add_oracle_sequence(&seq).expect("add tm oracle");
+    }
+    q.build_homolog_index().expect("build tm index");
+
+    let mut scratch = LocalHomologScratch::default();
+    // Unrelated hydrophobic SP + TM query must NOT trigger quadratic SW blowup or false-positive.
+    let query_unrelated = mk_sp_tm(999_999);
+    let matched_unrel = q.check_local_homolog(&query_unrelated, &mut scratch);
+    assert!(
+        !matched_unrel,
+        "unrelated SP/TM query falsely matched! sw_calls={}, postings={}",
+        scratch.last_sw_calls, scratch.last_postings_visited
+    );
+    assert!(
+        scratch.last_full_sw_calls < 200 && scratch.last_nterm_sw_calls < 200,
+        "unrelated SP/TM query must stay bounded (full_sw={}, nterm_sw={}, total_sw={}, postings={})",
+        scratch.last_full_sw_calls,
+        scratch.last_nterm_sw_calls,
+        scratch.last_sw_calls,
+        scratch.last_postings_visited
+    );
+    assert!(
+        scratch.last_postings_visited < 10_000,
+        "unrelated SP/TM query postings must remain sub-linear (postings={})",
+        scratch.last_postings_visited
+    );
+
+    // Embedded 50%-ID hydrophobic TM-helix homolog of oracle #250 must still be caught cleanly.
+    let hom_250 = mutate_with_exact_identity(&embedded_tm, 1, 2, 77);
+    assert!(
+        q.check_local_homolog(&hom_250, &mut scratch),
+        "true hydrophobic TM homolog inside TM/SP-enriched corpus must be rejected"
+    );
+
+    // Embedded adversarial 33.3%-ID periodic homolog of oracle #250 must also be caught cleanly.
+    let mut hom_per3 = deterministic_pseudo_seq(555_001, 20);
+    for (i, &r) in embedded_tm[20..74].iter().enumerate() {
+        hom_per3.push(if i % 3 == 0 {
+            r
+        } else {
+            distinct_murphy10_sub(r)
+        });
+    }
+    hom_per3.extend(deterministic_pseudo_seq(555_002, 20));
+    assert!(
+        q.check_local_homolog(&hom_per3, &mut scratch),
+        "embedded 33.3%-ID periodic homolog inside TM/SP-enriched corpus must be rejected"
+    );
+}
+
+#[test]
+fn test_silver_slab_partial_non_tm_masking_and_gold_strictness() {
+    // 1. SilverSlab3d AlphaTM: detected TM [30..50) stays ALPHA_TM_MASK; collar [28..30) and [50..52)
+    // stays ALPHA_LOOP_MASK; >=3 aa away [0..28) and [52..100) widens to ALPHA_WILDCARD_MASK (no BetaOmp).
+    let obs = vec![true; 100];
+    let alpha_res = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 100,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Euk,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &[Span1Based {
+            start_1based: 31,
+            end_1based: 50,
+        }],
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: Some(&obs),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        min_tm_duration_aa: 10,
+    })
+    .expect("SilverSlab3d AlphaTM v3 mask");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &alpha_res.label_masks,
+        10
+    ));
+    assert_eq!(alpha_res.label_masks[10], crf_state::ALPHA_WILDCARD_MASK);
+    assert_eq!(alpha_res.label_masks[27], crf_state::ALPHA_WILDCARD_MASK);
+    assert_eq!(alpha_res.label_masks[28], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(alpha_res.label_masks[29], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(alpha_res.label_masks[30], crf_state::ALPHA_TM_MASK);
+    assert_eq!(alpha_res.label_masks[49], crf_state::ALPHA_TM_MASK);
+    assert_eq!(alpha_res.label_masks[50], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(alpha_res.label_masks[51], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(alpha_res.label_masks[52], crf_state::ALPHA_WILDCARD_MASK);
+    assert!(
+        alpha_res
+            .label_masks
+            .iter()
+            .all(|&m| (m & crf_state::OMP_WILDCARD_MASK) == 0),
+        "AlphaTM partial mask must never leak BetaOmp bits"
+    );
+
+    // 2. SilverSlab3d BetaOMP: barrel domain [25..80) widens unannotated non-strand >=3 aa from strands
+    // to OMP_WILDCARD_MASK, while soluble domains outside barrel ([0..25) and [80..100)) stay OMP_LOOP_MASK!
+    let beta_res = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 100,
+        primary_class: TopoProteinClass::BetaOmp,
+        coarse_tax: CoarseTaxonomy::Bac,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &[
+            Span1Based {
+                start_1based: 26,
+                end_1based: 35,
+            },
+            Span1Based {
+                start_1based: 71,
+                end_1based: 80,
+            },
+        ],
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: Some(&obs),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        min_tm_duration_aa: 10,
+    })
+    .expect("SilverSlab3d BetaOMP v3 mask");
+    assert_eq!(beta_res.label_masks[5], crf_state::OMP_LOOP_MASK);
+    assert_eq!(beta_res.label_masks[35], crf_state::OMP_LOOP_MASK);
+    assert_eq!(beta_res.label_masks[36], crf_state::OMP_LOOP_MASK);
+    assert_eq!(beta_res.label_masks[37], crf_state::OMP_WILDCARD_MASK);
+    assert_eq!(beta_res.label_masks[67], crf_state::OMP_WILDCARD_MASK);
+    assert_eq!(beta_res.label_masks[68], crf_state::OMP_LOOP_MASK);
+    assert_eq!(beta_res.label_masks[69], crf_state::OMP_LOOP_MASK);
+    assert_eq!(beta_res.label_masks[90], crf_state::OMP_LOOP_MASK);
+    assert!(
+        beta_res
+            .label_masks
+            .iter()
+            .all(|&m| (m & crf_state::ALPHA_WILDCARD_MASK) == 0),
+        "BetaOMP partial mask must never leak AlphaTM bits"
+    );
+
+    // 3. Gold269 / SilverNonRule (slab_observed: None, StrictLoop): ZERO widening!
+    let gold_res = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 100,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Euk,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &[Span1Based {
+            start_1based: 31,
+            end_1based: 50,
+        }],
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 10,
+    })
+    .expect("Gold269 AlphaTM strict mask");
+    assert_eq!(gold_res.label_masks[10], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(gold_res.label_masks[75], crf_state::ALPHA_LOOP_MASK);
+}
+
+#[test]
+fn test_crf_duration_10_satisfiability_and_relaxation_edge_cases() {
+    let mk_spec = |seq_len: usize,
+                   tm_spans: &'static [Span1Based],
+                   topo_doms: &'static [ParsedTopoDomFt]| CrfMaskBuildSpec {
+        seq_len,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Euk,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans,
+        topo_doms,
+        intramems: &[],
+        slab_observed: None,
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        min_tm_duration_aa: 10,
+    };
+
+    // 1. Interior short 6-aa TM span under D=10 relaxes asymmetrically to satisfiable.
+    let short_int = build_crf_label_masks(&mk_spec(
+        50,
+        &[Span1Based {
+            start_1based: 20,
+            end_1based: 25,
+        }],
+        &[],
+    ))
+    .expect("interior <10 aa AlphaTM span must relax cleanly under D=10");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &short_int.label_masks,
+        10
+    ));
+
+    // 2. Boundary-clipped 6-aa TM span at start=1 (shifts full deficit rightward!).
+    let clipped_start = build_crf_label_masks(&mk_spec(
+        30,
+        &[Span1Based {
+            start_1based: 1,
+            end_1based: 6,
+        }],
+        &[],
+    ))
+    .expect("start-clipped <10 aa AlphaTM span must relax cleanly under D=10");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &clipped_start.label_masks,
+        10
+    ));
+
+    // 3. 0-gap adjacent 10 aa + 10 aa AlphaTM junction under D=10 relaxes cleanly!
+    let adj_10_10 = build_crf_label_masks(&mk_spec(
+        60,
+        &[
+            Span1Based {
+                start_1based: 15,
+                end_1based: 24,
+            },
+            Span1Based {
+                start_1based: 25,
+                end_1based: 34,
+            },
+        ],
+        &[
+            ParsedTopoDomFt {
+                start_1based: 1,
+                end_1based: 14,
+                side: TopoDomSide::Inside,
+                evidence: FtEvidenceTier::Gold269,
+            },
+            ParsedTopoDomFt {
+                start_1based: 35,
+                end_1based: 60,
+                side: TopoDomSide::Inside,
+                evidence: FtEvidenceTier::Gold269,
+            },
+        ],
+    ))
+    .expect("0-gap 10+10 AlphaTM junction must relax cleanly under D=10");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &adj_10_10.label_masks,
+        10
+    ));
+
+    // 4. L < D (8 aa AlphaTM chain under D=10) fails closed with None.
+    assert!(
+        build_crf_label_masks(&mk_spec(
+            8,
+            &[Span1Based {
+                start_1based: 1,
+                end_1based: 8,
+            }],
+            &[],
+        ))
+        .is_none(),
+        "AlphaTM chain shorter than D=10 must fail closed"
+    );
 }

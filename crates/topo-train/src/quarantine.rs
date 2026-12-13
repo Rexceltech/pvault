@@ -1,12 +1,16 @@
-//! 4-Axis Transitive Oracle Quarantine & Fail-Closed Staged Verifier (`INV-TOPO-ZERO-LEAKAGE-1`).
+//! 5-Axis Transitive Oracle Quarantine & Fail-Closed Staged Verifier (`INV-TOPO-ZERO-LEAKAGE-1`).
 //!
 //! Parses repeatable `--exclude-tsv` and `--exclude-fasta` files (auto-detecting 3-line topology
 //! FASTA files whose label lines may start with `>` vs. standard wrapped FASTA), seeds normalized
-//! accession stems and canonical `SeqHash64` sets, maps them to `<30%`-ID `uniref30_2601.pvault`
-//! and `sprot2503.pvault` cluster IDs via sequential `SortedStemJoinCursor` scans, propagates
-//! transitive cluster closures for renamed/obsolete identical-sequence entries, and independently
-//! re-verifies every staged `.tmp_shard_*.pvtshd` file before atomic commit.
+//! accession stems, canonical `SeqHash64` sets, and deduplicated oracle sequence arenas, maps them
+//! to `<30%`-ID `uniref30_2601.pvault` and `sprot2503.pvault` cluster IDs via sequential
+//! `SortedStemJoinCursor` scans, propagates transitive cluster closures for renamed/obsolete
+//! identical-sequence entries, builds the Axis-5 flat 1D CSR local-alignment homology index
+//! (`>= 30%` local identity over `>= 40 aa` OR `>= 30%` over N-terminal `70 aa`), and
+//! independently re-verifies every staged `.tmp_shard_*.pvtshd` file across all 5 axes before
+//! atomic commit.
 
+use crate::quarantine_homolog::{LocalHomologIndex, LocalHomologScratch};
 use crate::types::UNMAPPED_CLUSTER_ID;
 use crate::uniprot_tsv::normalize_accession_stem;
 use anyhow::{Context, Result, bail};
@@ -31,17 +35,19 @@ pub struct QuarantineFileReceipt {
     pub records_parsed: usize,
 }
 
-/// Post-build 4-axis verification counts over all staged shards (must be all `0`).
+/// Post-build 5-axis verification counts over all staged shards (must be all `0`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineOverlapReceipt {
     pub overlap_acc: usize,
     pub overlap_seq_hash: usize,
     pub overlap_u30_cluster: usize,
     pub overlap_sprot_cluster: usize,
+    #[serde(default)]
+    pub overlap_local_homolog_30pct: usize,
 }
 
 impl QuarantineOverlapReceipt {
-    /// Returns `true` iff zero overlaps occurred across all four quarantine axes.
+    /// Returns `true` iff zero overlaps occurred across all five quarantine axes.
     #[inline]
     #[must_use]
     pub const fn is_zero(self) -> bool {
@@ -49,6 +55,7 @@ impl QuarantineOverlapReceipt {
             && self.overlap_seq_hash == 0
             && self.overlap_u30_cluster == 0
             && self.overlap_sprot_cluster == 0
+            && self.overlap_local_homolog_30pct == 0
     }
 }
 
@@ -60,10 +67,14 @@ pub struct QuarantineSummary {
     pub seq_hash_count: usize,
     pub u30_cluster_count: usize,
     pub sprot_cluster_count: usize,
+    #[serde(default)]
+    pub oracle_seq_count: usize,
     pub dropped_by_acc: usize,
     pub dropped_by_seq_hash: usize,
     pub dropped_by_u30_cluster: usize,
     pub dropped_by_sprot_cluster: usize,
+    #[serde(default)]
+    pub dropped_by_local_homolog_30pct: usize,
     pub post_build_verification: QuarantineOverlapReceipt,
 }
 
@@ -75,9 +86,10 @@ pub enum QuarantineHitReason {
     SeqHash64 = 1,
     UniRef30Cluster = 2,
     SprotCluster = 3,
+    LocalHomolog30Pct = 4,
 }
 
-/// In-memory 4-axis exclusion set enforcing `INV-TOPO-ZERO-LEAKAGE-1`.
+/// In-memory 5-axis exclusion set enforcing `INV-TOPO-ZERO-LEAKAGE-1`.
 #[derive(Clone, Debug, Default)]
 pub struct QuarantineIndex {
     pub acc_stems: HashSet<String>,
@@ -85,10 +97,16 @@ pub struct QuarantineIndex {
     pub u30_clusters: HashSet<u32>,
     pub sprot_clusters: HashSet<u32>,
     pub files: Vec<QuarantineFileReceipt>,
+    acc_stems_with_seq: HashSet<String>,
+    oracle_seq_hashes: HashSet<u64>,
+    oracle_seq_offsets: Vec<u32>,
+    oracle_seq_residues: Vec<Residue>,
+    homolog_index: Option<LocalHomologIndex>,
 }
 
 impl QuarantineIndex {
-    /// Builds a [`QuarantineIndex`] from repeatable `--exclude-tsv` and `--exclude-fasta` files.
+    /// Builds a [`QuarantineIndex`] from repeatable `--exclude-tsv` and `--exclude-fasta` files
+    /// and compiles its Axis-5 local-alignment homology index.
     pub fn from_files(
         exclude_tsvs: &[impl AsRef<Path>],
         exclude_fastas: &[impl AsRef<Path>],
@@ -100,29 +118,116 @@ impl QuarantineIndex {
         for p in exclude_fastas {
             idx.ingest_exclude_fasta(p.as_ref())?;
         }
+        idx.build_homolog_index()?;
         Ok(idx)
     }
 
+    /// Appends one deduplicated oracle sequence (by canonical `SeqHash64`) to the Axis-5 CSR
+    /// arena and invalidates any previously compiled homology index.
+    pub fn add_oracle_sequence(&mut self, seq: &[Residue]) -> Result<()> {
+        if seq.is_empty() {
+            return Ok(());
+        }
+        let hash = SeqHash64::compute(seq).get();
+        self.seq_hashes.insert(hash);
+        if !self.oracle_seq_hashes.insert(hash) {
+            return Ok(());
+        }
+        if self.oracle_seq_offsets.is_empty() {
+            self.oracle_seq_offsets.push(0);
+        }
+        let next_end = self
+            .oracle_seq_residues
+            .len()
+            .checked_add(seq.len())
+            .ok_or_else(|| anyhow::anyhow!("Axis-5 oracle sequence arena length overflow"))?;
+        let next_end_u32 = u32::try_from(next_end).map_err(|_| {
+            anyhow::anyhow!("Axis-5 oracle sequence arena length {next_end} exceeds u32::MAX")
+        })?;
+        self.oracle_seq_residues.extend_from_slice(seq);
+        self.oracle_seq_offsets.push(next_end_u32);
+        self.homolog_index = None;
+        Ok(())
+    }
+
+    /// Number of unique quarantined oracle sequences available for Axis-5 homology screening.
+    #[inline]
+    #[must_use]
+    pub fn oracle_seq_count(&self) -> usize {
+        self.oracle_seq_hashes.len()
+    }
+
+    /// Returns `true` iff Axis-5 screening is ready (either zero oracle sequences or compiled).
+    #[inline]
+    #[must_use]
+    pub fn is_homolog_index_ready(&self) -> bool {
+        self.oracle_seq_hashes.is_empty() || self.homolog_index.is_some()
+    }
+
+    /// Compiles the flat 1D CSR Axis-5 local-alignment homology index over all deduplicated
+    /// oracle sequences currently registered in this [`QuarantineIndex`].
+    pub fn build_homolog_index(&mut self) -> Result<()> {
+        if self.oracle_seq_hashes.is_empty() {
+            self.homolog_index = None;
+            return Ok(());
+        }
+        let built = LocalHomologIndex::build(
+            self.oracle_seq_offsets.clone(),
+            self.oracle_seq_residues.clone(),
+        )?;
+        self.homolog_index = Some(built);
+        Ok(())
+    }
+
     /// Maps all seeded accession stems to `<30%`-ID `uniref30_2601` and `sprot2503` cluster IDs
-    /// via sorted sequential [`SortedStemJoinCursor`] scans.
+    /// via sorted sequential [`SortedStemJoinCursor`] scans, decodes fallback vault sequences for
+    /// any excluded accession stem lacking an inline sequence, and refreshes the Axis-5 index.
     pub fn expand_vault_clusters<S: VaultStorage>(
         &mut self,
         u30_reader: &VaultReader<S>,
         sprot_reader: &VaultReader<S>,
-    ) {
+    ) -> Result<()> {
         let mut sorted_stems: Vec<String> = self.acc_stems.iter().cloned().collect();
         sorted_stems.sort_unstable();
         sorted_stems.dedup();
 
         let u30_map = batch_resolve_vault_clusters(u30_reader, &sorted_stems);
-        for (_, cid) in u30_map.into_values() {
+        for &(_, cid) in u30_map.values() {
             self.u30_clusters.insert(cid);
         }
 
         let sprot_map = batch_resolve_vault_clusters(sprot_reader, &sorted_stems);
-        for (_, cid) in sprot_map.into_values() {
+        for &(_, cid) in sprot_map.values() {
             self.sprot_clusters.insert(cid);
         }
+
+        // Fallback vault sequence decode for excluded stems that lacked inline TSV/FASTA sequences.
+        let mut added_any = false;
+        for stem in &sorted_stems {
+            if self.acc_stems_with_seq.contains(stem) {
+                continue;
+            }
+            let decoded = sprot_map
+                .get(stem)
+                .and_then(|&(sid, _)| sprot_reader.decode_sequence(sid).ok())
+                .or_else(|| {
+                    u30_map
+                        .get(stem)
+                        .and_then(|&(sid, _)| u30_reader.decode_sequence(sid).ok())
+                });
+            if let Some(seq) = decoded {
+                let before = self.oracle_seq_hashes.len();
+                self.add_oracle_sequence(&seq)?;
+                if self.oracle_seq_hashes.len() > before {
+                    added_any = true;
+                }
+                self.acc_stems_with_seq.insert(stem.clone());
+            }
+        }
+        if added_any || !self.is_homolog_index_ready() {
+            self.build_homolog_index()?;
+        }
+        Ok(())
     }
 
     /// Propagates transitive cluster closure: any candidate matching `acc_stems` or `seq_hashes`
@@ -145,7 +250,7 @@ impl QuarantineIndex {
         }
     }
 
-    /// Checks whether a candidate hits any of the 4 quarantine axes.
+    /// Checks whether a candidate hits any of the first 4 exact/cluster quarantine axes.
     #[must_use]
     pub fn check_candidate(
         &self,
@@ -171,6 +276,49 @@ impl QuarantineIndex {
             return Some(QuarantineHitReason::SprotCluster);
         }
         None
+    }
+
+    /// Checks Axis 5 (`>= 30%` local sequence identity over `>= 40 aa` OR `>= 30%` over N-terminal
+    /// `70 aa`) against all indexed quarantined oracle sequences using reusable per-thread scratch.
+    #[must_use]
+    pub fn check_local_homolog(&self, seq: &[Residue], scratch: &mut LocalHomologScratch) -> bool {
+        self.homolog_index
+            .as_ref()
+            .is_some_and(|idx| idx.matches_any_oracle(seq, scratch))
+    }
+
+    /// Checks all 5 quarantine axes (Axes 1–4 exact/cluster + Axis 5 local alignment).
+    #[must_use]
+    pub fn check_candidate_with_seq(
+        &self,
+        acc_stem: &str,
+        seq_hash64: u64,
+        u30_cid: Option<u32>,
+        sprot_cid: Option<u32>,
+        seq: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> Option<QuarantineHitReason> {
+        if let Some(reason) = self.check_candidate(acc_stem, seq_hash64, u30_cid, sprot_cid) {
+            return Some(reason);
+        }
+        if self.check_local_homolog(seq, scratch) {
+            return Some(QuarantineHitReason::LocalHomolog30Pct);
+        }
+        None
+    }
+
+    fn ingest_ascii_oracle_seq(&mut self, acc_stem: Option<&str>, seq_ascii: &str) -> Result<()> {
+        let residues: Vec<Residue> = seq_ascii.bytes().filter_map(Residue::from_ascii).collect();
+        if residues.is_empty() {
+            return Ok(());
+        }
+        self.add_oracle_sequence(&residues)?;
+        if let Some(stem) = acc_stem
+            && !stem.is_empty()
+        {
+            self.acc_stems_with_seq.insert(stem.to_owned());
+        }
+        Ok(())
     }
 
     fn ingest_exclude_tsv(&mut self, path: &Path) -> Result<()> {
@@ -209,9 +357,11 @@ impl QuarantineIndex {
                 continue;
             }
             let cols: Vec<&str> = trimmed.split('\t').collect();
+            let mut primary_stem: Option<String> = None;
             if let Some(acc_raw) = cols.get(entry_col) {
                 let norm = normalize_accession_stem(acc_raw);
                 if !norm.is_empty() {
+                    primary_stem = Some(norm.clone());
                     self.acc_stems.insert(norm);
                     records_parsed += 1;
                 }
@@ -226,9 +376,8 @@ impl QuarantineIndex {
             }
             if let Some(seq_idx) = seq_col
                 && let Some(seq_raw) = cols.get(seq_idx)
-                && let Some(h) = seq_hash64_from_ascii(seq_raw)
             {
-                self.seq_hashes.insert(h);
+                self.ingest_ascii_oracle_seq(primary_stem.as_deref(), seq_raw)?;
             }
             line.clear();
         }
@@ -311,11 +460,9 @@ impl QuarantineIndex {
             }
             let stem = normalize_accession_stem(hdr);
             if !stem.is_empty() {
-                self.acc_stems.insert(stem);
+                self.acc_stems.insert(stem.clone());
             }
-            if let Some(h) = seq_hash64_from_ascii(seq) {
-                self.seq_hashes.insert(h);
-            }
+            self.ingest_ascii_oracle_seq(Some(&stem), seq)?;
             count += 1;
         }
         Ok(count)
@@ -330,11 +477,9 @@ impl QuarantineIndex {
                 if let Some(hdr) = cur_hdr.take() {
                     let stem = normalize_accession_stem(hdr);
                     if !stem.is_empty() {
-                        self.acc_stems.insert(stem);
+                        self.acc_stems.insert(stem.clone());
                     }
-                    if let Some(h) = seq_hash64_from_ascii(&cur_seq) {
-                        self.seq_hashes.insert(h);
-                    }
+                    self.ingest_ascii_oracle_seq(Some(&stem), &cur_seq)?;
                     cur_seq.clear();
                     count += 1;
                 }
@@ -353,11 +498,9 @@ impl QuarantineIndex {
         if let Some(hdr) = cur_hdr {
             let stem = normalize_accession_stem(hdr);
             if !stem.is_empty() {
-                self.acc_stems.insert(stem);
+                self.acc_stems.insert(stem.clone());
             }
-            if let Some(h) = seq_hash64_from_ascii(&cur_seq) {
-                self.seq_hashes.insert(h);
-            }
+            self.ingest_ascii_oracle_seq(Some(&stem), &cur_seq)?;
             count += 1;
         }
         Ok(count)

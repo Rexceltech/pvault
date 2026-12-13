@@ -7,8 +7,16 @@ use serde::{Deserialize, Serialize};
 
 /// 8-byte `PVTOPO01` binary file magic.
 pub const PVTOPO_MAGIC: [u8; 8] = *b"PVTOPO01";
-/// Supported `PVTOPO01` wire format version.
-pub const PVTOPO_VERSION: u32 = 1;
+/// Legacy `PVTOPO01` wire format version (`1`: first-order CRF, `min_tm_duration_aa = 1`, byte 160 == 0).
+pub const PVTOPO_VERSION_V1: u32 = 1;
+/// Semi-Markov `PVTOPO01` wire format version (`2`: explicit `min_tm_duration_aa` in header byte 160).
+pub const PVTOPO_VERSION_V2: u32 = 2;
+/// Canonical default `PVTOPO01` wire format version (`1` preserved for v1/v2 compatibility).
+pub const PVTOPO_VERSION: u32 = PVTOPO_VERSION_V1;
+/// Canonical v3 minimum α-TM helix residency duration in residues (`RM-188`).
+pub const PVTOPO_DEFAULT_MIN_TM_DURATION_AA: u8 = 10;
+/// Maximum permitted `min_tm_duration_aa` bounding expanded CRF state space (`E <= 13 + 2*(32-1) = 75`).
+pub const PVTOPO_MAX_MIN_TM_DURATION_AA: u8 = 32;
 /// Exact `RawPvTopoHeader` size in bytes (`256 B`, zero implicit padding).
 pub const PVTOPO_HEADER_BYTES: usize = 256;
 /// Required 64-byte cache-line alignment for header, members, and every tensor slab.
@@ -561,7 +569,7 @@ pub struct PvTopoPrediction {
     pub regime: ModalityRegime,
     pub temperature: f32,
     pub log_z: f32,
-    /// Calibrated arithmetic mean posterior of the Viterbi path across class-defining residues in `[0.0, 1.0]`.
+    /// Calibrated exact sequence-level class posterior `P(primary_class | x) = exp(log Z_class - log Z_all)` in `[0.0, 1.0]`.
     pub class_confidence: f32,
 }
 
@@ -583,6 +591,10 @@ pub enum PvTopoError {
     },
     UnsupportedArchId(u32),
     UnsupportedFlags(u32),
+    InvalidMinTmDuration {
+        version: u32,
+        value: u8,
+    },
     NonZeroReservedBytes,
     HeaderCrcMismatch {
         stored: u32,
@@ -667,9 +679,13 @@ impl PvTopoError {
                 f,
                 "INV-TOPO-RUST-INFERENCE-1: unsupported non-zero PVTOPO01 flags {flags:#x}"
             )),
+            Self::InvalidMinTmDuration { version, value } => Some(write!(
+                f,
+                "INV-TOPO-RUST-INFERENCE-1: invalid PVTOPO01 header min_tm_duration_aa={value} for version {version} (v1 requires 0; v2 requires 1..={PVTOPO_MAX_MIN_TM_DURATION_AA})"
+            )),
             Self::NonZeroReservedBytes => Some(write!(
                 f,
-                "INV-TOPO-RUST-INFERENCE-1: PVTOPO01 header reserved[96] contains non-zero bytes"
+                "INV-TOPO-RUST-INFERENCE-1: PVTOPO01 header reserved[95] contains non-zero bytes"
             )),
             Self::HeaderCrcMismatch { stored, actual } => Some(write!(
                 f,
