@@ -22,7 +22,7 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_CRF_STATES,
-    PVTOPO_STRUCT_3D_CHANNELS, PVTOPO_VERSION, PvTopoArchId, PvTopoError, PvTopoWeightsProof,
+    PVTOPO_STRUCT_3D_CHANNELS, PvTopoArchId, PvTopoError, PvTopoWeightsProof,
     PvTopoWeightsView, validate_pvtopo_bytes,
 };
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
@@ -384,7 +384,7 @@ impl MappedPvTopoModel {
             filename: self.filename.clone(),
             file_bytes: self.file_bytes,
             format: "PVTOPO01".to_owned(),
-            version: PVTOPO_VERSION,
+            version: cfg.format_version,
             arch: arch.to_owned(),
             input_dim: u16::try_from(cfg.input_dim).unwrap_or(u16::MAX),
             channels: u16::try_from(cfg.channels).unwrap_or(u16::MAX),
