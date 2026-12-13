@@ -4,7 +4,7 @@
 //! (`INV-W0-3`, `INV-W0-4`, `INV-W3-1`).
 
 use super::domain_cover::fitness_guards::{InternalConservationDefect, TradeoffConservationSignal};
-use crate::cys_partition::RedoxCxxcPolicy;
+use crate::cys_partition::RedoxCxxcScope;
 use crate::dto::ChainSurfaceAuditDto;
 use crate::linkers_orthologs::ChainVaultAnnotations;
 use crate::surface_and_rescue::CLADE_MIN_NEFF;
@@ -1186,9 +1186,9 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     /// Matched catalytic / PROSITE active-site annotations overlapping exposed free cysteines
     /// (e.g., `Caspase-3 P42574 Cys163` -> `"PS01122 CASPASE_CYS"`, `INV-W7-9`).
     pub(crate) active_site_free_cys_labels: &'a [(ConstructPos1, String)],
-    /// Single chain-level redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
+    /// Domain-span-scoped redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
     /// (`A3`, `INV-W9B-5`).
-    pub(crate) redox_policy: RedoxCxxcPolicy,
+    pub(crate) redox_scope: &'a RedoxCxxcScope,
 }
 
 /// Closed 1-byte disjoint accounting state for a prokaryotic `Sec/SPII` lipobox `+1` `Cys`
@@ -1382,18 +1382,18 @@ impl ResolvedDisulfideState {
         }
     }
 
-    /// Projects redox-fold-conditioned catalytic `CxxC` / flavoprotein `CxxxxC` filtering onto
-    /// shown 3D disulfide pairs using the single chain [`RedoxCxxcPolicy`] while preserving
-    /// `self.unshown_overflow` (`> 16` pairs) (`A3`, `INV-W9B-5`).
+    /// Projects domain-scoped redox-fold catalytic `CxxC` / flavoprotein `CxxxxC` filtering onto
+    /// shown 3D disulfide pairs using [`RedoxCxxcScope`] while preserving `self.unshown_overflow`
+    /// (`> 16` pairs) (`A3`, `INV-W9B-5`).
     #[must_use]
     pub(crate) fn classify_structural_pairs(
         self,
         surf: &ChainSurfaceAuditDto,
-        redox_policy: RedoxCxxcPolicy,
+        redox_scope: &RedoxCxxcScope,
     ) -> (u16, Vec<pvault_3d::DisulfideCysPairDto>) {
         let mut structural_disulfide_pairs = Vec::new();
         for pair in &surf.disulfide_pairs {
-            if !redox_policy.is_catalytic_pair(pair.res_i_1based, pair.res_j_1based) {
+            if !redox_scope.is_catalytic_pair(pair.res_i_1based, pair.res_j_1based) {
                 structural_disulfide_pairs.push(*pair);
             }
         }
@@ -1418,7 +1418,7 @@ impl SurfaceCysEval {
             .exposed_free_cysteines_total_count
             .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
         let (structural_disulfide_pairs_count, structural_disulfide_pairs) =
-            disulfide_state.classify_structural_pairs(s, ctx.redox_policy);
+            disulfide_state.classify_structural_pairs(s, ctx.redox_scope);
         let interchain_disulfide_cys_count = disulfide_state.raw_interchain_disulfide_cys_count;
         // INV-W9-CYS-DISJOINT-5: `Cysteine3dPartition` classifies Fe-S, PF00131 metallothionein,
         // and soft-thiolate metal-cage cysteines into `MetalCoordinated` strictly BEFORE

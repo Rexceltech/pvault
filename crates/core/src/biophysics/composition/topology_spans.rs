@@ -28,9 +28,9 @@ pub enum TopologySpanKind {
 const _: () = assert!(core::mem::size_of::<TopologySpanKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TopologySpanKind>>() == 1);
 
-/// Closed 3-variant Harbury (1993) / Woolfson `LOGICOIL` oligomerization state classification
-/// for coiled-coil heptad repeats (`size_of::<Option<CoiledCoilOligomerState>>() == 1`,
-/// `INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
+/// Closed 3-variant Harbury et al. (1993) *Science* 262:1401–1407 heptad `a`/`d` `{I, V, L, N}`
+/// packing oligomerization state classification for coiled-coil repeats
+/// (`size_of::<Option<CoiledCoilOligomerState>>() == 1`, `INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

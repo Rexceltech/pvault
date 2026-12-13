@@ -963,13 +963,15 @@ fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_, '_>) -> f32 
     )
     .posterior;
     if has_sp {
-        post.p_sp.max(0.80)
+        // Forward the smooth continuous SP posterior directly (no discontinuous 0.80 cliff clamp).
+        post.p_sp.clamp(0.0, 1.0)
     } else if post.p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
-        // Predicted SP was explicitly retracted upstream (e.g. `.pdom`/disulfide clamp):
-        // inject exact `0.0` rather than a residual `0.20` lumenal anchor bias.
+        // Predicted SP was explicitly retracted upstream (e.g., `.pdom`/disulfide/cytosolic clamp):
+        // inject exact `0.0` rather than a residual lumenal anchor bias.
         0.0_f32
     } else {
-        post.p_sp.min(0.20)
+        // Forward the smooth continuous sub-threshold SP posterior directly (no discontinuous 0.20 clamp).
+        post.p_sp.clamp(0.0, 1.0)
     }
 }
 

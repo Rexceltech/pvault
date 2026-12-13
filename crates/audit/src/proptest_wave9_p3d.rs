@@ -445,7 +445,9 @@ fn wave9_suite2_mixed_resolution_abstained_low_res_cys_partition_exact_conservat
             hse_up: 3,
             coord_8a: 6,
         }],
-        redox_policy: crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+        redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
+            crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
+        ),
     });
     assert_eq!(part.mature_cys_count, 6);
     assert_eq!(part.unmodeled_mature_cys_count, 1);

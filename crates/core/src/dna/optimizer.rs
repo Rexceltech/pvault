@@ -873,8 +873,33 @@ fn breaks_all_10bp_subrepeats(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-/// Evaluates the longest self-complementary reverse-complement stem (`bp`) inside the first
-/// `FIVE_PRIME_REGION_BP` (`36 bp`) with hairpin loop length `3..=12 bp` (Kudla et al. 2009).
+/// TCAG 2-bit base codes for `T/U` (`0`) and `G` (`3`), used to detect RNA `G:U` wobble pairs.
+const TCAG_BASE_T: u8 = 0;
+const TCAG_BASE_G: u8 = 3;
+
+const _: () = assert!(
+    matches!(encode_base(b'T'), Some(TCAG_BASE_T))
+        && matches!(encode_base(b'G'), Some(TCAG_BASE_G))
+);
+
+/// Returns `true` iff two valid 2-bit TCAG base codes (`< 4`) form a canonical RNA Watson–Crick
+/// (`A:U`, `G:C`) or thermodynamic `G:U` wobble base pair.
+#[inline]
+const fn is_rna_hairpin_base_pair(left: u8, right: u8) -> bool {
+    left < 4
+        && right < 4
+        && (complement_base_code(left) == right
+            || (left == TCAG_BASE_G && right == TCAG_BASE_T)
+            || (left == TCAG_BASE_T && right == TCAG_BASE_G))
+}
+
+/// Evaluates the longest self-complementary RNA hairpin stem (`bp`, including Watson–Crick
+/// `A:U`/`G:C` and `G:U` wobble pairs) inside the first `FIVE_PRIME_REGION_BP` (`36 bp`) with
+/// hairpin loop length `3..=12 bp`.
+///
+/// Note: this is a lightweight stem-length proxy motivating 5'-mRNA secondary-structure relaxation
+/// (after Kudla et al. 2009 / Goodman et al. 2013), not a full Turner nearest-neighbor RNA
+/// minimum free energy ($\Delta G_{\text{fold}}$) calculation.
 #[must_use]
 fn five_prime_max_hairpin_stem_bp(dna: &[u8]) -> u8 {
     let prefix_len = dna.len().min(FIVE_PRIME_REGION_BP);
@@ -892,7 +917,7 @@ fn five_prime_max_hairpin_stem_bp(dna: &[u8]) -> u8 {
             while i + k < j.saturating_sub(k) {
                 let left = codes[i + k];
                 let right = codes[j - k];
-                if left >= 4 || right >= 4 || complement_base_code(left) != right {
+                if !is_rna_hairpin_base_pair(left, right) {
                     break;
                 }
                 let loop_len = (j - k).saturating_sub(i + k + 1);
@@ -1298,9 +1323,11 @@ impl<'a> OptimizerState<'a> {
         pen
     }
 
-    /// Relaxes 5'-mRNA secondary structure (first `36 bp` = 12 codons; Kudla 2009 / Goodman 2013)
-    /// by preferring lower-GC, non-rare synonyms (`w >= 0.35`) whenever a `>= 5 bp` stem or `> 50%`
-    /// 5' GC is detected.
+    /// Relaxes 5'-mRNA secondary-structure proxy (first `36 bp` = 12 codons; lightweight
+    /// Watson–Crick + `G:U` wobble stem-length & 5'-GC proxy motivated by Kudla et al. 2009 /
+    /// Goodman et al. 2013, rather than full Turner RNA $\Delta G_{\text{fold}}$) by preferring
+    /// lower-GC, non-rare synonyms (`w >= 0.35`) whenever a `>= 5 bp` stem or `> 50%` 5' GC is
+    /// detected.
     fn relax_five_prime_hairpin(&mut self) {
         let max_codons = self.codons.len().min(FIVE_PRIME_REGION_BP / 3);
         if max_codons < 4 {
@@ -2309,5 +2336,33 @@ mod tests {
             &[],
         );
         assert!(!spans.is_empty());
+    }
+
+    #[test]
+    fn five_prime_hairpin_detects_gu_wobble_stem_and_rejects_non_acgt() {
+        // Pure G:U (DNA G:T) wobble hairpin: 6-bp GGGGG-T / A-TTTTT-like wobble pair
+        // `5'-ATGGGGTGGAAACTTTCCCT-3'`: `GGGTGG` (pos 3..=8) pairs with `TTTTCC`? Let's craft an
+        // exact 6-bp stem containing two G:T (RNA G:U) wobble pairs separated by a 4-bp loop:
+        // Left stem (3..=8): `GGCGTC` -> reverse-RNA-pair (G-T wobble on G<->T):
+        //   pos 3='G' <-> pos 18='T' (G:U wobble)
+        //   pos 4='G' <-> pos 17='C' (G:C)
+        //   pos 5='C' <-> pos 16='G' (C:G)
+        //   pos 6='G' <-> pos 15='T' (G:U wobble)
+        //   pos 7='T' <-> pos 14='A' (U:A)
+        //   pos 8='C' <-> pos 13='G' (C:G)
+        // Loop (9..=12): `AAAA` (4 bp, within 3..=12).
+        let gu_hairpin = b"ATGGGCGTCAAAAGATGCTAAAAAAAAAAAAAAAAA";
+        let stem = five_prime_max_hairpin_stem_bp(gu_hairpin);
+        assert!(
+            stem >= 6,
+            "G:U wobble stem must be detected with stem >= 6 bp, got {stem}"
+        );
+
+        // Non-ACGT byte must immediately terminate stem extension.
+        let broken = b"ATGGGCGTCAAAAGNTGCTAAAAAAAAAAAAAAAAA";
+        assert!(
+            five_prime_max_hairpin_stem_bp(broken) < 6,
+            "ambiguous 'N' inside stem must break wobble/WC pairing"
+        );
     }
 }

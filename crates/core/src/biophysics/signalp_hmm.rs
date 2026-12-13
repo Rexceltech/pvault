@@ -11,8 +11,10 @@
 //!   2. **Cleavable Sec/SPI Signal Peptide (`SP`)**: explicit-duration chain
 //!      `n (1..=24) -> h (6..=14) -> c_pre (0..=9) -> c_-3 -> c_-2 -> c_-1 | m_+1 -> m_+2 -> m_post (+3..=+8) -> BG`
 //!      scoring every valid cleavage position `c in 15..=min(64, L - 2)` simultaneously, scaled
-//!      by `SIGNALP_SP_INV_REACHABLE_MASS` so the truncated-support Bayes factor satisfies
-//!      $E_{\text{BG}}[Z_{\text{SP}}] = 1.0$ at `lim = 70`.
+//!      by `SIGNALP_SP_INV_REACHABLE_MASS_56[lim - 15]` (with competing TM1 scaled by
+//!      `SIGNALP_TM1_INV_REACHABLE_MASS_56[lim - 15]`) so the truncated-support Bayes factors
+//!      satisfy $E_{\text{BG}}[Z_{\text{SP}}(\text{lim})] = E_{\text{BG}}[Z_{\text{TM1}}(\text{lim})] = 1.0$
+//!      at every evaluated prefix length `lim in 20..=70`.
 //!   3. **Uncleaved N-Terminal TM1 Signal Anchor (`TM1`)**: dual-orientation Phobius / von Heijne
 //!      (1992) positive-inside mixture (`N_in -> C_out` Type-II signal anchor with `pi_in` and
 //!      `N_out -> C_in` Type-I/GPCR TM1 with `1 - pi_in`), sharing a tied helix core
@@ -32,7 +34,8 @@ use super::signalp_hmm_luts::{
     SIGNALP_EMIT_SA_N_IN_32, SIGNALP_EMIT_SA_N_OUT_32, SIGNALP_H_EXIT_PROB, SIGNALP_N_EXIT_PROB,
     SIGNALP_PRIOR_BG, SIGNALP_PRIOR_SP, SIGNALP_PRIOR_TM1, SIGNALP_SA_CORE_EXIT_PROB,
     SIGNALP_SA_N_IN_DIRECT_PROB, SIGNALP_SA_N_IN_EXIT_PROB, SIGNALP_SA_N_OUT_DIRECT_PROB,
-    SIGNALP_SA_N_OUT_EXIT_PROB, SIGNALP_SP_INV_REACHABLE_MASS, SIGNALP_TM1_PRIOR_N_IN,
+    SIGNALP_SA_N_OUT_EXIT_PROB, SIGNALP_SP_INV_REACHABLE_MASS_56,
+    SIGNALP_TM1_INV_REACHABLE_MASS_56, SIGNALP_TM1_PRIOR_N_IN,
 };
 use crate::types::{PolypeptideSlice, SequenceTermini};
 use serde::{Deserialize, Serialize};
@@ -422,11 +425,12 @@ pub fn evaluate_signal_peptide_hmm_codes(
     eval_hmm_prefix_codes(&codes[..lim])
 }
 
+/// Post-HMM low-complexity poly-Ala applicability guard (`INV-T1-9`): minimum contiguous Ala run
+/// length inside `codes[1..cleave_pos1]` that triggers bulky-hydrophobic core verification.
 const POLY_ALA_SP_GUARD_MIN_RUN: u8 = 6;
 /// Maximum bulky hydrophobic residue count (`{F, I, L, M, V, W}`) inside `codes[1..cleave_pos1]`
-/// below which a `>= 6`-Ala run is rejected as a non-SRP low-complexity poly-Ala tract (`0 / 2,604`
-/// false negatives on `DeepTMHMM` Sec/SPI positives; blocks GPX1 cleavage candidates through pos 28;
-/// `INV-T1-9`).
+/// below which a `>= 6`-Ala run is rejected as a non-SRP low-complexity poly-Ala tract lacking a
+/// genuine bulky hydrophobic `h`-region (von Heijne, 1985; `INV-T1-9`).
 const POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC: u8 = 4;
 /// Bitmask over 5-bit `Residue` codes for bulky hydrophobic aliphatic/aromatic sidechains
 /// (`{F, I, L, M, V, W}`) required in genuine Sec/SPI h-regions (von Heijne, 1985; `INV-T1-9`).
@@ -684,12 +688,13 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
         }
     }
 
-    finalize_posterior(&site_mass, tm1.finish_z())
+    finalize_posterior(&site_mass, tm1.finish_z(), lim)
 }
 
 fn finalize_posterior(
     site_mass: &[f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1],
     z_tm1: f64,
+    lim: usize,
 ) -> SignalPeptideHmmPosterior {
     let mut z_sp = 0.0_f64;
     let mut best_mass = 0.0_f64;
@@ -720,10 +725,13 @@ fn finalize_posterior(
     } else {
         0.0
     };
-    let sp_weight = SIGNALP_PRIOR_SP * SIGNALP_SP_INV_REACHABLE_MASS;
+    let lut_idx = lim.clamp(SIGNALP_HMM_MIN_CLEAVAGE_POS, SIGNALP_HMM_MAX_PREFIX_LEN)
+        - SIGNALP_HMM_MIN_CLEAVAGE_POS;
+    let sp_weight = SIGNALP_PRIOR_SP * SIGNALP_SP_INV_REACHABLE_MASS_56[lut_idx];
+    let tm1_weight = SIGNALP_PRIOR_TM1 * SIGNALP_TM1_INV_REACHABLE_MASS_56[lut_idx];
     let w_bg = SIGNALP_PRIOR_BG;
     let w_sp = sp_weight * z_sp;
-    let w_tm1 = SIGNALP_PRIOR_TM1 * safe_tm1;
+    let w_tm1 = tm1_weight * safe_tm1;
     let z_total = w_bg + w_sp + w_tm1;
     if !(z_total > 0.0 && z_total.is_finite()) {
         return SignalPeptideHmmPosterior::cytosolic_background();
@@ -1265,5 +1273,69 @@ mod tests {
             "OmpA Sec/SPI control must keep high p_sp, got {}",
             post_ompa.p_sp
         );
+    }
+
+    #[test]
+    fn short_prefix_reachable_mass_luts_normalize_expected_bg_partition_to_unity() {
+        // Under unit background emission ratios (E_BG[emit] == 1.0 for every state),
+        // `SIGNALP_SP_INV_REACHABLE_MASS_56` and `SIGNALP_TM1_INV_REACHABLE_MASS_56` must
+        // normalize both branch partition functions to exactly `1.000` across all `lim in 20..=70`
+        // (and `lim = 70` must match `SIGNALP_SP_INV_REACHABLE_MASS` / `1.0`).
+        assert!(
+            (SIGNALP_SP_INV_REACHABLE_MASS_56[55] - SIGNALP_SP_INV_REACHABLE_MASS).abs() < 1e-7
+        );
+        assert!((SIGNALP_TM1_INV_REACHABLE_MASS_56[55] - 1.0).abs() < 1e-12);
+        assert_eq!(SIGNALP_SP_INV_REACHABLE_MASS_56[0], 0.0);
+        assert_eq!(SIGNALP_SP_INV_REACHABLE_MASS_56[1], 0.0);
+
+        // Code 31 (`0x1F`) carries exact emission ratio 1.0 in every emission LUT, yielding exact
+        // analytical `E_BG[Z_SP(lim)]` and `E_BG[Z_TM1(lim)]` in one pass!
+        for lim in SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_PREFIX_LEN {
+            let mut sp = SpBranchState::new();
+            let mut tm1 = Tm1BranchState::new();
+            let mut z_sp_raw = 0.0_f64;
+            for t in 1..lim {
+                let c_m1 = sp.step(t, 31);
+                tm1.step(t, 31);
+                let cleave_pos1 = t + 1;
+                if (SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_CLEAVAGE_POS)
+                    .contains(&cleave_pos1)
+                    && t + 2 < lim
+                {
+                    z_sp_raw += c_m1;
+                }
+            }
+            let z_tm1_raw = tm1.finish_z();
+            let idx = lim - SIGNALP_HMM_MIN_CLEAVAGE_POS;
+            let norm_tm1 = z_tm1_raw * SIGNALP_TM1_INV_REACHABLE_MASS_56[idx];
+            assert!(
+                (norm_tm1 - 1.0).abs() < 1e-6,
+                "E_BG[Z_TM1({lim})] * inv_lut must equal 1.0, got {norm_tm1}"
+            );
+            if lim >= 17 {
+                let norm_sp = z_sp_raw * SIGNALP_SP_INV_REACHABLE_MASS_56[idx];
+                assert!(
+                    (norm_sp - 1.0).abs() < 1e-6,
+                    "E_BG[Z_SP({lim})] * inv_lut must equal 1.0, got {norm_sp}"
+                );
+            }
+            // Full end-to-end check at evaluated lengths `20..=70`: uniform unit-ratio codes
+            // must recover exact proteome priors `(SIGNALP_PRIOR_SP, SIGNALP_PRIOR_TM1)`.
+            if lim >= SIGNALP_HMM_MIN_SEQ_LEN {
+                let neutral_codes = vec![31u8; lim];
+                let post =
+                    evaluate_signal_peptide_hmm_codes(&neutral_codes, SequenceTermini::BOTH_INTACT);
+                assert!(
+                    (f64::from(post.p_sp) - SIGNALP_PRIOR_SP).abs() < 1e-5,
+                    "lim={lim}: neutral p_sp={} must equal SIGNALP_PRIOR_SP={SIGNALP_PRIOR_SP}",
+                    post.p_sp
+                );
+                assert!(
+                    (f64::from(post.p_tm1_anchor) - SIGNALP_PRIOR_TM1).abs() < 1e-5,
+                    "lim={lim}: neutral p_tm1={} must equal SIGNALP_PRIOR_TM1={SIGNALP_PRIOR_TM1}",
+                    post.p_tm1_anchor
+                );
+            }
+        }
     }
 }

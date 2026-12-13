@@ -50,7 +50,8 @@ const _: () = assert!(core::mem::size_of::<Option<RedoxCxxcPolicy>>() == 1);
 impl RedoxCxxcPolicy {
     /// Resolves the single chain-level redox-fold policy once from `.pdom` Pfam annotations,
     /// flavin/NAD cofactor context, and canonical `PS00194`/`PS00195` fallback when `.pdom` is
-    /// absent (`A3`, `INV-W9B-5`).
+    /// absent (`A3`, `INV-W9B-5`). Retained for unit-test parity alongside [`RedoxCxxcScope`].
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn resolve(
         domains: &[ConstructDomainSpanDto],
@@ -93,54 +94,6 @@ impl RedoxCxxcPolicy {
         Self::NonRedoxFold
     }
 
-    /// Stage-3 cargo-frame equivalent of [`Self::resolve`] using pre-DOMAK `.pdom` spans and
-    /// verified 3D cofactor codes so Stage-4 TM disulfide sidedness excludes cytosolic catalytic
-    /// `CXXC`/`CxxxxC` redox dithiols before full motif/domain rebasing (`INV-W11B-TOPO-SIDEDNESS-1`).
-    #[must_use]
-    pub(crate) fn resolve_from_stage3(
-        pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
-        verified_3d_cofactors: &[pvault_core::types::CofactorCode],
-        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
-        cargo_residues: &[Residue],
-    ) -> Self {
-        let mut has_redox_pdom = false;
-        let mut has_flavoprotein_pdom = false;
-        let mut has_any_pdom = false;
-        for sp in pdom_spans {
-            if let Some(label) = sp.family_name.as_deref() {
-                has_any_pdom = true;
-                if pvault_core::types::is_pfam_redox_cxxc_fold(label) {
-                    has_redox_pdom = true;
-                    if is_pfam_flavoprotein_disulfide_reductase(label) {
-                        has_flavoprotein_pdom = true;
-                    }
-                }
-            }
-        }
-        let has_flavin = verified_3d_cofactors
-            .iter()
-            .any(|c| matches!(c.as_str(), "FAD" | "FMN"));
-        let has_nad = verified_3d_cofactors
-            .iter()
-            .any(|c| matches!(c.as_str(), "NAD" | "NAP" | "NDP" | "NAI"));
-        if has_flavoprotein_pdom
-            || has_flavin
-            || (has_nad && has_class1_oxidoreductase_cxxxxc_in_sequence(cargo_residues))
-        {
-            return Self::FlavoproteinRedoxFold;
-        }
-        if has_redox_pdom {
-            return Self::RedoxFoldAnnotated;
-        }
-        if !has_any_pdom
-            && (has_prosite_trx_or_grx_motif(matched_motifs)
-                || has_canonical_trx_or_grx_active_site_sequence(cargo_residues))
-        {
-            return Self::RedoxFoldAnnotated;
-        }
-        Self::NonRedoxFold
-    }
-
     /// Returns `true` iff `(res_i_1based, res_j_1based)` is a catalytic redox dithiol under this
     /// policy (`|i - j| == 3` for redox folds; `|i - j| == 3` or `5` for flavoprotein redox folds).
     #[inline]
@@ -157,6 +110,209 @@ impl RedoxCxxcPolicy {
             Self::FlavoproteinRedoxFold => sep == 3 || sep == 5,
         }
     }
+}
+
+/// Per-domain redox dithiol exemption span pairing a 1-based closed `.pdom` interval with its
+/// resolved 1-byte [`RedoxCxxcPolicy`] (`INV-W9B-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RedoxCxxcDomainSpan {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) policy: RedoxCxxcPolicy,
+}
+
+impl RedoxCxxcDomainSpan {
+    #[inline]
+    #[must_use]
+    const fn contains_pair(self, res_i_1based: ConstructPos1, res_j_1based: ConstructPos1) -> bool {
+        let s = self.span.start_1based();
+        let e = self.span.end_1based();
+        let i = res_i_1based.get();
+        let j = res_j_1based.get();
+        i >= s && i <= e && j >= s && j <= e
+    }
+}
+
+/// Domain-span-scoped catalytic redox dithiol policy (`INV-W9B-5`), preventing thioredoxin /
+/// flavoprotein solubility fusion tags (e.g., `TrxA-Cargo`) from exempting structural `C-x-x-C` /
+/// `C-x(4)-C` disulfides in fused cargo domains while preserving chain-wide fallback when `.pdom`
+/// is absent or when verified 3D flavin/`NAD`+`C-x(4)-C` cofactors lie outside listed Pfam IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RedoxCxxcScope {
+    /// Chain-wide fallback strictly when `.pdom` is absent or when cofactor-verified flavoprotein
+    /// evidence cannot be anchored to a specific `.pdom` span.
+    ChainWideFallback(RedoxCxxcPolicy),
+    /// Per-domain redox/flavoprotein spans (`.pdom`-anchored): only pairs where BOTH cysteines
+    /// reside inside a listed span are eligible for catalytic dithiol exemption.
+    DomainScoped(Vec<RedoxCxxcDomainSpan>),
+}
+
+impl Default for RedoxCxxcScope {
+    #[inline]
+    fn default() -> Self {
+        Self::ChainWideFallback(RedoxCxxcPolicy::NonRedoxFold)
+    }
+}
+
+impl RedoxCxxcScope {
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn chain_wide(policy: RedoxCxxcPolicy) -> Self {
+        Self::ChainWideFallback(policy)
+    }
+
+    /// Resolves a domain-span-scoped redox policy from finalized domain DTOs, cofactors, PROSITE
+    /// motifs, and expressed residues (`INV-W9B-5`).
+    #[must_use]
+    pub(crate) fn resolve(
+        domains: &[ConstructDomainSpanDto],
+        cofactors: &[CofactorAnnotationDto],
+        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+        expressed_residues: &[Residue],
+    ) -> Self {
+        let has_flavin =
+            crate::chain_eval::holo_propagate::has_flavin_prosthetic_cofactor(cofactors);
+        let has_nad = crate::chain_eval::holo_propagate::has_nad_cofactor(cofactors);
+        let pdom_iter = domains
+            .iter()
+            .filter(|d| d.source == ConstructDomainSource::PfamPdom)
+            .map(|d| (d.span, d.label.as_str()));
+        Self::resolve_from_spans(
+            pdom_iter,
+            has_flavin,
+            has_nad,
+            matched_motifs,
+            expressed_residues,
+        )
+    }
+
+    /// Stage-3 cargo-frame equivalent of [`Self::resolve`] using pre-DOMAK `.pdom` spans and
+    /// verified 3D cofactor codes (`INV-W11B-TOPO-SIDEDNESS-1`).
+    #[must_use]
+    pub(crate) fn resolve_from_stage3(
+        pdom_spans: &[crate::linkers_orthologs::LabeledDomainSpan],
+        verified_3d_cofactors: &[pvault_core::types::CofactorCode],
+        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+        cargo_residues: &[Residue],
+    ) -> Self {
+        let has_flavin = verified_3d_cofactors
+            .iter()
+            .any(|c| matches!(c.as_str(), "FAD" | "FMN"));
+        let has_nad = verified_3d_cofactors
+            .iter()
+            .any(|c| matches!(c.as_str(), "NAD" | "NAP" | "NDP" | "NAI"));
+        let pdom_iter = pdom_spans
+            .iter()
+            .filter_map(|sp| sp.family_name.as_deref().map(|lbl| (sp.span, lbl)));
+        Self::resolve_from_spans(
+            pdom_iter,
+            has_flavin,
+            has_nad,
+            matched_motifs,
+            cargo_residues,
+        )
+    }
+
+    fn resolve_from_spans<'a, I>(
+        pdom_spans: I,
+        has_flavin: bool,
+        has_nad: bool,
+        matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+        residues: &[Residue],
+    ) -> Self
+    where
+        I: Iterator<Item = (ConstructSpan1, &'a str)>,
+    {
+        let mut all_pdom: Vec<(ConstructSpan1, &'a str)> = Vec::new();
+        let mut redox_spans: Vec<RedoxCxxcDomainSpan> = Vec::new();
+        for (span, label) in pdom_spans {
+            all_pdom.push((span, label));
+            if pvault_core::types::is_pfam_redox_cxxc_fold(label) {
+                let policy = if is_pfam_flavoprotein_disulfide_reductase(label)
+                    || has_flavin
+                    || (has_nad && span_has_class1_oxidoreductase_cxxxxc(residues, span))
+                {
+                    RedoxCxxcPolicy::FlavoproteinRedoxFold
+                } else {
+                    RedoxCxxcPolicy::RedoxFoldAnnotated
+                };
+                redox_spans.push(RedoxCxxcDomainSpan { span, policy });
+            }
+        }
+        if !redox_spans.is_empty() {
+            return Self::DomainScoped(redox_spans);
+        }
+        let cofactor_flavo =
+            has_flavin || (has_nad && has_class1_oxidoreductase_cxxxxc_in_sequence(residues));
+        if !all_pdom.is_empty() {
+            if cofactor_flavo {
+                let mut motif_spans: Vec<RedoxCxxcDomainSpan> = all_pdom
+                    .iter()
+                    .filter(|&&(sp, _)| {
+                        span_has_class1_oxidoreductase_cxxxxc(residues, sp)
+                            || span_has_any_vicinal_dithiol(residues, sp)
+                    })
+                    .map(|&(span, _)| RedoxCxxcDomainSpan {
+                        span,
+                        policy: RedoxCxxcPolicy::FlavoproteinRedoxFold,
+                    })
+                    .collect();
+                if !motif_spans.is_empty() {
+                    motif_spans
+                        .sort_unstable_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+                    return Self::DomainScoped(motif_spans);
+                }
+                return Self::ChainWideFallback(RedoxCxxcPolicy::FlavoproteinRedoxFold);
+            }
+            return Self::DomainScoped(Vec::new());
+        }
+        if cofactor_flavo {
+            return Self::ChainWideFallback(RedoxCxxcPolicy::FlavoproteinRedoxFold);
+        }
+        if has_prosite_trx_or_grx_motif(matched_motifs)
+            || has_canonical_trx_or_grx_active_site_sequence(residues)
+        {
+            return Self::ChainWideFallback(RedoxCxxcPolicy::RedoxFoldAnnotated);
+        }
+        Self::ChainWideFallback(RedoxCxxcPolicy::NonRedoxFold)
+    }
+
+    /// Returns `true` iff `(res_i_1based, res_j_1based)` is a catalytic redox dithiol inside an
+    /// authorized redox/flavoprotein domain span (or chain-wide fallback when `.pdom` is absent).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_catalytic_pair(
+        &self,
+        res_i_1based: ConstructPos1,
+        res_j_1based: ConstructPos1,
+    ) -> bool {
+        match self {
+            Self::ChainWideFallback(policy) => policy.is_catalytic_pair(res_i_1based, res_j_1based),
+            Self::DomainScoped(spans) => spans.iter().any(|s| {
+                s.contains_pair(res_i_1based, res_j_1based)
+                    && s.policy.is_catalytic_pair(res_i_1based, res_j_1based)
+            }),
+        }
+    }
+}
+
+fn span_slice_residues(residues: &[Residue], span: ConstructSpan1) -> &[Residue] {
+    let s0 = usize::from(span.start_1based().saturating_sub(1)).min(residues.len());
+    let e0 = usize::from(span.end_1based()).min(residues.len()).max(s0);
+    &residues[s0..e0]
+}
+
+fn span_has_class1_oxidoreductase_cxxxxc(residues: &[Residue], span: ConstructSpan1) -> bool {
+    has_class1_oxidoreductase_cxxxxc_in_sequence(span_slice_residues(residues, span))
+}
+
+fn span_has_any_vicinal_dithiol(residues: &[Residue], span: ConstructSpan1) -> bool {
+    let sub = span_slice_residues(residues, span);
+    sub.windows(4)
+        .any(|w| w[0] == Residue::C && w[3] == Residue::C)
+        || sub
+            .windows(6)
+            .any(|w| w[0] == Residue::C && w[5] == Residue::C)
 }
 
 fn is_pfam_flavoprotein_disulfide_reductase(label: &str) -> bool {
@@ -244,7 +400,7 @@ pub(crate) struct Cysteine3dPartitionInput<'a> {
     pub(crate) interchain_disulfide_mask: &'a [bool],
     pub(crate) raw_disulfide_pairs: &'a [DisulfideCysPairDto],
     pub(crate) raw_exposed_free_cys: &'a [ExposedFreeCysDto],
-    pub(crate) redox_policy: RedoxCxxcPolicy,
+    pub(crate) redox_scope: &'a RedoxCxxcScope,
 }
 
 /// Complete disjoint cysteine partition projected onto [`ChainSurfaceAuditDto`].
@@ -422,6 +578,11 @@ fn assign_metal_coordinated_cysteines(
     )
 }
 
+#[inline]
+fn finite_dist_or_inf(d: f32) -> f32 {
+    if d.is_finite() { d } else { f32::INFINITY }
+}
+
 fn assign_intrachain_disulfides(
     inp: &Cysteine3dPartitionInput<'_>,
     mat_s0: usize,
@@ -439,8 +600,29 @@ fn assign_intrachain_disulfides(
             p
         })
         .collect();
-    sorted_pairs.sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
+    // Deduplicate identical `(res_i, res_j)` candidate entries keeping the shortest Cβ/Cα distance.
+    sorted_pairs.sort_unstable_by(|a, b| {
+        (a.res_i_1based, a.res_j_1based)
+            .cmp(&(b.res_i_1based, b.res_j_1based))
+            .then_with(|| {
+                finite_dist_or_inf(a.cb_distance_a).total_cmp(&finite_dist_or_inf(b.cb_distance_a))
+            })
+            .then_with(|| {
+                finite_dist_or_inf(a.ca_distance_a).total_cmp(&finite_dist_or_inf(b.ca_distance_a))
+            })
+    });
     sorted_pairs.dedup_by_key(|p| (p.res_i_1based, p.res_j_1based));
+    // Greedy pairing ordered by shortest geometric Sγ/Cβ distance (tie-breaking on Cα distance,
+    // then deterministic sequence indices) so proximate true disulfide bonds are never stolen by
+    // lower-index bystander cysteines in Cys-rich / cysteine-knot folds.
+    sorted_pairs.sort_unstable_by(|a, b| {
+        finite_dist_or_inf(a.cb_distance_a)
+            .total_cmp(&finite_dist_or_inf(b.cb_distance_a))
+            .then_with(|| {
+                finite_dist_or_inf(a.ca_distance_a).total_cmp(&finite_dist_or_inf(b.ca_distance_a))
+            })
+            .then_with(|| (a.res_i_1based, a.res_j_1based).cmp(&(b.res_i_1based, b.res_j_1based)))
+    });
 
     let mut disulfide_pairs: Vec<DisulfideCysPairDto> = Vec::with_capacity(sorted_pairs.len());
     let mut disulfide_bonded_cys_1based: Vec<ConstructPos1> =
@@ -469,12 +651,13 @@ fn assign_intrachain_disulfides(
         disulfide_bonded_cys_1based.push(pair.res_i_1based);
         disulfide_bonded_cys_1based.push(pair.res_j_1based);
         if inp
-            .redox_policy
+            .redox_scope
             .is_catalytic_pair(pair.res_i_1based, pair.res_j_1based)
         {
             catalytic_cxxc_pairs_count = catalytic_cxxc_pairs_count.saturating_add(1);
         }
     }
+    disulfide_pairs.sort_unstable_by_key(|p| (p.res_i_1based, p.res_j_1based));
     (
         disulfide_pairs,
         disulfide_bonded_cys_1based,
@@ -613,7 +796,7 @@ mod tests {
                     coord_8a: 8,
                 },
             ],
-            redox_policy: RedoxCxxcPolicy::NonRedoxFold,
+            redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });
 
         assert_eq!(part.mature_cys_count, 9);
@@ -634,5 +817,145 @@ mod tests {
             + part.abstained_free_cysteines_count
             + part.unmodeled_mature_cys_count;
         assert_eq!(sum, part.mature_cys_count);
+    }
+
+    #[test]
+    fn redox_scope_exempts_trx_and_fad_spans_without_exempting_fused_cargo() {
+        // 1. TrxA (aa 1..=30) fused to disulfide-stabilized cargo (aa 35..=70):
+        //    TrxA catalytic C10-C13 (`|i-j| == 3`) MUST be exempted, while cargo structural
+        //    C50-C53 (`|i-j| == 3`) MUST NOT be exempted!
+        let mut seq = vec![Residue::A; 70];
+        seq[9] = Residue::C; // pos 10 (TrxA active site)
+        seq[12] = Residue::C; // pos 13 (TrxA active site)
+        seq[49] = Residue::C; // pos 50 (Cargo structural CXXC)
+        seq[52] = Residue::C; // pos 53 (Cargo structural CXXC)
+        let domains = [
+            ConstructDomainSpanDto {
+                span: ConstructSpan1::from_raw_1based(1, 30).expect("trx"),
+                label: "PF00085 Thioredoxin".to_owned(),
+                source: ConstructDomainSource::PfamPdom,
+            },
+            ConstructDomainSpanDto {
+                span: ConstructSpan1::from_raw_1based(35, 70).expect("cargo"),
+                label: "PF00018 SH3_1".to_owned(),
+                source: ConstructDomainSource::PfamPdom,
+            },
+        ];
+        let scope = RedoxCxxcScope::resolve(&domains, &[], &[], &seq);
+        let pos = |p: u16| ConstructPos1::new(p).expect("pos1");
+        assert!(scope.is_catalytic_pair(pos(10), pos(13)));
+        assert!(
+            !scope.is_catalytic_pair(pos(50), pos(53)),
+            "Cargo domain structural C-x-x-C on TrxA-Cargo fusion must NOT be exempted"
+        );
+        let modeled = vec![true; 70];
+        let falses = vec![false; 70];
+        let part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &seq,
+            mature_span: ConstructSpan1::from_raw_1based(1, 70).expect("span"),
+            modeled_mask: &modeled,
+            abstained_low_res_mask: &falses,
+            metal_coordinated_positions: &[],
+            interchain_disulfide_mask: &falses,
+            raw_disulfide_pairs: &[
+                DisulfideCysPairDto {
+                    res_i_1based: pos(10),
+                    res_j_1based: pos(13),
+                    cb_distance_a: 3.8,
+                    ca_distance_a: 5.2,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: pos(50),
+                    res_j_1based: pos(53),
+                    cb_distance_a: 3.9,
+                    ca_distance_a: 5.4,
+                },
+            ],
+            raw_exposed_free_cys: &[],
+            redox_scope: &scope,
+        });
+        assert_eq!(part.disulfide_pairs_total_count, 2);
+        assert_eq!(part.catalytic_cxxc_pairs_count, 1);
+
+        // 2. Cofactor-verified flavoprotein (FAD) whose `.pdom` label lies outside
+        //    `{PF00070, PF07992, PF02852}` must STILL exempt its Class-I `C-x(4)-C` catalytic pair!
+        let mut flavo_seq = vec![Residue::A; 80];
+        flavo_seq[19] = Residue::C; // pos 20
+        flavo_seq[24] = Residue::C; // pos 25 (`|25 - 20| == 5`)
+        let flavo_domains = [
+            ConstructDomainSpanDto {
+                span: ConstructSpan1::from_raw_1based(1, 40).expect("dom1"),
+                label: "PF99999 Unlisted_Flavoprotein".to_owned(),
+                source: ConstructDomainSource::PfamPdom,
+            },
+            ConstructDomainSpanDto {
+                span: ConstructSpan1::from_raw_1based(45, 80).expect("dom2"),
+                label: "PF00018 SH3_1".to_owned(),
+                source: ConstructDomainSource::PfamPdom,
+            },
+        ];
+        let fad_cof = [CofactorAnnotationDto::new(
+            "FAD",
+            pvault_core::types::CofactorClass::ProstheticMetalOrRedox,
+            crate::dto::CofactorProvenance::PdbHolo,
+            true,
+        )];
+        let flavo_scope = RedoxCxxcScope::resolve(&flavo_domains, &fad_cof, &[], &flavo_seq);
+        assert!(
+            flavo_scope.is_catalytic_pair(pos(20), pos(25)),
+            "FAD-verified flavoprotein outside listed Pfam IDs must retain C-x(4)-C exemption"
+        );
+        assert!(
+            !flavo_scope.is_catalytic_pair(pos(50), pos(55)),
+            "Unrelated cargo domain span on FAD-verified fusion must not be exempted"
+        );
+    }
+
+    #[test]
+    fn greedy_disulfide_pairing_prefers_shortest_geometric_distance_over_sequence_index() {
+        let pos = |p: u16| ConstructPos1::new(p).expect("pos1");
+        let mut knot_seq = vec![Residue::A; 60];
+        knot_seq[9] = Residue::C; // pos 10
+        knot_seq[12] = Residue::C; // pos 13
+        knot_seq[49] = Residue::C; // pos 50
+        let knot_modeled = vec![true; 60];
+        let knot_falses = vec![false; 60];
+        let knot_part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &knot_seq,
+            mature_span: ConstructSpan1::from_raw_1based(1, 60).expect("span"),
+            modeled_mask: &knot_modeled,
+            abstained_low_res_mask: &knot_falses,
+            metal_coordinated_positions: &[],
+            interchain_disulfide_mask: &knot_falses,
+            raw_disulfide_pairs: &[
+                DisulfideCysPairDto {
+                    res_i_1based: pos(10),
+                    res_j_1based: pos(13),
+                    cb_distance_a: 4.8,
+                    ca_distance_a: 6.1,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: pos(10),
+                    res_j_1based: pos(50),
+                    cb_distance_a: 3.7,
+                    ca_distance_a: 5.1,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: pos(13),
+                    res_j_1based: pos(50),
+                    cb_distance_a: f32::NAN,
+                    ca_distance_a: 5.0,
+                },
+            ],
+            raw_exposed_free_cys: &[],
+            redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        });
+        assert_eq!(knot_part.disulfide_pairs.len(), 1);
+        assert_eq!(knot_part.disulfide_pairs[0].res_i_1based, pos(10));
+        assert_eq!(
+            knot_part.disulfide_pairs[0].res_j_1based,
+            pos(50),
+            "Shorter geometric Cβ distance (3.7 Å) must win over lower-index (10, 13) (4.8 Å)"
+        );
     }
 }

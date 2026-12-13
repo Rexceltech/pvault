@@ -5,7 +5,6 @@ use super::orthologs::ChainVaultAnnotations;
 use crate::chain_eval::PrecomputedChainSpine;
 use crate::domak_3d::segment_construct_domains_domak_3d;
 use crate::dto::{ConstructDomainSource, ConstructDomainSpanDto};
-use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::types::{
     Canonical, CanonicalPos1, ClusterId, Construct, ConstructSpan1, FamilyId, FrameProjection,
@@ -2008,7 +2007,6 @@ pub(crate) struct DomainEvalChainContext<'a> {
     pub(crate) matched_accession: Option<&'a str>,
     pub(crate) seeded_unique_member_sid: Option<SeqId>,
     pub(crate) exact_member_sid: Option<SeqId>,
-    pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) cluster_hits: &'a [TransitiveClusterHit],
     pub(crate) header_agnostic: bool,
 }
@@ -2025,7 +2023,6 @@ impl<'a> DomainEvalChainContext<'a> {
                 .then_some(input.seeded_unique_member_sid)
                 .flatten(),
             exact_member_sid: input.exact_member_anchor.map(|a| a.seq_id),
-            intent: input.query.intent,
             cluster_hits: input.cluster_hits,
             header_agnostic: input.is_multi_copy_expressed_class,
         }
@@ -2740,17 +2737,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         added
     }
 
-    /// Stage 2 (post-cleavage): runs DOMAK 3D segmentation when `.pdom` has `< 2` domains (and not
-    /// superseded by composite 3D), normalizes domain DTOs, evaluates inter-domain linkers bounded
-    /// by `target_core_bounds`, and computes template point mutations.
+    /// Stage 2 (post-cleavage): runs DOMAK 3D domain segmentation when `.pdom` has `< 2` domains
+    /// (and is not superseded by composite 3D), normalizes non-overlapping domain DTOs, and
+    /// packages pre-DOMAK SEA/cofactor/family annotations into [`ChainDomainsAndLinkers`].
     pub(crate) fn finalize_chain_domains_and_linkers(
         chain: &ParsedFastaChain,
-        ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
         pre_domak: PreDomakPdomResult,
-        target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
         is_composite_3d: bool,
-        tm_spans: &[ConstructSpan1],
     ) -> ChainDomainsAndLinkers {
         let PreDomakPdomResult {
             spans: pdom_spans,
@@ -2786,16 +2780,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let normalized =
             normalize_non_overlapping_labeled_domains(raw_labeled, chain.residues.len());
         let domains = build_domain_span_dtos(&normalized, domain_source);
-        let projected_spans: Vec<pvault_core::types::ConstructSpan1> =
-            normalized.iter().map(|d| d.span).collect();
 
-        let _ = (
-            projected_spans,
-            ctx.intent,
-            tm_spans,
-            target_core_bounds,
-            is_composite_3d,
-        );
         ChainDomainsAndLinkers {
             domains,
             pdom_sea_spans,

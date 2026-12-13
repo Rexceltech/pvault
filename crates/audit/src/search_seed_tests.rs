@@ -270,8 +270,185 @@ fn cbs_indel_invariance_and_score_monotonicity() {
         (50_000_000, 150_000),
     )
     .expect("higher eval");
-    assert!(eval_higher.cbs_bit_score > eval_no_gap.cbs_bit_score);
-    assert!(eval_higher.cbs_e_value < eval_no_gap.cbs_e_value);
+    // Pure 4-AA `{E,L,A,K}` composition has positive random pair expectation (`mu_comp > 0`), so
+    // exact Altschul (2001) MGF has no positive root (`lambda_u == 0.0`) and collapses both to 0 bits.
+    assert_eq!(eval_no_gap.lambda_u, 0.0);
+    assert_eq!(eval_no_gap.cbs_bit_score, 0.0);
+    assert_eq!(eval_higher.cbs_bit_score, 0.0);
+    assert_eq!(
+        classify_cbs_rejection(&eval_higher),
+        Some(CbsRejectionReason::CompositionInflatedScore)
+    );
+}
+
+#[test]
+fn cbs_exact_altschul_2001_lambda_u_rescaling_globular_parity() {
+    use core::num::NonZeroU16;
+
+    // Canonical Robinson-Robinson BLOSUM62 background composition:
+    // exact MGF root == BLOSUM62_BG_EXACT_LAMBDA_U, ratio == 1.0 (< 1e-12).
+    let sum_bg: f64 = BLOSUM62_BG_PROBS[..20].iter().map(|&p| f64::from(p)).sum();
+    let mut p_bg = [0.0_f64; 20];
+    for a in 0..20 {
+        p_bg[a] = f64::from(BLOSUM62_BG_PROBS[a]) / sum_bg;
+    }
+    let (lam_bg, mu_bg, _) = solve_blosum62_composition_lambda_u(&p_bg, &p_bg);
+    assert!(
+        (lam_bg - BLOSUM62_BG_EXACT_LAMBDA_U).abs() < 1.0e-12,
+        "Exact background MGF root mismatch: {lam_bg} vs {BLOSUM62_BG_EXACT_LAMBDA_U}"
+    );
+    assert!((mu_bg - BLOSUM62_BG_PAIR_MU).abs() < 1.0e-12);
+    let mut mgf_check = 0.0_f64;
+    for a in 0..20 {
+        for b in 0..20 {
+            mgf_check += p_bg[a] * p_bg[b] * (lam_bg * f64::from(BLOSUM62_SCORES[a][b])).exp();
+        }
+    }
+    assert!(
+        (mgf_check - 1.0).abs() < 1.0e-12,
+        "20x20 MGF residual must vanish: {mgf_check}"
+    );
+
+    // Construct a canonical Robinson-Robinson globular sequence matching BLOSUM62_BG_PROBS
+    // (1000-aa discretization: |p_emp - p_bg| <= 0.0005), verifying ratio == 1.000 within 1%
+    // AND exact bit-score conservation when lambda_u >= BLOSUM62_BG_EXACT_LAMBDA_U.
+    let mut rr_seq = Vec::with_capacity(1000);
+    for (idx, &p) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "BLOSUM62_BG_PROBS entries are in (0, 0.12), so round(p * 1000) is in 1..=120"
+        )]
+        let count = (f64::from(p) * 1000.0).round() as usize;
+        let res = Residue::from_u8(u8::try_from(idx).expect("idx < 20")).expect("canonical AA");
+        for _ in 0..count {
+            rr_seq.push(res);
+        }
+    }
+    let rr_len = u16::try_from(rr_seq.len()).expect("len");
+    let zero_bias = vec![0i8; rr_seq.len()];
+    let glob_hit = make_synthetic_hit(
+        10,
+        vec![DeltaOp::Match {
+            len: NonZeroU16::new(rr_len).expect("nz"),
+        }],
+        120.0,
+        1.0e-25,
+        55,
+        rr_len,
+    );
+    let glob_eval = evaluate_alignment_cbs(
+        &rr_seq,
+        &zero_bias,
+        &rr_seq,
+        &glob_hit,
+        rr_len,
+        (50_000_000, 150_000),
+    )
+    .expect("glob eval");
+    assert!(
+        (glob_eval.lambda_scale_ratio - 1.0).abs() < 0.005
+            && (glob_eval.cbs_bit_score - 120.0).abs() < 0.6,
+        "Robinson-Robinson globular alignment must preserve bit score within 0.5%: {glob_eval:?}"
+    );
+
+    // Complementary query vs. target compositions (hydrophobic vs. charged: lambda_u > lambda_bg,
+    // zero score inflation) must clamp lambda_scale_ratio to 1.0 and preserve bit score to 1e-10.
+    let mut anti_target = rr_seq.clone();
+    for r in &mut anti_target {
+        *r = match *r {
+            Residue::L => Residue::D,
+            Residue::I => Residue::E,
+            Residue::V => Residue::K,
+            other => other,
+        };
+    }
+    let ni_eval = evaluate_alignment_cbs(
+        &rr_seq,
+        &zero_bias,
+        &anti_target,
+        &glob_hit,
+        rr_len,
+        (50_000_000, 150_000),
+    )
+    .expect("no-inflation eval");
+    assert!(
+        ni_eval.lambda_u > BLOSUM62_BG_EXACT_LAMBDA_U
+            && (ni_eval.lambda_scale_ratio - 1.0).abs() < 1.0e-12
+            && (ni_eval.cbs_bit_score - 120.0).abs() < 1.0e-10,
+        "Uninflated alignment (lambda_u >= lambda_bg) must clamp ratio=1.0 and preserve exact bit score: {ni_eval:?}"
+    );
+}
+
+#[test]
+fn cbs_exact_altschul_2001_lambda_u_rescaling_coiled_coil_parity() {
+    use core::num::NonZeroU16;
+
+    // Coiled-coil composition (`mu_comp < 0`, `0 < lambda_u < lambda_u_bg`):
+    // verify exact Altschul (2001) Eq. 2 bit score AND strict monotonicity in hit.bit_score.
+    let nat_cc = parse_res_test(concat!(
+        "MDAIKKKMQMLKLDKENALDRAEQAEADKKAAEDRSKQLEDELVSLQKKLKGTEDELDKYSEALKDAQEKLELAEKKATD",
+        "AEADVASLNRRIQLVEEELDRAQERLATALQKLEEAEKAADESERGMKVIESRAQKDEEKMEIQEIQLKEAKHIAEDADR"
+    ));
+    let zero_cc_bias = vec![0i8; nat_cc.len()];
+    let len_u16 = u16::try_from(nat_cc.len()).expect("len");
+    let cc_lo = make_synthetic_hit(
+        11,
+        vec![DeltaOp::Match {
+            len: NonZeroU16::new(len_u16).expect("nz"),
+        }],
+        120.0,
+        1.0e-25,
+        45,
+        len_u16,
+    );
+    let cc_hi = make_synthetic_hit(
+        11,
+        vec![DeltaOp::Match {
+            len: NonZeroU16::new(len_u16).expect("nz"),
+        }],
+        180.0,
+        1.0e-45,
+        45,
+        len_u16,
+    );
+    let eval_lo = evaluate_alignment_cbs(
+        &nat_cc,
+        &zero_cc_bias,
+        &nat_cc,
+        &cc_lo,
+        len_u16,
+        (50_000_000, 150_000),
+    )
+    .expect("cc_lo");
+    let eval_hi = evaluate_alignment_cbs(
+        &nat_cc,
+        &zero_cc_bias,
+        &nat_cc,
+        &cc_hi,
+        len_u16,
+        (50_000_000, 150_000),
+    )
+    .expect("cc_hi");
+    assert!(
+        eval_lo.lambda_u > 0.05 && eval_lo.lambda_u < 0.12,
+        "Coiled-coil lambda_u must be ~0.0758, got {}",
+        eval_lo.lambda_u
+    );
+    let ka = KarlinAltschulParams::BLOSUM62_GAPPED;
+    let s_180 = (180.0_f64 * core::f64::consts::LN_2 + ka.k.ln()) / ka.lambda;
+    let expected_bits_180 = (ka.lambda * s_180 * (eval_hi.lambda_u / BLOSUM62_BG_EXACT_LAMBDA_U)
+        - ka.k.ln())
+        / core::f64::consts::LN_2;
+    assert!(
+        (eval_hi.cbs_bit_score - expected_bits_180).abs() < 1.0e-10,
+        "Coiled-coil Altschul (2001) Eq. 2 bit score mismatch: got {}, expected {expected_bits_180}",
+        eval_hi.cbs_bit_score
+    );
+    assert!(
+        eval_hi.cbs_bit_score > eval_lo.cbs_bit_score && eval_hi.cbs_e_value < eval_lo.cbs_e_value,
+        "CBS bit score and E-value must be strictly monotone for mu_comp < 0"
+    );
 }
 
 #[test]

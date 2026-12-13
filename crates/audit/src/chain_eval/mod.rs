@@ -347,7 +347,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) biology: ChainBiologyClass,
     pub(super) bayesian_evidence: ChainBayesianEvidence,
     pub(super) interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    pub(super) redox_policy: crate::cys_partition::RedoxCxxcPolicy,
+    pub(super) redox_scope: crate::cys_partition::RedoxCxxcScope,
 }
 
 pub(super) type HoistedEpistasisTuple = (
@@ -792,9 +792,12 @@ fn compute_cargo_local_sp_end0(
 const TYPE1_CTERM_TM_START_PCT_MIN: usize = 70;
 /// Von Heijne positive-inside flanking `K+R` window length (`15 aa`), matching `tm_3d_bayes.rs`.
 const TYPE1_KR_FLANK_WINDOW_AA: usize = 15;
-/// Calibrated Type-I secretory ectodomain N-out prior (`p = 0.95`) for `Secreted`-intent single
-/// C-terminal TM anchors lacking a detected `>= 15 aa` signal peptide (`RW-4`, `INV-2`).
-const TYPE1_SECRETED_CTERM_TM_SP_PRIOR: f32 = 0.95;
+/// Moderate `Secreted`-intent Type-I ectodomain N-out orientation prior (`0.76`, yielding
+/// `p0_prior ≈ 0.875` / `+1.95` nats on strong TM helices while smoothly attenuating toward
+/// `Indeterminate` on weak helices) passed through `TmTopologyFusionInput::sp_posterior` with
+/// `TailAnchoredPrior::None` (replacing the retired extreme `0.95` override and `P0DTC2`-specific
+/// 60-aa asymmetric C-tail scan; `RW-4`, `INV-2`).
+const TYPE1_SECRETED_ECTODOMAIN_N_OUT_PRIOR: f32 = 0.76;
 
 /// Counts flanking `K+R` residues and window length in the 15-aa von Heijne positive-inside
 /// regions immediately N- and C-terminal to a single retained TM helix (`RW-4`, `INV-2`).
@@ -891,21 +894,10 @@ pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
     }
     let (loop_n, loop_c) =
         count_single_tm_flanking_kr(spec.cargo_residues, tm.span, spec.cargo_sp_end0);
-    // Allow C-terminal cytosolic tails (<= 60 aa) whose proximal 15-aa flank is occupied by a
-    // juxtamembrane S-palmitoylation Cys cluster (e.g., viral Type-I spikes like SARS-CoV-2
-    // P0DTC2: N-15 K+R=2, C-15 K+R=1, full 37-aa C-tail K+R=4) to satisfy the K+R tie/surplus
-    // check while still preserving true Type-IV tail-anchored negatives where the full tail has
-    // fewer K+R than the N-terminal flank.
-    let tm_e0 = usize::from(tm.span.end_1based()).min(seq_len);
-    let c_tail_end = tm_e0.saturating_add(60).min(seq_len);
-    let c_tail_kr = u16::try_from(
-        spec.cargo_residues[tm_e0..c_tail_end]
-            .iter()
-            .filter(|&&r| matches!(r, Residue::K | Residue::R))
-            .count(),
-    )
-    .unwrap_or(u16::MAX);
-    if loop_c.flanking_kr_count < loop_n.flanking_kr_count && c_tail_kr < loop_n.flanking_kr_count {
+    // Symmetric 15-aa von Heijne positive-inside check: preserve true Type-IV tail-anchored
+    // orientations whenever the N-terminal flank carries strictly more positive charge than the
+    // symmetric 15-aa C-terminal flank.
+    if loop_c.flanking_kr_count < loop_n.flanking_kr_count {
         return (base_loops, base_n_term_topo);
     }
     let slab_3d = if spec.rescued_tm_spans.contains(&tm.span) {
@@ -923,7 +915,7 @@ pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
     let override_fusion = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
         helices: &helix_input,
         loops: &loops_input,
-        sp_posterior: TYPE1_SECRETED_CTERM_TM_SP_PRIOR,
+        sp_posterior: TYPE1_SECRETED_ECTODOMAIN_N_OUT_PRIOR,
         tail_anchored_prior: TailAnchoredPrior::None,
         cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
     });
@@ -956,7 +948,7 @@ fn compute_stage3_disulfide_sidedness_anchor(
     if surf.disulfide_pairs.is_empty() || sorted_tm_spans.is_empty() {
         return pvtopo::DisulfideSidednessAnchor::None;
     }
-    let redox_policy = crate::cys_partition::RedoxCxxcPolicy::resolve_from_stage3(
+    let redox_scope = crate::cys_partition::RedoxCxxcScope::resolve_from_stage3(
         &stage3.final_pdom.spans,
         &stage3.structural_model.verified_3d_cofactors,
         &input.spine.matched_motifs,
@@ -966,7 +958,7 @@ fn compute_stage3_disulfide_sidedness_anchor(
         &surf.disulfide_pairs,
         sorted_tm_spans,
         &surf.metal_coordinated_residues,
-        redox_policy,
+        &redox_scope,
     )
 }
 
@@ -3048,9 +3040,9 @@ fn reconcile_chain_cys_partition_and_buffer(
     domains: &[ConstructDomainSpanDto],
     cofactors: &[CofactorAnnotationDto],
     buf_state: &mut ChainNeffAndBufferState,
-) -> crate::cys_partition::RedoxCxxcPolicy {
+) -> crate::cys_partition::RedoxCxxcScope {
     let expressed_residues = &input.expressed_chain.residues;
-    let redox_policy = crate::cys_partition::RedoxCxxcPolicy::resolve(
+    let redox_scope = crate::cys_partition::RedoxCxxcScope::resolve(
         domains,
         cofactors,
         &input.spine.matched_motifs,
@@ -3058,17 +3050,17 @@ fn reconcile_chain_cys_partition_and_buffer(
     );
     let seq_len = expressed_residues.len();
     if seq_len == 0 {
-        return redox_policy;
+        return redox_scope;
     }
     let Some(surf_ref) = stage3.structural_model.surface_audit.as_ref() else {
-        return redox_policy;
+        return redox_scope;
     };
     let mature_span = buf_state
         .cleavage_profile
         .mature_span
         .or_else(|| ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX)));
     let Some(mature_span) = mature_span else {
-        return redox_policy;
+        return redox_scope;
     };
     let (modeled_mask, abstained_low_res_mask) =
         ChainStructuralModel::compute_modeled_and_abstained_masks(
@@ -3086,7 +3078,7 @@ fn reconcile_chain_cys_partition_and_buffer(
         surf_ref,
     );
     let Some(ref mut surf) = stage3.structural_model.surface_audit else {
-        return redox_policy;
+        return redox_scope;
     };
     let raw_inter = input.spine.interchain_disulfide_mask.as_bool_slice();
     let mut inter_mask = vec![false; seq_len];
@@ -3111,7 +3103,7 @@ fn reconcile_chain_cys_partition_and_buffer(
             interchain_disulfide_mask: &inter_mask,
             raw_disulfide_pairs: &surf.disulfide_pairs,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
-            redox_policy,
+            redox_scope: &redox_scope,
         },
     );
     partition.apply_to_surface_audit(surf);
@@ -3130,7 +3122,7 @@ fn reconcile_chain_cys_partition_and_buffer(
                 stage3.structural_model.surface_audit.as_ref(),
             );
     }
-    redox_policy
+    redox_scope
 }
 
 fn refresh_reconciled_chain_buffer_state(
@@ -3203,7 +3195,7 @@ fn assemble_stage4_chain_output(
         ),
     );
     let domains = bundle.domains_and_linkers.domains;
-    let redox_policy = reconcile_chain_cys_partition_and_buffer(
+    let redox_scope = reconcile_chain_cys_partition_and_buffer(
         input,
         stage1,
         &mut stage3,
@@ -3255,7 +3247,7 @@ fn assemble_stage4_chain_output(
             biology,
             bayesian_evidence: bundle.bayesian_evidence,
             interchain_disulfide_coverage,
-            redox_policy,
+            redox_scope,
         },
         bundle.motifs.nglyc_sequon_spans,
         bundle.raw_membrane_n_term_topology,
@@ -3668,19 +3660,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         IgBiologyClass,
     ) {
         let annotations = stage2.anchor.annotations();
-        let tm_spans: Vec<ConstructSpan1> = topology_spans
-            .iter()
-            .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
-            .map(|ts| ts.span)
-            .collect();
         let mut domains_and_linkers = Self::finalize_chain_domains_and_linkers(
             input.chain,
-            DomainEvalChainContext::from_audit(input, annotations),
             input.spine,
             pre_domak_pdom,
-            cleavage_profile.target_core_span,
             stage3.structural_model.is_composite(),
-            &tm_spans,
         );
         apply_composite_3d_domains_fallback(stage3, &mut domains_and_linkers);
         let header_cue =

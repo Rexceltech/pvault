@@ -12,7 +12,7 @@ use crate::chain_eval::{
     FitnessVerdict, SingleConstructGuardReconcileInput, SingleGuardReconcileAction,
     reconcile_single_construct_structural_guards_core,
 };
-use crate::cys_partition::RedoxCxxcPolicy;
+use crate::cys_partition::{RedoxCxxcPolicy, RedoxCxxcScope};
 use crate::structural_model::{
     Domain3dModality, DomainResidueMap, DomainTopologySpan, ProjectedDomain3d,
 };
@@ -151,7 +151,7 @@ proptest! {
             &pairs,
             &tm_spans,
             &metal_res,
-            RedoxCxxcPolicy::NonRedoxFold,
+            &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         );
         prop_assert_eq!(anchor, expected_anchor);
 

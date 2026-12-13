@@ -92,6 +92,11 @@ pub struct TerminalBoundaryCapAuditDto {
     pub cuts_structured_element: bool,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub hydrophobic_overhang: bool,
+    /// `true` when the C-terminal boundary exposes a disordered proline-rich tail (`>= 4` Pro in
+    /// the last 6 residues); kept strictly distinct from `cuts_structured_element` because
+    /// poly-Pro tails are intrinsically disordered rather than severed secondary-structure elements.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub disordered_proline_overhang: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapped_span: Option<ConstructSpan1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,7 +121,9 @@ impl TerminalBoundaryCapAuditDto {
     #[inline]
     #[must_use]
     pub const fn has_cap_defect(&self) -> bool {
-        self.cuts_structured_element || self.hydrophobic_overhang
+        self.cuts_structured_element
+            || self.hydrophobic_overhang
+            || self.disordered_proline_overhang
     }
 
     /// Returns `true` iff this boundary cap audit is a no-op (zero cap defects, no boundary note,
@@ -410,18 +417,90 @@ const fn is_bulky_hydrophobic(r: Residue) -> bool {
     )
 }
 
+/// Canonical Chou & Fasman (1978, *Adv. Enzymol.* 47:45–148) / Pace & Scholtz (1998, *Biophys. J.*
+/// 75:422–427) $\alpha$-helix formers ($P_\alpha \ge 1.06$ plus Pace–Scholtz top-3 helix former `R`),
+/// excluding helix breakers and turn/loop residues (`{P, G, N, S, D, H, C, T, Y}`).
 #[inline]
-const fn is_structured_helix_or_sheet_former(r: Residue) -> bool {
+const fn is_chou_fasman_alpha_helix_former(r: Residue) -> bool {
     matches!(
         r,
         Residue::A
+            | Residue::E
             | Residue::L
+            | Residue::M
+            | Residue::Q
+            | Residue::K
+            | Residue::R
             | Residue::I
             | Residue::V
             | Residue::F
             | Residue::W
-            | Residue::Y
-            | Residue::M
+    )
+}
+
+/// Chou & Fasman (1978, Table I) $\beta$-sheet propensity (`× 100` integer hundredths) for
+/// $\beta$-sheet-compatible residues (`{V, I, Y, F, W, L, T, Q, M}` plus indifferent `A` at `83`);
+/// returns `None` for $\beta$-breakers (`{P, G, D, E, K, R, N, S, H}`), free-thiol `C`, and
+/// non-canonical residues.
+#[inline]
+const fn chou_fasman_beta_propensity_x100(r: Residue) -> Option<u16> {
+    match r {
+        Residue::V => Some(170),
+        Residue::I => Some(160),
+        Residue::Y => Some(147),
+        Residue::F => Some(138),
+        Residue::W => Some(137),
+        Residue::L => Some(130),
+        Residue::T => Some(119),
+        Residue::Q => Some(110),
+        Residue::M => Some(105),
+        Residue::A => Some(83),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff a 4-residue boundary window spans a coherent Chou–Fasman (1978) /
+/// Pace–Scholtz (1998) $\alpha$-helix or $\beta$-sheet propensity run (all 4 residues in the
+/// $\alpha$-helix-former set `{A, E, L, M, Q, K, R, I, V, F, W}`, OR all 4 residues non-breaking
+/// $\beta$-sheet-compatible with mean Chou–Fasman $P_\beta \ge 1.10$, explicitly including
+/// $\beta$-sheet former `T` while excluding loop/turn breakers `{G, P, S, N, D, H}`).
+#[inline]
+const fn is_structured_helix_or_sheet_window(window: [Residue; 4]) -> bool {
+    let all_alpha = is_chou_fasman_alpha_helix_former(window[0])
+        && is_chou_fasman_alpha_helix_former(window[1])
+        && is_chou_fasman_alpha_helix_former(window[2])
+        && is_chou_fasman_alpha_helix_former(window[3]);
+    if all_alpha {
+        return true;
+    }
+    match (
+        chou_fasman_beta_propensity_x100(window[0]),
+        chou_fasman_beta_propensity_x100(window[1]),
+        chou_fasman_beta_propensity_x100(window[2]),
+        chou_fasman_beta_propensity_x100(window[3]),
+    ) {
+        (Some(p0), Some(p1), Some(p2), Some(p3)) => (p0 + p1 + p2 + p3) >= 440,
+        _ => false,
+    }
+}
+
+/// Disorder-promoting polar/flexible residues eligible for C-terminal poly-Pro tail snapping
+/// (Campen et al. 2008 TOP-IDP disorder-promoting set `{G, S, P, A, E, Q, K, D, N, T}` —
+/// strictly excluding aromatic `Y` and $\beta$-branched hydrophobic `V`).
+#[inline]
+const fn is_disordered_tail_strip_residue(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::G
+            | Residue::S
+            | Residue::P
+            | Residue::A
+            | Residue::E
+            | Residue::Q
+            | Residue::K
+            | Residue::D
+            | Residue::N
+            | Residue::T
     )
 }
 
@@ -551,10 +630,7 @@ fn snap_terminal_cap_indices(
     match defects.c_defect {
         CDefectKind::ProlineOverhang => {
             while snapped_e > snapped_s + MIN_MATURE_CORE_LEN
-                && matches!(
-                    residues[snapped_e],
-                    Residue::P | Residue::G | Residue::S | Residue::T | Residue::Y | Residue::V
-                )
+                && is_disordered_tail_strip_residue(residues[snapped_e])
                 && e_idx.saturating_sub(snapped_e) < 16
             {
                 snapped_e -= 1;
@@ -740,6 +816,32 @@ pub fn evaluate_terminal_boundary_caps(
     )
 }
 
+fn resolve_uncleaved_sp_end(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    seq_len: usize,
+    s_idx: usize,
+    e_idx: usize,
+    sp_override: super::super::SignalPeptideOverride,
+    sp_clamp: super::PredictedSpClampPolicy,
+) -> Option<usize> {
+    if s_idx != 0 {
+        return None;
+    }
+    let sub = polypeptide.subslice(0..seq_len)?;
+    let raw_sp = super::super::resolve_construct_sp_cleavage_end(sub, sp_override)?;
+    let sp_end = if super::super::detect_canonical_expression_leader_with_core(sub.residues())
+        .is_some()
+        && sp_clamp != super::PredictedSpClampPolicy::Retracted
+    {
+        Some(usize::from(raw_sp))
+    } else {
+        sp_clamp
+            .apply_to_cleavage_end(sp_override, raw_sp)
+            .map(usize::from)
+    }?;
+    (sp_end > 0 && sp_end + MIN_MATURE_CORE_LEN <= e_idx + 1).then_some(sp_end)
+}
+
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -762,24 +864,8 @@ fn evaluate_span_boundary_caps(
     }
     let s_idx = usize::from(start_1based.saturating_sub(1)).min(seq_len - 1);
     let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
-    let uncleaved_sp_end = (s_idx == 0)
-        .then(|| {
-            polypeptide.subslice(0..seq_len).and_then(|sub| {
-                let raw_sp = super::super::resolve_construct_sp_cleavage_end(sub, sp_override)?;
-                if super::super::detect_canonical_expression_leader_with_core(sub.residues())
-                    .is_some()
-                    && sp_clamp != super::PredictedSpClampPolicy::Retracted
-                {
-                    Some(usize::from(raw_sp))
-                } else {
-                    sp_clamp
-                        .apply_to_cleavage_end(sp_override, raw_sp)
-                        .map(usize::from)
-                }
-            })
-        })
-        .flatten()
-        .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx + 1);
+    let uncleaved_sp_end =
+        resolve_uncleaved_sp_end(polypeptide, seq_len, s_idx, e_idx, sp_override, sp_clamp);
 
     let n_hydro_overhang = uncleaved_sp_end.is_some();
     let c_hydro_overhang = false;
@@ -790,18 +876,21 @@ fn evaluate_span_boundary_caps(
             .count()
             >= 4;
     let n_cuts_ss = s_idx > 0
-        && s_idx + 3 < seq_len
-        && (s_idx.saturating_sub(1)..=(s_idx + 2))
-            .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
-            .count()
-            >= 4;
-    let c_cuts_ss = (e_idx + 1 < seq_len
-        && e_idx >= 3
-        && ((e_idx - 2)..=(e_idx + 1).min(seq_len - 1))
-            .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
-            .count()
-            >= 4)
-        || c_proline_overhang;
+        && s_idx + 2 < seq_len
+        && is_structured_helix_or_sheet_window([
+            residues[s_idx - 1],
+            residues[s_idx],
+            residues[s_idx + 1],
+            residues[s_idx + 2],
+        ]);
+    let c_cuts_ss = e_idx + 1 < seq_len
+        && e_idx >= 2
+        && is_structured_helix_or_sheet_window([
+            residues[e_idx - 2],
+            residues[e_idx - 1],
+            residues[e_idx],
+            residues[e_idx + 1],
+        ]);
 
     let defects = CapDefectFlags {
         n_defect: if uncleaved_sp_end.is_some() {
@@ -841,6 +930,7 @@ fn evaluate_span_boundary_caps(
     TerminalBoundaryCapAuditDto {
         cuts_structured_element: n_cuts_ss || c_cuts_ss,
         hydrophobic_overhang: n_hydro_overhang || c_hydro_overhang,
+        disordered_proline_overhang: c_proline_overhang,
         snapped_span: ConstructSpan1::from_raw_1based(
             (snapped_s + 1) as u16,
             (snapped_e + 1) as u16,
@@ -983,7 +1073,11 @@ fn apply_native_secreted_sp_junction_guard(cap: &mut TerminalBoundaryCapAuditDto
     };
     cap.hydrophobic_overhang = false;
     if c_def_only {
-        let c_kind = if cap.note_kind == TerminalCapNoteKind::CProlineOverhang {
+        let c_kind = if cap.disordered_proline_overhang
+            || matches!(
+                cap.note_kind,
+                TerminalCapNoteKind::CProlineOverhang | TerminalCapNoteKind::UncleavedSpAndProline
+            ) {
             CDefectKind::ProlineOverhang
         } else {
             CDefectKind::CapOrHydrophobic
@@ -995,6 +1089,7 @@ fn apply_native_secreted_sp_junction_guard(cap: &mut TerminalBoundaryCapAuditDto
         .note_kind();
     } else {
         cap.cuts_structured_element = false;
+        cap.disordered_proline_overhang = false;
         cap.note_kind = TerminalCapNoteKind::None;
     }
 }
@@ -1012,10 +1107,12 @@ fn detect_reference_structured_truncation(
             .is_some_and(|ref_n0| {
                 ref_n0 > 0
                     && core_slice.len() >= 3
-                    && is_structured_helix_or_sheet_former(ref_seq[ref_n0 - 1])
-                    && is_structured_helix_or_sheet_former(core_slice[0])
-                    && is_structured_helix_or_sheet_former(core_slice[1])
-                    && is_structured_helix_or_sheet_former(core_slice[2])
+                    && is_structured_helix_or_sheet_window([
+                        ref_seq[ref_n0 - 1],
+                        core_slice[0],
+                        core_slice[1],
+                        core_slice[2],
+                    ])
             });
     let last_c = core_slice.len() - 1;
     let c_cuts_ref = proj
@@ -1024,10 +1121,12 @@ fn detect_reference_structured_truncation(
         .is_some_and(|ref_c0| {
             ref_c0 + 1 < ref_seq.len()
                 && core_slice.len() >= 3
-                && is_structured_helix_or_sheet_former(core_slice[last_c - 2])
-                && is_structured_helix_or_sheet_former(core_slice[last_c - 1])
-                && is_structured_helix_or_sheet_former(core_slice[last_c])
-                && is_structured_helix_or_sheet_former(ref_seq[ref_c0 + 1])
+                && is_structured_helix_or_sheet_window([
+                    core_slice[last_c - 2],
+                    core_slice[last_c - 1],
+                    core_slice[last_c],
+                    ref_seq[ref_c0 + 1],
+                ])
         });
     (n_cuts_ref, c_cuts_ref)
 }
@@ -1230,12 +1329,17 @@ mod tests {
 
     #[test]
     fn c_proline_overhang_uncleaved_sp_and_3d_dssp_cuts_still_fire() {
-        // 1. C-terminal poly-Proline overhang (>= 4 Pro in last 6 aa) still fires.
+        // 1. C-terminal poly-Proline overhang (>= 4 Pro in last 6 aa) fires as disordered overhang,
+        //    NOT as `cuts_structured_element`.
         let poly_p = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGPPPPPP");
         let pp_len = u16::try_from(poly_p.len()).expect("len");
         let pp_cap =
             evaluate_terminal_boundary_caps(PolypeptideSlice::full_length(&poly_p), 1, pp_len);
-        assert!(pp_cap.cuts_structured_element && pp_cap.has_cap_defect());
+        assert!(
+            !pp_cap.cuts_structured_element
+                && pp_cap.disordered_proline_overhang
+                && pp_cap.has_cap_defect()
+        );
         assert!(pp_cap.has_actionable_snap(1, pp_len));
 
         // 2. 3D Kabsch-Sander DSSP severed secondary-structure element still fires.
@@ -1257,6 +1361,58 @@ mod tests {
                 .boundary_note
                 .as_deref()
                 .is_some_and(|n| n.contains("α-helix"))
+        );
+    }
+
+    #[test]
+    fn chou_fasman_propensity_window_and_disordered_tail_strip_exclude_aromatic_beta_residues() {
+        // 1. Charged alpha-helix formers (E, Q, K, R) and beta-sheet former (T) trigger
+        //    `cuts_structured_element` on interior crop cuts, while loop residues do not.
+        let charged_helix = parse_seq("MGSNGSPGNSGSPGNEQKRGNSG");
+        let ch_cap = evaluate_terminal_boundary_caps(
+            PolypeptideSlice::full_length(&charged_helix),
+            1,
+            18, // slices inside `E(16)-Q(17)-K(18) | R(19)`
+        );
+        assert!(
+            ch_cap.cuts_structured_element && ch_cap.has_cap_defect(),
+            "Chou-Fasman/Pace-Scholtz charged helix EQKR cut must set cuts_structured_element"
+        );
+
+        let beta_strand = parse_seq("MGSNGSPGNSGSPGNVTIYGNSG");
+        let bs_cap = evaluate_terminal_boundary_caps(
+            PolypeptideSlice::full_length(&beta_strand),
+            1,
+            18, // slices inside `V(16)-T(17)-I(18) | Y(19)`
+        );
+        assert!(
+            bs_cap.cuts_structured_element && bs_cap.has_cap_defect(),
+            "Chou-Fasman beta-strand VTIY cut (including T) must set cuts_structured_element"
+        );
+
+        let loop_cut = parse_seq("MGSNGSPGNSGSPGNGSPNGNSG");
+        let lp_cap =
+            evaluate_terminal_boundary_caps(PolypeptideSlice::full_length(&loop_cut), 1, 18);
+        assert!(
+            !lp_cap.cuts_structured_element && !lp_cap.has_cap_defect(),
+            "Loop/turn residues GSPN must not trigger cuts_structured_element"
+        );
+
+        // 2. Disordered poly-Pro tail snap strips {G,S,P,A,E,Q,K,D,N,T} and STOPS before Y and V.
+        let yv_tail = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIYVSPPPP");
+        let yv_len = u16::try_from(yv_tail.len()).expect("len");
+        let yv_cap =
+            evaluate_terminal_boundary_caps(PolypeptideSlice::full_length(&yv_tail), 1, yv_len);
+        assert!(!yv_cap.cuts_structured_element);
+        assert!(yv_cap.disordered_proline_overhang);
+        assert!(yv_cap.has_cap_defect());
+        // `...Y(31) V(32) S(33) P(34) P(35) P(36) P(37)` -> strips `S, P, P, P, P`, stops at `V(32)`!
+        let snapped = yv_cap.snapped_span.expect("snapped_span");
+        assert_eq!(snapped.start_1based(), 1);
+        assert_eq!(
+            snapped.end_1based(),
+            32,
+            "Disordered tail strip must stop at V(32) and never chew into V or Y"
         );
     }
 
