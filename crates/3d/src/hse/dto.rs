@@ -84,8 +84,10 @@ pub const DISULFIDE_CB_NERF_MAX_A: f32 = 4.50;
 pub const DISULFIDE_CB_SHORT_SEP_MAX_A: f32 = 4.20;
 /// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a backbone-only ($C_\beta$-fallback) 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
-/// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.40 Å`) for direct `SgHeavyAtomVerified` acceptance.
-pub const DISULFIDE_SG_MIN_A: f32 = 1.40;
+/// Minimum reconstructed $S_\gamma - S_\gamma$ bond distance (`1.70 Å`) for direct
+/// `SgHeavyAtomVerified` acceptance (Petersen et al. 1999 $2.033 \pm 0.05\text{ \AA}$ minus
+/// `~0.33 Å` ideal-angle `NeRF` `CA–CB–SG` / virtual `CA–CB` reconstruction uncertainty).
+pub const DISULFIDE_SG_MIN_A: f32 = 1.70;
 /// Maximum reconstructed $S_\gamma - S_\gamma$ bond distance (`2.55 Å`) for a covalent disulfide bridge
 /// (Petersen et al. 1999 $2.033 \pm 0.017\text{ \AA}$ + `NeRF` v2 / Engh-Huber idealization budget $\le 0.50\text{ \AA}$,
 /// safely below non-bonded thiol vdW contact $3.60\text{ \AA}$ and $\text{Zn}^{2+}$ thiolate edge $3.84\text{ \AA}$).
@@ -526,25 +528,48 @@ pub struct ProssRescueMutationDto<S = Construct> {
     pub vep_ddg_log_odds: Option<f32>,
 }
 
+/// Closed 1-byte evidence tier for non-additive strict-weak-order PROSS ranking
+/// (`INV-W3-PROSS-DUAL-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum ProssEvidenceTier {
+    Unscored = 0,
+    Vep3dOnly = 1,
+    MsaOnly = 2,
+    MsaPlusVep = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ProssEvidenceTier>() == 1);
+
 impl<S> ProssRescueMutationDto<S> {
-    /// Unified bit-scale favorability score (`pssm_log2_odds.unwrap_or(0.0) + vep_ddg_log_odds.unwrap_or(0.0) / LN_2`)
-    /// used as the deterministic secondary sort key across Mode A, Mode B, and composite multi-domain
-    /// PROSS proposals (`INV-VEP-PROSS-DUAL-5`).
+    /// Non-additive lexicographic evidence rank key `(evidence_tier, primary_margin, secondary_margin)`
+    /// for strict total-order secondary sorting across Mode A (`MsaPlusVep` / `MsaOnly`), Mode B
+    /// (`Vep3dOnly`), and composite multi-domain PROSS proposals without adding correlated MSA and
+    /// inverse-folding log-odds (`INV-W3-PROSS-DUAL-3`, Goldenzweig et al. 2016).
+    ///
+    /// Tier precedence: `MsaPlusVep (3, vep_ddg, pssm_log2_odds)` > `MsaOnly (2, pssm_log2_odds, 0.0)`
+    /// > `Vep3dOnly (1, vep_ddg, 0.0)` > `Unscored (0, -inf, -inf)`.
     #[inline]
     #[must_use]
-    pub fn combined_favorability_bits(&self) -> f32 {
-        let pssm_bits = self.pssm_log2_odds.filter(|v| v.is_finite()).unwrap_or(0.0);
-        let vep_bits = self
-            .vep_ddg_log_odds
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            / core::f32::consts::LN_2;
-        pssm_bits + vep_bits
+    pub fn independent_evidence_rank_key(&self) -> (u8, f32, f32) {
+        let pssm = self.pssm_log2_odds.filter(|v| v.is_finite());
+        let vep = self.vep_ddg_log_odds.filter(|v| v.is_finite());
+        match (pssm, vep) {
+            (Some(p), Some(v)) => (ProssEvidenceTier::MsaPlusVep as u8, v, p),
+            (Some(p), None) => (ProssEvidenceTier::MsaOnly as u8, p, 0.0),
+            (None, Some(v)) => (ProssEvidenceTier::Vep3dOnly as u8, v, 0.0),
+            (None, None) => (
+                ProssEvidenceTier::Unscored as u8,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ),
+        }
     }
 }
 
-/// Surface conformational-entropy reduction crystallization patch (`E18`, Derewenda 2004/2011 SERP)
-/// with Trevino-Derewenda (2007) local `SAP-8Å` solubility guarding.
+/// Surface conformational-entropy reduction crystallization patch (`E18`, Derewenda 2004/2011;
+/// Goldschmidt et al. 2007 `SERp`) with Trevino, Scholtz & Pace (2007) local `SAP-8Å` solubility
+/// guarding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct SerpPatchDto<S = Construct> {
@@ -558,8 +583,9 @@ pub struct SerpPatchDto<S = Construct> {
     pub mean_sap_8a: f32,
     /// Mean MSA column Shannon entropy (bits) across the window.
     pub mean_shannon_entropy_bits: f32,
-    /// `true` if local `SAP-8Å >= 0.80` triggered the Trevino-Derewenda solubility guard
-    /// (retaining `Glu` negative charge and preferring `Lys/Gln -> Ser/Thr` over `-> Ala`).
+    /// `true` if local `SAP-8Å >= 0.80` (or mean `>= 0.65`) triggered the Trevino, Scholtz & Pace
+    /// (2007) solubility guard (retaining `Glu` negative charge and preferring `Lys/Gln -> Ser/Thr`
+    /// over `-> Ala`).
     pub trevino_solubility_guarded: bool,
     /// Recommended point substitutions within this patch (e.g., `["K142A", "E143A"]` or `["K142S", "Q144T"]`).
     pub suggested_substitutions: Vec<String>,

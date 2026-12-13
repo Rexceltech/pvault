@@ -23,44 +23,54 @@ pub(crate) const COARSE_ALPHA_HEMI_DIRS: usize = 64;
 /// supplemented by all 3 eigenvectors of the β-sheet component's strand orientation tensor.
 pub(crate) const COARSE_BETA_HEMI_DIRS: usize = 48;
 
-/// Canonical water-to-hydrocarbon transfer energies (kcal/mol; **positive = lipid-favorable**,
-/// **negative = polar/charged water-preferring**) ordered by `Residue::as_usize()`
+/// Exact whole-residue octanol-to-water transfer free energies (kcal/mol; **positive = lipid-favorable**,
+/// **negative = water-preferring**) ordered by `Residue::as_usize()`
 /// (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`).
 ///
-/// Grounded in Wimley & White (1996) *Nat. Struct. Biol.* 3:842–848, Moon & Fleming (2011)
-/// *PNAS* 108:10174–10177, and Lomize et al. (2012/2022) PPM water-to-bilayer core transfer scales.
+/// Verbatim negated $\Delta G_{\text{woct}}$ ($\Delta G_{\text{oct}\to\text{wat}} = -\Delta G_{\text{woct}}$)
+/// from White & Wimley (1999) *Annu. Rev. Biophys. Biomol. Struct.* 28:319–365, Table 2 (extending
+/// Wimley, Creamer & White 1996 *Biochemistry* 35:5109–5124) at physiological pH 7.4 (charged
+/// `D⁻, E⁻, K⁺, R⁺`; neutral `H⁰` with sidechain `pKa ≈ 6.0`). Because this is a whole-residue
+/// scale, `Gly (-1.15)` and `Ala (-0.50)` include the peptide-bond desolvation penalty.
 const TRANSFER_ENERGY_KCAL: [f32; 20] = [
-    0.50,  // A
-    0.70,  // C
-    -2.60, // D
-    -2.50, // E
-    1.75,  // F
-    0.00,  // G (neutral backbone reference)
-    -0.85, // H
-    1.85,  // I
-    -2.70, // K
-    1.80,  // L
-    1.25,  // M
-    -1.35, // N
-    -0.90, // P
-    -1.30, // Q
-    -2.80, // R
-    -0.55, // S
-    -0.35, // T
-    1.50,  // V
-    1.45,  // W (hydrophobic core + strong interfacial anchor)
-    0.75,  // Y (moderate core + interfacial anchor)
+    -0.50, // A (dG_woct = +0.50)
+    0.02,  // C (dG_woct = -0.02)
+    -3.64, // D- (dG_woct = +3.64)
+    -3.63, // E- (dG_woct = +3.63)
+    1.71,  // F (dG_woct = -1.71)
+    -1.15, // G (dG_woct = +1.15)
+    -0.11, // H0 (dG_woct = +0.11, physiological pH 7.4 neutral imidazole)
+    1.12,  // I (dG_woct = -1.12)
+    -2.80, // K+ (dG_woct = +2.80)
+    1.25,  // L (dG_woct = -1.25)
+    0.67,  // M (dG_woct = -0.67)
+    -0.85, // N (dG_woct = +0.85)
+    -0.14, // P (dG_woct = +0.14)
+    -0.77, // Q (dG_woct = +0.77)
+    -1.81, // R+ (dG_woct = +1.81)
+    -0.46, // S (dG_woct = +0.46)
+    -0.25, // T (dG_woct = +0.25)
+    0.46,  // V (dG_woct = -0.46)
+    2.09,  // W (dG_woct = -2.09)
+    0.71,  // Y (dG_woct = -0.71)
 ];
 
-/// Interfacial phospholipid-headgroup aromatic-belt anchor bonus (kcal/mol) evaluated in twin
-/// `±3.0 Å` bands around `z_center ± half_thickness` (`Wimley & White 1996`; `Lomize et al. 2022`).
+/// Exact whole-residue water-to-POPC bilayer-interface transfer free energies ($-\Delta G_{\text{wif}}$,
+/// kcal/mol, positive = interface-favorable) for aromatic headgroup-belt anchor residues (`F, W, Y`),
+/// verbatim from Wimley & White (1996) *Nat. Struct. Biol.* 3:842–848 Table 1 / White & Wimley (1999)
+/// Table 2, evaluated in twin `±3.0 Å` bands around `z_center ± half_thickness`.
+///
+/// Note: The slab classifier uses a residue-level step-function bilayer geometry heuristic rather
+/// than Lomize et al.'s all-atom atomic-solvation-parameter sigmoidal dielectric model (`PPM 3.0`).
 const AROMATIC_BELT_BONUS_KCAL: [f32; 20] = [
-    0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    1.65, // W
-    0.95, // Y
+    0.0, 0.0, 0.0, 0.0, 1.13, // F (-dG_wif = +1.13)
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.85, // W (-dG_wif = +1.85)
+    0.94, // Y (-dG_wif = +0.94)
 ];
 
-/// Returns canonical water-to-hydrocarbon transfer energy (kcal/mol, positive = lipid-favorable).
+/// Returns White & Wimley (1999) Table 2 whole-residue octanol-to-water transfer free energy
+/// ($-\Delta G_{\text{woct}}$ in kcal/mol; positive = lipid-favorable; `0.0` for non-canonical).
 #[inline]
 #[must_use]
 pub(crate) fn transfer_energy_kcal(res: Residue) -> f32 {
@@ -72,7 +82,8 @@ pub(crate) fn transfer_energy_kcal(res: Residue) -> f32 {
     }
 }
 
-/// Returns interfacial `Trp`/`Tyr`/`Phe` headgroup-belt bonus (kcal/mol).
+/// Returns Wimley & White (1996) Table 1 interfacial `Trp`/`Tyr`/`Phe` headgroup-belt transfer
+/// free energy ($-\Delta G_{\text{wif}}$ in kcal/mol; positive = interface-favorable).
 #[inline]
 #[must_use]
 pub(crate) fn aromatic_belt_bonus_kcal(res: Residue) -> f32 {

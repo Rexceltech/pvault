@@ -19,7 +19,8 @@ use super::dto::{
 use serde::{Deserialize, Serialize};
 
 /// Extended reconstructed $S_\gamma - S_\gamma$ ceiling (`2.95 Å`) for Pass-2 convergent $C_\alpha/C_\beta$
-/// disulfide recovery when 8-bit quantized `NeRF` sidechains slightly overshoot [`DISULFIDE_SG_MAX_A`]
+/// disulfide recovery when ideal-angle `NeRF` sidechain reconstruction (`CA–CB–SG` / virtual `CA–CB`)
+/// or experimental/AFDB coordinate uncertainty slightly overshoots [`DISULFIDE_SG_MAX_A`]
 /// (strictly below free-thiol `VdW` contact `>= 3.20 Å` and $\text{Zn}^{2+}$ thiolate `~3.84 Å`, `INV-T1-1`).
 pub const DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A: f32 = 2.95;
 
@@ -551,8 +552,9 @@ fn run_disulfide_and_metal_pipeline(
 }
 
 /// Computes a chain-wide 0-based boolean mask of cysteines participating in verified covalent
-/// $S_\gamma\text{–}S_\gamma$ disulfide bonds ($d(S_\gamma, S_\gamma) \in [1.40, 2.55]\text{ \AA}$,
-/// respecting `native_residues` and excluding verified `holo_exclude_mask` metal ligands, `INV-A2-1`).
+/// $S_\gamma\text{–}S_\gamma$ disulfide bonds ($d(S_\gamma, S_\gamma) \in [1.70, 2.55]\text{ \AA}$
+/// direct or convergent fallback in $[1.50, 1.70) \cup (2.55, 2.95]\text{ \AA}$, respecting
+/// `native_residues` and excluding verified `holo_exclude_mask` metal ligands, `INV-A2-1`).
 ///
 /// Returns an all-`false` mask when `input.chi_frame` lacks authentic sidechain $\chi$ angles.
 #[must_use]

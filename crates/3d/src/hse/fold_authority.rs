@@ -27,7 +27,8 @@ const _: () = assert!(core::mem::size_of::<Option<GlobularFoldAuthority>>() == 1
 /// required for an extended (`R_g / N^(1/3) > 3.5 Å`) 3D structure to retain globular authority.
 const NON_GLOBULAR_MAX_LR_CONTACT_FRAC: f64 = 0.20;
 /// Strict non-local tertiary contact floor below which any `>= 30 aa` structure lacks a globular
-/// fold even when curved (e.g. micelle-bound helical hairpins such as `1XQ8` alpha-synuclein).
+/// fold even when curved (e.g., curved amphipathic/micelle-bound helical hairpins lacking tertiary
+/// core packing).
 const NON_GLOBULAR_STRICT_LR_CONTACT_FLOOR: f64 = 0.05;
 /// `Lobanov et al. (2008)` Flory compactness ceiling (`R_g / N^(1/3)`) separating globular
 /// proteins (`~2.2–2.8 Å`) from extended single helices and unfolded IDPs.

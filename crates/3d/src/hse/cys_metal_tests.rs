@@ -1433,7 +1433,7 @@ fn untrusted_disulfide_cys_abstains_adjacent_wt_partner_from_free_thiol() {
 #[test]
 fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection() {
     let mut atoms = scaffold_atoms(20);
-    // HSA 1N5U_A Cys302-Cys313 geometry: CA-CA = 6.10 A, CB-CB = 3.69 A, quantized SG-SG = 1.35 A (< 1.40 A).
+    // Convergent Cys pair: CA-CA = 6.10 A, CB-CB = 3.69 A.
     atoms[2] = BackboneResidueAtoms {
         n: [-1.2, 0.0, 0.0],
         ca: [0.0, 0.0, 0.0],
@@ -1448,43 +1448,74 @@ fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection(
         o: [1.2, 7.30, 0.0],
         cb: [0.0, 4.895, 0.0],
     };
+
+    // Canonical covalent disulfides (1.80, 2.033, 2.30 A) pass directly as SgHeavyAtomVerified.
+    for sg_dist in [1.80_f32, 2.033, 2.30] {
+        let half = 0.5 * sg_dist;
+        let mid = 3.05_f32;
+        let direct = evaluate_disulfide_pair_candidate(
+            &atoms,
+            &[],
+            IndexedCys {
+                atom_idx: 2,
+                sg: Some([0.0, mid - half, 0.0]),
+            },
+            IndexedCys {
+                atom_idx: 13,
+                sg: Some([0.0, mid + half, 0.0]),
+            },
+        )
+        .expect("canonical covalent disulfide SG-SG must pass directly");
+        assert_eq!(
+            direct.evidence,
+            DisulfideEvidenceKind::SgHeavyAtomVerified,
+            "SG={sg_dist:.3} A must classify as SgHeavyAtomVerified"
+        );
+    }
+
+    // Inward ideal-angle NeRF fallback SG-SG = 1.55 A (within [1.50, 1.70) A) with non-clashing
+    // CA/CB geometry is recovered as CbConvergentQuantizedSgFallback.
     let good = evaluate_disulfide_pair_candidate(
         &atoms,
         &[],
         IndexedCys {
             atom_idx: 2,
-            sg: Some([0.0, 2.375, 0.0]),
+            sg: Some([0.0, 2.275, 0.0]),
         },
         IndexedCys {
             atom_idx: 13,
-            sg: Some([0.0, 3.725, 0.0]),
+            sg: Some([0.0, 3.825, 0.0]),
         },
     )
-    .expect("inward quantized-NeRF SG=1.35 A with CB=3.69 A, CA=6.10 A must be recovered");
+    .expect("inward SG=1.55 A with CB=3.69 A, CA=6.10 A must be recovered");
     assert_eq!(
         good.evidence,
         DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
     );
 
-    // Collapsed SG clash (< 1.00 A) must be strictly rejected.
-    assert!(
-        evaluate_disulfide_pair_candidate(
-            &atoms,
-            &[],
-            IndexedCys {
-                atom_idx: 2,
-                sg: Some([0.0, 2.70, 0.0]),
-            },
-            IndexedCys {
-                atom_idx: 13,
-                sg: Some([0.0, 3.40, 0.0]),
-            },
-        )
-        .is_none(),
-        "SG=0.70 A clash must be strictly rejected"
-    );
+    // Severe steric overlaps (< 1.50 A, including 0.70 A, 1.00 A, and 1.35 A) must be strictly rejected.
+    for clash_dist in [0.70_f32, 1.00, 1.35, 1.49] {
+        let half = 0.5 * clash_dist;
+        let mid = 3.05_f32;
+        assert!(
+            evaluate_disulfide_pair_candidate(
+                &atoms,
+                &[],
+                IndexedCys {
+                    atom_idx: 2,
+                    sg: Some([0.0, mid - half, 0.0]),
+                },
+                IndexedCys {
+                    atom_idx: 13,
+                    sg: Some([0.0, mid + half, 0.0]),
+                },
+            )
+            .is_none(),
+            "SG={clash_dist:.2} A steric clash (< 1.50 A) must be strictly rejected"
+        );
+    }
 
-    // Collapsed CB (< 2.50 A) during inward SG fallback must be strictly rejected.
+    // Collapsed CB (< 2.50 A) during inward SG fallback (1.55 A) must be strictly rejected.
     atoms[13].cb = [0.0, 3.00, 0.0]; // CB-CB = 1.795 A < 2.50 A
     assert!(
         evaluate_disulfide_pair_candidate(
@@ -1492,11 +1523,11 @@ fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection(
             &[],
             IndexedCys {
                 atom_idx: 2,
-                sg: Some([0.0, 1.80, 0.0]),
+                sg: Some([0.0, 2.275, 0.0]),
             },
             IndexedCys {
                 atom_idx: 13,
-                sg: Some([0.0, 3.15, 0.0]),
+                sg: Some([0.0, 3.825, 0.0]),
             },
         )
         .is_none(),
@@ -1532,7 +1563,7 @@ fn wave3_non_greedy_optimal_disulfide_matching_permutation_and_large_graph() {
         make_edge(
             2,
             6,
-            1.35,
+            1.55,
             DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
         ),
         make_edge(6, 10, 2.03, DisulfideEvidenceKind::SgHeavyAtomVerified),

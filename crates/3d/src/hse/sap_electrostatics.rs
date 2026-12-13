@@ -1,5 +1,12 @@
-//! `SAP-8Å` Spatial Aggregation Propensity (Chennamsetty et al., 2009) for 3D ribbon coloring,
-//! opt-in `PROSS` / `SERp` surface rescue, and Quaternary 3D Interface Masking.
+//! `SAP-8Å` Backbone `HSE-up` Hydrophobic-Exposure Proxy (inspired by Chennamsetty et al., 2009
+//! *PNAS* 106:11937 and Black & Mould, 1991) for 3D ribbon coloring, opt-in `PROSS` / `SERp`
+//! surface rescue, and Quaternary 3D Interface Masking.
+//!
+//! **Approximation Note**: Unlike Chennamsetty et al. (2009)'s all-atom sidechain SASA formulation
+//! (evaluated over `R = 5 Å` or `10 Å`), `.p3d` torsion frames store backbone + $C_\beta$ atoms, so
+//! this module computes a residue-level backbone proxy summing `max(0, 1 - HSE_up / 14.0) * h_BM`
+//! over an `8.0 Å` $C_\alpha$ neighborhood. Numeric thresholds below are calibrated on this proxy
+//! scale rather than Chennamsetty/Lauer all-atom SAP units.
 
 use super::cys_metal::audit_3d_cysteines;
 use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX};
@@ -12,9 +19,12 @@ use crate::nerf::{BackboneResidueAtoms, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 
-/// Calibrated extreme `SAP-8Å` hydrophobic patch warning threshold (`1.65`, Chennamsetty et al. 2009 /
-/// Lauer et al. 2012) for folded globular soluble chains (`0%` false-positive rate across wild-type
-/// soluble proteins, catching engineered surface hydrophobic patches such as `CA2_8W` at `2.047`; `INV-T1-2`).
+/// Locally calibrated extreme `SAP-8Å` (`HSE-up` backbone-proxy) hydrophobic patch warning
+/// threshold (`1.65`) for folded globular soluble chains (`INV-T1-2`).
+///
+/// Note: Calibrated specifically on the `8.0 Å` $C_\alpha$ / `HSE-up` backbone-proxy scale
+/// (distinct from Chennamsetty et al. 2009 / Lauer et al. 2012 all-atom SASA SAP, whose per-residue
+/// scores are typically `< 0.5`).
 pub const EXTREME_SAP_8A_WARNING_THRESHOLD: f32 = 1.65;
 
 /// Maximum bilateral contiguous stem walk (`<= 10` peptide-bonded residues in each direction,

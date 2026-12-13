@@ -7,14 +7,15 @@ use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs};
 
 /// Maximum contiguous strictly-interior predicted-model low-`pLDDT` dip (`<= 2 aa`) flanked on
 /// BOTH sides by modeled residues that is closed before flicker bridging (`INV-W9C-PLDDT-SMOOTH-1`;
-/// prevents isolated 1–2 aa AFDB dips such as `FLZ13 Cys87` or `KIN10 388..388` from hiding real
-/// exposed cysteines or falsely bridging adjacent `< 50 aa` disordered spans).
+/// morphological closing prevents isolated 1–2 residue single-turn/beta-bulge confidence dips inside
+/// folded domains from masking genuine structured residues or falsely merging adjacent short dips).
 pub const MAX_PREDICTED_PLDDT_DIP_CLOSE_AA: usize = 2;
 
 /// Maximum contiguous strictly-interior predicted-model `pLDDT` flicker run (`<= 3 aa`) flanked on
 /// BOTH sides by remaining unmodeled finite low-`pLDDT` residues that is bridged into the enclosing
-/// disordered span (`INV-W7-3`, `INV-W9C-PLDDT-SMOOTH-1`; prevents 1–3 aa AFDB flickers from
-/// shattering continuous IDRs like `FUS P35637`).
+/// disordered span (`INV-W7-3`, `INV-W9C-PLDDT-SMOOTH-1`; morphological opening prevents 1–3 aa
+/// sub-helical-turn local confidence flickers from fragmenting continuous intrinsically disordered
+/// regions).
 pub const MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA: usize = 3;
 
 /// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
@@ -78,8 +79,8 @@ impl<'a> PerResidue3dQuality<'a> {
 
     /// Returns `true` strictly when `self` is [`Self::PredictedPlddt`] and residue `idx` has a
     /// valid decoded `pLDDT < min_plddt` (disordered/unmodeled predicted coordinate under the
-    /// active `DisorderOverlayPolicy` floor, e.g., `50` on globular models or `70` on
-    /// `NonGlobularExtended` AFDB chains like `Tau P10636`). Always returns `false` on
+    /// active `DisorderOverlayPolicy` floor, e.g., `50` on compact globular models or `70` on
+    /// `NonGlobularExtended` predicted chains per Piovesan et al. 2022). Always returns `false` on
     /// `ExperimentalHalfBFactor`, `Unannotated`, out-of-bounds indices, and `> 100` sentinels
     /// (`INV-W7-2`).
     #[inline]
@@ -225,8 +226,8 @@ impl<'a> PerResidue3dQuality<'a> {
 ///    least one **original** (pre-Pass-1, non-cascading) flanking modeled run has length
 ///    `> MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA` (`>= 4 aa`). Requiring genuine folded flank support
 ///    prevents noisy IDR flickers (`<= 3 aa` modeled runs separated by `1..=2 aa` dips) from
-///    fusing into false folded spans while still closing isolated dips inside folded domains
-///    (`FLZ13 Cys87`) and domain-edge dips (`KIN10 388..388`).
+///    fusing into false folded spans while still closing isolated interior and domain-edge dips
+///    bounded by genuine secondary-structure/folded segments.
 /// 2. **Pass 2 (Flicker Bridging, `<= 3 aa`)**: Bridges strictly interior `1..=3 aa` runs of
 ///    `modeled == true` strictly flanked on BOTH sides within `[start..end)` by remaining unmodeled
 ///    finite low-`pLDDT` residues (`!modeled && low_plddt_finite`).

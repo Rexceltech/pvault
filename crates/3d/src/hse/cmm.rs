@@ -1,12 +1,14 @@
-//! Apo Donor-Shell Metal Coordination Geometry Validator (`INV-CMM-1`,
-//! `INV-LANE1-METAL-COFACTOR-5`; Harding 2004 *Acta Cryst. D* 60:849; Andreini et al. 2008
-//! *JBIC* 13:1205; Zheng et al. 2014 ligand-shell chemistry criteria).
+//! Apo Backbone/Donor-Shell Metal Coordination Geometric Screener (`INV-CMM-1`,
+//! `INV-LANE1-METAL-COFACTOR-5`; inspired by Harding 2004 *Acta Cryst. D* 60:849, Andreini et al.
+//! 2008 *JBIC* 13:1205, and Zheng et al. 2014/2017 ligand-shell chemistry criteria).
 //!
-//! **Scope & Provenance Note**: Because `.p3d` torsion frames do not persist `HETATM` metal ion
-//! Cartesian coordinates, this module validates apo backbone+sidechain donor-shell residue
+//! **Scope & Provenance Note**: Despite the historical `cmm` module filename, this module is an
+//! **apo backbone/donor-shell geometric screening heuristic**, NOT full all-atom crystallographic
+//! `CheckMyMetal` validation (Zheng et al. 2014/2017). Because `.p3d` torsion frames do not persist
+//! `HETATM` metal ion Cartesian coordinates, this module evaluates apo backbone+sidechain donor
 //! chemistry, backbone carbonyl (`C=O`) convergence, spatial compactness, and pocket burial rather
-//! than computing physical metal-centered Bond Valence Sum (BVS), Valence Vector Sum (VECSUM), or
-//! coordination-polyhedron geometry RMSD (gRMSD).
+//! than metal-centered Bond Valence Sum (BVS), Valence Vector Sum (VECSUM), or coordination
+//! polyhedron geometry RMSD (gRMSD).
 
 use crate::math::{dist_sq, dot, is_finite_xyz, sub};
 use crate::nerf::BackboneResidueAtoms;

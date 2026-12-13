@@ -43,10 +43,11 @@ const CONSERVED_PATCH_CUTOFF_SQ_A2: f32 = CONSERVED_PATCH_CUTOFF_A * CONSERVED_P
 /// unmodeled conserved surface binding/functional patch (`INV-3D-ESCOTT-PATCH-CV-1`).
 pub const CONSERVED_SURFACE_PATCH_MIN_NEIGHBORS: u8 = 2;
 
-/// Minimum $8.0\text{ \AA}$ surface-only patch conservation (`0.82`, matching normalized Shannon
-/// `1 - 0.78 / log2(20) = 0.820`, strictly below `SERp`'s `0.80 bits` individual-column mutability
-/// floor so mutable `60%/40%` binary columns are never falsely locked while obligate conserved
-/// surface patches are protected on deep clades `Neff >= 20.0`, `INV-3D-ESCOTT-PATCH-CV-1`).
+/// Empirically calibrated $8.0\text{ \AA}$ surface-only patch conservation cutoff (`0.82`,
+/// corresponding to normalized Shannon conservation `1 - H / log2(20) >= 0.82`, i.e.
+/// `H <= 0.78 bits`), keeping obligate conserved functional/binding surface patches
+/// protected on deep clades (`Neff >= 20.0`) without locking mutable surface positions
+/// (`H >= 0.80 bits`; `INV-3D-ESCOTT-PATCH-CV-1`).
 pub const CONSERVED_SURFACE_PATCH_PROTECTION_THRESHOLD: f32 = 0.82;
 
 /// Minimum effective clade depth (`Neff >= 20.0`, matching `MIN_PROSS_MSA_NEFF`) required before

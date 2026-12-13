@@ -288,7 +288,7 @@ fn test_e18_serp_crystallization_patches_guards() {
             .all(|s| s.ends_with('A'))
     );
 
-    // Now test Trevino-Derewenda solubility guard when local SAP-8A is elevated (>= 0.80):
+    // Now test Trevino, Scholtz & Pace (2007) solubility guard when local SAP-8A is elevated (>= 0.80):
     // Glu (E) is preserved and Lys/Gln (K/Q) are mutated to polar Ser/Thr instead of Ala
     let mut hotspots_hydro = hotspots_serp.clone();
     for h in &mut hotspots_hydro {
@@ -2502,6 +2502,78 @@ fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
 }
 
 #[test]
+fn test_pross_goldenzweig_independent_dual_gates_and_non_additive_ranking() {
+    // Site 0: E has huge PSSM (+4.0) but destabilizing VEP (-0.10 < 0.0) -> strictly VEP-vetoed.
+    // Site 1: K has negative PSSM (-0.10 < 0.0) but huge VEP (+4.0) -> strictly MSA-vetoed.
+    // Site 2: Both Q (pssm=+0.20, vep=+1.80) and E (pssm=+3.50, vep=+0.40) individually pass BOTH
+    //         independent gates. Under uncalibrated 1:1 sum, E (3.50 + 0.58 = 4.08) would beat Q
+    //         (0.20 + 2.60 = 2.80); under Goldenzweig (2016) FilterScan non-additive structural-first
+    //         ranking, Q (higher vep_ddg = +1.80 > +0.40) wins without adding correlated log-odds.
+    let spots = vec![
+        make_vep_test_spot(0, 4, 1.20),
+        make_vep_test_spot(1, 4, 1.20),
+        make_vep_test_spot(2, 4, 1.20),
+    ];
+    let mk_prior = |pos: usize, entries: &[(Residue, f32, u8)]| {
+        let mut p = ResidueEvolutionaryPrior {
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos),
+            wt_residue: Residue::W,
+            has_msa_coverage: true,
+            occupancy: 0.95,
+            shannon_entropy_bits: 1.90,
+            aa_log2_odds: [-2.0; 20],
+            aa_freq_pct: [0; 20],
+            ..ResidueEvolutionaryPrior::default()
+        };
+        for &(aa, lo, freq) in entries {
+            p.aa_log2_odds[aa.as_usize()] = lo;
+            p.aa_freq_pct[aa.as_usize()] = freq;
+        }
+        p
+    };
+    let priors = vec![
+        mk_prior(10, &[(Residue::E, 4.0, 45)]),
+        mk_prior(11, &[(Residue::K, -0.10, 20)]),
+        mk_prior(12, &[(Residue::E, 3.50, 40), (Residue::Q, 0.20, 15)]),
+    ];
+    let mut ddg = vec![[-1.0_f32; 20]; 3];
+    ddg[0][Residue::E.as_usize()] = -0.10;
+    ddg[1][Residue::K.as_usize()] = 4.00;
+    ddg[2][Residue::E.as_usize()] = 0.40;
+    ddg[2][Residue::Q.as_usize()] = 1.80;
+
+    let out = propose_pross_surface_rescue_ranked_with_options(
+        &spots,
+        &priors,
+        ProssRescueOptions {
+            backbone_filter: ProssBackboneFilter::Unconstrained,
+            quality_track: PerResidue3dQuality::Unannotated,
+            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
+            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
+        },
+    );
+    assert_eq!(out.gate_rejections.vep_vetoed, 1);
+    assert_eq!(out.gate_rejections.msa_conserved_or_low_occ, 1);
+    assert_eq!(out.proposals.len(), 1);
+    assert_eq!(out.proposals[0].position_1based.get(), 12);
+    assert_eq!(out.proposals[0].target_aa, 'Q');
+
+    // Verify independent_evidence_rank_key strict total ordering across tiers without NaN hazards
+    let dual = out.proposals[0];
+    let msa_only = ProssRescueMutationDto {
+        vep_ddg_log_odds: None,
+        ..dual
+    };
+    let vep_only = ProssRescueMutationDto {
+        pssm_log2_odds: None,
+        ..dual
+    };
+    assert_eq!(dual.independent_evidence_rank_key().0, 3);
+    assert_eq!(msa_only.independent_evidence_rank_key().0, 2);
+    assert_eq!(vep_only.independent_evidence_rank_key().0, 1);
+}
+
+#[test]
 fn serp_substitution_parser_trevino_guard_and_quality_z_scores() {
     use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1};
 
@@ -2552,7 +2624,7 @@ fn serp_substitution_parser_trevino_guard_and_quality_z_scores() {
         Some((Residue::Q, ConstructPos1::new(12).expect("pos"), Residue::T))
     );
 
-    // Trevino-Derewenda forbidden mutation matrix
+    // Trevino, Scholtz & Pace (2007) forbidden mutation matrix
     assert!(is_trevino_forbidden_mutation(Residue::E, Residue::A));
     assert!(is_trevino_forbidden_mutation(Residue::E, Residue::S));
     assert!(is_trevino_forbidden_mutation(Residue::K, Residue::A));

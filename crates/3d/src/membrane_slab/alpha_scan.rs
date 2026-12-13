@@ -46,26 +46,30 @@ const SLAB_HELIX_COLLECT_PAD_A: f64 = 4.0;
 /// Maximum axial distance (`h + 5.0 Å`) of a helix midpoint from `z_center`.
 const SLAB_HELIX_MIDPOINT_PAD_A: f64 = 5.0;
 
-/// Minimum lipid-exposure transfer energy (kcal/mol) for a helix to seed a multi-pass α-TM bundle.
-const MIN_SEED_HELIX_LIPID_E: f32 = 5.5;
+/// Minimum lipid-exposure transfer energy (kcal/mol, White & Wimley 1999 whole-residue octanol
+/// scale) for a helix to seed a multi-pass α-TM bundle (empirical admission cutoff scaled for
+/// the whole-residue peptide-bond baseline).
+const MIN_SEED_HELIX_LIPID_E: f32 = 3.5;
 
-/// Minimum mean exterior transfer energy (kcal/mol/res) for a lipid-confirmed seed helix.
-const MIN_SEED_HELIX_MEAN_EXT_E: f32 = 0.40;
+/// Minimum mean exterior transfer energy (kcal/mol/res, White & Wimley 1999 whole-residue octanol
+/// scale) for a lipid-confirmed seed helix.
+const MIN_SEED_HELIX_MEAN_EXT_E: f32 = 0.25;
 
-/// Minimum whole-slab objective score (kcal/mol) for a confirmed multi-pass α-TM bundle.
-const MIN_MULTIPASS_SLAB_SCORE: f32 = 12.0;
+/// Minimum whole-slab objective score (kcal/mol, WW96 octanol + interfacial aromatic belt) for a
+/// confirmed multi-pass α-TM bundle.
+const MIN_MULTIPASS_SLAB_SCORE: f32 = 8.0;
 
 /// Minimum sum of seed helix lipid-exposure energies (kcal/mol) for a confirmed multi-pass bundle.
-const MIN_MULTIPASS_SEED_SUM_E: f32 = 12.0;
+const MIN_MULTIPASS_SEED_SUM_E: f32 = 8.0;
 
 /// Minimum whole-slab objective score (kcal/mol) for a global single-pass α-TM helix.
-const MIN_SINGLE_PASS_SLAB_SCORE: f32 = 8.0;
+const MIN_SINGLE_PASS_SLAB_SCORE: f32 = 5.0;
 
-/// Minimum exterior lipid-exposure energy (kcal/mol) for a global single-pass α-TM helix.
-const MIN_SINGLE_PASS_LIPID_E: f32 = 11.0;
+/// Minimum exterior lipid-exposure energy (kcal/mol, WW96 octanol) for a global single-pass α-TM helix.
+const MIN_SINGLE_PASS_LIPID_E: f32 = 6.5;
 
-/// Minimum mean exterior transfer energy (kcal/mol/res) for a single-pass α-TM helix.
-const MIN_SINGLE_PASS_MEAN_EXT_E: f32 = 0.70;
+/// Minimum mean exterior transfer energy (kcal/mol/res, WW96 octanol) for a single-pass α-TM helix.
+const MIN_SINGLE_PASS_MEAN_EXT_E: f32 = 0.40;
 
 /// Minimum axial traversal (`>= 18.0 Å`) for a single-pass α-TM helix.
 const MIN_SINGLE_PASS_AXIAL_SPAN_A: f64 = 18.0;
@@ -75,14 +79,15 @@ const MIN_SINGLE_PASS_LEN_AA: usize = 15;
 
 /// Strict protruding single-pass TM fallback constants (for bitopic Type-I/II receptors whose
 /// flexible linker places a large soluble ectodomain in the same z-band as TM1 or whose helix
-/// continues smoothly into a hydrophilic juxtamembrane cytoplasmic helix).
+/// continues smoothly into a hydrophilic juxtamembrane cytoplasmic helix), calibrated to the
+/// White & Wimley (1999) whole-residue octanol scale.
 const PROTRUDING_TM_MIN_LEN_AA: usize = 14;
 const PROTRUDING_TM_TARGET_WIN_AA: usize = 19;
 const PROTRUDING_TM_MIN_AXIAL_A: f64 = 17.5;
 const PROTRUDING_TM_MAX_HSE_UP: u8 = 10;
 const PROTRUDING_TM_MIN_EXPOSED_PCT: usize = 75;
-const PROTRUDING_TM_MIN_LIPID_E: f32 = 13.0;
-const PROTRUDING_TM_MIN_MEAN_E: f32 = 0.85;
+const PROTRUDING_TM_MIN_LIPID_E: f32 = 7.5;
+const PROTRUDING_TM_MIN_MEAN_E: f32 = 0.45;
 
 /// Inter-helix $C_\alpha$ packing contact cutoff (`12.0 Å`, `144.0 Å²`) and minimum contact count
 /// for transitive bundle-packing admission of polar/pore helices in confirmed multi-pass bundles.

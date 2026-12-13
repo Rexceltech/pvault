@@ -1293,8 +1293,13 @@ impl AnchoredTorsionFrame {
         })
     }
 
-    /// Computes `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` from this torsion frame.
-    /// `Loop` and `Turn` are grouped into `coil_pct`.
+    /// Computes approximate `(helix_pct, sheet_pct, coil_pct)` in `[0.0, 100.0]` from this torsion
+    /// frame's per-residue Ramachandran-box tags ([`classify_secondary_structure`], Lovell et al.
+    /// 2003; `Loop` and `Turn` are grouped into `coil_pct`).
+    ///
+    /// Note: This is a fast single-residue dihedral approximation; downstream structural audits
+    /// requiring hydrogen-bond secondary structure should use Kabsch–Sander DSSP
+    /// (`crate::dssp::compute_dssp_secondary_structure_with_gaps`).
     #[must_use]
     pub fn secondary_structure_pcts(&self) -> (f32, f32, f32) {
         if self.torsions.is_empty() {
@@ -2325,14 +2330,28 @@ pub fn dequantize_angle(q: i16) -> f32 {
     (f32::from(q) / 32767.0) * PI
 }
 
+/// Coarse single-residue Ramachandran-box secondary-structure classifier (Lovell et al. 2003)
+/// over backbone dihedrals `phi, psi` in radians (`[-PI, +PI]`).
+///
+/// Covers wrapped extended $\beta$-sheet conformations across $\psi \in [+80^\circ, +180^\circ]
+/// \cup [-180^\circ, -160^\circ]$ with $\phi \in [-180^\circ, -40^\circ]$ (strictly disjoint from
+/// `Helix` and `Turn`). Non-finite inputs fail closed to [`SecondaryStructure::Loop`].
+///
+/// Note: For hydrogen-bond-verified secondary structure, use Kabsch–Sander DSSP
+/// (`crate::dssp::compute_dssp_secondary_structure_with_gaps`).
 #[inline]
 #[must_use]
 pub fn classify_secondary_structure(phi: f32, psi: f32) -> SecondaryStructure {
+    if !phi.is_finite() || !psi.is_finite() {
+        return SecondaryStructure::Loop;
+    }
     let phi_deg = phi * 180.0 / PI;
     let psi_deg = psi * 180.0 / PI;
     if (-100.0..=-30.0).contains(&phi_deg) && (-70.0..=-10.0).contains(&psi_deg) {
         SecondaryStructure::Helix
-    } else if (-170.0..=-70.0).contains(&phi_deg) && (80.0..=175.0).contains(&psi_deg) {
+    } else if (-180.0..=-40.0).contains(&phi_deg)
+        && ((80.0..=180.0).contains(&psi_deg) || (-180.0..=-160.0).contains(&psi_deg))
+    {
         SecondaryStructure::Sheet
     } else if (-90.0..=30.0).contains(&phi_deg) && (-30.0..=60.0).contains(&psi_deg) {
         SecondaryStructure::Turn
@@ -2613,6 +2632,55 @@ mod tests {
         assert_eq!(
             sliced_last.rama_basin,
             quantize_rama_basin(phi_sheet, psi_sheet)
+        );
+    }
+
+    #[test]
+    fn test_classify_secondary_structure_wrapped_extended_beta_sheet_corners() {
+        let deg = |d: f32| d * PI / 180.0;
+        // Canonical antiparallel & parallel beta-sheets plus wrapped extended corners
+        // (phi in [-180, -40], psi in [80, 180] U [-180, -160])
+        for (phi_d, psi_d) in [
+            (-139.0, 135.0),
+            (-119.0, 113.0),
+            (-175.0, 178.0),
+            (-180.0, 180.0),
+            (-180.0, -180.0),
+            (-165.0, -175.0),
+            (-140.0, -165.0),
+            (-40.0, -160.0),
+            (-55.0, 145.0),
+        ] {
+            assert_eq!(
+                classify_secondary_structure(deg(phi_d), deg(psi_d)),
+                SecondaryStructure::Sheet,
+                "Expected Sheet at phi={phi_d} deg, psi={psi_d} deg"
+            );
+        }
+        // Adjacent non-sheet boundaries, canonical Helix, Turn, Loop, and non-finite fail-closed
+        assert_eq!(
+            classify_secondary_structure(deg(-57.0), deg(-47.0)),
+            SecondaryStructure::Helix
+        );
+        assert_eq!(
+            classify_secondary_structure(deg(-60.0), deg(30.0)),
+            SecondaryStructure::Turn
+        );
+        assert_eq!(
+            classify_secondary_structure(deg(-140.0), deg(-159.0)),
+            SecondaryStructure::Loop
+        );
+        assert_eq!(
+            classify_secondary_structure(deg(-39.0), deg(135.0)),
+            SecondaryStructure::Loop
+        );
+        assert_eq!(
+            classify_secondary_structure(f32::NAN, deg(135.0)),
+            SecondaryStructure::Loop
+        );
+        assert_eq!(
+            classify_secondary_structure(deg(-120.0), f32::INFINITY),
+            SecondaryStructure::Loop
         );
     }
 }
