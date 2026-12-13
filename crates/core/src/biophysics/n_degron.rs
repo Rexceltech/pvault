@@ -525,6 +525,19 @@ impl NDegronAuditDto {
             && self.eukaryotic_direct.tier.is_destabilizing()
     }
 
+    /// Host-projected eukaryotic half-life label: projects host-agnostic `EukCrl2Gastc` (`M-[A,S,G]-P`)
+    /// onto *S. cerevisiae* `GID4 P2'=Pro` (`15-120 min (GID4 P2'=Pro)`) under `Yeast` since yeast
+    /// lacks metazoan `CRL2^{ZER1/ZYG11B}` (`Chen et al., 2017`; `Varshavsky, 2024`).
+    #[inline]
+    #[must_use]
+    const fn effective_eukaryotic_half_life(&self, host: EffectiveExpressionHost) -> &'static str {
+        if host as u8 == EffectiveExpressionHost::Yeast as u8 && self.is_gastc_xp_degron() {
+            "15-120 min (GID4 P2'=Pro)"
+        } else {
+            self.eukaryotic_direct.estimated_half_life
+        }
+    }
+
     /// Formats the single-source diagnostic message for an uninitiated (`missing_met`) construct
     /// carrying a destabilizing N-terminus, guaranteeing 100% consistency with [`Self::recommendation`]
     /// (never recommending `HRV-3C`, never recommending `Gly`/`Met-Gly`/`ENLYFQ|G` to rescue `'G'`,
@@ -541,7 +554,9 @@ impl NDegronAuditDto {
         host: EffectiveExpressionHost,
     ) -> String {
         let ecoli_t = self.ecoli_direct.estimated_half_life;
-        let euk_t = self.eukaryotic_direct.estimated_half_life;
+        let yeast_gastc_as_gid4 =
+            host == EffectiveExpressionHost::Yeast && self.is_gastc_xp_degron();
+        let euk_t = self.effective_eukaryotic_half_life(host);
         let ch = self.first_residue;
         let pen = self.penultimate_residue;
         if host.is_ecoli() {
@@ -558,7 +573,7 @@ impl NDegronAuditDto {
             format!(
                 "Uninitiated cropped insert begins with eukaryotic GID4 P1'=Pro degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
             )
-        } else if self.is_p2_prime_proline_degron() {
+        } else if self.is_p2_prime_proline_degron() || yeast_gastc_as_gid4 {
             format!(
                 "Uninitiated cropped insert begins with eukaryotic GID4 P2'=Pro degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
             )
@@ -608,7 +623,12 @@ impl NDegronAuditDto {
                 self.first_residue
             );
         }
-        if self.is_p1_prime_proline_degron() || self.is_p2_prime_proline_degron() {
+        let yeast_gastc_as_gid4 =
+            host == EffectiveExpressionHost::Yeast && self.is_gastc_xp_degron();
+        if self.is_p1_prime_proline_degron()
+            || self.is_p2_prime_proline_degron()
+            || yeast_gastc_as_gid4
+        {
             format!(
                 "Neo-N-terminus '{}{}' exposed at {site_label} matches a eukaryotic GID4 Pro/N-degron if generated in vivo; benign for standard in vitro post-purification tag removal, or select a compatible cleavage junction if cleaved intracellularly.",
                 self.first_residue, self.penultimate_residue
@@ -657,12 +677,14 @@ impl NDegronAuditDto {
         {
             return None;
         }
-        let euk_t = self.eukaryotic_direct.estimated_half_life;
+        let yeast_gastc_as_gid4 =
+            host == EffectiveExpressionHost::Yeast && self.is_gastc_xp_degron();
+        let euk_t = self.effective_eukaryotic_half_life(host);
         if self.is_p1_prime_proline_degron() {
             Some(format!(
                 "Exposed P1'=Pro triggers {host_lbl} eukaryotic GID4 Pro/N-degron turnover ({euk_t}); verify initiator Met or N-terminal expression context for {host_lbl}."
             ))
-        } else if self.is_p2_prime_proline_degron() {
+        } else if self.is_p2_prime_proline_degron() || yeast_gastc_as_gid4 {
             Some(format!(
                 "Exposed P2'=Pro triggers {host_lbl} eukaryotic GID4 Pro/N-degron turnover ({euk_t}); verify initiator Met or N-terminal expression context for {host_lbl}."
             ))
@@ -1883,6 +1905,32 @@ mod tests {
         assert_eq!(
             map_yeast.eukaryotic_direct.tier,
             NDegronStabilityTier::Gid4ProlineDegron
+        );
+        // Host-agnostic DTO projected onto Yeast must also attribute M-A-P to yeast GID4 P2'=Pro
+        // (never metazoan CRL2^ZER1/ZYG11B GASTC).
+        let map_agnostic = evaluate_n_degron_audit(&map_seq);
+        let rem_yeast_projected = map_agnostic
+            .format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Yeast)
+            .expect("yeast M-A-P projected remediation");
+        assert!(
+            rem_yeast_projected.contains("GID4")
+                && rem_yeast_projected.contains("P2'=Pro")
+                && !rem_yeast_projected.contains("CRL2^ZER1/ZYG11B")
+                && !rem_yeast_projected.contains("GASTC"),
+            "Host-agnostic M-A-P projected onto Yeast must cite GID4 P2'=Pro, not CRL2 GASTC: {rem_yeast_projected}"
+        );
+        let uninit_yeast_projected =
+            map_agnostic.format_uninitiated_risk_message_for_host(EffectiveExpressionHost::Yeast);
+        assert!(
+            uninit_yeast_projected.contains("GID4 P2'=Pro")
+                && !uninit_yeast_projected.contains("GASTC")
+        );
+        let cleaved_yeast_projected = map_agnostic.format_cleaved_neo_nterm_remediation_for_host(
+            Some("TEV"),
+            EffectiveExpressionHost::Yeast,
+        );
+        assert!(
+            cleaved_yeast_projected.contains("GID4") && !cleaved_yeast_projected.contains("GASTC")
         );
     }
 }
