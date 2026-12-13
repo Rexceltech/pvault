@@ -280,7 +280,15 @@ def compute_unified_mdi_1site_indel_loss_torch(
 
     both_m_obs = base_ok & bit_md & bit_mi & fin_md & fin_mi
     del_mask = both_m_obs & deep_ok & wt_valid
-    ins_mask = both_m_obs & bit_ii & fin_ii
+    # CRITICAL (`INV-V70-UNBIASED-INS-MASK-1`): NEVER gate `ins_mask` on `bit_ii`!
+    # In `PVVSHD04`, `bit_ii` (`p_II`) is populated only on the ~18% of residues where an
+    # insertion was observed in the MSA (permissive loops), and absent on the 82% conserved
+    # core sites where `p_MI == 0`. Gating `z_MI` supervision on `bit_ii` induces severe
+    # loop selection bias (shifting `z_MI` +4 nats too permissive). Supervise `M->I` open
+    # log-odds across 100% of `both_m_obs` sites, and include `log(1 - p_II)` only where
+    # `bit_ii & fin_ii` is observed.
+    ins_mask = both_m_obs
+    has_ii = both_m_obs & bit_ii & fin_ii
 
     sx = indel_transition_simplex_torch(logits32)
     t_eps = float(target_hmm_eps)
@@ -313,11 +321,14 @@ def compute_unified_mdi_1site_indel_loss_torch(
     del_cnt = df.sum()
     del_loss = del_loss_sum / del_cnt.clamp_min(1.0)
 
-    # Branchless insertion 1-site SmoothL1 (zero `- c_junc`, zero host-GPU sync)
-    pred_ins_lo = sx["log_p_mi"] + sx["log_p_im"] - sx["log_p_mm"]
+    # Branchless unbiased insertion 1-site SmoothL1 (100% of `both_m_obs` sites; zero `- c_junc`)
+    zero_f = torch.zeros_like(sx["log_p_mi"])
     half = torch.full_like(raw32[..., 3], 0.5)
-    p_ii_tgt = torch.where(ins_mask, raw32[..., 3], half).clamp(t_eps, 1.0 - t_eps)
-    tgt_ins_lo = torch.log(q_mi_tgt) + torch.log(1.0 - p_ii_tgt) - torch.log(q_mm_tgt)
+    p_ii_tgt = torch.where(has_ii, raw32[..., 3], half).clamp(t_eps, 1.0 - t_eps)
+    pred_im_term = torch.where(has_ii, sx["log_p_im"], zero_f)
+    tgt_im_term = torch.where(has_ii, torch.log(1.0 - p_ii_tgt), zero_f)
+    pred_ins_lo = sx["log_p_mi"] + pred_im_term - sx["log_p_mm"]
+    tgt_ins_lo = torch.log(q_mi_tgt) + tgt_im_term - torch.log(q_mm_tgt)
     ins_lmap = F.smooth_l1_loss(pred_ins_lo, tgt_ins_lo.detach(), beta=1.0, reduction="none")
     inf = ins_mask.to(torch.float32)
     ins_loss_sum = (ins_lmap * inf).sum()
