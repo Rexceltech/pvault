@@ -5638,17 +5638,27 @@ class EvoTowerV4(nn.Module):
             return h_skip, gate_in
 
     def _compute_gauss_dca_site_gate(self, nf32: Tensor, res_mask: Tensor, gate_in: Tensor) -> Tensor:
-        """Computes per-site Arm B GaussDCA gate `[...]` in `[0, gauss_dca_skip_max_scale]`."""
+        """Computes per-site Arm B GaussDCA gate `[...]` in `[0, gauss_dca_skip_max_scale]` (fp32).
+
+        Uses explicit `fp32` `torch.matmul` + bias inside `autocast(enabled=False)` to avoid a
+        PyTorch 2.7 Inductor `dynamic=True` `aten.addmm` autocast-resume dtype mismatch on `(10->16->1)`.
+        """
         assert self.gauss_dca_gate_fc1 is not None and self.gauss_dca_gate_fc2 is not None
-        active = (
-            res_mask.to(torch.bool)
-            & (nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5)
-            & (nf32[..., EVO_V4_OFF_GAUSS_DCA_SUMMARY] > 0.5)
-        )
-        g = float(self.cfg.gauss_dca_skip_max_scale) * torch.sigmoid(
-            self.gauss_dca_gate_fc2(F.gelu(self.gauss_dca_gate_fc1(gate_in))).squeeze(-1)
-        )
-        return g * active.to(torch.float32)
+        with torch.amp.autocast(device_type=nf32.device.type, enabled=False):
+            active = (
+                res_mask.to(torch.bool)
+                & (nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5)
+                & (nf32[..., EVO_V4_OFF_GAUSS_DCA_SUMMARY] > 0.5)
+            )
+            g_in = gate_in.to(torch.float32)
+            w1 = self.gauss_dca_gate_fc1.weight.to(torch.float32)
+            b1 = self.gauss_dca_gate_fc1.bias.to(torch.float32)
+            w2 = self.gauss_dca_gate_fc2.weight.to(torch.float32)
+            b2 = self.gauss_dca_gate_fc2.bias.to(torch.float32)
+            h1 = F.gelu(torch.matmul(g_in, w1.transpose(0, 1)) + b1)
+            logits = (torch.matmul(h1, w2.transpose(0, 1)) + b2).squeeze(-1)
+            g = float(self.cfg.gauss_dca_skip_max_scale) * torch.sigmoid(logits)
+            return g * active.to(torch.float32)
 
     def _compute_canonical_lowrank_j(
         self,
