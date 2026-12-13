@@ -22,8 +22,8 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_CRF_STATES,
-    PVTOPO_STRUCT_3D_CHANNELS, PvTopoArchId, PvTopoError, PvTopoWeightsProof,
-    PvTopoWeightsView, validate_pvtopo_bytes,
+    PVTOPO_STRUCT_3D_CHANNELS, PvTopoArchId, PvTopoError, PvTopoWeightsProof, PvTopoWeightsView,
+    validate_pvtopo_bytes,
 };
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::{EValueThreshold, HomologSearchPassMode};
