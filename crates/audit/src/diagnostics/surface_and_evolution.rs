@@ -1087,7 +1087,7 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
         top_span,
         AuditObservationCode::StabilityFunctionTradeoff,
         format!(
-            "3D apo-backbone stability (PVVEP07 3D ΔΔG = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
+            "3D apo-backbone stability (PVVEP07 3D structural log-odds ΔE_3D = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
             signal.format_ddg()
         ),
     ));
@@ -1173,12 +1173,12 @@ fn append_destabilizing_fitness_obs(
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
-    } else if let Some(struct3d_ddg) = summary
+    } else if let Some(struct3d_de) = summary
         .struct3d_delta_e
         .filter(|m| m.is_finite() && *m < -1.0)
     {
         format!(
-            "ΔE = {:+.2}, 3D ΔΔG = {struct3d_ddg:+.2} < -1.00",
+            "ΔE = {:+.2}, 3D structural log-odds (ΔE_3D = {struct3d_de:+.2} nats) < -1.00",
             summary.delta_e_total
         )
     } else {
@@ -1519,5 +1519,103 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::chain_eval::TradeoffConservationSignal;
+    use crate::chain_eval::outcomes::ReferenceAnchor;
+    use crate::dto::{ChainViabilityDto, EvidenceCoverageDto};
+    use pvault_core::epistasis::{
+        ConstructFitnessSummary, EffectClassStructuralGuards, FitnessSource, MutationalEffectClass,
+    };
+    use pvault_core::types::ConstructPos1;
+
+    #[test]
+    fn struct3d_diagnostics_label_structural_log_odds_never_ddg() {
+        let chain = ChainViabilityDto::new_stub(
+            1,
+            None,
+            "test_chain".to_owned(),
+            120,
+            EvidenceCoverageDto::default(),
+        );
+        let summary_tradeoff = ConstructFitnessSummary {
+            mutated_positions: 1,
+            delta_e_total: -0.25,
+            struct3d_delta_e: Some(1.57),
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            ..ConstructFitnessSummary::default()
+        };
+        let fitness_tradeoff = FitnessEvalOutcome::Scored {
+            summary: Box::new(summary_tradeoff),
+            verdict: FitnessVerdict::NeutralOrBeneficial,
+            reference: ReferenceAnchor::ExplicitParent {
+                label: "WT_REF".to_owned(),
+            },
+            aligned_cols_in_mature: 120,
+            unblended_msa_indep: None,
+            unblended_msa_total: None,
+            stage2_guards: EffectClassStructuralGuards::EMPTY,
+            evo_fallback_skip: None,
+        };
+        let clade = CladeEvalOutcome::Audited {
+            cluster_homologs: 64,
+            neff: 32.0,
+            aligned_pct_id: 99.0,
+            aligned_span: None,
+            unaudited_segments: Vec::new(),
+            tradeoff_signal: TradeoffConservationSignal::EscalatedDefect {
+                top_site_1based: ConstructPos1::new(42),
+            },
+            has_confirmed_active_site_defect: true,
+        };
+        let mut sink = DiagnosticSink::new();
+        append_stability_function_tradeoff_diagnostic(&chain, &fitness_tradeoff, &clade, &mut sink);
+        let emissions = sink.into_emissions();
+        let obs = emissions
+            .iter()
+            .filter_map(|e| e.as_observation())
+            .find(|o| o.code == AuditObservationCode::StabilityFunctionTradeoff)
+            .expect("STABILITY_FUNCTION_TRADEOFF observation");
+        assert!(
+            obs.message
+                .contains("3D structural log-odds ΔE_3D = +1.57 nats")
+                && !obs.message.contains("3D ΔΔG"),
+            "unexpected tradeoff message: {}",
+            obs.message
+        );
+
+        let summary_destab = ConstructFitnessSummary {
+            mutated_positions: 1,
+            delta_e_total: -0.40,
+            struct3d_delta_e: Some(-1.85),
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            effect_class: Some(MutationalEffectClass::Destabilizing3d),
+            ..ConstructFitnessSummary::default()
+        };
+        let mut sink2 = DiagnosticSink::new();
+        append_destabilizing_fitness_obs(
+            &chain,
+            &summary_destab,
+            &ReferenceAnchor::ExplicitParent {
+                label: "WT_REF".to_owned(),
+            },
+            &mut sink2,
+        );
+        let emissions2 = sink2.into_emissions();
+        let obs2 = emissions2
+            .iter()
+            .find_map(|e| e.as_observation())
+            .expect("destabilizing fitness observation");
+        assert!(
+            obs2.message
+                .contains("3D structural log-odds (ΔE_3D = -1.85 nats) < -1.00")
+                && !obs2.message.contains("3D ΔΔG"),
+            "unexpected destabilizing message: {}",
+            obs2.message
+        );
     }
 }

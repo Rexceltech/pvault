@@ -180,7 +180,7 @@ pub struct ExtractedPhyloMsa {
     pub evo_boltz_loo_b4_f16: Vec<u16>,
     /// `PVVSHD04` section `#36`: `[num_distinct_tiers * L * 20]` `f16` Boltzmann-LOO (`β=16.0`).
     pub evo_boltz_loo_b16_f16: Vec<u16>,
-    /// `PVVSHD04` section `#37`: `[num_distinct_tiers * L * 4]` `f16` TKF91 indel persistence.
+    /// `PVVSHD04` section `#37`: `[num_distinct_tiers * L * 4]` `f16` Boltzmann-weighted MSA flank indel persistence log-odds.
     pub evo_tkf91_indel_f16: Vec<u16>,
     /// `PVVSHD04` section `#38`: `[num_distinct_tiers * (L + 1)]` local CSR offsets into `gauss_dca_edge_*`.
     pub gauss_dca_local_row_offsets: Vec<u32>,
@@ -190,7 +190,7 @@ pub struct ExtractedPhyloMsa {
     pub gauss_dca_edge_frob_f16: Vec<u16>,
     /// `PVVSHD04` section `#41`: canonical undirected (`src < dst`) top-8 reciprocal `J_Gauss` blocks (Full tier only).
     pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
-    /// Presence bitflags for `PVVSHD04` tracks (`Boltzmann-LOO`, `TKF91`, `GaussDCA`).
+    /// Presence bitflags for `PVVSHD04` tracks (`Boltzmann-LOO`, weighted flank indel persistence, `GaussDCA`).
     pub v4_presence: EvoV4TrackPresence,
 }
 

@@ -744,7 +744,7 @@ impl PvvepProteinLandscape {
         // `INV-V70-UNIT-HOMOGENEITY-1` / `INV-VEP-CALIBRATION-UNITS-1`:
         // - Under `UnifiedMdi` and all equal-length replacements (`del_len == ins_len > 0`),
         //   the dual-tower scorer returns unit-RMS z-units -> multiply by `fused.scale_bits()`
-        //   (`fused.sigma_ref_nats() * LOG2_E`) with zero analytical bits, matching
+        //   (`fused.sigma_cal_ref_nats() * LOG2_E`) with zero analytical bits, matching
         //   `score_substitutions_decomposed_with_masks` identically.
         // - Legacy `HybridS2` / `PurePotts` non-equal-length indels and `V1` retain
         //   `score_potts_nats * LOG2_E + 2.0 * analytical_bits` until Wave 3 `RM-185`.
@@ -795,7 +795,7 @@ impl PvvepProteinLandscape {
         self.score_indel_span_bits(del_start, del_end, ins_slice, pure_potts_override)
     }
 
-    /// Exposes raw nat-scale `[L, 20]` `Struct3dTowerV3` ΔΔG values for `ProssVepGuidance`.
+    /// Exposes calibrated nat-scale `[L, 20]` `Struct3dTowerV3` structural log-odds for `ProssVepGuidance`.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn pross_vep_guidance(&self) -> Option<pvault_3d::ProssVepGuidance<'_>> {

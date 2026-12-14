@@ -1209,7 +1209,7 @@ mod tests {
         let aa_ascii = b"ACDEFGHIKLMNPQRSTVWY";
         for i in 0..80usize {
             let mut row = *base_bytes;
-            // Create diverse sequences so Ekeberg Neff >= 64 (would normally trigger plmDCA)
+            // Create diverse sequences so Ekeberg Neff >= 64 (would normally trigger mfDCA/GaussDCA)
             for k in 2..16 {
                 if (i + k) % 3 == 0 {
                     row[k] = aa_ascii[(i * 7 + k * 5) % 20];

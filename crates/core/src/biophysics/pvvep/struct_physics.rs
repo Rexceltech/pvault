@@ -1,12 +1,18 @@
 //! Pure-Rust Bounded Gaussian Network Model (GNM) Spectral Mechanics (`INV-V40-GNM-BOUNDED`) and
-//! Pure-Physics Side-Chain `ΔΔG` Proxy (`MJ + Rose Globular Transfer + Steric + Backbone Strain`)
-//! (`pvault_core::biophysics::pvvep::struct_physics`, `INV-V50-WTFREE-2`, `INV-W1-PHYS-UNITS-1`).
+//! Pure-Physics Side-Chain `ΔΔG` Proxy (`MJ Table 3 + Steric + Backbone Strain`)
+//! (`pvault_core::biophysics::pvvep::struct_physics`, `INV-W1-PHYS-UNITS-1`).
 //!
 //! Single source of truth hoisted from `pvault-vep-train::struct_aux` and shared identically
-//! across `PVVSHD04` training shard generation and live `PVVEP07` (`Struct3dTowerV3`) inference
-//! with `#![forbid(unsafe_code)]`, zero extra crate dependencies, and compile-time typed physical
+//! across `PVVSHD04` training shard generation and live `PVVEP07` inference with
+//! `#![forbid(unsafe_code)]`, zero extra crate dependencies, and compile-time typed physical
 //! energy units (`RtUnits` vs. `KcalPerMol`).
+//!
+//! **WT-Free Boundary (`INV-V50-WTFREE-2`)**: [`compute_bounded_gnm_dynamics`] is strictly
+//! backbone-only (`Cα` coordinates) and feeds WT-free `Struct3dTowerV3`, whereas
+//! [`compute_pure_physics_ddg_f16`] reads WT residue identities strictly for late-fusion / shard
+//! target features and is excluded from `Struct3dTowerV3` neural inputs.
 
+use super::features::dauparas_virtual_cb_xyz;
 use super::types::{NUM_AA_CHANNELS, f16_bits_to_f32, f32_to_f16_bits};
 use crate::types::Residue;
 use core::ops::{Add, Neg, Sub};
@@ -608,36 +614,6 @@ pub fn compute_bounded_gnm_dynamics(
     summary
 }
 
-/// Experimentally grounded globular water-to-core transfer free energy in `kcal/mol` at `300 K`
-/// (`A..Y` canonical order; higher = more favorable in buried globular core; `INV-W1-PHYS-UNITS-1`).
-///
-/// Derived directly from Rose, Geselowitz, Lesser, Lee, & Zehfus (1985), *Science* 229(4716):834–838,
-/// Table 2 mean fractional area burial `f_buried` across soluble globular proteins via exact
-/// Boltzmann transfer free energy `RT_300K * ln(f / (1 - f))`
-/// (`f = [0.74, 0.91, 0.62, 0.62, 0.88, 0.72, 0.78, 0.88, 0.52, 0.85, 0.85, 0.63, 0.64, 0.62, 0.64, 0.66, 0.70, 0.86, 0.85, 0.76]`).
-const GLOBULAR_TRANSFER_DG: [KcalPerMol; NUM_AA_CHANNELS] = [
-    KcalPerMol(0.623_565), // A (f=0.74)
-    KcalPerMol(1.379_297), // C (f=0.91)
-    KcalPerMol(0.291_849), // D (f=0.62)
-    KcalPerMol(0.291_849), // E (f=0.62)
-    KcalPerMol(1.187_807), // F (f=0.88)
-    KcalPerMol(0.563_050), // G (f=0.72)
-    KcalPerMol(0.754_540), // H (f=0.78)
-    KcalPerMol(1.187_807), // I (f=0.88)
-    KcalPerMol(0.047_718), // K (f=0.52)
-    KcalPerMol(1.034_100), // L (f=0.85)
-    KcalPerMol(1.034_100), // M (f=0.85)
-    KcalPerMol(0.317_286), // N (f=0.63)
-    KcalPerMol(0.343_009), // P (f=0.64)
-    KcalPerMol(0.291_849), // Q (f=0.62)
-    KcalPerMol(0.343_009), // R (f=0.64)
-    KcalPerMol(0.395_429), // S (f=0.66)
-    KcalPerMol(0.505_125), // T (f=0.70)
-    KcalPerMol(1.082_203), // V (f=0.86)
-    KcalPerMol(1.034_100), // W (f=0.85)
-    KcalPerMol(0.687_181), // Y (f=0.76)
-];
-
 // Zamyatnin (1972) amino acid residue volumes (A^3, A..Y order).
 const VOL_AA: [f64; NUM_AA_CHANNELS] = [
     88.6, 108.5, 111.1, 138.4, 189.9, 60.1, 153.2, 166.7, 168.6, 166.7, 162.9, 114.1, 112.7, 143.8,
@@ -852,22 +828,36 @@ fn backbone_phi_deg(coord_n_ca_c_o_f32: &[f32], coord_mask_u8: &[u8], i: usize) 
     deg.is_finite().then_some(deg)
 }
 
+const GLY_AA_IDX: usize = Residue::G.as_usize();
+
 struct PhysDdgNeighborhood {
     valid_idx: Vec<usize>,
     wt_idx: Vec<usize>,
     cv12: Vec<f64>,
-    nbr_aa_counts: Vec<[u32; NUM_AA_CHANNELS]>,
+    /// `8 A` contact counts centered on Dauparas (2022) virtual `Cβ` (`a != Gly`) against WT neighbor centers.
+    nbr_aa_counts_cb: Vec<[u32; NUM_AA_CHANNELS]>,
+    /// `8 A` contact counts centered on `Cα` (`a == Gly`) against WT neighbor centers.
+    nbr_aa_counts_ca: Vec<[u32; NUM_AA_CHANNELS]>,
 }
 
-fn build_phys_ddg_neighborhood(
+struct BackboneCenters {
+    valid_idx: Vec<usize>,
+    wt_idx: Vec<usize>,
+    ca: Vec<[f64; 3]>,
+    cb_virt: Vec<[f64; 3]>,
+    cb_wt: Vec<[f64; 3]>,
+}
+
+fn extract_backbone_centers(
     anchor_seq: &[Residue],
     coord_n_ca_c_o_f32: &[f32],
     coord_mask_u8: &[u8],
-) -> PhysDdgNeighborhood {
+) -> BackboneCenters {
     let l = anchor_seq.len();
     let mut valid_idx: Vec<usize> = Vec::with_capacity(l);
     let mut ca = vec![[0.0f64; 3]; l];
-    let mut cb_eff = vec![[0.0f64; 3]; l];
+    let mut cb_virt = vec![[0.0f64; 3]; l];
+    let mut cb_wt = vec![[0.0f64; 3]; l];
     let mut wt_idx = vec![0usize; l];
 
     for i in 0..l {
@@ -877,61 +867,84 @@ fn build_phys_ddg_neighborhood(
             continue;
         }
         let b = i * BACKBONE_COORD_FLOATS;
-        let n_p = [
-            f64::from(coord_n_ca_c_o_f32[b]),
-            f64::from(coord_n_ca_c_o_f32[b + 1]),
-            f64::from(coord_n_ca_c_o_f32[b + 2]),
+        let n_f32 = [
+            coord_n_ca_c_o_f32[b],
+            coord_n_ca_c_o_f32[b + 1],
+            coord_n_ca_c_o_f32[b + 2],
+        ];
+        let ca_f32 = [
+            coord_n_ca_c_o_f32[b + 3],
+            coord_n_ca_c_o_f32[b + 4],
+            coord_n_ca_c_o_f32[b + 5],
+        ];
+        let c_f32 = [
+            coord_n_ca_c_o_f32[b + 6],
+            coord_n_ca_c_o_f32[b + 7],
+            coord_n_ca_c_o_f32[b + 8],
         ];
         let ca_p = [
-            f64::from(coord_n_ca_c_o_f32[b + 3]),
-            f64::from(coord_n_ca_c_o_f32[b + 4]),
-            f64::from(coord_n_ca_c_o_f32[b + 5]),
-        ];
-        let c_p = [
-            f64::from(coord_n_ca_c_o_f32[b + 6]),
-            f64::from(coord_n_ca_c_o_f32[b + 7]),
-            f64::from(coord_n_ca_c_o_f32[b + 8]),
+            f64::from(ca_f32[0]),
+            f64::from(ca_f32[1]),
+            f64::from(ca_f32[2]),
         ];
         if !ca_p.iter().all(|v| v.is_finite()) {
             continue;
         }
         ca[i] = ca_p;
-        cb_eff[i] = if aa == 5 {
-            ca_p
-        } else {
-            let bv = sub3_f64(ca_p, n_p);
-            let cv = sub3_f64(c_p, ca_p);
-            let av = cross_f64(bv, cv);
+        let cb_v_f32 = dauparas_virtual_cb_xyz(n_f32, ca_f32, c_f32);
+        let cb_v = if cb_v_f32.iter().all(|v| v.is_finite()) {
             [
-                -0.582_734_31 * av[0] + 0.568_028_27 * bv[0] - 0.540_674_66 * cv[0] + ca_p[0],
-                -0.582_734_31 * av[1] + 0.568_028_27 * bv[1] - 0.540_674_66 * cv[1] + ca_p[1],
-                -0.582_734_31 * av[2] + 0.568_028_27 * bv[2] - 0.540_674_66 * cv[2] + ca_p[2],
+                f64::from(cb_v_f32[0]),
+                f64::from(cb_v_f32[1]),
+                f64::from(cb_v_f32[2]),
             ]
+        } else {
+            ca_p
         };
+        cb_virt[i] = cb_v;
+        cb_wt[i] = if aa == GLY_AA_IDX { ca_p } else { cb_v };
         valid_idx.push(i);
     }
 
+    BackboneCenters {
+        valid_idx,
+        wt_idx,
+        ca,
+        cb_virt,
+        cb_wt,
+    }
+}
+
+fn build_phys_ddg_neighborhood(
+    anchor_seq: &[Residue],
+    coord_n_ca_c_o_f32: &[f32],
+    coord_mask_u8: &[u8],
+) -> PhysDdgNeighborhood {
+    let l = anchor_seq.len();
+    let bc = extract_backbone_centers(anchor_seq, coord_n_ca_c_o_f32, coord_mask_u8);
     let mut cv12 = vec![0.0f64; l];
-    let mut nbr_aa_counts = vec![[0u32; NUM_AA_CHANNELS]; l];
-    if valid_idx.len() < 2 {
+    let mut nbr_aa_counts_cb = vec![[0u32; NUM_AA_CHANNELS]; l];
+    let mut nbr_aa_counts_ca = vec![[0u32; NUM_AA_CHANNELS]; l];
+    if bc.valid_idx.len() < 2 {
         return PhysDdgNeighborhood {
-            valid_idx,
-            wt_idx,
+            valid_idx: bc.valid_idx,
+            wt_idx: bc.wt_idx,
             cv12,
-            nbr_aa_counts,
+            nbr_aa_counts_cb,
+            nbr_aa_counts_ca,
         };
     }
 
-    for &i in &valid_idx {
-        let ca_i = ca[i];
-        let cb_i = cb_eff[i];
+    for &i in &bc.valid_idx {
+        let ca_i = bc.ca[i];
+        let cb_virt_i = bc.cb_virt[i];
         let mut sum_u = [0.0f64; 3];
         let mut deg12 = 0u32;
-        for &j in &valid_idx {
+        for &j in &bc.valid_idx {
             if i == j {
                 continue;
             }
-            let diff_ca = sub3_f64(ca_i, ca[j]);
+            let diff_ca = sub3_f64(ca_i, bc.ca[j]);
             let d2_ca = dot3_f64(diff_ca, diff_ca);
             if d2_ca <= 144.0 && d2_ca > 1e-12 {
                 let inv_d = 1.0 / d2_ca.sqrt();
@@ -941,9 +954,14 @@ fn build_phys_ddg_neighborhood(
                 deg12 += 1;
             }
             if i.abs_diff(j) >= 2 {
-                let diff_cb = sub3_f64(cb_i, cb_eff[j]);
+                let cb_j = bc.cb_wt[j];
+                let diff_cb = sub3_f64(cb_virt_i, cb_j);
                 if dot3_f64(diff_cb, diff_cb) <= 64.0 {
-                    nbr_aa_counts[i][wt_idx[j]] += 1;
+                    nbr_aa_counts_cb[i][bc.wt_idx[j]] += 1;
+                }
+                let diff_ca_cb = sub3_f64(ca_i, cb_j);
+                if dot3_f64(diff_ca_cb, diff_ca_cb) <= 64.0 {
+                    nbr_aa_counts_ca[i][bc.wt_idx[j]] += 1;
                 }
             }
         }
@@ -955,16 +973,25 @@ fn build_phys_ddg_neighborhood(
     }
 
     PhysDdgNeighborhood {
-        valid_idx,
-        wt_idx,
+        valid_idx: bc.valid_idx,
+        wt_idx: bc.wt_idx,
         cv12,
-        nbr_aa_counts,
+        nbr_aa_counts_cb,
+        nbr_aa_counts_ca,
     }
 }
 
 /// Computes pure-physics side-chain `ΔΔG` (`[L * 20]` `f16` bits in `kcal/mol`; `0` ML weights):
-/// `RT * MJ(<8A Cβ) + Rose globular water-to-core transfer + steric clash/cavity + 0.7 * DSSP/Gly backbone strain`
-/// (`INV-V40-SHARD-V4-2`, `INV-W1-PHYS-UNITS-1`). Higher = fitter / more stabilizing; exact `0.0` at WT and unmodeled sites.
+/// `RT * MJ_Table3(<8A virtual Cβ / Cα) + steric clash/cavity + 0.7 * DSSP/Gly backbone strain`
+/// (`INV-V40-SHARD-V4-2`, `INV-W1-PHYS-UNITS-1`). Higher = fitter / more stabilizing; exact `0.0`
+/// at WT and unmodeled sites.
+///
+/// Miyazawa & Jernigan (1996) Table 3 contact energies
+/// ($e_{ij} = \epsilon_{ij} + \epsilon_{00} - \epsilon_{i0} - \epsilon_{j0}$) are already
+/// solvent-referenced, so no separate hydrophobic transfer term is added. Non-Gly amino acid
+/// states (`a != Gly`) evaluate their `8 A` contact shell at Dauparas (2022) virtual `Cβ`, while
+/// Gly (`a == Gly`) evaluates at `Cα`, preserving exact thermodynamic antisymmetry
+/// `ddg_mj(G -> X) == -ddg_mj(X -> G)`. Late-fusion-only (excluded from WT-free `Struct3dTowerV3`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -1000,17 +1027,21 @@ pub fn compute_pure_physics_ddg_f16(
         } else {
             nb.cv12[i]
         };
-        let b_centered = burial - 0.30;
         let b2 = burial * burial;
         let dssp_2bit = if has_dssp { dssp_3di_u8[i] & 0x03 } else { 0 };
-        let pos_phi_gly = wt == 5
+        let pos_phi_gly = wt == GLY_AA_IDX
             && backbone_phi_deg(coord_n_ca_c_o_f32, coord_mask_u8, i)
                 .is_some_and(|phi| phi > 15.0 && phi < 165.0);
 
         let mut e_mj = [RtUnits(0.0); NUM_AA_CHANNELS];
         for (a, slot) in e_mj.iter_mut().enumerate() {
+            let counts = if a == GLY_AA_IDX {
+                &nb.nbr_aa_counts_ca[i]
+            } else {
+                &nb.nbr_aa_counts_cb[i]
+            };
             let mut acc = 0.0f64;
-            for (b, &cnt) in nb.nbr_aa_counts[i].iter().enumerate() {
+            for (b, &cnt) in counts.iter().enumerate() {
                 if cnt > 0 {
                     acc += f64::from(cnt) * MJ_MAT[a][b].0;
                 }
@@ -1026,8 +1057,6 @@ pub fn compute_pure_physics_ddg_f16(
                 continue;
             }
             let ddg_mj: KcalPerMol = (-(e_mj[a] - e_mj_wt)).to_kcal_per_mol();
-            let ddg_solv: KcalPerMol =
-                (GLOBULAR_TRANSFER_DG[a] - GLOBULAR_TRANSFER_DG[wt]).scale(b_centered);
             let dvol = (VOL_AA[a] - VOL_AA[wt]) / 100.0;
             let ddg_steric = KcalPerMol(if dvol > 0.0 {
                 -2.5 * b2 * dvol
@@ -1042,7 +1071,7 @@ pub fn compute_pure_physics_ddg_f16(
             if pos_phi_gly {
                 ddg_bb = ddg_bb - KcalPerMol(2.5);
             }
-            let total_kcal: KcalPerMol = ddg_mj + ddg_solv + ddg_steric + ddg_bb.scale(0.7);
+            let total_kcal: KcalPerMol = ddg_mj + ddg_steric + ddg_bb.scale(0.7);
             let comp = total_kcal.0.clamp(-50.0, 50.0) as f32;
             out[base + a] = f32_to_f16_bits(comp);
         }
@@ -1128,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_energy_units_and_rose_globular_transfer_scale_consistency() {
+    fn typed_energy_units_and_mj_table3_non_double_counting() {
         // Verify zero-cost layout & exact RT -> kcal/mol conversion.
         assert_eq!(core::mem::size_of::<RtUnits>(), core::mem::size_of::<f64>());
         assert_eq!(
@@ -1138,26 +1167,115 @@ mod tests {
         let one_rt = RtUnits(1.0).to_kcal_per_mol();
         assert!((one_rt.0 - RT_300K_KCAL_PER_MOL).abs() < 1e-12);
 
-        // Verify Rose et al. (1985) globular transfer free energies match RT * ln(f / (1 - f))
-        // and place hydrophobic core residues (I, F, V, L) strictly above charged polar (K, D, E, R).
-        let rose_f: [f64; NUM_AA_CHANNELS] = [
-            0.74, 0.91, 0.62, 0.62, 0.88, 0.72, 0.78, 0.88, 0.52, 0.85, 0.85, 0.63, 0.64, 0.62,
-            0.64, 0.66, 0.70, 0.86, 0.85, 0.76,
+        // Two residues 25 A apart (0 MJ contacts within 8 A, cv12 = 0.0) with hse_up = 0.8 (burial = 0.4)
+        // and coil DSSP (0): with Rose desolvation removed, pure-physics ddG for I -> K must equal
+        // strictly the steric cavity/clash term with zero Rose transfer contribution.
+        let seq = [Residue::I, Residue::A];
+        let mut coords = vec![0.0_f32; 2 * BACKBONE_COORD_FLOATS];
+        // Site 0 at origin, site 1 at x = 25 A (outside 8 A MJ and 12 A CV12 shells)
+        coords[0..9].copy_from_slice(&[-1.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.4, 0.0]);
+        coords[12..21].copy_from_slice(&[23.55, 0.0, 0.0, 25.0, 0.0, 0.0, 25.5, 1.4, 0.0]);
+        let mask = [1u8; 2];
+        let hse = [
+            f32_to_f16_bits(0.8),
+            f32_to_f16_bits(0.0),
+            f32_to_f16_bits(0.8),
+            f32_to_f16_bits(0.0),
         ];
-        for (a, &f) in rose_f.iter().enumerate() {
-            let expected = RtUnits((f / (1.0 - f)).ln()).to_kcal_per_mol();
-            assert!(
-                (GLOBULAR_TRANSFER_DG[a].0 - expected.0).abs() < 1e-5,
-                "Rose transfer dG mismatch at aa={a}: {} vs {}",
-                GLOBULAR_TRANSFER_DG[a].0,
-                expected.0
-            );
-        }
-        // Core hydrophobic (I=7, L=9, V=17, F=4) > charged polar (D=2, E=3, K=8, R=14)
-        for &hydro in &[4usize, 7, 9, 17] {
-            for &polar in &[2usize, 3, 8, 14] {
-                assert!(GLOBULAR_TRANSFER_DG[hydro] > GLOBULAR_TRANSFER_DG[polar]);
-            }
-        }
+        let dssp = [0u8; 2];
+        let (out, ok) = compute_pure_physics_ddg_f16(&seq, &coords, &mask, &hse, &dssp);
+        assert!(ok);
+        let i_to_k = f64::from(f16_bits_to_f32(out[Residue::K.as_usize()]));
+        let burial = 0.4_f64; // midpoint(hse_up=0.8, cv12=0.0)
+        let dvol = (VOL_AA[Residue::K.as_usize()] - VOL_AA[Residue::I.as_usize()]) / 100.0;
+        let expected_steric = -2.5 * burial * burial * dvol;
+        assert!(
+            (i_to_k - expected_steric).abs() < 1e-3,
+            "I->K with 0 MJ contacts must equal steric term ({expected_steric:.4}) with zero Rose double-counting, got {i_to_k:.4}"
+        );
+    }
+
+    #[test]
+    fn gly_virtual_cb_contact_shell_antisymmetry_and_nonfinite_fallback() {
+        // Place site 0 at origin with canonical backbone frame so Dauparas virtual Cbeta points
+        // strictly off CA (~1.53 A). Place neighbor at index 2 (|0 - 2| >= 2) whose WT Cbeta sits
+        // at 7.0 A from site 0's virtual Cbeta but > 8.2 A from site 0's CA!
+        let n0 = [-1.458_f32, 0.0, 0.0];
+        let ca0 = [0.0_f32, 0.0, 0.0];
+        let c0 = [0.543_f32, 1.423, 0.0];
+        let cb0 = dauparas_virtual_cb_xyz(n0, ca0, c0);
+        let cb0_norm = (cb0[0] * cb0[0] + cb0[1] * cb0[1] + cb0[2] * cb0[2]).sqrt();
+        assert!(cb0_norm > 1.3 && cb0_norm < 1.8);
+        let dir = [cb0[0] / cb0_norm, cb0[1] / cb0_norm, cb0[2] / cb0_norm];
+
+        // Neighbor 2 (Gly so its WT center is its own CA) at distance 8.4 A along `dir` from CA0:
+        // dist(CA0, CA2) = 8.4 A > 8.0 A, dist(CB0_virt, CA2) = 8.4 - cb0_norm ≈ 6.87 A <= 8.0 A.
+        let ca2 = [dir[0] * 8.4, dir[1] * 8.4, dir[2] * 8.4];
+        let mut coords = vec![0.0_f32; 3 * BACKBONE_COORD_FLOATS];
+        coords[0..9].copy_from_slice(&[
+            n0[0], n0[1], n0[2], ca0[0], ca0[1], ca0[2], c0[0], c0[1], c0[2],
+        ]);
+        // Site 1 far away (|0-1| < 2 anyway) so it does not affect site 0 contacts or CV12
+        coords[12..21].copy_from_slice(&[48.5, 0.0, 0.0, 50.0, 0.0, 0.0, 50.5, 1.4, 0.0]);
+        // Site 2 at `ca2` (WT Ile placed so its virtual Cbeta lands near `ca2`; even simpler,
+        // compute Ile's virtual Cbeta offset and shift site 2 backbone so cb_wt[2] == ca2 exactly).
+        let probe_cb = dauparas_virtual_cb_xyz(n0, ca0, c0);
+        let shift = [
+            ca2[0] - probe_cb[0],
+            ca2[1] - probe_cb[1],
+            ca2[2] - probe_cb[2],
+        ];
+        coords[24..33].copy_from_slice(&[
+            n0[0] + shift[0],
+            n0[1] + shift[1],
+            n0[2] + shift[2],
+            ca0[0] + shift[0],
+            ca0[1] + shift[1],
+            ca0[2] + shift[2],
+            c0[0] + shift[0],
+            c0[1] + shift[1],
+            c0[2] + shift[2],
+        ]);
+
+        let mask = [1u8; 3];
+        // Set hse_up = 0.0 and note cv12[0] == 0.0 (only 1 neighbor within 12 A -> mean_u norm = 1.0 -> cv12 = 0.0),
+        // so burial = 0.0 => steric term == 0.0, isolating pure MJ Table 3 contact energy!
+        let hse = [0u16; 3 * NUM_HSE_CHANNELS];
+        let dssp = [0u8; 3];
+
+        // Case 1: WT = Gly at site 0, neighbor 2 = Ile -> G -> W must see the virtual Cbeta contact!
+        let seq_g = [Residue::G, Residue::A, Residue::I];
+        let (out_g, ok_g) = compute_pure_physics_ddg_f16(&seq_g, &coords, &mask, &hse, &dssp);
+        assert!(ok_g);
+        let gw_kcal = f64::from(f16_bits_to_f32(out_g[Residue::W.as_usize()]));
+        let expected_gw =
+            (-MJ_MAT[Residue::W.as_usize()][Residue::I.as_usize()].0) * RT_300K_KCAL_PER_MOL;
+        assert!(
+            (gw_kcal - expected_gw).abs() < 2e-2,
+            "G->W must use Dauparas virtual Cbeta contact shell (expected {expected_gw:.3}, got {gw_kcal:.3})"
+        );
+
+        // Case 2: WT = Trp at site 0, neighbor 2 = Ile -> W -> G must be exact thermodynamic negative!
+        let seq_w = [Residue::W, Residue::A, Residue::I];
+        let (out_w, ok_w) = compute_pure_physics_ddg_f16(&seq_w, &coords, &mask, &hse, &dssp);
+        assert!(ok_w);
+        let wg_kcal = f64::from(f16_bits_to_f32(out_w[Residue::G.as_usize()]));
+        assert!(
+            (gw_kcal + wg_kcal).abs() < 1e-3,
+            "G->W ({gw_kcal:.4}) and W->G ({wg_kcal:.4}) must be thermodynamically antisymmetric"
+        );
+
+        // Case 3: Non-finite N/C coordinates fall back cleanly to CA without NaN.
+        let mut coords_nan = coords.clone();
+        coords_nan[0] = f32::NAN;
+        let (out_nan, ok_nan) =
+            compute_pure_physics_ddg_f16(&seq_g, &coords_nan, &mask, &hse, &dssp);
+        assert!(ok_nan);
+        assert!(out_nan.iter().all(|&b| f16_bits_to_f32(b).is_finite()));
+        assert_eq!(
+            f16_bits_to_f32(out_nan[Residue::W.as_usize()]),
+            0.0,
+            "NaN N-coord fallback to CA must cleanly see 0 contacts at 8.4 A"
+        );
     }
 }

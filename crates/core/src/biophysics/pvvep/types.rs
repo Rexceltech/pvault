@@ -76,7 +76,8 @@ pub const fn compute_vep_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usiz
 /// Number of phylogenetic sequence-identity shells in `PVVEP07` / `EvoTowerV4`:
 /// `0 (>90%)`, `1 (70-90%)`, `2 (50-70%)`, `3 (30-50%)`, `4 (<30%)`.
 pub const NUM_PHYLO_SHELLS_V4: usize = 5;
-/// Number of per-residue TKF91 phylogenetic indel persistence channels (`PVVSHD04` section `#37`).
+/// Number of per-residue Boltzmann-weighted MSA flank indel persistence channels
+/// (`PVVSHD04` section `#37`: `[del_persist, ins_persist, span_gap_open, span_ins_open]`).
 pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
 
 /// 8-byte `PVVEP07` magic header (`b"PVVEP07\x00"`).
@@ -645,8 +646,9 @@ pub struct Pvvep07GaussDcaCsr<'a> {
     pub is_window_local: bool,
 }
 
-/// Borrowed `PVVEP07` `EvoTowerV4` Full-tier phylogenetic MSA, `Boltzmann-LOO`, `TKF91`,
-/// `GaussDCA(λ=0.8)`, and fusion-only analytical `prod_gemme_delta_e` bundle aligned to `[0..seq_len)`.
+/// Borrowed `PVVEP07` `EvoTowerV4` Full-tier phylogenetic MSA, `Boltzmann-LOO`,
+/// Boltzmann-weighted flank indel persistence (`PVVSHD04` `#37`), `GaussDCA(λ=0.8)`,
+/// and fusion-only analytical `prod_gemme_delta_e` bundle aligned to `[0..seq_len)`.
 #[derive(Copy, Clone, Debug)]
 pub struct Pvvep07EvoMsaInput<'a> {
     /// Per-shell `[L * 20]` quantized simplex (`0..=255`) profiles for 5 shells:
@@ -660,7 +662,8 @@ pub struct Pvvep07EvoMsaInput<'a> {
     pub tier_scalars: Option<&'a [f32]>,
     /// Per-column homolog-only MSA validity (`len == L`).
     pub has_msa_col: &'a [bool],
-    /// Flat `[L * 4]` IEEE-754 binary16 bits TKF91 indel persistence (`None` if absent).
+    /// Flat `[L * 4]` IEEE-754 binary16 bits Boltzmann-weighted MSA flank indel persistence
+    /// log-odds (`PVVSHD04` section `#37`; `None` if absent).
     pub tkf91_indel_f16: Option<&'a [u16]>,
     /// Flat `[L * 20]` quantized `0..=255` evolutionary clade-jump signal per AA.
     pub evo_clade_jump_u8: Option<&'a [u8]>,
@@ -698,7 +701,7 @@ pub struct Pvvep07ProteinInput<'a> {
     pub struct_3d: Option<PvvepStruct3dInput<'a>>,
     /// Optional `Struct3dTowerV3` auxiliary 3D geometric tracks (cofactor, closure, GNM, partners) & fusion-only `phys_ddg_f16`.
     pub struct_3d_extra: Option<Pvvep07Struct3dExtra<'a>>,
-    /// Optional `EvoTowerV4` Full-tier phylogenetic MSA + `Boltzmann-LOO` + `TKF91` + `GaussDCA` + fusion-only `prod_gemme` bundle.
+    /// Optional `EvoTowerV4` Full-tier phylogenetic MSA + `Boltzmann-LOO` + weighted flank indel persistence + `GaussDCA` + fusion-only `prod_gemme` bundle.
     pub evo_msa: Option<Pvvep07EvoMsaInput<'a>>,
     /// Optional explicit regime override (`MsaOnly` / `Struct3dOnly` / `Dual3dMsa`).
     pub regime_override: Option<PvvepModalityRegime>,

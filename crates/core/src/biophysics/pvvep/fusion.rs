@@ -80,7 +80,7 @@ pub struct Pvvep07DecomposedVariantScore {
     pub evo_indep_bits: Option<f64>,
     /// Total evolutionary pillar `ΔE` (indep + evo epistatic) in wire bit units.
     pub evo_total_bits: Option<f64>,
-    /// Total 3D structural pillar `ΔE` in raw `Struct3dTowerV3` nat units (`None` when 3D absent).
+    /// Total 3D structural pillar `ΔE` in calibrated `T = 1.0` `Struct3dTowerV3` nat units (`None` when 3D absent).
     pub struct3d_total_nats: Option<f64>,
 }
 
@@ -89,9 +89,21 @@ struct TowerDecompView<'a> {
     tilde: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
     tower: Option<&'a Pvvep07TowerOutput>,
     sigma: Option<f32>,
+    potts_temp: f64,
     site_weights: &'a [f32],
     pillar_nn_scale: &'a [f32],
     active_mask: Option<&'a [bool]>,
+}
+
+/// Sanitizes an unsupervised tower Potts calibration temperature (`> 0.0` and finite, else `1.0`).
+#[inline]
+#[must_use]
+pub(super) fn sanitize_potts_temp(raw: f32) -> f64 {
+    if raw.is_finite() && raw > 0.0_f32 {
+        f64::from(raw)
+    } else {
+        1.0_f64
+    }
 }
 
 #[inline]
@@ -105,62 +117,14 @@ fn clean_nonneg_weight(slab: &[f32], pos: usize, default_val: f32) -> f64 {
 }
 
 impl Pvvep07FusedOutput {
-    /// Computes the strictly positive per-protein reference scale `sigma_ref_nats` converting
-    /// unit-RMS fused scores back to natural log-odds units (`INV-VEP-CALIBRATION-UNITS-1`).
-    #[must_use]
-    pub fn sigma_ref_nats(&self) -> f64 {
-        let floor = f64::from(self.rms_min_scale).max(1.0e-3);
-        let mut num = 0.0_f64;
-        let mut den = 0.0_f64;
-        for i in 0..self.seq_len {
-            let a = f64::from(self.alpha_3d.get(i).copied().unwrap_or(0.0).max(0.0));
-            let b = f64::from(self.beta_evo.get(i).copied().unwrap_or(0.0).max(0.0));
-            if let Some(s3) = self.sigma_3d
-                && s3.is_finite()
-                && a > 0.0
-            {
-                num += a * f64::from(s3.max(self.rms_min_scale));
-                den += a;
-            }
-            if let Some(se) = self.sigma_evo
-                && se.is_finite()
-                && b > 0.0
-            {
-                num += b * f64::from(se.max(self.rms_min_scale));
-                den += b;
-            }
-        }
-        if den > 0.0 {
-            (num / den).max(floor)
-        } else if let Some(se) = self.sigma_evo
-            && se.is_finite()
-        {
-            f64::from(se).max(floor)
-        } else if let Some(s3) = self.sigma_3d
-            && s3.is_finite()
-        {
-            f64::from(s3).max(floor)
-        } else {
-            1.0
-        }
-    }
-
     /// Computes the unsupervised temperature-calibrated per-protein Potts reference scale
     /// `sigma_cal_ref = sum_t w_t * (sigma_t / T_potts,t)` in true `T = 1.0` physical nats
-    /// (`INV-V72-TEMP-CALIB-1`). Identical to [`Self::sigma_ref_nats`] when both temperatures are `1.0`.
+    /// (`INV-V72-TEMP-CALIB-1`, `INV-VEP-CALIBRATION-UNITS-1`).
     #[must_use]
     pub fn sigma_cal_ref_nats(&self) -> f64 {
         let floor = f64::from(self.rms_min_scale).max(1.0e-3);
-        let t3 = if self.s3d_potts_temp.is_finite() && self.s3d_potts_temp > 0.0 {
-            f64::from(self.s3d_potts_temp)
-        } else {
-            1.0_f64
-        };
-        let te = if self.evo_potts_temp.is_finite() && self.evo_potts_temp > 0.0 {
-            f64::from(self.evo_potts_temp)
-        } else {
-            1.0_f64
-        };
+        let t3 = sanitize_potts_temp(self.s3d_potts_temp);
+        let te = sanitize_potts_temp(self.evo_potts_temp);
         let mut num = 0.0_f64;
         let mut den = 0.0_f64;
         for i in 0..self.seq_len {
@@ -196,12 +160,13 @@ impl Pvvep07FusedOutput {
         }
     }
 
-    /// Strictly positive per-protein scalar converting unit-RMS fused scores into wire bit units
-    /// (`sigma_ref_nats * LOG2_E`, preserving 100% rank order across all variants of a protein).
+    /// Strictly positive per-protein scalar converting unit-RMS fused scores into calibrated
+    /// `T = 1.0` wire bit units (`sigma_cal_ref_nats * LOG2_E`, preserving 100% rank order
+    /// across all variants of a protein; `INV-V72-TEMP-CALIB-1`).
     #[inline]
     #[must_use]
     pub fn scale_bits(&self) -> f64 {
-        self.sigma_ref_nats() * core::f64::consts::LOG2_E
+        self.sigma_cal_ref_nats() * core::f64::consts::LOG2_E
     }
 
     fn dedup_valid_substitutions(
@@ -227,18 +192,20 @@ impl Pvvep07FusedOutput {
         dedup
     }
 
-    fn tower_unscaled_nats_decomp(
+    fn tower_calibrated_nats_decomp(
         &self,
         view: TowerDecompView<'_>,
         wt_aa_u8: &[u8],
         dedup: &[(usize, u8)],
     ) -> Option<(f64, f64)> {
         let (s_tilde, sig) = (view.tilde?, view.sigma?);
+        let floor = f64::from(self.rms_min_scale).max(1.0e-3);
         let sig_eff = if sig.is_finite() {
             f64::from(sig.max(self.rms_min_scale))
         } else {
             f64::from(self.rms_min_scale)
         };
+        let sig_cal = (sig_eff / view.potts_temp).max(floor);
         let is_active = |pos: usize| -> bool {
             view.site_weights.get(pos).copied().unwrap_or(0.0) > 0.0
                 && view
@@ -249,7 +216,7 @@ impl Pvvep07FusedOutput {
             if !is_active(pos) {
                 return None;
             }
-            let v = f64::from(s_tilde[pos][usize::from(aa)]) * sig_eff;
+            let v = f64::from(s_tilde[pos][usize::from(aa)]) * sig_cal;
             return Some((v, v));
         }
         let active: Vec<(usize, u8)> = dedup
@@ -262,7 +229,7 @@ impl Pvvep07FusedOutput {
         }
         let indep_nats: f64 = active
             .iter()
-            .map(|&(pos, aa)| f64::from(s_tilde[pos][usize::from(aa)]) * sig_eff)
+            .map(|&(pos, aa)| f64::from(s_tilde[pos][usize::from(aa)]) * sig_cal)
             .sum();
         let epi_nats = if active.len() >= 2
             && let Some(t) = view.tower
@@ -274,7 +241,7 @@ impl Pvvep07FusedOutput {
                 |pos| clean_nonneg_weight(view.pillar_nn_scale, pos, 1.0_f32),
                 wt_aa_u8,
                 &active,
-            )
+            ) * (sig_cal / sig_eff)
         } else {
             0.0
         };
@@ -429,11 +396,12 @@ impl Pvvep07FusedOutput {
         let delta_e_indep_bits = indep_rms * scale_bits;
         let delta_e_epistatic_bits = epi_rms * scale_bits;
         let (evo_indep_bits, evo_total_bits) = self
-            .tower_unscaled_nats_decomp(
+            .tower_calibrated_nats_decomp(
                 TowerDecompView {
                     tilde: self.s_msa_tilde.as_deref(),
                     tower: self.evo.as_ref(),
                     sigma: self.sigma_evo,
+                    potts_temp: sanitize_potts_temp(self.evo_potts_temp),
                     site_weights: &self.beta_evo,
                     pillar_nn_scale: &self.pillar_evo_nn_scale,
                     active_mask: msa_active_mask,
@@ -448,11 +416,12 @@ impl Pvvep07FusedOutput {
                 )
             });
         let struct3d_total_nats = self
-            .tower_unscaled_nats_decomp(
+            .tower_calibrated_nats_decomp(
                 TowerDecompView {
                     tilde: self.s_3d_tilde.as_deref(),
                     tower: self.struct3d.as_ref(),
                     sigma: self.sigma_3d,
+                    potts_temp: sanitize_potts_temp(self.s3d_potts_temp),
                     site_weights: &self.alpha_3d,
                     pillar_nn_scale: &self.pillar_3d_nn_scale,
                     active_mask: struct3d_active_mask,
@@ -472,9 +441,10 @@ impl Pvvep07FusedOutput {
         }
     }
 
-    /// Materializes per-residue raw nat-scale `Struct3dTowerV3` `[L, 20]` ΔΔG matrix
-    /// (`s_3d_tilde[i][a] * sigma_3d`, exact nats) for `ProssVepGuidance` and 3D indel info
-    /// (`INV-VEP-CALIBRATION-UNITS-1`), zeroing unmodeled/IDR-gated (`alpha_3d[i] <= 0.0`) rows.
+    /// Materializes per-residue temperature-calibrated nat-scale `Struct3dTowerV3` `[L, 20]`
+    /// structural log-odds matrix (`s_3d_tilde[i][a] * max(sigma_3d / T_s3d, floor)`, exact `T = 1.0`
+    /// nats) for `ProssVepGuidance` and 3D indel info (`INV-VEP-CALIBRATION-UNITS-1`,
+    /// `INV-V72-TEMP-CALIB-1`), zeroing unmodeled/IDR-gated (`alpha_3d[i] <= 0.0`) rows.
     #[must_use]
     pub fn struct3d_single_de_nats(&self) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
         self.struct3d_single_de_nats_with_mask(None)
@@ -483,12 +453,18 @@ impl Pvvep07FusedOutput {
     /// Mask-aware variant of [`Self::struct3d_single_de_nats`] that additionally zeroes rows where
     /// `struct3d_active_mask[i] == false` (covering single-tower `Pvvep3dOnly` unmodeled 3D gaps).
     #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Calibrated s_3d_tilde * (sigma_3d / T_s3d) is a finite log-odds scalar in f32 range"
+    )]
     pub fn struct3d_single_de_nats_with_mask(
         &self,
         struct3d_active_mask: Option<&[bool]>,
     ) -> Option<Vec<[f32; NUM_AA_CHANNELS]>> {
         let s3 = self.s_3d_tilde.as_ref()?;
-        let sig = self.sigma_3d?.max(self.rms_min_scale);
+        let floor = f64::from(self.rms_min_scale).max(1.0e-3);
+        let sig_eff = f64::from(self.sigma_3d?.max(self.rms_min_scale));
+        let sig_cal = (sig_eff / sanitize_potts_temp(self.s3d_potts_temp)).max(floor);
         let mut out = vec![[0.0_f32; NUM_AA_CHANNELS]; self.seq_len];
         for (i, (dst, src)) in out.iter_mut().zip(s3.iter()).enumerate() {
             if self.alpha_3d.get(i).copied().unwrap_or(0.0) <= 0.0
@@ -497,7 +473,7 @@ impl Pvvep07FusedOutput {
                 continue;
             }
             for a in 0..NUM_AA_CHANNELS {
-                dst[a] = src[a] * sig;
+                dst[a] = (f64::from(src[a]) * sig_cal) as f32;
             }
         }
         Some(out)

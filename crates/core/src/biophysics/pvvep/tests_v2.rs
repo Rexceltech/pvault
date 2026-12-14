@@ -1700,19 +1700,18 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     );
     assert_eq!(s_eq.to_bits(), s_mm.to_bits());
 
-    let s_del = score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 9), b"");
-    let s_ins = score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 6), b"GK");
-    let s_delins =
-        score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, (6, 9), b"GK");
-    assert!(
-        (s_delins - (s_del + s_ins)).abs() < 1e-12,
-        "delins={s_delins} != del({s_del}) + ins({s_ins})"
-    );
+    let mut fused_eq = fused_dual.clone();
+    fused_eq.alpha_3d[9] = fused_eq.alpha_3d[6];
+    fused_eq.beta_evo[9] = fused_eq.beta_evo[6];
+    let s_del = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 9), b"");
+    let s_ins = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 6), b"GK");
+    let s_delins = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 9), b"GK");
+    assert!((s_delins - (s_del + s_ins)).abs() < 1e-12);
 
     let mut del_seq = Vec::new();
     del_seq.extend_from_slice(&fix.wt_ascii[..6]);
     del_seq.extend_from_slice(&fix.wt_ascii[9..]);
-    let s_dispatch = score_pvvep07_indel_edit(&fused_dual, &fix.wt_aa, &fix.wt_ascii, &del_seq);
+    let s_dispatch = score_pvvep07_indel_edit(&fused_eq, &fix.wt_aa, &fix.wt_ascii, &del_seq);
     assert_eq!(s_dispatch.to_bits(), s_del.to_bits());
     let s_s2 = score_pvvep07_indel_edit_with_mode(
         &fused_dual,
@@ -1726,8 +1725,8 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
 
 fn ref_unified_mdi_tower_del(
     tower: &super::kernel_v2::Pvvep07TowerOutput,
-    sigma: f32,
-    sigma_ref: f64,
+    potts_temp: f64,
+    sigma_cal_ref: f64,
     rms_min: f32,
     weights: &[f32],
     wt: &[u8],
@@ -1735,8 +1734,7 @@ fn ref_unified_mdi_tower_del(
 ) -> f64 {
     use super::kernel_v2::compute_pvvep07_tower_cond_logits;
 
-    let sig = f64::from(sigma.max(rms_min));
-    let sig_ref = sigma_ref.max(f64::from(rms_min));
+    let sig_ref = sigma_cal_ref.max(f64::from(rms_min));
     let cond = compute_pvvep07_tower_cond_logits(tower, wt);
     let margin_nats_at = |row: &[f32; 20], aa: usize| -> f64 {
         let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / 20.0;
@@ -1818,7 +1816,7 @@ fn ref_unified_mdi_tower_del(
             }
         }
     }
-    trans_nats / sig_ref + (emit_nats + 0.5 * int_j + hop_corr) / sig
+    trans_nats / sig_ref + (emit_nats + 0.5 * int_j + hop_corr) / (potts_temp * sig_ref)
 }
 
 #[test]
@@ -1860,11 +1858,11 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
         for &(ds, de) in &[(0, 1), (7, 8), (5, 11), (fix.seq_len - 3, fix.seq_len)] {
             let got = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (ds, de), b"");
             let mut expected = 0.0_f64;
-            let sig_ref = fused.sigma_ref_nats();
-            if let (Some(t), Some(s)) = (&fused.struct3d, fused.sigma_3d) {
+            let sig_ref = fused.sigma_cal_ref_nats();
+            if let (Some(t), Some(_)) = (&fused.struct3d, fused.sigma_3d) {
                 expected += ref_unified_mdi_tower_del(
                     t,
-                    s,
+                    f64::from(fused.s3d_potts_temp),
                     sig_ref,
                     fused.rms_min_scale,
                     &fused.alpha_3d,
@@ -1872,10 +1870,10 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
                     (ds, de),
                 );
             }
-            if let (Some(t), Some(s)) = (&fused.evo, fused.sigma_evo) {
+            if let (Some(t), Some(_)) = (&fused.evo, fused.sigma_evo) {
                 expected += ref_unified_mdi_tower_del(
                     t,
-                    s,
+                    f64::from(fused.evo_potts_temp),
                     sig_ref,
                     fused.rms_min_scale,
                     &fused.beta_evo,
@@ -1897,7 +1895,9 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
             (fix.seq_len, fix.seq_len),
             b"K",
         );
-        assert!(s_ins_n.is_finite() && s_ins_mid.is_finite() && s_ins_c.is_finite());
+        assert_eq!(s_ins_n, 0.0, "{label} N-terminal insertion must abstain");
+        assert_eq!(s_ins_c, 0.0, "{label} C-terminal insertion must abstain");
+        assert!(s_ins_mid.is_finite());
         let _ = label;
     }
 }
@@ -2383,22 +2383,22 @@ fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
     };
 
     // 1. Single-tower sigma cancellation: scaling sigma_3d by 3.0 scales z-score by 1/3, so
-    //    `score * sigma_ref_nats()` is invariant to sigma_3d!
+    //    `score * sigma_cal_ref_nats()` is invariant to sigma_3d!
     let mut fused_3x = fused.clone();
     fused_3x.sigma_3d = fused.sigma_3d.map(|s| s * 3.0);
     let del_1x_nats = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (5, 8), b"")
-        * fused.sigma_ref_nats();
+        * fused.sigma_cal_ref_nats();
     let del_3x_nats = score_pvvep07_indel_edit_span_unified_mdi(&fused_3x, &fix.wt_aa, (5, 8), b"")
-        * fused_3x.sigma_ref_nats();
+        * fused_3x.sigma_cal_ref_nats();
     assert!(
         (del_1x_nats - del_3x_nats).abs() < 1e-10,
         "single-tower deletion nat recovery must cancel sigma_t: {del_1x_nats} vs {del_3x_nats}"
     );
     let ins_1x_nats = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (7, 7), b"GK")
-        * fused.sigma_ref_nats();
+        * fused.sigma_cal_ref_nats();
     let ins_3x_nats =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_3x, &fix.wt_aa, (7, 7), b"GK")
-            * fused_3x.sigma_ref_nats();
+            * fused_3x.sigma_cal_ref_nats();
     assert!(
         (ins_1x_nats - ins_3x_nats).abs() < 1e-10,
         "single-tower insertion nat recovery must cancel sigma_t: {ins_1x_nats} vs {ins_3x_nats}"
@@ -2420,8 +2420,8 @@ fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
     );
 
     // 3. Dual-tower true-nat symmetry (`INV-V71-TRUE-NAT-1`): calibrated HMM transitions and
-    //    insertion emissions divide by shared `sigma_ref` so swapping asymmetric `(sigma_3d,
-    //    sigma_evo)` leaves `score * sigma_ref_nats()` bit-invariant on insertions!
+    //    emissions divide by shared `sigma_cal_ref` so swapping asymmetric `(sigma_3d, sigma_evo)`
+    //    leaves `score * sigma_cal_ref_nats()` bit-invariant on insertions AND deletions!
     let mut dual_a = fused.clone();
     dual_a.evo = dual_a.struct3d.clone();
     dual_a.evo_cond_logits = dual_a.struct3d_cond_logits.clone();
@@ -2433,9 +2433,9 @@ fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
     dual_b.sigma_3d = Some(3.6_f32);
     dual_b.sigma_evo = Some(1.2_f32);
     let ins_a_nats = score_pvvep07_indel_edit_span_unified_mdi(&dual_a, &fix.wt_aa, (7, 7), b"GK")
-        * dual_a.sigma_ref_nats();
+        * dual_a.sigma_cal_ref_nats();
     let ins_b_nats = score_pvvep07_indel_edit_span_unified_mdi(&dual_b, &fix.wt_aa, (7, 7), b"GK")
-        * dual_b.sigma_ref_nats();
+        * dual_b.sigma_cal_ref_nats();
     assert!(
         (ins_a_nats - ins_b_nats).abs() < 1e-12,
         "dual-tower insertion true-nat score must be invariant to asymmetric sigma_3d/sigma_evo swap: {ins_a_nats} vs {ins_b_nats}"
@@ -2838,4 +2838,311 @@ fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
     let delins_got = umdi3d(&fused, &fix.wt_aa, (6, 8), b"G", p3d);
     let delins_exp = umdi(&fused, &fix.wt_aa, (6, 8), b"G") + p3d_at((6, 8), &[Residue::G]);
     assert!((delins_got - delins_exp).abs() < 1e-12);
+}
+
+fn build_non_unit_temp_v72_view(t_s3d: f32, t_evo: f32, seed: u64) -> AlignedPvvepBuf {
+    build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        indel_reg_half_win: 0,
+        default_indel_mode: super::types::Pvvep07DefaultIndelMode::UnifiedMdi,
+        fusion_indel_phys3d_alpha: 1.0,
+        s3d_potts_temp: t_s3d,
+        evo_potts_temp: t_evo,
+        seed,
+        ..SyntheticPvvep07Spec::default()
+    })
+}
+
+#[test]
+fn inv_v72_non_unit_temp_single_tower_evo_and_3d_bit_roundtrip() {
+    use super::indel_scoring::{
+        IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi,
+        score_pvvep07_indel_edit_span_unified_mdi_with_3d,
+    };
+    use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
+    use crate::types::Residue;
+
+    const T_S3D: f32 = 1.314;
+    const T_EVO: f32 = 2.255;
+    let log2_e = core::f64::consts::LOG2_E;
+    let buf = build_non_unit_temp_v72_view(T_S3D, T_EVO, 7211);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v72 non-unit buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let muts_multi = [(4usize, 7u8), (11usize, 14u8)];
+
+    // 1. Evo-only (`T_evo = 2.255`): calibrated substitutions & transition-only indel round-trip.
+    let mut inp_evo = fix.as_input(PvvepStructureModality::None, false, true, true);
+    inp_evo.regime_override = Some(PvvepModalityRegime::MsaOnly);
+    let evo_fused = infer_pvvep07(&view, &inp_evo, &fix.wt_aa, &mut scratch).expect("evo fused");
+    let decomp_evo = evo_fused.score_substitutions_decomposed(&fix.wt_aa, &muts_multi);
+    assert!(
+        (decomp_evo.evo_indep_bits.expect("evo indep") - decomp_evo.delta_e_indep_bits).abs()
+            < 1e-9
+            && (decomp_evo.evo_total_bits.expect("evo tot") - decomp_evo.delta_e_total_bits).abs()
+                < 1e-9,
+    );
+    let mut evo_trans = evo_fused;
+    evo_trans.evo_cond_logits = Some(vec![[0.0_f32; 20]; fix.seq_len]);
+    if let Some(t) = evo_trans.evo.as_mut() {
+        t.j_ij.fill(0.0);
+        t.hopfield = None;
+    }
+    let evo_t = evo_trans.evo.as_ref().expect("evo");
+    let sx_open = IndelTransitionSimplex::from_raw_logits(evo_t.indel_hmm_logits[6]);
+    let sx_close = IndelTransitionSimplex::from_raw_logits(evo_t.indel_hmm_logits[7]);
+    let exp_trans_bits = (f64::from(evo_trans.beta_evo[6]) * sx_open.del_open_log_odds()
+        + f64::from(evo_trans.beta_evo[7]) * sx_close.del_close_log_odds())
+        * log2_e;
+    let got_evo_trans_bits =
+        score_pvvep07_indel_edit_span_unified_mdi(&evo_trans, &fix.wt_aa, (6, 7), b"")
+            * evo_trans.scale_bits();
+    assert!((got_evo_trans_bits - exp_trans_bits).abs() < 1e-10);
+
+    // 2. 3D-only (`T_s3d = 1.314`): calibrated substitutions, single_de_nats & phys3d round-trip.
+    let mut inp_3d = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    inp_3d.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+    let s3d_fused = infer_pvvep07(&view, &inp_3d, &fix.wt_aa, &mut scratch).expect("s3d fused");
+    let decomp_3d = s3d_fused.score_substitutions_decomposed(&fix.wt_aa, &muts_multi);
+    assert!(
+        (decomp_3d.struct3d_total_nats.expect("s3d nats") * log2_e - decomp_3d.delta_e_total_bits)
+            .abs()
+            < 1e-9
+    );
+    let single_3d_mat = s3d_fused.struct3d_single_de_nats().expect("single 3d");
+    let single_3d_decomp = s3d_fused.score_substitutions_decomposed(&fix.wt_aa, &[(4, 7)]);
+    assert!(
+        (f64::from(single_3d_mat[4][7]) - single_3d_decomp.struct3d_total_nats.expect("s3d")).abs()
+            < 1e-5
+    );
+    let wt_residues: Vec<Residue> = fix
+        .wt_aa
+        .iter()
+        .map(|&a| Residue::from_u8(a).expect("aa"))
+        .collect();
+    let sites = build_helix_loop_3d_sites(fix.seq_len, fix.seq_len);
+    let wt_to_atom: Vec<Option<usize>> = (0..fix.seq_len).map(Some).collect();
+    let bundle = Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+    let s3d_no_phys =
+        score_pvvep07_indel_edit_span_unified_mdi(&s3d_fused, &fix.wt_aa, (7, 8), b"")
+            * s3d_fused.scale_bits();
+    let s3d_with_phys = score_pvvep07_indel_edit_span_unified_mdi_with_3d(
+        &s3d_fused,
+        &fix.wt_aa,
+        (7, 8),
+        b"",
+        Some((&wt_residues, &bundle)),
+    ) * s3d_fused.scale_bits();
+    let exp_phys_bits =
+        score_pure_3d_indel_phys_nats(&wt_residues, (7, 8), &[], &bundle, &s3d_fused.alpha_3d)
+            * log2_e;
+    assert!(((s3d_with_phys - s3d_no_phys) - exp_phys_bits).abs() < 1e-10);
+}
+
+#[test]
+fn inv_v72_non_unit_temp_dual_tower_boltzmann_and_degenerate_sanitization() {
+    use super::indel_scoring::{IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi};
+
+    const T_S3D: f32 = 1.314;
+    const T_EVO: f32 = 2.255;
+    let log2_e = core::f64::consts::LOG2_E;
+
+    let buf = build_non_unit_temp_v72_view(T_S3D, T_EVO, 7212);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v72 non-unit buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let muts_multi = [(4usize, 7u8), (11usize, 14u8)];
+
+    let inp_dual = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let mut dual = infer_pvvep07(&view, &inp_dual, &fix.wt_aa, &mut scratch).expect("dual fused");
+    dual.alpha_3d = vec![0.5_f32; fix.seq_len];
+    dual.beta_evo = vec![0.5_f32; fix.seq_len];
+    dual.sigma_3d = Some(2.5_f32);
+    dual.sigma_evo = Some(3.0_f32);
+    let exp_sig_cal = 0.5 * (2.5 / f64::from(T_S3D)) + 0.5 * (3.0 / f64::from(T_EVO));
+    assert!((dual.sigma_cal_ref_nats() - exp_sig_cal).abs() < 1e-12);
+
+    let mut dual_emit = dual.clone();
+    for t in [dual_emit.struct3d.as_mut(), dual_emit.evo.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        t.indel_hmm_logits.fill([0.0; 4]);
+        t.j_ij.fill(0.0);
+        t.hopfield = None;
+    }
+    let mut cond_pos6 = vec![[0.0_f32; 20]; fix.seq_len];
+    cond_pos6[6][usize::from(fix.wt_aa[6])] = 4.0_f32;
+    let margin_raw = 4.0_f64 - 4.0_f64 / 20.0_f64;
+    let base_trans_6 = (0.5
+        * IndelTransitionSimplex::from_raw_logits([0.0; 4]).del_open_log_odds()
+        + 0.5 * IndelTransitionSimplex::from_raw_logits([0.0; 4]).del_close_log_odds())
+        * 2.0
+        * log2_e;
+
+    // 1. 3D emission-only recovers exact `0.5 * (-margin / T_s3d) * LOG2_E`.
+    let mut only_3d = dual_emit.clone();
+    only_3d.struct3d_cond_logits = Some(cond_pos6.clone());
+    only_3d.evo_cond_logits = Some(vec![[0.0_f32; 20]; fix.seq_len]);
+    let bits_3d = score_pvvep07_indel_edit_span_unified_mdi(&only_3d, &fix.wt_aa, (6, 7), b"")
+        * only_3d.scale_bits();
+    let exp_3d = base_trans_6 + 0.5 * (-margin_raw / f64::from(T_S3D)) * log2_e;
+    assert!((bits_3d - exp_3d).abs() < 1e-10);
+
+    // 2. Evo emission-only recovers exact `0.5 * (-margin / T_evo) * LOG2_E`.
+    let mut only_evo = dual_emit;
+    only_evo.struct3d_cond_logits = Some(vec![[0.0_f32; 20]; fix.seq_len]);
+    only_evo.evo_cond_logits = Some(cond_pos6);
+    let bits_evo = score_pvvep07_indel_edit_span_unified_mdi(&only_evo, &fix.wt_aa, (6, 7), b"")
+        * only_evo.scale_bits();
+    let exp_evo = base_trans_6 + 0.5 * (-margin_raw / f64::from(T_EVO)) * log2_e;
+    assert!((bits_evo - exp_evo).abs() < 1e-10);
+
+    // 3. Dual-tower multi-mutant parity: `decomposed.delta_e_total_bits == multi * scale_bits()`.
+    let mm_dual = score_pvvep07_multi_mutant(&dual, &fix.wt_aa, &muts_multi);
+    let decomp_dual = dual.score_substitutions_decomposed(&fix.wt_aa, &muts_multi);
+    assert!((decomp_dual.delta_e_total_bits - mm_dual * dual.scale_bits()).abs() < 1e-9);
+
+    // 4. Degenerate temperatures (`0.0, -2.0, NaN, +Inf`) sanitize identically to `1.0`.
+    let mut unit_dual = dual;
+    unit_dual.s3d_potts_temp = 1.0;
+    unit_dual.evo_potts_temp = 1.0;
+    for bad in [0.0_f32, -2.0_f32, f32::NAN, f32::INFINITY] {
+        let mut deg = unit_dual.clone();
+        deg.s3d_potts_temp = bad;
+        deg.evo_potts_temp = bad;
+        assert_eq!(deg.scale_bits().to_bits(), unit_dual.scale_bits().to_bits());
+    }
+}
+
+#[test]
+fn inv_v72_unified_mdi_terminal_insertion_abstention_parity() {
+    use super::indel_scoring::{
+        score_pvvep07_indel_edit_span_unified_mdi,
+        score_pvvep07_indel_edit_span_unified_mdi_with_3d,
+    };
+    use super::types::Pvvep07DefaultIndelMode;
+    use crate::epistasis::Indel3dBundle;
+    use crate::types::Residue;
+
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        evo_use_gauss_dca_skip: true,
+        indel_reg_half_win: 3,
+        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
+        fusion_indel_phys3d_alpha: 1.0,
+        seed: 7219,
+        ..SyntheticPvvep07Spec::default()
+    });
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v72 buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let wt_residues: Vec<Residue> = fix
+        .wt_aa
+        .iter()
+        .map(|&a| Residue::from_u8(a).expect("aa"))
+        .collect();
+    let sites = build_helix_loop_3d_sites(fix.seq_len, fix.seq_len);
+    let wt_to_atom: Vec<Option<usize>> = (0..fix.seq_len).map(Some).collect();
+    let bundle = Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+    let p3d = Some((wt_residues.as_slice(), &bundle));
+    let l = fix.seq_len;
+
+    for (label, inp) in [
+        (
+            "dual",
+            fix.as_input(PvvepStructureModality::Experimental, true, true, true),
+        ),
+        ("3d_only", {
+            let mut i = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+            i.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+            i
+        }),
+        ("evo_only", {
+            let mut i = fix.as_input(PvvepStructureModality::None, false, true, true);
+            i.regime_override = Some(PvvepModalityRegime::MsaOnly);
+            i
+        }),
+    ] {
+        let fused_hw3 = infer_pvvep07(&view, &inp, &fix.wt_aa, &mut scratch).expect(label);
+        let mut fused_hw0 = fused_hw3.clone();
+        fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: 0,
+            beta: 0.5,
+        };
+        for (hw_tag, f) in [("hw0", &fused_hw0), ("hw3", &fused_hw3)] {
+            for span in [(0, 0), (l, l)] {
+                assert_eq!(
+                    score_pvvep07_indel_edit_span_unified_mdi(f, &fix.wt_aa, span, b"GK"),
+                    0.0,
+                    "{label}/{hw_tag} terminal pure insertion {span:?} must abstain"
+                );
+                assert_eq!(
+                    score_pvvep07_indel_edit_span_unified_mdi_with_3d(
+                        f, &fix.wt_aa, span, b"GK", p3d
+                    ),
+                    0.0,
+                    "{label}/{hw_tag} terminal pure insertion +phys3d {span:?} must abstain"
+                );
+            }
+            assert_ne!(
+                score_pvvep07_indel_edit_span_unified_mdi(f, &fix.wt_aa, (l / 2, l / 2), b"P"),
+                0.0,
+                "{label}/{hw_tag} internal insertion must stay non-zero"
+            );
+        }
+    }
+}
+
+#[test]
+fn inv_v72_unified_mdi_mixed_delins_terminal_and_surviving_flank_parity() {
+    use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
+
+    let buf = build_non_unit_temp_v72_view(1.0, 1.0, 7221);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v72 buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let l = fix.seq_len;
+
+    // 1. Symmetric N-terminal `(0, 2)` and C-terminal `(l - 2, l)` mixed `delins` abstain on
+    //    the insertion component and match their pure deletion spans bit-identically.
+    let inp_dual = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let fused_dual = infer_pvvep07(&view, &inp_dual, &fix.wt_aa, &mut scratch).expect("dual");
+    for del_span in [(0, 2), (l - 2, l)] {
+        let pure_del =
+            score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, del_span, b"");
+        let mixed_delins =
+            score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, del_span, b"A");
+        assert_eq!(
+            mixed_delins.to_bits(),
+            pure_del.to_bits(),
+            "terminal mixed delins {del_span:?} must equal pure deletion"
+        );
+    }
+
+    // 2. Internal mixed `delins` `(6, 9) + b"A"` weights insertion junction by surviving flanks
+    //    `(left = 5, right = 9)`, NOT deleted residue `6`.
+    let mut inp_3d = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    inp_3d.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+    let mut fused_flank = infer_pvvep07(&view, &inp_3d, &fix.wt_aa, &mut scratch).expect("flank");
+    fused_flank.alpha_3d = vec![0.0_f32; l];
+    fused_flank.alpha_3d[6] = 1.0; // deleted interior residue only; surviving flanks (5, 9) = 0
+    let del_only = score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"");
+    let delins_zero_flanks =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"A");
+    assert_eq!(delins_zero_flanks.to_bits(), del_only.to_bits());
+
+    fused_flank.alpha_3d[9] = 1.0; // surviving right flank > 0 -> w_junc(5, 9) = 0.5
+    let delins_nonzero_right_flank =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"A");
+    assert_ne!(delins_nonzero_right_flank.to_bits(), del_only.to_bits());
 }

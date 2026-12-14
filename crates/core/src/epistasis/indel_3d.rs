@@ -68,8 +68,18 @@ pub const INDEL_3D_INS_STERIC_BITS: f32 = 2.20;
 /// Buried charged-residue (`D, E, K, R`) desolvation scale for insertions (bits at $\beta_{\text{junc}} = 1$).
 pub const INDEL_3D_INS_CHARGE_BURIAL_BITS: f32 = 1.40;
 
-/// Pace & Scholtz (1998) $\alpha$-helix breaker penalty scale (bits per kcal/mol destabilization).
-pub const INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL: f32 = 0.70;
+/// Thermodynamic thermal energy inverse `1 / (R * T)` at `T = 298.15 K`
+/// (`R = 1.9872e-3 kcal/(mol·K)` -> `RT = 0.59248 kcal/mol`, `1/RT = 1.6878 nats/(kcal/mol)`).
+const INV_RT_NATS_PER_KCAL: f64 = 1.0 / 0.592_48;
+
+/// Pace & Scholtz (1998) $\alpha$-helix breaker penalty scale (`1 / (RT ln 2) ≈ 2.4350 bits/(kcal/mol)`
+/// at `T = 298.15 K`), unified identically with [`INV_RT_NATS_PER_KCAL`] in `score_pure_3d_ins_phys_nats`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Physical 1/(RT ln 2) ≈ 2.4350 bits/(kcal/mol) fits cleanly in f32"
+)]
+pub const INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL: f32 =
+    (INV_RT_NATS_PER_KCAL * core::f64::consts::LOG2_E) as f32;
 
 /// Proline amide-H donor disruption penalty (bits) for insertions strictly inside `SheetInterior`.
 pub const INDEL_3D_INS_SHEET_PRO_BITS: f32 = 2.20;
@@ -1383,10 +1393,6 @@ fn score_analytical_indel_with_msa(
         0.0
     }
 }
-
-/// Thermodynamic thermal energy inverse `1 / (R * T)` at `T = 298.15 K`
-/// (`R = 1.9872e-3 kcal/(mol·K)` -> `RT = 0.59248 kcal/mol`, `1/RT = 1.6878 nats/(kcal/mol)`).
-const INV_RT_NATS_PER_KCAL: f64 = 1.0 / 0.592_48;
 
 /// Scores pure 3D structural folding free energy (`<= 0.0` in exact `nats = ΔG / RT`) for an
 /// internal deletion or insertion inside folded secondary-structure cores, gated per-site by
@@ -3205,6 +3211,68 @@ mod tests {
         assert!(
             ins_ala < 0.0 && ins_pro < ins_ala - 4.0,
             "ins_pro={ins_pro} vs ins_ala={ins_ala}"
+        );
+    }
+
+    #[test]
+    fn pace_scholtz_helix_breaker_dimensional_consistency_between_bits_and_phys_nats() {
+        let ord = SiteStructuralConfidence::ExperimentalOrdered;
+        let sites = vec![
+            make_site(
+                0.0,
+                14,
+                IndelSsClass::HelixInterior,
+                3,
+                ord,
+                OptionalUnitQ8::NONE
+            );
+            8
+        ];
+        let col_to_atom: Vec<Option<usize>> = (0..8).map(Some).collect();
+        let ctx = Indel3dContext {
+            sites: &sites,
+            col_to_atom: &col_to_atom,
+            msa_context: MsaFusionContext::ZERO,
+        };
+        let alpha_one = vec![1.0_f32; 8];
+
+        // Verify constant matches exact 1 / (RT ln 2) at T = 298.15 K.
+        let expected_bits_per_kcal = INV_RT_NATS_PER_KCAL * core::f64::consts::LOG2_E;
+        assert!(
+            (f64::from(INDEL_3D_INS_HELIX_BREAKER_BITS_PER_KCAL) - expected_bits_per_kcal).abs()
+                < 1e-5
+        );
+
+        // Compare Proline (+3.16 kcal/mol) vs Alanine (0.0 kcal/mol) inside HelixInterior across
+        // both `score_un_damped_insertion_3d` (bits) and `score_pure_3d_ins_phys_nats` (nats * LOG2_E).
+        let junc_pro = score_un_damped_insertion_3d(3, 4, &[Residue::P], 1, 0, ctx);
+        let junc_ala = score_un_damped_insertion_3d(3, 4, &[Residue::A], 1, 0, ctx);
+        let bits_pro = f64::from(junc_pro.energy_bits);
+        let bits_ala = f64::from(junc_ala.energy_bits);
+        let phys_pro_bits = score_pure_3d_ins_phys_nats(3, 4, &[Residue::P], ctx, &alpha_one)
+            * core::f64::consts::LOG2_E;
+        let phys_ala_bits = score_pure_3d_ins_phys_nats(3, 4, &[Residue::A], ctx, &alpha_one)
+            * core::f64::consts::LOG2_E;
+        let c_junc = f64::from(junc_pro.confidence);
+        let delta_undamped = bits_pro - bits_ala;
+        let delta_phys = (phys_pro_bits - phys_ala_bits) / c_junc;
+        assert!(
+            (delta_undamped - delta_phys).abs() < 1e-4,
+            "Pro vs Ala HelixInterior insertion delta must agree in bits: undamped={delta_undamped:.6} vs phys={delta_phys:.6}"
+        );
+        // Factor out identical steric volume delta to verify exact Proline Pace-Scholtz term (-3.16 / (RT ln 2)).
+        let beta = f64::from(sites[3].reliability.burial_fraction());
+        let steric_delta = -f64::from(INDEL_3D_INS_STERIC_BITS)
+            * beta
+            * beta
+            * f64::from(
+                normalized_residue_volume(Residue::P) - normalized_residue_volume(Residue::A),
+            );
+        let helix_delta = delta_undamped - steric_delta;
+        let expected_pro_helix_bits = -3.16_f64 * expected_bits_per_kcal;
+        assert!(
+            (helix_delta - expected_pro_helix_bits).abs() < 1e-4,
+            "Proline Pace-Scholtz helix breaker must equal {expected_pro_helix_bits:.5} bits, got {helix_delta:.5}"
         );
     }
 }

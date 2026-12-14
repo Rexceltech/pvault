@@ -5,14 +5,16 @@
 //! ([`IndelSpan`], [`RegisterShiftWindow`], [`IndelTransitionSimplex`]). Under `UnifiedMdi`:
 //! - Outgoing Match-state transitions form an exact 3-way softmax simplex
 //!   `(p_MM, p_MD, p_MI)` with reference logit `z_MM = 0` (`p_MM + p_MD + p_MI == 1.0`).
-//! - Single-tower HMM transition log-odds, Potts WT margins, internal `J_ij` / Hopfield
-//!   corrections, and insertion AA emission log-odds are accumulated in nats and uniformly
-//!   divided by `sigma_t = max(sigma, rms_min_scale)` so deletions, insertions, substitutions,
-//!   and Boltzmann register-shift `sub_cost` share the exact same unit-RMS scale.
+//! - Single-tower HMM transition log-odds and insertion AA emission log-odds divide by the
+//!   temperature-calibrated reference scale `sigma_cal_ref_nats()`, while Potts WT margins and
+//!   internal `J_ij` / Hopfield corrections divide by `T_t * sigma_cal_ref_nats()` so deletions,
+//!   insertions, substitutions, and `scale_bits()` share exact calibrated `T = 1.0` Boltzmann units.
+//! - Terminal insertions (`span.start() == 0 || span.end() >= seq_len`) abstain (`0.0`) symmetrically
+//!   across pure insertions and mixed `delins`, matching `indel_hmm.rs` and `indel_3d.rs`.
 //! - Insertions omit `- c_junc` (flanking WT residues are not deleted during an insertion).
 //! - Legacy `S2` (`HybridS2` / `PurePotts`) scoring remains intact until Wave 3 `RM-185`.
 
-use super::fusion::{Pvvep07FusedOutput, score_pvvep07_multi_mutant};
+use super::fusion::{Pvvep07FusedOutput, sanitize_potts_temp, score_pvvep07_multi_mutant};
 use super::kernel::log_sigmoid_f64;
 use super::kernel_v2::{HopfieldGlobalMode, Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
@@ -331,25 +333,44 @@ fn aa_u8_to_residue(aa: u8) -> Residue {
     }
 }
 
+/// Calibrated single-tower context for `UnifiedMdi` scoring (omits raw `sigma` structurally so
+/// emissions can never bypass `T_t * sigma_cal_ref` calibration; `INV-V72-TEMP-CALIB-1`).
 #[derive(Copy, Clone)]
-struct TowerSpanCtx<'a> {
+struct UnifiedMdiTowerCtx<'a> {
     tower: &'a Pvvep07TowerOutput,
-    sigma: f32,
-    sigma_ref: f64,
+    sigma_cal_ref: f64,
+    potts_temp: f64,
     rms_min_scale: f32,
     site_weights: &'a [f32],
     wt_aa_u8: &'a [u8],
 }
 
-impl TowerSpanCtx<'_> {
+impl UnifiedMdiTowerCtx<'_> {
     #[inline]
-    fn inv_sigma_f64(self) -> f64 {
-        1.0_f64 / f64::from(self.sigma.max(self.rms_min_scale))
+    fn inv_sigma_cal_ref_f64(self) -> f64 {
+        1.0_f64 / self.sigma_cal_ref.max(f64::from(self.rms_min_scale))
     }
 
     #[inline]
-    fn inv_sigma_ref_f64(self) -> f64 {
-        1.0_f64 / self.sigma_ref.max(f64::from(self.rms_min_scale))
+    fn inv_temp_sigma_cal_ref_f64(self) -> f64 {
+        self.inv_sigma_cal_ref_f64() / self.potts_temp
+    }
+}
+
+/// Legacy single-tower context for `S2` (`HybridS2` / `PurePotts`) indel scoring.
+#[derive(Copy, Clone)]
+struct S2TowerSpanCtx<'a> {
+    tower: &'a Pvvep07TowerOutput,
+    sigma: f32,
+    rms_min_scale: f32,
+    site_weights: &'a [f32],
+    wt_aa_u8: &'a [u8],
+}
+
+impl S2TowerSpanCtx<'_> {
+    #[inline]
+    fn inv_sigma_f64(self) -> f64 {
+        1.0_f64 / f64::from(self.sigma.max(self.rms_min_scale))
     }
 }
 
@@ -454,7 +475,7 @@ where
 /// Exact single-tower `UnifiedMdi` deletion span score in unit-RMS z-units
 /// (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
 fn score_tower_deletion_span_unified_mdi_f64(
-    ctx: TowerSpanCtx<'_>,
+    ctx: UnifiedMdiTowerCtx<'_>,
     cond_logits: &[[f32; NUM_AA_CHANNELS]],
     span: IndelSpan,
 ) -> f64 {
@@ -550,31 +571,36 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
-    // Exact 1:1 physical nats (`INV-V71-TRUE-NAT-1`): calibrated HMM transition log-odds divide
-    // by shared `sigma_ref` (so `score * sigma_ref == delta_trans_nats` identically across towers
-    // and proteins), while Potts emissions divide by tower `sigma_t` matching `fused_single_de`.
+    // Exact calibrated `T = 1.0` Boltzmann additivity (`INV-V71-TRUE-NAT-1`, `INV-V72-TEMP-CALIB-1`):
+    // HMM transitions divide by shared `sigma_cal_ref`, while each tower's raw Potts emission divides
+    // by `T_t * sigma_cal_ref` so `score * scale_bits()` recovers exact
+    // `(delta_trans_nats + delta_emit_nats / T_t) * LOG2_E` across single- and dual-tower regimes.
     let delta_emit_nats = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats - hop_internal_nats;
-    delta_trans_nats * ctx.inv_sigma_ref_f64() + delta_emit_nats * ctx.inv_sigma_f64()
+    delta_trans_nats * ctx.inv_sigma_cal_ref_f64()
+        + delta_emit_nats * ctx.inv_temp_sigma_cal_ref_f64()
 }
 
 /// Exact single-tower `UnifiedMdi` insertion span score in unit-RMS z-units
 /// (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
 ///
-/// Omits `- c_junc` (flanking WT residues are not deleted during an insertion) and divides both
-/// 3-way simplex transition log-odds and zero-sum insertion AA emission log-odds by `sigma_t`.
+/// Abstains (`0.0`) symmetrically on N-terminal (`span.start() == 0`) and C-terminal
+/// (`span.end() >= seq_len`) pure insertions and mixed `delins` for 3-way parity with
+/// `indel_hmm.rs` and `indel_3d.rs`. On internal spans (`0 < span.start() <= span.end() < l`),
+/// weights the junction by surviving flanks `(span.start() - 1, span.end())`, omits `- c_junc`,
+/// and divides calibrated HMM transition + insertion AA emission nats by `sigma_cal_ref`.
 fn score_tower_insertion_span_unified_mdi_f64(
-    ctx: TowerSpanCtx<'_>,
-    prefix: usize,
+    ctx: UnifiedMdiTowerCtx<'_>,
+    span: IndelSpan,
     ins_len: usize,
     ins_aa_iter: impl Iterator<Item = u8>,
 ) -> f64 {
     let tower = ctx.tower;
     let l = tower.seq_len;
-    if l == 0 || ins_len == 0 {
+    if l == 0 || ins_len == 0 || span.start() == 0 || span.end() >= l {
         return 0.0;
     }
-    let left = prefix.saturating_sub(1).min(l - 1);
-    let right = prefix.min(l - 1);
+    let left = span.start() - 1;
+    let right = span.end();
     let w_junc = f64::midpoint(
         f64::from(ctx.site_weights[left]),
         f64::from(ctx.site_weights[right]),
@@ -596,7 +622,7 @@ fn score_tower_insertion_span_unified_mdi_f64(
         }
     }
 
-    w_junc * (trans_ll_nats + emit_ll_nats) * ctx.inv_sigma_ref_f64()
+    w_junc * (trans_ll_nats + emit_ll_nats) * ctx.inv_sigma_cal_ref_f64()
 }
 
 #[inline]
@@ -616,7 +642,7 @@ fn borrow_or_compute_tower_cond_logits<'a>(
 }
 
 struct UnifiedMdiTowerSlot<'a> {
-    ctx: TowerSpanCtx<'a>,
+    ctx: UnifiedMdiTowerCtx<'a>,
     cond: Option<Cow<'a, [[f32; NUM_AA_CHANNELS]]>>,
 }
 
@@ -680,9 +706,9 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         need_del_cond: bool,
         phys3d_input: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
     ) -> Self {
-        let sigma_ref = fused.sigma_cal_ref_nats();
+        let sigma_cal_ref = fused.sigma_cal_ref_nats();
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
-            (Some(tower), Some(sigma)) => {
+            (Some(tower), Some(_)) => {
                 let cond = need_del_cond.then(|| {
                     borrow_or_compute_tower_cond_logits(
                         &fused.cached_wt_aa,
@@ -691,10 +717,10 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                         wt_aa_u8,
                     )
                 });
-                let ctx = TowerSpanCtx {
+                let ctx = UnifiedMdiTowerCtx {
                     tower,
-                    sigma,
-                    sigma_ref,
+                    sigma_cal_ref,
+                    potts_temp: sanitize_potts_temp(fused.s3d_potts_temp),
                     rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.alpha_3d,
                     wt_aa_u8,
@@ -704,7 +730,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             _ => None,
         };
         let evo = match (&fused.evo, fused.sigma_evo) {
-            (Some(tower), Some(sigma)) => {
+            (Some(tower), Some(_)) => {
                 let cond = need_del_cond.then(|| {
                     borrow_or_compute_tower_cond_logits(
                         &fused.cached_wt_aa,
@@ -713,10 +739,10 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                         wt_aa_u8,
                     )
                 });
-                let ctx = TowerSpanCtx {
+                let ctx = UnifiedMdiTowerCtx {
                     tower,
-                    sigma,
-                    sigma_ref,
+                    sigma_cal_ref,
+                    potts_temp: sanitize_potts_temp(fused.evo_potts_temp),
                     rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.beta_evo,
                     wt_aa_u8,
@@ -727,7 +753,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         };
         let phys3d = phys3d_input.and_then(|(wt_residues, bundle)| {
             let alpha = f64::from(fused.fusion_indel_phys3d_alpha);
-            let denom = sigma_ref.max(f64::from(fused.rms_min_scale));
+            let denom = sigma_cal_ref.max(f64::from(fused.rms_min_scale));
             (alpha > 0.0 && alpha.is_finite() && wt_residues.len() == fused.seq_len).then_some(
                 UnifiedMdiPhys3dCtx {
                     wt_residues,
@@ -763,7 +789,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         sc
     }
 
-    fn eval_ins_neural<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: &F) -> f64
+    fn eval_ins_neural<F>(&self, span: IndelSpan, ins_len: usize, ins_aa_at: &F) -> f64
     where
         F: Fn(usize) -> u8,
     {
@@ -771,7 +797,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         if let Some(slot) = &self.s3d {
             sc += score_tower_insertion_span_unified_mdi_f64(
                 slot.ctx,
-                prefix,
+                span,
                 ins_len,
                 (0..ins_len).map(ins_aa_at),
             );
@@ -779,7 +805,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         if let Some(slot) = &self.evo {
             sc += score_tower_insertion_span_unified_mdi_f64(
                 slot.ctx,
-                prefix,
+                span,
                 ins_len,
                 (0..ins_len).map(ins_aa_at),
             );
@@ -791,16 +817,13 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     where
         F: Fn(usize) -> u8,
     {
-        let mut sc = self.eval_ins_neural(prefix, ins_len, &ins_aa_at);
+        let ins_span = IndelSpan {
+            start: prefix,
+            end: prefix,
+        };
+        let mut sc = self.eval_ins_neural(ins_span, ins_len, &ins_aa_at);
         if let Some(p3d) = self.phys3d {
-            sc += p3d.eval_span(
-                IndelSpan {
-                    start: prefix,
-                    end: prefix,
-                },
-                ins_len,
-                ins_aa_at,
-            );
+            sc += p3d.eval_span(ins_span, ins_len, ins_aa_at);
         }
         sc
     }
@@ -876,14 +899,18 @@ fn score_unified_mdi_insertion_marginalized(
 /// with replacement ASCII residues `ins_ascii` in unit-RMS z-units (`INV-V70-SIMPLEX-MDI-1`,
 /// `INV-V70-UNIT-HOMOGENEITY-1`).
 ///
-/// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`).
+/// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`) and on pure terminal insertions
+///   (`del_len == 0 && (ds0 == 0 || ds0 >= seq_len)`).
 /// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
 ///   [`score_pvvep07_multi_mutant`].
-/// - Pure deletions and pure insertions marginalize over `(2*R + 1)`-point Boltzmann register
-///   shifts (`fused.indel_reg_policy`) using exact 3-way softmax `(p_MM, p_MD, p_MI)` transitions,
-///   uniform `1 / sigma_t` scaling, zero `- c_junc` on insertions, and zero per-variant heap
+/// - Pure deletions and internal pure insertions marginalize over `(2*R + 1)`-point Boltzmann
+///   register shifts (`fused.indel_reg_policy`) using exact 3-way softmax `(p_MM, p_MD, p_MI)`
+///   transitions (`1 / sigma_cal_ref`), temperature-calibrated Potts emissions
+///   (`1 / (T_t * sigma_cal_ref)`), zero `- c_junc` on insertions, and zero per-variant heap
 ///   allocations.
-/// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + insertion.
+/// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + internal
+///   insertion weighted by surviving flanks `(ds0 - 1, de0)` (abstaining on terminal insertions
+///   when `ds0 == 0 || de0 >= seq_len`).
 #[must_use]
 pub fn score_pvvep07_indel_edit_span_unified_mdi(
     fused: &Pvvep07FusedOutput,
@@ -915,7 +942,7 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
     }
     let span = IndelSpan::new_clamped(del_span.0, del_span.1, l);
     let ins_len = ins_ascii.len();
-    if span.is_empty() && ins_len == 0 {
+    if span.is_empty() && (ins_len == 0 || span.start() == 0 || span.start() >= l) {
         return 0.0;
     }
     if span.is_equal_length_replacement(ins_len) {
@@ -931,9 +958,8 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
             total += views.eval_del_neural(span);
         }
         if ins_len > 0 {
-            total += views.eval_ins_neural(span.start(), ins_len, &|offset| {
-                ascii_to_aa_u8(ins_ascii[offset])
-            });
+            total +=
+                views.eval_ins_neural(span, ins_len, &|offset| ascii_to_aa_u8(ins_ascii[offset]));
         }
         if let Some(p3d) = views.phys3d {
             total += p3d.eval_span(span, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
@@ -982,7 +1008,7 @@ fn compute_hopfield_s_tot_f64(hop: &HopfieldGlobalMode, wt_aa_u8: &[u8]) -> Vec<
 }
 
 fn score_tower_deletion_span_s2_f64(
-    ctx: TowerSpanCtx<'_>,
+    ctx: S2TowerSpanCtx<'_>,
     hop_s_tot: Option<&[f64]>,
     span: IndelSpan,
 ) -> f64 {
@@ -1071,7 +1097,7 @@ fn score_tower_deletion_span_s2_f64(
 }
 
 fn score_tower_insertion_span_s2_f64(
-    ctx: TowerSpanCtx<'_>,
+    ctx: S2TowerSpanCtx<'_>,
     cond_logits: &[[f32; NUM_AA_CHANNELS]],
     prefix: usize,
     ins_aa: &[u8],
@@ -1168,13 +1194,11 @@ impl S2FusedIndelCaches {
     }
 
     fn eval_del(&self, fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
-        let sigma_ref = fused.sigma_cal_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
-            let ctx = TowerSpanCtx {
+            let ctx = S2TowerSpanCtx {
                 tower,
                 sigma,
-                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.alpha_3d,
                 wt_aa_u8,
@@ -1182,10 +1206,9 @@ impl S2FusedIndelCaches {
             sc += score_tower_deletion_span_s2_f64(ctx, self.s3d_hop_s.as_deref(), span);
         }
         if let (Some(tower), Some(sigma)) = (&fused.evo, fused.sigma_evo) {
-            let ctx = TowerSpanCtx {
+            let ctx = S2TowerSpanCtx {
                 tower,
                 sigma,
-                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.beta_evo,
                 wt_aa_u8,
@@ -1202,15 +1225,13 @@ impl S2FusedIndelCaches {
         pref: usize,
         ins_slice: &[u8],
     ) -> f64 {
-        let sigma_ref = fused.sigma_cal_ref_nats();
         let mut sc = 0.0_f64;
         if let (Some(tower), Some(cond), Some(sigma)) =
             (&fused.struct3d, self.s3d_cond.as_deref(), fused.sigma_3d)
         {
-            let ctx = TowerSpanCtx {
+            let ctx = S2TowerSpanCtx {
                 tower,
                 sigma,
-                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.alpha_3d,
                 wt_aa_u8,
@@ -1220,10 +1241,9 @@ impl S2FusedIndelCaches {
         if let (Some(tower), Some(cond), Some(sigma)) =
             (&fused.evo, self.evo_cond.as_deref(), fused.sigma_evo)
         {
-            let ctx = TowerSpanCtx {
+            let ctx = S2TowerSpanCtx {
                 tower,
                 sigma,
-                sigma_ref,
                 rms_min_scale: fused.rms_min_scale,
                 site_weights: &fused.beta_evo,
                 wt_aa_u8,

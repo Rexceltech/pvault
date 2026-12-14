@@ -1284,6 +1284,26 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
     } else {
         panic!("expected V5 landscape");
     }
+
+    // Non-unit temperature calibration (`T_s3d = 1.314, T_evo = 2.255`): `score_indel_bits` must
+    // scale by calibrated `sigma_cal_ref_nats() * LOG2_E`, never inflated by uncalibrated `sigma_ref`.
+    let mut land_cal = synthetic_v5_landscape(seq, true, false);
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land_cal.neural {
+        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
+        fused.s3d_potts_temp = 1.314;
+        fused.evo_potts_temp = 2.255;
+    }
+    land_cal.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
+    let b_cal = land_cal
+        .score_indel_bits(&del_res, false)
+        .expect("calibrated UnifiedMdi indel");
+    if let LandscapeNeuralOutput::V7(ref fused) = land_cal.neural {
+        let z_cal = score_pvvep07_indel_edit_span_unified_mdi(fused, &land_cal.wt_aa, (6, 7), b"");
+        let expected_cal = PvvepProteinLandscape::f64_to_clean_f32(
+            z_cal * fused.sigma_cal_ref_nats() * core::f64::consts::LOG2_E,
+        );
+        assert_eq!(b_cal.to_bits(), expected_cal.to_bits());
+    }
 }
 
 #[test]

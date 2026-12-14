@@ -89,8 +89,8 @@ pub const MAX_VEP_V4_POOL_ROWS: usize = 2_048;
 /// `0: >90%` (unpruned vertebrate), `1: 70-90%`, `2: 50-70%`, `3: 30-50%`, `4: <30%`.
 pub const NUM_PHYLO_SHELLS_V4: usize = 5;
 
-/// Number of per-residue TKF91 phylogenetic indel persistence channels (`PVVSHD04` section `#37`):
-/// `[del_persist, ins_persist, span_gap_open, span_ins_open]`.
+/// Number of per-residue Boltzmann-weighted MSA flank indel persistence channels
+/// (`PVVSHD04` section `#37`: `[del_persist, ins_persist, span_gap_open, span_ins_open]`).
 pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
 
 /// Compressed post-`HHfilter -diff` total row cap (`1` anchor + `511` homologs) for `EvoTowerV4`.
@@ -3776,11 +3776,11 @@ pub fn extract_vault_phylo_msa_for_vep(
 // `INV-V40-LIVE-TRAIN-PARITY-9`) — Strictly Partitioned From Untouched PVVEP01!
 // ---------------------------------------------------------------------------
 
-/// Flanking window radius (`±10` columns) used for overhang-safe TKF91 indel persistence.
-const TKF91_FLANK_WINDOW: usize = 10;
+/// Flanking window radius (`±10` columns) used for overhang-safe Boltzmann-weighted MSA flank indel persistence.
+const INDEL_PERSIST_FLANK_WINDOW: usize = 10;
 
-/// Inverse-distance Boltzmann temperature ($\beta = 8.0$) for TKF91 phylogenetic indel persistence.
-const TKF91_BOLTZ_BETA: f64 = 8.0;
+/// Inverse-distance Boltzmann temperature ($\beta = 8.0$) for weighted MSA flank indel persistence log-odds.
+const INDEL_PERSIST_BOLTZ_BETA: f64 = 8.0;
 
 /// Borrowed raw aligned pool input for canonical single-tier `EvoTowerV4` summarization
 /// shared identically between `pvault-vep-train::phylo_msa` (`PVVSHD04`) and live
@@ -3869,7 +3869,8 @@ pub struct EvoV4TierSummary {
     pub evo_boltz_loo_b4_f16: Vec<u16>,
     /// `[L * 20]` `f16` bits Multi-$\beta$ Boltzmann-LOO at $\beta = 16.0$ (`#36`).
     pub evo_boltz_loo_b16_f16: Vec<u16>,
-    /// `[L * 4]` `f16` bits TKF91 indel persistence `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`#37`).
+    /// `[L * 4]` `f16` bits Boltzmann-weighted MSA flank indel persistence log-odds
+    /// `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`PVVSHD04` section `#37`).
     pub evo_tkf91_indel_f16: Vec<u16>,
     /// Homolog-only bitmask APC-MI CSR (`L + 1` local row offsets).
     pub apc_row_offsets: Vec<u32>,
@@ -3881,7 +3882,7 @@ pub struct EvoV4TierSummary {
     pub gauss_dca_edge_frob_f16: Vec<u16>,
     /// Canonical undirected (`src < dst`) top-8 reciprocal `J_Gauss` blocks (`408 B` each).
     pub gauss_dca_j_pairs: Vec<GaussDcaPairRecord>,
-    /// Bitmask of active `EvoTowerV4` feature tracks (`Boltzmann-LOO`, `GEMME`, `TKF91`, `GaussDCA`).
+    /// Bitmask of active `EvoTowerV4` feature tracks (`Boltzmann-LOO`, `GEMME`, weighted flank indel persistence, `GaussDCA`).
     pub presence: EvoV4TrackPresence,
 }
 
@@ -4038,15 +4039,20 @@ impl From<EvoV4TierSummary> for EvoV5FeatureBundle {
     }
 }
 
-/// Computes strictly homolog-only overhang-safe TKF91 phylogenetic indel persistence tracks
-/// `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`[L * 4]` `f16` bits) in
-/// $O(N_{\text{hom}} \cdot L)$ (`INV-V40-POOLING-ORDER-3`, `INV-V40-SHARD-V4-2`).
+/// Computes strictly homolog-only, overhang-safe Boltzmann-weighted MSA flank indel persistence
+/// log-odds tracks `[del_persist, ins_persist, span_gap_open, span_ins_open]` (`[L * 4]` `f16`
+/// bits, `PVVSHD04` section `#37`) in $O(N_{\text{hom}} \cdot L)$ (`INV-V40-POOLING-ORDER-3`,
+/// `INV-V40-SHARD-V4-2`).
+///
+/// Uses an empirical inverse-distance Boltzmann weight $\exp(-\beta (1 - \text{id}))$ over
+/// homologs possessing non-gap flanking residues within $\pm 10$ columns, scaled by local
+/// homolog conservation `t_hom / beta`.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Clamped TKF91 persistence in [-4.0, 4.0] and spanning frequencies in [0.0, 1.0] fit cleanly in f32/f16"
+    reason = "Clamped weighted indel persistence in [-4.0, 4.0] and spanning frequencies in [0.0, 1.0] fit cleanly in f32/f16"
 )]
-pub fn compute_tkf91_indel_persistence_f16(
+pub fn compute_weighted_indel_persistence_f16(
     hom_msa: &[u8],
     hom_ins: &[u8],
     hom_identities: &[f32],
@@ -4080,24 +4086,25 @@ pub fn compute_tkf91_indel_persistence_f16(
             continue;
         }
         let d_ham = f64::from((1.0 - id).clamp(0.0, 1.0));
-        let exp_d = (-TKF91_BOLTZ_BETA * d_ham).exp();
+        let exp_d = (-INDEL_PERSIST_BOLTZ_BETA * d_ham).exp();
         let row = &hom_msa[r * l_cols..(r + 1) * l_cols];
         let ins_row = &hom_ins[r * l_cols..(r + 1) * l_cols];
 
         // Forward pass: does row have a non-gap residue within left flank `[c - 10 .. c)`?
         let mut last_ng: Option<usize> = None;
         for (c, &b) in row.iter().enumerate() {
-            has_left[c] = c == 0 || last_ng.is_some_and(|pos| c - pos <= TKF91_FLANK_WINDOW);
+            has_left[c] =
+                c == 0 || last_ng.is_some_and(|pos| c - pos <= INDEL_PERSIST_FLANK_WINDOW);
             if b < FLAT_MSA_GAP_BYTE {
                 last_ng = Some(c);
             }
         }
 
-        // Backward pass: combine with right flank `(c .. c + 10]` and accumulate TKF91 sums.
+        // Backward pass: combine with right flank `(c .. c + 10]` and accumulate weighted sums.
         let mut next_ng: Option<usize> = None;
         for c in (0..l_cols).rev() {
             let right_ok =
-                c + 1 == l_cols || next_ng.is_some_and(|pos| pos - c <= TKF91_FLANK_WINDOW);
+                c + 1 == l_cols || next_ng.is_some_and(|pos| pos - c <= INDEL_PERSIST_FLANK_WINDOW);
             if row[c] < FLAT_MSA_GAP_BYTE {
                 next_ng = Some(c);
             }
@@ -4119,7 +4126,7 @@ pub fn compute_tkf91_indel_persistence_f16(
         }
     }
 
-    let eps = (-TKF91_BOLTZ_BETA).exp();
+    let eps = (-INDEL_PERSIST_BOLTZ_BETA).exp();
     let mut has_any = false;
     for c in 0..l_cols {
         if n_span[c] == 0 {
@@ -4127,7 +4134,7 @@ pub fn compute_tkf91_indel_persistence_f16(
         }
         has_any = true;
         let t_loc = f64::from(t_hom[c].clamp(0.0, 1.0)).max(0.05);
-        let scale = t_loc / TKF91_BOLTZ_BETA;
+        let scale = t_loc / INDEL_PERSIST_BOLTZ_BETA;
         let del_persist =
             (scale * ((z_del[c] + eps) / (1.0 + z_nodel[c])).ln()).clamp(-4.0, 4.0) as f32;
         let ins_persist =
@@ -4591,7 +4598,7 @@ pub fn summarize_evo_v4_tier_from_raw_pool(
     let raw_hom_ins = &input.raw_ins[l_cols..n_raw * l_cols];
     let raw_hom_ids = &input.raw_identities[1..n_raw];
 
-    // Step 1 (on unpruned raw homolog pool): unpruned >90% vertebrate shell + TKF91 indel persistence.
+    // Step 1 (on unpruned raw homolog pool): unpruned >90% vertebrate shell + weighted flank indel persistence.
     let t_hom_raw = compute_homolog_conservation_trace(raw_hom_msa, n_raw_hom, l_cols);
     let mut shell_log1p_neff_f16 = [0u16; NUM_PHYLO_SHELLS_V4];
     let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS_V4] =
@@ -4602,7 +4609,7 @@ pub fn summarize_evo_v4_tier_from_raw_pool(
         shell_log1p_neff_f16[0] = log_neff_90;
         shell_profiles_u8[0] = Some(prof_90);
     }
-    let (evo_tkf91_indel_f16, has_tkf91_indel) = compute_tkf91_indel_persistence_f16(
+    let (evo_tkf91_indel_f16, has_tkf91_indel) = compute_weighted_indel_persistence_f16(
         raw_hom_msa,
         raw_hom_ins,
         raw_hom_ids,

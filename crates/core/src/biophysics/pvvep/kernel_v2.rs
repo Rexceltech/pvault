@@ -3925,7 +3925,7 @@ fn run_evo_v4_members_over_prepared(
 }
 
 /// Runs deterministic `PVVEP07` `EvoTowerV4` multi-member inference (zero 3D contact, 238-dim
-/// 5-shell Hellinger / cross-shell `JSD`+`ΔH` / `Boltzmann-LOO` / `TKF91` / `GaussDCA` features,
+/// 5-shell Hellinger / cross-shell `JSD`+`ΔH` / `Boltzmann-LOO` / weighted flank indel persistence / `GaussDCA` features,
 /// Discrete-$\Gamma_4$ CTMC skip, Global Rank-8 Hopfield mode, and optional Arm B `GaussDCA` skip).
 ///
 /// Applies `weights.config().fusion.boltz_wt_gamma0` post-hoc onto the `f16`-rounded `b4`/`b16`
