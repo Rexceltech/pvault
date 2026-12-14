@@ -20,6 +20,9 @@ use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
 };
+use pvault_core::biophysics::pvtopo::types::{
+    PVTOPO_N_TERM_INTACT_WINDOW_AA, is_projected_msa_self_copy,
+};
 use pvault_core::biophysics::pvtopo::{
     CoarseTaxonomy, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_CRF_STATES,
     PVTOPO_STRUCT_3D_CHANNELS, PvTopoArchId, PvTopoError, PvTopoWeightsProof, PvTopoWeightsView,
@@ -61,10 +64,6 @@ const MAX_PVTOPO_SECONDARY_CLUSTERS: usize = 64;
 
 /// Maximum rows sampled per secondary cluster during shallow-Neff pooled fallback.
 const MAX_PVTOPO_ROWS_PER_SECONDARY_CLUSTER: usize = 8;
-
-/// N-terminal window (`[0..40)`) requiring `SoaBiophysView::has_intact_n_term == true`
-/// (`INV-TOPO-MSA-PARITY-1`).
-const PVTOPO_N_TERM_INTACT_WINDOW_AA: usize = 40;
 
 /// HSE-up normalization denominator (`min(hse_up, 32) / 32.0`).
 const PVTOPO_HSE_UP_NORM_DENOM: f32 = 32.0;
@@ -908,24 +907,15 @@ fn append_cluster_members_into<S: VaultStorage>(
             continue;
         }
         proj_buf.fill(FLAT_MSA_GAP_BYTE);
-        let mut aligned_cols = 0usize;
-        let mut diff_cols = 0usize;
         for (c_col, &aa) in col_buf.iter().enumerate() {
             let q_col = c_to_q[c_col];
             if q_col != u16::MAX && aa < 20 {
-                let qi = usize::from(q_col);
-                proj_buf[qi] = aa;
-                aligned_cols += 1;
-                if anchor[qi].as_usize() != usize::from(aa) {
-                    diff_cols += 1;
-                }
+                proj_buf[usize::from(q_col)] = aa;
             }
         }
-        // Skip exact or 1-point-mutant self-copies of the anchor row (`aligned_cols >= 50` and
-        // `diff_cols <= 1`) so an unanchored single-point mutant (`exact_seq_id == None`) never
-        // double-counts its own wild-type sequence as Row 1 and spuriously flips MSA regime on
-        // singleton clusters.
-        if aligned_cols >= 50 && diff_cols <= 1 {
+        // Skip exact or 1-point-mutant self-copies of the anchor row via the shared SSOT predicate
+        // (`INV-W1C-TOPO-MSA-PARITY-2`, matching `pvault-topo-train`).
+        if is_projected_msa_self_copy(anchor, &proj_buf) {
             continue;
         }
         let _ = builder.push_projected_row(&proj_buf, intact_n);
@@ -1523,5 +1513,60 @@ mod tests {
         );
         assert_eq!(masked_primary.msa_depth, 1);
         assert!(!masked_primary.has_any_msa_col());
+    }
+
+    #[test]
+    fn pvtopo_msa_intact_window_70_and_self_copy_parity() {
+        assert_eq!(
+            PVTOPO_N_TERM_INTACT_WINDOW_AA,
+            pvault_core::biophysics::pvtopo::types::PVTOPO_N_TERM_INTACT_WINDOW_AA
+        );
+        assert_eq!(PVTOPO_N_TERM_INTACT_WINDOW_AA, 70);
+
+        // Columns 40..70 MUST exclude truncated (`has_intact_n_term == false`) homologs, while
+        // columns >= 70 MUST include them (`INV-W1C-TOPO-MSA-PARITY-2`).
+        let l = 80usize;
+        let mut flat_msa = vec![0u8; 2 * l];
+        for c in 0..l {
+            flat_msa[c] = u8::try_from(c % 20).expect("mod 20");
+            flat_msa[l + c] = u8::try_from((c + 1) % 20).expect("mod 20");
+        }
+        let msa = summarize_pvtopo_flat_msa(&flat_msa, &[true, false], 2, l);
+        for c in 0..70 {
+            assert!(
+                !msa.has_msa_col[c],
+                "col {c} inside 0..70 must exclude truncated homolog"
+            );
+            let base = c * PVTOPO_MSA_CHANNELS;
+            assert!(
+                msa.profile_f32[base..base + PVTOPO_MSA_CHANNELS]
+                    .iter()
+                    .all(|&v| v == 0.0),
+                "col {c} with !has_msa_col must be exact 0.0"
+            );
+        }
+        for (c, &has_col) in msa.has_msa_col.iter().enumerate().take(l).skip(70) {
+            assert!(has_col, "col {c} >= 70 must admit truncated homolog");
+        }
+
+        // Self-copy SSOT predicate: exact or 1-point mutant over >= 50 aligned cols is skipped;
+        // 2-point mutant or < 50 aligned cols is retained.
+        let anchor: Vec<Residue> = (0..60usize)
+            .map(|i| Residue::from_u8(u8::try_from(i % 20).expect("mod 20")).expect("canon"))
+            .collect();
+        let exact_row: Vec<u8> = anchor.iter().map(|r| r.as_u8()).collect();
+        assert!(is_projected_msa_self_copy(&anchor, &exact_row));
+
+        let mut one_mut = exact_row.clone();
+        one_mut[10] = (one_mut[10] + 1) % 20;
+        assert!(is_projected_msa_self_copy(&anchor, &one_mut));
+
+        let mut two_mut = one_mut.clone();
+        two_mut[20] = (two_mut[20] + 1) % 20;
+        assert!(!is_projected_msa_self_copy(&anchor, &two_mut));
+
+        let short_anchor = &anchor[..49];
+        let short_exact: Vec<u8> = short_anchor.iter().map(|r| r.as_u8()).collect();
+        assert!(!is_projected_msa_self_copy(short_anchor, &short_exact));
     }
 }

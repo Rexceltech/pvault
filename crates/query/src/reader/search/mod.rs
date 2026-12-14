@@ -605,9 +605,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let (min_centroid_len, max_centroid_len) = centroid_len_bounds;
         let full_len = full_query_len.max(query.len());
         let full_query_len_u16 = u16::try_from(full_len).unwrap_or(u16::MAX);
-        let db_num_seqs = (view.num_clusters() as u64).max(1);
-        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
-        let db_total_residues = actual_residues.max(db_num_seqs);
+        let search_space = view.centroid_search_space().clamped_for_ka();
+        let db_num_seqs = search_space.num_clusters;
+        let db_total_residues = search_space.total_residues;
         let mut query_comp_bias = Vec::new();
         if matches!(params.comp_bias, CompositionBiasMode::LocalSlidingWindow20) {
             compute_local_composition_bias(query, &mut query_comp_bias);

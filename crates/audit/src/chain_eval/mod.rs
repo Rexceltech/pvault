@@ -974,6 +974,7 @@ fn evaluate_loop_sidedness_for_chain<'a>(
     stage3: &ChainStructureStage3,
     rescued_tm_spans: &[ConstructSpan1],
     resolved_sp: ResolvedSignalPeptide,
+    lipobox_guard: pvault_core::biophysics::LipoboxGuardMode,
     tm_3d_cache: &mut Option<spine::Tm3dChainEvalCache<'a>>,
 ) -> (
     Vec<pvault_core::biophysics::LoopSidednessPosterior>,
@@ -1013,6 +1014,7 @@ fn evaluate_loop_sidedness_for_chain<'a>(
             resolved_sp,
             expressed_sp_override: SignalPeptideOverride::Predicted,
             cargo_sp_end0,
+            lipobox_guard,
             spine: input.spine,
         },
         tm_3d_cache,
@@ -1035,6 +1037,7 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
     input: &SingleChainAuditInput<'a>,
     stage1: &mut ChainBiologyStage1<'a>,
     stage3: &ChainStructureStage3,
+    lipobox_guard: pvault_core::biophysics::LipoboxGuardMode,
 ) -> (
     MembraneNTermTopology,
     Option<pvault_core::biophysics::TmHelixPosterior>,
@@ -1045,6 +1048,7 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
         stage3,
         &stage1.rescued_tm_spans,
         stage1.resolved_sp,
+        lipobox_guard,
         &mut stage1.tm_3d_cache,
     );
     let may_report_tm_posterior = stage1.bio.tm_helices > 0
@@ -2033,8 +2037,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .cluster_id
                 .and_then(ClusterId::new)
         });
+        let taxonomic_kingdom =
+            self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
+        let lipobox_guard = pvtopo::lipobox_guard_mode_for_kingdom(taxonomic_kingdom);
         let (raw_membrane_n_term_topology, pre_rebase_tm_posterior) =
-            evaluate_stage4_tm_loop_and_posterior(input, &mut stage1, &stage3);
+            evaluate_stage4_tm_loop_and_posterior(input, &mut stage1, &stage3, lipobox_guard);
         let domains_state = Self::evaluate_and_rebase_bifurcated_cargo_phase(
             input,
             &mut stage1,
@@ -2063,6 +2070,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             stage1.expressed_sp_ctx.as_ref(),
             &stage3.topology_spans,
             &buf_state.cleavage_profile,
+            lipobox_guard,
         );
         let topology_predictor_source = if input.spine.pvtopo.is_some() {
             pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
@@ -2085,8 +2093,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &buf_state.cleavage_profile,
             raw_membrane_n_term_topology,
         );
-        let taxonomic_kingdom =
-            self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
         let authoritative_kingdom =
             self.resolve_authoritative_pvtax_kingdom(input, stage2.anchor.annotations());
         let p3d_reader = self.structure_vault().map(std::sync::Arc::as_ref);
@@ -3681,6 +3687,7 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     expressed_sp_ctx: Option<&ExpressedSpContext>,
     topology_spans: &[TopologySpanDto],
     cleavage_profile: &CleavageMatureProfileDto,
+    lipobox_guard: pvault_core::biophysics::LipoboxGuardMode,
 ) -> Option<pvault_core::biophysics::NtermTopologyEvidence> {
     if input.chain_kind != EvaluatedChainKind::FullProtein
         || cleavage_profile.canonical_leader.is_some()
@@ -3691,23 +3698,8 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     {
         return None;
     }
-    if let Some(pvtopo) = input.spine.pvtopo.as_ref() {
-        let use_expressed =
-            expressed_sp_ctx.is_some_and(|ctx| ctx.origin == ExpressedSpOrigin::ExpressedNterm);
-        let nterm_ev = pvtopo.nterm_topology_evidence(use_expressed);
-        let raw_has_sp = if use_expressed {
-            pvtopo
-                .expressed_leader_pred
-                .as_ref()
-                .map_or_else(|| pvtopo.has_sec_spi(), |e| e.cleavage_end0.is_some())
-        } else {
-            pvtopo.has_sec_spi()
-        };
-        let sp_retracted_or_blocked = !resolved_sp.is_active()
-            && (raw_has_sp
-                || nterm_ev.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
-        return (!sp_retracted_or_blocked).then_some(nterm_ev);
-    }
+    let use_expressed =
+        expressed_sp_ctx.is_some_and(|ctx| ctx.origin == ExpressedSpOrigin::ExpressedNterm);
     let sp_start0 = if resolved_sp.is_active() {
         topology_spans
             .iter()
@@ -3720,20 +3712,17 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
         0usize
     };
     let sp_slice = PolypeptideSlice::full_length(&input.expressed_chain.residues[sp_start0..]);
-    let sp_bundle = pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
+    let source = pvtopo::resolve_pvtopo_or_hmm_sp_posterior(
+        input.spine.pvtopo.as_ref(),
+        use_expressed,
         sp_slice,
         SignalPeptideOverride::Predicted,
+        lipobox_guard,
     );
-    let hmm_resolved = sp_bundle.resolved;
-    let sp_post = sp_bundle.posterior;
     let sp_retracted_or_blocked = !resolved_sp.is_active()
-        && (hmm_resolved.has_signal_peptide
-            || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
-    if sp_retracted_or_blocked {
-        None
-    } else {
-        Some(pvault_core::biophysics::NtermTopologyEvidence::from_signalp_hmm(sp_post))
-    }
+        && (source.raw_has_sp()
+            || source.p_sp() >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
+    (!sp_retracted_or_blocked).then(|| source.into_nterm_evidence())
 }
 
 fn reconcile_rebased_expressed_sp(

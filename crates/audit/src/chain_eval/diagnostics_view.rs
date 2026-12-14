@@ -870,13 +870,17 @@ fn compute_sp_cleaved_cys_adjustment(
     }
     let pvtopo_opt = parts.input.spine.pvtopo.as_ref();
     let use_expressed_pvtopo = parts.input.expressed_chain.residues != parts.input.chain.residues;
-    let pvtopo_posterior = pvtopo_opt.map(|p| p.sp_vs_tm1_posterior(use_expressed_pvtopo));
-    let sp_bundle = pvtopo_opt.is_none().then(|| {
-        pvault_core::biophysics::resolve_signal_peptide_posterior_residues(
-            expressed_poly.as_slice(),
-            pvault_core::biophysics::SignalPeptideOverride::Predicted,
-        )
-    });
+    let lipobox_guard =
+        super::pvtopo::lipobox_guard_mode_for_kingdom(parts.biology.taxonomic_kingdom);
+    let sp_source = super::pvtopo::resolve_pvtopo_or_hmm_sp_posterior(
+        pvtopo_opt,
+        use_expressed_pvtopo,
+        expressed_poly.as_slice(),
+        pvault_core::biophysics::SignalPeptideOverride::Predicted,
+        lipobox_guard,
+    );
+    let pvtopo_posterior = sp_source.pvtopo_posterior();
+    let sp_bundle = sp_source.hmm_bundle();
     let tm_spans = super::motifs::sorted_tm_spans_from_topology(&parts.topology_spans);
     let resolved_3d_mask = parts
         .stage3
@@ -905,9 +909,9 @@ fn compute_sp_cleaved_cys_adjustment(
             pos1,
             parts.biology.signal_peptide,
             pvtopo_opt,
-            pvtopo_posterior.as_ref(),
+            pvtopo_posterior,
             use_expressed_pvtopo,
-            sp_bundle.as_ref(),
+            sp_bundle,
         );
         if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
             high_sp_cys += 1;
@@ -920,9 +924,7 @@ fn compute_sp_cleaved_cys_adjustment(
             update_best_sp_cys_candidate(&mut best_low_pos, pos1, p_cleaved);
         }
     }
-    let active_sp_posterior = pvtopo_posterior
-        .as_ref()
-        .or_else(|| sp_bundle.as_ref().map(|b| &b.posterior));
+    let active_sp_posterior = pvtopo_posterior.or_else(|| sp_bundle.map(|b| &b.posterior));
     finalize_sp_cleaved_cys_adjustment(
         high_sp_cys,
         ambig_sp_cys,
@@ -1065,12 +1067,14 @@ fn compute_lipobox_mature_cys_status(
     raw_mature_view: Option<MatureCargoView<'_>>,
 ) -> super::outcomes::LipoboxMatureCysStatus {
     use super::outcomes::LipoboxMatureCysStatus;
-    if parts.biology.taxonomic_kingdom.is_eukaryotic() {
-        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
-    }
+    let lipobox_guard =
+        super::pvtopo::lipobox_guard_mode_for_kingdom(parts.biology.taxonomic_kingdom);
     let Some(lipo_cys) =
-        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(expressed_residues)
-            .and_then(ConstructPos1::try_from_usize)
+        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
+            expressed_residues,
+            lipobox_guard,
+        )
+        .and_then(ConstructPos1::try_from_usize)
     else {
         return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
     };

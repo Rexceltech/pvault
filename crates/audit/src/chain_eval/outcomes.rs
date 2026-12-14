@@ -723,17 +723,23 @@ impl CladeEvalOutcome {
         }
     }
 
+    /// Classifies whether an alignment's clade depth is statistically insufficient for
+    /// conservation/fitness inference (`INV-W1C-CLADE-SYMMETRIC-ABSTENTION-6`).
+    ///
+    /// Evaluated symmetrically strictly BEFORE inspecting defects so underpowered or twilight
+    /// clades never promote noisy alerts to `CladeEvalOutcome::Audited`.
     #[inline]
     #[must_use]
-    fn classify_zero_defect_shallow_reason(
+    fn classify_shallow_clade_reason(
         aligned_homologs: usize,
-        neff: f32,
+        raw_neff: f32,
         aligned_pct_id: f32,
     ) -> Option<ShallowCladeReason> {
-        if aligned_homologs < 2 || !neff.is_finite() || neff <= 1.5 {
+        if aligned_homologs < 2 || !raw_neff.is_finite() || raw_neff <= 1.5 {
             Some(ShallowCladeReason::SingletonOrLowNeff)
         } else if aligned_pct_id < Self::TWILIGHT_ZONE_DEEP_CLADE_ID_PCT
-            && DeepCladeEvidence::try_new(neff, aligned_homologs).is_none()
+            && DeepCladeEvidence::try_new(Self::sanitize_aligned_neff(raw_neff), aligned_homologs)
+                .is_none()
         {
             Some(ShallowCladeReason::TwilightZoneShallowClade)
         } else {
@@ -782,46 +788,34 @@ impl CladeEvalOutcome {
             || stats.aligned_pct_id < Self::MIN_ALIGNED_IDENTITY_PCT
         {
             Self::UnalignedMismatch
-        } else if stats.aligned_homologs < 2 || !stats.aligned_neff.is_finite() {
+        } else if let Some(reason) = Self::classify_shallow_clade_reason(
+            stats.aligned_homologs,
+            stats.aligned_neff,
+            stats.aligned_pct_id,
+        ) {
             Self::ShallowClade {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 neff: Self::sanitize_aligned_neff(stats.aligned_neff),
                 aligned_pct_id: stats.aligned_pct_id,
-                reason: ShallowCladeReason::SingletonOrLowNeff,
+                reason,
             }
         } else {
             let safe_neff = Self::sanitize_aligned_neff(stats.aligned_neff);
-            if defects.is_empty()
-                && let Some(reason) = Self::classify_zero_defect_shallow_reason(
-                    stats.aligned_homologs,
-                    safe_neff,
-                    stats.aligned_pct_id,
-                )
-            {
-                Self::ShallowClade {
-                    cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                    neff: safe_neff,
-                    aligned_pct_id: stats.aligned_pct_id,
-                    reason,
-                }
-            } else {
-                let tradeoff_signal = TradeoffConservationSignal::from_sorted_defects(defects);
-                let has_confirmed_active_site_defect = defects.iter().any(|v| {
-                    v.severity_tier
-                        == pvault_query::reader::ViolationSeverityTier::UltraconservedError
-                        || (v.severity_tier
-                            == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
-                            && v.in_cofactor_contact)
-                });
-                Self::Audited {
-                    cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
-                    neff: safe_neff,
-                    aligned_pct_id: stats.aligned_pct_id,
-                    aligned_span: None,
-                    unaudited_segments: Vec::new(),
-                    tradeoff_signal,
-                    has_confirmed_active_site_defect,
-                }
+            let tradeoff_signal = TradeoffConservationSignal::from_sorted_defects(defects);
+            let has_confirmed_active_site_defect = defects.iter().any(|v| {
+                v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
+                    || (v.severity_tier
+                        == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
+                        && v.in_cofactor_contact)
+            });
+            Self::Audited {
+                cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
+                neff: safe_neff,
+                aligned_pct_id: stats.aligned_pct_id,
+                aligned_span: None,
+                unaudited_segments: Vec::new(),
+                tradeoff_signal,
+                has_confirmed_active_site_defect,
             }
         }
     }
@@ -2132,11 +2126,13 @@ impl MembraneZeroTmPolicy {
                 expressed_residues,
             )
             .is_some();
+        let lipobox_guard = super::pvtopo::lipobox_guard_mode_for_kingdom(kingdom);
         if !kingdom.is_eukaryotic()
             && !has_canonical_leader
             && (pvtopo_sec_spii
-                || pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues(
+                || pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
                     expressed_residues,
+                    lipobox_guard,
                 )
                 .is_some())
         {
@@ -2205,5 +2201,75 @@ mod tests {
             );
         }
         assert_eq!(VaultDepthClass::classify_name(None), None);
+    }
+
+    #[test]
+    fn symmetric_clade_abstention_ignores_defects_on_shallow_and_twilight_clades() {
+        use crate::chain_eval::domain_cover::fitness_guards::InternalDefectKind;
+
+        let noisy_defect = InternalConservationDefect {
+            centroid_col_1based: 42,
+            shannon_entropy_bits: 0.0,
+            in_cofactor_contact: false,
+            defect_kind: InternalDefectKind::Substituted,
+            query_pos_1based: pvault_core::types::ConstructPos1::new(42),
+            severity_tier: pvault_query::reader::ViolationSeverityTier::UltraconservedError,
+            domain_cluster_id: None,
+        };
+
+        // 1. Low-diversity clade (`neff <= 1.5`) MUST abstain identically with and without defects.
+        let low_neff = CladeAlignmentStats {
+            aligned_cols: 120,
+            aligned_pct_id: 85.0,
+            cluster_homologs: 6,
+            aligned_homologs: 6,
+            aligned_neff: 1.5,
+        };
+        let clean_low = CladeEvalOutcome::from_alignment(low_neff, &[]);
+        let defect_low = CladeEvalOutcome::from_alignment(low_neff, &[noisy_defect]);
+        for outcome in [&clean_low, &defect_low] {
+            assert!(matches!(
+                outcome,
+                CladeEvalOutcome::ShallowClade {
+                    reason: ShallowCladeReason::SingletonOrLowNeff,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                outcome.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable),
+                FitnessEvalOutcome::AbstainedShallowClade {
+                    reason: ShallowCladeReason::SingletonOrLowNeff,
+                    ..
+                }
+            ));
+        }
+
+        // 2. Twilight-zone shallow clade (`aligned_pct_id < 40.0`, `aligned_homologs < 5`, `neff < 5.0`)
+        //    MUST abstain symmetrically even when an UltraconservedError defect fires.
+        let twilight = CladeAlignmentStats {
+            aligned_cols: 120,
+            aligned_pct_id: 22.0,
+            cluster_homologs: 2,
+            aligned_homologs: 2,
+            aligned_neff: 1.8,
+        };
+        let clean_tw = CladeEvalOutcome::from_alignment(twilight, &[]);
+        let defect_tw = CladeEvalOutcome::from_alignment(twilight, &[noisy_defect]);
+        for outcome in [&clean_tw, &defect_tw] {
+            assert!(matches!(
+                outcome,
+                CladeEvalOutcome::ShallowClade {
+                    reason: ShallowCladeReason::TwilightZoneShallowClade,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                outcome.reconcile_msa_fitness(FitnessEvalOutcome::NotApplicable),
+                FitnessEvalOutcome::AbstainedShallowClade {
+                    reason: ShallowCladeReason::TwilightZoneShallowClade,
+                    ..
+                }
+            ));
+        }
     }
 }

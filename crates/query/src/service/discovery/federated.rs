@@ -8,10 +8,12 @@ use crate::service::{
     MetadataFilterSpec, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
 };
 use pvault_core::search::{
-    HomologSearchPassMode, Structural3DiRankKey, compute_karlin_altschul_stats,
+    HomologSearchPassMode, KarlinAltschulParams, Structural3DiRankKey,
+    compute_e_value_from_bit_score,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, TaxId};
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::format::CentroidSearchSpace;
 use pvault_storage::p3d::{LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -375,20 +377,24 @@ pub fn federated_search_prosite<S: VaultStorage, N: AsRef<str> + Sync>(
 fn rescale_and_tag_federated_dto(
     vname_str: &str,
     mut dto: HomologSearchDto,
-    combined_total_residues: u64,
+    combined_search_space: CentroidSearchSpace,
     max_e_value: Option<pvault_core::search::EValueThreshold>,
 ) -> HomologSearchDto {
     let q_len_u16 = u16::try_from(dto.query_len).unwrap_or(u16::MAX);
+    let ka_space = combined_search_space.clamped_for_ka();
     dto.clusters.retain_mut(|hit| {
         hit.vault = Some(vname_str.to_owned());
-        let ka = compute_karlin_altschul_stats(
-            hit.alignment_score,
+        // Preserve each hit's already-calibrated `bit_score` (honoring Pass-2/3 PSSM lambda-scaling
+        // and gamma_gap attenuation) and rescale `e_value` strictly over the combined centroid
+        // search space (`INV-W1C-KA-CENTROID-SSOT-1`, `INV-KA-DB-TARGET-INVARIANCE-1`).
+        hit.e_value = compute_e_value_from_bit_score(
+            f64::from(hit.bit_score),
             q_len_u16,
             hit.centroid_len,
-            combined_total_residues,
+            ka_space.total_residues,
+            ka_space.num_clusters,
+            KarlinAltschulParams::BLOSUM62_GAPPED,
         );
-        hit.bit_score = ka.bit_score;
-        hit.e_value = ka.e_value;
         max_e_value.is_none_or(|max_ev| hit.e_value <= max_ev.get())
     });
     dto
@@ -430,18 +436,14 @@ pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
         );
     }
 
-    let combined_total_residues: u64 = services
+    let combined_search_space: CentroidSearchSpace = services
         .iter()
-        .map(|(_, svc)| {
-            svc.reader()
-                .index_view()
-                .header()
-                .num_seqs
-                .max(1)
-                .saturating_mul(250)
-        })
-        .fold(0u64, u64::saturating_add)
-        .max(1);
+        .map(|(_, svc)| svc.reader().index_view().centroid_search_space())
+        .fold(
+            CentroidSearchSpace::default(),
+            CentroidSearchSpace::saturating_add,
+        )
+        .clamped_for_ka();
 
     let run_vault_slice = |slice: &[(N, VaultService<S>)],
                            bridged_seeds: &[crate::reader::SeedCentroidEntry]|
@@ -460,7 +462,7 @@ pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
                 Ok(rescale_and_tag_federated_dto(
                     vname.as_ref(),
                     dto,
-                    combined_total_residues,
+                    combined_search_space,
                     params.max_e_value,
                 ))
             })
@@ -484,7 +486,7 @@ pub fn federated_search_homologs<S: VaultStorage, N: AsRef<str> + Sync>(
         let primary_dto = rescale_and_tag_federated_dto(
             primary_name.as_ref(),
             primary_res.dto,
-            combined_total_residues,
+            combined_search_space,
             params.max_e_value,
         );
         let companion_dtos = run_vault_slice(&services[1..], &primary_seeds)?;
@@ -741,4 +743,123 @@ fn merge_and_dedup_federated_3di_hits(
         }
     }
     deduped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::search::EValueThreshold;
+
+    fn mk_hit(
+        cluster_id: u32,
+        centroid_len: u16,
+        alignment_score: i32,
+        bit_score: f32,
+    ) -> HomologClusterHitDto {
+        HomologClusterHitDto {
+            vault: None,
+            cluster_id,
+            family_name: None,
+            centroid_seq_id: cluster_id,
+            centroid_accession: format!("ACC_{cluster_id}"),
+            centroid_description: String::new(),
+            centroid_tax_id: None,
+            centroid_taxon_label: None,
+            alignment_score,
+            bit_score,
+            e_value: 1.0,
+            pct_id_to_query: 45,
+            pct_id_aligned: 45,
+            core_pct_id: 45,
+            cov_query: 80,
+            cov_target: 80,
+            query_span: ConstructSpan1::from_raw_1based(1, 120).expect("span"),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(
+                1,
+                centroid_len.clamp(1, 120),
+            )
+            .expect("span"),
+            centroid_len,
+            aln_len: 100,
+            matches_1d: 45,
+            mismatches_1d: 55,
+            gap_opens: 0,
+            cigar: String::new(),
+            member_count: 10,
+            has_3d: false,
+        }
+    }
+
+    #[test]
+    fn federated_rescale_preserves_target_length_invariance_and_pssm_bit_score() {
+        let combined = CentroidSearchSpace {
+            total_residues: 10_500_000_000,
+            num_clusters: 30_000_000,
+        };
+        // Pass-2/3 PSSM hit: raw score 90, calibrated PSSM bit_score 34.65 (gamma_gap/lambda-scaled).
+        // Under legacy BLOSUM62 recomputation from raw 90, bit_score would corrupt to ~39.28 bits (24.6x E-value error).
+        let dto = HomologSearchDto {
+            query_len: 150,
+            min_pct_id: 25,
+            matched_cluster_count: 2,
+            total_homolog_seqs: 20,
+            clusters: vec![mk_hit(1, 50, 90, 34.65), mk_hit(2, 2_000, 90, 34.65)],
+        };
+        let rescaled = rescale_and_tag_federated_dto("uniref30", dto, combined, None);
+        assert_eq!(rescaled.clusters.len(), 2);
+        let h_short = &rescaled.clusters[0];
+        let h_long = &rescaled.clusters[1];
+
+        // 1. Calibrated Pass-2/3 PSSM bit_score is preserved verbatim.
+        assert_eq!(h_short.bit_score.to_bits(), 34.65_f32.to_bits());
+        assert_eq!(h_long.bit_score.to_bits(), 34.65_f32.to_bits());
+
+        // 2. INV-KA-DB-TARGET-INVARIANCE-1: 50-aa vs 2,000-aa centroids yield bit-identical E-values.
+        assert_eq!(
+            h_short.e_value.to_bits(),
+            h_long.e_value.to_bits(),
+            "50-aa ({}) vs 2,000-aa ({}) centroids must produce bit-identical federated E-values",
+            h_short.e_value,
+            h_long.e_value
+        );
+        let expected_e = compute_e_value_from_bit_score(
+            f64::from(34.65_f32),
+            150,
+            50,
+            combined.total_residues,
+            combined.num_clusters,
+            KarlinAltschulParams::BLOSUM62_GAPPED,
+        );
+        assert_eq!(h_short.e_value.to_bits(), expected_e.to_bits());
+        assert_eq!(h_short.vault.as_deref(), Some("uniref30"));
+    }
+
+    #[test]
+    fn federated_rescale_non_finite_bit_score_fails_closed_and_empty_space_clamps() {
+        let empty = CentroidSearchSpace::default();
+        let non_empty = CentroidSearchSpace {
+            total_residues: 500_000,
+            num_clusters: 2_000,
+        };
+        assert_eq!(empty.saturating_add(non_empty), non_empty);
+        assert_eq!(
+            empty.clamped_for_ka(),
+            CentroidSearchSpace {
+                total_residues: 1,
+                num_clusters: 1,
+            }
+        );
+
+        let dto = HomologSearchDto {
+            query_len: 120,
+            min_pct_id: 25,
+            matched_cluster_count: 2,
+            total_homolog_seqs: 2,
+            clusters: vec![mk_hit(1, 120, 200, f32::NAN), mk_hit(2, 120, 200, 80.0)],
+        };
+        let rescaled =
+            rescale_and_tag_federated_dto("v1", dto, non_empty, EValueThreshold::new(1e-3));
+        assert_eq!(rescaled.clusters.len(), 1);
+        assert_eq!(rescaled.clusters[0].cluster_id, 2);
+    }
 }

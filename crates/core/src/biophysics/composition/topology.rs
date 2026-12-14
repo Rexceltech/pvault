@@ -1058,6 +1058,7 @@ fn resolve_sp_decision_from_posteriors(
     sp_override: SignalPeptideOverride,
     hmm: &super::super::signalp_hmm::SignalPeptideHmmPosterior,
     posterior: &super::super::bayesian::NTermSpVsTm1Posterior,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> ResolvedSignalPeptide {
     use super::super::bayesian::{BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX};
 
@@ -1135,7 +1136,11 @@ fn resolve_sp_decision_from_posteriors(
                 .then_some(best_valid_c)
                 .flatten();
             if hmm_localized.is_none()
-                && super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1(prefix).is_some()
+                && super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_with_guard(
+                    prefix,
+                    lipobox_guard,
+                )
+                .is_some()
             {
                 return ResolvedSignalPeptide {
                     has_signal_peptide: false,
@@ -1166,16 +1171,20 @@ pub struct SignalPeptidePosteriorBundle {
 }
 
 /// Evaluates signal-peptide status, raw 3-state [`SignalPeptideHmmPosterior`], and fused
-/// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with zero heap allocation.
+/// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with explicit taxonomic
+/// [`LipoboxGuardMode`] gating and zero heap allocation (`INV-W1C-LIPOBOX-KINGDOM-4`).
 #[must_use]
-pub fn resolve_signal_peptide_posterior_from_codes(
+pub fn resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
     codes: &[u8],
     full_seq_len: usize,
     has_intact_n_term: bool,
     sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> SignalPeptidePosteriorBundle {
     use super::super::bayesian::{DecisionCostProfile, NTermSpVsTm1Input, fuse_n_term_sp_vs_tm1};
-    use super::super::signalp_hmm::{SignalPeptideHmmPosterior, evaluate_signal_peptide_hmm_codes};
+    use super::super::signalp_hmm::{
+        SignalPeptideHmmPosterior, evaluate_signal_peptide_hmm_codes_with_lipobox_guard,
+    };
 
     let provenance = sp_override.provenance();
     let empty_hmm = SignalPeptideHmmPosterior {
@@ -1203,7 +1212,11 @@ pub fn resolve_signal_peptide_posterior_from_codes(
 
     let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
     let prefix = &codes[..lim];
-    let hmm = evaluate_signal_peptide_hmm_codes(prefix, SequenceTermini::BOTH_INTACT);
+    let hmm = evaluate_signal_peptide_hmm_codes_with_lipobox_guard(
+        prefix,
+        SequenceTermini::BOTH_INTACT,
+        lipobox_guard,
+    );
     let hessa_tm1_dg_kcal =
         extract_cleavage_straddling_hessa_tm1_dg_kcal(prefix, hmm.map_cleavage_pos);
     let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
@@ -1211,13 +1224,38 @@ pub fn resolve_signal_peptide_posterior_from_codes(
         hessa_tm1_dg_kcal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
-    let resolved =
-        resolve_sp_decision_from_posteriors(prefix, full_seq_len, sp_override, &hmm, &posterior);
+    let resolved = resolve_sp_decision_from_posteriors(
+        prefix,
+        full_seq_len,
+        sp_override,
+        &hmm,
+        &posterior,
+        lipobox_guard,
+    );
     SignalPeptidePosteriorBundle {
         resolved,
         hmm,
         posterior,
     }
+}
+
+/// Evaluates signal-peptide status, raw 3-state [`SignalPeptideHmmPosterior`], and fused
+/// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with zero heap allocation
+/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+#[must_use]
+pub fn resolve_signal_peptide_posterior_from_codes(
+    codes: &[u8],
+    full_seq_len: usize,
+    has_intact_n_term: bool,
+    sp_override: SignalPeptideOverride,
+) -> SignalPeptidePosteriorBundle {
+    resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
+        codes,
+        full_seq_len,
+        has_intact_n_term,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
 }
 
 #[inline]
@@ -1233,12 +1271,14 @@ fn resolve_signal_peptide_from_codes(
 }
 
 /// Evaluates signal-peptide status, raw [`SignalPeptideHmmPosterior`], and fused
-/// [`NTermSpVsTm1Posterior`] on `slice` honoring `SequenceTermini` and [`SignalPeptideOverride`].
+/// [`NTermSpVsTm1Posterior`] on `slice` honoring `SequenceTermini`, [`SignalPeptideOverride`], and
+/// explicit taxonomic [`LipoboxGuardMode`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
 #[inline]
 #[must_use]
-pub fn resolve_signal_peptide_posterior_residues(
+pub fn resolve_signal_peptide_posterior_residues_with_lipobox_guard(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> SignalPeptidePosteriorBundle {
     let residues = slice.residues();
     let lim = residues.len().min(SP_HMM_UNPACK_WINDOW);
@@ -1246,21 +1286,40 @@ pub fn resolve_signal_peptide_posterior_residues(
     for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
         *slot = r.as_u8() & 0x1F;
     }
-    resolve_signal_peptide_posterior_from_codes(
+    resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
         &codes[..lim],
         residues.len(),
         slice.termini().has_intact_n_term(),
         sp_override,
+        lipobox_guard,
     )
 }
 
-/// Resolves signal peptide status and cleavage end on `slice` honoring both `SequenceTermini`
-/// intact-N-terminus gating and [`SignalPeptideOverride`].
+/// Evaluates signal-peptide status, raw [`SignalPeptideHmmPosterior`], and fused
+/// [`NTermSpVsTm1Posterior`] on `slice` honoring `SequenceTermini` and [`SignalPeptideOverride`]
+/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
 #[inline]
 #[must_use]
-pub fn resolve_signal_peptide_residues(
+pub fn resolve_signal_peptide_posterior_residues(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
+) -> SignalPeptidePosteriorBundle {
+    resolve_signal_peptide_posterior_residues_with_lipobox_guard(
+        slice,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
+}
+
+/// Resolves signal peptide status and cleavage end on `slice` honoring `SequenceTermini`,
+/// [`SignalPeptideOverride`], and explicit taxonomic [`LipoboxGuardMode`]
+/// (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub fn resolve_signal_peptide_residues_with_lipobox_guard(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> ResolvedSignalPeptide {
     if let SignalPeptideOverride::NeuralPredicted { cleavage_end } = sp_override {
         let len = slice.residues().len();
@@ -1279,7 +1338,24 @@ pub fn resolve_signal_peptide_residues(
             provenance: SignalPeptideProvenance::Predicted,
         };
     }
-    resolve_signal_peptide_posterior_residues(slice, sp_override).resolved
+    resolve_signal_peptide_posterior_residues_with_lipobox_guard(slice, sp_override, lipobox_guard)
+        .resolved
+}
+
+/// Resolves signal peptide status and cleavage end on `slice` honoring both `SequenceTermini`
+/// intact-N-terminus gating and [`SignalPeptideOverride`] under taxonomy-unknown default
+/// [`LipoboxGuardMode::EnabledProkaryotic`].
+#[inline]
+#[must_use]
+pub fn resolve_signal_peptide_residues(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+) -> ResolvedSignalPeptide {
+    resolve_signal_peptide_residues_with_lipobox_guard(
+        slice,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
 }
 
 /// Unpacks strictly `seq_len.min(SP_HMM_UNPACK_WINDOW)` (`70`) 5-bit residue codes from
@@ -1370,18 +1446,18 @@ pub fn count_tm_helices_19(slice: crate::types::PolypeptideSlice<'_>) -> u8 {
 }
 
 /// Returns the 0-based start offset for Hessa et al. (2007) $\alpha$-TM scanning after excising
-/// either a resolved `Sec/SPI` signal peptide (`sp.cleavage_end`) or a prokaryotic `Sec/SPII`
-/// lipoprotein presequence (`0..(cys_pos1 - 1)`) on an intact N-terminus so bacterial lipoproteins
-/// (`Lpp`, `P69776`) abstain from both `Sec/SPI` mis-cleavage and false `TM1` calls
-/// (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+/// either a resolved `Sec/SPI` signal peptide (`sp.cleavage_end`) or, strictly when
+/// `lipobox_guard` is enabled, a prokaryotic `Sec/SPII` lipoprotein presequence (`0..(cys_pos1 - 1)`)
+/// on an intact N-terminus (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`, `INV-W1C-LIPOBOX-KINGDOM-4`).
 #[inline]
 #[must_use]
-fn tm_n_term_exclusion_end_codes(
+fn tm_n_term_exclusion_end_codes_with_lipobox_guard(
     prefix_codes: &[u8],
     full_seq_len: usize,
     has_intact_n_term: bool,
     sp: ResolvedSignalPeptide,
     sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> usize {
     let sp_end = usize::from(sp.cleavage_end).min(full_seq_len);
     if sp_end > 0
@@ -1396,17 +1472,41 @@ fn tm_n_term_exclusion_end_codes(
     {
         return sp_end;
     }
-    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1(prefix_codes)
-        .map_or(0, |cys1| cys1.saturating_sub(1).min(full_seq_len))
+    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_with_guard(
+        prefix_codes,
+        lipobox_guard,
+    )
+    .map_or(0, |cys1| cys1.saturating_sub(1).min(full_seq_len))
 }
 
-/// Residue-slice counterpart of [`tm_n_term_exclusion_end_codes`] (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
 #[inline]
 #[must_use]
-pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues(
+fn tm_n_term_exclusion_end_codes(
+    prefix_codes: &[u8],
+    full_seq_len: usize,
+    has_intact_n_term: bool,
+    sp: ResolvedSignalPeptide,
+    sp_override: SignalPeptideOverride,
+) -> usize {
+    tm_n_term_exclusion_end_codes_with_lipobox_guard(
+        prefix_codes,
+        full_seq_len,
+        has_intact_n_term,
+        sp,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
+}
+
+/// Taxonomically gated residue-slice counterpart of
+/// [`tm_n_term_exclusion_end_codes_with_lipobox_guard`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues_with_lipobox_guard(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_end: u16,
     sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> usize {
     let residues = slice.residues();
     let seq_len = residues.len();
@@ -1423,8 +1523,48 @@ pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues(
     {
         return base;
     }
-    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_residues(residues)
-        .map_or(0, |cys1| cys1.saturating_sub(1).min(seq_len))
+    super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
+        residues,
+        lipobox_guard,
+    )
+    .map_or(0, |cys1| cys1.saturating_sub(1).min(seq_len))
+}
+
+/// Residue-slice counterpart of [`tm_n_term_exclusion_end_codes`] (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+#[inline]
+#[must_use]
+pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_end: u16,
+    sp_override: SignalPeptideOverride,
+) -> usize {
+    tm_n_term_exclusion_end_residues_with_lipobox_guard(
+        slice,
+        sp_end,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
+}
+
+/// Counts non-overlapping Hessa et al. (2007) $\alpha$-helical transmembrane domains (`L = 19..=23`)
+/// on `slice` honoring an explicit [`SignalPeptideOverride`] and taxonomic [`LipoboxGuardMode`]
+/// (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub fn count_tm_helices_19_with_sp_and_lipobox_guard(
+    slice: crate::types::PolypeptideSlice<'_>,
+    sp_override: SignalPeptideOverride,
+    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
+) -> u8 {
+    let residues = slice.residues();
+    let sp = resolve_signal_peptide_residues_with_lipobox_guard(slice, sp_override, lipobox_guard);
+    let tm_start = tm_n_term_exclusion_end_residues_with_lipobox_guard(
+        slice,
+        sp.cleavage_end,
+        sp_override,
+        lipobox_guard,
+    );
+    count_tm_helices_19_from_slice(&residues[tm_start..])
 }
 
 /// Counts non-overlapping Hessa et al. (2007) $\alpha$-helical transmembrane domains (`L = 19..=23`)
@@ -1435,10 +1575,11 @@ pub fn count_tm_helices_19_with_sp(
     slice: crate::types::PolypeptideSlice<'_>,
     sp_override: SignalPeptideOverride,
 ) -> u8 {
-    let residues = slice.residues();
-    let sp = resolve_signal_peptide_residues(slice, sp_override);
-    let tm_start = tm_n_term_exclusion_end_residues(slice, sp.cleavage_end, sp_override);
-    count_tm_helices_19_from_slice(&residues[tm_start..])
+    count_tm_helices_19_with_sp_and_lipobox_guard(
+        slice,
+        sp_override,
+        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+    )
 }
 
 #[inline]
@@ -2245,6 +2386,83 @@ mod commit5_signalp_hmm_tests {
         assert!(
             scanned.is_empty(),
             "whole-sequence Hessa TM scan must explicitly suppress pure homopolymer L_19 (H=0 bits)"
+        );
+    }
+
+    #[test]
+    fn eukaryotic_lipobox_guard_preserves_curated_sp_and_nterm_tm1_with_lipobox_motif() {
+        use super::super::super::signalp_hmm::LipoboxGuardMode;
+
+        // Eukaryotic sequence with an N-terminal hydrophobic segment containing `[LVI][ASTVI][GAS]C`
+        // (`LAAC`, Cys at 1-based pos 20) followed by soluble mature residues.
+        let seq_str =
+            "MKKVLLILLLLVLLLLLAACVVLLQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPKLLIYLASN";
+        let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let slice = PolypeptideSlice::full_length(&res);
+
+        // 1. Curated eukaryotic FT SIGNAL without explicit cleavage end MUST NOT be revoked to
+        //    `has_signal_peptide: false` under DisabledEukaryotic.
+        let curated_euk = resolve_signal_peptide_residues_with_lipobox_guard(
+            slice,
+            SignalPeptideOverride::Curated {
+                has_signal_peptide: true,
+                cleavage_end: None,
+            },
+            LipoboxGuardMode::DisabledEukaryotic,
+        );
+        assert!(
+            curated_euk.has_signal_peptide,
+            "DisabledEukaryotic must never revoke a curated eukaryotic SP containing [LVI]-x-x-C"
+        );
+
+        // 2. Eukaryotic N-terminal TM1 signal-anchor containing `[LVI][ASTVI][GAS]C` (`LAAC` at
+        //    Cys20, flanked by basic stop-transfer `KKRR` so it is a TM1 anchor rather than a
+        //    cleaved Sec/SPI SP) MUST NOT be excised by prokaryotic lipobox exclusion under
+        //    DisabledEukaryotic, whereas EnabledProkaryotic excises `0..(cys1 - 1)`.
+        let tm1_seq_str =
+            "MKKVLLILLLLVLLLLLAACVVLLIILLKKRRQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPK";
+        let tm1_res: Vec<Residue> = tm1_seq_str
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let tm1_slice = PolypeptideSlice::full_length(&tm1_res);
+        assert_eq!(
+            tm_n_term_exclusion_end_residues_with_lipobox_guard(
+                tm1_slice,
+                0,
+                SignalPeptideOverride::Predicted,
+                LipoboxGuardMode::DisabledEukaryotic,
+            ),
+            0,
+            "DisabledEukaryotic must not apply prokaryotic lipobox N-terminal excision"
+        );
+        assert_eq!(
+            tm_n_term_exclusion_end_residues_with_lipobox_guard(
+                tm1_slice,
+                0,
+                SignalPeptideOverride::Predicted,
+                LipoboxGuardMode::EnabledProkaryotic,
+            ),
+            19,
+            "EnabledProkaryotic must excise 0..(cys1 - 1) on lipobox motif"
+        );
+        let tm_euk = count_tm_helices_19_with_sp_and_lipobox_guard(
+            tm1_slice,
+            SignalPeptideOverride::Predicted,
+            LipoboxGuardMode::DisabledEukaryotic,
+        );
+        let tm_prok = count_tm_helices_19_with_sp_and_lipobox_guard(
+            tm1_slice,
+            SignalPeptideOverride::Predicted,
+            LipoboxGuardMode::EnabledProkaryotic,
+        );
+        assert!(
+            tm_euk >= 1,
+            "DisabledEukaryotic must retain eukaryotic N-terminal TM1 containing [LVI]-x-x-C, got tm_euk={tm_euk}"
+        );
+        assert_eq!(
+            tm_prok, 0,
+            "EnabledProkaryotic must continue excising prokaryotic Sec/SPII lipobox presequence from TM1"
         );
     }
 }

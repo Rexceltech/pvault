@@ -37,8 +37,8 @@ pub use envelope::{
 };
 pub use pvault_core::types::{PVAULT_MAGIC, RawVaultColumnStats};
 pub use views::{
-    BiophysIndexView, ClusterDirView, PinnedIndexView, SeqDirRelativeSpans, SeqDirView,
-    SequentialClusterMemberCursor, gallop_cluster_seq_offset,
+    BiophysIndexView, CentroidSearchSpace, ClusterDirView, PinnedIndexView, SeqDirRelativeSpans,
+    SeqDirView, SequentialClusterMemberCursor, gallop_cluster_seq_offset,
 };
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ const _: () = assert!(core::mem::size_of::<Option<Gid4ProlineMotifMatch>>() == 1
 pub enum NDegronRecognitionRule {
     /// Exposed basic `R, K, H` recognized by `UBR1/2` Type-1 pocket (Varshavsky 2024).
     UbrType1Basic = 1,
-    /// Exposed bulky hydrophobic `L, F, W, Y, I` or retained `Met-Phi` recognized by `UBR1/2` Type-2 / `NatC`.
+    /// Exposed bulky hydrophobic `L, F, W, Y, I` directly bound by `UBR1`/`UBR2` Type-2 pocket.
     UbrType2Hydrophobic = 2,
     /// Exposed `D, E` arginylated by `ATE1` (Varshavsky 2024).
     Ate1Secondary = 3,
@@ -117,6 +117,14 @@ pub enum NDegronRecognitionRule {
     /// *S. cerevisiae* N-terminal `Cys` (yeast lacks `ADO` Cys dioxygenase; stabilizing per
     /// Masson et al., *Science* 2019; Varshavsky, *PNAS* 2024).
     YeastStabilizedCys = 16,
+    /// *S. cerevisiae* non-`GID4` N-terminal `Gly` (yeast lacks metazoan `CRL2^{ZYG11B/ZER1}`
+    /// substrate receptors; stabilizing $t_{1/2} > 20\text{ h}$ per Varshavsky, *PNAS* 2024).
+    YeastStabilizedGly = 17,
+    /// Native retained `Met-[L, F, W, Y, I]` (`Met-Φ`): co-translationally acetylated by `NatC` on
+    /// ~60–80% of folded eukaryotic proteins (`Ac-Met-Φ` conditional `Ac/N-degron`, long-lived when
+    /// sterically shielded; unacetylated/unstructured fraction remains sensitive to `UBR1`/`UBR2`,
+    /// Kim et al., *Cell* 2014; Aksnes et al., 2016; Varshavsky, *PNAS* 2024).
+    RetainedMetHydrophobicNatC = 18,
 }
 
 const _: () = assert!(core::mem::size_of::<NDegronRecognitionRule>() == 1);
@@ -133,11 +141,7 @@ impl NDegronRecognitionRule {
             Self::UbrType2Hydrophobic => (
                 T::DestabilizingPrimary,
                 P::EukUbrType2Hydrophobic,
-                if exposed_n_terminus == 'M' {
-                    "5-30 min (Met-Phi)"
-                } else {
-                    "2-30 min"
-                },
+                "2-30 min",
             ),
             Self::Ate1Secondary => (T::DestabilizingSecondary, P::EukAte1Secondary, "3-45 min"),
             Self::NtAmidaseTertiary => (
@@ -172,7 +176,7 @@ impl NDegronRecognitionRule {
             ),
             Self::RetainedMetBasicUnacetylated => (
                 T::DestabilizingTertiary,
-                P::EukUbrType1Basic,
+                P::EukUnacetylatedMetBasic,
                 "30-120 min (unacetylated Met-basic)",
             ),
             Self::NatBStabilizedMet => (
@@ -202,6 +206,16 @@ impl NDegronRecognitionRule {
                 T::Stabilizing,
                 P::Stable,
                 "> 20 h (S. cerevisiae lacks ADO)",
+            ),
+            Self::YeastStabilizedGly => (
+                T::Stabilizing,
+                P::Stable,
+                "> 20 h (S. cerevisiae lacks CRL2^ZYG11B/ZER1)",
+            ),
+            Self::RetainedMetHydrophobicNatC => (
+                T::ContextDependentAcOrGastc,
+                P::EukAcNDegron,
+                "> 20 h if folded (NatC Ac-Met-Phi; conditional if unstructured)",
             ),
         };
         HostNDegronOutcomeDto {
@@ -234,8 +248,8 @@ pub enum NDegronStabilityTier {
     /// Leu/Phe-transferase; arginylated by `ATE1` in eukaryotes, $t_{1/2} \approx 3\text{--}15\text{ min}$).
     DestabilizingSecondary,
     /// Primary destabilizing residue directly bound by `ClpS` (*E. coli* `L, F, W, Y`) or eukaryotic
-    /// `UBR1`/`UBR2` Type-1 basic (`R, K, H`) / Type-2 bulky hydrophobic (`L, F, W, Y, I` and unacetylated
-    /// `Met-Φ`, $t_{1/2} \approx 2\text{--}5\text{ min}$).
+    /// `UBR1`/`UBR2` Type-1 exposed basic (`R, K, H`) / Type-2 exposed bulky hydrophobic (`L, F, W, Y, I`,
+    /// $t_{1/2} \approx 2\text{--}30\text{ min}$).
     DestabilizingPrimary,
 }
 
@@ -278,10 +292,13 @@ pub enum NDegronPathway {
     EcoliClpSPrimary,
     /// Bacterial `Aat` Leu/Phe-tRNA-protein transferase conjugating `Leu`/`Phe` onto N-terminal `R, K`.
     EcoliAatSecondary,
-    /// Eukaryotic `UBR1`/`UBR2` Type-1 basic binding pocket (`R, K, H`) or unacetylated `Met-[R, K]`.
+    /// Eukaryotic `UBR1`/`UBR2` Type-1 basic binding pocket recognizing exposed N-terminal `R, K, H`.
     EukUbrType1Basic,
-    /// Eukaryotic `UBR1`/`UBR2` Type-2 bulky hydrophobic pocket (`L, F, W, Y, I` or unacetylated `Met-Φ`).
+    /// Eukaryotic `UBR1`/`UBR2` Type-2 bulky hydrophobic pocket recognizing exposed N-terminal `L, F, W, Y, I`.
     EukUbrType2Hydrophobic,
+    /// Eukaryotic unacetylated retained `Met-[R, K]` escaping `NatB`/`NatC` acetylation
+    /// (non-Type-1 quality control; Timms et al., *Science* 2019; Aksnes et al., 2016; Varshavsky, *PNAS* 2024).
+    EukUnacetylatedMetBasic,
     /// Eukaryotic `ATE1` arginyl-tRNA-protein transferase on `D, E`.
     EukAte1Secondary,
     /// Eukaryotic `NTAN1`/`NTAQ1` N-terminal amidases converting `N, Q` to `D, E` prior to `ATE1`.
@@ -367,16 +384,15 @@ impl NDegronAuditDto {
         )
     }
 
-    /// Returns `true` iff bare initiator `Met1` prepending remains destabilizing in eukaryotes
-    /// (retaining `Met-Phi`/`Met-basic` or undergoing `MAP` excision to re-expose `Cys`/`Gly` or
-    /// `Pro`; `INV-MISSING-MET-NDEGRON-RECONCILE-4`).
+    /// Returns `true` iff bare initiator `Met1` prepending remains unconditionally destabilizing in
+    /// eukaryotes (retaining unacetylated `Met-[R, K]` or undergoing `MAP` excision to re-expose
+    /// `Cys`/`Gly` or `Pro`; retained `Met-[L, F, W, Y, I]` is NatC-modulated conditional
+    /// `ContextDependentAcOrGastc` rather than unconditionally destabilizing when folded;
+    /// `INV-MISSING-MET-NDEGRON-RECONCILE-4`, `INV-W1C-NDEGRON-HOST-FIDELITY-5`).
     #[inline]
     #[must_use]
     pub const fn is_eukaryotic_bare_met_destabilized(first_res: char, nd: Option<&Self>) -> bool {
-        if matches!(
-            first_res,
-            'R' | 'K' | 'L' | 'F' | 'W' | 'Y' | 'I' | 'C' | 'P' | 'G'
-        ) {
+        if matches!(first_res, 'R' | 'K' | 'C' | 'P' | 'G') {
             return true;
         }
         match nd {
@@ -399,9 +415,9 @@ impl NDegronAuditDto {
     }
 
     /// Returns `true` iff direct expression exposes a destabilizing N-degron in `host`
-    /// (`EColi` -> bacterial `ClpS/Aat` only; `Yeast` -> eukaryotic pathways excluding mammalian/plant
-    /// `ADO` Cys oxidation since *S. cerevisiae* lacks `ADO`; `Mammalian | Insect` -> full metazoan
-    /// eukaryotic pathways; `Unspecified` -> union of both).
+    /// (`EColi` -> bacterial `ClpS/Aat` only; `Yeast` -> eukaryotic pathways excluding metazoan
+    /// `ADO` Cys oxidation and `CRL2^{ZYG11B/ZER1}` `Gly/N-degron` since *S. cerevisiae* lacks
+    /// both; `Mammalian | Insect` -> full metazoan eukaryotic pathways; `Unspecified` -> union).
     #[inline]
     #[must_use]
     pub const fn is_direct_destabilizing_for_host(&self, host: EffectiveExpressionHost) -> bool {
@@ -411,6 +427,7 @@ impl NDegronAuditDto {
                 self.eukaryotic_direct.tier.is_destabilizing()
                     && self.eukaryotic_direct.pathway as u8
                         != NDegronPathway::EukAdoCysOxidationTertiary as u8
+                    && self.eukaryotic_direct.pathway as u8 != NDegronPathway::EukCrl2Glycine as u8
             }
             EffectiveExpressionHost::Mammalian | EffectiveExpressionHost::Insect => {
                 self.eukaryotic_direct.tier.is_destabilizing()
@@ -526,13 +543,20 @@ impl NDegronAuditDto {
     }
 
     /// Host-projected eukaryotic half-life label: projects host-agnostic `EukCrl2Gastc` (`M-[A,S,G]-P`)
-    /// onto *S. cerevisiae* `GID4 P2'=Pro` (`15-120 min (GID4 P2'=Pro)`) under `Yeast` since yeast
-    /// lacks metazoan `CRL2^{ZER1/ZYG11B}` (`Chen et al., 2017`; `Varshavsky, 2024`).
+    /// onto *S. cerevisiae* `GID4 P2'=Pro` (`15-120 min (GID4 P2'=Pro)`) and `EukCrl2Glycine` onto
+    /// yeast-stabilized `Nt-Gly` (`> 20 h`) since yeast lacks metazoan `CRL2^{ZER1/ZYG11B}`
+    /// (`Chen et al., 2017`; `Varshavsky, 2024`; `INV-W1C-NDEGRON-HOST-FIDELITY-5`).
     #[inline]
     #[must_use]
     const fn effective_eukaryotic_half_life(&self, host: EffectiveExpressionHost) -> &'static str {
-        if host as u8 == EffectiveExpressionHost::Yeast as u8 && self.is_gastc_xp_degron() {
-            "15-120 min (GID4 P2'=Pro)"
+        if host as u8 == EffectiveExpressionHost::Yeast as u8 {
+            if self.is_gastc_xp_degron() {
+                "15-120 min (GID4 P2'=Pro)"
+            } else if self.eukaryotic_direct.pathway as u8 == NDegronPathway::EukCrl2Glycine as u8 {
+                "> 20 h (S. cerevisiae lacks CRL2^ZYG11B/ZER1)"
+            } else {
+                self.eukaryotic_direct.estimated_half_life
+            }
         } else {
             self.eukaryotic_direct.estimated_half_life
         }
@@ -578,9 +602,15 @@ impl NDegronAuditDto {
                 "Uninitiated cropped insert begins with eukaryotic GID4 P2'=Pro degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
             )
         } else if self.is_glycine_n_degron() {
-            format!(
-                "Uninitiated cropped insert begins with eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
-            )
+            if host == EffectiveExpressionHost::Yeast {
+                format!(
+                    "Uninitiated cropped insert begins with stabilizing N-terminal Gly '{ch}{pen}' in S. cerevisiae ({hl_clause}); verify initiator Met for untagged translation."
+                )
+            } else {
+                format!(
+                    "Uninitiated cropped insert begins with eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
+                )
+            }
         } else if self.is_gastc_xp_degron() {
             format!(
                 "Uninitiated cropped insert begins with NatA X-P blockade / CRL2^ZER1/ZYG11B GASTC/N-degron '{ch}{pen}' ({hl_clause}); verify initiator Met or N-terminal expression context for the target host."
@@ -634,10 +664,17 @@ impl NDegronAuditDto {
                 self.first_residue, self.penultimate_residue
             )
         } else if self.is_glycine_n_degron() {
-            format!(
-                "Neo-N-terminus '{}{}' exposed at {site_label} matches a eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron if generated in vivo; benign for standard in vitro post-purification tag removal, or verify N-terminal stability if cleaved intracellularly.",
-                self.first_residue, self.penultimate_residue
-            )
+            if host == EffectiveExpressionHost::Yeast {
+                format!(
+                    "Neo-N-terminus '{}{}' exposed at {site_label} is stabilizing in S. cerevisiae (yeast lacks metazoan ZYG11B/ZER1; > 20 h).",
+                    self.first_residue, self.penultimate_residue
+                )
+            } else {
+                format!(
+                    "Neo-N-terminus '{}{}' exposed at {site_label} matches a eukaryotic CRL2^ZYG11B/ZER1 Gly/N-degron if generated in vivo; benign for standard in vitro post-purification tag removal, or verify N-terminal stability if cleaved intracellularly.",
+                    self.first_residue, self.penultimate_residue
+                )
+            }
         } else if self.is_gastc_xp_degron() {
             format!(
                 "Neo-N-terminus '{}{}' exposed at {site_label} blocks NatA acetylation and triggers CRL2^ZER1/ZYG11B GASTC/N-degron turnover if generated in vivo; benign for standard in vitro post-purification tag removal, or verify N-terminal stability if cleaved intracellularly.",
@@ -673,7 +710,10 @@ impl NDegronAuditDto {
         }
         let host_lbl = host.display_label();
         if host == EffectiveExpressionHost::Yeast
-            && self.eukaryotic_direct.pathway == NDegronPathway::EukAdoCysOxidationTertiary
+            && matches!(
+                self.eukaryotic_direct.pathway,
+                NDegronPathway::EukAdoCysOxidationTertiary | NDegronPathway::EukCrl2Glycine
+            )
         {
             return None;
         }
@@ -940,9 +980,14 @@ pub const fn classify_eukaryotic_exposed_rule_for_host(
                 Gid4ProlineMotifMatch::P2PrimePro => NDegronRecognitionRule::Gid4ProlineP2Prime,
                 Gid4ProlineMotifMatch::None => match exposed {
                     Residue::G => {
-                        // Timms et al. (2019) Science 365:eaaw4912 CRL2^{ZYG11B/ZER1} Gly/N-degron,
-                        // electrostatically repelled by acidic P2' (Asp/Glu) per Yan et al. (2021) Mol. Cell 81:3262.
-                        if matches!(mature_p2, Some(Residue::D | Residue::E)) {
+                        if is_yeast {
+                            // S. cerevisiae lacks metazoan ZYG11B/ZER1 orthologs: all non-GID4
+                            // Nt-Gly motifs (including M-G-A/D/E and TEV ENLYFQ|G) are stabilizing
+                            // (> 20 h; Varshavsky, PNAS 2024; INV-W1C-NDEGRON-HOST-FIDELITY-5).
+                            NDegronRecognitionRule::YeastStabilizedGly
+                        } else if matches!(mature_p2, Some(Residue::D | Residue::E)) {
+                            // Timms et al. (2019) Science 365:eaaw4912 CRL2^{ZYG11B/ZER1} Gly/N-degron,
+                            // electrostatically repelled by acidic P2' (Asp/Glu) per Yan et al. (2021) Mol. Cell 81:3262.
                             NDegronRecognitionRule::Crl2GlycineAcidicShielded
                         } else {
                             NDegronRecognitionRule::Crl2GlycineDegron
@@ -985,11 +1030,14 @@ pub const fn classify_eukaryotic_exposed_rule(
 #[must_use]
 pub const fn classify_eukaryotic_retained_met_rule(p1_prime: Residue) -> NDegronRecognitionRule {
     match p1_prime {
-        // Kim et al. (2014) / Varshavsky (2024): retained Met-Phi triggers UBR1/2 & NatC.
+        // Kim et al. (2014) / Aksnes et al. (2016) / Varshavsky (2024): NatC co-translationally
+        // acetylates ~60-80% of native folded Met-Phi proteins (`Ac-Met-Phi` conditional Ac/N-degron,
+        // long-lived when shielded; only unacetylated/unstructured Met-Phi faces UBR1/2).
         Residue::L | Residue::F | Residue::W | Residue::Y | Residue::I => {
-            NDegronRecognitionRule::UbrType2Hydrophobic
+            NDegronRecognitionRule::RetainedMetHydrophobicNatC
         }
-        // Timms et al. (2019) / Aksnes et al. (2016): unacetylated basic Met-[R, K] escape NatB/C.
+        // Timms et al. (2019) / Aksnes et al. (2016): unacetylated basic Met-[R, K] escape NatB/C
+        // (non-Type-1 quality control; distinct from exposed UBR1/2 Type-1 basic recognition).
         Residue::R | Residue::K => NDegronRecognitionRule::RetainedMetBasicUnacetylated,
         // Aksnes et al. (2016) / Timms et al. (2019): NatB acetylates ~99% of Met-[D, E, N, Q].
         Residue::D | Residue::E | Residue::N | Residue::Q => {
@@ -1155,6 +1203,14 @@ fn evaluate_met_initiated_n_degron(
         p1_prime: r1,
         p2_prime: mature_p2,
     });
+    let is_yeast = matches!(host, EffectiveExpressionHost::Yeast);
+    let direct_gid4_mode = if is_yeast {
+        // S. cerevisiae Gid4 recognizes broad P1'=Pro / P2'=Pro N-degrons (Chen et al., 2017)
+        // rather than human Dong (2018) S2/S3 binding constraints (`INV-W1C-NDEGRON-HOST-FIDELITY-5`).
+        Gid4ContextMode::EngineeredNeoNTermBroadChen2017
+    } else {
+        Gid4ContextMode::NativeMetInitiatedHumanDong2018
+    };
     let (ecoli_direct, euk_direct) = match map_outcome {
         MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => (
             classify_ecoli_exposed_n_terminus(r1),
@@ -1162,7 +1218,7 @@ fn evaluate_met_initiated_n_degron(
                 r1,
                 mature_p2,
                 mature_p3,
-                Gid4ContextMode::NativeMetInitiatedHumanDong2018,
+                direct_gid4_mode,
                 host,
             )
             .to_outcome(second_ch),
@@ -1179,12 +1235,11 @@ fn evaluate_met_initiated_n_degron(
         }
     };
 
-    // Flush SUMO cleavage exposes `r1` with `mature_p2`/`mature_p3`. When full 4-residue context
-    // is available (`len >= 4`), apply the same Dong (2018) / Chen (2017) rule so identical exposed
-    // mature N-termini remain biochemically consistent across direct and post-SUMO views (while
-    // Frottin-inhibited `Met-[T, V]-Pro` genuinely diverge because flush SUMO removes retained Met1).
-    // On truncated 2-3 aa inputs (`len < 4`), flush SUMO falls back conservatively to Chen (2017).
-    let flush_gid4_mode = if mature_p3.is_some() {
+    // Flush SUMO cleavage exposes `r1` with `mature_p2`/`mature_p3`. For metazoan/unspecified hosts
+    // with full 4-residue context (`len >= 4`), apply Dong (2018) so identical exposed mature
+    // N-termini remain consistent across direct and post-SUMO views; for `Yeast` or truncated
+    // `len < 4` inputs, apply broad Chen (2017) `GID4`.
+    let flush_gid4_mode = if !is_yeast && mature_p3.is_some() {
         Gid4ContextMode::NativeMetInitiatedHumanDong2018
     } else {
         Gid4ContextMode::EngineeredNeoNTermBroadChen2017
@@ -1328,7 +1383,11 @@ fn format_map_retained_recommendation(audit: &NDegronAuditDto) -> String {
     let euk_direct_destab = audit.eukaryotic_direct.tier.is_destabilizing();
     let ecoli_flush_destab = audit.ecoli_post_sumo_flush.tier.is_destabilizing();
     let euk_flush_destab = audit.eukaryotic_post_sumo_flush.tier.is_destabilizing();
-    if euk_direct_destab && audit.eukaryotic_direct.pathway == NDegronPathway::EukUbrType1Basic {
+    let is_natc_met_phi = matches!(p1_ch, 'L' | 'F' | 'W' | 'Y' | 'I')
+        && audit.eukaryotic_direct.tier == NDegronStabilityTier::ContextDependentAcOrGastc;
+    if euk_direct_destab
+        && audit.eukaryotic_direct.pathway == NDegronPathway::EukUnacetylatedMetBasic
+    {
         format!(
             "MAP retains Met1 ({map_prob}% cleavage) before basic P1'='{p1_ch}': unacetylated Met-'{p1_ch}' escapes NatB/NatC acetylation and triggers eukaryotic Met-basic N-degron turnover ({}; stable in E. coli: {}), and flush N-terminal exposure exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}).",
             audit.eukaryotic_direct.estimated_half_life,
@@ -1336,16 +1395,29 @@ fn format_map_retained_recommendation(audit: &NDegronAuditDto) -> String {
             audit.ecoli_post_sumo_flush.estimated_half_life,
             audit.eukaryotic_post_sumo_flush.estimated_half_life
         )
+    } else if is_natc_met_phi && ecoli_flush_destab {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': native Met-'{p1_ch}' is NatC-modulated in eukaryotes (60-80% acetylated Ac-Met-Phi is long-lived when folded, conditional if unstructured; stable in E. coli: {}), while flush N-terminal cleavage would expose primary destabilizing '{p1_ch}' (E. coli: {}, Euk: {}).",
+            audit.ecoli_direct.estimated_half_life,
+            audit.ecoli_post_sumo_flush.estimated_half_life,
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        )
+    } else if is_natc_met_phi {
+        format!(
+            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': native Met-'{p1_ch}' is NatC-modulated in eukaryotes (60-80% acetylated Ac-Met-Phi is long-lived when folded, conditional if unstructured; stable in E. coli: {}), while flush N-terminal cleavage in eukaryotes would expose primary destabilizing '{p1_ch}' ({}).",
+            audit.ecoli_direct.estimated_half_life,
+            audit.eukaryotic_post_sumo_flush.estimated_half_life
+        )
     } else if euk_direct_destab && ecoli_flush_destab {
         format!(
-            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}) and flush N-terminal exposure exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}).",
+            "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}': retained Met-'{p1_ch}' triggers eukaryotic N-degron turnover ({}) and flush N-terminal exposure exposes destabilizing '{p1_ch}' (E. coli: {}, Euk: {}).",
             audit.eukaryotic_direct.estimated_half_life,
             audit.ecoli_post_sumo_flush.estimated_half_life,
             audit.eukaryotic_post_sumo_flush.estimated_half_life
         )
     } else if euk_direct_destab {
         format!(
-            "MAP retains Met1 ({map_prob}% cleavage) before bulky/hydrophobic P1'='{p1_ch}': Met-'{p1_ch}' triggers eukaryotic UBR/NatC degradation ({}; stable in E. coli: {}).",
+            "MAP retains Met1 ({map_prob}% cleavage) before P1'='{p1_ch}': retained Met-'{p1_ch}' triggers eukaryotic N-degron turnover ({}; stable in E. coli: {}).",
             audit.eukaryotic_direct.estimated_half_life, audit.ecoli_direct.estimated_half_life
         )
     } else if ecoli_flush_destab {
@@ -1443,14 +1515,15 @@ mod tests {
             assert!(!audit.tev_3c_gly_ser_scar_rescues);
         }
 
-        // 3. Met-Leu (MAP retained 8% -> Ac-Met-Leu NatC/UBR1 primary hydrophobic in eukaryotes)
+        // 3. Met-Leu (MAP retained 8% -> NatC-modulated Ac-Met-Leu conditional in eukaryotes;
+        //    exposed post-SUMO Leu remains primary destabilizing in both hosts)
         let ml = evaluate_n_degron_audit(&[Residue::M, Residue::L, Residue::A, Residue::G]);
         assert_eq!(ml.map_excision_probability_pct, 8);
         assert_eq!(ml.map_outcome, MapExcisionOutcome::Retained);
         assert_eq!(ml.ecoli_direct.tier, NDegronStabilityTier::Stabilizing);
         assert_eq!(
             ml.eukaryotic_direct.tier,
-            NDegronStabilityTier::DestabilizingPrimary
+            NDegronStabilityTier::ContextDependentAcOrGastc
         );
         assert_eq!(
             ml.ecoli_post_sumo_flush.tier,
@@ -1656,7 +1729,7 @@ mod tests {
             );
             assert_eq!(
                 audit.eukaryotic_direct.pathway,
-                NDegronPathway::EukUbrType1Basic
+                NDegronPathway::EukUnacetylatedMetBasic
             );
             assert!(audit.eukaryotic_direct.tier.is_destabilizing());
             assert!(!audit.eukaryotic_direct.tier.is_primary_or_secondary());
@@ -1709,14 +1782,24 @@ mod tests {
             );
         }
 
-        // Met-Ile: MAP retained, eukaryotic_direct is destabilizing (UBR/NatC Met-Φ), while
-        // ecoli_post_sumo_flush is stabilizing (> 10 h) — must NOT claim flush SUMO is destabilizing in E. coli.
+        // Met-Ile: MAP retained, eukaryotic_direct is NatC-modulated conditional (NOT unconditional
+        // primary), while ecoli_post_sumo_flush is stabilizing (> 10 h) and eukaryotic_post_sumo_flush
+        // is DestabilizingPrimary (exposed Ile).
         let mi = evaluate_n_degron_audit(&[Residue::M, Residue::I, Residue::A, Residue::L]);
         assert_eq!(mi.map_outcome, MapExcisionOutcome::Retained);
-        assert!(mi.eukaryotic_direct.tier.is_destabilizing());
+        assert_eq!(
+            mi.eukaryotic_direct.tier,
+            NDegronStabilityTier::ContextDependentAcOrGastc
+        );
+        assert_eq!(mi.eukaryotic_direct.pathway, NDegronPathway::EukAcNDegron);
+        assert!(!mi.eukaryotic_direct.tier.is_destabilizing());
         assert!(!mi.ecoli_post_sumo_flush.tier.is_destabilizing());
+        assert_eq!(
+            mi.eukaryotic_post_sumo_flush.tier,
+            NDegronStabilityTier::DestabilizingPrimary
+        );
         let mi_rec = mi.recommendation.as_deref().unwrap_or("");
-        assert!(mi_rec.contains("triggers eukaryotic UBR/NatC degradation"));
+        assert!(mi_rec.contains("NatC-modulated"));
         assert!(!mi_rec.contains("flush SUMO cleavage exposes destabilizing"));
     }
 
@@ -1932,5 +2015,181 @@ mod tests {
         assert!(
             cleaved_yeast_projected.contains("GID4") && !cleaved_yeast_projected.contains("GASTC")
         );
+    }
+
+    #[test]
+    fn yeast_lacks_crl2_gly_and_uses_broad_chen2017_gid4() {
+        // 1. S. cerevisiae lacks CRL2^{ZYG11B/ZER1}: Met-Gly-*, TEV ENLYFQ|G (`Gly-Ala-*`),
+        //    and acidic-P2' Met-Gly-[D, E]-* MUST all resolve as Stabilizing / Stable in Yeast
+        //    (never EukCrl2Glycine).
+        for seq in [
+            &[Residue::M, Residue::G, Residue::A, Residue::L][..],
+            &[Residue::G, Residue::A, Residue::L, Residue::V][..],
+            &[Residue::M, Residue::G, Residue::D, Residue::L][..],
+            &[Residue::M, Residue::G, Residue::E, Residue::L][..],
+            &[Residue::G][..],
+        ] {
+            let yeast = evaluate_n_degron_audit_for_host(seq, EffectiveExpressionHost::Yeast);
+            assert_eq!(
+                yeast.eukaryotic_direct.tier,
+                NDegronStabilityTier::Stabilizing
+            );
+            assert_eq!(yeast.eukaryotic_direct.pathway, NDegronPathway::Stable);
+            assert!(!yeast.is_direct_destabilizing_for_host(EffectiveExpressionHost::Yeast));
+            assert!(!yeast.is_glycine_n_degron());
+            assert!(
+                yeast
+                    .eukaryotic_direct
+                    .estimated_half_life
+                    .contains("lacks CRL2")
+            );
+        }
+
+        // 2. Host-agnostic M-G-A-L and TEV-exposed G-A-L projected onto Yeast across ALL 5 public
+        //    `*_for_host(Yeast)` helpers MUST exclude EukCrl2Glycine and never emit CRL2^ZYG11B/ZER1.
+        for (seq, expected_tok) in [
+            (
+                &[Residue::M, Residue::G, Residue::A, Residue::L][..],
+                "M->G:stable",
+            ),
+            (
+                &[Residue::G, Residue::A, Residue::L, Residue::V][..],
+                "G:stable",
+            ),
+        ] {
+            let agnostic = evaluate_n_degron_audit(seq);
+            assert!(agnostic.is_direct_destabilizing_for_host(EffectiveExpressionHost::Mammalian));
+            assert!(!agnostic.is_direct_destabilizing_for_host(EffectiveExpressionHost::Yeast));
+            assert_eq!(
+                agnostic.compact_summary_token_for_host(EffectiveExpressionHost::Yeast),
+                expected_tok
+            );
+            assert!(
+                agnostic
+                    .format_non_cleaved_remediation_for_host(EffectiveExpressionHost::Yeast)
+                    .is_none()
+            );
+            let uninit =
+                agnostic.format_uninitiated_risk_message_for_host(EffectiveExpressionHost::Yeast);
+            assert!(uninit.contains("stabilizing") && !uninit.contains("Gly/N-degron"));
+            let cleaved = agnostic.format_cleaved_neo_nterm_remediation_for_host(
+                Some("TEV"),
+                EffectiveExpressionHost::Yeast,
+            );
+            assert!(cleaved.contains("stabilizing") && !cleaved.contains("Gly/N-degron"));
+        }
+
+        // 3. Yeast uses broad Chen (2017) GID4 (NOT human Dong 2018 S2/S3 restrictions):
+        //    M-P-G-G-W and M-P-K-R-F are GID4 degrons in Yeast, Stabilizing in Mammalian.
+        for seq in [
+            [Residue::M, Residue::P, Residue::G, Residue::G, Residue::W],
+            [Residue::M, Residue::P, Residue::K, Residue::R, Residue::F],
+        ] {
+            let yeast = evaluate_n_degron_audit_for_host(&seq, EffectiveExpressionHost::Yeast);
+            assert_eq!(
+                yeast.eukaryotic_direct.tier,
+                NDegronStabilityTier::Gid4ProlineDegron
+            );
+            assert_eq!(
+                yeast.eukaryotic_direct.pathway,
+                NDegronPathway::EukGid4Proline
+            );
+            assert_eq!(
+                yeast.eukaryotic_post_sumo_flush.tier,
+                NDegronStabilityTier::Gid4ProlineDegron
+            );
+            let mamm = evaluate_n_degron_audit_for_host(&seq, EffectiveExpressionHost::Mammalian);
+            assert_eq!(
+                mamm.eukaryotic_direct.tier,
+                NDegronStabilityTier::Stabilizing
+            );
+        }
+
+        // Yeast M-G-P-L remains GID4 P2'=Pro (Chen 2017), preempting YeastStabilizedGly.
+        let mgp_yeast = evaluate_n_degron_audit_for_host(
+            &[Residue::M, Residue::G, Residue::P, Residue::L],
+            EffectiveExpressionHost::Yeast,
+        );
+        assert_eq!(
+            mgp_yeast.eukaryotic_direct.tier,
+            NDegronStabilityTier::Gid4ProlineDegron
+        );
+        assert_eq!(
+            mgp_yeast.eukaryotic_direct.pathway,
+            NDegronPathway::EukGid4Proline
+        );
+    }
+
+    #[test]
+    fn retained_met_basic_pathway_and_folded_met_phi_vs_exposed_phi_fidelity() {
+        // 1. Retained Met-Arg / Met-Lys -> EukUnacetylatedMetBasic (NEVER EukUbrType1Basic).
+        let mr = evaluate_n_degron_audit(&[Residue::M, Residue::R, Residue::A, Residue::L]);
+        assert_eq!(
+            mr.eukaryotic_direct.pathway,
+            NDegronPathway::EukUnacetylatedMetBasic
+        );
+        assert_eq!(
+            mr.eukaryotic_direct.tier,
+            NDegronStabilityTier::DestabilizingTertiary
+        );
+        assert_eq!(
+            mr.eukaryotic_post_sumo_flush.pathway,
+            NDegronPathway::EukUbrType1Basic
+        );
+        assert_eq!(
+            mr.eukaryotic_post_sumo_flush.tier,
+            NDegronStabilityTier::DestabilizingPrimary
+        );
+
+        // 2. Native retained Met-Phi vs exposed Phi: Met-Leu is ContextDependentAcOrGastc
+        //    (NatC-modulated) and `is_eukaryotic_bare_met_destabilized('L', None) == false`,
+        //    while exposed Leu-* is DestabilizingPrimary (EukUbrType2Hydrophobic, "2-30 min").
+        for (res, ch) in [
+            (Residue::L, 'L'),
+            (Residue::F, 'F'),
+            (Residue::W, 'W'),
+            (Residue::Y, 'Y'),
+            (Residue::I, 'I'),
+        ] {
+            assert!(!NDegronAuditDto::is_eukaryotic_bare_met_destabilized(
+                ch, None
+            ));
+            let met_phi = evaluate_n_degron_audit(&[Residue::M, res, Residue::A, Residue::L]);
+            assert_eq!(
+                met_phi.eukaryotic_direct.tier,
+                NDegronStabilityTier::ContextDependentAcOrGastc
+            );
+            assert_eq!(
+                met_phi.eukaryotic_direct.pathway,
+                NDegronPathway::EukAcNDegron
+            );
+            assert!(!met_phi.eukaryotic_direct.tier.is_destabilizing());
+            assert_eq!(
+                met_phi.eukaryotic_post_sumo_flush.tier,
+                NDegronStabilityTier::DestabilizingPrimary
+            );
+            assert_eq!(
+                met_phi.eukaryotic_post_sumo_flush.pathway,
+                NDegronPathway::EukUbrType2Hydrophobic
+            );
+            assert_eq!(
+                met_phi.eukaryotic_post_sumo_flush.estimated_half_life,
+                "2-30 min"
+            );
+
+            let exposed_phi = evaluate_n_degron_audit(&[res, Residue::A, Residue::L]);
+            assert_eq!(
+                exposed_phi.eukaryotic_direct.tier,
+                NDegronStabilityTier::DestabilizingPrimary
+            );
+            assert_eq!(
+                exposed_phi.eukaryotic_direct.pathway,
+                NDegronPathway::EukUbrType2Hydrophobic
+            );
+            assert_eq!(
+                exposed_phi.eukaryotic_direct.estimated_half_life,
+                "2-30 min"
+            );
+        }
     }
 }

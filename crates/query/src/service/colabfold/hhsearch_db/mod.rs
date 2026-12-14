@@ -621,6 +621,7 @@ fn shortlist_tier2_syncmer_hits<S: VaultStorage>(
         return Vec::new();
     }
 
+    let search_space = view.centroid_search_space().clamped_for_ka();
     let mut comp_bias_buf = Vec::with_capacity(len);
     compute_local_composition_bias(template_residues, &mut comp_bias_buf);
     let eval_ctx = Tier2ShortlistEvalCtx {
@@ -628,8 +629,8 @@ fn shortlist_tier2_syncmer_hits<S: VaultStorage>(
         comp_bias: &comp_bias_buf,
         centroid_arena: view.centroid_arena(),
         q_len_u16: u16::try_from(len).unwrap_or(u16::MAX),
-        db_total_residues: view.header().total_residues.max(1),
-        db_num_seqs: u64::try_from(total_clusters).unwrap_or(u64::MAX).max(1),
+        db_total_residues: search_space.total_residues,
+        db_num_seqs: search_space.num_clusters,
     };
 
     let mut hits = Vec::with_capacity(candidates.len().min(8));
@@ -1022,4 +1023,80 @@ pub(super) fn synthesize_pdb70_ffindex_bundle<S: VaultStorage>(
     )?;
 
     Ok(Pdb70FfindexBundle { files, tier_counts })
+}
+
+#[cfg(test)]
+mod search_space_tests {
+    use crate::reader::search::{HomologSearchParams, VaultSearchExt};
+    use pvault_core::search::{HomologSearchPassMode, compute_karlin_altschul_stats_with_num_seqs};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    #[test]
+    fn hhsearch_db_centroid_search_space_matches_homolog_context_and_excludes_non_centroid_members()
+    {
+        // Build a 1-cluster vault with 10 members (1 centroid + 9 near-identical members)
+        // so all-member `header.total_residues` (~900) is ~10x larger than centroid residues (~90).
+        let base_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH";
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID FAM_TEST\n#=GF AC PF99901\n");
+        for idx in 0..10usize {
+            let mut seq = base_seq.to_owned();
+            if idx > 0 {
+                let mut bytes = seq.into_bytes();
+                bytes[10 + idx] = b'A';
+                seq = String::from_utf8(bytes).expect("utf8");
+            }
+            let _ = writeln!(sto, "SEQ_{idx}/1-{} {seq}", base_seq.len());
+        }
+        sto.push_str("//\n");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault_path = dir.path().join("hhsearch_space.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse stockholm");
+        writer.finish(&vault_path).expect("finish vault");
+
+        let reader =
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open")).expect("reader");
+        let view = reader.index_view();
+        let search_space = view.centroid_search_space().clamped_for_ka();
+
+        assert_eq!(search_space.num_clusters, 1);
+        assert!(
+            search_space.total_residues < view.header().total_residues,
+            "centroid_search_space ({}) must be strictly smaller than all-member header.total_residues ({})",
+            search_space.total_residues,
+            view.header().total_residues
+        );
+
+        // Verify exact KA E-value parity with single-vault `HomologSearchContext::new` (`VaultSearchExt`).
+        let query: Vec<Residue> = base_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("res"))
+            .collect();
+        let params = HomologSearchParams {
+            pass_mode: HomologSearchPassMode::SinglePassFast,
+            ..HomologSearchParams::default()
+        };
+        let hits = reader.search_homologous_clusters_with_params(&query, &params);
+        assert_eq!(hits.len(), 1);
+        let expected_ka = compute_karlin_altschul_stats_with_num_seqs(
+            hits[0].alignment_score,
+            u16::try_from(query.len()).expect("len"),
+            hits[0].centroid_len,
+            search_space.total_residues,
+            search_space.num_clusters,
+        );
+        assert_eq!(
+            hits[0].e_value.to_bits(),
+            expected_ka.e_value.to_bits(),
+            "hhsearch_db centroid_search_space must yield bit-identical KA E-value to HomologSearchContext::new"
+        );
+    }
 }
