@@ -16,7 +16,8 @@ mod pfam_cofactors;
 pub use self::biolip2::{
     BIOLIP2_ARTIFACT_CODES, BIOLIP2_BIOLOGICAL_RESCUE_CODES, COVALENT_GLYCAN_CCD_CODES,
     CcdChemicalRole, CofactorClass, ENDOGENOUS_SUBSTRATE_CCD_CODES, POLYMER_TERMINAL_CAP_CCD_CODES,
-    STANDARD_AND_D_AA_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES, classify_cofactor_hint,
+    POTENTIAL_GLYCAN_SUGAR_CCD_CODES, STANDARD_AND_D_AA_CCD_CODES, WATER_AND_UNKNOWN_CCD_CODES,
+    classify_cofactor_hint,
 };
 pub use self::pfam_cofactors::{
     CofactorEvidenceClass, PFAM_CYTOCHROME_C_FAMILIES, PFAM_OBLIGATE_COFACTOR_FAMILIES,
@@ -722,10 +723,10 @@ impl CofactorCode {
     #[inline]
     #[must_use]
     pub fn chemical_role(&self) -> CcdChemicalRole {
-        if self.is_crystallographic_solvent_or_buffer() {
-            CcdChemicalRole::ArtifactOrSolvent
-        } else if self.is_polymer_terminal_cap() {
+        if self.is_polymer_terminal_cap() {
             CcdChemicalRole::PolymerTerminalCap
+        } else if self.is_crystallographic_solvent_or_buffer() {
+            CcdChemicalRole::ArtifactOrSolvent
         } else if self.is_standard_or_d_amino_acid() {
             CcdChemicalRole::StandardOrDPolymerMonomer
         } else if self.is_biological_cofactor_or_substrate() {
@@ -1019,14 +1020,36 @@ impl CofactorCode {
         self.is_porphyrin_heme() || self.is_non_porphyrin_metal_or_cluster()
     }
 
-    /// Returns `true` if this component code is a canonical covalent post-translational N-/O-glycan
-    /// monosaccharide (`BGC`, `BMA`, `FUC`, `GAL`, `GLC`, `MAN`, `NAG`, `NDG`, `NGA`, `SIA`, `XYP`),
-    /// excluded from small-molecule cofactor validation in `holo_propagate`
-    /// (`INV-D2-PDB-HOLO-COORDINATION-4`).
+    /// Returns `true` if this component code is an obligate covalent N-/O-glycan core/linker
+    /// monosaccharide (`XYP` from [`COVALENT_GLYCAN_CCD_CODES`], plus the three `BioLiP2`-listed
+    /// core anchors `NAG`, `NDG`, `NGA`; `INV-W1B-CCD-ORTHOGONALITY-4`).
+    #[inline]
+    #[must_use]
+    pub fn is_obligate_covalent_glycan(&self) -> bool {
+        COVALENT_GLYCAN_CCD_CODES.binary_search(self).is_ok()
+            || matches!(self.as_str(), "NAG" | "NDG" | "NGA")
+    }
+
+    /// Returns `true` if this component code is a dual-role monosaccharide
+    /// ([`POTENTIAL_GLYCAN_SUGAR_CCD_CODES`] $\subset$ [`ENDOGENOUS_SUBSTRATE_CCD_CODES`]:
+    /// `BGC`, `BMA`, `FUC`, `GAL`, `GLA`, `GLC`, `MAN`, `SIA`) that can occur either as a genuine
+    /// free enzyme/lectin substrate or as a distal branch of a covalent N-/O-glycan
+    /// (`INV-W1B-CCD-ORTHOGONALITY-4`).
+    #[inline]
+    #[must_use]
+    pub fn is_potential_glycan_sugar(&self) -> bool {
+        POTENTIAL_GLYCAN_SUGAR_CCD_CODES.binary_search(self).is_ok()
+    }
+
+    /// Returns `true` if this component code is any of the 12 canonical covalent post-translational
+    /// N-/O-glycan monosaccharides (conservative union of [`Self::is_obligate_covalent_glycan`] and
+    /// [`Self::is_potential_glycan_sugar`]: `BGC`, `BMA`, `FUC`, `GAL`, `GLA`, `GLC`, `MAN`,
+    /// `NAG`, `NDG`, `NGA`, `SIA`, `XYP`), used by bare-code callers lacking `PV3DCOF2` 3D
+    /// chemistry (`INV-D2-PDB-HOLO-COORDINATION-4`, `INV-W1B-CCD-ORTHOGONALITY-4`).
     #[inline]
     #[must_use]
     pub fn is_covalent_glycan_monosaccharide(&self) -> bool {
-        COVALENT_GLYCAN_CCD_CODES.binary_search(self).is_ok()
+        self.is_obligate_covalent_glycan() || self.is_potential_glycan_sugar()
     }
 }
 

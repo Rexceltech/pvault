@@ -11,7 +11,7 @@
 //! - respect for Step 1b mononuclear `K = 4` saturation caps.
 
 use super::cys_metal::IndexedCys;
-use super::dto::{CysRedoxState, HseSapInput};
+use super::dto::{ApoMetalTrilaterationMode, CysRedoxState, HseSapInput};
 use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, dist_sq};
 use crate::state3di::resolve_residue_cb;
@@ -144,6 +144,9 @@ pub(super) fn run_dense_metallothionein_thiolate_cage_step(
     cys_entries: &[IndexedCys],
     commit: &mut ThiolateClusterCommit<'_>,
 ) {
+    if input.apo_metal_trilateration_mode != ApoMetalTrilaterationMode::Enabled {
+        return;
+    }
     let len = input.atoms.len().min(seq.len());
     let cages = pvault_core::prosite::detect_dense_cys_thiolate_cages(&seq[..len]);
     if cages.is_empty() {

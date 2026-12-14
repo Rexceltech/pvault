@@ -532,6 +532,7 @@ pub(super) enum MetalValenceDecision {
     CoAssistedHeavyAtom = 3,
     SyntheticFallbackDefer = 4,
     RejectedCrystalSalt = 5,
+    AlkalineEarthBackboneCandidate = 6,
 }
 const _: () = assert!(core::mem::size_of::<Option<MetalValenceDecision>>() == 1);
 
@@ -542,6 +543,16 @@ struct ResolvedLigandSite<'a> {
     originally_empty_contacts: bool,
 }
 
+struct ResolvedP3dSites<'a> {
+    sites: Vec<ResolvedLigandSite<'a>>,
+    glycan_core_sites: Vec<Cow<'a, [u16]>>,
+}
+
+/// Squared $C_\beta\text{–}C_\beta$ distance ceiling (`10.0 Å`) from the pocket contact centroid
+/// to a polymer-continuous template `N-X-[S/T]` (`X != Pro`) N-glycosylation sequon `Asn`
+/// (`INV-W1B-CCD-ORTHOGONALITY-4`).
+const GLYCAN_SEQUON_CENTROID_MAX_DIST_SQ: f32 = 10.0 * 10.0;
+
 #[inline]
 #[must_use]
 pub(crate) fn is_crystallographic_buffer_sugar(code: CofactorCode) -> bool {
@@ -550,19 +561,22 @@ pub(crate) fn is_crystallographic_buffer_sugar(code: CofactorCode) -> bool {
         .is_ok()
 }
 
+/// Returns `true` for obligate covalent N-/O-glycan core/linker monosaccharides (`XYP`, `NAG`,
+/// `NDG`, `NGA`) and the canonical eukaryotic N-glycan core $\beta$-1,4-mannose branch point (`BMA`).
 #[inline]
-fn is_excluded_glycan_or_buffer_sugar(code: CofactorCode) -> bool {
-    code.is_covalent_glycan_monosaccharide() || is_crystallographic_buffer_sugar(code)
+fn is_glycan_core_marker(code: CofactorCode) -> bool {
+    code.is_obligate_covalent_glycan() || code.as_str() == "BMA"
 }
 
 /// Shared SSOT predicate (`INV-W9B-3`, `B2`): returns `true` iff `code` is a genuine bound
 /// synthetic small-molecule drug/inhibitor ligand occupying a binding pocket, strictly excluding
-/// covalent N/O-linked glycan monosaccharides and crystallographic buffer sugars (`FRU`, `TRE`).
+/// obligate covalent N/O-linked glycan monosaccharides and crystallographic buffer sugars (`FRU`, `TRE`).
 #[inline]
 #[must_use]
 pub(crate) fn is_genuine_small_molecule_inhibitor(code: CofactorCode) -> bool {
     code.classify_cofactor() == Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
-        && !is_excluded_glycan_or_buffer_sugar(code)
+        && !code.is_obligate_covalent_glycan()
+        && !is_crystallographic_buffer_sugar(code)
 }
 
 #[inline]
@@ -575,14 +589,147 @@ fn is_audit_cofactor_class(class: CofactorClass) -> bool {
     class != CofactorClass::SmallMoleculeLigandOrInhibitor
 }
 
+/// Returns `true` iff `code` is a biological organic non-heme cofactor permitted to co-assist
+/// catalytic metal ions (`ATP`/`ADP`/`GTP`/`GDP`/coenzymes), strictly excluding all covalent and
+/// potential glycan monosaccharides (`INV-W1B-CCD-ORTHOGONALITY-4`).
 #[inline]
-pub(super) fn is_organic_non_heme_cofactor(code: CofactorCode) -> bool {
+pub(super) fn is_metal_coassist_organic_cofactor(code: CofactorCode) -> bool {
     code.classify_cofactor()
         .is_some_and(is_audit_cofactor_class)
-        && !is_excluded_glycan_or_buffer_sugar(code)
+        && !code.is_covalent_glycan_monosaccharide()
+        && !is_crystallographic_buffer_sugar(code)
         && !is_colocalized_molybdopterin_mo_center(code)
         && pvault_3d::MetalClass::from_code(code).is_none()
         && !code.is_porphyrin_heme()
+}
+
+/// Returns `true` iff `code` is a standalone organic non-heme candidate (including dual-role
+/// monosaccharides gated downstream by [`is_excluded_site_sugar_3d`], while excluding obligate
+/// covalent glycans, `BMA`, and crystallographic buffer sugars `FRU`/`TRE`).
+#[inline]
+fn is_standalone_organic_non_heme_candidate(code: CofactorCode) -> bool {
+    code.classify_cofactor()
+        .is_some_and(is_audit_cofactor_class)
+        && !is_glycan_core_marker(code)
+        && !is_crystallographic_buffer_sugar(code)
+        && !is_colocalized_molybdopterin_mo_center(code)
+        && pvault_3d::MetalClass::from_code(code).is_none()
+        && !code.is_porphyrin_heme()
+}
+
+struct SiteSugarGateCtx<'a> {
+    code: CofactorCode,
+    chemistry: RawLigandChemistryDesc,
+    contact_atoms: &'a [u16],
+    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    template_residues: &'a [Residue],
+    canon_gaps: &'a [pvault_core::types::PolymerGapRun],
+    glycan_core_sites: &'a [Cow<'a, [u16]>],
+    ca_blocks: Option<&'a [pvault_3d::state3di::CaBlockAabb]>,
+}
+
+/// Returns `true` iff `contact_atoms` directly contact or sit within `<= 10.0 Å` $C_\beta$
+/// centroid distance of any polymer-continuous template `N-X-[S/T]` (`X != Pro`) N-glycosylation
+/// sequon `Asn` (Marshall 1972; gap-aware per `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+/// Fails closed (`true`) when `contact_atoms` is empty or coordinates are non-finite.
+fn is_near_polymer_continuous_nglyc_sequon(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    template_residues: &[Residue],
+    canon_gaps: &[pvault_core::types::PolymerGapRun],
+    contact_atoms: &[u16],
+) -> bool {
+    if contact_atoms.is_empty() {
+        return true;
+    }
+    let mut c_sum = [0.0f64; 3];
+    let mut valid = 0u32;
+    for &raw_a in contact_atoms {
+        let Some(atom) = atoms0.get(usize::from(raw_a)) else {
+            return true;
+        };
+        let cb = pvault_3d::state3di::resolve_residue_cb(atom);
+        if !pvault_3d::math::is_finite_xyz(cb) {
+            return true;
+        }
+        c_sum[0] += f64::from(cb[0]);
+        c_sum[1] += f64::from(cb[1]);
+        c_sum[2] += f64::from(cb[2]);
+        valid = valid.saturating_add(1);
+    }
+    if valid == 0 {
+        return true;
+    }
+    let inv = 1.0 / f64::from(valid);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Centroid of finite f32 protein coordinates fits cleanly in finite f32"
+    )]
+    let centroid = [
+        (c_sum[0] * inv) as f32,
+        (c_sum[1] * inv) as f32,
+        (c_sum[2] * inv) as f32,
+    ];
+    if !pvault_3d::math::is_finite_xyz(centroid) {
+        return true;
+    }
+    let len = atoms0.len().min(template_residues.len());
+    for i in 0..len.saturating_sub(2) {
+        if template_residues[i] != Residue::N
+            || template_residues[i + 1] == Residue::P
+            || !matches!(template_residues[i + 2], Residue::S | Residue::T)
+        {
+            continue;
+        }
+        if pvault_core::types::has_gap_run_at_slice(canon_gaps, i + 1)
+            || pvault_core::types::has_gap_run_at_slice(canon_gaps, i + 2)
+        {
+            continue;
+        }
+        if contact_atoms.iter().any(|&a| usize::from(a) == i) {
+            return true;
+        }
+        let asn_cb = pvault_3d::state3di::resolve_residue_cb(&atoms0[i]);
+        if pvault_3d::math::is_finite_xyz(asn_cb)
+            && dist_sq(asn_cb, centroid) <= GLYCAN_SEQUON_CENTROID_MAX_DIST_SQ
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed 5-condition biophysical gate distinguishing genuine non-covalent monosaccharide
+/// enzyme/lectin substrate pockets (`GLC`, `GAL`, `MAN`, `FUC`, `SIA`, `BGC`, `GLA`) from covalent
+/// or distal N-/O-glycan tree residues (`INV-W1B-CCD-ORTHOGONALITY-4`).
+fn is_excluded_site_sugar_3d(ctx: &SiteSugarGateCtx<'_>) -> bool {
+    if is_glycan_core_marker(ctx.code) || is_crystallographic_buffer_sugar(ctx.code) {
+        return true;
+    }
+    if !ctx.code.is_potential_glycan_sugar() {
+        return false;
+    }
+    if ctx.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
+        || ctx.chemistry.is_covalent_link()
+        || ctx.contact_atoms.len() < HETEROMER_ORGANIC_MIN_MAPPED_CONTACTS
+    {
+        return true;
+    }
+    if ctx.glycan_core_sites.iter().any(|core_atoms| {
+        sites_spatially_colocalized(ctx.atoms0, ctx.contact_atoms, core_atoms.as_ref())
+    }) {
+        return true;
+    }
+    if is_near_polymer_continuous_nglyc_sequon(
+        ctx.atoms0,
+        ctx.template_residues,
+        ctx.canon_gaps,
+        ctx.contact_atoms,
+    ) {
+        return true;
+    }
+    let contact_usize: Vec<usize> = ctx.contact_atoms.iter().map(|&a| usize::from(a)).collect();
+    let mean_ca = compute_alkaline_mean_ca_neighbors_10a(ctx.atoms0, &contact_usize, ctx.ca_blocks);
+    !mean_ca.is_finite() || mean_ca < pvault_3d::ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A
 }
 
 #[inline]
@@ -613,6 +760,13 @@ pub(super) fn classify_metal_valence(
     if code.is_alkaline_earth_cation() || code.is_redox_manganese_metal() {
         if chem.donor_atom_count >= 3 && primary_sc >= 2 {
             return MetalValenceDecision::VerifiedHeavyAtom;
+        }
+        if code.is_alkaline_earth_cation()
+            && chem.donor_atom_count >= 3
+            && chem.his_asp_glu_donors >= 1
+            && chem.has_backbone_donor()
+        {
+            return MetalValenceDecision::AlkalineEarthBackboneCandidate;
         }
         if co_assisted && chem.donor_atom_count >= 1 {
             return MetalValenceDecision::CoAssistedHeavyAtom;
@@ -825,13 +979,33 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
         return PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
     }
     let has_non_inhibitor_organic = entries.iter().any(|e| {
-        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
+        is_metal_coassist_organic_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
+    let glycan_core_sites: Vec<Cow<'_, [u16]>> = entries
+        .iter()
+        .filter(|e| is_glycan_core_marker(e.code) && !e.contact_positions.is_empty())
+        .map(|e| Cow::Borrowed(e.contact_positions.as_ref()))
+        .collect();
+    let active = p3d.active_3d_residues();
+    let template_res = &active[..p3d.atoms0.len().min(active.len())];
+    let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
+        p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+        p3d.atoms0.len(),
+    );
     let mut has_bio_holo = false;
     let mut has_inhibitor = false;
     for e in &entries {
-        if is_excluded_glycan_or_buffer_sugar(e.code)
-            || !passes_chain_local_contact_dist(e.chemistry)
+        if !passes_chain_local_contact_dist(e.chemistry)
+            || is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+                code: e.code,
+                chemistry: e.chemistry,
+                contact_atoms: e.contact_positions.as_ref(),
+                atoms0: &p3d.atoms0,
+                template_residues: template_res,
+                canon_gaps: &canon_gaps,
+                glycan_core_sites: &glycan_core_sites,
+                ca_blocks: None,
+            })
         {
             continue;
         }
@@ -908,12 +1082,32 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
         return fallback_from_target_cov();
     }
     let has_non_inhibitor_organic = entries.iter().any(|e| {
-        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
+        is_metal_coassist_organic_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
+    let glycan_core_sites: Vec<Cow<'_, [u16]>> = entries
+        .iter()
+        .filter(|e| is_glycan_core_marker(e.code) && !e.contact_positions.is_empty())
+        .map(|e| Cow::Borrowed(e.contact_positions.as_ref()))
+        .collect();
+    let active = p3d.active_3d_residues();
+    let template_res = &active[..p3d.atoms0.len().min(active.len())];
+    let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
+        p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+        p3d.atoms0.len(),
+    );
     let mut outcome = TemplateHoloOverlapOutcome::None;
     for e in &entries {
-        if is_excluded_glycan_or_buffer_sugar(e.code)
-            || !passes_chain_local_contact_dist(e.chemistry)
+        if !passes_chain_local_contact_dist(e.chemistry)
+            || is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+                code: e.code,
+                chemistry: e.chemistry,
+                contact_atoms: e.contact_positions.as_ref(),
+                atoms0: &p3d.atoms0,
+                template_residues: template_res,
+                canon_gaps: &canon_gaps,
+                glycan_core_sites: &glycan_core_sites,
+                ca_blocks: None,
+            })
             || is_genuine_small_molecule_inhibitor(e.code)
         {
             continue;
@@ -953,7 +1147,7 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     holo_ctx: &'a PrecomputedCluster3d,
     bio_cofactors: &[CofactorCode],
     target_acc: Option<&[u8; 16]>,
-) -> Option<Vec<ResolvedLigandSite<'a>>> {
+) -> Option<ResolvedP3dSites<'a>> {
     let chain_id = holo_ctx.chain_id();
     let p3d_view = p3d.index_view();
     let chain_entry = p3d_view.chain_entry(chain_id)?;
@@ -988,8 +1182,11 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     let slice_end = slice_start.saturating_add(atoms_len);
 
     let mut sites = Vec::with_capacity(bio_cofactors.len());
+    let mut glycan_core_sites: Vec<Cow<'a, [u16]>> = Vec::new();
     for entry in entries {
-        if !bio_cofactors.contains(&entry.code) {
+        let is_core_marker = is_glycan_core_marker(entry.code);
+        let in_bio = bio_cofactors.contains(&entry.code);
+        if !in_bio && !is_core_marker {
             continue;
         }
         let originally_empty = entry.contact_positions.is_empty();
@@ -1027,14 +1224,22 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
                 atoms = Cow::Owned(in_seg);
             }
         }
-        sites.push(ResolvedLigandSite {
-            code: entry.code,
-            chemistry: entry.chemistry,
-            atoms,
-            originally_empty_contacts: originally_empty,
-        });
+        if is_core_marker && !atoms.is_empty() {
+            glycan_core_sites.push(atoms.clone());
+        }
+        if in_bio {
+            sites.push(ResolvedLigandSite {
+                code: entry.code,
+                chemistry: entry.chemistry,
+                atoms,
+                originally_empty_contacts: originally_empty,
+            });
+        }
     }
-    Some(sites)
+    Some(ResolvedP3dSites {
+        sites,
+        glycan_core_sites,
+    })
 }
 
 fn resolve_ligand_sites<'a>(
@@ -1042,7 +1247,7 @@ fn resolve_ligand_sites<'a>(
     p3d_opt: Option<&'a StructureVaultReader>,
     bio_cofactors: &[CofactorCode],
     proj: &AtomConstructProjection,
-) -> Vec<ResolvedLigandSite<'a>> {
+) -> ResolvedP3dSites<'a> {
     let atoms_len = holo_ctx.atoms0.len();
     let target_acc = (!holo_ctx.resolved_3d.ref_segments.is_empty())
         .then(|| {
@@ -1051,10 +1256,10 @@ fn resolve_ligand_sites<'a>(
         .flatten();
 
     if let Some(p3d) = p3d_opt
-        && let Some(sites) =
+        && let Some(resolved) =
             try_resolve_p3d_cof2_sites(p3d, holo_ctx, bio_cofactors, target_acc.as_ref())
     {
-        return sites;
+        return resolved;
     }
 
     // Legacy synthetic fallback strictly for `p3d_opt.is_none()`, in-memory mutated fixtures, or
@@ -1095,7 +1300,10 @@ fn resolve_ligand_sites<'a>(
             });
         }
     }
-    out
+    ResolvedP3dSites {
+        sites: out,
+        glycan_core_sites: Vec::new(),
+    }
 }
 
 /// Extracts primary-template `PV3DCOF2` codes and atom contacts strictly belonging to
@@ -1114,7 +1322,7 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     p3d_reader: &StructureVaultReader<S>,
     p3d_ctx: &PrecomputedCluster3d,
 ) -> Option<(Vec<CofactorCode>, Vec<u16>)> {
-    let sites = try_resolve_p3d_cof2_sites(
+    let resolved = try_resolve_p3d_cof2_sites(
         p3d_reader,
         p3d_ctx,
         &p3d_ctx.resolved_3d.bound_cofactors,
@@ -1122,7 +1330,7 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     )?;
     let mut accepted_codes = Vec::new();
     let mut contacts = Vec::new();
-    for site in sites {
+    for site in resolved.sites {
         let is_thiolate_imidazole_or_heme = site.code.is_porphyrin_heme()
             || (site.code.is_non_porphyrin_metal_or_cluster()
                 && !site.code.is_alkaline_earth_cation());
@@ -1171,6 +1379,7 @@ struct SiteEvalEnv<'a> {
     redox_ctx: SecretoryRedoxContext,
     chi_frame: Option<&'a pvault_3d::nerf::AnchoredTorsionFrame>,
     canon_gaps: &'a [pvault_core::types::PolymerGapRun],
+    glycan_core_sites: &'a [Cow<'a, [u16]>],
     is_heteromeric_assembly1: bool,
     census: Option<&'a SameAccessionCofactorCensus>,
     ca_blocks: std::cell::OnceCell<Vec<pvault_3d::state3di::CaBlockAabb>>,
@@ -1390,6 +1599,36 @@ fn tally_query_metal_donors(
     }
 }
 
+fn wire_site_alkaline_carbonyl_donors(
+    env: &SiteEvalEnv<'_>,
+    tpl_non_alk: &[usize],
+    tpl_alk_anchors: &[usize],
+    ms: &mut pvault_3d::MetalShellGeometrySummary,
+    qry_alk_donors: &mut Vec<usize>,
+) {
+    let mut tpl_carb = Vec::new();
+    ms.template_backbone_carbonyl_donors =
+        pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
+            env.atoms0,
+            tpl_non_alk,
+            tpl_alk_anchors,
+            &mut tpl_carb,
+        );
+    let qry_carb_cands: Vec<usize> = tpl_carb
+        .iter()
+        .copied()
+        .filter(|&a_idx| env.proj.atom_to_construct_usize(a_idx).is_some())
+        .collect();
+    let mut qry_carb = Vec::new();
+    ms.query_backbone_carbonyl_donors = pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
+        env.atoms0,
+        &qry_carb_cands,
+        qry_alk_donors,
+        &mut qry_carb,
+    );
+    qry_alk_donors.extend_from_slice(&qry_carb);
+}
+
 fn compute_site_stats(
     atoms: &[u16],
     env: &SiteEvalEnv<'_>,
@@ -1399,6 +1638,8 @@ fn compute_site_stats(
     let (mut t_cys, mut q_cys, mut q_heme, mut mapped, mut exact) = (0, 0, 0, 0, 0);
     let mut has_unpaired_cys = false;
     let mut donor_idx = QueryMetalDonorIndices::default();
+    let mut tpl_alk_anchors: Vec<usize> = Vec::new();
+    let mut tpl_non_alk: Vec<usize> = Vec::new();
     let mut mapped_q = Vec::with_capacity(atoms.len());
 
     for &raw_a in atoms {
@@ -1417,6 +1658,13 @@ fn compute_site_stats(
             t_cys += 1;
         }
         tally_template_metal_donors(&mut ms, t_res, is_ss);
+        if need_alkaline_burial {
+            if pvault_3d::MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
+                tpl_alk_anchors.push(a_idx);
+            } else {
+                tpl_non_alk.push(a_idx);
+            }
+        }
         if let Some(q_idx) = env.proj.atom_to_construct_usize(a_idx)
             && let Some(&q_res) = env.construct_residues.get(q_idx)
         {
@@ -1436,6 +1684,15 @@ fn compute_site_stats(
                 q_heme += 1;
             }
         }
+    }
+    if need_alkaline_burial {
+        wire_site_alkaline_carbonyl_donors(
+            env,
+            &tpl_non_alk,
+            &tpl_alk_anchors,
+            &mut ms,
+            &mut donor_idx.alk,
+        );
     }
     ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
         .with_transition(has_compact_3donor_shell(env.atoms0, &donor_idx.trans))
@@ -1563,10 +1820,22 @@ fn evaluate_organic_sites(
 ) -> Vec<usize> {
     let mut validated_coassist_organic_indices = Vec::new();
     for (idx, site) in sites.iter().enumerate() {
-        if !is_organic_non_heme_cofactor(site.code) {
+        if !is_standalone_organic_non_heme_candidate(site.code) {
             continue;
         }
         if !passes_chain_local_contact_dist(site.chemistry) {
+            continue;
+        }
+        if is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: site.code,
+            chemistry: site.chemistry,
+            contact_atoms: site.atoms.as_ref(),
+            atoms0: env.atoms0,
+            template_residues: env.template_residues,
+            canon_gaps: env.canon_gaps,
+            glycan_core_sites: env.glycan_core_sites,
+            ca_blocks: env.ca_blocks_if_large(),
+        }) {
             continue;
         }
         if let Some(census) = env.census
@@ -1597,7 +1866,9 @@ fn evaluate_organic_sites(
             || env.redox_ctx != SecretoryRedoxContext::OxidizingSecretory
             || !st.has_unpaired_template_cys;
         if st.passes_organic() && gtp_ok && gsh_ok {
-            validated_coassist_organic_indices.push(idx);
+            if is_metal_coassist_organic_cofactor(site.code) {
+                validated_coassist_organic_indices.push(idx);
+            }
             accepted.push(AcceptedSite {
                 site_idx: idx,
                 code: site.code,
@@ -2115,7 +2386,7 @@ fn validate_direct_template_cofactors_scoped(
         .filter(|c| {
             if let Some(tc) = spec.target_code
                 && *c != tc
-                && !is_organic_non_heme_cofactor(*c)
+                && !is_metal_coassist_organic_cofactor(*c)
             {
                 return false;
             }
@@ -2128,7 +2399,8 @@ fn validate_direct_template_cofactors_scoped(
                 return false;
             }
             c.classify_cofactor().is_some_and(is_audit_cofactor_class)
-                && !is_excluded_glycan_or_buffer_sugar(*c)
+                && !is_glycan_core_marker(*c)
+                && !is_crystallographic_buffer_sugar(*c)
         })
         .collect();
     if bio_cofactors.is_empty()
@@ -2148,8 +2420,8 @@ fn validate_direct_template_cofactors_scoped(
         owned_proj = AtomConstructProjection::<Construct>::build(holo_ctx, construct_residues);
         &owned_proj
     };
-    let mut sites = resolve_ligand_sites(holo_ctx, spec.p3d_opt, &bio_cofactors, proj);
-    if sites.is_empty() {
+    let mut resolved = resolve_ligand_sites(holo_ctx, spec.p3d_opt, &bio_cofactors, proj);
+    if resolved.sites.is_empty() {
         return out;
     }
 
@@ -2177,15 +2449,16 @@ fn validate_direct_template_cofactors_scoped(
         redox_ctx: spec.redox_ctx,
         chi_frame,
         canon_gaps: &canon_gaps,
+        glycan_core_sites: &resolved.glycan_core_sites,
         is_heteromeric_assembly1,
         census: spec.census,
         ca_blocks: std::cell::OnceCell::new(),
     };
-    let (mut accepted, _) = evaluate_resolved_sites(&mut sites, &env);
+    let (mut accepted, _) = evaluate_resolved_sites(&mut resolved.sites, &env);
     if let Some(tc) = spec.target_code {
         accepted.retain(|a| a.code == tc);
     }
-    finalize_accepted_sites(&sites, &accepted, &env, &mut out);
+    finalize_accepted_sites(&resolved.sites, &accepted, &env, &mut out);
     out
 }
 
@@ -2908,13 +3181,21 @@ fn scan_sibling_chain_ligands(
         return;
     }
     let has_non_inhibitor_organic = soa.chain_ligand_entries_iter(c_idx).any(|e| {
-        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
+        is_metal_coassist_organic_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
+    let has_glycan_core = soa
+        .chain_ligand_entries_iter(c_idx)
+        .any(|e| is_glycan_core_marker(e.code));
     let mut cached_gap_runs: Option<&[pvault_core::types::PolymerGapRun]> = None;
     for lig in soa.chain_ligand_entries_iter(c_idx) {
-        if is_excluded_glycan_or_buffer_sugar(lig.code)
-            || !passes_chain_local_contact_dist(lig.chemistry)
-        {
+        let excluded_sugar = is_glycan_core_marker(lig.code)
+            || is_crystallographic_buffer_sugar(lig.code)
+            || (lig.code.is_potential_glycan_sugar()
+                && (has_glycan_core
+                    || lig.chemistry.is_covalent_link()
+                    || lig.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
+                    || lig.contact_positions.len() < HETEROMER_ORGANIC_MIN_MAPPED_CONTACTS));
+        if excluded_sugar || !passes_chain_local_contact_dist(lig.chemistry) {
             continue;
         }
         if is_genuine_small_molecule_inhibitor(lig.code) {

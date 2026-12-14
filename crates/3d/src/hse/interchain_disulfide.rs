@@ -2,12 +2,14 @@
 //!
 //! Evaluates covalent `Cys A ↔ Cys B` bridges across paired experimental biological-assembly
 //! chains already transformed into a common 3D coordinate frame using Engh & Huber (1991) /
-//! Petersen et al. (1999) `SG–SG` (`[1.40..=2.55] Å`) and `Cβ–Cβ` (`<= 4.50 Å`) covalent bond
+//! Petersen et al. (1999) `SG–SG` (`[1.70..=2.55] Å` direct, `[1.50..=2.95] Å` convergent fallback
+//! with `CB–SG–SG` bond-angle and `χ3` dihedral validation) and `Cβ–Cβ` (`<= 4.50 Å`) covalent bond
 //! physics behind a linear `7.50 Å` AABB prefilter.
 
 use super::cys_metal::{DisulfidePairingPass, IndexedCys};
 use super::disulfide_geom::{
-    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
+    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, DisulfidePairRankKey,
+    evaluate_cys_pair_geometry,
 };
 use super::dto::DISULFIDE_SG_CA_MAX_A;
 use super::is_mask_set;
@@ -96,7 +98,7 @@ pub fn mark_interchain_3d_disulfide_pair(
     let mut used_a = vec![false; cys_a.len()];
     let mut used_b = vec![false; cys_b.len()];
     let mut matched_pairs = 0usize;
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    let mut candidates: Vec<(DisulfidePairRankKey, usize, usize)> = Vec::new();
 
     for pass in [
         DisulfidePairingPass::SgBacked,
@@ -132,12 +134,12 @@ pub fn mark_interchain_3d_disulfide_pair(
                     CysPairSeparation::Interchain,
                     CryoEmTwilightPolicy::StrictCutoffOnly,
                 ) {
-                    candidates.push((geom.rank_dist_a, ia, ib));
+                    candidates.push((geom.rank_key(), ia, ib));
                 }
             }
         }
         candidates.sort_by(|x, y| {
-            x.0.total_cmp(&y.0)
+            x.0.cmp(&y.0)
                 .then_with(|| cys_a[x.1].atom_idx.cmp(&cys_a[y.1].atom_idx))
                 .then_with(|| cys_b[x.2].atom_idx.cmp(&cys_b[y.2].atom_idx))
         });

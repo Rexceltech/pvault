@@ -2940,3 +2940,353 @@ fn wave12_first_shell_verify_fails_closed_without_authentic_sidechain_chis() {
         &[3],
     ));
 }
+
+#[test]
+fn wave1b_disulfide_cosine_normalization_at_0_25_boundary_and_degenerate_cb() {
+    use crate::hse::{
+        CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
+    };
+
+    // Place CA_a at (0,0,0), CA_b at (5.80,0,0) so d_CA = 5.80 A.
+    // Residue B points strongly inward along -x: CB_b = (5.80 - 1.521, 0, 0) = (4.279, 0, 0),
+    // so proj_b_cos = -1.0 < 0.25.
+    // Residue A has |CB_a - CA_a| = 1.521 A at angle theta from +x axis:
+    //   - At theta = 102 deg: cos(102 deg) = -0.2079 > -0.25 (MUST PASS dimensionless check!),
+    //     whereas the old unnormalized dot product was 1.521 * (-0.2079) = -0.3162 < -0.25!
+    //     Check d_CB = sqrt((4.279 - 1.521*cos(102))^2 + (1.521*sin(102))^2) = 4.83 A <= 5.15
+    //     and d_CB = 4.83 <= d_CA - 0.15 = 5.65 A!
+    //   - At theta = 106 deg: cos(106 deg) = -0.2756 < -0.25 (MUST FAIL!).
+    let mk_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.0, ca[1] + 0.8, ca[2]],
+        ca,
+        c: [ca[0] + 1.0, ca[1] - 0.8, ca[2]],
+        o: [ca[0] + 1.8, ca[1] - 0.8, ca[2]],
+        cb,
+    };
+    let atom_b = mk_atom([5.80, 0.0, 0.0], [5.80 - 1.521, 0.0, 0.0]);
+    let cb_at_deg = |deg: f32| {
+        let rad = deg.to_radians();
+        [1.521 * rad.cos(), 1.521 * rad.sin(), 0.0]
+    };
+
+    let a_102 = mk_atom([0.0, 0.0, 0.0], cb_at_deg(102.0));
+    let v_102 = evaluate_cys_pair_geometry(
+        &a_102,
+        &atom_b,
+        None,
+        None,
+        CysPairSeparation::Intrachain { effective_sep: 6 },
+        CryoEmTwilightPolicy::AllowOver2_2A,
+    );
+    assert!(
+        matches!(
+            v_102,
+            CysPairGeometryVerdict::CryoEmTwilightAmbiguous { .. }
+        ),
+        "cos(102 deg) = -0.208 > -0.25 must pass dimensionless twilight check, got {v_102:?}"
+    );
+
+    let a_106 = mk_atom([0.0, 0.0, 0.0], cb_at_deg(106.0));
+    let v_106 = evaluate_cys_pair_geometry(
+        &a_106,
+        &atom_b,
+        None,
+        None,
+        CysPairSeparation::Intrachain { effective_sep: 6 },
+        CryoEmTwilightPolicy::AllowOver2_2A,
+    );
+    assert_eq!(
+        v_106,
+        CysPairGeometryVerdict::NotDisulfide,
+        "cos(106 deg) = -0.276 < -0.25 must fail twilight check"
+    );
+
+    // Degenerate zero-length CA == CB must fail closed (not yield proj_cos = 0.0 > -0.25).
+    let a_degen = mk_atom([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    let v_degen = evaluate_cys_pair_geometry(
+        &a_degen,
+        &atom_b,
+        None,
+        None,
+        CysPairSeparation::Intrachain { effective_sep: 6 },
+        CryoEmTwilightPolicy::AllowOver2_2A,
+    );
+    assert_eq!(
+        v_degen,
+        CysPairGeometryVerdict::NotDisulfide,
+        "Degenerate CA == CB must fail closed in twilight convergence check"
+    );
+}
+
+#[test]
+fn wave1b_disulfide_heavy_atom_cb_sg_sg_angle_and_chi3_validation() {
+    use crate::hse::{
+        CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, DisulfideEvidenceKind,
+        evaluate_cys_pair_geometry,
+    };
+
+    // Place SG_a at (0, 0, 0), SG_b at (2.033, 0, 0) (ideal Petersen 1999 bond length).
+    // Place CB_a at angle theta_a from +x (SG_a -> SG_b), length d_CS = 1.81 A in the xy plane,
+    // and CB_b at angle theta_b from -x (SG_b -> SG_a), rotated around x by dihedral chi3_deg.
+    let eval_with_angles = |theta_a_deg: f32, theta_b_deg: f32, chi3_deg: f32| {
+        let sg_a = [0.0_f32, 0.0, 0.0];
+        let sg_b = [2.033_f32, 0.0, 0.0];
+        let d_cs = 1.81_f32;
+        let ta = theta_a_deg.to_radians();
+        let tb = theta_b_deg.to_radians();
+        let chi = chi3_deg.to_radians();
+        let cb_a = [d_cs * ta.cos(), d_cs * ta.sin(), 0.0];
+        let r_b = d_cs * tb.sin();
+        let cb_b = [sg_b[0] - d_cs * tb.cos(), r_b * chi.cos(), r_b * chi.sin()];
+        // Place CA outward from CB by 1.52 A so backbone distances stay within [3.0, 6.5] A.
+        let ca_a = [cb_a[0] - 0.8, cb_a[1] + 1.2, cb_a[2]];
+        let ca_b = [
+            cb_b[0] + 0.8,
+            cb_b[1] + 1.2 * chi.cos(),
+            cb_b[2] + 1.2 * chi.sin(),
+        ];
+        let mk = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+            n: [ca[0] - 1.0, ca[1] + 0.5, ca[2]],
+            ca,
+            c: [ca[0] + 1.0, ca[1] - 0.5, ca[2]],
+            o: [ca[0] + 1.8, ca[1] - 0.5, ca[2]],
+            cb,
+        };
+        let a = mk(ca_a, cb_a);
+        let b = mk(ca_b, cb_b);
+        evaluate_cys_pair_geometry(
+            &a,
+            &b,
+            Some(sg_a),
+            Some(sg_b),
+            CysPairSeparation::Intrachain { effective_sep: 8 },
+            CryoEmTwilightPolicy::StrictCutoffOnly,
+        )
+    };
+
+    // 1. Canonical Petersen (1999) LH (-87 deg) and RH (+97 deg) disulfides at 104 deg MUST PASS.
+    for (ta, tb, chi3) in [
+        (104.0, 104.0, -87.0),
+        (104.0, 104.0, 97.0),
+        (82.0, 128.0, 45.0),
+        (125.0, 80.0, -135.0),
+    ] {
+        let v = eval_with_angles(ta, tb, chi3);
+        assert!(
+            matches!(
+                v,
+                CysPairGeometryVerdict::VerifiedDisulfide(g)
+                    if g.evidence == DisulfideEvidenceKind::SgHeavyAtomVerified
+            ),
+            "Valid disulfide (theta_a={ta}, theta_b={tb}, chi3={chi3}) must pass SgHeavyAtomVerified, got {v:?}"
+        );
+    }
+
+    // 2. Geometrically impossible eclipsed (|chi3| < 30 or > 150) or acute/obtuse CB-SG-SG
+    //    (< 75 or > 135) must be REJECTED (and NOT fall back to CbConvergent!).
+    for (ta, tb, chi3, label) in [
+        (104.0, 104.0, 0.0, "planar cis-eclipsed chi3=0"),
+        (104.0, 104.0, 15.0, "cis-eclipsed chi3=15"),
+        (104.0, 104.0, -20.0, "cis-eclipsed chi3=-20"),
+        (104.0, 104.0, 180.0, "planar trans-eclipsed chi3=180"),
+        (104.0, 104.0, 165.0, "trans-eclipsed chi3=165"),
+        (55.0, 104.0, 90.0, "acute CB-SG-SG=55"),
+        (104.0, 60.0, -90.0, "acute CB-SG-SG=60"),
+        (150.0, 104.0, 90.0, "obtuse/collinear CB-SG-SG=150"),
+    ] {
+        let v = eval_with_angles(ta, tb, chi3);
+        assert_eq!(
+            v,
+            CysPairGeometryVerdict::NotDisulfide,
+            "Invalid heavy-atom disulfide ({label}) must be rejected, got {v:?}"
+        );
+    }
+}
+
+#[test]
+fn wave1b_disulfide_ssot_3tier_rank_key_eliminates_inversion() {
+    use crate::hse::{DisulfideCandidateGeom, DisulfideEvidenceKind, DisulfidePairRankKey};
+
+    let ideal_verified = DisulfideCandidateGeom {
+        cb_dist_a: 3.80,
+        ca_dist_a: 5.40,
+        sg_dist_a: Some(2.033),
+        evidence: DisulfideEvidenceKind::SgHeavyAtomVerified,
+    };
+    let compressed_verified = DisulfideCandidateGeom {
+        cb_dist_a: 3.60,
+        ca_dist_a: 5.20,
+        sg_dist_a: Some(1.72),
+        evidence: DisulfideEvidenceKind::SgHeavyAtomVerified,
+    };
+    let compressed_fallback = DisulfideCandidateGeom {
+        cb_dist_a: 3.80,
+        ca_dist_a: 5.40,
+        sg_dist_a: Some(1.52),
+        evidence: DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
+    };
+    let closer_fallback = DisulfideCandidateGeom {
+        cb_dist_a: 3.80,
+        ca_dist_a: 5.40,
+        sg_dist_a: Some(2.58),
+        evidence: DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
+    };
+    let no_sg_ideal_cb = DisulfideCandidateGeom {
+        cb_dist_a: 3.80,
+        ca_dist_a: 5.40,
+        sg_dist_a: None,
+        evidence: DisulfideEvidenceKind::CbConvergentNoSg,
+    };
+    let no_sg_compressed_cb = DisulfideCandidateGeom {
+        cb_dist_a: 2.50,
+        ca_dist_a: 4.50,
+        sg_dist_a: None,
+        evidence: DisulfideEvidenceKind::CbConvergentNoSg,
+    };
+
+    // Tier 0: ideal 2.033 A beats compressed 1.72 A
+    assert!(ideal_verified.rank_key() < compressed_verified.rank_key());
+    // Tier 0 strictly beats Tier 1 (even if Tier 1 has shorter raw SG 1.52 A)
+    assert!(compressed_verified.rank_key() < compressed_fallback.rank_key());
+    assert!(ideal_verified.rank_key() < compressed_fallback.rank_key());
+    // Tier 1 strictly beats Tier 2 (even when Tier 2 has ideal CB = 3.80 A, 0 mA deviation!)
+    assert!(compressed_fallback.rank_key() < no_sg_ideal_cb.rank_key());
+    assert!(closer_fallback.rank_key() < no_sg_ideal_cb.rank_key());
+    // Within Tier 1: closer to 2.033 A (|1.52-2.033|=0.513 < |2.58-2.033|=0.547) wins
+    assert!(compressed_fallback.rank_key() < closer_fallback.rank_key());
+    // Within Tier 2: ideal CB = 3.80 A strictly beats sterically compressed CB = 2.50 A
+    assert!(no_sg_ideal_cb.rank_key() < no_sg_compressed_cb.rank_key());
+    assert!(
+        DisulfidePairRankKey::from_cb_distance(3.80) < DisulfidePairRankKey::from_cb_distance(2.50)
+    );
+    // Multi-edge bitmask DP lexicographic dominance across 6 edges (k <= 12):
+    assert!(
+        6 * compressed_verified.rank_key().dp_cost_milli_a()
+            < compressed_fallback.rank_key().dp_cost_milli_a()
+    );
+    assert!(
+        6 * closer_fallback.rank_key().dp_cost_milli_a()
+            < no_sg_ideal_cb.rank_key().dp_cost_milli_a()
+    );
+}
+
+fn build_test_cys_with_target_sg(
+    anchor: [f32; 3],
+    dir: [f32; 3],
+    r_sg: f32,
+    ref_v: [f32; 3],
+) -> (BackboneResidueAtoms, f32) {
+    use crate::math::{cross, normalize};
+    use crate::nerf::dihedral_angle;
+
+    let u = normalize(dir);
+    let t1 = normalize(cross(u, ref_v));
+    let t2 = cross(u, t1);
+    let sg = [
+        anchor[0] + r_sg * u[0],
+        anchor[1] + r_sg * u[1],
+        anchor[2] + r_sg * u[2],
+    ];
+    let theta = 107.0_f32.to_radians();
+    let d_sg_cb = [
+        -theta.cos() * u[0] + theta.sin() * t1[0],
+        -theta.cos() * u[1] + theta.sin() * t1[1],
+        -theta.cos() * u[2] + theta.sin() * t1[2],
+    ];
+    let cb = [
+        sg[0] + 1.808 * d_sg_cb[0],
+        sg[1] + 1.808 * d_sg_cb[1],
+        sg[2] + 1.808 * d_sg_cb[2],
+    ];
+    let cb_to_sg = [-d_sg_cb[0], -d_sg_cb[1], -d_sg_cb[2]];
+    let p_perp = cross(t2, cb_to_sg);
+    let alpha = 114.1_f32.to_radians();
+    let cb_to_ca = [
+        alpha.cos() * cb_to_sg[0] + alpha.sin() * p_perp[0],
+        alpha.cos() * cb_to_sg[1] + alpha.sin() * p_perp[1],
+        alpha.cos() * cb_to_sg[2] + alpha.sin() * p_perp[2],
+    ];
+    let ca = [
+        cb[0] + 1.521 * cb_to_ca[0],
+        cb[1] + 1.521 * cb_to_ca[1],
+        cb[2] + 1.521 * cb_to_ca[2],
+    ];
+    let n = [
+        ca[0] + 0.50 * cb_to_ca[0] + 1.37 * t2[0],
+        ca[1] + 0.50 * cb_to_ca[1] + 1.37 * t2[1],
+        ca[2] + 0.50 * cb_to_ca[2] + 1.37 * t2[2],
+    ];
+    let c = [
+        ca[0] + 0.50 * cb_to_ca[0] - 1.44 * t2[0],
+        ca[1] + 0.50 * cb_to_ca[1] - 1.44 * t2[1],
+        ca[2] + 0.50 * cb_to_ca[2] - 1.44 * t2[2],
+    ];
+    let o = [
+        c[0] + 1.23 * cb_to_ca[0],
+        c[1] + 1.23 * cb_to_ca[1],
+        c[2] + 1.23 * cb_to_ca[2],
+    ];
+    let bb = BackboneResidueAtoms { n, ca, c, o, cb };
+    (bb, dihedral_angle(n, ca, cb, sg))
+}
+
+#[test]
+fn wave1b_interchain_disulfide_prefers_ideal_verified_over_compressed_fallback() {
+    use crate::hse::{InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair};
+    use crate::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::Residue;
+
+    let build_chi_frame = |atoms: &[BackboneResidueAtoms], chi1_rads: &[f32]| {
+        let res = vec![Residue::C; atoms.len()];
+        let chis: Vec<[f32; 4]> = chi1_rads
+            .iter()
+            .map(|&c1| [c1, f32::NAN, f32::NAN, f32::NAN])
+            .collect();
+        AnchoredTorsionFrame::from_cartesian(&res, atoms, Some(&chis)).expect("frame")
+    };
+
+    // Chain A Cys0 at SG_A = [0, 0, 0] with CB offset along +y.
+    let (a0, chi_a0) =
+        build_test_cys_with_target_sg([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 1.0, [0.0, 0.0, 1.0]);
+    let atoms_a = [a0];
+    let frame_a = build_chi_frame(&atoms_a, &[chi_a0]);
+
+    // Chain B Cys1 (ideal verified): SG at [+2.033, 0, 0], CB along +z (|chi3| = 90 deg, d_SG = 2.033 A).
+    let (b_ideal, chi_ideal) =
+        build_test_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.033, [0.0, 1.0, 0.0]);
+    // Chain B Cys0 (compressed fallback): SG at [+1.58, 0, 0], CB along -z (|chi3| = 90 deg, d_SG = 1.58 A).
+    let (b_fb, chi_fb) =
+        build_test_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.58, [0.0, -1.0, 0.0]);
+    // Put fallback FIRST in Chain B (index 0) and ideal SECOND (index 1) so index order favors fallback!
+    let atoms_b = [b_fb, b_ideal];
+    let res_b = [Residue::C, Residue::C];
+    let frame_b = build_chi_frame(&atoms_b, &[chi_fb, chi_ideal]);
+
+    let mut mask_a = [false; 1];
+    let mut mask_b = [false; 2];
+    let res_a = [Residue::C];
+    let pairs = mark_interchain_3d_disulfide_pair(
+        &InterchainDisulfideChainInput {
+            atoms: &atoms_a,
+            residues: &res_a,
+            chi_frame: Some(&frame_a),
+            native_residues: None,
+            exclude_mask: None,
+        },
+        &InterchainDisulfideChainInput {
+            atoms: &atoms_b,
+            residues: &res_b,
+            chi_frame: Some(&frame_b),
+            native_residues: None,
+            exclude_mask: None,
+        },
+        &mut mask_a,
+        &mut mask_b,
+    );
+    assert_eq!(pairs, 1);
+    assert!(mask_a[0]);
+    assert!(
+        mask_b[1] && !mask_b[0],
+        "Ideal 2.033 A SgHeavyAtomVerified partner (idx 1) must beat compressed 1.58 A fallback (idx 0): mask_b={mask_b:?}"
+    );
+}

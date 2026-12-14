@@ -198,22 +198,12 @@ pub struct MetalShellGeometrySummary {
     pub alkaline_mean_ca_neighbors_10a: f32,
 }
 
-/// Counts backbone carbonyl (`C=O`) oxygens in `cluster_indices` whose `C -> O` bond vector points
-/// inward toward the alkaline-earth anchor pocket defined by `anchor_indices` (`Harding 2004`,
-/// `INV-LANE1-METAL-COFACTOR-5`).
-///
-/// Requires each counted residue to have finite `(C, O)` with non-degenerate `C=O` bond length,
-/// `dot(O - C, centroid - C) > 0.0`, `dist(O, centroid) <= 6.0 Å`, and `dist(O, anchor_cb) <= 8.5 Å`
-/// for at least one anchor residue in `anchor_indices`. Fails closed to `0` on empty/non-finite inputs.
-#[must_use]
-pub fn count_convergent_backbone_carbonyl_donors(
+/// Computes the finite $C_\beta$ centroid of `anchor_indices` for backbone carbonyl convergence.
+#[inline]
+fn anchor_cb_pocket_center(
     atoms: &[BackboneResidueAtoms],
-    cluster_indices: &[usize],
     anchor_indices: &[usize],
-) -> u16 {
-    if atoms.is_empty() || cluster_indices.is_empty() || anchor_indices.is_empty() {
-        return 0;
-    }
+) -> Option<[f32; 3]> {
     let mut centroid = [0.0f64; 3];
     let mut valid_anchors = 0u32;
     for &a_idx in anchor_indices {
@@ -230,7 +220,7 @@ pub fn count_convergent_backbone_carbonyl_donors(
         valid_anchors = valid_anchors.saturating_add(1);
     }
     if valid_anchors == 0 {
-        return 0;
+        return None;
     }
     let inv_k = 1.0 / f64::from(valid_anchors);
     #[expect(
@@ -242,36 +232,99 @@ pub fn count_convergent_backbone_carbonyl_donors(
         (centroid[1] * inv_k) as f32,
         (centroid[2] * inv_k) as f32,
     ];
-    if !is_finite_xyz(pocket_center) {
+    is_finite_xyz(pocket_center).then_some(pocket_center)
+}
+
+#[inline]
+fn is_convergent_carbonyl_donor(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+    pocket_center: [f32; 3],
+    anchor_indices: &[usize],
+) -> bool {
+    let Some(atom) = atoms.get(idx) else {
+        return false;
+    };
+    if !is_finite_xyz(atom.c) || !is_finite_xyz(atom.o) {
+        return false;
+    }
+    let co = sub(atom.o, atom.c);
+    if dot(co, co) <= 1e-6 {
+        return false;
+    }
+    let to_center = sub(pocket_center, atom.c);
+    if dot(co, to_center) <= 0.0
+        || dist_sq(atom.o, pocket_center) > CARBONYL_POCKET_CENTROID_MAX_DIST_SQ
+    {
+        return false;
+    }
+    anchor_indices.iter().any(|&a_idx| {
+        atoms.get(a_idx).is_some_and(|anc| {
+            let cb = resolve_residue_cb(anc);
+            is_finite_xyz(cb) && dist_sq(atom.o, cb) <= CARBONYL_ANCHOR_MAX_DIST_SQ
+        })
+    })
+}
+
+/// Collects deduplicated, anchor-disjoint atom indices in `cluster_indices` whose backbone
+/// carbonyl (`C=O`) oxygen points inward toward the alkaline-earth anchor pocket defined by
+/// `anchor_indices` (`Harding 2004`, `INV-LANE1-METAL-COFACTOR-5`, `INV-W1B-CARBONYL-AND-HOLO-GATE-3`).
+///
+/// Clears `out` before appending qualifying indices and returns the count (`u16`). Skips any index
+/// already present in `anchor_indices` so sidechain donors are never double-counted as backbone
+/// carbonyl donors. Fails closed to `0` on empty or non-finite inputs.
+pub fn collect_convergent_backbone_carbonyl_donors(
+    atoms: &[BackboneResidueAtoms],
+    cluster_indices: &[usize],
+    anchor_indices: &[usize],
+    out: &mut Vec<usize>,
+) -> u16 {
+    out.clear();
+    if atoms.is_empty() || cluster_indices.is_empty() || anchor_indices.is_empty() {
         return 0;
     }
-
+    let Some(pocket_center) = anchor_cb_pocket_center(atoms, anchor_indices) else {
+        return 0;
+    };
     let mut count = 0u16;
     for &idx in cluster_indices {
-        let Some(atom) = atoms.get(idx) else {
-            continue;
-        };
-        if !is_finite_xyz(atom.c) || !is_finite_xyz(atom.o) {
+        if anchor_indices.contains(&idx) || out.contains(&idx) {
             continue;
         }
-        let co = sub(atom.o, atom.c);
-        if dot(co, co) <= 1e-6 {
+        if is_convergent_carbonyl_donor(atoms, idx, pocket_center, anchor_indices) {
+            out.push(idx);
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Counts anchor-disjoint backbone carbonyl (`C=O`) oxygens in `cluster_indices` whose `C -> O`
+/// bond vector points inward toward the alkaline-earth anchor pocket defined by `anchor_indices`
+/// (`Harding 2004`, `INV-LANE1-METAL-COFACTOR-5`, `INV-W1B-CARBONYL-AND-HOLO-GATE-3`).
+///
+/// Requires each counted residue to be disjoint from `anchor_indices`, have finite `(C, O)` with
+/// non-degenerate `C=O` bond length, `dot(O - C, centroid - C) > 0.0`, `dist(O, centroid) <= 6.0 Å`,
+/// and `dist(O, anchor_cb) <= 8.5 Å` for at least one anchor residue in `anchor_indices`. Fails
+/// closed to `0` on empty/non-finite inputs.
+#[must_use]
+pub fn count_convergent_backbone_carbonyl_donors(
+    atoms: &[BackboneResidueAtoms],
+    cluster_indices: &[usize],
+    anchor_indices: &[usize],
+) -> u16 {
+    if atoms.is_empty() || cluster_indices.is_empty() || anchor_indices.is_empty() {
+        return 0;
+    }
+    let Some(pocket_center) = anchor_cb_pocket_center(atoms, anchor_indices) else {
+        return 0;
+    };
+    let mut count = 0u16;
+    for (pos, &idx) in cluster_indices.iter().enumerate() {
+        if anchor_indices.contains(&idx) || cluster_indices[..pos].contains(&idx) {
             continue;
         }
-        let to_center = sub(pocket_center, atom.c);
-        if dot(co, to_center) <= 0.0 {
-            continue;
-        }
-        if dist_sq(atom.o, pocket_center) > CARBONYL_POCKET_CENTROID_MAX_DIST_SQ {
-            continue;
-        }
-        let near_anchor = anchor_indices.iter().any(|&a_idx| {
-            atoms.get(a_idx).is_some_and(|anc| {
-                let cb = resolve_residue_cb(anc);
-                is_finite_xyz(cb) && dist_sq(atom.o, cb) <= CARBONYL_ANCHOR_MAX_DIST_SQ
-            })
-        });
-        if near_anchor {
+        if is_convergent_carbonyl_donor(atoms, idx, pocket_center, anchor_indices) {
             count = count.saturating_add(1);
         }
     }

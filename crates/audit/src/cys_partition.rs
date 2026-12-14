@@ -19,6 +19,7 @@
 use crate::dto::{
     ChainSurfaceAuditDto, CofactorAnnotationDto, ConstructDomainSource, ConstructDomainSpanDto,
 };
+use pvault_3d::hse::DisulfidePairRankKey;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
@@ -612,24 +613,26 @@ fn assign_intrachain_disulfides(
             p
         })
         .collect();
-    // Deduplicate identical `(res_i, res_j)` candidate entries keeping the shortest Cβ/Cα distance.
+    // Deduplicate identical `(res_i, res_j)` candidate entries keeping the geometry closest to
+    // Petersen et al. (1999) canonical Cβ–Cβ = 3.80 Å (`INV-W1B-DISULFIDE-GEOM-2`).
     sorted_pairs.sort_unstable_by(|a, b| {
         (a.res_i_1based, a.res_j_1based)
             .cmp(&(b.res_i_1based, b.res_j_1based))
             .then_with(|| {
-                finite_dist_or_inf(a.cb_distance_a).total_cmp(&finite_dist_or_inf(b.cb_distance_a))
+                DisulfidePairRankKey::from_cb_distance(a.cb_distance_a)
+                    .cmp(&DisulfidePairRankKey::from_cb_distance(b.cb_distance_a))
             })
             .then_with(|| {
                 finite_dist_or_inf(a.ca_distance_a).total_cmp(&finite_dist_or_inf(b.ca_distance_a))
             })
     });
     sorted_pairs.dedup_by_key(|p| (p.res_i_1based, p.res_j_1based));
-    // Greedy pairing ordered by shortest geometric Sγ/Cβ distance (tie-breaking on Cα distance,
-    // then deterministic sequence indices) so proximate true disulfide bonds are never stolen by
-    // lower-index bystander cysteines in Cys-rich / cysteine-knot folds.
+    // Greedy pairing ordered via the canonical DisulfidePairRankKey SSOT (ascending |d_CB - 3.80 Å|,
+    // tie-breaking on Cα distance then deterministic sequence indices) so sterically compressed
+    // pairs (e.g. 2.50 Å) never steal cysteines from ideal 3.80 Å disulfides (`INV-W1B-DISULFIDE-GEOM-2`).
     sorted_pairs.sort_unstable_by(|a, b| {
-        finite_dist_or_inf(a.cb_distance_a)
-            .total_cmp(&finite_dist_or_inf(b.cb_distance_a))
+        DisulfidePairRankKey::from_cb_distance(a.cb_distance_a)
+            .cmp(&DisulfidePairRankKey::from_cb_distance(b.cb_distance_a))
             .then_with(|| {
                 finite_dist_or_inf(a.ca_distance_a).total_cmp(&finite_dist_or_inf(b.ca_distance_a))
             })
@@ -1001,7 +1004,42 @@ mod tests {
         assert_eq!(
             knot_part.disulfide_pairs[0].res_j_1based,
             pos(50),
-            "Shorter geometric Cβ distance (3.7 Å) must win over lower-index (10, 13) (4.8 Å)"
+            "Closer-to-ideal Cβ distance (3.7 Å) must win over lower-index (10, 13) (4.8 Å)"
+        );
+
+        // Ranking inversion check (`INV-W1B-DISULFIDE-GEOM-2`): ideal 3.80 Å Cβ–Cβ must strictly
+        // beat a sterically compressed 2.50 Å Cβ–Cβ candidate sharing Cys10.
+        let inversion_part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &knot_seq,
+            mature_span: ConstructSpan1::from_raw_1based(1, 60).expect("span"),
+            modeled_mask: &knot_modeled,
+            abstained_low_res_mask: &knot_falses,
+            metal_coordinated_positions: &[],
+            interchain_disulfide_mask: &knot_falses,
+            raw_disulfide_pairs: &[
+                DisulfideCysPairDto {
+                    res_i_1based: pos(10),
+                    res_j_1based: pos(13),
+                    cb_distance_a: 2.50,
+                    ca_distance_a: 4.40,
+                },
+                DisulfideCysPairDto {
+                    res_i_1based: pos(10),
+                    res_j_1based: pos(50),
+                    cb_distance_a: 3.80,
+                    ca_distance_a: 5.30,
+                },
+            ],
+            ambiguous_cryoem_disulfide_pairs: &[],
+            raw_exposed_free_cys: &[],
+            redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        });
+        assert_eq!(inversion_part.disulfide_pairs.len(), 1);
+        assert_eq!(inversion_part.disulfide_pairs[0].res_i_1based, pos(10));
+        assert_eq!(
+            inversion_part.disulfide_pairs[0].res_j_1based,
+            pos(50),
+            "Ideal 3.80 Å Cβ pair must strictly beat sterically compressed 2.50 Å pair"
         );
     }
 }

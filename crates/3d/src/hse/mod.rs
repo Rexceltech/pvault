@@ -36,7 +36,8 @@ mod workbench_profile;
 
 pub use self::cmm::{
     ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, MetalClass,
-    MetalCoordinationVerdict, MetalShellGeometrySummary, count_convergent_backbone_carbonyl_donors,
+    MetalCoordinationVerdict, MetalShellGeometrySummary,
+    collect_convergent_backbone_carbonyl_donors, count_convergent_backbone_carbonyl_donors,
     evaluate_holo_metal_coordination,
 };
 pub use self::contacts::{
@@ -70,8 +71,9 @@ pub use self::cys_metal::{
 };
 pub use self::disulfide_geom::{
     CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A, CryoEmTwilightPolicy, CysPairGeometryVerdict,
-    CysPairSeparation, DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A, DISULFIDE_SG_CRYOEM_TWILIGHT_MAX_A,
-    evaluate_cys_pair_geometry,
+    CysPairSeparation, DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A, DISULFIDE_CB_SG_SG_MAX_COS,
+    DISULFIDE_CB_SG_SG_MIN_COS, DISULFIDE_CHI3_MAX_ABS_COS, DISULFIDE_SG_CRYOEM_TWILIGHT_MAX_A,
+    DisulfidePairRankKey, evaluate_cys_pair_geometry,
 };
 pub use self::dto::{
     ApoMetalTrilaterationMode, CysAuditListLimit, CysRedoxState, DISULFIDE_CA_CUTOFF_A,

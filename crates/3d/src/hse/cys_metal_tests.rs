@@ -32,12 +32,25 @@ fn build_cys_with_target_sg(
     unit_from_metal: [f32; 3],
     r_sg: f32,
 ) -> (BackboneResidueAtoms, f32) {
+    build_cys_with_target_sg_ref(metal, unit_from_metal, r_sg, None)
+}
+
+/// Variant of [`build_cys_with_target_sg`] accepting an explicit reference-up axis so disulfide
+/// partners can be constructed with a physical staggered torsion (`|chi3| = 90°`).
+fn build_cys_with_target_sg_ref(
+    metal: [f32; 3],
+    unit_from_metal: [f32; 3],
+    r_sg: f32,
+    ref_override: Option<[f32; 3]>,
+) -> (BackboneResidueAtoms, f32) {
     let u = normalize(unit_from_metal);
-    let ref_v = if u[2].abs() < 0.9 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [1.0, 0.0, 0.0]
-    };
+    let ref_v = ref_override.unwrap_or_else(|| {
+        if u[2].abs() < 0.9 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        }
+    });
     let t1 = normalize(cross(u, ref_v));
     let t2 = cross(u, t1);
     let sg_target = [
@@ -244,10 +257,30 @@ fn test_disulfide_first_blocks_egf_ladder_false_metal_and_planar_rejection() {
     }
     let mut atoms = scaffold_atoms(seq.len());
     let mut chis = vec![[0.0f32; 4]; seq.len()];
-    let (bb2, chi2) = build_cys_with_target_sg([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], 1.02);
-    let (bb14, chi14) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.02);
-    let (bb5, chi5) = build_cys_with_target_sg([0.0, 3.8, 0.0], [-1.0, 0.0, 0.0], 1.02);
-    let (bb18, chi18) = build_cys_with_target_sg([0.0, 3.8, 0.0], [1.0, 0.0, 0.0], 1.02);
+    let (bb2, chi2) = build_cys_with_target_sg_ref(
+        [0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        1.02,
+        Some([0.0, 0.0, 1.0]),
+    );
+    let (bb14, chi14) = build_cys_with_target_sg_ref(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.02,
+        Some([0.0, 1.0, 0.0]),
+    );
+    let (bb5, chi5) = build_cys_with_target_sg_ref(
+        [0.0, 3.8, 0.0],
+        [-1.0, 0.0, 0.0],
+        1.02,
+        Some([0.0, 0.0, 1.0]),
+    );
+    let (bb18, chi18) = build_cys_with_target_sg_ref(
+        [0.0, 3.8, 0.0],
+        [1.0, 0.0, 0.0],
+        1.02,
+        Some([0.0, 1.0, 0.0]),
+    );
     atoms[2] = bb2;
     chis[2][0] = chi2;
     atoms[14] = bb14;
@@ -473,16 +506,20 @@ fn build_interchain_disulfide_fixture() -> SyntheticInterchainDisulfideFixture {
         })
         .collect();
 
-    let bb_a = BackboneResidueAtoms {
-        n: [-1.458, 0.0, 0.0],
-        ca: [0.0, 0.0, 0.0],
-        c: [0.509, 1.434, 0.0],
-        o: [1.720, 1.650, 0.0],
-        cb: [0.528, -0.774, -1.199],
-    };
-    let chi_a = -1.05_f32;
-    let sg_a = reconstruct_cys_sg(&bb_a, chi_a).expect("reconstruct SG_A");
-    let (bb_b, chi_b) = build_cys_with_target_sg(sg_a, [0.0, 0.0, -1.0], 2.05);
+    // Physical Petersen (1999) inter-chain covalent disulfide: SG-SG = 2.05 Å,
+    // CB-SG-SG = 107° on both cysteines, and |chi3| = 90° staggered dihedral.
+    let (bb_a, chi_a) = build_cys_with_target_sg_ref(
+        [0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        1.025,
+        Some([0.0, 0.0, 1.0]),
+    );
+    let (bb_b, chi_b) = build_cys_with_target_sg_ref(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.025,
+        Some([0.0, 1.0, 0.0]),
+    );
     atoms_a[6] = bb_a;
     atoms_b[9] = bb_b;
 
@@ -769,26 +806,36 @@ fn test_f2_organic_cofactor_and_partial_holo_2zn_metal_cys_protection() {
         partial_mode,
         ApoMetalTrilaterationMode::DisabledExperimentalHolo
     );
-    let (_, sum_partial_bb) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+    let (_, sum_partial_disabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&partial_seq),
         motif_metal_ligand_mask: Some(&site1_mask),
         apo_metal_trilateration_mode: partial_mode,
         ..HseSapInput::new(&partial_atoms)
     });
     assert_eq!(
-        sum_partial_bb.metal_coordinated_cysteines_count, 8,
-        "Backbone-only partial-holo 2-Zn metalloprotein must protect both bound Site 1 and apo Site 2"
+        sum_partial_disabled.metal_coordinated_cysteines_count, 4,
+        "DisabledExperimentalHolo must protect only Step 1b observed holo Site 1 (4 Cys) and fire 0 speculative Step 3a cliques on apo Site 2"
+    );
+    let (_, sum_partial_enabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&partial_seq),
+        motif_metal_ligand_mask: Some(&site1_mask),
+        apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
+        ..HseSapInput::new(&partial_atoms)
+    });
+    assert_eq!(
+        sum_partial_enabled.metal_coordinated_cysteines_count, 8,
+        "Under ApoMetalTrilaterationMode::Enabled, both Site 1 (Step 1b) and apo Site 2 (Step 3a) must be protected"
     );
     assert_eq!(
-        sum_partial_bb.disulfide_pairs_total_count, 0,
-        "Step 3a must execute before Step 2b so Cbeta-fallback disulfides never steal apo Site 2 Cys"
+        sum_partial_enabled.disulfide_pairs_total_count, 0,
+        "Under Enabled mode, Step 3a must execute before Step 2b so Cbeta-fallback disulfides never steal apo Site 2 Cys"
     );
 }
 
 #[test]
 fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
-    // 1. DisabledExperimentalHolo suppresses speculative 3-ligand cliques (Step 3b) while
-    //    preserving unmasked 4-ligand SG-verified tetrahedral Zn fingers (Step 3a).
+    // 1. DisabledExperimentalHolo suppresses ALL speculative apo-metal heuristics:
+    //    Step 3a (4-ligand cliques), Step 3b (3-ligand cliques), and Step 3c (MT2A thiolate cages).
     let (seq, atoms, frame, cys_idxs) = build_tetrahedral_c4_zn_fixture();
     let mut seq_3lig = seq.clone();
     seq_3lig[cys_idxs[3]] = Residue::A;
@@ -810,12 +857,25 @@ fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
             ..HseSapInput::new(&atoms)
         });
     assert_eq!(
-        sum_4lig_disabled_chi.metal_coordinated_cysteines_count, 4,
-        "Unmasked 4-ligand SG-verified tetrahedral Zn finger must remain protected under DisabledExperimentalHolo"
+        sum_4lig_disabled_chi.metal_coordinated_cysteines_count, 0,
+        "DisabledExperimentalHolo must suppress speculative 4-ligand cliques (Step 3a) on unmasked Cys"
     );
+    let (_, sum_4lig_enabled_chi) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        sum_4lig_enabled_chi.metal_coordinated_cysteines_count, 4,
+        "Enabled mode must still detect 4-ligand SG-verified tetrahedral Zn finger (Step 3a)"
+    );
+}
 
-    // 2. Human MT2A compact 3D thiolate cage (20 Cys): all 20 classified as MetalCoordinated,
-    //    zero ExposedFreeThiol; extended filament decoy with distant Cys remains unmasked.
+#[test]
+fn test_s3b_metallothionein_3d_thiolate_cage_and_disabled_holo_gate() {
+    // Human MT2A compact 3D thiolate cage (20 Cys): all 20 classified as MetalCoordinated under
+    // Enabled, 0 under DisabledExperimentalHolo; extended filament decoy remains unmasked.
     let mt2a: Vec<Residue> = "MDPNCSCAAGDSCTCAGSCKCKECKCTSCKKSCCSCCPVGCAKCAQGCICKGASDKCSCCA"
         .bytes()
         .filter_map(Residue::from_ascii)
@@ -857,9 +917,20 @@ fn test_s3b_apo_trilateration_mode_and_metallothionein_3d_thiolate_cage() {
     });
     assert_eq!(
         mt_compact.metal_coordinated_cysteines_count, 20,
-        "Compact 3D MT2A cage must classify all 20 thiolates as MetalCoordinated"
+        "Compact 3D MT2A cage must classify all 20 thiolates as MetalCoordinated under Enabled"
     );
     assert_eq!(mt_compact.exposed_free_cysteines_total_count, 0);
+
+    // DisabledExperimentalHolo must suppress Step 3c (0 apo thiolate-cage promotions).
+    let (_, mt_disabled) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&mt2a),
+        apo_metal_trilateration_mode: ApoMetalTrilaterationMode::DisabledExperimentalHolo,
+        ..HseSapInput::new(&compact_atoms)
+    });
+    assert_eq!(
+        mt_disabled.metal_coordinated_cysteines_count, 0,
+        "DisabledExperimentalHolo must suppress Step 3c dense thiolate cages (0 apo cliques)"
+    );
 
     // Extended filament (20 A spacing between residues): Step 3c 3D compact cluster gate rejects it!
     let extended_atoms: Vec<BackboneResidueAtoms> = (0..mt2a.len())
@@ -1179,19 +1250,21 @@ fn quantized_chi1_sg_overshoot_recovers_convergent_disulfide_and_vetoes_free_thi
             }
         })
         .collect();
+    // Physical Petersen (1999) tetrahedral CB-SG-SG (~104 deg) and |chi3| = 90 deg geometry
+    // with SG_a/SG_b placed symmetrically along the X-axis around x = 3.23 A:
     atoms[2] = BackboneResidueAtoms {
-        n: [-1.2, 0.0, 0.0],
-        ca: [0.0, 0.0, 0.0],
-        c: [0.0, -1.2, 0.0],
-        o: [0.0, -2.0, 0.5],
-        cb: [1.42, 0.0, 0.0],
+        n: [-0.60, 2.70, 0.0],
+        ca: [0.60, 2.70, 0.0],
+        c: [0.60, 3.90, 0.0],
+        o: [0.60, 4.70, 0.5],
+        cb: [1.75, 1.75, 0.0],
     };
     atoms[18] = BackboneResidueAtoms {
-        n: [7.66, 0.0, 0.0],
-        ca: [6.46, 0.0, 0.0],
-        c: [6.46, -1.2, 0.0],
-        o: [6.46, -2.0, 0.5],
-        cb: [5.04, 0.0, 0.0],
+        n: [7.06, 0.0, 2.70],
+        ca: [5.86, 0.0, 2.70],
+        c: [5.86, 0.0, 3.90],
+        o: [5.86, 0.5, 4.70],
+        cb: [4.71, 0.0, 1.75],
     };
 
     // 1. Exact SG-SG = 2.04 Å -> SgHeavyAtomVerified
@@ -1434,19 +1507,21 @@ fn untrusted_disulfide_cys_abstains_adjacent_wt_partner_from_free_thiol() {
 fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection() {
     let mut atoms = scaffold_atoms(20);
     // Convergent Cys pair: CA-CA = 6.10 A, CB-CB = 3.69 A.
+    // Physical tetrahedral CB-SG-SG (~105 deg) and |chi3| = 90 deg geometry around y = 3.05 A
+    // (CA-CA = 6.29 A <= 6.50 A, CB-CB = 3.89 A) so SG sweeps along Y satisfy covalent bond-angle/dihedral bounds.
     atoms[2] = BackboneResidueAtoms {
-        n: [-1.2, 0.0, 0.0],
-        ca: [0.0, 0.0, 0.0],
-        c: [1.2, 0.0, 0.0],
-        o: [1.2, -1.2, 0.0],
-        cb: [0.0, 1.205, 0.0],
+        n: [2.50, -0.75, 0.0],
+        ca: [2.50, 0.45, 0.0],
+        c: [3.70, 0.45, 0.0],
+        o: [4.50, 0.45, 0.5],
+        cb: [1.75, 1.55, 0.0],
     };
     atoms[13] = BackboneResidueAtoms {
-        n: [-1.2, 6.10, 0.0],
-        ca: [0.0, 6.10, 0.0],
-        c: [1.2, 6.10, 0.0],
-        o: [1.2, 7.30, 0.0],
-        cb: [0.0, 4.895, 0.0],
+        n: [0.0, 6.85, 2.50],
+        ca: [0.0, 5.65, 2.50],
+        c: [0.0, 5.65, 3.70],
+        o: [0.5, 5.65, 4.50],
+        cb: [0.0, 4.55, 1.75],
     };
 
     // Canonical covalent disulfides (1.80, 2.033, 2.30 A) pass directly as SgHeavyAtomVerified.
@@ -1516,7 +1591,7 @@ fn wave3_symmetric_inward_quantized_nerf_disulfide_fallback_and_clash_rejection(
     }
 
     // Collapsed CB (< 2.50 A) during inward SG fallback (1.55 A) must be strictly rejected.
-    atoms[13].cb = [0.0, 3.00, 0.0]; // CB-CB = 1.795 A < 2.50 A
+    atoms[13].cb = [1.75, 3.30, 0.0]; // CB-CB = 1.75 A < 2.50 A
     assert!(
         evaluate_disulfide_pair_candidate(
             &atoms,
@@ -1543,7 +1618,6 @@ fn wave3_non_greedy_optimal_disulfide_matching_permutation_and_large_graph() {
 
     let make_edge = |u: usize, v: usize, sg_dist: f32, evidence: DisulfideEvidenceKind| {
         let geom = DisulfideCandidateGeom {
-            rank_dist_a: sg_dist,
             cb_dist_a: 3.80,
             ca_dist_a: 5.60,
             sg_dist_a: Some(sg_dist),

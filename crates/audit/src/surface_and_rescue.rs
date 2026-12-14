@@ -1,4 +1,4 @@
-//! Unified 3D `HSE`/`SAP`/`PROPKA-lite` Surface Audit & Spine 3D Metal/Disulfide Corroboration
+//! Unified 3D `HSE`/`SAP` Surface Audit & Spine 3D Metal/Disulfide Corroboration
 //! (`pvault_audit::surface_and_rescue`).
 
 use super::dto::{ChainSurfaceAuditDto, ProjectedDomainTemplateDto};

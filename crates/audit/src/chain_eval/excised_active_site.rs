@@ -23,8 +23,9 @@
 use super::holo_propagate::{
     COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
     SameAccessionCofactorCensus, build_template_primary_census, classify_metal_valence,
-    compute_alkaline_mean_ca_neighbors_10a, has_compact_3donor_shell, is_organic_non_heme_cofactor,
-    passes_chain_local_contact_dist, rebased_chain_ligand_entries, sites_spatially_colocalized,
+    compute_alkaline_mean_ca_neighbors_10a, has_compact_3donor_shell,
+    is_metal_coassist_organic_cofactor, passes_chain_local_contact_dist,
+    rebased_chain_ligand_entries, sites_spatially_colocalized,
 };
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::DomainResidueMap;
@@ -396,24 +397,137 @@ fn finalize_component_cmm_shells(
     }
 }
 
+fn wire_component_alkaline_carbonyl_donors(
+    ctx: &MetalSiteComponentEval<'_>,
+    tpl_non_alk: &[usize],
+    tpl_idx: &mut [Vec<usize>; 3],
+    qry_idx: &mut [Vec<usize>; 3],
+    tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
+    qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
+) -> (u16, u16, bool) {
+    let mut tpl_carb = Vec::new();
+    let tpl_carb_n = pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
+        &ctx.p3d.atoms0,
+        tpl_non_alk,
+        &tpl_idx[2],
+        &mut tpl_carb,
+    );
+    let mut any_excised = false;
+    let qry_carb_cands: Vec<usize> = tpl_carb
+        .iter()
+        .copied()
+        .filter(|&a_idx| {
+            let mapped = ctx.proj.atom_to_construct_usize(a_idx).is_some();
+            if !mapped {
+                any_excised = true;
+            }
+            mapped
+        })
+        .collect();
+    let mut qry_carb = Vec::new();
+    let qry_carb_n = pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
+        &ctx.p3d.atoms0,
+        &qry_carb_cands,
+        &qry_idx[2],
+        &mut qry_carb,
+    );
+    tpl_ms.template_backbone_carbonyl_donors = tpl_carb_n;
+    tpl_ms.query_backbone_carbonyl_donors = tpl_carb_n;
+    qry_ms.template_backbone_carbonyl_donors = tpl_carb_n;
+    qry_ms.query_backbone_carbonyl_donors = qry_carb_n;
+    tpl_idx[2].extend_from_slice(&tpl_carb);
+    qry_idx[2].extend_from_slice(&qry_carb);
+    (tpl_carb_n, qry_carb_n, any_excised)
+}
+
+#[derive(Copy, Clone)]
+struct ComponentAtom {
+    atom_idx: usize,
+    template_res: Residue,
+    is_disulfide_cys: bool,
+}
+
+fn record_component_atom_against_query(
+    ctx: &MetalSiteComponentEval<'_>,
+    mc: pvault_3d::MetalClass,
+    atom: ComponentAtom,
+    stats: &mut ComponentCmmStats,
+    qry_idx: &mut [Vec<usize>; 3],
+) {
+    let is_donor = accepts_donor_for_metal(mc, atom.template_res, atom.is_disulfide_cys);
+    let is_canonical_donor = is_donor && is_canonical_sidechain_metal_donor(atom.template_res);
+    let is_soft_ch = matches!(atom.template_res, Residue::C | Residue::H) && !atom.is_disulfide_cys;
+    if let Some(local_q) = ctx.proj.atom_to_construct_usize(atom.atom_idx)
+        && let Some(&q_res) = ctx.win_slice.get(local_q)
+    {
+        if is_donor {
+            if q_res != atom.template_res {
+                stats.any_donor_changed = true;
+                let construct_q = ctx
+                    .residue_map
+                    .and_then(|m| m.local_to_construct0(local_q))
+                    .unwrap_or(local_q);
+                if let Ok(p1) = u16::try_from(construct_q.saturating_add(1))
+                    && let Some(sp) = ConstructSpan1::from_raw_1based(p1, p1)
+                {
+                    stats.spans.push(sp);
+                }
+            }
+            if accepts_donor_for_metal(mc, q_res, false) {
+                stats.retained_donors = stats.retained_donors.saturating_add(1);
+            } else if is_canonical_donor {
+                stats.canonical_sidechain_donor_ablated = true;
+            }
+        }
+        if is_soft_ch {
+            if matches!(q_res, Residue::C | Residue::H) {
+                stats.soft_ch_retained = stats.soft_ch_retained.saturating_add(1);
+            } else {
+                stats.soft_ch_ablated = true;
+            }
+        }
+        tally_query_cmm_donors(
+            &mut stats.qry_ms,
+            atom.template_res,
+            q_res,
+            atom.is_disulfide_cys,
+            atom.atom_idx,
+            qry_idx,
+        );
+    } else {
+        if is_donor {
+            stats.any_donor_changed = true;
+            if is_canonical_donor {
+                stats.canonical_sidechain_donor_ablated = true;
+            }
+        }
+        if is_soft_ch {
+            stats.soft_ch_ablated = true;
+        }
+    }
+}
+
 fn build_cmm_summaries_for_component(
     comp: &[u16],
     mc: pvault_3d::MetalClass,
     ctx: &MetalSiteComponentEval<'_>,
 ) -> ComponentCmmStats {
-    let mut tpl_ms = pvault_3d::MetalShellGeometrySummary::default();
-    let mut qry_ms = pvault_3d::MetalShellGeometrySummary::default();
+    let mut stats = ComponentCmmStats {
+        tpl_ms: pvault_3d::MetalShellGeometrySummary::default(),
+        qry_ms: pvault_3d::MetalShellGeometrySummary::default(),
+        any_donor_changed: false,
+        canonical_sidechain_donor_ablated: false,
+        retained_donors: 0,
+        total_donors: 0,
+        soft_ch_atoms: Vec::new(),
+        carboxylate_atoms: Vec::new(),
+        soft_ch_retained: 0,
+        soft_ch_ablated: false,
+        spans: Vec::new(),
+    };
     let mut tpl_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut qry_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut any_donor_changed = false;
-    let mut canonical_sidechain_donor_ablated = false;
-    let mut total_donors = 0u16;
-    let mut retained_donors = 0u16;
-    let mut soft_ch_atoms = Vec::new();
-    let mut carboxylate_atoms = Vec::new();
-    let mut soft_ch_retained = 0u16;
-    let mut soft_ch_ablated = false;
-    let mut spans = Vec::new();
+    let mut tpl_non_alk: Vec<usize> = Vec::new();
 
     for &raw_a in comp {
         let a_idx = usize::from(raw_a);
@@ -423,58 +537,53 @@ fn build_cmm_summaries_for_component(
         let is_ss =
             t_res == Residue::C && ctx.template_sg_mask.get(a_idx).copied().unwrap_or(false);
         let is_donor = accepts_donor_for_metal(mc, t_res, is_ss);
-        let is_canonical_donor = is_donor && is_canonical_sidechain_metal_donor(t_res);
         let is_soft_ch = matches!(t_res, Residue::C | Residue::H) && !is_ss;
         if is_soft_ch {
-            soft_ch_atoms.push(a_idx);
+            stats.soft_ch_atoms.push(a_idx);
         } else if matches!(t_res, Residue::D | Residue::E) {
-            carboxylate_atoms.push(a_idx);
+            stats.carboxylate_atoms.push(a_idx);
         }
-        tally_template_cmm_donors(&mut tpl_ms, &mut qry_ms, t_res, is_ss, a_idx, &mut tpl_idx);
-        if is_donor {
-            total_donors = total_donors.saturating_add(1);
-        }
-        if let Some(local_q) = ctx.proj.atom_to_construct_usize(a_idx)
-            && let Some(&q_res) = ctx.win_slice.get(local_q)
+        tally_template_cmm_donors(
+            &mut stats.tpl_ms,
+            &mut stats.qry_ms,
+            t_res,
+            is_ss,
+            a_idx,
+            &mut tpl_idx,
+        );
+        if mc == pvault_3d::MetalClass::AlkalineEarthHard
+            && !pvault_3d::MetalClass::AlkalineEarthHard.accepts_donor(t_res)
         {
-            if is_donor {
-                if q_res != t_res {
-                    any_donor_changed = true;
-                    let construct_q = ctx
-                        .residue_map
-                        .and_then(|m| m.local_to_construct0(local_q))
-                        .unwrap_or(local_q);
-                    if let Ok(p1) = u16::try_from(construct_q.saturating_add(1))
-                        && let Some(sp) = ConstructSpan1::from_raw_1based(p1, p1)
-                    {
-                        spans.push(sp);
-                    }
-                }
-                if accepts_donor_for_metal(mc, q_res, false) {
-                    retained_donors = retained_donors.saturating_add(1);
-                } else if is_canonical_donor {
-                    canonical_sidechain_donor_ablated = true;
-                }
-            }
-            if is_soft_ch {
-                if matches!(q_res, Residue::C | Residue::H) {
-                    soft_ch_retained = soft_ch_retained.saturating_add(1);
-                } else {
-                    soft_ch_ablated = true;
-                }
-            }
-            tally_query_cmm_donors(&mut qry_ms, t_res, q_res, is_ss, a_idx, &mut qry_idx);
-        } else {
-            if is_donor {
-                any_donor_changed = true;
-                if is_canonical_donor {
-                    canonical_sidechain_donor_ablated = true;
-                }
-            }
-            if is_soft_ch {
-                soft_ch_ablated = true;
-            }
+            tpl_non_alk.push(a_idx);
         }
+        if is_donor {
+            stats.total_donors = stats.total_donors.saturating_add(1);
+        }
+        record_component_atom_against_query(
+            ctx,
+            mc,
+            ComponentAtom {
+                atom_idx: a_idx,
+                template_res: t_res,
+                is_disulfide_cys: is_ss,
+            },
+            &mut stats,
+            &mut qry_idx,
+        );
+    }
+
+    if mc == pvault_3d::MetalClass::AlkalineEarthHard {
+        let (tpl_carb_n, qry_carb_n, carb_excised) = wire_component_alkaline_carbonyl_donors(
+            ctx,
+            &tpl_non_alk,
+            &mut tpl_idx,
+            &mut qry_idx,
+            &mut stats.tpl_ms,
+            &mut stats.qry_ms,
+        );
+        stats.any_donor_changed |= carb_excised;
+        stats.total_donors = stats.total_donors.saturating_add(tpl_carb_n);
+        stats.retained_donors = stats.retained_donors.saturating_add(qry_carb_n);
     }
 
     finalize_component_cmm_shells(
@@ -482,22 +591,10 @@ fn build_cmm_summaries_for_component(
         mc,
         &tpl_idx,
         &qry_idx,
-        &mut tpl_ms,
-        &mut qry_ms,
+        &mut stats.tpl_ms,
+        &mut stats.qry_ms,
     );
-    ComponentCmmStats {
-        tpl_ms,
-        qry_ms,
-        any_donor_changed,
-        canonical_sidechain_donor_ablated,
-        retained_donors,
-        total_donors,
-        soft_ch_atoms,
-        carboxylate_atoms,
-        soft_ch_retained,
-        soft_ch_ablated,
-        spans,
-    }
+    stats
 }
 
 struct TemplateLigandBuckets<'a> {
@@ -522,7 +619,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
         if !passes_chain_local_contact_dist(lig.chemistry) || lig.contact_positions.is_empty() {
             continue;
         }
-        if is_organic_non_heme_cofactor(lig.code) {
+        if is_metal_coassist_organic_cofactor(lig.code) {
             buckets.organics.push(lig.contact_positions.to_vec());
         }
         if pvault_3d::MetalClass::from_code(lig.code).is_some() {

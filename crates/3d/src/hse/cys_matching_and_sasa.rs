@@ -2,11 +2,10 @@
 //! `|V| > 12` Augmenting-Path Fallback) and All-Atom Shrake–Rupley (1973) $S_\gamma$ Solvent-Accessible
 //! Surface Area Burial (`pvault_3d::hse::cys_matching_and_sasa`).
 
-use super::cys_metal::{
-    DisulfideCandidateGeom, DisulfideEvidenceKind, IndexedCys, effective_cys_metal_sep,
-};
+use super::cys_metal::{DisulfideCandidateGeom, IndexedCys, effective_cys_metal_sep};
 use super::disulfide_geom::{
-    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
+    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, DisulfidePairRankKey,
+    evaluate_cys_pair_geometry,
 };
 use super::dto::HseSapInput;
 use crate::math::{dist_sq, is_finite_xyz};
@@ -87,10 +86,6 @@ pub(super) fn evaluate_disulfide_pair_candidate(
 /// (`2^12 = 4,096` states, `< 20 us` worst case even on adversarial `K_12`).
 pub(super) const MAX_EXACT_DP_DISULFIDE_COMPONENT_NODES: usize = 12;
 
-/// Penalty offset (milli-Angstroms) added to non-`SgHeavyAtomVerified` fallback disulfide edges
-/// so exact `SG`-verified covalent bonds strictly outrank fallback candidates in tie/total-cost order.
-const FALLBACK_DISULFIDE_COST_OFFSET_MILLI_A: u32 = 10_000;
-
 /// Shrake & Rupley (1973) water probe radius (`1.40 Å`).
 const WATER_PROBE_RADIUS_A: f32 = 1.40;
 /// `SG` expanded test sphere radius (`r_S + r_probe = 1.80 + 1.40 = 3.20 Å`, Bondi 1964).
@@ -118,35 +113,12 @@ pub(super) struct DisulfideCandidateEdge {
     pub(super) geom: DisulfideCandidateGeom,
 }
 
-/// Computes deterministic integer milli-Angstrom deviation cost from canonical Petersen et al. (1999)
-/// disulfide equilibrium geometry (`SG-SG = 2.033 Å`, `CB-CB = 3.80 Å`).
+/// Computes deterministic 3-tier additive integer milli-Angstrom deviation cost via the canonical
+/// [`DisulfidePairRankKey`] SSOT (`INV-W1B-DISULFIDE-GEOM-2`).
 #[inline]
 #[must_use]
 pub(super) fn disulfide_candidate_cost_milli_a(geom: DisulfideCandidateGeom) -> u32 {
-    let raw = match (geom.evidence, geom.sg_dist_a) {
-        (DisulfideEvidenceKind::SgHeavyAtomVerified, Some(sg_dist)) => {
-            ((sg_dist - DISULFIDE_SG_IDEAL_A).abs() * 1000.0).round()
-        }
-        _ => ((geom.cb_dist_a - DISULFIDE_CB_IDEAL_A).abs() * 1000.0).round(),
-    };
-    let clamped = if raw.is_finite() {
-        raw.clamp(0.0, 9_999.0)
-    } else {
-        9_999.0
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped deviation is explicitly bounded to finite [0.0, 9_999.0]"
-    )]
-    let dev = clamped as u32;
-    match geom.evidence {
-        DisulfideEvidenceKind::SgHeavyAtomVerified => dev,
-        DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
-        | DisulfideEvidenceKind::CbConvergentNoSg => {
-            FALLBACK_DISULFIDE_COST_OFFSET_MILLI_A.saturating_add(dev)
-        }
-    }
+    DisulfidePairRankKey::from_geom(geom).dp_cost_milli_a()
 }
 
 #[derive(Copy, Clone)]

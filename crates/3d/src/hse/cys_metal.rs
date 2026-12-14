@@ -37,14 +37,24 @@ pub enum DisulfideEvidenceKind {
 const _: () = assert!(core::mem::size_of::<DisulfideEvidenceKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<DisulfideEvidenceKind>>() == 1);
 
-/// Named geometric evaluation of a 3D cysteine disulfide pair candidate (`INV-T1-1`).
+/// Named geometric evaluation of a 3D cysteine disulfide pair candidate (`INV-T1-1`,
+/// `INV-W1B-DISULFIDE-GEOM-2`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct DisulfideCandidateGeom {
-    pub rank_dist_a: f32,
     pub cb_dist_a: f32,
     pub ca_dist_a: f32,
     pub sg_dist_a: Option<f32>,
     pub evidence: DisulfideEvidenceKind,
+}
+
+impl DisulfideCandidateGeom {
+    /// Returns the canonical 3-tier commensurate [`super::disulfide_geom::DisulfidePairRankKey`]
+    /// for ordering candidate disulfide pairs (`INV-W1B-DISULFIDE-GEOM-2`).
+    #[inline]
+    #[must_use]
+    pub fn rank_key(self) -> super::disulfide_geom::DisulfidePairRankKey {
+        super::disulfide_geom::DisulfidePairRankKey::from_geom(self)
+    }
 }
 use super::exposure::{ResidueHseFrame, compute_outward_sidechain_unit_vector};
 use super::holo_metal::apply_motif_metal_ligand_mask;
@@ -398,8 +408,11 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
 ) where
     F: FnMut(DisulfidePairingPass, &mut [Option<CysRedoxState>]),
 {
-    let suppress_speculative_3_ligand = ctx.input.apo_metal_trilateration_mode
-        == ApoMetalTrilaterationMode::DisabledExperimentalHolo;
+    if ctx.input.apo_metal_trilateration_mode == ApoMetalTrilaterationMode::DisabledExperimentalHolo
+    {
+        run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
+        return;
+    }
     let nodes = collect_metal_ligand_nodes(ctx, per_residue_state);
     if nodes.len() >= 3 {
         let csr = build_ligand_adjacency_csr(&nodes);
@@ -419,22 +432,20 @@ fn run_apo_metal_cliques_and_remaining_disulfides<F>(
             &mut commit_4,
         );
         run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
-        if !suppress_speculative_3_ligand {
-            let mut commit_3 = MetalCliqueCommitState {
-                nodes: &nodes,
-                assigned: &mut assigned,
-                per_residue_state,
-                coordinated_atom_indices: commit_atoms,
-                clique_spans_1based,
-                metal_cys_count: clique_cys_count,
-            };
-            detect_metal_cliques_3(
-                ctx.input.atoms,
-                ctx.input.polymer_gap_runs,
-                &csr,
-                &mut commit_3,
-            );
-        }
+        let mut commit_3 = MetalCliqueCommitState {
+            nodes: &nodes,
+            assigned: &mut assigned,
+            per_residue_state,
+            coordinated_atom_indices: commit_atoms,
+            clique_spans_1based,
+            metal_cys_count: clique_cys_count,
+        };
+        detect_metal_cliques_3(
+            ctx.input.atoms,
+            ctx.input.polymer_gap_runs,
+            &csr,
+            &mut commit_3,
+        );
     } else {
         run_disulfide_pass(DisulfidePairingPass::AllRemaining, per_residue_state);
     }
@@ -521,10 +532,13 @@ fn run_disulfide_and_metal_pipeline(
     let mut clique_atoms = Vec::new();
     let mut clique_cys_count = 0u16;
 
-    // Canonical INV-A2-1 ordering preserved across both Enabled and DisabledExperimentalHolo:
-    // Step 3a (high-specificity 4-ligand cliques on unmasked cysteines) -> Step 2b (Cbeta-fallback
-    // disulfides) -> [Step 3b speculative 3-ligand cliques, suppressed under DisabledExperimentalHolo]
-    // -> Step 3c/3d (dense metallothionein thiolate cages on unmasked cysteines).
+    // Canonical INV-A2-1 / INV-W1B-CARBONYL-AND-HOLO-GATE-3 ordering:
+    // - Under `ApoMetalTrilaterationMode::Enabled`: Step 3a (4-ligand cliques) -> Step 2b
+    //   (Cbeta-fallback disulfides) -> Step 3b (3-ligand cliques) -> Step 3c (dense metallothionein
+    //   thiolate cages).
+    // - Under `ApoMetalTrilaterationMode::DisabledExperimentalHolo`: all speculative apo-metal
+    //   Steps 3a–3c are suppressed so observed experimental holo masks remain strictly authoritative,
+    //   running only Step 2b (Cbeta-fallback disulfides).
     let ctx = MetalCliqueDetectCtx {
         input,
         frames: pipe.frames,
@@ -541,13 +555,15 @@ fn run_disulfide_and_metal_pipeline(
         &mut clique_cys_count,
         run_disulfide_pass,
     );
-    let mut thiolate_commit = ThiolateClusterCommit {
-        per_residue_state,
-        metal_coordinated_atoms: &mut clique_atoms,
-        clique_spans_1based: &mut clique_spans_1based,
-        metal_cys_count: &mut clique_cys_count,
-    };
-    run_dense_metallothionein_thiolate_cage_step(input, seq, cys_entries, &mut thiolate_commit);
+    if input.apo_metal_trilateration_mode == ApoMetalTrilaterationMode::Enabled {
+        let mut thiolate_commit = ThiolateClusterCommit {
+            per_residue_state,
+            metal_coordinated_atoms: &mut clique_atoms,
+            clique_spans_1based: &mut clique_spans_1based,
+            metal_cys_count: &mut clique_cys_count,
+        };
+        run_dense_metallothionein_thiolate_cage_step(input, seq, cys_entries, &mut thiolate_commit);
+    }
 
     metal_cys_count = metal_cys_count.saturating_add(clique_cys_count);
     metal_coordinated_atoms.extend(clique_atoms);

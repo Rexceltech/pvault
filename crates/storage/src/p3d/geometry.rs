@@ -761,18 +761,38 @@ mod tests {
         a: &pvault_3d::nerf::BackboneResidueAtoms,
         b: &pvault_3d::nerf::BackboneResidueAtoms,
         target_sg_dist: f32,
+        require_covalent_geom: bool,
     ) -> (f32, f32, f32) {
+        use pvault_3d::hse::{
+            CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation,
+            evaluate_cys_pair_geometry,
+        };
         use pvault_3d::nerf::dist_sq;
         use pvault_3d::sidechain::reconstruct_cys_sg;
-        for s1 in -18..=18 {
-            for s2 in -18..=18 {
-                let c1 = (s1 as f32) * 10.0 * core::f32::consts::PI / 180.0;
-                let c2 = (s2 as f32) * 10.0 * core::f32::consts::PI / 180.0;
+        for s1 in -36..=36 {
+            for s2 in -36..=36 {
+                let c1 = (s1 as f32) * 5.0 * core::f32::consts::PI / 180.0;
+                let c2 = (s2 as f32) * 5.0 * core::f32::consts::PI / 180.0;
                 if let (Some(sg1), Some(sg2)) =
                     (reconstruct_cys_sg(a, c1), reconstruct_cys_sg(b, c2))
                 {
                     let d_sg = dist_sq(sg1, sg2).sqrt();
                     if (d_sg - target_sg_dist).abs() < 0.12 {
+                        if require_covalent_geom
+                            && !matches!(
+                                evaluate_cys_pair_geometry(
+                                    a,
+                                    b,
+                                    Some(sg1),
+                                    Some(sg2),
+                                    CysPairSeparation::Intrachain { effective_sep: 3 },
+                                    CryoEmTwilightPolicy::StrictCutoffOnly,
+                                ),
+                                CysPairGeometryVerdict::VerifiedDisulfide(_)
+                            )
+                        {
+                            continue;
+                        }
                         return (c1, c2, d_sg);
                     }
                 }
@@ -820,8 +840,8 @@ mod tests {
             "Without chi_frame, CB-CB = {cb_dist:.2} Å must trigger Cβ-fallback false disulfide"
         );
 
-        let (red_c1, red_c2, red_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 3.92);
-        let (ox_c1, ox_c2, ox_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 2.04);
+        let (red_c1, red_c2, red_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 3.92, false);
+        let (ox_c1, ox_c2, ox_sg) = find_cxxc_rotamer_pair(&recon[2], &recon[5], 2.04, true);
         assert!(red_sg > 3.7 && red_sg < 4.1, "reduced SG-SG = {red_sg}");
         assert!(ox_sg > 1.85 && ox_sg < 2.25, "oxidized SG-SG = {ox_sg}");
 
