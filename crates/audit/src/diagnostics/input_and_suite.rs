@@ -552,8 +552,11 @@ fn format_non_iupac_stripped_obs(
     positions_label: Option<&str>,
 ) -> AuditObservationDto {
     let msg = match positions_label {
+        Some(lbl) if !lbl.is_empty() && !spans.is_empty() => format!(
+            "Ignored {invalid_chars} non-canonical character(s) in chain '{header}' at raw input position(s) {lbl} (spans mark expressed-sequence anchor(s))."
+        ),
         Some(lbl) if !lbl.is_empty() => format!(
-            "Ignored {invalid_chars} non-canonical character(s) in chain '{header}' at position(s) {lbl}."
+            "Ignored {invalid_chars} non-canonical character(s) in chain '{header}' at raw input position(s) {lbl}."
         ),
         _ => format!("Ignored {invalid_chars} non-canonical character(s) in chain '{header}'."),
     };

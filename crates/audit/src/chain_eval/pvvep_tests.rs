@@ -1352,3 +1352,88 @@ fn wave11b_batch_chromophore_indel_abstains_under_3d_only_and_preserves_non_tria
     );
     assert!(outside.composite_score.is_some());
 }
+
+#[test]
+fn wave13_r1_mixed_secondary_domain_sub_and_unmodeled_idr_indel_prefers_unmodeled_gap() {
+    use pvault_core::epistasis::{
+        BatchStruct3dStatus, PerResidue3dSiteTrack, ResidueBurialClass, ResidueDsspClass,
+    };
+
+    // 25-aa dual-modality landscape: primary 3D covers only 0-based 5..=14; secondary projected
+    // domain covers 18..=24 in `site_track`; 0..=4 is a true unmodeled IDR gap.
+    let wt = "MDEFGHIKLMNPQRSTVWYACDEFG";
+    let wt_res = residues_from_ascii(wt);
+    let mut land = synthetic_v5_landscape(wt, true, true);
+    for pos0 in 0..wt_res.len() {
+        let in_primary = (5..=14).contains(&pos0);
+        if !in_primary {
+            land.ref_to_atom[pos0] = None;
+            if pos0 < land.struct3d_col_covered.len() {
+                land.struct3d_col_covered[pos0] = false;
+            }
+        }
+    }
+    let mut track = PerResidue3dSiteTrack::empty(wt_res.len());
+    for entry in &mut track.entries[18..] {
+        entry.burial = Some(ResidueBurialClass::Surface);
+        entry.dssp = Some(ResidueDsspClass::Helix);
+    }
+
+    // 1. Pure secondary-domain sub at pos1=20 (0-based 19, Y->W) -> OutsidePrimary3dDomain.
+    let mut pure_sec = wt_res.clone();
+    pure_sec[19] = Residue::W;
+    // 2. Mixed secondary-domain sub (pos1=20) + unmodeled IDR deletion (pos1=2..=3, D/E) ->
+    //    UnmodeledBackboneGap MUST take strict precedence over OutsidePrimary3dDomain!
+    let mut mixed_idr_del = pure_sec.clone();
+    mixed_idr_del.drain(1..=2);
+    // 3. Pure secondary-domain deletion (pos1=22, D) -> OutsidePrimary3dDomain.
+    let mut pure_sec_del = wt_res.clone();
+    pure_sec_del.remove(21);
+
+    let to_str = |r: &[Residue]| r.iter().map(|a| a.to_char()).collect::<String>();
+    let seqs = vec![
+        format!("wt:{wt}"),
+        format!("sec_sub:{}", to_str(&pure_sec)),
+        format!("mixed_idr_del:{}", to_str(&mixed_idr_del)),
+        format!("sec_del:{}", to_str(&pure_sec_del)),
+    ];
+    let query = ConstructAuditQuery::new(wt);
+    let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &seqs,
+        expressed_parent_residues: Some(&wt_res),
+        site_track: Some(&track),
+        invalid_entry_indices: &[],
+        explicit_edits: None,
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+    })
+    .expect("batch eval")
+    .expect("ParentAnchored");
+
+    let by_label = |lbl: &str| {
+        entries
+            .iter()
+            .find(|e| e.construct_label == lbl)
+            .unwrap_or_else(|| panic!("missing {lbl}"))
+    };
+    assert_eq!(
+        by_label("sec_sub").struct3d_status,
+        Some(BatchStruct3dStatus::OutsidePrimary3dDomain)
+    );
+    assert_eq!(
+        by_label("sec_del").struct3d_status,
+        Some(BatchStruct3dStatus::OutsidePrimary3dDomain)
+    );
+    let mixed = by_label("mixed_idr_del");
+    assert_eq!(
+        mixed.struct3d_status,
+        Some(BatchStruct3dStatus::UnmodeledBackboneGap),
+        "mixed secondary-domain sub + unmodeled IDR deletion must obey UnmodeledBackboneGap > OutsidePrimary3dDomain: {mixed:?}"
+    );
+    assert!(
+        !mixed.unmodeled_3d_sites.is_empty(),
+        "unmodeled IDR deletion positions must populate unmodeled_3d_sites"
+    );
+}

@@ -1880,10 +1880,19 @@ fn build_non_iupac_stripped_spans(
         let extra_u16 = u16::try_from(run_end.saturating_sub(run_start)).unwrap_or(u16::MAX);
         let start1 = anchor.get();
         let end1 = start1.saturating_add(extra_u16).min(max_exp);
-        if let Some(span) = ConstructSpan1::from_raw_1based(start1, end1)
-            && spans.last() != Some(&span)
-        {
-            spans.push(span);
+        if let Some(span) = ConstructSpan1::from_raw_1based(start1, end1) {
+            if let Some(prev) = spans.last_mut()
+                && start1 <= prev.end_1based()
+            {
+                if let Some(merged) = ConstructSpan1::from_raw_1based(
+                    prev.start_1based(),
+                    prev.end_1based().max(end1),
+                ) {
+                    *prev = merged;
+                }
+            } else {
+                spans.push(span);
+            }
         }
     }
     spans

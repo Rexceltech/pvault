@@ -3706,17 +3706,16 @@ fn select_batch_substitution_primary_edit(
     )
 }
 
-fn classify_indel_events_3d_coverage(
+fn extend_batch_3d_coverage_with_indel_events(
     landscape: &PvvepProteinLandscape,
     site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
-    events: &[ConstructMutationEvent],
     cargo_offset0: usize,
-) -> (bool, bool) {
-    if landscape.fitness_source != FitnessSource::PvvepDual3dEvo {
-        return (false, false);
+    events: &[ConstructMutationEvent],
+    coverage: &mut Batch3dSiteCoveragePartition,
+) {
+    if !landscape.has_3d() {
+        return;
     }
-    let mut any_unmodeled_gap = false;
-    let mut any_outside_primary_3d = false;
     let mut observe = |cargo_pos0: usize| match classify_site_3d_coverage_state(
         landscape,
         site_track,
@@ -3724,8 +3723,14 @@ fn classify_indel_events_3d_coverage(
         cargo_pos0,
     ) {
         Site3dCoverageState::Primary3dScored => {}
-        Site3dCoverageState::SecondaryProjected3dDomain => any_outside_primary_3d = true,
-        Site3dCoverageState::UnmodeledBackboneGap => any_unmodeled_gap = true,
+        Site3dCoverageState::SecondaryProjected3dDomain => {
+            coverage.has_outside_primary_3d_domain = true;
+        }
+        Site3dCoverageState::UnmodeledBackboneGap => {
+            if let Some(pos1) = ConstructPos1::try_from_usize(cargo_offset0 + cargo_pos0 + 1) {
+                coverage.unmodeled_3d_sites.push(pos1);
+            }
+        }
     };
     for ev in events {
         match *ev {
@@ -3749,7 +3754,8 @@ fn classify_indel_events_3d_coverage(
             _ => {}
         }
     }
-    (any_unmodeled_gap, any_outside_primary_3d)
+    coverage.unmodeled_3d_sites.sort_unstable();
+    coverage.unmodeled_3d_sites.dedup();
 }
 
 struct BatchIndelPrimaryEditInput<'a> {
@@ -4002,12 +4008,9 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
     let scored_edit_count = u16::try_from(scored_sub_count.saturating_add(gap_edits.len()))
         .unwrap_or(u16::MAX)
         .max(1);
-    let (indel_unmodeled_gap, indel_outside_primary_3d) =
-        classify_indel_events_3d_coverage(landscape, site_track, cand.events, cargo_offset0);
     let mut guards = site_annotation.guards;
-    if indel_unmodeled_gap
-        || (landscape.fitness_source == FitnessSource::PvvepDual3dEvo
-            && !coverage.unmodeled_3d_sites.is_empty())
+    if landscape.fitness_source == FitnessSource::PvvepDual3dEvo
+        && !coverage.unmodeled_3d_sites.is_empty()
     {
         guards = guards.with_unmodeled_3d_gap();
     }
@@ -4054,8 +4057,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
         unmodeled_3d_sites: coverage.unmodeled_3d_sites,
-        has_outside_primary_3d_domain: coverage.has_outside_primary_3d_domain
-            || indel_outside_primary_3d,
+        has_outside_primary_3d_domain: coverage.has_outside_primary_3d_domain,
         has_template_mismatch_abstained: scored
             .sub_scored
             .is_some_and(|s| s.has_template_mismatch_abstained),
@@ -4088,8 +4090,15 @@ fn score_batch_indel_entry(
         ctx.track_span,
         triad_mode,
     );
-    let coverage =
+    let mut coverage =
         partition_batch_3d_coverage_sites(landscape, ctx.inp.site_track, cargo_offset0, &subs);
+    extend_batch_3d_coverage_with_indel_events(
+        landscape,
+        ctx.inp.site_track,
+        cargo_offset0,
+        cand.events,
+        &mut coverage,
+    );
     let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
     let scored = match score_batch_indel_with_chromophore_guard(
         ctx,

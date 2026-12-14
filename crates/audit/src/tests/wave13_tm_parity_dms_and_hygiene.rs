@@ -773,6 +773,115 @@ fn wave13_a9_non_iupac_stripped_spans_match_contiguous_runs_and_clamp_tail() {
         .find(|o| o.code == AuditObservationCode::NonIupacCharactersStripped)
         .expect("tail obs");
     assert_eq!(tail_obs.spans, vec![cspan(10, 10)]);
+    assert!(
+        tail_obs
+            .message
+            .contains("raw input position(s) 11, 12, 13")
+            && tail_obs.message.contains("expressed-sequence anchor(s)"),
+        "expected raw-vs-expressed anchor framing, got: {}",
+        tail_obs.message
+    );
+
+    // Nearby stripped runs separated by fewer residues than Run 1's length merge into strictly
+    // disjoint sorted spans (never emitting overlapping [11..=13], [12..=13]).
+    let nearby = parse_audit_chains_tolerant(">nearby\nMKTAYIAKQR123Q456VS");
+    let nearby_obs = nearby
+        .observations
+        .iter()
+        .find(|o| o.code == AuditObservationCode::NonIupacCharactersStripped)
+        .expect("nearby obs");
+    assert!(
+        nearby_obs
+            .spans
+            .windows(2)
+            .all(|w| w[0].end_1based() < w[1].start_1based()),
+        "merged stripped spans must be strictly sorted and disjoint: {:?}",
+        nearby_obs.spans
+    );
+    assert_eq!(nearby_obs.spans, vec![cspan(11, 13)]);
+}
+
+#[test]
+fn wave13_r1_tm_non_finite_fail_closed_and_insertion_context_ssot() {
+    use crate::chain_eval::PrecomputedChainSpine;
+    use crate::chain_eval::spine::{
+        apply_3d_tm_corroboration_and_globular_filter, resolve_tm_insertion_context,
+    };
+    use crate::linkers_orthologs::PreDomakPdomResult;
+    use pvault_core::biophysics::{
+        BiophysicsSummaryDto, SignalPeptideOverride, SolubleCoreCropDto, Tm3dSlabEvidence,
+        TmHelixDomainContext, TmInsertionContext, TopologySpanDto, TopologySpanKind,
+        compute_soluble_core_crop,
+    };
+    use pvault_core::types::PolypeptideSlice;
+
+    let mk_tm = |s: u16, e: u16, peak: f32| TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        span: cspan(s, e),
+        peak_score: peak,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    };
+
+    // 1. Finding 1: NaN peak_score MUST fail closed even inside a MultiPassCooperative bundle.
+    let seq = parse_res(&"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV".repeat(3));
+    let spine = PrecomputedChainSpine::empty_short_circuit(seq.len());
+    let mut crop = SolubleCoreCropDto {
+        recommended_span: Some(cspan(1, u16::try_from(seq.len()).expect("len"))),
+        topology_spans: vec![
+            mk_tm(10, 30, 3.0),
+            mk_tm(45, 65, 3.0),
+            mk_tm(80, 100, f32::NAN),
+        ],
+        ..compute_soluble_core_crop(PolypeptideSlice::full_length(&[]))
+    };
+    let mut bio = BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&seq));
+    bio.tm_helices = 3;
+    let _ = apply_3d_tm_corroboration_and_globular_filter(
+        PolypeptideSlice::full_length(&seq),
+        ConstructCompartmentIntent::Cytosolic,
+        SignalPeptideOverride::curated_flag(false),
+        &PreDomakPdomResult::default(),
+        &spine,
+        &mut crop,
+        &mut bio,
+    );
+    assert_eq!(
+        bio.tm_helices, 2,
+        "NaN peak_score TM span must fail closed even under MultiPassCooperative"
+    );
+
+    // 2. Finding 2a: Two 3D-disproved soluble helices (domain = None per INV-TM-3D-BURIAL-MUTEX)
+    //    MUST NOT trigger MultiPassCooperative for a third weak unmodeled span.
+    let disproved_spans = [mk_tm(10, 30, 2.0), mk_tm(40, 60, 2.0), mk_tm(80, 100, -0.3)];
+    let disproved_slabs = [
+        Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+        Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+        Tm3dSlabEvidence::Unmodeled,
+    ];
+    let no_doms = [TmHelixDomainContext::None; 3];
+    assert_eq!(
+        resolve_tm_insertion_context(
+            &disproved_spans,
+            &disproved_slabs,
+            &no_doms,
+            Some(&[false; 3])
+        ),
+        TmInsertionContext::Standalone,
+        "DisprovedSolubleNonSlab helices must never boost weak spans into MultiPassCooperative"
+    );
+
+    // 3. Finding 2b: A 2-TM cooperative pair (1 RM-177 / primary anchor + 1 polar Hessa Fig. 4
+    //    helix at ΔG = +0.5 kcal/mol, peak_score = -0.5) resolves MultiPassCooperative.
+    let pair_spans = [mk_tm(10, 30, 2.0), mk_tm(50, 70, -0.5)];
+    let pair_slabs = [Tm3dSlabEvidence::Unmodeled; 2];
+    let pair_doms = [TmHelixDomainContext::None; 2];
+    assert_eq!(
+        resolve_tm_insertion_context(&pair_spans, &pair_slabs, &pair_doms, Some(&[true, false])),
+        TmInsertionContext::MultiPassCooperative,
+        "2-TM cooperative pair (1 RM-177 anchor + 1 polar helix) must resolve MultiPassCooperative"
+    );
 }
 
 #[test]

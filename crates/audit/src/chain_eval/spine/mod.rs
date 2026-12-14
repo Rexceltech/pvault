@@ -38,7 +38,7 @@ pub(super) use self::tm_3d_bayes::{
 };
 pub(crate) use self::tm_3d_bayes::{
     Tm3dChainEvalCache, TmSpan3dEnvironment, classify_tm_helix_3d_slab_evidence,
-    tm_helix_posterior_passes_admission,
+    resolve_tm_insertion_context, tm_helix_posterior_passes_admission,
 };
 pub(super) use self::tm_homolog::InitialTopologyTmSpec;
 pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};

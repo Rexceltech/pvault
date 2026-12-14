@@ -805,11 +805,17 @@ pub(in crate::chain_eval) fn classify_tm_helix_domain_context(
 const HESSA_COOP_MAX_DG_KCAL: f32 =
     (pvault_core::biophysics::HESSA_TM_COOP_THRESHOLD_MCAL as f32) / 1000.0;
 
+/// Single-authority multi-pass cooperative vs. standalone insertion-context classifier shared
+/// by `filter_globular_false_tm_spans_bayesian` and `pvtopo::filter_pvtopo_extra_alpha_tm_spans`
+/// (`INV-W13-TM-POSTERIOR-SSOT-1`): excludes `DisprovedSolubleNonSlab` and non-finite `peak_score`
+/// spans while honoring Hessa (2007) Fig. 4 cooperative pairs (`>= 1` primary/RM-177 anchor and
+/// `>= 2` non-disproved helices within `HESSA_TM_COOP_THRESHOLD_MCAL`).
 #[must_use]
-fn resolve_tm_insertion_context(
+pub(crate) fn resolve_tm_insertion_context(
     span_slice: &[TopologySpanDto],
     slabs: &[pvault_core::biophysics::Tm3dSlabEvidence],
     domains: &[pvault_core::biophysics::TmHelixDomainContext],
+    rm177_flags: Option<&[bool]>,
 ) -> pvault_core::biophysics::TmInsertionContext {
     use pvault_core::biophysics::{Tm3dSlabEvidence, TmHelixDomainContext, TmInsertionContext};
 
@@ -817,7 +823,8 @@ fn resolve_tm_insertion_context(
     let mut has_primary_anchor = false;
     let mut non_disproved_hessa_count = 0usize;
     for (i, s) in span_slice.iter().enumerate() {
-        if slabs[i].is_corroborated() {
+        let is_rm177 = rm177_flags.is_some_and(|flags| flags.get(i).copied().unwrap_or(false));
+        if is_rm177 || slabs[i].is_corroborated() {
             corroborated_or_strong += 1;
             has_primary_anchor = true;
             non_disproved_hessa_count += 1;
@@ -896,12 +903,18 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
             .collect(),
         None => vec![TmHelixDomainContext::None; span_slice.len()],
     };
-    let insertion_context = resolve_tm_insertion_context(span_slice, &slabs, &domains);
+    let insertion_context = resolve_tm_insertion_context(span_slice, &slabs, &domains, None);
     let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(span_slice.len());
     for (i, &span) in span_slice.iter().enumerate() {
         let has_negative_disproof = domains[i] != TmHelixDomainContext::None
             || slabs[i] == Tm3dSlabEvidence::DisprovedSolubleNonSlab;
         if !slabs[i].is_corroborated() {
+            // Fail closed on non-finite Hessa `peak_score` (`NaN` / `±Inf`) BEFORE Bayesian
+            // fusion so `MultiPassCooperative` (+1.60 nats) can never rescue a corrupted span
+            // (`INV-W13-TM-POSTERIOR-SSOT-1`).
+            if !span.peak_score.is_finite() {
+                continue;
+            }
             let post = fuse_single_tm_helix_posterior(
                 TmHelixEvidenceInput {
                     hessa_dg_kcal: -span.peak_score,

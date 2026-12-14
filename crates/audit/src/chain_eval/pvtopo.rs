@@ -1330,7 +1330,7 @@ fn filter_pvtopo_extra_alpha_tm_spans<'s>(
     spine: &'s PrecomputedChainSpine,
 ) -> (Vec<TopologySpanDto>, Option<Tm3dChainEvalCache<'s>>) {
     use pvault_core::biophysics::{
-        DecisionCostProfile, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
+        DecisionCostProfile, TmHelixDomainContext, TmHelixEvidenceInput,
         fuse_single_tm_helix_posterior,
     };
 
@@ -1349,20 +1349,12 @@ fn filter_pvtopo_extra_alpha_tm_spans<'s>(
     let domain_ctxs: Vec<TmHelixDomainContext> = (0..sorted_dtos.len())
         .map(|i| classify_tm_helix_domain_context(i, slab_evs[i], pre_domak_pdom, &tm_cache))
         .collect();
-    let corroborated_or_strong = sorted_dtos
-        .iter()
-        .enumerate()
-        .filter(|&(i, s)| {
-            sorted_rm177[i]
-                || slab_evs[i].is_corroborated()
-                || (domain_ctxs[i] == TmHelixDomainContext::None && -s.peak_score <= -0.5)
-        })
-        .count();
-    let insertion_context = if corroborated_or_strong >= 2 {
-        TmInsertionContext::MultiPassCooperative
-    } else {
-        TmInsertionContext::Standalone
-    };
+    let insertion_context = super::spine::resolve_tm_insertion_context(
+        &sorted_dtos,
+        &slab_evs,
+        &domain_ctxs,
+        Some(&sorted_rm177),
+    );
 
     let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(sorted_dtos.len());
     for (i, &dto) in sorted_dtos.iter().enumerate() {
