@@ -661,20 +661,34 @@ fn append_excised_disulfide_partner_conflict(
             (BrokenDisulfideCause::MutatedToNonCys, None) => " mutated to non-Cys".to_owned(),
             (BrokenDisulfideCause::ExcisedByTruncation, _) => String::new(),
         };
-        if entry.template_accession.is_empty() {
+        if entry.cause == BrokenDisulfideCause::MutatedToNonCys
+            && let Some(partner_pos1) = entry.construct_partner_pos1
+        {
+            let tpl_clause = if entry.template_accession.is_empty() {
+                format!("template Cys{}", entry.template_partner_atom_1based)
+            } else {
+                format!(
+                    "template Cys{} in {}",
+                    entry.template_partner_atom_1based, entry.template_accession
+                )
+            };
             let _ = write!(
                 buf,
-                "Cys{} (native partner template Cys{}{mut_clause})",
+                "Cys{} (native partner construct Cys{} [{tpl_clause}]{mut_clause})",
                 entry.construct_cys_1based.get(),
-                entry.template_partner_atom_1based,
+                partner_pos1.get(),
             );
         } else {
+            let tpl_suffix = if entry.template_accession.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", entry.template_accession)
+            };
             let _ = write!(
                 buf,
-                "Cys{} (native partner template Cys{}{mut_clause} in {})",
+                "Cys{} (native partner Cys{}{mut_clause}{tpl_suffix})",
                 entry.construct_cys_1based.get(),
                 entry.template_partner_atom_1based,
-                entry.template_accession,
             );
         }
     });

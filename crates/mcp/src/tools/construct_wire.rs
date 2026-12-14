@@ -882,12 +882,18 @@ pub(crate) fn maybe_register_audit_handle(
     cluster_id: Option<u32>,
     raw_json: Arc<str>,
 ) -> Option<AuditReportHandleId> {
-    store.insert_with_policy(
+    let dms_all_single_mutants = report
+        .dms_window
+        .as_ref()
+        .filter(|d| !d.all_single_mutants.is_empty())
+        .map(|d| Arc::from(d.all_single_mutants.as_slice()));
+    store.insert_with_policy_and_dms(
         policy,
         report.vault.clone(),
         cluster_id,
         report.chains.len(),
         raw_json,
+        dms_all_single_mutants,
     )
 }
 
@@ -1519,11 +1525,16 @@ mod tests {
             centroid_span: None,
             window_cols: 20,
             evaluated_single_mutants: 380,
+            beneficial_single_count: Some(
+                u32::try_from(singles.iter().filter(|m| m.composite_score > 0.0).count())
+                    .unwrap_or(u32::MAX),
+            ),
             mutable_columns_count: 20,
             locked_columns_count: 0,
             locked_positions: Vec::new(),
             unaligned_positions: Vec::new(),
-            top_single_mutants: singles,
+            top_single_mutants: singles.clone(),
+            all_single_mutants: singles,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             oxidizing_redox_cys_note: None,
         });
@@ -1586,6 +1597,138 @@ mod tests {
             Some(48)
         );
         assert_eq!(dms_body["has_more"], json!(false));
+    }
+
+    fn make_wave13_full_spectrum_dms_report(total_count: usize) -> ConstructAuditReportDto {
+        use pvault_core::epistasis::{
+            DmsSingleMutantEntry, DmsWindowTarget, FitnessSource,
+            finalize_dms_single_mutant_spectrum,
+        };
+        use pvault_core::types::{ConstructPos1, ConstructSpan1};
+
+        let mut raw_singles = Vec::with_capacity(total_count);
+        for i in 0..total_count {
+            let pos = u16::try_from(64 + (i / 19)).expect("pos");
+            let score = if i == 0 {
+                0.731_234_5_f32
+            } else {
+                -((i as f32) * 0.041_234_5)
+            };
+            raw_singles.push(DmsSingleMutantEntry {
+                rank: 0,
+                construct_pos: ConstructPos1::new(pos),
+                centroid_col: None,
+                wt_aa: 'A',
+                mut_aa: 'V',
+                mutation_code: format!("A{pos}V"),
+                composite_score: score,
+                msa_delta_e: Some(score),
+                delta_e_epistatic: Some(0.0),
+                struct3d_delta_e: Some(score * 0.5),
+                ultraconserved: false,
+                redox_cys_warning: false,
+            });
+        }
+        let spectrum = finalize_dms_single_mutant_spectrum(raw_singles, 16);
+        assert_eq!(spectrum.evaluated_single_mutants as usize, total_count);
+        assert_eq!(spectrum.beneficial_single_count, 1);
+        assert_eq!(spectrum.top_single_mutants.len(), 1);
+        assert_eq!(spectrum.all_single_mutants.len(), total_count);
+
+        let mut rep = make_synthetic_report(1, 32);
+        rep.dms_window = Some(WindowedDmsReport {
+            target: DmsWindowTarget::Construct {
+                span: ConstructSpan1::from_raw_1based(64, 78).expect("span"),
+            },
+            centroid_span: None,
+            window_cols: 15,
+            evaluated_single_mutants: spectrum.evaluated_single_mutants,
+            beneficial_single_count: Some(spectrum.beneficial_single_count),
+            mutable_columns_count: 12,
+            locked_columns_count: 3,
+            locked_positions: vec![68, 71, 75],
+            unaligned_positions: Vec::new(),
+            top_single_mutants: spectrum.top_single_mutants,
+            all_single_mutants: spectrum.all_single_mutants,
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            oxidizing_redox_cys_note: None,
+        });
+        rep
+    }
+
+    #[test]
+    fn wave13_dms_drilldown_pages_full_spectrum_including_deleterious_under_16k() {
+        use pvault_core::epistasis::DmsSingleMutantEntry;
+
+        let rep = make_wave13_full_spectrum_dms_report(228);
+        let full_resp = McpAuditInlineResponse {
+            cluster_id: Some(10),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            report: rep.clone(),
+        };
+        let (inline_val, full_raw) = serialize_normalized_audit_json(&full_resp).expect("full raw");
+        assert!(inline_val["dms_window"].get("all_single_mutants").is_none());
+        assert_eq!(
+            inline_val["dms_window"]["beneficial_single_count"],
+            json!(1)
+        );
+        assert_eq!(
+            inline_val["dms_window"]["top_single_mutants"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            Arc::from(full_raw.as_str()),
+        )
+        .expect("handle");
+        assert!(
+            store.total_bytes()
+                >= (full_raw.len() + 228 * core::mem::size_of::<DmsSingleMutantEntry>()) as u64
+        );
+
+        let mut collected = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let uri = format!("pvault://audit/@{handle}/dms?offset={offset}&limit=64");
+            let dms_res = crate::resources::read_audit_resource_payload(&mut store, &uri)
+                .expect("read dms page");
+            assert!(
+                serde_json::to_string(&dms_res).expect("ser").len() < crate::MAX_MCP_RESPONSE_BYTES
+            );
+            let body: Value =
+                serde_json::from_str(dms_res["contents"][0]["text"].as_str().expect("text"))
+                    .expect("parse body");
+            assert_eq!(body["total_single_count"], json!(228));
+            assert_eq!(body["beneficial_single_count"], json!(1));
+            let rows = body["dms_window"]["top_single_mutants"]
+                .as_array()
+                .expect("rows");
+            assert!(!rows.is_empty());
+            collected.extend(rows.iter().cloned());
+            if body["has_more"] == json!(false) {
+                break;
+            }
+            offset =
+                usize::try_from(body["next_offset"].as_u64().expect("next_offset")).expect("usize");
+        }
+        assert_eq!(collected.len(), 228);
+        assert!(collected[0]["composite_score"].as_f64().expect("score") > 0.0);
+        assert!(
+            collected.last().expect("last")["composite_score"]
+                .as_f64()
+                .expect("score")
+                < -5.0
+        );
     }
 
     #[test]

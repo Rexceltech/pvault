@@ -200,6 +200,7 @@ struct TmCoreAtom {
 /// Built once per chain before iterating `0..M` candidate TM spans across
 /// `filter_globular_false_tm_spans_bayesian`, `evaluate_chain_tm_loop_sidedness_posteriors`, and
 /// `refute_internal_tm_spans_by_homologs` (`0 B` / `0 ns` on 0-TM chains).
+#[derive(Clone)]
 pub(crate) struct Tm3dChainEvalCache<'a> {
     tm_spans: Cow<'a, [TopologySpanDto]>,
     membrane_slabs: &'a super::tm_slab::DualTrackMembraneSlabs3d,
@@ -720,6 +721,23 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     Tm3dSlabEvidence::Unmodeled
 }
 
+/// Single-authority calibrated TM posterior admission predicate (`INV-W13-TM-POSTERIOR-SSOT-1`):
+/// requires finite `p_tm` & `log_odds`, rejects `ConfidentNegative` and neutral/abstained
+/// `p_tm == 0.50` under `AmbiguousAbstain` (including non-finite Hessa `ΔG_app`), and enforces
+/// `p_tm >= 0.50`.
+#[inline]
+#[must_use]
+pub(crate) fn tm_helix_posterior_passes_admission(
+    post: &pvault_core::biophysics::TmHelixPosterior,
+) -> bool {
+    post.p_tm.is_finite()
+        && post.log_odds.is_finite()
+        && post.tier != pvault_core::biophysics::BayesianDecisionTier::ConfidentNegative
+        && post.p_tm >= crate::chain_eval::pvtopo::TM_HARD_CONFLICT_MIN_POSTERIOR
+        && (post.p_tm > crate::chain_eval::pvtopo::TM_HARD_CONFLICT_MIN_POSTERIOR
+            || post.tier == pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive)
+}
+
 /// Classifies globular Pfam / 3D burial context for candidate TM helix `tm_idx`
 /// (`INV-TM-3D-BURIAL-MUTEX`).
 ///
@@ -728,7 +746,7 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
 /// `slab_3d != Tm3dSlabEvidence::DisprovedSolubleNonSlab` so exposed single-pass TM helices
 /// (`ExposedLipidBeltOrTmBundle`) are never falsely penalized by mere Cα existence and 3D
 /// coordinates are never double-counted with `NonSpanningLoop` / β-barrel disproofs.
-fn classify_tm_helix_domain_context(
+pub(in crate::chain_eval) fn classify_tm_helix_domain_context(
     tm_idx: usize,
     slab_3d: pvault_core::biophysics::Tm3dSlabEvidence,
     pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
@@ -784,7 +802,51 @@ fn classify_tm_helix_domain_context(
     TmHelixDomainContext::None
 }
 
-/// Prunes candidate TM helices carrying negative globular-domain or 3D-soluble disproof evidence
+const HESSA_COOP_MAX_DG_KCAL: f32 =
+    (pvault_core::biophysics::HESSA_TM_COOP_THRESHOLD_MCAL as f32) / 1000.0;
+
+#[must_use]
+fn resolve_tm_insertion_context(
+    span_slice: &[TopologySpanDto],
+    slabs: &[pvault_core::biophysics::Tm3dSlabEvidence],
+    domains: &[pvault_core::biophysics::TmHelixDomainContext],
+) -> pvault_core::biophysics::TmInsertionContext {
+    use pvault_core::biophysics::{Tm3dSlabEvidence, TmHelixDomainContext, TmInsertionContext};
+
+    let mut corroborated_or_strong = 0usize;
+    let mut has_primary_anchor = false;
+    let mut non_disproved_hessa_count = 0usize;
+    for (i, s) in span_slice.iter().enumerate() {
+        if slabs[i].is_corroborated() {
+            corroborated_or_strong += 1;
+            has_primary_anchor = true;
+            non_disproved_hessa_count += 1;
+            continue;
+        }
+        if domains[i] == TmHelixDomainContext::None
+            && slabs[i] != Tm3dSlabEvidence::DisprovedSolubleNonSlab
+            && s.peak_score.is_finite()
+        {
+            let dg = -s.peak_score;
+            if dg <= -0.5 {
+                corroborated_or_strong += 1;
+            }
+            if dg <= 0.0 {
+                has_primary_anchor = true;
+            }
+            if dg <= HESSA_COOP_MAX_DG_KCAL {
+                non_disproved_hessa_count += 1;
+            }
+        }
+    }
+    if corroborated_or_strong >= 2 || (has_primary_anchor && non_disproved_hessa_count >= 2) {
+        TmInsertionContext::MultiPassCooperative
+    } else {
+        TmInsertionContext::Standalone
+    }
+}
+
+/// Prunes candidate TM helices failing the calibrated `>= 0.50` TM posterior admission floor
 /// whose `fuse_single_tm_helix_posterior` classifies as `ConfidentNegative` (`p_tm <= 0.20`),
 /// while preserving 1D Hessa Fig. 4 cooperative multi-pass helices (`domain_context == None`) and
 /// 3D-rescued polar helices (`CorroboratedByBundleSlab`) (`INV-TM-3D-LIPID-BELT-1`).
@@ -801,8 +863,8 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
     crop: &mut SolubleCoreCropDto,
 ) -> Option<Tm3dChainEvalCache<'a>> {
     use pvault_core::biophysics::{
-        BayesianDecisionTier, DecisionCostProfile, Tm3dSlabEvidence, TmHelixDomainContext,
-        TmHelixEvidenceInput, TmInsertionContext, fuse_single_tm_helix_posterior,
+        DecisionCostProfile, Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput,
+        TmInsertionContext, fuse_single_tm_helix_posterior,
     };
 
     let mut tm_spans: Vec<TopologySpanDto> = crop
@@ -811,40 +873,35 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
         .copied()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .collect();
-    if tm_spans.is_empty()
-        || (pre_domak_pdom.spans.is_empty()
-            && spine.pre_resolved_3d.is_none()
-            && spine.core.afdb_disorder_track.is_none())
-    {
+    if tm_spans.is_empty() {
         return None;
     }
     tm_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
-    let tm_3d_cache = Tm3dChainEvalCache::build_owned(construct_slice.residues(), tm_spans, spine);
-    let span_slice = tm_3d_cache.tm_spans.as_ref();
-    let slabs: Vec<Tm3dSlabEvidence> = (0..span_slice.len())
-        .map(|i| classify_tm_helix_3d_slab_evidence(i, rescued_spans, &tm_3d_cache))
-        .collect();
-    let domains: Vec<TmHelixDomainContext> = (0..span_slice.len())
-        .map(|i| classify_tm_helix_domain_context(i, slabs[i], pre_domak_pdom, &tm_3d_cache))
-        .collect();
-    let corroborated_or_strong = span_slice
-        .iter()
-        .enumerate()
-        .filter(|&(i, s)| {
-            slabs[i].is_corroborated()
-                || (domains[i] == TmHelixDomainContext::None && -s.peak_score <= -0.5)
-        })
-        .count();
-    let insertion_context = if corroborated_or_strong >= 2 {
-        TmInsertionContext::MultiPassCooperative
-    } else {
-        TmInsertionContext::Standalone
+    let has_3d_tracks = spine.pre_resolved_3d.is_some() || spine.core.afdb_disorder_track.is_some();
+    let tm_3d_cache = (has_3d_tracks || !pre_domak_pdom.spans.is_empty()).then(|| {
+        Tm3dChainEvalCache::build_owned(construct_slice.residues(), tm_spans.clone(), spine)
+    });
+    let span_slice: &[TopologySpanDto] = tm_3d_cache
+        .as_ref()
+        .map_or(tm_spans.as_slice(), |c| c.tm_spans.as_ref());
+    let slabs: Vec<Tm3dSlabEvidence> = match tm_3d_cache.as_ref() {
+        Some(cache) => (0..span_slice.len())
+            .map(|i| classify_tm_helix_3d_slab_evidence(i, rescued_spans, cache))
+            .collect(),
+        None => vec![Tm3dSlabEvidence::Unmodeled; span_slice.len()],
     };
+    let domains: Vec<TmHelixDomainContext> = match tm_3d_cache.as_ref() {
+        Some(cache) => (0..span_slice.len())
+            .map(|i| classify_tm_helix_domain_context(i, slabs[i], pre_domak_pdom, cache))
+            .collect(),
+        None => vec![TmHelixDomainContext::None; span_slice.len()],
+    };
+    let insertion_context = resolve_tm_insertion_context(span_slice, &slabs, &domains);
     let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(span_slice.len());
     for (i, &span) in span_slice.iter().enumerate() {
         let has_negative_disproof = domains[i] != TmHelixDomainContext::None
             || slabs[i] == Tm3dSlabEvidence::DisprovedSolubleNonSlab;
-        if has_negative_disproof && !slabs[i].is_corroborated() {
+        if !slabs[i].is_corroborated() {
             let post = fuse_single_tm_helix_posterior(
                 TmHelixEvidenceInput {
                     hessa_dg_kcal: -span.peak_score,
@@ -854,19 +911,31 @@ fn filter_globular_false_tm_spans_bayesian<'a>(
                 },
                 DecisionCostProfile::HighFpCostWarningOrCrop,
             );
-            if post.tier == BayesianDecisionTier::ConfidentNegative {
+            // Preserve verified Hessa (2007) Fig. 4 cooperative multi-pass helices without
+            // negative Pfam/3D disproof (`ΔG <= HESSA_TM_COOP_THRESHOLD_MCAL = +2.0 kcal/mol`),
+            // while enforcing the strict `>= 0.50` calibrated non-Abstained posterior floor on
+            // standalone helices, non-finite inputs, and disproved spans (`INV-W13-TM-POSTERIOR-SSOT-1`).
+            let cooperative_fig4_allowed = insertion_context
+                == TmInsertionContext::MultiPassCooperative
+                && !has_negative_disproof
+                && span.peak_score.is_finite()
+                && -span.peak_score <= HESSA_COOP_MAX_DG_KCAL;
+            if !cooperative_fig4_allowed && !tm_helix_posterior_passes_admission(&post) {
                 continue;
             }
         }
         kept.push(span);
     }
     if kept.len() == span_slice.len() {
-        return Some(tm_3d_cache);
+        return tm_3d_cache;
     }
     // Hessa (2007) Fig. 4 cooperative-only helices (`peak_score < 0.0`, ΔG_app > 0 kcal/mol)
     // cannot stand alone once every primary hydrophobic TM anchor (`peak_score >= 0.0`) has been
     // pruned by 3D/Pfam globular disproof (e.g., Huntingtin HEAT repeat 284..302 at ΔG = +1.56).
-    if kept.iter().all(|s| s.peak_score < 0.0) {
+    if kept
+        .iter()
+        .all(|s| !s.peak_score.is_finite() || s.peak_score < 0.0)
+    {
         kept.clear();
     }
     *crop = rebuild_topology_with_3d_tms(

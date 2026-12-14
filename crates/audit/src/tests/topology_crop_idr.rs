@@ -1086,8 +1086,9 @@ fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_wit
         );
         assert_eq!(bio.tm_helices, 0, "num_tms={num_tms}");
     }
-    // At borderline ΔG = -0.75 kcal/mol (peak_score = 0.75), calibrated P(TM) ≈ 0.2200 > 0.20
-    // lies inside the Chow abstain band so the filter honestly retains rather than over-pruning.
+    // INV-W13-TM-POSTERIOR-SSOT-1 (A1): At borderline ΔG = -0.75 kcal/mol inside a 3D buried
+    // globular shell, calibrated P(TM) ≈ 0.220 < 0.50 MUST be pruned (never admitted at 22%
+    // confidence to trigger a hard TM conflict).
     let (seq, atoms, tms) = build_buried_solenoid_fixture_with_peak(1, 0.75);
     let spine = spine_with_primary_and_afdb(
         seq.len(),
@@ -1112,8 +1113,8 @@ fn wave2_pr5_solenoid_1_2_and_3_span_false_tms_all_classify_buried_and_prune_wit
         &mut bio,
     );
     assert_eq!(
-        bio.tm_helices, 1,
-        "calibrated T=1.5662 abstains at p_tm=0.220"
+        bio.tm_helices, 0,
+        "INV-W13-TM-POSTERIOR-SSOT-1: sub-0.50 buried solenoid (p_tm=0.220) must be pruned"
     );
 }
 

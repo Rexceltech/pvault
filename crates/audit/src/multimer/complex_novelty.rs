@@ -330,6 +330,26 @@ pub(crate) fn reconcile_post_stage2_novelty(
     }
 
     if novelty_eval.novelty_status == ConstructNoveltyStatus::NovelMonomer
+        && let Some(summary) = valid_summaries.first()
+        && summary.seq_len < 30
+    {
+        novelty_eval.novelty_status = ConstructNoveltyStatus::None;
+        novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;
+        novelty_eval.novelty_note = if summary.has_homologous_cluster {
+            format!(
+                "Short peptide ({} aa, < 30 aa 3D template eligibility threshold) matched a vault sequence cluster without a 3D template and is not classified as a novel monomer.",
+                summary.seq_len,
+            )
+        } else {
+            format!(
+                "Short peptide ({} aa, < 30 aa 3D template eligibility threshold) is not classified as a novel monomer.",
+                summary.seq_len,
+            )
+        };
+        return;
+    }
+
+    if novelty_eval.novelty_status == ConstructNoveltyStatus::NovelMonomer
         && let Some(pfam_label) = valid_summaries
             .iter()
             .find_map(|s| s.severed_pfam_domain_label.as_deref())

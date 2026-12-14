@@ -269,7 +269,8 @@ pub use self::batch_frame::{
 };
 pub use self::contacts_csr::*;
 pub use self::dms_scan::{
-    MAX_DMS_SINGLES_PER_SITE, effective_dms_top_k, finalize_dms_redox_cys_note,
+    FinalizedDmsSpectrum, MAX_DMS_SINGLES_PER_SITE, effective_dms_top_k,
+    finalize_dms_redox_cys_note, finalize_dms_single_mutant_spectrum,
     sort_truncate_and_rank_dms_singles, validate_dms_window_span,
 };
 pub use self::evaluator::*;

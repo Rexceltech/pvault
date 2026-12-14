@@ -487,6 +487,8 @@ proptest! {
                     site_track: &track,
                     domains: &[],
                     parent_fitness_3d: None,
+                    p3d_reader: None,
+                    redox_ctx: crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
                     parent_pf01353_spans: &[cspan(1, 40)],
                     unblended_msa_indep: (!is_3d_only).then_some(evo_indep),
                     unblended_msa_total: (!is_3d_only).then_some(evo_tot),
@@ -719,6 +721,9 @@ fn wave11b_chimera_non_pf01353_partner_syg_and_insertion_parity_guards() {
             site_track: &PerResidue3dSiteTrack::empty(120),
             domains: std::slice::from_ref(&partner_dom),
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[cspan(1, 60)],
             unblended_msa_indep: Some(-2.0),
             unblended_msa_total: Some(-2.0),
@@ -788,6 +793,9 @@ fn wave11b_chromophore_insertion_parity_mixed_does_not_abstain() {
             site_track: &PerResidue3dSiteTrack::empty(mixed_expr.len()),
             domains: std::slice::from_ref(&gfp_dom),
             parent_fitness_3d: Some(gfp_tpl.as_ref()),
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[cspan(1, 60)],
             unblended_msa_indep: None,
             unblended_msa_total: None,
@@ -839,6 +847,9 @@ fn wave11b_cross_template_chromophore_insertion_fails_closed_under_3d_only() {
             site_track: &PerResidue3dSiteTrack::empty(ins_expr.len()),
             domains: &[],
             parent_fitness_3d: Some(cro_tpl.as_ref()),
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[cspan(1, 60)],
             unblended_msa_indep: None,
             unblended_msa_total: None,
@@ -863,6 +874,9 @@ fn wave11b_cross_template_chromophore_insertion_fails_closed_under_3d_only() {
             site_track: &PerResidue3dSiteTrack::empty(ins_expr.len()),
             domains: std::slice::from_ref(&gfp_dom),
             parent_fitness_3d: Some(gfp_tpl.as_ref()),
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[cspan(1, 60)],
             unblended_msa_indep: None,
             unblended_msa_total: None,

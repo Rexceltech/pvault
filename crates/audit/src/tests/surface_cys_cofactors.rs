@@ -4706,6 +4706,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
     let mut model = ChainStructuralModel {
         excised_disulfide_partners: vec![ExcisedDisulfidePartnerEntry {
             construct_cys_1based: cpos(24),
+            construct_partner_pos1: None,
             template_partner_atom_1based: 127,
             template_accession: "2VB1_A".to_owned(),
             cause: pvault_3d::BrokenDisulfideCause::ExcisedByTruncation,

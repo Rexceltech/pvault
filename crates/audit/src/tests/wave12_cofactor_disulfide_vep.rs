@@ -67,8 +67,10 @@ fn stub_pvtopo_cache(kind: TopoSortingKind, cleavage_end0: u16) -> PvTopoSpineCa
             kind,
             cleavage_end0,
         }),
+        sorting_signal_posterior: 0.90,
         cleavage_end0: None,
         alpha_tm_spans: Vec::new(),
+        alpha_tm_span_posteriors: Vec::new(),
         beta_omp_spans: Vec::new(),
         state_path: Vec::new(),
         orientation_posteriors_q8: Vec::new(),
@@ -117,7 +119,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     let state_trunc_holo = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
         has_annotations: false,
         has_excised_active_sites: false,
-        has_biological_holo_template: true,
+        holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
     });
     assert_eq!(
@@ -130,7 +132,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     let state_excised = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
         has_annotations: false,
         has_excised_active_sites: true,
-        has_biological_holo_template: true,
+        holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
     });
     assert_eq!(

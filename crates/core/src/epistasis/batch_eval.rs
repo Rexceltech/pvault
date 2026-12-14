@@ -1977,6 +1977,7 @@ pub struct UnscoredBatchEntrySpec {
     pub unscored_positions: Vec<ConstructPos1>,
     pub delta_mass_da: Option<f64>,
     pub unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub has_outside_primary_3d_domain: bool,
     pub has_template_mismatch_abstained: bool,
     pub site_annotation: BatchSiteAnnotation,
 }
@@ -1989,6 +1990,8 @@ pub fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatch
         Some(BatchStruct3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
         Some(BatchStruct3dStatus::UnmodeledBackboneGap)
+    } else if spec.has_outside_primary_3d_domain {
+        Some(BatchStruct3dStatus::OutsidePrimary3dDomain)
     } else if spec.has_template_mismatch_abstained {
         Some(BatchStruct3dStatus::TemplateMismatchAbstained)
     } else {
@@ -2057,6 +2060,7 @@ pub struct ScoredBatchEntrySpec {
     pub site_annotation: BatchSiteAnnotation,
     pub delta_mass_da: Option<f64>,
     pub unmodeled_3d_sites: Vec<ConstructPos1>,
+    pub has_outside_primary_3d_domain: bool,
     pub has_template_mismatch_abstained: bool,
 }
 
@@ -2066,6 +2070,8 @@ pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRank
         Some(BatchStruct3dStatus::CovalentPtmGap)
     } else if !spec.unmodeled_3d_sites.is_empty() {
         Some(BatchStruct3dStatus::UnmodeledBackboneGap)
+    } else if spec.has_outside_primary_3d_domain {
+        Some(BatchStruct3dStatus::OutsidePrimary3dDomain)
     } else if spec.has_template_mismatch_abstained {
         Some(BatchStruct3dStatus::TemplateMismatchAbstained)
     } else {
@@ -2204,6 +2210,7 @@ fn unscored_parent_anchored_entry(
             unscored_positions: diff.unscored_positions,
             delta_mass_da: (!status.is_outlier()).then_some(delta_mass_da).flatten(),
             unmodeled_3d_sites: Vec::new(),
+            has_outside_primary_3d_domain: false,
             has_template_mismatch_abstained: false,
             site_annotation,
         }),
@@ -2431,6 +2438,7 @@ fn build_parent_anchored_entry(
             site_annotation,
             delta_mass_da,
             unmodeled_3d_sites: Vec::new(),
+            has_outside_primary_3d_domain: false,
             has_template_mismatch_abstained: false,
         }),
         evaluated_potts_multi_sub: potts.evaluated_multi_sub,
@@ -2457,6 +2465,7 @@ fn build_unanchored_or_divergent_entry(
             unscored_positions: Vec::new(),
             delta_mass_da: None,
             unmodeled_3d_sites: Vec::new(),
+            has_outside_primary_3d_domain: false,
             has_template_mismatch_abstained: false,
             site_annotation: BatchSiteAnnotation::default(),
         });
@@ -2503,6 +2512,7 @@ fn build_unanchored_or_divergent_entry(
         site_annotation: BatchSiteAnnotation::default(),
         delta_mass_da,
         unmodeled_3d_sites: Vec::new(),
+        has_outside_primary_3d_domain: false,
         has_template_mismatch_abstained: false,
     })
 }
@@ -2526,6 +2536,7 @@ fn build_ranked_batch_entries(
                     unscored_positions: Vec::new(),
                     delta_mass_da: None,
                     unmodeled_3d_sites: Vec::new(),
+                    has_outside_primary_3d_domain: false,
                     has_template_mismatch_abstained: false,
                     site_annotation: BatchSiteAnnotation::default(),
                 });
@@ -2723,6 +2734,7 @@ mod batch_eval_tests {
             unscored_positions: Vec::new(),
             delta_mass_da: None,
             unmodeled_3d_sites: vec![pos2],
+            has_outside_primary_3d_domain: false,
             has_template_mismatch_abstained: false,
             site_annotation: BatchSiteAnnotation::default(),
         });
@@ -2783,6 +2795,7 @@ mod batch_eval_tests {
             },
             delta_mass_da: None,
             unmodeled_3d_sites: Vec::new(),
+            has_outside_primary_3d_domain: false,
             has_template_mismatch_abstained: false,
         })
     }

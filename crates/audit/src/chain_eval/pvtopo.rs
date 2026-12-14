@@ -4,7 +4,10 @@
 //! `INV-W3-CLEAVAGE-CROP-SSOT-6`, `INV-SEAM-4`, `INV-W12-PVTOPO-TRANSIT-GATE-4`).
 
 use super::PrecomputedChainSpine;
-use super::spine::{Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment};
+use super::spine::{
+    Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment, classify_tm_helix_3d_slab_evidence,
+    classify_tm_helix_domain_context, tm_helix_posterior_passes_admission,
+};
 use core::cell::RefCell;
 use core::num::NonZeroU16;
 use pvault_3d::MembraneSlabClass;
@@ -45,10 +48,14 @@ const MAX_PVTOPO_SP_MARGINAL_PREFIX: usize = 70;
 /// anchors on partial ectodomain crystal structures).
 const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
 
-/// Minimum calibrated N-terminal `Sec/SPI` posterior probability (`0.50`) required to activate
-/// a predicted `Sec/SPI` signal peptide or hard `SIGNAL_PEPTIDE_IN_CYTOSOLIC` conflict
-/// (`INV-W11-SP-POSTERIOR-SSOT-2`).
+/// Minimum calibrated N-terminal `Sec/SPI` (or bacterial `Sec/SPII`/`Tat`) posterior probability
+/// (`0.50`) required to activate a predicted sorting peptide or hard `SIGNAL_PEPTIDE_IN_CYTOSOLIC`
+/// conflict (`INV-W11-SP-POSTERIOR-SSOT-2`, `INV-W13-BACTERIAL-LEADER-CYTO-2`).
 pub(crate) const SP_HARD_CONFLICT_MIN_POSTERIOR: f32 = 0.50;
+
+/// Minimum calibrated α-TM posterior probability (`0.50`) required to admit a non-RM-177 candidate
+/// TM helix or emit `TM_IN_CYTOSOLIC` / `TM_ANCHOR_IN_SECRETED` (`INV-W13-TM-POSTERIOR-SSOT-1`).
+pub(crate) const TM_HARD_CONFLICT_MIN_POSTERIOR: f32 = 0.50;
 
 /// Minimum calibrated `PVTOPO01 v3` orientation posterior probability (`0.85`, Chow 1970 optimal
 /// reject option) required to commit `CytosolicInside` or `LumenalOrPeriplasmicOutside` when
@@ -315,6 +322,55 @@ pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<
         .then_some(sig.cleavage_end0)
 }
 
+/// Extracts the calibrated N-terminal CRF marginal posterior `P(state_0 == sig.kind)` in `[0, 1]`
+/// (`0.0` if absent or non-finite; `INV-W13-BACTERIAL-LEADER-CYTO-2`).
+#[inline]
+#[must_use]
+fn extract_sorting_signal_posterior(
+    state_posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+    sig: Option<PvTopoSortingSignal>,
+) -> f32 {
+    let Some(sig) = sig else {
+        return 0.0;
+    };
+    let state = match sig.kind {
+        TopoSortingKind::SecSpi => CrfState::SecSpi,
+        TopoSortingKind::SecSpii => CrfState::SecSpii,
+        TopoSortingKind::Tat => CrfState::Tat,
+        TopoSortingKind::Mtp => CrfState::Mtp,
+        TopoSortingKind::Ctp => CrfState::Ctp,
+    };
+    match state_posteriors.first().map(|row| row[state.index()]) {
+        Some(p) if p.is_finite() => p.clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// Extracts the peak calibrated CRF α-TM marginal posterior (`p_in_out + p_out_in`) across a
+/// `1-based` inclusive `PvTopoSpan` (`0.0` if empty or non-finite; `INV-W13-TM-POSTERIOR-SSOT-1`).
+#[inline]
+#[must_use]
+fn extract_alpha_tm_span_peak_posterior(
+    state_posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+    span: PvTopoSpan,
+) -> f32 {
+    let s0 = usize::from(span.start_1based.saturating_sub(1)).min(state_posteriors.len());
+    let e0 = usize::from(span.end_1based).min(state_posteriors.len());
+    if s0 >= e0 {
+        return 0.0;
+    }
+    let tm_in = CrfState::AlphaTmInToOut.index();
+    let tm_out = CrfState::AlphaTmOutToIn.index();
+    let mut peak = 0.0_f32;
+    for row in &state_posteriors[s0..e0] {
+        let p = row[tm_in] + row[tm_out];
+        if p.is_finite() {
+            peak = peak.max(p.clamp(0.0, 1.0));
+        }
+    }
+    peak
+}
+
 /// Minimum overlap (`5 aa`) for an `RM-177` `AlphaTm` slab span to govern a `PVTOPO01 v3` span.
 const RM177_SPAN_OVERLAP_MIN_AA: u16 = 5;
 
@@ -324,6 +380,7 @@ const RM177_SPAN_OVERLAP_MIN_AA: u16 = 5;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExpressedLeaderPvTopoSummary {
     pub(crate) sorting_signal: Option<PvTopoSortingSignal>,
+    pub(crate) sorting_signal_posterior: f32,
     pub(crate) cleavage_end0: Option<u16>,
     pub(crate) p_sec_spi: f32,
     pub(crate) p_tm1: f32,
@@ -336,10 +393,13 @@ impl ExpressedLeaderPvTopoSummary {
         let sorting_signal = pred
             .sorting_signal
             .filter(|s| s.kind != TopoSortingKind::SecSpi || sec_spi_cleavage.is_some());
+        let sorting_signal_posterior =
+            extract_sorting_signal_posterior(&pred.state_posteriors, sorting_signal);
         let (p_sec_spi, p_tm1, sec_spi_marginals) =
             extract_nterm_posteriors(&pred.state_posteriors);
         Self {
             sorting_signal,
+            sorting_signal_posterior,
             cleavage_end0: sec_spi_cleavage,
             p_sec_spi,
             p_tm1,
@@ -369,9 +429,13 @@ pub(crate) struct PvTopoSpineCache {
     pub(crate) regime: ModalityRegime,
     pub(crate) primary_class: TopoProteinClass,
     pub(crate) sorting_signal: Option<PvTopoSortingSignal>,
+    /// Calibrated N-terminal CRF marginal posterior for `sorting_signal` (`0.0` if absent).
+    pub(crate) sorting_signal_posterior: f32,
     /// `Some(end)` strictly when `sorting_signal.kind == TopoSortingKind::SecSpi`, in `eval_chain` coords.
     pub(crate) cleavage_end0: Option<u16>,
     pub(crate) alpha_tm_spans: Vec<ConstructSpan1>,
+    /// Peak calibrated CRF α-TM marginal posterior parallel 1:1 with `alpha_tm_spans`.
+    pub(crate) alpha_tm_span_posteriors: Vec<f32>,
     pub(crate) beta_omp_spans: Vec<ConstructSpan1>,
     pub(crate) state_path: Vec<CrfState>,
     pub(crate) orientation_posteriors_q8: Vec<OrientationPosteriorQ8>,
@@ -395,25 +459,31 @@ impl PvTopoSpineCache {
         let eval_len_u16 = u16::try_from(eval_len).unwrap_or(u16::MAX);
 
         let gated_sec_spi = validated_sec_spi_cleavage_end(pred);
-        let sorting_signal = pred
+        let raw_sorting_signal = pred
             .sorting_signal
-            .filter(|s| s.kind != TopoSortingKind::SecSpi || gated_sec_spi.is_some())
-            .and_then(|sig| {
-                let shifted_end = sig
-                    .cleavage_end0
-                    .saturating_add(cargo_offset_in_eval)
-                    .min(eval_len_u16);
-                (shifted_end > cargo_offset_in_eval).then_some(PvTopoSortingSignal {
-                    kind: sig.kind,
-                    cleavage_end0: shifted_end,
-                })
-            });
+            .filter(|s| s.kind != TopoSortingKind::SecSpi || gated_sec_spi.is_some());
+        let sorting_signal_posterior =
+            extract_sorting_signal_posterior(&pred.state_posteriors, raw_sorting_signal);
+        let sorting_signal = raw_sorting_signal.and_then(|sig| {
+            let shifted_end = sig
+                .cleavage_end0
+                .saturating_add(cargo_offset_in_eval)
+                .min(eval_len_u16);
+            (shifted_end > cargo_offset_in_eval).then_some(PvTopoSortingSignal {
+                kind: sig.kind,
+                cleavage_end0: shifted_end,
+            })
+        });
         let cleavage_end0 = sorting_signal
             .filter(|s| s.kind == TopoSortingKind::SecSpi)
             .map(|s| s.cleavage_end0);
 
-        let alpha_tm_spans =
-            rebase_pvtopo_spans(&pred.alpha_tm_spans, cargo_offset_in_eval, eval_len_u16);
+        let (alpha_tm_spans, alpha_tm_span_posteriors) = rebase_gated_pvtopo_alpha_tm_spans(
+            &pred.alpha_tm_spans,
+            &pred.state_posteriors,
+            cargo_offset_in_eval,
+            eval_len_u16,
+        );
         let beta_omp_spans =
             rebase_pvtopo_spans(&pred.beta_omp_spans, cargo_offset_in_eval, eval_len_u16);
 
@@ -473,8 +543,10 @@ impl PvTopoSpineCache {
             regime: pred.regime,
             primary_class: pred.primary_class,
             sorting_signal,
+            sorting_signal_posterior,
             cleavage_end0,
             alpha_tm_spans,
+            alpha_tm_span_posteriors,
             beta_omp_spans,
             state_path,
             orientation_posteriors_q8,
@@ -791,6 +863,42 @@ impl PvTopoSpineCache {
             .unwrap_or(0.0)
             .clamp(0.0, 1.0)
     }
+}
+
+/// Rebases `PVTOPO01 v3` `alpha_tm_spans` into `eval_chain` coordinates while gating each span
+/// on calibrated CRF peak α-TM marginal posterior `>= TM_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`,
+/// `INV-W13-TM-POSTERIOR-SSOT-1`) when `state_posteriors` are present.
+fn rebase_gated_pvtopo_alpha_tm_spans(
+    spans: &[PvTopoSpan],
+    state_posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+    cargo_offset_in_eval: u16,
+    eval_len_u16: u16,
+) -> (Vec<ConstructSpan1>, Vec<f32>) {
+    let mut pairs: Vec<(ConstructSpan1, f32)> = Vec::with_capacity(spans.len());
+    for &sp in spans {
+        let peak_p = if state_posteriors.is_empty() {
+            1.0_f32
+        } else {
+            extract_alpha_tm_span_peak_posterior(state_posteriors, sp)
+        };
+        if !peak_p.is_finite() || peak_p < TM_HARD_CONFLICT_MIN_POSTERIOR {
+            continue;
+        }
+        let s1 = sp.start_1based.saturating_add(cargo_offset_in_eval);
+        let e1 = sp
+            .end_1based
+            .saturating_add(cargo_offset_in_eval)
+            .min(eval_len_u16);
+        if s1 <= e1
+            && let Some(cspan) = ConstructSpan1::from_raw_1based(s1, e1)
+        {
+            pairs.push((cspan, peak_p));
+        }
+    }
+    pairs.sort_by_key(|(s, _)| (s.start_1based(), s.end_1based()));
+    let out_spans = pairs.iter().map(|(s, _)| *s).collect();
+    let out_posts = pairs.iter().map(|(_, p)| *p).collect();
+    (out_spans, out_posts)
 }
 
 fn rebase_pvtopo_spans(
@@ -1124,10 +1232,11 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
 }
 
 /// Output of the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid.
-#[derive(Clone, Debug)]
-pub(crate) struct PvTopoHybridOutcome {
+#[derive(Clone)]
+pub(crate) struct PvTopoHybridOutcome<'s> {
     pub(crate) alpha_tm_spans: Vec<TopologySpanDto>,
     pub(crate) rescued_3d_tm_spans: Vec<ConstructSpan1>,
+    pub(crate) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
     pub(crate) has_omp_beta_barrel: bool,
 }
 
@@ -1186,24 +1295,125 @@ pub(crate) const fn is_pvtopo_alpha_span_refuted_by_3d_env(
         )
 }
 
-/// Evaluates the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid (`INV-TOPO-SINGLE-PASS-SPINE-1`):
+#[inline]
+fn build_candidate_tm_topology_dto(
+    residues: &[Residue],
+    span: ConstructSpan1,
+    chain_bounds: Option<ConstructSpan1>,
+    allow_absent_hessa_as_zero: bool,
+) -> Option<TopologySpanDto> {
+    let best_dg_opt = chain_bounds
+        .and_then(|bounds| best_hessa_window_dg_kcal_overlapping(residues, span, bounds, 1))
+        .map(|(_, dg)| dg)
+        .filter(|dg| dg.is_finite());
+    let dg = match best_dg_opt {
+        Some(v) => v,
+        None if allow_absent_hessa_as_zero => 0.0,
+        None => return None,
+    };
+    Some(TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        span,
+        peak_score: ((-dg) * 100.0).round() / 100.0,
+        provenance: None,
+        oligomer_state: None,
+        heptad_stutters: None,
+    })
+}
+
+fn filter_pvtopo_extra_alpha_tm_spans<'s>(
+    residues: &[Residue],
+    candidate_dtos: Vec<TopologySpanDto>,
+    is_rm177_flags: Vec<bool>,
+    rm177_alpha_spans: &[ConstructSpan1],
+    pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
+    spine: &'s PrecomputedChainSpine,
+) -> (Vec<TopologySpanDto>, Option<Tm3dChainEvalCache<'s>>) {
+    use pvault_core::biophysics::{
+        DecisionCostProfile, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
+        fuse_single_tm_helix_posterior,
+    };
+
+    // Keep parallel order sorted by (start, end) so the reused `Tm3dChainEvalCache` matches
+    // Stage 4's sorted span slice (`matches_spans`) without rebuilding.
+    let mut indexed: Vec<(TopologySpanDto, bool)> =
+        candidate_dtos.into_iter().zip(is_rm177_flags).collect();
+    indexed.sort_by_key(|(s, _)| (s.span.start_1based(), s.span.end_1based()));
+    let sorted_dtos: Vec<TopologySpanDto> = indexed.iter().map(|(s, _)| *s).collect();
+    let sorted_rm177: Vec<bool> = indexed.iter().map(|(_, r)| *r).collect();
+
+    let tm_cache = Tm3dChainEvalCache::build_owned(residues, sorted_dtos.clone(), spine);
+    let slab_evs: Vec<pvault_core::biophysics::Tm3dSlabEvidence> = (0..sorted_dtos.len())
+        .map(|i| classify_tm_helix_3d_slab_evidence(i, rm177_alpha_spans, &tm_cache))
+        .collect();
+    let domain_ctxs: Vec<TmHelixDomainContext> = (0..sorted_dtos.len())
+        .map(|i| classify_tm_helix_domain_context(i, slab_evs[i], pre_domak_pdom, &tm_cache))
+        .collect();
+    let corroborated_or_strong = sorted_dtos
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| {
+            sorted_rm177[i]
+                || slab_evs[i].is_corroborated()
+                || (domain_ctxs[i] == TmHelixDomainContext::None && -s.peak_score <= -0.5)
+        })
+        .count();
+    let insertion_context = if corroborated_or_strong >= 2 {
+        TmInsertionContext::MultiPassCooperative
+    } else {
+        TmInsertionContext::Standalone
+    };
+
+    let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(sorted_dtos.len());
+    for (i, &dto) in sorted_dtos.iter().enumerate() {
+        if sorted_rm177[i] {
+            kept.push(dto);
+            continue;
+        }
+        let env = tm_cache.resolved_env(i);
+        if is_pvtopo_alpha_span_refuted_by_3d_env(env, false) || !dto.peak_score.is_finite() {
+            continue;
+        }
+        let post = fuse_single_tm_helix_posterior(
+            TmHelixEvidenceInput {
+                hessa_dg_kcal: -dto.peak_score,
+                domain_context: domain_ctxs[i],
+                slab_3d: slab_evs[i],
+                insertion_context,
+            },
+            DecisionCostProfile::HighFpCostWarningOrCrop,
+        );
+        if tm_helix_posterior_passes_admission(&post) {
+            kept.push(dto);
+        }
+    }
+    let reusable_cache = (kept.len() == sorted_dtos.len()).then_some(tm_cache);
+    (kept, reusable_cache)
+}
+
+/// Evaluates the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid (`INV-TOPO-SINGLE-PASS-SPINE-1`,
+/// `INV-W13-TM-POSTERIOR-SSOT-1`):
 /// - Inside modeled 3D regions, `RM-177` `AlphaTm` spans govern and replace overlapping `PVTOPO01 v2` spans.
 /// - Non-overlapping `PVTOPO01 v2` α-TM spans (including exposed 1-TM receptors such as `EGFR` and
-///   unmodeled C-terminal TM anchors on partial crystals) are retained unless physically refuted
-///   per-span by `TmSpan3dEnvironment::{NonSpanningLoop, BuriedInHydrophilicGlobularShell}` or an
-///   overlapping `RM-177` β-barrel slab.
+///   unmodeled C-terminal TM anchors on partial crystals) are retained strictly when not physically
+///   refuted per-span by `TmSpan3dEnvironment::{NonSpanningLoop, BuriedInHydrophilicGlobularShell}`,
+///   an overlapping `RM-177` β-barrel slab, an absent/non-finite Hessa window, or a sub-threshold
+///   calibrated biophysical `fuse_single_tm_helix_posterior` (`< 0.50` / `Abstained`).
 /// - β-barrel OMP detection takes the high-specificity union of `RM-177` `BetaOmp` and `PVTOPO01 v2`
 ///   `BetaOmp` (absent `RM-177` `AlphaTm` evidence), rescuing OMPs missed by global 3D slab detection.
 #[must_use]
-pub(crate) fn evaluate_pvtopo_rm177_hybrid(
+pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
     residues: &[Residue],
     pvtopo: &PvTopoSpineCache,
-    spine: &PrecomputedChainSpine,
-) -> PvTopoHybridOutcome {
+    pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
+    spine: &'s PrecomputedChainSpine,
+) -> PvTopoHybridOutcome<'s> {
     let seq_len = residues.len();
     let slabs = &spine.core.membrane_slabs_3d;
     let (primary_track, _afdb_track) = spine.tm_3d_tracks();
     let primary_modeled = build_track_modeled_3d_mask(primary_track, seq_len);
+    let chain_bounds =
+        ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX));
 
     // 1. Collect active RM-177 AlphaTm slab spans (prefer primary, add non-overlapping AFDB spans
     //    outside primary's modeled 3D region).
@@ -1234,11 +1444,26 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid(
         }
     }
 
-    // 2. Retain PVTOPO01 v2 AlphaTm spans that are neither superseded by RM-177 AlphaTm nor
-    //    physically refuted per-span by 3D lipid-belt burial / non-spanning hairpin geometry /
-    //    β-barrel contradiction.
-    let mut candidate_spans: Vec<ConstructSpan1> = rm177_alpha_spans.clone();
-    let mut pvtopo_extra_indices: Vec<usize> = Vec::new();
+    // 2. Build candidate TopologySpanDtos with real Hessa `peak_score` UP FRONT so both 3D
+    //    globular-domain classification and calibrated posterior gating execute in one pass.
+    //    Non-RM-177 PVTOPO spans lacking a finite Hessa window fail closed (`None` -> rejected).
+    let mut candidate_dtos: Vec<TopologySpanDto> = Vec::with_capacity(
+        rm177_alpha_spans
+            .len()
+            .saturating_add(pvtopo.alpha_tm_spans.len()),
+    );
+    let mut is_rm177_flags: Vec<bool> = Vec::with_capacity(
+        rm177_alpha_spans
+            .len()
+            .saturating_add(pvtopo.alpha_tm_spans.len()),
+    );
+    for &r_span in &rm177_alpha_spans {
+        if let Some(dto) = build_candidate_tm_topology_dto(residues, r_span, chain_bounds, true) {
+            candidate_dtos.push(dto);
+            is_rm177_flags.push(true);
+        }
+    }
+    let mut has_pvtopo_extra = false;
     for &p_span in &pvtopo.alpha_tm_spans {
         if rm177_alpha_spans
             .iter()
@@ -1249,55 +1474,26 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid(
         if slabs.span_contradicted_by_beta_barrel(p_span) {
             continue;
         }
-        pvtopo_extra_indices.push(candidate_spans.len());
-        candidate_spans.push(p_span);
+        if let Some(dto) = build_candidate_tm_topology_dto(residues, p_span, chain_bounds, false) {
+            candidate_dtos.push(dto);
+            is_rm177_flags.push(false);
+            has_pvtopo_extra = true;
+        }
     }
 
-    let mut merged_spans: Vec<ConstructSpan1> = if pvtopo_extra_indices.is_empty() {
-        candidate_spans
+    let (alpha_tm_spans, tm_3d_cache) = if has_pvtopo_extra {
+        filter_pvtopo_extra_alpha_tm_spans(
+            residues,
+            candidate_dtos,
+            is_rm177_flags,
+            &rm177_alpha_spans,
+            pre_domak_pdom,
+            spine,
+        )
     } else {
-        let candidate_dtos: Vec<TopologySpanDto> = candidate_spans
-            .iter()
-            .map(|&span| TopologySpanDto {
-                kind: TopologySpanKind::TransmembraneHelix,
-                span,
-                peak_score: 0.0,
-                provenance: None,
-                oligomer_state: None,
-                heptad_stutters: None,
-            })
-            .collect();
-        let tm_cache = Tm3dChainEvalCache::build_owned(residues, candidate_dtos, spine);
-        let mut kept = rm177_alpha_spans.clone();
-        for idx in pvtopo_extra_indices {
-            let p_span = candidate_spans[idx];
-            let env = tm_cache.resolved_env(idx);
-            if !is_pvtopo_alpha_span_refuted_by_3d_env(env, false) {
-                kept.push(p_span);
-            }
-        }
-        kept
+        candidate_dtos.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+        (candidate_dtos, None)
     };
-    merged_spans.sort_by_key(|s| (s.start_1based(), s.end_1based()));
-
-    let chain_bounds =
-        ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX));
-    let alpha_tm_spans: Vec<TopologySpanDto> = merged_spans
-        .iter()
-        .map(|&span| {
-            let best_dg = chain_bounds
-                .and_then(|bounds| best_hessa_window_dg_kcal_overlapping(residues, span, bounds, 1))
-                .map_or(0.0, |(_, dg)| dg);
-            TopologySpanDto {
-                kind: TopologySpanKind::TransmembraneHelix,
-                span,
-                peak_score: ((-best_dg) * 100.0).round() / 100.0,
-                provenance: None,
-                oligomer_state: None,
-                heptad_stutters: None,
-            }
-        })
-        .collect();
 
     // 3. High-specificity hybrid β-barrel OMP authority (`PVTOPO01 v2` β-OMP FPR = 0.01% across
     //    15,926 non-OMP proteins): true if RM-177 3D detected BetaOmp OR PVTOPO01 v2 detected
@@ -1308,6 +1504,7 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid(
     PvTopoHybridOutcome {
         alpha_tm_spans,
         rescued_3d_tm_spans: rm177_alpha_spans,
+        tm_3d_cache,
         has_omp_beta_barrel,
     }
 }
@@ -1315,7 +1512,7 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid(
 /// Applies [`PvTopoHybridOutcome`] onto Stage-1 `topology` and `bio.tm_helices`, replacing 1D
 /// Hessa `TransmembraneHelix` spans while preserving `SignalPeptide` and `CoiledCoil` spans.
 pub(crate) fn apply_pvtopo_hybrid_to_topology(
-    hybrid: &PvTopoHybridOutcome,
+    hybrid: &PvTopoHybridOutcome<'_>,
     topology: &mut SolubleCoreCropDto,
     bio: &mut BiophysicsSummaryDto,
 ) {

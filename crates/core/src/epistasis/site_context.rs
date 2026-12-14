@@ -240,6 +240,12 @@ pub enum BatchStruct3dStatus {
     /// engineered `4KAG_A` `F64L` or `2KQP_A` `H34D/P52K/K53P`), so 3D scoring abstained cleanly
     /// at that site while keeping evolutionary MSA scoring intact.
     TemplateMismatchAbstained = 3,
+    /// At least one mutated site lies outside the primary 3D scoring template (e.g., `TP53` DBD
+    /// `5MCT_A`) but is modeled in a secondary projected 3D domain (e.g., tetramerization helix
+    /// `1C26_A` for `L344R` / `R337S`); MSA scoring governs without mislabeling the modeled domain
+    /// as an unmodeled backbone gap (`INV-W13-OUTSIDE-PRIMARY-3D-5`).
+    #[serde(rename = "outside_primary_3d_domain")]
+    OutsidePrimary3dDomain = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<BatchStruct3dStatus>() == 1);
@@ -254,6 +260,7 @@ impl BatchStruct3dStatus {
             Self::UnmodeledBackboneGap => "unmodeled_backbone_gap",
             Self::CovalentPtmGap => "covalent_ptm_gap",
             Self::TemplateMismatchAbstained => "template_mismatch_abstained",
+            Self::OutsidePrimary3dDomain => "outside_primary_3d_domain",
         }
     }
 }
@@ -568,6 +575,15 @@ impl Residue3dSiteEntry {
         self.flags.clear(Site1dFlags::IDR);
     }
 
+    /// Returns `true` iff this residue carries modeled 3D coordinates (HSE burial or DSSP
+    /// secondary structure) from any admitted primary or secondary projected 3D domain
+    /// (`INV-W13-OUTSIDE-PRIMARY-3D-5`).
+    #[inline]
+    #[must_use]
+    pub const fn has_modeled_3d_structure(&self) -> bool {
+        self.burial.is_some() || self.dssp.is_some()
+    }
+
     /// Updates the winning interface contact using deterministic tie-breaking:
     /// `(min_backbone_dist_tenths asc, partner_ascii asc)`.
     #[inline]
@@ -677,6 +693,16 @@ impl PerResidue3dSiteTrack {
     #[must_use]
     pub fn get_1based(&self, pos1: ConstructPos1) -> Option<&Residue3dSiteEntry> {
         self.entries.get(pos1.to_0based().as_usize())
+    }
+
+    /// Returns `true` iff 0-based `pos0` carries modeled 3D backbone coordinates in any admitted
+    /// primary or secondary projected 3D domain (`INV-W13-OUTSIDE-PRIMARY-3D-5`).
+    #[inline]
+    #[must_use]
+    pub fn has_modeled_3d_at_0based(&self, pos0: usize) -> bool {
+        self.entries
+            .get(pos0)
+            .is_some_and(Residue3dSiteEntry::has_modeled_3d_structure)
     }
 
     /// Slices this track to `[start0..end0]` (clamped to `self.entries.len()`), rebasing every

@@ -551,7 +551,7 @@ fn emit_present_sp_diagnostic(
                     chain.chain_id,
                     AuditSkippedCode::HostCompatibilitySkipped,
                     format!(
-                        "Native non-canonical signal peptide (aa {sp_start}..={sp_end_u16}) compatibility with explicit expression host {} is unmodeled (host leader checks validate canonical recombinant leaders only: pelB, OmpA, IgK, gp67, melittin, yeast MFα prepro).",
+                        "Native non-canonical signal peptide (aa {sp_start}..={sp_end_u16}) compatibility with explicit expression host {} is unmodeled (host leader checks validate canonical recombinant leaders only: pelB, OmpA, IgK, CD33, IL-2, HSA, gp67, melittin, yeast MFα prepro).",
                         host.display_label(),
                     ),
                 );
@@ -636,16 +636,64 @@ pub(crate) fn format_pvtopo_non_sec_spi_message(
 
 fn emit_non_sec_spi_leader_skipped(
     chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
     compartment_flags: CompartmentHintFlags,
     pvtopo_leader_evidence: super::PvTopoLeaderEvidence,
     out: &mut DiagnosticSink,
 ) {
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+
     match pvtopo_leader_evidence {
-        super::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig) => {
+        super::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader { signal, posterior } => {
+            if policy.intent == ConstructCompartmentIntent::Cytosolic
+                && matches!(signal.kind, TopoSortingKind::SecSpii | TopoSortingKind::Tat)
+                && posterior.is_finite()
+                && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
+            {
+                let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+                let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
+                let sp_span = ConstructSpan1::from_raw_1based(1, end1);
+                let strip_action =
+                    ConstructSpan1::from_raw_1based(end1.saturating_add(1), seq_len_u16)
+                        .map(DiagnosticAction::StripSignal);
+                let (leader_label, detail) = match signal.kind {
+                    TopoSortingKind::SecSpii => (
+                        "bacterial Sec/SPII lipoprotein export leader",
+                        "PVTOPO01 v3 calibrated Sec/SPII N-terminal posterior",
+                    ),
+                    _ => (
+                        "bacterial Tat twin-arginine export leader",
+                        "PVTOPO01 v3 calibrated Tat N-terminal posterior",
+                    ),
+                };
+                let p_clamped = posterior.clamp(0.0, 1.0);
+                let p_eps = p_clamped.clamp(1e-6_f32, 1.0_f32 - 1e-6_f32);
+                let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
+                    posterior_probability: Some(p_clamped),
+                    evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
+                        source: "pvtopo01_crf".to_owned(),
+                        delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
+                        detail: detail.to_owned(),
+                    }],
+                };
+                out.emit_conflict(
+                    AuditConflictDto::for_chain_span(
+                        chain.chain_id,
+                        sp_span,
+                        AuditConflictCode::SignalPeptideInCytosolic,
+                        format!(
+                            "PVTOPO01 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
+                        ),
+                    )
+                    .with_opt_typed_action(strip_action)
+                    .with_calibrated_evidence(cal_ev),
+                );
+                return;
+            }
             out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::NonSecSpiLeaderSkipped,
-                format_pvtopo_non_sec_spi_message(sig),
+                format_pvtopo_non_sec_spi_message(signal),
             );
         }
         super::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader => {}
@@ -814,7 +862,13 @@ pub(crate) fn append_signal_peptide_diagnostics(
                     out,
                 );
             }
-            emit_non_sec_spi_leader_skipped(chain, compartment_flags, pvtopo_leader_evidence, out);
+            emit_non_sec_spi_leader_skipped(
+                chain,
+                term_arch.policy,
+                compartment_flags,
+                pvtopo_leader_evidence,
+                out,
+            );
         }
     }
 }
@@ -936,6 +990,20 @@ fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSin
         .strongest_tm_helix
         .as_ref()
         .map(pvault_core::biophysics::project_tm_helix_diagnostic_evidence);
+    // INV-W13-TM-POSTERIOR-SSOT-1: defense-in-depth gate matching `emit_cytosolic_sp_conflict` —
+    // never emit `TM_IN_CYTOSOLIC` / `TM_ANCHOR_IN_SECRETED` when calibrated `strongest_tm_helix`
+    // is `Abstained`, non-finite, or `< 0.50` (including projected `posterior_probability < 0.50`).
+    let tm_posterior_blocks_conflict = slice
+        .bayesian_evidence
+        .strongest_tm_helix
+        .as_ref()
+        .is_some_and(|post| !crate::chain_eval::spine::tm_helix_posterior_passes_admission(post))
+        || tm_evidence
+            .as_ref()
+            .and_then(|ev| ev.posterior_probability)
+            .is_some_and(|p| {
+                !p.is_finite() || p < crate::chain_eval::pvtopo::TM_HARD_CONFLICT_MIN_POSTERIOR
+            });
     match (intent, chain.tm_helices) {
         (_, 0) => append_zero_tm_intent_diagnostics(
             chain,
@@ -946,6 +1014,8 @@ fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSin
             topo_source,
             out,
         ),
+        (ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted, _)
+            if tm_posterior_blocks_conflict => {}
         (ConstructCompartmentIntent::Cytosolic, tm) => {
             let method_clause = match topo_source {
                 pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => "PVTOPO01 v2",

@@ -30,14 +30,15 @@ pub(crate) use self::interfaces::order_shared_assemblies_for_interface_projectio
 pub(crate) use self::templates::{
     AuxiliaryAfdbCacheHint, AuxiliaryAfdbReconcileSpec, HeaderTemplatePin,
 };
-pub(super) use self::tm_3d_bayes::{
-    ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
-    evaluate_strongest_retained_tm_helix_posterior,
-};
-pub(crate) use self::tm_3d_bayes::{Tm3dChainEvalCache, TmSpan3dEnvironment};
 #[cfg(test)]
+pub(crate) use self::tm_3d_bayes::apply_3d_tm_corroboration_and_globular_filter;
+pub(super) use self::tm_3d_bayes::{
+    ChainLoopSidednessInput, classify_tm_helix_domain_context,
+    evaluate_chain_tm_loop_sidedness_posteriors, evaluate_strongest_retained_tm_helix_posterior,
+};
 pub(crate) use self::tm_3d_bayes::{
-    apply_3d_tm_corroboration_and_globular_filter, classify_tm_helix_3d_slab_evidence,
+    Tm3dChainEvalCache, TmSpan3dEnvironment, classify_tm_helix_3d_slab_evidence,
+    tm_helix_posterior_passes_admission,
 };
 pub(super) use self::tm_homolog::InitialTopologyTmSpec;
 pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};

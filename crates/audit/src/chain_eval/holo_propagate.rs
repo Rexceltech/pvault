@@ -856,6 +856,98 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
     PocketOccupancyAuthority::from_flags(has_bio_holo, has_inhibitor)
 }
 
+/// Single-pass `PV3DCOF2` classification of [`crate::structural_model::TemplateHoloOverlapOutcome`]
+/// (`INV-W13-HOLO-OVERLAP-ADT-3`), distinguishing truncated constructs whose biological holo pocket
+/// contacts do not overlap the construct (`< 50%` mapped contacts -> `NonOverlappingTruncated`, e.g.,
+/// `HBA 1..50`/`77..142`) from full-coverage templates whose overlapping biological ligands were
+/// vetted out downstream (`>= 50%` mapped contacts -> `OverlappingVettedOut`, e.g., `HSA 1N5U_A`).
+#[must_use]
+pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
+    p3d: &PrecomputedCluster3d,
+    proj: &crate::projection::AtomConstructProjection,
+    p3d_reader: Option<&StructureVaultReader<S>>,
+) -> crate::structural_model::TemplateHoloOverlapOutcome {
+    use crate::structural_model::{PocketOccupancyAuthority, TemplateHoloOverlapOutcome};
+
+    let fallback_from_target_cov = || -> TemplateHoloOverlapOutcome {
+        if !PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors)
+            .has_biological_cofactor()
+        {
+            return TemplateHoloOverlapOutcome::None;
+        }
+        let tpl_len = p3d.atoms0.len();
+        if tpl_len == 0 {
+            return TemplateHoloOverlapOutcome::NonOverlappingTruncated;
+        }
+        let mapped = (0..tpl_len)
+            .filter(|&a| proj.atom_to_construct_usize(a).is_some())
+            .count();
+        if mapped.saturating_mul(100) >= tpl_len.saturating_mul(80) {
+            TemplateHoloOverlapOutcome::OverlappingVettedOut
+        } else {
+            TemplateHoloOverlapOutcome::NonOverlappingTruncated
+        }
+    };
+
+    let Some(reader) = p3d_reader else {
+        return fallback_from_target_cov();
+    };
+    let entries = rebased_chain_ligand_entries(reader, p3d);
+    if entries.is_empty() {
+        let raw_has_cof2 = reader
+            .chain_ligand_entries_iter(p3d.chain_id())
+            .next()
+            .is_some();
+        if matches!(
+            p3d.slice_frame(),
+            pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
+        ) && raw_has_cof2
+        {
+            return TemplateHoloOverlapOutcome::None;
+        }
+        return fallback_from_target_cov();
+    }
+    let has_non_inhibitor_organic = entries.iter().any(|e| {
+        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
+    });
+    let mut outcome = TemplateHoloOverlapOutcome::None;
+    for e in &entries {
+        if is_excluded_glycan_or_buffer_sugar(e.code)
+            || !passes_chain_local_contact_dist(e.chemistry)
+            || is_genuine_small_molecule_inhibitor(e.code)
+        {
+            continue;
+        }
+        let Some(class) = e.code.classify_cofactor() else {
+            continue;
+        };
+        if !is_audit_cofactor_class(class) {
+            continue;
+        }
+        if pvault_3d::MetalClass::from_code(e.code).is_some()
+            && classify_metal_valence(e.code, e.chemistry, has_non_inhibitor_organic)
+                == MetalValenceDecision::RejectedCrystalSalt
+        {
+            continue;
+        }
+        let total_contacts = e.contact_positions.len();
+        let mapped_contacts = e
+            .contact_positions
+            .iter()
+            .filter(|&&a| proj.atom_to_construct_usize(usize::from(a)).is_some())
+            .count();
+        let entry_outcome = if total_contacts == 0 {
+            fallback_from_target_cov()
+        } else if mapped_contacts.saturating_mul(2) >= total_contacts {
+            TemplateHoloOverlapOutcome::OverlappingVettedOut
+        } else {
+            TemplateHoloOverlapOutcome::NonOverlappingTruncated
+        };
+        outcome = outcome.merge(entry_outcome);
+    }
+    outcome
+}
+
 fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     p3d: &'a StructureVaultReader<S>,
     holo_ctx: &'a PrecomputedCluster3d,
@@ -1905,6 +1997,107 @@ pub(crate) fn validate_direct_template_cofactors(
         target_code: None,
         census: None,
     })
+}
+
+/// Evaluates primary-template prosthetic metal/heme/Fe-S donor atom indices directly against
+/// `parent` residues using the exact Stage-3 `SameAccessionCofactorCensus` + `PV3DCOF2` valence +
+/// `pvault_3d::build_holo_cofactor_metal_masks` SSOT (`A6`, `INV-CORE-METAL-INHIBITOR-ISO-4`,
+/// `INV-W13-SINGLE-BATCH-GUARD-PARITY-6`).
+///
+/// Ensures single-construct (`parent + sequence`) structural-guard reconciliation matches batch
+/// (`mutations`) mode even when the mutant construct itself abolished metal coordination (e.g.,
+/// `CA2 H94A:H96A`, where mutant-frame Stage-3 vets `ZN` out).
+pub(crate) fn collect_parent_frame_vetted_metal_atom_indices(
+    p3d_opt: Option<&StructureVaultReader>,
+    p3d_ctx: &PrecomputedCluster3d,
+    parent: &[Residue],
+    redox_ctx: SecretoryRedoxContext,
+) -> Vec<u16> {
+    if parent.is_empty()
+        || p3d_ctx.atoms0.is_empty()
+        || is_unmodeled_or_low_complexity_p3d_template(p3d_ctx)
+        || !p3d_ctx
+            .resolved_3d
+            .bound_cofactors
+            .iter()
+            .any(CofactorCode::is_coordinating_metal_or_cluster)
+    {
+        return Vec::new();
+    }
+    let proj = AtomConstructProjection::<Construct>::build(p3d_ctx, parent);
+    let policy = SiblingConsensusPolicy::from_primary_template(p3d_ctx, p3d_opt);
+    let target_opt = resolve_sibling_target_accession_and_span(p3d_ctx, &proj);
+    let census = p3d_opt.and_then(|p3d_reader| {
+        let target = target_opt.as_ref()?;
+        let scope = SiblingCensusScope {
+            target_acc_bytes: target.acc_bytes.as_ref(),
+            primary_canon_span: target.canonical_span,
+            primary_atoms_len: p3d_ctx.atoms0.len(),
+        };
+        collect_same_accession_cofactor_census(p3d_reader, &target.accession, &scope, policy)
+    });
+    let holo = validate_direct_template_cofactors_scoped(&DirectTemplateValidationSpec {
+        holo_ctx: p3d_ctx,
+        p3d_opt,
+        construct_residues: parent,
+        proj_override: Some(&proj),
+        redox_ctx,
+        biotin_pdom_corroborated: false,
+        target_code: None,
+        census: census.as_ref(),
+    });
+    if holo.vetted_primary_metal_atom_contacts.as_ref().is_empty()
+        || holo.direct_primary_verified_cofactors.is_empty()
+    {
+        return Vec::new();
+    }
+    let mut mask_bound_cofactors: Vec<CofactorCode> = holo
+        .direct_primary_verified_cofactors
+        .iter()
+        .copied()
+        .filter(CofactorCode::is_coordinating_metal_or_cluster)
+        .collect();
+    if mask_bound_cofactors.is_empty() {
+        return Vec::new();
+    }
+    for &code in &p3d_ctx.resolved_3d.bound_cofactors {
+        if !code.is_coordinating_metal_or_cluster() && !mask_bound_cofactors.contains(&code) {
+            mask_bound_cofactors.push(code);
+        }
+    }
+    let atoms0 = &p3d_ctx.atoms0;
+    let active = p3d_ctx.active_3d_residues();
+    let template_slice = &active[..atoms0.len().min(active.len())];
+    let mut parent_atom_residues: Vec<Residue> = Vec::with_capacity(template_slice.len());
+    for (a_idx, &tpl_res) in template_slice.iter().enumerate() {
+        let res = proj
+            .atom_to_construct_usize(a_idx)
+            .and_then(|q0| parent.get(q0).copied())
+            .unwrap_or(tpl_res);
+        parent_atom_residues.push(res);
+    }
+    let unmapped_mask = proj.unmapped_atom_exclude_mask(atoms0.len(), parent.len());
+    let holo_masks =
+        pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+            atoms: atoms0,
+            template_residues: template_slice,
+            construct_atom_residues: Some(&parent_atom_residues),
+            unmapped_atom_exclude_mask: unmapped_mask.as_deref(),
+            polymer_gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+            chi_frame: crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(
+                p3d_ctx,
+            ),
+            bound_cofactors: &mask_bound_cofactors,
+            raw_cofactor_contacts_0based: holo
+                .vetted_primary_metal_atom_contacts
+                .as_ref()
+                .as_slice(),
+        });
+    holo_masks
+        .verified_atom_indices
+        .into_iter()
+        .filter_map(|a| u16::try_from(a).ok())
+        .collect()
 }
 
 fn validate_direct_template_cofactors_scoped(

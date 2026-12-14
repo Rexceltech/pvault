@@ -300,10 +300,10 @@ fn compute_chain_exact_mass_profile(
 /// Single post-cleavage 1D biophysical summary SSOT for `ChainViabilityDto` (`INV-W8-10`).
 #[derive(Copy, Clone, Debug)]
 struct MatureBioSummary {
-    gravy: f32,
-    aliphatic_index: f32,
+    gravy: Option<f32>,
+    aliphatic_index: Option<f32>,
     cys_count: u16,
-    max_hydro_19: f32,
+    max_hydro_19: Option<f32>,
 }
 
 impl MatureBioSummary {
@@ -313,23 +313,28 @@ impl MatureBioSummary {
         cleavage_profile: &CleavageMatureProfileDto,
         expressed_bio: &BiophysicsSummaryDto,
     ) -> Self {
-        if let Some(mature_slice) =
-            resolve_cleaved_mature_slice(expressed_residues, cleavage_profile)
-        {
+        let active_slice = resolve_cleaved_mature_slice(expressed_residues, cleavage_profile);
+        let target_slice = active_slice.unwrap_or(expressed_residues);
+        let has_ambiguous_iupac = target_slice
+            .iter()
+            .any(|r| matches!(r, Residue::B | Residue::Z | Residue::J | Residue::X));
+        if let Some(mature_slice) = active_slice {
             let comp = pvault_core::biophysics::AaComposition::from_residues(mature_slice);
             let max_hydro = pvault_core::biophysics::max_hydropathy_window_19(mature_slice);
             Self {
-                gravy: (comp.gravy() * 1000.0).round() / 1000.0,
-                aliphatic_index: (comp.aliphatic_index() * 100.0).round() / 100.0,
+                gravy: (!has_ambiguous_iupac).then_some((comp.gravy() * 1000.0).round() / 1000.0),
+                aliphatic_index: (!has_ambiguous_iupac)
+                    .then_some((comp.aliphatic_index() * 100.0).round() / 100.0),
                 cys_count: comp.cys_count(),
-                max_hydro_19: (max_hydro * 1000.0).round() / 1000.0,
+                max_hydro_19: (!has_ambiguous_iupac)
+                    .then_some((max_hydro * 1000.0).round() / 1000.0),
             }
         } else {
             Self {
-                gravy: expressed_bio.gravy,
-                aliphatic_index: expressed_bio.aliphatic_index,
+                gravy: (!has_ambiguous_iupac).then_some(expressed_bio.gravy),
+                aliphatic_index: (!has_ambiguous_iupac).then_some(expressed_bio.aliphatic_index),
                 cys_count: expressed_bio.cys_count,
-                max_hydro_19: expressed_bio.max_hydro_19,
+                max_hydro_19: (!has_ambiguous_iupac).then_some(expressed_bio.max_hydro_19),
             }
         }
     }
@@ -406,10 +411,10 @@ fn build_initial_chain_viability_dto(
             )
         }),
         coiled_coils: bio.coiled_coils,
-        max_hydro_19: Some(mature_bio.max_hydro_19),
-        gravy: Some(mature_bio.gravy),
+        max_hydro_19: mature_bio.max_hydro_19,
+        gravy: mature_bio.gravy,
         cys_count: mature_bio.cys_count,
-        aliphatic_index: Some(mature_bio.aliphatic_index),
+        aliphatic_index: mature_bio.aliphatic_index,
         primary_template: None,
         evidence_coverage,
         liability_motifs: liability_motif_strings,
@@ -573,11 +578,7 @@ fn resolve_chain_cofactor_audit_state(
                 .structural_model
                 .excised_active_sites
                 .is_empty(),
-            has_biological_holo_template: parts
-                .stage3
-                .structural_model
-                .evidence
-                .has_biological_holo_template,
+            holo_overlap: parts.stage3.structural_model.evidence.holo_overlap,
             exp_pdb_authority: parts.stage3.structural_model.evidence.exp_pdb_authority,
         },
     )
@@ -1494,6 +1495,36 @@ struct SliceEmissionSpec<'a> {
 }
 
 /// Pure single-pass diagnostic emitter (`INV-W4-1`, `INV-AUDIT-WRITEONLY-SINK-1`).
+fn resolve_pvtopo_leader_evidence(
+    parts: &ChainViabilityBuildParts<'_>,
+) -> crate::diagnostics::PvTopoLeaderEvidence {
+    use crate::diagnostics::PvTopoLeaderEvidence;
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+
+    let Some(pvtopo) = parts.input.spine.pvtopo.as_ref() else {
+        return PvTopoLeaderEvidence::Unavailable;
+    };
+    match pvtopo.sorting_signal {
+        Some(signal) if matches!(signal.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp) => {
+            if parts.organelle_transit_verdict.accepted_span().is_some() {
+                PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader {
+                    signal,
+                    posterior: pvtopo.sorting_signal_posterior,
+                }
+            } else {
+                PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader
+            }
+        }
+        Some(signal) if signal.kind != TopoSortingKind::SecSpi => {
+            PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader {
+                signal,
+                posterior: pvtopo.sorting_signal_posterior,
+            }
+        }
+        _ => PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
+    }
+}
+
 fn emit_slice_for_parts(
     parts: &ChainViabilityBuildParts<'_>,
     spec: &SliceEmissionSpec<'_>,
@@ -1536,28 +1567,7 @@ fn emit_slice_for_parts(
     } else {
         TopoAuditSkipState::ActiveOrNotApplicable
     };
-    let pvtopo_leader_evidence = match parts.input.spine.pvtopo.as_ref() {
-        None => crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
-        Some(pvtopo) => match pvtopo.sorting_signal {
-            Some(sig)
-                if matches!(
-                    sig.kind,
-                    pvault_core::biophysics::pvtopo::TopoSortingKind::Mtp
-                        | pvault_core::biophysics::pvtopo::TopoSortingKind::Ctp
-                ) =>
-            {
-                if parts.organelle_transit_verdict.accepted_span().is_some() {
-                    crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig)
-                } else {
-                    crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader
-                }
-            }
-            Some(sig) if sig.kind != pvault_core::biophysics::pvtopo::TopoSortingKind::SecSpi => {
-                crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig)
-            }
-            _ => crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
-        },
-    };
+    let pvtopo_leader_evidence = resolve_pvtopo_leader_evidence(parts);
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         vault_depth: parts.input.vault_depth,

@@ -957,6 +957,9 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             site_track: &PerResidue3dSiteTrack::empty(mut_s45a.len()),
             domains: &[],
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: Some(-3.5),
             unblended_msa_total: Some(-3.5),
@@ -990,6 +993,9 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             site_track: &PerResidue3dSiteTrack::empty(del_s45.len()),
             domains: &[],
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: Some(-4.0),
             unblended_msa_total: Some(-4.0),
@@ -1061,6 +1067,9 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             site_track: &PerResidue3dSiteTrack::empty(metal_del.len()),
             domains: std::slice::from_ref(&dom),
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
@@ -1094,6 +1103,9 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             site_track: &PerResidue3dSiteTrack::empty(inhib_mut.len()),
             domains: std::slice::from_ref(&dom),
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
@@ -1160,6 +1172,9 @@ fn wave11_single_construct_double_cys_disulfide_knockout_parity() {
             site_track: &PerResidue3dSiteTrack::empty(40),
             domains: std::slice::from_ref(&ss_dom),
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx:
+                crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: Some(-0.5),
             unblended_msa_total: Some(-0.5),

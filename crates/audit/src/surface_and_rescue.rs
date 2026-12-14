@@ -1386,6 +1386,9 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) abstained_low_res_free_cys_count: u16,
     pub(crate) guarded_low_res_max_a_x100: Option<core::num::NonZeroU16>,
     pub(crate) any_globular_compact_domain: bool,
+    /// Total verified 3D intra-chain disulfide pairs across admitted `ExperimentalNmr` domains
+    /// (`INV-W13-COORD-AND-NMR-HYGIENE-7` / `B2`).
+    pub(crate) nmr_disulfide_pairs_total_count: usize,
 }
 
 impl Domain3dEvalAccumulators {
@@ -2051,6 +2054,33 @@ fn build_construct_residue_at_atom_map(
     })
 }
 
+fn resolve_domain_atom_construct_pos1(
+    dom: &AdmittedDomainTemplate<'_>,
+    atom_idx: usize,
+) -> Option<ConstructPos1> {
+    let local_q0 = dom.proj.atom_to_construct_usize(atom_idx)?;
+    let construct_q0 = if dom.from_primary_spine {
+        local_q0
+    } else {
+        dom.residue_map.local_to_construct0(local_q0)?
+    };
+    construct_q0
+        .checked_add(1)
+        .and_then(ConstructPos1::try_from_usize)
+}
+
+fn resolve_excised_partner_construct_pos1(
+    dom: &AdmittedDomainTemplate<'_>,
+    full_proj: Option<&AtomConstructProjection>,
+    partner_atom_idx: usize,
+) -> Option<ConstructPos1> {
+    resolve_domain_atom_construct_pos1(dom, partner_atom_idx).or_else(|| {
+        full_proj
+            .and_then(|fp| fp.atom_to_construct_usize(partner_atom_idx))
+            .and_then(|q0| q0.checked_add(1).and_then(ConstructPos1::try_from_usize))
+    })
+}
+
 fn collect_domain_excised_disulfide_partners(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
@@ -2130,27 +2160,17 @@ fn collect_domain_excised_disulfide_partners(
         .unwrap_or_default();
     let mut entries = Vec::with_capacity(broken.len());
     for item in broken {
-        let Some(local_q0) = dom.proj.atom_to_construct_usize(item.retained_cys_atom_idx) else {
-            continue;
-        };
-        let construct_q0 = if dom.from_primary_spine {
-            local_q0
-        } else {
-            let Some(q0) = dom.residue_map.local_to_construct0(local_q0) else {
-                continue;
-            };
-            q0
-        };
         let (Some(construct_cys_1based), Ok(template_partner_atom_1based)) = (
-            construct_q0
-                .checked_add(1)
-                .and_then(ConstructPos1::try_from_usize),
+            resolve_domain_atom_construct_pos1(dom, item.retained_cys_atom_idx),
             u16::try_from(item.partner_atom_idx.saturating_add(1)),
         ) else {
             continue;
         };
+        let construct_partner_pos1 =
+            resolve_excised_partner_construct_pos1(dom, full_proj.as_ref(), item.partner_atom_idx);
         entries.push(ExcisedDisulfidePartnerEntry {
             construct_cys_1based,
+            construct_partner_pos1,
             template_partner_atom_1based,
             template_accession: template_accession.clone(),
             cause: item.cause,
@@ -2564,6 +2584,11 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
     );
     acc.any_globular_compact_domain |=
         is_domain_globular_compact(dom.modality, p3d, hse.summary.disulfide_pairs_total_count);
+    if matches!(dom.modality, Domain3dModality::ExperimentalNmr { .. }) {
+        acc.nmr_disulfide_pairs_total_count = acc
+            .nmr_disulfide_pairs_total_count
+            .saturating_add(usize::from(hse.summary.disulfide_pairs_total_count));
+    }
     record_domain_cys_and_disulfides(&dom, win_slice, &hse, acc);
     acc.excised_disulfide_partners
         .extend(hse.excised_disulfide_partners);
@@ -3296,7 +3321,7 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
 struct NoSurfaceSpineEval {
     exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
     any_heteromeric_assembly1: bool,
-    has_biological_holo_template: bool,
+    holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
     domain_completeness: DomainCompleteness,
     excised_active_sites: Vec<crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry>,
 }
@@ -3311,7 +3336,7 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
         return NoSurfaceSpineEval {
             exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority::None,
             any_heteromeric_assembly1: false,
-            has_biological_holo_template: false,
+            holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::None,
             domain_completeness: inp.pdom.completeness,
             excised_active_sites: Vec::new(),
         };
@@ -3330,9 +3355,11 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
         .count();
     let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
     let modality = Domain3dModality::classify_with_reader(p3d, heteromeric, p3d_reader);
-    let has_biological_holo_template = modality.is_experimental()
-        && crate::chain_eval::holo_propagate::classify_template_pocket_occupancy(p3d, p3d_reader)
-            .has_biological_cofactor();
+    let holo_overlap = if modality.is_experimental() {
+        crate::chain_eval::holo_propagate::classify_template_holo_overlap(p3d, proj_ref, p3d_reader)
+    } else {
+        crate::structural_model::TemplateHoloOverlapOutcome::None
+    };
     // INV-W9-SPAN-DISJOINT-8: evaluate DOMAK template completeness & excised active sites
     // even on short high-identity globular stubs (`12..=19 aa`, e.g., `19-aa CA2 stub` on
     // `6S9Z_A`) that are too short for full 3D surface evaluation (`surface_eligible == false`).
@@ -3359,7 +3386,7 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
             seq_len,
         ),
         any_heteromeric_assembly1: modality.is_heteromeric_assembly1(),
-        has_biological_holo_template,
+        holo_overlap,
         domain_completeness,
         excised_active_sites,
     }
@@ -3388,7 +3415,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
     let NoSurfaceSpineEval {
         exp_pdb_authority,
         any_heteromeric_assembly1,
-        has_biological_holo_template,
+        holo_overlap,
         domain_completeness,
         excised_active_sites,
     } = evaluate_no_surface_spine_template(p3d_reader, inp);
@@ -3422,7 +3449,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
                 exp_pdb_authority,
                 sidechain_guard: SidechainGuardState::AllTrusted,
                 any_heteromeric_assembly1,
-                has_biological_holo_template,
+                holo_overlap,
                 nmr_afdb_idp_summary: None,
                 ambiguous_cryoem_disulfide_cys_count: 0,
             },
@@ -3436,17 +3463,21 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
 
 /// Cross-checks an unbound AFDB `pLDDT` track strictly when an admitted domain uses an
 /// experimental NMR / bound-state template (`ExperimentalNmr` / `NmrOrBoundStateTemplate`,
-/// e.g., α-synuclein `1XQ8_A` on SDS micelles), flagging widespread monomeric disorder
-/// (`mean_plddt < 70 || disordered_pct >= 50` over `>= 20` aligned residues) with zero extra disk
-/// I/O on X-ray / cryo-EM / AFDB chains (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`).
-fn evaluate_nmr_afdb_idp_crosscheck(
+/// e.g., α-synuclein `1XQ8_A` on SDS micelles), evaluating strictly over NMR-mapped mature
+/// construct residues (excluding cleaved signal peptides such as `P01308` `1..24`) and
+/// suppressing the micelle-induced IDP warning on verified disulfide-crosslinked folds
+/// (`nmr_disulfide_pairs_total_count >= 2`, e.g., `P01308 2KQP_A` with 3 native disulfides;
+/// `INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`, `INV-W13-COORD-AND-NMR-HYGIENE-7`).
+pub(crate) fn evaluate_nmr_afdb_idp_crosscheck(
     domains: &[ProjectedDomain3d],
     afdb_track: Option<&AfdbDisorderTrack>,
     construct_len: usize,
+    nmr_disulfide_pairs_total_count: usize,
 ) -> Option<crate::structural_model::NmrBoundStateAfdbIdpSummary> {
-    if !domains
-        .iter()
-        .any(|d| matches!(d.modality, Domain3dModality::ExperimentalNmr { .. }))
+    if nmr_disulfide_pairs_total_count >= 2
+        || !domains
+            .iter()
+            .any(|d| matches!(d.modality, Domain3dModality::ExperimentalNmr { .. }))
     {
         return None;
     }
@@ -3455,10 +3486,27 @@ fn evaluate_nmr_afdb_idp_crosscheck(
     if !quality.is_predicted() || construct_len == 0 {
         return None;
     }
+    let mut nmr_mapped = vec![false; construct_len];
+    for d in domains {
+        if !matches!(d.modality, Domain3dModality::ExperimentalNmr { .. }) {
+            continue;
+        }
+        for (local0, slot) in d.projection.construct_to_atom.iter().enumerate() {
+            if slot.is_some()
+                && let Some(q0) = d.residue_map.local_to_construct0(local0)
+                && q0 < construct_len
+            {
+                nmr_mapped[q0] = true;
+            }
+        }
+    }
     let mut aligned = 0usize;
     let mut sum_plddt = 0u64;
     let mut disordered = 0usize;
-    for q0 in 0..construct_len {
+    for (q0, &in_nmr_span) in nmr_mapped.iter().enumerate() {
+        if !in_nmr_span {
+            continue;
+        }
         if let Some(a_idx) = track.projection.construct_to_atom_usize(q0)
             && let Some(plddt) = quality.decoded_predicted_plddt_at(a_idx)
         {
@@ -3499,15 +3547,23 @@ fn build_chain_3d_evidence<S: VaultStorage>(
     let any_heteromeric_assembly1 = domains
         .iter()
         .any(|d| d.modality.is_heteromeric_assembly1());
-    let has_biological_holo_template = domains.iter().any(|d| {
-        d.modality.is_experimental()
-            && crate::chain_eval::holo_propagate::classify_template_pocket_occupancy(
+    let mut holo_overlap = crate::structural_model::TemplateHoloOverlapOutcome::None;
+    for d in domains {
+        if d.modality.is_experimental() {
+            let dom_overlap = crate::chain_eval::holo_propagate::classify_template_holo_overlap(
                 &d.template,
+                &d.projection,
                 p3d_reader,
-            )
-            .has_biological_cofactor()
-    });
-    let nmr_afdb_idp_summary = evaluate_nmr_afdb_idp_crosscheck(domains, afdb_track, construct_len);
+            );
+            holo_overlap = holo_overlap.merge(dom_overlap);
+        }
+    }
+    let nmr_afdb_idp_summary = evaluate_nmr_afdb_idp_crosscheck(
+        domains,
+        afdb_track,
+        construct_len,
+        acc.nmr_disulfide_pairs_total_count,
+    );
     let sidechain_guard = SidechainGuardState::from_domain_counts(
         acc.trusted_domain_count,
         acc.low_res_guarded_domain_count,
@@ -3519,7 +3575,7 @@ fn build_chain_3d_evidence<S: VaultStorage>(
         exp_pdb_authority,
         sidechain_guard,
         any_heteromeric_assembly1,
-        has_biological_holo_template,
+        holo_overlap,
         nmr_afdb_idp_summary,
         ambiguous_cryoem_disulfide_cys_count: 0,
     }

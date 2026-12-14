@@ -623,7 +623,13 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let has_dna = mcp_inline_resp.report.dna.is_some();
         let has_evidence = report_has_evidence_terms(&mcp_inline_resp.report);
-        if !stripped_parent_details {
+        let has_spilled_dms_spectrum = canonical_report
+            .dms_window
+            .as_ref()
+            .is_some_and(|d| d.all_single_mutants.len() > d.top_single_mutants.len());
+        let needs_handle_for_lossless_drilldown = stripped_parent_details
+            || (has_spilled_dms_spectrum && self.audit_handle_policy.permits_handles());
+        if !needs_handle_for_lossless_drilldown {
             let (inline_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
             if wrap_lossless_tool_call_response(
                 spec.req_id.clone(),

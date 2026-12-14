@@ -120,6 +120,12 @@ impl EffectClassStructuralGuards {
 
     #[inline]
     #[must_use]
+    pub const fn without_unmodeled_3d_gap(self) -> Self {
+        Self(self.0 & !Self::UNMODELED_3D_GAP.0)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn with_active_site(self) -> Self {
         self.union(Self::ACTIVE_SITE)
     }
@@ -897,6 +903,10 @@ pub struct WindowedDmsReport {
     /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
     pub window_cols: u16,
     pub evaluated_single_mutants: u32,
+    /// Exact count of evaluated single mutants with stabilizing `composite_score > 0.0` before
+    /// per-site (`<= 3`) and `top_k` inline truncation (`INV-W13-DMS-FULL-DRILLDOWN-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beneficial_single_count: Option<u32>,
     pub mutable_columns_count: u16,
     pub locked_columns_count: u16,
     /// Sorted ascending `1-based` locked positions in `coordinate_frame` (`locked_positions.len() == locked_columns_count`).
@@ -908,6 +918,13 @@ pub struct WindowedDmsReport {
     /// Stabilizing single-point substitutions (`composite_score > 0.0`, capped at `<= 3` per site,
     /// sorted descending by `composite_score`; empty when no substitution in the window is stabilizing).
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    /// Full evaluated finite single-mutant spectrum (including neutral & deleterious `<= 0.0`
+    /// mutations, sorted descending by `composite_score`, `len == evaluated_single_mutants <= 1,280`)
+    /// retained in-memory for lossless `pvault://audit/{handle}/dms` MCP drill-down without bloating
+    /// inline JSON or `OpenAPI` schemas (`INV-W13-DMS-FULL-DRILLDOWN-8`, `INV-5.1`).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub all_single_mutants: Vec<DmsSingleMutantEntry>,
     /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,

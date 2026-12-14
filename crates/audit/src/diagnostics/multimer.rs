@@ -304,7 +304,7 @@ const _: () = assert!(core::mem::size_of::<Option<ChainCofactorAuditState>>() ==
 pub(crate) struct ChainCofactorEvidenceInput {
     pub(crate) has_annotations: bool,
     pub(crate) has_excised_active_sites: bool,
-    pub(crate) has_biological_holo_template: bool,
+    pub(crate) holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
     pub(crate) exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
 }
 
@@ -316,7 +316,10 @@ impl ChainCofactorAuditState {
             Self::Annotated
         } else if inp.has_excised_active_sites {
             Self::ExcisedActiveSiteConflict
-        } else if inp.has_biological_holo_template {
+        } else if matches!(
+            inp.holo_overlap,
+            crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated
+        ) {
             Self::TruncatedHoloTemplate
         } else if inp.exp_pdb_authority.has_high_res_apo_authority() {
             Self::ExperimentalHighResApo

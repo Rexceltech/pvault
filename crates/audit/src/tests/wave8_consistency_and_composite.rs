@@ -96,6 +96,7 @@ fn build_wave8_surface_fixture() -> (crate::dto::ChainViabilityDto, SurfaceCysEv
     {
         *excised_disulfide_partners = vec![ExcisedDisulfidePartnerEntry {
             construct_cys_1based: cpos(42),
+            construct_partner_pos1: None,
             template_partner_atom_1based: 24,
             template_accession: "2VB1_A".to_owned(),
             cause: BrokenDisulfideCause::MutatedToNonCys,

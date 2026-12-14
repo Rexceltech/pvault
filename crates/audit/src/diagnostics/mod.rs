@@ -159,12 +159,15 @@ const _: () = assert!(core::mem::size_of::<Option<TopoAuditSkipState>>() == 1);
 /// `append_signal_peptide_diagnostics` (`INV-W10-11`): avoids ad-hoc length heuristics when
 /// `PVTOPO01` weights are loaded (e.g., suppressing false mTP skips on `GPX1` aa 1..11) while
 /// preserving legacy compartment-hint fallback when `PVTOPO01` weights are unavailable.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) enum PvTopoLeaderEvidence {
     #[default]
     Unavailable,
     EvaluatedNoNonSecSpiLeader,
-    EvaluatedNonSecSpiLeader(pvault_core::biophysics::pvtopo::PvTopoSortingSignal),
+    EvaluatedNonSecSpiLeader {
+        signal: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
+        posterior: f32,
+    },
 }
 
 /// Single cohesive read-only consumer view borrowing chain metrics and frozen Stage 1/2/3

@@ -36,12 +36,12 @@ use pvault_core::epistasis::{
     clean_zero_f32, compute_cand_delta_mass_da_with_redox,
     compute_pairwise_indel_consistent_identity,
     count_distinct_broken_intrachain_disulfides_aligned, detect_batch_multi_mutant_mode,
-    effective_dms_top_k, finalize_dms_redox_cys_note, min_batch_aligned_cols,
-    monoisotopic_mass_da_for_residues, parse_labeled_construct_sequence_tolerant,
-    project_seq_mask_to_atoms, project_table_patch_conservation_to_atoms,
-    resolve_batch_site_annotation_with_chromophore, score_analytical_indel_edit_bits,
-    scored_batch_rank_entry, site_track_offset0_aligned, sort_and_rank_batch_entries,
-    sort_truncate_and_rank_dms_singles, strip_non_homologous_terminal_cassette_detailed,
+    effective_dms_top_k, finalize_dms_redox_cys_note, finalize_dms_single_mutant_spectrum,
+    min_batch_aligned_cols, monoisotopic_mass_da_for_residues,
+    parse_labeled_construct_sequence_tolerant, project_seq_mask_to_atoms,
+    project_table_patch_conservation_to_atoms, resolve_batch_site_annotation_with_chromophore,
+    score_analytical_indel_edit_bits, scored_batch_rank_entry, site_track_offset0_aligned,
+    sort_and_rank_batch_entries, strip_non_homologous_terminal_cassette_detailed,
     unscored_batch_rank_entry, validate_batch_construct_seqs, validate_dms_window_span,
 };
 use pvault_core::types::{
@@ -3040,6 +3040,7 @@ fn outlier_batch_entry(
         unscored_positions: Vec::new(),
         delta_mass_da: None,
         unmodeled_3d_sites: Vec::new(),
+        has_outside_primary_3d_domain: false,
         has_template_mismatch_abstained: false,
         site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
     })
@@ -3262,6 +3263,7 @@ fn score_single_batch_entry(
                     unscored_positions: cand.cassette_edit_positions.to_vec(),
                     delta_mass_da: cand.delta_mass_da,
                     unmodeled_3d_sites: Vec::new(),
+                    has_outside_primary_3d_domain: false,
                     has_template_mismatch_abstained: false,
                     site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
                 });
@@ -3287,6 +3289,7 @@ fn score_single_batch_entry(
                 site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
                 delta_mass_da: cand.delta_mass_da,
                 unmodeled_3d_sites: Vec::new(),
+                has_outside_primary_3d_domain: false,
                 has_template_mismatch_abstained: false,
             })
         }
@@ -3356,15 +3359,75 @@ fn score_batch_sub_with_chromophore_guard(
         })
 }
 
-fn collect_unmodeled_3d_batch_sites(
+/// Closed 1-byte per-site 3D coverage classifier (`INV-W13-OUTSIDE-PRIMARY-3D-5`, `A5`):
+/// distinguishes residues scored in the primary `PVVEP07` 3D landscape, residues modeled by a
+/// secondary projected domain (e.g., `TP53` tetramerization helix `1C26_A` while `PVVEP07` scores
+/// DBD `5MCT_A`), and true unmodeled backbone/IDR gaps (e.g., `TP53 P72R`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Site3dCoverageState {
+    Primary3dScored = 1,
+    SecondaryProjected3dDomain = 2,
+    UnmodeledBackboneGap = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Site3dCoverageState>() == 1);
+
+#[inline]
+#[must_use]
+fn classify_site_3d_coverage_state(
     landscape: &PvvepProteinLandscape,
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
+    cargo_offset0: usize,
+    cargo_pos0: usize,
+) -> Site3dCoverageState {
+    if !landscape.has_3d() || landscape.is_site_covered_by_3d(cargo_pos0) {
+        return Site3dCoverageState::Primary3dScored;
+    }
+    let exp0 = cargo_offset0.saturating_add(cargo_pos0);
+    if site_track.is_some_and(|t| t.has_modeled_3d_at_0based(exp0)) {
+        Site3dCoverageState::SecondaryProjected3dDomain
+    } else {
+        Site3dCoverageState::UnmodeledBackboneGap
+    }
+}
+
+struct Batch3dSiteCoveragePartition {
+    unmodeled_3d_sites: Vec<ConstructPos1>,
+    has_outside_primary_3d_domain: bool,
+}
+
+fn partition_batch_3d_coverage_sites(
+    landscape: &PvvepProteinLandscape,
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
     cargo_offset0: usize,
     muts: &[(usize, u8)],
-) -> Vec<ConstructPos1> {
-    muts.iter()
-        .filter(|&&(p, _)| landscape.is_site_unmodeled_3d(p))
-        .filter_map(|&(p, _)| ConstructPos1::try_from_usize(cargo_offset0 + p + 1))
-        .collect()
+) -> Batch3dSiteCoveragePartition {
+    if !landscape.has_3d() {
+        return Batch3dSiteCoveragePartition {
+            unmodeled_3d_sites: Vec::new(),
+            has_outside_primary_3d_domain: false,
+        };
+    }
+    let mut unmodeled_3d_sites = Vec::new();
+    let mut has_outside_primary_3d_domain = false;
+    for &(p, _) in muts {
+        match classify_site_3d_coverage_state(landscape, site_track, cargo_offset0, p) {
+            Site3dCoverageState::Primary3dScored => {}
+            Site3dCoverageState::SecondaryProjected3dDomain => {
+                has_outside_primary_3d_domain = true;
+            }
+            Site3dCoverageState::UnmodeledBackboneGap => {
+                if let Some(pos1) = ConstructPos1::try_from_usize(cargo_offset0 + p + 1) {
+                    unmodeled_3d_sites.push(pos1);
+                }
+            }
+        }
+    }
+    Batch3dSiteCoveragePartition {
+        unmodeled_3d_sites,
+        has_outside_primary_3d_domain,
+    }
 }
 
 fn build_unscored_batch_sub_entry(
@@ -3373,7 +3436,7 @@ fn build_unscored_batch_sub_entry(
     muts: &[(usize, u8)],
     total_mutated_sites: u16,
     ultra_viol: u16,
-    unmodeled_3d_sites: Vec<ConstructPos1>,
+    coverage: Batch3dSiteCoveragePartition,
     site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
 ) -> ConstructBatchRankEntry {
     let landscape = ctx.inp.landscape;
@@ -3390,11 +3453,34 @@ fn build_unscored_batch_sub_entry(
         ultraconserved_violations: ultra_viol,
         unscored_positions,
         delta_mass_da: cand.delta_mass_da,
-        unmodeled_3d_sites,
+        unmodeled_3d_sites: coverage.unmodeled_3d_sites,
+        has_outside_primary_3d_domain: coverage.has_outside_primary_3d_domain,
         has_template_mismatch_abstained: muts
             .iter()
             .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
         site_annotation,
+    })
+}
+
+#[inline]
+fn classify_batch_sub_effect_class(
+    landscape: &PvvepProteinLandscape,
+    scored: &LandscapeSubScore,
+    base_guards: EffectClassStructuralGuards,
+    has_unmodeled_3d_sites: bool,
+) -> MutationalEffectClass {
+    let guards =
+        if landscape.fitness_source == FitnessSource::PvvepDual3dEvo && has_unmodeled_3d_sites {
+            base_guards.with_unmodeled_3d_gap()
+        } else {
+            base_guards
+        };
+    MutationalEffectClass::classify(MutationalEffectClassInput {
+        composite_score: scored.delta_e_total,
+        msa_total_delta_e: scored.evo_total_bits,
+        struct3d_delta_e: scored.struct3d_delta_e,
+        fitness_source: landscape.fitness_source,
+        guards,
     })
 }
 
@@ -3422,8 +3508,12 @@ fn score_batch_substitution_entry(
         ctx.track_span,
         triad_mode,
     );
-    let unmodeled_3d_sites =
-        collect_unmodeled_3d_batch_sites(landscape, ctx.track_span.cargo_offset0, muts);
+    let coverage = partition_batch_3d_coverage_sites(
+        landscape,
+        ctx.inp.site_track,
+        ctx.track_span.cargo_offset0,
+        muts,
+    );
     let ultra_viol = count_ultraconserved_violations(ctx, muts, &[]);
     let Some(scored) = score_batch_sub_with_chromophore_guard(
         ctx,
@@ -3438,7 +3528,7 @@ fn score_batch_substitution_entry(
             muts,
             total_mutated_sites,
             ultra_viol,
-            unmodeled_3d_sites,
+            coverage,
             site_annotation,
         );
     };
@@ -3451,17 +3541,12 @@ fn score_batch_substitution_entry(
     );
     let scored_edit_count = total_mutated_sites
         .saturating_sub(u16::try_from(unscored_positions.len()).unwrap_or(u16::MAX));
-    let mut guards = site_annotation.guards;
-    if landscape.fitness_source == FitnessSource::PvvepDual3dEvo && !unmodeled_3d_sites.is_empty() {
-        guards = guards.with_unmodeled_3d_gap();
-    }
-    let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
-        composite_score: scored.delta_e_total,
-        msa_total_delta_e: scored.evo_total_bits,
-        struct3d_delta_e: scored.struct3d_delta_e,
-        fitness_source: landscape.fitness_source,
-        guards,
-    });
+    let effect_class = classify_batch_sub_effect_class(
+        landscape,
+        &scored,
+        site_annotation.guards,
+        !coverage.unmodeled_3d_sites.is_empty(),
+    );
     let (primary_edit, worst_sub_disulfide) = select_batch_substitution_primary_edit(
         landscape,
         ref_res,
@@ -3471,8 +3556,8 @@ fn score_batch_substitution_entry(
         &scored,
     );
     let (disulfide_break_site, disulfide_break_individual_score) = worst_sub_disulfide
-        .map_or((cand.disulfide_break_site, None), |(site, indiv)| {
-            (Some(site), Some(indiv))
+        .map_or((cand.disulfide_break_site, None), |(s, d)| {
+            (Some(s), Some(d))
         });
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
@@ -3494,7 +3579,8 @@ fn score_batch_substitution_entry(
         disulfide_break_individual_score,
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
-        unmodeled_3d_sites,
+        unmodeled_3d_sites: coverage.unmodeled_3d_sites,
+        has_outside_primary_3d_domain: coverage.has_outside_primary_3d_domain,
         has_template_mismatch_abstained: scored.has_template_mismatch_abstained,
     })
 }
@@ -3620,31 +3706,50 @@ fn select_batch_substitution_primary_edit(
     )
 }
 
-fn any_indel_event_unmodeled_3d(
+fn classify_indel_events_3d_coverage(
     landscape: &PvvepProteinLandscape,
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
     events: &[ConstructMutationEvent],
     cargo_offset0: usize,
-) -> bool {
+) -> (bool, bool) {
     if landscape.fitness_source != FitnessSource::PvvepDual3dEvo {
-        return false;
+        return (false, false);
     }
-    events.iter().any(|ev| match *ev {
-        ConstructMutationEvent::DelSpan { start1, end1 } if start1 > 0 && end1 >= start1 => {
-            let s0 = usize::from(start1).saturating_sub(1);
-            let e0 = usize::from(end1).saturating_sub(1);
-            (s0..=e0).any(|exp0| {
-                exp0.checked_sub(cargo_offset0)
-                    .is_some_and(|p| landscape.is_site_unmodeled_3d(p))
-            })
+    let mut any_unmodeled_gap = false;
+    let mut any_outside_primary_3d = false;
+    let mut observe = |cargo_pos0: usize| match classify_site_3d_coverage_state(
+        landscape,
+        site_track,
+        cargo_offset0,
+        cargo_pos0,
+    ) {
+        Site3dCoverageState::Primary3dScored => {}
+        Site3dCoverageState::SecondaryProjected3dDomain => any_outside_primary_3d = true,
+        Site3dCoverageState::UnmodeledBackboneGap => any_unmodeled_gap = true,
+    };
+    for ev in events {
+        match *ev {
+            ConstructMutationEvent::DelSpan { start1, end1 } if start1 > 0 && end1 >= start1 => {
+                let s0 = usize::from(start1).saturating_sub(1);
+                let e0 = usize::from(end1).saturating_sub(1);
+                for exp0 in s0..=e0 {
+                    if let Some(p) = exp0.checked_sub(cargo_offset0) {
+                        observe(p);
+                    }
+                }
+            }
+            ConstructMutationEvent::InsJunction { after_pos1, .. } if after_pos1 > 0 => {
+                if let Some(p) = usize::from(after_pos1)
+                    .saturating_sub(1)
+                    .checked_sub(cargo_offset0)
+                {
+                    observe(p);
+                }
+            }
+            _ => {}
         }
-        ConstructMutationEvent::InsJunction { after_pos1, .. } if after_pos1 > 0 => {
-            usize::from(after_pos1)
-                .saturating_sub(1)
-                .checked_sub(cargo_offset0)
-                .is_some_and(|p| landscape.is_site_unmodeled_3d(p))
-        }
-        _ => false,
-    })
+    }
+    (any_unmodeled_gap, any_outside_primary_3d)
 }
 
 struct BatchIndelPrimaryEditInput<'a> {
@@ -3728,7 +3833,7 @@ struct UnscoredIndelEntryInput<'a> {
     ultra_viol: u16,
     unscored_subs: &'a [(usize, u8)],
     cargo_offset0: usize,
-    unmodeled_3d_sites: Vec<ConstructPos1>,
+    coverage: Batch3dSiteCoveragePartition,
     has_template_mismatch: bool,
     site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
 }
@@ -3752,7 +3857,8 @@ fn unscored_indel_batch_entry(inp: UnscoredIndelEntryInput<'_>) -> ConstructBatc
         ultraconserved_violations: inp.ultra_viol,
         unscored_positions,
         delta_mass_da: inp.cand.delta_mass_da,
-        unmodeled_3d_sites: inp.unmodeled_3d_sites,
+        unmodeled_3d_sites: inp.coverage.unmodeled_3d_sites,
+        has_outside_primary_3d_domain: inp.coverage.has_outside_primary_3d_domain,
         has_template_mismatch_abstained: inp.has_template_mismatch,
         site_annotation: inp.site_annotation,
     })
@@ -3869,7 +3975,7 @@ struct ScoredIndelFinalizeInput<'a> {
     gap_edits: &'a [(usize, usize, Vec<Residue>)],
     scored: DecomposedIndelScores,
     site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
-    unmodeled_3d_sites: Vec<ConstructPos1>,
+    coverage: Batch3dSiteCoveragePartition,
 }
 
 fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> ConstructBatchRankEntry {
@@ -3884,7 +3990,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         gap_edits,
         scored,
         site_annotation,
-        unmodeled_3d_sites,
+        coverage,
     } = inp;
     let cargo_offset0 = track_span.cargo_offset0;
     let (unscored_positions, scored_sub_count) = collect_indel_sub_unscored_and_count(
@@ -3896,10 +4002,12 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
     let scored_edit_count = u16::try_from(scored_sub_count.saturating_add(gap_edits.len()))
         .unwrap_or(u16::MAX)
         .max(1);
+    let (indel_unmodeled_gap, indel_outside_primary_3d) =
+        classify_indel_events_3d_coverage(landscape, site_track, cand.events, cargo_offset0);
     let mut guards = site_annotation.guards;
-    if any_indel_event_unmodeled_3d(landscape, cand.events, cargo_offset0)
+    if indel_unmodeled_gap
         || (landscape.fitness_source == FitnessSource::PvvepDual3dEvo
-            && !unmodeled_3d_sites.is_empty())
+            && !coverage.unmodeled_3d_sites.is_empty())
     {
         guards = guards.with_unmodeled_3d_gap();
     }
@@ -3945,7 +4053,9 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         disulfide_break_individual_score,
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
-        unmodeled_3d_sites,
+        unmodeled_3d_sites: coverage.unmodeled_3d_sites,
+        has_outside_primary_3d_domain: coverage.has_outside_primary_3d_domain
+            || indel_outside_primary_3d,
         has_template_mismatch_abstained: scored
             .sub_scored
             .is_some_and(|s| s.has_template_mismatch_abstained),
@@ -3978,7 +4088,8 @@ fn score_batch_indel_entry(
         ctx.track_span,
         triad_mode,
     );
-    let unmodeled_3d_sites = collect_unmodeled_3d_batch_sites(landscape, cargo_offset0, &subs);
+    let coverage =
+        partition_batch_3d_coverage_sites(landscape, ctx.inp.site_track, cargo_offset0, &subs);
     let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
     let scored = match score_batch_indel_with_chromophore_guard(
         ctx,
@@ -3996,7 +4107,7 @@ fn score_batch_indel_entry(
                 ultra_viol,
                 unscored_subs: if include_subs { &subs } else { &[] },
                 cargo_offset0,
-                unmodeled_3d_sites,
+                coverage,
                 has_template_mismatch: subs
                     .iter()
                     .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
@@ -4015,7 +4126,7 @@ fn score_batch_indel_entry(
         gap_edits: &gap_edits,
         scored,
         site_annotation,
-        unmodeled_3d_sites,
+        coverage,
     })
 }
 
@@ -4134,7 +4245,6 @@ pub(crate) fn scan_pvvep_windowed_dms(
     let mut locked_positions = Vec::new();
     let mut unaligned_positions = Vec::new();
     let mut singles = Vec::with_capacity(usize::from(validated.width) * 19);
-    let mut evaluated_single_mutants = 0usize;
     let mut mutable_columns_count = 0usize;
     let mut min_centroid_col: Option<u16> = None;
     let mut max_centroid_col: Option<u16> = None;
@@ -4183,12 +4293,13 @@ pub(crate) fn scan_pvvep_windowed_dms(
             min_centroid_col = Some(min_centroid_col.map_or(c1, |m| m.min(c1)));
             max_centroid_col = Some(max_centroid_col.map_or(c1, |m| m.max(c1)));
         }
-        evaluated_single_mutants +=
+        let _ =
             push_pvvep_dms_site_singles(req, pos0, pos1_raw, wt_res, centroid_col, &mut singles);
     }
 
-    sort_truncate_and_rank_dms_singles(&mut singles, effective_k);
-    let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(req.redox_regime, &singles);
+    let spectrum = finalize_dms_single_mutant_spectrum(singles, effective_k);
+    let oxidizing_redox_cys_note =
+        finalize_dms_redox_cys_note(req.redox_regime, &spectrum.top_single_mutants);
     let mutable_u16 = u16::try_from(mutable_columns_count).unwrap_or(u16::MAX);
     let locked_u16 = u16::try_from(locked_positions.len()).unwrap_or(u16::MAX);
     let (target, centroid_span) = resolve_pvvep_dms_target_and_centroid_span(
@@ -4202,13 +4313,15 @@ pub(crate) fn scan_pvvep_windowed_dms(
         target,
         centroid_span,
         window_cols: mutable_u16.saturating_add(locked_u16),
-        evaluated_single_mutants: u32::try_from(evaluated_single_mutants).unwrap_or(u32::MAX),
+        evaluated_single_mutants: spectrum.evaluated_single_mutants,
+        beneficial_single_count: Some(spectrum.beneficial_single_count),
         mutable_columns_count: mutable_u16,
         locked_columns_count: locked_u16,
         locked_positions,
         unaligned_positions,
         fitness_source: Some(landscape.fitness_source),
-        top_single_mutants: singles,
+        top_single_mutants: spectrum.top_single_mutants,
+        all_single_mutants: spectrum.all_single_mutants,
         oxidizing_redox_cys_note,
     })
 }

@@ -2089,11 +2089,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.resolve_chain_taxonomic_kingdom(input, stage2.anchor.annotations());
         let authoritative_kingdom =
             self.resolve_authoritative_pvtax_kingdom(input, stage2.anchor.annotations());
+        let p3d_reader = self.structure_vault().map(std::sync::Arc::as_ref);
         assemble_stage4_chain_output(
             input,
             &stage1,
             stage2,
             stage3,
+            p3d_reader,
             Stage4ResolvedBundle {
                 buf_state,
                 bayesian_evidence,
@@ -2577,18 +2579,113 @@ fn extract_aligned_core_and_parent_edits(
     }
 }
 
+struct ParentFrameTemplateGuardSource<'a> {
+    template: &'a PrecomputedCluster3d,
+    gap_runs: &'a [pvault_core::types::PolymerGapRun],
+    dom_vetted_metal_atoms: Option<&'a [u16]>,
+}
+
+fn apply_parent_frame_source_guards(
+    src: &ParentFrameTemplateGuardSource<'_>,
+    parent: &[Residue],
+    parent_mut_or_del_pos0: &[usize],
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+    redox_ctx: holo_propagate::SecretoryRedoxContext,
+    parent_disulfide_partner: &mut [Option<usize>],
+    guards: &mut pvault_core::epistasis::EffectClassStructuralGuards,
+) {
+    use pvault_core::types::{FrameProjection, ModelAtom};
+
+    let tpl_res = src.template.active_3d_residues();
+    if tpl_res.is_empty() || src.template.atoms0.is_empty() {
+        return;
+    }
+    let p2t = FrameProjection::<Construct, ModelAtom>::build(parent, tpl_res);
+
+    // 1. Admitted template intramolecular disulfide bonds (catches single-Cys, double-Cys,
+    //    and Cys-deletion knockouts identically to batch mode).
+    let ss_pairs = pvault_3d::hse::solve_native_template_disulfide_pairs(
+        &src.template.atoms0,
+        tpl_res,
+        src.gap_runs,
+        Some(&src.template.resolved_3d.ensemble.state0),
+    );
+    for (atom_i, atom_j) in ss_pairs {
+        let pi_opt = p2t
+            .project_back_raw_0based(atom_i)
+            .map(pvault_core::types::Pos0::as_usize);
+        let pj_opt = p2t
+            .project_back_raw_0based(atom_j)
+            .map(pvault_core::types::Pos0::as_usize);
+        if let (Some(pi), Some(pj)) = (pi_opt, pj_opt)
+            && parent.get(pi) == Some(&Residue::C)
+            && parent.get(pj) == Some(&Residue::C)
+        {
+            parent_disulfide_partner[pi] = Some(pj);
+            parent_disulfide_partner[pj] = Some(pi);
+        }
+        for p_opt in [pi_opt, pj_opt] {
+            if let Some(p0) = p_opt
+                && parent.get(p0) == Some(&Residue::C)
+                && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
+            {
+                *guards = guards.with_disulfide_break();
+            }
+        }
+    }
+
+    // 2. Coordinating metal/heme/Fe-S template contacts ONLY (strictly forbidding
+    //    `vetted_cofactor_contacts` per `INV-CORE-METAL-INHIBITOR-ISO-4`). Checks both
+    //    already-vetted domain contacts (preserving pure unit-test fixtures) AND parent-frame
+    //    re-vetting against `parent` (catching mutant-abolished sites like `CA2 H94A:H96A`).
+    if let Some(dom_atoms) = src.dom_vetted_metal_atoms {
+        for &atom_u16 in dom_atoms {
+            if let Some(p0) = p2t
+                .project_back_raw_0based(usize::from(atom_u16))
+                .map(pvault_core::types::Pos0::as_usize)
+                && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
+            {
+                *guards = guards.with_metal_ligand();
+                return;
+            }
+        }
+    }
+    if !guards.hits_metal_ligand() {
+        let parent_metal_atoms = holo_propagate::collect_parent_frame_vetted_metal_atom_indices(
+            p3d_reader,
+            src.template,
+            parent,
+            redox_ctx,
+        );
+        for atom_u16 in parent_metal_atoms {
+            if let Some(p0) = p2t
+                .project_back_raw_0based(usize::from(atom_u16))
+                .map(pvault_core::types::Pos0::as_usize)
+                && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
+            {
+                *guards = guards.with_metal_ligand();
+                return;
+            }
+        }
+    }
+}
+
 /// Projects substituted and deleted `explicit_parent` positions directly onto Stage-3 admitted
 /// template intramolecular disulfides, coordinating metal/heme/Fe-S template contacts (strictly
-/// excluding organic inhibitors/substrates per `INV-CORE-METAL-INHIBITOR-ISO-4`), and parent-frame
-/// catalytic/PROSITE active-site spans (applying `INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9`'s
-/// structural-disulfide partner guard) (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+/// excluding organic inhibitors/substrates per `INV-CORE-METAL-INHIBITOR-ISO-4` across the
+/// deduplicated union `parent_fitness_3d ∪ domains`, re-vetting against `parent` when `p3d_reader`
+/// is available so mutant-abolished metal sites like `CA2 H94A:H96A` retain full batch parity,
+/// `A6`), and parent-frame catalytic/PROSITE active-site spans (applying
+/// `INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9`'s structural-disulfide partner guard).
 pub(crate) fn collect_parent_frame_template_structural_guards(
     parent: &[Residue],
     parent_mut_or_del_pos0: &[usize],
     domains: &[crate::structural_model::ProjectedDomain3d],
+    parent_fitness_3d: Option<&PrecomputedCluster3d>,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+    redox_ctx: holo_propagate::SecretoryRedoxContext,
 ) -> pvault_core::epistasis::EffectClassStructuralGuards {
     use pvault_core::epistasis::EffectClassStructuralGuards;
-    use pvault_core::types::{FrameProjection, ModelAtom};
 
     if parent.is_empty() || parent_mut_or_del_pos0.is_empty() {
         return EffectClassStructuralGuards::EMPTY;
@@ -2596,57 +2693,37 @@ pub(crate) fn collect_parent_frame_template_structural_guards(
     let mut guards = EffectClassStructuralGuards::EMPTY;
     let mut parent_disulfide_partner: Vec<Option<usize>> = vec![None; parent.len()];
 
+    let mut sources: Vec<ParentFrameTemplateGuardSource<'_>> =
+        Vec::with_capacity(domains.len() + usize::from(parent_fitness_3d.is_some()));
     for dom in domains {
-        let tpl_res = dom.template.active_3d_residues();
-        if tpl_res.is_empty() || dom.template.atoms0.is_empty() {
-            continue;
-        }
-        let p2t = FrameProjection::<Construct, ModelAtom>::build(parent, tpl_res);
+        sources.push(ParentFrameTemplateGuardSource {
+            template: &dom.template,
+            gap_runs: &dom.projection.template_gap_runs,
+            dom_vetted_metal_atoms: Some(dom.vetted_metal_atom_contacts.as_ref().as_slice()),
+        });
+    }
+    if let Some(p3d) = parent_fitness_3d
+        && !domains
+            .iter()
+            .any(|d| d.template.chain_id() == p3d.chain_id())
+    {
+        sources.push(ParentFrameTemplateGuardSource {
+            template: p3d,
+            gap_runs: &p3d.resolved_3d.ensemble.state0.gap_runs,
+            dom_vetted_metal_atoms: None,
+        });
+    }
 
-        // 1. Admitted template intramolecular disulfide bonds (catches single-Cys, double-Cys,
-        //    and Cys-deletion knockouts identically to batch mode).
-        let ss_pairs = pvault_3d::hse::solve_native_template_disulfide_pairs(
-            &dom.template.atoms0,
-            tpl_res,
-            &dom.projection.template_gap_runs,
-            Some(&dom.template.resolved_3d.ensemble.state0),
+    for src in &sources {
+        apply_parent_frame_source_guards(
+            src,
+            parent,
+            parent_mut_or_del_pos0,
+            p3d_reader,
+            redox_ctx,
+            &mut parent_disulfide_partner,
+            &mut guards,
         );
-        for (atom_i, atom_j) in ss_pairs {
-            let pi_opt = p2t
-                .project_back_raw_0based(atom_i)
-                .map(pvault_core::types::Pos0::as_usize);
-            let pj_opt = p2t
-                .project_back_raw_0based(atom_j)
-                .map(pvault_core::types::Pos0::as_usize);
-            if let (Some(pi), Some(pj)) = (pi_opt, pj_opt)
-                && parent.get(pi) == Some(&Residue::C)
-                && parent.get(pj) == Some(&Residue::C)
-            {
-                parent_disulfide_partner[pi] = Some(pj);
-                parent_disulfide_partner[pj] = Some(pi);
-            }
-            for p_opt in [pi_opt, pj_opt] {
-                if let Some(p0) = p_opt
-                    && parent.get(p0) == Some(&Residue::C)
-                    && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
-                {
-                    guards = guards.with_disulfide_break();
-                }
-            }
-        }
-
-        // 2. Coordinating metal/heme/Fe-S template contacts ONLY (strictly forbidding
-        //    `vetted_cofactor_contacts` per `INV-CORE-METAL-INHIBITOR-ISO-4`).
-        for &atom_u16 in dom.vetted_metal_atom_contacts.as_ref().as_slice() {
-            if let Some(p0) = p2t
-                .project_back_raw_0based(usize::from(atom_u16))
-                .map(pvault_core::types::Pos0::as_usize)
-                && parent_mut_or_del_pos0.binary_search(&p0).is_ok()
-            {
-                guards = guards.with_metal_ligand();
-                break;
-            }
-        }
     }
 
     // 3. Parent-frame catalytic / PROSITE active-site spans (applying the exact
@@ -2847,6 +2924,8 @@ pub(crate) struct SingleConstructGuardReconcileInput<'a> {
     pub(crate) site_track: &'a pvault_core::epistasis::PerResidue3dSiteTrack,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
     pub(crate) parent_fitness_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) p3d_reader: Option<&'a pvault_storage::p3d::StructureVaultReader>,
+    pub(crate) redox_ctx: holo_propagate::SecretoryRedoxContext,
     pub(crate) parent_pf01353_spans: &'a [ConstructSpan1],
     pub(crate) unblended_msa_indep: Option<f32>,
     pub(crate) unblended_msa_total: Option<f32>,
@@ -2888,6 +2967,26 @@ fn apply_single_construct_chromophore_abstention(
     SingleGuardReconcileAction::KeepScored
 }
 
+#[inline]
+fn all_core_edits_modeled_in_site_track(
+    core_muts: &AlignedCoreMutationEvents,
+    site_track: &pvault_core::epistasis::PerResidue3dSiteTrack,
+) -> bool {
+    !core_muts.has_internal_deletion
+        && !core_muts.events.is_empty()
+        && core_muts.events.iter().all(|ev| match *ev {
+            pvault_core::epistasis::ConstructMutationEvent::Sub { pos1 } => {
+                site_track.has_modeled_3d_at_0based(usize::from(pos1.get().saturating_sub(1)))
+            }
+            pvault_core::epistasis::ConstructMutationEvent::DelSpan { start1, end1 } => (start1
+                ..=end1)
+                .all(|p1| site_track.has_modeled_3d_at_0based(usize::from(p1.saturating_sub(1)))),
+            pvault_core::epistasis::ConstructMutationEvent::InsJunction { after_pos1, .. } => {
+                site_track.has_modeled_3d_at_0based(usize::from(after_pos1.saturating_sub(1)))
+            }
+        })
+}
+
 /// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap_core`] and
 /// Stage-4 [`reconcile_single_construct_structural_guards`] (`A6`, `INV-W4A-3`,
 /// `INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
@@ -2924,6 +3023,9 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
         inp.parent,
         &edits.parent_mut_or_del_pos0,
         inp.domains,
+        inp.parent_fitness_3d,
+        inp.p3d_reader,
+        inp.redox_ctx,
     );
     let (parent_triad_disrupted, all_parent_edits_in_disrupted_triad) =
         evaluate_parent_frame_chromophore_triad_disruption(
@@ -2941,7 +3043,13 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
     if parent_triad_disrupted {
         guards = guards.with_covalent_ptm_gap();
     }
-    if !guards.breaks_3d_disulfide()
+    let cleared_secondary_domain_gap = guards.has_unmodeled_3d_gap()
+        && all_core_edits_modeled_in_site_track(&edits.core_muts, inp.site_track);
+    if cleared_secondary_domain_gap {
+        guards = guards.without_unmodeled_3d_gap();
+    }
+    if !cleared_secondary_domain_gap
+        && !guards.breaks_3d_disulfide()
         && !guards.hits_covalent_ptm_gap()
         && !guards.hits_metal_ligand()
         && !guards.hits_active_site()
@@ -3016,6 +3124,8 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
             site_track,
             domains: &[],
             parent_fitness_3d: None,
+            p3d_reader: None,
+            redox_ctx: holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
             parent_pf01353_spans: &[],
             unblended_msa_indep: msa_indep,
             unblended_msa_total: msa_total,
@@ -3033,8 +3143,10 @@ pub(crate) fn reconcile_single_construct_covalent_ptm_gap_core(
 /// `INV-W11-DISCORDANT-3D-STABILIZING-8`, `INV-W11B-GFP-TRIAD-GUARD-4`).
 fn reconcile_single_construct_structural_guards(
     input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
     structural_model: &ChainStructuralModel,
     domains_and_linkers: &super::linkers_orthologs::ChainDomainsAndLinkers,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
     stage2: &mut ChainHomologyStage2,
 ) {
     let Some(explicit_parent) = input.explicit_parent else {
@@ -3046,6 +3158,9 @@ fn reconcile_single_construct_structural_guards(
         &domains_and_linkers.domains,
     );
     let parent_fitness_3d = stage2.parent_fitness_3d.as_deref();
+    let redox_ctx = holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+        stage1.bio.has_signal_peptide,
+    );
     let abstain_ref = {
         let FitnessEvalOutcome::Scored {
             summary,
@@ -3066,6 +3181,8 @@ fn reconcile_single_construct_structural_guards(
                 site_track: &structural_model.site_track,
                 domains: &structural_model.domains,
                 parent_fitness_3d,
+                p3d_reader,
+                redox_ctx,
                 parent_pf01353_spans: &parent_pf01353_spans,
                 unblended_msa_indep: *unblended_msa_indep,
                 unblended_msa_total: *unblended_msa_total,
@@ -3234,6 +3351,7 @@ fn assemble_stage4_chain_output(
     stage1: &ChainBiologyStage1<'_>,
     mut stage2: ChainHomologyStage2,
     mut stage3: ChainStructureStage3,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
     finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
@@ -3243,8 +3361,10 @@ fn assemble_stage4_chain_output(
     stamp_stage4_active_site_flags(input, stage1, &mut stage3);
     reconcile_single_construct_structural_guards(
         input,
+        stage1,
         &stage3.structural_model,
         &bundle.domains_and_linkers,
+        p3d_reader,
         &mut stage2,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
@@ -4835,6 +4955,7 @@ fn empty_unaligned_dms_report(
         centroid_span: None,
         window_cols: 0,
         evaluated_single_mutants: 0,
+        beneficial_single_count: Some(0),
         mutable_columns_count: 0,
         locked_columns_count: 0,
         locked_positions: Vec::new(),
@@ -4842,7 +4963,26 @@ fn empty_unaligned_dms_report(
             .collect(),
         fitness_source,
         top_single_mutants: Vec::new(),
+        all_single_mutants: Vec::new(),
         oxidizing_redox_cys_note: None,
+    }
+}
+
+fn rebase_dms_single_mutant_list(
+    entries: &mut [pvault_core::epistasis::DmsSingleMutantEntry],
+    cargo_shift: u16,
+) {
+    for m in entries {
+        if let Some(local_pos) = m.construct_pos {
+            let exp_pos =
+                pvault_core::types::ConstructPos1::new(local_pos.get().saturating_add(cargo_shift));
+            m.construct_pos = exp_pos;
+            let disp = exp_pos
+                .map(pvault_core::types::ConstructPos1::get)
+                .or_else(|| m.centroid_col.map(pvault_core::types::CentroidCol1::get))
+                .unwrap_or_else(|| local_pos.get());
+            m.mutation_code = format!("{}{disp}{}", m.wt_aa, m.mut_aa);
+        }
     }
 }
 
@@ -4882,19 +5022,8 @@ fn rebase_dms_report_to_expressed_frame(
     unaligned.dedup();
     dms.unaligned_positions = unaligned;
     if cargo_shift > 0 {
-        for m in &mut dms.top_single_mutants {
-            if let Some(local_pos) = m.construct_pos {
-                let exp_pos = pvault_core::types::ConstructPos1::new(
-                    local_pos.get().saturating_add(cargo_shift),
-                );
-                m.construct_pos = exp_pos;
-                let disp = exp_pos
-                    .map(pvault_core::types::ConstructPos1::get)
-                    .or_else(|| m.centroid_col.map(pvault_core::types::CentroidCol1::get))
-                    .unwrap_or_else(|| local_pos.get());
-                m.mutation_code = format!("{}{disp}{}", m.wt_aa, m.mut_aa);
-            }
-        }
+        rebase_dms_single_mutant_list(&mut dms.top_single_mutants, cargo_shift);
+        rebase_dms_single_mutant_list(&mut dms.all_single_mutants, cargo_shift);
     }
     dms
 }

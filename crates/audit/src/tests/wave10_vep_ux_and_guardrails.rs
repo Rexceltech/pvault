@@ -386,10 +386,13 @@ fn wave10_pvtopo_gpx1_suppresses_false_non_sec_spi_leader_skipped() {
         &arch,
         flags,
         None,
-        PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(PvTopoSortingSignal {
-            kind: TopoSortingKind::Mtp,
-            cleavage_end0: 27,
-        }),
+        PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader {
+            signal: PvTopoSortingSignal {
+                kind: TopoSortingKind::Mtp,
+                cleavage_end0: 27,
+            },
+            posterior: 0.92,
+        },
         &mut sink_mtp,
     );
     let (_, _, skipped_mtp) =

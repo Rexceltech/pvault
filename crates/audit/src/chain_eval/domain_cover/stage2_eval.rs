@@ -225,8 +225,10 @@ pub(crate) const fn initial_potts_solve_policy(
 }
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a primary chain or single-chain audit
-/// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`): both `sequence=` and `parent=`
-/// execute `FullAdaptive` MSA pooling unconditionally.
+/// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`): explicit-parent (`parent=`),
+/// epistasis, batch, DMS, and explicit-cluster queries execute `FullAdaptive` MSA pooling, while
+/// unanchored sequence-only and multimer-chain audits execute `AdaptiveShallow20` to stay within
+/// the fast construct-audit latency budget (`A12`).
 #[inline]
 const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> bool {
     query.include_epistasis

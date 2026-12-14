@@ -231,8 +231,11 @@ impl<'de> Deserialize<'de> for AuditReportHandleId {
 
 /// Single-representation cached Construct Audit report entry (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`).
 ///
-/// Stores strictly `raw_json: Arc<str>` plus tiny scalar metadata (zero duplicate AST cache) so
-/// `estimated_bytes` tracks actual heap RSS 1:1 with zero undercounting.
+/// Stores strictly `raw_json: Arc<str>`, optional full-spectrum evaluated DMS single mutants
+/// (`dms_all_single_mutants`, `#[serde(skip)]` on the wire DTO so inline payloads stay lean while
+/// `pvault://audit/@a_xxxx/dms` pages all evaluated neutral/deleterious/stabilizing variants,
+/// `A11`), plus tiny scalar metadata so `estimated_bytes` tracks actual heap RSS 1:1 with zero
+/// undercounting.
 #[derive(Clone, Debug)]
 pub struct StoredAuditReport {
     pub handle_id: AuditReportHandleId,
@@ -240,16 +243,37 @@ pub struct StoredAuditReport {
     pub cluster_id: Option<u32>,
     pub chain_count: usize,
     pub raw_json: Arc<str>,
+    pub dms_all_single_mutants: Option<Arc<[pvault_core::epistasis::DmsSingleMutantEntry]>>,
 }
 
 impl StoredAuditReport {
-    /// Exact in-memory byte estimate matching the single `raw_json` buffer + scalar header.
+    #[inline]
+    fn estimate_bytes_for(
+        raw_json: &str,
+        vault: Option<&str>,
+        dms_all_single_mutants: Option<&[pvault_core::epistasis::DmsSingleMutantEntry]>,
+    ) -> u64 {
+        let dms_bytes = dms_all_single_mutants.map_or(0u64, |entries| {
+            entries.len().saturating_mul(core::mem::size_of::<
+                pvault_core::epistasis::DmsSingleMutantEntry,
+            >()) as u64
+        });
+        128u64
+            .saturating_add(raw_json.len() as u64)
+            .saturating_add(vault.map_or(0, str::len) as u64)
+            .saturating_add(dms_bytes)
+    }
+
+    /// Exact in-memory byte estimate matching the `raw_json` buffer, optional DMS spectrum slice,
+    /// and scalar header.
     #[inline]
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
-        128u64
-            .saturating_add(self.raw_json.len() as u64)
-            .saturating_add(self.vault.as_deref().map_or(0, str::len) as u64)
+        Self::estimate_bytes_for(
+            &self.raw_json,
+            self.vault.as_deref(),
+            self.dms_all_single_mutants.as_deref(),
+        )
     }
 }
 
@@ -352,12 +376,28 @@ impl AuditReportStore {
         chain_count: usize,
         raw_json: Arc<str>,
     ) -> Option<AuditReportHandleId> {
+        self.insert_with_policy_and_dms(policy, vault, cluster_id, chain_count, raw_json, None)
+    }
+
+    /// Inserts a serialized Construct Audit report alongside an optional full-spectrum evaluated
+    /// DMS single-mutant slice (`A11`) for `pvault://audit/{handle}/dms` drill-down paging.
+    pub fn insert_with_policy_and_dms(
+        &mut self,
+        policy: AuditHandlePolicy,
+        vault: Option<String>,
+        cluster_id: Option<u32>,
+        chain_count: usize,
+        raw_json: Arc<str>,
+        dms_all_single_mutants: Option<Arc<[pvault_core::epistasis::DmsSingleMutantEntry]>>,
+    ) -> Option<AuditReportHandleId> {
         if !policy.permits_handles() {
             return None;
         }
-        let entry_bytes = 128u64
-            .saturating_add(raw_json.len() as u64)
-            .saturating_add(vault.as_deref().map_or(0, str::len) as u64);
+        let entry_bytes = StoredAuditReport::estimate_bytes_for(
+            &raw_json,
+            vault.as_deref(),
+            dms_all_single_mutants.as_deref(),
+        );
         if entry_bytes > self.max_bytes.as_u64() {
             return None;
         }
@@ -388,6 +428,7 @@ impl AuditReportStore {
             cluster_id,
             chain_count,
             raw_json,
+            dms_all_single_mutants,
         };
 
         while !self.entries.is_empty()

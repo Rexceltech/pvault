@@ -193,7 +193,7 @@ pub fn list_resource_templates_payload() -> Value {
                 "uriTemplate": "pvault://audit/{handle}/dms",
                 "name": "Audit Windowed DMS Report",
                 "mimeType": "application/json",
-                "description": "Read full dms_window (top_single_mutants; optional ?offset, ?limit) from cached audit {handle}."
+                "description": "Read full evaluated dms_window spectrum (all stabilizing, neutral & deleterious single mutants ranked descending; optional ?offset, ?limit) from cached audit {handle}."
             },
             {
                 "uriTemplate": "pvault://audit/{handle}/findings",
@@ -1037,7 +1037,9 @@ fn read_audit_leaderboard_view(
 
 /// Resolves a session-scoped Construct Audit windowed-DMS drill-down URI
 /// (`pvault://audit/{handle}/dms`) against `store`, supporting optional `?offset=<N>&limit=<K>`
-/// paging while strictly enforcing `<= MAX_MCP_AUDIT_RESOURCE_BYTES` (`16,383 B`, `INV-5.1`).
+/// paging across the full evaluated single-mutant spectrum (stabilizing, neutral & deleterious,
+/// ranked descending; `A11`) while strictly enforcing `<= MAX_MCP_AUDIT_RESOURCE_BYTES`
+/// (`16,383 B`, `INV-5.1`).
 fn read_audit_dms_view(
     stored: &StoredAuditReport,
     uri: &str,
@@ -1053,38 +1055,75 @@ fn read_audit_dms_view(
             "handle": stored.handle_id.to_string(),
             "offset": offset,
             "total_single_count": 0,
+            "beneficial_single_count": 0,
             "returned_single_count": 0,
             "has_more": false,
             "dms_window": Value::Null,
         });
         return wrap_audit_resource_contents(uri, &payload);
     };
-    let singles = dms_obj
+    let cached_full_spectrum = stored
+        .dms_all_single_mutants
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    let json_singles = dms_obj
         .get("top_single_mutants")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let total_single_count = singles.len();
+    let total_single_count = cached_full_spectrum.map_or(
+        json_singles.len(),
+        <[pvault_core::epistasis::DmsSingleMutantEntry]>::len,
+    );
+    let beneficial_single_count: usize = dms_obj
+        .get("beneficial_single_count")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or_else(|| {
+            if let Some(full) = cached_full_spectrum {
+                full.iter().filter(|m| m.composite_score > 0.0).count()
+            } else {
+                json_singles
+                    .iter()
+                    .filter(|v| {
+                        v.get("composite_score")
+                            .and_then(Value::as_f64)
+                            .is_some_and(|s| s > 0.0)
+                    })
+                    .count()
+            }
+        });
     let start_single = offset.min(total_single_count);
 
     loop {
         let end_single = start_single.saturating_add(limit).min(total_single_count);
-        let single_slice = &singles[start_single..end_single];
+        let returned_single_count = end_single.saturating_sub(start_single);
         let has_more = end_single < total_single_count;
 
+        let page_value = if let Some(full) = cached_full_spectrum {
+            serde_json::to_value(&full[start_single..end_single])?
+        } else {
+            json!(&json_singles[start_single..end_single])
+        };
+
         let mut dms_page = dms_obj.clone();
-        dms_page.insert("top_single_mutants".to_owned(), json!(single_slice));
+        dms_page.insert("top_single_mutants".to_owned(), page_value);
+        dms_page
+            .entry("beneficial_single_count".to_owned())
+            .or_insert_with(|| json!(beneficial_single_count));
 
         let mut payload = json!({
             "handle": stored.handle_id.to_string(),
             "offset": offset,
             "total_single_count": total_single_count,
-            "returned_single_count": single_slice.len(),
+            "beneficial_single_count": beneficial_single_count,
+            "returned_single_count": returned_single_count,
             "has_more": has_more,
             "dms_window": Value::Object(dms_page),
         });
         if has_more {
             payload["next_offset"] = json!(offset.saturating_add(limit));
         }
+        crate::compaction::normalize_mcp_json_floats(&mut payload);
         if fits_audit_resource_budget(uri, &payload)? || limit <= 1 {
             return wrap_audit_resource_contents(uri, &payload);
         }

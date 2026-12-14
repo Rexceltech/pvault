@@ -114,13 +114,14 @@ fn resolve_pvtopo_initial_topology<'s>(
     let hybrid = crate::chain_eval::pvtopo::evaluate_pvtopo_rm177_hybrid(
         spec.construct_slice.residues(),
         pvtopo,
+        spec.pre_domak_pdom,
         spec.spine,
     );
     crate::chain_eval::pvtopo::apply_pvtopo_hybrid_to_topology(&hybrid, &mut topology, bio);
     InitialTopologyTmResolution {
         topology,
         rescued_tm_spans: hybrid.rescued_3d_tm_spans,
-        tm_3d_cache: None,
+        tm_3d_cache: hybrid.tm_3d_cache,
         has_omp_beta_barrel: hybrid.has_omp_beta_barrel,
     }
 }

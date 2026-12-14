@@ -1852,6 +1852,43 @@ fn is_pure_cpg_microsatellite_dna_repeat(residues: &[Residue]) -> bool {
     c_cnt >= 10 && g_cnt >= 10 && c_cnt.saturating_mul(4) >= n && g_cnt.saturating_mul(4) >= n
 }
 
+/// Groups contiguous 1-based raw stripped character positions into in-bounds expressed-frame spans
+/// (`INV-W1-COORD-SSOT-4`, `A9`): a 3-character non-IUPAC run at raw positions `11, 12, 13` maps
+/// to `[11..=13]` (clamped to `1..=expressed_len`) instead of collapsing to `[11..=11]`.
+fn build_non_iupac_stripped_spans(
+    raw_positions: &[u32],
+    coord_map: &RawToExpressedCoordMap,
+) -> Vec<ConstructSpan1> {
+    let max_exp =
+        u16::try_from(coord_map.expressed_len.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+    if max_exp == 0 || raw_positions.is_empty() {
+        return Vec::new();
+    }
+    let mut spans: Vec<ConstructSpan1> = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw_positions.len() {
+        let run_start = raw_positions[idx];
+        let mut run_end = run_start;
+        idx += 1;
+        while idx < raw_positions.len() && raw_positions[idx] <= run_end.saturating_add(1) {
+            run_end = raw_positions[idx];
+            idx += 1;
+        }
+        let Some(anchor) = coord_map.raw_to_expressed_anchor(run_start) else {
+            continue;
+        };
+        let extra_u16 = u16::try_from(run_end.saturating_sub(run_start)).unwrap_or(u16::MAX);
+        let start1 = anchor.get();
+        let end1 = start1.saturating_add(extra_u16).min(max_exp);
+        if let Some(span) = ConstructSpan1::from_raw_1based(start1, end1)
+            && spans.last() != Some(&span)
+        {
+            spans.push(span);
+        }
+    }
+    spans
+}
+
 fn append_parsed_chain_formatting_anomalies(
     chain_id_1based: u32,
     hdr: &str,
@@ -1874,12 +1911,7 @@ fn append_parsed_chain_formatting_anomalies(
         });
     }
     if stats.invalid_chars > 0 {
-        let spans: Vec<ConstructSpan1> = stats
-            .invalid_raw_positions
-            .iter()
-            .filter_map(|&raw| coord_map.raw_to_expressed_anchor(raw))
-            .filter_map(|pos| ConstructSpan1::try_new(pos, pos))
-            .collect();
+        let spans = build_non_iupac_stripped_spans(&stats.invalid_raw_positions, coord_map);
         findings.push(InputValidationFinding::NonIupacCharactersStripped {
             chain_id: chain_id_1based,
             header: hdr.to_owned(),

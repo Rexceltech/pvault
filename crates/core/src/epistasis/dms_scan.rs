@@ -35,7 +35,6 @@ impl DmsSiteKey {
 
 struct DmsSingleSweepOutcome {
     singles: Vec<DmsSingleMutantEntry>,
-    evaluated: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -130,22 +129,23 @@ impl HoistedClusterEpistasisTable {
         let mutable_count = window_cols.saturating_sub(locked_count);
 
         let single_sweep = self.sweep_window_single_mutants(&ctx, opts);
-        let mut single_mutants = single_sweep.singles;
-        let evaluated_single_mutants = single_sweep.evaluated;
-        sort_truncate_and_rank_dms_singles(&mut single_mutants, effective_k);
+        let spectrum = finalize_dms_single_mutant_spectrum(single_sweep.singles, effective_k);
 
-        let oxidizing_redox_cys_note = finalize_dms_redox_cys_note(redox_regime, &single_mutants);
+        let oxidizing_redox_cys_note =
+            finalize_dms_redox_cys_note(redox_regime, &spectrum.top_single_mutants);
 
         Ok(WindowedDmsReport {
             target: ctx.target,
             centroid_span: ctx.centroid_span,
             window_cols,
-            evaluated_single_mutants,
+            evaluated_single_mutants: spectrum.evaluated_single_mutants,
+            beneficial_single_count: Some(spectrum.beneficial_single_count),
             mutable_columns_count: mutable_count,
             locked_columns_count: locked_count,
             locked_positions,
             unaligned_positions: ctx.unaligned_positions,
-            top_single_mutants: single_mutants,
+            top_single_mutants: spectrum.top_single_mutants,
+            all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             oxidizing_redox_cys_note,
         })
@@ -331,10 +331,6 @@ impl HoistedClusterEpistasisTable {
         locked
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Evaluated single mutants <= 1280 fit in u32"
-    )]
     fn sweep_window_single_mutants(
         &self,
         ctx: &PreparedDmsWindowContext,
@@ -343,7 +339,6 @@ impl HoistedClusterEpistasisTable {
         if ctx.targets.is_empty() {
             return DmsSingleSweepOutcome {
                 singles: Vec::new(),
-                evaluated: 0,
             };
         }
         let extra_locked_construct_mask = opts.extra_locked_construct_mask;
@@ -366,8 +361,7 @@ impl HoistedClusterEpistasisTable {
                 );
             }
         }
-        let evaluated = singles.len() as u32;
-        DmsSingleSweepOutcome { singles, evaluated }
+        DmsSingleSweepOutcome { singles }
     }
 
     /// Test-only helper exposing the pre-filter single-mutant sweep for white-box cross-surface
@@ -476,31 +470,60 @@ pub const fn effective_dms_top_k(top_k: usize) -> usize {
     }
 }
 
+/// Finalized single-mutant DMS spectrum shared across analytical MSA and `PVVEP07` sweeps
+/// (`INV-W13-DMS-FULL-DRILLDOWN-8`), enforcing strictly finite scores, exact
+/// `evaluated_single_mutants == all_single_mutants.len()` count conservation, exact
+/// `beneficial_single_count`, and per-site/top-K capped `top_single_mutants`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinalizedDmsSpectrum {
+    pub evaluated_single_mutants: u32,
+    pub beneficial_single_count: u32,
+    pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub all_single_mutants: Vec<DmsSingleMutantEntry>,
+}
+
+#[inline]
+fn cmp_dms_single_entries(
+    a: &DmsSingleMutantEntry,
+    b: &DmsSingleMutantEntry,
+) -> core::cmp::Ordering {
+    b.composite_score
+        .total_cmp(&a.composite_score)
+        .then_with(|| a.construct_pos.cmp(&b.construct_pos))
+        .then_with(|| a.centroid_col.cmp(&b.centroid_col))
+        .then_with(|| a.mut_aa.cmp(&b.mut_aa))
+}
+
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "effective_k <= MAX_DMS_WINDOW_COLS * 19 (1216) fits in u16; per-site cap <= 3 fits in u8"
+    reason = "MAX_DMS_WINDOW_COLS * 20 (1280) fits in u16/u32; per-site cap <= 3 fits in u8"
 )]
-pub fn sort_truncate_and_rank_dms_singles(
-    singles: &mut Vec<DmsSingleMutantEntry>,
+#[must_use]
+pub fn finalize_dms_single_mutant_spectrum(
+    mut all_single_mutants: Vec<DmsSingleMutantEntry>,
     effective_k: usize,
-) {
-    singles.retain(|entry| entry.composite_score.is_finite() && entry.composite_score > 0.0);
-    singles.sort_by(|a, b| {
-        b.composite_score
-            .total_cmp(&a.composite_score)
-            .then_with(|| a.construct_pos.cmp(&b.construct_pos))
-            .then_with(|| a.centroid_col.cmp(&b.centroid_col))
-            .then_with(|| a.mut_aa.cmp(&b.mut_aa))
-    });
+) -> FinalizedDmsSpectrum {
+    all_single_mutants.retain(|entry| entry.composite_score.is_finite());
+    all_single_mutants.sort_by(cmp_dms_single_entries);
+    for (idx, item) in all_single_mutants.iter_mut().enumerate() {
+        item.rank = (idx + 1) as u16;
+    }
+    let evaluated_single_mutants = all_single_mutants.len() as u32;
+    let beneficial_len = all_single_mutants
+        .iter()
+        .take_while(|entry| entry.composite_score > 0.0)
+        .count();
+    let beneficial_single_count = beneficial_len as u32;
+
     let max_per_site = MAX_DMS_SINGLES_PER_SITE as u8;
-    let mut kept = Vec::with_capacity(singles.len().min(effective_k));
+    let mut top_single_mutants = Vec::with_capacity(beneficial_len.min(effective_k));
     let mut site_counts: Vec<(DmsSiteKey, u8)> =
         Vec::with_capacity(usize::from(MAX_DMS_WINDOW_COLS));
-    for entry in singles.drain(..) {
-        if kept.len() >= effective_k {
+    for entry in &all_single_mutants[..beneficial_len] {
+        if top_single_mutants.len() >= effective_k {
             break;
         }
-        if let Some(site_key) = DmsSiteKey::from_entry(&entry) {
+        if let Some(site_key) = DmsSiteKey::from_entry(entry) {
             if let Some((_, count)) = site_counts.iter_mut().find(|(k, _)| *k == site_key) {
                 if *count >= max_per_site {
                     continue;
@@ -510,12 +533,25 @@ pub fn sort_truncate_and_rank_dms_singles(
                 site_counts.push((site_key, 1));
             }
         }
-        kept.push(entry);
+        let mut top_entry = entry.clone();
+        top_entry.rank = (top_single_mutants.len() + 1) as u16;
+        top_single_mutants.push(top_entry);
     }
-    for (idx, item) in kept.iter_mut().enumerate() {
-        item.rank = (idx + 1) as u16;
+
+    FinalizedDmsSpectrum {
+        evaluated_single_mutants,
+        beneficial_single_count,
+        top_single_mutants,
+        all_single_mutants,
     }
-    *singles = kept;
+}
+
+pub fn sort_truncate_and_rank_dms_singles(
+    singles: &mut Vec<DmsSingleMutantEntry>,
+    effective_k: usize,
+) {
+    let taken = core::mem::take(singles);
+    *singles = finalize_dms_single_mutant_spectrum(taken, effective_k).top_single_mutants;
 }
 
 #[inline]

@@ -1188,6 +1188,47 @@ pub(crate) struct NmrBoundStateAfdbIdpSummary {
     pub(crate) total_aligned_aa: u16,
 }
 
+/// Closed 1-byte experimental holo template ligand-overlap state (`INV-W13-HOLO-OVERLAP-ADT-3`),
+/// retiring bare `has_biological_holo_template: bool` so full-coverage templates whose overlapping
+/// transport ligands were vetted out (e.g., `HSA 1N5U_A` `HEM`/`MYR`) never misclassify as
+/// `TruncatedHoloTemplate` while truncated constructs (`HBA 1..50`, `77..142`) preserve
+/// `NonOverlappingTruncated`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TemplateHoloOverlapOutcome {
+    /// No admitted experimental template carried a valence-vetted `BioLiP2` biological holo ligand.
+    #[default]
+    None = 1,
+    /// At least one admitted experimental holo template carried biological ligand(s) whose pocket
+    /// contacts did not overlap the modeled construct region (`< 50%` mapped contacts).
+    NonOverlappingTruncated = 2,
+    /// Admitted experimental holo template(s) carried biological ligand(s) overlapping the
+    /// modeled construct region (`>= 50%` mapped contacts), all vetted out downstream (e.g.,
+    /// sibling-consensus apo/transport vetting on `HSA 1N5U_A`).
+    OverlappingVettedOut = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<TemplateHoloOverlapOutcome>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TemplateHoloOverlapOutcome>>() == 1);
+
+impl TemplateHoloOverlapOutcome {
+    /// Deterministic commutative/associative lattice join across multi-domain covers:
+    /// `NonOverlappingTruncated > OverlappingVettedOut > None`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NonOverlappingTruncated, _) | (_, Self::NonOverlappingTruncated) => {
+                Self::NonOverlappingTruncated
+            }
+            (Self::OverlappingVettedOut, _) | (_, Self::OverlappingVettedOut) => {
+                Self::OverlappingVettedOut
+            }
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+
 /// Cohesive 5-layer chain-level 3D evidence SSOT owned by [`ChainStructuralModel`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Chain3dEvidence {
@@ -1199,10 +1240,8 @@ pub(crate) struct Chain3dEvidence {
     pub(crate) sidechain_guard: SidechainGuardState,
     /// Layer 5: `true` iff any admitted experimental domain belongs to a heteromeric Assembly 1.
     pub(crate) any_heteromeric_assembly1: bool,
-    /// `true` iff any admitted experimental domain carries a valence-vetted biological holo ligand
-    /// (`PocketOccupancyAuthority::has_biological_cofactor`), preventing truncated holo templates
-    /// from ever asserting `ExperimentalHighResApo` (`INV-W12-COFACTOR-SSOT-1`).
-    pub(crate) has_biological_holo_template: bool,
+    /// Closed 3-state experimental holo ligand-overlap outcome (`INV-W13-HOLO-OVERLAP-ADT-3`).
+    pub(crate) holo_overlap: TemplateHoloOverlapOutcome,
     /// Optional unbound AFDB `pLDDT` disorder corroboration strictly for `NmrOrBoundStateTemplate`
     /// domains (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`).
     pub(crate) nmr_afdb_idp_summary: Option<NmrBoundStateAfdbIdpSummary>,
@@ -1398,6 +1437,9 @@ impl AdmittedDomainTemplate<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExcisedDisulfidePartnerEntry {
     pub(crate) construct_cys_1based: ConstructPos1,
+    /// 1-based construct coordinate of the mutated native disulfide partner when it maps onto the
+    /// construct (`Some` on `MutatedToNonCys`, `None` on `ExcisedByTruncation`; `A8`).
+    pub(crate) construct_partner_pos1: Option<ConstructPos1>,
     pub(crate) template_partner_atom_1based: u16,
     pub(crate) template_accession: String,
     pub(crate) cause: pvault_3d::BrokenDisulfideCause,
@@ -1853,6 +1895,9 @@ impl ChainStructuralModel {
         self.excised_disulfide_partners.retain_mut(|entry| {
             if let Some(pos) = shift_pos1(entry.construct_cys_1based, offset0, max_len) {
                 entry.construct_cys_1based = pos;
+                entry.construct_partner_pos1 = entry
+                    .construct_partner_pos1
+                    .and_then(|p| shift_pos1(p, offset0, max_len));
                 true
             } else {
                 false
