@@ -381,14 +381,93 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  build-macos-binary:
+    needs: [validate]
+    permissions:
+      contents: read
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-arm64
+      - name: Build, strip, and ad-hoc sign Apple Silicon pvault binary
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin -p pvault-cli --bin pvault
+          rm -rf out
+          mkdir -p out
+          install -m 0755 target/aarch64-apple-darwin/release/pvault out/pvault
+          strip -x out/pvault
+          codesign --force --sign - out/pvault
+      - name: Verify Mach-O linkage and CLI/MCP smoke tests
+        env:
+          CARGO_VERSION: ${{ needs.validate.outputs.cargo_version }}
+        run: |
+          set -euo pipefail
+          BIN="out/pvault"
+          FILE_OUT="$(file "${BIN}")"
+          echo "${FILE_OUT}"
+          grep -q "Mach-O 64-bit executable arm64" <<< "${FILE_OUT}"
+          OTOOL_OUT="$(otool -L "${BIN}")"
+          echo "${OTOOL_OUT}"
+          if grep -Eq '(/opt/homebrew|/usr/local|@rpath|@loader_path)' <<< "${OTOOL_OUT}"; then
+            echo "ERROR: macOS binary links against non-system dynamic libraries" >&2
+            exit 1
+          fi
+          "${BIN}" --help >/dev/null
+          ACTUAL_VERSION="$("${BIN}" --version)"
+          echo "Binary version: ${ACTUAL_VERSION}"
+          test "${ACTUAL_VERSION}" = "pvault ${CARGO_VERSION}"
+          "${BIN}" serve-mcp --help >/dev/null
+      - name: Package macOS release tarball and per-artifact checksum
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TARGET="aarch64-apple-darwin"
+          ARCHIVE="pvault-${RELEASE_TAG}-${TARGET}.tar.gz"
+          rm -rf dist
+          mkdir -p dist/stage
+          install -m 0755 out/pvault dist/stage/pvault
+          install -m 0644 LICENSE dist/stage/LICENSE
+          install -m 0644 NOTICE.md dist/stage/NOTICE.md
+          COPYFILE_DISABLE=1 tar --uid 0 --gid 0 \
+            -C dist/stage -czf "dist/${ARCHIVE}" \
+            pvault LICENSE NOTICE.md
+          ARCHIVE_CONTENTS="$(tar -tzf "dist/${ARCHIVE}" | LC_ALL=C sort)"
+          EXPECTED_CONTENTS="$(printf 'LICENSE\nNOTICE.md\npvault')"
+          if [[ "${ARCHIVE_CONTENTS}" != "${EXPECTED_CONTENTS}" ]]; then
+            echo "ERROR: unexpected tarball contents:" >&2
+            printf '%s\n' "${ARCHIVE_CONTENTS}" >&2
+            exit 1
+          fi
+          (
+            cd dist
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+            shasum -a 256 -c "${ARCHIVE}.sha256"
+          )
+      - name: Upload macOS binary tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-aarch64-apple-darwin
+          path: |
+            dist/pvault-*.tar.gz
+            dist/pvault-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 5
+
   verify-dryrun-checksums:
-    needs: [validate, build-containers, build-binaries]
+    needs: [validate, build-containers, build-binaries, build-macos-binary]
     if: needs.validate.outputs.is_publish == 'false'
     permissions:
       contents: read
     runs-on: ubuntu-latest
     steps:
-      - name: Download static binary tarballs
+      - name: Download binary tarballs
         uses: actions/download-artifact@v8
         with:
           pattern: binary-*
@@ -402,9 +481,11 @@ jobs:
           cd release-assets
           ARM_TAR="pvault-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz"
           X86_TAR="pvault-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+          MACOS_TAR="pvault-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
           sha256sum -c "${ARM_TAR}.sha256"
           sha256sum -c "${X86_TAR}.sha256"
-          sha256sum "${ARM_TAR}" "${X86_TAR}" > SHA256SUMS.txt
+          sha256sum -c "${MACOS_TAR}.sha256"
+          sha256sum "${ARM_TAR}" "${X86_TAR}" "${MACOS_TAR}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Upload dry-run SHA256SUMS.txt artifact
@@ -416,13 +497,13 @@ jobs:
           retention-days: 5
 
   github-release:
-    needs: [validate, build-binaries, merge-container-manifest]
-    if: always() && needs.validate.outputs.is_publish == 'true' && needs.build-binaries.result == 'success' && needs.merge-container-manifest.result == 'success'
+    needs: [validate, build-binaries, build-macos-binary, merge-container-manifest]
+    if: always() && needs.validate.outputs.is_publish == 'true' && needs.build-binaries.result == 'success' && needs.build-macos-binary.result == 'success' && needs.merge-container-manifest.result == 'success'
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Download static binary tarballs
+      - name: Download binary tarballs
         uses: actions/download-artifact@v8
         with:
           pattern: binary-*
@@ -440,9 +521,11 @@ jobs:
           cd release-assets
           ARM_TAR="pvault-${RELEASE_TAG}-aarch64-unknown-linux-musl.tar.gz"
           X86_TAR="pvault-${RELEASE_TAG}-x86_64-unknown-linux-musl.tar.gz"
+          MACOS_TAR="pvault-${RELEASE_TAG}-aarch64-apple-darwin.tar.gz"
           sha256sum -c "${ARM_TAR}.sha256"
           sha256sum -c "${X86_TAR}.sha256"
-          sha256sum "${ARM_TAR}" "${X86_TAR}" > SHA256SUMS.txt
+          sha256sum -c "${MACOS_TAR}.sha256"
+          sha256sum "${ARM_TAR}" "${X86_TAR}" "${MACOS_TAR}" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -458,27 +541,32 @@ jobs:
           docker pull {image_name}:{release_tag}
           ```
 
-          ### Static Linux Binaries (`musl`)
+          ### Prebuilt Binaries (Linux `musl` & macOS Apple Silicon)
 
-          Each archive contains the single statically linked `pvault` binary (including the embedded stdio MCP server via `pvault serve-mcp`), `LICENSE`, and `NOTICE.md`.
+          Each archive contains the `pvault` binary (including the embedded stdio MCP server via `pvault serve-mcp`), `LICENSE`, and `NOTICE.md`:
+
+          - `pvault-{release_tag}-x86_64-unknown-linux-musl.tar.gz` (static Linux `x86_64`)
+          - `pvault-{release_tag}-aarch64-unknown-linux-musl.tar.gz` (static Linux `arm64`)
+          - `pvault-{release_tag}-aarch64-apple-darwin.tar.gz` (native macOS Apple Silicon `arm64`; browser downloads only: `xattr -d com.apple.quarantine ./pvault`)
 
           Verify downloads before extracting:
 
           ```bash
-          sha256sum -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt   # or: shasum -a 256 -c SHA256SUMS.txt (macOS)
           ```
 
           ### Official Pre-Trained Model Weights (`CC-BY-NC-4.0`)
 
-          Official pure-CPU zero-copy `PVVEP06` (`14.70 MiB`, unified `UnifiedMdi` sub+indel scoring) and `PVTOPO01 v2` (`8.46 MiB`) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
+          Official pure-CPU zero-copy `pvault-VEP` (`PVVEP07` `v7.2.1`, `16.81 MiB`, zero-aux, Boltzmann-3D `UnifiedMdi`) and `PVTOPO01 v3` (`8.46 MiB`, semi-Markov `D_min = 10 aa`, Axis-5 quarantined) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
 
-          - `pvvep06_v60_fold1.pvvep` (`SHA-256: ed47b5533c12dae67db2d00a7c73a27032e0ee488a4eb052059c816f7852c79c`)
-          - `pvtopo01_v2_a1_5fold.pvtopo` (`SHA-256: 329de161752da7378bb638b36dfb5e0046ea80b3c2e6e2527b3ef2d736393dd8`)
+          - `pvvep07_v72_fold1.pvvep` (`SHA-256: 85f45e0cd55b118d30c182135b98ead3ca66634df7569a6af2c702966bc0218d`)
+          - `pvtopo01_v3_a1_5fold.pvtopo` (`SHA-256: 8d0505eef94d75dbca5750166de18a4b6a0a3d4b7583b0ea979db7e69ef50965`)
 
           ### Minimum CPU Requirements
 
-          - **x86_64 (`linux/amd64` / `x86_64-unknown-linux-musl`)**: `x86-64-v3` (AVX2, BMI1/BMI2, FMA) + `PCLMULQDQ` + `AES-NI`
-          - **ARM64 (`linux/arm64` / `aarch64-unknown-linux-musl`)**: `ARMv8-A` + `NEON` + `CRC32` + `SHA2` (compiled with 64 KiB jemalloc page support for both 4 KiB AWS Graviton and 64 KiB ARM64 Linux kernels)
+          - **Linux x86_64 (`linux/amd64` / `x86_64-unknown-linux-musl`)**: `x86-64-v3` (AVX2, BMI1/BMI2, FMA) + `PCLMULQDQ` + `AES-NI`
+          - **Linux ARM64 (`linux/arm64` / `aarch64-unknown-linux-musl`)**: `ARMv8-A` + `NEON` + `CRC32` + `SHA2` (compiled with 64 KiB jemalloc page support for both 4 KiB AWS Graviton and 64 KiB ARM64 Linux kernels)
+          - **macOS Apple Silicon (`aarch64-apple-darwin`)**: Apple M1 or newer (`ARMv8-A` + `NEON` + `CRC32` + `SHA2`)
           """
           Path("release-notes.md").write_text(notes, encoding="utf-8")
           PY
@@ -487,6 +575,7 @@ jobs:
             "${RELEASE_TAG}"
             "${X86_TAR}"
             "${ARM_TAR}"
+            "${MACOS_TAR}"
             "SHA256SUMS.txt"
             --repo "${GITHUB_REPOSITORY}"
             --verify-tag

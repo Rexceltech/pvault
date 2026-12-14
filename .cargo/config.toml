@@ -25,3 +25,8 @@ rustflags = [
 rustflags = [
     "-C", "target-feature=+neon,+crc,+sha2",
 ]
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "target-feature=+neon,+crc,+sha2",
+]

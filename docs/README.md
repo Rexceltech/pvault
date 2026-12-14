@@ -19,7 +19,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` bounded response guarantee across all 8 consolidated MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
    - Overview of the `.pvault` (`PVAULT31`) and `.p3d` (v6 `PVAULT32`) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` `PVPACK11` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).
-5. [**`PVVEP` Model Card & Release History (`pvvep-model-card.md`)**](pvvep-model-card.md)
-   - Dual-tower architecture (`Struct3dTowerV3` + `EvoTowerV4`), unified `UnifiedMdi` sub+indel scoring, blind 4-track ProteinGym v1.3 results, `SHA-256` checksums, licensing (`CC-BY-NC-4.0`), and `v1.0 → v6.0` release/ablation history.
+5. [**`pvault-VEP` Model Card & Release History (`pvvep-model-card.md`)**](pvvep-model-card.md)
+   - Zero-aux dual-tower architecture (`Struct3dTowerV3` + `EvoTowerV5-1A`), Boltzmann-3D `UnifiedMdi` sub+indel scoring, ProteinGym v1.3 & post-2024 blind results, `SHA-256` checksums, licensing (`CC-BY-NC-4.0`), and `v1.0 → v7.2.1` release/ablation history.
 6. [**`PVTOPO` Model Card (`pvtopo-model-card.md`)**](pvtopo-model-card.md)
-   - 5-fold tri-modal dilated ConvNeXt + 13-state linear-chain CRF topology & signal peptide predictor (`PVTOPO01` v2), blind `uniprot_signal_peptide` & `DeepTMHMM` benchmarks, `SHA-256` checksums, and usage.
+   - Axis-5 homology-quarantined 5-fold tri-modal dilated ConvNeXt + semi-Markov `D_min = 10` 13-state CRF topology & signal peptide predictor (`PVTOPO01` v3), blind `uniprot_signal_peptide` & `DeepTMHMM` benchmarks, `SHA-256` checksums, and usage.

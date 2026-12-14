@@ -1,25 +1,34 @@
 cff-version: 1.2.0
 title: "pvault: Zero-Copy Referential Proteome & 3D Structure Engine"
-message: "If you use pvault in your research or software, please cite it using the metadata from this file."
+message: "If you use pvault or pvault-VEP in your research or software, please cite it using the metadata from this file."
 type: software
+abstract: >-
+  pvault is a pure-Rust, zero-copy referential compression, indexing,
+  structural homology, and CPU-native neural variant-effect (pvault-VEP) and
+  topology (PVTOPO01) engine for large-scale protein sequence clusters
+  (.pvault) and 3D macromolecular structure ensembles (.p3d).
 authors:
   - family-names: Heffern
     given-names: Graham
     email: graham.heffern@rexceltech.com
     affiliation: RexCelTech
+    orcid: "https://orcid.org/0009-0009-7075-731X"
   - family-names: Joseph
     given-names: Soumya
     email: soumya.joseph@rexceltech.com
     affiliation: RexCelTech
+    orcid: "https://orcid.org/0000-0002-0487-1378"
 repository-code: "https://github.com/Rexceltech/pvault"
 url: "https://github.com/Rexceltech/pvault"
 license: AGPL-3.0-or-later
 version: "0.1.0"
-date-released: "2026-12-12"
+date-released: "2026-12-14"
 keywords:
   - bioinformatics
   - proteomics
   - structural-biology
   - protein-compression
   - homology-search
+  - variant-effect-prediction
+  - deep-mutational-scanning
   - model-context-protocol
