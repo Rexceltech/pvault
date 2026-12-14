@@ -2,9 +2,10 @@
 
 use super::super::{
     ChainQuery, ColabFoldChainPlan, ColabFoldFilterMode, DirectPssmRealignSpec, MAX_PAIRING_CHAINS,
-    PairedMsaSlab, PairedRowSpanInput, align_centroid_for_projection_slices,
-    clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
-    front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
+    MemberProjectionSpec, MemberQscFilterPolicy, PairedMsaSlab, PairedRowSpanInput,
+    RealignPostGuard, align_centroid_for_projection_slices, front_load_diverse_projected_indices,
+    passes_paired_overlap_guard, project_clip_and_maybe_realign_member_into,
+    realign_projected_member_if_beneficial,
 };
 use super::pairing::{
     AmbiguousSpeciesCsr, AmbiguousSpeciesMeta, ChainTaxCandidate, ChainTaxCsr,
@@ -15,19 +16,15 @@ use super::{MAX_ANCHOR_COLS_PER_CHAIN, MIN_PMI_SEED_ROWS, write_u32_decimal_into
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
 use pvault_core::blosum::BLOSUM62_SCORES;
-use pvault_core::search::{QueryPssmProfile, align_query_to_centroid};
+use pvault_core::search::{
+    QueryPssmProfile, align_query_to_centroid, compute_projected_a3m_metrics,
+};
 use pvault_core::types::{
     ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-
-/// Canonical NCBI BLAST gapped BLOSUM62 affine gap-open penalty (`Altschul et al. 1997`, NAR 25:3389).
-const BLOSUM62_GAP_OPEN: i32 = -11;
-
-/// Canonical NCBI BLAST gapped BLOSUM62 affine gap-extension penalty (`Altschul et al. 1997`).
-const BLOSUM62_GAP_EXT: i32 = -1;
 
 /// Calibrated coupling weight (`pct-pts / bit`) combining leave-pair-out APC-weighted inter-chain
 /// PMI (`[-2.0, +2.0]` bits) with dimensionless `BSR_100` (`(-inf, 100.0]` pct-pts).
@@ -139,6 +136,19 @@ struct RowProjectionContext<'a, S: VaultStorage> {
     unique_pssms: &'a [Option<&'a QueryPssmProfile>],
     cluster_cache: &'a CachedClusterMap,
     header_format: MsaHeaderFormat,
+    filter_mode: ColabFoldFilterMode,
+}
+
+impl<S: VaultStorage> RowProjectionContext<'_, S> {
+    #[inline]
+    const fn paired_realign_guard(&self) -> RealignPostGuard {
+        match self.filter_mode {
+            ColabFoldFilterMode::Filtered => RealignPostGuard::PairedQualityGuard {
+                min_gapped_qsc: MemberQscFilterPolicy::PAIRED_DEFAULT.min_gapped_qsc,
+            },
+            ColabFoldFilterMode::NoFilter => RealignPostGuard::None,
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -219,44 +229,23 @@ fn project_present_chain_into<S: VaultStorage>(
         block_bytes,
     };
     let chain_seq_start = slab.buf.len();
-    let (_, raw_row_span) = proj_ctx.reader.project_member_to_query_a3m_into(
-        &tctx,
-        cand.seq_id,
-        None,
-        &mut slab.buf,
-    )?;
-    let mut span = clip_a3m_terminal_target_overhangs_in_place(
-        &mut slab.buf,
-        chain_seq_start,
-        q_res.len(),
-        raw_row_span,
-    );
     let seq_len_aa = proj_ctx
         .view
         .seq_entry(cand.seq_id)
         .map_or(0, |e| e.seq_len);
-
-    if cand.seq_id.get() != meta.first_seq_id
-        && let Some(pssm) = proj_ctx.unique_pssms.get(u_idx).copied().flatten()
-    {
-        let trans_profile =
-            compute_projected_indel_profile(q_res.len(), &slab.buf[chain_seq_start..]);
-        let _ = realign_projected_member_if_beneficial(
-            &DirectPssmRealignSpec {
-                reader: proj_ctx.reader,
-                tctx: &tctx,
-                pssm,
-                domain_span_0based: None,
-                seq_id: cand.seq_id,
-                seq_len: seq_len_aa,
-            },
-            trans_profile,
-            &mut slab.buf,
-            chain_seq_start,
-            &mut span,
-            &mut scratch.direct_a3m,
-        );
-    }
+    let span = project_clip_and_maybe_realign_member_into(
+        &MemberProjectionSpec {
+            reader: proj_ctx.reader,
+            tctx: &tctx,
+            seq_id: cand.seq_id,
+            seq_len: seq_len_aa,
+            realign_pssm: proj_ctx.unique_pssms.get(u_idx).copied().flatten(),
+            domain_span: None,
+            post_guard: proj_ctx.paired_realign_guard(),
+        },
+        &mut slab.buf,
+        &mut scratch.direct_a3m,
+    )?;
     scratch.record_copy(ProjectedCopyCacheEntry {
         unique_seq_idx: u_idx,
         seq_id: cand.seq_id,
@@ -267,47 +256,29 @@ fn project_present_chain_into<S: VaultStorage>(
     Ok(span)
 }
 
+/// Validates paired chain projection quality: requires domain overlap (`passes_paired_overlap_guard`)
+/// and, under `ColabFoldFilterMode::Filtered`, clears the gentle drifted/negative-`qsc` guard
+/// (`MemberQscFilterPolicy::PAIRED_DEFAULT`), faithful to upstream `pair.sh`.
 #[inline]
-fn passes_post_decode_overlap_guard(q_len: usize, a3m_slice: &[u8]) -> bool {
-    if q_len == 0 {
+fn passes_paired_member_quality_guard(
+    query: &[Residue],
+    a3m_slice: &[u8],
+    filter_mode: ColabFoldFilterMode,
+) -> bool {
+    if !passes_paired_overlap_guard(query.len(), a3m_slice) {
+        return false;
+    }
+    if filter_mode == ColabFoldFilterMode::NoFilter || query.is_empty() {
         return true;
     }
-    let matched_cols = a3m_slice
-        .iter()
-        .filter(|&&b| b.is_ascii_uppercase())
-        .count();
-    !(matched_cols.saturating_mul(100) < q_len.saturating_mul(25) && matched_cols < 35)
-}
-
-#[inline]
-fn find_aligned_a3m_query_bounds(a3m_ascii: &[u8], q_len: usize) -> Option<(usize, usize)> {
-    let mut emitted_q_cols = 0usize;
-    let mut first_q: Option<usize> = None;
-    let mut last_q = 0usize;
-    for &b in a3m_ascii {
-        if b.is_ascii_uppercase() {
-            if emitted_q_cols < q_len {
-                if first_q.is_none() {
-                    first_q = Some(emitted_q_cols);
-                }
-                last_q = emitted_q_cols;
-            }
-            emitted_q_cols += 1;
-        } else if b == b'-' {
-            emitted_q_cols += 1;
-        }
-    }
-    first_q.map(|fq| (fq, last_q))
+    let m = compute_projected_a3m_metrics(query, a3m_slice, None);
+    MemberQscFilterPolicy::PAIRED_DEFAULT.passes(m.qsc_ungapped, m.qsc_gapped)
 }
 
 /// Computes the exact local core-span BLOSUM62 affine-gap Score Ratio (`BSR_100`, Henikoff &
 /// Henikoff 1992; Altschul et al. 1997; Rasko et al. 2005) and query-normalized canonical
 /// percentage identity (`true_pct_id`) of a projected A3M chain alignment against `query`
-/// (`INV-PARALOG-SCORE-1`).
-///
-/// Local core-span gap bounds match `QueryPssmProfile::score_a3m_row_gotoh_unbiased` identically:
-/// internal deletions (`'-'`) incur `(-11, -1)` strictly for `first_q < q < last_q`, and internal
-/// lowercase insertions incur `(-11, -1)` strictly for `first_q < emitted_q_cols <= last_q`.
+/// (`INV-PARALOG-SCORE-1`), delegating canonically to `pvault_core::search::compute_projected_a3m_metrics`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "query length <= MAX_COLABFOLD_QUERY_RESIDUES and BLOSUM62 half-bit scores fit accurately in f32"
@@ -317,72 +288,18 @@ pub(super) fn score_projected_a3m_blosum62_bsr(query: &[Residue], a3m_ascii: &[u
     if q_len == 0 || a3m_ascii.is_empty() {
         return (0.0, 0);
     }
-    let Some((first_q, last_q)) = find_aligned_a3m_query_bounds(a3m_ascii, q_len) else {
+    let m = compute_projected_a3m_metrics(query, a3m_ascii, None);
+    if m.non_gap_cols == 0 {
         return (0.0, 0);
-    };
-
+    }
     let self_score: i32 = query
         .iter()
         .map(|r| i32::from(BLOSUM62_SCORES[r.as_usize()][r.as_usize()]).max(1))
         .fold(0i32, i32::saturating_add);
-
-    let mut raw_score = 0i32;
-    let mut exact_matches = 0usize;
-    let mut emitted_q_cols = 0usize;
-    let mut in_del_run = false;
-    let mut idx = 0usize;
-
-    while idx < a3m_ascii.len() {
-        let b = a3m_ascii[idx];
-        if b.is_ascii_uppercase() {
-            let q = emitted_q_cols;
-            emitted_q_cols += 1;
-            in_del_run = false;
-            if q < q_len
-                && let Some(res) = Residue::from_ascii(b)
-            {
-                let q_res = query[q];
-                raw_score = raw_score
-                    .saturating_add(i32::from(BLOSUM62_SCORES[q_res.as_usize()][res.as_usize()]));
-                if res == q_res && res.as_u8() < 20 {
-                    exact_matches += 1;
-                }
-            }
-            idx += 1;
-        } else if b == b'-' {
-            let q = emitted_q_cols;
-            emitted_q_cols += 1;
-            if q > first_q && q < last_q {
-                if !in_del_run {
-                    raw_score = raw_score.saturating_add(BLOSUM62_GAP_OPEN);
-                    in_del_run = true;
-                }
-                raw_score = raw_score.saturating_add(BLOSUM62_GAP_EXT);
-            } else {
-                in_del_run = false;
-            }
-            idx += 1;
-        } else if b.is_ascii_lowercase() {
-            let run_start = idx;
-            while idx < a3m_ascii.len() && a3m_ascii[idx].is_ascii_lowercase() {
-                idx += 1;
-            }
-            if emitted_q_cols > first_q && emitted_q_cols <= last_q {
-                let k = i32::try_from(idx - run_start).unwrap_or(i32::MAX);
-                raw_score = raw_score
-                    .saturating_add(BLOSUM62_GAP_OPEN)
-                    .saturating_add(k.saturating_mul(BLOSUM62_GAP_EXT));
-                in_del_run = false;
-            }
-        } else {
-            idx += 1;
-        }
-    }
-
-    let bsr_100 = (raw_score as f32) * 100.0 / (self_score.max(1) as f32);
+    let bsr_100 = (m.raw_gapped_half_bits as f32) * 100.0 / (self_score.max(1) as f32);
+    let exact = usize::from(m.exact_canonical_matches);
     let true_pct_id =
-        u8::try_from(((exact_matches.saturating_mul(100) + (q_len / 2)) / q_len).min(100))
-            .unwrap_or(100);
+        u8::try_from(((exact.saturating_mul(100) + (q_len / 2)) / q_len).min(100)).unwrap_or(100);
     (bsr_100, true_pct_id)
 }
 
@@ -424,10 +341,14 @@ fn project_candidate_tuple_row_into<S: VaultStorage>(
         let chain_seq_start = slab.buf.len();
         let row_span = project_present_chain_into(proj_ctx, chain_idx, u_idx, cand, slab, scratch)?;
 
-        // Post-decode overlap guard: when a member from a multi-domain host centroid
-        // (`centroid_len > 2 * query_len`) turns out to align strictly to a non-overlapping domain,
-        // roll back the partial tuple rather than emitting an all-gap chain slice into `pair.a3m`.
-        if !passes_post_decode_overlap_guard(q_res.len(), &slab.buf[chain_seq_start..]) {
+        // Post-decode overlap & paired-quality guard: when a member aligns strictly to a
+        // non-overlapping domain or exhibits clearly drifted negative-qsc alignment, roll back
+        // the partial tuple rather than polluting `pair.a3m`.
+        if !passes_paired_member_quality_guard(
+            q_res,
+            &slab.buf[chain_seq_start..],
+            proj_ctx.filter_mode,
+        ) {
             slab.buf.truncate(seq_start);
             slab.row_chain_seq_ends.truncate(ends_start);
             slab.member_seq_ids.truncate(ids_start);
@@ -546,6 +467,7 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
         unique_pssms: spec.unique_pssms,
         cluster_cache: &cluster_cache,
         header_format: spec.header_format,
+        filter_mode: spec.filter_mode,
     };
 
     let min_grain = pvault_storage::config::PvaultResourceConfig::global()
@@ -1036,43 +958,44 @@ fn project_single_ambiguous_candidate<S: VaultStorage>(
     };
 
     let a3m_start = amb_scratch.cand_a3m_buf.len();
-    let (_, raw_row_span) = proj_ctx.reader.project_member_to_query_a3m_into(
-        &tctx,
-        cand.seq_id,
-        None,
+    let seq_len_aa = proj_ctx
+        .view
+        .seq_entry(cand.seq_id)
+        .map_or(0, |e| e.seq_len);
+    let mut row_span = project_clip_and_maybe_realign_member_into(
+        &MemberProjectionSpec {
+            reader: proj_ctx.reader,
+            tctx: &tctx,
+            seq_id: cand.seq_id,
+            seq_len: seq_len_aa,
+            realign_pssm: None,
+            domain_span: None,
+            post_guard: RealignPostGuard::None,
+        },
         &mut amb_scratch.cand_a3m_buf,
+        direct_a3m,
     )?;
-    let mut row_span = clip_a3m_terminal_target_overhangs_in_place(
-        &mut amb_scratch.cand_a3m_buf,
-        a3m_start,
-        q_res.len(),
-        raw_row_span,
-    );
 
     let mut realign_state = RealignmentState::TransitiveOnly;
-    if !passes_post_decode_overlap_guard(q_res.len(), &amb_scratch.cand_a3m_buf[a3m_start..]) {
+    if !passes_paired_member_quality_guard(
+        q_res,
+        &amb_scratch.cand_a3m_buf[a3m_start..],
+        proj_ctx.filter_mode,
+    ) {
         if target.overlap_policy == CandidateOverlapPolicy::AllowDirectPssmRescue
             && cand.seq_id.get() != meta.first_seq_id
             && let Some(pssm) = proj_ctx.unique_pssms.get(u_idx).copied().flatten()
         {
-            let seq_len_aa = proj_ctx
-                .view
-                .seq_entry(cand.seq_id)
-                .map_or(0, |e| e.seq_len);
-            let trans_profile = compute_projected_indel_profile(
-                q_res.len(),
-                &amb_scratch.cand_a3m_buf[a3m_start..],
-            );
             let _ = realign_projected_member_if_beneficial(
                 &DirectPssmRealignSpec {
                     reader: proj_ctx.reader,
                     tctx: &tctx,
                     pssm,
-                    domain_span_0based: None,
+                    domain_span: None,
                     seq_id: cand.seq_id,
                     seq_len: seq_len_aa,
+                    post_guard: proj_ctx.paired_realign_guard(),
                 },
-                trans_profile,
                 &mut amb_scratch.cand_a3m_buf,
                 a3m_start,
                 &mut row_span,
@@ -1080,7 +1003,11 @@ fn project_single_ambiguous_candidate<S: VaultStorage>(
             );
             realign_state = RealignmentState::DirectPssmRealigned;
         }
-        if !passes_post_decode_overlap_guard(q_res.len(), &amb_scratch.cand_a3m_buf[a3m_start..]) {
+        if !passes_paired_member_quality_guard(
+            q_res,
+            &amb_scratch.cand_a3m_buf[a3m_start..],
+            proj_ctx.filter_mode,
+        ) {
             amb_scratch.cand_a3m_buf.truncate(a3m_start);
             return Ok(None);
         }
@@ -1516,30 +1443,21 @@ fn emit_single_winning_chain<S: VaultStorage>(
                 .view
                 .seq_entry(winner.cand.seq_id)
                 .map_or(0, |e| e.seq_len);
-            let trans_profile =
-                compute_projected_indel_profile(q_res.len(), &out_slab.buf[chain_seq_start..]);
-            let realigned = realign_projected_member_if_beneficial(
+            let _ = realign_projected_member_if_beneficial(
                 &DirectPssmRealignSpec {
                     reader: proj_ctx.reader,
                     tctx: &tctx,
                     pssm,
-                    domain_span_0based: None,
+                    domain_span: None,
                     seq_id: winner.cand.seq_id,
                     seq_len: seq_len_aa,
+                    post_guard: proj_ctx.paired_realign_guard(),
                 },
-                trans_profile,
                 &mut out_slab.buf,
                 chain_seq_start,
                 &mut span,
                 &mut row_scratch.direct_a3m,
             );
-            if realigned
-                && !passes_post_decode_overlap_guard(q_res.len(), &out_slab.buf[chain_seq_start..])
-            {
-                out_slab.buf.truncate(chain_seq_start);
-                out_slab.buf.extend_from_slice(trans_slice);
-                span = winner.row_span;
-            }
         }
     }
 

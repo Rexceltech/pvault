@@ -1,11 +1,15 @@
 use super::projection::{ScoredProjectedRowSpan, dedup_identical_seq_projections};
 use super::{
     ColabFoldSearchMode, DEFAULT_OPERON_MAX_RANK_DELTA, ParalogPairingStrategy, SeqId,
-    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
-    filter_and_stratify_projected_rows, parse_colabfold_fasta, select_strided_range_ids,
-    select_strided_slice_ids,
+    compute_stratified_cluster_quotas, filter_and_stratify_projected_rows, parse_colabfold_fasta,
+    select_strided_range_ids, select_strided_slice_ids,
 };
 use crate::reader::ExportedA3mRow;
+use pvault_core::search::{
+    QscHalfBitsPerColX10, clip_a3m_terminal_target_overhangs_in_place,
+    compute_projected_a3m_metrics_ascii, compute_projected_indel_profile,
+};
+use pvault_core::types::ConstructSpan1;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
@@ -163,23 +167,17 @@ fn test_strided_range_and_slice_member_selection() {
 }
 
 #[test]
-fn test_compute_projected_a3m_cov_and_qid_with_insertions_and_gaps() {
+fn test_compute_projected_a3m_metrics_with_insertions_and_gaps() {
     let q = b"ACDEFGHIKL";
     // Exact match with lowercase insertions -> 100% cov, 100% qid
-    assert_eq!(
-        compute_projected_a3m_cov_and_qid(q, b"ACDEvvFGHIKL"),
-        (100, 100)
-    );
+    let m1 = compute_projected_a3m_metrics_ascii(q, b"ACDEvvFGHIKL", None);
+    assert_eq!((m1.qcov, m1.qid), (100, 100));
     // 50% coverage (5 aligned, 5 gaps), 3/5 = 60% identity
-    assert_eq!(
-        compute_projected_a3m_cov_and_qid(q, b"ACDPP-----"),
-        (50, 60)
-    );
+    let m2 = compute_projected_a3m_metrics_ascii(q, b"ACDPP-----", None);
+    assert_eq!((m2.qcov, m2.qid), (50, 60));
     // 30% coverage fragment
-    assert_eq!(
-        compute_projected_a3m_cov_and_qid(q, b"ACD-------"),
-        (30, 100)
-    );
+    let m3 = compute_projected_a3m_metrics_ascii(q, b"ACD-------", None);
+    assert_eq!((m3.qcov, m3.qid), (30, 100));
 }
 
 #[test]
@@ -444,8 +442,9 @@ fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_di
             domain_cov,
             domain_group: Some(g),
             non_gap_cols: 10,
-            first_q_col: 0,
-            last_q_col: 19,
+            aligned_query_span: ConstructSpan1::from_raw_1based(1, 20),
+            qsc_ungapped: QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT,
+            qsc_gapped: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
         }
     };
 
@@ -476,8 +475,7 @@ fn test_universal_overhang_clipper_strips_trailing_lowercase_before_trailing_gap
         member_start_1based: 5,
         emitted_non_gap_len: 11,
     };
-    let rebased =
-        super::clip_a3m_terminal_target_overhangs_in_place(&mut buf, seq_start, 8, orig_span);
+    let rebased = clip_a3m_terminal_target_overhangs_in_place(&mut buf, seq_start, 8, orig_span);
     assert_eq!(&buf[seq_start..], b"--ACgDE--");
     assert_eq!(rebased.member_start_1based, 8);
     assert_eq!(rebased.emitted_non_gap_len, 5);
@@ -494,7 +492,7 @@ fn test_projected_indel_profile_skip_guard_zero_dp_on_gapless_shorter_and_multid
     let mut shorter_a3m = vec![b'-'; 15];
     shorter_a3m.extend(core::iter::repeat_n(b'A', 70));
     shorter_a3m.extend(core::iter::repeat_n(b'-', 15));
-    let prof_short = super::compute_projected_indel_profile(100, &shorter_a3m);
+    let prof_short = compute_projected_indel_profile(100, &shorter_a3m);
     assert_eq!(prof_short.non_gap_cols, 70);
     assert_eq!(prof_short.internal_del_cols, 0);
     assert_eq!(prof_short.internal_ins_residues, 0);
@@ -509,7 +507,7 @@ fn test_projected_indel_profile_skip_guard_zero_dp_on_gapless_shorter_and_multid
 
     // 2) Gapless 400-aa multi-domain homolog clipped to 100 columns of a 100-aa query -> 0 DP!
     let multidom_a3m = vec![b'M'; 100];
-    let prof_multi = super::compute_projected_indel_profile(100, &multidom_a3m);
+    let prof_multi = compute_projected_indel_profile(100, &multidom_a3m);
     assert_eq!(prof_multi.non_gap_cols, 100);
     assert!(
         !prof_multi.needs_direct_pssm_realignment(400, 100),
@@ -1177,4 +1175,243 @@ fn test_parse_colabfold_fasta_leading_hash_and_colon_multimer() {
     assert!(parse_colabfold_fasta(&too_many_fasta).is_err());
     let too_many_raw = vec!["ACDEF"; super::MAX_COLABFOLD_CHAINS + 1].join(":");
     assert!(parse_colabfold_fasta(&too_many_raw).is_err());
+}
+
+#[test]
+fn test_unpaired_qsc_gate_scrubs_drifted_rows_and_preserves_clean_collision_winner() {
+    // 40-aa query with rich BLOSUM62 signal
+    let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let mut rows: Vec<ExportedA3mRow> = Vec::with_capacity(160);
+
+    // 1) Two match-column-identical rows where the earlier row has giant insertions (qsc_gapped < 0)
+    // and the later row is clean (qsc_gapped >> 0): ExactDedupWinnerKey must retain the clean row!
+    let mut bloated = Vec::new();
+    bloated.extend_from_slice(&q[..20]);
+    bloated.extend(core::iter::repeat_n(b'a', 300));
+    bloated.extend_from_slice(&q[20..]);
+    rows.push(ExportedA3mRow {
+        seq_id: SeqId::new(1),
+        header: ">bloated_match_collision".to_string(),
+        a3m_ascii: bloated,
+    });
+    rows.push(ExportedA3mRow {
+        seq_id: SeqId::new(2),
+        header: ">clean_match_collision".to_string(),
+        a3m_ascii: q.to_vec(),
+    });
+
+    // 2) 110 genuine diverse rows (~55% ID, positive high qsc)
+    let alts = b"DEKRNQSTVWYAFGHILMP";
+    for i in 0..110usize {
+        let mut seq = q.to_vec();
+        for pos in 0..16 {
+            let idx = (pos * 2 + (i % 3)) % seq.len();
+            seq[idx] = alts[(i + pos) % alts.len()];
+        }
+        // Make each row unique while staying high-qsc
+        seq[i % 10] = alts[(i / 10) % alts.len()];
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(10 + i).expect("id")),
+            header: format!(">good_{i}"),
+            a3m_ascii: seq,
+        });
+    }
+
+    // 3) 40 clearly drifted negative-qsc rows (all W/P/D mismatches against query)
+    let bad_pool = b"WWWWPPPPDDDDGGGG";
+    for i in 0..40usize {
+        let mut seq = vec![b'W'; q.len()];
+        seq[i % q.len()] = bad_pool[i % bad_pool.len()];
+        seq[(i * 3) % q.len()] = bad_pool[(i + 5) % bad_pool.len()];
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(200 + i).expect("id")),
+            header: format!(">drifted_{i}"),
+            a3m_ascii: seq,
+        });
+    }
+
+    let filtered = filter_and_stratify_projected_rows(q, rows, 500);
+    assert!(
+        filtered
+            .iter()
+            .any(|r| r.header == ">clean_match_collision"),
+        "ExactDedupWinnerKey must retain clean high-qsc row over earlier insertion-bloated collision"
+    );
+    assert!(
+        !filtered
+            .iter()
+            .any(|r| r.header == ">bloated_match_collision"),
+        "Bloated match-column collision row must be evicted"
+    );
+    let drifted_kept = filtered
+        .iter()
+        .filter(|r| r.header.starts_with(">drifted_"))
+        .count();
+    assert_eq!(
+        drifted_kept, 0,
+        "All 40 drifted negative-qsc rows must be scrubbed when >= 100 clean rows pass"
+    );
+}
+
+#[test]
+fn test_under_cap_high_id_clone_pruning_prevents_fragment_shadowing_and_keeps_low_id() {
+    // 60-aa query
+    let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let mut rows: Vec<ExportedA3mRow> = Vec::new();
+
+    // Put a 50%-coverage (30 aa) 100%-identical fragment FIRST (row 0), followed by a 100%-coverage
+    // full-length exact homolog (row 1): coverage-descending ordering MUST keep the full-length row
+    // and never allow the earlier 50%-cov fragment to shadow and delete it!
+    let mut frag = q[..30].to_vec();
+    frag.extend(core::iter::repeat_n(b'-', 30));
+    rows.push(ExportedA3mRow {
+        seq_id: SeqId::new(1),
+        header: ">frag_50pct_first".to_string(),
+        a3m_ascii: frag,
+    });
+    rows.push(ExportedA3mRow {
+        seq_id: SeqId::new(2),
+        header: ">full_100pct_second".to_string(),
+        a3m_ascii: q.to_vec(),
+    });
+
+    // Add 100 distinct near-duplicate >=96%-ID clones (each differs by 1-2/60 aa = 96.7-98.3% ID)
+    // so total unique passing rows >= 100 (`--filter-min-enable 100` active).
+    let mut_aa = b"STVWYACDEF";
+    for i in 0..100usize {
+        let mut clone = q.to_vec();
+        let p1 = i % 60;
+        let alt1 = mut_aa[(i + 1) % mut_aa.len()];
+        clone[p1] = if alt1 == clone[p1] { b'Q' } else { alt1 };
+        if i >= 60 {
+            let p2 = (i - 60 + 3) % 60;
+            let alt2 = mut_aa[(i + 4) % mut_aa.len()];
+            clone[p2] = if alt2 == clone[p2] { b'N' } else { alt2 };
+        }
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(10 + i).expect("id")),
+            header: format!(">clone_{i}"),
+            a3m_ascii: clone,
+        });
+    }
+
+    // Add 30 moderate-identity (~50% ID) diverse homologs (bucket 5): MUST NOT be pruned under-cap!
+    for i in 0..30usize {
+        let mut div = q.to_vec();
+        for k in 0..28 {
+            let pos = (k * 2 + (i % 2)) % 60;
+            div[pos] = if (pos + i).is_multiple_of(2) {
+                b'S'
+            } else {
+                b'T'
+            };
+        }
+        div[i % 60] = b'V';
+        div[(i + 7) % 60] = b'L';
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(200 + i).expect("id")),
+            header: format!(">diverse_{i}"),
+            a3m_ascii: div,
+        });
+    }
+
+    // Add a low-coverage (25% cov) negative-qsc fragment to verify clonal collapse does NOT trigger
+    // fallback_raw injection of negative-qsc fragments.
+    let mut low_frag = vec![b'-'; 45];
+    low_frag.extend(core::iter::repeat_n(b'W', 15));
+    rows.push(ExportedA3mRow {
+        seq_id: SeqId::new(999),
+        header: ">low_cov_bad_frag".to_string(),
+        a3m_ascii: low_frag,
+    });
+
+    // max_total = 1000 (strictly under-cap)
+    let filtered = filter_and_stratify_projected_rows(q, rows, 1_000);
+    assert!(
+        filtered.iter().any(|r| r.header == ">full_100pct_second"),
+        "Full-length 100%-cov homolog MUST survive even when an identical 50%-cov fragment arrived earlier"
+    );
+    assert!(
+        !filtered.iter().any(|r| r.header == ">low_cov_bad_frag"),
+        "Low-coverage negative-qsc fragment must NOT leak via fallback_raw"
+    );
+    let clones_kept = filtered
+        .iter()
+        .filter(|r| r.header.starts_with(">clone_"))
+        .count();
+    assert!(
+        clones_kept < 10,
+        "80 near-duplicate >=96%-ID clones in bucket 9 must be aggressively collapsed under-cap (kept={clones_kept})"
+    );
+    let diverse_kept = filtered
+        .iter()
+        .filter(|r| r.header.starts_with(">diverse_"))
+        .count();
+    assert!(
+        diverse_kept >= 25,
+        "Diverse <80%-ID homologs must be preserved intact under-cap (kept={diverse_kept})"
+    );
+}
+
+#[test]
+fn test_all_bucket_95pct_clone_pruning_at_1000_rows_collapses_mid_id_clades_without_backfill() {
+    // 60-aa query; build 1,050 unique passing rows in bucket 4 (~50% ID to query) consisting of
+    // 10 distinct clades, each with 105 near-duplicate >=96%-ID strain isolates (1-2 aa diffs).
+    let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let alt_alphabet = b"VILYFWMCHKRQNEDSTAGP";
+    let mut rows: Vec<ExportedA3mRow> = Vec::with_capacity(1_050);
+    let mut seq_id = 1u32;
+
+    for clade in 0..10usize {
+        // Base clade template: keep positions 0..30 identical to query (50% ID, strong positive qsc),
+        // diversify positions 30..60 uniquely per clade so clades are <70% identical to each other.
+        let mut base = q.to_vec();
+        for pos in 30..60 {
+            let idx = (pos + clade * 3) % alt_alphabet.len();
+            base[pos] = if alt_alphabet[idx] == q[pos] {
+                alt_alphabet[(idx + 1) % alt_alphabet.len()]
+            } else {
+                alt_alphabet[idx]
+            };
+        }
+        // Emit 105 distinct 1-mutation isolates (positions 30..60 x 4 distinct alts = 120 unique
+        // sequences): any two isolates within a clade differ by <= 2/60 aa (>= 96.7% ID >= 95%).
+        let mut emitted = 0usize;
+        'clade_loop: for pos in 30..60 {
+            for &alt in alt_alphabet {
+                if alt == base[pos] || alt == q[pos] {
+                    continue;
+                }
+                let mut seq = base.clone();
+                seq[pos] = alt;
+                rows.push(ExportedA3mRow {
+                    seq_id: SeqId::new(seq_id),
+                    header: format!(">clade{clade}_iso{emitted}"),
+                    a3m_ascii: seq,
+                });
+                seq_id += 1;
+                emitted += 1;
+                if emitted == 105 {
+                    break 'clade_loop;
+                }
+            }
+        }
+    }
+
+    // Under-cap (`max_total = 2_000`): all-bucket >=95% pruning MUST activate at >= 1,000 passing
+    // rows and collapse all 1,050 mid-ID strain clones down to exactly 10 clade representatives!
+    let filtered = filter_and_stratify_projected_rows(q, rows, 2_000);
+    assert_eq!(
+        filtered.len(),
+        10,
+        "1,050 mid-ID >=96.7%-ID strain clones across 10 clades must collapse to 10 reps (kept={})",
+        filtered.len()
+    );
+    for clade in 0..10usize {
+        let prefix = format!(">clade{clade}_");
+        assert!(
+            filtered.iter().any(|r| r.header.starts_with(&prefix)),
+            "Every distinct mid-ID clade must retain at least one representative (missing clade {clade})"
+        );
+    }
 }

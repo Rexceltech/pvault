@@ -2128,15 +2128,24 @@ fn excised_host_containment_enforces_pass2_evalue_and_simd_floor_on_widened_host
         expected_floor > min_len_scaled_score,
         "sanity check: ev_floor(1e-2)={expected_floor} must exceed min_len_scaled_score={min_len_scaled_score}"
     );
+    let ev_policy = ctx.evalue_policy();
     assert_eq!(
-        ctx.min_pass2_score_for_len(1_000, TwilightAcceptancePolicy::PssmShortlistFloor),
+        ev_policy.prefilter_min_half_bits(
+            super::evalue_policy::SearchEValueStage::Pass2Pssm(
+                TwilightAcceptancePolicy::PssmShortlistFloor
+            ),
+            1_000,
+        ),
         expected_floor,
-        "min_pass2_score_for_len must enforce ev_floor(1e-2) without min_len_scaled_score clamping on widened hosts"
+        "Pass2EValuePolicy must enforce ev_floor(1e-2) without min_len_scaled_score clamping on widened hosts"
     );
     assert_eq!(
-        ctx.min_pass1_score_for_len(1_000),
+        ev_policy.prefilter_min_half_bits(
+            super::evalue_policy::SearchEValueStage::Pass1Blosum62,
+            1_000,
+        ),
         expected_floor,
-        "min_pass1_score_for_len must enforce ev_floor(1e-2) on widened hosts"
+        "Pass2EValuePolicy must enforce ev_floor(1e-2) on widened hosts"
     );
 
     // High-coverage, >= 0.45 bits/col candidate on 1,000-aa host with E = 0.05 > 1e-2 MUST be rejected.

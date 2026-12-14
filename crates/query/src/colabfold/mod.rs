@@ -21,7 +21,7 @@ mod tests;
 
 use crate::reader::export::ExportedA3mSlab;
 #[cfg(test)]
-use crate::reader::export::{compute_projected_a3m_cov_and_qid, select_strided_range_ids};
+use crate::reader::export::select_strided_range_ids;
 pub(crate) use crate::reader::export::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
@@ -54,9 +54,10 @@ pub use multimer::{
 #[cfg(test)]
 use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{
-    DirectPssmRealignSpec, align_centroid_for_projection_slices, build_cluster_expansion_pssm,
-    clip_a3m_terminal_target_overhangs_in_place, compute_projected_indel_profile,
-    front_load_diverse_projected_indices, realign_projected_member_if_beneficial,
+    DirectPssmRealignSpec, MemberProjectionSpec, MemberQscFilterPolicy, RealignPostGuard,
+    align_centroid_for_projection_slices, build_cluster_expansion_pssm,
+    front_load_diverse_projected_indices, passes_paired_overlap_guard,
+    project_clip_and_maybe_realign_member_into, realign_projected_member_if_beneficial,
 };
 
 /// Maximum total residues allowed across all chains in a single `ColabFold` request (`16,384`).
@@ -1207,9 +1208,9 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
         .map(std::sync::Arc::new);
         let dctx = projection::ClusterDecodeContext {
             q_res,
-            query_ascii: &query_ascii,
             query_pssm: query_pssm.as_deref(),
             header_format: query.header_format,
+            prune_within_cluster_clones: query.filter_mode == ColabFoldFilterMode::Filtered,
         };
         let (scored_spans, cluster_bufs, total_candidate_seqs) =
             projection::select_and_decode_stratified_members(

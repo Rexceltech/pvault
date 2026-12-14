@@ -8,8 +8,7 @@ use crate::reader::ExportedA3mRow;
 use crate::reader::export::ExportedA3mSlab;
 use crate::reader::search::{
     LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig, SeedCentroidEntry,
-    VaultSearchExt, build_member_enriched_query_pssm, select_strided_indices_pub,
-    spans_1based_overlap,
+    VaultSearchExt, build_member_enriched_query_pssm, select_strided_indices_pub, spans1_overlap,
 };
 use crate::reader::{
     ClusterFacetFilter, MsaHeaderFormat, TransitiveClusterHit, TransitiveQueryContext, VaultReader,
@@ -17,11 +16,14 @@ use crate::reader::{
 use bytes::Bytes;
 use pvault_core::delta::transcode_to_a3m;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
+#[cfg(test)]
+use pvault_core::search::compute_projected_a3m_metrics_ascii;
 use pvault_core::search::{
     CompositionBiasMode, PssmAlignmentOptions, PssmLocalCentroidSpec, PssmSeedCentroid,
-    QueryPssmProfile, ScoringMode, SeqAlignmentOptions, SeqLocalCentroidSpec, TargetCompBiasMode,
-    align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
-    with_tls_aligner_scratch,
+    QscHalfBitsPerColX10, QueryPssmProfile, ScoringMode, SeqAlignmentOptions, SeqLocalCentroidSpec,
+    TargetCompBiasMode, align_pssm_local_sw_scratch_target_centroid,
+    align_query_local_sw_scratch_target, clip_a3m_terminal_target_overhangs_in_place,
+    compute_projected_a3m_metrics, compute_projected_indel_profile, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ConstructSpan1, EmittedRowSpan, RawClusterMeta, Residue, SeqId, SequenceDelta,
@@ -33,9 +35,9 @@ use roaring::RoaringBitmap;
 #[derive(Copy, Clone)]
 pub(super) struct ClusterDecodeContext<'a> {
     pub(super) q_res: &'a [Residue],
-    pub(super) query_ascii: &'a [u8],
     pub(super) query_pssm: Option<&'a QueryPssmProfile>,
     pub(super) header_format: MsaHeaderFormat,
+    pub(super) prune_within_cluster_clones: bool,
 }
 
 #[expect(
@@ -145,27 +147,72 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
     ))
 }
 
-/// Half-open 0-based query domain span `[start..end)` (`Copy`, 4 B).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DomainSpan0 {
-    pub start: u16,
-    pub end: u16,
+/// Per-member post-expansion BLOSUM62 `qsc` quality-gate policy (`INV-CF-MEMBER-QSC-GATE-1`).
+///
+/// Mirrors `MMseqs2` `msa.sh` (`filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`, where
+/// `--qsc 0.8` is `0.8` half-bits/col = `0.40` bits/col ungapped, paired with a lower gapped
+/// Gotoh `-11/-1` floor `0.4` half-bits/col = `0.20` bits/col matching `api.colabfold.com`) for
+/// unpaired `uniref.a3m`, and a gentle drifted/negative-`qsc` guard (`>= 0.0` half-bits/col) for
+/// paired `pair.a3m` faithful to upstream `pair.sh`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemberQscFilterPolicy {
+    pub(crate) min_ungapped_qsc: QscHalfBitsPerColX10,
+    pub(crate) min_gapped_qsc: QscHalfBitsPerColX10,
+    pub(crate) filter_min_enable: usize,
 }
 
-impl DomainSpan0 {
-    #[inline]
-    #[must_use]
-    const fn as_1based_pair(self) -> (u16, u16) {
-        let s1 = self.start.saturating_add(1);
-        let e1 = if self.end > s1 { self.end } else { s1 };
-        (s1, e1)
-    }
+impl MemberQscFilterPolicy {
+    /// Dual-boundary unpaired `uniref.a3m` quality gate (`0.8` half-bits/col ungapped AND `0.4`
+    /// half-bits/col gapped, disabled below `100` coverage-passing unique rows).
+    pub(crate) const UNPAIRED_DEFAULT: Self = Self {
+        min_ungapped_qsc: QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT,
+        min_gapped_qsc: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
+        filter_min_enable: 100,
+    };
+
+    /// Gentle paired `pair.a3m` drifted/negative-`qsc` guard (`>= 0.0` half-bits/col gapped)
+    /// preserving sparse eukaryotic pairing depth.
+    pub(crate) const PAIRED_DEFAULT: Self = Self {
+        min_ungapped_qsc: QscHalfBitsPerColX10::MIN,
+        min_gapped_qsc: QscHalfBitsPerColX10::ZERO,
+        filter_min_enable: 0,
+    };
 
     #[inline]
     #[must_use]
-    const fn len(self) -> u16 {
-        self.end.saturating_sub(self.start)
+    pub(crate) const fn passes(
+        self,
+        qsc_ungapped: QscHalfBitsPerColX10,
+        qsc_gapped: QscHalfBitsPerColX10,
+    ) -> bool {
+        qsc_ungapped.raw_half_bits_x10() >= self.min_ungapped_qsc.raw_half_bits_x10()
+            && qsc_gapped.raw_half_bits_x10() >= self.min_gapped_qsc.raw_half_bits_x10()
     }
+}
+
+/// Optional atomic pre-commit acceptance guard evaluated on `direct_scratch` before overwriting
+/// `seq_buf[seq_start..]` during direct PSSM realignment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RealignPostGuard {
+    None,
+    PairedQualityGuard {
+        min_gapped_qsc: QscHalfBitsPerColX10,
+    },
+}
+
+/// Shared post-decode overlap guard for paired multimer chains: rejects members aligning strictly
+/// to a non-overlapping domain (`< 25%` of `q_len` AND `< 35` aligned match columns).
+#[inline]
+#[must_use]
+pub(crate) fn passes_paired_overlap_guard(q_len: usize, a3m_slice: &[u8]) -> bool {
+    if q_len == 0 {
+        return true;
+    }
+    let matched_cols = a3m_slice
+        .iter()
+        .filter(|&&b| b.is_ascii_uppercase())
+        .count();
+    !(matched_cols.saturating_mul(100) < q_len.saturating_mul(25) && matched_cols < 35)
 }
 
 struct PreparedClusterCandidate<'a> {
@@ -174,7 +221,7 @@ struct PreparedClusterCandidate<'a> {
     hit_cov_query: u8,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
-    domain_span_0based: Option<DomainSpan0>,
+    domain_span: Option<ConstructSpan1>,
     domain_group: u16,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
@@ -185,7 +232,7 @@ struct PreparedClusterPlan<'a> {
     meta: RawClusterMeta,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
-    domain_span_0based: Option<DomainSpan0>,
+    domain_span: Option<ConstructSpan1>,
     domain_group: u16,
     selected_raw_ids: Vec<u32>,
 }
@@ -199,8 +246,9 @@ pub(super) struct ScoredProjectedRowSpan {
     pub(super) domain_cov: u8,
     pub(super) domain_group: Option<u16>,
     pub(super) non_gap_cols: u16,
-    pub(super) first_q_col: u16,
-    pub(super) last_q_col: u16,
+    pub(super) aligned_query_span: Option<ConstructSpan1>,
+    pub(super) qsc_ungapped: QscHalfBitsPerColX10,
+    pub(super) qsc_gapped: QscHalfBitsPerColX10,
 }
 
 impl ScoredProjectedRowSpan {
@@ -227,115 +275,32 @@ struct ProjectedClusterSlab {
     buf: Vec<u8>,
 }
 
-#[derive(Copy, Clone, Debug)]
-struct ProjectedRowMetrics {
-    qcov: u8,
-    qid: u8,
-    domain_cov: u8,
-    non_gap_cols: u16,
-    first_q_col: u16,
-    last_q_col: u16,
-}
-
-fn compute_projected_a3m_metrics(
-    query_ascii: &[u8],
-    a3m_ascii: &[u8],
-    domain_span_0based: Option<DomainSpan0>,
-) -> ProjectedRowMetrics {
-    if query_ascii.is_empty() {
-        return ProjectedRowMetrics {
-            qcov: 0,
-            qid: 0,
-            domain_cov: 0,
-            non_gap_cols: 0,
-            first_q_col: 0,
-            last_q_col: 0,
-        };
-    }
-    let q_len = query_ascii.len();
-    let dom_bounds =
-        domain_span_0based.map(|sp| (usize::from(sp.start), usize::from(sp.end).min(q_len)));
-    let mut ref_col = 0usize;
-    let mut non_gap = 0usize;
-    let mut matches = 0usize;
-    let mut dom_non_gap = 0usize;
-    let mut first_q: Option<usize> = None;
-    let mut last_q = 0usize;
-
-    for &b in a3m_ascii {
-        if b.is_ascii_lowercase() {
-            continue;
-        }
-        if ref_col >= q_len {
-            break;
-        }
-        let up = b.to_ascii_uppercase();
-        if up != b'-' && up != b'.' {
-            non_gap += 1;
-            if up == query_ascii[ref_col].to_ascii_uppercase() {
-                matches += 1;
-            }
-            if first_q.is_none() {
-                first_q = Some(ref_col);
-            }
-            last_q = ref_col;
-            if let Some((ds0, de0)) = dom_bounds
-                && ref_col >= ds0
-                && ref_col < de0
-            {
-                dom_non_gap += 1;
-            }
-        }
-        ref_col += 1;
-    }
-
-    let qcov = u8::try_from(((non_gap * 100) / q_len).min(100)).unwrap_or(100);
-    let qid = (matches * 100)
-        .checked_div(non_gap)
-        .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
-    let domain_cov = if let Some((ds0, de0)) = dom_bounds
-        && de0 > ds0
-    {
-        u8::try_from(((dom_non_gap * 100) / (de0 - ds0)).min(100)).unwrap_or(100)
-    } else {
-        0
-    };
-    ProjectedRowMetrics {
-        qcov,
-        qid,
-        domain_cov,
-        non_gap_cols: u16::try_from(non_gap).unwrap_or(u16::MAX),
-        first_q_col: u16::try_from(first_q.unwrap_or(0)).unwrap_or(u16::MAX),
-        last_q_col: u16::try_from(last_q).unwrap_or(u16::MAX),
-    }
-}
-
-fn hit_domain_span_0based(hit: &TransitiveClusterHit, query_len: usize) -> Option<DomainSpan0> {
+fn hit_domain_span(hit: &TransitiveClusterHit, query_len: usize) -> Option<ConstructSpan1> {
     if query_len == 0 {
         return None;
     }
-    let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
-    let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
-    (e0 > s0).then(|| DomainSpan0 {
-        start: u16::try_from(s0).unwrap_or(0),
-        end: u16::try_from(e0).unwrap_or(u16::MAX),
-    })
+    let q_max = u16::try_from(query_len).unwrap_or(u16::MAX);
+    hit.query_span.clamp_to_len(q_max)
+}
+
+fn full_query_span1(query_len: usize) -> Option<ConstructSpan1> {
+    let q_max = u16::try_from(query_len).unwrap_or(u16::MAX);
+    ConstructSpan1::from_raw_1based(1, q_max)
 }
 
 fn assign_domain_group(
-    group_spans: &mut Vec<DomainSpan0>,
-    span_0based: Option<DomainSpan0>,
+    group_spans: &mut Vec<ConstructSpan1>,
+    span_opt: Option<ConstructSpan1>,
     query_len: usize,
 ) -> u16 {
-    let span = span_0based.unwrap_or(DomainSpan0 {
-        start: 0,
-        end: u16::try_from(query_len).unwrap_or(u16::MAX),
-    });
-    let cand_1based = span.as_1based_pair();
+    let Some(span) = span_opt.or_else(|| full_query_span1(query_len)) else {
+        return 0;
+    };
     for (idx, existing) in group_spans.iter_mut().enumerate() {
-        if spans_1based_overlap(cand_1based, existing.as_1based_pair(), 10) {
-            existing.start = existing.start.min(span.start);
-            existing.end = existing.end.max(span.end);
+        if spans1_overlap(span, *existing, 10) {
+            if let Some(merged) = ConstructSpan1::union_opt(Some(*existing), Some(span)) {
+                *existing = merged;
+            }
             return u16::try_from(idx).unwrap_or(0);
         }
     }
@@ -356,7 +321,7 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
     let mut prepared = Vec::with_capacity(matched_clusters.len());
     let mut unique_clusters = RoaringBitmap::new();
     let mut total_candidate_seqs = 0u32;
-    let mut group_spans: Vec<DomainSpan0> = Vec::with_capacity(4);
+    let mut group_spans: Vec<ConstructSpan1> = Vec::with_capacity(4);
 
     for hit in matched_clusters {
         let Some(meta) = view.cluster_meta(hit.cluster_id) else {
@@ -372,15 +337,15 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
             let len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
             (len, Some(bm))
         };
-        let domain_span_0based = hit_domain_span_0based(hit, query_len);
-        let domain_group = assign_domain_group(&mut group_spans, domain_span_0based, query_len);
+        let domain_span = hit_domain_span(hit, query_len);
+        let domain_group = assign_domain_group(&mut group_spans, domain_span, query_len);
         prepared.push(PreparedClusterCandidate {
             cluster_id: hit.cluster_id,
             meta,
             hit_cov_query: hit.cov_query,
             hit_pct_id: hit.pct_id_aligned,
             hit_q_to_c: &hit.query_to_centroid,
-            domain_span_0based,
+            domain_span,
             domain_group,
             filtered_bitmap,
             capacity: avail.min(max_per_cluster),
@@ -447,17 +412,39 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
             meta: cand.meta,
             hit_pct_id: cand.hit_pct_id,
             hit_q_to_c: cand.hit_q_to_c,
-            domain_span_0based: cand.domain_span_0based,
+            domain_span: cand.domain_span,
             domain_group: cand.domain_group,
             selected_raw_ids,
         });
     }
 
+    let enable_cluster_clone_prune =
+        dctx.prune_within_cluster_clones && total_selected >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS;
     let decoded_per_cluster: Vec<Vec<ProjectedClusterSlab>> = plans
         .par_iter()
-        .map(|plan| decode_projected_cluster_members(reader, dctx, plan))
+        .map(|plan| {
+            let mut slabs = decode_projected_cluster_members(reader, dctx, plan)?;
+            if enable_cluster_clone_prune {
+                prune_within_cluster_near_duplicates(dctx.q_res.len(), &mut slabs);
+            }
+            Ok(slabs)
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let (mut member_spans, bufs) =
+        merge_decoded_cluster_slabs_round_robin(decoded_per_cluster, total_selected)?;
+
+    if plans.len() > 1 {
+        dedup_identical_seq_projections(&mut member_spans, &bufs);
+    }
+
+    Ok((member_spans, bufs, total_candidate_seqs))
+}
+
+fn merge_decoded_cluster_slabs_round_robin(
+    decoded_per_cluster: Vec<Vec<ProjectedClusterSlab>>,
+    capacity_hint: usize,
+) -> anyhow::Result<(Vec<ScoredProjectedRowSpan>, Vec<Vec<u8>>)> {
     let mut bufs: Vec<Vec<u8>> = Vec::new();
     let mut cluster_iters: Vec<_> = decoded_per_cluster
         .into_iter()
@@ -480,7 +467,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut member_spans = Vec::with_capacity(total_selected);
+    let mut member_spans = Vec::with_capacity(capacity_hint);
     loop {
         let mut progressed = false;
         for iter in &mut cluster_iters {
@@ -493,12 +480,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
             break;
         }
     }
-
-    if plans.len() > 1 {
-        dedup_identical_seq_projections(&mut member_spans, &bufs);
-    }
-
-    Ok((member_spans, bufs, total_candidate_seqs))
+    Ok((member_spans, bufs))
 }
 
 pub(super) fn dedup_identical_seq_projections(
@@ -581,7 +563,7 @@ pub(crate) fn filter_and_stratify_projected_rows(
     };
     let mut scored_spans = Vec::with_capacity(rows.len());
     for row in &rows {
-        let m = compute_projected_a3m_metrics(query_ascii, &row.a3m_ascii, None);
+        let m = compute_projected_a3m_metrics_ascii(query_ascii, &row.a3m_ascii, None);
         if chunk
             .push_row_slices(row.seq_id, row.header.as_bytes(), &row.a3m_ascii)
             .is_err()
@@ -597,8 +579,9 @@ pub(crate) fn filter_and_stratify_projected_rows(
                 domain_cov: 0,
                 domain_group: None,
                 non_gap_cols: m.non_gap_cols,
-                first_q_col: m.first_q_col,
-                last_q_col: m.last_q_col,
+                aligned_query_span: m.aligned_query_span,
+                qsc_ungapped: m.qsc_ungapped,
+                qsc_gapped: m.qsc_gapped,
             });
         }
     }
@@ -629,7 +612,7 @@ fn infer_plan_free_secondary_domains(
         r.domain_group.is_none()
             && r.qcov < min_cov_floor
             && r.non_gap_cols >= 20
-            && r.last_q_col >= r.first_q_col
+            && r.aligned_query_span.is_some()
     });
     if !has_sub_domain_cand {
         return;
@@ -658,11 +641,11 @@ fn infer_plan_free_secondary_domains(
     if count_global_pass == 0 {
         return;
     }
+    let Some(full_span) = full_query_span1(query_len) else {
+        return;
+    };
     let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 32)).unwrap_or(32);
-    let mut group_spans: Vec<DomainSpan0> = vec![DomainSpan0 {
-        start: 0,
-        end: u16::try_from(query_len).unwrap_or(u16::MAX),
-    }];
+    let mut group_spans: Vec<ConstructSpan1> = vec![full_span];
     for r in scored_rows.iter_mut() {
         if r.domain_group.is_some() {
             continue;
@@ -671,11 +654,14 @@ fn infer_plan_free_secondary_domains(
             r.domain_group = Some(0);
             continue;
         }
-        if r.non_gap_cols < 20 || r.last_q_col < r.first_q_col {
+        let Some(row_span) = r.aligned_query_span else {
+            continue;
+        };
+        if r.non_gap_cols < 20 {
             continue;
         }
-        let s0 = usize::from(r.first_q_col).min(query_len);
-        let e0 = (usize::from(r.last_q_col) + 1).min(query_len);
+        let s0 = usize::from(row_span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(row_span.end_1based()).min(query_len);
         let span_len = e0.saturating_sub(s0);
         if span_len < 20 || usize::from(r.non_gap_cols) * 2 < span_len {
             continue;
@@ -687,24 +673,25 @@ fn infer_plan_free_secondary_domains(
         if low_cov_cols * 2 >= span_len {
             r.domain_cov = u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100))
                 .unwrap_or(100);
-            let span_u16 = DomainSpan0 {
-                start: u16::try_from(s0).unwrap_or(0),
-                end: u16::try_from(e0).unwrap_or(u16::MAX),
+            let Some(clamped_span) =
+                row_span.clamp_to_len(u16::try_from(query_len).unwrap_or(u16::MAX))
+            else {
+                continue;
             };
             // Match against secondary groups [1..], creating a new secondary group if disjoint
-            let cand_1based = span_u16.as_1based_pair();
             let mut matched_g: Option<u16> = None;
             for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
-                if spans_1based_overlap(cand_1based, ex.as_1based_pair(), 10) {
-                    ex.start = ex.start.min(span_u16.start);
-                    ex.end = ex.end.max(span_u16.end);
+                if spans1_overlap(clamped_span, *ex, 10) {
+                    if let Some(merged) = ConstructSpan1::union_opt(Some(*ex), Some(clamped_span)) {
+                        *ex = merged;
+                    }
                     matched_g = u16::try_from(g_idx).ok();
                     break;
                 }
             }
             let g = matched_g.unwrap_or_else(|| {
                 let idx = group_spans.len();
-                group_spans.push(span_u16);
+                group_spans.push(clamped_span);
                 u16::try_from(idx).unwrap_or(1)
             });
             r.domain_group = Some(g);
@@ -787,6 +774,177 @@ fn select_stratified_with_domain_floors(
     selected_indices
 }
 
+/// Minimum high-identity (`80–100%`) bucket row count required before high-ID `>= 95%` clone
+/// pruning activates on `100..999`-row MSAs (`INV-CF-HIGH-ID-CLONE-PRUNE-1`).
+const HIGH_ID_CLONE_PRUNE_MIN_ROWS: usize = 64;
+
+/// Minimum coverage+`qsc`-passing row count for all-bucket (`0..=9`) `>= 95%` near-duplicate
+/// pruning and within-cluster `>= 90%` clone collapse, matching `MMseqs2` `result2msa
+/// --max-seq-id 0.95 --filter-min-enable 1000` (`INV-CF-HIGH-ID-CLONE-PRUNE-1`).
+const ALL_BUCKET_CLONE_PRUNE_MIN_ROWS: usize = 1_000;
+
+/// Per-cluster L1-cache-resident coverage-descending `>= 90%`-ID (`9/10`) SIMD near-duplicate
+/// pruning executed right after decoding a cluster's members when `total_selected >= 1,000`
+/// (`INV-CF-HIGH-ID-CLONE-PRUNE-1`). Collapses within-clade `UniRef100` strain isolates across all
+/// identity buckets (`0..=9`) before cross-cluster merge without hitting global rep caps.
+fn prune_within_cluster_near_duplicates(query_len: usize, slabs: &mut [ProjectedClusterSlab]) {
+    let total_rows: usize = slabs.iter().map(|s| s.rows.len()).sum();
+    if query_len == 0 || total_rows < 4 {
+        return;
+    }
+    let mut flat_refs: Vec<(usize, usize, bool, u16, QscHalfBitsPerColX10)> =
+        Vec::with_capacity(total_rows);
+    for (s_idx, slab) in slabs.iter().enumerate() {
+        for (r_idx, row) in slab.rows.iter().enumerate() {
+            let passes_qsc =
+                MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
+            flat_refs.push((s_idx, r_idx, passes_qsc, row.non_gap_cols, row.qsc_gapped));
+        }
+    }
+    // Order `qsc`-passing rows strictly ahead of failing rows so a failing row can never become a
+    // representative that suppresses a `qsc`-passing homolog.
+    flat_refs.sort_unstable_by_key(|&(s_idx, r_idx, passes_qsc, ng, qsc)| {
+        (
+            core::cmp::Reverse(passes_qsc),
+            core::cmp::Reverse(ng),
+            core::cmp::Reverse(qsc),
+            s_idx,
+            r_idx,
+        )
+    });
+
+    let mut norm_data: Vec<u8> = Vec::with_capacity(total_rows.saturating_mul(query_len));
+    let mut non_gap_counts: Vec<u16> = Vec::with_capacity(total_rows);
+    for &(s_idx, r_idx, _, _, _) in &flat_refs {
+        let slab = &slabs[s_idx];
+        let span = slab.rows[r_idx].span;
+        let start = span.seq_start as usize;
+        let end = start + (span.seq_len as usize);
+        NormalizedMatchSlab::push_normalized_seq(
+            &mut norm_data,
+            &mut non_gap_counts,
+            query_len,
+            &slab.buf[start..end],
+        );
+    }
+    let norm_slab = NormalizedMatchSlab {
+        query_len,
+        data: norm_data,
+        non_gap_counts,
+    };
+    let all_slots: Vec<usize> = (0..total_rows).collect();
+    let cfg = BucketNearDupConfig {
+        min_shared_cols: 16.min(query_len).max(1),
+        max_id_num: 9,
+        max_id_den: 10,
+        max_reps: MAX_BUCKET_PRUNE_REPS,
+    };
+    let kept_slots = prune_bucket_near_duplicates(&all_slots, &norm_slab, cfg).diverse;
+    if kept_slots.len() == total_rows {
+        return;
+    }
+    let mut keep_flags: Vec<Vec<bool>> = slabs.iter().map(|s| vec![false; s.rows.len()]).collect();
+    for slot in kept_slots {
+        let (s_idx, r_idx, _, _, _) = flat_refs[slot];
+        keep_flags[s_idx][r_idx] = true;
+    }
+    for (slab, flags) in slabs.iter_mut().zip(keep_flags) {
+        let mut pos = 0usize;
+        slab.rows.retain(|_| {
+            let keep = flags[pos];
+            pos += 1;
+            keep
+        });
+    }
+}
+
+/// Applies `MemberQscFilterPolicy::UNPAIRED_DEFAULT` to coverage-passing deduplicated indices,
+/// honoring `MMseqs2` `--filter-min-enable 100` with deterministic non-negative backfill when
+/// `>= 100` coverage-passing rows exist (`INV-CF-MEMBER-QSC-GATE-1`).
+fn apply_unpaired_qsc_gate(
+    scored_rows: &[ScoredProjectedRowSpan],
+    unique_cov_passing: Vec<usize>,
+    policy: MemberQscFilterPolicy,
+    max_total: usize,
+) -> (Vec<usize>, bool) {
+    if unique_cov_passing.len() < policy.filter_min_enable {
+        return (unique_cov_passing, false);
+    }
+    let mut passing = Vec::with_capacity(unique_cov_passing.len());
+    let mut rejected = Vec::new();
+    for idx in unique_cov_passing {
+        let r = scored_rows[idx];
+        if policy.passes(r.qsc_ungapped, r.qsc_gapped) {
+            passing.push(idx);
+        } else {
+            rejected.push(idx);
+        }
+    }
+    let min_target = policy.filter_min_enable.min(max_total);
+    if passing.len() < min_target && !rejected.is_empty() {
+        let mut non_neg: Vec<usize> = rejected
+            .into_iter()
+            .filter(|&idx| scored_rows[idx].qsc_gapped >= QscHalfBitsPerColX10::ZERO)
+            .collect();
+        non_neg.sort_unstable_by_key(|&idx| {
+            let r = scored_rows[idx];
+            (
+                core::cmp::Reverse(r.qsc_gapped),
+                core::cmp::Reverse(r.qsc_ungapped),
+                core::cmp::Reverse(r.qcov),
+                core::cmp::Reverse(r.qid),
+                idx,
+            )
+        });
+        let need = min_target.saturating_sub(passing.len());
+        passing.extend(non_neg.into_iter().take(need));
+        passing.sort_unstable();
+    }
+    (passing, true)
+}
+
+/// Coverage-descending, permutation-invariant `>= 95%`-ID clone pruning (`MMseqs2` `result2msa
+/// --max-seq-id 0.95 --filter-min-enable 1000`), executed before the `<= max_total` branch:
+/// - When `pre_clone_prune_passing_count >= 1,000`: prunes across ALL 10 identity buckets (`0..=9`).
+/// - When `100 <= pre_clone_prune_passing_count < 1,000` and `buckets[8..=9] > 64`: prunes high-ID
+///   buckets `8..=9` (`80–100%` ID to query) while keeping `< 80%`-ID buckets untouched.
+///
+/// (`INV-CF-HIGH-ID-CLONE-PRUNE-1`).
+fn prune_bucket_clones_coverage_descending(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    buckets: &mut [Vec<usize>; 10],
+    pre_clone_prune_passing_count: usize,
+    min_shared_cols: usize,
+) {
+    let cfg = BucketNearDupConfig {
+        min_shared_cols,
+        max_id_num: 19,
+        max_id_den: 20,
+        max_reps: MAX_BUCKET_PRUNE_REPS * 2,
+    };
+    let prune_one = |bucket: &mut Vec<usize>| {
+        if bucket.len() <= 1 {
+            return;
+        }
+        bucket.sort_unstable_by_key(|&idx| {
+            let r = scored_rows[idx];
+            (
+                core::cmp::Reverse(r.non_gap_cols),
+                core::cmp::Reverse(r.qsc_gapped),
+                idx,
+            )
+        });
+        *bucket = prune_bucket_near_duplicates(bucket, slab, cfg).diverse;
+    };
+    if pre_clone_prune_passing_count >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS {
+        buckets.par_iter_mut().for_each(prune_one);
+    } else if buckets[8].len().saturating_add(buckets[9].len()) > HIGH_ID_CLONE_PRUNE_MIN_ROWS {
+        let (tail_b8, tail_b9) = buckets.split_at_mut(9);
+        rayon::join(|| prune_one(&mut tail_b8[8]), || prune_one(&mut tail_b9[0]));
+    }
+}
+
 fn select_stratified_and_front_loaded_indices(
     query_len: usize,
     scored_rows: &mut [ScoredProjectedRowSpan],
@@ -822,27 +980,61 @@ fn select_stratified_and_front_loaded_indices(
     }
 
     let ExactDedupPartition {
-        winners: unique_passing,
+        winners: unique_cov_passing,
         by_cols: seen_exact_hashes,
     } = dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
+    let (unique_passing, qsc_gate_active) = apply_unpaired_qsc_gate(
+        scored_rows,
+        unique_cov_passing,
+        MemberQscFilterPolicy::UNPAIRED_DEFAULT,
+        max_total,
+    );
+    let pre_clone_prune_passing_count = unique_passing.len();
+
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     for &idx in &unique_passing {
         let b = (usize::from(scored_rows[idx].qid) / 10).min(9);
         buckets[b].push(idx);
     }
-    let total_unique_passing = unique_passing.len();
+
+    let min_shared_cols = 16.min(slab.query_len).max(1);
+    if qsc_gate_active {
+        prune_bucket_clones_coverage_descending(
+            scored_rows,
+            &slab,
+            &mut buckets,
+            pre_clone_prune_passing_count,
+            min_shared_cols,
+        );
+    }
+    let total_unique_passing: usize = buckets.iter().map(Vec::len).sum();
 
     let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total.min(n_rows));
     if total_unique_passing <= max_total {
         for bucket in &buckets {
             selected_indices.extend_from_slice(bucket);
         }
-        // Only backfill lower-coverage fragments if total unique high-coverage rows are very sparse (< 64)
-        if selected_indices.len() < 64 && !fallback_raw.is_empty() {
+        // Only backfill lower-coverage fragments if pre-clone-pruning unique passing rows are
+        // genuinely sparse (< 64), and filter out negative-qsc fragments when qsc gating is active.
+        if pre_clone_prune_passing_count < 64 && !fallback_raw.is_empty() {
+            let eligible_fallback: Vec<usize> = if qsc_gate_active {
+                fallback_raw
+                    .into_iter()
+                    .filter(|&idx| scored_rows[idx].qsc_gapped >= QscHalfBitsPerColX10::ZERO)
+                    .collect()
+            } else {
+                fallback_raw
+            };
             let need = (64usize.min(max_total)).saturating_sub(selected_indices.len());
-            let unique_fallback =
-                dedup_fallback_against_seen(scored_rows, &slab, &fallback_raw, &seen_exact_hashes);
-            selected_indices.extend(unique_fallback.into_iter().take(need));
+            if need > 0 && !eligible_fallback.is_empty() {
+                let unique_fallback = dedup_fallback_against_seen(
+                    scored_rows,
+                    &slab,
+                    &eligible_fallback,
+                    &seen_exact_hashes,
+                );
+                selected_indices.extend(unique_fallback.into_iter().take(need));
+            }
         }
     } else {
         selected_indices =
@@ -957,6 +1149,7 @@ type MatchRowDedupMap<'a> = std::collections::HashMap<&'a [u8], usize, Fnv1aBuil
 struct ExactDedupWinnerKey {
     domain_cov: u8,
     qcov: u8,
+    qsc_gapped: QscHalfBitsPerColX10,
     qid: u8,
     rev_row_idx: core::cmp::Reverse<usize>,
 }
@@ -970,6 +1163,7 @@ fn exact_dedup_winner_key(
     ExactDedupWinnerKey {
         domain_cov: r.domain_cov,
         qcov: r.qcov,
+        qsc_gapped: r.qsc_gapped,
         qid: r.qid,
         rev_row_idx: core::cmp::Reverse(idx),
     }
@@ -1038,6 +1232,14 @@ fn dedup_fallback_against_seen<'a>(
     out
 }
 
+#[derive(Copy, Clone, Debug)]
+struct BucketNearDupConfig {
+    min_shared_cols: usize,
+    max_id_num: usize,
+    max_id_den: usize,
+    max_reps: usize,
+}
+
 struct BucketPrunePartition {
     diverse: Vec<usize>,
     near_dup: Vec<usize>,
@@ -1046,9 +1248,9 @@ struct BucketPrunePartition {
 fn prune_bucket_near_duplicates(
     bucket: &[usize],
     slab: &NormalizedMatchSlab,
-    min_shared_cols: usize,
+    cfg: BucketNearDupConfig,
 ) -> BucketPrunePartition {
-    let mut reps: Vec<usize> = Vec::with_capacity(bucket.len().min(MAX_BUCKET_PRUNE_REPS));
+    let mut reps: Vec<usize> = Vec::with_capacity(bucket.len().min(cfg.max_reps));
     let mut diverse: Vec<usize> = Vec::with_capacity(bucket.len());
     let mut near_dup: Vec<usize> = Vec::new();
     for &row_idx in bucket {
@@ -1057,14 +1259,14 @@ fn prune_bucket_near_duplicates(
         let mut is_near_dup = false;
         for &rep_idx in &reps {
             let denom = cand_non_gap.min(slab.row_non_gap(rep_idx));
-            if denom < min_shared_cols {
+            if denom < cfg.min_shared_cols {
                 continue;
             }
             let (_, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
                 cand_cols,
                 slab.row_cols(rep_idx),
             );
-            if matches * 10 >= denom * 9 {
+            if matches.saturating_mul(cfg.max_id_den) >= denom.saturating_mul(cfg.max_id_num) {
                 is_near_dup = true;
                 break;
             }
@@ -1073,7 +1275,7 @@ fn prune_bucket_near_duplicates(
             near_dup.push(row_idx);
         } else {
             diverse.push(row_idx);
-            if reps.len() < MAX_BUCKET_PRUNE_REPS {
+            if reps.len() < cfg.max_reps {
                 reps.push(row_idx);
             }
         }
@@ -1087,10 +1289,15 @@ fn select_overcap_pruned_stratified_indices(
     buckets: &[Vec<usize>; 10],
     max_total: usize,
 ) -> Vec<usize> {
-    let min_shared_cols = 16.min(slab.query_len).max(1);
+    let cfg = BucketNearDupConfig {
+        min_shared_cols: 16.min(slab.query_len).max(1),
+        max_id_num: 9,
+        max_id_den: 10,
+        max_reps: MAX_BUCKET_PRUNE_REPS,
+    };
     let pruned: Vec<BucketPrunePartition> = buckets
         .par_iter()
-        .map(|bucket| prune_bucket_near_duplicates(bucket, slab, min_shared_cols))
+        .map(|bucket| prune_bucket_near_duplicates(bucket, slab, cfg))
         .collect();
     let mut pruned_iter = pruned.into_iter();
     let mut diverse_buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
@@ -1108,7 +1315,8 @@ fn select_overcap_pruned_stratified_indices(
         &diverse_caps,
         max_total,
     );
-    let rem = max_total.saturating_sub(selected.len());
+    let backfill_floor = ALL_BUCKET_CLONE_PRUNE_MIN_ROWS.min(max_total);
+    let rem = backfill_floor.saturating_sub(selected.len());
     if rem > 0 {
         let near_dup_caps: [usize; 10] = core::array::from_fn(|b| near_dup_buckets[b].len());
         let backfill_quotas = compute_stratified_cluster_quotas(&near_dup_caps, rem);
@@ -1358,7 +1566,7 @@ fn align_centroid_for_projection(
     align_centroid_for_projection_slices(dctx.q_res, dctx.query_pssm, profile)
 }
 
-fn delta_query_span_1based(delta: &SequenceDelta) -> Option<(u16, u16)> {
+fn delta_query_span(delta: &SequenceDelta) -> Option<ConstructSpan1> {
     use pvault_core::types::DeltaOp;
     let mut q_pos = usize::from(delta.start_pos);
     let mut first_q: Option<usize> = None;
@@ -1386,224 +1594,44 @@ fn delta_query_span_1based(delta: &SequenceDelta) -> Option<(u16, u16)> {
             DeltaOp::Insert { .. } => {}
         }
     }
-    first_q.map(|fq| {
-        (
+    first_q.and_then(|fq| {
+        ConstructSpan1::from_raw_1based(
             u16::try_from(fq).unwrap_or(u16::MAX),
             u16::try_from(last_q.max(fq)).unwrap_or(u16::MAX),
         )
     })
 }
 
-/// Compact `12 B` summary of an overhang-clipped projected `.a3m` row (`INV-COLABFOLD-EXPANDALN-1`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ProjectedIndelProfile {
-    pub aligned_query_span: Option<ConstructSpan1>,
-    pub non_gap_cols: u16,
-    pub internal_del_runs: u16,
-    pub internal_del_cols: u16,
-    pub internal_ins_residues: u16,
-}
-
-const _: () = assert!(core::mem::size_of::<ProjectedIndelProfile>() == 12);
-
-impl ProjectedIndelProfile {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn needs_direct_pssm_realignment(
-        self,
-        seq_len: u16,
-        query_len: usize,
-    ) -> bool {
-        let seq_len_usize = seq_len as usize;
-        let max_gapless = if seq_len_usize < query_len {
-            seq_len_usize
-        } else {
-            query_len
-        };
-        self.internal_del_cols > 0
-            || self.internal_ins_residues > 0
-            || (self.non_gap_cols as usize) < max_gapless
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn total_internal_indels(self) -> u32 {
-        (self.internal_del_cols as u32) + (self.internal_ins_residues as u32)
-    }
-}
-
-/// Strips all lowercase target overhang insertions before `first_q_col` and after `last_q_col`
-/// (including lowercase runs immediately preceding trailing `'-'` query gaps such as `"MMMmmm--"`)
-/// in-place inside `buf[seq_start..]`, rebasing `span` identically (`INV-COLABFOLD-EXPANDALN-1`, `INV-A3M-SPAN-BIJECTION-1`).
-pub(crate) fn clip_a3m_terminal_target_overhangs_in_place(
-    buf: &mut Vec<u8>,
-    seq_start: usize,
-    query_len: usize,
-    span: EmittedRowSpan,
-) -> EmittedRowSpan {
-    if query_len == 0 || seq_start >= buf.len() {
-        return span;
-    }
-    let slice = &buf[seq_start..];
-    let mut first_aligned_rel: Option<usize> = None;
-    let mut last_aligned_rel = 0usize;
-    let mut q_col = 0usize;
-    for (rel, &b) in slice.iter().enumerate() {
-        if b.is_ascii_lowercase() {
-            continue;
-        }
-        if q_col < query_len && b != b'-' && b != b'.' {
-            if first_aligned_rel.is_none() {
-                first_aligned_rel = Some(rel);
-            }
-            last_aligned_rel = rel;
-        }
-        q_col += 1;
-    }
-
-    let Some(first_rel) = first_aligned_rel else {
-        let mut leading_clipped = 0u16;
-        let mut write = seq_start;
-        for read in seq_start..buf.len() {
-            let b = buf[read];
-            if b.is_ascii_lowercase() {
-                leading_clipped = leading_clipped.saturating_add(1);
-            } else {
-                buf[write] = b;
-                write += 1;
-            }
-        }
-        buf.truncate(write);
-        return span.rebase_clipped(leading_clipped, 0);
-    };
-
-    let mut leading_clipped = 0u16;
-    let mut trailing_clipped = 0u16;
-    let end = buf.len();
-    for (rel, &b) in buf[seq_start..end].iter().enumerate() {
-        if b.is_ascii_lowercase() {
-            if rel < first_rel {
-                leading_clipped = leading_clipped.saturating_add(1);
-            } else if rel > last_aligned_rel {
-                trailing_clipped = trailing_clipped.saturating_add(1);
-            }
-        }
-    }
-    if leading_clipped == 0 && trailing_clipped == 0 {
-        return span;
-    }
-
-    let first_abs = seq_start + first_rel;
-    let last_abs = seq_start + last_aligned_rel;
-    let mut write = seq_start;
-    for read in seq_start..end {
-        let b = buf[read];
-        if b.is_ascii_lowercase() && (read < first_abs || read > last_abs) {
-            continue;
-        }
-        buf[write] = b;
-        write += 1;
-    }
-    buf.truncate(write);
-    span.rebase_clipped(leading_clipped, trailing_clipped)
-}
-
-#[must_use]
-pub(crate) fn compute_projected_indel_profile(
-    query_len: usize,
-    clipped_a3m: &[u8],
-) -> ProjectedIndelProfile {
-    if query_len == 0 || clipped_a3m.is_empty() {
-        return ProjectedIndelProfile::default();
-    }
-    let mut first_q: Option<usize> = None;
-    let mut last_q = 0usize;
-    let mut non_gap = 0usize;
-    let mut q_col = 0usize;
-    for &b in clipped_a3m {
-        if b.is_ascii_lowercase() {
-            continue;
-        }
-        if q_col >= query_len {
-            break;
-        }
-        if b != b'-' && b != b'.' {
-            non_gap += 1;
-            if first_q.is_none() {
-                first_q = Some(q_col);
-            }
-            last_q = q_col;
-        }
-        q_col += 1;
-    }
-    let Some(fq) = first_q else {
-        return ProjectedIndelProfile::default();
-    };
-
-    let mut internal_del_runs = 0u16;
-    let mut internal_del_cols = 0u16;
-    let mut internal_ins_residues = 0u16;
-    let mut in_del = false;
-    let mut cur_q = 0usize;
-    for &b in clipped_a3m {
-        if b.is_ascii_lowercase() {
-            if cur_q > fq && cur_q <= last_q {
-                internal_ins_residues = internal_ins_residues.saturating_add(1);
-                in_del = false;
-            }
-            continue;
-        }
-        if cur_q >= query_len {
-            break;
-        }
-        if cur_q > fq && cur_q < last_q && (b == b'-' || b == b'.') {
-            internal_del_cols = internal_del_cols.saturating_add(1);
-            if !in_del {
-                internal_del_runs = internal_del_runs.saturating_add(1);
-                in_del = true;
-            }
-        } else {
-            in_del = false;
-        }
-        cur_q += 1;
-    }
-
-    let aligned_query_span = u16::try_from(fq + 1)
-        .ok()
-        .zip(u16::try_from(last_q + 1).ok())
-        .and_then(|(s, e)| ConstructSpan1::from_raw_1based(s, e));
-    ProjectedIndelProfile {
-        aligned_query_span,
-        non_gap_cols: u16::try_from(non_gap).unwrap_or(u16::MAX),
-        internal_del_runs,
-        internal_del_cols,
-        internal_ins_residues,
-    }
-}
-
 pub(crate) struct DirectPssmRealignSpec<'a, S: VaultStorage> {
     pub reader: &'a VaultReader<S>,
     pub tctx: &'a TransitiveQueryContext<'a>,
     pub pssm: &'a QueryPssmProfile,
-    pub domain_span_0based: Option<DomainSpan0>,
+    pub domain_span: Option<ConstructSpan1>,
     pub seq_id: SeqId,
     pub seq_len: u16,
+    pub post_guard: RealignPostGuard,
 }
 
-/// Runs skip-guarded `MMseqs2 expandaln`-equivalent direct `QueryPssmProfile` DP realignment on a
-/// non-centroid homolog, clipping terminal target overhangs and replacing `seq_buf[seq_start..]`
-/// iff the `>= 50%` shorter-span overlap guard and pure local core-span Gotoh objective (`score_a3m_row_gotoh`)
-/// improve over the transitive projection (`INV-COLABFOLD-EXPANDALN-1`).
+/// Runs skip-guarded `MMseqs2 expandaln`-equivalent direct `QueryPssmProfile` DP realignment on an
+/// overhang-clipped non-centroid homolog, computing its internal indel profile, clipping terminal
+/// overhangs, and replacing `seq_buf[seq_start..]` atomically iff:
+/// 1. The `>= 50%` shorter-span overlap guard passes,
+/// 2. The pure local core-span Gotoh objective (`score_a3m_row_gotoh_unbiased`) improves, and
+/// 3. Any `spec.post_guard` (e.g., paired overlap + `qsc_gapped` floor) passes on `direct_scratch`
+///    *before* overwriting `seq_buf[seq_start..]` (`INV-COLABFOLD-EXPANDALN-1`).
 pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
     spec: &DirectPssmRealignSpec<'_, S>,
-    trans_profile: ProjectedIndelProfile,
     seq_buf: &mut Vec<u8>,
     seq_start: usize,
     row_span: &mut EmittedRowSpan,
     direct_scratch: &mut Vec<u8>,
 ) -> bool {
     let query_len = spec.tctx.query.len();
-    if query_len == 0 || !trans_profile.needs_direct_pssm_realignment(spec.seq_len, query_len) {
+    if query_len == 0 {
+        return false;
+    }
+    let trans_profile = compute_projected_indel_profile(query_len, &seq_buf[seq_start..]);
+    if !trans_profile.needs_direct_pssm_realignment(spec.seq_len, query_len) {
         return false;
     }
     with_tls_aligner_scratch(|scratch| {
@@ -1657,13 +1685,23 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
             {
                 return false;
             }
-        } else if let Some(dom) = spec.domain_span_0based
-            && usize::from(dom.len()) * 2 <= query_len
-            && let (s1, e1) = dom.as_1based_pair()
-            && let Some(dom_span) = ConstructSpan1::from_raw_1based(s1, e1)
+        } else if let Some(dom_span) = spec.domain_span
+            && dom_span.len() * 2 <= query_len
             && !direct_q_span.overlaps_shorter_pct(dom_span, 50)
         {
             return false;
+        }
+
+        // Pre-commit atomic post-guard check on `direct_scratch` before mutating `seq_buf`.
+        if let RealignPostGuard::PairedQualityGuard { min_gapped_qsc } = spec.post_guard {
+            if !passes_paired_overlap_guard(query_len, direct_scratch) {
+                return false;
+            }
+            let direct_metrics =
+                compute_projected_a3m_metrics(spec.tctx.query, direct_scratch, None);
+            if direct_metrics.qsc_gapped < min_gapped_qsc {
+                return false;
+            }
         }
 
         let trans_score = spec
@@ -1691,6 +1729,53 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
     })
 }
 
+/// Cohesive parameter bundle for [`project_clip_and_maybe_realign_member_into`].
+pub(crate) struct MemberProjectionSpec<'a, S: VaultStorage> {
+    pub reader: &'a VaultReader<S>,
+    pub tctx: &'a TransitiveQueryContext<'a>,
+    pub seq_id: SeqId,
+    pub seq_len: u16,
+    pub realign_pssm: Option<&'a QueryPssmProfile>,
+    pub domain_span: Option<ConstructSpan1>,
+    pub post_guard: RealignPostGuard,
+}
+
+/// Unified transitive projection + terminal overhang clipping + optional direct-PSSM realignment
+/// helper shared by unpaired `uniref.a3m` and paired `pair.a3m` decoders.
+pub(crate) fn project_clip_and_maybe_realign_member_into<S: VaultStorage>(
+    spec: &MemberProjectionSpec<'_, S>,
+    seq_buf: &mut Vec<u8>,
+    direct_scratch: &mut Vec<u8>,
+) -> anyhow::Result<EmittedRowSpan> {
+    let query_len = spec.tctx.query.len();
+    let seq_start = seq_buf.len();
+    let (_, raw_row_span) =
+        spec.reader
+            .project_member_to_query_a3m_into(spec.tctx, spec.seq_id, None, seq_buf)?;
+    let mut row_span =
+        clip_a3m_terminal_target_overhangs_in_place(seq_buf, seq_start, query_len, raw_row_span);
+    if spec.seq_id.get() != spec.tctx.meta.first_seq_id
+        && let Some(pssm) = spec.realign_pssm
+    {
+        let _ = realign_projected_member_if_beneficial(
+            &DirectPssmRealignSpec {
+                reader: spec.reader,
+                tctx: spec.tctx,
+                pssm,
+                domain_span: spec.domain_span,
+                seq_id: spec.seq_id,
+                seq_len: spec.seq_len,
+                post_guard: spec.post_guard,
+            },
+            seq_buf,
+            seq_start,
+            &mut row_span,
+            direct_scratch,
+        );
+    }
+    Ok(row_span)
+}
+
 fn select_refined_centroid_alignment(
     dctx: &ClusterDecodeContext<'_>,
     plan: &PreparedClusterPlan<'_>,
@@ -1700,11 +1785,10 @@ fn select_refined_centroid_alignment(
         return None;
     }
     let cand = align_centroid_for_projection(dctx, profile)?;
-    let keep = if let Some(dom) = plan.domain_span_0based
-        && usize::from(dom.len()) * 2 <= dctx.q_res.len()
+    let keep = if let Some(dom) = plan.domain_span
+        && dom.len() * 2 <= dctx.q_res.len()
     {
-        delta_query_span_1based(&cand)
-            .is_some_and(|ref_span| spans_1based_overlap(ref_span, dom.as_1based_pair(), 10))
+        delta_query_span(&cand).is_some_and(|ref_span| spans1_overlap(ref_span, dom, 10))
     } else {
         true
     };
@@ -1716,8 +1800,7 @@ struct MemberSlabDecodeEnv<'a, S: VaultStorage> {
     tctx: &'a TransitiveQueryContext<'a>,
     dctx: &'a ClusterDecodeContext<'a>,
     seq_dir: &'a pvault_storage::format::SeqDirView<'a>,
-    first_seq_id: u32,
-    domain_span: Option<DomainSpan0>,
+    domain_span: Option<ConstructSpan1>,
     domain_group: Option<u16>,
 }
 
@@ -1734,44 +1817,22 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
         .get(raw_id as usize)
         .copied()
         .unwrap_or(0);
-    let query_len = env.dctx.query_ascii.len();
     let seq_start = slab.buf.len();
-    let (_, raw_row_span) =
-        env.reader
-            .project_member_to_query_a3m_into(env.tctx, seq_id, None, &mut slab.buf)?;
-    let mut row_span = clip_a3m_terminal_target_overhangs_in_place(
+    let row_span = project_clip_and_maybe_realign_member_into(
+        &MemberProjectionSpec {
+            reader: env.reader,
+            tctx: env.tctx,
+            seq_id,
+            seq_len,
+            realign_pssm: env.dctx.query_pssm,
+            domain_span: env.domain_span,
+            post_guard: RealignPostGuard::None,
+        },
         &mut slab.buf,
-        seq_start,
-        query_len,
-        raw_row_span,
-    );
+        direct_scratch,
+    )?;
 
-    if raw_id != env.first_seq_id
-        && let Some(pssm) = env.dctx.query_pssm
-    {
-        let trans_profile = compute_projected_indel_profile(query_len, &slab.buf[seq_start..]);
-        let _ = realign_projected_member_if_beneficial(
-            &DirectPssmRealignSpec {
-                reader: env.reader,
-                tctx: env.tctx,
-                pssm,
-                domain_span_0based: env.domain_span,
-                seq_id,
-                seq_len,
-            },
-            trans_profile,
-            &mut slab.buf,
-            seq_start,
-            &mut row_span,
-            direct_scratch,
-        );
-    }
-
-    let m = compute_projected_a3m_metrics(
-        env.dctx.query_ascii,
-        &slab.buf[seq_start..],
-        env.domain_span,
-    );
+    let m = compute_projected_a3m_metrics(env.dctx.q_res, &slab.buf[seq_start..], env.domain_span);
     let seq_len_written = slab.buf.len() - seq_start;
     let header_start = slab.buf.len();
     crate::reader::export::write_member_a3m_header_with_span_into(
@@ -1804,8 +1865,9 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
         domain_cov: m.domain_cov,
         domain_group: env.domain_group,
         non_gap_cols: m.non_gap_cols,
-        first_q_col: m.first_q_col,
-        last_q_col: m.last_q_col,
+        aligned_query_span: m.aligned_query_span,
+        qsc_ungapped: m.qsc_ungapped,
+        qsc_gapped: m.qsc_gapped,
     });
     Ok(())
 }
@@ -1849,8 +1911,7 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         tctx: &tctx,
         dctx,
         seq_dir: &seq_dir,
-        first_seq_id: meta.first_seq_id,
-        domain_span: plan.domain_span_0based,
+        domain_span: plan.domain_span,
         domain_group: Some(plan.domain_group),
     };
     let cap_hint = dctx.q_res.len() + 32;

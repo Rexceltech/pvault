@@ -28,11 +28,11 @@ use self::profile_math::{
     ComputedHmmProfile, FlatProjectedMsa, TemplateDsspTrack, compute_hmm_profile,
 };
 use crate::colabfold::{
-    TarArchiveEntry, clip_a3m_terminal_target_overhangs_in_place,
-    compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
+    TarArchiveEntry, compute_stratified_cluster_quotas, select_coverage_aware_range_ids,
+    select_strided_slice_ids,
 };
 use crate::p3d_join::P3dJoinIndex;
-use crate::reader::export::{VaultExportExt, compute_projected_a3m_cov_and_qid};
+use crate::reader::export::VaultExportExt;
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use core::cmp::Reverse;
 use core::num::NonZeroU16;
@@ -41,8 +41,9 @@ use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
     CompositionBiasMode, ScoringMode, SeqAlignmentOptions, SeqLocalCentroidSpec,
     TargetCompBiasMode, align_query_local_sw_scratch_target, align_query_to_centroid,
-    align_query_to_centroid_with_seq_options, compute_karlin_altschul_stats_with_num_seqs,
-    compute_local_composition_bias, homolog_centroid_len_bounds, with_tls_aligner_scratch,
+    align_query_to_centroid_with_seq_options, clip_a3m_terminal_target_overhangs_in_place,
+    compute_karlin_altschul_stats_with_num_seqs, compute_local_composition_bias,
+    compute_projected_a3m_metrics_ascii, homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, DeltaOp, EmittedRowSpan, P3dChainId, RawClusterMeta, Residue, SeqHash64, SeqId,
@@ -380,8 +381,9 @@ fn project_cluster_members_into_msa<S: VaultStorage>(
             template_len,
             raw_span,
         );
-        let (qcov, qid) = compute_projected_a3m_cov_and_qid(&msa.master_seq, &scratch_row);
-        if qid < TEMPLATE_HOMOLOG_MIN_PCT_ID || qcov < TEMPLATE_HOMOLOG_MIN_COV_PCT {
+        let metrics = compute_projected_a3m_metrics_ascii(&msa.master_seq, &scratch_row, None);
+        if metrics.qid < TEMPLATE_HOMOLOG_MIN_PCT_ID || metrics.qcov < TEMPLATE_HOMOLOG_MIN_COV_PCT
+        {
             continue;
         }
         let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);

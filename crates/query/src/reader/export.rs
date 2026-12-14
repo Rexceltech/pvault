@@ -1932,7 +1932,7 @@ fn export_query_projected_slab<S: VaultStorage>(
                 let (_, raw_row_span) =
                     reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut slab.buf)?;
                 let effective_window_len = cols.map_or(query.len(), QueryColSpan0::len);
-                let row_span = crate::colabfold::clip_a3m_terminal_target_overhangs_in_place(
+                let row_span = pvault_core::search::clip_a3m_terminal_target_overhangs_in_place(
                     &mut slab.buf,
                     seq_start,
                     effective_window_len,
@@ -2947,39 +2947,6 @@ pub fn select_coverage_aware_range_ids<S: VaultStorage>(
     }
 
     selected
-}
-
-/// Evaluates exact `(query_coverage_pct, query_identity_pct)` for a projected `.a3m` row against `query_ascii`.
-#[inline]
-#[must_use]
-pub(crate) fn compute_projected_a3m_cov_and_qid(query_ascii: &[u8], a3m_ascii: &[u8]) -> (u8, u8) {
-    let q_len = query_ascii.len();
-    if q_len == 0 {
-        return (0, 0);
-    }
-    let mut q_idx = 0usize;
-    let mut non_gap = 0usize;
-    let mut identical = 0usize;
-    for &b in a3m_ascii {
-        if b.is_ascii_lowercase() {
-            continue;
-        }
-        if q_idx >= q_len {
-            break;
-        }
-        if b != b'-' && b != b'.' && b != b'X' {
-            non_gap += 1;
-            if b.to_ascii_uppercase() == query_ascii[q_idx] {
-                identical += 1;
-            }
-        }
-        q_idx += 1;
-    }
-    let qcov = u8::try_from(((non_gap * 100) / q_len).min(100)).unwrap_or(100);
-    let qid = non_gap.checked_div(1).filter(|&n| n > 0).map_or(0, |n| {
-        u8::try_from(((identical * 100) / n).min(100)).unwrap_or(100)
-    });
-    (qcov, qid)
 }
 
 #[cfg(test)]

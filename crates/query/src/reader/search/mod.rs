@@ -1,6 +1,7 @@
 //! Homology Search, Prosite Scan, & Metadata Facet Filtering (`pvault_query::reader::search`).
 
 pub(crate) mod dp_refine;
+mod evalue_policy;
 mod prefilter;
 
 #[cfg(test)]
@@ -22,7 +23,6 @@ use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
     KarlinAltschulStats, LocalSwPass1Profile, ScoringMode, StripedLocalSwPssmI16,
     TargetCompBiasMode, compute_local_composition_bias, homolog_centroid_len_bounds,
-    min_raw_score_for_e_value_with_num_seqs,
 };
 use pvault_core::simd::{MAX_I16_SCORE_ONLY_DP_LEN, StripedLocalSwProfileI32};
 use pvault_core::types::{
@@ -43,17 +43,6 @@ pub(super) const SHORTLIST_CAP_GIANT_PASS1: usize = 512;
 pub(super) const SHORTLIST_CAP_GIANT_SPARSE_PASS2: usize = 1_024;
 pub(super) const SHORTLIST_CAP_ULTRA_GIANT_PASS1: usize = 256;
 pub(super) const SHORTLIST_CAP_ULTRA_GIANT_SPARSE_PASS2: usize = 512;
-pub(super) const ORPHAN_FALLBACK_TOP_K_STANDARD: usize = 512;
-pub(super) const ORPHAN_FALLBACK_TOP_K_GIANT: usize = 256;
-pub(super) const ORPHAN_FALLBACK_TOP_K_ULTRA_GIANT: usize = 128;
-pub(super) const ORPHAN_FALLBACK_MIN_QUERY_LEN: usize = 20;
-pub(super) const ORPHAN_FALLBACK_MAX_MIN_PCT_ID: u8 = 50;
-pub(super) const ORPHAN_FALLBACK_RANGE_A_HIT_CEILING: usize = 32;
-pub(super) const ORPHAN_FALLBACK_SPARSE_MEMBER_HIT_CEILING: usize = 256;
-pub(super) const ORPHAN_FALLBACK_SPARSE_MEMBER_CEILING: u32 = 3_000;
-pub(super) const ORPHAN_FALLBACK_RANGE_B_HIT_CEILING: usize = 8;
-pub(super) const ORPHAN_FALLBACK_MIN_DIAG_SCORE: u16 = 22;
-pub(super) const ORPHAN_FALLBACK_MAX_E_VALUE: f64 = PASS2_DEEP_TWILIGHT_MAX_E_VALUE;
 
 /// Closed length-tier ADT bounding Pass-1 and Pass-2 DP shortlist budgets on giant (`> 2,048 aa`)
 /// queries while preserving `<= 2,048 aa` sensitivity unchanged (`INV-GIANT-QUERY-CAP-4`).
@@ -109,9 +98,9 @@ impl GiantQueryBudgetTier {
     #[must_use]
     pub const fn orphan_fallback_top_k(self) -> usize {
         match self {
-            Self::StandardLe2048 => ORPHAN_FALLBACK_TOP_K_STANDARD,
-            Self::Long2049To4096 => ORPHAN_FALLBACK_TOP_K_GIANT,
-            Self::UltraLongGt4096 => ORPHAN_FALLBACK_TOP_K_ULTRA_GIANT,
+            Self::StandardLe2048 => 512,
+            Self::Long2049To4096 => 256,
+            Self::UltraLongGt4096 => 128,
         }
     }
 }
@@ -675,11 +664,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
     #[inline]
     pub(super) fn effective_host_max_ev(&self) -> f64 {
-        self.params
-            .max_e_value
-            .map_or(EXCISED_HOST_MAX_E_VALUE, |u| {
-                u.get().min(EXCISED_HOST_MAX_E_VALUE)
-            })
+        evalue_policy::Pass2EValuePolicy::effective_host_cap_for(self.params.max_e_value)
     }
 
     /// Enforces the uniform host-containment quality & E-value gate on any widened host hit
@@ -757,107 +742,20 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     }
 
     #[inline]
-    pub(super) fn min_pass1_score_for_len(&self, centroid_len: u16) -> i32 {
-        if self.is_widened_host_centroid(centroid_len) {
-            return min_raw_score_for_e_value_with_num_seqs(
-                self.full_query_len_u16,
-                centroid_len,
-                self.db_total_residues,
-                self.db_num_seqs,
-                self.effective_host_max_ev(),
-            )
-            .max(1);
+    fn evalue_policy(&self) -> evalue_policy::Pass2EValuePolicy {
+        evalue_policy::Pass2EValuePolicy {
+            full_query_len: self.full_query_len,
+            full_query_len_u16: self.full_query_len_u16,
+            min_pct_id: self.params.min_pct_id,
+            pass_mode: self.params.pass_mode,
+            user_max_e_value: self.params.max_e_value,
+            widened_host_max_e_value: self
+                .active_host_containment
+                .map(|_| self.effective_host_max_ev()),
+            native_max_centroid_len: self.native_max_centroid_len,
+            db_total_residues: self.db_total_residues,
+            db_num_seqs: self.db_num_seqs,
         }
-        if let Some(max_ev) = self.params.max_e_value {
-            let ev_floor = min_raw_score_for_e_value_with_num_seqs(
-                self.full_query_len_u16,
-                centroid_len,
-                self.db_total_residues,
-                self.db_num_seqs,
-                max_ev.get(),
-            );
-            if self.params.min_pct_id > 0 {
-                return ev_floor.max(1);
-            }
-            return ev_floor;
-        }
-        if self.params.min_pct_id == 0 {
-            return i32::MIN;
-        }
-        if self.full_query_len < 40 {
-            return 1;
-        }
-        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
-            self.full_query_len_u16,
-            centroid_len,
-            self.db_total_residues,
-            self.db_num_seqs,
-            PASS2_TWILIGHT_MAX_E_VALUE,
-        );
-        ev_floor.max(1)
-    }
-
-    #[inline]
-    pub(super) fn orphan_effective_ev_cap(&self) -> f64 {
-        self.params
-            .max_e_value
-            .map_or(ORPHAN_FALLBACK_MAX_E_VALUE, |u| {
-                u.get().min(ORPHAN_FALLBACK_MAX_E_VALUE)
-            })
-    }
-
-    #[inline]
-    fn min_pass2_score_for_len(
-        &self,
-        centroid_len: u16,
-        policy: prefilter::TwilightAcceptancePolicy,
-    ) -> i32 {
-        if self.is_widened_host_centroid(centroid_len) {
-            return min_raw_score_for_e_value_with_num_seqs(
-                self.full_query_len_u16,
-                centroid_len,
-                self.db_total_residues,
-                self.db_num_seqs,
-                self.effective_host_max_ev(),
-            )
-            .max(1);
-        }
-        if matches!(
-            policy,
-            prefilter::TwilightAcceptancePolicy::OrphanCentroidSweep
-        ) {
-            return min_raw_score_for_e_value_with_num_seqs(
-                self.full_query_len_u16,
-                centroid_len,
-                self.db_total_residues,
-                self.db_num_seqs,
-                self.orphan_effective_ev_cap(),
-            )
-            .max(1);
-        }
-        if let Some(user_max_ev) = self.params.max_e_value {
-            return min_raw_score_for_e_value_with_num_seqs(
-                self.full_query_len_u16,
-                centroid_len,
-                self.db_total_residues,
-                self.db_num_seqs,
-                user_max_ev.get(),
-            )
-            .max(1);
-        }
-        let max_possible_ev = if self.full_query_len < 40 {
-            PASS2_SHORT_QUERY_MAX_E_VALUE
-        } else {
-            PASS2_TWILIGHT_MAX_E_VALUE
-        };
-        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
-            self.full_query_len_u16,
-            centroid_len,
-            self.db_total_residues,
-            self.db_num_seqs,
-            max_possible_ev,
-        );
-        ev_floor.max(1)
     }
 
     #[inline]
