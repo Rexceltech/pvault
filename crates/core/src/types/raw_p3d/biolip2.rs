@@ -209,11 +209,12 @@ pub const WATER_AND_UNKNOWN_CCD_CODES: [CofactorCode; 7] = [
 /// Sorted `.rodata` table of wwPDB CCD polymer terminal capping groups (`ACE` N-terminal acetyl,
 /// `FOR` N-terminal formyl, `NH2` C-terminal amide, `NME` C-terminal N-methylamide; `INV-W1B-COFACTOR-MOTIF-7`).
 ///
-/// Kept strictly orthogonal to [`BIOLIP2_ARTIFACT_CODES`] and
-/// [`CofactorCode::is_crystallographic_solvent_or_buffer`] (matching [`COVALENT_GLYCAN_CCD_CODES`])
-/// so Oracle 8 `BioLiP2` artifact auditing remains invariant while ingest (`from_hetatm_comp_id`)
-/// and runtime biological-cofactor boundaries (`is_non_biological_hetatm` / `classify_cofactor`)
-/// exclude terminal caps cleanly without requiring `.p3d` re-ingestion.
+/// Strictly disjoint from [`ENDOGENOUS_SUBSTRATE_CCD_CODES`], [`COVALENT_GLYCAN_CCD_CODES`],
+/// [`STANDARD_AND_D_AA_CCD_CODES`], and [`WATER_AND_UNKNOWN_CCD_CODES`]. `ACE` and `FOR` also
+/// appear verbatim in [`BIOLIP2_ARTIFACT_CODES`] (`463`-code `BioLiP2` Oracle 8 table), while
+/// `NH2` and `NME` do not; [`CofactorCode::chemical_role`] checks [`CofactorCode::is_polymer_terminal_cap`]
+/// ahead of [`CofactorCode::is_crystallographic_solvent_or_buffer`] so all four terminal caps route
+/// unambiguously to [`CcdChemicalRole::PolymerTerminalCap`] without altering Oracle 8 solvent invariance.
 pub const POLYMER_TERMINAL_CAP_CCD_CODES: [CofactorCode; 4] = [
     CofactorCode::from_ascii_const(b"ACE"),
     CofactorCode::from_ascii_const(b"FOR"),
@@ -221,14 +222,24 @@ pub const POLYMER_TERMINAL_CAP_CCD_CODES: [CofactorCode; 4] = [
     CofactorCode::from_ascii_const(b"NME"),
 ];
 
-/// Sorted `.rodata` table of canonical covalent post-translational N-/O-glycan monosaccharide CCD
-/// codes (`INV-D2-PDB-HOLO-COORDINATION-4`).
+/// Sorted `.rodata` table of non-`BioLiP2` obligate covalent O-glycan monosaccharide CCD codes
+/// (`XYP` $\beta$-D-xylopyranose; `INV-D2-PDB-HOLO-COORDINATION-4`, `INV-W1B-CCD-ORTHOGONALITY-4`).
 ///
-/// Kept strictly orthogonal to [`BIOLIP2_ARTIFACT_CODES`] and [`ENDOGENOUS_SUBSTRATE_CCD_CODES`]
-/// so `BioLiP2` artifact classification remains bit-identical while `holo_propagate` excludes
-/// covalently attached glycoprotein sugars from rescuing crystallographic cations or emitting
-/// organic cofactor hints.
-pub const COVALENT_GLYCAN_CCD_CODES: [CofactorCode; 12] = [
+/// Strictly disjoint from [`BIOLIP2_ARTIFACT_CODES`] (which already excludes the obligate N-/O-glycan
+/// core anchors `NAG`, `NDG`, `NGA`), [`ENDOGENOUS_SUBSTRATE_CCD_CODES`],
+/// [`POLYMER_TERMINAL_CAP_CCD_CODES`], [`STANDARD_AND_D_AA_CCD_CODES`], and
+/// [`WATER_AND_UNKNOWN_CCD_CODES`].
+pub const COVALENT_GLYCAN_CCD_CODES: [CofactorCode; 1] = [CofactorCode::from_ascii_const(b"XYP")];
+
+/// Sorted `.rodata` table of dual-role monosaccharide CCD codes that act as both genuine free
+/// physiological enzyme/lectin substrates (strict subset of [`ENDOGENOUS_SUBSTRATE_CCD_CODES`]) and
+/// distal branches of eukaryotic covalent N-/O-glycans (`INV-W1B-CCD-ORTHOGONALITY-4`).
+///
+/// Strictly disjoint from [`BIOLIP2_ARTIFACT_CODES`] and [`COVALENT_GLYCAN_CCD_CODES`]. Bare-code
+/// callers lacking `PV3DCOF2` 3D chemistry conservatively exclude these via
+/// [`CofactorCode::is_covalent_glycan_monosaccharide`], whereas 3D chemistry-aware evaluators gate
+/// them via [`CofactorCode::is_potential_glycan_sugar`] + non-covalent pocket/sequon/tree verification.
+pub const POTENTIAL_GLYCAN_SUGAR_CCD_CODES: [CofactorCode; 8] = [
     CofactorCode::from_ascii_const(b"BGC"),
     CofactorCode::from_ascii_const(b"BMA"),
     CofactorCode::from_ascii_const(b"FUC"),
@@ -236,11 +247,7 @@ pub const COVALENT_GLYCAN_CCD_CODES: [CofactorCode; 12] = [
     CofactorCode::from_ascii_const(b"GLA"),
     CofactorCode::from_ascii_const(b"GLC"),
     CofactorCode::from_ascii_const(b"MAN"),
-    CofactorCode::from_ascii_const(b"NAG"),
-    CofactorCode::from_ascii_const(b"NDG"),
-    CofactorCode::from_ascii_const(b"NGA"),
     CofactorCode::from_ascii_const(b"SIA"),
-    CofactorCode::from_ascii_const(b"XYP"),
 ];
 
 /// Exact canonical sorted 463-code `BioLiP2` crystallographic solvent/buffer/detergent/artifact CCD table

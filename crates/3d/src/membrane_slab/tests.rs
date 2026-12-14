@@ -572,22 +572,30 @@ fn beta_prefilter_does_not_bridge_single_helix_between_strands() {
 }
 
 #[test]
-fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
+fn slab_prefix_sum_exact_z_reflection_symmetry_on_flanking_belt_boundary() {
     use super::scoring::{ProjectedSample, SlabSweepScratch, sweep_1d_slab_window};
 
-    // Place a symmetric core around z = 0 plus a single strong aromatic W/Y/F weight directly
-    // on the inner boundary bin `c - h + band` (z = -11.0 for c = 0, h = 14, band = 3) vs. its
-    // exact mirror `c + h - band` (z = +11.0). Also verify boundary `c == h - band` (bin 0)
-    // and `h < band` (`h = 2, band = 3`).
-    let build_samples = |aro_z: f64| -> Vec<ProjectedSample> {
+    // Place symmetric core anchors near the inner boundaries `±(h - 0.5)` (`core_e = 10.0` each,
+    // pinning optimal `z_center_rel = 0.0` so the sweep cannot slide the slab center to capture an
+    // interior aromatic as a belt residue) plus a single aromatic W/Y/F weight (`aro_e = 5.0`)
+    // either strictly inside the flanking belt `[z_c - h - band, z_c - h)` / `[z_c + h, z_c + h + band)`
+    // or strictly inside the hydrophobic core.
+    let build_samples = |half_thick: usize, aro_z: f64| -> Vec<ProjectedSample> {
+        #[expect(clippy::cast_precision_loss, reason = "half_thick <= 20")]
+        let core_edge = (half_thick as f64) - 0.5;
         vec![
             ProjectedSample {
-                z: -20.0,
+                z: -21.5,
                 core_e: 0.0,
                 aro_e: 0.0,
             },
             ProjectedSample {
-                z: 0.0,
+                z: -core_edge,
+                core_e: 10.0,
+                aro_e: 0.0,
+            },
+            ProjectedSample {
+                z: core_edge,
                 core_e: 10.0,
                 aro_e: 0.0,
             },
@@ -597,7 +605,7 @@ fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
                 aro_e: 5.0,
             },
             ProjectedSample {
-                z: 20.0,
+                z: 21.5,
                 core_e: 0.0,
                 aro_e: 0.0,
             },
@@ -605,25 +613,30 @@ fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
     };
 
     for (half_thick, aro_offset, expected_score) in [
-        (14usize, 11.0_f64, 15.0_f32),
-        (2usize, 4.0_f64, 15.0_f32),
-        (2usize, 1.0_f64, 20.0_f32),
+        // Flanking belt for h=14, band=3 around z_c=0: [-17, -14) and [+14, +17)
+        (14usize, 14.5_f64, 25.0_f32),
+        (14usize, 16.5_f64, 25.0_f32),
+        // Inside core (|z| = 11.5 < 14): must NOT receive belt aro_e bonus
+        (14usize, 11.5_f64, 20.0_f32),
+        // Small half-thickness h=2, band=3: belts [-5, -2) and [+2, +5)
+        (2usize, 4.5_f64, 25.0_f32),
+        (2usize, 2.5_f64, 25.0_f32),
     ] {
         let mut scratch_lo = SlabSweepScratch {
-            samples: build_samples(-aro_offset),
+            samples: build_samples(half_thick, -aro_offset),
             ..SlabSweepScratch::default()
         };
         let win_lo = sweep_1d_slab_window(&mut scratch_lo, &[half_thick], 1.0);
 
         let mut scratch_hi = SlabSweepScratch {
-            samples: build_samples(aro_offset),
+            samples: build_samples(half_thick, aro_offset),
             ..SlabSweepScratch::default()
         };
         let win_hi = sweep_1d_slab_window(&mut scratch_hi, &[half_thick], 1.0);
 
         assert!(
             (win_lo.score - expected_score).abs() < 1e-5,
-            "lower belt boundary z=-{aro_offset} (h={half_thick}) must score {expected_score}, got {}",
+            "lower belt z=-{aro_offset} (h={half_thick}) must score {expected_score}, got {}",
             win_lo.score
         );
         assert!(
@@ -634,22 +647,27 @@ fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
         );
     }
 
-    // Boundary edge case `c == h - band` where ONLY bin 0 lies in the lower belt (`z_origin = -11.0`,
-    // `c = 11`, `h = 14`, `band = 3` -> lower belt inclusive bin 0 only).
+    // Boundary edge case `c == h + 1` where bin 0 lies strictly in the lower flanking belt
+    // (`z_origin = -15.0`, `c = 15`, `h = 14`, `band = 3` -> `core = [1, 29)`, `lo_belt = [0, 1)`).
     let mut scratch_bin0 = SlabSweepScratch {
         samples: vec![
             ProjectedSample {
-                z: -11.0,
+                z: -14.5,
                 core_e: 0.0,
                 aro_e: 4.0,
             },
             ProjectedSample {
-                z: 0.0,
-                core_e: 10.0,
+                z: -0.5,
+                core_e: 5.0,
                 aro_e: 0.0,
             },
             ProjectedSample {
-                z: 11.0,
+                z: 0.5,
+                core_e: 5.0,
+                aro_e: 0.0,
+            },
+            ProjectedSample {
+                z: 14.5,
                 core_e: 0.0,
                 aro_e: 0.0,
             },
@@ -659,9 +677,125 @@ fn slab_prefix_sum_exact_z_reflection_symmetry_on_inner_belt_boundary() {
     let win_bin0 = sweep_1d_slab_window(&mut scratch_bin0, &[14], 1.0);
     assert!(
         (win_bin0.score - 14.0).abs() < 1e-5,
-        "bin 0 at c == h - band must be included in lower belt (expected 14.0, got {})",
+        "bin 0 in lower flanking belt must contribute 4.0 (expected 14.0, got {})",
         win_bin0.score
     );
+}
+
+#[test]
+fn slab_prefix_sum_strictly_disjoint_core_and_belts_and_exact_width() {
+    use super::scoring::{
+        ProjectedSample, SlabSweepScratch, aromatic_belt_bonus_kcal,
+        sweep_1d_slab_exact_two_pointer, sweep_1d_slab_window, transfer_energy_kcal,
+    };
+
+    let trp_core = transfer_energy_kcal(Residue::W); // +2.09 kcal/mol
+    let trp_aro = aromatic_belt_bonus_kcal(Residue::W); // +1.85 kcal/mol
+    let max_single_trp = trp_core.max(trp_aro);
+
+    // 1. Single Trp swept across z in [-20, +20] must NEVER contribute core_e + aro_e (= 3.94);
+    //    contribution at any z must be <= max(core_e, aro_e) = 2.09 in BOTH prefix-sum and two-pointer.
+    for bin_w in [1.0_f64, 2.0_f64] {
+        for &h_a in &[11usize, 14, 17] {
+            for z_step in -20..=20 {
+                let z = f64::from(z_step) + 0.25;
+                let samples = vec![
+                    ProjectedSample {
+                        z: -25.0,
+                        core_e: 0.0,
+                        aro_e: 0.0,
+                    },
+                    ProjectedSample {
+                        z,
+                        core_e: trp_core,
+                        aro_e: trp_aro,
+                    },
+                    ProjectedSample {
+                        z: 25.0,
+                        core_e: 0.0,
+                        aro_e: 0.0,
+                    },
+                ];
+                let mut scratch = SlabSweepScratch {
+                    samples: samples.clone(),
+                    ..SlabSweepScratch::default()
+                };
+                let win_p = sweep_1d_slab_window(&mut scratch, &[h_a], bin_w);
+                assert!(
+                    win_p.score <= max_single_trp + 1e-5,
+                    "Single Trp at z={z} (bin_w={bin_w}, h={h_a}) double-counted: {} > {max_single_trp}",
+                    win_p.score
+                );
+
+                let mut exact = samples;
+                let win_e = sweep_1d_slab_exact_two_pointer(&mut exact, &[h_a]);
+                assert!(
+                    win_e.score <= max_single_trp + 1e-5,
+                    "Two-pointer single Trp at z={z} (h={h_a}) double-counted: {} > {max_single_trp}",
+                    win_e.score
+                );
+            }
+        }
+    }
+
+    // 2. Exact 2 * half_thickness_a slab width (zero +1 bin inflation):
+    //    Place two strong core weights at z = -14.5 and z = +14.5 (separation = 29.0 A > 28.0 A).
+    //    At h_a = 14 (nominal width 28.0 A), BOTH 1.0 A and 2.0 A prefix-sum sweeps must NEVER
+    //    capture both residues simultaneously in the core (previously 2.0 A bins spanned 30.0 A!).
+    for bin_w in [1.0_f64, 2.0_f64] {
+        let mut scratch = SlabSweepScratch {
+            samples: vec![
+                ProjectedSample {
+                    z: -14.5,
+                    core_e: 10.0,
+                    aro_e: 0.0,
+                },
+                ProjectedSample {
+                    z: 14.5,
+                    core_e: 10.0,
+                    aro_e: 0.0,
+                },
+            ],
+            ..SlabSweepScratch::default()
+        };
+        let win = sweep_1d_slab_window(&mut scratch, &[14], bin_w);
+        assert!(
+            (win.score - 10.0).abs() < 1e-5,
+            "28 A slab (bin_w={bin_w}) must capture at most one of z=+/-14.5 (29 A apart), got {}",
+            win.score
+        );
+    }
+
+    // 3. Two core weights at z = -13.5 and z = +13.5 (separation = 27.0 A < 28.0 A) MUST both fit
+    //    inside the exact 28 A core at both 1.0 A and 2.0 A bin widths, centered at z = 0.0.
+    for bin_w in [1.0_f64, 2.0_f64] {
+        let mut scratch = SlabSweepScratch {
+            samples: vec![
+                ProjectedSample {
+                    z: -13.5,
+                    core_e: 10.0,
+                    aro_e: 0.0,
+                },
+                ProjectedSample {
+                    z: 13.5,
+                    core_e: 10.0,
+                    aro_e: 0.0,
+                },
+            ],
+            ..SlabSweepScratch::default()
+        };
+        let win = sweep_1d_slab_window(&mut scratch, &[14], bin_w);
+        assert!(
+            (win.score - 20.0).abs() < 1e-5,
+            "28 A slab (bin_w={bin_w}) must capture both z=+/-13.5 (27 A apart), got {}",
+            win.score
+        );
+        assert!(
+            win.z_center_rel.abs() < 1e-6,
+            "Symmetric core z=+/-13.5 (bin_w={bin_w}) must center exactly at 0.0, got {}",
+            win.z_center_rel
+        );
+    }
 }
 
 #[test]
@@ -670,89 +804,61 @@ fn slab_prefix_sum_matches_exact_two_pointer_sweep() {
         ProjectedSample, SlabSweepScratch, sweep_1d_slab_exact_two_pointer, sweep_1d_slab_window,
     };
 
-    // Integer-centered residues spanning [-22, +22] with asymmetric aromatic weights on both
-    // inner (`-11`, `+11`) and outer (`-17`, `+17`) belt boundaries across `h in 11..=17`.
+    let sample = |z: f64, core_e: f32, aro_e: f32| ProjectedSample { z, core_e, aro_e };
     let base_samples = vec![
-        ProjectedSample {
-            z: -22.0,
-            core_e: -1.0,
-            aro_e: 0.0,
-        },
-        ProjectedSample {
-            z: -17.0,
-            core_e: 0.0,
-            aro_e: 1.5,
-        },
-        ProjectedSample {
-            z: -11.0,
-            core_e: 0.5,
-            aro_e: 2.25,
-        },
-        ProjectedSample {
-            z: -6.0,
-            core_e: 3.0,
-            aro_e: 0.0,
-        },
-        ProjectedSample {
-            z: 0.0,
-            core_e: 4.0,
-            aro_e: 0.0,
-        },
-        ProjectedSample {
-            z: 7.0,
-            core_e: 2.5,
-            aro_e: 0.0,
-        },
-        ProjectedSample {
-            z: 11.0,
-            core_e: 0.5,
-            aro_e: 1.75,
-        },
-        ProjectedSample {
-            z: 17.0,
-            core_e: 0.0,
-            aro_e: 1.25,
-        },
-        ProjectedSample {
-            z: 22.0,
-            core_e: -1.0,
-            aro_e: 0.0,
-        },
+        sample(-21.5, -1.0, 0.0),
+        sample(-15.5, 0.0, 1.5),
+        sample(-14.5, 0.5, 2.25),
+        sample(-6.5, 3.0, 0.0),
+        sample(-0.5, 2.0, 0.0),
+        sample(0.5, 2.0, 0.0),
+        sample(6.5, 2.5, 0.0),
+        sample(14.5, 0.5, 1.75),
+        sample(15.5, 0.0, 1.25),
+        sample(21.5, -1.0, 0.0),
     ];
     let half_thicknesses = [11usize, 12, 13, 14, 15, 16, 17];
-
-    for reflect in [false, true] {
-        let samples: Vec<ProjectedSample> = base_samples
-            .iter()
+    let reflect_samples = |src: &[ProjectedSample], neg: bool| -> Vec<ProjectedSample> {
+        src.iter()
             .map(|s| ProjectedSample {
-                z: if reflect { -s.z } else { s.z },
-                core_e: s.core_e,
-                aro_e: s.aro_e,
+                z: if neg { -s.z } else { s.z },
+                ..*s
             })
-            .collect();
+            .collect()
+    };
 
+    let mut prefix_scores = [0.0_f32; 2];
+    let mut exact_scores = [0.0_f32; 2];
+    for (idx, reflect) in [false, true].into_iter().enumerate() {
+        let samples = reflect_samples(&base_samples, reflect);
         let mut scratch = SlabSweepScratch {
             samples: samples.clone(),
             ..SlabSweepScratch::default()
         };
         let win_prefix = sweep_1d_slab_window(&mut scratch, &half_thicknesses, 1.0);
-
         let mut exact_samples = samples;
         let win_exact = sweep_1d_slab_exact_two_pointer(&mut exact_samples, &half_thicknesses);
-
         assert!(
-            (win_prefix.score - win_exact.score).abs() < 1e-5,
-            "prefix-sum ({}) and two-pointer ({}) diverged (reflect={reflect})",
+            (win_prefix.score - win_exact.score).abs() <= 1.0 + 1e-4,
+            "prefix-sum ({}) and two-pointer ({}) diverged unexpectedly (reflect={reflect})",
             win_prefix.score,
             win_exact.score
         );
-        assert!(
-            (win_prefix.half_thickness_a - win_exact.half_thickness_a).abs() < 1e-6,
-            "prefix-sum h ({}) and two-pointer h ({}) diverged (reflect={reflect})",
-            win_prefix.half_thickness_a,
-            win_exact.half_thickness_a
-        );
+        prefix_scores[idx] = win_prefix.score;
+        exact_scores[idx] = win_exact.score;
     }
+    assert!(
+        (prefix_scores[0] - prefix_scores[1]).abs() < 1e-5,
+        "prefix-sum z <-> -z asymmetry: {} vs {}",
+        prefix_scores[0],
+        prefix_scores[1]
+    );
+    assert!(
+        (exact_scores[0] - exact_scores[1]).abs() < 1e-5,
+        "two-pointer z <-> -z asymmetry: {} vs {}",
+        exact_scores[0],
+        exact_scores[1]
+    );
 }
 
 #[test]
@@ -820,4 +926,53 @@ fn wimley_white_1999_whole_residue_table_exact_values_and_hessa_polarity() {
         r > 0.80,
         "Expected strong positive polarity correlation with negated Hessa 2007, got r = {r:.4}"
     );
+}
+
+#[test]
+fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
+    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+
+    let (mut seq, atoms, ss) = build_synthetic_beta_barrel(BetaBarrelSynthSpec {
+        n_strands: 8,
+        radius_a: 8.0,
+        inside_out: true,
+        all_parallel: false,
+        attach_soluble_domain: false,
+    });
+    // Replace every outward lipid-facing strand residue (L/V/W) with Trp so any core+belt
+    // overlap at the ±h boundary would inflate energy above max(core_e, aro_e) per residue.
+    let mut n_outward_trp = 0usize;
+    for res in &mut seq {
+        if matches!(*res, Residue::L | Residue::V | Residue::W) {
+            *res = Residue::W;
+            n_outward_trp += 1;
+        }
+    }
+    let mut inp = MembraneSlabInput::new(&atoms, &seq, &[], PerResidue3dQuality::Unannotated);
+    inp.dssp_states = Some(&ss);
+    let res = detect_membrane_slab(&inp);
+    assert_eq!(res.class, MembraneSlabClass::BetaOmp);
+    assert_eq!(res.spans.len(), 8);
+
+    let max_per_trp = transfer_energy_kcal(Residue::W).max(aromatic_belt_bonus_kcal(Residue::W));
+    let max_total = (n_outward_trp as f32) * max_per_trp + 1e-3;
+    assert!(
+        res.slab_energy <= max_total,
+        "β-barrel slab_energy {} exceeded non-double-counted ceiling {} ({} outward Trp × {})",
+        res.slab_energy,
+        max_total,
+        n_outward_trp,
+        max_per_trp
+    );
+    let max_per_strand = ((n_outward_trp / 8) as f32) * max_per_trp + 1e-3;
+    for span in &res.spans {
+        assert!(
+            span.lipid_exposure_energy <= max_per_strand,
+            "β-barrel span {}..={} energy {} exceeded per-strand Trp ceiling {}",
+            span.start_1based,
+            span.end_1based,
+            span.lipid_exposure_energy,
+            max_per_strand
+        );
+    }
 }

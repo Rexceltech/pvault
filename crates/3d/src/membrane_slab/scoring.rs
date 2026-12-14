@@ -11,12 +11,14 @@ use pvault_core::types::Residue;
 /// $O(M \log M)$ two-pointer sliding-window sweep.
 pub(crate) const MAX_HIST_BINS: usize = 2_048;
 
-/// Half-width (`3.0 Å`) of the twin phospholipid headgroup aromatic-belt zones centered at
-/// `z_center ± half_thickness` (`Lomize et al. 2022 PPM 3.0`; `Ulmschneider et al. 2005`).
+/// Width (`3.0 Å`) of each flanking phospholipid headgroup aromatic-belt zone positioned
+/// strictly outside the hydrophobic core `[z_center - half_thickness - band, z_center - half_thickness)`
+/// and `(z_center + half_thickness, z_center + half_thickness + band]`
+/// (`Lomize et al. 2022 PPM 3.0`; `Ulmschneider et al. 2005`; `INV-W1B-SLAB-DISJOINT-1`).
 pub(crate) const AROMATIC_BELT_HALF_BAND_A: f64 = 3.0;
 
 /// Number of deterministic coarse Fibonacci upper-hemisphere normals for Branch A (`α-TM`).
-/// Max nearest-neighbor angular radius $\approx 6.8^\circ$, refined by `[5.0°, 1.8°, 0.6°]` to `< 0.6°`.
+/// Max nearest-neighbor angular radius $\approx 6.8^\circ$, refined by `[4.5°, 1.0°]` to `< 1.0°`.
 pub(crate) const COARSE_ALPHA_HEMI_DIRS: usize = 64;
 
 /// Number of deterministic coarse Fibonacci upper-hemisphere normals for Branch B (`β-OMP`),
@@ -58,7 +60,8 @@ const TRANSFER_ENERGY_KCAL: [f32; 20] = [
 /// Exact whole-residue water-to-POPC bilayer-interface transfer free energies ($-\Delta G_{\text{wif}}$,
 /// kcal/mol, positive = interface-favorable) for aromatic headgroup-belt anchor residues (`F, W, Y`),
 /// verbatim from Wimley & White (1996) *Nat. Struct. Biol.* 3:842–848 Table 1 / White & Wimley (1999)
-/// Table 2, evaluated in twin `±3.0 Å` bands around `z_center ± half_thickness`.
+/// Table 2, evaluated in twin flanking `3.0 Å` bands strictly outside `|z - z_center| <= half_thickness`
+/// (`INV-W1B-SLAB-DISJOINT-1`, zero thermodynamic overlap with core octanol transfer energy).
 ///
 /// Note: The slab classifier uses a residue-level step-function bilayer geometry heuristic rather
 /// than Lomize et al.'s all-atom atomic-solvation-parameter sigmoidal dielectric model (`PPM 3.0`).
@@ -314,15 +317,15 @@ fn scan_prefix_sums(
     for &h_a in half_thicknesses_a {
         let h = (((h_a as f64) / bin_width_a).round() as usize).max(1);
         let h_f32 = h_a as f32;
-        for c in 0..n_bins {
-            let lo = c.saturating_sub(h);
-            let hi = (c + h + 1).min(n_bins);
-            let core = core_pref[hi] - core_pref[lo];
+        for c in 0..=n_bins {
+            let core_lo = c.saturating_sub(h);
+            let core_hi = (c + h).min(n_bins);
+            let core = core_pref[core_hi] - core_pref[core_lo];
 
             let lo_belt_a = c.saturating_sub(h + band);
-            let lo_belt_b = (c + band + 1).saturating_sub(h).min(n_bins);
-            let hi_belt_a = (c + h).saturating_sub(band).min(n_bins);
-            let hi_belt_b = (c + h + band + 1).min(n_bins);
+            let lo_belt_b = core_lo;
+            let hi_belt_a = core_hi;
+            let hi_belt_b = (c + h + band).min(n_bins);
             let aro = (aro_pref[lo_belt_b] - aro_pref[lo_belt_a])
                 + (aro_pref[hi_belt_b] - aro_pref[hi_belt_a]);
 
@@ -332,7 +335,7 @@ fn scan_prefix_sums(
                     && (h_f32 - 14.0).abs() < (best.half_thickness_a - 14.0).abs());
             if better {
                 best = SlabWindow1d {
-                    z_center_rel: z_origin + ((c as f64) + 0.5) * bin_width_a,
+                    z_center_rel: z_origin + (c as f64) * bin_width_a,
                     half_thickness_a: h_f32,
                     score,
                 };
@@ -387,8 +390,8 @@ pub(super) fn sweep_1d_slab_exact_two_pointer(
             }
 
             let l_left = zc - (h + band);
-            let l_right = zc - (h - band);
-            while lb_hi < m && samples[lb_hi].z <= l_right {
+            let l_right = c_left;
+            while lb_hi < m && samples[lb_hi].z < l_right {
                 lb_sum += samples[lb_hi].aro_e;
                 lb_hi += 1;
             }
@@ -397,13 +400,13 @@ pub(super) fn sweep_1d_slab_exact_two_pointer(
                 lb_lo += 1;
             }
 
-            let u_left = zc + (h - band);
+            let u_left = c_right;
             let u_right = zc + (h + band);
             while hb_hi < m && samples[hb_hi].z <= u_right {
                 hb_sum += samples[hb_hi].aro_e;
                 hb_hi += 1;
             }
-            while hb_lo < hb_hi && samples[hb_lo].z < u_left {
+            while hb_lo < hb_hi && samples[hb_lo].z <= u_left {
                 hb_sum -= samples[hb_lo].aro_e;
                 hb_lo += 1;
             }

@@ -905,6 +905,104 @@ fn test_biolip2_463_artifact_table_invariants() {
 }
 
 #[test]
+fn test_ccd_tables_pairwise_orthogonality_and_terminal_cap_role() {
+    // INV-W1B-CCD-ORTHOGONALITY-4: Exhaustive pairwise set-orthogonality and subset invariants
+    // across all static CCD classification tables.
+    assert!(
+        COVALENT_GLYCAN_CCD_CODES.windows(2).all(|w| w[0] < w[1]),
+        "COVALENT_GLYCAN_CCD_CODES must be strictly sorted ascending"
+    );
+    assert!(
+        POTENTIAL_GLYCAN_SUGAR_CCD_CODES
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "POTENTIAL_GLYCAN_SUGAR_CCD_CODES must be strictly sorted ascending"
+    );
+    assert_eq!(BIOLIP2_ARTIFACT_CODES.len(), 463);
+
+    // 1. COVALENT_GLYCAN_CCD_CODES is strictly disjoint from every other table.
+    for code in COVALENT_GLYCAN_CCD_CODES {
+        assert!(BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_err());
+        assert!(WATER_AND_UNKNOWN_CCD_CODES.binary_search(&code).is_err());
+        assert!(POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(&code).is_err());
+        assert!(STANDARD_AND_D_AA_CCD_CODES.binary_search(&code).is_err());
+        assert!(ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&code).is_err());
+        assert!(
+            POTENTIAL_GLYCAN_SUGAR_CCD_CODES
+                .binary_search(&code)
+                .is_err()
+        );
+        assert!(code.is_obligate_covalent_glycan());
+        assert!(!code.is_potential_glycan_sugar());
+        assert!(code.is_covalent_glycan_monosaccharide());
+    }
+
+    // 2. POTENTIAL_GLYCAN_SUGAR_CCD_CODES is a strict subset of ENDOGENOUS_SUBSTRATE_CCD_CODES
+    //    and strictly disjoint from BIOLIP2_ARTIFACT_CODES & COVALENT_GLYCAN_CCD_CODES.
+    for code in POTENTIAL_GLYCAN_SUGAR_CCD_CODES {
+        assert!(
+            ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&code).is_ok(),
+            "{code} must belong to ENDOGENOUS_SUBSTRATE_CCD_CODES"
+        );
+        assert!(BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_err());
+        assert!(COVALENT_GLYCAN_CCD_CODES.binary_search(&code).is_err());
+        assert!(POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(&code).is_err());
+        assert!(STANDARD_AND_D_AA_CCD_CODES.binary_search(&code).is_err());
+        assert!(WATER_AND_UNKNOWN_CCD_CODES.binary_search(&code).is_err());
+        assert!(!code.is_obligate_covalent_glycan());
+        assert!(code.is_potential_glycan_sugar());
+        assert!(code.is_covalent_glycan_monosaccharide());
+    }
+
+    // 3. BioLiP2-listed obligate N-/O-glycan core anchors (NAG, NDG, NGA) remain excluded by
+    //    BIOLIP2_ARTIFACT_CODES AND satisfy is_obligate_covalent_glycan() + is_covalent_glycan_monosaccharide().
+    for core_glycan in ["NAG", "NDG", "NGA"] {
+        let code = CofactorCode::from_ascii_trimmed(core_glycan).expect("valid code");
+        assert!(BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_ok());
+        assert!(code.is_crystallographic_solvent_or_buffer());
+        assert!(code.is_obligate_covalent_glycan());
+        assert!(!code.is_potential_glycan_sugar());
+        assert!(code.is_covalent_glycan_monosaccharide());
+        assert_eq!(code.classify_cofactor(), None);
+    }
+
+    // 4. ENDOGENOUS_SUBSTRATE_CCD_CODES & STANDARD_AND_D_AA_CCD_CODES disjointness.
+    for code in ENDOGENOUS_SUBSTRATE_CCD_CODES {
+        assert!(BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_err());
+        assert!(WATER_AND_UNKNOWN_CCD_CODES.binary_search(&code).is_err());
+        assert!(POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(&code).is_err());
+        assert!(STANDARD_AND_D_AA_CCD_CODES.binary_search(&code).is_err());
+        assert!(COVALENT_GLYCAN_CCD_CODES.binary_search(&code).is_err());
+    }
+    for code in STANDARD_AND_D_AA_CCD_CODES {
+        assert!(BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_err());
+        assert!(WATER_AND_UNKNOWN_CCD_CODES.binary_search(&code).is_err());
+        assert!(POLYMER_TERMINAL_CAP_CCD_CODES.binary_search(&code).is_err());
+        assert!(ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&code).is_err());
+        assert!(COVALENT_GLYCAN_CCD_CODES.binary_search(&code).is_err());
+    }
+
+    // 5. POLYMER_TERMINAL_CAP_CCD_CODES exact intersection with BIOLIP2_ARTIFACT_CODES is {ACE, FOR},
+    //    disjoint from all other tables, and ALL 4 map unambiguously to CcdChemicalRole::PolymerTerminalCap.
+    let mut cap_biolip_overlap: Vec<String> = Vec::new();
+    for code in POLYMER_TERMINAL_CAP_CCD_CODES {
+        assert!(WATER_AND_UNKNOWN_CCD_CODES.binary_search(&code).is_err());
+        assert!(STANDARD_AND_D_AA_CCD_CODES.binary_search(&code).is_err());
+        assert!(ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&code).is_err());
+        assert!(COVALENT_GLYCAN_CCD_CODES.binary_search(&code).is_err());
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::PolymerTerminalCap,
+            "Terminal cap {code} must map unambiguously to CcdChemicalRole::PolymerTerminalCap"
+        );
+        if BIOLIP2_ARTIFACT_CODES.binary_search(&code).is_ok() {
+            cap_biolip_overlap.push(code.as_str().to_owned());
+        }
+    }
+    assert_eq!(cap_biolip_overlap, vec!["ACE", "FOR"]);
+}
+
+#[test]
 fn test_ccd_chemical_role_excludes_standard_d_aa_orthogonally() {
     // Sortedness and disjointness of the static .rodata table (polymer PTMs are excluded at mmCIF
     // ingest time by RM-174 polymer-entity filtering, so no manual COVALENT_PTM_CCD_CODES blocklist).

@@ -18,8 +18,8 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         Some(CanonicalCofactorGroup::Molybdopterin)
     );
     assert!(is_colocalized_molybdopterin_mo_center(code_6mo));
-    assert!(is_organic_non_heme_cofactor(code_pgd));
-    assert!(!is_organic_non_heme_cofactor(code_6mo));
+    assert!(is_metal_coassist_organic_cofactor(code_pgd));
+    assert!(!is_metal_coassist_organic_cofactor(code_6mo));
 
     let mut atoms0 = Vec::new();
     for i in 0..11 {
@@ -51,6 +51,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
         chi_frame: None,
         canon_gaps: &[],
+        glycan_core_sites: &[],
         is_heteromeric_assembly1: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),
@@ -204,6 +205,7 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
         chi_frame: None,
         canon_gaps: &[],
+        glycan_core_sites: &[],
         is_heteromeric_assembly1: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),

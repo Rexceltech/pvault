@@ -3051,3 +3051,338 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
         );
     }
 }
+
+fn build_wave1b_p3d_cof2_fixture(
+    acc: &str,
+    seq: &[Residue],
+    atoms: Vec<BackboneResidueAtoms>,
+    gap_runs: Vec<PolymerGapRun>,
+    bound_cofactors: Vec<CofactorCode>,
+    ligs: Vec<pvault_storage::p3d::P3dLigandContactInput>,
+) -> (
+    tempfile::TempDir,
+    StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    PrecomputedCluster3d,
+) {
+    use pvault_3d::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, SequenceTermini, TaxId};
+    use pvault_storage::p3d::{
+        EnsembleResolutionSource, LocalP3dMmapStorage, P3dChainInput, ResolvedSequenceEnsemble3D,
+        StoredEnsemble3D, StructureVaultWriter,
+    };
+
+    let mut w = StructureVaultWriter::new();
+    let mut frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).expect("frame");
+    frame.gap_runs = gap_runs;
+    let all_contacts: Vec<u16> = ligs
+        .iter()
+        .flat_map(|l| l.contact_positions.iter().copied())
+        .collect();
+    let len_u16 = u16::try_from(seq.len()).expect("len fits u16");
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let p3d_input = P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: "Wave 1B test chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: seq.to_vec(),
+        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(1.75),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 20,
+        col1_worst_quality_q: 20,
+        states_3di,
+        state0_frame: frame.clone(),
+        variants: Vec::new(),
+        bound_cofactors: bound_cofactors.clone(),
+        cofactor_contact_positions: all_contacts.clone(),
+    };
+    w.add_chain_with_ligand_contacts(p3d_input, ligs)
+        .expect("add chain");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("wave1b.p3d");
+    w.finish(&p3d_path).expect("finish");
+    let reader =
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d"))
+            .expect("reader");
+    let cid = reader
+        .resolve_primary_chain_id_for_selector(acc)
+        .expect("cid");
+    let resolved_3d = ResolvedSequenceEnsemble3D {
+        source: EnsembleResolutionSource::LinkedStructureVault { chain_id: cid },
+        structure_source: Some(StructureSource::WwPdb),
+        license: None,
+        chain_residues: seq.to_vec(),
+        ensemble: StoredEnsemble3D {
+            state0: frame,
+            variant_deltas: Vec::new(),
+        },
+        states_3di: None,
+        span: Some(CanonicalSpan0::from_raw(0, len_u16).expect("span")),
+        full_chain_len: Some(len_u16),
+        termini: SequenceTermini::BOTH_INTACT,
+        ref_segments: Vec::new(),
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(1.75),
+        primary_accession: Some(acc.to_owned()),
+        secondary_accession: None,
+        bound_cofactors,
+        cofactor_contact_positions: all_contacts,
+    };
+    let p3d_ctx = PrecomputedCluster3d::new(seq.to_vec(), resolved_3d, atoms);
+    (dir, reader, p3d_ctx)
+}
+
+fn build_wave1b_efhand_atoms(inward_carbonyls: bool) -> Vec<BackboneResidueAtoms> {
+    let mk_atom = |ca: [f32; 3], cb: [f32; 3], c: [f32; 3], o: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c,
+        o,
+        cb,
+    };
+    let mut atoms = Vec::with_capacity(40);
+    let (o1, o2) = if inward_carbonyls {
+        ([0.0, 2.2, 0.0], [0.0, -2.2, 0.0])
+    } else {
+        ([0.0, 5.0, 0.0], [0.0, -5.0, 0.0])
+    };
+    atoms.push(mk_atom(
+        [0.0, 4.2, 0.0],
+        [0.0, 5.5, 0.0],
+        [0.0, 3.6, 0.0],
+        o1,
+    ));
+    atoms.push(mk_atom(
+        [0.0, -4.2, 0.0],
+        [0.0, -5.5, 0.0],
+        [0.0, -3.6, 0.0],
+        o2,
+    ));
+    atoms.push(mk_atom(
+        [-2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [-2.5, 1.0, 0.0],
+        [-2.5, 2.2, 0.0],
+    ));
+    for k in 3..40usize {
+        #[expect(clippy::cast_precision_loss, reason = "k < 40")]
+        let theta = (k as f32) * 0.65;
+        #[expect(clippy::cast_precision_loss, reason = "k < 40")]
+        let z = ((k % 5) as f32 - 2.0) * 2.5;
+        let ca = [6.5 * theta.cos(), 6.5 * theta.sin(), z];
+        atoms.push(mk_atom(
+            ca,
+            [ca[0] * 1.1, ca[1] * 1.1, ca[2]],
+            [ca[0] + 1.0, ca[1], ca[2]],
+            [ca[0] + 1.8, ca[1] + 0.5, ca[2]],
+        ));
+    }
+    atoms
+}
+
+#[test]
+fn wave1b_efhand_backbone_carbonyl_donors_wired_in_holo_propagate_and_excised_site() {
+    use crate::chain_eval::excised_active_site::{
+        ExcisedActiveSiteKind, detect_excised_metal_or_catalytic_sites,
+    };
+    use crate::chain_eval::holo_propagate::{
+        SecretoryRedoxContext, validate_direct_template_cofactors,
+    };
+    use pvault_core::types::{LIGAND_FLAG_HAS_BACKBONE_DONOR, RawLigandChemistryDesc};
+    use pvault_storage::p3d::P3dLigandContactInput;
+
+    let mut seq = vec![Residue::L; 40];
+    seq[0] = Residue::A;
+    seq[1] = Residue::G;
+    seq[2] = Residue::D;
+    let ca_code = CofactorCode::from_ascii_const(b"CA");
+    let ef_chem = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 24,
+        flags: LIGAND_FLAG_HAS_BACKBONE_DONOR,
+        reserved: 0,
+    };
+    let mk_site = |acc: &str, inward: bool, chemistry: RawLigandChemistryDesc| {
+        let lig = P3dLigandContactInput {
+            code: ca_code,
+            chemistry,
+            contact_positions: vec![0, 1, 2],
+        };
+        build_wave1b_p3d_cof2_fixture(
+            acc,
+            &seq,
+            build_wave1b_efhand_atoms(inward),
+            Vec::new(),
+            vec![ca_code],
+            vec![lig],
+        )
+    };
+    let eval = |reader, ctx| {
+        validate_direct_template_cofactors(
+            ctx,
+            Some(reader),
+            &seq,
+            SecretoryRedoxContext::ReducingIntracellular,
+            false,
+        )
+        .verified_cofactors
+    };
+
+    let (_d1, reader_in, ctx_in) = mk_site("1EFH_A", true, ef_chem);
+    assert!(
+        eval(&reader_in, &ctx_in).contains(&ca_code),
+        "EF-hand 1 Asp + 2 convergent backbone C=O Ca2+ site must be verified by holo_propagate"
+    );
+
+    // Outward-pointing C=O negative control and soft-Cys HSAB negative control must be rejected.
+    let (_d2, reader_out, ctx_out) = mk_site("1EFO_A", false, ef_chem);
+    assert!(eval(&reader_out, &ctx_out).is_empty());
+    let soft_cys = RawLigandChemistryDesc {
+        cys_donors: 1,
+        his_asp_glu_donors: 0,
+        ..ef_chem
+    };
+    let (_d3, reader_cys, ctx_cys) = mk_site("1EFC_A", true, soft_cys);
+    assert!(eval(&reader_cys, &ctx_cys).is_empty());
+
+    // Excising the 2 coordinating C=O loop residues (idx 0..=1) while retaining Asp (idx 2)
+    // and core residues 3..40 must fire HoloMetalSite.
+    let excised_seq = &seq[2..];
+    let proj_exc = AtomConstructProjection::from_offset(40, excised_seq.len(), 2, 0, 38);
+    let excised_hits = detect_excised_metal_or_catalytic_sites(
+        Some(&reader_in),
+        &ctx_in,
+        &proj_exc,
+        excised_seq,
+        None,
+    );
+    assert!(
+        excised_hits.iter().any(|h| {
+            h.kind == ExcisedActiveSiteKind::HoloMetalSite
+                && h.site_label == "CA"
+                && h.total_donors == 3
+                && h.retained_donors == 1
+        }),
+        "Excising 2 convergent C=O loop donors from 1 Asp + 2 C=O Ca2+ site must fire HoloMetalSite: {excised_hits:?}"
+    );
+}
+
+fn build_wave1b_sugar_pocket_seq_and_atoms() -> (Vec<Residue>, Vec<BackboneResidueAtoms>) {
+    let mut seq = vec![Residue::L; 40];
+    seq[6] = Residue::N;
+    seq[7] = Residue::A;
+    seq[8] = Residue::T; // gap-broken when PolymerGapRun at idx 7 is supplied
+    seq[34] = Residue::N;
+    seq[35] = Residue::A;
+    seq[36] = Residue::T; // distant polymer-continuous sequon (~18 A from pocket centroid)
+
+    let atoms = (0..40usize)
+        .map(|k| {
+            #[expect(clippy::cast_precision_loss, reason = "k < 40")]
+            let theta = (k as f32) * 0.7;
+            let ca = if k < 4 {
+                [3.5 * theta.cos(), 3.5 * theta.sin(), 0.0]
+            } else if k >= 34 {
+                #[expect(clippy::cast_precision_loss, reason = "k < 40")]
+                let dx = ((k - 34) as f32) * 3.8;
+                [18.0 + dx, 0.0, 0.0]
+            } else {
+                #[expect(clippy::cast_precision_loss, reason = "k < 40")]
+                let z = ((k % 5) as f32 - 2.0) * 2.4;
+                [6.5 * theta.cos(), 6.5 * theta.sin(), z]
+            };
+            BackboneResidueAtoms {
+                n: [ca[0] - 1.2, ca[1], ca[2]],
+                ca,
+                c: [ca[0] + 1.2, ca[1], ca[2]],
+                o: [ca[0] + 2.0, ca[1] + 0.5, ca[2]],
+                cb: [ca[0] * 0.9, ca[1] * 0.9, ca[2]],
+            }
+        })
+        .collect();
+    (seq, atoms)
+}
+
+#[test]
+fn wave1b_holo_propagate_preserves_free_glc_man_and_rejects_covalent_and_distal_glycans() {
+    use crate::chain_eval::holo_propagate::{
+        SecretoryRedoxContext, validate_direct_template_cofactors,
+    };
+    use pvault_core::types::{LIGAND_FLAG_COVALENT_LINK, RawLigandChemistryDesc};
+    use pvault_storage::p3d::P3dLigandContactInput;
+
+    let (seq, atoms) = build_wave1b_sugar_pocket_seq_and_atoms();
+    let [glc, man, bma, xyp, ca] =
+        [&b"GLC"[..], b"MAN", b"BMA", b"XYP", b"CA"].map(CofactorCode::from_ascii_const);
+    let free_chem = RawLigandChemistryDesc {
+        donor_atom_count: 5,
+        cys_donors: 0,
+        his_asp_glu_donors: 2,
+        min_dist_tenth_a: 27,
+        flags: 0,
+        reserved: 0,
+    };
+    let cov_chem = RawLigandChemistryDesc {
+        flags: LIGAND_FLAG_COVALENT_LINK,
+        min_dist_tenth_a: 15,
+        ..free_chem
+    };
+    let salt_ca = RawLigandChemistryDesc {
+        donor_atom_count: 1,
+        cys_donors: 0,
+        his_asp_glu_donors: 0,
+        min_dist_tenth_a: 24,
+        flags: 0,
+        reserved: 0,
+    };
+    let gap7 = vec![PolymerGapRun {
+        atom_idx: 7,
+        missing_residues: 5,
+    }];
+    let mk_lig = |code: CofactorCode, chemistry: RawLigandChemistryDesc| P3dLigandContactInput {
+        code,
+        chemistry,
+        contact_positions: vec![0, 1, 2, 3],
+    };
+    let eval = |acc: &str, gaps: &[PolymerGapRun], ligs: Vec<P3dLigandContactInput>| {
+        let bound: Vec<CofactorCode> = ligs.iter().map(|l| l.code).collect();
+        let (_d, reader, ctx) =
+            build_wave1b_p3d_cof2_fixture(acc, &seq, atoms.clone(), gaps.to_vec(), bound, ligs);
+        validate_direct_template_cofactors(
+            &ctx,
+            Some(&reader),
+            &seq,
+            SecretoryRedoxContext::ReducingIntracellular,
+            false,
+        )
+        .verified_cofactors
+    };
+
+    // 1. Free GLC pocket (distant sequon 18 A + gap-broken N-[gap]-A-T) accepted; surface CA NOT rescued.
+    let v_glc = eval(
+        "1GLC_A",
+        &gap7,
+        vec![mk_lig(glc, free_chem), mk_lig(ca, salt_ca)],
+    );
+    assert!(v_glc.contains(&glc) && !v_glc.contains(&ca));
+    // 2. Free MAN pocket accepted.
+    assert!(eval("1MAN_A", &gap7, vec![mk_lig(man, free_chem)]).contains(&man));
+    // 3..6: Covalent GLC, BMA-colocalized distal MAN, obligate XYP, and continuous-sequon MAN rejected.
+    assert!(eval("1COV_A", &gap7, vec![mk_lig(glc, cov_chem)]).is_empty());
+    assert!(
+        eval(
+            "1BMA_A",
+            &gap7,
+            vec![mk_lig(man, free_chem), mk_lig(bma, free_chem)]
+        )
+        .is_empty()
+    );
+    assert!(eval("1XYP_A", &gap7, vec![mk_lig(xyp, free_chem)]).is_empty());
+    assert!(eval("1SEQ_A", &[], vec![mk_lig(man, free_chem)]).is_empty());
+}

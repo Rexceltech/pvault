@@ -304,11 +304,11 @@ pub enum ApoMetalTrilaterationMode {
     #[default]
     Enabled = 1,
     /// Active on experimental structures carrying an observed metal, metalloporphyrin heme, or
-    /// polynuclear Fe-S `PV3DCOF1` cofactor (e.g., P450cam `2CPP` with `HEM`, or partial-holo
-    /// zinc proteins with one bound `ZN` and one apo Zn finger). Suppresses speculative Step 3b
-    /// (3-ligand cliques) while preserving Step 1a/1b holo masks, Step 2a/2b disulfides, and
-    /// high-specificity Step 3a (4-ligand tetrahedral cliques) + Step 3c/3d (dense thiolate cages)
-    /// on unmasked cysteines.
+    /// polynuclear Fe-S `PV3DCOF1`/`PV3DCOF2` cofactor (e.g., P450cam `2CPP` with `HEM`).
+    /// Strictly suppresses ALL speculative apo-metal heuristics (Step 3a 4-ligand cliques, Step 3b
+    /// 3-ligand cliques, and Step 3c dense thiolate cages) so verified experimental holo-ligand
+    /// masks (Step 1b) and covalent disulfides (Steps 1a, 2a, 2b) remain strictly authoritative
+    /// (`INV-S3B-COFACTOR-STEREOCHEM-2`, `INV-W1B-CARBONYL-AND-HOLO-GATE-3`).
     DisabledExperimentalHolo = 2,
 }
 

@@ -7002,7 +7002,7 @@ mod tests {
     use crate::types::raw_p3d::CofactorCode;
     use crate::types::raw_p3d::biolip2::{
         BIOLIP2_ARTIFACT_CODES, COVALENT_GLYCAN_CCD_CODES, ENDOGENOUS_SUBSTRATE_CCD_CODES,
-        classify_cofactor_hint,
+        POTENTIAL_GLYCAN_SUGAR_CCD_CODES, classify_cofactor_hint,
     };
 
     #[test]
@@ -7122,6 +7122,12 @@ mod tests {
         for w in COVALENT_GLYCAN_CCD_CODES.windows(2) {
             assert!(w[0] < w[1]);
         }
+        for w in POTENTIAL_GLYCAN_SUGAR_CCD_CODES.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        assert!(CofactorCode::from_ascii_const(b"XYP").is_obligate_covalent_glycan());
+        assert!(CofactorCode::from_ascii_const(b"NAG").is_obligate_covalent_glycan());
+        assert!(CofactorCode::from_ascii_const(b"MAN").is_potential_glycan_sugar());
         assert!(CofactorCode::from_ascii_const(b"MAN").is_covalent_glycan_monosaccharide());
         assert!(CofactorCode::from_ascii_const(b"GLA").is_covalent_glycan_monosaccharide());
         assert!(CofactorCode::from_ascii_const(b"FUC").is_covalent_glycan_monosaccharide());

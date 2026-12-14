@@ -662,8 +662,7 @@ fn validate_beta_barrel_plane(
                     out_cnt += 1;
                     span_out_e += a.core_e;
                     total_slab_e += a.core_e;
-                }
-                if (z_abs - half_h).abs() <= AROMATIC_BELT_HALF_BAND_A + 1e-4 {
+                } else if z_abs <= half_h + AROMATIC_BELT_HALF_BAND_A + 1e-4 {
                     total_slab_e += a.aro_e;
                     span_out_e += a.aro_e;
                 }
