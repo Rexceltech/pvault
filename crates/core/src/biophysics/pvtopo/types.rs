@@ -53,6 +53,42 @@ pub const PVTOPO_MAX_CHANNELS: u16 = 1024;
 pub const PVTOPO_MAX_KERNEL_SIZE: u8 = 31;
 /// Maximum permitted FFN expansion ratio.
 pub const PVTOPO_MAX_EXPAND_RATIO: u8 = 8;
+/// Single-source-of-truth N-terminal column window (`0..70`) over which `PVTOPO01` MSA aggregation
+/// restricts strictly to homologs with `SoaBiophysView::has_intact_n_term == true` across both
+/// `pvault-topo-train` shard generation and `pvault-query` serving (`INV-TOPO-MSA-PARITY-1`,
+/// `INV-W1C-TOPO-MSA-PARITY-2`).
+pub const PVTOPO_N_TERM_INTACT_WINDOW_AA: usize = 70;
+/// Minimum aligned canonical residues required before a projected homolog row can be rejected as
+/// an exact or 1-point-mutant self-copy of the anchor (`INV-W1C-TOPO-MSA-PARITY-2`).
+pub const PVTOPO_SELF_COPY_MIN_ALIGNED_COLS: usize = 50;
+/// Maximum canonical residue differences relative to the anchor row for self-copy exclusion
+/// (`INV-W1C-TOPO-MSA-PARITY-2`).
+pub const PVTOPO_SELF_COPY_MAX_DIFF_COLS: usize = 1;
+
+/// Returns `true` iff `projected_row` (encoded as `0..20` canonical AA codes, `>= 20` gap/unknown)
+/// is an exact or 1-point-mutant self-copy of `anchor` over at least
+/// [`PVTOPO_SELF_COPY_MIN_ALIGNED_COLS`] (`50`) aligned canonical columns (`INV-W1C-TOPO-MSA-PARITY-2`).
+///
+/// Shared identically by `pvault-topo-train` and `pvault-query::service::pvtopo` so WT and
+/// unanchored single-point-mutant inputs never double-count the anchor as Row 1 and never suffer
+/// train-vs-serve MSA entropy drift.
+#[inline]
+#[must_use]
+pub fn is_projected_msa_self_copy(anchor: &[Residue], projected_row: &[u8]) -> bool {
+    let len = anchor.len().min(projected_row.len());
+    let mut aligned_cols = 0usize;
+    let mut diff_cols = 0usize;
+    for i in 0..len {
+        let aa = projected_row[i];
+        if aa < 20 {
+            aligned_cols += 1;
+            if anchor[i].as_usize() != usize::from(aa) {
+                diff_cols += 1;
+            }
+        }
+    }
+    aligned_cols >= PVTOPO_SELF_COPY_MIN_ALIGNED_COLS && diff_cols <= PVTOPO_SELF_COPY_MAX_DIFF_COLS
+}
 
 /// Closed neural architecture discriminant serialized in `PVTOPO01` headers.
 #[repr(u8)]

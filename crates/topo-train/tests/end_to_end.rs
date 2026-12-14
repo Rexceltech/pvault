@@ -388,6 +388,22 @@ fn test_msa_intact_n_term_all_gap_zeroing_and_permutation_invariance() {
         assert!(prof_trunc.profile_f32[base + 21] > 0.0);
     }
 
+    // Bit-exact train-vs-serve MSA parity with `pvault_query::service::pvtopo::summarize_pvtopo_flat_msa`
+    // across columns 0..80 (specifically guarding 40..70 against N-terminal window drift).
+    let serve_trunc =
+        pvault_query::service::pvtopo::summarize_pvtopo_flat_msa(&msa_trunc, &[true, false], 2, l);
+    assert_eq!(prof_trunc.has_msa_col, serve_trunc.has_msa_col);
+    assert_eq!(prof_trunc.msa_depth, serve_trunc.msa_depth);
+    assert_eq!(prof_trunc.n_eff.to_bits(), serve_trunc.n_eff.to_bits());
+    assert_eq!(prof_trunc.profile_f32.len(), serve_trunc.profile_f32.len());
+    for (a, b) in prof_trunc
+        .profile_f32
+        .iter()
+        .zip(serve_trunc.profile_f32.iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
     // Case 3: Permutation invariance across homolog row ordering.
     let mut row_b = vec![2u8; l];
     row_b[0] = FLAT_MSA_GAP_BYTE;

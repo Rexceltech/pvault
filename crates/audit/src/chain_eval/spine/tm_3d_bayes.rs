@@ -1021,7 +1021,8 @@ fn collect_loop_kr_evidence_inputs(
 
 /// Cohesive input descriptor for [`evaluate_chain_tm_loop_sidedness_posteriors`], keeping
 /// expressed-frame SP evaluation strictly separate from cargo-frame TM/loop coordinates on
-/// bifurcated fusion constructs (`INV-S2A-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`).
+/// bifurcated fusion constructs (`INV-S2A-3`, `INV-W2A-THREE-PHASE-BIFURCATION-2`,
+/// `INV-W1C-PVTOPO-FIRST-SP-POSTERIOR-3`, `INV-W1C-LIPOBOX-KINGDOM-4`).
 pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a, 's> {
     pub(in crate::chain_eval) cargo_slice: PolypeptideSlice<'a>,
     pub(in crate::chain_eval) expressed_slice: PolypeptideSlice<'a>,
@@ -1030,30 +1031,33 @@ pub(in crate::chain_eval) struct ChainLoopSidednessInput<'a, 's> {
     pub(in crate::chain_eval) resolved_sp: crate::chain_eval::biology::ResolvedSignalPeptide,
     pub(in crate::chain_eval) expressed_sp_override: SignalPeptideOverride,
     pub(in crate::chain_eval) cargo_sp_end0: usize,
+    pub(in crate::chain_eval) lipobox_guard: pvault_core::biophysics::LipoboxGuardMode,
     pub(in crate::chain_eval) spine: &'s PrecomputedChainSpine,
 }
 
 fn resolve_loop_bp_sp_posterior(input: &ChainLoopSidednessInput<'_, '_>) -> f32 {
-    use pvault_core::biophysics::{
-        CHOW_LOW_COST_INFO_POSITIVE_MIN, resolve_signal_peptide_posterior_residues,
-    };
+    use pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN;
 
     let has_sp = input.resolved_sp.is_active();
-    let post = resolve_signal_peptide_posterior_residues(
+    let use_expressed = input.expressed_slice.residues() != input.cargo_slice.residues();
+    let source = crate::chain_eval::pvtopo::resolve_pvtopo_or_hmm_sp_posterior(
+        input.spine.pvtopo.as_ref(),
+        use_expressed,
         input.expressed_slice,
         input.expressed_sp_override,
-    )
-    .posterior;
+        input.lipobox_guard,
+    );
+    let p_sp = source.p_sp();
     if has_sp {
         // Forward the smooth continuous SP posterior directly (no discontinuous 0.80 cliff clamp).
-        post.p_sp.clamp(0.0, 1.0)
-    } else if post.p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
+        p_sp
+    } else if source.raw_has_sp() || p_sp >= CHOW_LOW_COST_INFO_POSITIVE_MIN {
         // Predicted SP was explicitly retracted upstream (e.g., `.pdom`/disulfide/cytosolic clamp):
         // inject exact `0.0` rather than a residual lumenal anchor bias.
         0.0_f32
     } else {
         // Forward the smooth continuous sub-threshold SP posterior directly (no discontinuous 0.20 clamp).
-        post.p_sp.clamp(0.0, 1.0)
+        p_sp
     }
 }
 

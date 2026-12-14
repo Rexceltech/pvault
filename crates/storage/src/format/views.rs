@@ -503,6 +503,52 @@ pub fn gallop_cluster_seq_offset(seq_offsets: &[u32], raw_id: u32) -> usize {
     lo + starts[lo + 1..hi].partition_point(|&first_seq_id| first_seq_id <= raw_id)
 }
 
+/// Exact searched centroid database space `(total_residues, num_clusters)` for Karlin–Altschul
+/// E-value statistics (`INV-W1C-KA-CENTROID-SSOT-1`, `INV-KA-DB-TARGET-INVARIANCE-1`).
+///
+/// Using a named 16-byte `Copy` struct prevents accidental swaps between residue counts and
+/// cluster/sequence counts across single-vault, federated, and Tier-2 `hhsearch_db` callers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CentroidSearchSpace {
+    /// Total searched centroid residues derived from the 5-bit packed centroid arena.
+    pub total_residues: u64,
+    /// Total searched centroid sequences (`num_clusters`).
+    pub num_clusters: u64,
+}
+
+impl CentroidSearchSpace {
+    /// Accumulates two vault search spaces with saturating `u64` arithmetic (for federated merges).
+    #[inline]
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            total_residues: self.total_residues.saturating_add(other.total_residues),
+            num_clusters: self.num_clusters.saturating_add(other.num_clusters),
+        }
+    }
+
+    /// Clamps a possibly empty search space to legal Karlin–Altschul bounds
+    /// (`num_clusters >= 1`, `total_residues >= num_clusters`).
+    #[inline]
+    #[must_use]
+    pub const fn clamped_for_ka(self) -> Self {
+        let num_clusters = if self.num_clusters == 0 {
+            1
+        } else {
+            self.num_clusters
+        };
+        let total_residues = if self.total_residues < num_clusters {
+            num_clusters
+        } else {
+            self.total_residues
+        };
+        Self {
+            total_residues,
+            num_clusters,
+        }
+    }
+}
+
 /// Relative byte spans inside Section 2 (`SeqDir`) (`INV-SEQ-DIR-PLANAR-MEMBERS`,
 /// `INV-MADVISE-2TIER-WHOLE-FILE-THP-1`).
 ///
@@ -1552,6 +1598,34 @@ impl<'a> PinnedIndexView<'a> {
     #[must_use]
     pub const fn num_clusters(&self) -> usize {
         self.header.num_clusters as usize
+    }
+
+    /// Single-source-of-truth searched centroid space `(total_residues, num_clusters)` for
+    /// Karlin–Altschul statistics (`INV-W1C-KA-CENTROID-SSOT-1`).
+    ///
+    /// Returns `(0, 0)` on an empty vault (`num_clusters == 0`) so empty vaults contribute zero
+    /// phantom residues or sequences during federated summation; callers pass `.clamped_for_ka()`
+    /// before invoking Altschul (2001) effective search-space correction.
+    #[inline]
+    #[must_use]
+    pub const fn centroid_search_space(&self) -> CentroidSearchSpace {
+        let num_clusters = self.header.num_clusters;
+        if num_clusters == 0 {
+            return CentroidSearchSpace {
+                total_residues: 0,
+                num_clusters: 0,
+            };
+        }
+        let actual_residues = (self.centroid_arena.len() as u64).saturating_mul(8) / 5;
+        let total_residues = if actual_residues < num_clusters {
+            num_clusters
+        } else {
+            actual_residues
+        };
+        CentroidSearchSpace {
+            total_residues,
+            num_clusters,
+        }
     }
 
     /// Number of multi-member clusters (`member_count >= 2`) in `ClusterDir`.

@@ -17,11 +17,15 @@ use pvault_core::biophysics::pvtopo::{
     TopoSortingKind, infer_pvtopo,
 };
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, DecisionCostProfile, MembraneNTermTopology, NTermSpVsTm1Posterior,
-    NtermTopologyEvidence, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto,
-    TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
+    BiophysicsSummaryDto, DecisionCostProfile, LipoboxGuardMode, MembraneNTermTopology,
+    NTermSpVsTm1Posterior, NtermTopologyEvidence, SignalPeptideOverride,
+    SignalPeptidePosteriorBundle, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
+    best_hessa_window_dg_kcal_overlapping,
+    resolve_signal_peptide_posterior_residues_with_lipobox_guard,
 };
-use pvault_core::types::{ClusterId, ConstructSpan1, Residue, SeqHash64, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, ConstructSpan1, PolypeptideSlice, Residue, SeqHash64, SeqId, TaxId,
+};
 use pvault_query::service::colabfold::template_resolver::{
     P1dFallbackSpec, for_each_p1d_hit_with_seq_hash_siblings, search_p1d_homolog_cids,
 };
@@ -863,6 +867,123 @@ impl PvTopoSpineCache {
             .unwrap_or(0.0)
             .clamp(0.0, 1.0)
     }
+}
+
+/// Maps chain [`super::biology::TaxonomicKingdom`] into the closed 1-byte [`LipoboxGuardMode`]
+/// gating prokaryotic `LspA` lipobox blocking (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub(in crate::chain_eval) const fn lipobox_guard_mode_for_kingdom(
+    kingdom: super::biology::TaxonomicKingdom,
+) -> LipoboxGuardMode {
+    LipoboxGuardMode::from_is_eukaryotic(kingdom.is_eukaryotic())
+}
+
+/// Unified `PVTOPO01`-first signal-peptide posterior source across loop-0 BP, N-terminal evidence,
+/// and SP-cleaved cysteine adjustment (`INV-W1C-PVTOPO-FIRST-SP-POSTERIOR-3`).
+pub(in crate::chain_eval) enum ResolvedSpPosteriorSource {
+    /// Authoritative `PVTOPO01` calibrated CRF marginals (zero legacy `SignalP-HMM` execution).
+    PvTopo {
+        posterior: NTermSpVsTm1Posterior,
+        nterm_evidence: NtermTopologyEvidence,
+        raw_has_sp: bool,
+    },
+    /// Legacy 1D `SignalP-HMM` fallback executed strictly when `spine.pvtopo` is `None`.
+    SignalPHmm(SignalPeptidePosteriorBundle),
+}
+
+impl ResolvedSpPosteriorSource {
+    /// Returns finite calibrated `p_sp` clamped to `[0.0, 1.0]`.
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) fn p_sp(&self) -> f32 {
+        let raw = match self {
+            Self::PvTopo { posterior, .. } => posterior.p_sp,
+            Self::SignalPHmm(bundle) => bundle.posterior.p_sp,
+        };
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0_f32
+        }
+    }
+
+    /// Returns `true` iff the raw un-retracted predictor called a `Sec/SPI` signal peptide.
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) const fn raw_has_sp(&self) -> bool {
+        match self {
+            Self::PvTopo { raw_has_sp, .. } => *raw_has_sp,
+            Self::SignalPHmm(bundle) => bundle.resolved.has_signal_peptide,
+        }
+    }
+
+    /// Converts this posterior source into [`NtermTopologyEvidence`].
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) fn into_nterm_evidence(self) -> NtermTopologyEvidence {
+        match self {
+            Self::PvTopo { nterm_evidence, .. } => nterm_evidence,
+            Self::SignalPHmm(bundle) => NtermTopologyEvidence::from_signalp_hmm(bundle.posterior),
+        }
+    }
+
+    /// Returns the `PVTOPO01` [`NTermSpVsTm1Posterior`] if `PVTOPO01` was active.
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) const fn pvtopo_posterior(&self) -> Option<&NTermSpVsTm1Posterior> {
+        match self {
+            Self::PvTopo { posterior, .. } => Some(posterior),
+            Self::SignalPHmm(_) => None,
+        }
+    }
+
+    /// Returns the `SignalP-HMM` [`SignalPeptidePosteriorBundle`] if fallback ran.
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) const fn hmm_bundle(&self) -> Option<&SignalPeptidePosteriorBundle> {
+        match self {
+            Self::PvTopo { .. } => None,
+            Self::SignalPHmm(bundle) => Some(bundle),
+        }
+    }
+}
+
+/// Resolves the authoritative `PVTOPO01`-first signal-peptide posterior, falling back to
+/// [`LipoboxGuardMode`]-gated `SignalP-HMM` strictly when `pvtopo` is `None`
+/// (`INV-W1C-PVTOPO-FIRST-SP-POSTERIOR-3`, `INV-W1C-LIPOBOX-KINGDOM-4`).
+#[must_use]
+pub(in crate::chain_eval) fn resolve_pvtopo_or_hmm_sp_posterior(
+    pvtopo: Option<&PvTopoSpineCache>,
+    use_expressed: bool,
+    fallback_slice: PolypeptideSlice<'_>,
+    fallback_sp_override: SignalPeptideOverride,
+    lipobox_guard: LipoboxGuardMode,
+) -> ResolvedSpPosteriorSource {
+    if let Some(cache) = pvtopo {
+        let posterior = cache.sp_vs_tm1_posterior(use_expressed);
+        let nterm_evidence = cache.nterm_topology_evidence(use_expressed);
+        let raw_has_sp = if use_expressed {
+            cache
+                .expressed_leader_pred
+                .as_ref()
+                .map_or_else(|| cache.has_sec_spi(), |e| e.cleavage_end0.is_some())
+        } else {
+            cache.has_sec_spi()
+        };
+        return ResolvedSpPosteriorSource::PvTopo {
+            posterior,
+            nterm_evidence,
+            raw_has_sp,
+        };
+    }
+    ResolvedSpPosteriorSource::SignalPHmm(
+        resolve_signal_peptide_posterior_residues_with_lipobox_guard(
+            fallback_slice,
+            fallback_sp_override,
+            lipobox_guard,
+        ),
+    )
 }
 
 /// Rebases `PVTOPO01 v3` `alpha_tm_spans` into `eval_chain` coordinates while gating each span

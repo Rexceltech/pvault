@@ -1308,7 +1308,7 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
     assert_eq!(mva.map_outcome, MapExcisionOutcome::Partial);
     assert_eq!(mva.map_excision_probability_pct, 75);
 
-    // 4. Retained Met-[R, K] (Timms 2019) vs NatB-stabilized Met-[D, E, N, Q] (Aksnes 2016)
+    // 4. Retained Met-[R, K] (Timms 2019, non-Type-1 EukUnacetylatedMetBasic) vs NatB-stabilized Met-[D, E, N, Q] (Aksnes 2016)
     for seq in [b"MRALV", b"MKALV"] {
         let audit = evaluate_n_degron_audit(&parse_seq(seq));
         assert_eq!(
@@ -1317,7 +1317,7 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
         );
         assert_eq!(
             audit.eukaryotic_direct.pathway,
-            NDegronPathway::EukUbrType1Basic
+            NDegronPathway::EukUnacetylatedMetBasic
         );
         assert!(
             !audit

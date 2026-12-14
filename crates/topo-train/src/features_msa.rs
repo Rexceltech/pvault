@@ -2,10 +2,11 @@
 //! Zero-Weight All-Gap Row Exclusion, Strict `has_msa_col` Zeroing, and N-Terminal
 //! `SoaBiophysView::has_intact_n_term` Filtering (`INV-TOPO-MSA-PARITY-1`).
 
-use crate::types::{MSA_PROFILE_CHANNELS, MsaExtractMode, N_TERM_INTACT_WINDOW_AA};
+use crate::types::MsaExtractMode;
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
 };
+use pvault_core::biophysics::pvtopo::types::is_projected_msa_self_copy;
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::{EValueThreshold, HomologSearchPassMode};
 use pvault_core::types::{
@@ -15,6 +16,7 @@ use pvault_core::types::{
 use pvault_query::reader::conservation::compute_ekeberg_weights_and_neff;
 use pvault_query::reader::epistasis_pool::POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD;
 use pvault_query::reader::search::{CentroidLengthPolicy, HomologSearchParams, VaultSearchExt};
+use pvault_query::service::pvtopo::summarize_pvtopo_flat_msa;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 use std::collections::HashSet;
@@ -261,6 +263,11 @@ fn append_cluster_members_into<S: VaultStorage>(
                 proj_buf[usize::from(q_col)] = aa;
             }
         }
+        // Apply identical exact/1-point-mutant self-copy exclusion as production serving
+        // (`INV-W1C-TOPO-MSA-PARITY-2`).
+        if is_projected_msa_self_copy(anchor, &proj_buf) {
+            continue;
+        }
         let _ = builder.push_projected_row(&proj_buf, intact_n);
     }
 }
@@ -355,9 +362,8 @@ fn stride_append(ids: &[u32], intact: bool, limit: usize, out: &mut Vec<(u32, bo
 }
 
 /// Summarizes a validated flat `n_rows × l_cols` MSA matrix into the 22-channel profile tensor
-/// strictly obeying `INV-TOPO-MSA-PARITY-1` (Ekeberg 2013 sequence weights, positive-weight
-/// eligible set `E(c)`, `has_msa_col[c] = (|E(c)| >= 2)`, exact `0.0` zeroing when `!has_msa_col`,
-/// and Ekeberg-weighted `gap_frac`).
+/// strictly obeying `INV-TOPO-MSA-PARITY-1` and `INV-W1C-TOPO-MSA-PARITY-2` by delegating directly
+/// to the canonical production summarizer [`summarize_pvtopo_flat_msa`].
 #[must_use]
 pub fn summarize_flat_msa(
     flat_msa: &[u8],
@@ -365,111 +371,11 @@ pub fn summarize_flat_msa(
     n_rows: usize,
     l_cols: usize,
 ) -> ExtractedMsaProfile {
-    let mut profile_f32 = vec![0.0f32; l_cols * MSA_PROFILE_CHANNELS];
-    let mut has_msa_col = vec![false; l_cols];
-
-    if n_rows == 0 || l_cols == 0 {
-        return ExtractedMsaProfile {
-            profile_f32,
-            has_msa_col,
-            msa_depth: 1,
-            n_eff: 1.0,
-        };
-    }
-
-    // Filter out any zero-canonical-AA rows defensively (preserving Row 0 anchor).
-    let mut filtered_msa = Vec::with_capacity(flat_msa.len());
-    let mut filtered_intact = Vec::with_capacity(n_rows);
-    for r in 0..n_rows {
-        let row = &flat_msa[r * l_cols..(r + 1) * l_cols];
-        if r == 0 || row.iter().any(|&b| b < FLAT_MSA_GAP_BYTE) {
-            filtered_msa.extend_from_slice(row);
-            filtered_intact.push(row_intact_n_term.get(r).copied().unwrap_or(true));
-        }
-    }
-    let eff_rows = filtered_intact.len();
-    let ekeberg = compute_ekeberg_weights_and_neff(&filtered_msa, eff_rows, l_cols);
-    let n_eff = if ekeberg.neff.is_finite() && ekeberg.neff >= 1.0 {
-        ekeberg.neff
-    } else {
-        1.0
-    };
-    let msa_depth = u32::try_from(eff_rows).unwrap_or(u32::MAX).max(1);
-    let inv_log2_20 = 1.0f64 / 20.0f64.log2();
-
-    for c in 0..l_cols {
-        let require_intact = c < N_TERM_INTACT_WINDOW_AA;
-        let mut eligible_count = 0usize;
-        let mut eligible_w = 0.0f64;
-        let mut non_gap_w = 0.0f64;
-        let mut aa_w = [0.0f64; 20];
-
-        for r in 0..eff_rows {
-            if require_intact && !filtered_intact[r] {
-                continue;
-            }
-            let w = f64::from(ekeberg.weights.get(r).copied().unwrap_or(0.0));
-            if !(w.is_finite() && w > 0.0) {
-                continue;
-            }
-            eligible_count += 1;
-            eligible_w += w;
-            let b = filtered_msa[r * l_cols + c];
-            if b < FLAT_MSA_GAP_BYTE {
-                aa_w[usize::from(b)] += w;
-                non_gap_w += w;
-            }
-        }
-
-        // Strict `has_msa_col` zeroing: requires `>= 2` positively weighted rows in `E(c)`.
-        if eligible_count < 2 || !eligible_w.is_finite() || eligible_w <= 0.0 {
-            continue;
-        }
-        has_msa_col[c] = true;
-        let base = c * MSA_PROFILE_CHANNELS;
-        let gap_frac = (1.0 - (non_gap_w / eligible_w)).clamp(0.0, 1.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "gap_frac is strictly clamped to [0.0, 1.0] before f32 storage"
-        )]
-        {
-            profile_f32[base + 20] = gap_frac as f32;
-        }
-        if non_gap_w > 0.0 {
-            let inv_ng = 1.0 / non_gap_w;
-            let mut entropy_bits = 0.0f64;
-            for (a, &w_a) in aa_w.iter().enumerate() {
-                if w_a > 0.0 {
-                    let p = (w_a * inv_ng).clamp(0.0, 1.0);
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "AA probability p is strictly in [0.0, 1.0] before f32 storage"
-                    )]
-                    {
-                        profile_f32[base + a] = p as f32;
-                    }
-                    entropy_bits -= p * p.log2();
-                }
-            }
-            let norm_h = (entropy_bits * inv_log2_20).clamp(0.0, 1.0);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "normalized Shannon entropy is strictly clamped to [0.0, 1.0] before f32 storage"
-            )]
-            {
-                profile_f32[base + 21] = norm_h as f32;
-            }
-        } else {
-            // All eligible rows gapped/non-canonical at column `c`: AA freqs = 0, gap = 1, entropy = 1.
-            profile_f32[base + 20] = 1.0;
-            profile_f32[base + 21] = 1.0;
-        }
-    }
-
+    let msa = summarize_pvtopo_flat_msa(flat_msa, row_intact_n_term, n_rows, l_cols);
     ExtractedMsaProfile {
-        profile_f32,
-        has_msa_col,
-        msa_depth,
-        n_eff,
+        profile_f32: msa.profile_f32,
+        has_msa_col: msa.has_msa_col,
+        msa_depth: msa.msa_depth,
+        n_eff: msa.n_eff,
     }
 }

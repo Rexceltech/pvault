@@ -147,6 +147,7 @@ fn loop_sidedness_bp_rescues_polar_tm7_and_avoids_suppressed_sp_lumenal_bias() {
             resolved_sp: ResolvedSignalPeptide::Absent,
             expressed_sp_override: SignalPeptideOverride::Predicted,
             cargo_sp_end0: 0,
+            lipobox_guard: pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic,
             spine: &empty_spine,
         },
         &mut None,
@@ -172,6 +173,7 @@ fn loop_sidedness_bp_rescues_polar_tm7_and_avoids_suppressed_sp_lumenal_bias() {
             resolved_sp: ResolvedSignalPeptide::Absent,
             expressed_sp_override: SignalPeptideOverride::curated_flag(false),
             cargo_sp_end0: 0,
+            lipobox_guard: pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic,
             spine: &sp_spine,
         },
         &mut None,
@@ -508,6 +510,7 @@ fn resolve_loop_bp_sp_posterior_is_smooth_without_discontinuous_080_020_clamping
         resolved_sp: ResolvedSignalPeptide::Absent,
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 0,
+        lipobox_guard: pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic,
         spine: &spine,
     });
     assert!(
@@ -524,10 +527,96 @@ fn resolve_loop_bp_sp_posterior_is_smooth_without_discontinuous_080_020_clamping
         },
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 20,
+        lipobox_guard: pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic,
         spine: &spine,
     });
     assert!(
         (p_active_raw - expected_raw).abs() < 1e-6,
         "Active SP must NOT discontinuously jump to 0.80: expected {expected_raw}, got {p_active_raw}"
+    );
+}
+
+#[test]
+fn resolve_loop_bp_sp_posterior_prefers_pvtopo_over_signalp_hmm() {
+    use crate::chain_eval::biology::ResolvedSignalPeptide;
+    use crate::chain_eval::pvtopo::PvTopoSpineCache;
+    use pvault_core::biophysics::LipoboxGuardMode;
+    use pvault_core::biophysics::pvtopo::{
+        CrfState, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopoPrediction, PvTopoSortingSignal,
+        TopoProteinClass, TopoSortingKind,
+    };
+
+    // Cytosolic globular sequence where legacy SignalP-HMM gives p_sp ~ 0.0, while synthetic
+    // PVTOPO01 predicts a high-confidence Sec/SPI signal peptide (p_sec_spi = 0.92).
+    let seq: Vec<Residue> = "MGSAKRDEQSTNGHIKLMNPQALVVMGSAKRDEQSTNGHIKLMNPQALVV"
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("res"))
+        .collect();
+    let len = seq.len();
+    let mut state_posteriors = vec![[0.0_f32; PVTOPO_NUM_CRF_STATES]; len];
+    let mut state_path = vec![CrfState::Outside; len];
+    for i in 0..20 {
+        state_posteriors[i][CrfState::SecSpi as usize] = 0.92;
+        state_posteriors[i][CrfState::Outside as usize] = 0.08;
+        state_path[i] = CrfState::SecSpi;
+    }
+    for post in &mut state_posteriors[20..] {
+        post[CrfState::Outside as usize] = 1.0;
+    }
+    let pred = PvTopoPrediction {
+        primary_class: TopoProteinClass::SecSpi,
+        sorting_signal: Some(PvTopoSortingSignal {
+            kind: TopoSortingKind::SecSpi,
+            cleavage_end0: 20,
+        }),
+        cleavage_end0: Some(20),
+        alpha_tm_spans: Vec::new(),
+        beta_omp_spans: Vec::new(),
+        state_path,
+        state_posteriors,
+        emissions: vec![[0.0_f32; PVTOPO_NUM_CRF_STATES]; len],
+        regime: ModalityRegime::Seq1dOnly,
+        temperature: 1.0,
+        log_z: 0.0,
+        class_confidence: 0.92,
+    };
+    let pvtopo_cache = PvTopoSpineCache::from_cargo_prediction(&pred, 0, len, None);
+    let mut spine = PrecomputedChainSpine::empty_short_circuit(len);
+    spine.pvtopo = Some(pvtopo_cache);
+
+    // 1. Active SP: must return PVTOPO01's 0.92 posterior rather than legacy SignalP-HMM's ~0.0.
+    let p_active = resolve_loop_bp_sp_posterior(&ChainLoopSidednessInput {
+        cargo_slice: PolypeptideSlice::full_length(&seq),
+        expressed_slice: PolypeptideSlice::full_length(&seq),
+        topology_spans: &[],
+        rescued_tm_spans: &[],
+        resolved_sp: ResolvedSignalPeptide::Active {
+            cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("20"),
+        },
+        expressed_sp_override: SignalPeptideOverride::Predicted,
+        cargo_sp_end0: 20,
+        lipobox_guard: LipoboxGuardMode::DisabledEukaryotic,
+        spine: &spine,
+    });
+    assert!(
+        (p_active - 0.92).abs() < 1e-4,
+        "PVTOPO01-active loop BP must read PVTOPO01 p_sec_spi (0.92), got {p_active}"
+    );
+
+    // 2. Retracted SP (`ResolvedSignalPeptide::Absent` while PVTOPO01 called SP): must inject 0.0.
+    let p_retracted = resolve_loop_bp_sp_posterior(&ChainLoopSidednessInput {
+        cargo_slice: PolypeptideSlice::full_length(&seq),
+        expressed_slice: PolypeptideSlice::full_length(&seq),
+        topology_spans: &[],
+        rescued_tm_spans: &[],
+        resolved_sp: ResolvedSignalPeptide::Absent,
+        expressed_sp_override: SignalPeptideOverride::Predicted,
+        cargo_sp_end0: 0,
+        lipobox_guard: LipoboxGuardMode::DisabledEukaryotic,
+        spine: &spine,
+    });
+    assert!(
+        p_retracted.abs() < 1e-6,
+        "Retracted PVTOPO01 SP must inject exact 0.0 into loop BP, got {p_retracted}"
     );
 }

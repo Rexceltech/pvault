@@ -392,13 +392,73 @@ const _: () = {
     assert!(total_stack_bytes < 4096);
 };
 
+/// Closed 1-byte taxonomic policy gating prokaryotic `Sec/SPII` (`LspA`) lipobox suppression in
+/// 1D `SignalP-HMM` and Hessa TM scanning (`INV-W1C-LIPOBOX-KINGDOM-4`,
+/// `size_of::<Option<LipoboxGuardMode>>() == 1`).
+///
+/// Eukaryotes lack the bacterial `Lgt`/`LspA` lipoprotein signal-peptidase II pathway; disabling
+/// this guard for confirmed eukaryotic proteins prevents bacterial `[LVI][ASTVI][GAS]C` motifs in
+/// positions `15..=30` from zeroing eukaryotic `Sec/SPI` cleavage mass, revoking curated Swiss-Prot
+/// `FT SIGNAL` annotations, or excising eukaryotic N-terminal TM1 helices.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LipoboxGuardMode {
+    /// Prokaryotic (`Bacteria`/`Archaea`) or taxonomy-unknown caller: enable bacterial `LspA`
+    /// lipobox blocking so prokaryotic lipoproteins (`Lpp`, `P69776`) abstain from `Sec/SPI`
+    /// mis-cleavage and false `TM1` calls (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+    #[default]
+    EnabledProkaryotic = 1,
+    /// Confirmed eukaryotic organism (`Metazoa`, `Fungi`, `Viridiplantae`, `OtherEukaryota`):
+    /// unconditionally bypass prokaryotic `LspA` lipobox suppression.
+    DisabledEukaryotic = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<LipoboxGuardMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<LipoboxGuardMode>>() == 1);
+
+impl LipoboxGuardMode {
+    /// Maps an explicit `is_eukaryotic` classification into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_is_eukaryotic(is_eukaryotic: bool) -> Self {
+        if is_eukaryotic {
+            Self::DisabledEukaryotic
+        } else {
+            Self::EnabledProkaryotic
+        }
+    }
+
+    /// Maps a [`crate::biophysics::pvtopo::CoarseTaxonomy`] superkingdom into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_coarse_taxonomy(tax: crate::biophysics::pvtopo::CoarseTaxonomy) -> Self {
+        match tax {
+            crate::biophysics::pvtopo::CoarseTaxonomy::Euk => Self::DisabledEukaryotic,
+            crate::biophysics::pvtopo::CoarseTaxonomy::Unknown
+            | crate::biophysics::pvtopo::CoarseTaxonomy::Bac
+            | crate::biophysics::pvtopo::CoarseTaxonomy::Arc => Self::EnabledProkaryotic,
+        }
+    }
+
+    /// Returns `true` iff prokaryotic `LspA` lipobox suppression is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::EnabledProkaryotic)
+    }
+}
+
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM on a terminus-tagged
-/// [`PolypeptideSlice`] (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-S1A-ZERO-HEAP-HMM-1`).
+/// [`PolypeptideSlice`] with explicit taxonomic [`LipoboxGuardMode`] gating
+/// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-S1A-ZERO-HEAP-HMM-1`, `INV-W1C-LIPOBOX-KINGDOM-4`).
 ///
 /// Returns pure cytosolic background whenever `!slice.termini().has_intact_n_term()` or
 /// `slice.len() < SIGNALP_HMM_MIN_SEQ_LEN`.
 #[must_use]
-pub fn evaluate_signal_peptide_hmm(slice: PolypeptideSlice<'_>) -> SignalPeptideHmmPosterior {
+pub fn evaluate_signal_peptide_hmm_with_lipobox_guard(
+    slice: PolypeptideSlice<'_>,
+    lipobox_guard: LipoboxGuardMode,
+) -> SignalPeptideHmmPosterior {
     if !slice.termini().has_intact_n_term() || slice.len() < SIGNALP_HMM_MIN_SEQ_LEN {
         return SignalPeptideHmmPosterior::cytosolic_background();
     }
@@ -408,21 +468,49 @@ pub fn evaluate_signal_peptide_hmm(slice: PolypeptideSlice<'_>) -> SignalPeptide
     for (slot, &r) in codes[..lim].iter_mut().zip(residues[..lim].iter()) {
         *slot = r.as_u8() & 0x1F;
     }
-    eval_hmm_prefix_codes(&codes[..lim])
+    eval_hmm_prefix_codes(&codes[..lim], lipobox_guard)
+}
+
+/// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM on a terminus-tagged
+/// [`PolypeptideSlice`] (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-S1A-ZERO-HEAP-HMM-1`) using
+/// taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+///
+/// Returns pure cytosolic background whenever `!slice.termini().has_intact_n_term()` or
+/// `slice.len() < SIGNALP_HMM_MIN_SEQ_LEN`.
+#[must_use]
+pub fn evaluate_signal_peptide_hmm(slice: PolypeptideSlice<'_>) -> SignalPeptideHmmPosterior {
+    evaluate_signal_peptide_hmm_with_lipobox_guard(slice, LipoboxGuardMode::EnabledProkaryotic)
 }
 
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM directly on unpacked 5-bit residue
-/// codes (`0..32`) with explicit [`SequenceTermini`] gating (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
+/// codes (`0..32`) with explicit [`SequenceTermini`] and [`LipoboxGuardMode`] gating
+/// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-W1C-LIPOBOX-KINGDOM-4`).
 #[must_use]
-pub fn evaluate_signal_peptide_hmm_codes(
+pub fn evaluate_signal_peptide_hmm_codes_with_lipobox_guard(
     codes: &[u8],
     termini: SequenceTermini,
+    lipobox_guard: LipoboxGuardMode,
 ) -> SignalPeptideHmmPosterior {
     if !termini.has_intact_n_term() || codes.len() < SIGNALP_HMM_MIN_SEQ_LEN {
         return SignalPeptideHmmPosterior::cytosolic_background();
     }
     let lim = codes.len().min(SIGNALP_HMM_MAX_PREFIX_LEN);
-    eval_hmm_prefix_codes(&codes[..lim])
+    eval_hmm_prefix_codes(&codes[..lim], lipobox_guard)
+}
+
+/// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM directly on unpacked 5-bit residue
+/// codes (`0..32`) with explicit [`SequenceTermini`] gating (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`)
+/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+#[must_use]
+pub fn evaluate_signal_peptide_hmm_codes(
+    codes: &[u8],
+    termini: SequenceTermini,
+) -> SignalPeptideHmmPosterior {
+    evaluate_signal_peptide_hmm_codes_with_lipobox_guard(
+        codes,
+        termini,
+        LipoboxGuardMode::EnabledProkaryotic,
+    )
 }
 
 /// Post-HMM low-complexity poly-Ala applicability guard (`INV-T1-9`): minimum contiguous Ala run
@@ -551,6 +639,34 @@ pub(crate) fn detect_prokaryotic_lipobox_cys_pos1(codes: &[u8]) -> Option<usize>
     None
 }
 
+/// Taxonomically gated wrapper around [`detect_prokaryotic_lipobox_cys_pos1`] returning `None`
+/// unconditionally under [`LipoboxGuardMode::DisabledEukaryotic`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub(crate) fn detect_prokaryotic_lipobox_cys_pos1_with_guard(
+    codes: &[u8],
+    lipobox_guard: LipoboxGuardMode,
+) -> Option<usize> {
+    if !lipobox_guard.is_enabled() {
+        return None;
+    }
+    detect_prokaryotic_lipobox_cys_pos1(codes)
+}
+
+/// Taxonomically gated zero-allocation residue-slice wrapper around
+/// [`detect_prokaryotic_lipobox_cys_pos1`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
+#[inline]
+#[must_use]
+pub fn detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
+    residues: &[crate::types::Residue],
+    lipobox_guard: LipoboxGuardMode,
+) -> Option<usize> {
+    if !lipobox_guard.is_enabled() {
+        return None;
+    }
+    detect_prokaryotic_lipobox_cys_pos1_residues(residues)
+}
+
 /// Zero-allocation residue-slice wrapper around [`detect_prokaryotic_lipobox_cys_pos1`].
 #[must_use]
 pub fn detect_prokaryotic_lipobox_cys_pos1_residues(
@@ -635,7 +751,10 @@ pub fn detect_spase_i_cleavage_block_at(
     None
 }
 
-fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
+fn eval_hmm_prefix_codes(
+    codes: &[u8],
+    lipobox_guard: LipoboxGuardMode,
+) -> SignalPeptideHmmPosterior {
     let lim = codes.len();
     let mut sp = SpBranchState::new();
     let mut tm1 = Tm1BranchState::new();
@@ -644,10 +763,11 @@ fn eval_hmm_prefix_codes(codes: &[u8]) -> SignalPeptideHmmPosterior {
     let mut max_ala_run: u8 = 0;
     let mut bulky_hydrophobic_count: u8 = 0;
     // Block Sec/SPI cleavage inside or downstream of a prokaryotic Sec/SPII lipobox
-    // `[LVI][ASTVI][GAS]C` (`cys_pos1 - 3 ..= lim`) while preserving any upstream pre-lipobox cut
-    // and strict `t = 0` initiator-Met invariance (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
+    // `[LVI][ASTVI][GAS]C` (`cys_pos1 - 3 ..= lim`) strictly when `lipobox_guard` is enabled
+    // (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`, `INV-W1C-LIPOBOX-KINGDOM-4`).
     let lipobox_cut_block_from =
-        detect_prokaryotic_lipobox_cys_pos1(codes).map(|cys1| cys1.saturating_sub(3));
+        detect_prokaryotic_lipobox_cys_pos1_with_guard(codes, lipobox_guard)
+            .map(|cys1| cys1.saturating_sub(3));
 
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
@@ -1337,5 +1457,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn lipobox_guard_mode_disables_prokaryotic_block_for_eukaryotes_while_preserving_lpp() {
+        // Synthetic eukaryotic Sec/SPI leader carrying a bacterial-looking lipobox `[LVI][ASTVI][GAS]C`
+        // (`LAAC` with Cys at 1-based pos 21) followed by a canonical eukaryotic `A-X-A` SPase-I site
+        // and soluble mature domain (`INV-W1C-LIPOBOX-KINGDOM-4`).
+        let euk_with_lipobox_motif =
+            "MKKVLLILLLLVLLLLLAACAQADIVLTQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPK";
+        let euk_res: Vec<Residue> = euk_with_lipobox_motif
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let euk_slice = PolypeptideSlice::full_length(&euk_res);
+
+        // Confirm the sequence genuinely triggers the prokaryotic lipobox detector at pos 20/21.
+        assert_eq!(
+            detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
+                &euk_res,
+                LipoboxGuardMode::EnabledProkaryotic
+            ),
+            Some(20)
+        );
+        assert_eq!(
+            detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
+                &euk_res,
+                LipoboxGuardMode::DisabledEukaryotic
+            ),
+            None
+        );
+
+        let prok_post = evaluate_signal_peptide_hmm_with_lipobox_guard(
+            euk_slice,
+            LipoboxGuardMode::EnabledProkaryotic,
+        );
+        let euk_post = evaluate_signal_peptide_hmm_with_lipobox_guard(
+            euk_slice,
+            LipoboxGuardMode::DisabledEukaryotic,
+        );
+        assert!(
+            prok_post.p_sp < 0.05,
+            "Prokaryotic lipobox mode must suppress Sec/SPI mass at/after lipobox, got {}",
+            prok_post.p_sp
+        );
+        assert!(
+            euk_post.p_sp > 0.70,
+            "DisabledEukaryotic mode must NOT zero eukaryotic Sec/SPI signal peptide containing [LVI]-x-x-C, got p_sp={}",
+            euk_post.p_sp
+        );
+
+        // Bacterial Lpp (P69776) under EnabledProkaryotic remains cleanly suppressed (`p_sp < 0.50`).
+        let lpp = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
+        let lpp_res: Vec<Residue> = lpp.bytes().filter_map(Residue::from_ascii).collect();
+        let lpp_prok = evaluate_signal_peptide_hmm_with_lipobox_guard(
+            PolypeptideSlice::full_length(&lpp_res),
+            LipoboxGuardMode::EnabledProkaryotic,
+        );
+        assert!(
+            lpp_prok.p_sp < 0.50,
+            "Lpp under EnabledProkaryotic must remain suppressed, got p_sp={}",
+            lpp_prok.p_sp
+        );
     }
 }

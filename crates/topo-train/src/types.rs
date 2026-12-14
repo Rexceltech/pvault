@@ -116,8 +116,10 @@ impl PvtshdFormatVersion {
 }
 
 /// N-terminal column window (`0..70`) over which MSA aggregation restricts strictly to homologs
-/// with `SoaBiophysView::has_intact_n_term == true` (`INV-TOPO-MSA-PARITY-1`).
-pub const N_TERM_INTACT_WINDOW_AA: usize = 70;
+/// with `SoaBiophysView::has_intact_n_term == true` (`INV-TOPO-MSA-PARITY-1`,
+/// `INV-W1C-TOPO-MSA-PARITY-2`, SSOT in `pvault_core::biophysics::pvtopo::types`).
+pub const N_TERM_INTACT_WINDOW_AA: usize =
+    pvault_core::biophysics::pvtopo::types::PVTOPO_N_TERM_INTACT_WINDOW_AA;
 
 /// Default minimum precursor sequence length admitted into training shards.
 pub const DEFAULT_MIN_SEQ_LEN: u16 = 20;
