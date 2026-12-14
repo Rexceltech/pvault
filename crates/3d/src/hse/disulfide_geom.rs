@@ -220,13 +220,13 @@ enum SgAngleTorsionCheck {
 }
 
 /// Validates Petersen et al. (1999) heavy-atom covalent disulfide bond angles
-/// (`CB-SG-SG` in `[60°, 150°]` for both cysteines) and disulfide torsion
-/// (`|χ3(CB_a, SG_a, SG_b, CB_b)|` in `[15°, 165°]`) branchlessly in pure stack `f32` vector
-/// arithmetic (no `acos`/`atan2`), separating degenerate/non-finite `CB-SG`/`SG-SG` vectors
-/// (`DegenerateOrNonFinite`, which fail closed to `Rejected`) from finite vectors outside the
-/// direct Petersen envelope (`AngleOrTorsionOutOfEnvelope`, which demote to `QuantizedFallback`
-/// guarded by strict convergent `CB-CB` backbone geometry and non-clashing floors,
-/// `INV-W1B-DISULFIDE-GEOM-2`).
+/// (`CB-SG-SG` in `[55°, 160°]` for both cysteines) and non-cis-eclipsed disulfide torsion
+/// (`cos(χ3(CB_a, SG_a, SG_b, CB_b)) <= cos(15°)`, i.e., `|χ3| in [15°, 180°]`) branchlessly in
+/// pure stack `f32` vector arithmetic (no `acos`/`atan2`), separating degenerate/non-finite
+/// `CB-SG`/`SG-SG` vectors (`DegenerateOrNonFinite`, which fail closed to `Rejected`) from finite
+/// vectors outside the direct envelope (`AngleOrTorsionOutOfEnvelope`, which demote to
+/// `QuantizedFallback` guarded by strict convergent `CB-CB` backbone geometry and non-clashing
+/// floors, `INV-W1B-DISULFIDE-GEOM-2`).
 #[inline]
 fn evaluate_cb_sg_sg_and_chi3(
     cb_a: [f32; 3],
