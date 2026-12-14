@@ -24,7 +24,7 @@ use super::holo_propagate::{
     COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
     SameAccessionCofactorCensus, build_template_primary_census, classify_metal_valence,
     compute_alkaline_mean_ca_neighbors_10a, has_compact_3donor_shell, is_organic_non_heme_cofactor,
-    rebased_chain_ligand_entries, sites_spatially_colocalized,
+    passes_chain_local_contact_dist, rebased_chain_ligand_entries, sites_spatially_colocalized,
 };
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::DomainResidueMap;
@@ -519,6 +519,9 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
         return buckets;
     };
     for lig in rebased_chain_ligand_entries(reader, p3d) {
+        if !passes_chain_local_contact_dist(lig.chemistry) || lig.contact_positions.is_empty() {
+            continue;
+        }
         if is_organic_non_heme_cofactor(lig.code) {
             buckets.organics.push(lig.contact_positions.to_vec());
         }

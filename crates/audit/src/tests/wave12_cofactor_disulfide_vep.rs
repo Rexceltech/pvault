@@ -5,7 +5,10 @@ use crate::audit_ledger::{
     finalize_epistemic_ledger,
 };
 use crate::chain_eval::biology::TaxonomicKingdom;
-use crate::chain_eval::holo_propagate::PdbHoloOccupancy;
+use crate::chain_eval::excised_active_site::{
+    ExcisedActiveSiteKind, detect_excised_metal_or_catalytic_sites,
+};
+use crate::chain_eval::holo_propagate::{PdbHoloOccupancy, classify_template_pocket_occupancy};
 use crate::chain_eval::pvtopo::{
     OrganelleTransitGateCtx, OrganelleTransitVerdict, PvTopoSpineCache,
 };
@@ -26,7 +29,7 @@ use crate::dto::{
     CofactorProvenance, ConstructAuditReportDto, FeSLigationSupport,
 };
 use crate::projection::AtomConstructProjection;
-use crate::structural_model::ExpPdbCoverageAuthority;
+use crate::structural_model::{ExpPdbCoverageAuthority, PocketOccupancyAuthority};
 use crate::tests::fixtures::{cspan, make_minimal_chain_dto};
 use pvault_core::biophysics::ExpressionHost;
 use pvault_core::biophysics::pvtopo::{
@@ -37,11 +40,15 @@ use pvault_core::dna::{
 };
 use pvault_core::epistasis::{BatchVariantStatus, ConstructBatchRankEntry, MutationalEffectClass};
 use pvault_core::types::{
-    ClusterId, CofactorClass, Construct, ConstructPos1, PolymerGapRun, Residue, SequenceTermini,
-    StructureSource,
+    CanonicalSpan0, ClusterId, CofactorClass, CofactorCode, Construct, ConstructPos1,
+    ExperimentalResolution, P3dChainId, P3dLigandContactInput, PolymerGapRun,
+    RawLigandChemistryDesc, Residue, SequenceTermini, StructureSource, TaxId,
 };
-use pvault_query::service::discovery::PrecomputedCluster3d;
-use pvault_storage::p3d::{EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D};
+use pvault_query::service::discovery::{P3dChainSliceFrame, PrecomputedCluster3d};
+use pvault_storage::p3d::{
+    EnsembleResolutionSource, LocalP3dMmapStorage, P3dChainInput, ResolvedSequenceEnsemble3D,
+    StoredEnsemble3D, StructureVaultReader, StructureVaultWriter,
+};
 
 fn test_seq(len: usize) -> Vec<Residue> {
     let pat = b"ACDEFGHIKLMNPQRSTVWY";
@@ -520,4 +527,258 @@ proptest::proptest! {
             "DNA_BIOLOGICAL_CONFLICT_CAVEAT must be emitted for conflicted chain"
         );
     }
+}
+
+struct HelicalChainFixture {
+    acc: String,
+    sec_acc: String,
+    res: Vec<Residue>,
+    atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    frame: pvault_3d::nerf::AnchoredTorsionFrame,
+}
+
+impl HelicalChainFixture {
+    fn build(acc: &str, sec_acc: &str, res: &[Residue]) -> Self {
+        let pi = std::f32::consts::PI;
+        let angles = vec![(-58.0_f32.to_radians(), -47.0_f32.to_radians(), pi); res.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(res, &angles);
+        let mut frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(res, &atoms, None)
+            .expect("valid helical frame");
+        frame.quality_q = vec![20; res.len()];
+        Self {
+            acc: acc.to_owned(),
+            sec_acc: sec_acc.to_owned(),
+            res: res.to_vec(),
+            atoms,
+            frame,
+        }
+    }
+
+    fn to_p3d_input(&self, bound_cofactors: Vec<CofactorCode>) -> P3dChainInput {
+        let len_u16 = u16::try_from(self.res.len()).expect("len u16");
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&self.atoms);
+        P3dChainInput {
+            accession: self.acc.clone(),
+            secondary_accession: Some(self.sec_acc.clone()),
+            description: "Wave 12 test chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: self.res.clone(),
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.8),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 20,
+            states_3di,
+            state0_frame: self.frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors,
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    fn to_precomputed(
+        &self,
+        chain_id: P3dChainId,
+        bound_cofactors: Vec<CofactorCode>,
+    ) -> PrecomputedCluster3d {
+        let len_u16 = u16::try_from(self.res.len()).expect("len u16");
+        let resolved = ResolvedSequenceEnsemble3D {
+            source: EnsembleResolutionSource::LinkedStructureVault { chain_id },
+            structure_source: Some(StructureSource::WwPdb),
+            license: None,
+            chain_residues: self.res.clone(),
+            ensemble: StoredEnsemble3D {
+                state0: self.frame.clone(),
+                variant_deltas: Vec::new(),
+            },
+            states_3di: None,
+            span: Some(CanonicalSpan0::from_raw(0, len_u16).expect("span")),
+            full_chain_len: Some(len_u16),
+            termini: SequenceTermini::BOTH_INTACT,
+            ref_segments: Vec::new(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            resolution_angstroms: Some(1.8),
+            primary_accession: Some(self.acc.clone()),
+            secondary_accession: Some(self.sec_acc.clone()),
+            bound_cofactors,
+            cofactor_contact_positions: Vec::new(),
+        };
+        PrecomputedCluster3d::new(self.res.clone(), resolved, self.atoms.clone())
+    }
+
+    fn slice_prefix(&self, len: usize) -> Self {
+        let sub_res = self.res[..len].to_vec();
+        let sub_atoms = self.atoms[..len].to_vec();
+        let sub_frame =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&sub_res, &sub_atoms, None)
+                .expect("sub frame");
+        Self {
+            acc: self.acc.clone(),
+            sec_acc: self.sec_acc.clone(),
+            res: sub_res,
+            atoms: sub_atoms,
+            frame: sub_frame,
+        }
+    }
+}
+
+#[test]
+fn wave12_excised_active_site_enforces_chain_local_contact_dist_on_partner_bleed_hem() {
+    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+    let seq = test_seq(60);
+    let far_fix = HelicalChainFixture::build("1FAR_A", "P99901", &seq);
+    let loc_fix = HelicalChainFixture::build("1LOC_A", "P99902", &seq);
+
+    let mut w = StructureVaultWriter::new();
+    for (fix, min_dist) in [(&far_fix, 42u8), (&loc_fix, 21u8)] {
+        w.add_chain_with_ligand_contacts(
+            fix.to_p3d_input(vec![hem]),
+            vec![P3dLigandContactInput {
+                code: hem,
+                chemistry: RawLigandChemistryDesc {
+                    donor_atom_count: 5,
+                    cys_donors: 0,
+                    his_asp_glu_donors: 2,
+                    min_dist_tenth_a: min_dist,
+                    flags: 0,
+                    reserved: 0,
+                },
+                contact_positions: vec![20, 22, 24, 26, 28],
+            }],
+        )
+        .expect("add hem chain");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("hem_bleed.p3d");
+    w.finish(&p3d_path).expect("finish p3d");
+    let reader =
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
+            .expect("open p3d reader");
+
+    let p3d_far = far_fix.to_precomputed(
+        reader
+            .resolve_primary_chain_id_for_selector("1FAR_A")
+            .expect("far"),
+        vec![hem],
+    );
+    let p3d_loc = loc_fix.to_precomputed(
+        reader
+            .resolve_primary_chain_id_for_selector("1LOC_A")
+            .expect("loc"),
+        vec![hem],
+    );
+    let trunc_seq = &seq[0..18];
+    let proj_far = AtomConstructProjection::<Construct>::build(&p3d_far, trunc_seq);
+    let proj_loc = AtomConstructProjection::<Construct>::build(&p3d_loc, trunc_seq);
+
+    let far_hits = detect_excised_metal_or_catalytic_sites(
+        Some(&reader),
+        &p3d_far,
+        &proj_far,
+        trunc_seq,
+        None,
+    );
+    assert!(
+        far_hits.is_empty(),
+        "Partner-chain HEM (min_dist_tenth_a=42 > 35) must NOT fire EXCISED_METAL_OR_CATALYTIC_SITE: {far_hits:?}"
+    );
+    let loc_hits = detect_excised_metal_or_catalytic_sites(
+        Some(&reader),
+        &p3d_loc,
+        &proj_loc,
+        trunc_seq,
+        None,
+    );
+    assert!(
+        loc_hits.iter().any(|h| {
+            h.kind == ExcisedActiveSiteKind::HoloProstheticCofactor
+                && h.site_label == "HEM"
+                && h.retained_donors == 0
+        }),
+        "Chain-local HEM (min_dist_tenth_a=21 <= 35) excised by truncation must fire HoloProstheticCofactor: {loc_hits:?}"
+    );
+}
+
+#[test]
+fn wave12_classify_template_pocket_occupancy_subrange_unresolved_and_legacy_fullchain() {
+    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+    let seq = test_seq(60);
+    let fus_fix = HelicalChainFixture::build("1FUS_A", "P99903", &seq);
+    let apo_fix = HelicalChainFixture::build("1APO_A", "P99904", &seq);
+
+    let mut w = StructureVaultWriter::new();
+    w.add_chain_with_ligand_contacts(
+        fus_fix.to_p3d_input(vec![hem]),
+        vec![P3dLigandContactInput {
+            code: hem,
+            chemistry: RawLigandChemistryDesc {
+                donor_atom_count: 4,
+                cys_donors: 0,
+                his_asp_glu_donors: 2,
+                min_dist_tenth_a: 21,
+                flags: 0,
+                reserved: 0,
+            },
+            // Contacts strictly in C-terminal fusion partner [40..60)
+            contact_positions: vec![40, 44, 48, 52],
+        }],
+    )
+    .expect("add fusion chain");
+    w.add_chain(apo_fix.to_p3d_input(Vec::new()))
+        .expect("add unannotated chain");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("pocket_occ.p3d");
+    w.finish(&p3d_path).expect("finish p3d");
+    let reader =
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"))
+            .expect("open p3d reader");
+
+    let fus_cid = reader
+        .resolve_primary_chain_id_for_selector("1FUS_A")
+        .expect("1FUS_A id");
+    let apo_cid = reader
+        .resolve_primary_chain_id_for_selector("1APO_A")
+        .expect("1APO_A id");
+    let sub_fix = fus_fix.slice_prefix(30);
+
+    // (a) Subrange N-terminal slice [0..30) of fusion chain whose PV3DCOF2 HEM lies in [40..60)
+    let p3d_sub =
+        sub_fix
+            .to_precomputed(fus_cid, vec![hem])
+            .with_slice_frame(P3dChainSliceFrame::Subrange {
+                start_0based: 0,
+                unsliced_span_len: 60,
+            });
+    assert_eq!(
+        classify_template_pocket_occupancy(&p3d_sub, Some(&reader)),
+        PocketOccupancyAuthority::ApoUnoccupied,
+    );
+
+    // (b) SubrangeUnresolvedOffset -> fails closed via bound_cofactors=[HEM]
+    let p3d_unres = sub_fix
+        .to_precomputed(fus_cid, vec![hem])
+        .with_slice_frame(P3dChainSliceFrame::SubrangeUnresolvedOffset);
+    assert_eq!(
+        classify_template_pocket_occupancy(&p3d_unres, Some(&reader)),
+        PocketOccupancyAuthority::HoloBiologicalOccupied,
+    );
+
+    // (c) FullChain without PV3DCOF2 entries + legacy bound_cofactors=[HEM] -> HoloBiologicalOccupied
+    let p3d_legacy_holo = apo_fix.to_precomputed(apo_cid, vec![hem]);
+    assert_eq!(
+        classify_template_pocket_occupancy(&p3d_legacy_holo, Some(&reader)),
+        PocketOccupancyAuthority::HoloBiologicalOccupied,
+    );
+
+    // (d) FullChain without PV3DCOF2 entries + empty bound_cofactors -> ApoUnoccupied
+    let p3d_legacy_apo = apo_fix.to_precomputed(apo_cid, Vec::new());
+    assert_eq!(
+        classify_template_pocket_occupancy(&p3d_legacy_apo, Some(&reader)),
+        PocketOccupancyAuthority::ApoUnoccupied,
+    );
 }

@@ -811,12 +811,18 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
     };
     let entries = rebased_chain_ligand_entries(reader, p3d);
     if entries.is_empty() {
-        if p3d.is_subrange_sliced() {
-            return PocketOccupancyAuthority::from_bound_cofactors(
-                &p3d.resolved_3d.bound_cofactors,
-            );
+        let raw_has_cof2 = reader
+            .chain_ligand_entries_iter(p3d.chain_id())
+            .next()
+            .is_some();
+        if matches!(
+            p3d.slice_frame(),
+            pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
+        ) && raw_has_cof2
+        {
+            return PocketOccupancyAuthority::ApoUnoccupied;
         }
-        return PocketOccupancyAuthority::ApoUnoccupied;
+        return PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
     }
     let has_non_inhibitor_organic = entries.iter().any(|e| {
         is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
