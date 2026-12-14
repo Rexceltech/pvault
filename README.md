@@ -32,7 +32,7 @@ Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or ma
 
 ```bash
 # 1. Download prebuilt binary (Linux x86_64-unknown-linux-musl, Linux aarch64-unknown-linux-musl, or macOS aarch64-apple-darwin)
-VERSION="v0.1.0-rc.3"
+VERSION="v0.1.0-rc.4"
 TARGET="x86_64-unknown-linux-musl"   # or aarch64-unknown-linux-musl / aarch64-apple-darwin
 curl -fLO "https://github.com/Rexceltech/pvault/releases/download/${VERSION}/pvault-${VERSION}-${TARGET}.tar.gz"
 tar -xzf "pvault-${VERSION}-${TARGET}.tar.gz"
