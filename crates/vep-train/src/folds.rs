@@ -80,12 +80,35 @@ pub struct CrossFoldLeakageReport {
     pub bridge_capped_pfam_clan_id_count: usize,
     #[serde(default)]
     pub bridge_capped_pfam_fam_id_count: usize,
+    /// Number of bridge-capped `CATH` `C.A.T.H` keys that actually spanned `>= 2` folds.
+    #[serde(default)]
+    pub bridge_capped_cross_fold_cath_h_key: usize,
+    /// Number of bridge-capped `Pfam-A` clan IDs that actually spanned `>= 2` folds.
+    #[serde(default)]
+    pub bridge_capped_cross_fold_pfam_clan_id: usize,
+    /// Number of bridge-capped `Pfam-A` family IDs that actually spanned `>= 2` folds.
+    #[serde(default)]
+    pub bridge_capped_cross_fold_pfam_fam_id: usize,
 }
 
 impl CrossFoldLeakageReport {
+    /// Strict zero-leakage predicate: requires zero Tier-1 sequence overlaps, zero non-hub
+    /// Tier-2/3 overlaps, AND zero actual cross-fold splits among bridge-capped keys
+    /// (intentional universal `hub_capped_*` hubs remain excluded).
     #[inline]
     #[must_use]
     pub const fn is_zero_leakage(&self) -> bool {
+        self.is_zero_non_bridge_leakage()
+            && self.bridge_capped_cross_fold_cath_h_key == 0
+            && self.bridge_capped_cross_fold_pfam_clan_id == 0
+            && self.bridge_capped_cross_fold_pfam_fam_id == 0
+    }
+
+    /// Returns `true` iff all Tier-1 sequence axes and all non-hub, non-bridge-capped Tier-2/3
+    /// family/clan/superfamily axes have zero cross-fold overlap.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_non_bridge_leakage(&self) -> bool {
         self.overlap_u30_cid == 0
             && self.overlap_sprot_cid == 0
             && self.overlap_seq_hash64 == 0
@@ -456,69 +479,79 @@ pub fn assign_unseen_fold_cv(
 
 /// Streaming cross-fold leakage accumulator fed one shard at a time during post-build read-back
 /// verification (`INV-VEP-TRANSITIVE-CV-1`, `INV-VEP-ATOMIC-IO-1`, `INV-W1-FOLD-BALANCE-1`).
+///
+/// Separates intentional universal hub exclusions (`hub_capped_*`) from percolation bridge-capped
+/// keys (`bridge_capped_*`) so cross-fold splits of bridge-capped families/clans/superfamilies are
+/// explicitly measured and fail strict [`CrossFoldLeakageReport::is_zero_leakage`].
 #[derive(Clone, Debug)]
 pub struct CrossFoldLeakageVerifier {
-    excluded_clans: HashSet<u32>,
-    excluded_fams: HashSet<u32>,
-    excluded_cath: HashSet<u64>,
-    bridge_capped_cath_count: usize,
-    bridge_capped_clan_count: usize,
-    bridge_capped_fam_count: usize,
+    hub_excluded_clans: HashSet<u32>,
+    hub_excluded_fams: HashSet<u32>,
+    hub_excluded_cath: HashSet<u64>,
+    bridge_capped_clans: HashSet<u32>,
+    bridge_capped_fams: HashSet<u32>,
+    bridge_capped_cath: HashSet<u64>,
     u30_fold: HashMap<u32, u8>,
     sprot_fold: HashMap<u32, u8>,
     hash_fold: HashMap<u64, u8>,
     cath_fold: HashMap<u64, u8>,
     clan_fold: HashMap<u32, u8>,
     fam_fold: HashMap<u32, u8>,
+    bridge_cath_fold: HashMap<u64, u8>,
+    bridge_clan_fold: HashMap<u32, u8>,
+    bridge_fam_fold: HashMap<u32, u8>,
     leaked_u30: BTreeSet<u32>,
     leaked_sprot: BTreeSet<u32>,
     leaked_hash: BTreeSet<u64>,
     leaked_cath: BTreeSet<u64>,
     leaked_clan: BTreeSet<u32>,
     leaked_fam: BTreeSet<u32>,
+    leaked_bridge_cath: BTreeSet<u64>,
+    leaked_bridge_clan: BTreeSet<u32>,
+    leaked_bridge_fam: BTreeSet<u32>,
     total_records: usize,
 }
 
 impl CrossFoldLeakageVerifier {
     #[must_use]
     pub fn new(hub_cap: &HubCapSummary) -> Self {
-        let excluded_clans: HashSet<u32> = hub_cap
-            .hub_capped_pfam_clans
-            .iter()
-            .chain(&hub_cap.bridge_capped_pfam_clans)
-            .copied()
-            .collect();
-        let excluded_fams: HashSet<u32> = hub_cap
-            .hub_capped_pfam_fams
-            .iter()
-            .chain(&hub_cap.bridge_capped_pfam_fams)
-            .copied()
-            .collect();
-        let excluded_cath: HashSet<u64> = hub_cap
-            .hub_capped_cath_h_keys
-            .iter()
-            .chain(&hub_cap.bridge_capped_cath_h_keys)
-            .copied()
-            .collect();
+        let hub_excluded_clans: HashSet<u32> =
+            hub_cap.hub_capped_pfam_clans.iter().copied().collect();
+        let hub_excluded_fams: HashSet<u32> =
+            hub_cap.hub_capped_pfam_fams.iter().copied().collect();
+        let hub_excluded_cath: HashSet<u64> =
+            hub_cap.hub_capped_cath_h_keys.iter().copied().collect();
+        let bridge_capped_clans: HashSet<u32> =
+            hub_cap.bridge_capped_pfam_clans.iter().copied().collect();
+        let bridge_capped_fams: HashSet<u32> =
+            hub_cap.bridge_capped_pfam_fams.iter().copied().collect();
+        let bridge_capped_cath: HashSet<u64> =
+            hub_cap.bridge_capped_cath_h_keys.iter().copied().collect();
         Self {
-            excluded_clans,
-            excluded_fams,
-            excluded_cath,
-            bridge_capped_cath_count: hub_cap.bridge_capped_cath_h_keys.len(),
-            bridge_capped_clan_count: hub_cap.bridge_capped_pfam_clans.len(),
-            bridge_capped_fam_count: hub_cap.bridge_capped_pfam_fams.len(),
+            hub_excluded_clans,
+            hub_excluded_fams,
+            hub_excluded_cath,
+            bridge_capped_clans,
+            bridge_capped_fams,
+            bridge_capped_cath,
             u30_fold: HashMap::new(),
             sprot_fold: HashMap::new(),
             hash_fold: HashMap::new(),
             cath_fold: HashMap::new(),
             clan_fold: HashMap::new(),
             fam_fold: HashMap::new(),
+            bridge_cath_fold: HashMap::new(),
+            bridge_clan_fold: HashMap::new(),
+            bridge_fam_fold: HashMap::new(),
             leaked_u30: BTreeSet::new(),
             leaked_sprot: BTreeSet::new(),
             leaked_hash: BTreeSet::new(),
             leaked_cath: BTreeSet::new(),
             leaked_clan: BTreeSet::new(),
             leaked_fam: BTreeSet::new(),
+            leaked_bridge_cath: BTreeSet::new(),
+            leaked_bridge_clan: BTreeSet::new(),
+            leaked_bridge_fam: BTreeSet::new(),
             total_records: 0,
         }
     }
@@ -544,29 +577,56 @@ impl CrossFoldLeakageVerifier {
             rec.seq_hash64,
             fold,
         );
-        if rec.cath_h_key != 0 && !self.excluded_cath.contains(&rec.cath_h_key) {
-            check_fold_map(
-                &mut self.cath_fold,
-                &mut self.leaked_cath,
-                rec.cath_h_key,
-                fold,
-            );
+        if rec.cath_h_key != 0 && !self.hub_excluded_cath.contains(&rec.cath_h_key) {
+            if self.bridge_capped_cath.contains(&rec.cath_h_key) {
+                check_fold_map(
+                    &mut self.bridge_cath_fold,
+                    &mut self.leaked_bridge_cath,
+                    rec.cath_h_key,
+                    fold,
+                );
+            } else {
+                check_fold_map(
+                    &mut self.cath_fold,
+                    &mut self.leaked_cath,
+                    rec.cath_h_key,
+                    fold,
+                );
+            }
         }
-        if rec.pfam_clan_id != 0 && !self.excluded_clans.contains(&rec.pfam_clan_id) {
-            check_fold_map(
-                &mut self.clan_fold,
-                &mut self.leaked_clan,
-                rec.pfam_clan_id,
-                fold,
-            );
+        if rec.pfam_clan_id != 0 && !self.hub_excluded_clans.contains(&rec.pfam_clan_id) {
+            if self.bridge_capped_clans.contains(&rec.pfam_clan_id) {
+                check_fold_map(
+                    &mut self.bridge_clan_fold,
+                    &mut self.leaked_bridge_clan,
+                    rec.pfam_clan_id,
+                    fold,
+                );
+            } else {
+                check_fold_map(
+                    &mut self.clan_fold,
+                    &mut self.leaked_clan,
+                    rec.pfam_clan_id,
+                    fold,
+                );
+            }
         }
-        if rec.pfam_fam_id != 0 && !self.excluded_fams.contains(&rec.pfam_fam_id) {
-            check_fold_map(
-                &mut self.fam_fold,
-                &mut self.leaked_fam,
-                rec.pfam_fam_id,
-                fold,
-            );
+        if rec.pfam_fam_id != 0 && !self.hub_excluded_fams.contains(&rec.pfam_fam_id) {
+            if self.bridge_capped_fams.contains(&rec.pfam_fam_id) {
+                check_fold_map(
+                    &mut self.bridge_fam_fold,
+                    &mut self.leaked_bridge_fam,
+                    rec.pfam_fam_id,
+                    fold,
+                );
+            } else {
+                check_fold_map(
+                    &mut self.fam_fold,
+                    &mut self.leaked_fam,
+                    rec.pfam_fam_id,
+                    fold,
+                );
+            }
         }
     }
 
@@ -580,9 +640,12 @@ impl CrossFoldLeakageVerifier {
             overlap_non_hub_cath_h_key: self.leaked_cath.len(),
             overlap_non_hub_pfam_clan_id: self.leaked_clan.len(),
             overlap_non_hub_pfam_fam_id: self.leaked_fam.len(),
-            bridge_capped_cath_h_key_count: self.bridge_capped_cath_count,
-            bridge_capped_pfam_clan_id_count: self.bridge_capped_clan_count,
-            bridge_capped_pfam_fam_id_count: self.bridge_capped_fam_count,
+            bridge_capped_cath_h_key_count: self.bridge_capped_cath.len(),
+            bridge_capped_pfam_clan_id_count: self.bridge_capped_clans.len(),
+            bridge_capped_pfam_fam_id_count: self.bridge_capped_fams.len(),
+            bridge_capped_cross_fold_cath_h_key: self.leaked_bridge_cath.len(),
+            bridge_capped_cross_fold_pfam_clan_id: self.leaked_bridge_clan.len(),
+            bridge_capped_cross_fold_pfam_fam_id: self.leaked_bridge_fam.len(),
         }
     }
 }
@@ -796,10 +859,19 @@ mod tests {
             });
         }
         let report = verifier.finish();
-        assert!(report.is_zero_leakage(), "{report:?}");
+        assert!(report.is_zero_non_bridge_leakage(), "{report:?}");
         assert_eq!(
             report.bridge_capped_cath_h_key_count,
             outcome.hub_cap.bridge_capped_cath_h_keys.len()
+        );
+        // Bridge-capped CATH bridges that span multiple folds must fail strict `is_zero_leakage()`.
+        assert!(
+            report.bridge_capped_cross_fold_cath_h_key > 0,
+            "expected bridge-capped CATH keys spanning folds to be explicitly counted: {report:?}"
+        );
+        assert!(
+            !report.is_zero_leakage(),
+            "strict is_zero_leakage() must fail when bridge-capped CATH keys span folds: {report:?}"
         );
     }
 
@@ -954,5 +1026,101 @@ mod tests {
             serde_json::from_str(legacy_rep).unwrap_or_default();
         assert!(parsed_rep.is_zero_leakage());
         assert_eq!(parsed_rep.bridge_capped_pfam_fam_id_count, 0);
+        assert_eq!(parsed_rep.bridge_capped_cross_fold_cath_h_key, 0);
+        assert_eq!(parsed_rep.bridge_capped_cross_fold_pfam_clan_id, 0);
+        assert_eq!(parsed_rep.bridge_capped_cross_fold_pfam_fam_id, 0);
+    }
+
+    #[test]
+    fn bridge_capped_cross_fold_splits_fail_strict_zero_leakage_while_hubs_stay_excluded() {
+        let cath_bridge = pack_cath_h_key(3, 40, 50, 720);
+        let cath_hub = pack_cath_h_key(1, 10, 10, 10);
+        let hub_cap = HubCapSummary {
+            hub_cluster_threshold: 25,
+            hub_capped_pfam_clans: vec![99],
+            hub_capped_pfam_fams: vec![88],
+            hub_capped_cath_h_keys: vec![cath_hub],
+            bridge_capped_pfam_fams: vec![501],
+            bridge_capped_pfam_clans: vec![601],
+            bridge_capped_cath_h_keys: vec![cath_bridge],
+            ..HubCapSummary::default()
+        };
+
+        // 1. Bridge-capped keys staying within a single fold + universal hubs spanning folds
+        //    must still pass strict `is_zero_leakage()`.
+        let mut clean = CrossFoldLeakageVerifier::new(&hub_cap);
+        clean.observe_record(&RawVepRecord {
+            seq_hash64: 1,
+            u30_cid: 10,
+            sprot_cid: 100,
+            cath_h_key: cath_hub,
+            pfam_fam_id: 88,
+            pfam_clan_id: 99,
+            fold_id: 0,
+            ..RawVepRecord::default()
+        });
+        clean.observe_record(&RawVepRecord {
+            seq_hash64: 2,
+            u30_cid: 20,
+            sprot_cid: 200,
+            cath_h_key: cath_hub,
+            pfam_fam_id: 88,
+            pfam_clan_id: 99,
+            fold_id: 1,
+            ..RawVepRecord::default()
+        });
+        clean.observe_record(&RawVepRecord {
+            seq_hash64: 3,
+            u30_cid: 30,
+            sprot_cid: 300,
+            cath_h_key: cath_bridge,
+            pfam_fam_id: 501,
+            pfam_clan_id: 601,
+            fold_id: 2,
+            ..RawVepRecord::default()
+        });
+        clean.observe_record(&RawVepRecord {
+            seq_hash64: 4,
+            u30_cid: 40,
+            sprot_cid: 400,
+            cath_h_key: cath_bridge,
+            pfam_fam_id: 501,
+            pfam_clan_id: 601,
+            fold_id: 2,
+            ..RawVepRecord::default()
+        });
+        let clean_rep = clean.finish();
+        assert!(clean_rep.is_zero_leakage(), "{clean_rep:?}");
+        assert!(clean_rep.is_zero_non_bridge_leakage(), "{clean_rep:?}");
+
+        // 2. Bridge-capped Pfam/clan/CATH keys spanning folds must fail strict `is_zero_leakage()`
+        //    with exact counts while keeping `is_zero_non_bridge_leakage() == true`.
+        let mut split = CrossFoldLeakageVerifier::new(&hub_cap);
+        split.observe_record(&RawVepRecord {
+            seq_hash64: 10,
+            u30_cid: 100,
+            sprot_cid: 1000,
+            cath_h_key: cath_bridge,
+            pfam_fam_id: 501,
+            pfam_clan_id: 601,
+            fold_id: 0,
+            ..RawVepRecord::default()
+        });
+        split.observe_record(&RawVepRecord {
+            seq_hash64: 11,
+            u30_cid: 101,
+            sprot_cid: 1001,
+            cath_h_key: cath_bridge,
+            pfam_fam_id: 501,
+            pfam_clan_id: 601,
+            fold_id: 1,
+            ..RawVepRecord::default()
+        });
+        let split_rep = split.finish();
+        assert!(split_rep.is_zero_non_bridge_leakage(), "{split_rep:?}");
+        assert!(!split_rep.is_zero_leakage(), "{split_rep:?}");
+        assert_eq!(split_rep.bridge_capped_cross_fold_cath_h_key, 1);
+        assert_eq!(split_rep.bridge_capped_cross_fold_pfam_clan_id, 1);
+        assert_eq!(split_rep.bridge_capped_cross_fold_pfam_fam_id, 1);
     }
 }
