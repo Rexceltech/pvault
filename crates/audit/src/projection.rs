@@ -152,23 +152,210 @@ impl<F> AtomConstructProjection<F> {
         let is_identity = atoms_len == active_seq.len()
             && atoms_len == construct_len
             && proj.is_exact_sequence_identity();
-        let atom_to_construct = (0..atoms_len)
+        let mut atom_to_construct: Vec<Option<Pos0<F>>> = (0..atoms_len)
             .map(|a_idx| {
                 ModelAtomIdx0::try_from_usize(a_idx).and_then(|a0| proj.project_0based(a0))
             })
             .collect();
-        let construct_to_atom = (0..construct_len)
+        let mut construct_to_atom: Vec<Option<ModelAtomIdx0>> = (0..construct_len)
             .map(|q_idx| {
                 Pos0::<F>::try_from_usize(q_idx)
                     .and_then(|q0| proj.project_back_0based(q0))
                     .filter(|a| a.as_usize() < atoms_len)
             })
             .collect();
+        if !template_gap_runs.is_empty() && !is_identity {
+            Self::reconcile_gap_run_boundary_shifts(
+                active_seq,
+                construct_residues,
+                &template_gap_runs,
+                &mut atom_to_construct,
+                &mut construct_to_atom,
+            );
+        }
         Self {
             atom_to_construct,
             construct_to_atom,
             is_identity,
             template_gap_runs,
+        }
+    }
+
+    /// Resolves score-equivalent Gotoh gap-placement tie-breaks adjacent to crystallographic
+    /// missing-density [`PolymerGapRun`] boundaries (e.g., identical flanking residues across an
+    /// unmodeled ICL3 loop in `9Q3L_A`). Shifts a contiguous block of `<= 8` atoms across the
+    /// query deletion onto the true crystallographic gap boundary strictly when `new_matches >=
+    /// old_matches`, preserving bijection and exact alignment score while eliminating artificial
+    /// double-gap penalties and coordinate teleportation across missing loops.
+    fn reconcile_gap_run_boundary_shifts(
+        active_seq: &[Residue],
+        construct_residues: &[Residue],
+        template_gap_runs: &[PolymerGapRun],
+        atom_to_construct: &mut [Option<Pos0<F>>],
+        construct_to_atom: &mut [Option<ModelAtomIdx0>],
+    ) {
+        const MAX_SHIFT_AA: usize = 8;
+        let atoms_len = active_seq.len().min(atom_to_construct.len());
+        for gap in template_gap_runs {
+            let g = usize::from(gap.atom_idx);
+            let missing = usize::from(gap.missing_residues);
+            if g == 0 || g >= atoms_len || missing == 0 {
+                continue;
+            }
+            let (Some(ql_pos), Some(qr_pos)) = (atom_to_construct[g - 1], atom_to_construct[g])
+            else {
+                continue;
+            };
+            let ql = ql_pos.as_usize();
+            let qr = qr_pos.as_usize();
+            // Gap is already aligned at `g` (or non-contiguous); leave untouched.
+            if qr != ql.saturating_add(1) {
+                continue;
+            }
+            if Self::try_shift_left_gap_to_boundary(
+                active_seq,
+                construct_residues,
+                g,
+                MAX_SHIFT_AA,
+                atom_to_construct,
+                construct_to_atom,
+            ) {
+                continue;
+            }
+            Self::try_shift_right_gap_to_boundary(
+                active_seq,
+                construct_residues,
+                g,
+                MAX_SHIFT_AA,
+                atom_to_construct,
+                construct_to_atom,
+            );
+        }
+    }
+
+    fn try_shift_left_gap_to_boundary(
+        active_seq: &[Residue],
+        construct_residues: &[Residue],
+        g: usize,
+        max_shift: usize,
+        atom_to_construct: &mut [Option<Pos0<F>>],
+        construct_to_atom: &mut [Option<ModelAtomIdx0>],
+    ) -> bool {
+        let min_a = g.saturating_sub(max_shift).max(1);
+        for a in (min_a..g).rev() {
+            let (Some(qp_pos), Some(qa_pos)) = (atom_to_construct[a - 1], atom_to_construct[a])
+            else {
+                return false;
+            };
+            let qp = qp_pos.as_usize();
+            let qa = qa_pos.as_usize();
+            if qa == qp.saturating_add(1) {
+                continue;
+            }
+            if qa <= qp.saturating_add(1) {
+                return false;
+            }
+            let k = g - a;
+            let new_start = qp + 1;
+            if new_start.saturating_add(k) > qa {
+                return false;
+            }
+            let contiguous_and_free = (0..k).all(|t| {
+                atom_to_construct[a + t].map(Pos0::as_usize) == Some(qa + t)
+                    && construct_to_atom[new_start + t].is_none()
+            });
+            if !contiguous_and_free {
+                return false;
+            }
+            let old_matches: usize = (0..k)
+                .filter(|&t| active_seq[a + t] == construct_residues[qa + t])
+                .count();
+            let new_matches: usize = (0..k)
+                .filter(|&t| active_seq[a + t] == construct_residues[new_start + t])
+                .count();
+            if new_matches < old_matches {
+                return false;
+            }
+            for t in 0..k {
+                construct_to_atom[qa + t] = None;
+            }
+            for t in 0..k {
+                if let (Some(q_pos), Some(a_idx)) = (
+                    Pos0::<F>::try_from_usize(new_start + t),
+                    ModelAtomIdx0::try_from_usize(a + t),
+                ) {
+                    atom_to_construct[a + t] = Some(q_pos);
+                    construct_to_atom[new_start + t] = Some(a_idx);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_shift_right_gap_to_boundary(
+        active_seq: &[Residue],
+        construct_residues: &[Residue],
+        g: usize,
+        max_shift: usize,
+        atom_to_construct: &mut [Option<Pos0<F>>],
+        construct_to_atom: &mut [Option<ModelAtomIdx0>],
+    ) {
+        let atoms_len = active_seq.len().min(atom_to_construct.len());
+        let construct_len = construct_residues.len().min(construct_to_atom.len());
+        let max_a = g.saturating_add(max_shift).min(atoms_len.saturating_sub(1));
+        for a in g..max_a {
+            let (Some(qa_pos), Some(qn_pos)) = (atom_to_construct[a], atom_to_construct[a + 1])
+            else {
+                return;
+            };
+            let qa = qa_pos.as_usize();
+            let qn = qn_pos.as_usize();
+            if qn == qa.saturating_add(1) {
+                continue;
+            }
+            if qn <= qa.saturating_add(1) || qn > construct_len {
+                return;
+            }
+            let k = a + 1 - g;
+            let Some(old_start) = (qa + 1).checked_sub(k) else {
+                return;
+            };
+            let Some(new_start) = qn.checked_sub(k) else {
+                return;
+            };
+            if new_start < old_start.saturating_add(k) {
+                return;
+            }
+            let contiguous_and_free = (0..k).all(|t| {
+                atom_to_construct[g + t].map(Pos0::as_usize) == Some(old_start + t)
+                    && construct_to_atom[new_start + t].is_none()
+            });
+            if !contiguous_and_free {
+                return;
+            }
+            let old_matches: usize = (0..k)
+                .filter(|&t| active_seq[g + t] == construct_residues[old_start + t])
+                .count();
+            let new_matches: usize = (0..k)
+                .filter(|&t| active_seq[g + t] == construct_residues[new_start + t])
+                .count();
+            if new_matches < old_matches {
+                return;
+            }
+            for t in 0..k {
+                construct_to_atom[old_start + t] = None;
+            }
+            for t in 0..k {
+                if let (Some(q_pos), Some(a_idx)) = (
+                    Pos0::<F>::try_from_usize(new_start + t),
+                    ModelAtomIdx0::try_from_usize(g + t),
+                ) {
+                    atom_to_construct[g + t] = Some(q_pos);
+                    construct_to_atom[new_start + t] = Some(a_idx);
+                }
+            }
+            return;
         }
     }
 

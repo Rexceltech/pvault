@@ -262,8 +262,20 @@ fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
     let combined = land_3d
         .score_substitutions(&muts)
         .expect("3d-only double mutant");
-    let primary = select_batch_substitution_primary_edit(&land_3d, &ref_res, 0, &muts, &combined)
-        .expect("primary edit");
+    let primary = select_batch_substitution_primary_edit(
+        &land_3d,
+        &ref_res,
+        None,
+        SiteTrackFrameSpan {
+            raw_parent_len: ref_res.len(),
+            cargo_offset0: 0,
+            cargo_len: ref_res.len(),
+        },
+        &muts,
+        &combined,
+    )
+    .0
+    .expect("primary edit");
     let rendered = primary.render();
     // Must blame catastrophic site 2 (D2A) rather than benign first mutation M1A, and display
     // exact nat units (-4.00 nats), NOT bit-scaled (-5.77 nats).

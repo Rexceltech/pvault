@@ -75,6 +75,7 @@ pub(super) struct CysAuditOutcome {
     pub(super) buried_free_cysteines_count: u16,
     pub(super) metal_coordinated_cysteines_count: u16,
     pub(super) metal_coordinated_residues: Vec<ModelAtomPos1>,
+    pub(super) ambiguous_cryoem_disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
 }
 
 impl CysAuditOutcome {
@@ -89,8 +90,19 @@ impl CysAuditOutcome {
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
+            ambiguous_cryoem_disulfide_pairs: Vec::new(),
         }
     }
+}
+
+pub(super) struct FreeCysClassifyInput<'a> {
+    pub(super) input: &'a HseSapInput<'a>,
+    pub(super) frames: &'a [ResidueHseFrame],
+    pub(super) seq: &'a [Residue],
+    pub(super) chi_frame: Option<&'a AnchoredTorsionFrame>,
+    pub(super) cys_entries: &'a [IndexedCys],
+    pub(super) twilight_abstained_mask: Option<&'a [bool]>,
+    pub(super) max_reported: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -804,16 +816,28 @@ pub(super) fn audit_3d_cysteines(
         };
     }
 
+    // Post-matching cryo-EM twilight-zone disulfide abstention (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`):
+    // strictly on remaining unmatched non-metal cysteines outside `disulfide_register_untrusted_mask`.
+    let (ambiguous_cryoem_disulfide_pairs, twilight_abstained_mask) =
+        super::disulfide_geom::pair_cryoem_twilight_disulfides(
+            input,
+            &cys_entries,
+            &per_residue_state,
+        );
+
     // Step 4: Classify remaining unassigned cysteines into ExposedFreeThiol vs. BuriedFreeThiol,
-    // abstaining on register-untrusted Cys and their candidate disulfide partners (`INV-CORE-TEMPLATE-MUT-COMP-3`).
+    // abstaining on register-untrusted Cys, their candidate partners, and cryo-EM twilight pairs.
     let free_cys = super::cys_metal_solver::classify_remaining_free_cysteines(
-        input,
-        frames,
-        seq,
-        chi_frame,
-        &cys_entries,
+        &FreeCysClassifyInput {
+            input,
+            frames,
+            seq,
+            chi_frame,
+            cys_entries: &cys_entries,
+            twilight_abstained_mask: twilight_abstained_mask.as_deref(),
+            max_reported,
+        },
         &mut per_residue_state,
-        max_reported,
     );
 
     CysAuditOutcome {
@@ -826,6 +850,7 @@ pub(super) fn audit_3d_cysteines(
         buried_free_cysteines_count: free_cys.buried_free_cysteines_count,
         metal_coordinated_cysteines_count: out.metal_cys_count,
         metal_coordinated_residues,
+        ambiguous_cryoem_disulfide_pairs,
     }
 }
 

@@ -3,15 +3,13 @@
 //! Surface Area Burial (`pvault_3d::hse::cys_matching_and_sasa`).
 
 use super::cys_metal::{
-    DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A, DisulfideCandidateGeom, DisulfideEvidenceKind,
-    IndexedCys, effective_cys_metal_sep,
+    DisulfideCandidateGeom, DisulfideEvidenceKind, IndexedCys, effective_cys_metal_sep,
 };
-use super::dto::{
-    DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,
-    DISULFIDE_CB_SHORT_SEP_MAX_A, DISULFIDE_SG_CA_MAX_A, DISULFIDE_SG_CB_MAX_A, DISULFIDE_SG_MAX_A,
-    DISULFIDE_SG_MIN_A, HseSapInput,
+use super::disulfide_geom::{
+    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
 };
-use crate::math::{dist_sq, dot, is_finite_xyz, sub};
+use super::dto::HseSapInput;
+use crate::math::{dist_sq, is_finite_xyz};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use crate::sidechain::{AtomElement, reconstruct_modeled_residue_heavy_atoms};
 use crate::state3di::{CA_BLOCK_LEN, CaBlockAabb, resolve_residue_cb};
@@ -53,45 +51,6 @@ pub const DISULFIDE_FALLBACK_MIN_CA_A: f32 = 3.00;
 /// Minimum non-clashing $C_\beta - C_\beta$ separation (`2.50 Å`) required for inward `SG` fallback.
 pub const DISULFIDE_FALLBACK_MIN_CB_A: f32 = 2.50;
 
-#[derive(Copy, Clone)]
-enum SgDisulfideCheck {
-    DirectVerified(f32),
-    QuantizedFallback(f32),
-    Rejected,
-}
-
-#[inline]
-fn evaluate_sg_disulfide_distance(
-    sg_a: [f32; 3],
-    sg_b: [f32; 3],
-    ca_sq: f32,
-    cb_sq: f32,
-) -> SgDisulfideCheck {
-    if ca_sq > DISULFIDE_SG_CA_MAX_A * DISULFIDE_SG_CA_MAX_A
-        || cb_sq > DISULFIDE_SG_CB_MAX_A * DISULFIDE_SG_CB_MAX_A
-    {
-        return SgDisulfideCheck::Rejected;
-    }
-    let sg_sq = dist_sq(sg_a, sg_b);
-    let min_fb_sq = DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A * DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A;
-    let max_fb_sq = DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A * DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A;
-    if !sg_sq.is_finite() || !(min_fb_sq..=max_fb_sq).contains(&sg_sq) {
-        return SgDisulfideCheck::Rejected;
-    }
-    let min_dir_sq = DISULFIDE_SG_MIN_A * DISULFIDE_SG_MIN_A;
-    let max_dir_sq = DISULFIDE_SG_MAX_A * DISULFIDE_SG_MAX_A;
-    if (min_dir_sq..=max_dir_sq).contains(&sg_sq) {
-        return SgDisulfideCheck::DirectVerified(sg_sq.sqrt());
-    }
-    if sg_sq < min_dir_sq
-        && (ca_sq < DISULFIDE_FALLBACK_MIN_CA_A * DISULFIDE_FALLBACK_MIN_CA_A
-            || cb_sq < DISULFIDE_FALLBACK_MIN_CB_A * DISULFIDE_FALLBACK_MIN_CB_A)
-    {
-        return SgDisulfideCheck::Rejected;
-    }
-    SgDisulfideCheck::QuantizedFallback(sg_sq.sqrt())
-}
-
 /// Evaluates whether two cysteines form a covalent intra-chain disulfide bridge, returning a typed
 /// [`DisulfideCandidateGeom`] (`INV-T1-1`, `INV-A2-1`, `INV-A2-2`).
 #[inline]
@@ -104,82 +63,24 @@ pub(super) fn evaluate_disulfide_pair_candidate(
     if a.atom_idx == b.atom_idx {
         return None;
     }
-    let (i, j) = if a.atom_idx <= b.atom_idx {
-        (a.atom_idx, b.atom_idx)
+    let (i, j, sg_i, sg_j) = if a.atom_idx <= b.atom_idx {
+        (a.atom_idx, b.atom_idx, a.sg, b.sg)
     } else {
-        (b.atom_idx, a.atom_idx)
+        (b.atom_idx, a.atom_idx, b.sg, a.sg)
     };
     let sep = effective_cys_metal_sep(atoms, gap_runs, i, j);
-    if sep < 2 {
-        return None;
+    match evaluate_cys_pair_geometry(
+        &atoms[i],
+        &atoms[j],
+        sg_i,
+        sg_j,
+        CysPairSeparation::Intrachain { effective_sep: sep },
+        CryoEmTwilightPolicy::StrictCutoffOnly,
+    ) {
+        CysPairGeometryVerdict::VerifiedDisulfide(geom) => Some(geom),
+        CysPairGeometryVerdict::CryoEmTwilightAmbiguous { .. }
+        | CysPairGeometryVerdict::NotDisulfide => None,
     }
-    let cb_i = resolve_residue_cb(&atoms[i]);
-    let cb_j = resolve_residue_cb(&atoms[j]);
-    let d_ca = sub(atoms[j].ca, atoms[i].ca);
-    let ca_sq = dot(d_ca, d_ca);
-    let d_cb = sub(cb_j, cb_i);
-    let cb_sq = dot(d_cb, d_cb);
-    if !ca_sq.is_finite() || !cb_sq.is_finite() {
-        return None;
-    }
-
-    let fallback_sg_dist = if let (Some(sg_a), Some(sg_b)) = (a.sg, b.sg) {
-        match evaluate_sg_disulfide_distance(sg_a, sg_b, ca_sq, cb_sq) {
-            SgDisulfideCheck::DirectVerified(sg_dist) => {
-                return Some(DisulfideCandidateGeom {
-                    rank_dist_a: sg_dist,
-                    cb_dist_a: cb_sq.sqrt(),
-                    ca_dist_a: ca_sq.sqrt(),
-                    sg_dist_a: Some(sg_dist),
-                    evidence: DisulfideEvidenceKind::SgHeavyAtomVerified,
-                });
-            }
-            SgDisulfideCheck::QuantizedFallback(sg_dist) => Some(sg_dist),
-            SgDisulfideCheck::Rejected => return None,
-        }
-    } else {
-        None
-    };
-
-    if ca_sq > DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A
-        || cb_sq > DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A
-        || (sep <= 3 && cb_sq > DISULFIDE_CB_SHORT_SEP_MAX_A * DISULFIDE_CB_SHORT_SEP_MAX_A)
-    {
-        return None;
-    }
-    let cb_dist = cb_sq.sqrt();
-    let ca_dist = ca_sq.sqrt();
-    let proj_i = dot(d_ca, sub(cb_i, atoms[i].ca));
-    let proj_j = dot(d_ca, sub(cb_j, atoms[j].ca));
-    let convergent = proj_i > 0.0 && proj_j < 0.0;
-    let non_divergent = cb_dist <= ca_dist + 0.01 || (cb_dist < ca_dist + 0.30 && convergent);
-    if !non_divergent {
-        return None;
-    }
-    let passes_cb_gate = if sep <= 3 {
-        cb_dist <= DISULFIDE_CB_SHORT_SEP_MAX_A
-    } else if cb_dist <= 4.05 {
-        true
-    } else {
-        cb_dist <= DISULFIDE_CB_CUTOFF_A && convergent
-    };
-    if !passes_cb_gate {
-        return None;
-    }
-    let (rank_dist_a, evidence) = match fallback_sg_dist {
-        Some(sg_dist) => (
-            sg_dist,
-            DisulfideEvidenceKind::CbConvergentQuantizedSgFallback,
-        ),
-        None => (cb_dist, DisulfideEvidenceKind::CbConvergentNoSg),
-    };
-    Some(DisulfideCandidateGeom {
-        rank_dist_a,
-        cb_dist_a: cb_dist,
-        ca_dist_a: ca_dist,
-        sg_dist_a: fallback_sg_dist,
-        evidence,
-    })
 }
 
 /// Maximum connected-component vertex count solved by exact bitmask dynamic programming

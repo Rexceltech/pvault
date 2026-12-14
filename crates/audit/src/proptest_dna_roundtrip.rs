@@ -256,19 +256,29 @@ proptest! {
         let translated = translate_coding_dna_exact(dna).expect("audit dna round-trip");
         prop_assert_eq!(translated, protein);
 
-        // Honesty invariant: any DNA_* conflict forces !after_qc.synthesis_ready
-        let has_dna_conflict = report.conflicts.iter().any(|c| {
-            matches!(
+        // Honesty invariant (`INV-W9-DNA-FINALIZER-10`, `INV-W12-UNANCHORED-AND-VEP-HONESTY-6`):
+        // any active DNA_* OR biological construct conflict forces !after_qc.synthesis_ready.
+        let has_any_conflict = !report.conflicts.is_empty();
+        let has_bio_conflict = report.conflicts.iter().any(|c| {
+            !matches!(
                 c.code,
                 AuditConflictCode::DnaSynthesisHazardUnresolved
                     | AuditConflictCode::DnaMissingStartCodon
             )
         });
         prop_assert_eq!(
-            has_dna_conflict,
+            has_any_conflict,
             !opt.after_qc.synthesis_ready,
-            "DNA_* conflict must exactly mirror !after_qc.synthesis_ready"
+            "any active conflict (DNA_* or biological) must exactly mirror !after_qc.synthesis_ready"
         );
+        if has_bio_conflict {
+            prop_assert!(
+                report.has_observation_code(
+                    crate::diagnostics::AuditObservationCode::DnaBiologicalConflictCaveat
+                ),
+                "biological conflict on emit_dna=true must emit DNA_BIOLOGICAL_CONFLICT_CAVEAT"
+            );
+        }
         for c in &report.conflicts {
             for &sp in &c.spans {
                 prop_assert!(

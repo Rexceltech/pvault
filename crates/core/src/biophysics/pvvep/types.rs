@@ -355,7 +355,7 @@ impl CofactorPocketBits {
         if code.is_structural_transition_metal() {
             bits |= Self::PROSTHETIC_METAL_OR_REDOX;
         }
-        if code.is_catalytic_alkaline_earth_cation() {
+        if code.is_alkaline_earth_cation() || code.is_redox_manganese_metal() {
             bits |= Self::CATALYTIC_METAL;
         }
         if code.is_porphyrin_heme() {

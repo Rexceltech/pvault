@@ -2053,6 +2053,7 @@ pub struct ScoredBatchEntrySpec {
     pub unscored_positions: Vec<ConstructPos1>,
     pub primary_edit: Option<PrimaryEditCandidate>,
     pub disulfide_break_site: Option<DisulfideBreakSite>,
+    pub disulfide_break_individual_score: Option<f32>,
     pub site_annotation: BatchSiteAnnotation,
     pub delta_mass_da: Option<f64>,
     pub unmodeled_3d_sites: Vec<ConstructPos1>,
@@ -2082,13 +2083,21 @@ pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRank
         .effect_class
         .map(|ec| ec.with_3d_disulfide_break(breaks_3d_disulfide));
     let resolved_primary_edit = if breaks_3d_disulfide {
-        let penalized_score = composite_score.unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
+        let display_score = if spec.scored_edit_count <= 1 {
+            composite_score.unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+        } else {
+            spec.disulfide_break_individual_score
+                .filter(|s| s.is_finite())
+                .or_else(|| spec.primary_edit.map(PrimaryEditCandidate::score_bits))
+                .or(composite_score)
+                .unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+        };
         let site = spec
             .disulfide_break_site
             .unwrap_or(DisulfideBreakSite::Generic);
         Some(PrimaryEditCandidate::DisulfideBreak {
             site,
-            penalized_score,
+            penalized_score: display_score,
         })
     } else if spec.ranking_mode == BatchRankingMode::ParentAnchored
         && spec.scored_edit_count == 1
@@ -2301,25 +2310,19 @@ fn collect_analytical_batch_cargo_subs(
     subs
 }
 
-fn build_parent_anchored_entry(
-    table: &HoistedClusterEpistasisTable,
-    cand: EvaluatedBatchCandidate,
+fn compute_parent_anchored_site_and_mass(
+    cand: &EvaluatedBatchCandidate,
+    diff: &super::batch_frame::ConstructDiffOutcome,
     frame: &ParentConstructFrame<'_>,
     ctx: &BatchRankBuildCtx<'_>,
-) -> BuiltParentAnchoredEntry {
-    let masked = ctx
-        .anchor
-        .map(|a| masked_anchor_for_cand(&cand.at_col, ctx.anchor_mask, a));
-    let eff_anchor = masked.map(|m| m.anchor);
-    let retained_parent_indel_bits = masked.map_or(0.0, |m| m.retained_indel_bits);
-    let diff = diff_parent_anchored_cand(table, &cand, frame, retained_parent_indel_bits, ctx);
+) -> (BatchSiteAnnotation, Option<f64>) {
     let site_span = SiteTrackFrameSpan {
         raw_parent_len: frame.raw.len(),
         cargo_offset0: frame.strip_offset0,
         cargo_len: frame.stripped.len(),
     };
     let cargo_subs = if ctx.site_track.is_some() && diff.mutated_sites > 0 {
-        collect_analytical_batch_cargo_subs(frame, &cand, ctx.explicit_edits)
+        collect_analytical_batch_cargo_subs(frame, cand, ctx.explicit_edits)
     } else {
         Vec::new()
     };
@@ -2353,6 +2356,23 @@ fn build_parent_anchored_entry(
         broken_intrachain_ss,
         ctx.disulfide_redox,
     );
+    (site_annotation, delta_mass_da)
+}
+
+fn build_parent_anchored_entry(
+    table: &HoistedClusterEpistasisTable,
+    cand: EvaluatedBatchCandidate,
+    frame: &ParentConstructFrame<'_>,
+    ctx: &BatchRankBuildCtx<'_>,
+) -> BuiltParentAnchoredEntry {
+    let masked = ctx
+        .anchor
+        .map(|a| masked_anchor_for_cand(&cand.at_col, ctx.anchor_mask, a));
+    let eff_anchor = masked.map(|m| m.anchor);
+    let retained_parent_indel_bits = masked.map_or(0.0, |m| m.retained_indel_bits);
+    let diff = diff_parent_anchored_cand(table, &cand, frame, retained_parent_indel_bits, ctx);
+    let (site_annotation, delta_mass_da) =
+        compute_parent_anchored_site_and_mass(&cand, &diff, frame, ctx);
     if diff.mutated_sites > 0 && diff.s_msa_count == 0 {
         return unscored_parent_anchored_entry(
             cand,
@@ -2388,6 +2408,12 @@ fn build_parent_anchored_entry(
         scores,
         site_annotation.guards,
     ));
+    let resolved_primary_edit = (diff.mutated_sites > 0)
+        .then(|| {
+            diff.primary_edit_tracker
+                .resolve_for_combined(composite_score)
+        })
+        .flatten();
     BuiltParentAnchoredEntry {
         entry: scored_batch_rank_entry(ScoredBatchEntrySpec {
             construct_idx: cand.construct_idx,
@@ -2399,8 +2425,9 @@ fn build_parent_anchored_entry(
             ultraconserved_violations: cand.ultraconserved_violations,
             effect_class,
             unscored_positions: diff.unscored_positions,
-            primary_edit: diff.primary_edit,
+            primary_edit: resolved_primary_edit,
             disulfide_break_site: diff.disulfide_break_site,
+            disulfide_break_individual_score: diff.disulfide_break_individual_score,
             site_annotation,
             delta_mass_da,
             unmodeled_3d_sites: Vec::new(),
@@ -2472,6 +2499,7 @@ fn build_unanchored_or_divergent_entry(
         unscored_positions: Vec::new(),
         primary_edit,
         disulfide_break_site: None,
+        disulfide_break_individual_score: None,
         site_annotation: BatchSiteAnnotation::default(),
         delta_mass_da,
         unmodeled_3d_sites: Vec::new(),
@@ -2748,6 +2776,7 @@ mod batch_eval_tests {
                     pos: ConstructPos1::new(75).expect("pos 75"),
                     cand_aa: Residue::A,
                 }),
+            disulfide_break_individual_score: None,
             site_annotation: BatchSiteAnnotation {
                 site: guards.breaks_3d_disulfide().then(|| "75:SS".to_owned()),
                 guards,
@@ -3159,5 +3188,127 @@ mod batch_eval_tests {
             count_distinct_broken_intrachain_disulfides_aligned(&rich_track, &ev_36th, 200, 0, 200),
             1
         );
+    }
+
+    #[test]
+    fn wave12_ins_junction_propagates_active_site_and_metal_ligand_excluding_disulfide() {
+        use super::super::site_context::{PerResidue3dSiteTrack, Residue3dSiteEntry, Site1dFlags};
+        use crate::epistasis::ConstructMutationEvent;
+        let mut track = PerResidue3dSiteTrack::empty(20);
+        track.entries[9] = Residue3dSiteEntry {
+            flags: Site1dFlags::METAL_LIGAND.union(Site1dFlags::DISULFIDE),
+            ..Residue3dSiteEntry::default()
+        };
+        let mut active_track = PerResidue3dSiteTrack::empty(20);
+        active_track.entries[10] = Residue3dSiteEntry {
+            flags: Site1dFlags::ACTIVE_SITE,
+            ..Residue3dSiteEntry::default()
+        };
+
+        let ins_flank_metal = [ConstructMutationEvent::InsJunction {
+            after_pos1: 10,
+            inserted_len: 1,
+        }];
+        let guards_metal = track.extract_structural_guards_for_events(&ins_flank_metal, 20, 0, 20);
+        assert!(guards_metal.hits_metal_ligand());
+        assert!(
+            !guards_metal.breaks_3d_disulfide(),
+            "InsJunction flanking a disulfide Cys must NOT claim breaks_3d_disulfide"
+        );
+        assert_eq!(
+            MutationalEffectClass::classify(MutationalEffectClassInput {
+                composite_score: -34.92,
+                msa_total_delta_e: Some(-34.92),
+                struct3d_delta_e: None,
+                fitness_source: FitnessSource::PvvepDual3dEvo,
+                guards: guards_metal,
+            }),
+            MutationalEffectClass::ActiveSiteDisruption
+        );
+
+        let guards_active =
+            active_track.extract_structural_guards_for_events(&ins_flank_metal, 20, 0, 20);
+        assert!(guards_active.hits_active_site());
+        assert_eq!(
+            MutationalEffectClass::classify(MutationalEffectClassInput {
+                composite_score: -12.50,
+                msa_total_delta_e: Some(-12.50),
+                struct3d_delta_e: None,
+                fitness_source: FitnessSource::PvvepDual3dEvo,
+                guards: guards_active,
+            }),
+            MutationalEffectClass::ActiveSiteDisruption
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn wave12_primary_edit_tracker_polarity_and_ss_break_attribution(
+            s1 in -15.0f32..=-0.1f32,
+            s2 in 0.1f32..=15.0f32,
+            ss1 in -12.0f32..=-1.0f32,
+            ss2 in -20.0f32..=-1.0f32,
+        ) {
+            use super::super::parsers::{
+                DisulfideBreakSite, PrimaryEditCandidate, PrimaryEditSubStyle, PrimaryEditTracker,
+            };
+            use crate::types::ConstructPos1;
+
+            let p64 = ConstructPos1::new(64).expect("pos");
+            let p65 = ConstructPos1::new(65).expect("pos");
+
+            // 1. Beneficial combined > 0.0 selects the strongest positive driver (F64L), never
+            //    the negative passenger (S65T).
+            let mut tracker = PrimaryEditTracker::default();
+            tracker.observe(PrimaryEditCandidate::Substitution {
+                ref_aa: Residue::S,
+                pos: p65,
+                cand_aa: Residue::T,
+                score_bits: s1,
+                display_score: s1,
+                style: PrimaryEditSubStyle::Bits,
+            });
+            tracker.observe(PrimaryEditCandidate::Substitution {
+                ref_aa: Residue::F,
+                pos: p64,
+                cand_aa: Residue::L,
+                score_bits: s2,
+                display_score: s2,
+                style: PrimaryEditSubStyle::Bits,
+            });
+            let pos_rendered = tracker
+                .resolve_for_combined(s1 + s2 + 20.0)
+                .expect("positive driver")
+                .render();
+            proptest::prop_assert!(pos_rendered.starts_with("F64L (+"), "got {pos_rendered}");
+
+            // 2. Deleterious combined <= 0.0 selects the worst negative driver.
+            let neg_rendered = tracker
+                .resolve_for_combined(-5.0)
+                .expect("negative driver")
+                .render();
+            proptest::prop_assert!(neg_rendered.starts_with("S65T (-"), "got {neg_rendered}");
+
+            // 3. Multi-mutant SS-break attributes the individual site's score, never the combined
+            //    double-mutant total (`ss1 + ss2 - 5.0`).
+            let worst_ss = ss1.min(ss2);
+            let combined_total = ss1 + ss2 - 5.0;
+            let p121 = ConstructPos1::new(121).expect("pos");
+            let ss_rendered = PrimaryEditCandidate::DisulfideBreak {
+                site: DisulfideBreakSite::Sub {
+                    ref_aa: Residue::C,
+                    pos: p121,
+                    cand_aa: Residue::A,
+                },
+                penalized_score: worst_ss,
+            }
+            .render();
+            let expected_indiv = format!("C121A (SS-break, {worst_ss:+.2})");
+            proptest::prop_assert_eq!(ss_rendered.as_str(), expected_indiv.as_str());
+            proptest::prop_assert_ne!(
+                ss_rendered,
+                format!("C121A (SS-break, {combined_total:+.2})")
+            );
+        }
     }
 }

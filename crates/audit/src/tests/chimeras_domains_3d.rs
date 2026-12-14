@@ -1150,6 +1150,7 @@ fn make_projected_dom_fixture(
             false,
             GlobularFoldAuthority::GlobularCompact,
         ),
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     }
 }
 

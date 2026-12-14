@@ -11,10 +11,7 @@ use crate::chain_eval::motifs::{
 use crate::cys_partition::{
     Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcPolicy, RedoxCxxcScope,
 };
-use crate::diagnostics::multimer::{
-    CofactorApoAuthority, ComplexCofactorDiagContext, ExcisedActiveSiteState,
-    emit_complex_cofactor_diagnostics,
-};
+use crate::diagnostics::multimer::{ChainCofactorAuditState, emit_complex_cofactor_diagnostics};
 use crate::diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 use crate::dto::{
     ChainSurfaceAuditDto, CofactorProvenance, ConstructAuditReportDto, ConstructDomainSource,
@@ -72,10 +69,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     let mut sink_apo = crate::diagnostics::DiagnosticSink::new();
     emit_complex_cofactor_diagnostics(
         &[],
-        ComplexCofactorDiagContext {
-            apo_authority: CofactorApoAuthority::ExperimentalHighResApo,
-            excised_active_site: ExcisedActiveSiteState::None,
-        },
+        &[(1, ChainCofactorAuditState::ExperimentalHighResApo)],
         &mut sink_apo,
     );
     let apo_skips: Vec<_> = sink_apo
@@ -96,10 +90,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     let mut sink_unver = crate::diagnostics::DiagnosticSink::new();
     emit_complex_cofactor_diagnostics(
         &[],
-        ComplexCofactorDiagContext {
-            apo_authority: CofactorApoAuthority::UnverifiedOrPredicted,
-            excised_active_site: ExcisedActiveSiteState::None,
-        },
+        &[(1, ChainCofactorAuditState::UnverifiedOrPredicted)],
         &mut sink_unver,
     );
     let unver_skips: Vec<_> = sink_unver
@@ -120,10 +111,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     let mut sink_disrupted = crate::diagnostics::DiagnosticSink::new();
     emit_complex_cofactor_diagnostics(
         &[],
-        ComplexCofactorDiagContext {
-            apo_authority: CofactorApoAuthority::ExperimentalHighResApo,
-            excised_active_site: ExcisedActiveSiteState::Disrupted,
-        },
+        &[(1, ChainCofactorAuditState::ExcisedActiveSiteConflict)],
         &mut sink_disrupted,
     );
     assert!(
@@ -485,6 +473,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         metal_coordinated_positions: &[],
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
+        ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });
@@ -507,6 +496,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         metal_coordinated_positions: &[],
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
+        ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::RedoxFoldAnnotated),
     });
@@ -531,6 +521,7 @@ fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
         metal_coordinated_positions: &metal_cys,
         interchain_disulfide_mask: &adh_false,
         raw_disulfide_pairs: &[],
+        ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });

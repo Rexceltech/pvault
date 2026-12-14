@@ -127,9 +127,19 @@ fn pvtopo_spine_cache_derives_crf_loop_orientation_and_organelle_transit() {
     );
     let mtp_cache = PvTopoSpineCache::from_cargo_prediction(&mtp_pred, 0, 50, None);
     assert!(!mtp_cache.has_sec_spi());
+    let empty_ctx = OrganelleTransitGateCtx {
+        taxonomic_kingdom: crate::chain_eval::biology::TaxonomicKingdom::Metazoa,
+        compartment_hints: &[],
+        experimental_modeled_proj: None,
+        pfam_domain_spans: &[],
+        selenocysteine_positions: &[],
+    };
     assert_eq!(
-        mtp_cache.organelle_transit_span(),
-        ConstructSpan1::from_raw_1based(1, 25)
+        mtp_cache.evaluate_organelle_transit_verdict(&empty_ctx),
+        OrganelleTransitVerdict::Accepted {
+            kind: TopoSortingKind::Mtp,
+            span: ConstructSpan1::from_raw_1based(1, 25).expect("span"),
+        }
     );
 }
 

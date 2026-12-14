@@ -125,6 +125,7 @@ fn make_domain_model(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     };
     ChainStructuralModel {
         primary_template: Some(template),
@@ -227,6 +228,7 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
                 worst_res_x100: NonZeroU16::new(460),
             },
             excised_disulfide_partners: &[],
+            ambiguous_cryoem_disulfide_cys_count: 0,
             total_mature_cys_count: 1,
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &[],

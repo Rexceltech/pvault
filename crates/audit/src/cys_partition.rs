@@ -399,6 +399,10 @@ pub(crate) struct Cysteine3dPartitionInput<'a> {
     /// Per-residue verified interchain disulfide mask over `0..expressed_residues.len()`.
     pub(crate) interchain_disulfide_mask: &'a [bool],
     pub(crate) raw_disulfide_pairs: &'a [DisulfideCysPairDto],
+    /// Ambiguous cryo-EM disulfide twilight-zone cysteine pairs (`> 2.20 Å` experimental templates,
+    /// `4.50..=5.15 Å` convergent `Cβ–Cβ`) that must abstain from `EXPOSED_FREE_CYSTEINE_3D` and
+    /// route into the disjoint `FreeAbstainedLowRes` bucket (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    pub(crate) ambiguous_cryoem_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
     pub(crate) raw_exposed_free_cys: &'a [ExposedFreeCysDto],
     pub(crate) redox_scope: &'a RedoxCxxcScope,
 }
@@ -418,6 +422,8 @@ pub(crate) struct Cysteine3dPartition {
     pub(crate) exposed_free_cysteines_total_count: u16,
     pub(crate) buried_free_cysteines_count: u16,
     pub(crate) abstained_free_cysteines_count: u16,
+    /// Subset of `abstained_free_cysteines_count` attributable to `CryoEmTwilightAmbiguous` pairs.
+    pub(crate) ambiguous_cryoem_disulfide_cys_count: u16,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
 }
 
@@ -458,12 +464,17 @@ impl Cysteine3dPartition {
             &mut disulfide_bonded_cys_1based,
         );
 
+        // Pass 4b: Ambiguous cryo-EM disulfide twilight-zone pairs -> FreeAbstainedLowRes strictly
+        // ahead of FreeExposed | FreeBuried (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`,
+        // `INV-W9-CYS-DISJOINT-5`).
+        let ambiguous_cryoem_disulfide_cys_count =
+            assign_ambiguous_cryoem_disulfides(inp, mat_s0, mat_e0, &mut role_by_idx);
+
         // Pass 5: Remaining modeled free cysteines -> FreeAbstainedLowRes | FreeExposed | FreeBuried.
-        let (
-            mut exposed_free_cysteines,
-            buried_free_cysteines_count,
-            abstained_free_cysteines_count,
-        ) = assign_free_cysteine_roles(inp, mat_s0, mat_e0, &mut role_by_idx);
+        let (mut exposed_free_cysteines, buried_free_cysteines_count, low_res_abstained_cys_count) =
+            assign_free_cysteine_roles(inp, mat_s0, mat_e0, &mut role_by_idx);
+        let abstained_free_cysteines_count =
+            low_res_abstained_cys_count.saturating_add(ambiguous_cryoem_disulfide_cys_count);
         let exposed_free_cysteines_total_count =
             u16::try_from(exposed_free_cysteines.len()).unwrap_or(u16::MAX);
 
@@ -482,6 +493,7 @@ impl Cysteine3dPartition {
             exposed_free_cysteines_total_count,
             buried_free_cysteines_count,
             abstained_free_cysteines_count,
+            ambiguous_cryoem_disulfide_cys_count,
             disulfide_bonded_cys_1based,
         }
     }
@@ -694,6 +706,37 @@ fn assign_interchain_disulfides(
     count
 }
 
+fn assign_ambiguous_cryoem_disulfides(
+    inp: &Cysteine3dPartitionInput<'_>,
+    mat_s0: usize,
+    mat_e0: usize,
+    role_by_idx: &mut [Option<Cysteine3dRole>],
+) -> u16 {
+    let mut count = 0u16;
+    for &(pi, pj) in inp.ambiguous_cryoem_disulfide_pairs {
+        if pi == pj {
+            continue;
+        }
+        let qi = usize::from(pi.get().saturating_sub(1));
+        let qj = usize::from(pj.get().saturating_sub(1));
+        if qi < mat_s0
+            || qi >= mat_e0
+            || qj < mat_s0
+            || qj >= mat_e0
+            || inp.expressed_residues[qi] != Residue::C
+            || inp.expressed_residues[qj] != Residue::C
+            || role_by_idx[qi].is_some()
+            || role_by_idx[qj].is_some()
+        {
+            continue;
+        }
+        role_by_idx[qi] = Some(Cysteine3dRole::FreeAbstainedLowRes);
+        role_by_idx[qj] = Some(Cysteine3dRole::FreeAbstainedLowRes);
+        count = count.saturating_add(2);
+    }
+    count
+}
+
 fn assign_free_cysteine_roles(
     inp: &Cysteine3dPartitionInput<'_>,
     mat_s0: usize,
@@ -783,6 +826,7 @@ mod tests {
                     cb_distance_a: 3.7,
                 },
             ],
+            ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[
                 // Bogus exposed entry on unmodeled pos 6 (CD4 bug) must be dropped!
                 ExposedFreeCysDto {
@@ -871,6 +915,7 @@ mod tests {
                     ca_distance_a: 5.4,
                 },
             ],
+            ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &scope,
         });
@@ -947,6 +992,7 @@ mod tests {
                     ca_distance_a: 5.0,
                 },
             ],
+            ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });

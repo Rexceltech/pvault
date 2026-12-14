@@ -59,12 +59,10 @@ impl MetalClass {
             Some(Self::IronSulfurCluster)
         } else if code.is_structural_transition_metal() {
             Some(Self::TransitionThiolateImidazole)
-        } else if code.is_catalytic_alkaline_earth_cation() {
-            match code.as_str() {
-                "MN" | "MN3" => Some(Self::ManganeseRedox),
-                "MG" | "CA" => Some(Self::AlkalineEarthHard),
-                _ => None,
-            }
+        } else if code.is_redox_manganese_metal() {
+            Some(Self::ManganeseRedox)
+        } else if code.is_alkaline_earth_cation() {
+            Some(Self::AlkalineEarthHard)
         } else {
             None
         }

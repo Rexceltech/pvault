@@ -3,9 +3,9 @@
 
 use super::fitness_guards::{
     FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
-    InternalConservationDefect, apply_clade_violation_cap_to_fitness_outcome,
-    build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
-    sort_defects_by_priority,
+    InternalConservationDefect, UnanchoredDefectEscalation, UnanchoredMatchAuthority,
+    apply_clade_violation_cap_to_fitness_outcome, build_buried_structured_core_centroid_states,
+    has_high_confidence_core_deletion, sort_defects_by_priority,
 };
 use super::intervals::{
     ChainDomainArchitecture, ClusterParentMatch, ClusterParentMatchSpec, DomainCoverSegment,
@@ -862,7 +862,7 @@ fn apply_fitness_effect_class_lockstep(
     // while preserving `INV-W3B-BURIED-CORE-DELETION-3` detection on genuine mature core deletions.
     if fit.mutated_positions == 0
         && fit.delta_e_total >= -0.05
-        && !guard.has_unanchored_ultraconserved_deletion
+        && !guard.escalates_ultraconserved_deletion()
     {
         fit.effect_class = guard
             .anchoring
@@ -874,8 +874,8 @@ fn apply_fitness_effect_class_lockstep(
     let deleterious =
         MutationalEffectClass::deleterious_for_struct3d(fit.struct3d_delta_e, is_3d_only);
     if guard.violation_cap == FitnessViolationSeverityCap::UltraconservedError
-        || guard.has_unanchored_ultraconserved_deletion
-        || guard.has_unanchored_impossible_site
+        || guard.escalates_ultraconserved_deletion()
+        || guard.escalates_impossible_site()
     {
         fit.effect_class = Some(deleterious);
     } else if !guard.anchoring.is_explicit() {
@@ -1232,6 +1232,27 @@ fn needs_3d_indel_context(
     })
 }
 
+fn detect_non_exact_initiator_m1_exemption(
+    mature: TargetCoreView<'_>,
+    parent_residues: &[Residue],
+    centroid_residues: &[Residue],
+) -> InitiatorMet1Exemption {
+    let direct = detect_synthetic_initiator_m1_vs_ref(
+        mature.residues(),
+        parent_residues,
+        mature.starts_at_origin(),
+    );
+    if direct.is_exempt() {
+        direct
+    } else {
+        detect_synthetic_initiator_m1_vs_ref(
+            mature.residues(),
+            centroid_residues,
+            mature.starts_at_origin(),
+        )
+    }
+}
+
 fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
     inp: &SingleChainFitnessInput<'_, S>,
     mature: TargetCoreView<'_>,
@@ -1240,10 +1261,10 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
     vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
 ) -> FitnessEvalOutcome {
     let explicit_cluster = inp.unanchored_guard.anchoring.is_explicit();
-    let m1_exempt = detect_synthetic_initiator_m1_vs_ref(
-        mature.residues(),
+    let m1_exempt = detect_non_exact_initiator_m1_exemption(
+        mature,
         pref.parent_residues,
-        mature.starts_at_origin(),
+        &inp.hoisted.centroid_residues,
     );
     let eval_lo = usize::from(m1_exempt.is_exempt());
     let eval_mature: &[Residue] = &mature.residues()[eval_lo..];
@@ -1252,7 +1273,7 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
     let violation_cap = FitnessViolationSeverityCap::from_defects(inp.defects);
     let has_ultra_err = violation_cap == FitnessViolationSeverityCap::UltraconservedError;
     let has_violation_escalation =
-        has_ultra_err || has_core_del || inp.unanchored_guard.has_unanchored_impossible_site;
+        has_ultra_err || has_core_del || inp.unanchored_guard.escalates_impossible_site();
     let has_radical_core = if !explicit_cluster && !has_violation_escalation {
         let radical = inp.p3d_opt.is_some()
             && has_parent_relative_radical_buried_core_mutation(&RadicalBuriedCoreCheck {
@@ -1315,11 +1336,9 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
     {
         return abstained;
     }
-    let effective_guard = FitnessUnanchoredGuard {
-        has_unanchored_ultraconserved_deletion: has_core_del,
-        violation_cap,
-        ..inp.unanchored_guard
-    };
+    let effective_guard = inp
+        .unanchored_guard
+        .with_core_deletion_and_cap(has_core_del, violation_cap);
     apply_fitness_effect_class_lockstep(&mut fit, effective_guard, has_radical_core);
     finalize_scored_or_unanchored_fitness_outcome(
         fit,
@@ -1456,12 +1475,15 @@ fn build_scoped_explicit_parent_guard(
     };
     FitnessUnanchoredGuard {
         anchoring: FitnessAnchoringMode::ExplicitParent,
-        has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
-            &scoped_defects,
-            FitnessAnchoringMode::ExplicitParent,
+        authority: UnanchoredMatchAuthority::ExactOrExplicitAnchor,
+        escalation: UnanchoredDefectEscalation::from_flags(
+            has_high_confidence_core_deletion(
+                &scoped_defects,
+                FitnessAnchoringMode::ExplicitParent,
+            ),
+            false,
         ),
         violation_cap: FitnessViolationSeverityCap::from_defects(&scoped_defects),
-        has_unanchored_impossible_site: false,
     }
 }
 
@@ -1914,15 +1936,21 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if ctx.input.explicit_parent.is_some() {
             FitnessUnanchoredGuard {
                 anchoring: FitnessAnchoringMode::ExplicitParent,
+                authority: UnanchoredMatchAuthority::ExactOrExplicitAnchor,
                 violation_cap: state.parent_guard_flags.violation_cap,
-                has_unanchored_impossible_site: false,
-                has_unanchored_ultraconserved_deletion: state
-                    .parent_guard_flags
-                    .has_ultraconserved_deletion,
+                escalation: UnanchoredDefectEscalation::from_flags(
+                    state.parent_guard_flags.has_ultraconserved_deletion,
+                    false,
+                ),
             }
         } else {
             FitnessUnanchoredGuard::from_defects(
                 ctx.has_explicit_reference_parent,
+                if ctx.has_explicit_reference_parent {
+                    UnanchoredMatchAuthority::ExactOrExplicitAnchor
+                } else {
+                    UnanchoredMatchAuthority::CentroidFallback
+                },
                 state.any_unanchored_impossible_site,
                 &state.merged_defects,
             )
@@ -2055,6 +2083,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             query.batch_construct_seqs.is_none() && query.dms_span.is_none();
         let fitness_outcome = apply_vep_3d_fallback::<S>(
             msa_fitness,
+            clade_outcome.neff(),
             is_empty_where,
             true,
             &Vep3dFallbackArgs {
@@ -2504,6 +2533,7 @@ fn maybe_eval_vep_3d_only<S: VaultStorage>(
 
 fn apply_vep_3d_fallback<S: VaultStorage>(
     msa_fitness: FitnessEvalOutcome,
+    clade_neff: Option<f32>,
     is_empty_where: bool,
     outside_domain_only: bool,
     fallback: &Vep3dFallbackArgs<'_>,
@@ -2531,7 +2561,42 @@ fn apply_vep_3d_fallback<S: VaultStorage>(
     if !eligible {
         return msa_fitness;
     }
-    let vep_candidate = maybe_eval_vep_3d_only::<S>(fallback, vep_cache);
+    let deep_evo_fallback_reason =
+        if clade_neff.is_some_and(|n| n >= crate::surface_and_rescue::CLADE_MIN_NEFF) {
+            match &msa_fitness {
+                FitnessEvalOutcome::AbstainedLowIdentity {
+                    aligned_pct_id,
+                    reference,
+                } => Some(
+                    crate::chain_eval::outcomes::EvoTo3dFallbackReason::LowAlignedIdentity {
+                        aligned_pct_id: *aligned_pct_id,
+                        ref_label: reference.format_coverage_centroid_label(),
+                    },
+                ),
+                FitnessEvalOutcome::AbstainedLowCoverage {
+                    aligned_cov_pct,
+                    reference,
+                } => Some(
+                    crate::chain_eval::outcomes::EvoTo3dFallbackReason::LowAlignedCoverage {
+                        aligned_cov_pct: *aligned_cov_pct,
+                        ref_label: reference.format_coverage_centroid_label(),
+                    },
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    let mut vep_candidate = maybe_eval_vep_3d_only::<S>(fallback, vep_cache);
+    if let (
+        Some(reason),
+        Some(FitnessEvalOutcome::Scored {
+            evo_fallback_skip, ..
+        }),
+    ) = (deep_evo_fallback_reason, vep_candidate.as_mut())
+    {
+        *evo_fallback_skip = Some(reason);
+    }
     if is_parent_outside {
         vep_candidate
             .filter(|out| out.scored().is_some())
@@ -2552,6 +2617,26 @@ struct SingleChainCladeResolved<'a, S: VaultStorage> {
     vep_model: Option<&'a pvault_query::service::MappedPvvepModel>,
     vep_msa_ctx: crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S>,
     preserve_exact_wt_zero_nn: bool,
+}
+
+fn compute_single_chain_aligned_and_unaudited_spans(
+    residues: &[Residue],
+    mature_bounds: Option<(usize, usize)>,
+    aligned_query_cols: Option<&[Option<CentroidCol0>]>,
+    topology_spans: &[TopologySpanDto],
+) -> (Option<ConstructSpan1>, Vec<ConstructSpan1>) {
+    let covered_intervals =
+        aligned_intervals_from_cols(aligned_query_cols, 0, MIN_UNCOVERED_DOMAIN_SEGMENT_LEN);
+    if covered_intervals.is_empty() {
+        (None, Vec::new())
+    } else {
+        compute_aligned_span_and_unaudited_segments_with_topology(
+            residues,
+            mature_bounds,
+            &covered_intervals,
+            Some(topology_spans),
+        )
+    }
 }
 
 fn build_single_chain_clade_outcome<S: VaultStorage>(
@@ -2589,21 +2674,12 @@ fn build_single_chain_clade_outcome<S: VaultStorage>(
         )
     });
     let aligned_clade_cols = raw_aligned_clade_cols.max(mature_aligned_cols);
-    let covered_intervals = aligned_intervals_from_cols(
+    let (aligned_span_val, unaudited_val) = compute_single_chain_aligned_and_unaudited_spans(
+        &input.chain.residues,
+        ctx.mature_bounds,
         resolved.aligned_query_cols,
-        0,
-        MIN_UNCOVERED_DOMAIN_SEGMENT_LEN,
+        &ctx.stage1.topology_spans,
     );
-    let (aligned_span_val, unaudited_val) = if covered_intervals.is_empty() {
-        (None, Vec::new())
-    } else {
-        compute_aligned_span_and_unaudited_segments_with_topology(
-            &input.chain.residues,
-            ctx.mature_bounds,
-            &covered_intervals,
-            Some(&ctx.stage1.topology_spans),
-        )
-    };
     let has_well_covered_annotated_domain = resolved.aligned_query_cols.is_some_and(|cols| {
         let single = [(DomainResidueMap::contiguous(0, cols.len()), cols)];
         has_well_covered_annotated_domain(&ctx.stage1.domain_arch, ctx.mature_bounds, &single)
@@ -2645,17 +2721,19 @@ fn build_single_chain_clade_outcome<S: VaultStorage>(
     );
     attach_clade_span_metadata(&mut outcome, aligned_span_val, unaudited_val);
     let msa_fitness = outcome.reconcile_msa_fitness(raw_fitness_outcome);
+    let vep_fallback_args = Vep3dFallbackArgs {
+        target_core: ctx.target_core,
+        p3d_opt,
+        vep_model: resolved.vep_model,
+        explicit_parent: input.explicit_parent,
+        preserve_exact_wt_zero_nn: resolved.preserve_exact_wt_zero_nn,
+    };
     let mut final_fitness = apply_vep_3d_fallback::<S>(
         msa_fitness,
+        outcome.neff(),
         matches!(outcome, CladeEvalOutcome::EmptyWhereFilter),
         false,
-        &Vep3dFallbackArgs {
-            target_core: ctx.target_core,
-            p3d_opt,
-            vep_model: resolved.vep_model,
-            explicit_parent: input.explicit_parent,
-            preserve_exact_wt_zero_nn: resolved.preserve_exact_wt_zero_nn,
-        },
+        &vep_fallback_args,
         vep_cache,
     );
     apply_clade_violation_cap_to_fitness_outcome(&mut final_fitness, defects);
@@ -2878,6 +2956,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let fitness_outcome = apply_vep_3d_fallback::<S>(
             raw_fitness,
+            clade_outcome.neff(),
             false,
             false,
             &Vep3dFallbackArgs {
@@ -2965,6 +3044,48 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match))
     }
 
+    fn build_single_cluster_vep_msa_ctx<'a>(
+        &'a self,
+        input: &'a SingleChainAuditInput<'a>,
+        cid: ClusterId,
+        pinned_seq_id: Option<pvault_core::types::SeqId>,
+    ) -> crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S> {
+        crate::chain_eval::pvvep::PvvepMsaStageCtx {
+            reader: self.reader(),
+            env_vaults: self.env_vaults(),
+            primary_cluster_id: Some(cid),
+            filtered_seqs: crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+                input.query.candidate_seqs,
+                self.universe_mask(),
+            ),
+            pinned_seq_id,
+            pass2_policy: initial_primary_pool_pass2_policy(input.query, input.explicit_parent),
+            precomputed_primary_hits: self.build_precomputed_primary_hits(input),
+        }
+    }
+
+    fn build_single_cluster_unanchored_guard(
+        ctx: &Stage2WindowCtx<'_>,
+        parent_match: &ClusterParentMatch,
+        centroid_len: usize,
+        has_unanchored_impossible_site: bool,
+        defects: &[InternalConservationDefect],
+    ) -> FitnessUnanchoredGuard {
+        let explicit_anchor =
+            ctx.has_explicit_reference_parent || ctx.input.explicit_parent.is_some();
+        let match_authority = UnanchoredMatchAuthority::from_parent_match(
+            parent_match,
+            explicit_anchor,
+            centroid_len,
+        );
+        FitnessUnanchoredGuard::from_defects(
+            explicit_anchor,
+            match_authority,
+            has_unanchored_impossible_site,
+            defects,
+        )
+    }
+
     fn evaluate_single_or_orphan_homology_stage2(
         self,
         ctx: &Stage2WindowCtx<'_>,
@@ -3010,8 +3131,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 &clade_profile,
                 &parent_match,
             );
-        let unanchored_guard = FitnessUnanchoredGuard::from_defects(
-            ctx.has_explicit_reference_parent || input.explicit_parent.is_some(),
+        let unanchored_guard = Self::build_single_cluster_unanchored_guard(
+            ctx,
+            &parent_match,
+            hoisted.centroid_residues.len(),
             has_unanchored_impossible_site,
             &defects,
         );
@@ -3021,18 +3144,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cid,
             Some(&parent_match),
         );
-        let vep_msa_ctx = crate::chain_eval::pvvep::PvvepMsaStageCtx {
-            reader: self.reader(),
-            env_vaults: self.env_vaults(),
-            primary_cluster_id: Some(cid),
-            filtered_seqs: crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
-                input.query.candidate_seqs,
-                self.universe_mask(),
-            ),
-            pinned_seq_id,
-            pass2_policy: initial_primary_pool_pass2_policy(input.query, input.explicit_parent),
-            precomputed_primary_hits: self.build_precomputed_primary_hits(input),
-        };
+        let vep_msa_ctx = self.build_single_cluster_vep_msa_ctx(input, cid, pinned_seq_id);
         let (clade_outcome, fitness_outcome) = build_single_chain_clade_outcome(
             ctx,
             SingleChainCladeResolved {

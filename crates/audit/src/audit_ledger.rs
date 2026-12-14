@@ -256,6 +256,10 @@ pub enum TemplateCaveatKind {
     /// Construct or complex has partial 3D coverage (`evidence_coverage.structure_3d == Partial`).
     #[serde(rename = "partial_3d_coverage")]
     Partial3dCoverage = 5,
+    /// Experimental `> 2.20 Å` template contains convergent Cys pair(s) in the cryo-EM twilight
+    /// envelope (`2.50..=5.15 Å` `Cβ`), abstained from `EXPOSED_FREE_CYSTEINE_3D`
+    /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    CryoEmDisulfideTwilightAmbiguous = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<TemplateCaveatKind>() == 1);
@@ -271,6 +275,7 @@ impl TemplateCaveatKind {
             Self::ComplexInterfacePartnerAbsent => "complex_interface_partner_absent",
             Self::LowResolutionSidechainsUnresolved => "low_resolution_sidechains_unresolved",
             Self::Partial3dCoverage => "partial_3d_coverage",
+            Self::CryoEmDisulfideTwilightAmbiguous => "cryo_em_disulfide_twilight_ambiguous",
         }
     }
 }
@@ -329,6 +334,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::AmbiguousResidueDetected
         | O::AmbiguousResidueSequence
         | O::AuditInputTruncatedWarn
+        | O::DnaBiologicalConflictCaveat
         | O::DuplicateChainHeader
         | O::FastaColonSeparatorIgnored
         | O::NonIupacCharactersStripped
@@ -359,7 +365,8 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::CofactorSupplementationHint
         | O::FeSClusterO2LabileWarn => M::CofactorsAndMetals,
 
-        O::BatchHeterogeneousFamiliesWarn
+        O::BatchDeleteriousVariantsSummary
+        | O::BatchHeterogeneousFamiliesWarn
         | O::ClusterHomologyMismatch
         | O::DmsWindowUnaligned
         | O::EvolutionaryFitnessDestabilizing
@@ -507,6 +514,77 @@ fn ensure_aborted_downstream_skips(skipped: &mut Vec<SkippedCheckDto>) {
     );
 }
 
+fn ensure_batch_fitness_deleterious_summary(report: &mut ConstructAuditReportDto) {
+    use pvault_core::epistasis::{BatchVariantStatus, MutationalEffectClass};
+
+    if report
+        .observations
+        .iter()
+        .any(|o| o.code == AuditObservationCode::BatchDeleteriousVariantsSummary)
+    {
+        return;
+    }
+    let Some(rows) = report.batch_leaderboard.as_deref() else {
+        return;
+    };
+    let mut flagged_count = 0usize;
+    let mut active_site_count = 0usize;
+    let mut ss_break_count = 0usize;
+    let mut ptm_gap_count = 0usize;
+    for row in rows {
+        if row.status != BatchVariantStatus::Scored {
+            continue;
+        }
+        let is_active_site = row.effect_class == Some(MutationalEffectClass::ActiveSiteDisruption);
+        let is_ptm = row.effect_class == Some(MutationalEffectClass::CovalentPtmGap);
+        let is_flagged = row.breaks_3d_disulfide
+            || is_ptm
+            || row.effect_class.is_some_and(|ec| {
+                ec.is_deleterious() || ec == MutationalEffectClass::MsaDisfavoredUnmodeled3d
+            });
+        if is_flagged {
+            flagged_count += 1;
+            if is_active_site {
+                active_site_count += 1;
+            }
+            if row.breaks_3d_disulfide {
+                ss_break_count += 1;
+            }
+            if is_ptm {
+                ptm_gap_count += 1;
+            }
+        }
+    }
+    if flagged_count == 0 {
+        return;
+    }
+    let mut qualifiers: Vec<String> = Vec::new();
+    if active_site_count > 0 {
+        qualifiers.push(format!("{active_site_count} active-site disruption"));
+    }
+    if ss_break_count > 0 {
+        qualifiers.push(format!("{ss_break_count} 3D disulfide break"));
+    }
+    if ptm_gap_count > 0 {
+        qualifiers.push(format!(
+            "{ptm_gap_count} covalent PTM/chromophore disruption"
+        ));
+    }
+    let suffix = if qualifiers.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", qualifiers.join(", "))
+    };
+    report
+        .observations
+        .push(crate::dto::AuditObservationDto::for_complex(
+            AuditObservationCode::BatchDeleteriousVariantsSummary,
+            format!(
+                "Batch variant leaderboard flagged {flagged_count} deleterious/disruptive variant(s){suffix}; inspect `batch_leaderboard` for per-variant scores and effect classes."
+            ),
+        ));
+}
+
 fn ensure_template_caveat_skips(
     caveats: &[TemplateCaveatKind],
     has_cofactors: bool,
@@ -549,7 +627,8 @@ fn ensure_template_caveat_skips(
             }
             TemplateCaveatKind::NmrOrBoundStateTemplate
             | TemplateCaveatKind::ComplexInterfacePartnerAbsent
-            | TemplateCaveatKind::Partial3dCoverage => {}
+            | TemplateCaveatKind::Partial3dCoverage
+            | TemplateCaveatKind::CryoEmDisulfideTwilightAmbiguous => {}
         }
     }
     if !caveats.is_empty() && !has_surface_skip {
@@ -718,6 +797,9 @@ pub(crate) fn finalize_epistemic_ledger(
     if ctx.scope == AuditScope::AbortedAmbiguousInput {
         ensure_aborted_downstream_skips(&mut report.skipped);
     }
+    if ctx.scope == AuditScope::BatchFitnessOnly {
+        ensure_batch_fitness_deleterious_summary(report);
+    }
     let is_multimer = report.chains.len() >= 2;
     if is_multimer && ctx.valid_1d_chain_count < 2 {
         ensure_skipped_present(
@@ -851,6 +933,7 @@ mod tests {
             TemplateCaveatKind::ComplexInterfacePartnerAbsent,
             TemplateCaveatKind::LowResolutionSidechainsUnresolved,
             TemplateCaveatKind::Partial3dCoverage,
+            TemplateCaveatKind::CryoEmDisulfideTwilightAmbiguous,
         ] {
             assert_eq!(
                 serde_json::to_value(caveat).expect("serialize caveat"),

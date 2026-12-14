@@ -578,7 +578,7 @@ impl<S: VaultStorage> McpServer<S> {
             avoid_enzymes: None,
         };
         let report = run_resolved_construct_audit(&target, &audit_query, parsed_chains_opt)?;
-        let resolved_cid = infer_mcp_cluster_id(target.cluster_pin.cluster_id(), &report);
+        let resolved_cid = report.resolved_top_level_cluster_id(target.cluster_pin.cluster_id());
         self.finalize_evaluate_construct_delivery(
             report,
             AuditDeliverySpec {
@@ -1255,24 +1255,6 @@ fn extract_parsed_chain_hint(
             .flatten();
         (parsed.chains.len(), hint)
     })
-}
-
-fn infer_mcp_cluster_id(
-    explicit_cid: Option<ClusterId>,
-    report: &ConstructAuditReportDto,
-) -> Option<u32> {
-    if let Some(cid) = explicit_cid {
-        return Some(cid.get());
-    }
-    if report.chains.len() == 1 {
-        return report.chains[0].cluster_id.or_else(|| {
-            report.chains[0]
-                .epistasis
-                .as_ref()
-                .map(|e| e.cluster_id.get())
-        });
-    }
-    None
 }
 
 #[cfg(test)]

@@ -274,6 +274,7 @@ fn make_test_projected_domain_3d(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     }
 }
 

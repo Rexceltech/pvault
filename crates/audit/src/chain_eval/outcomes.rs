@@ -503,6 +503,21 @@ pub(crate) enum ExplicitParentMismatchKind {
     },
 }
 
+/// Explicit reason why deep-homology evolutionary MSA VEP abstained and fell back to 3D-only
+/// (`pvvep_3d_only`), ensuring an explicit `EPISTASIS_FITNESS_SKIPPED` entry is emitted rather
+/// than silently dropping evolutionary scoring (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EvoTo3dFallbackReason {
+    LowAlignedIdentity {
+        aligned_pct_id: f32,
+        ref_label: String,
+    },
+    LowAlignedCoverage {
+        aligned_cov_pct: f32,
+        ref_label: String,
+    },
+}
+
 /// Exhaustive outcome of evolutionary or 3D structural mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
@@ -527,6 +542,9 @@ pub(crate) enum FitnessEvalOutcome {
         /// Stage-2 -> Stage-4 seam so Stage-4 reclassification never drops unmodeled-3D gaps
         /// (internal; 0 wire bytes; `INV-W11-DISCORDANT-3D-STABILIZING-8`).
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
+        /// Present strictly when deep-homology evolutionary MSA VEP abstained and fell back to
+        /// `pvvep_3d_only` (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`).
+        evo_fallback_skip: Option<EvoTo3dFallbackReason>,
     },
     /// Explicit user-supplied `parent` failed the `>= 90.0%` identity or `>= 50%` overlap homology
     /// contract (`SYN-6`, `INV-W1B-5`, `INV-AUDIT-WRITEONLY-SINK-1`).
@@ -622,6 +640,7 @@ impl FitnessEvalOutcome {
             unblended_msa_indep,
             unblended_msa_total,
             stage2_guards,
+            evo_fallback_skip: None,
         }
     }
 
@@ -1189,6 +1208,9 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     /// Domain-span-scoped redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
     /// (`A3`, `INV-W9B-5`).
     pub(crate) redox_scope: &'a RedoxCxxcScope,
+    /// Disjoint cysteine count abstained in the `> 2.20 Å` cryo-EM disulfide twilight zone
+    /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`), already included inside `surf.abstained_free_cysteines_count`.
+    pub(crate) ambiguous_cryoem_disulfide_cys_count: u16,
 }
 
 /// Closed 1-byte disjoint accounting state for a prokaryotic `Sec/SPII` lipobox `+1` `Cys`
@@ -1266,6 +1288,8 @@ pub(crate) enum SurfaceCysEval {
         interchain_disulfide_cys_count: u16,
         metal_coordinated_cys_count: u16,
         buried_free_cys_count: u16,
+        abstained_free_cys_count: u16,
+        ambiguous_cryoem_disulfide_cys_count: u16,
         modeled_cys_count: u16,
         total_mature_cys_count: u16,
         lipobox_cys_status: LipoboxMatureCysStatus,
@@ -1466,6 +1490,8 @@ impl SurfaceCysEval {
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
             buried_free_cys_count: s.buried_free_cysteines_count,
+            abstained_free_cys_count: abstained_free_cys,
+            ambiguous_cryoem_disulfide_cys_count: ctx.ambiguous_cryoem_disulfide_cys_count,
             modeled_cys_count,
             total_mature_cys_count,
             lipobox_cys_status: ctx.lipobox_cys_status,
@@ -1930,6 +1956,8 @@ impl SurfaceCysEval {
             interchain_disulfide_cys_count,
             metal_coordinated_cys_count,
             buried_free_cys_count,
+            abstained_free_cys_count,
+            ambiguous_cryoem_disulfide_cys_count,
             lipobox_cys_status,
             sidechain_guard,
             interchain_disulfide_coverage,
@@ -1949,9 +1977,14 @@ impl SurfaceCysEval {
             .saturating_add(metal_cys);
         let free_3d_cys = usize::from(*exposed_free_cys_total_count)
             .saturating_add(usize::from(*buried_free_cys_count));
+        // INV-W12-DISULFIDE-SSOT-TWILIGHT-3: single disjoint abstained count (already includes
+        // cryo-EM twilight cysteines from `Cysteine3dPartition`); never double-add
+        // `ambiguous_cryoem_disulfide_cys_count`.
+        let abstained_3d_cys =
+            usize::from((*abstained_free_cys_count).max(sidechain_guard.abstained_free_cys()));
         let accounted_3d_cys = bonded_3d_cys
             .saturating_add(free_3d_cys)
-            .saturating_add(usize::from(sidechain_guard.abstained_free_cys()));
+            .saturating_add(abstained_3d_cys);
         let post_sp_total = usize::from(post_sp_cys_count);
         let unmodeled_cys = post_sp_total
             .saturating_sub(accounted_3d_cys)
@@ -1972,10 +2005,12 @@ impl SurfaceCysEval {
             );
         }
         // INV-W7-11: Full-3D (`unmodeled_cys == 0`) odd mature Cys parity under Secreted intent,
-        // respecting `INV-1B-5` low-res abstention, multimer co-complex coverage, and monomeric Ig
-        // guard (catches `P00698 C24A` while abstaining on `Lpp P69776`, Fab, and low-res models).
+        // respecting `INV-1B-5` low-res abstention, cryo-EM twilight abstention, multimer
+        // co-complex coverage, and monomeric Ig guard (catches `P00698 C24A` while abstaining on
+        // `Lpp P69776`, Fab, and low-res/twilight models).
         if unaccounted_cys % 2 == 1
             && !sidechain_guard.is_guarded()
+            && *ambiguous_cryoem_disulfide_cys_count == 0
             && *interchain_disulfide_coverage
                 != InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
             && *unmodeled_secreted_cys_guard == UnmodeledSecretedCysGuard::None

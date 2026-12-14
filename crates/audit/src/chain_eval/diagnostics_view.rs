@@ -512,11 +512,15 @@ fn resolve_severed_pfam_domain_label(parts: &ChainViabilityBuildParts<'_>) -> Op
 fn collect_chain_template_caveats(
     domains: &[crate::structural_model::ProjectedDomain3d],
     partner_present: bool,
+    ambiguous_cryoem_disulfide_cys_count: u16,
 ) -> Vec<crate::audit_ledger::TemplateCaveatKind> {
     let mut caveats = Vec::new();
     for dom in domains {
         dom.modality
             .push_template_caveats(partner_present, &mut caveats);
+    }
+    if ambiguous_cryoem_disulfide_cys_count > 0 {
+        caveats.push(crate::audit_ledger::TemplateCaveatKind::CryoEmDisulfideTwilightAmbiguous);
     }
     caveats.sort_unstable();
     caveats.dedup();
@@ -556,6 +560,27 @@ fn classify_severe_globular_truncation(
         }
         _ => crate::SevereGlobularTruncationSummary::None,
     }
+}
+
+fn resolve_chain_cofactor_audit_state(
+    parts: &ChainViabilityBuildParts<'_>,
+) -> crate::diagnostics::multimer::ChainCofactorAuditState {
+    crate::diagnostics::multimer::ChainCofactorAuditState::from_evidence(
+        crate::diagnostics::multimer::ChainCofactorEvidenceInput {
+            has_annotations: !parts.cofactors.is_empty(),
+            has_excised_active_sites: !parts
+                .stage3
+                .structural_model
+                .excised_active_sites
+                .is_empty(),
+            has_biological_holo_template: parts
+                .stage3
+                .structural_model
+                .evidence
+                .has_biological_holo_template,
+            exp_pdb_authority: parts.stage3.structural_model.evidence.exp_pdb_authority,
+        },
+    )
 }
 
 fn build_chain_evaluated_summary(
@@ -605,28 +630,18 @@ fn build_chain_evaluated_summary(
     let template_caveats = collect_chain_template_caveats(
         &parts.stage3.structural_model.domains,
         parts.input.spine.has_shared_3d_co_complex,
-    );
-    let has_cofactor_authority = parts
-        .stage3
-        .structural_model
-        .evidence
-        .exp_pdb_authority
-        .has_high_res_apo_authority()
-        || !parts
+        parts
             .stage3
             .structural_model
-            .verified_3d_cofactors
-            .is_empty();
+            .evidence
+            .ambiguous_cryoem_disulfide_cys_count,
+    );
     let has_excised_active_sites = !parts
         .stage3
         .structural_model
         .excised_active_sites
         .is_empty();
-    let cofactor_diag_ctx =
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::from_chain_flags(
-            has_cofactor_authority,
-            has_excised_active_sites,
-        );
+    let cofactor_audit_state = resolve_chain_cofactor_audit_state(parts);
     let severe_globular_truncation = classify_severe_globular_truncation(parts, surf);
     ChainEvaluatedSummary {
         chain_id,
@@ -657,7 +672,7 @@ fn build_chain_evaluated_summary(
         interchain_disulfide_cys_count,
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats,
-        cofactor_diag_ctx,
+        cofactor_audit_state,
     }
 }
 
@@ -1219,22 +1234,14 @@ pub(super) fn assemble_and_finalize_chain_viability(
         compute_lipobox_mature_cys_status(&parts, &dto, expressed_poly.residues(), raw_mature_view);
     let unmodeled_secreted_cys_guard =
         compute_unmodeled_secreted_cys_guard(&parts, &dto, expressed_poly.residues());
-    let surface_cys_eval = SurfaceCysEval::from_resolved_disulfide_state(
-        dto.surface_audit.as_ref(),
-        parts.disulfide_state,
-        &SurfaceCysEvalContext {
-            intent: parts.input.query.intent,
-            interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
-            #[cfg(test)]
-            expressed_residues: expressed_poly.residues(),
-            unmodeled_secreted_cys_guard,
-            sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
-            excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
-            total_mature_cys_count: raw_post_sp_cys_count,
-            lipobox_cys_status,
-            active_site_free_cys_labels: &active_site_free_cys_labels,
-            redox_scope: &parts.redox_scope,
-        },
+    let surface_cys_eval = build_surface_cys_eval_for_parts(
+        &parts,
+        &dto,
+        expressed_poly.residues(),
+        raw_post_sp_cys_count,
+        lipobox_cys_status,
+        unmodeled_secreted_cys_guard,
+        &active_site_free_cys_labels,
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);
     let raw_pyl = collect_special_residue_positions(expressed_poly.residues(), Residue::O, 0);
@@ -1286,6 +1293,41 @@ pub(super) fn assemble_and_finalize_chain_viability(
     );
     let site_track = std::mem::take(&mut parts.stage3.structural_model.site_track);
     (dto, summary, sink, site_track)
+}
+
+fn build_surface_cys_eval_for_parts(
+    parts: &ChainViabilityBuildParts<'_>,
+    dto: &ChainViabilityDto,
+    expressed_residues: &[Residue],
+    raw_post_sp_cys_count: u16,
+    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
+    unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
+    active_site_free_cys_labels: &[(ConstructPos1, String)],
+) -> SurfaceCysEval {
+    #[cfg(not(test))]
+    let _ = expressed_residues;
+    SurfaceCysEval::from_resolved_disulfide_state(
+        dto.surface_audit.as_ref(),
+        parts.disulfide_state,
+        &SurfaceCysEvalContext {
+            intent: parts.input.query.intent,
+            interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
+            #[cfg(test)]
+            expressed_residues,
+            unmodeled_secreted_cys_guard,
+            sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
+            excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
+            total_mature_cys_count: raw_post_sp_cys_count,
+            lipobox_cys_status,
+            active_site_free_cys_labels,
+            redox_scope: &parts.redox_scope,
+            ambiguous_cryoem_disulfide_cys_count: parts
+                .stage3
+                .structural_model
+                .evidence
+                .ambiguous_cryoem_disulfide_cys_count,
+        },
+    )
 }
 
 pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
@@ -1497,6 +1539,19 @@ fn emit_slice_for_parts(
     let pvtopo_leader_evidence = match parts.input.spine.pvtopo.as_ref() {
         None => crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         Some(pvtopo) => match pvtopo.sorting_signal {
+            Some(sig)
+                if matches!(
+                    sig.kind,
+                    pvault_core::biophysics::pvtopo::TopoSortingKind::Mtp
+                        | pvault_core::biophysics::pvtopo::TopoSortingKind::Ctp
+                ) =>
+            {
+                if parts.organelle_transit_verdict.accepted_span().is_some() {
+                    crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig)
+                } else {
+                    crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader
+                }
+            }
             Some(sig) if sig.kind != pvault_core::biophysics::pvtopo::TopoSortingKind::SecSpi => {
                 crate::diagnostics::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader(sig)
             }
@@ -1540,5 +1595,6 @@ fn emit_slice_for_parts(
         topo_skip,
         pvtopo_leader_evidence,
         effective_vep_len,
+        nmr_afdb_idp_summary: parts.stage3.structural_model.evidence.nmr_afdb_idp_summary,
     })
 }

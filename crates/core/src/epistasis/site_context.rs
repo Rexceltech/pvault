@@ -860,9 +860,10 @@ pub(super) fn format_bounded_site_context_aligned(
     format_bounded_site_context_with_offset(track, events, offset0)
 }
 
-/// Returns `true` iff any substitution or deletion in `events` touches a site carrying `flag` in
-/// `track`. Insertions adjacent to a site do not trigger the flag. Fails closed (`false`) on any
-/// frame length mismatch.
+/// Returns `true` iff any event in `events` touches a site carrying `flag` in `track`.
+/// Interior insertions (`after_pos1 >= 1`) propagate `ACTIVE_SITE` and `METAL_LIGAND` from their
+/// immediately flanking residues `{after_pos1, after_pos1 + 1}`, while `DISULFIDE` remains strictly
+/// `Sub | DelSpan`. Fails closed (`false`) on any frame length mismatch.
 #[must_use]
 pub(super) fn events_hit_site_flag_aligned(
     track: &PerResidue3dSiteTrack,
@@ -876,13 +877,9 @@ pub(super) fn events_hit_site_flag_aligned(
     else {
         return false;
     };
-    events.iter().any(|&ev| match ev {
-        ConstructMutationEvent::Sub { .. } | ConstructMutationEvent::DelSpan { .. } => {
-            lookup_event_site_entry(track, ev, offset0)
-                .is_some_and(|entry| entry.flags.contains(flag))
-        }
-        ConstructMutationEvent::InsJunction { .. } => false,
-    })
+    events
+        .iter()
+        .any(|&ev| event_hits_site_flag_with_offset(track, ev, offset0, flag))
 }
 
 /// Returns `true` iff `ev` touches a site carrying `flag` in `track` at pre-validated `offset0`.
@@ -899,7 +896,28 @@ pub(super) fn event_hits_site_flag_with_offset(
             lookup_event_site_entry(track, ev, offset0)
                 .is_some_and(|entry| entry.flags.contains(flag))
         }
-        ConstructMutationEvent::InsJunction { .. } => false,
+        ConstructMutationEvent::InsJunction { after_pos1, .. } => {
+            if after_pos1 == 0
+                || !matches!(flag, Site1dFlags::ACTIVE_SITE | Site1dFlags::METAL_LIGAND)
+            {
+                return false;
+            }
+            let Ok(off) = u16::try_from(offset0) else {
+                return false;
+            };
+            let left_hit = after_pos1
+                .checked_sub(off)
+                .and_then(ConstructPos1::new)
+                .and_then(|p| track.get_1based(p))
+                .is_some_and(|entry| entry.flags.contains(flag));
+            let right_hit = after_pos1
+                .checked_add(1)
+                .and_then(|p| p.checked_sub(off))
+                .and_then(ConstructPos1::new)
+                .and_then(|p| track.get_1based(p))
+                .is_some_and(|entry| entry.flags.contains(flag));
+            left_hit || right_hit
+        }
     }
 }
 

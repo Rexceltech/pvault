@@ -293,7 +293,7 @@ fn is_non_local_covalent_disulfide(
         .is_some()
 }
 
-fn trilaterate_three_spheres(
+pub(super) fn trilaterate_three_spheres(
     spheres: [ResolvedDonorSphere; 3],
     seeds: &mut [[f32; 3]; 5],
     seed_count: &mut usize,
@@ -354,7 +354,7 @@ fn trilaterate_three_spheres(
     clippy::cast_precision_loss,
     reason = "Clique size nodes.len() is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
 )]
-fn project_onto_donor_shells(
+pub(super) fn project_onto_donor_shells(
     nodes: &[MetalLigandNode],
     spheres: &[ResolvedDonorSphere],
     mut z: [f32; 3],
@@ -420,7 +420,7 @@ pub(super) fn accepts_single_donor_geometry(
     clippy::cast_precision_loss,
     reason = "Clique size k is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
 )]
-fn validate_metal_center(
+pub(super) fn validate_metal_center(
     nodes: &[MetalLigandNode],
     spheres: &[ResolvedDonorSphere],
     z: [f32; 3],
@@ -514,7 +514,7 @@ fn clique_passes_chelation_and_disulfide_guards(
 }
 
 #[inline]
-fn center_clique_nodes_at_origin(nodes: &[&MetalLigandNode]) -> [MetalLigandNode; 4] {
+pub(super) fn center_clique_nodes_at_origin(nodes: &[&MetalLigandNode]) -> [MetalLigandNode; 4] {
     let origin = nodes[0].cb;
     let mut local = [*nodes[0]; 4];
     for (slot, src) in local.iter_mut().zip(nodes.iter()) {
@@ -535,7 +535,7 @@ fn center_clique_nodes_at_origin(nodes: &[&MetalLigandNode]) -> [MetalLigandNode
     reason = "Clique size active_spheres.len() is 3 or 4 (< 2^24), exact in IEEE-754 f32 mantissa"
 )]
 #[inline]
-fn sphere_centroid(active_spheres: &[ResolvedDonorSphere]) -> [f32; 3] {
+pub(super) fn sphere_centroid(active_spheres: &[ResolvedDonorSphere]) -> [f32; 3] {
     let inv_k = 1.0 / (active_spheres.len() as f32);
     let mut c = [0.0f32; 3];
     for s in active_spheres {
@@ -814,13 +814,8 @@ pub(super) struct FreeCysClassification {
 }
 
 pub(super) fn classify_remaining_free_cysteines(
-    input: &super::dto::HseSapInput<'_>,
-    frames: &[super::exposure::ResidueHseFrame],
-    seq: &[pvault_core::types::Residue],
-    chi_frame: Option<&crate::nerf::AnchoredTorsionFrame>,
-    cys_entries: &[IndexedCys],
+    ctx: &super::cys_metal::FreeCysClassifyInput<'_>,
     per_residue_state: &mut [Option<CysRedoxState>],
-    max_reported: usize,
 ) -> FreeCysClassification {
     use super::cys_matching_and_sasa::{
         CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2,
@@ -830,6 +825,15 @@ pub(super) fn classify_remaining_free_cysteines(
     use crate::state3di::{CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
     use pvault_core::types::canonicalize_polymer_gap_runs;
 
+    let (input, frames, seq, chi_frame, cys_entries, max_reported) = (
+        ctx.input,
+        ctx.frames,
+        ctx.seq,
+        ctx.chi_frame,
+        ctx.cys_entries,
+        ctx.max_reported,
+    );
+
     let len = frames.len().min(seq.len());
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, input.atoms.len());
     let mut exposed_free_cysteines = Vec::new();
@@ -838,6 +842,7 @@ pub(super) fn classify_remaining_free_cysteines(
     for entry in cys_entries {
         let i = entry.atom_idx;
         if per_residue_state[i].is_some()
+            || is_mask_set(ctx.twilight_abstained_mask, i)
             || is_mask_set(input.disulfide_register_untrusted_mask, i)
             || has_adjacent_untrusted_disulfide_partner(
                 input.atoms,

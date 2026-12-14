@@ -40,7 +40,8 @@ pub(crate) use self::domain_cover::fitness_guards::TradeoffConservationSignal;
 #[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::{
     FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
-    InternalConservationDefect, InternalDefectKind, apply_clade_violation_cap_to_fitness_outcome,
+    InternalConservationDefect, InternalDefectKind, UnanchoredDefectEscalation,
+    UnanchoredMatchAuthority, apply_clade_violation_cap_to_fitness_outcome,
     build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
 };
 #[cfg(test)]
@@ -157,6 +158,7 @@ pub(crate) struct ChainBiologyStage1<'a> {
     pub(crate) rescued_tm_spans: Vec<ConstructSpan1>,
     pub(crate) tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
     pub(crate) has_omp_beta_barrel: bool,
+    pub(crate) organelle_transit_verdict: pvtopo::OrganelleTransitVerdict,
 }
 
 /// **Stage 2** read-only producer output: unified `0..=N` homology, clade conservation, and
@@ -206,6 +208,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) direct_fes_cys_construct_indices: Vec<usize>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
+    pub(super) sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration,
     pub(super) has_shared_3d_co_complex: bool,
     pub(super) monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
@@ -227,6 +230,7 @@ impl PrecomputedChainSpine {
             direct_fes_cys_construct_indices: Vec::new(),
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
+            sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration::None,
             has_shared_3d_co_complex: false,
             monomer_pref:
                 pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
@@ -330,6 +334,7 @@ pub(crate) fn build_short_circuit_chain_dto(
 pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) input: &'a SingleChainAuditInput<'a>,
     pub(super) bio: &'a BiophysicsSummaryDto,
+    pub(super) organelle_transit_verdict: pvtopo::OrganelleTransitVerdict,
     pub(super) annotations: ChainVaultAnnotations,
     pub(super) neff: f32,
     pub(super) homolog_count: usize,
@@ -769,6 +774,7 @@ struct ClampedSpTopology<'a> {
     rescued_tm_spans: Vec<ConstructSpan1>,
     tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
     has_omp_beta_barrel: bool,
+    organelle_transit_verdict: pvtopo::OrganelleTransitVerdict,
 }
 
 #[inline]
@@ -1065,11 +1071,12 @@ struct Stage1OrganelleSpGuardInput<'a> {
     input: &'a SingleChainAuditInput<'a>,
     frame: CargoToExpressedFrame,
     annotations: &'a ChainVaultAnnotations,
-    expressed_sp_ctx: Option<&'a ExpressedSpContext>,
+    organelle_transit_verdict: pvtopo::OrganelleTransitVerdict,
 }
 
 fn detect_organelle_transit_conflict_span(
     guard: &Stage1OrganelleSpGuardInput<'_>,
+    expressed_sp_ctx: Option<&ExpressedSpContext>,
     resolved_sp: ResolvedSignalPeptide,
     topology_spans: &[TopologySpanDto],
     signal_peptide_cleavage_pos: Option<ConstructPos1>,
@@ -1086,13 +1093,11 @@ fn detect_organelle_transit_conflict_span(
         )
         .is_some();
     if !has_canonical_leader
-        && let Some(pvtopo) = guard.input.spine.pvtopo.as_ref()
-        && let Some(raw_mt_span) = pvtopo.organelle_transit_span()
+        && let Some(raw_mt_span) = guard.organelle_transit_verdict.accepted_span()
     {
         if guard.frame.is_shifted() {
             let offset0 = guard.frame.cargo_offset0();
-            let has_partner_sp = guard
-                .expressed_sp_ctx
+            let has_partner_sp = expressed_sp_ctx
                 .and_then(|ctx| ctx.topology_span.as_ref())
                 .is_some_and(|ts| usize::from(ts.span.start_1based()) <= offset0);
             if !has_partner_sp {
@@ -1125,8 +1130,7 @@ fn detect_organelle_transit_conflict_span(
         // NEVER suppressing a native/non-canonical secretory leader on the fusion partner
         // (`MalE-MBP-TEV-GPX4`, `start <= cargo_offset0`).
         let offset0 = guard.frame.cargo_offset0();
-        if let Some(sp_span) = guard
-            .expressed_sp_ctx
+        if let Some(sp_span) = expressed_sp_ctx
             .and_then(|ctx| ctx.topology_span.as_ref())
             .map(|ts| ts.span)
         {
@@ -1169,28 +1173,22 @@ fn clear_active_sp_cleavage_state(
 }
 
 fn apply_organelle_transit_guard(
-    input: &SingleChainAuditInput<'_>,
-    frame: CargoToExpressedFrame,
-    annotations: &ChainVaultAnnotations,
+    guard: &Stage1OrganelleSpGuardInput<'_>,
     sp_state: &mut Stage1SpMutState<'_>,
     topology_spans: &mut Vec<TopologySpanDto>,
     signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
     clamp_policy: &mut PredictedSpClampPolicy,
 ) {
     let Some(raw_span) = detect_organelle_transit_conflict_span(
-        &Stage1OrganelleSpGuardInput {
-            input,
-            frame,
-            annotations,
-            expressed_sp_ctx: sp_state.expressed_sp_ctx.as_ref(),
-        },
+        guard,
+        sp_state.expressed_sp_ctx.as_ref(),
         *sp_state.resolved_sp,
         topology_spans,
         *signal_peptide_cleavage_pos,
     ) else {
         return;
     };
-    *sp_state.resolved_sp = match input.query.intent {
+    *sp_state.resolved_sp = match guard.input.query.intent {
         ConstructCompartmentIntent::Secreted => {
             ResolvedSignalPeptide::OrganelleTransitConflict { raw_span }
         }
@@ -1345,6 +1343,49 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (clamp_outcome, clamp_policy, initial_sp_override)
     }
 
+    fn evaluate_stage1_organelle_transit_verdict(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        pre_domak_pdom: &PreDomakPdomResult,
+        annotations: &ChainVaultAnnotations,
+    ) -> pvtopo::OrganelleTransitVerdict {
+        let Some(pvtopo_cache) = input.spine.pvtopo.as_ref() else {
+            return pvtopo::OrganelleTransitVerdict::None;
+        };
+        let stage1_kingdom = self.resolve_chain_taxonomic_kingdom(input, annotations);
+        let exp_proj = input
+            .spine
+            .pre_resolved_3d
+            .as_deref()
+            .is_some_and(|p| {
+                p.resolved_3d
+                    .structure_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+            })
+            .then_some(input.spine.core.projection.as_ref())
+            .flatten();
+        let pfam_spans: Vec<ConstructSpan1> =
+            pre_domak_pdom.spans.iter().map(|sp| sp.span).collect();
+        let sec_positions: Vec<ConstructPos1> = input
+            .chain
+            .residues
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| {
+                (r == Residue::U)
+                    .then(|| ConstructPos1::try_from_usize(i.saturating_add(1)))
+                    .flatten()
+            })
+            .collect();
+        pvtopo_cache.evaluate_organelle_transit_verdict(&pvtopo::OrganelleTransitGateCtx {
+            taxonomic_kingdom: stage1_kingdom,
+            compartment_hints: &annotations.compartment_hints,
+            experimental_modeled_proj: exp_proj,
+            pfam_domain_spans: &pfam_spans,
+            selenocysteine_positions: &sec_positions,
+        })
+    }
+
     fn resolve_clamped_sp_cleavage_and_topology<'a>(
         self,
         input: &SingleChainAuditInput<'a>,
@@ -1395,6 +1436,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved_sp,
             bio,
         );
+        // Single-authority Stage-1 structural & taxonomic sanity gate on `PVTOPO01 v3`
+        // organelle transit peptides (`INV-W12-PVTOPO-TRANSIT-GATE-4`, `INV-W3-FORWARD-DAG-1`).
+        let organelle_transit_verdict =
+            self.evaluate_stage1_organelle_transit_verdict(input, pre_domak_pdom, annotations);
         // Immutable Stage-1 Secreted organelle transit-peptide (mTP/cTP) guard (`INV-W3-FORWARD-DAG-1`,
         // `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`): atomically clears fabricated ER Signal Peptidase I
         // cleavage on mitochondrial/chloroplast non-secretory proteins before Stage 1 cleavage,
@@ -1404,10 +1449,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             resolved_sp,
             bio,
         };
-        apply_organelle_transit_guard(
+        let organelle_guard = Stage1OrganelleSpGuardInput {
             input,
             frame,
             annotations,
+            organelle_transit_verdict,
+        };
+        apply_organelle_transit_guard(
+            &organelle_guard,
             &mut sp_state,
             &mut topology_spans,
             &mut signal_peptide_cleavage_pos,
@@ -1436,6 +1485,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             rescued_tm_spans: init_res.rescued_tm_spans,
             has_omp_beta_barrel: init_res.has_omp_beta_barrel,
             tm_3d_cache: init_res.tm_3d_cache,
+            organelle_transit_verdict,
         }
     }
 
@@ -1703,6 +1753,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             rescued_tm_spans,
             has_omp_beta_barrel,
             tm_3d_cache,
+            organelle_transit_verdict,
         } = self.resolve_clamped_sp_cleavage_and_topology(
             input,
             (frame, suppress_native_c_tag),
@@ -1736,6 +1787,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 rescued_tm_spans,
                 tm_3d_cache,
                 has_omp_beta_barrel,
+                organelle_transit_verdict,
             },
             Stage1ClusterMetadata {
                 annotations,
@@ -3102,11 +3154,18 @@ fn reconcile_chain_cys_partition_and_buffer(
             metal_coordinated_positions: &metal_positions,
             interchain_disulfide_mask: &inter_mask,
             raw_disulfide_pairs: &surf.disulfide_pairs,
+            ambiguous_cryoem_disulfide_pairs: &stage3
+                .structural_model
+                .ambiguous_cryoem_disulfide_pairs,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
             redox_scope: &redox_scope,
         },
     );
     partition.apply_to_surface_audit(surf);
+    stage3
+        .structural_model
+        .evidence
+        .ambiguous_cryoem_disulfide_cys_count = partition.ambiguous_cryoem_disulfide_cys_count;
     let new_masked = partition.disulfide_cys_masked_count(input.query.intent);
     let buffer_changed = surf.disulfide_pairs_total_count != prev_ss
         || surf.interchain_disulfide_cysteines_count != prev_inter
@@ -3153,6 +3212,23 @@ fn refresh_reconciled_chain_buffer_state(
     buf_state.disulfide_state = ds;
 }
 
+fn stamp_stage4_active_site_flags(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage3: &mut ChainStructureStage3,
+) {
+    let shift_u16 = if input.chain.residues.len() < input.expressed_chain.residues.len() {
+        u16::try_from(stage1.frame.cargo_offset0()).unwrap_or(0)
+    } else {
+        0
+    };
+    let _ = diagnostics_view::stamp_active_site_flags_on_site_track(
+        &input.spine.matched_motifs,
+        shift_u16,
+        &mut stage3.structural_model.site_track,
+    );
+}
+
 fn assemble_stage4_chain_output(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
@@ -3164,17 +3240,7 @@ fn assemble_stage4_chain_output(
     // INV-W11-DISCORDANT-3D-STABILIZING-8 + INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9:
     // Stamp `Site1dFlags::ACTIVE_SITE` (excluding long-range structural disulfides) strictly
     // BEFORE Stage-4 single-construct structural-guard reconciliation executes.
-    let active_site_shift_u16 = if input.chain.residues.len() < input.expressed_chain.residues.len()
-    {
-        u16::try_from(stage1.frame.cargo_offset0()).unwrap_or(0)
-    } else {
-        0
-    };
-    let _ = diagnostics_view::stamp_active_site_flags_on_site_track(
-        &input.spine.matched_motifs,
-        active_site_shift_u16,
-        &mut stage3.structural_model.site_track,
-    );
+    stamp_stage4_active_site_flags(input, stage1, &mut stage3);
     reconcile_single_construct_structural_guards(
         input,
         &stage3.structural_model,
@@ -3230,6 +3296,7 @@ fn assemble_stage4_chain_output(
         ChainViabilityBuildParts {
             input,
             bio: &stage1.bio,
+            organelle_transit_verdict: stage1.organelle_transit_verdict,
             annotations,
             neff: bundle.buf_state.neff,
             homolog_count: bundle.buf_state.homolog_count,

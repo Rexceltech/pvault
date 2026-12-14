@@ -395,6 +395,9 @@ pub struct HseSapInput<'a> {
     /// `Untruncated` opt-in for `pvault-audit` partner tracking prior to final DTO truncation;
     /// `INV-W8-3`, `INV-W8-10`).
     pub cys_list_limit: CysAuditListLimit,
+    /// Policy gating cryo-EM / moderate-resolution (`> 2.20 Å` finite experimental resolution)
+    /// disulfide twilight-zone abstention (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    pub cryo_em_twilight_policy: super::disulfide_geom::CryoEmTwilightPolicy,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -421,6 +424,7 @@ impl<'a> HseSapInput<'a> {
             apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
             min_predicted_plddt: 50,
             cys_list_limit: CysAuditListLimit::WireCapped,
+            cryo_em_twilight_policy: super::disulfide_geom::CryoEmTwilightPolicy::StrictCutoffOnly,
         }
     }
 
@@ -716,6 +720,10 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
     pub metal_coordinated_residues: Vec<Pos1<S>>,
+    /// Unmatched non-metal cysteine pairs on finite `> 2.20 Å` experimental templates falling inside
+    /// the monotone cryo-EM disulfide twilight-zone envelope (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    #[serde(skip)]
+    pub ambiguous_cryoem_disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,6 +755,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
+            ambiguous_cryoem_disulfide_pairs: Vec::new(),
             protected_interface_residues_count: 0,
             structure_accession: None,
         }
@@ -801,6 +810,21 @@ impl<S> SpatialConservationSummaryDto<S> {
             .into_iter()
             .filter_map(&mut map_pos)
             .collect();
+        let ambiguous_cryoem_disulfide_pairs = self
+            .ambiguous_cryoem_disulfide_pairs
+            .into_iter()
+            .filter_map(|d| {
+                let pi = map_pos(d.res_i_1based)?;
+                let pj = map_pos(d.res_j_1based)?;
+                let (lo, hi) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+                Some(DisulfideCysPairDto {
+                    res_i_1based: lo,
+                    res_j_1based: hi,
+                    cb_distance_a: d.cb_distance_a,
+                    ca_distance_a: d.ca_distance_a,
+                })
+            })
+            .collect();
         SpatialConservationSummaryDto {
             morans_i_8a: self.morans_i_8a,
             spatial_tier: self.spatial_tier,
@@ -818,6 +842,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             buried_free_cysteines_count: self.buried_free_cysteines_count,
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,
+            ambiguous_cryoem_disulfide_pairs,
             protected_interface_residues_count: self.protected_interface_residues_count,
             structure_accession: self.structure_accession,
         }

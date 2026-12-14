@@ -740,7 +740,8 @@ impl CofactorCode {
         self.is_polynuclear_fe_s_cluster()
             || self.is_porphyrin_heme()
             || self.is_structural_transition_metal()
-            || self.is_catalytic_alkaline_earth_cation()
+            || self.is_redox_manganese_metal()
+            || self.is_alkaline_earth_cation()
             || matches!(
                 self.as_str(),
                 "BCL"
@@ -845,6 +846,7 @@ impl CofactorCode {
         if self.is_polynuclear_fe_s_cluster()
             || self.is_porphyrin_heme()
             || self.is_structural_transition_metal()
+            || self.is_redox_manganese_metal()
             || matches!(
                 self.as_str(),
                 "BCL"
@@ -874,7 +876,7 @@ impl CofactorCode {
             )
         {
             Some(CofactorClass::ProstheticMetalOrRedox)
-        } else if self.is_catalytic_alkaline_earth_cation()
+        } else if self.is_alkaline_earth_cation()
             || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP" | "GCP" | "IHP")
         {
             Some(CofactorClass::FoldingEssentialLigand)
@@ -917,13 +919,51 @@ impl CofactorCode {
             )
     }
 
-    /// Returns `true` if this component code is a non-artifact catalytic/alkaline-earth cation
-    /// (`MG`, `MN`, `MN3`, `CA`).
+    /// Returns `true` if this component code is a non-artifact alkaline-earth cation (`MG`, `CA`)
+    /// classified under [`CofactorClass::FoldingEssentialLigand`] (`INV-W12-COFACTOR-SSOT-1`).
     #[inline]
     #[must_use]
-    pub fn is_catalytic_alkaline_earth_cation(&self) -> bool {
+    pub fn is_alkaline_earth_cation(&self) -> bool {
+        !self.is_crystallographic_solvent_or_buffer() && matches!(self.as_str(), "MG" | "CA")
+    }
+
+    /// Returns `true` if this component code is a non-artifact redox manganese metal ion (`MN`,
+    /// `MN3`), aligned with `pvault_3d::MetalClass::ManganeseRedox` and classified under
+    /// [`CofactorClass::ProstheticMetalOrRedox`] (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_redox_manganese_metal(&self) -> bool {
+        !self.is_crystallographic_solvent_or_buffer() && matches!(self.as_str(), "MN" | "MN3")
+    }
+
+    /// Returns `true` if this component code is a divalent nucleotide-bridge cation (`MG`, `MN`,
+    /// `MN3`) used for kinase/NTPase orthosteric-inhibitor exclusion (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_divalent_nucleotide_bridge_cation(&self) -> bool {
         !self.is_crystallographic_solvent_or_buffer()
-            && matches!(self.as_str(), "MG" | "MN" | "MN3" | "CA")
+            && matches!(self.as_str(), "MG" | "MN" | "MN3")
+    }
+
+    /// Returns `true` if this component code is any monoatomic biological metal ion (transition,
+    /// redox manganese, or alkaline-earth), excluding polyatomic organic/Fe-S/porphyrin cofactors
+    /// (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_monoatomic_biological_metal(&self) -> bool {
+        self.is_structural_transition_metal()
+            || self.is_redox_manganese_metal()
+            || self.is_alkaline_earth_cation()
+    }
+
+    /// Returns `true` if this component code is a polyatomic prosthetic or redox cofactor
+    /// (`HEM`/`HEC`, `FAD`/`FMN`, `PLP`, `MGD`, `TPP`, `BTN`, `B12`, `PQQ`, `H4B`, Fe-S clusters),
+    /// strictly excluding monoatomic metal ions (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_polyatomic_prosthetic_cofactor(&self) -> bool {
+        self.classify_cofactor() == Some(CofactorClass::ProstheticMetalOrRedox)
+            && !self.is_monoatomic_biological_metal()
     }
 
     /// Returns `true` if this component code is a non-artifact heme/porphyrin/siroheme tetrapyrrole macrocycle
@@ -946,7 +986,8 @@ impl CofactorCode {
     pub fn is_non_porphyrin_metal_or_cluster(&self) -> bool {
         !self.is_crystallographic_solvent_or_buffer()
             && (self.is_structural_transition_metal()
-                || self.is_catalytic_alkaline_earth_cation()
+                || self.is_alkaline_earth_cation()
+                || self.is_redox_manganese_metal()
                 || self.is_polynuclear_fe_s_cluster()
                 || matches!(
                     self.as_str(),

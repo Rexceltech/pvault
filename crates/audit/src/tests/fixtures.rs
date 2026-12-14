@@ -257,6 +257,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
+            nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })
         .into_emissions(),
@@ -309,7 +310,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             .map_or(0, |s| s.interchain_disulfide_cysteines_count),
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
-        cofactor_diag_ctx: crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        cofactor_audit_state: crate::diagnostics::multimer::ChainCofactorAuditState::default(),
     }
 }
 
@@ -1063,21 +1064,20 @@ fn assert_coherent_chains_and_dna(rep: &ConstructAuditReportDto, ctx: &str) {
             }
         }
     }
-    // DNA finalizer consistency (INV-W9-DNA-FINALIZER-10).
+    // DNA finalizer consistency (`INV-W9-DNA-FINALIZER-10`, `INV-W12-UNANCHORED-AND-VEP-HONESTY-6`).
     if let Some(ref dna) = rep.dna {
         for ch_dna in &dna.chains {
             if let Some(ref opt) = ch_dna.optimization {
-                let has_dna_conflict = rep.conflicts.iter().any(|c| {
-                    matches!(
-                        c.code,
-                        AuditConflictCode::DnaMissingStartCodon
-                            | AuditConflictCode::DnaSynthesisHazardUnresolved
-                    ) && c.affects_chain(ch_dna.chain_id)
+                let rep_id = rep.representative_chain_id(ch_dna.chain_id);
+                let has_any_conflict = rep.conflicts.iter().any(|c| {
+                    c.affects_chain(ch_dna.chain_id)
+                        || c.affects_chain(rep_id)
+                        || (c.chain_id.is_none() && c.chain_ids.is_empty())
                 });
-                if has_dna_conflict {
+                if has_any_conflict {
                     assert!(
                         !opt.after_qc.synthesis_ready,
-                        "{ctx}: chain #{} has DNA conflict but synthesis_ready=true",
+                        "{ctx}: chain #{} has active conflict(s) but synthesis_ready=true",
                         ch_dna.chain_id
                     );
                 }
@@ -1495,6 +1495,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
+            nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })
         .into_emissions()
@@ -1838,6 +1839,7 @@ impl crate::chain_eval::SurfaceCysEval {
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
+                ambiguous_cryoem_disulfide_cys_count: 0,
                 total_mature_cys_count: 0,
                 lipobox_cys_status:
                     crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,

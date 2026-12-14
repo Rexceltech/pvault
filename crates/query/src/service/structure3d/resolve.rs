@@ -2170,7 +2170,21 @@ impl<S: VaultStorage> VaultService<S> {
             .ok()?;
         let resolved_3d = Self::into_resolved_sequence_ensemble_3d(chain);
         let rep_residues = resolved_3d.chain_residues.clone();
-        Some(PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0))
+        let slice_frame = self.structure_vault.as_ref().map_or(
+            crate::service::discovery::P3dChainSliceFrame::FullChain,
+            |p3d| {
+                Self::infer_slice_frame_for_loaded(
+                    p3d,
+                    &resolved_3d,
+                    &resolved_3d.chain_residues,
+                    atoms0.len(),
+                )
+            },
+        );
+        Some(
+            PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0)
+                .with_slice_frame(slice_frame),
+        )
     }
 
     fn resolve_full_length_1d_fallback_for_p3d(&self, trimmed: &str) -> Option<Vec<Residue>> {

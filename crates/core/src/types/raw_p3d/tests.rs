@@ -1767,3 +1767,73 @@ fn p3d_chain_id_serde_roundtrip_display_and_u32_max_rejection() {
     assert!(err.is_err(), "u32::MAX must be rejected for P3dChainId");
     assert_eq!(core::mem::size_of::<Option<P3dChainId>>(), 4);
 }
+
+#[test]
+fn wave12_cofactor_code_ssot_redox_mn_alkaline_earth_and_polyatomic_prosthetic_disjointness() {
+    // 1. Standalone redox Mn2+/Mn3+ classifies as ProstheticMetalOrRedox (SOD2 P04179), while
+    //    alkaline-earth Mg2+/Ca2+ stay FoldingEssentialLigand.
+    for mn in ["MN", "MN3"] {
+        let code = CofactorCode::from_ascii_trimmed(mn).expect("valid mn");
+        assert!(code.is_redox_manganese_metal());
+        assert!(!code.is_alkaline_earth_cation());
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox)
+        );
+        assert!(code.is_monoatomic_biological_metal());
+        assert!(!code.is_polyatomic_prosthetic_cofactor());
+    }
+    for ae in ["MG", "CA"] {
+        let code = CofactorCode::from_ascii_trimmed(ae).expect("valid ae");
+        assert!(code.is_alkaline_earth_cation());
+        assert!(!code.is_redox_manganese_metal());
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::FoldingEssentialLigand)
+        );
+        assert!(code.is_monoatomic_biological_metal());
+        assert!(!code.is_polyatomic_prosthetic_cofactor());
+    }
+    // Divalent nucleotide-bridge cations: MG and MN only (not ZN/CA/MN3).
+    assert!(
+        CofactorCode::from_ascii_trimmed("MG")
+            .expect("MG")
+            .is_divalent_nucleotide_bridge_cation()
+    );
+    assert!(
+        CofactorCode::from_ascii_trimmed("MN")
+            .expect("MN")
+            .is_divalent_nucleotide_bridge_cation()
+    );
+    assert!(
+        !CofactorCode::from_ascii_trimmed("ZN")
+            .expect("ZN")
+            .is_divalent_nucleotide_bridge_cation()
+    );
+    assert!(
+        !CofactorCode::from_ascii_trimmed("CA")
+            .expect("CA")
+            .is_divalent_nucleotide_bridge_cation()
+    );
+    // 2. Polyatomic organic prosthetic cofactors (heme/flavin/PLP/etc.) are strictly disjoint from
+    //    monoatomic biological metals and classify as ProstheticMetalOrRedox.
+    for poly in ["HEM", "HEC", "FAD", "FMN", "PLP", "PQQ", "SF4"] {
+        let code = CofactorCode::from_ascii_trimmed(poly).expect("valid poly");
+        assert!(code.is_polyatomic_prosthetic_cofactor(), "{poly}");
+        assert!(!code.is_monoatomic_biological_metal(), "{poly}");
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox)
+        );
+    }
+    // 3. Pure Mn2+ Pfam hints (SOD2 PF00081 / PF02777) classify as ProstheticMetalOrRedox while
+    //    Mg2+ stays FoldingEssentialLigand.
+    assert_eq!(
+        classify_cofactor_hint("Mn2+"),
+        CofactorClass::ProstheticMetalOrRedox
+    );
+    assert_eq!(
+        classify_cofactor_hint("Mg2+"),
+        CofactorClass::FoldingEssentialLigand
+    );
+}

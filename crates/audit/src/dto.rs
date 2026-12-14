@@ -1332,7 +1332,7 @@ impl ConstructAuditReportDto {
     }
 
     #[inline]
-    fn representative_chain_id(&self, chain_id: u32) -> u32 {
+    pub(crate) fn representative_chain_id(&self, chain_id: u32) -> u32 {
         self.chains
             .iter()
             .find(|c| c.chain_id == chain_id)
@@ -1359,6 +1359,31 @@ impl ConstructAuditReportDto {
     #[must_use]
     pub fn has_skipped_code(&self, code: AuditSkippedCode) -> bool {
         self.skipped.iter().any(|s| s.code == code)
+    }
+
+    /// Resolves the canonical top-level `cluster_id` across CLI and MCP surfaces
+    /// (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`): returns `None` whenever `CLUSTER_HOMOLOGY_MISMATCH`
+    /// fired (never echoing a rejected mismatched cluster pin at top level).
+    #[must_use]
+    pub fn resolved_top_level_cluster_id(
+        &self,
+        explicit_cid: Option<pvault_core::types::ClusterId>,
+    ) -> Option<u32> {
+        if self.has_observation_code(AuditObservationCode::ClusterHomologyMismatch) {
+            return None;
+        }
+        explicit_cid
+            .map(pvault_core::types::ClusterId::get)
+            .or_else(|| {
+                (self.chains.len() == 1).then(|| {
+                    self.chains[0].cluster_id.or_else(|| {
+                        self.chains[0]
+                            .epistasis
+                            .as_ref()
+                            .map(|e| e.cluster_id.get())
+                    })
+                })?
+            })
     }
 
     /// Returns `true` iff `code` applies to 1-based `chain_id` in `conflicts`.

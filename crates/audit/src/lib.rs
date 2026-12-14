@@ -1715,7 +1715,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) pending_unmodeled_odd_cys_secreted:
         Option<chain_eval::PendingMultimerOddCysSecreted>,
     pub(crate) template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
-    pub(crate) cofactor_diag_ctx: diagnostics::multimer::ComplexCofactorDiagContext,
+    pub(crate) cofactor_audit_state: diagnostics::multimer::ChainCofactorAuditState,
 }
 
 /// Typed Stage 4–5 view separating canonical evaluated chains from identical duplicate copies,
@@ -1763,7 +1763,7 @@ impl ChainEvaluatedSummary {
             interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
             pending_unmodeled_odd_cys_secreted: None,
             template_caveats: self.template_caveats.clone(),
-            cofactor_diag_ctx: self.cofactor_diag_ctx,
+            cofactor_audit_state: self.cofactor_audit_state,
         }
     }
 
@@ -1792,7 +1792,7 @@ impl ChainEvaluatedSummary {
             interchain_disulfide_cys_count: 0,
             pending_unmodeled_odd_cys_secreted: None,
             template_caveats: Vec::new(),
-            cofactor_diag_ctx: diagnostics::multimer::ComplexCofactorDiagContext::default(),
+            cofactor_audit_state: diagnostics::multimer::ChainCofactorAuditState::default(),
         }
     }
 }
@@ -1883,13 +1883,17 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         );
         diagnostics::multimer::emit_complex_pairing_diagnostic(&pairing_eval, raw_sink);
         let cofactors = Self::collect_complex_cofactors_aggregated(valid_summaries);
-        let cofactor_diag_ctx = valid_summaries.iter().fold(
-            diagnostics::multimer::ComplexCofactorDiagContext::default(),
-            |acc, s| acc.merge(s.cofactor_diag_ctx),
-        );
+        let chain_cofactor_states: Vec<(u32, diagnostics::multimer::ChainCofactorAuditState)> =
+            valid_summaries
+                .iter()
+                .filter_map(|s| match s.as_evaluated_ref() {
+                    EvaluatedChainRef::Unique(u) => Some((u.chain_id, u.cofactor_audit_state)),
+                    EvaluatedChainRef::IdenticalCopy => None,
+                })
+                .collect();
         diagnostics::multimer::emit_complex_cofactor_diagnostics(
             &cofactors,
-            cofactor_diag_ctx,
+            &chain_cofactor_states,
             raw_sink,
         );
         multimer::reconcile_post_stage2_novelty(
@@ -2873,7 +2877,7 @@ fn collect_report_template_caveats_and_cofactor_authority(
     caveats.dedup();
     let any_experimental_cofactor_authority = chain_summaries
         .iter()
-        .any(|s| s.cofactor_diag_ctx.has_experimental_apo_authority());
+        .any(|s| s.cofactor_audit_state.has_experimental_apo_authority());
     let apo_predicted_cofactor_authority =
         audit_ledger::ApoPredictedCofactorAuthority::from_chain_summaries(chain_summaries);
     (
@@ -2990,8 +2994,20 @@ fn assemble_and_finalize_audit_report(
     } else {
         audit_ledger::AuditScope::SingleConstructFull
     };
-    let (conflicts, observations, skipped) =
+    let (conflicts, mut observations, skipped) =
         partition_check_emissions(parts.raw_sink.into_emissions());
+    let mut dna_report = dna_report;
+    if let Some(ref mut dna) = dna_report {
+        let mut post_dna_sink = DiagnosticSink::new();
+        diagnostics::dna::reconcile_dna_readiness_against_biological_conflicts(
+            dna,
+            &parts.chains,
+            &conflicts,
+            &mut post_dna_sink,
+        );
+        let (_, dna_obs, _) = partition_check_emissions(post_dna_sink.into_emissions());
+        observations.extend(dna_obs);
+    }
     let mut report = ConstructAuditReportDto {
         vault: query.vault_name.map(str::to_owned),
         evidence_coverage: EvidenceCoverageDto::default(),

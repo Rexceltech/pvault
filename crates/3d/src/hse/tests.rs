@@ -539,41 +539,47 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
     assert_eq!(clusters[1], vec![3, 4]);
 }
 
+const HSE_PROD_FILES: [(&str, &str); 22] = [
+    ("mod.rs", include_str!("mod.rs")),
+    ("apo_metal.rs", include_str!("apo_metal.rs")),
+    ("fold_authority.rs", include_str!("fold_authority.rs")),
+    ("contacts.rs", include_str!("contacts.rs")),
+    ("coord_mode.rs", include_str!("coord_mode.rs")),
+    (
+        "cys_matching_and_sasa.rs",
+        include_str!("cys_matching_and_sasa.rs"),
+    ),
+    ("disulfide_geom.rs", include_str!("disulfide_geom.rs")),
+    ("dto.rs", include_str!("dto.rs")),
+    ("excised_disulfide.rs", include_str!("excised_disulfide.rs")),
+    ("exposure.rs", include_str!("exposure.rs")),
+    (
+        "first_shell_verify.rs",
+        include_str!("first_shell_verify.rs"),
+    ),
+    ("holo_metal.rs", include_str!("holo_metal.rs")),
+    ("holo_metal_sg.rs", include_str!("holo_metal_sg.rs")),
+    (
+        "interchain_disulfide.rs",
+        include_str!("interchain_disulfide.rs"),
+    ),
+    (
+        "sap_electrostatics.rs",
+        include_str!("sap_electrostatics.rs"),
+    ),
+    ("cys_metal.rs", include_str!("cys_metal.rs")),
+    ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
+    ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
+    ("quality.rs", include_str!("quality.rs")),
+    ("rescue.rs", include_str!("rescue.rs")),
+    ("rescue_serp.rs", include_str!("rescue_serp.rs")),
+    ("workbench_profile.rs", include_str!("workbench_profile.rs")),
+];
+
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 20] = [
-        ("mod.rs", include_str!("mod.rs")),
-        ("apo_metal.rs", include_str!("apo_metal.rs")),
-        ("fold_authority.rs", include_str!("fold_authority.rs")),
-        ("contacts.rs", include_str!("contacts.rs")),
-        ("coord_mode.rs", include_str!("coord_mode.rs")),
-        (
-            "cys_matching_and_sasa.rs",
-            include_str!("cys_matching_and_sasa.rs"),
-        ),
-        ("dto.rs", include_str!("dto.rs")),
-        ("excised_disulfide.rs", include_str!("excised_disulfide.rs")),
-        ("exposure.rs", include_str!("exposure.rs")),
-        ("holo_metal.rs", include_str!("holo_metal.rs")),
-        ("holo_metal_sg.rs", include_str!("holo_metal_sg.rs")),
-        (
-            "interchain_disulfide.rs",
-            include_str!("interchain_disulfide.rs"),
-        ),
-        (
-            "sap_electrostatics.rs",
-            include_str!("sap_electrostatics.rs"),
-        ),
-        ("cys_metal.rs", include_str!("cys_metal.rs")),
-        ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
-        ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
-        ("quality.rs", include_str!("quality.rs")),
-        ("rescue.rs", include_str!("rescue.rs")),
-        ("rescue_serp.rs", include_str!("rescue_serp.rs")),
-        ("workbench_profile.rs", include_str!("workbench_profile.rs")),
-    ];
-    for (name, src) in prod_files {
+    for (name, src) in HSE_PROD_FILES {
         let lines = src.lines().count();
         assert!(
             lines <= 900,
@@ -2796,4 +2802,141 @@ fn wave5a_req7a_find_excised_native_disulfide_partners_exact_matching_and_contro
         contested.is_empty(),
         "Native partner already covalently paired to a closer native Cys must NOT falsely match atom 1: {contested:?}"
     );
+}
+
+proptest::proptest! {
+    #[test]
+    fn wave12_cys_pair_geometry_verdict_intrachain_interchain_parity_and_twilight_monotonicity(
+        cb_dist in 2.60f32..=5.80f32,
+        sep in 1usize..=20usize,
+    ) {
+        use crate::hse::{
+            CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation,
+            DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A, DISULFIDE_CB_CUTOFF_A,
+            evaluate_cys_pair_geometry,
+        };
+        let ca_dist = (cb_dist + 1.40).min(7.20);
+        let half_ca = ca_dist * 0.5;
+        let half_cb = cb_dist * 0.5;
+        let a = BackboneResidueAtoms {
+            n: [-half_ca - 1.2, 0.8, 0.0],
+            ca: [-half_ca, 0.0, 0.0],
+            c: [-half_ca - 1.2, -0.8, 0.0],
+            o: [-half_ca - 2.2, -0.8, 0.0],
+            cb: [-half_cb, 0.0, 0.0],
+        };
+        let b = BackboneResidueAtoms {
+            n: [half_ca + 1.2, 0.8, 0.0],
+            ca: [half_ca, 0.0, 0.0],
+            c: [half_ca + 1.2, -0.8, 0.0],
+            o: [half_ca + 2.2, -0.8, 0.0],
+            cb: [half_cb, 0.0, 0.0],
+        };
+
+        // 1. Strict policy (<= 2.20 A / AFDB / NMR): NEVER emits CryoEmTwilightAmbiguous.
+        let strict_intra = evaluate_cys_pair_geometry(
+            &a,
+            &b,
+            None,
+            None,
+            CysPairSeparation::Intrachain { effective_sep: sep },
+            CryoEmTwilightPolicy::StrictCutoffOnly,
+        );
+        let strict_is_twilight = matches!(
+            strict_intra,
+            CysPairGeometryVerdict::CryoEmTwilightAmbiguous { .. }
+        );
+        proptest::prop_assert!(!strict_is_twilight);
+
+        // 2. Cryo-EM twilight policy (> 2.20 A):
+        let twi_intra = evaluate_cys_pair_geometry(
+            &a,
+            &b,
+            None,
+            None,
+            CysPairSeparation::Intrachain { effective_sep: sep },
+            CryoEmTwilightPolicy::AllowOver2_2A,
+        );
+        let twi_inter = evaluate_cys_pair_geometry(
+            &a,
+            &b,
+            None,
+            None,
+            CysPairSeparation::Interchain,
+            CryoEmTwilightPolicy::AllowOver2_2A,
+        );
+        if sep >= 4 {
+            // Intrachain (sep >= 4) and Interchain verdicts must match identically.
+            proptest::prop_assert_eq!(twi_intra, twi_inter);
+        }
+        if cb_dist <= DISULFIDE_CB_CUTOFF_A - 0.02 && sep >= 4 {
+            let is_verified = matches!(twi_intra, CysPairGeometryVerdict::VerifiedDisulfide(_));
+            proptest::prop_assert!(is_verified);
+        } else if cb_dist > DISULFIDE_CB_CUTOFF_A + 0.02
+            && cb_dist <= DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A - 0.02
+        {
+            if sep == 1 || sep == 3 {
+                // Adjacent C-C and reduced C-x-x-C must NEVER enter cryo-EM twilight abstention.
+                proptest::prop_assert_eq!(twi_intra, CysPairGeometryVerdict::NotDisulfide);
+            } else {
+                let is_twilight = matches!(
+                    twi_intra,
+                    CysPairGeometryVerdict::CryoEmTwilightAmbiguous { .. }
+                );
+                proptest::prop_assert!(is_twilight);
+            }
+        } else if cb_dist > DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A + 0.05 {
+            proptest::prop_assert_eq!(twi_intra, CysPairGeometryVerdict::NotDisulfide);
+        }
+
+        // 3. Divergent Cβ vectors pointing away from each other must always return NotDisulfide.
+        let a_div = BackboneResidueAtoms {
+            cb: [-half_ca - 1.5, 0.0, 0.0],
+            ..a
+        };
+        let b_div = BackboneResidueAtoms {
+            cb: [half_ca + 1.5, 0.0, 0.0],
+            ..b
+        };
+        let div_verdict = evaluate_cys_pair_geometry(
+            &a_div,
+            &b_div,
+            None,
+            None,
+            CysPairSeparation::Intrachain {
+                effective_sep: sep.max(4),
+            },
+            CryoEmTwilightPolicy::AllowOver2_2A,
+        );
+        proptest::prop_assert_eq!(div_verdict, CysPairGeometryVerdict::NotDisulfide);
+    }
+}
+
+#[test]
+fn wave12_first_shell_verify_fails_closed_without_authentic_sidechain_chis() {
+    use crate::hse::verify_soft_ch_first_shell_excludes_carboxylates;
+    use crate::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::Residue;
+
+    let atoms = vec![
+        BackboneResidueAtoms {
+            n: [0.0, 0.0, 0.0],
+            ca: [1.4, 0.0, 0.0],
+            c: [2.0, 1.3, 0.0],
+            o: [2.0, 2.5, 0.0],
+            cb: [1.9, -0.8, 1.1],
+        };
+        4
+    ];
+    let residues = [Residue::H, Residue::H, Residue::H, Residue::E];
+    // Synthetic frame without authentic sidechain chi angles must fail closed (return false)
+    // so non-His/Cys carboxylates are never dropped without 3D heavy-atom verification.
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+    assert!(!verify_soft_ch_first_shell_excludes_carboxylates(
+        &atoms,
+        &residues,
+        &frame,
+        &[0, 1, 2],
+        &[3],
+    ));
 }

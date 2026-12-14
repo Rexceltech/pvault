@@ -201,6 +201,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) topo_skip: TopoAuditSkipState,
     pub(crate) pvtopo_leader_evidence: PvTopoLeaderEvidence,
     pub(crate) effective_vep_len: u16,
+    pub(crate) nmr_afdb_idp_summary: Option<crate::structural_model::NmrBoundStateAfdbIdpSummary>,
 }
 
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`]

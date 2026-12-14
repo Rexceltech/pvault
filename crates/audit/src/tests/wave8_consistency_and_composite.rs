@@ -145,6 +145,7 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         has_resolved_3d_template: true,
         effective_vep_len: 129,
+        nmr_afdb_idp_summary: None,
         excised_active_sites: &[],
     })
     .into_emissions();

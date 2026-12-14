@@ -227,6 +227,7 @@ define_closed_code_enum! {
             AmbiguousResidueDetected => ("AMBIGUOUS_RESIDUE_DETECTED", InputValidation),
             AmbiguousResidueSequence => ("AMBIGUOUS_RESIDUE_SEQUENCE", InputValidation),
             AuditInputTruncatedWarn => ("AUDIT_INPUT_TRUNCATED_WARN", InputValidation),
+            BatchDeleteriousVariantsSummary => ("BATCH_DELETERIOUS_VARIANTS_SUMMARY", EvolutionaryEpistasis),
             BatchHeterogeneousFamiliesWarn => ("BATCH_HETEROGENEOUS_FAMILIES_WARN", EvolutionaryEpistasis),
             ClusterHomologyMismatch => ("CLUSTER_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
             CofactorBufferStabilityHint => ("COFACTOR_BUFFER_STABILITY_HINT", ChemicalLiability),
@@ -234,6 +235,7 @@ define_closed_code_enum! {
             CofactorSupplementationHint => ("COFACTOR_SUPPLEMENTATION_HINT", ChemicalLiability),
             ComplexBufferPhMismatch => ("COMPLEX_BUFFER_PH_MISMATCH", BufferAndIsoelectric),
             DmsWindowUnaligned => ("DMS_WINDOW_UNALIGNED", EvolutionaryEpistasis),
+            DnaBiologicalConflictCaveat => ("DNA_BIOLOGICAL_CONFLICT_CAVEAT", InputValidation),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", InputValidation),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
             ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
@@ -306,7 +308,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 27);
-        assert_eq!(AuditObservationCode::ALL.len(), 41);
+        assert_eq!(AuditObservationCode::ALL.len(), 43);
         assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -363,6 +365,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 87);
+        assert_eq!(seen.len(), 89);
     }
 }

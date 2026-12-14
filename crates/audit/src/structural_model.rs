@@ -550,44 +550,94 @@ const AFDB_DISORDER_OVERLAY_EXP_RES_A: f32 = 3.20;
 /// (`INV-W3-5`).
 pub(crate) const LOW_RESOLUTION_SIDECHAIN_GUARD_A: f32 = 3.50;
 
-/// Closed 1-byte orthosteric pocket occupancy discriminator at `.p3d` admission (`B2`, `INV-W9B-2`).
+/// Closed 1-byte orthosteric pocket occupancy discriminator at `.p3d` admission (`B2`, `INV-W9B-2`,
+/// `INV-W12-COFACTOR-SSOT-1`).
 ///
-/// Separates genuinely unoccupied high-resolution experimental apo crystals from inhibitor/drug-
-/// soaked structures (`SmallMoleculeLigandOrInhibitor`, excluding covalent glycans and buffer
-/// sugars — e.g., `3AGL` on PKA `P17612` or `6JFB` on PKM `P14618`), preventing synthetic drugs
-/// from asserting false apo-negative refutation against endogenous cofactors/substrates.
+/// Orthogonally tracks whether a crystal pocket carries a valence-vetted biological cofactor/metal
+/// (`has_biological_cofactor`) and/or a genuine synthetic small-molecule drug/inhibitor
+/// (`has_inhibitor`), so holo crystals (`1BZ1_A` `HEM`, `2FOU_A` `ZN`) never assert apo-negative
+/// authority, rejected crystal salt soaks never revoke `ApoUnoccupied`, and inhibitor+metal
+/// co-crystals retain `ExperimentalInhibitorOccupied` sibling-consensus censoring.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum PocketOccupancyAuthority {
-    /// No genuine synthetic small-molecule drug/inhibitor occupies the crystal pocket.
+    /// Neither a vetted biological cofactor nor a genuine synthetic small-molecule inhibitor
+    /// occupies the crystal pocket.
     #[default]
     ApoUnoccupied = 1,
     /// A crystal-soaked synthetic small-molecule ligand/inhibitor (`SmallMoleculeLigandOrInhibitor`)
-    /// occupies the pocket, disabling apo-negative refutation and enabling scoped sibling holo
-    /// recovery.
+    /// occupies the pocket without a vetted biological cofactor.
     InhibitorOccupied = 2,
+    /// A valence-vetted biological cofactor or metal (`ProstheticMetalOrRedox`,
+    /// `FoldingEssentialLigand`, or `ReversibleCatalyticSubstrate`) occupies the pocket without a
+    /// synthetic inhibitor.
+    HoloBiologicalOccupied = 3,
+    /// Both a valence-vetted biological cofactor/metal and a synthetic small-molecule inhibitor
+    /// occupy the crystal (e.g., kinase + ATP-competitive inhibitor + `MG`/`MN`).
+    HoloAndInhibitorOccupied = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<PocketOccupancyAuthority>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<PocketOccupancyAuthority>>() == 1);
 
 impl PocketOccupancyAuthority {
-    /// Classifies `.p3d` bound ligands into [`Self`] using the canonical shared inhibitor predicate
-    /// (excluding covalent glycans and crystallographic buffer sugars).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_flags(has_bio_holo: bool, has_inhibitor: bool) -> Self {
+        match (has_bio_holo, has_inhibitor) {
+            (false, false) => Self::ApoUnoccupied,
+            (false, true) => Self::InhibitorOccupied,
+            (true, false) => Self::HoloBiologicalOccupied,
+            (true, true) => Self::HoloAndInhibitorOccupied,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_inhibitor(self) -> bool {
+        matches!(
+            self,
+            Self::InhibitorOccupied | Self::HoloAndInhibitorOccupied
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_biological_cofactor(self) -> bool {
+        matches!(
+            self,
+            Self::HoloBiologicalOccupied | Self::HoloAndInhibitorOccupied
+        )
+    }
+
+    /// Fallback classifier from bare `.p3d` `bound_cofactors` strictly when `PV3DCOF2` chemistry
+    /// is unavailable (excludes covalent glycans and crystallographic buffer sugars).
     #[inline]
     #[must_use]
     pub(crate) fn from_bound_cofactors(
         bound_cofactors: &[pvault_core::types::CofactorCode],
     ) -> Self {
-        if bound_cofactors
-            .iter()
-            .copied()
-            .any(crate::chain_eval::holo_propagate::is_genuine_small_molecule_inhibitor)
-        {
-            Self::InhibitorOccupied
-        } else {
-            Self::ApoUnoccupied
+        use pvault_core::types::CofactorClass;
+        let mut has_bio_holo = false;
+        let mut has_inhibitor = false;
+        for &code in bound_cofactors {
+            if crate::chain_eval::holo_propagate::is_genuine_small_molecule_inhibitor(code) {
+                has_inhibitor = true;
+            } else if !code.is_covalent_glycan_monosaccharide()
+                && !matches!(code.as_str(), "FRU" | "TRE")
+                && matches!(
+                    code.classify_cofactor(),
+                    Some(
+                        CofactorClass::ProstheticMetalOrRedox
+                            | CofactorClass::FoldingEssentialLigand
+                            | CofactorClass::ReversibleCatalyticSubstrate
+                    )
+                )
+            {
+                has_bio_holo = true;
+            }
         }
+        Self::from_flags(has_bio_holo, has_inhibitor)
     }
 }
 
@@ -733,10 +783,15 @@ impl Domain3dModality {
         )
     }
 
-    /// Classifies [`Self`] once from `p3d` and its single-lookup `heteromeric` Assembly-1 status.
+    /// Classifies [`Self`] once from `p3d`, its single-lookup `heteromeric` Assembly-1 status, and
+    /// slice-rebased `PV3DCOF2` chemistry from `p3d_reader` (`INV-W12-COFACTOR-SSOT-1`).
     #[inline]
     #[must_use]
-    pub(crate) fn classify(p3d: &PrecomputedCluster3d, heteromeric: bool) -> Self {
+    pub(crate) fn classify_with_reader<S: VaultStorage>(
+        p3d: &PrecomputedCluster3d,
+        heteromeric: bool,
+        p3d_reader: Option<&StructureVaultReader<S>>,
+    ) -> Self {
         let fold = if p3d
             .resolved_3d
             .structure_source
@@ -747,13 +802,25 @@ impl Domain3dModality {
             classify_3d_fold_authority(p3d)
         };
         let pocket_occupancy =
-            PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
+            crate::chain_eval::holo_propagate::classify_template_pocket_occupancy(p3d, p3d_reader);
         Self::classify_with_fold_and_pocket(
             p3d.resolved_3d.structure_source,
             p3d.resolved_3d.resolution_angstroms,
             heteromeric,
             fold,
             pocket_occupancy,
+        )
+    }
+
+    /// Classifies [`Self`] without a `.p3d` reader (for synthetic/in-memory unit tests).
+    #[inline]
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn classify(p3d: &PrecomputedCluster3d, heteromeric: bool) -> Self {
+        Self::classify_with_reader::<pvault_storage::p3d::LocalP3dMmapStorage>(
+            p3d,
+            heteromeric,
+            None,
         )
     }
 
@@ -878,6 +945,30 @@ impl Domain3dModality {
                 ..
             }
         )
+    }
+
+    /// Returns `true` iff this domain's experimental template is high-resolution (`<= 3.00 Å`)
+    /// inhibitor-occupied without a biological cofactor (`InhibitorOccupied`) and corroborated by
+    /// a high-resolution unoccupied apo sibling crystal (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn can_assert_apo_negative_with_sibling(
+        self,
+        sibling_apo: crate::chain_eval::holo_propagate::SiblingApoCorroboration,
+    ) -> bool {
+        self.can_assert_apo_negative_cofactor()
+            || (matches!(
+                self,
+                Self::ExperimentalAtomic {
+                    tier: ExpAtomicTier::ApoNegativeCapable(
+                        PocketOccupancyAuthority::InhibitorOccupied
+                    ),
+                    ..
+                }
+            ) && matches!(
+                sibling_apo,
+                crate::chain_eval::holo_propagate::SiblingApoCorroboration::VerifiedHighResApoSibling
+            ))
     }
 
     /// Returns `true` iff this domain's experimental template belongs to a heteromeric Biological
@@ -1087,6 +1178,16 @@ impl SidechainGuardState {
     }
 }
 
+/// Compact stack-`Copy` summary of unbound AFDB `pLDDT` disorder when an experimental NMR /
+/// bound-state template (`NmrOrBoundStateTemplate`, e.g., α-synuclein `1XQ8_A`) induces folding on
+/// a monomeric IDP (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NmrBoundStateAfdbIdpSummary {
+    pub(crate) mean_plddt: u8,
+    pub(crate) disordered_pct: u8,
+    pub(crate) total_aligned_aa: u16,
+}
+
 /// Cohesive 5-layer chain-level 3D evidence SSOT owned by [`ChainStructuralModel`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Chain3dEvidence {
@@ -1098,6 +1199,16 @@ pub(crate) struct Chain3dEvidence {
     pub(crate) sidechain_guard: SidechainGuardState,
     /// Layer 5: `true` iff any admitted experimental domain belongs to a heteromeric Assembly 1.
     pub(crate) any_heteromeric_assembly1: bool,
+    /// `true` iff any admitted experimental domain carries a valence-vetted biological holo ligand
+    /// (`PocketOccupancyAuthority::has_biological_cofactor`), preventing truncated holo templates
+    /// from ever asserting `ExperimentalHighResApo` (`INV-W12-COFACTOR-SSOT-1`).
+    pub(crate) has_biological_holo_template: bool,
+    /// Optional unbound AFDB `pLDDT` disorder corroboration strictly for `NmrOrBoundStateTemplate`
+    /// domains (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`).
+    pub(crate) nmr_afdb_idp_summary: Option<NmrBoundStateAfdbIdpSummary>,
+    /// Disjoint cysteine count abstained in the `> 2.20 Å` cryo-EM disulfide twilight zone
+    /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, populated in Stage 4 `Cysteine3dPartition`).
+    pub(crate) ambiguous_cryoem_disulfide_cys_count: u16,
 }
 
 /// One resolved 3D structural domain owned by [`ChainStructuralModel`] (`1` entry on single-template
@@ -1117,6 +1228,9 @@ pub(crate) struct ProjectedDomain3d {
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
     /// Single-authority per-domain 3D modality computed once in Stage 3.1.
     pub(crate) modality: Domain3dModality,
+    /// Cross-stage sibling high-resolution unoccupied apo PDB corroboration (`INV-W12-COFACTOR-SSOT-1`).
+    pub(crate) sibling_apo_corroboration:
+        crate::chain_eval::holo_propagate::SiblingApoCorroboration,
 }
 
 impl ProjectedDomain3d {
@@ -1232,6 +1346,8 @@ pub(crate) struct WindowHoloVetting {
     pub(crate) vetted_primary_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
     pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
     pub(crate) construct_verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) sibling_apo_corroboration:
+        crate::chain_eval::holo_propagate::SiblingApoCorroboration,
 }
 
 /// One admitted `1..=N` 3D structural domain template produced in Stage 3.1 strictly BEFORE
@@ -1312,6 +1428,9 @@ pub(crate) struct ChainStructuralModel {
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    /// Unmatched non-metal Cys pairs in the `> 2.20 Å` cryo-EM disulfide twilight zone
+    /// (`4.50..=5.15 Å` convergent `Cβ–Cβ`), routed into `Cysteine3dPartition` (`FreeAbstainedLowRes`).
+    pub(crate) ambiguous_cryoem_disulfide_pairs: Vec<(ConstructPos1, ConstructPos1)>,
     /// Sorted, deduplicated modeled unpaired cysteines whose covalent native 3D disulfide partner
     /// in an experimental (`<= 3.50 Å` / NMR) template was excised by truncation/deletion.
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
@@ -1420,10 +1539,11 @@ impl ChainStructuralModel {
 
     /// Computes [`ExpPdbCoverageAuthority`] for a single resolved template with `mapped` aligned
     /// residues over `construct_len` (`>= 70%` experimental PDB coverage, deriving apo-negative
-    /// resolution authority strictly via [`Domain3dModality::can_assert_apo_negative_cofactor`]).
+    /// resolution authority strictly via [`Domain3dModality::can_assert_apo_negative_with_sibling`]).
     #[must_use]
     pub(crate) fn compute_single_template_exp_pdb_authority(
         modality: Domain3dModality,
+        sibling_apo: crate::chain_eval::holo_propagate::SiblingApoCorroboration,
         mapped: usize,
         construct_len: usize,
     ) -> ExpPdbCoverageAuthority {
@@ -1433,7 +1553,7 @@ impl ChainStructuralModel {
         let full_cov = mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
         ExpPdbCoverageAuthority::from_flags(
             full_cov,
-            full_cov && modality.can_assert_apo_negative_cofactor(),
+            full_cov && modality.can_assert_apo_negative_with_sibling(sibling_apo),
         )
     }
 
@@ -1451,6 +1571,7 @@ impl ChainStructuralModel {
             let d = &domains[0];
             return Self::compute_single_template_exp_pdb_authority(
                 d.modality,
+                d.sibling_apo_corroboration,
                 d.mapped_residue_count(),
                 construct_len,
             );
@@ -1467,9 +1588,10 @@ impl ChainStructuralModel {
             .sum();
         let full_cov = total_mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
         let all_resolved = full_cov
-            && domains
-                .iter()
-                .all(|d| d.modality.can_assert_apo_negative_cofactor());
+            && domains.iter().all(|d| {
+                d.modality
+                    .can_assert_apo_negative_with_sibling(d.sibling_apo_corroboration)
+            });
         ExpPdbCoverageAuthority::from_flags(full_cov, all_resolved)
     }
 
@@ -1716,6 +1838,17 @@ impl ChainStructuralModel {
             .iter()
             .copied()
             .filter_map(|p| shift_pos1(p, offset0, max_len))
+            .collect();
+        self.ambiguous_cryoem_disulfide_pairs = self
+            .ambiguous_cryoem_disulfide_pairs
+            .iter()
+            .copied()
+            .filter_map(|(a, b)| {
+                Some((
+                    shift_pos1(a, offset0, max_len)?,
+                    shift_pos1(b, offset0, max_len)?,
+                ))
+            })
             .collect();
         self.excised_disulfide_partners.retain_mut(|entry| {
             if let Some(pos) = shift_pos1(entry.construct_cys_1based, offset0, max_len) {
@@ -2622,6 +2755,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts,
             direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
             construct_verified_cofactor_spans,
+            sibling_apo_corroboration: holo.sibling_apo_corroboration,
         }
     }
 }
@@ -3509,7 +3643,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             return None;
         }
-        let modality = Domain3dModality::classify(&cand.0, heteromeric);
+        let modality =
+            Domain3dModality::classify_with_reader(&cand.0, heteromeric, Some(p3d_reader));
         Some((cand, modality))
     }
 
@@ -3548,7 +3683,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             return None;
         }
-        let modality = Domain3dModality::classify(primary_arc, heteromeric);
+        let modality = Domain3dModality::classify_with_reader(primary_arc, heteromeric, p3d_reader);
         Some((
             (Arc::clone(primary_arc), proj, provenance_segments),
             modality,
@@ -3808,7 +3943,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             topology: primary_topology,
             residue_map: primary_map.clone(),
             p3d: Arc::clone(primary_arc),
-            modality: Domain3dModality::classify(primary_arc, primary_heteromeric),
+            modality: Domain3dModality::classify_with_reader(
+                primary_arc,
+                primary_heteromeric,
+                p3d_reader,
+            ),
             proj: trimmed_proj,
             provenance_segments: trimmed_prov,
             evo: DomainEvoView::from_primary_stage2_for_window(ctx.stage2, &primary_map),
@@ -4087,7 +4226,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             ) {
                 continue;
             }
-            let modality = Domain3dModality::classify(&p3d, heteromeric);
+            let modality = Domain3dModality::classify_with_reader(&p3d, heteromeric, p3d_reader);
             let evo = stage2
                 .domain_evo_cache
                 .iter()
@@ -4265,9 +4404,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             };
         };
         let p3d_reader = self.structure_vault().map(Arc::as_ref);
-        let modality = Domain3dModality::classify(
+        let modality = Domain3dModality::classify_with_reader(
             p3d_arc,
             is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d_arc),
+            p3d_reader,
         );
         AdmittedChainDomains {
             cover_kind: TemplateCoverKind::SingleSpine,

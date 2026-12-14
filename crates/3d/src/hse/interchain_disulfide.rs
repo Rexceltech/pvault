@@ -6,14 +6,13 @@
 //! physics behind a linear `7.50 Å` AABB prefilter.
 
 use super::cys_metal::{DisulfidePairingPass, IndexedCys};
-use super::dto::{
-    DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A, DISULFIDE_SG_CA_MAX_A,
-    DISULFIDE_SG_CB_MAX_A, DISULFIDE_SG_MAX_A, DISULFIDE_SG_MIN_A,
+use super::disulfide_geom::{
+    CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
 };
+use super::dto::DISULFIDE_SG_CA_MAX_A;
 use super::is_mask_set;
-use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq, dot, sub};
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use crate::sidechain::{frame_has_authentic_sidechain_chis, try_reconstruct_cys_sg_from_frame};
-use crate::state3di::resolve_residue_cb;
 use pvault_core::types::Residue;
 
 /// Cohesive borrowed per-chain descriptor for [`mark_interchain_3d_disulfide_pair`]
@@ -56,65 +55,6 @@ fn collect_interchain_cys(
             IndexedCys { atom_idx: i, sg }
         })
         .collect()
-}
-
-/// Evaluates whether two cysteines on distinct polymer chains satisfy Engh & Huber (1991) /
-/// Petersen et al. (1999) covalent disulfide bond geometry (`INV-D3-INTERCHAIN-DISULFIDE-1`),
-/// returning the ranking distance (`SG–SG` when both carry authentic `SG`, else `Cβ–Cβ`).
-#[inline]
-fn evaluate_interchain_disulfide_pair(
-    atom_a: &BackboneResidueAtoms,
-    atom_b: &BackboneResidueAtoms,
-    sg_a: Option<[f32; 3]>,
-    sg_b: Option<[f32; 3]>,
-) -> Option<f32> {
-    let cb_a = resolve_residue_cb(atom_a);
-    let cb_b = resolve_residue_cb(atom_b);
-    let d_ca = sub(atom_b.ca, atom_a.ca);
-    let ca_sq = dot(d_ca, d_ca);
-    let d_cb = sub(cb_b, cb_a);
-    let cb_sq = dot(d_cb, d_cb);
-    if !ca_sq.is_finite() || !cb_sq.is_finite() {
-        return None;
-    }
-
-    if let (Some(sa), Some(sb)) = (sg_a, sg_b) {
-        if ca_sq > DISULFIDE_SG_CA_MAX_A * DISULFIDE_SG_CA_MAX_A
-            || cb_sq > DISULFIDE_SG_CB_MAX_A * DISULFIDE_SG_CB_MAX_A
-        {
-            return None;
-        }
-        let sg_sq = dist_sq(sa, sb);
-        if !sg_sq.is_finite()
-            || !(DISULFIDE_SG_MIN_A * DISULFIDE_SG_MIN_A..=DISULFIDE_SG_MAX_A * DISULFIDE_SG_MAX_A)
-                .contains(&sg_sq)
-        {
-            return None;
-        }
-        return Some(sg_sq.sqrt());
-    }
-
-    if ca_sq > DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A
-        || cb_sq > DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A
-    {
-        return None;
-    }
-    let cb_dist = cb_sq.sqrt();
-    let ca_dist = ca_sq.sqrt();
-    let cb_vec_a = sub(cb_a, atom_a.ca);
-    let cb_vec_b = sub(cb_b, atom_b.ca);
-    let proj_a = dot(d_ca, cb_vec_a);
-    let proj_b = dot(d_ca, cb_vec_b);
-    let convergent = proj_a > 0.0 && proj_b < 0.0;
-    let non_divergent = cb_dist <= ca_dist + 0.01 || (cb_dist < ca_dist + 0.30 && convergent);
-    if !non_divergent {
-        return None;
-    }
-    if cb_dist <= 4.05 || (cb_dist <= DISULFIDE_CB_CUTOFF_A && convergent) {
-        Some(cb_dist)
-    } else {
-        None
-    }
 }
 
 fn cys_aabb_bounds(atoms: &[BackboneResidueAtoms], entries: &[IndexedCys]) -> ([f32; 3], [f32; 3]) {
@@ -184,13 +124,15 @@ pub fn mark_interchain_3d_disulfide_pair(
                 if used_b[ib] || (pass == DisulfidePairingPass::SgBacked && b.sg.is_none()) {
                     continue;
                 }
-                if let Some(rank_dist) = evaluate_interchain_disulfide_pair(
+                if let CysPairGeometryVerdict::VerifiedDisulfide(geom) = evaluate_cys_pair_geometry(
                     &chain_a.atoms[a.atom_idx],
                     &chain_b.atoms[b.atom_idx],
                     a.sg,
                     b.sg,
+                    CysPairSeparation::Interchain,
+                    CryoEmTwilightPolicy::StrictCutoffOnly,
                 ) {
-                    candidates.push((rank_dist, ia, ib));
+                    candidates.push((geom.rank_dist_a, ia, ib));
                 }
             }
         }

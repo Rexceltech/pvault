@@ -186,10 +186,55 @@ pub struct Precomputed3dDisorderContacts {
     pub fold_authority: pvault_3d::GlobularFoldAuthority,
 }
 
+/// In-memory coordinate-frame provenance of a [`PrecomputedCluster3d`] relative to its backing raw
+/// `.p3d` chain (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+///
+/// Guarantees that every `PV3DCOF2` SOA consumer rebases raw chain-level ligand contact positions
+/// into sliced `atoms0` space and prevents sub-range chimeric slices from aliasing unsliced full
+/// chains in bare-`P3dChainId` caches.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum P3dChainSliceFrame {
+    /// Unsliced full `.p3d` chain starting at raw atom index `0`.
+    #[default]
+    FullChain,
+    /// Proper sub-range slice starting at `start_0based` inside the raw `.p3d` chain of length
+    /// `unsliced_span_len`.
+    Subrange {
+        start_0based: u16,
+        unsliced_span_len: u16,
+    },
+    /// Fail-closed sub-range slice whose exact start offset could not be uniquely resolved or
+    /// exceeded `u16::MAX`.
+    SubrangeUnresolvedOffset,
+}
+
+impl P3dChainSliceFrame {
+    /// Returns `true` iff this `PrecomputedCluster3d` is a proper sub-range slice of its raw `.p3d`
+    /// chain (`Subrange` or `SubrangeUnresolvedOffset`).
+    #[inline]
+    #[must_use]
+    pub const fn is_subrange_sliced(self) -> bool {
+        !matches!(self, Self::FullChain)
+    }
+
+    /// Returns the known 0-based start offset inside the raw `.p3d` chain, or `None` when the
+    /// sub-range offset could not be resolved (`SubrangeUnresolvedOffset`).
+    #[inline]
+    #[must_use]
+    pub const fn start_0based(self) -> Option<u16> {
+        match self {
+            Self::FullChain => Some(0),
+            Self::Subrange { start_0based, .. } => Some(start_0based),
+            Self::SubrangeUnresolvedOffset => None,
+        }
+    }
+}
+
 pub struct PrecomputedCluster3d {
     pub rep_residues: Vec<Residue>,
     pub resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
     pub atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    slice_frame: P3dChainSliceFrame,
     dssp_cache: std::sync::OnceLock<pvault_3d::dssp::DsspAssignment>,
     disorder_contacts_cache: std::sync::OnceLock<Precomputed3dDisorderContacts>,
 }
@@ -206,8 +251,44 @@ impl PrecomputedCluster3d {
             rep_residues,
             resolved_3d,
             atoms0,
+            slice_frame: P3dChainSliceFrame::FullChain,
             dssp_cache: std::sync::OnceLock::new(),
             disorder_contacts_cache: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_slice_frame(mut self, slice_frame: P3dChainSliceFrame) -> Self {
+        self.slice_frame = slice_frame;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn slice_frame(&self) -> P3dChainSliceFrame {
+        self.slice_frame
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_subrange_sliced(&self) -> bool {
+        self.slice_frame.is_subrange_sliced()
+    }
+
+    /// Returns the original unsliced raw `.p3d` chain length (`unsliced_span_len` for proper
+    /// sub-range slices, else `self.atoms0.len()`), preserving `TargetCompletenessTier`
+    /// fusion-host awareness (`P0-3a`) across Phase A and Phase C template ranking.
+    #[inline]
+    #[must_use]
+    pub fn unsliced_atom_len(&self) -> usize {
+        match self.slice_frame {
+            P3dChainSliceFrame::Subrange {
+                unsliced_span_len, ..
+            } => usize::from(unsliced_span_len).max(self.atoms0.len()),
+            P3dChainSliceFrame::FullChain | P3dChainSliceFrame::SubrangeUnresolvedOffset => {
+                self.atoms0.len()
+            }
         }
     }
 
@@ -1329,6 +1410,80 @@ impl<S: VaultStorage> VaultService<S> {
         ))
     }
 
+    /// Resolves the authoritative [`P3dChainSliceFrame`] for a loaded `PrecomputedCluster3d` against
+    /// `p3d` in $O(1)$ on unsliced chains (`atoms_len == raw_span_len`) and via exact residue-window
+    /// matching on sub-range slices, failing closed to [`P3dChainSliceFrame::SubrangeUnresolvedOffset`]
+    /// if the sub-range origin cannot be uniquely determined (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    #[must_use]
+    pub(crate) fn infer_slice_frame_for_loaded(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+        active_residues: &[Residue],
+        atoms_len: usize,
+    ) -> P3dChainSliceFrame {
+        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+            resolved_3d.source;
+        let Some(raw_entry) = p3d.index_view().chains().get(chain_id.get() as usize) else {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        };
+        let raw_span_len = usize::from(raw_entry.span_len);
+        if atoms_len == raw_span_len {
+            return P3dChainSliceFrame::FullChain;
+        }
+        if atoms_len == 0 || atoms_len > raw_span_len || active_residues.len() < atoms_len {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        }
+        let Ok(full_res) = p3d.unpack_chain_residues(chain_id) else {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        };
+        if full_res.len() < atoms_len {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        }
+        let needle = &active_residues[..atoms_len];
+        let expected_delta = resolved_3d.span.map_or(0usize, |sp| {
+            usize::from(sp.start().get().saturating_sub(raw_entry.span_start))
+        });
+        let raw_flat = &resolved_3d.cofactor_contact_positions;
+        let mut best: Option<(bool, usize, usize)> = None;
+        let mut match_count = 0usize;
+        for start in 0..=full_res.len() - atoms_len {
+            if &full_res[start..start + atoms_len] != needle {
+                continue;
+            }
+            match_count += 1;
+            let exact_contacts = !raw_flat.is_empty()
+                && p3d.chain_ligand_entries_iter(chain_id).any(|e| {
+                    e.contact_positions.iter().any(|&pos| {
+                        let p = usize::from(pos);
+                        p >= start
+                            && p < start + atoms_len
+                            && u16::try_from(p - start)
+                                .is_ok_and(|shifted| raw_flat.binary_search(&shifted).is_ok())
+                    })
+                });
+            let delta_err = start.abs_diff(expected_delta);
+            let rank = (!exact_contacts, delta_err, start);
+            if best.is_none_or(|b| rank < b) {
+                best = Some(rank);
+            }
+        }
+        let Some((not_exact_contacts, _, start)) = best else {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        };
+        // If multiple identical sequence windows exist and neither cofactor contacts nor span delta
+        // uniquely disambiguates them, fail closed.
+        if match_count > 1 && not_exact_contacts && start.abs_diff(expected_delta) > 0 {
+            return P3dChainSliceFrame::SubrangeUnresolvedOffset;
+        }
+        u16::try_from(start).map_or(
+            P3dChainSliceFrame::SubrangeUnresolvedOffset,
+            |start_0based| P3dChainSliceFrame::Subrange {
+                start_0based,
+                unsliced_span_len: raw_entry.span_len,
+            },
+        )
+    }
+
     #[must_use]
     pub fn load_p3d_chain_as_precomputed(
         &self,
@@ -1337,6 +1492,39 @@ impl<S: VaultStorage> VaultService<S> {
         let p3d = self.structure_vault.as_ref()?;
         let chain = p3d.load_chain(p3d_cid).ok()?;
         Self::loaded_chain_into_precomputed(chain)
+    }
+
+    /// Loads a `.p3d` chain and slices it to `[start_0based..start_0based + atom_len)` via
+    /// `ResolvedP3dChain::slice_to_range`, attaching the authoritative [`P3dChainSliceFrame`]
+    /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+    #[must_use]
+    pub fn load_p3d_chain_sliced_as_precomputed(
+        &self,
+        p3d_cid: pvault_core::types::P3dChainId,
+        start_0based: u16,
+        atom_len: u16,
+    ) -> Option<PrecomputedCluster3d> {
+        let p3d = self.structure_vault.as_ref()?;
+        let mut chain = p3d.load_chain(p3d_cid).ok()?;
+        let full_len = chain.span.len();
+        let s0 = usize::from(start_0based);
+        let e0 = s0.checked_add(usize::from(atom_len))?;
+        if atom_len == 0 || e0 > full_len {
+            return None;
+        }
+        let frame = if (s0..e0) == (0..full_len) {
+            P3dChainSliceFrame::FullChain
+        } else {
+            let unsliced_span_len = u16::try_from(full_len).unwrap_or(u16::MAX);
+            if !chain.slice_to_range(s0..e0) {
+                return None;
+            }
+            P3dChainSliceFrame::Subrange {
+                start_0based,
+                unsliced_span_len,
+            }
+        };
+        Self::loaded_chain_into_precomputed(chain).map(|p| p.with_slice_frame(frame))
     }
 
     fn resolve_precomputed_seq_3d(&self, sid: SeqId) -> Option<PrecomputedCluster3d> {
@@ -1353,7 +1541,16 @@ impl<S: VaultStorage> VaultService<S> {
             .state0
             .reconstruct_full(active_seq)
             .ok()?;
-        Some(PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0))
+        let slice_frame = self
+            .structure_vault
+            .as_ref()
+            .map_or(P3dChainSliceFrame::FullChain, |p3d| {
+                Self::infer_slice_frame_for_loaded(p3d, &resolved_3d, active_seq, atoms0.len())
+            });
+        Some(
+            PrecomputedCluster3d::new(rep_residues, resolved_3d, atoms0)
+                .with_slice_frame(slice_frame),
+        )
     }
 
     /// Verifies that a header-resolved or Stage-5 `.p3d` template shares genuine sequence homology

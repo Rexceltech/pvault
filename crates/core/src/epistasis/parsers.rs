@@ -406,6 +406,26 @@ impl PrimaryEditTracker {
             self.best_non_negative
         }
     }
+
+    /// Polarity-aware primary-edit resolution (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`):
+    /// - When the variant's combined score is strictly beneficial (`combined_score > 0.0`, e.g.
+    ///   eGFP `F64L:S65T`), selects the strongest positive individual driver (`best_non_negative`),
+    ///   falling back to `worst_deleterious` only if no non-negative edit exists.
+    /// - Otherwise (`combined_score <= 0.0` or non-finite), selects the worst deleterious driver
+    ///   (`worst_deleterious`), falling back to `best_non_negative`.
+    #[inline]
+    #[must_use]
+    pub fn resolve_for_combined(self, combined_score: f32) -> Option<PrimaryEditCandidate> {
+        if combined_score.is_finite() && combined_score > 0.0 {
+            if self.best_non_negative.is_some() {
+                self.best_non_negative
+            } else {
+                self.worst_deleterious
+            }
+        } else {
+            self.resolve()
+        }
+    }
 }
 
 impl PrimaryEditCandidate {

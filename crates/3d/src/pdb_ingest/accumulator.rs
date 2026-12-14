@@ -259,8 +259,8 @@ const _: () = assert!(core::mem::size_of::<HetatmDonorKind>() == 1);
 impl HetatmDonorKind {
     /// Classifies an organic `HETATM` heavy atom as a `N`/`O`/`S` coordination donor.
     ///
-    /// Monoatomic metal ions (`is_structural_transition_metal` / `is_catalytic_alkaline_earth_cation`)
-    /// always return `None` so one metal ion never counts as an organic co-ligand donor for another.
+    /// Monoatomic metal ions (`is_monoatomic_biological_metal`) always return `None` so one metal
+    /// ion never counts as an organic co-ligand donor for another.
     #[inline]
     #[must_use]
     pub fn from_atom_and_element(
@@ -268,7 +268,7 @@ impl HetatmDonorKind {
         atom_name_bytes: &[u8],
         element_bytes: &[u8],
     ) -> Self {
-        if code.is_structural_transition_metal() || code.is_catalytic_alkaline_earth_cation() {
+        if code.is_monoatomic_biological_metal() {
             return Self::None;
         }
         let elem = trim_ascii_fast(element_bytes);

@@ -178,7 +178,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 monomer_pref: spec.monomer_pref,
             })
         };
-        if let Some(arc) = resolved.primary_3d.as_ref() {
+        if let Some(arc) = resolved.primary_3d.as_ref()
+            && !arc.is_subrange_sliced()
+        {
             p3d_cache
                 .entry(arc.chain_id())
                 .or_insert_with(|| std::sync::Arc::clone(arc));
@@ -308,6 +310,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             direct_fes_cys_construct_indices: holo.direct_fes_cys_construct_indices,
             verified_3d_cofactors: holo.verified_cofactors,
             verified_3d_cofactor_spans: holo.verified_cofactor_spans,
+            sibling_apo_corroboration: holo.sibling_apo_corroboration,
             has_shared_3d_co_complex: false,
             monomer_pref: spec.monomer_pref,
         }

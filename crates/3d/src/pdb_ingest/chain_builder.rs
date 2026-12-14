@@ -83,7 +83,7 @@ pub(super) struct FinalizedChainModel {
 
 #[inline]
 fn is_valence_gated_metal_ion(code: CofactorCode) -> bool {
-    code.is_structural_transition_metal() || code.is_catalytic_alkaline_earth_cation()
+    code.is_monoatomic_biological_metal()
 }
 
 /// Counts `(protein_nos_donors, protein_on_donors)` within `<= 2.8 Å` of `metal_xyz` across ALL

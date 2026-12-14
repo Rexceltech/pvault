@@ -412,11 +412,108 @@ impl FitnessAnchoringMode {
     }
 }
 
-#[derive(Copy, Clone)]
+/// Closed 1-byte reference authority for unanchored cluster matches
+/// (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`). Prevents 1-aa-divergent unreviewed `UniParc`
+/// fragments (e.g., `UniRef100_UPI0002A13999` vs. mature `M + P02931[22:]`) from escalating
+/// single-position unanchored impossible-site mismatches into `EVOLUTIONARY_FITNESS_DESTABILIZING`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum UnanchoredMatchAuthority {
+    ExactOrExplicitAnchor = 1,
+    ReviewedSwissProtHighId = 2,
+    UnreviewedOrFragmentMember = 3,
+    #[default]
+    CentroidFallback = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<UnanchoredMatchAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<UnanchoredMatchAuthority>>() == 1);
+
+impl UnanchoredMatchAuthority {
+    #[inline]
+    #[must_use]
+    pub(in crate::chain_eval) fn from_parent_match(
+        parent_match: &ClusterParentMatch,
+        has_explicit_anchor: bool,
+        centroid_len: usize,
+    ) -> Self {
+        if has_explicit_anchor {
+            return Self::ExactOrExplicitAnchor;
+        }
+        match parent_match {
+            ClusterParentMatch::ExactMember { .. } => Self::ExactOrExplicitAnchor,
+            ClusterParentMatch::HighIdentityMember {
+                accession,
+                residues,
+                ..
+            } => match pvault_core::types::ReferenceAccessionTier::classify(accession.as_deref()) {
+                pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt => {
+                    Self::ReviewedSwissProtHighId
+                }
+                pvault_core::types::ReferenceAccessionTier::UniParcUpi => {
+                    Self::UnreviewedOrFragmentMember
+                }
+                pvault_core::types::ReferenceAccessionTier::TrEmbl => {
+                    if residues.len().saturating_add(15) <= centroid_len {
+                        Self::UnreviewedOrFragmentMember
+                    } else {
+                        Self::ReviewedSwissProtHighId
+                    }
+                }
+            },
+            ClusterParentMatch::CentroidOnly { .. } => Self::CentroidFallback,
+        }
+    }
+}
+
+/// Closed 1-byte unanchored defect escalation flags replacing bare booleans on
+/// [`FitnessUnanchoredGuard`] (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum UnanchoredDefectEscalation {
+    #[default]
+    None = 1,
+    UltraconservedDeletion = 2,
+    ConfirmedImpossibleSite = 3,
+    Both = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<UnanchoredDefectEscalation>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<UnanchoredDefectEscalation>>() == 1);
+
+impl UnanchoredDefectEscalation {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_flags(
+        has_ultraconserved_deletion: bool,
+        has_impossible_site: bool,
+    ) -> Self {
+        match (has_ultraconserved_deletion, has_impossible_site) {
+            (false, false) => Self::None,
+            (true, false) => Self::UltraconservedDeletion,
+            (false, true) => Self::ConfirmedImpossibleSite,
+            (true, true) => Self::Both,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_ultraconserved_deletion(self) -> bool {
+        matches!(self, Self::UltraconservedDeletion | Self::Both)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_impossible_site(self) -> bool {
+        matches!(self, Self::ConfirmedImpossibleSite | Self::Both)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FitnessUnanchoredGuard {
     pub(crate) anchoring: FitnessAnchoringMode,
-    pub(crate) has_unanchored_impossible_site: bool,
-    pub(crate) has_unanchored_ultraconserved_deletion: bool,
+    pub(crate) authority: UnanchoredMatchAuthority,
+    pub(crate) escalation: UnanchoredDefectEscalation,
     pub(crate) violation_cap: FitnessViolationSeverityCap,
 }
 
@@ -424,17 +521,54 @@ impl FitnessUnanchoredGuard {
     #[inline]
     pub(super) fn from_defects(
         has_explicit_reference_parent: bool,
+        authority: UnanchoredMatchAuthority,
         has_unanchored_impossible_site: bool,
         defects: &[InternalConservationDefect],
     ) -> Self {
         let anchoring = FitnessAnchoringMode::from_explicit(has_explicit_reference_parent);
+        let has_del = has_high_confidence_core_deletion(defects, anchoring);
         Self {
             anchoring,
-            has_unanchored_impossible_site,
-            has_unanchored_ultraconserved_deletion: has_high_confidence_core_deletion(
-                defects, anchoring,
+            authority,
+            escalation: UnanchoredDefectEscalation::from_flags(
+                has_del,
+                has_unanchored_impossible_site,
             ),
             violation_cap: FitnessViolationSeverityCap::from_defects(defects),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn escalates_ultraconserved_deletion(self) -> bool {
+        self.escalation.has_ultraconserved_deletion()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn escalates_impossible_site(self) -> bool {
+        self.escalation.has_impossible_site()
+            && !matches!(
+                self.authority,
+                UnanchoredMatchAuthority::UnreviewedOrFragmentMember
+            )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_core_deletion_and_cap(
+        self,
+        has_core_del: bool,
+        violation_cap: FitnessViolationSeverityCap,
+    ) -> Self {
+        Self {
+            anchoring: self.anchoring,
+            authority: self.authority,
+            escalation: UnanchoredDefectEscalation::from_flags(
+                has_core_del,
+                self.escalation.has_impossible_site(),
+            ),
+            violation_cap,
         }
     }
 }
@@ -675,6 +809,33 @@ fn map_violation_to_internal_defect(
     }
 }
 
+fn detect_window_initiator_m1_exemption(args: &WindowGuardEvalArgs<'_>) -> InitiatorMet1Exemption {
+    // INV-W12-UNANCHORED-AND-VEP-HONESTY-6: probe synthetic initiator `Met1` exemption
+    // against `best_parent_member_residues` AND fall back to `centroid_res` when the matched
+    // member is an N-terminally truncated / SP-stripped fragment (e.g., `UPI0002A13999` vs.
+    // full-length OmpF centroid `P02931`).
+    args.explicit_parent_m1_exemption.unwrap_or_else(|| {
+        let member_check =
+            args.best_parent_member_residues
+                .map_or(InitiatorMet1Exemption::None, |member| {
+                    detect_synthetic_initiator_m1_vs_ref(
+                        args.window_res,
+                        member,
+                        args.starts_at_bio_nterm,
+                    )
+                });
+        if member_check.is_exempt() {
+            member_check
+        } else {
+            detect_synthetic_initiator_m1_vs_ref(
+                args.window_res,
+                args.centroid_res,
+                args.starts_at_bio_nterm,
+            )
+        }
+    })
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates internal single-chain conservation guardrails strictly inside the scar-stripped
     /// [`TargetCoreView`], returning internal defects (for fitness capping & tradeoff signaling),
@@ -864,14 +1025,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 
     fn collect_window_fitness_guards(args: &WindowGuardEvalArgs<'_>) -> WindowFitnessGuardOutcome {
-        let m1_exempt = args.explicit_parent_m1_exemption.unwrap_or_else(|| {
-            detect_synthetic_initiator_m1_vs_ref(
-                args.window_res,
-                args.best_parent_member_residues
-                    .unwrap_or(args.centroid_res),
-                args.starts_at_bio_nterm,
-            )
-        });
+        let m1_exempt = detect_window_initiator_m1_exemption(args);
         let shifted_map = m1_exempt
             .is_exempt()
             .then(|| drop_leading_residue_from_map(args.residue_map, args.full_chain_len));

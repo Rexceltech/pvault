@@ -1376,6 +1376,7 @@ pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) domain_completeness: DomainCompleteness,
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
+    pub(crate) ambiguous_cryoem_disulfide_pairs: Vec<(ConstructPos1, ConstructPos1)>,
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
     pub(crate) excised_active_sites:
         Vec<crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry>,
@@ -1957,6 +1958,10 @@ fn run_domain_window_hse_sap(
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
             min_predicted_plddt,
             cys_list_limit: pvault_3d::CysAuditListLimit::Untruncated,
+            cryo_em_twilight_policy: pvault_3d::CryoEmTwilightPolicy::from_experimental_resolution(
+                dom.modality.is_experimental(),
+                p3d.resolved_3d.resolution_angstroms,
+            ),
         });
     let excised_disulfide_partners = collect_domain_excised_disulfide_partners(
         dom,
@@ -2261,6 +2266,32 @@ fn record_domain_cys_and_disulfides(
         &mut acc.disulfide_bonded_cys_1based,
         &mut acc.redox_occupied_cys_1based,
     );
+    for pair in &hse.summary.ambiguous_cryoem_disulfide_pairs {
+        let (ai, aj) = (pair.res_i_1based, pair.res_j_1based);
+        let Some(qi) = dom.proj.atom_to_construct_usize(ai.to_0based().as_usize()) else {
+            continue;
+        };
+        let Some(qj) = dom.proj.atom_to_construct_usize(aj.to_0based().as_usize()) else {
+            continue;
+        };
+        if win_slice.get(qi) != Some(&Residue::C) || win_slice.get(qj) != Some(&Residue::C) {
+            continue;
+        }
+        let ci = opt_map
+            .and_then(|m| m.local_to_construct0(qi))
+            .unwrap_or(qi);
+        let cj = opt_map
+            .and_then(|m| m.local_to_construct0(qj))
+            .unwrap_or(qj);
+        if let (Some(pi), Some(pj)) = (
+            ConstructPos1::try_from_usize(ci.saturating_add(1)),
+            ConstructPos1::try_from_usize(cj.saturating_add(1)),
+        ) && pi != pj
+        {
+            acc.ambiguous_cryoem_disulfide_pairs
+                .push((pi.min(pj), pi.max(pj)));
+        }
+    }
 }
 
 /// Closed 1-byte verdict for the mature proteolytically processed experimental PDB exemption
@@ -2561,12 +2592,14 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         vetted_metal_atom_contacts,
         verified_cofactor_spans,
         direct_fes_cys_construct_indices,
+        sibling_apo_corroboration,
     ) = if let Some(holo) = win_holo {
         (
             holo.construct_vetted_contacts,
             holo.vetted_primary_metal_atom_contacts,
             holo.construct_verified_cofactor_spans,
             holo.construct_direct_fes_cys,
+            holo.sibling_apo_corroboration,
         )
     } else {
         (
@@ -2574,6 +2607,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
             shared.spine.vetted_primary_metal_atom_contacts.clone(),
             shared.spine.verified_3d_cofactor_spans.clone(),
             shared.spine.direct_fes_cys_construct_indices.clone(),
+            shared.spine.sibling_apo_corroboration,
         )
     };
     let projected = ProjectedDomain3d {
@@ -2588,6 +2622,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         provenance_segments: dom.provenance_segments,
         per_res_hse: hse.per_res,
         modality: dom.modality,
+        sibling_apo_corroboration,
     };
     EvaluatedDomainStep {
         projected,
@@ -2934,6 +2969,7 @@ pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
                 disulfide_register_untrusted_mask: None,
                 min_predicted_plddt: 50,
                 cys_list_limit: pvault_3d::CysAuditListLimit::WireCapped,
+                cryo_em_twilight_policy: pvault_3d::CryoEmTwilightPolicy::StrictCutoffOnly,
             },
         );
         per_res
@@ -3206,12 +3242,11 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
 ) {
     use pvault_core::epistasis::SmallAsciiTag;
     use pvault_core::types::LigandSiteRankKey;
-    use pvault_storage::p3d::EnsembleResolutionSource;
 
     let construct_len = track.entries.len();
-    let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-        dom.template.resolved_3d.source;
-    for entry in reader.chain_ligand_entries_iter(chain_id) {
+    for entry in
+        crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(reader, &dom.template)
+    {
         let is_vetted = verified_3d_cofactors.contains(&entry.code)
             || dom
                 .verified_cofactor_spans
@@ -3229,7 +3264,7 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
             entry.contact_positions.len(),
             0,
         );
-        for &atom_idx16 in entry.contact_positions {
+        for &atom_idx16 in entry.contact_positions.as_ref() {
             let a_idx = usize::from(atom_idx16);
             let Some(local_q) = dom.projection.atom_to_construct_usize(a_idx) else {
                 continue;
@@ -3258,6 +3293,78 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
     }
 }
 
+struct NoSurfaceSpineEval {
+    exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
+    any_heteromeric_assembly1: bool,
+    has_biological_holo_template: bool,
+    domain_completeness: DomainCompleteness,
+    excised_active_sites: Vec<crate::chain_eval::excised_active_site::ExcisedActiveSiteEntry>,
+}
+
+fn evaluate_no_surface_spine_template<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    inp: &UnifiedDomain3dEvalInput<'_>,
+) -> NoSurfaceSpineEval {
+    let seq_len = inp.construct_slice.len();
+    let spine = inp.spine;
+    let Some(p3d) = spine.pre_resolved_3d.as_deref() else {
+        return NoSurfaceSpineEval {
+            exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority::None,
+            any_heteromeric_assembly1: false,
+            has_biological_holo_template: false,
+            domain_completeness: inp.pdom.completeness,
+            excised_active_sites: Vec::new(),
+        };
+    };
+    let owned_proj;
+    let proj_ref = if let Some(p) = spine.core.projection.as_ref() {
+        p
+    } else {
+        owned_proj = AtomConstructProjection::build(p3d, inp.construct_slice.residues());
+        &owned_proj
+    };
+    let mapped = proj_ref
+        .construct_to_atom
+        .iter()
+        .filter(|slot| slot.is_some())
+        .count();
+    let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
+    let modality = Domain3dModality::classify_with_reader(p3d, heteromeric, p3d_reader);
+    let has_biological_holo_template = modality.is_experimental()
+        && crate::chain_eval::holo_propagate::classify_template_pocket_occupancy(p3d, p3d_reader)
+            .has_biological_cofactor();
+    // INV-W9-SPAN-DISJOINT-8: evaluate DOMAK template completeness & excised active sites
+    // even on short high-identity globular stubs (`12..=19 aa`, e.g., `19-aa CA2 stub` on
+    // `6S9Z_A`) that are too short for full 3D surface evaluation (`surface_eligible == false`).
+    let win_comp = crate::domak_3d::evaluate_construct_template_completeness(
+        p3d,
+        proj_ref,
+        inp.construct_slice.residues(),
+        true,
+    );
+    let domain_completeness = merge_domain_completeness(inp.pdom.completeness, win_comp);
+    let excised_active_sites =
+        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
+            p3d_reader,
+            p3d,
+            proj_ref,
+            inp.construct_slice.residues(),
+            None,
+        );
+    NoSurfaceSpineEval {
+        exp_pdb_authority: ChainStructuralModel::compute_single_template_exp_pdb_authority(
+            modality,
+            spine.sibling_apo_corroboration,
+            mapped,
+            seq_len,
+        ),
+        any_heteromeric_assembly1: modality.is_heteromeric_assembly1(),
+        has_biological_holo_template,
+        domain_completeness,
+        excised_active_sites,
+    }
+}
+
 fn build_no_surface_3d_outcome<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     inp: &UnifiedDomain3dEvalInput<'_>,
@@ -3278,56 +3385,13 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
     redox_occupied_cys_1based.sort_unstable();
     redox_occupied_cys_1based.dedup();
 
-    let (exp_pdb_authority, any_heteromeric_assembly1, domain_completeness, excised_active_sites) =
-        if let Some(p3d) = spine.pre_resolved_3d.as_deref() {
-            let owned_proj;
-            let proj_ref = if let Some(p) = spine.core.projection.as_ref() {
-                p
-            } else {
-                owned_proj = AtomConstructProjection::build(p3d, inp.construct_slice.residues());
-                &owned_proj
-            };
-            let mapped = proj_ref
-                .construct_to_atom
-                .iter()
-                .filter(|slot| slot.is_some())
-                .count();
-            let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
-            let modality = Domain3dModality::classify(p3d, heteromeric);
-            // INV-W9-SPAN-DISJOINT-8: evaluate DOMAK template completeness & excised active sites
-            // even on short high-identity globular stubs (`12..=19 aa`, e.g., `19-aa CA2 stub` on
-            // `6S9Z_A`) that are too short for full 3D surface evaluation (`surface_eligible == false`).
-            let win_comp = crate::domak_3d::evaluate_construct_template_completeness(
-                p3d,
-                proj_ref,
-                inp.construct_slice.residues(),
-                true,
-            );
-            let merged_comp = merge_domain_completeness(inp.pdom.completeness, win_comp);
-            let excised_sites =
-                crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
-                    p3d_reader,
-                    p3d,
-                    proj_ref,
-                    inp.construct_slice.residues(),
-                    None,
-                );
-            (
-                ChainStructuralModel::compute_single_template_exp_pdb_authority(
-                    modality, mapped, seq_len,
-                ),
-                modality.is_heteromeric_assembly1(),
-                merged_comp,
-                excised_sites,
-            )
-        } else {
-            (
-                crate::structural_model::ExpPdbCoverageAuthority::None,
-                false,
-                inp.pdom.completeness,
-                Vec::new(),
-            )
-        };
+    let NoSurfaceSpineEval {
+        exp_pdb_authority,
+        any_heteromeric_assembly1,
+        has_biological_holo_template,
+        domain_completeness,
+        excised_active_sites,
+    } = evaluate_no_surface_spine_template(p3d_reader, inp);
 
     let mut site_track = pvault_core::epistasis::PerResidue3dSiteTrack::empty(seq_len);
     apply_1d_topology_and_disulfide_flags(
@@ -3350,6 +3414,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
             disulfide_bonded_cys_1based,
             redox_occupied_cys_1based,
+            ambiguous_cryoem_disulfide_pairs: Vec::new(),
             excised_disulfide_partners: Vec::new(),
             excised_active_sites,
             evidence: Chain3dEvidence {
@@ -3357,12 +3422,106 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
                 exp_pdb_authority,
                 sidechain_guard: SidechainGuardState::AllTrusted,
                 any_heteromeric_assembly1,
+                has_biological_holo_template,
+                nmr_afdb_idp_summary: None,
+                ambiguous_cryoem_disulfide_cys_count: 0,
             },
             domain_completeness,
             #[cfg(test)]
             structural_regime: Structural3dRegime::resolve(false, 0, domain_completeness, None),
             site_track,
         },
+    }
+}
+
+/// Cross-checks an unbound AFDB `pLDDT` track strictly when an admitted domain uses an
+/// experimental NMR / bound-state template (`ExperimentalNmr` / `NmrOrBoundStateTemplate`,
+/// e.g., α-synuclein `1XQ8_A` on SDS micelles), flagging widespread monomeric disorder
+/// (`mean_plddt < 70 || disordered_pct >= 50` over `>= 20` aligned residues) with zero extra disk
+/// I/O on X-ray / cryo-EM / AFDB chains (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`).
+fn evaluate_nmr_afdb_idp_crosscheck(
+    domains: &[ProjectedDomain3d],
+    afdb_track: Option<&AfdbDisorderTrack>,
+    construct_len: usize,
+) -> Option<crate::structural_model::NmrBoundStateAfdbIdpSummary> {
+    if !domains
+        .iter()
+        .any(|d| matches!(d.modality, Domain3dModality::ExperimentalNmr { .. }))
+    {
+        return None;
+    }
+    let track = afdb_track?;
+    let quality = track.p3d.quality_track();
+    if !quality.is_predicted() || construct_len == 0 {
+        return None;
+    }
+    let mut aligned = 0usize;
+    let mut sum_plddt = 0u64;
+    let mut disordered = 0usize;
+    for q0 in 0..construct_len {
+        if let Some(a_idx) = track.projection.construct_to_atom_usize(q0)
+            && let Some(plddt) = quality.decoded_predicted_plddt_at(a_idx)
+        {
+            aligned += 1;
+            sum_plddt += u64::from(plddt);
+            if plddt < 70 {
+                disordered += 1;
+            }
+        }
+    }
+    if aligned < 20 {
+        return None;
+    }
+    let mean_plddt =
+        u8::try_from((sum_plddt + (aligned as u64) / 2) / (aligned as u64)).unwrap_or(100);
+    let disordered_pct =
+        u8::try_from((disordered.saturating_mul(100) + aligned / 2) / aligned).unwrap_or(100);
+    let afdb_non_globular = track.p3d.disorder_contacts().fold_authority
+        == pvault_3d::GlobularFoldAuthority::NonGlobularExtended;
+    (mean_plddt < 70 || disordered_pct >= 50 || (afdb_non_globular && disordered_pct >= 25)).then(
+        || crate::structural_model::NmrBoundStateAfdbIdpSummary {
+            mean_plddt,
+            disordered_pct,
+            total_aligned_aa: u16::try_from(aligned).unwrap_or(u16::MAX),
+        },
+    )
+}
+
+fn build_chain_3d_evidence<S: VaultStorage>(
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
+    cover_kind: TemplateCoverKind,
+    domains: &[ProjectedDomain3d],
+    afdb_track: Option<&AfdbDisorderTrack>,
+    construct_len: usize,
+    acc: &Domain3dEvalAccumulators,
+) -> Chain3dEvidence {
+    let exp_pdb_authority = ChainStructuralModel::compute_exp_pdb_authority(domains, construct_len);
+    let any_heteromeric_assembly1 = domains
+        .iter()
+        .any(|d| d.modality.is_heteromeric_assembly1());
+    let has_biological_holo_template = domains.iter().any(|d| {
+        d.modality.is_experimental()
+            && crate::chain_eval::holo_propagate::classify_template_pocket_occupancy(
+                &d.template,
+                p3d_reader,
+            )
+            .has_biological_cofactor()
+    });
+    let nmr_afdb_idp_summary = evaluate_nmr_afdb_idp_crosscheck(domains, afdb_track, construct_len);
+    let sidechain_guard = SidechainGuardState::from_domain_counts(
+        acc.trusted_domain_count,
+        acc.low_res_guarded_domain_count,
+        acc.abstained_low_res_free_cys_count,
+        acc.guarded_low_res_max_a_x100,
+    );
+    Chain3dEvidence {
+        cover_kind,
+        exp_pdb_authority,
+        sidechain_guard,
+        any_heteromeric_assembly1,
+        has_biological_holo_template,
+        nmr_afdb_idp_summary,
+        ambiguous_cryoem_disulfide_cys_count: 0,
     }
 }
 
@@ -3398,16 +3557,13 @@ fn assemble_unified_structural_model<S: VaultStorage>(
     } else {
         ChainStructuralModel::select_primary_domain_template(&domains)
     };
-    let exp_pdb_authority =
-        ChainStructuralModel::compute_exp_pdb_authority(&domains, construct_len);
-    let any_heteromeric_assembly1 = domains
-        .iter()
-        .any(|d| d.modality.is_heteromeric_assembly1());
-    let sidechain_guard = SidechainGuardState::from_domain_counts(
-        acc.trusted_domain_count,
-        acc.low_res_guarded_domain_count,
-        acc.abstained_low_res_free_cys_count,
-        acc.guarded_low_res_max_a_x100,
+    let evidence = build_chain_3d_evidence(
+        p3d_reader,
+        cover_kind,
+        &domains,
+        inp.spine.core.afdb_disorder_track.as_ref(),
+        construct_len,
+        &acc,
     );
     #[cfg(test)]
     let effective_fold_authority = if acc.any_globular_compact_domain {
@@ -3453,14 +3609,10 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         vetted_cofactor_contacts: acc.vetted_cofactor_contacts,
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
+        ambiguous_cryoem_disulfide_pairs: acc.ambiguous_cryoem_disulfide_pairs,
         excised_disulfide_partners: acc.excised_disulfide_partners,
         excised_active_sites: acc.excised_active_sites,
-        evidence: Chain3dEvidence {
-            cover_kind,
-            exp_pdb_authority,
-            sidechain_guard,
-            any_heteromeric_assembly1,
-        },
+        evidence,
         domain_completeness: acc.domain_completeness,
         #[cfg(test)]
         structural_regime,

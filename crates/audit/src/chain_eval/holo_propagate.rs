@@ -426,6 +426,20 @@ pub(crate) type VettedPrimaryMetalAtomContacts<'a> =
 pub(crate) type VettedPrimaryMetalAtomContactsBuf =
     SortedU16ContactsBuf<PrimaryMetalAtomContactSpace>;
 
+/// Closed 1-byte cross-stage carrier indicating whether `SameAccessionCofactorCensus` found at
+/// least one high-resolution (`<= 3.00 Å`) unoccupied experimental apo sibling crystal covering the
+/// primary domain span (`INV-W12-COFACTOR-SSOT-1`, `OmpF` `6ZHP_B` vs. `3POQ_A` reconciliation).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SiblingApoCorroboration {
+    #[default]
+    None = 1,
+    VerifiedHighResApoSibling = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SiblingApoCorroboration>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SiblingApoCorroboration>>() == 1);
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValidatedHoloCofactorResult {
     pub(crate) verified_cofactors: Vec<CofactorCode>,
@@ -441,6 +455,9 @@ pub(crate) struct ValidatedHoloCofactorResult {
     /// (`INV-CORE-METAL-INHIBITOR-ISO-4`).
     pub(crate) vetted_primary_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
     pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
+    /// Cross-stage carrier recording whether a high-resolution unoccupied apo sibling crystal
+    /// corroborated zero biological cofactors on an inhibitor-occupied primary template.
+    pub(crate) sibling_apo_corroboration: SiblingApoCorroboration,
 }
 
 impl ValidatedHoloCofactorResult {
@@ -593,7 +610,7 @@ pub(super) fn classify_metal_valence(
         return MetalValenceDecision::VerifiedFeS3Cys;
     }
     let primary_sc = chem.cys_donors.saturating_add(chem.his_asp_glu_donors);
-    if code.is_catalytic_alkaline_earth_cation() {
+    if code.is_alkaline_earth_cation() || code.is_redox_manganese_metal() {
         if chem.donor_atom_count >= 3 && primary_sc >= 2 {
             return MetalValenceDecision::VerifiedHeavyAtom;
         }
@@ -718,6 +735,121 @@ fn filter_clusters_to_ref_accession(
     });
 }
 
+/// Single-source-of-truth slice-rebased `PV3DCOF2` ligand contact entry aligned strictly to
+/// `PrecomputedCluster3d::atoms0` (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+pub(crate) struct RebasedLigandContactEntry<'a> {
+    pub(crate) code: CofactorCode,
+    pub(crate) chemistry: RawLigandChemistryDesc,
+    pub(crate) contact_positions: Cow<'a, [u16]>,
+}
+
+/// Iterates and rebases raw `PV3DCOF2` ligand entries for `p3d` into `p3d.atoms0` coordinates via
+/// [`pvault_query::service::discovery::P3dChainSliceFrame`]:
+/// - `FullChain` -> $O(1)$ zero-copy `Cow::Borrowed` slices.
+/// - `Subrange { start_0based }` -> filters contacts to `[start_0based, start_0based + atoms0.len())`,
+///   rebases by `-start_0based`, and drops ligands whose rebased contact set is empty (excluding
+///   ligands bound exclusively to truncated fusion partners).
+/// - `SubrangeUnresolvedOffset` -> fails closed (returns empty `Vec`).
+pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
+    p3d_reader: &'a StructureVaultReader<S>,
+    p3d: &PrecomputedCluster3d,
+) -> Vec<RebasedLigandContactEntry<'a>> {
+    use pvault_query::service::discovery::P3dChainSliceFrame;
+
+    let chain_id = p3d.chain_id();
+    let atoms_len = p3d.atoms0.len();
+    let (is_subrange, slice_start) = match p3d.slice_frame() {
+        P3dChainSliceFrame::FullChain => (false, 0usize),
+        P3dChainSliceFrame::Subrange { start_0based, .. } => (true, usize::from(start_0based)),
+        P3dChainSliceFrame::SubrangeUnresolvedOffset => return Vec::new(),
+    };
+    let slice_end = slice_start.saturating_add(atoms_len);
+    let mut out = Vec::new();
+    for entry in p3d_reader.chain_ligand_entries_iter(chain_id) {
+        let originally_empty_contacts = entry.contact_positions.is_empty();
+        let contact_positions = if is_subrange {
+            let rebased: Vec<u16> = entry
+                .contact_positions
+                .iter()
+                .filter_map(|&pos| {
+                    let p = usize::from(pos);
+                    (p >= slice_start && p < slice_end)
+                        .then(|| u16::try_from(p - slice_start).ok())
+                        .flatten()
+                })
+                .collect();
+            if !originally_empty_contacts && rebased.is_empty() {
+                continue;
+            }
+            Cow::Owned(rebased)
+        } else {
+            Cow::Borrowed(entry.contact_positions)
+        };
+        out.push(RebasedLigandContactEntry {
+            code: entry.code,
+            chemistry: entry.chemistry,
+            contact_positions,
+        });
+    }
+    out
+}
+
+/// Classifies the 4-variant [`crate::structural_model::PocketOccupancyAuthority`] of `p3d` strictly
+/// inside `pvault-audit` using slice-rebased `PV3DCOF2` chemistry (`classify_metal_valence !=
+/// RejectedCrystalSalt`, `passes_chain_local_contact_dist`, `co_assisted` organic awareness),
+/// falling back to `p3d.resolved_3d.bound_cofactors` strictly when `p3d_reader` is absent or when
+/// `PV3DCOF2` entries are absent/unannotated (`INV-W12-COFACTOR-SSOT-1`).
+#[must_use]
+pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
+    p3d: &PrecomputedCluster3d,
+    p3d_reader: Option<&StructureVaultReader<S>>,
+) -> crate::structural_model::PocketOccupancyAuthority {
+    use crate::structural_model::PocketOccupancyAuthority;
+
+    let Some(reader) = p3d_reader else {
+        return PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
+    };
+    let entries = rebased_chain_ligand_entries(reader, p3d);
+    if entries.is_empty() {
+        if p3d.is_subrange_sliced() {
+            return PocketOccupancyAuthority::from_bound_cofactors(
+                &p3d.resolved_3d.bound_cofactors,
+            );
+        }
+        return PocketOccupancyAuthority::ApoUnoccupied;
+    }
+    let has_non_inhibitor_organic = entries.iter().any(|e| {
+        is_organic_non_heme_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
+    });
+    let mut has_bio_holo = false;
+    let mut has_inhibitor = false;
+    for e in &entries {
+        if is_excluded_glycan_or_buffer_sugar(e.code)
+            || !passes_chain_local_contact_dist(e.chemistry)
+        {
+            continue;
+        }
+        if is_genuine_small_molecule_inhibitor(e.code) {
+            has_inhibitor = true;
+            continue;
+        }
+        let Some(class) = e.code.classify_cofactor() else {
+            continue;
+        };
+        if !is_audit_cofactor_class(class) {
+            continue;
+        }
+        if pvault_3d::MetalClass::from_code(e.code).is_some()
+            && classify_metal_valence(e.code, e.chemistry, has_non_inhibitor_organic)
+                == MetalValenceDecision::RejectedCrystalSalt
+        {
+            continue;
+        }
+        has_bio_holo = true;
+    }
+    PocketOccupancyAuthority::from_flags(has_bio_holo, has_inhibitor)
+}
+
 fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     p3d: &'a StructureVaultReader<S>,
     holo_ctx: &'a PrecomputedCluster3d,
@@ -748,9 +880,11 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     let full_len = usize::from(chain_entry.span_len);
     let slice_start = match atoms_len.cmp(&full_len) {
         std::cmp::Ordering::Equal => 0usize,
-        std::cmp::Ordering::Less => {
-            find_slice_start_offset(p3d, chain_id, holo_ctx, chain_entry.span_start)?
-        }
+        std::cmp::Ordering::Less => holo_ctx
+            .slice_frame()
+            .start_0based()
+            .map(usize::from)
+            .or_else(|| find_slice_start_offset(p3d, chain_id, holo_ctx, chain_entry.span_start))?,
         std::cmp::Ordering::Greater => return None,
     };
     let slice_end = slice_start.saturating_add(atoms_len);
@@ -893,7 +1027,7 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     for site in sites {
         let is_thiolate_imidazole_or_heme = site.code.is_porphyrin_heme()
             || (site.code.is_non_porphyrin_metal_or_cluster()
-                && !matches!(site.code.as_str(), "CA" | "MG"));
+                && !site.code.is_alkaline_earth_cation());
         if !is_thiolate_imidazole_or_heme {
             continue;
         }
@@ -2217,6 +2351,17 @@ impl SiblingPdbEntryAcc {
         }
     }
 
+    /// Returns `true` iff this sibling PDB entry covers `primary_canon_span` at high resolution
+    /// (`<= 3.00 Å`), carries zero valence-vetted biological holo cofactor families, and carries
+    /// zero overlapping or unscoped synthetic small-molecule inhibitors (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    fn is_unoccupied_high_res_apo_for_span(&self, primary_canon_span: Option<(u16, u16)>) -> bool {
+        self.covers_high_res_for_span(primary_canon_span)
+            && self.holo_group_mask == 0
+            && self.holo_exact_codes.is_empty()
+            && !self.has_orthosteric_inhibitor_for(primary_canon_span, true)
+    }
+
     #[inline]
     fn contains_family(&self, family: CofactorOccupancyFamily) -> bool {
         match family {
@@ -2287,16 +2432,16 @@ const _: () = assert!(core::mem::size_of::<Option<SiblingConsensusPolicy>>() == 
 impl SiblingConsensusPolicy {
     #[inline]
     #[must_use]
-    fn from_primary_template(primary_3d: &PrecomputedCluster3d) -> Self {
+    fn from_primary_template<S: VaultStorage>(
+        primary_3d: &PrecomputedCluster3d,
+        p3d_reader: Option<&StructureVaultReader<S>>,
+    ) -> Self {
         if primary_3d
             .resolved_3d
             .structure_source
             .is_some_and(pvault_core::types::StructureSource::is_experimental)
         {
-            if crate::structural_model::PocketOccupancyAuthority::from_bound_cofactors(
-                &primary_3d.resolved_3d.bound_cofactors,
-            ) == crate::structural_model::PocketOccupancyAuthority::InhibitorOccupied
-            {
+            if classify_template_pocket_occupancy(primary_3d, p3d_reader).has_inhibitor() {
                 Self::ExperimentalInhibitorOccupied
             } else {
                 Self::ExperimentalApoUnoccupied
@@ -2335,7 +2480,7 @@ impl SiblingConsensusPolicy {
                         && occ.holo_entries == 1
                         && rep_code.classify_cofactor()
                             == Some(CofactorClass::ProstheticMetalOrRedox)
-                        && !rep_code.is_structural_transition_metal()
+                        && !rep_code.is_monoatomic_biological_metal()
                 } else {
                     occ.holo_entries >= 2
                         && passes_sibling_prosthetic_consensus(occ.holo_entries, occ.total_entries)
@@ -2360,6 +2505,20 @@ pub(super) struct SameAccessionCofactorCensus {
 }
 
 impl SameAccessionCofactorCensus {
+    /// Returns `true` iff at least one sibling PDB entry in this accession census is a genuine
+    /// high-resolution (`<= 3.00 Å`) unoccupied apo crystal covering `primary_canon_span`
+    /// (`INV-W12-COFACTOR-SSOT-1`).
+    #[inline]
+    #[must_use]
+    pub(super) fn has_high_res_unoccupied_apo_sibling(
+        &self,
+        primary_canon_span: Option<(u16, u16)>,
+    ) -> bool {
+        self.pdb_entries
+            .values()
+            .any(|entry| entry.is_unoccupied_high_res_apo_for_span(primary_canon_span))
+    }
+
     fn family_occupancy_for_parts(
         &self,
         fam: CofactorOccupancyFamily,
@@ -2417,7 +2576,7 @@ impl SameAccessionCofactorCensus {
     ) -> PdbHoloOccupancy {
         let allow_unscoped = rep_code.classify_cofactor()
             == Some(CofactorClass::ReversibleCatalyticSubstrate)
-            || matches!(rep_code.as_str(), "MG" | "MN");
+            || rep_code.is_divalent_nucleotide_bridge_cation();
         let mut total_entries = 0u16;
         for entry in self.pdb_entries.values() {
             if entry.contains_family(fam)
@@ -2977,7 +3136,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         redox_ctx: SecretoryRedoxContext,
         out: &mut ValidatedHoloCofactorResult,
     ) {
-        let policy = SiblingConsensusPolicy::from_primary_template(primary_3d);
+        let policy = SiblingConsensusPolicy::from_primary_template(primary_3d, Some(p3d_reader));
         let Some(target) = resolve_sibling_target_accession_and_span(primary_3d, primary_proj)
         else {
             return;
@@ -3002,6 +3161,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 },
                 out,
             );
+            if out.verified_cofactors.is_empty()
+                && census.has_high_res_unoccupied_apo_sibling(target.canonical_span)
+            {
+                out.sibling_apo_corroboration = SiblingApoCorroboration::VerifiedHighResApoSibling;
+            }
         }
     }
 
@@ -3040,9 +3204,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             return out;
         }
-        let policy = SiblingConsensusPolicy::from_primary_template(p3d_ctx);
+        let policy = SiblingConsensusPolicy::from_primary_template(p3d_ctx, p3d_opt);
+        let target_opt = resolve_sibling_target_accession_and_span(p3d_ctx, &primary_proj);
         let census = p3d_opt.and_then(|p3d_reader| {
-            let target = resolve_sibling_target_accession_and_span(p3d_ctx, &primary_proj)?;
+            let target = target_opt.as_ref()?;
             let scope = SiblingCensusScope {
                 target_acc_bytes: target.acc_bytes.as_ref(),
                 primary_canon_span: target.canonical_span,
@@ -3079,6 +3244,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 },
                 &mut out,
             );
+            if out.verified_cofactors.is_empty()
+                && c.has_high_res_unoccupied_apo_sibling(
+                    target_opt.as_ref().and_then(|t| t.canonical_span),
+                )
+            {
+                out.sibling_apo_corroboration = SiblingApoCorroboration::VerifiedHighResApoSibling;
+            }
         }
         out
     }

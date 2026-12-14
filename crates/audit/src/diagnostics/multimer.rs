@@ -274,128 +274,120 @@ fn emit_cofactor_bucket_observation(spec: CofactorBucketEmitSpec, sink: &mut Dia
     );
 }
 
-/// Closed 1-byte experimental apo-negative authority discriminator for `COFACTOR_CHECK_SKIPPED`
-/// wording parity (`A8 #2`, `INV-W9B-1`).
+/// Closed 1-byte per-chain cofactor audit state replacing complex-wide bool-OR flattening
+/// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum CofactorApoAuthority {
+pub(crate) enum ChainCofactorAuditState {
+    /// Chain carries `>= 1` emitted cofactor annotation.
+    Annotated = 1,
+    /// Chain carries `>= 1` excised metal, prosthetic, or catalytic active-site conflict; never
+    /// emits `COFACTOR_CHECK_SKIPPED` or claims apo compatibility alongside an active-site loss.
+    ExcisedActiveSiteConflict = 2,
+    /// Chain's experimental template carries valence-vetted `BioLiP2` holo cofactor(s) that did
+    /// not overlap the modeled construct region (never mislabeled as an unoccupied apo crystal).
+    TruncatedHoloTemplate = 3,
+    /// High-resolution unoccupied experimental apo crystal (`<= 3.00 Å`, directly on primary or
+    /// corroborated by an unoccupied high-res sibling PDB entry) showed no bound cofactor
+    /// (`partial`: transient/weak reversible substrates cannot be ruled out).
+    ExperimentalHighResApo = 4,
     /// No high-resolution unoccupied experimental apo template was available (`not_evaluated`).
     #[default]
-    UnverifiedOrPredicted = 1,
-    /// High-resolution unoccupied experimental apo crystal (`<= 3.00 Å`) showed no bound cofactor
-    /// (`partial`: transient/weak reversible substrates cannot be ruled out).
-    ExperimentalHighResApo = 2,
+    UnverifiedOrPredicted = 5,
 }
 
-const _: () = assert!(core::mem::size_of::<CofactorApoAuthority>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CofactorApoAuthority>>() == 1);
+const _: () = assert!(core::mem::size_of::<ChainCofactorAuditState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ChainCofactorAuditState>>() == 1);
 
-/// Closed 1-byte excised metal/catalytic active-site conflict state (`A1`, `INV-W9B-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum ExcisedActiveSiteState {
-    #[default]
-    None = 1,
-    Disrupted = 2,
+/// Cohesive per-chain cofactor evidence inputs for [`ChainCofactorAuditState::from_evidence`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ChainCofactorEvidenceInput {
+    pub(crate) has_annotations: bool,
+    pub(crate) has_excised_active_sites: bool,
+    pub(crate) has_biological_holo_template: bool,
+    pub(crate) exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
 }
 
-const _: () = assert!(core::mem::size_of::<ExcisedActiveSiteState>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ExcisedActiveSiteState>>() == 1);
-
-/// Cohesive 2-byte execution context governing complex-level cofactor diagnostic emission
-/// (`A1`, `A8 #2`, `INV-W9B-1`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ComplexCofactorDiagContext {
-    pub(crate) apo_authority: CofactorApoAuthority,
-    pub(crate) excised_active_site: ExcisedActiveSiteState,
-}
-
-const _: () = assert!(core::mem::size_of::<ComplexCofactorDiagContext>() == 2);
-
-impl ComplexCofactorDiagContext {
+impl ChainCofactorAuditState {
     #[inline]
     #[must_use]
-    pub(crate) const fn from_chain_flags(
-        has_cofactor_authority: bool,
-        has_excised_active_sites: bool,
-    ) -> Self {
-        Self {
-            apo_authority: if has_cofactor_authority {
-                CofactorApoAuthority::ExperimentalHighResApo
-            } else {
-                CofactorApoAuthority::UnverifiedOrPredicted
-            },
-            excised_active_site: if has_excised_active_sites {
-                ExcisedActiveSiteState::Disrupted
-            } else {
-                ExcisedActiveSiteState::None
-            },
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn merge(self, other: Self) -> Self {
-        let apo_authority = if matches!(
-            self.apo_authority,
-            CofactorApoAuthority::ExperimentalHighResApo
-        ) || matches!(
-            other.apo_authority,
-            CofactorApoAuthority::ExperimentalHighResApo
-        ) {
-            CofactorApoAuthority::ExperimentalHighResApo
+    pub(crate) const fn from_evidence(inp: ChainCofactorEvidenceInput) -> Self {
+        if inp.has_annotations {
+            Self::Annotated
+        } else if inp.has_excised_active_sites {
+            Self::ExcisedActiveSiteConflict
+        } else if inp.has_biological_holo_template {
+            Self::TruncatedHoloTemplate
+        } else if inp.exp_pdb_authority.has_high_res_apo_authority() {
+            Self::ExperimentalHighResApo
         } else {
-            CofactorApoAuthority::UnverifiedOrPredicted
-        };
-        let excised_active_site =
-            if matches!(self.excised_active_site, ExcisedActiveSiteState::Disrupted)
-                || matches!(other.excised_active_site, ExcisedActiveSiteState::Disrupted)
-            {
-                ExcisedActiveSiteState::Disrupted
-            } else {
-                ExcisedActiveSiteState::None
-            };
-        Self {
-            apo_authority,
-            excised_active_site,
+            Self::UnverifiedOrPredicted
         }
     }
 
     #[inline]
     #[must_use]
     pub(crate) const fn has_experimental_apo_authority(self) -> bool {
-        matches!(
-            self.apo_authority,
-            CofactorApoAuthority::ExperimentalHighResApo
-        )
+        matches!(self, Self::ExperimentalHighResApo)
+    }
+
+    #[inline]
+    #[must_use]
+    const fn skipped_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Annotated | Self::ExcisedActiveSiteConflict => None,
+            Self::TruncatedHoloTemplate => Some(
+                "Experimental holo template contains BioLiP2-filtered cofactor/metal ligand(s) that did not overlap the modeled construct region; apo compatibility cannot be asserted and cofactor requirements were not evaluated.",
+            ),
+            Self::ExperimentalHighResApo => Some(
+                "Experimental high-resolution apo crystal template (<= 3.00 Å, unoccupied pocket) showed no BioLiP2-filtered bound cofactor or metal and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",
+            ),
+            Self::UnverifiedOrPredicted => Some(
+                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected and no high-resolution unoccupied experimental apo crystal was available; cofactor and metal requirements were not evaluated.",
+            ),
+        }
     }
 }
 
 /// Emits complex cofactor supplementation / buffer-stability / substrate / Fe-S / skipped
-/// diagnostics from aggregated complex [`CofactorAnnotationDto`] records into `sink`.
+/// diagnostics from aggregated complex [`CofactorAnnotationDto`] records and per-chain
+/// [`ChainCofactorAuditState`] entries into `sink` (`INV-W12-COFACTOR-SSOT-1`).
 pub(crate) fn emit_complex_cofactor_diagnostics(
     all_annotations: &[CofactorAnnotationDto],
-    ctx: ComplexCofactorDiagContext,
+    chain_states: &[(u32, ChainCofactorAuditState)],
     sink: &mut DiagnosticSink,
 ) {
-    if all_annotations.is_empty() {
-        if ctx.excised_active_site == ExcisedActiveSiteState::Disrupted {
-            // A1 (`INV-W9B-1`): never claim apo-compatibility alongside an excised metal/catalytic
-            // active-site conflict on the same construct.
-            return;
-        }
-        let reason = match ctx.apo_authority {
-            CofactorApoAuthority::ExperimentalHighResApo => {
-                "Experimental high-resolution apo crystal template (<= 3.00 Å, unoccupied pocket) showed no BioLiP2-filtered bound cofactor or metal and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out."
-            }
-            CofactorApoAuthority::UnverifiedOrPredicted => {
-                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected and no high-resolution unoccupied experimental apo crystal was available; cofactor and metal requirements were not evaluated."
-            }
-        };
-        sink.emit_skipped_complex(AuditSkippedCode::CofactorCheckSkipped, reason);
-        return;
+    if !all_annotations.is_empty() {
+        emit_classified_cofactor_diagnostics(all_annotations, sink);
     }
-    emit_classified_cofactor_diagnostics(all_annotations, sink);
+    match chain_states {
+        [] => {
+            if all_annotations.is_empty()
+                && let Some(reason) =
+                    ChainCofactorAuditState::UnverifiedOrPredicted.skipped_reason()
+            {
+                sink.emit_skipped_complex(AuditSkippedCode::CofactorCheckSkipped, reason);
+            }
+        }
+        [(_cid, state)] => {
+            if all_annotations.is_empty()
+                && let Some(reason) = state.skipped_reason()
+            {
+                sink.emit_skipped_complex(AuditSkippedCode::CofactorCheckSkipped, reason);
+            }
+        }
+        multi => {
+            for &(chain_id, state) in multi {
+                if let Some(reason) = state.skipped_reason() {
+                    sink.emit_skipped_chain(
+                        chain_id,
+                        AuditSkippedCode::CofactorCheckSkipped,
+                        reason,
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn emit_classified_cofactor_diagnostics(

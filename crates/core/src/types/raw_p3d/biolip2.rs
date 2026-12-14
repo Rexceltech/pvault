@@ -19,8 +19,9 @@ pub enum CofactorClass {
     /// cofactors (`Zn`, `Fe-S`, `HEM`, `FAD`, `FMN`, `PLP`, `B12`, etc.) — supplement expression media
     /// and omit EDTA for metalloproteins.
     ProstheticMetalOrRedox = 1,
-    /// Folding-essential divalent cations and tight nucleotide fold-stabilizers (`Mg2+`, `Mn2+`,
-    /// `Ca2+`, `GDP`/`GTP`/`GNP`/`GSP`/`GCP`) — supplement lysis and purification buffers to maintain fold stability.
+    /// Folding-essential divalent cations and tight nucleotide fold-stabilizers (`Mg2+`, `Ca2+`,
+    /// interchangeable `Mg2+ / Mn2+` Lewis-acid sites, `GDP`/`GTP`/`GNP`/`GSP`/`GCP`) — supplement
+    /// lysis and purification buffers to maintain fold stability.
     FoldingEssentialLigand = 2,
     /// Endogenous reversible catalytic substrates, co-substrates, nucleotides, and primary metabolites
     /// (`ATP`, `ADP`, `NAD(P)`, `SAM`, `CoA`, `UDP`/`UPG`, `G6P`, etc.) — assay and
@@ -779,13 +780,14 @@ fn is_prosthetic_hint(lower: &str) -> bool {
         || lower.contains("pqq")
         || lower.contains("tetrahydrobiopterin")
         || lower.contains("phosphopantetheine")
+        || ((lower.contains("mn2") || lower.contains("manganese"))
+            && !lower.contains("mg2")
+            && !lower.contains("magnesium"))
 }
 
 fn is_folding_essential_hint(lower: &str) -> bool {
     lower.contains("mg2")
         || lower.contains("magnesium")
-        || lower.contains("mn2")
-        || lower.contains("manganese")
         || lower.contains("ca2")
         || lower.contains("calcium")
         || lower.contains("ef-hand")

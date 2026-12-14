@@ -99,8 +99,9 @@ pub(super) struct ConstructDiffOutcome {
     pub(super) s_msa_count: u16,
     pub(super) unscored_positions: Vec<ConstructPos1>,
     pub(super) events: Vec<ConstructMutationEvent>,
-    pub(super) primary_edit: Option<PrimaryEditCandidate>,
+    pub(super) primary_edit_tracker: PrimaryEditTracker,
     pub(super) disulfide_break_site: Option<DisulfideBreakSite>,
+    pub(super) disulfide_break_individual_score: Option<f32>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -144,6 +145,7 @@ struct DiffAccumulator<'a> {
     primary_edit_tracker: PrimaryEditTracker,
     disulfide_ctx: DisulfideTrackCtx<'a>,
     disulfide_break_site: Option<DisulfideBreakSite>,
+    disulfide_break_individual_score: Option<f32>,
 }
 
 #[derive(Copy, Clone)]
@@ -167,6 +169,26 @@ impl DiffAccumulator<'_> {
         self.primary_edit_tracker.observe(cand);
     }
 
+    fn record_disulfide_break_candidate(
+        &mut self,
+        site: DisulfideBreakSite,
+        score_opt: Option<f32>,
+    ) {
+        let score_finite = score_opt.filter(|s| s.is_finite());
+        let replace = match (
+            self.disulfide_break_site,
+            self.disulfide_break_individual_score,
+        ) {
+            (None, _) => true,
+            (Some(_), None) => score_finite.is_some(),
+            (Some(_), Some(cur)) => score_finite.is_some_and(|s| s < cur),
+        };
+        if replace {
+            self.disulfide_break_site = Some(site);
+            self.disulfide_break_individual_score = score_finite;
+        }
+    }
+
     fn record_substitution(
         &mut self,
         table: &HoistedClusterEpistasisTable,
@@ -183,31 +205,34 @@ impl DiffAccumulator<'_> {
         let disp_pos1 = u16::try_from(q_pos1_disp).unwrap_or(u16::MAX).max(1);
         let disp_pos = ConstructPos1::new(disp_pos1);
         let pos1_opt = u16::try_from(r_idx + 1).ok().and_then(ConstructPos1::new);
-        if let Some(pos1) = pos1_opt {
-            let ev = ConstructMutationEvent::Sub { pos1 };
-            self.events.push(ev);
-            if self.disulfide_break_site.is_none()
-                && self.disulfide_ctx.event_breaks_disulfide(ev)
-                && let Some(pos) = disp_pos
-            {
-                self.disulfide_break_site = Some(DisulfideBreakSite::Sub {
-                    ref_aa,
-                    pos,
-                    cand_aa,
-                });
-            }
-        }
         let col_opt = frame
             .pos_to_col
             .get(r_idx)
             .copied()
             .flatten()
             .filter(|&c| c < table.dms_delta_e.len());
+        let delta_bits_opt = col_opt
+            .map(|col_idx| table.msa_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa));
+        if let Some(pos1) = pos1_opt {
+            let ev = ConstructMutationEvent::Sub { pos1 };
+            self.events.push(ev);
+            if self.disulfide_ctx.event_breaks_disulfide(ev)
+                && let Some(pos) = disp_pos
+            {
+                self.record_disulfide_break_candidate(
+                    DisulfideBreakSite::Sub {
+                        ref_aa,
+                        pos,
+                        cand_aa,
+                    },
+                    delta_bits_opt,
+                );
+            }
+        }
 
-        if let Some(col_idx) = col_opt {
+        if let Some(delta_bits) = delta_bits_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-            let delta_bits = table.msa_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa);
             if let Some(pos) = disp_pos {
                 self.observe_edit(PrimaryEditCandidate::Substitution {
                     ref_aa,
@@ -243,19 +268,21 @@ impl DiffAccumulator<'_> {
         let ev = ConstructMutationEvent::DelSpan { start1, end1 };
         self.events.push(ev);
         let del_span_opt = ConstructSpan1::from_raw_1based(start1.max(1), end1.max(start1.max(1)));
-        if self.disulfide_break_site.is_none()
-            && self.disulfide_ctx.event_breaks_disulfide(ev)
-            && let Some(span) = del_span_opt
-        {
-            self.disulfide_break_site = Some(DisulfideBreakSite::DelSpan { span });
-        }
-
         let any_msa = (start_r..end_r_exclusive)
             .any(|r| frame.pos_to_col.get(r).copied().flatten().is_some());
-        if any_msa {
+        let del_penalty_opt = any_msa.then(|| penalty_hint.unwrap_or(-f32::from(del_len)));
+        if self.disulfide_ctx.event_breaks_disulfide(ev)
+            && let Some(span) = del_span_opt
+        {
+            self.record_disulfide_break_candidate(
+                DisulfideBreakSite::DelSpan { span },
+                del_penalty_opt,
+            );
+        }
+
+        if let Some(penalty) = del_penalty_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(del_len);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-            let penalty = penalty_hint.unwrap_or(-f32::from(del_len));
             if let Some(span) = del_span_opt {
                 self.observe_edit(PrimaryEditCandidate::Indel {
                     kind: PrimaryEditIndelKind::Del { span },
@@ -337,17 +364,15 @@ impl DiffAccumulator<'_> {
     fn into_outcome(mut self) -> ConstructDiffOutcome {
         self.unscored_positions.sort_unstable();
         self.unscored_positions.dedup();
-        let primary_edit = (self.mutated_sites > 0)
-            .then(|| self.primary_edit_tracker.resolve())
-            .flatten();
         ConstructDiffOutcome {
             mutated_sites: self.mutated_sites,
             scored_edit_count: self.scored_edit_count,
             s_msa_count: self.s_msa_count,
             unscored_positions: self.unscored_positions,
             events: self.events,
-            primary_edit,
+            primary_edit_tracker: self.primary_edit_tracker,
             disulfide_break_site: self.disulfide_break_site,
+            disulfide_break_individual_score: self.disulfide_break_individual_score,
         }
     }
 }
@@ -1196,7 +1221,6 @@ fn cassette_only_diff_outcome(cassette_diff: CassetteDiffSummary) -> ConstructDi
             mutated_sites: cassette_diff.mutated_sites,
             unscored_positions: cassette_diff.unscored_positions,
             events: cassette_diff.events,
-            primary_edit: None,
             ..ConstructDiffOutcome::default()
         }
     }

@@ -190,6 +190,7 @@ fn make_synthetic_domain_for_ptm(
         ),
         residue_map: DomainResidueMap::contiguous(0, residues.len()),
         modality: crate::structural_model::Domain3dModality::classify(&template, false),
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
         template: Arc::clone(&template),
         projection: AtomConstructProjection {
             construct_to_atom,

@@ -174,6 +174,7 @@ fn make_projected_domain(
         provenance_segments: Vec::new(),
         per_res_hse: Vec::new(),
         modality,
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     }
 }
 
@@ -515,6 +516,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
         unblended_msa_indep: Some(0.4),
         unblended_msa_total: Some(0.4),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        evo_fallback_skip: None,
     };
     apply_clade_violation_cap_to_fitness_outcome(&mut fitness, &[defect]);
     if let FitnessEvalOutcome::Scored {

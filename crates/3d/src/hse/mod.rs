@@ -16,9 +16,11 @@ mod coord_mode;
 mod cys_matching_and_sasa;
 mod cys_metal;
 mod cys_metal_solver;
+mod disulfide_geom;
 mod dto;
 mod excised_disulfide;
 mod exposure;
+mod first_shell_verify;
 mod fold_authority;
 mod holo_metal;
 mod holo_metal_sg;
@@ -66,6 +68,11 @@ pub use self::cys_metal::{
     max_pairwise_cb_dist_sq, min_cross_knuckle_cb_dist_sq, select_apo_metal_span_3d_atoms,
     valid_apo_metal_tetrad_cb_variance,
 };
+pub use self::disulfide_geom::{
+    CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A, CryoEmTwilightPolicy, CysPairGeometryVerdict,
+    CysPairSeparation, DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A, DISULFIDE_SG_CRYOEM_TWILIGHT_MAX_A,
+    evaluate_cys_pair_geometry,
+};
 pub use self::dto::{
     ApoMetalTrilaterationMode, CysAuditListLimit, CysRedoxState, DISULFIDE_CA_CUTOFF_A,
     DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A, DISULFIDE_CB_SHORT_SEP_MAX_A,
@@ -95,6 +102,9 @@ pub use self::exposure::{
     is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps,
     is_helical_or_sheet_core_with_residues_and_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps,
+};
+pub use self::first_shell_verify::{
+    METAL_FIRST_SHELL_CARBOXYLATE_MAX_A, verify_soft_ch_first_shell_excludes_carboxylates,
 };
 pub use self::fold_authority::{
     GlobularFoldAuthority, MIN_FOLDED_CORE_AA, classify_3d_globular_fold_authority,

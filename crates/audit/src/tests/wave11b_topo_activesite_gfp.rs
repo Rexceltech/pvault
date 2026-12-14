@@ -610,6 +610,7 @@ fn wave11b_buried_gfp_pf01353_excludes_surface_tyg_turn() {
         provenance_segments: Vec::new(),
         per_res_hse,
         modality: Domain3dModality::classify(&tpl, false),
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     };
     let labeled = vec![crate::linkers_orthologs::LabeledDomainSpan {
         span: cspan(1, 80),
@@ -682,6 +683,7 @@ fn make_buried_sy_g_template_and_domain(
         provenance_segments: Vec::new(),
         per_res_hse,
         modality: Domain3dModality::classify(&tpl, false),
+        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
     };
     (tpl, dom)
 }

@@ -859,7 +859,7 @@ fn w1b_req3_canonical_cofactor_dedup_rule3_mofes_and_unverified_wording() {
     let mut cof_diags = DiagnosticSink::new();
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
         &[motif_heme],
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &[],
         &mut cof_diags,
     );
     let cof_flat = flatten_check_emissions(&cof_diags.into_emissions(), &[]);
@@ -2908,11 +2908,7 @@ fn audit_ki09_tora_refutes_bare_pf00384_while_preserving_narg_and_fdng() {
     ];
     let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
         let mut sink = DiagnosticSink::new();
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-            cofs,
-            crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-            &mut sink,
-        );
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(cofs, &[], &mut sink);
         flatten_check_emissions(&sink.into_emissions(), &[])
     };
 
@@ -2992,11 +2988,7 @@ fn audit_ki09_stripped_catalog_fes_and_commutative_merge_lattice() {
 
     let emit_cofs = |cofs: &[CofactorAnnotationDto]| {
         let mut sink = DiagnosticSink::new();
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-            cofs,
-            crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-            &mut sink,
-        );
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(cofs, &[], &mut sink);
         flatten_check_emissions(&sink.into_emissions(), &[])
     };
 

@@ -1095,13 +1095,21 @@ impl ChainVepCache {
         let cofactor_pocket = is_experimental
             .then(|| {
                 let reader = self.p3d_reader.as_deref()?;
-                let chain_id = p3d.chain_id();
+                let rebased =
+                    crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(reader, p3d);
+                if rebased.is_empty() {
+                    return None;
+                }
                 let chain_to_self: Vec<Option<usize>> = (0..p3d.atoms0.len()).map(Some).collect();
-                let track = extract_aa_agnostic_cofactor_pocket(
-                    p3d.atoms0.len(),
-                    reader.chain_ligand_entries_iter(chain_id),
-                    &chain_to_self,
-                );
+                let entries = rebased
+                    .iter()
+                    .map(|e| pvault_core::types::LigandContactEntry {
+                        code: e.code,
+                        chemistry: e.chemistry,
+                        contact_positions: e.contact_positions.as_ref(),
+                    });
+                let track =
+                    extract_aa_agnostic_cofactor_pocket(p3d.atoms0.len(), entries, &chain_to_self);
                 track.has_any_cofactor.then_some(track)
             })
             .flatten();
@@ -3275,6 +3283,7 @@ fn score_single_batch_entry(
                 unscored_positions: Vec::new(),
                 primary_edit: None,
                 disulfide_break_site: None,
+                disulfide_break_individual_score: None,
                 site_annotation: pvault_core::epistasis::BatchSiteAnnotation::default(),
                 delta_mass_da: cand.delta_mass_da,
                 unmodeled_3d_sites: Vec::new(),
@@ -3358,6 +3367,37 @@ fn collect_unmodeled_3d_batch_sites(
         .collect()
 }
 
+fn build_unscored_batch_sub_entry(
+    ctx: &BatchEntrySharedCtx<'_>,
+    cand: BatchCandidateView<'_>,
+    muts: &[(usize, u8)],
+    total_mutated_sites: u16,
+    ultra_viol: u16,
+    unmodeled_3d_sites: Vec<ConstructPos1>,
+    site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
+) -> ConstructBatchRankEntry {
+    let landscape = ctx.inp.landscape;
+    let unscored_positions = collect_sorted_batch_unscored_positions(
+        cand.cassette_edit_positions,
+        ctx.track_span.cargo_offset0,
+        muts.iter().map(|&(p, _)| p),
+    );
+    unscored_batch_rank_entry(UnscoredBatchEntrySpec {
+        construct_idx: cand.construct_idx,
+        construct_label: cand.construct_label,
+        status: BatchVariantStatus::UnscoredOutsideCoverage,
+        mutated_sites: total_mutated_sites,
+        ultraconserved_violations: ultra_viol,
+        unscored_positions,
+        delta_mass_da: cand.delta_mass_da,
+        unmodeled_3d_sites,
+        has_template_mismatch_abstained: muts
+            .iter()
+            .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
+        site_annotation,
+    })
+}
+
 fn score_batch_substitution_entry(
     ctx: &BatchEntrySharedCtx<'_>,
     cand: BatchCandidateView<'_>,
@@ -3392,25 +3432,15 @@ fn score_batch_substitution_entry(
         site_annotation.guards,
         triad_mode,
     ) else {
-        let unscored_positions = collect_sorted_batch_unscored_positions(
-            cand.cassette_edit_positions,
-            ctx.track_span.cargo_offset0,
-            muts.iter().map(|&(p, _)| p),
-        );
-        return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
-            construct_idx: cand.construct_idx,
-            construct_label: cand.construct_label,
-            status: BatchVariantStatus::UnscoredOutsideCoverage,
-            mutated_sites: total_mutated_sites,
-            ultraconserved_violations: ultra_viol,
-            unscored_positions,
-            delta_mass_da: cand.delta_mass_da,
+        return build_unscored_batch_sub_entry(
+            ctx,
+            cand,
+            muts,
+            total_mutated_sites,
+            ultra_viol,
             unmodeled_3d_sites,
-            has_template_mismatch_abstained: muts
-                .iter()
-                .any(|&(p, _)| landscape.is_site_template_mismatch(p)),
             site_annotation,
-        });
+        );
     };
     let unscored_positions = collect_sorted_batch_unscored_positions(
         cand.cassette_edit_positions,
@@ -3432,13 +3462,18 @@ fn score_batch_substitution_entry(
         fitness_source: landscape.fitness_source,
         guards,
     });
-    let primary_edit = select_batch_substitution_primary_edit(
+    let (primary_edit, worst_sub_disulfide) = select_batch_substitution_primary_edit(
         landscape,
         ref_res,
-        ctx.track_span.cargo_offset0,
+        ctx.inp.site_track,
+        ctx.track_span,
         muts,
         &scored,
     );
+    let (disulfide_break_site, disulfide_break_individual_score) = worst_sub_disulfide
+        .map_or((cand.disulfide_break_site, None), |(site, indiv)| {
+            (Some(site), Some(indiv))
+        });
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
         construct_label: cand.construct_label,
@@ -3455,7 +3490,8 @@ fn score_batch_substitution_entry(
         effect_class: Some(effect_class),
         unscored_positions,
         primary_edit,
-        disulfide_break_site: cand.disulfide_break_site,
+        disulfide_break_site,
+        disulfide_break_individual_score,
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
         unmodeled_3d_sites,
@@ -3463,20 +3499,28 @@ fn score_batch_substitution_entry(
     })
 }
 
-/// Selects the canonical `primary_edit` for single- and multi-mutant `ParentAnchored` batch
-/// substitutions (`INV-W4C-PRIMARY-EDIT-4`, `INV-VEP-CALIBRATION-UNITS-1`):
+/// Selects the canonical `primary_edit` and worst individual SS-break substitution (if any) for
+/// single- and multi-mutant `ParentAnchored` batch substitutions (`INV-W4C-PRIMARY-EDIT-4`,
+/// `INV-VEP-CALIBRATION-UNITS-1`, `INV-W12-UNANCHORED-AND-VEP-HONESTY-6`):
 /// - Single substitution: uses the variant's exact unit-homogeneous display score (`struct3d_delta_e`
 ///   in nats under `Pvvep3dOnly`, `delta_e_total` in bits otherwise).
-/// - Multi-mutant (`>= 2` edits): evaluates each individual substitution through
-///   [`PrimaryEditTracker`] so the worst deleterious (or strongest beneficial) individual site is
-///   attributed with exact unit-matched `display_score`.
+/// - Multi-mutant (`>= 2` edits): evaluates each individual substitution through polarity-aware
+///   [`PrimaryEditTracker::resolve_for_combined`] so beneficial multi-mutants (e.g., eGFP
+///   `F64L:S65T`) attribute the strongest positive driver while deleterious multi-mutants attribute
+///   the worst negative driver, AND tracks the worst individual SS-break site with its own single-
+///   edit display score (e.g., TEM-1 `C75A:C121A` -> `C121A` with its own score, never the combined
+///   double-mutant total).
 fn select_batch_substitution_primary_edit(
     landscape: &PvvepProteinLandscape,
     ref_res: &[Residue],
-    cargo_offset0: usize,
+    site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
+    span: SiteTrackFrameSpan,
     muts: &[(usize, u8)],
     combined: &LandscapeSubScore,
-) -> Option<PrimaryEditCandidate> {
+) -> (
+    Option<PrimaryEditCandidate>,
+    Option<(DisulfideBreakSite, f32)>,
+) {
     let style = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
         PrimaryEditSubStyle::Struct3dOnlyNats
     } else {
@@ -3491,20 +3535,39 @@ fn select_batch_substitution_primary_edit(
     };
     if let &[first] = muts {
         let (pos, alt_u8) = first;
-        let pos1 = ConstructPos1::try_from_usize(cargo_offset0 + pos + 1)?;
-        let alt = Residue::from_u8(alt_u8)?;
-        return Some(PrimaryEditCandidate::Substitution {
-            ref_aa: ref_res[pos],
-            pos: pos1,
-            cand_aa: alt,
-            score_bits: combined.delta_e_total,
-            display_score: display_for(combined),
-            style,
-        });
+        let Some(pos1) = ConstructPos1::try_from_usize(span.cargo_offset0 + pos + 1) else {
+            return (None, None);
+        };
+        let Some(alt) = Residue::from_u8(alt_u8) else {
+            return (None, None);
+        };
+        let disp = display_for(combined);
+        let ss_site = lookup_aligned_site_entry(site_track, span, pos1)
+            .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
+            .then_some((
+                DisulfideBreakSite::Sub {
+                    ref_aa: ref_res[pos],
+                    pos: pos1,
+                    cand_aa: alt,
+                },
+                disp,
+            ));
+        return (
+            Some(PrimaryEditCandidate::Substitution {
+                ref_aa: ref_res[pos],
+                pos: pos1,
+                cand_aa: alt,
+                score_bits: combined.delta_e_total,
+                display_score: disp,
+                style,
+            }),
+            ss_site,
+        );
     }
     let mut tracker = PrimaryEditTracker::default();
+    let mut worst_ss: Option<(DisulfideBreakSite, f32, f32)> = None;
     for &(pos, alt_u8) in muts {
-        let Some(pos1) = ConstructPos1::try_from_usize(cargo_offset0 + pos + 1) else {
+        let Some(pos1) = ConstructPos1::try_from_usize(span.cargo_offset0 + pos + 1) else {
             continue;
         };
         let Some(alt) = Residue::from_u8(alt_u8) else {
@@ -3526,16 +3589,35 @@ fn select_batch_substitution_primary_edit(
                 PvvepProteinLandscape::f64_to_clean_f32(f64::from(evo_tot) - f64::from(evo_indep));
             site.delta_e_total = evo_tot;
         }
+        let disp = display_for(&site);
+        if lookup_aligned_site_entry(site_track, span, pos1)
+            .is_some_and(|e| e.flags.contains(Site1dFlags::DISULFIDE))
+        {
+            let cand_ss = DisulfideBreakSite::Sub {
+                ref_aa: ref_res[pos],
+                pos: pos1,
+                cand_aa: alt,
+            };
+            let replace_ss = worst_ss
+                .as_ref()
+                .is_none_or(|(_, prev_bits, _)| site.delta_e_total.total_cmp(prev_bits).is_lt());
+            if replace_ss {
+                worst_ss = Some((cand_ss, site.delta_e_total, disp));
+            }
+        }
         tracker.observe(PrimaryEditCandidate::Substitution {
             ref_aa: ref_res[pos],
             pos: pos1,
             cand_aa: alt,
             score_bits: site.delta_e_total,
-            display_score: display_for(&site),
+            display_score: disp,
             style,
         });
     }
-    tracker.resolve()
+    (
+        tracker.resolve_for_combined(combined.delta_e_total),
+        worst_ss.map(|(s, _, disp)| (s, disp)),
+    )
 }
 
 fn any_indel_event_unmodeled_3d(
@@ -3565,28 +3647,43 @@ fn any_indel_event_unmodeled_3d(
     })
 }
 
-fn select_batch_indel_primary_edit(
-    landscape: &PvvepProteinLandscape,
-    cargo_offset0: usize,
-    subs: &[(usize, u8)],
+struct BatchIndelPrimaryEditInput<'a> {
+    landscape: &'a PvvepProteinLandscape,
+    site_track: Option<&'a pvault_core::epistasis::PerResidue3dSiteTrack>,
+    span: SiteTrackFrameSpan,
+    subs: &'a [(usize, u8)],
     sub_scored_opt: Option<LandscapeSubScore>,
-    gap_edits: &[(usize, usize, Vec<Residue>)],
-    gap_scores: &[f32],
-) -> Option<PrimaryEditCandidate> {
+    gap_edits: &'a [(usize, usize, Vec<Residue>)],
+    gap_scores: &'a [f32],
+    combined_score: f32,
+}
+
+fn select_batch_indel_primary_edit(
+    inp: &BatchIndelPrimaryEditInput<'_>,
+) -> (
+    Option<PrimaryEditCandidate>,
+    Option<(DisulfideBreakSite, f32)>,
+) {
+    let landscape = inp.landscape;
+    let cargo_offset0 = inp.span.cargo_offset0;
     let mut tracker = PrimaryEditTracker::default();
-    if let Some(sub_combined) = sub_scored_opt
-        && let Some(sub_primary) = select_batch_substitution_primary_edit(
+    let mut worst_sub_ss = None;
+    if let Some(sub_combined) = inp.sub_scored_opt {
+        let (sub_primary, sub_ss) = select_batch_substitution_primary_edit(
             landscape,
             &landscape.ref_residues,
-            cargo_offset0,
-            subs,
+            inp.site_track,
+            inp.span,
+            inp.subs,
             &sub_combined,
-        )
-    {
-        tracker.observe(sub_primary);
+        );
+        worst_sub_ss = sub_ss;
+        if let Some(sp) = sub_primary {
+            tracker.observe(sp);
+        }
     }
     for (&(del_start, del_end, ref ins_residues), &gap_bits) in
-        gap_edits.iter().zip(gap_scores.iter())
+        inp.gap_edits.iter().zip(inp.gap_scores.iter())
     {
         if del_end > del_start {
             if let (Ok(start1), Ok(end1)) = (
@@ -3619,7 +3716,10 @@ fn select_batch_indel_primary_edit(
             });
         }
     }
-    tracker.resolve()
+    (
+        tracker.resolve_for_combined(inp.combined_score),
+        worst_sub_ss,
+    )
 }
 
 struct UnscoredIndelEntryInput<'a> {
@@ -3760,8 +3860,9 @@ fn score_batch_indel_with_chromophore_guard(
 
 struct ScoredIndelFinalizeInput<'a> {
     landscape: &'a PvvepProteinLandscape,
+    site_track: Option<&'a pvault_core::epistasis::PerResidue3dSiteTrack>,
+    track_span: SiteTrackFrameSpan,
     cand: BatchCandidateView<'a>,
-    cargo_offset0: usize,
     total_mutated_sites: u16,
     ultra_viol: u16,
     subs: &'a [(usize, u8)],
@@ -3774,8 +3875,9 @@ struct ScoredIndelFinalizeInput<'a> {
 fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> ConstructBatchRankEntry {
     let ScoredIndelFinalizeInput {
         landscape,
+        site_track,
+        track_span,
         cand,
-        cargo_offset0,
         total_mutated_sites,
         ultra_viol,
         subs,
@@ -3784,6 +3886,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         site_annotation,
         unmodeled_3d_sites,
     } = inp;
+    let cargo_offset0 = track_span.cargo_offset0;
     let (unscored_positions, scored_sub_count) = collect_indel_sub_unscored_and_count(
         landscape,
         cargo_offset0,
@@ -3807,14 +3910,21 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         fitness_source: landscape.fitness_source,
         guards,
     });
-    let primary_edit = select_batch_indel_primary_edit(
-        landscape,
-        cargo_offset0,
-        subs,
-        scored.sub_scored,
-        gap_edits,
-        &scored.gap_scores,
-    );
+    let (primary_edit, worst_sub_disulfide) =
+        select_batch_indel_primary_edit(&BatchIndelPrimaryEditInput {
+            landscape,
+            site_track,
+            span: track_span,
+            subs,
+            sub_scored_opt: scored.sub_scored,
+            gap_edits,
+            gap_scores: &scored.gap_scores,
+            combined_score: scored.total_bits,
+        });
+    let (disulfide_break_site, disulfide_break_individual_score) = match worst_sub_disulfide {
+        Some((site, indiv_score)) => (Some(site), Some(indiv_score)),
+        None => (cand.disulfide_break_site, None),
+    };
     scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
         construct_label: cand.construct_label,
@@ -3831,7 +3941,8 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         effect_class: Some(effect_class),
         unscored_positions,
         primary_edit,
-        disulfide_break_site: cand.disulfide_break_site,
+        disulfide_break_site,
+        disulfide_break_individual_score,
         site_annotation,
         delta_mass_da: cand.delta_mass_da,
         unmodeled_3d_sites,
@@ -3895,8 +4006,9 @@ fn score_batch_indel_entry(
     };
     finalize_scored_batch_indel_entry(ScoredIndelFinalizeInput {
         landscape,
+        site_track: ctx.inp.site_track,
+        track_span: ctx.track_span,
         cand,
-        cargo_offset0,
         total_mutated_sites,
         ultra_viol,
         subs: &subs,

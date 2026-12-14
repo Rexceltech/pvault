@@ -3005,11 +3005,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&cof_ch),
     ]);
     assert_eq!(cof_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &cof_agg,
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-        &mut cof_d,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cof_agg, &[], &mut cof_d);
     let cof_flat = flatten_check_emissions(&cof_d.into_emissions(), std::slice::from_ref(&cof_ch));
     let cd = find_code(&cof_flat, AuditObservationCode::CofactorSupplementationHint).expect("cof");
     assert!(
@@ -3032,11 +3028,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
         summary_from_test_chain(&lig_ch),
     ]);
     assert_eq!(lig_agg.len(), 1);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &lig_agg,
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-        &mut lig_d,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&lig_agg, &[], &mut lig_d);
     let lig_flat = flatten_check_emissions(&lig_d.into_emissions(), std::slice::from_ref(&lig_ch));
     assert!(
         lig_flat.is_empty(),
@@ -4043,7 +4035,7 @@ fn phase2_pdb_holo_occupancy_prose_ratio_formatting() {
     let mut sink = DiagnosticSink::new();
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
         &[zn_ok, mg_zero],
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        &[],
         &mut sink,
     );
     let flat = flatten_check_emissions(&sink.into_emissions(), &[]);
@@ -4643,11 +4635,7 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
         CofactorProvenance::Geometry3d,
         false,
     )];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &geo_only,
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-        &mut sink_geo,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&geo_only, &[], &mut sink_geo);
     let d_geo = sink_geo.into_emissions();
     let geo_msg = &d_geo
         .iter()
@@ -4683,11 +4671,7 @@ fn wave3c_part3_hygiene_cofactor_clade_idr_cytosolic_and_organelle_rollup() {
             false,
         ),
     ];
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &mix,
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-        &mut sink_mix,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&mix, &[], &mut sink_mix);
     let d_mix = sink_mix.into_emissions();
     let mix_msg = &d_mix
         .iter()
@@ -5346,7 +5330,7 @@ fn make_req5_summary(
         interchain_disulfide_cys_count: 0,
         pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
-        cofactor_diag_ctx: crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
+        cofactor_audit_state: crate::diagnostics::multimer::ChainCofactorAuditState::default(),
     }
 }
 

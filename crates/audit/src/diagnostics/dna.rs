@@ -209,3 +209,79 @@ pub(crate) fn emit_dna_synthesis_hazard_diagnostics(
         }
     }
 }
+
+/// Post-partition DNA readiness reconciler (`INV-W12-DNA-READINESS-HONESTY-8`,
+/// `INV-AUDIT-WRITEONLY-SINK-1`, `INV-W9-DNA-FINALIZER-10`).
+///
+/// Inspects strictly the immutable finalized `conflicts` slice (never reading back a live
+/// `DiagnosticSink`): whenever any chain has `>= 1` active non-DNA biological conflict (matched
+/// transitively across `chain_id`, `chain_ids`, `identical_to_chain_id`, or complex-scoped
+/// biological conflicts), forces `opt.after_qc.synthesis_ready = false` while keeping the emitted
+/// optimized DNA/primers intact and emits a concise `DNA_BIOLOGICAL_CONFLICT_CAVEAT` observation.
+pub(crate) fn reconcile_dna_readiness_against_biological_conflicts(
+    dna_report: &mut ConstructDnaReportDto,
+    report_chains: &[ChainViabilityDto],
+    conflicts: &[crate::dto::AuditConflictDto],
+    sink: &mut DiagnosticSink,
+) {
+    if conflicts.is_empty() {
+        return;
+    }
+    for ch in &mut dna_report.chains {
+        let Some(ref mut opt) = ch.optimization else {
+            continue;
+        };
+        let chain_id = ch.chain_id;
+        let chain_meta = report_chains.iter().find(|c| c.chain_id == chain_id);
+        let is_homomer_copy = chain_meta.is_some_and(|c| c.identical_to_chain_id.is_some());
+        let rep_id = chain_meta
+            .and_then(|c| c.identical_to_chain_id)
+            .unwrap_or(chain_id);
+
+        let mut bio_codes: Vec<&'static str> = Vec::new();
+        for c in conflicts {
+            if matches!(
+                c.code,
+                AuditConflictCode::DnaMissingStartCodon
+                    | AuditConflictCode::DnaSynthesisHazardUnresolved
+            ) {
+                continue;
+            }
+            let applies = c.affects_chain(chain_id)
+                || c.affects_chain(rep_id)
+                || (c.chain_id.is_none() && c.chain_ids.is_empty());
+            if applies {
+                let code_str = c.code.as_str();
+                if !bio_codes.contains(&code_str) {
+                    bio_codes.push(code_str);
+                }
+            }
+        }
+        if bio_codes.is_empty() {
+            continue;
+        }
+        let oligo_qc_ready = opt.after_qc.synthesis_ready;
+        opt.after_qc.synthesis_ready = false;
+        if !is_homomer_copy {
+            let qc_note = if oligo_qc_ready {
+                "Oligo synthesis QC passed, but `synthesis_ready` is forced false due to active biological construct conflict(s)"
+            } else {
+                "DNA `synthesis_ready` is blocked by both oligo QC and active biological construct conflict(s)"
+            };
+            let mut obs = crate::dto::AuditObservationDto::for_chain(
+                chain_id,
+                Vec::new(),
+                crate::diagnostics::AuditObservationCode::DnaBiologicalConflictCaveat,
+                format!(
+                    "{qc_note} on chain '{}': {}. Optimized DNA is still emitted for inspection; resolve biological conflicts before ordering.",
+                    ch.header,
+                    bio_codes.join(", ")
+                ),
+            );
+            if let Some(ids) = collect_homomer_affected_ids(chain_id, report_chains) {
+                obs = obs.with_chain_ids(ids);
+            }
+            sink.emit_observation(obs);
+        }
+    }
+}

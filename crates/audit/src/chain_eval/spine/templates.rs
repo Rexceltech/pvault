@@ -206,7 +206,7 @@ fn compute_template_rank_key(
         .resolved_3d
         .structure_source
         .is_some_and(StructureSource::is_experimental);
-    let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.atoms0.len());
+    let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, p3d_ctx.unsliced_atom_len());
     let aligned_aa = u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX);
     let base = TemplateRankKey::from_precomputed_3d(
         p3d_ctx,
@@ -394,6 +394,13 @@ fn for_each_accession_join_chain(
     }
 }
 
+/// Proper chimeric sub-range slice descriptor from a `.p3djoin` entry (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct P3dJoinSliceSpec {
+    chain_start_0based: u16,
+    chain_atom_len: u16,
+}
+
 /// Unpinned experimental template promotion candidates partitioned into certified
 /// (`.p3djoin` / Stage-5 homology-verified) vs. unverified `ByAccession` fallback lists.
 /// Candidate pair separating best-first heuristic ordering (`sort_key`) from a strict mathematical
@@ -401,6 +408,7 @@ fn for_each_accession_join_chain(
 #[derive(Copy, Clone)]
 struct RankedExpCandidate {
     cid: P3dChainId,
+    join_slice: Option<P3dJoinSliceSpec>,
     sort_key: TemplateRankKey,
     lb_key: TemplateRankKey,
 }
@@ -671,6 +679,7 @@ struct ExpCoverageEstimate {
     explicit_aligned_aa: Option<u16>,
     explicit_cov: Option<u8>,
     explicit_cov_target: Option<u8>,
+    join_slice: Option<P3dJoinSliceSpec>,
 }
 
 /// Ordering invariant of a candidate slice passed into `promote_best_experimental_candidate`.
@@ -707,6 +716,9 @@ struct ProjectionCovMemo {
 
 impl ProjectionCovMemo {
     fn lookup(&self, loaded: &PrecomputedCluster3d) -> Option<ProjectedIdentityCoverage> {
+        if loaded.is_subrange_sliced() {
+            return None;
+        }
         let atoms_len = loaded.atoms0.len();
         let active_full = loaded.active_3d_residues();
         let active_seq = &active_full[..atoms_len.min(active_full.len())];
@@ -724,7 +736,8 @@ impl ProjectionCovMemo {
     }
 
     fn record(&mut self, loaded: &PrecomputedCluster3d, cov: ProjectedIdentityCoverage) {
-        if self.entries.len() >= MAX_EXP_PROMOTION_CANDIDATES_WT_SEEK {
+        if loaded.is_subrange_sliced() || self.entries.len() >= MAX_EXP_PROMOTION_CANDIDATES_WT_SEEK
+        {
             return;
         }
         let atoms_len = loaded.atoms0.len();
@@ -758,7 +771,11 @@ fn push_exp_cid_candidate(
     cid: P3dChainId,
     mode: ExpCandidatePushMode,
 ) {
-    if Some(cid) == ctx.incumbent_cid {
+    let join_slice = match mode {
+        ExpCandidatePushMode::Certified(est) => est.join_slice,
+        ExpCandidatePushMode::UnverifiedPruned { .. } => None,
+    };
+    if Some(cid) == ctx.incumbent_cid && join_slice.is_none() {
         return;
     }
     let c_idx = cid.get() as usize;
@@ -770,16 +787,18 @@ fn push_exp_cid_candidate(
     {
         return;
     }
-    let span_len = ctx.p3d_view.chains().get(c_idx).map_or(0, |e| e.span_len);
+    let raw_span_len = ctx.p3d_view.chains().get(c_idx).map_or(0, |e| e.span_len);
+    let effective_span_len = join_slice.map_or(raw_span_len, |s| s.chain_atom_len);
     let construct_len_u32 = u32::try_from(ctx.construct_len).unwrap_or(u32::MAX);
     let construct_len_u16 = u16::try_from(ctx.construct_len).unwrap_or(u16::MAX);
-    let lb_aligned_aa = span_len.min(construct_len_u16);
-    let lb_eff_cov = optimistic_exp_cov_pct(span_len, ctx.construct_len, ctx.sp_cleavage_pos);
+    let lb_aligned_aa = effective_span_len.min(construct_len_u16);
+    let lb_eff_cov =
+        optimistic_exp_cov_pct(effective_span_len, ctx.construct_len, ctx.sp_cleavage_pos);
     let lb_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
-        u32::from(span_len),
-        construct_len_u32,
+        u32::from(raw_span_len),
+        construct_len_u32.min(u32::from(effective_span_len)),
     );
-    let (sort_key, lb_key) = match mode {
+    let (sort_key, mut lb_key) = match mode {
         ExpCandidatePushMode::Certified(est) => {
             let sort_aligned = est.explicit_aligned_aa.unwrap_or(lb_aligned_aa);
             let sort_key = TemplateRankKey::from_p3d_chain_in_view(
@@ -827,8 +846,16 @@ fn push_exp_cid_candidate(
             (lb_key, lb_key)
         }
     };
+    // INV-W12-DISULFIDE-SSOT-TWILIGHT-3 (`P0-3a`): slicing a chimeric PDB chain recomputes
+    // per-slice mean B-factor (`recompute_sliced_quality()`), which can improve
+    // `secondary_quality_key` relative to the unsliced `.p3d` header; zero it on `lb_key` so
+    // branch-and-bound lower-bound soundness (`lb_key <= exact_key`) holds unconditionally.
+    if join_slice.is_some() {
+        lb_key.secondary_quality_key = 0;
+    }
     dst.push(RankedExpCandidate {
         cid,
+        join_slice,
         sort_key,
         lb_key,
     });
@@ -895,8 +922,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut certified,
         );
 
-        certified.sort_unstable_by_key(|c| (c.cid.get(), c.sort_key));
-        certified.dedup_by_key(|c| c.cid);
+        certified.sort_unstable_by_key(|c| (c.cid.get(), c.join_slice, c.sort_key));
+        certified.dedup_by_key(|c| (c.cid, c.join_slice));
 
         let mut inc_sec_acc: Option<&str> = None;
         if let Some(inc) = incumbent {
@@ -997,6 +1024,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         explicit_aligned_aa: None,
                         explicit_cov: None,
                         explicit_cov_target: None,
+                        join_slice: None,
                     }),
                 );
             },
@@ -1013,6 +1041,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             let span_len = chains
                 .get(e.chain_id.get() as usize)
                 .map_or(e.chain_atom_len, |c| c.span_len);
+            let join_slice = (e.chain_atom_len > 0
+                && e.chain_atom_len < span_len
+                && usize::from(e.chain_start_0based).saturating_add(usize::from(e.chain_atom_len))
+                    <= usize::from(span_len))
+            .then_some(P3dJoinSliceSpec {
+                chain_start_0based: e.chain_start_0based,
+                chain_atom_len: e.chain_atom_len,
+            });
             let est_cov_target = pvault_query::service::structure3d::optimistic_target_cov_pct(
                 u32::from(span_len),
                 u32::from(e.chain_atom_len),
@@ -1026,6 +1062,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     explicit_aligned_aa: Some(e.chain_atom_len.min(construct_len_u16)),
                     explicit_cov: Some(est_cov),
                     explicit_cov_target: Some(est_cov_target),
+                    join_slice,
                 }),
             );
         });
@@ -1080,6 +1117,7 @@ fn push_structural_hit_exp_candidates(
         lb_key.neg_tm_milli = u16::MAX;
         certified.push(RankedExpCandidate {
             cid,
+            join_slice: None,
             sort_key,
             lb_key,
         });
@@ -1308,6 +1346,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             if order == ExpCandidateOrder::ByLowerBound
+                && cand.join_slice.is_none()
                 && let Some(bk) = state.best_key
                 && can_apply_identity_mismatch_prefilter(cand.lb_key, bk)
                 && packed_chain_exceeds_identity_mismatch_budget(
@@ -1321,11 +1360,24 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             inspected += 1;
-            if is_unmodeled_or_low_complexity_p3d_chain_with_table(packed_table.as_ref(), cand.cid)
+            if cand.join_slice.is_none()
+                && is_unmodeled_or_low_complexity_p3d_chain_with_table(
+                    packed_table.as_ref(),
+                    cand.cid,
+                )
             {
                 continue;
             }
-            let Some(loaded) = self.load_p3d_chain_as_precomputed(cand.cid) else {
+            let loaded_opt = if let Some(s) = cand.join_slice {
+                self.load_p3d_chain_sliced_as_precomputed(
+                    cand.cid,
+                    s.chain_start_0based,
+                    s.chain_atom_len,
+                )
+            } else {
+                self.load_p3d_chain_as_precomputed(cand.cid)
+            };
+            let Some(loaded) = loaded_opt else {
                 continue;
             };
             let best_primary_is_exp = state.best_primary.as_ref().is_some_and(|prev| {
@@ -1493,7 +1545,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             return true;
         }
-        false
+        // Trigger 4 (`INV-W12-NMR-AFDB-IDP-CROSSCHECK-5`): Experimental NMR / bound-state
+        // templates (`resolution_angstroms.is_none()`, e.g., α-synuclein `1XQ8_A` on SDS micelles)
+        // cross-check unbound AFDB `pLDDT` with zero extra disk I/O on X-ray / cryo-EM / AFDB chains.
+        primary.resolved_3d.resolution_angstroms.is_none()
     }
 
     fn resolve_parallel_predicted_afdb_track(

@@ -163,7 +163,9 @@ pub(super) fn seed_phase_c_p3d_cache(
         return cache;
     };
     for entry in cat.entries.iter().flatten() {
-        if let Some(arc) = entry.dual_track.primary_3d.as_ref() {
+        if let Some(arc) = entry.dual_track.primary_3d.as_ref()
+            && !arc.is_subrange_sliced()
+        {
             cache
                 .entry(PrecomputedCluster3d::chain_id(arc))
                 .or_insert_with(|| std::sync::Arc::clone(arc));
@@ -528,7 +530,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let eff_cov = cov.effective_cov_pct(true);
-            let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, arc.atoms0.len());
+            let cov_target_pct = exact_target_cov_pct(cov.aligned_pairs, arc.unsliced_atom_len());
             let aligned_aa = u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX);
             let pct_id_1d = cov.pct_id_1d;
             let base_key = TemplateRankKey::from_precomputed_3d(
@@ -598,11 +600,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) else {
             return;
         };
-        if resolved
-            .primary_3d
-            .as_deref()
-            .is_some_and(|inc| PrecomputedCluster3d::chain_id(inc) == best.target.source_cid)
-        {
+        if resolved.primary_3d.as_deref().is_some_and(|inc| {
+            !inc.is_subrange_sliced()
+                && PrecomputedCluster3d::chain_id(inc) == best.target.source_cid
+        }) {
             return;
         }
         if !self.should_promote_solved_template(
@@ -662,7 +663,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .structure_source
             .is_some_and(StructureSource::is_experimental);
         let inc_eff_cov = inc_cov.effective_cov_pct(inc_is_exp);
-        let inc_cov_target_pct = exact_target_cov_pct(inc_cov.aligned_pairs, inc.atoms0.len());
+        let inc_cov_target_pct =
+            exact_target_cov_pct(inc_cov.aligned_pairs, inc.unsliced_atom_len());
         let inc_aligned_aa = u16::try_from(inc_cov.aligned_pairs).unwrap_or(u16::MAX);
         let policy = self.template_ranking_policy(monomer_pref);
         let p3d_view = self.structure_vault().map(|p| p.index_view());

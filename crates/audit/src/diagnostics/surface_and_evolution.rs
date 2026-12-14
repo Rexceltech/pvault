@@ -544,6 +544,31 @@ fn append_long_unmodeled_3d_spans_obs(chain: &ChainViabilityDto, out: &mut Diagn
     ));
 }
 
+fn append_nmr_bound_state_afdb_idp_obs(
+    chain: &ChainViabilityDto,
+    idp: Option<crate::structural_model::NmrBoundStateAfdbIdpSummary>,
+    out: &mut DiagnosticSink,
+) {
+    let Some(summary) = idp else {
+        return;
+    };
+    let tpl = chain
+        .surface_audit
+        .as_ref()
+        .and_then(|s| s.template_accession.as_deref())
+        .or(chain.primary_template.as_deref())
+        .unwrap_or("NMR template");
+    out.emit_observation(AuditObservationDto::for_chain(
+        chain.chain_id,
+        Vec::new(),
+        AuditObservationCode::LongUnmodeledOrDisordered3d,
+        format!(
+            "Experimental NMR / bound-state template ({tpl}) induces folding on a predicted monomeric intrinsically disordered protein (unbound AFDB model mean pLDDT {}, {}% of {} aligned residues with pLDDT < 70); in solution without micelles/membranes or binding partners the construct is predominantly disordered.",
+            summary.mean_plddt, summary.disordered_pct, summary.total_aligned_aa,
+        ),
+    ));
+}
+
 fn append_truncated_globular_domain_conflict(
     chain: &ChainViabilityDto,
     completeness: crate::chain_eval::DomainCompleteness,
@@ -688,6 +713,16 @@ fn append_excised_metal_or_catalytic_site_conflict(
                 entry.total_donors
             );
         }
+        ExcisedActiveSiteKind::HoloProstheticCofactor => {
+            let _ = write!(
+                buf,
+                "{} prosthetic cofactor pocket in {} ({}/{} pocket contacts retained)",
+                entry.site_label,
+                entry.template_accession,
+                entry.retained_donors,
+                entry.total_donors
+            );
+        }
         ExcisedActiveSiteKind::CatalyticMotif => {
             let _ = write!(
                 buf,
@@ -736,6 +771,7 @@ fn append_chain_3d_surface_diagnostics(
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
     append_exposed_free_cysteine_3d_obs(chain, view, out);
     append_long_unmodeled_3d_spans_obs(chain, out);
+    append_nmr_bound_state_afdb_idp_obs(chain, slice.nmr_afdb_idp_summary, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);
     if view.sidechain_guard.is_guarded() {
         append_low_res_sidechain_surface_skipped(slice, view, out);
@@ -1324,6 +1360,7 @@ fn append_scored_fitness_outcome_diagnostic(
     summary: &pvault_core::epistasis::ConstructFitnessSummary,
     verdict: FitnessVerdict,
     reference: &ReferenceAnchor,
+    evo_fallback_skip: Option<&crate::chain_eval::outcomes::EvoTo3dFallbackReason>,
     out: &mut DiagnosticSink,
 ) {
     if verdict == FitnessVerdict::DeleteriousWarning
@@ -1344,6 +1381,27 @@ fn append_scored_fitness_outcome_diagnostic(
             ),
         );
     }
+    if let Some(reason) = evo_fallback_skip {
+        let detail = match reason {
+            crate::chain_eval::outcomes::EvoTo3dFallbackReason::LowAlignedIdentity {
+                aligned_pct_id,
+                ref_label,
+            } => format!(
+                "Evolutionary MSA ΔE scoring abstained despite deep clade homology (aligned identity to {ref_label} is {aligned_pct_id:.1}% < 90.0%); mutational fitness fell back to 3D-only structural stability (pvvep_3d_only)."
+            ),
+            crate::chain_eval::outcomes::EvoTo3dFallbackReason::LowAlignedCoverage {
+                aligned_cov_pct,
+                ref_label,
+            } => format!(
+                "Evolutionary MSA ΔE scoring abstained despite deep clade homology (aligned mature-cargo coverage to {ref_label} is {aligned_cov_pct:.1}% < 75.0%); mutational fitness fell back to 3D-only structural stability (pvvep_3d_only)."
+            ),
+        };
+        out.emit_skipped_chain(
+            chain.chain_id,
+            AuditSkippedCode::EpistasisFitnessSkipped,
+            detail,
+        );
+    }
 }
 
 pub(crate) fn append_fitness_outcome_diagnostic(
@@ -1359,8 +1417,16 @@ pub(crate) fn append_fitness_outcome_diagnostic(
             summary,
             verdict,
             reference,
+            evo_fallback_skip,
             ..
-        } => append_scored_fitness_outcome_diagnostic(chain, summary, *verdict, reference, out),
+        } => append_scored_fitness_outcome_diagnostic(
+            chain,
+            summary,
+            *verdict,
+            reference,
+            evo_fallback_skip.as_ref(),
+            out,
+        ),
         FitnessEvalOutcome::ExplicitParentMismatch(kind) => {
             let msg = format_explicit_parent_mismatch_message(kind);
             out.emit_observation(AuditObservationDto::for_chain(

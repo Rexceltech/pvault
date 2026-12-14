@@ -2055,11 +2055,7 @@ fn pr3_singleton_neff_skips_and_fes_substrate_diags() {
     let cofs = crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&[
         summary_from_test_chain(&fes_chain),
     ]);
-    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-        &cofs,
-        crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-        &mut out_diags,
-    );
+    crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofs, &[], &mut out_diags);
     let flat_out = flatten_check_emissions(
         &out_diags.into_emissions(),
         std::slice::from_ref(&fes_chain),
@@ -2320,11 +2316,7 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
         let mut diags = DiagnosticSink::new();
         let cofs =
             crate::AuditSvc::<LocalMmapStorage>::collect_complex_cofactors_aggregated(&summaries);
-        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(
-            &cofs,
-            crate::diagnostics::multimer::ComplexCofactorDiagContext::default(),
-            &mut diags,
-        );
+        crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cofs, &[], &mut diags);
         (cofs, flatten_check_emissions(&diags.into_emissions(), &[]))
     };
 
@@ -3019,6 +3011,7 @@ fn eval_cytosolic_surface_cys_diags(
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
+            ambiguous_cryoem_disulfide_cys_count: 0,
             total_mature_cys_count: u16::try_from(seq.iter().filter(|&&r| r == Residue::C).count())
                 .unwrap_or(u16::MAX),
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
@@ -4684,6 +4677,7 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         has_resolved_3d_template: true,
         effective_vep_len: 2527,
+        nmr_afdb_idp_summary: None,
         excised_active_sites: &[],
     })
     .into_emissions();
@@ -4778,6 +4772,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: true,
             effective_vep_len: 82,
+            nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })
         .into_emissions();

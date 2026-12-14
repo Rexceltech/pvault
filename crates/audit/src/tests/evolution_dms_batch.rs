@@ -406,9 +406,9 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         acc_fitness,
         unanchored_guard: FitnessUnanchoredGuard {
             anchoring,
+            authority: crate::chain_eval::UnanchoredMatchAuthority::CentroidFallback,
             violation_cap: FitnessViolationSeverityCap::None,
-            has_unanchored_impossible_site: false,
-            has_unanchored_ultraconserved_deletion: has_del,
+            escalation: crate::chain_eval::UnanchoredDefectEscalation::from_flags(has_del, false),
         },
     };
     for mode in [
@@ -1643,9 +1643,9 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
             acc_fitness: acc,
             unanchored_guard: FitnessUnanchoredGuard {
                 anchoring: FitnessAnchoringMode::ExplicitParent,
+                authority: crate::chain_eval::UnanchoredMatchAuthority::ExactOrExplicitAnchor,
                 violation_cap: cap,
-                has_unanchored_impossible_site: false,
-                has_unanchored_ultraconserved_deletion: false,
+                escalation: crate::chain_eval::UnanchoredDefectEscalation::None,
             },
             explicit_parent: None,
             mature_view: None,
@@ -1815,6 +1815,7 @@ fn make_tradeoff_fit(
         unblended_msa_indep: None,
         unblended_msa_total: None,
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        evo_fallback_skip: None,
     }
 }
 
@@ -6387,6 +6388,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         unblended_msa_indep: Some(0.0),
         unblended_msa_total: Some(0.0),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        evo_fallback_skip: None,
     };
     let has_destab_obs = |outcome: &FitnessEvalOutcome| {
         let mut sink = DiagnosticSink::default();
@@ -6462,6 +6464,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         unblended_msa_indep: Some(0.0),
         unblended_msa_total: Some(0.0),
         stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards::EMPTY,
+        evo_fallback_skip: None,
     };
     assert!(!has_destab_obs(&desync));
 }

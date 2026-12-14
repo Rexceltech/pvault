@@ -1,7 +1,7 @@
-//! Single-Pass `PVTOPO01 v2` Spine Topology Cache, `eval_chain` Frame Rebasing, and
-//! Interval-Scoped `PVTOPO01 v2 + RM-177` 3D Slab Hybrid (`pvault_audit::chain_eval::pvtopo`,
+//! Single-Pass `PVTOPO01 v3` Spine Topology Cache, `eval_chain` Frame Rebasing, and
+//! Interval-Scoped `PVTOPO01 v3 + RM-177` 3D Slab Hybrid (`pvault_audit::chain_eval::pvtopo`,
 //! `INV-TOPO-SINGLE-PASS-SPINE-1`, `INV-TOPO-MSA-PARITY-1`, `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`,
-//! `INV-W3-CLEAVAGE-CROP-SSOT-6`, `INV-SEAM-4`).
+//! `INV-W3-CLEAVAGE-CROP-SSOT-6`, `INV-SEAM-4`, `INV-W12-PVTOPO-TRANSIT-GATE-4`).
 
 use super::PrecomputedChainSpine;
 use super::spine::{Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment};
@@ -34,13 +34,13 @@ use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::taxonomy::TaxPvtaxView;
 
-/// Minimum chain length (`19 aa`) required to execute `PVTOPO01 v2` safely without short-peptide artifacts.
+/// Minimum chain length (`19 aa`) required to execute `PVTOPO01 v3` safely without short-peptide artifacts.
 pub(crate) const MIN_PVTOPO_SEQ_LEN: usize = 19;
 
 /// Maximum prefix length (`70 aa`) stored for exact CRF per-position Sec/SPI cleavage marginals.
 const MAX_PVTOPO_SP_MARGINAL_PREFIX: usize = 70;
 
-/// Minimum fraction (`70%`) of a `PVTOPO01 v2` TM/OMP span that MUST be modeled in a `Soluble`
+/// Minimum fraction (`70%`) of a `PVTOPO01 v3` TM/OMP span that MUST be modeled in a `Soluble`
 /// `RM-177` 3D template before `RM-177` may refute that span (protecting unmodeled C-terminal TM
 /// anchors on partial ectodomain crystal structures).
 const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
@@ -50,11 +50,70 @@ const RM177_SOLUBLE_REFUTATION_MIN_MODELED_PCT: usize = 70;
 /// (`INV-W11-SP-POSTERIOR-SSOT-2`).
 pub(crate) const SP_HARD_CONFLICT_MIN_POSTERIOR: f32 = 0.50;
 
-/// Minimum calibrated `PVTOPO01 v2` orientation posterior probability (`0.85`, Chow 1970 optimal
+/// Minimum calibrated `PVTOPO01 v3` orientation posterior probability (`0.85`, Chow 1970 optimal
 /// reject option) required to commit `CytosolicInside` or `LumenalOrPeriplasmicOutside` when
 /// neither an active `Sec/SPI` signal peptide nor verified 3D structural disulfide sidedness
 /// anchors membrane orientation (`INV-W11B-TOPO-SIDEDNESS-1`).
 pub(crate) const PVTOPO_ORIENTATION_MIN_CONFIDENCE: f32 = 0.85;
+
+/// Minimum overlap (`10 aa`) with a resolved experimental 3D globular core or mapped Pfam domain
+/// sufficient to refute an erroneous `PVTOPO01 v3` organelle transit peptide (`cTP`/`mTP`)
+/// (`INV-W12-PVTOPO-TRANSIT-GATE-4`).
+const ORGANELLE_TRANSIT_CORE_OVERLAP_MIN_AA: usize = 10;
+
+/// Closed Stage-1 structural sanity verdict for `PVTOPO01 v3` organelle transit peptides
+/// (`mTP`/`cTP`), computed once in `cargo_chain` coordinates and shared identically across Stage 1
+/// and Stage 4 (`INV-W12-PVTOPO-TRANSIT-GATE-4`, `INV-W3-FORWARD-DAG-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OrganelleTransitVerdict {
+    /// Accepted organelle transit peptide span (`mTP` or `cTP`) in `cargo_chain` coordinates.
+    Accepted {
+        kind: TopoSortingKind,
+        span: ConstructSpan1,
+    },
+    /// Suppressed because the predicted transit span substantially overlaps a resolved experimental
+    /// 3D globular core (`>= 10 aa` or `>= 25%`), overlaps a mapped Pfam domain (`>= 10 aa` or
+    /// `>= 25%`), or contains a catalytic Selenocysteine (`Sec`) residue (e.g., GPX1 `cTP 1..=75`).
+    SuppressedByCoreOverlap,
+    /// Suppressed because `PVTOPO01 v3` predicted a plant chloroplast transit peptide (`cTP`) on a
+    /// natively non-plant organism (`Metazoa`, `Fungi`, `Bacteria`, `Archaea`) lacking plastid /
+    /// chloroplast compartment hints (strictly decoupled from heterologous `ExpressionHost`).
+    SuppressedByNonPlantTaxonomy,
+    /// No `mTP`/`cTP` sorting signal predicted by `PVTOPO01 v3`.
+    #[default]
+    None,
+}
+
+impl OrganelleTransitVerdict {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn accepted_span(self) -> Option<ConstructSpan1> {
+        match self {
+            Self::Accepted { span, .. } => Some(span),
+            Self::SuppressedByCoreOverlap | Self::SuppressedByNonPlantTaxonomy | Self::None => None,
+        }
+    }
+}
+
+/// Read-only Stage-1 evidence bundle (`cargo_chain` coordinates) governing
+/// [`PvTopoSpineCache::evaluate_organelle_transit_verdict`] (`INV-W12-PVTOPO-TRANSIT-GATE-4`).
+pub(crate) struct OrganelleTransitGateCtx<'a> {
+    pub(crate) taxonomic_kingdom: super::biology::TaxonomicKingdom,
+    pub(crate) compartment_hints: &'a [String],
+    pub(crate) experimental_modeled_proj: Option<&'a crate::projection::AtomConstructProjection>,
+    pub(crate) pfam_domain_spans: &'a [ConstructSpan1],
+    pub(crate) selenocysteine_positions: &'a [pvault_core::types::ConstructPos1],
+}
+
+fn has_plastid_or_chloroplast_hint(hints: &[String]) -> bool {
+    hints.iter().any(|h| {
+        let lower = h.to_ascii_lowercase();
+        lower.contains("chloroplast")
+            || lower.contains("plastid")
+            || lower.contains("thylakoid")
+            || lower.contains("stroma")
+    })
+}
 
 /// Closed 1-byte physical sidedness anchor derived from verified Stage-3 3D structural disulfide
 /// pairs strictly outside `TransmembraneHelix` spans (`INV-W11B-TOPO-SIDEDNESS-1`,
@@ -236,7 +295,7 @@ impl OrientationPosteriorQ8 {
     }
 }
 
-/// Single-authority Stage-1 gate for `PVTOPO01 v2` `Sec/SPI` predictions: accepts
+/// Single-authority Stage-1 gate for `PVTOPO01 v3` `Sec/SPI` predictions: accepts
 /// `TopoSortingKind::SecSpi` strictly when the calibrated N-terminal marginal posterior
 /// `p_sec_spi` is finite and `>= SP_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`), preventing
 /// low-confidence Viterbi `SecSpi` artifacts (`p < 0.50`, e.g., tandem GFP) from leaking into
@@ -256,10 +315,10 @@ pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<
         .then_some(sig.cleavage_end0)
 }
 
-/// Minimum overlap (`5 aa`) for an `RM-177` `AlphaTm` slab span to govern a `PVTOPO01 v2` span.
+/// Minimum overlap (`5 aa`) for an `RM-177` `AlphaTm` slab span to govern a `PVTOPO01 v3` span.
 const RM177_SPAN_OVERLAP_MIN_AA: u16 = 5;
 
-/// Lightweight 1D `PVTOPO01 v2` leader summary evaluated on `expressed_chain` whenever
+/// Lightweight 1D `PVTOPO01 v3` leader summary evaluated on `expressed_chain` whenever
 /// `expressed_chain.residues != eval_chain.residues` (e.g., N-terminal built-in fusions such as
 /// `MBP-TEV-SP-Cargo`, `MalE-MBP-TEV-GPX4`, `IgK-Fc-Cargo`; `INV-SEAM-4`).
 #[derive(Clone, Debug, PartialEq)]
@@ -297,7 +356,7 @@ impl ExpressedLeaderPvTopoSummary {
     }
 }
 
-/// Single-pass `eval_chain`-aligned `PVTOPO01 v2` topology & sorting-signal cache stored on
+/// Single-pass `eval_chain`-aligned `PVTOPO01 v3` topology & sorting-signal cache stored on
 /// [`PrecomputedChainSpine`] (`INV-TOPO-SINGLE-PASS-SPINE-1`).
 ///
 /// Computed at most once per unique full-length chain inside `build_fresh_chain_spine`, rebased
@@ -452,7 +511,7 @@ impl PvTopoSpineCache {
         self.cleavage_end0.is_some()
     }
 
-    /// Returns `true` iff `PVTOPO01 v2` predicted a prokaryotic `Sec/SPII` lipoprotein leader on
+    /// Returns `true` iff `PVTOPO01 v3` predicted a prokaryotic `Sec/SPII` lipoprotein leader on
     /// either `expressed_chain` or `eval_chain`.
     #[inline]
     #[must_use]
@@ -465,19 +524,79 @@ impl PvTopoSpineCache {
             })
     }
 
-    /// Returns the 1-based presequence span when `PVTOPO01 v2` predicts an organelle transit peptide
-    /// (`mTP` or `cTP`) on `eval_chain`.
-    #[inline]
+    /// Evaluates the Stage-1 structural & taxonomic sanity gate on a predicted `PVTOPO01 v3`
+    /// organelle transit peptide (`mTP`/`cTP`) in `cargo_chain` coordinates
+    /// (`INV-W12-PVTOPO-TRANSIT-GATE-4`).
     #[must_use]
-    pub(crate) fn organelle_transit_span(&self) -> Option<ConstructSpan1> {
-        let sig = self.sorting_signal?;
+    pub(crate) fn evaluate_organelle_transit_verdict(
+        &self,
+        ctx: &OrganelleTransitGateCtx<'_>,
+    ) -> OrganelleTransitVerdict {
+        let Some(sig) = self.sorting_signal else {
+            return OrganelleTransitVerdict::None;
+        };
         if !matches!(sig.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp) {
-            return None;
+            return OrganelleTransitVerdict::None;
         }
-        ConstructSpan1::from_raw_1based(1, sig.cleavage_end0.max(1))
+        let Some(span) = ConstructSpan1::from_raw_1based(1, sig.cleavage_end0.max(1)) else {
+            return OrganelleTransitVerdict::None;
+        };
+        let end1 = span.end_1based();
+        let span_len = usize::from(span.len_u16());
+
+        // 1. Selenocysteine inside transit span -> globular catalytic active site (e.g. GPX1 Sec49).
+        if ctx.selenocysteine_positions.iter().any(|p| p.get() <= end1) {
+            return OrganelleTransitVerdict::SuppressedByCoreOverlap;
+        }
+
+        // 2. Experimental 3D globular core overlap (`>= 10 aa` or `>= 25%` of transit span).
+        if let Some(proj) = ctx.experimental_modeled_proj {
+            let overlap_3d = (0..usize::from(end1))
+                .filter(|&q0| proj.construct_to_atom_usize(q0).is_some())
+                .count();
+            if overlap_3d >= ORGANELLE_TRANSIT_CORE_OVERLAP_MIN_AA
+                || overlap_3d.saturating_mul(4) >= span_len
+            {
+                return OrganelleTransitVerdict::SuppressedByCoreOverlap;
+            }
+        }
+
+        // 3. Mapped Pfam globular domain overlap (`>= 10 aa` or `>= 25%` of transit span).
+        for &pfam_sp in ctx.pfam_domain_spans {
+            let ov_start = 1u16.max(pfam_sp.start_1based());
+            let ov_end = end1.min(pfam_sp.end_1based());
+            if ov_end >= ov_start {
+                let ov_len = usize::from(ov_end - ov_start) + 1;
+                if ov_len >= ORGANELLE_TRANSIT_CORE_OVERLAP_MIN_AA
+                    || ov_len.saturating_mul(4) >= span_len
+                {
+                    return OrganelleTransitVerdict::SuppressedByCoreOverlap;
+                }
+            }
+        }
+
+        // 4. Plant chloroplast transit peptide (`cTP`) on explicitly non-plant native taxonomy
+        //    without plastid/chloroplast hints (strictly decoupled from heterologous `ExpressionHost`).
+        if sig.kind == TopoSortingKind::Ctp
+            && matches!(
+                ctx.taxonomic_kingdom,
+                super::biology::TaxonomicKingdom::Metazoa
+                    | super::biology::TaxonomicKingdom::Fungi
+                    | super::biology::TaxonomicKingdom::Bacteria
+                    | super::biology::TaxonomicKingdom::Archaea
+            )
+            && !has_plastid_or_chloroplast_hint(ctx.compartment_hints)
+        {
+            return OrganelleTransitVerdict::SuppressedByNonPlantTaxonomy;
+        }
+
+        OrganelleTransitVerdict::Accepted {
+            kind: sig.kind,
+            span,
+        }
     }
 
-    /// Returns `true` iff `PVTOPO01 v2` predicted an outer-membrane β-barrel (`BetaOmp`).
+    /// Returns `true` iff `PVTOPO01 v3` predicted an outer-membrane β-barrel (`BetaOmp`).
     #[inline]
     #[must_use]
     pub(crate) fn has_beta_omp(&self) -> bool {

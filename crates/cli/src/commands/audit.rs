@@ -201,7 +201,7 @@ pub(super) fn build_cli_audit_report_and_json(
         pvault_audit::project_report_for_detail(&mut audit_report, detail, include_curves);
     }
 
-    let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
+    let resolved_cid = audit_report.resolved_top_level_cluster_id(explicit_cid);
     let val = finalize_cli_audit_json(
         &audit_report,
         sanitized_vault,
@@ -415,24 +415,6 @@ fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
         )),
         AuditRequestSelector::Auto => Ok(None),
     }
-}
-
-fn infer_cli_audit_cluster_id(
-    explicit_cid: Option<ClusterId>,
-    audit_report: &ConstructAuditReportDto,
-) -> Option<u32> {
-    if let Some(cid) = explicit_cid {
-        return Some(cid.get());
-    }
-    if audit_report.chains.len() == 1 {
-        return audit_report.chains[0].cluster_id.or_else(|| {
-            audit_report.chains[0]
-                .epistasis
-                .as_ref()
-                .map(|e| e.cluster_id.get())
-        });
-    }
-    None
 }
 
 fn resolve_cli_audit_fasta_or_seq(args: &crate::AuditArgs) -> anyhow::Result<Option<String>> {

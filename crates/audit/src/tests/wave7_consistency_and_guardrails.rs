@@ -210,6 +210,7 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
+            ambiguous_cryoem_disulfide_cys_count: 0,
             total_mature_cys_count: 10, // > modeled (4) to verify (M/T Cys modeled; U unmodeled)
             lipobox_cys_status: LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             active_site_free_cys_labels: &active_labels,
@@ -332,6 +333,7 @@ fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
                 unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
                 sidechain_guard: guard,
                 excised_disulfide_partners: &[],
+                ambiguous_cryoem_disulfide_cys_count: 0,
                 total_mature_cys_count: 7,
                 lipobox_cys_status: lipobox,
                 active_site_free_cys_labels: &[],
@@ -404,6 +406,7 @@ fn eval_lipobox_parity_case(
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: guard,
             excised_disulfide_partners: &[],
+            ambiguous_cryoem_disulfide_cys_count: 0,
             total_mature_cys_count: total,
             lipobox_cys_status: status,
             active_site_free_cys_labels: &[],
