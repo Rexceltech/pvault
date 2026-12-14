@@ -180,141 +180,6 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
 }
 
 #[test]
-fn test_e16_pross_surface_rescue_guards() {
-    // E16 PROSS surface solubilization: packed 16-aa Ile two-helix bundle (`up + down >= 10`) with polar homolog tolerance
-    let seq_pross = vec![Residue::I; 16];
-    let angles_pross = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_pross.len()];
-    let mut atoms_pross = synthesize_ideal_backbone(&seq_pross, &angles_pross);
-    for j in 8..16 {
-        let r = atoms_pross[j - 8];
-        atoms_pross[j] = BackboneResidueAtoms {
-            n: [r.n[0], r.n[1] + 6.5, r.n[2]],
-            ca: [r.ca[0], r.ca[1] + 6.5, r.ca[2]],
-            c: [r.c[0], r.c[1] + 6.5, r.ca[2]],
-            o: [r.o[0], r.o[1] + 6.5, r.o[2]],
-            cb: [r.cb[0], r.cb[1] + 6.5, r.cb[2]],
-        };
-    }
-    let (hotspots, _) =
-        compute_spatial_conservation_hse_and_sap(&atoms_pross, Some(&seq_pross), None);
-
-    let mut priors: Vec<ResidueEvolutionaryPrior> = (0..16)
-        .map(|i| {
-            let mut aa_log2_odds = [-2.0f32; 20];
-            let mut aa_freq_pct = [0u8; 20];
-            aa_log2_odds[Residue::E.as_usize()] = 1.45;
-            aa_freq_pct[Residue::E.as_usize()] = 28;
-            aa_log2_odds[Residue::K.as_usize()] = 0.85;
-            aa_freq_pct[Residue::K.as_usize()] = 14;
-            ResidueEvolutionaryPrior {
-                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-                wt_residue: Residue::I,
-                aa_log2_odds,
-                aa_freq_pct,
-                shannon_entropy_bits: 1.65,
-                occupancy: 0.92,
-                is_protected_site: false,
-                has_msa_coverage: true,
-                ..ResidueEvolutionaryPrior::default()
-            }
-        })
-        .collect();
-    priors[0].is_protected_site = true;
-    priors[1].occupancy = 0.50;
-
-    let mutations = propose_pross_surface_rescue(&hotspots, &priors);
-    assert!(!mutations.is_empty());
-    assert!(mutations.len() <= MAX_REPORTED_PROSS_MUTATIONS);
-    for m in &mutations {
-        assert!(
-            m.position_1based.get() >= 3,
-            "protected or low-occupancy sites must be excluded"
-        );
-        assert_eq!(m.wt_aa, 'I');
-        assert_eq!(m.target_aa, 'E');
-        assert!(m.predicted_delta_sap_8a <= -0.15);
-        assert!(m.pssm_log2_odds.is_some_and(|v| v >= 0.0));
-        assert!(m.homolog_freq_pct.is_some_and(|v| v >= 5));
-        assert!(m.vep_ddg_log_odds.is_none());
-    }
-}
-
-#[test]
-fn test_e18_serp_crystallization_patches_guards() {
-    // E18 SERP surface-entropy reduction: extended coil with K/E/Q motif at surface-exposed loop
-    let seq_serp = vec![
-        Residue::G,
-        Residue::K,
-        Residue::E,
-        Residue::K,
-        Residue::Q,
-        Residue::G,
-        Residue::A,
-        Residue::G,
-    ];
-    // Extended coil angles (phi = -120 deg, psi = +120 deg) so C_alpha(i)..C_alpha(i+3) > 8 A (not an alpha-helix)
-    let angles_serp = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq_serp.len()];
-    let atoms_serp = synthesize_ideal_backbone(&seq_serp, &angles_serp);
-    let (hotspots_serp, _) =
-        compute_spatial_conservation_hse_and_sap(&atoms_serp, Some(&seq_serp), None);
-    let priors_serp: Vec<ResidueEvolutionaryPrior> = seq_serp
-        .iter()
-        .enumerate()
-        .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-            wt_residue: wt,
-            aa_log2_odds: [0.5; 20],
-            aa_freq_pct: [12; 20],
-            shannon_entropy_bits: 1.85,
-            occupancy: 0.90,
-            is_protected_site: false,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        })
-        .collect();
-
-    let patches = detect_serp_crystallization_patches(
-        &atoms_serp,
-        &hotspots_serp,
-        &priors_serp,
-        PerResidue3dQuality::Unannotated,
-    );
-    assert_eq!(patches.len(), 1);
-    assert!(!patches[0].trevino_solubility_guarded);
-    assert!(
-        patches[0]
-            .suggested_substitutions
-            .iter()
-            .all(|s| s.ends_with('A'))
-    );
-
-    // Now test Trevino, Scholtz & Pace (2007) solubility guard when local SAP-8A is elevated (>= 0.80):
-    // Glu (E) is preserved and Lys/Gln (K/Q) are mutated to polar Ser/Thr instead of Ala
-    let mut hotspots_hydro = hotspots_serp.clone();
-    for h in &mut hotspots_hydro {
-        h.sap_8a = 0.95;
-    }
-    let guarded_patches = detect_serp_crystallization_patches(
-        &atoms_serp,
-        &hotspots_hydro,
-        &priors_serp,
-        PerResidue3dQuality::Unannotated,
-    );
-    assert_eq!(guarded_patches.len(), 1);
-    assert!(guarded_patches[0].trevino_solubility_guarded);
-    for mut_code in &guarded_patches[0].suggested_substitutions {
-        assert!(
-            !mut_code.starts_with('E'),
-            "Solubilizing Glu must be preserved when trevino_solubility_guarded is true: {mut_code}"
-        );
-        assert!(
-            mut_code.ends_with('S') || mut_code.ends_with('T'),
-            "Guarded K/Q substitutions must use polar S/T instead of A: {mut_code}"
-        );
-    }
-}
-
-#[test]
 fn test_rm116_quaternary_interface_masking_and_sap_suppression() {
     let mut seq = vec![Residue::A; 34];
     for r in &mut seq[5..10] {
@@ -539,7 +404,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
     assert_eq!(clusters[1], vec![3, 4]);
 }
 
-const HSE_PROD_FILES: [(&str, &str); 22] = [
+const HSE_PROD_FILES: [(&str, &str); 20] = [
     ("mod.rs", include_str!("mod.rs")),
     ("apo_metal.rs", include_str!("apo_metal.rs")),
     ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -571,8 +436,6 @@ const HSE_PROD_FILES: [(&str, &str); 22] = [
     ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
     ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
     ("quality.rs", include_str!("quality.rs")),
-    ("rescue.rs", include_str!("rescue.rs")),
-    ("rescue_serp.rs", include_str!("rescue_serp.rs")),
     ("workbench_profile.rs", include_str!("workbench_profile.rs")),
 ];
 
@@ -590,8 +453,6 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 2. Verify all public constants & re-exports resolve via crate::hse::*
     assert_eq!(crate::hse::MAX_REPORTED_HOTSPOTS, 8);
     assert_eq!(crate::hse::MAX_REPORTED_CYS_AUDIT_ENTRIES, 32);
-    assert_eq!(crate::hse::MAX_REPORTED_PROSS_MUTATIONS, 6);
-    assert_eq!(crate::hse::MAX_REPORTED_SERP_PATCHES, 4);
     assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
     assert_eq!(crate::hse::HOTSPOT_HSE_UP_THRESHOLD, 10);
     assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
@@ -866,62 +727,10 @@ fn test_nicked_helix_and_gapped_beta_hairpin_core_guards() {
 }
 
 #[test]
-fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
+fn test_uncanonicalized_gap_runs_isolation() {
     use crate::constellation::ConstellationSpec;
     use crate::state3di::extract_3di_sequence_with_gaps;
     use pvault_core::types::PolymerGapRun;
-
-    let deg = PI / 180.0;
-    let loop_seq = [
-        Residue::G,
-        Residue::K,
-        Residue::E,
-        Residue::Q,
-        Residue::K,
-        Residue::G,
-    ];
-    let loop_angles = vec![(-75.0 * deg, 145.0 * deg, PI); 6];
-    let loop_atoms = synthesize_ideal_backbone(&loop_seq, &loop_angles);
-    let (loop_hotspots, _) =
-        compute_spatial_conservation_hse_and_sap(&loop_atoms, Some(&loop_seq), None);
-    let priors: Vec<ResidueEvolutionaryPrior> = loop_seq
-        .iter()
-        .enumerate()
-        .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-            wt_residue: wt,
-            aa_log2_odds: [0.5; 20],
-            aa_freq_pct: [12; 20],
-            shannon_entropy_bits: 1.85,
-            occupancy: 0.90,
-            is_protected_site: false,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        })
-        .collect();
-    assert!(
-        !detect_serp_crystallization_patches(
-            &loop_atoms,
-            &loop_hotspots,
-            &priors,
-            PerResidue3dQuality::Unannotated,
-        )
-        .is_empty()
-    );
-    let mid_break = [PolymerGapRun::new(3, 4)];
-    let gapped_patches = detect_serp_crystallization_patches_with_gaps(
-        &loop_atoms,
-        &loop_hotspots,
-        &priors,
-        PerResidue3dQuality::Unannotated,
-        &mid_break,
-    );
-    assert!(
-        gapped_patches
-            .iter()
-            .all(|p| p.span.end_1based() <= 3 || p.span.start_1based() >= 4),
-        "SERp patches must never span across PolymerGapRun at atom_idx = 3: {gapped_patches:?}"
-    );
 
     let gapped_sheet = make_gapped_antiparallel_sheet();
     let messy_gaps = [
@@ -1493,8 +1302,8 @@ fn test_surface_sap_profile_matches_spatial_conservation_hse_and_sap_parity() {
 }
 
 #[test]
-fn test_wave_d2_tight_backbone_disulfide_cutoff_and_serp_plddt_and_adjacency_guards() {
-    // 1. INV-D2-DISULFIDE-METAL-PRECEDENCE-1: backbone-only d(CB) = 5.19 A (> 4.50 A) is rejected
+fn test_wave_d2_tight_backbone_disulfide_cutoff() {
+    // INV-D2-DISULFIDE-METAL-PRECEDENCE-1: backbone-only d(CB) = 5.19 A (> 4.50 A) is rejected
     let mut seq = vec![Residue::A; 16];
     seq[1] = Residue::C;
     seq[8] = Residue::C;
@@ -1511,79 +1320,6 @@ fn test_wave_d2_tight_backbone_disulfide_cutoff_and_serp_plddt_and_adjacency_gua
     assert!(
         summary_wide.disulfide_pairs.is_empty(),
         "Backbone-only d(CB) = 5.19 A (> 4.50 A) must be rejected without exact chi1 SG-SG"
-    );
-
-    // 2. INV-D2-SERP-FOLDEDNESS-5: SERp requires pLDDT >= 70 and rejects +-1 disulfide/protected adjacency
-    let serp_seq: Vec<Residue> = b"AAAAAKCKAAAAAAAA"
-        .iter()
-        .map(|&b| Residue::from_ascii(b).expect("aa"))
-        .collect();
-    let mut serp_atoms = synthesize_ideal_backbone(
-        &serp_seq,
-        &vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); serp_seq.len()],
-    );
-    for (i, a) in serp_atoms.iter_mut().enumerate() {
-        #[expect(clippy::cast_precision_loss, reason = "i < 16 fits exactly in f32")]
-        let x = (i as f32) * 3.8;
-        a.ca = [x, 0.0, 0.0];
-        a.cb = [x, 1.5, 0.0];
-    }
-    let (hotspots, _) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        residues: Some(&serp_seq),
-        ..HseSapInput::new(&serp_atoms)
-    });
-    let priors: Vec<ResidueEvolutionaryPrior> = serp_seq
-        .iter()
-        .enumerate()
-        .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-            wt_residue: wt,
-            aa_log2_odds: [0.5; 20],
-            aa_freq_pct: [12; 20],
-            shannon_entropy_bits: 1.85,
-            occupancy: 0.90,
-            is_protected_site: false,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        })
-        .collect();
-    let low_plddt = vec![65u8; serp_seq.len()];
-    let high_plddt = vec![85u8; serp_seq.len()];
-
-    let patches_low = detect_serp_crystallization_patches(
-        &serp_atoms,
-        &hotspots,
-        &priors,
-        PerResidue3dQuality::PredictedPlddt(&low_plddt),
-    );
-    assert!(
-        patches_low.is_empty(),
-        "AFDB SERp candidate with pLDDT = 65 (< 70) must be rejected"
-    );
-
-    let patches_high = detect_serp_crystallization_patches(
-        &serp_atoms,
-        &hotspots,
-        &priors,
-        PerResidue3dQuality::PredictedPlddt(&high_plddt),
-    );
-    assert!(
-        !patches_high.is_empty(),
-        "Surface KCK patch with pLDDT = 85 must be detected when unbridged"
-    );
-
-    // Mark central Cys (idx 6, Fab-hinge `KSCDK`-style) as DisulfideBridged -> +-1 guard blocks all KCK windows
-    let mut hotspots_adj = hotspots;
-    hotspots_adj[6].cys_redox_state = Some(CysRedoxState::DisulfideBridged);
-    let patches_adj = detect_serp_crystallization_patches(
-        &serp_atoms,
-        &hotspots_adj,
-        &priors,
-        PerResidue3dQuality::PredictedPlddt(&high_plddt),
-    );
-    assert!(
-        patches_adj.is_empty(),
-        "SERp window overlapping or immediately adjacent (+-1) to a disulfide bond must be rejected: {patches_adj:?}"
     );
 }
 
@@ -1688,133 +1424,6 @@ fn hse_ref_segment_rebased_excludes_foreign_fusion_atoms_and_guards_empty_target
     assert!(empty_sum.morans_i_8a.is_none());
     assert!(empty_sum.top_surface_hotspots.is_empty());
     assert!(empty_sum.exposed_free_cysteines.is_empty());
-}
-
-fn make_vep_test_spot(idx: u16, hse_up: u8, sap_8a: f32) -> ResidueSpatialHotspot {
-    ResidueSpatialHotspot {
-        residue_idx: idx,
-        hse_up,
-        hse_down: 6,
-        coord_8a: 6,
-        coord_10a: 12,
-        shannon_entropy_bits: 1.5,
-        contact_entropy_8a: 1.5,
-        quadrant: HotspotQuadrant::SurfaceMutable,
-        sap_8a,
-        cys_redox_state: None,
-    }
-}
-
-#[test]
-fn test_pross_dual_mode_vep_mode_a_clash_veto() {
-    let spots = vec![make_vep_test_spot(0, 4, 1.10)];
-    let mut p0 = ResidueEvolutionaryPrior {
-        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
-        wt_residue: Residue::L,
-        aa_log2_odds: [-2.0; 20],
-        aa_freq_pct: [0; 20],
-        shannon_entropy_bits: 1.8,
-        occupancy: 0.90,
-        is_protected_site: false,
-        has_msa_coverage: true,
-        ..ResidueEvolutionaryPrior::default()
-    };
-    p0.aa_log2_odds[Residue::E.as_usize()] = 1.50;
-    p0.aa_freq_pct[Residue::E.as_usize()] = 30;
-    p0.aa_log2_odds[Residue::K.as_usize()] = 1.00;
-    p0.aa_freq_pct[Residue::K.as_usize()] = 20;
-
-    // Mode A: MPNN vetoes Glu (-0.40 < 0.0) and favors Lys (+0.90 >= 0.0)
-    let mut ddg = vec![[-1.0_f32; 20]; 1];
-    ddg[0][Residue::E.as_usize()] = -0.40;
-    ddg[0][Residue::K.as_usize()] = 0.90;
-    let mode_a_out = propose_pross_surface_rescue_ranked_with_options(
-        &spots,
-        &[p0],
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::Unannotated,
-            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    );
-    let mode_a = mode_a_out.proposals;
-    assert_eq!(mode_a_out.gate_rejections.sap_qualifying_sites, 1);
-    assert_eq!(mode_a.len(), 1);
-    assert_eq!(mode_a[0].target_aa, 'K');
-    assert_eq!(mode_a[0].pssm_log2_odds, Some(1.0));
-    assert_eq!(mode_a[0].homolog_freq_pct, Some(20));
-    assert_eq!(mode_a[0].vep_ddg_log_odds, Some(0.9));
-}
-
-#[test]
-fn test_pross_dual_mode_vep_mode_b_guards() {
-    let spots = vec![
-        make_vep_test_spot(0, 4, 1.10),  // Mode B eligible
-        make_vep_test_spot(1, 4, 1.10),  // Mode B low pLDDT -> vetoed
-        make_vep_test_spot(2, 4, 1.10),  // Mode B partial-MSA ultraconserved -> vetoed
-        make_vep_test_spot(3, 14, 1.10), // Buried HSE > 12 -> vetoed
-    ];
-    let orphan_priors = vec![
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
-            wt_residue: Residue::L,
-            has_msa_coverage: false,
-            ..ResidueEvolutionaryPrior::default()
-        },
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(11),
-            wt_residue: Residue::L,
-            has_msa_coverage: false,
-            ..ResidueEvolutionaryPrior::default()
-        },
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(12),
-            wt_residue: Residue::L,
-            has_msa_coverage: true,
-            occupancy: 0.80,
-            shannon_entropy_bits: 0.30,
-            ..ResidueEvolutionaryPrior::default()
-        },
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(13),
-            wt_residue: Residue::L,
-            has_msa_coverage: false,
-            ..ResidueEvolutionaryPrior::default()
-        },
-    ];
-    let mut ddg = vec![[-1.0_f32; 20]; 4];
-    ddg[0][Residue::E.as_usize()] = 1.20; // >= +1.00
-    ddg[0][Residue::K.as_usize()] = 0.80; // < +1.00
-    ddg[1][Residue::E.as_usize()] = 1.20; // vetoed by pLDDT = 65 < 70
-    ddg[2][Residue::E.as_usize()] = 1.20; // vetoed by partial MSA entropy 0.30 <= 0.50 at Neff = 12
-    ddg[3][Residue::E.as_usize()] = 1.20; // vetoed by HSE = 14 > 12
-    let plddt = [85u8, 65, 90, 90];
-    let mode_b_out = propose_pross_surface_rescue_ranked_with_options(
-        &spots,
-        &orphan_priors,
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
-            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
-                ddg_log_odds: &ddg,
-                clade_neff: 12.0,
-            }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    );
-    assert_eq!(mode_b_out.gate_rejections.buried_hse, 1);
-    assert_eq!(mode_b_out.gate_rejections.sap_qualifying_sites, 3);
-    assert_eq!(mode_b_out.gate_rejections.vep_vetoed, 1);
-    assert_eq!(mode_b_out.gate_rejections.msa_conserved_or_low_occ, 1);
-    let mode_b = mode_b_out.proposals;
-    assert_eq!(mode_b.len(), 1);
-    assert_eq!(mode_b[0].position_1based.get(), 10);
-    assert_eq!(mode_b[0].target_aa, 'E');
-    assert!(mode_b[0].pssm_log2_odds.is_none());
-    assert!(mode_b[0].homolog_freq_pct.is_none());
-    assert!(mode_b[0].shannon_entropy_bits.is_none());
-    assert_eq!(mode_b[0].vep_ddg_log_odds, Some(1.2));
 }
 
 #[test]
@@ -2177,206 +1786,6 @@ fn rm156_experimental_long_coil_modality_and_mobile_precedence() {
 }
 
 #[test]
-fn test_pross_structural_proline_exclusion_and_mode_b_shallow_veto() {
-    use pvault_core::epistasis::OptionalUnitQ8;
-
-    // 1. Structural Proline exclusion: exposed WT Proline at SAP >= 1.25 is excluded.
-    let pro_spots = vec![
-        make_vep_test_spot(0, 3, 1.45),
-        make_vep_test_spot(1, 3, 1.45),
-    ];
-    let pro_p0 = ResidueEvolutionaryPrior {
-        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(1),
-        wt_residue: Residue::P,
-        aa_log2_odds: [2.0; 20],
-        aa_freq_pct: [30; 20],
-        shannon_entropy_bits: 2.5,
-        occupancy: 0.95,
-        has_msa_coverage: true,
-        ..ResidueEvolutionaryPrior::default()
-    };
-    let mut leu_p1 = pro_p0;
-    leu_p1.construct_pos = pvault_core::types::ConstructPos1::try_from_usize(2);
-    leu_p1.wt_residue = Residue::L;
-    let mode_a_pro = propose_pross_surface_rescue_ranked(&pro_spots, &[pro_p0, leu_p1]);
-    assert_eq!(mode_a_pro.len(), 1);
-    assert_eq!(mode_a_pro[0].position_1based.get(), 2);
-    assert_eq!(mode_a_pro[0].wt_aa, 'L');
-
-    // 2. Mode B evolutionary conservation guard at lowered Neff >= 2.0 floor:
-    //    - idx 0: H = 0.30 (ultraconserved) -> vetoed
-    //    - idx 1: t_jet = 0.85 (>= 0.80 JET top-20%) -> vetoed
-    //    - idx 2: pure orphan (has_msa_coverage = false) -> admitted
-    let mode_b_spots = vec![
-        make_vep_test_spot(0, 4, 1.15),
-        make_vep_test_spot(1, 4, 1.15),
-        make_vep_test_spot(2, 4, 1.15),
-    ];
-    let mode_b_priors_shallow = vec![
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(10),
-            wt_residue: Residue::L,
-            has_msa_coverage: true,
-            occupancy: 0.80,
-            shannon_entropy_bits: 0.30,
-            ..ResidueEvolutionaryPrior::default()
-        },
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(11),
-            wt_residue: Residue::L,
-            has_msa_coverage: true,
-            occupancy: 0.80,
-            shannon_entropy_bits: 1.80,
-            t_jet: OptionalUnitQ8::from_unit_f32(0.85),
-            ..ResidueEvolutionaryPrior::default()
-        },
-        ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(12),
-            wt_residue: Residue::L,
-            has_msa_coverage: false,
-            ..ResidueEvolutionaryPrior::default()
-        },
-    ];
-    let mut ddg_shallow = vec![[-1.0_f32; 20]; 3];
-    for row in &mut ddg_shallow {
-        row[Residue::E.as_usize()] = 1.50;
-    }
-    let plddt3 = [90u8; 3];
-    let res_shallow = propose_pross_surface_rescue_ranked_with_options(
-        &mode_b_spots,
-        &mode_b_priors_shallow,
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt3),
-            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
-                ddg_log_odds: &ddg_shallow,
-                clade_neff: 3.0,
-            }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    )
-    .proposals;
-    assert_eq!(res_shallow.len(), 1);
-    assert_eq!(res_shallow[0].position_1based.get(), 12);
-}
-
-#[test]
-fn test_pross_mode_b_moderate_conservation_compat() {
-    // Mode B moderate conservation (Neff = 10.0, H = 0.90 <= 1.20):
-    // - finite aa_log2_odds: Glu (-0.5) vetoed, Gln (+0.4) admitted
-    // - production projection.rs sentinel aa_log2_odds == f32::NEG_INFINITY:
-    //   Glu (aa_freq_pct = 2 < 5) vetoed, Gln (aa_freq_pct = 12 >= 5) admitted
-    let mod_spots = vec![
-        make_vep_test_spot(0, 4, 1.15),
-        make_vep_test_spot(1, 4, 1.15),
-    ];
-    let mut mod_p0 = ResidueEvolutionaryPrior {
-        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(20),
-        wt_residue: Residue::L,
-        has_msa_coverage: true,
-        occupancy: 0.85,
-        shannon_entropy_bits: 0.90,
-        aa_log2_odds: [-2.0; 20],
-        aa_freq_pct: [0; 20],
-        ..ResidueEvolutionaryPrior::default()
-    };
-    mod_p0.aa_log2_odds[Residue::E.as_usize()] = -0.5;
-    mod_p0.aa_log2_odds[Residue::Q.as_usize()] = 0.4;
-    let mut mod_p1 = ResidueEvolutionaryPrior {
-        construct_pos: pvault_core::types::ConstructPos1::try_from_usize(21),
-        wt_residue: Residue::L,
-        has_msa_coverage: true,
-        occupancy: 0.85,
-        shannon_entropy_bits: 0.90,
-        aa_log2_odds: [f32::NEG_INFINITY; 20],
-        aa_freq_pct: [0; 20],
-        ..ResidueEvolutionaryPrior::default()
-    };
-    mod_p1.aa_freq_pct[Residue::E.as_usize()] = 2;
-    mod_p1.aa_freq_pct[Residue::Q.as_usize()] = 12;
-    let mut ddg_mod = vec![[-1.0_f32; 20]; 2];
-    for row in &mut ddg_mod {
-        row[Residue::E.as_usize()] = 2.00;
-        row[Residue::Q.as_usize()] = 1.40;
-    }
-    let plddt2 = [90u8; 2];
-    let res_mod = propose_pross_surface_rescue_ranked_with_options(
-        &mod_spots,
-        &[mod_p0, mod_p1],
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt2),
-            vep_guidance: Some(ProssVepGuidance::Vep3dOnly {
-                ddg_log_odds: &ddg_mod,
-                clade_neff: 10.0,
-            }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    )
-    .proposals;
-    assert_eq!(res_mod.len(), 2);
-    assert!(
-        res_mod.iter().all(|m| m.target_aa == 'Q'),
-        "Moderately conserved Mode B sites must reject incompatible Glu and pick compatible Gln: {res_mod:?}"
-    );
-}
-
-#[test]
-fn test_pross_multi_site_same_sign_electrostatic_clash() {
-    // Multi-site same-sign electrostatic clash check (<= 4.0 A):
-    let clash_atoms = vec![
-        mk_test_ca_atom([0.0, 0.0, 0.0]),
-        mk_test_ca_atom([3.5, 0.0, 0.0]),
-        mk_test_ca_atom([3.5, 0.5, 0.0]),
-        mk_test_ca_atom([3.0, -0.5, 0.0]),
-        mk_test_ca_atom([12.0, 0.0, 0.0]),
-    ];
-    let clash_spots = vec![
-        make_vep_test_spot(0, 2, 1.50),
-        make_vep_test_spot(1, 3, 1.40),
-        make_vep_test_spot(2, 4, 1.35),
-        make_vep_test_spot(3, 5, 1.30),
-        make_vep_test_spot(4, 6, 1.25),
-    ];
-    let mk_target_prior = |pos1: usize, target: Residue| {
-        let mut p = ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos1),
-            wt_residue: Residue::L,
-            aa_log2_odds: [-2.0; 20],
-            aa_freq_pct: [0; 20],
-            shannon_entropy_bits: 2.5,
-            occupancy: 0.95,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        };
-        p.aa_log2_odds[target.as_usize()] = 2.0;
-        p.aa_freq_pct[target.as_usize()] = 30;
-        p
-    };
-    let clash_priors = vec![
-        mk_target_prior(1, Residue::E),
-        mk_target_prior(2, Residue::D),
-        mk_target_prior(3, Residue::K),
-        mk_target_prior(4, Residue::Q),
-        mk_target_prior(5, Residue::E),
-    ];
-    let res_clash = propose_pross_surface_rescue_ranked_with_filter(
-        &clash_spots,
-        &clash_priors,
-        ProssBackboneFilter::BackboneAtoms {
-            atoms: &clash_atoms,
-            gap_runs: &[],
-        },
-    );
-    let kept_pos: Vec<u16> = res_clash.iter().map(|m| m.position_1based.get()).collect();
-    assert_eq!(
-        kept_pos,
-        vec![1, 5, 3, 4],
-        "Same-sign L2D within 3.5 A of L1E must be suppressed while distant E, opposite-sign K, and neutral Q survive in delta-SAP rank order: {res_clash:?}"
-    );
-}
-
-#[test]
 fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
     use pvault_core::epistasis::{SiteFusionReliability, SiteMembraneContext};
 
@@ -2432,212 +1841,7 @@ fn test_mark_interchain_interface_contacts_dual_aabb_cb_and_overlay() {
 }
 
 #[test]
-fn test_pross_colloidal_charge_sign_policy_fallback_and_gate_ordering() {
-    // Site 0: both E (+2.0) and N (+1.2) pass evo + MPNN + delta_sap -> ExcludeAcidic falls back to N.
-    // Site 1: ONLY E (+2.0) passes evo + MPNN + delta_sap -> ExcludeAcidic increments colloidal_charge_blocked.
-    // Site 2: evo passes for E (+2.0) but MPNN vetoes all targets (-1.0) -> vep_vetoed (NOT colloidal_charge_blocked).
-    let spots = vec![
-        make_vep_test_spot(0, 4, 1.20),
-        make_vep_test_spot(1, 4, 1.20),
-        make_vep_test_spot(2, 4, 1.20),
-    ];
-    let mk_prior = |pos: usize, targets: &[(Residue, f32, u8)]| {
-        let mut p = ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos),
-            wt_residue: Residue::W,
-            has_msa_coverage: true,
-            occupancy: 0.90,
-            shannon_entropy_bits: 1.80,
-            aa_log2_odds: [-2.0; 20],
-            aa_freq_pct: [0; 20],
-            ..ResidueEvolutionaryPrior::default()
-        };
-        for &(aa, lo, freq) in targets {
-            p.aa_log2_odds[aa.as_usize()] = lo;
-            p.aa_freq_pct[aa.as_usize()] = freq;
-        }
-        p
-    };
-    let priors = vec![
-        mk_prior(10, &[(Residue::E, 2.0, 30), (Residue::N, 1.2, 20)]),
-        mk_prior(11, &[(Residue::E, 2.0, 30)]),
-        mk_prior(12, &[(Residue::E, 2.0, 30)]),
-    ];
-    let mut ddg = vec![[-1.0_f32; 20]; 3];
-    ddg[0][Residue::E.as_usize()] = 1.50;
-    ddg[0][Residue::N.as_usize()] = 0.80;
-    ddg[1][Residue::E.as_usize()] = 1.50;
-    // Site 2: all targets fail MPNN (-1.0 < 0.0).
-
-    let allow_all = propose_pross_surface_rescue_ranked_with_options(
-        &spots,
-        &priors,
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::Unannotated,
-            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    );
-    assert_eq!(allow_all.proposals.len(), 2);
-    assert!(allow_all.proposals.iter().all(|m| m.target_aa == 'E'));
-    assert_eq!(allow_all.gate_rejections.colloidal_charge_blocked, 0);
-    assert_eq!(allow_all.gate_rejections.vep_vetoed, 1);
-
-    let excl_acidic = propose_pross_surface_rescue_ranked_with_options(
-        &spots,
-        &priors,
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::Unannotated,
-            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::ExcludeAcidic,
-        },
-    );
-    assert_eq!(excl_acidic.proposals.len(), 1);
-    assert_eq!(excl_acidic.proposals[0].position_1based.get(), 10);
-    assert_eq!(excl_acidic.proposals[0].target_aa, 'N');
-    assert_eq!(excl_acidic.gate_rejections.colloidal_charge_blocked, 1);
-    assert_eq!(excl_acidic.gate_rejections.vep_vetoed, 1);
-    assert!(
-        excl_acidic
-            .gate_rejections
-            .format_non_zero_breakdown()
-            .contains("colloidal_charge_blocked=1")
-    );
-}
-
-#[test]
-fn test_pross_goldenzweig_independent_dual_gates_and_non_additive_ranking() {
-    // Site 0: E has huge PSSM (+4.0) but destabilizing VEP (-0.10 < 0.0) -> strictly VEP-vetoed.
-    // Site 1: K has negative PSSM (-0.10 < 0.0) but huge VEP (+4.0) -> strictly MSA-vetoed.
-    // Site 2: Both Q (pssm=+0.20, vep=+1.80) and E (pssm=+3.50, vep=+0.40) individually pass BOTH
-    //         independent gates. Under uncalibrated 1:1 sum, E (3.50 + 0.58 = 4.08) would beat Q
-    //         (0.20 + 2.60 = 2.80); under Goldenzweig (2016) FilterScan non-additive structural-first
-    //         ranking, Q (higher vep_ddg = +1.80 > +0.40) wins without adding correlated log-odds.
-    let spots = vec![
-        make_vep_test_spot(0, 4, 1.20),
-        make_vep_test_spot(1, 4, 1.20),
-        make_vep_test_spot(2, 4, 1.20),
-    ];
-    let mk_prior = |pos: usize, entries: &[(Residue, f32, u8)]| {
-        let mut p = ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(pos),
-            wt_residue: Residue::W,
-            has_msa_coverage: true,
-            occupancy: 0.95,
-            shannon_entropy_bits: 1.90,
-            aa_log2_odds: [-2.0; 20],
-            aa_freq_pct: [0; 20],
-            ..ResidueEvolutionaryPrior::default()
-        };
-        for &(aa, lo, freq) in entries {
-            p.aa_log2_odds[aa.as_usize()] = lo;
-            p.aa_freq_pct[aa.as_usize()] = freq;
-        }
-        p
-    };
-    let priors = vec![
-        mk_prior(10, &[(Residue::E, 4.0, 45)]),
-        mk_prior(11, &[(Residue::K, -0.10, 20)]),
-        mk_prior(12, &[(Residue::E, 3.50, 40), (Residue::Q, 0.20, 15)]),
-    ];
-    let mut ddg = vec![[-1.0_f32; 20]; 3];
-    ddg[0][Residue::E.as_usize()] = -0.10;
-    ddg[1][Residue::K.as_usize()] = 4.00;
-    ddg[2][Residue::E.as_usize()] = 0.40;
-    ddg[2][Residue::Q.as_usize()] = 1.80;
-
-    let out = propose_pross_surface_rescue_ranked_with_options(
-        &spots,
-        &priors,
-        ProssRescueOptions {
-            backbone_filter: ProssBackboneFilter::Unconstrained,
-            quality_track: PerResidue3dQuality::Unannotated,
-            vep_guidance: Some(ProssVepGuidance::MsaPlusVep { ddg_log_odds: &ddg }),
-            colloidal_charge_policy: ProssColloidalChargeSignPolicy::AllowAll,
-        },
-    );
-    assert_eq!(out.gate_rejections.vep_vetoed, 1);
-    assert_eq!(out.gate_rejections.msa_conserved_or_low_occ, 1);
-    assert_eq!(out.proposals.len(), 1);
-    assert_eq!(out.proposals[0].position_1based.get(), 12);
-    assert_eq!(out.proposals[0].target_aa, 'Q');
-
-    // Verify independent_evidence_rank_key strict total ordering across tiers without NaN hazards
-    let dual = out.proposals[0];
-    let msa_only = ProssRescueMutationDto {
-        vep_ddg_log_odds: None,
-        ..dual
-    };
-    let vep_only = ProssRescueMutationDto {
-        pssm_log2_odds: None,
-        ..dual
-    };
-    assert_eq!(dual.independent_evidence_rank_key().0, 3);
-    assert_eq!(msa_only.independent_evidence_rank_key().0, 2);
-    assert_eq!(vep_only.independent_evidence_rank_key().0, 1);
-}
-
-#[test]
-fn serp_substitution_parser_trevino_guard_and_quality_z_scores() {
-    use pvault_core::types::{Construct, ConstructPos1, ConstructSpan1};
-
-    // Valid tokens + whitespace trimming
-    assert_eq!(
-        parse_serp_substitution_token::<Construct>(" K142S "),
-        Some((
-            Residue::K,
-            ConstructPos1::new(142).expect("pos"),
-            Residue::S
-        ))
-    );
-    assert_eq!(
-        parse_serp_substitution_token::<Construct>("Q7T"),
-        Some((Residue::Q, ConstructPos1::new(7).expect("pos"), Residue::T))
-    );
-
-    // Malformed / edge-case rejections (including multi-byte UTF-8, leading '+', pos 0, no-op)
-    for bad in [
-        "", "K1", "K0A", "K+12A", "K12K", "K65536A", "é12A", "K12é", "112A",
-    ] {
-        assert_eq!(
-            parse_serp_substitution_token::<Construct>(bad),
-            None,
-            "malformed SERp token '{bad}' must return None"
-        );
-    }
-
-    // SerpPatchDto::parse_substitutions preserves malformed entries as None without truncation
-    let patch = SerpPatchDto {
-        span: ConstructSpan1::from_raw_1based(10, 14).expect("span"),
-        motif: "KEQK".to_owned(),
-        mean_hse_up: 4.0,
-        mean_sap_8a: SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD,
-        mean_shannon_entropy_bits: 1.5,
-        trevino_solubility_guarded: true,
-        suggested_substitutions: vec!["K10S".to_owned(), "bad".to_owned(), "Q12T".to_owned()],
-    };
-    let parsed: Vec<_> = patch.parse_substitutions().collect();
-    assert_eq!(parsed.len(), 3);
-    assert_eq!(
-        parsed[0],
-        Some((Residue::K, ConstructPos1::new(10).expect("pos"), Residue::S))
-    );
-    assert_eq!(parsed[1], None);
-    assert_eq!(
-        parsed[2],
-        Some((Residue::Q, ConstructPos1::new(12).expect("pos"), Residue::T))
-    );
-
-    // Trevino, Scholtz & Pace (2007) forbidden mutation matrix
-    assert!(is_trevino_forbidden_mutation(Residue::E, Residue::A));
-    assert!(is_trevino_forbidden_mutation(Residue::E, Residue::S));
-    assert!(is_trevino_forbidden_mutation(Residue::K, Residue::A));
-    assert!(is_trevino_forbidden_mutation(Residue::Q, Residue::A));
-    assert!(!is_trevino_forbidden_mutation(Residue::K, Residue::S));
-    assert!(!is_trevino_forbidden_mutation(Residue::Q, Residue::T));
-
+fn quality_exp_bfactor_z_scores_modality_dispatch() {
     // PerResidue3dQuality::exp_bfactor_z_scores modality dispatch
     let half_b = [40u8, 40, 40, 40, 40, 80, 80, 80, 80, 80];
     assert!(
@@ -3064,12 +2268,17 @@ fn wave1b_disulfide_heavy_atom_cb_sg_sg_angle_and_chi3_validation() {
         )
     };
 
-    // 1. Canonical Petersen (1999) LH (-87 deg) and RH (+97 deg) disulfides at 104 deg MUST PASS.
+    // 1. Canonical, widened .p3d idealized-NeRF, and unstrained trans envelopes
+    //    (CB-SG-SG in [55, 160], non-cis-eclipsed |chi3| >= 15) MUST PASS as Tier 0 SgHeavyAtomVerified.
     for (ta, tb, chi3) in [
         (104.0, 104.0, -87.0),
         (104.0, 104.0, 97.0),
         (82.0, 128.0, 45.0),
         (125.0, 80.0, -135.0),
+        (60.0, 104.0, 90.0),
+        (155.0, 104.0, -90.0),
+        (104.0, 104.0, 20.0),
+        (104.0, 104.0, 175.0),
     ] {
         let v = eval_with_angles(ta, tb, chi3);
         assert!(
@@ -3082,25 +2291,100 @@ fn wave1b_disulfide_heavy_atom_cb_sg_sg_angle_and_chi3_validation() {
         );
     }
 
-    // 2. Geometrically impossible eclipsed (|chi3| < 30 or > 150) or acute/obtuse CB-SG-SG
-    //    (< 75 or > 135) must be REJECTED (and NOT fall back to CbConvergent!).
+    // 2. Out-of-envelope angle/torsion (cis-eclipsed |chi3| < 15, acute CB-SG-SG < 55, or collinear
+    //    > 160) on a valid finite convergent non-clashing pair demotes to Tier 1 QuantizedFallback
+    //    (never Tier 0), while non-convergent / overly wide backbone or steric backbone clashes are REJECTED.
     for (ta, tb, chi3, label) in [
         (104.0, 104.0, 0.0, "planar cis-eclipsed chi3=0"),
-        (104.0, 104.0, 15.0, "cis-eclipsed chi3=15"),
-        (104.0, 104.0, -20.0, "cis-eclipsed chi3=-20"),
-        (104.0, 104.0, 180.0, "planar trans-eclipsed chi3=180"),
-        (104.0, 104.0, 165.0, "trans-eclipsed chi3=165"),
-        (55.0, 104.0, 90.0, "acute CB-SG-SG=55"),
-        (104.0, 60.0, -90.0, "acute CB-SG-SG=60"),
-        (150.0, 104.0, 90.0, "obtuse/collinear CB-SG-SG=150"),
+        (104.0, 104.0, 10.0, "cis-eclipsed chi3=10"),
+        (45.0, 104.0, 90.0, "acute CB-SG-SG=45"),
+        (168.0, 104.0, 90.0, "collinear CB-SG-SG=168"),
     ] {
         let v = eval_with_angles(ta, tb, chi3);
-        assert_eq!(
-            v,
-            CysPairGeometryVerdict::NotDisulfide,
-            "Invalid heavy-atom disulfide ({label}) must be rejected, got {v:?}"
+        assert!(
+            !matches!(
+                v,
+                CysPairGeometryVerdict::VerifiedDisulfide(g)
+                    if g.evidence == DisulfideEvidenceKind::SgHeavyAtomVerified
+            ),
+            "Out-of-envelope heavy-atom disulfide ({label}) must never pass Tier 0 SgHeavyAtomVerified, got {v:?}"
         );
     }
+
+    // Convergent non-clashing quantized pair with chi3 = 0 deg demotes cleanly to Tier 1 fallback:
+    let v_demoted = eval_with_angles(104.0, 104.0, 0.0);
+    assert!(
+        matches!(
+            v_demoted,
+            CysPairGeometryVerdict::VerifiedDisulfide(g)
+                if g.evidence == DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
+        ),
+        "Convergent non-clashing pair with eclipsed chi3=0 must demote to Tier 1 QuantizedFallback, got {v_demoted:?}"
+    );
+}
+
+#[test]
+fn wave2_disulfide_fallback_clash_degenerate_and_divergent_fail_closed() {
+    use crate::hse::{
+        CryoEmTwilightPolicy, CysPairGeometryVerdict, CysPairSeparation, evaluate_cys_pair_geometry,
+    };
+
+    // Universal steric backbone clash floor (d_CB < 2.50 A) and degenerate zero-length CB-SG
+    // MUST fail closed to NotDisulfide even when d_SG = 2.033 A:
+    let mk_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.0, ca[1] + 0.5, ca[2]],
+        ca,
+        c: [ca[0] + 1.0, ca[1] - 0.5, ca[2]],
+        o: [ca[0] + 1.8, ca[1] - 0.5, ca[2]],
+        cb,
+    };
+    let clash_a = mk_atom([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    let clash_b = mk_atom([3.2, 0.0, 0.0], [2.2, 0.0, 0.0]); // d_CB = 1.2 A < 2.50 A, convergent!
+    let v_clash = evaluate_cys_pair_geometry(
+        &clash_a,
+        &clash_b,
+        Some([0.0, 1.5, 0.0]),
+        Some([2.033, 1.5, 0.0]),
+        CysPairSeparation::Intrachain { effective_sep: 8 },
+        CryoEmTwilightPolicy::StrictCutoffOnly,
+    );
+    assert_eq!(
+        v_clash,
+        CysPairGeometryVerdict::NotDisulfide,
+        "Steric backbone clash (d_CB = 1.2 A < 2.50 A) must fail closed even at d_SG = 2.033 A"
+    );
+
+    // Degenerate zero-length CB-SG (sg_a == cb_a) must fail closed (Rejected -> NotDisulfide):
+    let conv_a = mk_atom([0.0, 0.0, 0.0], [1.5, 0.0, 0.0]);
+    let conv_b_ok = mk_atom([6.5, 0.0, 0.0], [5.0, 0.0, 0.0]); // d_CB = 3.5 A, convergent
+    let v_degen = evaluate_cys_pair_geometry(
+        &conv_a,
+        &conv_b_ok,
+        Some(conv_a.cb), // zero-length CB-SG vector!
+        Some([conv_a.cb[0] + 2.033, 0.0, 0.0]),
+        CysPairSeparation::Intrachain { effective_sep: 8 },
+        CryoEmTwilightPolicy::StrictCutoffOnly,
+    );
+    assert_eq!(
+        v_degen,
+        CysPairGeometryVerdict::NotDisulfide,
+        "Degenerate zero-length CB-SG vector must fail closed to NotDisulfide"
+    );
+
+    // Divergent rotamer d_SG = 3.20 A (> 2.95 A) must stay hard-rejected even on convergent CB-CB:
+    let v_divergent = evaluate_cys_pair_geometry(
+        &conv_a,
+        &conv_b_ok,
+        Some([1.5, 1.8, 0.0]),
+        Some([4.7, 1.8, 0.0]), // d_SG = 3.20 A > 2.95 A
+        CysPairSeparation::Intrachain { effective_sep: 8 },
+        CryoEmTwilightPolicy::StrictCutoffOnly,
+    );
+    assert_eq!(
+        v_divergent,
+        CysPairGeometryVerdict::NotDisulfide,
+        "Divergent thiol rotamer (d_SG = 3.20 A > 2.95 A) must stay hard-rejected"
+    );
 }
 
 #[test]

@@ -279,3 +279,94 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
         sp_cys.evidence_terms[0].delta_log_odds
     );
 }
+
+#[test]
+fn standalone_pvtopo_rm177_hybrid_handles_refutation_unsorted_beta_barrel_and_rescue() {
+    use pvault_3d::MembraneSlabClass;
+    use pvault_core::biophysics::pvtopo::{
+        CrfState, MembraneCrossingOrientation, ModalityRegime, PVTOPO_NUM_CRF_STATES,
+        PvTopoPrediction, PvTopoSpan, TopoProteinClass,
+    };
+
+    let residues: Vec<Residue> = "AAAAAKKKKKLLLLLLLLLLLLLLLLLLLLKKKKKAAAAA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mut high_post = vec![[0.0f32; PVTOPO_NUM_CRF_STATES]; residues.len()];
+    for row in &mut high_post[10..30] {
+        row[CrfState::AlphaTmOutToIn.index()] = 0.90;
+    }
+    let pred_alpha = PvTopoPrediction {
+        primary_class: TopoProteinClass::AlphaTm,
+        sorting_signal: None,
+        cleavage_end0: None,
+        alpha_tm_spans: vec![PvTopoSpan {
+            start_1based: 11,
+            end_1based: 30,
+            orientation: MembraneCrossingOrientation::OutToIn,
+        }],
+        beta_omp_spans: Vec::new(),
+        state_path: vec![CrfState::Inside; residues.len()],
+        emissions: Vec::new(),
+        state_posteriors: high_post,
+        regime: ModalityRegime::Seq1dMsa3d,
+        temperature: 1.0,
+        log_z: 0.0,
+        class_confidence: 0.9,
+    };
+
+    // 1. NonSpanningLoop (<16 Å end-to-end Cα span over >=15 modeled atoms) refutes PVTOPO alpha span,
+    //    even with a trailing gap strictly after the last modeled residue inside the span.
+    let mut loop_ca = vec![None; residues.len()];
+    for (idx, slot) in loop_ca.iter_mut().enumerate().take(29).skip(10) {
+        let angle = (idx as f32) * 0.3;
+        *slot = Some([angle.cos() * 4.0, angle.sin() * 4.0, 0.0]);
+    }
+    let mut gap_after = vec![false; residues.len()];
+    gap_after[28] = true; // gap after last modeled residue q0=28; q0=29 unmodeled
+    let slab_loop = StandaloneMembraneSlab3d {
+        class: MembraneSlabClass::Soluble,
+        proj_spans: Vec::new(),
+        modeled_ca: loop_ca,
+        modeled_sc_dir: vec![None; residues.len()],
+        is_globular_structured: vec![true; residues.len()],
+        crosses_gap_after: gap_after,
+    };
+    let res_loop = evaluate_pvtopo_rm177_hybrid_standalone(&residues, &pred_alpha, &slab_loop);
+    assert!(!res_loop.pred_alpha);
+    assert!(res_loop.alpha_spans.is_empty());
+
+    // 2. Permutation-invariant BetaOmp barrel-envelope contradiction (unsorted beta_spans!).
+    let sp_28_36 = ConstructSpan1::from_raw_1based(28, 36).expect("span");
+    let sp_5_12 = ConstructSpan1::from_raw_1based(5, 12).expect("span");
+    let sp_11_30 = ConstructSpan1::from_raw_1based(11, 30).expect("span");
+    assert!(span_contradicted_by_beta_barrel_spans(
+        sp_11_30,
+        &[sp_28_36, sp_5_12]
+    ));
+    let slab_omp =
+        StandaloneMembraneSlab3d::minimal(MembraneSlabClass::BetaOmp, vec![sp_28_36, sp_5_12]);
+    let res_omp = evaluate_pvtopo_rm177_hybrid_standalone(&residues, &pred_alpha, &slab_omp);
+    assert!(!res_omp.pred_alpha);
+    assert!(res_omp.pred_beta);
+    assert_eq!(res_omp.beta_spans, vec![sp_28_36, sp_5_12]);
+
+    // 3. BetaOmp neural rescue when RM-177 returns Soluble (rm177_alpha_spans is empty).
+    let pred_beta = PvTopoPrediction {
+        primary_class: TopoProteinClass::BetaOmp,
+        alpha_tm_spans: Vec::new(),
+        beta_omp_spans: vec![PvTopoSpan {
+            start_1based: 5,
+            end_1based: 14,
+            orientation: MembraneCrossingOrientation::InToOut,
+        }],
+        ..pred_alpha
+    };
+    let slab_sol = StandaloneMembraneSlab3d::minimal(MembraneSlabClass::Soluble, Vec::new());
+    let res_beta_rescue = evaluate_pvtopo_rm177_hybrid_standalone(&residues, &pred_beta, &slab_sol);
+    assert!(res_beta_rescue.pred_beta);
+    assert_eq!(
+        res_beta_rescue.beta_spans,
+        vec![ConstructSpan1::from_raw_1based(5, 14).expect("span")]
+    );
+}

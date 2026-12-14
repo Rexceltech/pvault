@@ -485,25 +485,45 @@ impl DualTrackMembraneSlabs3d {
         let Some(beta) = self.active_beta_omp_slab() else {
             return false;
         };
-        if beta.spans.iter().any(|s| {
-            s.span
-                .overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA)
-        }) {
+        span_contradicted_by_beta_barrel_iter(span, beta.spans.iter().map(|s| s.span))
+    }
+}
+
+/// Permutation-invariant β-barrel contradiction check (`INV-AUDIT-3D-SLAB-SSOT-3`): returns `true`
+/// iff `span` either overlaps any β-barrel strand by `>= 5 aa` or has `>= 50%` of its length
+/// enclosed within the `[min(start), max(end)]` β-barrel domain envelope.
+#[must_use]
+pub fn span_contradicted_by_beta_barrel_spans(
+    span: ConstructSpan1,
+    beta_spans: &[ConstructSpan1],
+) -> bool {
+    span_contradicted_by_beta_barrel_iter(span, beta_spans.iter().copied())
+}
+
+fn span_contradicted_by_beta_barrel_iter(
+    span: ConstructSpan1,
+    beta_spans: impl IntoIterator<Item = ConstructSpan1>,
+) -> bool {
+    let mut min_start = u16::MAX;
+    let mut max_end = 0u16;
+    let mut any = false;
+    for b in beta_spans {
+        if b.overlaps_min_residues(span, TM_3D_SLAB_OVERLAP_MIN_AA) {
             return true;
         }
-        if let (Some(first), Some(last)) = (beta.spans.first(), beta.spans.last())
-            && let Some(env) =
-                ConstructSpan1::from_raw_1based(first.span.start_1based(), last.span.end_1based())
-        {
-            let lo = span.start_1based().max(env.start_1based());
-            let hi = span.end_1based().min(env.end_1based());
-            if hi >= lo {
-                let ov = usize::from(hi - lo) + 1;
-                return ov.saturating_mul(2) >= usize::from(span.len_u16());
-            }
-        }
-        false
+        min_start = min_start.min(b.start_1based());
+        max_end = max_end.max(b.end_1based());
+        any = true;
     }
+    if any && let Some(env) = ConstructSpan1::from_raw_1based(min_start, max_end) {
+        let lo = span.start_1based().max(env.start_1based());
+        let hi = span.end_1based().min(env.end_1based());
+        if hi >= lo {
+            let ov = usize::from(hi - lo) + 1;
+            return ov.saturating_mul(2) >= usize::from(span.len_u16());
+        }
+    }
+    false
 }
 
 fn refute_uncorroborated_1d_tm_spans(

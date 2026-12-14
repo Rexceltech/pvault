@@ -37,10 +37,12 @@ pub(super) use self::tm_3d_bayes::{
     evaluate_chain_tm_loop_sidedness_posteriors, evaluate_strongest_retained_tm_helix_posterior,
 };
 pub(crate) use self::tm_3d_bayes::{
-    Tm3dChainEvalCache, TmSpan3dEnvironment, classify_tm_helix_3d_slab_evidence,
+    StandaloneProjected3dTrack, Tm3dChainEvalCache, TmSpan3dEnvironment,
+    classify_tm_helix_3d_slab_evidence, evaluate_standalone_span_envs,
     resolve_tm_insertion_context, tm_helix_posterior_passes_admission,
 };
 pub(super) use self::tm_homolog::InitialTopologyTmSpec;
+pub use self::tm_slab::span_contradicted_by_beta_barrel_spans;
 pub(crate) use self::tm_slab::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
 #[cfg(test)]
 pub(crate) use self::tm_slab::{Tm3dCorroborationOutcome, corroborate_tm_spans_with_cached_slabs};

@@ -2,8 +2,8 @@
 //! phantom-generic DTOs (`INV-SCHEMA-IDL-1`).
 //!
 //! Each generic DTO (`SpatialConservationSummaryDto<S>`, `ConstellationConstraintMatchDto<S>`,
-//! `DisulfideCysPairDto<S>`, `ExposedFreeCysDto<S>`, `ProssRescueMutationDto<S>`,
-//! `SerpPatchDto<S>`, `HotspotResidueDto<S>`) emits an identical wire JSON representation
+//! `DisulfideCysPairDto<S>`, `ExposedFreeCysDto<S>`, `HotspotResidueDto<S>`) emits an identical
+//! wire JSON representation
 //! regardless of its zero-sized coordinate-frame marker `S`, so its `schema_name()` and
 //! `schema_id()` intentionally erase `S` to prevent duplicate `*_for_Canonical` / `*_for_Construct`
 //! definitions across `OpenAPI`, TypeScript, and Python outputs.
@@ -11,9 +11,9 @@
 use crate::constellation::ConstellationConstraintMatchDto;
 use crate::hse::{
     DisulfideCysPairDto, ExposedFreeCysDto, HotspotQuadrantCounts, HotspotResidueDto,
-    ProssRescueMutationDto, SerpPatchDto, SpatialConservationSummaryDto, SpatialConservationTier,
+    SpatialConservationSummaryDto, SpatialConservationTier,
 };
-use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_core::types::ConstructPos1;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use std::borrow::Cow;
 
@@ -85,76 +85,6 @@ impl<S> JsonSchema for ExposedFreeCysDto<S> {
                 "residue_1based": pos1,
                 "hse_up": { "type": "integer", "minimum": 0, "maximum": 255 },
                 "coord_8a": { "type": "integer", "minimum": 0, "maximum": 255 }
-            }
-        })
-    }
-}
-
-impl<S> JsonSchema for ProssRescueMutationDto<S> {
-    fn schema_name() -> Cow<'static, str> {
-        Cow::Borrowed("ProssRescueMutationDto")
-    }
-
-    fn schema_id() -> Cow<'static, str> {
-        Cow::Borrowed("pvault_3d::ProssRescueMutationDto")
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let pos1 = generator.subschema_for::<ConstructPos1>();
-        json_schema!({
-            "type": "object",
-            "required": [
-                "position_1based",
-                "wt_aa",
-                "target_aa",
-                "wt_sap_8a",
-                "predicted_delta_sap_8a"
-            ],
-            "properties": {
-                "position_1based": pos1,
-                "wt_aa": { "type": "string" },
-                "target_aa": { "type": "string" },
-                "wt_sap_8a": { "type": "number" },
-                "predicted_delta_sap_8a": { "type": "number" },
-                "pssm_log2_odds": { "type": ["number", "null"] },
-                "homolog_freq_pct": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
-                "shannon_entropy_bits": { "type": ["number", "null"] },
-                "vep_ddg_log_odds": { "type": ["number", "null"] }
-            }
-        })
-    }
-}
-
-impl<S> JsonSchema for SerpPatchDto<S> {
-    fn schema_name() -> Cow<'static, str> {
-        Cow::Borrowed("SerpPatchDto")
-    }
-
-    fn schema_id() -> Cow<'static, str> {
-        Cow::Borrowed("pvault_3d::SerpPatchDto")
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let span1 = generator.subschema_for::<ConstructSpan1>();
-        json_schema!({
-            "type": "object",
-            "required": [
-                "span",
-                "motif",
-                "mean_hse_up",
-                "mean_sap_8a",
-                "mean_shannon_entropy_bits",
-                "trevino_solubility_guarded",
-                "suggested_substitutions"
-            ],
-            "properties": {
-                "span": span1,
-                "motif": { "type": "string" },
-                "mean_hse_up": { "type": "number" },
-                "mean_sap_8a": { "type": "number" },
-                "mean_shannon_entropy_bits": { "type": "number" },
-                "trevino_solubility_guarded": { "type": "boolean" },
-                "suggested_substitutions": { "type": "array", "items": { "type": "string" } }
             }
         })
     }

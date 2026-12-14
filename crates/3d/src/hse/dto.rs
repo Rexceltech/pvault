@@ -3,9 +3,7 @@
 
 pub(super) use super::coord_mode::HseCoordinateMode;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
-use pvault_core::types::{
-    CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1,
-};
+use pvault_core::types::{CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
@@ -450,14 +448,8 @@ impl<'a> HseSapInput<'a> {
     }
 }
 
-/// Maximum number of PROSS/FuncLib surface-solubilizing rescue mutations emitted inline (`INV-5.1`).
-pub const MAX_REPORTED_PROSS_MUTATIONS: usize = 6;
-
-/// Maximum number of SERP surface-entropy reduction crystallization patches emitted inline (`INV-5.1`).
-pub const MAX_REPORTED_SERP_PATCHES: usize = 4;
-
 /// Self-contained per-residue evolutionary conservation and protection prior passed from
-/// `pvault-query` into `pvault-3d::hse` (`E16` PROSS & `E18` SERP) without creating a crate cycle.
+/// `pvault-query` into `pvault-3d::hse` without creating a crate cycle.
 #[derive(Copy, Clone, Debug)]
 pub struct ResidueEvolutionaryPrior {
     /// 1-based residue index in the evaluated user construct (`None` if unmapped or cropped out;
@@ -498,101 +490,6 @@ impl Default for ResidueEvolutionaryPrior {
             t_jet: pvault_core::epistasis::OptionalUnitQ8::NONE,
         }
     }
-}
-
-pub use super::rescue::ProssRescueSource;
-
-/// Evolutionarily and/or structurally tolerated surface-solubilizing point mutation (`E16`,
-/// Goldenzweig et al. 2016 PROSS + `PVVEP07` 3D structural guidance) targeting a solvent-exposed
-/// hydrophobic aggregation patch (`SAP-8Å >= 0.85` or hydrophobic WT `>= 0.45`).
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "", deserialize = ""))]
-pub struct ProssRescueMutationDto<S = Construct> {
-    /// 1-based position in coordinate frame `S` (`Construct` by default).
-    pub position_1based: Pos1<S>,
-    /// Wild-type hydrophobic surface residue (`L, I, V, F, Y, W, M`).
-    pub wt_aa: char,
-    /// Proposed permitted polar/charged substitution (`D, E, K, R, N, Q, S, T, H`).
-    pub target_aa: char,
-    /// Wild-type $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`).
-    pub wt_sap_8a: f32,
-    /// Predicted direct $\Delta\text{SAP}_{8\text{\AA}}$ reduction (`< 0.0`) upon substitution.
-    pub predicted_delta_sap_8a: f32,
-    /// Homolog PSSM log-odds (`log2(p_mut / p_wt)`); `None` in orphan 3D-only `PVVEP07` rescue.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pssm_log2_odds: Option<f32>,
-    /// Empirical homolog frequency (`0..=100%`) of `target_aa` at this MSA column; `None` when unaligned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub homolog_freq_pct: Option<u8>,
-    /// MSA column Shannon entropy in bits; `None` when unaligned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shannon_entropy_bits: Option<f32>,
-    /// `PVVEP07` `Struct3dTowerV3` 3D single-mutant ΔΔG in nats; `None` when 3D VEP did not run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vep_ddg_log_odds: Option<f32>,
-}
-
-/// Closed 1-byte evidence tier for non-additive strict-weak-order PROSS ranking
-/// (`INV-W3-PROSS-DUAL-3`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum ProssEvidenceTier {
-    Unscored = 0,
-    Vep3dOnly = 1,
-    MsaOnly = 2,
-    MsaPlusVep = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<ProssEvidenceTier>() == 1);
-
-impl<S> ProssRescueMutationDto<S> {
-    /// Non-additive lexicographic evidence rank key `(evidence_tier, primary_margin, secondary_margin)`
-    /// for strict total-order secondary sorting across Mode A (`MsaPlusVep` / `MsaOnly`), Mode B
-    /// (`Vep3dOnly`), and composite multi-domain PROSS proposals without adding correlated MSA and
-    /// inverse-folding log-odds (`INV-W3-PROSS-DUAL-3`, Goldenzweig et al. 2016).
-    ///
-    /// Tier precedence: `MsaPlusVep (3, vep_ddg, pssm_log2_odds)` > `MsaOnly (2, pssm_log2_odds, 0.0)`
-    /// > `Vep3dOnly (1, vep_ddg, 0.0)` > `Unscored (0, -inf, -inf)`.
-    #[inline]
-    #[must_use]
-    pub fn independent_evidence_rank_key(&self) -> (u8, f32, f32) {
-        let pssm = self.pssm_log2_odds.filter(|v| v.is_finite());
-        let vep = self.vep_ddg_log_odds.filter(|v| v.is_finite());
-        match (pssm, vep) {
-            (Some(p), Some(v)) => (ProssEvidenceTier::MsaPlusVep as u8, v, p),
-            (Some(p), None) => (ProssEvidenceTier::MsaOnly as u8, p, 0.0),
-            (None, Some(v)) => (ProssEvidenceTier::Vep3dOnly as u8, v, 0.0),
-            (None, None) => (
-                ProssEvidenceTier::Unscored as u8,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            ),
-        }
-    }
-}
-
-/// Surface conformational-entropy reduction crystallization patch (`E18`, Derewenda 2004/2011;
-/// Goldschmidt et al. 2007 `SERp`) with Trevino, Scholtz & Pace (2007) local `SAP-8Å` solubility
-/// guarding.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(bound(serialize = "", deserialize = ""))]
-pub struct SerpPatchDto<S = Construct> {
-    /// 1-based closed residue span in coordinate frame `S` (`Construct` by default).
-    pub span: Span1<S>,
-    /// Wild-type sequence motif across the window (e.g., `"KEQ"` or `"KPEQ"`).
-    pub motif: String,
-    /// Mean outward upper-hemisphere $10.0\text{ \AA}$ neighbor count across the window.
-    pub mean_hse_up: f32,
-    /// Mean $8.0\text{ \AA}$ Spatial Aggregation Propensity across the window.
-    pub mean_sap_8a: f32,
-    /// Mean MSA column Shannon entropy (bits) across the window.
-    pub mean_shannon_entropy_bits: f32,
-    /// `true` if local `SAP-8Å >= 0.80` (or mean `>= 0.65`) triggered the Trevino, Scholtz & Pace
-    /// (2007) solubility guard (retaining `Glu` negative charge and preferring `Lys/Gln -> Ser/Thr`
-    /// over `-> Ala`).
-    pub trevino_solubility_guarded: bool,
-    /// Recommended point substitutions within this patch (e.g., `["K142A", "E143A"]` or `["K142S", "Q144T"]`).
-    pub suggested_substitutions: Vec<String>,
 }
 
 /// Closed 4-variant domain ADT categorizing whole-structure 3D spatial conservation clustering

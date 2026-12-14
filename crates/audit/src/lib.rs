@@ -39,6 +39,11 @@ mod tests;
 pub use audit_ledger::{
     AuditCheckModality, AuditCheckStatus, AuditChecksLedgerDto, AuditScope, TemplateCaveatKind,
 };
+pub use chain_eval::pvtopo::{
+    StandaloneMembraneSlab3d, StandalonePvTopoHybridOutcome,
+    evaluate_pvtopo_rm177_hybrid_standalone,
+};
+pub use chain_eval::spine::span_contradicted_by_beta_barrel_spans;
 pub use diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode};
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use dto::{

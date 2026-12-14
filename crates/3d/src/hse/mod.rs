@@ -2,8 +2,7 @@
 //! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
 //! `SAP-8Å` backbone `HSE-up` hydrophobic-exposure proxy (inspired by Chennamsetty et al., 2009),
 //! 3D Cysteine Disulfide vs. Exposed Free-Thiol (`-SH`) & Metal Coordination Audit
-//! (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WAVE3-METAL-COORD-3D-1`), and `PROSS` / `SERp` Surface
-//! Rescue (`E16`, `E18`).
+//! (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WAVE3-METAL-COORD-3D-1`).
 //!
 //! Operates in a single fused upper-triangle $0 \le i < j < L$ distance pass over `BackboneResidueAtoms`
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
@@ -26,8 +25,6 @@ mod holo_metal;
 mod holo_metal_sg;
 mod interchain_disulfide;
 mod quality;
-mod rescue;
-mod rescue_serp;
 mod sap_electrostatics;
 #[cfg(test)]
 mod tests;
@@ -82,13 +79,11 @@ pub use self::dto::{
     DisulfideCysPairDto, ExposedFreeCysDto, HOTSPOT_ENTROPY_THRESHOLD_BITS,
     HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto,
     HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
-    MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, MSA_METAL_CONSERVATION_MIN_COL_MEFF,
-    MSA_METAL_CONSERVATION_MIN_COL_OCC, MSA_METAL_CONSERVATION_MIN_FREQ,
-    MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation, PerResidue3dQuality,
-    ProssRescueMutationDto, ProssRescueSource, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-    SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
-    SpatialConservationSummaryDto, SpatialConservationTier, compute_experimental_bfactor_z_scores,
-    truncate_cys_audit_lists,
+    MSA_METAL_CONSERVATION_MIN_COL_MEFF, MSA_METAL_CONSERVATION_MIN_COL_OCC,
+    MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
+    PerResidue3dQuality, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
+    SURFACE_LIABILITY_HSE_UP_MAX, SpatialConservationSummaryDto, SpatialConservationTier,
+    compute_experimental_bfactor_z_scores, truncate_cys_audit_lists,
 };
 pub use self::excised_disulfide::{
     BrokenDisulfideCause, BrokenNativeDisulfidePartner, ExcisedDisulfidePartnerInput,
@@ -124,22 +119,6 @@ pub use self::interchain_disulfide::{
 pub use self::quality::{
     MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
     smooth_predicted_plddt_modeled_mask,
-};
-pub use self::rescue::{
-    PROSS_VEP_MODE_A_MIN_DDG_NATS, PROSS_VEP_MODE_B_MIN_DDG_NATS,
-    PROSS_VEP_MODE_B_PARTIAL_MSA_MAX_ENTROPY_BITS, PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_NEFF,
-    PROSS_VEP_MODE_B_PARTIAL_MSA_MIN_OCC, ProssBackboneFilter, ProssColloidalChargeSignPolicy,
-    ProssGateRejectionCounts, ProssRescueOptions, ProssRescueOutcome, ProssVepGuidance,
-    is_positive_phi_glycine, propose_pross_surface_rescue, propose_pross_surface_rescue_ranked,
-    propose_pross_surface_rescue_ranked_with_filter,
-    propose_pross_surface_rescue_ranked_with_options, propose_pross_surface_rescue_with_filter,
-};
-pub use self::rescue_serp::{
-    SERP_MAX_EXP_BFACTOR_Z, SERP_MAX_EXP_HALF_BFACTOR, SERP_MIN_PLDDT,
-    SERP_TREVINO_GUARD_MEAN_SAP_THRESHOLD, build_camelid_vhh_fr2_protected_mask,
-    detect_serp_crystallization_patches, detect_serp_crystallization_patches_scored,
-    detect_serp_crystallization_patches_with_gaps, is_trevino_forbidden_mutation,
-    parse_serp_substitution_token,
 };
 pub use self::sap_electrostatics::{
     EXTREME_SAP_8A_WARNING_THRESHOLD, SapGlobularStatus, SurfaceSapProfile,

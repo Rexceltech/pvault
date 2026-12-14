@@ -976,3 +976,52 @@ fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
         );
     }
 }
+
+#[test]
+fn beta_barrel_girdle_uses_single_phase_tyr_interface_and_preserves_polar_penalties() {
+    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+
+    let (mut seq, atoms, ss) = build_synthetic_beta_barrel(BetaBarrelSynthSpec {
+        n_strands: 8,
+        radius_a: 8.0,
+        inside_out: true,
+        all_parallel: false,
+        attach_soluble_domain: false,
+    });
+    // Replace outward hydrophobic/aromatic residues with Tyr (core_e=0.71, aro_e=0.94):
+    // single-phase interfacial rim `[half_h - 1.5, half_h]` grants `max(0.71, 0.94) = 0.94`
+    // without ever summing `0.71 + 0.94 = 1.65`, while a polar-faced barrel (Asp/Glu outward)
+    // retains its negative `core_e` penalties and is strictly rejected as Soluble.
+    let mut n_outward_tyr = 0usize;
+    for res in &mut seq {
+        if matches!(*res, Residue::L | Residue::V | Residue::W) {
+            *res = Residue::Y;
+            n_outward_tyr += 1;
+        }
+    }
+    let mut inp_tyr = MembraneSlabInput::new(&atoms, &seq, &[], PerResidue3dQuality::Unannotated);
+    inp_tyr.dssp_states = Some(&ss);
+    let res_tyr = detect_membrane_slab(&inp_tyr);
+    assert_eq!(res_tyr.class, MembraneSlabClass::BetaOmp);
+    let max_per_tyr = transfer_energy_kcal(Residue::Y).max(aromatic_belt_bonus_kcal(Residue::Y));
+    assert!(
+        res_tyr.slab_energy <= (n_outward_tyr as f32) * max_per_tyr + 1e-3,
+        "Tyr β-barrel slab_energy {} exceeded single-phase ceiling {}",
+        res_tyr.slab_energy,
+        (n_outward_tyr as f32) * max_per_tyr
+    );
+
+    let seq_polar: Vec<Residue> = seq
+        .iter()
+        .map(|&r| if r == Residue::Y { Residue::D } else { r })
+        .collect();
+    let mut inp_polar =
+        MembraneSlabInput::new(&atoms, &seq_polar, &[], PerResidue3dQuality::Unannotated);
+    inp_polar.dssp_states = Some(&ss);
+    let res_polar = detect_membrane_slab(&inp_polar);
+    assert_eq!(
+        res_polar.class,
+        MembraneSlabClass::Soluble,
+        "Outward Asp-substituted β-barrel must preserve negative polar core_e and classify Soluble"
+    );
+}

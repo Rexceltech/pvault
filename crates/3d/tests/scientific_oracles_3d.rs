@@ -12,10 +12,9 @@
 )]
 
 use pvault_3d::hse::{
-    CysRedoxState, HseSapInput, PerResidue3dQuality, ResidueEvolutionaryPrior,
-    compute_experimental_bfactor_z_scores, compute_outward_sidechain_unit_vector,
-    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
-    detect_serp_crystallization_patches, has_3d_third_metal_ligand_near_hx3h,
+    CysRedoxState, HseSapInput, PerResidue3dQuality, compute_experimental_bfactor_z_scores,
+    compute_outward_sidechain_unit_vector, compute_spatial_conservation_hse_and_sap,
+    compute_spatial_conservation_hse_sap_with_input, has_3d_third_metal_ligand_near_hx3h,
     is_helical_or_sheet_core,
 };
 use pvault_3d::metrics::{compute_kabsch_tm_score, compute_kabsch_tm_score_normalized};
@@ -820,34 +819,6 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
             "Paired antiparallel beta-sheet interior residue {idx} must be protected by Kabsch-Sander DSSP"
         );
     }
-
-    let (hotspots_paired, _) =
-        compute_spatial_conservation_hse_and_sap(&paired_atoms, Some(&seq_sheet), None);
-    let priors_paired: Vec<ResidueEvolutionaryPrior> = seq_sheet
-        .iter()
-        .enumerate()
-        .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-            wt_residue: wt,
-            aa_log2_odds: [0.5; 20],
-            aa_freq_pct: [15; 20],
-            shannon_entropy_bits: 1.90,
-            occupancy: 0.95,
-            is_protected_site: false,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        })
-        .collect();
-    let sheet_patches = detect_serp_crystallization_patches(
-        &paired_atoms,
-        &hotspots_paired,
-        &priors_paired,
-        PerResidue3dQuality::Unannotated,
-    );
-    assert!(
-        sheet_patches.is_empty(),
-        "Paired antiparallel beta-sheet must be excluded from SERp crystallization mutagenesis"
-    );
 }
 
 /// (f-1) `3D-12`: Flanking Lys/Glu gatekeepers reduce local `sap_score_8a` relative to flanking Gly/Ala.
@@ -1414,10 +1385,10 @@ fn test_rm120_anchored_torsion_frame_quality_chi_and_bounds() {
     assert!(AnchoredTorsionFrame::from_bytes(&overflow_hdr).is_err());
 }
 
-/// (`RM-120` e/f): Carugo-Argos within-chain $B'$-factor `z_i` positive-subset oracle,
-/// `SERp` loop-mobility ranking monotonicity, and `plddt_rgba` / `b_factor_rgba` parity vectors.
+/// (`RM-120` e/f): Carugo-Argos within-chain $B'$-factor `z_i` positive-subset oracle
+/// and `plddt_rgba` / `b_factor_rgba` parity vectors.
 #[test]
-fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
+fn test_rm120_carugo_argos_bfactor_zscore_and_color_parity() {
     let half_b = [40u8, 40, 40, 40, 40, 80, 80, 80, 80, 80, 0, 0];
     let zs = compute_experimental_bfactor_z_scores(&half_b, half_b.len());
     for &z in &zs[0..5] {
@@ -1431,58 +1402,6 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
 
     let flat_zs = compute_experimental_bfactor_z_scores(&[40u8; 16], 16);
     assert!(flat_zs.iter().all(|&z| z == 0.0));
-
-    // 4 disjoint KEQ loops across a 32-residue extended coil (`GGGGKEQGGGGKEQGGGGKEQGGGGKEQGGGG`):
-    // `MAX_REPORTED_SERP_PATCHES == 3`, so under Unannotated loops at 5, 12, 19 outrank loop #4;
-    // giving loop #4 (26..=28, indices 25..28) elevated crystallographic mobility (60 A^2 -> q=120,
-    // Carugo-Argos z = sqrt(29/3) > 3.0 -> +1.50 mobility bonus) promotes loop #4 into the top-3 patches!
-    let seq: Vec<Residue> = b"GGGGKEQGGGGKEQGGGGKEQGGGGKEQGGGG"
-        .iter()
-        .map(|&b| Residue::from_ascii(b).unwrap())
-        .collect();
-    let angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); seq.len()];
-    let atoms = synthesize_ideal_backbone(&seq, &angles);
-    let (hotspots, _) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
-    let priors: Vec<ResidueEvolutionaryPrior> = seq
-        .iter()
-        .enumerate()
-        .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-            wt_residue: wt,
-            aa_log2_odds: [0.5; 20],
-            aa_freq_pct: [15; 20],
-            shannon_entropy_bits: if i >= 24 { 1.00 } else { 2.15 },
-            occupancy: 0.95,
-            is_protected_site: false,
-            has_msa_coverage: true,
-            ..ResidueEvolutionaryPrior::default()
-        })
-        .collect();
-    let unannot_serp = detect_serp_crystallization_patches(
-        &atoms,
-        &hotspots,
-        &priors,
-        PerResidue3dQuality::Unannotated,
-    );
-    assert!(
-        unannot_serp.iter().all(|p| p.span.start_1based() < 26),
-        "Unexpected loop #4 in unannotated top-3: {unannot_serp:?}"
-    );
-
-    let mut loop4_mobile = [30u8; 32];
-    loop4_mobile[25] = 120;
-    loop4_mobile[26] = 120;
-    loop4_mobile[27] = 120;
-    let mobile_serp = detect_serp_crystallization_patches(
-        &atoms,
-        &hotspots,
-        &priors,
-        PerResidue3dQuality::ExperimentalHalfBFactor(&loop4_mobile),
-    );
-    assert!(
-        mobile_serp.iter().any(|p| p.span.start_1based() == 26),
-        "Hypermobile loop #4 (pos 26..28) must rank into top-3 SERp patches: {mobile_serp:?}"
-    );
 
     assert_eq!(plddt_rgba(95.0), [0.0, 0.325, 0.839, 1.0]);
     assert_eq!(plddt_rgba(80.0), [0.396, 0.796, 0.953, 1.0]);
@@ -2233,104 +2152,6 @@ fn oracle_lane1_dssp_proline_amide_h_exclusion() {
     assert!(
         !is_helical_or_sheet_core_with_residues_and_gaps(&atoms, &pro_seq, 5, &[]),
         "Proline lacks backbone amide N-H donor and must not fabricate helical H-bond core"
-    );
-}
-
-#[test]
-fn oracle_lane1_pross_positive_phi_gly_protection() {
-    use pvault_3d::hse::{
-        ProssBackboneFilter, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
-        is_positive_phi_glycine, propose_pross_surface_rescue_ranked_with_filter,
-    };
-    use pvault_core::types::ConstructPos1;
-
-    // PROSS positive-phi Gly protection (`Goldenzweig et al. 2016`)
-    let seq = [Residue::A, Residue::G, Residue::A, Residue::G, Residue::A];
-    let angles = [
-        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
-        (65.0 * PI / 180.0, 30.0 * PI / 180.0, PI), // positive-phi Gly at idx 1
-        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
-        (-65.0 * PI / 180.0, -40.0 * PI / 180.0, PI), // negative-phi Gly at idx 3
-        (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI),
-    ];
-    let bb = synthesize_ideal_backbone(&seq, &angles);
-    assert!(is_positive_phi_glycine(&bb, 1, Residue::G, &[]));
-    assert!(!is_positive_phi_glycine(&bb, 3, Residue::G, &[]));
-    assert!(!is_positive_phi_glycine(&bb, 1, Residue::A, &[]));
-    // Unsorted gap_runs with break at idx=1 and zero-missing-residue proteolytic nicks
-    // (`PolymerGapRun(1, 0)`) must both fail closed (`false`), while out-of-bounds / idx=0
-    // entries are canonicalized away without suppressing protection at idx=1 (`true`).
-    let unsorted_gaps = [
-        pvault_core::types::PolymerGapRun::new(4, 2),
-        pvault_core::types::PolymerGapRun::new(3, 1),
-        pvault_core::types::PolymerGapRun::new(1, 3),
-    ];
-    assert!(
-        !is_positive_phi_glycine(&bb, 1, Residue::G, &unsorted_gaps),
-        "Unsorted gap_runs placing a break at idx=1 must fail closed"
-    );
-    assert!(
-        !is_positive_phi_glycine(
-            &bb,
-            1,
-            Residue::G,
-            &[pvault_core::types::PolymerGapRun::new(1, 0)]
-        ),
-        "Zero-missing-residue proteolytic nick PolymerGapRun(1, 0) at idx=1 must fail closed"
-    );
-    assert!(
-        is_positive_phi_glycine(
-            &bb,
-            1,
-            Residue::G,
-            &[
-                pvault_core::types::PolymerGapRun::new(99, 3),
-                pvault_core::types::PolymerGapRun::new(0, 5),
-            ]
-        ),
-        "Out-of-bounds and idx=0 gap runs must be stripped by canonicalization"
-    );
-
-    let mk_spot = |idx: u16| ResidueSpatialHotspot {
-        residue_idx: idx,
-        hse_up: 3,
-        hse_down: 9,
-        coord_8a: 6,
-        coord_10a: 12,
-        shannon_entropy_bits: 2.0,
-        contact_entropy_8a: 2.0,
-        quadrant: pvault_3d::hse::HotspotQuadrant::SurfaceMutable,
-        sap_8a: 1.40,
-        cys_redox_state: None,
-    };
-    let mk_prior = |pos1: u16, wt: Residue| ResidueEvolutionaryPrior {
-        construct_pos: ConstructPos1::new(pos1),
-        wt_residue: wt,
-        aa_log2_odds: [1.5; 20],
-        aa_freq_pct: [20; 20],
-        shannon_entropy_bits: 2.0,
-        occupancy: 0.95,
-        is_protected_site: false,
-        has_msa_coverage: true,
-        ..ResidueEvolutionaryPrior::default()
-    };
-    let hotspots = [mk_spot(1), mk_spot(3)];
-    let priors = [mk_prior(2, Residue::G), mk_prior(4, Residue::G)];
-    let filtered = propose_pross_surface_rescue_ranked_with_filter(
-        &hotspots,
-        &priors,
-        ProssBackboneFilter::BackboneAtoms {
-            atoms: &bb,
-            gap_runs: &[],
-        },
-    );
-    assert!(
-        filtered.iter().all(|m| m.position_1based.get() != 2),
-        "Positive-phi Gly (pos 2) must be protected by PROSS backbone filter"
-    );
-    assert!(
-        filtered.iter().any(|m| m.position_1based.get() == 4),
-        "Negative-phi Gly (pos 4) in hydrophobic surface patch must remain eligible"
     );
 }
 

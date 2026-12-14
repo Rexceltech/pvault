@@ -63,17 +63,22 @@ const MAX_AZIMUTHAL_GAP_RAD: f64 = 160.0 * (core::f64::consts::PI / 180.0);
 const MIN_ANTIPARALLEL_RING_PCT: usize = 70;
 
 /// Inside-out amphipathic β-barrel sidechain polarity thresholds (`Wimley 2003`; `Schulz 2002`),
-/// calibrated empirically on the White & Wimley (1999) whole-residue octanol + interfacial aromatic
-/// scale. Each traversing β-strand exposes ~4–6 outward lipid-facing residues across the 22–32 Å
-/// outer membrane core, requiring a net hydrophobic outward face (`mean_out >= 0.35 kcal/mol`),
-/// inside-out polarity contrast (`mean_out - mean_in >= 0.50 kcal/mol`), and a per-strand lipid
-/// stabilization floor (`>= 1.8 kcal/mol/strand`, excluding large hydrophilic β-propellers).
+/// calibrated on the non-double-counted White & Wimley (1999) single-phase octanol/interface
+/// transfer scale (`INV-W1B-SLAB-DISJOINT-1`). Each traversing β-strand exposes ~4–6 outward
+/// lipid-facing residues across the 22–32 Å outer membrane core, requiring a net hydrophobic
+/// outward face (`mean_out >= 0.35 kcal/mol`), inside-out polarity contrast
+/// (`mean_out - mean_in >= 0.50 kcal/mol`), and a single-phase per-strand lipid stabilization
+/// floor (`>= 1.45 kcal/mol/strand`, excluding large hydrophilic β-propellers).
 const MIN_OUTWARD_SC_ATOMS: usize = 16;
 const MIN_INWARD_SC_ATOMS: usize = 10;
 const MIN_OUTWARD_MEAN_E_KCAL: f32 = 0.35;
 const MIN_POLARITY_CONTRAST_KCAL: f32 = 0.50;
-const MIN_BETA_SLAB_ENERGY_KCAL: f32 = 12.0;
-const MIN_BETA_ENERGY_PER_STRAND_KCAL: f32 = 1.8;
+const MIN_BETA_SLAB_ENERGY_KCAL: f32 = 9.6;
+const MIN_BETA_ENERGY_PER_STRAND_KCAL: f32 = 1.45;
+/// Inner boundary margin (`1.5 Å` inside `half_h`) where outward interfacial aromatic girdle
+/// residues (`W, F, Y`) receive their single-phase transfer maximum `max(core_e, aro_e)`
+/// (promoting `Tyr` from octanol `0.71` to POPC-interface `0.94` with zero double-counting).
+const BETA_INNER_GIRDLE_MARGIN_A: f64 = 1.5;
 
 const TOP_COARSE_CANDIDATES: usize = 3;
 const COARSE_BASIN_SEP_COS: f64 = 0.85;
@@ -658,10 +663,21 @@ fn validate_beta_barrel_plane(
             let z_abs = (dot_f64(a.ca_rel, normal) - ring_z_center).abs();
             if radial_cos > 0.15 && a.hse_up <= SURFACE_LIABILITY_HSE_UP_MAX {
                 if z_abs <= half_h + 1e-4 {
-                    out_e_sum += a.core_e;
+                    // Single-phase transfer energy: strictly never sums `core_e + aro_e`.
+                    // Outward aromatic girdle residues (`W, F, Y`, `aro_e > 0`) sitting in the
+                    // inner interfacial rim `[half_h - 1.5, half_h]` take `max(core_e, aro_e)`
+                    // (promoting `Tyr` `0.71 -> 0.94`), while non-aromatic polar/charged residues
+                    // preserve exact negative `core_e` penalties (`INV-W1B-SLAB-DISJOINT-1`).
+                    let single_phase_e =
+                        if z_abs >= half_h - BETA_INNER_GIRDLE_MARGIN_A && a.aro_e > 0.0 {
+                            a.core_e.max(a.aro_e)
+                        } else {
+                            a.core_e
+                        };
+                    out_e_sum += single_phase_e;
                     out_cnt += 1;
-                    span_out_e += a.core_e;
-                    total_slab_e += a.core_e;
+                    span_out_e += single_phase_e;
+                    total_slab_e += single_phase_e;
                 } else if z_abs <= half_h + AROMATIC_BELT_HALF_BAND_A + 1e-4 {
                     total_slab_e += a.aro_e;
                     span_out_e += a.aro_e;

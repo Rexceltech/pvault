@@ -59,10 +59,9 @@ pub use dto::{
     HomologClusterHitDto, HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto,
     InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass, LookupEnrichment,
     MapExcisionOutcome, Measure3dTarget, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, ProssRescueMutationDto,
-    ProssRescueSource, ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
-    SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
-    TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
+    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, ResidueContactMeasurementDto,
+    ResidueContactQuery, ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D,
+    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
     classify_buffer_zone_ph74, evaluate_n_degron_audit,
 };
 pub(crate) use dto::{

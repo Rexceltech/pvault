@@ -3,9 +3,9 @@
 //! Disulfide Classifiers (`Vidarsson et al., 2014`; `Liu & May, 2012`)
 //! (`pvault_core::biophysics::immunoglobulin`).
 //!
-//! Single source of truth shared across `pvault-3d` (`SERp` / `PROSS` `VHH` `FR2` hallmark
-//! protection) and `pvault-audit` (Ig biology classification, `CDR` span extraction, and `IgG`
-//! core-hinge interchain disulfide recognition; `INV-1B-2`, `INV-S3A-VHH-FR2-2`, `RW-3`).
+//! Single source of truth for conserved V-domain framework triad scanning (`Cys23..Trp41..Y[YF]C104`),
+//! camelid `VHH` `FR2` hydrophilic hallmark detection, and `IgG` core-hinge interchain disulfide
+//! recognition (`INV-1B-2`, `INV-S3A-VHH-FR2-2`, `RW-3`).
 
 use crate::types::{ConstructPos1, ConstructSpan1, Residue};
 

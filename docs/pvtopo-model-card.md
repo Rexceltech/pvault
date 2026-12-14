@@ -25,10 +25,10 @@ All inference executes in pure safe Rust (`#![forbid(unsafe_code)]`) over zero-c
 ## 2. Architecture & Multimodal Contract
 
 - **Backbone (`A1`)**: 6-block dilated 1D ConvNeXt (`C = 128` channels, dilations `[1, 2, 4, 8, 16, 32]`, `59`-channel tri-modal input stem) feeding a **semi-Markov `D_min = 10 aa` 13-state linear-chain CRF** (`PVTOPO01` format v2) with per-regime Gibbs temperature calibration (`T* = [1.184, 1.209, 1.140, 1.149]`).
-- **Tri-Modal Input (`59` channels)** with strict modality-dropout training (`1D-only`, `1D+MSA`, `1D+3D`, `1D+MSA+3D`):
-  - **1D Sequence**: 20-AA one-hot, biophysical propensities, N/C-terminal positional encodings, and optional taxonomy superkingdom cues.
-  - **MSA Profile**: Ekeberg-weighted column amino-acid frequencies, Shannon entropy, gap occupancy, and effective depth ($N_{\text{eff}}$).
-  - **3D Geometry**: Local backbone secondary structure (`DSSP`), relative solvent exposure (`HSE`), and structural confidence masks (with adversarial N-terminal 30-aa 3D masking and `SilverSlab3d` partial masking during training so truncated crystal structures never trigger false-positive signal peptides).
+- **Tri-Modal Input (`59` channels, `use_biophys_1d = false`, `use_slab_channels = false`)** with strict modality-dropout training (`1D-only`, `1D+MSA`, `1D+3D`, `1D+MSA+3D`):
+  - **1D Sequence & Positional / Taxonomy Cues (`30` channels)**: `21`-ch AA one-hot (`20` canonical + `1` unknown), `4`-ch coarse taxonomy superkingdom one-hot, and `5`-ch length-invariant N/C-terminal positional encodings (zero hand-engineered 1D biophysical propensity channels).
+  - **MSA Profile (`23` channels)**: `20` Ekeberg-weighted column amino-acid frequencies, `1` gap occupancy (`gap_frac`), `1` normalized Shannon entropy (`norm_entropy`), and `1` binary `has_msa_col` validity indicator (no explicit $N_{\text{eff}}$ depth channel).
+  - **3D Geometry (`6` channels)**: Full-length AFDB local backbone secondary structure (`dssp_h`, `dssp_e`, `dssp_c`), normalized `HSE-up` solvent exposure (`hse_up_norm`), `pLDDT` (`plddt_norm`), and binary `has_3d_col` validity mask (zero 3D membrane-slab input channels; trained with adversarial N-terminal 30-aa 3D masking and `SilverSlab3d` partial masking so truncated crystal structures never trigger false-positive signal peptides).
 - **Exact Parity**: Zero-PyTorch pure-Rust inference matches PyTorch golden references `8 / 8` on exact Viterbi paths (`max |Δ emissions| = 8.64e-7`, `max |Δ log_z| = 1.91e-6`, `max |Δ posteriors| = 3.04e-6`).
 - **3D Hybrid Integration**: Inside `pvault audit`, `PVTOPO01` v3 fuses seamlessly with deterministic Wimley–White 3D membrane-slab geometry and Chow-thresholded (`>= 0.85`) orientation confidence anchoring.
 
@@ -37,7 +37,7 @@ All inference executes in pure safe Rust (`#![forbid(unsafe_code)]`) over zero-c
 ## 3. Training Corpus, Axis-5 Quarantine & Licensing
 
 - **Commercial-Clean, Axis-5 Quarantined Corpus (`PVTSHD02` v3)**: `10,411` proteins (`5,411` `< 30%`-ID clusters) built exclusively from commercial-permissive sources (`CC-BY-4.0` non-rule Swiss-Prot + deterministic 3D membrane-slab labeling over `CC0-1.0` `PDB100` & `CC-BY-4.0` `AFDB`; zero `OPM` or `PDBTM` data).
-- **Strict 5-Axis Dual-Oracle Quarantine**: Enforces zero exact-accession, `SeqHash64`, `UniRef30`, `Swiss-Prot` cluster, AND **Axis-5 Karlin–Altschul `E <= 1e-3` / `>= 25%` ungapped sequence-identity homolog quarantine** against both external blind evaluation sets (`uniprot_signal_peptide` and all `16,147` `DeepTMHMM` benchmark proteins).
+- **Strict 5-Axis Dual-Oracle Quarantine**: Enforces zero exact-accession, `SeqHash64`, `UniRef30`, `Swiss-Prot` cluster, AND **Axis-5 local Smith–Waterman homology quarantine (`>= 30%` local SW identity over `>= 40 aa` with `>= 50%` shorter-chain coverage, or `>= 30%` over the N-terminal `70 aa` with `>= 15 aa` aligned, at `E <= 1e-3`)** against both external blind evaluation sets (`uniprot_signal_peptide` and all `16,147` `DeepTMHMM` benchmark proteins).
 - **Licensing**:
   - `pvault` source code (`crates/`, `scripts/`): **`AGPL-3.0-or-later`** ([`LICENSE`](../LICENSE)).
   - Official pre-trained `PVTOPO01` weights (`*.pvtopo`): **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](../LICENSE-MODEL.md)). Commercial dual licensing is available via **[support@rexceltech.com](mailto:support@rexceltech.com)**.
@@ -56,6 +56,7 @@ All inference executes in pure safe Rust (`#![forbid(unsafe_code)]`) over zero-c
 | **SP vs. TM1 Confusion FPR (`n = 228`, ↓)** | `0.0746` | `0.0439` | **`0.0395`** (`9/228`) | `0.0000` in 3D hybrid |
 | **`mTP` as SP FPR / `mTP` Recall (`n = 294`)** | `0.0306` / `0.2143` | `0.0170` / `0.4320` | **`0.0170` (`5/294`) / `0.4592`** | Cytosolic `@walker_a` FPR `0.0056` (`1/177`) |
 | **Adversarial Missing N-Term-30 3D Guard (`n = 2,400`)** | — | — | **`ΔFPR = +0.0029`** | Resilient to N-terminally truncated PDBs |
+| **Live Calibration (`ECE₁₀` / Brier, `n = 3,453`)** | `0.0175` / `0.0195` | `0.0096` / `0.0125` | **`0.0062` (`0.0056` Wave 1) / `0.0084`** | Measured live on blind `Sec/SPI` posteriors |
 
 ### 4.2 Transmembrane & $\beta$-Barrel Benchmark (`DeepTMHMM`, `n = 16,147`: `1,862` $\alpha$-TM, `221` $\beta$-OMP, `2,604` SP, `11,460` Globular)
 
@@ -67,6 +68,7 @@ All inference executes in pure safe Rust (`#![forbid(unsafe_code)]`) over zero-c
 | **`TOPO_DOM` Orientation Acc (Strict / Loop-Cond)** | `0.7433` / `0.8279` | `0.7758` / `0.8652` | **`0.7889` / `0.8815`** | `0.7889` (`0.8004` / `0.8972` on 3D subset) |
 | **Soluble Globular $\alpha$-TM FPR (↓)** | `0.0040` | `0.0064` | **`0.0041`** | **`0.0019`** |
 | **SP vs. TM1 Confusion FPR (↓)** | `0.0081` | `0.0165` | **`0.0050`** | **`0.0000`** (`0/2,604`) |
+| **Live Calibration (`ECE₁₀` / Brier, `n = 15,926`)** | `0.0170` / `0.0219` | `0.0223` / `0.0194` | **`0.0108` / `0.0122`** | Abstained on discrete 3D hybrid overrides |
 
 *Key `v2 → v3` upgrade*: Enforcing semi-Markov `D_min = 10 aa` TM helix duration and strict Axis-5 homology quarantine delivered massive $\alpha$-TM boundary improvements across every modality (`1D-only` segment F1 `0.5788 → 0.8127`, `1D+MSA` `0.7319 → 0.8746`, `1D+MSA+3D` `0.8442 → 0.9110`), eliminated all `β`-OMP false positives (`0 / 15,926`), and drove `3D`-hybrid `SP vs. TM1` confusion to `0.0000` (`0 / 2,604`).
 

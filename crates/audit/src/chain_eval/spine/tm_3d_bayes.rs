@@ -597,6 +597,170 @@ fn evaluate_track_span_envs(
     envs
 }
 
+/// Borrowed query-projected per-residue 3D backbone track for standalone `PVTOPO01 + RM-177`
+/// hybrid evaluation without rebuilding a full [`PrecomputedChainSpine`].
+pub(crate) struct StandaloneProjected3dTrack<'a> {
+    pub(crate) modeled_ca: &'a [Option<[f32; 3]>],
+    pub(crate) modeled_sc_dir: &'a [Option<[f32; 3]>],
+    pub(crate) is_globular_structured: &'a [bool],
+    pub(crate) crosses_gap_after: &'a [bool],
+}
+
+fn collect_standalone_structured_atoms(
+    track: &StandaloneProjected3dTrack<'_>,
+    residues: &[Residue],
+    tm_spans: &[TopologySpanDto],
+) -> Vec<StructuredTrackAtom> {
+    let n = residues
+        .len()
+        .min(track.modeled_ca.len())
+        .min(track.is_globular_structured.len());
+    let mut out = Vec::with_capacity(n);
+    for (q0, &res) in residues.iter().enumerate().take(n) {
+        if !track.is_globular_structured[q0] {
+            continue;
+        }
+        let Some(ca) = track.modeled_ca[q0] else {
+            continue;
+        };
+        if !pvault_3d::math::is_finite_xyz(ca) {
+            continue;
+        }
+        let Ok(q0_u16) = u16::try_from(q0) else {
+            continue;
+        };
+        let q1 = q0_u16.saturating_add(1);
+        let mut exact_tm_idx = NON_TM_EXACT_IDX;
+        let mut is_any_tm_or_flank = false;
+        for (tm_i, t) in tm_spans.iter().enumerate() {
+            let ts = t.span.start_1based();
+            let te = t.span.end_1based();
+            if exact_tm_idx == NON_TM_EXACT_IDX
+                && q1 >= ts
+                && q1 <= te
+                && let Ok(idx_u16) = u16::try_from(tm_i)
+                && idx_u16 < NON_TM_EXACT_IDX
+            {
+                exact_tm_idx = idx_u16;
+            }
+            if q1 >= ts.saturating_sub(NON_TM_SEQ_EXCLUSION_AA)
+                && q1 <= te.saturating_add(NON_TM_SEQ_EXCLUSION_AA)
+            {
+                is_any_tm_or_flank = true;
+            }
+        }
+        let sc_opt = track
+            .modeled_sc_dir
+            .get(q0)
+            .copied()
+            .flatten()
+            .filter(|v| pvault_3d::math::is_finite_xyz(*v));
+        let (sc_dir, has_sc_dir) = sc_opt.map_or(([0.0; 3], false), |v| (v, true));
+        out.push(StructuredTrackAtom {
+            q0: q0_u16,
+            ca,
+            sc_dir,
+            kd_tenths: kd_tenths_for_residue(res),
+            exact_tm_idx,
+            has_sc_dir,
+            is_any_tm_or_flank,
+        });
+    }
+    out
+}
+
+fn collect_standalone_span_core_atoms(
+    track: &StandaloneProjected3dTrack<'_>,
+    residues: &[Residue],
+    span: ConstructSpan1,
+) -> (Vec<TmCoreAtom>, usize, bool) {
+    let s0 = usize::from(span.start_1based().saturating_sub(1));
+    let e0 = usize::from(span.end_1based())
+        .min(residues.len())
+        .min(track.modeled_ca.len());
+    let span_len = usize::from(span.len_u16()).max(1);
+    if e0 <= s0 {
+        return (Vec::new(), span_len, false);
+    }
+    let mut out = Vec::with_capacity(e0 - s0);
+    let mut prev_modeled_q0: Option<usize> = None;
+    let mut crosses_gap = false;
+    for (q0, &res) in residues.iter().enumerate().take(e0).skip(s0) {
+        let Some(ca) = track.modeled_ca[q0] else {
+            continue;
+        };
+        if !pvault_3d::math::is_finite_xyz(ca) {
+            continue;
+        }
+        let Ok(q0_u16) = u16::try_from(q0) else {
+            continue;
+        };
+        if let Some(prev_q0) = prev_modeled_q0
+            && track
+                .crosses_gap_after
+                .get(prev_q0)
+                .copied()
+                .unwrap_or(false)
+        {
+            crosses_gap = true;
+        }
+        prev_modeled_q0 = Some(q0);
+        let sc_opt = track
+            .modeled_sc_dir
+            .get(q0)
+            .copied()
+            .flatten()
+            .filter(|v| pvault_3d::math::is_finite_xyz(*v));
+        let (sc_dir, has_sc_dir) = sc_opt.map_or(([0.0; 3], false), |v| (v, true));
+        out.push(TmCoreAtom {
+            q0: q0_u16,
+            ca,
+            sc_dir,
+            kd_tenths: kd_tenths_for_residue(res),
+            has_sc_dir,
+        });
+    }
+    (out, span_len, crosses_gap)
+}
+
+/// Evaluates per-span 3D physical environments (`NonSpanningLoop`, `BuriedInHydrophilicGlobularShell`,
+/// `ExposedLipidBeltOrTmBundle`, `InsufficientFlankContext`, `Unmodeled`) on a standalone projected
+/// 3D track using the exact production [`evaluate_span_env_on_track`] kernel.
+#[must_use]
+pub(crate) fn evaluate_standalone_span_envs(
+    residues: &[Residue],
+    tm_spans: &[TopologySpanDto],
+    track: &StandaloneProjected3dTrack<'_>,
+) -> Vec<TmSpan3dEnvironment> {
+    if tm_spans.is_empty() || residues.is_empty() || track.modeled_ca.is_empty() {
+        return vec![TmSpan3dEnvironment::Unmodeled; tm_spans.len()];
+    }
+    let structured_atoms = collect_standalone_structured_atoms(track, residues, tm_spans);
+    let mut envs = Vec::with_capacity(tm_spans.len());
+    for (tm_idx, span) in tm_spans.iter().enumerate() {
+        let (modeled_atoms, span_len, crosses_gap) =
+            collect_standalone_span_core_atoms(track, residues, span.span);
+        let modeled_meets_70pct = modeled_atoms.len() >= 2
+            && modeled_atoms.len().saturating_mul(10) >= span_len.saturating_mul(7);
+        let end_to_end_sq = span_ca_end_to_end_sq(&modeled_atoms);
+        let env = if modeled_meets_70pct {
+            evaluate_span_env_on_track(
+                tm_idx,
+                span.span,
+                &modeled_atoms,
+                crosses_gap,
+                end_to_end_sq,
+                residues.len(),
+                &structured_atoms,
+            )
+        } else {
+            TmSpan3dEnvironment::Unmodeled
+        };
+        envs.push(env);
+    }
+    envs
+}
+
 impl<'a> Tm3dChainEvalCache<'a> {
     fn build_from_cow(
         residues: &[Residue],

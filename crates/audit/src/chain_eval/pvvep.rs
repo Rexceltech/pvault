@@ -325,8 +325,6 @@ pub(crate) struct PvvepProteinLandscape {
     wt_ascii: Vec<u8>,
     neural: LandscapeNeuralOutput,
     default_indel_mode: Pvvep07DefaultIndelMode,
-    #[cfg(test)]
-    pub(crate) struct3d_single_de_nats: Option<Vec<[f32; 20]>>,
     pub(crate) ref_to_atom: Vec<Option<usize>>,
     pub(crate) struct3d_col_covered: Vec<bool>,
     pub(crate) msa_col_covered: Vec<bool>,
@@ -793,21 +791,6 @@ impl PvvepProteinLandscape {
         );
         let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
         self.score_indel_span_bits(del_start, del_end, ins_slice, pure_potts_override)
-    }
-
-    /// Exposes calibrated nat-scale `[L, 20]` `Struct3dTowerV3` structural log-odds for `ProssVepGuidance`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn pross_vep_guidance(&self) -> Option<pvault_3d::ProssVepGuidance<'_>> {
-        let ddg = self.struct3d_single_de_nats.as_deref()?;
-        if self.has_evo() {
-            Some(pvault_3d::ProssVepGuidance::MsaPlusVep { ddg_log_odds: ddg })
-        } else {
-            Some(pvault_3d::ProssVepGuidance::Vep3dOnly {
-                ddg_log_odds: ddg,
-                clade_neff: self.neff,
-            })
-        }
     }
 }
 
@@ -1319,9 +1302,6 @@ impl ChainVepCache {
         } else {
             Vec::new()
         };
-        #[cfg(test)]
-        let struct3d_single_de_nats = fused
-            .struct3d_single_de_nats_with_mask(run_3d.then_some(struct3d_col_covered.as_slice()));
         let neff = if run_evo {
             evo_bundle_opt
                 .as_ref()
@@ -1342,8 +1322,6 @@ impl ChainVepCache {
             wt_ascii: prep.wt_ascii,
             neural: LandscapeNeuralOutput::V7(Box::new(fused)),
             default_indel_mode: v5_cfg.fusion.default_indel_mode,
-            #[cfg(test)]
-            struct3d_single_de_nats,
             ref_to_atom: prep.ref_to_atom,
             struct3d_col_covered,
             msa_col_covered,
@@ -1417,8 +1395,6 @@ impl ChainVepCache {
         } else {
             Vec::new()
         };
-        #[cfg(test)]
-        let struct3d_single_de_nats = (prep.has_3d && !has_evo).then(|| single_de.clone());
         let neff = if has_evo {
             phylo_opt.as_ref().map_or(1.0, |m| m.n_eff_full.max(1.0))
         } else {
@@ -1442,8 +1418,6 @@ impl ChainVepCache {
                 has_3d: prep.has_3d,
             },
             default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
-            #[cfg(test)]
-            struct3d_single_de_nats,
             ref_to_atom: prep.ref_to_atom,
             struct3d_col_covered,
             msa_col_covered,

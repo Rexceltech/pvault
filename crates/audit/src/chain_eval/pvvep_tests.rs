@@ -101,7 +101,6 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         struct3d_cond_logits,
         evo_cond_logits,
     };
-    let struct3d_single_de_nats = fused.struct3d_single_de_nats();
     let fitness_source = match (with_3d, with_evo) {
         (true, true) => FitnessSource::PvvepDual3dEvo,
         (false, true) => FitnessSource::PvvepEvoOnly,
@@ -114,7 +113,6 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         wt_ascii,
         neural: LandscapeNeuralOutput::V7(Box::new(fused)),
         default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
-        struct3d_single_de_nats,
         ref_to_atom: (0..l).map(Some).collect(),
         struct3d_col_covered: vec![with_3d; l],
         msa_col_covered: vec![with_evo; l],
@@ -198,7 +196,6 @@ fn landscape_indel_and_windowed_dms_respect_locks_and_redox_note() {
             .iter()
             .all(|m| m.construct_pos.map(ConstructPos1::get) != Some(3))
     );
-    assert!(land.pross_vep_guidance().is_some());
 }
 
 #[test]

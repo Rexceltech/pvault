@@ -116,9 +116,9 @@ pub fn list_resources_payload() -> Value {
             },
             {
                 "uri": "pvault://schema/prosite-and-3di",
-                "name": "PROSITE Pattern Syntax & Foldseek 3Di Structural Alphabet",
+                "name": "PROSITE Pattern Syntax & State3Di-v2 Structural Alphabet",
                 "mimeType": "application/json",
-                "description": "Authoritative PROSITE/ELM pattern token syntax ([ABC], {DEF}, x(n,m), <, >) and the 20-state Foldseek 3Di structural alphabet (ACDEFGHIKLMNPQRSTVWY; unknown X) mapped to 3D backbone geometry."
+                "description": "Authoritative PROSITE/ELM pattern syntax ([ABC], {DEF}, x(n,m), <, >) and pvault State3Di-v2 (Foldseek-inspired 18D VQ-VAE, non-interoperable with Foldseek 3Di; ACDEFGHIKLMNPQRSTVWY; X unknown)."
             },
             {
                 "uri": "pvault://schema/sort-and-projections",
@@ -1641,7 +1641,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "cofactor", "scale": "PDB het_id", "desc": "Bound ligand/metal code (ZN, MG, MN, FE, SF4, HEM, ATP, NAD, FAD, PLP)", "example": "cofactor = 'ZN'" },
                 { "name": "helix_pct / sheet_pct / coil_pct", "scale": "0.0..100.0", "desc": "DSSP secondary structure percentages", "example": "helix_pct >= 50.0 AND coil_pct <= 25.0" },
                 { "name": "conformations / hinge_residues / hinge_rmsd", "scale": "u32 / u32 / Angstroms", "desc": "Multi-conformer ensemble count and conformational hinge metrics", "example": "conformations >= 2 AND hinge_rmsd >= 1.8" },
-                { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "Foldseek 20-state (ACDEFGHIKLMNPQRSTVWY; unknown X) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
+                { "name": "motif_3di", "scale": "3Di pattern or @3di_<id>", "desc": "pvault State3Di-v2 (Foldseek-inspired 18D VQ-VAE, non-interoperable with Foldseek 3Di; ACDEFGHIKLMNPQRSTVWY; X unknown) structural motif", "example": "motif_3di = '@3di_rossmann_bab'" },
                 { "name": "triad", "scale": "3D constellation (Cβ–Cβ Å)", "desc": "Pairwise Cβ–Cβ distance constraints (default Cβ; '@CA' for Cα; '#1..#9' role sigils for homotypic repeats); wrap coupled 3D terms in chain(...)", "example": "chain(plddt >= 80.0 AND triad = 'C#1-C#2:3.0..6.8, C#1-H:3.0..6.8')" }
             ]
         }),
@@ -1661,10 +1661,11 @@ fn read_prosite_and_3di_schema() -> Value {
                 { "token": "< or ^", "meaning": "N-terminal anchor" },
                 { "token": "> or $", "meaning": "C-terminal anchor" }
             ],
-            "anti_hallucination_note": "Never use PCRE '.*' or '+' quantifiers; use 'x(min,max)' instead. For motif_3di, only canonical Foldseek 20-state letters ACDEFGHIKLMNPQRSTVWY (plus wildcard x or .) are valid; B, J, O, U, Z are invalid."
+            "anti_hallucination_note": "Never use PCRE '.*' or '+' quantifiers; use 'x(min,max)' instead. For motif_3di, only canonical pvault State3Di-v2 letters ACDEFGHIKLMNPQRSTVWY (plus wildcard x or .) are valid; B, J, O, U, Z are invalid."
         },
-        "foldseek_3di_alphabet": {
-            "valid_letters": "A C D E F G H I K L M N P Q R S T V W Y (20 canonical Foldseek states; X = unknown/unmodeled; B, J, O, U, Z are INVALID in 3Di)",
+        "state3di_v2_alphabet": {
+            "brand_note": "pvault State3Di-v2 (Foldseek-inspired 18D VQ-VAE, non-interoperable with Foldseek 3Di)",
+            "valid_letters": "A C D E F G H I K L M N P Q R S T V W Y (20 canonical State3Di-v2 states; X = unknown/unmodeled; B, J, O, U, Z are INVALID in 3Di)",
             "geometric_groups": {
                 "alpha_helical_core": [
                     "N (buried/packed alpha-helix core)",
@@ -1815,8 +1816,8 @@ fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
             "tier1_exact": "Exact physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Cys-masked mature_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
-            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.897, Cys/His metal F1=0.804, M-CSA top1=83.2%, AFDB disorder F1=0.764/AUC=0.939). AlreadySolved requires exp PDB >=95% ID, >=80% query & target cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
-            "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via pvtopo01 v2; WHERE has_signal_peptide scans Section-6 bits.",
+            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898, Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB pred-only disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB >=95% ID, >=80% query & target cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
+            "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Section-6 bits.",
             "epistemic_ledger": "audit_scope + audit_checks (7 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
         },
         "dsl_field_caveats": {
@@ -1827,10 +1828,10 @@ fn read_scientific_accuracy_guide() -> Value {
             "precision_mode": "Default PRECISION QUANTIZED uses 8-bit SoA bins; PRECISION EXACT refines f32 boundaries."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 90.9% prec, 93.8% rec, F1=0.923 (drugs dropped). Apo Pfam-EB+PROSITE: 95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR (absence never rules out binding).",
+            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 98.2% prec, 87.5% rec, F1=0.926 (drugs dropped). Apo Pfam-EB+PROSITE: 100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR (absence never rules out binding).",
             "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
-            "domak_3d": "Contiguous single-cut domains (MCC=0.492, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP07 dual-tower neural VEP (EvoTowerV4 + Struct3dTowerV3 + HybridS2 indels + pairwise J_ij couplings) with PVTOPO01 v2 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
+            "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
+            "evolution_and_indels": "PVVEP07 v7.2.1 dual-tower zero-aux VEP (EvoTowerV5-1A + Struct3dTowerV3 + UnifiedMdi indels + pairwise J_ij couplings) with PVTOPO01 v3 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
@@ -2062,10 +2063,10 @@ mod tests {
     #[test]
     fn test_documented_curated_3di_handles_resolve_and_compile() {
         let schema = read_prosite_and_3di_schema();
-        let handles = schema["foldseek_3di_alphabet"]["curated_3di_handles"]
+        let handles = schema["state3di_v2_alphabet"]["curated_3di_handles"]
             .as_array()
             .expect("curated_3di_handles array");
-        let valid_letters = schema["foldseek_3di_alphabet"]["valid_letters"]
+        let valid_letters = schema["state3di_v2_alphabet"]["valid_letters"]
             .as_str()
             .expect("valid_letters str");
         assert!(valid_letters.contains("A C D E F G H I K L M N P Q R S T V W Y"));
@@ -2260,6 +2261,12 @@ mod tests {
             "~9% TM1 FPR",
             "89 curated",
             "1,393",
+            "20-state Foldseek 3Di",
+            "Foldseek 20-state",
+            "EvoTowerV4",
+            "HybridS2",
+            "PVTOPO01 v2",
+            "pvtopo01 v2",
         ];
 
         let payloads = [
@@ -2281,6 +2288,15 @@ mod tests {
                 "pvault://guides/scientific-accuracy",
                 read_resource_payload("pvault://guides/scientific-accuracy")
                     .expect("scientific-accuracy"),
+            ),
+            (
+                "pvault://schema/where-dsl/tier3b",
+                read_resource_payload("pvault://schema/where-dsl/tier3b")
+                    .expect("where-dsl/tier3b"),
+            ),
+            (
+                "pvault://schema/prosite-and-3di",
+                read_resource_payload("pvault://schema/prosite-and-3di").expect("prosite-and-3di"),
             ),
         ];
 
@@ -2319,9 +2335,14 @@ mod tests {
             tmpl_json.contains(&total_with_comma),
             "resources/templates/list must advertise exact {total_with_comma} total motifs"
         );
+    }
 
-        // Verify synchronized shared caveats and 22-oracle headline numbers
-        let acc_json = serde_json::to_string(&payloads[4].1).expect("accuracy json");
+    #[test]
+    fn test_mcp_scientific_accuracy_required_metrics_and_caveats() {
+        // Verify synchronized shared caveats and 19-oracle headline numbers
+        let acc_payload = read_resource_payload("pvault://guides/scientific-accuracy")
+            .expect("scientific-accuracy");
+        let acc_json = serde_json::to_string(&acc_payload).expect("accuracy json");
         for required in [
             "Superfamily=0.554",
             "Family=0.978",
@@ -2332,13 +2353,16 @@ mod tests {
             "Construct Audit runs de novo 1D HMM",
             "sprot2503",
             "MARCOIL-64",
-            "90.9% prec, 93.8% rec, F1=0.923",
-            "95.8% prec, 71.9% rec, F1=0.821, 3.1% FPR",
-            "MCC=0.492, 5.0% oversplit FPR",
+            "98.2% prec, 87.5% rec, F1=0.926",
+            "100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR",
+            "MCC=0.490, 5.0% oversplit FPR",
             "30.8% recall",
-            "metal F1=0.804",
-            "disulfides F1=0.897",
+            "metal F1=0.809",
+            "disulfides F1=0.898",
             "MCC=0.827",
+            "EvoTowerV5-1A",
+            "UnifiedMdi",
+            "PVTOPO01 v3",
         ] {
             assert!(
                 acc_json.contains(required),

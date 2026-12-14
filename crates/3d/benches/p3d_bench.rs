@@ -11,10 +11,7 @@ use pvault_3d::export::{
     ExportAtomScope, ExportBFactorMode, ExportFormat, ExportSequenceMode, ExportTempFactorTrack,
     PdbExportSpec, StructureExportSpec, format_pdb_with_provenance, format_structure_export,
 };
-use pvault_3d::hse::{
-    PerResidue3dQuality, ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
-    detect_serp_crystallization_patches, propose_pross_surface_rescue,
-};
+use pvault_3d::hse::{PerResidue3dQuality, compute_spatial_conservation_hse_and_sap};
 use pvault_3d::membrane_slab::{MembraneSlabInput, detect_membrane_slab};
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::nerf::{
@@ -322,38 +319,17 @@ fn bench_p3d(c: &mut Criterion) {
     });
 
     group.throughput(Throughput::Elements(393));
+    // Retains benchmark ID `hse_sap_serp_393aa` for longitudinal baseline/delta continuity;
+    // retired PROSS/SERp rescue calls were removed in Wave 2 so this measures HSE + SAP directly.
     group.bench_function("hse_sap_serp_393aa", |b| {
         let fx = fixture_393aa();
-        let priors: Vec<ResidueEvolutionaryPrior> = fx
-            .seq
-            .iter()
-            .enumerate()
-            .map(|(i, &wt)| ResidueEvolutionaryPrior {
-                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
-                wt_residue: wt,
-                aa_log2_odds: [1.2; 20],
-                aa_freq_pct: [15; 20],
-                shannon_entropy_bits: 1.5,
-                occupancy: 0.95,
-                is_protected_site: false,
-                has_msa_coverage: true,
-                t_jet: pvault_core::epistasis::OptionalUnitQ8::NONE,
-            })
-            .collect();
         b.iter(|| {
-            let (hotspots, _) = compute_spatial_conservation_hse_and_sap(
+            let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(
                 black_box(&fx.atoms),
                 Some(black_box(&fx.seq)),
                 None,
             );
-            let pross = propose_pross_surface_rescue(black_box(&hotspots), black_box(&priors));
-            let serp = detect_serp_crystallization_patches(
-                black_box(&fx.atoms),
-                black_box(&hotspots),
-                black_box(&priors),
-                PerResidue3dQuality::Unannotated,
-            );
-            black_box((pross.len(), serp.len()))
+            black_box((hotspots.len(), summary.max_sap_8a))
         });
     });
 
