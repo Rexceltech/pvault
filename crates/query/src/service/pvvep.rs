@@ -20,8 +20,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Canonical production `PVVEP06` model filename (`14.70 MiB`, dual-tower `Struct3dTowerV3` + `EvoTowerV4`, `UnifiedMdi`).
-pub const CANONICAL_VEP_MODEL_FILENAME: &str = "pvvep07_v70_fold1.pvvep";
+/// Canonical production `PVVEP07` v7.2.1 model filename (`16.81 MiB`, dual-tower `Struct3dTowerV3` + `EvoTowerV5`, `UnifiedMdi`).
+pub const CANONICAL_VEP_MODEL_FILENAME: &str = "pvvep07_v72_fold1.pvvep";
 
 /// Environment variable overriding implicit `.pvvep` model auto-discovery.
 pub const PVAULT_VEP_MODEL_ENV: &str = "PVAULT_VEP_MODEL";
@@ -86,7 +86,7 @@ impl VepLoadPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VepModelDescriptor {
-    /// Canonical model filename (e.g. `"pvvep07_v70_fold1.pvvep"`).
+    /// Canonical model filename (e.g. `"pvvep07_v72_fold1.pvvep"`).
     pub filename: String,
     /// Mapped model snapshot size in bytes.
     pub file_bytes: u64,
@@ -454,9 +454,9 @@ fn read_env_vep_model() -> Option<PathBuf> {
 
 /// Builds the canonical deduplicated implicit `.pvvep` probe path list for one or more base
 /// directories (`INV-VEP-TOPO-FAIL-CLOSED-1`):
-/// 1. `<dir>/models/pvvep07_v70_fold1.pvvep`
-/// 2. `<dir>/vep-models/pvvep07_v70_fold1/pvvep07_v70_fold1.pvvep`
-/// 3. `<dir>/pvvep07_v70_fold1.pvvep`
+/// 1. `<dir>/models/pvvep07_v72_fold1.pvvep`
+/// 2. `<dir>/vep-models/pvvep07_v72_fold1/pvvep07_v72_fold1.pvvep`
+/// 3. `<dir>/pvvep07_v72_fold1.pvvep`
 #[must_use]
 pub fn canonical_vep_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(base_dirs.len() * 3);
@@ -469,7 +469,7 @@ pub fn canonical_vep_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(dir.join("models").join(CANONICAL_VEP_MODEL_FILENAME));
         push_unique(
             dir.join("vep-models")
-                .join("pvvep07_v70_fold1")
+                .join("pvvep07_v72_fold1")
                 .join(CANONICAL_VEP_MODEL_FILENAME),
         );
         push_unique(dir.join(CANONICAL_VEP_MODEL_FILENAME));
@@ -715,9 +715,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probes = canonical_vep_probe_paths(&[dir.path().to_path_buf()]);
         assert_eq!(probes.len(), 3);
-        assert!(probes[0].ends_with("models/pvvep07_v70_fold1.pvvep"));
-        assert!(probes[1].ends_with("vep-models/pvvep07_v70_fold1/pvvep07_v70_fold1.pvvep"));
-        assert!(probes[2].ends_with("pvvep07_v70_fold1.pvvep"));
+        assert!(probes[0].ends_with("models/pvvep07_v72_fold1.pvvep"));
+        assert!(probes[1].ends_with("vep-models/pvvep07_v72_fold1/pvvep07_v72_fold1.pvvep"));
+        assert!(probes[2].ends_with("pvvep07_v72_fold1.pvvep"));
 
         // Missing with FailClosed -> error listing recovery hint.
         let err = resolve_vep_bundle_with_env_and_probe_paths(
@@ -740,7 +740,7 @@ mod tests {
         assert!(disabled.model.is_none());
         assert!(disabled.status.is_disabled_by_flag());
 
-        // Stage at fallback slot 2 (vep-models/pvvep07_v70_fold1/...) -> loads cleanly.
+        // Stage at fallback slot 2 (vep-models/pvvep07_v72_fold1/...) -> loads cleanly.
         write_synthetic_pvvep(&probes[1]);
         let loaded = resolve_vep_bundle_with_env_and_probe_paths(
             None,

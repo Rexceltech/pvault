@@ -793,7 +793,14 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     {
         let mut sc = self.eval_ins_neural(prefix, ins_len, &ins_aa_at);
         if let Some(p3d) = self.phys3d {
-            sc += p3d.eval_span(IndelSpan { start: prefix, end: prefix }, ins_len, ins_aa_at);
+            sc += p3d.eval_span(
+                IndelSpan {
+                    start: prefix,
+                    end: prefix,
+                },
+                ins_len,
+                ins_aa_at,
+            );
         }
         sc
     }

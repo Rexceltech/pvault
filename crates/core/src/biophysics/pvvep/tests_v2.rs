@@ -2277,13 +2277,23 @@ fn inv_w1_header_reserved_1_fail_closed_all_140_tail_bytes() {
     }
 
     // Verify s3d_potts_temp [364..368) and evo_potts_temp [368..372): legacy 0.0 -> 1.0, valid (0, 10] round-trip, invalid fail-closed.
-    let legacy_zero = patch_v5_header_u32(&patch_v5_header_u32(&base, 364, 0.0_f32.to_bits()), 368, 0.0_f32.to_bits());
-    let parsed_legacy = validate_pvvep07_bytes(legacy_zero.as_bytes()).expect("legacy 0.0 temps must map to 1.0");
+    let legacy_zero = patch_v5_header_u32(
+        &patch_v5_header_u32(&base, 364, 0.0_f32.to_bits()),
+        368,
+        0.0_f32.to_bits(),
+    );
+    let parsed_legacy =
+        validate_pvvep07_bytes(legacy_zero.as_bytes()).expect("legacy 0.0 temps must map to 1.0");
     assert_eq!(parsed_legacy.config().fusion.s3d_potts_temp, 1.0_f32);
     assert_eq!(parsed_legacy.config().fusion.evo_potts_temp, 1.0_f32);
 
-    let custom_temps = patch_v5_header_u32(&patch_v5_header_u32(&base, 364, 1.314_f32.to_bits()), 368, 2.255_f32.to_bits());
-    let parsed_temps = validate_pvvep07_bytes(custom_temps.as_bytes()).expect("valid temps must pass");
+    let custom_temps = patch_v5_header_u32(
+        &patch_v5_header_u32(&base, 364, 1.314_f32.to_bits()),
+        368,
+        2.255_f32.to_bits(),
+    );
+    let parsed_temps =
+        validate_pvvep07_bytes(custom_temps.as_bytes()).expect("valid temps must pass");
     assert_eq!(parsed_temps.config().fusion.s3d_potts_temp, 1.314_f32);
     assert_eq!(parsed_temps.config().fusion.evo_potts_temp, 2.255_f32);
 
@@ -2661,7 +2671,10 @@ fn pvvep07_4d_gauss_dca_edge_invariants_and_arm_a_sensitivity() {
     assert_eq!(out_with_j.j_ij, out_with_j_2.j_ij);
 }
 
-fn build_helix_loop_3d_sites(len: usize, helix_end: usize) -> Vec<crate::epistasis::Indel3dAtomSite> {
+fn build_helix_loop_3d_sites(
+    len: usize,
+    helix_end: usize,
+) -> Vec<crate::epistasis::Indel3dAtomSite> {
     use crate::epistasis::{
         Indel3dAtomSite, IndelSsClass, OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext,
         SiteStructuralConfidence,
@@ -2761,24 +2774,46 @@ fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
 
     let sites = build_helix_loop_3d_sites(20, 8);
     let wt_to_atom: Vec<Option<usize>> = (0..20usize).map(Some).collect();
-    let bundle = Indel3dBundle { sites: &sites, wt_to_atom: &wt_to_atom };
+    let bundle = Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
     let p3d = Some((wt_residues.as_slice(), &bundle));
     let umdi = score_pvvep07_indel_edit_span_unified_mdi;
     let umdi3d = score_pvvep07_indel_edit_span_unified_mdi_with_3d;
 
     // 1. Substitutions, `phys3d = None`, and `alpha = 0.0` are strictly bit-identical.
-    assert_eq!(umdi(&fused, &fix.wt_aa, (5, 6), b"P").to_bits(), umdi3d(&fused, &fix.wt_aa, (5, 6), b"P", p3d).to_bits());
-    assert_eq!(umdi(&fused, &fix.wt_aa, (7, 8), b"").to_bits(), umdi3d(&fused, &fix.wt_aa, (7, 8), b"", None).to_bits());
+    assert_eq!(
+        umdi(&fused, &fix.wt_aa, (5, 6), b"P").to_bits(),
+        umdi3d(&fused, &fix.wt_aa, (5, 6), b"P", p3d).to_bits()
+    );
+    assert_eq!(
+        umdi(&fused, &fix.wt_aa, (7, 8), b"").to_bits(),
+        umdi3d(&fused, &fix.wt_aa, (7, 8), b"", None).to_bits()
+    );
     let mut fused_alpha0 = fused.clone();
     fused_alpha0.fusion_indel_phys3d_alpha = 0.0;
-    assert_eq!(umdi(&fused_alpha0, &fix.wt_aa, (7, 8), b"").to_bits(), umdi3d(&fused_alpha0, &fix.wt_aa, (7, 8), b"", p3d).to_bits());
+    assert_eq!(
+        umdi(&fused_alpha0, &fix.wt_aa, (7, 8), b"").to_bits(),
+        umdi3d(&fused_alpha0, &fix.wt_aa, (7, 8), b"", p3d).to_bits()
+    );
 
     // 2. `half_window = 0` matches exact unshifted `neural + alpha * phys3d / sigma_cal_ref`.
     let mut fused_hw0 = fused.clone();
-    fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized { half_window: 0, beta: 0.5 };
+    fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
     let scale = f64::from(fused_hw0.fusion_indel_phys3d_alpha) / fused_hw0.sigma_cal_ref_nats();
-    let p3d_at = |sp, ins: &[Residue]| scale * score_pure_3d_indel_phys_nats(&wt_residues, sp, ins, &bundle, &fused.alpha_3d);
-    assert!((umdi3d(&fused_hw0, &fix.wt_aa, (7, 8), b"", p3d) - (umdi(&fused_hw0, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[]))).abs() < 1e-12);
+    let p3d_at = |sp, ins: &[Residue]| {
+        scale * score_pure_3d_indel_phys_nats(&wt_residues, sp, ins, &bundle, &fused.alpha_3d)
+    };
+    assert!(
+        (umdi3d(&fused_hw0, &fix.wt_aa, (7, 8), b"", p3d)
+            - (umdi(&fused_hw0, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[])))
+        .abs()
+            < 1e-12
+    );
 
     // 3. Exact identity with manual Boltzmann LogMeanExp over `delta in -2..=2` + boundary relief.
     let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
@@ -2796,7 +2831,10 @@ fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
 
     // 4. Insertion Boltzmann+3D relaxes boundary Proline insertion & mixed delins matches anchors.
     let ins_boltz = umdi3d(&fused, &fix.wt_aa, (7, 7), b"P", p3d);
-    assert!(ins_boltz.is_finite() && ins_boltz > umdi(&fused, &fix.wt_aa, (7, 7), b"P") + p3d_at((7, 7), &[Residue::P]));
+    assert!(
+        ins_boltz.is_finite()
+            && ins_boltz > umdi(&fused, &fix.wt_aa, (7, 7), b"P") + p3d_at((7, 7), &[Residue::P])
+    );
     let delins_got = umdi3d(&fused, &fix.wt_aa, (6, 8), b"G", p3d);
     let delins_exp = umdi(&fused, &fix.wt_aa, (6, 8), b"G") + p3d_at((6, 8), &[Residue::G]);
     assert!((delins_got - delins_exp).abs() < 1e-12);

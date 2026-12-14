@@ -1274,7 +1274,11 @@ pub fn fuse_pvvep07_towers(
         compute_s3d_c3d_site_weights(seq_len, input, fusion_cfg.fusion_afdb_pack_k);
     let evo_site_weights: Vec<f32> = input.evo_msa.map_or_else(
         || vec![0.0_f32; seq_len],
-        |m| (0..seq_len).map(|i| f32::from(u8::from(m.has_msa_col.get(i).copied().unwrap_or(false)))).collect(),
+        |m| {
+            (0..seq_len)
+                .map(|i| f32::from(u8::from(m.has_msa_col.get(i).copied().unwrap_or(false))))
+                .collect()
+        },
     );
 
     let struct3d_cond_logits = struct3d
