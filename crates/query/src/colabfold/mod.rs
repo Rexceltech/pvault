@@ -1212,29 +1212,30 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             header_format: query.header_format,
             prune_within_cluster_clones: query.filter_mode == ColabFoldFilterMode::Filtered,
         };
-        let (scored_spans, cluster_bufs, total_candidate_seqs) =
-            projection::select_and_decode_stratified_members(
-                self,
-                &dctx,
-                &matched_clusters,
-                &query.filter,
-                decode_budget,
-                max_per_cluster,
-            )?;
+        let decoded = projection::select_and_decode_stratified_members(
+            self,
+            &dctx,
+            &matched_clusters,
+            &query.filter,
+            decode_budget,
+            max_per_cluster,
+        )?;
+        let total_candidate_seqs = decoded.total_candidate_seqs;
         let member_slab = match query.filter_mode {
             ColabFoldFilterMode::Filtered => {
                 let stratified = projection::filter_and_stratify_scored_projected_slab(
                     query_ascii.len(),
-                    scored_spans,
-                    &cluster_bufs,
+                    decoded.scored_spans,
+                    &decoded.cluster_bufs,
                     max_total,
+                    decoded.within_cluster_prune,
                 );
                 crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
             }
             ColabFoldFilterMode::NoFilter => {
                 projection::materialize_unfiltered_scored_projected_slab(
-                    &scored_spans,
-                    &cluster_bufs,
+                    &decoded.scored_spans,
+                    &decoded.cluster_bufs,
                     max_total,
                 )
             }

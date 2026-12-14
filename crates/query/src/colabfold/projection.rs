@@ -195,9 +195,33 @@ impl MemberQscFilterPolicy {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RealignPostGuard {
     None,
+    /// Always enforces [`passes_paired_overlap_guard`] before committing `direct_scratch`; when
+    /// `min_gapped_qsc` is `Some(floor)` (`ColabFoldFilterMode::Filtered`), also requires
+    /// `qsc_gapped >= floor` (`ColabFoldFilterMode::NoFilter` passes `None`).
     PairedQualityGuard {
-        min_gapped_qsc: QscHalfBitsPerColX10,
+        min_gapped_qsc: Option<QscHalfBitsPerColX10>,
     },
+}
+
+impl RealignPostGuard {
+    /// Returns `true` iff `direct_a3m` satisfies this pre-commit realignment guard.
+    #[inline]
+    #[must_use]
+    pub(crate) fn allows_direct_candidate(self, query: &[Residue], direct_a3m: &[u8]) -> bool {
+        let Self::PairedQualityGuard { min_gapped_qsc } = self else {
+            return true;
+        };
+        if !passes_paired_overlap_guard(query.len(), direct_a3m) {
+            return false;
+        }
+        if let Some(min_qsc) = min_gapped_qsc {
+            let direct_metrics = compute_projected_a3m_metrics(query, direct_a3m, None);
+            if direct_metrics.qsc_gapped < min_qsc {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Shared post-decode overlap guard for paired multimer chains: rejects members aligning strictly
@@ -354,6 +378,85 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
     Ok((prepared, group_spans.len().max(1), total_candidate_seqs))
 }
 
+/// Pre-within-cluster-prune row counts folded across decoded clusters so downstream coverage-floor,
+/// `MMseqs2` `--filter-min-enable 100` `qsc` gating, all-bucket `>= 95%` pruning, and `< 64`
+/// `fallback_raw` decisions reflect true pre-collapse family depth (`INV-CF-MEMBER-QSC-GATE-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WithinClusterPruneStats {
+    pub(super) total: usize,
+    pub(super) qcov_ge_50: usize,
+    pub(super) qcov_ge_35: usize,
+    pub(super) passing_50: usize,
+    pub(super) passing_35: usize,
+    pub(super) passing_20: usize,
+    pub(super) qsc_passing_50: usize,
+    pub(super) qsc_passing_35: usize,
+    pub(super) qsc_passing_20: usize,
+}
+
+impl WithinClusterPruneStats {
+    #[inline]
+    fn record_dropped(&mut self, row: &ScoredProjectedRowSpan) {
+        self.total = self.total.saturating_add(1);
+        if row.qcov >= 50 {
+            self.qcov_ge_50 = self.qcov_ge_50.saturating_add(1);
+        }
+        if row.qcov >= 35 {
+            self.qcov_ge_35 = self.qcov_ge_35.saturating_add(1);
+        }
+        let passes_domain = row.domain_cov >= 50 && row.non_gap_cols >= 20;
+        let passes_qsc =
+            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
+        if row.qcov >= 50 || passes_domain {
+            self.passing_50 = self.passing_50.saturating_add(1);
+            if passes_qsc {
+                self.qsc_passing_50 = self.qsc_passing_50.saturating_add(1);
+            }
+        }
+        if row.qcov >= 35 || passes_domain {
+            self.passing_35 = self.passing_35.saturating_add(1);
+            if passes_qsc {
+                self.qsc_passing_35 = self.qsc_passing_35.saturating_add(1);
+            }
+        }
+        if row.qcov >= 20 || passes_domain {
+            self.passing_20 = self.passing_20.saturating_add(1);
+            if passes_qsc {
+                self.qsc_passing_20 = self.qsc_passing_20.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        self.total = self.total.saturating_add(other.total);
+        self.qcov_ge_50 = self.qcov_ge_50.saturating_add(other.qcov_ge_50);
+        self.qcov_ge_35 = self.qcov_ge_35.saturating_add(other.qcov_ge_35);
+        self.passing_50 = self.passing_50.saturating_add(other.passing_50);
+        self.passing_35 = self.passing_35.saturating_add(other.passing_35);
+        self.passing_20 = self.passing_20.saturating_add(other.passing_20);
+        self.qsc_passing_50 = self.qsc_passing_50.saturating_add(other.qsc_passing_50);
+        self.qsc_passing_35 = self.qsc_passing_35.saturating_add(other.qsc_passing_35);
+        self.qsc_passing_20 = self.qsc_passing_20.saturating_add(other.qsc_passing_20);
+    }
+
+    #[inline]
+    const fn passing_counts_for_floor(self, min_cov_floor: u8) -> (usize, usize) {
+        match min_cov_floor {
+            50 => (self.passing_50, self.qsc_passing_50),
+            35 => (self.passing_35, self.qsc_passing_35),
+            _ => (self.passing_20, self.qsc_passing_20),
+        }
+    }
+}
+
+pub(super) struct DecodedStratifiedMembers {
+    pub(super) scored_spans: Vec<ScoredProjectedRowSpan>,
+    pub(super) cluster_bufs: Vec<Vec<u8>>,
+    pub(super) total_candidate_seqs: u32,
+    pub(super) within_cluster_prune: WithinClusterPruneStats,
+}
+
 pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     dctx: &ClusterDecodeContext<'_>,
@@ -361,7 +464,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
     filter: &ClusterFacetFilter<'_>,
     max_total: usize,
     max_per_cluster: usize,
-) -> anyhow::Result<(Vec<ScoredProjectedRowSpan>, Vec<Vec<u8>>, u32)> {
+) -> anyhow::Result<DecodedStratifiedMembers> {
     let (prepared, num_groups, total_candidate_seqs) = prepare_cluster_candidates(
         reader,
         dctx.q_res.len(),
@@ -420,16 +523,25 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
 
     let enable_cluster_clone_prune =
         dctx.prune_within_cluster_clones && total_selected >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS;
-    let decoded_per_cluster: Vec<Vec<ProjectedClusterSlab>> = plans
+    let decoded_with_stats: Vec<(Vec<ProjectedClusterSlab>, WithinClusterPruneStats)> = plans
         .par_iter()
         .map(|plan| {
             let mut slabs = decode_projected_cluster_members(reader, dctx, plan)?;
-            if enable_cluster_clone_prune {
-                prune_within_cluster_near_duplicates(dctx.q_res.len(), &mut slabs);
-            }
-            Ok(slabs)
+            let stats = if enable_cluster_clone_prune {
+                prune_within_cluster_near_duplicates(dctx.q_res.len(), &mut slabs)
+            } else {
+                WithinClusterPruneStats::default()
+            };
+            Ok((slabs, stats))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut within_cluster_prune = WithinClusterPruneStats::default();
+    let mut decoded_per_cluster = Vec::with_capacity(decoded_with_stats.len());
+    for (slabs, stats) in decoded_with_stats {
+        within_cluster_prune.merge(stats);
+        decoded_per_cluster.push(slabs);
+    }
 
     let (mut member_spans, bufs) =
         merge_decoded_cluster_slabs_round_robin(decoded_per_cluster, total_selected)?;
@@ -438,7 +550,12 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         dedup_identical_seq_projections(&mut member_spans, &bufs);
     }
 
-    Ok((member_spans, bufs, total_candidate_seqs))
+    Ok(DecodedStratifiedMembers {
+        scored_spans: member_spans,
+        cluster_bufs: bufs,
+        total_candidate_seqs,
+        within_cluster_prune,
+    })
 }
 
 fn merge_decoded_cluster_slabs_round_robin(
@@ -591,6 +708,7 @@ pub(crate) fn filter_and_stratify_projected_rows(
         &mut scored_spans,
         &bufs,
         max_total,
+        WithinClusterPruneStats::default(),
     );
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(ordered_indices.len());
@@ -600,6 +718,69 @@ pub(crate) fn filter_and_stratify_projected_rows(
         }
     }
     out
+}
+
+/// Test helper executing the full two-stage filtered pipeline (`prune_within_cluster_near_duplicates`
+/// followed by `select_stratified_and_front_loaded_indices` with propagated `WithinClusterPruneStats`).
+#[must_use]
+#[cfg(test)]
+pub(crate) fn filter_and_stratify_projected_rows_with_cluster_prune(
+    query_ascii: &[u8],
+    rows: &[ExportedA3mRow],
+    max_total: usize,
+) -> Vec<ExportedA3mRow> {
+    if rows.is_empty() || max_total == 0 || query_ascii.is_empty() {
+        return Vec::new();
+    }
+    let mut slab = ProjectedClusterSlab::default();
+    for row in rows {
+        let m = compute_projected_a3m_metrics_ascii(query_ascii, &row.a3m_ascii, None);
+        let seq_start = slab.buf.len();
+        slab.buf.extend_from_slice(&row.a3m_ascii);
+        let header_start = slab.buf.len();
+        slab.buf.extend_from_slice(row.header.as_bytes());
+        let span = crate::reader::ExportedA3mRowSpan {
+            seq_id: row.seq_id,
+            header_start: u32::try_from(header_start).unwrap_or(0),
+            header_len: u16::try_from(row.header.len()).unwrap_or(0),
+            seq_start: u32::try_from(seq_start).unwrap_or(0),
+            seq_len: u32::try_from(row.a3m_ascii.len()).unwrap_or(0),
+        };
+        slab.rows.push(ScoredProjectedRowSpan {
+            cluster_idx: 0,
+            span,
+            qcov: m.qcov,
+            qid: m.qid,
+            domain_cov: 0,
+            domain_group: None,
+            non_gap_cols: m.non_gap_cols,
+            aligned_query_span: m.aligned_query_span,
+            qsc_ungapped: m.qsc_ungapped,
+            qsc_gapped: m.qsc_gapped,
+        });
+    }
+    let mut slabs = [slab];
+    let prune_stats = prune_within_cluster_near_duplicates(query_ascii.len(), &mut slabs);
+    let [mut pruned_slab] = slabs;
+    let bufs = [pruned_slab.buf];
+    let ordered_indices = select_stratified_and_front_loaded_indices(
+        query_ascii.len(),
+        &mut pruned_slab.rows,
+        &bufs,
+        max_total,
+        prune_stats,
+    );
+    ordered_indices
+        .into_iter()
+        .map(|idx| {
+            let r = pruned_slab.rows[idx];
+            ExportedA3mRow {
+                seq_id: r.span.seq_id,
+                header: r.header(&bufs).to_string(),
+                a3m_ascii: r.seq(&bufs).to_vec(),
+            }
+        })
+        .collect()
 }
 
 fn infer_plan_free_secondary_domains(
@@ -787,10 +968,13 @@ const ALL_BUCKET_CLONE_PRUNE_MIN_ROWS: usize = 1_000;
 /// pruning executed right after decoding a cluster's members when `total_selected >= 1,000`
 /// (`INV-CF-HIGH-ID-CLONE-PRUNE-1`). Collapses within-clade `UniRef100` strain isolates across all
 /// identity buckets (`0..=9`) before cross-cluster merge without hitting global rep caps.
-fn prune_within_cluster_near_duplicates(query_len: usize, slabs: &mut [ProjectedClusterSlab]) {
+fn prune_within_cluster_near_duplicates(
+    query_len: usize,
+    slabs: &mut [ProjectedClusterSlab],
+) -> WithinClusterPruneStats {
     let total_rows: usize = slabs.iter().map(|s| s.rows.len()).sum();
     if query_len == 0 || total_rows < 4 {
-        return;
+        return WithinClusterPruneStats::default();
     }
     let mut flat_refs: Vec<(usize, usize, bool, u16, QscHalfBitsPerColX10)> =
         Vec::with_capacity(total_rows);
@@ -841,21 +1025,26 @@ fn prune_within_cluster_near_duplicates(query_len: usize, slabs: &mut [Projected
     };
     let kept_slots = prune_bucket_near_duplicates(&all_slots, &norm_slab, cfg).diverse;
     if kept_slots.len() == total_rows {
-        return;
+        return WithinClusterPruneStats::default();
     }
     let mut keep_flags: Vec<Vec<bool>> = slabs.iter().map(|s| vec![false; s.rows.len()]).collect();
     for slot in kept_slots {
         let (s_idx, r_idx, _, _, _) = flat_refs[slot];
         keep_flags[s_idx][r_idx] = true;
     }
+    let mut stats = WithinClusterPruneStats::default();
     for (slab, flags) in slabs.iter_mut().zip(keep_flags) {
         let mut pos = 0usize;
-        slab.rows.retain(|_| {
+        slab.rows.retain(|row| {
             let keep = flags[pos];
             pos += 1;
+            if !keep {
+                stats.record_dropped(row);
+            }
             keep
         });
     }
+    stats
 }
 
 /// Applies `MemberQscFilterPolicy::UNPAIRED_DEFAULT` to coverage-passing deduplicated indices,
@@ -866,8 +1055,10 @@ fn apply_unpaired_qsc_gate(
     unique_cov_passing: Vec<usize>,
     policy: MemberQscFilterPolicy,
     max_total: usize,
+    pruned_cov_passing: usize,
+    pruned_qsc_passing: usize,
 ) -> (Vec<usize>, bool) {
-    if unique_cov_passing.len() < policy.filter_min_enable {
+    if unique_cov_passing.len().saturating_add(pruned_cov_passing) < policy.filter_min_enable {
         return (unique_cov_passing, false);
     }
     let mut passing = Vec::with_capacity(unique_cov_passing.len());
@@ -881,7 +1072,8 @@ fn apply_unpaired_qsc_gate(
         }
     }
     let min_target = policy.filter_min_enable.min(max_total);
-    if passing.len() < min_target && !rejected.is_empty() {
+    let effective_passing = passing.len().saturating_add(pruned_qsc_passing);
+    if effective_passing < min_target && !rejected.is_empty() {
         let mut non_neg: Vec<usize> = rejected
             .into_iter()
             .filter(|&idx| scored_rows[idx].qsc_gapped >= QscHalfBitsPerColX10::ZERO)
@@ -896,7 +1088,7 @@ fn apply_unpaired_qsc_gate(
                 idx,
             )
         });
-        let need = min_target.saturating_sub(passing.len());
+        let need = min_target.saturating_sub(effective_passing);
         passing.extend(non_neg.into_iter().take(need));
         passing.sort_unstable();
     }
@@ -950,6 +1142,7 @@ fn select_stratified_and_front_loaded_indices(
     scored_rows: &mut [ScoredProjectedRowSpan],
     bufs: &[Vec<u8>],
     max_total: usize,
+    within_cluster_prune: WithinClusterPruneStats,
 ) -> Vec<usize> {
     if scored_rows.is_empty() || max_total == 0 || query_len == 0 {
         return Vec::new();
@@ -957,9 +1150,12 @@ fn select_stratified_and_front_loaded_indices(
     let n_rows = scored_rows.len();
     let count_ge_50 = scored_rows.iter().filter(|r| r.qcov >= 50).count();
     let count_ge_35 = scored_rows.iter().filter(|r| r.qcov >= 35).count();
-    let min_cov_floor: u8 = if count_ge_50 >= 64 || count_ge_50 * 2 >= n_rows {
+    let eff_n_rows = n_rows.saturating_add(within_cluster_prune.total);
+    let eff_count_ge_50 = count_ge_50.saturating_add(within_cluster_prune.qcov_ge_50);
+    let eff_count_ge_35 = count_ge_35.saturating_add(within_cluster_prune.qcov_ge_35);
+    let min_cov_floor: u8 = if eff_count_ge_50 >= 64 || eff_count_ge_50 * 2 >= eff_n_rows {
         50
-    } else if count_ge_35 >= 32 || count_ge_35 * 2 >= n_rows {
+    } else if eff_count_ge_35 >= 32 || eff_count_ge_35 * 2 >= eff_n_rows {
         35
     } else {
         20
@@ -983,13 +1179,17 @@ fn select_stratified_and_front_loaded_indices(
         winners: unique_cov_passing,
         by_cols: seen_exact_hashes,
     } = dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
+    let (pruned_cov_passing, pruned_qsc_passing) =
+        within_cluster_prune.passing_counts_for_floor(min_cov_floor);
     let (unique_passing, qsc_gate_active) = apply_unpaired_qsc_gate(
         scored_rows,
         unique_cov_passing,
         MemberQscFilterPolicy::UNPAIRED_DEFAULT,
         max_total,
+        pruned_cov_passing,
+        pruned_qsc_passing,
     );
-    let pre_clone_prune_passing_count = unique_passing.len();
+    let pre_clone_prune_passing_count = unique_passing.len().saturating_add(pruned_qsc_passing);
 
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     for &idx in &unique_passing {
@@ -1383,9 +1583,15 @@ pub(super) fn filter_and_stratify_scored_projected_slab(
     mut scored_rows: Vec<ScoredProjectedRowSpan>,
     bufs: &[Vec<u8>],
     max_total: usize,
+    within_cluster_prune: WithinClusterPruneStats,
 ) -> ExportedA3mSlab {
-    let ordered_indices =
-        select_stratified_and_front_loaded_indices(query_len, &mut scored_rows, bufs, max_total);
+    let ordered_indices = select_stratified_and_front_loaded_indices(
+        query_len,
+        &mut scored_rows,
+        bufs,
+        max_total,
+        within_cluster_prune,
+    );
     pack_scored_projected_indices_into_slab(&scored_rows, bufs, &ordered_indices)
 }
 
@@ -1693,15 +1899,11 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
         }
 
         // Pre-commit atomic post-guard check on `direct_scratch` before mutating `seq_buf`.
-        if let RealignPostGuard::PairedQualityGuard { min_gapped_qsc } = spec.post_guard {
-            if !passes_paired_overlap_guard(query_len, direct_scratch) {
-                return false;
-            }
-            let direct_metrics =
-                compute_projected_a3m_metrics(spec.tctx.query, direct_scratch, None);
-            if direct_metrics.qsc_gapped < min_gapped_qsc {
-                return false;
-            }
+        if !spec
+            .post_guard
+            .allows_direct_candidate(spec.tctx.query, direct_scratch)
+        {
+            return false;
         }
 
         let trans_score = spec

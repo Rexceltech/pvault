@@ -1415,3 +1415,129 @@ fn test_all_bucket_95pct_clone_pruning_at_1000_rows_collapses_mid_id_clades_with
         );
     }
 }
+
+#[test]
+fn test_realign_post_guard_enforces_overlap_under_nofilter_and_qsc_under_filtered() {
+    use super::projection::{MemberQscFilterPolicy, RealignPostGuard};
+    use pvault_core::types::Residue;
+
+    // 60-aa query
+    let q_ascii = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let q_res: Vec<Residue> = q_ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("canonical residue"))
+        .collect();
+
+    let guard_filtered = RealignPostGuard::PairedQualityGuard {
+        min_gapped_qsc: Some(MemberQscFilterPolicy::PAIRED_DEFAULT.min_gapped_qsc),
+    };
+    let guard_nofilter = RealignPostGuard::PairedQualityGuard {
+        min_gapped_qsc: None,
+    };
+
+    // 1. Non-overlapping slice (< 25% of 60 = 15 cols AND < 35 cols; here 10 aligned cols):
+    //    MUST be rejected under BOTH Filtered and NoFilter!
+    let mut short_non_overlap = q_ascii[..10].to_vec();
+    short_non_overlap.extend(core::iter::repeat_n(b'-', 50));
+    assert!(
+        !guard_filtered.allows_direct_candidate(&q_res, &short_non_overlap),
+        "Filtered guard must reject <25% / <35-col non-overlapping direct realignment"
+    );
+    assert!(
+        !guard_nofilter.allows_direct_candidate(&q_res, &short_non_overlap),
+        "NoFilter guard must still enforce passes_paired_overlap_guard atomically"
+    );
+
+    // 2. Full-length overlapping but strongly drifted negative-qsc slice:
+    //    MUST be rejected under Filtered, allowed under NoFilter!
+    let drifted_overlap = vec![b'W'; 60];
+    assert!(
+        !guard_filtered.allows_direct_candidate(&q_res, &drifted_overlap),
+        "Filtered guard must reject negative-qsc direct realignment"
+    );
+    assert!(
+        guard_nofilter.allows_direct_candidate(&q_res, &drifted_overlap),
+        "NoFilter guard must allow overlapping rows regardless of qsc"
+    );
+
+    // 3. Clean overlapping homolog: allowed under both.
+    assert!(guard_filtered.allows_direct_candidate(&q_res, q_ascii));
+    assert!(guard_nofilter.allows_direct_candidate(&q_res, q_ascii));
+}
+
+#[test]
+fn test_within_cluster_clonal_collapse_preserves_qsc_gate_and_blocks_fragment_leak() {
+    use super::projection::filter_and_stratify_projected_rows_with_cluster_prune;
+
+    // 60-aa query: build 1,000 near-identical full-length clones (all >= 96.7% identical ->
+    // within-cluster 90% pruning collapses them to 1 rep!) + 40 full-length drifted negative-qsc
+    // rows + 20 low-cov (30%) negative-qsc fragments.
+    let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let mut rows: Vec<ExportedA3mRow> = Vec::with_capacity(1_060);
+    let mut seq_id = 1u32;
+
+    for i in 0..1_000usize {
+        let mut seq = q.to_vec();
+        let pos = i % 60;
+        let alt = b"STVWYACDEFGHIKLMNPQR"[i % 20];
+        seq[pos] = if alt == q[pos] { b'Q' } else { alt };
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(seq_id),
+            header: format!(">clean_clone_{i}"),
+            a3m_ascii: seq,
+        });
+        seq_id += 1;
+    }
+
+    // 40 distinct full-length drifted negative-qsc rows
+    for i in 0..40usize {
+        let mut bad = vec![b'W'; 60];
+        bad[i % 60] = b'P';
+        bad[(i + 7) % 60] = b'G';
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(seq_id),
+            header: format!(">drifted_bad_{i}"),
+            a3m_ascii: bad,
+        });
+        seq_id += 1;
+    }
+
+    // 20 distinct 30%-cov (18 aa) negative-qsc fragments that would leak via fallback_raw or
+    // lowered min_cov_floor if pre-within-cluster prune counts were lost
+    for i in 0..20usize {
+        let mut frag = vec![b'-'; 42];
+        let mut tail = vec![b'W'; 18];
+        tail[i % 18] = b'P';
+        frag.extend(tail);
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(seq_id),
+            header: format!(">low_cov_bad_frag_{i}"),
+            a3m_ascii: frag,
+        });
+        seq_id += 1;
+    }
+
+    let filtered = filter_and_stratify_projected_rows_with_cluster_prune(q, &rows, 2_000);
+    assert!(
+        filtered
+            .iter()
+            .any(|r| r.header.starts_with(">clean_clone_")),
+        "At least one clean clonal representative must survive"
+    );
+    assert_eq!(
+        filtered
+            .iter()
+            .filter(|r| r.header.starts_with(">drifted_bad_"))
+            .count(),
+        0,
+        "Within-cluster clonal collapse must NOT disable qsc gating and leak drifted rows"
+    );
+    assert_eq!(
+        filtered
+            .iter()
+            .filter(|r| r.header.starts_with(">low_cov_bad_frag_"))
+            .count(),
+        0,
+        "Within-cluster clonal collapse must NOT trigger fallback_raw or lower min_cov_floor to leak negative-qsc fragments"
+    );
+}

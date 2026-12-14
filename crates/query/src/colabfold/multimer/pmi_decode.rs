@@ -142,12 +142,13 @@ struct RowProjectionContext<'a, S: VaultStorage> {
 impl<S: VaultStorage> RowProjectionContext<'_, S> {
     #[inline]
     const fn paired_realign_guard(&self) -> RealignPostGuard {
-        match self.filter_mode {
-            ColabFoldFilterMode::Filtered => RealignPostGuard::PairedQualityGuard {
-                min_gapped_qsc: MemberQscFilterPolicy::PAIRED_DEFAULT.min_gapped_qsc,
-            },
-            ColabFoldFilterMode::NoFilter => RealignPostGuard::None,
-        }
+        let min_gapped_qsc = match self.filter_mode {
+            ColabFoldFilterMode::Filtered => {
+                Some(MemberQscFilterPolicy::PAIRED_DEFAULT.min_gapped_qsc)
+            }
+            ColabFoldFilterMode::NoFilter => None,
+        };
+        RealignPostGuard::PairedQualityGuard { min_gapped_qsc }
     }
 }
 
