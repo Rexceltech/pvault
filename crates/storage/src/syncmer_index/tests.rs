@@ -5,8 +5,17 @@ use pvault_core::types::RawClusterMeta;
 #[test]
 fn test_packed_syncmer_score_multi_hit_and_saturation() {
     assert_eq!(core::mem::size_of::<Option<SyncmerHitWeight>>(), 1);
-    let w_max = SyncmerHitWeight::from_postings_len(1, 1_000_000);
-    assert_eq!(w_max.get(), 8);
+    let w_max = SyncmerHitWeight::from_postings_len(1, 1_320_000);
+    assert_eq!(w_max.get(), 32);
+    // Rare vs common bucket IDF differentiation on 1.32M corpus (CA-2: unclipped 1..=32)
+    let w_rare = SyncmerHitWeight::from_postings_len(50, 1_320_000);
+    let w_mid = SyncmerHitWeight::from_postings_len(5_000, 1_320_000);
+    assert!(
+        w_rare.get() > w_mid.get() + 8,
+        "rare bucket (df=50, w={}) must strictly outweight df=5000 (w={})",
+        w_rare.get(),
+        w_mid.get()
+    );
     let w_min = SyncmerHitWeight::from_postings_len(1_000_000, 1_000);
     assert_eq!(w_min.get(), 1);
 
@@ -15,24 +24,32 @@ fn test_packed_syncmer_score_multi_hit_and_saturation() {
     assert!(!score.meets_min_hits(1));
     assert!(!score.meets_min_hits(2));
 
-    // Single rare bucket hit (weight = 8) must NOT satisfy min_hits = 2!
+    // Single rare bucket hit (weight = 32) must NOT satisfy min_hits = 2!
     score = score.record_hit(w_max);
     assert!(!score.is_empty());
     assert!(score.meets_min_hits(1));
     assert!(!score.meets_min_hits(2));
-    assert_eq!(score.ranking_key(), 8);
+    assert_eq!(score.ranking_key(), 32);
 
-    // Second distinct bucket hit sets bit 7 (0x80) and satisfies min_hits = 2
+    // Second distinct bucket hit sets bit 15 (0x8000) and satisfies min_hits = 2
     score = score.record_hit(w_min);
     assert!(score.meets_min_hits(2));
-    assert_eq!(score.ranking_key(), 0x80 | 9);
+    assert_eq!(score.ranking_key(), 0x8000 | 0x0021);
 
-    // Saturate 7-bit score without overflowing or clearing bit 7
-    for _ in 0..32 {
+    // Verify 15-bit score does NOT saturate at 127 (32 * 20 = 640 preserved exactly)
+    let mut mid_score = PackedSyncmerScore::EMPTY;
+    for _ in 0..20 {
+        mid_score = mid_score.record_hit(w_max);
+    }
+    assert_eq!(mid_score.raw_idf_score(), 640);
+    assert!(mid_score.is_multi_hit());
+
+    // Saturate 15-bit score without overflowing or clearing bit 15
+    for _ in 0..1_100 {
         score = score.record_hit(w_max);
     }
     assert!(score.meets_min_hits(2));
-    assert_eq!(score.ranking_key(), 0xFF);
+    assert_eq!(score.ranking_key(), 0xFFFF);
 }
 
 #[test]
@@ -98,6 +115,7 @@ fn test_evaluate_shard_candidate_gate_and_smaller_side_parity() {
         max_centroid_len: 250,
         candidate_seqs: Some(&bm),
         excluded_clusters: None,
+        q_eff: 120,
     };
     collect_shard_hits_by_candidates(
         &ctx,
@@ -115,7 +133,7 @@ fn test_evaluate_shard_candidate_gate_and_smaller_side_parity() {
 
 #[test]
 fn test_syncmer_thread_scratch_generation_wraparound_and_two_run_fast_path() {
-    assert_eq!(core::mem::size_of::<StampedSyncmerScore>(), 2);
+    assert_eq!(core::mem::size_of::<StampedSyncmerScore>(), 4);
     let mut scratch = SyncmerThreadScratch::new();
     let w0 = SyncmerHitWeight::from_postings_len(5, 100_000);
     let w1 = SyncmerHitWeight::from_postings_len(500, 100_000);
@@ -225,8 +243,8 @@ fn test_syncmer_thread_scratch_multi_hit_and_generation_wraparound() {
     );
     scratch.advance_generation();
 
-    // 4. Test u8::MAX -> 1 wraparound clears stale entries so generation 1 never aliases
-    scratch.cur_gen = u8::MAX;
+    // 4. Test u16::MAX -> 1 wraparound clears stale entries so generation 1 never aliases
+    scratch.cur_gen = u16::MAX;
     let single_stripe_runs = [
         ShardRunSlice {
             local_ids: &[5, 100],
@@ -496,17 +514,17 @@ fn accumulate_multi_hit_runs_branchless_clamping_and_gen_wrap() {
         let mut qual = scratch.qualified_slice().to_vec();
         qual.sort_unstable();
         assert_eq!(qual, vec![20, 30, 50]);
-        assert_eq!(scratch.score_at(40).ranking_key() & 0x7F, 16);
+        assert_eq!(scratch.score_at(40).raw_idf_score(), 16);
         assert!(scratch.score_at(40).is_single_hit());
-        assert_eq!(scratch.score_at(20).ranking_key() & 0x7F, 17);
+        assert_eq!(scratch.score_at(20).raw_idf_score(), 17);
         assert!(scratch.score_at(20).meets_min_hits(2));
-        assert_eq!(scratch.score_at(30).ranking_key() & 0x7F, 33);
+        assert_eq!(scratch.score_at(30).raw_idf_score(), 33);
         assert!(scratch.score_at(30).meets_min_hits(2));
-        assert_eq!(scratch.score_at(50).ranking_key() & 0x7F, 32);
+        assert_eq!(scratch.score_at(50).raw_idf_score(), 32);
         assert!(scratch.score_at(50).meets_min_hits(2));
     }
 
-    // Verify clamping at 127 across 10 heavy runs.
+    // Verify no premature 7-bit saturation (10 * 16 = 160 preserved) and exact 15-bit saturation at 32,767.
     let heavy_ids = [7u16, 9u16];
     let heavy_runs = [ShardRunSlice {
         local_ids: &heavy_ids,
@@ -514,7 +532,20 @@ fn accumulate_multi_hit_runs_branchless_clamping_and_gen_wrap() {
     }; 10];
     scratch.advance_generation();
     scratch.accumulate_multi_hit_runs(&heavy_runs);
-    assert_eq!(scratch.score_at(7).ranking_key() & 0x7F, 127);
+    assert_eq!(scratch.score_at(7).raw_idf_score(), 160);
+    assert!(scratch.score_at(7).meets_min_hits(2));
+
+    let w32 = SyncmerHitWeight(std::num::NonZeroU8::new(32).expect("nz 32"));
+    let sat_runs = vec![
+        ShardRunSlice {
+            local_ids: &heavy_ids,
+            weight: w32,
+        };
+        1_100
+    ];
+    scratch.advance_generation();
+    scratch.accumulate_multi_hit_runs(&sat_runs);
+    assert_eq!(scratch.score_at(7).raw_idf_score(), 32_767);
     assert!(scratch.score_at(7).meets_min_hits(2));
 }
 
@@ -900,11 +931,79 @@ fn test_scored_syncmer_frequency_guard_post_guard_min_hits_and_weights() {
         "pruning noisy neighbors must not starve exact-seed hit cid=42 via min_syncmer_hits=2"
     );
 
-    let w8 = SyncmerHitWeight::from_postings_len(1, 10_000);
-    assert_eq!(w8.scaled_by_quarter(4).get(), 8);
-    assert_eq!(w8.scaled_by_quarter(3).get(), 6);
-    assert_eq!(w8.scaled_by_quarter(2).get(), 4);
+    let w_rare = SyncmerHitWeight::from_postings_len(1, 10_000);
+    assert_eq!(w_rare.get(), 26); // floor(2 * log2(10_000)) = floor(26.575) = 26
+    assert_eq!(w_rare.scaled_by_quarter(4).get(), 26);
+    assert_eq!(w_rare.scaled_by_quarter(3).get(), 20);
+    assert_eq!(w_rare.scaled_by_quarter(2).get(), 13);
     assert!(SyncmerHitWeight::UNIT.scaled_by_quarter(1).get() >= 1);
+}
+
+#[test]
+fn test_ca2_bm25_length_norm_and_lossless_l2_preprune_parity() {
+    // 1. Compact domain (c_len=150) outranks long multi-domain chain (c_len=1200) at equal raw IDF!
+    let w20 = SyncmerHitWeight(std::num::NonZeroU8::new(20).expect("nz 20"));
+    let multi_score = PackedSyncmerScore::EMPTY.record_hit(w20).record_hit(w20); // raw = 40
+    let single_score = PackedSyncmerScore::EMPTY.record_hit(w20); // raw = 20
+    let p_compact = reader::compute_stage0_rank_primary(multi_score, 150, 150);
+    let p_long = reader::compute_stage0_rank_primary(multi_score, 1_200, 150);
+    let p_single_compact = reader::compute_stage0_rank_primary(single_score, 50, 150);
+    assert!(
+        p_compact < p_long,
+        "compact domain must have strictly smaller (better) rank key ({p_compact}) than long chain ({p_long})"
+    );
+    assert!(
+        p_long < p_single_compact,
+        "multi-hit long chain ({p_long}) must ALWAYS strictly outrank single-hit compact chain ({p_single_compact})"
+    );
+
+    // 2. Lossless L2 pre-pruning parity: whenever exact key < threshold for any c_len >= min_c_len,
+    //    passes_stage0_shard_upper_bound MUST return true (0 false negatives)!
+    let q_eff = 150u32;
+    let min_c_len = 60u16;
+    let min_denom = u64::from(min_c_len) + (u64::from(q_eff) << 1);
+    for &thr_raw in &[20u16, 45, 120, 400] {
+        for thr_multi in [false, true] {
+            let thr_score = PackedSyncmerScore(
+                thr_raw
+                    | if thr_multi {
+                        PackedSyncmerScore::MULTI_HIT_MASK
+                    } else {
+                        0
+                    },
+            );
+            let thr_primary = reader::compute_stage0_rank_primary(thr_score, 200, q_eff);
+            let threshold = (u64::from(thr_primary) << 32) | 0x01F4_u64;
+            for &cand_raw in &[10u16, 25, 45, 90, 200, 600] {
+                for cand_multi in [false, true] {
+                    let cand_score = PackedSyncmerScore(
+                        cand_raw
+                            | if cand_multi {
+                                PackedSyncmerScore::MULTI_HIT_MASK
+                            } else {
+                                0
+                            },
+                    );
+                    for &c_idx in &[100u32, 500, 900] {
+                        let pre_ok = reader::passes_stage0_shard_upper_bound(
+                            cand_score, c_idx, min_denom, threshold,
+                        );
+                        for &c_len in &[60u16, 120, 200, 500, 1_500] {
+                            let exact_p =
+                                reader::compute_stage0_rank_primary(cand_score, c_len, q_eff);
+                            let exact_key = (u64::from(exact_p) << 32) | u64::from(c_idx);
+                            if exact_key < threshold {
+                                assert!(
+                                    pre_ok,
+                                    "L2 pre-prune false negative! cand=({cand_raw},{cand_multi}) c_idx={c_idx} c_len={c_len} thr=({thr_raw},{thr_multi})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

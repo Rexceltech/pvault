@@ -1,7 +1,8 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
 use crate::blosum::{
-    BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES,
+    BLOSUM62_BG_PER_100K, BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES,
+    BLOSUM62_UNGAPPED_H, BLOSUM62_UNGAPPED_LAMBDA, FOLDSEEK_3DI_SCORES,
 };
 use crate::types::Residue;
 
@@ -295,13 +296,18 @@ const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
     let mut out = [0.0f32; 20];
     let mut q = 0;
     while q < 20 {
-        let mut sum = 0.0f32;
+        let mut sum_100k = 0i32;
         let mut a = 0;
         while a < 20 {
-            sum += BLOSUM62_BG_PROBS[a] * (BLOSUM62_SCORES[q][a] as f32);
+            sum_100k += BLOSUM62_BG_PER_100K[a] * (BLOSUM62_SCORES[q][a] as i32);
             a += 1;
         }
-        out[q] = sum;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "|sum_100k| <= 11 * 100_000 = 1_100_000 < 2^24 fits losslessly in f32 mantissa"
+        )]
+        let exact = (sum_100k as f32) * 1.0e-5_f32;
+        out[q] = exact;
         q += 1;
     }
     out
@@ -499,6 +505,20 @@ impl AltschulEdgeCorrection {
         beta: -30.0,
     };
 
+    /// Canonical Altschul et al. (2001) / NCBI `blast_stat.c` (`blosum62_values`, `10/1`):
+    /// $\alpha = 2.5$, $\lambda = 0.243$, $\beta = -44.0$.
+    pub const BLOSUM62_GAPPED_10_1: Self = Self {
+        alpha_over_lambda: 2.5 / 0.243,
+        beta: -44.0,
+    };
+
+    /// Canonical Altschul et al. (2001) / NCBI `blast_stat.c` (`blosum62_values`, `9/1`):
+    /// $\alpha = 4.0$, $\lambda = 0.206$, $\beta = -87.0$.
+    pub const BLOSUM62_GAPPED_9_1: Self = Self {
+        alpha_over_lambda: 4.0 / 0.206,
+        beta: -87.0,
+    };
+
     /// Asymptotic ungapped/zero-intercept edge correction ($\alpha / \lambda = 1 / H$, $\beta = 0.0$).
     #[inline]
     #[must_use]
@@ -529,11 +549,25 @@ pub struct KarlinAltschulParams {
 }
 
 impl KarlinAltschulParams {
-    /// Standard NCBI BLAST gapped BLOSUM62 (`-11/-1`, first-gap `-12`) parameters (`Altschul et al., 1997`).
+    /// Standard NCBI BLAST gapped BLOSUM62 (`-11/-1`, first-gap `-12`) parameters (`Altschul et al., 1997, 2001`).
     pub const BLOSUM62_GAPPED: Self = Self {
         lambda: BLOSUM62_GAPPED_LAMBDA_11_1,
         k: 0.041,
         h: 0.140,
+    };
+
+    /// Published NCBI `blast_stat.c` (`blosum62_values`, Altschul et al. 2001 Table 4) gapped BLOSUM62 (`-10/-1`) parameters.
+    pub const BLOSUM62_GAPPED_10_1: Self = Self {
+        lambda: 0.243,
+        k: 0.024,
+        h: 0.100,
+    };
+
+    /// Published NCBI `blast_stat.c` (`blosum62_values`, Altschul et al. 2001 Table 4) gapped BLOSUM62 (`-9/-1`) parameters.
+    pub const BLOSUM62_GAPPED_9_1: Self = Self {
+        lambda: 0.206,
+        k: 0.010,
+        h: 0.052,
     };
 
     /// Altschul-Gish EVD-calibrated gapped local SW parameters for joint `1 * BLOSUM62 + 2 * FOLDSEEK_3DI_SCORES`
@@ -570,13 +604,14 @@ impl KarlinAltschulParams {
     #[inline]
     #[must_use]
     pub fn for_joint_weights(w_1d: i32, w_3di: i32) -> Self {
-        // Exact ungapped MGF values at anchors (1,0), (1,2), and (0,2) on BLOSUM62 + FOLDSEEK_3DI_SCORES:
-        const LAM_U_10: f64 = 0.320_785_35;
-        const H_U_10: f64 = 0.421_459_27;
-        const LAM_U_12: f64 = 0.169_136_84;
-        const H_U_12: f64 = 1.107_236_63;
-        const LAM_U_02: f64 = 0.153_870_37;
-        const H_U_02: f64 = 0.852_814_97;
+        // Exact ungapped MGF values at anchors (1,0), (1,2), and (0,2) on Robinson & Robinson (1991)
+        // BLOSUM62 + FOLDSEEK_3DI_SCORES (importing (1,0) directly from `pvault_core::blosum` SSOT):
+        const LAM_U_10: f64 = BLOSUM62_UNGAPPED_LAMBDA;
+        const H_U_10: f64 = BLOSUM62_UNGAPPED_H;
+        const LAM_U_12: f64 = 0.168_415_221_406_262_4;
+        const H_U_12: f64 = 1.095_476_801_358_685_3;
+        const LAM_U_02: f64 = 0.153_870_467_887_190_4;
+        const H_U_02: f64 = 0.852_815_127_525_572_2;
 
         const R_LAM_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.lambda / LAM_U_10;
         const R_H_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.h / H_U_10;
@@ -663,8 +698,68 @@ impl KarlinAltschulParams {
             && self.h.to_bits() == Self::BLOSUM62_GAPPED.h.to_bits()
         {
             AltschulEdgeCorrection::BLOSUM62_GAPPED
+        } else if self.k.to_bits() == Self::BLOSUM62_GAPPED_10_1.k.to_bits()
+            && self.h.to_bits() == Self::BLOSUM62_GAPPED_10_1.h.to_bits()
+        {
+            AltschulEdgeCorrection::BLOSUM62_GAPPED_10_1
+        } else if self.k.to_bits() == Self::BLOSUM62_GAPPED_9_1.k.to_bits()
+            && self.h.to_bits() == Self::BLOSUM62_GAPPED_9_1.h.to_bits()
+        {
+            AltschulEdgeCorrection::BLOSUM62_GAPPED_9_1
         } else {
             AltschulEdgeCorrection::asymptotic(self.h)
+        }
+    }
+}
+
+/// Complete calibrated Karlin–Altschul 5-parameter EVD + finite-size edge-correction model
+/// $(\lambda, K, H, \alpha/\lambda, \beta)$ (`Altschul et al., 2001`, Table 4; NCBI `blast_stat.c`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CalibratedKaModel {
+    pub params: KarlinAltschulParams,
+    pub edge: AltschulEdgeCorrection,
+}
+
+impl CalibratedKaModel {
+    /// Canonical NCBI `blast_stat.c` BLOSUM62 `(-11, -1)` model (`λ=0.267, K=0.041, H=0.140, α=1.9, β=-30.0`).
+    pub const BLOSUM62_GAPPED_11_1: Self = Self {
+        params: KarlinAltschulParams::BLOSUM62_GAPPED,
+        edge: AltschulEdgeCorrection::BLOSUM62_GAPPED,
+    };
+
+    /// Canonical NCBI `blast_stat.c` BLOSUM62 `(-10, -1)` model (`λ=0.243, K=0.024, H=0.100, α=2.5, β=-44.0`).
+    pub const BLOSUM62_GAPPED_10_1: Self = Self {
+        params: KarlinAltschulParams::BLOSUM62_GAPPED_10_1,
+        edge: AltschulEdgeCorrection::BLOSUM62_GAPPED_10_1,
+    };
+
+    /// Canonical NCBI `blast_stat.c` BLOSUM62 `(-9, -1)` model (`λ=0.206, K=0.010, H=0.052, α=4.0, β=-87.0`).
+    pub const BLOSUM62_GAPPED_9_1: Self = Self {
+        params: KarlinAltschulParams::BLOSUM62_GAPPED_9_1,
+        edge: AltschulEdgeCorrection::BLOSUM62_GAPPED_9_1,
+    };
+
+    /// Wraps [`KarlinAltschulParams`] with its canonical coupled [`AltschulEdgeCorrection`].
+    #[inline]
+    #[must_use]
+    pub const fn from_params(params: KarlinAltschulParams) -> Self {
+        Self {
+            params,
+            edge: params.edge_correction(),
+        }
+    }
+
+    /// Returns a copy with `params.lambda` scaled by `lambda_scale` while holding `K`, `H`, and
+    /// the dimensionless finite-size edge correction `(\alpha/\lambda, \beta)` fixed.
+    #[inline]
+    #[must_use]
+    pub fn with_lambda_scale(self, lambda_scale: f64) -> Self {
+        Self {
+            params: KarlinAltschulParams {
+                lambda: self.params.lambda * lambda_scale,
+                ..self.params
+            },
+            edge: self.edge,
         }
     }
 }
@@ -910,32 +1005,28 @@ fn altschul_2001_effective_pairwise_area(
 }
 
 /// Computes target-length-normalized pairwise Karlin-Altschul `bit_score` and `e_value`
-/// $E_{\text{pair}} = N_{\text{seqs}} \cdot m_{\text{eff}} \cdot n_{\text{eff}} \cdot 2^{-B_{\text{SW}}}$
-/// using explicit [`KarlinAltschulParams`] and Altschul et al. (2001) self-consistent edge adjustment
-/// (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
-///
-/// Provably strictly monotonic across all `(query_len >= 1, target_len >= 1)`:
-/// decreasing in `raw_score`, strictly increasing in `query_len` and `target_len`, and linear in `db_num_seqs`.
+/// using an explicit 5-parameter [`CalibratedKaModel`] (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bit_score fits in f32 finite range and db_num_seqs is a continuous statistical search space multiplier"
 )]
-pub fn compute_local_pairwise_karlin_altschul_stats(
+pub fn compute_local_pairwise_karlin_altschul_stats_with_model(
     raw_score: i32,
     query_len: u16,
     target_len: u16,
     db_num_seqs: u64,
-    params: KarlinAltschulParams,
+    model: CalibratedKaModel,
 ) -> KarlinAltschulStats {
     let m = f64::from(query_len.max(1));
     let n = f64::from(target_len.max(1));
     let n_seqs = (db_num_seqs.max(1)) as f64;
-    let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, params.edge_correction());
+    let eff_area = altschul_2001_effective_pairwise_area(m, n, model.params.k, model.edge);
     let clamped_raw = f64::from(raw_score.max(0));
-    let bit_score_f64 =
-        ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
+    let bit_score_f64 = ((model.params.lambda * clamped_raw - model.params.k.ln())
+        / core::f64::consts::LN_2)
+        .max(0.0);
     let bit_score = bit_score_f64 as f32;
     let e_value = (n_seqs * eff_area * (-bit_score_f64).exp2()).clamp(0.0, 1.0e300);
     KarlinAltschulStats {
@@ -945,26 +1036,49 @@ pub fn compute_local_pairwise_karlin_altschul_stats(
     }
 }
 
-/// Computes a provably lossless lower bound on the integer raw score required for
-/// [`compute_local_pairwise_karlin_altschul_stats`] to satisfy **both** `e_value <= max_e_value`
-/// and `bit_score >= min_bit_score_floor` (`INV-DP-SCORE-GATE-1`).
+/// Computes target-length-normalized pairwise Karlin-Altschul `bit_score` and `e_value`
+/// $E_{\text{pair}} = N_{\text{seqs}} \cdot m_{\text{eff}} \cdot n_{\text{eff}} \cdot 2^{-B_{\text{SW}}}$
+/// using explicit [`KarlinAltschulParams`] and Altschul et al. (2001) self-consistent edge adjustment
+/// (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
 ///
-/// Uses conservative floor rounding on `raw_score` so floating-point precision boundaries never
-/// reject a borderline passing alignment.
+/// Provably strictly monotonic across all `(query_len >= 1, target_len >= 1)`:
+/// decreasing in `raw_score`, strictly increasing in `query_len` and `target_len`, and linear in `db_num_seqs`.
+#[inline]
+#[must_use]
+pub fn compute_local_pairwise_karlin_altschul_stats(
+    raw_score: i32,
+    query_len: u16,
+    target_len: u16,
+    db_num_seqs: u64,
+    params: KarlinAltschulParams,
+) -> KarlinAltschulStats {
+    compute_local_pairwise_karlin_altschul_stats_with_model(
+        raw_score,
+        query_len,
+        target_len,
+        db_num_seqs,
+        CalibratedKaModel::from_params(params),
+    )
+}
+
+/// Computes a provably lossless lower bound on the integer raw score required for
+/// [`compute_local_pairwise_karlin_altschul_stats_with_model`] to satisfy **both**
+/// `e_value <= max_e_value` and `bit_score >= min_bit_score_floor` (`INV-DP-SCORE-GATE-1`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "db_num_seqs is a continuous search space multiplier and clamped raw score fits in i32"
 )]
-pub fn min_local_pairwise_raw_score_for_e_value(
+pub fn min_local_pairwise_raw_score_for_e_value_with_model(
     query_len: u16,
     target_len: u16,
     db_num_seqs: u64,
     max_e_value: f64,
     min_bit_score_floor: f64,
-    params: KarlinAltschulParams,
+    model: CalibratedKaModel,
 ) -> i32 {
+    let params = model.params;
     if !(params.lambda.is_finite() && params.lambda > 0.0 && params.k.is_finite() && params.k > 0.0)
     {
         return 1;
@@ -973,8 +1087,7 @@ pub fn min_local_pairwise_raw_score_for_e_value(
         let m = f64::from(query_len.max(1));
         let n = f64::from(target_len.max(1));
         let n_seqs = (db_num_seqs.max(1)) as f64;
-        let eff_area =
-            altschul_2001_effective_pairwise_area(m, n, params.k, params.edge_correction());
+        let eff_area = altschul_2001_effective_pairwise_area(m, n, params.k, model.edge);
         let ratio = (n_seqs * eff_area) / max_e_value;
         if ratio.is_finite() && ratio > 1.0 {
             ratio.log2()
@@ -998,6 +1111,32 @@ pub fn min_local_pairwise_raw_score_for_e_value(
     } else {
         (raw_f64.floor() as i32).max(1)
     }
+}
+
+/// Computes a provably lossless lower bound on the integer raw score required for
+/// [`compute_local_pairwise_karlin_altschul_stats`] to satisfy **both** `e_value <= max_e_value`
+/// and `bit_score >= min_bit_score_floor` (`INV-DP-SCORE-GATE-1`).
+///
+/// Uses conservative floor rounding on `raw_score` so floating-point precision boundaries never
+/// reject a borderline passing alignment.
+#[inline]
+#[must_use]
+pub fn min_local_pairwise_raw_score_for_e_value(
+    query_len: u16,
+    target_len: u16,
+    db_num_seqs: u64,
+    max_e_value: f64,
+    min_bit_score_floor: f64,
+    params: KarlinAltschulParams,
+) -> i32 {
+    min_local_pairwise_raw_score_for_e_value_with_model(
+        query_len,
+        target_len,
+        db_num_seqs,
+        max_e_value,
+        min_bit_score_floor,
+        CalibratedKaModel::from_params(params),
+    )
 }
 
 /// Solves the Altschul et al. (2001) / NCBI `blast_stat.c` database-wide self-consistent
@@ -1083,12 +1222,12 @@ fn altschul_2001_effective_db_search_space(
 
 #[inline]
 #[must_use]
-fn resolve_db_effective_search_space(
+fn resolve_db_effective_search_space_with_model(
     query_len: u16,
     target_len: u16,
     db_total_residues: u64,
     db_num_seqs: u64,
-    params: KarlinAltschulParams,
+    model: CalibratedKaModel,
 ) -> f64 {
     let m = f64::from(query_len.max(1));
     let (n_db, n_seqs) = if db_total_residues == 0 {
@@ -1100,7 +1239,33 @@ fn resolve_db_effective_search_space(
         let n_db = (db_total_residues as f64).max(n);
         (n_db, (n_db / n).max(1.0))
     };
-    altschul_2001_effective_db_search_space(m, n_db, n_seqs, params.k, params.edge_correction())
+    altschul_2001_effective_db_search_space(m, n_db, n_seqs, model.params.k, model.edge)
+}
+
+/// Evaluates database-wide length-corrected Karlin-Altschul $E$-value directly from an
+/// already-calibrated `bit_score` $S'$ using an explicit 5-parameter [`CalibratedKaModel`]
+/// (`INV-KA-DB-TARGET-INVARIANCE-1`).
+#[inline]
+#[must_use]
+pub fn compute_e_value_from_bit_score_with_model(
+    bit_score: f64,
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+    model: CalibratedKaModel,
+) -> f64 {
+    if !bit_score.is_finite() {
+        return f64::INFINITY;
+    }
+    let eff_space = resolve_db_effective_search_space_with_model(
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        model,
+    );
+    (eff_space * (-bit_score).exp2()).clamp(0.0, 1.0e300)
 }
 
 /// Evaluates database-wide length-corrected Karlin-Altschul $E$-value directly from an
@@ -1120,17 +1285,51 @@ pub fn compute_e_value_from_bit_score(
     db_num_seqs: u64,
     params: KarlinAltschulParams,
 ) -> f64 {
-    if !bit_score.is_finite() {
-        return f64::INFINITY;
-    }
-    let eff_space = resolve_db_effective_search_space(
+    compute_e_value_from_bit_score_with_model(
+        bit_score,
         query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
-        params,
+        CalibratedKaModel::from_params(params),
+    )
+}
+
+/// Computes Karlin-Altschul `bit_score` and database-wide length-corrected `e_value` using an
+/// explicit 5-parameter [`CalibratedKaModel`] (`INV-KA-DB-TARGET-INVARIANCE-1`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bit_score is a non-negative log2 score bounded well within f32 finite range"
+)]
+pub fn compute_karlin_altschul_stats_with_model(
+    raw_score: i32,
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+    model: CalibratedKaModel,
+) -> KarlinAltschulStats {
+    let clamped_raw = f64::from(raw_score.max(0));
+    let bit_score_f64 = ((model.params.lambda * clamped_raw - model.params.k.ln())
+        / core::f64::consts::LN_2)
+        .max(0.0);
+    let bit_score = bit_score_f64 as f32;
+    let e_value = compute_e_value_from_bit_score_with_model(
+        bit_score_f64,
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        model,
     );
-    (eff_space * (-bit_score).exp2()).clamp(0.0, 1.0e300)
+
+    KarlinAltschulStats {
+        raw_score,
+        bit_score,
+        e_value,
+    }
 }
 
 /// Computes Karlin-Altschul `bit_score` and database-wide length-corrected `e_value` using explicit
@@ -1140,10 +1339,6 @@ pub fn compute_e_value_from_bit_score(
 /// to single-target length `target_len`.
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bit_score is a non-negative log2 score bounded well within f32 finite range"
-)]
 pub fn compute_karlin_altschul_stats_with_params(
     raw_score: i32,
     query_len: u16,
@@ -1152,24 +1347,14 @@ pub fn compute_karlin_altschul_stats_with_params(
     db_num_seqs: u64,
     params: KarlinAltschulParams,
 ) -> KarlinAltschulStats {
-    let clamped_raw = f64::from(raw_score.max(0));
-    let bit_score_f64 =
-        ((params.lambda * clamped_raw - params.k.ln()) / core::f64::consts::LN_2).max(0.0);
-    let bit_score = bit_score_f64 as f32;
-    let e_value = compute_e_value_from_bit_score(
-        bit_score_f64,
+    compute_karlin_altschul_stats_with_model(
+        raw_score,
         query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
-        params,
-    );
-
-    KarlinAltschulStats {
-        raw_score,
-        bit_score,
-        e_value,
-    }
+        CalibratedKaModel::from_params(params),
+    )
 }
 
 /// Computes Karlin-Altschul `bit_score` and length-corrected `e_value` using gapped BLOSUM62 (`-11/-1`)
@@ -1214,32 +1399,39 @@ pub fn compute_karlin_altschul_stats(
 }
 
 /// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
-/// E-value (`compute_karlin_altschul_stats_with_num_seqs(raw_score, query_len, target_len, db_total_residues, db_num_seqs).e_value`)
-/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`, `INV-KA-DB-TARGET-INVARIANCE-1`, `1D-13`).
+/// E-value under `model` (`compute_karlin_altschul_stats_with_model`) is `<= max_e_value`
+/// (`INV-DP-SCORE-GATE-1`, `INV-EVALUE-POLICY-DOMINANCE-1`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats_with_num_seqs"
+    reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats_with_model"
 )]
-pub fn min_raw_score_for_e_value_with_num_seqs(
+pub fn min_raw_score_for_e_value_with_model(
     query_len: u16,
     target_len: u16,
     db_total_residues: u64,
     db_num_seqs: u64,
     max_e_value: f64,
+    model: CalibratedKaModel,
 ) -> i32 {
-    let params = KarlinAltschulParams::BLOSUM62_GAPPED;
-
-    if max_e_value <= 0.0 || max_e_value.is_nan() {
+    let params = model.params;
+    if max_e_value <= 0.0
+        || max_e_value.is_nan()
+        || !(params.lambda.is_finite()
+            && params.lambda > 0.0
+            && params.k.is_finite()
+            && params.k > 0.0)
+    {
         return i32::MAX;
     }
-    if compute_karlin_altschul_stats_with_num_seqs(
+    if compute_karlin_altschul_stats_with_model(
         1,
         query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
+        model,
     )
     .e_value
         <= max_e_value
@@ -1247,12 +1439,12 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
         return 1;
     }
 
-    let eff_space = resolve_db_effective_search_space(
+    let eff_space = resolve_db_effective_search_space_with_model(
         query_len,
         target_len,
         db_total_residues,
         db_num_seqs,
-        params,
+        model,
     );
 
     let ratio = eff_space / max_e_value;
@@ -1264,12 +1456,13 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
     let mut score = approx.clamp(1.0, 100_000.0) as i32;
 
     while score > 1
-        && compute_karlin_altschul_stats_with_num_seqs(
+        && compute_karlin_altschul_stats_with_model(
             score - 1,
             query_len,
             target_len,
             db_total_residues,
             db_num_seqs,
+            model,
         )
         .e_value
             <= max_e_value
@@ -1277,12 +1470,13 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
         score -= 1;
     }
     while score < 100_000
-        && compute_karlin_altschul_stats_with_num_seqs(
+        && compute_karlin_altschul_stats_with_model(
             score,
             query_len,
             target_len,
             db_total_residues,
             db_num_seqs,
+            model,
         )
         .e_value
             > max_e_value
@@ -1290,6 +1484,28 @@ pub fn min_raw_score_for_e_value_with_num_seqs(
         score += 1;
     }
     score
+}
+
+/// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
+/// E-value (`compute_karlin_altschul_stats_with_num_seqs(raw_score, query_len, target_len, db_total_residues, db_num_seqs).e_value`)
+/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`, `INV-KA-DB-TARGET-INVARIANCE-1`, `1D-13`).
+#[inline]
+#[must_use]
+pub fn min_raw_score_for_e_value_with_num_seqs(
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    db_num_seqs: u64,
+    max_e_value: f64,
+) -> i32 {
+    min_raw_score_for_e_value_with_model(
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+        max_e_value,
+        CalibratedKaModel::BLOSUM62_GAPPED_11_1,
+    )
 }
 
 /// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
@@ -1315,10 +1531,31 @@ pub fn min_raw_score_for_e_value(
     )
 }
 
+/// Unified 1-half-bit deadzone applied to Hauser et al. (2016) local sliding-window (`radius = 10`)
+/// composition bias penalties across Pass-1, Pass-2/3, target bias, `seq_dp`, `hhsearch_db`, and
+/// audit CBS accounting (`[-6, 0] -> [-5, 0]`).
+///
+/// Under 21-aa sliding windows, unbiased globular secondary structures produce
+/// $\mathbb{E}[\max(\bar{s}_{\text{win}} - \mu_{\text{bg}}, 0)] \approx 0.5$ half-bits (rounding
+/// to `-1`), which under Local SW (`max(..., 0)`) prematurely truncates ~25–35% identity helices.
+/// The unified `+1` deadzone keeps unbiased globular termini at `0` while preserving `[-5..-1]`
+/// suppression on genuinely biased/low-complexity regions.
+pub const LOCAL_COMP_BIAS_DEADZONE: i8 = 1;
+
+/// Applies the canonical [`LOCAL_COMP_BIAS_DEADZONE`] (`+1`, clamped to `<= 0`) to a raw
+/// Hauser et al. (2016) local composition-bias penalty in `[-6, 0]`, returning `[-5, 0]`.
+#[inline]
+#[must_use]
+pub const fn apply_local_comp_bias_deadzone(raw_bias: i8) -> i8 {
+    let shifted = raw_bias.saturating_add(LOCAL_COMP_BIAS_DEADZONE);
+    if shifted > 0 { 0 } else { shifted }
+}
+
 /// Computes MMseqs2-style (Hauser et al. 2016) local sliding-window (`radius = 10`, `|W(i)| <= 21`,
-/// excluding center self-match $j = i$) positional log-odds bias corrections `[-6, 0]` into `out_delta`
-/// using an $O(1)$ incremental 20-AA window histogram against Robinson & Robinson (1991) background
-/// expected scores (`0` heap allocations when capacity suffices).
+/// excluding center self-match $j = i$) positional log-odds bias corrections in `[-5, 0]` (with
+/// unified [`LOCAL_COMP_BIAS_DEADZONE`]) into `out_delta` using an $O(1)$ incremental 20-AA window
+/// histogram against Robinson & Robinson (1991) background expected scores (`0` heap allocations
+/// when capacity suffices).
 pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) {
     const RADIUS: usize = 10;
     out_delta.clear();
@@ -1366,8 +1603,8 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
                 clippy::cast_possible_truncation,
                 reason = "Clamped to [0.0, max_drop] (<= 6.0) before negating and casting to i8"
             )]
-            let delta = -(delta_s.round().clamp(0.0, max_drop) as i8);
-            *slot = delta;
+            let raw_delta = -(delta_s.round().clamp(0.0, max_drop) as i8);
+            *slot = apply_local_comp_bias_deadzone(raw_delta);
         }
     }
 }
@@ -1416,9 +1653,6 @@ pub fn prepare_target_seg20_and_comp_bias(
     }
 
     compute_local_composition_bias(target, out_target_bias);
-    for slot in out_target_bias.iter_mut() {
-        *slot = slot.saturating_add(1).min(0);
-    }
 
     let mut any_masked = false;
     let mut masked_until = 0usize;
@@ -2078,6 +2312,74 @@ mod tests {
                 core::cmp::Ordering::Less,
                 "finite Verified3D hit must strictly outrank non-finite fallback"
             );
+        }
+    }
+
+    #[test]
+    fn calibrated_ka_model_ncbi_10_1_and_9_1_exact_inverse_and_deadzone() {
+        use super::{
+            CalibratedKaModel, apply_local_comp_bias_deadzone,
+            compute_karlin_altschul_stats_with_model,
+            compute_local_pairwise_karlin_altschul_stats_with_model,
+            min_local_pairwise_raw_score_for_e_value_with_model,
+            min_raw_score_for_e_value_with_model,
+        };
+
+        // 1. Unified deadzone maps [-6, 0] -> [-5, 0] and zeroes -1
+        assert_eq!(apply_local_comp_bias_deadzone(-6), -5);
+        assert_eq!(apply_local_comp_bias_deadzone(-1), 0);
+        assert_eq!(apply_local_comp_bias_deadzone(0), 0);
+
+        // 2. NCBI (11,1), (10,1), (9,1) models satisfy exact inverse guarantees for both DB & pairwise KA
+        for model in [
+            CalibratedKaModel::BLOSUM62_GAPPED_11_1,
+            CalibratedKaModel::BLOSUM62_GAPPED_10_1,
+            CalibratedKaModel::BLOSUM62_GAPPED_9_1,
+        ] {
+            for &max_ev in &[10.0f64, 1e-2, 1e-6] {
+                let db_floor = min_raw_score_for_e_value_with_model(
+                    200,
+                    200,
+                    100_000_000,
+                    300_000,
+                    max_ev,
+                    model,
+                );
+                let at_db = compute_karlin_altschul_stats_with_model(
+                    db_floor,
+                    200,
+                    200,
+                    100_000_000,
+                    300_000,
+                    model,
+                );
+                assert!(at_db.e_value <= max_ev);
+                if db_floor > 1 {
+                    let below_db = compute_karlin_altschul_stats_with_model(
+                        db_floor - 1,
+                        200,
+                        200,
+                        100_000_000,
+                        300_000,
+                        model,
+                    );
+                    assert!(below_db.e_value > max_ev);
+                }
+
+                let pw_floor = min_local_pairwise_raw_score_for_e_value_with_model(
+                    200, 200, 100_000, max_ev, 25.0, model,
+                );
+                if pw_floor > 1 {
+                    let below_pw = compute_local_pairwise_karlin_altschul_stats_with_model(
+                        pw_floor - 1,
+                        200,
+                        200,
+                        100_000,
+                        model,
+                    );
+                    assert!(below_pw.e_value > max_ev || f64::from(below_pw.bit_score) < 25.0);
+                }
+            }
         }
     }
 }

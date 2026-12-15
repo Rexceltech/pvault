@@ -82,14 +82,15 @@ pub(super) enum AccessionSerialNamespace {
 
 const _: () = assert!(core::mem::size_of::<Option<AccessionSerialNamespace>>() == 1);
 
-/// Closed taxonomy eligibility predicate for prokaryotic chromosomal operon proximity (`CRIT-07`).
+/// Closed taxonomy eligibility predicate for prokaryotic chromosomal operon proximity (`CRIT-07`, `B2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum OperonTaxonomyEligibility {
     /// Confirmed `Bacteria` (`TaxId(2)`) or `Archaea` (`TaxId(2157)`) via `tax.pvtax`.
     ProkaryoticConfirmed = 1,
-    /// Companion `tax.pvtax` side-table is not attached; authentic chromosomal namespaces remain eligible.
-    TaxonomyUnavailablePermitted = 2,
+    /// Companion `tax.pvtax` side-table is absent: fail closed (`B2`) so eukaryotic or unknown-clade
+    /// paralogs can NEVER enter prokaryotic chromosomal operon serial proximity arithmetic.
+    TaxonomyRequiredForOperon = 2,
     /// Confirmed non-prokaryotic (`Eukaryota`, `Viruses`, synthetic, or unconfirmed under attached `tax.pvtax`):
     /// chromosomal operon pairing is strictly forbidden.
     NonProkaryoticForbidden = 3,
@@ -98,19 +99,17 @@ pub(super) enum OperonTaxonomyEligibility {
 const _: () = assert!(core::mem::size_of::<Option<OperonTaxonomyEligibility>>() == 1);
 
 impl OperonTaxonomyEligibility {
-    /// Returns `true` iff prokaryotic operon proximity arithmetic is permitted for this taxon.
+    /// Returns `true` iff prokaryotic operon proximity arithmetic is confirmed safe for this taxon.
     #[inline]
     #[must_use]
     pub(super) const fn is_eligible(self) -> bool {
-        matches!(
-            self,
-            Self::ProkaryoticConfirmed | Self::TaxonomyUnavailablePermitted
-        )
+        matches!(self, Self::ProkaryoticConfirmed)
     }
 }
 
-/// Evaluates [`OperonTaxonomyEligibility`] for `tax_id` using `TaxPvtaxView::superkingdom_tax_id`
-/// when `tax.pvtax` is attached (`CRIT-07`).
+/// Evaluates [`OperonTaxonomyEligibility`] for `tax_id` using `TaxPvtaxView::superkingdom_tax_id`,
+/// failing closed to [`OperonTaxonomyEligibility::TaxonomyRequiredForOperon`] whenever `tax.pvtax`
+/// is not attached (`CRIT-07`, `B2`).
 #[inline]
 #[must_use]
 pub(super) fn classify_operon_taxonomy_eligibility(
@@ -118,7 +117,7 @@ pub(super) fn classify_operon_taxonomy_eligibility(
     tax_id: TaxId,
 ) -> OperonTaxonomyEligibility {
     let Some(tax) = pvtax else {
-        return OperonTaxonomyEligibility::TaxonomyUnavailablePermitted;
+        return OperonTaxonomyEligibility::TaxonomyRequiredForOperon;
     };
     if tax_id.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
         return OperonTaxonomyEligibility::NonProkaryoticForbidden;

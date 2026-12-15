@@ -419,7 +419,9 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
     {
         assert_eq!(cov.subunit_mappings.len(), 2);
     }
-    assert_eq!((rep.paired_species_count, rep.operon_pair_count), (1, 1));
+    // Without an attached tax.pvtax, B2 fail-closed (`TaxonomyRequiredForOperon`) blocks
+    // chromosomal operon proximity pairing so operon_pair_count == 0.
+    assert_eq!((rep.paired_species_count, rep.operon_pair_count), (1, 0));
 
     for mode in [
         ColabFoldSearchMode::UnpairedAndPaired,
@@ -438,7 +440,7 @@ fn phase_a_alpha2_beta2_bridged_tetramer_pairing_and_cleaved_polyprotein_separat
                 cf.viability.paired_species_count,
                 cf.viability.operon_pair_count
             ),
-            (1, 1)
+            (1, 0)
         );
     }
     assert_eq!(

@@ -248,7 +248,7 @@ impl Pssm3MerDiagonalPrefilter {
     ///
     /// Uses factored nested sums skipping empty LUT entries (`pair[0] == 0`, since `insert_kmer_posting`
     /// always populates slot `0` before slot `1`), replacing the biased uniform `(1/20)^3` assumption
-    /// (`LLL` is `7.76x` above uniform and `WWW` is `56.9x` below uniform under `BLOSUM62_BG_PROBS`).
+    /// (`LLL` is `5.87x` above uniform and `WWW` is `53.1x` below uniform under Robinson & Robinson `BLOSUM62_BG_PROBS`).
     #[must_use]
     fn compute_rr_expected_score_and_postings(lut: &[[u16; 2]; Self::SPACE]) -> (f64, u32) {
         let mut expected_score_per_res = 0.0f64;
@@ -595,16 +595,17 @@ mod tests {
         assert!((e_lll - expected_lll).abs() < 1e-12);
         assert!((e_www - expected_www).abs() < 1e-12);
 
-        // LLL is ~7.76x above uniform (1/20)^3 and WWW is ~56.9x below uniform; ratio ~441.7x.
+        // Under Robinson & Robinson (1991) BLOSUM62_BG_PROBS, LLL is ~5.87x above uniform (1/20)^3
+        // and WWW is ~53.1x below uniform (ratio ~312x).
         let lll_vs_uniform = (p_l * p_l * p_l) / uniform;
         let uniform_vs_www = uniform / (p_w * p_w * p_w);
         assert!(
-            lll_vs_uniform > 7.5 && lll_vs_uniform < 8.0,
-            "expected LLL ~7.76x above uniform, got {lll_vs_uniform}"
+            lll_vs_uniform > 5.7 && lll_vs_uniform < 6.1,
+            "expected LLL ~5.87x above uniform under Robinson & Robinson (1991), got {lll_vs_uniform}"
         );
         assert!(
-            uniform_vs_www > 55.0 && uniform_vs_www < 59.0,
-            "expected WWW ~56.9x below uniform, got {uniform_vs_www}"
+            uniform_vs_www > 51.0 && uniform_vs_www < 55.0,
+            "expected WWW ~53.1x below uniform under Robinson & Robinson (1991), got {uniform_vs_www}"
         );
         assert!(
             (e_lll / e_www - (p_l / p_w).powi(3)).abs() < 1e-6,

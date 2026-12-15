@@ -1097,16 +1097,13 @@ pub(super) fn fill_local_sw_trace_scalar_with_target_bias<Q: QueryDpRows>(
     peak
 }
 
-/// Relative score-drop denominator (`drop / rescored <= 1/10`, i.e. `< 9.1%` composition/SEG-20
-/// contribution) below which a candidate that passed the hard `SEG-20` + Hauser 1D rescore gate
-/// uses soft-masked SIMD traceback (preserving exact internal inter-domain linker CIGARs on
-/// genuine multi-domain homologs per NCBI BLAST `-soft_masking` / Altschul et al. 1997) while
-/// still reporting the penalized `rescored` score for E-value gating.
-const TARGET_MASK_SOFT_TRACE_DENOM: i32 = 10;
-
-/// Applies optional target-side `SEG-20` masking and Hauser (2016) local composition-bias rescoring
-/// strictly after the Pass-1 SIMD score-only prefilter gate, returning the surviving traceback
-/// [`LocalSwPeak`] (`None` when rejected before or during rescore).
+/// Applies optional target-side `SEG-20` masking and Hauser et al. (2016) local composition-bias
+/// rescoring strictly after the Pass-1 SIMD score-only prefilter gate, returning the surviving
+/// traceback [`LocalSwPeak`] (`None` when rejected before or during rescore).
+///
+/// Whenever `TargetMaskAndBiasState` is `MaskedOnly | MaskedAndBiased` and `rescored >= effective_min`,
+/// traceback executes unconditionally on the exact same masked + biased DP matrix so the returned
+/// alignment CIGAR/span always corresponds identically to the reported `score`.
 pub(super) fn rescore_and_fill_local_sw_trace<Q: QueryDpRows>(
     rows: &Q,
     centroid_slice: &[Residue],
@@ -1166,15 +1163,6 @@ pub(super) fn rescore_and_fill_local_sw_trace<Q: QueryDpRows>(
                     );
                     if rescored < spec.effective_min {
                         None
-                    } else if spec.pass1_score.is_some_and(|raw| {
-                        raw.saturating_sub(rescored)
-                            .saturating_mul(TARGET_MASK_SOFT_TRACE_DENOM)
-                            <= rescored
-                    }) {
-                        let mut p =
-                            fill_local_sw_trace(rows, centroid_slice, spec.comp_bias, scratch);
-                        p.score = rescored.min(p.score);
-                        Some(p)
                     } else {
                         Some(fill_local_sw_trace_scalar_with_target_bias(
                             rows,

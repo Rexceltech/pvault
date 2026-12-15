@@ -10,7 +10,11 @@ use pvault_core::types::{
 pub const SYNCMER_SHORTLIST_GATE: usize = 8_192;
 
 /// Maximum number of candidate chains forwarded from Stage 0 (`Syncmer3DiIndex`) to Stage 1 (`Query3DiScorer`).
-pub const SYNCMER_3DI_SHORTLIST_GATE: usize = 16_384;
+///
+/// Sized for multi-million-chain hybrid wwPDB + AFDB vaults (`structures.p3d` ~1.31M chains, `CA-2`),
+/// pruning `~80%` of the corpus at Stage 0 while preserving high non-redundant CATH-S40 recall
+/// under redundant AFDB/PDB cluster competition (`< 45 ms` p50 Stage-0+1+2).
+pub const SYNCMER_3DI_SHORTLIST_GATE: usize = 262_144;
 
 const SYNCMER_COMPACT_SHARD_LIMIT: u16 = 0x0FFF;
 
@@ -271,33 +275,43 @@ impl<'a> SyncmerIndexView<'a> {
     }
 }
 
-/// Bounded integer IDF weight (`1..=8`) assigned to a query syncmer bucket based on its
-/// postings word length relative to the vault's cluster count (`INV-PACKED-SYNCMER-SCORE`).
+/// Half-bit integer IDF weight (`1..=32`) assigned to a query syncmer bucket based on its
+/// postings word length relative to the vault's cluster count (`floor(2 * log2(N / df))`,
+/// preserving full rare-bucket resolution up to `N / df = 65,536` on multi-million-chain vaults;
+/// `INV-PACKED-SYNCMER-SCORE`, `CA-2`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SyncmerHitWeight(pub(super) std::num::NonZeroU8);
 
 impl SyncmerHitWeight {
     pub const UNIT: Self = Self(std::num::NonZeroU8::MIN);
+    pub const MAX_RAW: u8 = 32;
 
     #[inline]
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "ilog2 of a usize is at most 63, which fits in u8 before clamping to 1..=8"
+        reason = "ilog2 of a u128 ratio squared is at most 127 and is clamped to 1..=32 before u8 cast"
     )]
     pub const fn from_postings_len(words_len: usize, num_clusters: usize) -> Self {
-        let df = if words_len == 0 { 1 } else { words_len };
-        let n = if num_clusters == 0 { 1 } else { num_clusters };
-        let ratio = n / df;
-        let clamped_ratio = if ratio == 0 { 1 } else { ratio };
-        let log_w = clamped_ratio.ilog2() as u8;
-        let raw = if log_w < 1 {
-            1
-        } else if log_w > 8 {
-            8
+        let df = if words_len == 0 {
+            1u128
         } else {
-            log_w
+            words_len as u128
+        };
+        let n = if num_clusters == 0 {
+            1u128
+        } else {
+            num_clusters as u128
+        };
+        let r2 = (n * n) / (df * df);
+        let half_bits = if r2 <= 1 { 1u8 } else { r2.ilog2() as u8 };
+        let raw = if half_bits < 1 {
+            1
+        } else if half_bits > Self::MAX_RAW {
+            Self::MAX_RAW
+        } else {
+            half_bits
         };
         match std::num::NonZeroU8::new(raw) {
             Some(nz) => Self(nz),
@@ -311,8 +325,8 @@ impl SyncmerHitWeight {
         self.0.get()
     }
 
-    /// Scales this IDF weight (`1..=8`) by `quarter_scale / 4` (`quarter_scale in 1..=4`,
-    /// rounding to nearest with floor `1` and ceiling `8`) so exact seeds retain full IDF weight
+    /// Scales this IDF weight (`1..=32`) by `quarter_scale / 4` (`quarter_scale in 1..=4`,
+    /// rounding to nearest with floor `1` and ceiling `32`) so exact seeds retain full IDF weight
     /// while neighbor seeds receive score-proportional weight inside `PackedSyncmerScore`.
     #[inline]
     #[must_use]
@@ -324,12 +338,12 @@ impl SyncmerHitWeight {
         let scaled = ((self.0.get() as u16) * (q as u16) + 2) >> 2;
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "self.0 <= 8 and q <= 3 => (8*3 + 2) >> 2 = 6 fits losslessly in u8"
+            reason = "self.0 <= 32 and q <= 3 => (32*3 + 2) >> 2 = 24 fits losslessly in u8"
         )]
         let clamped = if scaled < 1 {
             1u8
-        } else if scaled > 8 {
-            8u8
+        } else if scaled > Self::MAX_RAW as u16 {
+            Self::MAX_RAW
         } else {
             scaled as u8
         };
@@ -340,17 +354,17 @@ impl SyncmerHitWeight {
     }
 }
 
-/// Bit-packed 1-byte Stage-0 shard accumulator entry (`INV-PACKED-SYNCMER-SCORE`):
-/// - Bit 7 (`0x80`): `multi_hit_flag` (`true` iff `>= 2` distinct query syncmer buckets matched).
-/// - Bits `0..7` (`0x7F`): saturating 7-bit integer IDF score (`1..=127`).
+/// Bit-packed 2-byte Stage-0 shard accumulator entry (`INV-PACKED-SYNCMER-SCORE`, `CA-2`):
+/// - Bit 15 (`0x8000`): `multi_hit_flag` (`true` iff `>= 2` distinct query syncmer buckets matched).
+/// - Bits `0..15` (`0x7FFF`): saturating 15-bit integer half-bit IDF score (`0..=32,767`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PackedSyncmerScore(pub(super) u8);
+pub struct PackedSyncmerScore(pub(super) u16);
 
 impl PackedSyncmerScore {
     pub const EMPTY: Self = Self(0);
-    pub(super) const MULTI_HIT_MASK: u8 = 0x80;
-    const SCORE_MASK: u8 = 0x7F;
+    pub(super) const MULTI_HIT_MASK: u16 = 0x8000;
+    pub const SCORE_MASK: u16 = 0x7FFF;
 
     #[inline]
     #[must_use]
@@ -366,9 +380,21 @@ impl PackedSyncmerScore {
 
     #[inline]
     #[must_use]
+    pub const fn is_multi_hit(self) -> bool {
+        (self.0 & Self::MULTI_HIT_MASK) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw_idf_score(self) -> u16 {
+        self.0 & Self::SCORE_MASK
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn record_hit(self, weight: SyncmerHitWeight) -> Self {
         let prev_score = self.0 & Self::SCORE_MASK;
-        let next_score = prev_score.saturating_add(weight.get());
+        let next_score = prev_score.saturating_add(weight.get() as u16);
         let capped = if next_score > Self::SCORE_MASK {
             Self::SCORE_MASK
         } else {
@@ -390,7 +416,7 @@ impl PackedSyncmerScore {
 
     #[inline]
     #[must_use]
-    pub const fn ranking_key(self) -> u8 {
+    pub const fn ranking_key(self) -> u16 {
         self.0
     }
 }

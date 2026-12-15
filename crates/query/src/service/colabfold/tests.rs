@@ -2174,3 +2174,65 @@ fn template_seed_policy_sequence_only_blind_suppresses_3di_seed_and_seqhash_prom
     );
     Ok(())
 }
+
+#[test]
+fn a7_database_size_template_bit_score_gate_scopes_strictly_to_unverified_sequence_only() {
+    use super::templates::{min_template_hit_bit_score_with_db, passes_template_hit_gate_with_db};
+
+    let db_num_seqs = 1_320_000u64;
+    let mut unverified_noise = make_cf_test_hit(1, "1NOI_A", 1, 100, 1, 100);
+    unverified_noise.span_len = 100;
+    unverified_noise.aln_len = 100;
+    unverified_noise.cov_query = 100;
+    unverified_noise.cov_target = 100;
+    unverified_noise.pct_id_1d = 25;
+    unverified_noise.bit_score = 32.0; // passes pairwise (26.6 bits) but fails DB-wide (~40.3 bits)
+    unverified_noise.e_value = 5e-3;
+    unverified_noise.tm_score = None;
+    unverified_noise.superposed_rmsd_angstroms = None;
+    unverified_noise.lddt = None;
+
+    let db_floor = min_template_hit_bit_score_with_db(&unverified_noise, db_num_seqs);
+    assert!(
+        db_floor > 39.0 && db_floor < 42.0,
+        "Expected 100x100 on 1.32M corpus floor ~40.3 bits, got {db_floor}"
+    );
+    assert!(
+        !passes_template_hit_gate_with_db(&unverified_noise, db_num_seqs),
+        "A7: 32-bit unverified SequenceOnly hit must be rejected at N_seqs = 1.32M"
+    );
+
+    // True statistically significant unverified SequenceOnly hit (bit_score = 45.0, e_value = 1e-4) survives!
+    let mut unverified_sig = unverified_noise.clone();
+    unverified_sig.bit_score = 45.0;
+    unverified_sig.e_value = 1e-4;
+    assert!(
+        passes_template_hit_gate_with_db(&unverified_sig, db_num_seqs),
+        "A7: Significant 45-bit SequenceOnly hit must survive DB-wide gate"
+    );
+
+    // Kabsch-verified 3D Mode-1 hit (TM=0.62, RMSD=2.1, bit_score=32.0) is PRESERVED!
+    let mut verified_3d = unverified_noise.clone();
+    verified_3d.tm_score = Some(0.62);
+    verified_3d.superposed_rmsd_angstroms = Some(2.1);
+    assert!(
+        passes_template_hit_gate_with_db(&verified_3d, db_num_seqs),
+        "A7: Kabsch-verified 3D Mode-1 hit must remain preserved"
+    );
+
+    // Solved short high-identity peptide (18 aa, 88% id, bit_score=32.0) is PRESERVED even unverified!
+    let mut short_pep = unverified_noise;
+    short_pep.span_len = 18;
+    short_pep.aln_len = 18;
+    short_pep.matches_1d = 16;
+    short_pep.mismatches_1d = 2;
+    short_pep.cov_query = 100;
+    short_pep.cov_target = 100;
+    short_pep.pct_id_1d = 88;
+    short_pep.bit_score = 32.0;
+    short_pep.e_value = 0.05;
+    assert!(
+        passes_template_hit_gate_with_db(&short_pep, db_num_seqs),
+        "A7: Short high-identity solved peptide must remain preserved"
+    );
+}

@@ -695,6 +695,13 @@ fn expand_pssm_window_anchor(
     win_hits: &mut [(i16, SyncmerBucketId); 48],
     win_hit_len: &mut usize,
 ) {
+    if !window_passes_group8_complexity(
+        anchor.base_grps,
+        MIN_PSSM_7MER_DISTINCT_GROUPS,
+        MAX_PSSM_7MER_DOMINANT_GROUP,
+    ) {
+        return;
+    }
     let mut base_bits21 = 0u32;
     let mut base_score = 0i16;
     for (pos, &g) in anchor.base_grps.iter().enumerate() {
@@ -704,11 +711,6 @@ fn expand_pssm_window_anchor(
 
     if anchor.include_self
         && base_score >= MIN_PSSM_7MER_BIASED_SCORE
-        && window_passes_group8_complexity(
-            anchor.base_grps,
-            MIN_PSSM_7MER_DISTINCT_GROUPS,
-            MAX_PSSM_7MER_DOMINANT_GROUP,
-        )
         && let (Some(bucket), _, _) = classify_open_syncmer7(base_bits21)
     {
         record_window_hit(win_hits, win_hit_len, base_score, bucket);
