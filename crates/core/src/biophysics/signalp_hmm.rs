@@ -640,7 +640,7 @@ pub(crate) fn detect_prokaryotic_lipobox_cys_pos1(codes: &[u8]) -> Option<usize>
 }
 
 /// Taxonomically gated wrapper around [`detect_prokaryotic_lipobox_cys_pos1`] returning `None`
-/// unconditionally under [`LipoboxGuardMode::DisabledEukaryotic`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
+/// unconditionally under [`LipoboxGuardMode::DisabledUnknownOrEukaryotic`] (`INV-W1C-LIPOBOX-KINGDOM-4`).
 #[inline]
 #[must_use]
 pub(crate) fn detect_prokaryotic_lipobox_cys_pos1_with_guard(
