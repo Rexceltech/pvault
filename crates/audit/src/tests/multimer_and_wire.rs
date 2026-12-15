@@ -5256,6 +5256,7 @@ fn audit_3chain_greedy_partial_rows_do_not_inflate_complete_paired_or_operon_cou
         filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
         subsampling: pvault_query::reader::MsaSubsamplingMode::default(),
         pass_mode: pvault_core::search::HomologSearchPassMode::default(),
+        template_seed_policy: pvault_query::TemplateSeedPolicy::AllowProjected3DiSeed,
     };
     assert_eq!(opts.pair_coverage, MultimerPairCoverage::Greedy);
 

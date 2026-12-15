@@ -1713,6 +1713,7 @@ fn make_cf_test_opts(
         filter_mode,
         subsampling: super::MsaSubsamplingMode::default(),
         pass_mode: pvault_core::search::HomologSearchPassMode::default(),
+        template_seed_policy: super::TemplateSeedPolicy::AllowProjected3DiSeed,
     }
 }
 
@@ -2024,4 +2025,152 @@ fn emit_p3d_templates_preserves_lowercase_chain_roundtrip_and_filters_non_pdb_st
             .any(|(n, _)| n.starts_with("pdb70_cs219.")),
         "pdb70_cs219.ff* must be omitted so stock colabfold.py can create its own symlink cleanly"
     );
+}
+
+fn build_blind_seed_test_service(
+    dir: &std::path::Path,
+    query_res: &[Residue],
+    sib_res: &[Residue],
+) -> anyhow::Result<VaultService<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, TaxId, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::format::P3dChainInput;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+
+    let vpath = dir.join("empty_primary.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    writer.finish(&vpath)?;
+
+    let len = query_res.len();
+    let len_u16 = u16::try_from(len)?;
+    let angles: Vec<(f32, f32, f32)> = (0..len)
+        .map(|i| {
+            let phase = f32::from(u8::try_from(i % 6).unwrap_or(0));
+            (
+                -1.10 - 0.15 * phase,
+                -0.75 + 0.35 * phase,
+                std::f32::consts::PI,
+            )
+        })
+        .collect();
+    let atoms_q = synthesize_ideal_backbone(query_res, &angles);
+    let states_3di_q = extract_3di_sequence(&atoms_q);
+    let frame_q = AnchoredTorsionFrame::from_cartesian(query_res, &atoms_q, None).expect("q");
+    let frame_sib = AnchoredTorsionFrame::from_cartesian(sib_res, &atoms_q, None).expect("sib");
+
+    let p3d_path = dir.join("blind_seed_test.p3d");
+    let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir);
+    for (acc, res, frame) in [
+        ("1QRY_A", query_res.to_vec(), frame_q),
+        ("1SIB_A", sib_res.to_vec(), frame_sib),
+    ] {
+        p3d_writer.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 40,
+            col1_worst_quality_q: 44,
+            residues: res,
+            states_3di: states_3di_q.clone(),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    p3d_writer.finish(&p3d_path)?;
+
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath)?)?);
+    let p3d = std::sync::Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    Ok(VaultService::new(reader).with_structure_vault(p3d))
+}
+
+#[test]
+fn template_seed_policy_sequence_only_blind_suppresses_3di_seed_and_seqhash_promotion()
+-> anyhow::Result<()> {
+    use super::TemplateSeedPolicy;
+    use super::templates::{ChainTemplateSearchSpec, ColabFoldTemplateSearchSeed};
+
+    assert_eq!(core::mem::size_of::<TemplateSeedPolicy>(), 1);
+    assert_eq!(core::mem::size_of::<Option<TemplateSeedPolicy>>(), 1);
+    assert_eq!(
+        TemplateSeedPolicy::default(),
+        TemplateSeedPolicy::AllowProjected3DiSeed
+    );
+
+    // Strictly disjoint 10-AA alphabets (`0%` exact identity at every shift) sharing the exact same 3D fold.
+    let query_bytes = b"ACDEFGHIKLADECFHIGKLACDEFGHIKLADECFHIGKLACDEFGHI";
+    let sib_bytes = b"MNPQRSTVWYMNPRQSVTWYMNPQRSTVWYMNPRQSVTWYMNPQRSTV";
+    assert!(query_bytes.iter().all(|q| !sib_bytes.contains(q)));
+    let query_res: Vec<Residue> = query_bytes
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let sib_res: Vec<Residue> = sib_bytes
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+
+    let dir = tempfile::tempdir()?;
+    let svc = build_blind_seed_test_service(dir.path(), &query_res, &sib_res)?;
+    let p3d_ref = svc.structure_vault().expect("attached p3d");
+
+    let spec_projected = ChainTemplateSearchSpec {
+        p3d: p3d_ref,
+        q_id: "101",
+        query_residues: &query_res,
+        msa_bundle: None,
+        is_multimer: false,
+        seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
+    };
+    let spec_blind = ChainTemplateSearchSpec {
+        seed_policy: TemplateSeedPolicy::SequenceOnlyBlind,
+        ..spec_projected
+    };
+
+    assert!(
+        matches!(
+            svc.resolve_query_3di_seed(&spec_projected, &[]),
+            ColabFoldTemplateSearchSeed::StructuralProfile(_)
+        ),
+        "AllowProjected3DiSeed must seed StructuralProfile from exact-match crystal in structures.p3d"
+    );
+    assert!(
+        matches!(
+            svc.resolve_query_3di_seed(&spec_blind, &[]),
+            ColabFoldTemplateSearchSeed::SequenceOnly
+        ),
+        "SequenceOnlyBlind must bypass BySeqHash/accession/MSA seeding and return SequenceOnly"
+    );
+
+    let hits_projected = svc.resolve_p3d_template_hits_for_chain(&spec_projected);
+    assert!(
+        hits_projected.iter().any(|h| h.tm_score.is_some()),
+        "AllowProjected3DiSeed must compute 3D Kabsch TM-score via projected seed"
+    );
+    assert!(
+        hits_projected.iter().any(|h| h.accession == "1SIB_A"),
+        "AllowProjected3DiSeed should retrieve 3Di-identical sibling 1SIB_A via query crystal 3Di"
+    );
+
+    let hits_blind = svc.resolve_p3d_template_hits_for_chain(&spec_blind);
+    assert!(
+        hits_blind
+            .iter()
+            .all(|h| h.tm_score.is_none() && h.superposed_rmsd_angstroms.is_none()),
+        "SequenceOnlyBlind must suppress both resolve_query_3di_seed and prepare_structural_query BySeqHash crystal promotion (zero 3D superposition scores): {hits_blind:?}"
+    );
+    assert!(
+        !hits_blind.iter().any(|h| h.accession == "1SIB_A"),
+        "SequenceOnlyBlind must not retrieve 0%-1D-identity structural sibling 1SIB_A via leaked crystal 3Di"
+    );
+    Ok(())
 }

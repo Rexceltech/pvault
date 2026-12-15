@@ -19,4 +19,6 @@ pub use reader::{
     StructureVaultSearchExt, VaultConservationExt, VaultEpistasisExt, VaultExportExt,
     VaultLookupExt, VaultSearchExt, VaultTreeExt, VaultViewportExt,
 };
-pub use service::{ColabFoldSynthesisOptions, ResolvedVaultTargets, VaultService};
+pub use service::{
+    ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy, VaultService,
+};

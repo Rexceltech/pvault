@@ -860,6 +860,7 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
         subsampling: MsaSubsamplingMode::default(),
         pass_mode: HomologSearchPassMode::TwoPassForced,
+        template_seed_policy: pvault_query::TemplateSeedPolicy::AllowProjected3DiSeed,
     };
     let cf_opts_with_env = ColabFoldSynthesisOptions {
         env_mode: ColabFoldEnvMode::IncludeEnvDb,

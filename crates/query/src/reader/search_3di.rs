@@ -707,6 +707,7 @@ trait StructureVaultSearchInternal {
     fn prepare_structural_query<'a>(
         &self,
         input: P3dStructuralQueryInput<'a>,
+        seed_policy: crate::service::TemplateSeedPolicy,
         resolved_holder: &'a mut Option<ResolvedP3dChain>,
     ) -> anyhow::Result<Option<PreparedStructuralQuery<'a>>>;
 
@@ -848,6 +849,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
     fn prepare_structural_query<'a>(
         &self,
         input: P3dStructuralQueryInput<'a>,
+        seed_policy: crate::service::TemplateSeedPolicy,
         resolved_holder: &'a mut Option<ResolvedP3dChain>,
     ) -> anyhow::Result<Option<PreparedStructuralQuery<'a>>> {
         let (query_aa, query_3di, query_frame, has_real_query_3di) = match input {
@@ -875,14 +877,23 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 if residues.is_empty() {
                     return Ok(None);
                 }
-                let seq_hash = SeqHash64::compute(residues);
-                let matched_cids = self.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
-                let exact_resolved = matched_cids.into_iter().find_map(|cid| {
-                    let loaded = self.load_chain(cid).ok()?;
-                    (loaded.residues.as_slice() == residues
-                        && loaded.states_3di.len() == residues.len())
-                    .then_some(loaded)
-                });
+                // `CA-1` (`INV-1`): under `SequenceOnlyBlind`, suppress `BySeqHash` exact-chain
+                // promotion so query-side wwPDB crystal 3Di/3D coordinates can never leak into a
+                // blind 1D-FASTA template search.
+                let exact_resolved = if seed_policy
+                    == crate::service::TemplateSeedPolicy::SequenceOnlyBlind
+                {
+                    None
+                } else {
+                    let seq_hash = SeqHash64::compute(residues);
+                    let matched_cids = self.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
+                    matched_cids.into_iter().find_map(|cid| {
+                        let loaded = self.load_chain(cid).ok()?;
+                        (loaded.residues.as_slice() == residues
+                            && loaded.states_3di.len() == residues.len())
+                        .then_some(loaded)
+                    })
+                };
                 if let Some(resolved) = exact_resolved {
                     let r = resolved_holder.insert(resolved);
                     (
@@ -1638,7 +1649,12 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
         }
 
         let mut resolved_chain_holder: Option<ResolvedP3dChain> = None;
-        let Some(prep) = self.prepare_structural_query(input, &mut resolved_chain_holder)? else {
+        let Some(prep) = self.prepare_structural_query(
+            input,
+            crate::service::TemplateSeedPolicy::AllowProjected3DiSeed,
+            &mut resolved_chain_holder,
+        )?
+        else {
             return Ok(Vec::new());
         };
 
@@ -1835,18 +1851,24 @@ pub(super) fn resolve_chain_header_and_tax<S: VaultStorage>(
     }
 }
 
+/// Cohesive specification for crate-internal projected-atom structural homology fallback search.
+pub(crate) struct ProjectedStructuralSearchSpec<'a> {
+    pub input: P3dStructuralQueryInput<'a>,
+    pub projected_atoms: Option<&'a CompactedProjectedAtoms>,
+    pub min_pct_id_3di: u8,
+    pub limit: NonZeroU32,
+    pub source_filter: P3dSourceFilter,
+    pub dedup_by_protein: bool,
+    pub seed_policy: crate::service::TemplateSeedPolicy,
+}
+
 /// Crate-internal extension trait exposing Kabsch/lDDT-verified 3D template evaluation using
 /// pre-compacted frame-projected query seed atoms (`INV-3DI-SEED-KABSCH-VERIFY-1`) and always-on
 /// MSA-PSSM Pass-2 remote template discovery on `.p3d.p1d` (`INV-TEMPLATE-PSSM-P1D-PASS2`).
 pub(crate) trait StructureVaultProjectedSearchExt {
     fn search_3di_homologs_with_projected_atoms(
         &self,
-        input: P3dStructuralQueryInput<'_>,
-        projected_atoms: Option<&CompactedProjectedAtoms>,
-        min_pct_id_3di: u8,
-        limit: NonZeroU32,
-        source_filter: P3dSourceFilter,
-        dedup_by_protein: bool,
+        spec: &ProjectedStructuralSearchSpec<'_>,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>>;
 
     #[must_use]
@@ -1877,18 +1899,14 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
     /// backbone atoms for Kabsch `TM-score` + `lDDT` verification (`INV-3DI-SEED-KABSCH-VERIFY-1`).
     fn search_3di_homologs_with_projected_atoms(
         &self,
-        input: P3dStructuralQueryInput<'_>,
-        projected_atoms: Option<&CompactedProjectedAtoms>,
-        min_pct_id_3di: u8,
-        limit: NonZeroU32,
-        source_filter: P3dSourceFilter,
-        dedup_by_protein: bool,
+        spec: &ProjectedStructuralSearchSpec<'_>,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        let mut params = Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
-        params.dedup_by_protein = dedup_by_protein;
+        let mut params =
+            Structural3DiSearchParams::from_min_3di_and_limit(spec.min_pct_id_3di, spec.limit);
+        params.dedup_by_protein = spec.dedup_by_protein;
         params.validate()?;
         let filter_ctx = P3dSearchFilterCtx {
-            source_filter,
+            source_filter: spec.source_filter,
             ..P3dSearchFilterCtx::default()
         };
         let view = self.index_view();
@@ -1896,9 +1914,15 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
             return Ok(Vec::new());
         }
         let mut resolved_chain_holder: Option<ResolvedP3dChain> = None;
-        let Some(prep) = self.prepare_structural_query(input, &mut resolved_chain_holder)? else {
+        let Some(prep) = self.prepare_structural_query(
+            spec.input,
+            spec.seed_policy,
+            &mut resolved_chain_holder,
+        )?
+        else {
             return Ok(Vec::new());
         };
+        let projected_atoms = spec.projected_atoms;
         let p1d_view = self.companion_p1d().index_view();
         let candidates = self.stage1_prefilter_3di_candidates(
             &view,

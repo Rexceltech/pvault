@@ -68,6 +68,7 @@ pub(super) fn synthesize_colabfold_with_viability<S: pvault_storage::backend::Va
             filter_mode: ColabFoldFilterMode::default(),
             subsampling: MsaSubsamplingMode::default(),
             pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
+            template_seed_policy: pvault_query::TemplateSeedPolicy::AllowProjected3DiSeed,
         },
     )
 }

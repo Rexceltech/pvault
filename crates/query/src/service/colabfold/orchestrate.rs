@@ -4,7 +4,7 @@ use super::super::VaultService;
 use super::{
     ChainClusterHitCsr, ChainSeedCentroidCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
     ColabFoldSynthesisOptions, EnvChainArtifacts, MAX_ENV_SEED_CENTROIDS, PairedChainArtifacts,
-    PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry,
+    PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry, TemplateSeedPolicy,
 };
 use crate::colabfold::{
     ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode,
@@ -81,6 +81,7 @@ impl<S: VaultStorage> VaultService<S> {
                 filter_mode: ColabFoldFilterMode::default(),
                 subsampling,
                 pass_mode: HomologSearchPassMode::TwoPassForced,
+                template_seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
             },
         )
     }
@@ -359,23 +360,17 @@ impl<S: VaultStorage> VaultService<S> {
                 primary_bundles.push(Arc::clone(&unique_bundles[u_idx]));
             }
         }
-        Ok(self.finalize_primary_chain_artifacts(
-            parsed_chains,
-            chain_plan,
-            primary_bundles,
-            want_unpaired,
-            spec.opts.template_mode,
-        ))
+        Ok(self.finalize_primary_chain_artifacts(spec, primary_bundles, want_unpaired))
     }
 
     fn finalize_primary_chain_artifacts(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        chain_plan: &ColabFoldChainPlan,
+        spec: &PrimaryEnvSynthSpec<'_>,
         primary_bundles: Vec<Arc<SynthesizedMsaBundle>>,
         want_unpaired: bool,
-        template_mode: ColabFoldTemplateMode,
     ) -> PrimaryChainArtifacts {
+        let parsed_chains = spec.parsed_chains;
+        let chain_plan = spec.chain_plan;
         let mut standalone_uniref_a3m = Vec::new();
         let mut tar_uniref_a3m = Vec::new();
         if want_unpaired {
@@ -396,7 +391,8 @@ impl<S: VaultStorage> VaultService<S> {
             chain_plan,
             &primary_bundles,
             want_unpaired,
-            template_mode,
+            spec.opts.template_mode,
+            spec.opts.template_seed_policy,
         );
         PrimaryChainArtifacts {
             standalone_uniref_a3m,

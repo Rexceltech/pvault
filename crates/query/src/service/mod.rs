@@ -34,7 +34,9 @@ pub use catalog::{
     AuditRequestSelector, ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy,
     VaultTargetQuery, parse_audit_request_selector,
 };
-pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
+pub use colabfold::{
+    ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions, TemplateSeedPolicy,
+};
 pub use discovery::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,
     encode_cluster_centroid_fasta, federated_evaluate_vault_bitmaps_with_summary,

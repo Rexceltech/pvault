@@ -478,6 +478,7 @@ pub(crate) fn cmd_colabfold(
             filter_mode: pvault_query::colabfold::ColabFoldFilterMode::default(),
             subsampling,
             pass_mode,
+            template_seed_policy: pvault_query::TemplateSeedPolicy::AllowProjected3DiSeed,
         },
     )?;
 

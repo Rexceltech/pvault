@@ -197,6 +197,25 @@ pub struct ColabFoldAuditContext {
     pub paired_msa: Option<SynthesizedPairedMsa>,
 }
 
+/// Closed 1-byte policy governing whether `ColabFold` `pdb70.m8` template resolution may seed
+/// query `State3Di` / 3D backbone coordinates from `structures.p3d` (`CA-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum TemplateSeedPolicy {
+    /// Production default: permit homology-gated `ProjectedQuery3DiSeed` (`BySeqHash`, accession,
+    /// MSA-cluster, and `>= 45%` ID PSSM `.p3d` seeding) plus `BySeqHash` exact-chain 3Di/3D
+    /// promotion in fallback structural search.
+    #[default]
+    AllowProjected3DiSeed = 1,
+    /// Strictly blind 1D-FASTA template search: bypass all query-side `.p3d` `State3Di` and 3D
+    /// atomic seeding (both `resolve_query_3di_seed` and `prepare_structural_query` `BySeqHash`
+    /// promotion), forcing pure 1D sequence + MSA-PSSM template scoring (`w_1d = 2, w_3di = 0`).
+    SequenceOnlyBlind = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TemplateSeedPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TemplateSeedPolicy>>() == 1);
+
 /// Cohesive domain options for `VaultService::synthesize_colabfold_with_options`.
 #[derive(Copy, Clone, Debug)]
 pub struct ColabFoldSynthesisOptions {
@@ -209,4 +228,5 @@ pub struct ColabFoldSynthesisOptions {
     pub filter_mode: ColabFoldFilterMode,
     pub subsampling: MsaSubsamplingMode,
     pub pass_mode: HomologSearchPassMode,
+    pub template_seed_policy: TemplateSeedPolicy,
 }
