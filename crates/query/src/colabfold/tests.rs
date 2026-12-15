@@ -1104,6 +1104,22 @@ fn test_colabfold_wire_mode_pair_nofilter_variants_and_operon_ssot() {
         assert_eq!(res.filter_mode, ColabFoldFilterMode::NoFilter);
         assert_eq!(res.pair_coverage, expected_cov);
     }
+    for token in ["nofilter", "all-nofilter", "nofilter-all"] {
+        let parsed = ColabFoldWireMode::parse(token).expect(token);
+        assert_eq!(parsed, ColabFoldWireMode::NoFilter, "wire token {token}");
+        let res = parsed.resolve(1);
+        assert_eq!(res.search_mode, ColabFoldSearchMode::UnpairedOnly);
+        assert_eq!(res.env_mode, ColabFoldEnvMode::PrimaryOnly);
+        assert_eq!(res.filter_mode, ColabFoldFilterMode::NoFilter);
+    }
+    assert_eq!(
+        ColabFoldFilterMode::Filtered.default_max_msa_rows().get(),
+        super::DEFAULT_MAX_TOTAL_SEQS.get()
+    );
+    assert_eq!(
+        ColabFoldFilterMode::NoFilter.default_max_msa_rows().get(),
+        super::MAX_COLABFOLD_NOFILTER_MSA_ROWS
+    );
     assert!(ColabFoldWireMode::parse("invalid-mode").is_none());
 }
 

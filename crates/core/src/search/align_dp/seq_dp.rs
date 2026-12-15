@@ -1463,10 +1463,12 @@ mod tests {
     }
 
     #[test]
-    fn masked_traceback_matches_masked_rescore_and_preserves_multidomain_span() {
+    fn soft_masked_simd_traceback_preserves_multidomain_internal_linker_cigar() {
         // Two ~216-aa conserved globular domains separated by a 20-aa SEG-20 low-complexity linker:
-        // traceback executes unconditionally on the exact same SEG-20 masked + Hauser (2016)
-        // biased DP matrix that produced `rescored`, so score and CIGAR are 100% consistent.
+        // masked drop is < 9.1% of rescored globular homology, so canonical NCBI BLAST
+        // `-soft_masking` traceback (Altschul et al. 1997; Morgulis et al. 2006) preserves the
+        // clean ungapped internal linker CIGAR while reporting the penalized `rescored` score for
+        // Karlin–Altschul E-value gating.
         let dom_a = concat!(
             "MKVTGWDLCHNPQRSYFEIAVLKRTDGHWPCNYFMQISAETVWGKLPDRHCFNYQIMKAV",
             "RPDWHGFYCMILKNQTVASDEFLRWGHPKCYMNIQTVASDGWRLKPFYHCMNQEIVTSAK",
@@ -1502,7 +1504,7 @@ mod tests {
         )
         .expect("unmasked multidomain self-alignment");
 
-        let masked = align_query_local_sw_centroid(
+        let soft_masked = align_query_local_sw_centroid(
             &full_seq,
             &full_seq,
             SeqLocalCentroidSpec {
@@ -1519,18 +1521,22 @@ mod tests {
             },
             &mut scratch,
         )
-        .expect("masked multidomain self-alignment");
+        .expect("soft-masked multidomain self-alignment");
 
         assert!(
-            masked.score < unmasked.score,
-            "reported score must reflect the penalized SEG-20 + Hauser (2016) masked matrix ({} < {})",
-            masked.score,
+            soft_masked.score < unmasked.score,
+            "reported score must reflect the penalized SEG-20 + Hauser (2016) 1D rescore ({} < {})",
+            soft_masked.score,
             unmasked.score
         );
         let unmasked_aln = unmasked.alignment.as_ref().expect("unmasked cigar");
-        let masked_aln = masked.alignment.as_ref().expect("masked cigar");
+        let soft_aln = soft_masked.alignment.as_ref().expect("soft cigar");
         assert_eq!(
-            masked_aln.query_span, unmasked_aln.query_span,
+            soft_aln.cigar, unmasked_aln.cigar,
+            "NCBI BLAST -soft_masking traceback must preserve the clean internal linker CIGAR on high-homology multi-domain alignments"
+        );
+        assert_eq!(
+            soft_aln.query_span, unmasked_aln.query_span,
             "full multi-domain query span must be preserved across the masked internal linker"
         );
     }

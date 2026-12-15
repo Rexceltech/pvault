@@ -1531,15 +1531,15 @@ pub fn min_raw_score_for_e_value(
     )
 }
 
-/// Unified 1-half-bit deadzone applied to Hauser et al. (2016) local sliding-window (`radius = 10`)
-/// composition bias penalties across Pass-1, Pass-2/3, target bias, `seq_dp`, `hhsearch_db`, and
-/// audit CBS accounting (`[-6, 0] -> [-5, 0]`).
+/// Unified 1-half-bit deadzone applied to single-sequence Hauser et al. (2016) local sliding-window
+/// (`radius = 10`) composition bias penalties across Pass-1 query/target bias, `seq_dp`,
+/// `hhsearch_db`, and audit CBS accounting (`[-6, 0] -> [-5, 0]`).
 ///
-/// Under 21-aa sliding windows, unbiased globular secondary structures produce
-/// $\mathbb{E}[\max(\bar{s}_{\text{win}} - \mu_{\text{bg}}, 0)] \approx 0.5$ half-bits (rounding
-/// to `-1`), which under Local SW (`max(..., 0)`) prematurely truncates ~25–35% identity helices.
-/// The unified `+1` deadzone keeps unbiased globular termini at `0` while preserving `[-5..-1]`
-/// suppression on genuinely biased/low-complexity regions.
+/// Under 21-aa single-sequence BLOSUM62 windows (where every column is a sharp delta function),
+/// unbiased globular secondary structures produce $\mathbb{E}[\max(\bar{s}_{\text{win}} - \mu_{\text{bg}}, 0)] \approx 0.5$
+/// half-bits (rounding to `-1`), which under Local SW (`max(..., 0)`) prematurely truncates ~25–35%
+/// identity helices. Profile-derived `compute_profile_local_composition_bias` already attenuates
+/// variable columns via `VARIABLE_BG_PROFILE_AA` and therefore retains full `[-6, 0]` Hauser precision.
 pub const LOCAL_COMP_BIAS_DEADZONE: i8 = 1;
 
 /// Applies the canonical [`LOCAL_COMP_BIAS_DEADZONE`] (`+1`, clamped to `<= 0`) to a raw

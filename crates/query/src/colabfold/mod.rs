@@ -161,6 +161,21 @@ impl ColabFoldFilterMode {
             Self::NoFilter => MAX_COLABFOLD_NOFILTER_MSA_ROWS,
         }
     }
+
+    /// Returns the default `max_seqs` budget applied when a wire request omits `max_seqs`
+    /// (`10,000` under `Filtered`, `32,768` under `NoFilter` so stock `colabfold_batch --filter 0`
+    /// clients unlock the full `NoFilter` ceiling without passing a proprietary `max_seqs` param).
+    #[inline]
+    #[must_use]
+    pub const fn default_max_msa_rows(self) -> NonZeroU32 {
+        match self {
+            Self::Filtered => DEFAULT_MAX_TOTAL_SEQS,
+            Self::NoFilter => match NonZeroU32::new(MAX_COLABFOLD_NOFILTER_MSA_ROWS) {
+                Some(v) => v,
+                None => unreachable!(),
+            },
+        }
+    }
 }
 
 /// Closed sum type governing `pdb70.m8` and `.cif` 3D template synthesis in `ColabFold` archives
@@ -281,7 +296,7 @@ impl ColabFoldWireMode {
         match normalized.as_str() {
             "all" => Some(Self::All),
             "env" => Some(Self::Env),
-            "nofilter" => Some(Self::NoFilter),
+            "nofilter" | "all-nofilter" | "nofilter-all" => Some(Self::NoFilter),
             "env-nofilter" | "nofilter-env" => Some(Self::EnvNoFilter),
             "pairgreedy" | "pair-greedy" => Some(Self::PairGreedy),
             "paircomplete" | "pair-complete" => Some(Self::PairComplete),

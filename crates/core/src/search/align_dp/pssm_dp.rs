@@ -21,8 +21,7 @@ use crate::blosum::{
 };
 use crate::search::stats::{
     AltschulEdgeCorrection, CalibratedKaModel, CompositionBiasMode, KarlinAltschulParams,
-    ScoringMode, TargetCompBiasMode, apply_local_comp_bias_deadzone,
-    min_raw_score_for_e_value_with_model,
+    ScoringMode, TargetCompBiasMode, min_raw_score_for_e_value_with_model,
 };
 use crate::simd::{
     PrecomputedSimdRowI16, StripedLocalSwProfileI32, StripedProfileI32, StripedPssmProfileI16,
@@ -700,6 +699,8 @@ impl ProjectedSeedMsa {
                 (0.0, 0.0)
             };
             let indel = del_rate + ins_rate;
+            let has_bordering_ins =
+                self.insert_events[qi] > 0 || (qi > 0 && self.insert_events[qi - 1] > 0);
             let penalty = if indel >= 0.15 {
                 // Keep gap-open strictly within NCBI's logarithmic Karlin-Altschul regime
                 // (`gap_open <= -9`, i.e., penalty >= 9; Waterman et al. 1987; Altschul & Gish 1996).
@@ -710,7 +711,7 @@ impl ProjectedSeedMsa {
                 }
             } else if n_rows >= 3
                 && self.delete_events[qi] == 0
-                && self.insert_events[qi] == 0
+                && !has_bordering_ins
                 && occ >= 0.80
             {
                 let open = (-11.0 - ((occ - 0.5) * 6.0).round()).clamp(-14.0, -11.0) as i8;
@@ -1387,8 +1388,13 @@ fn compute_profile_bias_from_consensus(
                 / f32::from(valid_in_win - 1);
             if raw_excess > 0.0 {
                 let max_drop = f32::from((i16::from(max_scores[i]) - 1).clamp(0, 6));
-                let raw_delta = -(raw_excess.round().clamp(0.0, max_drop) as i8);
-                *slot = apply_local_comp_bias_deadzone(raw_delta);
+                // Canonical Hauser et al. (2016) profile-derived local composition bias in `[-6, 0]`:
+                // unlike single-sequence BLOSUM62 windows (`stats::compute_local_composition_bias`),
+                // variable/loop PSSM columns already contribute 0 excess via `VARIABLE_BG_PROFILE_AA`
+                // over the full `valid_in_win - 1` denominator, so stacking the single-sequence `+1`
+                // deadzone here creates a `1.5`-half-bit cliff that erases genuine `[0.5, 1.5)`
+                // profile bias on acidic/Ala-rich domains (`INV-PSSM-PROFILE-COMP-BIAS-1`).
+                *slot = -(raw_excess.round().clamp(0.0, max_drop) as i8);
             }
         }
     }
@@ -3943,8 +3949,9 @@ mod tests {
         }
 
         // When rows[j] == BLOSUM62_SCORES[query[j]], every canonical BLOSUM62 diagonal is >= 4
-        // (>= MIN_CONSENSUS_PROFILE_SCORE = 3), so profile bias agrees bit-for-bit with
-        // single-sequence compute_local_composition_bias across stack (<=512) and heap (>512) paths.
+        // (>= MIN_CONSENSUS_PROFILE_SCORE = 3), so applying the single-sequence `+1` deadzone to
+        // profile bias agrees bit-for-bit with single-sequence `compute_local_composition_bias`
+        // across stack (<=512) and heap (>512) paths.
         let mut mixed_short: Vec<Residue> =
             (0..40).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
         mixed_short.extend(std::iter::repeat_n(Residue::E, 24));
@@ -3962,7 +3969,12 @@ mod tests {
             let pssm = QueryPssmProfile::from_query_blosum62_prior(seq);
             let mut single_bias = Vec::new();
             compute_local_composition_bias(seq, &mut single_bias);
-            assert_eq!(pssm.local_comp_bias(), single_bias.as_slice());
+            let deadzoned_profile: Vec<i8> = pssm
+                .local_comp_bias()
+                .iter()
+                .map(|&b| crate::search::stats::apply_local_comp_bias_deadzone(b))
+                .collect();
+            assert_eq!(deadzoned_profile, single_bias);
         }
 
         // Variable/flat loop columns (1 <= max_score <= 2) must contribute 0 excess rather than
@@ -3988,8 +4000,100 @@ mod tests {
         }
         compute_profile_local_composition_bias(&extreme_rows, &mut extreme);
         assert_eq!(extreme.len(), 24);
-        assert!(extreme.iter().all(|&b| (-5..=0).contains(&b)));
-        assert_eq!(extreme[12], -5);
+        assert!(extreme.iter().all(|&b| (-6..=0).contains(&b)));
+        assert_eq!(extreme[12], -6);
+    }
+
+    #[test]
+    fn profile_comp_bias_preserves_sub_1_5_half_bit_excess_without_single_seq_deadzone() {
+        // Acidic globular profile (2O5H_A-style ~21% D+E interspersed with variable loop columns):
+        // peaked acidic columns have genuine `[0.5, 1.5)` half-bit local excess after
+        // `VARIABLE_BG_PROFILE_AA` dilution and must retain `-1` bias rather than being zeroed
+        // by a single-sequence `+1` deadzone, while variable columns remain `0`.
+        let mut var_row = [-1i8; Residue::COUNT];
+        var_row[Residue::A.as_usize()] = 2;
+        var_row[Residue::G.as_usize()] = 2;
+        let e_row = BLOSUM62_SCORES[Residue::E.as_usize()];
+        let d_row = BLOSUM62_SCORES[Residue::D.as_usize()];
+        let mut rows = Vec::with_capacity(30);
+        for idx in 0..30 {
+            rows.push(match idx % 5 {
+                0 => e_row,
+                2 => d_row,
+                _ => var_row,
+            });
+        }
+        let mut bias = Vec::new();
+        super::compute_profile_local_composition_bias(&rows, &mut bias);
+        assert_eq!(bias.len(), 30);
+        assert!(
+            bias[15] <= -1,
+            "peaked acidic profile column must retain <= -1 local bias without single-seq deadzone, got {}",
+            bias[15]
+        );
+        assert_eq!(
+            bias[16], 0,
+            "variable background profile column must remain 0"
+        );
+    }
+
+    #[test]
+    fn single_counted_insertion_blocks_right_flank_core_gap_tightening() {
+        use super::{ProjectedSeedMsa, PssmProjectedRowMeta};
+        use crate::types::DeltaOp;
+
+        // Verify that a conserved interior insertion between `q_prev = 3` and `q_pos = 4`
+        // keeps `insert_events` strictly single-counted at `q_prev` (`1` event/centroid, `0` at
+        // `q_pos`), yet blocks `-14/-2` core gap tightening on BOTH bordering columns `3` and `4`
+        // while still tightening untouched high-occupancy interior columns (`1`, `6`).
+        let q_len = 8usize;
+        let mut seed_msa = ProjectedSeedMsa {
+            aligned_aa: vec![0u8; 10 * q_len],
+            row_meta: vec![
+                PssmProjectedRowMeta {
+                    weight_member_count: 1,
+                    pct_id_aligned: 60,
+                    parent_seed_idx: None,
+                };
+                10
+            ],
+            match_sub_count: vec![10u16; q_len],
+            delete_events: vec![0u16; q_len],
+            insert_events: vec![0u16; q_len],
+            n_kept_centroids: 10,
+        };
+        // Record 1 single-counted interior insertion at `q_pos = 4` (stored at `q_prev = 3`):
+        // below `0.15` softening (`1/10 = 0.10`), so without the bordering-junction guard both
+        // columns `4` (right flank) and `6` (core) would get slammed with `-14/-2`.
+        ProjectedSeedMsa::record_interior_indel_op(
+            &DeltaOp::Insert {
+                residues: vec![Residue::K, Residue::V],
+            },
+            4,
+            q_len,
+            &mut seed_msa.delete_events,
+            &mut seed_msa.insert_events,
+        );
+        assert_eq!(seed_msa.insert_events[3], 1);
+        assert_eq!(seed_msa.insert_events[4], 0);
+        assert_eq!(seed_msa.insert_events.iter().copied().sum::<u16>(), 1);
+
+        let col_gaps = seed_msa.derive_col_gap_penalties(q_len);
+        assert_eq!(
+            col_gaps[3],
+            QueryColGapPenalty::DEFAULT,
+            "left flank q_prev must not tighten to -14/-2"
+        );
+        assert_eq!(
+            col_gaps[4],
+            QueryColGapPenalty::DEFAULT,
+            "right flank q_pos bordering an insertion junction must not tighten to -14/-2"
+        );
+        assert!(
+            col_gaps[6].gap_open <= -13 && col_gaps[6].gap_ext == -2,
+            "untouched high-occupancy core column must still tighten, got {:?}",
+            col_gaps[6]
+        );
     }
 
     #[test]
@@ -4037,9 +4141,9 @@ mod tests {
             poly_q_pssm
                 .local_comp_bias()
                 .iter()
-                .all(|&b| (-5..=0).contains(&b))
+                .all(|&b| (-6..=0).contains(&b))
         );
-        assert!(poly_q_pssm.local_comp_bias()[16] <= -5);
+        assert!(poly_q_pssm.local_comp_bias()[16] <= -6);
     }
 
     #[test]
