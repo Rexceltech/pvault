@@ -307,6 +307,10 @@ pub fn extract_best_afdb_3d_features_v2<S: VaultStorage>(
         }
         let dssp = compute_dssp_secondary_structure_with_gaps(&atoms, None, &[]);
         let hse_up = compute_hse_up_counts(&atoms);
+        let sp_cleavage_end0 = pvault_core::biophysics::signal_peptide_cleavage_pos(
+            pvault_core::types::PolypeptideSlice::full_length(&chain.residues),
+        )
+        .map(usize::from);
         let raw_slab = detect_membrane_slab(&MembraneSlabInput {
             atoms: &atoms,
             residues: &chain.residues,
@@ -314,6 +318,7 @@ pub fn extract_best_afdb_3d_features_v2<S: VaultStorage>(
             quality: chain.quality_track(),
             dssp_states: Some(&dssp.states),
             hse_up: Some(&hse_up),
+            sp_cleavage_end0,
         });
         if let Some(feats) = extract_strict_full_length_afdb_features_v2(&AfdbV2FeatureInputs {
             chain: &chain,
@@ -434,6 +439,14 @@ fn evaluate_afdb_candidates<S: VaultStorage>(
         // and SilverSlab3d supervision.
         let dssp = compute_dssp_secondary_structure_with_gaps(&atoms[..n], None, &canon_gaps);
         let hse_up = compute_hse_up_counts(&atoms[..n]);
+        let sp_cleavage_end0 = (chain.span.start().as_usize() == 0)
+            .then(|| {
+                pvault_core::biophysics::signal_peptide_cleavage_pos(
+                    pvault_core::types::PolypeptideSlice::full_length(&chain.residues[..n]),
+                )
+                .map(usize::from)
+            })
+            .flatten();
         let raw_slab = detect_membrane_slab(&MembraneSlabInput {
             atoms: &atoms[..n],
             residues: &chain.residues[..n],
@@ -441,6 +454,7 @@ fn evaluate_afdb_candidates<S: VaultStorage>(
             quality: chain.quality_track(),
             dssp_states: Some(&dssp.states),
             hse_up: Some(&hse_up),
+            sp_cleavage_end0,
         });
 
         if full_len_ok
@@ -1083,6 +1097,14 @@ pub fn evaluate_chain_slab(
     let quality = chain.quality_track();
     let dssp = compute_dssp_secondary_structure_with_gaps(&atoms[..n], None, &canon_gaps);
     let hse_up = compute_hse_up_counts(&atoms[..n]);
+    let sp_cleavage_end0 = (chain.span.start().as_usize() == 0)
+        .then(|| {
+            pvault_core::biophysics::signal_peptide_cleavage_pos(
+                pvault_core::types::PolypeptideSlice::full_length(&chain.residues[..n]),
+            )
+            .map(usize::from)
+        })
+        .flatten();
     let raw = detect_membrane_slab(&MembraneSlabInput {
         atoms: &atoms[..n],
         residues: &chain.residues[..n],
@@ -1090,6 +1112,7 @@ pub fn evaluate_chain_slab(
         quality,
         dssp_states: Some(&dssp.states),
         hse_up: Some(&hse_up),
+        sp_cleavage_end0,
     });
 
     Some(project_evaluated_chain_slab(&ChainSlabProjectionInput {

@@ -723,109 +723,207 @@ pub const BIOLIP2_ARTIFACT_CODES: [CofactorCode; 463] = [
 ];
 
 /// Classifies a free-text sequence/UniProt cofactor hint string (e.g. `"4Fe-4S cluster"`, `"Zn2+"`,
-/// `"Mg2+"`, `"GTP/GDP"`, `"ATP"`, `"NAD(P)"`, `"VDO"`) into a 4-way [`CofactorClass`].
+/// `"Mg2+"`, `"GTP/GDP"`, `"ATP"`, `"NAD(P)"`, `"VDO"`) into a 4-way [`CofactorClass`] using
+/// zero-allocation ASCII word-boundary token matching (`HA-15`).
 ///
-/// Unknown free-text small-molecule strings default conservatively to
-/// [`CofactorClass::SmallMoleculeLigandOrInhibitor`].
+/// Unknown free-text small-molecule strings and substring decoys (e.g. `"environment"`, `"sample"`)
+/// fail closed to [`CofactorClass::SmallMoleculeLigandOrInhibitor`].
 #[must_use]
 pub fn classify_cofactor_hint(hint: &str) -> CofactorClass {
     let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return CofactorClass::SmallMoleculeLigandOrInhibitor;
+    }
     if let Some(code) = CofactorCode::from_ascii_trimmed(trimmed)
         && let Some(class) = code.classify_cofactor()
+        && class != CofactorClass::SmallMoleculeLigandOrInhibitor
     {
         return class;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if is_prosthetic_hint(&lower) {
+    if is_prosthetic_hint(trimmed) {
         return CofactorClass::ProstheticMetalOrRedox;
     }
-    if is_folding_essential_hint(&lower) {
+    if is_folding_essential_hint(trimmed) {
         return CofactorClass::FoldingEssentialLigand;
     }
-    if is_endogenous_substrate_hint(&lower) {
+    if is_endogenous_substrate_hint(trimmed) {
         return CofactorClass::ReversibleCatalyticSubstrate;
     }
     CofactorClass::SmallMoleculeLigandOrInhibitor
 }
 
-fn is_prosthetic_hint(lower: &str) -> bool {
-    lower.contains("fe-s")
-        || lower.contains("4fe")
-        || lower.contains("2fe")
-        || lower.contains("3fe")
-        || lower.contains("iron-sulfur")
-        || lower.contains("iron sulfur")
-        || lower.contains("heme")
-        || lower.contains("haem")
-        || lower.contains("porphyrin")
-        || lower.contains("siroheme")
-        || lower.contains("cobalamin")
-        || lower.contains("b12")
-        || lower.contains("zn")
-        || lower.contains("zinc")
-        || lower.contains("cu2")
-        || lower.contains("cu+")
-        || lower.contains("copper")
-        || lower.contains("fe2")
-        || lower.contains("fe3")
-        || lower.contains("iron")
-        || lower.contains("cobalt")
-        || lower.contains("ni2+")
-        || lower.contains("ni(2+)")
-        || lower.contains("nickel")
-        || lower.contains("coenzyme f430")
-        || lower.contains("molybd")
-        || lower.contains("vanad")
-        || lower.contains("fad")
-        || lower.contains("fmn")
-        || lower.contains("flavin")
-        || lower.contains("plp")
-        || lower.contains("pyridoxal")
-        || lower.contains("biotin")
-        || lower.contains("thiamine")
-        || lower.contains("tpp")
-        || lower.contains("pqq")
-        || lower.contains("tetrahydrobiopterin")
-        || lower.contains("phosphopantetheine")
-        || ((lower.contains("mn2") || lower.contains("manganese"))
-            && !lower.contains("mg2")
-            && !lower.contains("magnesium"))
+/// Zero-allocation ASCII case-insensitive word-boundary token search.
+///
+/// Matches `needle` only when preceded by start-of-string or a non-alphanumeric ASCII byte and
+/// followed by end-of-string or a non-alphanumeric ASCII byte, preventing substring false matches
+/// such as `"iron"` inside `"environment"` or `"sam"`/`"amp"` inside `"sample"`.
+#[inline]
+fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let last_start = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+        let end = i + n.len();
+        let right_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if left_ok && right_ok && h[i..end].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
-fn is_folding_essential_hint(lower: &str) -> bool {
-    lower.contains("mg2")
-        || lower.contains("magnesium")
-        || lower.contains("ca2")
-        || lower.contains("calcium")
-        || lower.contains("ef-hand")
-        || lower.contains("gdp")
-        || lower.contains("gtp")
-        || lower.contains("gmppcp")
-        || lower.contains("gmppnp")
-        || lower.contains("guanosine")
+#[inline]
+fn has_any_ascii_word_ci(haystack: &str, needles: &[&str]) -> bool {
+    needles
+        .iter()
+        .any(|needle| contains_ascii_word_ci(haystack, needle))
 }
 
-fn is_endogenous_substrate_hint(lower: &str) -> bool {
-    lower.contains("atp")
-        || lower.contains("adp")
-        || lower.contains("amp")
-        || lower.contains("udp")
-        || lower.contains("utp")
-        || lower.contains("cdp")
-        || lower.contains("ctp")
-        || lower.contains("nad")
-        || lower.contains("sam")
-        || lower.contains("s-adenosyl")
-        || lower.contains("coenzyme a")
-        || lower.contains("coa")
-        || lower.contains("glucose")
-        || lower.contains("trehalose")
-        || lower.contains("fructose")
-        || lower.contains("glutathione")
-        || lower.contains("pyruvate")
-        || lower.contains("oxaloacetate")
-        || lower.contains("ketoglutarate")
-        || lower.contains("fumarate")
-        || lower.contains("substrate")
-        || lower.contains("nucleotide")
+fn is_prosthetic_hint(hint: &str) -> bool {
+    const PROSTHETIC_WORDS: &[&str] = &[
+        "fe-s",
+        "4fe",
+        "2fe",
+        "3fe",
+        "4fe-4s",
+        "2fe-2s",
+        "3fe-4s",
+        "iron-sulfur",
+        "iron sulfur",
+        "heme",
+        "haem",
+        "porphyrin",
+        "protoporphyrin",
+        "metalloporphyrin",
+        "siroheme",
+        "cobalamin",
+        "adenosylcobalamin",
+        "methylcobalamin",
+        "cyanocobalamin",
+        "hydroxycobalamin",
+        "b12",
+        "zn",
+        "zn2",
+        "zn2+",
+        "zn(2+)",
+        "zinc",
+        "cu",
+        "cu+",
+        "cu2",
+        "cu2+",
+        "cu(+)",
+        "cu(2+)",
+        "copper",
+        "fe",
+        "fe2",
+        "fe2+",
+        "fe(2+)",
+        "fe3",
+        "fe3+",
+        "fe(3+)",
+        "iron",
+        "co2",
+        "co2+",
+        "co(2+)",
+        "cobalt",
+        "ni2",
+        "ni2+",
+        "ni(2+)",
+        "nickel",
+        "coenzyme f430",
+        "f430",
+        "f420",
+        "molybdenum",
+        "molybdopterin",
+        "molybdate",
+        "vanadium",
+        "vanadate",
+        "vanadyl",
+        "fad",
+        "fmn",
+        "flavin",
+        "riboflavin",
+        "plp",
+        "pyridoxal",
+        "biotin",
+        "thiamine",
+        "thiamin",
+        "tpp",
+        "pqq",
+        "tetrahydrobiopterin",
+        "phosphopantetheine",
+    ];
+    if has_any_ascii_word_ci(hint, PROSTHETIC_WORDS) {
+        return true;
+    }
+    let has_mn = has_any_ascii_word_ci(hint, &["mn", "mn2", "mn2+", "mn(2+)", "manganese"]);
+    let has_mg = has_any_ascii_word_ci(hint, &["mg", "mg2", "mg2+", "mg(2+)", "magnesium"]);
+    has_mn && !has_mg
+}
+
+fn is_folding_essential_hint(hint: &str) -> bool {
+    const FOLDING_WORDS: &[&str] = &[
+        "mg",
+        "mg2",
+        "mg2+",
+        "mg(2+)",
+        "magnesium",
+        "ca",
+        "ca2",
+        "ca2+",
+        "ca(2+)",
+        "calcium",
+        "ef-hand",
+        "gdp",
+        "gtp",
+        "gmppcp",
+        "gmppnp",
+        "guanosine",
+        "ihp",
+        "ip6",
+        "inositol hexakisphosphate",
+    ];
+    has_any_ascii_word_ci(hint, FOLDING_WORDS)
+}
+
+fn is_endogenous_substrate_hint(hint: &str) -> bool {
+    const SUBSTRATE_WORDS: &[&str] = &[
+        "atp",
+        "adp",
+        "amp",
+        "camp",
+        "udp",
+        "utp",
+        "cdp",
+        "ctp",
+        "nad",
+        "nadh",
+        "nadp",
+        "nadph",
+        "sam",
+        "sah",
+        "s-adenosyl",
+        "s-adenosylmethionine",
+        "coenzyme a",
+        "coa",
+        "glucose",
+        "trehalose",
+        "fructose",
+        "glutathione",
+        "pyruvate",
+        "oxaloacetate",
+        "ketoglutarate",
+        "oxoglutarate",
+        "fumarate",
+        "substrate",
+        "nucleotide",
+        "nucleotides",
+    ];
+    has_any_ascii_word_ci(hint, SUBSTRATE_WORDS)
 }

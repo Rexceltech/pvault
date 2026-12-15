@@ -825,6 +825,18 @@ struct ChainBetaEvalOutcome {
     slab_detected: bool,
 }
 
+impl ChainBetaEvalOutcome {
+    const fn rejected(dssp_passed: bool, slab_detected: bool) -> Self {
+        Self {
+            projected_slab: None,
+            afdb_feats: None,
+            chain_tax_id: 0,
+            dssp_passed,
+            slab_detected,
+        }
+    }
+}
+
 fn try_eval_chain_for_beta_omp(inp: &ChainBetaEvalInput<'_>) -> Option<ChainBetaEvalOutcome> {
     let chain = inp.p3d.load_chain(inp.cid).ok()?;
     let source_ok = match inp.source_kind {
@@ -851,18 +863,20 @@ fn try_eval_chain_for_beta_omp(inp: &ChainBetaEvalInput<'_>) -> Option<ChainBeta
     // Exact zero-FN Cauchy-Schwarz β-strand prefilter: skips Branch A AlphaTm scan on non-barrels.
     if !has_possible_beta_barrel_strands_for_atoms(&atoms[..n], quality, &dssp.states, &canon_gaps)
     {
-        return Some(ChainBetaEvalOutcome {
-            projected_slab: None,
-            afdb_feats: None,
-            chain_tax_id: 0,
-            dssp_passed: false,
-            slab_detected: false,
-        });
+        return Some(ChainBetaEvalOutcome::rejected(false, false));
     }
 
     let atom_to_precursor =
         build_atom_to_precursor_map(&chain, &canon_gaps, n, inp.norm_acc, inp.precursor)?;
     let hse_up = compute_hse_up_counts(&atoms[..n]);
+    let sp_cleavage_end0 = (chain.span.start().as_usize() == 0)
+        .then(|| {
+            pvault_core::biophysics::signal_peptide_cleavage_pos(
+                pvault_core::types::PolypeptideSlice::full_length(&chain.residues[..n]),
+            )
+            .map(usize::from)
+        })
+        .flatten();
     let raw_slab = detect_membrane_slab(&MembraneSlabInput {
         atoms: &atoms[..n],
         residues: &chain.residues[..n],
@@ -870,15 +884,10 @@ fn try_eval_chain_for_beta_omp(inp: &ChainBetaEvalInput<'_>) -> Option<ChainBeta
         quality,
         dssp_states: Some(&dssp.states),
         hse_up: Some(&hse_up),
+        sp_cleavage_end0,
     });
     if raw_slab.class != MembraneSlabClass::BetaOmp {
-        return Some(ChainBetaEvalOutcome {
-            projected_slab: None,
-            afdb_feats: None,
-            chain_tax_id: 0,
-            dssp_passed: true,
-            slab_detected: false,
-        });
+        return Some(ChainBetaEvalOutcome::rejected(true, false));
     }
 
     let proj = project_evaluated_chain_slab(&ChainSlabProjectionInput {
@@ -894,13 +903,7 @@ fn try_eval_chain_for_beta_omp(inp: &ChainBetaEvalInput<'_>) -> Option<ChainBeta
         || !passes_silver_slab_gate(&proj, inp.precursor.len(), inp.slab_gate)
         || !passes_strict_unannotated_beta_barrel_gate(&proj)
     {
-        return Some(ChainBetaEvalOutcome {
-            projected_slab: None,
-            afdb_feats: None,
-            chain_tax_id: 0,
-            dssp_passed: true,
-            slab_detected: true,
-        });
+        return Some(ChainBetaEvalOutcome::rejected(true, true));
     }
 
     let afdb_feats =

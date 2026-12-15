@@ -393,50 +393,50 @@ const _: () = {
 };
 
 /// Closed 1-byte taxonomic policy gating prokaryotic `Sec/SPII` (`LspA`) lipobox suppression in
-/// 1D `SignalP-HMM` and Hessa TM scanning (`INV-W1C-LIPOBOX-KINGDOM-4`,
+/// 1D `SignalP-HMM` and Hessa TM scanning (`INV-W1C-LIPOBOX-KINGDOM-4`, `HA-13`,
 /// `size_of::<Option<LipoboxGuardMode>>() == 1`).
 ///
-/// Eukaryotes lack the bacterial `Lgt`/`LspA` lipoprotein signal-peptidase II pathway; disabling
-/// this guard for confirmed eukaryotic proteins prevents bacterial `[LVI][ASTVI][GAS]C` motifs in
-/// positions `15..=30` from zeroing eukaryotic `Sec/SPI` cleavage mass, revoking curated Swiss-Prot
-/// `FT SIGNAL` annotations, or excising eukaryotic N-terminal TM1 helices.
+/// Eukaryotes lack the bacterial `Lgt`/`LspA` lipoprotein signal-peptidase II pathway; default is
+/// [`Self::DisabledUnknownOrEukaryotic`] so prokaryotic lipobox suppression fires ONLY when
+/// prokaryotic taxonomy (`Bacteria`/`Archaea`) is explicitly known.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LipoboxGuardMode {
-    /// Prokaryotic (`Bacteria`/`Archaea`) or taxonomy-unknown caller: enable bacterial `LspA`
+    /// Unknown or eukaryotic taxonomy (default): bypass prokaryotic `LspA` lipobox suppression.
+    #[default]
+    DisabledUnknownOrEukaryotic = 1,
+    /// Explicitly confirmed prokaryotic organism (`Bacteria`/`Archaea`): enable bacterial `LspA`
     /// lipobox blocking so prokaryotic lipoproteins (`Lpp`, `P69776`) abstain from `Sec/SPI`
     /// mis-cleavage and false `TM1` calls (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`).
-    #[default]
-    EnabledProkaryotic = 1,
-    /// Confirmed eukaryotic organism (`Metazoa`, `Fungi`, `Viridiplantae`, `OtherEukaryota`):
-    /// unconditionally bypass prokaryotic `LspA` lipobox suppression.
-    DisabledEukaryotic = 2,
+    EnabledProkaryotic = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<LipoboxGuardMode>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<LipoboxGuardMode>>() == 1);
 
 impl LipoboxGuardMode {
-    /// Maps an explicit `is_eukaryotic` classification into [`Self`].
+    /// Maps an explicit `is_prokaryotic` classification into [`Self`] (`HA-13`).
     #[inline]
     #[must_use]
-    pub const fn from_is_eukaryotic(is_eukaryotic: bool) -> Self {
-        if is_eukaryotic {
-            Self::DisabledEukaryotic
-        } else {
+    pub const fn from_is_prokaryotic(is_prokaryotic: bool) -> Self {
+        if is_prokaryotic {
             Self::EnabledProkaryotic
+        } else {
+            Self::DisabledUnknownOrEukaryotic
         }
     }
 
-    /// Maps a [`crate::biophysics::pvtopo::CoarseTaxonomy`] superkingdom into [`Self`].
+    /// Maps a [`crate::biophysics::pvtopo::CoarseTaxonomy`] superkingdom into [`Self`] (`HA-13`).
     #[inline]
     #[must_use]
     pub const fn from_coarse_taxonomy(tax: crate::biophysics::pvtopo::CoarseTaxonomy) -> Self {
         match tax {
-            crate::biophysics::pvtopo::CoarseTaxonomy::Euk => Self::DisabledEukaryotic,
-            crate::biophysics::pvtopo::CoarseTaxonomy::Unknown
-            | crate::biophysics::pvtopo::CoarseTaxonomy::Bac
+            crate::biophysics::pvtopo::CoarseTaxonomy::Bac
             | crate::biophysics::pvtopo::CoarseTaxonomy::Arc => Self::EnabledProkaryotic,
+            crate::biophysics::pvtopo::CoarseTaxonomy::Euk
+            | crate::biophysics::pvtopo::CoarseTaxonomy::Unknown => {
+                Self::DisabledUnknownOrEukaryotic
+            }
         }
     }
 
@@ -473,13 +473,13 @@ pub fn evaluate_signal_peptide_hmm_with_lipobox_guard(
 
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM on a terminus-tagged
 /// [`PolypeptideSlice`] (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-S1A-ZERO-HEAP-HMM-1`) using
-/// taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+/// taxonomy-unknown default [`LipoboxGuardMode::default`] (`DisabledUnknownOrEukaryotic`).
 ///
 /// Returns pure cytosolic background whenever `!slice.termini().has_intact_n_term()` or
 /// `slice.len() < SIGNALP_HMM_MIN_SEQ_LEN`.
 #[must_use]
 pub fn evaluate_signal_peptide_hmm(slice: PolypeptideSlice<'_>) -> SignalPeptideHmmPosterior {
-    evaluate_signal_peptide_hmm_with_lipobox_guard(slice, LipoboxGuardMode::EnabledProkaryotic)
+    evaluate_signal_peptide_hmm_with_lipobox_guard(slice, LipoboxGuardMode::default())
 }
 
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM directly on unpacked 5-bit residue
@@ -500,7 +500,7 @@ pub fn evaluate_signal_peptide_hmm_codes_with_lipobox_guard(
 
 /// Evaluates the 3-state Nielsen & Krogh (1998) SignalP-HMM directly on unpacked 5-bit residue
 /// codes (`0..32`) with explicit [`SequenceTermini`] gating (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`)
-/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+/// under taxonomy-unknown default [`LipoboxGuardMode::default`] (`DisabledUnknownOrEukaryotic`).
 #[must_use]
 pub fn evaluate_signal_peptide_hmm_codes(
     codes: &[u8],
@@ -509,7 +509,7 @@ pub fn evaluate_signal_peptide_hmm_codes(
     evaluate_signal_peptide_hmm_codes_with_lipobox_guard(
         codes,
         termini,
-        LipoboxGuardMode::EnabledProkaryotic,
+        LipoboxGuardMode::default(),
     )
 }
 
@@ -769,6 +769,8 @@ fn eval_hmm_prefix_codes(
         detect_prokaryotic_lipobox_cys_pos1_with_guard(codes, lipobox_guard)
             .map(|cys1| cys1.saturating_sub(3));
 
+    let mut z_sp_full = 0.0_f64;
+
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
         if cd == usize::from(crate::types::Residue::A.as_u8()) {
@@ -788,13 +790,6 @@ fn eval_hmm_prefix_codes(
         if (SIGNALP_HMM_MIN_CLEAVAGE_POS..=SIGNALP_HMM_MAX_CLEAVAGE_POS).contains(&cleave_pos1)
             && t + 2 < lim
         {
-            if (max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
-                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC)
-                || lipobox_cut_block_from.is_some_and(|blk| cleave_pos1 >= blk)
-            {
-                site_mass[cleave_pos1] = 0.0;
-                continue;
-            }
             let p1 = usize::from(codes[t + 1] & 0x1F);
             let p2 = usize::from(codes[t + 2] & 0x1F);
             let mut mass = c_m1
@@ -804,15 +799,26 @@ fn eval_hmm_prefix_codes(
             for &raw_mp in &codes[(t + 3)..mp_end] {
                 mass *= f64::from(SIGNALP_EMIT_M_POST_32[usize::from(raw_mp & 0x1F)]);
             }
+            if mass > 0.0 && mass.is_finite() {
+                z_sp_full += mass;
+            }
+            if (max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
+                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC)
+                || lipobox_cut_block_from.is_some_and(|blk| cleave_pos1 >= blk)
+            {
+                site_mass[cleave_pos1] = 0.0;
+                continue;
+            }
             site_mass[cleave_pos1] = mass;
         }
     }
 
-    finalize_posterior(&site_mass, tm1.finish_z(), lim)
+    finalize_posterior(&site_mass, z_sp_full, tm1.finish_z(), lim)
 }
 
 fn finalize_posterior(
     site_mass: &[f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1],
+    z_sp_full: f64,
     z_tm1: f64,
     lim: usize,
 ) -> SignalPeptideHmmPosterior {
@@ -845,14 +851,23 @@ fn finalize_posterior(
     } else {
         0.0
     };
+    let safe_sp_full = if z_sp_full.is_finite() {
+        z_sp_full.max(z_sp)
+    } else {
+        z_sp
+    };
     let lut_idx = lim.clamp(SIGNALP_HMM_MIN_CLEAVAGE_POS, SIGNALP_HMM_MAX_PREFIX_LEN)
         - SIGNALP_HMM_MIN_CLEAVAGE_POS;
     let sp_weight = SIGNALP_PRIOR_SP * SIGNALP_SP_INV_REACHABLE_MASS_56[lut_idx];
     let tm1_weight = SIGNALP_PRIOR_TM1 * SIGNALP_TM1_INV_REACHABLE_MASS_56[lut_idx];
     let w_bg = SIGNALP_PRIOR_BG;
     let w_sp = sp_weight * z_sp;
+    // Retain full un-gated SP partition mass in `z_total` so suppressed poly-Ala / prokaryotic
+    // `Sec/SPII` lipobox mass transfers strictly to non-SP/non-TM1 background rather than falsely
+    // inflating `p_tm1_anchor` (`HA-13`).
+    let w_sp_full = sp_weight * safe_sp_full;
     let w_tm1 = tm1_weight * safe_tm1;
-    let z_total = w_bg + w_sp + w_tm1;
+    let z_total = w_bg + w_sp_full + w_tm1;
     if !(z_total > 0.0 && z_total.is_finite()) {
         return SignalPeptideHmmPosterior::cytosolic_background();
     }
@@ -1328,53 +1343,39 @@ mod tests {
     #[test]
     fn prokaryotic_lipobox_guard_abstains_lpp_without_hurting_sec_spi_recall() {
         use crate::biophysics::{
-            SignalPeptideOverride, count_tm_helices_19, eval_construct_topology_residues,
-            has_construct_signal_peptide, resolve_construct_sp_cleavage_end,
-            signal_peptide_cleavage_pos,
+            SignalPeptideOverride, count_tm_helices_19, resolve_construct_sp_cleavage_end,
+            resolve_signal_peptide_residues_with_lipobox_guard,
         };
         // E. coli Braun's lipoprotein Lpp (P69776): canonical Sec/SPII lipobox `LAG|C21`
         let lpp = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
         let lpp_res: Vec<Residue> = lpp.bytes().filter_map(Residue::from_ascii).collect();
         let lpp_codes: Vec<u8> = lpp_res.iter().map(|r| r.as_u8()).collect();
-        assert_eq!(
-            detect_prokaryotic_lipobox_cys_pos1(&lpp_codes),
-            Some(21),
-            "Lpp must detect canonical [LVI][ASTVI][GAS]C21 lipobox"
-        );
+        assert_eq!(detect_prokaryotic_lipobox_cys_pos1(&lpp_codes), Some(21));
         let lpp_poly = PolypeptideSlice::full_length(&lpp_res);
-        let post_lpp = evaluate_signal_peptide_hmm(lpp_poly);
-        assert!(
-            post_lpp.p_sp < 0.50,
-            "Lpp Sec/SPII lipoprotein must abstain in SignalP-HMM SSOT: p_sp={}, map={:?}",
-            post_lpp.p_sp,
-            post_lpp.map_cleavage_pos
+        // Under explicit prokaryotic taxonomy (`EnabledProkaryotic`), Lpp Sec/SPII lipobox abstains
+        // cleanly without inflating p_tm1_anchor (`HA-13`).
+        let prok = LipoboxGuardMode::EnabledProkaryotic;
+        let post_lpp_prok = evaluate_signal_peptide_hmm_with_lipobox_guard(lpp_poly, prok);
+        let post_lpp_default = evaluate_signal_peptide_hmm(lpp_poly);
+        assert!(post_lpp_prok.p_sp < 0.50);
+        assert!(post_lpp_prok.p_tm1_anchor <= post_lpp_default.p_tm1_anchor + 1e-5);
+        assert!(post_lpp_default.p_sp >= 0.50);
+        let resolved_prok = resolve_signal_peptide_residues_with_lipobox_guard(
+            lpp_poly,
+            SignalPeptideOverride::Predicted,
+            prok,
         );
-        assert_eq!(
-            signal_peptide_cleavage_pos(lpp_poly),
-            None,
-            "signal_peptide_cleavage_pos must abstain on Lpp"
-        );
-        assert_eq!(
-            resolve_construct_sp_cleavage_end(lpp_poly, SignalPeptideOverride::Predicted),
-            None,
-            "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI cleavage past Cys21"
-        );
-        assert_eq!(
-            resolve_construct_sp_cleavage_end(lpp_poly, SignalPeptideOverride::curated_flag(true)),
-            None,
-            "Unlocalized curated SIGNAL bit on Lpp must abstain from Sec/SPI cleavage"
+        assert!(!resolved_prok.has_signal_peptide && resolved_prok.cleavage_end == 0);
+        let resolved_curated = resolve_signal_peptide_residues_with_lipobox_guard(
+            lpp_poly,
+            SignalPeptideOverride::curated_flag(true),
+            prok,
         );
         assert!(
-            !has_construct_signal_peptide(lpp_poly, SignalPeptideOverride::Predicted),
-            "Lpp Sec/SPII lipoprotein must abstain from Sec/SPI presence call"
+            resolved_curated.has_signal_peptide && resolved_curated.cleavage_end > 0,
+            "HA-13: Curated Swiss-Prot FT SIGNAL must never be revoked by lipobox heuristics"
         );
-        assert_eq!(
-            count_tm_helices_19(lpp_poly),
-            0,
-            "Lpp Sec/SPII presequence must not trigger false Hessa TM1 helix"
-        );
-        let topo_lpp = eval_construct_topology_residues(lpp_poly);
-        assert!(!topo_lpp.has_signal_peptide && topo_lpp.tm_helices == 0);
+        assert_eq!(count_tm_helices_19(lpp_poly), 0);
         // Non-lipoprotein bacterial Sec/SPI controls retain full cleavage recall
         let ompa =
             "MKKTAIAIAVALAGFATVAQAAPKDNTWYTGAKLGWSQYHDTGFINNNGPTHENQLGAGAFGGYQVNPYVGFEMGYDWL";
@@ -1388,11 +1389,7 @@ mod tests {
             "OmpA Sec/SPI control must retain construct Sec/SPI cleavage"
         );
         let post_ompa = evaluate_signal_peptide_hmm(ompa_poly);
-        assert!(
-            post_ompa.p_sp >= 0.85,
-            "OmpA Sec/SPI control must keep high p_sp, got {}",
-            post_ompa.p_sp
-        );
+        assert!(post_ompa.p_sp >= 0.85, "OmpA p_sp={}", post_ompa.p_sp);
     }
 
     #[test]
@@ -1481,9 +1478,27 @@ mod tests {
             Some(20)
         );
         assert_eq!(
+            LipoboxGuardMode::default(),
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic
+        );
+        assert_eq!(
+            LipoboxGuardMode::from_coarse_taxonomy(
+                crate::biophysics::pvtopo::CoarseTaxonomy::Unknown
+            ),
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic
+        );
+        assert_eq!(
+            LipoboxGuardMode::from_is_prokaryotic(true),
+            LipoboxGuardMode::EnabledProkaryotic
+        );
+        assert_eq!(
+            LipoboxGuardMode::from_is_prokaryotic(false),
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic
+        );
+        assert_eq!(
             detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
                 &euk_res,
-                LipoboxGuardMode::DisabledEukaryotic
+                LipoboxGuardMode::DisabledUnknownOrEukaryotic
             ),
             None
         );
@@ -1494,30 +1509,54 @@ mod tests {
         );
         let euk_post = evaluate_signal_peptide_hmm_with_lipobox_guard(
             euk_slice,
-            LipoboxGuardMode::DisabledEukaryotic,
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic,
         );
+        let default_post = evaluate_signal_peptide_hmm(euk_slice);
+        assert_eq!(default_post, euk_post);
         assert!(
             prok_post.p_sp < 0.05,
             "Prokaryotic lipobox mode must suppress Sec/SPI mass at/after lipobox, got {}",
             prok_post.p_sp
         );
         assert!(
+            prok_post.p_tm1_anchor <= euk_post.p_tm1_anchor + 1e-6,
+            "Simplex renormalization must NOT inflate p_tm1_anchor when SP mass is suppressed: prok={} vs euk={}",
+            prok_post.p_tm1_anchor,
+            euk_post.p_tm1_anchor
+        );
+        assert!(
+            (prok_post.p_sp + prok_post.p_tm1_anchor + prok_post.p_cytosolic() - 1.0).abs() <= 1e-5,
+            "Simplex must sum to 1.0 under lipobox suppression"
+        );
+        assert!(
             euk_post.p_sp > 0.70,
-            "DisabledEukaryotic mode must NOT zero eukaryotic Sec/SPI signal peptide containing [LVI]-x-x-C, got p_sp={}",
+            "DisabledUnknownOrEukaryotic mode must NOT zero eukaryotic Sec/SPI signal peptide containing [LVI]-x-x-C, got p_sp={}",
             euk_post.p_sp
         );
 
-        // Bacterial Lpp (P69776) under EnabledProkaryotic remains cleanly suppressed (`p_sp < 0.50`).
+        // Bacterial Lpp (P69776) under EnabledProkaryotic remains cleanly suppressed (`p_sp < 0.50`)
+        // AND does not falsely inflate `p_tm1_anchor` above its un-gated value!
         let lpp = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
         let lpp_res: Vec<Residue> = lpp.bytes().filter_map(Residue::from_ascii).collect();
+        let lpp_slice = PolypeptideSlice::full_length(&lpp_res);
         let lpp_prok = evaluate_signal_peptide_hmm_with_lipobox_guard(
-            PolypeptideSlice::full_length(&lpp_res),
+            lpp_slice,
             LipoboxGuardMode::EnabledProkaryotic,
+        );
+        let lpp_ungated = evaluate_signal_peptide_hmm_with_lipobox_guard(
+            lpp_slice,
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic,
         );
         assert!(
             lpp_prok.p_sp < 0.50,
             "Lpp under EnabledProkaryotic must remain suppressed, got p_sp={}",
             lpp_prok.p_sp
+        );
+        assert!(
+            lpp_prok.p_tm1_anchor <= lpp_ungated.p_tm1_anchor + 1e-6,
+            "Lpp lipobox suppression must NOT inflate p_tm1_anchor: prok={} vs ungated={}",
+            lpp_prok.p_tm1_anchor,
+            lpp_ungated.p_tm1_anchor
         );
     }
 }

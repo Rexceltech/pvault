@@ -136,10 +136,18 @@ fn build_exterior_alpha_atoms(chain: &PreparedSlabChain) -> Vec<ExteriorAlphaAto
         let is_helix = atom.ss == SecondaryStructure::Helix;
         let (core_e, aro_e) = if is_helix {
             (atom.core_e, atom.aro_e)
-        } else if atom.core_e < 0.0 {
-            (atom.core_e, 0.0)
         } else {
-            (atom.core_e * 0.25, atom.aro_e * 0.25)
+            let c_e = if atom.core_e > 0.0 {
+                atom.core_e * 0.25
+            } else {
+                atom.core_e
+            };
+            let a_e = if atom.aro_e > 0.0 {
+                atom.aro_e * 0.25
+            } else {
+                atom.aro_e
+            };
+            (c_e, a_e)
         };
         out.push(ExteriorAlphaAtom {
             ca_rel: [
@@ -185,11 +193,17 @@ fn eval_alpha_plane_with_grid(
                 .mul_add(nx, atom.local_axis[1].mul_add(ny, atom.local_axis[2] * nz))
                 .abs()
                 .clamp(0.0, 1.0);
-            if atom.core_e > 0.0 {
-                (atom.core_e * align_w, atom.aro_e * align_w)
+            let c_e = if atom.core_e > 0.0 {
+                atom.core_e * align_w
             } else {
-                (atom.core_e, atom.aro_e * align_w)
-            }
+                atom.core_e
+            };
+            let a_e = if atom.aro_e > 0.0 {
+                atom.aro_e * align_w
+            } else {
+                atom.aro_e
+            };
+            (c_e, a_e)
         } else {
             (atom.core_e, atom.aro_e)
         };

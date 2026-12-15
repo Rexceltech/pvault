@@ -490,6 +490,59 @@ impl<S: VaultStorage> VaultService<S> {
         visitor(scratch_res, &prep)
     }
 
+    /// Derives a proper $SO(3)$ chirality constraint for `spec` directly from a reference chain
+    /// stored in the attached `.p3d` structure vault (`HA-11`, `INV-LANE1-CONSTELLATION-SO3-6`).
+    ///
+    /// Resolves `reference_accession` in `structures.p3d`, reconstructs its `state0` backbone,
+    /// solves the distance constellation on that reference chain, and attaches the maximally
+    /// non-coplanar 4-node handedness via [`pvault_3d::ConstellationSpec::with_reference_chirality_from_coords`].
+    /// Returns an error if no `.p3d` vault is attached, `reference_accession` is absent, or the
+    /// reference chain does not satisfy `spec`.
+    pub fn derive_chiral_constellation_from_reference(
+        &self,
+        spec: &pvault_3d::ConstellationSpec,
+        reference_accession: &str,
+    ) -> anyhow::Result<pvault_3d::ConstellationSpec> {
+        let Some(p3d) = self.structure_vault.as_ref() else {
+            anyhow::bail!(
+                "Cannot derive reference chirality for '{reference_accession}': no .p3d structure vault attached"
+            );
+        };
+        let trimmed = reference_accession.trim();
+        let cids = p3d.resolve_join(CrossTableJoinKey::ByAccession(trimmed));
+        if cids.is_empty() {
+            anyhow::bail!(
+                "Reference structure '{trimmed}' was not found in the attached .p3d vault"
+            );
+        }
+        let view = p3d.index_view();
+        for cid in cids {
+            let Some(entry) = view.chain_entry(cid) else {
+                continue;
+            };
+            let Ok(loaded) = p3d.load_chain(cid) else {
+                continue;
+            };
+            let Ok(atoms) = loaded.ensemble.state0.reconstruct_full(&loaded.residues) else {
+                continue;
+            };
+            let frame = ConstellationEvalFrame::Linear {
+                origin_0based: entry.span_start,
+            };
+            if let Some(chiral_spec) = spec.derive_chiral_from_atoms_in_frame(
+                &loaded.residues,
+                &atoms,
+                frame,
+                &loaded.ensemble.state0.gap_runs,
+            )? {
+                return Ok(chiral_spec);
+            }
+        }
+        anyhow::bail!(
+            "Reference structure '{trimmed}' did not match the requested 3D constellation geometry"
+        );
+    }
+
     fn seq_matches_positive_constellation(
         &self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,

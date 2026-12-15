@@ -337,6 +337,14 @@ const _: () = assert!(core::mem::size_of::<TaxonomicKingdom>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TaxonomicKingdom>>() == 1);
 
 impl TaxonomicKingdom {
+    /// Returns `true` iff this kingdom is explicitly prokaryotic (`Bacteria`, `Archaea`), gating
+    /// prokaryotic-only `Sec/SPII` (`LspA`) lipobox suppression (`HA-13`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_prokaryotic(self) -> bool {
+        matches!(self, Self::Bacteria | Self::Archaea)
+    }
+
     /// Returns `true` iff this kingdom is explicitly eukaryotic (`Metazoa`, `Fungi`,
     /// `Viridiplantae`, `OtherEukaryota`), guarding prokaryotic-only Sec/SPII lipobox rules
     /// (`INV-W8-10`).

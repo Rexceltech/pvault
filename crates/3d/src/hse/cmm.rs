@@ -29,20 +29,30 @@ const CARBONYL_ANCHOR_MAX_DIST_SQ: f32 = 8.5 * 8.5;
 pub const ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A: f32 = 5.0;
 
 /// Closed 1-byte chemical partition over active non-porphyrin biological metal/metallocluster CCD
-/// codes (`INV-CMM-1`; Harding 2004; Andreini et al. 2008; Zheng et al. 2014).
+/// codes (`INV-CMM-1`, `HA-15`; Harding 2004; Andreini et al. 2008; Zheng et al. 2014).
+///
+/// Stands in exact 1-to-1 bijection with [`CofactorCode::is_non_porphyrin_metal_or_cluster`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MetalClass {
-    /// Structural or catalytic transition metals (`ZN`, `FE`, `FE2`, `CU`, `CU1`, `CU3`, `CO`,
-    /// `CO3`, `MO`, `MOO`, `V`) requiring soft/borderline `{Cys, His}` anchor coordination.
+    /// Structural or catalytic transition metals (`ZN`, `FE`, `FE2`, `CU3`, `CUA`, `CUO`, `CO`,
+    /// `CO3`, `MO`, `MOO`, `V`, `NI3`) accepting `{Cys, His, Asp, Glu, Tyr, Met}` with at least
+    /// one soft/borderline `{Cys, His}` anchor (including transferrin `2 Tyr + 1 His + 1 Asp`
+    /// Fe³⁺ sites and cupredoxin `Met` thioethers).
     TransitionThiolateImidazole = 1,
-    /// Polynuclear Fe-S / `FeMo` / diiron metalloclusters (`SF4`, `F4S`, `FES`, `F3S`, `FS2`, `FS3`,
-    /// `FS4`, `CFM`, `CFN`, `CLF`, `FEO`).
-    IronSulfurCluster = 2,
-    /// Redox/catalytic manganese cations (`MN`, `MN3`) coordinated by `{His, Asp, Glu}` + polar donors.
-    ManganeseRedox = 3,
+    /// Mononuclear copper (`CU`, `CU1`) accepting `{Cys, His, Asp, Glu, Tyr, Met}` plus linear
+    /// bis-thiolate `Cu+` chaperone shells (`>= 2` conserved Cys within `10.50 Å`, e.g. `ATOX1`
+    /// `MxCxxC`).
+    CopperMonoOrDivalent = 2,
+    /// Polynuclear Fe-S / `FeMo` / `FeNi` metalloclusters (`SF4`, `F4S`, `FES`, `F3S`, `FS2`,
+    /// `FS3`, `FS4`, `CFM`, `CFN`, `CLF`, `FEO`, `ICS`, `NFU`, `NFE`, `FEC`, `HC0`, `HC1`)
+    /// strictly restricted to `{Cys, His, Asp, Glu}` (excluding `Tyr`/`Met`).
+    IronSulfurCluster = 3,
+    /// Redox/catalytic manganese ions & clusters (`MN`, `MN3`, `OEC`, `OEX`) coordinated by
+    /// `{His, Asp, Glu}` + polar oxygen donors.
+    ManganeseRedox = 4,
     /// Hard alkaline-earth cations (`MG`, `CA`) coordinated by acidic/polar oxygen donors in buried pockets.
-    AlkalineEarthHard = 4,
+    AlkalineEarthHard = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<MetalClass>() == 1);
@@ -50,15 +60,20 @@ const _: () = assert!(core::mem::size_of::<Option<MetalClass>>() == 1);
 
 impl MetalClass {
     /// Exhaustively classifies active non-porphyrin biological metal/metallocluster CCD codes into
-    /// their coordination-chemistry class (`INV-CMM-1`), returning `None` for porphyrins, organic
-    /// cofactors, artifact ions (e.g. `NI`), and synthetic inhibitors.
+    /// their coordination-chemistry class (`INV-CMM-1`, `HA-15`), returning `None` for porphyrins,
+    /// polyatomic organic/macrocycle cofactors (`F43`, `MGD`, `PCD`, `6MO`, `B12`), artifact ions
+    /// (`NI`), and exogenous ligands/phasing metals (`RH`, `SN`, `BI`).
     #[inline]
     #[must_use]
     pub fn from_code(code: CofactorCode) -> Option<Self> {
         if code.is_polynuclear_fe_s_cluster() {
             Some(Self::IronSulfurCluster)
         } else if code.is_structural_transition_metal() {
-            Some(Self::TransitionThiolateImidazole)
+            if matches!(code.as_str(), "CU" | "CU1") {
+                Some(Self::CopperMonoOrDivalent)
+            } else {
+                Some(Self::TransitionThiolateImidazole)
+            }
         } else if code.is_redox_manganese_metal() {
             Some(Self::ManganeseRedox)
         } else if code.is_alkaline_earth_cation() {
@@ -69,12 +84,17 @@ impl MetalClass {
     }
 
     /// Returns `true` iff `r` is an accepted sidechain donor residue for this metal coordination
-    /// chemistry class (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004; Andreini et al. 2008).
+    /// chemistry class (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`, `HA-15`; Harding 2004;
+    /// Andreini et al. 2008).
     #[inline]
     #[must_use]
     pub const fn accepts_donor(self, r: Residue) -> bool {
         match self {
-            Self::TransitionThiolateImidazole | Self::IronSulfurCluster => {
+            Self::TransitionThiolateImidazole | Self::CopperMonoOrDivalent => matches!(
+                r,
+                Residue::C | Residue::H | Residue::D | Residue::E | Residue::Y | Residue::M
+            ),
+            Self::IronSulfurCluster => {
                 matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
             }
             Self::ManganeseRedox => matches!(
@@ -110,7 +130,7 @@ const _: () = assert!(core::mem::size_of::<ClusterOrganicSupport>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ClusterOrganicSupport>>() == 1);
 
 /// Compact 1-byte bitflags recording whether conserved query donor atoms form a compact
-/// `>= 3`-donor $d_{C_\beta} \le 10.50\text{ \AA}$ coordination shell per metal class (`INV-CMM-1`).
+/// $d_{C_\beta} \le 10.50\text{ \AA}$ coordination shell per metal class (`INV-CMM-1`, `HA-15`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CompactShellFlags(u8);
@@ -120,6 +140,8 @@ impl CompactShellFlags {
     const TRANSITION: u8 = 1 << 0;
     const MANGANESE: u8 = 1 << 1;
     const ALKALINE_EARTH: u8 = 1 << 2;
+    const IRON_SULFUR: u8 = 1 << 3;
+    const LINEAR_2CYS: u8 = 1 << 4;
 
     #[inline]
     #[must_use]
@@ -153,6 +175,26 @@ impl CompactShellFlags {
 
     #[inline]
     #[must_use]
+    pub const fn with_iron_sulfur(self, present: bool) -> Self {
+        if present {
+            Self(self.0 | Self::IRON_SULFUR)
+        } else {
+            Self(self.0 & !Self::IRON_SULFUR)
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_linear_2cys(self, present: bool) -> Self {
+        if present {
+            Self(self.0 | Self::LINEAR_2CYS)
+        } else {
+            Self(self.0 & !Self::LINEAR_2CYS)
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn has_transition(self) -> bool {
         (self.0 & Self::TRANSITION) != 0
     }
@@ -168,15 +210,34 @@ impl CompactShellFlags {
     pub const fn has_alkaline_earth(self) -> bool {
         (self.0 & Self::ALKALINE_EARTH) != 0
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_iron_sulfur(self) -> bool {
+        (self.0 & Self::IRON_SULFUR) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_linear_2cys(self) -> bool {
+        (self.0 & Self::LINEAR_2CYS) != 0
+    }
 }
 
 /// Cohesive backbone+sidechain donor-shell geometry summary computed once per 3D spatial contact
-/// cluster (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004; Zheng et al. 2014 — without
-/// `HETATM` metal ion coordinates, BVS, VECSUM, or gRMSD).
+/// cluster (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`, `HA-15`; Harding 2004; Zheng et al. 2014 —
+/// without `HETATM` metal ion coordinates, BVS, VECSUM, or gRMSD).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct MetalShellGeometrySummary {
+    /// Transition-metal donors (`{C, H, D, E, Y, M}`) in template / query.
     pub template_transition_donors: u16,
     pub query_transition_donors: u16,
+    /// Strict Fe-S donors (`{C, H, D, E}`, excluding `Tyr`/`Met`) in template / query.
+    pub template_fes_donors: u16,
+    pub query_fes_donors: u16,
+    /// Non-disulfide thiolate `{C}` donors in template / query (linear bis-thiolate `Cu+` shells).
+    pub template_cys_donors: u16,
+    pub query_cys_donors: u16,
     pub template_soft_ch_donors: u16,
     pub query_soft_ch_donors: u16,
     pub template_mn_donors: u16,
@@ -424,10 +485,73 @@ fn evaluate_alkaline_earth_shell(
     }
 }
 
+#[inline]
+fn evaluate_transition_shell(
+    tpl_donors: u16,
+    qry_donors: u16,
+    tpl_soft: u16,
+    qry_soft: u16,
+    compact: bool,
+    co_assisted: bool,
+) -> MetalCoordinationVerdict {
+    if tpl_donors >= 3 && qry_donors >= 3 && tpl_soft >= 1 && qry_soft >= 1 && compact {
+        return MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: clamp_u16_to_u8(qry_donors),
+            soft_donor_count: clamp_u16_to_u8(qry_soft),
+        };
+    }
+    if co_assisted && tpl_donors >= 2 && qry_donors >= 2 && tpl_soft >= 1 && qry_soft >= 1 {
+        return MetalCoordinationVerdict::OrganicCoAssisted {
+            donor_count: clamp_u16_to_u8(qry_donors),
+        };
+    }
+    if tpl_donors < 3 || tpl_soft < 1 {
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    } else if qry_donors < 3 || qry_soft < 1 {
+        MetalCoordinationVerdict::RejectedUnconservedQuery
+    } else {
+        MetalCoordinationVerdict::RejectedNonCompactShell
+    }
+}
+
+#[inline]
+fn evaluate_copper_shell(
+    summary: &MetalShellGeometrySummary,
+    co_assisted: bool,
+) -> MetalCoordinationVerdict {
+    let std_verdict = evaluate_transition_shell(
+        summary.template_transition_donors,
+        summary.query_transition_donors,
+        summary.template_soft_ch_donors,
+        summary.query_soft_ch_donors,
+        summary.compact_shells.has_transition(),
+        co_assisted,
+    );
+    if std_verdict.is_accepted() {
+        return std_verdict;
+    }
+    // Linear bis-thiolate Cu+ chaperone coordination (e.g. ATOX1 / HMA MxCxxC): strictly
+    // isolated to `CopperMonoOrDivalent` (`CU`/`CU1`) with >= 2 conserved non-disulfide Cys
+    // within `10.50 Å` (`HA-15`).
+    if summary.template_cys_donors >= 2 {
+        if summary.query_cys_donors < 2 {
+            return MetalCoordinationVerdict::RejectedUnconservedQuery;
+        }
+        if !summary.compact_shells.has_linear_2cys() {
+            return MetalCoordinationVerdict::RejectedNonCompactShell;
+        }
+        return MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: clamp_u16_to_u8(summary.query_cys_donors),
+            soft_donor_count: clamp_u16_to_u8(summary.query_cys_donors),
+        };
+    }
+    std_verdict
+}
+
 /// Evaluates whether a 3D spatial contact cluster satisfies backbone+sidechain donor-shell
-/// coordination chemistry for `metal_class` (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`; Harding 2004
-/// *Acta Cryst. D* 60:849; Andreini et al. 2008 *JBIC* 13:1205; Zheng et al. 2014 ligand-shell
-/// criteria — without `HETATM` metal coordinates, BVS, VECSUM, or gRMSD).
+/// coordination chemistry for `metal_class` (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`, `HA-15`;
+/// Harding 2004 *Acta Cryst. D* 60:849; Andreini et al. 2008 *JBIC* 13:1205; Zheng et al. 2014
+/// ligand-shell criteria — without `HETATM` metal coordinates, BVS, VECSUM, or gRMSD).
 ///
 /// Strictly monotone in sidechain donor counts, soft/acidic anchor counts, convergent backbone
 /// carbonyl (`C=O`) oxygen donor counts, compactness flags, pocket burial, and co-localized organic
@@ -440,36 +564,23 @@ pub fn evaluate_holo_metal_coordination(
 ) -> MetalCoordinationVerdict {
     let co_assisted = organic_support == ClusterOrganicSupport::CoLocalizedValidatedOrganic;
     match metal_class {
-        MetalClass::TransitionThiolateImidazole | MetalClass::IronSulfurCluster => {
-            if summary.template_transition_donors >= 3
-                && summary.query_transition_donors >= 3
-                && summary.template_soft_ch_donors >= 1
-                && summary.query_soft_ch_donors >= 1
-                && summary.compact_shells.has_transition()
-            {
-                return MetalCoordinationVerdict::PhysiologicalShell {
-                    donor_count: clamp_u16_to_u8(summary.query_transition_donors),
-                    soft_donor_count: clamp_u16_to_u8(summary.query_soft_ch_donors),
-                };
-            }
-            if co_assisted
-                && summary.template_transition_donors >= 2
-                && summary.query_transition_donors >= 2
-                && summary.template_soft_ch_donors >= 1
-                && summary.query_soft_ch_donors >= 1
-            {
-                return MetalCoordinationVerdict::OrganicCoAssisted {
-                    donor_count: clamp_u16_to_u8(summary.query_transition_donors),
-                };
-            }
-            if summary.template_transition_donors < 3 || summary.template_soft_ch_donors < 1 {
-                MetalCoordinationVerdict::RejectedInsufficientDonors
-            } else if summary.query_transition_donors < 3 || summary.query_soft_ch_donors < 1 {
-                MetalCoordinationVerdict::RejectedUnconservedQuery
-            } else {
-                MetalCoordinationVerdict::RejectedNonCompactShell
-            }
-        }
+        MetalClass::TransitionThiolateImidazole => evaluate_transition_shell(
+            summary.template_transition_donors,
+            summary.query_transition_donors,
+            summary.template_soft_ch_donors,
+            summary.query_soft_ch_donors,
+            summary.compact_shells.has_transition(),
+            co_assisted,
+        ),
+        MetalClass::CopperMonoOrDivalent => evaluate_copper_shell(summary, co_assisted),
+        MetalClass::IronSulfurCluster => evaluate_transition_shell(
+            summary.template_fes_donors,
+            summary.query_fes_donors,
+            summary.template_soft_ch_donors,
+            summary.query_soft_ch_donors,
+            summary.compact_shells.has_iron_sulfur(),
+            co_assisted,
+        ),
         MetalClass::ManganeseRedox => {
             if summary.template_mn_donors >= 3
                 && summary.query_mn_donors >= 3

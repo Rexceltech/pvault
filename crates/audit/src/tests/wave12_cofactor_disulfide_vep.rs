@@ -149,7 +149,6 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
         verified_3d: true,
         binding_span: Some(cspan(94, 119)),
         chain_ids: vec![1],
-        bayesian_posterior: None,
         pdb_holo_occupancy: Some(PdbHoloOccupancy {
             holo_entries: 10,
             total_entries: 10,

@@ -370,3 +370,56 @@ fn standalone_pvtopo_rm177_hybrid_handles_refutation_unsorted_beta_barrel_and_re
         vec![ConstructSpan1::from_raw_1based(5, 14).expect("span")]
     );
 }
+
+#[test]
+fn ha6_pvtopo_neural_span_without_hessa_and_beta_omp_exclusivity() {
+    use pvault_3d::MembraneSlabClass;
+    use pvault_core::biophysics::pvtopo::{
+        CrfState, MembraneCrossingOrientation, ModalityRegime, PVTOPO_NUM_CRF_STATES,
+        PvTopoPrediction, PvTopoSpan, TopoProteinClass,
+    };
+
+    // Weak-Hessa neural PVTOPO01 α-TM span (e.g. polar/charged pore helix with no negative-ΔG
+    // 1D Hessa window) MUST survive hybrid evaluation when not 3D-refuted, and enforce strict
+    // AlphaTm/BetaOmp mutual exclusivity.
+    let polar_residues = vec![Residue::E; 40];
+    let slab_sol = StandaloneMembraneSlab3d::minimal(MembraneSlabClass::Soluble, Vec::new());
+    let mut high_post = vec![[0.0f32; PVTOPO_NUM_CRF_STATES]; 40];
+    for row in &mut high_post[10..30] {
+        row[CrfState::AlphaTmInToOut.index()] = 0.90;
+    }
+    let pred_polar_alpha = PvTopoPrediction {
+        primary_class: TopoProteinClass::AlphaTm,
+        sorting_signal: None,
+        cleavage_end0: None,
+        alpha_tm_spans: vec![PvTopoSpan {
+            start_1based: 11,
+            end_1based: 30,
+            orientation: MembraneCrossingOrientation::InToOut,
+        }],
+        beta_omp_spans: Vec::new(),
+        state_path: vec![CrfState::Inside; 40],
+        emissions: Vec::new(),
+        state_posteriors: high_post,
+        regime: ModalityRegime::Seq1dMsa3d,
+        temperature: 1.0,
+        log_z: 0.0,
+        class_confidence: 0.9,
+    };
+    let res_polar_alpha =
+        evaluate_pvtopo_rm177_hybrid_standalone(&polar_residues, &pred_polar_alpha, &slab_sol);
+    assert!(
+        res_polar_alpha.pred_alpha,
+        "Neural PVTOPO01 α-TM span must NOT be killed by legacy 1D Hessa re-gating when unrefuted in 3D"
+    );
+    assert!(!res_polar_alpha.pred_beta);
+    assert_eq!(
+        res_polar_alpha.alpha_spans,
+        vec![ConstructSpan1::from_raw_1based(11, 30).expect("span")]
+    );
+    // Mutual exclusivity SSOT check: when alpha spans are non-empty, resolve_hybrid_beta_omp is false.
+    assert!(!resolve_hybrid_beta_omp(1, 0, true, true));
+    assert!(resolve_hybrid_beta_omp(0, 0, true, false));
+    assert!(resolve_hybrid_beta_omp(0, 0, false, true));
+    assert!(!resolve_hybrid_beta_omp(0, 1, false, true));
+}

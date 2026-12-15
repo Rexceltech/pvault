@@ -83,33 +83,6 @@ struct CofactorClassBucket<'a> {
     geometry_3d_labels: Vec<&'a str>,
     motif_1d_labels: Vec<&'a str>,
     chain_ids: Vec<u32>,
-    best_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
-    best_posterior_label: Option<&'a str>,
-}
-
-fn select_stronger_cofactor_posterior<'a>(
-    cur_post: &mut Option<pvault_core::biophysics::CofactorBayesianPosterior>,
-    cur_label: &mut Option<&'a str>,
-    cand_post: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
-    cand_label: &'a str,
-) {
-    let Some(pb) = cand_post else {
-        return;
-    };
-    let replace = match (*cur_post, *cur_label) {
-        (None, _) => true,
-        (Some(pa), Some(la)) => {
-            pb.p_cofactor.total_cmp(&pa.p_cofactor).is_gt()
-                || (pb.p_cofactor.total_cmp(&pa.p_cofactor).is_eq()
-                    && (pb.evidence_terms.len() > pa.evidence_terms.len()
-                        || (pb.evidence_terms.len() == pa.evidence_terms.len() && cand_label < la)))
-        }
-        (Some(pa), None) => pb.p_cofactor.total_cmp(&pa.p_cofactor).is_ge(),
-    };
-    if replace {
-        *cur_post = Some(pb);
-        *cur_label = Some(cand_label);
-    }
 }
 
 use crate::chain_eval::holo_propagate::extend_unique_sorted_chain_ids;
@@ -121,7 +94,6 @@ impl<'a> CofactorClassBucket<'a> {
         label: &'a str,
         provenance: crate::dto::CofactorProvenance,
         chain_ids: &[u32],
-        posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
         occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
     ) {
         match provenance {
@@ -137,12 +109,6 @@ impl<'a> CofactorClassBucket<'a> {
             }
         }
         extend_unique_sorted_chain_ids(&mut self.chain_ids, chain_ids);
-        select_stronger_cofactor_posterior(
-            &mut self.best_posterior,
-            &mut self.best_posterior_label,
-            posterior,
-            label,
-        );
     }
 
     #[inline]
@@ -193,8 +159,6 @@ impl<'a> CofactorClassBucket<'a> {
 struct ClassifiedCofactorBuckets<'a> {
     fes_labels: Vec<std::borrow::Cow<'a, str>>,
     fes_chain_ids: Vec<u32>,
-    fes_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
-    fes_posterior_label: Option<&'a str>,
     prosthetic: CofactorClassBucket<'a>,
     folding: CofactorClassBucket<'a>,
     substrate: CofactorClassBucket<'a>,
@@ -215,18 +179,11 @@ fn partition_cofactor_buckets(
                         ann.pdb_holo_occupancy,
                     ));
                     extend_unique_sorted_chain_ids(&mut b.fes_chain_ids, &ann.chain_ids);
-                    select_stronger_cofactor_posterior(
-                        &mut b.fes_posterior,
-                        &mut b.fes_posterior_label,
-                        ann.bayesian_posterior,
-                        &ann.label,
-                    );
                 } else {
                     b.prosthetic.push(
                         &ann.label,
                         ann.provenance,
                         &ann.chain_ids,
-                        ann.bayesian_posterior,
                         ann.pdb_holo_occupancy,
                     );
                 }
@@ -236,7 +193,6 @@ fn partition_cofactor_buckets(
                     &ann.label,
                     ann.provenance,
                     &ann.chain_ids,
-                    ann.bayesian_posterior,
                     ann.pdb_holo_occupancy,
                 );
             }
@@ -245,7 +201,6 @@ fn partition_cofactor_buckets(
                     &ann.label,
                     ann.provenance,
                     &ann.chain_ids,
-                    ann.bayesian_posterior,
                     ann.pdb_holo_occupancy,
                 );
             }
@@ -259,18 +214,11 @@ struct CofactorBucketEmitSpec {
     code: AuditObservationCode,
     message: String,
     chain_ids: Vec<u32>,
-    posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
 }
 
 fn emit_cofactor_bucket_observation(spec: CofactorBucketEmitSpec, sink: &mut DiagnosticSink) {
-    let evidence = spec
-        .posterior
-        .as_ref()
-        .map(pvault_core::biophysics::project_cofactor_diagnostic_evidence);
     sink.emit_observation(
-        AuditObservationDto::for_complex(spec.code, spec.message)
-            .with_chain_ids(spec.chain_ids)
-            .with_opt_calibrated_evidence(evidence),
+        AuditObservationDto::for_complex(spec.code, spec.message).with_chain_ids(spec.chain_ids),
     );
 }
 
@@ -408,7 +356,6 @@ pub(crate) fn emit_classified_cofactor_diagnostics(
                     buckets.fes_labels.join(", ")
                 ),
                 chain_ids: buckets.fes_chain_ids,
-                posterior: buckets.fes_posterior,
             },
             sink,
         );
@@ -453,7 +400,6 @@ pub(crate) fn emit_classified_cofactor_diagnostics(
                 code,
                 message: bucket.format_message(pdb_p, geom_p, motif_p),
                 chain_ids: bucket.chain_ids,
-                posterior: bucket.best_posterior,
             },
             sink,
         );

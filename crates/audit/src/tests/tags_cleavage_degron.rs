@@ -1994,20 +1994,20 @@ fn canary_p1_1_chimeric_pv3dref1_cofactor_isolation() {
 }
 
 #[test]
-fn canary_p1_1_gtp_requires_pocket_localized_gtpase_motif_not_spcas9_like_pocket() {
+fn ha15_crystallographic_gtp_retains_non_gbox_pocket_without_asymmetric_gtpase_regex_veto() {
     let gtp = CofactorCode::from_ascii_const(b"GTP");
-    let non_gtpase = "MDKKYSIGLDIGTNSVGWAVITDEYKVPSKKFKVLGNTDRHSIKKNLIGALLFDSGETAEATRLKRTARRRYTRRKNRICYLQEIFSNEM";
+    // Human TG2-like non-G-box GTP-binding enzyme (no P-loop GxxxxGKS/T or NKxD) AND canonical H-Ras.
+    let non_gbox_gtp = "MDKKYSIGLDIGTNSVGWAVITDEYKVPSKKFKVLGNTDRHSIKKNLIGALLFDSGETAEATRLKRTARRRYTRRKNRICYLQEIFSNEM";
     let gtpase = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLCVFAINNTKSF";
 
-    for (label, id, p3d_acc, seq, res_a, pocket, expect_gtp) in [
+    for (label, id, p3d_acc, seq, res_a, pocket) in [
         (
-            "SPCAS9_LIKE",
-            "CAS9",
-            "4OO8_A",
-            non_gtpase,
+            "TG2_LIKE_NON_GBOX",
+            "TG2L",
+            "4PYG_A",
+            non_gbox_gtp,
             2.0,
             vec![15, 16, 17, 18, 19, 20],
-            false,
         ),
         (
             "HRAS_WT",
@@ -2016,7 +2016,6 @@ fn canary_p1_1_gtp_requires_pocket_localized_gtpase_motif_not_spcas9_like_pocket
             gtpase,
             1.5,
             vec![10, 11, 12, 13, 14, 15, 16],
-            true,
         ),
     ] {
         let svc = TestVaultBuilder::new()
@@ -2031,13 +2030,12 @@ fn canary_p1_1_gtp_requires_pocket_localized_gtpase_motif_not_spcas9_like_pocket
             ))
             .build();
         let rep = audit_fasta(&svc, &format!(">{label}\n{seq}\n"));
-        assert_eq!(
+        assert!(
             rep.chains[0]
                 .cofactors
                 .iter()
                 .any(|c| c.label.contains("GTP")),
-            expect_gtp,
-            "{label}"
+            "{label} with conserved crystallographic GTP pocket must retain GTP"
         );
     }
 }

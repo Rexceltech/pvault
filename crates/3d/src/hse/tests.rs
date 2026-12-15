@@ -2268,17 +2268,15 @@ fn wave1b_disulfide_heavy_atom_cb_sg_sg_angle_and_chi3_validation() {
         )
     };
 
-    // 1. Canonical, widened .p3d idealized-NeRF, and unstrained trans envelopes
-    //    (CB-SG-SG in [55, 160], non-cis-eclipsed |chi3| >= 15) MUST PASS as Tier 0 SgHeavyAtomVerified.
+    // 1. Canonical first-principles symmetric Petersen (1999) envelope
+    //    (CB-SG-SG in [75, 135], |chi3| in [30, 150]) MUST PASS as Tier 0 SgHeavyAtomVerified.
     for (ta, tb, chi3) in [
         (104.0, 104.0, -87.0),
         (104.0, 104.0, 97.0),
         (82.0, 128.0, 45.0),
         (125.0, 80.0, -135.0),
-        (60.0, 104.0, 90.0),
-        (155.0, 104.0, -90.0),
-        (104.0, 104.0, 20.0),
-        (104.0, 104.0, 175.0),
+        (76.0, 134.0, 32.0),
+        (134.0, 76.0, -148.0),
     ] {
         let v = eval_with_angles(ta, tb, chi3);
         assert!(
@@ -2291,36 +2289,24 @@ fn wave1b_disulfide_heavy_atom_cb_sg_sg_angle_and_chi3_validation() {
         );
     }
 
-    // 2. Out-of-envelope angle/torsion (cis-eclipsed |chi3| < 15, acute CB-SG-SG < 55, or collinear
-    //    > 160) on a valid finite convergent non-clashing pair demotes to Tier 1 QuantizedFallback
-    //    (never Tier 0), while non-convergent / overly wide backbone or steric backbone clashes are REJECTED.
+    // 2. Out-of-envelope angle/torsion (planar cis |chi3| < 30, planar trans |chi3| > 150,
+    //    acute CB-SG-SG < 75, or collinear > 135) MUST fail closed to NotDisulfide whenever
+    //    real SG coordinates are present (never demoting to passing QuantizedFallback, CA-8).
     for (ta, tb, chi3, label) in [
         (104.0, 104.0, 0.0, "planar cis-eclipsed chi3=0"),
-        (104.0, 104.0, 10.0, "cis-eclipsed chi3=10"),
-        (45.0, 104.0, 90.0, "acute CB-SG-SG=45"),
-        (168.0, 104.0, 90.0, "collinear CB-SG-SG=168"),
+        (104.0, 104.0, 20.0, "cis-eclipsed chi3=20"),
+        (104.0, 104.0, 165.0, "trans-eclipsed chi3=165"),
+        (104.0, 104.0, 180.0, "planar trans-eclipsed chi3=180"),
+        (60.0, 104.0, 90.0, "acute CB-SG-SG=60"),
+        (150.0, 104.0, -90.0, "obtuse CB-SG-SG=150"),
     ] {
         let v = eval_with_angles(ta, tb, chi3);
-        assert!(
-            !matches!(
-                v,
-                CysPairGeometryVerdict::VerifiedDisulfide(g)
-                    if g.evidence == DisulfideEvidenceKind::SgHeavyAtomVerified
-            ),
-            "Out-of-envelope heavy-atom disulfide ({label}) must never pass Tier 0 SgHeavyAtomVerified, got {v:?}"
+        assert_eq!(
+            v,
+            CysPairGeometryVerdict::NotDisulfide,
+            "Out-of-envelope heavy-atom disulfide ({label}) must fail closed to NotDisulfide, got {v:?}"
         );
     }
-
-    // Convergent non-clashing quantized pair with chi3 = 0 deg demotes cleanly to Tier 1 fallback:
-    let v_demoted = eval_with_angles(104.0, 104.0, 0.0);
-    assert!(
-        matches!(
-            v_demoted,
-            CysPairGeometryVerdict::VerifiedDisulfide(g)
-                if g.evidence == DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
-        ),
-        "Convergent non-clashing pair with eclipsed chi3=0 must demote to Tier 1 QuantizedFallback, got {v_demoted:?}"
-    );
 }
 
 #[test]

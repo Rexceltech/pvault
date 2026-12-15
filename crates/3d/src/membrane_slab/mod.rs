@@ -21,7 +21,7 @@ mod tests;
 use self::alpha_scan::{MIN_CHAIN_HELIX_AA, detect_alpha_tm_slab};
 use self::beta_barrel::{MIN_CHAIN_SHEET_AA, detect_beta_omp_slab};
 use self::scoring::{
-    SlabSweepScratch, aromatic_belt_bonus_kcal, dot_f64, is_charged_residue, normalize_f64,
+    SlabSweepScratch, dot_f64, interface_transfer_energy_kcal, is_charged_residue, normalize_f64,
     transfer_energy_kcal,
 };
 use crate::dssp::compute_dssp_secondary_structure_with_gaps;
@@ -148,6 +148,10 @@ pub struct MembraneSlabInput<'a> {
     pub dssp_states: Option<&'a [SecondaryStructure]>,
     /// Optional precomputed Hamelryck `HSE-up` counts (`len >= min(atoms.len(), residues.len())`).
     pub hse_up: Option<&'a [u8]>,
+    /// Optional explicit N-terminal signal-peptide cleavage end index (0-based exclusive) supplied
+    /// strictly by callers that know whether `residues` begins at intact precursor `Met1` (`A6`).
+    /// Defaults to `None` (`0`) so N-truncated 3D structures never trigger hidden 1D SP scans.
+    pub sp_cleavage_end0: Option<usize>,
 }
 
 impl<'a> MembraneSlabInput<'a> {
@@ -167,6 +171,7 @@ impl<'a> MembraneSlabInput<'a> {
             quality,
             dssp_states: None,
             hse_up: None,
+            sp_cleavage_end0: None,
         }
     }
 }
@@ -609,7 +614,7 @@ fn build_slab_atoms_and_exterior(ctx: &SlabAtomBuildCtx<'_>) -> (Vec<SlabAtom>, 
             ss: ctx.dssp[i],
             hse_up,
             core_e: transfer_energy_kcal(res),
-            aro_e: aromatic_belt_bonus_kcal(res),
+            aro_e: interface_transfer_energy_kcal(res),
             is_charged: is_charged_residue(res),
             cont_prev: ctx.cont_prev[i],
         });
@@ -657,13 +662,9 @@ fn prepare_slab_chain(input: &MembraneSlabInput<'_>) -> Option<PreparedSlabChain
     let cont_prev: Vec<bool> = (0..n)
         .map(|i| is_polymer_continuous_with_prev(atoms_slice, canon_gaps.as_ref(), i))
         .collect();
-    // Identify cleavable N-terminal signal peptides via canonical von Heijne / SignalP-HMM
-    // (pvault-core) so protruding AFDB N-terminal signal-peptide helices on secreted soluble
-    // proteins are never misclassified as single-pass TM anchors.
-    let sp_cleavage_end0 = pvault_core::biophysics::signal_peptide_cleavage_pos(
-        pvault_core::types::PolypeptideSlice::full_length(residues_slice),
-    )
-    .map_or(0usize, |pos| usize::from(pos).min(n));
+    // Respect caller-supplied N-terminal signal-peptide cleavage end index (`None` => `0`) rather
+    // than silently calling 1D `SignalP-HMM` on potentially N-truncated 3D slices (`A6`).
+    let sp_cleavage_end0 = input.sp_cleavage_end0.unwrap_or(0).min(n);
 
     let alpha_possible = helix_count >= MIN_CHAIN_HELIX_AA
         && has_possible_alpha_seed_run(

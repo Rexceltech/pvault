@@ -690,7 +690,8 @@ impl std::ops::Deref for TestVaultHandle {
 pub(super) struct TestVaultBuilder {
     sto_chunks: Vec<String>,
     p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
-    prewarm_p3d_join: bool,
+    pub(super) prewarm_p3d_join: bool,
+    attach_minimal_tax: bool,
 }
 
 impl TestVaultBuilder {
@@ -699,7 +700,13 @@ impl TestVaultBuilder {
             sto_chunks: Vec::new(),
             p3d_chains: Vec::new(),
             prewarm_p3d_join: true,
+            attach_minimal_tax: false,
         }
+    }
+
+    pub(super) fn with_minimal_tax(mut self) -> Self {
+        self.attach_minimal_tax = true;
+        self
     }
 
     pub(super) fn stockholm(mut self, sto: impl Into<String>) -> Self {
@@ -757,7 +764,38 @@ impl TestVaultBuilder {
     pub(super) fn build(self) -> TestVaultHandle {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sto = self.sto_chunks.concat();
-        let reader = write_stockholm_pvault(tmp.path(), "test", &sto).expect("write vault");
+        let mut reader = write_stockholm_pvault(tmp.path(), "test", &sto).expect("write vault");
+        if self.attach_minimal_tax {
+            let taxdump = tmp.path().join("taxdump");
+            std::fs::create_dir_all(&taxdump).expect("mkdir taxdump");
+            std::fs::write(
+                taxdump.join("nodes.dmp"),
+                "1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tsuperkingdom\t|\n562\t|\t2\t|\tspecies\t|\n2759\t|\t1\t|\tsuperkingdom\t|\n9606\t|\t2759\t|\tspecies\t|\n",
+            )
+            .expect("nodes.dmp");
+            std::fs::write(
+                taxdump.join("names.dmp"),
+                "1\t|\troot\t|\t\t|\tscientific name\t|\n2\t|\tBacteria\t|\t\t|\tscientific name\t|\n562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+            )
+            .expect("names.dmp");
+            let tax_path = tmp.path().join("tax.pvtax");
+            pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file(
+                &pvault_storage::taxonomy::TaxonomyInputSource::detect(&taxdump).expect("detect"),
+                &tax_path,
+                "2026_12",
+            )
+            .expect("build pvtax");
+            let pvtax = std::sync::Arc::new(
+                pvault_storage::taxonomy::TaxPvtaxView::open(
+                    &tax_path,
+                    pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+                )
+                .expect("open pvtax"),
+            );
+            std::sync::Arc::get_mut(&mut reader)
+                .expect("unique reader")
+                .set_taxonomy(pvtax);
+        }
         let service = if self.p3d_chains.is_empty() {
             VaultService::new(reader)
         } else {
