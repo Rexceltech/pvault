@@ -8283,9 +8283,15 @@ def score_unified_mdi_edit_span(
         mut_np = np.concatenate([wt_np[:ds0], ins_np, wt_np[ds0:]], axis=0)
         for delta in range(-radius, radius + 1):
             p = ds0 + delta
-            if p <= 0 or p >= seq_len:
+            if p < 0 or p > seq_len:
                 continue
-            if not _has_span_ev(p - 1, p + 1):
+            if p == 0:
+                has_ev = _has_span_ev(0, ds0)
+            elif p == seq_len:
+                has_ev = _has_span_ev(ds0, seq_len)
+            else:
+                has_ev = _has_span_ev(p - 1, p + 1)
+            if not has_ev:
                 continue
             subs = _extract_pure_ins_shift_subs(wt_np, mut_np, ds0, ins_len, delta)
             cands.append(_eval_ins_and_subs_nats_t(p, mut_seq[p : p + ins_len], subs))

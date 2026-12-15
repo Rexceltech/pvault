@@ -926,7 +926,7 @@ def _plan_net_ins_delins(
     span_has_ev: Any,
 ) -> tuple[bool, int, int]:
     """Exact O(del_len) internal net-insertion min-mismatch planner anchored on gap evidence
-    (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`)."""
+    (`INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`)."""
     seq_len = int(len(wt))
     p_min_lo = max(ds0, 1)
     p_min_hi = min(de0, seq_len - 1)
@@ -1121,9 +1121,15 @@ def _dispatch_unified_mdi_indel_nats_numpy(
         cand_nats: list[float] = []
         for delta in range(-hw, hw + 1):
             p = ds0 + delta
-            if p <= 0 or p >= seq_len:
+            if p < 0 or p > seq_len:
                 continue
-            if not has_span_ev(p - 1, p + 1):
+            if p == 0:
+                has_ev = has_span_ev(0, ds0)
+            elif p == seq_len:
+                has_ev = has_span_ev(ds0, seq_len)
+            else:
+                has_ev = has_span_ev(p - 1, p + 1)
+            if not has_ev:
                 continue
             subs = _extract_pure_ins_shift_subs(wt, mut_aa, ds0, ins_len, delta)
             cand_nats.append(float(eval_ins_and_subs_nats(p, mut_aa[p : p + ins_len], subs)))

@@ -4117,19 +4117,27 @@ fn inv_w27_near_terminal_insertion_shift_no_abstention_leak() {
             half_window: hw,
             beta: 0.5,
         };
-        // Inserting `"M"` at `ds0 = 1` could shift to `p = 0` with zero sub cost if `p == 0` were allowed.
-        let s_nterm = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (1, 1), b"M");
+        // 1. Sequence-identity invariance on modeled terminal repeats (`INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`):
+        //    inserting `"M"` at `ds0 = 1` produces the exact same sequence `"MMAAAK..."` as prepending `"M"` at `p = 0`.
+        let s_nterm_rep = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (1, 1), b"M");
         assert!(
-            s_nterm < -4.0,
-            "near-N-term insertion M@1 (hw={hw}) must stay strongly negative, got {s_nterm}"
+            s_nterm_rep.abs() < 0.05,
+            "modeled terminal repeat M@1 (hw={hw}) must extrude cleanly via p=0 overhang, got {s_nterm_rep}"
         );
-        // Inserting `"K"` at `ds0 = L - 1` could shift to `p = L` with zero sub cost if `p == L` were allowed.
-        let s_cterm = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (l - 1, l - 1), b"K");
+        let s_cterm_rep =
+            score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (l - 1, l - 1), b"K");
         assert!(
-            s_cterm < -4.0,
-            "near-C-term insertion K@(L-1) (hw={hw}) must stay strongly negative, got {s_cterm}"
+            s_cterm_rep.abs() < 0.05,
+            "modeled terminal repeat K@(L-1) (hw={hw}) must extrude cleanly via p=L overhang, got {s_cterm_rep}"
         );
-        // Pure terminal insertions directly at `0` and `L` still abstain cleanly at exact `0.0`.
+        // 2. Non-repeat insertion at a conserved terminal residue STILL pays full modeled cost (either
+        //    extrusion sub_cost(0: M->W) = -18 or internal ins_open ~ -6 -> dominates around -6).
+        let s_nterm_nonrep = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (1, 1), b"W");
+        assert!(
+            s_nterm_nonrep < -4.0,
+            "conserved near-N-term non-repeat W@1 (hw={hw}) must remain strongly penalized, got {s_nterm_nonrep}"
+        );
+        // 3. Pure terminal insertions directly at `0` and `L` still abstain cleanly at exact `0.0`.
         assert_eq!(
             score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (0, 0), b"M").to_bits(),
             0.0_f64.to_bits()
@@ -4139,6 +4147,21 @@ fn inv_w27_near_terminal_insertion_shift_no_abstention_leak() {
             0.0_f64.to_bits()
         );
     }
+
+    // 4. Unmodeled N/C IDR gap guard: when `0..2` is unmodeled (`alpha_3d = 0.0`) and `2..` is modeled,
+    //    inserting `"A"` at `ds0 = 2` MUST NOT escape into unmodeled `p = 0` (`has_span_evidence(0, 2) == false`).
+    let mut partial = fused.clone();
+    partial.alpha_3d[0] = 0.0;
+    partial.alpha_3d[1] = 0.0;
+    partial.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 3,
+        beta: 0.5,
+    };
+    let s_unmodeled_escape = score_pvvep07_indel_edit_span_unified_mdi(&partial, &wt, (2, 2), b"A");
+    assert!(
+        s_unmodeled_escape < -2.0,
+        "modeled insertion adjacent to unmodeled N-IDR must not escape onto p=0, got {s_unmodeled_escape}"
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! `INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`,
 //! `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`,
 //! `INV-W26-DURBIN-FORWARD-LSE-1`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`,
-//! `INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`,
+//! `INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`,
 //! `INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`).
 //!
 //! Replaces raw span/window tuples and magic channel indexing with closed domain types
@@ -20,8 +20,10 @@
 //!   at exact thermodynamic inverse temperature `beta = 1.0 nat^-1` (zero `/ K` division), and
 //!   divided once by `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
 //! - Pure terminal insertions (`del_len == 0 && (ds0 == 0 || ds0 >= seq_len)`) abstain (`0.0`),
-//!   while insertion marginalization strictly excludes `p == 0 || p >= seq_len` so near-terminal
-//!   internal insertions never leak onto abstained terminal endpoints.
+//!   while near-terminal insertion marginalization admits semi-global Durbin N/C overhang states
+//!   (`p == 0` iff `has_span_evidence(0, ds0)`, `p == seq_len` iff `has_span_evidence(ds0, seq_len)`),
+//!   preserving sequence-identity invariance on terminal repeats and physical tail extrusion while
+//!   blocking escape into unmodeled N/C IDR gaps.
 //! - Mixed `delins` (`del_len != ins_len`, both `> 0`) marginalizes single-gap net deletions or
 //!   internal net insertions via Durbin Forward `log_sum_exp` with exact `O(del_len)` / `O(1)`-space
 //!   prefix-suffix minimum-mismatch placement anchored on modeled gap evidence.
@@ -1268,12 +1270,21 @@ fn score_unified_mdi_insertion_marginalized_nats(
         let Some(p) = ds0.checked_add_signed(delta) else {
             continue;
         };
-        // Strict internal support (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`): never shift onto
-        // abstained terminal boundaries `p == 0` or `p >= l`.
-        if p == 0 || p >= l {
+        if p > l {
             continue;
         }
-        if !views.has_span_evidence(p - 1, p + 1) {
+        // Semi-global Durbin (1998) N/C overhang states (`INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`):
+        // shifting onto `p == 0` or `p == l` extrudes `0..ds0` / `ds0..l` off a modeled free
+        // terminus (`0.0` gap-open + exact modeled Potts substitution costs), preserving sequence-
+        // identity invariance on terminal repeats while blocking escape into unmodeled N/C gaps.
+        let has_ev = if p == 0 {
+            views.has_span_evidence(0, ds0)
+        } else if p == l {
+            views.has_span_evidence(ds0, l)
+        } else {
+            views.has_span_evidence(p - 1, p + 1)
+        };
+        if !has_ev {
             continue;
         }
         fill_pure_ins_shift_subs(mut_view, delta, &mut subs);
@@ -1407,7 +1418,7 @@ fn score_unified_mdi_net_del_delins_nats(
 
 /// Computes the exact `O(del_len)` / `O(1)`-space prefix-suffix minimum-mismatch placement plan
 /// for net-insertion `delins` (`ins_len > del_len > 0`, `l >= 2`,
-/// `INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
+/// `INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
 fn plan_net_ins_delins(
     views: &UnifiedMdiTowerViews<'_>,
     mut_view: MutSeqView<'_>,
@@ -1468,7 +1479,7 @@ fn plan_net_ins_delins(
 }
 
 /// Evaluates mixed `delins` with net insertion (`ins_len > del_len > 0`) via exact single-gap
-/// internal Durbin Forward `log_sum_exp` (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`,
+/// internal Durbin Forward `log_sum_exp` (`INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`,
 /// `INV-W27-UNIFIED-DELINS-FORWARD-2`).
 fn score_unified_mdi_net_ins_delins_nats(
     views: &UnifiedMdiTowerViews<'_>,
@@ -1534,7 +1545,8 @@ fn score_unified_mdi_net_ins_delins_nats(
 ///   transitions, temperature-calibrated Potts emissions `/ T_t`, bounded uniform 20-AA insertion
 ///   log-odds `<= +ln 20`, and exact Potts `J_ij` / Hopfield shift substitution Hamiltonians)
 ///   before dividing once by `sigma_cal_ref_nats`, with zero per-variant heap allocations on
-///   standard indels. Insertion shifts strictly exclude terminal endpoints `p == 0 || p >= seq_len`.
+///   standard indels. Near-terminal insertions admit modeled semi-global N/C overhangs
+///   (`p == 0` iff `0..ds0` is modeled; `p == seq_len` iff `ds0..seq_len` is modeled).
 /// - Mixed `delins` (`del_len != ins_len`, both `> 0`) marginalizes single-gap net deletions or
 ///   internal net insertions via Durbin Forward `log_sum_exp` with exact `O(del_len)` / `O(1)`-space
 ///   prefix-suffix minimum-mismatch placement anchored on modeled gap evidence (never falling back

@@ -665,6 +665,7 @@ def test_wave27_near_terminal_insertion_no_abstention_leak() -> None:
     }
 
     for hw in (1, 3, 16):
+        # 1. Modeled terminal repeats extrude cleanly via semi-global N/C overhang (`p=0`/`p=L`)
         for pos, aa_ins in ((1, np.array([10], dtype=np.int64)), (seq_len - 1, np.array([8], dtype=np.int64))):
             s1 = score_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=pos, del_end=pos, ins_aa=aa_ins,
@@ -684,13 +685,29 @@ def test_wave27_near_terminal_insertion_no_abstention_leak() -> None:
                     sigma=1.0, indel_reg_half_win=hw,
                 ).item()
             )
-            assert s1 < -4.0 and abs(s1 - sf) < 1e-12 and abs(s1 - sp) < 1e-10
-        # Pure terminal insertions directly at 0 and L still abstain cleanly at 0.0
+            assert abs(s1) < 0.05 and abs(s1 - sf) < 1e-12 and abs(s1 - sp) < 1e-10
+        # 2. Conserved non-repeat near-terminal insertion remains strongly penalized
+        nonrep_ins = np.array([18], dtype=np.int64)
+        s_nr = score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=1, del_end=1, ins_aa=nonrep_ins,
+            fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
+        )
+        assert s_nr < -4.0
+        # 3. Pure terminal insertions directly at 0 and L still abstain cleanly at 0.0
         for pos, aa_ins in ((0, np.array([10], dtype=np.int64)), (seq_len, np.array([8], dtype=np.int64))):
             assert score_fused_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=pos, del_end=pos, ins_aa=aa_ins,
                 fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
             ) == 0.0
+    # 4. Unmodeled N-terminal IDR guard: modeled insertion at ds0=2 cannot escape to unmodeled p=0
+    sw_partial = np.ones(seq_len, dtype=np.float32)
+    sw_partial[:2] = 0.0
+    fused_partial = dict(fused, alpha_3d=sw_partial)
+    s_esc = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=2, del_end=2, ins_aa=np.array([0], dtype=np.int64),
+        fused=fused_partial, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    assert s_esc < -2.0
 
 
 def test_wave27_unified_delins_local_distant_and_boundary_parity() -> None:
