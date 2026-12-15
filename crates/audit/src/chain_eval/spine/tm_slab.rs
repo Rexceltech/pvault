@@ -717,7 +717,6 @@ fn rescue_slab_multipass_tm_spans(
             span: best_span,
             peak_score: stability_kcal,
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         });
     }

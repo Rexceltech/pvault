@@ -113,7 +113,6 @@ pub(crate) struct OrganelleTransitGateCtx<'a> {
     pub(crate) compartment_hints: &'a [String],
     pub(crate) experimental_modeled_proj: Option<&'a crate::projection::AtomConstructProjection>,
     pub(crate) pfam_domain_spans: &'a [ConstructSpan1],
-    pub(crate) selenocysteine_positions: &'a [pvault_core::types::ConstructPos1],
 }
 
 fn has_plastid_or_chloroplast_hint(hints: &[String]) -> bool {
@@ -620,12 +619,7 @@ impl PvTopoSpineCache {
         let end1 = span.end_1based();
         let span_len = usize::from(span.len_u16());
 
-        // 1. Selenocysteine inside transit span -> globular catalytic active site (e.g. GPX1 Sec49).
-        if ctx.selenocysteine_positions.iter().any(|p| p.get() <= end1) {
-            return OrganelleTransitVerdict::SuppressedByCoreOverlap;
-        }
-
-        // 2. Experimental 3D globular core overlap (`>= 10 aa` or `>= 25%` of transit span).
+        // 1. Experimental 3D globular core overlap (`>= 10 aa` or `>= 25%` of transit span).
         if let Some(proj) = ctx.experimental_modeled_proj {
             let overlap_3d = (0..usize::from(end1))
                 .filter(|&q0| proj.construct_to_atom_usize(q0).is_some())
@@ -1450,7 +1444,6 @@ fn build_candidate_tm_topology_dto(
         span,
         peak_score: ((-dg) * 100.0).round() / 100.0,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     }
 }

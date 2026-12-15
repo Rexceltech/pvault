@@ -37,11 +37,6 @@ pub const HESSA_RT_KCAL_PER_MOL: f64 = 0.616;
 /// 1D SignalP-HMM log-odds to $|\eta^{(0)}| \le \ln(0.998 / 0.001) \approx 6.906$ nats.
 pub const HMM_SIMPLEX_RELIABILITY_FLOOR: f64 = 0.003;
 
-/// Damped Hessa TM1 coupling factor preventing correlated double-counting over SignalP-HMM.
-pub(super) const HESSA_TM1_DAMPING_LAMBDA: f64 = 0.50;
-/// Maximum magnitude (`±6.0` nats) of damped Hessa TM1 $\Delta G_{\text{app}}$ evidence.
-pub(super) const HESSA_TM1_LLR_CLAMP: f64 = 6.0;
-
 /// Maximum magnitude (`±12.0` nats) of per-helix Hessa $\Delta G_{\text{app}}$ LLR.
 pub(super) const TM_HESSA_LLR_CLAMP: f64 = 12.0;
 /// Globular Pfam domain prior penalty suppressing buried soluble helices (e.g. CYP3A4).

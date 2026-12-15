@@ -1,31 +1,22 @@
-//! `SAP-8Å` Backbone `HSE-up` Hydrophobic-Exposure Proxy (inspired by Chennamsetty et al., 2009
-//! *PNAS* 106:11937 and Black & Mould, 1991) for 3D ribbon coloring, opt-in `PROSS` / `SERp`
-//! surface rescue, and Quaternary 3D Interface Masking.
+//! Surface Aggregation Propensity (`SAP-8Å`) Eligibility, Profile Wrappers, and Quaternary
+//! 3D Interface Masking (`INV-WD-SAP-1`, `INV-WD-SAP-2`, `INV-LANE1-PROSS-SAP-4`).
 //!
-//! **Approximation Note**: Unlike Chennamsetty et al. (2009)'s all-atom sidechain SASA formulation
-//! (evaluated over `R = 5 Å` or `10 Å`), `.p3d` torsion frames store backbone + $C_\beta$ atoms, so
-//! this module computes a residue-level backbone proxy summing `max(0, 1 - HSE_up / 14.0) * h_BM`
-//! over an `8.0 Å` $C_\alpha$ neighborhood. Numeric thresholds below are calibrated on this proxy
-//! scale rather than Chennamsetty/Lauer all-atom SAP units.
+//! Delegates all-atom Shrake–Rupley (1973) SASA and Chennamsetty et al. (2009) *PNAS* 106:11937
+//! spatial aggregation propensity kernels to [`super::shrake_rupley`].
 
 use super::cys_metal::audit_3d_cysteines;
-use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX};
+use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX, SapComputeMode};
 use super::exposure::{
     ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
     is_peptide_window_contiguous,
 };
 use super::is_mask_set;
+use super::shrake_rupley::AllAtomSapArena;
+pub use super::shrake_rupley::{
+    AllAtomChainInput, AllAtomComplexSap, SapRadiusMode, compute_all_atom_sap_complex,
+    gly_x_gly_sidechain_saa_ref_a2,
+};
 use crate::nerf::{BackboneResidueAtoms, dot, sub};
-use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
-use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
-
-/// Locally calibrated extreme `SAP-8Å` (`HSE-up` backbone-proxy) hydrophobic patch warning
-/// threshold (`1.65`) for folded globular soluble chains (`INV-T1-2`).
-///
-/// Note: Calibrated specifically on the `8.0 Å` $C_\alpha$ / `HSE-up` backbone-proxy scale
-/// (distinct from Chennamsetty et al. 2009 / Lauer et al. 2012 all-atom SASA SAP, whose per-residue
-/// scores are typically `< 0.5`).
-pub const EXTREME_SAP_8A_WARNING_THRESHOLD: f32 = 1.65;
 
 /// Maximum bilateral contiguous stem walk (`<= 10` peptide-bonded residues in each direction,
 /// covering canonical $\beta$-hairpins and antibody CDR-H3 loops up to ~19 residues) verifying
@@ -67,9 +58,42 @@ impl SapGlobularStatus {
 
 pub(super) struct SapSurfaceOutcome {
     pub(super) sap_scores: Vec<f32>,
+    pub(super) sap_1d_scores: Vec<f32>,
     pub(super) sap_globular_flags: Vec<bool>,
     pub(super) folded_surface_residues_count: u16,
     pub(super) protected_interface_residues_count: u16,
+}
+
+/// Lightweight cysteine redox + `HSE-up` profile evaluated with zero Shrake–Rupley SASA overhead
+/// (`INV-WD-SAP-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CysRedoxProfile {
+    pub hse_up: Vec<u8>,
+    pub cys_states: Vec<Option<CysRedoxState>>,
+}
+
+/// Evaluates per-residue `HSE-up` and 3D cysteine redox states (`Disulfide`, `MetalCoordinated`,
+/// `ExposedFreeThiol`, `BuriedFreeThiol`) without executing all-atom Shrake–Rupley `SAP-8Å`
+/// (`INV-WD-SAP-1`).
+#[must_use]
+pub fn compute_cys_redox_profile(input: &HseSapInput<'_>) -> CysRedoxProfile {
+    let n = input.atoms.len();
+    if n == 0 {
+        return CysRedoxProfile::default();
+    }
+    let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(input.polymer_gap_runs, n);
+    let canon_input = HseSapInput {
+        polymer_gap_runs: &canon_gaps,
+        sap_mode: SapComputeMode::Disabled,
+        ..*input
+    };
+    let mut frames = build_hse_frames(canon_input.atoms);
+    accumulate_hse_and_coord_8a_unmapped(&mut frames);
+    let cys_audit = audit_3d_cysteines(&canon_input, &frames);
+    CysRedoxProfile {
+        hse_up: frames.iter().map(|f| f.up).collect(),
+        cys_states: cys_audit.per_residue_state,
+    }
 }
 
 /// Untruncated per-residue 3D `SAP-8Å`, `HSE-up`, globular-surface flags, and cysteine redox
@@ -82,8 +106,8 @@ pub struct SurfaceSapProfile {
     pub sap_globular_flags: Vec<bool>,
 }
 
-/// Evaluates the untruncated per-residue `SAP-8Å`, `HSE-up`, cysteine redox state, and globular
-/// surface flags via [`compute_sap_surface_only`] (zero Debye-Hückel / `PROPKA-lite`).
+/// Evaluates the untruncated per-residue canonical all-atom Shrake–Rupley `SAP-8Å`, `HSE-up`,
+/// cysteine redox state, and globular surface flags via [`compute_sap_surface_only`].
 #[must_use]
 pub fn compute_surface_sap_profile(input: &HseSapInput<'_>) -> SurfaceSapProfile {
     let n = input.atoms.len();
@@ -113,25 +137,14 @@ pub fn compute_surface_sap_profile(input: &HseSapInput<'_>) -> SurfaceSapProfile
     }
 }
 
-#[inline]
-pub(super) fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
-    if aa_idx >= 20 {
-        return 0.0;
-    }
-    let exposure = (1.0 - f32::from(hse_up) / 14.0).max(0.0);
-    exposure * BLACK_MOULD_SHIFTED_HYDROPHOBICITY[aa_idx]
-}
-
 fn clear_masked_sap_scores(
     sap: &mut [f32],
-    frames: &[ResidueHseFrame],
     sap_globular_flags: &[bool],
     cys_states: &[Option<CysRedoxState>],
     has_metal_cys: bool,
 ) {
     for (i, s) in sap.iter_mut().enumerate() {
         if !sap_globular_flags.get(i).copied().unwrap_or(false)
-            || frames[i].up >= 14
             || (has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated))
         {
             *s = 0.0;
@@ -220,8 +233,9 @@ fn classify_sap_globular_statuses(
     statuses
 }
 
-/// Fast SAP-8Å-only hot-path kernel invoked by `compute_spatial_conservation_hse_sap_in`,
-/// `compute_workbench_spatial_profile`, and `compute_surface_sap_profile`.
+/// Canonical Chennamsetty (2009) all-atom Shrake–Rupley `SAP-8Å` kernel invoked by
+/// `compute_spatial_conservation_hse_sap_in`, `compute_workbench_spatial_profile`, and
+/// `compute_surface_sap_profile` (`INV-WD-SAP-1`, `INV-WD-SAP-2`).
 pub(super) fn compute_sap_surface_only(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
@@ -242,19 +256,19 @@ pub(super) fn compute_sap_surface_only(
     let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
         return SapSurfaceOutcome {
             sap_scores: vec![0.0f32; n],
+            sap_1d_scores: vec![0.0f32; n],
             sap_globular_flags: vec![false; n],
             folded_surface_residues_count: 0,
             protected_interface_residues_count,
         };
     };
     let len = n.min(seq.len());
-    let mut sap = vec![0.0f32; n];
-    let mut exposed_hydro = vec![0.0f32; len];
     let mut sap_globular_flags = vec![false; n];
     let mut folded_surface_residues_count = 0u16;
     let exp_z_scores = input.quality_track.exp_bfactor_z_scores(len);
 
     let statuses = classify_sap_globular_statuses(input, frames, exp_z_scores.as_deref(), len);
+    let mut residue_allowed = vec![false; len];
     for i in 0..len {
         let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);
         let sap_globular = statuses[i].is_eligible();
@@ -264,71 +278,52 @@ pub(super) fn compute_sap_surface_only(
                 folded_surface_residues_count = folded_surface_residues_count.saturating_add(1);
             }
             if !is_metal_cys {
-                exposed_hydro[i] = exposed_hydro_for_residue(seq[i].as_usize(), frames[i].up);
+                residue_allowed[i] = true;
             }
         }
-        sap[i] = exposed_hydro[i];
     }
 
-    accumulate_sap_only_pairs(&frames[..len], &exposed_hydro, &mut sap[..len]);
+    if input.sap_mode == SapComputeMode::Disabled {
+        return SapSurfaceOutcome {
+            sap_scores: vec![0.0f32; n],
+            sap_1d_scores: vec![0.0f32; n],
+            sap_globular_flags,
+            folded_surface_residues_count,
+            protected_interface_residues_count,
+        };
+    }
+
+    let arena = AllAtomSapArena::from_chains(&[AllAtomChainInput {
+        atoms: &input.atoms[..len],
+        residues: &seq[..len],
+        chi_frame: input.chi_frame,
+        native_residues: input.native_residues,
+        excised_mask: input.excised_atom_mask,
+    }]);
+    let sasa_a2 = arena.compute_sidechain_sasa_a2(None);
+    let (sc_weights, active_sc_indices, mut sap_1d_scores) =
+        arena.compute_sidechain_weights_filtered(&sasa_a2, Some(&residue_allowed));
+    let mut sap = Vec::with_capacity(n);
+    arena.eval_residue_sap_at_radius_into(
+        &sc_weights,
+        &active_sc_indices,
+        SapRadiusMode::R8A,
+        &mut sap,
+    );
+    sap.resize(n, 0.0f32);
+    sap_1d_scores.resize(n, 0.0f32);
     clear_masked_sap_scores(
         &mut sap[..len],
-        &frames[..len],
         &sap_globular_flags[..len],
         cys_states,
         has_metal_cys,
     );
     SapSurfaceOutcome {
         sap_scores: sap,
+        sap_1d_scores,
         sap_globular_flags,
         folded_surface_residues_count,
         protected_interface_residues_count,
-    }
-}
-
-#[inline]
-fn eval_sap_only_span(
-    i: usize,
-    j_range: core::ops::Range<usize>,
-    frames: &[ResidueHseFrame],
-    exposed_hydro: &[f32],
-    sap: &mut [f32],
-) {
-    let ca_i = frames[i].ca;
-    let eh_i = exposed_hydro[i];
-    for j in j_range {
-        let eh_j = exposed_hydro[j];
-        if eh_i != 0.0 || eh_j != 0.0 {
-            let d_ca = sub(frames[j].ca, ca_i);
-            if dot(d_ca, d_ca) <= 64.0 {
-                sap[i] += eh_j;
-                sap[j] += eh_i;
-            }
-        }
-    }
-}
-
-#[inline]
-fn accumulate_sap_only_pairs(frames: &[ResidueHseFrame], exposed_hydro: &[f32], sap: &mut [f32]) {
-    let len = exposed_hydro.len();
-    if len < CA_BLOCK_MIN_CHAIN_LEN {
-        for i in 0..len {
-            eval_sap_only_span(i, (i + 1)..len, frames, exposed_hydro, sap);
-        }
-    } else {
-        let ca_blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
-        for i in 0..len {
-            let ca_i = frames[i].ca;
-            let start_blk = (i + 1) / CA_BLOCK_LEN;
-            for (b, blk) in ca_blocks.iter().enumerate().skip(start_blk) {
-                if blk.min_dist_sq_to_point(ca_i) > 64.0 {
-                    continue;
-                }
-                let j_start = (b * CA_BLOCK_LEN).max(i + 1);
-                let j_end = ((b + 1) * CA_BLOCK_LEN).min(len);
-                eval_sap_only_span(i, j_start..j_end, frames, exposed_hydro, sap);
-            }
-        }
     }
 }
 

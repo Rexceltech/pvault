@@ -132,7 +132,6 @@ fn pvtopo_spine_cache_derives_crf_loop_orientation_and_organelle_transit() {
         compartment_hints: &[],
         experimental_modeled_proj: None,
         pfam_domain_spans: &[],
-        selenocysteine_positions: &[],
     };
     assert_eq!(
         mtp_cache.evaluate_organelle_transit_verdict(&empty_ctx),

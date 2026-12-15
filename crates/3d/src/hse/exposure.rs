@@ -9,8 +9,7 @@
 use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines};
 use super::dto::{
     HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_HOTSPOTS,
-    ResidueExposure, ResidueSpatialHotspot, SURFACE_LIABILITY_HSE_UP_MAX,
-    SpatialConservationSummaryDto, SpatialConservationTier,
+    ResidueExposure, ResidueSpatialHotspot, SpatialConservationSummaryDto, SpatialConservationTier,
 };
 use super::is_mask_set;
 use super::sap_electrostatics::{SapSurfaceOutcome, compute_sap_surface_only};
@@ -387,13 +386,13 @@ fn finalize_sorted_hotspots(surface_hotspot_candidates: &mut Vec<HotspotResidueD
 fn update_max_sap_center(
     input: &HseSapInput<'_>,
     idx: usize,
-    up: u8,
+    sap_globular: bool,
     sap_val: f32,
     max_sap_8a: &mut f32,
 ) {
     let excluded =
         is_mask_set(input.quaternary_interface_mask, idx) || input.is_surface_excluded_atom(idx);
-    if excluded || up > SURFACE_LIABILITY_HSE_UP_MAX {
+    if excluded || !sap_globular {
         return;
     }
     if input
@@ -456,7 +455,8 @@ fn build_spatial_summary_and_hotspots(
                 &mut quadrant_counts,
                 &mut surface_hotspot_candidates,
             );
-            update_max_sap_center(input, i, up, sap_val, &mut max_sap_8a);
+            let sap_globular = sap_out.sap_globular_flags.get(i).copied().unwrap_or(false);
+            update_max_sap_center(input, i, sap_globular, sap_val, &mut max_sap_8a);
             sum_coord_8a += u32::from(c8);
             sum_hse_up += u32::from(up);
             included_count += 1;

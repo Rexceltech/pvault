@@ -11,7 +11,6 @@ fn mk_tm(start: u16, end: u16, peak_score: f32) -> TopologySpanDto {
         span: pvault_core::types::ConstructSpan1::from_raw_1based(start, end).expect("valid span"),
         peak_score,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     }
 }

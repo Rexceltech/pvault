@@ -7,8 +7,8 @@ use super::{
     classify_target_column, encode_dynamic_vertex_flags,
 };
 use crate::hse::{
-    HotspotQuadrant, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
-    compute_workbench_spatial_profile, conservation_dms_proxy,
+    HotspotQuadrant, SAP_8A_PATCH_THRESHOLD, SapComputeMode, WorkbenchSpatialProfileInput,
+    WorkbenchSpatialProfileReport, compute_workbench_spatial_profile, conservation_dms_proxy,
 };
 use crate::sidechain::{VertexHeteroatomTag, decode_ao_byte};
 use crate::state3di::extract_3di_sequence;
@@ -123,7 +123,13 @@ impl PrecomputedChain3dColoring {
         } else {
             None
         };
-        let mut sp_in = WorkbenchSpatialProfileInput::new(spec.atoms, active_seq);
+        let sap_mode = if spec.color_mode == RibbonColorMode::SurfaceAggregationPropensity {
+            SapComputeMode::Enabled
+        } else {
+            SapComputeMode::Disabled
+        };
+        let mut sp_in =
+            WorkbenchSpatialProfileInput::new(spec.atoms, active_seq).with_sap_mode(sap_mode);
         if let Some(ref hs) = entropies {
             sp_in = sp_in.with_entropies(hs);
         }
@@ -255,7 +261,7 @@ impl<'a> RibbonStyleContext<'a> {
         {
             sap_8a
         } else {
-            2.0 * residue_bm(self.active_residue_at(r))
+            residue_bm(self.active_residue_at(r))
         }
     }
 }
@@ -1016,11 +1022,12 @@ pub fn electrostatic_charge_rgba(charge: f32) -> [f32; 4] {
     }
 }
 
-/// Maps signed Spatial Aggregation Propensity (`sap / 0.85` in `[-1.0, +1.0]`, shifted Black & Mould 1991) to the 4-stop HUD ramp.
+/// Maps signed canonical Chennamsetty (2009) all-atom `SAP-8Å` (`sap / SAP_8A_PATCH_THRESHOLD`
+/// in `[-1.0, +1.0]`, i.e. `[-0.50, +0.50]` on the shifted Black & Mould 1991 scale) to the 4-stop HUD ramp.
 #[inline]
 #[must_use]
 pub fn surface_sap_rgba(sap: f32) -> [f32; 4] {
-    let norm = (sap / 0.85).clamp(-1.0, 1.0);
+    let norm = (sap / SAP_8A_PATCH_THRESHOLD).clamp(-1.0, 1.0);
     if norm <= -0.45 {
         let t = ((norm + 1.0) / 0.55).clamp(0.0, 1.0);
         [

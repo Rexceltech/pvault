@@ -2,21 +2,21 @@
 //! for `pvault_core::biophysics::composition`.
 
 use crate::biophysics::composition::{
-    AaComposition, COILED_COIL_WINDOW, CoiledCoilOligomerState, ConstructTopologyMetrics,
-    CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN, HESSA_TM_COOP_THRESHOLD_MCAL,
-    HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, MAX_TERMINAL_WINDOW_LEN,
-    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, PackedTopologyInput,
-    ProtectedCoreAnchor, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10,
-    SP_SCAN_WINDOW, SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto,
-    SolubleCoreCropRequest, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind,
-    TopologySpanDto, TopologySpanKind, compute_hydropathy_window_19_profile,
-    compute_soluble_core_crop, compute_soluble_core_crop_with_anchors,
-    compute_soluble_core_crop_with_request, count_coiled_coils_28, count_coiled_coils_28_packed,
-    count_tm_helices_19, count_tm_helices_19_packed, eval_construct_topology_packed,
-    eval_construct_topology_residues, eval_terminal_biophysics_packed,
-    eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
-    inferred_len_bounds_for_mw, instability_index_packed_5bit, instability_index_residues,
-    longest_idr_seg20, longest_idr_seg20_packed, max_hydropathy_window_19, residue_charge_ph74,
+    AaComposition, COILED_COIL_WINDOW, ConstructTopologyMetrics, CoreAnchorKind,
+    DEFAULT_TERMINAL_WINDOW_LEN, HESSA_TM_COOP_THRESHOLD_MCAL, HESSA_TM_INIT_THRESHOLD_MCAL,
+    HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, MAX_TERMINAL_WINDOW_LEN, MIN_SIGNAL_PEPTIDE_SEQ_LEN,
+    MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, PackedTopologyInput, ProtectedCoreAnchor,
+    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
+    SP_UNPACK_WINDOW, SignalPeptideProvenance, SolubleCoreCropDto, SolubleCoreCropRequest,
+    TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto, TopologySpanKind,
+    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
+    compute_soluble_core_crop_with_anchors, compute_soluble_core_crop_with_request,
+    count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
+    count_tm_helices_19_packed, eval_construct_topology_packed, eval_construct_topology_residues,
+    eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
+    eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
+    instability_index_packed_5bit, instability_index_residues, longest_idr_seg20,
+    longest_idr_seg20_packed, max_hydropathy_window_19, residue_charge_ph74,
     signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
 use crate::packed::pack_residues_5bit;
@@ -85,7 +85,6 @@ fn test_three_surface_reexport_parity() {
     assert_eq!(core::mem::size_of::<Option<TerminusKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<TerminalMetricKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<TopologySpanKind>>(), 1);
-    assert_eq!(core::mem::size_of::<Option<CoiledCoilOligomerState>>(), 1);
     assert_eq!(core::mem::size_of::<Option<CoreAnchorKind>>(), 1);
 }
 

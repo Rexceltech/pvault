@@ -128,7 +128,6 @@ fn test_apo_oxidizing_1_span_level_cytosolic_sidedness_guard() {
         },
         peak_score: 2.5,
         heptad_stutters: None,
-        oligomer_state: None,
         provenance: None,
     }];
 

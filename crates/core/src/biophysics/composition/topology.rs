@@ -870,11 +870,6 @@ const SP_MIN_CLEAVAGE_LEN: usize = 15;
 /// Prokaryotic matrix ($N=36$) finite-sample variance offset matching Eukaryotic ($N=161$) scale
 /// (used strictly by `signal_peptide_conditional_mle_from_codes` fallback for unlocalized curated SPs).
 const SP_PRO_PSSM_OFFSET: i32 = 15;
-/// Maximum 0-based start of an N-terminal Hessa TM1 anchor window straddling candidate cleavage.
-const SP_TM1_ANCHOR_MAX_START: usize = 20;
-/// Minimum residues on each flank of candidate cleavage `c` required for a Hessa window `(s, L)`
-/// to count as a cleavage-straddling uncleavable TM1 anchor (`s + 5 <= c && s + L >= c + 5`).
-const SP_TM1_CLEAVE_STRADDLE_FLANK: usize = 5;
 
 /// Evaluates whether candidate 1-based cleavage position `c` (`15..=SP_SCAN_WINDOW`) honors the
 /// canonical biochemical SPase-I proline exclusion (`P1' != Pro` at `codes[c]`; Barkocy-Gallagher &
@@ -948,44 +943,6 @@ fn select_spase1_valid_cleavage_in_window(
         reason = "valid_mass is a bounded probability sum in [0.0, 1.0]"
     )]
     (valid_mass.clamp(0.0, 1.0) as f32, best_c)
-}
-
-/// Scans N-terminal Hessa et al. (2007) windows (`s <= 20`, `L in 19..=23`) for a strictly
-/// favorable (`dg_kcal <= 0.0`) uncleavable TM1 anchor that straddles candidate cleavage
-/// (`s + 5 <= c && s + L >= c + 5`, or any qualifying window when `map_cleavage_pos` is `None`).
-#[must_use]
-fn extract_cleavage_straddling_hessa_tm1_dg_kcal(
-    codes: &[u8],
-    map_cleavage_pos: Option<u16>,
-) -> Option<f32> {
-    let lim = codes.len().min(SP_HMM_UNPACK_WINDOW);
-    if lim < HESSA_TM_MIN_LEN {
-        return None;
-    }
-    let max_s = SP_TM1_ANCHOR_MAX_START.min(lim - HESSA_TM_MIN_LEN);
-    let mut best_dg_mcal: Option<i32> = None;
-    for s in 0..=max_s {
-        for l in HESSA_TM_MIN_LEN..=HESSA_TM_MAX_LEN {
-            let end = s + l;
-            if end > lim {
-                break;
-            }
-            if let Some(c) = map_cleavage_pos {
-                let c_usize = usize::from(c);
-                if s + SP_TM1_CLEAVE_STRADDLE_FLANK > c_usize
-                    || end < c_usize + SP_TM1_CLEAVE_STRADDLE_FLANK
-                {
-                    continue;
-                }
-            }
-            if let Some(dg_mcal) = hessa_window_dg_mcal_le_generic(&codes[..lim], s, l, 0)
-                && best_dg_mcal.is_none_or(|prev| dg_mcal < prev)
-            {
-                best_dg_mcal = Some(dg_mcal);
-            }
-        }
-    }
-    best_dg_mcal.map(|mcal| (mcal as f32) / 1000.0)
 }
 
 /// Evaluates the 3-state SignalP-HMM + closed-form Bayesian SP-vs-TM1 classifier on a bounded
@@ -1184,7 +1141,6 @@ pub fn resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
     if !has_intact_n_term || full_seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: empty_hmm,
-            hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
         return SignalPeptidePosteriorBundle {
@@ -1205,11 +1161,8 @@ pub fn resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
         SequenceTermini::BOTH_INTACT,
         lipobox_guard,
     );
-    let hessa_tm1_dg_kcal =
-        extract_cleavage_straddling_hessa_tm1_dg_kcal(prefix, hmm.map_cleavage_pos);
     let posterior = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
         hmm,
-        hessa_tm1_dg_kcal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
     let resolved =

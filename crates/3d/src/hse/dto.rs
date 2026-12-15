@@ -68,9 +68,10 @@ pub(super) struct ResidueExposure {
 /// (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, unified with `ResidueBurialClass::BOUNDARY_MAX_HSE_UP`).
 pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 =
     pvault_core::epistasis::ResidueBurialClass::BOUNDARY_MAX_HSE_UP;
-/// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`, shifted Black & Mould 1991 scale)
-/// score to flag a surface hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
-pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.85;
+/// Minimum $8.0\text{ \AA}$ canonical Chennamsetty et al. (2009) all-atom Shrake–Rupley
+/// Spatial Aggregation Propensity (`SAP-8Å`, Black & Mould 1991 shifted scale) score to flag
+/// a surface hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WD-SAP-2`).
+pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.50;
 /// Tight native $C_\beta - C_\beta$ distance cutoff (`4.50 Å`) for an unconditional 3D disulfide bridge (`|i - j| >= 4`).
 pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.50;
 /// Maximum `NeRF` v2 idealized backbone-only $C_\beta - C_\beta$ distance (`4.50 Å`, Engh & Huber 1991;
@@ -345,6 +346,24 @@ impl ApoMetalTrilaterationMode {
     }
 }
 
+/// Closed 1-byte opt-in switch for canonical Chennamsetty (2009) all-atom Shrake–Rupley `SAP-8Å`
+/// evaluation (`size_of == 1`, `size_of::<Option<_>>() == 1`, `INV-WD-SAP-1`).
+///
+/// Non-SAP callers (e.g. cysteine redox/metal auditing, non-SAP 3D ribbon modes, VEP site context)
+/// pass [`SapComputeMode::Disabled`] to avoid all-atom Shrake–Rupley SASA overhead.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SapComputeMode {
+    /// Skip all-atom Shrake–Rupley `SAP-8Å` evaluation (zero SASA compute overhead).
+    Disabled = 0,
+    /// Evaluate canonical Chennamsetty (2009) all-atom Shrake–Rupley `SAP-8Å`.
+    #[default]
+    Enabled = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<SapComputeMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SapComputeMode>>() == 1);
+
 /// Cohesive borrowed input descriptor for [`super::compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
 /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-GEOM-COORD-PROJECTION-1`).
 ///
@@ -396,6 +415,8 @@ pub struct HseSapInput<'a> {
     /// Policy gating cryo-EM / moderate-resolution (`> 2.20 Å` finite experimental resolution)
     /// disulfide twilight-zone abstention (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
     pub cryo_em_twilight_policy: super::disulfide_geom::CryoEmTwilightPolicy,
+    /// Opt-in gate controlling whether canonical all-atom Shrake–Rupley `SAP-8Å` runs (`INV-WD-SAP-1`).
+    pub sap_mode: SapComputeMode,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -423,6 +444,7 @@ impl<'a> HseSapInput<'a> {
             min_predicted_plddt: 50,
             cys_list_limit: CysAuditListLimit::WireCapped,
             cryo_em_twilight_policy: super::disulfide_geom::CryoEmTwilightPolicy::StrictCutoffOnly,
+            sap_mode: SapComputeMode::Enabled,
         }
     }
 

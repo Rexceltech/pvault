@@ -9,30 +9,20 @@
 //!   `include_epistasis` into `batch_leaderboard` (`PairwiseCoupled` vs `AdditiveSingleSite`),
 //!   preserving explicit deletion edits, and reporting `delta_e_epistatic <= 0.0` on deletions.
 
-use super::fixtures::{TestP3dChainSpec, TestP3dChainSpecExt, parse_res, write_p3d_vault};
+use super::fixtures::{TestP3dChainSpec, TestP3dChainSpecExt, write_p3d_vault};
 use crate::chain_eval::MultiDomainFitnessAccumulator;
 use crate::chain_eval::biology::ClusterEvolutionaryProvenance;
-use crate::linkers_orthologs::LabeledDomainSpan;
-use crate::projection::AtomConstructProjection;
-use crate::structural_model::{DomainResidueMap, DomainTopologySpan, ProjectedDomain3d};
-use crate::surface_and_rescue::apply_covalent_ptm_chromophore_gap_flags;
 use crate::{ConstructAuditQuery, VaultAuditExt};
-use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
-use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::epistasis::{
     BatchMultiMutantMode, ConstructFitnessSummary, FitnessSource, MutationalEffectClass,
-    PerResidue3dSiteTrack, Site1dFlags,
 };
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, ConstructPos0, ConstructSpan1, ModelAtomIdx0, P3dChainId, Residue,
-    SequenceTermini, StructureSource, TopologyMode, VaultEntityKind,
+    ClusterId, SequenceTermini, StructureSource, TopologyMode, VaultEntityKind,
 };
 use pvault_query::reader::VaultReader;
 use pvault_query::service::VaultService;
-use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::format::IntegrityPolicy;
-use pvault_storage::p3d::{EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D};
 use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
@@ -128,85 +118,6 @@ fn make_diverse_variant(base: &str, seed: usize) -> String {
         bytes[pos] = POOL[(seed + k * 3) % POOL.len()];
     }
     String::from_utf8(bytes).expect("ascii")
-}
-
-fn make_synthetic_domain_for_ptm(
-    residues: &[Residue],
-    source: StructureSource,
-    gap_start0: usize,
-) -> ProjectedDomain3d {
-    let angles = vec![(-1.0_f32, -0.8_f32, std::f32::consts::PI); residues.len()];
-    let atoms0: Vec<BackboneResidueAtoms> = synthesize_ideal_backbone(residues, &angles);
-    let mut frame0 =
-        AnchoredTorsionFrame::from_cartesian(residues, &atoms0, None).expect("build torsion frame");
-    frame0.quality_q = vec![85u8; residues.len()];
-    let states_3di = extract_3di_sequence(&atoms0);
-    let len_u16 = u16::try_from(residues.len()).expect("len u16");
-    let resolved_3d = ResolvedSequenceEnsemble3D {
-        source: EnsembleResolutionSource::LinkedStructureVault {
-            chain_id: P3dChainId::new(0).expect("cid"),
-        },
-        structure_source: Some(source),
-        license: None,
-        chain_residues: residues.to_vec(),
-        ensemble: StoredEnsemble3D {
-            state0: frame0,
-            variant_deltas: Vec::new(),
-        },
-        states_3di: Some(states_3di),
-        span: CanonicalSpan0::from_raw(0, len_u16),
-        full_chain_len: Some(len_u16),
-        termini: SequenceTermini::BOTH_INTACT,
-        ref_segments: Vec::new(),
-        seqres_n_lead: 0,
-        seqres_c_tail: 0,
-        mean_plddt: None,
-        mean_b_factor: source.is_experimental().then_some(18.0),
-        resolution_angstroms: source.is_experimental().then_some(1.9),
-        primary_accession: Some("1EMA_A".to_owned()),
-        secondary_accession: None,
-        bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
-    };
-    let template = Arc::new(PrecomputedCluster3d::new(
-        residues.to_vec(),
-        resolved_3d,
-        atoms0,
-    ));
-    let mut construct_to_atom = Vec::with_capacity(residues.len());
-    let mut atom_to_construct = vec![None; residues.len()];
-    for (idx, slot) in atom_to_construct.iter_mut().enumerate() {
-        if idx >= gap_start0 && idx < gap_start0 + 3 {
-            construct_to_atom.push(None);
-        } else {
-            let idx_u16 = u16::try_from(idx).expect("idx u16");
-            construct_to_atom.push(ModelAtomIdx0::new(idx_u16));
-            *slot = ConstructPos0::new(idx_u16);
-        }
-    }
-    ProjectedDomain3d {
-        topology: DomainTopologySpan::Contiguous(
-            ConstructSpan1::from_raw_1based(1, len_u16).expect("span"),
-        ),
-        residue_map: DomainResidueMap::contiguous(0, residues.len()),
-        modality: crate::structural_model::Domain3dModality::classify(&template, false),
-        sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
-        template: Arc::clone(&template),
-        projection: AtomConstructProjection {
-            construct_to_atom,
-            atom_to_construct,
-            is_identity: false,
-            template_gap_runs: Vec::new(),
-        },
-        vetted_cofactor_contacts:
-            crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::default(),
-        vetted_metal_atom_contacts:
-            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::empty(),
-        verified_cofactor_spans: Vec::new(),
-        direct_fes_cys_construct_indices: Vec::new(),
-        provenance_segments: Vec::new(),
-        per_res_hse: Vec::new(),
-    }
 }
 
 fn build_top7_synthetic_rows(top7_seq: &str) -> Vec<(String, u32, String)> {
@@ -340,94 +251,6 @@ fn gap_2_5_synthetic_cluster_provenance_and_stage2_short_circuit() {
     assert!(
         ew_report.chains[0].construct_fitness.is_none(),
         "empty WHERE filter must fail closed with construct_fitness == None"
-    );
-}
-
-#[test]
-fn gap_2_2_gfp_experimental_chromophore_ptm_gap_and_multidomain_discordant_ssot() {
-    // 40-aa GFP-like sequence carrying conserved `SYG` triad at 0-based positions 15..18.
-    let gfp_seq = parse_res("MSKGEELFTGVVPILSYGLVQCFSRYPDHMKQHDFFKSAM");
-    let non_gfp_seq = parse_res("MSKGEELFTGVVPILAAALVQCFSRYPDHMKQHDFFKSAM");
-    let gfp_label = vec![LabeledDomainSpan {
-        span: ConstructSpan1::from_raw_1based(1, 40).expect("span"),
-        family_name: Some("PF01353.24".to_owned()),
-        canonical_len_bounds: None,
-    }];
-    let other_label = vec![LabeledDomainSpan {
-        span: ConstructSpan1::from_raw_1based(1, 40).expect("span"),
-        family_name: Some("PF00001.20".to_owned()),
-        canonical_len_bounds: None,
-    }];
-
-    // (1) Experimental PDB + PF01353 + exact 3-aa interior `SYG` gap -> MUST set flag on 15..18.
-    let exp_dom = make_synthetic_domain_for_ptm(&gfp_seq, StructureSource::WwPdb, 15);
-    let mut exp_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(&exp_dom, &gfp_seq, None, &gfp_label, &mut exp_track);
-    for (offset, entry) in exp_track.entries[15..18].iter().enumerate() {
-        let pos = 15 + offset;
-        assert!(
-            entry.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE),
-            "position {pos} in experimental PF01353 SYG gap must carry COVALENT_PTM_CHROMOPHORE"
-        );
-    }
-    assert!(
-        !exp_track.entries[14]
-            .flags
-            .contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)
-            && !exp_track.entries[18]
-                .flags
-                .contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE),
-        "flanking modeled residues must NOT carry COVALENT_PTM_CHROMOPHORE"
-    );
-
-    // (2) Predicted AlphaFold template with same gap -> MUST NOT set flag.
-    let afdb_dom = make_synthetic_domain_for_ptm(&gfp_seq, StructureSource::AlphaFold3, 15);
-    let mut afdb_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(
-        &afdb_dom,
-        &gfp_seq,
-        None,
-        &gfp_label,
-        &mut afdb_track,
-    );
-    assert!(
-        afdb_track
-            .entries
-            .iter()
-            .all(|e| !e.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)),
-        "predicted AFDB/AF3 models must never trigger experimental chromophore PTM gap flag"
-    );
-
-    // (3) Non-GFP family + non-beta-barrel short template or non-[STG]YG triad -> MUST NOT set flag.
-    let mut non_fam_track = PerResidue3dSiteTrack::empty(gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(
-        &exp_dom,
-        &gfp_seq,
-        None,
-        &other_label,
-        &mut non_fam_track,
-    );
-    assert!(
-        non_fam_track
-            .entries
-            .iter()
-            .all(|e| !e.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)),
-        "non-PF01353 short non-beta-barrel template must not trigger chromophore PTM gap flag"
-    );
-    let mut non_motif_track = PerResidue3dSiteTrack::empty(non_gfp_seq.len());
-    apply_covalent_ptm_chromophore_gap_flags(
-        &exp_dom,
-        &non_gfp_seq,
-        None,
-        &gfp_label,
-        &mut non_motif_track,
-    );
-    assert!(
-        non_motif_track
-            .entries
-            .iter()
-            .all(|e| !e.flags.contains(Site1dFlags::COVALENT_PTM_CHROMOPHORE)),
-        "non-[STG]YG 3-aa gap must not trigger chromophore PTM gap flag"
     );
 }
 

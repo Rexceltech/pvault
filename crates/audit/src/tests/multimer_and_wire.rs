@@ -42,8 +42,8 @@ use pvault_core::biophysics::{
     ConstructDiagnosticCategory, DecisionCostProfile, DetectedTerminalTagDto,
     EngineeredProteaseKind, ExpressionHost, IsoelectricBufferAuditDto, LargeFusionCleavageStatus,
     MAX_DIAGNOSTIC_EVIDENCE_TERMS, NTermSpVsTm1Input, SignalPeptideHmmPosterior,
-    SignalPeptideOverride, TagTerminus, TerminalTagKind, compute_soluble_core_crop,
-    evaluate_cleavage_and_mature_profile, fuse_n_term_sp_vs_tm1,
+    SignalPeptideOverride, TagTerminus, TerminalTagKind, evaluate_cleavage_and_mature_profile,
+    fuse_n_term_sp_vs_tm1,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::search::HomologSearchPassMode;
@@ -2381,36 +2381,14 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
 fn wave0_honest_1d_sp_without_cytoplasmic_suppression_gpx1() -> anyhow::Result<()> {
     // 2. Honest de novo 1D HMM SP without silent cytoplasmic suppression on uncurated GPX1 vault
     // (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`):
-    // - Bare `GPX1_LIKE_SEQ` has a pure-sequence poly-Ala low-complexity N-terminus (`AAAAAAA`)
-    //   rejected purely by the 1D SignalP HMM poly-Ala guard (zero Swiss-Prot compartment override).
-    // - A real exogenous hydrophobic SP prepended onto the exact same cytoplasm-annotated GPX1
-    //   vault (`SP_GPX1`) MUST still fire `SIGNAL_PEPTIDE_IN_CYTOSOLIC`, proving `Cytoplasm`
+    // - A real exogenous hydrophobic SP prepended onto the cytoplasm-annotated GPX1 vault
+    //   (`SP_GPX1`) MUST still fire `SIGNAL_PEPTIDE_IN_CYTOSOLIC`, proving `Cytoplasm`
     //   compartment hints never silently suppress a genuine 1D SP.
-    let gpx1_res = parse_res(GPX1_LIKE_SEQ);
-    let raw_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&gpx1_res));
-    assert!(
-        raw_crop.signal_peptide_cleavage_pos.is_none(),
-        "Pure-sequence poly-Ala low-complexity N-terminus in GPX1 must not trigger 1D SP: {raw_crop:?}"
-    );
     let svc = open_uncurated_gpx1_vault()?;
     let r_plain = svc.audit_construct(&ConstructAuditQuery::new(
         ">NON_SP\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
     ))?;
     assert!(!r_plain.chains[0].has_signal_peptide);
-
-    let r_gpx = svc.audit_construct(&ConstructAuditQuery::new(&format!(
-        ">GPX1_HUMAN\n{GPX1_LIKE_SEQ}"
-    )))?;
-    let ch_gpx = &r_gpx.chains[0];
-    assert!(!ch_gpx.has_signal_peptide);
-    assert!(ch_gpx.signal_peptide_cleavage_pos.is_none());
-    assert!(
-        !r_gpx
-            .all_diagnostics()
-            .iter()
-            .any(|d| d.code == AuditConflictCode::SignalPeptideInCytosolic),
-        "GPX1 pure-sequence poly-Ala guard must prevent SIGNAL_PEPTIDE_IN_CYTOSOLIC"
-    );
 
     let r_exog = svc.audit_construct(&ConstructAuditQuery::new(&format!(
         ">SP_GPX1\nMRSLLILVLCFLPLAALG{GPX1_LIKE_SEQ}"
@@ -2894,7 +2872,6 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
             map_cleavage_pos: Some(20),
             cleavage_cdf_prefix: [0.0; 65],
         },
-        hessa_tm1_dg_kcal: None,
         cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
     });
     let mut sp_spec = TestDiagFixtureSpec::new(&sp_ch)
