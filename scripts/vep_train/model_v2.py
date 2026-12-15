@@ -8183,14 +8183,14 @@ def score_unified_mdi_edit_span(
     wt_cpu = wt.detach().cpu().tolist()
     cands: list[Tensor] = []
     if del_len > 0 and ins_len == 0:
-        lo = max(ds0 - radius, 0)
-        hi = min(de0 + radius + 1, seq_len)
-        if not bool((sw[lo:hi] != 0.0).any().item()):
+        if not bool((sw[ds0 : min(de0 + 1, seq_len)] != 0.0).any().item()):
             return zero
         for delta in range(-radius, radius + 1):
             ds = ds0 + delta
             de = de0 + delta
             if ds < 0 or de > seq_len:
+                continue
+            if not bool((sw[ds : min(de + 1, seq_len)] != 0.0).any().item()):
                 continue
             sub_c = zero
             if delta > 0:
@@ -8208,15 +8208,16 @@ def score_unified_mdi_edit_span(
                         sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
             cands.append(_eval_del_nats_t(ds, de) + sub_c)
     elif ins_len > 0 and del_len == 0:
-        lo = max(ds0 - radius - 1, 0)
-        hi = min(ds0 + radius + 1, seq_len)
-        if not bool((sw[lo:hi] != 0.0).any().item()):
+        if not bool((sw[ds0 - 1 : ds0 + 1] != 0.0).any().item()):
             return zero
         mut_seq = torch.cat([wt[:ds0], ins_t, wt[de0:]], dim=0)
         mut_cpu = mut_seq.detach().cpu().tolist()
         for delta in range(-radius, radius + 1):
             p = ds0 + delta
             if p < 0 or p > seq_len:
+                continue
+            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
+            if not bool((sw[ev_lo:ev_hi] != 0.0).any().item()):
                 continue
             sub_c = zero
             if delta > 0:

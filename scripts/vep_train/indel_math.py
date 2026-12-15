@@ -880,14 +880,14 @@ def score_indel_edit_unified_mdi_numpy(
 
     cand_nats: list[float] = []
     if del_len > 0:
-        lo = max(ds0 - hw, 0)
-        hi = min(de0 + hw + 1, seq_len)
-        if not bool(np.any(sw[lo:hi] != 0.0)):
+        if not bool(np.any(sw[ds0 : min(de0 + 1, seq_len)] != 0.0)):
             return 0.0
         for delta in range(-hw, hw + 1):
             ds = ds0 + delta
             de = de0 + delta
             if ds < 0 or de > seq_len:
+                continue
+            if not bool(np.any(sw[ds : min(de + 1, seq_len)] != 0.0)):
                 continue
             sub_cost_nats = 0.0
             if delta > 0:
@@ -909,14 +909,15 @@ def score_indel_edit_unified_mdi_numpy(
                 + sub_cost_nats
             )
     else:
-        lo = max(ds0 - hw - 1, 0)
-        hi = min(ds0 + hw + 1, seq_len)
-        if not bool(np.any(sw[lo:hi] != 0.0)):
+        if not bool(np.any(sw[ds0 - 1 : ds0 + 1] != 0.0)):
             return 0.0
         mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
         for delta in range(-hw, hw + 1):
             p = ds0 + delta
             if p < 0 or p > seq_len:
+                continue
+            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
+            if not bool(np.any(sw[ev_lo:ev_hi] != 0.0)):
                 continue
             sub_cost_nats = 0.0
             if delta > 0:
@@ -1086,26 +1087,31 @@ def score_fused_indel_edit_unified_mdi_numpy(
             total_nats += _eval_ins_nats(ds0, ins, span_end=de0)
         return float(total_nats / sigma_cal_ref_eff)
 
-    cand_nats: list[float] = []
-    if del_len > 0:
-        lo = max(ds0 - hw, 0)
-        hi = min(de0 + hw + 1, seq_len)
+    def _has_span_ev(ev_lo: int, ev_hi: int) -> bool:
+        if ev_lo >= ev_hi:
+            return False
         has_s3d_ev = (
             s3d_out is not None
             and fused.get("sigma_3d") is not None
-            and bool(np.any(alpha_3d[lo:hi] != 0.0))
+            and bool(np.any(alpha_3d[ev_lo:ev_hi] != 0.0))
         )
         has_evo_ev = (
             evo_out is not None
             and fused.get("sigma_evo") is not None
-            and bool(np.any(beta_evo[lo:hi] != 0.0))
+            and bool(np.any(beta_evo[ev_lo:ev_hi] != 0.0))
         )
-        if not (has_s3d_ev or has_evo_ev):
+        return has_s3d_ev or has_evo_ev
+
+    cand_nats: list[float] = []
+    if del_len > 0:
+        if not _has_span_ev(ds0, min(de0 + 1, seq_len)):
             return 0.0
         for delta in range(-hw, hw + 1):
             ds = ds0 + delta
             de = de0 + delta
             if ds < 0 or de > seq_len:
+                continue
+            if not _has_span_ev(ds, min(de + 1, seq_len)):
                 continue
             sub_cost_nats = 0.0
             if delta > 0:
@@ -1121,24 +1127,15 @@ def score_fused_indel_edit_unified_mdi_numpy(
                     sub_cost_nats += _eval_sub_nats(pos, alt_aa)
             cand_nats.append(_eval_del_nats(ds, de) + sub_cost_nats)
     else:
-        lo = max(ds0 - hw - 1, 0)
-        hi = min(ds0 + hw + 1, seq_len)
-        has_s3d_ev = (
-            s3d_out is not None
-            and fused.get("sigma_3d") is not None
-            and bool(np.any(alpha_3d[lo:hi] != 0.0))
-        )
-        has_evo_ev = (
-            evo_out is not None
-            and fused.get("sigma_evo") is not None
-            and bool(np.any(beta_evo[lo:hi] != 0.0))
-        )
-        if not (has_s3d_ev or has_evo_ev):
+        if not _has_span_ev(ds0 - 1, ds0 + 1):
             return 0.0
         mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
         for delta in range(-hw, hw + 1):
             p = ds0 + delta
             if p < 0 or p > seq_len:
+                continue
+            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
+            if not _has_span_ev(ev_lo, ev_hi):
                 continue
             sub_cost_nats = 0.0
             if delta > 0:

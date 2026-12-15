@@ -3569,3 +3569,57 @@ fn inv_w26_durbin_forward_lse_repeat_multiplicity_scale_neutrality_and_sub_parit
     let mm_hw16 = score_pvvep07_multi_mutant(&fused, &non_repeat_wt, &muts);
     assert_eq!(mm_hw0.to_bits(), mm_hw16.to_bits());
 }
+
+#[test]
+fn inv_w26_partial_coverage_domain_boundary_abstention_and_sign_fidelity() {
+    // Half-modeled protein mimicking an AF2 IDR / unmodeled N-terminal tail:
+    // `[0..20)` unmodeled (`alpha_3d = 0.0, beta_evo = 0.0`), `[20..48)` folded (`alpha_3d = 1.0`).
+    let seq_len = 48usize;
+    let mut wt: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+    // Make `wt[17] == wt[18] == wt[20]` so shifting `[20..21)` into unmodeled `[17..18)` / `[18..19)`
+    // would pay zero shift substitution cost if unmodeled shifts were NOT filtered out!
+    wt[17] = wt[20];
+    wt[18] = wt[20];
+    let mut fused =
+        build_synthetic_durbin_lse_fused(seq_len, &wt, 25.0_f32, [-5.0, -1.5, -5.5, -1.2], 1.0_f32);
+    fused.alpha_3d[..20].fill(0.0);
+    fused.beta_evo.fill(0.0);
+
+    for hw in [0u8, 3, 16] {
+        fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        // Unmodeled deletions and insertions near the domain boundary MUST abstain cleanly (`0.0`).
+        for span in [(17, 18), (18, 19)] {
+            let s = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, span, b"");
+            assert_eq!(
+                s.to_bits(),
+                0.0_f64.to_bits(),
+                "unmodeled deletion {span:?} at hw={hw} must abstain at 0.0, got {s}"
+            );
+        }
+        for pos in [18usize, 19] {
+            let s = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (pos, pos), b"A");
+            assert_eq!(
+                s.to_bits(),
+                0.0_f64.to_bits(),
+                "unmodeled insertion at pos={pos}, hw={hw} must abstain at 0.0, got {s}"
+            );
+        }
+        // Modeled domain-edge deletion `[20..21)` and boundary insertion `ds0 = 20` MUST exclude
+        // unmodeled shifts and remain strictly negative (never flipped positive by phantom `e^0`).
+        let edge_del = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (20, 21), b"");
+        assert!(
+            edge_del < -10.0,
+            "modeled boundary deletion [20..21) at hw={hw} must remain deeply negative, got {edge_del}"
+        );
+        let edge_ins = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (20, 20), b"A");
+        assert!(
+            edge_ins < -1.0,
+            "modeled boundary insertion at ds0=20, hw={hw} must remain negative, got {edge_ins}"
+        );
+    }
+}

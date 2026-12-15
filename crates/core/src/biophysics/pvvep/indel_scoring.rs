@@ -825,6 +825,11 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     }
 
     #[inline]
+    fn has_span_evidence(&self, lo: usize, hi: usize) -> bool {
+        self.has_neural_evidence(lo, hi) || self.has_phys3d_evidence(lo, hi)
+    }
+
+    #[inline]
     fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d {
@@ -906,11 +911,7 @@ fn score_unified_mdi_deletion_marginalized_nats(
     window: RegisterShiftWindow,
 ) -> f64 {
     let l = wt_aa_u8.len();
-    let r = usize::from(window.half_window());
-    let lo_neural = span0.start().saturating_sub(r);
-    let lo_phys3d = span0.start().saturating_sub(r + 1);
-    let hi = (span0.end() + r + 1).min(l);
-    if !views.has_neural_evidence(lo_neural, hi) && !views.has_phys3d_evidence(lo_phys3d, hi) {
+    if !views.has_span_evidence(span0.start(), (span0.end() + 1).min(l)) {
         return 0.0;
     }
     let radius = window.radius_isize();
@@ -920,6 +921,9 @@ fn score_unified_mdi_deletion_marginalized_nats(
         let Some(shifted) = span0.shifted(delta, l) else {
             continue;
         };
+        if !views.has_span_evidence(shifted.start(), (shifted.end() + 1).min(l)) {
+            continue;
+        }
         let sub_cost_nats =
             deletion_register_shift_sub_cost_with(wt_aa_u8, span0, delta, |pos, alt| {
                 views.eval_sub_nats(pos, alt)
@@ -938,10 +942,7 @@ fn score_unified_mdi_insertion_marginalized_nats(
     window: RegisterShiftWindow,
 ) -> f64 {
     let l = wt_aa_u8.len();
-    let r = usize::from(window.half_window());
-    let lo = ds0.saturating_sub(r + 1);
-    let hi = (ds0 + r + 1).min(l);
-    if !views.has_neural_evidence(lo, hi) && !views.has_phys3d_evidence(lo, hi) {
+    if !views.has_span_evidence(ds0 - 1, ds0 + 1) {
         return 0.0;
     }
     let ins_len = ins_ascii.len();
@@ -962,6 +963,16 @@ fn score_unified_mdi_insertion_marginalized_nats(
             continue;
         };
         if p > l {
+            continue;
+        }
+        let (ev_lo, ev_hi) = if p == 0 {
+            (0, 1)
+        } else if p == l {
+            (l - 1, l)
+        } else {
+            (p - 1, p + 1)
+        };
+        if !views.has_span_evidence(ev_lo, ev_hi) {
             continue;
         }
         let sub_cost_nats = insertion_register_shift_sub_cost_with(

@@ -533,3 +533,96 @@ def test_wave26_durbin_forward_log_sum_exp_invariants_and_torch_parity() -> None
         fused=f_zero, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
     )
     assert z_del_1t == 0.0 and z_ins_1t == 0.0 and z_del_fused == 0.0 and z_ins_fused == 0.0
+
+    # 7. Partial-coverage domain boundary (half-modeled IDR `[0..20) = 0.0`, folded `[20..48) = 1.0`):
+    #    unmodeled edits adjacent to folded domain abstain at exact `0.0`, and modeled boundary edits
+    #    exclude unmodeled shifts across NumPy (single + fused) and PyTorch.
+    wt_pc = wt.copy()
+    wt_pc[17] = wt_pc[20]
+    wt_pc[18] = wt_pc[20]
+    t3d_pc = _make_tower(wt_pc)
+    sw_pc = np.ones(seq_len, dtype=np.float32)
+    sw_pc[:20] = 0.0
+    f_pc = dict(fused_base)
+    f_pc["alpha_3d"] = sw_pc
+    for hw in (0, 3, 16):
+        for ds, de in ((17, 18), (18, 19)):
+            s1 = score_indel_edit_unified_mdi_numpy(
+                wt_aa=wt_pc, del_start=ds, del_end=de, ins_aa=np.zeros(0, dtype=np.int64),
+                h_i=t3d_pc["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+                indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+                site_weights=sw_pc, indel_reg_half_win=hw,
+            )
+            sf = score_fused_indel_edit_unified_mdi_numpy(
+                wt_aa=wt_pc, del_start=ds, del_end=de, ins_aa=np.zeros(0, dtype=np.int64),
+                fused=f_pc, s3d_out=t3d_pc, evo_out=None, indel_reg_half_win=hw,
+            )
+            sp = float(
+                score_unified_mdi_edit_span(
+                    wt_aa=torch.from_numpy(wt_pc), del_start=ds, del_end=de,
+                    ins_aa=np.zeros(0, dtype=np.int64), h_i=torch.from_numpy(t3d_pc["h_i"]),
+                    j_ij=torch.from_numpy(j_ij), nbr_idx=torch.from_numpy(nbr_idx),
+                    edge_mask=torch.from_numpy(edge_mask), indel_hmm_logits=torch.from_numpy(hmm),
+                    ins_aa_logits=torch.from_numpy(ins_l), sigma=1.0,
+                    site_weights=torch.from_numpy(sw_pc), indel_reg_half_win=hw,
+                ).item()
+            )
+            assert s1 == 0.0 and sf == 0.0 and sp == 0.0
+        for pos in (18, 19):
+            s1 = score_indel_edit_unified_mdi_numpy(
+                wt_aa=wt_pc, del_start=pos, del_end=pos, ins_aa=ins_arr,
+                h_i=t3d_pc["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+                indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+                site_weights=sw_pc, indel_reg_half_win=hw,
+            )
+            sf = score_fused_indel_edit_unified_mdi_numpy(
+                wt_aa=wt_pc, del_start=pos, del_end=pos, ins_aa=ins_arr,
+                fused=f_pc, s3d_out=t3d_pc, evo_out=None, indel_reg_half_win=hw,
+            )
+            sp = float(
+                score_unified_mdi_edit_span(
+                    wt_aa=torch.from_numpy(wt_pc), del_start=pos, del_end=pos,
+                    ins_aa=ins_arr, h_i=torch.from_numpy(t3d_pc["h_i"]),
+                    j_ij=torch.from_numpy(j_ij), nbr_idx=torch.from_numpy(nbr_idx),
+                    edge_mask=torch.from_numpy(edge_mask), indel_hmm_logits=torch.from_numpy(hmm),
+                    ins_aa_logits=torch.from_numpy(ins_l), sigma=1.0,
+                    site_weights=torch.from_numpy(sw_pc), indel_reg_half_win=hw,
+                ).item()
+            )
+            assert s1 == 0.0 and sf == 0.0 and sp == 0.0
+        edge_del_1 = score_indel_edit_unified_mdi_numpy(
+            wt_aa=wt_pc, del_start=20, del_end=21, ins_aa=np.zeros(0, dtype=np.int64),
+            h_i=t3d_pc["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+            indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+            site_weights=sw_pc, indel_reg_half_win=hw,
+        )
+        edge_del_f = score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt_pc, del_start=20, del_end=21, ins_aa=np.zeros(0, dtype=np.int64),
+            fused=f_pc, s3d_out=t3d_pc, evo_out=None, indel_reg_half_win=hw,
+        )
+        edge_del_p = float(
+            score_unified_mdi_edit_span(
+                wt_aa=torch.from_numpy(wt_pc), del_start=20, del_end=21,
+                ins_aa=np.zeros(0, dtype=np.int64), h_i=torch.from_numpy(t3d_pc["h_i"]),
+                j_ij=torch.from_numpy(j_ij), nbr_idx=torch.from_numpy(nbr_idx),
+                edge_mask=torch.from_numpy(edge_mask), indel_hmm_logits=torch.from_numpy(hmm),
+                ins_aa_logits=torch.from_numpy(ins_l), sigma=1.0,
+                site_weights=torch.from_numpy(sw_pc), indel_reg_half_win=hw,
+            ).item()
+        )
+        assert edge_del_1 < -10.0 and abs(edge_del_1 - edge_del_f) < 1e-6 and abs(edge_del_1 - edge_del_p) < 1e-6
+        edge_ins_f = score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt_pc, del_start=20, del_end=20, ins_aa=ins_arr,
+            fused=f_pc, s3d_out=t3d_pc, evo_out=None, indel_reg_half_win=hw,
+        )
+        edge_ins_p = float(
+            score_unified_mdi_edit_span(
+                wt_aa=torch.from_numpy(wt_pc), del_start=20, del_end=20,
+                ins_aa=ins_arr, h_i=torch.from_numpy(t3d_pc["h_i"]),
+                j_ij=torch.from_numpy(j_ij), nbr_idx=torch.from_numpy(nbr_idx),
+                edge_mask=torch.from_numpy(edge_mask), indel_hmm_logits=torch.from_numpy(hmm),
+                ins_aa_logits=torch.from_numpy(ins_l), sigma=1.0,
+                site_weights=torch.from_numpy(sw_pc), indel_reg_half_win=hw,
+            ).item()
+        )
+        assert edge_ins_f < -1.0 and abs(edge_ins_f - edge_ins_p) < 1e-6
