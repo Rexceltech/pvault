@@ -1012,7 +1012,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         )
         ins_part = float(
             score_unified_mdi_insertion(
-                cond_t, hmm_t, ins_t, wt_t, sigma, 5, np.array([2], dtype=np.int64), site_weights=sw_t
+                cond_t, hmm_t, ins_t, wt_t, sigma, 5, np.array([2], dtype=np.int64), span_end=8, site_weights=sw_t
             ).item()
         )
         delins_tot = score_pvvep07_indel_edit_unified_mdi_numpy(
@@ -1468,10 +1468,25 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             )
             self.assertLessEqual(abs(v_np - v_pt), 5.0e-5)
 
-        # Dual-tower fused UnifiedMdi pure deletion with half_win=2 vs explicit single-LME formula
-        beta, radius = 0.5, 2
+        # Dual-tower fused UnifiedMdi pure deletion with half_win=2 vs explicit physical-nat beta=1.0 LME
+        from vep_train.indel_math import (
+            fused_sigma_cal_ref_nats_numpy,
+            score_tower_deletion_span_unified_mdi_nats_numpy,
+        )
+
+        radius = 2
         ds0, de0 = 5, 7
-        cands = []
+        sig_cal_ref = fused_sigma_cal_ref_nats_numpy(
+            {
+                "alpha_3d": alpha_3d,
+                "beta_evo": beta_evo,
+                "sigma_3d": float(t3d["sigma"]),  # type: ignore[arg-type]
+                "sigma_evo": float(tevo["sigma"]),  # type: ignore[arg-type]
+            }
+        )
+        c3_mat = np.asarray(t3d["cond_logits"], dtype=np.float64)
+        ce_mat = np.asarray(tevo["cond_logits"], dtype=np.float64)
+        cands_nats = []
         for delta in range(-radius, radius + 1):
             ds, de = ds0 + delta, de0 + delta
             if ds < 0 or de > seq_len:
@@ -1481,40 +1496,42 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                 for t in range(delta):
                     pos, alt = ds0 + t, int(wt[de0 + t])
                     if int(wt[pos]) != alt:
-                        sub_c += float(fused_de[pos, alt])
+                        sub_c += float(alpha_3d[pos]) * (c3_mat[pos, alt] - c3_mat[pos, int(wt[pos])])
+                        sub_c += float(beta_evo[pos]) * (ce_mat[pos, alt] - ce_mat[pos, int(wt[pos])])
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos, alt = de0 - k_sh + t, int(wt[ds0 - k_sh + t])
                     if int(wt[pos]) != alt:
-                        sub_c += float(fused_de[pos, alt])
-            sc3 = _score_pvvep07_tower_deletion_span_unified_mdi(
+                        sub_c += float(alpha_3d[pos]) * (c3_mat[pos, alt] - c3_mat[pos, int(wt[pos])])
+                        sub_c += float(beta_evo[pos]) * (ce_mat[pos, alt] - ce_mat[pos, int(wt[pos])])
+            sc3 = score_tower_deletion_span_unified_mdi_nats_numpy(
                 t3d["cond_logits"], t3d["j_ij"], nbr_idx, edge_mask, t3d["indel_hmm_logits"],  # type: ignore[arg-type]
-                alpha_3d, wt, float(t3d["sigma"]), ds, de,  # type: ignore[arg-type]
+                alpha_3d, wt, ds, de,  # type: ignore[arg-type]
             )
-            sce = _score_pvvep07_tower_deletion_span_unified_mdi(
+            sce = score_tower_deletion_span_unified_mdi_nats_numpy(
                 tevo["cond_logits"], tevo["j_ij"], nbr_idx, edge_mask, tevo["indel_hmm_logits"],  # type: ignore[arg-type]
-                beta_evo, wt, float(tevo["sigma"]), ds, de,  # type: ignore[arg-type]
+                beta_evo, wt, ds, de,  # type: ignore[arg-type]
                 hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
             )
-            cands.append(sc3 + sce + sub_c)
-        arr = np.asarray(cands, dtype=np.float64)
-        mx = float(np.max(beta * arr))
-        ref_fused_del = (mx + math.log(float(np.mean(np.exp(beta * arr - mx))))) / beta
+            cands_nats.append(sc3 + sce + sub_c)
+        arr = np.asarray(cands_nats, dtype=np.float64)
+        mx = float(np.max(arr))
+        ref_fused_del = (mx + math.log(float(np.mean(np.exp(arr - mx))))) / sig_cal_ref
         got_fused_del = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
             fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
-            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=radius,
+            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=0.5, indel_reg_half_win=radius,
         )
         self.assertAlmostEqual(got_fused_del, ref_fused_del, places=12)
 
-        # half_win == 0 matches exact unshifted sum of both towers
+        # half_win == 0 matches exact unshifted sum of both towers / sigma_cal_ref
         got_unshifted = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
             fused_single_de=fused_de, alpha_3d=alpha_3d, beta_evo=beta_evo,
-            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=beta, indel_reg_half_win=0,
+            s3d_tower=t3d, evo_tower=tevo, indel_reg_beta=0.5, indel_reg_half_win=0,
         )
-        self.assertAlmostEqual(got_unshifted, cands[radius], places=12)
+        self.assertAlmostEqual(got_unshifted, cands_nats[radius] / sig_cal_ref, places=12)
 
     def test_inv_w1_potts_state_1_pillar_nn_scale_multi_mutant_and_equal_len_indel_parity(self) -> None:
         from vep_train.export_pvvep import (

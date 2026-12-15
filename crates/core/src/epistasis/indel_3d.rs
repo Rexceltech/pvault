@@ -1,16 +1,20 @@
-//! Physics-Grounded 3D-Aware Indel Scoring & Boltzmann Register Marginalization
+//! Physics-Inspired Parameterized 3D Structural Indel Prior & Boltzmann Register Marginalization
 //! (`pvault_core::epistasis::indel_3d`, `INV-INDEL-3D-PHYSICS-1`).
 //!
-//! Combines four peer-reviewed structural physics terms in base-2 bits (all strictly `<= 0.0`):
+//! Combines experimental physicochemical reference tables with empirically parameterized 3D
+//! structural prior weights in base-2 bits (all strictly `<= 0.0`):
 //! - **Term A** (*Engh & Huber 1991*): $C_\alpha$ backbone closure strain vs. `3.80 Å` trans-peptide
-//!   contour across unbroken `chain_seg_id` segments strictly inside the active envelope.
+//!   contour across unbroken `chain_seg_id` segments strictly inside the active envelope, scaled by
+//!   an empirical closure weight (`INDEL_3D_CLOSURE_BITS_PER_A`).
 //! - **Term B** (*Pascarella & Argos 1992*; *Benner et al. 1993*; *Tsuboyama et al. 2023*):
-//!   break-aware Kabsch–Sander DSSP secondary-structure interior vs. cap vs. turn/loop log-odds.
+//!   break-aware Kabsch–Sander DSSP secondary-structure interior vs. cap vs. turn/loop empirical
+//!   prior penalties and affine extension factors.
 //! - **Term C** (*Eriksson et al. 1992*; *Zamyatnin 1972* / *Richards 1974*; *Pace & Scholtz 1998*;
-//!   *Hamelryck 2005*; *Mezei 2003*; *Dutton et al. 2024*): burial-weighted cavity volume and
-//!   optional `PVVEP07` `Struct3d` Shannon structural constraint `I_3D(a)` in `[0, log2(20)]`
-//!   for deletions; steric buried volume, buried charge desolvation, and Pace–Scholtz helix/sheet
-//!   breaker disruption over the actual inserted residue slice for insertions.
+//!   *Hamelryck 2005*; *Mezei 2003*; *Dutton et al. 2024*): experimental Zamyatnin/Richards residue
+//!   volumes and Pace–Scholtz (1998) $\alpha$-helix propensity $\Delta\Delta G / RT$ combined with
+//!   empirically parameterized burial-weighted cavity, steric, charge-desolvation, and
+//!   sheet-proline prior scales (plus optional `PVVEP07` `Struct3d` Shannon structural constraint
+//!   `I_3D(a)` in `[0, log2(20)]` on analytical paths).
 //! - **Term D** (*Hopf et al. 2017*; *Rost 1999*; *Jumper et al. 2021*): single-count per-site
 //!   precision fusion `w_3D(c) = c_3D(a_c) / (1 + r_MSA)` with run-level
 //!   monotone affine gap-open weighting and universal Boltzmann Log-Mean-Exp register
@@ -1557,6 +1561,16 @@ fn score_pure_3d_ins_phys_nats(
     w_junc * (ss_nats + chem_nats).min(0.0)
 }
 
+/// Evaluates the parameterized 3D biophysical structural indel prior in natural log units (`<= 0.0`).
+///
+/// Combines experimental physicochemical reference values—Pace & Scholtz (1998) $\alpha$-helix
+/// destabilization propensities ($\Delta\Delta G_{\text{helix}} / RT$ at `298.15 K`) and
+/// Zamyatnin (1972) / Richards (1974) amino-acid residue volumes—with empirically parameterized
+/// 3D structural prior weights for $C_\alpha$ backbone closure strain (`3.80 Å` Engh–Huber
+/// contour), DSSP interior/cap/turn/loop classes, buried cavity volume, steric insertion clash,
+/// buried charge desolvation, and sheet-interior proline disruption.
+///
+/// Abstains (`0.0`) on WT identity, equal-length substitutions, and pure terminal insertions.
 #[must_use]
 pub fn score_pure_3d_indel_phys_nats(
     wt_residues: &[Residue],

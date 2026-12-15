@@ -1037,8 +1037,24 @@ fn score_single_indel_in_potts(
         r_msa,
         eval.analytical_3d,
     );
+    // `INV-W25-HYBRIDS2-UNIT-PARITY-4`: `V7` `score_pvvep07_indel_edit_with_mode` returns
+    // unit-RMS z-units (`INV-V72-CROSS-GENE-UNIT-RMS-1`), whereas `LN_2 * analytical_bits` is in
+    // true physical nats. Convert analytical nats into unit-RMS z-units by dividing by
+    // `sigma_cal_ref_nats` so both terms share exact dimensions (and multiplying by
+    // `fused.scale_bits()` matches `pvault-audit` wire bits identically). `V1` is already in raw nats.
+    let analytical_scale = match eval.output {
+        WindowNeuralOutput::V7(fused) => {
+            1.0_f64
+                / fused
+                    .sigma_cal_ref_nats()
+                    .max(f64::from(fused.rms_min_scale))
+        }
+        WindowNeuralOutput::V1(_) => 1.0_f64,
+    };
     let score_hybrid = score_potts_nats
-        + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * (core::f64::consts::LN_2 * analytical_bits);
+        + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT
+            * (core::f64::consts::LN_2 * analytical_bits)
+            * analytical_scale;
     score_hybrid.is_finite().then_some(score_hybrid)
 }
 

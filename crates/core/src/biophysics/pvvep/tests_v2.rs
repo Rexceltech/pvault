@@ -1914,8 +1914,9 @@ fn boltzmann_lme_ref(cands: &[f64], beta: f64) -> f64 {
 #[test]
 fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
     use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
-    use super::kernel_v2::score_pvvep07_single_mutant;
-    use super::types::{IndelRegisterPolicy, Pvvep07DefaultIndelMode};
+    use super::types::{
+        IndelRegisterPolicy, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS, Pvvep07DefaultIndelMode,
+    };
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         evo_use_gauss_dca_skip: true,
@@ -1935,42 +1936,39 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
         half_window: 0,
         beta: 0.5,
     };
-    let sde = score_pvvep07_single_mutant(&fused_reg);
-    let beta = 0.5_f64;
+    let sig_cal = fused_reg.sigma_cal_ref_nats();
+    let beta_phys = PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS;
 
-    // 1. Deletion marginalization (`delta in -2..=2`).
+    // 1. Deletion marginalization (`delta in -2..=2`) in calibrated physical nats at `beta = 1.0`.
     let (ds0, de0) = (8usize, 11usize);
     let got_del =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (ds0, de0), b"");
-    let del_cands: Vec<f64> = (-2isize..=2)
+    let del_cands_nats: Vec<f64> = (-2isize..=2)
         .map(|delta| {
             let (ds, de) = (
                 ds0.checked_add_signed(delta).expect("ds"),
                 de0.checked_add_signed(delta).expect("de"),
             );
-            let sub: f64 = if delta > 0 {
-                (0..usize::try_from(delta).unwrap_or(0))
-                    .map(|t| f64::from(sde[ds0 + t][usize::from(fix.wt_aa[de0 + t])]))
-                    .sum()
-            } else {
-                let k = usize::try_from(-delta).unwrap_or(0);
-                (0..k)
-                    .map(|t| f64::from(sde[de0 - k + t][usize::from(fix.wt_aa[ds0 - k + t])]))
-                    .sum()
-            };
-            score_pvvep07_indel_edit_span_unified_mdi(&fused_hw0, &fix.wt_aa, (ds, de), b"") + sub
+            let sub_nats = ref_del_shift_sub_cost_nats(&fused_reg, &fix.wt_aa, ds0, de0, delta);
+            score_pvvep07_indel_edit_span_unified_mdi(&fused_hw0, &fix.wt_aa, (ds, de), b"")
+                * sig_cal
+                + sub_nats
         })
         .collect();
-    let exp_del = boltzmann_lme_ref(&del_cands, beta);
+    let exp_del = boltzmann_lme_ref(&del_cands_nats, beta_phys) / sig_cal;
     assert!(
         (got_del - exp_del).abs() < 1e-11,
         "del: got={got_del} exp={exp_del}"
     );
-    let d_min = del_cands.iter().copied().fold(f64::INFINITY, f64::min);
-    let d_max = del_cands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let d_min = del_cands_nats.iter().copied().fold(f64::INFINITY, f64::min) / sig_cal;
+    let d_max = del_cands_nats
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        / sig_cal;
     assert!(got_del >= d_min - 1e-12 && got_del <= d_max + 1e-12);
 
-    // 2. Insertion marginalization (`delta in -2..=2`).
+    // 2. Insertion marginalization (`delta in -2..=2`) in calibrated physical nats at `beta = 1.0`.
     let ins_ascii = b"GW";
     let got_ins =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (10, 10), ins_ascii);
@@ -1982,28 +1980,21 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
         .iter()
         .map(|&ch| crate::types::Residue::from_ascii(ch).expect("aa").as_u8())
         .collect();
-    let ins_cands: Vec<f64> = (-2isize..=2)
+    let ins_cands_nats: Vec<f64> = (-2isize..=2)
         .map(|delta| {
             let p = 10usize.checked_add_signed(delta).expect("p");
-            let sub: f64 = if delta > 0 {
-                (0..usize::try_from(delta).unwrap_or(0))
-                    .map(|t| f64::from(sde[10 + t][usize::from(mut_aa[10 + t])]))
-                    .sum()
-            } else {
-                let k = usize::try_from(-delta).unwrap_or(0);
-                (0..k)
-                    .map(|t| f64::from(sde[10 - k + t][usize::from(mut_aa[10 - k + 2 + t])]))
-                    .sum()
-            };
+            let sub_nats =
+                ref_ins_shift_sub_cost_nats(&fused_reg, &fix.wt_aa, &mut_aa, 10, 2, delta);
             score_pvvep07_indel_edit_span_unified_mdi(
                 &fused_hw0,
                 &fix.wt_aa,
                 (p, p),
                 &mut_ascii[p..p + 2],
-            ) + sub
+            ) * sig_cal
+                + sub_nats
         })
         .collect();
-    let exp_ins = boltzmann_lme_ref(&ins_cands, beta);
+    let exp_ins = boltzmann_lme_ref(&ins_cands_nats, beta_phys) / sig_cal;
     assert!(
         (got_ins - exp_ins).abs() < 1e-11,
         "ins: got={got_ins} exp={exp_ins}"
@@ -2708,9 +2699,32 @@ fn build_helix_loop_3d_sites(
         .collect()
 }
 
-fn ref_del_shift_sub_cost(
+fn ref_tower_sub_nats(fused: &Pvvep07FusedOutput, wt_aa: &[u8], pos: usize, alt: usize) -> f64 {
+    let wt = usize::from(wt_aa[pos]);
+    if alt >= 20 || wt >= 20 || wt == alt {
+        return 0.0;
+    }
+    let mut sc = 0.0_f64;
+    if let Some(cond) = fused.struct3d_cond_logits.as_deref()
+        && fused.sigma_3d.is_some()
+    {
+        sc += f64::from(fused.alpha_3d[pos])
+            * (f64::from(cond[pos][alt]) - f64::from(cond[pos][wt]))
+            / f64::from(fused.s3d_potts_temp);
+    }
+    if let Some(cond) = fused.evo_cond_logits.as_deref()
+        && fused.sigma_evo.is_some()
+    {
+        sc += f64::from(fused.beta_evo[pos])
+            * (f64::from(cond[pos][alt]) - f64::from(cond[pos][wt]))
+            / f64::from(fused.evo_potts_temp);
+    }
+    sc
+}
+
+fn ref_del_shift_sub_cost_nats(
+    fused: &Pvvep07FusedOutput,
     wt_aa: &[u8],
-    single_de: &[[f32; NUM_AA_CHANNELS]],
     ds0: usize,
     de0: usize,
     delta: isize,
@@ -2718,23 +2732,47 @@ fn ref_del_shift_sub_cost(
     let mut sub_cost = 0.0_f64;
     if delta > 0 {
         for t in 0..delta.cast_unsigned() {
-            let pos = ds0 + t;
-            let alt = usize::from(wt_aa[de0 + t]);
-            if alt < 20 && usize::from(wt_aa[pos]) != alt {
-                sub_cost += f64::from(single_de[pos][alt]);
-            }
+            sub_cost += ref_tower_sub_nats(fused, wt_aa, ds0 + t, usize::from(wt_aa[de0 + t]));
         }
     } else if delta < 0 {
         let k_sh = (-delta).cast_unsigned();
         for t in 0..k_sh {
-            let pos = de0 - k_sh + t;
-            let alt = usize::from(wt_aa[ds0 - k_sh + t]);
-            if alt < 20 && usize::from(wt_aa[pos]) != alt {
-                sub_cost += f64::from(single_de[pos][alt]);
-            }
+            sub_cost += ref_tower_sub_nats(
+                fused,
+                wt_aa,
+                de0 - k_sh + t,
+                usize::from(wt_aa[ds0 - k_sh + t]),
+            );
         }
     }
     sub_cost
+}
+
+fn ref_ins_shift_sub_cost_nats(
+    fused: &Pvvep07FusedOutput,
+    wt_aa: &[u8],
+    mut_aa: &[u8],
+    ds0: usize,
+    ins_len: usize,
+    delta: isize,
+) -> f64 {
+    if delta > 0 {
+        (0..delta.cast_unsigned())
+            .map(|t| ref_tower_sub_nats(fused, wt_aa, ds0 + t, usize::from(mut_aa[ds0 + t])))
+            .sum()
+    } else {
+        let k = (-delta).cast_unsigned();
+        (0..k)
+            .map(|t| {
+                ref_tower_sub_nats(
+                    fused,
+                    wt_aa,
+                    ds0 - k + t,
+                    usize::from(mut_aa[ds0 - k + ins_len + t]),
+                )
+            })
+            .sum()
+    }
 }
 
 #[test]
@@ -2815,18 +2853,27 @@ fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
             < 1e-12
     );
 
-    // 3. Exact identity with manual Boltzmann LogMeanExp over `delta in -2..=2` + boundary relief.
-    let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
-    let del_cands: Vec<f64> = (-2isize..=2isize)
+    // 3. Exact identity with manual physical-nat Boltzmann LogMeanExp (`beta = 1.0 nat^-1`)
+    //    over `delta in -2..=2`, divided once by `sigma_cal_ref_nats`, + boundary relief.
+    let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
+    let sig_cal = fused.sigma_cal_ref_nats();
+    let del_cands_nats: Vec<f64> = (-2isize..=2isize)
         .map(|delta| {
             let ds = (7isize + delta).cast_unsigned();
-            umdi(&fused_hw0, &fix.wt_aa, (ds, ds + 1), b"")
-                + p3d_at((ds, ds + 1), &[])
-                + ref_del_shift_sub_cost(&fix.wt_aa, &fused.fused_single_de, 7, 8, delta)
+            umdi(&fused_hw0, &fix.wt_aa, (ds, ds + 1), b"") * sig_cal
+                + f64::from(fused.fusion_indel_phys3d_alpha)
+                    * score_pure_3d_indel_phys_nats(
+                        &wt_residues,
+                        (ds, ds + 1),
+                        &[],
+                        &bundle,
+                        &fused.alpha_3d,
+                    )
+                + ref_del_shift_sub_cost_nats(&fused, &fix.wt_aa, 7, 8, delta)
         })
         .collect();
     let del_boltz = umdi3d(&fused, &fix.wt_aa, (7, 8), b"", p3d);
-    assert!((del_boltz - window.marginalize_f64(&del_cands)).abs() < 1e-12);
+    assert!((del_boltz - window.marginalize_f64(&del_cands_nats) / sig_cal).abs() < 1e-12);
     assert!(del_boltz > umdi(&fused, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[]) + 0.1);
 
     // 4. Insertion Boltzmann+3D relaxes boundary Proline insertion & mixed delins matches anchors.
@@ -3145,4 +3192,238 @@ fn inv_v72_unified_mdi_mixed_delins_terminal_and_surviving_flank_parity() {
     let delins_nonzero_right_flank =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"A");
     assert_ne!(delins_nonzero_right_flank.to_bits(), del_only.to_bits());
+}
+
+#[test]
+fn inv_w25_insertion_emission_bounded_uniform_log_odds() {
+    use super::indel_scoring::{
+        IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi,
+        score_pvvep07_indel_edit_span_with_mode,
+    };
+
+    let buf = build_non_unit_temp_v72_view(1.0, 1.0, 2501);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid buf");
+    let fix = SyntheticV5Fixture::new(20, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let mut inp = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    inp.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+    let mut fused = infer_pvvep07(&view, &inp, &fix.wt_aa, &mut scratch).expect("s3d fused");
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    fused.sigma_3d = Some(1.0_f32);
+    fused.alpha_3d = vec![1.0_f32; fix.seq_len];
+
+    // Sharp constrained `ins_aa_logits`: [0.0, -10.0, ..., -10.0] (previously exploded to ~+9.5 nats!)
+    let mut sharp = [-10.0_f32; NUM_AA_CHANNELS];
+    sharp[0] = 0.0_f32; // Ala favored strongly
+    let tower = fused.struct3d.as_mut().expect("s3d tower");
+    tower.indel_hmm_logits.fill([0.0; 4]);
+    tower.ins_aa_logits.fill(sharp);
+    tower.h_i.fill([0.0; NUM_AA_CHANNELS]);
+    tower.j_ij.fill(0.0);
+    fused.struct3d_cond_logits = Some(vec![[0.0_f32; NUM_AA_CHANNELS]; fix.seq_len]);
+
+    let ln20 = (NUM_AA_CHANNELS as f64).ln();
+    let sx0 = IndelTransitionSimplex::from_raw_logits([0.0; 4]);
+    let trans_1 = sx0.ins_span_log_odds(1);
+
+    // 1. UnifiedMdi: per-residue emission log-odds strictly <= ln(20) (~2.9957 nats), never ~+9.5.
+    let umdi_a = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (10, 10), b"A");
+    let emit_umdi_a = umdi_a - trans_1;
+    assert!(
+        emit_umdi_a <= ln20 + 1e-12 && emit_umdi_a > ln20 - 1e-3,
+        "UnifiedMdi sharp ins emission must be bounded <= ln(20)={ln20:.6}, got {emit_umdi_a:.6}"
+    );
+    let umdi_c = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (10, 10), b"C");
+    let emit_umdi_c = umdi_c - trans_1;
+    assert!(
+        emit_umdi_c < -6.0 && emit_umdi_c > -8.0,
+        "UnifiedMdi disfavored AA emission must equal -10 + ln(20) ~= -7.004, got {emit_umdi_c:.6}"
+    );
+
+    // 2. Legacy S2 PurePotts: same exact bounded uniform log-odds <= ln(20).
+    let s2_a = score_pvvep07_indel_edit_span_with_mode(
+        &fused,
+        &fix.wt_aa,
+        (10, 10),
+        b"A",
+        Pvvep07DefaultIndelMode::PurePotts,
+    );
+    let s2_trans_1 = 2.0 * super::kernel::log_sigmoid_f64(0.0);
+    let emit_s2_a = s2_a - s2_trans_1;
+    assert!(
+        emit_s2_a <= ln20 + 1e-12 && emit_s2_a > ln20 - 1e-3,
+        "S2 sharp ins emission must be bounded <= ln(20)={ln20:.6}, got {emit_s2_a:.6}"
+    );
+
+    // 3. Uniform logits -> exact 0.0 emission log-odds.
+    fused
+        .struct3d
+        .as_mut()
+        .expect("s3d tower")
+        .ins_aa_logits
+        .fill([0.0; NUM_AA_CHANNELS]);
+    let umdi_unif = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (10, 10), b"A");
+    assert!((umdi_unif - trans_1).abs() < 1e-12);
+}
+
+#[test]
+fn inv_w25_unified_mdi_physical_nat_homogeneity_and_repeat_shift_invariance() {
+    use super::indel_scoring::{RegisterShiftWindow, score_pvvep07_indel_edit_span_unified_mdi};
+
+    // Intentionally mismatched sigma_3d / T_3d (= 4.0 / 1.3 ~= 3.077) vs sigma_evo / T_evo (= 0.6 / 2.25 ~= 0.267).
+    const SIGMA_3D: f32 = 4.0;
+    const T_3D: f32 = 1.3;
+    const SIGMA_EVO: f32 = 0.6;
+    const T_EVO: f32 = 2.25;
+
+    let buf = build_non_unit_temp_v72_view(T_3D, T_EVO, 2502);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid buf");
+    let mut fix = SyntheticV5Fixture::new(24, 4);
+    // Degenerate homopolymer repeat `AAAA` at indices 8..12.
+    fix.wt_aa[8..12].fill(Residue::A.as_u8());
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let mut scratch = Pvvep07Scratch::new();
+    let mut fused = infer_pvvep07(&view, &inp, &fix.wt_aa, &mut scratch).expect("dual fused");
+    fused.sigma_3d = Some(SIGMA_3D);
+    fused.sigma_evo = Some(SIGMA_EVO);
+    fused.alpha_3d = vec![0.45_f32; fix.seq_len];
+    fused.beta_evo = vec![0.55_f32; fix.seq_len];
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 2,
+        beta: 0.5,
+    };
+
+    // 1. Contaminating `fused_single_de` (simulating `struct_physics`/`GEMME` or `1/sigma_t` scale
+    //    drift) MUST have zero effect on `UnifiedMdi` deletion/insertion marginalization while still
+    //    preserving exact substitution scoring on equal-length replacements.
+    let mut fused_perturbed = fused.clone();
+    for row in &mut fused_perturbed.fused_single_de {
+        for v in row.iter_mut() {
+            *v += 7.5_f32;
+        }
+    }
+    let del_clean = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (5, 6), b"");
+    let del_pert =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused_perturbed, &fix.wt_aa, (5, 6), b"");
+    assert_eq!(
+        del_clean.to_bits(),
+        del_pert.to_bits(),
+        "UnifiedMdi deletion shift sub_cost must use calibrated tower cond/T_t, not fused_single_de"
+    );
+    let ins_clean = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (6, 6), b"GP");
+    let ins_pert =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused_perturbed, &fix.wt_aa, (6, 6), b"GP");
+    assert_eq!(
+        ins_clean.to_bits(),
+        ins_pert.to_bits(),
+        "UnifiedMdi insertion shift sub_cost must use calibrated tower cond/T_t, not fused_single_de"
+    );
+    // Equal-length substitution still delegates directly to `score_pvvep07_multi_mutant` (`fused_single_de`).
+    let alt_aa = (usize::from(fix.wt_aa[5]) + 1) % 20;
+    let alt_byte = [AA_BYTES[alt_aa]];
+    let sub_clean =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused, &fix.wt_aa, (5, 6), &alt_byte);
+    let sub_mm = score_pvvep07_multi_mutant(
+        &fused,
+        &fix.wt_aa,
+        &[(5, u8::try_from(alt_aa).unwrap_or(0))],
+    );
+    assert_eq!(sub_clean.to_bits(), sub_mm.to_bits());
+
+    // 2. Exact nat-scale additivity (`delta_e_nats / sigma_cal_ref_nats`) against manual physical-nat LME.
+    let mut fused_hw0 = fused.clone();
+    fused_hw0.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let sig_cal = fused.sigma_cal_ref_nats();
+    let win = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
+    let manual_cands: Vec<f64> = (-2isize..=2isize)
+        .map(|delta| {
+            let ds = (5isize + delta).cast_unsigned();
+            score_pvvep07_indel_edit_span_unified_mdi(&fused_hw0, &fix.wt_aa, (ds, ds + 1), b"")
+                * sig_cal
+                + ref_del_shift_sub_cost_nats(&fused, &fix.wt_aa, 5, 6, delta)
+        })
+        .collect();
+    let expected = win.marginalize_f64(&manual_cands) / sig_cal;
+    assert!((del_clean - expected).abs() < 1e-12);
+
+    // 3. Exact shift invariance on degenerate homopolymer repeat `AAAA` when span shifts stay inside
+    //    the identical repeat (`half_window = 1`, uniform HMM/cond across repeat sites 8..12).
+    let mut rep = fused.clone();
+    rep.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 1,
+        beta: 0.5,
+    };
+    for t in [rep.struct3d.as_mut(), rep.evo.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        t.indel_hmm_logits.fill([-1.2, -0.4, -1.5, -0.6]);
+        t.j_ij.fill(0.0);
+        t.hopfield = None;
+    }
+    let mut uniform_cond = vec![[0.0_f32; NUM_AA_CHANNELS]; fix.seq_len];
+    for row in &mut uniform_cond {
+        row[usize::from(Residue::A.as_u8())] = 3.2_f32;
+    }
+    rep.struct3d_cond_logits = Some(uniform_cond.clone());
+    rep.evo_cond_logits = Some(uniform_cond);
+    let del_i9 = score_pvvep07_indel_edit_span_unified_mdi(&rep, &fix.wt_aa, (9, 10), b"");
+    let del_i10 = score_pvvep07_indel_edit_span_unified_mdi(&rep, &fix.wt_aa, (10, 11), b"");
+    assert!(
+        (del_i9 - del_i10).abs() < 1e-12,
+        "degenerate homopolymer repeat deletion at i=9 ({del_i9}) vs i=10 ({del_i10}) must match"
+    );
+}
+
+#[test]
+fn inv_w25_unified_mdi_boltzmann_beta1_scale_invariance() {
+    use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
+
+    let buf = build_non_unit_temp_v72_view(1.314, 2.255, 2503);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid buf");
+    let fix = SyntheticV5Fixture::new(24, 4);
+    let inp = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
+    let mut scratch = Pvvep07Scratch::new();
+    let mut base = infer_pvvep07(&view, &inp, &fix.wt_aa, &mut scratch).expect("dual fused");
+    base.sigma_3d = Some(2.0_f32);
+    base.sigma_evo = Some(3.0_f32);
+    base.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 3,
+        beta: 0.5, // legacy header value: MUST be ignored by UnifiedMdi in favor of exact beta = 1.0 nat^-1
+    };
+
+    // Scale `sigma_cal_ref` by 3.0x without changing physical logits/temperatures, AND alter legacy header `beta`.
+    let mut scaled = base.clone();
+    scaled.sigma_3d = Some(6.0_f32);
+    scaled.sigma_evo = Some(9.0_f32);
+    scaled.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 3,
+        beta: 4.25,
+    };
+    assert!((scaled.sigma_cal_ref_nats() - 3.0 * base.sigma_cal_ref_nats()).abs() < 1e-12);
+
+    // Both pure deletion and pure insertion physical free energies (`z * sigma_cal_ref_nats`) must
+    // be strictly invariant -> proving exact `beta_eff == 1.0 nat^-1` independent of `sigma_cal_ref`
+    // and independent of legacy header `indel_reg_beta`!
+    for (span, ins) in [((8, 10), &b""[..]), ((9, 9), &b"GK"[..])] {
+        let z_base = score_pvvep07_indel_edit_span_unified_mdi(&base, &fix.wt_aa, span, ins);
+        let z_scaled = score_pvvep07_indel_edit_span_unified_mdi(&scaled, &fix.wt_aa, span, ins);
+        let f_base = z_base * base.sigma_cal_ref_nats();
+        let f_scaled = z_scaled * scaled.sigma_cal_ref_nats();
+        assert!(
+            (f_base - f_scaled).abs() < 1e-12,
+            "physical free energy for ({span:?}, {ins:?}) must be scale-invariant: base={f_base} scaled={f_scaled}"
+        );
+        assert!(
+            (z_base - 3.0 * z_scaled).abs() < 1e-12,
+            "z-unit score must scale strictly as 1/sigma_cal_ref: z_base={z_base} 3*z_scaled={}",
+            3.0 * z_scaled
+        );
+    }
 }

@@ -213,6 +213,10 @@ pub const PVVEP07_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
 pub const PVVEP07_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
 pub const PVVEP07_DEFAULT_BOLTZ_WT_GAMMA0: f32 = 0.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_BETA: f32 = 0.5;
+/// Exact thermodynamic inverse temperature (`beta = 1.0 nat^-1`) enforced by `UnifiedMdi`
+/// Boltzmann register-shift marginalization over calibrated physical-nat candidate free energies
+/// (`INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+pub const PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS: f64 = 1.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_HALF_WIN: u8 = 3;
 /// Maximum allowed `S2` register shift half-window (`<= 16`).
 pub const PVVEP07_MAX_INDEL_REG_HALF_WIN: usize = 16;
@@ -385,7 +389,13 @@ impl CofactorPocketBits {
     }
 }
 
-/// Closed `S2` thermodynamic indel register-shift policy (`INV-V40-INDEL-S2-6`).
+/// Closed `S2` / `UnifiedMdi` thermodynamic indel register-shift policy (`INV-V40-INDEL-S2-6`,
+/// `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+///
+/// Legacy `S2` (`HybridS2` / `PurePotts`) marginalizes at header `beta`, whereas `UnifiedMdi`
+/// enforces exact thermodynamic `beta = 1.0 nat^-1` (`PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS`)
+/// in calibrated physical nats before dividing by `sigma_cal_ref_nats`, preserving binary load
+/// compatibility with existing `.pvvep` headers storing legacy `indel_reg_beta = 0.5`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum IndelRegisterPolicy {
     /// Exact `(2 * half_window + 1)`-point Boltzmann log-mean-exp register marginalization

@@ -7931,6 +7931,8 @@ def score_unified_mdi_deletion(
     site_weights: Tensor | None = None,  # [L]
     hopfield_w: Tensor | None = None,  # [L, 20, R]
     hopfield_gamma_eff: Tensor | None = None,  # [R]
+    potts_temp: float = 1.0,
+    sigma_ref: float | Tensor | None = None,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Delegates strictly to `indel_math.score_unified_mdi_deletion_torch` (Python SSOT)."""
@@ -7947,6 +7949,8 @@ def score_unified_mdi_deletion(
         site_weights=site_weights,
         hopfield_w=hopfield_w,
         hopfield_gamma_eff=hopfield_gamma_eff,
+        potts_temp=potts_temp,
+        sigma_ref=sigma_ref,
         rms_min_scale=rms_min_scale,
     )
 
@@ -7960,7 +7964,10 @@ def score_unified_mdi_insertion(
     prefix: int,
     ins_aa: Tensor | list[int] | np.ndarray,  # [M]
     *,
+    span_end: int | None = None,
     site_weights: Tensor | None = None,  # [L]
+    potts_temp: float = 1.0,
+    sigma_ref: float | Tensor | None = None,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
     """Delegates strictly to `indel_math.score_unified_mdi_insertion_torch` (Python SSOT)."""
@@ -7971,7 +7978,10 @@ def score_unified_mdi_insertion(
         sigma,
         prefix,
         ins_aa,
+        span_end=span_end,
         site_weights=site_weights,
+        potts_temp=potts_temp,
+        sigma_ref=sigma_ref,
         rms_min_scale=rms_min_scale,
     )
 
@@ -7992,13 +8002,16 @@ def score_unified_mdi_edit_span(
     site_weights: Tensor | None = None,  # [L]
     hopfield_w: Tensor | None = None,  # [L, 20, R]
     hopfield_gamma_eff: Tensor | None = None,  # [R]
-    register_sub_de: Tensor | None = None,  # optional pre-weighted fused_single_de [L, 20]
+    register_sub_de: Tensor | None = None,  # used for equal-length replacements only
     cond_logits: Tensor | None = None,  # optional precomputed cond_logits [L, 20]
+    potts_temp: float = 1.0,
     indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
     indel_reg_half_win: int = 0,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
 ) -> Tensor:
-    """Exact single-tower `UnifiedMdi` edit-span scorer in PyTorch fp64 matching NumPy & Rust (`INV-V60-UNIFIED-SCALE-1`)."""
+    """Exact single-tower `UnifiedMdi` edit-span scorer in PyTorch fp64 matching NumPy & Rust
+    (`INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`)."""
+    _ = indel_reg_beta
     device = h_i.device
     wt = wt_aa.to(device=device, dtype=torch.long)
     ins_t = (
@@ -8013,7 +8026,9 @@ def score_unified_mdi_edit_span(
     ins_len = int(ins_t.numel())
     zero = torch.zeros((), device=device, dtype=torch.float64)
 
-    if del_len == ins_len and (del_len == 0 or bool(torch.equal(wt[ds0:de0], ins_t))):
+    if seq_len == 0 or (del_len == 0 and (ins_len == 0 or ds0 == 0 or ds0 >= seq_len)):
+        return zero
+    if del_len == ins_len and bool(torch.equal(wt[ds0:de0], ins_t)):
         return zero
 
     sw = (
@@ -8051,6 +8066,8 @@ def score_unified_mdi_edit_span(
         else torch.tensor(float(sigma), device=device, dtype=torch.float64)
     )
     inv_sigma = 1.0 / sig_t.clamp_min(float(rms_min_scale))
+    t_eff = float(potts_temp) if (math.isfinite(float(potts_temp)) and float(potts_temp) > 0.0) else 1.0
+    sigma_cal_ref_eff = (sig_t.clamp_min(float(rms_min_scale)) / t_eff).clamp_min(float(rms_min_scale))
 
     if del_len == ins_len:
         muts: list[tuple[int, int]] = []
@@ -8108,14 +8125,18 @@ def score_unified_mdi_edit_span(
         return total
 
     cond64_all = cond.to(torch.float64)
-    rde64_all = register_sub_de.to(device=device, dtype=torch.float64) if register_sub_de is not None else None
+    one_t = torch.ones((), device=device, dtype=torch.float64)
 
-    def _sub_cost_t(pos: int, alt: int) -> Tensor:
-        if rde64_all is not None:
-            return rde64_all[pos, alt]
-        return sw[pos] * (cond64_all[pos, alt] - cond64_all[pos, int(wt[pos].item())]) * inv_sigma
+    def _sub_cost_nats_t(pos: int, alt: int) -> Tensor:
+        wt_p = int(wt[pos].item())
+        if alt < 0 or alt >= NUM_AA_CHANNELS or wt_p < 0 or wt_p >= NUM_AA_CHANNELS or wt_p == alt:
+            return zero
+        diff = cond64_all[pos, alt] - cond64_all[pos, wt_p]
+        if not bool(torch.isfinite(diff).item()):
+            return zero
+        return sw[pos] * diff / t_eff
 
-    def _eval_del_t(ds: int, de: int) -> Tensor:
+    def _eval_del_nats_t(ds: int, de: int) -> Tensor:
         return score_unified_mdi_deletion(
             cond,
             j_ij,
@@ -8123,37 +8144,41 @@ def score_unified_mdi_edit_span(
             edge_mask,
             indel_hmm_logits,
             wt,
-            sig_t,
+            one_t,
             ds,
             de,
             site_weights=sw,
             hopfield_w=hopfield_w,
             hopfield_gamma_eff=hopfield_gamma_eff,
+            potts_temp=t_eff,
+            sigma_ref=one_t,
             rms_min_scale=rms_min_scale,
         )
 
-    def _eval_ins_t(pref: int, ins_slice: Tensor) -> Tensor:
+    def _eval_ins_nats_t(pref: int, ins_slice: Tensor, span_end: int | None = None) -> Tensor:
         return score_unified_mdi_insertion(
             cond,
             indel_hmm_logits,
             ins_aa_logits,
             wt,
-            sig_t,
+            one_t,
             pref,
             ins_slice,
+            span_end=span_end,
             site_weights=sw,
+            potts_temp=t_eff,
+            sigma_ref=one_t,
             rms_min_scale=rms_min_scale,
         )
 
     radius = max(int(indel_reg_half_win), 0)
-    beta = float(indel_reg_beta)
     if radius <= 0 or (del_len > 0 and ins_len > 0):
-        total = zero
+        total_nats = zero
         if del_len > 0:
-            total = total + _eval_del_t(ds0, de0)
+            total_nats = total_nats + _eval_del_nats_t(ds0, de0)
         if ins_len > 0:
-            total = total + _eval_ins_t(ds0, ins_t)
-        return total
+            total_nats = total_nats + _eval_ins_nats_t(ds0, ins_t, span_end=de0)
+        return total_nats / sigma_cal_ref_eff
 
     wt_cpu = wt.detach().cpu().tolist()
     cands: list[Tensor] = []
@@ -8169,15 +8194,15 @@ def score_unified_mdi_edit_span(
                     pos = ds0 + t
                     alt_a = int(wt_cpu[de0 + t])
                     if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_t(pos, alt_a)
+                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos = de0 - k_sh + t
                     alt_a = int(wt_cpu[ds0 - k_sh + t])
                     if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_t(pos, alt_a)
-            cands.append(_eval_del_t(ds, de) + sub_c)
+                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
+            cands.append(_eval_del_nats_t(ds, de) + sub_c)
     elif ins_len > 0 and del_len == 0:
         mut_seq = torch.cat([wt[:ds0], ins_t, wt[de0:]], dim=0)
         mut_cpu = mut_seq.detach().cpu().tolist()
@@ -8191,19 +8216,20 @@ def score_unified_mdi_edit_span(
                     pos = ds0 + t
                     alt_a = int(mut_cpu[ds0 + t])
                     if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_t(pos, alt_a)
+                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos = ds0 - k_sh + t
                     alt_a = int(mut_cpu[ds0 - k_sh + ins_len + t])
                     if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_t(pos, alt_a)
+                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
             ins_sl = mut_seq[p : p + ins_len]
-            cands.append(_eval_ins_t(p, ins_sl) + sub_c)
+            cands.append(_eval_ins_nats_t(p, ins_sl) + sub_c)
 
     if not cands:
         return zero
     stacked = torch.stack(cands, dim=0)
-    return (torch.logsumexp(beta * stacked, dim=0) - math.log(float(len(cands)))) / beta
+    free_energy_nats = torch.logsumexp(stacked, dim=0) - math.log(float(len(cands)))
+    return free_energy_nats / sigma_cal_ref_eff
 

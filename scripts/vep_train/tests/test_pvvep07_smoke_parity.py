@@ -704,6 +704,8 @@ def dump_pvvep07_golden_parity_fixture(
                     evo_tower=_make_evo_tower(fd) if has_evo else None,
                     pillar_3d_nn_scale=fd["pillar_3d_nn_scale"] if has_s3d else None,
                     pillar_evo_nn_scale=fd["pillar_evo_nn_scale"] if has_evo else None,
+                    s3d_potts_temp=hdr.s3d_potts_temp,
+                    evo_potts_temp=hdr.evo_potts_temp,
                     indel_reg_beta=hdr.indel_reg_beta,
                     indel_reg_half_win=hdr.indel_reg_half_win,
                     rms_min_scale=hdr.rms_min_scale,

@@ -277,3 +277,87 @@ def test_rm184_struct3d_v3_hbond_residual_monotonicity_and_grad() -> None:
     assert model.indel_hb_weight_raw.grad is not None
     assert bool(torch.all(torch.isfinite(model.indel_hb_weight_raw.grad)))
     assert float(model.indel_hb_weight_raw.grad.abs().sum().item()) > 0.0
+
+
+def test_wave25_bounded_ins_emit_homogeneous_nats_and_beta1_scale_invariance() -> None:
+    from vep_train.indel_math import (
+        fused_sigma_cal_ref_nats_numpy,
+        score_fused_indel_edit_unified_mdi_numpy,
+        score_tower_insertion_span_unified_mdi_nats_numpy,
+    )
+
+    seq_len, k = 20, 4
+    rng = np.random.default_rng(2505)
+    wt = rng.integers(0, 20, size=(seq_len,), dtype=np.int64)
+    wt[8:12] = 0  # degenerate homopolymer repeat `AAAA`
+
+    # 1. Fix #1: Sharp constrained ins_aa_logits [0, -10, ..., -10] bounded strictly <= ln(20).
+    hmm_zero = np.zeros((seq_len, 4), dtype=np.float32)
+    sharp_ins = np.full((seq_len, 20), -10.0, dtype=np.float32)
+    sharp_ins[:, 0] = 0.0
+    sw_ones = np.ones(seq_len, dtype=np.float64)
+    lmm, _md, lmi, _dd, _dm, _ii, lim = indel_transition_simplex_numpy([0.0, 0.0, 0.0, 0.0])
+    trans_1 = (lmi - lmm) + lim
+    got_sharp = score_tower_insertion_span_unified_mdi_nats_numpy(
+        hmm_zero, sharp_ins, sw_ones, 10, np.array([0], dtype=np.int64)
+    )
+    emit_sharp = got_sharp - trans_1
+    ln20 = math.log(20.0)
+    assert emit_sharp <= ln20 + 1e-12 and emit_sharp > ln20 - 1e-3
+
+    # 2. Fix #2 + Fix #3: Mismatched sigma_3d/T_3d != sigma_evo/T_evo + beta=1.0 nat^-1 scale invariance.
+    nbr_idx = np.clip(np.arange(seq_len)[:, None] + np.array([[-2, -1, 1, 2]]), 0, seq_len - 1).astype(np.int64)
+    edge_mask = np.ones((seq_len, k), dtype=np.bool_)
+    t3d = {
+        "h_i": rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32),
+        "cond_logits": rng.normal(0.0, 1.5, size=(seq_len, 20)).astype(np.float32),
+        "j_ij": rng.normal(0.0, 0.2, size=(seq_len, k, 20, 20)).astype(np.float32),
+        "nbr_idx": nbr_idx,
+        "edge_mask": edge_mask,
+        "indel_hmm_logits": rng.normal(-1.0, 0.8, size=(seq_len, 4)).astype(np.float32),
+        "ins_aa_logits": rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32),
+    }
+    tevo = {
+        "h_i": rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32),
+        "cond_logits": rng.normal(0.0, 1.5, size=(seq_len, 20)).astype(np.float32),
+        "j_ij": rng.normal(0.0, 0.2, size=(seq_len, k, 20, 20)).astype(np.float32),
+        "nbr_idx": nbr_idx,
+        "edge_mask": edge_mask,
+        "indel_hmm_logits": rng.normal(-1.0, 0.8, size=(seq_len, 4)).astype(np.float32),
+        "ins_aa_logits": rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32),
+    }
+    alpha_3d = np.full(seq_len, 0.45, dtype=np.float32)
+    beta_evo = np.full(seq_len, 0.55, dtype=np.float32)
+    fused_base = {
+        "fused_single_de": np.zeros((seq_len, 20), dtype=np.float32),
+        "alpha_3d": alpha_3d,
+        "beta_evo": beta_evo,
+        "sigma_3d": 4.0,
+        "sigma_evo": 0.6,
+        "s3d_potts_temp": 1.3,
+        "evo_potts_temp": 2.25,
+    }
+    fused_pert = dict(fused_base)
+    fused_pert["fused_single_de"] = np.full((seq_len, 20), 9.5, dtype=np.float32)
+    s_clean = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=5, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_base, s3d_out=t3d, evo_out=tevo, indel_reg_beta=0.5, indel_reg_half_win=2,
+    )
+    s_pert = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=5, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_pert, s3d_out=t3d, evo_out=tevo, indel_reg_beta=0.5, indel_reg_half_win=2,
+    )
+    assert abs(s_clean - s_pert) < 1e-12
+
+    # Scaling sigma_3d and sigma_evo by 3.0x + changing legacy header beta preserves physical free energy!
+    fused_3x = dict(fused_base)
+    fused_3x["sigma_3d"] = 12.0
+    fused_3x["sigma_evo"] = 1.8
+    s_3x = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=5, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_3x, s3d_out=t3d, evo_out=tevo, indel_reg_beta=3.5, indel_reg_half_win=2,
+    )
+    sig1 = fused_sigma_cal_ref_nats_numpy(fused_base)
+    sig3 = fused_sigma_cal_ref_nats_numpy(fused_3x)
+    assert abs(sig3 - 3.0 * sig1) < 1e-12
+    assert abs(s_clean * sig1 - s_3x * sig3) < 1e-12

@@ -1,14 +1,19 @@
 //! Typed Affine Indel & `UnifiedMdi` 3-Way Simplex Scorer (`pvault_core::biophysics::pvvep::indel_scoring`,
-//! `INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`).
+//! `INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`,
+//! `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
 //!
 //! Replaces raw span/window tuples and magic channel indexing with closed domain types
 //! ([`IndelSpan`], [`RegisterShiftWindow`], [`IndelTransitionSimplex`]). Under `UnifiedMdi`:
 //! - Outgoing Match-state transitions form an exact 3-way softmax simplex
 //!   `(p_MM, p_MD, p_MI)` with reference logit `z_MM = 0` (`p_MM + p_MD + p_MI == 1.0`).
-//! - Single-tower HMM transition log-odds and insertion AA emission log-odds divide by the
-//!   temperature-calibrated reference scale `sigma_cal_ref_nats()`, while Potts WT margins and
-//!   internal `J_ij` / Hopfield corrections divide by `T_t * sigma_cal_ref_nats()` so deletions,
-//!   insertions, substitutions, and `scale_bits()` share exact calibrated `T = 1.0` Boltzmann units.
+//! - Insertion AA emission log-odds use the exact bounded uniform 20-AA reference
+//!   `log_probs[a] + ln(20)` (`<= +ln(20) ~= +2.996 nats`).
+//! - All candidate free-energy terms—HMM transitions, Potts WT margins and internal `J_ij` /
+//!   Hopfield corrections (`/ T_t`), pure-3D structural prior (`* fusion_indel_phys3d_alpha`), and
+//!   compensating register-shift substitutions (`w_i * (cond_t[i][alt] - cond_t[i][wt]) / T_t`)—
+//!   are evaluated in homogeneous calibrated physical `T = 1.0` nats, marginalized via Boltzmann
+//!   log-mean-exp at exact thermodynamic inverse temperature `beta = 1.0 nat^-1`, and divided once
+//!   by `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
 //! - Terminal insertions (`span.start() == 0 || span.end() >= seq_len`) abstain (`0.0`) symmetrically
 //!   across pure insertions and mixed `delins`, matching `indel_hmm.rs` and `indel_3d.rs`.
 //! - Insertions omit `- c_junc` (flanking WT residues are not deleted during an insertion).
@@ -19,7 +24,8 @@ use super::kernel::log_sigmoid_f64;
 use super::kernel_v2::{HopfieldGlobalMode, Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
-    PVVEP07_NUM_INDEL_HMM_CHANNELS, Pvvep07DefaultIndelMode,
+    PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
+    Pvvep07DefaultIndelMode,
 };
 use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
 use crate::types::Residue;
@@ -126,7 +132,8 @@ pub struct RegisterShiftWindow {
 }
 
 impl RegisterShiftWindow {
-    /// Builds a bounded register-shift window from [`IndelRegisterPolicy`].
+    /// Builds a bounded register-shift window from [`IndelRegisterPolicy`] using the header's
+    /// inverse temperature `beta` (used by legacy `S2` `HybridS2` / `PurePotts` scoring).
     #[inline]
     #[must_use]
     pub fn from_policy(policy: IndelRegisterPolicy) -> Self {
@@ -144,6 +151,28 @@ impl RegisterShiftWindow {
         Self {
             half_window: hw,
             beta: clean_beta,
+        }
+    }
+
+    /// Builds a bounded register-shift window for `UnifiedMdi` in calibrated physical `T = 1.0`
+    /// nats (`INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+    ///
+    /// Preserves `half_window` from [`IndelRegisterPolicy`] while enforcing exact thermodynamic
+    /// inverse temperature `beta = 1.0 nat^-1` (`PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS`), so
+    /// legacy `.pvvep` headers storing `indel_reg_beta = 0.5` remain cleanly loadable without
+    /// introducing a non-physical `beta_eff = 0.5 / sigma_cal_ref` into `UnifiedMdi`.
+    #[inline]
+    #[must_use]
+    pub fn from_policy_physical_nats(policy: IndelRegisterPolicy) -> Self {
+        let IndelRegisterPolicy::BoltzmannMarginalized { half_window, .. } = policy;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "PVVEP07_MAX_INDEL_REG_HALF_WIN (16) fits losslessly in u8"
+        )]
+        let hw = usize::from(half_window).min(PVVEP07_MAX_INDEL_REG_HALF_WIN) as u8;
+        Self {
+            half_window: hw,
+            beta: PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
         }
     }
 
@@ -333,27 +362,22 @@ fn aa_u8_to_residue(aa: u8) -> Residue {
     }
 }
 
-/// Calibrated single-tower context for `UnifiedMdi` scoring (omits raw `sigma` structurally so
-/// emissions can never bypass `T_t * sigma_cal_ref` calibration; `INV-V72-TEMP-CALIB-1`).
+/// Calibrated single-tower context for `UnifiedMdi` physical-nat scoring (omits both raw `sigma`
+/// and `sigma_cal_ref` structurally so all per-tower emissions, transitions, and compensating
+/// register-shift substitutions are strictly in calibrated `T = 1.0` physical nats prior to
+/// Boltzmann marginalization; `INV-V72-TEMP-CALIB-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`).
 #[derive(Copy, Clone)]
 struct UnifiedMdiTowerCtx<'a> {
     tower: &'a Pvvep07TowerOutput,
-    sigma_cal_ref: f64,
     potts_temp: f64,
-    rms_min_scale: f32,
     site_weights: &'a [f32],
     wt_aa_u8: &'a [u8],
 }
 
 impl UnifiedMdiTowerCtx<'_> {
     #[inline]
-    fn inv_sigma_cal_ref_f64(self) -> f64 {
-        1.0_f64 / self.sigma_cal_ref.max(f64::from(self.rms_min_scale))
-    }
-
-    #[inline]
-    fn inv_temp_sigma_cal_ref_f64(self) -> f64 {
-        self.inv_sigma_cal_ref_f64() / self.potts_temp
+    fn inv_potts_temp_f64(self) -> f64 {
+        1.0_f64 / self.potts_temp
     }
 }
 
@@ -393,12 +417,13 @@ fn score_equal_length_replacement(
     score_pvvep07_multi_mutant(fused, wt_aa_u8, &muts)
 }
 
-/// Computes substitution cost for a signed deletion register shift `delta` around `span0`.
-fn deletion_register_shift_sub_cost(
+/// Computes substitution cost for a signed deletion register shift `delta` around `span0` using
+/// caller-supplied per-site substitution evaluator `sub_cost_fn(pos, alt_aa)`.
+fn deletion_register_shift_sub_cost_with(
     wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
     span0: IndelSpan,
     delta: isize,
+    sub_cost_fn: impl Fn(usize, usize) -> f64,
 ) -> f64 {
     let mut sub_cost = 0.0_f64;
     if delta > 0 {
@@ -408,7 +433,7 @@ fn deletion_register_shift_sub_cost(
             let pos = span0.start() + t;
             let alt_aa = usize::from(wt_aa_u8[span0.end() + t]);
             if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                sub_cost += sub_cost_fn(pos, alt_aa);
             }
         }
     } else if delta < 0 {
@@ -421,25 +446,23 @@ fn deletion_register_shift_sub_cost(
             let pos = span0.end() - k_sh + t;
             let alt_aa = usize::from(wt_aa_u8[span0.start() - k_sh + t]);
             if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                sub_cost += sub_cost_fn(pos, alt_aa);
             }
         }
     }
     sub_cost
 }
 
-/// Computes substitution cost for a signed insertion register shift `delta` around `ds0`.
-fn insertion_register_shift_sub_cost<F>(
+/// Computes substitution cost for a signed insertion register shift `delta` around `ds0` using
+/// caller-supplied per-site substitution evaluator `sub_cost_fn(pos, alt_aa)`.
+fn insertion_register_shift_sub_cost_with(
     wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
     ds0: usize,
     ins_len: usize,
     delta: isize,
-    mut_aa_at: F,
-) -> f64
-where
-    F: Fn(usize) -> u8,
-{
+    mut_aa_at: impl Fn(usize) -> u8,
+    sub_cost_fn: impl Fn(usize, usize) -> f64,
+) -> f64 {
     let mut sub_cost = 0.0_f64;
     if delta > 0 {
         #[expect(clippy::cast_sign_loss, reason = "delta > 0 checked immediately above")]
@@ -448,7 +471,7 @@ where
             let pos = ds0 + t;
             let alt_aa = usize::from(mut_aa_at(ds0 + t));
             if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                sub_cost += sub_cost_fn(pos, alt_aa);
             }
         }
     } else if delta < 0 {
@@ -461,7 +484,7 @@ where
             let pos = ds0 - k_sh + t;
             let alt_aa = usize::from(mut_aa_at(ds0 - k_sh + ins_len + t));
             if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += f64::from(single_delta_e[pos][alt_aa]);
+                sub_cost += sub_cost_fn(pos, alt_aa);
             }
         }
     }
@@ -472,9 +495,9 @@ where
 // UnifiedMdi 3-Way Simplex Unit-Aligned Indel Scorer (`PVVEP07`)
 // ============================================================================
 
-/// Exact single-tower `UnifiedMdi` deletion span score in unit-RMS z-units
-/// (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
-fn score_tower_deletion_span_unified_mdi_f64(
+/// Exact single-tower `UnifiedMdi` deletion span score in calibrated physical `T = 1.0` nats
+/// (`INV-V70-SIMPLEX-MDI-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`).
+fn score_tower_deletion_span_unified_mdi_nats_f64(
     ctx: UnifiedMdiTowerCtx<'_>,
     cond_logits: &[[f32; NUM_AA_CHANNELS]],
     span: IndelSpan,
@@ -488,7 +511,7 @@ fn score_tower_deletion_span_unified_mdi_f64(
     let de = span.end().min(seq_len);
     let k = tower.k_neighbors;
 
-    // 1. Site-weighted 3-way simplex HMM transition log-odds vs WT Match path (nats)
+    // 1. Site-weighted 3-way simplex HMM transition log-odds vs WT Match path (calibrated nats)
     let mut delta_trans_nats = 0.0_f64;
     for i in ds..de {
         let w_i = f64::from(ctx.site_weights[i]);
@@ -511,7 +534,7 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
-    // 2. Unsaturated zero-sum Potts WT-margin removal + internal-pair double-counting correction (nats)
+    // 2. Unsaturated zero-sum Potts WT-margin removal + internal-pair double-counting correction (raw Potts nats)
     let mut emit_wt_sum_nats = 0.0_f64;
     let mut internal_j_sum_nats = 0.0_f64;
     for i in ds..de {
@@ -546,7 +569,7 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
-    // Exact internal-span Hopfield double-counting correction in nats (vanishes on 1-site deletions)
+    // Exact internal-span Hopfield double-counting correction in raw Potts nats (vanishes on 1-site deletions)
     let mut hop_internal_nats = 0.0_f64;
     if let Some(hop) = &tower.hopfield
         && (de - ds) >= 2
@@ -571,24 +594,21 @@ fn score_tower_deletion_span_unified_mdi_f64(
         }
     }
 
-    // Exact calibrated `T = 1.0` Boltzmann additivity (`INV-V71-TRUE-NAT-1`, `INV-V72-TEMP-CALIB-1`):
-    // HMM transitions divide by shared `sigma_cal_ref`, while each tower's raw Potts emission divides
-    // by `T_t * sigma_cal_ref` so `score * scale_bits()` recovers exact
-    // `(delta_trans_nats + delta_emit_nats / T_t) * LOG2_E` across single- and dual-tower regimes.
-    let delta_emit_nats = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats - hop_internal_nats;
-    delta_trans_nats * ctx.inv_sigma_cal_ref_f64()
-        + delta_emit_nats * ctx.inv_temp_sigma_cal_ref_f64()
+    // Exact calibrated `T = 1.0` physical nats (`INV-V72-TEMP-CALIB-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`):
+    // HMM transitions are already calibrated nats; tower Potts emissions divide by `T_t`.
+    let delta_emit_raw = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats - hop_internal_nats;
+    delta_trans_nats + delta_emit_raw * ctx.inv_potts_temp_f64()
 }
 
-/// Exact single-tower `UnifiedMdi` insertion span score in unit-RMS z-units
-/// (`INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`).
+/// Exact single-tower `UnifiedMdi` insertion span score in calibrated physical `T = 1.0` nats
+/// (`INV-V70-SIMPLEX-MDI-1`, `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`).
 ///
 /// Abstains (`0.0`) symmetrically on N-terminal (`span.start() == 0`) and C-terminal
 /// (`span.end() >= seq_len`) pure insertions and mixed `delins` for 3-way parity with
 /// `indel_hmm.rs` and `indel_3d.rs`. On internal spans (`0 < span.start() <= span.end() < l`),
 /// weights the junction by surviving flanks `(span.start() - 1, span.end())`, omits `- c_junc`,
-/// and divides calibrated HMM transition + insertion AA emission nats by `sigma_cal_ref`.
-fn score_tower_insertion_span_unified_mdi_f64(
+/// and evaluates exact bounded uniform 20-AA emission log-odds `log_probs[a] + ln(20)` (`<= +ln 20`).
+fn score_tower_insertion_span_unified_mdi_nats_f64(
     ctx: UnifiedMdiTowerCtx<'_>,
     span: IndelSpan,
     ins_len: usize,
@@ -613,16 +633,16 @@ fn score_tower_insertion_span_unified_mdi_f64(
     let trans_ll_nats = simplex.ins_span_log_odds(ins_len);
 
     let log_probs = log_softmax_20_f64(&tower.ins_aa_logits[left]);
-    let mean_lp: f64 = log_probs.iter().sum::<f64>() * (1.0_f64 / (NUM_AA_CHANNELS as f64));
+    let log_num_aa = (NUM_AA_CHANNELS as f64).ln();
     let mut emit_ll_nats = 0.0_f64;
     for a_u8 in ins_aa_iter {
         let a = usize::from(a_u8);
         if a < NUM_AA_CHANNELS {
-            emit_ll_nats += log_probs[a] - mean_lp;
+            emit_ll_nats += log_probs[a] + log_num_aa;
         }
     }
 
-    w_junc * (trans_ll_nats + emit_ll_nats) * ctx.inv_sigma_cal_ref_f64()
+    w_junc * (trans_ll_nats + emit_ll_nats)
 }
 
 #[inline]
@@ -646,16 +666,48 @@ struct UnifiedMdiTowerSlot<'a> {
     cond: Option<Cow<'a, [[f32; NUM_AA_CHANNELS]]>>,
 }
 
+impl UnifiedMdiTowerSlot<'_> {
+    #[inline]
+    fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
+        let Some(cond) = self.cond.as_deref() else {
+            return 0.0;
+        };
+        let wt_aa = usize::from(self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20));
+        if pos >= cond.len()
+            || alt_aa >= NUM_AA_CHANNELS
+            || wt_aa >= NUM_AA_CHANNELS
+            || wt_aa == alt_aa
+        {
+            return 0.0;
+        }
+        let w = f64::from(self.ctx.site_weights[pos]);
+        if w == 0.0_f64 {
+            return 0.0;
+        }
+        let diff = f64::from(cond[pos][alt_aa]) - f64::from(cond[pos][wt_aa]);
+        if diff.is_finite() {
+            w * diff * self.ctx.inv_potts_temp_f64()
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 struct UnifiedMdiPhys3dCtx<'a> {
     wt_residues: &'a [Residue],
     bundle: &'a Indel3dBundle<'a>,
     alpha_3d: &'a [f32],
-    scale_per_nat: f64,
+    alpha_phys3d: f64,
 }
 
 impl UnifiedMdiPhys3dCtx<'_> {
-    fn eval_span(self, span: IndelSpan, ins_len: usize, ins_aa_at: impl Fn(usize) -> u8) -> f64 {
+    fn eval_span_nats(
+        self,
+        span: IndelSpan,
+        ins_len: usize,
+        ins_aa_at: impl Fn(usize) -> u8,
+    ) -> f64 {
         const STACK_CAP: usize = 32;
         let phys3d_nats = if ins_len == 0 {
             score_pure_3d_indel_phys_nats(
@@ -689,7 +741,7 @@ impl UnifiedMdiPhys3dCtx<'_> {
                 self.alpha_3d,
             )
         };
-        self.scale_per_nat * phys3d_nats
+        self.alpha_phys3d * phys3d_nats
     }
 }
 
@@ -697,19 +749,22 @@ struct UnifiedMdiTowerViews<'a> {
     s3d: Option<UnifiedMdiTowerSlot<'a>>,
     evo: Option<UnifiedMdiTowerSlot<'a>>,
     phys3d: Option<UnifiedMdiPhys3dCtx<'a>>,
+    sigma_cal_ref_eff: f64,
 }
 
 impl<'a> UnifiedMdiTowerViews<'a> {
     fn build(
         fused: &'a Pvvep07FusedOutput,
         wt_aa_u8: &'a [u8],
-        need_del_cond: bool,
+        need_cond: bool,
         phys3d_input: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
     ) -> Self {
-        let sigma_cal_ref = fused.sigma_cal_ref_nats();
+        let sigma_cal_ref_eff = fused
+            .sigma_cal_ref_nats()
+            .max(f64::from(fused.rms_min_scale));
         let s3d = match (&fused.struct3d, fused.sigma_3d) {
             (Some(tower), Some(_)) => {
-                let cond = need_del_cond.then(|| {
+                let cond = need_cond.then(|| {
                     borrow_or_compute_tower_cond_logits(
                         &fused.cached_wt_aa,
                         fused.struct3d_cond_logits.as_deref(),
@@ -719,9 +774,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 });
                 let ctx = UnifiedMdiTowerCtx {
                     tower,
-                    sigma_cal_ref,
                     potts_temp: sanitize_potts_temp(fused.s3d_potts_temp),
-                    rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.alpha_3d,
                     wt_aa_u8,
                 };
@@ -731,7 +784,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         };
         let evo = match (&fused.evo, fused.sigma_evo) {
             (Some(tower), Some(_)) => {
-                let cond = need_del_cond.then(|| {
+                let cond = need_cond.then(|| {
                     borrow_or_compute_tower_cond_logits(
                         &fused.cached_wt_aa,
                         fused.evo_cond_logits.as_deref(),
@@ -741,9 +794,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 });
                 let ctx = UnifiedMdiTowerCtx {
                     tower,
-                    sigma_cal_ref,
                     potts_temp: sanitize_potts_temp(fused.evo_potts_temp),
-                    rms_min_scale: fused.rms_min_scale,
                     site_weights: &fused.beta_evo,
                     wt_aa_u8,
                 };
@@ -753,49 +804,65 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         };
         let phys3d = phys3d_input.and_then(|(wt_residues, bundle)| {
             let alpha = f64::from(fused.fusion_indel_phys3d_alpha);
-            let denom = sigma_cal_ref.max(f64::from(fused.rms_min_scale));
             (alpha > 0.0 && alpha.is_finite() && wt_residues.len() == fused.seq_len).then_some(
                 UnifiedMdiPhys3dCtx {
                     wt_residues,
                     bundle,
                     alpha_3d: &fused.alpha_3d,
-                    scale_per_nat: alpha / denom,
+                    alpha_phys3d: alpha,
                 },
             )
         });
-        Self { s3d, evo, phys3d }
+        Self {
+            s3d,
+            evo,
+            phys3d,
+            sigma_cal_ref_eff,
+        }
     }
 
-    fn eval_del_neural(&self, span: IndelSpan) -> f64 {
+    #[inline]
+    fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
+        let mut sc = 0.0_f64;
+        if let Some(slot) = &self.s3d {
+            sc += slot.eval_sub_nats(pos, alt_aa);
+        }
+        if let Some(slot) = &self.evo {
+            sc += slot.eval_sub_nats(pos, alt_aa);
+        }
+        sc
+    }
+
+    fn eval_del_neural_nats(&self, span: IndelSpan) -> f64 {
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d
             && let Some(cond) = slot.cond.as_deref()
         {
-            sc += score_tower_deletion_span_unified_mdi_f64(slot.ctx, cond, span);
+            sc += score_tower_deletion_span_unified_mdi_nats_f64(slot.ctx, cond, span);
         }
         if let Some(slot) = &self.evo
             && let Some(cond) = slot.cond.as_deref()
         {
-            sc += score_tower_deletion_span_unified_mdi_f64(slot.ctx, cond, span);
+            sc += score_tower_deletion_span_unified_mdi_nats_f64(slot.ctx, cond, span);
         }
         sc
     }
 
-    fn eval_del(&self, span: IndelSpan) -> f64 {
-        let mut sc = self.eval_del_neural(span);
+    fn eval_del_nats(&self, span: IndelSpan) -> f64 {
+        let mut sc = self.eval_del_neural_nats(span);
         if let Some(p3d) = self.phys3d {
-            sc += p3d.eval_span(span, 0, |_| 20);
+            sc += p3d.eval_span_nats(span, 0, |_| 20);
         }
         sc
     }
 
-    fn eval_ins_neural<F>(&self, span: IndelSpan, ins_len: usize, ins_aa_at: &F) -> f64
+    fn eval_ins_neural_nats<F>(&self, span: IndelSpan, ins_len: usize, ins_aa_at: &F) -> f64
     where
         F: Fn(usize) -> u8,
     {
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d {
-            sc += score_tower_insertion_span_unified_mdi_f64(
+            sc += score_tower_insertion_span_unified_mdi_nats_f64(
                 slot.ctx,
                 span,
                 ins_len,
@@ -803,7 +870,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             );
         }
         if let Some(slot) = &self.evo {
-            sc += score_tower_insertion_span_unified_mdi_f64(
+            sc += score_tower_insertion_span_unified_mdi_nats_f64(
                 slot.ctx,
                 span,
                 ins_len,
@@ -813,7 +880,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         sc
     }
 
-    fn eval_ins<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
+    fn eval_ins_nats<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
     where
         F: Fn(usize) -> u8,
     {
@@ -821,40 +888,41 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             start: prefix,
             end: prefix,
         };
-        let mut sc = self.eval_ins_neural(ins_span, ins_len, &ins_aa_at);
+        let mut sc = self.eval_ins_neural_nats(ins_span, ins_len, &ins_aa_at);
         if let Some(p3d) = self.phys3d {
-            sc += p3d.eval_span(ins_span, ins_len, ins_aa_at);
+            sc += p3d.eval_span_nats(ins_span, ins_len, ins_aa_at);
         }
         sc
     }
 }
 
-fn score_unified_mdi_deletion_marginalized(
+fn score_unified_mdi_deletion_marginalized_nats(
     views: &UnifiedMdiTowerViews<'_>,
     wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
     span0: IndelSpan,
     window: RegisterShiftWindow,
 ) -> f64 {
     let l = wt_aa_u8.len();
     let radius = window.radius_isize();
-    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(shifted) = span0.shifted(delta, l) else {
             continue;
         };
-        let sub_cost = deletion_register_shift_sub_cost(wt_aa_u8, single_delta_e, span0, delta);
-        cand_scores[n_cands] = views.eval_del(shifted) + sub_cost;
+        let sub_cost_nats =
+            deletion_register_shift_sub_cost_with(wt_aa_u8, span0, delta, |pos, alt| {
+                views.eval_sub_nats(pos, alt)
+            });
+        cand_nats[n_cands] = views.eval_del_nats(shifted) + sub_cost_nats;
         n_cands += 1;
     }
-    window.marginalize_f64(&cand_scores[..n_cands])
+    window.marginalize_f64(&cand_nats[..n_cands])
 }
 
-fn score_unified_mdi_insertion_marginalized(
+fn score_unified_mdi_insertion_marginalized_nats(
     views: &UnifiedMdiTowerViews<'_>,
     wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
     ds0: usize,
     ins_ascii: &[u8],
     window: RegisterShiftWindow,
@@ -871,7 +939,7 @@ fn score_unified_mdi_insertion_marginalized(
             wt_aa_u8[idx - ins_len]
         }
     };
-    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
+    let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
     for delta in -radius..=radius {
         let Some(p) = ds0.checked_add_signed(delta) else {
@@ -880,37 +948,38 @@ fn score_unified_mdi_insertion_marginalized(
         if p > l {
             continue;
         }
-        let sub_cost = insertion_register_shift_sub_cost(
+        let sub_cost_nats = insertion_register_shift_sub_cost_with(
             wt_aa_u8,
-            single_delta_e,
             ds0,
             ins_len,
             delta,
             mut_aa_at,
+            |pos, alt| views.eval_sub_nats(pos, alt),
         );
-        cand_scores[n_cands] =
-            views.eval_ins(p, ins_len, |offset| mut_aa_at(p + offset)) + sub_cost;
+        cand_nats[n_cands] =
+            views.eval_ins_nats(p, ins_len, |offset| mut_aa_at(p + offset)) + sub_cost_nats;
         n_cands += 1;
     }
-    window.marginalize_f64(&cand_scores[..n_cands])
+    window.marginalize_f64(&cand_nats[..n_cands])
 }
 
 /// Evaluates a fused `UnifiedMdi` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
 /// with replacement ASCII residues `ins_ascii` in unit-RMS z-units (`INV-V70-SIMPLEX-MDI-1`,
-/// `INV-V70-UNIT-HOMOGENEITY-1`).
+/// `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
 ///
 /// - Exact `0.0` on WT identity (`del_len == 0 && ins_len == 0`) and on pure terminal insertions
 ///   (`del_len == 0 && (ds0 == 0 || ds0 >= seq_len)`).
 /// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
 ///   [`score_pvvep07_multi_mutant`].
 /// - Pure deletions and internal pure insertions marginalize over `(2*R + 1)`-point Boltzmann
-///   register shifts (`fused.indel_reg_policy`) using exact 3-way softmax `(p_MM, p_MD, p_MI)`
-///   transitions (`1 / sigma_cal_ref`), temperature-calibrated Potts emissions
-///   (`1 / (T_t * sigma_cal_ref)`), zero `- c_junc` on insertions, and zero per-variant heap
-///   allocations.
+///   register shifts (`fused.indel_reg_policy` `half_window`, enforced physical `beta = 1.0 nat^-1`)
+///   in homogeneous calibrated physical `T = 1.0` nats (3-way simplex HMM transitions, temperature-
+///   calibrated Potts emissions `/ T_t`, bounded uniform 20-AA insertion log-odds `<= +ln 20`, and
+///   matching calibrated tower shift substitution costs) before dividing once by `sigma_cal_ref_nats`,
+///   with zero per-variant heap allocations.
 /// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + internal
-///   insertion weighted by surviving flanks `(ds0 - 1, de0)` (abstaining on terminal insertions
-///   when `ds0 == 0 || de0 >= seq_len`).
+///   insertion weighted by surviving flanks `(ds0 - 1, de0)` in calibrated physical nats and
+///   divides once by `sigma_cal_ref_nats` (abstaining on terminal insertions when `ds0 == 0 || de0 >= seq_len`).
 #[must_use]
 pub fn score_pvvep07_indel_edit_span_unified_mdi(
     fused: &Pvvep07FusedOutput,
@@ -921,13 +990,14 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi(
     score_pvvep07_indel_edit_span_unified_mdi_with_3d(fused, wt_aa_u8, del_span, ins_ascii, None)
 }
 
-/// Evaluates a fused `UnifiedMdi` indel edit at `[ds0..de0)` with optional pure-3D structural
-/// physics (`score_pure_3d_indel_phys_nats`) marginalized **inside** the Boltzmann register-shift
-/// loop (`INV-V72-PHYS3D-BOLTZMANN-1`).
+/// Evaluates a fused `UnifiedMdi` indel edit at `[ds0..de0)` with optional parameterized pure-3D
+/// structural indel prior (`score_pure_3d_indel_phys_nats`) marginalized **inside** the physical-nat
+/// Boltzmann register-shift loop at `beta = 1.0 nat^-1` (`INV-V72-PHYS3D-BOLTZMANN-1`,
+/// `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
 ///
-/// Evaluating `phys3d` inside the Boltzmann sum guarantees that repeats and helix/sheet-edge
-/// indels explore the complete free energy (`HMM + Potts + Phys3D + SubCost`) at every register,
-/// eliminating spurious left-alignment helix penalties when an equivalent loop register exists.
+/// Evaluating `phys3d` inside the physical-nat Boltzmann sum guarantees that repeats and
+/// helix/sheet-edge indels explore the complete free energy (`HMM + Potts/T_t + Phys3D + SubCost/T_t`)
+/// at every register before cross-gene unit-RMS normalization by `sigma_cal_ref_nats`.
 #[must_use]
 pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
     fused: &Pvvep07FusedOutput,
@@ -949,42 +1019,37 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
         return score_equal_length_replacement(fused, wt_aa_u8, span, ins_ascii);
     }
 
-    let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8, !span.is_empty(), phys3d);
-    let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
+    let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
+    let need_cond = !span.is_empty() || (!window.is_disabled() && ins_len > 0);
+    let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8, need_cond, phys3d);
 
-    if window.is_disabled() || (!span.is_empty() && ins_len > 0) {
-        let mut total = 0.0_f64;
+    let free_energy_nats = if window.is_disabled() || (!span.is_empty() && ins_len > 0) {
+        let mut total_nats = 0.0_f64;
         if !span.is_empty() {
-            total += views.eval_del_neural(span);
+            total_nats += views.eval_del_neural_nats(span);
         }
         if ins_len > 0 {
-            total +=
-                views.eval_ins_neural(span, ins_len, &|offset| ascii_to_aa_u8(ins_ascii[offset]));
+            total_nats += views
+                .eval_ins_neural_nats(span, ins_len, &|offset| ascii_to_aa_u8(ins_ascii[offset]));
         }
         if let Some(p3d) = views.phys3d {
-            total += p3d.eval_span(span, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
+            total_nats +=
+                p3d.eval_span_nats(span, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
         }
-        return total;
-    }
-
-    if span.is_empty() {
-        score_unified_mdi_insertion_marginalized(
+        total_nats
+    } else if span.is_empty() {
+        score_unified_mdi_insertion_marginalized_nats(
             &views,
             wt_aa_u8,
-            &fused.fused_single_de,
             span.start(),
             ins_ascii,
             window,
         )
     } else {
-        score_unified_mdi_deletion_marginalized(
-            &views,
-            wt_aa_u8,
-            &fused.fused_single_de,
-            span,
-            window,
-        )
-    }
+        score_unified_mdi_deletion_marginalized_nats(&views, wt_aa_u8, span, window)
+    };
+
+    free_energy_nats / views.sigma_cal_ref_eff
 }
 
 // ============================================================================
@@ -1125,12 +1190,12 @@ fn score_tower_insertion_span_s2_f64(
         + log_sigmoid_f64(-logit_ii);
 
     let log_probs = log_softmax_20_f64(&tower.ins_aa_logits[left]);
-    let mean_lp: f64 = log_probs.iter().sum::<f64>() * (1.0_f64 / (NUM_AA_CHANNELS as f64));
+    let log_num_aa = (NUM_AA_CHANNELS as f64).ln();
     let mut emit_ll = 0.0_f64;
     for &a_u8 in ins_aa {
         let a = usize::from(a_u8);
         if a < NUM_AA_CHANNELS {
-            emit_ll += log_probs[a] - mean_lp;
+            emit_ll += log_probs[a] + log_num_aa;
         }
     }
 
@@ -1270,7 +1335,9 @@ fn score_s2_deletion_marginalized(
         let Some(shifted) = span0.shifted(delta, l) else {
             continue;
         };
-        let sub_cost = deletion_register_shift_sub_cost(wt_aa_u8, single_delta_e, span0, delta);
+        let sub_cost = deletion_register_shift_sub_cost_with(wt_aa_u8, span0, delta, |pos, alt| {
+            f64::from(single_delta_e[pos][alt])
+        });
         cand_scores[n_cands] = caches.eval_del(fused, wt_aa_u8, shifted) + sub_cost;
         n_cands += 1;
     }
@@ -1303,13 +1370,13 @@ fn score_s2_insertion_marginalized(
         if p > l {
             continue;
         }
-        let sub_cost = insertion_register_shift_sub_cost(
+        let sub_cost = insertion_register_shift_sub_cost_with(
             wt_aa_u8,
-            single_delta_e,
             ds0,
             ins_len,
             delta,
             |idx| mut_aa[idx],
+            |pos, alt| f64::from(single_delta_e[pos][alt]),
         );
         cand_scores[n_cands] =
             caches.eval_ins(fused, wt_aa_u8, p, &mut_aa[p..p + ins_len]) + sub_cost;

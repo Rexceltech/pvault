@@ -1304,6 +1304,73 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
 }
 
 #[test]
+fn inv_w25_hybrid_s2_unit_parity_between_dms_z_and_audit_bits() {
+    use pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_span;
+    use pvault_core::epistasis::{ColumnIndelProfile, score_analytical_indel_edit_bits};
+    use pvault_query::dms_scoring::vep::VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT;
+
+    let seq = "MDEFGHIKLMNPQRSTVWYD";
+    let mut land = synthetic_v5_landscape(seq, true, true);
+    land.default_indel_mode = Pvvep07DefaultIndelMode::HybridS2;
+    if let LandscapeNeuralOutput::V7(ref mut fused) = land.neural {
+        fused.default_indel_mode = Pvvep07DefaultIndelMode::HybridS2;
+        fused.sigma_3d = Some(4.0_f32);
+        fused.sigma_evo = Some(3.0_f32);
+        fused.s3d_potts_temp = 1.314_f32;
+        fused.evo_potts_temp = 2.255_f32;
+    }
+    let profiles = vec![
+        ColumnIndelProfile {
+            match_occupancy: 0.95,
+            del_open_bits: -4.0,
+            del_extend_bits: -0.6,
+            del_close_bits: -1.2,
+            junction_co_occ: 0.95,
+            match_info_bits: 1.8,
+            ins_open_bits: -5.0,
+            ins_extend_bits: -1.0,
+            ins_close_bits: -1.0,
+        };
+        seq.len()
+    ];
+    land.analytical_msa = Some(OwnedVepAnalyticalMsa {
+        profiles: profiles.clone(),
+        cov_start: 0,
+        cov_end: seq.len(),
+        r_msa: 0.95,
+    });
+
+    let del_res = residues_from_ascii("MDEFGHKLMNPQRSTVWYD"); // del I7
+    let audit_bits = land
+        .score_indel_bits(&del_res, false)
+        .expect("HybridS2 audit bits");
+    if let LandscapeNeuralOutput::V7(ref fused) = land.neural {
+        let z_potts = score_pvvep07_indel_edit_span(fused, &land.wt_aa, (6, 7), b"");
+        let analytical_bits = score_analytical_indel_edit_bits(
+            &land.ref_residues,
+            (6, 7),
+            &[],
+            Some((profiles.as_slice(), 0, seq.len())),
+            0.95,
+            None,
+        );
+        let sigma_cal_ref = fused
+            .sigma_cal_ref_nats()
+            .max(f64::from(fused.rms_min_scale));
+        let dms_z = z_potts
+            + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * (core::f64::consts::LN_2 * analytical_bits)
+                / sigma_cal_ref;
+        let dms_converted_bits = dms_z * fused.scale_bits();
+        assert!(
+            (f64::from(audit_bits) - dms_converted_bits).abs() < 1e-5,
+            "HybridS2 audit bits ({audit_bits}) must equal dms z * scale_bits ({dms_converted_bits})"
+        );
+    } else {
+        panic!("expected V7 landscape");
+    }
+}
+
+#[test]
 fn wave11b_batch_chromophore_indel_abstains_under_3d_only_and_preserves_non_triad_indel() {
     use pvault_core::epistasis::{BatchStruct3dStatus, PerResidue3dSiteTrack, Site1dFlags};
 
