@@ -638,6 +638,23 @@ pub enum CanonicalCofactorGroup {
 }
 
 const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
+
+/// Internal single-source-of-truth partition of non-excluded wwPDB CCD codes (`HA-15`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BiologicalCcdPartition {
+    PolynuclearFeSCluster = 1,
+    MonoatomicTransitionMetal = 2,
+    PolynuclearCopperCluster = 3,
+    MonoatomicRedoxManganese = 4,
+    PolynuclearRedoxManganese = 5,
+    AlkalineEarthCation = 6,
+    PorphyrinHeme = 7,
+    PolyatomicOrganicProsthetic = 8,
+    FoldingEssentialOrganic = 9,
+    EndogenousSubstrate = 10,
+    ExogenousSmallMolecule = 11,
+}
 const _: () = assert!(core::mem::size_of::<Option<CanonicalCofactorGroup>>() == 1);
 
 impl CofactorCode {
@@ -717,9 +734,10 @@ impl CofactorCode {
     }
 
     /// Classifies this component code into its closed 1-byte [`CcdChemicalRole`]
-    /// (`INV-AUDIT-ADT-TRUST-8`), serving as the single source of truth for
-    /// [`Self::is_non_biological_hetatm`], [`Self::from_hetatm_comp_id`], and
-    /// [`Self::classify_cofactor`].
+    /// (`INV-AUDIT-ADT-TRUST-8`), derived from the single [`BiologicalCcdPartition`] SSOT so
+    /// [`Self::chemical_role`], [`Self::classify_cofactor`], [`Self::canonical_group`],
+    /// [`Self::is_non_biological_hetatm`], [`Self::is_non_porphyrin_metal_or_cluster`], and
+    /// `pvault_3d::MetalClass::from_code` can never drift (`HA-15`).
     #[inline]
     #[must_use]
     pub fn chemical_role(&self) -> CcdChemicalRole {
@@ -736,85 +754,97 @@ impl CofactorCode {
         }
     }
 
+    /// Single non-recursive internal classification partition over all non-excluded wwPDB CCD
+    /// codes (`HA-15`). Returns `None` for excluded non-biological HETATMs (terminal caps,
+    /// `BioLiP2` artifacts/solvents, and standard/D-amino acid monomers).
     #[inline]
-    fn is_biological_cofactor_or_substrate(self) -> bool {
-        self.is_polynuclear_fe_s_cluster()
-            || self.is_porphyrin_heme()
-            || self.is_structural_transition_metal()
-            || self.is_redox_manganese_metal()
-            || self.is_alkaline_earth_cation()
-            || matches!(
-                self.as_str(),
-                "BCL"
-                    | "CLA"
-                    | "B12"
-                    | "CNC"
-                    | "COB"
-                    | "FAD"
-                    | "FMN"
-                    | "PLP"
-                    | "PMP"
-                    | "BTN"
-                    | "TPP"
-                    | "TDP"
-                    | "PQQ"
-                    | "MGD"
-                    | "MCD"
-                    | "MCN"
-                    | "PGD"
-                    | "6MO"
-                    | "MSS"
-                    | "MD1"
-                    | "F42"
-                    | "H4B"
-                    | "THB"
-                    | "PNS"
-                    | "GDP"
-                    | "GTP"
-                    | "GNP"
-                    | "GSP"
-                    | "GCP"
-            )
-            || ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&self).is_ok()
+    fn biological_partition(self) -> Option<BiologicalCcdPartition> {
+        if self.is_polymer_terminal_cap()
+            || self.is_crystallographic_solvent_or_buffer()
+            || self.is_standard_or_d_amino_acid()
+        {
+            return None;
+        }
+        let partition = match self.as_str() {
+            "SF4" | "F4S" | "FES" | "F3S" | "FS2" | "FS3" | "FS4" | "CFM" | "CFN" | "CLF"
+            | "FEO" | "ICS" | "NFU" | "NFE" | "FEC" | "HC0" | "HC1" => {
+                BiologicalCcdPartition::PolynuclearFeSCluster
+            }
+            "ZN" | "FE" | "FE2" | "CU" | "CU1" | "CU3" | "CO" | "CO3" | "MO" | "MOO" | "V"
+            | "NI3" => BiologicalCcdPartition::MonoatomicTransitionMetal,
+            "CUA" | "CUO" => BiologicalCcdPartition::PolynuclearCopperCluster,
+            "MN" | "MN3" => BiologicalCcdPartition::MonoatomicRedoxManganese,
+            "OEC" | "OEX" => BiologicalCcdPartition::PolynuclearRedoxManganese,
+            "MG" | "CA" => BiologicalCcdPartition::AlkalineEarthCation,
+            "HEM" | "HEC" | "HEA" | "HEB" | "HEO" | "HDD" | "DHE" | "SRM" => {
+                BiologicalCcdPartition::PorphyrinHeme
+            }
+            "F43" | "BCL" | "CLA" | "B12" | "CNC" | "COB" | "FAD" | "FMN" | "PLP" | "PMP"
+            | "BTN" | "TPP" | "TDP" | "PQQ" | "MGD" | "PCD" | "MCD" | "MCN" | "PGD" | "6MO"
+            | "MSS" | "MD1" | "F42" | "H4B" | "THB" | "PNS" => {
+                BiologicalCcdPartition::PolyatomicOrganicProsthetic
+            }
+            "GDP" | "GTP" | "GNP" | "GSP" | "GCP" | "IHP" => {
+                BiologicalCcdPartition::FoldingEssentialOrganic
+            }
+            _ if ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(&self).is_ok() => {
+                BiologicalCcdPartition::EndogenousSubstrate
+            }
+            _ => BiologicalCcdPartition::ExogenousSmallMolecule,
+        };
+        Some(partition)
     }
 
-    /// Maps a wwPDB CCD [`CofactorCode`] to its canonical [`CanonicalCofactorGroup`] SSOT
-    /// (`INV-T1-6`).
+    #[inline]
+    fn is_biological_cofactor_or_substrate(self) -> bool {
+        self.classify_cofactor()
+            .is_some_and(|class| class != CofactorClass::SmallMoleculeLigandOrInhibitor)
+    }
+
+    /// Maps a non-excluded wwPDB CCD [`CofactorCode`] to its canonical [`CanonicalCofactorGroup`]
+    /// SSOT (`INV-T1-6`, `HA-15`). Returns `None` for excluded non-biological HETATMs (including
+    /// `BioLiP2` crystallization artifacts such as `NI`, `MTE`, and `MOS`).
     #[inline]
     #[must_use]
     pub fn canonical_group(&self) -> Option<CanonicalCofactorGroup> {
         use CanonicalCofactorGroup as G;
-        if self.is_porphyrin_heme() {
-            return Some(G::Heme);
-        }
-        if self.is_polynuclear_fe_s_cluster() {
-            return Some(G::IronSulfur);
-        }
-        match self.as_str() {
-            "ZN" => Some(G::Zinc),
-            "FE" | "FE2" => Some(G::Iron),
-            "CU" | "CU1" | "CU3" => Some(G::Copper),
-            "MG" => Some(G::Magnesium),
-            "MN" | "MN3" => Some(G::Manganese),
-            "CA" => Some(G::Calcium),
-            "CO" | "CO3" => Some(G::Cobalt),
-            "FAD" | "FMN" => Some(G::Flavin),
-            "PLP" | "PMP" => Some(G::Plp),
-            "TPP" | "TDP" => Some(G::Thiamine),
-            "BTN" => Some(G::Biotin),
-            "B12" | "CNC" | "COB" => Some(G::Cobalamin),
-            "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(G::GuanineNucleotide),
-            "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => Some(G::AdenineNucleotide),
-            "NAD" | "NAI" | "NAP" | "NDP" => Some(G::Nad),
-            "SAM" | "SAH" => Some(G::Sam),
-            "COA" | "ACO" => Some(G::Coa),
-            "MGD" | "MCD" | "MCN" | "PGD" | "6MO" | "MO" | "MOO" | "MSS" | "MD1" | "MTE"
-            | "MOS" => Some(G::Molybdopterin),
-            "PQQ" => Some(G::Pqq),
-            "H4B" | "THB" => Some(G::Tetrahydrobiopterin),
-            "PNS" => Some(G::Phosphopantetheine),
-            "NI" | "NI3" | "F43" => Some(G::Nickel),
-            _ => None,
+        match self.biological_partition()? {
+            BiologicalCcdPartition::PorphyrinHeme => Some(G::Heme),
+            BiologicalCcdPartition::PolynuclearFeSCluster => Some(G::IronSulfur),
+            BiologicalCcdPartition::MonoatomicRedoxManganese
+            | BiologicalCcdPartition::PolynuclearRedoxManganese => Some(G::Manganese),
+            BiologicalCcdPartition::PolynuclearCopperCluster => Some(G::Copper),
+            BiologicalCcdPartition::MonoatomicTransitionMetal
+            | BiologicalCcdPartition::AlkalineEarthCation
+            | BiologicalCcdPartition::PolyatomicOrganicProsthetic
+            | BiologicalCcdPartition::FoldingEssentialOrganic
+            | BiologicalCcdPartition::EndogenousSubstrate
+            | BiologicalCcdPartition::ExogenousSmallMolecule => match self.as_str() {
+                "ZN" => Some(G::Zinc),
+                "FE" | "FE2" => Some(G::Iron),
+                "CU" | "CU1" | "CU3" => Some(G::Copper),
+                "MG" => Some(G::Magnesium),
+                "CA" => Some(G::Calcium),
+                "CO" | "CO3" => Some(G::Cobalt),
+                "FAD" | "FMN" => Some(G::Flavin),
+                "PLP" | "PMP" => Some(G::Plp),
+                "TPP" | "TDP" => Some(G::Thiamine),
+                "BTN" => Some(G::Biotin),
+                "B12" | "CNC" | "COB" => Some(G::Cobalamin),
+                "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(G::GuanineNucleotide),
+                "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => Some(G::AdenineNucleotide),
+                "NAD" | "NAI" | "NAP" | "NDP" => Some(G::Nad),
+                "SAM" | "SAH" => Some(G::Sam),
+                "COA" | "ACO" => Some(G::Coa),
+                "MGD" | "PCD" | "MCD" | "MCN" | "PGD" | "6MO" | "MO" | "MOO" | "MSS" | "MD1" => {
+                    Some(G::Molybdopterin)
+                }
+                "PQQ" => Some(G::Pqq),
+                "H4B" | "THB" => Some(G::Tetrahydrobiopterin),
+                "PNS" => Some(G::Phosphopantetheine),
+                "NI3" | "F43" => Some(G::Nickel),
+                _ => None,
+            },
         }
     }
 
@@ -836,88 +866,58 @@ impl CofactorCode {
     }
 
     /// Classifies a non-artifact [`CofactorCode`] into its 4-way [`CofactorClass`], returning `None`
-    /// for every `BioLiP2` crystallographic artifact / solvent / placeholder and polymer terminal
-    /// cap (`ACE`, `FOR`, `NH2`, `NME`; `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`, `INV-W1B-COFACTOR-MOTIF-7`).
+    /// for every `BioLiP2` crystallographic artifact / solvent / placeholder, polymer terminal cap
+    /// (`ACE`, `FOR`, `NH2`, `NME`), and standard/D-amino acid monomer
+    /// (`INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`, `INV-W1B-COFACTOR-MOTIF-7`, `HA-15`).
     #[inline]
     #[must_use]
     pub fn classify_cofactor(&self) -> Option<CofactorClass> {
-        if self.is_non_biological_hetatm() {
-            return None;
-        }
-        if self.is_polynuclear_fe_s_cluster()
-            || self.is_porphyrin_heme()
-            || self.is_structural_transition_metal()
-            || self.is_redox_manganese_metal()
-            || matches!(
-                self.as_str(),
-                "BCL"
-                    | "CLA"
-                    | "B12"
-                    | "CNC"
-                    | "COB"
-                    | "FAD"
-                    | "FMN"
-                    | "PLP"
-                    | "PMP"
-                    | "BTN"
-                    | "TPP"
-                    | "TDP"
-                    | "PQQ"
-                    | "MGD"
-                    | "MCD"
-                    | "MCN"
-                    | "PGD"
-                    | "6MO"
-                    | "MSS"
-                    | "MD1"
-                    | "F42"
-                    | "H4B"
-                    | "THB"
-                    | "PNS"
-            )
-        {
-            Some(CofactorClass::ProstheticMetalOrRedox)
-        } else if self.is_alkaline_earth_cation()
-            || matches!(self.as_str(), "GDP" | "GTP" | "GNP" | "GSP" | "GCP" | "IHP")
-        {
-            Some(CofactorClass::FoldingEssentialLigand)
-        } else if ENDOGENOUS_SUBSTRATE_CCD_CODES.binary_search(self).is_ok() {
-            Some(CofactorClass::ReversibleCatalyticSubstrate)
-        } else {
-            Some(CofactorClass::SmallMoleculeLigandOrInhibitor)
-        }
+        let class = match self.biological_partition()? {
+            BiologicalCcdPartition::PolynuclearFeSCluster
+            | BiologicalCcdPartition::MonoatomicTransitionMetal
+            | BiologicalCcdPartition::PolynuclearCopperCluster
+            | BiologicalCcdPartition::MonoatomicRedoxManganese
+            | BiologicalCcdPartition::PolynuclearRedoxManganese
+            | BiologicalCcdPartition::PorphyrinHeme
+            | BiologicalCcdPartition::PolyatomicOrganicProsthetic => {
+                CofactorClass::ProstheticMetalOrRedox
+            }
+            BiologicalCcdPartition::AlkalineEarthCation
+            | BiologicalCcdPartition::FoldingEssentialOrganic => {
+                CofactorClass::FoldingEssentialLigand
+            }
+            BiologicalCcdPartition::EndogenousSubstrate => {
+                CofactorClass::ReversibleCatalyticSubstrate
+            }
+            BiologicalCcdPartition::ExogenousSmallMolecule => {
+                CofactorClass::SmallMoleculeLigandOrInhibitor
+            }
+        };
+        Some(class)
     }
 
-    /// Returns `true` if this component code is a non-artifact polynuclear Fe-S / `FeMo` metallocluster.
+    /// Returns `true` if this component code is a non-artifact polynuclear Fe-S / `FeMo` / `FeNi`
+    /// metallocluster (`SF4`, `F4S`, `FES`, `F3S`, `FS2`, `FS3`, `FS4`, `CFM`, `CFN`, `CLF`,
+    /// `FEO`, `ICS`, `NFU`, `NFE`, `FEC`, `HC0`, `HC1`).
     #[inline]
     #[must_use]
     pub fn is_polynuclear_fe_s_cluster(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer()
-            && matches!(
-                self.as_str(),
-                "SF4"
-                    | "F4S"
-                    | "FES"
-                    | "F3S"
-                    | "FS2"
-                    | "FS3"
-                    | "FS4"
-                    | "CFM"
-                    | "CFN"
-                    | "CLF"
-                    | "FEO"
-            )
+        self.biological_partition() == Some(BiologicalCcdPartition::PolynuclearFeSCluster)
     }
 
-    /// Returns `true` if this component code is a non-artifact structural/catalytic transition metal.
+    /// Returns `true` if this component code is a non-artifact structural/catalytic transition
+    /// metal ion or dinuclear copper cluster (`ZN`, `FE`, `FE2`, `CU`, `CU1`, `CU3`, `CO`, `CO3`,
+    /// `MO`, `MOO`, `V`, `NI3`, `CUA`, `CUO`).
     #[inline]
     #[must_use]
     pub fn is_structural_transition_metal(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer()
-            && matches!(
-                self.as_str(),
-                "ZN" | "FE" | "FE2" | "CU" | "CU1" | "CU3" | "CO" | "CO3" | "MO" | "MOO" | "V"
+        matches!(
+            self.biological_partition(),
+            Some(
+                BiologicalCcdPartition::MonoatomicTransitionMetal
+                    | BiologicalCcdPartition::PolynuclearCopperCluster
             )
+        )
     }
 
     /// Returns `true` if this component code is a non-artifact alkaline-earth cation (`MG`, `CA`)
@@ -925,16 +925,23 @@ impl CofactorCode {
     #[inline]
     #[must_use]
     pub fn is_alkaline_earth_cation(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer() && matches!(self.as_str(), "MG" | "CA")
+        self.biological_partition() == Some(BiologicalCcdPartition::AlkalineEarthCation)
     }
 
-    /// Returns `true` if this component code is a non-artifact redox manganese metal ion (`MN`,
-    /// `MN3`), aligned with `pvault_3d::MetalClass::ManganeseRedox` and classified under
-    /// [`CofactorClass::ProstheticMetalOrRedox`] (`INV-W12-COFACTOR-SSOT-1`).
+    /// Returns `true` if this component code is a non-artifact redox manganese ion or cluster
+    /// (`MN`, `MN3`, `OEC`, `OEX`), aligned with `pvault_3d::MetalClass::ManganeseRedox` and
+    /// classified under [`CofactorClass::ProstheticMetalOrRedox`] (`INV-W12-COFACTOR-SSOT-1`,
+    /// `HA-15`).
     #[inline]
     #[must_use]
     pub fn is_redox_manganese_metal(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer() && matches!(self.as_str(), "MN" | "MN3")
+        matches!(
+            self.biological_partition(),
+            Some(
+                BiologicalCcdPartition::MonoatomicRedoxManganese
+                    | BiologicalCcdPartition::PolynuclearRedoxManganese
+            )
+        )
     }
 
     /// Returns `true` if this component code is a divalent nucleotide-bridge cation (`MG`, `MN`,
@@ -942,24 +949,34 @@ impl CofactorCode {
     #[inline]
     #[must_use]
     pub fn is_divalent_nucleotide_bridge_cation(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer()
-            && matches!(self.as_str(), "MG" | "MN" | "MN3")
+        match self.biological_partition() {
+            Some(BiologicalCcdPartition::MonoatomicRedoxManganese) => true,
+            Some(BiologicalCcdPartition::AlkalineEarthCation) => self.as_str() == "MG",
+            _ => false,
+        }
     }
 
     /// Returns `true` if this component code is any monoatomic biological metal ion (transition,
-    /// redox manganese, or alkaline-earth), excluding polyatomic organic/Fe-S/porphyrin cofactors
-    /// (`INV-W12-COFACTOR-SSOT-1`).
+    /// redox manganese, or alkaline-earth), strictly excluding polyatomic organic/porphyrin
+    /// cofactors and polynuclear clusters (`Fe-S`, `CUA`/`CUO`, `OEC`/`OEX`;
+    /// `INV-W12-COFACTOR-SSOT-1`).
     #[inline]
     #[must_use]
     pub fn is_monoatomic_biological_metal(&self) -> bool {
-        self.is_structural_transition_metal()
-            || self.is_redox_manganese_metal()
-            || self.is_alkaline_earth_cation()
+        matches!(
+            self.biological_partition(),
+            Some(
+                BiologicalCcdPartition::MonoatomicTransitionMetal
+                    | BiologicalCcdPartition::MonoatomicRedoxManganese
+                    | BiologicalCcdPartition::AlkalineEarthCation
+            )
+        )
     }
 
     /// Returns `true` if this component code is a polyatomic prosthetic or redox cofactor
-    /// (`HEM`/`HEC`, `FAD`/`FMN`, `PLP`, `MGD`, `TPP`, `BTN`, `B12`, `PQQ`, `H4B`, Fe-S clusters),
-    /// strictly excluding monoatomic metal ions (`INV-W12-COFACTOR-SSOT-1`).
+    /// (`HEM`/`HEC`, `FAD`/`FMN`, `PLP`, `MGD`, `PCD`, `F43`, `TPP`, `BTN`, `B12`, `PQQ`, `H4B`,
+    /// Fe-S clusters, `CUA`/`CUO`, `OEC`/`OEX`), strictly excluding monoatomic metal ions
+    /// (`INV-W12-COFACTOR-SSOT-1`).
     #[inline]
     #[must_use]
     pub fn is_polyatomic_prosthetic_cofactor(&self) -> bool {
@@ -972,43 +989,28 @@ impl CofactorCode {
     #[inline]
     #[must_use]
     pub fn is_porphyrin_heme(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer()
-            && matches!(
-                self.as_str(),
-                "HEM" | "HEC" | "HEA" | "HEB" | "HEO" | "HDD" | "DHE" | "SRM"
-            )
+        self.biological_partition() == Some(BiologicalCcdPartition::PorphyrinHeme)
     }
 
-    /// Returns `true` if this component code is a non-artifact, non-porphyrin transition/divalent metal ion
-    /// or polynuclear metallocluster (`Zn2+`, `Fe-S`, `FeMo-co`, `Cu`, `Mn`, `Mg`, `Ca`, `Co`, `Mo`, `V`,
-    /// `INV-3D-HOLO-COFACTOR-METAL-MASK-5`, `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`).
+    /// Returns `true` if this component code is a non-artifact, non-porphyrin transition/divalent
+    /// metal ion or polynuclear metallocluster (`Zn2+`, `Fe-S`, `FeMo-co`, `Cu`/`CUA`/`CUO`,
+    /// `Mn`/`OEC`/`OEX`, `Mg`, `Ca`, `Co`, `Mo`, `V`, `NI3`), standing in exact 1-to-1 bijection
+    /// with `pvault_3d::MetalClass::from_code(code).is_some()`
+    /// (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`, `INV-COFACTOR-BIOLIP2-463-AND-CLASS-1`, `HA-15`).
     #[inline]
     #[must_use]
     pub fn is_non_porphyrin_metal_or_cluster(&self) -> bool {
-        !self.is_crystallographic_solvent_or_buffer()
-            && (self.is_structural_transition_metal()
-                || self.is_alkaline_earth_cation()
-                || self.is_redox_manganese_metal()
-                || self.is_polynuclear_fe_s_cluster()
-                || matches!(
-                    self.as_str(),
-                    "NI3"
-                        | "RH"
-                        | "SN"
-                        | "BI"
-                        | "ICS"
-                        | "HC0"
-                        | "HC1"
-                        | "PCD"
-                        | "MGD"
-                        | "CUA"
-                        | "CUO"
-                        | "NFU"
-                        | "NFE"
-                        | "FEC"
-                        | "OEC"
-                        | "OEX"
-                ))
+        matches!(
+            self.biological_partition(),
+            Some(
+                BiologicalCcdPartition::PolynuclearFeSCluster
+                    | BiologicalCcdPartition::MonoatomicTransitionMetal
+                    | BiologicalCcdPartition::PolynuclearCopperCluster
+                    | BiologicalCcdPartition::MonoatomicRedoxManganese
+                    | BiologicalCcdPartition::PolynuclearRedoxManganese
+                    | BiologicalCcdPartition::AlkalineEarthCation
+            )
+        )
     }
 
     /// Returns `true` if this component code is a non-artifact coordinating metal ion, metallocluster,

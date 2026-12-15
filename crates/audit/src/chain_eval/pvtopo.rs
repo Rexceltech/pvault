@@ -6,9 +6,7 @@
 use super::PrecomputedChainSpine;
 use super::spine::{
     StandaloneProjected3dTrack, Tm3dChainEvalCache, Tm3dTemplateTrack, TmSpan3dEnvironment,
-    classify_tm_helix_3d_slab_evidence, classify_tm_helix_domain_context,
     evaluate_standalone_span_envs, span_contradicted_by_beta_barrel_spans,
-    tm_helix_posterior_passes_admission,
 };
 use core::cell::RefCell;
 use core::num::NonZeroU16;
@@ -872,13 +870,13 @@ impl PvTopoSpineCache {
 }
 
 /// Maps chain [`super::biology::TaxonomicKingdom`] into the closed 1-byte [`LipoboxGuardMode`]
-/// gating prokaryotic `LspA` lipobox blocking (`INV-W1C-LIPOBOX-KINGDOM-4`).
+/// gating prokaryotic `LspA` lipobox blocking strictly for confirmed prokaryotes (`HA-13`).
 #[inline]
 #[must_use]
 pub(in crate::chain_eval) const fn lipobox_guard_mode_for_kingdom(
     kingdom: super::biology::TaxonomicKingdom,
 ) -> LipoboxGuardMode {
-    LipoboxGuardMode::from_is_eukaryotic(kingdom.is_eukaryotic())
+    LipoboxGuardMode::from_is_prokaryotic(kingdom.is_prokaryotic())
 }
 
 /// Unified `PVTOPO01`-first signal-peptide posterior source across loop-0 BP, N-terminal evidence,
@@ -1418,117 +1416,144 @@ pub(crate) const fn is_pvtopo_alpha_span_refuted_by_3d_env(
         )
 }
 
+/// Closed 1-byte provenance tag distinguishing `RM-177` 3D membrane-slab spans from neural
+/// `PVTOPO01` α-TM span predictions inside the unified hybrid merge kernel (`HA-6`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum TmSpanOrigin {
+    Rm177Slab3d = 1,
+    PvTopoNeural = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TmSpanOrigin>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TmSpanOrigin>>() == 1);
+
+#[derive(Copy, Clone, Debug)]
+struct TaggedTmCandidate {
+    dto: TopologySpanDto,
+    origin: TmSpanOrigin,
+}
+
 #[inline]
 fn build_candidate_tm_topology_dto(
     residues: &[Residue],
     span: ConstructSpan1,
     chain_bounds: Option<ConstructSpan1>,
-    allow_absent_hessa_as_zero: bool,
-) -> Option<TopologySpanDto> {
-    let best_dg_opt = chain_bounds
+) -> TopologySpanDto {
+    let dg = chain_bounds
         .and_then(|bounds| best_hessa_window_dg_kcal_overlapping(residues, span, bounds, 1))
         .map(|(_, dg)| dg)
-        .filter(|dg| dg.is_finite());
-    let dg = match best_dg_opt {
-        Some(v) => v,
-        None if allow_absent_hessa_as_zero => 0.0,
-        None => return None,
-    };
-    Some(TopologySpanDto {
+        .filter(|dg| dg.is_finite())
+        .unwrap_or(0.0);
+    TopologySpanDto {
         kind: TopologySpanKind::TransmembraneHelix,
         span,
         peak_score: ((-dg) * 100.0).round() / 100.0,
         provenance: None,
         oligomer_state: None,
         heptad_stutters: None,
-    })
+    }
 }
 
-fn filter_pvtopo_extra_alpha_tm_spans<'s>(
+/// Shared single-source-of-truth hybrid α-TM candidate merger and 3D-refutation filter used by
+/// both [`evaluate_pvtopo_rm177_hybrid`] and [`evaluate_pvtopo_rm177_hybrid_standalone`] (`HA-6`):
+/// - All `Rm177Slab3d` spans are accepted unconditionally.
+/// - Non-overlapping `PvTopoNeural` spans not contradicted by an `RM-177` β-barrel slab are
+///   trusted directly unless physically refuted per-span by 3D geometry
+///   (`NonSpanningLoop` / `BuriedInHydrophilicGlobularShell`), retiring legacy 1D Hessa re-gating.
+fn merge_and_filter_hybrid_tm_candidates<'s, F>(
     residues: &[Residue],
-    candidate_dtos: Vec<TopologySpanDto>,
-    is_rm177_flags: Vec<bool>,
     rm177_alpha_spans: &[ConstructSpan1],
-    pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
-    spine: &'s PrecomputedChainSpine,
-) -> (Vec<TopologySpanDto>, Option<Tm3dChainEvalCache<'s>>) {
-    use pvault_core::biophysics::{
-        DecisionCostProfile, TmHelixDomainContext, TmHelixEvidenceInput,
-        fuse_single_tm_helix_posterior,
-    };
-
-    // Keep parallel order sorted by (start, end) so the reused `Tm3dChainEvalCache` matches
-    // Stage 4's sorted span slice (`matches_spans`) without rebuilding.
-    let mut indexed: Vec<(TopologySpanDto, bool)> =
-        candidate_dtos.into_iter().zip(is_rm177_flags).collect();
-    indexed.sort_by_key(|(s, _)| (s.span.start_1based(), s.span.end_1based()));
-    let sorted_dtos: Vec<TopologySpanDto> = indexed.iter().map(|(s, _)| *s).collect();
-    let sorted_rm177: Vec<bool> = indexed.iter().map(|(_, r)| *r).collect();
-
-    let tm_cache = Tm3dChainEvalCache::build_owned(residues, sorted_dtos.clone(), spine);
-    let slab_evs: Vec<pvault_core::biophysics::Tm3dSlabEvidence> = (0..sorted_dtos.len())
-        .map(|i| classify_tm_helix_3d_slab_evidence(i, rm177_alpha_spans, &tm_cache))
-        .collect();
-    let domain_ctxs: Vec<TmHelixDomainContext> = (0..sorted_dtos.len())
-        .map(|i| classify_tm_helix_domain_context(i, slab_evs[i], pre_domak_pdom, &tm_cache))
-        .collect();
-    let insertion_context = super::spine::resolve_tm_insertion_context(
-        &sorted_dtos,
-        &slab_evs,
-        &domain_ctxs,
-        Some(&sorted_rm177),
+    pvtopo_alpha_spans: &[ConstructSpan1],
+    is_contradicted_by_beta_barrel: impl Fn(ConstructSpan1) -> bool,
+    eval_3d_envs: F,
+) -> (Vec<TopologySpanDto>, Option<Tm3dChainEvalCache<'s>>)
+where
+    F: FnOnce(Vec<TopologySpanDto>) -> (Vec<TmSpan3dEnvironment>, Option<Tm3dChainEvalCache<'s>>),
+{
+    let chain_bounds =
+        ConstructSpan1::from_raw_1based(1, u16::try_from(residues.len()).unwrap_or(u16::MAX));
+    let mut tagged: Vec<TaggedTmCandidate> = Vec::with_capacity(
+        rm177_alpha_spans
+            .len()
+            .saturating_add(pvtopo_alpha_spans.len()),
     );
+    for &r_span in rm177_alpha_spans {
+        tagged.push(TaggedTmCandidate {
+            dto: build_candidate_tm_topology_dto(residues, r_span, chain_bounds),
+            origin: TmSpanOrigin::Rm177Slab3d,
+        });
+    }
+    let mut has_pvtopo_extra = false;
+    for &p_span in pvtopo_alpha_spans {
+        if rm177_alpha_spans
+            .iter()
+            .any(|&rs| spans_overlap_min(rs, p_span, RM177_SPAN_OVERLAP_MIN_AA))
+            || is_contradicted_by_beta_barrel(p_span)
+        {
+            continue;
+        }
+        tagged.push(TaggedTmCandidate {
+            dto: build_candidate_tm_topology_dto(residues, p_span, chain_bounds),
+            origin: TmSpanOrigin::PvTopoNeural,
+        });
+        has_pvtopo_extra = true;
+    }
+    tagged.sort_by_key(|c| (c.dto.span.start_1based(), c.dto.span.end_1based()));
 
-    let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(sorted_dtos.len());
-    for (i, &dto) in sorted_dtos.iter().enumerate() {
-        if sorted_rm177[i] {
-            kept.push(dto);
-            continue;
-        }
-        let env = tm_cache.resolved_env(i);
-        if is_pvtopo_alpha_span_refuted_by_3d_env(env, false) || !dto.peak_score.is_finite() {
-            continue;
-        }
-        let post = fuse_single_tm_helix_posterior(
-            TmHelixEvidenceInput {
-                hessa_dg_kcal: -dto.peak_score,
-                domain_context: domain_ctxs[i],
-                slab_3d: slab_evs[i],
-                insertion_context,
-            },
-            DecisionCostProfile::HighFpCostWarningOrCrop,
-        );
-        if tm_helix_posterior_passes_admission(&post) {
-            kept.push(dto);
+    let sorted_dtos: Vec<TopologySpanDto> = tagged.iter().map(|c| c.dto).collect();
+    if !has_pvtopo_extra {
+        return (sorted_dtos, None);
+    }
+
+    let (envs, tm_cache) = eval_3d_envs(sorted_dtos);
+    let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(tagged.len());
+    for (cand, env) in tagged.iter().zip(envs.iter().copied()) {
+        match cand.origin {
+            TmSpanOrigin::Rm177Slab3d => kept.push(cand.dto),
+            TmSpanOrigin::PvTopoNeural => {
+                if !is_pvtopo_alpha_span_refuted_by_3d_env(env, false) {
+                    kept.push(cand.dto);
+                }
+            }
         }
     }
-    let reusable_cache = (kept.len() == sorted_dtos.len()).then_some(tm_cache);
+    let reusable_cache = (kept.len() == tagged.len()).then_some(tm_cache).flatten();
     (kept, reusable_cache)
 }
 
-/// Evaluates the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid (`INV-TOPO-SINGLE-PASS-SPINE-1`,
-/// `INV-W13-TM-POSTERIOR-SSOT-1`):
-/// - Inside modeled 3D regions, `RM-177` `AlphaTm` spans govern and replace overlapping `PVTOPO01 v2` spans.
-/// - Non-overlapping `PVTOPO01 v2` α-TM spans (including exposed 1-TM receptors such as `EGFR` and
-///   unmodeled C-terminal TM anchors on partial crystals) are retained strictly when not physically
-///   refuted per-span by `TmSpan3dEnvironment::{NonSpanningLoop, BuriedInHydrophilicGlobularShell}`,
-///   an overlapping `RM-177` β-barrel slab, an absent/non-finite Hessa window, or a sub-threshold
-///   calibrated biophysical `fuse_single_tm_helix_posterior` (`< 0.50` / `Abstained`).
-/// - β-barrel OMP detection takes the high-specificity union of `RM-177` `BetaOmp` and `PVTOPO01 v2`
-///   `BetaOmp` (absent `RM-177` `AlphaTm` evidence), rescuing OMPs missed by global 3D slab detection.
+/// Canonical `AlphaTm` / `BetaOmp` mutual exclusivity shared verbatim between production and
+/// standalone `PVTOPO01 + RM-177` hybrid evaluators (`HA-6`).
+#[inline]
+const fn resolve_hybrid_beta_omp(
+    alpha_span_count: usize,
+    rm177_alpha_count: usize,
+    has_omp_beta_barrel_3d: bool,
+    pvtopo_has_beta_omp: bool,
+) -> bool {
+    alpha_span_count == 0
+        && (has_omp_beta_barrel_3d || (pvtopo_has_beta_omp && rm177_alpha_count == 0))
+}
+
+/// Evaluates the interval-scoped `PVTOPO01 v3 + RM-177` 3D membrane-slab hybrid (`INV-TOPO-SINGLE-PASS-SPINE-1`,
+/// `HA-6`):
+/// - Inside modeled 3D regions, `RM-177` `AlphaTm` spans govern and replace overlapping `PVTOPO01` spans.
+/// - Non-overlapping `PVTOPO01` α-TM spans (including exposed 1-TM receptors such as `EGFR` and
+///   unmodeled C-terminal TM anchors on partial crystals) are trusted directly unless physically
+///   refuted per-span by `TmSpan3dEnvironment::{NonSpanningLoop, BuriedInHydrophilicGlobularShell}`
+///   or an overlapping `RM-177` β-barrel slab (zero legacy 1D Hessa re-gating).
+/// - β-barrel OMP detection enforces strict `AlphaTm`/`BetaOmp` mutual exclusivity via
+///   [`resolve_hybrid_beta_omp`].
 #[must_use]
 pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
     residues: &[Residue],
     pvtopo: &PvTopoSpineCache,
-    pre_domak_pdom: &crate::linkers_orthologs::PreDomakPdomResult,
     spine: &'s PrecomputedChainSpine,
 ) -> PvTopoHybridOutcome<'s> {
     let seq_len = residues.len();
     let slabs = &spine.core.membrane_slabs_3d;
     let (primary_track, _afdb_track) = spine.tm_3d_tracks();
     let primary_modeled = build_track_modeled_3d_mask(primary_track, seq_len);
-    let chain_bounds =
-        ConstructSpan1::from_raw_1based(1, u16::try_from(seq_len).unwrap_or(u16::MAX));
 
     // 1. Collect active RM-177 AlphaTm slab spans (prefer primary, add non-overlapping AFDB spans
     //    outside primary's modeled 3D region).
@@ -1559,62 +1584,27 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
         }
     }
 
-    // 2. Build candidate TopologySpanDtos with real Hessa `peak_score` UP FRONT so both 3D
-    //    globular-domain classification and calibrated posterior gating execute in one pass.
-    //    Non-RM-177 PVTOPO spans lacking a finite Hessa window fail closed (`None` -> rejected).
-    let mut candidate_dtos: Vec<TopologySpanDto> = Vec::with_capacity(
-        rm177_alpha_spans
-            .len()
-            .saturating_add(pvtopo.alpha_tm_spans.len()),
+    // 2. Unified span merge & per-span 3D physical refutation check (zero legacy Hessa re-gating).
+    let (alpha_tm_spans, tm_3d_cache) = merge_and_filter_hybrid_tm_candidates(
+        residues,
+        &rm177_alpha_spans,
+        &pvtopo.alpha_tm_spans,
+        |p_span| slabs.span_contradicted_by_beta_barrel(p_span),
+        |sorted_dtos| {
+            let n = sorted_dtos.len();
+            let tm_cache = Tm3dChainEvalCache::build_owned(residues, sorted_dtos, spine);
+            let envs = (0..n).map(|i| tm_cache.resolved_env(i)).collect();
+            (envs, Some(tm_cache))
+        },
     );
-    let mut is_rm177_flags: Vec<bool> = Vec::with_capacity(
-        rm177_alpha_spans
-            .len()
-            .saturating_add(pvtopo.alpha_tm_spans.len()),
+
+    // 3. Unified AlphaTm/BetaOmp mutual exclusivity (parity with standalone evaluator).
+    let has_omp_beta_barrel = resolve_hybrid_beta_omp(
+        alpha_tm_spans.len(),
+        rm177_alpha_spans.len(),
+        slabs.has_omp_beta_barrel_3d,
+        pvtopo.has_beta_omp(),
     );
-    for &r_span in &rm177_alpha_spans {
-        if let Some(dto) = build_candidate_tm_topology_dto(residues, r_span, chain_bounds, true) {
-            candidate_dtos.push(dto);
-            is_rm177_flags.push(true);
-        }
-    }
-    let mut has_pvtopo_extra = false;
-    for &p_span in &pvtopo.alpha_tm_spans {
-        if rm177_alpha_spans
-            .iter()
-            .any(|&rs| spans_overlap_min(rs, p_span, RM177_SPAN_OVERLAP_MIN_AA))
-        {
-            continue;
-        }
-        if slabs.span_contradicted_by_beta_barrel(p_span) {
-            continue;
-        }
-        if let Some(dto) = build_candidate_tm_topology_dto(residues, p_span, chain_bounds, false) {
-            candidate_dtos.push(dto);
-            is_rm177_flags.push(false);
-            has_pvtopo_extra = true;
-        }
-    }
-
-    let (alpha_tm_spans, tm_3d_cache) = if has_pvtopo_extra {
-        filter_pvtopo_extra_alpha_tm_spans(
-            residues,
-            candidate_dtos,
-            is_rm177_flags,
-            &rm177_alpha_spans,
-            pre_domak_pdom,
-            spine,
-        )
-    } else {
-        candidate_dtos.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
-        (candidate_dtos, None)
-    };
-
-    // 3. High-specificity hybrid β-barrel OMP authority (`PVTOPO01 v2` β-OMP FPR = 0.01% across
-    //    15,926 non-OMP proteins): true if RM-177 3D detected BetaOmp OR PVTOPO01 v2 detected
-    //    BetaOmp without contradictory RM-177 AlphaTm helices.
-    let has_omp_beta_barrel =
-        slabs.has_omp_beta_barrel_3d || (pvtopo.has_beta_omp() && rm177_alpha_spans.is_empty());
 
     PvTopoHybridOutcome {
         alpha_tm_spans,
@@ -1626,7 +1616,7 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
 
 /// Compact query-projected `RM-177` 3D membrane-slab summary and per-residue 3D backbone track
 /// for standalone `PVTOPO01 + RM-177` hybrid evaluation without constructing a full chain spine
-/// (`INV-W13-TM-POSTERIOR-SSOT-1`).
+/// (`HA-6`).
 #[derive(Clone, Debug, Default)]
 pub struct StandaloneMembraneSlab3d {
     pub class: MembraneSlabClass,
@@ -1665,104 +1655,16 @@ pub struct StandalonePvTopoHybridOutcome {
     pub beta_spans: Vec<ConstructSpan1>,
 }
 
-fn filter_standalone_extra_alpha_tm_spans(
-    residues: &[Residue],
-    candidate_dtos: Vec<TopologySpanDto>,
-    is_rm177_flags: Vec<bool>,
-    slab: &StandaloneMembraneSlab3d,
-) -> Vec<ConstructSpan1> {
-    use pvault_core::biophysics::{
-        Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput,
-        fuse_single_tm_helix_posterior,
-    };
-
-    let mut indexed: Vec<(TopologySpanDto, bool)> =
-        candidate_dtos.into_iter().zip(is_rm177_flags).collect();
-    indexed.sort_by_key(|(s, _)| (s.span.start_1based(), s.span.end_1based()));
-    let sorted_dtos: Vec<TopologySpanDto> = indexed.iter().map(|(s, _)| *s).collect();
-    let sorted_rm177: Vec<bool> = indexed.iter().map(|(_, r)| *r).collect();
-
-    let track = StandaloneProjected3dTrack {
-        modeled_ca: &slab.modeled_ca,
-        modeled_sc_dir: &slab.modeled_sc_dir,
-        is_globular_structured: &slab.is_globular_structured,
-        crosses_gap_after: &slab.crosses_gap_after,
-    };
-    let envs = evaluate_standalone_span_envs(residues, &sorted_dtos, &track);
-
-    // Map per-span `(is_rm177, env)` into `(Tm3dSlabEvidence, TmHelixDomainContext)` identically to
-    // production `classify_tm_helix_3d_slab_evidence` + `classify_tm_helix_domain_context` so
-    // 3D-refuted globular/hairpin spans never falsely activate `MultiPassCooperative`.
-    let mut slab_evs: Vec<Tm3dSlabEvidence> = Vec::with_capacity(sorted_dtos.len());
-    let mut domain_ctxs: Vec<TmHelixDomainContext> = Vec::with_capacity(sorted_dtos.len());
-    for (i, &env) in envs.iter().enumerate() {
-        if sorted_rm177[i] {
-            slab_evs.push(Tm3dSlabEvidence::CorroboratedByBundleSlab);
-            domain_ctxs.push(TmHelixDomainContext::None);
-        } else {
-            match env {
-                TmSpan3dEnvironment::NonSpanningLoop => {
-                    slab_evs.push(Tm3dSlabEvidence::DisprovedSolubleNonSlab);
-                    domain_ctxs.push(TmHelixDomainContext::None);
-                }
-                TmSpan3dEnvironment::BuriedInHydrophilicGlobularShell => {
-                    slab_evs.push(Tm3dSlabEvidence::Unmodeled);
-                    domain_ctxs.push(TmHelixDomainContext::Inside3dGlobularFold);
-                }
-                TmSpan3dEnvironment::Unmodeled
-                | TmSpan3dEnvironment::ExposedLipidBeltOrTmBundle
-                | TmSpan3dEnvironment::InsufficientFlankContext => {
-                    slab_evs.push(Tm3dSlabEvidence::Unmodeled);
-                    domain_ctxs.push(TmHelixDomainContext::None);
-                }
-            }
-        }
-    }
-
-    let insertion_context = super::spine::resolve_tm_insertion_context(
-        &sorted_dtos,
-        &slab_evs,
-        &domain_ctxs,
-        Some(&sorted_rm177),
-    );
-
-    let mut kept: Vec<ConstructSpan1> = Vec::with_capacity(sorted_dtos.len());
-    for (i, &dto) in sorted_dtos.iter().enumerate() {
-        if sorted_rm177[i] {
-            kept.push(dto.span);
-            continue;
-        }
-        if is_pvtopo_alpha_span_refuted_by_3d_env(envs[i], false) || !dto.peak_score.is_finite() {
-            continue;
-        }
-        let post = fuse_single_tm_helix_posterior(
-            TmHelixEvidenceInput {
-                hessa_dg_kcal: -dto.peak_score,
-                domain_context: domain_ctxs[i],
-                slab_3d: slab_evs[i],
-                insertion_context,
-            },
-            DecisionCostProfile::HighFpCostWarningOrCrop,
-        );
-        if tm_helix_posterior_passes_admission(&post) {
-            kept.push(dto.span);
-        }
-    }
-    kept
-}
-
 /// Canonical standalone Single-Source-of-Truth `PVTOPO01 v3 + RM-177` 3D membrane-slab hybrid
-/// evaluator sharing the exact internal `pvault-audit` `tm_3d_bayes`, `tm_slab`, and calibrated
-/// `TM_HARD_CONFLICT_MIN_POSTERIOR` (`>= 0.50`) kernels with [`evaluate_pvtopo_rm177_hybrid`].
+/// evaluator sharing [`merge_and_filter_hybrid_tm_candidates`] and [`resolve_hybrid_beta_omp`]
+/// verbatim with [`evaluate_pvtopo_rm177_hybrid`] (`HA-6`).
 #[must_use]
 pub fn evaluate_pvtopo_rm177_hybrid_standalone(
     residues: &[Residue],
     pred: &PvTopoPrediction,
     slab: &StandaloneMembraneSlab3d,
 ) -> StandalonePvTopoHybridOutcome {
-    let seq_len = residues.len();
-    let seq_len_u16 = u16::try_from(seq_len).unwrap_or(u16::MAX);
-    let chain_bounds = ConstructSpan1::from_raw_1based(1, seq_len_u16);
+    let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
 
     let rm177_alpha_spans: Vec<ConstructSpan1> = if slab.class == MembraneSlabClass::AlphaTm {
         slab.proj_spans.clone()
@@ -1776,54 +1678,36 @@ pub fn evaluate_pvtopo_rm177_hybrid_standalone(
         seq_len_u16,
     );
 
-    let mut candidate_dtos: Vec<TopologySpanDto> = Vec::with_capacity(
-        rm177_alpha_spans
-            .len()
-            .saturating_add(pvtopo_alpha_spans.len()),
+    let (alpha_dtos, _) = merge_and_filter_hybrid_tm_candidates(
+        residues,
+        &rm177_alpha_spans,
+        &pvtopo_alpha_spans,
+        |p_span| {
+            slab.class == MembraneSlabClass::BetaOmp
+                && span_contradicted_by_beta_barrel_spans(p_span, &slab.proj_spans)
+        },
+        |sorted_dtos| {
+            let track = StandaloneProjected3dTrack {
+                modeled_ca: &slab.modeled_ca,
+                modeled_sc_dir: &slab.modeled_sc_dir,
+                is_globular_structured: &slab.is_globular_structured,
+                crosses_gap_after: &slab.crosses_gap_after,
+            };
+            (
+                evaluate_standalone_span_envs(residues, &sorted_dtos, &track),
+                None,
+            )
+        },
     );
-    let mut is_rm177_flags: Vec<bool> = Vec::with_capacity(
-        rm177_alpha_spans
-            .len()
-            .saturating_add(pvtopo_alpha_spans.len()),
-    );
-    for &r_span in &rm177_alpha_spans {
-        if let Some(dto) = build_candidate_tm_topology_dto(residues, r_span, chain_bounds, true) {
-            candidate_dtos.push(dto);
-            is_rm177_flags.push(true);
-        }
-    }
+    let alpha_spans: Vec<ConstructSpan1> = alpha_dtos.into_iter().map(|s| s.span).collect();
 
-    let mut has_pvtopo_extra = false;
-    for &p_span in &pvtopo_alpha_spans {
-        if rm177_alpha_spans
-            .iter()
-            .any(|&rs| spans_overlap_min(rs, p_span, RM177_SPAN_OVERLAP_MIN_AA))
-        {
-            continue;
-        }
-        if slab.class == MembraneSlabClass::BetaOmp
-            && span_contradicted_by_beta_barrel_spans(p_span, &slab.proj_spans)
-        {
-            continue;
-        }
-        if let Some(dto) = build_candidate_tm_topology_dto(residues, p_span, chain_bounds, false) {
-            candidate_dtos.push(dto);
-            is_rm177_flags.push(false);
-            has_pvtopo_extra = true;
-        }
-    }
-
-    let alpha_spans = if has_pvtopo_extra {
-        filter_standalone_extra_alpha_tm_spans(residues, candidate_dtos, is_rm177_flags, slab)
-    } else {
-        candidate_dtos.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
-        candidate_dtos.into_iter().map(|s| s.span).collect()
-    };
-
-    let pred_beta_union = slab.class == MembraneSlabClass::BetaOmp
-        || (pred.primary_class == TopoProteinClass::BetaOmp && rm177_alpha_spans.is_empty());
     let pred_alpha = !alpha_spans.is_empty();
-    let pred_beta = !pred_alpha && pred_beta_union;
+    let pred_beta = resolve_hybrid_beta_omp(
+        alpha_spans.len(),
+        rm177_alpha_spans.len(),
+        slab.class == MembraneSlabClass::BetaOmp,
+        pred.primary_class == TopoProteinClass::BetaOmp,
+    );
     let beta_spans = if pred_beta {
         if slab.class == MembraneSlabClass::BetaOmp {
             slab.proj_spans.clone()

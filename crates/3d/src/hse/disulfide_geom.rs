@@ -24,18 +24,17 @@ use crate::nerf::BackboneResidueAtoms;
 use crate::state3di::resolve_residue_cb;
 use pvault_core::types::ModelAtom;
 
-/// Minimum cosine (`cos(160°)`) for covalent `CB-SG-SG` bond angle
-/// (Petersen et al. 1999 mean `104.2° ± 3.5°`; widened `[55°, 160°]` envelope accommodates `.p3d`
-/// idealized-NeRF `CA-CB-SG` and NMR/moderate-resolution coordinate uncertainty before demoting
-/// out-of-envelope pairs to `QuantizedFallback`, `INV-W1B-DISULFIDE-GEOM-2`).
-pub const DISULFIDE_CB_SG_SG_MIN_COS: f32 = -0.939_692_6;
-/// Maximum cosine (`cos(55°)`) for covalent `CB-SG-SG` bond angle (`[55°, 160°]`).
-pub const DISULFIDE_CB_SG_SG_MAX_COS: f32 = 0.573_576_4;
-/// Maximum signed `cos(chi3)` (`cos(15°)`) for covalent `CB-SG-SG-CB` disulfide torsion
-/// (Petersen et al. 1999 LH `-87°` / RH `+97°`; excludes planar cis-eclipsed `|chi3| < 15°`
-/// `CB–CB` steric / lone-pair clashes while preserving unstrained trans-extended conformations
-/// `|chi3| ∈ [15°, 180°]` whose `d_CB` exceeds `4.50 Å`, `INV-W1B-DISULFIDE-GEOM-2`).
-pub const DISULFIDE_CHI3_MAX_ABS_COS: f32 = 0.965_925_8;
+/// Minimum cosine (`cos(135°) = -sqrt(2)/2`) for covalent `CB-SG-SG` bond angle
+/// (Petersen et al. 1999 *Protein Eng.* 12:535–548 mean `104.2° ± 3.5°`; first-principles
+/// symmetric `[75°, 135°]` envelope centered on `105°`, `INV-W1B-DISULFIDE-GEOM-2`, `CA-8`).
+pub const DISULFIDE_CB_SG_SG_MIN_COS: f32 = -0.707_106_77;
+/// Maximum cosine (`cos(75°)`) for covalent `CB-SG-SG` bond angle (`[75°, 135°]`).
+pub const DISULFIDE_CB_SG_SG_MAX_COS: f32 = 0.258_819_04;
+/// Maximum `|cos(chi3)|` (`cos(30°) = sqrt(3)/2`) for covalent `CB-SG-SG-CB` disulfide torsion
+/// (Petersen et al. 1999 bimodal LH `-87° ± 11°` / RH `+97° ± 11°`; symmetrically excludes BOTH
+/// planar cis-eclipsed `|chi3| < 30°` AND planar trans-eclipsed `|chi3| > 150°` sulfur lone-pair
+/// eclipsing barriers, `INV-W1B-DISULFIDE-GEOM-2`, `CA-8`).
+pub const DISULFIDE_CHI3_MAX_ABS_COS: f32 = 0.866_025_4;
 
 /// Maximum per-edge deviation penalty (`9_999 mÅ`) within a single evidence tier.
 const MAX_DEV_MILLI_A: u32 = 9_999;
@@ -220,13 +219,11 @@ enum SgAngleTorsionCheck {
 }
 
 /// Validates Petersen et al. (1999) heavy-atom covalent disulfide bond angles
-/// (`CB-SG-SG` in `[55°, 160°]` for both cysteines) and non-cis-eclipsed disulfide torsion
-/// (`cos(χ3(CB_a, SG_a, SG_b, CB_b)) <= cos(15°)`, i.e., `|χ3| in [15°, 180°]`) branchlessly in
-/// pure stack `f32` vector arithmetic (no `acos`/`atan2`), separating degenerate/non-finite
-/// `CB-SG`/`SG-SG` vectors (`DegenerateOrNonFinite`, which fail closed to `Rejected`) from finite
-/// vectors outside the direct envelope (`AngleOrTorsionOutOfEnvelope`, which demote to
-/// `QuantizedFallback` guarded by strict convergent `CB-CB` backbone geometry and non-clashing
-/// floors, `INV-W1B-DISULFIDE-GEOM-2`).
+/// (`CB-SG-SG` in `[75°, 135°]` for both cysteines) and symmetric disulfide torsion
+/// (`|cos(χ3(CB_a, SG_a, SG_b, CB_b))| <= cos(30°)`, i.e., `|χ3| ∈ [30°, 150°]`) branchlessly in
+/// pure stack `f32` vector arithmetic (no `acos`/`atan2`). Both `AngleOrTorsionOutOfEnvelope` and
+/// `DegenerateOrNonFinite` fail closed to `SgDisulfideCheck::Rejected` (`NotDisulfide`) whenever
+/// real `SG` heavy-atom coordinates are present (`INV-W1B-DISULFIDE-GEOM-2`, `CA-8`).
 #[inline]
 fn evaluate_cb_sg_sg_and_chi3(
     cb_a: [f32; 3],
@@ -262,8 +259,9 @@ fn evaluate_cb_sg_sg_and_chi3(
     }
     // b1 = SG_a - CB_a = -u_a, b2 = SG_b - SG_a = s_ab, b3 = CB_b - SG_b = u_b
     // n1_raw = b1 x b2 = -(u_a x s_ab), n2 = b2 x b3 = s_ab x u_b;
-    // signed cos(chi3) = dot(n1_raw, n2) / (|n1_raw| |n2|) = -dot(u_a x s_ab, s_ab x u_b) / (|n1| |n2|),
-    // where +1.0 is cis-eclipsed (`chi3 = 0°`, steric CB-CB clash) and -1.0 is trans (`chi3 = 180°`).
+    // signed cos(chi3) = -dot(n1, n2) / (|n1| |n2|), where +1.0 is cis-eclipsed (`chi3 = 0°`)
+    // and -1.0 is trans-eclipsed (`chi3 = 180°`); both planar eclipsing geometries are rejected
+    // symmetrically via `cos_chi3.abs() <= DISULFIDE_CHI3_MAX_ABS_COS`.
     let n1 = cross(u_a, s_ab);
     let n2 = cross(s_ab, u_b);
     let n1_sq = dot(n1, n1);
@@ -278,7 +276,7 @@ fn evaluate_cb_sg_sg_and_chi3(
     if !cos_chi3.is_finite() {
         return SgAngleTorsionCheck::DegenerateOrNonFinite;
     }
-    if cos_chi3 <= DISULFIDE_CHI3_MAX_ABS_COS {
+    if cos_chi3.abs() <= DISULFIDE_CHI3_MAX_ABS_COS {
         SgAngleTorsionCheck::Valid
     } else {
         SgAngleTorsionCheck::AngleOrTorsionOutOfEnvelope
@@ -305,18 +303,19 @@ fn evaluate_sg_disulfide_geometry(
     if !sg_sq.is_finite() || !(min_fb_sq..=max_fb_sq).contains(&sg_sq) {
         return SgDisulfideCheck::Rejected;
     }
-    let angle_check = evaluate_cb_sg_sg_and_chi3(cb_a, sg_a, cb_b, sg_b);
-    if angle_check == SgAngleTorsionCheck::DegenerateOrNonFinite {
+    // Fail closed on any out-of-envelope bond angle, planar cis/trans chi3, or degenerate vector:
+    // never demote `AngleOrTorsionOutOfEnvelope` to a passing `QuantizedFallback` (`CA-8`).
+    if evaluate_cb_sg_sg_and_chi3(cb_a, sg_a, cb_b, sg_b) != SgAngleTorsionCheck::Valid {
         return SgDisulfideCheck::Rejected;
     }
     let min_dir_sq = DISULFIDE_SG_MIN_A * DISULFIDE_SG_MIN_A;
     let max_dir_sq = DISULFIDE_SG_MAX_A * DISULFIDE_SG_MAX_A;
-    if angle_check == SgAngleTorsionCheck::Valid && (min_dir_sq..=max_dir_sq).contains(&sg_sq) {
+    if (min_dir_sq..=max_dir_sq).contains(&sg_sq) {
         return SgDisulfideCheck::DirectVerified(sg_sq.sqrt());
     }
-    // Every `QuantizedFallback` demotion path (whether `d_SG < 1.70 Å`, `d_SG > 2.55 Å`, or
-    // `AngleOrTorsionOutOfEnvelope`) unconditionally enforces non-clashing backbone floors
-    // (`d_CA >= 3.00 Å`, `d_CB >= 2.50 Å`) so folded-back steric clashes fail closed.
+    // `QuantizedFallback` is reserved strictly for pairs passing BOTH Petersen angle and chi3
+    // envelopes whose quantized-NeRF `d_SG` sits in `[1.50, 1.70) U (2.55, 2.95] Å`, guarded by
+    // non-clashing backbone floors (`d_CA >= 3.00 Å`, `d_CB >= 2.50 Å`).
     if ca_sq < DISULFIDE_FALLBACK_MIN_CA_A * DISULFIDE_FALLBACK_MIN_CA_A
         || cb_sq < DISULFIDE_FALLBACK_MIN_CB_A * DISULFIDE_FALLBACK_MIN_CB_A
     {

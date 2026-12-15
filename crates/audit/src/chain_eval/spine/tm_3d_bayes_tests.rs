@@ -382,8 +382,8 @@ fn exposed_single_pass_tm_inside_modeled_pfam_not_falsely_pruned_and_no_3d_doubl
 
     // 1. Exposed single-pass TM (`ExposedLipidBeltOrTmBundle`) inside a modeled Pfam domain
     //    must NOT be escalated to `InsidePfamAnd3dGlobular`, and must be preserved (not pruned)
-    //    across Hessa ΔG in [-1.6, -0.5] kcal/mol under calibrated T = 1.566174.
-    for dg in [-1.6_f32, -1.5, -1.0, -0.5] {
+    //    across Hessa ΔG in [-1.6, -1.0] kcal/mol under uncalibrated T = 1.0 (`HA-12`).
+    for dg in [-1.6_f32, -1.5, -1.0] {
         let tms = [mk_tm(80, 100, -dg)];
         let mut cache = Tm3dChainEvalCache::build(&seq, &tms, &spine);
         cache.resolved_envs[0] = TmSpan3dEnvironment::ExposedLipidBeltOrTmBundle;
@@ -595,7 +595,7 @@ fn resolve_loop_bp_sp_posterior_prefers_pvtopo_over_signalp_hmm() {
         },
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 20,
-        lipobox_guard: LipoboxGuardMode::DisabledEukaryotic,
+        lipobox_guard: LipoboxGuardMode::DisabledUnknownOrEukaryotic,
         spine: &spine,
     });
     assert!(
@@ -612,7 +612,7 @@ fn resolve_loop_bp_sp_posterior_prefers_pvtopo_over_signalp_hmm() {
         resolved_sp: ResolvedSignalPeptide::Absent,
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 0,
-        lipobox_guard: LipoboxGuardMode::DisabledEukaryotic,
+        lipobox_guard: LipoboxGuardMode::DisabledUnknownOrEukaryotic,
         spine: &spine,
     });
     assert!(

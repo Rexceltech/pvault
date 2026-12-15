@@ -1159,6 +1159,46 @@ fn detect_organelle_transit_conflict_span(
     Some(direct_span)
 }
 
+fn apply_prokaryotic_lipobox_sp_guard(
+    input: &SingleChainAuditInput<'_>,
+    initial_sp_override: SignalPeptideOverride,
+    lipobox_guard: pvault_core::biophysics::LipoboxGuardMode,
+    sp_state: &mut Stage1SpMutState<'_>,
+    topology_spans: &mut Vec<TopologySpanDto>,
+    signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
+    clamp_policy: &mut PredictedSpClampPolicy,
+) {
+    if input.spine.pvtopo.is_some()
+        || lipobox_guard != pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic
+        || initial_sp_override != SignalPeptideOverride::Predicted
+        || !matches!(*sp_state.resolved_sp, ResolvedSignalPeptide::Active { .. })
+    {
+        return;
+    }
+    if pvault_core::biophysics::detect_canonical_expression_leader_with_core(
+        &input.expressed_chain.residues,
+    )
+    .is_some()
+    {
+        return;
+    }
+    let resolved = pvault_core::biophysics::resolve_signal_peptide_residues_with_lipobox_guard(
+        PolypeptideSlice::full_length(&input.expressed_chain.residues),
+        SignalPeptideOverride::Predicted,
+        lipobox_guard,
+    );
+    if resolved.has_signal_peptide {
+        return;
+    }
+    *sp_state.resolved_sp = ResolvedSignalPeptide::Absent;
+    clear_active_sp_cleavage_state(
+        sp_state,
+        topology_spans,
+        signal_peptide_cleavage_pos,
+        clamp_policy,
+    );
+}
+
 fn clear_active_sp_cleavage_state(
     sp_state: &mut Stage1SpMutState<'_>,
     topology_spans: &mut Vec<TopologySpanDto>,
@@ -1461,6 +1501,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         apply_organelle_transit_guard(
             &organelle_guard,
+            &mut sp_state,
+            &mut topology_spans,
+            &mut signal_peptide_cleavage_pos,
+            &mut clamp_policy,
+        );
+        let stage1_kingdom = self.resolve_chain_taxonomic_kingdom(input, annotations);
+        apply_prokaryotic_lipobox_sp_guard(
+            input,
+            initial_sp_override,
+            pvtopo::lipobox_guard_mode_for_kingdom(stage1_kingdom),
             &mut sp_state,
             &mut topology_spans,
             &mut signal_peptide_cleavage_pos,

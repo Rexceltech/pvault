@@ -269,6 +269,18 @@ fn detect_and_project_track_slab(
         && residues.len() == atoms0.len()
         && (overlaid_residues.is_none() || residues == active_res))
         .then(|| track.p3d_ctx.dssp().states.as_slice());
+    let sp_cleavage_end0 = track
+        .p3d_ctx
+        .resolved_3d
+        .span
+        .is_some_and(|s| s.start_1based() == 1)
+        .then(|| {
+            pvault_core::biophysics::signal_peptide_cleavage_pos(
+                pvault_core::types::PolypeptideSlice::full_length(residues),
+            )
+            .map(usize::from)
+        })
+        .flatten();
     let raw = detect_membrane_slab(&MembraneSlabInput {
         atoms: atoms0,
         residues,
@@ -276,6 +288,7 @@ fn detect_and_project_track_slab(
         quality: track.p3d_ctx.quality_track(),
         dssp_states,
         hse_up: None,
+        sp_cleavage_end0,
     });
     project_slab_result(&raw, track)
 }

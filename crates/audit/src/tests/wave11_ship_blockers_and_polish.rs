@@ -761,7 +761,6 @@ fn wave11_apo_predicted_pdb_holo_cofactor_authority_monomer_and_negative_control
             verified_3d,
             binding_span: None,
             chain_ids: Vec::new(),
-            bayesian_posterior: None,
             pdb_holo_occupancy: None,
             fe_s_ligation_support: crate::dto::FeSLigationSupport::default(),
         };

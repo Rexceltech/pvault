@@ -57,19 +57,38 @@ const TRANSFER_ENERGY_KCAL: [f32; 20] = [
     0.71,  // Y (dG_woct = -0.71)
 ];
 
-/// Exact whole-residue water-to-POPC bilayer-interface transfer free energies ($-\Delta G_{\text{wif}}$,
-/// kcal/mol, positive = interface-favorable) for aromatic headgroup-belt anchor residues (`F, W, Y`),
-/// verbatim from Wimley & White (1996) *Nat. Struct. Biol.* 3:842–848 Table 1 / White & Wimley (1999)
-/// Table 2, evaluated in twin flanking `3.0 Å` bands strictly outside `|z - z_center| <= half_thickness`
-/// (`INV-W1B-SLAB-DISJOINT-1`, zero thermodynamic overlap with core octanol transfer energy).
+/// Full 20-AA whole-residue water-to-POPC bilayer-interface transfer free energies
+/// ($-\Delta G_{\text{wif}}$, kcal/mol; **positive = interface-favorable**, **negative = water-preferring**)
+/// ordered by `Residue::as_usize()` (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`),
+/// verbatim from Wimley & White (1996) *Nat. Struct. Biol.* 3:842–848 Table 1 / White & Wimley
+/// (1999) Table 2 at physiological pH 7.4 (charged `D⁻, E⁻, K⁺, R⁺`; neutral `H⁰` matching
+/// `TRANSFER_ENERGY_KCAL`), evaluated in twin flanking `3.0 Å` bands strictly outside
+/// `|z - z_center| <= half_thickness` (`INV-W1B-SLAB-DISJOINT-1`, `A6`).
 ///
-/// Note: The slab classifier uses a residue-level step-function bilayer geometry heuristic rather
-/// than Lomize et al.'s all-atom atomic-solvation-parameter sigmoidal dielectric model (`PPM 3.0`).
-const AROMATIC_BELT_BONUS_KCAL: [f32; 20] = [
-    0.0, 0.0, 0.0, 0.0, 1.13, // F (-dG_wif = +1.13)
-    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-    1.85, // W (-dG_wif = +1.85)
-    0.94, // Y (-dG_wif = +0.94)
+/// Retaining all 20 residues preserves full polar/charged interfacial desolvation penalties
+/// (`D: -1.23`, `E: -2.02`, `K: -0.99`, `R: -0.81`, `Q: -0.58`, `N: -0.42`) alongside favorable
+/// aromatic/hydrophobic headgroup anchors (`W: +1.85`, `F: +1.13`, `Y: +0.94`, `L: +0.56`, `I: +0.31`).
+const INTERFACE_TRANSFER_ENERGY_KCAL: [f32; 20] = [
+    -0.17, // A (dG_wif = +0.17)
+    0.24,  // C (dG_wif = -0.24)
+    -1.23, // D- (dG_wif = +1.23)
+    -2.02, // E- (dG_wif = +2.02)
+    1.13,  // F (dG_wif = -1.13)
+    -0.01, // G (dG_wif = +0.01)
+    -0.17, // H0 (dG_wif = +0.17, physiological pH 7.4 neutral imidazole)
+    0.31,  // I (dG_wif = -0.31)
+    -0.99, // K+ (dG_wif = +0.99)
+    0.56,  // L (dG_wif = -0.56)
+    0.23,  // M (dG_wif = -0.23)
+    -0.42, // N (dG_wif = +0.42)
+    -0.45, // P (dG_wif = +0.45)
+    -0.58, // Q (dG_wif = +0.58)
+    -0.81, // R+ (dG_wif = +0.81)
+    -0.13, // S (dG_wif = +0.13)
+    -0.14, // T (dG_wif = +0.14)
+    -0.07, // V (dG_wif = +0.07)
+    1.85,  // W (dG_wif = -1.85)
+    0.94,  // Y (dG_wif = -0.94)
 ];
 
 /// Returns White & Wimley (1999) Table 2 whole-residue octanol-to-water transfer free energy
@@ -85,14 +104,15 @@ pub(crate) fn transfer_energy_kcal(res: Residue) -> f32 {
     }
 }
 
-/// Returns Wimley & White (1996) Table 1 interfacial `Trp`/`Tyr`/`Phe` headgroup-belt transfer
-/// free energy ($-\Delta G_{\text{wif}}$ in kcal/mol; positive = interface-favorable).
+/// Returns Wimley & White (1996) Table 1 whole-residue water-to-POPC bilayer-interface transfer
+/// free energy ($-\Delta G_{\text{wif}}$ in kcal/mol; positive = interface-favorable; `0.0` for
+/// non-canonical residues, `A6`).
 #[inline]
 #[must_use]
-pub(crate) fn aromatic_belt_bonus_kcal(res: Residue) -> f32 {
+pub(crate) fn interface_transfer_energy_kcal(res: Residue) -> f32 {
     let idx = res.as_usize();
     if idx < 20 {
-        AROMATIC_BELT_BONUS_KCAL[idx]
+        INTERFACE_TRANSFER_ENERGY_KCAL[idx]
     } else {
         0.0
     }

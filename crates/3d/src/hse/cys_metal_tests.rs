@@ -960,7 +960,7 @@ fn test_s3b_metallothionein_3d_thiolate_cage_and_disabled_holo_gate() {
 fn cmm_metal_class_exhaustive_partition_over_active_biological_codes() {
     use super::super::cmm::MetalClass;
     for raw in [
-        "ZN", "FE", "FE2", "CU", "CU1", "CU3", "CO", "CO3", "MO", "MOO", "V",
+        "ZN", "FE", "FE2", "CU3", "CUA", "CUO", "CO", "CO3", "MO", "MOO", "V", "NI3",
     ] {
         let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
         assert_eq!(
@@ -968,9 +968,20 @@ fn cmm_metal_class_exhaustive_partition_over_active_biological_codes() {
             Some(MetalClass::TransitionThiolateImidazole),
             "Expected TransitionThiolateImidazole for {raw}"
         );
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{raw}");
+    }
+    for raw in ["CU", "CU1"] {
+        let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
+        assert_eq!(
+            MetalClass::from_code(code),
+            Some(MetalClass::CopperMonoOrDivalent),
+            "Expected CopperMonoOrDivalent for {raw}"
+        );
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{raw}");
     }
     for raw in [
-        "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO",
+        "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO", "ICS", "NFU",
+        "NFE", "FEC", "HC0", "HC1",
     ] {
         let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
         assert_eq!(
@@ -978,14 +989,16 @@ fn cmm_metal_class_exhaustive_partition_over_active_biological_codes() {
             Some(MetalClass::IronSulfurCluster),
             "Expected IronSulfurCluster for {raw}"
         );
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{raw}");
     }
-    for raw in ["MN", "MN3"] {
+    for raw in ["MN", "MN3", "OEC", "OEX"] {
         let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
         assert_eq!(
             MetalClass::from_code(code),
             Some(MetalClass::ManganeseRedox),
             "Expected ManganeseRedox for {raw}"
         );
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{raw}");
     }
     for raw in ["MG", "CA"] {
         let code = pvault_core::types::CofactorCode::from_ascii_trimmed(raw).expect(raw);
@@ -994,15 +1007,20 @@ fn cmm_metal_class_exhaustive_partition_over_active_biological_codes() {
             Some(MetalClass::AlkalineEarthHard),
             "Expected AlkalineEarthHard for {raw}"
         );
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{raw}");
     }
-    for non_metal in ["NI", "HEM", "HEC", "ATP", "GDP", "FAD", "GSH", "STI", "HOH"] {
+    for non_metal in [
+        "NI", "MTE", "MOS", "HEM", "HEC", "F43", "MGD", "PCD", "6MO", "B12", "RH", "SN", "BI",
+        "IHP", "ATP", "GDP", "GTP", "FAD", "GSH", "STI", "HOH",
+    ] {
         let code =
             pvault_core::types::CofactorCode::from_ascii_trimmed(non_metal).expect(non_metal);
         assert_eq!(
             MetalClass::from_code(code),
             None,
-            "Expected None for non-active/organic code {non_metal}"
+            "Expected None for non-active/organic/phasing code {non_metal}"
         );
+        assert!(!code.is_non_porphyrin_metal_or_cluster(), "{non_metal}");
     }
 }
 
@@ -1116,6 +1134,10 @@ fn cmm_evaluate_holo_metal_coordination_monotonicity() {
     let mk = |d: u16, burial: f32| MetalShellGeometrySummary {
         template_transition_donors: d,
         query_transition_donors: d,
+        template_fes_donors: d,
+        query_fes_donors: d,
+        template_cys_donors: d.min(2),
+        query_cys_donors: d.min(2),
         template_soft_ch_donors: d.min(2),
         query_soft_ch_donors: d.min(2),
         template_mn_donors: d,
@@ -1130,12 +1152,15 @@ fn cmm_evaluate_holo_metal_coordination_monotonicity() {
         query_backbone_carbonyl_donors: 0,
         compact_shells: CompactShellFlags::EMPTY
             .with_transition(d >= 3)
+            .with_iron_sulfur(d >= 3)
+            .with_linear_2cys(d >= 2)
             .with_manganese(d >= 3)
             .with_alkaline_earth(d >= 3),
         alkaline_mean_ca_neighbors_10a: burial,
     };
     for mc in [
         MetalClass::TransitionThiolateImidazole,
+        MetalClass::CopperMonoOrDivalent,
         MetalClass::IronSulfurCluster,
         MetalClass::ManganeseRedox,
         MetalClass::AlkalineEarthHard,
@@ -1350,17 +1375,39 @@ fn unified_metal_and_heme_donor_chemistry_matches_canonical_classes() {
         assert!(!MetalLigandClass::PorphyrinHeme.accepts_donor(r));
     }
 
-    // Transition/Fe-S: {C, H, D, E}
+    // Transition & Copper: {C, H, D, E, Y, M} (transferrin Tyr phenolate + cupredoxin Met)
     for mc in [
         MetalClass::TransitionThiolateImidazole,
-        MetalClass::IronSulfurCluster,
+        MetalClass::CopperMonoOrDivalent,
     ] {
-        for r in [Residue::C, Residue::H, Residue::D, Residue::E] {
-            assert!(mc.accepts_donor(r));
+        for r in [
+            Residue::C,
+            Residue::H,
+            Residue::D,
+            Residue::E,
+            Residue::Y,
+            Residue::M,
+        ] {
+            assert!(mc.accepts_donor(r), "{mc:?} must accept {r:?}");
         }
         for r in [Residue::N, Residue::Q, Residue::S, Residue::T, Residue::A] {
-            assert!(!mc.accepts_donor(r));
+            assert!(!mc.accepts_donor(r), "{mc:?} must reject {r:?}");
         }
+    }
+    // IronSulfurCluster: strictly {C, H, D, E} — Tyr/Met must NOT leak into Fe-S shells!
+    for r in [Residue::C, Residue::H, Residue::D, Residue::E] {
+        assert!(MetalClass::IronSulfurCluster.accepts_donor(r));
+    }
+    for r in [
+        Residue::Y,
+        Residue::M,
+        Residue::N,
+        Residue::Q,
+        Residue::S,
+        Residue::T,
+        Residue::A,
+    ] {
+        assert!(!MetalClass::IronSulfurCluster.accepts_donor(r));
     }
 
     // Mn: {H, D, E, N, Q, S, T}; Alkaline Earth: {D, E, N, Q, S, T}
@@ -2258,5 +2305,87 @@ fn wave9c_smooth_predicted_plddt_non_cascading_and_palindrome_symmetry() {
     assert_eq!(
         asym_fwd, asym_rev_unrev,
         "smooth_predicted_plddt_modeled_mask must be strictly palindrome-symmetric"
+    );
+}
+
+#[test]
+fn ha15_transferrin_tyr_fe_linear_2cys_cu_and_fes_isolation_in_cmm() {
+    use super::super::cmm::{
+        ClusterOrganicSupport, CompactShellFlags, MetalClass, MetalCoordinationVerdict,
+        MetalShellGeometrySummary, evaluate_holo_metal_coordination,
+    };
+    let absent = ClusterOrganicSupport::Absent;
+    let co_assisted = ClusterOrganicSupport::CoLocalizedValidatedOrganic;
+
+    // 1. Transferrin-like Fe3+ (2 Tyr + 1 His + 1 Asp => 4 transition donors, 1 soft {C,H}):
+    //    Passes TransitionThiolateImidazole, but fails IronSulfurCluster when only 2 {C,H,D,E}
+    //    (Tyr does NOT leak into Fe-S donor counts!).
+    let transferrin = MetalShellGeometrySummary {
+        template_transition_donors: 4,
+        query_transition_donors: 4,
+        template_fes_donors: 2,
+        query_fes_donors: 2,
+        template_soft_ch_donors: 1,
+        query_soft_ch_donors: 1,
+        compact_shells: CompactShellFlags::EMPTY.with_transition(true),
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        evaluate_holo_metal_coordination(
+            MetalClass::TransitionThiolateImidazole,
+            &transferrin,
+            absent
+        ),
+        MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: 4,
+            soft_donor_count: 1,
+        }
+    );
+    assert_eq!(
+        evaluate_holo_metal_coordination(MetalClass::IronSulfurCluster, &transferrin, absent),
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    );
+
+    // 2. ATOX1-like linear 2-Cys Cu+ chaperone shell: accepted strictly on CopperMonoOrDivalent,
+    //    rejected on ZN/FE/CO (TransitionThiolateImidazole) and IronSulfurCluster.
+    let atox1_cu = MetalShellGeometrySummary {
+        template_transition_donors: 2,
+        query_transition_donors: 2,
+        template_fes_donors: 2,
+        query_fes_donors: 2,
+        template_cys_donors: 2,
+        query_cys_donors: 2,
+        template_soft_ch_donors: 2,
+        query_soft_ch_donors: 2,
+        compact_shells: CompactShellFlags::EMPTY.with_linear_2cys(true),
+        ..MetalShellGeometrySummary::default()
+    };
+    assert_eq!(
+        evaluate_holo_metal_coordination(MetalClass::CopperMonoOrDivalent, &atox1_cu, absent),
+        MetalCoordinationVerdict::PhysiologicalShell {
+            donor_count: 2,
+            soft_donor_count: 2,
+        }
+    );
+    assert_eq!(
+        evaluate_holo_metal_coordination(
+            MetalClass::TransitionThiolateImidazole,
+            &atox1_cu,
+            absent
+        ),
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    );
+    assert_eq!(
+        evaluate_holo_metal_coordination(MetalClass::IronSulfurCluster, &atox1_cu, absent),
+        MetalCoordinationVerdict::RejectedInsufficientDonors
+    );
+    // Co-assisted 2-donor transition metal still passes when co-localized with validated organic.
+    assert_eq!(
+        evaluate_holo_metal_coordination(
+            MetalClass::TransitionThiolateImidazole,
+            &atox1_cu,
+            co_assisted
+        ),
+        MetalCoordinationVerdict::OrganicCoAssisted { donor_count: 2 }
     );
 }

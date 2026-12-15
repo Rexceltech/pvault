@@ -173,6 +173,41 @@ fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut D
     }
 }
 
+/// Returns `true` iff `label` identifies a verified Cu/Zn-SOD (`PF00080` / `Sod_Cu`) domain
+/// matured by the eukaryotic cytosolic CCS chaperone pathway (`HA-15`).
+#[inline]
+fn is_cu_zn_sod_domain_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    if base.eq_ignore_ascii_case("PF00080") || base.eq_ignore_ascii_case("Sod_Cu") {
+        return true;
+    }
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok.eq_ignore_ascii_case("PF00080") || tok.eq_ignore_ascii_case("Sod_Cu"))
+}
+
+fn format_disulfide_pairs_preview(
+    structural_pairs: &[pvault_3d::DisulfideCysPairDto],
+    structural_ss: usize,
+) -> String {
+    format_capped_preview_with_policy(
+        structural_pairs,
+        structural_pairs.len(),
+        PreviewOverflow::FromTotal(structural_ss),
+        |buf, p| {
+            let _ = write!(
+                buf,
+                "Cys{}-Cys{} ({:.2} Å)",
+                p.res_i_1based, p.res_j_1based, p.cb_distance_a
+            );
+        },
+    )
+}
+
 fn append_disulfide_in_cytosolic_diagnostic(
     chain: &ChainViabilityDto,
     effective_host: EffectiveExpressionHost,
@@ -196,30 +231,24 @@ fn append_disulfide_in_cytosolic_diagnostic(
     } else {
         "reducing cytoplasm"
     };
-    let is_eukaryotic_native_cytosolic = effective_host.is_eukaryotic()
+    let has_verified_sod1_ccs_domain = chain
+        .domains
+        .iter()
+        .any(|d| is_cu_zn_sod_domain_label(&d.label));
+    let is_eukaryotic_sod1_ccs_cytosolic = effective_host.is_eukaryotic()
         && !chain.has_signal_peptide
+        && has_verified_sod1_ccs_domain
         && crate::linkers_orthologs::CompartmentHintClass::from_flags(biology.compartment_flags)
             == crate::linkers_orthologs::CompartmentHintClass::PureCytoplasmic;
-    if is_eukaryotic_native_cytosolic {
+    if is_eukaryotic_sod1_ccs_cytosolic {
         let obs_msg = if structural_ss > 0 {
-            let pairs_preview = format_capped_preview_with_policy(
-                structural_pairs,
-                structural_pairs.len(),
-                PreviewOverflow::FromTotal(structural_ss),
-                |buf, p| {
-                    let _ = write!(
-                        buf,
-                        "Cys{}-Cys{} ({:.2} Å)",
-                        p.res_i_1based, p.res_j_1based, p.cb_distance_a
-                    );
-                },
-            );
+            let pairs_preview = format_disulfide_pairs_preview(structural_pairs, structural_ss);
             format!(
-                "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}) on a natively cytoplasmic protein under eukaryotic cytosolic expression ({cyto_env}); eukaryotic cytosolic chaperone/maturation pathways (e.g. CCS for SOD1) can support native disulfide formation, though yield may depend on co-factor/chaperone availability."
+                "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}) on a verified Cu/Zn-SOD (PF00080) cytosolic chain under eukaryotic cytosolic expression ({cyto_env}); native CCS chaperone maturation supports intramolecular disulfide formation, though yield may depend on Cu/Zn and CCS availability."
             )
         } else {
             format!(
-                "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex on a natively cytoplasmic protein under eukaryotic cytosolic expression ({cyto_env}); native eukaryotic cytosolic maturation may support oxidation."
+                "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex on a verified Cu/Zn-SOD (PF00080) cytosolic chain under eukaryotic cytosolic expression ({cyto_env}); native eukaryotic cytosolic CCS maturation may support oxidation."
             )
         };
         out.emit_observation(AuditObservationDto::for_chain(
@@ -231,18 +260,7 @@ fn append_disulfide_in_cytosolic_diagnostic(
         return;
     }
     let message = if structural_ss > 0 {
-        let pairs_preview = format_capped_preview_with_policy(
-            structural_pairs,
-            structural_pairs.len(),
-            PreviewOverflow::FromTotal(structural_ss),
-            |buf, p| {
-                let _ = write!(
-                    buf,
-                    "Cys{}-Cys{} ({:.2} Å)",
-                    p.res_i_1based, p.res_j_1based, p.cb_distance_a
-                );
-            },
-        );
+        let pairs_preview = format_disulfide_pairs_preview(structural_pairs, structural_ss);
         let inter_clause = if interchain_ss_cys > 0 {
             format!(" plus {interchain_ss_cys} inter-chain disulfide-bonded Cys")
         } else {

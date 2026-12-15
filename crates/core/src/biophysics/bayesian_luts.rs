@@ -11,10 +11,7 @@
 //! * von Heijne (1986, 1992) *J. Mol. Biol.* 225:487-494: positive-inside rule
 //!   generative Binomial basic-residue frequencies ($p_{\text{in}} = 0.165$,
 //!   $p_{\text{out}} = 0.085$).
-//! * Gavel & von Heijne (1990), Shakin-Eshleman et al. (1996), Petrescu et al. (2004),
-//!   Allen et al. (1995), & Shrimal et al. (2013): ER OST N-glycosylation priors & 3D
-//!   steric burial `HSE-up` log-likelihood ratios.
-//! * Zero-leakage audit verified against `37852` excluded oracle/canary
+//! * Zero-leakage audit verified against `38092` excluded oracle/canary
 //!   accessions and `7` excluded species (`0` leaks).
 //! * Reproducible generator: `scripts/generate-signalp-hmm-and-bayesian-luts.py`.
 
@@ -33,8 +30,6 @@ pub(super) const CHOW_LOW_COST_INFO_POSITIVE_MIN_F64: f64 = 0.50;
 
 /// Input Bernoulli probability clamping epsilon (`[1e-6, 1 - 1e-6]`) prior to `logit`.
 pub(super) const BAYES_BERNOULLI_PROB_EPS: f64 = 1.0e-6;
-/// Extreme scalar log-odds magnitude clamp (`±40.0` nats).
-pub(super) const BAYES_LOG_ODDS_CLAMP: f64 = 40.0;
 
 /// Physiological Boltzmann thermal energy $RT$ in kcal/mol at $T = 310$ K (Hessa et al. 2007).
 pub const HESSA_RT_KCAL_PER_MOL: f64 = 0.616;
@@ -73,69 +68,19 @@ pub(super) const LOOP0_SP_ESCAPE_EPS: f64 = 0.01;
 /// Kutay et al. (1993) Type-IV single-pass tail-anchored orientation LLR (`±2.50` nats at $M = 1$).
 pub(super) const TYPE_IV_TAIL_ANCHOR_LLR: f64 = 2.50;
 
-/// Gavel & von Heijne (1990) baseline ER OST log-odds for `N-X-T` (`p ≈ 0.85`).
-pub(super) const NGLYC_NXT_PRIOR_LLR: f64 = 1.734_601_06;
-/// Gavel & von Heijne (1990) baseline ER OST log-odds for `N-X-S` (`p ≈ 0.58`).
-pub(super) const NGLYC_NXS_PRIOR_LLR: f64 = 0.322_773_39;
-/// Shakin-Eshleman et al. (1996) inhibitory `X in {W, D, E, L}` LLR on `N-X-S`.
-pub(super) const NGLYC_SHAKIN_ESHLEMAN_X_LLR: f64 = -1.10;
-/// Shrimal et al. (2013) extreme C-terminal (`<= 60 aa`) STT3A-escape LLR on `N-X-S`.
-pub(super) const NGLYC_SHRIMAL_CTERM_NXS_LLR: f64 = -0.95;
-/// Petrescu et al. (2004) 3D coil/turn local fold LLR.
-pub(super) const NGLYC_3D_COIL_LLR: f64 = 0.25;
-/// Petrescu et al. (2004) 3D rigid secondary-structure core LLR.
-pub(super) const NGLYC_3D_CORE_LLR: f64 = -0.65;
-/// Allen et al. (1995) flanking covalent 3D disulfide steric competition LLR.
-pub(super) const NGLYC_3D_SS_FLANK_LLR: f64 = -0.65;
-/// Allen et al. (1995) intra-sequon `N-C-[ST]` covalent 3D disulfide steric block LLR.
-pub(super) const NGLYC_3D_SS_WITHIN_LLR: f64 = -1.50;
-
-/// Petrescu et al. (2004) & Hamelryck (2005) 3D `HSE-up` steric burial LLR table (`128 B`
-/// `.rodata`, indexed by `hse_up.min(31)`, strictly monotonically non-increasing).
-pub(super) const NGLYC_HSE_UP_LLR_32: [f32; 32] = [
-    0.8008, 0.7161, 0.6042, 0.4581, 0.2708, 0.0363, -0.2491, -0.5845, -0.963, -1.3708, -1.7892,
-    -2.197, -2.5755, -2.9109, -3.1963, -3.4308, -3.6181, -3.7642, -3.8761, -3.9608, -4.0241,
-    -4.0711, -4.1058, -4.1312, -4.1499, -4.1635, -4.1735, -4.1807, -4.186, -4.1898, -4.1926,
-    -4.1946,
-];
-
-/// Baseline proteome obligate enzymatic cofactor prior when no Pfam EB match exists.
-pub(super) const COFACTOR_BASE_PRIOR_PROB: f64 = 0.08;
-/// Apo donor-shell 3D coordination geometry rejected steric/artifact LLR.
-pub(super) const COFACTOR_DONOR_SHELL_REJECTED_LLR: f64 = -2.50;
-/// Apo donor-shell 3D coordination geometry partial conserved shell LLR.
-pub(super) const COFACTOR_DONOR_SHELL_PARTIAL_LLR: f64 = 1.50;
-/// Apo donor-shell 3D coordination geometry canonical vetted shell LLR.
-pub(super) const COFACTOR_DONOR_SHELL_CANONICAL_LLR: f64 = 3.50;
-/// Sublinear `pdb_holo` homolog evidence log-odds scale factor.
-pub(super) const COFACTOR_HOLO_SCALE: f64 = 2.60;
-/// Upper cap (`+5.0` nats) on `pdb_holo` homolog log-odds evidence.
-pub(super) const COFACTOR_HOLO_MAX_LLR: f64 = 5.0;
-/// Sublinear experimental-apo negative evidence log-odds scale factor.
-pub(super) const COFACTOR_APO_SCALE: f64 = -1.80;
-/// Lower cap (`-3.5` nats) on experimental-apo negative log-odds evidence.
-pub(super) const COFACTOR_APO_MIN_LLR: f64 = -3.5;
-
 /// Strict Option 1 held-out 10-bin ECE exposure ceiling (`INV-AUDIT-BAYESIAN-CALIBRATION-1`).
 pub const CALIBRATION_ECE_EXPOSURE_CEILING: f64 = 0.08;
 
-/// Empirical zero-leakage 5-fold cross-validated scalar temperature $T$ (`Guo et al., 2017`) and
-/// held-out calibration metrics (`2026-11-27-wave3-pr9-rm128-calibration.{json,md}`).
-pub(super) const CALIB_SP_VS_TM1_TEMP: f64 = 1.098_213;
-pub(super) const CALIB_SP_VS_TM1_OOF_ECE: f64 = 0.008_817;
-pub(super) const CALIB_SP_VS_TM1_OOF_BRIER: f64 = 0.027_727;
+/// Uncalibrated (`T = 1.0`, zero oracle-fitted temperature parameters, `HA-12`) held-out raw
+/// calibration metrics verified below `CALIBRATION_ECE_EXPOSURE_CEILING` (`0.08`) in
+/// `2026-11-27-wave3-pr9-rm128-calibration.{json,md}`.
+pub(super) const CALIB_SP_VS_TM1_TEMP: f64 = 1.0;
+pub(super) const CALIB_SP_VS_TM1_OOF_ECE: f64 = 0.010_389;
+pub(super) const CALIB_SP_VS_TM1_OOF_BRIER: f64 = 0.027_746;
 
-pub(super) const CALIB_TM_HELIX_1D_TEMP: f64 = 1.566_174;
-pub(super) const CALIB_TM_HELIX_1D_OOF_ECE: f64 = 0.034_807;
-pub(super) const CALIB_TM_HELIX_1D_OOF_BRIER: f64 = 0.100_672;
-
-pub(super) const CALIB_SECRETED_NGLYC_TEMP: f64 = 4.008_563;
-pub(super) const CALIB_SECRETED_NGLYC_OOF_ECE: f64 = 0.088_271;
-pub(super) const CALIB_SECRETED_NGLYC_OOF_BRIER: f64 = 0.240_136;
-
-pub(super) const CALIB_COFACTOR_TEMP: f64 = 1.0;
-pub(super) const CALIB_COFACTOR_OOF_ECE: f64 = 1.0;
-pub(super) const CALIB_COFACTOR_OOF_BRIER: f64 = 1.0;
+pub(super) const CALIB_TM_HELIX_1D_TEMP: f64 = 1.0;
+pub(super) const CALIB_TM_HELIX_1D_OOF_ECE: f64 = 0.059_407;
+pub(super) const CALIB_TM_HELIX_1D_OOF_BRIER: f64 = 0.104_484;
 
 pub(super) const CALIB_SP_CYS_TEMP: f64 = 1.0;
 pub(super) const CALIB_SP_CYS_OOF_ECE: f64 = 0.007_010;

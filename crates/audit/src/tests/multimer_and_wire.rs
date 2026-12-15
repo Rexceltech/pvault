@@ -38,13 +38,12 @@ use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
-    ApoDonorShellGeometryGrade, CleavageMatureProfileDto, CleavageMechanism, CofactorBayesianInput,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, DecisionCostProfile,
-    DetectedTerminalTagDto, EngineeredProteaseKind, ExperimentalApoEvidence, ExpressionHost,
-    IsoelectricBufferAuditDto, LargeFusionCleavageStatus, MAX_DIAGNOSTIC_EVIDENCE_TERMS,
-    NTermSpVsTm1Input, PdbHoloHomologEvidence, SignalPeptideHmmPosterior, SignalPeptideOverride,
-    TagTerminus, TerminalTagKind, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
-    fuse_cofactor_posterior, fuse_n_term_sp_vs_tm1,
+    CleavageMatureProfileDto, CleavageMechanism, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, DecisionCostProfile, DetectedTerminalTagDto,
+    EngineeredProteaseKind, ExpressionHost, IsoelectricBufferAuditDto, LargeFusionCleavageStatus,
+    MAX_DIAGNOSTIC_EVIDENCE_TERMS, NTermSpVsTm1Input, SignalPeptideHmmPosterior,
+    SignalPeptideOverride, TagTerminus, TerminalTagKind, compute_soluble_core_crop,
+    evaluate_cleavage_and_mature_profile, fuse_n_term_sp_vs_tm1,
 };
 use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
 use pvault_core::search::HomologSearchPassMode;
@@ -2979,22 +2978,12 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
 
 #[test]
 fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
-    // 5. Cofactor fusion abstains posterior while surfacing evidence terms; small-molecule ligand note omits both
+    // 5. Cofactor observations and small-molecule ligand notes emit cleanly without retired
+    //    shadow CofactorFusion posterior/evidence_terms (`HA-12`).
     let seq120 = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(6));
-    let post = fuse_cofactor_posterior(CofactorBayesianInput {
-        pfam_eb_prior: Some(0.92),
-        donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
-        pdb_holo: PdbHoloHomologEvidence {
-            holo_hit_count: 3,
-            max_seq_identity_pct: 95.0,
-        },
-        experimental_apo: ExperimentalApoEvidence::default(),
-        cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-    });
     let mut cof_ch = make_minimal_chain_dto(&seq120);
     cof_ch.cofactors = vec![CofactorAnnotationDto {
         chain_ids: vec![1],
-        bayesian_posterior: Some(post),
         ..CofactorAnnotationDto::new(
             "Zn2+",
             CofactorClass::ProstheticMetalOrRedox,
@@ -3010,10 +2999,7 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&cof_agg, &[], &mut cof_d);
     let cof_flat = flatten_check_emissions(&cof_d.into_emissions(), std::slice::from_ref(&cof_ch));
     let cd = find_code(&cof_flat, AuditObservationCode::CofactorSupplementationHint).expect("cof");
-    assert!(
-        cd.posterior_probability.is_none()
-            && (1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&cd.evidence_terms.len())
-    );
+    assert!(cd.posterior_probability.is_none() && cd.evidence_terms.is_empty());
 
     let mut lig_ch = make_minimal_chain_dto(&seq120);
     lig_ch.cofactors = vec![CofactorAnnotationDto {

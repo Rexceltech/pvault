@@ -18,7 +18,6 @@ use super::frames::{
 };
 use crate::projection::AtomConstructProjection;
 use pvault_3d::math::dist_sq;
-use pvault_core::biophysics::{ApoDonorShellGeometryGrade, CofactorBayesianPosterior};
 pub(crate) use pvault_core::types::CanonicalCofactorGroup;
 use pvault_core::types::{
     CofactorClass, CofactorCode, Construct, ConstructSpan1, FrameMask, FrameProjection,
@@ -151,35 +150,6 @@ pub(crate) struct VerifiedHoloCofactor {
     pub(crate) code: CofactorCode,
     pub(crate) binding_span: Option<ConstructSpan1>,
     pub(crate) pdb_holo_occupancy: Option<PdbHoloOccupancy>,
-}
-
-#[inline]
-fn is_posterior_strictly_better(
-    cand: Option<CofactorBayesianPosterior>,
-    cur: Option<CofactorBayesianPosterior>,
-) -> bool {
-    match (cand, cur) {
-        (Some(pb), Some(pa)) => {
-            pb.p_cofactor.total_cmp(&pa.p_cofactor).is_gt()
-                || (pb.p_cofactor.total_cmp(&pa.p_cofactor).is_eq()
-                    && pb.evidence_terms.len() > pa.evidence_terms.len())
-        }
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-#[inline]
-#[must_use]
-fn merge_cofactor_bayesian_posterior(
-    a: Option<CofactorBayesianPosterior>,
-    b: Option<CofactorBayesianPosterior>,
-) -> Option<CofactorBayesianPosterior> {
-    if is_posterior_strictly_better(b, a) {
-        b
-    } else {
-        a
-    }
 }
 
 #[inline]
@@ -533,6 +503,7 @@ pub(super) enum MetalValenceDecision {
     SyntheticFallbackDefer = 4,
     RejectedCrystalSalt = 5,
     AlkalineEarthBackboneCandidate = 6,
+    VerifiedLinear2CysCu = 7,
 }
 const _: () = assert!(core::mem::size_of::<Option<MetalValenceDecision>>() == 1);
 
@@ -753,8 +724,15 @@ pub(super) fn classify_metal_valence(
     if chem.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN {
         return MetalValenceDecision::SyntheticFallbackDefer;
     }
-    if matches!(code.as_str(), "SF4" | "F3S") && chem.cys_donors >= 3 {
+    if code.is_polynuclear_fe_s_cluster() && chem.cys_donors >= 3 {
         return MetalValenceDecision::VerifiedFeS3Cys;
+    }
+    if matches!(code.as_str(), "CU" | "CU1")
+        && chem.cys_donors >= 2
+        && chem.donor_atom_count >= 2
+        && !chem.is_interchain_bridge()
+    {
+        return MetalValenceDecision::VerifiedLinear2CysCu;
     }
     let primary_sc = chem.cys_donors.saturating_add(chem.his_asp_glu_donors);
     if code.is_alkaline_earth_cation() || code.is_redox_manganese_metal() {
@@ -773,11 +751,15 @@ pub(super) fn classify_metal_valence(
         }
         return MetalValenceDecision::RejectedCrystalSalt;
     }
-    if chem.donor_atom_count >= 3 && primary_sc >= 2 {
-        MetalValenceDecision::VerifiedHeavyAtom
-    } else {
-        MetalValenceDecision::RejectedCrystalSalt
+    if chem.donor_atom_count >= 3
+        && (primary_sc >= 2 || (primary_sc >= 1 && !chem.has_backbone_donor()))
+    {
+        return MetalValenceDecision::VerifiedHeavyAtom;
     }
+    if co_assisted && chem.donor_atom_count >= 2 && primary_sc >= 1 {
+        return MetalValenceDecision::CoAssistedHeavyAtom;
+    }
+    MetalValenceDecision::RejectedCrystalSalt
 }
 
 fn find_slice_start_offset<S: VaultStorage>(
@@ -1365,7 +1347,6 @@ struct SiteResidueStats {
     query_heme_axials: usize,
     mapped_count: usize,
     exact_query_matches: usize,
-    has_pocket_gtpase_motif: bool,
     has_unpaired_template_cys: bool,
     binding_span: Option<ConstructSpan1>,
 }
@@ -1423,6 +1404,34 @@ pub(super) fn has_compact_3donor_shell(
             .count()
             >= 3
     })
+}
+
+/// Returns `true` iff at least two distinct donor atoms lie within `COMPACT_METAL_SHELL_CB_MAX_SQ`
+/// (`10.50 Å`) of each other (used for linear bis-thiolate `Cu+` chaperone shells, `HA-15`).
+pub(super) fn has_compact_2donor_shell(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    donors: &[usize],
+) -> bool {
+    if donors.len() < 2 {
+        return false;
+    }
+    for (i, &a) in donors.iter().enumerate() {
+        let Some(anchor) = atoms0.get(a) else {
+            continue;
+        };
+        for &b in &donors[i + 1..] {
+            if a == b {
+                continue;
+            }
+            if atoms0.get(b).is_some_and(|other| {
+                let sq = dist_sq(anchor.cb, other.cb);
+                sq.is_finite() && sq <= COMPACT_METAL_SHELL_CB_MAX_SQ
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[expect(
@@ -1486,42 +1495,6 @@ pub(super) fn compute_alkaline_mean_ca_neighbors_10a(
     }
 }
 
-fn site_has_pocket_gtpase_motif(res: &[Residue], mapped_q: &[usize]) -> bool {
-    if res.len() < 4 || mapped_q.is_empty() {
-        return false;
-    }
-    let hits = |s: usize, e: usize| {
-        let (lo, hi) = (s.saturating_sub(3), e.saturating_add(3));
-        mapped_q.iter().any(|&q| q >= lo && q < hi)
-    };
-    for i in 0..res.len() {
-        if (i + 8 <= res.len()
-            && matches!(res[i], Residue::A | Residue::G)
-            && res[i + 5] == Residue::G
-            && res[i + 6] == Residue::K
-            && matches!(res[i + 7], Residue::S | Residue::T)
-            && hits(i, i + 8))
-            || (i + 7 <= res.len()
-                && matches!(res[i], Residue::S | Residue::A | Residue::G)
-                && res[i + 1] == Residue::G
-                && res[i + 2] == Residue::G
-                && res[i + 3] == Residue::T
-                && res[i + 4] == Residue::G
-                && matches!(res[i + 5], Residue::S | Residue::T | Residue::A)
-                && res[i + 6] == Residue::G
-                && hits(i, i + 7))
-            || (i + 4 <= res.len()
-                && matches!(res[i], Residue::N | Residue::T)
-                && res[i + 1] == Residue::K
-                && res[i + 3] == Residue::D
-                && hits(i, i + 4))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn tally_template_metal_donors(
     ms: &mut pvault_3d::MetalShellGeometrySummary,
     t_res: Residue,
@@ -1530,6 +1503,12 @@ fn tally_template_metal_donors(
     use pvault_3d::MetalClass;
     if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
         ms.template_transition_donors = ms.template_transition_donors.saturating_add(1);
+    }
+    if MetalClass::IronSulfurCluster.accepts_donor(t_res) && !is_ss {
+        ms.template_fes_donors = ms.template_fes_donors.saturating_add(1);
+    }
+    if t_res == Residue::C && !is_ss {
+        ms.template_cys_donors = ms.template_cys_donors.saturating_add(1);
     }
     if matches!(t_res, Residue::C | Residue::H) && !is_ss {
         ms.template_soft_ch_donors = ms.template_soft_ch_donors.saturating_add(1);
@@ -1551,6 +1530,8 @@ fn tally_template_metal_donors(
 #[derive(Default)]
 struct QueryMetalDonorIndices {
     trans: Vec<usize>,
+    fes: Vec<usize>,
+    cys: Vec<usize>,
     mn: Vec<usize>,
     alk: Vec<usize>,
 }
@@ -1570,6 +1551,17 @@ fn tally_query_metal_donors(
     {
         ms.query_transition_donors = ms.query_transition_donors.saturating_add(1);
         out.trans.push(a_idx);
+    }
+    if MetalClass::IronSulfurCluster.accepts_donor(t_res)
+        && !is_ss
+        && MetalClass::IronSulfurCluster.accepts_donor(q_res)
+    {
+        ms.query_fes_donors = ms.query_fes_donors.saturating_add(1);
+        out.fes.push(a_idx);
+    }
+    if t_res == Residue::C && !is_ss && q_res == Residue::C {
+        ms.query_cys_donors = ms.query_cys_donors.saturating_add(1);
+        out.cys.push(a_idx);
     }
     if matches!(t_res, Residue::C | Residue::H)
         && !is_ss
@@ -1696,6 +1688,8 @@ fn compute_site_stats(
     }
     ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
         .with_transition(has_compact_3donor_shell(env.atoms0, &donor_idx.trans))
+        .with_iron_sulfur(has_compact_3donor_shell(env.atoms0, &donor_idx.fes))
+        .with_linear_2cys(has_compact_2donor_shell(env.atoms0, &donor_idx.cys))
         .with_manganese(has_compact_3donor_shell(env.atoms0, &donor_idx.mn))
         .with_alkaline_earth(has_compact_3donor_shell(env.atoms0, &donor_idx.alk));
     if need_alkaline_burial {
@@ -1723,7 +1717,6 @@ fn compute_site_stats(
         query_heme_axials: q_heme,
         mapped_count: mapped,
         exact_query_matches: exact,
-        has_pocket_gtpase_motif: site_has_pocket_gtpase_motif(env.construct_residues, &mapped_q),
         has_unpaired_template_cys: has_unpaired_cys,
         binding_span,
     }
@@ -1769,38 +1762,37 @@ pub(super) fn sites_spatially_colocalized(
     })
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SiteGeometryTier {
+    RejectedStericOrArtifact = 0,
+    Unavailable = 1,
+    PartialCoordination = 2,
+    CanonicalVetted = 3,
+}
+
 #[derive(Debug)]
 struct AcceptedSite {
     site_idx: usize,
     code: CofactorCode,
     binding_span: Option<ConstructSpan1>,
-    grade: ApoDonorShellGeometryGrade,
+    grade: SiteGeometryTier,
     is_direct_fes_3cys: bool,
     exact_matches: usize,
     mapped_count: usize,
 }
 
 #[inline]
-const fn grade_from_verdict(v: pvault_3d::MetalCoordinationVerdict) -> ApoDonorShellGeometryGrade {
+const fn grade_from_verdict(v: pvault_3d::MetalCoordinationVerdict) -> SiteGeometryTier {
     use pvault_3d::MetalCoordinationVerdict as V;
     match v {
         V::PhysiologicalShell { donor_count, .. } if donor_count >= 4 => {
-            ApoDonorShellGeometryGrade::CanonicalVetted
+            SiteGeometryTier::CanonicalVetted
         }
         V::PhysiologicalShell { .. } | V::OrganicCoAssisted { .. } => {
-            ApoDonorShellGeometryGrade::PartialCoordination
+            SiteGeometryTier::PartialCoordination
         }
-        _ => ApoDonorShellGeometryGrade::RejectedStericOrArtifact,
-    }
-}
-
-#[inline]
-const fn grade_rank(g: ApoDonorShellGeometryGrade) -> u8 {
-    match g {
-        ApoDonorShellGeometryGrade::CanonicalVetted => 3,
-        ApoDonorShellGeometryGrade::PartialCoordination => 2,
-        ApoDonorShellGeometryGrade::Unavailable => 1,
-        ApoDonorShellGeometryGrade::RejectedStericOrArtifact => 0,
+        _ => SiteGeometryTier::RejectedStericOrArtifact,
     }
 }
 
@@ -1849,7 +1841,7 @@ fn evaluate_organic_sites(
                     site_idx: idx,
                     code: site.code,
                     binding_span: None,
-                    grade: ApoDonorShellGeometryGrade::Unavailable,
+                    grade: SiteGeometryTier::Unavailable,
                     is_direct_fes_3cys: false,
                     exact_matches: 0,
                     mapped_count: 0,
@@ -1861,11 +1853,10 @@ fn evaluate_organic_sites(
         if env.is_heteromeric_assembly1 && st.mapped_count < HETEROMER_ORGANIC_MIN_MAPPED_CONTACTS {
             continue;
         }
-        let gtp_ok = site.code.as_str() != "GTP" || st.has_pocket_gtpase_motif;
         let gsh_ok = site.code.as_str() != "GSH"
             || env.redox_ctx != SecretoryRedoxContext::OxidizingSecretory
             || !st.has_unpaired_template_cys;
-        if st.passes_organic() && gtp_ok && gsh_ok {
+        if st.passes_organic() && gsh_ok {
             if is_metal_coassist_organic_cofactor(site.code) {
                 validated_coassist_organic_indices.push(idx);
             }
@@ -1873,7 +1864,7 @@ fn evaluate_organic_sites(
                 site_idx: idx,
                 code: site.code,
                 binding_span: st.binding_span,
-                grade: ApoDonorShellGeometryGrade::Unavailable,
+                grade: SiteGeometryTier::Unavailable,
                 is_direct_fes_3cys: false,
                 exact_matches: st.exact_query_matches,
                 mapped_count: st.mapped_count,
@@ -1999,7 +1990,7 @@ fn evaluate_metal_and_heme_sites(
                         site_idx: idx,
                         code,
                         binding_span: st.binding_span,
-                        grade: ApoDonorShellGeometryGrade::CanonicalVetted,
+                        grade: SiteGeometryTier::CanonicalVetted,
                         is_direct_fes_3cys: true,
                         exact_matches: st.exact_query_matches,
                         mapped_count: st.mapped_count,
@@ -2032,7 +2023,7 @@ fn evaluate_metal_and_heme_sites(
                     site_idx: idx,
                     code,
                     binding_span: st.binding_span,
-                    grade: ApoDonorShellGeometryGrade::Unavailable,
+                    grade: SiteGeometryTier::Unavailable,
                     is_direct_fes_3cys: false,
                     exact_matches: st.exact_query_matches,
                     mapped_count: st.mapped_count,
@@ -2068,7 +2059,7 @@ fn evaluate_colocalized_molybdopterin_mo_sites(
                 site_idx: idx,
                 code: site.code,
                 binding_span: st.binding_span,
-                grade: ApoDonorShellGeometryGrade::Unavailable,
+                grade: SiteGeometryTier::Unavailable,
                 is_direct_fes_3cys: false,
                 exact_matches: st.exact_query_matches,
                 mapped_count: st.mapped_count,
@@ -2152,8 +2143,8 @@ fn is_biotin_pdom_family_label(family_label: &str) -> bool {
 }
 
 fn accepted_site_beats(cand: &AcceptedSite, cur: &AcceptedSite) -> bool {
-    grade_rank(cand.grade)
-        .cmp(&grade_rank(cur.grade))
+    cand.grade
+        .cmp(&cur.grade)
         .then_with(|| cand.exact_matches.cmp(&cur.exact_matches))
         .then_with(|| cand.mapped_count.cmp(&cur.mapped_count))
         .then_with(|| {
@@ -3844,8 +3835,6 @@ fn merge_cofactor_metadata(
     src: &crate::dto::CofactorAnnotationDto,
 ) {
     extend_unique_sorted_chain_ids(&mut dst.chain_ids, &src.chain_ids);
-    dst.bayesian_posterior =
-        merge_cofactor_bayesian_posterior(dst.bayesian_posterior, src.bayesian_posterior);
     dst.pdb_holo_occupancy =
         merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, src.pdb_holo_occupancy);
     dst.fe_s_ligation_support = dst
@@ -3856,7 +3845,6 @@ fn merge_cofactor_metadata(
 #[derive(Default)]
 struct AbsorbedCofactorMeta {
     chain_ids: Vec<u32>,
-    bayesian_posterior: Option<CofactorBayesianPosterior>,
     pdb_holo_occupancy: Option<PdbHoloOccupancy>,
     fe_s_ligation_support: Option<crate::dto::FeSLigationSupport>,
 }
@@ -3864,8 +3852,6 @@ struct AbsorbedCofactorMeta {
 impl AbsorbedCofactorMeta {
     fn absorb(&mut self, src: &crate::dto::CofactorAnnotationDto) {
         self.chain_ids.extend_from_slice(&src.chain_ids);
-        self.bayesian_posterior =
-            merge_cofactor_bayesian_posterior(self.bayesian_posterior, src.bayesian_posterior);
         self.pdb_holo_occupancy =
             merge_pdb_holo_occupancy(self.pdb_holo_occupancy, src.pdb_holo_occupancy);
         self.fe_s_ligation_support = Some(match self.fe_s_ligation_support {
@@ -3876,8 +3862,6 @@ impl AbsorbedCofactorMeta {
 
     fn apply_into(self, dst: &mut crate::dto::CofactorAnnotationDto) {
         extend_unique_sorted_chain_ids(&mut dst.chain_ids, &self.chain_ids);
-        dst.bayesian_posterior =
-            merge_cofactor_bayesian_posterior(dst.bayesian_posterior, self.bayesian_posterior);
         dst.pdb_holo_occupancy =
             merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, self.pdb_holo_occupancy);
         if let Some(sup) = self.fe_s_ligation_support {
@@ -4022,7 +4006,6 @@ pub(super) fn annotation_from_verified_3d_entry(
         verified_3d: provenance.is_verified_3d(),
         binding_span: entry.binding_span,
         chain_ids: Vec::new(),
-        bayesian_posterior: None,
         pdb_holo_occupancy: entry.pdb_holo_occupancy,
         fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
     })
@@ -4041,7 +4024,6 @@ pub(super) fn annotation_from_cofactor_hint(
         verified_3d: provenance.is_verified_3d(),
         binding_span: None,
         chain_ids: Vec::new(),
-        bayesian_posterior: None,
         pdb_holo_occupancy: None,
         fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
     }

@@ -114,7 +114,6 @@ fn resolve_pvtopo_initial_topology<'s>(
     let hybrid = crate::chain_eval::pvtopo::evaluate_pvtopo_rm177_hybrid(
         spec.construct_slice.residues(),
         pvtopo,
-        spec.pre_domak_pdom,
         spec.spine,
     );
     crate::chain_eval::pvtopo::apply_pvtopo_hybrid_to_topology(&hybrid, &mut topology, bio);

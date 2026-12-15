@@ -317,3 +317,94 @@ fn wave5a_req2_sibling_prosthetic_consensus_and_atomic_same_site_metal_guard() {
         "Second sibling competing for the just-admitted Cu site must be rejected"
     );
 }
+
+#[test]
+fn ha15_classify_metal_valence_transferrin_linear_cu_coassisted_and_fes_ssot() {
+    use pvault_core::types::{LIGAND_FLAG_HAS_BACKBONE_DONOR, RawLigandChemistryDesc};
+
+    // 1. Transferrin-like Fe3+ (2 Tyr + 1 His + 1 Asp -> 4 sidechain donors, primary_sc = 2,
+    //    or 2 Tyr + 1 His -> 3 sidechain donors, primary_sc = 1, !has_backbone_donor).
+    let fe = CofactorCode::from_ascii_const(b"FE");
+    let transferrin_2tyr_1his = RawLigandChemistryDesc {
+        min_dist_tenth_a: 20,
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        flags: 0,
+        ..RawLigandChemistryDesc::default()
+    };
+    assert_eq!(
+        classify_metal_valence(fe, transferrin_2tyr_1his, false),
+        MetalValenceDecision::VerifiedHeavyAtom
+    );
+    // Surface crystal salt (1 His + 2 backbone O) must STILL be rejected!
+    let surface_salt = RawLigandChemistryDesc {
+        flags: LIGAND_FLAG_HAS_BACKBONE_DONOR,
+        ..transferrin_2tyr_1his
+    };
+    assert_eq!(
+        classify_metal_valence(fe, surface_salt, false),
+        MetalValenceDecision::RejectedCrystalSalt
+    );
+
+    // 2. Co-assisted 2-donor transition metal unshadows cmm.rs OrganicCoAssisted.
+    let zn = CofactorCode::from_ascii_const(b"ZN");
+    let coassisted_zn = RawLigandChemistryDesc {
+        min_dist_tenth_a: 21,
+        donor_atom_count: 2,
+        cys_donors: 1,
+        his_asp_glu_donors: 1,
+        flags: 0,
+        ..RawLigandChemistryDesc::default()
+    };
+    assert_eq!(
+        classify_metal_valence(zn, coassisted_zn, false),
+        MetalValenceDecision::RejectedCrystalSalt
+    );
+    assert_eq!(
+        classify_metal_valence(zn, coassisted_zn, true),
+        MetalValenceDecision::CoAssistedHeavyAtom
+    );
+
+    // 3. Linear 2-Cys Cu+ chaperone (`CU`/`CU1`) passes VerifiedLinear2CysCu; ZN does NOT.
+    let cu = CofactorCode::from_ascii_const(b"CU");
+    let cu1 = CofactorCode::from_ascii_const(b"CU1");
+    let atox1_chem = RawLigandChemistryDesc {
+        min_dist_tenth_a: 22,
+        donor_atom_count: 2,
+        cys_donors: 2,
+        his_asp_glu_donors: 0,
+        flags: 0,
+        ..RawLigandChemistryDesc::default()
+    };
+    assert_eq!(
+        classify_metal_valence(cu, atox1_chem, false),
+        MetalValenceDecision::VerifiedLinear2CysCu
+    );
+    assert_eq!(
+        classify_metal_valence(cu1, atox1_chem, false),
+        MetalValenceDecision::VerifiedLinear2CysCu
+    );
+    assert_eq!(
+        classify_metal_valence(zn, atox1_chem, false),
+        MetalValenceDecision::RejectedCrystalSalt
+    );
+
+    // 4. Fe-S 3-Cys recovery uses CofactorCode::is_polynuclear_fe_s_cluster() SSOT (`F4S`/`FS4`/`FS3`/`ICS`).
+    let fes_chem = RawLigandChemistryDesc {
+        min_dist_tenth_a: 23,
+        donor_atom_count: 3,
+        cys_donors: 3,
+        his_asp_glu_donors: 0,
+        flags: 0,
+        ..RawLigandChemistryDesc::default()
+    };
+    for ccd in ["SF4", "F3S", "F4S", "FS4", "FS3", "ICS", "NFU"] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            classify_metal_valence(code, fes_chem, false),
+            MetalValenceDecision::VerifiedFeS3Cys,
+            "{ccd} must pass VerifiedFeS3Cys"
+        );
+    }
+}

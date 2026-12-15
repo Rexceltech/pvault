@@ -620,7 +620,7 @@ impl FeSLigationSupport {
 }
 
 /// Structured biological cofactor annotation synced across all 4 surfaces (CLI, MCP, Python SDK, REST/Web).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CofactorAnnotationDto {
     pub label: String,
@@ -636,10 +636,6 @@ pub struct CofactorAnnotationDto {
     /// [`ConstructAuditReportDto::cofactors`]; omitted (`0 B`) on per-chain [`ChainViabilityDto::cofactors`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ids: Vec<u32>,
-    /// Internal glass-box Bayesian posterior carrier for `.pdom` Pfam EB priors (never serialized on wire).
-    #[serde(skip)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
-    pub(crate) bayesian_posterior: Option<pvault_core::biophysics::CofactorBayesianPosterior>,
     /// Verbatim experimental PDB holo occupancy `(holo_entries, total_entries)` (`k / N`) across
     /// mapped homologous experimental PDB entries (never serialized on wire; surfaced in prose).
     #[serde(skip)]
@@ -668,7 +664,6 @@ impl CofactorAnnotationDto {
             verified_3d,
             binding_span: None,
             chain_ids: Vec::new(),
-            bayesian_posterior: None,
             pdb_holo_occupancy: None,
             fe_s_ligation_support: FeSLigationSupport::VerifiedOrMotifSupported,
         }

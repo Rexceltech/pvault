@@ -18,10 +18,12 @@
 //!   `60–79%`, `80–98%`), up to `12` L1-resident `<= 33`-leaf UPGMA trees (`< 6 KiB` working set),
 //!   gap-breaks-consensus bottom-up `[u8; 65]` propagation, and branchless `u128` internal-subtree
 //!   + branching-node discrete-level top-down cut.
-//! - `INV-GEMME-CANONICAL-EQ2-8-9`: Laine (2019) Eqs. 2–8 exact base-2 bit formulation with
+//! - `INV-GEMME-CANONICAL-EQ2-8-9`: Laine (2019) Eqs. 2–8 exact formulation with
 //!   trace-squared evolutionary distance `D_evol = sum T_JET^2 * I[s_c != q_c]`, length-homogeneous PR 4B
 //!   monotone right-censored `d_eff` ($\tau = 0.05 \cdot S_{\text{total}}, \alpha = 0.50$),
-//!   20-AA `PE_Epi`, exact 20-AA Laplace-smoothed `PE_Ind`, and Eq. 8 linear `0.40 / 0.60` combination.
+//!   20-AA `PE_Epi`, canonical Li–Wang–Wang (2003) `LW-I-7` Laplace-smoothed `PE_Ind` (Eq. 5), and
+//!   canonical Eq. 8 independent `[0, 1]` mid-rank normalization combined linearly (`0.40 / 0.60`),
+//!   WT-rank-centered and projected onto uniform protein-wide bit scale `log2(N_max)`.
 //! - `INV-GEMME-VIRAL-ACTIVATION-10`: Decoupled activation `effective_neff >= 4.0 || n_unique >= 16`.
 //! - `INV-GEMME-STREAMING-20K-11`: Bounded `O(20 * L)` single-pass [`GemmeStreamingStats`]
 //!   accumulator scaling up to `20,000` rows with explicit [`GemmeSelfCopyPolicy`].
@@ -177,11 +179,13 @@ const _: () = assert!(core::mem::size_of::<Option<GemmeSelfCopyPolicy>>() == 1);
 pub struct GemmeEpistasisResult {
     /// Per-column Joint Evolutionary Trace conservation $T_{\text{JET}}(i) \in [0.0, 1.0]$.
     pub t_jet: Vec<f32>,
-    /// Per-column GEMME independent mutational effect $0.40 \cdot T_{\text{JET}}(i) \cdot \text{PE}_{\text{Ind}}(i, a)$.
+    /// Per-column rank-normalized GEMME independent mutational effect
+    /// `w_ind * log2(N_max) * (R_Ind(i, a) - R_Ind_WT)` (`0.0` at WT; Laine et al. 2019 Eq. 8).
     pub dms_delta_e_indep: Vec<[f32; 20]>,
-    /// Per-column GEMME global epistatic effect $0.60 \cdot T_{\text{JET}}(i) \cdot \text{PE}_{\text{Epi}}(i, a)$ (`<= 0.0`, `0.0` at WT).
+    /// Per-column rank-normalized GEMME global epistatic effect
+    /// `w_epi * log2(N_max) * (R_Epi(i, a) - R_Epi_WT)` (`<= 0.0`, `0.0` at WT; Laine et al. 2019 Eq. 8).
     pub dms_delta_e_epistatic: Vec<[f32; 20]>,
-    /// Per-column combined GEMME effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
+    /// Per-column combined GEMME Eq. 8 effect $\Delta E_{\text{total}}(i, a) = \Delta E_{\text{indep}} + \Delta E_{\text{epi}}$.
     pub dms_delta_e_combined: Vec<[f32; 20]>,
     /// Strictly WT-free leave-one-column-out zero-mean-gauged epistatic potential
     /// (`INV-V30-WTFREE-GEMME`; `[0.0; 20]` when `!has_epi` or column inactive).
@@ -273,12 +277,13 @@ pub struct GemmeStreamingStats {
     self_copy_policy: GemmeSelfCopyPolicy,
     skipped_one_self: bool,
     n_qualifying_rows: usize,
-    aa20_counts: Vec<[u32; 20]>,
+    /// Query-seeded `LW-I-7` reduced-alphabet counts per column (`INV-GEMME-CANONICAL-EQ2-8-9`).
+    lw7_counts: Vec<[u32; LW7_CLASS_COUNT]>,
     col_non_gap: Vec<u32>,
     min_dist_1: Vec<[f32; 20]>,
     min_dist_2: Vec<[f32; 20]>,
-    /// Unseeded homolog-only 20-AA counts (strictly excludes query seed `q_norm[c]`).
-    aa20_counts_hom: Vec<[u32; 20]>,
+    /// Unseeded homolog-only `LW-I-7` reduced-alphabet counts (strictly excludes query seed `q_norm[c]`).
+    lw7_counts_hom: Vec<[u32; LW7_CLASS_COUNT]>,
     /// Unseeded homolog-only leave-one-column-out minimum evolutionary distance per `(c, aa)`.
     min_dist_1_loo: Vec<[f32; 20]>,
     /// Unseeded homolog-only leave-one-column-out 2nd-minimum evolutionary distance per `(c, aa)`.
@@ -342,23 +347,75 @@ struct CompactUpgmaTree {
     n_groups: usize,
 }
 
+/// Output of canonical Laine et al. (2019) Eq. 8 rank-normalized projection.
+struct Eq8Landscapes {
+    indep: Vec<[f32; 20]>,
+    epistatic: Vec<[f32; 20]>,
+    combined: Vec<[f32; 20]>,
+}
+
 /// Sentinel denoting a column outside a partial-domain homolog's aligned span under
 /// [`GemmeDistanceScope::AlignedDomainColumns`] (unobserved flanking domain, not an internal gap).
 const CONS_UNOBSERVED: u8 = 254;
-
-/// Hierarchical Empirical-Bayes weight for exact 20-AA log-odds blended into canonical
-/// Laine et al. (2019) Eq. 5 `LW-I-7` reduced-alphabet `PE_Ind` (`INV-T1-7`):
-/// `PE_Ind = (1 - λ) * log2((n_7(a)+1)/(n_7(q)+1)) + λ * log2((n_20(a)+1)/(n_20(q)+1))`.
-/// Preserves Laine (2019) `LW-I-7` physicochemical variance regularization on sparse and
-/// multi-mutant assays while guaranteeing strictly non-zero evolutionary penalties for
-/// unobserved intra-`CAST` substitutions (`S->A`, `C->S`) at conserved active/disulfide sites.
-const GEMME_PE_IND_AA20_WEIGHT: f32 = 0.125;
 
 /// Minimum trace weight floor applied strictly in Eq. 8 when multiplying `PE_Ind` / `PE_Epi`
 /// on covered hypervariable columns (`occ > 0`, `t_jet == 0`), matching Engelen (2009) leaf-level
 /// trace (`1 / 33`) so variable sites preserve intra-column substitution rank order without
 /// distorting `T_JET(c)^2` weights in `D_evol`.
 const GEMME_EQ8_TRACE_FLOOR: f32 = 1.0 / (MAX_SUBTREE_LEAVES as f32);
+
+/// Canonical Laine et al. (2019) *Mol. Biol. Evol.* 36:2604 Eq. 8 independent `[0, 1]`
+/// ascending mid-rank normalization over all `M = 20 * |active_cols|` entries using a single
+/// flat 1D scratch buffer (`O(M log M)`, exact `f32::total_cmp` tie-group averaging, zero
+/// jagged allocations).
+///
+/// Returns `(ranks, wt_rank)` where each entry lies in `[0.0, 1.0]` and `wt_rank` is the exact
+/// mid-rank of `0.0` (guaranteed present because every active column emits `0.0` at `a == q_aa`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "normalized mid-rank in [0.0, 1.0] fits cleanly in f32"
+)]
+fn rank_normalize_eq8_unit_interval(raw: &[f32]) -> (Vec<f32>, f32) {
+    let m = raw.len();
+    if m == 0 {
+        return (Vec::new(), 0.5);
+    }
+    if m == 1 {
+        return (vec![0.5], 0.5);
+    }
+    let mut pairs: Vec<(f32, u32)> = Vec::with_capacity(m);
+    for (idx, &val) in raw.iter().enumerate() {
+        let canon = if val.is_finite() && val != 0.0 {
+            val
+        } else {
+            0.0f32
+        };
+        pairs.push((canon, u32::try_from(idx).unwrap_or(u32::MAX)));
+    }
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let denom = (m - 1) as f64;
+    let mut ranks = vec![0.5f32; m];
+    let mut wt_rank = 0.5f32;
+    let mut start = 0usize;
+    while start < m {
+        let val = pairs[start].0;
+        let mut end = start + 1;
+        while end < m && pairs[end].0.total_cmp(&val) == core::cmp::Ordering::Equal {
+            end += 1;
+        }
+        let avg_rank = f64::midpoint(start as f64, (end - 1) as f64);
+        let norm_rank = (avg_rank / denom) as f32;
+        if val == 0.0 {
+            wt_rank = norm_rank;
+        }
+        for &(_, orig_idx) in &pairs[start..end] {
+            ranks[orig_idx as usize] = norm_rank;
+        }
+        start = end;
+    }
+    (ranks, wt_rank)
+}
 
 impl GemmeStreamingStats {
     /// Constructs a [`Self`] from precomputed `q_norm` and `t_jet`, tracking all covered finite
@@ -420,12 +477,12 @@ impl GemmeStreamingStats {
             GemmeDistanceScope::FullQuery => n_active.div_ceil(4).max(1),
         };
 
-        let mut aa20_counts = vec![[0u32; 20]; c_len];
+        let mut lw7_counts = vec![[0u32; LW7_CLASS_COUNT]; c_len];
         let mut col_non_gap = vec![0u32; c_len];
         let mut min_dist_1 = vec![[f32::INFINITY; 20]; c_len];
         let mut min_dist_2 = vec![[f32::INFINITY; 20]; c_len];
         // Unseeded homolog-only LOO accumulators (`INV-V30-WTFREE-GEMME`): never pre-seeded with `q_norm[c]`.
-        let aa20_counts_hom = vec![[0u32; 20]; c_len];
+        let lw7_counts_hom = vec![[0u32; LW7_CLASS_COUNT]; c_len];
         let min_dist_1_loo = vec![[f32::INFINITY; 20]; c_len];
         let min_dist_2_loo = vec![[f32::INFINITY; 20]; c_len];
         let boltz_z_b4 = vec![[0.0f64; 20]; c_len];
@@ -433,7 +490,7 @@ impl GemmeStreamingStats {
         for &c_u16 in &active_cols {
             let c = usize::from(c_u16);
             let q_aa = usize::from(q_norm[c]);
-            aa20_counts[c][q_aa] = 1;
+            lw7_counts[c][usize::from(LW7_CLASS_LUT[q_aa])] = 1;
             col_non_gap[c] = 1;
             min_dist_1[c][q_aa] = 0.0;
             min_dist_2[c][q_aa] = 0.0;
@@ -454,11 +511,11 @@ impl GemmeStreamingStats {
             self_copy_policy,
             skipped_one_self: false,
             n_qualifying_rows: 0,
-            aa20_counts,
+            lw7_counts,
             col_non_gap,
             min_dist_1,
             min_dist_2,
-            aa20_counts_hom,
+            lw7_counts_hom,
             min_dist_1_loo,
             min_dist_2_loo,
             boltz_d95_col: None,
@@ -549,9 +606,9 @@ impl GemmeStreamingStats {
             let c = usize::from(c_u16);
             let b = normalize_aa_byte(raw_row[c]);
             if b < FLAT_MSA_GAP_BYTE {
-                let aa_idx = usize::from(b);
-                self.aa20_counts[c][aa_idx] = self.aa20_counts[c][aa_idx].saturating_add(1);
-                self.aa20_counts_hom[c][aa_idx] = self.aa20_counts_hom[c][aa_idx].saturating_add(1);
+                let cls = usize::from(LW7_CLASS_LUT[usize::from(b)]);
+                self.lw7_counts[c][cls] = self.lw7_counts[c][cls].saturating_add(1);
+                self.lw7_counts_hom[c][cls] = self.lw7_counts_hom[c][cls].saturating_add(1);
                 self.col_non_gap[c] = self.col_non_gap[c].saturating_add(1);
             }
         }
@@ -754,20 +811,13 @@ impl GemmeStreamingStats {
             }
         }
 
-        let mut lw7_hom = [0u32; LW7_CLASS_COUNT];
-        for (aa_idx, &cnt) in self.aa20_counts_hom[c].iter().enumerate() {
-            let cls = usize::from(LW7_CLASS_LUT[aa_idx]);
-            lw7_hom[cls] = lw7_hom[cls].saturating_add(cnt);
-        }
+        let lw7_hom = &self.lw7_counts_hom[c];
         let mut u_ind = [0.0f32; 20];
         let mut sum_ind = 0.0f64;
         for a in 0..20 {
             let cls_a = usize::from(LW7_CLASS_LUT[a]);
             let log_lw7 = (f64::from(lw7_hom[cls_a]) + 1.0).log2() as f32;
-            let log_aa20 = (f64::from(self.aa20_counts_hom[c][a]) + 1.0).log2() as f32;
-            let val = t_c
-                * ((1.0 - GEMME_PE_IND_AA20_WEIGHT) * log_lw7
-                    + GEMME_PE_IND_AA20_WEIGHT * log_aa20);
+            let val = t_c * log_lw7;
             u_ind[a] = val;
             sum_ind += f64::from(val);
         }
@@ -808,6 +858,64 @@ impl GemmeStreamingStats {
             }
         }
         (eff_dist, d_max)
+    }
+
+    fn finalize_eq8_landscapes(
+        &self,
+        raw_ind: &[f32],
+        raw_epi: &[f32],
+        has_epi: bool,
+        log2_max_ng: f32,
+    ) -> Eq8Landscapes {
+        // Canonical Laine et al. (2019) Eq. 8 independent [0, 1] mid-rank normalization, centered
+        // at exact WT rank and projected onto uniform protein-wide bit scale `S = log2(N_max)`.
+        let (w_indep, w_epi) = if has_epi {
+            (GEMME_EQ8_INDEP_WEIGHT, GEMME_EQ8_EPI_WEIGHT)
+        } else {
+            (1.0, 0.0)
+        };
+        let (rank_ind, r_ind_wt) = rank_normalize_eq8_unit_interval(raw_ind);
+        let (rank_epi, r_epi_wt) = if has_epi {
+            rank_normalize_eq8_unit_interval(raw_epi)
+        } else {
+            (Vec::new(), 0.5)
+        };
+        let scale_ind = w_indep * log2_max_ng;
+        let scale_epi = w_epi * log2_max_ng;
+
+        let mut dms_delta_e_indep = vec![[0.0f32; 20]; self.c_len];
+        let mut dms_delta_e_epistatic = vec![[0.0f32; 20]; self.c_len];
+        let mut dms_delta_e_combined = vec![[0.0f32; 20]; self.c_len];
+        for (slot_col, &c_u16) in self.active_cols.iter().enumerate() {
+            let c = usize::from(c_u16);
+            let q_aa = usize::from(self.q_norm[c]);
+            let base = slot_col * 20;
+            for a in 0..20 {
+                if a == q_aa {
+                    continue;
+                }
+                let idx = base + a;
+                let indep = scale_ind * (rank_ind[idx] - r_ind_wt);
+                let epi = if has_epi {
+                    (scale_epi * (rank_epi[idx] - r_epi_wt)).min(0.0)
+                } else {
+                    0.0
+                };
+                let indep_clean = if indep == 0.0 { 0.0 } else { indep };
+                let epi_clean = if epi == 0.0 { 0.0 } else { epi };
+                let total = indep_clean + epi_clean;
+                if indep_clean.is_finite() && epi_clean.is_finite() && total.is_finite() {
+                    dms_delta_e_indep[c][a] = indep_clean;
+                    dms_delta_e_epistatic[c][a] = epi_clean;
+                    dms_delta_e_combined[c][a] = if total == 0.0 { 0.0 } else { total };
+                }
+            }
+        }
+        Eq8Landscapes {
+            indep: dms_delta_e_indep,
+            epistatic: dms_delta_e_epistatic,
+            combined: dms_delta_e_combined,
+        }
     }
 
     /// Finalizes accumulated `LW-I-7` counts, `(min_dist_1, min_dist_2)`, and Multi-$\beta$
@@ -853,57 +961,53 @@ impl GemmeStreamingStats {
             (Vec::new(), 0.0f32)
         };
         let d_max_safe = if d_max > 1e-6 { d_max } else { d_ceil };
-        let (w_indep, w_epi) = if has_epi {
-            (GEMME_EQ8_INDEP_WEIGHT, GEMME_EQ8_EPI_WEIGHT)
-        } else {
-            (1.0, 0.0)
-        };
 
-        let mut dms_delta_e_indep = vec![[0.0f32; 20]; self.c_len];
-        let mut dms_delta_e_epistatic = vec![[0.0f32; 20]; self.c_len];
-        let mut dms_delta_e_combined = vec![[0.0f32; 20]; self.c_len];
+        let m_entries = self.active_cols.len() * 20;
+        let mut raw_ind = vec![0.0f32; m_entries];
+        let mut raw_epi = if has_epi {
+            vec![0.0f32; m_entries]
+        } else {
+            Vec::new()
+        };
         let mut e_epi_wtfree = vec![[0.0f32; 20]; self.c_len];
         let mut e_ind_wtfree = vec![[0.0f32; 20]; self.c_len];
         let mut boltz_loo_b4 = vec![[0.0f32; 20]; self.c_len];
         let mut boltz_loo_b16 = vec![[0.0f32; 20]; self.c_len];
-        for &c_u16 in &self.active_cols {
+
+        for (slot_col, &c_u16) in self.active_cols.iter().enumerate() {
             let c = usize::from(c_u16);
             let q_aa = usize::from(self.q_norm[c]);
+            let q_cls = usize::from(LW7_CLASS_LUT[q_aa]);
             let t_c = self.t_jet[c].clamp(0.0, 1.0).max(GEMME_EQ8_TRACE_FLOOR);
-            let mut lw7_counts = [0u32; LW7_CLASS_COUNT];
-            for (aa_idx, &cnt) in self.aa20_counts[c].iter().enumerate() {
-                let cls = usize::from(LW7_CLASS_LUT[aa_idx]);
-                lw7_counts[cls] = lw7_counts[cls].saturating_add(cnt);
-            }
-            let wt_lw7_laplace = f64::from(lw7_counts[usize::from(LW7_CLASS_LUT[q_aa])]) + 1.0;
-            let wt_aa20_laplace = f64::from(self.aa20_counts[c][q_aa]) + 1.0;
+            let lw7_row = &self.lw7_counts[c];
+            let wt_lw7_laplace = f64::from(lw7_row[q_cls]) + 1.0;
+            let base = slot_col * 20;
             for a in 0..20 {
                 if a == q_aa {
                     continue;
                 }
-                let mut_lw7_laplace = f64::from(lw7_counts[usize::from(LW7_CLASS_LUT[a])]) + 1.0;
-                let mut_aa20_laplace = f64::from(self.aa20_counts[c][a]) + 1.0;
-                let pe_ind_lw7 = (mut_lw7_laplace / wt_lw7_laplace).log2() as f32;
-                let pe_ind_aa20 = (mut_aa20_laplace / wt_aa20_laplace).log2() as f32;
-                let pe_ind = (1.0 - GEMME_PE_IND_AA20_WEIGHT) * pe_ind_lw7
-                    + GEMME_PE_IND_AA20_WEIGHT * pe_ind_aa20;
-                let pe_epi = if has_epi {
+                let cls_a = usize::from(LW7_CLASS_LUT[a]);
+                let pe_ind = if cls_a == q_cls {
+                    0.0f32
+                } else {
+                    let mut_lw7_laplace = f64::from(lw7_row[cls_a]) + 1.0;
+                    (mut_lw7_laplace / wt_lw7_laplace).log2() as f32
+                };
+                let ind_raw = t_c * pe_ind;
+                if ind_raw.is_finite() {
+                    raw_ind[base + a] = ind_raw;
+                }
+                if has_epi {
                     let d_eff = eff_dist[c][a];
-                    if d_eff.is_finite() {
+                    let pe_epi = if d_eff.is_finite() {
                         -(d_eff / d_max_safe).min(1.0) * log2_max_ng
                     } else {
                         -log2_max_ng
+                    };
+                    let epi_raw = t_c * pe_epi;
+                    if epi_raw.is_finite() {
+                        raw_epi[base + a] = epi_raw;
                     }
-                } else {
-                    0.0
-                };
-                let indep = w_indep * t_c * pe_ind;
-                let epi = w_epi * t_c * pe_epi;
-                let total = indep + epi;
-                if indep.is_finite() && epi.is_finite() && total.is_finite() {
-                    dms_delta_e_indep[c][a] = indep;
-                    dms_delta_e_epistatic[c][a] = epi;
-                    dms_delta_e_combined[c][a] = total;
                 }
             }
 
@@ -919,6 +1023,12 @@ impl GemmeStreamingStats {
             boltz_loo_b4[c] = phi_b4;
             boltz_loo_b16[c] = phi_b16;
         }
+
+        let Eq8Landscapes {
+            indep: dms_delta_e_indep,
+            epistatic: dms_delta_e_epistatic,
+            combined: dms_delta_e_combined,
+        } = self.finalize_eq8_landscapes(&raw_ind, &raw_epi, has_epi, log2_max_ng);
 
         Some(GemmeEpistasisResult {
             t_jet: self.t_jet,
@@ -2877,10 +2987,11 @@ mod tests {
     }
 
     #[test]
-    fn gemme_pe_ind_laplace_smoothing_exact_one_bit_zero_vs_singleton() {
+    fn gemme_pe_ind_lw7_canonical_and_eq8_rank_normalization_properties() {
         // 4 columns with t_jet = 1.0, query = [A, A, A, A] (LW7 class 2 = CAST).
         // Feed 6 rows: on col 0, 5 rows are A (WT class count = 1 + 5 = 6), 1 row is G (singleton
         // LW7 class 3 = G, count = 1), and 0 rows are P (unobserved LW7 class 4 = P, count = 0).
+        // On col 1, all 6 homologs are L (ILMV class count = 6 vs WT CAST count = 1 -> positive PE_Ind).
         let q_norm = vec![0u8; 4];
         let col_occ = vec![1.0f32; 4];
         let t_jet = vec![1.0f32; 4];
@@ -2904,27 +3015,54 @@ mod tests {
         let e_singleton = res.dms_delta_e_indep[0][Residue::G.as_usize()];
         let e_unobserved = res.dms_delta_e_indep[0][Residue::P.as_usize()];
         let e_intra_cast = res.dms_delta_e_indep[0][Residue::S.as_usize()];
-        // Hierarchical Eq. 5 Laplace +1 (`0.75 * LW-I-7 + 0.25 * 20-AA`, `INV-T1-7`):
-        // Because `G` and `P` are both distinct from WT `A` in both `LW-I-7` and `20-AA`,
-        // PE_Ind(1) - PE_Ind(0) = log2((1+1)/(6+1)) - log2((0+1)/(6+1)) = 1.0 bit identically!
-        // Multiplied by w_indep (0.40) * t_c (1.0) => exact 0.40-bit separation!
-        let expected_sep = GEMME_EQ8_INDEP_WEIGHT * 1.0_f32;
+        let e_intra_cast_epi = res.dms_delta_e_epistatic[0][Residue::S.as_usize()];
+        let e_beneficial_l = res.dms_delta_e_indep[1][Residue::L.as_usize()];
+
+        // Canonical Laine et al. (2019) Eq. 5 pure LW-I-7 + Eq. 8 rank normalization:
+        // 1. Singleton G strictly outranks unobserved P on independent axis.
         assert!(
-            ((e_singleton - e_unobserved) - expected_sep).abs() < 1e-6,
-            "PE_Ind(1) - PE_Ind(0) must be exact 1.0 bit ({expected_sep} weighted), got singleton={e_singleton}, unobserved={e_unobserved}"
+            e_singleton > e_unobserved && e_unobserved < 0.0,
+            "singleton G ({e_singleton}) must strictly outrank unobserved P ({e_unobserved}) < 0"
         );
-        // Unobserved intra-CAST substitution A -> S at an invariant A column must carry a
-        // strictly negative 20-AA penalty (`0.25 * e_unobserved`, no LW-I-7 zero-collapsing)
-        // while staying milder than a cross-class non-conservative substitution `A -> P`.
-        let expected_intra_cast = GEMME_PE_IND_AA20_WEIGHT * e_unobserved;
+        // 2. Intra-CAST substitution A -> S shares LW-I-7 class with WT A (`PE_Ind == 0.0`),
+        //    so independent rank delta is exact 0.0 while 20-AA epistatic axis penalizes unobserved S < 0.
+        assert_eq!(
+            e_intra_cast.to_bits(),
+            0.0f32.to_bits(),
+            "canonical pure LW-I-7 must yield exact 0.0 PE_Ind for intra-CAST A->S, got {e_intra_cast}"
+        );
         assert!(
-            (e_intra_cast - expected_intra_cast).abs() < 1e-5,
-            "unobserved intra-CAST substitution S at invariant A col must equal {expected_intra_cast}, got {e_intra_cast}"
+            e_intra_cast_epi < -0.5,
+            "20-AA PE_Epi must still strictly penalize unobserved intra-CAST A->S, got {e_intra_cast_epi}"
         );
+        // 3. Beneficial consensus mutation col 1 A -> L (`n_LW7(ILMV) = 6 > n_LW7(CAST) = 1`) is > 0.
         assert!(
-            e_intra_cast < -0.10 && e_intra_cast > e_unobserved,
-            "unobserved S must be strictly negative and milder than cross-class P: s={e_intra_cast}, p={e_unobserved}"
+            e_beneficial_l > 0.0,
+            "majority-homolog col 1 A->L must yield positive rank-centered PE_Ind, got {e_beneficial_l}"
         );
+
+        // 4. Direct unit-interval rank normalizer checks: all-tied -> 0.5 everywhere, exact scale
+        //    invariance under arbitrary positive multiplier c > 0, and exact 1.0000 Pearson
+        //    proportionality between centered-scaled Eq. 8 and raw `[0, 1]` Eq. 8.
+        let (tied_r, tied_wt) = rank_normalize_eq8_unit_interval(&[0.0; 20]);
+        assert!((tied_wt - 0.5).abs() < 1e-6);
+        assert!(tied_r.iter().all(|&v| (v - 0.5).abs() < 1e-6));
+
+        let raw_a = vec![-3.0, -1.0, -1.0, 0.0, 0.0, 2.5];
+        let raw_a_scaled: Vec<f32> = raw_a.iter().map(|&x| x * 7.25).collect();
+        let (ra, wta) = rank_normalize_eq8_unit_interval(&raw_a);
+        let (ras, wtas) = rank_normalize_eq8_unit_interval(&raw_a_scaled);
+        assert_eq!(
+            ra, ras,
+            "Eq. 8 rank normalization must be strictly scale-invariant"
+        );
+        assert_eq!(wta, wtas);
+        // Expected ascending 0..5 mid-ranks divided by 5:
+        // idx 0 (-3.0): 0/5 = 0.0; idx 1,2 (-1.0): 1.5/5 = 0.3; idx 3,4 (0.0): 3.5/5 = 0.7; idx 5 (2.5): 5/5 = 1.0
+        assert!((ra[0] - 0.0).abs() < 1e-6);
+        assert!((ra[1] - 0.3).abs() < 1e-6 && (ra[2] - 0.3).abs() < 1e-6);
+        assert!((wta - 0.7).abs() < 1e-6);
+        assert!((ra[5] - 1.0).abs() < 1e-6);
     }
 
     fn build_wtfree_invariance_fixture() -> (Vec<u8>, Vec<f32>, Vec<Vec<u8>>) {

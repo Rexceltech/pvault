@@ -685,12 +685,12 @@ fn slab_prefix_sum_exact_z_reflection_symmetry_on_flanking_belt_boundary() {
 #[test]
 fn slab_prefix_sum_strictly_disjoint_core_and_belts_and_exact_width() {
     use super::scoring::{
-        ProjectedSample, SlabSweepScratch, aromatic_belt_bonus_kcal,
+        ProjectedSample, SlabSweepScratch, interface_transfer_energy_kcal,
         sweep_1d_slab_exact_two_pointer, sweep_1d_slab_window, transfer_energy_kcal,
     };
 
     let trp_core = transfer_energy_kcal(Residue::W); // +2.09 kcal/mol
-    let trp_aro = aromatic_belt_bonus_kcal(Residue::W); // +1.85 kcal/mol
+    let trp_aro = interface_transfer_energy_kcal(Residue::W); // +1.85 kcal/mol
     let max_single_trp = trp_core.max(trp_aro);
 
     // 1. Single Trp swept across z in [-20, +20] must NEVER contribute core_e + aro_e (= 3.94);
@@ -863,53 +863,54 @@ fn slab_prefix_sum_matches_exact_two_pointer_sweep() {
 
 #[test]
 fn wimley_white_1999_whole_residue_table_exact_values_and_hessa_polarity() {
-    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+    use super::scoring::{interface_transfer_energy_kcal, transfer_energy_kcal};
 
-    // Verbatim negated dG_woct from White & Wimley (1999) Annu. Rev. Biophys. Biomol. Struct. 28:319-365 Table 2
-    // (physiological pH 7.4 charged D-/E-/K+/R+ and neutral H0), paired with negated Hessa et al. (2007)
-    // Nature 450:1026 Table 1 center-of-membrane biological transfer energies for polarity verification.
+    // Verbatim negated dG_woct from White & Wimley (1999) Table 2 AND verbatim negated dG_wif
+    // from Wimley & White (1996) Nat. Struct. Biol. 3:842-848 Table 1 across ALL 20 amino acids
+    // (physiological pH 7.4 charged D-/E-/K+/R+ and neutral H0; A6), paired with negated Hessa
+    // et al. (2007) Nature 450:1026 Table 1 center-of-membrane energies for polarity verification.
     let expected: [(Residue, f32, f32, f32); 20] = [
-        (Residue::A, -0.50, 0.0, -0.11),
-        (Residue::C, 0.02, 0.0, 0.13),
-        (Residue::D, -3.64, 0.0, -3.49),
-        (Residue::E, -3.63, 0.0, -2.68),
+        (Residue::A, -0.50, -0.17, -0.11),
+        (Residue::C, 0.02, 0.24, 0.13),
+        (Residue::D, -3.64, -1.23, -3.49),
+        (Residue::E, -3.63, -2.02, -2.68),
         (Residue::F, 1.71, 1.13, 0.32),
-        (Residue::G, -1.15, 0.0, -0.74),
-        (Residue::H, -0.11, 0.0, -2.06),
-        (Residue::I, 1.12, 0.0, 0.60),
-        (Residue::K, -2.80, 0.0, -2.71),
-        (Residue::L, 1.25, 0.0, 0.55),
-        (Residue::M, 0.67, 0.0, 0.10),
-        (Residue::N, -0.85, 0.0, -2.05),
-        (Residue::P, -0.14, 0.0, -2.23),
-        (Residue::Q, -0.77, 0.0, -2.36),
-        (Residue::R, -1.81, 0.0, -2.58),
-        (Residue::S, -0.46, 0.0, -0.84),
-        (Residue::T, -0.25, 0.0, -0.52),
-        (Residue::V, 0.46, 0.0, 0.31),
+        (Residue::G, -1.15, -0.01, -0.74),
+        (Residue::H, -0.11, -0.17, -2.06),
+        (Residue::I, 1.12, 0.31, 0.60),
+        (Residue::K, -2.80, -0.99, -2.71),
+        (Residue::L, 1.25, 0.56, 0.55),
+        (Residue::M, 0.67, 0.23, 0.10),
+        (Residue::N, -0.85, -0.42, -2.05),
+        (Residue::P, -0.14, -0.45, -2.23),
+        (Residue::Q, -0.77, -0.58, -2.36),
+        (Residue::R, -1.81, -0.81, -2.58),
+        (Residue::S, -0.46, -0.13, -0.84),
+        (Residue::T, -0.25, -0.14, -0.52),
+        (Residue::V, 0.46, -0.07, 0.31),
         (Residue::W, 2.09, 1.85, -0.30),
         (Residue::Y, 0.71, 0.94, -0.68),
     ];
 
     let mut ww_vals = [0.0_f64; 20];
     let mut hessa_vals = [0.0_f64; 20];
-    for (i, &(res, exp_oct, exp_aro, neg_hessa)) in expected.iter().enumerate() {
+    for (i, &(res, exp_oct, exp_iface, neg_hessa)) in expected.iter().enumerate() {
         let got_oct = transfer_energy_kcal(res);
-        let got_aro = aromatic_belt_bonus_kcal(res);
+        let got_iface = interface_transfer_energy_kcal(res);
         assert!(
             (got_oct - exp_oct).abs() < 1e-6,
             "WW99 octanol-to-water mismatch for {res:?}: got {got_oct}, expected {exp_oct}"
         );
         assert!(
-            (got_aro - exp_aro).abs() < 1e-6,
-            "WW96 interface mismatch for {res:?}: got {got_aro}, expected {exp_aro}"
+            (got_iface - exp_iface).abs() < 1e-6,
+            "WW96 interface mismatch for {res:?}: got {got_iface}, expected {exp_iface}"
         );
         ww_vals[i] = f64::from(got_oct);
         hessa_vals[i] = f64::from(neg_hessa);
     }
     // Non-canonical residues must fail safe to 0.0
     assert!((transfer_energy_kcal(Residue::X)).abs() < 1e-6);
-    assert!((aromatic_belt_bonus_kcal(Residue::X)).abs() < 1e-6);
+    assert!((interface_transfer_energy_kcal(Residue::X)).abs() < 1e-6);
 
     // Verify positive Pearson correlation against negated Hessa (2007) biological membrane scale
     let mean_ww = ww_vals.iter().sum::<f64>() / 20.0;
@@ -930,7 +931,7 @@ fn wimley_white_1999_whole_residue_table_exact_values_and_hessa_polarity() {
 
 #[test]
 fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
-    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+    use super::scoring::{interface_transfer_energy_kcal, transfer_energy_kcal};
 
     let (mut seq, atoms, ss) = build_synthetic_beta_barrel(BetaBarrelSynthSpec {
         n_strands: 8,
@@ -954,7 +955,8 @@ fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
     assert_eq!(res.class, MembraneSlabClass::BetaOmp);
     assert_eq!(res.spans.len(), 8);
 
-    let max_per_trp = transfer_energy_kcal(Residue::W).max(aromatic_belt_bonus_kcal(Residue::W));
+    let max_per_trp =
+        transfer_energy_kcal(Residue::W).max(interface_transfer_energy_kcal(Residue::W));
     let max_total = (n_outward_trp as f32) * max_per_trp + 1e-3;
     assert!(
         res.slab_energy <= max_total,
@@ -979,7 +981,7 @@ fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
 
 #[test]
 fn beta_barrel_girdle_uses_single_phase_tyr_interface_and_preserves_polar_penalties() {
-    use super::scoring::{aromatic_belt_bonus_kcal, transfer_energy_kcal};
+    use super::scoring::{interface_transfer_energy_kcal, transfer_energy_kcal};
 
     let (mut seq, atoms, ss) = build_synthetic_beta_barrel(BetaBarrelSynthSpec {
         n_strands: 8,
@@ -1003,7 +1005,8 @@ fn beta_barrel_girdle_uses_single_phase_tyr_interface_and_preserves_polar_penalt
     inp_tyr.dssp_states = Some(&ss);
     let res_tyr = detect_membrane_slab(&inp_tyr);
     assert_eq!(res_tyr.class, MembraneSlabClass::BetaOmp);
-    let max_per_tyr = transfer_energy_kcal(Residue::Y).max(aromatic_belt_bonus_kcal(Residue::Y));
+    let max_per_tyr =
+        transfer_energy_kcal(Residue::Y).max(interface_transfer_energy_kcal(Residue::Y));
     assert!(
         res_tyr.slab_energy <= (n_outward_tyr as f32) * max_per_tyr + 1e-3,
         "Tyr β-barrel slab_energy {} exceeded single-phase ceiling {}",
@@ -1023,5 +1026,55 @@ fn beta_barrel_girdle_uses_single_phase_tyr_interface_and_preserves_polar_penalt
         res_polar.class,
         MembraneSlabClass::Soluble,
         "Outward Asp-substituted β-barrel must preserve negative polar core_e and classify Soluble"
+    );
+}
+
+#[test]
+fn a6_explicit_sp_cleavage_end0_replaces_hidden_1d_signalp_scan() {
+    // Construct a single-pass transmembrane helix whose N-terminal 24 residues resemble a
+    // canonical secretory signal peptide (MK + hydrophobic h-region + A-X-A cleavage motif),
+    // followed by a polar non-helical tail.
+    let sp_like = b"MKWLLIVLAIVFGLVITAIAVLAQ";
+    let mut seq = Vec::with_capacity(64);
+    for &b in sp_like {
+        seq.push(Residue::from_ascii(b).expect("valid aa"));
+    }
+    seq.extend(std::iter::repeat_n(Residue::S, 40));
+    let mut atoms = make_oriented_helix(&seq[..sp_like.len()], [0.0, 0.0, -18.0], [0.0, 0.0, 1.0]);
+    for i in 0..40usize {
+        let x = 8.0 + (i as f32) * 2.5;
+        let z = 24.0 + ((i % 4) as f32) * 0.6;
+        let ca = [x, 0.0, z];
+        atoms.push(BackboneResidueAtoms {
+            n: [ca[0] - 0.5, -0.5, z - 0.4],
+            ca,
+            c: [ca[0] + 0.5, 0.5, z + 0.4],
+            o: [ca[0] + 0.5, 1.2, z + 0.4],
+            cb: [ca[0], 1.5, z],
+        });
+    }
+    let mut ss = vec![SecondaryStructure::Helix; sp_like.len()];
+    ss.extend(std::iter::repeat_n(SecondaryStructure::Loop, 40));
+
+    // 1. With `sp_cleavage_end0: None` (e.g. N-truncated mature 3D slice), no hidden 1D SignalP
+    //    scan fires, so the N-terminal hydrophobic helix is evaluated faithfully in 3D.
+    let mut inp_none = MembraneSlabInput::new(&atoms, &seq, &[], PerResidue3dQuality::Unannotated);
+    inp_none.dssp_states = Some(&ss);
+    let res_none = detect_membrane_slab(&inp_none);
+    assert_eq!(
+        res_none.class,
+        MembraneSlabClass::AlphaTm,
+        "sp_cleavage_end0: None must NOT silently strip N-terminal helix via hidden 1D SignalP"
+    );
+
+    // 2. With explicit `sp_cleavage_end0: Some(24)` from a caller knowing intact Met1 precursor,
+    //    residues 0..24 are cleanly excluded and the remaining polar tail classifies Soluble.
+    let mut inp_sp = inp_none;
+    inp_sp.sp_cleavage_end0 = Some(24);
+    let res_sp = detect_membrane_slab(&inp_sp);
+    assert_eq!(
+        res_sp.class,
+        MembraneSlabClass::Soluble,
+        "Explicit sp_cleavage_end0: Some(24) must exclude N-terminal SP helix"
     );
 }

@@ -300,9 +300,16 @@ fn wave10_sod1_eukaryotic_cytosolic_disulfide_downgrades_to_observation_only_for
     }];
     base_chain.surface_audit = Some(surf);
 
-    let run_for_host = |host: Option<ExpressionHost>, hints: &[&str]| {
+    let run_for_host = |host: Option<ExpressionHost>, hints: &[&str], pfam_label: Option<&str>| {
         let mut ch = base_chain.clone();
         ch.compartment_hints = hints.iter().map(|s| (*s).to_owned()).collect();
+        if let Some(label) = pfam_label {
+            ch.domains = vec![crate::dto::ConstructDomainSpanDto {
+                span: cspan(1, 154),
+                source: crate::dto::ConstructDomainSource::PfamPdom,
+                label: label.to_owned(),
+            }];
+        }
         let raw = super::fixtures::TestDiagFixtureSpec::new(&ch)
             .intent(ConstructCompartmentIntent::Cytosolic)
             .host(host)
@@ -310,33 +317,60 @@ fn wave10_sod1_eukaryotic_cytosolic_disulfide_downgrades_to_observation_only_for
         crate::diagnostics::partition_check_emissions(raw)
     };
 
+    // HA-15: Only verified Cu/Zn-SOD (PF00080 / Sod_Cu) eukaryotic PureCytoplasmic chains
+    // downgrade cytosolic structural disulfides to NativeCytosolicDisulfide.
     for host in [
         ExpressionHost::Mammalian,
         ExpressionHost::Yeast,
         ExpressionHost::Insect,
     ] {
-        let (conflicts, obs, _) = run_for_host(Some(host), &["cytoplasm"]);
+        let (conflicts, obs, _) = run_for_host(Some(host), &["cytoplasm"], Some("PF00080.24"));
         assert!(
             conflicts.is_empty(),
-            "{host:?} + PureCytoplasmic must downgrade disulfide to observation, got {conflicts:?}"
+            "{host:?} + PureCytoplasmic + PF00080 must downgrade disulfide to observation, got {conflicts:?}"
         );
         assert!(
             obs.iter()
                 .any(|o| o.code == AuditObservationCode::NativeCytosolicDisulfide),
-            "{host:?} must emit NativeCytosolicDisulfide observation"
+            "{host:?} + PF00080 must emit NativeCytosolicDisulfide observation"
+        );
+
+        let (non_sod_conflicts, non_sod_obs, _) = run_for_host(Some(host), &["cytoplasm"], None);
+        assert!(
+            non_sod_conflicts
+                .iter()
+                .any(|c| c.code == AuditConflictCode::DisulfideInCytosolic),
+            "{host:?} non-SOD1 PureCytoplasmic chain must retain hard DisulfideInCytosolic conflict"
+        );
+        assert!(
+            !non_sod_obs
+                .iter()
+                .any(|o| o.code == AuditObservationCode::NativeCytosolicDisulfide),
+            "{host:?} non-SOD1 chain must NOT emit NativeCytosolicDisulfide"
         );
     }
 
-    for (label, host, hints) in [
-        ("ecoli", Some(ExpressionHost::EColi), &["cytoplasm"][..]),
-        ("omitted_host", None, &["cytoplasm"][..]),
+    for (label, host, hints, pfam) in [
+        (
+            "ecoli_sod1",
+            Some(ExpressionHost::EColi),
+            &["cytoplasm"][..],
+            Some("PF00080"),
+        ),
+        (
+            "omitted_host_sod1",
+            None,
+            &["cytoplasm"][..],
+            Some("PF00080"),
+        ),
         (
             "secreted_in_mammalian",
             Some(ExpressionHost::Mammalian),
             &["secreted"][..],
+            Some("PF00080"),
         ),
     ] {
-        let (conflicts, _, _) = run_for_host(host, hints);
+        let (conflicts, _, _) = run_for_host(host, hints, pfam);
         assert!(
             conflicts
                 .iter()

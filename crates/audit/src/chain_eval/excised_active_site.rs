@@ -23,7 +23,7 @@
 use super::holo_propagate::{
     COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
     SameAccessionCofactorCensus, build_template_primary_census, classify_metal_valence,
-    compute_alkaline_mean_ca_neighbors_10a, has_compact_3donor_shell,
+    compute_alkaline_mean_ca_neighbors_10a, has_compact_2donor_shell, has_compact_3donor_shell,
     is_metal_coassist_organic_cofactor, passes_chain_local_contact_dist,
     rebased_chain_ligand_entries, sites_spatially_colocalized,
 };
@@ -234,20 +234,41 @@ struct MetalSiteComponentEval<'a> {
     residue_map: Option<&'a DomainResidueMap>,
 }
 
+#[derive(Default)]
+struct ComponentDonorIndices {
+    trans: Vec<usize>,
+    fes: Vec<usize>,
+    cys: Vec<usize>,
+    mn: Vec<usize>,
+    alk: Vec<usize>,
+}
+
 fn tally_template_cmm_donors(
     tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
     qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
     t_res: Residue,
     is_ss: bool,
     a_idx: usize,
-    tpl_idx: &mut [Vec<usize>; 3],
+    tpl_idx: &mut ComponentDonorIndices,
 ) {
     use pvault_3d::MetalClass;
     if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
         tpl_ms.template_transition_donors = tpl_ms.template_transition_donors.saturating_add(1);
         tpl_ms.query_transition_donors = tpl_ms.query_transition_donors.saturating_add(1);
         qry_ms.template_transition_donors = qry_ms.template_transition_donors.saturating_add(1);
-        tpl_idx[0].push(a_idx);
+        tpl_idx.trans.push(a_idx);
+    }
+    if MetalClass::IronSulfurCluster.accepts_donor(t_res) && !is_ss {
+        tpl_ms.template_fes_donors = tpl_ms.template_fes_donors.saturating_add(1);
+        tpl_ms.query_fes_donors = tpl_ms.query_fes_donors.saturating_add(1);
+        qry_ms.template_fes_donors = qry_ms.template_fes_donors.saturating_add(1);
+        tpl_idx.fes.push(a_idx);
+    }
+    if t_res == Residue::C && !is_ss {
+        tpl_ms.template_cys_donors = tpl_ms.template_cys_donors.saturating_add(1);
+        tpl_ms.query_cys_donors = tpl_ms.query_cys_donors.saturating_add(1);
+        qry_ms.template_cys_donors = qry_ms.template_cys_donors.saturating_add(1);
+        tpl_idx.cys.push(a_idx);
     }
     if matches!(t_res, Residue::C | Residue::H) && !is_ss {
         tpl_ms.template_soft_ch_donors = tpl_ms.template_soft_ch_donors.saturating_add(1);
@@ -258,7 +279,7 @@ fn tally_template_cmm_donors(
         tpl_ms.template_alkaline_donors = tpl_ms.template_alkaline_donors.saturating_add(1);
         tpl_ms.query_alkaline_donors = tpl_ms.query_alkaline_donors.saturating_add(1);
         qry_ms.template_alkaline_donors = qry_ms.template_alkaline_donors.saturating_add(1);
-        tpl_idx[2].push(a_idx);
+        tpl_idx.alk.push(a_idx);
     }
     if matches!(t_res, Residue::D | Residue::E) {
         tpl_ms.template_acidic_de_donors = tpl_ms.template_acidic_de_donors.saturating_add(1);
@@ -269,7 +290,7 @@ fn tally_template_cmm_donors(
         tpl_ms.template_mn_donors = tpl_ms.template_mn_donors.saturating_add(1);
         tpl_ms.query_mn_donors = tpl_ms.query_mn_donors.saturating_add(1);
         qry_ms.template_mn_donors = qry_ms.template_mn_donors.saturating_add(1);
-        tpl_idx[1].push(a_idx);
+        tpl_idx.mn.push(a_idx);
     }
     if matches!(t_res, Residue::H | Residue::D | Residue::E) {
         tpl_ms.template_mn_strong_donors = tpl_ms.template_mn_strong_donors.saturating_add(1);
@@ -284,7 +305,7 @@ fn tally_query_cmm_donors(
     q_res: Residue,
     is_ss: bool,
     a_idx: usize,
-    qry_idx: &mut [Vec<usize>; 3],
+    qry_idx: &mut ComponentDonorIndices,
 ) {
     use pvault_3d::MetalClass;
     if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
@@ -292,7 +313,18 @@ fn tally_query_cmm_donors(
         && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res)
     {
         qry_ms.query_transition_donors = qry_ms.query_transition_donors.saturating_add(1);
-        qry_idx[0].push(a_idx);
+        qry_idx.trans.push(a_idx);
+    }
+    if MetalClass::IronSulfurCluster.accepts_donor(t_res)
+        && !is_ss
+        && MetalClass::IronSulfurCluster.accepts_donor(q_res)
+    {
+        qry_ms.query_fes_donors = qry_ms.query_fes_donors.saturating_add(1);
+        qry_idx.fes.push(a_idx);
+    }
+    if t_res == Residue::C && !is_ss && q_res == Residue::C {
+        qry_ms.query_cys_donors = qry_ms.query_cys_donors.saturating_add(1);
+        qry_idx.cys.push(a_idx);
     }
     if matches!(t_res, Residue::C | Residue::H)
         && !is_ss
@@ -304,7 +336,7 @@ fn tally_query_cmm_donors(
         && MetalClass::AlkalineEarthHard.accepts_donor(q_res)
     {
         qry_ms.query_alkaline_donors = qry_ms.query_alkaline_donors.saturating_add(1);
-        qry_idx[2].push(a_idx);
+        qry_idx.alk.push(a_idx);
     }
     if matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E) {
         qry_ms.query_acidic_de_donors = qry_ms.query_acidic_de_donors.saturating_add(1);
@@ -313,7 +345,7 @@ fn tally_query_cmm_donors(
         && MetalClass::ManganeseRedox.accepts_donor(q_res)
     {
         qry_ms.query_mn_donors = qry_ms.query_mn_donors.saturating_add(1);
-        qry_idx[1].push(a_idx);
+        qry_idx.mn.push(a_idx);
     }
     if matches!(t_res, Residue::H | Residue::D | Residue::E)
         && matches!(q_res, Residue::H | Residue::D | Residue::E)
@@ -326,11 +358,10 @@ fn tally_query_cmm_donors(
 fn accepts_donor_for_metal(mc: pvault_3d::MetalClass, res: Residue, is_ss: bool) -> bool {
     use pvault_3d::MetalClass;
     match mc {
-        MetalClass::TransitionThiolateImidazole | MetalClass::IronSulfurCluster => {
-            MetalClass::TransitionThiolateImidazole.accepts_donor(res) && !is_ss
-        }
-        MetalClass::ManganeseRedox => MetalClass::ManganeseRedox.accepts_donor(res),
-        MetalClass::AlkalineEarthHard => MetalClass::AlkalineEarthHard.accepts_donor(res),
+        MetalClass::TransitionThiolateImidazole
+        | MetalClass::CopperMonoOrDivalent
+        | MetalClass::IronSulfurCluster => mc.accepts_donor(res) && !is_ss,
+        MetalClass::ManganeseRedox | MetalClass::AlkalineEarthHard => mc.accepts_donor(res),
     }
 }
 
@@ -376,32 +407,36 @@ struct ComponentCmmStats {
 fn finalize_component_cmm_shells(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     mc: pvault_3d::MetalClass,
-    tpl_idx: &[Vec<usize>; 3],
-    qry_idx: &[Vec<usize>; 3],
+    tpl_idx: &ComponentDonorIndices,
+    qry_idx: &ComponentDonorIndices,
     tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
     qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
 ) {
     tpl_ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
-        .with_transition(has_compact_3donor_shell(atoms0, &tpl_idx[0]))
-        .with_manganese(has_compact_3donor_shell(atoms0, &tpl_idx[1]))
-        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &tpl_idx[2]));
+        .with_transition(has_compact_3donor_shell(atoms0, &tpl_idx.trans))
+        .with_iron_sulfur(has_compact_3donor_shell(atoms0, &tpl_idx.fes))
+        .with_linear_2cys(has_compact_2donor_shell(atoms0, &tpl_idx.cys))
+        .with_manganese(has_compact_3donor_shell(atoms0, &tpl_idx.mn))
+        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &tpl_idx.alk));
     qry_ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
-        .with_transition(has_compact_3donor_shell(atoms0, &qry_idx[0]))
-        .with_manganese(has_compact_3donor_shell(atoms0, &qry_idx[1]))
-        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &qry_idx[2]));
+        .with_transition(has_compact_3donor_shell(atoms0, &qry_idx.trans))
+        .with_iron_sulfur(has_compact_3donor_shell(atoms0, &qry_idx.fes))
+        .with_linear_2cys(has_compact_2donor_shell(atoms0, &qry_idx.cys))
+        .with_manganese(has_compact_3donor_shell(atoms0, &qry_idx.mn))
+        .with_alkaline_earth(has_compact_3donor_shell(atoms0, &qry_idx.alk));
     if mc == pvault_3d::MetalClass::AlkalineEarthHard {
         tpl_ms.alkaline_mean_ca_neighbors_10a =
-            compute_alkaline_mean_ca_neighbors_10a(atoms0, &tpl_idx[2], None);
+            compute_alkaline_mean_ca_neighbors_10a(atoms0, &tpl_idx.alk, None);
         qry_ms.alkaline_mean_ca_neighbors_10a =
-            compute_alkaline_mean_ca_neighbors_10a(atoms0, &qry_idx[2], None);
+            compute_alkaline_mean_ca_neighbors_10a(atoms0, &qry_idx.alk, None);
     }
 }
 
 fn wire_component_alkaline_carbonyl_donors(
     ctx: &MetalSiteComponentEval<'_>,
     tpl_non_alk: &[usize],
-    tpl_idx: &mut [Vec<usize>; 3],
-    qry_idx: &mut [Vec<usize>; 3],
+    tpl_idx: &mut ComponentDonorIndices,
+    qry_idx: &mut ComponentDonorIndices,
     tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
     qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
 ) -> (u16, u16, bool) {
@@ -409,7 +444,7 @@ fn wire_component_alkaline_carbonyl_donors(
     let tpl_carb_n = pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
         &ctx.p3d.atoms0,
         tpl_non_alk,
-        &tpl_idx[2],
+        &tpl_idx.alk,
         &mut tpl_carb,
     );
     let mut any_excised = false;
@@ -428,15 +463,15 @@ fn wire_component_alkaline_carbonyl_donors(
     let qry_carb_n = pvault_3d::hse::collect_convergent_backbone_carbonyl_donors(
         &ctx.p3d.atoms0,
         &qry_carb_cands,
-        &qry_idx[2],
+        &qry_idx.alk,
         &mut qry_carb,
     );
     tpl_ms.template_backbone_carbonyl_donors = tpl_carb_n;
     tpl_ms.query_backbone_carbonyl_donors = tpl_carb_n;
     qry_ms.template_backbone_carbonyl_donors = tpl_carb_n;
     qry_ms.query_backbone_carbonyl_donors = qry_carb_n;
-    tpl_idx[2].extend_from_slice(&tpl_carb);
-    qry_idx[2].extend_from_slice(&qry_carb);
+    tpl_idx.alk.extend_from_slice(&tpl_carb);
+    qry_idx.alk.extend_from_slice(&qry_carb);
     (tpl_carb_n, qry_carb_n, any_excised)
 }
 
@@ -452,7 +487,7 @@ fn record_component_atom_against_query(
     mc: pvault_3d::MetalClass,
     atom: ComponentAtom,
     stats: &mut ComponentCmmStats,
-    qry_idx: &mut [Vec<usize>; 3],
+    qry_idx: &mut ComponentDonorIndices,
 ) {
     let is_donor = accepts_donor_for_metal(mc, atom.template_res, atom.is_disulfide_cys);
     let is_canonical_donor = is_donor && is_canonical_sidechain_metal_donor(atom.template_res);
@@ -525,8 +560,8 @@ fn build_cmm_summaries_for_component(
         soft_ch_ablated: false,
         spans: Vec::new(),
     };
-    let mut tpl_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut qry_idx: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut tpl_idx = ComponentDonorIndices::default();
+    let mut qry_idx = ComponentDonorIndices::default();
     let mut tpl_non_alk: Vec<usize> = Vec::new();
 
     for &raw_a in comp {
@@ -727,8 +762,11 @@ fn resolve_reported_metal_donor_counts<S: VaultStorage>(
         stats.total_donors,
         stats.canonical_sidechain_donor_ablated,
     );
-    if mc != pvault_3d::MetalClass::TransitionThiolateImidazole
-        || !chem.is_coord_valence_verified()
+    if !matches!(
+        mc,
+        pvault_3d::MetalClass::TransitionThiolateImidazole
+            | pvault_3d::MetalClass::CopperMonoOrDivalent
+    ) || !chem.is_coord_valence_verified()
         || component_count != 1
         || stats.soft_ch_atoms.len() < 3
         || stats.carboxylate_atoms.is_empty()

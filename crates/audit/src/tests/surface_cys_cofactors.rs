@@ -4808,14 +4808,15 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
         "MKKTAIAIAVALAGFATVAQACSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
     let cyto_seq = "MKATKLVLGAVILGSTLLAGCSSNAKIDQLSSDVQTLNAKVDQLSNDVNAMRSDVQAAKDDAARANQRLDNMATKYRK";
     let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID LPP_FAM\n#=GS P69776 DE Lpp [SUBCELL=cell_outer_membrane]\nP69776 {lpp_seq}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID TORA_FAM\n#=GS P33225 DE TorA [SUBCELL=periplasm]\nP33225 {tora_seq}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID OMPA_FAM\n#=GS OMPA01 DE OmpA [SUBCELL=periplasm]\nOMPA01 {ompa_cargo}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID CYTO_FAM\n#=GS CYTO01 DE Cyto [SUBCELL=cytoplasm]\nCYTO01 {cyto_seq}\n//\n"
+        "# STOCKHOLM 1.0\n#=GF ID LPP_FAM\n#=GS P69776 DE Lpp TaxID=562 [SUBCELL=cell_outer_membrane]\nP69776 {lpp_seq}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID TORA_FAM\n#=GS P33225 DE TorA TaxID=562 [SUBCELL=periplasm]\nP33225 {tora_seq}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID OMPA_FAM\n#=GS OMPA01 DE OmpA TaxID=562 [SUBCELL=periplasm]\nOMPA01 {ompa_cargo}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID CYTO_FAM\n#=GS CYTO01 DE Cyto TaxID=562 [SUBCELL=cytoplasm]\nCYTO01 {cyto_seq}\n//\n"
     );
-    let svc = open_sto_p3d_vault_unwarmed(
-        &sto,
-        vec![
+    let mut b = super::fixtures::TestVaultBuilder::new()
+        .stockholm(sto)
+        .with_minimal_tax()
+        .p3d_chains(vec![
             TestP3dChainSpec::new("1EQ7_A", &lpp_seq[20..])
                 .secondary("P69776")
                 .resolution(1.90)
@@ -4832,8 +4833,9 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
                 .secondary("CYTO01")
                 .resolution(1.90)
                 .build(),
-        ],
-    );
+        ]);
+    b.prewarm_p3d_join = false;
+    let svc = b.build();
 
     for (label, seq_str, cid) in [("lpp", lpp_seq, 0u32), ("tora", tora_seq, 1u32)] {
         let mut q = ConstructAuditQuery::new(seq_str);

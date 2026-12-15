@@ -1935,3 +1935,188 @@ fn wave12_cofactor_code_ssot_redox_mn_alkaline_earth_and_polyatomic_prosthetic_d
         CofactorClass::FoldingEssentialLigand
     );
 }
+
+#[test]
+fn ha15_cofactor_code_ssot_total_consistency_and_word_boundary_hints() {
+    use super::CcdChemicalRole;
+
+    // 1. Polynuclear Fe-S & exotic redox clusters (OEC/OEX/CUA/CUO/ICS/NFU/NFE/FEC/HC0/HC1/NI3)
+    //    must classify consistently across chemical_role, classify_cofactor, canonical_group,
+    //    and is_non_porphyrin_metal_or_cluster.
+    for ccd in [
+        "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO", "ICS", "NFU",
+        "NFE", "FEC", "HC0", "HC1",
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::BiologicalCofactor,
+            "{ccd}"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox),
+            "{ccd}"
+        );
+        assert_eq!(
+            code.canonical_group(),
+            Some(CanonicalCofactorGroup::IronSulfur),
+            "{ccd}"
+        );
+        assert!(code.is_polynuclear_fe_s_cluster(), "{ccd}");
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{ccd}");
+        assert!(!code.is_monoatomic_biological_metal(), "{ccd}");
+    }
+
+    for (ccd, expected_group, is_mono) in [
+        ("OEC", CanonicalCofactorGroup::Manganese, false),
+        ("OEX", CanonicalCofactorGroup::Manganese, false),
+        ("MN", CanonicalCofactorGroup::Manganese, true),
+        ("MN3", CanonicalCofactorGroup::Manganese, true),
+        ("CUA", CanonicalCofactorGroup::Copper, false),
+        ("CUO", CanonicalCofactorGroup::Copper, false),
+        ("CU", CanonicalCofactorGroup::Copper, true),
+        ("CU1", CanonicalCofactorGroup::Copper, true),
+        ("NI3", CanonicalCofactorGroup::Nickel, true),
+        ("ZN", CanonicalCofactorGroup::Zinc, true),
+        ("FE", CanonicalCofactorGroup::Iron, true),
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::BiologicalCofactor,
+            "{ccd}"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox),
+            "{ccd}"
+        );
+        assert_eq!(code.canonical_group(), Some(expected_group), "{ccd}");
+        assert!(code.is_non_porphyrin_metal_or_cluster(), "{ccd}");
+        assert_eq!(code.is_monoatomic_biological_metal(), is_mono, "{ccd}");
+    }
+
+    // 2. Polyatomic organic/macrocycle prosthetic cofactors (F43, MGD, PCD, 6MO, HEM):
+    //    BiologicalCofactor + ProstheticMetalOrRedox, NOT non_porphyrin_metal_or_cluster.
+    for (ccd, expected_group) in [
+        ("F43", CanonicalCofactorGroup::Nickel),
+        ("MGD", CanonicalCofactorGroup::Molybdopterin),
+        ("PCD", CanonicalCofactorGroup::Molybdopterin),
+        ("6MO", CanonicalCofactorGroup::Molybdopterin),
+        ("HEM", CanonicalCofactorGroup::Heme),
+    ] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::BiologicalCofactor,
+            "{ccd}"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::ProstheticMetalOrRedox),
+            "{ccd}"
+        );
+        assert_eq!(code.canonical_group(), Some(expected_group), "{ccd}");
+        assert!(!code.is_non_porphyrin_metal_or_cluster(), "{ccd}");
+    }
+}
+
+#[test]
+fn ha15_cofactor_code_ssot_ligands_artifacts_and_phasing_metals() {
+    use super::CcdChemicalRole;
+
+    // 3. Folding-essential ligands including IHP & GTP, and endogenous substrate ATP.
+    for ccd in ["IHP", "GTP", "GDP", "MG", "CA"] {
+        let code = CofactorCode::from_ascii_trimmed(ccd).expect(ccd);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::BiologicalCofactor,
+            "{ccd}"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::FoldingEssentialLigand),
+            "{ccd}"
+        );
+    }
+    let atp = CofactorCode::from_ascii_trimmed("ATP").expect("ATP");
+    assert_eq!(atp.chemical_role(), CcdChemicalRole::BiologicalCofactor);
+    assert_eq!(
+        atp.classify_cofactor(),
+        Some(CofactorClass::ReversibleCatalyticSubstrate)
+    );
+
+    // 4. BioLiP2 artifacts (NI, MTE, MOS) return None uniformly; phasing metals (RH, SN, BI)
+    //    are ExogenousLigand and NOT non_porphyrin_metal_or_cluster.
+    for art in ["NI", "MTE", "MOS"] {
+        let code = CofactorCode::from_ascii_trimmed(art).expect(art);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::ArtifactOrSolvent,
+            "{art}"
+        );
+        assert_eq!(code.classify_cofactor(), None, "{art}");
+        assert_eq!(code.canonical_group(), None, "{art}");
+        assert!(!code.is_non_porphyrin_metal_or_cluster(), "{art}");
+    }
+    for phase in ["RH", "SN", "BI"] {
+        let code = CofactorCode::from_ascii_trimmed(phase).expect(phase);
+        assert_eq!(
+            code.chemical_role(),
+            CcdChemicalRole::ExogenousLigand,
+            "{phase}"
+        );
+        assert_eq!(
+            code.classify_cofactor(),
+            Some(CofactorClass::SmallMoleculeLigandOrInhibitor),
+            "{phase}"
+        );
+        assert!(!code.is_non_porphyrin_metal_or_cluster(), "{phase}");
+    }
+}
+
+#[test]
+fn ha15_biolip2_word_boundary_cofactor_hints() {
+    // ASCII word-boundary matching in classify_cofactor_hint rejects substring decoys while
+    // preserving true biological cofactor hints.
+    for decoy in [
+        "",
+        "   ",
+        "environment",
+        "sample",
+        "campaign",
+        "coagulation",
+        "platinum",
+        "canadian",
+        "faded",
+    ] {
+        assert_eq!(
+            classify_cofactor_hint(decoy),
+            CofactorClass::SmallMoleculeLigandOrInhibitor,
+            "Decoy hint {decoy:?} must fail closed to SmallMoleculeLigandOrInhibitor"
+        );
+    }
+    for (hint, expected) in [
+        ("4Fe-4S cluster", CofactorClass::ProstheticMetalOrRedox),
+        ("iron", CofactorClass::ProstheticMetalOrRedox),
+        ("iron-sulfur", CofactorClass::ProstheticMetalOrRedox),
+        ("Zn2+", CofactorClass::ProstheticMetalOrRedox),
+        ("Cu+", CofactorClass::ProstheticMetalOrRedox),
+        ("Ni(2+)", CofactorClass::ProstheticMetalOrRedox),
+        ("GTP/GDP", CofactorClass::FoldingEssentialLigand),
+        ("SAM", CofactorClass::ReversibleCatalyticSubstrate),
+        ("AMP", CofactorClass::ReversibleCatalyticSubstrate),
+        ("NAD(P)", CofactorClass::ReversibleCatalyticSubstrate),
+        (
+            "S-adenosyl-L-methionine",
+            CofactorClass::ReversibleCatalyticSubstrate,
+        ),
+    ] {
+        assert_eq!(
+            classify_cofactor_hint(hint),
+            expected,
+            "Real hint {hint:?} must classify as {expected:?}"
+        );
+    }
+}

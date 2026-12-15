@@ -470,6 +470,7 @@ impl ConstellationSpec {
     /// - Sequence-anchored catalytic triad: `"195S-57H:2.5..5.5, 57H-102D:2.5..5.0"`
     /// - Atom-anchor qualified constraint: `"C-C:3.0..6.5@CA"` or `"S-H:2.5..5.5@CB"`
     /// - Role-disambiguated multi-residue motif: `"C#1-C#2:2.8..5.0, C#1-H#1:2.8..5.0, H#1-H#2:2.8..5.0"`
+    /// - Optional 4-node $SO(3)$ chirality clause: `"S-H:2.5..5.5, H-D:2.5..5.0, S-E:4.0..8.0, CHIRAL(S,H,D,E)=RH@CB"`
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -483,11 +484,21 @@ impl ConstellationSpec {
         let mut nodes_buf = [DUMMY_NODE; MAX_CONSTELLATION_NODES];
         let mut num_nodes = 0usize;
         let mut role_tracker = MultiClauseRoleTracker::default();
+        let mut chiral_clause: Option<&str> = None;
 
-        for part in trimmed.split(',') {
+        for part in split_top_level_clauses(trimmed)? {
             let item = part.trim();
             if item.is_empty() {
                 anyhow::bail!("Empty constraint clause in 3D constellation '{trimmed}'");
+            }
+            if is_chiral_clause(item) {
+                if chiral_clause.is_some() {
+                    anyhow::bail!(
+                        "Duplicate CHIRAL(...) clause in 3D constellation '{trimmed}': at most one 4-node chirality constraint is allowed"
+                    );
+                }
+                chiral_clause = Some(item);
+                continue;
             }
             if num_constraints >= MAX_CONSTELLATION_CONSTRAINTS {
                 anyhow::bail!(
@@ -495,53 +506,20 @@ impl ConstellationSpec {
                 );
             }
 
-            let (pair_part, dist_and_anchor_part) = item.split_once(':').ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid 3D constellation clause '{item}': expected '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
-                )
-            })?;
-
-            let (raw_a, raw_b) = pair_part.trim().split_once('-').ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid residue pair '{pair_part}' in '{item}': expected '<ResA>-<ResB>' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0' or '195S-57H:2.5..5.5')"
-                )
-            })?;
-            if raw_b.contains('-') {
-                anyhow::bail!(
-                    "Invalid residue pair '{pair_part}' in '{item}': each clause constrains a single residue pair '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (split triads into comma-separated pairs, e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
-                );
-            }
-
-            let node_spec_a = parse_endpoint_token(raw_a.trim())?;
-            let raw_spec_b = parse_endpoint_token(raw_b.trim())?;
-            let node_spec_b = role_tracker.record_clause_tokens(
-                node_spec_a,
-                raw_spec_b,
-                pair_part.trim(),
+            let parsed = parse_distance_constraint_clause(
                 item,
+                num_constraints,
+                &mut nodes_buf,
+                &mut num_nodes,
+                &mut role_tracker,
             )?;
-
-            let (dist_part, atom_anchor) = parse_distance_and_anchor(dist_and_anchor_part.trim())?;
-            let (min_dist, max_dist) = parse_distance_bounds(dist_part, item)?;
-
-            let idx_a = intern_node(&mut nodes_buf, &mut num_nodes, node_spec_a);
-            let idx_b = intern_node(&mut nodes_buf, &mut num_nodes, node_spec_b);
-            role_tracker.record_edge(num_constraints, idx_a, idx_b, pair_part.trim());
-
-            constraints_buf[num_constraints] = DistanceConstraintSpec {
-                res_a: node_spec_a.residue,
-                pos_a_1based: node_spec_a.pos_1based,
-                res_b: node_spec_b.residue,
-                pos_b_1based: node_spec_b.pos_1based,
-                node_a: idx_a,
-                node_b: idx_b,
-                atom_anchor,
-                min_dist_angstrom: min_dist,
-                max_dist_angstrom: max_dist,
-                min_dist_sq: min_dist * min_dist,
-                max_dist_sq: max_dist * max_dist,
-            };
+            constraints_buf[num_constraints] = parsed;
             num_constraints += 1;
+        }
+        if num_constraints == 0 {
+            anyhow::bail!(
+                "3D constellation '{trimmed}' requires at least one pairwise distance constraint"
+            );
         }
         role_tracker.validate_global_unambiguity(num_constraints, trimmed)?;
 
@@ -563,7 +541,7 @@ impl ConstellationSpec {
             clippy::cast_possible_truncation,
             reason = "num_constraints <= 6 and num_nodes <= 12 fit in u8"
         )]
-        Ok(Self {
+        let spec = Self {
             constraints_buf,
             num_constraints: num_constraints as u8,
             nodes_buf,
@@ -572,7 +550,12 @@ impl ConstellationSpec {
             total_required_aa,
             all_nodes_anchored,
             chiral_tetrad: None,
-        })
+        };
+        if let Some(clause) = chiral_clause {
+            parse_and_attach_chiral_clause(spec, clause)
+        } else {
+            Ok(spec)
+        }
     }
 
     /// Attaches an explicit 4-node proper $SO(3)$ chirality constraint rejecting mirror-image
@@ -942,6 +925,58 @@ impl ConstellationSpec {
             frame_coord,
             gap_runs,
         ))
+    }
+
+    /// Solves this constellation on a reference 3D chain and derives its maximally non-coplanar
+    /// 4-node proper $SO(3)$ chirality constraint via [`Self::with_reference_chirality_from_coords`]
+    /// (`HA-11`, `INV-LANE1-CONSTELLATION-SO3-6`).
+    ///
+    /// Returns `Ok(None)` when the reference chain does not match the distance constraints, or
+    /// `Ok(Some(spec))` with chirality attached (`Unconstrained` when `nodes.len() < 4` or all
+    /// tetrads are coplanar).
+    pub fn derive_chiral_from_atoms_in_frame(
+        &self,
+        residues: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        frame_coord: ConstellationEvalFrame<'_>,
+        gap_runs: &[PolymerGapRun],
+    ) -> anyhow::Result<Option<Self>> {
+        let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, len);
+        let gap_runs = canon_gaps.as_ref();
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates_in_frame(&residues[..len], frame_coord, gap_runs, &mut cands) {
+            return Ok(None);
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_atoms(cands.slice(), atoms);
+        let Some((assigned_pos, _)) = self.solve_with_coords(&cands, coords.slice()) else {
+            return Ok(None);
+        };
+        let n = self.nodes().len();
+        let anchor = if self
+            .constraints()
+            .iter()
+            .all(|c| c.atom_anchor == ResidueAtomAnchor::Ca)
+        {
+            ResidueAtomAnchor::Ca
+        } else {
+            ResidueAtomAnchor::Cb
+        };
+        let mut node_coords = [[0.0f32; 3]; MAX_CONSTELLATION_NODES];
+        for i in 0..n {
+            let atom_idx = usize::from(assigned_pos[i]);
+            let Some(atom) = atoms.get(atom_idx) else {
+                return Ok(None);
+            };
+            node_coords[i] = match anchor {
+                ResidueAtomAnchor::Ca => atom.ca,
+                ResidueAtomAnchor::Cb => crate::state3di::resolve_residue_cb(atom),
+            };
+        }
+        self.clone()
+            .with_reference_chirality_from_coords(&node_coords[..n], anchor)
+            .map(Some)
     }
 
     /// **Stage 2 Active-Block `NeRF` Evaluator with Detailed Measurements**:
@@ -1941,6 +1976,151 @@ fn intern_node(
     }
 }
 
+fn split_top_level_clauses(raw: &str) -> anyhow::Result<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut depth = 0u32;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => {
+                if depth == 0 {
+                    anyhow::bail!("Unmatched ')' in 3D constellation '{raw}'");
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                out.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        anyhow::bail!("Unclosed '(' in 3D constellation '{raw}'");
+    }
+    out.push(&raw[start..]);
+    Ok(out)
+}
+
+#[inline]
+fn parse_distance_constraint_clause<'a>(
+    item: &'a str,
+    constraint_idx: usize,
+    nodes_buf: &mut [ConstellationNodeSpec; MAX_CONSTELLATION_NODES],
+    num_nodes: &mut usize,
+    role_tracker: &mut MultiClauseRoleTracker<'a>,
+) -> anyhow::Result<DistanceConstraintSpec> {
+    let (pair_part, dist_and_anchor_part) = item.split_once(':').ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid 3D constellation clause '{item}': expected '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
+        )
+    })?;
+
+    let (raw_a, raw_b) = pair_part.trim().split_once('-').ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid residue pair '{pair_part}' in '{item}': expected '<ResA>-<ResB>' (e.g. 'S-H:2.5..5.5, H-D:2.5..5.0' or '195S-57H:2.5..5.5')"
+        )
+    })?;
+    if raw_b.contains('-') {
+        anyhow::bail!(
+            "Invalid residue pair '{pair_part}' in '{item}': each clause constrains a single residue pair '<ResA>-<ResB>:<min>..<max>[@CA|@CB]' (split triads into comma-separated pairs, e.g. 'S-H:2.5..5.5, H-D:2.5..5.0')"
+        );
+    }
+
+    let node_spec_a = parse_endpoint_token(raw_a.trim())?;
+    let raw_spec_b = parse_endpoint_token(raw_b.trim())?;
+    let node_spec_b =
+        role_tracker.record_clause_tokens(node_spec_a, raw_spec_b, pair_part.trim(), item)?;
+
+    let (dist_part, atom_anchor) = parse_distance_and_anchor(dist_and_anchor_part.trim())?;
+    let (min_dist, max_dist) = parse_distance_bounds(dist_part, item)?;
+
+    let idx_a = intern_node(nodes_buf, num_nodes, node_spec_a);
+    let idx_b = intern_node(nodes_buf, num_nodes, node_spec_b);
+    role_tracker.record_edge(constraint_idx, idx_a, idx_b, pair_part.trim());
+
+    Ok(DistanceConstraintSpec {
+        res_a: node_spec_a.residue,
+        pos_a_1based: node_spec_a.pos_1based,
+        res_b: node_spec_b.residue,
+        pos_b_1based: node_spec_b.pos_1based,
+        node_a: idx_a,
+        node_b: idx_b,
+        atom_anchor,
+        min_dist_angstrom: min_dist,
+        max_dist_angstrom: max_dist,
+        min_dist_sq: min_dist * min_dist,
+        max_dist_sq: max_dist * max_dist,
+    })
+}
+
+fn is_chiral_clause(clause: &str) -> bool {
+    clause.len() >= 7 && clause.as_bytes()[..7].eq_ignore_ascii_case(b"chiral(")
+}
+
+fn parse_and_attach_chiral_clause(
+    spec: ConstellationSpec,
+    clause: &str,
+) -> anyhow::Result<ConstellationSpec> {
+    let inner_and_rhs = &clause[7..];
+    let (nodes_str, rhs_raw) = inner_and_rhs.split_once(')').ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid CHIRAL clause '{clause}': expected 'CHIRAL(<n0>,<n1>,<n2>,<n3>)=RH|LH[@CA|@CB]'"
+        )
+    })?;
+    let rhs = rhs_raw.trim();
+    let Some(val_and_anchor) = rhs.strip_prefix('=') else {
+        anyhow::bail!(
+            "Invalid CHIRAL clause '{clause}': missing '=RH' or '=LH' handedness specifier"
+        );
+    };
+    let (hand_raw, anchor) = if let Some((h, a)) = val_and_anchor.split_once('@') {
+        let anchor = match a.trim().to_ascii_uppercase().as_str() {
+            "CA" => ResidueAtomAnchor::Ca,
+            "CB" => ResidueAtomAnchor::Cb,
+            other => anyhow::bail!(
+                "Invalid atom anchor '@{other}' in CHIRAL clause '{clause}' (expected '@CA' or '@CB')"
+            ),
+        };
+        (h.trim(), anchor)
+    } else {
+        (val_and_anchor.trim(), ResidueAtomAnchor::Cb)
+    };
+    let chirality = match hand_raw.to_ascii_uppercase().as_str() {
+        "RH" | "RIGHT" => ConstellationChirality::RightHanded,
+        "LH" | "LEFT" => ConstellationChirality::LeftHanded,
+        other => anyhow::bail!(
+            "Invalid chirality handedness '{other}' in '{clause}' (expected 'RH' or 'LH')"
+        ),
+    };
+    let node_tokens: Vec<&str> = nodes_str.split(',').map(str::trim).collect();
+    if node_tokens.len() != 4 {
+        anyhow::bail!(
+            "Invalid CHIRAL clause '{clause}': expected exactly 4 declared nodes, got {}",
+            node_tokens.len()
+        );
+    }
+    let declared = spec.nodes();
+    let mut node_indices = [0u8; 4];
+    for (slot, tok) in node_tokens.iter().enumerate() {
+        let ep = parse_endpoint_token(tok)?;
+        let pos = declared.iter().position(|&n| n == ep).ok_or_else(|| {
+            anyhow::anyhow!(
+                "CHIRAL node '{tok}' in '{clause}' is not declared by any distance constraint"
+            )
+        })?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "declared.len() <= MAX_CONSTELLATION_NODES (12) fits in u8"
+        )]
+        {
+            node_indices[slot] = pos as u8;
+        }
+    }
+    spec.with_chiral_tetrad(node_indices, anchor, chirality)
+}
+
 fn parse_endpoint_token(raw: &str) -> anyhow::Result<ConstellationNodeSpec> {
     let s = raw.trim();
     if s.is_empty() {
@@ -2474,5 +2654,84 @@ mod tests {
             err_scalar.contains("S-H:2.5..5.5, H-D:2.5..5.0"),
             "missing canonical example in error: {err_scalar}"
         );
+    }
+
+    #[test]
+    fn ha11_chiral_clause_parse_and_mirror_image_enantiomer_rejection() {
+        let base_str = "S-H:4.0..6.0, H-D:4.0..6.0, S-E:4.0..6.0, H-E:4.0..6.0";
+        let base = ConstellationSpec::parse(base_str).expect("base 4-node spec");
+        assert!(base.chiral_tetrad().is_none());
+
+        // Non-coplanar right-handed reference tetrad (S, H, D, E):
+        let seq = [Residue::S, Residue::H, Residue::D, Residue::E];
+        let coords_rh = [
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [2.5, 4.3, 0.0],
+            [2.5, 1.5, 4.0],
+        ];
+        let atoms_rh: Vec<BackboneResidueAtoms> = coords_rh
+            .iter()
+            .map(|&p| make_constellation_test_atom(p))
+            .collect();
+        // Mirror-image reflection across z = 0 (det(R) = -1): exact same pairwise distances!
+        let atoms_lh: Vec<BackboneResidueAtoms> = coords_rh
+            .iter()
+            .map(|&[x, y, z]| make_constellation_test_atom([x, y, -z]))
+            .collect();
+
+        // 1. Derive chirality automatically from reference atoms via derive_chiral_from_atoms_in_frame:
+        let derived = base
+            .derive_chiral_from_atoms_in_frame(
+                &seq,
+                &atoms_rh,
+                ConstellationEvalFrame::Linear { origin_0based: 0 },
+                &[],
+            )
+            .expect("derive ok")
+            .expect("reference matches");
+        let chiral = derived
+            .chiral_tetrad()
+            .expect("4-node non-coplanar site must derive chiral constraint");
+        assert_eq!(chiral.chirality, ConstellationChirality::RightHanded);
+        assert!(derived.evaluate_stage2_match(&seq, &atoms_rh, 0).is_some());
+        assert!(
+            derived.evaluate_stage2_match(&seq, &atoms_lh, 0).is_none(),
+            "Mirror-image enantiomer (det(R) = -1) MUST be rejected!"
+        );
+
+        // 2. Explicit CHIRAL(...) clause in ConstellationSpec::parse enforces exact same handedness:
+        let parsed_rh = ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,E)=RH@CB"))
+            .expect("CHIRAL RH parse");
+        assert!(
+            parsed_rh
+                .evaluate_stage2_match(&seq, &atoms_rh, 0)
+                .is_some()
+        );
+        assert!(
+            parsed_rh
+                .evaluate_stage2_match(&seq, &atoms_lh, 0)
+                .is_none()
+        );
+
+        let parsed_lh = ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,E)=LH@CB"))
+            .expect("CHIRAL LH parse");
+        assert!(
+            parsed_lh
+                .evaluate_stage2_match(&seq, &atoms_rh, 0)
+                .is_none()
+        );
+        assert!(
+            parsed_lh
+                .evaluate_stage2_match(&seq, &atoms_lh, 0)
+                .is_some()
+        );
+
+        // 3. Malformed CHIRAL(...) clauses fail closed with actionable errors:
+        assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D)=RH")).is_err());
+        assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,S)=RH")).is_err());
+        assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,K)=RH")).is_err());
+        assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,E)=XX")).is_err());
+        assert!(ConstellationSpec::parse("CHIRAL(S,H,D,E)=RH").is_err());
     }
 }

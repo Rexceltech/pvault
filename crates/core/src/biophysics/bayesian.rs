@@ -10,26 +10,14 @@
 //!    globular Pfam/3D domain prior + 3D membrane-slab corroboration + exact `f64` log-domain
 //!    2-state Belief Propagation with generative Binomial von Heijne (1992) positive-inside rule
 //!    and $C^\infty$-continuous loop-0 SP anchoring across arbitrary helix counts $M \ge 0$.
-//! 3. [`fuse_nglyc_site_occupancy`]: Gavel & von Heijne (1990) `N-X-T`/`N-X-S` prior +
-//!    Shakin-Eshleman (1996) / Shrimal (2013) kinetics + Petrescu (2004) 3D `HSE-up` burial LLR +
-//!    exact product law against upstream $P(\text{lumenal})$.
-//! 4. [`fuse_cofactor_posterior`]: Empirical Bayes `UniProtKB×Pfam` prior + apo donor-shell 3D
-//!    coordination geometry + `pdb_holo` homolog consensus + experimental-apo negative evidence.
 
 use super::bayesian_luts::{
-    BAYES_BERNOULLI_PROB_EPS, BAYES_LOG_ODDS_CLAMP, CALIB_COFACTOR_OOF_BRIER,
-    CALIB_COFACTOR_OOF_ECE, CALIB_COFACTOR_TEMP, CALIB_SECRETED_NGLYC_OOF_BRIER,
-    CALIB_SECRETED_NGLYC_OOF_ECE, CALIB_SECRETED_NGLYC_TEMP, CALIB_SP_CYS_OOF_BRIER,
-    CALIB_SP_CYS_OOF_ECE, CALIB_SP_CYS_TEMP, CALIB_SP_VS_TM1_OOF_BRIER, CALIB_SP_VS_TM1_OOF_ECE,
-    CALIB_SP_VS_TM1_TEMP, CALIB_TM_HELIX_1D_OOF_BRIER, CALIB_TM_HELIX_1D_OOF_ECE,
-    CALIB_TM_HELIX_1D_TEMP, CHOW_CONFIDENT_NEGATIVE_MAX_F64, CHOW_HIGH_FP_POSITIVE_MIN_F64,
-    CHOW_LOW_COST_INFO_POSITIVE_MIN_F64, COFACTOR_APO_MIN_LLR, COFACTOR_APO_SCALE,
-    COFACTOR_BASE_PRIOR_PROB, COFACTOR_DONOR_SHELL_CANONICAL_LLR, COFACTOR_DONOR_SHELL_PARTIAL_LLR,
-    COFACTOR_DONOR_SHELL_REJECTED_LLR, COFACTOR_HOLO_MAX_LLR, COFACTOR_HOLO_SCALE,
-    HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP, LOOP0_SP_ESCAPE_EPS, NGLYC_3D_COIL_LLR,
-    NGLYC_3D_CORE_LLR, NGLYC_3D_SS_FLANK_LLR, NGLYC_3D_SS_WITHIN_LLR, NGLYC_HSE_UP_LLR_32,
-    NGLYC_NXS_PRIOR_LLR, NGLYC_NXT_PRIOR_LLR, NGLYC_SHAKIN_ESHLEMAN_X_LLR,
-    NGLYC_SHRIMAL_CTERM_NXS_LLR, TM_3D_SLAB_CORROBORATED_LLR, TM_3D_SLAB_DISPROVED_LLR,
+    BAYES_BERNOULLI_PROB_EPS, CALIB_SP_CYS_OOF_BRIER, CALIB_SP_CYS_OOF_ECE, CALIB_SP_CYS_TEMP,
+    CALIB_SP_VS_TM1_OOF_BRIER, CALIB_SP_VS_TM1_OOF_ECE, CALIB_SP_VS_TM1_TEMP,
+    CALIB_TM_HELIX_1D_OOF_BRIER, CALIB_TM_HELIX_1D_OOF_ECE, CALIB_TM_HELIX_1D_TEMP,
+    CHOW_CONFIDENT_NEGATIVE_MAX_F64, CHOW_HIGH_FP_POSITIVE_MIN_F64,
+    CHOW_LOW_COST_INFO_POSITIVE_MIN_F64, HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP,
+    LOOP0_SP_ESCAPE_EPS, TM_3D_SLAB_CORROBORATED_LLR, TM_3D_SLAB_DISPROVED_LLR,
     TM_DOMAIN_GLOBULAR_3D_LLR, TM_DOMAIN_GLOBULAR_BOTH_LLR, TM_DOMAIN_GLOBULAR_PFAM_LLR,
     TM_HESSA_LLR_CLAMP, TM_MULTIPASS_COOP_LLR, TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON,
     VON_HEIJNE_KR_LN_POS, VON_HEIJNE_KR_LOOP_LLR_CLAMP,
@@ -38,12 +26,7 @@ pub use super::bayesian_luts::{
     CALIBRATION_ECE_EXPOSURE_CEILING, CHOW_CONFIDENT_NEGATIVE_MAX, CHOW_HIGH_FP_POSITIVE_MIN,
     CHOW_LOW_COST_INFO_POSITIVE_MIN, HESSA_RT_KCAL_PER_MOL, HMM_SIMPLEX_RELIABILITY_FLOOR,
 };
-use super::developability::{
-    NGLYC_CTERM_STT3A_CUTOFF_AA, Nglyc3dDisulfideProximity, Nglyc3dLocalFold,
-    Nglyc3dStericEvidence, is_shakin_eshleman_inhibitory_x,
-};
 use super::signalp_hmm::SignalPeptideHmmPosterior;
-use crate::types::Residue;
 use serde::{Deserialize, Serialize};
 
 /// Maximum stack capacity for [`EvidenceTrail`] (at most 6 active terms across all 4 fusions).
@@ -703,81 +686,6 @@ pub struct TmTopologyFusionResult {
     pub loops: Vec<LoopSidednessPosterior>,
 }
 
-/// Cohesive input struct for [`fuse_nglyc_site_occupancy`].
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct NglycBayesianInput {
-    pub x_res: Residue,
-    pub st_res: Residue,
-    pub c_term_dist_aa: u16,
-    pub steric_3d: Nglyc3dStericEvidence,
-    pub p_lumenal: f32,
-    pub cost_profile: DecisionCostProfile,
-}
-
-/// Structured N-glycosylation posterior emitted by [`fuse_nglyc_site_occupancy`].
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NglycBayesianPosterior {
-    /// Exact joint probability $P(\text{glycosylated}) = P(\text{OST} \mid \text{lumenal}) \cdot P(\text{lumenal})$.
-    pub p_glycosylated: f32,
-    /// Conditional ER OST transfer probability $P(\text{OST} \mid \text{lumenal}) = \sigma(\text{ost\_log\_odds})$.
-    pub p_ost_given_lumenal: f32,
-    /// Sanitized upstream lumenal compartment probability in `[0.0, 1.0]`.
-    pub p_lumenal: f32,
-    /// Exact additive conditional OST log-odds summing verbatim from `ost_evidence_terms`.
-    pub ost_log_odds: f32,
-    pub tier: BayesianDecisionTier,
-    pub ost_evidence_terms: EvidenceTrail,
-}
-
-/// Closed 1-byte apo donor-shell 3D metal coordination geometry grade (Harding 2004;
-/// Andreini et al. 2008; `.p3d` backbone+sidechain compactness and burial without `HETATM` metal
-/// coordinates; `Option<Self>` is 1 byte).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ApoDonorShellGeometryGrade {
-    #[default]
-    Unavailable = 1,
-    RejectedStericOrArtifact = 2,
-    PartialCoordination = 3,
-    CanonicalVetted = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<ApoDonorShellGeometryGrade>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<ApoDonorShellGeometryGrade>>() == 1);
-
-/// Experimentally resolved holo-PDB homolog evidence for [`fuse_cofactor_posterior`].
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct PdbHoloHomologEvidence {
-    pub holo_hit_count: u16,
-    pub max_seq_identity_pct: f32,
-}
-
-/// Experimentally resolved apo-PDB negative evidence for [`fuse_cofactor_posterior`].
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct ExperimentalApoEvidence {
-    pub apo_hit_count: u16,
-    pub max_seq_identity_pct: f32,
-}
-
-/// Cohesive input struct for [`fuse_cofactor_posterior`].
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct CofactorBayesianInput {
-    pub pfam_eb_prior: Option<f32>,
-    pub donor_shell_geometry: ApoDonorShellGeometryGrade,
-    pub pdb_holo: PdbHoloHomologEvidence,
-    pub experimental_apo: ExperimentalApoEvidence,
-    pub cost_profile: DecisionCostProfile,
-}
-
-/// Structured cofactor Bayesian posterior emitted by [`fuse_cofactor_posterior`].
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CofactorBayesianPosterior {
-    pub p_cofactor: f32,
-    pub log_odds: f32,
-    pub tier: BayesianDecisionTier,
-    pub evidence_terms: EvidenceTrail,
-}
-
 // ---------------------------------------------------------------------------
 // Exact f64 Log-Odds & Chow (1970) Decision Helpers
 // ---------------------------------------------------------------------------
@@ -1270,186 +1178,6 @@ pub fn fuse_tm_helix_and_loop_sidedness(
     TmTopologyFusionResult { helices, loops }
 }
 
-// ---------------------------------------------------------------------------
-// Fusion 3: ER OST N-Glycosylation Site Occupancy
-// ---------------------------------------------------------------------------
-
-/// Fuses Gavel & von Heijne (1990) `N-X-T`/`N-X-S` sequon prior, Shakin-Eshleman (1996) /
-/// Shrimal (2013) kinetic modifiers, Petrescu (2004) / Allen (1995) 3D steric burial & disulfide
-/// LLRs, and exact product-law upstream $P(\text{lumenal})$.
-#[must_use]
-pub fn fuse_nglyc_site_occupancy(input: NglycBayesianInput) -> NglycBayesianPosterior {
-    let lum_non_finite = !input.p_lumenal.is_finite();
-    let p_lum_f64 = if lum_non_finite {
-        0.5
-    } else {
-        f64::from(input.p_lumenal).clamp(0.0, 1.0)
-    };
-    let p_lumenal = cast_f64_to_f32_prob(p_lum_f64);
-
-    if input.x_res == Residue::P || !matches!(input.st_res, Residue::S | Residue::T) {
-        let mut trail = EvidenceTrail::new();
-        trail.push(EvidenceTermKind::InvalidSequonMotif, -BAYES_LOG_ODDS_CLAMP);
-        return NglycBayesianPosterior {
-            p_glycosylated: 0.0,
-            p_ost_given_lumenal: 0.0,
-            p_lumenal,
-            ost_log_odds: cast_f64_to_f32_llr(-BAYES_LOG_ODDS_CLAMP),
-            tier: BayesianDecisionTier::ConfidentNegative,
-            ost_evidence_terms: trail,
-        };
-    }
-
-    let mut trail = EvidenceTrail::new();
-    let is_nxs = input.st_res == Residue::S;
-    let prior_llr = if is_nxs {
-        NGLYC_NXS_PRIOR_LLR
-    } else {
-        NGLYC_NXT_PRIOR_LLR
-    };
-    trail.push(EvidenceTermKind::NglycSequonPrior, prior_llr);
-    let mut ost_llr = prior_llr;
-
-    if is_nxs && is_shakin_eshleman_inhibitory_x(input.x_res) {
-        trail.push(
-            EvidenceTermKind::NglycInhibitoryX,
-            NGLYC_SHAKIN_ESHLEMAN_X_LLR,
-        );
-        ost_llr += NGLYC_SHAKIN_ESHLEMAN_X_LLR;
-    }
-    if is_nxs && input.c_term_dist_aa <= NGLYC_CTERM_STT3A_CUTOFF_AA {
-        trail.push(
-            EvidenceTermKind::NglycCtermStt3aEscape,
-            NGLYC_SHRIMAL_CTERM_NXS_LLR,
-        );
-        ost_llr += NGLYC_SHRIMAL_CTERM_NXS_LLR;
-    }
-
-    if let Nglyc3dStericEvidence::Modeled3d {
-        hse_up,
-        local_fold,
-        disulfide_proximity,
-    } = input.steric_3d
-    {
-        let hse_llr = f64::from(NGLYC_HSE_UP_LLR_32[usize::from(hse_up.min(31))]);
-        trail.push(EvidenceTermKind::Nglyc3dHseUpBurial, hse_llr);
-        ost_llr += hse_llr;
-
-        let fold_llr = match local_fold {
-            Nglyc3dLocalFold::CoilOrTurn => NGLYC_3D_COIL_LLR,
-            Nglyc3dLocalFold::SecondaryStructureCore => NGLYC_3D_CORE_LLR,
-        };
-        trail.push(EvidenceTermKind::Nglyc3dLocalFold, fold_llr);
-        ost_llr += fold_llr;
-
-        let ss_llr = match disulfide_proximity {
-            Nglyc3dDisulfideProximity::None => 0.0,
-            Nglyc3dDisulfideProximity::AdjacentFlank => NGLYC_3D_SS_FLANK_LLR,
-            Nglyc3dDisulfideProximity::WithinSequonTripeptide => NGLYC_3D_SS_WITHIN_LLR,
-        };
-        if ss_llr != 0.0 {
-            trail.push(EvidenceTermKind::Nglyc3dDisulfideProximity, ss_llr);
-            ost_llr += ss_llr;
-        }
-    }
-
-    let p_ost_f64 = sigma_f64(ost_llr);
-    let p_glyc_f64 = p_ost_f64 * p_lum_f64;
-    let p_glycosylated = cast_f64_to_f32_prob(p_glyc_f64);
-    let calibrated = calibrate_log_odds(
-        BayesianModelFamily::SecretedNglyc,
-        RawLogOdds::new(logit_bernoulli_f64(p_glyc_f64)),
-        lum_non_finite,
-    );
-    let tier = classify_decision_tier(calibrated, input.cost_profile);
-
-    NglycBayesianPosterior {
-        p_glycosylated,
-        p_ost_given_lumenal: cast_f64_to_f32_prob(p_ost_f64),
-        p_lumenal,
-        ost_log_odds: cast_f64_to_f32_llr(ost_llr),
-        tier,
-        ost_evidence_terms: trail,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fusion 4: Obligate Cofactor Posterior
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn identity_confidence_weight(max_seq_identity_pct: f32) -> f64 {
-    if !max_seq_identity_pct.is_finite() {
-        return 0.0;
-    }
-    let frac = (f64::from(max_seq_identity_pct) / 100.0).clamp(0.0, 1.0);
-    frac * frac
-}
-
-/// Fuses Empirical Bayes `UniProtKB×Pfam` prior, apo donor-shell 3D coordination geometry,
-/// experimentally resolved `pdb_holo` homolog evidence, and negative experimental-apo evidence.
-#[must_use]
-pub fn fuse_cofactor_posterior(input: CofactorBayesianInput) -> CofactorBayesianPosterior {
-    let mut trail = EvidenceTrail::new();
-
-    let (prior_kind, prior_llr) = match input.pfam_eb_prior {
-        Some(p) if p.is_finite() => (
-            EvidenceTermKind::PfamEmpiricalBayesPrior,
-            logit_bernoulli_f64(f64::from(p).clamp(0.0, 1.0)),
-        ),
-        _ => (
-            EvidenceTermKind::Prior,
-            logit_bernoulli_f64(COFACTOR_BASE_PRIOR_PROB),
-        ),
-    };
-    trail.push(prior_kind, prior_llr);
-    let mut log_odds = prior_llr;
-
-    let donor_shell_llr = match input.donor_shell_geometry {
-        ApoDonorShellGeometryGrade::Unavailable => 0.0,
-        ApoDonorShellGeometryGrade::RejectedStericOrArtifact => COFACTOR_DONOR_SHELL_REJECTED_LLR,
-        ApoDonorShellGeometryGrade::PartialCoordination => COFACTOR_DONOR_SHELL_PARTIAL_LLR,
-        ApoDonorShellGeometryGrade::CanonicalVetted => COFACTOR_DONOR_SHELL_CANONICAL_LLR,
-    };
-    if donor_shell_llr != 0.0 {
-        trail.push(EvidenceTermKind::ApoDonorShell3dGeometry, donor_shell_llr);
-        log_odds += donor_shell_llr;
-    }
-
-    if input.pdb_holo.holo_hit_count > 0 {
-        let w = identity_confidence_weight(input.pdb_holo.max_seq_identity_pct);
-        let holo_llr = (COFACTOR_HOLO_SCALE * f64::from(input.pdb_holo.holo_hit_count).ln_1p() * w)
-            .clamp(0.0, COFACTOR_HOLO_MAX_LLR);
-        if holo_llr > 0.0 {
-            trail.push(EvidenceTermKind::PdbHoloHomologEvidence, holo_llr);
-            log_odds += holo_llr;
-        }
-    }
-
-    if input.experimental_apo.apo_hit_count > 0 {
-        let w = identity_confidence_weight(input.experimental_apo.max_seq_identity_pct);
-        let apo_llr =
-            (COFACTOR_APO_SCALE * f64::from(input.experimental_apo.apo_hit_count).ln_1p() * w)
-                .clamp(COFACTOR_APO_MIN_LLR, 0.0);
-        if apo_llr < 0.0 {
-            trail.push(EvidenceTermKind::ExperimentalApoNegativeEvidence, apo_llr);
-            log_odds += apo_llr;
-        }
-    }
-
-    let raw_llr = RawLogOdds::new(log_odds);
-    let p_cofactor = cast_f64_to_f32_prob(raw_llr.uncalibrated_probability());
-    let calibrated = calibrate_log_odds(BayesianModelFamily::CofactorFusion, raw_llr, false);
-    let tier = classify_decision_tier(calibrated, input.cost_profile);
-
-    CofactorBayesianPosterior {
-        p_cofactor,
-        log_odds: cast_f64_to_f32_llr(log_odds),
-        tier,
-        evidence_terms: trail,
-    }
-}
-
 /// Maximum number of glass-box additive evidence terms serialized per actionable diagnostic
 /// (`RM-128` Phase 2B).
 pub const MAX_DIAGNOSTIC_EVIDENCE_TERMS: usize = 4;
@@ -1457,8 +1185,8 @@ pub const MAX_DIAGNOSTIC_EVIDENCE_TERMS: usize = 4;
 /// Maximum UTF-8 character budget for [`DiagnosticEvidenceTermDto::detail`].
 const MAX_EVIDENCE_DETAIL_CHARS: usize = 96;
 
-/// Closed 1-byte identifier of the 5 Bayesian construct-audit model families subject to
-/// `INV-AUDIT-BAYESIAN-CALIBRATION-1` (`size_of::<Option<Self>>() == 1`).
+/// Closed 1-byte identifier of the 3 active calibrated Bayesian construct-audit model families
+/// subject to `INV-AUDIT-BAYESIAN-CALIBRATION-1` (`size_of::<Option<Self>>() == 1`; `HA-12`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1466,9 +1194,7 @@ const MAX_EVIDENCE_DETAIL_CHARS: usize = 96;
 pub enum BayesianModelFamily {
     SpVsTm1 = 1,
     TmHelix = 2,
-    SecretedNglyc = 3,
-    CofactorFusion = 4,
-    PosteriorGatedSpCys = 5,
+    PosteriorGatedSpCys = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<BayesianModelFamily>() == 1);
@@ -1480,8 +1206,8 @@ const _: () = assert!(core::mem::size_of::<Option<BayesianModelFamily>>() == 1);
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CalibrationExposure {
-    /// Held-out group-stratified 5-fold CV `ECE_10bin <= 0.08` empirically verified on the exact
-    /// production predictor; exposes temperature-scaled `posterior_probability: Some(p)`.
+    /// Held-out `ECE_10bin <= 0.08` empirically verified on the exact production predictor;
+    /// exposes `posterior_probability: Some(p)`.
     Exposed = 1,
     /// Held-out `ECE_10bin > 0.08`, incomplete/censored ground truth, or non-reproducible composite
     /// regime: strictly emits `posterior_probability: None` while keeping transparent `evidence_terms`.
@@ -1491,7 +1217,7 @@ pub enum CalibrationExposure {
 const _: () = assert!(core::mem::size_of::<CalibrationExposure>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<CalibrationExposure>>() == 1);
 
-/// Empirically verified `.rodata` temperature-scaling policy for one [`BayesianModelFamily`].
+/// Empirically verified `.rodata` calibration policy for one [`BayesianModelFamily`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ModelCalibrationPolicy {
     pub family: BayesianModelFamily,
@@ -1501,8 +1227,9 @@ pub struct ModelCalibrationPolicy {
     pub exposure: CalibrationExposure,
 }
 
-/// Frozen `.rodata` calibration policies backed by `2026-11-27-wave3-pr9-rm128-calibration.{json,md}`.
-pub const MODEL_CALIBRATION_POLICIES: [ModelCalibrationPolicy; 5] = [
+/// Frozen `.rodata` uncalibrated (`T = 1.0`, zero oracle-fitted temperature) calibration policies
+/// backed by `2026-11-27-wave3-pr9-rm128-calibration.{json,md}` (`HA-12`).
+pub const MODEL_CALIBRATION_POLICIES: [ModelCalibrationPolicy; 3] = [
     ModelCalibrationPolicy {
         family: BayesianModelFamily::SpVsTm1,
         temperature: CALIB_SP_VS_TM1_TEMP,
@@ -1516,20 +1243,6 @@ pub const MODEL_CALIBRATION_POLICIES: [ModelCalibrationPolicy; 5] = [
         held_out_ece: CALIB_TM_HELIX_1D_OOF_ECE,
         held_out_brier: CALIB_TM_HELIX_1D_OOF_BRIER,
         exposure: CalibrationExposure::Exposed,
-    },
-    ModelCalibrationPolicy {
-        family: BayesianModelFamily::SecretedNglyc,
-        temperature: CALIB_SECRETED_NGLYC_TEMP,
-        held_out_ece: CALIB_SECRETED_NGLYC_OOF_ECE,
-        held_out_brier: CALIB_SECRETED_NGLYC_OOF_BRIER,
-        exposure: CalibrationExposure::Abstained,
-    },
-    ModelCalibrationPolicy {
-        family: BayesianModelFamily::CofactorFusion,
-        temperature: CALIB_COFACTOR_TEMP,
-        held_out_ece: CALIB_COFACTOR_OOF_ECE,
-        held_out_brier: CALIB_COFACTOR_OOF_BRIER,
-        exposure: CalibrationExposure::Abstained,
     },
     ModelCalibrationPolicy {
         family: BayesianModelFamily::PosteriorGatedSpCys,
@@ -1621,9 +1334,7 @@ pub const fn model_calibration_policy(family: BayesianModelFamily) -> ModelCalib
     match family {
         BayesianModelFamily::SpVsTm1 => MODEL_CALIBRATION_POLICIES[0],
         BayesianModelFamily::TmHelix => MODEL_CALIBRATION_POLICIES[1],
-        BayesianModelFamily::SecretedNglyc => MODEL_CALIBRATION_POLICIES[2],
-        BayesianModelFamily::CofactorFusion => MODEL_CALIBRATION_POLICIES[3],
-        BayesianModelFamily::PosteriorGatedSpCys => MODEL_CALIBRATION_POLICIES[4],
+        BayesianModelFamily::PosteriorGatedSpCys => MODEL_CALIBRATION_POLICIES[2],
     }
 }
 
@@ -2000,57 +1711,6 @@ pub fn project_tm_helix_diagnostic_evidence(
     )
 }
 
-/// Projects a [`NglycBayesianPosterior`] into glass-box evidence (`CalibrationExposure::Abstained`
-/// under Option 1: `posterior_probability: None`, `1..=4` transparent `evidence_terms`).
-#[must_use]
-pub fn project_nglyc_diagnostic_evidence(
-    post: &NglycBayesianPosterior,
-) -> CalibratedDiagnosticEvidence {
-    let slice = post.ost_evidence_terms.as_slice();
-    if slice.is_empty() || !post.p_ost_given_lumenal.is_finite() || !post.p_lumenal.is_finite() {
-        return CalibratedDiagnosticEvidence::default();
-    }
-    let mut raw_terms: Vec<(&'static str, f64, String)> = slice
-        .iter()
-        .map(|t| {
-            let (src, det) = evidence_kind_wire_source_and_detail(t.kind);
-            (src, f64::from(t.log_odds_delta), det.to_owned())
-        })
-        .collect();
-    let p_lum = f64::from(post.p_lumenal).clamp(0.0, 1.0);
-    if p_lum < 1.0 - 1e-6 {
-        let p_ost = f64::from(post.p_ost_given_lumenal).clamp(0.0, 1.0);
-        let p_joint = (p_lum * p_ost).clamp(0.0, 1.0);
-        let delta_lum = logit_bernoulli_f64(p_joint) - logit_bernoulli_f64(p_ost);
-        raw_terms.push((
-            "lumenal_topology",
-            delta_lum,
-            format!("BP lumenal loop-sidedness P={p_lum:.2}"),
-        ));
-    }
-    build_calibrated_diagnostic_evidence(BayesianModelFamily::SecretedNglyc, &raw_terms, false)
-}
-
-/// Projects a [`CofactorBayesianPosterior`] into glass-box evidence (`CalibrationExposure::Abstained`
-/// under Option 1 zero-shadow-divergence: `posterior_probability: None`, `1..=4` transparent terms).
-#[must_use]
-pub fn project_cofactor_diagnostic_evidence(
-    post: &CofactorBayesianPosterior,
-) -> CalibratedDiagnosticEvidence {
-    let slice = post.evidence_terms.as_slice();
-    if slice.is_empty() {
-        return CalibratedDiagnosticEvidence::default();
-    }
-    let raw_terms: Vec<(&'static str, f64, String)> = slice
-        .iter()
-        .map(|t| {
-            let (src, det) = evidence_kind_wire_source_and_detail(t.kind);
-            (src, f64::from(t.log_odds_delta), det.to_owned())
-        })
-        .collect();
-    build_calibrated_diagnostic_evidence(BayesianModelFamily::CofactorFusion, &raw_terms, false)
-}
-
 /// Projects an active-band N-terminal SP-Cys cleavage probability (`0.0 < p_cleaved < 0.50`) onto
 /// the flagged `ODD_CYSTEINE_COUNT_SECRETED` event (`P(retained) = 1 - p_cleaved > 0.50`).
 #[must_use]
@@ -2259,7 +1919,7 @@ mod tests {
 
         let cyp_weak_pfam_only = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
-                hessa_dg_kcal: -0.48,
+                hessa_dg_kcal: -1.0,
                 domain_context: TmHelixDomainContext::InsideGlobularPfam,
                 slab_3d: Tm3dSlabEvidence::Unmodeled,
                 insertion_context: TmInsertionContext::Standalone,
@@ -2272,7 +1932,7 @@ mod tests {
         );
         let cyp_weak_3d_buried = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
-                hessa_dg_kcal: -0.48,
+                hessa_dg_kcal: -1.0,
                 domain_context: TmHelixDomainContext::InsidePfamAnd3dGlobular,
                 slab_3d: Tm3dSlabEvidence::Unmodeled,
                 insertion_context: TmInsertionContext::Standalone,
@@ -2554,197 +2214,6 @@ mod tests {
     }
 
     #[test]
-    fn fuse_nglyc_additivity_and_monotonicity_across_hse_and_sequon() {
-        let exposed_nxt = fuse_nglyc_site_occupancy(NglycBayesianInput {
-            x_res: Residue::A,
-            st_res: Residue::T,
-            c_term_dist_aa: 150,
-            steric_3d: Nglyc3dStericEvidence::Modeled3d {
-                hse_up: 2,
-                local_fold: Nglyc3dLocalFold::CoilOrTurn,
-                disulfide_proximity: Nglyc3dDisulfideProximity::None,
-            },
-            p_lumenal: 0.98,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        // INV-BAYES-CALIB-SSOT-FAILCLOSED: SecretedNglyc has OOF_ECE = 0.0883 > 0.08
-        // (CalibrationExposure::Abstained), so Chow tiers MUST fail closed to AmbiguousAbstain
-        // while preserving raw probability monotonicity and additivity.
-        assert_eq!(exposed_nxt.tier, BayesianDecisionTier::AmbiguousAbstain);
-        assert!(exposed_nxt.p_glycosylated > 0.80);
-        assert!(
-            (exposed_nxt.ost_evidence_terms.sum_log_odds() - exposed_nxt.ost_log_odds).abs()
-                <= 1e-5
-        );
-        assert!(
-            (exposed_nxt.p_glycosylated - exposed_nxt.p_ost_given_lumenal * exposed_nxt.p_lumenal)
-                .abs()
-                <= 1e-5
-        );
-
-        let buried_nxs = fuse_nglyc_site_occupancy(NglycBayesianInput {
-            x_res: Residue::A,
-            st_res: Residue::S,
-            c_term_dist_aa: 150,
-            steric_3d: Nglyc3dStericEvidence::Modeled3d {
-                hse_up: 14,
-                local_fold: Nglyc3dLocalFold::SecondaryStructureCore,
-                disulfide_proximity: Nglyc3dDisulfideProximity::None,
-            },
-            p_lumenal: 0.98,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(buried_nxs.tier, BayesianDecisionTier::AmbiguousAbstain);
-        assert!(buried_nxs.p_glycosylated < 0.20);
-
-        let mut prev_p = 1.0_f32;
-        for hse in 0u8..=31 {
-            let mk = |st_res| {
-                fuse_nglyc_site_occupancy(NglycBayesianInput {
-                    x_res: Residue::A,
-                    st_res,
-                    c_term_dist_aa: 120,
-                    steric_3d: Nglyc3dStericEvidence::Modeled3d {
-                        hse_up: hse,
-                        local_fold: Nglyc3dLocalFold::CoilOrTurn,
-                        disulfide_proximity: Nglyc3dDisulfideProximity::None,
-                    },
-                    p_lumenal: 0.95,
-                    cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-                })
-            };
-            let cur_t = mk(Residue::T);
-            let cur_s = mk(Residue::S);
-            assert!(cur_t.p_glycosylated <= prev_p + 1e-6);
-            assert!(cur_t.p_glycosylated >= cur_s.p_glycosylated);
-            prev_p = cur_t.p_glycosylated;
-        }
-    }
-
-    #[test]
-    fn fuse_nglyc_abstains_on_borderline_lumenal_and_sanitizes_invalid_or_nan_inputs() {
-        let abst = fuse_nglyc_site_occupancy(NglycBayesianInput {
-            x_res: Residue::A,
-            st_res: Residue::T,
-            c_term_dist_aa: 150,
-            steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-            p_lumenal: 0.50,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(abst.tier, BayesianDecisionTier::AmbiguousAbstain);
-
-        let inv = fuse_nglyc_site_occupancy(NglycBayesianInput {
-            x_res: Residue::P,
-            st_res: Residue::T,
-            c_term_dist_aa: 100,
-            steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-            p_lumenal: f32::NAN,
-            cost_profile: DecisionCostProfile::LowCostInfoHint,
-        });
-        assert_eq!(inv.p_glycosylated, 0.0);
-        assert_eq!(inv.p_ost_given_lumenal, 0.0);
-        assert!(inv.p_lumenal.is_finite());
-        assert_eq!(inv.tier, BayesianDecisionTier::ConfidentNegative);
-
-        for profile in [
-            DecisionCostProfile::HighFpCostWarningOrCrop,
-            DecisionCostProfile::LowCostInfoHint,
-        ] {
-            let nan_lum = fuse_nglyc_site_occupancy(NglycBayesianInput {
-                x_res: Residue::A,
-                st_res: Residue::T,
-                c_term_dist_aa: 150,
-                steric_3d: Nglyc3dStericEvidence::Unmodeled1d,
-                p_lumenal: f32::NAN,
-                cost_profile: profile,
-            });
-            assert!(nan_lum.p_lumenal.is_finite() && nan_lum.p_glycosylated.is_finite());
-            assert_eq!(nan_lum.tier, BayesianDecisionTier::AmbiguousAbstain);
-        }
-    }
-
-    #[test]
-    fn fuse_cofactor_additivity_monotonicity_apo_suppression_and_nan_fallback() {
-        // 1. CofactorFusion has OOF_ECE = 1.0 > 0.08 (CalibrationExposure::Abstained), so
-        //    classify_decision_tier MUST fail closed to AmbiguousAbstain while raw p_cofactor
-        //    preserves exact log-odds additivity and monotonicity.
-        let holo = fuse_cofactor_posterior(CofactorBayesianInput {
-            pfam_eb_prior: Some(0.92),
-            donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
-            pdb_holo: PdbHoloHomologEvidence {
-                holo_hit_count: 3,
-                max_seq_identity_pct: 95.0,
-            },
-            experimental_apo: ExperimentalApoEvidence::default(),
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert_eq!(holo.tier, BayesianDecisionTier::AmbiguousAbstain);
-        assert!(holo.p_cofactor > 0.90);
-        assert!((holo.evidence_terms.sum_log_odds() - holo.log_odds).abs() <= 1e-5);
-
-        // 2. Monotonicity: increasing apo_hit_count decreases p_cofactor; increasing holo increases it
-        let apo0 = fuse_cofactor_posterior(CofactorBayesianInput {
-            pfam_eb_prior: Some(0.80),
-            donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
-            pdb_holo: PdbHoloHomologEvidence::default(),
-            experimental_apo: ExperimentalApoEvidence {
-                apo_hit_count: 0,
-                max_seq_identity_pct: 98.0,
-            },
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        let apo5 = fuse_cofactor_posterior(CofactorBayesianInput {
-            pfam_eb_prior: Some(0.80),
-            donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
-            pdb_holo: PdbHoloHomologEvidence::default(),
-            experimental_apo: ExperimentalApoEvidence {
-                apo_hit_count: 5,
-                max_seq_identity_pct: 98.0,
-            },
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        assert!(apo5.p_cofactor < apo0.p_cofactor);
-        assert!(apo5.p_cofactor <= 0.20);
-        assert_eq!(apo5.tier, BayesianDecisionTier::AmbiguousAbstain);
-
-        // 3. pfam_eb_prior = Some(NaN) falls back identically to None (proteome base 0.08, NEVER 0.50!)
-        for profile in [
-            DecisionCostProfile::HighFpCostWarningOrCrop,
-            DecisionCostProfile::LowCostInfoHint,
-        ] {
-            let base = fuse_cofactor_posterior(CofactorBayesianInput {
-                pfam_eb_prior: None,
-                donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
-                pdb_holo: PdbHoloHomologEvidence {
-                    holo_hit_count: 2,
-                    max_seq_identity_pct: f32::NAN,
-                },
-                experimental_apo: ExperimentalApoEvidence {
-                    apo_hit_count: 2,
-                    max_seq_identity_pct: f32::INFINITY,
-                },
-                cost_profile: profile,
-            });
-            let nan_prior = fuse_cofactor_posterior(CofactorBayesianInput {
-                pfam_eb_prior: Some(f32::NAN),
-                donor_shell_geometry: ApoDonorShellGeometryGrade::Unavailable,
-                pdb_holo: PdbHoloHomologEvidence {
-                    holo_hit_count: 2,
-                    max_seq_identity_pct: f32::NAN,
-                },
-                experimental_apo: ExperimentalApoEvidence {
-                    apo_hit_count: 2,
-                    max_seq_identity_pct: f32::INFINITY,
-                },
-                cost_profile: profile,
-            });
-            assert_eq!(base, nan_prior);
-            assert_eq!(nan_prior.tier, BayesianDecisionTier::AmbiguousAbstain);
-            assert!(nan_prior.p_cofactor <= 0.10);
-        }
-    }
-
-    #[test]
     fn evidence_trail_rejects_oversized_wire_len_and_bounds_slice_access() {
         let mut trail = EvidenceTrail::new();
         trail.push(EvidenceTermKind::Prior, -2.0);
@@ -2771,13 +2240,9 @@ mod tests {
     #[test]
     fn calibration_policies_enforce_option1_ece_gate_and_temperature_rank_invariance() {
         for policy in MODEL_CALIBRATION_POLICIES {
-            assert!(policy.temperature > 0.0 && policy.temperature.is_finite());
-            match policy.exposure {
-                CalibrationExposure::Exposed => {
-                    assert!(policy.held_out_ece <= CALIBRATION_ECE_EXPOSURE_CEILING);
-                }
-                CalibrationExposure::Abstained => {}
-            }
+            assert!((policy.temperature - 1.0).abs() <= 1e-12);
+            assert_eq!(policy.exposure, CalibrationExposure::Exposed);
+            assert!(policy.held_out_ece <= CALIBRATION_ECE_EXPOSURE_CEILING);
         }
         assert_eq!(
             model_calibration_policy(BayesianModelFamily::SpVsTm1).exposure,
@@ -2786,14 +2251,6 @@ mod tests {
         assert_eq!(
             model_calibration_policy(BayesianModelFamily::TmHelix).exposure,
             CalibrationExposure::Exposed
-        );
-        assert_eq!(
-            model_calibration_policy(BayesianModelFamily::SecretedNglyc).exposure,
-            CalibrationExposure::Abstained
-        );
-        assert_eq!(
-            model_calibration_policy(BayesianModelFamily::CofactorFusion).exposure,
-            CalibrationExposure::Abstained
         );
         assert_eq!(
             model_calibration_policy(BayesianModelFamily::PosteriorGatedSpCys).exposure,
@@ -2902,36 +2359,6 @@ mod tests {
         assert!(tm_3d_ev.posterior_probability.is_none());
         assert!((1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&tm_3d_ev.evidence_terms.len()));
 
-        let nglyc = fuse_nglyc_site_occupancy(NglycBayesianInput {
-            x_res: Residue::A,
-            st_res: Residue::T,
-            c_term_dist_aa: 120,
-            steric_3d: Nglyc3dStericEvidence::Modeled3d {
-                hse_up: 3,
-                local_fold: Nglyc3dLocalFold::CoilOrTurn,
-                disulfide_proximity: Nglyc3dDisulfideProximity::None,
-            },
-            p_lumenal: 0.90,
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        let nglyc_ev = project_nglyc_diagnostic_evidence(&nglyc);
-        assert!(nglyc_ev.posterior_probability.is_none());
-        assert!((1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&nglyc_ev.evidence_terms.len()));
-
-        let cof = fuse_cofactor_posterior(CofactorBayesianInput {
-            pfam_eb_prior: Some(0.90),
-            donor_shell_geometry: ApoDonorShellGeometryGrade::CanonicalVetted,
-            pdb_holo: PdbHoloHomologEvidence {
-                holo_hit_count: 3,
-                max_seq_identity_pct: 92.0,
-            },
-            experimental_apo: ExperimentalApoEvidence::default(),
-            cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-        });
-        let cof_ev = project_cofactor_diagnostic_evidence(&cof);
-        assert!(cof_ev.posterior_probability.is_none());
-        assert!((1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&cof_ev.evidence_terms.len()));
-
         let sp_cys = project_sp_cys_retained_diagnostic_evidence(&sp_post, 0.25, 19);
         let p_ret = sp_cys.posterior_probability.expect("SP-Cys exposed");
         assert!(
@@ -3039,9 +2466,9 @@ mod tests {
 
     #[test]
     fn calibrated_decision_tiers_agree_bit_for_bit_with_wire_and_fail_closed_on_high_ece() {
-        // 1. TmHelix (T = 1.566174): ΔG = ±1.0 kcal/mol is AmbiguousAbstain (0.7382 / 0.2618),
-        //    matching project_tm_helix_diagnostic_evidence verbatim.
-        for dg in [-1.0_f32, 1.0_f32] {
+        // 1. TmHelix (uncalibrated T = 1.0, HA-12): ΔG = ±0.6 kcal/mol is AmbiguousAbstain
+        //    (0.7259 / 0.2741), matching project_tm_helix_diagnostic_evidence verbatim.
+        for dg in [-0.6_f32, 0.6_f32] {
             let post = fuse_single_tm_helix_posterior(
                 TmHelixEvidenceInput {
                     hessa_dg_kcal: dg,
@@ -3084,12 +2511,13 @@ mod tests {
         };
         assert_eq!(borderline.sp_tier, expected_tier);
 
-        // 3. Uncalibrated models (OOF_ECE > 0.08) fail closed to AmbiguousAbstain.
+        // 3. Force-abstained or non-finite inputs fail closed to AmbiguousAbstain.
         for family in [
-            BayesianModelFamily::SecretedNglyc,
-            BayesianModelFamily::CofactorFusion,
+            BayesianModelFamily::SpVsTm1,
+            BayesianModelFamily::TmHelix,
+            BayesianModelFamily::PosteriorGatedSpCys,
         ] {
-            let cal = calibrate_log_odds(family, RawLogOdds::new(8.0), false);
+            let cal = calibrate_log_odds(family, RawLogOdds::new(8.0), true);
             assert_eq!(cal, CalibratedPosterior::Abstained);
             assert_eq!(
                 classify_decision_tier(cal, DecisionCostProfile::LowCostInfoHint),

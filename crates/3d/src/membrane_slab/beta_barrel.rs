@@ -331,11 +331,12 @@ fn eval_component_plane(
                 } else {
                     a.core_e
                 };
-                scratch.samples.push(ProjectedSample {
-                    z,
-                    core_e,
-                    aro_e: a.aro_e * align_w,
-                });
+                let aro_e = if a.aro_e > 0.0 {
+                    a.aro_e * align_w
+                } else {
+                    a.aro_e
+                };
+                scratch.samples.push(ProjectedSample { z, core_e, aro_e });
             }
         }
     }
@@ -880,4 +881,97 @@ pub(crate) fn detect_beta_omp_slab(
         }
     }
     best
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::membrane_slab::SlabAtom;
+    use crate::membrane_slab::scoring::{interface_transfer_energy_kcal, transfer_energy_kcal};
+    use pvault_core::types::Residue;
+
+    #[test]
+    fn a6_eval_component_plane_preserves_negative_ww96_interfacial_penalties_at_low_align_w() {
+        let make_atom = |z: f64, res: Residue| SlabAtom {
+            valid_structured: true,
+            ca_rel: [10.0, 0.0, z],
+            sc_dir: [1.0, 0.0, 0.0],
+            local_axis: [0.0, 0.0, 1.0],
+            ss: SecondaryStructure::Sheet,
+            hse_up: 4,
+            core_e: transfer_energy_kcal(res),
+            aro_e: interface_transfer_energy_kcal(res),
+            is_charged: matches!(res, Residue::D | Residue::E | Residue::K | Residue::R),
+            cont_prev: true,
+        };
+        // Strand runs along Z: an orthogonal normal along Y gives align_w = |Z · Y| = 0.0,
+        // while a tilted normal at 60 deg gives align_w = 0.5.
+        let atoms = vec![
+            make_atom(-12.0, Residue::W), // positive WW96 aro_e (+1.85)
+            make_atom(-6.0, Residue::E),  // negative WW96 aro_e (-2.02)
+            make_atom(0.0, Residue::D),   // negative WW96 aro_e (-1.23)
+            make_atom(6.0, Residue::K),   // negative WW96 aro_e (-0.99)
+            make_atom(12.0, Residue::R),  // negative WW96 aro_e (-0.81)
+        ];
+        let chain = PreparedSlabChain {
+            n: atoms.len(),
+            centroid: [0.0; 3],
+            sp_cleavage_end0: 0,
+            atoms,
+            exterior_indices: (0..5).collect(),
+            helix_count: 0,
+            sheet_count: 5,
+            alpha_possible: false,
+            beta_possible: true,
+        };
+        let strands = [SheetStrand {
+            start0: 0,
+            end0: 5,
+            axis: [0.0, 0.0, 1.0],
+            aabb_min: [10.0, 0.0, -12.0],
+            aabb_max: [10.0, 0.0, 12.0],
+        }];
+        let comp_strands = [0usize];
+        let ctx = BetaComponentCtx {
+            chain: &chain,
+            strands: &strands,
+            comp_strands: &comp_strands,
+            comp_centroid: [0.0, 0.0, 0.0],
+        };
+        let mut scratch = SlabSweepScratch::default();
+
+        // Orthogonal candidate plane (align_w == 0.0): positive Trp aro_e & core_e damp to 0.0,
+        // whereas all four charged polar residues (E/D/K/R) keep full undamped negative aro_e.
+        let _ = eval_component_plane(ctx, [0.0, 1.0, 0.0], &[10], 2.0, &mut scratch);
+        assert_eq!(scratch.samples.len(), 5);
+        assert!(
+            scratch.samples[0].aro_e.abs() <= 1e-6,
+            "positive Trp aro_e must damp to 0 at align_w=0, got {}",
+            scratch.samples[0].aro_e
+        );
+        for (idx, res) in [
+            (1, Residue::E),
+            (2, Residue::D),
+            (3, Residue::K),
+            (4, Residue::R),
+        ] {
+            let expected = interface_transfer_energy_kcal(res);
+            assert!(
+                (scratch.samples[idx].aro_e - expected).abs() <= 1e-6,
+                "negative {res:?} WW96 aro_e must stay undamped at align_w=0: got {}, expected {expected}",
+                scratch.samples[idx].aro_e
+            );
+        }
+
+        // Half-aligned plane (align_w == 0.5): positive Trp aro_e scales by 0.5, negative E/D/K/R stay exact.
+        let half_normal = [0.0, 0.75_f64.sqrt(), 0.5];
+        let _ = eval_component_plane(ctx, half_normal, &[10], 2.0, &mut scratch);
+        assert!(
+            (scratch.samples[0].aro_e - interface_transfer_energy_kcal(Residue::W) * 0.5).abs()
+                <= 1e-5
+        );
+        assert!(
+            (scratch.samples[1].aro_e - interface_transfer_energy_kcal(Residue::E)).abs() <= 1e-6
+        );
+    }
 }

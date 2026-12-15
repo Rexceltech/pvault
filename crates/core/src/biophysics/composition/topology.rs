@@ -877,14 +877,14 @@ const SP_TM1_ANCHOR_MAX_START: usize = 20;
 const SP_TM1_CLEAVE_STRADDLE_FLANK: usize = 5;
 
 /// Evaluates whether candidate 1-based cleavage position `c` (`15..=SP_SCAN_WINDOW`) honors the
-/// biochemical SPase-I proline exclusions (`P1' != Pro` at `codes[c]`, `P2 != Pro` at `codes[c - 2]`).
+/// canonical biochemical SPase-I proline exclusion (`P1' != Pro` at `codes[c]`; Barkocy-Gallagher &
+/// Bassford 1992, `HA-13`; unsubstantiated `P2 = Pro` hard block retired).
 #[inline]
 const fn is_spase1_proline_valid(codes: &[u8], c: usize) -> bool {
     c >= SP_MIN_CLEAVAGE_LEN
         && c <= SP_SCAN_WINDOW
         && c + 2 <= codes.len()
         && (codes[c] & 0x1F) != 12
-        && (codes[c - 2] & 0x1F) != 12
 }
 
 /// Rejects synthetic homopolymer / 1-2-letter low-complexity prefixes (`< 3` distinct canonical
@@ -1058,7 +1058,6 @@ fn resolve_sp_decision_from_posteriors(
     sp_override: SignalPeptideOverride,
     hmm: &super::super::signalp_hmm::SignalPeptideHmmPosterior,
     posterior: &super::super::bayesian::NTermSpVsTm1Posterior,
-    lipobox_guard: super::super::signalp_hmm::LipoboxGuardMode,
 ) -> ResolvedSignalPeptide {
     use super::super::bayesian::{BayesianDecisionTier, CHOW_CONFIDENT_NEGATIVE_MAX};
 
@@ -1135,19 +1134,8 @@ fn resolve_sp_decision_from_posteriors(
                 && valid_mass >= 0.50)
                 .then_some(best_valid_c)
                 .flatten();
-            if hmm_localized.is_none()
-                && super::super::signalp_hmm::detect_prokaryotic_lipobox_cys_pos1_with_guard(
-                    prefix,
-                    lipobox_guard,
-                )
-                .is_some()
-            {
-                return ResolvedSignalPeptide {
-                    has_signal_peptide: false,
-                    cleavage_end: 0,
-                    provenance,
-                };
-            }
+            // Curated Swiss-Prot `FT SIGNAL` is authoritative and is NEVER revoked by prokaryotic
+            // lipobox heuristics (`HA-13`).
             let localized = hmm_localized
                 .or_else(|| signal_peptide_conditional_mle_from_codes(prefix))
                 .map_or(0, u16::from);
@@ -1224,14 +1212,8 @@ pub fn resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
         hessa_tm1_dg_kcal,
         cost_profile: DecisionCostProfile::LowCostInfoHint,
     });
-    let resolved = resolve_sp_decision_from_posteriors(
-        prefix,
-        full_seq_len,
-        sp_override,
-        &hmm,
-        &posterior,
-        lipobox_guard,
-    );
+    let resolved =
+        resolve_sp_decision_from_posteriors(prefix, full_seq_len, sp_override, &hmm, &posterior);
     SignalPeptidePosteriorBundle {
         resolved,
         hmm,
@@ -1241,7 +1223,7 @@ pub fn resolve_signal_peptide_posterior_from_codes_with_lipobox_guard(
 
 /// Evaluates signal-peptide status, raw 3-state [`SignalPeptideHmmPosterior`], and fused
 /// [`NTermSpVsTm1Posterior`] on a 5-bit residue code prefix (`<= 70` aa) with zero heap allocation
-/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+/// under taxonomy-unknown default [`LipoboxGuardMode::default`] (`DisabledUnknownOrEukaryotic`).
 #[must_use]
 pub fn resolve_signal_peptide_posterior_from_codes(
     codes: &[u8],
@@ -1254,7 +1236,7 @@ pub fn resolve_signal_peptide_posterior_from_codes(
         full_seq_len,
         has_intact_n_term,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -1297,7 +1279,7 @@ pub fn resolve_signal_peptide_posterior_residues_with_lipobox_guard(
 
 /// Evaluates signal-peptide status, raw [`SignalPeptideHmmPosterior`], and fused
 /// [`NTermSpVsTm1Posterior`] on `slice` honoring `SequenceTermini` and [`SignalPeptideOverride`]
-/// under taxonomy-unknown default [`LipoboxGuardMode::EnabledProkaryotic`].
+/// under taxonomy-unknown default [`LipoboxGuardMode::default`] (`DisabledUnknownOrEukaryotic`).
 #[inline]
 #[must_use]
 pub fn resolve_signal_peptide_posterior_residues(
@@ -1307,7 +1289,7 @@ pub fn resolve_signal_peptide_posterior_residues(
     resolve_signal_peptide_posterior_residues_with_lipobox_guard(
         slice,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -1344,7 +1326,7 @@ pub fn resolve_signal_peptide_residues_with_lipobox_guard(
 
 /// Resolves signal peptide status and cleavage end on `slice` honoring both `SequenceTermini`
 /// intact-N-terminus gating and [`SignalPeptideOverride`] under taxonomy-unknown default
-/// [`LipoboxGuardMode::EnabledProkaryotic`].
+/// [`LipoboxGuardMode::default`] (`DisabledUnknownOrEukaryotic`).
 #[inline]
 #[must_use]
 pub fn resolve_signal_peptide_residues(
@@ -1354,7 +1336,7 @@ pub fn resolve_signal_peptide_residues(
     resolve_signal_peptide_residues_with_lipobox_guard(
         slice,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -1494,7 +1476,7 @@ fn tm_n_term_exclusion_end_codes(
         has_intact_n_term,
         sp,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -1542,7 +1524,7 @@ pub(in crate::biophysics) fn tm_n_term_exclusion_end_residues(
         slice,
         sp_end,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -1578,7 +1560,7 @@ pub fn count_tm_helices_19_with_sp(
     count_tm_helices_19_with_sp_and_lipobox_guard(
         slice,
         sp_override,
-        super::super::signalp_hmm::LipoboxGuardMode::EnabledProkaryotic,
+        super::super::signalp_hmm::LipoboxGuardMode::default(),
     )
 }
 
@@ -2400,25 +2382,29 @@ mod commit5_signalp_hmm_tests {
         let res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
         let slice = PolypeptideSlice::full_length(&res);
 
-        // 1. Curated eukaryotic FT SIGNAL without explicit cleavage end MUST NOT be revoked to
-        //    `has_signal_peptide: false` under DisabledEukaryotic.
-        let curated_euk = resolve_signal_peptide_residues_with_lipobox_guard(
-            slice,
-            SignalPeptideOverride::Curated {
-                has_signal_peptide: true,
-                cleavage_end: None,
-            },
-            LipoboxGuardMode::DisabledEukaryotic,
-        );
-        assert!(
-            curated_euk.has_signal_peptide,
-            "DisabledEukaryotic must never revoke a curated eukaryotic SP containing [LVI]-x-x-C"
-        );
+        // 1. Curated Swiss-Prot FT SIGNAL without explicit cleavage end MUST NEVER be revoked
+        //    to `has_signal_peptide: false` under EITHER LipoboxGuardMode (`HA-13`).
+        for mode in [
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic,
+            LipoboxGuardMode::EnabledProkaryotic,
+        ] {
+            let curated = resolve_signal_peptide_residues_with_lipobox_guard(
+                slice,
+                SignalPeptideOverride::Curated {
+                    has_signal_peptide: true,
+                    cleavage_end: None,
+                },
+                mode,
+            );
+            assert!(
+                curated.has_signal_peptide,
+                "{mode:?} must never revoke a curated Swiss-Prot FT SIGNAL containing [LVI]-x-x-C"
+            );
+        }
 
-        // 2. Eukaryotic N-terminal TM1 signal-anchor containing `[LVI][ASTVI][GAS]C` (`LAAC` at
-        //    Cys20, flanked by basic stop-transfer `KKRR` so it is a TM1 anchor rather than a
-        //    cleaved Sec/SPI SP) MUST NOT be excised by prokaryotic lipobox exclusion under
-        //    DisabledEukaryotic, whereas EnabledProkaryotic excises `0..(cys1 - 1)`.
+        // 2. Eukaryotic/unknown N-terminal TM1 signal-anchor containing `[LVI][ASTVI][GAS]C`
+        //    MUST NOT be excised by prokaryotic lipobox exclusion under default /
+        //    DisabledUnknownOrEukaryotic, whereas EnabledProkaryotic excises `0..(cys1 - 1)`.
         let tm1_seq_str =
             "MKKVLLILLLLVLLLLLAACVVLLIILLKKRRQSPASLAVSLGQRATISCRASESVDSYGNSFMHWYQQKPGQPPK";
         let tm1_res: Vec<Residue> = tm1_seq_str
@@ -2431,10 +2417,15 @@ mod commit5_signalp_hmm_tests {
                 tm1_slice,
                 0,
                 SignalPeptideOverride::Predicted,
-                LipoboxGuardMode::DisabledEukaryotic,
+                LipoboxGuardMode::DisabledUnknownOrEukaryotic,
             ),
             0,
-            "DisabledEukaryotic must not apply prokaryotic lipobox N-terminal excision"
+            "DisabledUnknownOrEukaryotic must not apply prokaryotic lipobox N-terminal excision"
+        );
+        assert_eq!(
+            tm_n_term_exclusion_end_residues(tm1_slice, 0, SignalPeptideOverride::Predicted),
+            0,
+            "Default taxonomy-unknown wrapper must not apply prokaryotic lipobox excision"
         );
         assert_eq!(
             tm_n_term_exclusion_end_residues_with_lipobox_guard(
@@ -2449,20 +2440,35 @@ mod commit5_signalp_hmm_tests {
         let tm_euk = count_tm_helices_19_with_sp_and_lipobox_guard(
             tm1_slice,
             SignalPeptideOverride::Predicted,
-            LipoboxGuardMode::DisabledEukaryotic,
+            LipoboxGuardMode::DisabledUnknownOrEukaryotic,
         );
+        let tm_default = count_tm_helices_19_with_sp(tm1_slice, SignalPeptideOverride::Predicted);
         let tm_prok = count_tm_helices_19_with_sp_and_lipobox_guard(
             tm1_slice,
             SignalPeptideOverride::Predicted,
             LipoboxGuardMode::EnabledProkaryotic,
         );
         assert!(
-            tm_euk >= 1,
-            "DisabledEukaryotic must retain eukaryotic N-terminal TM1 containing [LVI]-x-x-C, got tm_euk={tm_euk}"
+            tm_euk >= 1 && tm_default == tm_euk,
+            "DisabledUnknownOrEukaryotic / default must retain eukaryotic N-terminal TM1 containing [LVI]-x-x-C, got tm_euk={tm_euk}, tm_default={tm_default}"
         );
         assert_eq!(
             tm_prok, 0,
             "EnabledProkaryotic must continue excising prokaryotic Sec/SPII lipobox presequence from TM1"
+        );
+
+        // 3. HA-13: Canonical SPase-I proline exclusion blocks P1' = Pro (`codes[c]`) while
+        //    permitting P2 = Pro (`codes[c - 2]`, e.g., `A-P-A | A`).
+        let mut codes_p2_pro = vec![Residue::A.as_u8(); 30];
+        codes_p2_pro[18] = Residue::P.as_u8(); // P2 for c = 20
+        assert!(
+            is_spase1_proline_valid(&codes_p2_pro, 20),
+            "P2 = Pro (with P1' != Pro) must be permitted by SPase-I proline filter"
+        );
+        codes_p2_pro[20] = Residue::P.as_u8(); // P1' for c = 20
+        assert!(
+            !is_spase1_proline_valid(&codes_p2_pro, 20),
+            "Canonical P1' = Pro must remain blocked"
         );
     }
 }

@@ -3868,16 +3868,24 @@ fn crit06_gemme_preserves_positive_tail_consensus_reversion_rank_resolution() {
     let res = compute_gemme_epistasis_from_flat_msa(&centroid, &flat, n_rows, 200.0)
         .expect("GEMME activates");
 
+    let ind_a = res.dms_delta_e_indep[0][Residue::A.as_usize()];
     let epi_a = res.dms_delta_e_epistatic[0][Residue::A.as_usize()];
     let epi_v = res.dms_delta_e_epistatic[0][Residue::V.as_usize()];
     let epi_p = res.dms_delta_e_epistatic[0][Residue::P.as_usize()];
     let comb_a = res.dms_delta_e_combined[0][Residue::A.as_usize()];
-    // Under canonical Laine (2019) Eqs. 2-8 (`INV-GEMME-CANONICAL-EQ2-8-9`), `PE_Epi` is a
-    // non-positive evolutionary-distance penalty while `PE_Ind` carries positive consensus-reversion
-    // log-odds, yielding strictly positive combined score for W->A and strict monotonicity A > V > P.
+    let comb_v = res.dms_delta_e_combined[0][Residue::V.as_usize()];
+    let comb_p = res.dms_delta_e_combined[0][Residue::P.as_usize()];
+    // Under canonical Laine (2019) Eqs. 2-8 (`INV-GEMME-CANONICAL-EQ2-8-9`, `HA-14`), `PE_Ind`
+    // carries strictly positive WT-centered rank delta for consensus reversion `W->A` (`ind_a > 0`),
+    // while `PE_Epi` remains non-positive and both epistatic and combined Eq. 8 landscapes preserve
+    // strict rank monotonicity `A > V > P`.
     assert!(
-        comb_a > 0.0,
-        "Consensus reversion W->A must yield strictly positive combined GEMME score, got {comb_a}"
+        ind_a > 0.0,
+        "Consensus reversion W->A must yield strictly positive independent GEMME rank delta, got {ind_a}"
+    );
+    assert!(
+        comb_a > comb_v && comb_v > comb_p,
+        "Canonical Eq. 8 combined scores must preserve consensus reversion rank order: A={comb_a} > V={comb_v} > P={comb_p}"
     );
     assert!(
         epi_a <= 0.0 && epi_a > epi_v && epi_v > epi_p,
@@ -4502,10 +4510,11 @@ fn parent_anchored_alt_tag_replacing_met1_preserves_tag_peel_symmetry() {
 }
 
 #[test]
-fn tier1_gemme_20aa_pe_ind_penalizes_ultraconserved_intra_cast_substitutions() {
-    // Regression for High #8 (TEM-1 S68A / C75S): 100%-conserved S or C columns must emit
-    // strictly negative independent `msa_delta_e` (`PE_Ind`) for intra-CAST substitutions
-    // (`S->A`, `C->S`), never `0.0`.
+fn ha14_gemme_pure_lw7_pe_ind_and_20aa_pe_epi_on_ultraconserved_intra_cast() {
+    // Canonical Laine et al. (2019) Eq. 5 pure LW-I-7 `PE_Ind` + Eq. 8 rank-normalized 20-AA `PE_Epi`:
+    // On 100%-conserved S (col 6) and C (col 8) columns, intra-CAST substitutions (`S->A`, `C->S`)
+    // share the WT `LW-I-7` class (`PE_Ind == 0.0`), while 20-AA `PE_Epi` and combined Eq. 8 still
+    // strongly penalize unobserved mutations (`< -1.0`).
     let centroid = parse_test_aa("MKTAYISKCQISFVKSHFSRQLEERLGLIEVQ");
     let c_len = centroid.len();
     let mut flat = Vec::with_capacity(24 * c_len);
@@ -4532,13 +4541,19 @@ fn tier1_gemme_20aa_pe_ind_penalizes_ultraconserved_intra_cast_substitutions() {
     .expect("GEMME activates");
     let s_to_a_indep = gemme.dms_delta_e_indep[6][Residue::A.as_usize()];
     let c_to_s_indep = gemme.dms_delta_e_indep[8][Residue::S.as_usize()];
+    let s_to_a_epi = gemme.dms_delta_e_epistatic[6][Residue::A.as_usize()];
+    let c_to_s_epi = gemme.dms_delta_e_epistatic[8][Residue::S.as_usize()];
+    let s_to_a_comb = gemme.dms_delta_e_combined[6][Residue::A.as_usize()];
+    let c_to_s_comb = gemme.dms_delta_e_combined[8][Residue::S.as_usize()];
+    assert_eq!(s_to_a_indep.to_bits(), 0.0f32.to_bits());
+    assert_eq!(c_to_s_indep.to_bits(), 0.0f32.to_bits());
     assert!(
-        s_to_a_indep < -0.15,
-        "100%-conserved S->A must yield strictly negative hierarchical 20-AA PE_Ind, got {s_to_a_indep}"
+        s_to_a_epi < -1.0 && s_to_a_comb < -1.0,
+        "100%-conserved S->A must be strongly penalized via 20-AA PE_Epi & Eq. 8 combined: epi={s_to_a_epi}, comb={s_to_a_comb}"
     );
     assert!(
-        c_to_s_indep < -0.15,
-        "100%-conserved C->S must yield strictly negative hierarchical 20-AA PE_Ind, got {c_to_s_indep}"
+        c_to_s_epi < -1.0 && c_to_s_comb < -1.0,
+        "100%-conserved C->S must be strongly penalized via 20-AA PE_Epi & Eq. 8 combined: epi={c_to_s_epi}, comb={c_to_s_comb}"
     );
 }
 
