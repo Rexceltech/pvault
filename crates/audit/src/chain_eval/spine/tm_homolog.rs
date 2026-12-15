@@ -3,7 +3,7 @@
 //! Uses `pvault_core::biophysics::compute_soluble_core_crop_with_request` strictly as an internal
 //! read-only 1D `topology_spans` (Hessa/Kyte-Doolittle TM, SP, coiled-coil) extractor so 1D TM
 //! segmentation stays in SSOT lockstep with `pvault-core`, while NEVER applying crop cuts or
-//! emitting `SolubleCoreCropDto` / `post_crop` / `oligomer_state` on any wire surface.
+//! emitting `SolubleCoreCropDto` / `post_crop` on any wire surface.
 
 use super::tm_3d_bayes::{
     Tm3dChainEvalCache, apply_3d_tm_corroboration_and_globular_filter,

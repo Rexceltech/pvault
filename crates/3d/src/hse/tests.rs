@@ -404,7 +404,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
     assert_eq!(clusters[1], vec![3, 4]);
 }
 
-const HSE_PROD_FILES: [(&str, &str); 20] = [
+const HSE_PROD_FILES: [(&str, &str); 21] = [
     ("mod.rs", include_str!("mod.rs")),
     ("apo_metal.rs", include_str!("apo_metal.rs")),
     ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -432,6 +432,7 @@ const HSE_PROD_FILES: [(&str, &str); 20] = [
         "sap_electrostatics.rs",
         include_str!("sap_electrostatics.rs"),
     ),
+    ("shrake_rupley.rs", include_str!("shrake_rupley.rs")),
     ("cys_metal.rs", include_str!("cys_metal.rs")),
     ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
     ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
@@ -456,7 +457,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
     assert_eq!(crate::hse::HOTSPOT_HSE_UP_THRESHOLD, 10);
     assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
-    assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 0.85).abs() < 1e-6);
+    assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 0.50).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_CUTOFF_A - 4.50).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 4.50).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_SHORT_SEP_MAX_A - 4.20).abs() < 1e-6);
@@ -556,6 +557,7 @@ fn test_workbench_spatial_profile_block_aabb_parity_and_masked_flanks() {
         mapped_mask: Some(&mapped_mask),
         residue_to_msa_col: None,
         dms_scores: Some(&dms),
+        sap_mode: SapComputeMode::Enabled,
     });
 
     assert_eq!(report.contact_entropy_8a.len(), len);
@@ -1068,8 +1070,8 @@ fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
     // Ile[1] nor Trp[2] sees the other (> 8.0 A) so both stay < 0.85.
     let mut seq = vec![Residue::G; 15];
     seq[0] = Residue::P;
-    seq[1] = Residue::I;
-    seq[2] = Residue::W;
+    seq[1] = Residue::V;
+    seq[2] = Residue::V;
     let mk_atom = |ca: [f32; 3], cb_dz: f32| BackboneResidueAtoms {
         n: [ca[0] - 1.2, ca[1], ca[2] - 0.8],
         ca,
@@ -1079,11 +1081,11 @@ fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
     };
     let mut atoms = vec![
         mk_atom([0.0, 0.0, 0.0], 1.5),
-        mk_atom([-4.8, 0.0, 0.0], 1.5),
-        mk_atom([4.8, 0.0, 0.0], 1.5),
+        mk_atom([-5.2, 0.0, 0.0], 1.5),
+        mk_atom([5.2, 0.0, 0.0], 1.5),
     ];
     // 12 globular-core Gly residues tightly beneath the surface plane (`z = -3.8 A`) so
-    // Pro[0], Ile[1], and Trp[2] all achieve coord_10a >= 12 (`sap_globular == true`)
+    // Pro[0], Val[1], and Val[2] all achieve coord_10a >= 12 (`sap_globular == true`)
     // while keeping their hse_up <= 4.
     let base_xy = [
         [-3.5_f32, -2.0],
@@ -1106,20 +1108,20 @@ fn test_max_sap_8a_matches_eligible_surface_aggregation_patch_predicate() {
     let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
     assert!(
         hotspots[0].sap_8a >= SAP_8A_PATCH_THRESHOLD,
-        "Test precondition: exposed Pro[0] must achieve raw sap_8a >= 0.85, got {} (up={}, down={})",
+        "Test precondition: exposed Pro[0] must achieve raw sap_8a >= {SAP_8A_PATCH_THRESHOLD}, got {} (up={}, down={})",
         hotspots[0].sap_8a,
         hotspots[0].hse_up,
         hotspots[0].hse_down
     );
     assert!(
         hotspots[1].sap_8a < SAP_8A_PATCH_THRESHOLD && hotspots[2].sap_8a < SAP_8A_PATCH_THRESHOLD,
-        "Test precondition: flanking Ile[1] ({}) and Trp[2] ({}) must stay < 0.85",
+        "Test precondition: flanking Val[1] ({}) and Val[2] ({}) must stay < {SAP_8A_PATCH_THRESHOLD}",
         hotspots[1].sap_8a,
         hotspots[2].sap_8a
     );
     assert!(
         summary.max_sap_8a < SAP_8A_PATCH_THRESHOLD,
-        "INV-SAP-MAX-PATCH-PARITY-1: max_sap_8a ({}) must exclude non-patch-center Pro[0] ({}) and stay < 0.85",
+        "INV-SAP-MAX-PATCH-PARITY-1: max_sap_8a ({}) must exclude non-patch-center Pro[0] ({}) and stay < {SAP_8A_PATCH_THRESHOLD}",
         summary.max_sap_8a,
         hotspots[0].sap_8a
     );
@@ -2559,4 +2561,175 @@ fn wave1b_interchain_disulfide_prefers_ideal_verified_over_compressed_fallback()
         mask_b[1] && !mask_b[0],
         "Ideal 2.033 A SgHeavyAtomVerified partner (idx 1) must beat compressed 1.58 A fallback (idx 0): mask_b={mask_b:?}"
     );
+}
+
+#[test]
+fn wave_d_canonical_all_atom_sap_gly_x_gly_and_interchain_occlusion() {
+    use super::{
+        AllAtomChainInput, SapRadiusMode, compute_all_atom_sap_complex,
+        gly_x_gly_sidechain_saa_ref_a2,
+    };
+    use crate::nerf::sub;
+
+    let ref_saa = gly_x_gly_sidechain_saa_ref_a2();
+    assert_eq!(ref_saa[Residue::G.as_usize()], 0.0);
+    for aa in Residue::ALL.iter().copied().take(20) {
+        if aa != Residue::G {
+            let area = ref_saa[aa.as_usize()];
+            assert!(
+                area.is_finite() && (25.0..300.0).contains(&area),
+                "Gly-{aa:?}-Gly sidechain reference SAA out of physical range: {area}"
+            );
+        }
+    }
+    assert!(
+        ref_saa[Residue::W.as_usize()] > ref_saa[Residue::F.as_usize()]
+            && ref_saa[Residue::F.as_usize()] > ref_saa[Residue::A.as_usize()]
+    );
+
+    let deg = PI / 180.0;
+    let ext3 = [(-135.0 * deg, 135.0 * deg, 180.0 * deg); 3];
+    let gfg = [Residue::G, Residue::F, Residue::G];
+    let grg = [Residue::G, Residue::R, Residue::G];
+    let bb_gfg = synthesize_ideal_backbone(&gfg, &ext3);
+    let bb_grg = synthesize_ideal_backbone(&grg, &ext3);
+    let sap_gfg = compute_all_atom_sap_complex(
+        &[AllAtomChainInput {
+            atoms: &bb_gfg,
+            residues: &gfg,
+            chi_frame: None,
+            native_residues: None,
+            excised_mask: None,
+        }],
+        &[SapRadiusMode::R5A, SapRadiusMode::R8A, SapRadiusMode::R10A],
+    );
+    let sap_grg = compute_all_atom_sap_complex(
+        &[AllAtomChainInput {
+            atoms: &bb_grg,
+            residues: &grg,
+            chi_frame: None,
+            native_residues: None,
+            excised_mask: None,
+        }],
+        &[SapRadiusMode::R8A],
+    );
+    let phe_r8 = sap_gfg.chain_scores(1, 0)[1];
+    let arg_r8 = sap_grg.chain_scores(0, 0)[1];
+    assert!((0.35..=0.505).contains(&phe_r8), "got phe_r8={phe_r8}");
+    assert!((-0.51..-0.35).contains(&arg_r8), "got arg_r8={arg_r8}");
+
+    let mut bb_occluder = bb_gfg.clone();
+    let shift_dir = sub(bb_gfg[1].cb, bb_gfg[1].ca);
+    let norm =
+        (shift_dir[0] * shift_dir[0] + shift_dir[1] * shift_dir[1] + shift_dir[2] * shift_dir[2])
+            .sqrt()
+            .max(1e-6);
+    let offset = [
+        shift_dir[0] / norm * 4.5,
+        shift_dir[1] / norm * 4.5,
+        shift_dir[2] / norm * 4.5,
+    ];
+    for at in &mut bb_occluder {
+        for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+            pt[0] += offset[0];
+            pt[1] += offset[1];
+            pt[2] += offset[2];
+        }
+    }
+    let ggg = [Residue::G, Residue::G, Residue::G];
+    let sap_complex = compute_all_atom_sap_complex(
+        &[
+            AllAtomChainInput {
+                atoms: &bb_gfg,
+                residues: &gfg,
+                chi_frame: None,
+                native_residues: None,
+                excised_mask: None,
+            },
+            AllAtomChainInput {
+                atoms: &bb_occluder,
+                residues: &ggg,
+                chi_frame: None,
+                native_residues: None,
+                excised_mask: None,
+            },
+        ],
+        &[SapRadiusMode::R8A],
+    );
+    let phe_occluded = sap_complex.chain_scores(0, 0)[1];
+    assert!(
+        phe_occluded < phe_r8,
+        "Inter-chain Gly partner occlusion must strictly decrease Phe SAP-8A ({phe_occluded} < {phe_r8})"
+    );
+}
+
+#[test]
+fn wave_d_canonical_all_atom_sap_outliers_disabled_mode_and_color_parity() {
+    use super::{
+        AllAtomChainInput, SapComputeMode, SapRadiusMode, compute_all_atom_sap_complex,
+        compute_cys_redox_profile,
+    };
+    use crate::ribbon::surface_sap_rgba;
+
+    let deg = PI / 180.0;
+    let gfg = [Residue::G, Residue::F, Residue::G];
+    let bb_gfg = synthesize_ideal_backbone(&gfg, &[(-135.0 * deg, 135.0 * deg, 180.0 * deg); 3]);
+    let mut long_atoms = bb_gfg.clone();
+    let mut long_res = gfg.to_vec();
+    let mut far_atom = bb_gfg[1];
+    for pt in [
+        &mut far_atom.n,
+        &mut far_atom.ca,
+        &mut far_atom.c,
+        &mut far_atom.o,
+        &mut far_atom.cb,
+    ] {
+        pt[0] += 600.0;
+    }
+    long_atoms.push(far_atom);
+    long_res.push(Residue::L);
+    let mut bad_atom = bb_gfg[1];
+    bad_atom.ca = [f32::NAN, 1.0e9, f32::INFINITY];
+    bad_atom.cb = [f32::NAN, 1.0e9, f32::INFINITY];
+    long_atoms.push(bad_atom);
+    long_res.push(Residue::I);
+    let sap_long = compute_all_atom_sap_complex(
+        &[AllAtomChainInput {
+            atoms: &long_atoms,
+            residues: &long_res,
+            chi_frame: None,
+            native_residues: None,
+            excised_mask: None,
+        }],
+        &[SapRadiusMode::R8A],
+    );
+    assert!(sap_long.chain_scores(0, 0).iter().all(|v| v.is_finite()));
+
+    let cys_seq = [Residue::A, Residue::C, Residue::F, Residue::L, Residue::C];
+    let cys_atoms = synthesize_ideal_backbone(&cys_seq, &[(-1.0, -0.8, PI); 5]);
+    let inp_en = HseSapInput {
+        atoms: &cys_atoms,
+        residues: Some(&cys_seq),
+        sap_mode: SapComputeMode::Enabled,
+        ..HseSapInput::new(&cys_atoms)
+    };
+    let inp_dis = HseSapInput {
+        sap_mode: SapComputeMode::Disabled,
+        ..inp_en
+    };
+    let (spots_en, _) = compute_spatial_conservation_hse_sap_with_input(&inp_en);
+    let (spots_dis, sum_dis) = compute_spatial_conservation_hse_sap_with_input(&inp_dis);
+    let redox_only = compute_cys_redox_profile(&inp_en);
+    assert!(spots_dis.iter().all(|s| s.sap_8a == 0.0));
+    assert_eq!(sum_dis.max_sap_8a, 0.0);
+    for i in 0..cys_seq.len() {
+        assert_eq!(spots_en[i].hse_up, spots_dis[i].hse_up);
+        assert_eq!(spots_en[i].hse_up, redox_only.hse_up[i]);
+        assert_eq!(spots_en[i].cys_redox_state, spots_dis[i].cys_redox_state);
+        assert_eq!(spots_en[i].cys_redox_state, redox_only.cys_states[i]);
+    }
+
+    assert_eq!(surface_sap_rgba(0.50), surface_sap_rgba(1.50));
+    assert_eq!(surface_sap_rgba(-0.50), surface_sap_rgba(-1.50));
+    assert_ne!(surface_sap_rgba(0.25), surface_sap_rgba(0.50));
 }

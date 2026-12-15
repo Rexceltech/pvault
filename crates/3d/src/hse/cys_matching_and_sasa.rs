@@ -87,13 +87,13 @@ pub(super) fn evaluate_disulfide_pair_candidate(
 pub(super) const MAX_EXACT_DP_DISULFIDE_COMPONENT_NODES: usize = 12;
 
 /// Shrake & Rupley (1973) water probe radius (`1.40 Å`).
-const WATER_PROBE_RADIUS_A: f32 = 1.40;
+pub(super) const WATER_PROBE_RADIUS_A: f32 = 1.40;
 /// `SG` expanded test sphere radius (`r_S + r_probe = 1.80 + 1.40 = 3.20 Å`, Bondi 1964).
 const SG_TEST_SPHERE_RADIUS_A: f32 = AtomElement::Sulfur.vdw_radius() + WATER_PROBE_RADIUS_A;
 /// Surface area of the `SG` expanded test sphere ($4 \pi (3.20)^2 \approx 128.6796\text{ \AA}^2$).
 const SG_TEST_SPHERE_AREA_A2: f32 = 4.0 * PI * SG_TEST_SPHERE_RADIUS_A * SG_TEST_SPHERE_RADIUS_A;
 /// Fibonacci golden-spiral sphere quadrature sample count (Shrake & Rupley 1973 canonical 92 pts).
-const SHRAKE_RUPLEY_POINT_COUNT: usize = 92;
+pub(super) const SHRAKE_RUPLEY_POINT_COUNT: usize = 92;
 /// Triangle-inequality-sound $C_\alpha\text{–}C_\alpha$ neighbor search cutoff (`16.50 Å`)
 /// covering $d(C_\alpha, S_\gamma) \le 2.81 + 3.20 + 3.20 + \max\text{ sidechain reach } 7.35 \approx 16.56\text{ \AA}$.
 const SG_SASA_NEIGHBOR_CA_CUTOFF_SQ: f32 = 16.50 * 16.50;
@@ -478,7 +478,7 @@ pub(super) fn solve_optimal_disulfide_matching(
     clippy::cast_precision_loss,
     reason = "Fibonacci index m in 0..92 and count 92 are exact in IEEE-754 f32 mantissa"
 )]
-fn shrake_rupley_unit_points() -> &'static [[f32; 3]; SHRAKE_RUPLEY_POINT_COUNT] {
+pub(super) fn shrake_rupley_unit_points() -> &'static [[f32; 3]; SHRAKE_RUPLEY_POINT_COUNT] {
     static POINTS: OnceLock<[[f32; 3]; SHRAKE_RUPLEY_POINT_COUNT]> = OnceLock::new();
     POINTS.get_or_init(|| {
         let mut pts = [[0.0f32; 3]; SHRAKE_RUPLEY_POINT_COUNT];

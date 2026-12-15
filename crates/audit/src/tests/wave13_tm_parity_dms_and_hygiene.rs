@@ -9,8 +9,8 @@ use crate::chain_eval::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, ComplexStoichiometryKind,
     DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, FitnessVerdict,
     LipoboxMatureCysStatus, MembraneZeroTmPolicy, OneDDiagnosticsContext,
-    SingleConstructGuardReconcileInput, SingleGuardReconcileAction, SpCleavedCysAdjustment,
-    SurfaceCysEval, reconcile_single_construct_structural_guards_core,
+    SingleConstructGuardReconcileInput, SpCleavedCysAdjustment, SurfaceCysEval,
+    reconcile_single_construct_structural_guards_core,
 };
 use crate::diagnostics::multimer::{
     ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
@@ -545,7 +545,7 @@ fn wave13_a5_and_a6_single_construct_secondary_domain_and_parent_fitness_3d_pari
         ..Default::default()
     };
     let mut verd_sec = FitnessVerdict::DeleteriousWarning;
-    let act_sec = reconcile_single_construct_structural_guards_core(
+    reconcile_single_construct_structural_guards_core(
         &SingleConstructGuardReconcileInput {
             expressed: &mut_secondary,
             parent: &parent,
@@ -554,15 +554,12 @@ fn wave13_a5_and_a6_single_construct_secondary_domain_and_parent_fitness_3d_pari
             parent_fitness_3d: None,
             p3d_reader: None,
             redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-4.8),
             unblended_msa_total: Some(-4.8),
             stage2_guards: EffectClassStructuralGuards::UNMODELED_3D_GAP,
         },
         &mut sum_sec,
         &mut verd_sec,
     );
-    assert_eq!(act_sec, SingleGuardReconcileAction::KeepScored);
     assert_eq!(
         sum_sec.effect_class,
         Some(MutationalEffectClass::EvolutionarilyIntolerant),
@@ -581,7 +578,7 @@ fn wave13_a5_and_a6_single_construct_secondary_domain_and_parent_fitness_3d_pari
         ..Default::default()
     };
     let mut verd_idr = FitnessVerdict::DeleteriousWarning;
-    let _ = reconcile_single_construct_structural_guards_core(
+    reconcile_single_construct_structural_guards_core(
         &SingleConstructGuardReconcileInput {
             expressed: &mut_idr,
             parent: &parent,
@@ -590,8 +587,6 @@ fn wave13_a5_and_a6_single_construct_secondary_domain_and_parent_fitness_3d_pari
             parent_fitness_3d: None,
             p3d_reader: None,
             redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-4.8),
             unblended_msa_total: Some(-4.8),
             stage2_guards: EffectClassStructuralGuards::UNMODELED_3D_GAP,
         },
@@ -630,7 +625,7 @@ fn wave13_a6_parent_fitness_3d_disulfide_guard_triggers_without_domains() {
         ..Default::default()
     };
     let mut verd_ss = FitnessVerdict::NeutralOrBeneficial;
-    let _ = reconcile_single_construct_structural_guards_core(
+    reconcile_single_construct_structural_guards_core(
         &SingleConstructGuardReconcileInput {
             expressed: &ss_mut,
             parent: &ss_parent,
@@ -639,8 +634,6 @@ fn wave13_a6_parent_fitness_3d_disulfide_guard_triggers_without_domains() {
             parent_fitness_3d: Some(&ss_tpl),
             p3d_reader: None,
             redox_ctx: SecretoryRedoxContext::OxidizingSecretory,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-0.2),
             unblended_msa_total: Some(-0.2),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -820,7 +813,6 @@ fn wave13_r1_tm_non_finite_fail_closed_and_insertion_context_ssot() {
         span: cspan(s, e),
         peak_score: peak,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     };
 

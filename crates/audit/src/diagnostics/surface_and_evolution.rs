@@ -1527,16 +1527,6 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 out,
             );
         }
-        FitnessEvalOutcome::AbstainedCovalentPtmGap3dOnly { reference } => {
-            let ref_label = reference.format_score_reference_label();
-            out.emit_skipped_chain(
-                chain.chain_id,
-                AuditSkippedCode::EpistasisFitnessSkipped,
-                format!(
-                    "3D structural fitness (PVVEP07 3D) abstained on mutated covalent PTM chromophore triad relative to {ref_label} with no Evo/MSA modality available (covalent_ptm_gap; apo-barrel 3D scores at a disrupted chromophore cyclization triad are omitted rather than fabricated)."
-                ),
-            );
-        }
     }
 }
 

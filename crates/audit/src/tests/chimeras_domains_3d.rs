@@ -2935,7 +2935,6 @@ fn flank_overhang_uses_interval_union_without_double_counting_overlapping_spans(
             span: ConstructSpan1::from_raw_1based(s, e).expect("valid span"),
             peak_score: 1.0,
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         }
     };

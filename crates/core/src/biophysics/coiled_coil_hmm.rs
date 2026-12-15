@@ -38,7 +38,6 @@ use super::coiled_coil_hmm_luts::{
     MARCOIL_PAIR_FACTOR_BASE, MARCOIL_PAIR_FACTOR_STEP, MARCOIL_PAIR_FACTOR_U8,
     MARCOIL_PAIR_NEUTRAL_U8,
 };
-use super::composition::CoiledCoilOligomerState;
 use crate::types::{ConstructSpan1, Residue};
 use core::cell::RefCell;
 
@@ -177,13 +176,12 @@ pub struct CoiledCoilSegment {
     pub start_0based: usize,
     /// Exclusive 0-based end residue index (`>= start_0based + COILED_COIL_MIN_SPAN_LEN`).
     pub end_0based_excl: usize,
-    /// Peak per-residue coiled-coil posterior probability within the segment (`[0.50, 1.0]`).
-    pub peak_posterior: f32,
+    /// Peak per-residue uncalibrated MARCOIL-64 MRF-HMM marginal detection score within the
+    /// segment (`[0.50, 1.0]`; strictly a detection rank/threshold score, NOT a calibrated
+    /// probability; `INV-WD-CC-5`).
+    pub peak_hmm_score: f32,
     /// Saturating count of internal non-canonical MAP register transitions (stutters/stammers/skips).
     pub heptad_stutters: u8,
-    /// Harbury et al. (1993) heptad `a`/`d` `{I, V, L, N}` packing oligomerization state
-    /// (`ParallelDimer`, `Trimer`, or `Tetramer`).
-    pub oligomer_state: Option<CoiledCoilOligomerState>,
 }
 
 impl CoiledCoilSegment {
@@ -270,73 +268,8 @@ impl HmmSeqElem for u8 {
     }
 }
 
-/// Canonical Harbury et al. (1993) *Science* 262:1401–1407 heptad `a`/`d` `{I, V, L, N}` packing
-/// oligomerization accumulator tracking `Ile` (`i_at_d`) and `Val` (`v_at_d`) separately at heptad
-/// `d` so `GCN4-pLI` (`a=L, d=I` -> `Tetramer`) and `GCN4-pLV` (`a=L, d=V` -> `Trimer`) are
-/// distinguished accurately.
-#[derive(Copy, Clone, Debug, Default)]
-struct HarburyCoreCounts {
-    iv_at_a: u16,
-    l_at_a: u16,
-    n_at_a: u16,
-    i_at_d: u16,
-    v_at_d: u16,
-    l_at_d: u16,
-}
-
-impl HarburyCoreCounts {
-    #[inline]
-    fn record(&mut self, code: u8, is_a: bool) {
-        if is_a {
-            match code {
-                7 | 17 => self.iv_at_a = self.iv_at_a.saturating_add(1),
-                9 => self.l_at_a = self.l_at_a.saturating_add(1),
-                11 => self.n_at_a = self.n_at_a.saturating_add(1),
-                _ => {}
-            }
-        } else {
-            match code {
-                7 => self.i_at_d = self.i_at_d.saturating_add(1),
-                17 => self.v_at_d = self.v_at_d.saturating_add(1),
-                9 => self.l_at_d = self.l_at_d.saturating_add(1),
-                _ => {}
-            }
-        }
-    }
-
-    #[inline]
-    const fn classify(self) -> Option<CoiledCoilOligomerState> {
-        let iv_at_d = self.i_at_d.saturating_add(self.v_at_d);
-        if self.n_at_a >= 1 && self.l_at_d >= iv_at_d {
-            return Some(CoiledCoilOligomerState::ParallelDimer);
-        }
-        let a_beta = self.iv_at_a > self.l_at_a;
-        let d_leu = self.l_at_d > iv_at_d;
-        let d_beta = iv_at_d > self.l_at_d;
-        let a_leu = self.l_at_a > self.iv_at_a;
-        if a_beta && d_leu {
-            Some(CoiledCoilOligomerState::ParallelDimer)
-        } else if a_leu && d_beta {
-            if self.i_at_d > self.v_at_d {
-                Some(CoiledCoilOligomerState::Tetramer)
-            } else {
-                Some(CoiledCoilOligomerState::Trimer)
-            }
-        } else if a_beta && d_beta {
-            Some(CoiledCoilOligomerState::Trimer)
-        } else if (self.iv_at_a.saturating_add(self.l_at_a) >= 2)
-            && (iv_at_d.saturating_add(self.l_at_d) >= 2)
-        {
-            Some(CoiledCoilOligomerState::ParallelDimer)
-        } else {
-            None
-        }
-    }
-}
-
 /// Unified posterior `a`/`d` heptad core position predicate (`INV-CC-MARCOIL-CORE-BALANCE-3`):
-/// shared identically by segment validation, Harbury oligomerization, and
-/// `mark_coiled_coil_heptad_core_mask`.
+/// shared identically by segment validation and `mark_coiled_coil_heptad_core_mask`.
 #[inline]
 #[must_use]
 pub const fn is_unified_heptad_ad_core(post_a: f32, post_d: f32, post_cc: f32) -> bool {
@@ -950,12 +883,11 @@ impl CoiledCoilHmmWorkspace {
         seq: &[T],
         start: usize,
         end: usize,
-        peak_posterior: f32,
+        peak_hmm_score: f32,
     ) -> Option<CoiledCoilSegment> {
         let mut ad_cnt = 0usize;
         let mut ad_hydro = 0usize;
         let mut stutters = 0u8;
-        let mut harbury = HarburyCoreCounts::default();
 
         for (offset, &elem) in seq[start..end].iter().enumerate() {
             let k = start + offset;
@@ -966,12 +898,10 @@ impl CoiledCoilHmmWorkspace {
             let pd = self.post_d[k];
             if is_unified_heptad_ad_core(pa, pd, self.post_cc[k]) {
                 let code = elem.code_5bit();
-                let is_a = pa >= pd;
                 ad_cnt += 1;
                 if is_core_hydro_code(code) {
                     ad_hydro += 1;
                 }
-                harbury.record(code, is_a);
             }
         }
 
@@ -980,9 +910,8 @@ impl CoiledCoilHmmWorkspace {
             Some(CoiledCoilSegment {
                 start_0based: start,
                 end_0based_excl: end,
-                peak_posterior,
+                peak_hmm_score,
                 heptad_stutters: stutters,
-                oligomer_state: harbury.classify(),
             })
         } else {
             None
@@ -1727,7 +1656,7 @@ mod tests {
         visit_coiled_coil_segments_residues(&seq, |s| segs.push(s));
         assert_eq!(segs.len(), usize::from(cnt));
         assert!(segs[0].len() >= COILED_COIL_MIN_SPAN_LEN);
-        assert!(segs[0].peak_posterior >= MARCOIL_POSTERIOR_THRESHOLD);
+        assert!(segs[0].peak_hmm_score >= MARCOIL_POSTERIOR_THRESHOLD);
 
         let mut mask = vec![false; seq.len()];
         mark_coiled_coil_heptad_core_mask_hmm(&seq, &mut mask);
@@ -1737,64 +1666,5 @@ mod tests {
             }
         }
         assert!(mask.iter().filter(|&&b| b).count() >= 2);
-    }
-
-    #[test]
-    fn test_harbury_1993_gcn4_core_mutants_distinguish_trimer_plv_from_tetramer_pli() {
-        // Harbury et al. (1993) Science 262:1401-1407 Table 1 canonical GCN4-p1 core mutants:
-        // - GCN4-pIL (a=I, d=L) -> ParallelDimer
-        // - GCN4-pII (a=I, d=I) -> Trimer
-        // - GCN4-pLI (a=L, d=I) -> Tetramer
-        // - GCN4-pLV (a=L, d=V) -> Trimer (previously misclassified as Tetramer when I/V at d were merged)
-        let mut pil = HarburyCoreCounts::default();
-        let mut pii = HarburyCoreCounts::default();
-        let mut pli = HarburyCoreCounts::default();
-        let mut plv = HarburyCoreCounts::default();
-        for _ in 0..4 {
-            pil.record(Residue::I.as_u8(), true);
-            pil.record(Residue::L.as_u8(), false);
-
-            pii.record(Residue::I.as_u8(), true);
-            pii.record(Residue::I.as_u8(), false);
-
-            pli.record(Residue::L.as_u8(), true);
-            pli.record(Residue::I.as_u8(), false);
-
-            plv.record(Residue::L.as_u8(), true);
-            plv.record(Residue::V.as_u8(), false);
-        }
-        assert_eq!(pil.classify(), Some(CoiledCoilOligomerState::ParallelDimer));
-        assert_eq!(pii.classify(), Some(CoiledCoilOligomerState::Trimer));
-        assert_eq!(pli.classify(), Some(CoiledCoilOligomerState::Tetramer));
-        assert_eq!(plv.classify(), Some(CoiledCoilOligomerState::Trimer));
-
-        // End-to-end MARCOIL-64 decode check on canonical 33-aa Harbury GCN4-p1 mutant sequences
-        // (RMKQLED|KVEELLS|KNYHLEN|EVARLKK|LVGER with a/d core positions mutated across 4 heptads):
-        let seq_pil = parse_seq("RMKQLEDKIEELLSKIYHLENEIARLKKLIGER");
-        let seq_pii = parse_seq("RMKQIEDKIEEILSKIYHIENEIARIKKLIGER");
-        let seq_pli = parse_seq("RMKQIEDKLEEILSKLYHIENELARIKKLLGER");
-        let seq_plv = parse_seq("RMKQVEDKLEEVLSKLYHVENELARVKKLLGER");
-
-        let classify_seq = |s: &[Residue]| -> Option<CoiledCoilOligomerState> {
-            let mut segs = Vec::new();
-            visit_coiled_coil_segments_residues(s, |seg| segs.push(seg));
-            segs.first().and_then(|seg| seg.oligomer_state)
-        };
-        assert_eq!(
-            classify_seq(&seq_pil),
-            Some(CoiledCoilOligomerState::ParallelDimer)
-        );
-        assert_eq!(
-            classify_seq(&seq_pii),
-            Some(CoiledCoilOligomerState::Trimer)
-        );
-        assert_eq!(
-            classify_seq(&seq_pli),
-            Some(CoiledCoilOligomerState::Tetramer)
-        );
-        assert_eq!(
-            classify_seq(&seq_plv),
-            Some(CoiledCoilOligomerState::Trimer)
-        );
     }
 }

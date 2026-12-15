@@ -6,9 +6,17 @@
 //! - Strict modality isolation and `--msa-only` 0-3D execution,
 //! - Deterministic zero-modality fallback (`BLOSUM62` / `-|len(mut) - len(wt)|`) with explicit
 //!   `fallback_variants` accounting (never evaluating a sequence-blind neural pass),
-//! - Giant-protein (`L > 2048`) windowing preserving exact input CSV row order, strict indel
-//!   edit-span containment, and additive cross-window multi-mutant decomposition
-//!   (`INV-VEP-RUST-GIANT-WINDOW-1`).
+//! ## Score Unit Transparency (`score-dms` vs. `pvault audit`)
+//! * **`score-dms` (`PVVEP07` dual-tower)**: emits cross-gene unit-RMS standardized scores
+//!   ([`VepScoreUnit::CrossGeneUnitRmsZ`]) for direct Spearman/AUROC ranking across `ProteinGym` and
+//!   `ClinVar` cohorts.
+//! * **`score-dms` (`PVVEP01` legacy Potts)**: emits Potts log-energy differences in nats
+//!   ([`VepScoreUnit::LegacyPottsNats`]).
+//! * **`pvault audit` (`ConstructFitnessSummary::delta_e_total`)**: converts the exact same
+//!   underlying tower outputs into calibrated log-odds bits ([`VepScoreUnit::CalibratedLogOddsBits`])
+//!   via the exact affine map `audit_bits = score_dms_z * fused.scale_bits()` (`PVVEP07`) or
+//!   `audit_bits = score_dms_nats * std::f64::consts::LOG2_E` (`PVVEP01`), guaranteeing identical
+//!   within-protein variant ordering (zero silent unit divergence).
 
 use super::scorers::{
     build_giant_indel_windows, find_indel_edit_span, parse_csv_line, parse_mutant_spec,
@@ -40,6 +48,48 @@ use pvault_core::types::Residue;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+
+/// Closed 1-byte score unit discriminator explicitly distinguishing `score-dms` cross-gene
+/// benchmark units from `pvault audit` calibrated bit units (`size_of == 1`, `size_of::<Option<_>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VepScoreUnit {
+    /// `PVVEP07` `score-dms` cross-gene unit-RMS standardized score (`z`; convert to `pvault audit`
+    /// bits via `z * fused.scale_bits()`).
+    CrossGeneUnitRmsZ = 1,
+    /// Legacy `PVVEP01` Potts `score-dms` score in natural log units (`nats`; convert to `pvault
+    /// audit` bits via `nats * LOG2_E`).
+    LegacyPottsNats = 2,
+    /// `pvault audit` calibrated log-odds mutational fitness units (`bits`, `delta_e_total`).
+    CalibratedLogOddsBits = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<VepScoreUnit>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<VepScoreUnit>>() == 1);
+
+impl VepScoreUnit {
+    /// Returns the explicit unit emitted by `score-dms` for `model`.
+    #[inline]
+    #[must_use]
+    pub fn for_score_dms_model(model: &MappedPvvepModel) -> Self {
+        if model.is_v7() {
+            Self::CrossGeneUnitRmsZ
+        } else {
+            Self::LegacyPottsNats
+        }
+    }
+
+    /// Converts a `score-dms` raw score into exact `pvault audit` calibrated log-odds bits.
+    #[inline]
+    #[must_use]
+    pub fn to_audit_calibrated_bits(self, raw_score: f64, pvvep07_scale_bits: f64) -> f64 {
+        match self {
+            Self::CrossGeneUnitRmsZ => raw_score * pvvep07_scale_bits,
+            Self::LegacyPottsNats => raw_score * core::f64::consts::LOG2_E,
+            Self::CalibratedLogOddsBits => raw_score,
+        }
+    }
+}
 
 /// Fixed power-of-two scale factor converting canonical analytical indel bits (`LN_2 * bits`)
 /// into legacy `PVVEP01` Potts nat units (`INV-VEP-INDEL-HYBRID-1`).
@@ -1704,6 +1754,38 @@ mod tests {
             umdi_no_an.to_bits(),
             s_del_expected.to_bits(),
             "PVVEP07 indel dispatch must route directly to UnifiedMdi"
+        );
+    }
+
+    #[test]
+    fn vep_score_unit_exact_affine_parity_with_pvault_audit_bits() {
+        let scale_bits = 1.75_f64;
+        let z_sub = -2.4_f64;
+        let z_indel = -1.85_f64;
+        assert!(
+            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_bits(z_sub, scale_bits)
+                - z_sub * scale_bits)
+                .abs()
+                <= 1e-12
+        );
+        assert!(
+            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_bits(z_indel, scale_bits)
+                - z_indel * scale_bits)
+                .abs()
+                <= 1e-12
+        );
+        let nats = -3.1_f64;
+        assert!(
+            (VepScoreUnit::LegacyPottsNats.to_audit_calibrated_bits(nats, scale_bits)
+                - nats * core::f64::consts::LOG2_E)
+                .abs()
+                <= 1e-12
+        );
+        assert_eq!(
+            VepScoreUnit::CalibratedLogOddsBits
+                .to_audit_calibrated_bits(-4.25, scale_bits)
+                .to_bits(),
+            (-4.25_f64).to_bits()
         );
     }
 }

@@ -28,34 +28,6 @@ pub enum TopologySpanKind {
 const _: () = assert!(core::mem::size_of::<TopologySpanKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TopologySpanKind>>() == 1);
 
-/// Closed 3-variant Harbury et al. (1993) *Science* 262:1401–1407 heptad `a`/`d` `{I, V, L, N}`
-/// packing oligomerization state classification for coiled-coil repeats
-/// (`size_of::<Option<CoiledCoilOligomerState>>() == 1`, `INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum CoiledCoilOligomerState {
-    ParallelDimer = 1,
-    Trimer = 2,
-    Tetramer = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<CoiledCoilOligomerState>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<CoiledCoilOligomerState>>() == 1);
-
-impl CoiledCoilOligomerState {
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ParallelDimer => "parallel_dimer",
-            Self::Trimer => "trimer",
-            Self::Tetramer => "tetramer",
-        }
-    }
-}
-
 /// Maximum un-excluded, non-structured residue micro-gap bridged when coalescing contiguous
 /// intrinsic-disorder regions (`Kabsch & Sander 1983` DSSP `>= 4 aa` minimum secondary-structure
 /// element floor; shared single source of truth across Rust and TypeScript).
@@ -104,11 +76,12 @@ impl DisorderSpanProvenance {
 pub struct TopologySpanDto {
     pub kind: TopologySpanKind,
     pub span: ConstructSpan1,
+    /// Kind-specific detection score (`-ΔG_app` kcal/mol for TM helices, `TOP-IDP25` / `SEG-20`
+    /// propensity for IDRs, or uncalibrated MARCOIL-64 MRF-HMM marginal score for coiled-coils —
+    /// strictly NOT a calibrated probability for `CoiledCoil`; `INV-WD-CC-5`).
     pub peak_score: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<DisorderSpanProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oligomer_state: Option<CoiledCoilOligomerState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heptad_stutters: Option<u8>,
 }
@@ -244,7 +217,6 @@ fn push_or_merge_topology_span_with_gap(
             peak_score: score,
             provenance: (kind == TopologySpanKind::LowComplexityIdr)
                 .then_some(DisorderSpanProvenance::Fallback1d),
-            oligomer_state: None,
             heptad_stutters: None,
         });
     }
@@ -277,7 +249,6 @@ pub(super) fn append_tm_topology_spans(
                 span,
                 peak_score: stability_kcal,
                 provenance: None,
-                oligomer_state: None,
                 heptad_stutters: None,
             });
         }
@@ -376,13 +347,12 @@ pub(super) fn append_coiled_coil_topology_spans(
             return;
         };
         if let Some(span) = ConstructSpan1::from_raw_1based(start_1, end_1.min(seq_len_u16)) {
-            let peak_score = (seg.peak_posterior * 100.0).round() / 100.0;
+            let peak_score = (seg.peak_hmm_score * 100.0).round() / 100.0;
             spans.push(TopologySpanDto {
                 kind: TopologySpanKind::CoiledCoil,
                 span,
                 peak_score,
                 provenance: None,
-                oligomer_state: seg.oligomer_state,
                 heptad_stutters: Some(seg.heptad_stutters),
             });
         }
@@ -725,7 +695,6 @@ fn insert_or_bridge_idr_fragment(
             span,
             peak_score: score.value(),
             provenance: Some(DisorderSpanProvenance::Fallback1d),
-            oligomer_state: None,
             heptad_stutters: None,
         });
         units.push(score.unit());

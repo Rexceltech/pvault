@@ -600,7 +600,6 @@ pub(super) fn topo_span(
         span: cspan(s, e),
         peak_score,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     }
 }

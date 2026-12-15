@@ -233,7 +233,6 @@ fn wave6_p1_4_hydrophobic_patch_6_name_and_membrane_tm_suppression() {
         kind: TopologySpanKind::TransmembraneHelix,
         span: ConstructSpan1::from_raw_1based(26, 46).expect("tm span"),
         peak_score: 0.9,
-        oligomer_state: None,
         heptad_stutters: None,
         provenance: None,
     }];

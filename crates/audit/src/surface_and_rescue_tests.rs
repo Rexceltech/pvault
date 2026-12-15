@@ -332,7 +332,6 @@ fn tm_burial_ca_block_aabb_matches_linear_scan_large_gaps_and_nonfinite() {
         span: ConstructSpan1::from_raw_1based(56, 74).expect("span"),
         peak_score: 1.8,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     };
     let blocks = pvault_3d::state3di::CaBlockAabb::from_points_with(&atoms, |a| a.ca);
@@ -379,7 +378,6 @@ fn tm_burial_ca_block_aabb_preserves_fma_boundary_neighbor_at_threshold() {
         span: ConstructSpan1::from_raw_1based(56, 74).expect("span"),
         peak_score: 1.8,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     };
     let origin = [0.0_f32, 0.0, 0.0];
@@ -557,7 +555,6 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         span: ConstructSpan1::from_raw_1based(1, 20).expect("span"),
         peak_score: 0.9,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     }];
     let mut vep_cache = crate::chain_eval::pvvep::ChainVepCache::default();
@@ -567,9 +564,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
-            explicit_parent_residues: None,
             topology_spans: &idr_spans,
-            labeled_domains: &[],
             domains: &[],
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],
@@ -593,9 +588,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
-            explicit_parent_residues: None,
             topology_spans: &idr_spans,
-            labeled_domains: &[],
             domains: std::slice::from_ref(&dom_exp),
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],
@@ -626,9 +619,7 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         None,
         &SiteTrackInputs {
             construct_residues: &res,
-            explicit_parent_residues: None,
             topology_spans: &idr_spans,
-            labeled_domains: &[],
             domains: std::slice::from_ref(&dom_af),
             verified_3d_cofactors: &[],
             disulfide_bonded_cys_1based: &[],

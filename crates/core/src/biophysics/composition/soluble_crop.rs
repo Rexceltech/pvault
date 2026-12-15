@@ -11,9 +11,9 @@ use super::super::developability::{
 };
 use super::topology::SignalPeptideOverride;
 use super::topology_spans::{
-    CoiledCoilOligomerState, IDR_UNION_GAP_BRIDGE_RESIDUES, MatureChainIdrScanCtx,
-    ResidueSpan1Based, TopologySpanDto, TopologySpanKind, append_coiled_coil_topology_spans,
-    append_idr_propensity_topology_spans, append_seg_idr_topology_spans, append_tm_topology_spans,
+    IDR_UNION_GAP_BRIDGE_RESIDUES, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
+    TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
+    append_seg_idr_topology_spans, append_tm_topology_spans,
     trim_coiled_coil_terminal_pg_overhangs,
 };
 use crate::types::{ConstructPos1, ConstructSpan1};
@@ -866,7 +866,6 @@ fn collect_construct_topology_spans_and_anchors(
             span: sp_span,
             peak_score: f32::from(sp_end),
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         });
     }
@@ -1039,18 +1038,14 @@ impl<'a> CoreCropWindowState<'a> {
                 self.crop_bounds.end_pos = cc_end;
             }
             if cc_start >= self.crop_bounds.start_pos && cc_end <= self.crop_bounds.end_pos {
-                let olig = cc
-                    .oligomer_state
-                    .unwrap_or(CoiledCoilOligomerState::ParallelDimer)
-                    .as_str();
                 let stutters = cc.heptad_stutters.unwrap_or(0);
                 if stutters > 0 {
                     self.rationale.push(format!(
-                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end}, {olig}, {stutters} heptad stutter shift(s))"
+                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end}, {stutters} heptad stutter shift(s))"
                     ));
                 } else {
                     self.rationale.push(format!(
-                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end}, {olig})"
+                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end})"
                     ));
                 }
             }
@@ -1539,7 +1534,6 @@ fn evaluate_cassette_core_topology(
             kind: TopologySpanKind::SignalPeptide,
             span: sp_s1,
             peak_score: f32::from(sp.len()),
-            oligomer_state: None,
             heptad_stutters: None,
             provenance: None,
         });
@@ -2277,7 +2271,6 @@ mod tests {
             span: tm_span,
             peak_score: 3.5,
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         }];
         let crop = compute_soluble_core_crop_with_request(
@@ -2305,7 +2298,6 @@ mod tests {
             span: ConstructSpan1::from_raw_1based(start, end).expect("tm span"),
             peak_score,
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         }
     }
@@ -2413,7 +2405,6 @@ mod tests {
             span: ConstructSpan1::from_raw_1based(1, len_u16).expect("full span"),
             peak_score: 1.0,
             provenance: None,
-            oligomer_state: None,
             heptad_stutters: None,
         }];
         let dto = finalize_soluble_core_crop_dto(
@@ -2448,7 +2439,6 @@ mod tests {
                 span: ConstructSpan1::from_raw_1based(1, 24).expect("sp"),
                 peak_score: 0.99,
                 provenance: None,
-                oligomer_state: None,
                 heptad_stutters: None,
             },
             make_tm_span(309, 332, 3.2),
@@ -2457,7 +2447,6 @@ mod tests {
                 span: ConstructSpan1::from_raw_1based(340, 363).expect("idr"),
                 peak_score: 0.35,
                 provenance: Some(crate::biophysics::DisorderSpanProvenance::Confirmed3d),
-                oligomer_state: None,
                 heptad_stutters: None,
             },
         ];

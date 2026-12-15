@@ -577,10 +577,6 @@ pub(crate) enum FitnessEvalOutcome {
         unscored_positions: Vec<ConstructPos1>,
         reference: ReferenceAnchor,
     },
-    /// All mutated sites disrupt a covalent PTM chromophore triad (`PF01353` `[STG]YG`) under
-    /// `Pvvep3dOnly` (no Evo/MSA available), so 3D abstention fails closed without fabricating
-    /// a `composite_score` from the rejected apo-barrel 3D score (`INV-W11B-GFP-TRIAD-GUARD-4`).
-    AbstainedCovalentPtmGap3dOnly { reference: ReferenceAnchor },
     #[default]
     NotApplicable,
 }
@@ -655,7 +651,6 @@ impl FitnessEvalOutcome {
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchoredOrtholog { .. }
             | Self::AbstainedParentMutationsOutsideDomain { .. }
-            | Self::AbstainedCovalentPtmGap3dOnly { .. }
             | Self::NotApplicable => None,
         }
     }

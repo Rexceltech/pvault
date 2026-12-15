@@ -3,8 +3,8 @@
 //! Replaces ad-hoc rule cascades with exact, zero-I/O, `wasm32`-clean log-odds Bayesian fusion
 //! and Chow (1970) / Berger (1985) cost-ratio decision tiers (`ConfidentNegative`,
 //! `AmbiguousAbstain`, `ConfidentPositive`):
-//! 1. [`fuse_n_term_sp_vs_tm1`]: 3-class softmax fusion of [`SignalPeptideHmmPosterior`] +
-//!    damped Hessa TM1 $\Delta G_{\text{app}}$ (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+//! 1. [`fuse_n_term_sp_vs_tm1`]: 3-class softmax evaluation of [`SignalPeptideHmmPosterior`]
+//!    (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, `INV-WD-BAYES-4`).
 //! 2. [`fuse_single_tm_helix_posterior`], [`fuse_tm_helix_and_loop_sidedness`], and
 //!    [`fuse_tm_helix_and_loop_sidedness_into`]: per-helix Hessa $\Delta G_{\text{app}}$ +
 //!    globular Pfam/3D domain prior + 3D membrane-slab corroboration + exact `f64` log-domain
@@ -16,11 +16,11 @@ use super::bayesian_luts::{
     CALIB_SP_VS_TM1_OOF_BRIER, CALIB_SP_VS_TM1_OOF_ECE, CALIB_SP_VS_TM1_TEMP,
     CALIB_TM_HELIX_1D_OOF_BRIER, CALIB_TM_HELIX_1D_OOF_ECE, CALIB_TM_HELIX_1D_TEMP,
     CHOW_CONFIDENT_NEGATIVE_MAX_F64, CHOW_HIGH_FP_POSITIVE_MIN_F64,
-    CHOW_LOW_COST_INFO_POSITIVE_MIN_F64, HESSA_TM1_DAMPING_LAMBDA, HESSA_TM1_LLR_CLAMP,
-    LOOP0_SP_ESCAPE_EPS, TM_3D_SLAB_CORROBORATED_LLR, TM_3D_SLAB_DISPROVED_LLR,
-    TM_DOMAIN_GLOBULAR_3D_LLR, TM_DOMAIN_GLOBULAR_BOTH_LLR, TM_DOMAIN_GLOBULAR_PFAM_LLR,
-    TM_HESSA_LLR_CLAMP, TM_MULTIPASS_COOP_LLR, TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON,
-    VON_HEIJNE_KR_LN_POS, VON_HEIJNE_KR_LOOP_LLR_CLAMP,
+    CHOW_LOW_COST_INFO_POSITIVE_MIN_F64, LOOP0_SP_ESCAPE_EPS, TM_3D_SLAB_CORROBORATED_LLR,
+    TM_3D_SLAB_DISPROVED_LLR, TM_DOMAIN_GLOBULAR_3D_LLR, TM_DOMAIN_GLOBULAR_BOTH_LLR,
+    TM_DOMAIN_GLOBULAR_PFAM_LLR, TM_HESSA_LLR_CLAMP, TM_MULTIPASS_COOP_LLR,
+    TYPE_IV_TAIL_ANCHOR_LLR, VON_HEIJNE_KR_LN_NON, VON_HEIJNE_KR_LN_POS,
+    VON_HEIJNE_KR_LOOP_LLR_CLAMP,
 };
 pub use super::bayesian_luts::{
     CALIBRATION_ECE_EXPOSURE_CEILING, CHOW_CONFIDENT_NEGATIVE_MAX, CHOW_HIGH_FP_POSITIVE_MIN,
@@ -81,7 +81,6 @@ const _: () = assert!(core::mem::size_of::<Option<DecisionCostProfile>>() == 1);
 pub enum EvidenceTermKind {
     Prior = 1,
     SignalPHmm = 2,
-    HessaTm1DeltaG = 3,
     HessaHelixDeltaG = 4,
     GlobularDomainPrior = 5,
     Membrane3dSlab = 6,
@@ -91,17 +90,6 @@ pub enum EvidenceTermKind {
     TailAnchoredPrior = 10,
     ForwardTopologyMessage = 11,
     BackwardTopologyMessage = 12,
-    NglycSequonPrior = 13,
-    NglycInhibitoryX = 14,
-    NglycCtermStt3aEscape = 15,
-    Nglyc3dHseUpBurial = 16,
-    Nglyc3dLocalFold = 17,
-    Nglyc3dDisulfideProximity = 18,
-    InvalidSequonMotif = 19,
-    PfamEmpiricalBayesPrior = 20,
-    ApoDonorShell3dGeometry = 21,
-    PdbHoloHomologEvidence = 22,
-    ExperimentalApoNegativeEvidence = 23,
     /// Auxiliary AFDB 3D membrane-bundle slab / lipid-belt corroboration outside the primary
     /// experimental template (`A9 #1`, e.g., `CYP3A4 P08684` `1TQN_A` unmodeled `1..27`).
     AfdbMembrane3dSlab = 24,
@@ -467,11 +455,11 @@ impl NtermTopologyEvidence {
     }
 }
 
-/// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`] (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// Cohesive input struct for [`fuse_n_term_sp_vs_tm1`] (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`,
+/// `INV-WD-BAYES-4`: pure SignalP-HMM simplex without double-counted Hessa TM1 LLR).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct NTermSpVsTm1Input {
     pub hmm: SignalPeptideHmmPosterior,
-    pub hessa_tm1_dg_kcal: Option<f32>,
     pub cost_profile: DecisionCostProfile,
 }
 
@@ -791,8 +779,8 @@ fn sanitize_hmm_simplex_to_log_odds(hmm: &SignalPeptideHmmPosterior) -> (f64, f6
     ((sp_s / bg_s).ln(), (tm1_s / bg_s).ln(), false)
 }
 
-/// Fuses 3-state SignalP-HMM posteriors + damped Hessa TM1 $\Delta G_{\text{app}}$ via exact
-/// 3-class softmax over BG-referenced log-odds (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
+/// Evaluates 3-state SignalP-HMM posteriors via exact 3-class softmax over BG-referenced
+/// log-odds (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, `INV-WD-BAYES-4`).
 #[must_use]
 pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior {
     let (eta_sp_0, eta_tm1_0, hmm_non_finite) = sanitize_hmm_simplex_to_log_odds(&input.hmm);
@@ -803,18 +791,9 @@ pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior 
     tm1_trail.push(EvidenceTermKind::SignalPHmm, eta_tm1_0);
 
     let eta_sp = eta_sp_0;
-    let mut eta_tm1 = eta_tm1_0;
+    let eta_tm1 = eta_tm1_0;
 
     let map_cleavage_pos = input.hmm.map_cleavage_pos;
-
-    if let Some(dg_f32) = input.hessa_tm1_dg_kcal
-        && dg_f32.is_finite()
-    {
-        let llr_tm1 = (-HESSA_TM1_DAMPING_LAMBDA * f64::from(dg_f32) / HESSA_RT_KCAL_PER_MOL)
-            .clamp(-HESSA_TM1_LLR_CLAMP, HESSA_TM1_LLR_CLAMP);
-        tm1_trail.push(EvidenceTermKind::HessaTm1DeltaG, llr_tm1);
-        eta_tm1 += llr_tm1;
-    }
 
     // Overflow-proof Guo et al. (2017) 3-class multiclass temperature-scaled softmax over
     // (eta_sp / T, eta_tm1 / T, 0.0) using the single MODEL_CALIBRATION_POLICIES[SpVsTm1] SSOT
@@ -1499,7 +1478,6 @@ const fn evidence_kind_wire_source_and_detail(
     match kind {
         EvidenceTermKind::Prior => ("prior", "Proteome baseline prior"),
         EvidenceTermKind::SignalPHmm => ("signalp_hmm", "SignalP-HMM N-terminal leader log-odds"),
-        EvidenceTermKind::HessaTm1DeltaG => ("hessa_tm1_dg", "Hessa TM1 N-terminal anchor ΔG_app"),
         EvidenceTermKind::HessaHelixDeltaG => ("hessa_dg_app", "Hessa Sec61 insertion ΔG_app"),
         EvidenceTermKind::GlobularDomainPrior => {
             ("globular_domain", "Globular Pfam/3D fold disproof")
@@ -1530,40 +1508,6 @@ const fn evidence_kind_wire_source_and_detail(
         EvidenceTermKind::BackwardTopologyMessage => {
             ("bp_backward", "Backward loop-sidedness BP message")
         }
-        EvidenceTermKind::NglycSequonPrior => {
-            ("nglyc_sequon_prior", "Gavel-von Heijne N-X-T/S OST prior")
-        }
-        EvidenceTermKind::NglycInhibitoryX => {
-            ("nglyc_inhibitory_x", "Shakin-Eshleman inhibitory X residue")
-        }
-        EvidenceTermKind::NglycCtermStt3aEscape => {
-            ("nglyc_cterm_stt3a", "Shrimal C-terminal STT3A skip window")
-        }
-        EvidenceTermKind::Nglyc3dHseUpBurial => {
-            ("nglyc_3d_burial", "Petrescu 3D HSE-up steric exposure")
-        }
-        EvidenceTermKind::Nglyc3dLocalFold => {
-            ("nglyc_3d_fold", "3D coil/turn vs. rigid SS-core fold")
-        }
-        EvidenceTermKind::Nglyc3dDisulfideProximity => (
-            "nglyc_3d_disulfide",
-            "Covalent 3D disulfide steric competition",
-        ),
-        EvidenceTermKind::InvalidSequonMotif => ("invalid_sequon", "Non-canonical sequon motif"),
-        EvidenceTermKind::PfamEmpiricalBayesPrior => {
-            ("pfam_eb_prior", "Empirical Bayes Pfam cofactor prior")
-        }
-        EvidenceTermKind::ApoDonorShell3dGeometry => (
-            "apo_donor_shell_3d_geometry",
-            "Apo donor-shell 3D coordination geometry",
-        ),
-        EvidenceTermKind::PdbHoloHomologEvidence => {
-            ("pdb_holo", "3D experimental holo-PDB homolog evidence")
-        }
-        EvidenceTermKind::ExperimentalApoNegativeEvidence => (
-            "exp_apo_negative",
-            "Full-coverage experimental apo-PDB negative evidence",
-        ),
         EvidenceTermKind::Pvtopo01V2Crf => (
             "pvtopo01_v2",
             "PVTOPO01 v2 calibrated CRF N-terminal marginal",
@@ -1836,24 +1780,23 @@ mod tests {
 
     #[test]
     fn fuse_n_term_sp_vs_tm1_additivity_monotonicity_and_nan_safety() {
-        // 1. Exact log-odds additivity & simplex sum == 1.0 (pure 1D physical evidence only)
+        // 1. Exact log-odds additivity & simplex sum == 1.0 (pure SignalP-HMM simplex; INV-WD-BAYES-4)
         let post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.75, 0.15, Some(22)),
-            hessa_tm1_dg_kcal: Some(-1.8),
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert!((post.sp_evidence_terms.sum_log_odds() - post.sp_bg_log_odds).abs() <= 1e-5);
         assert!((post.tm1_evidence_terms.sum_log_odds() - post.tm1_bg_log_odds).abs() <= 1e-5);
         assert!((post.p_sp + post.p_tm1_anchor + post.p_cytosolic - 1.0).abs() <= 1e-5);
         assert_eq!(post.sp_evidence_terms.len(), 1);
+        assert_eq!(post.tm1_evidence_terms.len(), 1);
         assert_eq!(post.map_cleavage_pos, Some(22));
 
-        // 2. Monotonicity in hessa_tm1_dg_kcal (more negative => higher p_tm1_anchor)
+        // 2. Monotonicity in SignalP-HMM p_tm1_anchor (higher p_tm1 => higher fused p_tm1_anchor)
         let mut prev_tm1 = 0.0_f32;
-        for dg in [4.0_f32, 2.0, 0.0, -1.5, -3.0, -5.0] {
+        for p_tm1 in [0.02_f32, 0.10, 0.25, 0.50, 0.75, 0.90] {
             let r = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
-                hmm: hmm_with(0.30, 0.30, Some(20)),
-                hessa_tm1_dg_kcal: Some(dg),
+                hmm: hmm_with(0.05, p_tm1, Some(20)),
                 cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
             });
             assert!(r.p_tm1_anchor >= prev_tm1 - 1e-6);
@@ -1867,7 +1810,6 @@ mod tests {
         ] {
             let nan_res = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
                 hmm: hmm_with(f32::NAN, f32::INFINITY, None),
-                hessa_tm1_dg_kcal: Some(f32::NAN),
                 cost_profile: profile,
             });
             assert_eq!(nan_res.sp_tier, BayesianDecisionTier::AmbiguousAbstain);
@@ -1879,7 +1821,6 @@ mod tests {
 
         let oos = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.8, 0.8, None),
-            hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert!((oos.p_sp + oos.p_tm1_anchor + oos.p_cytosolic - 1.0).abs() <= 1e-5);
@@ -2317,7 +2258,6 @@ mod tests {
     fn five_family_projection_helpers_enforce_exposure_abstention_and_sign_orientation() {
         let sp_post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.92, 0.03, Some(22)),
-            hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         let sp_present = project_sp_vs_tm1_diagnostic_evidence(&sp_post, false);
@@ -2326,7 +2266,6 @@ mod tests {
 
         let no_sp_post = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.02, 0.05, None),
-            hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         let sp_absent = project_sp_vs_tm1_diagnostic_evidence(&no_sp_post, true);
@@ -2492,7 +2431,6 @@ mod tests {
         //    project_sp_vs_tm1_diagnostic_evidence bit-for-bit across Chow boundaries.
         let borderline = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.50, 0.24, Some(22)),
-            hessa_tm1_dg_kcal: None,
             cost_profile: DecisionCostProfile::LowCostInfoHint,
         });
         let wire_sp = project_sp_vs_tm1_diagnostic_evidence(&borderline, false);

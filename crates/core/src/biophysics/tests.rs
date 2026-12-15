@@ -887,8 +887,8 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
         Some(33)
     );
 
-    // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
-    let n_anchor = parse_seq("MKKILVAFILVAFILVAFILVAFVVDDDDDKKKKKEEEEERRRRR");
+    // 2. N-terminal TM anchor (22-aa hydrophobic stretch without (-3,-1) small-neutral cleavage):
+    let n_anchor = parse_seq("MKKILVLFILVLFILVLFILVLFLLDDDDDKKKKKEEEEERRRRR");
     assert_eq!(signal_peptide_cleavage_pos(full(&n_anchor)), None);
     assert_eq!(count_tm_helices_19(full(&n_anchor)), 1);
 
@@ -1061,42 +1061,30 @@ fn test_harbury_oligomer_stutter_and_idr_retention() {
         .iter()
         .find(|s| s.kind == TopologySpanKind::CoiledCoil)
         .expect("expected CoiledCoil span on dimer_seq");
-    assert_eq!(
-        dimer_cc.oligomer_state,
-        Some(CoiledCoilOligomerState::ParallelDimer)
-    );
     assert_eq!(dimer_cc.heptad_stutters, Some(0));
 
-    // Trimer: I at both a and d ((IEKIKKE)_4)
+    // Coiled-coil span detection on I/I and L/I heptads (Harbury oligomer classification retired; INV-WD-CC-5)
     let trimer_seq = parse_seq("IEKIKKEIEKIKKEIEKIKKEIEKIKKE");
     let trimer_crop =
         compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&trimer_seq));
-    let trimer_cc = trimer_crop
-        .topology_spans
-        .iter()
-        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
-        .expect("expected CoiledCoil span on trimer_seq");
-    assert_eq!(
-        trimer_cc.oligomer_state,
-        Some(CoiledCoilOligomerState::Trimer)
+    assert!(
+        trimer_crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::CoiledCoil)
     );
 
-    // Tetramer: L at a, I at d ((LEKIKKE)_4)
     let tetramer_seq = parse_seq("LEKIKKELEKIKKELEKIKKELEKIKKE");
     let tetramer_crop =
         compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&tetramer_seq));
-    let tetramer_cc = tetramer_crop
-        .topology_spans
-        .iter()
-        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
-        .expect("expected CoiledCoil span on tetramer_seq");
-    assert_eq!(
-        tetramer_cc.oligomer_state,
-        Some(CoiledCoilOligomerState::Tetramer)
+    assert!(
+        tetramer_crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::CoiledCoil)
     );
 
-    // 5. Internal +4 heptad stutter shift detection (`heptad_stutters >= 1`) & phase-aware
-    // oligomer state preservation when post-stutter segment is longer than pre-stutter segment:
+    // 5. Internal +4 heptad stutter shift detection (`heptad_stutters >= 1`):
     // 4 heptads of IEKLKKE + 4-residue stutter insert (IEKL) + 6 heptads of IEKLKKE
     let stutter_seq =
         parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
@@ -1111,10 +1099,6 @@ fn test_harbury_oligomer_stutter_and_idr_retention() {
         stutter_cc.heptad_stutters.unwrap_or(0) >= 1,
         "expected >= 1 heptad stutter shift, got {:?}",
         stutter_cc.heptad_stutters
-    );
-    assert_eq!(
-        stutter_cc.oligomer_state,
-        Some(CoiledCoilOligomerState::ParallelDimer)
     );
 
     // 6. Universal 1D IDR Abstention + Coiled-Coil retention (`INV-CC-SOLUBLE-CORE-PROTECT-3`):
@@ -2302,7 +2286,6 @@ fn test_soluble_core_crop_contiguous_idr_union_is_permutation_invariant() {
         kind: TopologySpanKind::LowComplexityIdr,
         span: s1(start, end),
         peak_score: 1.0,
-        oligomer_state: None,
         heptad_stutters: None,
         provenance: Some(prov),
     };
@@ -2328,7 +2311,6 @@ fn test_soluble_core_crop_contiguous_idr_union_is_permutation_invariant() {
             kind: TopologySpanKind::CoiledCoil,
             span: s1(130, 190),
             peak_score: 0.9,
-            oligomer_state: None,
             heptad_stutters: None,
             provenance: None,
         },
@@ -2465,7 +2447,6 @@ fn test_wave_a1_membrane_tm_crop_preservation_and_positive_inside_topology() {
         kind: TopologySpanKind::TransmembraneHelix,
         span: ConstructSpan1::from_raw_1based(s, e).expect("tm span"),
         peak_score: 2.0,
-        oligomer_state: None,
         heptad_stutters: None,
         provenance: None,
     };
@@ -2828,10 +2809,6 @@ fn test_coiled_coil_21_to_28_transition_after_proline_preserves_prefix_and_harbu
         cc.span.end_1based() >= 38,
         "windowless HMM coiled-coil span must extend across the heptad core up to the C-terminal Gly cap (got end={})",
         cc.span.end_1based()
-    );
-    assert!(
-        cc.oligomer_state.is_some(),
-        "merged coiled-coil span must retain Harbury oligomerization classification"
     );
 }
 

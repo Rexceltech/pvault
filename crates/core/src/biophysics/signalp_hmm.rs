@@ -513,22 +513,6 @@ pub fn evaluate_signal_peptide_hmm_codes(
     )
 }
 
-/// Post-HMM low-complexity poly-Ala applicability guard (`INV-T1-9`): minimum contiguous Ala run
-/// length inside `codes[1..cleave_pos1]` that triggers bulky-hydrophobic core verification.
-const POLY_ALA_SP_GUARD_MIN_RUN: u8 = 6;
-/// Maximum bulky hydrophobic residue count (`{F, I, L, M, V, W}`) inside `codes[1..cleave_pos1]`
-/// below which a `>= 6`-Ala run is rejected as a non-SRP low-complexity poly-Ala tract lacking a
-/// genuine bulky hydrophobic `h`-region (von Heijne, 1985; `INV-T1-9`).
-const POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC: u8 = 4;
-/// Bitmask over 5-bit `Residue` codes for bulky hydrophobic aliphatic/aromatic sidechains
-/// (`{F, I, L, M, V, W}`) required in genuine Sec/SPI h-regions (von Heijne, 1985; `INV-T1-9`).
-const POLY_ALA_BULKY_HYDROPHOBIC_MASK: u32 = (1u32 << crate::types::Residue::F.as_u8())
-    | (1u32 << crate::types::Residue::I.as_u8())
-    | (1u32 << crate::types::Residue::L.as_u8())
-    | (1u32 << crate::types::Residue::M.as_u8())
-    | (1u32 << crate::types::Residue::V.as_u8())
-    | (1u32 << crate::types::Residue::W.as_u8());
-
 /// Minimum 1-based lipobox `+1` Cys position for prokaryotic `Sec/SPII` (`LspA`) lipobox guard
 /// (`PROSITE PS51257` / Juncker et al., 2003 `LipoP`).
 const LIPOBOX_MIN_CYS_POS1: usize = 15;
@@ -554,8 +538,13 @@ const LIPOBOX_ACIDIC_MASK: u32 =
     (1u32 << crate::types::Residue::D.as_u8()) | (1u32 << crate::types::Residue::E.as_u8());
 const LIPOBOX_H_FORBIDDEN_MASK: u32 =
     LIPOBOX_BASIC_MASK | LIPOBOX_ACIDIC_MASK | (1u32 << crate::types::Residue::P.as_u8());
-const LIPOBOX_H_STRONG_HYDRO_MASK: u32 =
-    POLY_ALA_BULKY_HYDROPHOBIC_MASK | (1u32 << crate::types::Residue::A.as_u8());
+const LIPOBOX_H_STRONG_HYDRO_MASK: u32 = (1u32 << crate::types::Residue::A.as_u8())
+    | (1u32 << crate::types::Residue::F.as_u8())
+    | (1u32 << crate::types::Residue::I.as_u8())
+    | (1u32 << crate::types::Residue::L.as_u8())
+    | (1u32 << crate::types::Residue::M.as_u8())
+    | (1u32 << crate::types::Residue::V.as_u8())
+    | (1u32 << crate::types::Residue::W.as_u8());
 /// Minimum mean Kyte–Doolittle hydropathy (`* 10` = `16`, i.e., `>= +1.60`) in the uncharged
 /// prokaryotic `h`-region preceding a `Sec/SPII` lipobox (`PROSITE PS51257` / `LipoP`).
 const LIPOBOX_H_MIN_KD_TENTHS_PER_RES: i32 = 16;
@@ -759,9 +748,6 @@ fn eval_hmm_prefix_codes(
     let mut sp = SpBranchState::new();
     let mut tm1 = Tm1BranchState::new();
     let mut site_mass = [0.0_f64; SIGNALP_HMM_MAX_CLEAVAGE_POS + 1];
-    let mut cur_ala_run: u8 = 0;
-    let mut max_ala_run: u8 = 0;
-    let mut bulky_hydrophobic_count: u8 = 0;
     // Block Sec/SPI cleavage inside or downstream of a prokaryotic Sec/SPII lipobox
     // `[LVI][ASTVI][GAS]C` (`cys_pos1 - 3 ..= lim`) strictly when `lipobox_guard` is enabled
     // (`INV-TRUST-REDOX-LIPOBOX-TIER3-1`, `INV-W1C-LIPOBOX-KINGDOM-4`).
@@ -773,15 +759,6 @@ fn eval_hmm_prefix_codes(
 
     for t in 1..lim {
         let cd = usize::from(codes[t] & 0x1F);
-        if cd == usize::from(crate::types::Residue::A.as_u8()) {
-            cur_ala_run = cur_ala_run.saturating_add(1);
-            max_ala_run = max_ala_run.max(cur_ala_run);
-        } else {
-            cur_ala_run = 0;
-        }
-        if ((POLY_ALA_BULKY_HYDROPHOBIC_MASK >> cd) & 1) != 0 {
-            bulky_hydrophobic_count = bulky_hydrophobic_count.saturating_add(1);
-        }
 
         let c_m1 = sp.step(t, cd);
         tm1.step(t, cd);
@@ -802,10 +779,7 @@ fn eval_hmm_prefix_codes(
             if mass > 0.0 && mass.is_finite() {
                 z_sp_full += mass;
             }
-            if (max_ala_run >= POLY_ALA_SP_GUARD_MIN_RUN
-                && bulky_hydrophobic_count <= POLY_ALA_SP_GUARD_MAX_BULKY_HYDROPHOBIC)
-                || lipobox_cut_block_from.is_some_and(|blk| cleave_pos1 >= blk)
-            {
+            if lipobox_cut_block_from.is_some_and(|blk| cleave_pos1 >= blk) {
                 site_mass[cleave_pos1] = 0.0;
                 continue;
             }
@@ -1309,26 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn gpx1_poly_ala_guard_suppresses_cytosolic_fp_without_hurting_true_sp() {
-        // Human GPX1 (P07203): cytosolic selenoprotein with N-terminal poly-Ala tract (`A7`)
-        // and only 1 bulky hydrophobic residue (`L6`) before cleavage candidate 15 (`INV-T1-6`).
-        let gpx1 = "MCAARLAAAAAAAQSVYAFSARPLAGGEPVSLGSLRGKVLLIENVASLUGTTVRDYTQMNELQRRLGPRGLVVLGFPCNQFGHQENAKNEEILNSLKYVRPGGGFEPNFMLFEKCEVNGAGAHPLFAFLREALPAPSDDATALMTDPKLITWSPVCRNDVAWNFEKFLVGPDGVPLRRYSRRFQTIDIEPDIEALLSQGPSCA";
-        let gpx1_res: Vec<Residue> = gpx1.bytes().filter_map(Residue::from_ascii).collect();
-        let post_gpx1 = evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&gpx1_res));
-        assert!(
-            post_gpx1.p_sp < 0.15,
-            "GPX1 N-terminal poly-Ala leader must not trigger Sec/SPI FP, got p_sp={}",
-            post_gpx1.p_sp
-        );
-        // Initiator-Met invariance: stripping M1 must still guard the poly-Ala leader identically.
-        let post_gpx1_no_m1 =
-            evaluate_signal_peptide_hmm(PolypeptideSlice::full_length(&gpx1_res[1..]));
-        assert!(
-            post_gpx1_no_m1.p_sp < 0.15,
-            "GPX1 without initiator Met1 must still suppress poly-Ala FP, got p_sp={}",
-            post_gpx1_no_m1.p_sp
-        );
-
+    fn canonical_tem1_sp_remains_high_confidence_without_single_protein_poly_ala_carveout() {
         // True Sec/SPI signal peptide (TEM-1 beta-lactamase, P62593): rich bulky hydrophobic h-core.
         let tem1 = "MSIQHFRVALIPFFAAFCLPVFAHPETLVKVKDAEDQLGARVGYIELDLNSGKILESFRPEERFPMMSTFKVLLCGAVLSRVDAGQEQLGRRIHYSQNDLVEYSPVTEKHLTDGMTVRELCSAAITMSDNTAANLLLTTIGGPKELTAFLHNMGDHVTRLDRWEPELNEAIPNDERDTTMPAAMATTLRKLLTGELLTLASRQQLIDWMEADKVAGPLLRSALPAGWFIADKSGAGERGSRGIIAALGPDGKPSRIVVIYTTGSQATMDERNRQIAEIGASLIKHW";
         let tem1_res: Vec<Residue> = tem1.bytes().filter_map(Residue::from_ascii).collect();

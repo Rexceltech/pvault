@@ -1611,6 +1611,7 @@ fn compute_cofactor_blind_atom_mask<S: VaultStorage>(
                 .as_ref()
                 .map(|m| m.motif_binuclear_ligand_mask.as_slice()),
             apo_metal_trilateration_mode,
+            sap_mode: pvault_3d::SapComputeMode::Disabled,
             ..pvault_3d::HseSapInput::new(&p3d.atoms0)
         });
     let mut mask = vec![false; n];

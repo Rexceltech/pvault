@@ -1,6 +1,6 @@
 //! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$),
 //! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
-//! `SAP-8Å` backbone `HSE-up` hydrophobic-exposure proxy (inspired by Chennamsetty et al., 2009),
+//! Canonical Chennamsetty et al. (2009) all-atom Shrake–Rupley (1973) `SAP-8Å`,
 //! 3D Cysteine Disulfide vs. Exposed Free-Thiol (`-SH`) & Metal Coordination Audit
 //! (`INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WAVE3-METAL-COORD-3D-1`).
 //!
@@ -26,6 +26,7 @@ mod holo_metal_sg;
 mod interchain_disulfide;
 mod quality;
 mod sap_electrostatics;
+mod shrake_rupley;
 #[cfg(test)]
 mod tests;
 mod thiolate_cluster;
@@ -82,8 +83,8 @@ pub use self::dto::{
     MSA_METAL_CONSERVATION_MIN_COL_MEFF, MSA_METAL_CONSERVATION_MIN_COL_OCC,
     MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
     PerResidue3dQuality, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
-    SURFACE_LIABILITY_HSE_UP_MAX, SpatialConservationSummaryDto, SpatialConservationTier,
-    compute_experimental_bfactor_z_scores, truncate_cys_audit_lists,
+    SURFACE_LIABILITY_HSE_UP_MAX, SapComputeMode, SpatialConservationSummaryDto,
+    SpatialConservationTier, compute_experimental_bfactor_z_scores, truncate_cys_audit_lists,
 };
 pub use self::excised_disulfide::{
     BrokenDisulfideCause, BrokenNativeDisulfidePartner, ExcisedDisulfidePartnerInput,
@@ -121,8 +122,9 @@ pub use self::quality::{
     smooth_predicted_plddt_modeled_mask,
 };
 pub use self::sap_electrostatics::{
-    EXTREME_SAP_8A_WARNING_THRESHOLD, SapGlobularStatus, SurfaceSapProfile,
-    compute_surface_sap_profile, mark_interchain_3d_interface_pair,
+    AllAtomChainInput, AllAtomComplexSap, CysRedoxProfile, SapGlobularStatus, SapRadiusMode,
+    SurfaceSapProfile, compute_all_atom_sap_complex, compute_cys_redox_profile,
+    compute_surface_sap_profile, gly_x_gly_sidechain_saa_ref_a2, mark_interchain_3d_interface_pair,
 };
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,

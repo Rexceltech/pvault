@@ -27,7 +27,7 @@ pub mod wire;
 pub use biophysics::{
     AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, BiophysicsMetric, BiophysicsSummaryDto,
     COILED_COIL_MIN_REPEAT_STEP, COILED_COIL_SHORT_WINDOW, COILED_COIL_WINDOW,
-    CoiledCoilOligomerState, CompiledBiophysPredicate, ConstructTopologyMetrics, CoreAnchorKind,
+    CompiledBiophysPredicate, ConstructTopologyMetrics, CoreAnchorKind,
     DEFAULT_TERMINAL_WINDOW_LEN, DIWV, GURUPRASAD_DIWV_1990, HESSA_TM_COOP_THRESHOLD_MCAL,
     HESSA_TM_INIT_THRESHOLD_MCAL, HESSA_TM_MAX_LEN, HESSA_TM_MIN_LEN, KYTE_DOOLITTLE_HYDROPATHY,
     KYTE_DOOLITTLE_TM_WINDOW, LOW_COMPLEXITY_SHANNON_ENTROPY_MIN_BITS, LinearPiPredicate,

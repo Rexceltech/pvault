@@ -793,7 +793,6 @@ fn wave9b_a6_disulfide_flanking_deletion_and_pure_chromophore_sub() {
         &mut sum_pure,
         &mut verdict_pure,
     );
-    assert_eq!(sum_pure.struct3d_delta_e, None);
     assert_eq!(
         sum_pure.effect_class,
         Some(MutationalEffectClass::CovalentPtmGap)

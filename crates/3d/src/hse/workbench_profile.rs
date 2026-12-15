@@ -8,14 +8,14 @@
 
 use super::cys_metal::audit_3d_cysteines;
 use super::dto::{
-    CysRedoxState, HotspotQuadrant, HotspotQuadrantCounts, HseSapInput, MAX_REPORTED_HOTSPOTS,
+    HotspotQuadrant, HotspotQuadrantCounts, HseSapInput, MAX_REPORTED_HOTSPOTS, SapComputeMode,
     SpatialConservationTier,
 };
 use super::exposure::{
     EntropyMappingBuffer, accumulate_entropy_8a_pair, accumulate_hse_with_hook, build_hse_frames,
     init_entropy_mapping_with_mask, resolve_residue_entropies,
 };
-use super::sap_electrostatics::{compute_sap_surface_only, exposed_hydro_for_residue};
+use super::sap_electrostatics::compute_sap_surface_only;
 use crate::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::KYTE_DOOLITTLE_HYDROPATHY;
 use pvault_core::types::Residue;
@@ -116,6 +116,8 @@ pub struct WorkbenchSpatialProfileInput<'a> {
     pub residue_to_msa_col: Option<&'a [Option<u16>]>,
     /// Optional per-residue mutational sensitivity $\Delta E$ (`PVEP` or log-odds proxy).
     pub dms_scores: Option<&'a [f32]>,
+    /// Opt-in gate controlling whether canonical all-atom Shrake–Rupley `SAP-8Å` runs (`INV-WD-SAP-1`).
+    pub sap_mode: SapComputeMode,
 }
 
 impl<'a> WorkbenchSpatialProfileInput<'a> {
@@ -129,7 +131,15 @@ impl<'a> WorkbenchSpatialProfileInput<'a> {
             mapped_mask: None,
             residue_to_msa_col: None,
             dms_scores: None,
+            sap_mode: SapComputeMode::Enabled,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_sap_mode(mut self, sap_mode: SapComputeMode) -> Self {
+        self.sap_mode = sap_mode;
+        self
     }
 
     #[inline]
@@ -373,6 +383,7 @@ pub fn compute_workbench_spatial_profile(
 
     let hse_input = HseSapInput {
         residues: Some(active_seq.as_ref()),
+        sap_mode: input.sap_mode,
         ..HseSapInput::new(input.atoms)
     };
     let cys_audit = audit_3d_cysteines(&hse_input, &frames);
@@ -383,17 +394,6 @@ pub fn compute_workbench_spatial_profile(
         &cys_audit.per_residue_state,
         has_metal_cys,
     );
-    let surface_sap_1d: Vec<f32> = (0..n)
-        .map(|i| {
-            if has_metal_cys
-                && cys_audit.per_residue_state[i] == Some(CysRedoxState::MetalCoordinated)
-            {
-                0.0
-            } else {
-                2.0 * exposed_hydro_for_residue(active_seq[i].as_usize(), frames[i].up)
-            }
-        })
-        .collect();
 
     finalize_workbench_report(
         input,
@@ -401,7 +401,7 @@ pub fn compute_workbench_spatial_profile(
         &frames,
         &pool,
         sap_out.sap_scores,
-        surface_sap_1d,
+        sap_out.sap_1d_scores,
     )
 }
 

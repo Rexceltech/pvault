@@ -68,7 +68,6 @@ fn mk_tm(start: u16, end: u16) -> TopologySpanDto {
         span: cspan(start, end),
         peak_score: 2.5,
         provenance: None,
-        oligomer_state: None,
         heptad_stutters: None,
     }
 }
@@ -213,7 +212,6 @@ proptest! {
                 span: cspan(sp_start1, raw_end),
                 peak_score: f32::from(raw_sp_len),
                 provenance: None,
-                oligomer_state: None,
                 heptad_stutters: None,
             }],
             ..compute_soluble_core_crop(PolypeptideSlice::full_length(&seq))
@@ -959,8 +957,6 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             p3d_reader: None,
             redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-3.5),
             unblended_msa_total: Some(-3.5),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -995,8 +991,6 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
             p3d_reader: None,
             redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-4.0),
             unblended_msa_total: Some(-4.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1069,8 +1063,6 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             p3d_reader: None,
             redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1105,8 +1097,6 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             p3d_reader: None,
             redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-5.0),
             unblended_msa_total: Some(-5.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },
@@ -1174,8 +1164,6 @@ fn wave11_single_construct_double_cys_disulfide_knockout_parity() {
             p3d_reader: None,
             redox_ctx:
                 crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
-            parent_pf01353_spans: &[],
-            unblended_msa_indep: Some(-0.5),
             unblended_msa_total: Some(-0.5),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         },

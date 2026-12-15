@@ -1965,6 +1965,7 @@ fn run_domain_window_hse_sap(
                 dom.modality.is_experimental(),
                 p3d.resolved_3d.resolution_angstroms,
             ),
+            sap_mode: pvault_3d::SapComputeMode::Enabled,
         });
     let excised_disulfide_partners = collect_domain_excised_disulfide_partners(
         dom,
@@ -2392,14 +2393,11 @@ fn evaluate_mature_experimental_pdb_pdom_exemption<S: VaultStorage>(
     if pdb_polymer_len == 0 || pdb_polymer_len >= usize::from(family_p50_aa) {
         return MaturePdbExemptionVerdict::NotEligible;
     }
-    // INV-W11-CLEAVED-PDB-GUARD-4: Reject cleaved/split globular PDB chains (e.g., split GFP
-    // `2G2S_B` 172 aa vs `PF01353` `p50 = 211 aa` in a heteromeric complex) using an $O(1)$
-    // zero-copy predicate while preserving short mature proteolytically processed peptides
-    // (`< 60 aa`, e.g., Insulin `1BEN_A` 21 aa / `1BEN_B` 30 aa vs `PF00049` `p50 = 63 aa`).
-    if pdb_polymer_len >= 60
-        && (is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d)
-            || usize::from(family_p50_aa) >= 100)
-    {
+    // First-principles proteolytic peptide ceiling (`MIN_FOLDED_CORE_AA = 30 aa`, `INV-WD-NO-SENTINEL-6`):
+    // only sub-globular cleaved peptides (e.g., mature proteolytic peptide chains `<= 30 aa`) qualify
+    // for precursor-Pfam exemption; any globular-scale (`> 30 aa`) cleaved/split PDB chain shorter
+    // than its Pfam `p50` is rejected uniformly without magic `60/100 aa` or heteromeric carve-outs.
+    if pdb_polymer_len > pvault_3d::hse::MIN_FOLDED_CORE_AA {
         return MaturePdbExemptionVerdict::NotEligible;
     }
     let active_res = p3d.active_3d_residues();
@@ -2452,10 +2450,10 @@ fn apply_low_res_sidechain_guard_to_domain_surface(
 
 /// Derives per-domain globular compactness for [`Structural3dRegime::resolve`]:
 /// - Predicted models use their precomputed `PredictedApo { fold }`.
-/// - Experimental domains query $O(1)$ cached `classify_3d_fold_authority(p3d)` and additionally
-///   recognize covalently disulfide-locked NMR folds (`>= 2` verified `SG–SG` disulfides, e.g.,
-///   `2KQP_A` proinsulin) as `GlobularCompact` without reintroducing NMR sub-modality variants or
-///   AFDB disorder overlay.
+/// - Experimental domains (`X-ray`, `Cryo-EM`, `NMR`, `LowRes`) recognize covalently
+///   disulfide-crosslinked folds (`>= 2` verified `SG–SG` disulfides) uniformly across all
+///   experimental modalities (`INV-WD-NO-SENTINEL-6`), and otherwise defer to $O(1)$ cached
+///   `classify_3d_fold_authority(p3d)`.
 #[inline]
 #[must_use]
 fn is_domain_globular_compact(
@@ -2465,12 +2463,12 @@ fn is_domain_globular_compact(
 ) -> bool {
     match modality {
         Domain3dModality::PredictedApo { fold } => fold == GlobularFoldAuthority::GlobularCompact,
-        Domain3dModality::ExperimentalNmr { .. } if verified_disulfide_pairs >= 2 => true,
         Domain3dModality::ExperimentalAtomic { .. }
         | Domain3dModality::ExperimentalNmr { .. }
         | Domain3dModality::ExperimentalLowRes { .. } => {
-            crate::structural_model::classify_3d_fold_authority(p3d)
-                == GlobularFoldAuthority::GlobularCompact
+            verified_disulfide_pairs >= 2
+                || crate::structural_model::classify_3d_fold_authority(p3d)
+                    == GlobularFoldAuthority::GlobularCompact
         }
     }
 }
@@ -2857,298 +2855,13 @@ impl SiteTrackBuildMode {
 /// disulfides, verified metal ligands, and Stage-1 `TM`/`SP`/`idr`).
 struct SiteTrackInputs<'a> {
     construct_residues: &'a [Residue],
-    explicit_parent_residues: Option<&'a [Residue]>,
     topology_spans: &'a [TopologySpanDto],
-    labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     domains: &'a [ProjectedDomain3d],
     verified_3d_cofactors: &'a [CofactorCode],
     disulfide_bonded_cys_1based: &'a [ConstructPos1],
     intrachain_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
     metal_coordinated_residues_1based: &'a [ConstructPos1],
     mode: SiteTrackBuildMode,
-}
-
-pub(crate) fn is_gfp_chromophore_family_label(label: &str) -> bool {
-    let trimmed = label.trim();
-    let base = trimmed.split('.').next().unwrap_or(trimmed);
-    base.eq_ignore_ascii_case("PF01353")
-        || trimmed.eq_ignore_ascii_case("GFP")
-        || trimmed.to_ascii_lowercase().contains("pf01353")
-}
-
-#[inline]
-fn is_buried_gfp_chromophore_hse(
-    per_res_hse: &[pvault_3d::ResidueSpatialHotspot],
-    a0: usize,
-    a1: usize,
-    a2: usize,
-) -> bool {
-    use pvault_core::epistasis::ResidueBurialClass;
-    let (Some(h0), Some(h1), Some(h2)) = (
-        per_res_hse.get(a0),
-        per_res_hse.get(a1),
-        per_res_hse.get(a2),
-    ) else {
-        return false;
-    };
-    let b0 = ResidueBurialClass::from_hse_up(u16::from(h0.hse_up));
-    let b1 = ResidueBurialClass::from_hse_up(u16::from(h1.hse_up));
-    let b2 = ResidueBurialClass::from_hse_up(u16::from(h2.hse_up));
-    // Central GFP β-barrel chromophore triad (`S65-Y66-G67` on `1GFL_A`: `[bnd, bnd, core]`)
-    // has zero solvent-exposed `Surface` residues and at least one deeply buried `Core` residue,
-    // cleanly excluding exterior surface β-turns such as `P42212` `T38-Y39-G40` (`[surf, bnd, bnd]`).
-    b0 != ResidueBurialClass::Surface
-        && b1 != ResidueBurialClass::Surface
-        && b2 != ResidueBurialClass::Surface
-        && matches!(
-            (b0, b1, b2),
-            (ResidueBurialClass::Core, _, _)
-                | (_, ResidueBurialClass::Core, _)
-                | (_, _, ResidueBurialClass::Core)
-        )
-}
-
-#[inline]
-fn triad_within_pf01353_span(
-    c_q: usize,
-    labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
-) -> bool {
-    let Ok(s1) = u16::try_from(c_q.saturating_add(1)) else {
-        return false;
-    };
-    let Some(e1) = s1.checked_add(2) else {
-        return false;
-    };
-    labeled_domains.iter().any(|ld| {
-        ld.family_name
-            .as_deref()
-            .is_some_and(is_gfp_chromophore_family_label)
-            && s1 >= ld.span.start_1based()
-            && e1 <= ld.span.end_1based()
-    })
-}
-
-/// Detects GFP-family (`PF01353`) `[STG]YG` chromophore triad 0-based start coordinates directly
-/// on `parent_residues` against an experimental parent 3D template (`p3d`), covering both
-/// 3-residue experimental `HETATM CRO` backbone gaps (`5N9O_A`) and buried modeled pre-cyclization
-/// coordinates (`1GFL_A`, strictly gated on `p0..=p0+2` lying inside `parent_pf01353_spans_1based`
-/// with zero `Surface` & `>= 1` `Core` `HSE-up`; `INV-W11B-GFP-TRIAD-GUARD-4`).
-///
-/// Reuses `precomputed_hse` when supplied (avoiding redundant `HSE-up` recomputation on Stage-3
-/// admitted domains).
-#[must_use]
-pub(crate) fn collect_parent_chromophore_triad_starts_from_template(
-    parent_residues: &[Residue],
-    p3d: &PrecomputedCluster3d,
-    parent_pf01353_spans_1based: &[ConstructSpan1],
-    precomputed_hse: Option<&[pvault_3d::ResidueSpatialHotspot]>,
-) -> Vec<usize> {
-    use pvault_core::epistasis::is_gfp_chromophore_triplet;
-    use pvault_core::types::{FrameProjection, ModelAtom, Pos0, SecondaryStructure};
-
-    let mut starts = Vec::new();
-    if parent_residues.len() < 5
-        || !p3d
-            .resolved_3d
-            .structure_source
-            .is_some_and(pvault_core::types::StructureSource::is_experimental)
-    {
-        return starts;
-    }
-    let active_3d = p3d.active_3d_residues();
-    if p3d.atoms0.is_empty() || active_3d.len() != p3d.atoms0.len() {
-        return starts;
-    }
-    let has_pf01353_spans = !parent_pf01353_spans_1based.is_empty();
-    if !has_pf01353_spans {
-        let states = &p3d.dssp().states;
-        let modeled_len = states.len();
-        let sheet_count = states
-            .iter()
-            .filter(|&&ss| ss == SecondaryStructure::Sheet)
-            .count();
-        if modeled_len < 150 || sheet_count.saturating_mul(100) < modeled_len.saturating_mul(35) {
-            return starts;
-        }
-    }
-    let proj = FrameProjection::<Construct, ModelAtom>::build(parent_residues, active_3d);
-    let owned_hse = (has_pf01353_spans && precomputed_hse.is_none()).then(|| {
-        let (per_res, _) = pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(
-            &pvault_3d::HseSapInput {
-                atoms: &p3d.atoms0,
-                residues: Some(active_3d),
-                col_entropies: None,
-                quality_track: p3d.quality_track(),
-                quaternary_interface_mask: None,
-                excised_atom_mask: None,
-                membrane_tm_atom_mask: None,
-                motif_metal_ligand_mask: None,
-                motif_binuclear_ligand_mask: None,
-                polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
-                coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
-                chi_frame: None,
-                native_residues: None,
-                msa_metal_ligand_conservation: None,
-                interchain_disulfide_mask: None,
-                apo_metal_trilateration_mode: pvault_3d::hse::ApoMetalTrilaterationMode::Enabled,
-                disulfide_register_untrusted_mask: None,
-                min_predicted_plddt: 50,
-                cys_list_limit: pvault_3d::CysAuditListLimit::WireCapped,
-                cryo_em_twilight_policy: pvault_3d::CryoEmTwilightPolicy::StrictCutoffOnly,
-            },
-        );
-        per_res
-    });
-    let per_res_hse = precomputed_hse.or(owned_hse.as_deref());
-    for p0 in 1..parent_residues.len().saturating_sub(3) {
-        if !is_gfp_chromophore_triplet(
-            parent_residues[p0],
-            parent_residues[p0 + 1],
-            parent_residues[p0 + 2],
-        ) {
-            continue;
-        }
-        let a_prev = proj.project_raw_0based(p0 - 1).map(Pos0::as_usize);
-        let a0 = proj.project_raw_0based(p0).map(Pos0::as_usize);
-        let a1 = proj.project_raw_0based(p0 + 1).map(Pos0::as_usize);
-        let a2 = proj.project_raw_0based(p0 + 2).map(Pos0::as_usize);
-        let a_next = proj.project_raw_0based(p0 + 3).map(Pos0::as_usize);
-        let is_exact_3aa_gap =
-            a_prev.is_some() && a0.is_none() && a1.is_none() && a2.is_none() && a_next.is_some();
-        let in_pf01353_span = u16::try_from(p0.saturating_add(1))
-            .ok()
-            .and_then(|s1| s1.checked_add(2).map(|e1| (s1, e1)))
-            .is_some_and(|(s1, e1)| {
-                parent_pf01353_spans_1based
-                    .iter()
-                    .any(|sp| s1 >= sp.start_1based() && e1 <= sp.end_1based())
-            });
-        let is_buried_modeled_pf01353 = in_pf01353_span
-            && a0.is_some()
-            && a1.is_some()
-            && a2.is_some()
-            && per_res_hse.is_some_and(|hse| {
-                a0.zip(a1)
-                    .zip(a2)
-                    .is_some_and(|((i0, i1), i2)| is_buried_gfp_chromophore_hse(hse, i0, i1, i2))
-            });
-        if is_exact_3aa_gap || is_buried_modeled_pf01353 {
-            starts.push(p0);
-        }
-    }
-    starts
-}
-
-/// Detects runtime experimental 3-residue covalent chromophore backbone gaps (`[STG]YG` dropped
-/// as `CRO` in PDB coordinates) AND buried modeled pre-cyclization `PF01353` `[STG]YG` triads
-/// (`1GFL_A`, strictly gated on experimental `PF01353` + zero `Surface` & `>= 1` `Core` `HSE-up`
-/// to exclude exterior surface turns like `P42212` `T38-Y39-G40`), setting
-/// [`Site1dFlags::COVALENT_PTM_CHROMOPHORE`] on the 3 triad positions (`INV-5`, `Gap 2.2`, `A6`,
-/// `INV-W11B-GFP-TRIAD-GUARD-4`).
-///
-/// When `explicit_parent_residues` is provided (e.g., single-construct `GFP Y66A` with
-/// `parent = "P42212"`), aligns `construct_residues` onto `explicit_parent_residues` via
-/// [`pvault_core::types::FrameProjection`] so a mutated chromophore triplet (`SAG` vs. parent
-/// `SYG`) is still flagged on the exact construct-frame triad coordinates.
-pub(crate) fn apply_covalent_ptm_chromophore_gap_flags(
-    dom: &ProjectedDomain3d,
-    construct_residues: &[Residue],
-    explicit_parent_residues: Option<&[Residue]>,
-    labeled_domains: &[crate::linkers_orthologs::LabeledDomainSpan],
-    track: &mut pvault_core::epistasis::PerResidue3dSiteTrack,
-) {
-    use pvault_core::epistasis::{Site1dFlags, is_gfp_chromophore_triplet};
-    use pvault_core::types::{FrameProjection, Pos0, SecondaryStructure};
-
-    if !dom.modality.is_experimental() {
-        return;
-    }
-    let has_gfp_family = labeled_domains.iter().any(|ld| {
-        ld.family_name
-            .as_deref()
-            .is_some_and(is_gfp_chromophore_family_label)
-    });
-    if !has_gfp_family {
-        let states = &dom.template.dssp().states;
-        let modeled_len = states.len();
-        let sheet_count = states
-            .iter()
-            .filter(|&&ss| ss == SecondaryStructure::Sheet)
-            .count();
-        if modeled_len < 150 || sheet_count.saturating_mul(100) < modeled_len.saturating_mul(35) {
-            return;
-        }
-    }
-    let parent_proj = explicit_parent_residues
-        .filter(|p| !p.is_empty())
-        .map(|parent_res| {
-            FrameProjection::<Construct, Construct>::build(construct_residues, parent_res)
-        });
-    let construct_len = construct_residues.len().min(track.entries.len());
-    for seg in dom.residue_map.segments() {
-        if seg.len < 5 {
-            continue;
-        }
-        for offset in 1..seg.len.saturating_sub(3) {
-            let local_q = seg.local_start0 + offset;
-            let c_q = seg.construct_start0 + offset;
-            if c_q + 3 >= construct_len {
-                break;
-            }
-            let a_prev = dom.projection.construct_to_atom_usize(local_q - 1);
-            let a0 = dom.projection.construct_to_atom_usize(local_q);
-            let a1 = dom.projection.construct_to_atom_usize(local_q + 1);
-            let a2 = dom.projection.construct_to_atom_usize(local_q + 2);
-            let a_next = dom.projection.construct_to_atom_usize(local_q + 3);
-            let is_exact_3aa_gap = a_prev.is_some()
-                && a0.is_none()
-                && a1.is_none()
-                && a2.is_none()
-                && a_next.is_some();
-            let is_buried_modeled_pf01353 = !is_exact_3aa_gap
-                && has_gfp_family
-                && triad_within_pf01353_span(c_q, labeled_domains)
-                && a0.zip(a1).zip(a2).is_some_and(|((i0, i1), i2)| {
-                    is_buried_gfp_chromophore_hse(&dom.per_res_hse, i0, i1, i2)
-                });
-            if !is_exact_3aa_gap && !is_buried_modeled_pf01353 {
-                continue;
-            }
-            let construct_is_cro = is_gfp_chromophore_triplet(
-                construct_residues[c_q],
-                construct_residues[c_q + 1],
-                construct_residues[c_q + 2],
-            );
-            let parent_is_cro = !construct_is_cro
-                && parent_proj
-                    .as_ref()
-                    .zip(explicit_parent_residues)
-                    .is_some_and(|(proj, parent_res)| {
-                        let (Some(p0), Some(p1), Some(p2)) = (
-                            proj.project_raw_0based(c_q).map(Pos0::as_usize),
-                            proj.project_raw_0based(c_q + 1).map(Pos0::as_usize),
-                            proj.project_raw_0based(c_q + 2).map(Pos0::as_usize),
-                        ) else {
-                            return false;
-                        };
-                        p1 == p0.saturating_add(1)
-                            && p2 == p0.saturating_add(2)
-                            && p2 < parent_res.len()
-                            && is_gfp_chromophore_triplet(
-                                parent_res[p0],
-                                parent_res[p1],
-                                parent_res[p2],
-                            )
-                    });
-            if construct_is_cro || parent_is_cro {
-                for k in 0..3 {
-                    track.entries[c_q + k]
-                        .flags
-                        .set(Site1dFlags::COVALENT_PTM_CHROMOPHORE);
-                }
-            }
-        }
-    }
 }
 
 fn build_per_residue_3d_site_track<S: VaultStorage>(
@@ -3179,15 +2892,6 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
         return track;
     }
     if inp.mode == SiteTrackBuildMode::SingleConstructGuardOnly {
-        for dom in domains {
-            apply_covalent_ptm_chromophore_gap_flags(
-                dom,
-                inp.construct_residues,
-                inp.explicit_parent_residues,
-                inp.labeled_domains,
-                &mut track,
-            );
-        }
         return track;
     }
 
@@ -3233,14 +2937,6 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
                 }
             }
         }
-
-        apply_covalent_ptm_chromophore_gap_flags(
-            dom,
-            inp.construct_residues,
-            inp.explicit_parent_residues,
-            inp.labeled_domains,
-            &mut track,
-        );
 
         if let Some(reader) = p3d_reader {
             apply_vetted_cofactor_pocket_tags(
@@ -3642,9 +3338,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         p3d_reader,
         &SiteTrackInputs {
             construct_residues: inp.construct_slice.residues(),
-            explicit_parent_residues: inp.explicit_parent_residues,
             topology_spans: inp.topology_spans,
-            labeled_domains: inp.labeled_domains,
             domains: &domains,
             verified_3d_cofactors: &acc.verified_3d_cofactors,
             disulfide_bonded_cys_1based: &acc.disulfide_bonded_cys_1based,

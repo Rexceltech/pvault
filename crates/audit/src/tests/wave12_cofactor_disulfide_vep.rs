@@ -40,9 +40,9 @@ use pvault_core::dna::{
 };
 use pvault_core::epistasis::{BatchVariantStatus, ConstructBatchRankEntry, MutationalEffectClass};
 use pvault_core::types::{
-    CanonicalSpan0, ClusterId, CofactorClass, CofactorCode, Construct, ConstructPos1,
-    ExperimentalResolution, P3dChainId, P3dLigandContactInput, PolymerGapRun,
-    RawLigandChemistryDesc, Residue, SequenceTermini, StructureSource, TaxId,
+    CanonicalSpan0, ClusterId, CofactorClass, CofactorCode, Construct, ExperimentalResolution,
+    P3dChainId, P3dLigandContactInput, PolymerGapRun, RawLigandChemistryDesc, Residue,
+    SequenceTermini, StructureSource, TaxId,
 };
 use pvault_query::service::discovery::{P3dChainSliceFrame, PrecomputedCluster3d};
 use pvault_storage::p3d::{
@@ -189,15 +189,14 @@ fn wave12_organelle_transit_verdict_suppresses_core_overlap_and_preserves_valid_
     assert_eq!(core::mem::size_of::<OrganelleTransitVerdict>(), 6);
     assert_eq!(core::mem::size_of::<Option<OrganelleTransitVerdict>>(), 6);
 
-    // 1. GPX1 (P07203): cTP 1..=75 overlaps Pfam (16..130) & Sec49 -> SuppressedByCoreOverlap.
+    // 1. GPX1 (P07203): cTP 1..=75 overlaps Pfam (16..130) -> SuppressedByCoreOverlap via general
+    //    Pfam core overlap (without any protein-specific selenocysteine override).
     let pred_gpx1 = stub_pvtopo_cache(TopoSortingKind::Ctp, 75);
-    let sec49 = [ConstructPos1::new(49).expect("pos")];
     let verdict_gpx1 = pred_gpx1.evaluate_organelle_transit_verdict(&OrganelleTransitGateCtx {
         taxonomic_kingdom: TaxonomicKingdom::Metazoa,
         compartment_hints: &[],
         experimental_modeled_proj: None,
         pfam_domain_spans: &[cspan(16, 130)],
-        selenocysteine_positions: &sec49,
     });
     assert_eq!(
         verdict_gpx1,
@@ -212,7 +211,6 @@ fn wave12_organelle_transit_verdict_suppresses_core_overlap_and_preserves_valid_
             compartment_hints: &[],
             experimental_modeled_proj: None,
             pfam_domain_spans: &[cspan(30, 190)],
-            selenocysteine_positions: &[],
         });
     assert_eq!(
         verdict_metazoa_ctp,
@@ -226,7 +224,6 @@ fn wave12_organelle_transit_verdict_suppresses_core_overlap_and_preserves_valid_
         compartment_hints: &[],
         experimental_modeled_proj: None,
         pfam_domain_spans: &[cspan(28, 215)],
-        selenocysteine_positions: &[],
     });
     assert_eq!(
         verdict_sod2,
@@ -243,7 +240,6 @@ fn wave12_organelle_transit_verdict_suppresses_core_overlap_and_preserves_valid_
         compartment_hints: &[],
         experimental_modeled_proj: None,
         pfam_domain_spans: &[cspan(60, 175)],
-        selenocysteine_positions: &[],
     });
     assert_eq!(
         verdict_plant,
