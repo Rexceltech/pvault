@@ -988,7 +988,8 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         )
         self.assertAlmostEqual(del1_with_hop, del1_no_hop_arg, places=12)
 
-        # Verify delins == deletion + insertion identically in UnifiedMdi
+        # Wave 27 (`INV-W27-UNIFIED-DELINS-FORWARD-2`): mixed delins `(5, 8) + [2]` uses single-gap
+        # net-deletion (`net_del = 2`) + substitution alignment, NOT double gap-open `del + ins`.
         del_part = float(
             score_unified_mdi_deletion(
                 cond_t, j_t, nbr_t, em_t, hmm_t, wt_t, sigma, 5, 8,
@@ -1006,7 +1007,8 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma,
             site_weights=sw, hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
         )
-        self.assertAlmostEqual(delins_tot, del_part + ins_part, places=10)
+        self.assertTrue(math.isfinite(delins_tot))
+        self.assertNotAlmostEqual(delins_tot, del_part + ins_part, places=4)
 
         # Verify equal-length replacement dispatches directly to Potts multi-mutant (zero HMM gap penalty)
         eq_ins = np.array([(wt[4] + 2) % 20, (wt[5] + 5) % 20], dtype=np.int64)
@@ -1093,17 +1095,17 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         s_dual = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=alpha_3d, beta_evo=beta_evo,
-            s3d_tower=tower_3d, evo_tower=tower_evo,
+            s3d_tower=tower_3d, evo_tower=tower_evo, indel_reg_half_win=0,
         )
         s_3d_part = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=alpha_3d, beta_evo=np.zeros_like(beta_evo),
-            s3d_tower=tower_3d, evo_tower=None,
+            s3d_tower=tower_3d, evo_tower=None, indel_reg_half_win=0,
         )
         s_evo_part = score_pvvep07_fused_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=7, ins_aa=np.array([8], dtype=np.int64),
             fused_single_de=fused_single, alpha_3d=np.zeros_like(alpha_3d), beta_evo=beta_evo,
-            s3d_tower=None, evo_tower=tower_evo,
+            s3d_tower=None, evo_tower=tower_evo, indel_reg_half_win=0,
         )
         self.assertAlmostEqual(s_dual, s_3d_part + s_evo_part, places=10)
 
@@ -1226,7 +1228,7 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
         for ds0, de0, ins_a in (
             (5, 7, np.zeros(0, dtype=np.int64)),
             (6, 6, np.array([2, 14], dtype=np.int64)),
-            (5, 8, np.array([4], dtype=np.int64)),  # mixed delins stays unshifted
+            (5, 8, np.array([4], dtype=np.int64)),  # mixed delins marginalized via Durbin Forward net-del
         ):
             v_np = score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=ins_a,
@@ -1251,8 +1253,11 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
             )
             self.assertLessEqual(abs(v_np - v_pt), 5.0e-5)
 
-        # Dual-tower fused UnifiedMdi pure deletion with half_win=2 vs explicit physical-nat beta=1.0 LME
+        # Dual-tower fused UnifiedMdi pure deletion with half_win=2 vs explicit physical-nat beta=1.0 LSE
+        # including Wave 27 exact Potts J_ij + Hopfield M x M and M x D cross-terms.
         from vep_train.indel_math import (
+            _eval_tower_md_coupling_raw_nats_numpy,
+            _eval_tower_subs_and_mm_raw_nats_numpy,
             fused_sigma_cal_ref_nats_numpy,
             score_tower_deletion_span_unified_mdi_nats_numpy,
         )
@@ -1267,27 +1272,23 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                 "sigma_evo": float(tevo["sigma"]),  # type: ignore[arg-type]
             }
         )
-        c3_mat = np.asarray(t3d["cond_logits"], dtype=np.float64)
-        ce_mat = np.asarray(tevo["cond_logits"], dtype=np.float64)
         cands_nats = []
         for delta in range(-radius, radius + 1):
             ds, de = ds0 + delta, de0 + delta
             if ds < 0 or de > seq_len:
                 continue
-            sub_c = 0.0
+            subs: list[tuple[int, int]] = []
             if delta > 0:
                 for t in range(delta):
                     pos, alt = ds0 + t, int(wt[de0 + t])
                     if int(wt[pos]) != alt:
-                        sub_c += float(alpha_3d[pos]) * (c3_mat[pos, alt] - c3_mat[pos, int(wt[pos])])
-                        sub_c += float(beta_evo[pos]) * (ce_mat[pos, alt] - ce_mat[pos, int(wt[pos])])
+                        subs.append((pos, alt))
             elif delta < 0:
                 k_sh = -delta
                 for t in range(k_sh):
                     pos, alt = de0 - k_sh + t, int(wt[ds0 - k_sh + t])
                     if int(wt[pos]) != alt:
-                        sub_c += float(alpha_3d[pos]) * (c3_mat[pos, alt] - c3_mat[pos, int(wt[pos])])
-                        sub_c += float(beta_evo[pos]) * (ce_mat[pos, alt] - ce_mat[pos, int(wt[pos])])
+                        subs.append((pos, alt))
             sc3 = score_tower_deletion_span_unified_mdi_nats_numpy(
                 t3d["cond_logits"], t3d["j_ij"], nbr_idx, edge_mask, t3d["indel_hmm_logits"],  # type: ignore[arg-type]
                 alpha_3d, wt, ds, de,  # type: ignore[arg-type]
@@ -1297,6 +1298,20 @@ class TestPvvep06UnifiedMdiExportParity(unittest.TestCase):
                 beta_evo, wt, ds, de,  # type: ignore[arg-type]
                 hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
             )
+            sub_c = 0.0
+            if subs:
+                sub_c += _eval_tower_subs_and_mm_raw_nats_numpy(
+                    t3d["cond_logits"], t3d["j_ij"], nbr_idx, edge_mask, alpha_3d, wt, subs  # type: ignore[arg-type]
+                ) - _eval_tower_md_coupling_raw_nats_numpy(
+                    t3d["j_ij"], nbr_idx, edge_mask, alpha_3d, wt, ds, de, subs  # type: ignore[arg-type]
+                )
+                sub_c += _eval_tower_subs_and_mm_raw_nats_numpy(
+                    tevo["cond_logits"], tevo["j_ij"], nbr_idx, edge_mask, beta_evo, wt, subs,  # type: ignore[arg-type]
+                    hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
+                ) - _eval_tower_md_coupling_raw_nats_numpy(
+                    tevo["j_ij"], nbr_idx, edge_mask, beta_evo, wt, ds, de, subs,  # type: ignore[arg-type]
+                    hopfield_w=tevo["hopfield_w"], hopfield_gamma_eff=tevo["hopfield_gamma_eff"],  # type: ignore[arg-type]
+                )
             cands_nats.append(sc3 + sce + sub_c)
         arr = np.asarray(cands_nats, dtype=np.float64)
         mx = float(np.max(arr))

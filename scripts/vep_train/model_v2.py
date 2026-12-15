@@ -115,6 +115,12 @@ from .constants import (
 )
 from .dataset import ApcMiCsrView, PvvshdSampleView
 from .indel_math import (
+    _extract_net_del_subs,
+    _extract_net_ins_subs,
+    _extract_pure_del_shift_subs,
+    _extract_pure_ins_shift_subs,
+    _plan_net_del_delins,
+    _plan_net_ins_delins,
     compute_indel_hmm_simplex_loss_torch,
     compute_unified_mdi_1site_indel_loss_torch,
     score_unified_mdi_deletion_torch,
@@ -8125,19 +8131,103 @@ def score_unified_mdi_edit_span(
         return total
 
     cond64_all = cond.to(torch.float64)
+    j64_all = j_ij.to(torch.float64)
+    em_cpu = edge_mask.detach().cpu().numpy()
+    nbr_cpu = nbr_idx.detach().cpu().numpy()
+    sw_np = sw.detach().cpu().numpy()
+    wt_np = wt.detach().cpu().numpy()
+    ins_np = ins_t.detach().cpu().numpy()
+    k_nbrs = int(nbr_idx.shape[1])
+    w64_hop = hopfield_w.to(device=device, dtype=torch.float64) if hopfield_w is not None else None
+    g64_hop = hopfield_gamma_eff.to(device=device, dtype=torch.float64) if hopfield_gamma_eff is not None else None
     one_t = torch.ones((), device=device, dtype=torch.float64)
 
-    def _sub_cost_nats_t(pos: int, alt: int) -> Tensor:
-        wt_p = int(wt[pos].item())
-        if alt < 0 or alt >= NUM_AA_CHANNELS or wt_p < 0 or wt_p >= NUM_AA_CHANNELS or wt_p == alt:
+    def _eval_subs_and_mm_raw_t(subs: list[tuple[int, int]]) -> Tensor:
+        if not subs:
             return zero
-        diff = cond64_all[pos, alt] - cond64_all[pos, wt_p]
-        if not bool(torch.isfinite(diff).item()):
-            return zero
-        return sw[pos] * diff / t_eff
+        total_t = zero
+        active_subs: list[tuple[int, int]] = []
+        for pos, alt in subs:
+            wt_p = int(wt_np[pos])
+            if alt < 0 or alt >= NUM_AA_CHANNELS or wt_p < 0 or wt_p >= NUM_AA_CHANNELS or wt_p == alt:
+                continue
+            if float(sw_np[pos]) == 0.0:
+                continue
+            active_subs.append((pos, alt))
+            diff = cond64_all[pos, alt] - cond64_all[pos, wt_p]
+            if bool(torch.isfinite(diff).item()):
+                total_t = total_t + sw[pos] * diff
+        if len(active_subs) >= 2:
+            mut_map = dict(active_subs)
+            j_epi = zero
+            for u, au in active_subs:
+                wu = int(wt_np[u])
+                w_u = sw[u]
+                for s in range(k_nbrs):
+                    if not em_cpu[u, s]:
+                        continue
+                    v = int(nbr_cpu[u, s])
+                    if v == u or v not in mut_map:
+                        continue
+                    wv = int(wt_np[v])
+                    av = mut_map[v]
+                    w_uv = 0.5 * (w_u + sw[v])
+                    jm = j64_all[u, s]
+                    j_epi = j_epi + w_uv * (jm[au, av] - jm[au, wv] - jm[wu, av] + jm[wu, wv])
+            total_t = total_t + 0.5 * j_epi
+            if w64_hop is not None and g64_hop is not None:
+                dw_sum = torch.zeros_like(g64_hop)
+                w_dw_sum = torch.zeros_like(g64_hop)
+                w_dw_sq_sum = torch.zeros_like(g64_hop)
+                for p_s, alt_s in active_subs:
+                    wp = int(wt_np[p_s])
+                    dw = w64_hop[p_s, alt_s, :] - w64_hop[p_s, wp, :]
+                    dw_sum = dw_sum + dw
+                    w_dw_sum = w_dw_sum + sw[p_s] * dw
+                    w_dw_sq_sum = w_dw_sq_sum + sw[p_s] * dw * dw
+                total_t = total_t + 0.5 * (g64_hop * (w_dw_sum * dw_sum - w_dw_sq_sum)).sum()
+        return total_t
 
-    def _eval_del_nats_t(ds: int, de: int) -> Tensor:
-        return score_unified_mdi_deletion(
+    def _eval_md_coupling_raw_t(ds: int, de: int, subs: list[tuple[int, int]]) -> Tensor:
+        ds_c = max(min(int(ds), seq_len), 0)
+        de_c = max(min(int(de), seq_len), ds_c)
+        if ds_c >= de_c or not subs:
+            return zero
+        md_j = zero
+        active_subs: list[tuple[int, int]] = []
+        for pos_q, alt_q in subs:
+            if float(sw_np[pos_q]) == 0.0:
+                continue
+            active_subs.append((pos_q, alt_q))
+            wt_q = int(wt_np[pos_q])
+            w_q = sw[pos_q]
+            for s in range(k_nbrs):
+                if not em_cpu[pos_q, s]:
+                    continue
+                j = int(nbr_cpu[pos_q, s])
+                if ds_c <= j < de_c:
+                    wt_j = int(wt_np[j])
+                    if 0 <= wt_j < NUM_AA_CHANNELS:
+                        jm = j64_all[pos_q, s]
+                        md_j = md_j + w_q * (jm[alt_q, wt_j] - jm[wt_q, wt_j])
+        if not active_subs:
+            return zero
+        md_hop = zero
+        if w64_hop is not None and g64_hop is not None:
+            w_dm = torch.zeros_like(g64_hop)
+            for pos_q, alt_q in active_subs:
+                wt_q = int(wt_np[pos_q])
+                w_dm = w_dm + sw[pos_q] * (w64_hop[pos_q, alt_q, :] - w64_hop[pos_q, wt_q, :])
+            wt_d = wt[ds_c:de_c]
+            valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS)
+            safe_d = torch.where(valid_d, wt_d, torch.zeros_like(wt_d))
+            idx_d = torch.arange(ds_c, de_c, device=device, dtype=torch.long)
+            d_sum = (w64_hop[idx_d, safe_d, :] * valid_d.unsqueeze(-1).to(torch.float64)).sum(dim=0)
+            md_hop = (g64_hop * w_dm * d_sum).sum()
+        return md_j + md_hop
+
+    def _eval_del_and_subs_nats_t(ds: int, de: int, subs: list[tuple[int, int]]) -> Tensor:
+        sc = score_unified_mdi_deletion(
             cond,
             j_ij,
             nbr_idx,
@@ -8154,9 +8244,12 @@ def score_unified_mdi_edit_span(
             sigma_ref=one_t,
             rms_min_scale=rms_min_scale,
         )
+        if subs:
+            sc = sc + (_eval_subs_and_mm_raw_t(subs) - _eval_md_coupling_raw_t(ds, de, subs)) / t_eff
+        return sc
 
-    def _eval_ins_nats_t(pref: int, ins_slice: Tensor, span_end: int | None = None) -> Tensor:
-        return score_unified_mdi_insertion(
+    def _eval_ins_and_subs_nats_t(pref: int, ins_slice: Tensor, subs: list[tuple[int, int]]) -> Tensor:
+        sc = score_unified_mdi_insertion(
             cond,
             indel_hmm_logits,
             ins_aa_logits,
@@ -8164,77 +8257,90 @@ def score_unified_mdi_edit_span(
             one_t,
             pref,
             ins_slice,
-            span_end=span_end,
             site_weights=sw,
             potts_temp=t_eff,
             sigma_ref=one_t,
             rms_min_scale=rms_min_scale,
         )
+        if subs:
+            sc = sc + _eval_subs_and_mm_raw_t(subs) / t_eff
+        return sc
+
+    def _has_span_ev(lo: int, hi: int) -> bool:
+        return (lo < hi) and bool(np.any(sw_np[lo:hi] != 0.0))
+
+    def _has_site_ev(i: int) -> bool:
+        return float(sw_np[i]) != 0.0
 
     radius = max(int(indel_reg_half_win), 0)
-    if radius <= 0 or (del_len > 0 and ins_len > 0):
-        total_nats = zero
-        if del_len > 0:
-            total_nats = total_nats + _eval_del_nats_t(ds0, de0)
-        if ins_len > 0:
-            total_nats = total_nats + _eval_ins_nats_t(ds0, ins_t, span_end=de0)
-        return total_nats / sigma_cal_ref_eff
-
-    wt_cpu = wt.detach().cpu().tolist()
     cands: list[Tensor] = []
-    if del_len > 0 and ins_len == 0:
-        if not bool((sw[ds0 : min(de0 + 1, seq_len)] != 0.0).any().item()):
+    if del_len == 0:
+        if not _has_span_ev(ds0 - 1, ds0 + 1):
             return zero
+        if radius == 0:
+            return _eval_ins_and_subs_nats_t(ds0, ins_t, []) / sigma_cal_ref_eff
+        mut_seq = torch.cat([wt[:ds0], ins_t, wt[ds0:]], dim=0)
+        mut_np = np.concatenate([wt_np[:ds0], ins_np, wt_np[ds0:]], axis=0)
+        for delta in range(-radius, radius + 1):
+            p = ds0 + delta
+            if p <= 0 or p >= seq_len:
+                continue
+            if not _has_span_ev(p - 1, p + 1):
+                continue
+            subs = _extract_pure_ins_shift_subs(wt_np, mut_np, ds0, ins_len, delta)
+            cands.append(_eval_ins_and_subs_nats_t(p, mut_seq[p : p + ins_len], subs))
+    elif ins_len == 0:
+        if not _has_span_ev(ds0, min(de0 + 1, seq_len)):
+            return zero
+        if radius == 0:
+            return _eval_del_and_subs_nats_t(ds0, de0, []) / sigma_cal_ref_eff
         for delta in range(-radius, radius + 1):
             ds = ds0 + delta
             de = de0 + delta
             if ds < 0 or de > seq_len:
                 continue
-            if not bool((sw[ds : min(de + 1, seq_len)] != 0.0).any().item()):
+            if not _has_span_ev(ds, min(de + 1, seq_len)):
                 continue
-            sub_c = zero
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_a = int(wt_cpu[de0 + t])
-                    if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_a = int(wt_cpu[ds0 - k_sh + t])
-                    if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
-            cands.append(_eval_del_nats_t(ds, de) + sub_c)
-    elif ins_len > 0 and del_len == 0:
-        if not bool((sw[ds0 - 1 : ds0 + 1] != 0.0).any().item()):
+            subs = _extract_pure_del_shift_subs(wt_np, ds0, de0, delta)
+            cands.append(_eval_del_and_subs_nats_t(ds, de, subs))
+    elif del_len > ins_len:
+        if not _has_span_ev(ds0, min(de0 + 1, seq_len)):
             return zero
+        net_del = del_len - ins_len
+        mut_np = np.concatenate([wt_np[:ds0], ins_np, wt_np[de0:]], axis=0)
+        is_sweep, p_lo, p_hi = _plan_net_del_delins(
+            wt_np, mut_np, ds0, de0, ins_len, net_del, radius, _has_site_ev
+        )
+        if not is_sweep:
+            subs = _extract_net_del_subs(wt_np, mut_np, ds0, de0, p_lo, net_del)
+            if not any(_has_site_ev(pos) for pos, _ in subs):
+                return zero
+            return _eval_del_and_subs_nats_t(p_lo, p_lo + net_del, subs) / sigma_cal_ref_eff
+        for p in range(p_lo, p_hi + 1):
+            del_end_c = p + net_del
+            if not _has_span_ev(p, min(del_end_c + 1, seq_len)):
+                continue
+            subs = _extract_net_del_subs(wt_np, mut_np, ds0, de0, p, net_del)
+            cands.append(_eval_del_and_subs_nats_t(p, del_end_c, subs))
+    else:
+        if seq_len < 2 or not _has_span_ev(max(ds0 - 1, 0), min(de0 + 1, seq_len)):
+            return zero
+        net_ins = ins_len - del_len
         mut_seq = torch.cat([wt[:ds0], ins_t, wt[de0:]], dim=0)
-        mut_cpu = mut_seq.detach().cpu().tolist()
-        for delta in range(-radius, radius + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
+        mut_np = np.concatenate([wt_np[:ds0], ins_np, wt_np[de0:]], axis=0)
+        is_sweep, p_lo, p_hi = _plan_net_ins_delins(
+            wt_np, mut_np, ds0, de0, del_len, net_ins, radius, _has_span_ev
+        )
+        if not is_sweep:
+            subs = _extract_net_ins_subs(wt_np, mut_np, ds0, de0, p_lo, net_ins)
+            if not any(_has_site_ev(pos) for pos, _ in subs):
+                return zero
+            return _eval_ins_and_subs_nats_t(p_lo, mut_seq[p_lo : p_lo + net_ins], subs) / sigma_cal_ref_eff
+        for p in range(p_lo, p_hi + 1):
+            if not _has_span_ev(p - 1, p + 1):
                 continue
-            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
-            if not bool((sw[ev_lo:ev_hi] != 0.0).any().item()):
-                continue
-            sub_c = zero
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_a = int(mut_cpu[ds0 + t])
-                    if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_a = int(mut_cpu[ds0 - k_sh + ins_len + t])
-                    if 0 <= alt_a < NUM_AA_CHANNELS and int(wt_cpu[pos]) != alt_a:
-                        sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
-            ins_sl = mut_seq[p : p + ins_len]
-            cands.append(_eval_ins_nats_t(p, ins_sl) + sub_c)
+            subs = _extract_net_ins_subs(wt_np, mut_np, ds0, de0, p, net_ins)
+            cands.append(_eval_ins_and_subs_nats_t(p, mut_seq[p : p + net_ins], subs))
 
     if not cands:
         return zero

@@ -1088,7 +1088,10 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
         );
     }
 
-    // Confirm naive 174-aa bounding-box would have produced a wildly different score.
+    // Wave 27 (`INV-W27-UNIFIED-DELINS-FORWARD-2`): passing the raw 174-aa bounding-box sequence
+    // directly to `UnifiedMdi` (`score_indel_bits`) now recovers `S65T + del238` via exact O(del_len)
+    // prefix-suffix min-mismatch placement rather than suffering a bogus 174-aa double-gap-open
+    // collapse (`> 10` bits divergence).
     let (_lbl, combo_res) =
         parse_labeled_construct_sequence_tolerant(&mat.records[2], 2).expect("parse COMBO");
     let bbox_score = land.score_indel_bits(&combo_res).expect("bbox score");
@@ -1096,8 +1099,8 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
         .composite_score
         .expect("combo score");
     assert!(
-        (bbox_score - decomp_score).abs() > 10.0,
-        "174-aa bounding-box ({bbox_score}) must be wildly different from decomposed ({decomp_score})"
+        bbox_score.is_finite() && (bbox_score - decomp_score).abs() < 10.0,
+        "Wave 27 raw 174-aa bounding-box ({bbox_score}) must recover S65T+del238 cleanly near decomposed ({decomp_score}) without 174-aa double-gap collapse"
     );
 }
 

@@ -1,7 +1,9 @@
 //! Typed Affine Indel & `UnifiedMdi` 3-Way Simplex Scorer (`pvault_core::biophysics::pvvep::indel_scoring`,
 //! `INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`,
 //! `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`,
-//! `INV-W26-DURBIN-FORWARD-LSE-1`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
+//! `INV-W26-DURBIN-FORWARD-LSE-1`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`,
+//! `INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`,
+//! `INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`).
 //!
 //! Replaces raw span/window tuples and magic channel indexing with closed domain types
 //! ([`IndelSpan`], [`RegisterShiftWindow`], [`IndelTransitionSimplex`]). `UnifiedMdi` is the sole
@@ -12,13 +14,17 @@
 //!   `log_probs[a] + ln(20)` (`<= +ln(20) ~= +2.996 nats`).
 //! - All candidate free-energy terms—HMM transitions, Potts WT margins and internal `J_ij` /
 //!   Hopfield corrections (`/ T_t`), pure-3D structural prior (`* fusion_indel_phys3d_alpha`), and
-//!   compensating register-shift substitutions (`w_i * (cond_t[i][alt] - cond_t[i][wt]) / T_t`)—
-//!   are evaluated in homogeneous calibrated physical `T = 1.0` nats, marginalized via exact
-//!   Durbin (1998) Profile-HMM Forward `log_sum_exp` (`ln sum_k exp(E_k)`) at exact thermodynamic
-//!   inverse temperature `beta = 1.0 nat^-1` (zero `/ K` division), and divided once by
-//!   `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
-//! - Terminal insertions (`span.start() == 0 || span.end() >= seq_len`) abstain (`0.0`) symmetrically
-//!   across pure insertions and mixed `delins`, matching `indel_hmm.rs` and `indel_3d.rs`.
+//!   exact compensating substitution Hamiltonians (`single-site + M x M epistasis - M x D coupling
+//!   removal`, divided by `T_t`)—are evaluated in homogeneous calibrated physical `T = 1.0` nats,
+//!   marginalized via exact Durbin (1998) Profile-HMM Forward `log_sum_exp` (`ln sum_k exp(E_k)`)
+//!   at exact thermodynamic inverse temperature `beta = 1.0 nat^-1` (zero `/ K` division), and
+//!   divided once by `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
+//! - Pure terminal insertions (`del_len == 0 && (ds0 == 0 || ds0 >= seq_len)`) abstain (`0.0`),
+//!   while insertion marginalization strictly excludes `p == 0 || p >= seq_len` so near-terminal
+//!   internal insertions never leak onto abstained terminal endpoints.
+//! - Mixed `delins` (`del_len != ins_len`, both `> 0`) marginalizes single-gap net deletions or
+//!   internal net insertions via Durbin Forward `log_sum_exp` with exact `O(del_len)` / `O(1)`-space
+//!   prefix-suffix minimum-mismatch placement anchored on modeled gap evidence.
 //! - Insertions omit `- c_junc` (flanking WT residues are not deleted during an insertion).
 
 use super::fusion::{Pvvep07FusedOutput, sanitize_potts_temp, score_pvvep07_multi_mutant};
@@ -35,6 +41,18 @@ use std::borrow::Cow;
 /// Symmetric logit clamp preserving exact `f64` simplex conservation (`p_MM + p_MD + p_MI == 1.0`)
 /// while eliminating `NaN` / `±Inf` underflow on extreme raw logits.
 const INDEL_LOGIT_CLAMP_ABS: f64 = 20.0;
+
+/// Maximum `min(del_len, ins_len)` threshold for exhaustive local `delins` placement sweeps
+/// (`INV-W27-UNIFIED-DELINS-FORWARD-2`). Above this threshold, edits represent distant compound
+/// `sub + indel` pairs and sweep `[p_ev - R ..= p_ev + R]` around the `O(del_len)` min-mismatch anchor.
+const LOCAL_DELINS_MAX_MIN_LEN: usize = 32;
+
+/// Maximum stack-allocated candidate count across all pure indel and local `delins` sweeps
+/// (`32 + 2 * 16 + 1 = 65` entries = `520 B` on stack, zero heap allocation).
+const MAX_DELINS_CANDS: usize = LOCAL_DELINS_MAX_MIN_LEN + 2 * PVVEP07_MAX_INDEL_REG_HALF_WIN + 1;
+
+/// Inline stack capacity for surviving compensating substitutions `M_p` before spilling to `Vec`.
+const SUB_STACK_CAP: usize = 64;
 
 /// Validated 0-based half-open WT deletion span `[start..end)` bounded within `[0..=seq_len]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -393,24 +411,115 @@ fn score_equal_length_replacement(
     score_pvvep07_multi_mutant(fused, wt_aa_u8, &muts)
 }
 
-/// Computes substitution cost for a signed deletion register shift `delta` around `span0` using
-/// caller-supplied per-site substitution evaluator `sub_cost_fn(pos, alt_aa)`.
-fn deletion_register_shift_sub_cost_with(
+/// Zero-allocation virtual view over the conceptual mutant sequence of length
+/// `L - span.len() + ins_ascii.len()` (`INV-W27-HARDWARE-RESOURCE-4`).
+#[derive(Copy, Clone)]
+struct MutSeqView<'a> {
+    wt_aa_u8: &'a [u8],
+    span: IndelSpan,
+    ins_ascii: &'a [u8],
+}
+
+impl MutSeqView<'_> {
+    #[inline]
+    fn aa_at(self, idx: usize) -> u8 {
+        let ds0 = self.span.start();
+        let ins_len = self.ins_ascii.len();
+        if idx < ds0 {
+            self.wt_aa_u8[idx]
+        } else if idx < ds0 + ins_len {
+            ascii_to_aa_u8(self.ins_ascii[idx - ds0])
+        } else {
+            self.wt_aa_u8[self.span.end() + (idx - ds0 - ins_len)]
+        }
+    }
+}
+
+/// Stack-first arena storing strictly ascending, disjoint surviving canonical substitutions
+/// `M_p = [(pos, alt_aa)]` (`INV-W27-HARDWARE-RESOURCE-4`). Keeps `heap` empty (`0 B` allocated)
+/// for all standard indels and local `delins` (`|M_p| <= 64`) and spills transparently when `> 64`.
+struct SmallSubList {
+    inline: [(usize, u8); SUB_STACK_CAP],
+    inline_len: usize,
+    heap: Vec<(usize, u8)>,
+}
+
+impl SmallSubList {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [(0, 0); SUB_STACK_CAP],
+            inline_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.heap.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, item: (usize, u8)) {
+        if !self.heap.is_empty() {
+            self.heap.push(item);
+        } else if self.inline_len < SUB_STACK_CAP {
+            self.inline[self.inline_len] = item;
+            self.inline_len += 1;
+        } else {
+            self.heap.reserve(SUB_STACK_CAP * 2);
+            self.heap.extend_from_slice(&self.inline);
+            self.heap.push(item);
+        }
+    }
+
+    #[inline]
+    fn push_if_canonical_diff(&mut self, wt_aa_u8: &[u8], pos: usize, alt_aa: u8) {
+        let wt = wt_aa_u8[pos];
+        if usize::from(alt_aa) < NUM_AA_CHANNELS
+            && usize::from(wt) < NUM_AA_CHANNELS
+            && wt != alt_aa
+        {
+            self.push((pos, alt_aa));
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, u8)] {
+        if self.heap.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            self.heap.as_slice()
+        }
+    }
+}
+
+/// Closed 2-variant placement plan for mixed `delins` (`INV-W27-UNIFIED-DELINS-FORWARD-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DelinsPlacementPlan {
+    /// At least one minimum-mismatch placement sits in a modeled region; marginalize strictly
+    /// over gap-evidenced placements in `p_lo..=p_hi`.
+    ModeledSweep { p_lo: usize, p_hi: usize },
+    /// No minimum-mismatch placement has gap evidence (gap sits in an unmodeled IDR); evaluate
+    /// strictly the single `p_best` alignment iff `M_{p_best}` carries modeled substitution evidence.
+    UnmodeledGapFallback { p_best: usize },
+}
+
+/// Populates `out` with surviving canonical substitutions `M_p` induced by a signed pure-deletion
+/// register shift `delta` around `span0`, in strictly ascending `pos` order.
+fn fill_pure_del_shift_subs(
     wt_aa_u8: &[u8],
     span0: IndelSpan,
     delta: isize,
-    sub_cost_fn: impl Fn(usize, usize) -> f64,
-) -> f64 {
-    let mut sub_cost = 0.0_f64;
+    out: &mut SmallSubList,
+) {
+    out.clear();
     if delta > 0 {
         #[expect(clippy::cast_sign_loss, reason = "delta > 0 checked immediately above")]
         let shift = delta as usize;
         for t in 0..shift {
-            let pos = span0.start() + t;
-            let alt_aa = usize::from(wt_aa_u8[span0.end() + t]);
-            if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += sub_cost_fn(pos, alt_aa);
-            }
+            out.push_if_canonical_diff(wt_aa_u8, span0.start() + t, wt_aa_u8[span0.end() + t]);
         }
     } else if delta < 0 {
         #[expect(
@@ -419,36 +528,27 @@ fn deletion_register_shift_sub_cost_with(
         )]
         let k_sh = (-delta) as usize;
         for t in 0..k_sh {
-            let pos = span0.end() - k_sh + t;
-            let alt_aa = usize::from(wt_aa_u8[span0.start() - k_sh + t]);
-            if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += sub_cost_fn(pos, alt_aa);
-            }
+            out.push_if_canonical_diff(
+                wt_aa_u8,
+                span0.end() - k_sh + t,
+                wt_aa_u8[span0.start() - k_sh + t],
+            );
         }
     }
-    sub_cost
 }
 
-/// Computes substitution cost for a signed insertion register shift `delta` around `ds0` using
-/// caller-supplied per-site substitution evaluator `sub_cost_fn(pos, alt_aa)`.
-fn insertion_register_shift_sub_cost_with(
-    wt_aa_u8: &[u8],
-    ds0: usize,
-    ins_len: usize,
-    delta: isize,
-    mut_aa_at: impl Fn(usize) -> u8,
-    sub_cost_fn: impl Fn(usize, usize) -> f64,
-) -> f64 {
-    let mut sub_cost = 0.0_f64;
+/// Populates `out` with surviving canonical substitutions `M_p` induced by a signed pure-insertion
+/// register shift `delta` around `ds0`, in strictly ascending `pos` order.
+fn fill_pure_ins_shift_subs(mut_view: MutSeqView<'_>, delta: isize, out: &mut SmallSubList) {
+    out.clear();
+    let ds0 = mut_view.span.start();
+    let ins_len = mut_view.ins_ascii.len();
     if delta > 0 {
         #[expect(clippy::cast_sign_loss, reason = "delta > 0 checked immediately above")]
         let shift = delta as usize;
         for t in 0..shift {
             let pos = ds0 + t;
-            let alt_aa = usize::from(mut_aa_at(ds0 + t));
-            if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += sub_cost_fn(pos, alt_aa);
-            }
+            out.push_if_canonical_diff(mut_view.wt_aa_u8, pos, mut_view.aa_at(ds0 + t));
         }
     } else if delta < 0 {
         #[expect(
@@ -458,13 +558,42 @@ fn insertion_register_shift_sub_cost_with(
         let k_sh = (-delta) as usize;
         for t in 0..k_sh {
             let pos = ds0 - k_sh + t;
-            let alt_aa = usize::from(mut_aa_at(ds0 - k_sh + ins_len + t));
-            if alt_aa < NUM_AA_CHANNELS && usize::from(wt_aa_u8[pos]) != alt_aa {
-                sub_cost += sub_cost_fn(pos, alt_aa);
-            }
+            out.push_if_canonical_diff(
+                mut_view.wt_aa_u8,
+                pos,
+                mut_view.aa_at(ds0 - k_sh + ins_len + t),
+            );
         }
     }
-    sub_cost
+}
+
+/// Populates `out` with surviving canonical substitutions `M_p` for a net-deletion `delins`
+/// candidate placing pure deletion `D_p = [p .. p + net_del)`, in strictly ascending `pos` order.
+fn fill_net_del_subs(mut_view: MutSeqView<'_>, p: usize, net_del: usize, out: &mut SmallSubList) {
+    out.clear();
+    let lo = p.min(mut_view.span.start());
+    for pos in lo..p {
+        out.push_if_canonical_diff(mut_view.wt_aa_u8, pos, mut_view.aa_at(pos));
+    }
+    let del_end = p + net_del;
+    let hi = del_end.max(mut_view.span.end());
+    for pos in del_end..hi {
+        out.push_if_canonical_diff(mut_view.wt_aa_u8, pos, mut_view.aa_at(pos - net_del));
+    }
+}
+
+/// Populates `out` with surviving canonical substitutions `M_p` for a net-insertion `delins`
+/// candidate placing internal pure insertion at `p in 1..L`, in strictly ascending `pos` order.
+fn fill_net_ins_subs(mut_view: MutSeqView<'_>, p: usize, net_ins: usize, out: &mut SmallSubList) {
+    out.clear();
+    let lo = p.min(mut_view.span.start());
+    for pos in lo..p {
+        out.push_if_canonical_diff(mut_view.wt_aa_u8, pos, mut_view.aa_at(pos));
+    }
+    let hi = p.max(mut_view.span.end());
+    for pos in p..hi {
+        out.push_if_canonical_diff(mut_view.wt_aa_u8, pos, mut_view.aa_at(pos + net_ins));
+    }
 }
 
 // ============================================================================
@@ -643,29 +772,206 @@ struct UnifiedMdiTowerSlot<'a> {
 }
 
 impl UnifiedMdiTowerSlot<'_> {
-    #[inline]
-    fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
+    /// Exact single-site conditional sum + `M x M` pairwise `J_ij` & low-rank Hopfield epistasis
+    /// in raw (pre-`/ T_t`) Potts nats (`INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`).
+    fn eval_subs_and_mm_raw_nats(&self, subs: &[(usize, u8)]) -> f64 {
         let Some(cond) = self.cond.as_deref() else {
             return 0.0;
         };
-        let wt_aa = usize::from(self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20));
-        if pos >= cond.len()
-            || alt_aa >= NUM_AA_CHANNELS
-            || wt_aa >= NUM_AA_CHANNELS
-            || wt_aa == alt_aa
-        {
+        if subs.is_empty() {
             return 0.0;
         }
-        let w = f64::from(self.ctx.site_weights[pos]);
-        if w == 0.0_f64 {
+        let mut total = 0.0_f64;
+        let mut n_active = 0usize;
+        for &(pos, alt_u8) in subs {
+            let wt_u8 = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
+            let alt_aa = usize::from(alt_u8);
+            let wt_aa = usize::from(wt_u8);
+            if pos >= cond.len()
+                || alt_aa >= NUM_AA_CHANNELS
+                || wt_aa >= NUM_AA_CHANNELS
+                || wt_aa == alt_aa
+            {
+                continue;
+            }
+            let w_p = f64::from(self.ctx.site_weights[pos]);
+            if w_p == 0.0_f64 {
+                continue;
+            }
+            n_active += 1;
+            let diff = f64::from(cond[pos][alt_aa]) - f64::from(cond[pos][wt_aa]);
+            if diff.is_finite() {
+                total += w_p * diff;
+            }
+        }
+        if n_active >= 2 {
+            total += self.eval_mm_epistasis_raw_nats(subs);
+        }
+        total
+    }
+
+    /// Exact `M x M` pairwise `J_ij` + `O(|M_act| * R)` Hopfield epistasis in raw Potts nats.
+    fn eval_mm_epistasis_raw_nats(&self, subs: &[(usize, u8)]) -> f64 {
+        let tower = self.ctx.tower;
+        let k = tower.k_neighbors;
+        let mut j_epi = 0.0_f64;
+        for &(pos_i, m_i_u8) in subs {
+            let w_i = f64::from(self.ctx.site_weights[pos_i]);
+            if w_i == 0.0_f64 {
+                continue;
+            }
+            let wt_i = usize::from(self.ctx.wt_aa_u8[pos_i]);
+            let m_i = usize::from(m_i_u8);
+            let row_e = pos_i * k;
+            for s in 0..k {
+                if !tower.graph.edge_mask[row_e + s] {
+                    continue;
+                }
+                let pos_j = tower.graph.nbr_idx[row_e + s] as usize;
+                if pos_j == pos_i {
+                    continue;
+                }
+                let Ok(idx_j) = subs.binary_search_by_key(&pos_j, |&(p, _)| p) else {
+                    continue;
+                };
+                let w_j = f64::from(self.ctx.site_weights[pos_j]);
+                if w_j == 0.0_f64 {
+                    continue;
+                }
+                let wt_j = usize::from(self.ctx.wt_aa_u8[pos_j]);
+                let m_j = usize::from(subs[idx_j].1);
+                let w_ij = f64::midpoint(w_i, w_j);
+                let j_base = (row_e + s) * 400;
+                let d_ep = f64::from(tower.j_ij[j_base + m_i * 20 + m_j])
+                    - f64::from(tower.j_ij[j_base + m_i * 20 + wt_j])
+                    - f64::from(tower.j_ij[j_base + wt_i * 20 + m_j])
+                    + f64::from(tower.j_ij[j_base + wt_i * 20 + wt_j]);
+                j_epi += w_ij * d_ep;
+            }
+        }
+        let mut total = 0.5_f64 * j_epi;
+
+        if let Some(hop) = &tower.hopfield {
+            let r = hop.rank;
+            let mut hop_epi = 0.0_f64;
+            for m in 0..r {
+                let mut dw_sum = 0.0_f64;
+                let mut w_dw_sum = 0.0_f64;
+                let mut w_dw_sq_sum = 0.0_f64;
+                for &(pos, alt_u8) in subs {
+                    let w_p = f64::from(self.ctx.site_weights[pos]);
+                    if w_p == 0.0_f64 {
+                        continue;
+                    }
+                    let wt = usize::from(self.ctx.wt_aa_u8[pos]);
+                    let alt = usize::from(alt_u8);
+                    let dw = f64::from(hop.w[(pos * NUM_AA_CHANNELS + alt) * r + m])
+                        - f64::from(hop.w[(pos * NUM_AA_CHANNELS + wt) * r + m]);
+                    dw_sum += dw;
+                    w_dw_sum += w_p * dw;
+                    w_dw_sq_sum += w_p * dw * dw;
+                }
+                hop_epi += f64::from(hop.gamma_eff[m]) * (w_dw_sum * dw_sum - w_dw_sq_sum);
+            }
+            total += 0.5_f64 * hop_epi;
+        }
+        total
+    }
+
+    /// Exact `M x D` deletion-vs-substitution coupling delta in raw Potts nats to be subtracted
+    /// from `M`'s WT-conditional logits so deleted sites `j in D` no longer couple to `q in M`
+    /// (`INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`).
+    fn eval_md_coupling_raw_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        let tower = self.ctx.tower;
+        let ds = span.start();
+        let de = span.end().min(tower.seq_len);
+        let del_len = de.saturating_sub(ds);
+        if del_len == 0 || subs.is_empty() {
             return 0.0;
         }
-        let diff = f64::from(cond[pos][alt_aa]) - f64::from(cond[pos][wt_aa]);
-        if diff.is_finite() {
-            w * diff * self.ctx.inv_potts_temp_f64()
-        } else {
-            0.0
+        let k = tower.k_neighbors;
+        let mut md_j_sum = 0.0_f64;
+        let mut has_active_sub = false;
+        for &(pos_q, alt_q_u8) in subs {
+            let w_q = f64::from(self.ctx.site_weights[pos_q]);
+            if w_q == 0.0_f64 {
+                continue;
+            }
+            has_active_sub = true;
+            let wt_q = usize::from(self.ctx.wt_aa_u8[pos_q]);
+            let alt_q = usize::from(alt_q_u8);
+            let row_e = pos_q * k;
+            for s in 0..k {
+                if !tower.graph.edge_mask[row_e + s] {
+                    continue;
+                }
+                let j = tower.graph.nbr_idx[row_e + s] as usize;
+                if j.wrapping_sub(ds) >= del_len {
+                    continue;
+                }
+                let wt_j = usize::from(self.ctx.wt_aa_u8.get(j).copied().unwrap_or(20));
+                if wt_j >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let j_base = (row_e + s) * 400;
+                let dj = f64::from(tower.j_ij[j_base + alt_q * 20 + wt_j])
+                    - f64::from(tower.j_ij[j_base + wt_q * 20 + wt_j]);
+                md_j_sum += w_q * dj;
+            }
         }
+        if !has_active_sub {
+            return 0.0;
+        }
+        let mut md_hop_sum = 0.0_f64;
+        if let Some(hop) = &tower.hopfield {
+            let r = hop.rank;
+            for m in 0..r {
+                let mut w_dm_sum = 0.0_f64;
+                for &(pos_q, alt_q_u8) in subs {
+                    let w_q = f64::from(self.ctx.site_weights[pos_q]);
+                    if w_q == 0.0_f64 {
+                        continue;
+                    }
+                    let wt_q = usize::from(self.ctx.wt_aa_u8[pos_q]);
+                    let alt_q = usize::from(alt_q_u8);
+                    let dw = f64::from(hop.w[(pos_q * NUM_AA_CHANNELS + alt_q) * r + m])
+                        - f64::from(hop.w[(pos_q * NUM_AA_CHANNELS + wt_q) * r + m]);
+                    w_dm_sum += w_q * dw;
+                }
+                if w_dm_sum == 0.0_f64 {
+                    continue;
+                }
+                let mut d_sum = 0.0_f64;
+                for j in ds..de {
+                    let wt_j = usize::from(self.ctx.wt_aa_u8.get(j).copied().unwrap_or(20));
+                    if wt_j < NUM_AA_CHANNELS {
+                        d_sum += f64::from(hop.w[(j * NUM_AA_CHANNELS + wt_j) * r + m]);
+                    }
+                }
+                md_hop_sum += f64::from(hop.gamma_eff[m]) * w_dm_sum * d_sum;
+            }
+        }
+        md_j_sum + md_hop_sum
+    }
+
+    fn eval_subs_nats(&self, subs: &[(usize, u8)]) -> f64 {
+        if subs.is_empty() {
+            return 0.0;
+        }
+        self.eval_subs_and_mm_raw_nats(subs) * self.ctx.inv_potts_temp_f64()
+    }
+
+    fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        let Some(cond) = self.cond.as_deref() else {
+            return 0.0;
+        };
+        let del_nats = score_tower_deletion_span_unified_mdi_nats_f64(self.ctx, cond, span);
+        if subs.is_empty() {
+            return del_nats;
+        }
+        let subs_raw = self.eval_subs_and_mm_raw_nats(subs);
+        let md_raw = self.eval_md_coupling_raw_nats(span, subs);
+        del_nats + (subs_raw - md_raw) * self.ctx.inv_potts_temp_f64()
     }
 }
 
@@ -830,34 +1136,33 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     }
 
     #[inline]
-    fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
+    fn has_any_sub_neural_evidence(&self, subs: &[(usize, u8)]) -> bool {
+        subs.iter()
+            .any(|&(pos, _)| self.has_neural_evidence(pos, pos + 1))
+    }
+
+    fn eval_subs_nats(&self, subs: &[(usize, u8)]) -> f64 {
+        if subs.is_empty() {
+            return 0.0;
+        }
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d {
-            sc += slot.eval_sub_nats(pos, alt_aa);
+            sc += slot.eval_subs_nats(subs);
         }
         if let Some(slot) = &self.evo {
-            sc += slot.eval_sub_nats(pos, alt_aa);
+            sc += slot.eval_subs_nats(subs);
         }
         sc
     }
 
-    fn eval_del_neural_nats(&self, span: IndelSpan) -> f64 {
+    fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
         let mut sc = 0.0_f64;
-        if let Some(slot) = &self.s3d
-            && let Some(cond) = slot.cond.as_deref()
-        {
-            sc += score_tower_deletion_span_unified_mdi_nats_f64(slot.ctx, cond, span);
+        if let Some(slot) = &self.s3d {
+            sc += slot.eval_del_and_subs_nats(span, subs);
         }
-        if let Some(slot) = &self.evo
-            && let Some(cond) = slot.cond.as_deref()
-        {
-            sc += score_tower_deletion_span_unified_mdi_nats_f64(slot.ctx, cond, span);
+        if let Some(slot) = &self.evo {
+            sc += slot.eval_del_and_subs_nats(span, subs);
         }
-        sc
-    }
-
-    fn eval_del_nats(&self, span: IndelSpan) -> f64 {
-        let mut sc = self.eval_del_neural_nats(span);
         if let Some(p3d) = self.phys3d {
             sc += p3d.eval_span_nats(span, 0, |_| 20);
         }
@@ -888,7 +1193,13 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         sc
     }
 
-    fn eval_ins_nats<F>(&self, prefix: usize, ins_len: usize, ins_aa_at: F) -> f64
+    fn eval_ins_and_subs_nats<F>(
+        &self,
+        prefix: usize,
+        ins_len: usize,
+        ins_aa_at: F,
+        subs: &[(usize, u8)],
+    ) -> f64
     where
         F: Fn(usize) -> u8,
     {
@@ -900,7 +1211,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         if let Some(p3d) = self.phys3d {
             sc += p3d.eval_span_nats(ins_span, ins_len, ins_aa_at);
         }
-        sc
+        sc + self.eval_subs_nats(subs)
     }
 }
 
@@ -914,9 +1225,13 @@ fn score_unified_mdi_deletion_marginalized_nats(
     if !views.has_span_evidence(span0.start(), (span0.end() + 1).min(l)) {
         return 0.0;
     }
+    if window.is_disabled() {
+        return views.eval_del_and_subs_nats(span0, &[]);
+    }
     let radius = window.radius_isize();
     let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
+    let mut subs = SmallSubList::new();
     for delta in -radius..=radius {
         let Some(shifted) = span0.shifted(delta, l) else {
             continue;
@@ -924,11 +1239,8 @@ fn score_unified_mdi_deletion_marginalized_nats(
         if !views.has_span_evidence(shifted.start(), (shifted.end() + 1).min(l)) {
             continue;
         }
-        let sub_cost_nats =
-            deletion_register_shift_sub_cost_with(wt_aa_u8, span0, delta, |pos, alt| {
-                views.eval_sub_nats(pos, alt)
-            });
-        cand_nats[n_cands] = views.eval_del_nats(shifted) + sub_cost_nats;
+        fill_pure_del_shift_subs(wt_aa_u8, span0, delta, &mut subs);
+        cand_nats[n_cands] = views.eval_del_and_subs_nats(shifted, subs.as_slice());
         n_cands += 1;
     }
     window.marginalize_f64(&cand_nats[..n_cands])
@@ -936,58 +1248,276 @@ fn score_unified_mdi_deletion_marginalized_nats(
 
 fn score_unified_mdi_insertion_marginalized_nats(
     views: &UnifiedMdiTowerViews<'_>,
-    wt_aa_u8: &[u8],
-    ds0: usize,
-    ins_ascii: &[u8],
+    mut_view: MutSeqView<'_>,
     window: RegisterShiftWindow,
 ) -> f64 {
-    let l = wt_aa_u8.len();
+    let l = mut_view.wt_aa_u8.len();
+    let ds0 = mut_view.span.start();
+    let ins_len = mut_view.ins_ascii.len();
     if !views.has_span_evidence(ds0 - 1, ds0 + 1) {
         return 0.0;
     }
-    let ins_len = ins_ascii.len();
+    if window.is_disabled() {
+        return views.eval_ins_and_subs_nats(ds0, ins_len, |o| mut_view.aa_at(ds0 + o), &[]);
+    }
     let radius = window.radius_isize();
-    let mut_aa_at = |idx: usize| -> u8 {
-        if idx < ds0 {
-            wt_aa_u8[idx]
-        } else if idx < ds0 + ins_len {
-            ascii_to_aa_u8(ins_ascii[idx - ds0])
-        } else {
-            wt_aa_u8[idx - ins_len]
-        }
-    };
     let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
+    let mut subs = SmallSubList::new();
     for delta in -radius..=radius {
         let Some(p) = ds0.checked_add_signed(delta) else {
             continue;
         };
-        if p > l {
+        // Strict internal support (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`): never shift onto
+        // abstained terminal boundaries `p == 0` or `p >= l`.
+        if p == 0 || p >= l {
             continue;
         }
-        let (ev_lo, ev_hi) = if p == 0 {
-            (0, 1)
-        } else if p == l {
-            (l - 1, l)
-        } else {
-            (p - 1, p + 1)
-        };
-        if !views.has_span_evidence(ev_lo, ev_hi) {
+        if !views.has_span_evidence(p - 1, p + 1) {
             continue;
         }
-        let sub_cost_nats = insertion_register_shift_sub_cost_with(
-            wt_aa_u8,
-            ds0,
+        fill_pure_ins_shift_subs(mut_view, delta, &mut subs);
+        cand_nats[n_cands] = views.eval_ins_and_subs_nats(
+            p,
             ins_len,
-            delta,
-            mut_aa_at,
-            |pos, alt| views.eval_sub_nats(pos, alt),
+            |offset| mut_view.aa_at(p + offset),
+            subs.as_slice(),
         );
-        cand_nats[n_cands] =
-            views.eval_ins_nats(p, ins_len, |offset| mut_aa_at(p + offset)) + sub_cost_nats;
         n_cands += 1;
     }
     window.marginalize_f64(&cand_nats[..n_cands])
+}
+
+/// Computes the exact `O(del_len)` / `O(1)`-space prefix-suffix minimum-mismatch placement plan
+/// for net-deletion `delins` (`del_len > ins_len > 0`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
+fn plan_net_del_delins(
+    views: &UnifiedMdiTowerViews<'_>,
+    mut_view: MutSeqView<'_>,
+    net_del: usize,
+    window: RegisterShiftWindow,
+) -> DelinsPlacementPlan {
+    let wt = mut_view.wt_aa_u8;
+    let l = wt.len();
+    let ds0 = mut_view.span.start();
+    let de0 = mut_view.span.end();
+    let ins_len = mut_view.ins_ascii.len();
+    let p_min_lo = ds0;
+    let p_min_hi = de0 - net_del;
+
+    let mut cur_pref = 0usize;
+    let mut cur_suff = (p_min_lo + net_del..de0)
+        .filter(|&i| mut_view.aa_at(i - net_del) != wt[i])
+        .count();
+    let mut gap_ev_count = (p_min_lo..(p_min_lo + net_del + 1).min(l))
+        .filter(|&i| views.has_span_evidence(i, i + 1))
+        .count();
+
+    let mut best_cost = usize::MAX;
+    let mut p_best = p_min_lo;
+    let mut p_best_ev: Option<usize> = None;
+
+    for p in p_min_lo..=p_min_hi {
+        let cost = cur_pref + cur_suff;
+        let has_ev = gap_ev_count > 0;
+        if cost < best_cost {
+            best_cost = cost;
+            p_best = p;
+            p_best_ev = has_ev.then_some(p);
+        } else if cost == best_cost && p_best_ev.is_none() && has_ev {
+            p_best_ev = Some(p);
+        }
+        if p < p_min_hi {
+            if mut_view.aa_at(p) != wt[p] {
+                cur_pref += 1;
+            }
+            if mut_view.aa_at(p) != wt[p + net_del] {
+                cur_suff -= 1;
+            }
+            if views.has_span_evidence(p, p + 1) {
+                gap_ev_count -= 1;
+            }
+            let enter = p + net_del + 1;
+            if enter < l && views.has_span_evidence(enter, enter + 1) {
+                gap_ev_count += 1;
+            }
+        }
+    }
+
+    let Some(p_ev) = p_best_ev else {
+        return DelinsPlacementPlan::UnmodeledGapFallback { p_best };
+    };
+    let r = usize::from(window.half_window());
+    let (p_lo, p_hi) = if r == 0 {
+        (p_ev, p_ev)
+    } else if ins_len <= LOCAL_DELINS_MAX_MIN_LEN {
+        (ds0.saturating_sub(r), (p_min_hi + r).min(l - net_del))
+    } else {
+        (p_ev.saturating_sub(r), (p_ev + r).min(l - net_del))
+    };
+    DelinsPlacementPlan::ModeledSweep { p_lo, p_hi }
+}
+
+/// Evaluates mixed `delins` with net deletion (`del_len > ins_len > 0`) via exact single-gap
+/// Durbin Forward `log_sum_exp` (`INV-W27-UNIFIED-DELINS-FORWARD-2`).
+fn score_unified_mdi_net_del_delins_nats(
+    views: &UnifiedMdiTowerViews<'_>,
+    mut_view: MutSeqView<'_>,
+    window: RegisterShiftWindow,
+) -> f64 {
+    let l = mut_view.wt_aa_u8.len();
+    let ds0 = mut_view.span.start();
+    let de0 = mut_view.span.end();
+    if !views.has_span_evidence(ds0, (de0 + 1).min(l)) {
+        return 0.0;
+    }
+    let net_del = mut_view.span.len() - mut_view.ins_ascii.len();
+    let mut subs = SmallSubList::new();
+    match plan_net_del_delins(views, mut_view, net_del, window) {
+        DelinsPlacementPlan::UnmodeledGapFallback { p_best } => {
+            fill_net_del_subs(mut_view, p_best, net_del, &mut subs);
+            if !views.has_any_sub_neural_evidence(subs.as_slice()) {
+                return 0.0;
+            }
+            let span = IndelSpan {
+                start: p_best,
+                end: p_best + net_del,
+            };
+            views.eval_del_and_subs_nats(span, subs.as_slice())
+        }
+        DelinsPlacementPlan::ModeledSweep { p_lo, p_hi } => {
+            let mut cand_nats = [0.0_f64; MAX_DELINS_CANDS];
+            let mut n_cands = 0usize;
+            for p in p_lo..=p_hi {
+                let del_end = p + net_del;
+                if !views.has_span_evidence(p, (del_end + 1).min(l)) {
+                    continue;
+                }
+                fill_net_del_subs(mut_view, p, net_del, &mut subs);
+                let span = IndelSpan {
+                    start: p,
+                    end: del_end,
+                };
+                cand_nats[n_cands] = views.eval_del_and_subs_nats(span, subs.as_slice());
+                n_cands += 1;
+            }
+            window.marginalize_f64(&cand_nats[..n_cands])
+        }
+    }
+}
+
+/// Computes the exact `O(del_len)` / `O(1)`-space prefix-suffix minimum-mismatch placement plan
+/// for net-insertion `delins` (`ins_len > del_len > 0`, `l >= 2`,
+/// `INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
+fn plan_net_ins_delins(
+    views: &UnifiedMdiTowerViews<'_>,
+    mut_view: MutSeqView<'_>,
+    net_ins: usize,
+    window: RegisterShiftWindow,
+) -> DelinsPlacementPlan {
+    let wt = mut_view.wt_aa_u8;
+    let l = wt.len();
+    let ds0 = mut_view.span.start();
+    let de0 = mut_view.span.end();
+    let del_len = mut_view.span.len();
+    let p_min_lo = ds0.max(1);
+    let p_min_hi = de0.min(l - 1);
+
+    let mut cur_pref = (ds0..p_min_lo)
+        .filter(|&i| mut_view.aa_at(i) != wt[i])
+        .count();
+    let mut cur_suff = (p_min_lo..de0)
+        .filter(|&i| mut_view.aa_at(i + net_ins) != wt[i])
+        .count();
+
+    let mut best_cost = usize::MAX;
+    let mut p_best = p_min_lo;
+    let mut p_best_ev: Option<usize> = None;
+
+    for (p, &wt_p) in wt.iter().enumerate().take(p_min_hi + 1).skip(p_min_lo) {
+        let cost = cur_pref + cur_suff;
+        let has_ev = views.has_span_evidence(p - 1, p + 1);
+        if cost < best_cost {
+            best_cost = cost;
+            p_best = p;
+            p_best_ev = has_ev.then_some(p);
+        } else if cost == best_cost && p_best_ev.is_none() && has_ev {
+            p_best_ev = Some(p);
+        }
+        if p < p_min_hi {
+            if mut_view.aa_at(p) != wt_p {
+                cur_pref += 1;
+            }
+            if mut_view.aa_at(p + net_ins) != wt_p {
+                cur_suff -= 1;
+            }
+        }
+    }
+
+    let Some(p_ev) = p_best_ev else {
+        return DelinsPlacementPlan::UnmodeledGapFallback { p_best };
+    };
+    let r = usize::from(window.half_window());
+    let (p_lo, p_hi) = if r == 0 {
+        (p_ev, p_ev)
+    } else if del_len <= LOCAL_DELINS_MAX_MIN_LEN {
+        (ds0.saturating_sub(r).max(1), (de0 + r).min(l - 1))
+    } else {
+        (p_ev.saturating_sub(r).max(1), (p_ev + r).min(l - 1))
+    };
+    DelinsPlacementPlan::ModeledSweep { p_lo, p_hi }
+}
+
+/// Evaluates mixed `delins` with net insertion (`ins_len > del_len > 0`) via exact single-gap
+/// internal Durbin Forward `log_sum_exp` (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`,
+/// `INV-W27-UNIFIED-DELINS-FORWARD-2`).
+fn score_unified_mdi_net_ins_delins_nats(
+    views: &UnifiedMdiTowerViews<'_>,
+    mut_view: MutSeqView<'_>,
+    window: RegisterShiftWindow,
+) -> f64 {
+    let l = mut_view.wt_aa_u8.len();
+    if l < 2 {
+        return 0.0;
+    }
+    let ds0 = mut_view.span.start();
+    let de0 = mut_view.span.end();
+    if !views.has_span_evidence(ds0.saturating_sub(1), (de0 + 1).min(l)) {
+        return 0.0;
+    }
+    let net_ins = mut_view.ins_ascii.len() - mut_view.span.len();
+    let mut subs = SmallSubList::new();
+    match plan_net_ins_delins(views, mut_view, net_ins, window) {
+        DelinsPlacementPlan::UnmodeledGapFallback { p_best } => {
+            fill_net_ins_subs(mut_view, p_best, net_ins, &mut subs);
+            if !views.has_any_sub_neural_evidence(subs.as_slice()) {
+                return 0.0;
+            }
+            views.eval_ins_and_subs_nats(
+                p_best,
+                net_ins,
+                |offset| mut_view.aa_at(p_best + offset),
+                subs.as_slice(),
+            )
+        }
+        DelinsPlacementPlan::ModeledSweep { p_lo, p_hi } => {
+            let mut cand_nats = [0.0_f64; MAX_DELINS_CANDS];
+            let mut n_cands = 0usize;
+            for p in p_lo..=p_hi {
+                if !views.has_span_evidence(p - 1, p + 1) {
+                    continue;
+                }
+                fill_net_ins_subs(mut_view, p, net_ins, &mut subs);
+                cand_nats[n_cands] = views.eval_ins_and_subs_nats(
+                    p,
+                    net_ins,
+                    |offset| mut_view.aa_at(p + offset),
+                    subs.as_slice(),
+                );
+                n_cands += 1;
+            }
+            window.marginalize_f64(&cand_nats[..n_cands])
+        }
+    }
 }
 
 /// Evaluates a fused `UnifiedMdi` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span
@@ -998,15 +1528,17 @@ fn score_unified_mdi_insertion_marginalized_nats(
 ///   (`del_len == 0 && (ds0 == 0 || ds0 >= seq_len)`).
 /// - Equal-length replacements (`del_len == ins_len > 0`) dispatch directly to
 ///   [`score_pvvep07_multi_mutant`].
-/// - Pure deletions and internal pure insertions marginalize over `(2*R + 1)`-point Boltzmann
-///   register shifts (`fused.indel_reg_policy` `half_window`, enforced physical `beta = 1.0 nat^-1`)
-///   in homogeneous calibrated physical `T = 1.0` nats (3-way simplex HMM transitions, temperature-
-///   calibrated Potts emissions `/ T_t`, bounded uniform 20-AA insertion log-odds `<= +ln 20`, and
-///   matching calibrated tower shift substitution costs) before dividing once by `sigma_cal_ref_nats`,
-///   with zero per-variant heap allocations.
-/// - Mixed `delins` (`del_len != ins_len`, both `> 0`) sums unshifted deletion + internal
-///   insertion weighted by surviving flanks `(ds0 - 1, de0)` in calibrated physical nats and
-///   divides once by `sigma_cal_ref_nats` (abstaining on terminal insertions when `ds0 == 0 || de0 >= seq_len`).
+/// - Pure deletions and internal pure insertions marginalize over `(2*R + 1)`-point Durbin (1998)
+///   Forward register shifts (`fused.indel_reg_policy` `half_window`, enforced physical
+///   `beta = 1.0 nat^-1`) in homogeneous calibrated physical `T = 1.0` nats (3-way simplex HMM
+///   transitions, temperature-calibrated Potts emissions `/ T_t`, bounded uniform 20-AA insertion
+///   log-odds `<= +ln 20`, and exact Potts `J_ij` / Hopfield shift substitution Hamiltonians)
+///   before dividing once by `sigma_cal_ref_nats`, with zero per-variant heap allocations on
+///   standard indels. Insertion shifts strictly exclude terminal endpoints `p == 0 || p >= seq_len`.
+/// - Mixed `delins` (`del_len != ins_len`, both `> 0`) marginalizes single-gap net deletions or
+///   internal net insertions via Durbin Forward `log_sum_exp` with exact `O(del_len)` / `O(1)`-space
+///   prefix-suffix minimum-mismatch placement anchored on modeled gap evidence (never falling back
+///   to double gap-open `del + ins`, even when `half_window == 0`).
 #[must_use]
 pub fn score_pvvep07_indel_edit_span_unified_mdi(
     fused: &Pvvep07FusedOutput,
@@ -1049,31 +1581,20 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
     let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
     let need_cond = !span.is_empty() || (!window.is_disabled() && ins_len > 0);
     let views = UnifiedMdiTowerViews::build(fused, wt_aa_u8, need_cond, phys3d);
+    let mut_view = MutSeqView {
+        wt_aa_u8,
+        span,
+        ins_ascii,
+    };
 
-    let free_energy_nats = if window.is_disabled() || (!span.is_empty() && ins_len > 0) {
-        let mut total_nats = 0.0_f64;
-        if !span.is_empty() {
-            total_nats += views.eval_del_neural_nats(span);
-        }
-        if ins_len > 0 {
-            total_nats += views
-                .eval_ins_neural_nats(span, ins_len, &|offset| ascii_to_aa_u8(ins_ascii[offset]));
-        }
-        if let Some(p3d) = views.phys3d {
-            total_nats +=
-                p3d.eval_span_nats(span, ins_len, |offset| ascii_to_aa_u8(ins_ascii[offset]));
-        }
-        total_nats
-    } else if span.is_empty() {
-        score_unified_mdi_insertion_marginalized_nats(
-            &views,
-            wt_aa_u8,
-            span.start(),
-            ins_ascii,
-            window,
-        )
-    } else {
+    let free_energy_nats = if span.is_empty() {
+        score_unified_mdi_insertion_marginalized_nats(&views, mut_view, window)
+    } else if ins_len == 0 {
         score_unified_mdi_deletion_marginalized_nats(&views, wt_aa_u8, span, window)
+    } else if span.len() > ins_len {
+        score_unified_mdi_net_del_delins_nats(&views, mut_view, window)
+    } else {
+        score_unified_mdi_net_ins_delins_nats(&views, mut_view, window)
     };
 
     free_energy_nats / views.sigma_cal_ref_eff

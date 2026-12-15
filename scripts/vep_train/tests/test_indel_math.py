@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
-import pytest
 import torch
 import torch.nn.functional as F
 
@@ -626,3 +626,355 @@ def test_wave26_durbin_forward_log_sum_exp_invariants_and_torch_parity() -> None
             ).item()
         )
         assert edge_ins_f < -1.0 and abs(edge_ins_f - edge_ins_p) < 1e-6
+
+
+def test_wave27_near_terminal_insertion_no_abstention_leak() -> None:
+    from vep_train.indel_math import (
+        score_fused_indel_edit_unified_mdi_numpy,
+        score_indel_edit_unified_mdi_numpy,
+    )
+    from vep_train.model_v2 import score_unified_mdi_edit_span
+
+    # Terminal repeat `M A A A K ... K` (M=10, A=0, K=8)
+    wt = np.array([10, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 17, 8], dtype=np.int64)
+    seq_len, k = len(wt), 2
+    h = np.full((seq_len, 20), -18.0, dtype=np.float32)
+    h[np.arange(seq_len), wt] = 0.0
+    j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+    nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+    hmm = np.tile(np.array([-5.0, -1.5, -6.0, -1.2], dtype=np.float32), (seq_len, 1))
+    ins_l = np.zeros((seq_len, 20), dtype=np.float32)
+    t3d = {
+        "h_i": h,
+        "cond_logits": h.copy(),
+        "j_ij": j_ij,
+        "nbr_idx": nbr_idx,
+        "edge_mask": edge_mask,
+        "indel_hmm_logits": hmm,
+        "ins_aa_logits": ins_l,
+    }
+    fused = {
+        "fused_single_de": np.zeros((seq_len, 20), dtype=np.float32),
+        "alpha_3d": np.ones(seq_len, dtype=np.float32),
+        "beta_evo": np.zeros(seq_len, dtype=np.float32),
+        "sigma_3d": 1.0,
+        "sigma_evo": None,
+        "s3d_potts_temp": 1.0,
+        "evo_potts_temp": 1.0,
+    }
+
+    for hw in (1, 3, 16):
+        for pos, aa_ins in ((1, np.array([10], dtype=np.int64)), (seq_len - 1, np.array([8], dtype=np.int64))):
+            s1 = score_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=pos, del_end=pos, ins_aa=aa_ins,
+                h_i=h, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+                indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0, indel_reg_half_win=hw,
+            )
+            sf = score_fused_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=pos, del_end=pos, ins_aa=aa_ins,
+                fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
+            )
+            sp = float(
+                score_unified_mdi_edit_span(
+                    wt_aa=torch.from_numpy(wt), del_start=pos, del_end=pos, ins_aa=aa_ins,
+                    h_i=torch.from_numpy(h), j_ij=torch.from_numpy(j_ij),
+                    nbr_idx=torch.from_numpy(nbr_idx), edge_mask=torch.from_numpy(edge_mask),
+                    indel_hmm_logits=torch.from_numpy(hmm), ins_aa_logits=torch.from_numpy(ins_l),
+                    sigma=1.0, indel_reg_half_win=hw,
+                ).item()
+            )
+            assert s1 < -4.0 and abs(s1 - sf) < 1e-12 and abs(s1 - sp) < 1e-10
+        # Pure terminal insertions directly at 0 and L still abstain cleanly at 0.0
+        for pos, aa_ins in ((0, np.array([10], dtype=np.int64)), (seq_len, np.array([8], dtype=np.int64))):
+            assert score_fused_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=pos, del_end=pos, ins_aa=aa_ins,
+                fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
+            ) == 0.0
+
+
+def test_wave27_unified_delins_local_distant_and_boundary_parity() -> None:
+    from vep_train.indel_math import (
+        score_fused_indel_edit_unified_mdi_numpy,
+        score_indel_edit_unified_mdi_numpy,
+    )
+    from vep_train.model_v2 import score_unified_mdi_edit_span
+
+    seq_len, k = 260, 2
+    wt = np.arange(seq_len, dtype=np.int64) % 20
+    h = np.full((seq_len, 20), -20.0, dtype=np.float32)
+    h[np.arange(seq_len), wt] = 0.0
+    j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+    nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+    hmm = np.tile(np.array([-4.5, -1.0, -5.0, -1.0], dtype=np.float32), (seq_len, 1))
+    ins_l = np.zeros((seq_len, 20), dtype=np.float32)
+    t3d = {
+        "h_i": h, "cond_logits": h.copy(), "j_ij": j_ij, "nbr_idx": nbr_idx,
+        "edge_mask": edge_mask, "indel_hmm_logits": hmm, "ins_aa_logits": ins_l,
+    }
+    fused = {
+        "fused_single_de": np.zeros((seq_len, 20), dtype=np.float32),
+        "alpha_3d": np.ones(seq_len, dtype=np.float32),
+        "beta_evo": np.zeros(seq_len, dtype=np.float32),
+        "sigma_3d": 1.0, "sigma_evo": None, "s3d_potts_temp": 1.0, "evo_potts_temp": 1.0,
+    }
+
+    # 1. Distant S65T:del238 (`ds0=64, de0=238, ins_len=173, net_del=1`) -> NumPy == PyTorch == del238 + S65T
+    alt_64 = (int(wt[64]) + 5) % 20
+    ins_s65t_del238 = np.concatenate([np.array([alt_64], dtype=np.int64), wt[65:237]], axis=0)
+    got_np = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=64, del_end=238, ins_aa=ins_s65t_del238,
+        fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    got_pt = float(
+        score_unified_mdi_edit_span(
+            wt_aa=torch.from_numpy(wt), del_start=64, del_end=238, ins_aa=ins_s65t_del238,
+            h_i=torch.from_numpy(h), j_ij=torch.from_numpy(j_ij),
+            nbr_idx=torch.from_numpy(nbr_idx), edge_mask=torch.from_numpy(edge_mask),
+            indel_hmm_logits=torch.from_numpy(hmm), ins_aa_logits=torch.from_numpy(ins_l),
+            sigma=1.0, indel_reg_half_win=3,
+        ).item()
+    )
+    del238 = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=237, del_end=238, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    sub65 = float(h[64, alt_64] - h[64, wt[64]])
+    assert abs(got_np - (del238 + sub65)) < 1e-6 and abs(got_np - got_pt) < 1e-10
+
+    # 2. Partial-coverage folded S65T + unmodeled IDR del238 (`F=[0..225), U=[225..260), R=16`)
+    #    and local S45T:del58 (`F=[0..50), U=[50..260), R=3`) never pull IDR gap into folded core.
+    sw_dist = np.ones(seq_len, dtype=np.float32)
+    sw_dist[225:] = 0.0
+    f_dist = dict(fused)
+    f_dist["alpha_3d"] = sw_dist
+    got_pc_dist_np = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=64, del_end=238, ins_aa=ins_s65t_del238,
+        fused=f_dist, s3d_out=t3d, evo_out=None, indel_reg_half_win=16,
+    )
+    got_pc_dist_pt = float(
+        score_unified_mdi_edit_span(
+            wt_aa=torch.from_numpy(wt), del_start=64, del_end=238, ins_aa=ins_s65t_del238,
+            h_i=torch.from_numpy(h), j_ij=torch.from_numpy(j_ij),
+            nbr_idx=torch.from_numpy(nbr_idx), edge_mask=torch.from_numpy(edge_mask),
+            indel_hmm_logits=torch.from_numpy(hmm), ins_aa_logits=torch.from_numpy(ins_l),
+            sigma=1.0, site_weights=torch.from_numpy(sw_dist), indel_reg_half_win=16,
+        ).item()
+    )
+    assert abs(got_pc_dist_np - sub65) < 1e-10 and abs(got_pc_dist_np - got_pc_dist_pt) < 1e-10
+
+    sw_loc = np.ones(seq_len, dtype=np.float32)
+    sw_loc[50:] = 0.0
+    alt_45 = (int(wt[45]) + 3) % 20
+    ins_s45t_del58 = np.concatenate([np.array([alt_45], dtype=np.int64), wt[46:58]], axis=0)
+    sub45 = float(h[45, alt_45] - h[45, wt[45]])
+    got_pc_loc = score_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=45, del_end=59, ins_aa=ins_s45t_del58,
+        h_i=h, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+        indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+        site_weights=sw_loc, indel_reg_half_win=3,
+    )
+    assert abs(got_pc_loc - sub45) < 1e-10
+
+
+def test_wave27_exact_potts_j_and_hopfield_brute_force_hamiltonian_oracle() -> None:
+    from vep_train.indel_math import (
+        _numpy_tower_cond_and_single_de,
+        durbin_forward_log_sum_exp_numpy,
+        fused_sigma_cal_ref_nats_numpy,
+        score_fused_indel_edit_unified_mdi_numpy,
+        score_indel_edit_unified_mdi_numpy,
+    )
+    from vep_train.model_v2 import score_unified_mdi_edit_span
+
+    seq_len, k, rank = 16, 4, 4
+    rng = np.random.default_rng(2727)
+    wt = np.array([(i * 3 + 1) % 20 for i in range(seq_len)], dtype=np.int64)
+    offsets = [-2, -1, 1, 2]
+    nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+    rev_slot = np.full((seq_len, k), -1, dtype=np.int64)
+    for i in range(seq_len):
+        for s, off in enumerate(offsets):
+            j = i + off
+            if 0 <= j < seq_len:
+                nbr_idx[i, s] = j
+                edge_mask[i, s] = True
+                rev_slot[i, s] = { -2: 3, -1: 2, 1: 1, 2: 0 }[off]
+
+    def _make_dyadic_tower(with_hop: bool) -> dict[str, Any]:
+        h_i = np.zeros((seq_len, 20), dtype=np.float32)
+        h_i[:, :19] = rng.integers(-8, 9, size=(seq_len, 19)).astype(np.float32) * np.float32(0.125)
+        h_i[:, 19] = -h_i[:, :19].sum(axis=1)
+        j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+        for i in range(seq_len):
+            for s in range(k):
+                if not edge_mask[i, s]:
+                    continue
+                j = int(nbr_idx[i, s])
+                if j <= i:
+                    continue
+                mat = np.zeros((20, 20), dtype=np.float32)
+                mat[:19, :19] = rng.integers(-4, 5, size=(19, 19)).astype(np.float32) * np.float32(0.0625)
+                mat[:19, 19] = -mat[:19, :19].sum(axis=1)
+                mat[19, :] = -mat[:19, :].sum(axis=0)
+                j_ij[i, s] = mat
+                j_ij[j, int(rev_slot[i, s])] = mat.T
+        hop_w = None
+        hop_g = None
+        if with_hop:
+            hop_w = np.zeros((seq_len, 20, rank), dtype=np.float32)
+            hop_w[:, :19, :] = rng.integers(-4, 5, size=(seq_len, 19, rank)).astype(np.float32) * np.float32(0.0625)
+            hop_w[:, 19, :] = -hop_w[:, :19, :].sum(axis=1)
+            hop_g = np.array([0.25, 0.5, 0.125, 0.375], dtype=np.float32)
+        cond, _ = _numpy_tower_cond_and_single_de(
+            h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+        )
+        return {
+            "h_i": h_i,
+            "cond_logits": cond,
+            "j_ij": j_ij,
+            "nbr_idx": nbr_idx,
+            "edge_mask": edge_mask,
+            "indel_hmm_logits": np.tile(np.array([-1.8, -0.5, -2.1, -0.7], dtype=np.float32), (seq_len, 1)),
+            "ins_aa_logits": np.zeros((seq_len, 20), dtype=np.float32),
+            "hopfield_w": hop_w,
+            "hopfield_gamma_eff": hop_g,
+        }
+
+    t3d = _make_dyadic_tower(with_hop=False)
+    tevo = _make_dyadic_tower(with_hop=True)
+    t3, te = 1.314, 2.255
+    w3, we = 0.45, 0.55
+    alpha_3d = np.full(seq_len, w3, dtype=np.float32)
+    beta_evo = np.full(seq_len, we, dtype=np.float32)
+    fused = {
+        "fused_single_de": np.zeros((seq_len, 20), dtype=np.float32),
+        "alpha_3d": alpha_3d,
+        "beta_evo": beta_evo,
+        "sigma_3d": 1.75,
+        "sigma_evo": 2.40,
+        "s3d_potts_temp": t3,
+        "evo_potts_temp": te,
+    }
+    sig = fused_sigma_cal_ref_nats_numpy(fused)
+
+    def _brute_tower_e(tower: dict[str, Any], temp: float, w_c: float, seq: np.ndarray, alive: list[bool]) -> float:
+        e = 0.0
+        for i in range(seq_len):
+            if not alive[i]:
+                continue
+            ai = int(seq[i])
+            e += w_c * float(tower["h_i"][i, ai])
+            for s in range(k):
+                if not edge_mask[i, s]:
+                    continue
+                j = int(nbr_idx[i, s])
+                if j > i and alive[j]:
+                    e += w_c * float(tower["j_ij"][i, s, ai, int(seq[j])])
+        if tower["hopfield_w"] is not None:
+            w64 = tower["hopfield_w"].astype(np.float64)
+            g64 = tower["hopfield_gamma_eff"].astype(np.float64)
+            for i in range(seq_len):
+                if not alive[i]:
+                    continue
+                for j in range(i + 1, seq_len):
+                    if alive[j]:
+                        e += w_c * float(np.sum(g64 * w64[i, int(seq[i])] * w64[j, int(seq[j])]))
+        return e / temp
+
+    def _brute_del_hmm(tower: dict[str, Any], w_c: float, ds: int, de: int) -> float:
+        if ds >= de:
+            return 0.0
+        tot = 0.0
+        for i in range(ds, de):
+            lmm, lmd, _mi, ldd, _dm, _ii, _im = indel_transition_simplex_numpy(tower["indel_hmm_logits"][i])
+            tot += w_c * ((lmd - lmm) if i == ds else (ldd - lmm))
+        if de < seq_len:
+            lmm, _md, _mi, _dd, ldm, _ii, _im = indel_transition_simplex_numpy(tower["indel_hmm_logits"][de])
+            tot += w_c * (ldm - lmm)
+        return tot
+
+    all_alive = [True] * seq_len
+    e_wt = _brute_tower_e(t3d, t3, float(np.float32(w3)), wt, all_alive) + _brute_tower_e(
+        tevo, te, float(np.float32(we)), wt, all_alive
+    )
+
+    def _brute_del_and_subs(ds: int, de: int, subs: list[tuple[int, int]]) -> float:
+        seq = wt.copy()
+        alive = [True] * seq_len
+        for idx in range(ds, de):
+            alive[idx] = False
+        for p, a in subs:
+            seq[p] = a
+        e_mut = _brute_tower_e(t3d, t3, float(np.float32(w3)), seq, alive) + _brute_tower_e(
+            tevo, te, float(np.float32(we)), seq, alive
+        )
+        hmm_d = _brute_del_hmm(t3d, float(np.float32(w3)), ds, de) + _brute_del_hmm(
+            tevo, float(np.float32(we)), ds, de
+        )
+        return hmm_d + (e_mut - e_wt)
+
+    # (a)+(b) Pure deletion with |delta| = 1, 2, 3 shifts matches exact O(L^2) brute-force LSE to < 1e-10
+    ds0, de0 = 6, 8
+    for hw in (1, 2, 3):
+        got_nats = (
+            score_fused_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=ds0, del_end=de0, ins_aa=np.zeros(0, dtype=np.int64),
+                fused=fused, s3d_out=t3d, evo_out=tevo, indel_reg_half_win=hw,
+            )
+            * sig
+        )
+        cands = []
+        for delta in range(-hw, hw + 1):
+            subs = []
+            if delta > 0:
+                subs = [(ds0 + t, int(wt[de0 + t])) for t in range(delta)]
+            elif delta < 0:
+                k_sh = -delta
+                subs = [(de0 - k_sh + t, int(wt[ds0 - k_sh + t])) for t in range(k_sh)]
+            cands.append(_brute_del_and_subs(ds0 + delta, de0 + delta, subs))
+        assert abs(got_nats - durbin_forward_log_sum_exp_numpy(cands)) < 1e-10
+
+    # (c) Coupled sub@5 + del@7 (`del=3, ins=2`) matches brute-force < 1e-10 AND single-tower NumPy == PyTorch < 1e-10!
+    alt_5 = (int(wt[5]) + 6) % 20
+    ins_coupled = np.array([alt_5, int(wt[6])], dtype=np.int64)
+    got_coupled_nats = (
+        score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=5, del_end=8, ins_aa=ins_coupled,
+            fused=fused, s3d_out=t3d, evo_out=tevo, indel_reg_half_win=0,
+        )
+        * sig
+    )
+    assert abs(got_coupled_nats - _brute_del_and_subs(7, 8, [(5, alt_5)])) < 1e-10
+
+    # Single-tower Evo (with Hopfield + J_ij) NumPy vs PyTorch parity across hw=0 and hw=3
+    for ds_c, de_c, ins_c in (
+        (6, 8, np.zeros(0, dtype=np.int64)),
+        (6, 6, np.array([2, 11], dtype=np.int64)),
+        (5, 8, ins_coupled),
+        (6, 7, np.array([(int(wt[6]) + 2) % 20, (int(wt[6]) + 7) % 20], dtype=np.int64)),
+    ):
+        for hw in (0, 3):
+            v_np = score_indel_edit_unified_mdi_numpy(
+                wt_aa=wt, del_start=ds_c, del_end=de_c, ins_aa=ins_c,
+                h_i=tevo["h_i"], j_ij=tevo["j_ij"], nbr_idx=nbr_idx, edge_mask=edge_mask,
+                indel_hmm_logits=tevo["indel_hmm_logits"], ins_aa_logits=tevo["ins_aa_logits"],
+                sigma=2.40, site_weights=beta_evo, hopfield_w=tevo["hopfield_w"],
+                hopfield_gamma_eff=tevo["hopfield_gamma_eff"], potts_temp=te, indel_reg_half_win=hw,
+            )
+            v_pt = float(
+                score_unified_mdi_edit_span(
+                    wt_aa=torch.from_numpy(wt), del_start=ds_c, del_end=de_c, ins_aa=ins_c,
+                    h_i=torch.from_numpy(tevo["h_i"]), j_ij=torch.from_numpy(tevo["j_ij"]),
+                    nbr_idx=torch.from_numpy(nbr_idx), edge_mask=torch.from_numpy(edge_mask),
+                    indel_hmm_logits=torch.from_numpy(tevo["indel_hmm_logits"]),
+                    ins_aa_logits=torch.from_numpy(tevo["ins_aa_logits"]),
+                    sigma=2.40, site_weights=torch.from_numpy(beta_evo),
+                    hopfield_w=torch.from_numpy(tevo["hopfield_w"]),
+                    hopfield_gamma_eff=torch.from_numpy(tevo["hopfield_gamma_eff"]),
+                    potts_temp=te, indel_reg_half_win=hw,
+                ).item()
+            )
+            assert abs(v_np - v_pt) < 1e-10, f"NumPy vs PyTorch mismatch ({ds_c},{de_c},{ins_c},hw={hw}): {v_np} vs {v_pt}"

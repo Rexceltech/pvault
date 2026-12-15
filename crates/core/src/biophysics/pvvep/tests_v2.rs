@@ -1686,7 +1686,10 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     let s_del = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 9), b"");
     let s_ins = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 6), b"GK");
     let s_delins = score_pvvep07_indel_edit_span_unified_mdi(&fused_eq, &fix.wt_aa, (6, 9), b"GK");
-    assert!((s_delins - (s_del + s_ins)).abs() < 1e-12);
+    assert!(s_delins.is_finite());
+    // Wave 27 (`INV-W27-UNIFIED-DELINS-FORWARD-2`): `(6, 9) + b"GK"` is a single-gap net deletion
+    // (`net_del = 1`) + compensating substitutions, NOT double gap-open `del(6, 9) + ins(6, "GK")`.
+    assert_ne!(s_delins.to_bits(), (s_del + s_ins).to_bits());
 
     let mut del_seq = Vec::new();
     del_seq.extend_from_slice(&fix.wt_ascii[..6]);
@@ -2658,27 +2661,180 @@ fn build_helix_loop_3d_sites(
         .collect()
 }
 
-fn ref_tower_sub_nats(fused: &Pvvep07FusedOutput, wt_aa: &[u8], pos: usize, alt: usize) -> f64 {
-    let wt = usize::from(wt_aa[pos]);
-    if alt >= 20 || wt >= 20 || wt == alt {
+fn ref_tower_mm_raw(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    weights: &[f32],
+    wt_aa: &[u8],
+    active: &[(usize, u8)],
+) -> f64 {
+    if active.len() < 2 {
         return 0.0;
     }
-    let mut sc = 0.0_f64;
-    if let Some(cond) = fused.struct3d_cond_logits.as_deref()
-        && fused.sigma_3d.is_some()
-    {
-        sc += f64::from(fused.alpha_3d[pos])
-            * (f64::from(cond[pos][alt]) - f64::from(cond[pos][wt]))
-            / f64::from(fused.s3d_potts_temp);
+    let k = tower.k_neighbors;
+    let mut j_epi = 0.0_f64;
+    for &(p, ap) in active {
+        let wp = usize::from(wt_aa[p]);
+        let w_p = f64::from(weights[p]);
+        for s in 0..k {
+            if !tower.graph.edge_mask[p * k + s] {
+                continue;
+            }
+            let q = tower.graph.nbr_idx[p * k + s] as usize;
+            if q == p {
+                continue;
+            }
+            if let Some(&(_, aq)) = active.iter().find(|&&(pos, _)| pos == q) {
+                let wq = usize::from(wt_aa[q]);
+                let w_pq = f64::midpoint(w_p, f64::from(weights[q]));
+                let jb = (p * k + s) * 400;
+                j_epi += w_pq
+                    * (f64::from(tower.j_ij[jb + usize::from(ap) * 20 + usize::from(aq)])
+                        - f64::from(tower.j_ij[jb + usize::from(ap) * 20 + wq])
+                        - f64::from(tower.j_ij[jb + wp * 20 + usize::from(aq)])
+                        + f64::from(tower.j_ij[jb + wp * 20 + wq]));
+            }
+        }
     }
-    if let Some(cond) = fused.evo_cond_logits.as_deref()
-        && fused.sigma_evo.is_some()
-    {
-        sc += f64::from(fused.beta_evo[pos])
-            * (f64::from(cond[pos][alt]) - f64::from(cond[pos][wt]))
-            / f64::from(fused.evo_potts_temp);
+    let mut raw = 0.5 * j_epi;
+    if let Some(hop) = &tower.hopfield {
+        let r = hop.rank;
+        for a_i in 0..active.len() {
+            let (p, ap) = active[a_i];
+            let wp = usize::from(wt_aa[p]);
+            for &(q, aq) in &active[a_i + 1..] {
+                let wq = usize::from(wt_aa[q]);
+                let w_pq = f64::midpoint(f64::from(weights[p]), f64::from(weights[q]));
+                let mut dot = 0.0_f64;
+                for m in 0..r {
+                    let dwp = f64::from(hop.w[(p * 20 + usize::from(ap)) * r + m])
+                        - f64::from(hop.w[(p * 20 + wp) * r + m]);
+                    let dwq = f64::from(hop.w[(q * 20 + usize::from(aq)) * r + m])
+                        - f64::from(hop.w[(q * 20 + wq) * r + m]);
+                    dot += f64::from(hop.gamma_eff[m]) * dwp * dwq;
+                }
+                raw += w_pq * dot;
+            }
+        }
     }
-    sc
+    raw
+}
+
+fn ref_tower_md_raw(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    weights: &[f32],
+    wt_aa: &[u8],
+    ds: usize,
+    de: usize,
+    active: &[(usize, u8)],
+) -> f64 {
+    let k = tower.k_neighbors;
+    let mut raw = 0.0_f64;
+    for &(p, ap) in active {
+        let wp = usize::from(wt_aa[p]);
+        let w_p = f64::from(weights[p]);
+        for s in 0..k {
+            if !tower.graph.edge_mask[p * k + s] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[p * k + s] as usize;
+            if (ds..de).contains(&j) {
+                let wj = usize::from(wt_aa[j]);
+                if wj < NUM_AA_CHANNELS {
+                    let jb = (p * k + s) * 400;
+                    raw += w_p
+                        * (f64::from(tower.j_ij[jb + usize::from(ap) * 20 + wj])
+                            - f64::from(tower.j_ij[jb + wp * 20 + wj]));
+                }
+            }
+        }
+        if let Some(hop) = &tower.hopfield {
+            let r = hop.rank;
+            for j in ds..de {
+                let wj = usize::from(wt_aa[j]);
+                if wj >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let mut dot = 0.0_f64;
+                for m in 0..r {
+                    let dwp = f64::from(hop.w[(p * 20 + usize::from(ap)) * r + m])
+                        - f64::from(hop.w[(p * 20 + wp) * r + m]);
+                    dot +=
+                        f64::from(hop.gamma_eff[m]) * dwp * f64::from(hop.w[(j * 20 + wj) * r + m]);
+                }
+                raw += w_p * dot;
+            }
+        }
+    }
+    raw
+}
+
+fn ref_tower_coupled_subs_nats(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    cond: &[[f32; NUM_AA_CHANNELS]],
+    weights: &[f32],
+    potts_temp: f64,
+    wt_aa: &[u8],
+    del_span: Option<(usize, usize)>,
+    subs: &[(usize, u8)],
+) -> f64 {
+    let mut raw = 0.0_f64;
+    let mut active: Vec<(usize, u8)> = Vec::new();
+    for &(pos, alt_u8) in subs {
+        let wt_u8 = wt_aa[pos];
+        if usize::from(alt_u8) >= NUM_AA_CHANNELS
+            || usize::from(wt_u8) >= NUM_AA_CHANNELS
+            || alt_u8 == wt_u8
+        {
+            continue;
+        }
+        let w = f64::from(weights[pos]);
+        if w == 0.0 {
+            continue;
+        }
+        active.push((pos, alt_u8));
+        raw += w
+            * (f64::from(cond[pos][usize::from(alt_u8)])
+                - f64::from(cond[pos][usize::from(wt_u8)]));
+    }
+    raw += ref_tower_mm_raw(tower, weights, wt_aa, &active);
+    if let Some((ds, de)) = del_span {
+        raw -= ref_tower_md_raw(tower, weights, wt_aa, ds, de, &active);
+    }
+    raw / potts_temp
+}
+
+fn ref_fused_coupled_subs_nats(
+    fused: &Pvvep07FusedOutput,
+    wt_aa: &[u8],
+    del_span: Option<(usize, usize)>,
+    subs: &[(usize, u8)],
+) -> f64 {
+    let mut total = 0.0_f64;
+    if let (Some(t), Some(_)) = (&fused.struct3d, fused.sigma_3d) {
+        let cond = fused.struct3d_cond_logits.as_deref().expect("s3d cond");
+        total += ref_tower_coupled_subs_nats(
+            t,
+            cond,
+            &fused.alpha_3d,
+            f64::from(fused.s3d_potts_temp),
+            wt_aa,
+            del_span,
+            subs,
+        );
+    }
+    if let (Some(t), Some(_)) = (&fused.evo, fused.sigma_evo) {
+        let cond = fused.evo_cond_logits.as_deref().expect("evo cond");
+        total += ref_tower_coupled_subs_nats(
+            t,
+            cond,
+            &fused.beta_evo,
+            f64::from(fused.evo_potts_temp),
+            wt_aa,
+            del_span,
+            subs,
+        );
+    }
+    total
 }
 
 fn ref_del_shift_sub_cost_nats(
@@ -2688,23 +2844,28 @@ fn ref_del_shift_sub_cost_nats(
     de0: usize,
     delta: isize,
 ) -> f64 {
-    let mut sub_cost = 0.0_f64;
+    let ds = ds0.checked_add_signed(delta).expect("ds");
+    let de = de0.checked_add_signed(delta).expect("de");
+    let mut subs = Vec::new();
     if delta > 0 {
         for t in 0..delta.cast_unsigned() {
-            sub_cost += ref_tower_sub_nats(fused, wt_aa, ds0 + t, usize::from(wt_aa[de0 + t]));
+            let pos = ds0 + t;
+            let alt = wt_aa[de0 + t];
+            if alt != wt_aa[pos] {
+                subs.push((pos, alt));
+            }
         }
     } else if delta < 0 {
         let k_sh = (-delta).cast_unsigned();
         for t in 0..k_sh {
-            sub_cost += ref_tower_sub_nats(
-                fused,
-                wt_aa,
-                de0 - k_sh + t,
-                usize::from(wt_aa[ds0 - k_sh + t]),
-            );
+            let pos = de0 - k_sh + t;
+            let alt = wt_aa[ds0 - k_sh + t];
+            if alt != wt_aa[pos] {
+                subs.push((pos, alt));
+            }
         }
     }
-    sub_cost
+    ref_fused_coupled_subs_nats(fused, wt_aa, Some((ds, de)), &subs)
 }
 
 fn ref_ins_shift_sub_cost_nats(
@@ -2715,23 +2876,73 @@ fn ref_ins_shift_sub_cost_nats(
     ins_len: usize,
     delta: isize,
 ) -> f64 {
+    let mut subs = Vec::new();
     if delta > 0 {
-        (0..delta.cast_unsigned())
-            .map(|t| ref_tower_sub_nats(fused, wt_aa, ds0 + t, usize::from(mut_aa[ds0 + t])))
-            .sum()
-    } else {
+        for t in 0..delta.cast_unsigned() {
+            let pos = ds0 + t;
+            let alt = mut_aa[ds0 + t];
+            if alt != wt_aa[pos] {
+                subs.push((pos, alt));
+            }
+        }
+    } else if delta < 0 {
         let k = (-delta).cast_unsigned();
-        (0..k)
-            .map(|t| {
-                ref_tower_sub_nats(
-                    fused,
-                    wt_aa,
-                    ds0 - k + t,
-                    usize::from(mut_aa[ds0 - k + ins_len + t]),
-                )
-            })
-            .sum()
+        for t in 0..k {
+            let pos = ds0 - k + t;
+            let alt = mut_aa[ds0 - k + ins_len + t];
+            if alt != wt_aa[pos] {
+                subs.push((pos, alt));
+            }
+        }
     }
+    ref_fused_coupled_subs_nats(fused, wt_aa, None, &subs)
+}
+
+fn ref_delins_6_8_g_boltz_phys3d(
+    fused: &Pvvep07FusedOutput,
+    fused_hw0: &Pvvep07FusedOutput,
+    wt_aa: &[u8],
+    wt_residues: &[crate::types::Residue],
+    bundle: &crate::epistasis::Indel3dBundle<'_>,
+) -> f64 {
+    use super::indel_scoring::{RegisterShiftWindow, score_pvvep07_indel_edit_span_unified_mdi};
+    use crate::epistasis::score_pure_3d_indel_phys_nats;
+    use crate::types::Residue;
+
+    let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
+    let sig_cal = fused.sigma_cal_ref_nats();
+    let g_u8 = Residue::G.as_u8();
+    let mut_at = |idx: usize| -> u8 {
+        match idx.cmp(&6) {
+            std::cmp::Ordering::Less => wt_aa[idx],
+            std::cmp::Ordering::Equal => g_u8,
+            std::cmp::Ordering::Greater => wt_aa[idx + 1],
+        }
+    };
+    let cands: Vec<f64> = (4usize..=9usize)
+        .map(|p| {
+            let mut subs: Vec<(usize, u8)> = (p.min(6)..p)
+                .filter_map(|pos| (mut_at(pos) != wt_aa[pos]).then_some((pos, mut_at(pos))))
+                .collect();
+            for (pos, &wt_p) in wt_aa.iter().enumerate().take((p + 1).max(8)).skip(p + 1) {
+                let alt = mut_at(pos - 1);
+                if alt != wt_p {
+                    subs.push((pos, alt));
+                }
+            }
+            score_pvvep07_indel_edit_span_unified_mdi(fused_hw0, wt_aa, (p, p + 1), b"") * sig_cal
+                + ref_fused_coupled_subs_nats(fused, wt_aa, Some((p, p + 1)), &subs)
+                + f64::from(fused.fusion_indel_phys3d_alpha)
+                    * score_pure_3d_indel_phys_nats(
+                        wt_residues,
+                        (p, p + 1),
+                        &[],
+                        bundle,
+                        &fused.alpha_3d,
+                    )
+        })
+        .collect();
+    window.marginalize_f64(&cands) / sig_cal
 }
 
 #[test]
@@ -2835,14 +3046,17 @@ fn inv_v72_phys3d_inside_unified_mdi_boltzmann_register_shift() {
     assert!((del_boltz - window.marginalize_f64(&del_cands_nats) / sig_cal).abs() < 1e-12);
     assert!(del_boltz > umdi(&fused, &fix.wt_aa, (7, 8), b"") + p3d_at((7, 8), &[]) + 0.1);
 
-    // 4. Insertion Boltzmann+3D relaxes boundary Proline insertion & mixed delins matches anchors.
+    // 4. Insertion Boltzmann+3D relaxes boundary Proline insertion & mixed `delins` (`(6, 8) + b"G"`,
+    //    `net_del = 1`) marginalizes candidate pure deletions `(p, p + 1), &[]` inside the
+    //    physical-nat Durbin Forward Boltzmann loop (`INV-W27-UNIFIED-DELINS-FORWARD-2`).
     let ins_boltz = umdi3d(&fused, &fix.wt_aa, (7, 7), b"P", p3d);
     assert!(
         ins_boltz.is_finite()
             && ins_boltz > umdi(&fused, &fix.wt_aa, (7, 7), b"P") + p3d_at((7, 7), &[Residue::P])
     );
     let delins_got = umdi3d(&fused, &fix.wt_aa, (6, 8), b"G", p3d);
-    let delins_exp = umdi(&fused, &fix.wt_aa, (6, 8), b"G") + p3d_at((6, 8), &[Residue::G]);
+    let delins_exp =
+        ref_delins_6_8_g_boltz_phys3d(&fused, &fused_hw0, &fix.wt_aa, &wt_residues, &bundle);
     assert!((delins_got - delins_exp).abs() < 1e-12);
 }
 
@@ -3116,8 +3330,9 @@ fn inv_v72_unified_mdi_mixed_delins_terminal_and_surviving_flank_parity() {
     let mut scratch = Pvvep07Scratch::new();
     let l = fix.seq_len;
 
-    // 1. Symmetric N-terminal `(0, 2)` and C-terminal `(l - 2, l)` mixed `delins` abstain on
-    //    the insertion component and match their pure deletion spans bit-identically.
+    // 1. Wave 27 (`INV-W27-UNIFIED-DELINS-FORWARD-2`): N-terminal `(0, 2) + b"A"` and C-terminal
+    //    `(l - 2, l) + b"A"` are net-1 deletions + 1 substitution evaluated via single-gap Durbin
+    //    Forward marginalization (finite, strictly distinct from unshifted pure 2-aa deletion).
     let inp_dual = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
     let fused_dual = infer_pvvep07(&view, &inp_dual, &fix.wt_aa, &mut scratch).expect("dual");
     for del_span in [(0, 2), (l - 2, l)] {
@@ -3125,29 +3340,30 @@ fn inv_v72_unified_mdi_mixed_delins_terminal_and_surviving_flank_parity() {
             score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, del_span, b"");
         let mixed_delins =
             score_pvvep07_indel_edit_span_unified_mdi(&fused_dual, &fix.wt_aa, del_span, b"A");
-        assert_eq!(
+        assert!(mixed_delins.is_finite());
+        assert_ne!(
             mixed_delins.to_bits(),
             pure_del.to_bits(),
-            "terminal mixed delins {del_span:?} must equal pure deletion"
+            "Wave 27 terminal net-1 delins {del_span:?} must score net-1 deletion + substitution"
         );
     }
 
-    // 2. Internal mixed `delins` `(6, 9) + b"A"` weights insertion junction by surviving flanks
-    //    `(left = 5, right = 9)`, NOT deleted residue `6`.
+    // 2. Partial-coverage sensitivity on internal mixed `delins` `(6, 9) + b"A"` (`net_del = 2`,
+    //    `p_best = 6`, `D = [6..8)`, `M = [(8, A)]`): adding weight on surviving right flank `8`
+    //    activates both `del_close` at `de = 8` and substitution `(8, A)`.
     let mut inp_3d = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
     inp_3d.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
     let mut fused_flank = infer_pvvep07(&view, &inp_3d, &fix.wt_aa, &mut scratch).expect("flank");
     fused_flank.alpha_3d = vec![0.0_f32; l];
-    fused_flank.alpha_3d[6] = 1.0; // deleted interior residue only; surviving flanks (5, 9) = 0
-    let del_only = score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"");
-    let delins_zero_flanks =
+    fused_flank.alpha_3d[6] = 1.0;
+    let delins_only_6 =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"A");
-    assert_eq!(delins_zero_flanks.to_bits(), del_only.to_bits());
-
-    fused_flank.alpha_3d[9] = 1.0; // surviving right flank > 0 -> w_junc(5, 9) = 0.5
-    let delins_nonzero_right_flank =
+    assert!(delins_only_6.is_finite());
+    fused_flank.alpha_3d[8] = 1.0;
+    let delins_with_flank_8 =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_flank, &fix.wt_aa, (6, 9), b"A");
-    assert_ne!(delins_nonzero_right_flank.to_bits(), del_only.to_bits());
+    assert!(delins_with_flank_8.is_finite());
+    assert_ne!(delins_with_flank_8.to_bits(), delins_only_6.to_bits());
 }
 
 #[test]
@@ -3622,4 +3838,644 @@ fn inv_w26_partial_coverage_domain_boundary_abstention_and_sign_fidelity() {
             "modeled boundary insertion at ds0=20, hw={hw} must remain negative, got {edge_ins}"
         );
     }
+}
+
+fn build_dyadic_wave27_tower(
+    graph: &super::features::DualGraphTensors,
+    seed: u64,
+    with_hop: bool,
+) -> super::kernel_v2::Pvvep07TowerOutput {
+    use super::kernel_v2::{HopfieldGlobalMode, Pvvep07TowerOutput};
+
+    let seq_len = graph.seq_len;
+    let k = graph.k_neighbors;
+    let rank = 4usize;
+    let mut state = seed;
+    let mut next_f32 = |scale: f32| -> f32 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+    let mut h_i = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
+    for row in &mut h_i {
+        let mut sum = 0.0_f32;
+        for x in row.iter_mut().take(19) {
+            let q = next_f32(8.0).round() * 0.125_f32;
+            *x = q;
+            sum += q;
+        }
+        row[19] = -sum;
+    }
+    let mut j_ij = vec![0.0_f32; seq_len * k * 400];
+    for i in 0..seq_len {
+        for s in 0..k {
+            let g_e = i * k + s;
+            if !graph.edge_mask[g_e] {
+                continue;
+            }
+            let j = graph.nbr_idx[g_e] as usize;
+            let rev = graph.rev_edge_slot[g_e];
+            if j <= i || rev < 0 {
+                continue;
+            }
+            let rev_e = j * k + (rev.cast_unsigned() as usize);
+            let mut mat = [[0.0_f32; 20]; 20];
+            for r_row in mat.iter_mut().take(19) {
+                let mut rsum = 0.0_f32;
+                for cell in r_row.iter_mut().take(19) {
+                    let q = next_f32(4.0).round() * 0.0625_f32;
+                    *cell = q;
+                    rsum += q;
+                }
+                r_row[19] = -rsum;
+            }
+            for b in 0..20 {
+                let mut csum = 0.0_f32;
+                for row in mat.iter().take(19) {
+                    csum += row[b];
+                }
+                mat[19][b] = -csum;
+            }
+            for (a, row) in mat.iter().enumerate() {
+                for (b, &v) in row.iter().enumerate() {
+                    j_ij[g_e * 400 + a * 20 + b] = v;
+                    j_ij[rev_e * 400 + b * 20 + a] = v;
+                }
+            }
+        }
+    }
+    let hopfield = with_hop.then(|| {
+        let mut w = vec![0.0_f32; seq_len * NUM_AA_CHANNELS * rank];
+        for i in 0..seq_len {
+            for m in 0..rank {
+                let mut sum = 0.0_f32;
+                for a in 0..19 {
+                    let q = next_f32(4.0).round() * 0.0625_f32;
+                    w[(i * NUM_AA_CHANNELS + a) * rank + m] = q;
+                    sum += q;
+                }
+                w[(i * NUM_AA_CHANNELS + 19) * rank + m] = -sum;
+            }
+        }
+        HopfieldGlobalMode {
+            seq_len,
+            rank,
+            w,
+            gamma_eff: vec![0.25_f32, 0.5_f32, 0.125_f32, 0.375_f32],
+        }
+    });
+    Pvvep07TowerOutput {
+        seq_len,
+        k_neighbors: k,
+        h_i,
+        j_ij,
+        hopfield,
+        indel_hmm_logits: vec![[-1.8, -0.5, -2.1, -0.7]; seq_len],
+        ins_aa_logits: vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len],
+        graph: graph.clone(),
+    }
+}
+
+/// Helper building a synthetic dual-tower Potts + Hopfield protein (`L = 16`, symmetric
+/// double-centered `J_ij`, zero-sum `h_i`, rank-4 Hopfield `(W, gamma_eff)`, mismatched
+/// `T_3d != T_evo`) for exact `O(L^2)` brute-force Hamiltonian oracle verification.
+fn build_wave27_coupled_dual_tower_fused(
+    seq_len: usize,
+    wt: &[u8],
+    t_3d: f32,
+    t_evo: f32,
+    alpha_3d: Vec<f32>,
+    beta_evo: Vec<f32>,
+) -> Pvvep07FusedOutput {
+    use super::features::DualGraphTensors;
+    use super::kernel_v2::compute_pvvep07_tower_cond_logits;
+
+    let k = 4usize;
+    let mut nbr_idx = vec![0u32; seq_len * k];
+    let mut edge_mask = vec![false; seq_len * k];
+    let mut rev_edge_slot = vec![-1i16; seq_len * k];
+    let offsets = [-2isize, -1, 1, 2];
+    for i in 0..seq_len {
+        for (s, &off) in offsets.iter().enumerate() {
+            if let Some(j) = i.checked_add_signed(off)
+                && j < seq_len
+            {
+                nbr_idx[i * k + s] = u32::try_from(j).expect("j");
+                edge_mask[i * k + s] = true;
+                rev_edge_slot[i * k + s] = match off {
+                    -2 => 3i16,
+                    -1 => 2i16,
+                    1 => 1i16,
+                    2 => 0i16,
+                    _ => -1i16,
+                };
+            }
+        }
+    }
+    let graph = DualGraphTensors {
+        seq_len,
+        k_neighbors: k,
+        nbr_idx,
+        edge_mask: edge_mask.clone(),
+        has_3d_edge: edge_mask,
+        rev_edge_slot,
+        apc_mi_val: vec![0.0_f32; seq_len * k],
+    };
+
+    let s3d = build_dyadic_wave27_tower(&graph, 27_001, false);
+    let evo = build_dyadic_wave27_tower(&graph, 27_002, true);
+    let s3d_cond = compute_pvvep07_tower_cond_logits(&s3d, wt);
+    let evo_cond = compute_pvvep07_tower_cond_logits(&evo, wt);
+
+    Pvvep07FusedOutput {
+        seq_len,
+        rms_min_scale: 0.05_f32,
+        indel_reg_policy: IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: 0,
+            beta: 0.5,
+        },
+        fusion_indel_phys3d_alpha: 0.0_f32,
+        s3d_potts_temp: t_3d,
+        evo_potts_temp: t_evo,
+        struct3d: Some(s3d),
+        evo: Some(evo),
+        sigma_3d: Some(1.75_f32),
+        sigma_evo: Some(2.40_f32),
+        alpha_3d,
+        beta_evo,
+        pillar_3d_nn_scale: vec![1.0_f32; seq_len],
+        pillar_evo_nn_scale: vec![1.0_f32; seq_len],
+        s_3d_tilde: None,
+        s_msa_tilde: None,
+        fused_single_de: vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len],
+        cached_wt_aa: wt.to_vec(),
+        struct3d_cond_logits: Some(s3d_cond),
+        evo_cond_logits: Some(evo_cond),
+    }
+}
+
+/// Direct `O(L^2)` full Potts + Hopfield Hamiltonian evaluator on surviving site set `S`
+/// (`alive[i] == true`) with uniform scalar site weight `w_const`.
+fn brute_force_tower_potts_energy_nats(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    potts_temp: f64,
+    w_const: f64,
+    seq: &[u8],
+    alive: &[bool],
+) -> f64 {
+    let l = tower.seq_len;
+    let k = tower.k_neighbors;
+    let mut e = 0.0_f64;
+    for i in 0..l {
+        if !alive[i] {
+            continue;
+        }
+        let ai = usize::from(seq[i]);
+        e += w_const * f64::from(tower.h_i[i][ai]);
+        for s in 0..k {
+            if !tower.graph.edge_mask[i * k + s] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[i * k + s] as usize;
+            if j > i && alive[j] {
+                let aj = usize::from(seq[j]);
+                e += w_const * f64::from(tower.j_ij[(i * k + s) * 400 + ai * 20 + aj]);
+            }
+        }
+    }
+    if let Some(hop) = &tower.hopfield {
+        let r = hop.rank;
+        for i in 0..l {
+            if !alive[i] {
+                continue;
+            }
+            let ai = usize::from(seq[i]);
+            for j in (i + 1)..l {
+                if !alive[j] {
+                    continue;
+                }
+                let aj = usize::from(seq[j]);
+                let mut dot = 0.0_f64;
+                for m in 0..r {
+                    dot += f64::from(hop.gamma_eff[m])
+                        * f64::from(hop.w[(i * 20 + ai) * r + m])
+                        * f64::from(hop.w[(j * 20 + aj) * r + m]);
+                }
+                e += w_const * dot;
+            }
+        }
+    }
+    e / potts_temp
+}
+
+fn brute_force_tower_del_hmm_nats(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    weights: &[f32],
+    ds: usize,
+    de: usize,
+) -> f64 {
+    use super::indel_scoring::IndelTransitionSimplex;
+
+    if ds >= de {
+        return 0.0;
+    }
+    let mut d = 0.0_f64;
+    for i in ds..de {
+        let sx = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[i]);
+        let term = if i == ds {
+            sx.del_open_log_odds()
+        } else {
+            sx.del_extend_log_odds()
+        };
+        d += f64::from(weights[i]) * term;
+    }
+    if de < tower.seq_len {
+        let sx = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[de]);
+        d += f64::from(weights[de]) * sx.del_close_log_odds();
+    }
+    d
+}
+
+#[test]
+fn inv_w27_near_terminal_insertion_shift_no_abstention_leak() {
+    use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
+
+    // Terminal repeat: `WT = "MAAAK..."` with `"M"` at pos 0 and `"K"` at pos `L - 1`.
+    let wt_ascii = b"MAAAKCDEFGHILNPQRSTVK";
+    let wt: Vec<u8> = wt_ascii
+        .iter()
+        .map(|&ch| crate::types::Residue::from_ascii(ch).expect("aa").as_u8())
+        .collect();
+    let l = wt.len();
+    let mut fused =
+        build_synthetic_durbin_lse_fused(l, &wt, 18.0_f32, [-5.0, -1.5, -6.0, -1.2], 1.0_f32);
+
+    for hw in [1u8, 3, 16] {
+        fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        // Inserting `"M"` at `ds0 = 1` could shift to `p = 0` with zero sub cost if `p == 0` were allowed.
+        let s_nterm = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (1, 1), b"M");
+        assert!(
+            s_nterm < -4.0,
+            "near-N-term insertion M@1 (hw={hw}) must stay strongly negative, got {s_nterm}"
+        );
+        // Inserting `"K"` at `ds0 = L - 1` could shift to `p = L` with zero sub cost if `p == L` were allowed.
+        let s_cterm = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (l - 1, l - 1), b"K");
+        assert!(
+            s_cterm < -4.0,
+            "near-C-term insertion K@(L-1) (hw={hw}) must stay strongly negative, got {s_cterm}"
+        );
+        // Pure terminal insertions directly at `0` and `L` still abstain cleanly at exact `0.0`.
+        assert_eq!(
+            score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (0, 0), b"M").to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(
+            score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (l, l), b"K").to_bits(),
+            0.0_f64.to_bits()
+        );
+    }
+}
+
+#[test]
+fn inv_w27_unified_delins_local_distant_and_boundary_invariants() {
+    use super::indel_scoring::{
+        score_pvvep07_indel_edit, score_pvvep07_indel_edit_span_unified_mdi,
+    };
+
+    // 1. Distant compound `S65T:del238` (`min(del_len, ins_len) = 173 > 32`) on `L = 260` uncoupled
+    //    protein proves exact additivity `score(S65T:del238) == score(S65T) + score(del238)` in nats!
+    let l = 260usize;
+    let wt: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).expect("aa")).collect();
+    let wt_ascii: Vec<u8> = wt.iter().map(|&a| AA_BYTES[usize::from(a)]).collect();
+    let mut fused =
+        build_synthetic_durbin_lse_fused(l, &wt, 20.0_f32, [-4.5, -1.0, -5.0, -1.0], 1.0_f32);
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 3,
+        beta: 0.5,
+    };
+    let sig = fused.sigma_cal_ref_nats();
+
+    let alt_64 = (usize::from(wt[64]) + 5) % 20;
+    let mut mut_s65t_del238 = wt_ascii.clone();
+    mut_s65t_del238[64] = AA_BYTES[alt_64];
+    mut_s65t_del238.remove(237);
+
+    let got_compound = score_pvvep07_indel_edit(&fused, &wt, &wt_ascii, &mut_s65t_del238);
+    let del238_only = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (237, 238), b"");
+    let cond_64 = fused.struct3d_cond_logits.as_ref().expect("cond")[64];
+    let sub65_nats = f64::from(cond_64[alt_64]) - f64::from(cond_64[usize::from(wt[64])]);
+    let exp_compound = (del238_only * sig + sub65_nats) / sig;
+    assert!(
+        (got_compound - exp_compound).abs() < 1e-6,
+        "distant S65T:del238 mismatch: got={got_compound} exp={exp_compound}"
+    );
+
+    // 2. Distant compound `S65T:ins238W` (`min = 173 > 32`, `net_ins = 1`) proves exact additivity!
+    let mut mut_s65t_ins238 = wt_ascii.clone();
+    mut_s65t_ins238[64] = AA_BYTES[alt_64];
+    mut_s65t_ins238.insert(237, b'W');
+    let got_comp_ins = score_pvvep07_indel_edit(&fused, &wt, &wt_ascii, &mut_s65t_ins238);
+    let ins238_only = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (237, 237), b"W");
+    let exp_comp_ins = (ins238_only * sig + sub65_nats) / sig;
+    assert!(
+        (got_comp_ins - exp_comp_ins).abs() < 1e-6,
+        "distant S65T:ins238W mismatch: got={got_comp_ins} exp={exp_comp_ins}"
+    );
+
+    // 3. Partial-coverage compound `folded-sub + unmodeled-IDR-del` both within `R` (`S65T:del237`
+    //    with `F = [0..225), U = [225..260), R = 16`) AND local `min <= 32` (`S45T:del58` with
+    //    `F = [0..50), U = [50..260), R = 3`) MUST score `S65T` / `S45T` cleanly without pulling
+    //    the unmodeled IDR deletion into the folded core!
+    let mut fused_pc = fused.clone();
+    fused_pc.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 16,
+        beta: 0.5,
+    };
+    fused_pc.alpha_3d[225..].fill(0.0);
+    let got_pc_dist = score_pvvep07_indel_edit(&fused_pc, &wt, &wt_ascii, &mut_s65t_del238);
+    assert!(
+        (got_pc_dist - sub65_nats / fused_pc.sigma_cal_ref_nats()).abs() < 1e-10,
+        "folded S65T + IDR del238 must NOT pull deletion into folded core: got={got_pc_dist} exp={}",
+        sub65_nats / fused_pc.sigma_cal_ref_nats()
+    );
+
+    let mut fused_pc_loc = fused.clone();
+    fused_pc_loc.alpha_3d[50..].fill(0.0);
+    let alt_45 = (usize::from(wt[45]) + 3) % 20;
+    let mut mut_s45t_del58 = wt_ascii.clone();
+    mut_s45t_del58[45] = AA_BYTES[alt_45];
+    mut_s45t_del58.remove(58);
+    let cond_45 = fused_pc_loc.struct3d_cond_logits.as_ref().expect("cond")[45];
+    let sub45_nats = f64::from(cond_45[alt_45]) - f64::from(cond_45[usize::from(wt[45])]);
+    let got_pc_loc = score_pvvep07_indel_edit(&fused_pc_loc, &wt, &wt_ascii, &mut_s45t_del58);
+    assert!(
+        (got_pc_loc - sub45_nats / fused_pc_loc.sigma_cal_ref_nats()).abs() < 1e-10,
+        "local S45T:del58 straddling boundary must NOT pull IDR deletion into core: got={got_pc_loc}"
+    );
+
+    // 4. N- vs C-terminal boundary-straddling tied-mismatch `delins` symmetry at `R == 0` and `R == 3`:
+    //    `U = [0..30), F = [30..80)` with `(28, 31) -> "PQ"` vs C-term mirror `F = [0..50), U = [50..80)`
+    //    with `(49, 52) -> "PQ"` both anchor on a modeled gap (`p_best_ev`), never omitting the gap at `R == 0`.
+    let l_sym = 80usize;
+    let wt_sym: Vec<u8> = (0..l_sym)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+    let mut f_n = build_synthetic_durbin_lse_fused(
+        l_sym,
+        &wt_sym,
+        10.0_f32,
+        [-5.0, -1.0, -5.0, -1.0],
+        1.0_f32,
+    );
+    let mut f_c = f_n.clone();
+    f_n.alpha_3d[..30].fill(0.0);
+    f_c.alpha_3d[50..].fill(0.0);
+    for hw in [0u8, 3] {
+        f_n.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        f_c.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        let s_n = score_pvvep07_indel_edit_span_unified_mdi(&f_n, &wt_sym, (28, 31), b"PQ");
+        let s_c = score_pvvep07_indel_edit_span_unified_mdi(&f_c, &wt_sym, (49, 52), b"PQ");
+        assert!(
+            s_n < -5.0 && s_c < -5.0,
+            "both N/C boundary-straddling tied delins at hw={hw} must score modeled gap: s_n={s_n} s_c={s_c}"
+        );
+    }
+
+    // 5. `L == 1` net-insertion `delins` (`(0, 1) + b"AG"`) cleanly returns `0.0` (no internal site).
+    let wt1 = [0u8];
+    let f1 = build_synthetic_durbin_lse_fused(1, &wt1, 10.0_f32, [-4.0, -1.0, -4.0, -1.0], 1.0_f32);
+    assert_eq!(
+        score_pvvep07_indel_edit_span_unified_mdi(&f1, &wt1, (0, 1), b"AG").to_bits(),
+        0.0_f64.to_bits()
+    );
+}
+
+fn brute_force_dual_del_and_subs_nats(
+    fused: &Pvvep07FusedOutput,
+    wt: &[u8],
+    ds: usize,
+    de: usize,
+    subs: &[(usize, u8)],
+) -> f64 {
+    let l = wt.len();
+    let s3d = fused.struct3d.as_ref().expect("s3d");
+    let evo = fused.evo.as_ref().expect("evo");
+    let t3 = f64::from(fused.s3d_potts_temp);
+    let te = f64::from(fused.evo_potts_temp);
+    let w3 = f64::from(fused.alpha_3d[0]);
+    let we = f64::from(fused.beta_evo[0]);
+    let all_alive = vec![true; l];
+    let e_wt = brute_force_tower_potts_energy_nats(s3d, t3, w3, wt, &all_alive)
+        + brute_force_tower_potts_energy_nats(evo, te, we, wt, &all_alive);
+    let mut seq = wt.to_vec();
+    let mut alive = vec![true; l];
+    for slot in &mut alive[ds..de] {
+        *slot = false;
+    }
+    for &(p, a) in subs {
+        seq[p] = a;
+    }
+    let e_mut = brute_force_tower_potts_energy_nats(s3d, t3, w3, &seq, &alive)
+        + brute_force_tower_potts_energy_nats(evo, te, we, &seq, &alive);
+    let hmm = brute_force_tower_del_hmm_nats(s3d, &fused.alpha_3d, ds, de)
+        + brute_force_tower_del_hmm_nats(evo, &fused.beta_evo, ds, de);
+    hmm + (e_mut - e_wt)
+}
+
+#[test]
+fn inv_w27_exact_potts_j_and_hopfield_brute_force_hamiltonian_oracle() {
+    use super::indel_scoring::{IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi};
+
+    // Synthetic 2-tower Potts + Hopfield protein (`L = 16`, mismatched `T_3d = 1.314 != T_evo = 2.255`)
+    let l = 16usize;
+    let wt: Vec<u8> = (0..l)
+        .map(|i| u8::try_from((i * 3 + 1) % 20).expect("aa"))
+        .collect();
+    let (w3, we) = (0.45_f32, 0.55_f32);
+    let mut fused = build_wave27_coupled_dual_tower_fused(
+        l,
+        &wt,
+        1.314_f32,
+        2.255_f32,
+        vec![w3; l],
+        vec![we; l],
+    );
+    let sig = fused.sigma_cal_ref_nats();
+
+    // (a) + (b): Pure deletion with `half_window = 1, 2, 3` (`|delta| = 1, 2, 3` shifts) matches
+    // direct `O(L^2)` brute-force `E_full(S, x) - E_full(WT)` marginalized via `log_sum_exp` to `< 1e-10`!
+    let (ds0, de0) = (6usize, 8usize);
+    for hw in [1u8, 2, 3] {
+        fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        let got_nats =
+            score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (ds0, de0), b"") * sig;
+        let r = isize::from(hw);
+        let cands: Vec<f64> = (-r..=r)
+            .map(|delta| {
+                let ds = ds0.checked_add_signed(delta).expect("ds");
+                let de = de0.checked_add_signed(delta).expect("de");
+                let mut subs = Vec::new();
+                if delta > 0 {
+                    for t in 0..delta.cast_unsigned() {
+                        subs.push((ds0 + t, wt[de0 + t]));
+                    }
+                } else if delta < 0 {
+                    let k = (-delta).cast_unsigned();
+                    for t in 0..k {
+                        subs.push((de0 - k + t, wt[ds0 - k + t]));
+                    }
+                }
+                brute_force_dual_del_and_subs_nats(&fused, &wt, ds, de, &subs)
+            })
+            .collect();
+        let exp_nats = durbin_lse_ref(&cands);
+        assert!(
+            (got_nats - exp_nats).abs() < 1e-10,
+            "pure del shift hw={hw} brute-force oracle mismatch: got={got_nats} exp={exp_nats}"
+        );
+    }
+
+    // (c) Local `delins` (`del=2, ins=1` at `hw=0`, `del=1, ins=2` at `hw=0`) & coupled `sub + del`:
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let alt_a = (usize::from(wt[7]) + 4) % 20;
+    let got_del2_ins1 =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (6, 8), &[AA_BYTES[alt_a]]) * sig;
+    let exp_del2_ins1 = brute_force_dual_del_and_subs_nats(
+        &fused,
+        &wt,
+        6,
+        7,
+        &[(7, u8::try_from(alt_a).expect("a"))],
+    );
+    assert!((got_del2_ins1 - exp_del2_ins1).abs() < 1e-10);
+
+    let (alt_b, alt_c) = ((usize::from(wt[6]) + 2) % 20, (usize::from(wt[6]) + 7) % 20);
+    let got_del1_ins2 = score_pvvep07_indel_edit_span_unified_mdi(
+        &fused,
+        &wt,
+        (6, 7),
+        &[AA_BYTES[alt_b], AA_BYTES[alt_c]],
+    ) * sig;
+    let e_sub_ins2 = brute_force_dual_del_and_subs_nats(
+        &fused,
+        &wt,
+        0,
+        0,
+        &[(6, u8::try_from(alt_c).expect("c"))],
+    );
+    let s3d = fused.struct3d.as_ref().expect("s3d");
+    let evo = fused.evo.as_ref().expect("evo");
+    let ins_hmm = f64::from(w3)
+        * IndelTransitionSimplex::from_raw_logits(s3d.indel_hmm_logits[5]).ins_span_log_odds(1)
+        + f64::from(we)
+            * IndelTransitionSimplex::from_raw_logits(evo.indel_hmm_logits[5]).ins_span_log_odds(1);
+    assert!((got_del1_ins2 - (ins_hmm + e_sub_ins2)).abs() < 1e-10);
+
+    let alt_5 = (usize::from(wt[5]) + 6) % 20;
+    let got_coupled = score_pvvep07_indel_edit_span_unified_mdi(
+        &fused,
+        &wt,
+        (5, 8),
+        &[AA_BYTES[alt_5], AA_BYTES[usize::from(wt[6])]],
+    ) * sig;
+    let exp_coupled = brute_force_dual_del_and_subs_nats(
+        &fused,
+        &wt,
+        7,
+        8,
+        &[(5, u8::try_from(alt_5).expect("a"))],
+    );
+    assert!((got_coupled - exp_coupled).abs() < 1e-10);
+}
+
+#[test]
+fn inv_w27_coupled_delta_nonzero_and_zero_weight_site_abstention() {
+    use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
+
+    let l = 16usize;
+    let wt: Vec<u8> = (0..l)
+        .map(|i| u8::try_from((i * 3 + 1) % 20).expect("aa"))
+        .collect();
+    let w3 = 0.45_f32;
+    let we = 0.55_f32;
+    let mut fused = build_wave27_coupled_dual_tower_fused(
+        l,
+        &wt,
+        1.314_f32,
+        2.255_f32,
+        vec![w3; l],
+        vec![we; l],
+    );
+    // Guarantee a strong non-zero `M x D` coupling delta between substituted pos 5 and deleted pos 7
+    let alt_5 = (usize::from(wt[5]) + 6) % 20;
+    let wt_5 = usize::from(wt[5]);
+    let wt_7 = usize::from(wt[7]);
+    if let Some(s3d) = fused.struct3d.as_mut() {
+        // Slot 3 at pos 5 is offset `+2` -> neighbor `7`, reciprocal slot 0 at pos 7
+        let k = s3d.k_neighbors;
+        s3d.j_ij[(5 * k + 3) * 400 + alt_5 * 20 + wt_7] += 1.5_f32;
+        s3d.j_ij[(7 * k) * 400 + wt_7 * 20 + alt_5] += 1.5_f32;
+        s3d.j_ij[(5 * k + 3) * 400 + wt_5 * 20 + wt_7] -= 1.5_f32;
+        s3d.j_ij[(7 * k) * 400 + wt_7 * 20 + wt_5] -= 1.5_f32;
+        fused.struct3d_cond_logits = Some(super::kernel_v2::compute_pvvep07_tower_cond_logits(
+            s3d, &wt,
+        ));
+    }
+    let sig = fused.sigma_cal_ref_nats();
+    let got_coupled = score_pvvep07_indel_edit_span_unified_mdi(
+        &fused,
+        &wt,
+        (5, 8),
+        &[AA_BYTES[alt_5], AA_BYTES[usize::from(wt[6])]],
+    ) * sig;
+    let del7_only = score_pvvep07_indel_edit_span_unified_mdi(&fused, &wt, (7, 8), b"") * sig;
+    let sub5_only = f64::from(w3)
+        * (f64::from(fused.struct3d_cond_logits.as_ref().expect("c")[5][alt_5])
+            - f64::from(fused.struct3d_cond_logits.as_ref().expect("c")[5][wt_5]))
+        / f64::from(fused.s3d_potts_temp)
+        + f64::from(we)
+            * (f64::from(fused.evo_cond_logits.as_ref().expect("c")[5][alt_5])
+                - f64::from(fused.evo_cond_logits.as_ref().expect("c")[5][wt_5]))
+            / f64::from(fused.evo_potts_temp);
+    assert!(
+        (got_coupled - (del7_only + sub5_only)).abs() > 0.5,
+        "coupled sub@5 + del@7 must differ significantly from naive uncoupled sum"
+    );
+
+    // Non-uniform `site_weights` + zero-weight site abstention (`w_q == 0.0` at pos 5):
+    let mut alpha_nu: Vec<f32> = (0..l).map(|i| 0.2 + 0.04 * (i as f32)).collect();
+    let mut beta_nu: Vec<f32> = (0..l).map(|i| 0.8 - 0.04 * (i as f32)).collect();
+    alpha_nu[5] = 0.0;
+    beta_nu[5] = 0.0;
+    let fused_nu =
+        build_wave27_coupled_dual_tower_fused(l, &wt, 1.314_f32, 2.255_f32, alpha_nu, beta_nu);
+    let sig_nu = fused_nu.sigma_cal_ref_nats();
+    let got_nu = score_pvvep07_indel_edit_span_unified_mdi(
+        &fused_nu,
+        &wt,
+        (5, 8),
+        &[AA_BYTES[alt_5], AA_BYTES[usize::from(wt[6])]],
+    ) * sig_nu;
+    let del7_nu = score_pvvep07_indel_edit_span_unified_mdi(&fused_nu, &wt, (7, 8), b"") * sig_nu;
+    assert!(
+        (got_nu - del7_nu).abs() < 1e-12,
+        "zero-weight substituted site pos=5 must contribute strictly 0.0 (no M x D refund leak): got={got_nu} del7={del7_nu}"
+    );
 }

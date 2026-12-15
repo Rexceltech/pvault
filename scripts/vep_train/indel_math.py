@@ -47,6 +47,8 @@ _SIMPLEX_CE_MM_FLOOR: float = 1.0e-6
 # in calibrated physical nats (`INV-W25-UMDI-BOLTZMANN-BETA1-3`).
 PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS: float = 1.0
 _LOG_NUM_AA_CHANNELS: float = math.log(float(NUM_AA_CHANNELS))
+# Exhaustive local `delins` placement sweep cutoff (`INV-W27-UNIFIED-DELINS-FORWARD-2`).
+_LOCAL_DELINS_MAX_MIN_LEN: int = 32
 
 
 def _sanitize_potts_temp(raw: float | None) -> float:
@@ -761,26 +763,427 @@ def _numpy_tower_multi_epistasis(
     return float(epi)
 
 
-def _eval_tower_sub_nats_numpy(
+def _extract_pure_del_shift_subs(
+    wt: np.ndarray,
+    ds0: int,
+    de0: int,
+    delta: int,
+) -> list[tuple[int, int]]:
+    subs: list[tuple[int, int]] = []
+    if delta > 0:
+        for t in range(delta):
+            pos = ds0 + t
+            alt = int(wt[de0 + t])
+            w = int(wt[pos])
+            if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+                subs.append((pos, alt))
+    elif delta < 0:
+        k_sh = -delta
+        for t in range(k_sh):
+            pos = de0 - k_sh + t
+            alt = int(wt[ds0 - k_sh + t])
+            w = int(wt[pos])
+            if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+                subs.append((pos, alt))
+    return subs
+
+
+def _extract_pure_ins_shift_subs(
+    wt: np.ndarray,
+    mut_aa: np.ndarray,
+    ds0: int,
+    ins_len: int,
+    delta: int,
+) -> list[tuple[int, int]]:
+    subs: list[tuple[int, int]] = []
+    if delta > 0:
+        for t in range(delta):
+            pos = ds0 + t
+            alt = int(mut_aa[ds0 + t])
+            w = int(wt[pos])
+            if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+                subs.append((pos, alt))
+    elif delta < 0:
+        k_sh = -delta
+        for t in range(k_sh):
+            pos = ds0 - k_sh + t
+            alt = int(mut_aa[ds0 - k_sh + ins_len + t])
+            w = int(wt[pos])
+            if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+                subs.append((pos, alt))
+    return subs
+
+
+def _extract_net_del_subs(
+    wt: np.ndarray,
+    mut_aa: np.ndarray,
+    ds0: int,
+    de0: int,
+    p: int,
+    net_del: int,
+) -> list[tuple[int, int]]:
+    subs: list[tuple[int, int]] = []
+    lo = min(p, ds0)
+    for pos in range(lo, p):
+        alt = int(mut_aa[pos])
+        w = int(wt[pos])
+        if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+            subs.append((pos, alt))
+    del_end = p + net_del
+    hi = max(del_end, de0)
+    for pos in range(del_end, hi):
+        alt = int(mut_aa[pos - net_del])
+        w = int(wt[pos])
+        if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+            subs.append((pos, alt))
+    return subs
+
+
+def _extract_net_ins_subs(
+    wt: np.ndarray,
+    mut_aa: np.ndarray,
+    ds0: int,
+    de0: int,
+    p: int,
+    net_ins: int,
+) -> list[tuple[int, int]]:
+    subs: list[tuple[int, int]] = []
+    lo = min(p, ds0)
+    for pos in range(lo, p):
+        alt = int(mut_aa[pos])
+        w = int(wt[pos])
+        if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+            subs.append((pos, alt))
+    hi = max(p, de0)
+    for pos in range(p, hi):
+        alt = int(mut_aa[pos + net_ins])
+        w = int(wt[pos])
+        if 0 <= alt < NUM_AA_CHANNELS and 0 <= w < NUM_AA_CHANNELS and w != alt:
+            subs.append((pos, alt))
+    return subs
+
+
+def _plan_net_del_delins(
+    wt: np.ndarray,
+    mut_aa: np.ndarray,
+    ds0: int,
+    de0: int,
+    ins_len: int,
+    net_del: int,
+    hw: int,
+    site_has_ev: Any,
+) -> tuple[bool, int, int]:
+    """Exact O(del_len) prefix-suffix min-mismatch planner anchored on gap evidence
+    (`INV-W27-UNIFIED-DELINS-FORWARD-2`). Returns `(is_modeled_sweep, p_lo_or_best, p_hi_or_best)`."""
+    seq_len = int(len(wt))
+    p_min_lo = ds0
+    p_min_hi = de0 - net_del
+    cur_pref = 0
+    cur_suff = sum(1 for i in range(p_min_lo + net_del, de0) if int(mut_aa[i - net_del]) != int(wt[i]))
+    gap_ev_count = sum(1 for i in range(p_min_lo, min(p_min_lo + net_del + 1, seq_len)) if site_has_ev(i))
+
+    best_cost = seq_len + 1
+    p_best = p_min_lo
+    p_best_ev: int | None = None
+
+    for p in range(p_min_lo, p_min_hi + 1):
+        cost = cur_pref + cur_suff
+        has_ev = gap_ev_count > 0
+        if cost < best_cost:
+            best_cost = cost
+            p_best = p
+            p_best_ev = p if has_ev else None
+        elif cost == best_cost and p_best_ev is None and has_ev:
+            p_best_ev = p
+        if p < p_min_hi:
+            if int(mut_aa[p]) != int(wt[p]):
+                cur_pref += 1
+            if int(mut_aa[p]) != int(wt[p + net_del]):
+                cur_suff -= 1
+            if site_has_ev(p):
+                gap_ev_count -= 1
+            enter = p + net_del + 1
+            if enter < seq_len and site_has_ev(enter):
+                gap_ev_count += 1
+
+    if p_best_ev is None:
+        return (False, p_best, p_best)
+    if hw == 0:
+        return (True, p_best_ev, p_best_ev)
+    if ins_len <= _LOCAL_DELINS_MAX_MIN_LEN:
+        return (True, max(ds0 - hw, 0), min(p_min_hi + hw, seq_len - net_del))
+    return (True, max(p_best_ev - hw, 0), min(p_best_ev + hw, seq_len - net_del))
+
+
+def _plan_net_ins_delins(
+    wt: np.ndarray,
+    mut_aa: np.ndarray,
+    ds0: int,
+    de0: int,
+    del_len: int,
+    net_ins: int,
+    hw: int,
+    span_has_ev: Any,
+) -> tuple[bool, int, int]:
+    """Exact O(del_len) internal net-insertion min-mismatch planner anchored on gap evidence
+    (`INV-W27-NO-TERMINAL-INS-SHIFT-LEAK-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`)."""
+    seq_len = int(len(wt))
+    p_min_lo = max(ds0, 1)
+    p_min_hi = min(de0, seq_len - 1)
+    cur_pref = sum(1 for i in range(ds0, p_min_lo) if int(mut_aa[i]) != int(wt[i]))
+    cur_suff = sum(1 for i in range(p_min_lo, de0) if int(mut_aa[i + net_ins]) != int(wt[i]))
+
+    best_cost = seq_len + 1
+    p_best = p_min_lo
+    p_best_ev: int | None = None
+
+    for p in range(p_min_lo, p_min_hi + 1):
+        cost = cur_pref + cur_suff
+        has_ev = bool(span_has_ev(p - 1, p + 1))
+        if cost < best_cost:
+            best_cost = cost
+            p_best = p
+            p_best_ev = p if has_ev else None
+        elif cost == best_cost and p_best_ev is None and has_ev:
+            p_best_ev = p
+        if p < p_min_hi:
+            if int(mut_aa[p]) != int(wt[p]):
+                cur_pref += 1
+            if int(mut_aa[p + net_ins]) != int(wt[p]):
+                cur_suff -= 1
+
+    if p_best_ev is None:
+        return (False, p_best, p_best)
+    if hw == 0:
+        return (True, p_best_ev, p_best_ev)
+    if del_len <= _LOCAL_DELINS_MAX_MIN_LEN:
+        return (True, max(ds0 - hw, 1), min(de0 + hw, seq_len - 1))
+    return (True, max(p_best_ev - hw, 1), min(p_best_ev + hw, seq_len - 1))
+
+
+def _eval_tower_subs_and_mm_raw_nats_numpy(
     cond_logits: np.ndarray | None,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
     site_weights: np.ndarray,
     wt_aa: np.ndarray,
-    potts_temp: float,
-    pos: int,
-    alt_aa: int,
+    subs: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
 ) -> float:
-    if cond_logits is None or pos < 0 or pos >= int(cond_logits.shape[0]):
+    """Exact single-site + `M x M` pairwise `J_ij` & Hopfield epistasis in raw Potts nats."""
+    if cond_logits is None or not subs:
         return 0.0
-    wt_i = int(wt_aa[pos])
-    if alt_aa < 0 or alt_aa >= NUM_AA_CHANNELS or wt_i < 0 or wt_i >= NUM_AA_CHANNELS or wt_i == alt_aa:
+    seq_len = int(cond_logits.shape[0])
+    sw = np.asarray(site_weights, dtype=np.float64)
+    total = 0.0
+    active_subs: list[tuple[int, int]] = []
+    for pos, alt_aa in subs:
+        if pos < 0 or pos >= seq_len:
+            continue
+        wt_i = int(wt_aa[pos])
+        if alt_aa < 0 or alt_aa >= NUM_AA_CHANNELS or wt_i < 0 or wt_i >= NUM_AA_CHANNELS or wt_i == alt_aa:
+            continue
+        w_p = float(sw[pos])
+        if w_p == 0.0:
+            continue
+        active_subs.append((pos, alt_aa))
+        diff = float(cond_logits[pos, alt_aa]) - float(cond_logits[pos, wt_i])
+        if math.isfinite(diff):
+            total += w_p * diff
+
+    if len(active_subs) >= 2:
+        mut_map = dict(active_subs)
+        nbr = np.asarray(nbr_idx, dtype=np.int64)
+        em = np.asarray(edge_mask, dtype=np.bool_)
+        j64 = np.asarray(j_ij, dtype=np.float64)
+        j_epi = 0.0
+        for p, alt_p in active_subs:
+            wt_p = int(wt_aa[p])
+            w_p = float(sw[p])
+            for s in range(nbr.shape[1]):
+                if not em[p, s]:
+                    continue
+                q = int(nbr[p, s])
+                if q == p or q not in mut_map:
+                    continue
+                alt_q = mut_map[q]
+                wt_q = int(wt_aa[q])
+                w_pq = 0.5 * (w_p + float(sw[q]))
+                d_ep = (
+                    j64[p, s, alt_p, alt_q]
+                    - j64[p, s, alt_p, wt_q]
+                    - j64[p, s, wt_p, alt_q]
+                    + j64[p, s, wt_p, wt_q]
+                )
+                j_epi += w_pq * float(d_ep)
+        total += 0.5 * j_epi
+
+        if hopfield_w is not None and hopfield_gamma_eff is not None:
+            w64 = np.asarray(hopfield_w, dtype=np.float64)
+            g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+            dw_sum = np.zeros_like(g64, dtype=np.float64)
+            w_dw_sum = np.zeros_like(g64, dtype=np.float64)
+            w_dw_sq_sum = np.zeros_like(g64, dtype=np.float64)
+            for p, alt_p in active_subs:
+                wt_p = int(wt_aa[p])
+                w_p = float(sw[p])
+                dw = w64[p, alt_p, :] - w64[p, wt_p, :]
+                dw_sum += dw
+                w_dw_sum += w_p * dw
+                w_dw_sq_sum += w_p * dw * dw
+            total += 0.5 * float(np.sum(g64 * (w_dw_sum * dw_sum - w_dw_sq_sum)))
+    return float(total)
+
+
+def _eval_tower_md_coupling_raw_nats_numpy(
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    ds: int,
+    de: int,
+    subs: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Exact `M x D` deletion-vs-substitution coupling delta in raw Potts nats (to be subtracted)."""
+    seq_len = int(len(wt_aa))
+    ds_c = max(min(int(ds), seq_len), 0)
+    de_c = max(min(int(de), seq_len), ds_c)
+    if ds_c >= de_c or not subs:
         return 0.0
-    w = float(site_weights[pos])
-    if w == 0.0:
+    sw = np.asarray(site_weights, dtype=np.float64)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+    md_j = 0.0
+    active_subs: list[tuple[int, int]] = []
+    for pos_q, alt_q in subs:
+        w_q = float(sw[pos_q])
+        if w_q == 0.0:
+            continue
+        active_subs.append((pos_q, alt_q))
+        wt_q = int(wt_aa[pos_q])
+        for s in range(nbr.shape[1]):
+            if not em[pos_q, s]:
+                continue
+            j = int(nbr[pos_q, s])
+            if ds_c <= j < de_c:
+                wt_j = int(wt_aa[j])
+                if 0 <= wt_j < NUM_AA_CHANNELS:
+                    md_j += w_q * float(j64[pos_q, s, alt_q, wt_j] - j64[pos_q, s, wt_q, wt_j])
+    if not active_subs:
         return 0.0
-    diff = float(cond_logits[pos, alt_aa]) - float(cond_logits[pos, wt_i])
-    if not math.isfinite(diff):
+    md_hop = 0.0
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        w_dm = np.zeros_like(g64, dtype=np.float64)
+        for pos_q, alt_q in active_subs:
+            wt_q = int(wt_aa[pos_q])
+            w_dm += float(sw[pos_q]) * (w64[pos_q, alt_q, :] - w64[pos_q, wt_q, :])
+        wt_d = wt_aa[ds_c:de_c]
+        valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS)
+        safe_d = np.where(valid_d, wt_d, 0)
+        d_sum = (w64[np.arange(ds_c, de_c), safe_d, :] * valid_d[:, None].astype(np.float64)).sum(axis=0)
+        md_hop = float(np.sum(g64 * w_dm * d_sum))
+    return float(md_j + md_hop)
+
+
+def _dispatch_unified_mdi_indel_nats_numpy(
+    *,
+    wt: np.ndarray,
+    ds0: int,
+    de0: int,
+    ins: np.ndarray,
+    hw: int,
+    has_span_ev: Any,
+    has_site_ev: Any,
+    eval_del_and_subs_nats: Any,
+    eval_ins_and_subs_nats: Any,
+) -> float:
+    """Shared NumPy SSOT dispatcher for pure del, pure ins, net-del `delins`, and net-ins `delins`."""
+    seq_len = int(len(wt))
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+
+    if del_len == 0:
+        if not has_span_ev(ds0 - 1, ds0 + 1):
+            return 0.0
+        if hw == 0:
+            return float(eval_ins_and_subs_nats(ds0, ins, []))
+        mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
+        cand_nats: list[float] = []
+        for delta in range(-hw, hw + 1):
+            p = ds0 + delta
+            if p <= 0 or p >= seq_len:
+                continue
+            if not has_span_ev(p - 1, p + 1):
+                continue
+            subs = _extract_pure_ins_shift_subs(wt, mut_aa, ds0, ins_len, delta)
+            cand_nats.append(float(eval_ins_and_subs_nats(p, mut_aa[p : p + ins_len], subs)))
+        return durbin_forward_log_sum_exp_numpy(cand_nats)
+
+    if ins_len == 0:
+        if not has_span_ev(ds0, min(de0 + 1, seq_len)):
+            return 0.0
+        if hw == 0:
+            return float(eval_del_and_subs_nats(ds0, de0, []))
+        cand_nats = []
+        for delta in range(-hw, hw + 1):
+            ds = ds0 + delta
+            de = de0 + delta
+            if ds < 0 or de > seq_len:
+                continue
+            if not has_span_ev(ds, min(de + 1, seq_len)):
+                continue
+            subs = _extract_pure_del_shift_subs(wt, ds0, de0, delta)
+            cand_nats.append(float(eval_del_and_subs_nats(ds, de, subs)))
+        return durbin_forward_log_sum_exp_numpy(cand_nats)
+
+    mut_aa = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
+    if del_len > ins_len:
+        if not has_span_ev(ds0, min(de0 + 1, seq_len)):
+            return 0.0
+        net_del = del_len - ins_len
+        is_sweep, p_lo, p_hi = _plan_net_del_delins(wt, mut_aa, ds0, de0, ins_len, net_del, hw, has_site_ev)
+        if not is_sweep:
+            subs = _extract_net_del_subs(wt, mut_aa, ds0, de0, p_lo, net_del)
+            if not any(has_site_ev(pos) for pos, _ in subs):
+                return 0.0
+            return float(eval_del_and_subs_nats(p_lo, p_lo + net_del, subs))
+        cand_nats = []
+        for p in range(p_lo, p_hi + 1):
+            del_end = p + net_del
+            if not has_span_ev(p, min(del_end + 1, seq_len)):
+                continue
+            subs = _extract_net_del_subs(wt, mut_aa, ds0, de0, p, net_del)
+            cand_nats.append(float(eval_del_and_subs_nats(p, del_end, subs)))
+        return durbin_forward_log_sum_exp_numpy(cand_nats)
+
+    if seq_len < 2:
         return 0.0
-    return float(w * diff / _sanitize_potts_temp(potts_temp))
+    if not has_span_ev(max(ds0 - 1, 0), min(de0 + 1, seq_len)):
+        return 0.0
+    net_ins = ins_len - del_len
+    is_sweep, p_lo, p_hi = _plan_net_ins_delins(wt, mut_aa, ds0, de0, del_len, net_ins, hw, has_span_ev)
+    if not is_sweep:
+        subs = _extract_net_ins_subs(wt, mut_aa, ds0, de0, p_lo, net_ins)
+        if not any(has_site_ev(pos) for pos, _ in subs):
+            return 0.0
+        return float(eval_ins_and_subs_nats(p_lo, mut_aa[p_lo : p_lo + net_ins], subs))
+    cand_nats = []
+    for p in range(p_lo, p_hi + 1):
+        if not has_span_ev(p - 1, p + 1):
+            continue
+        subs = _extract_net_ins_subs(wt, mut_aa, ds0, de0, p, net_ins)
+        cand_nats.append(float(eval_ins_and_subs_nats(p, mut_aa[p : p + net_ins], subs)))
+    return durbin_forward_log_sum_exp_numpy(cand_nats)
 
 
 def score_indel_edit_unified_mdi_numpy(
@@ -865,79 +1268,50 @@ def score_indel_edit_unified_mdi_numpy(
         return float(total)
 
     hw = max(int(indel_reg_half_win), 0)
-    if hw == 0 or (del_len > 0 and ins_len > 0):
-        total_nats = 0.0
-        if del_len > 0:
-            total_nats += score_tower_deletion_span_unified_mdi_nats_numpy(
-                cond, j_ij, nbr_idx, edge_mask, indel_hmm_logits, sw, wt, ds0, de0,
-                potts_temp=t_eff, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
-            )
-        if ins_len > 0:
-            total_nats += score_tower_insertion_span_unified_mdi_nats_numpy(
-                indel_hmm_logits, ins_aa_logits, sw, ds0, ins, span_end=de0,
-            )
-        return float(total_nats / sigma_cal_ref_eff)
+    inv_t = 1.0 / t_eff
 
-    cand_nats: list[float] = []
-    if del_len > 0:
-        if not bool(np.any(sw[ds0 : min(de0 + 1, seq_len)] != 0.0)):
-            return 0.0
-        for delta in range(-hw, hw + 1):
-            ds = ds0 + delta
-            de = de0 + delta
-            if ds < 0 or de > seq_len:
-                continue
-            if not bool(np.any(sw[ds : min(de + 1, seq_len)] != 0.0)):
-                continue
-            sub_cost_nats = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(wt[de0 + t])
-                    sub_cost_nats += _eval_tower_sub_nats_numpy(cond, sw, wt, t_eff, pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_aa = int(wt[ds0 - k_sh + t])
-                    sub_cost_nats += _eval_tower_sub_nats_numpy(cond, sw, wt, t_eff, pos, alt_aa)
-            cand_nats.append(
-                score_tower_deletion_span_unified_mdi_nats_numpy(
-                    cond, j_ij, nbr_idx, edge_mask, indel_hmm_logits, sw, wt, ds, de,
-                    potts_temp=t_eff, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
-                )
-                + sub_cost_nats
+    def _eval_del_and_subs(ds: int, de: int, subs: list[tuple[int, int]]) -> float:
+        sc = score_tower_deletion_span_unified_mdi_nats_numpy(
+            cond, j_ij, nbr_idx, edge_mask, indel_hmm_logits, sw, wt, ds, de,
+            potts_temp=t_eff, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
+        )
+        if subs:
+            subs_raw = _eval_tower_subs_and_mm_raw_nats_numpy(
+                cond, j_ij, nbr_idx, edge_mask, sw, wt, subs,
+                hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
             )
-    else:
-        if not bool(np.any(sw[ds0 - 1 : ds0 + 1] != 0.0)):
-            return 0.0
-        mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
-        for delta in range(-hw, hw + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
-                continue
-            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
-            if not bool(np.any(sw[ev_lo:ev_hi] != 0.0)):
-                continue
-            sub_cost_nats = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(mut_aa[ds0 + t])
-                    sub_cost_nats += _eval_tower_sub_nats_numpy(cond, sw, wt, t_eff, pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_aa = int(mut_aa[ds0 - k_sh + ins_len + t])
-                    sub_cost_nats += _eval_tower_sub_nats_numpy(cond, sw, wt, t_eff, pos, alt_aa)
-            cand_nats.append(
-                score_tower_insertion_span_unified_mdi_nats_numpy(
-                    indel_hmm_logits, ins_aa_logits, sw, p, mut_aa[p : p + ins_len],
-                )
-                + sub_cost_nats
+            md_raw = _eval_tower_md_coupling_raw_nats_numpy(
+                j_ij, nbr_idx, edge_mask, sw, wt, ds, de, subs,
+                hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
             )
-    free_energy_nats = durbin_forward_log_sum_exp_numpy(cand_nats)
+            sc += (subs_raw - md_raw) * inv_t
+        return sc
+
+    def _eval_ins_and_subs(pref: int, ins_slice: np.ndarray, subs: list[tuple[int, int]]) -> float:
+        sc = score_tower_insertion_span_unified_mdi_nats_numpy(
+            indel_hmm_logits, ins_aa_logits, sw, pref, ins_slice,
+        )
+        if subs:
+            sc += (
+                _eval_tower_subs_and_mm_raw_nats_numpy(
+                    cond, j_ij, nbr_idx, edge_mask, sw, wt, subs,
+                    hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
+                )
+                * inv_t
+            )
+        return sc
+
+    free_energy_nats = _dispatch_unified_mdi_indel_nats_numpy(
+        wt=wt,
+        ds0=ds0,
+        de0=de0,
+        ins=ins,
+        hw=hw,
+        has_span_ev=lambda lo, hi: (lo < hi) and bool(np.any(sw[lo:hi] != 0.0)),
+        has_site_ev=lambda i: float(sw[i]) != 0.0,
+        eval_del_and_subs_nats=_eval_del_and_subs,
+        eval_ins_and_subs_nats=_eval_ins_and_subs,
+    )
     return float(free_energy_nats / sigma_cal_ref_eff)
 
 
@@ -1042,115 +1416,99 @@ def score_fused_indel_edit_unified_mdi_numpy(
         float(rms_min_scale),
     )
 
-    def _eval_sub_nats(pos: int, alt_aa: int) -> float:
-        sc = 0.0
-        if s3d_out is not None and s3d_cond is not None and fused.get("sigma_3d") is not None:
-            sc += _eval_tower_sub_nats_numpy(s3d_cond, alpha_3d, wt, t3, pos, alt_aa)
-        if evo_out is not None and evo_cond is not None and fused.get("sigma_evo") is not None:
-            sc += _eval_tower_sub_nats_numpy(evo_cond, beta_evo, wt, te, pos, alt_aa)
-        return sc
+    has_s3d = s3d_out is not None and fused.get("sigma_3d") is not None
+    has_evo = evo_out is not None and fused.get("sigma_evo") is not None
 
-    def _eval_del_nats(ds: int, de: int) -> float:
+    def _eval_del_and_subs_fused(ds: int, de: int, subs: list[tuple[int, int]]) -> float:
         sc = 0.0
-        if s3d_out is not None and s3d_cond is not None and fused.get("sigma_3d") is not None:
+        if has_s3d and s3d_cond is not None and s3d_out is not None:
             sc += score_tower_deletion_span_unified_mdi_nats_numpy(
                 s3d_cond, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
                 s3d_out["indel_hmm_logits"], alpha_3d, wt, ds, de, potts_temp=t3,
             )
-        if evo_out is not None and evo_cond is not None and fused.get("sigma_evo") is not None:
+            if subs:
+                subs_raw = _eval_tower_subs_and_mm_raw_nats_numpy(
+                    s3d_cond, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                    alpha_3d, wt, subs,
+                )
+                md_raw = _eval_tower_md_coupling_raw_nats_numpy(
+                    s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                    alpha_3d, wt, ds, de, subs,
+                )
+                sc += (subs_raw - md_raw) / t3
+        if has_evo and evo_cond is not None and evo_out is not None:
+            hop_w_e = evo_out.get("hopfield_w")
+            hop_g_e = evo_out.get("hopfield_gamma_eff")
             sc += score_tower_deletion_span_unified_mdi_nats_numpy(
                 evo_cond, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
                 evo_out["indel_hmm_logits"], beta_evo, wt, ds, de, potts_temp=te,
-                hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                hopfield_w=hop_w_e, hopfield_gamma_eff=hop_g_e,
             )
+            if subs:
+                subs_raw = _eval_tower_subs_and_mm_raw_nats_numpy(
+                    evo_cond, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                    beta_evo, wt, subs, hopfield_w=hop_w_e, hopfield_gamma_eff=hop_g_e,
+                )
+                md_raw = _eval_tower_md_coupling_raw_nats_numpy(
+                    evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                    beta_evo, wt, ds, de, subs, hopfield_w=hop_w_e, hopfield_gamma_eff=hop_g_e,
+                )
+                sc += (subs_raw - md_raw) / te
         return sc
 
-    def _eval_ins_nats(pref: int, ins_slice: np.ndarray, span_end: int | None = None) -> float:
+    def _eval_ins_and_subs_fused(pref: int, ins_slice: np.ndarray, subs: list[tuple[int, int]]) -> float:
         sc = 0.0
-        if s3d_out is not None and fused.get("sigma_3d") is not None:
+        if has_s3d and s3d_out is not None:
             sc += score_tower_insertion_span_unified_mdi_nats_numpy(
                 s3d_out["indel_hmm_logits"], s3d_out["ins_aa_logits"], alpha_3d,
-                pref, ins_slice, span_end=span_end,
+                pref, ins_slice,
             )
-        if evo_out is not None and fused.get("sigma_evo") is not None:
+            if subs and s3d_cond is not None:
+                sc += (
+                    _eval_tower_subs_and_mm_raw_nats_numpy(
+                        s3d_cond, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                        alpha_3d, wt, subs,
+                    )
+                    / t3
+                )
+        if has_evo and evo_out is not None:
             sc += score_tower_insertion_span_unified_mdi_nats_numpy(
                 evo_out["indel_hmm_logits"], evo_out["ins_aa_logits"], beta_evo,
-                pref, ins_slice, span_end=span_end,
+                pref, ins_slice,
             )
+            if subs and evo_cond is not None:
+                sc += (
+                    _eval_tower_subs_and_mm_raw_nats_numpy(
+                        evo_cond, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                        beta_evo, wt, subs,
+                        hopfield_w=evo_out.get("hopfield_w"),
+                        hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                    )
+                    / te
+                )
         return sc
-
-    if hw == 0 or (del_len > 0 and ins_len > 0):
-        total_nats = 0.0
-        if del_len > 0:
-            total_nats += _eval_del_nats(ds0, de0)
-        if ins_len > 0:
-            total_nats += _eval_ins_nats(ds0, ins, span_end=de0)
-        return float(total_nats / sigma_cal_ref_eff)
 
     def _has_span_ev(ev_lo: int, ev_hi: int) -> bool:
         if ev_lo >= ev_hi:
             return False
-        has_s3d_ev = (
-            s3d_out is not None
-            and fused.get("sigma_3d") is not None
-            and bool(np.any(alpha_3d[ev_lo:ev_hi] != 0.0))
+        return (has_s3d and bool(np.any(alpha_3d[ev_lo:ev_hi] != 0.0))) or (
+            has_evo and bool(np.any(beta_evo[ev_lo:ev_hi] != 0.0))
         )
-        has_evo_ev = (
-            evo_out is not None
-            and fused.get("sigma_evo") is not None
-            and bool(np.any(beta_evo[ev_lo:ev_hi] != 0.0))
-        )
-        return has_s3d_ev or has_evo_ev
 
-    cand_nats: list[float] = []
-    if del_len > 0:
-        if not _has_span_ev(ds0, min(de0 + 1, seq_len)):
-            return 0.0
-        for delta in range(-hw, hw + 1):
-            ds = ds0 + delta
-            de = de0 + delta
-            if ds < 0 or de > seq_len:
-                continue
-            if not _has_span_ev(ds, min(de + 1, seq_len)):
-                continue
-            sub_cost_nats = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(wt[de0 + t])
-                    sub_cost_nats += _eval_sub_nats(pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_aa = int(wt[ds0 - k_sh + t])
-                    sub_cost_nats += _eval_sub_nats(pos, alt_aa)
-            cand_nats.append(_eval_del_nats(ds, de) + sub_cost_nats)
-    else:
-        if not _has_span_ev(ds0 - 1, ds0 + 1):
-            return 0.0
-        mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
-        for delta in range(-hw, hw + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
-                continue
-            ev_lo, ev_hi = (0, 1) if p == 0 else ((seq_len - 1, seq_len) if p == seq_len else (p - 1, p + 1))
-            if not _has_span_ev(ev_lo, ev_hi):
-                continue
-            sub_cost_nats = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(mut_aa[ds0 + t])
-                    sub_cost_nats += _eval_sub_nats(pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_aa = int(mut_aa[ds0 - k_sh + ins_len + t])
-                    sub_cost_nats += _eval_sub_nats(pos, alt_aa)
-            cand_nats.append(_eval_ins_nats(p, mut_aa[p : p + ins_len]) + sub_cost_nats)
-    free_energy_nats = durbin_forward_log_sum_exp_numpy(cand_nats)
+    def _has_site_ev(i: int) -> bool:
+        return (has_s3d and float(alpha_3d[i]) != 0.0) or (has_evo and float(beta_evo[i]) != 0.0)
+
+    free_energy_nats = _dispatch_unified_mdi_indel_nats_numpy(
+        wt=wt,
+        ds0=ds0,
+        de0=de0,
+        ins=ins,
+        hw=hw,
+        has_span_ev=_has_span_ev,
+        has_site_ev=_has_site_ev,
+        eval_del_and_subs_nats=_eval_del_and_subs_fused,
+        eval_ins_and_subs_nats=_eval_ins_and_subs_fused,
+    )
     return float(free_energy_nats / sigma_cal_ref_eff)
 
 
