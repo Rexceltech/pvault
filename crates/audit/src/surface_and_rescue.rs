@@ -2616,6 +2616,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         verified_cofactor_spans,
         direct_fes_cys_construct_indices,
         sibling_apo_corroboration,
+        exp_pdb_cofactor_census,
     ) = if let Some(holo) = win_holo {
         (
             holo.construct_vetted_contacts,
@@ -2623,6 +2624,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
             holo.construct_verified_cofactor_spans,
             holo.construct_direct_fes_cys,
             holo.sibling_apo_corroboration,
+            holo.exp_pdb_cofactor_census,
         )
     } else {
         (
@@ -2631,6 +2633,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
             shared.spine.verified_3d_cofactor_spans.clone(),
             shared.spine.direct_fes_cys_construct_indices.clone(),
             shared.spine.sibling_apo_corroboration,
+            shared.spine.exp_pdb_cofactor_census,
         )
     };
     let projected = ProjectedDomain3d {
@@ -2646,6 +2649,7 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         per_res_hse: hse.per_res,
         modality: dom.modality,
         sibling_apo_corroboration,
+        exp_pdb_cofactor_census,
     };
     EvaluatedDomainStep {
         projected,
@@ -3016,6 +3020,7 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
 
 struct NoSurfaceSpineEval {
     exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
+    exp_pdb_cofactor_census: crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary,
     any_heteromeric_assembly1: bool,
     holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
     domain_completeness: DomainCompleteness,
@@ -3031,6 +3036,8 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
     let Some(p3d) = spine.pre_resolved_3d.as_deref() else {
         return NoSurfaceSpineEval {
             exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority::None,
+            exp_pdb_cofactor_census:
+                crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
             any_heteromeric_assembly1: false,
             holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::None,
             domain_completeness: inp.pdom.completeness,
@@ -3081,6 +3088,7 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
             mapped,
             seq_len,
         ),
+        exp_pdb_cofactor_census: spine.exp_pdb_cofactor_census,
         any_heteromeric_assembly1: modality.is_heteromeric_assembly1(),
         holo_overlap,
         domain_completeness,
@@ -3110,6 +3118,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
 
     let NoSurfaceSpineEval {
         exp_pdb_authority,
+        exp_pdb_cofactor_census,
         any_heteromeric_assembly1,
         holo_overlap,
         domain_completeness,
@@ -3136,6 +3145,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             verified_3d_cofactor_spans: spine.verified_3d_cofactor_spans.clone(),
             vetted_cofactor_contacts: spine.vetted_cofactor_contacts.clone(),
             disulfide_bonded_cys_1based,
+            experimental_mature_disulfides: None,
             redox_occupied_cys_1based,
             ambiguous_cryoem_disulfide_pairs: Vec::new(),
             excised_disulfide_partners: Vec::new(),
@@ -3143,6 +3153,7 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             evidence: Chain3dEvidence {
                 cover_kind: TemplateCoverKind::None,
                 exp_pdb_authority,
+                exp_pdb_cofactor_census,
                 sidechain_guard: SidechainGuardState::AllTrusted,
                 any_heteromeric_assembly1,
                 holo_overlap,
@@ -3240,6 +3251,7 @@ fn build_chain_3d_evidence<S: VaultStorage>(
     acc: &Domain3dEvalAccumulators,
 ) -> Chain3dEvidence {
     let exp_pdb_authority = ChainStructuralModel::compute_exp_pdb_authority(domains, construct_len);
+    let exp_pdb_cofactor_census = ChainStructuralModel::compute_exp_pdb_cofactor_census(domains);
     let any_heteromeric_assembly1 = domains
         .iter()
         .any(|d| d.modality.is_heteromeric_assembly1());
@@ -3269,6 +3281,7 @@ fn build_chain_3d_evidence<S: VaultStorage>(
     Chain3dEvidence {
         cover_kind,
         exp_pdb_authority,
+        exp_pdb_cofactor_census,
         sidechain_guard,
         any_heteromeric_assembly1,
         holo_overlap,
@@ -3358,6 +3371,7 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         verified_3d_cofactor_spans: acc.verified_3d_cofactor_spans,
         vetted_cofactor_contacts: acc.vetted_cofactor_contacts,
         disulfide_bonded_cys_1based: acc.disulfide_bonded_cys_1based,
+        experimental_mature_disulfides: None,
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
         ambiguous_cryoem_disulfide_pairs: acc.ambiguous_cryoem_disulfide_pairs,
         excised_disulfide_partners: acc.excised_disulfide_partners,

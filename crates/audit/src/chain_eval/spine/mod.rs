@@ -2,7 +2,7 @@
 
 mod catalog;
 mod interfaces;
-mod templates;
+pub(crate) mod templates;
 mod tm_3d_bayes;
 mod tm_homolog;
 mod tm_slab;
@@ -316,6 +316,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             verified_3d_cofactors: holo.verified_cofactors,
             verified_3d_cofactor_spans: holo.verified_cofactor_spans,
             sibling_apo_corroboration: holo.sibling_apo_corroboration,
+            exp_pdb_cofactor_census: holo.exp_pdb_cofactor_census,
             has_shared_3d_co_complex: false,
             monomer_pref: spec.monomer_pref,
         }

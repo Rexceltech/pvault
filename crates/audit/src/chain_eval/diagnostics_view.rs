@@ -1347,15 +1347,21 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     ResolvedDisulfideState,
 ) {
     let expressed_residues = construct_slice.residues();
+    let physics_authority_owned =
+        structural_model.resolve_disulfide_physics_authority(expressed_residues.len());
     let Some(mut bounds) =
         resolve_cleavage_bounds_with_options(construct_slice, intent, cleavage_opts)
     else {
         let disulfide_state = ResolvedDisulfideState::from_surface_and_span(
-            intent,
-            structural_model.surface_audit.as_ref(),
-            None,
-            expressed_cys_count,
-            expressed_cys_count,
+            &super::outcomes::DisulfideStateResolveInput {
+                intent,
+                surface_audit: structural_model.surface_audit.as_ref(),
+                active_mature_span: None,
+                expressed_cys_count,
+                active_cys_count: expressed_cys_count,
+                physics_authority: physics_authority_owned.as_borrowed(),
+                experimental_mature_disulfides: structural_model.experimental_mature_disulfides,
+            },
         );
         let masked_cys = disulfide_state.disulfide_cys_masked_count();
         let cp = CleavageMatureProfileDto {
@@ -1385,11 +1391,15 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     // finalized mature bounds and shared identically across `cleavage_profile`, `exact_mass`,
     // `ChainEvaluatedSummary`, `SurfaceCysEval`, and disulfide-only `non_titratable_cys_masked`.
     let disulfide_state = ResolvedDisulfideState::from_surface_and_span(
-        intent,
-        structural_model.surface_audit.as_ref(),
-        active_mature_span,
-        expressed_cys_count,
-        active_cys_count,
+        &super::outcomes::DisulfideStateResolveInput {
+            intent,
+            surface_audit: structural_model.surface_audit.as_ref(),
+            active_mature_span,
+            expressed_cys_count,
+            active_cys_count,
+            physics_authority: physics_authority_owned.as_borrowed(),
+            experimental_mature_disulfides: structural_model.experimental_mature_disulfides,
+        },
     );
     let masked_cys = disulfide_state.disulfide_cys_masked_count();
     let cleavage_profile = materialize_cleavage_profile_from_bounds(

@@ -30,7 +30,7 @@ pub(crate) struct ChainBayesianEvidence {
     /// evaluated under `Predicted`/`NeuralPredicted` provenance without upstream deterministic
     /// `.pdom`/3D-disulfide or cytoplasmic SP retraction (`None` for `Curated` or retracted SPs).
     pub(crate) nterm_topology: Option<pvault_core::biophysics::NtermTopologyEvidence>,
-    /// Governing N-terminal & TM topology predictor provenance (`Pvtopo01V2` whenever the spine
+    /// Governing N-terminal & TM topology predictor provenance (`Pvtopo01V3` whenever the spine
     /// evaluated `PVTOPO01 v2`, else `SignalpHmm`) driving Stage-4 diagnostic prose.
     pub(crate) topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource,
     /// Strongest retained transmembrane helix posterior on this chain (incorporating Hessa
@@ -1315,6 +1315,94 @@ pub(crate) struct ResolvedDisulfideState {
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
 }
 
+/// Cohesive read-only input bundle for [`ResolvedDisulfideState::from_surface_and_span`]
+/// (`INV-W1-REDOX-SSOT-1`, `INV-W14A-AFDB-DISULFIDE-TIER1-4`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct DisulfideStateResolveInput<'a> {
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) surface_audit: Option<&'a ChainSurfaceAuditDto>,
+    pub(crate) active_mature_span: Option<ConstructSpan1>,
+    pub(crate) expressed_cys_count: u16,
+    pub(crate) active_cys_count: u16,
+    pub(crate) physics_authority: crate::cys_partition::DisulfidePhysicsAuthority<'a>,
+    pub(crate) experimental_mature_disulfides:
+        Option<crate::cys_partition::ExperimentalMatureDisulfideCounts>,
+}
+
+fn resolve_active_tier1_disulfides(
+    inp: &DisulfideStateResolveInput<'_>,
+    surf: &ChainSurfaceAuditDto,
+    disulfide_pairs_total_count: u16,
+    raw_interchain_disulfide_cys_count: u16,
+) -> (u16, u16) {
+    use crate::cys_partition::DisulfidePhysicsAuthority;
+
+    if inp.intent == ConstructCompartmentIntent::Cytosolic {
+        return (0, 0);
+    }
+    if let Some(counts) = inp.experimental_mature_disulfides {
+        // Post-partition Stage 4B SSOT: `counts` was already mature-span-filtered on the
+        // untruncated pair list prior to `truncate_cys_audit_lists`; bypass
+        // `reconcile_active_span_disulfide_bonds`'s `unaccounted_cleaved_cys` subtraction while
+        // clamping strictly to physical mature cysteine capacity.
+        let intra = counts.intrachain_pairs.min(inp.active_cys_count / 2);
+        let remaining_cys = inp.active_cys_count.saturating_sub(intra.saturating_mul(2));
+        let inter = counts.interchain_cys.min(remaining_cys);
+        return (intra, inter);
+    }
+    let span_tuple = inp
+        .active_mature_span
+        .map(|s| (s.start_1based(), s.end_1based()));
+    match inp.physics_authority {
+        DisulfidePhysicsAuthority::PredictedInfoOnly => (0, 0),
+        DisulfidePhysicsAuthority::AllExperimental => {
+            let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
+            let pairs_len = surf.disulfide_pairs.len().min(pairs_buf.len());
+            for (dst, p) in pairs_buf[..pairs_len]
+                .iter_mut()
+                .zip(surf.disulfide_pairs.iter())
+            {
+                *dst = (p.res_i_1based.get(), p.res_j_1based.get());
+            }
+            let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+                &pairs_buf[..pairs_len],
+                disulfide_pairs_total_count,
+                span_tuple,
+                inp.expressed_cys_count,
+                inp.active_cys_count,
+            );
+            (reconciled, raw_interchain_disulfide_cys_count)
+        }
+        DisulfidePhysicsAuthority::PerPositionExperimentalMask(_) => {
+            // Filter the ENTIRE untruncated `surf.disulfide_pairs` slice through
+            // `physics_authority` BEFORE bounding into `pairs_buf`
+            // (`MAX_REPORTED_CYS_AUDIT_ENTRIES`).
+            let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
+            let mut pairs_len = 0usize;
+            let mut exp_total = 0u16;
+            for p in &surf.disulfide_pairs {
+                let i = p.res_i_1based.get();
+                let j = p.res_j_1based.get();
+                if inp.physics_authority.allows_pair_1based(i, j) {
+                    exp_total = exp_total.saturating_add(1);
+                    if pairs_len < pairs_buf.len() {
+                        pairs_buf[pairs_len] = (i, j);
+                        pairs_len += 1;
+                    }
+                }
+            }
+            let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
+                &pairs_buf[..pairs_len],
+                exp_total,
+                span_tuple,
+                inp.expressed_cys_count,
+                inp.active_cys_count,
+            );
+            (reconciled, raw_interchain_disulfide_cys_count)
+        }
+    }
+}
+
 impl ResolvedDisulfideState {
     /// Single-authority disulfide-only non-titratable cysteine count for Bjellqvist `pI` / buffer
     /// evaluation (`A5`, `INV-W9B-5`): counts strictly oxidized covalent disulfide cysteines
@@ -1345,16 +1433,10 @@ impl ResolvedDisulfideState {
     }
 
     /// Resolves the single authoritative per-chain disulfide state from finalized cleavage bounds
-    /// and optional 3D `surface_audit` (`INV-W1-REDOX-SSOT-1`).
+    /// and optional 3D `surface_audit` (`INV-W1-REDOX-SSOT-1`, `INV-W14A-AFDB-DISULFIDE-TIER1-4`).
     #[must_use]
-    pub(crate) fn from_surface_and_span(
-        intent: ConstructCompartmentIntent,
-        surface_audit: Option<&ChainSurfaceAuditDto>,
-        active_mature_span: Option<ConstructSpan1>,
-        expressed_cys_count: u16,
-        active_cys_count: u16,
-    ) -> Self {
-        let Some(surf) = surface_audit else {
+    pub(crate) fn from_surface_and_span(inp: &DisulfideStateResolveInput<'_>) -> Self {
+        let Some(surf) = inp.surface_audit else {
             return Self::default();
         };
         let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
@@ -1362,27 +1444,12 @@ impl ResolvedDisulfideState {
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(shown_len_u16);
         let raw_interchain_disulfide_cys_count = surf.interchain_disulfide_cysteines_count;
         let (active_mature_disulfide_bonds, active_interchain_disulfide_cys_count) =
-            if intent == ConstructCompartmentIntent::Cytosolic {
-                (0, 0)
-            } else {
-                let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
-                let pairs_len = surf.disulfide_pairs.len().min(pairs_buf.len());
-                for (dst, p) in pairs_buf[..pairs_len]
-                    .iter_mut()
-                    .zip(surf.disulfide_pairs.iter())
-                {
-                    *dst = (p.res_i_1based.get(), p.res_j_1based.get());
-                }
-                let span_tuple = active_mature_span.map(|s| (s.start_1based(), s.end_1based()));
-                let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
-                    &pairs_buf[..pairs_len],
-                    disulfide_pairs_total_count,
-                    span_tuple,
-                    expressed_cys_count,
-                    active_cys_count,
-                );
-                (reconciled, raw_interchain_disulfide_cys_count)
-            };
+            resolve_active_tier1_disulfides(
+                inp,
+                surf,
+                disulfide_pairs_total_count,
+                raw_interchain_disulfide_cys_count,
+            );
         let oxidizing_3d_disulfides = Self::oxidizing_3d_disulfides_from_surface(Some(surf));
         Self {
             has_3d_surface: true,
@@ -1505,13 +1572,22 @@ impl SurfaceCysEval {
                 .count(),
         )
         .unwrap_or(u16::MAX);
-        let state = ResolvedDisulfideState::from_surface_and_span(
-            ctx.intent,
-            surf,
-            None,
-            expressed_cys,
-            expressed_cys,
-        );
+        let state = ResolvedDisulfideState::from_surface_and_span(&DisulfideStateResolveInput {
+            intent: ctx.intent,
+            surface_audit: surf,
+            active_mature_span: None,
+            expressed_cys_count: expressed_cys,
+            active_cys_count: expressed_cys,
+            physics_authority: if surf
+                .and_then(|s| s.template_source)
+                .is_some_and(|src| !src.is_experimental())
+            {
+                crate::cys_partition::DisulfidePhysicsAuthority::PredictedInfoOnly
+            } else {
+                crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental
+            },
+            experimental_mature_disulfides: None,
+        });
         Self::from_resolved_disulfide_state(surf, state, ctx)
     }
 }

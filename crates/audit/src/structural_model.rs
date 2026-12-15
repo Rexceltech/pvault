@@ -1068,8 +1068,9 @@ pub(crate) enum TemplateCoverKind {
 const _: () = assert!(core::mem::size_of::<TemplateCoverKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TemplateCoverKind>>() == 1);
 
-/// Closed 1-byte Layer-1/Layer-4 experimental PDB coverage & apo-refutation authority tier (`INV-3`):
-/// makes illegal `high_res_apo && !full_cov_exp_pdb` unrepresentable at compile time.
+/// Closed 1-byte Layer-1/Layer-4 experimental PDB coverage & apo-negative cofactor authority tier
+/// (`INV-3`, `INV-W14A-PFAM-EXP-REFUTE-3`), making illegal `high_res_apo && !full_cov_exp_pdb`
+/// unrepresentable at compile time.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ExpPdbCoverageAuthority {
@@ -1085,7 +1086,10 @@ const _: () = assert!(core::mem::size_of::<Option<ExpPdbCoverageAuthority>>() ==
 impl ExpPdbCoverageAuthority {
     #[inline]
     #[must_use]
-    pub(crate) const fn from_flags(has_full_cov_exp_pdb: bool, has_high_res_apo: bool) -> Self {
+    pub(crate) const fn from_coverage_flags(
+        has_full_cov_exp_pdb: bool,
+        has_high_res_apo: bool,
+    ) -> Self {
         if !has_full_cov_exp_pdb {
             Self::None
         } else if has_high_res_apo {
@@ -1236,6 +1240,10 @@ pub(crate) struct Chain3dEvidence {
     pub(crate) cover_kind: TemplateCoverKind,
     /// Layers 1 & 4: full-coverage experimental PDB and `<= 3.00 Å` apo-negative cofactor authority.
     pub(crate) exp_pdb_authority: ExpPdbCoverageAuthority,
+    /// Layer 4: same-accession experimental PDB census summary for binomial Pfam-EB prosthetic
+    /// prior refutation (`INV-W14A-PFAM-EXP-REFUTE-3`).
+    pub(crate) exp_pdb_cofactor_census:
+        crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary,
     /// Layer 3: closed `> 3.50 Å` sidechain guard state (`AllTrusted` vs. `LowResGuarded`).
     pub(crate) sidechain_guard: SidechainGuardState,
     /// Layer 5: `true` iff any admitted experimental domain belongs to a heteromeric Assembly 1.
@@ -1270,6 +1278,9 @@ pub(crate) struct ProjectedDomain3d {
     /// Cross-stage sibling high-resolution unoccupied apo PDB corroboration (`INV-W12-COFACTOR-SSOT-1`).
     pub(crate) sibling_apo_corroboration:
         crate::chain_eval::holo_propagate::SiblingApoCorroboration,
+    /// Compact same-accession experimental PDB cofactor census summary (`INV-W14A-PFAM-EXP-REFUTE-3`).
+    pub(crate) exp_pdb_cofactor_census:
+        crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary,
 }
 
 impl ProjectedDomain3d {
@@ -1387,6 +1398,8 @@ pub(crate) struct WindowHoloVetting {
     pub(crate) construct_verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
     pub(crate) sibling_apo_corroboration:
         crate::chain_eval::holo_propagate::SiblingApoCorroboration,
+    pub(crate) exp_pdb_cofactor_census:
+        crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary,
 }
 
 /// One admitted `1..=N` 3D structural domain template produced in Stage 3.1 strictly BEFORE
@@ -1467,6 +1480,11 @@ pub(crate) struct ChainStructuralModel {
     /// covalently disulfide-bridged (`per_res_hse` + `interchain_disulfide_mask`, excluding
     /// superseded spine anchors on composite chains; `INV-W2A-NGLYC-OST-6`, `INV-1.3`).
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
+    /// Post-partition untruncated mature experimental disulfide counts permitted to mutate Tier-1
+    /// exact physics (`INV-W14A-AFDB-DISULFIDE-TIER1-4`). `None` prior to Stage-4B
+    /// `Cysteine3dPartition` reconciliation.
+    pub(crate) experimental_mature_disulfides:
+        Option<crate::cys_partition::ExperimentalMatureDisulfideCounts>,
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
@@ -1493,6 +1511,47 @@ pub(crate) struct ChainStructuralModel {
 }
 
 impl ChainStructuralModel {
+    /// Derives [`crate::cys_partition::OwnedDisulfidePhysicsAuthority`] governing which 3D
+    /// disulfides may mutate Tier-1 exact physics (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
+    ///
+    /// Zero heap allocation on pure-experimental or pure-predicted chains; allocates a single flat
+    /// `Vec<bool>` of length `seq_len` strictly on mixed composite models (e.g., `CD40L` AFDB +
+    /// experimental PDB `1ALY_A`). Falls back to `surface_audit.template_source` strictly when
+    /// `domains` is empty in direct DTO unit fixtures.
+    #[must_use]
+    pub(crate) fn resolve_disulfide_physics_authority(
+        &self,
+        seq_len: usize,
+    ) -> crate::cys_partition::OwnedDisulfidePhysicsAuthority {
+        use crate::cys_partition::OwnedDisulfidePhysicsAuthority;
+
+        if self.domains.is_empty() {
+            return if self
+                .surface_audit
+                .as_ref()
+                .and_then(|s| s.template_source)
+                .is_some_and(|src| !src.is_experimental())
+            {
+                OwnedDisulfidePhysicsAuthority::PredictedInfoOnly
+            } else {
+                OwnedDisulfidePhysicsAuthority::AllExperimental
+            };
+        }
+        if self.domains.iter().all(|d| d.modality.is_experimental()) {
+            return OwnedDisulfidePhysicsAuthority::AllExperimental;
+        }
+        if self.domains.iter().all(|d| !d.modality.is_experimental()) {
+            return OwnedDisulfidePhysicsAuthority::PredictedInfoOnly;
+        }
+        let mut exp_mask = vec![false; seq_len];
+        for dom in &self.domains {
+            if dom.modality.is_experimental() {
+                mark_domain_modeled_residues(dom, &mut exp_mask, None);
+            }
+        }
+        OwnedDisulfidePhysicsAuthority::PerPositionExperimentalMask(exp_mask)
+    }
+
     /// Selects the highest-mapped constituent domain template from `domains`
     /// (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     #[must_use]
@@ -1581,7 +1640,7 @@ impl ChainStructuralModel {
 
     /// Computes [`ExpPdbCoverageAuthority`] for a single resolved template with `mapped` aligned
     /// residues over `construct_len` (`>= 70%` experimental PDB coverage, deriving apo-negative
-    /// resolution authority strictly via [`Domain3dModality::can_assert_apo_negative_with_sibling`]).
+    /// authority via [`Domain3dModality::can_assert_apo_negative_with_sibling`]).
     #[must_use]
     pub(crate) fn compute_single_template_exp_pdb_authority(
         modality: Domain3dModality,
@@ -1593,7 +1652,7 @@ impl ChainStructuralModel {
             return ExpPdbCoverageAuthority::None;
         }
         let full_cov = mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
-        ExpPdbCoverageAuthority::from_flags(
+        ExpPdbCoverageAuthority::from_coverage_flags(
             full_cov,
             full_cov && modality.can_assert_apo_negative_with_sibling(sibling_apo),
         )
@@ -1629,12 +1688,26 @@ impl ChainStructuralModel {
             .map(ProjectedDomain3d::mapped_residue_count)
             .sum();
         let full_cov = total_mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
-        let all_resolved = full_cov
+        let all_apo_resolved = full_cov
             && domains.iter().all(|d| {
                 d.modality
                     .can_assert_apo_negative_with_sibling(d.sibling_apo_corroboration)
             });
-        ExpPdbCoverageAuthority::from_flags(full_cov, all_resolved)
+        ExpPdbCoverageAuthority::from_coverage_flags(full_cov, all_apo_resolved)
+    }
+
+    /// Aggregates per-domain experimental PDB cofactor census summaries across admitted domains
+    /// (`INV-W14A-PFAM-EXP-REFUTE-3`).
+    #[must_use]
+    pub(crate) fn compute_exp_pdb_cofactor_census(
+        domains: &[ProjectedDomain3d],
+    ) -> crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary {
+        let Some((first, rest)) = domains.split_first() else {
+            return crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default();
+        };
+        rest.iter().fold(first.exp_pdb_cofactor_census, |acc, d| {
+            acc.merge_domain(d.exp_pdb_cofactor_census)
+        })
     }
 
     /// Computes the canonical `construct_len`-element primary-template `resolved_3d_mask` directly
@@ -2366,26 +2439,7 @@ fn template_rank_key_for_domain(
     policy: Option<pvault_query::service::structure3d::TemplateRankingPolicy<'_>>,
 ) -> pvault_query::service::structure3d::TemplateRankKey {
     let cov = proj.projected_identity_and_coverage(p3d.active_3d_residues(), win_slice, 0);
-    let is_exp = p3d
-        .resolved_3d
-        .structure_source
-        .is_some_and(StructureSource::is_experimental);
-    let cov_target_pct = if p3d.atoms0.is_empty() {
-        0
-    } else {
-        u8::try_from((cov.aligned_pairs.saturating_mul(100) / p3d.atoms0.len()).min(100))
-            .unwrap_or(100)
-    };
-    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-        p3d.resolved_3d.source;
-    pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
-        p3d,
-        cov.pct_id_1d,
-        u16::try_from(cov.aligned_pairs).unwrap_or(u16::MAX),
-        cov.effective_cov_pct(is_exp),
-        cov_target_pct,
-    )
-    .with_optional_ranking_policy(chain_id, policy)
+    crate::chain_eval::spine::templates::compute_template_rank_key(p3d, cov, None, policy)
 }
 
 /// Returns `true` iff `admitted` is an all-experimental multi-domain composite with mapped-weighted
@@ -2476,12 +2530,10 @@ fn composite_dominates_primary_40_to_84(
     let primary_total_mapped = (0..construct_residues.len())
         .filter(|&q0| primary_proj.construct_to_atom_usize(q0).is_some())
         .count();
-    let primary_cov_target_pct = if primary.atoms0.is_empty() {
-        0
-    } else {
-        u8::try_from((primary_total_mapped.saturating_mul(100) / primary.atoms0.len()).min(100))
-            .unwrap_or(100)
-    };
+    let primary_cov_target_pct = crate::chain_eval::spine::templates::exact_target_cov_pct(
+        primary_total_mapped,
+        primary.unsliced_atom_len(),
+    );
 
     let mut strictly_better = false;
     for dom in admitted {
@@ -2801,6 +2853,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             direct_primary_verified_cofactors: holo.direct_primary_verified_cofactors,
             construct_verified_cofactor_spans,
             sibling_apo_corroboration: holo.sibling_apo_corroboration,
+            exp_pdb_cofactor_census: holo.exp_pdb_cofactor_census,
         }
     }
 }

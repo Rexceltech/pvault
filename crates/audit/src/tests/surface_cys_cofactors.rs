@@ -202,14 +202,34 @@ fn rw2_pocket_deletion_preserves_vetted_cofactor() {
         ],
     );
     let svc = open_sto_p3d_vault_unwarmed(&sto, vec![chain]);
+    // 1. Deleting a non-coordinating flanking residue (idx 12) leaves all 4 His donors intact -> ZN stays vetted.
+    let fasta_flank = format!(">DEL_FLANK13\n{}{}", &base[..12], &base[13..]);
+    let mut q_flank = ConstructAuditQuery::new(&fasta_flank);
+    q_flank.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_flank = svc.audit_construct(&q_flank).expect("audit flank del");
+    assert!(
+        !rep_flank.chains[0].cofactors.is_empty(),
+        "All 4 coordinating His intact after flanking deletion must keep ZN vetted"
+    );
+    assert_coherent(&rep_flank, "rw2_pocket_flank_del");
+
+    // 2. Deleting a coordinating His donor (His15 -> 3/4 donors on tetrahedral ZN site) fires
+    //    EXCISED_METAL_OR_CATALYTIC_SITE and enforces strict mutual exclusion against ZN hints
+    //    (`INV-W14A-PFAM-EXP-REFUTE-3`, zero self-contradiction).
     let fasta = format!(">DEL_H15\n{}{}", &base[..14], &base[15..]);
     let mut q = ConstructAuditQuery::new(&fasta);
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
     let rep = svc.audit_construct(&q).expect("audit pocket del");
 
     assert!(
-        !rep.chains[0].cofactors.is_empty(),
-        "3 remaining His keep ZN vetted"
+        rep.conflicts
+            .iter()
+            .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite),
+        "Deleting 1/4 tetrahedral ZN His donors must emit EXCISED_METAL_OR_CATALYTIC_SITE"
+    );
+    assert!(
+        rep.chains[0].cofactors.is_empty(),
+        "Excised ZN must be stripped so COFACTOR_SUPPLEMENTATION_HINT never contradicts EXCISED_METAL_OR_CATALYTIC_SITE"
     );
     assert_coherent(&rep, "rw2_pocket_del");
 }
@@ -4543,11 +4563,15 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
 
     // Secreted: preserves all 18 active/structural/oxidizing disulfides (zero >16 truncation).
     let sec_state = ResolvedDisulfideState::from_surface_and_span(
-        ConstructCompartmentIntent::Secreted,
-        Some(&surf),
-        Some(span120),
-        40,
-        40,
+        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
+            intent: ConstructCompartmentIntent::Secreted,
+            surface_audit: Some(&surf),
+            active_mature_span: Some(span120),
+            expressed_cys_count: 40,
+            active_cys_count: 40,
+            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
+            experimental_mature_disulfides: None,
+        },
     );
     assert_eq!(sec_state.disulfide_pairs_total_count, 18);
     assert_eq!(sec_state.active_mature_disulfide_bonds, 18);
@@ -4569,11 +4593,15 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
     // Cytosolic: active redox bonds = 0 (strictly reduced mass/A280), while structural/oxidizing
     // 3D template counts still report 18/20 so DISULFIDE_IN_CYTOSOLIC and multimer checks fire!
     let cyt_state = ResolvedDisulfideState::from_surface_and_span(
-        ConstructCompartmentIntent::Cytosolic,
-        Some(&surf),
-        Some(span120),
-        40,
-        40,
+        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
+            intent: ConstructCompartmentIntent::Cytosolic,
+            surface_audit: Some(&surf),
+            active_mature_span: Some(span120),
+            expressed_cys_count: 40,
+            active_cys_count: 40,
+            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
+            experimental_mature_disulfides: None,
+        },
     );
     assert_eq!(cyt_state.active_mature_disulfide_bonds, 0);
     assert_eq!(cyt_state.active_interchain_disulfide_cys_count, 0);
@@ -4589,11 +4617,15 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
 
     // SURFACE_3D_SKIPPED under Secreted: strictly 0 active disulfides (zero DefaultByIntent).
     let no3d_state = ResolvedDisulfideState::from_surface_and_span(
-        ConstructCompartmentIntent::Secreted,
-        None,
-        Some(span120),
-        40,
-        40,
+        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
+            intent: ConstructCompartmentIntent::Secreted,
+            surface_audit: None,
+            active_mature_span: Some(span120),
+            expressed_cys_count: 40,
+            active_cys_count: 40,
+            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
+            experimental_mature_disulfides: None,
+        },
     );
     assert_eq!(no3d_state.active_mature_disulfide_bonds, 0);
     assert_eq!(no3d_state.oxidizing_3d_disulfides, None);

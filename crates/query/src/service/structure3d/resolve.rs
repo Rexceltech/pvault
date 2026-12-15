@@ -528,6 +528,46 @@ pub fn chain_has_cross_species_assembly1_partner(
     )
 }
 
+/// Maximum quantized experimental resolution (`2.20 Å` = `220` hundredths) admitting
+/// unambiguous atomic disulfide authority without triggering cryo-EM disulfide twilight
+/// abstention (`pvault_3d::hse::disulfide_geom::CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A = 2.20`;
+/// `INV-W14A-DISULFIDE-RES-RANK-5`).
+pub const DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS: u16 = 220;
+
+/// Closed 1-byte experimental disulfide-resolution authority tier
+/// (`AtomicUnambiguous (0) < TwilightOrLower (1)`) separating `<= 2.20 Å` atomic-resolution
+/// experimental structures (strict covalent disulfide authority) from `> 2.20 Å` twilight-zone
+/// cryo-EM/crystal structures, NMR ensembles (`res_hundredths == 0`), predicted models, and
+/// exogenous/non-Assembly-1 chains demoted under `PreferSameSpeciesOrMonomer`
+/// (`INV-W14A-DISULFIDE-RES-RANK-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DisulfideResolutionTier {
+    /// Experimental structure with finite resolution `0 < res <= 2.20 Å`.
+    AtomicUnambiguous = 0,
+    /// Experimental `> 2.20 Å` twilight/low-res, NMR/unannotated (`0`), predicted model, or
+    /// exogenous/non-Assembly-1 chain demoted under `PreferSameSpeciesOrMonomer`.
+    TwilightOrLower = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideResolutionTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DisulfideResolutionTier>>() == 1);
+
+impl DisulfideResolutionTier {
+    #[inline]
+    #[must_use]
+    pub const fn from_modality_resolution(is_experimental: bool, res_hundredths: u16) -> Self {
+        if is_experimental
+            && res_hundredths > 0
+            && res_hundredths <= DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS
+        {
+            Self::AtomicUnambiguous
+        } else {
+            Self::TwilightOrLower
+        }
+    }
+}
+
 /// Closed 1-byte exact wild-type tier (`ExactWt (0) < NonExact (1)`) separating `100%`-WT
 /// structures from `< 100%` mutant/homolog templates ahead of holo-ligand and partner-species
 /// tiers (`INV-CORE-WT-RANK-1`, `INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
@@ -553,15 +593,16 @@ impl ExactWtTier {
     }
 }
 
-/// Canonical 7-tier structural authority equivalence class strictly preceding
+/// Canonical 8-tier structural authority equivalence class strictly preceding
 /// `assembly_partner_species_class` inside [`TemplateRankKey`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`,
-/// `INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-CORE-WT-RANK-1`).
+/// `INV-PR1-TEMPLATE-AUTHORITY-1`, `INV-CORE-WT-RANK-1`, `INV-W14A-DISULFIDE-RES-RANK-5`).
 ///
 /// Shared as the single source of truth across Phase-A [`TemplateRankKey`], Phase-B
 /// `MonomerNoveltyHitRankKey`, Stage-5 `MonomerNoveltyRank`, and Phase-C
 /// `reconcile_solved_primary_template`, placing [`TemplateCoverageTier`] above
-/// [`StructuralAccuracyTier`] (decoupling atomic geometry quality from experimental vs. predicted
-/// origin) and [`ExactWtTier`] ahead of `assembly_partner_species_class`.
+/// [`StructuralAccuracyTier`], [`DisulfideResolutionTier`] strictly after completeness tiers and
+/// immediately ahead of [`ExactWtTier`], and [`ExactWtTier`] ahead of
+/// `assembly_partner_species_class`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreSpeciesAuthorityTier {
     pub identity_tier: TemplateIdentityTier,
@@ -570,7 +611,26 @@ pub struct PreSpeciesAuthorityTier {
     pub target_completeness_tier: TargetCompletenessTier,
     pub folded_core_complete_tier: FoldedCoreCompleteTier,
     pub bidirectional_complete_tier: BidirectionalCompleteTier,
+    pub disulfide_resolution_tier: DisulfideResolutionTier,
     pub exact_wt_tier: ExactWtTier,
+}
+
+impl PreSpeciesAuthorityTier {
+    /// Returns `true` iff every authority tier strictly preceding `exact_wt_tier` (fields 1–7,
+    /// including [`DisulfideResolutionTier`]) matches `other` identically. Used by branch-and-bound
+    /// identity-mismatch prefilters so a `<= 2.20 Å` candidate is never falsely pruned against a
+    /// `> 2.20 Å` twilight incumbent (`INV-W14A-DISULFIDE-RES-RANK-5`).
+    #[inline]
+    #[must_use]
+    pub const fn matches_above_exact_wt(self, other: Self) -> bool {
+        (self.identity_tier as u8 == other.identity_tier as u8)
+            && (self.coverage_tier as u8 == other.coverage_tier as u8)
+            && (self.accuracy_tier as u8 == other.accuracy_tier as u8)
+            && (self.target_completeness_tier as u8 == other.target_completeness_tier as u8)
+            && (self.folded_core_complete_tier as u8 == other.folded_core_complete_tier as u8)
+            && (self.bidirectional_complete_tier as u8 == other.bidirectional_complete_tier as u8)
+            && (self.disulfide_resolution_tier as u8 == other.disulfide_resolution_tier as u8)
+    }
 }
 
 /// Canonical monomer template authority tuple shared identically across Phase A
@@ -714,6 +774,10 @@ impl TemplateRankKey {
                     target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
                     folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
                     bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                    disulfide_resolution_tier: DisulfideResolutionTier::from_modality_resolution(
+                        input.is_experimental,
+                        input.res_hundredths,
+                    ),
                     exact_wt_tier: ExactWtTier::from_pct_id(clamped_id),
                 },
                 partner_species_class: AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
@@ -970,6 +1034,29 @@ impl TemplateRankKey {
         self
     }
 
+    /// Assigns `partner_species_class` while atomically maintaining
+    /// `INV-3D-MONOMER-EXOGENOUS-GUARD-1` and `INV-W14A-DISULFIDE-RES-RANK-5`: demoting
+    /// `disulfide_resolution_tier` to `TwilightOrLower` for
+    /// `NonAssembly1AsuCopy | CrossSpeciesHeteromer` chains so exogenous or non-Assembly-1
+    /// structures never outrank clean native monomers on resolution alone.
+    #[inline]
+    #[must_use]
+    pub const fn with_partner_species_class(
+        mut self,
+        species_class: AssemblyPartnerSpeciesClass,
+    ) -> Self {
+        self.authority.partner_species_class = species_class;
+        if matches!(
+            species_class,
+            AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy
+                | AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer
+        ) {
+            self.authority.pre_species.disulfide_resolution_tier =
+                DisulfideResolutionTier::TwilightOrLower;
+        }
+        self
+    }
+
     /// Applies an optional monomer assembly-partner preference using a caller-pinned
     /// [`P3dPinnedIndexView`] (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-L6-RESOLVE-RANK-4`,
     /// `INV-W9-TEMPLATE-RANK-ISOLATION-6`).
@@ -980,7 +1067,7 @@ impl TemplateRankKey {
     #[inline]
     #[must_use]
     pub fn with_ranking_policy_in_view(
-        mut self,
+        self,
         cid: P3dChainId,
         p3d_view: &P3dPinnedIndexView<'_>,
         policy: TemplateRankingPolicy<'_>,
@@ -990,12 +1077,13 @@ impl TemplateRankKey {
             && self.authority.pre_species.accuracy_tier
                 != StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
         {
-            self.authority.partner_species_class = classify_assembly1_partner_species_in_view(
+            let species_class = classify_assembly1_partner_species_in_view(
                 p3d_view,
                 policy.p3d_reader.metadata(),
                 cid,
                 policy.tax_reader,
             );
+            return self.with_partner_species_class(species_class);
         }
         self
     }
@@ -1632,6 +1720,9 @@ impl JoinEntryRankCtx<'_> {
                 target_completeness_tier: TargetCompletenessTier::from_pct(clamped_target),
                 folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(clamped_cov),
                 bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                disulfide_resolution_tier: DisulfideResolutionTier::from_modality_resolution(
+                    is_exp, res_h,
+                ),
                 exact_wt_tier: ExactWtTier::from_pct_id(pct_id_1d),
             },
         };

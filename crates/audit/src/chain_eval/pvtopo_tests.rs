@@ -242,7 +242,7 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
 
     let cache = PvTopoSpineCache::from_cargo_prediction(&pred, 0, 70, None);
     let nterm = cache.nterm_topology_evidence(false);
-    assert_eq!(nterm.source, NtermEvidenceSource::Pvtopo01V2);
+    assert_eq!(nterm.source, NtermEvidenceSource::Pvtopo01V3);
     assert!(
         (nterm.p_sp - 0.95).abs() <= 1e-5,
         "p_sp must stay 0.95, got {}",
@@ -258,20 +258,26 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
 
     let wire = project_nterm_topology_diagnostic_evidence(&nterm, false);
     assert_eq!(wire.evidence_terms.len(), 1);
-    assert_eq!(wire.evidence_terms[0].source, "pvtopo01_v2");
+    assert_eq!(
+        wire.evidence_terms[0].source,
+        pvault_core::biophysics::PVTOPO01_EVIDENCE_SOURCE
+    );
     assert!(
         (wire.posterior_probability.expect("pvtopo p") - 0.95).abs() <= 1e-3,
-        "PVTOPO01 v2 must bypass SignalP-HMM T=1.0982"
+        "PVTOPO01 v3 must bypass SignalP-HMM T=1.0982"
     );
 
     // Out-of-scope diagnostics_view.rs adapter `sp_vs_tm1_posterior` must also avoid simplex crush
     // and Type-I logit collapse inside `project_sp_cys_retained_diagnostic_evidence`.
     let compat = cache.sp_vs_tm1_posterior(false);
-    assert!(compat.is_pvtopo01_v2());
+    assert!(compat.is_pvtopo01_v3());
     assert!((compat.p_sp - 0.95).abs() <= 1e-5);
     assert!((compat.p_tm1_anchor - 0.95).abs() <= 1e-5);
     let sp_cys = project_sp_cys_retained_diagnostic_evidence(&compat, 0.25, 19);
-    assert_eq!(sp_cys.evidence_terms[0].source, "pvtopo01_v2");
+    assert_eq!(
+        sp_cys.evidence_terms[0].source,
+        pvault_core::biophysics::PVTOPO01_EVIDENCE_SOURCE
+    );
     assert!(
         sp_cys.evidence_terms[0].delta_log_odds < -2.5,
         "Type-I SP+TM1 must not collapse leader_term to 0.0: got {}",

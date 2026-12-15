@@ -775,8 +775,8 @@ fn emit_sp_organelle_transit_observation(
         );
     }
     let predictor_label = match sp_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => {
-            "PVTOPO01 v2 Sec/SPI prediction"
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
+            "PVTOPO01 v3 Sec/SPI prediction"
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
             "1D Sec/SPI signal-peptide HMM hit"
@@ -814,7 +814,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
             ) {
                 pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
             } else {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
             }
         },
         |ev| ev.source,
@@ -932,7 +932,9 @@ fn build_no_tm_in_membrane_intent_conflict_for_source(
     source: pvault_core::biophysics::NtermEvidenceSource,
 ) -> Option<AuditConflictDto> {
     let method_tag = match source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => "PVTOPO01 v2",
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
+            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "Hessa ΔG_app",
     };
     match zero_tm_policy {
@@ -1018,7 +1020,9 @@ fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSin
             if tm_posterior_blocks_conflict => {}
         (ConstructCompartmentIntent::Cytosolic, tm) => {
             let method_clause = match topo_source {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => "PVTOPO01 v2",
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
+                    pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+                }
                 pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
                     let has_3d_slab = slice
                         .bayesian_evidence

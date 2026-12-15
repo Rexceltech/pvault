@@ -188,7 +188,7 @@ fn optimistic_exp_cov_pct(span_len: u16, construct_len: usize, sp_cleavage_pos: 
 }
 
 #[inline]
-pub(super) fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usize) -> u8 {
+pub(crate) fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usize) -> u8 {
     if template_atom_len == 0 {
         return 0;
     }
@@ -196,7 +196,7 @@ pub(super) fn exact_target_cov_pct(aligned_pairs: usize, template_atom_len: usiz
 }
 
 #[inline]
-fn compute_template_rank_key(
+pub(crate) fn compute_template_rank_key(
     p3d_ctx: &PrecomputedCluster3d,
     cov: ProjectedIdentityCoverage,
     p3d_view: Option<&pvault_storage::p3d::P3dPinnedIndexView<'_>>,
@@ -1136,22 +1136,10 @@ const fn can_apply_identity_mismatch_prefilter(
 ) -> bool {
     let bk_pre = bk.authority.pre_species;
     let cand_pre = cand_lb.authority.pre_species;
-    let bk_is_exp = matches!(
-        bk_pre.accuracy_tier,
-        StructuralAccuracyTier::HighResExperimental
-            | StructuralAccuracyTier::MediumResExperimental
-            | StructuralAccuracyTier::UsableSidechainLowResOrNmrExperimental
-            | StructuralAccuracyTier::UnresolvedSidechainLowResExperimental
-    );
-    if !bk_is_exp || bk.tie.neg_pct_id_1d.0 < 95 {
+    if !bk_pre.accuracy_tier.is_experimental() || bk.tie.neg_pct_id_1d.0 < 95 {
         return false;
     }
-    let lb_prefix_eq_bk = (cand_pre.identity_tier as u8 == bk_pre.identity_tier as u8)
-        && (cand_pre.coverage_tier as u8 == bk_pre.coverage_tier as u8)
-        && (cand_pre.accuracy_tier as u8 == bk_pre.accuracy_tier as u8)
-        && (cand_pre.target_completeness_tier as u8 == bk_pre.target_completeness_tier as u8)
-        && (cand_pre.folded_core_complete_tier as u8 == bk_pre.folded_core_complete_tier as u8)
-        && (cand_pre.bidirectional_complete_tier as u8 == bk_pre.bidirectional_complete_tier as u8);
+    let lb_prefix_eq_bk = cand_pre.matches_above_exact_wt(bk_pre);
     let species_cannot_beat_bk = bk.tie.neg_pct_id_1d.0 == 100
         || (cand_lb.authority.partner_species_class as u8
             >= bk.authority.partner_species_class as u8);
@@ -1938,10 +1926,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 mod tests {
     use super::*;
     use pvault_query::service::structure3d::{
-        AssemblyPartnerSpeciesClass, BidirectionalCompleteTier, BioHoloPriority, ExactWtTier,
-        FoldedCoreCompleteTier, MonomerAuthorityTier, PreSpeciesAuthorityTier,
-        TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier,
-        TemplatePostIdentityTieKey,
+        AssemblyPartnerSpeciesClass, BidirectionalCompleteTier, BioHoloPriority,
+        DisulfideResolutionTier, ExactWtTier, FoldedCoreCompleteTier, MonomerAuthorityTier,
+        PreSpeciesAuthorityTier, TargetCompletenessTier, TemplateCoverageTier,
+        TemplateIdentityTier, TemplatePostIdentityTieKey,
     };
 
     fn parse_res(s: &str) -> Vec<Residue> {
@@ -1970,6 +1958,10 @@ mod tests {
                     target_completeness_tier: TargetCompletenessTier::from_pct(cov_target),
                     folded_core_complete_tier: FoldedCoreCompleteTier::from_pct(eff_cov),
                     bidirectional_complete_tier: BidirectionalCompleteTier::from_min_pct(min_bidir),
+                    disulfide_resolution_tier: DisulfideResolutionTier::from_modality_resolution(
+                        true,
+                        res_hundredths,
+                    ),
                     exact_wt_tier: ExactWtTier::from_pct_id(pct_id),
                 },
                 partner_species_class: species_class,
@@ -2111,6 +2103,34 @@ mod tests {
         assert!(
             residues_exceed_identity_mismatch_budget(&mutant, &query, 100),
             "Genuine flanked point mutation must exceed 100%-WT mismatch budget"
+        );
+    }
+
+    #[test]
+    fn wave14a_prefilter_never_prunes_atomic_xray_candidate_against_twilight_incumbent() {
+        // INV-W14A-DISULFIDE-RES-RANK-5: TFRC 1.85 A X-ray `6OKD_B` (97% ID, SameSpeciesHeteromer)
+        // must NEVER be pruned by `can_apply_identity_mismatch_prefilter` against 2.40 A cryo-EM
+        // twilight incumbent `11QC_A` (100% ID, SameSpeciesOrMonomer) because `cand_lb` has
+        // `AtomicUnambiguous` vs incumbent `TwilightOrLower`.
+        let bk_11qc = mk_exp_rank_key(
+            240,
+            600,
+            100,
+            84,
+            100,
+            AssemblyPartnerSpeciesClass::SameSpeciesOrMonomer,
+        );
+        let cand_lb_6okd = mk_exp_rank_key(
+            185,
+            580,
+            100,
+            81,
+            100,
+            AssemblyPartnerSpeciesClass::SameSpeciesHeteromer,
+        );
+        assert!(
+            !can_apply_identity_mismatch_prefilter(cand_lb_6okd, bk_11qc),
+            "1.85 A AtomicUnambiguous candidate must NOT be pre-filtered against 2.40 A TwilightOrLower incumbent"
         );
     }
 }

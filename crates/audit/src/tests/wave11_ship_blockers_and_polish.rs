@@ -1040,6 +1040,8 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
         per_res_hse: Vec::new(),
         modality: Domain3dModality::classify(&tpl, false),
         sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
     };
     // Deleted metal donor at pos 25 -> EvolutionarilyIntolerant.
     let mut metal_del = metal_parent.clone();
@@ -1141,6 +1143,8 @@ fn wave11_single_construct_double_cys_disulfide_knockout_parity() {
         per_res_hse: Vec::new(),
         modality: Domain3dModality::classify(&ss_tpl, false),
         sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
     };
     let mut double_cys_mut = ss_parent.clone();
     double_cys_mut[10] = Residue::A;

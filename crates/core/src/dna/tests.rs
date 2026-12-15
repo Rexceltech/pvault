@@ -2029,3 +2029,55 @@ fn test_wave7_pro_gly_codon_rotation_and_primer_tandem_repeat_guard() {
         fwd.annealing_seq
     );
 }
+
+#[test]
+fn wave14a_default_avoid_enzymes_includes_sapi_and_clears_both_strands() {
+    // INV-W14A-SAPI-PVTOPO3-2: SapI (`GCTCTTC` / revcomp `GAAGAGC`) is promoted into the
+    // 9-enzyme default restriction avoidance screen so mammalian/bacterial `emit_dna` never
+    // emits unscreened Type IIS SapI cuts while reporting `restriction_hits == 0`.
+    assert_eq!(DEFAULT_AVOID_ENZYMES.len(), 9);
+    assert!(
+        DEFAULT_AVOID_ENZYMES
+            .iter()
+            .any(|&(name, motif)| name == "SapI" && motif == "GCTCTTC"),
+        "SapI must be part of DEFAULT_AVOID_ENZYMES"
+    );
+    let defaults = default_restriction_sites();
+    assert_eq!(defaults.len(), 9);
+    assert!(defaults.iter().any(|s| s.name == "SapI"));
+
+    // Construct protein with motifs capable of forming both SapI forward (`A-L-F` -> GCTCTTC)
+    // and reverse (`E-E-L` -> GAAGAGC) sites; optimize under HEK293 with default sites.
+    let protein: Vec<Residue> = b"MALFGKTEELALFGKTEELALFGKTEEL"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    // Seed an input CDS deliberately carrying both forward GCTCTTC and reverse GAAGAGC SapI sites.
+    let res = optimize_coding_dna(&DnaOptimizeInput {
+        protein_residues: &protein,
+        original_cds_dna: Some(
+            "ATGGCTCTTCTTGGCAAGACCGAAGAGCTTGCTCTTCTTGGCAAGACCGAAGAGCTTGCTCTTCTTGGCAAGACCGAAGAGCTTTAA",
+        ),
+        wt_protein_residues: Some(&protein),
+        config: DnaOptimizeConfig {
+            host: DnaCodonHost::Hek293,
+            avoid_enzymes: default_restriction_sites(),
+            ..DnaOptimizeConfig::default()
+        },
+    })
+    .expect("optimize_coding_dna with SapI default");
+    assert!(
+        res.after_qc.screened_enzymes.iter().any(|e| e == "SapI"),
+        "SapI must appear in screened_enzymes by default"
+    );
+    assert_eq!(res.after_qc.restriction_hits, 0);
+    let dna = res.optimized_dna.as_deref().expect("optimized_dna");
+    assert!(
+        !dna.contains("GCTCTTC") && !dna.contains("GAAGAGC"),
+        "Optimized CDS must be 100% free of SapI forward/reverse recognition sites: {dna}"
+    );
+
+    // Explicit empty avoid list still disables all screening cleanly.
+    let none_screened = resolve_avoid_enzymes(Some(&[])).expect("empty avoid list");
+    assert!(none_screened.is_empty());
+}

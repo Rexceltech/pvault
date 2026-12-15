@@ -156,7 +156,7 @@ proptest! {
             ComplexStoichiometryKind::Monomer,
             &ChainBayesianEvidence {
                 nterm_topology: None,
-                topology_predictor_source: NtermEvidenceSource::Pvtopo01V2,
+                topology_predictor_source: NtermEvidenceSource::Pvtopo01V3,
                 strongest_tm_helix: Some(post),
             },
             PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
@@ -908,6 +908,8 @@ fn wave13_b2_nmr_afdb_idp_crosscheck_paired_positive_and_disulfide_negative_cont
         per_res_hse: Vec::new(),
         modality: Domain3dModality::ExperimentalNmr { heteromeric: false },
         sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
     };
     let mut afdb_tpl = build_synthetic_precomputed_3d(&idp_seq, rod_atoms, None);
     afdb_tpl.resolved_3d.structure_source = Some(StructureSource::AfdbSwissProt);

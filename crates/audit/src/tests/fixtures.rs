@@ -1807,6 +1807,8 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             disulfide_bonded_residues: &[],
             redox_occupied_cys_1based: &[],
             exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::None,
+            exp_pdb_cofactor_census:
+                crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
             pdom_znf_spans: &[],

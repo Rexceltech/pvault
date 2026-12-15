@@ -242,7 +242,7 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
         sink.emit_skipped_chain(
             slice.chain.chain_id,
             AuditSkippedCode::TopoDisabledByFlagSkipped,
-            "Neural topology & signal-peptide prediction (PVTOPO01 v2) was intentionally disabled via --allow-no-topo (PVAULT_ALLOW_NO_TOPO); topology, sorting signals, and TM spans fell back to 1D SignalP-HMM + Hessa TM + RM-177 3D corroboration.",
+            "Neural topology & signal-peptide prediction (PVTOPO01 v3) was intentionally disabled via --allow-no-topo (PVAULT_ALLOW_NO_TOPO); topology, sorting signals, and TM spans fell back to 1D SignalP-HMM + Hessa TM + RM-177 3D corroboration.",
         );
     }
     if !slice.stoichiometry.is_multimer() {

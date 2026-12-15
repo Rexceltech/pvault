@@ -52,6 +52,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         chi_frame: None,
         canon_gaps: &[],
         glycan_core_sites: &[],
+        glycan_core_presence: SugarChainPresence::NoGlycanCore,
         is_heteromeric_assembly1: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),
@@ -206,6 +207,7 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         chi_frame: None,
         canon_gaps: &[],
         glycan_core_sites: &[],
+        glycan_core_presence: SugarChainPresence::NoGlycanCore,
         is_heteromeric_assembly1: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),
@@ -407,4 +409,331 @@ fn ha15_classify_metal_valence_transferrin_linear_cu_coassisted_and_fes_ssot() {
             "{ccd} must pass VerifiedFeS3Cys"
         );
     }
+}
+
+#[test]
+fn wave14a_glycan_ssot_excludes_distal_gal_on_fc_and_preserves_free_sugar_pocket() {
+    use pvault_3d::nerf::BackboneResidueAtoms;
+    use pvault_core::types::{RawLigandChemistryDesc, Residue};
+
+    // Build a compact 60-residue buried globular shell (mean Cα neighbors >= 16 within 10 Å)
+    // with zero N-X-[S/T] sequons near the contact pocket so only `SugarChainPresence` differs.
+    let mut atoms0 = Vec::with_capacity(60);
+    for i in 0..60usize {
+        let ring = (i % 12) as f32;
+        let layer = (i / 12) as f32;
+        let angle = ring * std::f32::consts::TAU / 12.0;
+        let ca = [angle.cos() * 3.5, angle.sin() * 3.5, layer * 1.8];
+        atoms0.push(BackboneResidueAtoms {
+            n: [ca[0] - 0.5, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 0.5, ca[1], ca[2]],
+            o: [ca[0] + 0.5, ca[1] + 0.5, ca[2]],
+            cb: [ca[0], ca[1] + 0.5, ca[2]],
+        });
+    }
+    let template_residues = vec![Residue::A; 60];
+    let contact_atoms = [24u16, 26, 28, 30];
+    let gal = CofactorCode::from_ascii_const(b"GAL");
+    let non_covalent_gal = RawLigandChemistryDesc {
+        min_dist_tenth_a: 28,
+        donor_atom_count: 3,
+        flags: 0,
+        ..RawLigandChemistryDesc::default()
+    };
+
+    // 1. 5JII_B IgG1 Fc-like distal GAL (>15 A away from Asn297 / NAG core, modeled by empty
+    //    spatial `glycan_core_sites` + `HasGlycanCore`): MUST be excluded on BOTH primary
+    //    (`spatial: Some(...)`) and sibling (`spatial: None`) SSOT paths!
+    assert!(
+        is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: gal,
+            chemistry: non_covalent_gal,
+            contact_atoms: &contact_atoms,
+            glycan_core_presence: SugarChainPresence::HasGlycanCore,
+            spatial: Some(SiteSugarSpatialCtx {
+                atoms0: &atoms0,
+                template_residues: &template_residues,
+                canon_gaps: &[],
+                glycan_core_sites: &[],
+                ca_blocks: None,
+            }),
+        }),
+        "Primary path must exclude distal GAL whenever the chain carries a glycan core (5JII_B Fc bug)"
+    );
+    assert!(
+        is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: gal,
+            chemistry: non_covalent_gal,
+            contact_atoms: &contact_atoms,
+            glycan_core_presence: SugarChainPresence::HasGlycanCore,
+            spatial: None,
+        }),
+        "Sibling path must identically exclude distal GAL on glycan-core-bearing chains"
+    );
+
+    // 2. Genuine free monosaccharide enzyme/lectin (`NoGlycanCore`, buried non-covalent >= 3
+    //    contacts, distant from any N-X-[S/T] sequon): MUST be preserved on BOTH paths!
+    assert!(
+        !is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: gal,
+            chemistry: non_covalent_gal,
+            contact_atoms: &contact_atoms,
+            glycan_core_presence: SugarChainPresence::NoGlycanCore,
+            spatial: Some(SiteSugarSpatialCtx {
+                atoms0: &atoms0,
+                template_residues: &template_residues,
+                canon_gaps: &[],
+                glycan_core_sites: &[],
+                ca_blocks: None,
+            }),
+        }),
+        "Primary path must preserve genuine non-covalent buried free GAL enzyme/lectin pocket"
+    );
+    assert!(
+        !is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: gal,
+            chemistry: non_covalent_gal,
+            contact_atoms: &contact_atoms,
+            glycan_core_presence: SugarChainPresence::NoGlycanCore,
+            spatial: None,
+        }),
+        "Sibling path must identically preserve genuine free GAL pocket when NoGlycanCore"
+    );
+}
+
+fn add_chimeric_glycan_p3d_chain(
+    writer: &mut pvault_storage::p3d::StructureVaultWriter,
+    seq_len: usize,
+    seg_a: pvault_core::types::RawRefSeqSegment,
+    seg_b: pvault_core::types::RawRefSeqSegment,
+    nag: CofactorCode,
+    gal: CofactorCode,
+) {
+    use pvault_core::types::{RawLigandChemistryDesc, Residue};
+
+    let seq_full = vec![Residue::A; seq_len];
+    let angles = vec![
+        (
+            -58.0_f32.to_radians(),
+            -47.0_f32.to_radians(),
+            std::f32::consts::PI,
+        );
+        seq_len
+    ];
+    let helix_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&seq_full, &angles);
+    let mut state0_frame =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&seq_full, &helix_atoms, None)
+            .expect("frame");
+    state0_frame.quality_q = vec![20; seq_len];
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&helix_atoms);
+    let chain_input = pvault_storage::p3d::P3dChainInput {
+        accession: "CHIM_A".to_owned(),
+        secondary_accession: Some("P11111".to_owned()),
+        description: "Wave 14A chimeric glycan test".to_owned(),
+        tax_id: pvault_core::types::TaxId::new(9606),
+        residues: seq_full,
+        span: pvault_core::types::CanonicalSpan0::from_raw(0, 40).expect("span"),
+        resolution: pvault_core::types::ExperimentalResolution::from_angstroms(1.80),
+        source: pvault_core::types::StructureSource::WwPdb,
+        col0_quality_q: 20,
+        col1_worst_quality_q: 20,
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: vec![nag, gal],
+        cofactor_contact_positions: Vec::new(),
+    };
+    let prepared = pvault_storage::p3d::StructureVaultWriter::prepare_chain_input(chain_input)
+        .expect("prepare")
+        .with_ligand_contacts(vec![
+            pvault_core::types::P3dLigandContactInput {
+                code: nag,
+                chemistry: RawLigandChemistryDesc {
+                    min_dist_tenth_a: 14,
+                    donor_atom_count: 1,
+                    flags: pvault_core::types::LIGAND_FLAG_COVALENT_LINK,
+                    ..RawLigandChemistryDesc::default()
+                },
+                contact_positions: vec![25, 26, 27], // exclusively on fusion partner P22222!
+            },
+            pvault_core::types::P3dLigandContactInput {
+                code: gal,
+                chemistry: RawLigandChemistryDesc {
+                    min_dist_tenth_a: 28,
+                    donor_atom_count: 3,
+                    flags: 0,
+                    ..RawLigandChemistryDesc::default()
+                },
+                contact_positions: vec![5, 10, 15], // on target P11111!
+            },
+        ])
+        .with_ref_segments(vec![seg_a, seg_b]);
+    writer
+        .add_prepared_chain(prepared)
+        .expect("add_prepared_chain");
+}
+
+#[test]
+fn wave14a_glycan_ssot_chimeric_chain_scopes_to_target_acc_in_unsliced_coords() {
+    // Chimeric chain isolation: `resolve_chain_glycan_core_presence` checks unsliced
+    // `chain_ref_segments(chain_id)` so NAG on fusion partner B does not falsely tag target A
+    // as `HasGlycanCore`, while NAG on target A (even outside a subrange slice) DOES tag target A.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("glycan_chimera.p3d");
+    let mut writer = pvault_storage::p3d::StructureVaultWriter::new();
+    let acc_a = pvault_core::types::RawRefSeqSegment::encode_ref_accession("P11111")
+        .expect("encode P11111");
+    let acc_b = pvault_core::types::RawRefSeqSegment::encode_ref_accession("P22222")
+        .expect("encode P22222");
+    let seg_a = pvault_core::types::RawRefSeqSegment {
+        ref_accession: acc_a,
+        chain_atom_start: 0,
+        chain_atom_end: 20,
+        ref_start_1based: 1,
+        ref_end_1based: 20,
+        flags: pvault_core::types::REF_SEG_FLAG_PRIMARY_ACC,
+        reserved: [0; 7],
+    };
+    let seg_b = pvault_core::types::RawRefSeqSegment {
+        ref_accession: acc_b,
+        chain_atom_start: 20,
+        chain_atom_end: 40,
+        ref_start_1based: 1,
+        ref_end_1based: 20,
+        flags: 0,
+        reserved: [0; 7],
+    };
+    add_chimeric_glycan_p3d_chain(
+        &mut writer,
+        40,
+        seg_a,
+        seg_b,
+        CofactorCode::from_ascii_const(b"NAG"),
+        CofactorCode::from_ascii_const(b"GAL"),
+    );
+    writer.finish(&p3d_path).expect("finish");
+    let reader = pvault_storage::p3d::StructureVaultReader::open(
+        pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path).expect("open mmap"),
+    )
+    .expect("open");
+    let cid = reader
+        .resolve_primary_chain_id_for_selector("CHIM_A")
+        .expect("CHIM_A");
+    let view = reader.index_view();
+    let soa = view.soa_3d();
+    let c_idx = cid.get() as usize;
+    assert_eq!(
+        resolve_chain_glycan_core_presence(&soa, c_idx, Some(&acc_a)),
+        SugarChainPresence::NoGlycanCore,
+        "NAG exclusively on fusion partner P22222 must NOT poison target P11111"
+    );
+    assert_eq!(
+        resolve_chain_glycan_core_presence(&soa, c_idx, Some(&acc_b)),
+        SugarChainPresence::HasGlycanCore,
+        "NAG on fusion partner P22222 must tag P22222 as HasGlycanCore"
+    );
+    assert_eq!(
+        resolve_chain_glycan_core_presence(&soa, c_idx, None),
+        SugarChainPresence::HasGlycanCore,
+        "Unscoped chain query sees NAG on full chain"
+    );
+}
+
+fn push_glycan_test_shell(
+    x0: f32,
+    atoms0: &mut Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    seq: &mut Vec<pvault_core::types::Residue>,
+) {
+    for k in 0u8..40 {
+        let x = x0 + f32::from(k % 5) * 1.2;
+        let y = f32::from((k / 5) % 4) * 1.2 - 1.8;
+        let z = f32::from(k / 20) * 1.2 - 0.6;
+        atoms0.push(pvault_3d::nerf::BackboneResidueAtoms {
+            n: [x - 0.4, y, z],
+            ca: [x, y, z],
+            c: [x + 0.4, y, z],
+            o: [x + 0.4, y + 0.8, z],
+            cb: [x, y, z],
+        });
+        seq.push(pvault_core::types::Residue::A);
+    }
+}
+
+#[test]
+fn wave14a_glycan_tree_closure_excludes_distal_gal_bridged_by_sequon_man_and_keeps_distant_gal() {
+    use pvault_core::types::{RawLigandChemistryDesc, Residue};
+    use std::borrow::Cow;
+
+    let mut atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms> = Vec::new();
+    let mut seq: Vec<Residue> = Vec::new();
+    for (idx, res) in [Residue::N, Residue::S, Residue::T].into_iter().enumerate() {
+        let x = f32::from(u8::try_from(idx).expect("idx")) * 1.5;
+        atoms0.push(pvault_3d::nerf::BackboneResidueAtoms {
+            n: [x - 0.5, 0.0, 0.0],
+            ca: [x, 0.0, 0.0],
+            c: [x + 0.5, 0.0, 0.0],
+            o: [x + 0.5, 1.0, 0.0],
+            cb: [x, 0.0, 0.0],
+        });
+        seq.push(res);
+    }
+    atoms0.push(pvault_3d::nerf::BackboneResidueAtoms {
+        n: [9.0, 0.0, 0.0],
+        ca: [9.5, 0.0, 0.0],
+        c: [10.0, 0.0, 0.0],
+        o: [10.0, 1.0, 0.0],
+        cb: [9.5, 0.0, 0.0],
+    });
+    seq.push(Residue::R);
+    push_glycan_test_shell(22.0, &mut atoms0, &mut seq);
+    push_glycan_test_shell(60.0, &mut atoms0, &mut seq);
+
+    let man = CofactorCode::from_ascii_const(b"MAN");
+    let gal = CofactorCode::from_ascii_const(b"GAL");
+    let non_cov = RawLigandChemistryDesc {
+        donor_atom_count: 8,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 26,
+        flags: pvault_core::types::LIGAND_FLAG_HAS_BACKBONE_DONOR,
+        reserved: 0,
+    };
+    let man_atoms: [u16; 1] = [3];
+    let distal_gal_atoms: [u16; 4] = [4, 5, 6, 7];
+    let distant_gal_atoms: [u16; 4] = [44, 45, 46, 47];
+    let tree_sites = collect_glycan_tree_sites(
+        &atoms0,
+        &seq,
+        &[],
+        Vec::new(),
+        [
+            (man, non_cov, Cow::Borrowed(&man_atoms[..])),
+            (gal, non_cov, Cow::Borrowed(&distal_gal_atoms[..])),
+            (gal, non_cov, Cow::Borrowed(&distant_gal_atoms[..])),
+        ],
+    );
+    let is_excluded = |sites: &[u16]| {
+        is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+            code: gal,
+            chemistry: non_cov,
+            contact_atoms: sites,
+            glycan_core_presence: SugarChainPresence::NoGlycanCore,
+            spatial: Some(SiteSugarSpatialCtx {
+                atoms0: &atoms0,
+                template_residues: &seq,
+                canon_gaps: &[],
+                glycan_core_sites: &tree_sites,
+                ca_blocks: None,
+            }),
+        })
+    };
+    assert!(
+        is_excluded(&distal_gal_atoms),
+        "Distal N-glycan GAL bridged by sequon-anchored MAN (12.5 A <= 18 A) must be excluded even with NAG purged"
+    );
+    assert!(
+        !is_excluded(&distant_gal_atoms),
+        "Independent distant free GAL active site (>35 A away from N-glycan tree) must remain preserved"
+    );
 }

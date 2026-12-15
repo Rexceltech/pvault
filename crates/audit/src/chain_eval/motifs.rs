@@ -289,6 +289,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     /// holo metal Cys, `INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: &'a [ConstructPos1],
     pub(crate) exp_pdb_authority: ExpPdbCoverageAuthority,
+    pub(crate) exp_pdb_cofactor_census: super::holo_propagate::ExpPdbCofactorCensusSummary,
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
@@ -478,6 +479,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         disulfide_bonded_residues: &model.disulfide_bonded_cys_1based,
         redox_occupied_cys_1based: &model.redox_occupied_cys_1based,
         exp_pdb_authority: model.evidence.exp_pdb_authority,
+        exp_pdb_cofactor_census: model.evidence.exp_pdb_cofactor_census,
         verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
@@ -848,13 +850,23 @@ fn has_matching_verified_3d_cofactor(
     })
 }
 
-/// Extracts the exact experimental template sequence identity (`0..=100`) for `dom`, returning
-/// `None` if `dom` has no experimental template evidence (`INV-COFACTOR-ACTUAL-TEMPLATE-ID`).
-///
-/// Handles both multi-segment projections (`provenance_segments` populated) and `SingleSpine`
-/// projections (`provenance_segments` intentionally empty per `INV-D3-MULTIDOMAIN-3D-PROJECTION-4`,
-/// deriving exact aligned identity directly from `dom.residue_map` + `dom.projection` +
-/// `dom.template.active_3d_residues()` with zero heap allocation).
+/// Emits species-disjoint obligate prosthetic/folding Pfam `.pdom` Empirical Bayes cofactor
+/// priors (`INV-D2-PFAM-PDOM-COFACTOR-2`, `INV-EB-PFAM-1`) gated by experimental 3D refutation:
+/// - **Non-covalent prosthetic priors** (`ProstheticMetalOrRedox`, excluding `IronSulfur` and
+///   covalent polymer-PTM groups `Plp`/`Biotin`/`Phosphopantetheine`, when `!has_matching_holo`):
+///   decisively refuted when the chain has full-coverage experimental PDB authority
+///   (`has_full_cov_exp_pdb()`) AND replicated absence across `N >= 3` independent `<= 3.00 Å`
+///   non-inhibitor PDB entries in the same-accession census with zero observed valence-vetted holo
+///   entries for that cofactor group (`P(0/N | p >= 0.85) <= 0.15^3 = 0.0034`,
+///   `INV-W14A-PFAM-EXP-REFUTE-3`, eliminating pseudoenzyme false positives such as `TFRC P02786`
+///   `PF04389` `Zn2+`). Preserves substrate-dependent millimolar `FoldingEssentialLigand` cations
+///   (`Mg2+`/`Ca2+`), single-crystal apo metalloproteins (`N < 3`), sibling-corroborated holo
+///   enzymes (`observed_holo_group_mask`), `> 3.00 Å`/NMR/all-inhibitor structures (`0` high-res
+///   non-inhibitor PDBs), and `.p3d`-absent apo-mode recall (`None`).
+/// - **`IronSulfur` priors** (`!has_matching_holo`): retains `INV-KI09-FES-LIGATION-GATE-1`
+///   (refuting ligation-free pseudoenzymes on `has_full_cov_exp_pdb()`, e.g., `TorA 9H4T`, while
+///   preserving canonical Fe-S Cys/His ligation motifs for aerobically stripped `NarG`/`FdnG` and
+///   tagging ligation-free apo candidates `BareFamilyPriorUnverified`).
 fn append_bayesian_pdom_cofactors(
     env: &CatalogMotifCollectEnv<'_>,
     cofactors: &mut Vec<CofactorAnnotationDto>,
@@ -894,6 +906,20 @@ fn append_bayesian_pdom_cofactors(
                 }
                 fe_s_ligation_support = crate::dto::FeSLigationSupport::BareFamilyPriorUnverified;
             }
+        } else if !has_matching_holo
+            && pfam_cf.cofactor_class == pvault_core::types::CofactorClass::ProstheticMetalOrRedox
+            && ctx.exp_pdb_authority.has_full_cov_exp_pdb()
+            && pfam_group.is_some_and(|g| {
+                ctx.exp_pdb_cofactor_census
+                    .refutes_uncorroborated_prosthetic_group(g)
+            })
+        {
+            // INV-W14A-PFAM-EXP-REFUTE-3: replicated absence across >= 3 independent <= 3.00 Å
+            // non-inhibitor PDB entries (0 / N observed, binomial P <= 0.15^3 = 0.0034) of a
+            // non-covalent prosthetic metal/redox group decisively refutes a bare 1D Pfam-EB
+            // prior (e.g., TFRC P02786 PF04389 Zn2+), even when the primary template itself
+            // carries an exogenous small-molecule/peptide ligand (`9GH7_A` `A1ILE` + `CA`).
+            continue;
         }
         upsert_cofactor_annotation_canonical(
             cofactors,
@@ -1094,8 +1120,8 @@ pub(crate) fn partition_chain_motifs(
         );
     }
 
-    // INV-D2-PFAM-PDOM-COFACTOR-2: fuse curated obligate prosthetic-cofactor Pfam `.pdom` EB
-    // priors with optional experimental-apo negative evidence via `fuse_cofactor_posterior`.
+    // INV-D2-PFAM-PDOM-COFACTOR-2 & INV-W14A-PFAM-EXP-REFUTE-3: apply curated obligate
+    // prosthetic/folding Pfam `.pdom` EB priors gated by ion-resolving experimental 3D authority.
     append_bayesian_pdom_cofactors(&env, &mut cofactors);
     append_active_kinase_atp_cofactor_if_eligible(matched_motifs, &env, &mut cofactors);
 

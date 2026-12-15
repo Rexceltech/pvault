@@ -38,11 +38,13 @@ pub const FIVE_PRIME_REGION_BP: usize = 36;
 /// Hard cap on local constraint-repair passes (`INV-DNA-COMPLEXITY-2`).
 const MAX_REPAIR_PASSES: usize = 8;
 
-/// Built-in default 8 Golden Gate & classical cloning restriction enzymes (`INV-DNA-CODON-OPT-1`).
-pub const DEFAULT_AVOID_ENZYMES: [(&str, &str); 8] = [
+/// Built-in default 9 Golden Gate & classical cloning restriction enzymes (`INV-DNA-CODON-OPT-1`,
+/// `INV-W14A-SAPI-PVTOPO3-2`).
+pub const DEFAULT_AVOID_ENZYMES: [(&str, &str); 9] = [
     ("BsaI", "GGTCTC"),
     ("BsmBI", "CGTCTC"),
     ("BbsI", "GAAGAC"),
+    ("SapI", "GCTCTTC"),
     ("EcoRI", "GAATTC"),
     ("NdeI", "CATATG"),
     ("XhoI", "CTCGAG"),
@@ -51,7 +53,7 @@ pub const DEFAULT_AVOID_ENZYMES: [(&str, &str); 8] = [
 ];
 
 /// Supplemental built-in cloning restriction enzymes accepted by name in `--avoid-enzymes`.
-pub const EXTRA_KNOWN_ENZYMES: [(&str, &str); 10] = [
+pub const EXTRA_KNOWN_ENZYMES: [(&str, &str); 9] = [
     ("NotI", "GCGGCCGC"),
     ("SpeI", "ACTAGT"),
     ("XbaI", "TCTAGA"),
@@ -61,7 +63,6 @@ pub const EXTRA_KNOWN_ENZYMES: [(&str, &str); 10] = [
     ("KpnI", "GGTACC"),
     ("NcoI", "CCATGG"),
     ("AgeI", "ACCGGT"),
-    ("SapI", "GCTCTTC"),
 ];
 
 /// Validated restriction-enzyme recognition site (both forward and reverse-complement strands).
@@ -99,7 +100,7 @@ impl RestrictionSiteSpec {
     }
 }
 
-/// Returns the default 8 cloning/Golden Gate restriction-enzyme avoidance list.
+/// Returns the default 9 cloning/Golden Gate restriction-enzyme avoidance list (including `SapI`).
 #[must_use]
 pub fn default_restriction_sites() -> Vec<RestrictionSiteSpec> {
     DEFAULT_AVOID_ENZYMES

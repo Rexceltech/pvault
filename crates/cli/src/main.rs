@@ -723,7 +723,7 @@ pub(crate) struct AuditArgs {
     /// Opt-in synthesis-ready synonymous codon optimization, gene-synthesis QC, glass-box edits, and PCR primers
     #[arg(long)]
     pub(crate) emit_dna: bool,
-    /// Optional comma-separated restriction enzymes or 4..=12 bp ACGT motifs to avoid when `--emit-dna` is enabled (defaults to BsaI,BsmBI,BbsI,EcoRI,NdeI,XhoI,BamHI,HindIII)
+    /// Optional comma-separated restriction enzymes or 4..=12 bp ACGT motifs to avoid when `--emit-dna` is enabled (defaults to BsaI,BsmBI,BbsI,SapI,EcoRI,NdeI,XhoI,BamHI,HindIII)
     #[arg(long, value_delimiter = ',')]
     pub(crate) avoid_enzymes: Option<Vec<String>>,
     /// Optional output path to write a Benchling/`SnapGene`-compatible `GenBank` (`.gb`) file atomically (implies `--emit-dna`)

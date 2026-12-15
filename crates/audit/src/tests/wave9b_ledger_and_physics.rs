@@ -369,6 +369,8 @@ fn wave9b_a2_ps00107_active_kinase_atp_gating_and_controls() {
         disulfide_bonded_residues: &[],
         redox_occupied_cys_1based: &[],
         exp_pdb_authority: ExpPdbCoverageAuthority::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_znf_spans: &[],
@@ -476,6 +478,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_dpp4.catalytic_cxxc_pairs_count, 0);
     assert_eq!(part_dpp4.disulfide_pairs.len(), 1);
@@ -499,6 +502,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::RedoxFoldAnnotated),
+        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_trx.catalytic_cxxc_pairs_count, 1);
 }
@@ -524,6 +528,7 @@ fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_adh.metal_coordinated_cysteines_count, 6);
     assert_eq!(
@@ -988,30 +993,7 @@ fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
         let ctx = ContextualMotifContext {
             construct_slice: slice,
             intent,
-            effective_host: EffectiveExpressionHost::Unspecified,
-            has_signal_peptide: false,
-            sp_cleavage_pos: None,
-            tm_helices: 0,
-            raw_membrane_n_term_topology: MembraneNTermTopology::default(),
-            target_core_bounds: None,
-            mature_span: None,
-            topology_spans: &[],
-            atoms0: None,
-            gap_runs: &[],
-            projection: None,
-            refuted_3d_metal_spans: &[],
-            metal_coordinated_residues: &[],
-            disulfide_bonded_residues: &[],
-            redox_occupied_cys_1based: &[],
-            exp_pdb_authority: ExpPdbCoverageAuthority::None,
-            verified_3d_cofactors: &[],
-            pdom_sea_spans: &[],
-            pdom_znf_spans: &[],
-            pdom_cofactors: &[],
-            has_cytochrome_c_pdom: false,
-            has_kinase_domain_pdom: false,
-            ig_class: IgBiologyClass::default(),
-            domains: &[],
+            ..ContextualMotifContext::default()
         };
         let part = partition_chain_motifs(&[], &ctx);
         assert_eq!(

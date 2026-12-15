@@ -639,6 +639,18 @@ pub enum CanonicalCofactorGroup {
 
 const _: () = assert!(core::mem::size_of::<CanonicalCofactorGroup>() == 1);
 
+impl CanonicalCofactorGroup {
+    /// Returns `true` for prosthetic groups covalently attached to polymer sidechains as modified
+    /// residues in wwPDB/mmCIF (`PLP` -> `LLP`, `Biotin` -> `B3K`/`BTI`, `4'-phosphopantetheine`
+    /// -> `PNS`/`4HH`), making their absence from free-`HETATM` `PV3DCOF2` ligand records
+    /// physically non-refutative (`INV-W14A-PFAM-EXP-REFUTE-3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_covalent_polymer_ptm_in_pdb(self) -> bool {
+        matches!(self, Self::Plp | Self::Biotin | Self::Phosphopantetheine)
+    }
+}
+
 /// Internal single-source-of-truth partition of non-excluded wwPDB CCD codes (`HA-15`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

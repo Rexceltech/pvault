@@ -1151,6 +1151,8 @@ fn make_projected_dom_fixture(
             GlobularFoldAuthority::GlobularCompact,
         ),
         sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
     }
 }
 

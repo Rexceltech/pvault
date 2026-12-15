@@ -209,6 +209,7 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
     pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
     pub(super) sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration,
+    pub(super) exp_pdb_cofactor_census: holo_propagate::ExpPdbCofactorCensusSummary,
     pub(super) has_shared_3d_co_complex: bool,
     pub(super) monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
@@ -231,6 +232,7 @@ impl PrecomputedChainSpine {
             verified_3d_cofactors: Vec::new(),
             verified_3d_cofactor_spans: Vec::new(),
             sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration::None,
+            exp_pdb_cofactor_census: holo_propagate::ExpPdbCofactorCensusSummary::default(),
             has_shared_3d_co_complex: false,
             monomer_pref:
                 pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
@@ -2111,7 +2113,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             lipobox_guard,
         );
         let topology_predictor_source = if input.spine.pvtopo.is_some() {
-            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         };
@@ -2329,13 +2331,15 @@ fn finalize_stage4_biology_and_cofactor_gates(
         authoritative_kingdom,
         taxonomic_kingdom,
     };
-    let cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
+    let mut cleared_cofactor_pocket_mask = apply_pure_antibody_substrate_gate(
         biology,
         bio.tm_helices,
         pdom_summary,
         &mut motifs.cofactors,
         &mut stage3.structural_model,
     );
+    cleared_cofactor_pocket_mask |=
+        strip_excised_cofactors_for_chain(&mut motifs.cofactors, &mut stage3.structural_model);
     (biology, cleared_cofactor_pocket_mask)
 }
 
@@ -2995,6 +2999,22 @@ fn reconcile_single_construct_structural_guards(
 }
 
 /// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over
+fn shift_interchain_disulfide_mask_to_expressed(
+    raw_inter: &[bool],
+    cargo_offset0: usize,
+    seq_len: usize,
+) -> Vec<bool> {
+    let mut inter_mask = vec![false; seq_len];
+    for (idx, &flag) in raw_inter.iter().enumerate() {
+        let dst = idx.saturating_add(cargo_offset0);
+        if flag && dst < seq_len {
+            inter_mask[dst] = true;
+        }
+    }
+    inter_mask
+}
+
+/// Reconciles `stage3.structural_model.surface_audit` via [`crate::cys_partition::Cysteine3dPartition`] on
 /// finalized `mature_span` and refreshes `cleavage_profile`/`buffer_audit`/`disulfide_state` if
 /// disulfide or catalytic `CxxC` counts changed (`INV-W9-CYS-DISJOINT-5`, `A3`, `A5`).
 fn reconcile_chain_cys_partition_and_buffer(
@@ -3041,21 +3061,25 @@ fn reconcile_chain_cys_partition_and_buffer(
         cofactors,
         surf_ref,
     );
+    let physics_authority_owned = stage3
+        .structural_model
+        .resolve_disulfide_physics_authority(seq_len);
     let Some(ref mut surf) = stage3.structural_model.surface_audit else {
         return redox_scope;
     };
-    let raw_inter = input.spine.interchain_disulfide_mask.as_bool_slice();
-    let mut inter_mask = vec![false; seq_len];
-    for (idx, &flag) in raw_inter.iter().enumerate() {
-        let dst = idx.saturating_add(cargo_offset0);
-        if flag && dst < seq_len {
-            inter_mask[dst] = true;
-        }
-    }
+    let inter_mask = shift_interchain_disulfide_mask_to_expressed(
+        input.spine.interchain_disulfide_mask.as_bool_slice(),
+        cargo_offset0,
+        seq_len,
+    );
     let prev_ss = surf.disulfide_pairs_total_count;
     let prev_inter = surf.interchain_disulfide_cysteines_count;
     let prev_catalytic_cxxc = surf.catalytic_cxxc_pairs_count;
     let prev_masked = buf_state.buffer_audit.non_titratable_cys_masked;
+    let prev_active_intra = buf_state.disulfide_state.active_mature_disulfide_bonds;
+    let prev_active_inter = buf_state
+        .disulfide_state
+        .active_interchain_disulfide_cys_count;
 
     let partition = crate::cys_partition::Cysteine3dPartition::partition(
         &crate::cys_partition::Cysteine3dPartitionInput {
@@ -3071,17 +3095,25 @@ fn reconcile_chain_cys_partition_and_buffer(
                 .ambiguous_cryoem_disulfide_pairs,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
             redox_scope: &redox_scope,
+            physics_authority: physics_authority_owned.as_borrowed(),
         },
     );
     partition.apply_to_surface_audit(surf);
+    stage3.structural_model.experimental_mature_disulfides =
+        Some(partition.experimental_mature_disulfides);
     stage3
         .structural_model
         .evidence
         .ambiguous_cryoem_disulfide_cys_count = partition.ambiguous_cryoem_disulfide_cys_count;
     let new_masked = partition.disulfide_cys_masked_count(input.query.intent);
+    let (expected_active_intra, expected_active_inter) = partition
+        .experimental_mature_disulfides
+        .for_intent(input.query.intent);
     let buffer_changed = surf.disulfide_pairs_total_count != prev_ss
         || surf.interchain_disulfide_cysteines_count != prev_inter
-        || new_masked != prev_masked;
+        || new_masked != prev_masked
+        || expected_active_intra != prev_active_intra
+        || expected_active_inter != prev_active_inter;
     let catalytic_changed = surf.catalytic_cxxc_pairs_count != prev_catalytic_cxxc;
     stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
 
@@ -3280,6 +3312,89 @@ pub(crate) fn apply_pure_antibody_substrate_gate(
     structural_model.verified_3d_cofactor_spans.retain(|e| {
         e.code.classify_cofactor() != Some(CofactorClass::ReversibleCatalyticSubstrate)
     });
+    if !cofactors.iter().any(|c| c.verified_3d) {
+        let mask_len = structural_model.cofactor_pocket_mask.as_bool_slice().len();
+        structural_model.cofactor_pocket_mask =
+            pvault_core::types::FrameMask::from_vec(vec![false; mask_len]);
+        return true;
+    }
+    false
+}
+
+/// Enforces strict per-chain mutual exclusion between `EXCISED_METAL_OR_CATALYTIC_SITE`
+/// (`HoloMetalSite | HoloProstheticCofactor`) and surviving cofactor hints
+/// (`COFACTOR_SUPPLEMENTATION_HINT`, `COFACTOR_BUFFER_STABILITY_HINT`,
+/// `FE_S_CLUSTER_O2_LABILE_WARN`) (`INV-W14A-PFAM-EXP-REFUTE-3`, `INV-COF-SSOT-1`).
+///
+/// Strips any per-chain cofactor annotation matching an excised metal or prosthetic cofactor on
+/// the same chain (by canonical chemical group when present, else ASCII case-insensitive label)
+/// and mirrors the removal into `structural_model.verified_3d_cofactors` /
+/// `verified_3d_cofactor_spans`. Returns `true` when stripping leaves zero `verified_3d`
+/// cofactors so both `structural_model.cofactor_pocket_mask` and `expressed_cofactor_pocket_mask`
+/// are cleared.
+pub(crate) fn strip_excised_cofactors_for_chain(
+    cofactors: &mut Vec<CofactorAnnotationDto>,
+    structural_model: &mut ChainStructuralModel,
+) -> bool {
+    use self::excised_active_site::ExcisedActiveSiteKind;
+    use pvault_core::types::{CanonicalCofactorGroup, CofactorClass};
+
+    let excised_sites = &structural_model.excised_active_sites;
+    let excised_keys: Vec<(Option<CanonicalCofactorGroup>, &str)> = excised_sites
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                ExcisedActiveSiteKind::HoloMetalSite
+                    | ExcisedActiveSiteKind::HoloProstheticCofactor
+            )
+        })
+        .map(|e| {
+            let group = holo_propagate::canonical_cofactor_chemical_group(
+                e.site_label.as_str(),
+                CofactorClass::ProstheticMetalOrRedox,
+            );
+            (group, e.site_label.as_str())
+        })
+        .collect();
+    if excised_keys.is_empty() {
+        return false;
+    }
+
+    let matches_excised = |label: &str, class: CofactorClass| -> bool {
+        let cand_group = holo_propagate::canonical_cofactor_chemical_group(label, class);
+        excised_keys
+            .iter()
+            .any(|&(exc_group, exc_label)| match (cand_group, exc_group) {
+                (Some(cg), Some(eg)) => cg == eg,
+                _ => label.trim().eq_ignore_ascii_case(exc_label.trim()),
+            })
+    };
+
+    let before_cofactors = cofactors.len();
+    let before_verified = structural_model.verified_3d_cofactors.len();
+    let before_spans = structural_model.verified_3d_cofactor_spans.len();
+    cofactors.retain(|c| !matches_excised(c.label.as_str(), c.cofactor_class));
+    structural_model.verified_3d_cofactors.retain(|c| {
+        let class = c
+            .classify_cofactor()
+            .unwrap_or(CofactorClass::ProstheticMetalOrRedox);
+        !matches_excised(c.as_str(), class)
+    });
+    structural_model.verified_3d_cofactor_spans.retain(|e| {
+        let class = e
+            .code
+            .classify_cofactor()
+            .unwrap_or(CofactorClass::ProstheticMetalOrRedox);
+        !matches_excised(e.code.as_str(), class)
+    });
+
+    let changed = cofactors.len() != before_cofactors
+        || structural_model.verified_3d_cofactors.len() != before_verified
+        || structural_model.verified_3d_cofactor_spans.len() != before_spans;
+    if !changed {
+        return false;
+    }
     if !cofactors.iter().any(|c| c.verified_3d) {
         let mask_len = structural_model.cofactor_pocket_mask.as_bool_slice().len();
         structural_model.cofactor_pocket_mask =

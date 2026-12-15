@@ -24,12 +24,12 @@ use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use std::fmt::Write as _;
 
 const SP_CYS_UNCERTAINTY_BAND_NOTE_SIGNALP: &str = " [Note: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
-const SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO: &str = " [Note: unmodeled N-terminal cysteine lies in the PVTOPO01 v2 CRF cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
+const SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO: &str = " [Note: unmodeled N-terminal cysteine lies in the PVTOPO01 v3 CRF cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
 
 /// Reconciles an `ODD_CYSTEINE_COUNT_SECRETED` observation with [`SpCleavedCysAdjustment`],
 /// suppressing the observation when the odd Cys lives inside an uncleaved signal peptide that
 /// will be excised upon secretion (`INV-W4B-SP-CYS-ODD-1`, `INV-PVTOPO-NTERM-SSOT`).
-fn apply_sp_cys_adjustment_to_odd_obs(
+pub(crate) fn apply_sp_cys_adjustment_to_odd_obs(
     mut obs: AuditObservationDto,
     adj: &SpCleavedCysAdjustment,
 ) -> Option<AuditObservationDto> {
@@ -37,16 +37,17 @@ fn apply_sp_cys_adjustment_to_odd_obs(
         SpCleavedCysAdjustment::None => Some(obs),
         SpCleavedCysAdjustment::ExcludeOddSpCleaved => None,
         SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence } => {
-            let source = if evidence
-                .as_ref()
-                .is_some_and(|ev| ev.evidence_terms.iter().any(|t| t.source == "pvtopo01_v2"))
-            {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2
+            let source = if evidence.as_ref().is_some_and(|ev| {
+                ev.evidence_terms
+                    .iter()
+                    .any(|t| t.source == pvault_core::biophysics::PVTOPO01_EVIDENCE_SOURCE)
+            }) {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
             } else {
                 pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
             };
             let note = match source {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V2 => {
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
                     SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO
                 }
                 pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {

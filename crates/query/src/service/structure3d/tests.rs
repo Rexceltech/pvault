@@ -655,13 +655,15 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
         k_afdb_lo.authority.pre_species.accuracy_tier,
         StructuralAccuracyTier::LowConfidencePredicted
     );
-    // Within equal HighResExperimental + 100% identity: higher coverage (95% @ 2.40 A) beats
-    // lower coverage (90% @ 1.80 A), while equal coverage breaks ties by sharper resolution.
+    // Within equal HighResExperimental + FullBidirectional (`>= 80%`): atomic disulfide-authority
+    // structures (`<= 2.20 Å`: `k_x18_cov95`, `k_x18`, `k_x18_mut99`) strictly precede twilight-zone
+    // `> 2.20 Å` structures (`k_x24`, `INV-W14A-DISULFIDE-RES-RANK-5`), while equal disulfide tier
+    // preserves `ExactWt` before `NonExact` and higher coverage before sharper sub-tier resolution.
     assert!(
-        k_x18_cov95 < k_x24
-            && k_x24 < k_x18
+        k_x18_cov95 < k_x18
             && k_x18 < k_x18_mut99
-            && k_x18_mut99 < k_x30
+            && k_x18_mut99 < k_x24
+            && k_x24 < k_x30
             && k_x30 < k_afdb_hi
             && k_afdb_hi < k_nmr
             && k_nmr < k_em46
@@ -672,8 +674,8 @@ fn template_rank_key_five_level_accuracy_tier_ordering() {
 #[test]
 fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
     // Phase 2b Item 1b (`P07550` `6KR8_A` vs `7DHI_R`):
-    // 1. 100%-WT (`ExactWt`) still beats <100% mutant regardless of partner species.
-    let mut k_wt100_cross = rank_test_hit(TestHitSpec {
+    // 1. 100%-WT (`ExactWt`) still beats <100% mutant within equal DisulfideResolutionTier.
+    let k_wt100_cross = rank_test_hit(TestHitSpec {
         cid: 10,
         src: "pdb100",
         pct_id: 100,
@@ -682,26 +684,27 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         b_fac: Some(25.0),
         plddt: None,
         tm: 0.90,
-    });
-    k_wt100_cross.authority.partner_species_class =
-        super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    })
+    .with_partner_species_class(super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer);
     let k_mut99_same = rank_test_hit(TestHitSpec {
         cid: 11,
         src: "pdb100",
         pct_id: 99,
         cov: 90,
-        res: Some(1.50),
+        res: Some(2.30),
         b_fac: Some(15.0),
         plddt: None,
         tm: 0.95,
     });
     assert!(
         k_wt100_cross < k_mut99_same,
-        "100%-WT crystal must still strictly beat 99% mutant"
+        "100%-WT crystal must still strictly beat 99% mutant within equal DisulfideResolutionTier"
     );
 
-    // 2. Among <100% engineered GPCR templates, SameSpeciesOrMonomer (6KR8_A, 96% ID) beats
-    //    CrossSpeciesHeteromer (7DHI_R, 99% ID) because neg_pct_id_1d sits AFTER partner species.
+    // 2. Among <100% engineered GPCR templates, SameSpeciesOrMonomer (6KR8_A, 96% ID, 2.40 A)
+    //    still strictly beats CrossSpeciesHeteromer (7DHI_R, 99% ID, 2.10 A) because
+    //    `with_partner_species_class` demotes CrossSpeciesHeteromer to TwilightOrLower
+    //    (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`, `INV-W14A-DISULFIDE-RES-RANK-5`).
     let k_6kr8 = rank_test_hit(TestHitSpec {
         cid: 12,
         src: "pdb100",
@@ -712,7 +715,7 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         plddt: None,
         tm: 0.88,
     });
-    let mut k_7dhi = rank_test_hit(TestHitSpec {
+    let k_7dhi = rank_test_hit(TestHitSpec {
         cid: 13,
         src: "pdb100",
         pct_id: 99,
@@ -721,9 +724,8 @@ fn template_rank_key_exact_wt_tier_and_species_before_pct_id() {
         b_fac: Some(22.0),
         plddt: None,
         tm: 0.90,
-    });
-    k_7dhi.authority.partner_species_class =
-        super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer;
+    })
+    .with_partner_species_class(super::AssemblyPartnerSpeciesClass::CrossSpeciesHeteromer);
     assert!(
         k_6kr8 < k_7dhi,
         "SameSpeciesOrMonomer <100% template (6KR8_A) must beat CrossSpeciesHeteromer <100% template (7DHI_R)"
@@ -2914,4 +2916,165 @@ fn wave4c_b1_initiator_met_seq_hash_probed() {
         |cid| found_short.push(cid),
     );
     assert!(!found_short.contains(&cid_short));
+}
+
+#[test]
+fn wave14a_disulfide_resolution_tier_ranks_atomic_over_twilight_and_guards_exogenous() {
+    use super::{
+        AssemblyPartnerSpeciesClass, DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS,
+        DisulfideResolutionTier, TemplateRankKey,
+    };
+
+    let mk_hit = |cid: u32,
+                  src: &str,
+                  res: Option<f32>,
+                  plddt: Option<u8>,
+                  b_fac: Option<f32>,
+                  pct_id: u8,
+                  cov_q: u8,
+                  cov_t: u8|
+     -> TemplateRankKey {
+        rank_test_hit(TestHitSpec {
+            cid,
+            src,
+            pct_id,
+            cov: cov_q,
+            res,
+            b_fac,
+            plddt,
+            tm: 0.95,
+        })
+        .with_coverage_and_identity(pct_id, u16::from(cov_q), cov_q, cov_t)
+    };
+
+    // 1. Compile-time / runtime synchronization with pvault-3d cryo-EM disulfide twilight threshold.
+    assert!(
+        (f32::from(DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS) / 100.0
+            - pvault_3d::CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A)
+            .abs()
+            < 1e-6,
+        "DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS must match CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A (2.20 A)"
+    );
+    assert_eq!(
+        DisulfideResolutionTier::from_modality_resolution(true, 220),
+        DisulfideResolutionTier::AtomicUnambiguous
+    );
+    assert_eq!(
+        DisulfideResolutionTier::from_modality_resolution(true, 221),
+        DisulfideResolutionTier::TwilightOrLower
+    );
+    assert_eq!(
+        DisulfideResolutionTier::from_modality_resolution(true, 0),
+        DisulfideResolutionTier::TwilightOrLower,
+        "NMR / unannotated resolution (0) must map to TwilightOrLower"
+    );
+    assert_eq!(
+        DisulfideResolutionTier::from_modality_resolution(false, 150),
+        DisulfideResolutionTier::TwilightOrLower,
+        "Predicted AFDB/ESMFold templates must always map to TwilightOrLower"
+    );
+
+    // 2. TFRC: 1.85 A X-ray `6OKD_B` (97% ID, 81% cov, SameSpeciesHeteromer) strictly outranks
+    //    2.40 A cryo-EM twilight `11QC_A` (100% ID ExactWt, 84% cov, SameSpeciesOrMonomer).
+    let mut k_6okd_b = mk_hit(101, "wwPDB", Some(1.85), None, Some(25.0), 97, 81, 100);
+    k_6okd_b.authority.partner_species_class = AssemblyPartnerSpeciesClass::SameSpeciesHeteromer;
+    let k_11qc_a = mk_hit(102, "wwPDB", Some(2.40), None, Some(30.0), 100, 84, 100);
+    assert!(
+        k_6okd_b < k_11qc_a,
+        "1.85 A atomic X-ray 6OKD_B must strictly beat 2.40 A twilight 11QC_A"
+    );
+    assert!(
+        !k_6okd_b
+            .pre_species_authority_tier()
+            .matches_above_exact_wt(k_11qc_a.pre_species_authority_tier()),
+        "matches_above_exact_wt must distinguish AtomicUnambiguous (1.85 A) from TwilightOrLower (2.40 A)"
+    );
+
+    // 3. P0-3a preserved: 3FI5_A (2.35 A, cov_t=100%) still strictly beats 4WTV_A (1.90 A, cov_t=42%).
+    let k_3fi5 = mk_hit(201, "wwPDB", Some(2.35), None, Some(28.0), 100, 95, 100);
+    let k_4wtv = mk_hit(202, "wwPDB", Some(1.90), None, Some(22.0), 100, 95, 42);
+    assert!(
+        k_3fi5 < k_4wtv,
+        "P0-3a: StandaloneMatch 3FI5_A (2.35 A, cov_t=100%) must still beat PartialOrFusionHost 4WTV_A (1.90 A, cov_t=42%)"
+    );
+
+    // 4. P1-4 preserved: 2.40 A 95%/95% full-length crystal still strictly beats 1.90 A 55%/100% partial fragment.
+    let k_full_240 = mk_hit(301, "wwPDB", Some(2.40), None, Some(28.0), 100, 95, 95);
+    let k_partial_190 = mk_hit(302, "wwPDB", Some(1.90), None, Some(20.0), 100, 55, 100);
+    assert!(
+        k_full_240 < k_partial_190,
+        "P1-4: 2.40 A 95%/95% full-length crystal must still beat 1.90 A 55% partial fragment"
+    );
+
+    // 5. ADRB2 preserved: 9Q3L_A (2.50 A) still beats 9U9V_R (2.85 A) and AFDB pLDDT 90.
+    let k_9q3l = mk_hit(401, "wwPDB", Some(2.50), None, Some(35.0), 98, 82, 90);
+    let k_9u9v = mk_hit(402, "wwPDB", Some(2.85), None, Some(40.0), 98, 82, 90);
+    let k_afdb = mk_hit(403, "AFDB-SwissProt", None, Some(90), None, 100, 100, 100);
+    assert!(k_9q3l < k_9u9v);
+    assert!(k_9q3l < k_afdb);
+
+    // 6. SOD2 preserved: 8VJ5_A (1.76 A, 100% WT) still beats 1PL4_A (1.47 A, 99% NonExact).
+    let k_8vj5 = mk_hit(501, "wwPDB", Some(1.76), None, Some(20.0), 100, 90, 100);
+    let k_1pl4 = mk_hit(502, "wwPDB", Some(1.47), None, Some(18.0), 99, 90, 100);
+    assert!(
+        k_8vj5 < k_1pl4,
+        "Within AtomicUnambiguous (<= 2.20 A), ExactWt 8VJ5_A (1.76 A) must still beat NonExact 1PL4_A (1.47 A)"
+    );
+}
+
+#[test]
+fn wave14a_disulfide_resolution_tier_demotes_non_asm1_under_monomer_policy() {
+    use super::{
+        AssemblyPartnerSpeciesClass, DisulfideResolutionTier, MonomerAssemblyPreference,
+        TemplateRankKey, TemplateRankingPolicy,
+    };
+
+    // INV-3D-MONOMER-EXOGENOUS-GUARD-1 preserved via `with_ranking_policy_in_view`:
+    // `NonAssembly1AsuCopy` (1UIW_F, 1.50 A) is demoted to `TwilightOrLower` under
+    // `PreferSameSpeciesOrMonomer`, so a native 2.40 A monomer strictly outranks it.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (reader, _, _) = build_wave4c_b1_assembly_p3d(dir.path());
+    let view = reader.index_view();
+    let cid_uiw_f = P3dChainId::new(
+        reader
+            .metadata()
+            .lookup_accession("1UIW_F")
+            .expect("1UIW_F")
+            .get(),
+    )
+    .expect("cid");
+    let policy = TemplateRankingPolicy::new(
+        &reader,
+        None,
+        MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+    );
+    let k_uiw_f_policy =
+        TemplateRankKey::from_p3d_chain_in_view(cid_uiw_f, &view, 100, 145, 98, 100)
+            .with_ranking_policy_in_view(cid_uiw_f, &view, policy);
+    assert_eq!(
+        k_uiw_f_policy.authority.partner_species_class,
+        AssemblyPartnerSpeciesClass::NonAssembly1AsuCopy
+    );
+    assert_eq!(
+        k_uiw_f_policy
+            .pre_species_authority_tier()
+            .disulfide_resolution_tier,
+        DisulfideResolutionTier::TwilightOrLower,
+        "NonAssembly1AsuCopy (1.50 A) must be demoted to TwilightOrLower under PreferSameSpeciesOrMonomer"
+    );
+    let k_native_240 = rank_test_hit(TestHitSpec {
+        cid: 999,
+        src: "wwPDB",
+        pct_id: 100,
+        cov: 98,
+        res: Some(2.40),
+        b_fac: Some(30.0),
+        plddt: None,
+        tm: 0.95,
+    })
+    .with_coverage_and_identity(100, 98, 98, 100);
+    assert!(
+        k_native_240 < k_uiw_f_policy,
+        "Native 2.40 A monomer must strictly outrank 1.50 A NonAssembly1AsuCopy under PreferSameSpeciesOrMonomer"
+    );
 }

@@ -805,7 +805,7 @@ impl PvTopoSpineCache {
         }
     }
 
-    /// Extracts independent, already temperature-calibrated (`T = 1.0`) `PVTOPO01 v2` CRF
+    /// Extracts independent, already temperature-calibrated (`T = 1.0`) `PVTOPO01 v3` CRF
     /// `(p_sec_spi, p_tm1)` marginals and cleavage site into [`NtermTopologyEvidence`] without
     /// collapsing non-disjoint `(SP, TM1)` events into a 3-class simplex (`INV-PVTOPO-NTERM-SSOT`).
     #[must_use]
@@ -816,7 +816,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NtermTopologyEvidence::from_pvtopo01_v2(
+        NtermTopologyEvidence::from_pvtopo01_v3(
             p_sp_raw,
             p_tm1_raw,
             map_pos,
@@ -824,7 +824,7 @@ impl PvTopoSpineCache {
         )
     }
 
-    /// Converts temperature-calibrated `PVTOPO01 v2` CRF marginals into a `Pvtopo01V2Crf`-tagged
+    /// Converts temperature-calibrated `PVTOPO01 v3` CRF marginals into a `Pvtopo01V3Crf`-tagged
     /// [`NTermSpVsTm1Posterior`] carrying independent Bernoulli marginal logits without `1.0 - p_sp`
     /// clamping (`INV-PVTOPO-NTERM-SSOT`, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
     #[must_use]
@@ -835,7 +835,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NTermSpVsTm1Posterior::from_pvtopo01_v2(
+        NTermSpVsTm1Posterior::from_pvtopo01_v3(
             p_sp_raw,
             p_tm1_raw,
             map_pos,

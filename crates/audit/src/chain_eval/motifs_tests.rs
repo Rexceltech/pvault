@@ -274,6 +274,8 @@ fn make_test_projected_domain_3d(
         per_res_hse: Vec::new(),
         modality,
         sibling_apo_corroboration: crate::chain_eval::holo_propagate::SiblingApoCorroboration::None,
+        exp_pdb_cofactor_census:
+            crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
     }
 }
 
