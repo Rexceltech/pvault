@@ -167,7 +167,7 @@ fn sample_loaded_vep_status() -> pvault_query::service::VepRuntimeStatus {
         num_members_evo: 1,
         has_struct3d: true,
         has_evo: true,
-        default_indel_mode: "hybrid_s2".to_owned(),
+        default_indel_mode: "unified_mdi".to_owned(),
         flags: 0x7,
     })
 }

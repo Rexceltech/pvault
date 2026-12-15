@@ -19,10 +19,10 @@ use super::types::{
     PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR, PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA,
     PVVEP07_DEFAULT_FUSION_WEIGHT, PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
     PVVEP07_DEFAULT_GAUSS_DCA_SKIP_MAX_SCALE, PVVEP07_DEFAULT_HOPFIELD_RANK,
-    PVVEP07_DEFAULT_INDEL_REG_BETA, PVVEP07_DEFAULT_INDEL_REG_HALF_WIN, PVVEP07_DEFAULT_J_LOW_RANK,
-    PVVEP07_DEFAULT_JS_SHRINK_K, PVVEP07_DEFAULT_NEFF_RAMP_K,
-    PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM, PVVEP07_DEFAULT_POTTS_TEMP,
-    PVVEP07_DEFAULT_PSSM_SKIP_EPS, PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
+    PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI, PVVEP07_DEFAULT_INDEL_REG_BETA,
+    PVVEP07_DEFAULT_INDEL_REG_HALF_WIN, PVVEP07_DEFAULT_J_LOW_RANK, PVVEP07_DEFAULT_JS_SHRINK_K,
+    PVVEP07_DEFAULT_NEFF_RAMP_K, PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
+    PVVEP07_DEFAULT_POTTS_TEMP, PVVEP07_DEFAULT_PSSM_SKIP_EPS, PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
     PVVEP07_DEFAULT_PSSM_SKIP_MAX_SCALE, PVVEP07_DEFAULT_RMS_EPS, PVVEP07_DEFAULT_RMS_MIN_SCALE,
     PVVEP07_ENSEMBLE_MEAN_POTTS, PVVEP07_EVO_CTMC_NUM_GAMMA_RATES, PVVEP07_EVO_NODE_IN_DIM,
     PVVEP07_EVO_SKIP_GATE_IN_DIM, PVVEP07_FLAG_EVO_USE_GAUSS_DCA_SKIP, PVVEP07_FLAG_HAS_EVO,
@@ -31,8 +31,8 @@ use super::types::{
     PVVEP07_MAX_MEMBERS, PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES,
     PVVEP07_MAX_POTTS_TEMP, PVVEP07_MAX_SKIP_HIDDEN, PVVEP07_NUM_INDEL_HMM_CHANNELS,
     PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_NODE_IN_DIM, PVVEP07_VERSION,
-    PVVEP07_WEIGHT_DTYPE_FP32_BLIS, Pvvep07DefaultIndelMode, Pvvep07HeaderFlags, PvvepEnsembleMode,
-    PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
+    PVVEP07_WEIGHT_DTYPE_FP32_BLIS, Pvvep07HeaderFlags, PvvepEnsembleMode, PvvepError,
+    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
     compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
@@ -253,7 +253,8 @@ pub struct Pvvep07GaussDcaSkipConfig {
 }
 
 /// Validated `PVVEP07` hierarchical 3-pillar fusion, targeted AF2/MSA gating, `boltz_wt_gamma0`,
-/// and `S2` / `HybridS2` thermodynamic indel parameters (`INV-V50-FORMAT-1`, `INV-V50-FUSION-3`).
+/// and `UnifiedMdi` thermodynamic indel parameters (`INV-V50-FORMAT-1`, `INV-V50-FUSION-3`,
+/// `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Pvvep07FusionConfig {
     pub ensemble_mode: PvvepEnsembleMode,
@@ -264,7 +265,7 @@ pub struct Pvvep07FusionConfig {
     pub fusion_cons_lambda: f32,
     /// Optional inference-time Bayesian WT survival prior (`0.0` = strictly WT-free).
     pub boltz_wt_gamma0: f32,
-    /// `S2` thermodynamic indel Boltzmann register-shift marginalization policy.
+    /// `UnifiedMdi` Durbin Forward `log_sum_exp` register-shift marginalization policy.
     pub indel_reg_policy: IndelRegisterPolicy,
     /// Max blend weight (`in [0, 1]`) for analytical `prod_gemme` inside the unified MSA pillar.
     pub fusion_gemme_alpha_max: f32,
@@ -278,8 +279,6 @@ pub struct Pvvep07FusionConfig {
     pub fusion_msa_ic_floor: f32,
     /// AF2 non-local packing contact gate scale (`>= 0`; `0.0` = disabled).
     pub fusion_afdb_pack_k: f32,
-    /// Default indel scoring mode (`PurePotts`, `HybridS2`, or `UnifiedMdi`) encoded in header `[356..360)`.
-    pub default_indel_mode: Pvvep07DefaultIndelMode,
     /// Pure-3D thermodynamic indel prior weight (`[0.0, 2.0]`, `0.0` = pure neural `UnifiedMdi`) encoded in `[360..364)`.
     pub fusion_indel_phys3d_alpha: f32,
     /// Unsupervised `val_fold_1` `Struct3dTowerV3` Potts likelihood temperature (`(0, 10]`, `0.0` legacy -> `1.0`) at `[364..368)`.
@@ -305,7 +304,6 @@ impl Default for Pvvep07FusionConfig {
             fusion_phys_ddg_alpha: PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA,
             fusion_msa_ic_floor: PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
-            default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
             s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
             evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
@@ -1300,11 +1298,17 @@ fn validate_v5_header_meta(
             "invalid PVVEP07 fusion/gating/indel float hyperparameters",
         ));
     }
-    let default_indel_mode = Pvvep07DefaultIndelMode::from_u32(hdr.default_indel_mode).ok_or(
-        PvvepError::InvalidDimensions(
-            "default_indel_mode must be 0 (PurePotts), 1 (HybridS2), or 2 (UnifiedMdi)",
-        ),
-    )?;
+    if hdr.default_indel_mode != PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI {
+        let msg = match hdr.default_indel_mode {
+            0 | 1 => {
+                "default_indel_mode=0/1 (legacy PurePotts/HybridS2) has been retired in favor of UnifiedMdi (2)"
+            }
+            _ => {
+                "default_indel_mode must be 2 (UnifiedMdi); legacy 0 (PurePotts) and 1 (HybridS2) are retired"
+            }
+        };
+        return Err(PvvepError::InvalidDimensions(msg));
+    }
     if hdr.payload_offset != PVVEP07_HEADER_BYTES as u64 {
         return Err(PvvepError::InvalidDimensions("payload_offset != 512"));
     }
@@ -1333,7 +1337,6 @@ fn validate_v5_header_meta(
             fusion_phys_ddg_alpha: hdr.fusion_phys_ddg_alpha,
             fusion_msa_ic_floor: hdr.fusion_msa_ic_floor,
             fusion_afdb_pack_k: hdr.fusion_afdb_pack_k,
-            default_indel_mode,
             fusion_indel_phys3d_alpha: hdr.fusion_indel_phys3d_alpha,
             s3d_potts_temp: if hdr.s3d_potts_temp == 0.0_f32 {
                 PVVEP07_DEFAULT_POTTS_TEMP
@@ -1772,7 +1775,6 @@ pub struct SyntheticPvvep07Spec {
     pub fusion_phys_ddg_alpha: f32,
     pub fusion_msa_ic_floor: f32,
     pub fusion_afdb_pack_k: f32,
-    pub default_indel_mode: Pvvep07DefaultIndelMode,
     pub fusion_indel_phys3d_alpha: f32,
     pub s3d_potts_temp: f32,
     pub evo_potts_temp: f32,
@@ -1805,7 +1807,6 @@ impl Default for SyntheticPvvep07Spec {
             fusion_phys_ddg_alpha: PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA,
             fusion_msa_ic_floor: PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR,
             fusion_afdb_pack_k: PVVEP07_DEFAULT_FUSION_AFDB_PACK_K,
-            default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             fusion_indel_phys3d_alpha: PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
             s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
             evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
@@ -2105,7 +2106,7 @@ fn build_synthetic_pvvep07_header(
     hdr.fusion_phys_ddg_alpha = spec.fusion_phys_ddg_alpha;
     hdr.fusion_msa_ic_floor = spec.fusion_msa_ic_floor;
     hdr.fusion_afdb_pack_k = spec.fusion_afdb_pack_k;
-    hdr.default_indel_mode = spec.default_indel_mode.as_u32();
+    hdr.default_indel_mode = PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI;
     hdr.fusion_indel_phys3d_alpha = spec.fusion_indel_phys3d_alpha;
     hdr.s3d_potts_temp = spec.s3d_potts_temp;
     hdr.evo_potts_temp = spec.evo_potts_temp;

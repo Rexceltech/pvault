@@ -4,7 +4,7 @@
 //! Clade skip, Boltzmann-LOO + `E_ind` skip with post-hoc `boltz_wt_gamma0`, low-rank `r=8`
 //! bilinear local `J_ij`, Global Rank-8 Hopfield mode, optional Arm B `GaussDCA` skip),
 //! hierarchical row-centered unit-RMS 3-pillar fusion (`Phys-ΔΔG` + `prod_gemme`), AF2 IDR packing
-//! gate, noisy-MSA IC gate, un-diluted multi-mutant epistasis, and `S2` thermodynamic indels.
+//! gate, noisy-MSA IC gate, un-diluted multi-mutant epistasis, and `UnifiedMdi` indels.
 
 use super::*;
 use crate::epistasis::GaussDcaPairRecord;
@@ -510,10 +510,7 @@ fn patch_v5_header_u32(base: &AlignedPvvepBuf, off: usize, val: u32) -> AlignedP
 #[test]
 fn pvvep07_header_and_payload_validation_fail_closed() {
     // 1. Dual-tower Arm A & Arm B synthetic buffers validate cleanly and roundtrip [332..360) fields.
-    for (arm_b, indel_mode) in [
-        (false, Pvvep07DefaultIndelMode::HybridS2),
-        (true, Pvvep07DefaultIndelMode::PurePotts),
-    ] {
+    for arm_b in [false, true] {
         let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
             num_members_3d: 2,
             num_members_evo: 2,
@@ -524,7 +521,6 @@ fn pvvep07_header_and_payload_validation_fail_closed() {
             fusion_phys_ddg_alpha: 0.12,
             fusion_msa_ic_floor: 0.4,
             fusion_afdb_pack_k: 4.5,
-            default_indel_mode: indel_mode,
             seed: if arm_b { 0xB00B } else { 0xA00A },
             ..SyntheticPvvep07Spec::default()
         });
@@ -540,7 +536,6 @@ fn pvvep07_header_and_payload_validation_fail_closed() {
         assert_eq!(fc.fusion_phys_ddg_alpha, 0.12);
         assert_eq!(fc.fusion_msa_ic_floor, 0.4);
         assert_eq!(fc.fusion_afdb_pack_k, 4.5);
-        assert_eq!(fc.default_indel_mode, indel_mode);
         assert!(matches!(
             validate_pvvep_any_bytes(buf.as_bytes()).expect("unified V5"),
             PvvepAnyWeightsProof::V7(_)
@@ -1620,58 +1615,43 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     };
     use super::indel_scoring::{
         score_pvvep07_indel_edit, score_pvvep07_indel_edit_span,
-        score_pvvep07_indel_edit_span_unified_mdi, score_pvvep07_indel_edit_with_mode,
+        score_pvvep07_indel_edit_span_unified_mdi,
     };
     use super::kernel_v2::score_pvvep07_multi_mutant;
-    use super::types::{
-        PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI, PVVEP07_HEADER_BYTES, Pvvep07DefaultIndelMode,
-    };
+    use super::types::{PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI, PVVEP07_HEADER_BYTES};
 
-    assert_eq!(core::mem::size_of::<Pvvep07DefaultIndelMode>(), 1);
-    assert_eq!(core::mem::size_of::<Option<Pvvep07DefaultIndelMode>>(), 1);
-    assert_eq!(
-        Pvvep07DefaultIndelMode::from_u32(PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI),
-        Some(Pvvep07DefaultIndelMode::UnifiedMdi)
-    );
-    assert_eq!(Pvvep07DefaultIndelMode::from_u32(3), None);
-    let ser = serde_json::to_string(&Pvvep07DefaultIndelMode::UnifiedMdi).expect("serde ser");
-    assert_eq!(ser, "\"unified_mdi\"");
-    let de: Pvvep07DefaultIndelMode = serde_json::from_str(&ser).expect("serde de");
-    assert_eq!(de, Pvvep07DefaultIndelMode::UnifiedMdi);
+    assert_eq!(PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI, 2);
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         evo_use_gauss_dca_skip: true,
         indel_reg_half_win: 0,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         seed: 6006,
         ..SyntheticPvvep07Spec::default()
     });
     let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid UnifiedMdi v5 buf");
-    assert_eq!(
-        view.config().fusion.default_indel_mode,
-        Pvvep07DefaultIndelMode::UnifiedMdi
-    );
 
-    let mut bad_raw = buf.as_bytes().to_vec();
-    let mut hdr: RawPvvep07Header = bytemuck::pod_read_unaligned(&bad_raw[..PVVEP07_HEADER_BYTES]);
-    hdr.default_indel_mode = 3;
-    bad_raw[..PVVEP07_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
-    hdr.header_crc32c = compute_pvvep07_header_crc32c(&bad_raw[..PVVEP07_HEADER_BYTES]);
-    bad_raw[..PVVEP07_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
-    let bad_buf = AlignedPvvepBuf::from_slice(&bad_raw);
-    assert!(matches!(
-        validate_pvvep07_bytes(bad_buf.as_bytes()),
-        Err(PvvepError::InvalidDimensions(_))
-    ));
+    // Legacy 0 (PurePotts), 1 (HybridS2), and >= 3 fail closed with clear retirement diagnostics.
+    for rejected_mode in [0u32, 1u32, 3u32] {
+        let mut bad_raw = buf.as_bytes().to_vec();
+        let mut hdr: RawPvvep07Header =
+            bytemuck::pod_read_unaligned(&bad_raw[..PVVEP07_HEADER_BYTES]);
+        hdr.default_indel_mode = rejected_mode;
+        bad_raw[..PVVEP07_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        hdr.header_crc32c = compute_pvvep07_header_crc32c(&bad_raw[..PVVEP07_HEADER_BYTES]);
+        bad_raw[..PVVEP07_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let bad_buf = AlignedPvvepBuf::from_slice(&bad_raw);
+        let err = validate_pvvep07_bytes(bad_buf.as_bytes())
+            .expect_err("retired/invalid default_indel_mode must fail closed");
+        assert!(
+            matches!(err, PvvepError::InvalidDimensions(msg) if msg.contains("UnifiedMdi")),
+            "expected InvalidDimensions mentioning UnifiedMdi for mode {rejected_mode}, got {err:?}"
+        );
+    }
 
     let fix = SyntheticV5Fixture::new(28, 4);
     let mut scratch = Pvvep07Scratch::new();
     let in_dual = fix.as_input(PvvepStructureModality::Experimental, true, true, true);
     let fused_dual = infer_pvvep07(&view, &in_dual, &fix.wt_aa, &mut scratch).expect("dual");
-    assert_eq!(
-        fused_dual.default_indel_mode,
-        Pvvep07DefaultIndelMode::UnifiedMdi
-    );
 
     assert_eq!(
         score_pvvep07_indel_edit(&fused_dual, &fix.wt_aa, &fix.wt_ascii, &fix.wt_ascii).to_bits(),
@@ -1713,14 +1693,6 @@ fn pvvep06_unified_mdi_header_roundtrip_and_dispatch_invariants() {
     del_seq.extend_from_slice(&fix.wt_ascii[9..]);
     let s_dispatch = score_pvvep07_indel_edit(&fused_eq, &fix.wt_aa, &fix.wt_ascii, &del_seq);
     assert_eq!(s_dispatch.to_bits(), s_del.to_bits());
-    let s_s2 = score_pvvep07_indel_edit_with_mode(
-        &fused_dual,
-        &fix.wt_aa,
-        &fix.wt_ascii,
-        &del_seq,
-        Pvvep07DefaultIndelMode::PurePotts,
-    );
-    assert_ne!(s_dispatch.to_bits(), s_s2.to_bits());
 }
 
 fn ref_unified_mdi_tower_del(
@@ -1822,14 +1794,12 @@ fn ref_unified_mdi_tower_del(
 #[test]
 fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
     use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
-    use super::types::Pvvep07DefaultIndelMode;
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         num_members_3d: 1,
         num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
         indel_reg_half_win: 0,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         seed: 6007,
         ..SyntheticPvvep07Spec::default()
     });
@@ -1902,27 +1872,21 @@ fn pvvep06_unified_mdi_analytical_parity_and_edge_guards() {
     }
 }
 
-fn boltzmann_lme_ref(cands: &[f64], beta: f64) -> f64 {
-    let mx = cands
-        .iter()
-        .map(|&s| beta * s)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let mean_exp = cands.iter().map(|&s| (beta * s - mx).exp()).sum::<f64>() / (cands.len() as f64);
-    (mx + mean_exp.ln()) / beta
+fn durbin_lse_ref(cands: &[f64]) -> f64 {
+    let mx = cands.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let sum_exp: f64 = cands.iter().map(|&s| (s - mx).exp()).sum();
+    mx + sum_exp.ln()
 }
 
 #[test]
 fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
     use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
-    use super::types::{
-        IndelRegisterPolicy, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS, Pvvep07DefaultIndelMode,
-    };
+    use super::types::IndelRegisterPolicy;
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         evo_use_gauss_dca_skip: true,
         indel_reg_half_win: 2,
         indel_reg_beta: 0.5,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         seed: 6009,
         ..SyntheticPvvep07Spec::default()
     });
@@ -1937,9 +1901,8 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
         beta: 0.5,
     };
     let sig_cal = fused_reg.sigma_cal_ref_nats();
-    let beta_phys = PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS;
 
-    // 1. Deletion marginalization (`delta in -2..=2`) in calibrated physical nats at `beta = 1.0`.
+    // 1. Deletion marginalization (`delta in -2..=2`) via exact Durbin Forward `log_sum_exp` at `beta = 1.0`.
     let (ds0, de0) = (8usize, 11usize);
     let got_del =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (ds0, de0), b"");
@@ -1955,20 +1918,20 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
                 + sub_nats
         })
         .collect();
-    let exp_del = boltzmann_lme_ref(&del_cands_nats, beta_phys) / sig_cal;
+    let exp_del = durbin_lse_ref(&del_cands_nats) / sig_cal;
     assert!(
         (got_del - exp_del).abs() < 1e-11,
         "del: got={got_del} exp={exp_del}"
     );
-    let d_min = del_cands_nats.iter().copied().fold(f64::INFINITY, f64::min) / sig_cal;
     let d_max = del_cands_nats
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max)
         / sig_cal;
-    assert!(got_del >= d_min - 1e-12 && got_del <= d_max + 1e-12);
+    let lse_cap = d_max + (del_cands_nats.len() as f64).ln() / sig_cal;
+    assert!(got_del >= d_max - 1e-12 && got_del <= lse_cap + 1e-12);
 
-    // 2. Insertion marginalization (`delta in -2..=2`) in calibrated physical nats at `beta = 1.0`.
+    // 2. Insertion marginalization (`delta in -2..=2`) via exact Durbin Forward `log_sum_exp` at `beta = 1.0`.
     let ins_ascii = b"GW";
     let got_ins =
         score_pvvep07_indel_edit_span_unified_mdi(&fused_reg, &fix.wt_aa, (10, 10), ins_ascii);
@@ -1994,7 +1957,7 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
                 + sub_nats
         })
         .collect();
-    let exp_ins = boltzmann_lme_ref(&ins_cands_nats, beta_phys) / sig_cal;
+    let exp_ins = durbin_lse_ref(&ins_cands_nats) / sig_cal;
     assert!(
         (got_ins - exp_ins).abs() < 1e-11,
         "ins: got={got_ins} exp={exp_ins}"
@@ -2004,13 +1967,11 @@ fn pvvep06_unified_mdi_boltzmann_register_shift_marginalization() {
 #[test]
 fn pvvep06_unified_mdi_extreme_logits_zero_weights_and_noncanonical_guards() {
     use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
-    use super::types::Pvvep07DefaultIndelMode;
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         num_members_3d: 1,
         num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         seed: 6008,
         ..SyntheticPvvep07Spec::default()
     });
@@ -2352,13 +2313,12 @@ fn inv_v70_simplex_mdi_conservation_and_no_positive_insertion_reward() {
 #[test]
 fn inv_v70_unit_homogeneity_and_zero_c_junc_on_insertions() {
     use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
-    use super::types::{IndelRegisterPolicy, Pvvep07DefaultIndelMode};
+    use super::types::IndelRegisterPolicy;
 
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         num_members_3d: 1,
         num_members_evo: 0,
         indel_reg_half_win: 0,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         seed: 7001,
         ..SyntheticPvvep07Spec::default()
     });
@@ -2541,7 +2501,6 @@ fn pvvep07_option_1a_byte_strides() {
             evo_j_low_rank: 16,
             evo_hopfield_rank: 8,
             evo_use_gauss_dca_skip: arm_b,
-            default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
             seed: 7070 + u64::from(arm_b),
             ..SyntheticPvvep07Spec::default()
         });
@@ -2893,7 +2852,6 @@ fn build_non_unit_temp_v72_view(t_s3d: f32, t_evo: f32, seed: u64) -> AlignedPvv
         num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
         indel_reg_half_win: 0,
-        default_indel_mode: super::types::Pvvep07DefaultIndelMode::UnifiedMdi,
         fusion_indel_phys3d_alpha: 1.0,
         s3d_potts_temp: t_s3d,
         evo_potts_temp: t_evo,
@@ -3073,7 +3031,6 @@ fn inv_v72_unified_mdi_terminal_insertion_abstention_parity() {
         score_pvvep07_indel_edit_span_unified_mdi,
         score_pvvep07_indel_edit_span_unified_mdi_with_3d,
     };
-    use super::types::Pvvep07DefaultIndelMode;
     use crate::epistasis::Indel3dBundle;
     use crate::types::Residue;
 
@@ -3082,7 +3039,6 @@ fn inv_v72_unified_mdi_terminal_insertion_abstention_parity() {
         num_members_evo: 1,
         evo_use_gauss_dca_skip: true,
         indel_reg_half_win: 3,
-        default_indel_mode: Pvvep07DefaultIndelMode::UnifiedMdi,
         fusion_indel_phys3d_alpha: 1.0,
         seed: 7219,
         ..SyntheticPvvep07Spec::default()
@@ -3196,10 +3152,7 @@ fn inv_v72_unified_mdi_mixed_delins_terminal_and_surviving_flank_parity() {
 
 #[test]
 fn inv_w25_insertion_emission_bounded_uniform_log_odds() {
-    use super::indel_scoring::{
-        IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi,
-        score_pvvep07_indel_edit_span_with_mode,
-    };
+    use super::indel_scoring::{IndelTransitionSimplex, score_pvvep07_indel_edit_span_unified_mdi};
 
     let buf = build_non_unit_temp_v72_view(1.0, 1.0, 2501);
     let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid buf");
@@ -3243,22 +3196,7 @@ fn inv_w25_insertion_emission_bounded_uniform_log_odds() {
         "UnifiedMdi disfavored AA emission must equal -10 + ln(20) ~= -7.004, got {emit_umdi_c:.6}"
     );
 
-    // 2. Legacy S2 PurePotts: same exact bounded uniform log-odds <= ln(20).
-    let s2_a = score_pvvep07_indel_edit_span_with_mode(
-        &fused,
-        &fix.wt_aa,
-        (10, 10),
-        b"A",
-        Pvvep07DefaultIndelMode::PurePotts,
-    );
-    let s2_trans_1 = 2.0 * super::kernel::log_sigmoid_f64(0.0);
-    let emit_s2_a = s2_a - s2_trans_1;
-    assert!(
-        emit_s2_a <= ln20 + 1e-12 && emit_s2_a > ln20 - 1e-3,
-        "S2 sharp ins emission must be bounded <= ln(20)={ln20:.6}, got {emit_s2_a:.6}"
-    );
-
-    // 3. Uniform logits -> exact 0.0 emission log-odds.
+    // 2. Uniform logits -> exact 0.0 emission log-odds.
     fused
         .struct3d
         .as_mut()
@@ -3426,4 +3364,208 @@ fn inv_w25_unified_mdi_boltzmann_beta1_scale_invariance() {
             3.0 * z_scaled
         );
     }
+}
+
+fn build_synthetic_durbin_lse_fused(
+    seq_len: usize,
+    wt_aa: &[u8],
+    strong_wt_margin: f32,
+    hmm_logits: [f32; 4],
+    sigma_3d: f32,
+) -> Pvvep07FusedOutput {
+    let buf = build_non_unit_temp_v72_view(1.0, 1.0, 2601);
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid buf");
+    let fix = SyntheticV5Fixture::new(seq_len, 4);
+    let mut scratch = Pvvep07Scratch::new();
+    let mut inp = fix.as_input(PvvepStructureModality::Experimental, true, false, false);
+    inp.regime_override = Some(PvvepModalityRegime::Struct3dOnly);
+    let mut fused = infer_pvvep07(&view, &inp, wt_aa, &mut scratch).expect("s3d fused");
+    fused.sigma_3d = Some(sigma_3d);
+    fused.alpha_3d = vec![1.0_f32; seq_len];
+    fused.cached_wt_aa = wt_aa.to_vec();
+    let mut cond = vec![[-strong_wt_margin; NUM_AA_CHANNELS]; seq_len];
+    for (i, &aa) in wt_aa.iter().enumerate() {
+        cond[i][usize::from(aa)] = 0.0_f32;
+    }
+    let tower = fused.struct3d.as_mut().expect("s3d tower");
+    tower.indel_hmm_logits.fill(hmm_logits);
+    tower.ins_aa_logits.fill([0.0_f32; NUM_AA_CHANNELS]);
+    tower.h_i.copy_from_slice(&cond);
+    tower.j_ij.fill(0.0);
+    tower.hopfield = None;
+    fused.struct3d_cond_logits = Some(cond);
+    fused
+}
+
+#[test]
+fn inv_w26_durbin_forward_lse_edge_cases_radius_and_boundary_continuity() {
+    use super::indel_scoring::{RegisterShiftWindow, score_pvvep07_indel_edit_span_unified_mdi};
+
+    // 0. Edge-case guarantees on `RegisterShiftWindow::marginalize_f64`:
+    //    empty -> 0.0, singleton -> 0 ULP identity, NaN -> NaN, all -Inf -> -Inf, +Inf -> +Inf.
+    let w3 = RegisterShiftWindow::from_policy_physical_nats(
+        IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: 3,
+            beta: 0.5,
+        },
+    );
+    assert_eq!(w3.beta().to_bits(), 1.0_f64.to_bits());
+    assert_eq!(w3.marginalize_f64(&[]).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(
+        w3.marginalize_f64(&[-7.125]).to_bits(),
+        (-7.125_f64).to_bits()
+    );
+    assert!(w3.marginalize_f64(&[-2.0, f64::NAN, -3.0]).is_nan());
+    assert_eq!(
+        w3.marginalize_f64(&[f64::NEG_INFINITY, f64::NEG_INFINITY]),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(
+        w3.marginalize_f64(&[-5.0, f64::INFINITY, -1.0]),
+        f64::INFINITY
+    );
+    assert!(w3.marginalize_f64(&[f64::INFINITY, f64::NAN]).is_nan());
+
+    // Distinct non-repeat 40-aa sequence: every adjacent shift incurs >= 25 nats substitution cost.
+    let seq_len = 40usize;
+    let non_repeat_wt: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+    let mut fused = build_synthetic_durbin_lse_fused(
+        seq_len,
+        &non_repeat_wt,
+        25.0_f32,
+        [-2.0, -0.5, -2.5, -0.8],
+        1.0_f32,
+    );
+
+    // 1. Search-radius invariance (`half_window = 0, 3, 16`) on non-repeat deletion & insertion.
+    let eval_with_hw = |f: &mut Pvvep07FusedOutput, hw: u8, span: (usize, usize), ins: &[u8]| {
+        f.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: hw,
+            beta: 0.5,
+        };
+        score_pvvep07_indel_edit_span_unified_mdi(f, &non_repeat_wt, span, ins)
+    };
+    let del_hw0 = eval_with_hw(&mut fused, 0, (20, 21), b"");
+    let del_hw3 = eval_with_hw(&mut fused, 3, (20, 21), b"");
+    let del_hw16 = eval_with_hw(&mut fused, 16, (20, 21), b"");
+    assert!(
+        (del_hw0 - del_hw3).abs() < 1e-6,
+        "hw0={del_hw0} hw3={del_hw3}"
+    );
+    assert!(
+        (del_hw0 - del_hw16).abs() < 1e-6,
+        "hw0={del_hw0} hw16={del_hw16}"
+    );
+
+    // Non-repeat internal insertion: inserted residue differs from all nearby WT residues.
+    let ins_aa = [AA_BYTES[19]];
+    let ins_hw0 = eval_with_hw(&mut fused, 0, (10, 10), &ins_aa);
+    let ins_hw3 = eval_with_hw(&mut fused, 3, (10, 10), &ins_aa);
+    let ins_hw16 = eval_with_hw(&mut fused, 16, (10, 10), &ins_aa);
+    assert!(
+        (ins_hw0 - ins_hw3).abs() < 1e-6,
+        "ins hw0={ins_hw0} hw3={ins_hw3}"
+    );
+    assert!(
+        (ins_hw0 - ins_hw16).abs() < 1e-6,
+        "ins hw0={ins_hw0} hw16={ins_hw16}"
+    );
+
+    // 2. N/C-terminal boundary continuity: interior K=7 vs N-terminal K=4 deletion must have zero
+    //    artificial +ln(7/4) ~= +0.56 nat cliff when local site parameters are identical.
+    let del_interior_k7 = eval_with_hw(&mut fused, 3, (20, 21), b"");
+    let del_nterm_k4 = eval_with_hw(&mut fused, 3, (0, 1), b"");
+    assert!(
+        (del_interior_k7 - del_nterm_k4).abs() < 1e-6,
+        "interior K=7 ({del_interior_k7}) vs N-term K=4 ({del_nterm_k4}) must show zero ln(7/4) cliff"
+    );
+}
+
+#[test]
+fn inv_w26_durbin_forward_lse_repeat_multiplicity_scale_neutrality_and_sub_parity() {
+    use super::indel_scoring::score_pvvep07_indel_edit_span_unified_mdi;
+
+    let seq_len = 40usize;
+    let non_repeat_wt: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+
+    // 3. Exact combinatorial repeat multiplicity `E_0 + ln(r)` on an r=4 identical homopolymer
+    //    embedded inside a non-repeat background, PLUS 30-aa core deletion deeply negative (<< 0).
+    let mut rep_wt = non_repeat_wt.clone();
+    rep_wt[16..20].fill(1);
+    rep_wt[15] = 0;
+    rep_wt[20] = 2;
+    let mut rep_fused = build_synthetic_durbin_lse_fused(
+        seq_len,
+        &rep_wt,
+        25.0_f32,
+        [-2.0, -0.5, -2.5, -0.8],
+        1.0_f32,
+    );
+    rep_fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let e0_rep = score_pvvep07_indel_edit_span_unified_mdi(&rep_fused, &rep_wt, (16, 17), b"");
+    rep_fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 3,
+        beta: 0.5,
+    };
+    let lse_rep = score_pvvep07_indel_edit_span_unified_mdi(&rep_fused, &rep_wt, (16, 17), b"");
+    let expected_rep = e0_rep + 4.0_f64.ln();
+    assert!(
+        (lse_rep - expected_rep).abs() < 1e-6,
+        "4-fold repeat must yield E_0 + ln(4)={expected_rep:.6}, got {lse_rep:.6}"
+    );
+    let trunc30 = score_pvvep07_indel_edit_span_unified_mdi(&rep_fused, &rep_wt, (5, 35), b"");
+    assert!(
+        trunc30 < -50.0,
+        "30-aa core deletion must remain deeply negative (zero truncation inversion), got {trunc30}"
+    );
+
+    // 4. Cross-gene scale neutrality: `score_z * sigma_cal_ref_eff == E_0` independent of sigma.
+    let mut fused = build_synthetic_durbin_lse_fused(
+        seq_len,
+        &non_repeat_wt,
+        25.0_f32,
+        [-2.0, -0.5, -2.5, -0.8],
+        1.0_f32,
+    );
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let e0_nonrep =
+        score_pvvep07_indel_edit_span_unified_mdi(&fused, &non_repeat_wt, (20, 21), b"");
+    for sigma_val in [0.5_f32, 1.0_f32, 3.5_f32, 8.0_f32] {
+        fused.sigma_3d = Some(sigma_val);
+        fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: 3,
+            beta: 0.5,
+        };
+        let z = score_pvvep07_indel_edit_span_unified_mdi(&fused, &non_repeat_wt, (20, 21), b"");
+        let recovered_nats = z * fused.sigma_cal_ref_nats();
+        assert!(
+            (recovered_nats - e0_nonrep).abs() < 1e-6,
+            "sigma={sigma_val}: z*sigma_cal_ref={recovered_nats} != E_0={e0_nonrep}"
+        );
+    }
+
+    // 5. Exact 0.0000 substitution parity: `fused_single_de` and `score_pvvep07_multi_mutant`
+    //    unchanged by `half_window` or register marginalization.
+    let muts = [(10usize, 5u8), (15usize, 9u8)];
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 0.5,
+    };
+    let mm_hw0 = score_pvvep07_multi_mutant(&fused, &non_repeat_wt, &muts);
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 16,
+        beta: 0.5,
+    };
+    let mm_hw16 = score_pvvep07_multi_mutant(&fused, &non_repeat_wt, &muts);
+    assert_eq!(mm_hw0.to_bits(), mm_hw16.to_bits());
 }

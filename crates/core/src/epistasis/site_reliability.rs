@@ -1,7 +1,7 @@
 //! Per-Site 3D Structural Reliability, `RSALOR`/`ESCOTT` Geometry Physics, & Compartment Redox
 //! Safety Context (`pvault_core::epistasis::site_reliability`).
 //!
-//! Provides compact zero-heap per-atom reliability descriptors used by `HybridS2` analytical 3D
+//! Provides compact zero-heap per-atom reliability descriptors used by analytical 3D
 //! indels (`pvault_3d::indel_3d`, `pvault_core::epistasis::indel_3d`), `PVVEP07` site-safety
 //! guardrails (`CompartmentRedoxRegime`, `EpistasisSiteSafetyContext`), and `MsaFusionContext`.
 

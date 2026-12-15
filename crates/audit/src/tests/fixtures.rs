@@ -643,7 +643,10 @@ pub(super) fn write_tiny_pvvep07_model(
     use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        fusion_indel_phys3d_alpha: 1.0,
+        ..SyntheticPvvep07Spec::default()
+    });
     let path = models_dir.join(pvault_query::service::CANONICAL_VEP_MODEL_FILENAME);
     std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
     Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("open synthetic pvvep07"))

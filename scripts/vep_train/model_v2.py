@@ -8183,6 +8183,10 @@ def score_unified_mdi_edit_span(
     wt_cpu = wt.detach().cpu().tolist()
     cands: list[Tensor] = []
     if del_len > 0 and ins_len == 0:
+        lo = max(ds0 - radius, 0)
+        hi = min(de0 + radius + 1, seq_len)
+        if not bool((sw[lo:hi] != 0.0).any().item()):
+            return zero
         for delta in range(-radius, radius + 1):
             ds = ds0 + delta
             de = de0 + delta
@@ -8204,6 +8208,10 @@ def score_unified_mdi_edit_span(
                         sub_c = sub_c + _sub_cost_nats_t(pos, alt_a)
             cands.append(_eval_del_nats_t(ds, de) + sub_c)
     elif ins_len > 0 and del_len == 0:
+        lo = max(ds0 - radius - 1, 0)
+        hi = min(ds0 + radius + 1, seq_len)
+        if not bool((sw[lo:hi] != 0.0).any().item()):
+            return zero
         mut_seq = torch.cat([wt[:ds0], ins_t, wt[de0:]], dim=0)
         mut_cpu = mut_seq.detach().cpu().tolist()
         for delta in range(-radius, radius + 1):
@@ -8229,7 +8237,9 @@ def score_unified_mdi_edit_span(
 
     if not cands:
         return zero
+    if len(cands) == 1:
+        return cands[0] / sigma_cal_ref_eff
     stacked = torch.stack(cands, dim=0)
-    free_energy_nats = torch.logsumexp(stacked, dim=0) - math.log(float(len(cands)))
+    free_energy_nats = torch.logsumexp(stacked, dim=0)
     return free_energy_nats / sigma_cal_ref_eff
 

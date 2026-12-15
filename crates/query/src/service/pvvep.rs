@@ -7,12 +7,10 @@
 //! validation once at startup via [`pvault_core::biophysics::pvvep::validate_pvvep_any_bytes`],
 //! and hands out `< 1 µs` zero-copy [`PvvepAnyWeightsView`] borrows across Rayon worker threads.
 
-use crate::dms_scoring::VepIndelScoringMode;
 use memmap2::Mmap;
 use pvault_core::biophysics::pvvep::{
-    PVVEP_HEADER_BYTES, PVVEP_VERSION, PVVEP07_VERSION, Pvvep07DefaultIndelMode,
-    PvvepAnyWeightsProof, PvvepAnyWeightsView, PvvepError, PvvepWeightsView,
-    validate_pvvep_any_bytes,
+    PVVEP_HEADER_BYTES, PVVEP_VERSION, PVVEP07_VERSION, PvvepAnyWeightsProof, PvvepAnyWeightsView,
+    PvvepError, PvvepWeightsView, validate_pvvep_any_bytes,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -102,7 +100,7 @@ pub struct VepModelDescriptor {
     pub has_struct3d: bool,
     /// `true` iff the loaded snapshot supports evolutionary MSA scoring.
     pub has_evo: bool,
-    /// Wire-configured default indel mode (`"hybrid_s2"` or `"pure_potts"`).
+    /// Wire-configured indel scoring engine (`"unified_mdi"` for `PVVEP07`, `"hybrid"` for legacy `PVVEP01`).
     pub default_indel_mode: String,
     /// Validated header feature flag bitmask.
     pub flags: u32,
@@ -351,17 +349,12 @@ impl MappedPvvepModel {
                     num_members_evo: n,
                     has_struct3d: true,
                     has_evo: true,
-                    default_indel_mode: "hybrid_s2".to_owned(),
+                    default_indel_mode: "hybrid".to_owned(),
                     flags: 0,
                 }
             }
             PvvepAnyWeightsProof::V7(p) => {
                 let cfg = p.config();
-                let indel_str = match cfg.fusion.default_indel_mode {
-                    Pvvep07DefaultIndelMode::HybridS2 => "hybrid_s2",
-                    Pvvep07DefaultIndelMode::PurePotts => "pure_potts",
-                    Pvvep07DefaultIndelMode::UnifiedMdi => "unified_mdi",
-                };
                 VepModelDescriptor {
                     filename: self.filename.clone(),
                     file_bytes: self.file_bytes,
@@ -371,26 +364,10 @@ impl MappedPvvepModel {
                     num_members_evo: u8::try_from(cfg.num_members_evo()).unwrap_or(u8::MAX),
                     has_struct3d: cfg.has_struct3d(),
                     has_evo: cfg.has_evo(),
-                    default_indel_mode: indel_str.to_owned(),
+                    default_indel_mode: "unified_mdi".to_owned(),
                     flags: cfg.flags.bits(),
                 }
             }
-        }
-    }
-
-    /// Returns the model's wire-configured default indel scoring mode:
-    /// - `PVVEP01` defaults to [`VepIndelScoringMode::Hybrid`] (`INV-VEP-INDEL-HYBRID-1`).
-    /// - `PVVEP07` maps its validated header `default_indel_mode` field (`PurePotts`, `HybridS2`, or `UnifiedMdi`).
-    #[inline]
-    #[must_use]
-    pub const fn default_indel_mode(&self) -> VepIndelScoringMode {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(_) => VepIndelScoringMode::Hybrid,
-            PvvepAnyWeightsProof::V7(p) => match p.config().fusion.default_indel_mode {
-                Pvvep07DefaultIndelMode::PurePotts => VepIndelScoringMode::PurePotts,
-                Pvvep07DefaultIndelMode::HybridS2 => VepIndelScoringMode::Hybrid,
-                Pvvep07DefaultIndelMode::UnifiedMdi => VepIndelScoringMode::UnifiedMdi,
-            },
         }
     }
 

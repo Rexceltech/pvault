@@ -2,7 +2,7 @@
 //! (`pvault_query::dms_scoring`).
 //!
 //! Powered exclusively by pure-Rust zero-copy `PVVEP07` / `PVVEP01` neural models (`Struct3dTowerV3`
-//! + `EvoTowerV4` + `HybridS2` indels):
+//! + `EvoTowerV5` + `UnifiedMdi` indels):
 //! - **Standalone (`--mode standalone`)**: consumes pre-built `.a2m`/`.a3m` alignments and
 //!   optional standalone `.pdb`/`.cif` structures for apples-to-apples benchmark parity (strictly
 //!   forbids `.p3d` vaults and `State3Di` structural MSA augmentation).
@@ -114,54 +114,6 @@ impl DmsTrackKind {
     }
 }
 
-/// Closed 3-variant indel scoring mode for [`DmsScoringBackend::NeuralPvvep`]
-/// (`INV-VEP-INDEL-HYBRID-1`, `INV-V60-UNIFIED-SCALE-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum VepIndelScoringMode {
-    /// Pure `PVVEP01` / `PVVEP07` Potts `S2` Hamiltonian with zero analytical indel terms.
-    PurePotts = 1,
-    /// Hybrid fusion of `PVVEP01` / `PVVEP07` `S2` Potts Hamiltonian (nats) + canonical Durbin
-    /// Profile-HMM & 3D structural indel physics (`indel_3d`, converted from bits via `LN_2`).
-    /// Locked as default after clearing the `>= +0.02` AUROC evidence gate on the strictly
-    /// `<30%`-ID disjoint `ClinVar` indels dev panel (`+0.067..+0.073` AUROC Dual/MSA-only,
-    /// `+0.045..+0.053` AUROC 3D-only).
-    #[default]
-    Hybrid = 2,
-    /// `PVVEP06` unified `M/D/I` + normalized Potts generative log-odds in `nats`
-    /// (`0` bolt-on `2.0 * analytical_bits`).
-    UnifiedMdi = 3,
-}
-
-const _: () = assert!(core::mem::size_of::<VepIndelScoringMode>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<VepIndelScoringMode>>() == 1);
-
-impl VepIndelScoringMode {
-    #[inline]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PurePotts => "pure-potts",
-            Self::Hybrid => "hybrid",
-            Self::UnifiedMdi => "unified-mdi",
-        }
-    }
-
-    /// Resolves an optional explicit `--vep-indel-mode` override against the model's wire-configured
-    /// default (`MappedPvvepModel::default_indel_mode`):
-    /// - `Some(mode)` respects the explicit caller override on both `PVVEP01` and `PVVEP07`.
-    /// - `None` delegates to `model_default` (`Hybrid` on `PVVEP01`, or the `PVVEP07` header's
-    ///   `default_indel_mode`, which defaults to `Hybrid` / `HybridS2`).
-    #[inline]
-    #[must_use]
-    pub const fn resolve_for_model(explicit: Option<Self>, model_default: Self) -> Self {
-        match explicit {
-            Some(mode) => mode,
-            None => model_default,
-        }
-    }
-}
-
 /// Closed 3-variant modality policy for [`DmsScoringBackend::NeuralPvvep`]
 /// (`1 byte`, non-zero niche).
 #[repr(u8)]
@@ -200,8 +152,6 @@ pub enum DmsScoringBackend {
         model: Arc<MappedPvvepModel>,
         /// Modality policy (`Auto`, `ForceMsaOnly`, or `Force3dOnly`).
         modality: VepModalityPolicy,
-        /// Optional indel scoring mode override (`None` delegates to `model.default_indel_mode()`).
-        indel_mode: Option<VepIndelScoringMode>,
     },
 }
 
@@ -899,11 +849,7 @@ fn dispatch_assay_scoring(
     in_csv: &Path,
     out_csv: &Path,
 ) -> anyhow::Result<AssayScoringDiag> {
-    let DmsScoringBackend::NeuralPvvep {
-        model,
-        modality,
-        indel_mode,
-    } = &vaults.backend;
+    let DmsScoringBackend::NeuralPvvep { model, modality } = &vaults.backend;
     let dispatch = vep::VepAssayDispatch {
         cfg,
         vaults,
@@ -914,9 +860,7 @@ fn dispatch_assay_scoring(
         out_csv,
     };
     if cfg.track.is_indel() {
-        let resolved_indel_mode =
-            VepIndelScoringMode::resolve_for_model(*indel_mode, model.default_indel_mode());
-        vep::score_indel_assay_vep(dispatch, resolved_indel_mode)
+        vep::score_indel_assay_vep(dispatch)
     } else {
         vep::score_substitution_assay_vep(dispatch)
     }
@@ -1353,7 +1297,6 @@ ACDEFGHIKLMNPQRSTVWF
         DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
             model,
             modality: VepModalityPolicy::ForceMsaOnly,
-            indel_mode: None,
         })
     }
 

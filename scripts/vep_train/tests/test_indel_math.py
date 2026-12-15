@@ -361,3 +361,175 @@ def test_wave25_bounded_ins_emit_homogeneous_nats_and_beta1_scale_invariance() -
     sig3 = fused_sigma_cal_ref_nats_numpy(fused_3x)
     assert abs(sig3 - 3.0 * sig1) < 1e-12
     assert abs(s_clean * sig1 - s_3x * sig3) < 1e-12
+
+
+def test_wave26_durbin_forward_log_sum_exp_invariants_and_torch_parity() -> None:
+    from vep_train.indel_math import (
+        durbin_forward_log_sum_exp_numpy,
+        fused_sigma_cal_ref_nats_numpy,
+        score_fused_indel_edit_unified_mdi_numpy,
+        score_indel_edit_unified_mdi_numpy,
+    )
+    from vep_train.model_v2 import score_unified_mdi_edit_span
+
+    # 0. Edge cases matching Rust `RegisterShiftWindow::marginalize_f64`.
+    assert durbin_forward_log_sum_exp_numpy([]) == 0.0
+    assert durbin_forward_log_sum_exp_numpy([-7.125]) == -7.125
+    assert math.isnan(durbin_forward_log_sum_exp_numpy([-2.0, float("nan"), -3.0]))
+    assert durbin_forward_log_sum_exp_numpy([float("-inf"), float("-inf")]) == float("-inf")
+    assert durbin_forward_log_sum_exp_numpy([-5.0, float("inf"), -1.0]) == float("inf")
+    assert math.isnan(durbin_forward_log_sum_exp_numpy([float("inf"), float("nan")]))
+
+    # Distinct 40-aa non-repeat sequence: adjacent shifts incur >= 25 nats substitution cost.
+    seq_len, k = 40, 2
+    wt = np.arange(seq_len, dtype=np.int64) % 20
+    nbr_idx = np.zeros((seq_len, k), dtype=np.int64)
+    edge_mask = np.zeros((seq_len, k), dtype=np.bool_)
+    j_ij = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
+    hmm = np.tile(np.array([-2.0, -0.5, -2.5, -0.8], dtype=np.float32), (seq_len, 1))
+    ins_l = np.zeros((seq_len, 20), dtype=np.float32)
+
+    def _make_tower(seq: np.ndarray) -> dict[str, np.ndarray]:
+        h = np.full((seq_len, 20), -25.0, dtype=np.float32)
+        h[np.arange(seq_len), seq] = 0.0
+        return {
+            "h_i": h,
+            "cond_logits": h.copy(),
+            "j_ij": j_ij,
+            "nbr_idx": nbr_idx,
+            "edge_mask": edge_mask,
+            "indel_hmm_logits": hmm,
+            "ins_aa_logits": ins_l,
+        }
+
+    t3d = _make_tower(wt)
+    fused_base = {
+        "fused_single_de": np.zeros((seq_len, 20), dtype=np.float32),
+        "alpha_3d": np.ones(seq_len, dtype=np.float32),
+        "beta_evo": np.zeros(seq_len, dtype=np.float32),
+        "sigma_3d": 1.0,
+        "sigma_evo": None,
+        "s3d_potts_temp": 1.0,
+        "evo_potts_temp": 1.0,
+    }
+
+    # 1. Search-radius invariance across half_window = 0, 3, 16 (NumPy & PyTorch parity).
+    del_scores = [
+        score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=20, del_end=21, ins_aa=np.zeros(0, dtype=np.int64),
+            fused=fused_base, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
+        )
+        for hw in (0, 3, 16)
+    ]
+    assert abs(del_scores[0] - del_scores[1]) < 1e-6
+    assert abs(del_scores[0] - del_scores[2]) < 1e-6
+
+    ins_arr = np.array([19], dtype=np.int64)
+    ins_scores = [
+        score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=10, del_end=10, ins_aa=ins_arr,
+            fused=fused_base, s3d_out=t3d, evo_out=None, indel_reg_half_win=hw,
+        )
+        for hw in (0, 3, 16)
+    ]
+    assert abs(ins_scores[0] - ins_scores[1]) < 1e-6
+    assert abs(ins_scores[0] - ins_scores[2]) < 1e-6
+
+    # Verify PyTorch `score_unified_mdi_edit_span` matches NumPy identically at hw=0, 3, 16!
+    for hw in (0, 3, 16):
+        pt_del = float(
+            score_unified_mdi_edit_span(
+                wt_aa=torch.from_numpy(wt),
+                del_start=20,
+                del_end=21,
+                ins_aa=np.zeros(0, dtype=np.int64),
+                h_i=torch.from_numpy(t3d["h_i"]),
+                j_ij=torch.from_numpy(j_ij),
+                nbr_idx=torch.from_numpy(nbr_idx),
+                edge_mask=torch.from_numpy(edge_mask),
+                indel_hmm_logits=torch.from_numpy(hmm),
+                ins_aa_logits=torch.from_numpy(ins_l),
+                sigma=1.0,
+                indel_reg_half_win=hw,
+            ).item()
+        )
+        assert abs(pt_del - del_scores[0]) < 1e-6
+
+    # 2. N/C-terminal boundary continuity (interior K=7 vs N-term K=4 -> zero ln(7/4) cliff).
+    del_nterm_k4 = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=0, del_end=1, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_base, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    assert abs(del_scores[1] - del_nterm_k4) < 1e-6
+
+    # 3. Exact combinatorial repeat multiplicity E_0 + ln(4) & 30-aa truncation deeply negative.
+    rep_wt = wt.copy()
+    rep_wt[16:20] = 1
+    rep_wt[15] = 0
+    rep_wt[20] = 2
+    t3d_rep = _make_tower(rep_wt)
+    e0_rep = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=rep_wt, del_start=16, del_end=17, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_base, s3d_out=t3d_rep, evo_out=None, indel_reg_half_win=0,
+    )
+    lse_rep = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=rep_wt, del_start=16, del_end=17, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_base, s3d_out=t3d_rep, evo_out=None, indel_reg_half_win=3,
+    )
+    assert abs(lse_rep - (e0_rep + math.log(4.0))) < 1e-6
+    trunc30 = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=rep_wt, del_start=5, del_end=35, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=fused_base, s3d_out=t3d_rep, evo_out=None, indel_reg_half_win=3,
+    )
+    assert trunc30 < -50.0
+
+    # 4. Cross-gene scale neutrality: score_z * sigma_cal_ref_eff == E_0 independent of sigma.
+    e0_nonrep = del_scores[0]
+    for sig in (0.5, 1.0, 3.5, 8.0):
+        f_s = dict(fused_base)
+        f_s["sigma_3d"] = sig
+        z = score_fused_indel_edit_unified_mdi_numpy(
+            wt_aa=wt, del_start=20, del_end=21, ins_aa=np.zeros(0, dtype=np.int64),
+            fused=f_s, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+        )
+        assert abs(z * fused_sigma_cal_ref_nats_numpy(f_s) - e0_nonrep) < 1e-6
+
+    # 5. Exact 0.0000 equal-length substitution invariance across half_window.
+    eq_ins = np.array([(int(wt[10]) + 3) % 20, (int(wt[11]) + 5) % 20], dtype=np.int64)
+    s_eq_0 = score_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=12, ins_aa=eq_ins,
+        h_i=t3d["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+        indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0, indel_reg_half_win=0,
+    )
+    s_eq_16 = score_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=12, ins_aa=eq_ins,
+        h_i=t3d["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+        indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0, indel_reg_half_win=16,
+    )
+    assert s_eq_0 == s_eq_16
+
+    # 6. Zero-evidence span abstains cleanly (`0.0`, zero phantom `+ln(K)` bonus).
+    zero_sw = np.zeros(seq_len, dtype=np.float32)
+    z_del_1t = score_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=12, ins_aa=np.zeros(0, dtype=np.int64),
+        h_i=t3d["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+        indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+        site_weights=zero_sw, indel_reg_half_win=3,
+    )
+    z_ins_1t = score_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=10, ins_aa=ins_arr,
+        h_i=t3d["h_i"], j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
+        indel_hmm_logits=hmm, ins_aa_logits=ins_l, sigma=1.0,
+        site_weights=zero_sw, indel_reg_half_win=3,
+    )
+    f_zero = dict(fused_base)
+    f_zero["alpha_3d"] = zero_sw
+    z_del_fused = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=12, ins_aa=np.zeros(0, dtype=np.int64),
+        fused=f_zero, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    z_ins_fused = score_fused_indel_edit_unified_mdi_numpy(
+        wt_aa=wt, del_start=10, del_end=10, ins_aa=ins_arr,
+        fused=f_zero, s3d_out=t3d, evo_out=None, indel_reg_half_win=3,
+    )
+    assert z_del_1t == 0.0 and z_ins_1t == 0.0 and z_del_fused == 0.0 and z_ins_fused == 0.0

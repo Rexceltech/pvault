@@ -1,9 +1,11 @@
 //! Typed Affine Indel & `UnifiedMdi` 3-Way Simplex Scorer (`pvault_core::biophysics::pvvep::indel_scoring`,
 //! `INV-V70-SIMPLEX-MDI-1`, `INV-V70-UNIT-HOMOGENEITY-1`, `INV-V70-INDEL-SSOT-1`,
-//! `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+//! `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`, `INV-W25-UMDI-BOLTZMANN-BETA1-3`,
+//! `INV-W26-DURBIN-FORWARD-LSE-1`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
 //!
 //! Replaces raw span/window tuples and magic channel indexing with closed domain types
-//! ([`IndelSpan`], [`RegisterShiftWindow`], [`IndelTransitionSimplex`]). Under `UnifiedMdi`:
+//! ([`IndelSpan`], [`RegisterShiftWindow`], [`IndelTransitionSimplex`]). `UnifiedMdi` is the sole
+//! `PVVEP07` indel scoring engine:
 //! - Outgoing Match-state transitions form an exact 3-way softmax simplex
 //!   `(p_MM, p_MD, p_MI)` with reference logit `z_MM = 0` (`p_MM + p_MD + p_MI == 1.0`).
 //! - Insertion AA emission log-odds use the exact bounded uniform 20-AA reference
@@ -11,21 +13,20 @@
 //! - All candidate free-energy terms—HMM transitions, Potts WT margins and internal `J_ij` /
 //!   Hopfield corrections (`/ T_t`), pure-3D structural prior (`* fusion_indel_phys3d_alpha`), and
 //!   compensating register-shift substitutions (`w_i * (cond_t[i][alt] - cond_t[i][wt]) / T_t`)—
-//!   are evaluated in homogeneous calibrated physical `T = 1.0` nats, marginalized via Boltzmann
-//!   log-mean-exp at exact thermodynamic inverse temperature `beta = 1.0 nat^-1`, and divided once
-//!   by `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
+//!   are evaluated in homogeneous calibrated physical `T = 1.0` nats, marginalized via exact
+//!   Durbin (1998) Profile-HMM Forward `log_sum_exp` (`ln sum_k exp(E_k)`) at exact thermodynamic
+//!   inverse temperature `beta = 1.0 nat^-1` (zero `/ K` division), and divided once by
+//!   `sigma_cal_ref_nats()` after marginalization to emit cross-gene unit-RMS z-units.
 //! - Terminal insertions (`span.start() == 0 || span.end() >= seq_len`) abstain (`0.0`) symmetrically
 //!   across pure insertions and mixed `delins`, matching `indel_hmm.rs` and `indel_3d.rs`.
 //! - Insertions omit `- c_junc` (flanking WT residues are not deleted during an insertion).
-//! - Legacy `S2` (`HybridS2` / `PurePotts`) scoring remains intact until Wave 3 `RM-185`.
 
 use super::fusion::{Pvvep07FusedOutput, sanitize_potts_temp, score_pvvep07_multi_mutant};
 use super::kernel::log_sigmoid_f64;
-use super::kernel_v2::{HopfieldGlobalMode, Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
+use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
     PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
-    Pvvep07DefaultIndelMode,
 };
 use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
 use crate::types::Residue;
@@ -124,43 +125,25 @@ impl IndelSpan {
     }
 }
 
-/// Validated Boltzmann register-shift marginalization window for indel frame ambiguity.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Validated Durbin (1998) Profile-HMM Forward register-shift marginalization window for
+/// `UnifiedMdi` indel frame ambiguity (`INV-W25-UMDI-BOLTZMANN-BETA1-3`,
+/// `INV-W26-DURBIN-FORWARD-LSE-1`).
+///
+/// Structurally omits any mutable `beta` field so non-physical inverse temperatures (`beta != 1.0`)
+/// are unrepresentable at compile time.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RegisterShiftWindow {
     half_window: u8,
-    beta: f64,
 }
 
 impl RegisterShiftWindow {
-    /// Builds a bounded register-shift window from [`IndelRegisterPolicy`] using the header's
-    /// inverse temperature `beta` (used by legacy `S2` `HybridS2` / `PurePotts` scoring).
-    #[inline]
-    #[must_use]
-    pub fn from_policy(policy: IndelRegisterPolicy) -> Self {
-        let IndelRegisterPolicy::BoltzmannMarginalized { half_window, beta } = policy;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "PVVEP07_MAX_INDEL_REG_HALF_WIN (16) fits losslessly in u8"
-        )]
-        let hw = usize::from(half_window).min(PVVEP07_MAX_INDEL_REG_HALF_WIN) as u8;
-        let clean_beta = if beta.is_finite() && beta > 0.0 {
-            beta
-        } else {
-            1.0
-        };
-        Self {
-            half_window: hw,
-            beta: clean_beta,
-        }
-    }
-
     /// Builds a bounded register-shift window for `UnifiedMdi` in calibrated physical `T = 1.0`
-    /// nats (`INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+    /// nats (`INV-W25-UMDI-BOLTZMANN-BETA1-3`, `INV-W26-DURBIN-FORWARD-LSE-1`).
     ///
     /// Preserves `half_window` from [`IndelRegisterPolicy`] while enforcing exact thermodynamic
     /// inverse temperature `beta = 1.0 nat^-1` (`PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS`), so
     /// legacy `.pvvep` headers storing `indel_reg_beta = 0.5` remain cleanly loadable without
-    /// introducing a non-physical `beta_eff = 0.5 / sigma_cal_ref` into `UnifiedMdi`.
+    /// introducing a non-physical `beta_eff != 1.0` into `UnifiedMdi`.
     #[inline]
     #[must_use]
     pub fn from_policy_physical_nats(policy: IndelRegisterPolicy) -> Self {
@@ -170,10 +153,7 @@ impl RegisterShiftWindow {
             reason = "PVVEP07_MAX_INDEL_REG_HALF_WIN (16) fits losslessly in u8"
         )]
         let hw = usize::from(half_window).min(PVVEP07_MAX_INDEL_REG_HALF_WIN) as u8;
-        Self {
-            half_window: hw,
-            beta: PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
-        }
+        Self { half_window: hw }
     }
 
     #[inline]
@@ -182,10 +162,11 @@ impl RegisterShiftWindow {
         self.half_window
     }
 
+    /// Exact physical inverse temperature (`1.0 nat^-1`).
     #[inline]
     #[must_use]
     pub const fn beta(self) -> f64 {
-        self.beta
+        PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS
     }
 
     #[inline]
@@ -200,25 +181,37 @@ impl RegisterShiftWindow {
         self.half_window as isize
     }
 
-    /// Computes stabilized Boltzmann log-mean-exp `(1 / beta) * log(mean_k exp(beta * s_k))`.
+    /// Computes exact stabilized Durbin (1998) Profile-HMM Forward `log_sum_exp`:
+    /// `ln(sum_{k=1..K} exp(s_k)) = m_max + ln(sum_{k=1..K} exp(s_k - m_max))`
+    /// at exact physical inverse temperature `beta = 1.0 nat^-1` (zero `/ K` division).
+    ///
+    /// Edge-case guarantees:
+    /// - Empty slice returns `0.0`.
+    /// - Singleton slice returns `cand_scores[0]` with exact `0 ULP` identity.
+    /// - Any `NaN` propagates `NaN`; all `-Inf` returns `-Inf`; any `+Inf` (no `NaN`) returns `+Inf`.
     #[must_use]
     pub fn marginalize_f64(self, cand_scores: &[f64]) -> f64 {
-        if cand_scores.is_empty() {
-            return 0.0;
-        }
-        let mut m_max = f64::NEG_INFINITY;
-        for &s in cand_scores {
-            let scaled = self.beta * s;
-            if scaled > m_max {
-                m_max = scaled;
+        let _ = self;
+        match cand_scores {
+            [] => 0.0,
+            [only] => *only,
+            _ => {
+                let mut m_max = f64::NEG_INFINITY;
+                for &s in cand_scores {
+                    if s.is_nan() {
+                        return f64::NAN;
+                    }
+                    if s > m_max {
+                        m_max = s;
+                    }
+                }
+                if !m_max.is_finite() {
+                    return m_max;
+                }
+                let sum_exp: f64 = cand_scores.iter().map(|&s| (s - m_max).exp()).sum();
+                m_max + sum_exp.ln()
             }
         }
-        let sum_exp: f64 = cand_scores
-            .iter()
-            .map(|&s| (self.beta * s - m_max).exp())
-            .sum();
-        let mean_exp = sum_exp / (cand_scores.len() as f64);
-        (m_max + mean_exp.ln()) / self.beta
     }
 }
 
@@ -378,23 +371,6 @@ impl UnifiedMdiTowerCtx<'_> {
     #[inline]
     fn inv_potts_temp_f64(self) -> f64 {
         1.0_f64 / self.potts_temp
-    }
-}
-
-/// Legacy single-tower context for `S2` (`HybridS2` / `PurePotts`) indel scoring.
-#[derive(Copy, Clone)]
-struct S2TowerSpanCtx<'a> {
-    tower: &'a Pvvep07TowerOutput,
-    sigma: f32,
-    rms_min_scale: f32,
-    site_weights: &'a [f32],
-    wt_aa_u8: &'a [u8],
-}
-
-impl S2TowerSpanCtx<'_> {
-    #[inline]
-    fn inv_sigma_f64(self) -> f64 {
-        1.0_f64 / f64::from(self.sigma.max(self.rms_min_scale))
     }
 }
 
@@ -822,6 +798,33 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     }
 
     #[inline]
+    fn has_neural_evidence(&self, lo: usize, hi: usize) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        if let Some(slot) = &self.s3d
+            && slot.ctx.site_weights[lo..hi].iter().any(|&w| w != 0.0)
+        {
+            return true;
+        }
+        if let Some(slot) = &self.evo
+            && slot.ctx.site_weights[lo..hi].iter().any(|&w| w != 0.0)
+        {
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn has_phys3d_evidence(&self, lo: usize, hi: usize) -> bool {
+        if lo >= hi {
+            return false;
+        }
+        self.phys3d
+            .is_some_and(|p3d| p3d.alpha_3d[lo..hi].iter().any(|&w| w != 0.0))
+    }
+
+    #[inline]
     fn eval_sub_nats(&self, pos: usize, alt_aa: usize) -> f64 {
         let mut sc = 0.0_f64;
         if let Some(slot) = &self.s3d {
@@ -903,6 +906,13 @@ fn score_unified_mdi_deletion_marginalized_nats(
     window: RegisterShiftWindow,
 ) -> f64 {
     let l = wt_aa_u8.len();
+    let r = usize::from(window.half_window());
+    let lo_neural = span0.start().saturating_sub(r);
+    let lo_phys3d = span0.start().saturating_sub(r + 1);
+    let hi = (span0.end() + r + 1).min(l);
+    if !views.has_neural_evidence(lo_neural, hi) && !views.has_phys3d_evidence(lo_phys3d, hi) {
+        return 0.0;
+    }
     let radius = window.radius_isize();
     let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
@@ -928,6 +938,12 @@ fn score_unified_mdi_insertion_marginalized_nats(
     window: RegisterShiftWindow,
 ) -> f64 {
     let l = wt_aa_u8.len();
+    let r = usize::from(window.half_window());
+    let lo = ds0.saturating_sub(r + 1);
+    let hi = (ds0 + r + 1).min(l);
+    if !views.has_neural_evidence(lo, hi) && !views.has_phys3d_evidence(lo, hi) {
+        return 0.0;
+    }
     let ins_len = ins_ascii.len();
     let radius = window.radius_isize();
     let mut_aa_at = |idx: usize| -> u8 {
@@ -1052,340 +1068,9 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
     free_energy_nats / views.sigma_cal_ref_eff
 }
 
-// ============================================================================
-// Legacy S2 Indel Scorer (Retained Until Wave 3 `RM-185` Gate)
-// ============================================================================
-
-fn compute_hopfield_s_tot_f64(hop: &HopfieldGlobalMode, wt_aa_u8: &[u8]) -> Vec<f64> {
-    let r = hop.rank;
-    let mut s_tot = vec![0.0_f64; r];
-    for i in 0..hop.seq_len {
-        let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
-        if usize::from(wt_i) >= NUM_AA_CHANNELS {
-            continue;
-        }
-        let base = (i * NUM_AA_CHANNELS + usize::from(wt_i)) * r;
-        for m in 0..r {
-            s_tot[m] += f64::from(hop.w[base + m]);
-        }
-    }
-    s_tot
-}
-
-fn score_tower_deletion_span_s2_f64(
-    ctx: S2TowerSpanCtx<'_>,
-    hop_s_tot: Option<&[f64]>,
-    span: IndelSpan,
-) -> f64 {
-    let tower = ctx.tower;
-    let seq_len = tower.seq_len;
-    let k = tower.k_neighbors;
-    let inv_sigma = ctx.inv_sigma_f64();
-    let ds = span.start();
-    let de = span.end().min(seq_len);
-    let mut del_hmm_ll = 0.0_f64;
-    let mut potts_e_sum = 0.0_f64;
-    let mut internal_j_sum = 0.0_f64;
-
-    for i in ds..de {
-        let w_i = f64::from(ctx.site_weights[i]);
-        if w_i != 0.0_f64 {
-            let hmm_logit = if i == ds {
-                f64::from(tower.indel_hmm_logits[i][0])
-            } else {
-                f64::from(tower.indel_hmm_logits[i][1])
-            };
-            del_hmm_ll += w_i * log_sigmoid_f64(hmm_logit);
-        }
-
-        let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
-        if usize::from(wt_i) >= NUM_AA_CHANNELS {
-            continue;
-        }
-        let wi = usize::from(wt_i);
-        potts_e_sum += w_i * f64::from(tower.h_i[i][wi]);
-        let row_e = i * k;
-        for s in 0..k {
-            if !tower.graph.edge_mask[row_e + s] {
-                continue;
-            }
-            let j = tower.graph.nbr_idx[row_e + s] as usize;
-            if j >= seq_len {
-                continue;
-            }
-            let wt_j = ctx.wt_aa_u8.get(j).copied().unwrap_or(20);
-            if usize::from(wt_j) >= NUM_AA_CHANNELS {
-                continue;
-            }
-            let j_val = f64::from(tower.j_ij[(row_e + s) * 400 + wi * 20 + usize::from(wt_j)]);
-            if j >= ds && j < de {
-                let w_ij = f64::midpoint(w_i, f64::from(ctx.site_weights[j]));
-                potts_e_sum += w_ij * j_val;
-                internal_j_sum += w_ij * j_val;
-            } else {
-                potts_e_sum += w_i * j_val;
-            }
-        }
-    }
-
-    if de < seq_len {
-        let w_e = f64::from(ctx.site_weights[de]);
-        if w_e != 0.0_f64 {
-            del_hmm_ll += w_e * log_sigmoid_f64(-f64::from(tower.indel_hmm_logits[de][1]));
-        }
-    }
-
-    let mut hop_rem = 0.0_f64;
-    if let (Some(hop), Some(s_tot)) = (&tower.hopfield, hop_s_tot) {
-        let r = hop.rank;
-        for (m, &s_m) in s_tot.iter().enumerate().take(r) {
-            let mut d_m = 0.0_f64;
-            let mut wd_m = 0.0_f64;
-            let mut qw_m = 0.0_f64;
-            for i in ds..de {
-                let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
-                if usize::from(wt_i) >= NUM_AA_CHANNELS {
-                    continue;
-                }
-                let wi = f64::from(hop.w[(i * NUM_AA_CHANNELS + usize::from(wt_i)) * r + m]);
-                let sw = f64::from(ctx.site_weights[i]);
-                d_m += wi;
-                wd_m += sw * wi;
-                qw_m += sw * wi * wi;
-            }
-            hop_rem +=
-                f64::from(hop.gamma_eff[m]) * (wd_m * s_m - 0.5_f64 * wd_m * d_m - 0.5_f64 * qw_m);
-        }
-    }
-
-    del_hmm_ll - (potts_e_sum - 0.5_f64 * internal_j_sum + hop_rem) * inv_sigma
-}
-
-fn score_tower_insertion_span_s2_f64(
-    ctx: S2TowerSpanCtx<'_>,
-    cond_logits: &[[f32; NUM_AA_CHANNELS]],
-    prefix: usize,
-    ins_aa: &[u8],
-) -> f64 {
-    let tower = ctx.tower;
-    let l = tower.seq_len;
-    let ins_len = ins_aa.len();
-    if l == 0 || ins_len == 0 {
-        return 0.0;
-    }
-    let left = prefix.saturating_sub(1).min(l - 1);
-    let right = prefix.min(l - 1);
-    let w_junc = f64::midpoint(
-        f64::from(ctx.site_weights[left]),
-        f64::from(ctx.site_weights[right]),
-    );
-    if w_junc == 0.0_f64 {
-        return 0.0;
-    }
-
-    let logit_mi = f64::from(tower.indel_hmm_logits[left][2]);
-    let logit_ii = f64::from(tower.indel_hmm_logits[left][3]);
-    let trans_ll = log_sigmoid_f64(logit_mi)
-        + ((ins_len - 1) as f64) * log_sigmoid_f64(logit_ii)
-        + log_sigmoid_f64(-logit_ii);
-
-    let log_probs = log_softmax_20_f64(&tower.ins_aa_logits[left]);
-    let log_num_aa = (NUM_AA_CHANNELS as f64).ln();
-    let mut emit_ll = 0.0_f64;
-    for &a_u8 in ins_aa {
-        let a = usize::from(a_u8);
-        if a < NUM_AA_CHANNELS {
-            emit_ll += log_probs[a] + log_num_aa;
-        }
-    }
-
-    let wt_left = usize::from(ctx.wt_aa_u8.get(left).copied().unwrap_or(20));
-    let e_left = if wt_left < NUM_AA_CHANNELS {
-        f64::from(cond_logits[left][wt_left])
-    } else {
-        0.0_f64
-    };
-    let e_right = if right == left {
-        e_left
-    } else {
-        let wt_right = usize::from(ctx.wt_aa_u8.get(right).copied().unwrap_or(20));
-        if wt_right < NUM_AA_CHANNELS {
-            f64::from(cond_logits[right][wt_right])
-        } else {
-            0.0_f64
-        }
-    };
-    let e_junc_norm = f64::midpoint(e_left, e_right) * ctx.inv_sigma_f64();
-    w_junc * (trans_ll + emit_ll - e_junc_norm)
-}
-
-struct S2FusedIndelCaches {
-    s3d_hop_s: Option<Vec<f64>>,
-    evo_hop_s: Option<Vec<f64>>,
-    s3d_cond: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
-    evo_cond: Option<Vec<[f32; NUM_AA_CHANNELS]>>,
-}
-
-impl S2FusedIndelCaches {
-    fn build(fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], need_ins: bool) -> Self {
-        Self {
-            s3d_hop_s: fused
-                .struct3d
-                .as_ref()
-                .and_then(|t| t.hopfield.as_ref())
-                .map(|h| compute_hopfield_s_tot_f64(h, wt_aa_u8)),
-            evo_hop_s: fused
-                .evo
-                .as_ref()
-                .and_then(|t| t.hopfield.as_ref())
-                .map(|h| compute_hopfield_s_tot_f64(h, wt_aa_u8)),
-            s3d_cond: need_ins
-                .then(|| {
-                    fused
-                        .struct3d
-                        .as_ref()
-                        .map(|t| compute_pvvep07_tower_cond_logits(t, wt_aa_u8))
-                })
-                .flatten(),
-            evo_cond: need_ins
-                .then(|| {
-                    fused
-                        .evo
-                        .as_ref()
-                        .map(|t| compute_pvvep07_tower_cond_logits(t, wt_aa_u8))
-                })
-                .flatten(),
-        }
-    }
-
-    fn eval_del(&self, fused: &Pvvep07FusedOutput, wt_aa_u8: &[u8], span: IndelSpan) -> f64 {
-        let mut sc = 0.0_f64;
-        if let (Some(tower), Some(sigma)) = (&fused.struct3d, fused.sigma_3d) {
-            let ctx = S2TowerSpanCtx {
-                tower,
-                sigma,
-                rms_min_scale: fused.rms_min_scale,
-                site_weights: &fused.alpha_3d,
-                wt_aa_u8,
-            };
-            sc += score_tower_deletion_span_s2_f64(ctx, self.s3d_hop_s.as_deref(), span);
-        }
-        if let (Some(tower), Some(sigma)) = (&fused.evo, fused.sigma_evo) {
-            let ctx = S2TowerSpanCtx {
-                tower,
-                sigma,
-                rms_min_scale: fused.rms_min_scale,
-                site_weights: &fused.beta_evo,
-                wt_aa_u8,
-            };
-            sc += score_tower_deletion_span_s2_f64(ctx, self.evo_hop_s.as_deref(), span);
-        }
-        sc
-    }
-
-    fn eval_ins(
-        &self,
-        fused: &Pvvep07FusedOutput,
-        wt_aa_u8: &[u8],
-        pref: usize,
-        ins_slice: &[u8],
-    ) -> f64 {
-        let mut sc = 0.0_f64;
-        if let (Some(tower), Some(cond), Some(sigma)) =
-            (&fused.struct3d, self.s3d_cond.as_deref(), fused.sigma_3d)
-        {
-            let ctx = S2TowerSpanCtx {
-                tower,
-                sigma,
-                rms_min_scale: fused.rms_min_scale,
-                site_weights: &fused.alpha_3d,
-                wt_aa_u8,
-            };
-            sc += score_tower_insertion_span_s2_f64(ctx, cond, pref, ins_slice);
-        }
-        if let (Some(tower), Some(cond), Some(sigma)) =
-            (&fused.evo, self.evo_cond.as_deref(), fused.sigma_evo)
-        {
-            let ctx = S2TowerSpanCtx {
-                tower,
-                sigma,
-                rms_min_scale: fused.rms_min_scale,
-                site_weights: &fused.beta_evo,
-                wt_aa_u8,
-            };
-            sc += score_tower_insertion_span_s2_f64(ctx, cond, pref, ins_slice);
-        }
-        sc
-    }
-}
-
-fn score_s2_deletion_marginalized(
-    fused: &Pvvep07FusedOutput,
-    caches: &S2FusedIndelCaches,
-    wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
-    span0: IndelSpan,
-    window: RegisterShiftWindow,
-) -> f64 {
-    let l = fused.seq_len;
-    let radius = window.radius_isize();
-    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
-    let mut n_cands = 0usize;
-    for delta in -radius..=radius {
-        let Some(shifted) = span0.shifted(delta, l) else {
-            continue;
-        };
-        let sub_cost = deletion_register_shift_sub_cost_with(wt_aa_u8, span0, delta, |pos, alt| {
-            f64::from(single_delta_e[pos][alt])
-        });
-        cand_scores[n_cands] = caches.eval_del(fused, wt_aa_u8, shifted) + sub_cost;
-        n_cands += 1;
-    }
-    window.marginalize_f64(&cand_scores[..n_cands])
-}
-
-fn score_s2_insertion_marginalized(
-    fused: &Pvvep07FusedOutput,
-    caches: &S2FusedIndelCaches,
-    wt_aa_u8: &[u8],
-    single_delta_e: &[[f32; NUM_AA_CHANNELS]],
-    ds0: usize,
-    ins_aa: &[u8],
-    window: RegisterShiftWindow,
-) -> f64 {
-    let l = fused.seq_len;
-    let ins_len = ins_aa.len();
-    let radius = window.radius_isize();
-    let mut mut_aa = Vec::with_capacity(l + ins_len);
-    mut_aa.extend_from_slice(&wt_aa_u8[..ds0]);
-    mut_aa.extend_from_slice(ins_aa);
-    mut_aa.extend_from_slice(&wt_aa_u8[ds0..l]);
-
-    let mut cand_scores = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
-    let mut n_cands = 0usize;
-    for delta in -radius..=radius {
-        let Some(p) = ds0.checked_add_signed(delta) else {
-            continue;
-        };
-        if p > l {
-            continue;
-        }
-        let sub_cost = insertion_register_shift_sub_cost_with(
-            wt_aa_u8,
-            ds0,
-            ins_len,
-            delta,
-            |idx| mut_aa[idx],
-            |pos, alt| f64::from(single_delta_e[pos][alt]),
-        );
-        cand_scores[n_cands] =
-            caches.eval_ins(fused, wt_aa_u8, p, &mut_aa[p..p + ins_len]) + sub_cost;
-        n_cands += 1;
-    }
-    window.marginalize_f64(&cand_scores[..n_cands])
-}
-
-/// Full `S2` / `UnifiedMdi` thermodynamic indel scorer dispatching on `fused.default_indel_mode`.
+/// Evaluates a `PVVEP07` indel edit directly from WT and mutant ASCII sequences using the sole
+/// `UnifiedMdi` scoring engine (`INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`,
+/// `INV-W26-DURBIN-FORWARD-LSE-1`).
 #[must_use]
 pub fn score_pvvep07_indel_edit(
     fused: &Pvvep07FusedOutput,
@@ -1393,41 +1078,21 @@ pub fn score_pvvep07_indel_edit(
     wt_ascii: &[u8],
     mut_ascii: &[u8],
 ) -> f64 {
-    score_pvvep07_indel_edit_with_mode(
-        fused,
-        wt_aa_u8,
-        wt_ascii,
-        mut_ascii,
-        fused.default_indel_mode,
-    )
-}
-
-/// Explicit-mode variant of [`score_pvvep07_indel_edit`] allowing callers (such as `score-dms
-/// --vep-indel-mode`) to override the header's `default_indel_mode` cleanly.
-#[must_use]
-pub fn score_pvvep07_indel_edit_with_mode(
-    fused: &Pvvep07FusedOutput,
-    wt_aa_u8: &[u8],
-    wt_ascii: &[u8],
-    mut_ascii: &[u8],
-    mode: Pvvep07DefaultIndelMode,
-) -> f64 {
     let l = fused.seq_len;
     if l == 0 || wt_ascii.len() != l {
         return 0.0;
     }
     let (span, ins_slice) = IndelSpan::from_ascii_diff(wt_ascii, mut_ascii);
-    score_pvvep07_indel_edit_span_with_mode(
+    score_pvvep07_indel_edit_span_unified_mdi(
         fused,
         wt_aa_u8,
         (span.start(), span.end()),
         ins_slice,
-        mode,
     )
 }
 
-/// Evaluates an indel edit at an explicit 0-based `[ds0..de0)` WT deletion span with replacement
-/// ASCII residues `ins_ascii`, dispatching on `fused.default_indel_mode`.
+/// Evaluates a `PVVEP07` indel edit at an explicit 0-based `[ds0..de0)` WT deletion span with
+/// replacement ASCII residues `ins_ascii` using the sole `UnifiedMdi` scoring engine.
 #[must_use]
 pub fn score_pvvep07_indel_edit_span(
     fused: &Pvvep07FusedOutput,
@@ -1435,67 +1100,5 @@ pub fn score_pvvep07_indel_edit_span(
     del_span: (usize, usize),
     ins_ascii: &[u8],
 ) -> f64 {
-    score_pvvep07_indel_edit_span_with_mode(
-        fused,
-        wt_aa_u8,
-        del_span,
-        ins_ascii,
-        fused.default_indel_mode,
-    )
-}
-
-/// Explicit-mode variant of [`score_pvvep07_indel_edit_span`].
-#[must_use]
-pub fn score_pvvep07_indel_edit_span_with_mode(
-    fused: &Pvvep07FusedOutput,
-    wt_aa_u8: &[u8],
-    del_span: (usize, usize),
-    ins_ascii: &[u8],
-    mode: Pvvep07DefaultIndelMode,
-) -> f64 {
-    if mode == Pvvep07DefaultIndelMode::UnifiedMdi {
-        return score_pvvep07_indel_edit_span_unified_mdi(fused, wt_aa_u8, del_span, ins_ascii);
-    }
-    let l = fused.seq_len;
-    if l == 0 || wt_aa_u8.len() != l {
-        return 0.0;
-    }
-    let span = IndelSpan::new_clamped(del_span.0, del_span.1, l);
-    let ins_len = ins_ascii.len();
-    if span.is_empty() && ins_len == 0 {
-        return 0.0;
-    }
-    if span.is_equal_length_replacement(ins_len) {
-        return score_equal_length_replacement(fused, wt_aa_u8, span, ins_ascii);
-    }
-
-    let single_delta_e = &fused.fused_single_de;
-    let ins_aa: Vec<u8> = ins_ascii.iter().map(|&ch| ascii_to_aa_u8(ch)).collect();
-    let caches = S2FusedIndelCaches::build(fused, wt_aa_u8, ins_len > 0);
-    let window = RegisterShiftWindow::from_policy(fused.indel_reg_policy);
-
-    if window.is_disabled() || (!span.is_empty() && ins_len > 0) {
-        let mut sc = 0.0_f64;
-        if !span.is_empty() {
-            sc += caches.eval_del(fused, wt_aa_u8, span);
-        }
-        if ins_len > 0 {
-            sc += caches.eval_ins(fused, wt_aa_u8, span.start(), &ins_aa);
-        }
-        return sc;
-    }
-
-    if span.is_empty() {
-        score_s2_insertion_marginalized(
-            fused,
-            &caches,
-            wt_aa_u8,
-            single_delta_e,
-            span.start(),
-            &ins_aa,
-            window,
-        )
-    } else {
-        score_s2_deletion_marginalized(fused, &caches, wt_aa_u8, single_delta_e, span, window)
-    }
+    score_pvvep07_indel_edit_span_unified_mdi(fused, wt_aa_u8, del_span, ins_ascii)
 }

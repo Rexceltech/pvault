@@ -4,8 +4,8 @@
 
 use crate::{CliModelOverrides, ScoreDmsArgs};
 use pvault_query::dms_scoring::{
-    DmsScoreConfig, DmsScoringBackend, DmsScoringMode, DmsVaultBundle, VepIndelScoringMode,
-    VepModalityPolicy, run_dms_scoring_benchmark,
+    DmsScoreConfig, DmsScoringBackend, DmsScoringMode, DmsVaultBundle, VepModalityPolicy,
+    run_dms_scoring_benchmark,
 };
 use pvault_query::p3d_join::{
     P3dJoinIndex, P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar,
@@ -28,7 +28,6 @@ pub(crate) struct ScoreDmsPreflight {
     pub(crate) effective_pdb_dir: Option<PathBuf>,
     pub(crate) vep_bundle: ResolvedVepBundle,
     pub(crate) vep_modality: VepModalityPolicy,
-    pub(crate) vep_indel_mode: VepIndelScoringMode,
 }
 
 fn open_optional_vault(
@@ -204,10 +203,6 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
         );
     }
 
-    let vep_indel_mode = VepIndelScoringMode::resolve_for_model(
-        args.vep_indel_mode.map(Into::into),
-        vep_model.default_indel_mode(),
-    );
     Ok(ScoreDmsPreflight {
         mode,
         effective_msa_dir: (!vep_modality.is_force_3d_only())
@@ -221,7 +216,6 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
             .flatten(),
         vep_bundle,
         vep_modality,
-        vep_indel_mode,
     })
 }
 
@@ -273,7 +267,6 @@ fn open_dms_vault_bundle(
     let backend = DmsScoringBackend::NeuralPvvep {
         model,
         modality: pre.vep_modality,
-        indel_mode: Some(pre.vep_indel_mode),
     };
 
     let vaults = DmsVaultBundle {

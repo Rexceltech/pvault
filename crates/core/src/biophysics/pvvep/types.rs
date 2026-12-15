@@ -157,55 +157,11 @@ pub const PVVEP07_ENSEMBLE_MEAN_POTTS: u32 = 0;
 /// Canonical `PVVEP07` weight dtype tag (`0` = `FP32_BLIS`).
 pub const PVVEP07_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
 
-/// Wire tag for `default_indel_mode` (`[356..360)`): pure `S2` thermodynamic indels.
-pub const PVVEP07_DEFAULT_INDEL_MODE_PURE_POTTS: u32 = 0;
-/// Wire tag for `default_indel_mode` (`[356..360)`): `HybridS2` (`S2` + analytical Durbin/3D bits).
-pub const PVVEP07_DEFAULT_INDEL_MODE_HYBRID_S2: u32 = 1;
-/// Wire tag for `default_indel_mode` (`[356..360)`): `UnifiedMdi` (unified M/D/I + Potts log-odds, zero bolt-on analytical bits).
+/// Wire tag for `default_indel_mode` (`[356..360)`): `UnifiedMdi` (sole `PVVEP07` indel engine;
+/// legacy tags `0` = `PurePotts` and `1` = `HybridS2` are retired and rejected fail-closed).
 pub const PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI: u32 = 2;
 
-/// Closed 3-variant default indel scoring mode encoded in `PVVEP07` header `[356..360)` (`INV-V50-FORMAT-1`, `INV-V60-UNIFIED-SCALE-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Pvvep07DefaultIndelMode {
-    /// Pure `S2` thermodynamic Potts/Hopfield/HMM indels (zero analytical indel terms).
-    PurePotts = 0,
-    /// `HybridS2` (`S2` thermodynamic indels + full analytical Durbin/3D indel physics bits).
-    #[default]
-    HybridS2 = 1,
-    /// Unified `M/D/I` + Potts generative log-odds in `nats` (`0` bolt-on analytical bits).
-    #[serde(rename = "unified_mdi")]
-    UnifiedMdi = 2,
-}
-
-const _: () = assert!(core::mem::size_of::<Pvvep07DefaultIndelMode>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<Pvvep07DefaultIndelMode>>() == 1);
-
-impl Pvvep07DefaultIndelMode {
-    #[inline]
-    #[must_use]
-    pub const fn from_u32(raw: u32) -> Option<Self> {
-        match raw {
-            PVVEP07_DEFAULT_INDEL_MODE_PURE_POTTS => Some(Self::PurePotts),
-            PVVEP07_DEFAULT_INDEL_MODE_HYBRID_S2 => Some(Self::HybridS2),
-            PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI => Some(Self::UnifiedMdi),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_u32(self) -> u32 {
-        match self {
-            Self::PurePotts => PVVEP07_DEFAULT_INDEL_MODE_PURE_POTTS,
-            Self::HybridS2 => PVVEP07_DEFAULT_INDEL_MODE_HYBRID_S2,
-            Self::UnifiedMdi => PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI,
-        }
-    }
-}
-
-/// Default `PVVEP07` hierarchical 3-pillar fusion, targeted gating, & `S2` indel hyperparameters.
+/// Default `PVVEP07` hierarchical 3-pillar fusion, targeted gating, & `UnifiedMdi` indel hyperparameters.
 pub const PVVEP07_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
 pub const PVVEP07_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
 pub const PVVEP07_DEFAULT_RMS_EPS: f32 = 1.0e-6;
@@ -214,11 +170,11 @@ pub const PVVEP07_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
 pub const PVVEP07_DEFAULT_BOLTZ_WT_GAMMA0: f32 = 0.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_BETA: f32 = 0.5;
 /// Exact thermodynamic inverse temperature (`beta = 1.0 nat^-1`) enforced by `UnifiedMdi`
-/// Boltzmann register-shift marginalization over calibrated physical-nat candidate free energies
-/// (`INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+/// Durbin (1998) Forward `log_sum_exp` register-shift marginalization over calibrated physical-nat
+/// candidate free energies (`INV-W25-UMDI-BOLTZMANN-BETA1-3`, `INV-W26-DURBIN-FORWARD-LSE-1`).
 pub const PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS: f64 = 1.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_HALF_WIN: u8 = 3;
-/// Maximum allowed `S2` register shift half-window (`<= 16`).
+/// Maximum allowed `UnifiedMdi` register shift half-window (`<= 16`).
 pub const PVVEP07_MAX_INDEL_REG_HALF_WIN: usize = 16;
 
 /// Default `PVVEP07` `[332..360)` 3-pillar fusion & targeted gating hyperparameters.
@@ -389,17 +345,19 @@ impl CofactorPocketBits {
     }
 }
 
-/// Closed `S2` / `UnifiedMdi` thermodynamic indel register-shift policy (`INV-V40-INDEL-S2-6`,
-/// `INV-W25-UMDI-BOLTZMANN-BETA1-3`).
+/// Closed `UnifiedMdi` thermodynamic indel register-shift policy (`INV-W25-UMDI-BOLTZMANN-BETA1-3`,
+/// `INV-W26-DURBIN-FORWARD-LSE-1`).
 ///
-/// Legacy `S2` (`HybridS2` / `PurePotts`) marginalizes at header `beta`, whereas `UnifiedMdi`
-/// enforces exact thermodynamic `beta = 1.0 nat^-1` (`PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS`)
-/// in calibrated physical nats before dividing by `sigma_cal_ref_nats`, preserving binary load
-/// compatibility with existing `.pvvep` headers storing legacy `indel_reg_beta = 0.5`.
+/// `UnifiedMdi` unconditionally enforces exact Durbin (1998) Profile-HMM Forward `log_sum_exp`
+/// register marginalization at exact thermodynamic inverse temperature `beta = 1.0 nat^-1`
+/// (`PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS`) in calibrated physical nats before dividing by
+/// `sigma_cal_ref_nats`, while preserving binary load compatibility with existing `.pvvep` headers
+/// storing legacy `indel_reg_beta = 0.5`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum IndelRegisterPolicy {
-    /// Exact `(2 * half_window + 1)`-point Boltzmann log-mean-exp register marginalization
-    /// over shifts `δ ∈ [-half_window, +half_window]` at inverse temperature `beta > 0`.
+    /// Exact `(2 * half_window + 1)`-point Durbin Forward `log_sum_exp` register marginalization
+    /// over shifts `δ ∈ [-half_window, +half_window]` (header `beta` retained for wire roundtrip
+    /// fidelity; runtime enforces exact physical `beta = 1.0 nat^-1`).
     BoltzmannMarginalized { half_window: u8, beta: f64 },
 }
 

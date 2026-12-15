@@ -60,7 +60,6 @@ from vep_train.export_pvvep import (
     numpy_pvvep07_single_mutant_delta_e,
     numpy_pvvep07_tower_rms_scale,
     quarantine_struct3d_query_edges_numpy,
-    score_pvvep07_fused_indel_edit_s2_numpy,
     score_pvvep07_fused_indel_edit_unified_mdi_numpy,
 )
 from vep_train.features import ModalityDropoutConfig, TokenBatchConfig
@@ -712,25 +711,7 @@ def dump_pvvep07_golden_parity_fixture(
                 )
 
             def _score_default(fd: dict[str, Any], mut_seq_str: str) -> float:
-                if hdr.default_indel_mode == PVVEP07_INDEL_MODE_UNIFIED_MDI:
-                    return _score_umdi(fd, mut_seq_str, has_s3d=True, has_evo=True)
-                ds0, de0, ins_arr = _minimal_diff(mut_seq_str)
-                return score_pvvep07_fused_indel_edit_s2_numpy(
-                    wt_aa=aa_u8,
-                    del_start=ds0,
-                    del_end=de0,
-                    ins_aa=ins_arr,
-                    fused_single_de=fd["fused_single_de"],
-                    alpha_3d=fd["alpha_3d"],
-                    beta_evo=fd["beta_evo"],
-                    s3d_tower=_make_s3d_tower(fd),
-                    evo_tower=_make_evo_tower(fd),
-                    pillar_3d_nn_scale=fd["pillar_3d_nn_scale"],
-                    pillar_evo_nn_scale=fd["pillar_evo_nn_scale"],
-                    indel_reg_beta=hdr.indel_reg_beta,
-                    indel_reg_half_win=hdr.indel_reg_half_win,
-                    rms_min_scale=hdr.rms_min_scale,
-                )
+                return _score_umdi(fd, mut_seq_str, has_s3d=True, has_evo=True)
 
             indel_cases = [{"name": n, "mut_seq": ms, "score": _score_default(fused_dual, ms)} for n, ms in edits]
             umdi_cases = [

@@ -34,8 +34,6 @@ from .constants import (
     ModalityRegime,
     MsaDepthTier,
     NUM_AA_CHANNELS,
-    PVVEP07_INDEL_MODE_HYBRID_S2,
-    PVVEP07_INDEL_MODE_PURE_POTTS,
     PVVEP07_INDEL_MODE_UNIFIED_MDI,
     PVVEP07_MAGIC,
     PVVEP07_STRUCT3D_NODE_IN_DIM,
@@ -65,7 +63,6 @@ from .export_pvvep import (
     numpy_pvvep07_tower_rms_scale,
     numpy_single_mutant_delta_e,
     quarantine_struct3d_query_edges_numpy,
-    score_pvvep07_fused_indel_edit_s2_numpy,
     score_pvvep07_fused_indel_edit_unified_mdi_numpy,
 )
 from .features import (
@@ -1656,9 +1653,9 @@ def compute_dev_v2_stage1_gate(
 def _indel_mode_name(mode_u32: int) -> str:
     if int(mode_u32) == PVVEP07_INDEL_MODE_UNIFIED_MDI:
         return "unified_mdi"
-    if int(mode_u32) == PVVEP07_INDEL_MODE_PURE_POTTS:
-        return "pure_potts"
-    return "hybrid_s2"
+    raise ValueError(
+        f"Retired/unsupported PVVEP07 indel_mode={mode_u32} (only UnifiedMdi=2 is supported)"
+    )
 
 
 def _summary_quantiles_f64(values: list[float] | np.ndarray) -> dict[str, float | int | None]:
@@ -1722,23 +1719,12 @@ def _score_pvvep07_regime_edit_span(
     indel_reg_beta: float = 0.5,
     indel_reg_half_win: int = 3,
 ) -> float:
-    """Scores a single edit span on the unified `nats` scale under `UnifiedMdi` (or `S2` for legacy modes)."""
-    if int(indel_mode) == PVVEP07_INDEL_MODE_UNIFIED_MDI:
-        return score_pvvep07_fused_indel_edit_unified_mdi_numpy(
-            wt_aa=wt_aa,
-            del_start=del_start,
-            del_end=del_end,
-            ins_aa=ins_aa,
-            fused_single_de=fused_single_de,
-            alpha_3d=alpha_3d,
-            beta_evo=beta_evo,
-            s3d_tower=s3d_tower,
-            evo_tower=evo_tower,
-            indel_reg_beta=indel_reg_beta,
-            indel_reg_half_win=indel_reg_half_win,
-            rms_min_scale=rms_min_scale,
+    """Scores a single edit span on the unified `nats` scale under `UnifiedMdi` (sole `PVVEP07` indel engine)."""
+    if int(indel_mode) != PVVEP07_INDEL_MODE_UNIFIED_MDI:
+        raise ValueError(
+            f"Retired/unsupported PVVEP07 indel_mode={indel_mode} (only UnifiedMdi=2 is supported)"
         )
-    return score_pvvep07_fused_indel_edit_s2_numpy(
+    return score_pvvep07_fused_indel_edit_unified_mdi_numpy(
         wt_aa=wt_aa,
         del_start=del_start,
         del_end=del_end,
@@ -3531,7 +3517,7 @@ def _cli() -> None:
     parser.add_argument(
         "--indel-mode",
         default=None,
-        help="Override indel scoring mode (pure_potts | hybrid_s2 | unified_mdi | 0 | 1 | 2; default: binary header default_indel_mode)",
+        help="PVVEP07 indel scoring mode (unified_mdi | 2; legacy pure_potts/hybrid_s2 retired)",
     )
     parser.add_argument(
         "--drop-hopfield",

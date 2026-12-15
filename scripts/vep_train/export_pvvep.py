@@ -114,8 +114,6 @@ from .constants import (
     PVVEP07_FLAG_HAS_STRUCT3D,
     PVVEP07_HEADER_BYTES,
     PVVEP07_HEADER_RESERVED_BYTES,
-    PVVEP07_INDEL_MODE_HYBRID_S2,
-    PVVEP07_INDEL_MODE_PURE_POTTS,
     PVVEP07_INDEL_MODE_UNIFIED_MDI,
     PVVEP07_KNOWN_FLAGS_MASK,
     PVVEP07_MAGIC,
@@ -4575,7 +4573,7 @@ def export_pvvep02_binary(
 #              [344..348) fusion_phys_ddg_alpha: f32 (in [0, 1], default 0.0)
 #              [348..352) fusion_msa_ic_floor: f32 (in [0, 1], default 1.0)
 #              [352..356) fusion_afdb_pack_k: f32 (>= 0, default 0.0)
-#              [356..360) default_indel_mode: u32 (0=PurePotts, 1=HybridS2, 2=UnifiedMdi, >=3 fail-closed)
+#              [356..360) default_indel_mode: u32 (2=UnifiedMdi; legacy 0=PurePotts & 1=HybridS2 retired, fail-closed)
 #              [360..364) fusion_indel_phys3d_alpha: f32 (in [0, 2], default 0.0)
 #              [364..368) s3d_potts_temp: f32 (in (0, 10], 0.0 legacy -> 1.0)
 #              [368..372) evo_potts_temp: f32 (in (0, 10], 0.0 legacy -> 1.0)
@@ -4589,23 +4587,22 @@ def _parse_pvvep07_indel_mode(mode: int | str) -> int:
     if isinstance(mode, bool):
         raise ValueError(f"default_indel_mode must be int or str, got bool {mode!r}")
     if isinstance(mode, int):
-        if mode in (
-            PVVEP07_INDEL_MODE_PURE_POTTS,
-            PVVEP07_INDEL_MODE_HYBRID_S2,
-            PVVEP07_INDEL_MODE_UNIFIED_MDI,
-        ):
+        if mode == PVVEP07_INDEL_MODE_UNIFIED_MDI:
             return int(mode)
-        raise ValueError(f"Unsupported PVVEP07 default_indel_mode={mode} (expected 0, 1, or 2)")
+        if mode in (0, 1):
+            raise ValueError(
+                f"PVVEP07 default_indel_mode={mode} (legacy PurePotts/HybridS2) has been retired in favor of UnifiedMdi (2)"
+            )
+        raise ValueError(f"Unsupported PVVEP07 default_indel_mode={mode} (expected 2 / 'unified_mdi')")
     norm = str(mode).strip().lower().replace("_", "-")
-    if norm in ("pure-potts", "purepotts", "s2", "0"):
-        return PVVEP07_INDEL_MODE_PURE_POTTS
-    if norm in ("hybrid", "hybrid-s2", "hybrids2", "1"):
-        return PVVEP07_INDEL_MODE_HYBRID_S2
     if norm in ("unified-mdi", "unifiedmdi", "unified", "2"):
         return PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI
+    if norm in ("pure-potts", "purepotts", "s2", "0", "hybrid", "hybrid-s2", "hybrids2", "1"):
+        raise ValueError(
+            f"PVVEP07 default_indel_mode={mode!r} (legacy PurePotts/HybridS2) has been retired in favor of 'unified_mdi' (2)"
+        )
     raise ValueError(
-        f"Unsupported PVVEP07 default_indel_mode={mode!r} "
-        "(expected 'pure_potts', 'hybrid_s2', 'unified_mdi', or '0'/'1'/'2')"
+        f"Unsupported PVVEP07 default_indel_mode={mode!r} (expected 'unified_mdi' or '2')"
     )
 
 
@@ -5117,12 +5114,16 @@ class Pvvep07Header:
             raise ValueError(f"fusion_msa_ic_floor must be finite in [0, 1]: {hdr.fusion_msa_ic_floor}")
         if (not math.isfinite(hdr.fusion_afdb_pack_k)) or hdr.fusion_afdb_pack_k < 0.0:
             raise ValueError(f"fusion_afdb_pack_k must be finite >= 0: {hdr.fusion_afdb_pack_k}")
-        if hdr.default_indel_mode not in (
-            PVVEP07_INDEL_MODE_PURE_POTTS,
-            PVVEP07_INDEL_MODE_HYBRID_S2,
-            PVVEP07_INDEL_MODE_UNIFIED_MDI,
-        ):
-            raise ValueError(f"Invalid PVVEP07 default_indel_mode={hdr.default_indel_mode} (expected 0, 1, or 2)")
+        if hdr.default_indel_mode != PVVEP07_INDEL_MODE_UNIFIED_MDI:
+            if hdr.default_indel_mode in (0, 1):
+                raise ValueError(
+                    f"Retired PVVEP07 default_indel_mode={hdr.default_indel_mode} "
+                    "(legacy PurePotts/HybridS2 retired in favor of UnifiedMdi=2)"
+                )
+            raise ValueError(
+                f"Invalid PVVEP07 default_indel_mode={hdr.default_indel_mode} "
+                "(expected 2=UnifiedMdi; legacy 0/1 retired)"
+            )
         if (not math.isfinite(hdr.fusion_indel_phys3d_alpha)) or not (0.0 <= hdr.fusion_indel_phys3d_alpha <= 2.0):
             raise ValueError(f"fusion_indel_phys3d_alpha must be finite in [0, 2]: {hdr.fusion_indel_phys3d_alpha}")
         if (not math.isfinite(hdr.s3d_potts_temp)) or not (0.0 < hdr.s3d_potts_temp <= PVVEP07_MAX_POTTS_TEMP):
@@ -6543,409 +6544,6 @@ def _log_softmax_20_f64(logits: np.ndarray) -> np.ndarray:
     return x - (m + math.log(float(np.sum(np.exp(x - m)))))
 
 
-def _score_pvvep04_tower_deletion_span(
-    h_i: np.ndarray,
-    j_ij: np.ndarray,
-    nbr_idx: np.ndarray,
-    edge_mask: np.ndarray,
-    indel_hmm_logits: np.ndarray,
-    site_weights: np.ndarray,
-    wt_aa: np.ndarray,
-    sigma: float,
-    del_s: int,
-    del_e: int,
-    *,
-    hopfield_w: np.ndarray | None = None,
-    hopfield_gamma_eff: np.ndarray | None = None,
-    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
-) -> float:
-    """S2 exact weighted deletion span score with D->M close & exact O(|D|*R) Hopfield span removal."""
-    seq_len = int(h_i.shape[0])
-    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-    del_hmm_ll = 0.0
-    potts_e_sum = 0.0
-    internal_j_sum = 0.0
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    em = np.asarray(edge_mask, dtype=np.bool_)
-    nbr = np.asarray(nbr_idx, dtype=np.int64)
-
-    for i in range(del_s, del_e):
-        w_i = float(site_weights[i])
-        if w_i != 0.0:
-            hmm_logit = float(indel_hmm_logits[i, 0 if i == del_s else 1])
-            del_hmm_ll += w_i * _log_sigmoid_f64(hmm_logit)
-        wi = int(wt[i])
-        if wi < 0 or wi >= NUM_AA_CHANNELS:
-            continue
-        potts_e_sum += w_i * float(h_i[i, wi])
-        for s in range(nbr.shape[1]):
-            if not em[i, s]:
-                continue
-            j = int(nbr[i, s])
-            if j < 0 or j >= seq_len:
-                continue
-            wj = int(wt[j])
-            if wj < 0 or wj >= NUM_AA_CHANNELS:
-                continue
-            j_val = float(j_ij[i, s, wi, wj])
-            if del_s <= j < del_e:
-                w_ij = 0.5 * (w_i + float(site_weights[j]))
-                potts_e_sum += w_ij * j_val
-                internal_j_sum += w_ij * j_val
-            else:
-                potts_e_sum += w_i * j_val
-
-    # Exact D->M close term when deletion ends before C-terminus
-    if del_e < seq_len:
-        w_e = float(site_weights[del_e])
-        if w_e != 0.0:
-            del_hmm_ll += w_e * _log_sigmoid_f64(-float(indel_hmm_logits[del_e, 1]))
-
-    # Exact O(|D|*R) weighted Global Hopfield span removal (`INV-V40-HOPFIELD-GAUGE-5`)
-    hop_rem = 0.0
-    if hopfield_w is not None and hopfield_gamma_eff is not None:
-        w64 = np.asarray(hopfield_w, dtype=np.float64)
-        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
-        valid_all = (wt >= 0) & (wt < NUM_AA_CHANNELS)
-        safe_all = np.where(valid_all, wt, 0)
-        wx_all = w64[np.arange(seq_len), safe_all, :] * valid_all[:, None].astype(np.float64)  # [L, R]
-        s_m = wx_all.sum(axis=0)  # [R]
-        d_slice = wx_all[del_s:del_e]  # [|D|, R]
-        sw_d = np.asarray(site_weights[del_s:del_e], dtype=np.float64)[:, None]  # [|D|, 1]
-        d_m = d_slice.sum(axis=0)
-        wd_m = (sw_d * d_slice).sum(axis=0)
-        qw_m = (sw_d * d_slice * d_slice).sum(axis=0)
-        hop_rem = float(np.sum(g64 * (wd_m * s_m - 0.5 * wd_m * d_m - 0.5 * qw_m)))
-
-    return float(del_hmm_ll - (potts_e_sum - 0.5 * internal_j_sum + hop_rem) * inv_sigma)
-
-
-def _score_pvvep04_tower_insertion_span(
-    cond_logits: np.ndarray,
-    indel_hmm_logits: np.ndarray,
-    ins_aa_logits: np.ndarray,
-    site_weights: np.ndarray,
-    wt_aa: np.ndarray,
-    sigma: float,
-    prefix: int,
-    ins_aa: np.ndarray,
-    *,
-    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
-) -> float:
-    """S2 insertion span score with exact zero-sum centered insertion log-odds & junction WT energy."""
-    seq_len = int(cond_logits.shape[0])
-    ins_len = int(len(ins_aa))
-    if seq_len == 0 or ins_len == 0:
-        return 0.0
-    left = min(max(prefix - 1, 0), seq_len - 1)
-    right = min(prefix, seq_len - 1)
-    w_junc = 0.5 * (float(site_weights[left]) + float(site_weights[right]))
-    if w_junc == 0.0:
-        return 0.0
-
-    logit_mi = float(indel_hmm_logits[left, 2])
-    logit_ii = float(indel_hmm_logits[left, 3])
-    trans_ll = (
-        _log_sigmoid_f64(logit_mi)
-        + float(ins_len - 1) * _log_sigmoid_f64(logit_ii)
-        + _log_sigmoid_f64(-logit_ii)
-    )
-    log_probs = _log_softmax_20_f64(ins_aa_logits[left])
-    log_num_aa = math.log(float(NUM_AA_CHANNELS))
-    emit_ll = 0.0
-    for a_raw in ins_aa:
-        a = int(a_raw)
-        if 0 <= a < NUM_AA_CHANNELS:
-            emit_ll += float(log_probs[a]) + log_num_aa
-
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    e_left = float(cond_logits[left, int(wt[left])]) if 0 <= int(wt[left]) < NUM_AA_CHANNELS else 0.0
-    e_right = (
-        e_left
-        if right == left
-        else (float(cond_logits[right, int(wt[right])]) if 0 <= int(wt[right]) < NUM_AA_CHANNELS else 0.0)
-    )
-    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-    e_junc_norm = 0.5 * (e_left + e_right) * inv_sigma
-    return float(w_junc * (trans_ll + emit_ll - e_junc_norm))
-
-
-def score_pvvep07_indel_edit_numpy(
-    *,
-    wt_aa: np.ndarray,  # [L] int
-    del_start: int,
-    del_end: int,
-    ins_aa: np.ndarray,  # [M] int
-    h_i: np.ndarray,  # [L, 20]
-    j_ij: np.ndarray,  # [L, K, 20, 20]
-    nbr_idx: np.ndarray,  # [L, K]
-    edge_mask: np.ndarray,  # [L, K] bool
-    indel_hmm_logits: np.ndarray,  # [L, 4]
-    ins_aa_logits: np.ndarray,  # [L, 20]
-    sigma: float,
-    site_weights: np.ndarray | None = None,
-    hopfield_w: np.ndarray | None = None,
-    hopfield_gamma_eff: np.ndarray | None = None,
-    indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
-    indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
-    register_sub_de: np.ndarray | None = None,  # optional pre-weighted fused_single_de [L, 20]
-    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
-) -> float:
-    """S2 exact thermodynamic single-tower indel scorer (`INV-V40-INDEL-S2-6` / `INV-V50-FUSION-3`).
-
-    Guarantees:
-    - Exact `0.0` for WT no-op edits.
-    - Equal-length edits sum exact per-site `_reg_sub_cost` + midpoint-weighted Potts/Hopfield epistasis matching Rust `score_pvvep07_multi_mutant`.
-    - Bounded 7-pt Boltzmann register log-mean-exp (`min S(δ) <= S_S2 <= max S(δ)`) for pure deletions & insertions.
-    - Includes `D->M` close, zero-sum centered insertion log-odds, and exact weighted Hopfield span removal.
-    - When `register_sub_de` is supplied (e.g. `fused_single_de`), equal-length and register-shift substitution costs use it directly.
-    """
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    ins = np.asarray(ins_aa, dtype=np.int64)
-    seq_len = int(len(wt))
-    ds0 = max(min(int(del_start), seq_len), 0)
-    de0 = max(min(int(del_end), seq_len), ds0)
-    del_len = de0 - ds0
-    ins_len = int(len(ins))
-
-    if del_len == ins_len and (del_len == 0 or np.array_equal(wt[ds0:de0], ins)):
-        return 0.0
-
-    sw = np.ones(seq_len, dtype=np.float64) if site_weights is None else np.asarray(site_weights, dtype=np.float64)
-    cond, de_mat = numpy_pvvep07_single_mutant_delta_e(
-        h_i, j_ij, nbr_idx, edge_mask, wt, hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff
-    )
-    inv_sigma = 1.0 / max(float(sigma), float(rms_min_scale))
-
-    def _reg_sub_cost(pos: int, alt_aa: int) -> float:
-        if register_sub_de is not None:
-            return float(register_sub_de[pos, alt_aa])
-        return float(sw[pos]) * float(de_mat[pos, alt_aa]) * inv_sigma
-
-    if del_len == ins_len:
-        muts = [
-            (ds0 + t, int(ins[t]))
-            for t in range(del_len)
-            if 0 <= int(ins[t]) < NUM_AA_CHANNELS
-            and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS
-            and int(ins[t]) != int(wt[ds0 + t])
-        ]
-        if not muts:
-            return 0.0
-        total = sum(_reg_sub_cost(p, alt) for p, alt in muts)
-        if len(muts) >= 2:
-            total += _numpy_pvvep07_tower_multi_epistasis(
-                j_ij,
-                nbr_idx,
-                edge_mask,
-                sigma,
-                rms_min_scale,
-                sw,
-                wt,
-                muts,
-                hopfield_w=hopfield_w,
-                hopfield_gamma_eff=hopfield_gamma_eff,
-            )
-        return float(total)
-
-    def _eval_del(ds: int, de: int) -> float:
-        return _score_pvvep04_tower_deletion_span(
-            h_i,
-            j_ij,
-            nbr_idx,
-            edge_mask,
-            indel_hmm_logits,
-            sw,
-            wt,
-            sigma,
-            ds,
-            de,
-            hopfield_w=hopfield_w,
-            hopfield_gamma_eff=hopfield_gamma_eff,
-            rms_min_scale=rms_min_scale,
-        )
-
-    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
-        return _score_pvvep04_tower_insertion_span(
-            cond,
-            indel_hmm_logits,
-            ins_aa_logits,
-            sw,
-            wt,
-            sigma,
-            pref,
-            ins_slice,
-            rms_min_scale=rms_min_scale,
-        )
-
-    radius = max(int(indel_reg_half_win), 0)
-    beta = float(indel_reg_beta)
-    if radius <= 0 or (del_len > 0 and ins_len > 0):
-        sc = 0.0
-        if del_len > 0:
-            sc += _eval_del(ds0, de0)
-        if ins_len > 0:
-            sc += _eval_ins(ds0, ins)
-        return float(sc)
-
-    cand_scores: list[float] = []
-    if del_len > 0 and ins_len == 0:
-        for delta in range(-radius, radius + 1):
-            ds = ds0 + delta
-            de = de0 + delta
-            if ds < 0 or de > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(wt[de0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += _reg_sub_cost(pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_aa = int(wt[ds0 - k_sh + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += _reg_sub_cost(pos, alt_aa)
-            cand_scores.append(_eval_del(ds, de) + sub_cost)
-    elif ins_len > 0 and del_len == 0:
-        mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
-        for delta in range(-radius, radius + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(mut_seq[ds0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += _reg_sub_cost(pos, alt_aa)
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += _reg_sub_cost(pos, alt_aa)
-            ins_slice = mut_seq[p : p + ins_len]
-            cand_scores.append(_eval_ins(p, ins_slice) + sub_cost)
-
-    if not cand_scores:
-        return 0.0
-    arr = np.asarray(cand_scores, dtype=np.float64)
-    scaled = beta * arr
-    m_max = float(np.max(scaled))
-    # Log-mean-exp guarantees strict boundedness: min(arr) <= S_S2 <= max(arr)
-    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
-
-
-_LOG_UNIF_20_F64: float = -math.log(float(NUM_AA_CHANNELS))
-
-
-def _clamped_sigmoid_f64(logit: float, eps: float = PVVEP07_UNIFIED_MDI_PROB_EPS) -> float:
-    x = float(logit)
-    if not math.isfinite(x):
-        p = 0.5
-    elif x >= 0.0:
-        p = 1.0 / (1.0 + math.exp(-x))
-    else:
-        ex = math.exp(x)
-        p = ex / (1.0 + ex)
-    return min(max(p, float(eps)), 1.0 - float(eps))
-
-
-def _potts_wt_margin_f64(cond_row: np.ndarray, wt_i: int, inv_sigma: float) -> float:
-    """Unsaturated zero-sum Potts WT margin `(cond[wt_i] - mean_20(cond)) / sigma_T` in fp64 `nats`."""
-    if wt_i < 0 or wt_i >= NUM_AA_CHANNELS:
-        return 0.0
-    row = np.asarray(cond_row, dtype=np.float64)
-    if not np.all(np.isfinite(row)):
-        return 0.0
-    return float((float(row[wt_i]) - float(np.mean(row))) * inv_sigma)
-
-
-def _eval_boltzmann_register_shift_lme_f64(
-    *,
-    wt: np.ndarray,
-    ds0: int,
-    de0: int,
-    ins: np.ndarray,
-    eval_del: Any,
-    eval_ins: Any,
-    sub_cost_fn: Any,
-    indel_reg_beta: float,
-    indel_reg_half_win: int,
-) -> float:
-    """Exact Boltzmann register-shift log-mean-exp marginalization for pure deletions & pure insertions."""
-    seq_len = int(len(wt))
-    del_len = de0 - ds0
-    ins_len = int(len(ins))
-    radius = max(int(indel_reg_half_win), 0)
-    beta = float(indel_reg_beta)
-    if radius <= 0 or (del_len > 0 and ins_len > 0):
-        sc = 0.0
-        if del_len > 0:
-            sc += float(eval_del(ds0, de0))
-        if ins_len > 0:
-            sc += float(eval_ins(ds0, ins))
-        return float(sc)
-
-    cand_scores: list[float] = []
-    if del_len > 0 and ins_len == 0:
-        for delta in range(-radius, radius + 1):
-            ds = ds0 + delta
-            de = de0 + delta
-            if ds < 0 or de > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(wt[de0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sub_cost_fn(pos, alt_aa))
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_aa = int(wt[ds0 - k_sh + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sub_cost_fn(pos, alt_aa))
-            cand_scores.append(float(eval_del(ds, de)) + sub_cost)
-    elif ins_len > 0 and del_len == 0:
-        mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
-        for delta in range(-radius, radius + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(mut_seq[ds0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sub_cost_fn(pos, alt_aa))
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(sub_cost_fn(pos, alt_aa))
-            ins_slice = mut_seq[p : p + ins_len]
-            cand_scores.append(float(eval_ins(p, ins_slice)) + sub_cost)
-
-    if not cand_scores:
-        return 0.0
-    arr = np.asarray(cand_scores, dtype=np.float64)
-    scaled = beta * arr
-    m_max = float(np.max(scaled))
-    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
-
-
 def _score_pvvep07_tower_deletion_span_unified_mdi(
     cond_logits: np.ndarray,
     j_ij: np.ndarray,
@@ -7134,196 +6732,6 @@ def score_pvvep07_fused_indel_edit_unified_mdi_numpy(
         indel_reg_half_win=indel_reg_half_win,
         rms_min_scale=rms_min_scale,
     )
-
-
-def score_pvvep07_fused_indel_edit_s2_numpy(
-    *,
-    wt_aa: np.ndarray,  # [L] int
-    del_start: int,
-    del_end: int,
-    ins_aa: np.ndarray,  # [M] int
-    fused_single_de: np.ndarray,  # [L, 20]
-    alpha_3d: np.ndarray,  # [L]
-    beta_evo: np.ndarray,  # [L]
-    s3d_tower: dict[str, Any] | None = None,
-    evo_tower: dict[str, Any] | None = None,
-    pillar_3d_nn_scale: np.ndarray | None = None,
-    pillar_evo_nn_scale: np.ndarray | None = None,
-    indel_reg_beta: float = PVVEP07_DEFAULT_INDEL_REG_BETA,
-    indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
-    rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
-) -> float:
-    """Exact fused dual-tower (`3D+MSA`, `3D-only`, `MSA-only`) legacy `S2` scorer mirroring Rust `kernel_v2.rs`.
-
-    Avoids double-counting `fused_single_de` on equal-length replacements and register shifts, and sums
-    active towers inside each Boltzmann shift `delta` prior to a single log-mean-exp marginalization.
-    """
-    wt = np.asarray(wt_aa, dtype=np.int64)
-    ins = np.asarray(ins_aa, dtype=np.int64)
-    seq_len = int(len(wt))
-    ds0 = max(min(int(del_start), seq_len), 0)
-    de0 = max(min(int(del_end), seq_len), ds0)
-    del_len = de0 - ds0
-    ins_len = int(len(ins))
-
-    if del_len == ins_len and (del_len == 0 or np.array_equal(wt[ds0:de0], ins)):
-        return 0.0
-
-    if del_len == ins_len:
-        muts = [
-            (ds0 + t, int(ins[t]))
-            for t in range(del_len)
-            if 0 <= int(ins[t]) < NUM_AA_CHANNELS
-            and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS
-            and int(ins[t]) != int(wt[ds0 + t])
-        ]
-        if not muts:
-            return 0.0
-        s3d_potts = (
-            (s3d_tower["j_ij"], s3d_tower["nbr_idx"], s3d_tower["edge_mask"], float(s3d_tower["sigma"]))
-            if s3d_tower is not None
-            else None
-        )
-        evo_potts = (
-            (
-                evo_tower["j_ij"],
-                evo_tower["nbr_idx"],
-                evo_tower["edge_mask"],
-                float(evo_tower["sigma"]),
-                evo_tower.get("hopfield_w"),
-                evo_tower.get("hopfield_gamma_eff"),
-            )
-            if evo_tower is not None
-            else None
-        )
-        p3d_scale = (
-            pillar_3d_nn_scale
-            if pillar_3d_nn_scale is not None
-            else (s3d_tower.get("pillar_nn_scale") if s3d_tower is not None else None)
-        )
-        pevo_scale = (
-            pillar_evo_nn_scale
-            if pillar_evo_nn_scale is not None
-            else (evo_tower.get("pillar_nn_scale") if evo_tower is not None else None)
-        )
-        return numpy_fuse_pvvep07_multi_mutant(
-            fused_single_de=fused_single_de,
-            wt_aa=wt,
-            mutations=muts,
-            alpha_3d=alpha_3d,
-            beta_evo=beta_evo,
-            s3d_potts=s3d_potts,
-            evo_potts=evo_potts,
-            pillar_3d_nn_scale=p3d_scale,
-            pillar_evo_nn_scale=pevo_scale,
-            rms_min_scale=rms_min_scale,
-        )
-
-    active_towers: list[tuple[dict[str, Any], np.ndarray]] = []
-    if s3d_tower is not None:
-        active_towers.append((s3d_tower, np.asarray(alpha_3d, dtype=np.float64)))
-    if evo_tower is not None:
-        active_towers.append((evo_tower, np.asarray(beta_evo, dtype=np.float64)))
-    if not active_towers:
-        return 0.0
-
-    def _eval_del(ds: int, de: int) -> float:
-        sc = 0.0
-        for tower, sw in active_towers:
-            sc += _score_pvvep04_tower_deletion_span(
-                tower["h_i"],
-                tower["j_ij"],
-                tower["nbr_idx"],
-                tower["edge_mask"],
-                tower["indel_hmm_logits"],
-                sw,
-                wt,
-                float(tower["sigma"]),
-                ds,
-                de,
-                hopfield_w=tower.get("hopfield_w"),
-                hopfield_gamma_eff=tower.get("hopfield_gamma_eff"),
-                rms_min_scale=rms_min_scale,
-            )
-        return float(sc)
-
-    def _eval_ins(pref: int, ins_slice: np.ndarray) -> float:
-        sc = 0.0
-        for tower, sw in active_towers:
-            sc += _score_pvvep04_tower_insertion_span(
-                tower["cond_logits"],
-                tower["indel_hmm_logits"],
-                tower["ins_aa_logits"],
-                sw,
-                wt,
-                float(tower["sigma"]),
-                pref,
-                ins_slice,
-                rms_min_scale=rms_min_scale,
-            )
-        return float(sc)
-
-    radius = max(int(indel_reg_half_win), 0)
-    beta = float(indel_reg_beta)
-    if radius <= 0 or (del_len > 0 and ins_len > 0):
-        sc = 0.0
-        if del_len > 0:
-            sc += _eval_del(ds0, de0)
-        if ins_len > 0:
-            sc += _eval_ins(ds0, ins)
-        return float(sc)
-
-    cand_scores: list[float] = []
-    if del_len > 0 and ins_len == 0:
-        for delta in range(-radius, radius + 1):
-            ds = ds0 + delta
-            de = de0 + delta
-            if ds < 0 or de > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(wt[de0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(fused_single_de[pos, alt_aa])
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = de0 - k_sh + t
-                    alt_aa = int(wt[ds0 - k_sh + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(fused_single_de[pos, alt_aa])
-            cand_scores.append(_eval_del(ds, de) + sub_cost)
-    elif ins_len > 0 and del_len == 0:
-        mut_seq = np.concatenate([wt[:ds0], ins, wt[de0:]], axis=0)
-        for delta in range(-radius, radius + 1):
-            p = ds0 + delta
-            if p < 0 or p > seq_len:
-                continue
-            sub_cost = 0.0
-            if delta > 0:
-                for t in range(delta):
-                    pos = ds0 + t
-                    alt_aa = int(mut_seq[ds0 + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(fused_single_de[pos, alt_aa])
-            elif delta < 0:
-                k_sh = -delta
-                for t in range(k_sh):
-                    pos = ds0 - k_sh + t
-                    alt_aa = int(mut_seq[ds0 - k_sh + ins_len + t])
-                    if 0 <= alt_aa < NUM_AA_CHANNELS and int(wt[pos]) != alt_aa:
-                        sub_cost += float(fused_single_de[pos, alt_aa])
-            ins_slice = mut_seq[p : p + ins_len]
-            cand_scores.append(_eval_ins(p, ins_slice) + sub_cost)
-
-    if not cand_scores:
-        return 0.0
-    arr = np.asarray(cand_scores, dtype=np.float64)
-    scaled = beta * arr
-    m_max = float(np.max(scaled))
-    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / beta)
 
 
 def _build_synthetic_pvvep07_evo_sample(evo_cfg_dict: dict[str, Any]) -> Any:
@@ -7921,13 +7329,13 @@ def _cli() -> None:
         "--indel-reg-beta",
         type=float,
         default=PVVEP07_DEFAULT_INDEL_REG_BETA,
-        help=f"PVVEP07 S2 indel Boltzmann register inverse temperature beta (default: {PVVEP07_DEFAULT_INDEL_REG_BETA})",
+        help=f"PVVEP07 legacy wire header indel_reg_beta > 0 (UnifiedMdi enforces exact beta=1.0 nat^-1; default: {PVVEP07_DEFAULT_INDEL_REG_BETA})",
     )
     parser.add_argument(
         "--indel-reg-half-win",
         type=int,
         default=PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
-        help=f"PVVEP07 S2 indel register shift half-window R (default: {PVVEP07_DEFAULT_INDEL_REG_HALF_WIN})",
+        help=f"PVVEP07 UnifiedMdi Durbin Forward register shift half-window R (default: {PVVEP07_DEFAULT_INDEL_REG_HALF_WIN})",
     )
     parser.add_argument(
         "--fusion-gemme-alpha-max",
@@ -7968,19 +7376,12 @@ def _cli() -> None:
     parser.add_argument(
         "--default-indel-mode",
         choices=(
-            "pure-potts",
-            "pure_potts",
-            "hybrid",
-            "hybrid-s2",
-            "hybrid_s2",
             "unified-mdi",
             "unified_mdi",
-            "0",
-            "1",
             "2",
         ),
-        default="hybrid",
-        help="PVVEP07 default indel scoring mode stamped in header [356..360): 0=pure_potts, 1=hybrid_s2, 2=unified_mdi (default: hybrid)",
+        default="unified_mdi",
+        help="PVVEP07 default indel scoring mode stamped in header [356..360): 2=unified_mdi (legacy 0/1 retired)",
     )
     parser.add_argument(
         "--fusion-indel-phys3d-alpha",

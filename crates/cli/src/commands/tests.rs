@@ -867,7 +867,6 @@ fn default_score_dms_args(
         p3d_override: None,
         msa_only: false,
         struct_3d_only: false,
-        vep_indel_mode: None,
         score_column: "pvault_score".to_owned(),
         limit: None,
         dms_id: None,
@@ -1022,7 +1021,6 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
             pvault_query::dms_scoring::DmsScoringBackend::NeuralPvvep {
                 model: vep_model,
                 modality: pvault_query::dms_scoring::VepModalityPolicy::ForceMsaOnly,
-                indel_mode: None,
             },
         ),
     )
@@ -1145,105 +1143,6 @@ fn score_dms_vep_model_preflight_invariants() {
 }
 
 #[test]
-fn score_dms_vep_indel_mode_preflight_invariants() {
-    use super::score_dms::resolve_score_dms_full_preflight_with_env;
-    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
-    use pvault_query::dms_scoring::VepIndelScoringMode;
-
-    let f = setup_score_dms_test_fixture();
-    let vep_path = f.tmp.path().join("synthetic_indel_mode.pvvep");
-    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1781);
-    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
-
-    // 1. Under `PVVEP01`, omitting `--vep-indel-mode` uses locked `Hybrid` default,
-    //    and explicit `--vep-indel-mode pure-potts` selects `PurePotts`.
-    let mut legacy = default_score_dms_args(
-        crate::CliDmsMode::Standalone,
-        crate::CliDmsTrack::ClinicalIndels,
-        f.ref_csv.clone(),
-        f.assays_dir.clone(),
-        f.out_dir.clone(),
-    );
-    legacy.msa_dir = Some(f.msa_dir.clone());
-    legacy.vep_indel_mode = None;
-    let pre_default =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None)
-            .expect("default --vep-indel-mode on PVVEP01 succeeds");
-    assert_eq!(pre_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
-
-    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    let pre_pure = resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&vep_path), None)
-        .expect("explicit pure-potts on PVVEP01 succeeds");
-    assert_eq!(pre_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
-
-    // 2. Under `PVVEP07`, omitting `--vep-indel-mode` delegates to the header's
-    //    `default_indel_mode` (default `HybridS2` -> `Hybrid`), while explicit override and
-    //    `PurePotts` header default both resolve cleanly.
-    let v5_path = f.tmp.path().join("synthetic_indel_mode_v5.pvvep");
-    write_synthetic_v5_model(
-        &v5_path,
-        1,
-        1,
-        0xC0DE_5001,
-        pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode::HybridS2,
-    );
-    legacy.vep_indel_mode = None;
-    let pre_v5_default =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
-            .expect("default --vep-indel-mode on PVVEP07 succeeds");
-    assert_eq!(pre_v5_default.vep_indel_mode, VepIndelScoringMode::Hybrid);
-
-    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    let pre_v5_pure =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
-            .expect("explicit pure-potts on PVVEP07 succeeds");
-    assert_eq!(pre_v5_pure.vep_indel_mode, VepIndelScoringMode::PurePotts);
-
-    let v5_pure_hdr_path = f.tmp.path().join("synthetic_indel_mode_v5_pure_hdr.pvvep");
-    write_synthetic_v5_model(
-        &v5_pure_hdr_path,
-        1,
-        1,
-        0xC0DE_5002,
-        pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode::PurePotts,
-    );
-    legacy.vep_indel_mode = None;
-    let pre_v5_hdr_pure =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_pure_hdr_path), None)
-            .expect("PVVEP07 PurePotts header default succeeds");
-    assert_eq!(
-        pre_v5_hdr_pure.vep_indel_mode,
-        VepIndelScoringMode::PurePotts
-    );
-
-    let v5_umdi_hdr_path = f.tmp.path().join("synthetic_indel_mode_v5_umdi_hdr.pvvep");
-    write_synthetic_v5_model(
-        &v5_umdi_hdr_path,
-        1,
-        1,
-        0xC0DE_5003,
-        pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode::UnifiedMdi,
-    );
-    legacy.vep_indel_mode = None;
-    let pre_v5_hdr_umdi =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_umdi_hdr_path), None)
-            .expect("PVVEP07 UnifiedMdi header default succeeds");
-    assert_eq!(
-        pre_v5_hdr_umdi.vep_indel_mode,
-        VepIndelScoringMode::UnifiedMdi
-    );
-
-    legacy.vep_indel_mode = Some(crate::CliVepIndelMode::UnifiedMdi);
-    let pre_v5_override_umdi =
-        resolve_score_dms_full_preflight_with_env(&legacy, None, Some(&v5_path), None)
-            .expect("explicit unified-mdi override on HybridS2 PVVEP07 succeeds");
-    assert_eq!(
-        pre_v5_override_umdi.vep_indel_mode,
-        VepIndelScoringMode::UnifiedMdi
-    );
-}
-
-#[test]
 fn score_dms_vep_model_end_to_end_tracks() {
     use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
     use crate::CliModelOverrides;
@@ -1343,13 +1242,7 @@ fn score_dms_vep_model_end_to_end_tracks() {
     }
 }
 
-fn write_synthetic_v5_model(
-    path: &std::path::Path,
-    num_3d: usize,
-    num_evo: usize,
-    seed: u64,
-    default_indel_mode: pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode,
-) {
+fn write_synthetic_v5_model(path: &std::path::Path, num_3d: usize, num_evo: usize, seed: u64) {
     use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
     let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
         num_members_3d: num_3d,
@@ -1360,7 +1253,6 @@ fn write_synthetic_v5_model(
         k_neighbors: 16,
         partner_k_neighbors: 4,
         evo_use_gauss_dca_skip: false,
-        default_indel_mode,
         seed,
         ..SyntheticPvvep07Spec::default()
     });
@@ -1384,12 +1276,11 @@ fn parse_two_col_scores_csv(csv_path: &std::path::Path) -> Vec<f64> {
 #[test]
 fn score_dms_vep_v5_3d_only_flag_preflight() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
-    use pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode;
     use pvault_query::dms_scoring::VepModalityPolicy;
 
     let f = setup_score_dms_test_fixture();
     let dual_path = f.tmp.path().join("v5_dual.pvvep");
-    write_synthetic_v5_model(&dual_path, 1, 1, 42, Pvvep07DefaultIndelMode::HybridS2);
+    write_synthetic_v5_model(&dual_path, 1, 1, 42);
 
     // 1. `--msa-only` + `--3d-only` mutually exclusive.
     let mut both = default_score_dms_args(
@@ -1457,13 +1348,12 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
 #[test]
 fn score_dms_vep_v5_single_tower_preflight() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
-    use pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
     let s3d_only_path = f.tmp.path().join("v5_s3d_only.pvvep");
-    write_synthetic_v5_model(&s3d_only_path, 1, 0, 101, Pvvep07DefaultIndelMode::HybridS2);
+    write_synthetic_v5_model(&s3d_only_path, 1, 0, 101);
     let evo_only_path = f.tmp.path().join("v5_evo_only.pvvep");
-    write_synthetic_v5_model(&evo_only_path, 0, 1, 202, Pvvep07DefaultIndelMode::HybridS2);
+    write_synthetic_v5_model(&evo_only_path, 0, 1, 202);
 
     // Struct3d-only PVVEP07 rejects `--msa-only` and accepts `--3d-only`.
     let mut s3d_args = default_score_dms_args(
@@ -1522,7 +1412,6 @@ fn score_dms_vep_v5_single_tower_preflight() {
 fn score_dms_vep_v5_end_to_end_subs() {
     use super::score_dms::cmd_score_dms;
     use crate::CliModelOverrides;
-    use pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
     std::fs::write(
@@ -1532,13 +1421,7 @@ fn score_dms_vep_v5_end_to_end_subs() {
     .expect("write sub assay with multi-mutant");
 
     let v5_path = f.tmp.path().join("synthetic_v5_dual_subs.pvvep");
-    write_synthetic_v5_model(
-        &v5_path,
-        1,
-        1,
-        0xC0DE_2026,
-        Pvvep07DefaultIndelMode::HybridS2,
-    );
+    write_synthetic_v5_model(&v5_path, 1, 1, 0xC0DE_2026);
     let v5_ov = CliModelOverrides {
         vep_model: Some(&v5_path),
         ..CliModelOverrides::default()
@@ -1596,18 +1479,11 @@ fn score_dms_vep_v5_end_to_end_subs() {
 fn score_dms_vep_v5_end_to_end_indels() {
     use super::score_dms::cmd_score_dms;
     use crate::CliModelOverrides;
-    use pvault_core::biophysics::pvvep::Pvvep07DefaultIndelMode;
 
     let f = setup_score_dms_test_fixture();
     let wt = "MKVLWALLVTFLAGACDEFGHIKL";
     let v5_path = f.tmp.path().join("synthetic_v5_dual_indels.pvvep");
-    write_synthetic_v5_model(
-        &v5_path,
-        1,
-        1,
-        0xC0DE_2027,
-        Pvvep07DefaultIndelMode::HybridS2,
-    );
+    write_synthetic_v5_model(&v5_path, 1, 1, 0xC0DE_2027);
     let v5_ov = CliModelOverrides {
         vep_model: Some(&v5_path),
         ..CliModelOverrides::default()
@@ -1629,7 +1505,7 @@ fn score_dms_vep_v5_end_to_end_indels() {
     )
     .expect("write v5 indel assay");
 
-    // Default (`vep_indel_mode = None`) on PVVEP07 with HybridS2 header selects `Hybrid`.
+    // `PVVEP07` unconditionally scores indels via `UnifiedMdi`.
     let mut ind_default = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::ClinicalIndels,
@@ -1639,42 +1515,9 @@ fn score_dms_vep_v5_end_to_end_indels() {
     );
     ind_default.vault = Some(f.vault_path.clone());
     ind_default.p3d_override = Some(f.p3d_path.clone());
-    cmd_score_dms(&ind_default, v5_ov).expect("v5 indels default HybridS2 succeeds");
+    cmd_score_dms(&ind_default, v5_ov).expect("v5 indels UnifiedMdi succeeds");
     let scores_ind_default = parse_two_col_scores_csv(&ind_default.out_dir.join("CLI_IND.csv"));
     assert_eq!(scores_ind_default.len(), 3);
-
-    let mut ind_hyb = default_score_dms_args(
-        crate::CliDmsMode::Vault,
-        crate::CliDmsTrack::ClinicalIndels,
-        indel_ref.clone(),
-        f.assays_dir.clone(),
-        f.tmp.path().join("out_v5_ind_hyb"),
-    );
-    ind_hyb.vault = Some(f.vault_path.clone());
-    ind_hyb.p3d_override = Some(f.p3d_path.clone());
-    ind_hyb.vep_indel_mode = Some(crate::CliVepIndelMode::Hybrid);
-    cmd_score_dms(&ind_hyb, v5_ov).expect("v5 indels explicit hybrid succeeds");
-    let scores_ind_hyb = parse_two_col_scores_csv(&ind_hyb.out_dir.join("CLI_IND.csv"));
-    assert_eq!(scores_ind_default, scores_ind_hyb);
-
-    let mut ind_pure = default_score_dms_args(
-        crate::CliDmsMode::Vault,
-        crate::CliDmsTrack::ClinicalIndels,
-        indel_ref.clone(),
-        f.assays_dir.clone(),
-        f.tmp.path().join("out_v5_ind_pure"),
-    );
-    ind_pure.vault = Some(f.vault_path);
-    ind_pure.p3d_override = Some(f.p3d_path.clone());
-    ind_pure.vep_indel_mode = Some(crate::CliVepIndelMode::PurePotts);
-    cmd_score_dms(&ind_pure, v5_ov).expect("v5 indels pure-potts succeeds");
-    let scores_ind_pure = parse_two_col_scores_csv(&ind_pure.out_dir.join("CLI_IND.csv"));
-    assert_eq!(scores_ind_pure.len(), 3);
-
-    // Equal-length substitution (row 2) bypasses analytical penalty bit-identically;
-    // true deletion (row 0) receives the Hybrid analytical adjustment.
-    assert_eq!(scores_ind_pure[2].to_bits(), scores_ind_hyb[2].to_bits());
-    assert_ne!(scores_ind_pure[0].to_bits(), scores_ind_hyb[0].to_bits());
 
     // Indels under `--3d-only` without touching `.pvault`.
     let mut ind_3d = default_score_dms_args(

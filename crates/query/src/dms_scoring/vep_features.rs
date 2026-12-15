@@ -574,7 +574,7 @@ pub struct ResolvedVepFragment {
     pub partner_crop: PartnerBackboneCrop,
     pub wt_to_frag_res: Vec<Option<u32>>,
     /// Precomputed full-fragment 3D indel geometry (`Some` only when requested for
-    /// `VepIndelScoringMode::Hybrid` on indel tracks; `None` on substitutions and `PurePotts`).
+    /// Legacy `PVVEP01` analytical 3D bundle on indel tracks and `PVVEP07` pure-3D prior bundle).
     pub indel_3d_sites: Option<Vec<Indel3dAtomSite>>,
 }
 
@@ -1561,7 +1561,7 @@ pub fn build_vep_struct_3d_from_backbone(
 }
 
 /// Builds both [`OwnedPvvepStruct3d`] and window-scoped [`OwnedAnalyticalIndel3d`] in a single
-/// alignment pass for `VepIndelScoringMode::Hybrid` on normal-length (`L <= MAX_VEP_SEQ_LEN`)
+/// alignment pass for legacy `PVVEP01` hybrid indels and `PVVEP07` pure-3D prior on normal-length (`L <= MAX_VEP_SEQ_LEN`)
 /// indel tracks (`INV-VEP-INDEL-HYBRID-1`).
 #[must_use]
 pub fn build_vep_struct_3d_and_indel_from_backbone(
@@ -2106,7 +2106,7 @@ pub fn align_fragment_to_wt_collinear(
 /// resolution once over a coherent fragment and aligns it onto `wt` via linear-time collinear
 /// multi-anchor chaining (`align_fragment_to_wt_collinear`), optionally also precomputing
 /// full-fragment [`Indel3dAtomSite`] geometry (`build_indel_3d = true`, used strictly by
-/// `VepIndelScoringMode::Hybrid` on indel tracks so giant windows incur zero re-DSSP boundary
+/// legacy `PVVEP01` hybrid indels and `PVVEP07` pure-3D prior on indel tracks so giant windows incur zero re-DSSP boundary
 /// corruption and substitution tracks incur `0 ms` overhead).
 #[must_use]
 pub fn build_resolved_vep_fragment_with_indel_3d(
@@ -2623,7 +2623,7 @@ pub(super) fn resolve_giant_vep_assay_3d_with_indel(
 }
 
 /// Resolves coherent full-fragment 3D structures for a giant-protein (`wt.len() > MAX_VEP_SEQ_LEN`)
-/// `PVVEP01` assay without `Indel3dAtomSite` overhead (used on substitutions and `PurePotts`).
+/// `PVVEP01` / `PVVEP07` assay without `Indel3dAtomSite` overhead (used on substitutions).
 #[must_use]
 pub(super) fn resolve_giant_vep_assay_3d(
     cfg: &DmsScoreConfig,
@@ -5370,7 +5370,6 @@ mod tests {
         DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
             model,
             modality: VepModalityPolicy::Auto,
-            indel_mode: None,
         })
     }
 

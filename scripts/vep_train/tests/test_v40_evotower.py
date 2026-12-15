@@ -35,8 +35,7 @@ from vep_train.constants import (
     NUM_PHYLO_SHELLS_V4,
     NUM_TKF91_INDEL_CHANNELS,
     PVVEP07_HEADER_BYTES,
-    PVVEP07_INDEL_MODE_HYBRID_S2,
-    PVVEP07_INDEL_MODE_PURE_POTTS,
+    PVVEP07_INDEL_MODE_UNIFIED_MDI,
     PVVEP07_MAGIC,
     PVVEP07_MAX_FILE_BYTES,
     PVVEP07_STRUCT3D_BASE_NODE_DIM,
@@ -77,7 +76,7 @@ from vep_train.export_pvvep import (
     numpy_pvvep07_row_centered_rms,
     numpy_pvvep07_single_mutant_delta_e,
     numpy_pvvep07_tower_rms_scale,
-    score_pvvep07_indel_edit_numpy,
+    score_pvvep07_indel_edit_unified_mdi_numpy,
 )
 from vep_train.features import ModalityDropoutConfig, TokenBatchConfig
 from vep_train.model_v2 import (
@@ -884,7 +883,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
                     fusion_phys_ddg_alpha=0.20,
                     fusion_msa_ic_floor=0.25,
                     fusion_afdb_pack_k=4.0,
-                    default_indel_mode="hybrid",
+                    default_indel_mode="unified_mdi",
                     parity_tol=5.0e-5,
                     auto_synthetic_verify=True,
                 )
@@ -913,7 +912,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
                 self.assertAlmostEqual(f_pddg, 0.20, places=6)
                 self.assertAlmostEqual(f_ic, 0.25, places=6)
                 self.assertAlmostEqual(f_pack, 4.0, places=6)
-                self.assertEqual(d_indel, PVVEP07_INDEL_MODE_HYBRID_S2)
+                self.assertEqual(d_indel, PVVEP07_INDEL_MODE_UNIFIED_MDI)
                 assert all(b == 0 for b in raw[360:512])
 
                 with MmapPvvep07Model(out_bin, verify_checksums=True) as mm:
@@ -931,20 +930,17 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Pvvep07Header.unpack_and_validate(raw_bad_res)
 
-                # 2. default_indel_mode == 2 (UnifiedMdi) is valid; >= 3 fails closed (with recomputed header CRC)
-                raw_uni_mode = bytearray(raw[:PVVEP07_HEADER_BYTES])
-                struct.pack_into("<I", raw_uni_mode, 356, 2)
-                hc_u = crc32c(bytes(raw_uni_mode[:68]) + bytes(raw_uni_mode[72:]))
-                struct.pack_into("<I", raw_uni_mode, 68, hc_u)
-                hdr_u = Pvvep07Header.unpack_and_validate(raw_uni_mode)
+                # 2. default_indel_mode == 2 (UnifiedMdi) is valid; retired 0/1 and >= 3 fail closed
+                hdr_u = Pvvep07Header.unpack_and_validate(raw[:PVVEP07_HEADER_BYTES])
                 self.assertEqual(hdr_u.default_indel_mode, 2)
 
-                raw_bad_mode = bytearray(raw[:PVVEP07_HEADER_BYTES])
-                struct.pack_into("<I", raw_bad_mode, 356, 3)
-                hc = crc32c(bytes(raw_bad_mode[:68]) + bytes(raw_bad_mode[72:]))
-                struct.pack_into("<I", raw_bad_mode, 68, hc)
-                with self.assertRaisesRegex(ValueError, "default_indel_mode"):
-                    Pvvep07Header.unpack_and_validate(raw_bad_mode)
+                for bad_m in (0, 1, 3):
+                    raw_bad_mode = bytearray(raw[:PVVEP07_HEADER_BYTES])
+                    struct.pack_into("<I", raw_bad_mode, 356, bad_m)
+                    hc = crc32c(bytes(raw_bad_mode[:68]) + bytes(raw_bad_mode[72:]))
+                    struct.pack_into("<I", raw_bad_mode, 68, hc)
+                    with self.assertRaisesRegex(ValueError, "default_indel_mode"):
+                        Pvvep07Header.unpack_and_validate(raw_bad_mode)
 
                 # 3. Invalid fusion_gemme_neff_mid <= 0
                 raw_bad_nmid = bytearray(raw[:PVVEP07_HEADER_BYTES])
@@ -1452,7 +1448,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
         sigma = numpy_pvvep07_tower_rms_scale(cond)
 
         assert (
-            score_pvvep07_indel_edit_numpy(
+            score_pvvep07_indel_edit_unified_mdi_numpy(
                 wt_aa=wt,
                 del_start=4,
                 del_end=7,
@@ -1471,7 +1467,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
         )
 
         sub_ins = np.array([(int(wt[5]) + 1) % 20, (int(wt[6]) + 2) % 20], dtype=np.int64)
-        sc_eq = score_pvvep07_indel_edit_numpy(
+        sc_eq = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=5,
             del_end=7,
@@ -1501,47 +1497,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
         )
         assert abs(sc_eq - expected_eq) < 1.0e-5
 
-        zero_hmm = np.zeros_like(hmm_logits)
-        sc_del_with_hop = score_pvvep07_indel_edit_numpy(
-            wt_aa=wt,
-            del_start=5,
-            del_end=8,
-            ins_aa=np.array([], dtype=np.int64),
-            h_i=h_i,
-            j_ij=j_ij,
-            nbr_idx=nbr_idx,
-            edge_mask=edge_mask,
-            indel_hmm_logits=zero_hmm,
-            ins_aa_logits=ins_logits,
-            sigma=1.0,
-            hopfield_w=hop_w,
-            hopfield_gamma_eff=hop_g,
-            indel_reg_half_win=0,
-        )
-        sc_del_no_hop = score_pvvep07_indel_edit_numpy(
-            wt_aa=wt,
-            del_start=5,
-            del_end=8,
-            ins_aa=np.array([], dtype=np.int64),
-            h_i=h_i,
-            j_ij=j_ij,
-            nbr_idx=nbr_idx,
-            edge_mask=edge_mask,
-            indel_hmm_logits=zero_hmm,
-            ins_aa_logits=ins_logits,
-            sigma=1.0,
-            hopfield_w=None,
-            hopfield_gamma_eff=None,
-            indel_reg_half_win=0,
-        )
-        brute_hop_rem = 0.0
-        for i in range(seq_len):
-            for j in range(i + 1, seq_len):
-                if (5 <= i < 8) or (5 <= j < 8):
-                    brute_hop_rem += float(np.sum(hop_g * hop_w[i, wt[i]] * hop_w[j, wt[j]]))
-        assert abs((sc_del_no_hop - sc_del_with_hop) - brute_hop_rem) < 1.0e-5
-
-        s_reg = score_pvvep07_indel_edit_numpy(
+        s_reg = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=6,
             del_end=8,
@@ -1555,10 +1511,9 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             sigma=sigma,
             hopfield_w=hop_w,
             hopfield_gamma_eff=hop_g,
-            indel_reg_beta=0.5,
             indel_reg_half_win=3,
         )
-        s_ins = score_pvvep07_indel_edit_numpy(
+        s_ins = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=7,
             del_end=7,
@@ -1572,7 +1527,6 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             sigma=sigma,
             hopfield_w=hop_w,
             hopfield_gamma_eff=hop_g,
-            indel_reg_beta=0.5,
             indel_reg_half_win=3,
         )
         assert math.isfinite(s_reg) and math.isfinite(s_ins)
@@ -2105,12 +2059,12 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
                         checked += 1
             assert checked == 48
 
-    def test_s2_equal_length_indel_nonuniform_weights_and_rms_min_scale_parity(self) -> None:
-        """Equal-length S2 indels with non-uniform site_weights & rms_min_scale match Rust multi-mutant bit-for-bit."""
+    def test_unified_mdi_equal_length_indel_nonuniform_weights_and_rms_min_scale_parity(self) -> None:
+        """Equal-length UnifiedMdi indels with non-uniform site_weights & rms_min_scale match Rust multi-mutant bit-for-bit."""
         from vep_train.export_pvvep import (
             numpy_fuse_pvvep07_multi_mutant,
             numpy_pvvep07_single_mutant_delta_e,
-            score_pvvep07_indel_edit_numpy,
+            score_pvvep07_indel_edit_unified_mdi_numpy,
         )
 
         rng = np.random.Generator(np.random.PCG64(9091))
@@ -2167,7 +2121,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
             rms_min_scale=rms_floor,
         )
-        got_eq = score_pvvep07_indel_edit_numpy(
+        got_eq = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=p0,
             del_end=p1 + 1,
@@ -2184,7 +2138,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             hopfield_gamma_eff=hop_g,
             rms_min_scale=rms_floor,
         )
-        assert abs(got_eq - ref_eq) < 1.0e-12, f"Equal-length S2 mismatch: {got_eq} vs {ref_eq}"
+        assert abs(got_eq - ref_eq) < 1.0e-12, f"Equal-length UnifiedMdi mismatch: {got_eq} vs {ref_eq}"
 
         # (b) Custom 3-pillar register_sub_de: must use per-site register_sub_de + exact midpoint Potts/Hopfield cross-terms
         custom_fused = rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float32)
@@ -2198,7 +2152,7 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             evo_potts=(j_ij, nbr_idx, edge_mask, sigma_small, hop_w, hop_g),
             rms_min_scale=rms_floor,
         )
-        got_custom = score_pvvep07_indel_edit_numpy(
+        got_custom = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt,
             del_start=p0,
             del_end=p1 + 1,
@@ -2216,16 +2170,16 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
             register_sub_de=custom_fused,
             rms_min_scale=rms_floor,
         )
-        assert abs(got_custom - ref_custom) < 1.0e-12, f"Custom register_sub_de S2 mismatch: {got_custom} vs {ref_custom}"
+        assert abs(got_custom - ref_custom) < 1.0e-12, f"Custom register_sub_de UnifiedMdi mismatch: {got_custom} vs {ref_custom}"
 
         # (c) Pure deletion & insertion spans also honor non-default rms_min_scale
-        del_floor_hi = score_pvvep07_indel_edit_numpy(
+        del_floor_hi = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
             hopfield_w=hop_w, hopfield_gamma_eff=hop_g, rms_min_scale=rms_floor,
         )
-        del_floor_lo = score_pvvep07_indel_edit_numpy(
+        del_floor_lo = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=6, ins_aa=np.zeros(0, dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
@@ -2233,13 +2187,13 @@ class TestV40AndV50Pvvep07(unittest.TestCase):
         )
         assert abs(del_floor_hi - del_floor_lo) > 1.0e-3
 
-        ins_floor_hi = score_pvvep07_indel_edit_numpy(
+        ins_floor_hi = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,
             rms_min_scale=rms_floor,
         )
-        ins_floor_lo = score_pvvep07_indel_edit_numpy(
+        ins_floor_lo = score_pvvep07_indel_edit_unified_mdi_numpy(
             wt_aa=wt, del_start=4, del_end=4, ins_aa=np.array([2], dtype=np.int64),
             h_i=h_i, j_ij=j_ij, nbr_idx=nbr_idx, edge_mask=edge_mask,
             indel_hmm_logits=hmm_l, ins_aa_logits=ins_l, sigma=sigma_small, site_weights=sw,

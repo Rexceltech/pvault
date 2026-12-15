@@ -1,7 +1,6 @@
 use super::*;
 use pvault_core::biophysics::pvvep::{
-    DualGraphTensors, IndelRegisterPolicy, Pvvep07DefaultIndelMode, Pvvep07FusionConfig,
-    Pvvep07TowerOutput,
+    DualGraphTensors, IndelRegisterPolicy, Pvvep07FusionConfig, Pvvep07TowerOutput,
 };
 
 fn residues_from_ascii(s: &str) -> Vec<Residue> {
@@ -82,7 +81,6 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         seq_len: l,
         rms_min_scale: Pvvep07FusionConfig::default().rms_min_scale,
         indel_reg_policy: IndelRegisterPolicy::default(),
-        default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
         fusion_indel_phys3d_alpha: 0.0,
         s3d_potts_temp: 1.0,
         evo_potts_temp: 1.0,
@@ -112,7 +110,6 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         wt_aa,
         wt_ascii,
         neural: LandscapeNeuralOutput::V7(Box::new(fused)),
-        default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
         ref_to_atom: (0..l).map(Some).collect(),
         struct3d_col_covered: vec![with_3d; l],
         msa_col_covered: vec![with_evo; l],
@@ -170,7 +167,7 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
 fn landscape_indel_and_windowed_dms_respect_locks_and_redox_note() {
     let land = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
     let del_seq = residues_from_ascii("MDEFGHIKLMQRSTVWYD");
-    let del_bits = land.score_indel_bits(&del_seq, false).expect("indel score");
+    let del_bits = land.score_indel_bits(&del_seq).expect("indel score");
     assert!(del_bits.is_finite());
 
     let mut locked = vec![false; 20];
@@ -1094,9 +1091,7 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
     // Confirm naive 174-aa bounding-box would have produced a wildly different score.
     let (_lbl, combo_res) =
         parse_labeled_construct_sequence_tolerant(&mat.records[2], 2).expect("parse COMBO");
-    let bbox_score = land
-        .score_indel_bits(&combo_res, false)
-        .expect("bbox score");
+    let bbox_score = land.score_indel_bits(&combo_res).expect("bbox score");
     let decomp_score = find_entry(&entries_mut, "COMBO")
         .composite_score
         .expect("combo score");
@@ -1209,17 +1204,8 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
     use pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_span_unified_mdi;
 
     let seq = "MDEFGHIKLMNPQRSTVWYD";
-    let mut land_no_an = synthetic_v5_landscape(seq, true, true);
-    land_no_an.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_no_an.neural {
-        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
-    }
-
+    let land_no_an = synthetic_v5_landscape(seq, true, true);
     let mut land_with_an = synthetic_v5_landscape(seq, true, true);
-    land_with_an.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_with_an.neural {
-        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
-    }
     land_with_an.analytical_msa = Some(OwnedVepAnalyticalMsa {
         profiles: vec![
             pvault_core::epistasis::ColumnIndelProfile {
@@ -1242,10 +1228,10 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
 
     let del_res = residues_from_ascii("MDEFGHKLMNPQRSTVWYD"); // del I7
     let b_no_an = land_no_an
-        .score_indel_bits(&del_res, false)
+        .score_indel_bits(&del_res)
         .expect("UnifiedMdi without analytical");
     let b_with_an = land_with_an
-        .score_indel_bits(&del_res, false)
+        .score_indel_bits(&del_res)
         .expect("UnifiedMdi with analytical");
     assert_eq!(
         b_no_an.to_bits(),
@@ -1268,7 +1254,7 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
         repl_res[5] = Residue::A;
         repl_res[6] = Residue::W;
         let eq_bits = land_no_an
-            .score_indel_span_bits(5, 7, &repl_res[5..7], false)
+            .score_indel_span_bits(5, 7, &repl_res[5..7])
             .expect("equal-length replacement bits");
         let decomp = land_no_an
             .score_substitutions(&[(5, Residue::A.as_u8()), (6, Residue::W.as_u8())])
@@ -1286,13 +1272,11 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
     // scale by calibrated `sigma_cal_ref_nats() * LOG2_E`, never inflated by uncalibrated `sigma_ref`.
     let mut land_cal = synthetic_v5_landscape(seq, true, false);
     if let LandscapeNeuralOutput::V7(ref mut fused) = land_cal.neural {
-        fused.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
         fused.s3d_potts_temp = 1.314;
         fused.evo_potts_temp = 2.255;
     }
-    land_cal.default_indel_mode = Pvvep07DefaultIndelMode::UnifiedMdi;
     let b_cal = land_cal
-        .score_indel_bits(&del_res, false)
+        .score_indel_bits(&del_res)
         .expect("calibrated UnifiedMdi indel");
     if let LandscapeNeuralOutput::V7(ref fused) = land_cal.neural {
         let z_cal = score_pvvep07_indel_edit_span_unified_mdi(fused, &land_cal.wt_aa, (6, 7), b"");
@@ -1300,73 +1284,6 @@ fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
             z_cal * fused.sigma_cal_ref_nats() * core::f64::consts::LOG2_E,
         );
         assert_eq!(b_cal.to_bits(), expected_cal.to_bits());
-    }
-}
-
-#[test]
-fn inv_w25_hybrid_s2_unit_parity_between_dms_z_and_audit_bits() {
-    use pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_span;
-    use pvault_core::epistasis::{ColumnIndelProfile, score_analytical_indel_edit_bits};
-    use pvault_query::dms_scoring::vep::VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT;
-
-    let seq = "MDEFGHIKLMNPQRSTVWYD";
-    let mut land = synthetic_v5_landscape(seq, true, true);
-    land.default_indel_mode = Pvvep07DefaultIndelMode::HybridS2;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land.neural {
-        fused.default_indel_mode = Pvvep07DefaultIndelMode::HybridS2;
-        fused.sigma_3d = Some(4.0_f32);
-        fused.sigma_evo = Some(3.0_f32);
-        fused.s3d_potts_temp = 1.314_f32;
-        fused.evo_potts_temp = 2.255_f32;
-    }
-    let profiles = vec![
-        ColumnIndelProfile {
-            match_occupancy: 0.95,
-            del_open_bits: -4.0,
-            del_extend_bits: -0.6,
-            del_close_bits: -1.2,
-            junction_co_occ: 0.95,
-            match_info_bits: 1.8,
-            ins_open_bits: -5.0,
-            ins_extend_bits: -1.0,
-            ins_close_bits: -1.0,
-        };
-        seq.len()
-    ];
-    land.analytical_msa = Some(OwnedVepAnalyticalMsa {
-        profiles: profiles.clone(),
-        cov_start: 0,
-        cov_end: seq.len(),
-        r_msa: 0.95,
-    });
-
-    let del_res = residues_from_ascii("MDEFGHKLMNPQRSTVWYD"); // del I7
-    let audit_bits = land
-        .score_indel_bits(&del_res, false)
-        .expect("HybridS2 audit bits");
-    if let LandscapeNeuralOutput::V7(ref fused) = land.neural {
-        let z_potts = score_pvvep07_indel_edit_span(fused, &land.wt_aa, (6, 7), b"");
-        let analytical_bits = score_analytical_indel_edit_bits(
-            &land.ref_residues,
-            (6, 7),
-            &[],
-            Some((profiles.as_slice(), 0, seq.len())),
-            0.95,
-            None,
-        );
-        let sigma_cal_ref = fused
-            .sigma_cal_ref_nats()
-            .max(f64::from(fused.rms_min_scale));
-        let dms_z = z_potts
-            + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * (core::f64::consts::LN_2 * analytical_bits)
-                / sigma_cal_ref;
-        let dms_converted_bits = dms_z * fused.scale_bits();
-        assert!(
-            (f64::from(audit_bits) - dms_converted_bits).abs() < 1e-5,
-            "HybridS2 audit bits ({audit_bits}) must equal dms z * scale_bits ({dms_converted_bits})"
-        );
-    } else {
-        panic!("expected V7 landscape");
     }
 }
 

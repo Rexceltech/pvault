@@ -7,8 +7,7 @@ use super::format_v2::Pvvep07FusionConfig;
 use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS,
-    Pvvep07DefaultIndelMode, Pvvep07EvoMsaInput, Pvvep07ProteinInput, PvvepError,
-    PvvepStructureModality, f16_bits_to_f32,
+    Pvvep07EvoMsaInput, Pvvep07ProteinInput, PvvepError, PvvepStructureModality, f16_bits_to_f32,
 };
 
 /// Non-local Cα contact cutoff squared (`10.0 Å * 10.0 Å = 100.0`) for AF2 IDR packing gate.
@@ -20,13 +19,13 @@ const AFDB_PACK_MIN_SEQ_SEP: usize = 6;
 /// Potts/Hopfield/HMM models, per-tower WT-free RMS scales, hierarchical 3-pillar fused
 /// single-mutant scores (`fused_single_de`), per-residue fusion weights `(alpha_3d, beta_evo)`,
 /// canonical per-pillar neural attenuation slabs `(pillar_3d_nn_scale, pillar_evo_nn_scale)`,
-/// and `S2` register marginalization policy (`INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`).
+/// and `UnifiedMdi` register marginalization policy (`INV-V50-FUSION-3`, `INV-W1-POTTS-STATE-1`,
+/// `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
 #[derive(Clone, Debug)]
 pub struct Pvvep07FusedOutput {
     pub seq_len: usize,
     pub rms_min_scale: f32,
     pub indel_reg_policy: IndelRegisterPolicy,
-    pub default_indel_mode: Pvvep07DefaultIndelMode,
     /// Pure-3D thermodynamic indel prior weight (`0.0` = pure neural `UnifiedMdi`, `[0.0, 2.0]`).
     pub fusion_indel_phys3d_alpha: f32,
     /// Unsupervised `val_fold_1` `Struct3dTowerV3` Potts calibration temperature (`> 0`, default `1.0`).
@@ -1326,7 +1325,6 @@ pub fn fuse_pvvep07_towers(
         seq_len,
         rms_min_scale: fusion_cfg.rms_min_scale,
         indel_reg_policy: fusion_cfg.indel_reg_policy,
-        default_indel_mode: fusion_cfg.default_indel_mode,
         fusion_indel_phys3d_alpha: fusion_cfg.fusion_indel_phys3d_alpha,
         s3d_potts_temp: fusion_cfg.s3d_potts_temp,
         evo_potts_temp: fusion_cfg.evo_potts_temp,

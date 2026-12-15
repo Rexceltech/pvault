@@ -20,16 +20,16 @@
 )]
 
 use pvault_core::biophysics::pvvep::{
-    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, PVVEP07_HEADER_BYTES, Pvvep07DefaultIndelMode,
-    Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr, Pvvep07PartnerInput, Pvvep07ProteinInput,
-    Pvvep07Scratch, Pvvep07Struct3dExtra, Pvvep07TowerOutput, Pvvep07WeightsView,
-    PvvepAnyWeightsProof, PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput,
-    PvvepProteinInput, PvvepScratch, PvvepStruct3dInput, PvvepStructureModality, PvvepWeightsView,
+    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, PVVEP07_HEADER_BYTES, Pvvep07EvoMsaInput,
+    Pvvep07GaussDcaCsr, Pvvep07PartnerInput, Pvvep07ProteinInput, Pvvep07Scratch,
+    Pvvep07Struct3dExtra, Pvvep07TowerOutput, Pvvep07WeightsView, PvvepAnyWeightsProof,
+    PvvepApcMiCsr, PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput,
+    PvvepScratch, PvvepStruct3dInput, PvvepStructureModality, PvvepWeightsView,
     compute_pvvep07_header_crc32c, compute_pvvep07_tower_rms_scale, fuse_pvvep07_towers,
     infer_pvvep, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward, score_multi_mutant_delta_e,
-    score_pvvep07_indel_edit, score_pvvep07_indel_edit_with_mode, score_pvvep07_multi_mutant,
-    score_pvvep07_single_mutant, score_pvvep07_tower_single_delta_e, score_single_mutant_delta_e,
-    validate_pvvep_any_bytes, validate_pvvep_bytes, validate_pvvep07_bytes,
+    score_pvvep07_indel_edit, score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
+    score_pvvep07_tower_single_delta_e, score_single_mutant_delta_e, validate_pvvep_any_bytes,
+    validate_pvvep_bytes, validate_pvvep07_bytes,
 };
 use pvault_core::epistasis::GaussDcaPairRecord;
 use std::path::Path;
@@ -1009,7 +1009,7 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
         assert!(dfuse_sde < tol, "{case_name}: fused single_de {dfuse_sde}");
         assert!(dpt_sde < tol, "{case_name}: pt fused single_de {dpt_sde}");
 
-        // 4. S2 / UnifiedMdi Thermodynamic Indels parity across all edit classes
+        // 4. UnifiedMdi Thermodynamic Indels parity across all edit classes
         let mut max_indel_err = 0.0_f64;
         for ic in case["indel_cases"].as_array().expect("indel_cases") {
             let iname = ic["name"].as_str().expect("iname");
@@ -1033,13 +1033,8 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
                 let iname = ic["name"].as_str().expect("iname");
                 let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
                 let ref_score = ic["score"].as_f64().expect("unified_mdi score");
-                let rust_score = score_pvvep07_indel_edit_with_mode(
-                    &fused,
-                    &aa_u8,
-                    &wt_ascii,
-                    mut_seq.as_bytes(),
-                    Pvvep07DefaultIndelMode::UnifiedMdi,
-                );
+                let rust_score =
+                    score_pvvep07_indel_edit(&fused, &aa_u8, &wt_ascii, mut_seq.as_bytes());
                 let err = (rust_score - ref_score).abs();
                 max_umdi_err = max_umdi_err.max(err);
                 assert!(
@@ -1093,12 +1088,11 @@ fn pvvep07_real_model_golden_parity_and_l256_bench() {
                     let iname = ic["name"].as_str().expect("iname");
                     let mut_seq = ic["mut_seq"].as_str().expect("mut_seq");
                     let ref_score = ic["score"].as_f64().expect("standalone score");
-                    let rust_score = score_pvvep07_indel_edit_with_mode(
+                    let rust_score = score_pvvep07_indel_edit(
                         target_fused,
                         &aa_u8,
                         &wt_ascii,
                         mut_seq.as_bytes(),
-                        Pvvep07DefaultIndelMode::UnifiedMdi,
                     );
                     let err = (rust_score - ref_score).abs();
                     max_standalone_indel_err = max_standalone_indel_err.max(err);

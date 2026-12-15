@@ -15,9 +15,10 @@ All `UnifiedMdi` span terms—HMM transitions, temperature-calibrated Potts WT m
 `J_ij` / Hopfield corrections (`/ T_t`), bounded uniform-reference 20-AA insertion emission log-odds
 (`log_probs[a] + ln(20) <= +ln 20`), and compensating register-shift substitution costs
 (`w_i * (cond_t[i, alt] - cond_t[i, wt]) / T_t`)—are accumulated in homogeneous calibrated physical
-`T = 1.0` nats, marginalized via Boltzmann log-mean-exp at exact thermodynamic inverse temperature
-`beta = 1.0 nat^-1`, and divided once by `sigma_cal_ref_nats` after marginalization to emit
-cross-gene unit-RMS z-units. Insertions omit `- c_junc` and abstain on terminal boundaries.
+`T = 1.0` nats, marginalized via exact Durbin (1998) Profile-HMM Forward `log_sum_exp`
+(`ln sum_k exp(E_k)`) at exact thermodynamic inverse temperature `beta = 1.0 nat^-1` (zero `/ K`
+division), and divided once by `sigma_cal_ref_nats` after marginalization to emit cross-gene
+unit-RMS z-units. Insertions omit `- c_junc` and abstain on terminal boundaries.
 """
 
 from __future__ import annotations
@@ -379,15 +380,26 @@ def _zero_sum_wt_margin_nats_numpy(cond_row: np.ndarray, aa_idx: int) -> float:
     return float(row[aa_idx] - np.mean(row))
 
 
-def boltzmann_log_mean_exp_numpy(cand_scores: list[float] | np.ndarray, beta: float) -> float:
-    """Stabilized Boltzmann log-mean-exp `(1 / beta) * log(mean_k exp(beta * s_k))`."""
+def durbin_forward_log_sum_exp_numpy(cand_scores: list[float] | np.ndarray) -> float:
+    """Exact stabilized Durbin (1998) Profile-HMM Forward `log_sum_exp` at physical `beta = 1.0 nat^-1`:
+    `ln(sum_{k=1..K} exp(s_k)) = m_max + ln(sum_{k=1..K} exp(s_k - m_max))` (zero `/ K` division).
+
+    Edge-case guarantees matching Rust `RegisterShiftWindow::marginalize_f64`:
+    - Empty input returns `0.0`.
+    - Singleton input returns `arr[0]` with exact 0-ULP identity.
+    - Any `NaN` propagates `NaN`; all `-Inf` returns `-Inf`; any `+Inf` (no `NaN`) returns `+Inf`.
+    """
     arr = np.asarray(cand_scores, dtype=np.float64)
     if arr.size == 0:
         return 0.0
-    b = float(beta)
-    scaled = b * arr
-    m_max = float(np.max(scaled))
-    return float((m_max + math.log(float(np.mean(np.exp(scaled - m_max))))) / b)
+    if arr.size == 1:
+        return float(arr.reshape(-1)[0])
+    if bool(np.any(np.isnan(arr))):
+        return float("nan")
+    m_max = float(np.max(arr))
+    if not math.isfinite(m_max):
+        return m_max
+    return float(m_max + math.log(float(np.sum(np.exp(arr - m_max)))))
 
 
 def fused_sigma_cal_ref_nats_numpy(
@@ -868,6 +880,10 @@ def score_indel_edit_unified_mdi_numpy(
 
     cand_nats: list[float] = []
     if del_len > 0:
+        lo = max(ds0 - hw, 0)
+        hi = min(de0 + hw + 1, seq_len)
+        if not bool(np.any(sw[lo:hi] != 0.0)):
+            return 0.0
         for delta in range(-hw, hw + 1):
             ds = ds0 + delta
             de = de0 + delta
@@ -893,6 +909,10 @@ def score_indel_edit_unified_mdi_numpy(
                 + sub_cost_nats
             )
     else:
+        lo = max(ds0 - hw - 1, 0)
+        hi = min(ds0 + hw + 1, seq_len)
+        if not bool(np.any(sw[lo:hi] != 0.0)):
+            return 0.0
         mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
         for delta in range(-hw, hw + 1):
             p = ds0 + delta
@@ -916,7 +936,7 @@ def score_indel_edit_unified_mdi_numpy(
                 )
                 + sub_cost_nats
             )
-    free_energy_nats = boltzmann_log_mean_exp_numpy(cand_nats, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS)
+    free_energy_nats = durbin_forward_log_sum_exp_numpy(cand_nats)
     return float(free_energy_nats / sigma_cal_ref_eff)
 
 
@@ -1068,6 +1088,20 @@ def score_fused_indel_edit_unified_mdi_numpy(
 
     cand_nats: list[float] = []
     if del_len > 0:
+        lo = max(ds0 - hw, 0)
+        hi = min(de0 + hw + 1, seq_len)
+        has_s3d_ev = (
+            s3d_out is not None
+            and fused.get("sigma_3d") is not None
+            and bool(np.any(alpha_3d[lo:hi] != 0.0))
+        )
+        has_evo_ev = (
+            evo_out is not None
+            and fused.get("sigma_evo") is not None
+            and bool(np.any(beta_evo[lo:hi] != 0.0))
+        )
+        if not (has_s3d_ev or has_evo_ev):
+            return 0.0
         for delta in range(-hw, hw + 1):
             ds = ds0 + delta
             de = de0 + delta
@@ -1087,6 +1121,20 @@ def score_fused_indel_edit_unified_mdi_numpy(
                     sub_cost_nats += _eval_sub_nats(pos, alt_aa)
             cand_nats.append(_eval_del_nats(ds, de) + sub_cost_nats)
     else:
+        lo = max(ds0 - hw - 1, 0)
+        hi = min(ds0 + hw + 1, seq_len)
+        has_s3d_ev = (
+            s3d_out is not None
+            and fused.get("sigma_3d") is not None
+            and bool(np.any(alpha_3d[lo:hi] != 0.0))
+        )
+        has_evo_ev = (
+            evo_out is not None
+            and fused.get("sigma_evo") is not None
+            and bool(np.any(beta_evo[lo:hi] != 0.0))
+        )
+        if not (has_s3d_ev or has_evo_ev):
+            return 0.0
         mut_aa = np.concatenate([wt[:ds0], ins, wt[ds0:]], axis=0)
         for delta in range(-hw, hw + 1):
             p = ds0 + delta
@@ -1105,7 +1153,7 @@ def score_fused_indel_edit_unified_mdi_numpy(
                     alt_aa = int(mut_aa[ds0 - k_sh + ins_len + t])
                     sub_cost_nats += _eval_sub_nats(pos, alt_aa)
             cand_nats.append(_eval_ins_nats(p, mut_aa[p : p + ins_len]) + sub_cost_nats)
-    free_energy_nats = boltzmann_log_mean_exp_numpy(cand_nats, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS)
+    free_energy_nats = durbin_forward_log_sum_exp_numpy(cand_nats)
     return float(free_energy_nats / sigma_cal_ref_eff)
 
 

@@ -15,11 +15,10 @@ use pvault_3d::indel_3d::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07DefaultIndelMode, Pvvep07FusedOutput,
-    Pvvep07ProteinInput, Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime,
-    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep07_towers, infer_pvvep,
-    resolve_pvvep_regime, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span,
+    MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07FusedOutput, Pvvep07ProteinInput,
+    Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput,
+    PvvepScratch, fuse_pvvep07_towers, infer_pvvep, resolve_pvvep_regime, run_pvvep07_evo_forward,
+    run_pvvep07_struct3d_forward, score_indel_edit, score_multi_mutant_delta_e,
     score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{
@@ -324,7 +323,6 @@ pub(crate) struct PvvepProteinLandscape {
     wt_aa: Vec<u8>,
     wt_ascii: Vec<u8>,
     neural: LandscapeNeuralOutput,
-    default_indel_mode: Pvvep07DefaultIndelMode,
     pub(crate) ref_to_atom: Vec<Option<usize>>,
     pub(crate) struct3d_col_covered: Vec<bool>,
     pub(crate) msa_col_covered: Vec<bool>,
@@ -644,31 +642,25 @@ impl PvvepProteinLandscape {
     }
 
     /// Evaluates an arbitrary in-frame deletion, insertion, truncation, or mixed indel via
-    /// `PVVEP07` `HybridS2` (or `PurePotts` when configured by the model header) in canonical wire
-    /// bits (`INV-VEP-CALIBRATION-UNITS-1`).
+    /// `PVVEP07` `UnifiedMdi` (or legacy `PVVEP01` default hybrid path) in canonical wire
+    /// bits (`INV-VEP-CALIBRATION-UNITS-1`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
     #[must_use]
-    pub(crate) fn score_indel_bits(
-        &self,
-        query_residues: &[Residue],
-        pure_potts_override: bool,
-    ) -> Option<f32> {
-        self.score_indel_bits_with_span(query_residues, None, pure_potts_override)
+    pub(crate) fn score_indel_bits(&self, query_residues: &[Residue]) -> Option<f32> {
+        self.score_indel_bits_with_span(query_residues, None)
     }
 
     /// Evaluates a single contiguous indel edit `(del_start..del_end, ins_residues)` in 0-based
     /// cargo coordinates in canonical wire bits (`INV-VEP-CALIBRATION-UNITS-1`,
-    /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`).
+    /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
     ///
-    /// Bypasses bolt-on `score_analytical_indel_edit_bits` whenever
-    /// `pure_potts_override || self.default_indel_mode != Pvvep07DefaultIndelMode::HybridS2`
-    /// (so both `PurePotts` and `UnifiedMdi` receive `0` bolt-on analytical bits).
+    /// `PVVEP07` unconditionally executes `UnifiedMdi` (zero bolt-on analytical bits); legacy
+    /// `PVVEP01` retains its single default hybrid path.
     #[must_use]
     pub(crate) fn score_indel_span_bits(
         &self,
         del_start: usize,
         del_end: usize,
         ins_residues: &[Residue],
-        pure_potts_override: bool,
     ) -> Option<f32> {
         let ds0 = del_start.min(self.wt_ascii.len());
         let de0 = del_end.max(ds0).min(self.wt_ascii.len());
@@ -678,26 +670,23 @@ impl PvvepProteinLandscape {
             return Some(0.0);
         }
         let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
-        let score_potts_nats = match &self.neural {
+        let total_bits = match &self.neural {
             LandscapeNeuralOutput::V7(fused) => {
-                if self.default_indel_mode == Pvvep07DefaultIndelMode::UnifiedMdi {
-                    let bundle = (!pure_potts_override)
-                        .then(|| {
-                            self.analytical_3d
-                                .as_ref()
-                                .map(OwnedAnalyticalIndel3d::as_bundle)
-                        })
-                        .flatten();
-                    score_pvvep07_indel_edit_span_unified_mdi_with_3d(
-                        fused,
-                        &self.wt_aa,
-                        (ds0, de0),
-                        &ins_ascii,
-                        bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
-                    )
-                } else {
-                    score_pvvep07_indel_edit_span(fused, &self.wt_aa, (ds0, de0), &ins_ascii)
+                let bundle = self
+                    .analytical_3d
+                    .as_ref()
+                    .map(OwnedAnalyticalIndel3d::as_bundle);
+                let score_z = score_pvvep07_indel_edit_span_unified_mdi_with_3d(
+                    fused,
+                    &self.wt_aa,
+                    (ds0, de0),
+                    &ins_ascii,
+                    bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
+                );
+                if !score_z.is_finite() {
+                    return None;
                 }
+                score_z * fused.scale_bits()
             }
             LandscapeNeuralOutput::V1 {
                 potts, single_de, ..
@@ -706,51 +695,34 @@ impl PvvepProteinLandscape {
                 mut_ascii.extend_from_slice(&self.wt_ascii[..ds0]);
                 mut_ascii.extend_from_slice(&ins_ascii);
                 mut_ascii.extend_from_slice(&self.wt_ascii[de0..]);
-                score_indel_edit(potts, &self.wt_aa, single_de, &self.wt_ascii, &mut_ascii)
-            }
-        };
-        if !score_potts_nats.is_finite() {
-            return None;
-        }
-
-        let bypass_analytical =
-            pure_potts_override || self.default_indel_mode != Pvvep07DefaultIndelMode::HybridS2;
-        let analytical_bits = if bypass_analytical || del_len == ins_len {
-            0.0_f64
-        } else {
-            let (msa_profiles, r_msa) = match self.analytical_msa.as_ref() {
-                Some(a) => (
-                    Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
-                    a.r_msa,
-                ),
-                None => (None, 0.0),
-            };
-            let bundle = self
-                .analytical_3d
-                .as_ref()
-                .map(OwnedAnalyticalIndel3d::as_bundle);
-            score_analytical_indel_edit_bits(
-                &self.ref_residues,
-                (ds0, de0),
-                ins_residues,
-                msa_profiles,
-                r_msa,
-                bundle.as_ref(),
-            )
-        };
-
-        // `INV-V70-UNIT-HOMOGENEITY-1` / `INV-VEP-CALIBRATION-UNITS-1` / `INV-W25-HYBRIDS2-UNIT-PARITY-4`:
-        // - Under `V7`, all neural indel modes (`UnifiedMdi`, `HybridS2`, `PurePotts`) and equal-length
-        //   replacements return unit-RMS z-units -> multiply by `fused.scale_bits()`
-        //   (`fused.sigma_cal_ref_nats() * LOG2_E`) and add `2.0 * analytical_bits` (zero unless `HybridS2`),
-        //   matching `score-dms` z-units `* fused.scale_bits()` identically (`LN_2 * LOG2_E == 1.0`).
-        // - Legacy `V1` returns raw nats -> multiply by `LOG2_E` + `2.0 * analytical_bits`.
-        let total_bits = match &self.neural {
-            LandscapeNeuralOutput::V7(fused) => {
-                score_potts_nats * fused.scale_bits()
-                    + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits
-            }
-            LandscapeNeuralOutput::V1 { .. } => {
+                let score_potts_nats =
+                    score_indel_edit(potts, &self.wt_aa, single_de, &self.wt_ascii, &mut_ascii);
+                if !score_potts_nats.is_finite() {
+                    return None;
+                }
+                let analytical_bits = if del_len == ins_len {
+                    0.0_f64
+                } else {
+                    let (msa_profiles, r_msa) = match self.analytical_msa.as_ref() {
+                        Some(a) => (
+                            Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
+                            a.r_msa,
+                        ),
+                        None => (None, 0.0),
+                    };
+                    let bundle = self
+                        .analytical_3d
+                        .as_ref()
+                        .map(OwnedAnalyticalIndel3d::as_bundle);
+                    score_analytical_indel_edit_bits(
+                        &self.ref_residues,
+                        (ds0, de0),
+                        ins_residues,
+                        msa_profiles,
+                        r_msa,
+                        bundle.as_ref(),
+                    )
+                };
                 score_potts_nats * core::f64::consts::LOG2_E
                     + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * analytical_bits
             }
@@ -768,7 +740,6 @@ impl PvvepProteinLandscape {
         &self,
         query_residues: &[Residue],
         explicit_span: Option<(usize, usize, usize)>,
-        pure_potts_override: bool,
     ) -> Option<f32> {
         if query_residues.is_empty() {
             return None;
@@ -787,7 +758,7 @@ impl PvvepProteinLandscape {
             },
         );
         let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
-        self.score_indel_span_bits(del_start, del_end, ins_slice, pure_potts_override)
+        self.score_indel_span_bits(del_start, del_end, ins_slice)
     }
 }
 
@@ -1257,20 +1228,20 @@ impl ChainVepCache {
     ) -> Option<PvvepProteinLandscape> {
         let l = ref_residues.len();
         let v5_cfg = v5_view.config();
-        let (evo_bundle_opt, analytical_msa) = staged_pool
-            .and_then(|pool| {
-                // Pass `0.0_f32` so `run_pvvep07_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
-                // exactly once post-hoc on the f16-rounded tracks (`kernel_v2.rs`), maintaining
-                // bit-for-bit parity with `dms_scoring::vep` and `sci-oracles::fitness_shared`.
-                summarize_evo_v5_from_staged_pool(
-                    ref_residues,
-                    pool,
-                    0.0_f32,
-                    true,
-                    self.msa_scratch.mi_scratch_mut(),
-                )
-            })
-            .map_or((None, None), |(b, a)| (Some(b), a));
+        let evo_bundle_opt = staged_pool.and_then(|pool| {
+            // Pass `0.0_f32` so `run_pvvep07_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
+            // exactly once post-hoc on the f16-rounded tracks (`kernel_v2.rs`), maintaining
+            // bit-for-bit parity with `dms_scoring::vep` and `sci-oracles::fitness_shared`.
+            // `hoist_analytical = false`: `PVVEP07` `UnifiedMdi` never consumes bolt-on analytical MSA.
+            summarize_evo_v5_from_staged_pool(
+                ref_residues,
+                pool,
+                0.0_f32,
+                false,
+                self.msa_scratch.mi_scratch_mut(),
+            )
+            .map(|(b, _)| b)
+        });
         let has_evo = evo_bundle_opt
             .as_ref()
             .is_some_and(|b| b.n_eff_full.is_finite() && b.n_eff_full > 0.0);
@@ -1318,11 +1289,10 @@ impl ChainVepCache {
             wt_aa: prep.wt_aa,
             wt_ascii: prep.wt_ascii,
             neural: LandscapeNeuralOutput::V7(Box::new(fused)),
-            default_indel_mode: v5_cfg.fusion.default_indel_mode,
             ref_to_atom: prep.ref_to_atom,
             struct3d_col_covered,
             msa_col_covered,
-            analytical_msa: run_evo.then_some(analytical_msa).flatten(),
+            analytical_msa: None,
             analytical_3d: run_3d.then_some(prep.analytical_3d).flatten(),
             cofactor_blind_atom_mask: prep.cofactor_blind,
             template_mismatch_atom_mask: prep.template_mismatch,
@@ -1414,7 +1384,6 @@ impl ChainVepCache {
                 has_evo,
                 has_3d: prep.has_3d,
             },
-            default_indel_mode: Pvvep07DefaultIndelMode::HybridS2,
             ref_to_atom: prep.ref_to_atom,
             struct3d_col_covered,
             msa_col_covered,
@@ -1941,7 +1910,7 @@ fn score_single_construct_on_landscape(
             })
         }
         PairwiseEditClassification::IndelOrMixed { mutated_positions } => {
-            let total_bits = landscape.score_indel_bits(query_residues, false)?;
+            let total_bits = landscape.score_indel_bits(query_residues)?;
             let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
                 composite_score: total_bits,
                 msa_total_delta_e: landscape.has_evo().then_some(total_bits),
@@ -2385,7 +2354,7 @@ pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     }
 
     // Unanchored terminal-truncation-only subcase (`total_mutated_positions == 0 && aligned_positions
-    // < active_3d.len()`): score via `PVVEP07` `HybridS2` 3D-only so zero-point WT checks stay exact.
+    // < active_3d.len()`): score via `PVVEP07` `UnifiedMdi` 3D-only so zero-point WT checks stay exact.
     let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest {
         model: inp.vep_model,
         ref_residues: active_3d,
@@ -3866,7 +3835,7 @@ fn score_decomposed_indel_events(
     let mut gap_scores: Vec<f32> = Vec::with_capacity(gap_edits.len());
     for (del_start, del_end, ins_residues) in gap_edits {
         let gap_bits = landscape
-            .score_indel_span_bits(*del_start, *del_end, ins_residues, false)
+            .score_indel_span_bits(*del_start, *del_end, ins_residues)
             .ok_or(false)?;
         total_bits_f64 += f64::from(gap_bits);
         gap_scores.push(gap_bits);
