@@ -3835,10 +3835,10 @@ mod wave5_occupancy_tests {
             .collect();
         let prof = CladeConservationProfile {
             cluster_id: ClusterId::new(1).expect("cid"),
-            total_cluster_seqs: 150,
-            matched_seq_count: 150,
-            neff: 150.0,
-            neff_per_sqrt_len: 37.5,
+            total_cluster_seqs: 200,
+            matched_seq_count: 200,
+            neff: 200.0,
+            neff_per_sqrt_len: 50.0,
             foldability_tier: crate::reader::FoldabilityTier::AlphaFold3Ready,
             centroid_residues: centroid.clone(),
             columns: cols,

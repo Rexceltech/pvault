@@ -1029,9 +1029,8 @@ pub fn compute_pure_physics_ddg_f16(
         };
         let b2 = burial * burial;
         let dssp_2bit = if has_dssp { dssp_3di_u8[i] & 0x03 } else { 0 };
-        let pos_phi_gly = wt == GLY_AA_IDX
-            && backbone_phi_deg(coord_n_ca_c_o_f32, coord_mask_u8, i)
-                .is_some_and(|phi| phi > 15.0 && phi < 165.0);
+        let is_pos_phi = backbone_phi_deg(coord_n_ca_c_o_f32, coord_mask_u8, i)
+            .is_some_and(|phi| phi > 15.0 && phi < 165.0);
 
         let mut e_mj = [RtUnits(0.0); NUM_AA_CHANNELS];
         for (a, slot) in e_mj.iter_mut().enumerate() {
@@ -1068,8 +1067,12 @@ pub fn compute_pure_physics_ddg_f16(
                 2 => -(SHEET_PENALTY[a] - SHEET_PENALTY[wt]),
                 _ => KcalPerMol(0.0),
             };
-            if pos_phi_gly {
-                ddg_bb = ddg_bb - KcalPerMol(2.5);
+            if is_pos_phi {
+                if wt == GLY_AA_IDX {
+                    ddg_bb = ddg_bb - KcalPerMol(2.5);
+                } else if a == GLY_AA_IDX {
+                    ddg_bb = ddg_bb + KcalPerMol(2.5);
+                }
             }
             let total_kcal: KcalPerMol = ddg_mj + ddg_steric + ddg_bb.scale(0.7);
             let comp = total_kcal.0.clamp(-50.0, 50.0) as f32;
@@ -1277,5 +1280,83 @@ mod tests {
             0.0,
             "NaN N-coord fallback to CA must cleanly see 0 contacts at 8.4 A"
         );
+    }
+
+    #[test]
+    fn pos_phi_gly_backbone_term_is_thermodynamically_antisymmetric() {
+        // Construct a 3-residue backbone with exact positive dihedral phi(1) in (15°, 165°)
+        // and isolated from non-bonded contacts (> 15 A from any third neighbor) with burial = 0
+        // and dssp = 0 so the only active term at site 1 is `pos_phi_gly` (scaled by 0.7).
+        // C(0) = (0, 1, 0), N(1) = (0, 0, 0), CA(1) = (1.458, 0, 0), C(1) = (1.958, 0.8, 0.9)
+        // gives a clean positive phi in (15°, 165°).
+        let mut coords = vec![0.0f32; 3 * BACKBONE_COORD_FLOATS];
+        // Residue 0: place N0/CA0/O0 far enough; only C0 enters backbone_phi_deg(1)
+        coords[0..12].copy_from_slice(&[
+            -2.0, 2.0, 0.0, // N0
+            -1.0, 1.5, 0.0, // CA0
+            0.0, 1.0, 0.0, // C0
+            0.0, 2.2, 0.0, // O0
+        ]);
+        // Residue 1: N1=(0,0,0), CA1=(1.458,0,0), C1=(1.958,0.8,0.9), O1=(1.958,0.8,2.1)
+        coords[12..24].copy_from_slice(&[
+            0.0, 0.0, 0.0, // N1
+            1.458, 0.0, 0.0, // CA1
+            1.958, 0.8, 0.9, // C1
+            1.958, 0.8, 2.1, // O1
+        ]);
+        // Residue 2: placed far away (only needed so |valid_idx| >= 2, zero contacts with site 1)
+        coords[24..36].copy_from_slice(&[
+            30.0, 0.0, 0.0, // N2
+            31.458, 0.0, 0.0, // CA2
+            32.0, 1.2, 0.0, // C2
+            32.0, 2.4, 0.0, // O2
+        ]);
+        let mask = [1u8; 3];
+        let phi1 = backbone_phi_deg(&coords, &mask, 1).expect("valid phi at site 1");
+        assert!(
+            phi1 > 15.0 && phi1 < 165.0,
+            "test fixture must have positive phi in (15, 165), got {phi1}"
+        );
+        let hse = [0u16; 3 * NUM_HSE_CHANNELS];
+        let dssp = [0u8; 3];
+
+        // Residue 0 and 1 are sequential neighbors (|i - j| == 1), skipped by build_phys_ddg_neighborhood
+        // (which requires |i - j| >= 2), so burial == 0 and MJ contacts == 0 at site 1!
+        let seq_g = [Residue::A, Residue::G, Residue::A];
+        let (out_g, ok_g) = compute_pure_physics_ddg_f16(&seq_g, &coords, &mask, &hse, &dssp);
+        assert!(ok_g);
+        let expected_gx: f32 = -2.5 * 0.7;
+        let expected_xg: f32 = 2.5 * 0.7;
+        for mut_idx in 0..NUM_AA_CHANNELS {
+            if mut_idx == GLY_AA_IDX {
+                assert_eq!(f16_bits_to_f32(out_g[NUM_AA_CHANNELS + mut_idx]), 0.0);
+                continue;
+            }
+            let gx = f16_bits_to_f32(out_g[NUM_AA_CHANNELS + mut_idx]);
+            assert!(
+                (gx - expected_gx).abs() < 1e-2,
+                "G->{mut_idx} at positive phi must equal {expected_gx}, got {gx}"
+            );
+
+            let seq_x = [Residue::A, Residue::ALL[mut_idx], Residue::A];
+            let (out_x, ok_x) = compute_pure_physics_ddg_f16(&seq_x, &coords, &mask, &hse, &dssp);
+            assert!(ok_x);
+            let xg = f16_bits_to_f32(out_x[NUM_AA_CHANNELS + GLY_AA_IDX]);
+            assert!(
+                (xg - expected_xg).abs() < 1e-2,
+                "{mut_idx}->G at positive phi must equal {expected_xg}, got {xg}"
+            );
+            assert!(
+                (gx + xg).abs() < 1e-2,
+                "pos_phi_gly must be antisymmetric: G->{mut_idx}={gx}, {mut_idx}->G={xg}"
+            );
+            // Non-Gly -> Non-Gly has zero pos_phi_gly contribution
+            let other = usize::from(mut_idx == 0);
+            assert_eq!(
+                f16_bits_to_f32(out_x[NUM_AA_CHANNELS + other]),
+                0.0,
+                "non-Gly -> non-Gly at positive phi must have 0.0 pos_phi_gly delta"
+            );
+        }
     }
 }

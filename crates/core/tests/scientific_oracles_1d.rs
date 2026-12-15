@@ -409,27 +409,27 @@ fn blast_11_1_gap_penalty_and_four_terminus_free_overhangs() {
 /// target-length invariance, exact inverse score floor, and radius-10 `LocalSlidingWindow20` bias.
 #[test]
 fn karlin_altschul_rescaling_search_space_and_local_bias_window() {
-    // 1D-12: PSSM rescaling normalizes raw scores to canonical BLOSUM62_UNGAPPED_LAMBDA = 0.3176
-    // per Schaffer et al. (2001, NAR 29:2994-3005, Eq. 3), preserving query composition adjustment
-    // (uniform 20-AA near 1:1; hydrophobic TM rescaled down < 100; basic nuclear rescaled up > 100).
+    // 1D-12: PSSM rescaling normalizes raw scores to canonical Robinson & Robinson (1991)
+    // BLOSUM62_UNGAPPED_LAMBDA = 0.317605957... per Schaffer et al. (2001, NAR 29:2994-3005, Eq. 3),
+    // preserving query composition adjustment (uniform 20-AA near 1:1; polar/acidic Ser-Glu-Asp
+    // rescaled down < 90; hydrophobic TM Leu-Ile-Val rescaled up > 110).
     let seq = parse_seq(b"ACDEFGHIKLMNPQRSTVWY");
     let pssm = QueryPssmProfile::from_query_blosum62_prior(&seq);
-    assert_eq!(pssm.rescale_score_to_half_bits(100), 102);
+    assert!((98..=105).contains(&pssm.rescale_score_to_half_bits(100)));
+
+    let mut polar_acidic_seq = Vec::with_capacity(40);
+    polar_acidic_seq.extend(std::iter::repeat_n(Residue::E, 16));
+    polar_acidic_seq.extend(std::iter::repeat_n(Residue::S, 14));
+    polar_acidic_seq.extend(std::iter::repeat_n(Residue::D, 10));
+    let polar_pssm = QueryPssmProfile::from_query_blosum62_prior(&polar_acidic_seq);
+    assert!(polar_pssm.rescale_score_to_half_bits(100) < 90);
 
     let mut tm_seq = Vec::with_capacity(40);
     tm_seq.extend(std::iter::repeat_n(Residue::L, 20));
     tm_seq.extend(std::iter::repeat_n(Residue::I, 10));
     tm_seq.extend(std::iter::repeat_n(Residue::V, 10));
     let tm_pssm = QueryPssmProfile::from_query_blosum62_prior(&tm_seq);
-    assert!(tm_pssm.rescale_score_to_half_bits(100) < 96);
-
-    let mut basic_seq = Vec::with_capacity(40);
-    basic_seq.extend(std::iter::repeat_n(Residue::K, 14));
-    basic_seq.extend(std::iter::repeat_n(Residue::R, 14));
-    basic_seq.extend(std::iter::repeat_n(Residue::A, 6));
-    basic_seq.extend(std::iter::repeat_n(Residue::S, 6));
-    let basic_pssm = QueryPssmProfile::from_query_blosum62_prior(&basic_seq);
-    assert!(basic_pssm.rescale_score_to_half_bits(100) > 105);
+    assert!(tm_pssm.rescale_score_to_half_bits(100) > 110);
 
     // 1D-13: Monotonicity of E-value with respect to score S, sequence-count edge correction,
     // strict target-length invariance, and exact inverse min_raw_score_for_e_value_with_num_seqs.

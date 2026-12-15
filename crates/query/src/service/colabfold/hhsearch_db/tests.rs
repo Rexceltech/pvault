@@ -478,3 +478,22 @@ fn three_tier_synthesis_homomer_dssp_readonly_join_dp_cap_and_tier2_batch_cap() 
     assert_eq!(dp_capped.tier_counts.tier3_orphan, 1);
     assert_eq!(dp_capped.tier_counts.tier1_p3djoin, 0);
 }
+
+#[test]
+fn hhm_global_neff_uses_arithmetic_mean_avoiding_jensen_geometric_bias() {
+    // 2-column MSA with 4 equally weighted sequences:
+    // - Col 0: conserved A (H_0 = 0 bits -> 2^{H_0} = 1.0)
+    // - Col 1: uniform {A, C, D, E} (H_1 = 2 bits -> 2^{H_1} = 4.0)
+    // Canonical HH-suite3 arithmetic mean: (1.0 + 4.0) / 2 = 2.5 (vs Jensen-biased geometric 2^{1.0} = 2.0).
+    let master = residues_from_str("AA");
+    let mut msa = FlatProjectedMsa::new_master(&master, 4);
+    assert!(msa.push_projected_homolog(b"s1", b"AC"));
+    assert!(msa.push_projected_homolog(b"s2", b"AD"));
+    assert!(msa.push_projected_homolog(b"s3", b"AE"));
+    let hhm = compute_hmm_profile(&msa);
+    assert!(
+        (hhm.global_neff - 2.5).abs() < 1e-6,
+        "A8: HHM global_neff must use canonical arithmetic mean (1+4)/2 = 2.5, not geometric 2.0 (got {})",
+        hhm.global_neff
+    );
+}

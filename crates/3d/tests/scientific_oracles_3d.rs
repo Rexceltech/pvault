@@ -403,15 +403,20 @@ fn test_3d_07_state3di_terminus_partner_tangent() {
     }
     let descs_contig = extract_3di_descriptors(&atoms_beta_hp);
     let desc5_contig = descs_contig[5].expect("interior residue 5 must have descriptor");
+    // HA-11: Contiguous N-terminus j = 0 is strictly excluded from virtual-partner selection,
+    // so interior residue 5 selects an interior partner with genuine non-collinear cos_34 and
+    // non-eclipsed backbone torsions (zero cos_34 == 1.0 clamp and zero synthetic [0.0, 1.0]).
     assert!(
-        (desc5_contig.0[1] - 1.0).abs() < 1e-5,
-        "Expected one-sided terminal partner tangent cos_34 == 1.0 at contiguous N-terminus j = 0, got {}",
+        desc5_contig.0[1] < 0.9999,
+        "HA-11: interior residue 5 must not select terminus j = 0 (cos_34 = {})",
         desc5_contig.0[1]
     );
-    assert!((desc5_contig.0[14] - 0.0).abs() < 1e-6);
-    assert!((desc5_contig.0[15] - 1.0).abs() < 1e-6);
+    assert!(
+        !(desc5_contig.0[14].abs() < 1e-6 && (desc5_contig.0[15] - 1.0).abs() < 1e-6),
+        "HA-11: partner phi_j must not be synthetic eclipsed boundary [0.0, 1.0]"
+    );
 
-    // 2. Gapped 2-aa N-terminal sub-segment [0..2) placed near interior residue 6 -> one-sided tangent cos_34 == 1.0.
+    // 2. Gapped 2-aa N-terminal sub-segment [0..2) placed near interior residue 6 is excluded (HA-11).
     let seq_seg = vec![Residue::A; 9];
     let angles_seg = vec![(-60.0 * deg, -45.0 * deg, PI); 9];
     let mut atoms_seg = synthesize_ideal_backbone(&seq_seg, &angles_seg);
@@ -439,14 +444,16 @@ fn test_3d_07_state3di_terminus_partner_tangent() {
     let descs_seg = extract_3di_descriptors(&atoms_seg);
     let desc6_seg = descs_seg[6].expect("interior residue 6 must have descriptor");
     assert!(
-        (desc6_seg.0[1] - 1.0).abs() < 1e-5,
-        "Expected one-sided sub-segment terminal tangent cos_34 == 1.0 on 2-aa sub-segment, got {}",
+        desc6_seg.0[1] < 0.9999,
+        "HA-11: 2-aa sub-segment must be excluded as partner (cos_34 = {})",
         desc6_seg.0[1]
     );
-    assert!((desc6_seg.0[14] - 0.0).abs() < 1e-6);
-    assert!((desc6_seg.0[15] - 1.0).abs() < 1e-6);
+    assert!(
+        !(desc6_seg.0[14].abs() < 1e-6 && (desc6_seg.0[15] - 1.0).abs() < 1e-6),
+        "HA-11: partner phi_j must not be synthetic boundary [0.0, 1.0]"
+    );
 
-    // 3. Severed 1-aa island [0..1) placed near interior residue 5 -> SE(3)-invariant zero tangent cos_34 == 0.0.
+    // 3. Severed 1-aa island [0..1) placed near interior residue 5 is excluded (HA-11).
     let angles_hp = vec![(-60.0 * deg, -45.0 * deg, PI); 8];
     let mut atoms_island = synthesize_ideal_backbone(&seq_hp, &angles_hp);
     let shift0 = sub(
@@ -466,12 +473,14 @@ fn test_3d_07_state3di_terminus_partner_tangent() {
     let descs_island = extract_3di_descriptors(&atoms_island);
     let desc5_island = descs_island[5].expect("interior residue 5 must have descriptor");
     assert!(
-        desc5_island.0[1].abs() < 1e-6,
-        "Expected zero partner tangent cos_34 == 0.0 on severed 1-aa island j = 0, got {}",
+        desc5_island.0[1].abs() > 1e-3 && desc5_island.0[1] < 0.9999,
+        "HA-11: severed 1-aa island must be excluded as partner (cos_34 = {})",
         desc5_island.0[1]
     );
-    assert!((desc5_island.0[14] - 0.0).abs() < 1e-6);
-    assert!((desc5_island.0[15] - 1.0).abs() < 1e-6);
+    assert!(
+        !(desc5_island.0[14].abs() < 1e-6 && (desc5_island.0[15] - 1.0).abs() < 1e-6),
+        "HA-11: partner phi_j must not be synthetic boundary [0.0, 1.0]"
+    );
 }
 
 /// (c-2) `3D-08` & `3D-09`: Kabsch TM-score beyond 1,200 residues and 4-aa seed schedule.

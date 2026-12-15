@@ -44,7 +44,10 @@ const MAX_ALT_CANDIDATES_PER_CHAIN: usize = 2;
 const MAX_ANCHOR_COLS_PER_CHAIN: usize = 16;
 
 /// Minimum number of unambiguous/operon seed rows required to activate inter-chain PMI scoring.
-const MIN_PMI_SEED_ROWS: usize = 4;
+/// Minimum paired seed rows required to train the inter-chain co-evolutionary PMI model (`B2`).
+/// Below `64` rows, 400-cell amino-acid contingency tables are severely underdetermined and
+/// `InterChainPmiModel` cleanly abstains.
+const MIN_PMI_SEED_ROWS: usize = 64;
 
 /// Synthesizes a taxonomic/operon-paired multimer alignment (`pair.a3m`) across $M \ge 2$ chains
 /// by intersecting organism `TaxId`s in Section 4 (`MetadataIndex`) and selecting the winning

@@ -21,12 +21,17 @@ pub const A3M_GOTOH_GAP_OPEN: i32 = -11;
 /// Standard NCBI BLAST / Altschul et al. (1997) BLOSUM62 affine gap-extension penalty (half-bits).
 pub const A3M_GOTOH_GAP_EXT: i32 = -1;
 
-/// Fixed-point per-column BLOSUM62 query alignment score in tenths of standard half-bits per
-/// aligned non-gap column (`1` unit = `0.1` half-bits/col = `0.05` bits/col; `2 B`, `Copy`, exact
-/// `Ord`, zero `f32`/`NaN` ordering hazards).
+/// Fixed-point per-column BLOSUM62 query alignment score in tenths of raw BLOSUM62 half-bit
+/// matrix units per aligned non-gap column (`1` unit = `0.1` half-bits/col = `0.05` nominal
+/// bits/col; exact ungapped scale `lambda_u / ln(2) ~= 0.4582` bits per matrix unit; `2 B`,
+/// `Copy`, exact `Ord`, zero `f32`/`NaN` ordering hazards).
 ///
-/// Follows `MMseqs2` `filterresult --qsc 0.8` (`Steinegger & Söding 2017`; `Mirdita et al. 2022`),
-/// where `0.8` half-bits/col (`0.40` bits/col) equals [`Self::MMSEQS_UNGAPPED_DEFAULT`] (`8`).
+/// Inspired by `MMseqs2` `filterresult --qsc 0.8` (`Steinegger & Söding 2017`; `Mirdita et al. 2022`):
+/// note that upstream `MMseqs2` (`MsaFilter.cpp`, `bitFactor = 0.5`) and `hhfilter -qsc` express
+/// `--qsc` in nominal bits/col (`0.8` bits/col = `1.6` half-bits/col), whereas `pvault`'s calibrated
+/// defaults [`Self::MMSEQS_UNGAPPED_DEFAULT`] (`8` = `0.8` half-bits/col = `0.40` nominal bits/col)
+/// and [`Self::MMSEQS_GAPPED_FLOOR`] (`4` = `0.4` half-bits/col = `0.20` nominal bits/col) operate
+/// in raw BLOSUM62 half-bits/col to preserve remote-homolog depth in unpaired MSA filtering.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QscHalfBitsPerColX10(i16);
@@ -40,10 +45,11 @@ impl QscHalfBitsPerColX10 {
     /// Sentinel minimum value (`i16::MIN`), emitted for empty / all-gap rows (`non_gap_cols == 0`).
     pub const MIN: Self = Self(i16::MIN);
 
-    /// `MMseqs2` `filterresult --qsc 0.8` ungapped BLOSUM62 default (`0.8` half-bits/col = `0.40` bits/col).
+    /// Calibrated ungapped BLOSUM62 half-bit/col floor (`0.8` raw half-bits/col = `0.40` nominal bits/col;
+    /// half the `0.8` bits/col `MMseqs2`/`hhfilter` cutoff to preserve remote-family MSA depth).
     pub const MMSEQS_UNGAPPED_DEFAULT: Self = Self(8);
 
-    /// Calibrated gapped Gotoh (`-11/-1`) floor matching `api.colabfold.com` (`0.4` half-bits/col = `0.20` bits/col).
+    /// Calibrated gapped Gotoh (`-11/-1`) half-bit/col floor (`0.4` raw half-bits/col = `0.20` nominal bits/col).
     pub const MMSEQS_GAPPED_FLOOR: Self = Self(4);
 
     /// Constructs directly from raw tenths of BLOSUM62 half-bits per column.

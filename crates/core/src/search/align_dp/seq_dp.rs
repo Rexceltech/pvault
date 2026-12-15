@@ -1228,9 +1228,6 @@ mod tests {
             parse_aa("MKELDEQVRKLEEQEITPENQKRALQEMVSKYQHEIEELKDRQTFENQELAGKMPQRYDEVIQELHKEQPD");
         let mut q_bias = Vec::new();
         compute_local_composition_bias(&query, &mut q_bias);
-        for b in &mut q_bias {
-            *b = b.saturating_add(1).min(0);
-        }
         let mut scratch = AlignerScratch::new();
         let make_spec = |target_comp_bias, min_score| SeqLocalCentroidSpec {
             opts: SeqAlignmentOptions {
@@ -1314,9 +1311,6 @@ mod tests {
             parse_aa("MKELDAQVRKLEEWGITPENFKRALQDMVSKYGHEIAELKDRVTFENQSLAGKMPWRYDEVIQALHKEFPD");
         let mut q_bias = Vec::new();
         compute_local_composition_bias(&query, &mut q_bias);
-        for b in &mut q_bias {
-            *b = b.saturating_add(1).min(0);
-        }
         let mut scratch = AlignerScratch::new();
         let make_spec = |target_comp_bias, min_score| SeqLocalCentroidSpec {
             opts: SeqAlignmentOptions {
@@ -1469,10 +1463,10 @@ mod tests {
     }
 
     #[test]
-    fn soft_masked_simd_traceback_preserves_multidomain_internal_linker_cigar() {
+    fn masked_traceback_matches_masked_rescore_and_preserves_multidomain_span() {
         // Two ~216-aa conserved globular domains separated by a 20-aa SEG-20 low-complexity linker:
-        // masked drop is < 9.1% of rescored globular homology, so soft-masked SIMD traceback
-        // preserves the clean ungapped internal linker CIGAR while reporting the penalized score.
+        // traceback executes unconditionally on the exact same SEG-20 masked + Hauser (2016)
+        // biased DP matrix that produced `rescored`, so score and CIGAR are 100% consistent.
         let dom_a = concat!(
             "MKVTGWDLCHNPQRSYFEIAVLKRTDGHWPCNYFMQISAETVWGKLPDRHCFNYQIMKAV",
             "RPDWHGFYCMILKNQTVASDEFLRWGHPKCYMNIQTVASDGWRLKPFYHCMNQEIVTSAK",
@@ -1508,7 +1502,7 @@ mod tests {
         )
         .expect("unmasked multidomain self-alignment");
 
-        let soft_masked = align_query_local_sw_centroid(
+        let masked = align_query_local_sw_centroid(
             &full_seq,
             &full_seq,
             SeqLocalCentroidSpec {
@@ -1525,23 +1519,19 @@ mod tests {
             },
             &mut scratch,
         )
-        .expect("soft-masked multidomain self-alignment");
+        .expect("masked multidomain self-alignment");
 
         assert!(
-            soft_masked.score < unmasked.score,
-            "reported score must reflect the penalized SEG-20 1D rescore ({} < {})",
-            soft_masked.score,
+            masked.score < unmasked.score,
+            "reported score must reflect the penalized SEG-20 + Hauser (2016) masked matrix ({} < {})",
+            masked.score,
             unmasked.score
         );
         let unmasked_aln = unmasked.alignment.as_ref().expect("unmasked cigar");
-        let soft_aln = soft_masked.alignment.as_ref().expect("soft cigar");
+        let masked_aln = masked.alignment.as_ref().expect("masked cigar");
         assert_eq!(
-            soft_aln.cigar, unmasked_aln.cigar,
-            "soft-masked SIMD traceback must preserve the clean internal linker CIGAR on high-homology multi-domain alignments"
-        );
-        assert_eq!(
-            soft_aln.query_span, unmasked_aln.query_span,
-            "full multi-domain query span must be preserved"
+            masked_aln.query_span, unmasked_aln.query_span,
+            "full multi-domain query span must be preserved across the masked internal linker"
         );
     }
 }

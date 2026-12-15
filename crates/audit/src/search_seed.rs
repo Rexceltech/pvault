@@ -22,7 +22,7 @@ use crate::sibling_assembly::{SubunitEquivalencePartition, group_indices_by_exac
 use crate::structural_model;
 use crate::{MAX_AUDIT_RESIDUES, TolerantParsedChains};
 use pvault_core::biophysics::MIN_MATURE_CORE_LEN;
-use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use pvault_core::blosum::{BLOSUM62_BG_PAIR_MU, BLOSUM62_SCORES, BLOSUM62_UNGAPPED_LAMBDA};
 use pvault_core::search::{
     HomologSearchPassMode, KarlinAltschulParams, compute_e_value_from_bit_score,
     compute_local_composition_bias,
@@ -486,41 +486,6 @@ const CBS_SEVERE_BIT_SCORE_MIN: f64 = 35.0;
 /// Minimum Cohen's $\kappa_{\text{id}}$ identity excess over compositional chance on marginal severely skewed hits.
 const CBS_SEVERE_MIN_ID_KAPPA: f64 = 0.20;
 
-/// Exact half-bit BLOSUM62 background pair expectation
-/// $\mu_{\text{bg}} = \sum_{a,b < 20} \tilde{p}_{\text{bg},a} \tilde{p}_{\text{bg},b} S_{\text{B62}}(a,b) \approx -0.9957$
-/// computed at compile time directly from `BLOSUM62_BG_PROBS` (renormalized to 1.0) and `BLOSUM62_SCORES`.
-const fn compute_blosum62_bg_pair_mu() -> f64 {
-    let mut sum_p = 0.0_f64;
-    let mut i = 0usize;
-    while i < 20 {
-        sum_p += BLOSUM62_BG_PROBS[i] as f64;
-        i += 1;
-    }
-    let inv_p = 1.0_f64 / sum_p;
-    let mut mu = 0.0_f64;
-    let mut a = 0usize;
-    while a < 20 {
-        let pa = (BLOSUM62_BG_PROBS[a] as f64) * inv_p;
-        let mut b = 0usize;
-        while b < 20 {
-            let pb = (BLOSUM62_BG_PROBS[b] as f64) * inv_p;
-            mu += pa * pb * (BLOSUM62_SCORES[a][b] as f64);
-            b += 1;
-        }
-        a += 1;
-    }
-    mu
-}
-
-const BLOSUM62_BG_PAIR_MU: f64 = compute_blosum62_bg_pair_mu();
-
-/// Exact ungapped Karlin-Altschul scale `lambda_u_bg` solving
-/// `sum_{a,b<20} p_bg[a] * p_bg[b] * exp(lambda_u * BLOSUM62[a][b]) = 1`
-/// directly on normalized `BLOSUM62_BG_PROBS` and `BLOSUM62_SCORES` (`Altschul et al., 2001`, Eq. 2).
-/// Using the exact MGF root of `BLOSUM62_BG_PROBS` (distinct from the rounded 4-digit NCBI constant
-/// `0.3176`) guarantees exact `lambda_scale_ratio == 1.0` (`< 1e-12`) on canonical background composition.
-const BLOSUM62_BG_EXACT_LAMBDA_U: f64 = 0.320_785_298_332_895_2;
-
 /// Minimum integer score in `BLOSUM62_SCORES[0..20][0..20]` (`-4`) and histogram span (`[-4, +11]`).
 const BLOSUM62_SCORE_MIN: i32 = -4;
 const BLOSUM62_SCORE_HIST_LEN: usize = 16;
@@ -637,7 +602,7 @@ fn solve_blosum62_composition_lambda_u(p_q: &[f64; 20], p_t: &[f64; 20]) -> (f64
     }
 
     let mut lo = 0.0_f64;
-    let mut hi = BLOSUM62_BG_EXACT_LAMBDA_U;
+    let mut hi = BLOSUM62_UNGAPPED_LAMBDA;
     while hi < 64.0 {
         let (f_hi, _) = eval_blosum62_hist_mgf(&hist, hi);
         if f_hi.is_finite() && f_hi > 0.0 {
@@ -844,7 +809,7 @@ fn evaluate_alignment_cbs(
 
     let (lambda_u, mu_comp, p_id_comp) = solve_blosum62_composition_lambda_u(&p_q, &p_t);
     let delta_mu_bias = (mu_comp - BLOSUM62_BG_PAIR_MU).max(0.0);
-    let lambda_scale_ratio = (lambda_u / BLOSUM62_BG_EXACT_LAMBDA_U).clamp(0.0, 1.0);
+    let lambda_scale_ratio = (lambda_u / BLOSUM62_UNGAPPED_LAMBDA).clamp(0.0, 1.0);
 
     let ka = KarlinAltschulParams::BLOSUM62_GAPPED;
     let ln_k = ka.k.ln();

@@ -13,7 +13,7 @@ use super::{
     PASS2_SHORT_QUERY_MAX_E_VALUE, PASS2_TWILIGHT_MAX_E_VALUE,
 };
 use pvault_core::search::{
-    EValueThreshold, HomologSearchPassMode, min_raw_score_for_e_value_with_num_seqs,
+    CalibratedKaModel, EValueThreshold, HomologSearchPassMode, min_raw_score_for_e_value_with_model,
 };
 
 /// Closed stage discriminator for [`Pass2EValuePolicy`] score-floor and acceptance checks.
@@ -154,24 +154,27 @@ impl Pass2EValuePolicy {
         }
     }
 
-    /// Exact permissive Karlin–Altschul raw half-bit pre-DP reject floor for `(stage, centroid_len)`.
+    /// Exact permissive Karlin–Altschul raw score pre-DP reject floor for `(stage, centroid_len, model)`.
     ///
     /// Guaranteed by construction (`INV-EVALUE-POLICY-DOMINANCE-1`) to never exceed the minimum
-    /// raw score accepted by [`Self::passes_final_e_value_gate`] for any hit at `(stage, centroid_len)`.
+    /// raw score accepted by [`Self::passes_final_e_value_gate`] under `model` for any hit at
+    /// `(stage, centroid_len)`.
     #[inline]
     #[must_use]
-    pub(super) fn prefilter_min_half_bits(
+    pub(super) fn prefilter_min_raw_score_with_model(
         &self,
         stage: SearchEValueStage,
         centroid_len: u16,
+        model: CalibratedKaModel,
     ) -> i32 {
         if let Some(host_cap) = self.is_widened_host(centroid_len) {
-            return min_raw_score_for_e_value_with_num_seqs(
+            return min_raw_score_for_e_value_with_model(
                 self.full_query_len_u16,
                 centroid_len,
                 self.db_total_residues,
                 self.db_num_seqs,
                 host_cap,
+                model,
             )
             .max(1);
         }
@@ -179,12 +182,13 @@ impl Pass2EValuePolicy {
         match stage {
             SearchEValueStage::Pass1Blosum62 => {
                 if let Some(user_ev) = self.user_max_e_value {
-                    let floor = min_raw_score_for_e_value_with_num_seqs(
+                    let floor = min_raw_score_for_e_value_with_model(
                         self.full_query_len_u16,
                         centroid_len,
                         self.db_total_residues,
                         self.db_num_seqs,
                         user_ev.get(),
+                        model,
                     );
                     if self.min_pct_id > 0 {
                         floor.max(1)
@@ -197,12 +201,13 @@ impl Pass2EValuePolicy {
                     // Preserves unbounded E-value short-peptide (`pct_id_aligned >= 60`) acceptance.
                     1
                 } else {
-                    min_raw_score_for_e_value_with_num_seqs(
+                    min_raw_score_for_e_value_with_model(
                         self.full_query_len_u16,
                         centroid_len,
                         self.db_total_residues,
                         self.db_num_seqs,
                         PASS2_TWILIGHT_MAX_E_VALUE,
+                        model,
                     )
                     .max(1)
                 }
@@ -210,12 +215,13 @@ impl Pass2EValuePolicy {
             SearchEValueStage::Pass2Pssm(TwilightAcceptancePolicy::OrphanCentroidSweep) => {
                 // `meets_min_pct_id = true` is the supremum over both identity branches.
                 let max_ev = self.orphan_global_ev_cap(true);
-                min_raw_score_for_e_value_with_num_seqs(
+                min_raw_score_for_e_value_with_model(
                     self.full_query_len_u16,
                     centroid_len,
                     self.db_total_residues,
                     self.db_num_seqs,
                     max_ev,
+                    model,
                 )
                 .max(1)
             }
@@ -230,16 +236,33 @@ impl Pass2EValuePolicy {
                 } else {
                     PASS2_TWILIGHT_MAX_E_VALUE
                 };
-                min_raw_score_for_e_value_with_num_seqs(
+                min_raw_score_for_e_value_with_model(
                     self.full_query_len_u16,
                     centroid_len,
                     self.db_total_residues,
                     self.db_num_seqs,
                     max_ev,
+                    model,
                 )
                 .max(1)
             }
         }
+    }
+
+    /// Exact permissive Karlin–Altschul raw half-bit pre-DP reject floor for `(stage, centroid_len)`
+    /// under standard BLOSUM62 `(11, 1)` parameters.
+    #[inline]
+    #[must_use]
+    pub(super) fn prefilter_min_half_bits(
+        &self,
+        stage: SearchEValueStage,
+        centroid_len: u16,
+    ) -> i32 {
+        self.prefilter_min_raw_score_with_model(
+            stage,
+            centroid_len,
+            CalibratedKaModel::BLOSUM62_GAPPED_11_1,
+        )
     }
 
     /// Evaluates the authoritative final Karlin–Altschul E-value acceptance gate across all stages
@@ -731,5 +754,60 @@ mod tests {
             remote_members: 8_000,
         });
         assert_eq!(deep_trig, OrphanSweepTrigger::Disabled);
+    }
+
+    #[test]
+    fn ha9_prefilter_dominance_holds_across_calibrated_ka_models() {
+        use pvault_core::search::compute_karlin_altschul_stats_with_model;
+
+        let policy = Pass2EValuePolicy {
+            full_query_len: 180,
+            full_query_len_u16: 180,
+            min_pct_id: 25,
+            pass_mode: HomologSearchPassMode::TwoPassForced,
+            user_max_e_value: None,
+            widened_host_max_e_value: None,
+            native_max_centroid_len: 360,
+            db_total_residues: 100_000_000,
+            db_num_seqs: 300_000,
+        };
+        for model in [
+            CalibratedKaModel::BLOSUM62_GAPPED_11_1,
+            CalibratedKaModel::BLOSUM62_GAPPED_10_1,
+            CalibratedKaModel::BLOSUM62_GAPPED_9_1,
+        ] {
+            for stage in [
+                SearchEValueStage::Pass2Pssm(TwilightAcceptancePolicy::StrictKmerPrefilter),
+                SearchEValueStage::Pass2Pssm(TwilightAcceptancePolicy::OrphanCentroidSweep),
+            ] {
+                let floor = policy.prefilter_min_raw_score_with_model(stage, 200, model);
+                assert!(floor >= 1);
+                if floor > 1 {
+                    let below = compute_karlin_altschul_stats_with_model(
+                        floor - 1,
+                        policy.full_query_len_u16,
+                        200,
+                        policy.db_total_residues,
+                        policy.db_num_seqs,
+                        model,
+                    );
+                    assert!(
+                        !policy.passes_final_e_value_gate(
+                            stage,
+                            &FinalEValueGateInput {
+                                centroid_len: 200,
+                                ka_e_value: below.e_value,
+                                effective_pct: 35,
+                                pct_id_aligned: 35,
+                                passes_global_cov: true,
+                                passes_domain_unit: false,
+                            }
+                        ),
+                        "INV-EVALUE-POLICY-DOMINANCE-1 violated for floor-1={} under {model:?} / {stage:?}",
+                        floor - 1
+                    );
+                }
+            }
+        }
     }
 }

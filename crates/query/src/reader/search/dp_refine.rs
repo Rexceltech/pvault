@@ -31,8 +31,8 @@ use pvault_core::search::{
     QueryKmerScorer, QueryPssmProfile, SYNCMER_BYPASS_QUERY_LEN, SeqAlignmentOptions,
     SeqLocalCentroidSpec, TargetCompBiasMode, TargetMaskAndBiasState,
     align_pssm_local_sw_scratch_target_centroid, align_query_local_sw_scratch_target,
-    compute_karlin_altschul_stats_with_num_seqs, homolog_centroid_len_bounds,
-    with_tls_aligner_scratch,
+    compute_karlin_altschul_stats_with_model, compute_karlin_altschul_stats_with_num_seqs,
+    homolog_centroid_len_bounds, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
     ClusterId, ClusterMemberRole, ConstructSpan1, DeltaOp, EntropyBin, RawClusterMeta, Residue,
@@ -753,9 +753,16 @@ struct Pass2RepeatProbeSpec<'a> {
     meta: &'a RawClusterMeta,
     pssm: &'a QueryPssmProfile,
     opts: PssmAlignmentOptions<'a>,
-    min_half_bits: i32,
     policy: TwilightAcceptancePolicy,
     base_idx: usize,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TransitiveHitMetrics {
+    alignment_score: i32,
+    full_cov_query: u8,
+    local_offset_0based: usize,
+    ka: pvault_core::search::KarlinAltschulStats,
 }
 
 impl<S: VaultStorage> HomologSearchContext<'_, S> {
@@ -769,19 +776,18 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         c_idx: usize,
         meta: &RawClusterMeta,
         aln: &CentroidAlignment,
-        full_cov_query: u8,
-        local_offset_0based: usize,
-        ka: pvault_core::search::KarlinAltschulStats,
+        metrics: TransitiveHitMetrics,
     ) -> Option<TransitiveClusterHit> {
         let len = meta.centroid_len as usize;
-        let off_u16 = u16::try_from(local_offset_0based).unwrap_or(u16::MAX);
+        let off_u16 = u16::try_from(metrics.local_offset_0based).unwrap_or(u16::MAX);
         let lca = aln.alignment.as_ref()?.with_query_offset(off_u16)?;
         let pct_id_to_query = if self.full_query_len > len.saturating_mul(2)
             || self.query.len() < self.full_query_len
-            || local_offset_0based > 0
+            || metrics.local_offset_0based > 0
         {
             u8::try_from(
-                ((usize::from(aln.pct_id_aligned) * usize::from(full_cov_query)) / 100).min(100),
+                ((usize::from(aln.pct_id_aligned) * usize::from(metrics.full_cov_query)) / 100)
+                    .min(100),
             )
             .unwrap_or(aln.pct_id)
         } else {
@@ -794,13 +800,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         Some(TransitiveClusterHit {
             cluster_id: ClusterId::new(c_idx as u32)?,
             centroid_seq_id: SeqId::new(meta.first_seq_id)?,
-            alignment_score: aln.score,
-            bit_score: ka.bit_score,
-            e_value: ka.e_value,
+            alignment_score: metrics.alignment_score,
+            bit_score: metrics.ka.bit_score,
+            e_value: metrics.ka.e_value,
             pct_id_to_query,
             pct_id_aligned: aln.pct_id_aligned,
             core_pct_id: aln.core_pct_id,
-            cov_query: full_cov_query,
+            cov_query: metrics.full_cov_query,
             cov_target: aln.cov_target,
             query_span: lca.query_span,
             centroid_span: lca.target_span,
@@ -882,7 +888,17 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         ) {
             return None;
         }
-        self.build_transitive_hit(c_idx, meta, aln, full_cov_query, local_offset_0based, ka)
+        self.build_transitive_hit(
+            c_idx,
+            meta,
+            aln,
+            TransitiveHitMetrics {
+                alignment_score: aln.score,
+                full_cov_query,
+                local_offset_0based,
+                ka,
+            },
+        )
     }
 
     #[inline]
@@ -950,13 +966,14 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             return None;
         }
         let _ = ent_bins;
-        let scaled_score = pssm.rescale_score_to_half_bits(aln.score);
-        let ka = compute_karlin_altschul_stats_with_num_seqs(
-            scaled_score,
+        let ka_model = pssm.calibrated_ka_model(self.params.comp_bias);
+        let ka = compute_karlin_altschul_stats_with_model(
+            aln.score,
             self.full_query_len_u16,
             meta.centroid_len,
             self.db_total_residues,
             self.db_num_seqs,
+            ka_model,
         );
         if !self.passes_host_containment_gate(meta.centroid_len, full_cov_query, aligned_cols, ka) {
             return None;
@@ -974,7 +991,20 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         ) {
             return None;
         }
-        self.build_transitive_hit(c_idx, meta, aln, full_cov_query, local_offset_0based, ka)
+        // HA-8: Store BLOSUM62-equivalent half-bit rescaled score so Pass-1/2/3 hits share a
+        // strictly commensurate alignment_score scale across ranking, audits, and templates.
+        let scaled_score = pssm.score_to_blosum62_half_bits(aln.score, self.params.comp_bias);
+        self.build_transitive_hit(
+            c_idx,
+            meta,
+            aln,
+            TransitiveHitMetrics {
+                alignment_score: scaled_score,
+                full_cov_query,
+                local_offset_0based,
+                ka,
+            },
+        )
     }
 
     #[inline]
@@ -1419,7 +1449,17 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 self.db_total_residues,
                 self.db_num_seqs,
             );
-            self.build_transitive_hit(c_idx, meta, &aln, aln.cov_query, 0, ka)
+            self.build_transitive_hit(
+                c_idx,
+                meta,
+                &aln,
+                TransitiveHitMetrics {
+                    alignment_score: aln.score,
+                    full_cov_query: aln.cov_query,
+                    local_offset_0based: 0,
+                    ka,
+                },
+            )
         })
     }
 
@@ -1567,10 +1607,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             }
             let c_len = meta.centroid_len as usize;
             let ent_bins = self.unpack_centroid_entropy(c_idx, c_len);
-            let min_half_bits = self
-                .evalue_policy()
-                .prefilter_min_half_bits(SearchEValueStage::Pass2Pssm(policy), meta.centroid_len);
-            let min_raw_score = pssm.min_raw_score_for_half_bits(min_half_bits);
+            let ka_model = pssm.calibrated_ka_model(self.params.comp_bias);
+            let min_raw_score = self.evalue_policy().prefilter_min_raw_score_with_model(
+                SearchEValueStage::Pass2Pssm(policy),
+                meta.centroid_len,
+                ka_model,
+            );
             let opts = PssmAlignmentOptions {
                 min_pct_id: pssm_min_pct_id,
                 comp_bias: self.params.comp_bias,
@@ -1608,7 +1650,6 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                     meta,
                     pssm,
                     opts,
-                    min_half_bits,
                     policy,
                     base_idx,
                 },
@@ -1646,7 +1687,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         {
             let sub_q = &self.query[seg_s0..seg_e0];
             let sub_pssm = spec.pssm.slice_subwindow(sub_q, seg_s0, seg_e0);
-            let sub_min_raw_score = sub_pssm.min_raw_score_for_half_bits(spec.min_half_bits);
+            let sub_ka_model = sub_pssm.calibrated_ka_model(self.params.comp_bias);
+            let sub_min_raw_score = self.evalue_policy().prefilter_min_raw_score_with_model(
+                SearchEValueStage::Pass2Pssm(spec.policy),
+                spec.meta.centroid_len,
+                sub_ka_model,
+            );
             let Some(sub_aln) = align_pssm_local_sw_scratch_target_centroid(
                 sub_q,
                 &sub_pssm,

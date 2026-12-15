@@ -8,11 +8,11 @@ use super::search_3di::{
 };
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
-    CompositionBiasMode, KarlinAltschulParams, KarlinAltschulStats, LocalCigarAlignment,
-    Pssm3MerDiagonalPrefilter, PssmLocalSwOptions, QueryPssmProfile, StripedLocalSwPssmI16,
-    TargetCompBiasMode, align_pssm_local_sw_scratch_target_with_score_floor,
-    compute_local_pairwise_karlin_altschul_stats, homolog_centroid_len_bounds,
-    min_local_pairwise_raw_score_for_e_value, with_tls_aligner_scratch,
+    CompositionBiasMode, KarlinAltschulStats, LocalCigarAlignment, Pssm3MerDiagonalPrefilter,
+    PssmLocalSwOptions, QueryPssmProfile, StripedLocalSwPssmI16, TargetCompBiasMode,
+    align_pssm_local_sw_scratch_target_with_score_floor,
+    compute_local_pairwise_karlin_altschul_stats_with_model, homolog_centroid_len_bounds,
+    min_local_pairwise_raw_score_for_e_value_with_model, with_tls_aligner_scratch,
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::sort::TopKU64Selector;
@@ -455,16 +455,17 @@ fn score_stage1_pssm_candidate(
     if span_len == 0 {
         return None;
     }
-    let ka_params = KarlinAltschulParams::BLOSUM62_GAPPED;
-    let min_half_bits = min_local_pairwise_raw_score_for_e_value(
+    let ka_model = ctx
+        .query_pssm
+        .calibrated_ka_model(CompositionBiasMode::LocalSlidingWindow20);
+    let min_raw_score = min_local_pairwise_raw_score_for_e_value_with_model(
         ctx.query_len_u16,
         span_len,
         ctx.db_num_seqs,
         ctx.e_value_ceiling,
         25.0,
-        ka_params,
+        ka_model,
     );
-    let min_raw_score = ctx.query_pssm.min_raw_score_for_half_bits(min_half_bits);
 
     with_tls_aligner_scratch(|scratch| {
         if !unpack_residues_5bit_into(packed_slice, span_len as usize, &mut scratch.target_aa) {
@@ -482,16 +483,18 @@ fn score_stage1_pssm_candidate(
             },
             scratch,
         )?;
-        let scaled_score = ctx.query_pssm.rescale_score_to_half_bits(aln.score);
-        if scaled_score <= 0 {
+        let scaled_score = ctx
+            .query_pssm
+            .score_to_blosum62_half_bits(aln.score, CompositionBiasMode::LocalSlidingWindow20);
+        if aln.score <= 0 || scaled_score <= 0 {
             return None;
         }
-        let ka = compute_local_pairwise_karlin_altschul_stats(
-            scaled_score,
+        let ka = compute_local_pairwise_karlin_altschul_stats_with_model(
+            aln.score,
             ctx.query_len_u16,
             span_len,
             ctx.db_num_seqs,
-            ka_params,
+            ka_model,
         );
         if !ka.bit_score.is_finite()
             || !ka.e_value.is_finite()
@@ -696,6 +699,28 @@ mod tests {
     use super::*;
     use pvault_core::packed::pack_residues_5bit;
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "expected_score_per_res >= 0.0 and floored at 16.0"
+    )]
+    fn rm146_rr_bg_per_256(lut: &[[u16; 2]]) -> u32 {
+        let bg_probs = &pvault_core::blosum::BLOSUM62_BG_PROBS;
+        let mut expected_score_per_res = 0.0_f64;
+        for (kmer, pair) in lut.iter().enumerate() {
+            let s = f64::from(pair[0] >> 6) + f64::from(pair[1] >> 6);
+            if s > 0.0 {
+                let a0 = kmer / 400;
+                let rem = kmer - a0 * 400;
+                let p_kmer = f64::from(bg_probs[a0])
+                    * f64::from(bg_probs[rem / 20])
+                    * f64::from(bg_probs[rem % 20]);
+                expected_score_per_res += p_kmer * s;
+            }
+        }
+        (expected_score_per_res * 8.4).floor().max(16.0) as u32
+    }
+
     /// Reference scalar `RM-146` 3-mer banded diagonal scorer verifying exact `0.0 ULP` /
     /// bit-identical template behavior after promoting `Pssm3MerDiagonalPrefilter` to `pvault-core`.
     #[expect(
@@ -753,11 +778,7 @@ mod tests {
                 }
             }
         }
-        let total_lut_score: u64 = lut
-            .iter()
-            .map(|p| u64::from(p[0] >> 6) + u64::from(p[1] >> 6))
-            .sum();
-        let bg_per_256 = (total_lut_score / 950).max(16) as u32;
+        let bg_per_256 = rm146_rr_bg_per_256(&lut);
 
         let mut bins = [0u16; 64];
         let mut any_hit = false;

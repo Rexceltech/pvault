@@ -610,15 +610,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let db_total_residues = search_space.total_residues;
         let mut query_comp_bias = Vec::new();
         if matches!(params.comp_bias, CompositionBiasMode::LocalSlidingWindow20) {
+            // `compute_local_composition_bias` applies the canonical Hauser et al. (2016)
+            // +1 half-bit deadzone uniformly across Pass-1, Pass-2/3, target bias, and hhsearch_db (`HA-10`).
             compute_local_composition_bias(query, &mut query_comp_bias);
-            // Under 21-aa single-sequence BLOSUM62 sliding windows, unbiased globular secondary
-            // structures produce `E[max(local_mean - bg, 0)] ~ 0.5` half-bits (rounding to `-1`),
-            // which under Local SW (`max(..., 0)`) prematurely truncates ~25-35% identity helices.
-            // Applying a 1-half-bit deadzone preserves `[-5..-1]` suppression on true low-complexity
-            // / biased regions while keeping unbiased globular termini at `0`.
-            for b in &mut query_comp_bias {
-                *b = b.saturating_add(1).min(0);
-            }
         }
         Self {
             reader,

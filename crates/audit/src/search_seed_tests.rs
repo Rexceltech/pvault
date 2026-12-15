@@ -164,8 +164,8 @@ fn make_synthetic_hit(
 #[test]
 fn cbs_half_bit_mu_bg_exact_and_db_evalue_target_length_invariant() {
     assert!(
-        (BLOSUM62_BG_PAIR_MU - (-0.9957)).abs() < 0.01,
-        "BLOSUM62 half-bit background expectation must be ~ -0.9957, got {BLOSUM62_BG_PAIR_MU}"
+        (BLOSUM62_BG_PAIR_MU - (-0.9521)).abs() < 0.01,
+        "BLOSUM62 half-bit Robinson & Robinson (1991) background expectation must be ~ -0.9521, got {BLOSUM62_BG_PAIR_MU}"
     );
     let e_short = compute_cbs_database_e_value(32.0, 120, 60, 50_000_000, 150_000);
     let e_long = compute_cbs_database_e_value(32.0, 120, 1_500, 50_000_000, 150_000);
@@ -285,8 +285,10 @@ fn cbs_indel_invariance_and_score_monotonicity() {
 fn cbs_exact_altschul_2001_lambda_u_rescaling_globular_parity() {
     use core::num::NonZeroU16;
 
-    // Canonical Robinson-Robinson BLOSUM62 background composition:
-    // exact MGF root == BLOSUM62_BG_EXACT_LAMBDA_U, ratio == 1.0 (< 1e-12).
+    use pvault_core::blosum::BLOSUM62_BG_PROBS;
+
+    // Canonical Robinson-Robinson (1991) BLOSUM62 background composition:
+    // exact MGF root == BLOSUM62_UNGAPPED_LAMBDA, ratio == 1.0 (< 1e-12).
     let sum_bg: f64 = BLOSUM62_BG_PROBS[..20].iter().map(|&p| f64::from(p)).sum();
     let mut p_bg = [0.0_f64; 20];
     for a in 0..20 {
@@ -294,8 +296,8 @@ fn cbs_exact_altschul_2001_lambda_u_rescaling_globular_parity() {
     }
     let (lam_bg, mu_bg, _) = solve_blosum62_composition_lambda_u(&p_bg, &p_bg);
     assert!(
-        (lam_bg - BLOSUM62_BG_EXACT_LAMBDA_U).abs() < 1.0e-12,
-        "Exact background MGF root mismatch: {lam_bg} vs {BLOSUM62_BG_EXACT_LAMBDA_U}"
+        (lam_bg - BLOSUM62_UNGAPPED_LAMBDA).abs() < 1.0e-12,
+        "Exact background MGF root mismatch: {lam_bg} vs {BLOSUM62_UNGAPPED_LAMBDA}"
     );
     assert!((mu_bg - BLOSUM62_BG_PAIR_MU).abs() < 1.0e-12);
     let mut mgf_check = 0.0_f64;
@@ -352,14 +354,15 @@ fn cbs_exact_altschul_2001_lambda_u_rescaling_globular_parity() {
         "Robinson-Robinson globular alignment must preserve bit score within 0.5%: {glob_eval:?}"
     );
 
-    // Complementary query vs. target compositions (hydrophobic vs. charged: lambda_u > lambda_bg,
-    // zero score inflation) must clamp lambda_scale_ratio to 1.0 and preserve bit score to 1e-10.
+    // Complementary query vs. target compositions (polar/acidic -> hydrophobic under R&R:
+    // lambda_u > BLOSUM62_UNGAPPED_LAMBDA, zero score inflation) must clamp lambda_scale_ratio
+    // to 1.0 and preserve bit score to 1e-10.
     let mut anti_target = rr_seq.clone();
     for r in &mut anti_target {
         *r = match *r {
-            Residue::L => Residue::D,
-            Residue::I => Residue::E,
-            Residue::V => Residue::K,
+            Residue::D => Residue::L,
+            Residue::E => Residue::I,
+            Residue::S => Residue::V,
             other => other,
         };
     }
@@ -373,7 +376,7 @@ fn cbs_exact_altschul_2001_lambda_u_rescaling_globular_parity() {
     )
     .expect("no-inflation eval");
     assert!(
-        ni_eval.lambda_u > BLOSUM62_BG_EXACT_LAMBDA_U
+        ni_eval.lambda_u > BLOSUM62_UNGAPPED_LAMBDA
             && (ni_eval.lambda_scale_ratio - 1.0).abs() < 1.0e-12
             && (ni_eval.cbs_bit_score - 120.0).abs() < 1.0e-10,
         "Uninflated alignment (lambda_u >= lambda_bg) must clamp ratio=1.0 and preserve exact bit score: {ni_eval:?}"
@@ -437,7 +440,7 @@ fn cbs_exact_altschul_2001_lambda_u_rescaling_coiled_coil_parity() {
     );
     let ka = KarlinAltschulParams::BLOSUM62_GAPPED;
     let s_180 = (180.0_f64 * core::f64::consts::LN_2 + ka.k.ln()) / ka.lambda;
-    let expected_bits_180 = (ka.lambda * s_180 * (eval_hi.lambda_u / BLOSUM62_BG_EXACT_LAMBDA_U)
+    let expected_bits_180 = (ka.lambda * s_180 * (eval_hi.lambda_u / BLOSUM62_UNGAPPED_LAMBDA)
         - ka.k.ln())
         / core::f64::consts::LN_2;
     assert!(

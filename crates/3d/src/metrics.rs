@@ -252,9 +252,15 @@ pub struct LddtReport {
 }
 
 /// Optimal rigid-body Kabsch superposition and Zhang-Skolnick TM-score report.
+///
+/// `superposed_rmsd` is the all-aligned-pair $C_\alpha$ RMSD under the exact returned
+/// TM-optimal rigid transform `(rotation, translation)`, guaranteeing 100% self-consistency
+/// across the returned transform tuple. `global_rmsd` reports the minimum-RMSD global
+/// single-Kabsch fit across all aligned pairs before iterative TM-score refinement.
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KabschTmReport {
     pub superposed_rmsd: f32,
+    pub global_rmsd: f32,
     pub tm_score: f32,
     pub fold_class: FoldSimilarityClass,
     pub rotation: UnitQuaternion,
@@ -1112,9 +1118,93 @@ pub fn compute_kabsch_tm_score(
     compute_kabsch_tm_score_normalized(ref_a, target_b, target_b.len().max(ref_a.len()))
 }
 
+fn refine_multiscale_tm_superposition(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    initial_sup: RigidSuperposition,
+    initial_sum_tm: f64,
+    d0: f64,
+) -> (f64, RigidSuperposition) {
+    let num_res = aligned_q.len();
+    let mut ctx = TmRefineContext {
+        d0,
+        d0_sq: d0 * d0,
+        prev_mask: AlignmentSubsetMask::with_capacity_for_residues(num_res),
+        curr_mask: AlignmentSubsetMask::with_capacity_for_residues(num_res),
+        best_sum_tm: initial_sum_tm,
+        best_sup: initial_sup,
+    };
+    let raw_lengths = [
+        num_res,
+        (num_res / 2).max(4),
+        (num_res / 4).max(4),
+        (num_res / 8).max(4),
+        (num_res / 16).max(4),
+        4,
+    ];
+    let mut seed_lengths = [0usize; 6];
+    let mut num_seed_lengths = 0usize;
+    for len in raw_lengths {
+        let clamped = len.min(num_res);
+        if clamped >= 4 && !seed_lengths[..num_seed_lengths].contains(&clamped) {
+            seed_lengths[num_seed_lengths] = clamped;
+            num_seed_lengths += 1;
+        }
+    }
+
+    for &seed_len in &seed_lengths[..num_seed_lengths] {
+        let stride = (seed_len / 4).max(num_res / 32).max(1);
+        let max_start = num_res - seed_len;
+        let mut start = 0usize;
+        loop {
+            let seed_sup = if start == 0 && seed_len == num_res {
+                initial_sup
+            } else {
+                fit_kabsch_slice(
+                    &aligned_q[start..start + seed_len],
+                    &aligned_t[start..start + seed_len],
+                )
+            };
+            refine_seed_superposition(aligned_q, aligned_t, seed_sup, &mut ctx);
+            if start >= max_start {
+                break;
+            }
+            start = (start + stride).min(max_start);
+        }
+    }
+    (ctx.best_sum_tm, ctx.best_sup)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Coordinates and RMSD are converted from f64 accumulator precision to f32"
+)]
+fn compute_superposed_ca_rmsd(
+    aligned_q: &[BackboneResidueAtoms],
+    aligned_t: &[BackboneResidueAtoms],
+    sup: &RigidSuperposition,
+) -> f32 {
+    let num_res = aligned_q.len().min(aligned_t.len());
+    if num_res == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for idx in 0..num_res {
+        let b_rot = sup.transform_point(aligned_t[idx].ca);
+        let dx = f64::from(aligned_q[idx].ca[0]) - b_rot[0];
+        let dy = f64::from(aligned_q[idx].ca[1]) - b_rot[1];
+        let dz = f64::from(aligned_q[idx].ca[2]) - b_rot[2];
+        sum_sq += dx * dx + dy * dy + dz * dz;
+    }
+    (sum_sq / (num_res as f64)).max(0.0).sqrt() as f32
+}
+
 /// Computes optimal proper rigid-body $C_\alpha$ superposition over the $L_{\text{ali}}$ aligned pairs
-/// (`aligned_q`, `aligned_t`), retaining the global all-pair Kabsch RMSD (`superposed_rmsd`) while maximizing
-/// fixed-alignment `tm_score` via Zhang & Skolnick (2004) iterative distance-filtered Kabsch superposition
+/// (`aligned_q`, `aligned_t`), exposing both the global single-Kabsch RMSD (`global_rmsd`) and the
+/// self-consistent RMSD (`superposed_rmsd`) of the exact returned TM-optimal `(rotation, translation)`
+/// maximizing fixed-alignment `tm_score` via Zhang & Skolnick (2004) iterative distance-filtered Kabsch superposition
 /// normalized by `d_0(L_target) = max(0.5, 1.24 * cbrt(max(L_target, 15) - 15) - 1.8)`
 /// and outer `1 / L_target` sum by `target_norm_len.max(L_ali)` (`Zhang & Skolnick, 2004`, `INV-TMSCORE-TARGET-NORM`).
 ///
@@ -1135,6 +1225,7 @@ pub fn compute_kabsch_tm_score_normalized(
     if num_res == 0 {
         return KabschTmReport {
             superposed_rmsd: 0.0,
+            global_rmsd: 0.0,
             tm_score: 0.0,
             fold_class: FoldSimilarityClass::RandomTopology,
             rotation: UnitQuaternion::IDENTITY,
@@ -1164,71 +1255,33 @@ pub fn compute_kabsch_tm_score_normalized(
         best_sum_tm += 1.0 / (1.0 + d_sq / d0_sq);
     }
 
-    let superposed_rmsd = (sum_sq_err * inv_n).max(0.0).sqrt() as f32;
+    let global_rmsd = (sum_sq_err * inv_n).max(0.0).sqrt() as f32;
+    let initial_sum_tm = best_sum_tm;
     let mut best_sup = initial_sup;
 
     // Zhang & Skolnick (2004) iterative distance-filtered fixed-alignment superposition over multi-scale seed fragments
     if num_res >= 4 && sum_sq_err > 1e-10 {
-        let mut ctx = TmRefineContext {
-            d0,
-            d0_sq,
-            prev_mask: AlignmentSubsetMask::with_capacity_for_residues(num_res),
-            curr_mask: AlignmentSubsetMask::with_capacity_for_residues(num_res),
+        (best_sum_tm, best_sup) = refine_multiscale_tm_superposition(
+            &aligned_q[..num_res],
+            &aligned_t[..num_res],
+            initial_sup,
             best_sum_tm,
-            best_sup,
-        };
-        let raw_lengths = [
-            num_res,
-            (num_res / 2).max(4),
-            (num_res / 4).max(4),
-            (num_res / 8).max(4),
-            (num_res / 16).max(4),
-            4,
-        ];
-        let mut seed_lengths = [0usize; 6];
-        let mut num_seed_lengths = 0usize;
-        for len in raw_lengths {
-            let clamped = len.min(num_res);
-            if clamped >= 4 && !seed_lengths[..num_seed_lengths].contains(&clamped) {
-                seed_lengths[num_seed_lengths] = clamped;
-                num_seed_lengths += 1;
-            }
-        }
-
-        for &seed_len in &seed_lengths[..num_seed_lengths] {
-            let stride = (seed_len / 4).max(num_res / 32).max(1);
-            let max_start = num_res - seed_len;
-            let mut start = 0usize;
-            loop {
-                let seed_sup = if start == 0 && seed_len == num_res {
-                    initial_sup
-                } else {
-                    fit_kabsch_slice(
-                        &aligned_q[start..start + seed_len],
-                        &aligned_t[start..start + seed_len],
-                    )
-                };
-                refine_seed_superposition(
-                    &aligned_q[..num_res],
-                    &aligned_t[..num_res],
-                    seed_sup,
-                    &mut ctx,
-                );
-                if start >= max_start {
-                    break;
-                }
-                start = (start + stride).min(max_start);
-            }
-        }
-        best_sum_tm = ctx.best_sum_tm;
-        best_sup = ctx.best_sup;
+            d0,
+        );
     }
+
+    let superposed_rmsd = if best_sum_tm > initial_sum_tm {
+        compute_superposed_ca_rmsd(&aligned_q[..num_res], &aligned_t[..num_res], &best_sup)
+    } else {
+        global_rmsd
+    };
 
     let tm_score = (best_sum_tm * inv_norm_len).clamp(0.0, 1.0) as f32;
     let fold_class = FoldSimilarityClass::from_tm_score(tm_score);
 
     KabschTmReport {
         superposed_rmsd,
+        global_rmsd,
         tm_score,
         fold_class,
         rotation: best_sup.unit_q,
@@ -1436,9 +1489,38 @@ mod tests {
 
         let report = compute_kabsch_tm_score(&ref_chain, &hinged_chain);
         assert!(
-            (report.superposed_rmsd - expected_rmsd).abs() < 1e-5,
-            "Global all-pair RMSD must be preserved: expected {expected_rmsd}, got {}",
+            (report.global_rmsd - expected_rmsd).abs() < 1e-5,
+            "Global all-pair Kabsch RMSD must be preserved: expected {expected_rmsd}, got {}",
+            report.global_rmsd
+        );
+        // Verify 100% self-consistency between returned (rotation, translation) and superposed_rmsd
+        let rot = report.rotation.to_rotation_matrix();
+        let tr = report.translation;
+        let mut xform_sum_sq = 0.0f64;
+        for idx in 0..len {
+            let ca_t = hinged_chain[idx].ca;
+            let rx =
+                f64::from(rot[0][0] * ca_t[0] + rot[0][1] * ca_t[1] + rot[0][2] * ca_t[2] + tr[0]);
+            let ry =
+                f64::from(rot[1][0] * ca_t[0] + rot[1][1] * ca_t[1] + rot[1][2] * ca_t[2] + tr[1]);
+            let rz =
+                f64::from(rot[2][0] * ca_t[0] + rot[2][1] * ca_t[1] + rot[2][2] * ca_t[2] + tr[2]);
+            let dx = f64::from(ref_chain[idx].ca[0]) - rx;
+            let dy = f64::from(ref_chain[idx].ca[1]) - ry;
+            let dz = f64::from(ref_chain[idx].ca[2]) - rz;
+            xform_sum_sq += dx * dx + dy * dy + dz * dz;
+        }
+        let expected_superposed_rmsd = (xform_sum_sq / (len as f64)).sqrt() as f32;
+        assert!(
+            (report.superposed_rmsd - expected_superposed_rmsd).abs() < 1e-4,
+            "superposed_rmsd ({}) must match RMSD of returned (rotation, translation) ({expected_superposed_rmsd})",
             report.superposed_rmsd
+        );
+        assert!(
+            report.superposed_rmsd >= report.global_rmsd - 1e-5,
+            "TM-optimal rigid transform RMSD ({}) must be >= global minimum Kabsch RMSD ({})",
+            report.superposed_rmsd,
+            report.global_rmsd
         );
         assert!(
             report.tm_score > single_kabsch_tm + 0.12,

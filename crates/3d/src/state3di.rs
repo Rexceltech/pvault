@@ -375,40 +375,16 @@ impl Chain3DiKinematics<'_> {
     }
 
     #[inline]
-    fn build_descriptor_contiguous(&self, i: usize, j: usize) -> Chiral3DiDescriptor {
-        let n = self.atoms.len();
-        self.finish_descriptor(
-            i,
-            j,
-            SegmentUnitVectors {
-                u1: self.ca_steps[i],
-                u2: self.ca_steps[i + 1],
-                u3: self.ca_steps[j.max(1)],
-                u4: self.ca_steps[(j + 1).min(n - 1)],
-            },
-            i.abs_diff(j),
-        )
-    }
-
-    #[inline]
-    fn build_descriptor(&self, i: usize, j: usize) -> Chiral3DiDescriptor {
-        let n = self.atoms.len();
+    fn build_descriptor<const CONTIGUOUS: bool>(&self, i: usize, j: usize) -> Chiral3DiDescriptor {
+        debug_assert!(
+            self.is_interior_residue(i) && self.is_interior_residue(j),
+            "3Di descriptor endpoints must be strictly interior residues (HA-11)"
+        );
         let u1 = self.ca_steps[i];
         let u2 = self.ca_steps[i + 1];
-        let (u3, u4) = if let Some(bounds) = &self.seg_bounds {
-            let (sj, ej) = bounds[j];
-            if ej - sj < 2 {
-                ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
-            } else {
-                (
-                    self.ca_steps[j.max(sj + 1)],
-                    self.ca_steps[(j + 1).min(ej - 1)],
-                )
-            }
-        } else {
-            (self.ca_steps[j.max(1)], self.ca_steps[(j + 1).min(n - 1)])
-        };
-        let seq_sep = if self.gap_runs.is_empty() {
+        let u3 = self.ca_steps[j];
+        let u4 = self.ca_steps[j + 1];
+        let seq_sep = if CONTIGUOUS || self.gap_runs.is_empty() {
             i.abs_diff(j)
         } else {
             polymer_sep_slice(self.gap_runs, i.min(j), i.max(j))
@@ -452,27 +428,59 @@ impl VirtualCenters {
     }
 
     #[inline]
-    fn local_upper_bound_d2(&self, k: usize, n: usize) -> f32 {
+    fn local_upper_bound_d2_contiguous(&self, k: usize, n: usize) -> f32 {
+        let interior_end = n.saturating_sub(1);
         let mut ub = f32::MAX;
-        if k >= 2 {
+        if k >= 3 {
             let d2 = self.dist_sq(k - 2, k);
             if d2 < ub {
                 ub = d2;
             }
         }
-        if k >= 3 {
+        if k >= 4 {
             let d2 = self.dist_sq(k - 3, k);
             if d2 < ub {
                 ub = d2;
             }
         }
-        if k + 2 < n {
+        if k + 2 < interior_end {
             let d2 = self.dist_sq(k, k + 2);
             if d2 < ub {
                 ub = d2;
             }
         }
-        if k + 3 < n {
+        if k + 3 < interior_end {
+            let d2 = self.dist_sq(k, k + 3);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        ub
+    }
+
+    #[inline]
+    fn local_upper_bound_d2_masked(&self, k: usize, is_interior: &[bool]) -> f32 {
+        let n = is_interior.len();
+        let mut ub = f32::MAX;
+        if k >= 2 && is_interior[k - 2] {
+            let d2 = self.dist_sq(k - 2, k);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k >= 3 && is_interior[k - 3] {
+            let d2 = self.dist_sq(k - 3, k);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k + 2 < n && is_interior[k + 2] {
+            let d2 = self.dist_sq(k, k + 2);
+            if d2 < ub {
+                ub = d2;
+            }
+        }
+        if k + 3 < n && is_interior[k + 3] {
             let d2 = self.dist_sq(k, k + 3);
             if d2 < ub {
                 ub = d2;
@@ -565,12 +573,13 @@ struct VcBlockAabb {
 
 impl VcBlockAabb {
     #[inline]
-    fn build_blocks(vc: &VirtualCenters, n: usize) -> Vec<Self> {
-        let num_blocks = n.div_ceil(VC_BLOCK_LEN);
+    fn build_blocks_contiguous(vc: &VirtualCenters, n: usize) -> Vec<Self> {
+        let interior_end = n.saturating_sub(1);
+        let num_blocks = interior_end.div_ceil(VC_BLOCK_LEN);
         let mut blocks = Vec::with_capacity(num_blocks);
         for b in 0..num_blocks {
-            let start = b * VC_BLOCK_LEN;
-            let end = ((b + 1) * VC_BLOCK_LEN).min(n);
+            let start = (b * VC_BLOCK_LEN).max(1);
+            let end = ((b + 1) * VC_BLOCK_LEN).min(interior_end);
             let mut min_x = f32::MAX;
             let mut max_x = f32::MIN;
             let mut min_y = f32::MAX;
@@ -599,7 +608,7 @@ impl VcBlockAabb {
                 if vz > max_z {
                     max_z = vz;
                 }
-                let ub_k = vc.local_upper_bound_d2(k, n);
+                let ub_k = vc.local_upper_bound_d2_contiguous(k, n);
                 if ub_k > max_ub_d2 || !ub_k.is_finite() {
                     max_ub_d2 = if ub_k.is_finite() { ub_k } else { f32::MAX };
                 }
@@ -617,6 +626,71 @@ impl VcBlockAabb {
             });
         }
         blocks
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_blocks_masked(vc: &VirtualCenters, is_interior: &[bool]) -> Vec<Self> {
+        let n = is_interior.len();
+        let num_blocks = n.div_ceil(VC_BLOCK_LEN);
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for b in 0..num_blocks {
+            let start = b * VC_BLOCK_LEN;
+            let end = ((b + 1) * VC_BLOCK_LEN).min(n);
+            let mut min_x = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut min_y = f32::MAX;
+            let mut max_y = f32::MIN;
+            let mut min_z = f32::MAX;
+            let mut max_z = f32::MIN;
+            let mut max_ub_d2 = 0.0f32;
+
+            for (k, &interior) in is_interior.iter().enumerate().take(end).skip(start) {
+                if !interior {
+                    continue;
+                }
+                let (vx, vy, vz) = (vc.x[k], vc.y[k], vc.z[k]);
+                if vx < min_x {
+                    min_x = vx;
+                }
+                if vx > max_x {
+                    max_x = vx;
+                }
+                if vy < min_y {
+                    min_y = vy;
+                }
+                if vy > max_y {
+                    max_y = vy;
+                }
+                if vz < min_z {
+                    min_z = vz;
+                }
+                if vz > max_z {
+                    max_z = vz;
+                }
+                let ub_k = vc.local_upper_bound_d2_masked(k, is_interior);
+                if ub_k > max_ub_d2 || !ub_k.is_finite() {
+                    max_ub_d2 = if ub_k.is_finite() { ub_k } else { f32::MAX };
+                }
+            }
+            blocks.push(Self {
+                aabb: CaBlockAabb {
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    min_z,
+                    max_z,
+                },
+                max_ub_d2,
+            });
+        }
+        blocks
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.aabb.min_x > self.aabb.max_x
     }
 
     #[inline]
@@ -698,6 +772,72 @@ impl PartnerSearchScratch {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn eval_span_masked(
+        &mut self,
+        vc: &VirtualCenters,
+        is_interior: &[bool],
+        i: usize,
+        range: core::ops::Range<usize>,
+        best_d2_i: &mut f32,
+        best_idx_i: &mut u32,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let vix = vc.x[i];
+        let viy = vc.y[i];
+        let viz = vc.z[i];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "protein chain length n fits well within u32"
+        )]
+        let i_u32 = i as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "protein chain length n fits well within u32"
+        )]
+        let start_u32 = range.start as u32;
+        let xs = &vc.x[range.clone()];
+        let ys = &vc.y[range.clone()];
+        let zs = &vc.z[range.clone()];
+        let mask_slice = &is_interior[range.clone()];
+        let best_d2_slice = &mut self.best_dist_sq[range.clone()];
+        let best_idx_slice = &mut self.best_partner_idx[range];
+
+        for (offset, (((((&vx, &vy), &vz), &interior_j), best_d2_j), best_idx_j)) in xs
+            .iter()
+            .zip(ys)
+            .zip(zs)
+            .zip(mask_slice)
+            .zip(best_d2_slice)
+            .zip(best_idx_slice)
+            .enumerate()
+        {
+            if !interior_j {
+                continue;
+            }
+            let dx = vix - vx;
+            let dy = viy - vy;
+            let dz = viz - vz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "protein chain length n fits well within u32"
+            )]
+            let j_u32 = start_u32 + (offset as u32);
+            if d2 < *best_d2_i {
+                *best_d2_i = d2;
+                *best_idx_i = j_u32;
+            }
+            if d2 < *best_d2_j {
+                *best_d2_j = d2;
+                *best_idx_j = i_u32;
+            }
+        }
+    }
+
     #[inline]
     fn into_partners(self) -> Vec<NearestVirtualPartner> {
         self.best_partner_idx
@@ -751,50 +891,23 @@ fn compute_segment_torsions(
 
 #[cold]
 #[inline(never)]
-fn apply_gap_run_sequential_partners(
+fn find_nearest_virtual_partners_gapped(
     vc: &VirtualCenters,
-    n: usize,
-    gap_runs: &[PolymerGapRun],
-    scratch: &mut PartnerSearchScratch,
-) {
-    for g in gap_runs {
-        let r = usize::from(g.atom_idx);
-        if g.missing_residues >= 1 && r >= 1 && r < n {
-            let i = r - 1;
-            let d2 = vc.dist_sq(i, r);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "protein chain length n fits well within u32"
-            )]
-            let (i_u32, r_u32) = (i as u32, r as u32);
-            if d2 < scratch.best_dist_sq[i]
-                || (d2.to_bits() == scratch.best_dist_sq[i].to_bits()
-                    && r_u32 < scratch.best_partner_idx[i])
-            {
-                scratch.best_dist_sq[i] = d2;
-                scratch.best_partner_idx[i] = r_u32;
-            }
-            if d2 < scratch.best_dist_sq[r]
-                || (d2.to_bits() == scratch.best_dist_sq[r].to_bits()
-                    && i_u32 < scratch.best_partner_idx[r])
-            {
-                scratch.best_dist_sq[r] = d2;
-                scratch.best_partner_idx[r] = i_u32;
-            }
-        }
-    }
-}
-
-#[inline]
-fn find_nearest_virtual_partners(
-    vc: &VirtualCenters,
-    n: usize,
-    gap_runs: &[PolymerGapRun],
+    seg_bounds: &[(usize, usize)],
 ) -> Vec<NearestVirtualPartner> {
-    let blocks = VcBlockAabb::build_blocks(vc, n);
+    let n = seg_bounds.len();
+    let is_interior: Vec<bool> = seg_bounds
+        .iter()
+        .enumerate()
+        .map(|(k, &(s, e))| e - s >= 3 && k > s && k + 1 < e)
+        .collect();
+    let blocks = VcBlockAabb::build_blocks_masked(vc, &is_interior);
     let mut scratch = PartnerSearchScratch::new(n);
 
-    for i in 0..n.saturating_sub(2) {
+    for i in 1..n.saturating_sub(3) {
+        if !is_interior[i] {
+            continue;
+        }
         let vix = vc.x[i];
         let viy = vc.y[i];
         let viz = vc.z[i];
@@ -802,7 +915,76 @@ fn find_nearest_virtual_partners(
         let mut best_idx_i = scratch.best_partner_idx[i];
 
         let b_i = i / VC_BLOCK_LEN;
-        let near_end = ((b_i + 1) * VC_BLOCK_LEN).max(i + 4).min(n);
+        let near_end = ((b_i + 1) * VC_BLOCK_LEN).max(i + 4).min(n - 1);
+        let first_far_block = (b_i + 1).min(blocks.len());
+
+        scratch.eval_span_masked(
+            vc,
+            &is_interior,
+            i,
+            (i + 2)..near_end,
+            &mut best_d2_i,
+            &mut best_idx_i,
+        );
+
+        for (b_j, blk) in blocks.iter().enumerate().skip(first_far_block) {
+            if blk.is_empty() {
+                continue;
+            }
+            let threshold = best_d2_i.max(blk.max_ub_d2);
+            if blk.min_dist_sq_to_point(vix, viy, viz) > threshold {
+                continue;
+            }
+            let block_start = (b_j * VC_BLOCK_LEN).max(near_end);
+            let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(n - 1);
+            if block_start < block_end {
+                scratch.eval_span_masked(
+                    vc,
+                    &is_interior,
+                    i,
+                    block_start..block_end,
+                    &mut best_d2_i,
+                    &mut best_idx_i,
+                );
+            }
+        }
+
+        scratch.best_dist_sq[i] = best_d2_i;
+        scratch.best_partner_idx[i] = best_idx_i;
+    }
+
+    scratch.into_partners()
+}
+
+/// Restricts virtual-center nearest-partner candidates strictly to interior residues
+/// (`seg_start + 1 .. seg_end - 1` within contiguous backbone segments of length `>= 3`),
+/// eliminating terminal/break-endpoint eclipsed `0°` torsions and collinear `cos_34 = 1.0`
+/// collapses (van Kempen et al. 2024 Foldseek, `HA-11`).
+#[inline]
+fn find_nearest_virtual_partners(
+    vc: &VirtualCenters,
+    n: usize,
+    seg_bounds: Option<&[(usize, usize)]>,
+) -> Vec<NearestVirtualPartner> {
+    if let Some(bounds) = seg_bounds {
+        return find_nearest_virtual_partners_gapped(vc, bounds);
+    }
+    let mut scratch = PartnerSearchScratch::new(n);
+    if n < 5 {
+        return scratch.into_partners();
+    }
+    let interior_end = n - 1;
+    let blocks = VcBlockAabb::build_blocks_contiguous(vc, n);
+
+    for i in 1..n.saturating_sub(3) {
+        let vix = vc.x[i];
+        let viy = vc.y[i];
+        let viz = vc.z[i];
+        let mut best_d2_i = scratch.best_dist_sq[i];
+        let mut best_idx_i = scratch.best_partner_idx[i];
+
+        let b_i = i / VC_BLOCK_LEN;
+        let near_end = ((b_i + 1) * VC_BLOCK_LEN).max(i + 4).min(interior_end);
         let first_far_block = (b_i + 1).min(blocks.len());
 
         scratch.eval_span(vc, i, (i + 2)..near_end, &mut best_d2_i, &mut best_idx_i);
@@ -813,7 +995,7 @@ fn find_nearest_virtual_partners(
                 continue;
             }
             let block_start = (b_j * VC_BLOCK_LEN).max(near_end);
-            let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(n);
+            let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(interior_end);
             scratch.eval_span(
                 vc,
                 i,
@@ -825,10 +1007,6 @@ fn find_nearest_virtual_partners(
 
         scratch.best_dist_sq[i] = best_d2_i;
         scratch.best_partner_idx[i] = best_idx_i;
-    }
-
-    if !gap_runs.is_empty() {
-        apply_gap_run_sequential_partners(vc, n, gap_runs, &mut scratch);
     }
 
     scratch.into_partners()
@@ -864,8 +1042,6 @@ fn precompute_chain_kinematics_with_gaps<'a>(
     gap_runs: &'a [PolymerGapRun],
 ) -> (Vec<NearestVirtualPartner>, Chain3DiKinematics<'a>) {
     let n = atoms.len();
-    let vc = VirtualCenters::from_atoms(atoms);
-    let nearest_partners = find_nearest_virtual_partners(&vc, n, gap_runs);
 
     let mut ca_steps = vec![[0.0f32; 3]; n];
     let mut has_breaks = !gap_runs.is_empty();
@@ -895,6 +1071,9 @@ fn precompute_chain_kinematics_with_gaps<'a>(
         compute_segment_torsions(atoms, 0, n, &mut sincos_torsions);
         None
     };
+
+    let vc = VirtualCenters::from_atoms(atoms);
+    let nearest_partners = find_nearest_virtual_partners(&vc, n, seg_bounds.as_deref());
 
     (
         nearest_partners,
@@ -930,7 +1109,7 @@ fn extract_gapped_3di_descriptors(
         }
         let desc = partner
             .partner_index_within_cutoff()
-            .map(|j| kin.build_descriptor(i, j));
+            .map(|j| kin.build_descriptor::<false>(i, j));
         out.push(desc);
     }
     out
@@ -965,7 +1144,7 @@ pub fn extract_3di_descriptors_with_gaps(
     for (i, partner) in nearest_partners.iter().enumerate().take(n - 1).skip(1) {
         let desc = partner
             .partner_index_within_cutoff()
-            .map(|j| kin.build_descriptor_contiguous(i, j));
+            .map(|j| kin.build_descriptor::<true>(i, j));
         out.push(desc);
     }
     out.push(None);
@@ -990,7 +1169,7 @@ fn encode_gapped_3di_sequence(
             out.push(State3Di::Unknown);
             continue;
         };
-        let desc = kin.build_descriptor(i, j);
+        let desc = kin.build_descriptor::<false>(i, j);
         out.push(encode_descriptor_with_transposed_weights(
             &desc, weights, trans,
         ));
@@ -1041,7 +1220,7 @@ pub fn extract_3di_sequence_with_weights_and_gaps(
             out.push(State3Di::Unknown);
             continue;
         };
-        let desc = kin.build_descriptor_contiguous(i, j);
+        let desc = kin.build_descriptor::<true>(i, j);
         out.push(encode_descriptor_with_transposed_weights(
             &desc, weights, trans,
         ));
@@ -1116,18 +1295,50 @@ pub fn extract_legacy_grid_3di_sequence(atoms: &[BackboneResidueAtoms]) -> Vec<S
 mod tests {
     use super::*;
 
-    fn naive_nearest_partners(atoms: &[BackboneResidueAtoms]) -> Vec<NearestVirtualPartner> {
+    fn naive_nearest_partners_with_gaps(
+        atoms: &[BackboneResidueAtoms],
+        gap_runs: &[PolymerGapRun],
+    ) -> Vec<NearestVirtualPartner> {
         let n = atoms.len();
+        let mut has_breaks = !gap_runs.is_empty();
+        for r in 1..n {
+            let d_ca = sub(atoms[r].ca, atoms[r - 1].ca);
+            let ca_sq = dot(d_ca, d_ca);
+            let dc_n = sub(atoms[r].n, atoms[r - 1].c);
+            if ca_sq > 25.0 || dot(dc_n, dc_n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX {
+                has_breaks = true;
+                break;
+            }
+        }
+        let is_interior: Vec<bool> = if has_breaks {
+            let mut dummy_torsions = vec![[0.0f32; 4]; n];
+            let bounds =
+                build_gapped_segment_bounds_and_torsions(atoms, gap_runs, &mut dummy_torsions);
+            bounds
+                .iter()
+                .enumerate()
+                .map(|(k, &(s, e))| e - s >= 3 && k > s && k + 1 < e)
+                .collect()
+        } else {
+            (0..n).map(|k| k > 0 && k + 1 < n).collect()
+        };
+
         let vc = VirtualCenters::from_atoms(atoms);
         let mut best_partner_idx = vec![u32::MAX; n];
-        let mut best_dist_sq = vec![f32::INFINITY; n];
+        let mut best_dist_sq = vec![f32::MAX; n];
         for i in 0..n.saturating_sub(2) {
+            if !is_interior[i] {
+                continue;
+            }
             let vix = vc.x[i];
             let viy = vc.y[i];
             let viz = vc.z[i];
             let mut best_d2_i = best_dist_sq[i];
             let mut best_idx_i = best_partner_idx[i];
             for j in (i + 2)..n {
+                if !is_interior[j] {
+                    continue;
+                }
                 let dx = vix - vc.x[j];
                 let dy = viy - vc.y[j];
                 let dz = viz - vc.z[j];
@@ -1152,6 +1363,10 @@ mod tests {
                 dist_sq,
             })
             .collect()
+    }
+
+    fn naive_nearest_partners(atoms: &[BackboneResidueAtoms]) -> Vec<NearestVirtualPartner> {
+        naive_nearest_partners_with_gaps(atoms, &[])
     }
 
     fn make_residue_at(ca: [f32; 3]) -> BackboneResidueAtoms {
@@ -1202,18 +1417,30 @@ mod tests {
 
     #[test]
     fn test_aabb_pruned_partner_search_preserves_exact_distance_tie_breaking() {
-        // Place residue 0 at origin and two equidistant candidates in different 16-residue blocks:
-        // residue 5 (near span) and residue 40 (far block 2) at exact distance^2 = 64.0.
+        // Place interior residue 1 at origin and two equidistant interior candidates in different
+        // 16-residue blocks: residue 6 (near span) and residue 40 (far block 2) at exact distance^2 = 64.0.
+        // All three live inside contiguous >= 3-aa segments so 1, 6, 40 are strictly interior, while
+        // terminus 0 at distance 1.0 must be excluded (HA-11).
         let mut atoms: Vec<BackboneResidueAtoms> = (0..55)
-            .map(|r| make_residue_at([500.0 + (r as f32) * 30.0, 500.0, 500.0]))
+            .map(|r| make_residue_at([500.0 + (r as f32) * 2.5, 500.0, 500.0]))
             .collect();
-        atoms[0] = make_residue_at([0.0, 0.0, 0.0]);
-        atoms[5] = make_residue_at([8.0, 0.0, 0.0]);
+        // Smooth 2.5 A +X triads around residues 1, 6, and 40 guarantee covalent C-N continuity
+        // (dist_sq(c, next_n) = 1.06 <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX) so 1, 6, and 40 are strictly interior.
+        atoms[0] = make_residue_at([-2.5, 0.0, 0.0]);
+        atoms[1] = make_residue_at([0.0, 0.0, 0.0]);
+        atoms[2] = make_residue_at([2.5, 0.0, 0.0]);
+        atoms[5] = make_residue_at([5.5, 0.0, 0.0]);
+        atoms[6] = make_residue_at([8.0, 0.0, 0.0]);
+        atoms[7] = make_residue_at([10.5, 0.0, 0.0]);
+        atoms[39] = make_residue_at([5.5, 0.0, 0.0]);
         atoms[40] = make_residue_at([8.0, 0.0, 0.0]);
+        atoms[41] = make_residue_at([10.5, 0.0, 0.0]);
 
         let expected = naive_nearest_partners(&atoms);
         let (actual, _, _) = precompute_chain_kinematics(&atoms);
-        assert_eq!(actual[0].partner_idx, 5);
+        assert_eq!(actual[0].partner_idx, u32::MAX);
+        assert_eq!(actual[54].partner_idx, u32::MAX);
+        assert_eq!(actual[1].partner_idx, 6);
         for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
             assert_eq!(
                 a.partner_idx, e.partner_idx,
@@ -1332,47 +1559,7 @@ mod tests {
         assert_eq!(island_3di[5], State3Di::Unknown);
     }
 
-    #[test]
-    fn test_se3_invariance_single_residue_island_partner_and_degenerate_cn() {
-        use crate::nerf::synthesize_ideal_backbone;
-        use pvault_core::types::Residue;
-        use std::f32::consts::PI;
-
-        let seq: Vec<Residue> = b"ACDEFGHIK"
-            .iter()
-            .map(|&b| Residue::from_ascii(b).unwrap())
-            .collect();
-        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8];
-        let mut chain = synthesize_ideal_backbone(&seq[..8], &angles);
-        // Place a 1-residue island at index 8 right next to interior residue 3 (~6.0 A away)
-        // with degenerate `c == n` to verify exact SE(3) rotational + translational invariance.
-        let near_ca = [
-            chain[3].ca[0] + 5.5,
-            chain[3].ca[1] + 1.2,
-            chain[3].ca[2] - 0.8,
-        ];
-        chain.push(BackboneResidueAtoms {
-            n: near_ca,
-            ca: near_ca,
-            c: near_ca,
-            o: [near_ca[0], near_ca[1] + 1.2, near_ca[2]],
-            cb: [near_ca[0] - 0.8, near_ca[1] - 0.5, near_ca[2] + 0.4],
-        });
-        let gaps = [PolymerGapRun {
-            atom_idx: 8,
-            missing_residues: 9,
-        }];
-        let (partners, _) = precompute_chain_kinematics_with_gaps(&chain, &gaps);
-        assert_eq!(
-            partners[3].partner_index_within_cutoff(),
-            Some(8),
-            "interior residue 3 should select 1-residue island 8 as nearest tertiary partner"
-        );
-
-        let base_desc = extract_3di_descriptors_with_gaps(&chain, &gaps);
-        let base_seq = extract_3di_sequence_with_gaps(&chain, &gaps);
-
-        // Apply a non-trivial SO(3) rotation (first around Z by 1.13 rad, then around Y by 0.77 rad) + translation
+    fn apply_se3_test_transform(atoms: &[BackboneResidueAtoms]) -> Vec<BackboneResidueAtoms> {
         let (sz, cz) = 1.13_f32.sin_cos();
         let (sy, cy) = 0.77_f32.sin_cos();
         let xform = |p: [f32; 3]| -> [f32; 3] {
@@ -1385,7 +1572,7 @@ mod tests {
                 -x1 * sy + z1 * cy + 84.0,
             ]
         };
-        let rotated: Vec<BackboneResidueAtoms> = chain
+        atoms
             .iter()
             .map(|a| BackboneResidueAtoms {
                 n: xform(a.n),
@@ -1394,19 +1581,95 @@ mod tests {
                 o: xform(a.o),
                 cb: xform(a.cb),
             })
-            .collect();
+            .collect()
+    }
 
+    #[test]
+    fn test_ha11_interior_only_partners_exclude_termini_breaks_and_islands_with_se3_invariance() {
+        use crate::nerf::synthesize_ideal_backbone;
+        use pvault_core::types::Residue;
+        use std::f32::consts::PI;
+
+        let seq: Vec<Residue> = b"ACDEFGHIKLMNPQRST"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8];
+        let mut chain = synthesize_ideal_backbone(&seq[..8], &angles);
+        // Place a 1-residue island at index 8 and a 2-residue island at indices 9..11 right next
+        // to interior residue 3 (~2.5 A away): HA-11 MUST exclude non-interior islands/termini!
+        let near_ca = [
+            chain[3].ca[0] + 2.5,
+            chain[3].ca[1] + 0.5,
+            chain[3].ca[2] - 0.3,
+        ];
+        chain.push(BackboneResidueAtoms {
+            n: near_ca,
+            ca: near_ca,
+            c: near_ca,
+            o: [near_ca[0], near_ca[1] + 1.2, near_ca[2]],
+            cb: [near_ca[0] - 0.8, near_ca[1] - 0.5, near_ca[2] + 0.4],
+        });
+        for mut res in synthesize_ideal_backbone(&seq[9..11], &angles[..2]) {
+            let shift = [
+                chain[3].ca[0] + 2.0 - res.ca[0],
+                chain[3].ca[1] - 0.8 - res.ca[1],
+                chain[3].ca[2] + 0.4 - res.ca[2],
+            ];
+            for pt in [&mut res.n, &mut res.ca, &mut res.c, &mut res.o, &mut res.cb] {
+                pt[0] += shift[0];
+                pt[1] += shift[1];
+                pt[2] += shift[2];
+            }
+            chain.push(res);
+        }
+        let gaps = [
+            PolymerGapRun {
+                atom_idx: 8,
+                missing_residues: 9,
+            },
+            PolymerGapRun {
+                atom_idx: 9,
+                missing_residues: 5,
+            },
+        ];
+        let (partners, kin) = precompute_chain_kinematics_with_gaps(&chain, &gaps);
+        let naive = naive_nearest_partners_with_gaps(&chain, &gaps);
+        for (idx, (a, e)) in partners.iter().zip(naive.iter()).enumerate() {
+            assert_eq!(a.partner_idx, e.partner_idx, "gapped naive parity at {idx}");
+            assert_eq!(a.dist_sq.to_bits(), e.dist_sq.to_bits());
+        }
+        let p3 = partners[3]
+            .partner_index_within_cutoff()
+            .expect("interior residue 3 must find an interior partner in 1..7");
+        assert!(kin.is_interior_residue(p3) && (1..7).contains(&p3));
+        for non_int in [0usize, 7, 8, 9, 10] {
+            assert_eq!(partners[non_int].partner_idx, u32::MAX);
+        }
+
+        let base_desc = extract_3di_descriptors_with_gaps(&chain, &gaps);
+        let base_seq = extract_3di_sequence_with_gaps(&chain, &gaps);
+        for (idx, desc_opt) in base_desc.iter().enumerate() {
+            if let Some(d) = desc_opt {
+                assert!(d.0[1] < 0.9999, "collinear cos_34 clamp at {idx}");
+                assert!(
+                    !(d.0[14].abs() < 1e-6 && (d.0[15] - 1.0).abs() < 1e-6),
+                    "synthetic boundary partner phi_j at {idx}"
+                );
+                assert!(
+                    !(d.0[16].abs() < 1e-6 && (d.0[17] - 1.0).abs() < 1e-6),
+                    "synthetic boundary partner psi_j at {idx}"
+                );
+            }
+        }
+
+        let rotated = apply_se3_test_transform(&chain);
         let rot_desc = extract_3di_descriptors_with_gaps(&rotated, &gaps);
-        let rot_seq = extract_3di_sequence_with_gaps(&rotated, &gaps);
-        assert_eq!(rot_seq, base_seq);
+        assert_eq!(extract_3di_sequence_with_gaps(&rotated, &gaps), base_seq);
         let d0 = base_desc[3].expect("residue 3 descriptor");
         let d1 = rot_desc[3].expect("rotated residue 3 descriptor");
-        assert_eq!(d0.0[1], 0.0); // cos_34 == 0 on 1-residue island
         for (a, b) in d0.0.iter().zip(d1.0.iter()) {
-            assert!(
-                (a - b).abs() < 1e-4,
-                "SE(3) drift on 1-residue island partner: {a} vs {b}"
-            );
+            assert!((a - b).abs() < 1e-4, "SE(3) drift: {a} vs {b}");
         }
     }
 

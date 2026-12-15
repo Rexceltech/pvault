@@ -331,42 +331,42 @@ fn advance_shard_cluster_gallop<I: SyncmerClusterIndex + ?Sized>(
     }
 }
 
-/// Generation-stamped Stage-0 shard accumulator entry (`INV-SYNCMER-GEN-SCRATCH-U16-1`):
-/// - Bits `8..16`: 8-bit shard evaluation generation tag (`1..=u8::MAX`; `0` = empty/unvisited).
-/// - Bits `0..8`: [`PackedSyncmerScore`] (`bit 7` = multi-hit flag, `bits 0..7` = saturating 7-bit IDF score).
+/// Generation-stamped Stage-0 shard accumulator entry (`INV-SYNCMER-GEN-SCRATCH-U32-1`, `CA-2`):
+/// - Bits `16..32`: 16-bit shard evaluation generation tag (`1..=u16::MAX`; `0` = empty/unvisited).
+/// - Bits `0..16`: [`PackedSyncmerScore`] (`bit 15` = multi-hit flag, `bits 0..15` = saturating 15-bit half-bit IDF score).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct StampedSyncmerScore(u16);
+pub(super) struct StampedSyncmerScore(u32);
 
 impl StampedSyncmerScore {
     pub(super) const EMPTY: Self = Self(0);
 
     #[inline]
-    const fn first_hit(gen_prefix: u16, weight: u8) -> Self {
-        Self(gen_prefix | (weight as u16))
+    const fn first_hit(gen_prefix: u32, weight: u8) -> Self {
+        Self(gen_prefix | (weight as u32))
     }
 
     #[inline]
-    const fn with_gen_score(gen_prefix: u16, score: PackedSyncmerScore) -> Self {
-        Self(gen_prefix | (score.0 as u16))
+    const fn with_gen_score(gen_prefix: u32, score: PackedSyncmerScore) -> Self {
+        Self(gen_prefix | (score.0 as u32))
     }
 
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "diff < 256 guarantees the low 8 bits fit losslessly in u8"
+        reason = "diff < 65,536 guarantees the low 16 bits fit losslessly in u16"
     )]
-    const fn unpack_if_gen(self, gen_prefix: u16) -> Option<PackedSyncmerScore> {
+    const fn unpack_if_gen(self, gen_prefix: u32) -> Option<PackedSyncmerScore> {
         let diff = self.0 ^ gen_prefix;
-        if diff < 256 {
-            Some(PackedSyncmerScore(diff as u8))
+        if diff < 65_536 {
+            Some(PackedSyncmerScore(diff as u16))
         } else {
             None
         }
     }
 
     #[inline]
-    const fn score_in_gen(self, gen_prefix: u16) -> PackedSyncmerScore {
+    const fn score_in_gen(self, gen_prefix: u32) -> PackedSyncmerScore {
         match self.unpack_if_gen(gen_prefix) {
             Some(score) => score,
             None => PackedSyncmerScore::EMPTY,
@@ -376,16 +376,16 @@ impl StampedSyncmerScore {
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "PackedSyncmerScore occupies the low 8 bits of StampedSyncmerScore"
+        reason = "PackedSyncmerScore occupies the low 16 bits of StampedSyncmerScore"
     )]
     const fn active_gen_score(self) -> PackedSyncmerScore {
-        PackedSyncmerScore(self.0 as u8)
+        PackedSyncmerScore(self.0 as u16)
     }
 }
 
 pub(super) struct SyncmerThreadScratch {
     pub(super) entries: Box<[StampedSyncmerScore; SYNCMER_SHARD_CLUSTERS]>,
-    pub(super) cur_gen: u8,
+    pub(super) cur_gen: u16,
     qualified: Box<[u16; SYNCMER_SHARD_CLUSTERS]>,
     qualified_len: usize,
     prosite_scratch: Vec<u16>,
@@ -416,8 +416,8 @@ impl SyncmerThreadScratch {
     }
 
     #[inline]
-    const fn gen_prefix(&self) -> u16 {
-        (self.cur_gen as u16) << 8
+    const fn gen_prefix(&self) -> u32 {
+        (self.cur_gen as u32) << 16
     }
 
     #[inline]
@@ -432,7 +432,7 @@ impl SyncmerThreadScratch {
 
     #[inline]
     pub(super) fn advance_generation(&mut self) {
-        if self.cur_gen == u8::MAX {
+        if self.cur_gen == u16::MAX {
             self.entries.fill(StampedSyncmerScore::EMPTY);
             self.cur_gen = 1;
         } else {
@@ -505,12 +505,12 @@ impl SyncmerThreadScratch {
     }
 
     /// Evaluates multi-hit shards (`min_syncmer_hits >= 2`) in a single pass with branchless
-    /// qualification append (`INV-SYNCMER-GEN-SCRATCH-U16-1`, `INV-SYNCMER-BRANCHLESS-QUAL-2`,
+    /// qualification append (`INV-SYNCMER-GEN-SCRATCH-U32-1`, `INV-SYNCMER-BRANCHLESS-QUAL-2`,
     /// & `INV-WAVE6-SYNCMER-BRANCHLESS-1`).
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "low 8 bits of StampedSyncmerScore hold PackedSyncmerScore, and i < SYNCMER_SHARD_CLUSTERS (65,536) fits in u16"
+        reason = "i < SYNCMER_SHARD_CLUSTERS (65,536) fits in u16"
     )]
     pub(super) fn accumulate_multi_hit_runs(&mut self, shard_runs: &[ShardRunSlice<'_>]) {
         let mut valid_runs = 0usize;
@@ -538,7 +538,7 @@ impl SyncmerThreadScratch {
         }
         // Assign the largest run (`max_len`) to `first_run_idx` (unconditional seed write with zero
         // reads and zero branches) and the second-largest run to `last_run_idx` (read-only skip when
-        // `diff >= 256`).
+        // `diff >= 65,536`).
         let first_run_idx = max_run_idx;
         let last_run_idx = second_run_idx;
 
@@ -564,12 +564,12 @@ impl SyncmerThreadScratch {
                 let idx = usize::from(local_cid);
                 let raw = entries[idx].0;
                 let diff = raw ^ gen_prefix;
-                if diff < 256 {
+                if diff < 65_536 {
                     qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
-                    q_len += usize::from(diff < 128);
-                    let base = ((u32::from(raw) & 0x7F) | 0x80) + w32;
-                    let clamp_mask = (base >> 8).wrapping_neg();
-                    let multi_low = ((base | clamp_mask) & 0xFF) as u16;
+                    q_len += usize::from(diff < 32_768);
+                    let base = ((raw & 0x7FFF) | 0x8000) + w32;
+                    let clamp_mask = (base >> 16).wrapping_neg();
+                    let multi_low = (base | clamp_mask) & 0xFFFF;
                     entries[idx] = StampedSyncmerScore(gen_prefix | multi_low);
                 } else {
                     entries[idx] = first_val;
@@ -583,12 +583,12 @@ impl SyncmerThreadScratch {
             let idx = usize::from(local_cid);
             let raw = entries[idx].0;
             let diff = raw ^ gen_prefix;
-            if diff < 256 {
+            if diff < 65_536 {
                 qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
-                q_len += usize::from(diff < 128);
-                let base = ((u32::from(raw) & 0x7F) | 0x80) + last_w32;
-                let clamp_mask = (base >> 8).wrapping_neg();
-                let multi_low = ((base | clamp_mask) & 0xFF) as u16;
+                q_len += usize::from(diff < 32_768);
+                let base = ((raw & 0x7FFF) | 0x8000) + last_w32;
+                let clamp_mask = (base >> 16).wrapping_neg();
+                let multi_low = (base | clamp_mask) & 0xFFFF;
                 entries[idx] = StampedSyncmerScore(gen_prefix | multi_low);
             }
         }
@@ -604,7 +604,7 @@ impl SyncmerThreadScratch {
     #[inline]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "low 8 bits of StampedSyncmerScore hold PackedSyncmerScore"
+        reason = "low 16 bits of StampedSyncmerScore hold PackedSyncmerScore"
     )]
     fn accumulate_single_hit_runs(&mut self, shard_runs: &[ShardRunSlice<'_>]) {
         let gen_prefix = self.gen_prefix();
@@ -613,15 +613,16 @@ impl SyncmerThreadScratch {
         let mut q_len = 0usize;
         for run in shard_runs {
             let w = run.weight.get();
+            let w16 = u16::from(w);
             let first_val = StampedSyncmerScore::first_hit(gen_prefix, w);
             for &local_cid in run.local_ids {
                 let idx = usize::from(local_cid);
                 let raw = entries[idx].0;
                 let diff = raw ^ gen_prefix;
-                if diff < 256 {
+                if diff < 65_536 {
                     let multi_low =
-                        ((raw as u8) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(w);
-                    entries[idx] = StampedSyncmerScore(gen_prefix | u16::from(multi_low));
+                        ((raw as u16) | PackedSyncmerScore::MULTI_HIT_MASK).saturating_add(w16);
+                    entries[idx] = StampedSyncmerScore(gen_prefix | u32::from(multi_low));
                 } else {
                     qualified[q_len & (SYNCMER_SHARD_CLUSTERS - 1)] = local_cid;
                     q_len += 1;
@@ -759,6 +760,71 @@ pub(super) struct SyncmerShardQueryCtx<'a, I: SyncmerClusterIndex + ?Sized> {
     pub(super) min_syncmer_hits: u8,
     pub(super) min_centroid_len: u16,
     pub(super) max_centroid_len: u16,
+    pub(super) q_eff: u32,
+}
+
+#[inline]
+pub(super) fn effective_stage0_query_len(query_len: usize) -> u32 {
+    u32::try_from(query_len).unwrap_or(4_096).clamp(32, 4_096)
+}
+
+/// Computes the descending BM25-style (`b = 1/3`) length-normalized Stage-0 ranking primary key (`CA-2`):
+/// - Bit 31 (`0` = multi-hit, `1` = single-hit after bitwise NOT): multi-hit candidates ALWAYS
+///   strictly outrank single-hit candidates.
+/// - Bits `0..31`: bitwise NOT of `((raw_idf << 10) / (c_len + 2 * q_eff))` so higher normalized IDF
+///   density produces a smaller `TopKU64Selector` key without over-penalizing 1.5x–2x true homologs.
+#[inline]
+pub(super) const fn compute_stage0_rank_primary(
+    score: PackedSyncmerScore,
+    c_len: u16,
+    q_eff: u32,
+) -> u32 {
+    let raw_idf = score.raw_idf_score() as u32;
+    let denom = (c_len as u32) + (q_eff << 1);
+    let norm_q10 = (raw_idf << 10) / denom;
+    let multi_bit = if score.is_multi_hit() {
+        0x8000_0000u32
+    } else {
+        0u32
+    };
+    !(multi_bit | norm_q10)
+}
+
+/// Lossless, division-free upper-bound check using the shard's minimum possible target length
+/// `min_denom = shard_info.min_centroid_len.max(ctx.min_centroid_len) + 2 * ctx.q_eff` BEFORE
+/// touching `ClusterDir` (`cluster_centroid_len`), returning `false` iff `score` can provably
+/// never beat `threshold` for any `c_len >= min_denom - 2 * q_eff`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "threshold >> 32 extracts the u32 primary key and threshold as u32 extracts the u32 cluster id"
+)]
+pub(super) const fn passes_stage0_shard_upper_bound(
+    score: PackedSyncmerScore,
+    c_idx_u32: u32,
+    min_denom: u64,
+    threshold: u64,
+) -> bool {
+    if threshold == u64::MAX {
+        return true;
+    }
+    let thr_score = !((threshold >> 32) as u32);
+    let thr_multi = (thr_score & 0x8000_0000) != 0;
+    let cand_multi = score.is_multi_hit();
+    if !cand_multi && thr_multi {
+        return false;
+    }
+    if cand_multi && !thr_multi {
+        return true;
+    }
+    let thr_norm_q10 = (thr_score & 0x7FFF_FFFF) as u64;
+    let lhs = (score.raw_idf_score() as u64) << 10;
+    let min_needed_lhs = if c_idx_u32 < (threshold as u32) {
+        thr_norm_q10 * min_denom
+    } else {
+        (thr_norm_q10 + 1) * min_denom
+    };
+    lhs >= min_needed_lhs
 }
 
 /// Evaluates the shard intersection from the `candidate_seqs` side (`seq_count < active_cids.len()`)
@@ -805,7 +871,8 @@ pub(super) fn collect_shard_hits_by_candidates<I: SyncmerClusterIndex + ?Sized>(
                 .excluded_clusters
                 .is_none_or(|ex| !ex.contains(c_idx_u32))
         {
-            out_hits.push(u32::from(!score.ranking_key()), c_idx_u32);
+            let primary = compute_stage0_rank_primary(score, centroid_len, ctx.q_eff);
+            out_hits.push(primary, c_idx_u32);
         }
         let cluster_end_seq = rng.end;
         if cluster_end_seq >= end_seq {
@@ -875,15 +942,16 @@ fn evaluate_syncmer_shard_with_cached_gate<I: SyncmerClusterIndex + ?Sized>(
                 out_hits,
             );
         } else {
+            let min_denom = u64::from(shard_info.min_centroid_len.max(ctx.min_centroid_len))
+                + (u64::from(ctx.q_eff) << 1);
             for &local_cid in state.qualified_slice() {
                 let idx = local_cid as usize;
                 let score = state.entries[idx].active_gen_score();
                 debug_assert_eq!(score, state.score_at(idx));
                 let c_idx = shard_base + idx;
                 let c_idx_u32 = c_idx as u32;
-                let primary = u32::from(!score.ranking_key());
-                let key = (u64::from(primary) << 32) | u64::from(c_idx_u32);
-                if key >= out_hits.threshold() {
+                let threshold = out_hits.threshold();
+                if !passes_stage0_shard_upper_bound(score, c_idx_u32, min_denom, threshold) {
                     continue;
                 }
                 if ctx
@@ -897,11 +965,16 @@ fn evaluate_syncmer_shard_with_cached_gate<I: SyncmerClusterIndex + ?Sized>(
                 };
                 if let Some(c_len) = ctx.index.cluster_centroid_len(cid)
                     && (ctx.min_centroid_len..=ctx.max_centroid_len).contains(&c_len)
-                    && ctx.candidate_seqs.is_none_or(|bm| {
-                        bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0
-                    })
                 {
-                    out_hits.push_raw_u64(key);
+                    let primary = compute_stage0_rank_primary(score, c_len, ctx.q_eff);
+                    let key = (u64::from(primary) << 32) | u64::from(c_idx_u32);
+                    if key < threshold
+                        && ctx.candidate_seqs.is_none_or(|bm| {
+                            bm.range_cardinality(ctx.index.cluster_seq_id_range(cid)) > 0
+                        })
+                    {
+                        out_hits.push_raw_u64(key);
+                    }
                 }
             }
         }
@@ -1208,6 +1281,7 @@ fn build_batch_query_ctxs<'a, I: SyncmerClusterIndex + ?Sized>(
                 min_syncmer_hits,
                 min_centroid_len,
                 max_centroid_len,
+                q_eff: effective_stage0_query_len(spec.query_len),
             }
         })
         .collect()
@@ -1444,41 +1518,28 @@ pub fn query_syncmer_shortlist_from_scored_buckets<I: SyncmerClusterIndex + ?Siz
     let (min_centroid_len, max_centroid_len) = spec
         .centroid_len_bounds
         .unwrap_or_else(|| homolog_centroid_len_bounds(spec.query_len));
-    let min_syncmer_hits: u8 = if surviving_buckets >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS
-    {
-        2
-    } else {
-        1
-    };
+    // Single-pass unified multi-hit + high-IDF single-hit scoring (`CA-2`):
+    // `PackedSyncmerScore` (bit 15) + `compute_stage0_rank_primary` (bit 31) strictly partition
+    // every `>= 2`-hit chain above every `1`-hit chain, while `passes_stage0_shard_upper_bound`
+    // skips `1`-hit candidates in 1 cycle as soon as `shortlist_gate` multi-hit chains are found.
+    // On unmasked multi-million-chain vaults where `< shortlist_gate` chains achieve `>= 2` hits,
+    // remaining gate slots are automatically filled by the highest-IDF length-normalized `1`-hit
+    // remote homologs in one pass instead of dropping them under a fixed 2,048 sparse floor.
     let query_ctx = SyncmerShardQueryCtx {
         index,
         candidate_seqs,
         excluded_clusters: spec.excluded_clusters,
-        min_syncmer_hits,
+        min_syncmer_hits: 1,
         min_centroid_len,
         max_centroid_len,
+        q_eff: effective_stage0_query_len(spec.query_len),
     };
-    let primary =
-        execute_presliced_syncmer_shortlist(view, &presliced, &query_ctx, spec.shortlist_gate);
-    // Adaptive sparse Stage-0 fallback: when a remote-homolog 3Di query yields too few
-    // `>= 2`-hit chains on a large vault (`total_clusters > 65,536`), re-evaluate the already-
-    // presliced shard runs at `min_syncmer_hits = 1`. Because `PackedSyncmerScore` sets bit 7
-    // (`MULTI_HIT_MASK = 0x80`) on every `>= 2`-hit target, all multi-hit chains remain strictly
-    // ranked above single-hit candidates while recovering high-IDF single-syncmer remote homologs.
-    let sparse_floor = (spec.shortlist_gate / 4).clamp(1, 2_048);
-    if min_syncmer_hits >= 2 && primary.len() < sparse_floor {
-        let fallback_ctx = SyncmerShardQueryCtx {
-            min_syncmer_hits: 1,
-            ..query_ctx
-        };
-        return Some(execute_presliced_syncmer_shortlist(
-            view,
-            &presliced,
-            &fallback_ctx,
-            spec.shortlist_gate,
-        ));
-    }
-    Some(primary)
+    Some(execute_presliced_syncmer_shortlist(
+        view,
+        &presliced,
+        &query_ctx,
+        spec.shortlist_gate,
+    ))
 }
 
 /// Canonical single-source Stage-0 `Syncmer3DiIndex` shortlist entrypoint combining entropy-filtered
@@ -1560,6 +1621,7 @@ pub fn query_syncmer_shortlist_for_spec<I: SyncmerClusterIndex + ?Sized>(
         min_syncmer_hits,
         min_centroid_len,
         max_centroid_len,
+        q_eff: effective_stage0_query_len(spec.query_len),
     };
 
     Some(execute_presliced_syncmer_shortlist(
@@ -1638,6 +1700,7 @@ pub fn query_syncmer_shortlist_score_ranked_from_buckets<I: SyncmerClusterIndex 
         min_syncmer_hits,
         min_centroid_len,
         max_centroid_len,
+        q_eff: effective_stage0_query_len(query_len),
     };
     let selector = execute_presliced_syncmer_selector(view, &presliced, &query_ctx, shortlist_gate);
     Some(

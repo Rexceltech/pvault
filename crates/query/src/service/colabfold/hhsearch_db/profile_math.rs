@@ -592,7 +592,10 @@ fn compute_column_empirical_stats(msa: &FlatProjectedMsa, weights: &[f64]) -> Co
         }
     }
 
-    let mut entropy_sum = 0.0f64;
+    // Canonical HH-suite3 (`hhmake` / Remmert et al. 2012) arithmetic mean of per-column
+    // effective alphabet sizes: `Neff = (1 / L_occ) * sum_{i} 2^{H_i}`, avoiding the Jensen
+    // downward bias of `2^{mean(H_i)}` (`A8`).
+    let mut neff_sum = 0.0f64;
     let mut canonical_occupied_cols = 0usize;
     for col in 0..len {
         let w_sum = weight_sums[col];
@@ -607,7 +610,7 @@ fn compute_column_empirical_stats(msa: &FlatProjectedMsa, weights: &[f64]) -> Co
                 h_col -= *f * f.log2();
             }
         }
-        entropy_sum += h_col.max(0.0);
+        neff_sum += h_col.max(0.0).exp2();
         canonical_occupied_cols += 1;
     }
 
@@ -618,8 +621,7 @@ fn compute_column_empirical_stats(msa: &FlatProjectedMsa, weights: &[f64]) -> Co
             clippy::cast_precision_loss,
             reason = "canonical_occupied_cols <= 65535 is exact in IEEE-754 f64"
         )]
-        let mean_h = entropy_sum / (canonical_occupied_cols as f64);
-        mean_h.exp2().clamp(1.0, MAX_HHSEARCH_NEFF)
+        (neff_sum / (canonical_occupied_cols as f64)).clamp(1.0, MAX_HHSEARCH_NEFF)
     };
 
     ColumnEmpiricalStats {

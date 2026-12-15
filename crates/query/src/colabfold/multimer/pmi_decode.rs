@@ -1655,17 +1655,23 @@ pub(super) fn extract_reference_column_residues(
     }
 }
 
+/// Gamma-Poisson expected-count shrinkage pseudocount for 400-cell amino-acid PMI tables (`B2`).
+const PMI_PRIOR_ALPHA: f32 = 2.0;
+
 /// Maximum number of unordered distinct unique-chain PMI blocks retained per multimer
 /// (`C(8, 2) = 28`, covering 100% of all unique pairs up to 8 unique subunits and bounding CPU/RAM up to 32 chains).
 const MAX_PMI_CHAIN_PAIRS: usize = 28;
 
 /// Lightweight inter-chain co-evolutionary Pointwise Mutual Information (`PMI` + `APC`) model
-/// trained on unambiguous/operon seed rows across conserved anchor columns (`INV-MULTIMER-FLAT-CSR-3`,
-/// `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`, `INV-CF-CHAIN-PLAN-DEDUP-4`, `INV-CF-PAIRGREEDY-COVERAGE-RANK-5`).
+/// trained on unambiguous/operon seed rows (`>= MIN_PMI_SEED_ROWS = 64`) across conserved anchor
+/// columns (`INV-MULTIMER-FLAT-CSR-3`, `INV-MUL-PMI-ZERO-FLOOR-ALLPAIRS-7`, `B2`).
 pub(super) struct InterChainPmiModel {
-    /// Global column indices (`0..total_q_len`) of selected anchor positions per unique chain (test introspection only).
+    /// Flat 1D CSR (`offsets` + `data`) storing global column indices (`0..total_q_len`) of
+    /// selected anchor positions per unique chain (test introspection only, zero `Vec<Vec<usize>>`).
     #[cfg(test)]
-    unique_anchor_cols: Vec<Vec<usize>>,
+    unique_anchor_offsets: Vec<usize>,
+    #[cfg(test)]
+    unique_anchor_data: Vec<usize>,
     /// Unordered distinct unique-chain pair `(u1, u2)` anchor-pair leave-pair-out
     /// APC-corrected PMI weights and marginal log-odds tables.
     pair_blocks: Vec<ChainPairPmiBlock>,
@@ -1791,10 +1797,21 @@ impl InterChainPmiModel {
         }
 
         #[cfg(test)]
-        let unique_anchor_cols = selections.into_iter().map(|s| s.abs_cols).collect();
+        let (unique_anchor_offsets, unique_anchor_data) = {
+            let mut offsets = Vec::with_capacity(selections.len() + 1);
+            let mut data = Vec::with_capacity(total_anchors);
+            offsets.push(0);
+            for sel in selections {
+                data.extend_from_slice(&sel.abs_cols);
+                offsets.push(data.len());
+            }
+            (offsets, data)
+        };
         Self {
             #[cfg(test)]
-            unique_anchor_cols,
+            unique_anchor_offsets,
+            #[cfg(test)]
+            unique_anchor_data,
             pair_blocks,
         }
     }
@@ -1809,12 +1826,22 @@ impl InterChainPmiModel {
 
     #[cfg(test)]
     pub(super) fn unique_anchor_col_counts(&self) -> Vec<usize> {
-        self.unique_anchor_cols.iter().map(Vec::len).collect()
+        self.unique_anchor_offsets
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .collect()
     }
 
     #[cfg(test)]
-    pub(super) fn unique_anchor_cols(&self) -> &[Vec<usize>] {
-        &self.unique_anchor_cols
+    pub(super) fn num_unique_anchor_chains(&self) -> usize {
+        self.unique_anchor_offsets.len().saturating_sub(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn unique_anchor_cols_for(&self, unique_idx: usize) -> &[usize] {
+        let start = self.unique_anchor_offsets[unique_idx];
+        let end = self.unique_anchor_offsets[unique_idx + 1];
+        &self.unique_anchor_data[start..end]
     }
 
     #[expect(
@@ -1856,25 +1883,33 @@ impl InterChainPmiModel {
                         valid_n += 1;
                     }
                 }
-                if valid_n < 4 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "MIN_PMI_SEED_ROWS (64) fits in u32"
+                )]
+                if valid_n < (MIN_PMI_SEED_ROWS as u32) {
                     continue;
                 }
+                // Marginally consistent cell-level Gamma-Poisson expected-count PMI shrinkage
+                // (`PMI(a, b) = log2((c_ab + alpha) / (E_ab + alpha))` with `alpha = 2.0`, `B2`):
+                // guarantees exact `0.0` on unseen amino acids (`c_ab = E_ab = 0`) and under
+                // statistical independence (`c_ab = E_ab`), smoothly shrinking sparse 400-cell
+                // contingency counts toward zero without MLE inflation.
                 let n_f = valid_n as f32;
                 let inv_n = 1.0 / n_f;
-                let denom = n_f + 4.0;
                 let mut mi_sum = 0.0f32;
                 for a in 0..20 {
-                    let p_a = (f32::from(counts_l[a]) + 0.2) / denom;
                     let emp_a = f32::from(counts_l[a]);
                     for b in 0..20 {
-                        let p_b = (f32::from(counts_r[b]) + 0.2) / denom;
+                        let emp_b = f32::from(counts_r[b]);
                         let j_ab = joint[a * 20 + b];
-                        let p_ab = (f32::from(j_ab) + 0.01) / denom;
-                        let pmi = (p_ab / (p_a * p_b)).log2().clamp(-2.0, 2.0);
+                        let emp_ab = f32::from(j_ab);
+                        let e_ab = (emp_a * emp_b) * inv_n;
+                        let pmi = ((emp_ab + PMI_PRIOR_ALPHA) / (e_ab + PMI_PRIOR_ALPHA))
+                            .log2()
+                            .clamp(-2.0, 2.0);
                         pmi_lut[lut_base + a * 20 + b] = pmi;
                         if j_ab > 0 {
-                            let emp_ab = f32::from(j_ab);
-                            let emp_b = f32::from(counts_r[b]);
                             mi_sum += (emp_ab * inv_n) * ((emp_ab * n_f) / (emp_a * emp_b)).log2();
                         }
                     }

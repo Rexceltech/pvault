@@ -683,6 +683,29 @@ pub fn min_template_hit_bit_score(h: &P3dStructuralSearchHitDto) -> f64 {
     (search_area.log2() + 13.287_712_379_549_45_f64).max(25.0)
 }
 
+/// Database-wide Karlin–Altschul (1990) bit-score significance floor for unverified 1D
+/// (`SequenceOnly`) template queries searching a corpus of `db_num_seqs` chains (`A7`):
+/// $E_{\text{db}} = N_{\text{seqs}} \cdot q_{\text{len,est}} \cdot t_{\text{len}} \cdot 2^{-B} \le 10^{-2}$
+/// (`log2(10^2) = 6.643856`), bounded below by [`min_template_hit_bit_score`].
+///
+/// When `db_num_seqs <= 1`, degrades identically to [`min_template_hit_bit_score`].
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Corpus chain count and query/target lengths fit cleanly in f64 mantissa"
+)]
+pub fn min_template_hit_bit_score_with_db(h: &P3dStructuralSearchHitDto, db_num_seqs: u64) -> f64 {
+    let pair_floor = min_template_hit_bit_score(h);
+    if db_num_seqs <= 1 {
+        return pair_floor;
+    }
+    let q_len_est = estimate_template_query_len(h);
+    let t_len = u64::from(h.span_len.max(1));
+    let db_area = (db_num_seqs as f64) * (q_len_est as f64) * (t_len as f64);
+    (db_area.log2() + 6.643_856_189_774_724_f64).max(pair_floor)
+}
+
 /// Empirical engineering fold-purity admission policy for verified 3D-superposed templates
 /// (`INV-TEMPLATE-SHORT-ORPHAN-TM-GATE-3`).
 ///
@@ -775,6 +798,13 @@ fn passes_template_3d_fold_gate(
 }
 
 #[inline]
+const fn meets_short_high_id_template_branch(h: &P3dStructuralSearchHitDto) -> bool {
+    ((h.aln_len >= 20 && h.pct_id_1d >= 50)
+        || (h.aln_len >= 15 && h.cov_query >= 90 && h.pct_id_1d >= 80))
+        && h.bit_score >= 25.0
+}
+
+#[inline]
 #[must_use]
 pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     if !h.bit_score.is_finite() {
@@ -799,22 +829,49 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     let meets_local_domain =
         h.aln_len >= 30 && h.bit_score >= 30.0 && (h.cov_target >= 70 || h.pct_id_1d >= 25);
     // Rost (1999) high-identity short-peptide branch + `>= 15 aa` solved PDB peptide parity.
-    let meets_short_high_id = ((h.aln_len >= 20 && h.pct_id_1d >= 50)
-        || (h.aln_len >= 15 && h.cov_query >= 90 && h.pct_id_1d >= 80))
-        && h.bit_score >= 25.0;
-    meets_global_cov || meets_local_domain || meets_short_high_id
+    let meets_short_high_id = meets_short_high_id_template_branch(h);
+    if !(meets_global_cov || meets_local_domain || meets_short_high_id) {
+        return false;
+    }
+    // Unverified (`SequenceOnly`) non-short-peptide hits must also carry a finite database E-value
+    // <= 1e-2 (`A7`), preventing noise hits from bypassing significance when 3D Kabsch is absent.
+    let is_unverified = h.tm_score.is_none() || h.superposed_rmsd_angstroms.is_none();
+    !is_unverified
+        || meets_short_high_id
+        || (h.e_value.is_finite() && h.e_value >= 0.0 && h.e_value <= 1e-2)
 }
 
-/// Extends [`passes_template_hit_gate`] with the Wave 7 low-complexity aligned-region admission
-/// gate (`INV-W7-13`), rejecting homopolymer/poly-Ala PDB hits (`1WFB`/`1Y03`) whose aligned
-/// query region has Shannon entropy `< 1.2 bits` or single-residue dominance `>= 65%`.
+/// Extends [`passes_template_hit_gate`] with corpus-size-calibrated database-wide significance
+/// (`min_template_hit_bit_score_with_db`, $E_{\text{db}} \le 10^{-2}$) strictly on unverified
+/// (`SequenceOnly`) non-short-peptide hits while preserving Kabsch-verified 3D Mode-1 hits and
+/// `meets_short_high_id` solved PDB peptides (`A7`).
+#[inline]
+#[must_use]
+pub fn passes_template_hit_gate_with_db(h: &P3dStructuralSearchHitDto, db_num_seqs: u64) -> bool {
+    if !passes_template_hit_gate(h) {
+        return false;
+    }
+    let is_unverified = h.tm_score.is_none() || h.superposed_rmsd_angstroms.is_none();
+    if is_unverified && !meets_short_high_id_template_branch(h) && db_num_seqs > 1 {
+        let min_db_bits = min_template_hit_bit_score_with_db(h, db_num_seqs);
+        if f64::from(h.bit_score) < min_db_bits {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extends [`passes_template_hit_gate_with_db`] with the Wave 7 low-complexity aligned-region
+/// admission gate (`INV-W7-13`), rejecting homopolymer/poly-Ala PDB hits (`1WFB`/`1Y03`) whose
+/// aligned query region has Shannon entropy `< 1.2 bits` or single-residue dominance `>= 65%`.
 #[inline]
 #[must_use]
 fn passes_template_hit_gate_for_query(
     h: &P3dStructuralSearchHitDto,
     query_residues: &[Residue],
+    db_num_seqs: u64,
 ) -> bool {
-    if !passes_template_hit_gate(h) {
+    if !passes_template_hit_gate_with_db(h, db_num_seqs) {
         return false;
     }
     let s0 = usize::from(h.query_span.start_1based().saturating_sub(1)).min(query_residues.len());
@@ -1529,7 +1586,9 @@ impl<S: VaultStorage> VaultService<S> {
                     proj_atoms,
                     &eval_cids,
                 );
-                mode1_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
+                let db_num_seqs = p3d.index_view().chains().len() as u64;
+                mode1_hits
+                    .retain(|h| passes_template_hit_gate_for_query(h, query_residues, db_num_seqs));
 
                 if !pssm_candidates.is_empty() {
                     let surviving_cids: HashSet<u32> =
@@ -1555,7 +1614,9 @@ impl<S: VaultStorage> VaultService<S> {
                     None,
                     direct_cids,
                 );
-                direct_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
+                let db_num_seqs = p3d.index_view().chains().len() as u64;
+                direct_hits
+                    .retain(|h| passes_template_hit_gate_for_query(h, query_residues, db_num_seqs));
                 let pssm_hits = p3d.materialize_pssm_template_hits(&pssm_candidates, None);
                 merge_mode2_direct_and_pssm_hits(direct_hits, pssm_hits)
             }
@@ -1611,6 +1672,7 @@ impl<S: VaultStorage> VaultService<S> {
         );
 
         let view = p3d.index_view();
+        let db_num_seqs = view.chains().len() as u64;
         let distinct_proteins = Self::count_distinct_candidate_proteins(view.chains(), &candidates);
         if distinct_proteins < max_templates {
             let limit = NonZeroU32::new(MAX_COLABFOLD_M8_HITS_PER_CHAIN.saturating_add(14))
@@ -1626,11 +1688,12 @@ impl<S: VaultStorage> VaultService<S> {
                     seed_policy: spec.seed_policy,
                 })
             {
-                extra_hits.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
+                extra_hits
+                    .retain(|h| passes_template_hit_gate_for_query(h, query_residues, db_num_seqs));
                 candidates.extend(extra_hits);
             }
         }
-        candidates.retain(|h| passes_template_hit_gate_for_query(h, query_residues));
+        candidates.retain(|h| passes_template_hit_gate_for_query(h, query_residues, db_num_seqs));
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         Self::dedup_template_hits_by_sequence(
             Some(p3d),
@@ -1683,6 +1746,7 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let want_fallback_scan =
             is_multimer || p3d.companion_p1d().index_view().syncmer_index().is_none();
+        let db_num_seqs = p3d.index_view().chains().len() as u64;
         let mut candidates = if direct_cids.is_empty() {
             Vec::new()
         } else {
@@ -1691,7 +1755,7 @@ impl<S: VaultStorage> VaultService<S> {
                 None,
                 &direct_cids,
             );
-            h.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
+            h.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
             h
         };
         // Cold-path bounded `.p3d.p1d` subsequence Syncmer fallback (`P0-1`,
@@ -1715,7 +1779,9 @@ impl<S: VaultStorage> VaultService<S> {
                     None,
                     &subseq_cids,
                 );
-                subseq_hits.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
+                subseq_hits.retain(|hit| {
+                    passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs)
+                });
                 candidates.extend(subseq_hits);
             }
         }
@@ -1737,7 +1803,8 @@ impl<S: VaultStorage> VaultService<S> {
                 source_filter,
             );
         }
-        candidates.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
+        candidates
+            .retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         let view = p3d.index_view();
         Self::dedup_template_hits_by_sequence(
@@ -1763,6 +1830,7 @@ impl<S: VaultStorage> VaultService<S> {
                 self.resolve_audit_3di_seed_from_clusters(p3d, query_residues, matched_clusters);
         }
         let projected_atoms = search_seed.projected_atoms();
+        let db_num_seqs = p3d.index_view().chains().len() as u64;
         let mut candidates = Vec::new();
         if let ColabFoldTemplateSearchSeed::StructuralProfile(ref seed) = search_seed
             && !direct_cids.is_empty()
@@ -1773,7 +1841,8 @@ impl<S: VaultStorage> VaultService<S> {
                 projected_atoms,
                 direct_cids,
             );
-            candidates.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
+            candidates
+                .retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
         }
         if candidates.is_empty() {
             let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
@@ -1788,7 +1857,9 @@ impl<S: VaultStorage> VaultService<S> {
                     seed_policy: seed_spec.seed_policy,
                 })
             {
-                extra_hits.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues));
+                extra_hits.retain(|hit| {
+                    passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs)
+                });
                 candidates.extend(extra_hits);
             }
         }

@@ -198,9 +198,10 @@ fn test_inter_chain_pmi_model_favors_coevolving_paralog_pair() {
         },
     ];
 
-    // 8 unambiguous seed rows where Chain A col 1 and Chain B col 0 co-evolve strictly as (K, D) or (E, R).
+    // 64 unambiguous seed rows (`MIN_PMI_SEED_ROWS = 64`) where Chain A col 1 and Chain B col 0
+    // co-evolve strictly as (K, D) or (E, R).
     let mut seeds = PairedMsaSlab::with_num_chains(2);
-    for idx in 0..8u32 {
+    for idx in 0..64u32 {
         let seq: &[u8] = if idx % 2 == 0 {
             b"MKVLDEFY"
         } else {
@@ -247,6 +248,40 @@ fn test_inter_chain_pmi_model_favors_coevolving_paralog_pair() {
     );
 }
 
+fn assert_operon_fail_closed_without_pvtax(
+    vault_path: &std::path::Path,
+    qa: &[Residue],
+    qb: &[Residue],
+) -> anyhow::Result<()> {
+    use super::{MultimerChainTaxInput, count_paired_species_and_operons_from_hits};
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let reader_no_tax = VaultReader::open(LocalMmapStorage::open(vault_path)?)?;
+    let ha = reader_no_tax.search_homologous_clusters(qa, 50, None);
+    let hb = reader_no_tax.search_homologous_clusters(qb, 50, None);
+    let inp = [
+        MultimerChainTaxInput {
+            header: "101",
+            query_len: u16::try_from(qa.len())?,
+            hits: &ha,
+        },
+        MultimerChainTaxInput {
+            header: "102",
+            query_len: u16::try_from(qb.len())?,
+            hits: &hb,
+        },
+    ];
+    let s = count_paired_species_and_operons_from_hits(
+        &reader_no_tax,
+        &inp,
+        ParalogPairingStrategy::OperonProximity {
+            max_rank_delta: NonZeroU32::new(10).expect("10"),
+        },
+    );
+    assert_eq!((s.paired_species_count, s.operon_pair_count), (1, 0));
+    Ok(())
+}
+
 #[test]
 fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result<()> {
     use super::{
@@ -275,9 +310,14 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
     parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
     writer.finish(&vault_path)?;
 
-    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    // Without tax.pvtax attached, B2 fail-closed (`TaxonomyRequiredForOperon`) must emit 0 operons!
     let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
     let qb: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+    assert_operon_fail_closed_without_pvtax(&vault_path, &qa, &qb)?;
+
+    // Attach companion tax.pvtax (confirming TaxID 562 = E. coli Bacteria): operon pairing activates!
+    let _pvtax = build_clade_purity_test_pvtax(tmp.path());
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
     let hits_a = reader.search_homologous_clusters(&qa, 50, None);
     let hits_b = reader.search_homologous_clusters(&qb, 50, None);
 
@@ -694,7 +734,7 @@ fn test_inter_chain_pmi_zero_floor_rank1_cancellation_and_heterotrimer_0_2_inter
         },
     ];
     let mut seeds = PairedMsaSlab::with_num_chains(3);
-    for idx in 0..8u32 {
+    for idx in 0..64u32 {
         let parts: [&[u8]; 3] = if idx % 2 == 0 {
             [b"MKVL", b"AAAA", b"DGSY"]
         } else {
@@ -1170,8 +1210,9 @@ fn test_crit07_prokaryotic_taxonomy_gate_end_to_end_with_pvtax() -> anyhow::Resu
     );
     assert_eq!(
         classify_operon_taxonomy_eligibility(None, tid(9_606)),
-        OperonTaxonomyEligibility::TaxonomyUnavailablePermitted
+        OperonTaxonomyEligibility::TaxonomyRequiredForOperon
     );
+    assert!(!OperonTaxonomyEligibility::TaxonomyRequiredForOperon.is_eligible());
 
     // 2. End-to-end vault with auto-discovered tax.pvtax containing:
     //    - E. coli (Bacteria, 562) with chromosomal NP_414542.1 / NP_414543.1 -> operon_pair_count += 1
@@ -1967,17 +2008,20 @@ fn inter_chain_pmi_anchor_selection_stratifies_across_full_200aa_sequence() {
     }
 
     let model = InterChainPmiModel::from_seed_slab(&chains, &slab);
-    let anchor_sets = model.unique_anchor_cols();
-    assert_eq!(anchor_sets.len(), 2);
+    assert_eq!(model.num_unique_anchor_chains(), 2);
 
-    let anchors_a = &anchor_sets[0];
-    let anchors_b: Vec<usize> = anchor_sets[1].iter().map(|&c| c - CHAIN_LEN).collect();
+    let anchors_a = model.unique_anchor_cols_for(0);
+    let anchors_b: Vec<usize> = model
+        .unique_anchor_cols_for(1)
+        .iter()
+        .map(|&c| c - CHAIN_LEN)
+        .collect();
     assert_eq!(anchors_a.len(), 16);
     assert_eq!(anchors_b.len(), 16);
 
     // Selected anchors must span N-terminal (< 50), central (50..150), and C-terminal (>= 150),
     // never collapsing to 0..16.
-    for (label, cols) in [("A", anchors_a.as_slice()), ("B", anchors_b.as_slice())] {
+    for (label, cols) in [("A", anchors_a), ("B", anchors_b.as_slice())] {
         assert!(
             cols.iter().any(|&c| c < 50),
             "chain {label} anchors missing N-terminal region: {cols:?}"
@@ -1995,4 +2039,77 @@ fn inter_chain_pmi_anchor_selection_stratifies_across_full_200aa_sequence() {
             "chain {label} anchors failed to reach C-terminus: {cols:?}"
         );
     }
+}
+
+#[test]
+fn test_b2_pmi_small_sample_abstention_and_gamma_poisson_independence_zeros() {
+    let q_a = [Residue::M, Residue::K, Residue::V, Residue::L];
+    let q_b = [Residue::D, Residue::E, Residue::F, Residue::Y];
+    let chains = [
+        ChainQuery {
+            chain_id: 0,
+            header: "101",
+            residues: &q_a,
+        },
+        ChainQuery {
+            chain_id: 1,
+            header: "102",
+            residues: &q_b,
+        },
+    ];
+
+    // 1. Small sample (< 64 rows, e.g. 16 rows) MUST cleanly abstain (all weights == 0.0, score == 0.0).
+    let mut small_seeds = PairedMsaSlab::with_num_chains(2);
+    for idx in 0..16u32 {
+        let parts: [&[u8]; 2] = if idx % 2 == 0 {
+            [b"MKVL", b"DEFY"]
+        } else {
+            [b"MEVL", b"RERY"]
+        };
+        push_test_paired_seed_row(
+            &mut small_seeds,
+            100 + idx,
+            &format!("sm{idx}"),
+            &parts,
+            0b11,
+            idx * 2,
+        );
+    }
+    let small_model = InterChainPmiModel::from_seed_slab(&chains, &small_seeds);
+    assert!(
+        small_model
+            .pair_block_weights()
+            .iter()
+            .all(|w| w.iter().all(|&v| v == 0.0)),
+        "B2: < 64 seed rows must abstain with exact 0.0 weights"
+    );
+    let mut probe = Vec::new();
+    extract_reference_column_residues(b"MEVLRERY", 8, &mut probe);
+    assert_eq!(small_model.score_concatenated_row(&probe), 0.0);
+
+    // 2. Statistically independent 64-row table (exact 2x2 product distribution) AND unseen AAs
+    //    must produce exact 0.0 PMI under Gamma-Poisson expected-count shrinkage!
+    let mut indep_seeds = PairedMsaSlab::with_num_chains(2);
+    for idx in 0..64u32 {
+        let parts: [&[u8]; 2] = match idx % 4 {
+            0 => [b"MKVL", b"DEFY"],
+            1 => [b"MKVL", b"RERY"],
+            2 => [b"MEVL", b"DEFY"],
+            _ => [b"MEVL", b"RERY"],
+        };
+        push_test_paired_seed_row(
+            &mut indep_seeds,
+            200 + idx,
+            &format!("in{idx}"),
+            &parts,
+            0b11,
+            idx * 2,
+        );
+    }
+    let indep_model = InterChainPmiModel::from_seed_slab(&chains, &indep_seeds);
+    assert_eq!(indep_model.score_concatenated_row(&probe), 0.0);
+    // Unseen amino acids (W, C) must also score exact 0.0 (never -2.0 saturation!)
+    let mut unseen = Vec::new();
+    extract_reference_column_residues(b"MWVLCEFY", 8, &mut unseen);
+    assert_eq!(indep_model.score_concatenated_row(&unseen), 0.0);
 }
