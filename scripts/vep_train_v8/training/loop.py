@@ -292,6 +292,7 @@ def run_smoke_step(*, shards_dir: str | Path, model_cfg: Struct3dV4Config | EvoV
     seed_everything(train_cfg.seed)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     tk = train_cfg.tower_kind
     use_pack = (tk is TowerKind.EVO_V6) and bool(train_cfg.pack_tokens)
@@ -385,6 +386,7 @@ def train_model(
     seed_everything(train_cfg.seed)
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     fo, train_folds, fo_sha = _resolve_fold_splits(train_cfg, ctx="--fold-override")
     shard_files, train_metas = scan_corpus_metadata(shards_dir, tower_kind=tk, folds=train_folds, max_samples=train_cfg.max_train_samples, max_partner_nodes=max_p, fold_override=fo)
@@ -504,6 +506,7 @@ def train_model(
                         eval_max_tokens=train_cfg.batch.eval_max_tokens,
                         max_batch_size=train_cfg.batch.max_batch_size,
                         homolog_k_sub=train_cfg.homolog_k_sub, device=device, use_bf16=amp_en,
+                        num_workers=train_cfg.num_workers,
                     )
                 last_val = val_report
                 val_metric = compute_select_metric(val_report, select_metric)

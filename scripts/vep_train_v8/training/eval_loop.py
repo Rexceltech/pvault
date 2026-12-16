@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.data import DataLoader
 
 from ..constants import (
     EVO_V6_MODEL_ARCH,
@@ -103,6 +106,48 @@ def _evo_padded_cond(outputs: TowerOutput, batch: dict[str, Any], seqs_bkl: Tens
     )
 
 
+def _eval_worker_init(_worker_id: int) -> None:
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[var] = "1"
+    torch.set_num_threads(1)
+
+
+def _eval_collate_s3d(items: list[Any]) -> dict[str, Any]:
+    return dict(collate_struct3d_batch([x for x in items if isinstance(x, Struct3dSampleRecord)]))
+
+
+def _eval_collate_evo(items: list[Any]) -> dict[str, Any]:
+    return dict(collate_evo_v6_padded([x for x in items if isinstance(x, EvoV6SampleRecord)]))
+
+
+def _iter_eval_batches(
+    ds: TowerShardDataset,
+    sampler: TokenBudgetBatchSampler,
+    *,
+    is_s3d: bool,
+    device: torch.device,
+    num_workers: int,
+) -> Iterator[dict[str, Any]]:
+    if num_workers <= 0:
+        for idxs in sampler.build_batches():
+            items = [ds[EpochSampleIndex(i, 0)] for i in idxs]
+            yield _eval_collate_s3d(items) if is_s3d else _eval_collate_evo(items)
+        return
+    sampler.set_epoch(0)
+    loader: DataLoader[Any] = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=False,
+        multiprocessing_context="forkserver",
+        collate_fn=_eval_collate_s3d if is_s3d else _eval_collate_evo,
+        worker_init_fn=_eval_worker_init,
+    )
+    for b_cpu in loader:
+        yield dict(b_cpu)
+
+
 @torch.no_grad()
 def evaluate_masked_msa_probe(
     *,
@@ -115,6 +160,7 @@ def evaluate_masked_msa_probe(
     eval_max_tokens: int = 16_384,
     max_batch_size: int = 32,
     use_bf16: bool = False,
+    num_workers: int = 0,
     mask_prob: float = MASKED_MSA_PROBE_PROB,
     seed: int = MASKED_MSA_PROBE_SEED,
 ) -> dict[str, Any]:
@@ -137,16 +183,14 @@ def evaluate_masked_msa_probe(
         metas=val_metas, tower_kind=TowerKind.EVO_V6,
         max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
         max_effective_len=None, stratum_weights=None,
-        shuffle=False, bucket_jitter=0.0, include_epoch=False, pack_mode=False,
+        shuffle=False, bucket_jitter=0.0, include_epoch=(num_workers > 0), pack_mode=False,
     )
     was_training = model.training
     model.eval()
     num_proteins, kl_sum, kl_cnt = 0, 0.0, 0.0
     amp_enabled = use_bf16 and device.type == "cuda"
     try:
-        for idxs in sampler.build_batches():
-            evo_items = [x for i in idxs if isinstance((x := ds[EpochSampleIndex(i, 0)]), EvoV6SampleRecord)]
-            b_cpu: dict[str, Any] = dict(collate_evo_v6_padded(evo_items))
+        for b_cpu in _iter_eval_batches(ds, sampler, is_s3d=False, device=device, num_workers=num_workers):
             batch = _move_batch(b_cpu, device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 outputs = model(batch, materialize_dense_j=False)
@@ -199,6 +243,7 @@ def evaluate_validation(
     homolog_k_sub: int = 8,
     device: torch.device,
     use_bf16: bool = False,
+    num_workers: int = 0,
 ) -> dict[str, Any]:
     """Runs residue-weighted unseen-fold validation + deterministic 25%-masked MSA probe (EvoV6)."""
     if not val_metas:
@@ -228,7 +273,7 @@ def evaluate_validation(
         max_tokens=eval_max_tokens, max_batch_size=max_batch_size,
         max_effective_len=None, max_partner_nodes=max_p,
         stratum_weights=None, shuffle=False, bucket_jitter=0.0,
-        include_epoch=False, pack_mode=False,
+        include_epoch=(num_workers > 0), pack_mode=False,
     )
 
     was_training = model.training
@@ -238,14 +283,7 @@ def evaluate_validation(
     sums = [0.0] * 12  # wt_nll, wt_cor, wt_cnt, hom_nll, hom_cnt, deep_kl, deep_cnt, hmm_s, hmm_c, ins_kl, ins_c, rms
 
     try:
-        for idxs in sampler.build_batches():
-            items = [ds[EpochSampleIndex(i, 0)] for i in idxs]
-            if is_s3d:
-                s3d_items = [x for x in items if isinstance(x, Struct3dSampleRecord)]
-                b_cpu: dict[str, Any] = dict(collate_struct3d_batch(s3d_items))
-            else:
-                evo_items = [x for x in items if isinstance(x, EvoV6SampleRecord)]
-                b_cpu = dict(collate_evo_v6_padded(evo_items))
+        for b_cpu in _iter_eval_batches(ds, sampler, is_s3d=is_s3d, device=device, num_workers=num_workers):
             batch = _move_batch(b_cpu, device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
                 outputs: TowerOutput = model(batch, materialize_dense_j=False) if isinstance(model, EvoTowerV6) else model(batch)
@@ -341,7 +379,7 @@ def evaluate_validation(
         masked_probe = evaluate_masked_msa_probe(
             model=model, shard_dir=shard_dir, shard_files=shard_files, val_metas=val_metas,
             model_cfg=model_cfg, device=device, eval_max_tokens=eval_max_tokens,
-            max_batch_size=max_batch_size, use_bf16=use_bf16,
+            max_batch_size=max_batch_size, use_bf16=use_bf16, num_workers=num_workers,
         )
         val_masked_probe_kl = masked_probe.get("val_masked_msa_probe_kl")
 

@@ -16,9 +16,11 @@ from .optim import atomic_write_bytes, fsync_parent_dir
 
 
 def compute_profile_schedule(profile_steps: int, steps_in_epoch: int) -> tuple[int, int, int]:
-    """Returns `(wait, warmup, active)` for single-window Epoch-1 profiling (`wait=2, warmup=2` default)."""
-    n_act = max(int(profile_steps), 1)
+    """Returns `(wait, warmup, active)` for single-window Epoch-1 profiling (`wait=12` clears `torch.compile`)."""
+    n_act = max(min(int(profile_steps), 6), 1)
     total = max(int(steps_in_epoch), 1)
+    if total >= 14 + n_act:
+        return (12, 2, n_act)
     if total >= 4 + n_act:
         return (2, 2, n_act)
     if total >= 2 + n_act:
@@ -115,7 +117,7 @@ class EpochOneProfiler:
             "schedule": torch.profiler.schedule(wait=p_wait, warmup=p_warmup, active=p_active, repeat=1),
             "on_trace_ready": _on_ready,
             "record_shapes": True,
-            "profile_memory": True,
+            "profile_memory": False,
             "with_stack": True,
         }
         exp_cfg_cls = getattr(getattr(torch._C, "_profiler", None), "_ExperimentalConfig", None)
