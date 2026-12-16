@@ -176,7 +176,7 @@ def _iter_calibrated_batches(
                 assert isinstance(model, EvoTowerV6)
                 e_dev: dict[str, Any] = {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in collate_evo_v6_padded(b_smps).items()}
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                    out = model(e_dev)
+                    out = model(e_dev, materialize_dense_j=False)
                 assert out.j_u_dc is not None and out.j_c_p is not None
                 h_f, u_f, c_f, hmm_np = out.h_i.float(), out.j_u_dc.float(), out.j_c_p.float(), out.indel_hmm_logits.float().cpu().numpy()
                 cond_wt = None
@@ -270,7 +270,7 @@ def calibrate_pvvep08_temperature(
     *, checkpoint_path: str | Path, shards_dir: str | Path, fold_override_path: str | Path, val_fold: int = 1,
     target_mode: CalibTargetMode = CalibTargetMode.HOMOLOG, drop_hopfield: bool = False, use_raw_weights: bool = False,
     device_str: str = "auto", amp_mode: str = "bf16", max_val_samples: int | None = None,
-    max_tokens: int = 16_384, max_batch_size: int = 16, homolog_k_sub: int = 8, in_ram_max_sites: int = DEFAULT_IN_RAM_MAX_SITES,
+    max_tokens: int = 16_384, max_batch_size: int = 32, homolog_k_sub: int = 8, in_ram_max_sites: int = DEFAULT_IN_RAM_MAX_SITES,
 ) -> dict[str, Any]:
     """Option-A 48-cell importance-weighted unsupervised Potts `T*` & convex `t_hmm_diagnostic` calibration."""
     t0 = time.perf_counter()

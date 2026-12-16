@@ -25,7 +25,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--amp", default="bf16", choices=("bf16", "none"))
     ap.add_argument("--max-val-samples", type=int, default=None)
     ap.add_argument("--max-tokens", type=int, default=16_384)
-    ap.add_argument("--max-batch-size", type=int, default=16)
+    ap.add_argument("--max-batch-size", type=int, default=32)
     ap.add_argument("--homolog-k-sub", type=int, default=8)
     ap.add_argument("--in-ram-max-sites", type=int, default=DEFAULT_IN_RAM_MAX_SITES)
     ap.add_argument("--out-json", required=True)

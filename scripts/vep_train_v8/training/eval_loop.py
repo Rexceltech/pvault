@@ -149,7 +149,7 @@ def evaluate_masked_msa_probe(
             b_cpu: dict[str, Any] = dict(collate_evo_v6_padded(evo_items))
             batch = _move_batch(b_cpu, device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                outputs = model(batch)
+                outputs = model(batch, materialize_dense_j=False)
             res_mask = batch["res_mask"].to(torch.bool)
             msa_col_masked = batch["msa_col_masked"].to(torch.bool)
             aa_u8 = batch["aa_u8"].to(torch.long)
@@ -248,7 +248,7 @@ def evaluate_validation(
                 b_cpu = dict(collate_evo_v6_padded(evo_items))
             batch = _move_batch(b_cpu, device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp_enabled):
-                outputs: TowerOutput = model(batch)
+                outputs: TowerOutput = model(batch, materialize_dense_j=False) if isinstance(model, EvoTowerV6) else model(batch)
 
             res_mask = batch["res_mask"].to(torch.bool)
             aa_u8 = batch["aa_u8"].to(torch.long)

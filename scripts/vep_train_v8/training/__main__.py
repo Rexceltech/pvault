@@ -9,6 +9,7 @@ import json
 import torch
 
 from ..constants import (
+    MAX_PARTNER_RESIDUES,
     PVVEP08_DEFAULT_CTMC_K,
     PVVEP08_DEFAULT_HOPFIELD_RANK,
     PVVEP08_DEFAULT_J_LOW_RANK,
@@ -52,13 +53,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--save-snapshot-epochs", default="")
     p.add_argument("--select-metric", default=None, choices=("struct3d_wt_nll", "evo_masked_composite", "evo_potts_nll"))
     p.add_argument("--max-tokens", type=int, default=16_384)
-    p.add_argument("--max-batch-size", type=int, default=16)
+    p.add_argument("--max-batch-size", type=int, default=32)
     p.add_argument("--eval-max-tokens", type=int, default=16_384)
     p.add_argument("--hidden-dim", type=int, default=None)
     p.add_argument("--num-layers", type=int, default=None)
     p.add_argument("--k-neighbors", type=int, default=None)
     p.add_argument("--partner-k-neighbors", type=int, default=VEP_DEFAULT_PARTNER_K_NEIGHBORS)
-    p.add_argument("--max-partner-nodes", type=int, default=128)
+    p.add_argument("--max-partner-nodes", type=int, default=MAX_PARTNER_RESIDUES)
     p.add_argument("--dropout", type=float, default=0.1)
     # Struct3dTowerV4 safe defaults (GPU noise 0.02..0.30 A)
     p.add_argument("--s3d-gpu-coord-noise-min", type=float, default=0.02)

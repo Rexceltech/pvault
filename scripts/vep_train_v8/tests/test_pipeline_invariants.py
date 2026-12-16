@@ -266,6 +266,31 @@ class TestPipelineInvariants(unittest.TestCase):
             self.assertGreater(summary["global_step"], 0)
             self.assertTrue((root / "run_fs" / "last.pt").is_file())
 
+    def test_cli_and_loss_defaults_match_a100_contract(self) -> None:
+        from ..calibration.__main__ import build_arg_parser as build_calib_parser
+        from ..constants import MAX_PARTNER_RESIDUES
+        from ..training.__main__ import build_arg_parser as build_train_parser
+        from ..training.losses import LossWeights
+
+        tr_args = build_train_parser().parse_args(
+            ["--train-tower", "struct3d_v4", "--shards-dir", "/tmp/s", "--out-dir", "/tmp/o"]
+        )
+        self.assertEqual(int(tr_args.max_batch_size), 32)
+        self.assertEqual(int(tr_args.max_partner_nodes), int(MAX_PARTNER_RESIDUES))
+        self.assertEqual(int(TokenBatchConfig().max_batch_size), 32)
+
+        cal_args = build_calib_parser().parse_args(
+            ["--checkpoint", "c.pt", "--shards-dir", "s", "--fold-override", "f.json", "--out-json", "o.json"]
+        )
+        self.assertEqual(int(cal_args.max_batch_size), 32)
+
+        lw_s3d = LossWeights.for_tower(TowerKind.STRUCT3D_V4)
+        self.assertAlmostEqual(lw_s3d.w_indel_hmm, 0.25)
+        self.assertAlmostEqual(lw_s3d.w_ins_aa, 0.15)
+        lw_evo = LossWeights.for_tower(TowerKind.EVO_V6)
+        self.assertAlmostEqual(lw_evo.w_indel_hmm, 0.50)
+        self.assertAlmostEqual(lw_evo.w_ins_aa, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

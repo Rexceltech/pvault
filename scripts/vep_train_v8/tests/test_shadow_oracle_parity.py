@@ -59,15 +59,17 @@ from ..wire.numpy_infer import numpy_infer_pvvep08_evo, numpy_infer_pvvep08_stru
 from ._synth_shards import write_synthetic_option_a_override, write_synthetic_pvvshd04_corpus
 
 
-def _zero_aux_old_weights(tower_kind: Any, *, w_indel_hmm: float = 0.50, w_ins_aa: float = 0.25) -> Any:
+def _zero_aux_old_weights(
+    tower_kind: Any, *, w_indel_hmm: float | None = None, w_ins_aa: float | None = None
+) -> Any:
     base = old_m2.V2LossWeights.for_tower(tower_kind)
     return old_m2.V2LossWeights(
         w_potts_wt=base.w_potts_wt,
         wt_label_smoothing=base.wt_label_smoothing,
         w_homolog_nll=base.w_homolog_nll,
         w_deep_msa_kl=base.w_deep_msa_kl,
-        w_indel_hmm=w_indel_hmm,
-        w_ins_aa=w_ins_aa,
+        w_indel_hmm=base.w_indel_hmm if w_indel_hmm is None else w_indel_hmm,
+        w_ins_aa=base.w_ins_aa if w_ins_aa is None else w_ins_aa,
         w_gauge_l2=base.w_gauge_l2,
         w_h_l2=base.w_h_l2,
         w_j_l2=base.w_j_l2,
@@ -328,7 +330,7 @@ class TestShadowOracleParity(unittest.TestCase):
                     assert out_oe.hopfield_w is not None and out_ne.hopfield_w is not None
                     self.assertLessEqual(float((out_oe.hopfield_w - out_ne.hopfield_w).abs().max().item()), 1.0e-6)
 
-                    olw_e = _zero_aux_old_weights(OldTowerKind.EVO_V6)
+                    olw_e = _zero_aux_old_weights(OldTowerKind.EVO_V6, w_indel_hmm=0.50, w_ins_aa=0.25)
                     nlw_e = LossWeights.for_tower(TowerKind.EVO_V6)
                     obd_e = old_m2.compute_evo_v4_losses(out_oe, ob_e, olw_e, decoupled_masking=True)
                     nbd_e = compute_evo_v6_losses(out_ne, nb_e, nlw_e, decoupled_masking=True)

@@ -78,7 +78,7 @@ class LossWeights:
         if tower_kind is TowerKind.STRUCT3D_V4:
             return cls(
                 w_potts_wt=1.0, wt_label_smoothing=0.08, w_homolog_nll=1.0, w_deep_msa_kl=1.0,
-                w_indel_hmm=0.50, w_ins_aa=0.25, w_gauge_l2=1.0e-4, w_h_l2=1.0e-3, w_j_l2=2.0e-2,
+                w_indel_hmm=0.25, w_ins_aa=0.15, w_gauge_l2=1.0e-4, w_h_l2=1.0e-3, w_j_l2=2.0e-2,
                 tjet_loss_alpha=1.0, msa_supervision_policy=MsaSupervisionPolicy.ALL_VALID_TOKENS,
             )
         return cls(

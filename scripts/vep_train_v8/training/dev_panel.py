@@ -325,7 +325,7 @@ def evaluate_dev_panel(
                 batch_evo = collate_evo_v6_padded([sample])
                 e_dev: dict[str, Any] = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch_evo.items()}
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    out = model(e_dev)
+                    out = model(e_dev, materialize_dense_j=False)
                 assert out.j_u_dc is not None and out.j_c_p is not None
                 aa = e_dev["aa_u8"].to(torch.long)
                 wt_v = e_dev["res_mask"].to(torch.bool) & (aa < NUM_AA_CHANNELS)

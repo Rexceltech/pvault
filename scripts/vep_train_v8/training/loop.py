@@ -88,7 +88,7 @@ def _dataloader_worker_init(_worker_id: int) -> None:
 @dataclass(frozen=True, slots=True)
 class TokenBatchConfig:
     max_tokens: int = 16_384
-    max_batch_size: int = 16
+    max_batch_size: int = 32
     eval_max_tokens: int = 16_384
     bucket_jitter: float = 0.05
 
@@ -422,6 +422,12 @@ def train_model(
 
     fwd = _maybe_compile(model, compile_model=train_cfg.compile_model, device=device)
     amp_en = (train_cfg.amp is AmpDtype.BF16) and (device.type == "cuda")
+    print(
+        f"[v8-{tk.value}] start train={len(train_metas)} val={len(val_metas)} steps={total_steps} "
+        f"max_tok={train_cfg.batch.max_tokens} max_bsz={train_cfg.batch.max_batch_size} "
+        f"device={device} amp={'bf16' if amp_en else 'fp32'} compile={train_cfg.compile_model}",
+        flush=True,
+    )
     stop_requested = False
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
@@ -540,6 +546,27 @@ def train_model(
                 row["phys_skip_anchor_loss"] = float(ep_anc.cpu().item()) / max(ep_steps, 1)
             metrics_rows.append(row)
             atomic_write_metrics_jsonl(metrics_path, metrics_rows)
+            el_s = float(row["elapsed_secs"])
+            parts = [
+                f"[v8-{tk.value} ep {epoch}/{train_cfg.epochs}]",
+                f"step={global_step}", f"lr={row['lr']:.2e}", f"L={mean_terms['total']:.4f}",
+            ]
+            if val_metric is not None:
+                parts.append(f"val_{select_metric.value}={val_metric:.4f}{'*' if is_best else ''}")
+            if "phys_skip_weights" in row:
+                pw = row["phys_skip_weights"]
+                parts.append(
+                    f"phys[h={pw['lambda_mj_h']:.4f},j={pw['lambda_mj_j']:.4f},H={pw['lambda_helix']:.4f},"
+                    f"E={pw['lambda_sheet']:.4f},G={pw['lambda_pos_phi']:.4f},anc={row['phys_skip_anchor_loss']:.2e}]"
+                )
+            if dev_metrics is not None:
+                parts.append(
+                    f"dev(s669={dev_metrics.get('s669_spearman', float('nan')):.3f},"
+                    f"clin={dev_metrics.get('clinvar_auroc', float('nan')):.3f},"
+                    f"ms={dev_metrics.get('megascale_spearman_all', float('nan')):.3f})"
+                )
+            parts.append(f"tok/s={int(ep_tokens / max(el_s, 1.0e-6))} ({el_s:.1f}s)")
+            print(" ".join(parts), flush=True)
             if stop_requested:
                 break
     finally:
