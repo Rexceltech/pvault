@@ -141,22 +141,84 @@ class TestCalibrateTempV8(unittest.TestCase):
         self.assertLess(abs(res_ram["unweighted_t_star"] - t_true), 0.08)
         self.assertLess(res_ram["weighted_nll_tstar"], res_ram["weighted_nll_t1"])
 
-        # Verify O(1) Pass-1 Hermite streaming matches exact in-RAM Newton to < 1e-4
-        grid = make_beta_grid()
+        # Verify O(1) Pass-1 Hermite streaming matches exact in-RAM Newton to < 1e-4 AND exact T=1.0 NLL
+        # even on an asymmetric [min_temp, max_temp] bracket where 1.0 is NOT a grid point!
+        grid = make_beta_grid(min_temp=0.2, max_temp=7.0, num_points=25)
         stream = _PottsGridStream.create(grid)
         stream.update(logits[:2000], targets[:2000], w_imp[:2000], w_unw[:2000])
         stream.update(logits[2000:], targets[2000:], w_imp[2000:], w_unw[2000:])
         bw_h, _ = solve_beta_from_grid_hermite(grid, stream.w_g / stream.w_mass, stream.w_h / stream.w_mass)
         self.assertLess(abs((1.0 / bw_h) - res_ram["weighted_t_star"]), 1e-4)
+        self.assertAlmostEqual(stream.w_nll_t1_sum / stream.w_mass, res_ram["weighted_nll_t1"], places=10)
+        self.assertAlmostEqual(stream.u_nll_t1_sum / stream.u_mass, res_ram["unweighted_nll_t1"], places=10)
 
-        # Verify provably convex Indel-HMM diagnostic (H(beta) >= 0 unconditionally, even on extreme logits!)
-        hmm_z = np.array([[0.0, 5.0, 10.0, -4.0], [-3.0, 2.0, 1.5, 3.0]], dtype=np.float32)
-        hmm_q = np.array([[0.0, 0.2, 0.0, 0.8], [0.3, 0.6, 0.2, 0.1]], dtype=np.float32)
-        # Include endpoint-only valid masks (1=only_md, 2=only_mi) alongside 3=both_m, 15=all
-        hmm_v = np.array([1, 15], dtype=np.int64)
-        _, _, h_val, _, n_obs = _hmm_convex_nll_grad_hess_batch_np(hmm_z, hmm_q, hmm_v, np.ones(2), 0.5)
-        self.assertGreaterEqual(h_val, 0.0)
-        self.assertEqual(n_obs, 3)  # row 0 has only bit 1 (excluded); row 1 has both_m + dd + ii = 3
+        # Verify canonical PVVSHD bitmask (1=MD, 2=DD, 4=MI, 8=II) & finiteness guard
+        hmm_z = np.array(
+            [
+                [0.0, 5.0, 10.0, -4.0],  # v=1 (only_md) -> 0 obs
+                [0.5, -1.0, 2.0, 1.0],   # v=4 (only_mi) -> 0 obs
+                [1.0, 2.0, -0.5, 0.2],   # v=3 (MD|DD) -> ok_dd ONLY (1 obs, NOT ok_both_m!)
+                [-1.0, 0.3, 1.5, -0.4],  # v=5 (MD|MI) -> ok_both_m ONLY (1 obs, NOT ok_dd!)
+                [-3.0, 2.0, 1.5, 3.0],   # v=15 (all) -> 3 obs
+                [0.2, 0.3, 0.4, 0.5],    # v=15 with NaN target -> 0 obs on NaN cols
+            ],
+            dtype=np.float32,
+        )
+        hmm_q = np.array(
+            [
+                [0.1, 0.2, 0.1, 0.8],
+                [0.1, 0.2, 0.1, 0.8],
+                [0.2, 0.6, 0.0, 0.1],
+                [0.3, 0.0, 0.2, 0.1],
+                [0.3, 0.6, 0.2, 0.1],
+                [np.nan, np.nan, np.nan, np.nan],
+            ],
+            dtype=np.float32,
+        )
+        # Single-row checks for v=1, v=4, v=3, v=5, v=15, NaN
+        for row_idx, mask_val, expected_obs in [(0, 1, 0), (1, 4, 0), (2, 3, 1), (3, 5, 1), (4, 15, 3), (5, 15, 0)]:
+            nll_r, g_r, h_r, _, n_o = _hmm_convex_nll_grad_hess_batch_np(
+                hmm_z[row_idx : row_idx + 1],
+                hmm_q[row_idx : row_idx + 1],
+                np.array([mask_val], dtype=np.int64),
+                np.ones(1),
+                0.5,
+            )
+            self.assertEqual(n_o, expected_obs, msg=f"mask={mask_val} expected {expected_obs} obs, got {n_o}")
+            self.assertTrue(np.isfinite(nll_r) and np.isfinite(g_r) and np.isfinite(h_r))
+            self.assertGreaterEqual(h_r, 0.0)
+        # Verify v=3 (MD|DD) depends ONLY on col 1 (DD), not col 0/2 (MD/MI)
+        nll_3a, _, _, _, _ = _hmm_convex_nll_grad_hess_batch_np(
+            np.array([[1.0, 2.0, -0.5, 0.2]], dtype=np.float32),
+            np.array([[0.2, 0.6, 0.0, 0.1]], dtype=np.float32),
+            np.array([3], dtype=np.int64),
+            np.ones(1),
+            0.7,
+        )
+        nll_3b, _, _, _, _ = _hmm_convex_nll_grad_hess_batch_np(
+            np.array([[9.0, 2.0, -9.0, 0.2]], dtype=np.float32),
+            np.array([[0.9, 0.6, 0.9, 0.1]], dtype=np.float32),
+            np.array([3], dtype=np.int64),
+            np.ones(1),
+            0.7,
+        )
+        self.assertAlmostEqual(nll_3a, nll_3b, places=12)
+        # Verify v=5 (MD|MI) depends ONLY on cols 0 & 2, not col 1 (DD)
+        nll_5a, _, _, _, _ = _hmm_convex_nll_grad_hess_batch_np(
+            np.array([[-1.0, 0.3, 1.5, -0.4]], dtype=np.float32),
+            np.array([[0.3, 0.0, 0.2, 0.1]], dtype=np.float32),
+            np.array([5], dtype=np.int64),
+            np.ones(1),
+            0.7,
+        )
+        nll_5b, _, _, _, _ = _hmm_convex_nll_grad_hess_batch_np(
+            np.array([[-1.0, 8.0, 1.5, -0.4]], dtype=np.float32),
+            np.array([[0.3, 0.9, 0.2, 0.1]], dtype=np.float32),
+            np.array([5], dtype=np.int64),
+            np.ones(1),
+            0.7,
+        )
+        self.assertAlmostEqual(nll_5a, nll_5b, places=12)
 
         # Synthetic Indel-HMM temperature recovery (T_hmm_true = 1.35)
         t_hmm_true = 1.35

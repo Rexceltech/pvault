@@ -3304,7 +3304,8 @@ def train_v2_model(
             ep_steps = 0
             ep_tokens = 0
             ep_skipped_nonfinite = 0
-            ep_phys_anchor_sum = 0.0
+            ep_phys_anchor_acc = torch.zeros((), device=device, dtype=torch.float64)
+            train_loop_ok = False
 
             try:
                 for batch_cpu in train_loader:
@@ -3331,11 +3332,10 @@ def train_v2_model(
                             )
                         raw_model_step = unwrap_model(model)
                         total_loss_step = loss_bd.total
-                        phys_anchor_step = 0.0
+                        anc_t: Tensor | None = None
                         if isinstance(raw_model_step, Struct3dTowerV4):
                             anc_t = raw_model_step.compute_phys_skip_l2_anchor_loss()
                             total_loss_step = total_loss_step + anc_t
-                            phys_anchor_step = float(anc_t.detach().item())
                     with (_record_fn("backward") if (prof_active and _record_fn is not None) else _null_ctx):
                         total_loss_step.backward()
                     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=train_cfg.grad_clip_norm)
@@ -3372,21 +3372,28 @@ def train_v2_model(
                     ep_steps += 1
                     ep_tokens += int(batch_cpu["lengths"].sum().item())
                     ep_acc.add_(loss_bd.as_detached_tensor().to(torch.float64))
-                    ep_phys_anchor_sum += phys_anchor_step
+                    if anc_t is not None:
+                        ep_phys_anchor_acc.add_(anc_t.detach().to(torch.float64))
 
                     if active_profiler is not None:
                         active_profiler.step()
                         if profile_done:
                             active_profiler.__exit__(None, None, None)
                             active_profiler = None
+                train_loop_ok = True
             finally:
                 if active_profiler is not None:
                     prof_ref = active_profiler
                     active_profiler = None
-                    prof_ref.__exit__(None, None, None)
-                    if not trace_written:
-                        trace_written = True
-                        _export_v2_profiler_artifacts(prof_ref, out_p, device)
+                    try:
+                        prof_ref.__exit__(None, None, None)
+                        if train_loop_ok and not trace_written:
+                            trace_written = True
+                            _export_v2_profiler_artifacts(prof_ref, out_p, device)
+                    except Exception as prof_exc:
+                        if train_loop_ok:
+                            raise
+                        print(f"[profile] Skipping profiler teardown after training error: {prof_exc}", flush=True)
 
             if device.type == "cuda":
                 torch.cuda.synchronize()
@@ -3571,7 +3578,7 @@ def train_v2_model(
             if phys_skip_info is not None:
                 row["phys_skip_weights"] = phys_skip_info[0]
                 row["phys_skip_anchor_loss"] = phys_skip_info[1]
-                row["phys_skip_anchor_loss_mean"] = ep_phys_anchor_sum / max(ep_steps, 1)
+                row["phys_skip_anchor_loss_mean"] = float(ep_phys_anchor_acc.item()) / max(ep_steps, 1)
             metrics_rows.append(row)
             atomic_write_metrics_jsonl(metrics_path, metrics_rows)
             snap_files = ["last.pt", "best.pt", "metrics.jsonl", "eval_best.json"]

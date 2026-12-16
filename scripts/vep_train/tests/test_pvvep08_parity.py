@@ -686,6 +686,25 @@ class TestPvvep08Parity(unittest.TestCase):
                 self.assertEqual(mm.header.fusion_indel_phys3d_alpha, 1.0)
                 self.assertEqual(float(np.max(np.abs(mm.evo_members[0].tensors["hopfield_gamma"]))), 0.0)
 
+    def test_eval_disjoint_dev_preserves_evo_v6_blosum_pca4_edge(self) -> None:
+        from dataclasses import replace
+
+        from vep_train.eval_disjoint_dev import _score_evo_v2_samples_with_rms_and_pm07
+
+        torch.manual_seed(113)
+        evo_cfg = EvoTowerV6Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=8, j_low_rank=4, hopfield_rank=4, use_blosum_pca4_edge=True
+        )
+        model = EvoTowerV6(evo_cfg).eval()
+        sample_nz = build_synthetic_evo_v6_sample(evo_cfg.to_dict(), seed=2091)
+        sample_zero = replace(sample_nz, blosum_pca4_edge=np.zeros_like(sample_nz.blosum_pca4_edge))
+        self.assertGreater(float(np.max(np.abs(sample_nz.blosum_pca4_edge))), 1e-4)
+
+        score_nz, _, _, _, _ = _score_evo_v2_samples_with_rms_and_pm07(model, torch.device("cpu"), [sample_nz])
+        score_z, _, _, _, _ = _score_evo_v2_samples_with_rms_and_pm07(model, torch.device("cpu"), [sample_zero])
+        diff = float(np.max(np.abs(score_nz[sample_nz.accession][0] - score_z[sample_nz.accession][0])))
+        self.assertGreater(diff, 1e-5, "_score_evo_v2_samples_with_rms_and_pm07 dropped blosum_pca4_edge")
+
 
 if __name__ == "__main__":
     unittest.main()

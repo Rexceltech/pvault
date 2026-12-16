@@ -224,6 +224,46 @@ def _potts_nll_grad_hess_batch_np(
     )
 
 
+def _potts_nll_grad_hess_dual_weights_batch_np(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    w_imp: np.ndarray,
+    w_unw: np.ndarray,
+    beta: float,
+) -> tuple[float, float, float, float, float, float]:
+    """Fused single-softmax Potts `(nll, grad, hess)` for both `w_imp` and `w_unw` at inverse-temp `beta`."""
+    if logits.shape[0] == 0:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    z = np.asarray(logits, dtype=np.float64)
+    y = np.asarray(targets, dtype=np.int64)
+    wi = np.asarray(w_imp, dtype=np.float64)
+    wu = np.asarray(w_unw, dtype=np.float64)
+
+    bz = z * float(beta)
+    z_max = np.max(bz, axis=-1, keepdims=True)
+    shifted = bz - z_max
+    exp_s = np.exp(shifted)
+    sum_exp = np.sum(exp_s, axis=-1, keepdims=True)
+    lse = z_max[:, 0] + np.log(sum_exp[:, 0])
+    probs = exp_s / sum_exp
+
+    z_y = z[np.arange(z.shape[0]), y]
+    nll_i = lse - float(beta) * z_y
+    ez_i = np.sum(probs * z, axis=-1)
+    ez2_i = np.sum(probs * (z * z), axis=-1)
+    var_i = np.maximum(ez2_i - ez_i * ez_i, 0.0)
+    g_i = ez_i - z_y
+
+    return (
+        float(np.dot(wi, nll_i)),
+        float(np.dot(wi, g_i)),
+        float(np.dot(wi, var_i)),
+        float(np.dot(wu, nll_i)),
+        float(np.dot(wu, g_i)),
+        float(np.dot(wu, var_i)),
+    )
+
+
 def _ece_accum_potts_batch_np(
     logits: np.ndarray,
     targets: np.ndarray,
@@ -263,27 +303,40 @@ def _finalize_ece(bin_w: np.ndarray, bin_conf: np.ndarray, bin_acc: np.ndarray) 
 def _hmm_convex_nll_grad_hess_batch_np(
     hmm_logits: np.ndarray,  # [N, 4] (z_MD, z_DD, z_MI, z_II)
     hmm_targets: np.ndarray,  # [N, 4] (q_MD, q_DD, q_MI, q_II)
-    hmm_valid: np.ndarray,  # [N] bitmask (1=MD, 2=MI, 4=DD, 8=II)
+    hmm_valid: np.ndarray,  # [N] bitmask matching PVVSHD / indel_math.py (1=MD, 2=DD, 4=MI, 8=II)
     weights: np.ndarray,  # [N] float64
     beta: float,
 ) -> tuple[float, float, float, float, int]:
     """Provably convex exponential-family Indel-HMM NLL/grad/Hess strictly over `ok_both_m`, `ok_dd`, `ok_ii`.
 
-    Explicitly excludes non-convex marginal endpoint terms (`ok_only_md`, `ok_only_mi`) so `H(beta) >= 0`
-    unconditionally for every input (`INV-P2B-CALIB-MATH-AND-O1-MEM-4`).
+    Canonical `PVVSHD` bitmask (`indel_math.py:200-203`):
+      - bit 1 (`0x1`): `q_MD` (col 0)
+      - bit 2 (`0x2`): `q_DD` (col 1)
+      - bit 4 (`0x4`): `q_MI` (col 2)
+      - bit 8 (`0x8`): `q_II` (col 3)
+
+    Explicitly excludes non-convex marginal endpoint terms (`ok_only_md`, `ok_only_mi`) and non-finite
+    entries so `H(beta) >= 0` unconditionally for every input (`INV-P2B-CALIB-MATH-AND-O1-MEM-4`).
     """
     if hmm_logits.shape[0] == 0:
         return (0.0, 0.0, 0.0, 0.0, 0)
     z = np.asarray(hmm_logits, dtype=np.float64)
-    q = np.clip(np.asarray(hmm_targets, dtype=np.float64), 0.0, 1.0)
+    q_raw = np.asarray(hmm_targets, dtype=np.float64)
     v = np.asarray(hmm_valid, dtype=np.int64)
     w = np.asarray(weights, dtype=np.float64)
+
+    fin_z = np.all(np.isfinite(z), axis=-1) & np.isfinite(w) & (w > 0.0)
+    fin_md = np.isfinite(q_raw[:, 0])
+    fin_dd = np.isfinite(q_raw[:, 1])
+    fin_mi = np.isfinite(q_raw[:, 2])
+    fin_ii = np.isfinite(q_raw[:, 3])
+    q = np.clip(np.where(np.isfinite(q_raw), q_raw, 0.0), 0.0, 1.0)
 
     nll_tot = g_tot = h_tot = w_tot = 0.0
     n_obs = 0
 
-    # 1. Exact 3-way M-state simplex CE on ok_both_m = (bit_md & bit_mi)
-    ok_both_m = ((v & 1) != 0) & ((v & 2) != 0)
+    # 1. Exact 3-way M-state simplex CE on ok_both_m = (bit_md [1] & bit_mi [4])
+    ok_both_m = ((v & 1) != 0) & ((v & 4) != 0) & fin_z & fin_md & fin_mi
     if np.any(ok_both_m):
         zm = z[ok_both_m]
         qm = q[ok_both_m]
@@ -319,9 +372,9 @@ def _hmm_convex_nll_grad_hess_batch_np(
         w_tot += float(np.sum(wm))
         n_obs += int(np.sum(ok_both_m))
 
-    # 2 & 3. Binary cross-entropy on ok_dd (bit 4, col 1) and ok_ii (bit 8, col 3)
-    for bit_val, col_idx in ((4, 1), (8, 3)):
-        ok = (v & bit_val) != 0
+    # 2 & 3. Binary cross-entropy on ok_dd (bit 2, col 1) and ok_ii (bit 8, col 3)
+    for bit_val, col_idx, fin_col in ((2, 1, fin_dd), (8, 3, fin_ii)):
+        ok = ((v & bit_val) != 0) & fin_z & fin_col
         if np.any(ok):
             zb = z[ok, col_idx]
             qb = q[ok, col_idx]
@@ -483,6 +536,8 @@ class _PottsGridStream:
     u_ece_bw: np.ndarray
     u_ece_bc: np.ndarray
     u_ece_ba: np.ndarray
+    w_nll_t1_sum: float = 0.0
+    u_nll_t1_sum: float = 0.0
 
     @classmethod
     def create(cls, beta_grid: np.ndarray, n_ece_bins: int = DEFAULT_ECE_BINS) -> "_PottsGridStream":
@@ -503,6 +558,8 @@ class _PottsGridStream:
             u_ece_bw=np.zeros((n_ece_bins,), dtype=np.float64),
             u_ece_bc=np.zeros((n_ece_bins,), dtype=np.float64),
             u_ece_ba=np.zeros((n_ece_bins,), dtype=np.float64),
+            w_nll_t1_sum=0.0,
+            u_nll_t1_sum=0.0,
         )
 
     def update(self, logits: np.ndarray, targets: np.ndarray, w_imp: np.ndarray, w_unw: np.ndarray) -> None:
@@ -511,16 +568,39 @@ class _PottsGridStream:
         self.w_mass += float(np.sum(w_imp))
         self.u_mass += float(np.sum(w_unw))
         for k, bk in enumerate(self.beta_grid):
-            wn, wg, wh, _ = _potts_nll_grad_hess_batch_np(logits, targets, w_imp, float(bk))
+            wn, wg, wh, un, ug, uh = _potts_nll_grad_hess_dual_weights_batch_np(
+                logits, targets, w_imp, w_unw, float(bk)
+            )
             self.w_nll[k] += wn
             self.w_g[k] += wg
             self.w_h[k] += wh
-            un, ug, uh, _ = _potts_nll_grad_hess_batch_np(logits, targets, w_unw, float(bk))
             self.u_nll[k] += un
             self.u_g[k] += ug
             self.u_h[k] += uh
-        _ece_accum_potts_batch_np(logits, targets, w_imp, 1.0, self.w_ece_bw, self.w_ece_bc, self.w_ece_ba)
-        _ece_accum_potts_batch_np(logits, targets, w_unw, 1.0, self.u_ece_bw, self.u_ece_bc, self.u_ece_ba)
+        # Exact T=1.0 (beta=1.0) NLL + 15-bin ECE in a single float64 softmax pass
+        z = np.asarray(logits, dtype=np.float64)
+        y = np.asarray(targets, dtype=np.int64)
+        wi = np.asarray(w_imp, dtype=np.float64)
+        wu = np.asarray(w_unw, dtype=np.float64)
+        z_max = np.max(z, axis=-1, keepdims=True)
+        exp_s = np.exp(z - z_max)
+        sum_exp = np.sum(exp_s, axis=-1, keepdims=True)
+        lse = z_max[:, 0] + np.log(sum_exp[:, 0])
+        probs = exp_s / sum_exp
+        nll_t1_i = lse - z[np.arange(z.shape[0]), y]
+        self.w_nll_t1_sum += float(np.dot(wi, nll_t1_i))
+        self.u_nll_t1_sum += float(np.dot(wu, nll_t1_i))
+        pred = np.argmax(probs, axis=-1)
+        conf = np.max(probs, axis=-1)
+        correct = (pred == y).astype(np.float64)
+        n_bins = int(self.w_ece_bw.shape[0])
+        b_idx = np.clip((conf * float(n_bins)).astype(np.int64), 0, n_bins - 1)
+        np.add.at(self.w_ece_bw, b_idx, wi)
+        np.add.at(self.w_ece_bc, b_idx, wi * conf)
+        np.add.at(self.w_ece_ba, b_idx, wi * correct)
+        np.add.at(self.u_ece_bw, b_idx, wu)
+        np.add.at(self.u_ece_bc, b_idx, wu * conf)
+        np.add.at(self.u_ece_ba, b_idx, wu * correct)
 
 
 @dataclass
@@ -1149,6 +1229,7 @@ def calibrate_pvvep08_temperature(
 
     total_potts_sites = 0
     total_wt_sites = 0
+    total_hmm_sites = 0
     num_proteins = 0
     num_skipped = 0
     cell_counts = np.zeros((OPTION_A_NUM_CELLS,), dtype=np.int64)
@@ -1186,9 +1267,10 @@ def calibrate_pvvep08_temperature(
                 wt_stream.update(*payload.wt_diag)
 
         if payload.hmm is not None:
+            total_hmm_sites += int(payload.hmm[0].shape[0])
             if in_ram_hmm is not None:
                 in_ram_hmm.append(payload.hmm)
-                if sum(int(c[0].shape[0]) for c in in_ram_hmm) > int(in_ram_max_sites):
+                if total_hmm_sites > int(in_ram_max_sites):
                     hmm_stream = _HmmGridStream.create(beta_grid)
                     for ch in in_ram_hmm:
                         hmm_stream.update(*ch)
@@ -1202,16 +1284,39 @@ def calibrate_pvvep08_temperature(
             f"(used={num_proteins}, skipped={num_skipped})"
         )
 
+    # Resolve auxiliary diagnostics independently of whether primary Potts spilled (never drop spilled sub-streams)
+    wt_diag_res: dict[str, Any] | None = None
+    wt_bw: float | None = None
+    wt_bu: float | None = None
+    if in_ram_wt is not None:
+        if len(in_ram_wt) > 0:
+            wt_diag_res = solve_potts_temp_from_chunks(in_ram_wt, min_temp=min_temp, max_temp=max_temp)
+            in_ram_wt.clear()
+    elif wt_stream is not None and wt_stream.w_mass > 0.0:
+        wt_bw, _ = solve_beta_from_grid_hermite(
+            beta_grid, wt_stream.w_g / wt_stream.w_mass, wt_stream.w_h / wt_stream.w_mass
+        )
+        wt_bu, _ = solve_beta_from_grid_hermite(
+            beta_grid, wt_stream.u_g / wt_stream.u_mass, wt_stream.u_h / wt_stream.u_mass
+        )
+
+    t_hmm_val: float | None = None
+    t_hmm_obs: int = 0
+    hmm_bh: float | None = None
+    if in_ram_hmm is not None:
+        t_hmm_val, t_hmm_obs = solve_hmm_temp_from_chunks(in_ram_hmm, min_temp=min_temp, max_temp=max_temp)
+        in_ram_hmm.clear()
+    elif hmm_stream is not None and hmm_stream.num_obs > 0 and hmm_stream.w_mass > 0.0:
+        hmm_bh, _ = solve_beta_from_grid_hermite(
+            beta_grid, hmm_stream.w_g / hmm_stream.w_mass, hmm_stream.w_h / hmm_stream.w_mass
+        )
+        t_hmm_val = float(1.0 / hmm_bh)
+        t_hmm_obs = int(hmm_stream.num_obs)
+
     # Solve primary Potts temperature
     if in_ram_potts is not None:
         potts_res = solve_potts_temp_from_chunks(in_ram_potts, min_temp=min_temp, max_temp=max_temp)
         in_ram_potts.clear()
-        wt_diag_res = (
-            solve_potts_temp_from_chunks(in_ram_wt, min_temp=min_temp, max_temp=max_temp)
-            if (in_ram_wt is not None and len(in_ram_wt) > 0)
-            else None
-        )
-        t_hmm_val, t_hmm_obs = solve_hmm_temp_from_chunks(in_ram_hmm or [], min_temp=min_temp, max_temp=max_temp)
     else:
         assert potts_stream is not None
         bw, bw_bnd = solve_beta_from_grid_hermite(
@@ -1220,39 +1325,6 @@ def calibrate_pvvep08_temperature(
         bu, bu_bnd = solve_beta_from_grid_hermite(
             beta_grid, potts_stream.u_g / potts_stream.u_mass, potts_stream.u_h / potts_stream.u_mass
         )
-
-        # Solve wt_diag and hmm Pass-1 estimates if they spilled
-        if in_ram_wt is not None:
-            wt_diag_res = (
-                solve_potts_temp_from_chunks(in_ram_wt, min_temp=min_temp, max_temp=max_temp)
-                if len(in_ram_wt) > 0
-                else None
-            )
-            wt_bw = wt_bu = None
-        elif wt_stream is not None and wt_stream.w_mass > 0.0:
-            wt_bw, _ = solve_beta_from_grid_hermite(
-                beta_grid, wt_stream.w_g / wt_stream.w_mass, wt_stream.w_h / wt_stream.w_mass
-            )
-            wt_bu, _ = solve_beta_from_grid_hermite(
-                beta_grid, wt_stream.u_g / wt_stream.u_mass, wt_stream.u_h / wt_stream.u_mass
-            )
-            wt_diag_res = None
-        else:
-            wt_diag_res = None
-            wt_bw = wt_bu = None
-
-        if in_ram_hmm is not None:
-            t_hmm_val, t_hmm_obs = solve_hmm_temp_from_chunks(in_ram_hmm, min_temp=min_temp, max_temp=max_temp)
-            hmm_bh = None
-        elif hmm_stream is not None and hmm_stream.num_obs > 0 and hmm_stream.w_mass > 0.0:
-            hmm_bh, _ = solve_beta_from_grid_hermite(
-                beta_grid, hmm_stream.w_g / hmm_stream.w_mass, hmm_stream.w_h / hmm_stream.w_mass
-            )
-            t_hmm_val = float(1.0 / hmm_bh)
-            t_hmm_obs = int(hmm_stream.num_obs)
-        else:
-            t_hmm_val, t_hmm_obs = None, 0
-            hmm_bh = None
 
         # Causal Pass 2 (and optional Pass 3 Newton refinement if |g/H| >= 1e-6)
         b_lo = 1.0 / float(max_temp)
@@ -1312,10 +1384,9 @@ def calibrate_pvvep08_temperature(
             if not bu_bnd and u_h_s > 1.0e-15:
                 bu = min(max(bu - u_g_s / u_h_s, b_lo), b_hi)
 
-        # Interpolate T=1.0 NLL directly from grid (1.0 is on log-spaced grid or closest exact index)
-        idx_t1 = int(np.argmin(np.abs(beta_grid - 1.0)))
-        wn_t1 = float(potts_stream.w_nll[idx_t1] / max(potts_stream.w_mass, 1.0e-12))
-        un_t1 = float(potts_stream.u_nll[idx_t1] / max(potts_stream.u_mass, 1.0e-12))
+        # Exact T=1.0 NLL accumulated directly in Pass 1 (independent of asymmetric min_temp/max_temp grid)
+        wn_t1 = float(potts_stream.w_nll_t1_sum / max(potts_stream.w_mass, 1.0e-12))
+        un_t1 = float(potts_stream.u_nll_t1_sum / max(potts_stream.u_mass, 1.0e-12))
         potts_res = {
             "solver_mode": f"streaming_o1_pass{passes_used}",
             "num_sites": int(total_potts_sites),
@@ -1334,13 +1405,14 @@ def calibrate_pvvep08_temperature(
             "unweighted_ece_t1": float(_finalize_ece(potts_stream.u_ece_bw, potts_stream.u_ece_bc, potts_stream.u_ece_ba)),
             "unweighted_ece_tstar": float(u_ece_ts),
         }
-        if wt_diag_res is None and wt_bw is not None and wt_bu is not None:
-            wt_diag_res = {
-                "solver_mode": "streaming_o1_pass1_hermite",
-                "num_sites": int(total_wt_sites),
-                "weighted_t_star": float(1.0 / wt_bw),
-                "unweighted_t_star": float(1.0 / wt_bu),
-            }
+
+    if wt_diag_res is None and wt_bw is not None and wt_bu is not None:
+        wt_diag_res = {
+            "solver_mode": "streaming_o1_pass1_hermite",
+            "num_sites": int(total_wt_sites),
+            "weighted_t_star": float(1.0 / wt_bw),
+            "unweighted_t_star": float(1.0 / wt_bu),
+        }
 
     cell_diagnostics = []
     for c_i in range(OPTION_A_NUM_CELLS):
