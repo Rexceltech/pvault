@@ -2524,3 +2524,91 @@ fn certify_primary_self_skip_fails_closed_on_seg20_homopolymer_and_multidomain_l
     );
     Ok(())
 }
+
+fn mk_synthetic_cluster_hit(
+    cid: u32,
+    s1: u16,
+    e1: u16,
+    q_len: usize,
+    members: u32,
+) -> super::TransitiveClusterHit {
+    use pvault_core::types::{CentroidColSpan1, ClusterId, ConstructSpan1, SeqId, SequenceDelta};
+    let slen = e1 - s1 + 1;
+    super::TransitiveClusterHit {
+        cluster_id: ClusterId::new(cid).expect("cid"),
+        centroid_seq_id: SeqId::new(cid + 1).expect("seq_id"),
+        alignment_score: 200,
+        bit_score: 80.0,
+        e_value: 1e-12,
+        pct_id_to_query: 60,
+        pct_id_aligned: 60,
+        core_pct_id: 60,
+        cov_query: u8::try_from(((usize::from(slen) * 100) / q_len).min(100)).unwrap_or(100),
+        cov_target: 100,
+        query_span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+        centroid_span: CentroidColSpan1::from_raw_1based(1, slen).expect("cspan"),
+        centroid_len: slen,
+        member_count: members,
+        aln_len: u32::from(slen),
+        matches_1d: slen,
+        mismatches_1d: 0,
+        gap_opens: 0,
+        cigar: format!("{slen}M"),
+        query_to_centroid: SequenceDelta {
+            start_pos: s1 - 1,
+            ops: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn finalize_multidomain_recalls_shallow_accessory_domain_despite_full_length_ortholog() {
+    use super::HomologSearchParams;
+    use super::dp_refine::{
+        HitRankingOrder, MMSEQS_SEARCH_DIFF, finalize_multidomain_homolog_hits,
+    };
+    use pvault_core::types::Residue;
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let query = vec![Residue::A; 400];
+    let mut hits = vec![
+        mk_synthetic_cluster_hit(1, 1, 400, query.len(), 100),
+        mk_synthetic_cluster_hit(2, 201, 400, query.len(), 5_000),
+    ];
+    let mut searched_segments: Vec<(usize, u16)> = Vec::new();
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
+        &query,
+        &HomologSearchParams::default(),
+        (160, 800),
+        HitRankingOrder::Standard,
+        &mut hits,
+        |sub_q, bounds| {
+            searched_segments.push((sub_q.len(), bounds.0));
+            vec![mk_synthetic_cluster_hit(3, 20, 90, query.len(), 2_500)]
+        },
+    );
+    assert_eq!(searched_segments, vec![(200, 20)]);
+    assert!(hits.iter().any(|h| h.cluster_id.get() == 3));
+
+    for members in [MMSEQS_SEARCH_DIFF + 1_000, 300] {
+        let mut uniform = vec![mk_synthetic_cluster_hit(10, 1, 400, query.len(), members)];
+        let mut called = 0usize;
+        finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+            None,
+            &query,
+            &HomologSearchParams::default(),
+            (160, 800),
+            HitRankingOrder::Standard,
+            &mut uniform,
+            |_, _| {
+                called += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(
+            called, 0,
+            "uniform single-domain query (members={members}) must incur zero sub-searches"
+        );
+    }
+}

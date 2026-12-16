@@ -457,6 +457,145 @@ pub(super) struct DecodedStratifiedMembers {
     pub(super) within_cluster_prune: WithinClusterPruneStats,
 }
 
+/// Canonical `MMseqs2` / `ColabFold` final-MSA per-column `--diff` target depth
+/// (Steinegger & Söding 2017; Mirdita et al. 2022 `colabfold/msa.sh`: `result2msa --diff 3000`).
+const MMSEQS_MSA_DIFF: u32 = 3_000;
+
+/// Returns `true` iff `[s0..e0]` contains a meaningful block (`clamp(span_len / 4, 1, 16)`) of
+/// columns whose current depth sits below `target`, ignoring 1–2 aa terminal fringes.
+#[inline]
+pub(super) fn span_has_column_deficit(
+    col_depth: &[u32],
+    s0: usize,
+    e0: usize,
+    target: u32,
+) -> bool {
+    let q_len = col_depth.len();
+    let s = s0.min(q_len);
+    let e = e0.min(q_len);
+    let span_len = e.saturating_sub(s);
+    if span_len == 0 {
+        return false;
+    }
+    let min_deficit = (span_len / 4).clamp(1, 16);
+    let mut deficit = 0usize;
+    for &d in &col_depth[s..e] {
+        if d < target {
+            deficit += 1;
+            if deficit >= min_deficit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes per-cluster decode quotas using canonical per-column water-filling on multi-domain
+/// queries while reducing bit-identically to [`compute_stratified_cluster_quotas`] when every
+/// matched cluster covers `>= 50%` of the query (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+fn compute_column_balanced_cluster_quotas(
+    query_len: usize,
+    prepared: &[PreparedClusterCandidate<'_>],
+    max_total: usize,
+) -> Vec<usize> {
+    let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
+    let is_single_domain = query_len == 0
+        || prepared
+            .iter()
+            .all(|c| c.domain_span.is_none_or(|s| s.len() * 2 >= query_len));
+    if is_single_domain || max_total == 0 || prepared.is_empty() {
+        return compute_stratified_cluster_quotas(&capacities, max_total);
+    }
+
+    let spans: Vec<(usize, usize)> = prepared
+        .iter()
+        .map(|c| match c.domain_span {
+            Some(s) => (
+                usize::from(s.start_1based() - 1).min(query_len),
+                usize::from(s.end_1based()).min(query_len),
+            ),
+            None => (0, query_len),
+        })
+        .collect();
+    let mut quotas = vec![0usize; prepared.len()];
+    let mut rem_cap = capacities;
+    let mut col_depth = vec![0u32; query_len];
+    let mut rem_budget = max_total;
+    // Cap pre-pruning decode water-filling at `2 * MMSEQS_MSA_DIFF` (`6_000`, matching
+    // `decode_budget = 2 * max_total` before ~2x within-cluster clone pruning & exact dedup) so
+    // every coverable domain yields full `--diff 3000` unique post-pruning depth without letting
+    // clonal minor-domain clusters starve large diverse superfamilies.
+    let diff_cap = MMSEQS_MSA_DIFF
+        .saturating_mul(2)
+        .min(u32::try_from(max_total).unwrap_or(u32::MAX));
+    let step = (diff_cap / 24).max(1);
+    let mut level = step;
+    let mut qual_idx = Vec::with_capacity(prepared.len());
+    let mut qual_caps = Vec::with_capacity(prepared.len());
+
+    while rem_budget > 0 {
+        qual_idx.clear();
+        qual_caps.clear();
+        for (i, &rc) in rem_cap.iter().enumerate() {
+            if rc > 0 && span_has_column_deficit(&col_depth, spans[i].0, spans[i].1, level) {
+                qual_idx.push(i);
+                qual_caps.push(rc);
+            }
+        }
+        if qual_idx.is_empty() {
+            if level >= diff_cap {
+                break;
+            }
+            let mut next_min = u32::MAX;
+            for (i, &rc) in rem_cap.iter().enumerate() {
+                if rc == 0 {
+                    continue;
+                }
+                for &d in &col_depth[spans[i].0..spans[i].1] {
+                    next_min = next_min.min(d);
+                }
+            }
+            if next_min >= diff_cap {
+                break;
+            }
+            let bumped = next_min.saturating_add(step).min(diff_cap);
+            level = if bumped <= level {
+                level.saturating_add(step).min(diff_cap)
+            } else {
+                bumped
+            };
+            continue;
+        }
+        let pass_budget = (step as usize).min(rem_budget);
+        let pass_quotas = compute_stratified_cluster_quotas(&qual_caps, pass_budget);
+        let mut allocated = 0usize;
+        for (&ci, q) in qual_idx.iter().zip(pass_quotas) {
+            if q == 0 {
+                continue;
+            }
+            quotas[ci] += q;
+            rem_cap[ci] -= q;
+            allocated += q;
+            let q_u32 = u32::try_from(q).unwrap_or(u32::MAX);
+            for slot in &mut col_depth[spans[ci].0..spans[ci].1] {
+                *slot = slot.saturating_add(q_u32);
+            }
+        }
+        if allocated == 0 {
+            break;
+        }
+        rem_budget = rem_budget.saturating_sub(allocated);
+    }
+
+    if rem_budget > 0 {
+        let tail_quotas = compute_stratified_cluster_quotas(&rem_cap, rem_budget);
+        for (dst, q) in quotas.iter_mut().zip(tail_quotas) {
+            *dst += q;
+        }
+    }
+    quotas
+}
+
 pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     dctx: &ClusterDecodeContext<'_>,
@@ -472,8 +611,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         filter,
         max_per_cluster,
     )?;
-    let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
-    let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
+    let quotas = compute_column_balanced_cluster_quotas(dctx.q_res.len(), &prepared, max_total);
 
     let mut emitted_by_group: Vec<RoaringBitmap> =
         (0..num_groups).map(|_| RoaringBitmap::new()).collect();
@@ -880,50 +1018,72 @@ fn infer_plan_free_secondary_domains(
     }
 }
 
-fn select_stratified_with_domain_floors(
+fn row_aligned_span0(row: &ScoredProjectedRowSpan, query_len: usize) -> (usize, usize) {
+    match row.aligned_query_span {
+        Some(span) => (
+            usize::from(span.start_1based() - 1).min(query_len),
+            usize::from(span.end_1based()).min(query_len),
+        ),
+        None => (0, query_len),
+    }
+}
+
+fn add_row_match_cols_to_depth(slab: &NormalizedMatchSlab, row_idx: usize, col_depth: &mut [u32]) {
+    for (slot, &b) in col_depth.iter_mut().zip(slab.row_cols(row_idx)) {
+        if b != b'-' {
+            *slot = slot.saturating_add(1);
+        }
+    }
+}
+
+/// Builds a deterministic 10-bucket interleaved candidate queue ordering higher-coverage
+/// multi-domain bridging homologs ahead of single-domain fragments (`qcov DESC, idx ASC`) within
+/// each identity bucket.
+fn interleave_buckets_full_cov_first(
     scored_rows: &[ScoredProjectedRowSpan],
+    buckets: &[Vec<usize>; 10],
+) -> Vec<usize> {
+    let ordered: [Vec<usize>; 10] = core::array::from_fn(|b| {
+        let mut sorted = buckets[b].clone();
+        sorted.sort_unstable_by(|&a, &b_idx| {
+            scored_rows[b_idx]
+                .qcov
+                .cmp(&scored_rows[a].qcov)
+                .then_with(|| a.cmp(&b_idx))
+        });
+        sorted
+    });
+    let total: usize = ordered.iter().map(Vec::len).sum();
+    let max_len = ordered.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(total);
+    for pos in 0..max_len {
+        for bucket in &ordered {
+            if let Some(&idx) = bucket.get(pos) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
+/// Canonical `MMseqs2` / `HHblits` per-column `-diff` row selection (Remmert et al. 2012;
+/// Steinegger & Söding 2017, `MMSEQS_MSA_DIFF = 3_000`) retiring the ad-hoc 16-row domain floor.
+/// Reduces bit-identically to 10-bucket `compute_stratified_cluster_quotas` on single-domain
+/// queries where all passing rows satisfy `qcov >= 50` (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+fn select_stratified_column_balanced(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
     buckets: &[Vec<usize>; 10],
     bucket_caps: &[usize; 10],
     max_total: usize,
 ) -> Vec<usize> {
-    let max_group = scored_rows
+    let has_partial_domain = buckets
         .iter()
-        .filter_map(|r| r.domain_group)
-        .max()
-        .unwrap_or(0) as usize;
-    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total);
-    let mut is_selected = vec![false; scored_rows.len()];
-
-    if max_group >= 1 {
-        let num_groups = max_group + 1;
-        let floor_per_group = (max_total / (num_groups * 2)).clamp(1, 16);
-        let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); num_groups];
-        for &idx in buckets.iter().flatten() {
-            if let Some(g) = scored_rows[idx].domain_group {
-                by_group[usize::from(g).min(max_group)].push(idx);
-            }
-        }
-        for group_rows in &by_group {
-            if group_rows.is_empty() || selected_indices.len() >= max_total {
-                continue;
-            }
-            let q = floor_per_group.min(max_total - selected_indices.len());
-            for pos in crate::reader::search::select_strided_indices_pub(group_rows.len(), q) {
-                let row_idx = group_rows[pos];
-                if !is_selected[row_idx] {
-                    is_selected[row_idx] = true;
-                    selected_indices.push(row_idx);
-                }
-            }
-        }
-    }
-
-    let rem_budget = max_total.saturating_sub(selected_indices.len());
-    if rem_budget == 0 {
-        return selected_indices;
-    }
-    if selected_indices.is_empty() {
-        let bucket_quotas = compute_stratified_cluster_quotas(bucket_caps, rem_budget);
+        .flatten()
+        .any(|&idx| scored_rows[idx].qcov < 50);
+    if !has_partial_domain || slab.query_len == 0 {
+        let mut selected_indices = Vec::with_capacity(max_total);
+        let bucket_quotas = compute_stratified_cluster_quotas(bucket_caps, max_total);
         for (bucket, quota) in buckets.iter().zip(bucket_quotas) {
             if quota == 0 {
                 continue;
@@ -935,6 +1095,44 @@ fn select_stratified_with_domain_floors(
         return selected_indices;
     }
 
+    let query_len = slab.query_len;
+    let interleaved = interleave_buckets_full_cov_first(scored_rows, buckets);
+    let mut selected_indices = Vec::with_capacity(max_total);
+    let mut is_selected = vec![false; scored_rows.len()];
+    let mut col_depth = vec![0u32; query_len];
+    let diff_cap = MMSEQS_MSA_DIFF.min(u32::try_from(max_total).unwrap_or(u32::MAX));
+    let step = (diff_cap / 24).max(1);
+    let mut level = step;
+
+    while selected_indices.len() < max_total {
+        let mut added_in_level = 0usize;
+        for &idx in &interleaved {
+            if selected_indices.len() >= max_total {
+                break;
+            }
+            if is_selected[idx] {
+                continue;
+            }
+            let (s0, e0) = row_aligned_span0(&scored_rows[idx], query_len);
+            if span_has_column_deficit(&col_depth, s0, e0, level) {
+                is_selected[idx] = true;
+                selected_indices.push(idx);
+                add_row_match_cols_to_depth(slab, idx, &mut col_depth);
+                added_in_level += 1;
+            }
+        }
+        if level >= diff_cap {
+            break;
+        }
+        if added_in_level == 0 || level < diff_cap {
+            level = level.saturating_add(step).min(diff_cap);
+        }
+    }
+
+    let rem_budget = max_total.saturating_sub(selected_indices.len());
+    if rem_budget == 0 {
+        return selected_indices;
+    }
     let rem_buckets: [Vec<usize>; 10] = core::array::from_fn(|b| {
         buckets[b]
             .iter()
@@ -953,6 +1151,68 @@ fn select_stratified_with_domain_floors(
         }
     }
     selected_indices
+}
+
+/// Orders `selected_indices` prior to Tier-1 (`<= 1,024` `< 80%`-ID reps) diversity front-loading:
+/// single-domain queries keep canonical `row_idx` order; multi-domain queries sort candidates by
+/// `qcov DESC` (so genuine full-length multi-domain orthologs enter first) and water-fill every
+/// row through per-column `col_depth` up to `MAX_FRONT_LOADED_DIVERSE_REPS = 1,024` so every
+/// domain receives balanced representation inside the AF2/Boltz-2 top-512 attention window
+/// (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+fn order_selected_for_front_load(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    mut selected_indices: Vec<usize>,
+) -> Vec<usize> {
+    selected_indices.sort_unstable();
+    let has_partial_domain = selected_indices
+        .iter()
+        .any(|&idx| scored_rows[idx].qcov < 50);
+    if !has_partial_domain || slab.query_len == 0 || selected_indices.len() <= 1 {
+        return selected_indices;
+    }
+
+    let query_len = slab.query_len;
+    // Order full-length multi-domain bridging homologs ahead of domain-specific fragments,
+    // preserving deterministic cluster/row order on equal coverage bands.
+    selected_indices.sort_unstable_by(|&a, &b| {
+        scored_rows[b]
+            .qcov
+            .cmp(&scored_rows[a].qcov)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut col_depth = vec![0u32; query_len];
+    let mut ordered = Vec::with_capacity(selected_indices.len());
+    let mut placed = vec![false; selected_indices.len()];
+    let tier1_cap = u32::try_from(MAX_FRONT_LOADED_DIVERSE_REPS).unwrap_or(1_024);
+    let step = 16u32;
+    let mut level = step;
+    while level <= tier1_cap {
+        let mut any_remaining = false;
+        for (pos, &idx) in selected_indices.iter().enumerate() {
+            if placed[pos] {
+                continue;
+            }
+            any_remaining = true;
+            let (s0, e0) = row_aligned_span0(&scored_rows[idx], query_len);
+            if span_has_column_deficit(&col_depth, s0, e0, level) {
+                placed[pos] = true;
+                add_row_match_cols_to_depth(slab, idx, &mut col_depth);
+                ordered.push(idx);
+            }
+        }
+        if !any_remaining {
+            break;
+        }
+        level = level.saturating_add(step);
+    }
+    for (pos, &idx) in selected_indices.iter().enumerate() {
+        if !placed[pos] {
+            ordered.push(idx);
+        }
+    }
+    ordered
 }
 
 /// Minimum high-identity (`80–100%`) bucket row count required before high-ID `>= 95%` clone
@@ -1241,8 +1501,8 @@ fn select_stratified_and_front_loaded_indices(
             select_overcap_pruned_stratified_indices(scored_rows, &slab, &buckets, max_total);
     }
 
-    selected_indices.sort_unstable();
-    front_load_diverse_projected_indices_with_slab(&slab, selected_indices)
+    let front_load_order = order_selected_for_front_load(scored_rows, &slab, selected_indices);
+    front_load_diverse_projected_indices_with_slab(&slab, front_load_order)
 }
 
 /// Maximum `< 90%`-pruning representatives tracked per sequence-identity bucket during over-cap
@@ -1509,8 +1769,9 @@ fn select_overcap_pruned_stratified_indices(
         }
     }
     let diverse_caps: [usize; 10] = core::array::from_fn(|b| diverse_buckets[b].len());
-    let mut selected = select_stratified_with_domain_floors(
+    let mut selected = select_stratified_column_balanced(
         scored_rows,
+        slab,
         &diverse_buckets,
         &diverse_caps,
         max_total,

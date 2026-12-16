@@ -1557,3 +1557,130 @@ fn test_within_cluster_clonal_collapse_preserves_qsc_gate_and_blocks_fragment_le
         "Within-cluster clonal collapse must NOT trigger fallback_raw or lower min_cov_floor to leak negative-qsc fragments"
     );
 }
+
+#[test]
+fn select_column_balanced_clusters_preserves_minor_domain_past_max_clusters() {
+    use super::select_column_balanced_clusters;
+    use crate::reader::TransitiveClusterHit;
+    use pvault_core::types::{CentroidColSpan1, ClusterId, ConstructSpan1, SequenceDelta};
+
+    let mk_hit = |cid: u32, s1: u16, e1: u16, members: u32, score: i32| {
+        let slen = e1 - s1 + 1;
+        TransitiveClusterHit {
+            cluster_id: ClusterId::new(cid).expect("cid"),
+            centroid_seq_id: SeqId::new(cid + 1).expect("seq_id"),
+            alignment_score: score,
+            bit_score: 80.0,
+            e_value: 1e-12,
+            pct_id_to_query: 60,
+            pct_id_aligned: 60,
+            core_pct_id: 60,
+            cov_query: u8::try_from(((usize::from(slen) * 100) / 400).min(100)).unwrap_or(100),
+            cov_target: 100,
+            query_span: ConstructSpan1::from_raw_1based(s1, e1).expect("span"),
+            centroid_span: CentroidColSpan1::from_raw_1based(1, slen).expect("cspan"),
+            centroid_len: slen,
+            member_count: members,
+            aln_len: u32::from(slen),
+            matches_1d: slen,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: format!("{slen}M"),
+            query_to_centroid: SequenceDelta {
+                start_pos: s1 - 1,
+                ops: Vec::new(),
+            },
+        }
+    };
+
+    let mut hits = Vec::new();
+    for i in 0..20u32 {
+        hits.push(mk_hit(
+            i,
+            201,
+            400,
+            500,
+            400 - i32::try_from(i).unwrap_or(0),
+        ));
+    }
+    for j in 0..3u32 {
+        hits.push(mk_hit(
+            100 + j,
+            1,
+            80,
+            400,
+            100 - i32::try_from(j).unwrap_or(0),
+        ));
+    }
+    select_column_balanced_clusters(400, &mut hits, 10);
+    assert_eq!(hits.len(), 10);
+    let minor_kept = hits.iter().filter(|h| h.cluster_id.get() >= 100).count();
+    assert_eq!(
+        minor_kept, 3,
+        "all 3 minor-domain clusters covering under-sampled [1..=80] must survive max_clusters=10 truncation"
+    );
+}
+
+#[test]
+fn per_column_diff_balances_asymmetric_multidomain_depth_and_top512_frontload() {
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query_ascii: Vec<u8> = (0..400).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    let mut rows = Vec::new();
+    let mut seq_id = 1u32;
+
+    let mut push_span_rows =
+        |prefix: &str, count: usize, s0: usize, e0: usize, step: usize, seed_mul: u64| {
+            for k in 0..count {
+                let mut s = vec![b'-'; 400];
+                s[s0..e0].copy_from_slice(&query_ascii[s0..e0]);
+                for p in (s0..e0).step_by(step) {
+                    let h = ((k as u64).wrapping_mul(seed_mul))
+                        ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let aa_idx = usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0);
+                    s[p] = alphabet[aa_idx];
+                }
+                rows.push(ExportedA3mRow {
+                    seq_id: SeqId::new(seq_id),
+                    header: format!(">{prefix}_{k}"),
+                    a3m_ascii: s,
+                });
+                seq_id += 1;
+            }
+        };
+
+    push_span_rows("full", 20, 0, 400, 3, 0x517C_C1B7_2722_0A95);
+    push_span_rows("domC", 400, 200, 400, 3, 0x2545_F491_4F6C_DD1D);
+    push_span_rows("domA", 150, 0, 80, 3, 0x94D0_49BB_1331_11EB);
+    push_span_rows("domB", 150, 100, 180, 3, 0xBF58_476D_1CE4_E5B9);
+
+    let selected = filter_and_stratify_projected_rows(&query_ascii, rows, 300);
+    assert_eq!(selected.len(), 300);
+    let count_span = |slice: &[ExportedA3mRow], s0: usize, e0: usize| -> usize {
+        slice
+            .iter()
+            .filter(|r| {
+                let ng = r.a3m_ascii[s0..e0].iter().filter(|&&b| b != b'-').count();
+                ng * 2 >= (e0 - s0)
+            })
+            .count()
+    };
+    let (dom_a_full, dom_b_full, dom_c_full) = (
+        count_span(&selected, 0, 80),
+        count_span(&selected, 100, 180),
+        count_span(&selected, 200, 400),
+    );
+    assert!(
+        dom_a_full >= 80 && dom_b_full >= 80 && dom_c_full >= 80,
+        "per-column -diff water-filling must balance all 3 domains (got A={dom_a_full}, B={dom_b_full}, C={dom_c_full})"
+    );
+    let top150 = &selected[..150];
+    let (dom_a_top, dom_b_top, dom_c_top) = (
+        count_span(top150, 0, 80),
+        count_span(top150, 100, 180),
+        count_span(top150, 200, 400),
+    );
+    assert!(
+        dom_a_top >= 40 && dom_b_top >= 40 && dom_c_top >= 40,
+        "front-loaded top-150 window must preserve all 3 domains evenly (got A={dom_a_top}, B={dom_b_top}, C={dom_c_top})"
+    );
+}

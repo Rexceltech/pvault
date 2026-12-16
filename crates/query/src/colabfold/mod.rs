@@ -1102,6 +1102,56 @@ impl SynthesizedPairedMsa {
     }
 }
 
+/// Retains up to `max_clusters` matched clusters using canonical per-column `--diff`
+/// (`MMSEQS_SEARCH_DIFF = 1_000`) coverage admission so lower-scoring standalone minor-domain
+/// clusters are preserved when a giant superfamily exceeds `max_clusters`
+/// (`INV-CF-PERCOL-DIFF-BALANCER-1`). Reduces to a zero-work no-op when
+/// `matched_clusters.len() <= max_clusters`.
+pub(crate) fn select_column_balanced_clusters(
+    query_len: usize,
+    matched_clusters: &mut Vec<TransitiveClusterHit>,
+    max_clusters: usize,
+) {
+    if matched_clusters.len() <= max_clusters {
+        return;
+    }
+    if query_len == 0 || max_clusters == 0 {
+        matched_clusters.truncate(max_clusters);
+        return;
+    }
+    let search_diff = crate::reader::search::dp_refine::MMSEQS_SEARCH_DIFF;
+    let mut col_depth = vec![0u32; query_len];
+    let mut kept = vec![false; matched_clusters.len()];
+    let mut kept_count = 0usize;
+
+    for (idx, hit) in matched_clusters.iter().enumerate() {
+        if kept_count >= max_clusters {
+            break;
+        }
+        let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
+        if projection::span_has_column_deficit(&col_depth, s0, e0, search_diff) {
+            kept[idx] = true;
+            kept_count += 1;
+            let weight = hit.member_count.max(1);
+            for slot in &mut col_depth[s0..e0] {
+                *slot = slot.saturating_add(weight);
+            }
+        }
+    }
+    for (idx, flag) in kept.iter_mut().enumerate() {
+        if kept_count >= max_clusters {
+            break;
+        }
+        if !*flag && idx < matched_clusters.len() {
+            *flag = true;
+            kept_count += 1;
+        }
+    }
+    let mut keep_iter = kept.into_iter();
+    matched_clusters.retain(|_| keep_iter.next().unwrap_or(false));
+}
+
 pub trait VaultColabFoldExt<S: VaultStorage> {
     fn search_chain_homologous_clusters(
         &self,
@@ -1174,7 +1224,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                     ),
             },
         );
-        matched_clusters.truncate(max_clusters_usize);
+        select_column_balanced_clusters(q_res.len(), &mut matched_clusters, max_clusters_usize);
         Ok(matched_clusters)
     }
 

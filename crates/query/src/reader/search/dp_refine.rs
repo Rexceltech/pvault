@@ -2302,39 +2302,71 @@ fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
     partition_domain_leaders_first_by(hits, |h| h.query_span);
 }
 
-fn extract_uncovered_domain_segments(
-    query_len: usize,
-    hits: &[TransitiveClusterHit],
+/// Canonical `MMseqs2` / `ColabFold` search-stage per-column `--diff` depth floor
+/// (Steinegger & Söding 2017, *Nat. Biotechnol.* 35:1026; `mmseqs filterresult --diff 1000`).
+/// Contiguous query segments of length `>= MIN_UNCOVERED_DOMAIN_LEN` whose member depth sits
+/// below this floor alongside a deep domain trigger a length-unconstrained sub-domain search
+/// (`min_len = 20`) so shorter standalone accessory domains (e.g., BRAF RBD/CRD, Src SH3/SH2)
+/// are recalled even when full-length orthologs cover the entire query (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+pub(crate) const MMSEQS_SEARCH_DIFF: u32 = 1_000;
+
+fn collect_deficit_segments(
+    col_member_depth: &[u32],
+    threshold: u32,
+    max_seg_len: usize,
 ) -> Vec<(usize, usize)> {
-    let mut covered = vec![false; query_len];
-    for hit in hits {
-        let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
-        let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
-        for slot in &mut covered[s0..e0] {
-            *slot = true;
-        }
-    }
+    let query_len = col_member_depth.len();
     let mut segments = Vec::new();
     let mut cur_start: Option<usize> = None;
-    for (idx, &is_cov) in covered.iter().enumerate() {
-        if !is_cov {
+    for (idx, &depth) in col_member_depth.iter().enumerate() {
+        if depth < threshold {
             if cur_start.is_none() {
                 cur_start = Some(idx);
             }
-        } else if let Some(s0) = cur_start.take()
-            && idx.saturating_sub(s0) >= MIN_UNCOVERED_DOMAIN_LEN
-        {
-            segments.push((s0, idx));
+        } else if let Some(s0) = cur_start.take() {
+            let len = idx.saturating_sub(s0);
+            if len >= MIN_UNCOVERED_DOMAIN_LEN && len <= max_seg_len {
+                segments.push((s0, idx));
+            }
         }
     }
-    if let Some(s0) = cur_start
-        && query_len.saturating_sub(s0) >= MIN_UNCOVERED_DOMAIN_LEN
-    {
-        segments.push((s0, query_len));
+    if let Some(s0) = cur_start {
+        let len = query_len.saturating_sub(s0);
+        if len >= MIN_UNCOVERED_DOMAIN_LEN && len <= max_seg_len {
+            segments.push((s0, query_len));
+        }
     }
     segments.sort_unstable_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
     segments.truncate(MAX_UNCOVERED_DOMAIN_SPANS);
     segments
+}
+
+fn extract_undersampled_domain_segments(
+    query_len: usize,
+    hits: &[TransitiveClusterHit],
+    default_min_centroid_len: u16,
+) -> Vec<(usize, usize)> {
+    let mut col_member_depth = vec![0u32; query_len];
+    for hit in hits {
+        let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
+        let weight = hit.member_count.max(1);
+        for slot in &mut col_member_depth[s0..e0] {
+            *slot = slot.saturating_add(weight);
+        }
+    }
+    let max_col_depth = col_member_depth.iter().copied().max().unwrap_or(0);
+    // When at least one domain is deep (`>= MMSEQS_SEARCH_DIFF`) and the full-length search's
+    // native `40%` centroid length floor (`default_min_centroid_len > 20`) excluded shorter
+    // standalone domains, recall contiguous `< MMSEQS_SEARCH_DIFF` segments strictly shorter than
+    // `query_len`. Otherwise fall back strictly to zero-covered (`depth < 1`) chimera segments.
+    let (threshold, max_seg_len) =
+        if max_col_depth >= MMSEQS_SEARCH_DIFF && default_min_centroid_len > 20 {
+            (MMSEQS_SEARCH_DIFF, query_len.saturating_sub(1))
+        } else {
+            (1u32, query_len)
+        };
+    collect_deficit_segments(&col_member_depth, threshold, max_seg_len)
 }
 
 fn run_adaptive_host_containment_stage<S: VaultStorage>(
@@ -2584,18 +2616,13 @@ where
     if hits.is_empty() || full_len < 60 {
         return modified_by_sub_search;
     }
-    let top_s0 = usize::from(hits[0].query_span.start_1based() - 1);
-    let top_e0 = usize::from(hits[0].query_span.end_1based()).min(full_len);
-    if top_e0 > top_s0
-        && top_s0 < MIN_UNCOVERED_DOMAIN_LEN
-        && full_len.saturating_sub(top_e0) < MIN_UNCOVERED_DOMAIN_LEN
-    {
+    let undersampled = extract_undersampled_domain_segments(full_len, hits, default_bounds.0);
+    if undersampled.is_empty() {
         partition_domain_leaders_first(hits);
         return modified_by_sub_search;
     }
-    let uncovered = extract_uncovered_domain_segments(full_len, hits);
     let mut added_any = false;
-    for (seg_s0, seg_e0) in uncovered {
+    for (seg_s0, seg_e0) in undersampled {
         let seg_len = seg_e0 - seg_s0;
         let max_possible_cov = u8::try_from(((seg_len * 100) / full_len).min(100)).unwrap_or(100);
         if params.min_cov > max_possible_cov {
