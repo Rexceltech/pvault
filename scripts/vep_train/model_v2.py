@@ -7989,7 +7989,11 @@ def score_evo_v4_samples_with_rms(
     model.eval()
     try:
         for b_samples in batches:
-            if hasattr(b_samples[0], "gauss_dca_edge_stats"):
+            if hasattr(b_samples[0], "blosum_pca4_edge"):
+                from .pvvep08 import collate_evo_v6_batch
+
+                batch_cpu = collate_evo_v6_batch(b_samples)  # type: ignore[arg-type]
+            elif hasattr(b_samples[0], "gauss_dca_edge_stats"):
                 from .evo_v5 import collate_evo_v5_batch
 
                 batch_cpu = collate_evo_v5_batch(b_samples)  # type: ignore[arg-type]

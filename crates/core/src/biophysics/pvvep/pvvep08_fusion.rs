@@ -201,11 +201,8 @@ pub fn compute_shannon_info_gain_site_f64(
 pub fn compute_d4_div_k1_laplace_factor(shell_log1p_neff: &[f32; NUM_PHYLO_SHELLS_V4]) -> f64 {
     let mut n_eff_div = 0.0_f64;
     for (sh, &raw) in shell_log1p_neff.iter().enumerate() {
-        let clamped = if raw.is_finite() {
-            f64::from(raw).clamp(0.0_f64, 12.0_f64)
-        } else {
-            0.0_f64
-        };
+        let clamped = f64::from(super::features::nan_to_num(raw, 0.0_f32, 12.0_f32, 0.0_f32))
+            .clamp(0.0_f64, 12.0_f64);
         let n_s = clamped.exp_m1().max(0.0_f64);
         n_eff_div += PVVEP08_DIV_SHELL_WEIGHTS[sh] * n_s;
     }

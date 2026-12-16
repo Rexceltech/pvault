@@ -1174,14 +1174,102 @@ class Pvvep08Header:
 class MmapPvvep08Model:
     """Zero-copy memory-mapped `PVVEP08` dual-tower model loader (zero PyTorch required)."""
 
-    def __init__(self, path: str | Path) -> None:
+    def _load_and_validate_members(self, mm: mmap.mmap, view: memoryview) -> None:
         from .export_pvvep import (
-            PvvepMemberView,
             _read_member_view,
             _tensor_specs_for_pvvep02_struct3d,
             _tensor_specs_for_pvvep07_evo,
             compute_member_layout,
         )
+
+        self.header = Pvvep08Header.unpack_checked(view)
+        hdr = self.header
+        expected_size = hdr.payload_offset + hdr.payload_bytes
+        if len(mm) != expected_size:
+            raise ValueError(f"PVVEP08 size mismatch: actual={len(mm)}, expected={expected_size}")
+        payload_mv = view[hdr.payload_offset : expected_size]
+        try:
+            actual_crc = crc32c(payload_mv)
+            if actual_crc != hdr.payload_crc32c:
+                raise ValueError("PVVEP08 payload CRC32C mismatch")
+            if hashlib.sha256(payload_mv).digest() != hdr.payload_sha256:
+                raise ValueError("PVVEP08 payload SHA-256 mismatch")
+        finally:
+            payload_mv.release()
+
+        if hdr.has_struct3d:
+            s3d_specs = _tensor_specs_for_pvvep02_struct3d(
+                hidden_dim=hdr.s3d_hidden_dim,
+                msg_dim=hdr.s3d_msg_dim,
+                ffn_dim=hdr.s3d_ffn_dim,
+                j_head_hidden=hdr.s3d_j_head_hidden,
+                global_ctx_bottleneck=hdr.s3d_global_ctx_bottleneck,
+                num_layers=hdr.s3d_num_layers,
+                node_in_dim=hdr.s3d_node_in_dim,
+                edge_in_dim=hdr.s3d_edge_in_dim,
+                include_indel_hb_weights=True,
+                include_phys_skip_weights=True,
+            )
+            _, stride = compute_member_layout(s3d_specs)
+            if stride != hdr.s3d_member_stride_bytes:
+                raise ValueError(f"PVVEP08 s3d stride mismatch: {stride} != {hdr.s3d_member_stride_bytes}")
+            for m in range(hdr.num_members_3d):
+                base = hdr.s3d_payload_offset + m * stride
+                mv = _read_member_view(
+                    mm,
+                    view,
+                    base,
+                    stride,
+                    s3d_specs,
+                    self.path.name,
+                    f"struct3d member {m}",
+                )
+                if bool(np.any(mv.tensors["indel_hb_weights"] < 0.0)):
+                    raise ValueError(f"{self.path}: struct3d member {m} has negative indel_hb_weights")
+                pw = mv.tensors["s3d_phys_skip_weights"]
+                if bool(np.any(pw[:PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN] < 0.0)):
+                    raise ValueError(f"{self.path}: struct3d member {m} has negative s3d_phys_skip_weights")
+                if bool(np.any(pw[PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN:] != 0.0)):
+                    raise ValueError(f"{self.path}: struct3d member {m} has non-zero s3d_phys_skip_weights padding")
+                self.s3d_members.append(mv)
+
+        if hdr.has_evo:
+            evo_specs = _tensor_specs_for_pvvep07_evo(
+                hidden_dim=hdr.evo_hidden_dim,
+                msg_dim=hdr.evo_msg_dim,
+                ffn_dim=hdr.evo_ffn_dim,
+                j_head_hidden=hdr.evo_j_head_hidden,
+                global_ctx_bottleneck=hdr.evo_global_ctx_bottleneck,
+                num_layers=hdr.evo_num_layers,
+                node_in_dim=hdr.evo_node_in_dim,
+                edge_in_dim=hdr.evo_edge_in_dim,
+                j_low_rank=hdr.evo_j_low_rank,
+                hopfield_rank=hdr.evo_hopfield_rank,
+                pssm_skip_hidden=hdr.evo_pssm_skip_hidden,
+                clade_skip_hidden=hdr.evo_clade_skip_hidden,
+                boltz_skip_hidden=hdr.evo_boltz_skip_hidden,
+                boltz_gate_out_dim=PVVEP08_EVO_BOLTZ_GATE_OUT_DIM,
+                use_gauss_dca_skip=hdr.evo_use_gauss_dca_skip,
+                gauss_dca_skip_hidden=hdr.evo_gauss_dca_skip_hidden,
+            )
+            _, stride = compute_member_layout(evo_specs)
+            if stride != hdr.evo_member_stride_bytes:
+                raise ValueError(f"PVVEP08 evo stride mismatch: {stride} != {hdr.evo_member_stride_bytes}")
+            for m in range(hdr.num_members_evo):
+                base = hdr.evo_payload_offset + m * stride
+                mv = _read_member_view(
+                    mm,
+                    view,
+                    base,
+                    stride,
+                    evo_specs,
+                    self.path.name,
+                    f"evo member {m}",
+                )
+                self.evo_members.append(mv)
+
+    def __init__(self, path: str | Path) -> None:
+        from .export_pvvep import PvvepMemberView
 
         self.path = Path(path)
         self._fp = self.path.open("rb")
@@ -1193,91 +1281,7 @@ class MmapPvvep08Model:
             self._mm = mm
             view = memoryview(mm)
             try:
-                self.header = Pvvep08Header.unpack_checked(view)
-                hdr = self.header
-                expected_size = hdr.payload_offset + hdr.payload_bytes
-                if len(mm) != expected_size:
-                    raise ValueError(f"PVVEP08 size mismatch: actual={len(mm)}, expected={expected_size}")
-                payload_mv = view[hdr.payload_offset : expected_size]
-                try:
-                    actual_crc = crc32c(payload_mv)
-                    if actual_crc != hdr.payload_crc32c:
-                        raise ValueError("PVVEP08 payload CRC32C mismatch")
-                    if hashlib.sha256(payload_mv).digest() != hdr.payload_sha256:
-                        raise ValueError("PVVEP08 payload SHA-256 mismatch")
-                finally:
-                    payload_mv.release()
-
-                if hdr.has_struct3d:
-                    s3d_specs = _tensor_specs_for_pvvep02_struct3d(
-                        hidden_dim=hdr.s3d_hidden_dim,
-                        msg_dim=hdr.s3d_msg_dim,
-                        ffn_dim=hdr.s3d_ffn_dim,
-                        j_head_hidden=hdr.s3d_j_head_hidden,
-                        global_ctx_bottleneck=hdr.s3d_global_ctx_bottleneck,
-                        num_layers=hdr.s3d_num_layers,
-                        node_in_dim=hdr.s3d_node_in_dim,
-                        edge_in_dim=hdr.s3d_edge_in_dim,
-                        include_indel_hb_weights=True,
-                        include_phys_skip_weights=True,
-                    )
-                    _, stride = compute_member_layout(s3d_specs)
-                    if stride != hdr.s3d_member_stride_bytes:
-                        raise ValueError(f"PVVEP08 s3d stride mismatch: {stride} != {hdr.s3d_member_stride_bytes}")
-                    for m in range(hdr.num_members_3d):
-                        base = hdr.s3d_payload_offset + m * stride
-                        mv = _read_member_view(
-                            mm,
-                            view,
-                            base,
-                            stride,
-                            s3d_specs,
-                            self.path.name,
-                            f"struct3d member {m}",
-                        )
-                        if bool(np.any(mv.tensors["indel_hb_weights"] < 0.0)):
-                            raise ValueError(f"{self.path}: struct3d member {m} has negative indel_hb_weights")
-                        pw = mv.tensors["s3d_phys_skip_weights"]
-                        if bool(np.any(pw[:PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN] < 0.0)):
-                            raise ValueError(f"{self.path}: struct3d member {m} has negative s3d_phys_skip_weights")
-                        if bool(np.any(pw[PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN:] != 0.0)):
-                            raise ValueError(f"{self.path}: struct3d member {m} has non-zero s3d_phys_skip_weights padding")
-                        self.s3d_members.append(mv)
-
-                if hdr.has_evo:
-                    evo_specs = _tensor_specs_for_pvvep07_evo(
-                        hidden_dim=hdr.evo_hidden_dim,
-                        msg_dim=hdr.evo_msg_dim,
-                        ffn_dim=hdr.evo_ffn_dim,
-                        j_head_hidden=hdr.evo_j_head_hidden,
-                        global_ctx_bottleneck=hdr.evo_global_ctx_bottleneck,
-                        num_layers=hdr.evo_num_layers,
-                        node_in_dim=hdr.evo_node_in_dim,
-                        edge_in_dim=hdr.evo_edge_in_dim,
-                        j_low_rank=hdr.evo_j_low_rank,
-                        hopfield_rank=hdr.evo_hopfield_rank,
-                        pssm_skip_hidden=hdr.evo_pssm_skip_hidden,
-                        clade_skip_hidden=hdr.evo_clade_skip_hidden,
-                        boltz_skip_hidden=hdr.evo_boltz_skip_hidden,
-                        boltz_gate_out_dim=PVVEP08_EVO_BOLTZ_GATE_OUT_DIM,
-                        use_gauss_dca_skip=hdr.evo_use_gauss_dca_skip,
-                        gauss_dca_skip_hidden=hdr.evo_gauss_dca_skip_hidden,
-                    )
-                    _, stride = compute_member_layout(evo_specs)
-                    if stride != hdr.evo_member_stride_bytes:
-                        raise ValueError(f"PVVEP08 evo stride mismatch: {stride} != {hdr.evo_member_stride_bytes}")
-                    for m in range(hdr.num_members_evo):
-                        base = hdr.evo_payload_offset + m * stride
-                        mv = _read_member_view(
-                            mm,
-                            view,
-                            base,
-                            stride,
-                            evo_specs,
-                            self.path.name,
-                            f"evo member {m}",
-                        )
-                        self.evo_members.append(mv)
+                self._load_and_validate_members(mm, view)
             finally:
                 view.release()
         except Exception:
@@ -1287,12 +1291,15 @@ class MmapPvvep08Model:
     def close(self) -> None:
         self.s3d_members = []
         self.evo_members = []
-        if getattr(self, "_mm", None) is not None:
-            self._mm.close()
-            self._mm = None
         if getattr(self, "_fp", None) is not None:
             self._fp.close()
             self._fp = None  # type: ignore[assignment]
+        if getattr(self, "_mm", None) is not None:
+            try:
+                self._mm.close()
+            except BufferError:
+                pass
+            self._mm = None
 
     def __enter__(self) -> MmapPvvep08Model:
         return self

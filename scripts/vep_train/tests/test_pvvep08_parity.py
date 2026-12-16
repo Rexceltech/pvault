@@ -440,6 +440,71 @@ class TestPvvep08Parity(unittest.TestCase):
                 # Deep targets must remain uncorrupted
                 np.testing.assert_allclose(rec_drop.deep_aa_target, rec_eval.deep_aa_target, atol=1e-6)
 
+    def test_mmap_pvvep08_corrupt_phys_skip_padding_raises_value_error_not_buffer_error(self) -> None:
+        import hashlib
+        import struct
+        from vep_train.dataset import crc32c
+        from vep_train.export_pvvep import _tensor_specs_for_pvvep02_struct3d, compute_member_layout
+        from vep_train.model_v2 import STRUCT3D_V4_MODEL_ARCH
+        from vep_train.pvvep08 import MmapPvvep08Model, export_pvvep08_binary
+
+        torch.manual_seed(33)
+        s3d_cfg = Struct3dTowerV4Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=16, partner_k_neighbors=4)
+        s3d_m = Struct3dTowerV4(s3d_cfg).eval()
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "s3d.pt"
+            bin_p = Path(td) / "v8.pvvep"
+            torch.save({"model_arch": STRUCT3D_V4_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()}, ckpt)
+            export_pvvep08_binary(struct3d_checkpoints=[ckpt], evo_checkpoints=[], out_path=bin_p, auto_synthetic_verify=False)
+
+            raw = bytearray(bin_p.read_bytes())
+            with MmapPvvep08Model(bin_p) as mm:
+                hdr = mm.header
+            specs = _tensor_specs_for_pvvep02_struct3d(
+                hidden_dim=hdr.s3d_hidden_dim, msg_dim=hdr.s3d_msg_dim, ffn_dim=hdr.s3d_ffn_dim,
+                j_head_hidden=hdr.s3d_j_head_hidden, global_ctx_bottleneck=hdr.s3d_global_ctx_bottleneck,
+                num_layers=hdr.s3d_num_layers, node_in_dim=hdr.s3d_node_in_dim, edge_in_dim=hdr.s3d_edge_in_dim,
+                include_indel_hb_weights=True, include_phys_skip_weights=True,
+            )
+            layout, _ = compute_member_layout(specs)
+            off_map = {sp.name: off for sp, off in zip(specs, layout)}
+            # Corrupt reserved padding float #5 (bytes 20..24) of s3d_phys_skip_weights & refresh checksums
+            pad_off = hdr.s3d_payload_offset + off_map["s3d_phys_skip_weights"] + 5 * 4
+            struct.pack_into("<f", raw, pad_off, 1.0)
+            payload = bytes(raw[hdr.payload_offset : hdr.payload_offset + hdr.payload_bytes])
+            struct.pack_into("<I", raw, 64, crc32c(payload))
+            raw[72:104] = hashlib.sha256(payload).digest()
+            hdr_crc = crc32c(bytes(raw[:68]) + bytes(raw[72:512]))
+            struct.pack_into("<I", raw, 68, hdr_crc)
+            bad_p = Path(td) / "v8_bad_pad.pvvep"
+            bad_p.write_bytes(bytes(raw))
+
+            with self.assertRaisesRegex(ValueError, "non-zero s3d_phys_skip_weights padding"):
+                MmapPvvep08Model(bad_p)
+
+    def test_score_evo_v4_samples_with_rms_preserves_evo_v6_blosum_pca4_edge(self) -> None:
+        from dataclasses import replace
+        from vep_train.model_v2 import score_evo_v4_samples_with_rms
+
+        torch.manual_seed(77)
+        evo_cfg = EvoTowerV6Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=12, j_low_rank=4, hopfield_rank=4,
+            use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+        )
+        model = EvoTowerV6(evo_cfg).eval()
+        smp = build_synthetic_evo_v6_sample(evo_cfg.to_dict(), seed=707)
+        self.assertIsNotNone(smp.blosum_pca4_edge)
+        smp_zero = replace(smp, blosum_pca4_edge=np.zeros_like(smp.blosum_pca4_edge))
+        scores_nz, _ = score_evo_v4_samples_with_rms(
+            model, torch.device("cpu"), [smp], amp_mode="none", max_tokens=512
+        )
+        scores_z, _ = score_evo_v4_samples_with_rms(
+            model, torch.device("cpu"), [smp_zero], amp_mode="none", max_tokens=512
+        )
+        de_nz = scores_nz[smp.accession][0]
+        de_z = scores_z[smp.accession][0]
+        self.assertGreater(float(np.max(np.abs(de_nz - de_z))), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

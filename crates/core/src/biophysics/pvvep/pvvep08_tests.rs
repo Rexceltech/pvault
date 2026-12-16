@@ -785,9 +785,18 @@ fn test_pvvep08_exact_6site_sqrtw_dyadic_zero_sum_deletions_and_delins_lt_1e12()
 
 #[test]
 fn test_pvvep08_d4_div_k1_nan_clamping_and_pass1_decomp_coverage_gate() {
-    // Non-finite +Inf shell_log1p_neff must NOT produce NaN (clamped to 12.0 before expm1)
+    // Non-finite +Inf shell_log1p_neff must clamp to 12.0 before expm1 (matching Python & INV-V80),
+    // while NaN / -Inf / negative values clamp to 0.0.
     let f = compute_d4_div_k1_laplace_factor(&[f32::INFINITY, f32::NAN, -5.0, 0.0, 100.0]);
     assert!(f.is_finite() && (0.0..=1.0).contains(&f));
+    let f_pos_inf = compute_d4_div_k1_laplace_factor(&[f32::INFINITY, 0.0, 0.0, 0.0, 0.0]);
+    assert!(
+        f_pos_inf > 0.999,
+        "+Inf shell_log1p_neff must clamp to 12.0 (got {f_pos_inf})"
+    );
+    let f_nan_neg =
+        compute_d4_div_k1_laplace_factor(&[f32::NAN, f32::NEG_INFINITY, -5.0, 0.0, 0.0]);
+    assert_eq!(f_nan_neg, 0.0);
     assert_eq!(compute_d4_div_k1_laplace_factor(&[0.0; 5]), 0.0);
 
     // Zero-info fallback under D4-div-k1 falls back cleanly to D3-eq ratio
