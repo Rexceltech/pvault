@@ -121,6 +121,7 @@ proptest::proptest! {
             homolog_denom_clause: None,
             shared_pdb_assemblies: Vec::new(),
             resolved_assembly_chains: std::collections::BTreeMap::new(),
+            unrebased_cargo_cov_query: std::collections::BTreeMap::new(),
             paralog_competitions: Vec::new(),
             monomer_assembly_outcome: crate::multimer::MonomerAssemblyOutcome::None,
         };

@@ -8,7 +8,9 @@
 
 use crate::chain_eval::ResolvedSignalPeptide;
 use crate::dto::{AuditPolicyContext, ChainViabilityDto};
-use pvault_core::biophysics::{BlockedProteaseSiteDto, SpCleavageBlockSlot, TerminalTagKind};
+use pvault_core::biophysics::{
+    BlockedProteaseSiteDto, ExpressionLeaderKind, SpCleavageBlockSlot, TerminalTagKind,
+};
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
 /// Closed classification of a chain's secretory signal peptide and its ordering relative to
@@ -25,6 +27,10 @@ pub(crate) enum SignalPeptideOrderStatus {
         sp_span: ConstructSpan1,
     },
     OrganelleTransitConflict {
+        raw_span: ConstructSpan1,
+    },
+    HostIncompatibleLeader {
+        leader: ExpressionLeaderKind,
         raw_span: ConstructSpan1,
     },
     CleavageBlocked {
@@ -73,6 +79,9 @@ fn resolve_signal_peptide_order_status(
         ResolvedSignalPeptide::Absent => SignalPeptideOrderStatus::Absent,
         ResolvedSignalPeptide::OrganelleTransitConflict { raw_span } => {
             SignalPeptideOrderStatus::OrganelleTransitConflict { raw_span }
+        }
+        ResolvedSignalPeptide::HostIncompatibleLeader { leader, raw_span } => {
+            SignalPeptideOrderStatus::HostIncompatibleLeader { leader, raw_span }
         }
         ResolvedSignalPeptide::CleavageBlocked {
             raw_span,

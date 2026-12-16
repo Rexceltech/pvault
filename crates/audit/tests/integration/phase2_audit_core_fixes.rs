@@ -448,19 +448,18 @@ fn gap2_9a_dna_five_prime_utr_uorf_no_internal_stop_vs_premature_nonsense_stop()
         rep_in.conflicts
     );
 
-    // Case 3: Genuine premature nonsense stop at codon 10 inside CDS -> MUST emit INTERNAL_STOP_CODON.
+    // Case 3: Genuine premature nonsense stop at codon 10 inside CDS -> fails closed (`INV-W14B-DNA-FAIL-CLOSED-6`).
     let mut nonsense = main_cds.clone();
     nonsense.replace_range(30..33, "TAA");
     let nonsense_fasta = format!(">PrematureNonsense\n{nonsense}\n");
     let mut q_stop = ConstructAuditQuery::new(&nonsense_fasta);
     q_stop.dna_input_mode = DnaInputMode::LongestOrf;
-    let rep_stop = svc.audit_construct(&q_stop).expect("premature stop");
+    let err_stop = svc
+        .audit_construct(&q_stop)
+        .expect_err("Genuine premature nonsense stop MUST fail closed")
+        .to_string();
     assert!(
-        rep_stop
-            .conflicts
-            .iter()
-            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
-        "Genuine premature nonsense stop MUST emit INTERNAL_STOP_CODON: {:?}",
-        rep_stop.conflicts
+        err_stop.contains("premature internal stop codon") && err_stop.contains("TAA"),
+        "expected crisp premature stop error, got: {err_stop}"
     );
 }

@@ -30,8 +30,10 @@ pub use optimizer::{
 pub use orf::{
     CleanedNucleotideInput, DnaBpSpan1, DnaOrfCoverageSummary, DnaReadingFrame,
     DnaTranslationMetadataDto, ForwardMissingAtgEvidence, PrematureStopTruncation,
-    ProkaryoticAltStartCodon, ReverseStrandOrfNote, SkippedProkaryoticAltStart, TranslatedDnaOrf,
-    clean_nucleotide_bases, reverse_complement_bytes, translate_frame1, translate_longest_orf,
+    ProkaryoticAltStartCodon, ReverseStrandOrfNote, SkippedProkaryoticAltStart, StrictCdsError,
+    TranslatedDnaOrf, clean_nucleotide_bases, reverse_complement_bytes,
+    translate_fail_closed_longest_orf, translate_frame1, translate_longest_orf,
+    translate_strict_frame1_cds,
 };
 pub use primers::{
     CloningPrimerDto, DEFAULT_NA_MOLAR, DEFAULT_PCR_MG_MOLAR, DEFAULT_PRIMER_CONC_MOLAR,

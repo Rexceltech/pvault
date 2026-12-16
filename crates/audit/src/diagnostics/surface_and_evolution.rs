@@ -1334,8 +1334,18 @@ fn format_low_aligned_identity_abstain_message(
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
 ) -> String {
     let ref_label = reference.format_score_reference_label();
+    let parent_hint = match reference {
+        ReferenceAnchor::AutoClusterCentroid { .. }
+        | ReferenceAnchor::ExactVaultMember { .. }
+        | ReferenceAnchor::MatchedClusterMember { .. }
+        | ReferenceAnchor::StructureTemplate { .. } => {
+            " Pass an explicit `parent` accession or sequence to anchor mutational fitness and 3D template selection onto a known wild-type reference."
+        }
+        ReferenceAnchor::ExplicitParent { .. }
+        | ReferenceAnchor::ExplicitClusterCentroid { .. } => "",
+    };
     format!(
-        "Mutational ΔE fitness scoring abstained: aligned identity to {ref_label} is {aligned_pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
+        "Mutational ΔE fitness scoring abstained: aligned identity to {ref_label} is {aligned_pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations).{parent_hint}"
     )
 }
 

@@ -190,6 +190,11 @@ pub(crate) enum InputValidationFinding {
         header: String,
         token_count: usize,
     },
+    InternalWhitespaceStripped {
+        chain_id: u32,
+        header: String,
+        whitespace_chars: usize,
+    },
     DuplicateChainHeader {
         chain_id: u32,
         first_chain_id: u32,
@@ -875,6 +880,17 @@ fn format_input_validation_observation(
                 "Stripped {token_count} GenBank/UniProt sequence-numbering token(s) from chain '{header}' prior to construct evaluation."
             ),
         )),
+        InputValidationFinding::InternalWhitespaceStripped {
+            chain_id,
+            header,
+            whitespace_chars,
+        } => Some(format_sanitization_notice_obs(
+            *chain_id,
+            AuditObservationCode::InternalWhitespaceStripped,
+            format!(
+                "Stripped {whitespace_chars} internal whitespace character(s) (spaces/tabs inside sequence lines) from chain '{header}' prior to construct evaluation; verify that no residues were accidentally split or omitted."
+            ),
+        )),
         InputValidationFinding::DuplicateChainHeader {
             chain_id,
             first_chain_id,
@@ -922,6 +938,7 @@ fn format_input_validation_finding(finding: &InputValidationFinding) -> Material
         | InputValidationFinding::FastaColonSeparatorIgnored { .. }
         | InputValidationFinding::NonIupacCharactersStripped { .. }
         | InputValidationFinding::FormattingLineNumbersStripped { .. }
+        | InputValidationFinding::InternalWhitespaceStripped { .. }
         | InputValidationFinding::DuplicateChainHeader { .. }
         | InputValidationFinding::AuditInputTruncated { .. } => {
             if let Some(obs) = format_input_validation_observation(finding) {

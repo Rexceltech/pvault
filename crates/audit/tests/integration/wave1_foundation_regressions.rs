@@ -504,15 +504,9 @@ fn wave1_req4_dna_truncation_keeps_spans_in_bounds() {
     let svc = build_sto_vault_service(tmp.path(), "req4_dna", &sto);
 
     // Multi-chain DNA translation hitting MAX_AUDIT_RESIDUES = 16,384 mid-chain with ambiguous
-    // codons and internal stops beyond `rem` must preserve span.end_1based() <= chain.seq_len!
+    // codons beyond `rem` must preserve span.end_1based() <= chain.seq_len!
     let dna_c1 = format!("ATG{}", "GCT".repeat(16_349)); // 16,350 aa (49,050 bp)
-    let dna_c2 = format!(
-        "ATG{}{}{}{}",
-        "GCT".repeat(40),
-        "NNN",
-        "TAA",
-        "GCT".repeat(40)
-    );
+    let dna_c2 = format!("ATG{}{}{}TAA", "GCT".repeat(40), "NNN", "GCT".repeat(40));
     let dna_fasta = format!(">D1\n{dna_c1}\n>D2\n{dna_c2}\n");
     let mut q_dna = ConstructAuditQuery::new(&dna_fasta);
     q_dna.dna_input_mode = pvault_core::dna::DnaInputMode::Frame1;

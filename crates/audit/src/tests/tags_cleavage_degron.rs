@@ -2426,13 +2426,24 @@ fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
                     );
                 }
 
-                // Yeast MFα prepro must report Kex2/Ste13 (never Signal peptidase I)
+                // INV-W14B-HOST-LEADER-NO-CLEAVE-4: host-incompatible canonical leaders withhold
+                // SP cleavage completely (`n_protease_site == None && cleavage_pos == None`),
+                // while compatible leaders report their canonical mechanism (Kex2/Ste13 for MFα).
                 if intent != ConstructCompartmentIntent::Cytosolic {
-                    assert_eq!(
-                        cp.n_protease_site.as_deref(),
-                        Some(expected_kind.cleavage_mechanism_label()),
-                        "{name} ({host:?}, {intent:?}) cleavage mechanism label"
-                    );
+                    if is_mismatched {
+                        assert!(
+                            cp.n_protease_site.is_none() && cp.cleavage_pos.is_none(),
+                            "{name} ({host:?}, {intent:?}) mismatched leader must NOT cleave (got site={:?}, pos={:?})",
+                            cp.n_protease_site,
+                            cp.cleavage_pos
+                        );
+                    } else {
+                        assert_eq!(
+                            cp.n_protease_site.as_deref(),
+                            Some(expected_kind.cleavage_mechanism_label()),
+                            "{name} ({host:?}, {intent:?}) cleavage mechanism label"
+                        );
+                    }
                 }
             }
         }
@@ -2464,13 +2475,11 @@ fn misordered_and_native_mf_alpha_kex2_label() {
         "misordered_mfa",
     );
 
-    // Native S. cerevisiae MFα1 (WHWLQLKPGQPMY) reports Kex2 / Ste13 (trans-Golgi)
+    // Native S. cerevisiae MFα1 (WHWLQLKPGQPMY) reports Kex2 / Ste13 (trans-Golgi) under
+    // compatible Yeast or omitted host; under incompatible E. coli (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`),
+    // eukaryotic MFα1 cleavage is withheld and HOST_EXPRESSION_INCOMPATIBILITY is emitted.
     let native_mfa1 = format!("{MFA}WHWLQLKPGQPMYKR{CLEAN_CARGO}");
-    for host in [
-        Some(ExpressionHost::Yeast),
-        None,
-        Some(ExpressionHost::EColi),
-    ] {
+    for host in [Some(ExpressionHost::Yeast), None] {
         let fasta = format!(">NATIVE_MFA1\n{native_mfa1}\n");
         let mut q = ConstructAuditQuery::new(&fasta);
         q.intent = ConstructCompartmentIntent::Secreted;
@@ -2481,6 +2490,13 @@ fn misordered_and_native_mf_alpha_kex2_label() {
             Some("Kex2 / Ste13 (trans-Golgi)")
         );
     }
+    let fasta_ecoli = format!(">NATIVE_MFA1\n{native_mfa1}\n");
+    let mut q_ecoli = ConstructAuditQuery::new(&fasta_ecoli);
+    q_ecoli.intent = ConstructCompartmentIntent::Secreted;
+    q_ecoli.host = Some(ExpressionHost::EColi);
+    let rep_ecoli = svc.audit_construct(&q_ecoli).expect("native MFα1 e_coli");
+    assert_eq!(rep_ecoli.chains[0].cp().n_protease_site, None);
+    assert!(rep_ecoli.has_conflict_code(AuditConflictCode::HostExpressionIncompatibility));
 }
 
 fn build_req4_mito_test_fixture() -> (String, String, TestVaultHandle) {

@@ -401,7 +401,7 @@
             "type": "string"
           },
           "translate_dna": {
-            "description": "Translate coding DNA via longest ORF.",
+            "description": "Translate strict frame +1 coding DNA (fail-closed).",
             "type": "boolean"
           },
           "vault": {

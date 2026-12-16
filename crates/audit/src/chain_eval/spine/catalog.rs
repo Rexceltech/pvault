@@ -8,9 +8,9 @@ use super::templates::{
 };
 use crate::ExactMemberAnchor;
 use crate::chain_eval::frames::{
-    PreparedChainState, ResolvedChainTemplateEntry, ResolvedTemplateCatalog,
-    TemplateCatalogBuildInput, is_low_complexity_sequence,
-    is_unmodeled_or_low_complexity_p3d_chain_packed,
+    ParentAnchoredTemplateTarget, ParentTemplateSourceOverride, PreparedChainState,
+    ResolvedChainTemplateEntry, ResolvedTemplateCatalog, TemplateCatalogBuildInput,
+    is_low_complexity_sequence, is_unmodeled_or_low_complexity_p3d_chain_packed,
     is_unmodeled_or_low_complexity_p3d_chain_with_table,
     is_unmodeled_or_low_complexity_p3d_template,
 };
@@ -77,10 +77,41 @@ struct FreshCatalogEntrySpec<'a> {
     header_override: Option<&'a str>,
     target_cid: Option<ClusterId>,
     exact_anchor: Option<ExactMemberAnchor>,
+    primary_cluster_hits: &'a [pvault_query::reader::search::TransitiveClusterHit],
     structural_hits: &'a [P3dStructuralSearchHitDto],
+    parent_target: Option<&'a ParentAnchoredTemplateTarget>,
     is_monomer: bool,
     monomer_pref: MonomerAssemblyPreference,
     multimer_has_shared_exact: bool,
+}
+
+/// Groups active chain indices by exact `(cargo_residues, parent_ref_hash, parent_source_override)`
+/// so cargo-identical multimer subunits bound to distinct parents never share Phase A templates
+/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
+fn group_indices_by_cargo_and_parent(
+    active_members: &[usize],
+    prepared: &[PreparedChainState],
+    parent_targets: &[Option<ParentAnchoredTemplateTarget>],
+) -> Vec<(usize, Vec<usize>)> {
+    let parent_key = |idx: usize| -> Option<(SeqHash64, ParentTemplateSourceOverride)> {
+        parent_targets
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|t| (t.ref_hash, t.source_override))
+    };
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &idx in active_members {
+        let res = prepared[idx].cargo_chain().residues.as_slice();
+        let pk = parent_key(idx);
+        if let Some((_, members)) = groups.iter_mut().find(|(rep, _)| {
+            prepared[*rep].cargo_chain().residues.as_slice() == res && parent_key(*rep) == pk
+        }) {
+            members.push(idx);
+        } else {
+            groups.push((idx, vec![idx]));
+        }
+    }
+    groups
 }
 
 /// Deterministic quality rank key for experimental `.p3d` chains inside [`ResolvedTemplateCatalog`].
@@ -282,11 +313,65 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         pooled
     }
 
+    fn resolve_parent_anchored_dual_track(
+        self,
+        spec: &FreshCatalogEntrySpec<'_>,
+        pt: &ParentAnchoredTemplateTarget,
+    ) -> ResolvedDualTrackTemplates {
+        let mut dual_track = match pt.source_override {
+            ParentTemplateSourceOverride::DirectP3dChain(cid) => {
+                let primary_3d = self
+                    .load_p3d_chain_as_precomputed(cid)
+                    .filter(|p| !is_unmodeled_or_low_complexity_p3d_template(p))
+                    .map(std::sync::Arc::new);
+                ResolvedDualTrackTemplates {
+                    primary_3d,
+                    afdb_disorder_track: None,
+                }
+            }
+            ParentTemplateSourceOverride::VaultAnchored {
+                target_cid: pt_cid,
+                exact_anchor: pt_anchor,
+            } => {
+                let parent_hits = self.structure_vault().map_or_default(|p3d| {
+                    self.resolve_audit_p3d_novelty_hits(
+                        p3d,
+                        &pt.ref_chain.header,
+                        &pt.ref_chain.residues,
+                        spec.primary_cluster_hits,
+                        false,
+                    )
+                });
+                self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
+                    header: &pt.ref_chain.header,
+                    construct_slice: pt.ref_chain.as_polypeptide_slice(),
+                    sp_override: SignalPeptideOverride::Predicted,
+                    leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
+                    target_cid: pt_cid.or(spec.target_cid),
+                    exact_member_anchor: pt_anchor.or(spec.exact_anchor),
+                    structural_hits: &parent_hits,
+                    monomer_pref: spec.monomer_pref,
+                })
+            }
+        };
+        // INV-W14B-PARENT-3D-ANCHOR-SSOT-1: re-project auxiliary AFDB disorder track onto
+        // `cargo_chain.residues` so all `AtomConstructProjection` arrays match `eval_chain.len()`
+        // even when `cargo_chain` contains an indel relative to `parent_ref_chain`.
+        if let Some(ref mut track) = dual_track.afdb_disorder_track {
+            track.projection =
+                AtomConstructProjection::<Construct>::build(&track.p3d, &spec.cargo_chain.residues);
+        }
+        dual_track
+    }
+
     fn build_fresh_catalog_entry(
         self,
         spec: &FreshCatalogEntrySpec<'_>,
     ) -> ResolvedChainTemplateEntry {
-        let dual_track =
+        let is_parent_anchored_3d = spec.parent_target.is_some();
+        let dual_track = if let Some(pt) = spec.parent_target {
+            self.resolve_parent_anchored_dual_track(spec, pt)
+        } else {
             self.resolve_primary_and_disorder_3d_templates(&DualTrackTemplateResolveSpec {
                 header: spec.header_override.unwrap_or(&spec.cargo_chain.header),
                 construct_slice: spec.cargo_chain.as_polypeptide_slice(),
@@ -296,7 +381,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 exact_member_anchor: spec.exact_anchor,
                 structural_hits: spec.structural_hits,
                 monomer_pref: spec.monomer_pref,
-            });
+            })
+        };
         let primary_exp_cid = dual_track
             .primary_3d
             .as_deref()
@@ -338,6 +424,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             dual_track,
             primary_exp_cid,
             experimental_cids,
+            is_parent_anchored_3d,
         }
     }
 
@@ -407,11 +494,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 continue;
             }
             let is_multi_copy = class.is_multi_copy();
-            for (sub_rep_idx, sub_members) in
-                crate::sibling_assembly::group_indices_by_exact_residues(&active_members, |idx| {
-                    input.prepared[idx].cargo_chain().residues.as_slice()
-                })
-            {
+            for (sub_rep_idx, sub_members) in group_indices_by_cargo_and_parent(
+                &active_members,
+                input.prepared,
+                input.parent_anchored_targets,
+            ) {
                 let Some(rep_valid) = input.prepared[sub_rep_idx].as_full_protein() else {
                     continue;
                 };
@@ -441,13 +528,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 } else {
                     pvault_query::service::colabfold::NeoNTermTrimProbe::None
                 };
+                let parent_target = input
+                    .parent_anchored_targets
+                    .get(sub_rep_idx)
+                    .and_then(Option::as_ref);
                 let mut rep_entry = self.build_fresh_catalog_entry(&FreshCatalogEntrySpec {
                     cargo_chain: &rep_valid.cargo_chain,
                     leading_trim,
                     header_override: is_multi_copy.then_some(""),
                     target_cid,
                     exact_anchor: rep_anchor,
+                    primary_cluster_hits: input.primary_clusters.hits_for_chain(sub_rep_idx),
                     structural_hits: input.per_chain_hits.hits_for_chain(sub_rep_idx),
+                    parent_target,
                     is_monomer,
                     monomer_pref,
                     multimer_has_shared_exact,
@@ -466,6 +559,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         dual_track: rep_entry.dual_track.clone(),
                         primary_exp_cid: rep_entry.primary_exp_cid,
                         experimental_cids: rep_entry.experimental_cids.clone(),
+                        is_parent_anchored_3d: rep_entry.is_parent_anchored_3d,
                     });
                 }
                 entries[sub_rep_idx] = Some(rep_entry);

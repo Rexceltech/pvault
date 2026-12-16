@@ -831,6 +831,16 @@ fn is_five_prime_uorf_leader(
     {
         return false;
     }
+    // An in-frame bp-1 CDS interrupted by a single premature stop followed by >= 10 uninterrupted
+    // in-frame sense codons (`inter_orf_bp >= 30 bp`, e.g. GFP codon-9 TAG -> Met78 with 204 bp of
+    // stop-free in-frame coding exon) is a nonsense truncation, not a 5' UTR uORF spacer.
+    if first_start == 0
+        && winner.start_offset0.is_multiple_of(3)
+        && first_stop_bp0 == last_stop_bp0
+        && inter_orf_bp >= MIN_DOWNSTREAM_CONTINUATION_CODONS * 3
+    {
+        return false;
+    }
     let non_kozak_upstream_utr = first_start >= 3 && !has_kozak_before(dna, first_start);
     let downstream_has_init_motif = has_kozak_before(dna, winner.start_offset0)
         || has_shine_dalgarno_before(dna, winner.start_offset0);
@@ -1220,6 +1230,311 @@ pub fn translate_frame1(dna: &[u8], table: DnaTranslTable) -> Option<TranslatedD
     })
 }
 
+/// Closed typed error returned by fail-closed coding-DNA translators
+/// ([`translate_strict_frame1_cds`] and [`translate_fail_closed_longest_orf`];
+/// `INV-W14B-DNA-FAIL-CLOSED-6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StrictCdsError {
+    /// Input contains fewer than 3 nucleotide bases.
+    TooShort { bp_len: usize },
+    /// Frame-+1 bare CDS length is not an exact multiple of 3 (frameshift or partial UTR).
+    NotMultipleOfThree { bp_len: usize, remainder: u8 },
+    /// Prokaryotic alternative initiator (`GTG`/`TTG`) submitted under `Standard1` (`ATG`-only).
+    ProkaryoticAltStartUnderStandard1 {
+        codon: ProkaryoticAltStartCodon,
+        bp1: u8,
+    },
+    /// Frame-+1 bare CDS does not start with a valid initiation codon at bp `1..=3`.
+    MissingStartCodonAtBp1 {
+        leading_codon: [u8; 3],
+        transl_table: DnaTranslTable,
+    },
+    /// Input consists solely of stop codon(s) with zero sense amino-acid codons.
+    ZeroSenseCodons,
+    /// In-frame premature internal stop codon truncating a coding sequence.
+    PrematureInternalStopCodon {
+        stop_bp1: u32,
+        stop_codon_pos1: u16,
+        stop_triplet: [u8; 3],
+        total_codons: u16,
+    },
+    /// No start-initiated ORF (`>= 1` codon) found across all 6 reading frames (`LongestOrf`).
+    NoValidOrfFound,
+    /// Reverse-strand ORF won only because an uninterrupted forward reading frame lacked `ATG`.
+    MissingForwardStartCodon {
+        selected_frame: DnaReadingFrame,
+        selected_aa_len: u16,
+        evidence: ForwardMissingAtgEvidence,
+        transl_table: DnaTranslTable,
+    },
+}
+
+impl StrictCdsError {
+    /// Formats a crisp, actionable error message citing exact 1-based bp/codon coordinates and
+    /// recovery hints (`INV-W14B-DNA-FAIL-CLOSED-6`).
+    #[must_use]
+    pub fn format_message(self) -> String {
+        match self {
+            Self::TooShort { bp_len } => format!(
+                "coding DNA is too short ({bp_len} bp < 3 bp minimum); supply a complete in-frame coding sequence starting with a valid initiation codon at bp 1..=3."
+            ),
+            Self::NotMultipleOfThree { bp_len, remainder } => format!(
+                "coding DNA length ({bp_len} bp) is not a multiple of 3 ({remainder} trailing base(s)); check for a frameshift insertion/deletion or trim 5'/3' UTR flanking bases so the CDS length is divisible by 3."
+            ),
+            Self::ProkaryoticAltStartUnderStandard1 { codon, bp1 } => format!(
+                "coding DNA starts with prokaryotic alternative start codon '{}' at bp {bp1}..={} under NCBI table 1 (standard1); pass host=\"e_coli\" (selects bacterial11) or supply an ATG-initiated coding sequence.",
+                codon.as_str(),
+                u16::from(bp1).saturating_add(2),
+            ),
+            Self::MissingStartCodonAtBp1 {
+                leading_codon,
+                transl_table,
+            } => {
+                let lead = core::str::from_utf8(&leading_codon).unwrap_or("???");
+                let expected = match transl_table {
+                    DnaTranslTable::Standard1 => "ATG",
+                    DnaTranslTable::Bacterial11 => "ATG, GTG, or TTG",
+                };
+                format!(
+                    "coding DNA does not start with a valid initiation codon ({expected}) at bp 1..=3 under table '{}' (found '{lead}'); trim any 5' UTR/vector flank (or reverse-complement an antisense strand) so the CDS starts in-frame at bp 1.",
+                    transl_table.as_str(),
+                )
+            }
+            Self::ZeroSenseCodons => {
+                "coding DNA contains zero sense amino-acid codons (stop codons only).".to_owned()
+            }
+            Self::PrematureInternalStopCodon {
+                stop_bp1,
+                stop_codon_pos1,
+                stop_triplet,
+                total_codons,
+            } => {
+                let stop = core::str::from_utf8(&stop_triplet).unwrap_or("***");
+                let stop_end = stop_bp1.saturating_add(2);
+                format!(
+                    "premature internal stop codon ('{stop}') at bp {stop_bp1}..={stop_end} (codon {stop_codon_pos1} of {total_codons}); fix the nonsense/frameshift mutation or trim any trailing 3' UTR sequence past the terminal stop codon."
+                )
+            }
+            Self::NoValidOrfFound => {
+                "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.".to_owned()
+            }
+            Self::MissingForwardStartCodon {
+                selected_frame,
+                selected_aa_len,
+                evidence,
+                transl_table,
+            } => {
+                let lead = core::str::from_utf8(&evidence.leading_codon).unwrap_or("???");
+                let fwd_frame = evidence.forward_frame.as_i8();
+                let rev_frame = selected_frame.as_i8();
+                let hint = if matches!(&evidence.leading_codon, b"GTG" | b"TTG")
+                    && transl_table == DnaTranslTable::Standard1
+                {
+                    " If this is a prokaryotic GTG/TTG alternative-start CDS, pass host=\"e_coli\" (selects NCBI bacterial11); otherwise supply a canonical forward ATG start codon."
+                } else {
+                    " Supply a canonical forward ATG start codon at the start of the CDS."
+                };
+                format!(
+                    "no canonical forward start codon ('ATG') found under table '{}'; 6-frame scan would jump to a shorter antisense ORF on reverse frame {rev_frame:+} ({selected_aa_len} aa) despite an uninterrupted forward frame {fwd_frame:+} coding span of {} aa starting with '{lead}'.{hint}",
+                    transl_table.as_str(),
+                    evidence.forward_uninterrupted_aa_len,
+                )
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for StrictCdsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.format_message())
+    }
+}
+
+/// Fail-closed bare-CDS frame-+1 validator and translator shared identically across native Rust
+/// crates (`pvault-audit`, `pvault-mcp`, `pvault-cli`) and `wasm32` targets
+/// (`INV-W14B-DNA-FAIL-CLOSED-6`).
+///
+/// Enforces in a single $O(L)$ pass:
+/// 1. `dna.len() >= 3` and `dna.len() % 3 == 0` (rejects 1-bp/2-bp frameshifts and partial flanks).
+/// 2. Valid initiation codon at bp `1..=3` under `table` (`Standard1`: `ATG` only, with a dedicated
+///    error hint for prokaryotic `GTG`/`TTG`; `Bacterial11`: `ATG`/`GTG`/`TTG`).
+/// 3. Zero internal stop codons prior to optional 3'-terminal stop codon(s).
+///
+/// # Errors
+/// Returns a typed [`StrictCdsError`] with exact 1-based bp/codon coordinates and recovery guidance.
+pub fn translate_strict_frame1_cds(
+    dna: &[u8],
+    table: DnaTranslTable,
+) -> Result<TranslatedDnaOrf, StrictCdsError> {
+    if dna.len() < 3 {
+        return Err(StrictCdsError::TooShort { bp_len: dna.len() });
+    }
+    let rem = dna.len() % 3;
+    if rem != 0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "dna.len() % 3 is in 1..=2, fitting losslessly in u8"
+        )]
+        let remainder = rem as u8;
+        return Err(StrictCdsError::NotMultipleOfThree {
+            bp_len: dna.len(),
+            remainder,
+        });
+    }
+    let norm = |b: u8| match b.to_ascii_uppercase() {
+        b'U' => b'T',
+        u => u,
+    };
+    let lead = [norm(dna[0]), norm(dna[1]), norm(dna[2])];
+    let first_codon = encode_codon(lead[0], lead[1], lead[2]);
+    if !first_codon.is_some_and(|c| table.is_start_codon(c)) {
+        if table == DnaTranslTable::Standard1 {
+            if &lead == b"GTG" {
+                return Err(StrictCdsError::ProkaryoticAltStartUnderStandard1 {
+                    codon: ProkaryoticAltStartCodon::Gtg,
+                    bp1: 1,
+                });
+            }
+            if &lead == b"TTG" {
+                return Err(StrictCdsError::ProkaryoticAltStartUnderStandard1 {
+                    codon: ProkaryoticAltStartCodon::Ttg,
+                    bp1: 1,
+                });
+            }
+        }
+        return Err(StrictCdsError::MissingStartCodonAtBp1 {
+            leading_codon: lead,
+            transl_table: table,
+        });
+    }
+
+    let n_codons = dna.len() / 3;
+    let total_codons = u16::try_from(n_codons).unwrap_or(u16::MAX);
+    // Strip trailing terminal stop codon(s) strictly at the 3' end.
+    let mut effective_codons = n_codons;
+    while effective_codons > 0 {
+        let base = (effective_codons - 1) * 3;
+        if let Some(c) = encode_codon(dna[base], dna[base + 1], dna[base + 2])
+            && is_stop_codon(c)
+        {
+            effective_codons -= 1;
+        } else {
+            break;
+        }
+    }
+    if effective_codons == 0 {
+        return Err(StrictCdsError::ZeroSenseCodons);
+    }
+
+    let alt_start_used = first_codon.is_some_and(|c| table.is_alt_start_codon(c));
+    let mut residues = Vec::with_capacity(effective_codons);
+    let mut cds_bytes = Vec::with_capacity(effective_codons * 3);
+    for i in 0..effective_codons {
+        let triplet = [norm(dna[i * 3]), norm(dna[i * 3 + 1]), norm(dna[i * 3 + 2])];
+        if let Some(res) = translate_triplet(table, triplet, i == 0) {
+            residues.push(res);
+            cds_bytes.extend_from_slice(&triplet);
+        } else {
+            return Err(StrictCdsError::PrematureInternalStopCodon {
+                stop_bp1: u32::try_from(i * 3 + 1).unwrap_or(u32::MAX),
+                stop_codon_pos1: u16::try_from(i + 1).unwrap_or(u16::MAX),
+                stop_triplet: triplet,
+                total_codons,
+            });
+        }
+    }
+
+    let end_bp1 = u32::try_from(effective_codons * 3).unwrap_or(u32::MAX);
+    let original_cds_dna = normalize_cds_slice_to_string(&cds_bytes);
+    let input_dna_bp = u32::try_from(dna.len()).unwrap_or(u32::MAX);
+
+    Ok(TranslatedDnaOrf {
+        residues,
+        metadata: DnaTranslationMetadataDto {
+            frame: DnaReadingFrame::Plus1,
+            transl_table: table,
+            cds_bp_span: DnaBpSpan1 {
+                start_bp1: 1,
+                end_bp1,
+            },
+            original_cds_dna,
+            alt_start_used,
+            internal_stop_count: 0,
+            trailing_partial_bases: 0,
+        },
+        input_dna_bp,
+        internal_stop_positions1: Vec::new(),
+        premature_stop_truncation: None,
+        reverse_strand_note: None,
+        skipped_prokaryotic_alt_start: None,
+    })
+}
+
+/// Fail-closed 6-frame `LongestOrf` translator shared identically across native Rust (`pvault-audit`)
+/// and `wasm32` targets (`INV-W14B-DNA-FAIL-CLOSED-6`).
+///
+/// Preserves plasmid and 5'/3'-UTR-flanked ORF extraction (allowing `PARTIAL_DNA_ORF_COVERAGE`
+/// observations) while failing closed on unambiguous coding defects already bounded by
+/// `MAX_CDS_LEADER_BP = 15` and `INV-CORE-UORF-STOP-8`:
+/// 1. `TooShort` (`< 3 bp`) or `NoValidOrfFound` (zero start-initiated ORFs across 6 frames).
+/// 2. `premature_stop_truncation` (e.g., codon-9 `TAG` premature stop -> refuses downstream hop).
+/// 3. `skipped_prokaryotic_alt_start` (uninterrupted bp `1..=9` `GTG`/`TTG` under `Standard1`).
+/// 4. `missing_forward_atg_cause` (antisense jump when an uninterrupted forward frame lacked `ATG`).
+///
+/// # Errors
+/// Returns a typed [`StrictCdsError`] describing the exact fail-closed coding defect.
+pub fn translate_fail_closed_longest_orf(
+    dna: &[u8],
+    table: DnaTranslTable,
+) -> Result<TranslatedDnaOrf, StrictCdsError> {
+    if dna.len() < 3 {
+        return Err(StrictCdsError::TooShort { bp_len: dna.len() });
+    }
+    let Some(orf) = translate_longest_orf(dna, table) else {
+        return Err(StrictCdsError::NoValidOrfFound);
+    };
+    if let Some(trunc) = orf.premature_stop_truncation {
+        let stop_idx0 = usize::try_from(trunc.stop_bp1.saturating_sub(1)).unwrap_or(0);
+        let norm = |b: u8| match b.to_ascii_uppercase() {
+            b'U' => b'T',
+            u => u,
+        };
+        let stop_triplet = if stop_idx0 + 3 <= dna.len() {
+            [
+                norm(dna[stop_idx0]),
+                norm(dna[stop_idx0 + 1]),
+                norm(dna[stop_idx0 + 2]),
+            ]
+        } else {
+            *b"***"
+        };
+        let total_codons = u16::try_from(dna.len() / 3).unwrap_or(u16::MAX);
+        return Err(StrictCdsError::PrematureInternalStopCodon {
+            stop_bp1: trunc.stop_bp1,
+            stop_codon_pos1: trunc.stop_codon_pos1,
+            stop_triplet,
+            total_codons,
+        });
+    }
+    if let Some(alt) = orf.skipped_prokaryotic_alt_start {
+        return Err(StrictCdsError::ProkaryoticAltStartUnderStandard1 {
+            codon: alt.codon,
+            bp1: alt.bp1,
+        });
+    }
+    if let Some(note) = orf.reverse_strand_note
+        && let Some(evidence) = note.missing_forward_atg_cause
+    {
+        return Err(StrictCdsError::MissingForwardStartCodon {
+            selected_frame: note.selected_frame,
+            selected_aa_len: note.selected_aa_len,
+            evidence,
+            transl_table: table,
+        });
+    }
+    Ok(orf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,5 +1651,113 @@ mod tests {
         };
         assert!(bp1_alt.is_better_than(nested_atg));
         assert!(!nested_atg.is_better_than(bp1_alt));
+    }
+
+    #[test]
+    fn wave14b_strict_frame1_and_fail_closed_longest_orf_contracts() {
+        // 1. Valid ATG CDS with optional terminal stop translates cleanly in both modes.
+        let valid_cds = format!("ATG{}TAA", "GCTCTG".repeat(15));
+        let ok_f1 = translate_strict_frame1_cds(valid_cds.as_bytes(), DnaTranslTable::Standard1)
+            .expect("valid frame1 cds");
+        assert_eq!(ok_f1.residues.len(), 31);
+        assert_eq!(ok_f1.residues[0], Residue::M);
+        let ok_lo =
+            translate_fail_closed_longest_orf(valid_cds.as_bytes(), DnaTranslTable::Standard1)
+                .expect("valid longest_orf cds");
+        assert_eq!(ok_lo.residues, ok_f1.residues);
+
+        // 2. Codon-9 premature TAG stop before an internal Met fails closed in BOTH modes.
+        let mut gfp_tag = String::from("ATG");
+        gfp_tag.push_str(&"GCT".repeat(7)); // codons 2..=8
+        gfp_tag.push_str("TAG"); // codon 9 premature stop
+        gfp_tag.push_str(&"GGC".repeat(10));
+        gfp_tag.push_str("ATG"); // internal downstream Met
+        gfp_tag.push_str(&"GCT".repeat(50));
+        gfp_tag.push_str("TAA");
+        let err_f1 = translate_strict_frame1_cds(gfp_tag.as_bytes(), DnaTranslTable::Standard1)
+            .expect_err("frame1 must reject codon-9 TAG");
+        assert!(matches!(
+            err_f1,
+            StrictCdsError::PrematureInternalStopCodon {
+                stop_bp1: 25,
+                stop_codon_pos1: 9,
+                ..
+            }
+        ));
+        let err_lo =
+            translate_fail_closed_longest_orf(gfp_tag.as_bytes(), DnaTranslTable::Standard1)
+                .expect_err(
+                    "longest_orf must reject codon-9 TAG instead of hopping to internal Met",
+                );
+        assert!(matches!(
+            err_lo,
+            StrictCdsError::PrematureInternalStopCodon { stop_bp1: 25, .. }
+        ));
+
+        // 2b. Codon-9 premature TAG followed by >= 30 bp of stop-free in-frame sense codons and an
+        // internal `ATG` with accidental Kozak context (`GACCACATG`, matching GFP Asp76-His77-Met78)
+        // must STILL fail closed in LongestOrf (not misclassified as a 5' UTR uORF spacer).
+        let mut gfp_kozak_tag = String::from("ATG");
+        gfp_kozak_tag.push_str(&"GCT".repeat(7)); // codons 2..=8
+        gfp_kozak_tag.push_str("TAG"); // codon 9 premature stop
+        gfp_kozak_tag.push_str(&"GCT".repeat(66)); // 198 bp stop-free in-frame sense exon
+        gfp_kozak_tag.push_str("GACCAC"); // accidental Kozak-like context (`Asp-His` before `Met78`)
+        gfp_kozak_tag.push_str("ATG"); // internal downstream Met78
+        gfp_kozak_tag.push_str(&"GCT".repeat(160));
+        gfp_kozak_tag.push_str("TAA");
+        let err_kozak =
+            translate_fail_closed_longest_orf(gfp_kozak_tag.as_bytes(), DnaTranslTable::Standard1)
+                .expect_err(
+                    "longest_orf must reject bp-1 in-frame codon-9 TAG even with accidental Kozak before internal Met",
+                );
+        assert!(matches!(
+            err_kozak,
+            StrictCdsError::PrematureInternalStopCodon {
+                stop_bp1: 25,
+                stop_codon_pos1: 9,
+                ..
+            }
+        ));
+
+        // 3. Frameshift (len % 3 != 0) & leading UTR missing bp-1 start fail closed in Frame1.
+        let fs_err = translate_strict_frame1_cds(b"ATGGCTGCTAA", DnaTranslTable::Standard1)
+            .expect_err("non-multiple-of-3 must fail closed");
+        assert!(matches!(
+            fs_err,
+            StrictCdsError::NotMultipleOfThree {
+                bp_len: 11,
+                remainder: 2
+            }
+        ));
+        let utr_err = translate_strict_frame1_cds(b"CCGATGGCTGCTTAA", DnaTranslTable::Standard1)
+            .expect_err("leading UTR without bp-1 ATG must fail closed");
+        assert!(matches!(
+            utr_err,
+            StrictCdsError::MissingStartCodonAtBp1 { .. }
+        ));
+
+        // 4. Prokaryotic GTG fails closed under Standard1 with host="e_coli" hint, passes Bacterial11.
+        let gtg_cds = format!("GTG{}TAA", "GCT".repeat(25));
+        let gtg_std = translate_strict_frame1_cds(gtg_cds.as_bytes(), DnaTranslTable::Standard1)
+            .expect_err("GTG under Standard1 must fail closed");
+        assert!(matches!(
+            gtg_std,
+            StrictCdsError::ProkaryoticAltStartUnderStandard1 {
+                codon: ProkaryoticAltStartCodon::Gtg,
+                bp1: 1
+            }
+        ));
+        assert!(gtg_std.format_message().contains("host=\"e_coli\""));
+        let gtg_bac = translate_strict_frame1_cds(gtg_cds.as_bytes(), DnaTranslTable::Bacterial11)
+            .expect("GTG under Bacterial11 must succeed");
+        assert_eq!(gtg_bac.residues[0], Residue::M);
+        assert!(gtg_bac.metadata.alt_start_used);
+
+        // 5. Plasmid-flanked intact ORF with >15bp 5' UTR still succeeds in LongestOrf.
+        let plasmid = format!("CCCCCCCCCCCCCCCCCCCC{valid_cds}GGGGGGGGGG");
+        let pl_ok =
+            translate_fail_closed_longest_orf(plasmid.as_bytes(), DnaTranslTable::Standard1)
+                .expect("plasmid-flanked intact ORF must succeed in LongestOrf");
+        assert_eq!(pl_ok.residues, ok_f1.residues);
     }
 }

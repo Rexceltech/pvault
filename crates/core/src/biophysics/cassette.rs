@@ -567,6 +567,17 @@ impl ExpressionLeaderKind {
         }
     }
 
+    /// Single-authority host-incompatibility predicate shared across Stage-1 cleavage,
+    /// pre-novelty core spans, and Stage-4 diagnostics (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`).
+    #[inline]
+    #[must_use]
+    pub const fn is_incompatible_with_host(self, host: Option<ExpressionHost>) -> bool {
+        match host {
+            Some(h) => (h as u8) != (self.expected_host() as u8),
+            None => false,
+        }
+    }
+
     /// Endogenous host proteolytic processing mechanism label for mature cleavage reporting (`P1-1`).
     #[inline]
     #[must_use]

@@ -241,6 +241,7 @@ define_closed_code_enum! {
             ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
+            InternalWhitespaceStripped => ("INTERNAL_WHITESPACE_STRIPPED", InputValidation),
             IsoelectricCrashPh74 => ("ISOELECTRIC_CRASH_PH74", BufferAndIsoelectric),
             LongUnmodeledOrDisordered3d => ("LONG_UNMODELED_OR_DISORDERED_3D", TopologyAndIntent),
             LowComplexityHomopolymer => ("LOW_COMPLEXITY_HOMOPOLYMER", TopologyAndIntent),
@@ -254,6 +255,7 @@ define_closed_code_enum! {
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
             OrganelleTransitPeptideConflict => ("ORGANELLE_TRANSIT_PEPTIDE_CONFLICT", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
+            OuterMembraneBetaBarrelDetected => ("OUTER_MEMBRANE_BETA_BARREL_DETECTED", TopologyAndIntent),
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
             ParentDomainSliceOffset => ("PARENT_DOMAIN_SLICE_OFFSET", InputValidation),
             ParentHomologyMismatch => ("PARENT_HOMOLOGY_MISMATCH", EvolutionaryEpistasis),
@@ -261,6 +263,7 @@ define_closed_code_enum! {
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
             ReverseStrandOrfSelected => ("REVERSE_STRAND_ORF_SELECTED", InputValidation),
+            SequenceLiabilityMotifDetected => ("SEQUENCE_LIABILITY_MOTIF_DETECTED", ChemicalLiability),
             StabilityFunctionTradeoff => ("STABILITY_FUNCTION_TRADEOFF", EvolutionaryEpistasis),
             TooShortPeptide => ("TOO_SHORT_PEPTIDE", InputValidation),
             UnauditedUnalignedSegment => ("UNAUDITED_UNALIGNED_SEGMENT", EvolutionaryEpistasis),
@@ -308,7 +311,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 27);
-        assert_eq!(AuditObservationCode::ALL.len(), 43);
+        assert_eq!(AuditObservationCode::ALL.len(), 46);
         assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -365,6 +368,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 89);
+        assert_eq!(seen.len(), 92);
     }
 }

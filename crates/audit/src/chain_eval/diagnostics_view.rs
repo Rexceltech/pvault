@@ -14,7 +14,10 @@ use crate::ChainEvaluatedSummary;
 use crate::diagnostics::{
     AuditedSlice, DiagnosticSink, TopoAuditSkipState, VepAuditSkipState, emit_slice_diagnostics,
 };
-use crate::dto::{ChainViabilityDto, EvidenceCoverageDto};
+use crate::dto::{
+    ChainEvidenceCoverageInput, ChainViabilityDto, EvidenceCoverageDto,
+    Structure3dCoverageConstraint,
+};
 use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
@@ -65,6 +68,7 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
             c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
             large_n_fusion_tag: None,
             predicted_sp_clamp: cleavage_opts.predicted_sp_clamp,
+            host: cleavage_opts.host,
         },
     ) else {
         bounds.cleavage_pos_1based = None;
@@ -381,16 +385,26 @@ fn build_initial_chain_viability_dto(
         .structural_model
         .domain_completeness
         .is_severe_globular_truncation();
-    let evidence_coverage = EvidenceCoverageDto::from_chain_parts(
-        parts.homolog_count,
-        Some(parts.neff),
-        !domains.is_empty(),
-        surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
-        surface_audit
+    let is_multidomain_composite = surface_audit
+        .as_ref()
+        .is_some_and(|s| s.projected_domains.len() >= 2);
+    let structure_3d_constraint = if is_severe_trunc {
+        Structure3dCoverageConstraint::SevereTruncation
+    } else if is_multidomain_composite {
+        Structure3dCoverageConstraint::MultidomainComposite
+    } else {
+        Structure3dCoverageConstraint::Unconstrained
+    };
+    let evidence_coverage = EvidenceCoverageDto::from_input(ChainEvidenceCoverageInput {
+        homolog_count: parts.homolog_count,
+        neff: Some(parts.neff),
+        domain_count: domains.len(),
+        template_coverage_pct: surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
+        template_target_coverage_pct: surface_audit
             .as_ref()
             .and_then(|s| s.template_target_coverage_pct),
-        is_severe_trunc,
-    );
+        structure_3d_constraint,
+    });
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -524,6 +538,9 @@ fn collect_chain_template_caveats(
         dom.modality
             .push_template_caveats(partner_present, &mut caveats);
     }
+    if domains.len() >= 2 {
+        caveats.push(crate::audit_ledger::TemplateCaveatKind::Partial3dCoverage);
+    }
     if ambiguous_cryoem_disulfide_cys_count > 0 {
         caveats.push(crate::audit_ledger::TemplateCaveatKind::CryoEmDisulfideTwilightAmbiguous);
     }
@@ -582,6 +599,38 @@ fn resolve_chain_cofactor_audit_state(
             exp_pdb_authority: parts.stage3.structural_model.evidence.exp_pdb_authority,
         },
     )
+}
+
+fn build_chain_novelty_reconcile_state(
+    parts: &ChainViabilityBuildParts<'_>,
+    surf: Option<&crate::dto::ChainSurfaceAuditDto>,
+) -> crate::ChainNoveltyReconcileState {
+    let downgrade_reason = if parts.input.spine.is_parent_anchored_3d {
+        Some(crate::AlreadySolvedDowngradeReason::MutatedExplicitParent)
+    } else if parts
+        .cleavage_profile
+        .canonical_leader
+        .is_some_and(|l| l.is_incompatible_with_host(parts.input.query.host))
+    {
+        Some(crate::AlreadySolvedDowngradeReason::HostIncompatibleLeader)
+    } else {
+        None
+    };
+    let withheld_optimistic_sp = (parts.input.spine.optimistic_novelty_sp_stripped
+        && parts.cleavage_profile.n_cleavage_mechanism
+            != pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase)
+        .then(|| crate::WithheldOptimisticSpReconcile {
+            primary_exp_surface_cov_pct: surf
+                .filter(|s| {
+                    s.template_source
+                        .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                })
+                .and_then(|s| s.template_coverage_pct),
+        });
+    crate::ChainNoveltyReconcileState {
+        downgrade_reason,
+        withheld_optimistic_sp,
+    }
 }
 
 fn build_chain_evaluated_summary(
@@ -644,6 +693,7 @@ fn build_chain_evaluated_summary(
         .is_empty();
     let cofactor_audit_state = resolve_chain_cofactor_audit_state(parts);
     let severe_globular_truncation = classify_severe_globular_truncation(parts, surf);
+    let novelty_reconcile = build_chain_novelty_reconcile_state(parts, surf);
     ChainEvaluatedSummary {
         chain_id,
         identical_to_chain_id: None,
@@ -660,6 +710,7 @@ fn build_chain_evaluated_summary(
                 .structural_model
                 .excised_disulfide_partners
                 .is_empty(),
+        novelty_reconcile,
         severed_pfam_domain_label,
         composite_pdb_domain_count,
         composite_pdb_coverage_pct,

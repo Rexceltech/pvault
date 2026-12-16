@@ -309,6 +309,62 @@ fn append_endogenous_protease_liability_diagnostics(
         ));
     }
     append_internal_tag_protease_collision_diagnostics(chain, liability_motifs, out);
+    append_sequence_liability_motif_observation(chain, liability_motifs, out);
+}
+
+/// Consolidates all non-elevated `chains[i].liability_motifs` into a single compact
+/// `SEQUENCE_LIABILITY_MOTIF_DETECTED` observation mapped to `variant_biophysics`
+/// (`INV-W14B-LEDGER-AND-SURFACE-PARITY-7`, `INV-5.1` wire budget).
+fn append_sequence_liability_motif_observation(
+    chain: &ChainViabilityDto,
+    liability_motifs: &[StructuredLiabilityMotif],
+    out: &mut DiagnosticSink,
+) {
+    let cp = chain.cleavage_profile.as_ref();
+    let non_elevated: Vec<&StructuredLiabilityMotif> = liability_motifs
+        .iter()
+        .filter(|m| {
+            if m.is_actionable_endogenous_protease() || m.is_secreted_synthetic_linker_furin() {
+                return false;
+            }
+            if let Some(cp_ref) = cp {
+                if cp_ref.nt_pyroglutamate_risk && m.display.starts_with("@n_term_pyro_gln") {
+                    return false;
+                }
+                if m.colliding_active_tag_protease(
+                    cp_ref.n_protease_site.as_deref(),
+                    cp_ref.c_protease_site.as_deref(),
+                    cp_ref.mature_span,
+                    &cp_ref.detected_tags,
+                )
+                .is_some()
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if non_elevated.is_empty() {
+        return;
+    }
+    let preview = format_capped_preview(&non_elevated, 4, |buf, m| {
+        buf.push_str(m.display.as_str());
+    });
+    let spans: Vec<ConstructSpan1> = non_elevated
+        .iter()
+        .filter_map(|m| m.span)
+        .take(crate::dto::MAX_FINDING_SPANS)
+        .collect();
+    out.emit_observation(AuditObservationDto::for_chain(
+        chain.chain_id,
+        spans,
+        AuditObservationCode::SequenceLiabilityMotifDetected,
+        format!(
+            "{} sequence chemical/biophysical liability motif(s) detected: {preview}.",
+            non_elevated.len(),
+        ),
+    ));
 }
 
 fn append_internal_tag_protease_collision_diagnostics(
@@ -435,8 +491,9 @@ fn incompatible_canonical_leader(
     policy: AuditPolicyContext,
 ) -> Option<ExpressionLeaderKind> {
     let leader = chain.cleavage_profile.as_ref()?.canonical_leader?;
-    let host = policy.host?;
-    (host != leader.expected_host()).then_some(leader)
+    leader
+        .is_incompatible_with_host(policy.host)
+        .then_some(leader)
 }
 
 fn emit_host_expression_incompatibility_conflict(
@@ -634,6 +691,228 @@ pub(crate) fn format_pvtopo_non_sec_spi_message(
     }
 }
 
+/// `TargetP` 2.0 (Almagro Armenteros et al., 2019 *Life Sci. Alliance*) canonical upper presequence
+/// lengths guarding curated organelle N-terminal unmodeled overhang detection against misclassifying
+/// full unmodeled N-terminal globular domains (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`).
+const MAX_TARGETP2_MTP_LEN_AA: u16 = 70;
+const MAX_TARGETP2_CTP_LEN_AA: u16 = 100;
+
+fn emit_cleavage_check_skipped_for_uncleaved_leader(
+    chain_id: u32,
+    leader_desc: &str,
+    out: &mut DiagnosticSink,
+) {
+    out.emit_skipped_chain(
+        chain_id,
+        AuditSkippedCode::CleavageCheckSkipped,
+        format!(
+            "Endogenous cleavage of {leader_desc} is unmodeled (Sec/SPI SPase I only); reported mature_mw_da, mature_pi, and mature_len reflect the uncleaved precursor."
+        ),
+    );
+}
+
+fn find_bounded_curated_organelle_nterm_span(
+    chain: &ChainViabilityDto,
+    compartment_flags: CompartmentHintFlags,
+    require_experimental_3d: bool,
+    min_len: u16,
+) -> Option<ConstructSpan1> {
+    if require_experimental_3d
+        && !chain.surface_audit.as_ref().is_some_and(|s| {
+            s.template_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        })
+    {
+        return None;
+    }
+    let is_chloro_or_plastid = compartment_flags.contains(CompartmentHintFlags::CHLOROPLAST)
+        || compartment_flags.contains(CompartmentHintFlags::PLASTID_THYLAKOID);
+    let max_len = if is_chloro_or_plastid {
+        MAX_TARGETP2_CTP_LEN_AA
+    } else {
+        MAX_TARGETP2_MTP_LEN_AA
+    };
+    let seq_len = chain.seq_len;
+    chain.unmodeled_3d_spans.iter().copied().find(|&sp| {
+        let len = sp.len_u16();
+        sp.start_1based() == 1
+            && len >= min_len
+            && len <= max_len
+            && usize::from(len).saturating_mul(2) < seq_len
+            && chain.domains.iter().all(|d| !d.span.overlaps(sp))
+    })
+}
+
+fn emit_cytosolic_organelle_transit_observation(
+    chain: &ChainViabilityDto,
+    presequence_span: ConstructSpan1,
+    leader_label: &str,
+    out: &mut DiagnosticSink,
+) {
+    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let end1 = presequence_span.end_1based().min(seq_len_u16);
+    let strip_action = ConstructSpan1::from_raw_1based(end1.saturating_add(1), seq_len_u16)
+        .map(DiagnosticAction::StripSignal);
+    out.emit_observation(
+        AuditObservationDto::for_chain_span(
+            chain.chain_id,
+            Some(presequence_span),
+            AuditObservationCode::OrganelleTransitPeptideConflict,
+            format!(
+                "Uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) remains attached under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and potentially impairing folding or solubility."
+            ),
+        )
+        .with_opt_typed_action(strip_action),
+    );
+}
+
+fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
+    chain: &ChainViabilityDto,
+    signal: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
+    posterior: f32,
+    out: &mut DiagnosticSink,
+) {
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+
+    let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+    let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
+    let sp_span = ConstructSpan1::from_raw_1based(1, end1);
+    let strip_action = ConstructSpan1::from_raw_1based(end1.saturating_add(1), seq_len_u16)
+        .map(DiagnosticAction::StripSignal);
+    let (leader_label, detail) = match signal.kind {
+        TopoSortingKind::SecSpii => (
+            "bacterial Sec/SPII lipoprotein export leader",
+            "PVTOPO01 v3 calibrated Sec/SPII N-terminal posterior",
+        ),
+        _ => (
+            "bacterial Tat twin-arginine export leader",
+            "PVTOPO01 v3 calibrated Tat N-terminal posterior",
+        ),
+    };
+    let p_clamped = posterior.clamp(0.0, 1.0);
+    let p_eps = p_clamped.clamp(1e-6_f32, 1.0_f32 - 1e-6_f32);
+    let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
+        posterior_probability: Some(p_clamped),
+        evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
+            source: "pvtopo01_crf".to_owned(),
+            delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
+            detail: detail.to_owned(),
+        }],
+    };
+    out.emit_conflict(
+        AuditConflictDto::for_chain_span(
+            chain.chain_id,
+            sp_span,
+            AuditConflictCode::SignalPeptideInCytosolic,
+            format!(
+                "PVTOPO01 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
+            ),
+        )
+        .with_opt_typed_action(strip_action)
+        .with_calibrated_evidence(cal_ev),
+    );
+    emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, leader_label, out);
+}
+
+fn emit_pvtopo_evaluated_non_sec_spi_leader(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    signal: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
+    posterior: f32,
+    out: &mut DiagnosticSink,
+) {
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+
+    if policy.intent == ConstructCompartmentIntent::Cytosolic
+        && matches!(signal.kind, TopoSortingKind::SecSpii | TopoSortingKind::Tat)
+        && posterior.is_finite()
+        && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
+    {
+        emit_pvtopo_cytosolic_bacterial_leader_conflict(chain, signal, posterior, out);
+        return;
+    }
+    out.emit_skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::NonSecSpiLeaderSkipped,
+        format_pvtopo_non_sec_spi_message(signal),
+    );
+    let cleavage_label = match signal.kind {
+        TopoSortingKind::SecSpii => "bacterial Sec/SPII lipoprotein leader",
+        TopoSortingKind::Tat => "bacterial Tat twin-arginine leader",
+        TopoSortingKind::Mtp => "mitochondrial transit peptide (mTP)",
+        TopoSortingKind::Ctp => "chloroplast/plastid transit peptide (cTP)",
+        TopoSortingKind::SecSpi => "non-Sec/SPI leader",
+    };
+    emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, cleavage_label, out);
+    if policy.intent == ConstructCompartmentIntent::Cytosolic
+        && matches!(signal.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp)
+        && posterior.is_finite()
+        && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
+    {
+        let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+        let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
+        let max_len = if signal.kind == TopoSortingKind::Ctp {
+            MAX_TARGETP2_CTP_LEN_AA
+        } else {
+            MAX_TARGETP2_MTP_LEN_AA
+        };
+        if end1 <= max_len
+            && usize::from(end1).saturating_mul(2) < chain.seq_len
+            && let Some(sp) = ConstructSpan1::from_raw_1based(1, end1)
+        {
+            emit_cytosolic_organelle_transit_observation(chain, sp, cleavage_label, out);
+        }
+    }
+}
+
+fn emit_unavailable_pvtopo_non_sec_spi_leader(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    compartment_flags: CompartmentHintFlags,
+    out: &mut DiagnosticSink,
+) {
+    let Some(leader_kind) = UnscoredNtermLeaderKind::classify(compartment_flags) else {
+        return;
+    };
+    let unmodeled_n_span = match leader_kind {
+        UnscoredNtermLeaderKind::EukaryoticOrganelleTransit => {
+            let min_len = if compartment_flags.contains(CompartmentHintFlags::CYTOPLASM) {
+                15
+            } else {
+                10
+            };
+            find_bounded_curated_organelle_nterm_span(chain, compartment_flags, false, min_len)
+        }
+        UnscoredNtermLeaderKind::BacterialNonSecSpi => chain
+            .unmodeled_3d_spans
+            .iter()
+            .copied()
+            .find(|sp| sp.start_1based() == 1 && sp.len_u16() >= 10),
+    };
+    let Some(unmodeled_n_span) = unmodeled_n_span else {
+        return;
+    };
+    out.emit_skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::NonSecSpiLeaderSkipped,
+        leader_kind.format_skipped_message(unmodeled_n_span),
+    );
+    let cleavage_label = match leader_kind {
+        UnscoredNtermLeaderKind::BacterialNonSecSpi => {
+            "bacterial non-Sec/SPI leader (Sec/SPII or Tat)"
+        }
+        UnscoredNtermLeaderKind::EukaryoticOrganelleTransit => {
+            "organelle transit peptide (mTP/cTP)"
+        }
+    };
+    emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, cleavage_label, out);
+    if policy.intent == ConstructCompartmentIntent::Cytosolic
+        && leader_kind == UnscoredNtermLeaderKind::EukaryoticOrganelleTransit
+    {
+        emit_cytosolic_organelle_transit_observation(chain, unmodeled_n_span, cleavage_label, out);
+    }
+}
+
 fn emit_non_sec_spi_leader_skipped(
     chain: &ChainViabilityDto,
     policy: AuditPolicyContext,
@@ -641,83 +920,41 @@ fn emit_non_sec_spi_leader_skipped(
     pvtopo_leader_evidence: super::PvTopoLeaderEvidence,
     out: &mut DiagnosticSink,
 ) {
-    use pvault_core::biophysics::pvtopo::TopoSortingKind;
-
     match pvtopo_leader_evidence {
         super::PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader { signal, posterior } => {
-            if policy.intent == ConstructCompartmentIntent::Cytosolic
-                && matches!(signal.kind, TopoSortingKind::SecSpii | TopoSortingKind::Tat)
-                && posterior.is_finite()
-                && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
-            {
-                let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-                let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
-                let sp_span = ConstructSpan1::from_raw_1based(1, end1);
-                let strip_action =
-                    ConstructSpan1::from_raw_1based(end1.saturating_add(1), seq_len_u16)
-                        .map(DiagnosticAction::StripSignal);
-                let (leader_label, detail) = match signal.kind {
-                    TopoSortingKind::SecSpii => (
-                        "bacterial Sec/SPII lipoprotein export leader",
-                        "PVTOPO01 v3 calibrated Sec/SPII N-terminal posterior",
-                    ),
-                    _ => (
-                        "bacterial Tat twin-arginine export leader",
-                        "PVTOPO01 v3 calibrated Tat N-terminal posterior",
-                    ),
-                };
-                let p_clamped = posterior.clamp(0.0, 1.0);
-                let p_eps = p_clamped.clamp(1e-6_f32, 1.0_f32 - 1e-6_f32);
-                let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
-                    posterior_probability: Some(p_clamped),
-                    evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-                        source: "pvtopo01_crf".to_owned(),
-                        delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
-                        detail: detail.to_owned(),
-                    }],
-                };
-                out.emit_conflict(
-                    AuditConflictDto::for_chain_span(
-                        chain.chain_id,
-                        sp_span,
-                        AuditConflictCode::SignalPeptideInCytosolic,
-                        format!(
-                            "PVTOPO01 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
-                        ),
-                    )
-                    .with_opt_typed_action(strip_action)
-                    .with_calibrated_evidence(cal_ev),
-                );
-                return;
-            }
-            out.emit_skipped_chain(
-                chain.chain_id,
-                AuditSkippedCode::NonSecSpiLeaderSkipped,
-                format_pvtopo_non_sec_spi_message(signal),
-            );
+            emit_pvtopo_evaluated_non_sec_spi_leader(chain, policy, signal, posterior, out);
         }
-        super::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader => {}
-        super::PvTopoLeaderEvidence::Unavailable => {
-            if let Some(leader_kind) = UnscoredNtermLeaderKind::classify(compartment_flags)
+        super::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader => {
+            // INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5: zero sequence heuristics — strictly
+            // organelle-only curated compartment hints + experimental crystal N-terminal unmodeled
+            // overhang bounded by TargetP 2.0 presequence limits with zero `.pdom` overlap (`SOD2`).
+            if compartment_flags.is_strictly_organelle_only()
                 && let Some(unmodeled_n_span) =
-                    chain.unmodeled_3d_spans.iter().copied().find(|sp| {
-                        let min_len = if leader_kind
-                            == UnscoredNtermLeaderKind::EukaryoticOrganelleTransit
-                            && compartment_flags.contains(CompartmentHintFlags::CYTOPLASM)
-                        {
-                            15
-                        } else {
-                            10
-                        };
-                        sp.start_1based() == 1 && sp.len_u16() >= min_len
-                    })
+                    find_bounded_curated_organelle_nterm_span(chain, compartment_flags, true, 10)
             {
                 out.emit_skipped_chain(
                     chain.chain_id,
                     AuditSkippedCode::NonSecSpiLeaderSkipped,
-                    leader_kind.format_skipped_message(unmodeled_n_span),
+                    UnscoredNtermLeaderKind::EukaryoticOrganelleTransit
+                        .format_skipped_message(unmodeled_n_span),
                 );
+                emit_cleavage_check_skipped_for_uncleaved_leader(
+                    chain.chain_id,
+                    "organelle transit peptide (mTP/cTP)",
+                    out,
+                );
+                if policy.intent == ConstructCompartmentIntent::Cytosolic {
+                    emit_cytosolic_organelle_transit_observation(
+                        chain,
+                        unmodeled_n_span,
+                        "organelle transit peptide (mTP/cTP)",
+                        out,
+                    );
+                }
             }
+        }
+        super::PvTopoLeaderEvidence::Unavailable => {
+            emit_unavailable_pvtopo_non_sec_spi_leader(chain, policy, compartment_flags, out);
         }
     }
 }
@@ -792,6 +1029,53 @@ fn emit_sp_organelle_transit_observation(
             raw_span.end_1based(),
         ),
     ));
+    emit_cleavage_check_skipped_for_uncleaved_leader(
+        chain.chain_id,
+        "organelle transit peptide (mTP/cTP)",
+        out,
+    );
+}
+
+fn emit_host_incompatible_leader_order_and_conflict(
+    chain: &ChainViabilityDto,
+    policy: AuditPolicyContext,
+    leader: pvault_core::biophysics::ExpressionLeaderKind,
+    raw_span: ConstructSpan1,
+    out: &mut DiagnosticSink,
+) {
+    if matches!(
+        policy.intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) && raw_span.start_1based() > 1
+    {
+        let tag_end = raw_span.start_1based().saturating_sub(1).max(1);
+        let sp_start = raw_span.start_1based();
+        let sp_end = raw_span.end_1based();
+        let next_start = sp_end.saturating_add(1);
+        let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+        let leader_span = ConstructSpan1::from_raw_1based(1, sp_end);
+        out.emit_conflict(
+            AuditConflictDto::for_chain_span(
+                chain.chain_id,
+                leader_span,
+                AuditConflictCode::MisorderedTagBeforeSignalPeptide,
+                format!(
+                    "N-terminal tag/fusion cassette (1..{tag_end}) precedes secretory signal peptide ({sp_start}..{sp_end}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I."
+                ),
+            )
+            .with_opt_typed_action(
+                ConstructSpan1::from_raw_1based(next_start, end_pos)
+                    .map(DiagnosticAction::StripSignal),
+            ),
+        );
+    }
+    emit_host_expression_incompatibility_conflict(
+        chain.chain_id,
+        leader,
+        policy,
+        Some(raw_span),
+        out,
+    );
 }
 
 pub(crate) fn append_signal_peptide_diagnostics(
@@ -849,6 +1133,15 @@ pub(crate) fn append_signal_peptide_diagnostics(
                 term_arch.policy,
                 raw_span,
                 sp_source,
+                out,
+            );
+        }
+        SignalPeptideOrderStatus::HostIncompatibleLeader { leader, raw_span } => {
+            emit_host_incompatible_leader_order_and_conflict(
+                chain,
+                term_arch.policy,
+                leader,
+                raw_span,
                 out,
             );
         }
@@ -1101,7 +1394,14 @@ fn append_zero_tm_intent_diagnostics(
                     ConstructCompartmentIntent::Membrane,
                 )),
             ),
-            ConstructCompartmentIntent::Membrane => {}
+            ConstructCompartmentIntent::Membrane => out.emit_observation(
+                AuditObservationDto::for_chain(
+                    chain.chain_id,
+                    Vec::new(),
+                    AuditObservationCode::OuterMembraneBetaBarrelDetected,
+                    "Outer-membrane transmembrane β-barrel topology detected (Wimley 2003); compatible with Membrane intent (0 α-helical TM spans expected for β-barrel OMPs; requires outer-membrane insertion or detergent/liposome refolding).".to_owned(),
+                ),
+            ),
             ConstructCompartmentIntent::Secreted => out.emit_conflict(
                 AuditConflictDto::for_chain(
                     chain.chain_id,

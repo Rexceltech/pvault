@@ -3170,29 +3170,51 @@ fn test_pool_pass2_policy_matrix() {
         },
         domain_slice_span: None,
     };
-    let (map_long, map_short, map_tag) = (
-        DomainResidueMap::contiguous(60, 140),
-        DomainResidueMap::contiguous(0, 35),
-        DomainResidueMap::contiguous(0, 50),
-    );
+    let map_long = DomainResidueMap::contiguous(60, 140);
+
+    let mut mutated_residues = residues.clone();
+    mutated_residues[50] = if mutated_residues[50] == Residue::A {
+        Residue::W
+    } else {
+        Residue::A
+    };
 
     let q_def = ConstructAuditQuery::new(&fasta);
     let ctx_def = SegmentPass2PolicyCtx {
         chain_residues: &residues[..180],
+        cargo_residues: &residues[..180],
         query: &q_def,
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
         stage1_topology_spans: None,
     };
     let mut lazy_topo = None;
-    assert_eq!(
-        initial_primary_pool_pass2_policy(&q_def, None),
-        EpistasisPoolPass2Policy::AdaptiveShallow20
-    );
-    assert_eq!(
-        initial_primary_pool_pass2_policy(&q_def, Some(&parent)),
-        EpistasisPoolPass2Policy::FullAdaptive
-    );
+    // INV-W14B-MSA-POOL-PARITY-2: plain WT parent and unmutated WT sub-slice stay on
+    // `AdaptiveShallow20`; only mutated constructs differing from `explicit_parent` escalate.
+    for (p, r, exp) in [
+        (
+            None,
+            residues.as_slice(),
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+        ),
+        (
+            Some(&parent),
+            residues.as_slice(),
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+        ),
+        (
+            Some(&parent),
+            &residues[..180],
+            EpistasisPoolPass2Policy::AdaptiveShallow20,
+        ),
+        (
+            Some(&parent),
+            mutated_residues.as_slice(),
+            EpistasisPoolPass2Policy::FullAdaptive,
+        ),
+    ] {
+        assert_eq!(initial_primary_pool_pass2_policy(&q_def, p, r), exp);
+    }
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_def, &map_long, true, &mut lazy_topo),
         EpistasisPoolPass2Policy::AdaptiveShallow20
@@ -3209,6 +3231,7 @@ fn test_pool_pass2_policy_matrix() {
     q_dms.dms_span = Some(cspan(1, 10));
     let ctx_dms = SegmentPass2PolicyCtx {
         chain_residues: &residues[..180],
+        cargo_residues: &residues[..180],
         query: &q_dms,
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
@@ -3224,14 +3247,27 @@ fn test_pool_pass2_policy_matrix() {
         EpistasisPoolPass2Policy::FullAdaptive
     );
     assert!(lazy_topo_dms.is_some());
+    assert_epistasis_segment_pass2_policy_short_tag_and_long(&residues, &fasta, &parent);
+}
 
+fn assert_epistasis_segment_pass2_policy_short_tag_and_long(
+    residues: &[Residue],
+    fasta: &str,
+    parent: &ResolvedParentChain,
+) {
+    let (map_long, map_short, map_tag) = (
+        DomainResidueMap::contiguous(60, 140),
+        DomainResidueMap::contiguous(0, 35),
+        DomainResidueMap::contiguous(0, 50),
+    );
     let mut lazy_topo_epi = None;
-    let mut q_epi = ConstructAuditQuery::new(&fasta);
+    let mut q_epi = ConstructAuditQuery::new(fasta);
     q_epi.include_epistasis = true;
     let ctx_epi = SegmentPass2PolicyCtx {
         chain_residues: &residues[..180],
+        cargo_residues: &residues[..180],
         query: &q_epi,
-        explicit_parent: Some(&parent),
+        explicit_parent: Some(parent),
         mature_bounds: Some((45, 180)),
         stage1_topology_spans: None,
     };
@@ -3289,6 +3325,7 @@ fn test_pool_pass2_interval_union_and_permutation_invariance() {
     q_epi.include_epistasis = true;
     let ctx_rep = SegmentPass2PolicyCtx {
         chain_residues: &residues,
+        cargo_residues: &residues,
         query: &q_epi,
         explicit_parent: None,
         mature_bounds: Some((0, 200)),
@@ -6057,6 +6094,7 @@ fn lane7_audit_end_to_end_reuse_parity_monomer_mutant_heterodimer_and_flags() {
                     resolved_parents: &[],
                     primary_bundles: &[],
                     per_chain_hits: &empty_hits,
+                    unrebased_cargo_cov_query: None,
                     paired_msa: None,
                     precomputed_paired: None,
                     query: &q,

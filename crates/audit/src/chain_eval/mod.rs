@@ -211,6 +211,14 @@ pub(crate) struct PrecomputedChainSpine {
     pub(super) sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration,
     pub(super) exp_pdb_cofactor_census: holo_propagate::ExpPdbCofactorCensusSummary,
     pub(super) has_shared_3d_co_complex: bool,
+    /// `true` iff Phase A resolved `pre_resolved_3d` on an aligned WT `explicit_parent` reference
+    /// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`), skipping Phase-C mutant-crystal solved promotion and
+    /// enabling Stage-2 parent-fitness 3D reuse without redundant `.p3d` lookup.
+    pub(super) is_parent_anchored_3d: bool,
+    /// `true` iff Stage-1/Stage-5 pre-novelty optimistically stripped a predicted signal peptide
+    /// (`novelty_core_spans[idx].is_some()`) before Stage 1 `PVTOPO01`/cleavage evaluated
+    /// (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`).
+    pub(super) optimistic_novelty_sp_stripped: bool,
     pub(super) monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
@@ -234,6 +242,8 @@ impl PrecomputedChainSpine {
             sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration::None,
             exp_pdb_cofactor_census: holo_propagate::ExpPdbCofactorCensusSummary::default(),
             has_shared_3d_co_complex: false,
+            is_parent_anchored_3d: false,
+            optimistic_novelty_sp_stripped: false,
             monomer_pref:
                 pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
         }
@@ -683,6 +693,7 @@ fn build_cargo_and_expressed_cleavage_options(
         } else {
             large_n_fusion_tag
         },
+        host: input.query.host,
     };
     let expressed_cleavage_opts = CleavageEvalOptions {
         sp_override: expressed_sp_override,
@@ -691,6 +702,7 @@ fn build_cargo_and_expressed_cleavage_options(
         proven_mature_disulfide_bonds: 0,
         c_tag_policy: expressed_c_tag_policy,
         large_n_fusion_tag,
+        host: input.query.host,
     };
     (cargo_cleavage_opts, expressed_cleavage_opts)
 }
@@ -1218,6 +1230,68 @@ fn clear_active_sp_cleavage_state(
     }
 }
 
+/// Stage-1 host-incompatible canonical leader SSOT guard (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`):
+/// under `Secreted | Membrane` intent with an explicit host incompatible with a detected canonical
+/// recombinant leader (`IgK` in `e_coli`, `pelB` in `mammalian`, `MFα` outside `yeast`, etc.),
+/// withholds SP cleavage (`ResolvedSignalPeptide::HostIncompatibleLeader`) while leaving
+/// `clamp_policy` intact so `CleavageEvalOptions::host` preserves `canonical_leader` metadata.
+fn apply_host_incompatible_canonical_leader_guard(
+    input: &SingleChainAuditInput<'_>,
+    clamp_policy: PredictedSpClampPolicy,
+    sp_state: &mut Stage1SpMutState<'_>,
+    topology_spans: &mut Vec<TopologySpanDto>,
+    signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
+) {
+    let Some(host) = input.query.host else {
+        return;
+    };
+    if !matches!(
+        input.query.intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) {
+        return;
+    }
+    let expressed_slice = input.expressed_chain.as_polypeptide_slice();
+    let expressed_sp_override = input.spine.pvtopo.as_ref().map_or(
+        SignalPeptideOverride::Predicted,
+        pvtopo::PvTopoSpineCache::expressed_sp_override,
+    );
+    let (localized_sp, cassette) = pvault_core::biophysics::localize_tag_aware_signal_peptide(
+        expressed_slice,
+        expressed_sp_override,
+        clamp_policy,
+        ExtremeCTagPolicy::Detect,
+    );
+    let Some(leader) = cassette
+        .canonical_leader
+        .filter(|l| l.is_incompatible_with_host(Some(host)))
+    else {
+        return;
+    };
+    let raw_span = match localized_sp {
+        pvault_core::biophysics::LocalizedSignalPeptide::NativeLeading { span } => Some(span),
+        pvault_core::biophysics::LocalizedSignalPeptide::MisorderedBehindTag {
+            sp_span, ..
+        } => Some(sp_span),
+        pvault_core::biophysics::LocalizedSignalPeptide::Absent => sp_state
+            .resolved_sp
+            .cleavage_pos()
+            .map(ConstructSpan1::prefix_to),
+    };
+    let Some(raw_span) = raw_span else {
+        return;
+    };
+    *sp_state.resolved_sp = ResolvedSignalPeptide::HostIncompatibleLeader { leader, raw_span };
+    sp_state.bio.has_signal_peptide = false;
+    topology_spans.retain(|ts| ts.kind != TopologySpanKind::SignalPeptide);
+    *signal_peptide_cleavage_pos = None;
+    if let Some(ctx) = sp_state.expressed_sp_ctx.as_mut() {
+        ctx.origin = ExpressedSpOrigin::None;
+        ctx.cleavage_pos = None;
+        ctx.topology_span = None;
+    }
+}
+
 fn apply_organelle_transit_guard(
     guard: &Stage1OrganelleSpGuardInput<'_>,
     sp_state: &mut Stage1SpMutState<'_>,
@@ -1489,26 +1563,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             annotations,
             organelle_transit_verdict,
         };
-        apply_organelle_transit_guard(
+        self.apply_stage1_post_topology_sp_guards(
             &organelle_guard,
-            &mut sp_state,
-            &mut topology_spans,
-            &mut signal_peptide_cleavage_pos,
-            &mut clamp_policy,
-        );
-        let stage1_kingdom = self.resolve_chain_taxonomic_kingdom(input, annotations);
-        apply_prokaryotic_lipobox_sp_guard(
-            input,
             initial_sp_override,
-            pvtopo::lipobox_guard_mode_for_kingdom(stage1_kingdom),
-            &mut sp_state,
-            &mut topology_spans,
-            &mut signal_peptide_cleavage_pos,
-            &mut clamp_policy,
-        );
-        self.apply_spase_i_cleavage_block_guard(
-            input,
-            annotations,
             &mut sp_state,
             &mut topology_spans,
             &mut signal_peptide_cleavage_pos,
@@ -1533,6 +1590,51 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn apply_stage1_post_topology_sp_guards(
+        self,
+        organelle_guard: &Stage1OrganelleSpGuardInput<'_>,
+        initial_sp_override: SignalPeptideOverride,
+        sp_state: &mut Stage1SpMutState<'_>,
+        topology_spans: &mut Vec<TopologySpanDto>,
+        signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
+        clamp_policy: &mut PredictedSpClampPolicy,
+    ) {
+        let input = organelle_guard.input;
+        let annotations = organelle_guard.annotations;
+        apply_organelle_transit_guard(
+            organelle_guard,
+            sp_state,
+            topology_spans,
+            signal_peptide_cleavage_pos,
+            clamp_policy,
+        );
+        let stage1_kingdom = self.resolve_chain_taxonomic_kingdom(input, annotations);
+        apply_prokaryotic_lipobox_sp_guard(
+            input,
+            initial_sp_override,
+            pvtopo::lipobox_guard_mode_for_kingdom(stage1_kingdom),
+            sp_state,
+            topology_spans,
+            signal_peptide_cleavage_pos,
+            clamp_policy,
+        );
+        apply_host_incompatible_canonical_leader_guard(
+            input,
+            *clamp_policy,
+            sp_state,
+            topology_spans,
+            signal_peptide_cleavage_pos,
+        );
+        self.apply_spase_i_cleavage_block_guard(
+            input,
+            annotations,
+            sp_state,
+            topology_spans,
+            signal_peptide_cleavage_pos,
+            clamp_policy,
+        );
+    }
+
     /// Detects von Heijne (1986) `SPase` I `(-3, -1)` cleavage disruption under `Secreted` or
     /// `Membrane` intent (`INV-W7-8`): prioritizes an unblocked WT parent / `>= 70%`-id vault
     /// homolog SP anchor (superseding cryptic `SignalP-HMM` MAP shifts such as `P00698 G18R`),
@@ -1552,6 +1654,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) || matches!(
             *sp_state.resolved_sp,
             ResolvedSignalPeptide::OrganelleTransitConflict { .. }
+                | ResolvedSignalPeptide::HostIncompatibleLeader { .. }
         ) {
             return;
         }

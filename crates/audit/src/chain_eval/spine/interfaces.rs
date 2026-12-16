@@ -1,7 +1,9 @@
 //! Quaternary 3D Inter-Chain Interface & Disulfide Mask Projection (ASU & `SE(3)` Mates).
 
 use crate::chain_eval::PrecomputedChainSpine;
-use crate::chain_eval::frames::{PreparedChainState, ResolvedTemplateCatalog};
+use crate::chain_eval::frames::{
+    ParentAnchoredTemplateTarget, PreparedChainState, ResolvedTemplateCatalog,
+};
 use crate::dto::{ConstructNoveltyStatus, SharedPdbAssemblyDto};
 use crate::projection::AtomConstructProjection;
 use crate::sibling_assembly::{
@@ -32,6 +34,8 @@ pub(crate) struct AssemblyInterfaceMaskInput<'a> {
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) template_catalog: Option<&'a ResolvedTemplateCatalog>,
     pub(crate) pass1_reuse_provenance: &'a [crate::search_seed::Stage1Pass1ReuseProvenance],
+    pub(crate) parent_anchored_targets: &'a [Option<ParentAnchoredTemplateTarget>],
+    pub(crate) novelty_core_spans: &'a [Option<pvault_core::types::ConstructSpan1>],
 }
 
 /// Borrowed coordinates, construct projection, and mutable interface + inter-chain disulfide masks

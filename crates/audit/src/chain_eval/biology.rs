@@ -232,6 +232,21 @@ impl CompartmentHintFlags {
         (self.0 & (Self::MITOCHONDRIA | Self::CHLOROPLAST | Self::PLASTID_THYLAKOID)) != 0
     }
 
+    /// Returns `true` iff curated compartment hints are strictly mitochondrial or chloroplast/plastid
+    /// with ZERO cytosolic, nuclear, secretory, ER/Golgi, lysosomal, or membrane compartment hints
+    /// (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`): cleanly separates pure-mitochondrial
+    /// proteins (`SOD2`) from dual-localized (`GPX1`, `GPX4`) and nuclear/ER (`p53`) proteins.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_strictly_organelle_only(self) -> bool {
+        let non_organelle_disqualifying_mask = Self::CYTOPLASMIC_MASK
+            | Self::NUCLEUS
+            | Self::NUCLEAR_ADJECTIVE
+            | Self::EXTRACELLULAR_MASK
+            | Self::MEMBRANE_OR_SECRETORY_ORGANELLE_MASK;
+        self.has_explicit_organelle_hint() && (self.0 & non_organelle_disqualifying_mask) == 0
+    }
+
     /// Returns `true` iff curated compartment hints indicate mitochondrial/chloroplast organelle
     /// provenance with zero oxidizing/secretory/ER/Golgi/periplasmic/outer-membrane provenance
     /// (e.g., `GPX4` `["cytoplasm", "mitochondrion"]`), gating the Secreted-intent mTP conflict
@@ -929,6 +944,14 @@ pub(crate) enum ResolvedSignalPeptide {
     /// provenance) under `Secreted` intent; ER Signal Peptidase I cleavage is suppressed and
     /// `raw_span` records the exact expressed-frame cargo presequence span.
     OrganelleTransitConflict { raw_span: ConstructSpan1 },
+    /// Canonical recombinant expression leader (`IgK`, `pelB`, `OmpA`, `gp67`, `MFα`, etc.) is
+    /// incompatible with the explicit target expression host under `Secreted | Membrane` intent
+    /// (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`); endogenous SP cleavage is withheld and the intact
+    /// uncleaved preprotein is retained.
+    HostIncompatibleLeader {
+        leader: pvault_core::biophysics::ExpressionLeaderKind,
+        raw_span: ConstructSpan1,
+    },
     /// Signal Peptidase I (`SPase` I) cleavage site is sterically/electrostatically blocked at
     /// `-1` (`P1`) or `-3` (`P3`) under von Heijne (1986) (`INV-W7-8`); SP cleavage is withheld
     /// and the intact uncleaved preprotein is retained.
@@ -964,9 +987,10 @@ impl ResolvedSignalPeptide {
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
         match self {
             Self::Active { cleavage_pos } => Some(cleavage_pos),
-            Self::Absent | Self::OrganelleTransitConflict { .. } | Self::CleavageBlocked { .. } => {
-                None
-            }
+            Self::Absent
+            | Self::OrganelleTransitConflict { .. }
+            | Self::HostIncompatibleLeader { .. }
+            | Self::CleavageBlocked { .. } => None,
         }
     }
 }

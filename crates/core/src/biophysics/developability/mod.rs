@@ -776,6 +776,9 @@ pub struct CleavageEvalOptions {
     pub proven_mature_disulfide_bonds: u16,
     pub c_tag_policy: ExtremeCTagPolicy,
     pub large_n_fusion_tag: Option<LargeFusionTagHit>,
+    /// Optional explicit target expression host governing canonical-leader cleavage eligibility
+    /// (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`).
+    pub host: Option<super::ExpressionHost>,
 }
 
 impl Default for CleavageEvalOptions {
@@ -788,6 +791,7 @@ impl Default for CleavageEvalOptions {
             proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
+            host: None,
         }
     }
 }
@@ -870,6 +874,7 @@ impl CleavageEvalOptions {
             proven_mature_disulfide_bonds: self.proven_mature_disulfide_bonds,
             c_tag_policy,
             large_n_fusion_tag,
+            host: self.host,
         }
     }
 }
@@ -896,6 +901,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
             proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
+            host: None,
         },
     )
 }
@@ -1310,12 +1316,17 @@ pub fn resolve_cleavage_bounds_with_options(
         options.predicted_sp_clamp,
         options.c_tag_policy,
     );
-    let secreted_localized_sp = if matches!(
-        intent,
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-    ) && localized_sp
-        .cleavage_end()
-        .is_some_and(|sp| seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN)
+    let host_incompatible_leader = cassette
+        .canonical_leader
+        .is_some_and(|leader| leader.is_incompatible_with_host(options.host));
+    let secreted_localized_sp = if !host_incompatible_leader
+        && matches!(
+            intent,
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+        )
+        && localized_sp
+            .cleavage_end()
+            .is_some_and(|sp| seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN)
     {
         localized_sp
     } else {
@@ -1324,12 +1335,16 @@ pub fn resolve_cleavage_bounds_with_options(
     let effective_large_n_fusion = options.large_n_fusion_tag.or_else(|| {
         super::fusion_tags::detect_blocked_builtin_fusion_site(clamped_poly, options.sp_override)
     });
-    Some(resolve_cleavage_and_core_bounds(
+    let mut bounds = resolve_cleavage_and_core_bounds(
         slice,
         cassette,
         secreted_localized_sp,
         effective_large_n_fusion,
-    ))
+    );
+    if host_incompatible_leader && bounds.mature_start == 0 {
+        bounds.core_s0 = 0;
+    }
+    Some(bounds)
 }
 
 /// Materializes [`CleavageMatureProfileDto`] in a single biophysical pass from finalized

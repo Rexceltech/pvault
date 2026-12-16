@@ -23,7 +23,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, ConstructSpan1, FrameMaskRef,
-    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqId,
+    FrameProjection, P3dChainId, PolypeptideSlice, Pos0, Residue, SeqHash64, SeqId,
 };
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::VaultLookupExt;
@@ -414,6 +414,107 @@ impl PreparedChainState {
     }
 }
 
+/// Source resolution override for a parent-anchored 3D template target
+/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ParentTemplateSourceOverride {
+    /// Explicit `.p3d` parent chain (`ResolvedParentSource::P3dTemplate`): load directly without
+    /// mutant `structural_hits` displacement.
+    DirectP3dChain(P3dChainId),
+    /// Vault-sequence or raw-sequence parent: resolve structural hits and templates strictly in
+    /// `parent_ref_chain` coordinates (`ExactWtTier::ExactWt` outranks mutant deposits).
+    VaultAnchored {
+        target_cid: Option<ClusterId>,
+        exact_anchor: Option<ExactMemberAnchor>,
+    },
+}
+
+/// Immutable per-chain parent-anchored 3D resolution target built strictly when `!seeded_from_parent`,
+/// a bound homologous `explicit_parent` aligns over `>= 75%` of `cargo_chain`, AND
+/// `cargo_chain.residues != parent.residues[aln.p_lo..=aln.p_hi]` (`>= 1` mutation or indel;
+/// `INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
+#[derive(Clone, Debug)]
+pub(crate) struct ParentAnchoredTemplateTarget {
+    pub(crate) ref_chain: ParsedFastaChain,
+    pub(crate) ref_hash: SeqHash64,
+    pub(crate) source_override: ParentTemplateSourceOverride,
+}
+
+/// Minimum glocal query coverage (`75%`) required to anchor whole-chain Stage-3 3D template
+/// selection onto an explicit mutated parent (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
+const MIN_PARENT_3D_ANCHOR_QUERY_COV_PCT: usize = 75;
+
+/// Constructs a [`ParentAnchoredTemplateTarget`] strictly when `cargo_chain` is a mutated variant
+/// (`>= 1` substitution or indel) of a homologous `explicit_parent` covering `>= 75%` of
+/// `cargo_chain` (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`). Returns `None` for exact-WT constructs,
+/// unmutated mature/sub-domain WT slices, chimeras (`< 75%`), or unrelated/non-homologous parents.
+#[must_use]
+pub(crate) fn build_parent_anchored_template_target(
+    seeded_from_parent: bool,
+    cargo_chain: &ParsedFastaChain,
+    explicit_parent: Option<&crate::dto::ResolvedParentChain>,
+) -> Option<ParentAnchoredTemplateTarget> {
+    if seeded_from_parent {
+        return None;
+    }
+    let parent = explicit_parent?;
+    let cargo_res = cargo_chain.residues.as_slice();
+    let parent_res = parent.residues.as_slice();
+    if cargo_res.len() < crate::fasta_input::MIN_PROTEIN_AUDIT_PEPTIDE_LEN
+        || parent_res.len() < crate::fasta_input::MIN_PROTEIN_AUDIT_PEPTIDE_LEN
+        || cargo_res == parent_res
+    {
+        return None;
+    }
+    if !crate::linkers_orthologs::are_sequences_homologous_blosum62(cargo_res, parent_res) {
+        return None;
+    }
+    let (aln, _) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
+        cargo_res,
+        parent_res,
+        Some(MIN_PARENT_3D_ANCHOR_QUERY_COV_PCT),
+        false,
+    )?;
+    let parent_slice = parent_res.get(aln.p_lo..=aln.p_hi)?;
+    if cargo_res == parent_slice {
+        return None;
+    }
+    let parent_source_override = match &parent.source {
+        crate::dto::ResolvedParentSource::P3dTemplate { chain_id, .. } => {
+            ParentTemplateSourceOverride::DirectP3dChain(*chain_id)
+        }
+        crate::dto::ResolvedParentSource::VaultSequence {
+            seq_id, cluster_id, ..
+        } => ParentTemplateSourceOverride::VaultAnchored {
+            target_cid: *cluster_id,
+            exact_anchor: Some(ExactMemberAnchor {
+                seq_id: *seq_id,
+                match_frame: ExactMemberMatchFrame::FullLengthVerbatim,
+                scope: crate::ExactAnchorClusterScope::InPrimaryCluster,
+            }),
+        },
+        crate::dto::ResolvedParentSource::RawSequence { .. } => {
+            ParentTemplateSourceOverride::VaultAnchored {
+                target_cid: None,
+                exact_anchor: None,
+            }
+        }
+    };
+    let parent_ref_hash = SeqHash64::compute(parent_slice);
+    let parent_ref_chain = ParsedFastaChain {
+        chain_id: cargo_chain.chain_id,
+        header: parent.label.clone(),
+        raw_header: parent.label.clone(),
+        residues: parent_slice.to_vec(),
+        termini: cargo_chain.termini,
+    };
+    Some(ParentAnchoredTemplateTarget {
+        ref_chain: parent_ref_chain,
+        ref_hash: parent_ref_hash,
+        source_override: parent_source_override,
+    })
+}
+
 /// Pre-resolved per-chain 3D template entry produced once in Phase A (`resolve_chain_template_catalog`)
 /// and shared across Stage-5 PDB novelty (`multimer_novelty.rs`) and spine construction (`spine.rs`)
 /// with zero duplicate `NeRF` decodes (`INV-W4C-TEMPLATE-CATALOG-3`).
@@ -421,6 +522,7 @@ pub(crate) struct ResolvedChainTemplateEntry {
     pub(crate) dual_track: ResolvedDualTrackTemplates,
     pub(crate) primary_exp_cid: Option<P3dChainId>,
     pub(crate) experimental_cids: Vec<P3dChainId>,
+    pub(crate) is_parent_anchored_3d: bool,
 }
 
 /// Single-pass per-chain resolved 3D template catalog shared between `surface_audit` and
@@ -431,7 +533,7 @@ pub(crate) struct ResolvedTemplateCatalog {
 }
 
 /// Cohesive inputs for Phase A single-pass [`ResolvedTemplateCatalog`] construction
-/// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`).
+/// (`INV-W4C-TEMPLATE-CATALOG-3`, `INV-SEAM-5`, `INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
 pub(crate) struct TemplateCatalogBuildInput<'a> {
     pub(crate) prepared: &'a [PreparedChainState],
     pub(crate) cargo_chains: &'a [ParsedFastaChain],
@@ -440,6 +542,7 @@ pub(crate) struct TemplateCatalogBuildInput<'a> {
     pub(crate) exact_member_anchors: &'a [Option<ExactMemberAnchor>],
     pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
     pub(crate) cluster_pin: crate::ClusterPin,
+    pub(crate) parent_anchored_targets: &'a [Option<ParentAnchoredTemplateTarget>],
 }
 
 /// Expands a cargo-frame boolean mask into a containing `eval_chain` mask of length `eval_len` at

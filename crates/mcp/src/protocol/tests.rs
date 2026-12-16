@@ -225,7 +225,31 @@ fn test_evaluate_construct_params_accepts_parent_mutations_and_polymorphic_targe
     );
     assert_eq!(
         eval_with_parent.resolve_dna_input_mode(),
-        pvault_core::dna::DnaInputMode::LongestOrf
+        pvault_core::dna::DnaInputMode::Frame1
+    );
+
+    // Wave 14B (`INV-W14B-DNA-FAIL-CLOSED-6`): 2-chain mixed valid + malformed DNA fails closed
+    // before routing in `resolve_sequence_with_dna`.
+    let mixed_params: EvaluateConstructParams = serde_json::from_value(json!({
+        "sequence": format!(
+            ">OkChain\nATG{}TAA\n>BadChain\nATG{}TAG{}TAA",
+            "GCT".repeat(15),
+            "GCT".repeat(7),
+            "GGC".repeat(15)
+        ),
+        "translate_dna": true
+    }))
+    .expect("mixed params");
+    let mixed_err = mixed_params
+        .resolve_sequence_with_dna(
+            pvault_core::dna::DnaInputMode::Frame1,
+            pvault_core::dna::DnaTranslTable::Standard1,
+        )
+        .expect_err("2-chain mixed DNA must fail closed in MCP resolve_sequence_with_dna")
+        .to_string();
+    assert!(
+        mixed_err.contains("BadChain") && mixed_err.contains("premature internal stop"),
+        "expected BadChain premature stop error, got: {mixed_err}"
     );
 
     // Polymorphic McpTargetId works on all 4 target slots (integer or string)

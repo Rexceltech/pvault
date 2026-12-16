@@ -95,9 +95,9 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         ("pvault_evaluate_construct", "cluster_id" | "family_name") => {
             Some("use 'cluster' instead (accepts integer cluster_id or family name)")
         }
-        ("pvault_evaluate_construct", "dna_input_mode") => {
-            Some("use 'translate_dna: true' for longest_orf translation (or CLI/REST for frame1)")
-        }
+        ("pvault_evaluate_construct", "dna_input_mode") => Some(
+            "use 'translate_dna: true' for strict frame1 CDS translation (or CLI/REST for longest_orf)",
+        ),
         ("pvault_evaluate_construct", "include_rescue") => Some(
             "removed across all surfaces; use factual surface_audit, dms_window, and batch ranking instead",
         ),
@@ -800,7 +800,7 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Translate coding DNA via longest ORF.")
+        schemars(description = "Translate strict frame +1 coding DNA (fail-closed).")
     )]
     pub translate_dna: bool,
     #[serde(default)]
@@ -830,21 +830,23 @@ impl EvaluateConstructParams {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    /// Maps `translate_dna` bool onto [`pvault_core::dna::DnaInputMode`].
+    /// Maps `translate_dna` bool onto [`pvault_core::dna::DnaInputMode`]
+    /// (`INV-W14B-DNA-FAIL-CLOSED-6`: strict fail-closed bare-CDS frame +1 validation).
     #[inline]
     #[must_use]
     pub const fn resolve_dna_input_mode(&self) -> pvault_core::dna::DnaInputMode {
         if self.translate_dna {
-            pvault_core::dna::DnaInputMode::LongestOrf
+            pvault_core::dna::DnaInputMode::Frame1
         } else {
             pvault_core::dna::DnaInputMode::Off
         }
     }
 
     /// Validates and parses `sequence` ONCE with pre-residue DNA support (`INV-DNA-PRE-RESIDUE-STAGE-3`,
-    /// `INV-AUDIT-ADT-TRUST-4`), returning `("", None)` when omitted or `(trimmed_raw, Some(parsed))`
-    /// when valid. Surfaces the exact Stage-0 validation conflict when parsing yields zero chains
-    /// instead of swallowing it into a generic fallback message.
+    /// `INV-AUDIT-ADT-TRUST-4`, `INV-W14B-DNA-FAIL-CLOSED-6`), returning `("", None)` when omitted
+    /// or `(trimmed_raw, Some(parsed))` when valid. Fails closed immediately on ANY explicit-DNA
+    /// Stage-0 rejection (even in multi-chain inputs where an earlier chain succeeded) strictly
+    /// prior to multi-vault Syncmer routing.
     pub fn resolve_sequence_with_dna(
         &self,
         dna_mode: pvault_core::dna::DnaInputMode,
@@ -860,6 +862,9 @@ impl EvaluateConstructParams {
         };
         let parsed =
             pvault_audit::parse_audit_chains_tolerant_with_dna(raw, dna_mode, transl_table);
+        if let Some(ref dna_err) = parsed.dna_fail_closed_error {
+            anyhow::bail!("{dna_err}");
+        }
         if parsed.chains.is_empty() {
             if let Some(conflict) = parsed.conflicts.first() {
                 anyhow::bail!("{}", conflict.message);

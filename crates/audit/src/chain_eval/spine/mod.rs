@@ -7,12 +7,34 @@ mod tm_3d_bayes;
 mod tm_homolog;
 mod tm_slab;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-struct SpineClassKey {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpineClassKey {
+    pub(crate) chain_kind: EvaluatedChainKind,
+    pub(crate) cassette_strip_kind: CassetteStripKind,
+    pub(crate) cargo_offset_in_eval: u16,
+    pub(crate) target_cid: Option<ClusterId>,
+    pub(crate) parent_ref_hash: Option<pvault_core::types::SeqHash64>,
+}
+
+fn build_spine_class_key(
+    asm_input: &AssemblyInterfaceMaskInput<'_>,
+    idx: usize,
     chain_kind: EvaluatedChainKind,
-    cassette_strip_kind: CassetteStripKind,
-    cargo_offset_in_eval: u16,
+    valid: &crate::ValidPreparedChain,
     target_cid: Option<ClusterId>,
+) -> SpineClassKey {
+    let parent_ref_hash = asm_input
+        .parent_anchored_targets
+        .get(idx)
+        .and_then(Option::as_ref)
+        .map(|t| t.ref_hash);
+    SpineClassKey {
+        chain_kind,
+        cassette_strip_kind: valid.cassette_strip_kind,
+        cargo_offset_in_eval: valid.cargo_offset_in_eval,
+        target_cid,
+        parent_ref_hash,
+    }
 }
 
 /// Output of [`crate::AuditSvc::precompute_chain_spines`] bundling per-chain 3D spines with the
@@ -90,6 +112,8 @@ struct FreshChainSpineBuildSpec<'a> {
     structural_hits: &'a [P3dStructuralSearchHitDto],
     catalog_entry: Option<&'a ResolvedChainTemplateEntry>,
     solved_targets: &'a [SolvedTemplatePromotionTarget],
+    is_parent_anchored_3d: bool,
+    optimistic_novelty_sp_stripped: bool,
     monomer_pref: pvault_query::service::structure3d::MonomerAssemblyPreference,
 }
 
@@ -190,7 +214,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .entry(arc.chain_id())
                 .or_insert_with(|| std::sync::Arc::clone(arc));
         }
-        self.reconcile_solved_primary_template(spec, &mut resolved, p3d_cache);
+        if !spec.is_parent_anchored_3d {
+            self.reconcile_solved_primary_template(spec, &mut resolved, p3d_cache);
+        }
         resolved
     }
 
@@ -318,6 +344,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             sibling_apo_corroboration: holo.sibling_apo_corroboration,
             exp_pdb_cofactor_census: holo.exp_pdb_cofactor_census,
             has_shared_3d_co_complex: false,
+            is_parent_anchored_3d: spec.is_parent_anchored_3d,
+            optimistic_novelty_sp_stripped: spec.optimistic_novelty_sp_stripped,
             monomer_pref: spec.monomer_pref,
         }
     }
@@ -406,12 +434,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .first()
                         .map(|h| h.cluster_id)
                 });
-                let key = SpineClassKey {
-                    chain_kind,
-                    cassette_strip_kind: valid.cassette_strip_kind,
-                    cargo_offset_in_eval: valid.cargo_offset_in_eval,
-                    target_cid,
-                };
+                let key = build_spine_class_key(asm_input, idx, chain_kind, valid, target_cid);
                 if let Some(donor_idx) =
                     find_reusable_spine_donor(&class_built, asm_input.prepared, key, valid)
                     && let Some(donor) = spine_slots[donor_idx].as_ref()
@@ -423,6 +446,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .template_catalog
                     .and_then(|cat| cat.entries.get(idx))
                     .and_then(Option::as_ref);
+                let is_parent_anchored_3d = key.parent_ref_hash.is_some()
+                    || catalog_entry.is_some_and(|e| e.is_parent_anchored_3d);
+                let optimistic_novelty_sp_stripped = asm_input
+                    .novelty_core_spans
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .is_some();
                 let leading_trim = if !class.is_multi_copy() && valid.n_p1_prime_scar.is_present() {
                     pvault_query::service::colabfold::NeoNTermTrimProbe::TrimLeading1Aa
                 } else {
@@ -450,6 +481,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         structural_hits: asm_input.per_chain_hits.hits_for_chain(idx),
                         catalog_entry,
                         solved_targets: &class_solved_targets,
+                        is_parent_anchored_3d,
+                        optimistic_novelty_sp_stripped,
                         monomer_pref: monomer_pref_for_chain_post_stage5(asm_input, idx),
                     },
                     &mut p3d_cache,
@@ -459,17 +492,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
         }
 
-        let mut spines: Vec<PrecomputedChainSpine> = spine_slots
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| {
-                s.unwrap_or_else(|| {
-                    PrecomputedChainSpine::empty_short_circuit(
-                        asm_input.prepared[i].eval_chain().residues.len(),
-                    )
-                })
-            })
-            .collect();
+        let mut spines = materialize_spine_slots(spine_slots, asm_input.prepared);
         let covalent_disulfide_edges = self.finalize_spine_quaternary_and_coiled_coil_masks(
             asm_input,
             &mut spines,
@@ -480,4 +503,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             covalent_disulfide_edges,
         }
     }
+}
+
+fn materialize_spine_slots(
+    spine_slots: Vec<Option<PrecomputedChainSpine>>,
+    prepared: &[crate::PreparedChainState],
+) -> Vec<PrecomputedChainSpine> {
+    spine_slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.unwrap_or_else(|| {
+                PrecomputedChainSpine::empty_short_circuit(prepared[i].eval_chain().residues.len())
+            })
+        })
+        .collect()
 }

@@ -615,16 +615,13 @@ fn wave11_dna_5p_truncation_gtg_hint_and_intervening_stop_negative() {
     let mut q_mamm = ConstructAuditQuery::new(&dna);
     q_mamm.dna_input_mode = DnaInputMode::LongestOrf;
     q_mamm.host = Some(ExpressionHost::Mammalian);
-    let rep_mamm = svc.audit_construct(&q_mamm).expect("audit mammalian dna");
-    let obs = rep_mamm
-        .observations
-        .iter()
-        .find(|o| o.code == AuditObservationCode::PartialDnaOrfCoverage)
-        .expect("5'-upstream >=30bp & >=10% must emit PARTIAL_DNA_ORF_COVERAGE");
+    let err_mamm = svc
+        .audit_construct(&q_mamm)
+        .expect_err("Wave 14B: prokaryotic GTG start under Mammalian (Standard1) must fail closed")
+        .to_string();
     assert!(
-        obs.message.contains("GTG") && obs.message.contains("host=\"e_coli\""),
-        "expected skipped GTG + e_coli hint, got: {}",
-        obs.message
+        err_mamm.contains("GTG") && err_mamm.contains("host=\"e_coli\""),
+        "expected fail-closed GTG + e_coli hint, got: {err_mamm}"
     );
 
     // Under EColi (Bacterial11), GTG IS the start codon -> 0 bp discarded upstream -> no 5' warning.
@@ -685,6 +682,7 @@ fn wave11_cleaved_pdb_novelty_subject_binding_and_interior_sse_deletion() {
             resolution_angstroms: Some(1.9),
         }],
         resolved_assembly_chains: BTreeMap::new(),
+        unrebased_cargo_cov_query: BTreeMap::new(),
         paralog_competitions: Vec::new(),
         homolog_denom_clause: None,
     };
@@ -732,6 +730,7 @@ fn wave11_cleaved_pdb_novelty_subject_binding_and_interior_sse_deletion() {
             resolution_angstroms: Some(1.9),
         }],
         resolved_assembly_chains: BTreeMap::new(),
+        unrebased_cargo_cov_query: BTreeMap::new(),
         paralog_competitions: Vec::new(),
         homolog_denom_clause: None,
     };

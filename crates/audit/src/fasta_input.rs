@@ -141,6 +141,10 @@ pub struct TolerantParsedChains {
     pub conflicts: Vec<AuditConflictDto>,
     pub observations: Vec<AuditObservationDto>,
     pub dna_translations: Vec<ChainDnaTranslationRecord>,
+    /// First fail-closed DNA error encountered under `dna_input_mode != Off`
+    /// (`INV-W14B-DNA-FAIL-CLOSED-6`). Checked strictly prior to `materialize_query_mutations`,
+    /// `seed_or_bail_on_empty_chains`, and MCP multi-vault Syncmer routing.
+    pub dna_fail_closed_error: Option<String>,
     pub(crate) chain_ingress: Vec<ChainIngressClass>,
     pub(crate) coord_maps: Vec<RawToExpressedCoordMap>,
 }
@@ -151,6 +155,7 @@ impl TolerantParsedChains {
         coord_maps: Vec<RawToExpressedCoordMap>,
         findings: &[InputValidationFinding],
         dna_translations: Vec<ChainDnaTranslationRecord>,
+        dna_fail_closed_error: Option<String>,
     ) -> Self {
         let mut chain_ingress = vec![ChainIngressClass::ValidProtein; chains.len()];
         for finding in findings {
@@ -173,6 +178,7 @@ impl TolerantParsedChains {
             conflicts,
             observations,
             dna_translations,
+            dna_fail_closed_error,
             chain_ingress,
             coord_maps,
         }
@@ -349,11 +355,13 @@ enum ParsedNumberedLine<'a> {
         body_aa_count: usize,
         has_interior_digit_tok: bool,
         body_uniform_block: bool,
+        internal_ws_chars: usize,
     },
 }
 
 fn classify_numbered_line(line: &str) -> Option<ParsedNumberedLine<'_>> {
-    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    let trimmed = line.trim();
+    let tokens: Vec<&str> = trimmed.split_ascii_whitespace().collect();
     if tokens.is_empty() {
         return None;
     }
@@ -362,6 +370,11 @@ fn classify_numbered_line(line: &str) -> Option<ParsedNumberedLine<'_>> {
             token_count: tokens.len(),
         });
     }
+    let internal_ws_chars = if tokens.len() >= 2 {
+        trimmed.bytes().filter(u8::is_ascii_whitespace).count()
+    } else {
+        0
+    };
     let mut start = 0usize;
     let mut end = tokens.len();
     let lead_idx = if end >= 2 {
@@ -396,6 +409,7 @@ fn classify_numbered_line(line: &str) -> Option<ParsedNumberedLine<'_>> {
         body_aa_count,
         has_interior_digit_tok,
         body_uniform_block,
+        internal_ws_chars,
     })
 }
 
@@ -848,6 +862,45 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     )
 }
 
+struct AuditRecordIntakeState<'a> {
+    residue_budget_truncated: &'a mut bool,
+    dna_translations: &'a mut Vec<ChainDnaTranslationRecord>,
+    dna_fail_closed_error: &'a mut Option<String>,
+    findings: &'a mut Vec<InputValidationFinding>,
+}
+
+fn resolve_audit_record_intake(
+    dna_outcome: DnaIntakeOutcome,
+    idx: usize,
+    next_chain_id: u32,
+    record: &RawAuditChainRecord,
+    dna_mode: pvault_core::dna::DnaInputMode,
+    rem: usize,
+    state: &mut AuditRecordIntakeState<'_>,
+) -> Option<(Vec<Residue>, RawToExpressedCoordMap, PendingChainAnomalies)> {
+    match dna_outcome {
+        DnaIntakeOutcome::Translated(tr) => {
+            let (meta, rec, res, cmap) = decompose_translated_dna_orf(next_chain_id, dna_mode, tr);
+            state.dna_translations.push(rec);
+            Some((res, cmap, PendingChainAnomalies::TranslatedDna(meta)))
+        }
+        DnaIntakeOutcome::RejectedFailClosed(err_msg) => {
+            if state.dna_fail_closed_error.is_none() {
+                *state.dna_fail_closed_error = Some(err_msg);
+            }
+            None
+        }
+        DnaIntakeOutcome::ProteinModeOff => parse_single_audit_chain_record(
+            idx,
+            record,
+            rem,
+            state.residue_budget_truncated,
+            state.findings,
+        )
+        .map(|(res, cmap, stats)| (res, cmap, PendingChainAnomalies::Protein(stats))),
+    }
+}
+
 /// Tolerantly parses multi-chain FASTA / raw sequences with an optional pre-residue DNA
 /// ORF/Frame1 translation stage executing **prior to** `Residue::from_ascii` mapping and the
 /// `MAX_AUDIT_RESIDUES = 16,384 aa` protein cap (`INV-DNA-PRE-RESIDUE-STAGE-3`).
@@ -866,6 +919,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
             Vec::new(),
             &[InputValidationFinding::EmptyAuditInput],
             Vec::new(),
+            None,
         );
     }
 
@@ -876,6 +930,7 @@ pub fn parse_audit_chains_tolerant_with_dna(
     let mut coord_maps: Vec<RawToExpressedCoordMap> = Vec::new();
     let mut findings: Vec<InputValidationFinding> = Vec::new();
     let mut dna_translations = Vec::new();
+    let mut dna_fail_closed_error: Option<String> = None;
     let mut total_residues = 0usize;
     let mut remaining_dna_bp = MAX_DNA_INPUT_TOTAL_BP;
     let mut residue_budget_truncated = false;
@@ -901,23 +956,20 @@ pub fn parse_audit_chains_tolerant_with_dna(
             &mut remaining_dna_bp,
             &mut findings,
         );
-        let Some((mut residues, mut coord_map, pending_anomalies)) = (match dna_outcome {
-            DnaIntakeOutcome::Translated(tr) => {
-                let (meta, rec, res, cmap) =
-                    decompose_translated_dna_orf(next_chain_id, dna_mode, tr);
-                dna_translations.push(rec);
-                Some((res, cmap, PendingChainAnomalies::TranslatedDna(meta)))
-            }
-            DnaIntakeOutcome::RejectedFailClosed => None,
-            DnaIntakeOutcome::ProteinModeOff => parse_single_audit_chain_record(
-                idx,
-                &record,
-                rem,
-                &mut residue_budget_truncated,
-                &mut findings,
-            )
-            .map(|(res, cmap, stats)| (res, cmap, PendingChainAnomalies::Protein(stats))),
-        }) else {
+        let Some((mut residues, mut coord_map, pending_anomalies)) = resolve_audit_record_intake(
+            dna_outcome,
+            idx,
+            next_chain_id,
+            &record,
+            dna_mode,
+            rem,
+            &mut AuditRecordIntakeState {
+                residue_budget_truncated: &mut residue_budget_truncated,
+                dna_translations: &mut dna_translations,
+                dna_fail_closed_error: &mut dna_fail_closed_error,
+                findings: &mut findings,
+            },
+        ) else {
             continue;
         };
         if residues.len() > rem {
@@ -951,7 +1003,13 @@ pub fn parse_audit_chains_tolerant_with_dna(
     );
     append_truncation_findings(raw_chain_count, residue_budget_truncated, &mut findings);
 
-    TolerantParsedChains::from_parts(chains, coord_maps, &findings, dna_translations)
+    TolerantParsedChains::from_parts(
+        chains,
+        coord_maps,
+        &findings,
+        dna_translations,
+        dna_fail_closed_error,
+    )
 }
 
 /// Closed pre-residue DNA intake outcome (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-DNA-FAIL-CLOSED-1`).
@@ -1044,9 +1102,9 @@ enum DnaIntakeOutcome {
     ProteinModeOff,
     /// Valid DNA translated into protein residues and structured translation metadata.
     Translated(pvault_core::dna::TranslatedDnaOrf),
-    /// Explicit DNA mode rejected invalid input with a complex-scoped (`chain_id: None`)
-    /// `INVALID_SEQUENCE_INPUT` diagnostic; caller MUST skip this record without falling back.
-    RejectedFailClosed,
+    /// Explicit DNA mode rejected invalid input with a crisp, actionable fail-closed error
+    /// message (`INV-W14B-DNA-FAIL-CLOSED-6`); caller MUST abort immediately without falling back.
+    RejectedFailClosed(String),
 }
 
 /// Minimum cleaned nucleotide length (`15 bp` = 5 codons) above which 1- or 2-base low-entropy
@@ -1087,13 +1145,20 @@ fn push_dna_fail_closed_finding(
     dna_mode: pvault_core::dna::DnaInputMode,
     reason: impl Into<String>,
     findings: &mut Vec<InputValidationFinding>,
-) {
+) -> String {
+    let reason = reason.into();
+    let full_error = format!(
+        "Explicit DNA input mode ('{}') rejected input segment #{} ('{hdr}'): {reason}",
+        dna_mode.as_str(),
+        raw_record_idx + 1,
+    );
     findings.push(InputValidationFinding::ExplicitDnaRejected {
         raw_record_idx,
         header: hdr.to_owned(),
         dna_mode,
-        reason: reason.into(),
+        reason,
     });
+    full_error
 }
 
 fn validate_and_clean_explicit_dna(
@@ -1102,7 +1167,7 @@ fn validate_and_clean_explicit_dna(
     dna_mode: pvault_core::dna::DnaInputMode,
     remaining_dna_bp: usize,
     findings: &mut Vec<InputValidationFinding>,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     if let Some(rejection) = classify_invalid_sequence_input(
         &record.raw_seq,
         Some(record.syntax),
@@ -1115,46 +1180,55 @@ fn validate_and_clean_explicit_dna(
             RawInputAlphabet::Nucleotide,
             findings,
         );
-        return None;
+        let preview: String = pvault_core::epistasis::trim_bom_and_whitespace(&record.raw_seq)
+            .chars()
+            .take(64)
+            .collect();
+        let reason = invalid_sequence_input_reason(rejection, RawInputAlphabet::Nucleotide);
+        return Err(format!(
+            "Explicit DNA input mode ('{}') rejected input segment #{} ('{preview}'): {reason}.",
+            dna_mode.as_str(),
+            raw_record_idx + 1,
+        ));
     }
     if remaining_dna_bp < 3 {
-        push_dna_fail_closed_finding(
+        let err = push_dna_fail_closed_finding(
             raw_record_idx,
             record.header.as_str(),
             dna_mode,
             "construct DNA base-pair intake budget (262,144 bp) was exhausted before this chain.",
             findings,
         );
-        return None;
+        return Err(err);
     }
 
     let bp_cap = MAX_DNA_INPUT_BP_PER_CHAIN.min(remaining_dna_bp);
     let cleaned_input = pvault_core::dna::clean_nucleotide_bases(&record.raw_seq, bp_cap);
     if cleaned_input.had_non_iupac {
-        push_dna_fail_closed_finding(
+        let err = push_dna_fail_closed_finding(
             raw_record_idx,
             record.header.as_str(),
             dna_mode,
             "input contains non-IUPAC nucleotide characters (e.g. protein amino-acid letters E/F/I/L/P/Q); refusing implicit protein fallback.",
             findings,
         );
-        return None;
+        return Err(err);
     }
     if cleaned_input.bases.len() < 3 || !cleaned_input.saw_canonical_acgtu {
-        push_dna_fail_closed_finding(
+        let err = push_dna_fail_closed_finding(
             raw_record_idx,
             record.header.as_str(),
             dna_mode,
             "input contains fewer than 3 canonical DNA/RNA bases (A/C/G/T/U).",
             findings,
         );
-        return None;
+        return Err(err);
     }
     let cleaned = cleaned_input.bases;
     if cleaned.len() >= MIN_DNA_ENTROPY_GATE_BP {
         let entropy = dna_shannon_entropy_bits(&cleaned);
         if entropy <= 1.0 {
-            push_dna_fail_closed_finding(
+            let err = push_dna_fail_closed_finding(
                 raw_record_idx,
                 record.header.as_str(),
                 dna_mode,
@@ -1164,10 +1238,10 @@ fn validate_and_clean_explicit_dna(
                 ),
                 findings,
             );
-            return None;
+            return Err(err);
         }
     }
-    Some(cleaned)
+    Ok(cleaned)
 }
 
 #[inline]
@@ -1182,7 +1256,8 @@ const fn is_excessively_ambiguous(
             && canonical_count < MIN_CANONICAL_RESIDUES_WHEN_AMBIGUOUS)
 }
 
-/// Pre-residue DNA detection and ORF/Frame1 translation stage (`INV-DNA-PRE-RESIDUE-STAGE-3`).
+/// Pre-residue DNA detection and fail-closed strict CDS / Longest-ORF translation stage
+/// (`INV-DNA-PRE-RESIDUE-STAGE-3`, `INV-W14B-DNA-FAIL-CLOSED-6`).
 fn try_translate_raw_record_as_dna(
     raw_record_idx: usize,
     record: &RawAuditChainRecord,
@@ -1191,47 +1266,44 @@ fn try_translate_raw_record_as_dna(
     remaining_dna_bp: &mut usize,
     findings: &mut Vec<InputValidationFinding>,
 ) -> DnaIntakeOutcome {
-    use pvault_core::dna::{DnaInputMode, translate_frame1, translate_longest_orf};
+    use pvault_core::dna::{
+        DnaInputMode, translate_fail_closed_longest_orf, translate_strict_frame1_cds,
+    };
 
     let is_frame1 = match dna_mode {
         DnaInputMode::Off => return DnaIntakeOutcome::ProteinModeOff,
         DnaInputMode::Frame1 => true,
         DnaInputMode::LongestOrf => false,
     };
-    let Some(cleaned) = validate_and_clean_explicit_dna(
+    let cleaned = match validate_and_clean_explicit_dna(
         raw_record_idx,
         record,
         dna_mode,
         *remaining_dna_bp,
         findings,
-    ) else {
-        return DnaIntakeOutcome::RejectedFailClosed;
+    ) {
+        Ok(c) => c,
+        Err(err) => return DnaIntakeOutcome::RejectedFailClosed(err),
     };
 
-    let translated = if is_frame1 {
-        let Some(orf) = translate_frame1(&cleaned, transl_table) else {
-            push_dna_fail_closed_finding(
-                raw_record_idx,
-                record.header.as_str(),
-                dna_mode,
-                "Frame +1 translation produced zero sense amino-acid codons (all stop codons).",
-                findings,
-            );
-            return DnaIntakeOutcome::RejectedFailClosed;
-        };
-        orf
+    let translated_res = if is_frame1 {
+        translate_strict_frame1_cds(&cleaned, transl_table)
     } else {
-        let Some(orf) = translate_longest_orf(&cleaned, transl_table) else {
-            push_dna_fail_closed_finding(
+        translate_fail_closed_longest_orf(&cleaned, transl_table)
+    };
+    let translated = match translated_res {
+        Ok(orf) => orf,
+        Err(strict_err) => {
+            let reason = format!("Chain '{}': {}", record.header, strict_err.format_message());
+            let err = push_dna_fail_closed_finding(
                 raw_record_idx,
                 record.header.as_str(),
                 dna_mode,
-                "no valid start-initiated open reading frame (ORF) was found across all 6 reading frames.",
+                reason,
                 findings,
             );
-            return DnaIntakeOutcome::RejectedFailClosed;
-        };
-        orf
+            return DnaIntakeOutcome::RejectedFailClosed(err);
+        }
     };
 
     *remaining_dna_bp = remaining_dna_bp.saturating_sub(cleaned.len());
@@ -1507,6 +1579,7 @@ struct ParsedChainAnomalyStats {
     invalid_char_samples: [u32; 4],
     invalid_char_sample_len: usize,
     formatting_line_number_tokens: usize,
+    internal_whitespace_chars: usize,
     fasta_colon_chars: usize,
     gap_chars: usize,
     internal_stop_count: usize,
@@ -1528,6 +1601,7 @@ impl ParsedChainAnomalyStats {
             invalid_char_samples: [0; 4],
             invalid_char_sample_len: 0,
             formatting_line_number_tokens: 0,
+            internal_whitespace_chars: 0,
             fasta_colon_chars: 0,
             gap_chars: 0,
             internal_stop_count: 0,
@@ -1935,6 +2009,13 @@ fn append_parsed_chain_formatting_anomalies(
             token_count: stats.formatting_line_number_tokens,
         });
     }
+    if stats.internal_whitespace_chars > 0 {
+        findings.push(InputValidationFinding::InternalWhitespaceStripped {
+            chain_id: chain_id_1based,
+            header: hdr.to_owned(),
+            whitespace_chars: stats.internal_whitespace_chars,
+        });
+    }
 }
 
 pub(crate) fn invalid_sequence_input_reason(
@@ -2137,6 +2218,7 @@ fn parse_single_audit_chain_record(
                 trail_idx,
                 body_tokens,
                 all_tokens,
+                internal_ws_chars,
                 ..
             } => {
                 let use_lead = strip_leads && lead_idx.is_some();
@@ -2156,6 +2238,9 @@ fn parse_single_audit_chain_record(
                         acc.parse_token(tok);
                     }
                 } else {
+                    if *internal_ws_chars > 0 {
+                        acc.stats.internal_whitespace_chars += *internal_ws_chars;
+                    }
                     for &tok in all_tokens {
                         acc.parse_token(tok);
                     }

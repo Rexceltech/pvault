@@ -1529,6 +1529,7 @@ fn wave4c_req3_end_to_end_sp_precursor_secreted_vs_cytosolic() {
         crate::resolve_cargo_novelty_target_core_span(
             &precursor_chain,
             ConstructCompartmentIntent::Secreted,
+            None,
         ),
         Some(ConstructSpan1::from_raw_1based(25, 110).expect("25..=110"))
     );
@@ -1536,6 +1537,7 @@ fn wave4c_req3_end_to_end_sp_precursor_secreted_vs_cytosolic() {
         crate::resolve_cargo_novelty_target_core_span(
             &precursor_chain,
             ConstructCompartmentIntent::Cytosolic,
+            None,
         ),
         None
     );

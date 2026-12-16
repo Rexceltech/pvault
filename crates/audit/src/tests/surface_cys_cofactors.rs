@@ -533,14 +533,15 @@ fn build_test_dag1_chain_dto_with_motifs(
     dto.cluster_id = Some(1);
     dto.neff = Some(64.0);
     dto.homolog_count = 120;
-    dto.evidence_coverage = EvidenceCoverageDto::from_chain_parts(
-        120,
-        Some(64.0),
-        !dto.domains.is_empty(),
-        None,
-        None,
-        false,
-    );
+    dto.evidence_coverage =
+        EvidenceCoverageDto::from_input(crate::dto::ChainEvidenceCoverageInput {
+            homolog_count: 120,
+            neff: Some(64.0),
+            domain_count: dto.domains.len(),
+            template_coverage_pct: None,
+            template_target_coverage_pct: None,
+            structure_3d_constraint: crate::dto::Structure3dCoverageConstraint::Unconstrained,
+        });
     dto.liability_motifs = dag1_motifs
         .liability_motifs
         .iter()
@@ -1851,7 +1852,7 @@ fn test_wave_a1_unanchored_delta_e_scoping_impossible_site_and_x_centroid_parity
 
 // --- CAID2 / 3D IDR, Holo Propagation, Small-Molecule Ligands, GSH & 4Fe-4S ---
 
-fn compact_bundle_atoms(residues: &[Residue]) -> Vec<BackboneResidueAtoms> {
+pub(super) fn compact_bundle_atoms(residues: &[Residue]) -> Vec<BackboneResidueAtoms> {
     let pi = std::f32::consts::PI;
     let mut atoms = synthesize_ideal_backbone(
         residues,

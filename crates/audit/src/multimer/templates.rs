@@ -46,16 +46,27 @@ pub(crate) struct NoveltyCatalogUnionInput<'a> {
     pub(crate) novelty_core_spans: &'a [Option<pvault_core::types::ConstructSpan1>],
 }
 
+/// Cohesive read-only input bundle for [`AuditSvc::augment_multimer_hits_with_cluster_pdb_intersection`].
+pub(crate) struct MultimerClusterPdbAugmentInput<'a> {
+    pub(crate) p3d: &'a StructureVaultReader<LocalP3dMmapStorage>,
+    pub(crate) prepared: &'a [crate::chain_eval::PreparedChainState],
+    pub(crate) chains: &'a [ParsedFastaChain],
+    pub(crate) primary_clusters: &'a ChainClusterHitCsr,
+    pub(crate) novelty_core_spans: &'a [Option<pvault_core::types::ConstructSpan1>],
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn augment_multimer_hits_with_cluster_pdb_intersection(
         self,
-        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        prepared: &[crate::chain_eval::PreparedChainState],
-        chains: &[ParsedFastaChain],
-        primary_clusters: &ChainClusterHitCsr,
-        novelty_core_spans: &[Option<pvault_core::types::ConstructSpan1>],
+        input: &MultimerClusterPdbAugmentInput<'_>,
         per_chain_hits: &mut ChainStructuralHitCsr,
+        unrebased_cargo_cov_query: &mut BTreeMap<(u32, P3dChainId), u8>,
     ) {
+        let p3d = input.p3d;
+        let prepared = input.prepared;
+        let chains = input.chains;
+        let primary_clusters = input.primary_clusters;
+        let novelty_core_spans = input.novelty_core_spans;
         let valid_indices: Vec<usize> = (0..chains.len().min(prepared.len()))
             .filter(|&idx| prepared[idx].is_full_protein())
             .collect();
@@ -129,6 +140,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &proposed_cids,
             novelty_core_spans,
             per_chain_hits,
+            unrebased_cargo_cov_query,
         );
     }
 
@@ -144,6 +156,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ///   `cid`s, merges into `per_chain_hits`, and boosts shared quaternary hits.
     pub(crate) fn union_resolved_template_catalog_into_novelty_hits(
         input: &NoveltyCatalogUnionInput<'_>,
+        unrebased_cargo_cov_query: &mut BTreeMap<(u32, P3dChainId), u8>,
     ) -> Option<ChainStructuralHitCsr> {
         let valid_indices: Vec<usize> = (0..input.cargo_chains.len().min(input.prepared.len()))
             .filter(|&idx| {
@@ -155,9 +168,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return None;
         }
         if valid_indices.len() == 1 {
-            return union_monomer_catalog_hits(input, valid_indices[0]);
+            return union_monomer_catalog_hits(input, valid_indices[0], unrebased_cargo_cov_query);
         }
-        union_multimer_catalog_hits(input, &valid_indices)
+        union_multimer_catalog_hits(input, &valid_indices, unrebased_cargo_cov_query)
     }
 }
 
@@ -567,6 +580,7 @@ pub(crate) fn is_solved_experimental_hit(
 fn union_monomer_catalog_hits(
     input: &NoveltyCatalogUnionInput<'_>,
     chain_idx: usize,
+    unrebased_cargo_cov_query: &mut BTreeMap<(u32, P3dChainId), u8>,
 ) -> Option<ChainStructuralHitCsr> {
     let p3d = input.p3d;
     let tax_opt = input.tax_opt;
@@ -601,6 +615,7 @@ fn union_monomer_catalog_hits(
             .into_iter()
             .filter(passes_template_hit_gate)
             .collect();
+        crate::record_unrebased_cargo_cov_query(unrebased_cargo_cov_query, chain_idx, &prim_hits);
         if let Some(core_span) = core_span_opt {
             crate::rebase_structural_hits_cov_query_to_core_span(&mut prim_hits, core_span);
         }
@@ -628,6 +643,11 @@ fn union_monomer_catalog_hits(
                 .into_iter()
                 .filter(passes_template_hit_gate)
                 .collect();
+            crate::record_unrebased_cargo_cov_query(
+                unrebased_cargo_cov_query,
+                chain_idx,
+                &sec_hits,
+            );
             if let Some(core_span) = core_span_opt {
                 crate::rebase_structural_hits_cov_query_to_core_span(&mut sec_hits, core_span);
             }
@@ -867,6 +887,7 @@ fn build_multimer_catalog_proposals(
 fn union_multimer_catalog_hits(
     input: &NoveltyCatalogUnionInput<'_>,
     valid_indices: &[usize],
+    unrebased_cargo_cov_query: &mut BTreeMap<(u32, P3dChainId), u8>,
 ) -> Option<ChainStructuralHitCsr> {
     let p3d = input.p3d;
     let cargo_chains = input.cargo_chains;
@@ -897,6 +918,7 @@ fn union_multimer_catalog_hits(
         &proposals,
         input.novelty_core_spans,
         &mut merged,
+        unrebased_cargo_cov_query,
     ) {
         return None;
     }
@@ -993,6 +1015,7 @@ fn evaluate_and_merge_class_proposals_by_exact_cargo(
     proposed_cids: &[Vec<P3dChainId>],
     novelty_core_spans: &[Option<pvault_core::types::ConstructSpan1>],
     per_chain_hits: &mut ChainStructuralHitCsr,
+    unrebased_cargo_cov_query: &mut BTreeMap<(u32, P3dChainId), u8>,
 ) -> bool {
     let num_chains = chains.len();
     let mut extra_per_chain: Vec<Vec<P3dStructuralSearchHitDto>> = vec![Vec::new(); num_chains];
@@ -1013,6 +1036,9 @@ fn evaluate_and_merge_class_proposals_by_exact_cargo(
                 .collect();
             if evaluated.is_empty() {
                 continue;
+            }
+            for &m in &members {
+                crate::record_unrebased_cargo_cov_query(unrebased_cargo_cov_query, m, &evaluated);
             }
             if let Some(core_span) = novelty_core_spans.get(sub_rep).copied().flatten() {
                 crate::rebase_structural_hits_cov_query_to_core_span(&mut evaluated, core_span);

@@ -223,9 +223,9 @@ fn wave9b_a4_dna_partial_orf_coverage_frameshift_vs_negative_controls() {
 
     let (_tmp, svc) = make_tiny_vault_service(&"ALEK".repeat(23));
 
-    // Positive control: true frameshift (1-bp deletion at bp 90 followed by multiple shifted stops
-    // so there is NO uninterrupted coding continuation -> no INTERNAL_STOP_CODON, discards >60%
-    // of >=150 bp DNA under `LongestOrf` -> emits `PARTIAL_DNA_ORF_COVERAGE`).
+    // Positive control 1: true frameshift (1-bp deletion at bp 90 followed by multiple shifted stops
+    // discarding >60% of >=150 bp DNA) under `LongestOrf` -> emits `PARTIAL_DNA_ORF_COVERAGE`
+    // (when no premature-stop uninterrupted continuation triggers fail-closed rejection).
     let mut frameshifted = String::new();
     frameshifted.push_str(&cds[..90]);
     frameshifted.push_str("TAGGCTTAAGCTTGA"); // multiple shifted stops
@@ -245,18 +245,22 @@ fn wave9b_a4_dna_partial_orf_coverage_frameshift_vs_negative_controls() {
         "A4: frameshift under LongestOrf must not simultaneously emit INTERNAL_STOP_CODON"
     );
 
-    // Negative control 0: in-frame single premature stop before uninterrupted continuation fires
-    // `INTERNAL_STOP_CODON` and MUST NOT double-fire `PARTIAL_DNA_ORF_COVERAGE`.
+    // Positive control 2 (`INV-W14B-DNA-FAIL-CLOSED-6`): in-frame single premature stop before
+    // uninterrupted continuation now fails closed in `LongestOrf` (instead of silently continuing).
     let mut single_stop = String::new();
     single_stop.push_str(&cds[..90]);
     single_stop.push_str("TAG");
     single_stop.push_str(&"GCT".repeat(62));
     let mut q_stop = ConstructAuditQuery::new(&single_stop);
     q_stop.dna_input_mode = DnaInputMode::LongestOrf;
-    let rep_stop = svc.audit_construct(&q_stop).expect("single stop audit");
-    assert_coherent(&rep_stop, "wave9b_a4_single_stop");
-    assert!(rep_stop.has_conflict_code(AuditConflictCode::InternalStopCodon));
-    assert!(!rep_stop.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+    let err_stop = svc
+        .audit_construct(&q_stop)
+        .expect_err("single premature stop must fail closed under Wave 14B")
+        .to_string();
+    assert!(
+        err_stop.contains("premature internal stop codon") && err_stop.contains("TAG"),
+        "expected crisp premature stop error, got: {err_stop}"
+    );
 
     // Negative control 1: full-length CDS (100% retained).
     let mut q_full = ConstructAuditQuery::new(&cds);
@@ -270,16 +274,27 @@ fn wave9b_a4_dna_partial_orf_coverage_frameshift_vs_negative_controls() {
     assert!(short_dna.len() < 150);
     let mut q_short = ConstructAuditQuery::new(&short_dna);
     q_short.dna_input_mode = DnaInputMode::LongestOrf;
-    let rep_short = svc.audit_construct(&q_short).expect("short dna audit");
-    assert_coherent(&rep_short, "wave9b_a4_short_dna");
-    assert!(!rep_short.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+    let err_short = svc
+        .audit_construct(&q_short)
+        .expect_err("premature stop before uninterrupted downstream codons must fail closed")
+        .to_string();
+    assert!(
+        err_short.contains("premature internal stop codon"),
+        "unexpected error for short_dna: {err_short}"
+    );
 
-    // Negative control 3: `Frame1` mode.
+    // Negative control 3 (`INV-W14B-DNA-FAIL-CLOSED-6`): strict `Frame1` rejects frameshifted DNA
+    // with premature internal stops cleanly fail-closed.
     let mut q_f1 = ConstructAuditQuery::new(&frameshifted);
     q_f1.dna_input_mode = DnaInputMode::Frame1;
-    let rep_f1 = svc.audit_construct(&q_f1).expect("frame1 audit");
-    assert_coherent(&rep_f1, "wave9b_a4_frame1");
-    assert!(!rep_f1.has_observation_code(AuditObservationCode::PartialDnaOrfCoverage));
+    let err_f1 = svc
+        .audit_construct(&q_f1)
+        .expect_err("frame1 must fail closed on premature stops")
+        .to_string();
+    assert!(
+        err_f1.contains("premature internal stop codon"),
+        "expected frame1 premature stop error, got: {err_f1}"
+    );
 }
 
 #[test]

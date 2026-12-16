@@ -595,6 +595,8 @@ fn eval_test_spines(
                 per_chain_hits: &empty_hits,
                 template_catalog: None,
                 pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
+                parent_anchored_targets: &[],
+                novelty_core_spans: &[],
             },
             &clusters.clusters,
             &clusters.exact_member_anchors,
@@ -675,6 +677,8 @@ fn evaluate_homomer_with_synthetic_mask(
                 per_chain_hits: &empty_hits,
                 template_catalog: None,
                 pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
+                parent_anchored_targets: &[],
+                novelty_core_spans: &[],
             },
             &clusters.clusters,
             &clusters.exact_member_anchors,
@@ -701,6 +705,7 @@ fn evaluate_homomer_with_synthetic_mask(
         pass1_reuse_provenance: &clusters.pass1_reuse_provenance,
         primary_bundles: &[],
         per_chain_hits: &empty_hits,
+        unrebased_cargo_cov_query: None,
         paired_msa: None,
         precomputed_paired: None,
         query: &query,
@@ -4577,6 +4582,8 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
         per_chain_hits: &empty_hits,
         template_catalog: None,
         pass1_reuse_provenance: &[],
+        parent_anchored_targets: &[],
+        novelty_core_spans: &[],
     };
     let mut covalent_edges = Vec::new();
     let attempts = crate::AuditSvc(&h.service).mark_solved_assembly_interchain_3d_interfaces(
@@ -4800,7 +4807,14 @@ fn audit_ki13_honest_4state_preflight_status_unverified_verified_homomer_and_sum
         ..crate::dto::ChainSurfaceAuditDto::default()
     });
     ch_3d_only.evidence_coverage =
-        EvidenceCoverageDto::from_chain_parts(0, None, false, Some(92), Some(92), false);
+        EvidenceCoverageDto::from_input(crate::dto::ChainEvidenceCoverageInput {
+            homolog_count: 0,
+            neff: None,
+            domain_count: 0,
+            template_coverage_pct: Some(92),
+            template_target_coverage_pct: Some(92),
+            structure_3d_constraint: crate::dto::Structure3dCoverageConstraint::Unconstrained,
+        });
     let mut ch_homomer = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_homomer.chain_id = 2;
     ch_homomer.identical_to_chain_id = Some(1);
@@ -4855,7 +4869,14 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
     ch_v.homolog_count = 120;
     ch_v.neff = Some(64.0);
     ch_v.evidence_coverage =
-        EvidenceCoverageDto::from_chain_parts(120, Some(64.0), false, None, None, false);
+        EvidenceCoverageDto::from_input(crate::dto::ChainEvidenceCoverageInput {
+            homolog_count: 120,
+            neff: Some(64.0),
+            domain_count: 0,
+            template_coverage_pct: None,
+            template_target_coverage_pct: None,
+            structure_3d_constraint: crate::dto::Structure3dCoverageConstraint::Unconstrained,
+        });
     let mut ch_u = make_minimal_chain_dto(&parse_res(CANONICAL_T4L));
     ch_u.chain_id = 2;
     ch_u.matched_accession = None;
@@ -5086,6 +5107,7 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
         homolog_denom_clause: None,
         shared_pdb_assemblies: vec![mk_asm("1GFL", "1GFL_A"), mk_asm("1EMA", "1EMA_A")],
         resolved_assembly_chains: std::collections::BTreeMap::new(),
+        unrebased_cargo_cov_query: std::collections::BTreeMap::new(),
         paralog_competitions: Vec::new(),
         monomer_assembly_outcome: crate::multimer::MonomerAssemblyOutcome::None,
     };
@@ -5290,6 +5312,7 @@ fn make_req5_summary(
         primary_template_accession: None,
         severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
+        novelty_reconcile: crate::ChainNoveltyReconcileState::default(),
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,
         composite_pdb_coverage_pct: 0,

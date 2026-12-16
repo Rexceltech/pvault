@@ -91,30 +91,25 @@ fn wave6_p0_2_reverse_strand_orf_observation_vs_no_forward_start_codon_conflict(
         rep_rc.conflicts
     );
 
-    // 2. Mammalian GTG-start CDS lacking forward ATG -> BOTH ReverseStrandOrfSelected AND NoForwardStartCodon.
+    // 2. Mammalian GTG-start CDS lacking forward ATG -> fails closed (`INV-W14B-DNA-FAIL-CLOSED-6`)
+    // advising real parameter `host="e_coli"` instead of silently auditing an antisense ORF.
     let gtg_body = format!("{}GCTCTGATCCGTCAT", "GCTCTGATCCGTAACTCA".repeat(10));
     let gtg_cds = format!(">GTG_START\nGTG{gtg_body}TAA\n");
     let mut q_gtg = ConstructAuditQuery::new(&gtg_cds);
     q_gtg.dna_input_mode = DnaInputMode::LongestOrf;
     q_gtg.host = Some(ExpressionHost::Mammalian);
-    let rep_gtg = h.service.audit_construct(&q_gtg).expect("audit gtg");
-    assert!(rep_gtg.has_observation_code(AuditObservationCode::ReverseStrandOrfSelected));
-    let no_fwd = rep_gtg
-        .conflicts
-        .iter()
-        .find(|c| c.code == AuditConflictCode::NoForwardStartCodon)
-        .expect(
-            "Mammalian GTG-start CDS jumping to antisense ORF must emit NO_FORWARD_START_CODON",
-        );
+    let err_gtg = h
+        .service
+        .audit_construct(&q_gtg)
+        .expect_err("Mammalian GTG-start CDS jumping to antisense ORF must fail closed")
+        .to_string();
     assert!(
-        no_fwd.message.contains("host=\"e_coli\""),
-        "NO_FORWARD_START_CODON hint must suggest real parameter host=\"e_coli\": {}",
-        no_fwd.message
+        err_gtg.contains("host=\"e_coli\""),
+        "fail-closed hint must suggest real parameter host=\"e_coli\": {err_gtg}"
     );
     assert!(
-        !no_fwd.message.contains("transl_table="),
-        "NO_FORWARD_START_CODON hint must never suggest nonexistent parameter transl_table=: {}",
-        no_fwd.message
+        !err_gtg.contains("transl_table="),
+        "fail-closed hint must never suggest nonexistent parameter transl_table=: {err_gtg}"
     );
 }
 
@@ -301,6 +296,7 @@ fn wave6_p1_5_and_p1_6_novelty_ssot_composite_note_and_homology_tier() {
             resolution_angstroms: Some(1.9),
         }],
         resolved_assembly_chains: BTreeMap::new(),
+        unrebased_cargo_cov_query: BTreeMap::new(),
         paralog_competitions: Vec::new(),
         monomer_assembly_outcome: MonomerAssemblyOutcome::None,
     };
@@ -325,6 +321,7 @@ fn wave6_p1_5_and_p1_6_novelty_ssot_composite_note_and_homology_tier() {
         homolog_denom_clause: None,
         shared_pdb_assemblies: Vec::new(),
         resolved_assembly_chains: BTreeMap::new(),
+        unrebased_cargo_cov_query: BTreeMap::new(),
         paralog_competitions: Vec::new(),
         monomer_assembly_outcome: MonomerAssemblyOutcome::None,
     };

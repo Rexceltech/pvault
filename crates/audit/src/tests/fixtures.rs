@@ -292,6 +292,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         primary_template_accession,
         severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
+        novelty_reconcile: crate::ChainNoveltyReconcileState::default(),
         severed_pfam_domain_label: None,
         composite_pdb_domain_count: 0,
         composite_pdb_coverage_pct: 0,
@@ -1402,6 +1403,7 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) clade_outcome: Option<crate::chain_eval::CladeEvalOutcome>,
     pub(super) fitness_outcome: Option<crate::chain_eval::FitnessEvalOutcome>,
     pub(super) surface_cys_eval: Option<crate::chain_eval::SurfaceCysEval>,
+    pub(super) pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence,
 }
 
 impl<'a> TestDiagFixtureSpec<'a> {
@@ -1425,6 +1427,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             clade_outcome: None,
             fitness_outcome: None,
             surface_cys_eval: None,
+            pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         }
     }
 
@@ -1489,6 +1492,11 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
+    pub(super) fn pvtopo_leader(mut self, ev: crate::diagnostics::PvTopoLeaderEvidence) -> Self {
+        self.pvtopo_leader_evidence = ev;
+        self
+    }
+
     pub(super) fn emit_raw(self) -> Vec<crate::diagnostics::CheckEmission> {
         let (def_clade, def_fit) = derive_test_clade_and_fitness(self.chain);
         let clade = self.clade_outcome.unwrap_or(def_clade);
@@ -1533,7 +1541,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
                 crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             vep_skip: crate::diagnostics::VepAuditSkipState::ActiveOrNotApplicable,
             topo_skip: crate::diagnostics::TopoAuditSkipState::ActiveOrNotApplicable,
-            pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
+            pvtopo_leader_evidence: self.pvtopo_leader_evidence,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
             nmr_afdb_idp_summary: None,

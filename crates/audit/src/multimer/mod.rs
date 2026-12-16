@@ -22,12 +22,13 @@ pub(crate) use pairing_and_cofactors::{
 #[cfg(test)]
 pub(crate) use templates::{ClassPdbRepRank, has_all_class_distinct_rank0_stem};
 pub(crate) use templates::{
-    NoveltyCatalogUnionInput, P3dExpChainQuality, is_solved_experimental_hit,
-    multimer_hits_already_have_exact_shared_stem, parse_pdb_id_4_upper,
+    MultimerClusterPdbAugmentInput, NoveltyCatalogUnionInput, P3dExpChainQuality,
+    is_solved_experimental_hit, multimer_hits_already_have_exact_shared_stem, parse_pdb_id_4_upper,
 };
 
 use super::dto::{ConstructNoveltyStatus, SharedPdbAssemblyDto};
 use super::sibling_assembly::ResolvedAssemblyChain;
+use pvault_core::types::P3dChainId;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::collections::BTreeMap;
 
@@ -114,6 +115,9 @@ pub(crate) struct PdbNoveltyEvaluation {
     pub(crate) homolog_denom_clause: Option<String>,
     pub(crate) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(crate) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
+    /// Non-wire pre-rebase `cargo_chain`-frame `cov_query` captured strictly before optimistic
+    /// Stage-1/Phase-B SP core-span rebasing (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`).
+    pub(crate) unrebased_cargo_cov_query: BTreeMap<(u32, P3dChainId), u8>,
     pub(crate) paralog_competitions: Vec<ParalogCompetitionFinding>,
     pub(crate) monomer_assembly_outcome: MonomerAssemblyOutcome,
 }

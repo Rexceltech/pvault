@@ -121,47 +121,37 @@ fn canary_r8_04_upstream_and_late_premature_internal_stop_emit_warning() {
     shifted_cds.replace_range(36..39, "ATG"); // codon 13 -> downstream in-frame start
     let fasta_shift = format!(">R8_04_shifted\n{shifted_cds}");
 
-    let report_shift = svc
+    // Wave 14B (`INV-W14B-DNA-FAIL-CLOSED-6`): both upstream shifted premature stop (codon 10)
+    // and late premature stop (codon 58) fail closed cleanly instead of silently translating a
+    // truncated downstream ORF or partial fragment.
+    let err_shift = svc
         .audit_construct(
             &ConstructAuditQuery::new(&fasta_shift)
                 .with_host(ExpressionHost::EColi)
                 .with_dna_input_mode(DnaInputMode::LongestOrf),
         )
-        .expect("audit R8_04 shifted");
-    assert!(check_report_coherence(&report_shift).is_empty());
-    let _stop_issue = report_shift
-        .conflicts
-        .iter()
-        .find(|i| i.code == AuditConflictCode::InternalStopCodon)
-        .expect("R8_04 must emit INTERNAL_STOP_CODON conflict instead of silently shifting");
-    assert!(report_shift.detected_conflicts >= 1);
-    assert_eq!(
-        report_shift.dna.as_ref().expect("dna").chains[0]
-            .translation
-            .as_ref()
-            .expect("tr")
-            .internal_stop_count,
-        1
+        .expect_err("R8_04 shifted premature stop must fail closed")
+        .to_string();
+    assert!(
+        err_shift.contains("premature internal stop codon") && err_shift.contains("TAA"),
+        "expected crisp premature stop error for R8_04 shifted, got: {err_shift}"
     );
 
     // Case B: Late premature stop at codon 58 of 76 (18 sense codons + native TAA remain)
     let mut late_cds = ubiq_cds;
     late_cds.replace_range(171..174, "TAG"); // codon 58 -> premature stop
     let fasta_late = format!(">R8_04_late\n{late_cds}");
-    let report_late = svc
+    let err_late = svc
         .audit_construct(
             &ConstructAuditQuery::new(&fasta_late)
                 .with_host(ExpressionHost::EColi)
                 .with_dna_input_mode(DnaInputMode::LongestOrf),
         )
-        .expect("audit R8_04 late");
-    assert!(check_report_coherence(&report_late).is_empty());
+        .expect_err("R8_04 late premature stop must fail closed")
+        .to_string();
     assert!(
-        report_late
-            .conflicts
-            .iter()
-            .any(|i| i.code == AuditConflictCode::InternalStopCodon),
-        "Late premature stop before native TAA must emit INTERNAL_STOP_CODON conflict"
+        err_late.contains("premature internal stop codon") && err_late.contains("TAG"),
+        "expected crisp premature stop error for R8_04 late, got: {err_late}"
     );
 }
 
@@ -170,23 +160,20 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = build_minimal_service(dir.path());
 
-    // 1. Explicit LongestOrf and Frame1 given protein letters (E,F,I,L,P,Q) -> fail closed
+    // 1. Explicit LongestOrf and Frame1 given protein letters (E,F,I,L,P,Q) -> fail closed with Err
     for mode in [DnaInputMode::LongestOrf, DnaInputMode::Frame1] {
         let fasta = format!(">Ubiquitin_Protein\n{UBIQ_76}");
-        let report = svc
+        let err = svc
             .audit_construct(&ConstructAuditQuery::new(&fasta).with_dna_input_mode(mode))
-            .expect("fail-closed report");
-        assert!(check_report_coherence(&report).is_empty());
+            .expect_err("Explicit DNA mode must fail closed on protein letters")
+            .to_string();
         assert!(
-            report.chains.is_empty(),
-            "Explicit {mode:?} must not fall back to protein audit"
+            err.contains("non-IUPAC nucleotide") || err.contains("DNA"),
+            "Explicit {mode:?} must reject protein letters with crisp error: {err}"
         );
-        assert!(report.conflicts.iter().any(|i| {
-            i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id.is_none()
-        }));
     }
 
-    // 2. Explicit LongestOrf / Frame1 given low-entropy non-coding DNA (CGC*60, AT*80, poly-G) -> fail closed
+    // 2. Explicit LongestOrf / Frame1 given low-entropy non-coding DNA (CGC*60, AT*80, poly-G) -> fail closed with Err
     for (label, bad_dna) in [
         ("cgc60", "CGC".repeat(60)),
         ("at80", "AT".repeat(80)),
@@ -194,17 +181,13 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
     ] {
         let fasta = format!(">{label}\n{bad_dna}");
         for mode in [DnaInputMode::LongestOrf, DnaInputMode::Frame1] {
-            let report = svc
+            let err = svc
                 .audit_construct(&ConstructAuditQuery::new(&fasta).with_dna_input_mode(mode))
-                .expect("low-entropy fail-closed");
-            assert!(check_report_coherence(&report).is_empty());
+                .expect_err("low-entropy non-coding DNA must fail closed")
+                .to_string();
             assert!(
-                report.chains.is_empty(),
-                "Explicit {mode:?} must reject {label} with 0 chains"
-            );
-            assert!(
-                report.has_conflict_code(AuditConflictCode::InvalidSequenceInput),
-                "Explicit {mode:?} must emit INVALID_SEQUENCE_INPUT for {label}"
+                !err.is_empty(),
+                "Explicit {mode:?} must return non-empty fail-closed error for {label}"
             );
         }
     }
@@ -227,33 +210,21 @@ fn canary_fail_closed_dna_intake_protein_letters_low_entropy_and_multichain_isol
     );
 
     // 4. Multi-chain FASTA under LongestOrf where segment #1 is rejected protein and segment #2
-    //    is valid coding DNA: rejection MUST be complex-scoped (`chain_id: None`) so it does NOT
-    //    poison accepted Chain #1's status!
+    //    is valid coding DNA: Wave 14B (`INV-W14B-DNA-FAIL-CLOSED-6`) fails closed on the entire
+    //    submission rather than silently dropping segment #1 and auditing only segment #2.
     let valid_cds = encode_ubiq_cds_ecoli();
     let multi_fasta = format!(">Bad_Protein_Seg1\n{UBIQ_76}\n>Good_Dna_Seg2\n{valid_cds}");
-    let report_multi = svc
+    let err_multi = svc
         .audit_construct(
             &ConstructAuditQuery::new(&multi_fasta)
                 .with_host(ExpressionHost::EColi)
                 .with_dna_input_mode(DnaInputMode::LongestOrf),
         )
-        .expect("multi-chain dna intake");
-    assert!(check_report_coherence(&report_multi).is_empty());
-    assert_eq!(report_multi.chains.len(), 1);
-    assert_eq!(report_multi.chains[0].chain_id, 1);
-    assert_eq!(report_multi.chains[0].header, "Good_Dna_Seg2");
+        .expect_err("mixed invalid-protein + valid-DNA multimer must fail closed")
+        .to_string();
     assert!(
-        report_multi
-            .conflicts
-            .iter()
-            .any(|i| { i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id.is_none() }),
-        "Rejected segment #1 must emit complex-scoped INVALID_SEQUENCE_INPUT (chain_id: None)"
-    );
-    assert!(
-        !report_multi.conflicts.iter().any(|i| {
-            i.code == AuditConflictCode::InvalidSequenceInput && i.chain_id == Some(1)
-        }),
-        "Rejected segment #1 must NOT collide with accepted Chain #1"
+        err_multi.contains("Bad_Protein_Seg1"),
+        "expected Bad_Protein_Seg1 attribution in fail-closed error, got: {err_multi}"
     );
 }
 

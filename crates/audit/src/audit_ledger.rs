@@ -337,6 +337,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::DnaBiologicalConflictCaveat
         | O::DuplicateChainHeader
         | O::FastaColonSeparatorIgnored
+        | O::InternalWhitespaceStripped
         | O::NonIupacCharactersStripped
         | O::ParentDomainSliceOffset
         | O::PartialDnaOrfCoverage
@@ -352,6 +353,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         O::LongUnmodeledOrDisordered3d
         | O::LowComplexityHomopolymer
         | O::OrphanUnverifiedNovelFold
+        | O::OuterMembraneBetaBarrelDetected
         | O::PdbAlreadySolved
         | O::PdbHomologTemplateAvailable => M::TopologyAndFold,
 
@@ -372,6 +374,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::EvolutionaryFitnessDestabilizing
         | O::IsoelectricCrashPh74
         | O::ParentHomologyMismatch
+        | O::SequenceLiabilityMotifDetected
         | O::StabilityFunctionTradeoff
         | O::UnauditedUnalignedSegment
         | O::WhereFilterEmpty => M::VariantBiophysics,

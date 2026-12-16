@@ -325,24 +325,55 @@ pub enum Structure3dCoverageTier {
 const _: () = assert!(core::mem::size_of::<Structure3dCoverageTier>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Structure3dCoverageTier>>() == 1);
 
+/// Closed 1-byte structural coverage ceiling constraint (`INV-W9-SOLVED-TIER-BIDIR-4`,
+/// `INV-W14B-LEDGER-AND-SURFACE-PARITY-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Structure3dCoverageConstraint {
+    /// Standard bidirectional query/template threshold evaluation (`>= 80%` on both axes -> `Full`).
+    #[default]
+    Unconstrained = 1,
+    /// Severe template truncation (`TRUNCATED_GLOBULAR_DOMAIN`): capped at [`Structure3dCoverageTier::Partial`].
+    SevereTruncation = 2,
+    /// Multi-domain composite stitched from `>= 2` independent templates with unmodeled
+    /// inter-domain rigid-body orientation: capped at [`Structure3dCoverageTier::Partial`].
+    MultidomainComposite = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Structure3dCoverageConstraint>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Structure3dCoverageConstraint>>() == 1);
+
+/// Cohesive domain input bundle for deriving [`EvidenceCoverageDto`] without multi-bool
+/// positional parameter lists (`INV-W9-SOLVED-TIER-BIDIR-4`, `INV-W14B-LEDGER-AND-SURFACE-PARITY-7`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct ChainEvidenceCoverageInput {
+    pub homolog_count: usize,
+    pub neff: Option<f32>,
+    pub domain_count: usize,
+    pub template_coverage_pct: Option<u8>,
+    pub template_target_coverage_pct: Option<u8>,
+    pub structure_3d_constraint: Structure3dCoverageConstraint,
+}
+
 impl Structure3dCoverageTier {
     /// Minimum target-core 3D coverage percentage (`80%`) defining [`Self::Full`] 3D coverage.
     pub const FULL_COVERAGE_PCT: u8 = 80;
 
     /// Classifies 3D coverage strictly requiring BOTH query target-core coverage (`>= 80%`) AND
-    /// template target coverage (`>= 80%`) for [`Self::Full`] (`INV-W9-SOLVED-TIER-BIDIR-4`).
+    /// template target coverage (`>= 80%`) AND [`Structure3dCoverageConstraint::Unconstrained`]
+    /// for [`Self::Full`] (`INV-W9-SOLVED-TIER-BIDIR-4`, `INV-W14B-LEDGER-AND-SURFACE-PARITY-7`).
     #[inline]
     #[must_use]
     pub const fn from_bidirectional_coverage_pct(
         template_coverage_pct: Option<u8>,
         template_target_coverage_pct: Option<u8>,
-        is_severe_truncation: bool,
+        constraint: Structure3dCoverageConstraint,
     ) -> Self {
         match template_coverage_pct {
             None | Some(0) => Self::None,
             Some(cov_q)
                 if cov_q >= Self::FULL_COVERAGE_PCT
-                    && !is_severe_truncation
+                    && matches!(constraint, Structure3dCoverageConstraint::Unconstrained)
                     && matches!(template_target_coverage_pct, Some(cov_t) if cov_t >= Self::FULL_COVERAGE_PCT) =>
             {
                 Self::Full
@@ -390,24 +421,18 @@ impl EvidenceCoverageDto {
         }
     }
 
-    /// Derives [`Self`] from live unstripped chain evidence inputs (`INV-W9-SOLVED-TIER-BIDIR-4`).
+    /// Derives [`Self`] from live unstripped chain evidence inputs (`INV-W9-SOLVED-TIER-BIDIR-4`,
+    /// `INV-W14B-LEDGER-AND-SURFACE-PARITY-7`).
     #[inline]
     #[must_use]
-    pub fn from_chain_parts(
-        homolog_count: usize,
-        neff: Option<f32>,
-        has_domains: bool,
-        template_coverage_pct: Option<u8>,
-        template_target_coverage_pct: Option<u8>,
-        is_severe_truncation: bool,
-    ) -> Self {
+    pub fn from_input(input: ChainEvidenceCoverageInput) -> Self {
         Self {
-            homology: HomologyCoverageTier::from_stats(homolog_count, neff),
-            domains: DomainCoverageTier::from_has_domains(has_domains),
+            homology: HomologyCoverageTier::from_stats(input.homolog_count, input.neff),
+            domains: DomainCoverageTier::from_has_domains(input.domain_count > 0),
             structure_3d: Structure3dCoverageTier::from_bidirectional_coverage_pct(
-                template_coverage_pct,
-                template_target_coverage_pct,
-                is_severe_truncation,
+                input.template_coverage_pct,
+                input.template_target_coverage_pct,
+                input.structure_3d_constraint,
             ),
         }
     }
@@ -416,20 +441,29 @@ impl EvidenceCoverageDto {
     #[inline]
     #[must_use]
     pub fn from_chain(chain: &ChainViabilityDto) -> Self {
-        Self::from_chain_parts(
-            chain.homolog_count,
-            chain.neff,
-            !chain.domains.is_empty(),
-            chain
+        let is_multidomain_composite = chain
+            .surface_audit
+            .as_ref()
+            .is_some_and(|s| s.projected_domains.len() >= 2);
+        let structure_3d_constraint = if is_multidomain_composite {
+            Structure3dCoverageConstraint::MultidomainComposite
+        } else {
+            Structure3dCoverageConstraint::Unconstrained
+        };
+        Self::from_input(ChainEvidenceCoverageInput {
+            homolog_count: chain.homolog_count,
+            neff: chain.neff,
+            domain_count: chain.domains.len(),
+            template_coverage_pct: chain
                 .surface_audit
                 .as_ref()
                 .and_then(|s| s.template_coverage_pct),
-            chain
+            template_target_coverage_pct: chain
                 .surface_audit
                 .as_ref()
                 .and_then(|s| s.template_target_coverage_pct),
-            false,
-        )
+            structure_3d_constraint,
+        })
     }
 
     /// Fail-closed componentwise minimum across all chains in a complex (commutative, associative,

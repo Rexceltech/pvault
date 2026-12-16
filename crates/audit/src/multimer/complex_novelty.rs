@@ -183,30 +183,214 @@ const COMPOSITE_PDB_NOVELTY_COV_FLOOR_PCT: u8 = 80;
 /// 4. Monomer `HomologTemplateKnown` with verified `>= 80%` composite PDB coverage across `>= 2`
 ///    high-identity experimental domains (`gfp_linker_ubq`): rewrites `novelty_note` to report
 ///    composite multi-domain PDB coverage without contradicting `MULTIDOMAIN_COMPOSITE_3D_PROJECTION`.
-fn try_downgrade_excised_already_solved(
+///
+/// Phase 1 of [`reconcile_post_stage2_novelty`] (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`):
+/// restores exact pre-rebase `cargo_chain`-frame `cov_query` across all `shared_pdb_assemblies`
+/// for any valid chain whose pre-novelty optimistic SP strip was withheld by Stage 1 (e.g., `Lpp`
+/// `Sec/SPII`, `mTP`/`cTP`, or `SPase I` cleavage block), snapping strictly the single mapping
+/// matching an experimental `primary_template_accession` to `primary_exp_surface_cov_pct`,
+/// deterministically recomputing `max_cov_query`, re-classifying `SolvedTemplateTier`, and
+/// regenerating `novelty_note`.
+fn restore_withheld_optimistic_sp_novelty_coverage(
+    stoichiometry: crate::ComplexStoichiometryKind,
+    valid_summaries: &[crate::ChainEvaluatedSummary],
+    novelty_eval: &mut PdbNoveltyEvaluation,
+) {
+    if !valid_summaries
+        .iter()
+        .any(|s| s.novelty_reconcile.withheld_optimistic_sp.is_some())
+        || novelty_eval.shared_pdb_assemblies.is_empty()
+    {
+        return;
+    }
+    let mut any_changed = false;
+    for asm in &mut novelty_eval.shared_pdb_assemblies {
+        let mut asm_changed = false;
+        for mapping in &mut asm.subunit_mappings {
+            let Some(summary) = valid_summaries
+                .iter()
+                .find(|s| s.chain_id == mapping.query_chain_id)
+            else {
+                continue;
+            };
+            let Some(withheld) = summary.novelty_reconcile.withheld_optimistic_sp else {
+                continue;
+            };
+            let snapped_primary = withheld.primary_exp_surface_cov_pct.filter(|_| {
+                summary
+                    .primary_template_accession
+                    .as_deref()
+                    .is_some_and(|acc| mapping.template_accession.eq_ignore_ascii_case(acc))
+            });
+            let restored_cov = snapped_primary.or_else(|| {
+                let resolved = novelty_eval
+                    .resolved_assembly_chains
+                    .get(&(asm.pdb_id.clone(), mapping.pdb_chain.clone()))?;
+                novelty_eval
+                    .unrebased_cargo_cov_query
+                    .get(&(mapping.query_chain_id, resolved.source_cid))
+                    .copied()
+            });
+            if let Some(cov) = restored_cov
+                && cov != mapping.cov_query
+            {
+                mapping.cov_query = cov;
+                asm_changed = true;
+            }
+        }
+        if asm_changed {
+            asm.max_cov_query = asm
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .max()
+                .unwrap_or(0);
+            any_changed = true;
+        }
+    }
+    if !any_changed {
+        return;
+    }
+    reclassify_restored_novelty_top_assembly(stoichiometry, valid_summaries, novelty_eval);
+}
+
+fn reclassify_restored_novelty_top_assembly(
+    stoichiometry: crate::ComplexStoichiometryKind,
+    valid_summaries: &[crate::ChainEvaluatedSummary],
+    novelty_eval: &mut PdbNoveltyEvaluation,
+) {
+    use crate::solved_tier::{SolvedTemplateTier, TemplateCoverageMetrics};
+
+    let Some(top) = novelty_eval.shared_pdb_assemblies.first() else {
+        return;
+    };
+    if stoichiometry.is_multimer() {
+        let num_valid = valid_summaries.len();
+        let min_pct_id_1d = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.pct_id_1d)
+            .min()
+            .unwrap_or(0);
+        let min_cov_query = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.cov_query)
+            .min()
+            .unwrap_or(0);
+        let min_cov_target = top
+            .subunit_mappings
+            .iter()
+            .map(|m| m.cov_target)
+            .min()
+            .unwrap_or(0);
+        if top.subunit_mappings.len() == num_valid
+            && SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+                min_pct_id_1d,
+                min_cov_query,
+                min_cov_target,
+            ))
+            .is_already_solved()
+        {
+            let id_prefix = if min_pct_id_1d == 100 { "" } else { ">= " };
+            let cov_prefix = if min_cov_query == 100 { "" } else { ">= " };
+            novelty_eval.novelty_status = ConstructNoveltyStatus::AlreadySolved;
+            novelty_eval.novelty_note = format!(
+                "Experimental PDB co-complex {} already spans all {num_valid} chains at {id_prefix}{min_pct_id_1d}% sequence identity ({cov_prefix}{min_cov_query}% query coverage).",
+                top.pdb_id
+            );
+        } else {
+            let denom = novelty_eval
+                .homolog_denom_clause
+                .clone()
+                .unwrap_or_else(|| format!("{}/{num_valid} chains", top.subunit_mappings.len()));
+            novelty_eval.novelty_status = ConstructNoveltyStatus::HomologComplexKnown;
+            novelty_eval.novelty_note = format_homolog_complex_novelty_note(
+                novelty_eval.shared_pdb_assemblies.len(),
+                top,
+                &denom,
+            );
+            novelty_eval.homolog_denom_clause = Some(denom);
+        }
+    } else {
+        let cov_target = top.subunit_mappings.first().map_or(0, |m| m.cov_target);
+        if SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+            top.max_pct_id_1d,
+            top.max_cov_query,
+            cov_target,
+        ))
+        .is_already_solved()
+        {
+            novelty_eval.novelty_status = ConstructNoveltyStatus::AlreadySolved;
+            novelty_eval.novelty_note = format!(
+                "Experimental PDB structure {} already covers monomer at {}% sequence identity ({}% query coverage).",
+                top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+            );
+        } else {
+            novelty_eval.novelty_status = ConstructNoveltyStatus::HomologTemplateKnown;
+            novelty_eval.novelty_note = if top.max_pct_id_1d >= 85 {
+                format!(
+                    "Experimental PDB template {} available ({}% sequence identity, {}% query coverage).",
+                    top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+                )
+            } else {
+                format!(
+                    "Homologous experimental PDB template {} available ({}% sequence identity, {}% query coverage).",
+                    top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+                )
+            };
+        }
+    }
+}
+
+/// Phase 2 of [`reconcile_post_stage2_novelty`] (`INV-W6-NOVELTY-SSOT-3`,
+/// `INV-W14B-PARENT-3D-ANCHOR-SSOT-1`, `INV-W14B-HOST-LEADER-NO-CLEAVE-4`):
+/// downgrades `AlreadySolved` uniformly across monomers and multimers in strict precedence order:
+/// 1. Excised active site / disulfide partner,
+/// 2. Mutated construct relative to explicit WT parent,
+/// 3. Host-incompatible uncleaved canonical secretory leader.
+fn try_downgrade_already_solved(
     stoichiometry: crate::ComplexStoichiometryKind,
     valid_summaries: &[crate::ChainEvaluatedSummary],
     novelty_eval: &mut PdbNoveltyEvaluation,
 ) -> bool {
-    if novelty_eval.novelty_status != ConstructNoveltyStatus::AlreadySolved
-        || !valid_summaries
-            .iter()
-            .any(|s| s.has_excised_active_site_or_disulfide)
-    {
+    if novelty_eval.novelty_status != ConstructNoveltyStatus::AlreadySolved {
         return false;
     }
     let tpl_label = novelty_eval.shared_pdb_assemblies.first().map_or_else(
         || "experimental PDB template".to_owned(),
         |a| format!("PDB {}", a.pdb_id),
     );
+    let note = if valid_summaries
+        .iter()
+        .any(|s| s.has_excised_active_site_or_disulfide)
+    {
+        format!(
+            "Construct disrupts a conserved active-site/metal-coordinating residue or disulfide partner present in {tpl_label}; downgraded from AlreadySolved to homologous reference template."
+        )
+    } else if valid_summaries.iter().any(|s| {
+        s.novelty_reconcile.downgrade_reason
+            == Some(crate::AlreadySolvedDowngradeReason::MutatedExplicitParent)
+    }) {
+        format!(
+            "Construct differs from its explicit WT parent reference and is anchored onto the WT structural template ({tpl_label}); downgraded from AlreadySolved to homologous reference template."
+        )
+    } else if valid_summaries.iter().any(|s| {
+        s.novelty_reconcile.downgrade_reason
+            == Some(crate::AlreadySolvedDowngradeReason::HostIncompatibleLeader)
+    }) {
+        format!(
+            "Construct retains an uncleaved host-incompatible canonical secretory leader; mature crystal {tpl_label} does not represent the expressed uncleaved preprotein, so novelty was downgraded from AlreadySolved to homologous reference template."
+        )
+    } else {
+        return false;
+    };
     novelty_eval.novelty_status = if stoichiometry.is_multimer() {
         ConstructNoveltyStatus::HomologComplexKnown
     } else {
         ConstructNoveltyStatus::HomologTemplateKnown
     };
-    novelty_eval.novelty_note = format!(
-        "Construct disrupts a conserved active-site/metal-coordinating residue or disulfide partner present in {tpl_label}; downgraded from AlreadySolved to homologous reference template."
-    );
+    novelty_eval.novelty_note = note;
     true
 }
 
@@ -299,9 +483,15 @@ pub(crate) fn reconcile_post_stage2_novelty(
     valid_summaries: &[crate::ChainEvaluatedSummary],
     novelty_eval: &mut PdbNoveltyEvaluation,
 ) {
-    if try_downgrade_excised_already_solved(stoichiometry, valid_summaries, novelty_eval) {
+    // Phase 1: Restore true pre-rebase `cargo_chain` coverage strictly before any early returns.
+    restore_withheld_optimistic_sp_novelty_coverage(stoichiometry, valid_summaries, novelty_eval);
+
+    // Phase 2: Uniform `AlreadySolved` downgrades across monomers and multimers.
+    if try_downgrade_already_solved(stoichiometry, valid_summaries, novelty_eval) {
         return;
     }
+
+    // Phase 3: Remaining multimer/monomer reconcilers.
 
     if stoichiometry.is_multimer() {
         if novelty_eval.novelty_status == ConstructNoveltyStatus::HomologComplexKnown
@@ -459,6 +649,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
@@ -481,6 +672,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: Vec::new(),
                 resolved_assembly_chains: BTreeMap::new(),
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
                 monomer_assembly_outcome: MonomerAssemblyOutcome::AllShortPeptideSkipped { note },
             };
@@ -570,6 +762,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: shared,
                 resolved_assembly_chains,
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions,
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
@@ -618,6 +811,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: shared,
                 resolved_assembly_chains,
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions,
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
@@ -638,6 +832,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             homolog_denom_clause: Some(denom_clause),
             shared_pdb_assemblies: shared,
             resolved_assembly_chains,
+            unrebased_cargo_cov_query: BTreeMap::new(),
             paralog_competitions,
             monomer_assembly_outcome: MonomerAssemblyOutcome::None,
         }
@@ -656,6 +851,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
@@ -685,6 +881,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 homolog_denom_clause: None,
                 shared_pdb_assemblies: assemblies,
                 resolved_assembly_chains,
+                unrebased_cargo_cov_query: BTreeMap::new(),
                 paralog_competitions: Vec::new(),
                 monomer_assembly_outcome: MonomerAssemblyOutcome::None,
             };
@@ -706,6 +903,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             homolog_denom_clause: None,
             shared_pdb_assemblies: assemblies,
             resolved_assembly_chains,
+            unrebased_cargo_cov_query: BTreeMap::new(),
             paralog_competitions: Vec::new(),
             monomer_assembly_outcome: MonomerAssemblyOutcome::None,
         }

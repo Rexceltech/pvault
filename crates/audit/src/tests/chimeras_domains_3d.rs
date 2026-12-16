@@ -1409,6 +1409,7 @@ fn run_core_audit(
             pass1_reuse_provenance: &search.pass1_reuse_provenance,
             primary_bundles: &[],
             per_chain_hits,
+            unrebased_cargo_cov_query: None,
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
@@ -4312,6 +4313,7 @@ fn run_core_audit_with_hits(
             pass1_reuse_provenance: &search.pass1_reuse_provenance,
             primary_bundles: &[],
             per_chain_hits,
+            unrebased_cargo_cov_query: None,
             paired_msa: None,
             precomputed_paired: None,
             query: &q,
@@ -4932,6 +4934,7 @@ fn resolve_catalog_primary_accs(
             exact_member_anchors: &search.exact_member_anchors,
             per_chain_hits: &hits,
             cluster_pin: ClusterPin::None,
+            parent_anchored_targets: &[],
         })
         .entries
         .iter()

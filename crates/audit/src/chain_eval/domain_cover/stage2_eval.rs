@@ -237,12 +237,55 @@ const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> 
         || query.cluster_selector.is_some()
 }
 
+/// Returns `true` iff `explicit_parent` differs from tag-stripped `cargo_residues` by at least
+/// one substitution or indel (excluding exact full-length matches and exact unmutated mature/domain
+/// sub-slices of `explicit_parent`; `INV-W14B-MSA-POOL-PARITY-2`).
 #[inline]
-pub(crate) const fn initial_primary_pool_pass2_policy(
+#[must_use]
+fn explicit_parent_differs_from_cargo(
+    explicit_parent: Option<&ResolvedParentChain>,
+    cargo_residues: &[Residue],
+) -> bool {
+    let Some(parent) = explicit_parent else {
+        return false;
+    };
+    if cargo_residues.is_empty() || parent.residues.is_empty() {
+        return false;
+    }
+    if cargo_residues == parent.residues.as_slice() {
+        return false;
+    }
+    if cargo_residues.len() < parent.residues.len()
+        && parent
+            .residues
+            .windows(cargo_residues.len())
+            .any(|w| w == cargo_residues)
+    {
+        return false;
+    }
+    true
+}
+
+/// Shared single-authority predicate governing `FullAdaptive` MSA pooling across both primary and
+/// multi-domain segment builders (`INV-POOL-PASS2-POLICY-1`, `INV-W14B-MSA-POOL-PARITY-2`).
+#[inline]
+#[must_use]
+fn requires_full_epistasis_pool(
     query: &ConstructAuditQuery<'_>,
     explicit_parent: Option<&ResolvedParentChain>,
+    cargo_residues: &[Residue],
+) -> bool {
+    query_requests_full_epistasis_pool(query)
+        || explicit_parent_differs_from_cargo(explicit_parent, cargo_residues)
+}
+
+#[inline]
+pub(crate) fn initial_primary_pool_pass2_policy(
+    query: &ConstructAuditQuery<'_>,
+    explicit_parent: Option<&ResolvedParentChain>,
+    cargo_residues: &[Residue],
 ) -> EpistasisPoolPass2Policy {
-    if query_requests_full_epistasis_pool(query) || explicit_parent.is_some() {
+    if requires_full_epistasis_pool(query, explicit_parent, cargo_residues) {
         EpistasisPoolPass2Policy::FullAdaptive
     } else {
         EpistasisPoolPass2Policy::AdaptiveShallow20
@@ -251,9 +294,10 @@ pub(crate) const fn initial_primary_pool_pass2_policy(
 
 /// Cohesive chain-level context for resolving per-segment [`EpistasisPoolPass2Policy`]
 /// and pre-reducing per-`ClusterId` build plans (`INV-POOL-PASS2-POLICY-1`,
-/// `INV-POOL-PASS2-PRE-REDUCE-5`).
+/// `INV-POOL-PASS2-PRE-REDUCE-5`, `INV-W14B-MSA-POOL-PARITY-2`).
 pub(crate) struct SegmentPass2PolicyCtx<'a> {
     pub(crate) chain_residues: &'a [Residue],
+    pub(crate) cargo_residues: &'a [Residue],
     pub(crate) query: &'a ConstructAuditQuery<'a>,
     pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
     pub(crate) mature_bounds: Option<(usize, usize)>,
@@ -263,7 +307,7 @@ pub(crate) struct SegmentPass2PolicyCtx<'a> {
 /// Resolves the [`EpistasisPoolPass2Policy`] for a multi-domain cover segment, reusing Stage 1
 /// `topology_spans` when provided (and lazily computing them at most once per chain in standalone
 /// test callers; `INV-POOL-PASS2-POLICY-1`, `INV-POOL-PASS2-LAZY-TOPO-2`,
-/// `INV-CORE-UNIFIED-PIPELINE-7`).
+/// `INV-CORE-UNIFIED-PIPELINE-7`, `INV-W14B-MSA-POOL-PARITY-2`).
 pub(crate) fn resolve_segment_pool_pass2_policy(
     ctx: &SegmentPass2PolicyCtx<'_>,
     residue_map: &DomainResidueMap,
@@ -271,7 +315,11 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
     lazy_topo_spans: &mut Option<Vec<TopologySpanDto>>,
 ) -> EpistasisPoolPass2Policy {
     if is_primary {
-        return initial_primary_pool_pass2_policy(ctx.query, ctx.explicit_parent);
+        return initial_primary_pool_pass2_policy(
+            ctx.query,
+            ctx.explicit_parent,
+            ctx.cargo_residues,
+        );
     }
     if residue_map.domain_len() < MIN_UNCOVERED_DOMAIN_SEGMENT_LEN {
         return EpistasisPoolPass2Policy::Pass1Only;
@@ -293,7 +341,7 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
     };
     if is_segment_non_globular_idr_or_sp_overhang(ctx.chain_residues, residue_map, topo_spans) {
         EpistasisPoolPass2Policy::Pass1Only
-    } else if query_requests_full_epistasis_pool(ctx.query) || ctx.explicit_parent.is_some() {
+    } else if requires_full_epistasis_pool(ctx.query, ctx.explicit_parent, ctx.cargo_residues) {
         EpistasisPoolPass2Policy::FullAdaptive
     } else {
         EpistasisPoolPass2Policy::AdaptiveShallow15
@@ -2148,7 +2196,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .copied()
             .unwrap_or(PreReducedClusterBuildPlan {
                 cluster_id: seg.hit.cluster_id,
-                pass2_policy: initial_primary_pool_pass2_policy(query, input.explicit_parent),
+                pass2_policy: initial_primary_pool_pass2_policy(
+                    query,
+                    input.explicit_parent,
+                    input.search_cargo_residues,
+                ),
                 potts_policy: initial_potts_solve_policy(query, seg.is_primary),
                 use_primary_3d: seg.is_primary && pre_resolved_3d.is_some(),
             });
@@ -2190,6 +2242,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cluster_plans = pre_reduce_multidomain_cluster_plans(
             &SegmentPass2PolicyCtx {
                 chain_residues: &chain.residues,
+                cargo_residues: input.search_cargo_residues,
                 query,
                 explicit_parent: input.explicit_parent,
                 mature_bounds: ctx.mature_bounds,
@@ -2272,6 +2325,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         input: &SingleChainAuditInput<'_>,
         stage1: &ChainBiologyStage1<'_>,
     ) -> Option<std::sync::Arc<PrecomputedCluster3d>> {
+        if input.spine.is_parent_anchored_3d {
+            return input.spine.pre_resolved_3d.clone();
+        }
         let parent = input.explicit_parent?;
         if parent.residues.is_empty() || parent.residues == input.chain.residues {
             return None;
@@ -3036,9 +3092,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pinned_seq_id,
                 max_active_cols: query.max_active_cols.clamp(2, 64),
                 top_k: query.top_k.clamp(1, 32),
-                precomputed_3d: input.spine.pre_resolved_3d.as_deref(),
+                precomputed_3d: ctx.fitness_3d_opt(),
                 potts_policy: initial_potts_solve_policy(query, true),
-                pass2_policy: initial_primary_pool_pass2_policy(query, input.explicit_parent),
+                pass2_policy: initial_primary_pool_pass2_policy(
+                    query,
+                    input.explicit_parent,
+                    input.search_cargo_residues,
+                ),
                 precomputed_primary_hits: self.build_precomputed_primary_hits(input),
             },
         )
@@ -3061,7 +3121,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 self.universe_mask(),
             ),
             pinned_seq_id,
-            pass2_policy: initial_primary_pool_pass2_policy(input.query, input.explicit_parent),
+            pass2_policy: initial_primary_pool_pass2_policy(
+                input.query,
+                input.explicit_parent,
+                input.search_cargo_residues,
+            ),
             precomputed_primary_hits: self.build_precomputed_primary_hits(input),
         }
     }

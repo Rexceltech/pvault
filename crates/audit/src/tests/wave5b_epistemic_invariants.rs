@@ -30,7 +30,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
     assert_eq!(core::mem::size_of::<Option<Structure3dCoverageTier>>(), 1);
 
     assert_eq!(AuditConflictCode::ALL.len(), 27);
-    assert_eq!(AuditObservationCode::ALL.len(), 43);
+    assert_eq!(AuditObservationCode::ALL.len(), 46);
     assert_eq!(AuditSkippedCode::ALL.len(), 19);
 
     let mut seen = BTreeSet::new();
@@ -55,7 +55,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
             code.as_str()
         );
     }
-    assert_eq!(seen.len(), 89);
+    assert_eq!(seen.len(), 92);
 }
 
 #[test]
@@ -96,43 +96,7 @@ fn wave5b_evidence_coverage_boundaries_and_heteromer_rollup() {
         DomainCoverageTier::Mapped
     );
 
-    // Structure3dCoverageTier bidirectional boundaries (INV-W9-SOLVED-TIER-BIDIR-4)
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(None, None, false),
-        Structure3dCoverageTier::None
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(0), Some(100), false),
-        Structure3dCoverageTier::None
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(1), Some(100), false),
-        Structure3dCoverageTier::Partial
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(19), Some(100), false),
-        Structure3dCoverageTier::Partial
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(79), Some(100), false),
-        Structure3dCoverageTier::Partial
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(96), Some(36), false),
-        Structure3dCoverageTier::Partial
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(100), Some(100), true),
-        Structure3dCoverageTier::Partial
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(80), Some(80), false),
-        Structure3dCoverageTier::Full
-    );
-    assert_eq!(
-        Structure3dCoverageTier::from_bidirectional_coverage_pct(Some(100), Some(100), false),
-        Structure3dCoverageTier::Full
-    );
+    assert_structure_3d_coverage_boundaries();
 
     // Rollup: empty -> None, heteromer -> componentwise minimum (commutative)
     assert_eq!(
@@ -162,6 +126,72 @@ fn wave5b_evidence_coverage_boundaries_and_heteromer_rollup() {
         EvidenceCoverageDto::rollup_min([shallow_partial, deep_full]),
         expected
     );
+}
+
+fn assert_structure_3d_coverage_boundaries() {
+    use crate::dto::Structure3dCoverageConstraint as C;
+    for (q, t, constraint, expected) in [
+        (None, None, C::Unconstrained, Structure3dCoverageTier::None),
+        (
+            Some(0),
+            Some(100),
+            C::Unconstrained,
+            Structure3dCoverageTier::None,
+        ),
+        (
+            Some(1),
+            Some(100),
+            C::Unconstrained,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(19),
+            Some(100),
+            C::Unconstrained,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(79),
+            Some(100),
+            C::Unconstrained,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(96),
+            Some(36),
+            C::Unconstrained,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(100),
+            Some(100),
+            C::SevereTruncation,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(100),
+            Some(100),
+            C::MultidomainComposite,
+            Structure3dCoverageTier::Partial,
+        ),
+        (
+            Some(80),
+            Some(80),
+            C::Unconstrained,
+            Structure3dCoverageTier::Full,
+        ),
+        (
+            Some(100),
+            Some(100),
+            C::Unconstrained,
+            Structure3dCoverageTier::Full,
+        ),
+    ] {
+        assert_eq!(
+            Structure3dCoverageTier::from_bidirectional_coverage_pct(q, t, constraint),
+            expected
+        );
+    }
 }
 
 #[test]
