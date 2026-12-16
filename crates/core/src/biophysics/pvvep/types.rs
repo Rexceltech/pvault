@@ -253,6 +253,295 @@ pub const fn compute_pvvep07_evo_edge_in_dim(max_rel_pos: usize) -> usize {
     (2 * max_rel_pos + 1) + PVVEP07_EVO_EDGE_SCALAR_DIM
 }
 
+// ---------------------------------------------------------------------------
+// `PVVEP08` (`v8.0`) Zero-OOF Dual-Tower Wire & Architecture Constants (`RM-191`)
+// ---------------------------------------------------------------------------
+
+/// 8-byte `PVVEP08` magic header (`b"PVVEP08\x00"`).
+pub const PVVEP08_MAGIC: [u8; 8] = *b"PVVEP08\0";
+/// Supported `PVVEP08` wire format version (`8`).
+pub const PVVEP08_VERSION: u32 = 8;
+/// Mandatory cache-line alignment in bytes for `PVVEP08` header, members, and tensor slabs (`64 B`).
+pub const PVVEP08_ALIGN: usize = 64;
+/// Exact fixed `PVVEP08` wire header size in bytes (`512 B`).
+pub const PVVEP08_HEADER_BYTES: usize = 512;
+/// Exact reserved tail bytes at `[324..512)` in `RawPvvep08Header` (`188 B`).
+pub const PVVEP08_HEADER_RESERVED_BYTES: usize = 188;
+/// `EvoTowerV6` clean node input width (`218` = `238` minus dropped `#34` `e_ind` 20D).
+pub const PVVEP08_EVO_NODE_IN_DIM: usize = 218;
+/// `EvoTowerV6` `boltz_gate_fc2` output width (`2`: `[b4, b16]`, dropping `#34`).
+pub const PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: usize = 2;
+/// Fixed BLOSUM62 PCA-4 bilinear rank (`4` principal components, `75.61%` covariance variance).
+pub const PVVEP08_EVO_BLOSUM_PCA4_RANK: usize = 4;
+/// Fixed BLOSUM62 PCA-4 bilinear edge summary dimension (`4 * 4 = 16`, `B_uv = U^T J_uv U`).
+pub const PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM: usize =
+    PVVEP08_EVO_BLOSUM_PCA4_RANK * PVVEP08_EVO_BLOSUM_PCA4_RANK;
+/// `Struct3dTowerV4` trailing `s3d_phys_skip_weights` slab width (`16` `f32` = `64 B` aligned).
+pub const PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS: usize = 16;
+/// Number of active decoupled physical skip scalars in `s3d_phys_skip_weights[0..5]`:
+/// `[λ_MJ_h, λ_MJ_J, λ_helix, λ_sheet, λ_pos_phi]`.
+pub const PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN: usize = 5;
+
+/// Computes exact `EvoTowerV6` edge input width (`75` when `use_blosum_pca4 = false`,
+/// `91` when `use_blosum_pca4 = true` at `max_rel_pos = 32`), matching `constants.py::compute_pvvep08_evo_edge_in_dim`.
+#[inline]
+#[must_use]
+pub const fn compute_pvvep08_evo_edge_in_dim(max_rel_pos: usize, use_blosum_pca4: bool) -> usize {
+    compute_pvvep07_evo_edge_in_dim(max_rel_pos)
+        + if use_blosum_pca4 {
+            PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM
+        } else {
+            0
+        }
+}
+
+/// Hardcoded `20 × 4` orthonormal BLOSUM62 PCA-4 eigenvector matrix `U` (`INV-V80-EVOV6-CLEAN-218D-PCA4-4`).
+///
+/// Top-4 eigenvectors of the column-centered `BLOSUM62_20X20_SCORES` covariance matrix (`B_c^T B_c`,
+/// canonical `ACDEFGHIKLMNPQRSTVWY` order) with deterministic sign convention (largest-magnitude
+/// entry in each column strictly positive). Frozen identically as a numeric literal in both Rust
+/// and Python (`constants.py::BLOSUM62_PCA4_U`) so LAPACK sign ambiguity can never break bit-parity.
+pub const BLOSUM62_PCA4_U: [[f64; PVVEP08_EVO_BLOSUM_PCA4_RANK]; NUM_AA_CHANNELS] = [
+    [
+        0.020_665_103_172_172_51,
+        -0.210_493_620_406_963_07,
+        0.094_723_284_503_825_28,
+        0.024_712_093_636_205_51,
+    ], // A
+    [
+        -0.198_250_842_214_972_27,
+        -0.255_617_226_736_853_4,
+        0.343_567_327_257_054_86,
+        0.293_462_585_450_339_7,
+    ], // C
+    [
+        0.307_255_768_042_827,
+        0.000_516_133_309_404_729_4,
+        0.040_157_834_826_909_07,
+        0.152_759_094_251_172_48,
+    ], // D
+    [
+        0.290_675_240_400_784_13,
+        0.052_098_632_445_625_16,
+        -0.213_432_582_866_245_45,
+        -0.101_774_471_734_005_06,
+    ], // E
+    [
+        -0.302_638_955_958_097_37,
+        0.230_287_968_989_846_13,
+        -0.133_560_431_679_187_66,
+        0.196_539_855_946_424_95,
+    ], // F
+    [
+        0.174_476_573_776_78,
+        0.039_295_934_649_862_59,
+        0.394_211_431_104_759_15,
+        0.053_841_051_326_898_23,
+    ], // G
+    [
+        0.144_269_090_218_675_34,
+        0.354_480_806_173_202_77,
+        -0.254_073_356_023_699_07,
+        0.474_267_352_430_035_7,
+    ], // H
+    [
+        -0.271_791_629_260_263_4,
+        -0.258_823_497_930_388_6,
+        -0.250_683_217_638_575_8,
+        0.118_624_430_844_061_78,
+    ], // I
+    [
+        0.224_850_979_046_358_78,
+        -0.009_501_220_918_238_377,
+        -0.250_212_610_362_012_5,
+        -0.239_224_809_792_563_36,
+    ], // K
+    [
+        -0.261_537_153_586_968_16,
+        -0.196_906_281_728_302_68,
+        -0.281_367_790_154_375_8,
+        -0.041_234_547_771_469_274,
+    ], // L
+    [
+        -0.180_161_548_408_596_4,
+        -0.134_532_167_700_074_67,
+        -0.289_688_805_851_474_55,
+        -0.150_113_049_329_899_97,
+    ], // M
+    [
+        0.297_416_457_672_054_16,
+        0.048_792_309_051_335_06,
+        -0.057_363_384_972_594_01,
+        0.321_262_402_396_185_7,
+    ], // N
+    [
+        0.180_481_321_240_606_1,
+        -0.155_502_821_188_035_6,
+        0.058_145_707_174_654_61,
+        -0.266_538_588_966_530_7,
+    ], // P
+    [
+        0.215_449_760_190_714_93,
+        0.067_398_457_670_157_92,
+        -0.264_575_123_959_193_97,
+        -0.203_052_291_322_717_38,
+    ], // Q
+    [
+        0.202_849_751_279_533_8,
+        0.042_902_295_596_597_646,
+        -0.272_570_784_747_401_7,
+        -0.161_481_069_625_145_7,
+    ], // R
+    [
+        0.166_893_474_745_373_75,
+        -0.102_993_720_472_749_8,
+        0.069_994_326_951_788_24,
+        0.119_722_134_943_783_09,
+    ], // S
+    [
+        0.041_685_756_907_059_18,
+        -0.168_532_889_187_349_46,
+        0.002_754_658_532_067_096_2,
+        0.017_931_145_392_098_23,
+    ], // T
+    [
+        -0.208_917_140_858_486_87,
+        -0.281_855_717_333_610_7,
+        -0.210_266_698_531_203_7,
+        0.022_924_513_825_566_737,
+    ], // V
+    [
+        -0.292_849_281_713_940_65,
+        0.522_651_231_605_439_2,
+        0.248_306_863_952_579_56,
+        -0.454_465_704_671_249_3,
+    ], // W
+    [
+        -0.213_639_808_880_182_83,
+        0.398_610_759_513_078_9,
+        -0.194_296_704_809_754_06,
+        0.233_037_804_275_502_14,
+    ], // Y
+];
+
+/// Closed 0-parameter analytical Convex `LoP` fusion rule discriminant for `PVVEP08`
+/// (`INV-PVVEP08-ZERO-OOF-SCALARS-1`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pvvep08FusionMode {
+    /// `D3-eq`: Equal coverage-proportional Convex `LoP` (`m_evo = I[has_msa_col && N_eff > 0]`).
+    #[default]
+    EqualConvexLop = 0,
+    /// `D4-div-k1`: Shannon information gain + canonical Laplace `k = 1` molecular-clock `N_eff_div`.
+    ShannonDivK1ConvexLop = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Pvvep08FusionMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Pvvep08FusionMode>>() == 1);
+
+impl Pvvep08FusionMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::EqualConvexLop),
+            1 => Some(Self::ShannonDivK1ConvexLop),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Decoupled 5-scalar strictly WT-free physics skip weights for one `Struct3dTowerV4` member
+/// (`INV-V80-S3D-WTFREE-PHYS-SKIP-3`), stored post-`softplus` in the 64B-aligned trailing slab.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pvvep08Struct3dPhysSkipWeights {
+    /// 1-body Miyazawa–Jernigan Table 3 hydrophobic burial scalar (`deg_{8Å} * (r_a - μ)`).
+    pub lambda_mj_h: f32,
+    /// 2-body Miyazawa–Jernigan Table 3 double-centered contact scalar (`A_ij * J_dc`).
+    pub lambda_mj_j: f32,
+    /// DSSP $\alpha$-helix propensity scalar (`nats / (kcal/mol)`).
+    pub lambda_helix: f32,
+    /// DSSP $\beta$-sheet propensity scalar (`nats / (kcal/mol)`).
+    pub lambda_sheet: f32,
+    /// Positive-$\phi$ Glycine backbone preference scalar (`nats / (kcal/mol)`).
+    pub lambda_pos_phi: f32,
+}
+
+impl Default for Pvvep08Struct3dPhysSkipWeights {
+    fn default() -> Self {
+        Self {
+            lambda_mj_h: super::struct_physics::S3D_V4_INIT_LAMBDA_MJ_H,
+            lambda_mj_j: super::struct_physics::S3D_V4_INIT_LAMBDA_MJ_J,
+            lambda_helix: super::struct_physics::S3D_V4_INIT_LAMBDA_BB_INV_RT,
+            lambda_sheet: super::struct_physics::S3D_V4_INIT_LAMBDA_BB_INV_RT,
+            lambda_pos_phi: super::struct_physics::S3D_V4_INIT_LAMBDA_BB_INV_RT,
+        }
+    }
+}
+
+impl Pvvep08Struct3dPhysSkipWeights {
+    /// Validates and unpacks a 16-float (`64 B`) `s3d_phys_skip_weights` slab fail-closed
+    /// (slots `0..5` finite `>= 0.0`, reserved slots `5..16` strictly `0.0`).
+    pub fn from_slab_checked(slab: &[f32]) -> Result<Self, PvvepError> {
+        if slab.len() != PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS {
+            return Err(PvvepError::InvalidDimensions(
+                "s3d_phys_skip_weights slab must have exactly 16 f32 entries (64 B)",
+            ));
+        }
+        for &w in &slab[..PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN] {
+            if !w.is_finite() || w < 0.0_f32 {
+                return Err(PvvepError::InvalidDimensions(
+                    "s3d_phys_skip_weights[0..5] must be finite and >= 0.0",
+                ));
+            }
+        }
+        for &pad in &slab[PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN..] {
+            if pad.to_bits() != 0u32 {
+                return Err(PvvepError::InvalidDimensions(
+                    "s3d_phys_skip_weights[5..16] reserved tail must be strictly zero",
+                ));
+            }
+        }
+        Ok(Self {
+            lambda_mj_h: slab[0],
+            lambda_mj_j: slab[1],
+            lambda_helix: slab[2],
+            lambda_sheet: slab[3],
+            lambda_pos_phi: slab[4],
+        })
+    }
+
+    /// Encodes the 5 active scalars into a 64B-aligned 16-float slab with zeroed tail `[5..16)`.
+    #[inline]
+    #[must_use]
+    pub const fn to_slab(self) -> [f32; PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS] {
+        [
+            self.lambda_mj_h,
+            self.lambda_mj_j,
+            self.lambda_helix,
+            self.lambda_sheet,
+            self.lambda_pos_phi,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+            0.0_f32,
+        ]
+    }
+}
+
 /// Typed 10-bit AA-agnostic `PV3DCOF2` pocket bitmask packed into `cofactor_class_mask_u16`
 /// (`bits 0..=9`; matches `constants.py::CofactorPocketBits`).
 #[repr(transparent)]

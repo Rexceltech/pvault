@@ -254,6 +254,147 @@ PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR: float = 1.0
 PVVEP07_DEFAULT_FUSION_AFDB_PACK_K: float = 0.0
 PVVEP07_DEFAULT_INDEL_MODE: int = PVVEP07_INDEL_MODE_UNIFIED_MDI
 
+# ---------------------------------------------------------------------------
+# Stage 8 PVVEP08 Zero-OOF Dual-Tower (`Struct3dTowerV4` + `EvoTowerV6`) Constants
+# ---------------------------------------------------------------------------
+
+PVVEP08_MAGIC: bytes = b"PVVEP08\x00"
+PVVEP08_VERSION: int = 8
+PVVEP08_ALIGN: int = 64
+PVVEP08_HEADER_BYTES: int = 512
+PVVEP08_HEADER_RESERVED_BYTES: int = 188
+PVVEP08_EVO_NODE_IN_DIM: int = 218
+PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: int = 2
+PVVEP08_EVO_DEFAULT_D_MODEL: int = 160
+PVVEP08_EVO_DEFAULT_NUM_LAYERS: int = 4
+PVVEP08_EVO_BLOSUM_PCA4_RANK: int = 4
+PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM: int = PVVEP08_EVO_BLOSUM_PCA4_RANK * PVVEP08_EVO_BLOSUM_PCA4_RANK  # 16
+PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS: int = 16  # 64 B aligned
+PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN: int = 5  # [lambda_MJ_h, lambda_MJ_J, lambda_helix, lambda_sheet, lambda_pos_phi]
+
+EVO_V8_OFF_GAUSS_DCA_SUMMARY: int = 209  # [209..212) (dropped #34 e_ind [209..229))
+EVO_V8_OFF_POS: int = 212  # [212..218)
+EVO_V8_MSA_ALL_DIM: int = 212  # [0..212)
+EVO_V8_NODE_IN_DIM: int = PVVEP08_EVO_NODE_IN_DIM  # 218
+
+PVVEP08_DIV_SHELL_WEIGHTS: tuple[float, ...] = (0.05, 0.20, 0.40, 0.60, 0.80)
+
+
+class Pvvep08FusionMode(IntEnum):
+    """Closed 0-parameter analytical Convex LoP fusion mode (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`)."""
+
+    EQUAL_CONVEX_LOP = 0  # D3-eq
+    SHANNON_DIV_K1_CONVEX_LOP = 1  # D4-div-k1
+
+
+# Hardcoded 20 x 4 orthonormal BLOSUM62 PCA-4 eigenvector matrix U (`INV-V80-EVOV6-CLEAN-218D-PCA4-4`).
+# Bit-identical literal to Rust `pvault_core::biophysics::pvvep::types::BLOSUM62_PCA4_U`.
+BLOSUM62_PCA4_U: tuple[tuple[float, float, float, float], ...] = (
+    (0.02066510317217251, -0.21049362040696307, 0.09472328450382528, 0.02471209363620551),  # A
+    (-0.19825084221497227, -0.2556172267368534, 0.34356732725705486, 0.2934625854503397),  # C
+    (0.307255768042827, 0.0005161333094047294, 0.04015783482690907, 0.15275909425117248),  # D
+    (0.29067524040078413, 0.05209863244562516, -0.21343258286624545, -0.10177447173400506),  # E
+    (-0.30263895595809737, 0.23028796898984613, -0.13356043167918766, 0.19653985594642495),  # F
+    (0.17447657377678, 0.03929593464986259, 0.39421143110475915, 0.05384105132689823),  # G
+    (0.14426909021867534, 0.35448080617320277, -0.25407335602369907, 0.4742673524300357),  # H
+    (-0.2717916292602634, -0.2588234979303886, -0.2506832176385758, 0.11862443084406178),  # I
+    (0.22485097904635878, -0.009501220918238377, -0.2502126103620125, -0.23922480979256336),  # K
+    (-0.26153715358696816, -0.19690628172830268, -0.2813677901543758, -0.041234547771469274),  # L
+    (-0.1801615484085964, -0.13453216770007467, -0.28968880585147455, -0.15011304932989997),  # M
+    (0.29741645767205416, 0.04879230905133506, -0.05736338497259401, 0.3212624023961857),  # N
+    (0.1804813212406061, -0.1555028211880356, 0.05814570717465461, -0.2665385889665307),  # P
+    (0.21544976019071493, 0.06739845767015792, -0.26457512395919397, -0.20305229132271738),  # Q
+    (0.2028497512795338, 0.042902295596597646, -0.2725707847474017, -0.1614810696251457),  # R
+    (0.16689347474537375, -0.1029937204727498, 0.06999432695178824, 0.11972213494378309),  # S
+    (0.04168575690705918, -0.16853288918734946, 0.0027546585320670962, 0.01793114539209823),  # T
+    (-0.20891714085848687, -0.2818557173336107, -0.2102666985312037, 0.022924513825566737),  # V
+    (-0.29284928171394065, 0.5226512316054392, 0.24830686395257956, -0.4544657046712493),  # W
+    (-0.21363980888018283, 0.3986107595130789, -0.19429670480975406, 0.23303780427550214),  # Y
+)
+BLOSUM62_PCA4_U_F64: np.ndarray = np.asarray(BLOSUM62_PCA4_U, dtype=np.float64)
+assert BLOSUM62_PCA4_U_F64.shape == (NUM_AA_CHANNELS, PVVEP08_EVO_BLOSUM_PCA4_RANK)
+
+# Struct3dTowerV4 WT-Free Physics Skip Constants (`INV-V80-S3D-WTFREE-PHYS-SKIP-3`)
+# Bit-identical to Rust `pvault_core::biophysics::pvvep::struct_physics`.
+RT_300K_KCAL_PER_MOL: float = 0.59616
+S3D_V4_SIN_15_DEG: float = float(np.float32(0.25881904))
+S3D_V4_POS_PHI_GLY_KCAL: float = 2.5
+S3D_V4_CB_CUTOFF_SQ: float = 64.0  # 8.0 A squared
+S3D_V4_INIT_LAMBDA_MJ_H: float = 0.10
+S3D_V4_INIT_LAMBDA_MJ_J: float = 0.10
+S3D_V4_INIT_LAMBDA_BB_INV_RT: float = float(np.float32(0.7 / RT_300K_KCAL_PER_MOL))
+S3D_V4_PHYS_SKIP_L2_ANCHOR: float = 1.0e-2
+S3D_V4_PHYS_SKIP_INIT_TUPLE: tuple[float, float, float, float, float] = (
+    S3D_V4_INIT_LAMBDA_MJ_H,
+    S3D_V4_INIT_LAMBDA_MJ_J,
+    S3D_V4_INIT_LAMBDA_BB_INV_RT,
+    S3D_V4_INIT_LAMBDA_BB_INV_RT,
+    S3D_V4_INIT_LAMBDA_BB_INV_RT,
+)
+
+
+def _build_s3d_v4_physics_basis_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Constructs exact zero-sum MJ Table 3 + Pace-Scholtz + Kim-Berg + PosPhi-Gly basis tables."""
+    order = (1, 10, 4, 7, 9, 17, 18, 19, 0, 5, 16, 15, 11, 13, 2, 3, 6, 14, 8, 12)
+    upper = (
+        (-5.44, -4.99, -5.80, -5.50, -5.83, -4.96, -4.95, -4.16, -3.57, -3.16, -3.11, -2.86, -2.59, -2.85, -2.41, -2.27, -3.60, -2.57, -1.95, -3.07),
+        (-5.46, -6.56, -6.02, -6.41, -5.32, -5.55, -4.91, -3.94, -3.39, -3.51, -3.03, -2.95, -3.30, -2.57, -2.89, -3.98, -3.12, -2.48, -3.45),
+        (-7.26, -6.84, -7.28, -6.29, -6.16, -5.66, -4.81, -4.13, -4.28, -4.02, -3.75, -4.10, -3.48, -3.56, -4.77, -3.98, -3.36, -4.25),
+        (-6.54, -7.04, -6.05, -5.78, -5.25, -4.58, -3.78, -4.03, -3.52, -3.24, -3.67, -3.17, -3.27, -4.14, -3.63, -3.01, -3.76),
+        (-7.37, -6.48, -6.14, -5.67, -4.91, -4.16, -4.34, -3.92, -3.74, -4.04, -3.40, -3.59, -4.54, -4.03, -3.37, -4.20),
+        (-5.52, -5.18, -4.62, -4.04, -3.38, -3.46, -3.05, -2.83, -3.07, -2.48, -2.67, -3.58, -3.07, -2.49, -3.32),
+        (-5.06, -4.66, -3.82, -3.42, -3.22, -2.99, -3.07, -3.11, -2.84, -2.99, -3.98, -3.41, -2.69, -3.73),
+        (-4.17, -3.36, -3.01, -3.01, -2.78, -2.76, -2.97, -2.76, -2.79, -3.52, -3.16, -2.60, -3.19),
+        (-2.72, -2.31, -2.32, -2.01, -1.84, -1.89, -1.70, -1.51, -2.41, -1.83, -1.31, -2.03),
+        (-2.24, -2.08, -1.82, -1.74, -1.66, -1.59, -1.22, -2.15, -1.72, -1.15, -1.87),
+        (-2.12, -1.96, -1.88, -1.90, -1.80, -1.74, -2.42, -1.90, -1.31, -1.90),
+        (-1.67, -1.58, -1.49, -1.63, -1.48, -2.11, -1.62, -1.05, -1.57),
+        (-1.68, -1.71, -1.68, -1.51, -2.08, -1.64, -1.21, -1.53),
+        (-1.54, -1.46, -1.42, -1.98, -1.80, -1.29, -1.73),
+        (-1.21, -1.02, -2.32, -2.29, -1.68, -1.33),
+        (-0.91, -2.15, -2.27, -1.80, -1.26),
+        (-3.05, -2.16, -1.35, -2.25),
+        (-1.55, -0.59, -1.70),
+        (-0.12, -0.97),
+        (-1.75,),
+    )
+    mj_energy = np.zeros((NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float64)
+    for i, row in enumerate(upper):
+        ai = order[i]
+        for off, val in enumerate(row):
+            aj = order[i + off]
+            mj_energy[ai, aj] = val
+            mj_energy[aj, ai] = val
+    # Fitness orientation (higher = fitter): M_fit = -MJ_MAT
+    m_fit = -mj_energy
+    row_mean = m_fit.mean(axis=1)  # [20]
+    grand_mean = float(row_mean.mean())
+    mj_1body = (row_mean - grand_mean).astype(np.float32)
+    mj_2body_dc = (m_fit - row_mean[:, None] - row_mean[None, :] + grand_mean).astype(np.float32)
+
+    helix_pen = np.array(
+        [0.00, 0.68, 0.69, 0.40, 0.54, 1.00, 0.61, 0.41, 0.26, 0.21, 0.24, 0.65, 3.16, 0.39, 0.21, 0.50, 0.66, 0.61, 0.49, 0.53],
+        dtype=np.float64,
+    )
+    sheet_pen = np.array(
+        [0.80, 0.48, 1.38, 0.99, 0.14, 1.80, 0.82, 0.00, 0.73, 0.49, 0.28, 0.92, 3.00, 0.77, 0.55, 0.30, 0.17, 0.18, 0.46, 0.04],
+        dtype=np.float64,
+    )
+    helix_basis = (-(helix_pen - helix_pen.mean())).astype(np.float32)
+    sheet_basis = (-(sheet_pen - sheet_pen.mean())).astype(np.float32)
+    pos_phi_gly = np.full((NUM_AA_CHANNELS,), -S3D_V4_POS_PHI_GLY_KCAL / float(NUM_AA_CHANNELS), dtype=np.float64)
+    pos_phi_gly[5] += S3D_V4_POS_PHI_GLY_KCAL  # Glycine index = 5
+    return mj_1body, mj_2body_dc, helix_basis, sheet_basis, pos_phi_gly.astype(np.float32)
+
+
+(
+    MJ_1BODY_R_MINUS_MU_F32,
+    MJ_2BODY_J_DC_F32,
+    HELIX_BASIS_KCAL_F32,
+    SHEET_BASIS_KCAL_F32,
+    POS_PHI_GLY_BASIS_KCAL_F32,
+) = _build_s3d_v4_physics_basis_tables()
+
 VEP_DEFAULT_K_NEIGHBORS: int = 32
 VEP_DUAL_3D_NEIGHBORS: int = 24
 VEP_DUAL_APCMI_NEIGHBORS: int = 8
@@ -345,6 +486,17 @@ def compute_pvvep07_evo_edge_in_dim(
 ) -> int:
     """Computes exact `PVVEP07` `EvoTowerV5` edge feature width (`75` at `max_rel_pos=32`)."""
     return (2 * int(max_rel_pos) + 1) + PVVEP07_EVO_EDGE_SCALAR_DIM
+
+
+def compute_pvvep08_evo_edge_in_dim(
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+    *,
+    use_blosum_pca4: bool = False,
+) -> int:
+    """Computes exact `PVVEP08` `EvoTowerV6` edge feature width (`75` or `91` at `max_rel_pos=32`)."""
+    return compute_pvvep07_evo_edge_in_dim(max_rel_pos) + (
+        PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM if use_blosum_pca4 else 0
+    )
 
 
 def encode_struct3d_v3_gnm_block_numpy(

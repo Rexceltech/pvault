@@ -1141,6 +1141,7 @@ impl ChainVepCache {
             PvvepAnyWeightsView::V1(v1_view) => {
                 self.build_v1_landscape(&v1_view, ref_residues, staged_pool.as_ref(), prep)
             }
+            PvvepAnyWeightsView::V8(_) => None,
         }
     }
 

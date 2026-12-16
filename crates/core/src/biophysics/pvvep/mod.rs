@@ -19,9 +19,14 @@ pub mod indel_scoring;
 pub mod kernel;
 pub mod kernel_v2;
 pub mod optimize;
+pub mod pvvep08_format;
+pub mod pvvep08_fusion;
+pub mod pvvep08_kernel;
 pub mod struct_physics;
 pub mod types;
 
+#[cfg(test)]
+mod pvvep08_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -58,7 +63,9 @@ pub use fusion::{
 pub use indel_scoring::{
     IndelSpan, IndelTransitionSimplex, RegisterShiftWindow, score_pvvep07_indel_edit,
     score_pvvep07_indel_edit_span, score_pvvep07_indel_edit_span_unified_mdi,
-    score_pvvep07_indel_edit_span_unified_mdi_with_3d,
+    score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_pvvep08_indel_edit_nats,
+    score_pvvep08_indel_edit_span_unified_mdi_nats,
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
 };
 pub use kernel::{
     PvvepPottsOutput, PvvepScratch, infer_pvvep, infer_pvvep_from_precomputed_graph,
@@ -77,15 +84,29 @@ pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
     PvvepOptimizeError, SiteConstraint, SiteMutation, optimize_constructs, pairwise_hamming,
 };
+pub use pvvep08_format::{
+    Pvvep08Config, Pvvep08EvoConfig, Pvvep08FusionConfig, Pvvep08Struct3dMemberView,
+    Pvvep08WeightsProof, Pvvep08WeightsView, RawPvvep08Header, SyntheticPvvep08Spec,
+    build_synthetic_pvvep08_buf, compute_pvvep08_evo_member_stride_u64,
+    compute_pvvep08_header_crc32c, compute_pvvep08_s3d_member_stride_u64, validate_pvvep08_bytes,
+};
+pub use pvvep08_fusion::{
+    Pvvep08FusedOutput, compute_convex_lop_weights_site, compute_d4_div_k1_laplace_factor,
+    compute_pvvep08_tower_cond_w_f64, compute_shannon_info_gain_site_f64,
+    eval_sqrtw_mm_epistasis_raw_nats_f64, fuse_pvvep08_towers,
+};
+pub use pvvep08_kernel::{infer_pvvep08, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward};
 pub use struct_physics::{
-    GNM_MAX_COMPONENT_SIZE, GNM_MIN_COMPONENT_SIZE, GnmSpectrumSummary, KcalPerMol,
-    NUM_GNM_DYNAMICS_CHANNELS, RT_300K_KCAL_PER_MOL, RtUnits, compute_bounded_gnm_dynamics,
-    compute_pure_physics_ddg_f16,
+    GNM_MAX_COMPONENT_SIZE, GNM_MIN_COMPONENT_SIZE, GnmSpectrumSummary, HELIX_BASIS_KCAL,
+    KcalPerMol, MJ_1BODY_R_MINUS_MU, MJ_2BODY_J_DC, NUM_GNM_DYNAMICS_CHANNELS,
+    POS_PHI_GLY_BASIS_KCAL, RT_300K_KCAL_PER_MOL, RtUnits, S3D_V4_INIT_LAMBDA_BB_INV_RT,
+    S3D_V4_INIT_LAMBDA_MJ_H, S3D_V4_INIT_LAMBDA_MJ_J, S3D_V4_POS_PHI_GLY_KCAL, S3D_V4_SIN_15_DEG,
+    SHEET_BASIS_KCAL, compute_bounded_gnm_dynamics, compute_pure_physics_ddg_f16,
 };
 pub use types::{
-    CofactorPocketBits, IndelRegisterPolicy, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS,
-    NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS, NUM_TKF91_INDEL_CHANNELS, PVVEP_ALIGN,
-    PVVEP_DEFAULT_LN_EPS, PVVEP_ENSEMBLE_MEAN_POTTS, PVVEP_HEADER_BYTES, PVVEP_MAGIC,
+    BLOSUM62_PCA4_U, CofactorPocketBits, IndelRegisterPolicy, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS,
+    NUM_PHYLO_SHELLS, NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS, NUM_TKF91_INDEL_CHANNELS,
+    PVVEP_ALIGN, PVVEP_DEFAULT_LN_EPS, PVVEP_ENSEMBLE_MEAN_POTTS, PVVEP_HEADER_BYTES, PVVEP_MAGIC,
     PVVEP_MAX_DIM, PVVEP_MAX_K_NEIGHBORS, PVVEP_MAX_LAYERS, PVVEP_MAX_MAX_REL_POS,
     PVVEP_MAX_MEMBERS, PVVEP_MAX_NUM_RBF, PVVEP_VERSION, PVVEP07_ALIGN,
     PVVEP07_DEFAULT_BOLTZ_SKIP_HIDDEN, PVVEP07_DEFAULT_BOLTZ_SKIP_MAX_SCALE,
@@ -115,15 +136,19 @@ pub use types::{
     PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_BASE_NODE_DIM,
     PVVEP07_STRUCT3D_EDGE_SCALAR_DIM, PVVEP07_STRUCT3D_GNM_DIM, PVVEP07_STRUCT3D_NODE_IN_DIM,
     PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS, PVVEP07_VERSION, PVVEP07_WEIGHT_DTYPE_FP32_BLIS,
-    Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr, Pvvep07HeaderFlags, Pvvep07PartnerInput,
-    Pvvep07ProteinInput, Pvvep07Struct3dExtra, PvvepApcMiCsr, PvvepEnsembleMode, PvvepError,
-    PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput, PvvepStruct3dInput,
+    PVVEP08_ALIGN, PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM, PVVEP08_EVO_BLOSUM_PCA4_RANK,
+    PVVEP08_EVO_BOLTZ_GATE_OUT_DIM, PVVEP08_EVO_NODE_IN_DIM, PVVEP08_HEADER_BYTES,
+    PVVEP08_HEADER_RESERVED_BYTES, PVVEP08_MAGIC, PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN,
+    PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS, PVVEP08_VERSION, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
+    Pvvep07HeaderFlags, Pvvep07PartnerInput, Pvvep07ProteinInput, Pvvep07Struct3dExtra,
+    Pvvep08FusionMode, Pvvep08Struct3dPhysSkipWeights, PvvepApcMiCsr, PvvepEnsembleMode,
+    PvvepError, PvvepModalityRegime, PvvepPhyloMsaInput, PvvepProteinInput, PvvepStruct3dInput,
     PvvepStructureModality, STATE3DI_UNMODELED_CODE, UNKNOWN_OR_GAP_AA_U8, VEP_BASE_NODE_DIM,
     VEP_DEFAULT_K_NEIGHBORS, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_DUAL_3D_NEIGHBORS,
     VEP_DUAL_APCMI_NEIGHBORS, VEP_EDGE_SCALAR_DIM, VEP_MSA_APCMI_NEIGHBORS,
     VEP_MSA_LOCAL_NEIGHBORS, VEP_NODE_IN_DIM, VEP_NUM_INDEL_CHANNELS, VEP_NUM_PAIR_ATOMS,
     VEP_RBF_D_MAX, VEP_RBF_D_MIN, VEP_SE3_EDGE_DIM, VEP_TORSION_DIM,
-    compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim, compute_vep_edge_in_dim,
-    f16_bits_is_finite, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8,
-    unpack_dssp_3di_u8,
+    compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim,
+    compute_pvvep08_evo_edge_in_dim, compute_vep_edge_in_dim, f16_bits_is_finite, f16_bits_to_f32,
+    f32_to_f16_bits, pack_dssp_3di_u8, quantize_simplex_20_u8, unpack_dssp_3di_u8,
 };

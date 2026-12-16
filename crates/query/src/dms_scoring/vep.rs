@@ -649,6 +649,9 @@ fn run_window_pvvep(
             };
             tuple
         }
+        PvvepAnyWeightsView::V8(_) => {
+            anyhow::bail!("PVVEP08 live dms_scoring cutover is scheduled for RM-191 Phase 4");
+        }
     };
 
     let neff = if used_msa {

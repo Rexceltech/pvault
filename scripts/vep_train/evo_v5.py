@@ -274,7 +274,9 @@ class EvoTowerV5(EvoTowerV4):
         gauss_dca_frob: Tensor,
         is_local_seq: Tensor,
         gauss_dca_edge_stats: Tensor | None = None,
+        blosum_pca4_edge: Tensor | None = None,
     ) -> Tensor:
+        del blosum_pca4_edge
         return compute_evo_v5_edge_features_torch(
             nbr_idx=nbr_idx,
             edge_mask=edge_mask,
@@ -297,7 +299,9 @@ class EvoTowerV5(EvoTowerV4):
         gauss_dca_frob: Tensor,
         is_local_seq: Tensor,
         gauss_dca_edge_stats: Tensor | None = None,
+        blosum_pca4_edge: Tensor | None = None,
     ) -> Tensor:
+        del blosum_pca4_edge
         return compute_evo_v5_edge_features_packed_torch(
             local_pos=local_pos,
             nbr_local_idx=nbr_local_idx,

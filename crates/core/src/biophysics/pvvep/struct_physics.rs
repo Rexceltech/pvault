@@ -749,6 +749,153 @@ const fn build_mj_matrix_canonical() -> [[RtUnits; NUM_AA_CHANNELS]; NUM_AA_CHAN
     mat
 }
 
+/// Exact `sin(15°)` threshold for zero-`atan2` positive-$\phi$ Glycine backbone skip
+/// (`valid_phi > 0.5 && sin_phi > S3D_V4_SIN_15_DEG` iff `15° < phi < 165°`; `INV-V80-S3D-WTFREE-PHYS-SKIP-3`).
+pub const S3D_V4_SIN_15_DEG: f32 = 0.258_819_04_f32;
+/// Positive-$\phi$ Glycine backbone strain preference magnitude (`+2.5 kcal/mol`, higher = fitter).
+pub const S3D_V4_POS_PHI_GLY_KCAL: f64 = 2.5_f64;
+/// Physical default init for `Struct3dTowerV4` 1-body MJ hydrophobic burial scalar (`λ_MJ_h`).
+pub const S3D_V4_INIT_LAMBDA_MJ_H: f32 = 0.10_f32;
+/// Physical default init for `Struct3dTowerV4` 2-body MJ contact scalar (`λ_MJ_J`).
+pub const S3D_V4_INIT_LAMBDA_MJ_J: f32 = 0.10_f32;
+/// Physical default init (`0.7 / RT_300K ≈ 1.17418 nats/(kcal/mol)`) for decoupled DSSP/Gly backbone skips.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "0.7 / 0.59616 ≈ 1.1741814 fits cleanly in finite f32 matching Python constants.py"
+)]
+pub const S3D_V4_INIT_LAMBDA_BB_INV_RT: f32 = (0.7_f64 / RT_300K_KCAL_PER_MOL) as f32;
+
+const fn build_mj_1body_r_minus_mu() -> [f32; NUM_AA_CHANNELS] {
+    let mut row_mean = [0.0_f64; NUM_AA_CHANNELS];
+    let mut grand_sum = 0.0_f64;
+    let mut a = 0usize;
+    while a < NUM_AA_CHANNELS {
+        let mut s = 0.0_f64;
+        let mut b = 0usize;
+        while b < NUM_AA_CHANNELS {
+            // Higher = fitter: M[a, b] = -MJ_MAT[a, b]
+            s += -MJ_MAT[a][b].0;
+            b += 1;
+        }
+        row_mean[a] = s / 20.0_f64;
+        grand_sum += row_mean[a];
+        a += 1;
+    }
+    let mu = grand_sum / 20.0_f64;
+    let mut out = [0.0_f32; NUM_AA_CHANNELS];
+    let mut i = 0usize;
+    while i < NUM_AA_CHANNELS {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Centered MJ Table 3 1-body entries lie strictly in [-3.0, +3.0] RT and fit cleanly in f32"
+        )]
+        {
+            out[i] = (row_mean[i] - mu) as f32;
+        }
+        i += 1;
+    }
+    out
+}
+
+const fn build_mj_2body_j_dc() -> [[f32; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] {
+    let mut row_mean = [0.0_f64; NUM_AA_CHANNELS];
+    let mut grand_sum = 0.0_f64;
+    let mut a = 0usize;
+    while a < NUM_AA_CHANNELS {
+        let mut s = 0.0_f64;
+        let mut b = 0usize;
+        while b < NUM_AA_CHANNELS {
+            s += -MJ_MAT[a][b].0;
+            b += 1;
+        }
+        row_mean[a] = s / 20.0_f64;
+        grand_sum += row_mean[a];
+        a += 1;
+    }
+    let mu = grand_sum / 20.0_f64;
+    let mut out = [[0.0_f32; NUM_AA_CHANNELS]; NUM_AA_CHANNELS];
+    let mut r = 0usize;
+    while r < NUM_AA_CHANNELS {
+        let mut c = 0usize;
+        while c < NUM_AA_CHANNELS {
+            let val = (-MJ_MAT[r][c].0) - row_mean[r] - row_mean[c] + mu;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Double-centered MJ Table 3 2-body entries lie strictly in [-3.0, +3.0] RT and fit cleanly in f32"
+            )]
+            {
+                out[r][c] = val as f32;
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    out
+}
+
+const fn build_neg_centered_kcal_basis(
+    penalties: &[KcalPerMol; NUM_AA_CHANNELS],
+) -> [f32; NUM_AA_CHANNELS] {
+    let mut sum = 0.0_f64;
+    let mut i = 0usize;
+    while i < NUM_AA_CHANNELS {
+        sum += penalties[i].0;
+        i += 1;
+    }
+    let mean = sum / 20.0_f64;
+    let mut out = [0.0_f32; NUM_AA_CHANNELS];
+    let mut a = 0usize;
+    while a < NUM_AA_CHANNELS {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Centered Pace-Scholtz / Kim-Berg propensities lie in [-3.2, +1.5] kcal/mol and fit cleanly in f32"
+        )]
+        {
+            out[a] = -(penalties[a].0 - mean) as f32;
+        }
+        a += 1;
+    }
+    out
+}
+
+const fn build_pos_phi_gly_basis_kcal() -> [f32; NUM_AA_CHANNELS] {
+    let mut out = [0.0_f32; NUM_AA_CHANNELS];
+    let mut a = 0usize;
+    while a < NUM_AA_CHANNELS {
+        let centered = if a == GLY_AA_IDX {
+            1.0_f64 - 0.05_f64
+        } else {
+            -0.05_f64
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Positive-phi Glycine basis lies in [-0.125, +2.375] kcal/mol and fits cleanly in f32"
+        )]
+        {
+            out[a] = (S3D_V4_POS_PHI_GLY_KCAL * centered) as f32;
+        }
+        a += 1;
+    }
+    out
+}
+
+/// Zero-sum 1-body Miyazawa–Jernigan (1996) Table 3 hydrophobic burial vector `(r_a - μ)`
+/// in Potts fitness orientation (`higher = fitter`, $RT$ units, `sum == 0`; `INV-V80-S3D-WTFREE-PHYS-SKIP-3`).
+pub const MJ_1BODY_R_MINUS_MU: [f32; NUM_AA_CHANNELS] = build_mj_1body_r_minus_mu();
+
+/// Double-centered symmetric 2-body Miyazawa–Jernigan (1996) Table 3 contact matrix `J_dc[a][b]`
+/// in Potts fitness orientation (`higher = fitter`, $RT$ units, `row/col sum == 0`; `INV-V80-S3D-WTFREE-PHYS-SKIP-3`).
+pub const MJ_2BODY_J_DC: [[f32; NUM_AA_CHANNELS]; NUM_AA_CHANNELS] = build_mj_2body_j_dc();
+
+/// Zero-sum Pace & Scholtz (1998) $\alpha$-helix propensity vector in `kcal/mol` (`higher = fitter`).
+pub const HELIX_BASIS_KCAL: [f32; NUM_AA_CHANNELS] = build_neg_centered_kcal_basis(&HELIX_PENALTY);
+
+/// Zero-sum Kim & Berg (1993) $\beta$-sheet propensity vector in `kcal/mol` (`higher = fitter`).
+pub const SHEET_BASIS_KCAL: [f32; NUM_AA_CHANNELS] = build_neg_centered_kcal_basis(&SHEET_PENALTY);
+
+/// Zero-sum positive-$\phi$ Glycine backbone preference vector `+2.5 * (I[a == G] - 1/20)` in `kcal/mol` (`higher = fitter`).
+pub const POS_PHI_GLY_BASIS_KCAL: [f32; NUM_AA_CHANNELS] = build_pos_phi_gly_basis_kcal();
+
 #[inline]
 fn cross_f64(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
     [

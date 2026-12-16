@@ -7,6 +7,7 @@ use super::format::{
     PvvepWeightsProof, PvvepWeightsView, SyntheticRng, align64_u64, check_64b_ptr_alignment,
     check_blis_dim, validate_pvvep_bytes,
 };
+use super::pvvep08_format::{Pvvep08WeightsProof, Pvvep08WeightsView, validate_pvvep08_bytes};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, PVVEP_DEFAULT_LN_EPS,
     PVVEP_HEADER_BYTES, PVVEP_MAGIC, PVVEP_MAX_K_NEIGHBORS, PVVEP_MAX_LAYERS,
@@ -31,8 +32,8 @@ use super::types::{
     PVVEP07_MAX_MEMBERS, PVVEP07_MAX_PARTNER_K_NEIGHBORS, PVVEP07_MAX_PARTNER_RESIDUES,
     PVVEP07_MAX_POTTS_TEMP, PVVEP07_MAX_SKIP_HIDDEN, PVVEP07_NUM_INDEL_HMM_CHANNELS,
     PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_NODE_IN_DIM, PVVEP07_VERSION,
-    PVVEP07_WEIGHT_DTYPE_FP32_BLIS, Pvvep07HeaderFlags, PvvepEnsembleMode, PvvepError,
-    VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
+    PVVEP07_WEIGHT_DTYPE_FP32_BLIS, PVVEP08_MAGIC, Pvvep07HeaderFlags, PvvepEnsembleMode,
+    PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN,
     compute_pvvep07_evo_edge_in_dim, compute_pvvep07_struct3d_edge_in_dim,
 };
 use crate::sha256::Sha256Hasher;
@@ -390,15 +391,12 @@ impl Pvvep07WeightsProof {
     }
 }
 
-/// Unified proof token for opening either `PVVEP01` or clean-break `PVVEP07` weight images.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Copy proof token created once at model open; boxing V5 would break Copy"
-)]
+/// Unified proof token for opening `PVVEP01`, `PVVEP07`, or zero-OOF `PVVEP08` weight images.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum PvvepAnyWeightsProof {
     V1(PvvepWeightsProof),
     V7(Pvvep07WeightsProof),
+    V8(Pvvep08WeightsProof),
 }
 
 impl PvvepAnyWeightsProof {
@@ -408,6 +406,7 @@ impl PvvepAnyWeightsProof {
         match self {
             Self::V1(p) => p.payload_sha256(),
             Self::V7(p) => p.payload_sha256(),
+            Self::V8(p) => p.payload_sha256(),
         }
     }
 
@@ -417,6 +416,7 @@ impl PvvepAnyWeightsProof {
         match self {
             Self::V1(p) => p.expected_len(),
             Self::V7(p) => p.expected_len(),
+            Self::V8(p) => p.expected_len(),
         }
     }
 }
@@ -661,11 +661,12 @@ impl<'a> Pvvep07WeightsView<'a> {
     }
 }
 
-/// Unified zero-copy weight view over either a `PVVEP01` or `PVVEP07` image.
+/// Unified zero-copy weight view over a `PVVEP01`, `PVVEP07`, or `PVVEP08` image.
 #[derive(Clone, Debug)]
 pub enum PvvepAnyWeightsView<'a> {
     V1(Box<PvvepWeightsView<'a>>),
     V7(Box<Pvvep07WeightsView<'a>>),
+    V8(Box<Pvvep08WeightsView<'a>>),
 }
 
 impl<'a> PvvepAnyWeightsView<'a> {
@@ -685,6 +686,9 @@ impl<'a> PvvepAnyWeightsView<'a> {
             PvvepAnyWeightsProof::V7(p) => {
                 Pvvep07WeightsView::from_validated_bytes(bytes, p).map(|v| Self::V7(Box::new(v)))
             }
+            PvvepAnyWeightsProof::V8(p) => {
+                Pvvep08WeightsView::from_validated_bytes(bytes, p).map(|v| Self::V8(Box::new(v)))
+            }
         }
     }
 }
@@ -699,7 +703,7 @@ fn cast_v5_header_ref(bytes: &[u8]) -> Result<&RawPvvep07Header, PvvepError> {
     })
 }
 
-fn add_tensor_bytes(acc: u64, numel: u64) -> Result<u64, PvvepError> {
+pub(super) fn add_tensor_bytes(acc: u64, numel: u64) -> Result<u64, PvvepError> {
     let raw = numel
         .checked_mul(4)
         .ok_or(PvvepError::InvalidDimensions("tensor bytes overflow"))?;
@@ -708,7 +712,12 @@ fn add_tensor_bytes(acc: u64, numel: u64) -> Result<u64, PvvepError> {
         .ok_or(PvvepError::InvalidDimensions("member stride overflow"))
 }
 
-fn add_linear_bytes(acc: u64, out_d: u64, in_d: u64, has_bias: bool) -> Result<u64, PvvepError> {
+pub(super) fn add_linear_bytes(
+    acc: u64,
+    out_d: u64,
+    in_d: u64,
+    has_bias: bool,
+) -> Result<u64, PvvepError> {
     let w = out_d
         .checked_mul(in_d)
         .ok_or(PvvepError::InvalidDimensions("linear weight overflow"))?;
@@ -726,18 +735,18 @@ fn add_ln_bytes(acc: u64, width: u64) -> Result<u64, PvvepError> {
 }
 
 #[derive(Copy, Clone)]
-struct BackboneDimsU64 {
-    d: u64,
-    m: u64,
-    ffn: u64,
-    jh: u64,
-    gb: u64,
-    num_layers: u32,
-    node_in: u64,
-    edge_in: u64,
+pub(super) struct BackboneDimsU64 {
+    pub d: u64,
+    pub m: u64,
+    pub ffn: u64,
+    pub jh: u64,
+    pub gb: u64,
+    pub num_layers: u32,
+    pub node_in: u64,
+    pub edge_in: u64,
 }
 
-fn compute_mpnn_backbone_bytes_u64(dims: BackboneDimsU64) -> Result<u64, PvvepError> {
+pub(super) fn compute_mpnn_backbone_bytes_u64(dims: BackboneDimsU64) -> Result<u64, PvvepError> {
     let mut total = 0u64;
     total = add_linear_bytes(total, dims.d, dims.node_in, true)?;
     total = add_ln_bytes(total, dims.d)?;
@@ -874,7 +883,7 @@ pub fn compute_pvvep07_evo_member_stride_u64(
     Ok(total)
 }
 
-fn check_u32_range(
+pub(super) fn check_u32_range(
     val: u32,
     lo: usize,
     hi: usize,
@@ -887,7 +896,7 @@ fn check_u32_range(
     Ok(v)
 }
 
-fn check_blis_5(
+pub(super) fn check_blis_5(
     dims: [u32; 5],
     label: &'static str,
 ) -> Result<(usize, usize, usize, usize, usize), PvvepError> {
@@ -1431,13 +1440,11 @@ fn validate_v5_header_fields(hdr: &RawPvvep07Header) -> Result<Pvvep07Config, Pv
     })
 }
 
-fn parse_s3d_member(
-    bytes: &[u8],
-    member_idx: usize,
+pub(super) fn parse_s3d_member_from_cursor<'a>(
+    cur: &mut MemberTensorCursor<'a>,
     verify: bool,
     cfg: Pvvep07Struct3dConfig,
-) -> Result<Pvvep07Struct3dMemberView<'_>, PvvepError> {
-    let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
+) -> Result<Pvvep07Struct3dMemberView<'a>, PvvepError> {
     let d = cfg.hidden_dim;
     let m = cfg.msg_dim;
     let ffn = cfg.ffn_dim;
@@ -1472,10 +1479,6 @@ fn parse_s3d_member(
     }
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
 
-    if cur.cursor() != cur.bytes_len() {
-        return Err(PvvepError::InvalidDimensions("s3d member cursor != stride"));
-    }
-
     Ok(Pvvep07Struct3dMemberView {
         node_proj,
         node_ln,
@@ -1493,6 +1496,20 @@ fn parse_s3d_member(
     })
 }
 
+fn parse_s3d_member(
+    bytes: &[u8],
+    member_idx: usize,
+    verify: bool,
+    cfg: Pvvep07Struct3dConfig,
+) -> Result<Pvvep07Struct3dMemberView<'_>, PvvepError> {
+    let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
+    let view = parse_s3d_member_from_cursor(&mut cur, verify, cfg)?;
+    if cur.cursor() != cur.bytes_len() {
+        return Err(PvvepError::InvalidDimensions("s3d member cursor != stride"));
+    }
+    Ok(view)
+}
+
 struct ParsedEvoV4Skips<'a> {
     hetero_ctmc: Pvvep07HeteroCtmcSkipView<'a>,
     clade: Pvvep07CladeSkipView<'a>,
@@ -1503,6 +1520,7 @@ struct ParsedEvoV4Skips<'a> {
 fn parse_evo_v4_skip_heads<'a>(
     cur: &mut MemberTensorCursor<'a>,
     cfg: Pvvep07EvoConfig,
+    boltz_out_dim: usize,
     verify: bool,
 ) -> Result<ParsedEvoV4Skips<'a>, PvvepError> {
     let pssm_shell_logits = cur.next_f32(NUM_PHYLO_SHELLS_V4)?;
@@ -1547,7 +1565,7 @@ fn parse_evo_v4_skip_heads<'a>(
     };
     let boltz = Pvvep07BoltzSkipView {
         gate_fc1: cur.next_linear(cfg.boltz_skip_hidden, PVVEP07_EVO_SKIP_GATE_IN_DIM, true)?,
-        gate_fc2: cur.next_linear(3, cfg.boltz_skip_hidden, true)?,
+        gate_fc2: cur.next_linear(boltz_out_dim, cfg.boltz_skip_hidden, true)?,
     };
     let gauss_dca = if let Some(gdca_cfg) = cfg.gauss_dca_skip {
         let gate_fc1 = cur.next_linear(gdca_cfg.hidden, PVVEP07_EVO_SKIP_GATE_IN_DIM, true)?;
@@ -1564,11 +1582,12 @@ fn parse_evo_v4_skip_heads<'a>(
     })
 }
 
-fn parse_evo_v4_member(
+pub(super) fn parse_evo_member_with_boltz_dim(
     bytes: &[u8],
     member_idx: usize,
     verify: bool,
     cfg: Pvvep07EvoConfig,
+    boltz_out_dim: usize,
 ) -> Result<Pvvep07EvoMemberView<'_>, PvvepError> {
     let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
     let d = cfg.hidden_dim;
@@ -1625,7 +1644,7 @@ fn parse_evo_v4_member(
 
     let head_indel_hmm = cur.next_linear(PVVEP07_NUM_INDEL_HMM_CHANNELS, d, true)?;
     let head_ins_aa = cur.next_linear(NUM_AA_CHANNELS, d, true)?;
-    let skips = parse_evo_v4_skip_heads(&mut cur, cfg, verify)?;
+    let skips = parse_evo_v4_skip_heads(&mut cur, cfg, boltz_out_dim, verify)?;
 
     if cur.cursor() != cur.bytes_len() {
         return Err(PvvepError::InvalidDimensions("evo member cursor != stride"));
@@ -1650,6 +1669,15 @@ fn parse_evo_v4_member(
         boltz_skip: skips.boltz,
         gauss_dca_skip: skips.gauss_dca,
     })
+}
+
+fn parse_evo_v4_member(
+    bytes: &[u8],
+    member_idx: usize,
+    verify: bool,
+    cfg: Pvvep07EvoConfig,
+) -> Result<Pvvep07EvoMemberView<'_>, PvvepError> {
+    parse_evo_member_with_boltz_dim(bytes, member_idx, verify, cfg, 3)
 }
 
 /// Performs one-time fail-closed validation of a 64-byte-aligned `PVVEP07` byte slice and
@@ -1730,7 +1758,7 @@ pub fn validate_pvvep07_bytes(bytes: &[u8]) -> Result<Pvvep07WeightsProof, Pvvep
     })
 }
 
-/// Unified fail-closed validator accepting either `PVVEP01` or clean-break `PVVEP07` images
+/// Unified fail-closed validator accepting `PVVEP01`, `PVVEP07`, or zero-OOF `PVVEP08` images
 /// (rejecting retired `PVVEP02` and `PVVEP04` binaries fail-closed with [`PvvepError::InvalidMagic`]).
 pub fn validate_pvvep_any_bytes(bytes: &[u8]) -> Result<PvvepAnyWeightsProof, PvvepError> {
     if bytes.len() < 8 {
@@ -1745,6 +1773,8 @@ pub fn validate_pvvep_any_bytes(bytes: &[u8]) -> Result<PvvepAnyWeightsProof, Pv
         validate_pvvep_bytes(bytes).map(PvvepAnyWeightsProof::V1)
     } else if magic == PVVEP07_MAGIC {
         validate_pvvep07_bytes(bytes).map(PvvepAnyWeightsProof::V7)
+    } else if magic == PVVEP08_MAGIC {
+        validate_pvvep08_bytes(bytes).map(PvvepAnyWeightsProof::V8)
     } else {
         Err(PvvepError::InvalidMagic(magic))
     }
@@ -1816,7 +1846,7 @@ impl Default for SyntheticPvvep07Spec {
     }
 }
 
-fn push_synthetic_mpnn_backbone(
+pub(super) fn push_synthetic_mpnn_backbone(
     rng: &mut SyntheticRng,
     payload: &mut Vec<u8>,
     d: usize,
@@ -1841,7 +1871,7 @@ fn push_synthetic_mpnn_backbone(
     rng.push_lin(payload, jh, d, true);
 }
 
-fn push_synthetic_hetero_ctmc(rng: &mut SyntheticRng, payload: &mut Vec<u8>) {
+pub(super) fn push_synthetic_hetero_ctmc(rng: &mut SyntheticRng, payload: &mut Vec<u8>) {
     let logits: Vec<f32> = (0..NUM_PHYLO_SHELLS_V4)
         .map(|_| rng.next_f32(0.15))
         .collect();

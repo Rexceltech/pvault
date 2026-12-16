@@ -1713,3 +1713,501 @@ def score_unified_mdi_insertion_torch(
         )
         denom = sref_t.clamp_min(float(rms_min_scale))
     return w_junc * (trans_ll_nats + emit_ll_nats) / denom
+
+
+# ============================================================================
+# PVVEP08 Exact 6-Site `sqrt(w_i w_j)` Weighted Hamiltonian (NumPy fp64 SSOT)
+# ============================================================================
+
+
+def _sanitize_sqrt_site_weights_f64(site_weights: np.ndarray, seq_len: int) -> tuple[np.ndarray, np.ndarray]:
+    sw_raw = np.asarray(site_weights, dtype=np.float64)
+    w = np.where(np.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, 0.0)
+    if len(w) != seq_len:
+        out = np.zeros((seq_len,), dtype=np.float64)
+        n = min(len(w), seq_len)
+        out[:n] = w[:n]
+        w = out
+    return w, np.sqrt(w)
+
+
+def compute_pvvep08_tower_cond_w_numpy(
+    h_i: np.ndarray,  # [L, 20]
+    j_ij: np.ndarray,  # [L, K, 20, 20] (already symmetric & zeroed on non-reciprocal)
+    nbr_idx: np.ndarray,  # [L, K]
+    edge_mask: np.ndarray,  # [L, K] bool
+    wt_aa: np.ndarray,  # [L] int
+    site_weights: np.ndarray,  # [L] float
+    *,
+    hopfield_w: np.ndarray | None = None,  # [L, 20, R]
+    hopfield_gamma_eff: np.ndarray | None = None,  # [R]
+) -> np.ndarray:
+    """Site 1 of exact `sqrt(w_i w_j)` Hamiltonian: Pass-2 weighted conditional logits `cond_w [L, 20]` fp64.
+
+    Matches Rust `pvvep08_fusion::compute_pvvep08_tower_cond_w_f64` to `< 1e-12`:
+        `cond_w[i, a] = w_i h_i[a] + sum_j sqrt(w_i w_j) J_ij[a, wt_j]`
+        `              + sqrt(w_i) sum_m gamma_m W_{i,a,m} (sum_{k != i} sqrt(w_k) W_{k,wt_k,m})`.
+    """
+    h64 = np.asarray(h_i, dtype=np.float64)
+    seq_len = int(h64.shape[0])
+    cond = np.zeros((seq_len, NUM_AA_CHANNELS), dtype=np.float64)
+    if seq_len == 0:
+        return cond
+
+    w, sw = _sanitize_sqrt_site_weights_f64(site_weights, seq_len)
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+    k_width = int(nbr.shape[1]) if nbr.ndim == 2 else 0
+
+    for i in range(seq_len):
+        wi = float(w[i])
+        swi = float(sw[i])
+        if wi == 0.0:
+            continue
+        cond[i] = wi * h64[i]
+        for s in range(k_width):
+            if not em[i, s]:
+                continue
+            j = int(nbr[i, s])
+            if j < 0 or j >= seq_len:
+                continue
+            swj = float(sw[j])
+            if swj == 0.0:
+                continue
+            wj = int(wt[j])
+            if 0 <= wj < NUM_AA_CHANNELS:
+                cond[i] += (swi * swj) * j64[i, s, :, wj]
+
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        valid = (wt >= 0) & (wt < NUM_AA_CHANNELS) & (sw > 0.0)
+        safe_wt = np.where(valid, wt, 0)
+        w_wt = w64[np.arange(seq_len), safe_wt, :] * np.where(valid, sw, 0.0)[:, None]
+        s_tot = w_wt.sum(axis=0)  # [R]
+        for i in range(seq_len):
+            swi = float(sw[i])
+            if swi == 0.0:
+                continue
+            s_excl = s_tot - w_wt[i]
+            cond[i] += swi * (w64[i] @ (g64 * s_excl))
+
+    return cond
+
+
+def eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    muts: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Sites 2 & 5 of exact `sqrt(w_i w_j)` Hamiltonian: multi-mutant epistasis in raw nats (fp64).
+
+    Matches Rust `pvvep08_fusion::eval_sqrtw_mm_epistasis_raw_nats_f64` to `< 1e-12`:
+        - Pairwise `J`: `sum_{p < q in M} sqrt(w_p w_q) * (J_pq[alt_p, alt_q] - J_pq[alt_p, wt_q] - J_pq[wt_p, alt_q] + J_pq[wt_p, wt_q])`
+        - Global Hopfield: `+0.5 * sum_m gamma_m * ((sum_{p in M} sqrt(w_p) dW_{p,m})^2 - sum_{p in M} w_p dW_{p,m}^2)`.
+    """
+    if len(muts) < 2:
+        return 0.0
+    seq_len = int(j_ij.shape[0])
+    w, sw = _sanitize_sqrt_site_weights_f64(site_weights, seq_len)
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+    mut_map = {p: a for p, a in muts}
+
+    epi = 0.0
+    for p, alt_p in muts:
+        swp = float(sw[p])
+        if swp == 0.0:
+            continue
+        wt_p = int(wt[p])
+        for s in range(nbr.shape[1]):
+            if not em[p, s]:
+                continue
+            q = int(nbr[p, s])
+            if q > p and q in mut_map:
+                swq = float(sw[q])
+                if swq == 0.0:
+                    continue
+                alt_q = mut_map[q]
+                wt_q = int(wt[q])
+                delta_j = (
+                    j64[p, s, alt_p, alt_q]
+                    - j64[p, s, alt_p, wt_q]
+                    - j64[p, s, wt_p, alt_q]
+                    + j64[p, s, wt_p, wt_q]
+                )
+                epi += (swp * swq) * float(delta_j)
+
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        r = int(g64.shape[0])
+        sw_dw_sum = np.zeros((r,), dtype=np.float64)
+        w_dw_sq_sum = np.zeros((r,), dtype=np.float64)
+        for p, alt_p in muts:
+            wp = float(w[p])
+            swp = float(sw[p])
+            if wp == 0.0:
+                continue
+            wt_p = int(wt[p])
+            dw = w64[p, alt_p] - w64[p, wt_p]
+            sw_dw_sum += swp * dw
+            w_dw_sq_sum += wp * (dw * dw)
+        epi += 0.5 * float(np.sum(g64 * (sw_dw_sum * sw_dw_sum - w_dw_sq_sum)))
+
+    return float(epi)
+
+
+def score_tower_deletion_span_pvvep08_sqrtw_nats_numpy(
+    cond_w: np.ndarray,  # [L, 20] fp64 (already site-weighted via Pass-2!)
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    indel_hmm_logits: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    del_s: int,
+    del_e: int,
+    *,
+    potts_temp: float = 1.0,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Site 3 of exact `sqrt(w_i w_j)` Hamiltonian: deletion span in calibrated `T = 1.0` nats (fp64).
+
+    Matches Rust `indel_scoring::score_tower_deletion_span_v8_sqrtw_nats_f64` to `< 1e-12`:
+    - No double outer `w_i *` on `cond_w` (already weighted by `w_i` / `sqrt(w_i w_j)`).
+    - Keeps `w_i *` on `indel_hmm` transitions.
+    - `internal_j`: `+0.5 * sum_{i,j in D, i!=j} sqrt(w_i w_j) J_ij[wt_i, wt_j]`.
+    - Net Hopfield internal contribution strictly `+0.5 * sum_m gamma_m * (sw_d_m^2 - w_sq_m)`.
+    """
+    seq_len = int(cond_w.shape[0])
+    ds = max(min(int(del_s), seq_len), 0)
+    de = max(min(int(del_e), seq_len), ds)
+    if seq_len == 0 or ds >= de:
+        return 0.0
+
+    inv_temp = 1.0 / _sanitize_potts_temp(potts_temp)
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    w, sw = _sanitize_sqrt_site_weights_f64(site_weights, seq_len)
+
+    delta_trans_nats = 0.0
+    emit_wt_sum_nats = 0.0
+    internal_j_sum_nats = 0.0
+
+    for i in range(ds, de):
+        w_i = float(w[i])
+        sw_i = float(sw[i])
+        if w_i != 0.0:
+            log_p_mm, log_p_md, _log_p_mi, log_p_dd, _log_p_dm, _log_p_ii, _log_p_im = (
+                indel_transition_simplex_numpy(indel_hmm_logits[i])
+            )
+            delta_trans_nats += w_i * ((log_p_md - log_p_mm) if i == ds else (log_p_dd - log_p_mm))
+
+        wi = int(wt[i])
+        if wi < 0 or wi >= NUM_AA_CHANNELS or w_i == 0.0:
+            continue
+        emit_wt_sum_nats += _zero_sum_wt_margin_nats_numpy(cond_w[i], wi)
+        for s in range(nbr.shape[1]):
+            if not em[i, s]:
+                continue
+            j = int(nbr[i, s])
+            if ds <= j < de and j != i:
+                sw_j = float(sw[j])
+                if sw_j == 0.0:
+                    continue
+                wj = int(wt[j])
+                if 0 <= wj < NUM_AA_CHANNELS:
+                    internal_j_sum_nats += (sw_i * sw_j) * float(j_ij[i, s, wi, wj])
+
+    if de < seq_len:
+        w_e = float(w[de])
+        if w_e != 0.0:
+            log_p_mm_e, _md, _mi, _dd, log_p_dm_e, _ii, _im = indel_transition_simplex_numpy(
+                indel_hmm_logits[de]
+            )
+            delta_trans_nats += w_e * (log_p_dm_e - log_p_mm_e)
+
+    hop_internal_nats = 0.0
+    if hopfield_w is not None and hopfield_gamma_eff is not None and (de - ds) >= 2:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        wt_d = wt[ds:de]
+        valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS) & (w[ds:de] > 0.0)
+        safe_d = np.where(valid_d, wt_d, 0)
+        d_slice = w64[np.arange(ds, de), safe_d, :] * valid_d[:, None].astype(np.float64)
+        sw_d_m = (sw[ds:de, None] * d_slice).sum(axis=0)
+        w_sq_m = (w[ds:de, None] * d_slice * d_slice).sum(axis=0)
+        hop_internal_nats = 0.5 * float(np.sum(g64 * (sw_d_m * sw_d_m - w_sq_m)))
+
+    delta_emit_raw = -emit_wt_sum_nats + 0.5 * internal_j_sum_nats + hop_internal_nats
+    return float(delta_trans_nats + delta_emit_raw * inv_temp)
+
+
+def eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+    cond_w: np.ndarray,
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    subs: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Sites 4 & 5 of exact `sqrt(w_i w_j)` Hamiltonian: `subs` 1-body (no double `w_p *`) + epistasis."""
+    if not subs:
+        return 0.0
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    total = 0.0
+    for p, alt in subs:
+        wp = int(wt[p])
+        if 0 <= wp < NUM_AA_CHANNELS and 0 <= alt < NUM_AA_CHANNELS and wp != alt:
+            total += float(cond_w[p, alt] - cond_w[p, wp])
+    total += eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(
+        j_ij, nbr_idx, edge_mask, site_weights, wt_aa, subs,
+        hopfield_w=hopfield_w, hopfield_gamma_eff=hopfield_gamma_eff,
+    )
+    return float(total)
+
+
+def eval_pvvep08_sqrtw_md_coupling_raw_nats_numpy(
+    j_ij: np.ndarray,
+    nbr_idx: np.ndarray,
+    edge_mask: np.ndarray,
+    site_weights: np.ndarray,
+    wt_aa: np.ndarray,
+    del_s: int,
+    del_e: int,
+    subs: list[tuple[int, int]],
+    *,
+    hopfield_w: np.ndarray | None = None,
+    hopfield_gamma_eff: np.ndarray | None = None,
+) -> float:
+    """Site 6 of exact `sqrt(w_i w_j)` Hamiltonian: `M x D` coupling in raw nats (fp64).
+
+    Matches Rust `indel_scoring::eval_md_coupling_v8_sqrtw_raw_nats` to `< 1e-12`:
+        - Pairwise `J`: `sum_{q in M, j in D} sqrt(w_q w_j) * (J_qj[alt_q, wt_j] - J_qj[wt_q, wt_j])`
+        - Global Hopfield: `sum_m gamma_m * (sum_{q in M} sqrt(w_q) dW_{q,m}) * (sum_{j in D} sqrt(w_j) W_{j,wt_j,m})`.
+    """
+    if del_s >= del_e or not subs:
+        return 0.0
+    seq_len = int(j_ij.shape[0])
+    w, sw = _sanitize_sqrt_site_weights_f64(site_weights, seq_len)
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+
+    md = 0.0
+    for q, alt_q in subs:
+        swq = float(sw[q])
+        if swq == 0.0:
+            continue
+        wt_q = int(wt[q])
+        if wt_q < 0 or wt_q >= NUM_AA_CHANNELS or alt_q < 0 or alt_q >= NUM_AA_CHANNELS or alt_q == wt_q:
+            continue
+        for s in range(nbr.shape[1]):
+            if not em[q, s]:
+                continue
+            j = int(nbr[q, s])
+            if del_s <= j < del_e:
+                swj = float(sw[j])
+                if swj == 0.0:
+                    continue
+                wt_j = int(wt[j])
+                if 0 <= wt_j < NUM_AA_CHANNELS:
+                    md += (swq * swj) * float(j64[q, s, alt_q, wt_j] - j64[q, s, wt_q, wt_j])
+
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        r = int(g64.shape[0])
+        sw_m_sum = np.zeros((r,), dtype=np.float64)
+        for q, alt_q in subs:
+            swq = float(sw[q])
+            if swq == 0.0:
+                continue
+            wt_q = int(wt[q])
+            if 0 <= wt_q < NUM_AA_CHANNELS and 0 <= alt_q < NUM_AA_CHANNELS and alt_q != wt_q:
+                sw_m_sum += swq * (w64[q, alt_q] - w64[q, wt_q])
+        wt_d = wt[del_s:del_e]
+        valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS) & (w[del_s:del_e] > 0.0)
+        safe_d = np.where(valid_d, wt_d, 0)
+        d_slice = w64[np.arange(del_s, del_e), safe_d, :] * np.where(valid_d, sw[del_s:del_e], 0.0)[:, None]
+        sw_d_sum = d_slice.sum(axis=0)
+        md += float(np.sum(g64 * sw_m_sum * sw_d_sum))
+
+    return float(md)
+
+
+def score_pvvep08_fused_indel_edit_unified_mdi_nats_numpy(
+    *,
+    wt_aa: np.ndarray,
+    del_start: int,
+    del_end: int,
+    ins_aa: np.ndarray,
+    fused: dict[str, Any],
+    s3d_out: dict[str, Any] | None,
+    evo_out: dict[str, Any] | None,
+    indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
+) -> float:
+    """Exact dual-tower fused `PVVEP08` `UnifiedMdi` edit scorer in homogeneous calibrated `T = 1.0` nats.
+
+    Matches Rust `indel_scoring::score_pvvep08_indel_edit_span_unified_mdi_nats` to `< 1e-12` across
+    all edit classes (including equal-length replacements, deletions, insertions, and `delins`),
+    with zero `Option<sigma_t>` gate and exact 6-site `sqrt(w_i w_j)` Hamiltonian consistency.
+    """
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    ins = np.asarray(ins_aa, dtype=np.int64)
+    seq_len = int(len(wt))
+    ds0 = max(min(int(del_start), seq_len), 0)
+    de0 = max(min(int(del_end), seq_len), ds0)
+    del_len = de0 - ds0
+    ins_len = int(len(ins))
+    if seq_len == 0 or (del_len == 0 and (ins_len == 0 or ds0 == 0 or ds0 >= seq_len)):
+        return 0.0
+    if del_len == ins_len and np.array_equal(wt[ds0:de0], ins):
+        return 0.0
+
+    alpha_3d = np.asarray(fused["alpha_3d"], dtype=np.float64)
+    beta_evo = np.asarray(fused["beta_evo"], dtype=np.float64)
+    t3 = _sanitize_potts_temp(fused.get("s3d_potts_temp"))
+    te = _sanitize_potts_temp(fused.get("evo_potts_temp"))
+
+    s3d_cond_w = fused.get("s3d_cond_w")
+    if s3d_out is not None and s3d_cond_w is None:
+        s3d_cond_w = compute_pvvep08_tower_cond_w_numpy(
+            s3d_out["h_i"], s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"], wt, alpha_3d
+        )
+    evo_cond_w = fused.get("evo_cond_w")
+    if evo_out is not None and evo_cond_w is None:
+        evo_cond_w = compute_pvvep08_tower_cond_w_numpy(
+            evo_out["h_i"], evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"], wt, beta_evo,
+            hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+        )
+
+    if del_len == ins_len:
+        muts = [
+            (ds0 + t, int(ins[t]))
+            for t in range(del_len)
+            if 0 <= int(ins[t]) < NUM_AA_CHANNELS
+            and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS
+            and int(ins[t]) != int(wt[ds0 + t])
+        ]
+        if not muts:
+            return 0.0
+        total = 0.0
+        if s3d_out is not None and s3d_cond_w is not None:
+            total += eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                s3d_cond_w, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                alpha_3d, wt, muts,
+            ) / t3
+        if evo_out is not None and evo_cond_w is not None:
+            total += eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                evo_cond_w, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                beta_evo, wt, muts,
+                hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+            ) / te
+        return float(total)
+
+    hw = max(int(indel_reg_half_win), 0)
+    has_s3d = s3d_out is not None
+    has_evo = evo_out is not None
+
+    def _eval_del_and_subs(ds: int, de: int, subs: list[tuple[int, int]]) -> float:
+        sc = 0.0
+        if has_s3d and s3d_out is not None and s3d_cond_w is not None:
+            sc += score_tower_deletion_span_pvvep08_sqrtw_nats_numpy(
+                s3d_cond_w, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                s3d_out["indel_hmm_logits"], alpha_3d, wt, ds, de, potts_temp=t3,
+            )
+            if subs:
+                subs_raw = eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                    s3d_cond_w, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                    alpha_3d, wt, subs,
+                )
+                md_raw = eval_pvvep08_sqrtw_md_coupling_raw_nats_numpy(
+                    s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                    alpha_3d, wt, ds, de, subs,
+                )
+                sc += (subs_raw - md_raw) / t3
+        if has_evo and evo_out is not None and evo_cond_w is not None:
+            hop_w = evo_out.get("hopfield_w")
+            hop_g = evo_out.get("hopfield_gamma_eff")
+            sc += score_tower_deletion_span_pvvep08_sqrtw_nats_numpy(
+                evo_cond_w, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                evo_out["indel_hmm_logits"], beta_evo, wt, ds, de, potts_temp=te,
+                hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+            )
+            if subs:
+                subs_raw = eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                    evo_cond_w, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                    beta_evo, wt, subs, hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+                )
+                md_raw = eval_pvvep08_sqrtw_md_coupling_raw_nats_numpy(
+                    evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                    beta_evo, wt, ds, de, subs, hopfield_w=hop_w, hopfield_gamma_eff=hop_g,
+                )
+                sc += (subs_raw - md_raw) / te
+        return sc
+
+    def _eval_ins_and_subs(pref: int, ins_slice: np.ndarray, subs: list[tuple[int, int]]) -> float:
+        sc = 0.0
+        if has_s3d and s3d_out is not None:
+            sc += score_tower_insertion_span_unified_mdi_nats_numpy(
+                s3d_out["indel_hmm_logits"], s3d_out["ins_aa_logits"], alpha_3d, pref, ins_slice,
+            )
+            if subs and s3d_cond_w is not None:
+                sc += eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                    s3d_cond_w, s3d_out["j_ij"], s3d_out["nbr_idx"], s3d_out["edge_mask"],
+                    alpha_3d, wt, subs,
+                ) / t3
+        if has_evo and evo_out is not None:
+            sc += score_tower_insertion_span_unified_mdi_nats_numpy(
+                evo_out["indel_hmm_logits"], evo_out["ins_aa_logits"], beta_evo, pref, ins_slice,
+            )
+            if subs and evo_cond_w is not None:
+                sc += eval_pvvep08_sqrtw_subs_and_mm_raw_nats_numpy(
+                    evo_cond_w, evo_out["j_ij"], evo_out["nbr_idx"], evo_out["edge_mask"],
+                    beta_evo, wt, subs,
+                    hopfield_w=evo_out.get("hopfield_w"), hopfield_gamma_eff=evo_out.get("hopfield_gamma_eff"),
+                ) / te
+        return sc
+
+    def _has_span_ev(ev_lo: int, ev_hi: int) -> bool:
+        if ev_lo >= ev_hi:
+            return False
+        return (has_s3d and bool(np.any(alpha_3d[ev_lo:ev_hi] != 0.0))) or (
+            has_evo and bool(np.any(beta_evo[ev_lo:ev_hi] != 0.0))
+        )
+
+    def _has_site_ev(i: int) -> bool:
+        return (has_s3d and float(alpha_3d[i]) != 0.0) or (has_evo and float(beta_evo[i]) != 0.0)
+
+    return float(
+        _dispatch_unified_mdi_indel_nats_numpy(
+            wt=wt,
+            ds0=ds0,
+            de0=de0,
+            ins=ins,
+            hw=hw,
+            has_span_ev=_has_span_ev,
+            has_site_ev=_has_site_ev,
+            eval_del_and_subs_nats=_eval_del_and_subs,
+            eval_ins_and_subs_nats=_eval_ins_and_subs,
+        )
+    )

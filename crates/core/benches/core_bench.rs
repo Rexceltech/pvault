@@ -1629,6 +1629,206 @@ fn bench_pvvep07_forward(c: &mut Criterion) {
     group.finish();
 }
 
+struct Pvvep500BenchFixture {
+    seq_len: usize,
+    wt_aa: Vec<u8>,
+    coords: Vec<f32>,
+    coord_mask: Vec<bool>,
+    plddt: Vec<f32>,
+    shell_buf: Vec<u8>,
+    has_msa_col: Vec<bool>,
+    tier_scalars: Vec<f32>,
+}
+
+impl Pvvep500BenchFixture {
+    fn new(seq_len: usize) -> Self {
+        let mut coords = vec![0.0_f32; seq_len * 12];
+        for i in 0..seq_len {
+            let t = (i as f32) * 1.1;
+            let x = 2.3 * t.cos();
+            let y = 2.3 * t.sin();
+            let z = 1.5 * t;
+            let row = &mut coords[i * 12..(i + 1) * 12];
+            row[0..3].copy_from_slice(&[x - 0.5, y - 0.3, z - 0.2]);
+            row[3..6].copy_from_slice(&[x, y, z]);
+            row[6..9].copy_from_slice(&[x + 0.6, y + 0.4, z + 0.3]);
+            row[9..12].copy_from_slice(&[x + 0.8, y + 0.7, z + 0.5]);
+        }
+        let wt_aa: Vec<u8> = (0..seq_len).map(|i| (i % 20) as u8).collect();
+        Self {
+            seq_len,
+            wt_aa,
+            coords,
+            coord_mask: vec![true; seq_len],
+            plddt: vec![88.0_f32; seq_len],
+            shell_buf: vec![12u8; seq_len * 20],
+            has_msa_col: vec![true; seq_len],
+            tier_scalars: vec![0.5_f32; seq_len * 4],
+        }
+    }
+
+    fn as_input(&self) -> pvault_core::biophysics::pvvep::Pvvep07ProteinInput<'_> {
+        use pvault_core::biophysics::pvvep::{
+            NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07ProteinInput, PvvepStruct3dInput,
+            PvvepStructureModality,
+        };
+        Pvvep07ProteinInput {
+            seq_len: self.seq_len,
+            crop_start: 0,
+            orig_len: self.seq_len,
+            struct_3d: Some(PvvepStruct3dInput {
+                coord_n_ca_c_o: &self.coords,
+                coord_mask: &self.coord_mask,
+                dssp_3di_u8: None,
+                hse_up_down: None,
+                plddt: Some(&self.plddt),
+                modality: PvvepStructureModality::AlphaFold,
+                resolution_hundredths: 0,
+            }),
+            struct_3d_extra: None,
+            evo_msa: Some(Pvvep07EvoMsaInput {
+                shell_profiles_u8: [Some(&self.shell_buf); NUM_PHYLO_SHELLS_V4],
+                shell_log1p_neff: [3.2, 3.6, 4.0, 4.4, 4.8],
+                tier_neff: 256.0,
+                tier_scalars: Some(&self.tier_scalars),
+                has_msa_col: &self.has_msa_col,
+                tkf91_indel_f16: None,
+                evo_clade_jump_u8: None,
+                evo_clade_depth_u8: None,
+                boltz_loo_b4_f16: None,
+                boltz_loo_b16_f16: None,
+                e_ind_wtfree_f16: None,
+                apc_mi: None,
+                gauss_dca: None,
+                gauss_dca_j_pairs: None,
+                has_gauss_dca: false,
+                prod_gemme_delta_e: None,
+            }),
+            regime_override: None,
+        }
+    }
+}
+
+fn bench_pvvep07_500aa_full(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    fx: &Pvvep500BenchFixture,
+) {
+    use pvault_core::biophysics::pvvep::{
+        Pvvep07Scratch, Pvvep07WeightsView, SyntheticPvvep07Spec, build_synthetic_pvvep07_buf,
+        infer_pvvep07, score_pvvep07_indel_edit_span_unified_mdi,
+    };
+
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        hidden_dim: 128,
+        s3d_num_layers: 4,
+        evo_num_layers: 4,
+        k_neighbors: 24,
+        evo_j_low_rank: 16,
+        evo_hopfield_rank: 8,
+        ..SyntheticPvvep07Spec::default()
+    });
+    let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP07");
+    let input = fx.as_input();
+    group.bench_function("pvvep07_500aa_full_d128_4l_s3d_evo_fuse_indel", |b| {
+        let mut scratch = Pvvep07Scratch::new();
+        b.iter(|| {
+            let fused = infer_pvvep07(black_box(&view), black_box(&input), &fx.wt_aa, &mut scratch)
+                .expect("pvvep07 infer");
+            let del = score_pvvep07_indel_edit_span_unified_mdi(&fused, &fx.wt_aa, (120, 123), b"");
+            let ins =
+                score_pvvep07_indel_edit_span_unified_mdi(&fused, &fx.wt_aa, (240, 240), b"AG");
+            black_box(del + ins)
+        });
+    });
+}
+
+fn bench_pvvep08_500aa_variant(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    fx: &Pvvep500BenchFixture,
+    use_pca4: bool,
+    tag: &str,
+) {
+    use pvault_core::biophysics::pvvep::{
+        Pvvep07Scratch, Pvvep08FusionMode, Pvvep08WeightsView, SyntheticPvvep08Spec,
+        build_synthetic_pvvep08_buf, infer_pvvep08, run_pvvep08_evo_forward,
+        run_pvvep08_struct3d_forward, score_pvvep08_indel_edit_span_unified_mdi_nats,
+    };
+
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        s3d_hidden_dim: 128,
+        s3d_num_layers: 4,
+        s3d_k_neighbors: 32,
+        evo_hidden_dim: 160,
+        evo_num_layers: 4,
+        evo_k_neighbors: 24,
+        evo_j_low_rank: 16,
+        evo_hopfield_rank: 8,
+        evo_use_blosum_pca4_edge: use_pca4,
+        fusion_mode: Pvvep08FusionMode::ShannonDivK1ConvexLop,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP08");
+    let input = fx.as_input();
+    if !use_pca4 {
+        group.bench_function("pvvep08_s3d_v4_500aa_d128_4l", |b| {
+            let mut scratch = Pvvep07Scratch::new();
+            b.iter(|| {
+                let out =
+                    run_pvvep08_struct3d_forward(black_box(&view), black_box(&input), &mut scratch)
+                        .expect("s3d_v4 forward");
+                black_box(out.h_i[0][0])
+            });
+        });
+    }
+    group.bench_function(format!("pvvep08_evo_v6_500aa_d160_4l_{tag}"), |b| {
+        let mut scratch = Pvvep07Scratch::new();
+        b.iter(|| {
+            let out = run_pvvep08_evo_forward(black_box(&view), black_box(&input), &mut scratch)
+                .expect("evo_v6 forward");
+            black_box(out.h_i[0][0])
+        });
+    });
+    group.bench_function(
+        format!("pvvep08_500aa_full_d160_4l_{tag}_fuse_indel"),
+        |b| {
+            let mut scratch = Pvvep07Scratch::new();
+            b.iter(|| {
+                let fused =
+                    infer_pvvep08(black_box(&view), black_box(&input), &fx.wt_aa, &mut scratch)
+                        .expect("pvvep08 infer");
+                let del = score_pvvep08_indel_edit_span_unified_mdi_nats(
+                    &fused,
+                    &fx.wt_aa,
+                    (120, 123),
+                    b"",
+                );
+                let ins = score_pvvep08_indel_edit_span_unified_mdi_nats(
+                    &fused,
+                    &fx.wt_aa,
+                    (240, 240),
+                    b"AG",
+                );
+                black_box(del + ins)
+            });
+        },
+    );
+}
+
+fn bench_pvvep08_500aa(c: &mut Criterion) {
+    let fx = Pvvep500BenchFixture::new(500);
+    let mut group = c.benchmark_group("pvvep08_500aa");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(fx.seq_len as u64));
+    bench_pvvep07_500aa_full(&mut group, &fx);
+    bench_pvvep08_500aa_variant(&mut group, &fx, false, "pca4_off");
+    bench_pvvep08_500aa_variant(&mut group, &fx, true, "pca4_on");
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
@@ -1639,6 +1839,7 @@ criterion_group!(
     bench_pv3dcof2,
     bench_pvtopo_a1,
     bench_pvvep07_forward,
+    bench_pvvep08_500aa,
     bench_pvs1_wire
 );
 criterion_main!(benches);

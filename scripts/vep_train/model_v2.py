@@ -34,6 +34,10 @@ from .constants import (
     AuxPresenceFlags,
     BLOSUM62_20X20_SCORES,
     CofactorPocketBits,
+    EVO_V8_MSA_ALL_DIM,
+    EVO_V8_NODE_IN_DIM,
+    EVO_V8_OFF_GAUSS_DCA_SUMMARY,
+    EVO_V8_OFF_POS,
     GAUSS_DCA_MIN_NEFF,
     INDEL_SS_CA_BRIDGE_VALID_BIT,
     INDEL_SS_CLASS_MAX,
@@ -156,17 +160,22 @@ from .model import (
 
 STRUCT3D_V2_MODEL_ARCH: str = "pvvep02_struct3d"
 STRUCT3D_V3_MODEL_ARCH: str = "pvvep07_struct3d"
+STRUCT3D_V4_MODEL_ARCH: str = "pvvep08_struct3d"
 EVO_V2_MODEL_ARCH: str = "pvvep02_evo"
 EVO_V4_MODEL_ARCH: str = "pvvep04_evo"
 EVO_V5_MODEL_ARCH: str = "pvvep07_evo"
+EVO_V6_MODEL_ARCH: str = "pvvep08_evo"
 V2_MODEL_ARCHES: tuple[str, ...] = (
     STRUCT3D_V2_MODEL_ARCH,
     STRUCT3D_V3_MODEL_ARCH,
+    STRUCT3D_V4_MODEL_ARCH,
     EVO_V2_MODEL_ARCH,
     EVO_V4_MODEL_ARCH,
     EVO_V5_MODEL_ARCH,
+    EVO_V6_MODEL_ARCH,
 )
 V7_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V3_MODEL_ARCH, EVO_V5_MODEL_ARCH)
+V8_MODEL_ARCHES: tuple[str, ...] = (STRUCT3D_V4_MODEL_ARCH, EVO_V6_MODEL_ARCH)
 
 # Struct3dTowerV2 (76D) & Struct3dTowerV3 (80D = 76D + 4D sequence-free GNM [67..71)) exact channel layout (zero MSA inputs!)
 STRUCT3D_V2_GEOM_DIM: int = 35
@@ -273,12 +282,13 @@ V2_LOSS_TERM_KEYS: tuple[str, ...] = (
 
 
 class IndependentTowerKind(str, Enum):
-    """Closed discriminant for strictly independent `PVVEP02` / `PVVEP07` towers."""
+    """Closed discriminant for strictly independent `PVVEP02` / `PVVEP07` / `PVVEP08` towers."""
 
     STRUCT_3D = "struct3d"
     EVO_MSA = "evo"
     EVO_V4 = "evo_v4"
     EVO_V5 = "evo_v5"
+    EVO_V6 = "evo_v6"
 
     @property
     def model_arch(self) -> str:
@@ -288,6 +298,8 @@ class IndependentTowerKind(str, Enum):
             return EVO_V4_MODEL_ARCH
         if self is IndependentTowerKind.EVO_V5:
             return EVO_V5_MODEL_ARCH
+        if self is IndependentTowerKind.EVO_V6:
+            return EVO_V6_MODEL_ARCH
         return EVO_V2_MODEL_ARCH
 
     @property
@@ -296,11 +308,16 @@ class IndependentTowerKind(str, Enum):
             IndependentTowerKind.EVO_MSA,
             IndependentTowerKind.EVO_V4,
             IndependentTowerKind.EVO_V5,
+            IndependentTowerKind.EVO_V6,
         )
 
     @property
     def is_evo_v4_or_v5(self) -> bool:
-        return self in (IndependentTowerKind.EVO_V4, IndependentTowerKind.EVO_V5)
+        return self in (
+            IndependentTowerKind.EVO_V4,
+            IndependentTowerKind.EVO_V5,
+            IndependentTowerKind.EVO_V6,
+        )
 
 
 TOWER_KIND_CHOICES: tuple[str, ...] = tuple(k.value for k in IndependentTowerKind)
@@ -867,7 +884,8 @@ def compute_struct3d_v2_geom_torch(
     pair_src_atoms: Tensor | None = None,
     pair_dst_atoms: Tensor | None = None,
     rbf_mu: Tensor | None = None,
-) -> tuple[Tensor, Tensor]:
+    return_geom_extras: bool = False,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
     """Exact fp32 3D geometry for `Struct3dTowerV2`: `(torsions[B, N_max, 9], edge_in[B, L_q_max, K_tot, 483])`.
 
     Guarantees:
@@ -992,6 +1010,8 @@ def compute_struct3d_v2_geom_torch(
         scalars = torch.stack([h3d_f, is_recip, same_chain_f], dim=-1)
 
         edge_in = torch.cat([rbf, se3_feat, rel_onehot, scalars], dim=-1)
+        if return_geom_extras:
+            return torsions, edge_in, cb_xyz
         return torsions, edge_in
 
 
@@ -1171,7 +1191,8 @@ class Struct3dTowerV2(nn.Module):
         *,
         coord_noise_min: float | None = None,
         coord_noise_max: float | None = None,
-    ) -> tuple[Tensor, Tensor, Tensor]:
+        return_geom_extras: bool = False,
+    ) -> tuple[Tensor, Tensor, Tensor] | tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Runs optional GPU per-protein backbone jitter + fp32 seam-free geometry + dual-mask 4-layer MPNN.
 
         Returns `(h_out_query [B, L_q_max, D], e_out_all [B, L_q_max, K_tot, D], h_final_all [B, N_max, D])`.
@@ -1200,7 +1221,7 @@ class Struct3dTowerV2(nn.Module):
             jitter = torch.randn_like(coords_f32) * sigma
             coords_in = torch.where(cm_bool, coords_f32 + jitter, torch.zeros_like(coords_f32))
 
-        torsions, edge_in = compute_struct3d_v2_geom_torch(
+        geom_out = compute_struct3d_v2_geom_torch(
             coord_n_ca_c_o=coords_in,
             coord_mask=coord_mask,
             torsion_pair_contig=torsion_pair_contig,
@@ -1214,7 +1235,13 @@ class Struct3dTowerV2(nn.Module):
             pair_src_atoms=self._pair_src_atoms,
             pair_dst_atoms=self._pair_dst_atoms,
             rbf_mu=self._rbf_mu,
+            return_geom_extras=return_geom_extras,
         )
+        if return_geom_extras:
+            torsions, edge_in, cb_xyz = geom_out  # type: ignore[misc]
+        else:
+            torsions, edge_in = geom_out  # type: ignore[misc]
+            cb_xyz = None
 
         active_f32 = active_node_mask.unsqueeze(-1).to(torch.float32)
         node_in = torch.cat([base_node_feat.to(torch.float32), torsions], dim=-1) * active_f32
@@ -1244,6 +1271,9 @@ class Struct3dTowerV2(nn.Module):
         query_mask_q = query_mask[:, :l_q_max]
         h_out_q = self.out_node_ln(h[:, :l_q_max]) * query_mask_q.unsqueeze(-1).to(h.dtype)
         e_out = self.out_edge_ln(e) * edge_mask.unsqueeze(-1).to(e.dtype)
+        if return_geom_extras:
+            assert cb_xyz is not None
+            return h_out_q, e_out, h, torsions[:, :l_q_max], cb_xyz[:, :l_q_max]
         return h_out_q, e_out, h
 
     def forward(
@@ -4754,6 +4784,12 @@ def load_v2_tower_checkpoint_for_eval(
             Struct3dTowerV3(cfg) if cfg.use_gnm_dynamics else Struct3dTowerV2(cfg)
         )
         tower_kind = IndependentTowerKind.STRUCT_3D
+    elif arch == STRUCT3D_V4_MODEL_ARCH:
+        from .pvvep08 import Struct3dTowerV4, Struct3dTowerV4Config
+
+        cfg = Struct3dTowerV4Config.from_dict(raw_cfg)
+        model = Struct3dTowerV4(cfg)
+        tower_kind = IndependentTowerKind.STRUCT_3D
     elif arch == EVO_V4_MODEL_ARCH:
         cfg = EvoTowerV4Config.from_dict(raw_cfg)
         model = EvoTowerV4(cfg)
@@ -4764,6 +4800,12 @@ def load_v2_tower_checkpoint_for_eval(
         cfg = EvoTowerV5Config.from_dict(raw_cfg)
         model = EvoTowerV5(cfg)
         tower_kind = IndependentTowerKind.EVO_V5
+    elif arch == EVO_V6_MODEL_ARCH:
+        from .pvvep08 import EvoTowerV6, EvoTowerV6Config
+
+        cfg = EvoTowerV6Config.from_dict(raw_cfg)
+        model = EvoTowerV6(cfg)
+        tower_kind = IndependentTowerKind.EVO_V6
     else:
         cfg = EvoTowerV2Config.from_dict(raw_cfg)
         model = EvoTowerV2(cfg)
@@ -5059,6 +5101,14 @@ class EvoTowerV4Config:
     @property
     def edge_in_dim(self) -> int:
         return compute_pvvep07_evo_v4_edge_in_dim(self.max_rel_pos)
+
+    @property
+    def boltz_gate_out_dim(self) -> int:
+        return 3
+
+    @property
+    def gdca_summary_off(self) -> int:
+        return EVO_V4_OFF_GAUSS_DCA_SUMMARY
 
     def as_mpnn_cfg(self) -> VepModelConfig:
         return VepModelConfig(
@@ -5518,9 +5568,9 @@ class EvoTowerV4(nn.Module):
         self.clade_gate_fc2 = nn.Linear(cfg.clade_skip_hidden, 2)
         nn.init.zeros_(self.clade_gate_fc2.bias)
 
-        # 3. Boltzmann-LOO (b4, b16) + E_ind skip (`10 -> 16 -> 3`, sigmoid)
+        # 3. Boltzmann-LOO (b4, b16) [+ E_ind on V4/V5] skip (`10 -> 16 -> 2 or 3`, sigmoid)
         self.boltz_gate_fc1 = nn.Linear(EVO_V4_SKIP_GATE_IN_DIM, cfg.boltz_skip_hidden)
-        self.boltz_gate_fc2 = nn.Linear(cfg.boltz_skip_hidden, 3)
+        self.boltz_gate_fc2 = nn.Linear(cfg.boltz_skip_hidden, cfg.boltz_gate_out_dim)
         nn.init.constant_(self.boltz_gate_fc2.bias, -1.1)
 
         # 4. Optional Arm B GaussDCA analytical pairwise skip (`10 -> 16 -> 1`, sigmoid)
@@ -5659,21 +5709,22 @@ class EvoTowerV4(nn.Module):
                 + g_clade[..., 1:2] * ((c_depth - c_depth.mean(dim=-1, keepdim=True)) * act_d)
             )
 
-            # 3. Boltzmann-LOO (b4, b16) + E_ind non-negative bounded skip
+            # 3. Boltzmann-LOO (b4, b16) [+ E_ind on V4/V5] non-negative bounded skip
             b4 = nf32[..., EVO_V4_OFF_BOLTZ_B4 : EVO_V4_OFF_BOLTZ_B4 + NUM_AA_CHANNELS]
             b16 = nf32[..., EVO_V4_OFF_BOLTZ_B16 : EVO_V4_OFF_BOLTZ_B16 + NUM_AA_CHANNELS]
-            e_ind = nf32[..., EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS]
             act_b4 = (rm & has_col & (b4.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
             act_b16 = (rm & has_col & (b16.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
-            act_ind = (rm & has_col & (e_ind.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
             g_boltz = float(self.cfg.boltz_skip_max_scale) * torch.sigmoid(
                 self.boltz_gate_fc2(F.gelu(self.boltz_gate_fc1(gate_in)))
             )
             boltz_skip = (
                 g_boltz[..., 0:1] * ((b4 - b4.mean(dim=-1, keepdim=True)) * act_b4)
                 + g_boltz[..., 1:2] * ((b16 - b16.mean(dim=-1, keepdim=True)) * act_b16)
-                + g_boltz[..., 2:3] * ((e_ind - e_ind.mean(dim=-1, keepdim=True)) * act_ind)
             )
+            if self.cfg.boltz_gate_out_dim >= 3:
+                e_ind = nf32[..., EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS]
+                act_ind = (rm & has_col & (e_ind.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32)
+                boltz_skip = boltz_skip + g_boltz[..., 2:3] * ((e_ind - e_ind.mean(dim=-1, keepdim=True)) * act_ind)
 
             h_skip_raw = ctmc_skip + clade_skip + boltz_skip
             h_skip = (h_skip_raw - h_skip_raw.mean(dim=-1, keepdim=True)) * rm.unsqueeze(-1).to(torch.float32)
@@ -5690,7 +5741,7 @@ class EvoTowerV4(nn.Module):
             active = (
                 res_mask.to(torch.bool)
                 & (nf32[..., EVO_V4_OFF_HAS_MSA_COL] > 0.5)
-                & (nf32[..., EVO_V4_OFF_GAUSS_DCA_SUMMARY] > 0.5)
+                & (nf32[..., self.cfg.gdca_summary_off] > 0.5)
             )
             g_in = gate_in.to(torch.float32)
             w1 = self.gauss_dca_gate_fc1.weight.to(torch.float32)
@@ -5761,8 +5812,9 @@ class EvoTowerV4(nn.Module):
         gauss_dca_frob: Tensor,
         is_local_seq: Tensor,
         gauss_dca_edge_stats: Tensor | None = None,
+        blosum_pca4_edge: Tensor | None = None,
     ) -> Tensor:
-        del gauss_dca_edge_stats
+        del gauss_dca_edge_stats, blosum_pca4_edge
         return compute_evo_v4_edge_features_torch(
             nbr_idx=nbr_idx,
             edge_mask=edge_mask,
@@ -5784,8 +5836,9 @@ class EvoTowerV4(nn.Module):
         gauss_dca_frob: Tensor,
         is_local_seq: Tensor,
         gauss_dca_edge_stats: Tensor | None = None,
+        blosum_pca4_edge: Tensor | None = None,
     ) -> Tensor:
-        del gauss_dca_edge_stats
+        del gauss_dca_edge_stats, blosum_pca4_edge
         return compute_evo_v4_edge_features_packed_torch(
             local_pos=local_pos,
             nbr_local_idx=nbr_local_idx,
@@ -5799,7 +5852,7 @@ class EvoTowerV4(nn.Module):
 
     def encode_backbone(
         self,
-        node_feat: Tensor,  # [B, L, 238]
+        node_feat: Tensor,  # [B, L, 238 or 218]
         nbr_idx: Tensor,  # [B, L, K] long
         res_mask: Tensor,  # [B, L] bool
         edge_mask: Tensor,  # [B, L, K] bool
@@ -5807,7 +5860,8 @@ class EvoTowerV4(nn.Module):
         apc_mi_val: Tensor,  # [B, L, K] float32
         gauss_dca_frob: Tensor,  # [B, L, K] float32
         is_local_seq: Tensor,  # [B, L, K] float32
-        gauss_dca_edge_stats: Tensor | None = None,  # [B, L, K, 4] float32 (EvoTowerV5)
+        gauss_dca_edge_stats: Tensor | None = None,  # [B, L, K, 4] float32 (EvoTowerV5/V6)
+        blosum_pca4_edge: Tensor | None = None,  # [B, L, K, 16] float32 (EvoTowerV6 PCA4)
     ) -> tuple[Tensor, Tensor]:
         rm = res_mask.to(torch.bool)
         em = edge_mask.to(torch.bool)
@@ -5820,6 +5874,7 @@ class EvoTowerV4(nn.Module):
             gauss_dca_frob=gauss_dca_frob,
             is_local_seq=is_local_seq,
             gauss_dca_edge_stats=gauss_dca_edge_stats,
+            blosum_pca4_edge=blosum_pca4_edge,
         )
         h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
         e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
@@ -5832,7 +5887,7 @@ class EvoTowerV4(nn.Module):
 
     def encode_backbone_packed(
         self,
-        node_feat: Tensor,  # [N_pad, 238]
+        node_feat: Tensor,  # [N_pad, 238 or 218]
         local_pos: Tensor,  # [N_pad] long
         nbr_local_idx: Tensor,  # [N_pad, K] long
         flat_edge_idx: Tensor,  # [N_pad, K] long
@@ -5844,7 +5899,8 @@ class EvoTowerV4(nn.Module):
         is_local_seq: Tensor,  # [N_pad, K] float32
         batch_id: Tensor,  # [N_pad] long in [0, num_proteins]
         num_proteins: int,
-        gauss_dca_edge_stats: Tensor | None = None,  # [N_pad, K, 4] float32 (EvoTowerV5)
+        gauss_dca_edge_stats: Tensor | None = None,  # [N_pad, K, 4] float32 (EvoTowerV5/V6)
+        blosum_pca4_edge: Tensor | None = None,  # [N_pad, K, 16] float32 (EvoTowerV6 PCA4)
     ) -> tuple[Tensor, Tensor]:
         rm = res_mask.to(torch.bool)
         em = edge_mask.to(torch.bool)
@@ -5858,6 +5914,7 @@ class EvoTowerV4(nn.Module):
             gauss_dca_frob=gauss_dca_frob,
             is_local_seq=is_local_seq,
             gauss_dca_edge_stats=gauss_dca_edge_stats,
+            blosum_pca4_edge=blosum_pca4_edge,
         )
         h = self.node_ln(self.node_proj(node_in)) * rm.unsqueeze(-1).to(torch.float32)
         e = self.edge_ln(self.edge_proj(edge_in)) * em.unsqueeze(-1).to(torch.float32)
@@ -5896,6 +5953,7 @@ class EvoTowerV4(nn.Module):
             batch_id=batch_id,
             num_proteins=num_proteins,
             gauss_dca_edge_stats=batch.get("gauss_dca_edge_stats"),
+            blosum_pca4_edge=batch.get("blosum_pca4_edge"),
         )
 
         with torch.amp.autocast(device_type=h_out.device.type, enabled=False):
@@ -6008,6 +6066,7 @@ class EvoTowerV4(nn.Module):
             gauss_dca_frob=batch["gauss_dca_frob"],
             is_local_seq=batch["is_local_seq"],
             gauss_dca_edge_stats=batch.get("gauss_dca_edge_stats"),
+            blosum_pca4_edge=batch.get("blosum_pca4_edge"),
         )
 
         do_materialize = (not self.training) if materialize_dense_j is None else bool(materialize_dense_j)
@@ -6339,8 +6398,10 @@ def _build_evo_v4_sample_with_ctx_numpy(
     boltz_wt_gamma0: float = 0.0,
     eval_msa_col_mask_prob: float = 0.0,
     skip_gdca_pairs: bool = False,
+    shell0_dropout_prob: float = 0.0,
+    drop_e_ind: bool = False,
 ) -> tuple[EvoV4SampleRecord, int, np.ndarray, bool]:
-    """Shared EvoV4/EvoV5 sample builder returning `(EvoV4SampleRecord, crop_start, col_active, gdca_active)`."""
+    """Shared EvoV4/EvoV5/EvoV6 sample builder returning `(EvoV4SampleRecord, crop_start, col_active, gdca_active)`."""
     rec = sample.record
     orig_len = int(rec["seq_len"])
     aux_flags = int(rec["aux_flags"])
@@ -6390,7 +6451,12 @@ def _build_evo_v4_sample_with_ctx_numpy(
         is_masked_view = False
         msa_col_masked = np.zeros(crop_len, dtype=np.bool_)
 
-    node_feat = np.zeros((crop_len, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    node_dim = EVO_V8_NODE_IN_DIM if drop_e_ind else EVO_V4_NODE_IN_DIM
+    gdca_sum_off = EVO_V8_OFF_GAUSS_DCA_SUMMARY if drop_e_ind else EVO_V4_OFF_GAUSS_DCA_SUMMARY
+    msa_all_dim = EVO_V8_MSA_ALL_DIM if drop_e_ind else EVO_V4_MSA_ALL_DIM
+    pos_off = EVO_V8_OFF_POS if drop_e_ind else EVO_V4_OFF_POS
+
+    node_feat = np.zeros((crop_len, node_dim), dtype=np.float32)
     apc_csr: ApcMiCsrView | None = None
     gdca_csr: ApcMiCsrView | None = None
     gdca_active = False
@@ -6421,9 +6487,30 @@ def _build_evo_v4_sample_with_ctx_numpy(
             and dropout_cfg.shallow_shell_drop_prob > 0.0
             and float(rng.random()) < dropout_cfg.shallow_shell_drop_prob
         )
+        sh0_prof_check = sample.shell_profile_u8(msa_tier, 0) if sample.num_phylo_shells > 0 else None
+        sh0_has_active = bool(
+            sh0_prof_check is not None
+            and bool(np.any((sh0_prof_check[sl].sum(axis=1) > 0) & col_active))
+        )
+        shell0_only_dropout = bool(
+            is_training
+            and (not drop_shallow_shell)
+            and rng is not None
+            and float(shell0_dropout_prob) > 0.0
+            and has_shell_neff
+            and float(shell_log1p_eff[0]) > 0.0
+            and sh0_has_active
+            and float(rng.random()) < float(shell0_dropout_prob)
+        )
+        if shell0_only_dropout:
+            # Drop shells 1..4 & all deep/clade/coev tracks; retain Shell-0 only and update tier_neff_eff
+            shell_log1p_eff[1:] = 0.0
+            tier_neff_eff = float(math.expm1(max(float(shell_log1p_eff[0]), 0.0)))
+
         thin_shell_draws: list[int] | None = None
         if (
             is_training
+            and (not shell0_only_dropout)
             and rng is not None
             and has_shell_neff
             and dropout_cfg.msa_depth_thin_prob > 0.0
@@ -6452,6 +6539,8 @@ def _build_evo_v4_sample_with_ctx_numpy(
         for sh in range(NUM_PHYLO_SHELLS_V4):
             if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
                 continue
+            if shell0_only_dropout and sh > 0:
+                continue
             if sh >= n_stored_shells:
                 continue
             sh_prof = sample.shell_profile_u8(msa_tier, sh)
@@ -6473,6 +6562,8 @@ def _build_evo_v4_sample_with_ctx_numpy(
             for sh in range(NUM_PHYLO_SHELLS_V4):
                 if drop_shallow_shell and sh == SHALLOWEST_PHYLO_SHELL_IDX:
                     continue
+                if shell0_only_dropout and sh > 0:
+                    continue
                 node_feat[:, EVO_V4_OFF_SHELL_NEFF + sh] = min(max(float(shell_log1p_eff[sh]), 0.0) / 6.0, 2.0) * col_f
 
         # [110] tier_log1p_neff / 6.0
@@ -6480,12 +6571,21 @@ def _build_evo_v4_sample_with_ctx_numpy(
 
         # [111..115) tier_scalars (t_jet=111, ent=112, gap_frac=113, neff_col_norm=114)
         t_jet_local = np.zeros(crop_len, dtype=np.float32)
-        t_scalars = sample.tier_scalars_f16(msa_tier)
-        if t_scalars is not None:
-            sc_f = np.nan_to_num(t_scalars[sl].astype(np.float32), nan=0.0, posinf=5.0, neginf=0.0)
-            sc_c = np.clip(sc_f, -5.0, 5.0) * col_f[:, None]
-            node_feat[:, EVO_V4_OFF_TIER_SCALARS : EVO_V4_OFF_TIER_SCALARS + NUM_TIER_SCALAR_CHANNELS] = sc_c
-            t_jet_local = np.clip(sc_c[:, 0], 0.0, 1.0)
+        if shell0_only_dropout:
+            # Recompute normalized entropy H(p_sh0)/ln(20) strictly from Shell-0; zero t_jet/gap/neff_col_norm
+            p0 = shell_probs[:, 0, :].astype(np.float64)
+            p0_sum = p0.sum(axis=-1, keepdims=True)
+            p0_norm = np.where(p0_sum > 1.0e-12, p0 / np.maximum(p0_sum, 1.0e-12), 0.0)
+            ent0 = -np.sum(np.where(p0_norm > 1.0e-12, p0_norm * np.log(np.maximum(p0_norm, 1.0e-12)), 0.0), axis=-1)
+            ent0_norm = np.clip(ent0 / math.log(float(NUM_AA_CHANNELS)), 0.0, 1.0).astype(np.float32)
+            node_feat[:, EVO_V4_OFF_TIER_SCALARS + 1] = ent0_norm * shell_pres_mat[:, 0].astype(np.float32)
+        else:
+            t_scalars = sample.tier_scalars_f16(msa_tier)
+            if t_scalars is not None:
+                sc_f = np.nan_to_num(t_scalars[sl].astype(np.float32), nan=0.0, posinf=5.0, neginf=0.0)
+                sc_c = np.clip(sc_f, -5.0, 5.0) * col_f[:, None]
+                node_feat[:, EVO_V4_OFF_TIER_SCALARS : EVO_V4_OFF_TIER_SCALARS + NUM_TIER_SCALAR_CHANNELS] = sc_c
+                t_jet_local = np.clip(sc_c[:, 0], 0.0, 1.0)
 
         # [115..117) has_msa_col, has_msa_protein
         node_feat[:, EVO_V4_OFF_HAS_MSA_COL] = col_f
@@ -6496,60 +6596,62 @@ def _build_evo_v4_sample_with_ctx_numpy(
         node_feat[:, EVO_V4_OFF_CROSS_JSD : EVO_V4_OFF_CROSS_JSD + 4] = jsd_4 * col_f[:, None]
         node_feat[:, EVO_V4_OFF_CROSS_DH : EVO_V4_OFF_CROSS_DH + 4] = dh_4 * col_f[:, None]
 
-        # [125..129) TKF91 indel rates (4)
-        tkf = sample.tkf91_indel_f16(msa_tier)
-        if tkf is not None and ((aux_flags & int(AuxPresenceFlags.HAS_TKF91_INDEL)) != 0):
-            tkf_f = np.nan_to_num(tkf[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-            node_feat[:, EVO_V4_OFF_TKF91 : EVO_V4_OFF_TKF91 + NUM_TKF91_INDEL_CHANNELS] = (
-                np.clip(tkf_f, -10.0, 10.0) * col_f[:, None]
+        if not shell0_only_dropout:
+            # [125..129) TKF91 indel rates (4)
+            tkf = sample.tkf91_indel_f16(msa_tier)
+            if tkf is not None and ((aux_flags & int(AuxPresenceFlags.HAS_TKF91_INDEL)) != 0):
+                tkf_f = np.nan_to_num(tkf[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                node_feat[:, EVO_V4_OFF_TKF91 : EVO_V4_OFF_TKF91 + NUM_TKF91_INDEL_CHANNELS] = (
+                    np.clip(tkf_f, -10.0, 10.0) * col_f[:, None]
+                )
+
+            # [129..149) clade_jump(20), [149..169) clade_depth(20)
+            c_jump = sample.evo_clade_jump_u8(msa_tier)
+            if c_jump is not None:
+                node_feat[:, EVO_V4_OFF_CLADE_JUMP : EVO_V4_OFF_CLADE_JUMP + NUM_AA_CHANNELS] = (
+                    c_jump[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
+                )
+            c_depth = sample.evo_clade_depth_u8(msa_tier)
+            if c_depth is not None:
+                node_feat[:, EVO_V4_OFF_CLADE_DEPTH : EVO_V4_OFF_CLADE_DEPTH + NUM_AA_CHANNELS] = (
+                    c_depth[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
+                )
+
+            # [169..189) boltz_loo_b4(20), [189..209) boltz_loo_b16(20), [209..229) e_ind(20 on V4/V5 only)
+            aa_sl = sample.aa_u8[sl]
+            b4_raw = sample.boltz_loo_b4_f16(msa_tier)
+            if b4_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
+                b4_f = np.nan_to_num(b4_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                if (not is_training) and float(boltz_wt_gamma0) > 0.0:
+                    b4_f = apply_boltz_wt_gamma0_numpy(b4_f, aa_sl, t_jet_local, beta=4.0, gamma0=boltz_wt_gamma0)
+                node_feat[:, EVO_V4_OFF_BOLTZ_B4 : EVO_V4_OFF_BOLTZ_B4 + NUM_AA_CHANNELS] = (
+                    np.clip(b4_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+                )
+            b16_raw = sample.boltz_loo_b16_f16(msa_tier)
+            if b16_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
+                b16_f = np.nan_to_num(b16_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                if (not is_training) and float(boltz_wt_gamma0) > 0.0:
+                    b16_f = apply_boltz_wt_gamma0_numpy(b16_f, aa_sl, t_jet_local, beta=16.0, gamma0=boltz_wt_gamma0)
+                node_feat[:, EVO_V4_OFF_BOLTZ_B16 : EVO_V4_OFF_BOLTZ_B16 + NUM_AA_CHANNELS] = (
+                    np.clip(b16_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+                )
+            if not drop_e_ind:
+                e_ind_raw = sample.gemme_ind_wtfree_f16(msa_tier)
+                if e_ind_raw is not None:
+                    ind_f = np.nan_to_num(e_ind_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                    node_feat[:, EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS] = (
+                        np.clip(ind_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
+                    )
+
+            apc_csr = sample.apc_mi_csr(msa_tier)
+            gdca_csr = sample.gauss_dca_csr(msa_tier)
+            gdca_active = bool(
+                ((aux_flags & int(AuxPresenceFlags.HAS_GAUSS_DCA)) != 0)
+                and (tier_neff_eff >= float(GAUSS_DCA_MIN_NEFF))
+                and (gdca_csr is not None)
             )
 
-        # [129..149) clade_jump(20), [149..169) clade_depth(20)
-        c_jump = sample.evo_clade_jump_u8(msa_tier)
-        if c_jump is not None:
-            node_feat[:, EVO_V4_OFF_CLADE_JUMP : EVO_V4_OFF_CLADE_JUMP + NUM_AA_CHANNELS] = (
-                c_jump[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
-            )
-        c_depth = sample.evo_clade_depth_u8(msa_tier)
-        if c_depth is not None:
-            node_feat[:, EVO_V4_OFF_CLADE_DEPTH : EVO_V4_OFF_CLADE_DEPTH + NUM_AA_CHANNELS] = (
-                c_depth[sl].astype(np.float32) * (1.0 / 255.0) * col_f[:, None]
-            )
-
-        # [169..189) boltz_loo_b4(20), [189..209) boltz_loo_b16(20), [209..229) e_ind(20)
-        aa_sl = sample.aa_u8[sl]
-        b4_raw = sample.boltz_loo_b4_f16(msa_tier)
-        if b4_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
-            b4_f = np.nan_to_num(b4_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-            if (not is_training) and float(boltz_wt_gamma0) > 0.0:
-                b4_f = apply_boltz_wt_gamma0_numpy(b4_f, aa_sl, t_jet_local, beta=4.0, gamma0=boltz_wt_gamma0)
-            node_feat[:, EVO_V4_OFF_BOLTZ_B4 : EVO_V4_OFF_BOLTZ_B4 + NUM_AA_CHANNELS] = (
-                np.clip(b4_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
-            )
-        b16_raw = sample.boltz_loo_b16_f16(msa_tier)
-        if b16_raw is not None and ((aux_flags & int(AuxPresenceFlags.HAS_BOLTZ_LOO)) != 0):
-            b16_f = np.nan_to_num(b16_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-            if (not is_training) and float(boltz_wt_gamma0) > 0.0:
-                b16_f = apply_boltz_wt_gamma0_numpy(b16_f, aa_sl, t_jet_local, beta=16.0, gamma0=boltz_wt_gamma0)
-            node_feat[:, EVO_V4_OFF_BOLTZ_B16 : EVO_V4_OFF_BOLTZ_B16 + NUM_AA_CHANNELS] = (
-                np.clip(b16_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
-            )
-        e_ind_raw = sample.gemme_ind_wtfree_f16(msa_tier)
-        if e_ind_raw is not None:
-            ind_f = np.nan_to_num(e_ind_raw[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-            node_feat[:, EVO_V4_OFF_E_IND : EVO_V4_OFF_E_IND + NUM_AA_CHANNELS] = (
-                np.clip(ind_f, -EVO_V3_GEMME_CLAMP_ABS, EVO_V3_GEMME_CLAMP_ABS) * col_f[:, None]
-            )
-
-        apc_csr = sample.apc_mi_csr(msa_tier)
-        gdca_csr = sample.gauss_dca_csr(msa_tier)
-        gdca_active = bool(
-            ((aux_flags & int(AuxPresenceFlags.HAS_GAUSS_DCA)) != 0)
-            and (tier_neff_eff >= float(GAUSS_DCA_MIN_NEFF))
-            and (gdca_csr is not None)
-        )
-
-    # Graph G_evo_msa (K=32: 12 local + 20 GaussDCA-preferred w/ APC-MI fallback)
+    # Graph G_evo_msa (K=24 or 32: 12 local + coev GaussDCA-preferred w/ APC-MI fallback)
     nbr_idx, edge_mask, rev_edge_slot, apc_mi_val, gdca_frob, is_local_seq, gdca_summary = build_evo_v4_graph_numpy(
         seq_len=crop_len,
         apc_csr=apc_csr,
@@ -6560,22 +6662,22 @@ def _build_evo_v4_sample_with_ctx_numpy(
         local_k=12,
     )
     if has_msa:
-        node_feat[:, EVO_V4_OFF_GAUSS_DCA_SUMMARY : EVO_V4_OFF_GAUSS_DCA_SUMMARY + 3] = (
+        node_feat[:, gdca_sum_off : gdca_sum_off + 3] = (
             gdca_summary * col_active.astype(np.float32)[:, None]
         )
-        # Defensive atomic zero guarantee on [0..232) for masked columns (`INV-V2-ANTI-COPY-3`)
+        # Defensive atomic zero guarantee on [0..msa_all_dim) for masked columns (`INV-V2-ANTI-COPY-3`)
         if np.any(msa_col_masked):
-            node_feat[msa_col_masked, :EVO_V4_MSA_ALL_DIM] = 0.0
+            node_feat[msa_col_masked, :msa_all_dim] = 0.0
 
-    # [232..238) 6 positional channels (preserved on masked columns)
+    # [pos_off..pos_off+6) 6 positional channels (preserved on masked columns)
     pos_orig = np.arange(crop_start, crop_end, dtype=np.float32)
     dist_c = np.float32(max(orig_len - 1, 1)) - pos_orig
-    node_feat[:, EVO_V4_OFF_POS + 0] = np.exp(-pos_orig / 10.0)
-    node_feat[:, EVO_V4_OFF_POS + 1] = np.exp(-pos_orig / 40.0)
-    node_feat[:, EVO_V4_OFF_POS + 2] = np.exp(-dist_c / 10.0)
-    node_feat[:, EVO_V4_OFF_POS + 3] = np.exp(-dist_c / 40.0)
-    node_feat[:, EVO_V4_OFF_POS + 4] = pos_orig / np.float32(max(orig_len - 1, 1))
-    node_feat[:, EVO_V4_OFF_POS + 5] = np.float32(math.log1p(orig_len) / 8.0)
+    node_feat[:, pos_off + 0] = np.exp(-pos_orig / 10.0)
+    node_feat[:, pos_off + 1] = np.exp(-pos_orig / 40.0)
+    node_feat[:, pos_off + 2] = np.exp(-dist_c / 10.0)
+    node_feat[:, pos_off + 3] = np.exp(-dist_c / 40.0)
+    node_feat[:, pos_off + 4] = pos_orig / np.float32(max(orig_len - 1, 1))
+    node_feat[:, pos_off + 5] = np.float32(math.log1p(orig_len) / 8.0)
 
     # Optional Arm B sparse GaussDCA canonical reciprocal pairs matching #41 gauss_dca_j_pairs
     gdca_u_list: list[int] = []
@@ -6762,8 +6864,9 @@ def collate_evo_v4_batch(items: list[EvoV4SampleRecord]) -> dict[str, Any]:
     l_max = max(it.seq_len for it in items)
     k = int(items[0].nbr_idx.shape[1])
     k_hom = int(items[0].homolog_aa_u8.shape[0])
+    node_in_dim = int(items[0].node_feat.shape[-1])
 
-    node_feat = np.zeros((bsz, l_max, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    node_feat = np.zeros((bsz, l_max, node_in_dim), dtype=np.float32)
     res_mask = np.zeros((bsz, l_max), dtype=np.bool_)
     nbr_idx = np.zeros((bsz, l_max, k), dtype=np.int64)
     edge_mask = np.zeros((bsz, l_max, k), dtype=np.bool_)
@@ -6938,11 +7041,12 @@ def collate_evo_v4_packed(
         raise ValueError("Cannot collate empty packed EvoV4 batch")
     k = int(items[0].nbr_idx.shape[1])
     k_hom = int(items[0].homolog_aa_u8.shape[0])
+    node_in_dim = int(items[0].node_feat.shape[-1])
     n_tot = sum(int(it.seq_len) for it in items)
     mult = max(int(pad_multiple), 1)
     n_pad = ((n_tot + mult - 1) // mult) * mult if n_tot > 0 else mult
 
-    node_feat = np.zeros((n_pad, EVO_V4_NODE_IN_DIM), dtype=np.float32)
+    node_feat = np.zeros((n_pad, node_in_dim), dtype=np.float32)
     res_mask = np.zeros((n_pad,), dtype=np.bool_)
     batch_id = np.full((n_pad,), bsz, dtype=np.int64)  # tail bucket == bsz (isolated!)
     local_pos = np.zeros((n_pad,), dtype=np.int64)

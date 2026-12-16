@@ -25,6 +25,7 @@ import numpy as np
 from .constants import (
     AuxPresenceFlags,
     BACKBONE_COORD_FLOATS,
+    BLOSUM62_PCA4_U_F64,
     MAX_HOMOLOGS,
     MAX_VEP_SEQ_LEN,
     MsaDepthTier,
@@ -37,6 +38,8 @@ from .constants import (
     NUM_PVTOPO_STATES,
     NUM_TIER_SCALAR_CHANNELS,
     PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM,
+    PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM,
+    PVVEP08_EVO_BLOSUM_PCA4_RANK,
     ResidueAuxBits,
     SHALLOWEST_PHYLO_SHELL_IDX,
     STATE3DI_UNMODELED_CODE,
@@ -2099,3 +2102,213 @@ def compute_evo_v5_edge_features_numpy(
     else:
         st_clean = np.zeros((seq_len, k, PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM), dtype=np.float32)
     return np.concatenate([rel_onehot, base_scalars, st_clean], axis=-1).astype(np.float32)
+
+
+def compute_blosum62_pca4_bilinear_single_numpy(j_block: np.ndarray) -> np.ndarray:
+    """Exact fp64->fp32 BLOSUM62 PCA-4 symmetric bilinear projection `B = U^T J U` (`[16]` row-major).
+
+    Matches Rust `kernel_v2::compute_blosum62_pca4_bilinear` bit-for-bit (`B_vu == B_uv^T`).
+    """
+    j64 = np.asarray(j_block, dtype=np.float64).reshape(NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+    j64 = np.where(np.isfinite(j64), j64, 0.0)
+    b4 = (BLOSUM62_PCA4_U_F64.T @ j64 @ BLOSUM62_PCA4_U_F64).reshape(PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM)
+    return b4.astype(np.float32)
+
+
+def compute_blosum62_pca4_bilinear_batch_numpy(j_blocks: np.ndarray) -> np.ndarray:
+    """Vectorized fp64->fp32 batch computation of `B = U^T J U` (`[G, 4, 4]` fp32)."""
+    arr = np.asarray(j_blocks, dtype=np.float64)
+    if arr.ndim == 2 and arr.shape == (NUM_AA_CHANNELS, NUM_AA_CHANNELS):
+        return compute_blosum62_pca4_bilinear_single_numpy(arr).reshape(
+            1, PVVEP08_EVO_BLOSUM_PCA4_RANK, PVVEP08_EVO_BLOSUM_PCA4_RANK
+        )
+    n = int(arr.shape[0])
+    if n == 0:
+        return np.zeros((0, PVVEP08_EVO_BLOSUM_PCA4_RANK, PVVEP08_EVO_BLOSUM_PCA4_RANK), dtype=np.float32)
+    j64 = np.where(np.isfinite(arr), arr, 0.0).reshape(n, NUM_AA_CHANNELS, NUM_AA_CHANNELS)
+    tmp = np.einsum("ap,nab->npb", BLOSUM62_PCA4_U_F64, j64)
+    b4 = np.einsum("npb,bq->npq", tmp, BLOSUM62_PCA4_U_F64)
+    return b4.astype(np.float32)
+
+
+def build_evo_v6_gauss_dca_edge_features_numpy(
+    seq_len: int,
+    nbr_idx: np.ndarray,  # [L, K] int
+    edge_mask: np.ndarray,  # [L, K] bool
+    col_active: np.ndarray,  # [L] bool
+    gauss_dca_j_pairs: np.ndarray | None,
+    *,
+    gdca_active: bool,
+    crop_start: int = 0,
+    collect_arm_b_pairs: bool = False,
+    use_blosum_pca4: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Single-pass extraction of `EvoTowerV6` 4D `GaussDCA` stats `[L, K, 4]`, optional 16D
+    `BLOSUM62 PCA-4` bilinear summary `[L, K, 16]` (exact `B_vu == B_uv^T` equivariance), and
+    optional Arm B pairs `(gdca_u, gdca_v, gdca_k_fwd, gdca_k_rev, gdca_j)`."""
+    k = int(nbr_idx.shape[1]) if nbr_idx.ndim == 2 else 0
+    edge_stats = np.zeros((seq_len, k, PVVEP07_EVO_GAUSS_DCA_EDGE_STATS_DIM), dtype=np.float32)
+    pca4_edge = (
+        np.zeros((seq_len, k, PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM), dtype=np.float32)
+        if use_blosum_pca4
+        else None
+    )
+    empty_i32 = np.zeros((0,), dtype=np.int32)
+    empty_i16 = np.zeros((0,), dtype=np.int16)
+    empty_j = np.zeros((0, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+
+    if (
+        (not gdca_active)
+        or seq_len == 0
+        or k == 0
+        or gauss_dca_j_pairs is None
+        or len(gauss_dca_j_pairs) == 0
+    ):
+        return edge_stats, pca4_edge, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int32)
+    ca = np.asarray(col_active, dtype=np.bool_)
+
+    valid_edge = em & ca[:, None] & ca[np.clip(nbr, 0, max(seq_len - 1, 0))]
+    ei, ek = np.nonzero(valid_edge)
+    if ei.size == 0:
+        return edge_stats, pca4_edge, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    ej = nbr[ei, ek]
+    pair_slots: dict[tuple[int, int], list[int | None]] = {}
+    for i_val, j_val, k_val in zip(ei.tolist(), ej.tolist(), ek.tolist()):
+        if i_val < j_val:
+            entry = pair_slots.get((i_val, j_val))
+            if entry is None:
+                pair_slots[(i_val, j_val)] = [k_val, None]
+            else:
+                entry[0] = k_val
+        elif j_val < i_val:
+            entry = pair_slots.get((j_val, i_val))
+            if entry is None:
+                pair_slots[(j_val, i_val)] = [None, k_val]
+            else:
+                entry[1] = k_val
+
+    src_arr = (gauss_dca_j_pairs["src"].astype(np.int32) - int(crop_start)).tolist()
+    dst_arr = (gauss_dca_j_pairs["dst"].astype(np.int32) - int(crop_start)).tolist()
+
+    matched_p_idx: list[int] = []
+    matched_u: list[int] = []
+    matched_v: list[int] = []
+    matched_kf: list[int | None] = []
+    matched_kr: list[int | None] = []
+    matched_swapped: list[bool] = []
+    for p_idx, (raw_u, raw_v) in enumerate(zip(src_arr, dst_arr)):
+        if raw_u == raw_v or raw_u < 0 or raw_v < 0 or raw_u >= seq_len or raw_v >= seq_len:
+            continue
+        if raw_u < raw_v:
+            u_loc, v_loc, swapped = raw_u, raw_v, False
+        else:
+            u_loc, v_loc, swapped = raw_v, raw_u, True
+        slots = pair_slots.get((u_loc, v_loc))
+        if slots is not None:
+            matched_p_idx.append(p_idx)
+            matched_u.append(u_loc)
+            matched_v.append(v_loc)
+            matched_kf.append(slots[0])
+            matched_kr.append(slots[1])
+            matched_swapped.append(swapped)
+
+    if not matched_p_idx:
+        return edge_stats, pca4_edge, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+    keep_np = np.asarray(matched_p_idx, dtype=np.intp)
+    j_blocks = dequantize_gauss_dca_j_pair(
+        gauss_dca_j_pairs["j_i8"][keep_np],
+        gauss_dca_j_pairs["scale_f16"][keep_np],
+    )
+    stats_batch = compute_gauss_dca_j_edge_stats_batch_numpy(j_blocks)
+    pca4_batch = compute_blosum62_pca4_bilinear_batch_numpy(j_blocks) if use_blosum_pca4 else None
+
+    gdca_u_list: list[int] = []
+    gdca_v_list: list[int] = []
+    gdca_kf_list: list[int] = []
+    gdca_kr_list: list[int] = []
+    gdca_j_list: list[np.ndarray] = []
+
+    for idx_m, (u_loc, v_loc, kf, kr, swapped) in enumerate(
+        zip(matched_u, matched_v, matched_kf, matched_kr, matched_swapped)
+    ):
+        st = stats_batch[idx_m]
+        if kf is not None:
+            edge_stats[u_loc, kf, :] = st
+        if kr is not None:
+            edge_stats[v_loc, kr, :] = st
+        if pca4_edge is not None and pca4_batch is not None:
+            b_raw = pca4_batch[idx_m]
+            b_t = b_raw.T
+            b_fwd, b_rev = (b_t, b_raw) if swapped else (b_raw, b_t)
+            if kf is not None:
+                pca4_edge[u_loc, kf, :] = b_fwd.reshape(PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM)
+            if kr is not None:
+                pca4_edge[v_loc, kr, :] = b_rev.reshape(PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM)
+        if collect_arm_b_pairs and kf is not None and kr is not None:
+            gdca_u_list.append(u_loc)
+            gdca_v_list.append(v_loc)
+            gdca_kf_list.append(kf)
+            gdca_kr_list.append(kr)
+            jb = j_blocks[idx_m].T.copy() if swapped else j_blocks[idx_m]
+            gdca_j_list.append(jb)
+
+    if gdca_u_list:
+        return (
+            edge_stats,
+            pca4_edge,
+            np.asarray(gdca_u_list, dtype=np.int32),
+            np.asarray(gdca_v_list, dtype=np.int32),
+            np.asarray(gdca_kf_list, dtype=np.int16),
+            np.asarray(gdca_kr_list, dtype=np.int16),
+            np.stack(gdca_j_list, axis=0).astype(np.float32),
+        )
+    return edge_stats, pca4_edge, empty_i32, empty_i32, empty_i16, empty_i16, empty_j
+
+
+def compute_evo_v6_edge_features_numpy(
+    nbr_idx: np.ndarray,  # [L, K] int
+    edge_mask: np.ndarray,  # [L, K] bool
+    rev_edge_slot: np.ndarray,  # [L, K] int
+    apc_mi_val: np.ndarray,  # [L, K] float32
+    gauss_dca_frob: np.ndarray,  # [L, K] float32
+    is_local_seq: np.ndarray,  # [L, K] float32
+    gauss_dca_edge_stats: np.ndarray | None = None,  # [L, K, 4] float32
+    blosum_pca4_edge: np.ndarray | None = None,  # [L, K, 16] float32
+    *,
+    max_rel_pos: int = VEP_DEFAULT_MAX_REL_POS,
+    use_blosum_pca4: bool = False,
+) -> np.ndarray:
+    """Pure-NumPy fp32 `PVVEP08` `EvoTowerV6` edge features `[L, K, 75 or 91]`."""
+    base = compute_evo_v5_edge_features_numpy(
+        nbr_idx=nbr_idx,
+        edge_mask=edge_mask,
+        rev_edge_slot=rev_edge_slot,
+        apc_mi_val=apc_mi_val,
+        gauss_dca_frob=gauss_dca_frob,
+        is_local_seq=is_local_seq,
+        gauss_dca_edge_stats=gauss_dca_edge_stats,
+        max_rel_pos=max_rel_pos,
+    )
+    if not use_blosum_pca4:
+        return base
+    seq_len, k = nbr_idx.shape
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    if blosum_pca4_edge is not None:
+        pca_clean = np.where(
+            em[:, :, None],
+            np.nan_to_num(
+                np.asarray(blosum_pca4_edge, dtype=np.float32),
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            ),
+            np.float32(0.0),
+        )
+    else:
+        pca_clean = np.zeros((seq_len, k, PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM), dtype=np.float32)
+    return np.concatenate([base, pca_clean], axis=-1).astype(np.float32)

@@ -32,6 +32,9 @@
 use super::fusion::{Pvvep07FusedOutput, sanitize_potts_temp, score_pvvep07_multi_mutant};
 use super::kernel::log_sigmoid_f64;
 use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
+use super::pvvep08_fusion::{
+    Pvvep08FusedOutput, compute_pvvep08_tower_cond_w_f64, eval_sqrtw_mm_epistasis_raw_nats_f64,
+};
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
     PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
@@ -359,6 +362,16 @@ fn zero_sum_wt_margin_nats_f64(logits: &[f32; NUM_AA_CHANNELS], aa: usize) -> f6
     }
     let mean = sum * (1.0_f64 / (NUM_AA_CHANNELS as f64));
     f64::from(logits[aa]) - mean
+}
+
+#[inline]
+fn zero_sum_wt_margin_nats_from_f64(logits: &[f64; NUM_AA_CHANNELS], aa: usize) -> f64 {
+    if !logits.iter().all(|v| v.is_finite()) {
+        return 0.0;
+    }
+    let sum: f64 = logits.iter().sum();
+    let mean = sum * (1.0_f64 / (NUM_AA_CHANNELS as f64));
+    logits[aa] - mean
 }
 
 #[inline]
@@ -707,6 +720,113 @@ fn score_tower_deletion_span_unified_mdi_nats_f64(
     delta_trans_nats + delta_emit_raw * ctx.inv_potts_temp_f64()
 }
 
+/// Exact Site 3 `PVVEP08` `sqrt(w_i w_j)` deletion span score in calibrated `T = 1.0` physical nats:
+/// - Keeps `w_i *` on 1-body `indel_hmm` transitions.
+/// - Omits outer `w_i *` on `cond_w[i]` (already weighted in Pass 2).
+/// - Uses `sqrt(w_i w_j)` on `internal_j`.
+/// - Adds net `+0.5 * sum_m gamma_m * (sw_d_m^2 - w_sq_m)` directly to `delta_emit_raw`.
+fn score_tower_deletion_span_v8_sqrtw_nats_f64(
+    ctx: UnifiedMdiTowerCtx<'_>,
+    cond_w: &[[f64; NUM_AA_CHANNELS]],
+    span: IndelSpan,
+) -> f64 {
+    let tower = ctx.tower;
+    let seq_len = tower.seq_len;
+    if seq_len == 0 || span.is_empty() || span.start() >= seq_len {
+        return 0.0;
+    }
+    let ds = span.start();
+    let de = span.end().min(seq_len);
+    let k = tower.k_neighbors;
+
+    let mut delta_trans_nats = 0.0_f64;
+    for i in ds..de {
+        let w_i = f64::from(ctx.site_weights[i]);
+        if !w_i.is_finite() || w_i <= 0.0_f64 {
+            continue;
+        }
+        let simplex = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[i]);
+        let term = if i == ds {
+            simplex.del_open_log_odds()
+        } else {
+            simplex.del_extend_log_odds()
+        };
+        delta_trans_nats += w_i * term;
+    }
+    if de < seq_len {
+        let w_e = f64::from(ctx.site_weights[de]);
+        if w_e.is_finite() && w_e > 0.0_f64 {
+            let simplex = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[de]);
+            delta_trans_nats += w_e * simplex.del_close_log_odds();
+        }
+    }
+
+    let mut emit_wt_sum_nats = 0.0_f64;
+    let mut internal_j_sum_nats = 0.0_f64;
+    for i in ds..de {
+        let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wi = usize::from(wt_i);
+        let w_i = f64::from(ctx.site_weights[i]);
+        if !w_i.is_finite() || w_i <= 0.0_f64 {
+            continue;
+        }
+        emit_wt_sum_nats += zero_sum_wt_margin_nats_from_f64(&cond_w[i], wi);
+        let sw_i = w_i.sqrt();
+        let row_e = i * k;
+        for s in 0..k {
+            if !tower.graph.edge_mask[row_e + s] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[row_e + s] as usize;
+            if j < ds || j >= de || j >= seq_len || j == i {
+                continue;
+            }
+            let wt_j = ctx.wt_aa_u8.get(j).copied().unwrap_or(20);
+            if usize::from(wt_j) >= NUM_AA_CHANNELS {
+                continue;
+            }
+            let w_j = f64::from(ctx.site_weights[j]);
+            if !w_j.is_finite() || w_j <= 0.0_f64 {
+                continue;
+            }
+            let w_ij = sw_i * w_j.sqrt();
+            let j_val = f64::from(tower.j_ij[(row_e + s) * 400 + wi * 20 + usize::from(wt_j)]);
+            internal_j_sum_nats += w_ij * j_val;
+        }
+    }
+
+    let mut hop_internal_nats = 0.0_f64;
+    if let Some(hop) = &tower.hopfield
+        && (de - ds) >= 2
+    {
+        let r = hop.rank;
+        for m in 0..r {
+            let mut sw_d_m = 0.0_f64;
+            let mut w_sq_m = 0.0_f64;
+            for i in ds..de {
+                let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
+                if usize::from(wt_i) >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let w_i = f64::from(ctx.site_weights[i]);
+                if !w_i.is_finite() || w_i <= 0.0_f64 {
+                    continue;
+                }
+                let val = f64::from(hop.w[(i * NUM_AA_CHANNELS + usize::from(wt_i)) * r + m]);
+                sw_d_m = w_i.sqrt().mul_add(val, sw_d_m);
+                w_sq_m = (w_i * val).mul_add(val, w_sq_m);
+            }
+            hop_internal_nats += 0.5_f64 * f64::from(hop.gamma_eff[m]) * (sw_d_m * sw_d_m - w_sq_m);
+        }
+    }
+
+    let delta_emit_raw = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats + hop_internal_nats;
+    delta_trans_nats + delta_emit_raw * ctx.inv_potts_temp_f64()
+}
+
 /// Exact single-tower `UnifiedMdi` insertion span score in calibrated physical `T = 1.0` nats
 /// (`INV-V70-SIMPLEX-MDI-1`, `INV-W25-INS-EMIT-BOUND-1`, `INV-W25-UMDI-NAT-HOMOGENEITY-2`).
 ///
@@ -768,48 +888,116 @@ fn borrow_or_compute_tower_cond_logits<'a>(
     Cow::Owned(compute_pvvep07_tower_cond_logits(tower, wt_aa_u8))
 }
 
+#[inline]
+fn borrow_or_compute_v8_tower_cond_w<'a>(
+    cached_wt_aa: &[u8],
+    cached_cond_w: Option<&'a [[f64; NUM_AA_CHANNELS]]>,
+    tower: &Pvvep07TowerOutput,
+    wt_aa_u8: &[u8],
+    site_weights: &[f32],
+) -> Cow<'a, [[f64; NUM_AA_CHANNELS]]> {
+    if cached_wt_aa == wt_aa_u8
+        && let Some(cond_w) = cached_cond_w
+        && cond_w.len() == tower.seq_len
+    {
+        return Cow::Borrowed(cond_w);
+    }
+    Cow::Owned(compute_pvvep08_tower_cond_w_f64(
+        tower,
+        wt_aa_u8,
+        site_weights,
+    ))
+}
+
+enum UnifiedMdiCondView<'a> {
+    V7Midpoint(Option<Cow<'a, [[f32; NUM_AA_CHANNELS]]>>),
+    V8SqrtW(Option<Cow<'a, [[f64; NUM_AA_CHANNELS]]>>),
+}
+
 struct UnifiedMdiTowerSlot<'a> {
     ctx: UnifiedMdiTowerCtx<'a>,
-    cond: Option<Cow<'a, [[f32; NUM_AA_CHANNELS]]>>,
+    cond: UnifiedMdiCondView<'a>,
 }
 
 impl UnifiedMdiTowerSlot<'_> {
     /// Exact single-site conditional sum + `M x M` pairwise `J_ij` & low-rank Hopfield epistasis
-    /// in raw (pre-`/ T_t`) Potts nats (`INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`).
+    /// in raw (pre-`/ T_t`) Potts nats (`INV-W27-EXACT-POTTS-SHIFT-HAMILTONIAN-3`,
+    /// `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5` Sites 4 & 5).
     fn eval_subs_and_mm_raw_nats(&self, subs: &[(usize, u8)]) -> f64 {
-        let Some(cond) = self.cond.as_deref() else {
-            return 0.0;
-        };
         if subs.is_empty() {
             return 0.0;
         }
-        let mut total = 0.0_f64;
-        let mut n_active = 0usize;
-        for &(pos, alt_u8) in subs {
-            let wt_u8 = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
-            let alt_aa = usize::from(alt_u8);
-            let wt_aa = usize::from(wt_u8);
-            if pos >= cond.len()
-                || alt_aa >= NUM_AA_CHANNELS
-                || wt_aa >= NUM_AA_CHANNELS
-                || wt_aa == alt_aa
-            {
-                continue;
+        match &self.cond {
+            UnifiedMdiCondView::V7Midpoint(cond_opt) => {
+                let Some(cond) = cond_opt.as_deref() else {
+                    return 0.0;
+                };
+                let mut total = 0.0_f64;
+                let mut n_active = 0usize;
+                for &(pos, alt_u8) in subs {
+                    let wt_u8 = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
+                    let alt_aa = usize::from(alt_u8);
+                    let wt_aa = usize::from(wt_u8);
+                    if pos >= cond.len()
+                        || alt_aa >= NUM_AA_CHANNELS
+                        || wt_aa >= NUM_AA_CHANNELS
+                        || wt_aa == alt_aa
+                    {
+                        continue;
+                    }
+                    let w_p = f64::from(self.ctx.site_weights[pos]);
+                    if w_p == 0.0_f64 {
+                        continue;
+                    }
+                    n_active += 1;
+                    let diff = f64::from(cond[pos][alt_aa]) - f64::from(cond[pos][wt_aa]);
+                    if diff.is_finite() {
+                        total += w_p * diff;
+                    }
+                }
+                if n_active >= 2 {
+                    total += self.eval_mm_epistasis_raw_nats(subs);
+                }
+                total
             }
-            let w_p = f64::from(self.ctx.site_weights[pos]);
-            if w_p == 0.0_f64 {
-                continue;
-            }
-            n_active += 1;
-            let diff = f64::from(cond[pos][alt_aa]) - f64::from(cond[pos][wt_aa]);
-            if diff.is_finite() {
-                total += w_p * diff;
+            UnifiedMdiCondView::V8SqrtW(cond_opt) => {
+                let Some(cond_w) = cond_opt.as_deref() else {
+                    return 0.0;
+                };
+                let mut total = 0.0_f64;
+                let mut n_active = 0usize;
+                for &(pos, alt_u8) in subs {
+                    let wt_u8 = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
+                    let alt_aa = usize::from(alt_u8);
+                    let wt_aa = usize::from(wt_u8);
+                    if pos >= cond_w.len()
+                        || alt_aa >= NUM_AA_CHANNELS
+                        || wt_aa >= NUM_AA_CHANNELS
+                        || wt_aa == alt_aa
+                    {
+                        continue;
+                    }
+                    let w_p = f64::from(self.ctx.site_weights[pos]);
+                    if !w_p.is_finite() || w_p <= 0.0_f64 {
+                        continue;
+                    }
+                    n_active += 1;
+                    let diff = cond_w[pos][alt_aa] - cond_w[pos][wt_aa];
+                    if diff.is_finite() {
+                        total += diff;
+                    }
+                }
+                if n_active >= 2 {
+                    total += eval_sqrtw_mm_epistasis_raw_nats_f64(
+                        self.ctx.tower,
+                        self.ctx.site_weights,
+                        self.ctx.wt_aa_u8,
+                        subs,
+                    );
+                }
+                total
             }
         }
-        if n_active >= 2 {
-            total += self.eval_mm_epistasis_raw_nats(subs);
-        }
-        total
     }
 
     /// Exact `M x M` pairwise `J_ij` + `O(|M_act| * R)` Hopfield epistasis in raw Potts nats.
@@ -956,6 +1144,92 @@ impl UnifiedMdiTowerSlot<'_> {
         md_j_sum + md_hop_sum
     }
 
+    /// Site 6 of exact `PVVEP08` `sqrt(w_i w_j)` Hamiltonian: `M x D` coupling delta (`sqrt(w_q w_j)`).
+    fn eval_md_coupling_v8_sqrtw_raw_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        let tower = self.ctx.tower;
+        let ds = span.start();
+        let de = span.end().min(tower.seq_len);
+        let del_len = de.saturating_sub(ds);
+        if del_len == 0 || subs.is_empty() {
+            return 0.0;
+        }
+        let k = tower.k_neighbors;
+        let mut md_j_sum = 0.0_f64;
+        let mut has_active_sub = false;
+        for &(pos_q, alt_q_u8) in subs {
+            let w_q = f64::from(self.ctx.site_weights[pos_q]);
+            if !w_q.is_finite() || w_q <= 0.0_f64 {
+                continue;
+            }
+            has_active_sub = true;
+            let sw_q = w_q.sqrt();
+            let wt_q = usize::from(self.ctx.wt_aa_u8[pos_q]);
+            let alt_q = usize::from(alt_q_u8);
+            let row_e = pos_q * k;
+            for s in 0..k {
+                if !tower.graph.edge_mask[row_e + s] {
+                    continue;
+                }
+                let j = tower.graph.nbr_idx[row_e + s] as usize;
+                if j.wrapping_sub(ds) >= del_len {
+                    continue;
+                }
+                let w_j = f64::from(self.ctx.site_weights[j]);
+                if !w_j.is_finite() || w_j <= 0.0_f64 {
+                    continue;
+                }
+                let wt_j = usize::from(self.ctx.wt_aa_u8.get(j).copied().unwrap_or(20));
+                if wt_j >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let j_base = (row_e + s) * 400;
+                let dj = f64::from(tower.j_ij[j_base + alt_q * 20 + wt_j])
+                    - f64::from(tower.j_ij[j_base + wt_q * 20 + wt_j]);
+                md_j_sum += (sw_q * w_j.sqrt()) * dj;
+            }
+        }
+        if !has_active_sub {
+            return 0.0;
+        }
+        let mut md_hop_sum = 0.0_f64;
+        if let Some(hop) = &tower.hopfield {
+            let r = hop.rank;
+            for m in 0..r {
+                let mut sw_dm_sum = 0.0_f64;
+                for &(pos_q, alt_q_u8) in subs {
+                    let w_q = f64::from(self.ctx.site_weights[pos_q]);
+                    if !w_q.is_finite() || w_q <= 0.0_f64 {
+                        continue;
+                    }
+                    let wt_q = usize::from(self.ctx.wt_aa_u8[pos_q]);
+                    let alt_q = usize::from(alt_q_u8);
+                    let dw = f64::from(hop.w[(pos_q * NUM_AA_CHANNELS + alt_q) * r + m])
+                        - f64::from(hop.w[(pos_q * NUM_AA_CHANNELS + wt_q) * r + m]);
+                    sw_dm_sum = w_q.sqrt().mul_add(dw, sw_dm_sum);
+                }
+                if sw_dm_sum == 0.0_f64 {
+                    continue;
+                }
+                let mut sw_d_sum = 0.0_f64;
+                for j in ds..de {
+                    let w_j = f64::from(self.ctx.site_weights[j]);
+                    if !w_j.is_finite() || w_j <= 0.0_f64 {
+                        continue;
+                    }
+                    let wt_j = usize::from(self.ctx.wt_aa_u8.get(j).copied().unwrap_or(20));
+                    if wt_j < NUM_AA_CHANNELS {
+                        sw_d_sum = w_j.sqrt().mul_add(
+                            f64::from(hop.w[(j * NUM_AA_CHANNELS + wt_j) * r + m]),
+                            sw_d_sum,
+                        );
+                    }
+                }
+                md_hop_sum += f64::from(hop.gamma_eff[m]) * sw_dm_sum * sw_d_sum;
+            }
+        }
+        md_j_sum + md_hop_sum
+    }
+
     fn eval_subs_nats(&self, subs: &[(usize, u8)]) -> f64 {
         if subs.is_empty() {
             return 0.0;
@@ -964,15 +1238,36 @@ impl UnifiedMdiTowerSlot<'_> {
     }
 
     fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
-        let Some(cond) = self.cond.as_deref() else {
-            return 0.0;
+        let (del_nats, md_raw) = match &self.cond {
+            UnifiedMdiCondView::V7Midpoint(cond_opt) => {
+                let Some(cond) = cond_opt.as_deref() else {
+                    return 0.0;
+                };
+                let d = score_tower_deletion_span_unified_mdi_nats_f64(self.ctx, cond, span);
+                let md = if subs.is_empty() {
+                    0.0
+                } else {
+                    self.eval_md_coupling_raw_nats(span, subs)
+                };
+                (d, md)
+            }
+            UnifiedMdiCondView::V8SqrtW(cond_opt) => {
+                let Some(cond_w) = cond_opt.as_deref() else {
+                    return 0.0;
+                };
+                let d = score_tower_deletion_span_v8_sqrtw_nats_f64(self.ctx, cond_w, span);
+                let md = if subs.is_empty() {
+                    0.0
+                } else {
+                    self.eval_md_coupling_v8_sqrtw_raw_nats(span, subs)
+                };
+                (d, md)
+            }
         };
-        let del_nats = score_tower_deletion_span_unified_mdi_nats_f64(self.ctx, cond, span);
         if subs.is_empty() {
             return del_nats;
         }
         let subs_raw = self.eval_subs_and_mm_raw_nats(subs);
-        let md_raw = self.eval_md_coupling_raw_nats(span, subs);
         del_nats + (subs_raw - md_raw) * self.ctx.inv_potts_temp_f64()
     }
 }
@@ -1062,7 +1357,10 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                     site_weights: &fused.alpha_3d,
                     wt_aa_u8,
                 };
-                Some(UnifiedMdiTowerSlot { ctx, cond })
+                Some(UnifiedMdiTowerSlot {
+                    ctx,
+                    cond: UnifiedMdiCondView::V7Midpoint(cond),
+                })
             }
             _ => None,
         };
@@ -1082,7 +1380,10 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                     site_weights: &fused.beta_evo,
                     wt_aa_u8,
                 };
-                Some(UnifiedMdiTowerSlot { ctx, cond })
+                Some(UnifiedMdiTowerSlot {
+                    ctx,
+                    cond: UnifiedMdiCondView::V7Midpoint(cond),
+                })
             }
             _ => None,
         };
@@ -1102,6 +1403,75 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             evo,
             phys3d,
             sigma_cal_ref_eff,
+        }
+    }
+
+    /// Builds `PVVEP08` `UnifiedMdi` views gating directly on tower presence (no `Option<sigma_t>`
+    /// tuple gate), propagating `site_weights` into the `cond_w` fallback, and gating `indel_3d`
+    /// strictly on physical 3D coverage `&fused.c_3d` (`INV-V72-PHYS3D-CONF-1`,
+    /// `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+    fn build_v8(
+        fused: &'a Pvvep08FusedOutput,
+        wt_aa_u8: &'a [u8],
+        need_cond: bool,
+        phys3d_input: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+    ) -> Self {
+        let s3d = fused.struct3d.as_ref().map(|tower| {
+            let cond = need_cond.then(|| {
+                borrow_or_compute_v8_tower_cond_w(
+                    &fused.cached_wt_aa,
+                    fused.struct3d_cond_w.as_deref(),
+                    tower,
+                    wt_aa_u8,
+                    &fused.alpha_3d,
+                )
+            });
+            UnifiedMdiTowerSlot {
+                ctx: UnifiedMdiTowerCtx {
+                    tower,
+                    potts_temp: sanitize_potts_temp(fused.s3d_potts_temp),
+                    site_weights: &fused.alpha_3d,
+                    wt_aa_u8,
+                },
+                cond: UnifiedMdiCondView::V8SqrtW(cond),
+            }
+        });
+        let evo = fused.evo.as_ref().map(|tower| {
+            let cond = need_cond.then(|| {
+                borrow_or_compute_v8_tower_cond_w(
+                    &fused.cached_wt_aa,
+                    fused.evo_cond_w.as_deref(),
+                    tower,
+                    wt_aa_u8,
+                    &fused.beta_evo,
+                )
+            });
+            UnifiedMdiTowerSlot {
+                ctx: UnifiedMdiTowerCtx {
+                    tower,
+                    potts_temp: sanitize_potts_temp(fused.evo_potts_temp),
+                    site_weights: &fused.beta_evo,
+                    wt_aa_u8,
+                },
+                cond: UnifiedMdiCondView::V8SqrtW(cond),
+            }
+        });
+        let phys3d = phys3d_input.and_then(|(wt_residues, bundle)| {
+            let alpha = f64::from(fused.fusion_indel_phys3d_alpha);
+            (alpha > 0.0 && alpha.is_finite() && wt_residues.len() == fused.seq_len).then_some(
+                UnifiedMdiPhys3dCtx {
+                    wt_residues,
+                    bundle,
+                    alpha_3d: &fused.c_3d,
+                    alpha_phys3d: alpha,
+                },
+            )
+        });
+        Self {
+            s3d,
+            evo,
+            phys3d,
+            sigma_cal_ref_eff: 1.0_f64,
         }
     }
 
@@ -1610,6 +1980,96 @@ pub fn score_pvvep07_indel_edit_span_unified_mdi_with_3d<'a>(
     };
 
     free_energy_nats / views.sigma_cal_ref_eff
+}
+
+/// Evaluates a `PVVEP08` `UnifiedMdi` edit at `[ds0..de0)` in homogeneous calibrated `T = 1.0`
+/// physical nats across ALL edit classes (pure deletion, pure insertion, mixed `delins`, AND
+/// equal-length replacement `del_len == ins_len > 0`), with cross-gene `÷ sigma_fused_nats()`
+/// strictly outside this function (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+#[must_use]
+pub fn score_pvvep08_indel_edit_span_unified_mdi_nats(
+    fused: &Pvvep08FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+) -> f64 {
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        fused, wt_aa_u8, del_span, ins_ascii, None,
+    )
+}
+
+/// Evaluates a `PVVEP08` `UnifiedMdi` edit in homogeneous calibrated `T = 1.0` physical nats with
+/// optional pure-3D structural indel physics gated strictly on `&fused.c_3d` inside the Boltzmann
+/// register-shift loop (`INV-V72-PHYS3D-CONF-1`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+#[must_use]
+pub fn score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d<'a>(
+    fused: &Pvvep08FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+    phys3d: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+) -> f64 {
+    let l = fused.seq_len;
+    if l == 0 || wt_aa_u8.len() != l {
+        return 0.0;
+    }
+    let span = IndelSpan::new_clamped(del_span.0, del_span.1, l);
+    let ins_len = ins_ascii.len();
+    if span.is_empty() && (ins_len == 0 || span.start() == 0 || span.start() >= l) {
+        return 0.0;
+    }
+    if span.is_equal_length_replacement(ins_len) {
+        let mut subs = Vec::with_capacity(ins_len);
+        for (offset, &ch) in ins_ascii.iter().enumerate() {
+            let pos = span.start() + offset;
+            let alt = ascii_to_aa_u8(ch);
+            if pos < l && usize::from(alt) < NUM_AA_CHANNELS && wt_aa_u8[pos] != alt {
+                subs.push((pos, alt));
+            }
+        }
+        return fused.score_multi_mutant_nats(wt_aa_u8, &subs);
+    }
+
+    let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
+    let need_cond = !span.is_empty() || (!window.is_disabled() && ins_len > 0);
+    let views = UnifiedMdiTowerViews::build_v8(fused, wt_aa_u8, need_cond, phys3d);
+    let mut_view = MutSeqView {
+        wt_aa_u8,
+        span,
+        ins_ascii,
+    };
+
+    if span.is_empty() {
+        score_unified_mdi_insertion_marginalized_nats(&views, mut_view, window)
+    } else if ins_len == 0 {
+        score_unified_mdi_deletion_marginalized_nats(&views, wt_aa_u8, span, window)
+    } else if span.len() > ins_len {
+        score_unified_mdi_net_del_delins_nats(&views, mut_view, window)
+    } else {
+        score_unified_mdi_net_ins_delins_nats(&views, mut_view, window)
+    }
+}
+
+/// Evaluates a `PVVEP08` indel edit directly from WT and mutant ASCII sequences in calibrated
+/// `T = 1.0` physical nats (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+#[must_use]
+pub fn score_pvvep08_indel_edit_nats(
+    fused: &Pvvep08FusedOutput,
+    wt_aa_u8: &[u8],
+    wt_ascii: &[u8],
+    mut_ascii: &[u8],
+) -> f64 {
+    let l = fused.seq_len;
+    if l == 0 || wt_aa_u8.len() != l || wt_ascii.len() != l {
+        return 0.0;
+    }
+    let (span, ins_slice) = IndelSpan::from_ascii_diff(wt_ascii, mut_ascii);
+    score_pvvep08_indel_edit_span_unified_mdi_nats(
+        fused,
+        wt_aa_u8,
+        (span.start, span.end),
+        ins_slice,
+    )
 }
 
 /// Evaluates a `PVVEP07` indel edit directly from WT and mutant ASCII sequences using the sole

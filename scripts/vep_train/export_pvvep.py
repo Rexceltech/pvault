@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from .constants import (
+    EVO_V8_OFF_GAUSS_DCA_SUMMARY,
     MAX_PARTNER_RESIDUES,
     ModalityRegime,
     NUM_AA_CHANNELS,
@@ -125,6 +126,8 @@ from .constants import (
     PVVEP07_UNIFIED_MDI_PROB_EPS,
     PVVEP07_VERSION,
     PVVEP07_WEIGHT_DTYPE_FP32_BLIS,
+    PVVEP08_EVO_NODE_IN_DIM,
+    PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS,
     PVVEP_ALIGN,
     PVVEP_DEFAULT_LN_EPS,
     PVVEP_ENSEMBLE_MEAN_POTTS,
@@ -156,6 +159,7 @@ from .features import (
     _dihedral_sin_cos_numpy,
     build_compact_sample_numpy,
     compute_evo_v5_edge_features_numpy,
+    compute_evo_v6_edge_features_numpy,
     compute_geom_features_numpy,
 )
 from .indel_math import (
@@ -428,8 +432,9 @@ def _tensor_specs_for_pvvep02_struct3d(
     node_in_dim: int = PVVEP02_STRUCT3D_NODE_IN_DIM,
     edge_in_dim: int = compute_pvvep02_struct3d_edge_in_dim(),
     include_indel_hb_weights: bool = False,
+    include_phys_skip_weights: bool = False,
 ) -> tuple[TensorSpec, ...]:
-    """Canonical ordered tensor specs for one inference-only `Struct3dTowerV2`/`V3` member (0 aux heads)."""
+    """Canonical ordered tensor specs for one inference-only `Struct3dTowerV2`/`V3`/`V4` member (0 aux heads)."""
     d = hidden_dim
     m = msg_dim
     ffn = ffn_dim
@@ -454,6 +459,14 @@ def _tensor_specs_for_pvvep02_struct3d(
     if include_indel_hb_weights:
         specs.append(TensorSpec("indel_hb_weights", 2, raw_shape=(2,)))
     specs.extend(_lin_specs("head_ins_aa", NUM_AA_CHANNELS, d, True))
+    if include_phys_skip_weights:
+        specs.append(
+            TensorSpec(
+                "s3d_phys_skip_weights",
+                PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS,
+                raw_shape=(PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS,),
+            )
+        )
     return tuple(specs)
 
 
@@ -2466,7 +2479,7 @@ def _infer_single_pvvep02_struct3d_member_numpy(
     rev_edge_slot: np.ndarray,  # [L_q, K_tot] int
     same_chain: np.ndarray,  # [L_q, K_tot] float32
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    t = member.tensors
+    t = getattr(member, "tensors", member)
     d = hdr.s3d_hidden_dim
     m = hdr.s3d_msg_dim
     ffn = hdr.s3d_ffn_dim
@@ -4631,6 +4644,7 @@ def _tensor_specs_for_pvvep07_evo(
     pssm_skip_hidden: int = PVVEP07_DEFAULT_PSSM_SKIP_HIDDEN,
     clade_skip_hidden: int = PVVEP07_DEFAULT_CLADE_SKIP_HIDDEN,
     boltz_skip_hidden: int = PVVEP07_DEFAULT_BOLTZ_SKIP_HIDDEN,
+    boltz_gate_out_dim: int = 3,
     use_gauss_dca_skip: bool = False,
     gauss_dca_skip_hidden: int = PVVEP07_DEFAULT_GAUSS_DCA_SKIP_HIDDEN,
 ) -> tuple[TensorSpec, ...]:
@@ -4687,9 +4701,9 @@ def _tensor_specs_for_pvvep07_evo(
     specs.extend(_lin_specs("clade_gate_fc1", int(clade_skip_hidden), PVVEP07_EVO_SKIP_GATE_IN_DIM, True))
     specs.extend(_lin_specs("clade_gate_fc2", 2, int(clade_skip_hidden), True))
 
-    # 3. Boltzmann-LOO + E_ind skip
+    # 3. Boltzmann-LOO [+ E_ind on V4/V5] skip
     specs.extend(_lin_specs("boltz_gate_fc1", int(boltz_skip_hidden), PVVEP07_EVO_SKIP_GATE_IN_DIM, True))
-    specs.extend(_lin_specs("boltz_gate_fc2", 3, int(boltz_skip_hidden), True))
+    specs.extend(_lin_specs("boltz_gate_fc2", int(boltz_gate_out_dim), int(boltz_skip_hidden), True))
 
     # 4. Optional Arm B GaussDCA pairwise skip
     if use_gauss_dca_skip:
@@ -5376,14 +5390,15 @@ def _infer_single_pvvep07_evo_member_numpy(
     is_local_seq: np.ndarray,  # [L, K] float32
     *,
     gauss_dca_edge_stats: np.ndarray | None = None,  # [L, K, 4] float32
+    blosum_pca4_edge: np.ndarray | None = None,  # [L, K, 16] float32 (EvoTowerV6 PCA4)
     gdca_u: np.ndarray | None = None,
     gdca_v: np.ndarray | None = None,
     gdca_k_fwd: np.ndarray | None = None,
     gdca_k_rev: np.ndarray | None = None,
     gdca_j: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy single-member `EvoTowerV5` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
-    t = member.tensors
+    """Pure-NumPy single-member `EvoTowerV5`/`EvoTowerV6` inference -> `(h_i, J_ij, hop_w, hop_gamma_eff, indel_hmm, ins_aa)`."""
+    t = getattr(member, "tensors", member)
     d = hdr.evo_hidden_dim
     m = hdr.evo_msg_dim
     ffn = hdr.evo_ffn_dim
@@ -5392,6 +5407,10 @@ def _infer_single_pvvep07_evo_member_numpy(
     eps = hdr.evo_ln_eps
     r = hdr.evo_j_low_rank
     r_phy = hdr.evo_hopfield_rank
+    is_v8_clean = int(hdr.evo_node_in_dim) == PVVEP08_EVO_NODE_IN_DIM
+    boltz_out_dim = 2 if is_v8_clean else 3
+    gdca_sum_off = EVO_V8_OFF_GAUSS_DCA_SUMMARY if is_v8_clean else 229
+    use_pca4 = bool(getattr(hdr, "evo_blosum_pca4_enabled", False))
 
     nf32 = np.asarray(node_feat, dtype=np.float32)
     seq_len, k = nbr_idx.shape
@@ -5400,16 +5419,30 @@ def _infer_single_pvvep07_evo_member_numpy(
     safe_nbr = np.clip(np.where(em, np.asarray(nbr_idx, dtype=np.int64), 0), 0, max(seq_len - 1, 0))
     deg = np.maximum(em.astype(np.float32).sum(axis=1, keepdims=True), np.float32(1.0))
 
-    edge_in = compute_evo_v5_edge_features_numpy(
-        nbr_idx=nbr_idx,
-        edge_mask=em,
-        rev_edge_slot=rev_edge_slot,
-        apc_mi_val=apc_mi_val,
-        gauss_dca_frob=gauss_dca_frob,
-        is_local_seq=is_local_seq,
-        gauss_dca_edge_stats=gauss_dca_edge_stats,
-        max_rel_pos=hdr.evo_max_rel_pos,
-    )
+    if use_pca4:
+        edge_in = compute_evo_v6_edge_features_numpy(
+            nbr_idx=nbr_idx,
+            edge_mask=em,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            gauss_dca_edge_stats=gauss_dca_edge_stats,
+            blosum_pca4_edge=blosum_pca4_edge,
+            max_rel_pos=hdr.evo_max_rel_pos,
+            use_blosum_pca4=True,
+        )
+    else:
+        edge_in = compute_evo_v5_edge_features_numpy(
+            nbr_idx=nbr_idx,
+            edge_mask=em,
+            rev_edge_slot=rev_edge_slot,
+            apc_mi_val=apc_mi_val,
+            gauss_dca_frob=gauss_dca_frob,
+            is_local_seq=is_local_seq,
+            gauss_dca_edge_stats=gauss_dca_edge_stats,
+            max_rel_pos=hdr.evo_max_rel_pos,
+        )
     h = _layer_norm_numpy(
         blis_linear_numpy(nf32, t["node_proj.weight"], t["node_proj.bias"], d, hdr.evo_node_in_dim),
         t["node_ln.weight"],
@@ -5541,24 +5574,25 @@ def _infer_single_pvvep07_evo_member_numpy(
         + g_clade[:, 1:2] * ((c_depth - c_depth.mean(axis=-1, keepdims=True)) * act_d)
     )
 
-    # 3. Boltzmann-LOO + E_ind skip
+    # 3. Boltzmann-LOO [+ E_ind on V4/V5] skip
     b4 = nf32[:, 169:189]
     b16 = nf32[:, 189:209]
-    e_ind = nf32[:, 209:229]
     act_b4 = (has_col & (np.abs(b4).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     act_b16 = (has_col & (np.abs(b16).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
-    act_ind = (has_col & (np.abs(e_ind).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     bg1 = _gelu_exact_numpy(
         blis_linear_numpy(gate_in, t["boltz_gate_fc1.weight"], t["boltz_gate_fc1.bias"], hdr.evo_boltz_skip_hidden, PVVEP07_EVO_SKIP_GATE_IN_DIM)
     )
     g_boltz = np.float32(hdr.evo_boltz_skip_max_scale) * _sigmoid_numpy(
-        blis_linear_numpy(bg1, t["boltz_gate_fc2.weight"], t["boltz_gate_fc2.bias"], 3, hdr.evo_boltz_skip_hidden)
+        blis_linear_numpy(bg1, t["boltz_gate_fc2.weight"], t["boltz_gate_fc2.bias"], boltz_out_dim, hdr.evo_boltz_skip_hidden)
     )
     boltz_skip = (
         g_boltz[:, 0:1] * ((b4 - b4.mean(axis=-1, keepdims=True)) * act_b4)
         + g_boltz[:, 1:2] * ((b16 - b16.mean(axis=-1, keepdims=True)) * act_b16)
-        + g_boltz[:, 2:3] * ((e_ind - e_ind.mean(axis=-1, keepdims=True)) * act_ind)
     )
+    if boltz_out_dim >= 3:
+        e_ind = nf32[:, 209:229]
+        act_ind = (has_col & (np.abs(e_ind).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+        boltz_skip = boltz_skip + g_boltz[:, 2:3] * ((e_ind - e_ind.mean(axis=-1, keepdims=True)) * act_ind)
 
     h_skip_raw = ctmc_skip + clade_skip + boltz_skip
     h_skip = (h_skip_raw - h_skip_raw.mean(axis=-1, keepdims=True)).astype(np.float32)
@@ -5608,7 +5642,7 @@ def _infer_single_pvvep07_evo_member_numpy(
         and gdca_j is not None
         and len(gdca_u) > 0
     ):
-        act_gdca = (has_col & (nf32[:, 229] > 0.5)).astype(np.float32)
+        act_gdca = (has_col & (nf32[:, gdca_sum_off] > 0.5)).astype(np.float32)
         gg1 = _gelu_exact_numpy(
             blis_linear_numpy(
                 gate_in,
@@ -7258,9 +7292,9 @@ def _cli() -> None:
     parser.add_argument("--out", required=True, help="Output .pvvep binary path")
     parser.add_argument(
         "--fusion-mode",
-        choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons"),
+        choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons", "d3_eq", "d4_div_k1"),
         default="per_residue_convex",
-        help="PVVEP02 late-fusion mode (default: per_residue_convex)",
+        help="Late-fusion mode (PVVEP02: per_residue_convex|...; PVVEP08: d3_eq|d4_div_k1)",
     )
     parser.add_argument(
         "--fusion-cons-lambda",
@@ -7315,9 +7349,9 @@ def _cli() -> None:
     )
     parser.add_argument(
         "--format",
-        choices=("auto", "pvvep02", "pvvep07"),
+        choices=("auto", "pvvep02", "pvvep07", "pvvep08"),
         default="auto",
-        help="Output dual-tower binary format (default: auto-detect pvvep07 when struct3d is pvvep07_struct3d or evo is pvvep07_evo)",
+        help="Output dual-tower binary format (default: auto-detect pvvep08/pvvep07/pvvep02 from checkpoint arch)",
     )
     parser.add_argument(
         "--boltz-wt-gamma0",
@@ -7416,21 +7450,48 @@ def _cli() -> None:
         )
 
     if is_v2:
-        # Auto-detect PVVEP07 when --format pvvep07, struct3d is pvvep07_struct3d, or evo is pvvep04_evo
+        use_v8 = args.format == "pvvep08"
         use_v5 = args.format == "pvvep07"
         if args.format == "auto":
             if args.struct3d_checkpoints:
                 first_s3d_cfg, _ = load_checkpoint_weights_for_export(
                     args.struct3d_checkpoints[0], use_raw_weights=args.use_raw_weights
                 )
-                if first_s3d_cfg.get("model_arch") == "pvvep07_struct3d":
+                if first_s3d_cfg.get("model_arch") == "pvvep08_struct3d":
+                    use_v8 = True
+                elif first_s3d_cfg.get("model_arch") == "pvvep07_struct3d":
                     use_v5 = True
-            if (not use_v5) and args.evo_checkpoints:
+            if (not use_v8) and (not use_v5) and args.evo_checkpoints:
                 first_evo_cfg, _ = load_checkpoint_weights_for_export(
                     args.evo_checkpoints[0], use_raw_weights=args.use_raw_weights
                 )
-                if first_evo_cfg.get("model_arch") == "pvvep07_evo":
+                if first_evo_cfg.get("model_arch") == "pvvep08_evo":
+                    use_v8 = True
+                elif first_evo_cfg.get("model_arch") == "pvvep07_evo":
                     use_v5 = True
+
+        if use_v8:
+            from .pvvep08 import export_pvvep08_binary
+
+            v8_mode = args.fusion_mode if args.fusion_mode in ("d3_eq", "d4_div_k1") else "d3_eq"
+            meta_v8 = export_pvvep08_binary(
+                struct3d_checkpoints=args.struct3d_checkpoints,
+                evo_checkpoints=args.evo_checkpoints,
+                out_path=args.out,
+                fusion_mode=v8_mode,
+                indel_reg_half_win=args.indel_reg_half_win,
+                rms_eps=args.rms_eps,
+                rms_min_scale=args.rms_min_scale,
+                fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
+                s3d_potts_temp=args.s3d_potts_temp,
+                evo_potts_temp=args.evo_potts_temp,
+                use_raw_weights=args.use_raw_weights,
+                out_meta_json=args.out_meta_json,
+                parity_tol=args.parity_tol,
+                model_license=args.model_license,
+            )
+            print(json.dumps(meta_v8, indent=2))
+            return
 
         if use_v5:
             s3d_samples_v5: list[Any] = []

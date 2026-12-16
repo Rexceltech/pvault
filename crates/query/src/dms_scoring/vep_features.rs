@@ -6743,4 +6743,69 @@ mod tests {
             assert_eq!(has_col4, copied.flat_ins[out_r * l + 4] == 1);
         }
     }
+
+    #[test]
+    fn evo_v5_live_raw_pool_wt_perturbation_invariance_gauss_dca_and_boltz_loo() {
+        // End-to-end live-inference WT-perturbation invariance check through
+        // `summarize_evo_v5_from_raw_pool` (including live `compute_row_identity_to_anchor`
+        // recomputation): mutating WT residue `i` in BOTH `anchor[i]` and `raw_msa[i]` must
+        // leave `gauss_dca_*` (entire protein) and `boltz_loo_*` (at site `i`) bit-exact.
+        let l = 40usize;
+        let n_rows = 600usize;
+        let (anchor, raw_msa, raw_ins, _) = build_synthetic_evo_v4_pool(n_rows, l);
+
+        let mut mi = BitmaskMiScratch::default();
+        let (base, _) =
+            summarize_evo_v5_from_raw_pool(&anchor, &raw_msa, &raw_ins, n_rows, 0.0, None, &mut mi)
+                .expect("baseline live EvoV5 summary");
+        assert!(base.has_gauss_dca, "deep pool must solve GaussDCA");
+        assert!(
+            !base.gauss_dca_j_pairs.is_empty(),
+            "deep pool must emit FULL-tier gauss_dca_j_pairs"
+        );
+        assert!(base.has_boltz_loo, "deep pool must populate evo_boltz_loo");
+
+        for &site in &[3usize, 10, 27] {
+            let mut mut_anchor = anchor.clone();
+            let alt_aa = (anchor[site].as_u8() + 7) % 20;
+            mut_anchor[site] = Residue::from_u8(alt_aa).expect("canonical residue");
+            let mut mut_msa = raw_msa.clone();
+            mut_msa[site] = alt_aa;
+
+            let (perturbed, _) = summarize_evo_v5_from_raw_pool(
+                &mut_anchor,
+                &mut_msa,
+                &raw_ins,
+                n_rows,
+                0.0,
+                None,
+                &mut mi,
+            )
+            .expect("perturbed live EvoV5 summary");
+
+            assert_eq!(base.gauss_dca_row_offsets, perturbed.gauss_dca_row_offsets);
+            assert_eq!(base.gauss_dca_edge_dst, perturbed.gauss_dca_edge_dst);
+            assert_eq!(
+                base.gauss_dca_edge_frob_f16,
+                perturbed.gauss_dca_edge_frob_f16
+            );
+            assert_eq!(base.gauss_dca_j_pairs, perturbed.gauss_dca_j_pairs);
+            assert_eq!(base.apc_row_offsets, perturbed.apc_row_offsets);
+            assert_eq!(base.apc_edge_dst, perturbed.apc_edge_dst);
+            assert_eq!(base.apc_edge_val, perturbed.apc_edge_val);
+
+            let s0 = site * NUM_AA_CHANNELS;
+            let s1 = s0 + NUM_AA_CHANNELS;
+            assert_eq!(
+                base.boltz_loo_b4_f16[s0..s1],
+                perturbed.boltz_loo_b4_f16[s0..s1],
+                "boltz_loo_b4_f16 at perturbed site {site} must be bit-exact WT-invariant"
+            );
+            assert_eq!(
+                base.boltz_loo_b16_f16[s0..s1],
+                perturbed.boltz_loo_b16_f16[s0..s1],
+                "boltz_loo_b16_f16 at perturbed site {site} must be bit-exact WT-invariant"
+            );
+        }
+    }
 }

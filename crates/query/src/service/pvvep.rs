@@ -9,8 +9,8 @@
 
 use memmap2::Mmap;
 use pvault_core::biophysics::pvvep::{
-    PVVEP_HEADER_BYTES, PVVEP_VERSION, PVVEP07_VERSION, PvvepAnyWeightsProof, PvvepAnyWeightsView,
-    PvvepError, PvvepWeightsView, validate_pvvep_any_bytes,
+    PVVEP_HEADER_BYTES, PVVEP_VERSION, PVVEP07_VERSION, PVVEP08_VERSION, PvvepAnyWeightsProof,
+    PvvepAnyWeightsView, PvvepError, PvvepWeightsView, validate_pvvep_any_bytes,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -313,6 +313,12 @@ impl MappedPvvepModel {
         matches!(self.proof, PvvepAnyWeightsProof::V7(_))
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn is_v8(&self) -> bool {
+        matches!(self.proof, PvvepAnyWeightsProof::V8(_))
+    }
+
     /// Returns the mapped file size in bytes.
     #[inline]
     #[must_use]
@@ -368,38 +374,56 @@ impl MappedPvvepModel {
                     flags: cfg.flags.bits(),
                 }
             }
+            PvvepAnyWeightsProof::V8(p) => {
+                let cfg = p.config();
+                VepModelDescriptor {
+                    filename: self.filename.clone(),
+                    file_bytes: self.file_bytes,
+                    format: "PVVEP08".to_owned(),
+                    version: PVVEP08_VERSION,
+                    num_members_3d: u8::try_from(cfg.num_members_3d()).unwrap_or(u8::MAX),
+                    num_members_evo: u8::try_from(cfg.num_members_evo()).unwrap_or(u8::MAX),
+                    has_struct3d: cfg.has_struct3d(),
+                    has_evo: cfg.has_evo(),
+                    default_indel_mode: "unified_mdi".to_owned(),
+                    flags: cfg.flags.bits(),
+                }
+            }
         }
     }
 
-    /// Returns the `PVVEP07` pure-3D thermodynamic indel prior weight (`0.0` for `PVVEP01` or pure neural `UnifiedMdi`).
+    /// Returns the `PVVEP07`/`PVVEP08` pure-3D thermodynamic indel prior weight (`0.0` for `PVVEP01` or pure neural `UnifiedMdi`).
     #[inline]
     #[must_use]
     pub const fn fusion_indel_phys3d_alpha(&self) -> f32 {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => 0.0,
             PvvepAnyWeightsProof::V7(p) => p.config().fusion.fusion_indel_phys3d_alpha,
+            PvvepAnyWeightsProof::V8(p) => p.config().fusion.fusion_indel_phys3d_alpha,
         }
     }
 
     /// Returns `true` iff this model supports 3D structure scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP07`).
+    /// tower-specific for `PVVEP07`/`PVVEP08`).
     #[inline]
     #[must_use]
     pub const fn has_struct3d(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
             PvvepAnyWeightsProof::V7(p) => p.config().has_struct3d(),
+            PvvepAnyWeightsProof::V8(p) => p.config().has_struct3d(),
         }
     }
 
     /// Returns `true` iff this model supports evolutionary MSA scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP07`).
+    /// tower-specific for `PVVEP07`/`PVVEP08`).
     #[inline]
     #[must_use]
     pub const fn has_evo(&self) -> bool {
         match self.proof {
             PvvepAnyWeightsProof::V1(_) => true,
             PvvepAnyWeightsProof::V7(p) => p.config().has_evo(),
+            PvvepAnyWeightsProof::V8(p) => p.config().has_evo(),
         }
     }
 
@@ -410,13 +434,17 @@ impl MappedPvvepModel {
         self.proof
     }
 
-    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP07` files.
+    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP07`/`PVVEP08` files.
     #[inline]
     pub fn as_view(&self) -> Result<PvvepWeightsView<'_>, PvvepError> {
         match self.proof {
             PvvepAnyWeightsProof::V1(p) => PvvepWeightsView::from_validated_bytes(&self.mmap, p),
             PvvepAnyWeightsProof::V7(_) => Err(PvvepError::UnsupportedVersion {
                 found: PVVEP07_VERSION,
+                expected: PVVEP_VERSION,
+            }),
+            PvvepAnyWeightsProof::V8(_) => Err(PvvepError::UnsupportedVersion {
+                found: PVVEP08_VERSION,
                 expected: PVVEP_VERSION,
             }),
         }
