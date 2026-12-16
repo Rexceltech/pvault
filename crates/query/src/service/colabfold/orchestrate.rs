@@ -7,8 +7,9 @@ use super::{
     PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry, TemplateSeedPolicy,
 };
 use crate::colabfold::{
-    ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode,
-    ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
+    COLABFOLD_ENV_DB_UNMOUNTED_WARNING, ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan,
+    ColabFoldEnvDbStatus, ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode,
+    ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
     MAX_COLABFOLD_NOFILTER_MSA_ROWS, MultiClusterMsaQuery, MultimerPairCoverage, PairedMsaQuery,
     PairedMsaSynthesisOptions, ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle,
     TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
@@ -128,9 +129,12 @@ impl<S: VaultStorage> VaultService<S> {
             opts.mode,
             ColabFoldSearchMode::UnpairedOnly | ColabFoldSearchMode::UnpairedAndPaired
         );
-        let want_env_search = want_unpaired
-            && opts.env_mode == ColabFoldEnvMode::IncludeEnvDb
-            && !self.env_vaults.is_empty();
+        let env_db_status = if want_unpaired {
+            ColabFoldEnvDbStatus::resolve(opts.env_mode, !self.env_vaults.is_empty())
+        } else {
+            ColabFoldEnvDbStatus::NotRequested
+        };
+        let want_env_search = env_db_status == ColabFoldEnvDbStatus::Mounted;
 
         let (primary_clusters, unique_seeds) = if want_unpaired {
             self.search_primary_chain_clusters_and_seeds(
@@ -169,6 +173,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let tarball_gz = Self::package_colabfold_tarball(
             opts.mode,
+            env_db_status,
             &primary.tar_uniref_a3m,
             env_artifacts.as_ref().map(|e| e.tar_env_a3m.as_slice()),
             paired_artifacts.as_ref().map(|p| p.tar_pair_a3m.as_slice()),
@@ -184,6 +189,7 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let bundle = ColabFoldArchiveBundle {
             mode: opts.mode,
+            env_db_status,
             num_chains,
             uniref_a3m: primary.standalone_uniref_a3m,
             env_a3m: env_artifacts.map(|e| e.standalone_env_a3m),
@@ -563,13 +569,22 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn package_colabfold_tarball(
         mode: ColabFoldSearchMode,
+        env_db_status: ColabFoldEnvDbStatus,
         uniref_a3m: &[u8],
         env_a3m: Option<&[u8]>,
         pair_a3m: Option<&[u8]>,
         pdb70_m8: &[u8],
         template_cifs: &[RenderedCifEntry],
     ) -> anyhow::Result<Bytes> {
-        let manifest_sh = b"#!/bin/sh\n# Synthesized by pvault ColabFold engine\n";
+        let degraded_buf: String;
+        let manifest_sh: &[u8] = if env_db_status.is_unmounted_degraded() {
+            degraded_buf = format!(
+                "#!/bin/sh\n# Synthesized by pvault ColabFold engine\n# NOTE: {COLABFOLD_ENV_DB_UNMOUNTED_WARNING}\n"
+            );
+            degraded_buf.as_bytes()
+        } else {
+            b"#!/bin/sh\n# Synthesized by pvault ColabFold engine\n"
+        };
         if mode == ColabFoldSearchMode::PairedOnly {
             let tar_entries = [
                 TarArchiveEntry {

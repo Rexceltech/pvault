@@ -1750,6 +1750,10 @@ fn colabfold_env_stub_msa_sh_clean_pdb70_m8_and_integer_bit_score() -> anyhow::R
         crate::colabfold::ColabFoldFilterMode::Filtered,
     );
     let res = svc_no_p3d.synthesize_colabfold_with_options(fasta, opts)?;
+    assert_eq!(
+        res.env_db_status,
+        crate::colabfold::ColabFoldEnvDbStatus::UnmountedDegraded
+    );
     assert!(
         res.pdb70_m8.is_empty(),
         "absent-p3d pdb70.m8 must be empty (zero fake cluster_*_seq_* fallback)"
@@ -1757,7 +1761,11 @@ fn colabfold_env_stub_msa_sh_clean_pdb70_m8_and_integer_bit_score() -> anyhow::R
 
     let tar_map: std::collections::HashMap<String, Vec<u8>> =
         parse_test_ustar_gz(&res.tarball_gz).into_iter().collect();
-    assert!(tar_map.contains_key("msa.sh"), "tarball must emit msa.sh");
+    let msa_sh = std::str::from_utf8(tar_map.get("msa.sh").expect("tarball must emit msa.sh"))?;
+    assert!(
+        msa_sh.contains(crate::colabfold::COLABFOLD_ENV_DB_UNMOUNTED_WARNING),
+        "degraded mode=env msa.sh must document unmounted env_db: {msa_sh:?}"
+    );
     assert!(
         !tar_map.contains_key("alis_2302.sh"),
         "alis_2302.sh must not be emitted"
@@ -1809,6 +1817,75 @@ fn colabfold_env_stub_msa_sh_clean_pdb70_m8_and_integer_bit_score() -> anyhow::R
             cols[11]
         );
     }
+    Ok(())
+}
+
+#[test]
+fn colabfold_env_db_status_and_msa_sh_transparency_note() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir()?;
+    let vpath = dir.path().join("env_trans.pvault");
+    let sto = "# STOCKHOLM 1.0\n#=GF ID FAM_ENV\nP00001/1-30 ACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n//\n";
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vpath)?;
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vpath)?)?);
+    let fasta = ">0\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n";
+    let warn = crate::colabfold::COLABFOLD_ENV_DB_UNMOUNTED_WARNING;
+
+    let env_opts = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedOnly,
+        crate::colabfold::ColabFoldEnvMode::IncludeEnvDb,
+        ColabFoldTemplateMode::M8Only,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let primary_opts = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedOnly,
+        crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        ColabFoldTemplateMode::M8Only,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+
+    let svc_unmounted = VaultService::new(std::sync::Arc::clone(&reader));
+    let res_deg = svc_unmounted.synthesize_colabfold_with_options(fasta, env_opts)?;
+    assert_eq!(
+        res_deg.env_db_status,
+        crate::colabfold::ColabFoldEnvDbStatus::UnmountedDegraded
+    );
+    let deg_tar: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&res_deg.tarball_gz)
+            .into_iter()
+            .collect();
+    assert!(std::str::from_utf8(deg_tar.get("msa.sh").expect("msa.sh"))?.contains(warn));
+
+    let res_primary = svc_unmounted.synthesize_colabfold_with_options(fasta, primary_opts)?;
+    assert_eq!(
+        res_primary.env_db_status,
+        crate::colabfold::ColabFoldEnvDbStatus::NotRequested
+    );
+    let pri_tar: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&res_primary.tarball_gz)
+            .into_iter()
+            .collect();
+    assert!(!std::str::from_utf8(pri_tar.get("msa.sh").expect("msa.sh"))?.contains(warn));
+
+    let svc_mounted = VaultService::new(std::sync::Arc::clone(&reader)).with_env_vault(reader);
+    let res_mnt = svc_mounted.synthesize_colabfold_with_options(fasta, env_opts)?;
+    assert_eq!(
+        res_mnt.env_db_status,
+        crate::colabfold::ColabFoldEnvDbStatus::Mounted
+    );
+    let mnt_tar: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&res_mnt.tarball_gz)
+            .into_iter()
+            .collect();
+    assert!(!std::str::from_utf8(mnt_tar.get("msa.sh").expect("msa.sh"))?.contains(warn));
     Ok(())
 }
 

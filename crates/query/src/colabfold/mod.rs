@@ -226,6 +226,68 @@ pub enum ColabFoldEnvMode {
 
 const _: () = assert!(core::mem::size_of::<Option<ColabFoldEnvMode>>() == 1);
 
+/// Canonical human- and machine-readable notice emitted in `msa.sh` and `X-Pvault-Warning`
+/// whenever a `mode=env*` request is served without an environmental companion vault mounted
+/// (`INV-CF-ENV-DEGRADATION-TRANSPARENCY-1`).
+pub const COLABFOLD_ENV_DB_UNMOUNTED_WARNING: &str = "env_db not mounted; serving UniRef30 homologs only (bfd.mgnify30.metaeuk30.smag30.a3m has no environmental hits)";
+
+/// Closed 1-byte sum type reporting the actual environmental-database fulfillment status of a
+/// synthesized `ColabFold` request (`INV-CF-ENV-DEGRADATION-TRANSPARENCY-1`,
+/// `size_of::<Option<ColabFoldEnvDbStatus>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColabFoldEnvDbStatus {
+    /// Environmental database was not requested (`mode=all`, `mode=unpaired`, `PairedOnly`, etc.).
+    #[default]
+    NotRequested = 1,
+    /// Environmental database was requested and searched against mounted companion vault(s).
+    Mounted = 2,
+    /// Environmental database was requested (`mode=env*`), but no environmental companion vault
+    /// was mounted; `uniref.a3m` contains `UniRef30` homologs and `bfd.mgnify30.metaeuk30.smag30.a3m`
+    /// is a valid NUL-framed query-only stub for drop-in client compatibility.
+    UnmountedDegraded = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ColabFoldEnvDbStatus>>() == 1);
+
+impl ColabFoldEnvDbStatus {
+    /// Resolves fulfillment status deterministically from normalized request `env_mode` and
+    /// whether at least one environmental companion vault is attached.
+    #[inline]
+    #[must_use]
+    pub const fn resolve(env_mode: ColabFoldEnvMode, has_env_vault: bool) -> Self {
+        match env_mode {
+            ColabFoldEnvMode::PrimaryOnly => Self::NotRequested,
+            ColabFoldEnvMode::IncludeEnvDb => {
+                if has_env_vault {
+                    Self::Mounted
+                } else {
+                    Self::UnmountedDegraded
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff `mode=env*` was requested and degraded to `UniRef30`-only because no
+    /// environmental vault was mounted.
+    #[inline]
+    #[must_use]
+    pub const fn is_unmounted_degraded(self) -> bool {
+        matches!(self, Self::UnmountedDegraded)
+    }
+
+    /// Returns the canonical transparency warning message iff degraded, or `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn warning_message(self) -> Option<&'static str> {
+        match self {
+            Self::UnmountedDegraded => Some(COLABFOLD_ENV_DB_UNMOUNTED_WARNING),
+            Self::NotRequested | Self::Mounted => None,
+        }
+    }
+}
+
 impl ColabFoldEnvMode {
     /// Resolves wire environmental MSA intent from a canonical `api.colabfold.com` `mode` string
     /// via [`ColabFoldWireMode`] (`INV-CF-WIRE-MODE-SSOT-1`), independently of vault attachment.

@@ -9,9 +9,9 @@ mod templates;
 mod tests;
 
 use crate::colabfold::{
-    ColabFoldChainPlan, ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode,
-    ColabFoldTemplateMode, MultimerPairCoverage, ParsedFastaChain, SynthesizedMsaBundle,
-    SynthesizedPairedMsa,
+    ColabFoldChainPlan, ColabFoldEnvDbStatus, ColabFoldEnvMode, ColabFoldFilterMode,
+    ColabFoldSearchMode, ColabFoldTemplateMode, MultimerPairCoverage, ParsedFastaChain,
+    SynthesizedMsaBundle, SynthesizedPairedMsa,
 };
 use crate::reader::MsaSubsamplingMode;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit};
@@ -176,6 +176,7 @@ pub(super) type ChainSeedCentroidCsr = ChainSliceCsr<SeedCentroidEntry>;
 #[derive(Clone, Debug)]
 pub struct ColabFoldArchiveBundle {
     pub mode: ColabFoldSearchMode,
+    pub env_db_status: ColabFoldEnvDbStatus,
     pub num_chains: usize,
     pub uniref_a3m: Vec<u8>,
     pub env_a3m: Option<Vec<u8>>,
