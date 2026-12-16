@@ -137,6 +137,7 @@ from .model_v2 import (
 )
 
 EVO_V6_NODE_IN_DIM: int = EVO_V8_NODE_IN_DIM  # 218
+PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA: float = 1.0
 _LN_20_F64: float = math.log(float(NUM_AA_CHANNELS))
 
 
@@ -316,13 +317,16 @@ class Struct3dTowerV4(Struct3dTowerV3):
 
         with torch.amp.autocast(device_type=h_out_q.device.type, enabled=False):
             device = h_out_q.device
-            bsz = int(nbr_q.shape[0])
+            bsz = nbr_q.shape[0]
             q_f = query_mask_q.unsqueeze(-1).to(torch.float32)
+            cmask_q = batch["coord_mask"][:, :l_q_max].to(device=device, dtype=torch.bool) & query_mask_q
             base_q = batch["base_node_feat"][:, :l_q_max].to(device=device, dtype=torch.float32)
             cb_q = cb_xyz_q.to(device=device, dtype=torch.float32)
+            cb_finite_q = torch.isfinite(cb_q).all(dim=-1)
+            valid_3d_q = cmask_q & cb_finite_q
             tor_q = torsions_q.to(device=device, dtype=torch.float32)
 
-            # Exact mutual k=32 <= 8 A uniform virtual-Cb adjacency A_ij
+            # Exact mutual k=32 <= 8 A uniform virtual-Cb adjacency A_ij (coord_mask + finite Cb gated, matching Rust)
             has_3d_q = has_3d_edge[:, :, :k_q].to(device=device, dtype=torch.bool)
             rev_ok = q_edge_mask & (rev_q >= 0)
             safe_j = torch.where(rev_ok, nbr_q.to(torch.long), torch.zeros_like(nbr_q, dtype=torch.long)).clamp(
@@ -333,17 +337,27 @@ class Struct3dTowerV4(Struct3dTowerV3):
             )
             b_idx = torch.arange(bsz, device=device, dtype=torch.long)[:, None, None]
             has_3d_rev = has_3d_q[b_idx, safe_j, safe_rev]
+            valid_3d_j = valid_3d_q[b_idx, safe_j]
             pos_i = torch.arange(l_q_max, device=device, dtype=torch.long)[None, :, None]
             seq_sep_ok = (safe_j - pos_i).abs() >= 2
-            cb_diff = cb_q.unsqueeze(2) - cb_q[b_idx, safe_j]
+            cb_safe = torch.where(valid_3d_q.unsqueeze(-1), cb_q, torch.zeros_like(cb_q))
+            cb_diff = cb_safe.unsqueeze(2) - cb_safe[b_idx, safe_j]
             dist_sq = (cb_diff * cb_diff).sum(dim=-1)
-            a_ij = (rev_ok & has_3d_q & has_3d_rev & seq_sep_ok & (dist_sq <= S3D_V4_CB_CUTOFF_SQ)).to(torch.float32)
+            a_ij = (
+                rev_ok
+                & has_3d_q
+                & has_3d_rev
+                & valid_3d_q.unsqueeze(-1)
+                & valid_3d_j
+                & seq_sep_ok
+                & (dist_sq <= S3D_V4_CB_CUTOFF_SQ)
+            ).to(torch.float32)
             deg_8a = a_ij.sum(dim=-1)  # [B, L_q]
 
-            # Backbone-only unary indicators (DSSP H/E already coord_mask-gated in base_node_feat)
-            is_helix = ((base_q[..., 1] > 0.5) & query_mask_q).to(torch.float32)
-            is_sheet = ((base_q[..., 2] > 0.5) & query_mask_q).to(torch.float32)
-            is_pos_phi = ((tor_q[..., 6] > 0.5) & (tor_q[..., 0] > S3D_V4_SIN_15_DEG) & query_mask_q).to(torch.float32)
+            # Backbone-only unary indicators (explicitly coord_mask-gated for defense-in-depth parity with Rust)
+            is_helix = ((base_q[..., 1] > 0.5) & cmask_q).to(torch.float32)
+            is_sheet = ((base_q[..., 2] > 0.5) & cmask_q).to(torch.float32)
+            is_pos_phi = ((tor_q[..., 6] > 0.5) & (tor_q[..., 0] > S3D_V4_SIN_15_DEG) & cmask_q).to(torch.float32)
 
             lam = self.effective_phys_skip_weights()
             h_phys = (
@@ -1313,6 +1327,7 @@ def _compute_s3d_v4_phys_skip_numpy(
     base_node_feat: np.ndarray,  # [N_tot, 71]
     torsions_q: np.ndarray,  # [L_q, 9]
     coord_n_ca_c_o: np.ndarray,  # [N_tot, 4, 3]
+    coord_mask: np.ndarray,  # [N_tot]
     query_len: int,
     nbr_idx: np.ndarray,  # [L_q, K_tot]
     edge_mask: np.ndarray,  # [L_q, K_tot]
@@ -1323,6 +1338,7 @@ def _compute_s3d_v4_phys_skip_numpy(
     phys_w: np.ndarray,  # [5+] float32
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pure-NumPy exact mirror of `Struct3dTowerV4` WT-free MJ Table 3 + DSSP/Pos-Phi-Gly skips."""
+    cmask_q = np.asarray(coord_mask[:query_len], dtype=np.bool_)
     coords = np.asarray(coord_n_ca_c_o[:query_len], dtype=np.float32)
     n_xyz = coords[:, 0, :]
     ca_xyz = coords[:, 1, :]
@@ -1336,6 +1352,7 @@ def _compute_s3d_v4_phys_skip_numpy(
         - np.float32(0.5406747) * c_vec
         + ca_xyz
     ).astype(np.float32)
+    valid_3d_q = cmask_q & np.all(np.isfinite(cb_q), axis=-1)
 
     nbr_q = np.asarray(nbr_idx[:, :k_q], dtype=np.int64)
     em_q = np.asarray(edge_mask[:, :k_q], dtype=np.bool_) & (np.asarray(same_chain[:, :k_q], dtype=np.float32) > 0.5) & (nbr_q < query_len)
@@ -1344,6 +1361,8 @@ def _compute_s3d_v4_phys_skip_numpy(
 
     a_ij = np.zeros((query_len, k_q), dtype=np.float32)
     for i in range(query_len):
+        if not valid_3d_q[i]:
+            continue
         for s in range(k_q):
             if not em_q[i, s] or not h3d_q[i, s]:
                 continue
@@ -1351,7 +1370,7 @@ def _compute_s3d_v4_phys_skip_numpy(
             j = int(nbr_q[i, s])
             if r < 0 or r >= k_q or j < 0 or j >= query_len or abs(i - j) < 2:
                 continue
-            if not h3d_q[j, r]:
+            if not valid_3d_q[j] or not h3d_q[j, r]:
                 continue
             d = cb_q[i] - cb_q[j]
             if float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) <= S3D_V4_CB_CUTOFF_SQ:
@@ -1360,9 +1379,9 @@ def _compute_s3d_v4_phys_skip_numpy(
     deg_8a = a_ij.sum(axis=-1)
     base_q = np.asarray(base_node_feat[:query_len], dtype=np.float32)
     tor_q = np.asarray(torsions_q[:query_len], dtype=np.float32)
-    is_helix = (base_q[:, 1] > 0.5).astype(np.float32)
-    is_sheet = (base_q[:, 2] > 0.5).astype(np.float32)
-    is_pos_phi = ((tor_q[:, 6] > 0.5) & (tor_q[:, 0] > S3D_V4_SIN_15_DEG)).astype(np.float32)
+    is_helix = ((base_q[:, 1] > 0.5) & cmask_q).astype(np.float32)
+    is_sheet = ((base_q[:, 2] > 0.5) & cmask_q).astype(np.float32)
+    is_pos_phi = ((tor_q[:, 6] > 0.5) & (tor_q[:, 0] > S3D_V4_SIN_15_DEG) & cmask_q).astype(np.float32)
 
     lam = np.asarray(phys_w[:PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN], dtype=np.float32)
     h_phys = (
@@ -1433,6 +1452,7 @@ def numpy_infer_pvvep08_struct3d(
             base_node_feat=bnf,
             torsions_q=torsions[:query_len],
             coord_n_ca_c_o=coord_n_ca_c_o,
+            coord_mask=coord_mask,
             query_len=query_len,
             nbr_idx=nbr_idx,
             edge_mask=edge_mask,
@@ -1759,6 +1779,7 @@ def _verify_pvvep08_parity(
     verify_struct3d_samples: list[Any] | None,
     verify_evo_samples: list[Any] | None,
     parity_tol: float,
+    drop_hopfield: bool = False,
 ) -> dict[str, Any]:
     from .export_pvvep import _build_synthetic_pvvep02_struct3d_sample
     from .model_v2 import collate_struct3d_v2_batch
@@ -1819,7 +1840,7 @@ def _verify_pvvep08_parity(
                 m_e.load_state_dict({k: torch.from_numpy(v.copy()) for k, v in sd.items()}, strict=False)
                 m_e.eval()
                 pt_evo.append(m_e)
-            max_h = max_j = max_hop = max_hmm = max_ins = 0.0
+            max_h = max_j = max_hop = max_hop_g = max_hmm = max_ins = 0.0
             for smp in samples_e:
                 batch = collate_evo_v6_batch([smp])
                 with torch.no_grad():
@@ -1830,7 +1851,7 @@ def _verify_pvvep08_parity(
                 hmm_pt = np.mean([o.indel_hmm_logits[0, :l_e].cpu().numpy() for o in outs], axis=0)
                 ins_pt = np.mean([o.ins_aa_logits[0, :l_e].cpu().numpy() for o in outs], axis=0)
                 hop_w_pt = np.concatenate([o.hopfield_w[0, :l_e].cpu().numpy() for o in outs if o.hopfield_w is not None], axis=-1)
-                h_np, j_np, hop_w_np, _hop_g_np, hmm_np, ins_np = numpy_infer_pvvep08_evo(
+                h_np, j_np, hop_w_np, hop_g_np, hmm_np, ins_np = numpy_infer_pvvep08_evo(
                     mmap_m,
                     node_feat=smp.node_feat,
                     nbr_idx=smp.nbr_idx,
@@ -1847,19 +1868,29 @@ def _verify_pvvep08_parity(
                     gdca_k_rev=smp.gdca_k_rev,
                     gdca_j=smp.gdca_j,
                 )
+                if drop_hopfield:
+                    hop_g_expected = np.zeros_like(hop_g_np)
+                else:
+                    inv_e = 1.0 / float(len(outs))
+                    hop_g_expected = np.concatenate(
+                        [o.hopfield_gamma_eff.cpu().numpy() * inv_e for o in outs if o.hopfield_gamma_eff is not None],
+                        axis=-1,
+                    )
                 max_h = max(max_h, float(np.max(np.abs(h_pt - h_np))))
                 max_j = max(max_j, float(np.max(np.abs(j_pt - j_np))))
                 max_hop = max(max_hop, float(np.max(np.abs(hop_w_pt - hop_w_np))))
+                max_hop_g = max(max_hop_g, float(np.max(np.abs(hop_g_expected - hop_g_np))))
                 max_hmm = max(max_hmm, float(np.max(np.abs(hmm_pt - hmm_np))))
                 max_ins = max(max_ins, float(np.max(np.abs(ins_pt - ins_np))))
             report["evo_v6"] = {
                 "max_abs_h_diff": max_h,
                 "max_abs_j_diff": max_j,
                 "max_abs_hopfield_w_diff": max_hop,
+                "max_abs_hopfield_gamma_diff": max_hop_g,
                 "max_abs_indel_hmm_diff": max_hmm,
                 "max_abs_ins_aa_diff": max_ins,
             }
-            if max(max_h, max_j, max_hop, max_hmm, max_ins) > parity_tol:
+            if max(max_h, max_j, max_hop, max_hop_g, max_hmm, max_ins) > parity_tol:
                 raise AssertionError(f"PVVEP08 EvoTowerV6 parity exceeded {parity_tol}: {report['evo_v6']}")
     return report
 
@@ -1873,9 +1904,10 @@ def export_pvvep08_binary(
     indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
     rms_eps: float = PVVEP07_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
-    fusion_indel_phys3d_alpha: float = PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+    fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
     evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
+    drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
     verify_evo_samples: list[Any] | None = None,
@@ -2026,7 +2058,9 @@ def export_pvvep08_binary(
         _, evo_stride = compute_member_layout(evo_specs)
         evo_payload_offset = PVVEP08_HEADER_BYTES + len(payload)
         for idx, sd in enumerate(evo_raw_sds):
-            sd_exp = _prepare_evo_v4_export_state_dict(sd, use_gauss_dca_skip=use_gdca_skip, drop_hopfield=False)
+            sd_exp = _prepare_evo_v4_export_state_dict(
+                sd, use_gauss_dca_skip=use_gdca_skip, drop_hopfield=bool(drop_hopfield)
+            )
             _pack_member_into_payload(payload, sd_exp, evo_specs, evo_stride, f"evo_v6[{idx}]")
 
     payload_bytes = bytes(payload)
@@ -2150,6 +2184,7 @@ def export_pvvep08_binary(
             verify_struct3d_samples=verify_struct3d_samples,
             verify_evo_samples=verify_evo_samples,
             parity_tol=parity_tol,
+            drop_hopfield=bool(drop_hopfield),
         )
 
     meta: dict[str, Any] = {
@@ -2161,7 +2196,9 @@ def export_pvvep08_binary(
         "payload_sha256": payload_sha.hex(),
         "payload_crc32c": f"0x{payload_crc:08x}",
         "fusion_mode": Pvvep08FusionMode(fusion_mode_u8).name,
+        "fusion_indel_phys3d_alpha": float(fusion_indel_phys3d_alpha),
         "evo_use_blosum_pca4_edge": use_blosum_pca4,
+        "evo_drop_hopfield": bool(drop_hopfield),
         "num_members_3d": len(s3d_raw_sds),
         "num_members_evo": len(evo_raw_sds),
         "s3d_potts_temp": float(s3d_potts_temp),
@@ -2178,6 +2215,7 @@ def export_pvvep08_binary(
 
 __all__ = [
     "EVO_V6_NODE_IN_DIM",
+    "PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA",
     "EvoTowerV6",
     "EvoTowerV6Config",
     "EvoV6SampleRecord",

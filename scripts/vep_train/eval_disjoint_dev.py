@@ -585,7 +585,15 @@ def _load_pytorch_checkpoint_model(
         if ckpt_fo_sha is not None:
             meta_dt["fold_override_sha256"] = ckpt_fo_sha
         return m_dt, d_dt, meta_dt
-    if model_arch in ("pvvep02_struct3d", "pvvep07_struct3d", "pvvep02_evo", "pvvep04_evo", "pvvep07_evo"):
+    if model_arch in (
+        "pvvep02_struct3d",
+        "pvvep07_struct3d",
+        "pvvep08_struct3d",
+        "pvvep02_evo",
+        "pvvep04_evo",
+        "pvvep07_evo",
+        "pvvep08_evo",
+    ):
         from .model_v2 import load_v2_tower_checkpoint_for_eval
 
         m_v2, d_v2, meta_v2 = load_v2_tower_checkpoint_for_eval(
@@ -2227,9 +2235,10 @@ def evaluate_disjoint_dev(
         )
         arch = model_meta.get("model_arch")
         if evo_checkpoint_path is not None:
-            if arch not in ("pvvep02_struct3d", "pvvep07_struct3d"):
+            if arch not in ("pvvep02_struct3d", "pvvep07_struct3d", "pvvep08_struct3d"):
                 raise ValueError(
-                    f"--evo-checkpoint requires --checkpoint with model_arch in ('pvvep02_struct3d', 'pvvep07_struct3d'), got {arch!r}"
+                    "--evo-checkpoint requires --checkpoint with model_arch in "
+                    f"('pvvep02_struct3d', 'pvvep07_struct3d', 'pvvep08_struct3d'), got {arch!r}"
                 )
             evo_model, _, evo_meta = _load_pytorch_checkpoint_model(
                 Path(evo_checkpoint_path),
@@ -2237,15 +2246,20 @@ def evaluate_disjoint_dev(
                 device_str=str(torch_device),
                 amp_mode=amp,
             )
-            if evo_meta.get("model_arch") not in ("pvvep02_evo", "pvvep04_evo", "pvvep07_evo"):
+            if evo_meta.get("model_arch") not in ("pvvep02_evo", "pvvep04_evo", "pvvep07_evo", "pvvep08_evo"):
                 raise ValueError(
-                    f"--evo-checkpoint must have model_arch in ('pvvep02_evo', 'pvvep04_evo', 'pvvep07_evo'), got {evo_meta.get('model_arch')!r}"
+                    "--evo-checkpoint must have model_arch in "
+                    f"('pvvep02_evo', 'pvvep04_evo', 'pvvep07_evo', 'pvvep08_evo'), got {evo_meta.get('model_arch')!r}"
                 )
             model_meta = dict(model_meta)
             model_meta["backend"] = (
-                "pytorch_pvvep07_paired_late_fusion"
-                if (arch == "pvvep07_struct3d" or evo_meta.get("model_arch") in ("pvvep04_evo", "pvvep07_evo"))
-                else "pytorch_pvvep02_paired_late_fusion"
+                "pytorch_pvvep08_paired_late_fusion"
+                if (arch == "pvvep08_struct3d" or evo_meta.get("model_arch") == "pvvep08_evo")
+                else (
+                    "pytorch_pvvep07_paired_late_fusion"
+                    if (arch == "pvvep07_struct3d" or evo_meta.get("model_arch") in ("pvvep04_evo", "pvvep07_evo"))
+                    else "pytorch_pvvep02_paired_late_fusion"
+                )
             )
             model_meta["fusion_weight"] = eff_fusion_weight
             model_meta["fusion_mode"] = eff_fusion_mode
@@ -2253,10 +2267,10 @@ def evaluate_disjoint_dev(
                 model_meta["fusion_cons_lambda"] = eff_fusion_cons_lambda
             if eff_fusion_gemme_alpha > 0.0:
                 model_meta["fusion_gemme_alpha"] = eff_fusion_gemme_alpha
-            if evo_meta.get("model_arch") in ("pvvep04_evo", "pvvep07_evo"):
+            if evo_meta.get("model_arch") in ("pvvep04_evo", "pvvep07_evo", "pvvep08_evo"):
                 model_meta["boltz_wt_gamma0"] = eff_boltz_gamma0
             model_meta["evo_model"] = evo_meta
-        elif arch in ("pvvep04_evo", "pvvep07_evo"):
+        elif arch in ("pvvep04_evo", "pvvep07_evo", "pvvep08_evo"):
             model_meta = dict(model_meta)
             model_meta["boltz_wt_gamma0"] = eff_boltz_gamma0
 
@@ -2266,7 +2280,7 @@ def evaluate_disjoint_dev(
                 if evo_model is not None
                 else arch
             )
-            if evo_arch_eff in ("pvvep04_evo", "pvvep07_evo") or arch == "pvvep07_struct3d":
+            if evo_arch_eff in ("pvvep04_evo", "pvvep07_evo", "pvvep08_evo") or arch in ("pvvep07_struct3d", "pvvep08_struct3d"):
                 if (dev_root_path / "pvvshd04" / "manifest.json").is_file():
                     resolved_subdir = "pvvshd04"
                 elif (dev_root_path / "pvvshd03" / "manifest.json").is_file():
@@ -2301,7 +2315,15 @@ def evaluate_disjoint_dev(
         else:
             resolved_subdir = pvvshd_subdir
 
-        if arch not in ("pvvep02_struct3d", "pvvep07_struct3d", "pvvep02_evo", "pvvep04_evo", "pvvep07_evo"):
+        if arch not in (
+            "pvvep02_struct3d",
+            "pvvep07_struct3d",
+            "pvvep08_struct3d",
+            "pvvep02_evo",
+            "pvvep04_evo",
+            "pvvep07_evo",
+            "pvvep08_evo",
+        ):
             ref_cfg = model_meta["model_config"]
             graph_cfg = DualGraphConfig.for_k(
                 k_neighbors=int(ref_cfg["k_neighbors"]),
@@ -2346,16 +2368,21 @@ def evaluate_disjoint_dev(
 
     arch = model_meta.get("model_arch")
     is_pvvep07_bin = mmap_v5_model is not None
-    is_v2_paired = (arch in ("pvvep02_struct3d", "pvvep07_struct3d")) and (evo_model is not None)
-    is_v2_single_3d = (arch in ("pvvep02_struct3d", "pvvep07_struct3d")) and (evo_model is None)
-    is_v2_single_evo = arch in ("pvvep02_evo", "pvvep04_evo", "pvvep07_evo")
+    is_v2_paired = (arch in ("pvvep02_struct3d", "pvvep07_struct3d", "pvvep08_struct3d")) and (evo_model is not None)
+    is_v2_single_3d = (arch in ("pvvep02_struct3d", "pvvep07_struct3d", "pvvep08_struct3d")) and (evo_model is None)
+    is_v2_single_evo = arch in ("pvvep02_evo", "pvvep04_evo", "pvvep07_evo", "pvvep08_evo")
+    is_evo_v6_active = (
+        arch == "pvvep08_evo"
+        or (evo_model is not None and (model_meta.get("evo_model") or {}).get("model_arch") == "pvvep08_evo")
+    )
     is_evo_v5_active = (
         is_pvvep07_bin
         or arch == "pvvep07_evo"
         or (evo_model is not None and (model_meta.get("evo_model") or {}).get("model_arch") == "pvvep07_evo")
     )
     is_evo_v4_active = (
-        is_evo_v5_active
+        is_evo_v6_active
+        or is_evo_v5_active
         or arch == "pvvep04_evo"
         or (evo_model is not None and (model_meta.get("evo_model") or {}).get("model_arch") == "pvvep04_evo")
     )
@@ -2579,14 +2606,24 @@ def evaluate_disjoint_dev(
                                     if is_pvvep07_bin
                                     else (evo_model.cfg if is_v2_paired else torch_model.cfg)
                                 )
-                                evo_builder = v5_build_evo if is_evo_v5_active else v4_build_evo
-                                built_evo_rec = evo_builder(
-                                    view,
-                                    is_training=False,
-                                    model_cfg=evo_cfg_use,
-                                    dropout_cfg=drop_cfg,
-                                    boltz_wt_gamma0=eff_boltz_gamma0,
-                                )
+                                if is_evo_v6_active:
+                                    from .pvvep08 import build_evo_v6_sample_numpy as v6_build_evo
+
+                                    built_evo_rec = v6_build_evo(
+                                        view,
+                                        is_training=False,
+                                        model_cfg=evo_cfg_use,
+                                        dropout_cfg=drop_cfg,
+                                    )
+                                else:
+                                    evo_builder = v5_build_evo if is_evo_v5_active else v4_build_evo
+                                    built_evo_rec = evo_builder(
+                                        view,
+                                        is_training=False,
+                                        model_cfg=evo_cfg_use,
+                                        dropout_cfg=drop_cfg,
+                                        boltz_wt_gamma0=eff_boltz_gamma0,
+                                    )
                             else:
                                 evo_cfg_use = evo_model.cfg if is_v2_paired else torch_model.cfg
                                 built_evo_rec = v2_build_evo(

@@ -7293,8 +7293,8 @@ def _cli() -> None:
     parser.add_argument(
         "--fusion-mode",
         choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons", "d3_eq", "d4_div_k1"),
-        default="per_residue_convex",
-        help="Late-fusion mode (PVVEP02: per_residue_convex|...; PVVEP08: d3_eq|d4_div_k1)",
+        default=None,
+        help="Late-fusion mode (PVVEP02 default: per_residue_convex; PVVEP08 default: d3_eq, valid: d3_eq|d4_div_k1)",
     )
     parser.add_argument(
         "--fusion-cons-lambda",
@@ -7420,8 +7420,8 @@ def _cli() -> None:
     parser.add_argument(
         "--fusion-indel-phys3d-alpha",
         type=float,
-        default=PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
-        help="PVVEP07 pure-3D thermodynamic indel prior weight in [0, 2] stamped in header [360..364) (default: 0.0)",
+        default=None,
+        help="Pure-3D thermodynamic indel prior weight in [0, 2] (default: 1.0 for PVVEP08, 0.0 for legacy PVVEP07)",
     )
     parser.add_argument(
         "--s3d-potts-temp",
@@ -7438,7 +7438,7 @@ def _cli() -> None:
     parser.add_argument(
         "--drop-hopfield",
         action="store_true",
-        help="PVVEP07: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
+        help="PVVEP07/PVVEP08: export exact hopfield_gamma=0.0 when Hopfield acts as a training-only clade de-confounder",
     )
     args = parser.parse_args()
 
@@ -7471,9 +7471,22 @@ def _cli() -> None:
                     use_v5 = True
 
         if use_v8:
-            from .pvvep08 import export_pvvep08_binary
+            from .pvvep08 import PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA, export_pvvep08_binary
 
-            v8_mode = args.fusion_mode if args.fusion_mode in ("d3_eq", "d4_div_k1") else "d3_eq"
+            if args.fusion_mode is None:
+                v8_mode = "d3_eq"
+            elif args.fusion_mode in ("d3_eq", "d4_div_k1"):
+                v8_mode = args.fusion_mode
+            else:
+                raise ValueError(
+                    f"Unsupported --fusion-mode {args.fusion_mode!r} for --format pvvep08 "
+                    "(expected 'd3_eq' or 'd4_div_k1')"
+                )
+            v8_indel_phys_alpha = (
+                PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA
+                if args.fusion_indel_phys3d_alpha is None
+                else float(args.fusion_indel_phys3d_alpha)
+            )
             meta_v8 = export_pvvep08_binary(
                 struct3d_checkpoints=args.struct3d_checkpoints,
                 evo_checkpoints=args.evo_checkpoints,
@@ -7482,9 +7495,10 @@ def _cli() -> None:
                 indel_reg_half_win=args.indel_reg_half_win,
                 rms_eps=args.rms_eps,
                 rms_min_scale=args.rms_min_scale,
-                fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
+                fusion_indel_phys3d_alpha=v8_indel_phys_alpha,
                 s3d_potts_temp=args.s3d_potts_temp,
                 evo_potts_temp=args.evo_potts_temp,
+                drop_hopfield=bool(args.drop_hopfield),
                 use_raw_weights=args.use_raw_weights,
                 out_meta_json=args.out_meta_json,
                 parity_tol=args.parity_tol,
@@ -7595,7 +7609,11 @@ def _cli() -> None:
                 fusion_msa_ic_floor=args.fusion_msa_ic_floor,
                 fusion_afdb_pack_k=args.fusion_afdb_pack_k,
                 default_indel_mode=args.default_indel_mode,
-                fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
+                fusion_indel_phys3d_alpha=(
+                    PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA
+                    if args.fusion_indel_phys3d_alpha is None
+                    else float(args.fusion_indel_phys3d_alpha)
+                ),
                 s3d_potts_temp=args.s3d_potts_temp,
                 evo_potts_temp=args.evo_potts_temp,
                 drop_hopfield=args.drop_hopfield,
@@ -7694,7 +7712,7 @@ def _cli() -> None:
             struct3d_checkpoints=args.struct3d_checkpoints,
             evo_checkpoints=args.evo_checkpoints,
             out_path=args.out,
-            fusion_mode=args.fusion_mode,
+            fusion_mode=("per_residue_convex" if args.fusion_mode is None else args.fusion_mode),
             fusion_weight=args.fusion_weight,
             neff_ramp_k=args.neff_ramp_k,
             rms_eps=args.rms_eps,

@@ -505,6 +505,187 @@ class TestPvvep08Parity(unittest.TestCase):
         de_z = scores_z[smp.accession][0]
         self.assertGreater(float(np.max(np.abs(de_nz - de_z))), 1e-4)
 
+    def test_s3d_v4_coord_mask_defense_in_depth_and_no_symint_guard(self) -> None:
+        import inspect
+        from vep_train.export_pvvep import _build_synthetic_pvvep02_struct3d_sample
+        from vep_train.model_v2 import collate_struct3d_v2_batch
+        from vep_train.pvvep08 import _compute_s3d_v4_phys_skip_numpy
+
+        # P0-4: Zero `int(...shape...)` concrete guards inside Struct3dTowerV4.forward
+        src = inspect.getsource(Struct3dTowerV4.forward)
+        self.assertNotIn("int(nbr_q.shape", src)
+        self.assertNotIn("int(batch", src)
+
+        torch.manual_seed(101)
+        cfg = Struct3dTowerV4Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=12, partner_k_neighbors=4)
+        model = Struct3dTowerV4(cfg).eval()
+        smp = _build_synthetic_pvvep02_struct3d_sample(cfg.to_dict())
+
+        # Corrupt residue 2 with coord_mask=False + stray DSSP H/E + NaN coords
+        bnf = smp.base_node_feat.copy()
+        bnf[2, 1] = 1.0
+        bnf[2, 2] = 1.0
+        cmask = smp.coord_mask.copy()
+        cmask[2] = False
+        coords = smp.coord_n_ca_c_o.copy()
+        coords[2] = np.nan
+
+        tors = np.zeros((smp.query_len, 9), dtype=np.float32)
+        tors[2, 0] = 0.9  # sin_phi > sin(15 deg)
+        tors[2, 6] = 1.0  # valid_phi=1 stray
+        h_phys, j_phys = _compute_s3d_v4_phys_skip_numpy(
+            base_node_feat=bnf,
+            torsions_q=tors,
+            coord_n_ca_c_o=coords,
+            coord_mask=cmask,
+            query_len=smp.query_len,
+            nbr_idx=smp.nbr_idx,
+            edge_mask=smp.edge_mask,
+            has_3d_edge=smp.has_3d_edge,
+            rev_edge_slot=smp.rev_edge_slot,
+            same_chain=smp.same_chain,
+            k_q=cfg.k_neighbors,
+            phys_w=model.effective_phys_skip_weights().detach().cpu().numpy(),
+        )
+        self.assertTrue(np.all(np.isfinite(h_phys)) and np.all(np.isfinite(j_phys)))
+        np.testing.assert_allclose(h_phys[2], 0.0, atol=0.0)
+        np.testing.assert_allclose(j_phys[2], 0.0, atol=0.0)
+
+        # Also verify multi-batch forward (B=1 and B=2) succeeds with finite outputs
+        b1 = collate_struct3d_v2_batch([smp])
+        b2 = collate_struct3d_v2_batch([smp, smp])
+        with torch.no_grad():
+            o1 = model(b1, return_aux=False)
+            o2 = model(b2, return_aux=False)
+        self.assertTrue(bool(torch.isfinite(o1.h_i).all().item()))
+        self.assertTrue(bool(torch.isfinite(o2.h_i).all().item()))
+
+    def test_shell0_dropout_sets_superres_only_when_deeper_shells_exist(self) -> None:
+        from vep_train.dataset import PvvshdCorpus
+        from vep_train.features import ModalityDropoutConfig
+        from vep_train.pvvep08 import build_evo_v6_sample_numpy
+        from vep_train.tests.test_v40_evotower import _write_synthetic_pvvshd04_corpus
+
+        with tempfile.TemporaryDirectory() as td:
+            shd_dir = Path(td) / "shards"
+            _write_synthetic_pvvshd04_corpus(shd_dir)
+            evo_cfg = EvoTowerV6Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=8, j_low_rank=4, hopfield_rank=4)
+            drop_off = ModalityDropoutConfig(
+                msa_col_mask_prob=0.0,
+                shallow_shell_drop_prob=0.0,
+                tier_probs=(0.0, 0.0, 1.0),
+            )
+            with PvvshdCorpus(shd_dir) as corpus:
+                sample = corpus[0]
+                # Multi-shell protein (FULL tier): Shell-0 dropout activates & promotes is_superres_tier=True
+                rec_multi = build_evo_v6_sample_numpy(
+                    sample, is_training=True, model_cfg=evo_cfg, dropout_cfg=drop_off,
+                    rng=np.random.default_rng(11), masked_view_prob=0.0, shell0_dropout_prob=1.0,
+                )
+                self.assertTrue(rec_multi.is_superres_tier)
+
+                # Naturally Shell-0-only protein (shells 1..4 == 0 across all tiers): MUST NOT promote is_superres_tier!
+                orig_rec = sample.record.copy()
+                sh_arr = orig_rec["shell_log1p_neff_v4_f16"].reshape(3, 5)
+                sh_arr[:, 1:] = 0.0
+                orig_rec["shell_log1p_neff_v4_f16"] = sh_arr.reshape(-1)
+                sample_sh0_only = type(sample)(
+                    **{f: getattr(sample, f) for f in sample.__dataclass_fields__ if f != "record"},
+                    record=orig_rec,
+                )
+                rec_sh0 = build_evo_v6_sample_numpy(
+                    sample_sh0_only, is_training=True, model_cfg=evo_cfg, dropout_cfg=drop_off,
+                    rng=np.random.default_rng(11), masked_view_prob=0.0, shell0_dropout_prob=1.0,
+                )
+                self.assertFalse(rec_sh0.is_superres_tier)
+
+    def test_pvvep08_export_defaults_drop_hopfield_failclosed_fusion_and_eval_loader(self) -> None:
+        import os
+        import subprocess
+        import sys
+        from vep_train.eval_disjoint_dev import _load_pytorch_checkpoint_model
+        from vep_train.model_v2 import EVO_V6_MODEL_ARCH, STRUCT3D_V4_MODEL_ARCH
+        from vep_train.pvvep08 import (
+            MmapPvvep08Model,
+            PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
+            export_pvvep08_binary,
+        )
+
+        self.assertEqual(PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA, 1.0)
+        torch.manual_seed(55)
+        s3d_cfg = Struct3dTowerV4Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=12, partner_k_neighbors=4)
+        evo_cfg = EvoTowerV6Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=12, j_low_rank=4, hopfield_rank=4)
+        s3d_m = Struct3dTowerV4(s3d_cfg).eval()
+        evo_m = EvoTowerV6(evo_cfg).eval()
+
+        with tempfile.TemporaryDirectory() as td:
+            s3d_ckpt = Path(td) / "s3d_v4.pt"
+            evo_ckpt = Path(td) / "evo_v6.pt"
+            torch.save({"model_arch": STRUCT3D_V4_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()}, s3d_ckpt)
+            torch.save({"model_arch": EVO_V6_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()}, evo_ckpt)
+
+            # P1-2: eval_disjoint_dev loads both pvvep08_struct3d and pvvep08_evo
+            m3, _, meta3 = _load_pytorch_checkpoint_model(s3d_ckpt, device_str="cpu")
+            me, _, metae = _load_pytorch_checkpoint_model(evo_ckpt, device_str="cpu")
+            self.assertIsInstance(m3, Struct3dTowerV4)
+            self.assertIsInstance(me, EvoTowerV6)
+            self.assertEqual(meta3["model_arch"], STRUCT3D_V4_MODEL_ARCH)
+            self.assertEqual(metae["model_arch"], EVO_V6_MODEL_ARCH)
+
+            # P0-3 + P1-4: programmatic default phys3d_alpha==1.0 and drop_hopfield==True parity
+            out_bin = Path(td) / "v8_drop_hop.pvvep"
+            meta = export_pvvep08_binary(
+                struct3d_checkpoints=[s3d_ckpt],
+                evo_checkpoints=[evo_ckpt],
+                out_path=out_bin,
+                drop_hopfield=True,
+                parity_tol=1e-5,
+            )
+            self.assertEqual(meta["fusion_indel_phys3d_alpha"], 1.0)
+            self.assertTrue(meta["evo_drop_hopfield"])
+            with MmapPvvep08Model(out_bin) as mm:
+                self.assertEqual(mm.header.fusion_indel_phys3d_alpha, 1.0)
+                self.assertEqual(float(np.max(np.abs(mm.evo_members[0].tensors["hopfield_gamma"]))), 0.0)
+
+            # P2-4: CLI export_pvvep.py rejects invalid --fusion-mode on --format pvvep08
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+            proc_bad = subprocess.run(
+                [
+                    sys.executable, "-m", "vep_train.export_pvvep",
+                    "--format", "pvvep08",
+                    "--fusion-mode", "per_residue_convex",
+                    "--struct3d-checkpoints", str(s3d_ckpt),
+                    "--out", str(Path(td) / "bad.pvvep"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertIn("Unsupported --fusion-mode", proc_bad.stderr)
+
+            # P0-3 CLI: omitting --fusion-indel-phys3d-alpha defaults to 1.0 for pvvep08
+            out_cli = Path(td) / "v8_cli.pvvep"
+            proc_ok = subprocess.run(
+                [
+                    sys.executable, "-m", "vep_train.export_pvvep",
+                    "--format", "pvvep08",
+                    "--fusion-mode", "d4_div_k1",
+                    "--drop-hopfield",
+                    "--struct3d-checkpoints", str(s3d_ckpt),
+                    "--evo-checkpoints", str(evo_ckpt),
+                    "--out", str(out_cli),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stderr)
+            with MmapPvvep08Model(out_cli) as mm:
+                self.assertEqual(mm.header.fusion_indel_phys3d_alpha, 1.0)
+                self.assertEqual(float(np.max(np.abs(mm.evo_members[0].tensors["hopfield_gamma"]))), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

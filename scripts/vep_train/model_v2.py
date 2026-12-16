@@ -6492,20 +6492,24 @@ def _build_evo_v4_sample_with_ctx_numpy(
             sh0_prof_check is not None
             and bool(np.any((sh0_prof_check[sl].sum(axis=1) > 0) & col_active))
         )
+        has_deeper_shells = bool(has_shell_neff and np.any(shell_log1p_eff[1:] > 0.0))
         shell0_only_dropout = bool(
             is_training
             and (not drop_shallow_shell)
             and rng is not None
             and float(shell0_dropout_prob) > 0.0
-            and has_shell_neff
+            and has_deeper_shells
             and float(shell_log1p_eff[0]) > 0.0
             and sh0_has_active
             and float(rng.random()) < float(shell0_dropout_prob)
         )
         if shell0_only_dropout:
-            # Drop shells 1..4 & all deep/clade/coev tracks; retain Shell-0 only and update tier_neff_eff
+            # Drop shells 1..4 & all deep/clade/coev tracks; retain Shell-0 only and update tier_neff_eff.
+            # Because `has_deeper_shells` is strictly True here, Shell-0 is a strict subset of the full MSA
+            # (zero copy shortcut), so promoting `is_superres_tier` upholds `INV-V2-ANTI-COPY-3`.
             shell_log1p_eff[1:] = 0.0
             tier_neff_eff = float(math.expm1(max(float(shell_log1p_eff[0]), 0.0)))
+            is_superres_tier = True
 
         thin_shell_draws: list[int] | None = None
         if (
