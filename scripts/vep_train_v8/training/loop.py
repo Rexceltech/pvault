@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import multiprocessing
 import os
@@ -197,7 +198,9 @@ def _effective_dropout_cfg(cfg: Struct3dV4Config | EvoV6Config, drop: ModalityDr
 def _collate_fn(tk: TowerKind, *, pack_tokens: bool, pad_multiple: int) -> Callable[[list[Any]], Any]:
     if tk is TowerKind.STRUCT3D_V4:
         return collate_struct3d_batch
-    return (lambda items: collate_evo_v6_packed(items, pad_multiple=pad_multiple)) if pack_tokens else collate_evo_v6_padded
+    if pack_tokens:
+        return functools.partial(collate_evo_v6_packed, pad_multiple=pad_multiple)
+    return collate_evo_v6_padded
 
 
 def _move_batch(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:

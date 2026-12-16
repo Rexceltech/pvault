@@ -7,6 +7,7 @@ import csv
 import dataclasses
 import json
 import math
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,7 +37,7 @@ from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.struct3d import Struct3dTowerV4, Struct3dV4Config
 from ..training.dev_panel import _resolve_dev_pvvshd_dir, evaluate_dev_panel, preload_dev_panel
 from ..training.eval_loop import validate_resume_compat
-from ..training.loop import TokenBatchConfig, TrainConfig, _estimate_total_steps
+from ..training.loop import TokenBatchConfig, TrainConfig, _collate_fn, _estimate_total_steps, train_model
 from ..training.losses import LossWeights, compute_evo_v6_losses
 from ..training.optim import seed_everything
 from ..wire.export import export_pvvep08_binary
@@ -239,6 +240,31 @@ class TestPipelineInvariants(unittest.TestCase):
             for bh in bad_headers:
                 with self.assertRaises(ValueError):
                     bh.validate()
+
+    def test_evo_v6_packed_forkserver_dataloader_picklable_and_runs(self) -> None:
+        fn = _collate_fn(TowerKind.EVO_V6, pack_tokens=True, pad_multiple=256)
+        rt = pickle.loads(pickle.dumps(fn))
+        self.assertTrue(callable(rt))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shd = write_synthetic_pvvshd04_corpus(root / "shards", seed=6404)
+            ecfg = EvoV6Config.for_hidden_dim(
+                hidden_dim=24, num_layers=2, k_neighbors=10, dropout=0.0,
+                use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+            )
+            tcfg = TrainConfig(
+                tower_kind=TowerKind.EVO_V6, val_fold=1, epochs=1, eval_every=1,
+                amp=AmpDtype.NONE, compile_model=False, pack_tokens=True,
+                pack_pad_multiple=32, num_workers=1,
+                batch=TokenBatchConfig(max_tokens=256, max_batch_size=2, eval_max_tokens=256),
+            )
+            summary = train_model(
+                shards_dir=shd, out_dir=root / "run_fs", model_cfg=ecfg, train_cfg=tcfg,
+                device=torch.device("cpu"),
+            )
+            self.assertEqual(summary["epochs_completed"], 1)
+            self.assertGreater(summary["global_step"], 0)
+            self.assertTrue((root / "run_fs" / "last.pt").is_file())
 
 
 if __name__ == "__main__":
