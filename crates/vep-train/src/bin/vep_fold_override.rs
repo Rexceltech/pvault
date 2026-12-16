@@ -14,12 +14,13 @@ use bytemuck::Zeroable;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_vep_train::folds::{
     CrossFoldLeakageReport, CrossFoldLeakageVerifier, FoldAssignmentOutcome, FoldCandidateKey,
-    HubCapSummary, assign_unseen_fold_cv,
+    HubCapSummary, OptionACandidateMeta, OptionAValFoldConfig, OptionAValFoldSummary,
+    assign_option_a_val_fold, assign_unseen_fold_cv,
 };
 use pvault_vep_train::types::{
     CanonicalClusterKey, FoldSplitPolicy, PVVSHD_RECORD_BYTES, RawVepRecord, RawVepShardHeader,
     RawVepShardHeaderV2, RawVepShardHeaderV3, RawVepShardHeaderV4, UNMAPPED_CLUSTER_ID,
-    VepCorpusStratum, VepShardFormatVersion,
+    VepCorpusStratum, VepShardFormatVersion, f16_bits_to_f32,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +57,8 @@ struct ShardFoldOverrideEntry {
 struct FoldOverrideV2File {
     schema_version: &'static str,
     num_folds: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_val_folds: Option<Vec<u8>>,
     total_records: usize,
     num_shards: usize,
     source_manifest_sha256: String,
@@ -64,7 +67,23 @@ struct FoldOverrideV2File {
     cross_fold_leakage: CrossFoldLeakageReport,
     fold_counts: Vec<usize>,
     fold_stratum_counts: BTreeMap<String, BTreeMap<String, usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option_a_summary: Option<OptionAValFoldSummary>,
     shards: Vec<ShardFoldOverrideEntry>,
+}
+
+enum FoldGenerationMode {
+    BalancedKFold {
+        policy: FoldSplitPolicy,
+        balance_tol_pct: f64,
+    },
+    OptionAValFold(OptionAValFoldConfig),
+}
+
+struct CliArgs {
+    shards_dir: PathBuf,
+    out_path: PathBuf,
+    mode: FoldGenerationMode,
 }
 
 struct ShardMetaHeader {
@@ -282,16 +301,16 @@ struct FoldVerificationSummary {
     fold_stratum_counts: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
-fn verify_and_summarize_folds(
+fn verify_fold_counts_and_leakage(
     corpus: &LoadedCorpus,
-    outcome: &FoldAssignmentOutcome,
-    policy: FoldSplitPolicy,
-    balance_tol_pct: f64,
+    fold_ids: &[u8],
+    hub_cap: &HubCapSummary,
+    num_folds: usize,
 ) -> Result<FoldVerificationSummary> {
-    let mut verifier = CrossFoldLeakageVerifier::new(&outcome.hub_cap);
-    let mut fold_counts = vec![0usize; policy.num_folds];
+    let mut verifier = CrossFoldLeakageVerifier::new(hub_cap);
+    let mut fold_counts = vec![0usize; num_folds];
     let mut fold_stratum_counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
-    for f in 0..policy.num_folds {
+    for f in 0..num_folds {
         let mut sm = BTreeMap::new();
         sm.insert("pdb100".to_owned(), 0);
         sm.insert("afdb_swissprot".to_owned(), 0);
@@ -299,10 +318,10 @@ fn verify_and_summarize_folds(
         fold_stratum_counts.insert(f.to_string(), sm);
     }
 
-    for (idx, (rec, &new_fold)) in corpus.all_records.iter().zip(&outcome.fold_ids).enumerate() {
+    for (idx, (rec, &new_fold)) in corpus.all_records.iter().zip(fold_ids).enumerate() {
         let f_usize = usize::from(new_fold);
         ensure!(
-            f_usize < policy.num_folds,
+            f_usize < num_folds,
             "Invalid fold_id {new_fold} at global record {idx}"
         );
         fold_counts[f_usize] += 1;
@@ -322,6 +341,25 @@ fn verify_and_summarize_folds(
         leakage.is_zero_leakage(),
         "Cross-fold leakage verification FAILED: {leakage:?}"
     );
+    Ok(FoldVerificationSummary {
+        leakage,
+        fold_counts,
+        fold_stratum_counts,
+    })
+}
+
+fn verify_and_summarize_folds(
+    corpus: &LoadedCorpus,
+    outcome: &FoldAssignmentOutcome,
+    policy: FoldSplitPolicy,
+    balance_tol_pct: f64,
+) -> Result<FoldVerificationSummary> {
+    let summary = verify_fold_counts_and_leakage(
+        corpus,
+        &outcome.fold_ids,
+        &outcome.hub_cap,
+        policy.num_folds,
+    )?;
     ensure!(
         outcome.hub_cap.oversized_tier1_components > 0
             || outcome.hub_cap.max_component_size <= outcome.hub_cap.hub_cluster_threshold,
@@ -331,27 +369,29 @@ fn verify_and_summarize_folds(
     );
 
     let total_records = corpus.candidates.len();
-    let target_pct = 100.0 / (policy.num_folds as f64);
-    for (f, &cnt) in fold_counts.iter().enumerate() {
-        let pct = 100.0 * (cnt as f64) / (total_records as f64);
+    let total_f = f64::from(u32::try_from(total_records).unwrap_or(u32::MAX));
+    let num_folds_f = f64::from(u32::try_from(policy.num_folds).unwrap_or(1));
+    let target_pct = 100.0 / num_folds_f;
+    for (f, &cnt) in summary.fold_counts.iter().enumerate() {
+        let cnt_f = f64::from(u32::try_from(cnt).unwrap_or(u32::MAX));
+        let pct = 100.0 * cnt_f / total_f;
         ensure!(
             (pct - target_pct).abs() <= balance_tol_pct,
             "Fold {f} balance gate FAILED: {cnt}/{total_records} ({pct:.2}%) outside {target_pct:.2}% ± {balance_tol_pct:.2}%"
         );
     }
-    Ok(FoldVerificationSummary {
-        leakage,
-        fold_counts,
-        fold_stratum_counts,
-    })
+    Ok(summary)
 }
 
-fn parse_args() -> Result<(PathBuf, PathBuf, FoldSplitPolicy, f64)> {
+fn parse_args() -> Result<CliArgs> {
     let mut args = env::args().skip(1);
     let mut shards_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut policy = FoldSplitPolicy::default();
+    let mut num_folds_explicit: Option<usize> = None;
     let mut balance_tol_pct = 2.0_f64;
+    let mut option_a_enabled = false;
+    let mut target_val_frac = OptionAValFoldConfig::default().target_val_frac;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -364,11 +404,13 @@ fn parse_args() -> Result<(PathBuf, PathBuf, FoldSplitPolicy, f64)> {
                 out_path = Some(PathBuf::from(args.next().context("--out requires a path")?));
             }
             "--num-folds" => {
-                policy.num_folds = args
+                let n: usize = args
                     .next()
                     .context("--num-folds requires an integer")?
                     .parse()
                     .context("invalid --num-folds")?;
+                policy.num_folds = n;
+                num_folds_explicit = Some(n);
             }
             "--max-hub-pct" => {
                 policy.max_hub_pct = args
@@ -391,13 +433,52 @@ fn parse_args() -> Result<(PathBuf, PathBuf, FoldSplitPolicy, f64)> {
                     .parse()
                     .context("invalid --balance-tol-pct")?;
             }
+            "--option-a-val-fold" => {
+                option_a_enabled = true;
+            }
+            "--target-val-frac" => {
+                target_val_frac = args
+                    .next()
+                    .context("--target-val-frac requires a float in (0.0, 0.50]")?
+                    .parse()
+                    .context("invalid --target-val-frac")?;
+            }
             other => bail!("Unrecognized argument: {other}"),
         }
     }
 
     let shards_dir = shards_dir.context("Missing required --shards-dir <dir>")?;
     let out_path = out_path.context("Missing required --out <path>")?;
-    Ok((shards_dir, out_path, policy, balance_tol_pct))
+    let mode = if option_a_enabled {
+        if let Some(n) = num_folds_explicit {
+            ensure!(
+                n == 2,
+                "--option-a-val-fold strictly produces num_folds = 2 (fold 0 = train, fold 1 = val), got --num-folds {n}"
+            );
+        }
+        ensure!(
+            target_val_frac.is_finite() && target_val_frac > 0.0 && target_val_frac <= 0.50,
+            "--target-val-frac must be finite in (0.0, 0.50], got {target_val_frac}"
+        );
+        FoldGenerationMode::OptionAValFold(OptionAValFoldConfig {
+            target_val_frac,
+            val_fold_id: 1,
+        })
+    } else {
+        ensure!(
+            policy.num_folds >= 2 && policy.num_folds <= 16,
+            "num_folds must be in 2..=16"
+        );
+        FoldGenerationMode::BalancedKFold {
+            policy,
+            balance_tol_pct,
+        }
+    };
+    Ok(CliArgs {
+        shards_dir,
+        out_path,
+        mode,
+    })
 }
 
 fn atomic_write_json(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -427,17 +508,79 @@ fn atomic_write_json(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+struct GeneratedFoldPayload {
+    fold_ids: Vec<u8>,
+    num_folds: usize,
+    allowed_val_folds: Option<Vec<u8>>,
+    policy: FoldSplitPolicy,
+    hub_cap: HubCapSummary,
+    verified: FoldVerificationSummary,
+    option_a_summary: Option<OptionAValFoldSummary>,
+}
+
+fn generate_folds(
+    corpus: &LoadedCorpus,
+    mode: &FoldGenerationMode,
+) -> Result<GeneratedFoldPayload> {
+    match mode {
+        FoldGenerationMode::BalancedKFold {
+            policy,
+            balance_tol_pct,
+        } => {
+            let outcome = assign_unseen_fold_cv(&corpus.candidates, *policy);
+            let verified = verify_and_summarize_folds(corpus, &outcome, *policy, *balance_tol_pct)?;
+            Ok(GeneratedFoldPayload {
+                fold_ids: outcome.fold_ids,
+                num_folds: policy.num_folds,
+                allowed_val_folds: None,
+                policy: *policy,
+                hub_cap: outcome.hub_cap,
+                verified,
+                option_a_summary: None,
+            })
+        }
+        FoldGenerationMode::OptionAValFold(cfg) => {
+            let opt_items: Vec<OptionACandidateMeta> = corpus
+                .candidates
+                .iter()
+                .zip(&corpus.all_records)
+                .map(|(&key, rec)| OptionACandidateMeta {
+                    key,
+                    seq_len: rec.seq_len,
+                    n_eff_full: f16_bits_to_f32(rec.n_eff_tier_f16[2]),
+                })
+                .collect();
+            let outcome = assign_option_a_val_fold(&opt_items, *cfg)?;
+            let verified =
+                verify_fold_counts_and_leakage(corpus, &outcome.fold_ids, &outcome.hub_cap, 2)?;
+            ensure!(
+                verified.fold_counts[0] > 0 && verified.fold_counts[1] > 0,
+                "Option-A split must produce non-empty train and val folds, got {:?}",
+                verified.fold_counts
+            );
+            let policy = FoldSplitPolicy {
+                num_folds: 2,
+                max_hub_pct: 100,
+                min_hub_cluster_floor: 0,
+            };
+            Ok(GeneratedFoldPayload {
+                fold_ids: outcome.fold_ids,
+                num_folds: 2,
+                allowed_val_folds: Some(vec![cfg.val_fold_id]),
+                policy,
+                hub_cap: outcome.hub_cap,
+                verified,
+                option_a_summary: Some(outcome.summary),
+            })
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let t0 = Instant::now();
-    let (shards_dir, out_path, policy, balance_tol_pct) = parse_args()?;
-    ensure!(
-        policy.num_folds >= 2 && policy.num_folds <= 16,
-        "num_folds must be in 2..=16"
-    );
-
-    let corpus = load_corpus_records(&shards_dir)?;
-    let outcome = assign_unseen_fold_cv(&corpus.candidates, policy);
-    let verified = verify_and_summarize_folds(&corpus, &outcome, policy, balance_tol_pct)?;
+    let cli = parse_args()?;
+    let corpus = load_corpus_records(&cli.shards_dir)?;
+    let generated = generate_folds(&corpus, &cli.mode)?;
 
     let mut shard_entries = Vec::with_capacity(corpus.shard_slices.len());
     for slice in corpus.shard_slices {
@@ -447,33 +590,37 @@ fn main() -> Result<()> {
             filename: slice.filename,
             num_records: slice.num_records,
             seq_hash64_sha256: slice.seq_hash64_sha256,
-            fold_ids: outcome.fold_ids[slice.start_record..end].to_vec(),
+            fold_ids: generated.fold_ids[slice.start_record..end].to_vec(),
         });
     }
 
     let payload = FoldOverrideV2File {
         schema_version: FOLD_OVERRIDE_SCHEMA_VERSION,
-        num_folds: policy.num_folds,
+        num_folds: generated.num_folds,
+        allowed_val_folds: generated.allowed_val_folds,
         total_records: corpus.candidates.len(),
         num_shards: shard_entries.len(),
         source_manifest_sha256: corpus.source_manifest_sha256,
-        policy,
-        hub_cap: outcome.hub_cap,
-        cross_fold_leakage: verified.leakage,
-        fold_counts: verified.fold_counts,
-        fold_stratum_counts: verified.fold_stratum_counts,
+        policy: generated.policy,
+        hub_cap: generated.hub_cap,
+        cross_fold_leakage: generated.verified.leakage,
+        fold_counts: generated.verified.fold_counts,
+        fold_stratum_counts: generated.verified.fold_stratum_counts,
+        option_a_summary: generated.option_a_summary,
         shards: shard_entries,
     };
 
     let json_bytes = serde_json::to_vec(&payload)?;
     let out_sha256 = Sha256Hasher::digest(&json_bytes).to_hex();
-    atomic_write_json(&out_path, &json_bytes)?;
+    atomic_write_json(&cli.out_path, &json_bytes)?;
 
     let elapsed = t0.elapsed().as_secs_f64();
     let summary = serde_json::json!({
-        "out_path": out_path.display().to_string(),
+        "out_path": cli.out_path.display().to_string(),
         "out_sha256": out_sha256,
         "elapsed_secs": (elapsed * 1000.0).round() / 1000.0,
+        "num_folds": payload.num_folds,
+        "allowed_val_folds": payload.allowed_val_folds,
         "total_records": payload.total_records,
         "num_shards": payload.num_shards,
         "fold_counts": payload.fold_counts,
@@ -492,6 +639,22 @@ fn main() -> Result<()> {
             "cath_h_keys": payload.hub_cap.bridge_capped_cath_h_keys.len(),
             "pfam_clans": payload.hub_cap.bridge_capped_pfam_clans.len(),
         },
+        "option_a_summary": payload.option_a_summary.as_ref().map(|s| serde_json::json!({
+            "target_val_frac": s.target_val_frac,
+            "achieved_val_frac": s.achieved_val_frac,
+            "giant_component_size": s.giant_component_size,
+            "isolated_pool_size": s.isolated_pool_size,
+            "max_isolated_component_size": s.max_isolated_component_size,
+            "non_empty_corpus_cells": s.non_empty_corpus_cells,
+            "non_empty_isolated_cells": s.non_empty_isolated_cells,
+            "populated_val_cells": s.populated_val_cells,
+            "empty_val_cells": s.empty_val_cells,
+            "covered_corpus_frac": s.covered_corpus_frac,
+            "min_iso_to_target_ratio": s.min_iso_to_target_ratio,
+            "min_cell_importance_weight": s.min_cell_importance_weight,
+            "max_cell_importance_weight": s.max_cell_importance_weight,
+            "weighted_val_mass_sum": s.weighted_val_mass_sum,
+        })),
         "cross_fold_leakage": payload.cross_fold_leakage,
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);

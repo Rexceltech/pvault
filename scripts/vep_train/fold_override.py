@@ -52,7 +52,7 @@ class ShardFoldOverride:
 
 @dataclass(frozen=True)
 class FoldOverrideMap:
-    """Immutable, fail-closed fold-override artifact loaded from `fold_override_v2.json`."""
+    """Immutable, fail-closed fold-override artifact loaded from `fold_override_v2.json` / `v3.json`."""
 
     path: Path
     sha256_hex: str
@@ -63,6 +63,25 @@ class FoldOverrideMap:
     source_manifest_sha256: str | None
     shards: tuple[ShardFoldOverride, ...]
     by_filename: dict[str, ShardFoldOverride]
+    allowed_val_folds: tuple[int, ...] | None = None
+
+    def validate_val_fold(self, val_fold: int) -> None:
+        """Fails closed if `val_fold` is out of range or forbidden by `allowed_val_folds`."""
+        if isinstance(val_fold, bool) or not isinstance(val_fold, int):
+            raise ValueError(
+                f"Invalid val_fold={val_fold!r} for fold override {self.path}: expected integer"
+            )
+        if not (0 <= val_fold < self.num_folds):
+            raise ValueError(
+                f"val_fold={val_fold} is out of range 0..{self.num_folds - 1} for fold override "
+                f"{self.path} (num_folds={self.num_folds})"
+            )
+        if self.allowed_val_folds is not None and val_fold not in self.allowed_val_folds:
+            raise ValueError(
+                f"val_fold={val_fold} is forbidden by fold override {self.path}: "
+                f"allowed_val_folds={list(self.allowed_val_folds)} "
+                f"(giant component / train-only fold cannot be used as validation)"
+            )
 
     def validate_manifest(
         self,
@@ -161,6 +180,9 @@ class FoldOverrideMap:
             "sha256": self.sha256_hex,
             "schema_version": self.schema_version,
             "num_folds": self.num_folds,
+            "allowed_val_folds": (
+                list(self.allowed_val_folds) if self.allowed_val_folds is not None else None
+            ),
             "total_records": self.total_records,
             "num_shards": self.num_shards,
             "source_manifest_sha256": self.source_manifest_sha256,
@@ -200,6 +222,35 @@ def load_fold_override(
         raise ValueError(
             f"Fold override num_folds={num_folds} != expected {expected_num_folds} in {override_path}"
         )
+
+    allowed_val_folds: tuple[int, ...] | None = None
+    if "allowed_val_folds" in data and data["allowed_val_folds"] is not None:
+        raw_allowed = data["allowed_val_folds"]
+        if not isinstance(raw_allowed, list) or not raw_allowed:
+            raise ValueError(
+                f"Invalid allowed_val_folds={raw_allowed!r} in {override_path}: "
+                f"must be a non-empty list of fold IDs"
+            )
+        seen_allowed: set[int] = set()
+        parsed_allowed: list[int] = []
+        for f_val in raw_allowed:
+            if isinstance(f_val, bool) or not isinstance(f_val, int) or not (0 <= f_val < num_folds):
+                raise ValueError(
+                    f"Invalid allowed_val_folds entry {f_val!r} in {override_path} "
+                    f"(expected distinct ints in 0..{num_folds - 1})"
+                )
+            if f_val in seen_allowed:
+                raise ValueError(
+                    f"Duplicate allowed_val_folds entry {f_val} in {override_path}"
+                )
+            seen_allowed.add(f_val)
+            parsed_allowed.append(f_val)
+        if len(parsed_allowed) >= num_folds:
+            raise ValueError(
+                f"Invalid allowed_val_folds={parsed_allowed!r} in {override_path}: "
+                f"must leave at least one training fold (< num_folds={num_folds})"
+            )
+        allowed_val_folds = tuple(parsed_allowed)
 
     total_records = data.get("total_records")
     if isinstance(total_records, bool) or not isinstance(total_records, int) or total_records <= 0:
@@ -288,6 +339,7 @@ def load_fold_override(
         source_manifest_sha256=source_manifest_sha,
         shards=tuple(parsed_shards),
         by_filename=by_filename,
+        allowed_val_folds=allowed_val_folds,
     )
 
 

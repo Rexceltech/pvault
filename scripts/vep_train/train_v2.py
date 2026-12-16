@@ -272,7 +272,7 @@ def scan_v2_corpus_metadata(
         override_map = (
             fold_override
             if isinstance(fold_override, FoldOverrideMap)
-            else load_fold_override(fold_override, expected_num_folds=NUM_CV_FOLDS)
+            else load_fold_override(fold_override, expected_num_folds=None)
         )
         resolved_override_folds = override_map.validate_corpus_complete(
             root,
@@ -1643,8 +1643,13 @@ class V2TrainConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.tower_kind, IndependentTowerKind):
             object.__setattr__(self, "tower_kind", IndependentTowerKind(str(self.tower_kind)))
-        if not (0 <= self.val_fold < NUM_CV_FOLDS):
-            raise ValueError(f"val_fold must be in 0..{NUM_CV_FOLDS - 1}, got {self.val_fold}")
+        if isinstance(self.val_fold, bool) or not isinstance(self.val_fold, int):
+            raise ValueError(f"val_fold must be an integer, got {self.val_fold!r}")
+        if self.fold_override is None:
+            if not (0 <= self.val_fold < NUM_CV_FOLDS):
+                raise ValueError(f"val_fold must be in 0..{NUM_CV_FOLDS - 1}, got {self.val_fold}")
+        elif self.val_fold < 0:
+            raise ValueError(f"val_fold must be >= 0, got {self.val_fold}")
         if self.epochs < 1:
             raise ValueError(f"epochs must be >= 1, got {self.epochs}")
         if self.amp not in ("bf16", "none"):
@@ -2318,12 +2323,17 @@ def run_v2_smoke_step(
     eff_dropout_cfg = _effective_dropout_cfg_for_model(model_cfg, train_cfg.dropout_cfg)
     use_pack = tower_kind.is_evo_v4_or_v5 and bool(train_cfg.pack_tokens)
     max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dTowerV2Config) else 0
-    train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
     active_fold_override: FoldOverrideMap | None = (
-        load_fold_override(train_cfg.fold_override, expected_num_folds=NUM_CV_FOLDS)
+        load_fold_override(train_cfg.fold_override, expected_num_folds=None)
         if train_cfg.fold_override is not None
         else None
     )
+    if active_fold_override is not None:
+        active_fold_override.validate_val_fold(train_cfg.val_fold)
+        eff_num_folds = active_fold_override.num_folds
+    else:
+        eff_num_folds = NUM_CV_FOLDS
+    train_folds = {f for f in range(eff_num_folds) if f != train_cfg.val_fold}
     if active_fold_override is not None and train_cfg.fold_override_sha256 is not None:
         validate_fold_override_sha256_match(
             train_cfg.fold_override_sha256,
@@ -2527,16 +2537,21 @@ def train_v2_model(
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    train_folds = {f for f in range(NUM_CV_FOLDS) if f != train_cfg.val_fold}
     if train_cfg.fold_override is None and train_cfg.fold_override_sha256 is not None:
         raise ValueError(
             "train_v2_model: fold_override_sha256 cannot be set when fold_override is None"
         )
     active_fold_override: FoldOverrideMap | None = (
-        load_fold_override(train_cfg.fold_override, expected_num_folds=NUM_CV_FOLDS)
+        load_fold_override(train_cfg.fold_override, expected_num_folds=None)
         if train_cfg.fold_override is not None
         else None
     )
+    if active_fold_override is not None:
+        active_fold_override.validate_val_fold(train_cfg.val_fold)
+        eff_num_folds = active_fold_override.num_folds
+    else:
+        eff_num_folds = NUM_CV_FOLDS
+    train_folds = {f for f in range(eff_num_folds) if f != train_cfg.val_fold}
     if active_fold_override is not None and train_cfg.fold_override_sha256 is not None:
         validate_fold_override_sha256_match(
             train_cfg.fold_override_sha256,

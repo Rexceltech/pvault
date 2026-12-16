@@ -29,6 +29,8 @@ def _build_override_json(
     override_folds_by_shard: list[list[int]],
     *,
     out_path: Path,
+    num_folds: int = 5,
+    allowed_val_folds: list[int] | None = None,
     include_manifest_sha: bool = True,
     corrupt_seq_sha_shard: int | None = None,
 ) -> Path:
@@ -56,9 +58,9 @@ def _build_override_json(
         )
         total_records += n_rec
 
-    payload = {
+    payload: dict[str, object] = {
         "schema_version": FOLD_OVERRIDE_SCHEMA_VERSION,
-        "num_folds": 5,
+        "num_folds": num_folds,
         "total_records": total_records,
         "num_shards": len(shard_entries),
         "source_manifest_sha256": (
@@ -66,6 +68,8 @@ def _build_override_json(
         ),
         "shards": shard_entries,
     }
+    if allowed_val_folds is not None:
+        payload["allowed_val_folds"] = allowed_val_folds
     out_path.write_text(json.dumps(payload), encoding="utf-8")
     return out_path
 
@@ -400,6 +404,103 @@ class TestEvalDisjointDevFoldOverrideGuard(unittest.TestCase):
                         pvvshd_subdir="pvvshd02",
                         fold_override=ov_path,
                     )
+
+    def test_v2_backwards_compat_and_v3_allowed_val_folds_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 1, 2])
+
+            # 1. Legacy v2 (num_folds=5, no allowed_val_folds) remains 100% compatible.
+            v2_path = _build_override_json(
+                shard_dir, [[0, 1, 4]], out_path=root / "fold_override_v2.json", num_folds=5
+            )
+            ov_v2 = load_fold_override(v2_path, expected_num_folds=None)
+            self.assertEqual(ov_v2.num_folds, 5)
+            self.assertIsNone(ov_v2.allowed_val_folds)
+            for f in range(5):
+                ov_v2.validate_val_fold(f)
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                ov_v2.validate_val_fold(5)
+
+            # 2. Option-A v3 (num_folds=2, allowed_val_folds=[1]) passes val_fold=1 and rejects val_fold=0.
+            v3_path = _build_override_json(
+                shard_dir,
+                [[0, 0, 1]],
+                out_path=root / "fold_override_v3.json",
+                num_folds=2,
+                allowed_val_folds=[1],
+            )
+            ov_v3 = load_fold_override(v3_path, expected_num_folds=None)
+            self.assertEqual(ov_v3.num_folds, 2)
+            self.assertEqual(ov_v3.allowed_val_folds, (1,))
+            self.assertEqual(ov_v3.to_metadata_dict()["allowed_val_folds"], [1])
+            ov_v3.validate_val_fold(1)
+            with self.assertRaisesRegex(ValueError, "forbidden by fold override"):
+                ov_v3.validate_val_fold(0)
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                ov_v3.validate_val_fold(2)
+            with self.assertRaisesRegex(ValueError, "expected integer"):
+                ov_v3.validate_val_fold(True)  # type: ignore[arg-type]
+
+            # 3. Malformed allowed_val_folds fail closed at load time.
+            base = json.loads(v3_path.read_text(encoding="utf-8"))
+            for label, bad_val in [
+                ("empty", []),
+                ("all_folds", [0, 1]),
+                ("bool_val", [True]),
+                ("out_of_range", [2]),
+                ("duplicate", [1, 1]),
+                ("not_list", 1),
+            ]:
+                bad_p = root / f"bad_allowed_{label}.json"
+                bad_p.write_text(
+                    json.dumps({**base, "allowed_val_folds": bad_val}), encoding="utf-8"
+                )
+                with self.assertRaises(ValueError, msg=f"expected failure for {label}"):
+                    load_fold_override(bad_p)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch required for train_v2 allowed_val_folds test")
+    def test_train_v2_accepts_v3_val_fold_1_and_rejects_val_fold_0(self) -> None:
+        from vep_train.train_v2 import (
+            IndependentTowerKind,
+            Struct3dTowerV2Config,
+            V2TrainConfig,
+            run_v2_smoke_step,
+            scan_v2_corpus_metadata,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard_dir = root / "shards"
+            shard_dir.mkdir()
+            _write_v2_corpus(shard_dir, fold_ids=[0, 1, 2])
+            v3_path = _build_override_json(
+                shard_dir,
+                [[0, 0, 1]],
+                out_path=root / "fold_override_v3.json",
+                num_folds=2,
+                allowed_val_folds=[1],
+            )
+            _, train_metas = scan_v2_corpus_metadata(
+                shard_dir,
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                folds={0},
+                fold_override=v3_path,
+            )
+            self.assertEqual(len(train_metas), 2)
+            bad_cfg = V2TrainConfig(
+                tower_kind=IndependentTowerKind.STRUCT_3D,
+                val_fold=0,
+                fold_override=str(v3_path),
+            )
+            with self.assertRaisesRegex(ValueError, "forbidden by fold override"):
+                run_v2_smoke_step(
+                    shards_dir=shard_dir,
+                    model_cfg=Struct3dTowerV2Config(d_model=32, num_layers=1, max_partner_nodes=16),
+                    train_cfg=bad_cfg,
+                )
 
 
 if __name__ == "__main__":

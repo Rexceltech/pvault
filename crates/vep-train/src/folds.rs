@@ -21,8 +21,259 @@
 use crate::types::{
     CanonicalClusterKey, FoldSplitPolicy, RawVepRecord, UNMAPPED_CLUSTER_ID, VepCorpusStratum,
 };
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Number of `(stratum × N_eff_bin × seq_len_bin)` stratification cells (`3 × 4 × 4`).
+pub const OPTION_A_NUM_CELLS: usize = VepCorpusStratum::COUNT * NeffBin::COUNT * SeqLenBin::COUNT;
+
+/// Closed 1-byte full-tier `N_eff` stratification bin for Option-A validation selection.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NeffBin {
+    /// `N_eff < 10.0` (including non-finite / negative values).
+    Lt10 = 1,
+    /// `10.0 <= N_eff < 64.0`.
+    Ge10Lt64 = 2,
+    /// `64.0 <= N_eff < 256.0`.
+    Ge64Lt256 = 3,
+    /// `N_eff >= 256.0`.
+    Ge256 = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<NeffBin>>() == 1);
+
+impl NeffBin {
+    pub const COUNT: usize = 4;
+
+    #[inline]
+    #[must_use]
+    pub fn from_neff(n_eff: f32) -> Self {
+        if !n_eff.is_finite() || n_eff < 10.0 {
+            Self::Lt10
+        } else if n_eff < 64.0 {
+            Self::Ge10Lt64
+        } else if n_eff < 256.0 {
+            Self::Ge64Lt256
+        } else {
+            Self::Ge256
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        (self as usize) - 1
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Lt10),
+            1 => Some(Self::Ge10Lt64),
+            2 => Some(Self::Ge64Lt256),
+            3 => Some(Self::Ge256),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lt10 => "<10",
+            Self::Ge10Lt64 => "10..64",
+            Self::Ge64Lt256 => "64..256",
+            Self::Ge256 => ">=256",
+        }
+    }
+}
+
+/// Closed 1-byte sequence-length stratification bin for Option-A validation selection.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SeqLenBin {
+    /// `seq_len < 150`.
+    Lt150 = 1,
+    /// `150 <= seq_len < 300`.
+    Ge150Lt300 = 2,
+    /// `300 <= seq_len < 600`.
+    Ge300Lt600 = 3,
+    /// `seq_len >= 600`.
+    Ge600 = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<SeqLenBin>>() == 1);
+
+impl SeqLenBin {
+    pub const COUNT: usize = 4;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_seq_len(seq_len: u16) -> Self {
+        if seq_len < 150 {
+            Self::Lt150
+        } else if seq_len < 300 {
+            Self::Ge150Lt300
+        } else if seq_len < 600 {
+            Self::Ge300Lt600
+        } else {
+            Self::Ge600
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn index(self) -> usize {
+        (self as usize) - 1
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Lt150),
+            1 => Some(Self::Ge150Lt300),
+            2 => Some(Self::Ge300Lt600),
+            3 => Some(Self::Ge600),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lt150 => "<150",
+            Self::Ge150Lt300 => "150..300",
+            Self::Ge300Lt600 => "300..600",
+            Self::Ge600 => ">=600",
+        }
+    }
+}
+
+/// Flattened `0..48` stratification cell index over `(stratum × N_eff_bin × seq_len_bin)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OptionACellIndex(u8);
+
+impl OptionACellIndex {
+    #[inline]
+    #[must_use]
+    pub fn from_parts(stratum: VepCorpusStratum, n_eff_full: f32, seq_len: u16) -> Self {
+        let idx = stratum.index() * (NeffBin::COUNT * SeqLenBin::COUNT)
+            + NeffBin::from_neff(n_eff_full).index() * SeqLenBin::COUNT
+            + SeqLenBin::from_seq_len(seq_len).index();
+        let idx_u8 = u8::try_from(idx).unwrap_or(0);
+        Self(idx_u8)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn decode_labels(cell_idx: usize) -> (&'static str, &'static str, &'static str) {
+        let stride = NeffBin::COUNT * SeqLenBin::COUNT;
+        let s_idx = cell_idx / stride;
+        let rem = cell_idx % stride;
+        let n_idx = rem / SeqLenBin::COUNT;
+        let l_idx = rem % SeqLenBin::COUNT;
+        let s_lbl = match s_idx {
+            0 => VepCorpusStratum::Pdb100.as_str(),
+            1 => VepCorpusStratum::AfdbSwissProt.as_str(),
+            _ => VepCorpusStratum::MsaOnly.as_str(),
+        };
+        let n_lbl = match NeffBin::from_index(n_idx) {
+            Some(b) => b.as_str(),
+            None => NeffBin::Lt10.as_str(),
+        };
+        let l_lbl = match SeqLenBin::from_index(l_idx) {
+            Some(b) => b.as_str(),
+            None => SeqLenBin::Lt150.as_str(),
+        };
+        (s_lbl, n_lbl, l_lbl)
+    }
+}
+
+/// Configuration for true zero-hub-skip Option-A train/val splitting (`num_folds = 2`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptionAValFoldConfig {
+    /// Target validation fraction strictly in `(0.0, 0.50]` (default `0.15`).
+    pub target_val_frac: f64,
+    /// Fixed validation fold index (`1`; training fold is `0`).
+    pub val_fold_id: u8,
+}
+
+impl Default for OptionAValFoldConfig {
+    fn default() -> Self {
+        Self {
+            target_val_frac: 0.15,
+            val_fold_id: 1,
+        }
+    }
+}
+
+/// Per-protein candidate metadata required for Option-A 48-cell stratified validation selection.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct OptionACandidateMeta {
+    pub key: FoldCandidateKey,
+    pub seq_len: u16,
+    pub n_eff_full: f32,
+}
+
+/// Per-cell distribution and importance-weight statistics emitted in `fold_override_v3.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptionACellStats {
+    pub cell_index: u8,
+    pub stratum: String,
+    pub neff_bin: String,
+    pub seq_len_bin: String,
+    pub corpus_count: usize,
+    pub isolated_pool_count: usize,
+    pub train_count: usize,
+    pub val_count: usize,
+    pub target_val_count: f64,
+    pub importance_weight: f64,
+}
+
+/// Summary telemetry for Option-A zero-hub-skip validation splitting (`INV-RM191-OPT-A-*`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptionAValFoldSummary {
+    pub target_val_frac: f64,
+    pub achieved_val_frac: f64,
+    pub giant_component_size: usize,
+    pub isolated_pool_size: usize,
+    pub max_isolated_component_size: usize,
+    pub non_empty_corpus_cells: usize,
+    pub non_empty_isolated_cells: usize,
+    pub populated_val_cells: usize,
+    pub empty_val_cells: usize,
+    pub covered_corpus_frac: f64,
+    pub min_iso_to_target_ratio: f64,
+    pub min_cell_importance_weight: f64,
+    pub max_cell_importance_weight: f64,
+    pub weighted_val_mass_sum: f64,
+    pub cells: Vec<OptionACellStats>,
+}
+
+/// Outcome of true zero-hub-skip Option-A validation split assignment (`num_folds = 2`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionAValFoldOutcome {
+    pub fold_ids: Vec<u8>,
+    pub hub_cap: HubCapSummary,
+    pub summary: OptionAValFoldSummary,
+}
 
 /// Minimal per-protein input for deterministic unseen-fold transitive 5-fold CV.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -475,6 +726,515 @@ pub fn assign_unseen_fold_cv(
             max_component_size: build.max_component_size,
         },
     }
+}
+
+#[inline]
+fn count_to_f64(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn build_unconditional_all_keys_components(items: &[FoldCandidateKey]) -> Vec<FoldComponent> {
+    let canonical_order = canonical_item_order(items);
+    let mut dsu = DisjointSet::new(items.len());
+    let mut seen_u30: HashMap<u32, usize> = HashMap::new();
+    let mut seen_sprot: HashMap<u32, usize> = HashMap::new();
+    let mut seen_hash: HashMap<u64, usize> = HashMap::new();
+    let mut seen_fam: HashMap<u32, usize> = HashMap::new();
+    let mut seen_clan: HashMap<u32, usize> = HashMap::new();
+    let mut seen_cath: HashMap<u64, usize> = HashMap::new();
+
+    for (rank, &orig_idx) in canonical_order.iter().enumerate() {
+        let item = &items[orig_idx];
+        union_seen(&mut dsu, &mut seen_hash, item.seq_hash64, rank);
+        if let Some(u30) = item.u30_cid {
+            union_seen(&mut dsu, &mut seen_u30, u30, rank);
+        }
+        if let Some(sp) = item.sprot_cid {
+            union_seen(&mut dsu, &mut seen_sprot, sp, rank);
+        }
+        if item.pfam_fam_id != 0 {
+            union_seen(&mut dsu, &mut seen_fam, item.pfam_fam_id, rank);
+        }
+        if item.pfam_clan_id != 0 {
+            union_seen(&mut dsu, &mut seen_clan, item.pfam_clan_id, rank);
+        }
+        if item.cath_h_key != 0 {
+            union_seen(&mut dsu, &mut seen_cath, item.cath_h_key, rank);
+        }
+    }
+
+    let mut by_root: BTreeMap<usize, (usize, Vec<usize>)> = BTreeMap::new();
+    for (rank, &orig_idx) in canonical_order.iter().enumerate() {
+        let root = dsu.find(rank);
+        let entry = by_root.entry(root).or_insert_with(|| (rank, Vec::new()));
+        entry.1.push(orig_idx);
+    }
+
+    let mut components: Vec<FoldComponent> = Vec::with_capacity(by_root.len());
+    for (min_canonical_rank, members) in by_root.into_values() {
+        let canonical_key = members
+            .iter()
+            .map(|&idx| items[idx].cluster_key)
+            .min()
+            .unwrap_or(CanonicalClusterKey::Singleton(0));
+        let dominant_stratum = members
+            .iter()
+            .map(|&idx| items[idx].stratum)
+            .min_by_key(|s| match s {
+                VepCorpusStratum::Pdb100 => 0u8,
+                VepCorpusStratum::MsaOnly => 1u8,
+                VepCorpusStratum::AfdbSwissProt => 2u8,
+            })
+            .unwrap_or(VepCorpusStratum::AfdbSwissProt);
+        components.push(FoldComponent {
+            canonical_key,
+            min_canonical_rank,
+            dominant_stratum,
+            members,
+        });
+    }
+
+    components.sort_unstable_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.dominant_stratum.cmp(&b.dominant_stratum))
+            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+            .then_with(|| a.min_canonical_rank.cmp(&b.min_canonical_rank))
+    });
+    components
+}
+
+/// Flat 1D CSR representations for Option-A isolated components and cell-to-component posting lists.
+struct OptionAComponentCsr {
+    comp_cell_offsets: Vec<usize>,
+    comp_cell_entries: Vec<(u8, u32)>,
+    cell_comp_offsets: [usize; OPTION_A_NUM_CELLS + 1],
+    cell_comp_ids: Vec<usize>,
+}
+
+impl OptionAComponentCsr {
+    fn build(iso_comps: &[FoldComponent], item_cells: &[OptionACellIndex]) -> Self {
+        let mut comp_cell_offsets = Vec::with_capacity(iso_comps.len() + 1);
+        let mut comp_cell_entries: Vec<(u8, u32)> = Vec::with_capacity(iso_comps.len() * 2);
+        let mut cell_comp_counts = [0usize; OPTION_A_NUM_CELLS];
+
+        let mut local_hist = [0u32; OPTION_A_NUM_CELLS];
+        comp_cell_offsets.push(0);
+        for comp in iso_comps {
+            for &idx in &comp.members {
+                local_hist[item_cells[idx].as_usize()] += 1;
+            }
+            for (c_idx, count) in local_hist.iter_mut().enumerate() {
+                if *count > 0 {
+                    let c_u8 = u8::try_from(c_idx).unwrap_or(0);
+                    comp_cell_entries.push((c_u8, *count));
+                    cell_comp_counts[c_idx] += 1;
+                    *count = 0;
+                }
+            }
+            comp_cell_offsets.push(comp_cell_entries.len());
+        }
+
+        let mut cell_comp_offsets = [0usize; OPTION_A_NUM_CELLS + 1];
+        for c in 0..OPTION_A_NUM_CELLS {
+            cell_comp_offsets[c + 1] = cell_comp_offsets[c] + cell_comp_counts[c];
+        }
+        let mut cell_comp_ids = vec![0usize; cell_comp_offsets[OPTION_A_NUM_CELLS]];
+        let mut cursor = cell_comp_offsets;
+        for comp_idx in 0..iso_comps.len() {
+            let lo = comp_cell_offsets[comp_idx];
+            let hi = comp_cell_offsets[comp_idx + 1];
+            for &(cell_u8, _) in &comp_cell_entries[lo..hi] {
+                let c = usize::from(cell_u8);
+                cell_comp_ids[cursor[c]] = comp_idx;
+                cursor[c] += 1;
+            }
+        }
+
+        Self {
+            comp_cell_offsets,
+            comp_cell_entries,
+            cell_comp_offsets,
+            cell_comp_ids,
+        }
+    }
+
+    #[inline]
+    fn comp_cells(&self, comp_idx: usize) -> &[(u8, u32)] {
+        &self.comp_cell_entries
+            [self.comp_cell_offsets[comp_idx]..self.comp_cell_offsets[comp_idx + 1]]
+    }
+
+    #[inline]
+    fn cell_comps(&self, cell_idx: usize) -> &[usize] {
+        &self.cell_comp_ids[self.cell_comp_offsets[cell_idx]..self.cell_comp_offsets[cell_idx + 1]]
+    }
+}
+
+struct OptionASolver<'a> {
+    iso_comps: &'a [FoldComponent],
+    csr: &'a OptionAComponentCsr,
+    iso_counts: [usize; OPTION_A_NUM_CELLS],
+    target_eff: [f64; OPTION_A_NUM_CELLS],
+    val_counts: [usize; OPTION_A_NUM_CELLS],
+    selected: Vec<bool>,
+}
+
+impl<'a> OptionASolver<'a> {
+    fn new(
+        iso_comps: &'a [FoldComponent],
+        csr: &'a OptionAComponentCsr,
+        corpus_counts: &[usize; OPTION_A_NUM_CELLS],
+        iso_counts: &[usize; OPTION_A_NUM_CELLS],
+        target_val_frac: f64,
+    ) -> Self {
+        let mut target_eff = [0.0f64; OPTION_A_NUM_CELLS];
+        for c in 0..OPTION_A_NUM_CELLS {
+            if iso_counts[c] > 0 {
+                target_eff[c] = (target_val_frac * count_to_f64(corpus_counts[c])).max(1.0);
+            }
+        }
+        Self {
+            iso_comps,
+            csr,
+            iso_counts: *iso_counts,
+            target_eff,
+            val_counts: [0usize; OPTION_A_NUM_CELLS],
+            selected: vec![false; iso_comps.len()],
+        }
+    }
+
+    #[inline]
+    fn eval_delta_j(&self, comp_idx: usize, sign: f64) -> f64 {
+        let mut delta = 0.0f64;
+        for &(cell_u8, cnt_u32) in self.csr.comp_cells(comp_idx) {
+            let c = usize::from(cell_u8);
+            if self.iso_counts[c] == 0 {
+                continue;
+            }
+            let m = f64::from(cnt_u32);
+            let v = count_to_f64(self.val_counts[c]);
+            let g = self.target_eff[c];
+            let denom = g.max(1.0);
+            delta += (2.0 * sign * m * (v - g) + m * m) / denom;
+        }
+        delta
+    }
+
+    fn apply_add(&mut self, comp_idx: usize) {
+        self.selected[comp_idx] = true;
+        for &(cell_u8, cnt_u32) in self.csr.comp_cells(comp_idx) {
+            self.val_counts[usize::from(cell_u8)] += cnt_u32 as usize;
+        }
+    }
+
+    fn apply_remove(&mut self, comp_idx: usize) {
+        self.selected[comp_idx] = false;
+        for &(cell_u8, cnt_u32) in self.csr.comp_cells(comp_idx) {
+            self.val_counts[usize::from(cell_u8)] -= cnt_u32 as usize;
+        }
+    }
+
+    fn can_remove_preserving_coverage(&self, comp_idx: usize) -> bool {
+        self.csr
+            .comp_cells(comp_idx)
+            .iter()
+            .all(|&(cell_u8, cnt_u32)| {
+                let c = usize::from(cell_u8);
+                self.iso_counts[c] == 0 || self.val_counts[c] > (cnt_u32 as usize)
+            })
+    }
+
+    fn run_phase_a_coverage(&mut self) {
+        for c in 0..OPTION_A_NUM_CELLS {
+            if self.iso_counts[c] == 0 || self.val_counts[c] > 0 {
+                continue;
+            }
+            let mut best_opt: Option<(f64, usize)> = None;
+            for &comp_idx in self.csr.cell_comps(c) {
+                if self.selected[comp_idx] {
+                    continue;
+                }
+                let dj = self.eval_delta_j(comp_idx, 1.0);
+                let better = match best_opt {
+                    None => true,
+                    Some((best_dj, best_idx)) => {
+                        let a = &self.iso_comps[comp_idx];
+                        let b = &self.iso_comps[best_idx];
+                        dj.total_cmp(&best_dj)
+                            .then_with(|| a.members.len().cmp(&b.members.len()))
+                            .then_with(|| a.canonical_key.cmp(&b.canonical_key))
+                            .then_with(|| a.min_canonical_rank.cmp(&b.min_canonical_rank))
+                            .is_lt()
+                    }
+                };
+                if better {
+                    best_opt = Some((dj, comp_idx));
+                }
+            }
+            if let Some((_, chosen)) = best_opt {
+                self.apply_add(chosen);
+            }
+        }
+    }
+
+    fn run_phase_b_greedy_pass(&mut self) {
+        for comp_idx in 0..self.iso_comps.len() {
+            if !self.selected[comp_idx] && self.eval_delta_j(comp_idx, 1.0) < 0.0 {
+                self.apply_add(comp_idx);
+            }
+        }
+    }
+
+    fn run_phase_c_refinement(&mut self) {
+        const MAX_PASSES: usize = 4;
+        const EPS: f64 = -1.0e-12;
+        for _ in 0..MAX_PASSES {
+            let mut toggles = 0usize;
+            for comp_idx in 0..self.iso_comps.len() {
+                if !self.selected[comp_idx] {
+                    if self.eval_delta_j(comp_idx, 1.0) < EPS {
+                        self.apply_add(comp_idx);
+                        toggles += 1;
+                    }
+                } else if self.can_remove_preserving_coverage(comp_idx)
+                    && self.eval_delta_j(comp_idx, -1.0) < EPS
+                {
+                    self.apply_remove(comp_idx);
+                    toggles += 1;
+                }
+            }
+            if toggles == 0 {
+                break;
+            }
+        }
+    }
+}
+
+struct OptionASummaryInputs {
+    total_records: usize,
+    giant_component_size: usize,
+    isolated_pool_size: usize,
+    max_isolated_component_size: usize,
+    target_val_frac: f64,
+    corpus_counts: [usize; OPTION_A_NUM_CELLS],
+    iso_counts: [usize; OPTION_A_NUM_CELLS],
+    val_counts: [usize; OPTION_A_NUM_CELLS],
+}
+
+fn build_option_a_summary(inp: &OptionASummaryInputs) -> OptionAValFoldSummary {
+    let val_total: usize = inp.val_counts.iter().sum();
+    let covered_corpus_total: usize = (0..OPTION_A_NUM_CELLS)
+        .filter(|&c| inp.val_counts[c] > 0)
+        .map(|c| inp.corpus_counts[c])
+        .sum();
+    let val_total_f = count_to_f64(val_total);
+    let covered_f = count_to_f64(covered_corpus_total);
+    let total_f = count_to_f64(inp.total_records);
+
+    let mut cells = Vec::with_capacity(OPTION_A_NUM_CELLS);
+    let mut non_empty_corpus_cells = 0usize;
+    let mut non_empty_isolated_cells = 0usize;
+    let mut populated_val_cells = 0usize;
+    let mut empty_val_cells = 0usize;
+    let mut min_iso_to_target_ratio = f64::INFINITY;
+    let mut min_w = f64::INFINITY;
+    let mut max_w = 0.0f64;
+    let mut weighted_val_mass_sum = 0.0f64;
+
+    for c in 0..OPTION_A_NUM_CELLS {
+        let t_c = inp.corpus_counts[c];
+        let i_c = inp.iso_counts[c];
+        let v_c = inp.val_counts[c];
+        let target_c = inp.target_val_frac * count_to_f64(t_c);
+        if t_c > 0 {
+            non_empty_corpus_cells += 1;
+        }
+        if i_c > 0 {
+            non_empty_isolated_cells += 1;
+            if target_c > 0.0 {
+                min_iso_to_target_ratio = min_iso_to_target_ratio.min(count_to_f64(i_c) / target_c);
+            }
+            if v_c > 0 {
+                populated_val_cells += 1;
+            } else {
+                empty_val_cells += 1;
+            }
+        }
+        let w_c = if v_c > 0 && t_c > 0 && covered_f > 0.0 && val_total_f > 0.0 {
+            let w = (count_to_f64(t_c) / covered_f) / (count_to_f64(v_c) / val_total_f);
+            min_w = min_w.min(w);
+            max_w = max_w.max(w);
+            weighted_val_mass_sum += count_to_f64(v_c) * w;
+            w
+        } else {
+            0.0
+        };
+        let (s_lbl, n_lbl, l_lbl) = OptionACellIndex::decode_labels(c);
+        cells.push(OptionACellStats {
+            cell_index: u8::try_from(c).unwrap_or(0),
+            stratum: s_lbl.to_owned(),
+            neff_bin: n_lbl.to_owned(),
+            seq_len_bin: l_lbl.to_owned(),
+            corpus_count: t_c,
+            isolated_pool_count: i_c,
+            train_count: t_c.saturating_sub(v_c),
+            val_count: v_c,
+            target_val_count: target_c,
+            importance_weight: w_c,
+        });
+    }
+
+    OptionAValFoldSummary {
+        target_val_frac: inp.target_val_frac,
+        achieved_val_frac: if total_f > 0.0 {
+            val_total_f / total_f
+        } else {
+            0.0
+        },
+        giant_component_size: inp.giant_component_size,
+        isolated_pool_size: inp.isolated_pool_size,
+        max_isolated_component_size: inp.max_isolated_component_size,
+        non_empty_corpus_cells,
+        non_empty_isolated_cells,
+        populated_val_cells,
+        empty_val_cells,
+        covered_corpus_frac: if total_f > 0.0 {
+            covered_f / total_f
+        } else {
+            0.0
+        },
+        min_iso_to_target_ratio: if min_iso_to_target_ratio.is_finite() {
+            min_iso_to_target_ratio
+        } else {
+            0.0
+        },
+        min_cell_importance_weight: if min_w.is_finite() { min_w } else { 0.0 },
+        max_cell_importance_weight: max_w,
+        weighted_val_mass_sum,
+        cells,
+    }
+}
+
+/// Assigns a true zero-hub-skip Option-A train (`fold_id = 0`) vs. validation (`fold_id = 1`) split
+/// (`INV-RM191-OPT-A-ZERO-LEAK-1`, `INV-RM191-OPT-A-DETERMINISM-2`, `INV-RM191-OPT-A-CELL-BALANCE-3`).
+///
+/// Quarantines the giant connected component strictly inside `fold_id = 0` and selects `fold_id = 1`
+/// from the isolated pool via linear-time $O(K \cdot \bar{d})$ 48-cell inverse-variance-weighted
+/// L2 residual minimization.
+///
+/// # Errors
+/// Returns an error if `config.target_val_frac` is outside `(0.0, 0.50]`, `config.val_fold_id != 1`,
+/// the corpus is empty, or the isolated pool contains 0 components.
+pub fn assign_option_a_val_fold(
+    items: &[OptionACandidateMeta],
+    config: OptionAValFoldConfig,
+) -> Result<OptionAValFoldOutcome> {
+    ensure!(
+        config.target_val_frac.is_finite()
+            && config.target_val_frac > 0.0
+            && config.target_val_frac <= 0.50,
+        "Option-A target_val_frac must be finite in (0.0, 0.50], got {}",
+        config.target_val_frac
+    );
+    ensure!(
+        config.val_fold_id == 1,
+        "Option-A split strictly uses val_fold_id = 1 (train = 0), got {}",
+        config.val_fold_id
+    );
+    ensure!(
+        !items.is_empty(),
+        "Option-A split cannot run on an empty corpus"
+    );
+
+    let keys: Vec<FoldCandidateKey> = items.iter().map(|m| m.key).collect();
+    let item_cells: Vec<OptionACellIndex> = items
+        .iter()
+        .map(|m| OptionACellIndex::from_parts(m.key.stratum, m.n_eff_full, m.seq_len))
+        .collect();
+
+    let components = build_unconditional_all_keys_components(&keys);
+    ensure!(
+        components.len() >= 2,
+        "Option-A split requires >= 2 connected components (isolated pool is empty; single component has {} records)",
+        items.len()
+    );
+
+    let giant_component_size = components[0].members.len();
+    let iso_comps = &components[1..];
+    let isolated_pool_size = items.len().saturating_sub(giant_component_size);
+    let max_isolated_component_size = iso_comps.first().map_or(0, |c| c.members.len());
+
+    let mut corpus_counts = [0usize; OPTION_A_NUM_CELLS];
+    for &cell in &item_cells {
+        corpus_counts[cell.as_usize()] += 1;
+    }
+    let mut iso_counts = [0usize; OPTION_A_NUM_CELLS];
+    for comp in iso_comps {
+        for &idx in &comp.members {
+            iso_counts[item_cells[idx].as_usize()] += 1;
+        }
+    }
+
+    let csr = OptionAComponentCsr::build(iso_comps, &item_cells);
+    let mut solver = OptionASolver::new(
+        iso_comps,
+        &csr,
+        &corpus_counts,
+        &iso_counts,
+        config.target_val_frac,
+    );
+    solver.run_phase_a_coverage();
+    solver.run_phase_b_greedy_pass();
+    solver.run_phase_c_refinement();
+
+    let mut fold_ids = vec![0u8; items.len()];
+    for (comp_idx, comp) in iso_comps.iter().enumerate() {
+        if solver.selected[comp_idx] {
+            for &orig_idx in &comp.members {
+                fold_ids[orig_idx] = config.val_fold_id;
+            }
+        }
+    }
+
+    let summary = build_option_a_summary(&OptionASummaryInputs {
+        total_records: items.len(),
+        giant_component_size,
+        isolated_pool_size,
+        max_isolated_component_size,
+        target_val_frac: config.target_val_frac,
+        corpus_counts,
+        iso_counts,
+        val_counts: solver.val_counts,
+    });
+    ensure!(
+        summary.populated_val_cells == summary.non_empty_isolated_cells
+            && summary.empty_val_cells == 0,
+        "Option-A coverage invariant failed: populated_val_cells={} != non_empty_isolated_cells={} (empty={})",
+        summary.populated_val_cells,
+        summary.non_empty_isolated_cells,
+        summary.empty_val_cells
+    );
+
+    let hub_cap = HubCapSummary {
+        hub_cluster_threshold: 0,
+        hub_capped_pfam_clans: Vec::new(),
+        hub_capped_pfam_fams: Vec::new(),
+        hub_capped_cath_h_keys: Vec::new(),
+        bridge_capped_pfam_fams: Vec::new(),
+        bridge_capped_cath_h_keys: Vec::new(),
+        bridge_capped_pfam_clans: Vec::new(),
+        oversized_tier1_components: 0,
+        num_connected_components: components.len(),
+        max_component_size: giant_component_size,
+    };
+
+    Ok(OptionAValFoldOutcome {
+        fold_ids,
+        hub_cap,
+        summary,
+    })
 }
 
 /// Streaming cross-fold leakage accumulator fed one shard at a time during post-build read-back
@@ -1122,5 +1882,222 @@ mod tests {
         assert_eq!(split_rep.bridge_capped_cross_fold_cath_h_key, 1);
         assert_eq!(split_rep.bridge_capped_cross_fold_pfam_clan_id, 1);
         assert_eq!(split_rep.bridge_capped_cross_fold_pfam_fam_id, 1);
+    }
+
+    #[test]
+    fn option_a_quarantines_giant_component_and_has_exact_zero_leakage() {
+        let cath_hub = pack_cath_h_key(3, 40, 50, 300);
+        let mut items: Vec<OptionACandidateMeta> = Vec::new();
+        // Giant component of 20 records bridged via clan=23 and cath_hub.
+        for i in 0..20u64 {
+            let clan = if i < 12 { 23 } else { 36 };
+            let cath = if i == 11 || i == 12 { cath_hub } else { 0 };
+            let fam = u32::try_from((i / 2) + 1).expect("fits");
+            items.push(OptionACandidateMeta {
+                key: make_cand(
+                    i,
+                    Some(u32::try_from(i + 1).expect("fits")),
+                    None,
+                    cath,
+                    fam,
+                    clan,
+                    VepCorpusStratum::AfdbSwissProt,
+                ),
+                seq_len: 200,
+                n_eff_full: 50.0,
+            });
+        }
+        // 40 isolated components of sizes 1..=2 across strata/bins.
+        let mut next_id = 100u64;
+        for c in 0..40u64 {
+            let stratum = match c % 3 {
+                0 => VepCorpusStratum::Pdb100,
+                1 => VepCorpusStratum::AfdbSwissProt,
+                _ => VepCorpusStratum::MsaOnly,
+            };
+            let seq_len = [100u16, 220, 400, 800][usize::try_from(c % 4).expect("fits")];
+            let n_eff = [4.0f32, 30.0, 120.0, 350.0][usize::try_from((c / 4) % 4).expect("fits")];
+            let fam = u32::try_from(1000 + c).expect("fits");
+            let clan = u32::try_from(2000 + c).expect("fits");
+            let cath = pack_cath_h_key(1, 10, 10, u16::try_from(c + 1).expect("fits"));
+            for _ in 0..2 {
+                items.push(OptionACandidateMeta {
+                    key: make_cand(
+                        next_id,
+                        Some(u32::try_from(next_id).expect("fits")),
+                        None,
+                        cath,
+                        fam,
+                        clan,
+                        stratum,
+                    ),
+                    seq_len,
+                    n_eff_full: n_eff,
+                });
+                next_id += 1;
+            }
+        }
+
+        let cfg = OptionAValFoldConfig {
+            target_val_frac: 0.20,
+            val_fold_id: 1,
+        };
+        let out = assign_option_a_val_fold(&items, cfg).expect("option A succeeds");
+        assert_eq!(out.summary.giant_component_size, 20);
+        assert_eq!(out.summary.isolated_pool_size, 80);
+        assert!(out.hub_cap.hub_capped_pfam_clans.is_empty());
+        assert!(out.hub_cap.bridge_capped_pfam_clans.is_empty());
+        // Giant component strictly in fold_id = 0.
+        for &fid in &out.fold_ids[..20] {
+            assert_eq!(fid, 0, "giant component must stay in fold 0");
+        }
+        let val_cnt = out
+            .fold_ids
+            .iter()
+            .fold(0usize, |acc, &f| acc + usize::from(f == 1));
+        assert!(val_cnt > 0 && val_cnt <= 80);
+
+        // Zero-exclusion leakage verification across all 6 keys.
+        let mut verifier = CrossFoldLeakageVerifier::new(&out.hub_cap);
+        for (item, &fid) in items.iter().zip(&out.fold_ids) {
+            verifier.observe_record(&RawVepRecord {
+                seq_hash64: item.key.seq_hash64,
+                u30_cid: item.key.u30_cid.unwrap_or(UNMAPPED_CLUSTER_ID),
+                sprot_cid: item.key.sprot_cid.unwrap_or(UNMAPPED_CLUSTER_ID),
+                cath_h_key: item.key.cath_h_key,
+                pfam_fam_id: item.key.pfam_fam_id,
+                pfam_clan_id: item.key.pfam_clan_id,
+                fold_id: fid,
+                ..RawVepRecord::default()
+            });
+        }
+        let rep = verifier.finish();
+        assert!(rep.is_zero_leakage(), "expected exact 0 leakage: {rep:?}");
+
+        // Permutation invariance: reversing input produces identical per-seq_hash64 fold IDs.
+        let mut rev_items = items.clone();
+        rev_items.reverse();
+        let rev_out = assign_option_a_val_fold(&rev_items, cfg).expect("reversed succeeds");
+        let orig_map: BTreeMap<u64, u8> = items
+            .iter()
+            .zip(&out.fold_ids)
+            .map(|(m, &f)| (m.key.seq_hash64, f))
+            .collect();
+        let rev_map: BTreeMap<u64, u8> = rev_items
+            .iter()
+            .zip(&rev_out.fold_ids)
+            .map(|(m, &f)| (m.key.seq_hash64, f))
+            .collect();
+        assert_eq!(orig_map, rev_map, "Option A must be input-order invariant");
+    }
+
+    #[test]
+    fn option_a_populates_all_non_empty_cells_and_conserves_importance_weight_mass() {
+        let mut items: Vec<OptionACandidateMeta> = Vec::new();
+        let mut next_id = 1u64;
+        // Giant component occupies cell 0 exclusively (10 records, giant-only cell) + cell 1 (20 records).
+        for i in 0..30u64 {
+            let seq_len = if i < 10 { 100 } else { 200 };
+            items.push(OptionACandidateMeta {
+                key: make_cand(next_id, Some(1), None, 0, 1, 99, VepCorpusStratum::Pdb100),
+                seq_len,
+                n_eff_full: 5.0,
+            });
+            next_id += 1;
+        }
+        // Populate remaining 47 cells (cells 1..48) in isolated pool, including tiny cell with count=2.
+        let len_vals = [100u16, 200, 400, 700];
+        let neff_vals = [f32::NAN, 25.0, 100.0, 300.0];
+        let strata = [
+            VepCorpusStratum::Pdb100,
+            VepCorpusStratum::AfdbSwissProt,
+            VepCorpusStratum::MsaOnly,
+        ];
+        for (s_i, &st) in strata.iter().enumerate() {
+            for (n_i, &nf) in neff_vals.iter().enumerate() {
+                for (l_i, &sl) in len_vals.iter().enumerate() {
+                    let cell_i = s_i * 16 + n_i * 4 + l_i;
+                    if cell_i == 0 {
+                        continue; // Leave cell 0 giant-only to test N_covered normalization.
+                    }
+                    let count = if cell_i == 47 { 2 } else { 10 };
+                    for _ in 0..count {
+                        items.push(OptionACandidateMeta {
+                            key: make_cand(
+                                next_id,
+                                Some(u32::try_from(next_id + 1000).expect("fits")),
+                                None,
+                                0,
+                                0,
+                                0,
+                                st,
+                            ),
+                            seq_len: sl,
+                            n_eff_full: nf,
+                        });
+                        next_id += 1;
+                    }
+                }
+            }
+        }
+
+        let out = assign_option_a_val_fold(
+            &items,
+            OptionAValFoldConfig {
+                target_val_frac: 0.15,
+                val_fold_id: 1,
+            },
+        )
+        .expect("option A succeeds");
+        assert_eq!(out.summary.non_empty_corpus_cells, 48);
+        assert_eq!(out.summary.non_empty_isolated_cells, 47);
+        assert_eq!(out.summary.populated_val_cells, 47);
+        assert_eq!(out.summary.empty_val_cells, 0);
+        assert!(out.summary.covered_corpus_frac < 1.0);
+        // Tiny cell 47 (count=2, target=0.30) must still have val_count >= 1.
+        assert!(out.summary.cells[47].val_count >= 1);
+        // Giant-only cell 0 must have val_count == 0 and importance_weight == 0.0.
+        assert_eq!(out.summary.cells[0].val_count, 0);
+        assert!((out.summary.cells[0].importance_weight - 0.0).abs() < 1e-12);
+        // Unconditional mass conservation: sum(V[c] * w_c) == N_val within 1e-9.
+        let val_total = out
+            .fold_ids
+            .iter()
+            .fold(0usize, |acc, &f| acc + usize::from(f == 1));
+        let val_total_f = count_to_f64(val_total);
+        assert!(
+            (out.summary.weighted_val_mass_sum - val_total_f).abs() < 1e-9,
+            "mass conservation violated: {} != {}",
+            out.summary.weighted_val_mass_sum,
+            val_total_f
+        );
+    }
+
+    #[test]
+    fn option_a_rejects_degenerate_single_component_and_invalid_target_frac() {
+        let single_comp = vec![
+            OptionACandidateMeta {
+                key: make_cand(1, Some(10), None, 0, 1, 23, VepCorpusStratum::Pdb100),
+                seq_len: 120,
+                n_eff_full: 20.0,
+            },
+            OptionACandidateMeta {
+                key: make_cand(2, Some(10), None, 0, 1, 23, VepCorpusStratum::Pdb100),
+                seq_len: 120,
+                n_eff_full: 20.0,
+            },
+        ];
+        assert!(assign_option_a_val_fold(&single_comp, OptionAValFoldConfig::default()).is_err());
+        assert!(assign_option_a_val_fold(&[], OptionAValFoldConfig::default()).is_err());
+        for bad in [0.0, -0.1, 0.51, f64::NAN, f64::INFINITY] {
+            let res = assign_option_a_val_fold(
+                &single_comp,
+                OptionAValFoldConfig {
+                    target_val_frac: bad,
+                    val_fold_id: 1,
+                },
+            );
+            assert!(res.is_err(), "expected error for target_val_frac={bad}");
+        }
     }
 }
