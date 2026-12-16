@@ -4,8 +4,15 @@
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
-from typing import Final, assert_never
+from typing import Final, NoReturn
+
+if sys.version_info >= (3, 11):
+    from typing import assert_never
+else:
+    def assert_never(value: NoReturn) -> NoReturn:
+        raise AssertionError(f"Unhandled value: {value!r}")
 
 import numpy as np
 import numpy.typing as npt

@@ -7,8 +7,16 @@ Strictly ZERO `torch` imports (`INV-V8-ZERO-TORCH-1`).
 from __future__ import annotations
 
 import struct
-from enum import IntEnum, IntFlag, StrEnum
+import sys
+from enum import Enum, IntEnum, IntFlag
 from typing import Final, NewType
+
+if sys.version_info >= (3, 11):
+    from enum import StrEnum as StrEnum
+else:
+    class StrEnum(str, Enum):
+        def __str__(self) -> str:
+            return str(self.value)
 
 import numpy as np
 import numpy.typing as npt

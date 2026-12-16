@@ -5,14 +5,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Final
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from ..constants import NUM_AA_CHANNELS, ResidueAuxBits, TowerKind
+from ..constants import NUM_AA_CHANNELS, ResidueAuxBits, StrEnum, TowerKind
 from ..data.batching import EvoV6Batch, Struct3dBatch
 from ..models.layers import TowerOutput, potts_conditional_logits_multi
 from ..models.struct3d import quarantine_struct3d_query_edges
