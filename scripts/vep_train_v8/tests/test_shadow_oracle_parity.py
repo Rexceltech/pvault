@@ -32,9 +32,15 @@ from ..constants import (
     STRUCT3D_V4_MODEL_ARCH,
     CalibTargetMode,
     FusionMode,
+    SelectMetric,
     TowerKind,
 )
-from ..data.batching import collate_evo_v6_packed, collate_evo_v6_padded, collate_struct3d_batch
+from ..data.batching import (
+    collate_evo_v6_packed,
+    collate_evo_v6_padded,
+    collate_struct3d_batch,
+    scan_corpus_metadata,
+)
 from ..data.evo_features import build_evo_v6_sample_numpy
 from ..data.graph import make_sample_rng as new_make_rng
 from ..data.shards import PvvshdCorpus as NewCorpus
@@ -44,6 +50,7 @@ from ..data.struct3d_features import (
 )
 from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.struct3d import Struct3dTowerV4, Struct3dV4Config
+from ..training.eval_loop import compute_select_metric, default_select_metric_for_tower, evaluate_validation
 from ..training.losses import LossWeights, compute_evo_v6_losses, compute_struct3d_losses
 from ..training.optim import ModelEma, MuonWithAdamW, partition_params_for_muon, seed_everything
 from ..wire.export import export_pvvep08_binary
@@ -354,6 +361,84 @@ class TestShadowOracleParity(unittest.TestCase):
                     for (name, po), (_, pn) in zip(m_old_e.named_parameters(), m_new_e.named_parameters(), strict=True):
                         self.assertLessEqual(float((po - pn).abs().max().item()), 1.0e-5, f"evo step {name}")
                         self.assertLessEqual(float((ema_oe.shadow[name] - ema_ne.shadow[name]).abs().max().item()), 1.0e-5, f"evo ema {name}")
+
+    def test_gate2b_validation_masked_probe_and_select_metric_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shd = write_synthetic_pvvshd04_corpus(Path(td) / "shards", seed=2525)
+            seed_everything(29)
+            old_scfg = old_v8.Struct3dTowerV4Config.for_hidden_dim(
+                hidden_dim=32, num_layers=2, k_neighbors=10, partner_k_neighbors=4, max_partner_nodes=8, dropout=0.0,
+            )
+            new_scfg = Struct3dV4Config.for_hidden_dim(
+                hidden_dim=32, num_layers=2, k_neighbors=10, partner_k_neighbors=4, max_partner_nodes=8, dropout=0.0,
+            )
+            m_old_s = old_v8.Struct3dTowerV4(old_scfg).eval()
+            m_new_s = Struct3dTowerV4(new_scfg).eval()
+            new_s_keys = set(m_new_s.state_dict().keys())
+            m_new_s.load_state_dict({k: v for k, v in m_old_s.state_dict().items() if k in new_s_keys}, strict=True)
+
+            osf, om_s = old_t2.scan_v2_corpus_metadata(shd, tower_kind=OldTowerKind.STRUCT_3D, folds={1}, max_partner_nodes=8)
+            nsf, nm_s = scan_corpus_metadata(shd, tower_kind=TowerKind.STRUCT3D_V4, folds={1}, max_partner_nodes=8)
+            ro_s = old_t2.evaluate_v2_tower_validation(
+                m_old_s, shd, osf, om_s, tower_kind=OldTowerKind.STRUCT_3D, device=torch.device("cpu"), use_bf16=False,
+            )
+            rn_s = evaluate_validation(
+                model=m_new_s, shard_dir=shd, shard_files=nsf, val_metas=nm_s,
+                tower_kind=TowerKind.STRUCT3D_V4, model_cfg=new_scfg, device=torch.device("cpu"), use_bf16=False,
+            )
+            for k in ("val_wt_nll", "val_wt_rec", "val_homolog_nll", "val_deep_msa_kl", "val_indel_hmm_bce", "val_ins_aa_kl", "val_logit_rms"):
+                self.assertLessEqual(abs(float(ro_s[k]) - float(rn_s[k])), 1.0e-5, f"s3d val {k}")
+            self.assertEqual(default_select_metric_for_tower(TowerKind.STRUCT3D_V4), SelectMetric.STRUCT3D_WT_NLL)
+            self.assertLessEqual(
+                abs(
+                    old_t2.compute_v2_select_metric(ro_s, old_t2.V2SelectMetric.STRUCT3D_WT_NLL)
+                    - compute_select_metric(rn_s, SelectMetric.STRUCT3D_WT_NLL)
+                ),
+                1.0e-5,
+            )
+
+            seed_everything(37)
+            old_ecfg = old_v8.EvoTowerV6Config.for_hidden_dim(
+                hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
+                use_gauss_dca_skip=True, use_blosum_pca4_edge=True, use_priv3d_aux=False,
+            )
+            new_ecfg = EvoV6Config.for_hidden_dim(
+                hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
+                use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+            )
+            m_old_e = old_v8.EvoTowerV6(old_ecfg).eval()
+            m_new_e = EvoTowerV6(new_ecfg).eval()
+            m_new_e.load_state_dict(m_old_e.state_dict(), strict=True)
+            osf_e, om_e = old_t2.scan_v2_corpus_metadata(shd, tower_kind=OldTowerKind.EVO_V6, folds={1})
+            nsf_e, nm_e = scan_corpus_metadata(shd, tower_kind=TowerKind.EVO_V6, folds={1})
+            ro_e = old_t2.evaluate_v2_tower_validation(
+                m_old_e, shd, osf_e, om_e, tower_kind=OldTowerKind.EVO_V6, device=torch.device("cpu"), use_bf16=False,
+            )
+            rn_e = evaluate_validation(
+                model=m_new_e, shard_dir=shd, shard_files=nsf_e, val_metas=nm_e,
+                tower_kind=TowerKind.EVO_V6, model_cfg=new_ecfg, device=torch.device("cpu"), use_bf16=False,
+            )
+            self.assertIsNotNone(rn_e["val_masked_msa_probe_kl"])
+            for k in (
+                "val_wt_nll", "val_wt_rec", "val_homolog_nll", "val_deep_msa_kl",
+                "val_indel_hmm_bce", "val_ins_aa_kl", "val_logit_rms", "val_masked_msa_probe_kl",
+            ):
+                self.assertLessEqual(abs(float(ro_e[k]) - float(rn_e[k])), 1.0e-5, f"evo val {k}")
+            self.assertEqual(default_select_metric_for_tower(TowerKind.EVO_V6), SelectMetric.EVO_MASKED_COMPOSITE)
+            self.assertLessEqual(
+                abs(
+                    old_t2.compute_v2_select_metric(ro_e, old_t2.V2SelectMetric.EVO_MASKED_COMPOSITE)
+                    - compute_select_metric(rn_e, SelectMetric.EVO_MASKED_COMPOSITE)
+                ),
+                1.0e-5,
+            )
+            self.assertLessEqual(
+                abs(
+                    old_t2.compute_v2_select_metric(ro_e, old_t2.V2SelectMetric.EVO_HOMOLOG_NLL)
+                    - compute_select_metric(rn_e, SelectMetric.EVO_POTTS_NLL)
+                ),
+                1.0e-5,
+            )
 
     def test_gate3_option_a_calibration_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:

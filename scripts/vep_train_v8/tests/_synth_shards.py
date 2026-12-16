@@ -196,7 +196,7 @@ def write_synthetic_pvvshd04_corpus(
         gdca_rows.append(len(gdca_dsts))
         jpairs: list[Any] = []
         for i in range(seq_len):
-            for j in (i - 8, i + 8):
+            for j in (i - 3, i + 3, i - 8, i + 8):
                 if 0 <= j < seq_len:
                     apc_dsts.append(j)
                     apc_vals.append(0.35)
@@ -204,15 +204,16 @@ def write_synthetic_pvvshd04_corpus(
                     gdca_vals.append(0.65)
             apc_rows.append(len(apc_dsts))
             gdca_rows.append(len(gdca_dsts))
-            if i + 8 < seq_len:
-                jb = rng.normal(0.0, 0.3, size=(20, 20)).astype(np.float32)
-                jb -= jb.mean(axis=-1, keepdims=True)
-                jb -= jb.mean(axis=-2, keepdims=True)
-                m_abs = float(np.max(np.abs(jb)))
-                jp = np.zeros((), dtype=GAUSS_DCA_J_PAIR_DTYPE)
-                jp["src"], jp["dst"], jp["scale_f16"], jp["pad"] = np.uint16(i), np.uint16(i + 8), np.float16(m_abs), np.uint16(0)
-                jp["j_i8"] = np.clip(np.round(jb / max(m_abs, 1e-6) * 127.0), -127, 127).astype(np.int8).reshape(-1)
-                jpairs.append(jp)
+            for delta in (3, 8):
+                if i + delta < seq_len:
+                    jb = rng.normal(0.0, 0.3, size=(20, 20)).astype(np.float32)
+                    jb -= jb.mean(axis=-1, keepdims=True)
+                    jb -= jb.mean(axis=-2, keepdims=True)
+                    m_abs = float(np.max(np.abs(jb)))
+                    jp = np.zeros((), dtype=GAUSS_DCA_J_PAIR_DTYPE)
+                    jp["src"], jp["dst"], jp["scale_f16"], jp["pad"] = np.uint16(i), np.uint16(i + delta), np.float16(m_abs), np.uint16(0)
+                    jp["j_i8"] = np.clip(np.round(jb / max(m_abs, 1e-6) * 127.0), -127, 127).astype(np.int8).reshape(-1)
+                    jpairs.append(jp)
         if jpairs:
             rec["gauss_dca_j_count"] = len(jpairs)
             gdca_jp_l.append(np.stack(jpairs, axis=0))

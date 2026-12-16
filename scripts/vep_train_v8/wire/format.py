@@ -22,6 +22,7 @@ import numpy as np
 
 from ..constants import (
     PVVEP08_ALIGN,
+    PVVEP08_ENSEMBLE_MEAN_POTTS,
     PVVEP08_FLAG_EVO_USE_GAUSS_DCA_SKIP,
     PVVEP08_FLAG_HAS_EVO,
     PVVEP08_FLAG_HAS_STRUCT3D,
@@ -34,6 +35,7 @@ from ..constants import (
     PVVEP08_MAX_POTTS_TEMP,
     PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN,
     PVVEP08_VERSION,
+    PVVEP08_WEIGHT_DTYPE_FP32_BLIS,
     FusionMode,
     crc32c,
 )
@@ -197,6 +199,37 @@ class Pvvep08Header:
             raise ValueError("PVVEP08 evo feature flags set while has_evo is false")
         if self.s3d_aux_exported != 0 or self.evo_aux_exported != 0:
             raise ValueError(f"PVVEP08 forbids exported aux heads: s3d={self.s3d_aux_exported}, evo={self.evo_aux_exported}")
+        if self.ensemble_combine_mode != PVVEP08_ENSEMBLE_MEAN_POTTS:
+            raise ValueError(f"Unsupported PVVEP08 ensemble_combine_mode: {self.ensemble_combine_mode}")
+        if self.weight_dtype != PVVEP08_WEIGHT_DTYPE_FP32_BLIS:
+            raise ValueError(f"Unsupported PVVEP08 weight_dtype: {self.weight_dtype}")
+        if self.has_struct3d:
+            if self.s3d_payload_offset != PVVEP08_HEADER_BYTES:
+                raise ValueError(f"Invalid PVVEP08 s3d_payload_offset: {self.s3d_payload_offset} != {PVVEP08_HEADER_BYTES}")
+            if self.s3d_member_stride_bytes == 0 or (self.s3d_member_stride_bytes % PVVEP08_ALIGN) != 0:
+                raise ValueError(f"Invalid PVVEP08 s3d_member_stride_bytes: {self.s3d_member_stride_bytes}")
+        elif self.s3d_payload_offset != 0 or self.s3d_member_stride_bytes != 0:
+            raise ValueError(
+                f"PVVEP08 s3d offset/stride must be 0 when has_struct3d is false: "
+                f"off={self.s3d_payload_offset}, stride={self.s3d_member_stride_bytes}"
+            )
+        expected_evo_off = PVVEP08_HEADER_BYTES + self.num_members_3d * self.s3d_member_stride_bytes
+        if self.has_evo:
+            if self.evo_payload_offset != expected_evo_off:
+                raise ValueError(f"Invalid PVVEP08 evo_payload_offset: {self.evo_payload_offset} != {expected_evo_off}")
+            if self.evo_member_stride_bytes == 0 or (self.evo_member_stride_bytes % PVVEP08_ALIGN) != 0:
+                raise ValueError(f"Invalid PVVEP08 evo_member_stride_bytes: {self.evo_member_stride_bytes}")
+        elif self.evo_payload_offset != 0 or self.evo_member_stride_bytes != 0:
+            raise ValueError(
+                f"PVVEP08 evo offset/stride must be 0 when has_evo is false: "
+                f"off={self.evo_payload_offset}, stride={self.evo_member_stride_bytes}"
+            )
+        expected_payload = (
+            self.num_members_3d * self.s3d_member_stride_bytes
+            + self.num_members_evo * self.evo_member_stride_bytes
+        )
+        if self.payload_bytes != expected_payload:
+            raise ValueError(f"PVVEP08 payload_bytes mismatch: {self.payload_bytes} != {expected_payload}")
         if self.fusion_mode not in (0, 1):
             raise ValueError(f"Unsupported PVVEP08 fusion_mode: {self.fusion_mode}")
         if self.evo_use_blosum_pca4_edge not in (0, 1):

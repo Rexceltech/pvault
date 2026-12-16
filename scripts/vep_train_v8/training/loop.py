@@ -46,6 +46,12 @@ from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.layers import count_parameters
 from ..models.struct3d import Struct3dTowerV4, Struct3dV4Config
 from .dev_panel import PreloadedDevPanel, evaluate_dev_panel, preload_dev_panel
+from .eval_loop import (
+    compute_select_metric,
+    default_select_metric_for_tower,
+    evaluate_validation,
+    validate_resume_compat,
+)
 from .losses import LOSS_TERM_KEYS, LossBreakdown, LossWeights, compute_evo_v6_losses, compute_struct3d_losses
 from .optim import (
     ModelEma,
@@ -76,10 +82,6 @@ def _pin_single_thread_blas() -> None:
 def _dataloader_worker_init(_worker_id: int) -> None:
     _pin_single_thread_blas()
     torch.set_num_threads(1)
-
-
-def default_select_metric_for_tower(tower_kind: TowerKind) -> SelectMetric:
-    return SelectMetric.STRUCT3D_WT_NLL if tower_kind is TowerKind.STRUCT3D_V4 else SelectMetric.EVO_POTTS_NLL
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,8 +151,14 @@ class TrainConfig:
     def resolved_select_metric(self) -> SelectMetric:
         return self.select_metric if self.select_metric is not None else default_select_metric_for_tower(self.tower_kind)
 
-    def effective_crop_len_for_epoch(self, epoch: int) -> int | None:
-        return int(self.progressive_crop_len) if (self.progressive_crop_len is not None and epoch <= self.progressive_crop_until_epoch) else None
+    def effective_crop_len_for_epoch(self, epoch: int) -> int:
+        if (
+            self.progressive_crop_len is not None
+            and self.progressive_crop_until_epoch > 0
+            and epoch <= self.progressive_crop_until_epoch
+        ):
+            return int(self.progressive_crop_len)
+        return int(self.dropout_cfg.max_train_crop_len)
 
 
 def _build_model(tk: TowerKind, cfg: Struct3dV4Config | EvoV6Config) -> Struct3dTowerV4 | EvoTowerV6:
@@ -230,6 +238,7 @@ def _build_dataset_and_sampler(
         shard_dir=shards_dir, shard_files=shard_files, metas=metas, tower_kind=tk, k_neighbors=model_cfg.k_neighbors,
         partner_k_neighbors=(model_cfg.partner_k_neighbors if isinstance(model_cfg, Struct3dV4Config) else 0),
         max_partner_nodes=max_p,
+        use_gauss_dca_skip=(model_cfg.use_gauss_dca_skip if isinstance(model_cfg, EvoV6Config) else False),
         use_blosum_pca4_edge=(model_cfg.use_blosum_pca4_edge if isinstance(model_cfg, EvoV6Config) else False),
         is_training=is_training,
         dropout_cfg=(_effective_dropout_cfg(model_cfg, train_cfg.dropout_cfg) if is_training else DEFAULT_MODALITY_DROPOUT),
@@ -252,55 +261,26 @@ def _build_dataset_and_sampler(
     return ds, sampler
 
 
-def validate_resume_compat(ckpt: dict[str, Any], model_cfg: Struct3dV4Config | EvoV6Config, train_cfg: TrainConfig, *, current_fold_override_sha256: str | None) -> None:
-    if str(ckpt.get("model_arch", "")) != _model_arch(train_cfg.tower_kind):
-        raise ValueError(f"Resume model_arch mismatch: {ckpt.get('model_arch')!r} vs {_model_arch(train_cfg.tower_kind)!r}")
-    saved_cfg, cur_cfg = ckpt.get("model_config") or {}, model_cfg.to_dict()
-    for key in ("hidden_dim", "num_layers", "k_neighbors"):
-        if key in saved_cfg and saved_cfg[key] != cur_cfg.get(key):
-            raise ValueError(f"Resume model_config.{key} mismatch: {saved_cfg[key]} vs {cur_cfg.get(key)}")
-    if int((ckpt.get("train_config") or {}).get("val_fold", train_cfg.val_fold)) != int(train_cfg.val_fold):
-        raise ValueError("Resume val_fold mismatch")
-    if ckpt.get("fold_override_sha256") != current_fold_override_sha256:
-        raise ValueError("Resume fold_override_sha256 mismatch")
-
-
-def compute_select_metric(val_report: dict[str, float], metric: SelectMetric) -> float:
-    if metric is SelectMetric.STRUCT3D_WT_NLL:
-        return float(val_report.get("potts_wt", float("inf"))) + float(val_report.get("homolog_nll", float("inf")))
-    if metric is SelectMetric.EVO_POTTS_NLL:
-        return float(val_report.get("homolog_nll", float("inf")))
-    return float(val_report.get("total", float("inf")))
-
-
-@torch.no_grad()
-def evaluate_validation(
-    *, model: nn.Module, shard_dir: str | Path, shard_files: tuple[str, ...], val_metas: list[SampleIndexMeta],
-    tower_kind: TowerKind, model_cfg: Struct3dV4Config | EvoV6Config, train_cfg: TrainConfig, device: torch.device, use_bf16: bool,
-) -> dict[str, float]:
-    if not val_metas:
-        return {k: float("nan") for k in LOSS_TERM_KEYS}
-    was_train = model.training
-    model.eval()
-    use_pack = (tower_kind is TowerKind.EVO_V6) and bool(train_cfg.pack_tokens)
-    val_ds, sampler = _build_dataset_and_sampler(shard_dir, shard_files, val_metas, model_cfg, train_cfg, is_training=False)
-    collate = _collate_fn(tower_kind, pack_tokens=use_pack, pad_multiple=train_cfg.pack_pad_multiple)
-    lw = train_cfg.resolved_loss_weights
-    acc = torch.zeros(len(LOSS_TERM_KEYS), device=device, dtype=torch.float64)
-    n_steps = 0
+def _estimate_total_steps(train_sampler: TokenBudgetBatchSampler, train_cfg: TrainConfig) -> int:
+    """Exact two-phase total_steps accounting for progressive crop & WSD schedule parity."""
+    orig_max_len = train_sampler.max_effective_len
     try:
-        for idxs in sampler.build_batches():
-            b_cpu = collate([val_ds[EpochSampleIndex(i, 0)] for i in idxs])
-            b_dev = _move_batch(b_cpu, device)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(b_dev)
-            acc.add_(_compute_loss(tower_kind, out, b_dev, b_cpu, lw, decoupled=False).as_detached_tensor().to(torch.float64))
-            n_steps += 1
+        if (
+            train_cfg.progressive_crop_len is not None
+            and train_cfg.progressive_crop_until_epoch > 0
+            and int(train_cfg.progressive_crop_len) != int(train_cfg.dropout_cfg.max_train_crop_len)
+        ):
+            n_p1 = min(int(train_cfg.epochs), int(train_cfg.progressive_crop_until_epoch))
+            n_p2 = max(int(train_cfg.epochs) - n_p1, 0)
+            train_sampler.set_max_effective_len(int(train_cfg.progressive_crop_len))
+            s_p1 = max(len(train_sampler), 1)
+            train_sampler.set_max_effective_len(int(train_cfg.dropout_cfg.max_train_crop_len))
+            s_p2 = max(len(train_sampler), 1)
+            return max(n_p1 * s_p1 + n_p2 * s_p2, 1)
+        train_sampler.set_max_effective_len(int(train_cfg.dropout_cfg.max_train_crop_len))
+        return max(len(train_sampler), 1) * max(int(train_cfg.epochs), 1)
     finally:
-        val_ds.close()
-        if was_train:
-            model.train()
-    return {k: float(v) / max(n_steps, 1) for k, v in zip(LOSS_TERM_KEYS, acc.cpu().tolist(), strict=True)}
+        train_sampler.set_max_effective_len(orig_max_len)
 
 
 def run_smoke_step(*, shards_dir: str | Path, model_cfg: Struct3dV4Config | EvoV6Config, train_cfg: TrainConfig, device: torch.device) -> dict[str, Any]:
@@ -413,7 +393,8 @@ def train_model(
     model = _build_model(tk, model_cfg).to(device)
     ema = ModelEma(model, decay=train_cfg.ema_decay) if train_cfg.ema_decay > 0.0 else None
     opt = build_optimizer(model, optimizer_kind=train_cfg.optimizer_kind, lr=train_cfg.lr, weight_decay=train_cfg.weight_decay, muon_lr=train_cfg.muon_lr, muon_momentum=train_cfg.muon_momentum, muon_ns_steps=train_cfg.muon_ns_steps)
-    sched = build_lr_scheduler(opt, scheduler_kind=train_cfg.scheduler_kind, total_steps=max(1, len(train_sampler) * max(train_cfg.epochs, 1)), warmup_steps=train_cfg.warmup_steps, lr=train_cfg.lr, lr_min=train_cfg.lr_min, wsd_warmup_frac=train_cfg.wsd_warmup_frac, wsd_decay_frac=train_cfg.wsd_decay_frac, wsd_decay_type=train_cfg.wsd_decay_type)
+    total_steps = _estimate_total_steps(train_sampler, train_cfg)
+    sched = build_lr_scheduler(opt, scheduler_kind=train_cfg.scheduler_kind, total_steps=total_steps, warmup_steps=train_cfg.warmup_steps, lr=train_cfg.lr, lr_min=train_cfg.lr_min, wsd_warmup_frac=train_cfg.wsd_warmup_frac, wsd_decay_frac=train_cfg.wsd_decay_frac, wsd_decay_type=train_cfg.wsd_decay_type)
 
     start_epoch, global_step, best_val_metric = 1, 0, float("inf")
     best_epoch: int | None = None
@@ -508,7 +489,13 @@ def train_model(
             val_report, val_metric, is_best = None, None, False
             if run_val:
                 with (ema.apply_to(model) if ema is not None else contextlib.nullcontext()):
-                    val_report = evaluate_validation(model=model, shard_dir=shards_dir, shard_files=shard_files, val_metas=val_metas, tower_kind=tk, model_cfg=model_cfg, train_cfg=train_cfg, device=device, use_bf16=amp_en)
+                    val_report = evaluate_validation(
+                        model=unwrap_model(model), shard_dir=shards_dir, shard_files=shard_files,
+                        val_metas=val_metas, tower_kind=tk, model_cfg=model_cfg,
+                        eval_max_tokens=train_cfg.batch.eval_max_tokens,
+                        max_batch_size=train_cfg.batch.max_batch_size,
+                        homolog_k_sub=train_cfg.homolog_k_sub, device=device, use_bf16=amp_en,
+                    )
                 last_val = val_report
                 val_metric = compute_select_metric(val_report, select_metric)
                 is_best = math.isfinite(val_metric) and val_metric < best_val_metric
@@ -517,6 +504,7 @@ def train_model(
 
             ckpt_payload: dict[str, Any] = {
                 "schema_version": "PVVEP08_CKPT_V1", "model_arch": _model_arch(tk), "tower_kind": tk.value,
+                "select_metric_name": select_metric.value, "select_metric": select_metric.value,
                 "model_config": model_cfg.to_dict(), "train_config": asdict(train_cfg), "fold_override_sha256": fo_sha,
                 "epoch": epoch, "global_step": global_step, "best_val_metric": best_val_metric,
                 "best_epoch": best_epoch, "best_step": best_step, "weights_source": "ema" if ema is not None else "raw",

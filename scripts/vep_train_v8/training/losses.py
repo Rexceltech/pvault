@@ -127,10 +127,10 @@ def project_m_simplex_targets_torch(p_md_raw: Tensor, p_mi_raw: Tensor, *, mm_fl
     return (1.0 - p_md_c - p_mi_c).clamp_min(float(mm_floor)), p_md_c, p_mi_c
 
 
-def compute_indel_hmm_simplex_loss_torch(
+def compute_indel_hmm_simplex_loss_stats_torch(
     indel_hmm_logits: Tensor, indel_target: Tensor, indel_valid_mask: Tensor, base_scope: Tensor, *, mm_floor: float = 1.0e-4,
-) -> Tensor:
-    """Exact 3-way M-simplex CE + D->D / I->I BCE over canonical bitmask `{1:MD, 2:DD, 4:MI, 8:II}`."""
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Exact 3-way M-simplex CE + D->D / I->I BCE returning `(mean_loss, sum_loss, count)`."""
     l_mm, l_md, l_mi, z_dd, z_ii = indel_transition_simplex_torch(indel_hmm_logits)
     p_mm, p_md, p_mi = project_m_simplex_targets_torch(indel_target[..., 0], indel_target[..., 2], mm_floor=mm_floor)
     v_md = base_scope & ((indel_valid_mask & 1) != 0)
@@ -150,7 +150,16 @@ def compute_indel_hmm_simplex_loss_torch(
     num = sum((t * m.to(torch.float32)).sum() for t, m in terms)
     den = sum(m.to(torch.float32).sum() for _, m in terms)
     assert isinstance(num, Tensor) and isinstance(den, Tensor)
-    return torch.where(den > 0.0, num / den.clamp_min(1.0), torch.zeros_like(num))
+    return torch.where(den > 0.0, num / den.clamp_min(1.0), torch.zeros_like(num)), num, den
+
+
+def compute_indel_hmm_simplex_loss_torch(
+    indel_hmm_logits: Tensor, indel_target: Tensor, indel_valid_mask: Tensor, base_scope: Tensor, *, mm_floor: float = 1.0e-4,
+) -> Tensor:
+    """Exact 3-way M-simplex CE + D->D / I->I BCE over canonical bitmask `{1:MD, 2:DD, 4:MI, 8:II}`."""
+    return compute_indel_hmm_simplex_loss_stats_torch(
+        indel_hmm_logits, indel_target, indel_valid_mask, base_scope, mm_floor=mm_floor
+    )[0]
 
 
 def potts_wt_and_homolog_nll_from_cond_multi(

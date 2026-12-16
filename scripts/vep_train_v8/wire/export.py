@@ -418,7 +418,16 @@ def export_pvvep08_binary(
     if out_meta_json is not None:
         mp = Path(out_meta_json)
         mp.parent.mkdir(parents=True, exist_ok=True)
-        mp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        tmp_mp = mp.with_name(f".{mp.name}.tmp.{os.getpid()}")
+        try:
+            with tmp_mp.open("wb") as f_meta:
+                f_meta.write((json.dumps(meta, indent=2) + "\n").encode("utf-8"))
+                f_meta.flush()
+                os.fsync(f_meta.fileno())
+            os.replace(tmp_mp, mp)
+        except BaseException:
+            tmp_mp.unlink(missing_ok=True)
+            raise
     return meta
 
 

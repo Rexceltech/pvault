@@ -56,6 +56,8 @@ def _resolve_dev_pvvshd_dir(dev_root: Path, dev_pvvshd_dir: str | Path | None) -
         return p
     for cand in (
         dev_root / "pvvshd04",
+        dev_root.parent / "vep_disjoint_dev_v5_oof" / "pvvshd04",
+        dev_root.parent / "vep_disjoint_dev_v4_oof" / "pvvshd04",
         dev_root.parent / "dev_v5_oof" / "pvvshd04",
         dev_root.parent / "dev_v4_oof" / "pvvshd04",
         dev_root / "pvvshd03",
@@ -171,20 +173,34 @@ def preload_dev_panel(
                 mut = row.get("mut_aa", "").strip().upper()
                 if mut not in AA_TO_IDX:
                     continue
-                pos0 = int(row.get("pos0", int(row.get("pos1", "1")) - 1))
-                s669_rows.setdefault(acc, []).append((pos0, AA_TO_IDX[mut], float(row["ddg"])))
+                if "pos_1based" in row and row["pos_1based"].strip():
+                    pos0 = int(row["pos_1based"]) - 1
+                elif "pos0" in row and row["pos0"].strip():
+                    pos0 = int(row["pos0"])
+                else:
+                    pos0 = int(row.get("pos1", "1")) - 1
+                ddg_exp_s = row.get("ddg_exp")
+                ddg_raw = ddg_exp_s if (ddg_exp_s is not None and ddg_exp_s.strip()) else row["ddg"]
+                s669_rows.setdefault(acc, []).append((pos0, AA_TO_IDX[mut], float(ddg_raw)))
 
     clinvar_rows: dict[str, list[tuple[int, int, int]]] = {}
-    for cv_name in ("clinvar_v4_oof.csv", "clinvar_disjoint.csv"):
+    for cv_name in ("clinvar_v4_oof_stratified.csv", "clinvar_v4_oof.csv", "clinvar_disjoint_50.csv", "clinvar_disjoint.csv"):
         cv_csv = dev_root / cv_name
         if cv_csv.is_file():
             with cv_csv.open("r", encoding="utf-8", newline="") as fh:
                 for row in csv.DictReader(fh):
+                    if int(row.get("is_giant", "0") or "0") != 0:
+                        continue
                     acc = row["accession"].strip()
                     mut = row.get("mut_aa", "").strip().upper()
                     if mut not in AA_TO_IDX:
                         continue
-                    pos0 = int(row.get("pos0", int(row.get("pos1", "1")) - 1))
+                    if "pos_1based" in row and row["pos_1based"].strip():
+                        pos0 = int(row["pos_1based"]) - 1
+                    elif "pos0" in row and row["pos0"].strip():
+                        pos0 = int(row["pos0"])
+                    else:
+                        pos0 = int(row.get("pos1", "1")) - 1
                     lbl = int(row["label"])
                     clinvar_rows.setdefault(acc, []).append((pos0, AA_TO_IDX[mut], lbl))
             break
@@ -245,6 +261,7 @@ def preload_dev_panel(
                         is_training=False,
                         k_neighbors=model_cfg.k_neighbors,
                         dropout_cfg=DEFAULT_MODALITY_DROPOUT,
+                        use_gauss_dca_skip=model_cfg.use_gauss_dca_skip,
                         use_blosum_pca4_edge=model_cfg.use_blosum_pca4_edge,
                     )
                 )
@@ -369,7 +386,7 @@ def evaluate_dev_panel(
                 rho_m = _spearman_safe(p_all, o_all)
                 if math.isfinite(rho_m):
                     ms_all.append(rho_m)
-                    if panel.megascale_origin.get(acc) == "denovo":
+                    if panel.megascale_origin.get(acc) in ("de_novo", "denovo"):
                         ms_denovo.append(rho_m)
                     else:
                         ms_nat.append(rho_m)
