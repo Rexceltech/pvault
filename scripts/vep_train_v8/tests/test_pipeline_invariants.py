@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import ast
+import copy
 import csv
 import dataclasses
 import json
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import Tensor
 
 from ..constants import (
     AA_ALPHABET,
@@ -39,7 +42,13 @@ from ..training.dev_panel import _resolve_dev_pvvshd_dir, evaluate_dev_panel, pr
 from ..training.eval_loop import validate_resume_compat
 from ..training.loop import TokenBatchConfig, TrainConfig, _collate_fn, _estimate_total_steps, train_model
 from ..training.losses import LossWeights, compute_evo_v6_losses
-from ..training.optim import seed_everything
+from ..training.optim import (
+    ModelEma,
+    MuonWithAdamW,
+    partition_params_for_muon,
+    seed_everything,
+    zeropower_via_newtonschulz5_batched,
+)
 from ..wire.export import export_pvvep08_binary
 from ..wire.format import MmapPvvep08Model, Pvvep08Header
 from ._synth_shards import write_synthetic_pvvshd04_corpus
@@ -290,6 +299,309 @@ class TestPipelineInvariants(unittest.TestCase):
         lw_evo = LossWeights.for_tower(TowerKind.EVO_V6)
         self.assertAlmostEqual(lw_evo.w_indel_hmm, 0.50)
         self.assertAlmostEqual(lw_evo.w_ins_aa, 0.25)
+
+    @staticmethod
+    def _ref_newtonschulz5_single(g: Tensor, *, steps: int = 5, eps: float = 1.0e-7) -> Tensor:
+        a, b, c = 3.4445, -4.7750, 2.0315
+        work_dtype = torch.bfloat16 if g.is_cuda else torch.float32
+        x = g.to(dtype=work_dtype)
+        transposed = int(x.shape[0]) > int(x.shape[1])
+        if transposed:
+            x = x.transpose(0, 1)
+        norms = x.to(torch.float32).norm(dim=(-2, -1), keepdim=True).to(dtype=work_dtype)
+        x = x / (norms + eps)
+        for _ in range(int(steps)):
+            a_mat = torch.matmul(x, x.transpose(0, 1))
+            b_mat = b * a_mat + c * torch.matmul(a_mat, a_mat)
+            x = a * x + torch.matmul(b_mat, x)
+        if transposed:
+            x = x.transpose(0, 1)
+        out: Tensor = x.to(dtype=g.dtype)
+        return out
+
+    @classmethod
+    def _ref_unbatched_step(cls, opt: MuonWithAdamW) -> None:
+        """Exact legacy per-parameter unbatched Muon + AdamW reference loop."""
+        with torch.no_grad():
+            for group in opt.param_groups:
+                lr = float(group["lr"])
+                wd = float(group["weight_decay"])
+                if group["use_muon"]:
+                    beta = float(group["momentum"])
+                    ns_steps = int(group["ns_steps"])
+                    for p in group["params"]:
+                        grad = p.grad
+                        if grad is None:
+                            continue
+                        st = opt.state[p]
+                        if "momentum_buffer" not in st:
+                            st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                        buf: Tensor = st["momentum_buffer"]
+                        g_f = grad.to(torch.float32)
+                        buf.mul_(beta).add_(g_f)
+                        nesterov = g_f.add(buf, alpha=beta)
+                        orth = cls._ref_newtonschulz5_single(nesterov, steps=ns_steps)
+                        rms_scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
+                        if wd > 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_(orth.to(dtype=p.dtype), alpha=-lr * rms_scale)
+                else:
+                    beta1, beta2 = group["betas"]
+                    eps = float(group["eps"])
+                    for p in group["params"]:
+                        grad = p.grad
+                        if grad is None:
+                            continue
+                        st = opt.state[p]
+                        if "step" not in st:
+                            st["step"] = 0
+                            st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                            st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                        st["step"] = int(st["step"]) + 1
+                        step_i = int(st["step"])
+                        exp_avg: Tensor = st["exp_avg"]
+                        exp_avg_sq: Tensor = st["exp_avg_sq"]
+                        g_f = grad.to(torch.float32)
+                        exp_avg.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
+                        exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
+                        bc1 = 1.0 - (float(beta1) ** step_i)
+                        bc2 = 1.0 - (float(beta2) ** step_i)
+                        denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                        if wd > 0.0:
+                            p.mul_(1.0 - lr * wd)
+                        p.add_((exp_avg / bc1 / denom).to(dtype=p.dtype), alpha=-lr)
+
+    def test_batched_muon_with_adamw_3step_parity_and_sparse_grads(self) -> None:
+        s3d_cfg = Struct3dV4Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8, dropout=0.0,
+        )
+        evo_cfg = EvoV6Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=8, dropout=0.0,
+            use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+        )
+        for seed, model_ctor in ((701, lambda: Struct3dTowerV4(s3d_cfg)), (702, lambda: EvoTowerV6(evo_cfg))):
+            seed_everything(seed)
+            m_ref = model_ctor().train()
+            m_bat = copy.deepcopy(m_ref).train()
+
+            # Confirm all 3 Muon aspect ratios (m > n, m == n, m < n) are exercised.
+            part = partition_params_for_muon(m_bat)
+            self.assertTrue(any(p.shape[0] > p.shape[1] for p in part.muon_params))
+            self.assertTrue(any(p.shape[0] == p.shape[1] for p in part.muon_params))
+            self.assertTrue(any(p.shape[0] < p.shape[1] for p in part.muon_params))
+
+            opt_ref = MuonWithAdamW(m_ref, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+            opt_bat = MuonWithAdamW(m_bat, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+            ema_bat = ModelEma(m_bat, decay=0.99)
+            ema_ref_shadow = {
+                n: p.detach().to(dtype=torch.float32).clone()
+                for n, p in m_ref.named_parameters()
+                if p.requires_grad
+            }
+
+            gen = torch.Generator().manual_seed(seed + 100)
+            ref_named = list(m_ref.named_parameters())
+            bat_named = list(m_bat.named_parameters())
+
+            # Step 0: all-None grads must be a clean no-op with zero state mutation.
+            opt_bat.zero_grad(set_to_none=True)
+            opt_bat.step()
+            self.assertEqual(len(opt_bat.state), 0)
+
+            for step_idx in range(3):
+                for idx, ((_, pr), (_, pb)) in enumerate(zip(ref_named, bat_named, strict=True)):
+                    # On step 1 (middle step), drop grads on every 5th param to test sparse grads & divergent AdamW step counts.
+                    if step_idx == 1 and (idx % 5 == 0):
+                        pr.grad = None
+                        pb.grad = None
+                    else:
+                        g = torch.randn(pr.shape, dtype=pr.dtype, generator=gen) * 0.05
+                        pr.grad = g.clone()
+                        pb.grad = g.clone()
+                self._ref_unbatched_step(opt_ref)
+                opt_bat.step()
+
+                # Reference unbatched EMA vs vectorized ModelEma.update
+                ema_bat.update(m_bat)
+                d_eff = min(0.99, float(1 + (step_idx + 1)) / float(10 + (step_idx + 1)))
+                with torch.no_grad():
+                    for name, pr in ref_named:
+                        if name in ema_ref_shadow:
+                            ema_ref_shadow[name].lerp_(pr.detach().to(dtype=torch.float32), 1.0 - d_eff)
+
+            for (name, pr), (_, pb) in zip(ref_named, bat_named, strict=True):
+                self.assertLessEqual(float((pr - pb).abs().max().item()), 1.0e-6, f"param mismatch {name}")
+                self.assertLessEqual(
+                    float((ema_ref_shadow[name] - ema_bat.shadow[name]).abs().max().item()),
+                    1.0e-6,
+                    f"ema mismatch {name}",
+                )
+                sr, sb = opt_ref.state[pr], opt_bat.state[pb]
+                self.assertEqual(set(sr.keys()), set(sb.keys()), f"state keys mismatch {name}")
+                if "momentum_buffer" in sr:
+                    self.assertLessEqual(
+                        float((sr["momentum_buffer"] - sb["momentum_buffer"]).abs().max().item()),
+                        1.0e-6,
+                        f"momentum_buffer mismatch {name}",
+                    )
+                else:
+                    self.assertEqual(int(sr["step"]), int(sb["step"]), f"adamw step mismatch {name}")
+                    self.assertLessEqual(
+                        float((sr["exp_avg"] - sb["exp_avg"]).abs().max().item()),
+                        1.0e-6,
+                        f"exp_avg mismatch {name}",
+                    )
+                    self.assertLessEqual(
+                        float((sr["exp_avg_sq"] - sb["exp_avg_sq"]).abs().max().item()),
+                        1.0e-6,
+                        f"exp_avg_sq mismatch {name}",
+                    )
+
+        # Mixed-precision bfloat16 parameter parity (zero NaN, fp32 optimizer states preserved)
+        seed_everything(703)
+        m_bf_ref = EvoTowerV6(evo_cfg).to(dtype=torch.bfloat16).train()
+        m_bf_bat = copy.deepcopy(m_bf_ref).train()
+        opt_bf_ref = MuonWithAdamW(m_bf_ref, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+        opt_bf_bat = MuonWithAdamW(m_bf_bat, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+        gen_bf = torch.Generator().manual_seed(704)
+        for pr, pb in zip(m_bf_ref.parameters(), m_bf_bat.parameters(), strict=True):
+            g = torch.randn(pr.shape, dtype=torch.bfloat16, generator=gen_bf) * 0.05
+            pr.grad = g.clone()
+            pb.grad = g.clone()
+        self._ref_unbatched_step(opt_bf_ref)
+        opt_bf_bat.step()
+        for (name, pr), (_, pb) in zip(m_bf_ref.named_parameters(), m_bf_bat.named_parameters(), strict=True):
+            self.assertTrue(bool(torch.isfinite(pb).all().item()), f"non-finite bf16 param {name}")
+            self.assertLessEqual(float((pr.float() - pb.float()).abs().max().item()), 1.0e-3, f"bf16 mismatch {name}")
+            st = opt_bf_bat.state[pb]
+            for buf_key in ("momentum_buffer", "exp_avg", "exp_avg_sq"):
+                if buf_key in st:
+                    self.assertEqual(st[buf_key].dtype, torch.float32)
+
+        # Edge cases on zeropower_via_newtonschulz5_batched & invalid Muon param ndim
+        g2 = torch.randn(24, 16)
+        self.assertLessEqual(
+            float((zeropower_via_newtonschulz5_batched(g2) - self._ref_newtonschulz5_single(g2)).abs().max().item()),
+            1.0e-6,
+        )
+        g4 = torch.randn(2, 3, 16, 20)
+        out4 = zeropower_via_newtonschulz5_batched(g4)
+        self.assertEqual(tuple(out4.shape), (2, 3, 16, 20))
+        self.assertEqual(tuple(zeropower_via_newtonschulz5_batched(torch.empty(0, 16, 16)).shape), (0, 16, 16))
+        with self.assertRaises(ValueError):
+            zeropower_via_newtonschulz5_batched(torch.randn(16))
+        with self.assertRaises(ValueError):
+            zeropower_via_newtonschulz5_batched(g2, steps=-1)
+        # Non-2D parameter injected into a Muon group fails closed; closure runs with grad enabled.
+        p1d = torch.nn.Parameter(torch.randn(16))
+        p1d.grad = torch.randn(16)
+        opt_bad = MuonWithAdamW(EvoTowerV6(evo_cfg))
+        opt_bad.param_groups[0]["params"] = [p1d]
+        with self.assertRaises(ValueError):
+            opt_bad.step()
+        grad_enabled_in_closure: list[bool] = []
+        opt_cl = MuonWithAdamW(EvoTowerV6(evo_cfg))
+
+        def _closure() -> float:
+            grad_enabled_in_closure.append(torch.is_grad_enabled())
+            return 1.25
+
+        cl_ret = opt_cl.step(_closure)
+        self.assertEqual(cl_ret, 1.25)
+        self.assertEqual(grad_enabled_in_closure, [True])
+
+    def test_batched_muon_hotswap_resume_from_legacy_state_dict(self) -> None:
+        s3d_cfg = Struct3dV4Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=8, partner_k_neighbors=4, max_partner_nodes=8, dropout=0.0,
+        )
+        evo_cfg = EvoV6Config.for_hidden_dim(
+            hidden_dim=32, num_layers=2, k_neighbors=8, dropout=0.0,
+            use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for tag, seed, model_ctor in (
+                ("s3d", 801, lambda: Struct3dTowerV4(s3d_cfg)),
+                ("evo", 802, lambda: EvoTowerV6(evo_cfg)),
+            ):
+                seed_everything(seed)
+                m_legacy = model_ctor().train()
+                opt_legacy = MuonWithAdamW(m_legacy, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+                gen = torch.Generator().manual_seed(seed + 50)
+                # Run 2 steps with legacy unbatched reference loop
+                for _ in range(2):
+                    for p in m_legacy.parameters():
+                        p.grad = torch.randn(p.shape, dtype=p.dtype, generator=gen) * 0.05
+                    self._ref_unbatched_step(opt_legacy)
+
+                # Save legacy checkpoint to disk
+                ckpt_path = Path(td) / f"legacy_{tag}_last.pt"
+                torch.save(
+                    {
+                        "model_state_dict": {k: v.detach().cpu().clone() for k, v in m_legacy.state_dict().items()},
+                        "optimizer_state_dict": opt_legacy.state_dict(),
+                    },
+                    ckpt_path,
+                )
+
+                # Hot-swap load into fresh model + batched MuonWithAdamW
+                ckpt: dict[str, Any] = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                m_resumed = model_ctor().train()
+                m_resumed.load_state_dict(ckpt["model_state_dict"], strict=True)
+                opt_resumed = MuonWithAdamW(m_resumed, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+                opt_resumed.load_state_dict(ckpt["optimizer_state_dict"])
+
+                # Run step 3 on both legacy reference and hot-swapped batched optimizer
+                for pl, pr in zip(m_legacy.parameters(), m_resumed.parameters(), strict=True):
+                    g = torch.randn(pl.shape, dtype=pl.dtype, generator=gen) * 0.05
+                    pl.grad = g.clone()
+                    pr.grad = g.clone()
+                self._ref_unbatched_step(opt_legacy)
+                opt_resumed.step()
+
+                for (name, pl), (_, pr) in zip(m_legacy.named_parameters(), m_resumed.named_parameters(), strict=True):
+                    self.assertLessEqual(float((pl - pr).abs().max().item()), 1.0e-6, f"resume param {tag} {name}")
+                    sl, sr = opt_legacy.state[pl], opt_resumed.state[pr]
+                    if "momentum_buffer" in sl:
+                        self.assertLessEqual(
+                            float((sl["momentum_buffer"] - sr["momentum_buffer"]).abs().max().item()),
+                            1.0e-6,
+                            f"resume momentum_buffer {tag} {name}",
+                        )
+                    else:
+                        self.assertEqual(int(sl["step"]), int(sr["step"]))
+                        self.assertLessEqual(
+                            float((sl["exp_avg"] - sr["exp_avg"]).abs().max().item()),
+                            1.0e-6,
+                            f"resume exp_avg {tag} {name}",
+                        )
+
+            # Verify post-load_state_dict coercion when step is a 0-d Tensor or state buffers were cast to bfloat16
+            seed_everything(803)
+            m_bf = EvoTowerV6(evo_cfg).to(dtype=torch.bfloat16).train()
+            opt_bf = MuonWithAdamW(m_bf, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+            saved_sd = copy.deepcopy(opt_legacy.state_dict())
+            for st_val in saved_sd["state"].values():
+                if "step" in st_val:
+                    st_val["step"] = torch.tensor(int(st_val["step"]))
+            opt_bf.load_state_dict(saved_sd)
+            for p in m_bf.parameters():
+                p.grad = torch.ones_like(p) * 0.01
+            opt_bf.step()
+            for p in m_bf.parameters():
+                self.assertTrue(bool(torch.isfinite(p).all().item()))
+                st = opt_bf.state[p]
+                if "momentum_buffer" in st:
+                    self.assertEqual(st["momentum_buffer"].dtype, torch.float32)
+                else:
+                    self.assertIsInstance(st["step"], int)
+                    self.assertEqual(st["exp_avg"].dtype, torch.float32)
+                    self.assertEqual(st["exp_avg_sq"].dtype, torch.float32)
+
+    def test_optim_python310_ast_compat(self) -> None:
+        optim_path = Path(__file__).resolve().parent.parent / "training" / "optim.py"
+        src = optim_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(optim_path), feature_version=(3, 10))
+        self.assertIsInstance(tree, ast.Module)
 
 
 if __name__ == "__main__":

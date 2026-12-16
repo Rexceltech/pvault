@@ -187,11 +187,26 @@ class ModelEma:
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         self.num_updates += 1
-        d = self.effective_decay()
+        weight = 1.0 - self.effective_decay()
         raw = unwrap_model(model)
+        by_device: dict[torch.device, tuple[list[Tensor], list[Tensor]]] = {}
         for name, param in raw.named_parameters():
-            if name in self.shadow:
-                self.shadow[name].lerp_(param.detach().to(dtype=torch.float32), 1.0 - d)
+            shadow = self.shadow.get(name)
+            if shadow is None:
+                continue
+            p_f = (
+                param
+                if (param.dtype == torch.float32 and param.device == shadow.device)
+                else param.to(device=shadow.device, dtype=torch.float32)
+            )
+            bucket = by_device.get(shadow.device)
+            if bucket is None:
+                by_device[shadow.device] = ([shadow], [p_f])
+            else:
+                bucket[0].append(shadow)
+                bucket[1].append(p_f)
+        for shadows, params_f in by_device.values():
+            torch._foreach_lerp_(shadows, params_f, weight)
 
     @contextlib.contextmanager
     def apply_to(self, model: nn.Module) -> Iterator[None]:
@@ -273,22 +288,36 @@ def partition_params_for_muon(model: nn.Module) -> MuonParamPartition:
 
 
 def zeropower_via_newtonschulz5_batched(g: Tensor, *, steps: int = 5, eps: float = 1.0e-7) -> Tensor:
-    """Batched 5-step Newton-Schulz polar orthogonalization (`a=3.4445, b=-4.7750, c=2.0315`)."""
-    a, b, c = 3.4445, -4.7750, 2.0315
+    """Batched 5-step Newton-Schulz polar orthogonalization (`a=3.4445, b=-4.7750, c=2.0315`) via 3D `torch.bmm`."""
+    if g.ndim < 2:
+        raise ValueError(f"zeropower_via_newtonschulz5_batched requires >= 2D tensor, got shape {tuple(g.shape)}")
+    n_steps = int(steps)
+    if n_steps < 0:
+        raise ValueError(f"Newton-Schulz steps must be >= 0, got {n_steps}")
+    if g.numel() == 0:
+        return g.clone()
+    orig_shape = g.shape
     work_dtype = torch.bfloat16 if g.is_cuda else torch.float32
-    x = g.to(dtype=work_dtype)
-    transposed = int(x.shape[-2]) > int(x.shape[-1])
+    x_in = g if g.dtype == work_dtype else g.to(dtype=work_dtype)
+    x = x_in.unsqueeze(0) if g.ndim == 2 else (x_in if g.ndim == 3 else x_in.reshape(-1, orig_shape[-2], orig_shape[-1]))
+    transposed = int(x.shape[1]) > int(x.shape[2])
     if transposed:
-        x = x.transpose(-2, -1)
-    norms = x.to(torch.float32).norm(dim=(-2, -1), keepdim=True).to(dtype=work_dtype)
+        x = x.transpose(1, 2)
+    norms_f32 = (x if x.dtype == torch.float32 else x.to(torch.float32)).norm(dim=(-2, -1), keepdim=True)
+    norms = norms_f32 if norms_f32.dtype == work_dtype else norms_f32.to(dtype=work_dtype)
     x = x / (norms + eps)
-    for _ in range(int(steps)):
-        a_mat = torch.matmul(x, x.transpose(-2, -1))
-        b_mat = b * a_mat + c * torch.matmul(a_mat, a_mat)
-        x = a * x + torch.matmul(b_mat, x)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    for _ in range(n_steps):
+        a_mat = torch.bmm(x, x.transpose(1, 2))
+        b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)
+        x = a * x + torch.bmm(b_mat, x)
     if transposed:
-        x = x.transpose(-2, -1)
-    out: Tensor = x.to(dtype=g.dtype)
+        x = x.transpose(1, 2)
+    if g.ndim == 2:
+        x = x.squeeze(0)
+    elif g.ndim > 3:
+        x = x.reshape(orig_shape)
+    out: Tensor = x if x.dtype == g.dtype else x.to(dtype=g.dtype)
     return out
 
 
@@ -341,61 +370,132 @@ class MuonWithAdamW(torch.optim.Optimizer):
             })
         super().__init__(groups, defaults={})
 
+    def _step_muon_group(self, group: dict[str, Any], *, lr: float, wd: float) -> None:
+        beta = float(group["momentum"])
+        ns_steps = int(group["ns_steps"])
+        by_dev: dict[torch.device, tuple[list[Tensor], list[Tensor], list[Tensor]]] = {}
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            if p.ndim != 2:
+                raise ValueError(f"Muon parameter must be 2D, got shape {tuple(p.shape)}")
+            g_f = grad if grad.dtype == torch.float32 else grad.to(torch.float32)
+            st = self.state[p]
+            buf: Tensor | None = st.get("momentum_buffer")
+            if buf is None:
+                buf = torch.zeros_like(p, dtype=torch.float32)
+                st["momentum_buffer"] = buf
+            elif buf.dtype != torch.float32 or buf.device != p.device:
+                buf = buf.to(device=p.device, dtype=torch.float32)
+                st["momentum_buffer"] = buf
+            dev_b = by_dev.get(p.device)
+            if dev_b is None:
+                by_dev[p.device] = ([p], [g_f], [buf])
+            else:
+                dev_b[0].append(p)
+                dev_b[1].append(g_f)
+                dev_b[2].append(buf)
+
+        for dev, (ps_dev, gs_dev, bufs_dev) in by_dev.items():
+            torch._foreach_mul_(bufs_dev, beta)
+            torch._foreach_add_(bufs_dev, gs_dev)
+            nesterovs_dev = torch._foreach_add(gs_dev, bufs_dev, alpha=beta)
+            if wd > 0.0:
+                wd_by_dtype: dict[torch.dtype, list[Tensor]] = {}
+                for p in ps_dev:
+                    wd_by_dtype.setdefault(p.dtype, []).append(p)
+                wd_scale = 1.0 - lr * wd
+                for ps_dt in wd_by_dtype.values():
+                    torch._foreach_mul_(ps_dt, wd_scale)
+            by_shape: dict[tuple[int, int, torch.dtype, torch.device], tuple[list[Tensor], list[Tensor]]] = {}
+            for p, nest in zip(ps_dev, nesterovs_dev, strict=True):
+                key = (int(p.shape[0]), int(p.shape[1]), p.dtype, dev)
+                sb = by_shape.get(key)
+                if sb is None:
+                    by_shape[key] = ([p], [nest])
+                else:
+                    sb[0].append(p)
+                    sb[1].append(nest)
+            for (m_dim, n_dim, p_dtype, _d), (ps_b, nests_b) in by_shape.items():
+                stacked = torch.stack(nests_b, dim=0)
+                orth = zeropower_via_newtonschulz5_batched(stacked, steps=ns_steps)
+                if orth.dtype != p_dtype:
+                    orth = orth.to(dtype=p_dtype)
+                rms_scale = math.sqrt(max(1.0, float(m_dim) / float(n_dim)))
+                torch._foreach_add_(ps_b, orth.unbind(0), alpha=-lr * rms_scale)
+
+    def _step_adamw_group(self, group: dict[str, Any], *, lr: float, wd: float) -> None:
+        beta1_raw, beta2_raw = group["betas"]
+        beta1 = float(beta1_raw)
+        beta2 = float(beta2_raw)
+        eps = float(group["eps"])
+        buckets: dict[
+            tuple[torch.device, torch.dtype, int],
+            tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]],
+        ] = {}
+        for p in group["params"]:
+            grad = p.grad
+            if grad is None:
+                continue
+            g_f = grad if grad.dtype == torch.float32 else grad.to(torch.float32)
+            st = self.state[p]
+            if "step" not in st:
+                st["step"] = 0
+                st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+            step_i = int(st["step"]) + 1
+            st["step"] = step_i
+            exp_avg: Tensor = st["exp_avg"]
+            exp_avg_sq: Tensor = st["exp_avg_sq"]
+            if exp_avg.dtype != torch.float32 or exp_avg.device != p.device:
+                exp_avg = exp_avg.to(device=p.device, dtype=torch.float32)
+                st["exp_avg"] = exp_avg
+            if exp_avg_sq.dtype != torch.float32 or exp_avg_sq.device != p.device:
+                exp_avg_sq = exp_avg_sq.to(device=p.device, dtype=torch.float32)
+                st["exp_avg_sq"] = exp_avg_sq
+            key = (p.device, p.dtype, step_i)
+            bkt = buckets.get(key)
+            if bkt is None:
+                buckets[key] = ([p], [g_f], [exp_avg], [exp_avg_sq])
+            else:
+                bkt[0].append(p)
+                bkt[1].append(g_f)
+                bkt[2].append(exp_avg)
+                bkt[3].append(exp_avg_sq)
+
+        for (_dev, p_dtype, step_i), (ps, gs, exp_avgs, exp_avg_sqs) in buckets.items():
+            torch._foreach_mul_(exp_avgs, beta1)
+            torch._foreach_add_(exp_avgs, gs, alpha=1.0 - beta1)
+            torch._foreach_mul_(exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(exp_avg_sqs, gs, gs, value=1.0 - beta2)
+            bc1 = 1.0 - (beta1 ** step_i)
+            bc2 = 1.0 - (beta2 ** step_i)
+            if wd > 0.0:
+                torch._foreach_mul_(ps, 1.0 - lr * wd)
+            denoms = torch._foreach_sqrt(exp_avg_sqs)
+            torch._foreach_div_(denoms, math.sqrt(bc2))
+            torch._foreach_add_(denoms, eps)
+            if p_dtype == torch.float32:
+                torch._foreach_addcdiv_(ps, exp_avgs, denoms, value=-lr / bc1)
+            else:
+                updates = torch._foreach_div(exp_avgs, denoms)
+                torch._foreach_div_(updates, bc1)
+                torch._foreach_add_(ps, [u.to(dtype=p_dtype) for u in updates], alpha=-lr)
+
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        loss = closure() if closure is not None else None
+        loss: float | None = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
         for group in self.param_groups:
             lr = float(group["lr"])
             wd = float(group["weight_decay"])
             if group["use_muon"]:
-                beta = float(group["momentum"])
-                ns_steps = int(group["ns_steps"])
-                by_shape: dict[tuple[int, int], list[tuple[Tensor, Tensor]]] = {}
-                for p in group["params"]:
-                    grad = p.grad
-                    if grad is None:
-                        continue
-                    st = self.state[p]
-                    if "momentum_buffer" not in st:
-                        st["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
-                    buf: Tensor = st["momentum_buffer"]
-                    g_f = grad.to(torch.float32)
-                    buf.mul_(beta).add_(g_f)
-                    nesterov = g_f.add(buf, alpha=beta)
-                    by_shape.setdefault((int(p.shape[0]), int(p.shape[1])), []).append((p, nesterov))
-                for (m_dim, n_dim), items in by_shape.items():
-                    stacked = torch.stack([u for _, u in items], dim=0)
-                    orth = zeropower_via_newtonschulz5_batched(stacked, steps=ns_steps)
-                    rms_scale = math.sqrt(max(1.0, float(m_dim) / float(n_dim)))
-                    for idx, (p, _) in enumerate(items):
-                        if wd > 0.0:
-                            p.mul_(1.0 - lr * wd)
-                        p.add_(orth[idx].to(dtype=p.dtype), alpha=-lr * rms_scale)
+                self._step_muon_group(group, lr=lr, wd=wd)
             else:
-                beta1, beta2 = group["betas"]
-                eps = float(group["eps"])
-                for p in group["params"]:
-                    grad = p.grad
-                    if grad is None:
-                        continue
-                    st = self.state[p]
-                    if "step" not in st:
-                        st["step"] = 0
-                        st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                        st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                    st["step"] = int(st["step"]) + 1
-                    step_i = int(st["step"])
-                    exp_avg: Tensor = st["exp_avg"]
-                    exp_avg_sq: Tensor = st["exp_avg_sq"]
-                    g_f = grad.to(torch.float32)
-                    exp_avg.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
-                    bc1 = 1.0 - (beta1 ** step_i)
-                    bc2 = 1.0 - (beta2 ** step_i)
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_((exp_avg / bc1 / denom).to(dtype=p.dtype), alpha=-lr)
+                self._step_adamw_group(group, lr=lr, wd=wd)
         return loss
 
 
