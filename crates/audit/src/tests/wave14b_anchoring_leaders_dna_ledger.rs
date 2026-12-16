@@ -570,8 +570,8 @@ fn wave14b_req2_lpp_withheld_optimistic_sp_novelty_coverage_parity() {
             max_tm_score: 0.98,
             resolution_angstroms: Some(1.9),
         }],
-        resolved_assembly_chains: resolved,
-        unrebased_cargo_cov_query: unrebased,
+        resolved_assembly_chains: resolved.clone(),
+        unrebased_cargo_cov_query: unrebased.clone(),
         paralog_competitions: Vec::new(),
         monomer_assembly_outcome: MonomerAssemblyOutcome::None,
     };
@@ -585,6 +585,88 @@ fn wave14b_req2_lpp_withheld_optimistic_sp_novelty_coverage_parity() {
         nov_afdb.novelty_status,
         ConstructNoveltyStatus::HomologTemplateKnown
     );
+}
+
+/// Req 2 (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`): After restoring withheld-SP query
+/// coverage, `shared_pdb_assemblies` is stably re-sorted before top-assembly reclassification so a
+/// full-length precursor crystal at index `>= 1` promotes ahead of a higher-resolution mature-only
+/// crystal whose restored coverage fell below `AlreadySolved` (both monomer and multimer).
+#[test]
+fn wave14b_req2_withheld_sp_resorts_precursor_ahead_of_mature_crystal() {
+    let cid_1eq7 = P3dChainId::new(1).expect("cid");
+    let cid_2prc = P3dChainId::new(2).expect("cid");
+    let mut resolved = std::collections::BTreeMap::new();
+    resolved.insert(
+        ("1EQ7".to_owned(), "A".to_owned()),
+        crate::sibling_assembly::ResolvedAssemblyChain::stored(cid_1eq7),
+    );
+    resolved.insert(
+        ("2PRC".to_owned(), "A".to_owned()),
+        crate::sibling_assembly::ResolvedAssemblyChain::stored(cid_2prc),
+    );
+    let mut unrebased = std::collections::BTreeMap::new();
+    unrebased.insert((1u32, cid_1eq7), 71u8);
+    unrebased.insert((1u32, cid_2prc), 98u8);
+
+    let mut sum = crate::ChainEvaluatedSummary::short_circuit(1, None);
+    sum.primary_template_accession = Some("1EQ7_A".to_owned());
+    sum.novelty_reconcile.withheld_optimistic_sp = Some(crate::WithheldOptimisticSpReconcile {
+        primary_exp_surface_cov_pct: Some(71),
+    });
+
+    let asm_pair = vec![
+        SharedPdbAssemblyDto {
+            pdb_id: "1EQ7".to_owned(),
+            subunit_mappings: vec![PdbSubunitMappingDto {
+                query_chain_id: 1,
+                pdb_chain: "A".to_owned(),
+                template_accession: "1EQ7_A".to_owned(),
+                pct_id_1d: 100,
+                cov_query: 98,
+                cov_target: 100,
+                tm_score: 0.98,
+            }],
+            max_pct_id_1d: 100,
+            max_cov_query: 98,
+            max_tm_score: 0.98,
+            resolution_angstroms: Some(1.9),
+        },
+        SharedPdbAssemblyDto {
+            pdb_id: "2PRC".to_owned(),
+            subunit_mappings: vec![PdbSubunitMappingDto {
+                query_chain_id: 1,
+                pdb_chain: "A".to_owned(),
+                template_accession: "2PRC_A".to_owned(),
+                pct_id_1d: 100,
+                cov_query: 98,
+                cov_target: 100,
+                tm_score: 0.97,
+            }],
+            max_pct_id_1d: 100,
+            max_cov_query: 98,
+            max_tm_score: 0.97,
+            resolution_angstroms: Some(2.4),
+        },
+    ];
+
+    let mut nov = PdbNoveltyEvaluation {
+        novelty_status: ConstructNoveltyStatus::AlreadySolved,
+        novelty_note: String::new(),
+        homolog_denom_clause: None,
+        shared_pdb_assemblies: asm_pair,
+        resolved_assembly_chains: resolved,
+        unrebased_cargo_cov_query: unrebased,
+        paralog_competitions: Vec::new(),
+        monomer_assembly_outcome: MonomerAssemblyOutcome::None,
+    };
+    reconcile_post_stage2_novelty(ComplexStoichiometryKind::Monomer, &[sum], &mut nov);
+    assert_eq!(nov.shared_pdb_assemblies[0].pdb_id, "2PRC");
+    assert_eq!(nov.shared_pdb_assemblies[0].max_cov_query, 98);
+    assert_eq!(nov.shared_pdb_assemblies[1].pdb_id, "1EQ7");
+    assert_eq!(nov.shared_pdb_assemblies[1].max_cov_query, 71);
+    assert_eq!(nov.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    assert!(nov.novelty_note.contains("2PRC"));
+    assert!(nov.novelty_note.contains("98% query coverage"));
 }
 
 /// Req 3 (`INV-W14B-DNA-FAIL-CLOSED-6`): Fail-closed DNA aborts pre-dispatch on `parent + malformed

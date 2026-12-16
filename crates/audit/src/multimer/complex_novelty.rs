@@ -251,7 +251,76 @@ fn restore_withheld_optimistic_sp_novelty_coverage(
     if !any_changed {
         return;
     }
+    resort_restored_novelty_assemblies(
+        stoichiometry,
+        valid_summaries.len(),
+        &mut novelty_eval.shared_pdb_assemblies,
+    );
     reclassify_restored_novelty_top_assembly(stoichiometry, valid_summaries, novelty_eval);
+}
+
+/// Stably re-sorts `shared_pdb_assemblies` after restoring pre-rebase `cargo_chain` query coverage
+/// so full-length precursor crystals at index `>= 1` promote ahead of higher-resolution mature-only
+/// crystals whose restored coverage dropped below `AlreadySolved` or majority coverage, while
+/// preserving Stage-5 `TemplateRankKey` / resolution tie-break order within equal tiers.
+fn resort_restored_novelty_assemblies(
+    stoichiometry: crate::ComplexStoichiometryKind,
+    num_valid: usize,
+    assemblies: &mut [SharedPdbAssemblyDto],
+) {
+    if assemblies.len() <= 1 {
+        return;
+    }
+    if stoichiometry.is_multimer() {
+        assemblies.sort_by_key(|a| {
+            let min_pct_id_1d = a
+                .subunit_mappings
+                .iter()
+                .map(|m| m.pct_id_1d)
+                .min()
+                .unwrap_or(0);
+            let min_cov_query = a
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .min()
+                .unwrap_or(0);
+            let min_cov_target = a
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_target)
+                .min()
+                .unwrap_or(0);
+            let is_full_solved = a.subunit_mappings.len() == num_valid
+                && SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+                    min_pct_id_1d,
+                    min_cov_query,
+                    min_cov_target,
+                ))
+                .is_already_solved();
+            (
+                core::cmp::Reverse(is_full_solved),
+                core::cmp::Reverse(a.subunit_mappings.len()),
+                core::cmp::Reverse(min_cov_query),
+            )
+        });
+    } else {
+        assemblies.sort_by_key(|a| {
+            let cov_target = a.subunit_mappings.first().map_or(0, |m| m.cov_target);
+            let tier = SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+                a.max_pct_id_1d,
+                a.max_cov_query,
+                cov_target,
+            ));
+            let is_majority = a.max_cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT;
+            let partial_cov_tie = if is_majority { 0 } else { a.max_cov_query };
+            (
+                core::cmp::Reverse(is_majority),
+                tier,
+                core::cmp::Reverse(partial_cov_tie),
+            )
+        });
+    }
 }
 
 fn reclassify_restored_novelty_top_assembly(
