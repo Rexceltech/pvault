@@ -22,7 +22,14 @@ import torch
 from vep_train.constants import AuxPresenceFlags, MsaDepthTier
 from vep_train.features import ModalityDropoutConfig, TokenBatchConfig
 from vep_train.model_v2 import EVO_V6_MODEL_ARCH, IndependentTowerKind
-from vep_train.pvvep08 import EvoTowerV6Config, Struct3dTowerV4, Struct3dTowerV4Config
+from vep_train.pvvep08 import (
+    EvoTowerV6,
+    EvoTowerV6Config,
+    Struct3dTowerV4,
+    Struct3dTowerV4Config,
+    build_synthetic_evo_v6_sample,
+    collate_evo_v6_packed,
+)
 from vep_train.tests.test_v40_evotower import _write_synthetic_pvvshd04_corpus
 from vep_train.train_v2 import (
     V2TrainConfig,
@@ -181,6 +188,65 @@ class TestTrainV2PreGpuPolish(unittest.TestCase):
             self.assertEqual(ms["doubles"]["num_variants"], 2)
             self.assertIsNotNone(ms["denovo"]["spearman_per_protein_mean"])
             self.assertIsNotNone(ms["doubles"]["spearman_per_protein_mean"])
+
+    def test_evo_v6_packed_compile_zero_recompiles(self) -> None:
+        """Verify EvoTowerV6 packed forward does not specialize on concrete P (pair_e_fwd.shape[0])."""
+        import torch._dynamo as dynamo
+        from torch._dynamo.utils import counters
+
+        torch.manual_seed(41)
+        cfg = EvoTowerV6Config.for_hidden_dim(
+            hidden_dim=32,
+            num_layers=2,
+            k_neighbors=8,
+            j_low_rank=4,
+            hopfield_rank=4,
+            use_blosum_pca4_edge=True,
+        )
+        model = EvoTowerV6(cfg).eval()
+        # Build 5 packed batches with strictly distinct canonical pair counts P (all >= 2 proteins)
+        batches = []
+        p_counts = set()
+        for b_idx, n_prots in enumerate((2, 3, 4, 5, 6)):
+            smps = [
+                build_synthetic_evo_v6_sample(cfg.to_dict(), seed=500 + b_idx * 10 + j)
+                for j in range(n_prots)
+            ]
+            bp = collate_evo_v6_packed(smps, pad_multiple=16)
+            p_counts.add(int(bp["pair_e_fwd"].shape[0]))
+            batches.append(bp)
+        self.assertEqual(len(p_counts), 5, f"Expected 5 distinct P counts, got {p_counts}")
+
+        dynamo.reset()
+        compiled = torch.compile(model, backend="eager", dynamic=True)
+        with torch.no_grad():
+            _ = compiled(batches[0], return_aux=False, materialize_dense_j=False)
+            frames_after_warmup = int(counters["frames"]["total"])
+            graphs_after_warmup = int(counters["stats"]["unique_graphs"])
+
+            for bp in batches[1:]:
+                out_c = compiled(bp, return_aux=False, materialize_dense_j=False)
+                out_e = model(bp, return_aux=False, materialize_dense_j=False)
+                self.assertLess(float(torch.max(torch.abs(out_c.h_i - out_e.h_i)).item()), 1e-5)
+                self.assertLess(float(torch.max(torch.abs(out_c.j_c_p - out_e.j_c_p)).item()), 1e-5)
+
+            frames_final = int(counters["frames"]["total"])
+            graphs_final = int(counters["stats"]["unique_graphs"])
+            graph_breaks = dict(counters["graph_break"])
+
+        self.assertEqual(graph_breaks, {}, f"Unexpected Dynamo graph breaks: {graph_breaks}")
+        self.assertEqual(
+            frames_final,
+            frames_after_warmup,
+            f"Unexpected Dynamo recompiles across packed batches with distinct P: "
+            f"frames {frames_after_warmup} -> {frames_final}",
+        )
+        self.assertEqual(
+            graphs_final,
+            graphs_after_warmup,
+            f"Unexpected new unique graphs across packed batches with distinct P: "
+            f"{graphs_after_warmup} -> {graphs_final}",
+        )
 
 
 if __name__ == "__main__":

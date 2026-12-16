@@ -5763,7 +5763,7 @@ class EvoTowerV4(nn.Module):
         """Computes low-rank centered bilinear `(U_dc [20, r], C_p [P, r, r])` in fp32."""
         with torch.amp.autocast(device_type=e_flat.device.type, enabled=False):
             e32 = e_flat.to(torch.float32)
-            p_cnt = int(pair_e_fwd.shape[0])
+            p_cnt = pair_e_fwd.shape[0]
             u_raw = self.j_u.to(torch.float32)
             u_dc = u_raw - u_raw.mean(dim=0, keepdim=True)
             if p_cnt == 0:
@@ -5771,8 +5771,7 @@ class EvoTowerV4(nn.Module):
                 return u_dc, torch.zeros((0, r, r), device=e_flat.device, dtype=torch.float32)
             e_both = F.embedding(torch.cat([pair_e_fwd, pair_e_rev], dim=0), e32)
             u_both = F.gelu(self.head_j1(e_both))
-            u_fwd = u_both[:p_cnt]
-            u_rev = u_both[p_cnt:]
+            u_fwd, u_rev = u_both.chunk(2, dim=0)
             u_plus = 0.5 * (u_fwd + u_rev)
             c_sym = self.head_c_sym(u_plus)
             c_anti = self.head_c_anti(0.5 * (u_fwd - u_rev)) if self.head_c_anti is not None else None
