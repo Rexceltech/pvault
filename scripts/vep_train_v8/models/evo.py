@@ -387,7 +387,8 @@ class EvoTowerV6(nn.Module):
                 h_i=h_gnn + h_skip, j_ij=j_ij, indel_hmm_logits=self.head_indel_hmm(h32) * rm_f,
                 ins_aa_logits=self.head_ins_aa(h32) * rm_f, h_gnn=h_gnn, h_skip=h_skip,
                 j_u_dc=j_u_dc, j_c_p=j_c_p, j_c_p_unshrunk=j_c_p_un, hopfield_w=hop_w,
-                hopfield_gamma_eff=hop_g, gdca_pair_scale_eff=gdca_sc, is_packed=True,
+                hopfield_gamma_eff=hop_g, hopfield_gamma_raw=self.hopfield_gamma_raw,
+                gdca_pair_scale_eff=gdca_sc, is_packed=True,
             )
 
     def forward_padded(self, batch: EvoV6PaddedBatch, *, materialize_dense_j: bool | None = None) -> TowerOutput:
@@ -451,7 +452,8 @@ class EvoTowerV6(nn.Module):
                 h_i=h_gnn + h_skip, j_ij=j_ij, indel_hmm_logits=self.head_indel_hmm(h32) * rm_f,
                 ins_aa_logits=self.head_ins_aa(h32) * rm_f, h_gnn=h_gnn, h_skip=h_skip,
                 j_ij_unshrunk=j_ij_un, j_u_dc=j_u_dc, j_c_p=j_c_p, j_c_p_unshrunk=j_c_p_un,
-                hopfield_w=hop_w, hopfield_gamma_eff=hop_g, gdca_pair_scale_eff=gdca_sc, is_packed=False,
+                hopfield_w=hop_w, hopfield_gamma_eff=hop_g, hopfield_gamma_raw=self.hopfield_gamma_raw,
+                gdca_pair_scale_eff=gdca_sc, is_packed=False,
             )
 
     def forward(self, batch: EvoV6Batch, *, materialize_dense_j: bool | None = None) -> TowerOutput:

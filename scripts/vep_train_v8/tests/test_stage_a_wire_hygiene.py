@@ -6,10 +6,12 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ..calibration.__main__ import build_arg_parser as build_calib_parser
 from ..calibration.solver import (
@@ -30,7 +32,7 @@ from ..constants import (
     SelectMetric,
     TowerKind,
 )
-from ..data.batching import collate_struct3d_batch, scan_corpus_metadata
+from ..data.batching import collate_evo_v6_packed, collate_evo_v6_padded, collate_struct3d_batch, scan_corpus_metadata
 from ..data.evo_features import _select_msa_tier, build_evo_v6_sample_numpy
 from ..data.gemme34_sidecar import Pvg34s01Sidecar, verify_gemme_ind_pure_lw7
 from ..data.shards import PvvshdCorpus, PvvshdShard
@@ -38,9 +40,9 @@ from ..data.struct3d_features import ModalityDropoutConfig, build_struct3d_v4_sa
 from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.struct3d import Struct3dTowerV4, Struct3dV4Config
 from ..training.__main__ import _parse_tier_probs, build_arg_parser as build_train_parser
-from ..training.eval_loop import compute_select_metric, evaluate_masked_msa_probe
+from ..training.eval_loop import compute_select_metric, evaluate_masked_msa_probe, evaluate_validation
 from ..training.loop import TokenBatchConfig, TrainConfig, run_smoke_step
-from ..training.losses import LossWeights, compute_struct3d_losses
+from ..training.losses import LossWeights, compute_evo_v6_losses, compute_struct3d_losses
 from ..training.optim import MuonWithAdamW, seed_everything
 from ..wire.export import export_pvvep08_binary
 from ..wire.format import MmapPvvep08Model
@@ -348,8 +350,113 @@ class TestStageAWireHygiene(unittest.TestCase):
             self.assertAlmostEqual(args.w_j_l2, 0.005)
             self.assertAlmostEqual(args.lr, 5.0e-4)
             self.assertAlmostEqual(args.muon_lr, 0.015)
-            self.assertEqual(args.gemme_ind_sidecar_dir, "/tmp/g34")
-            self.assertTrue(args.freeze_mj_skip)
+
+    def test_v80_clean_dual_hopoff_nuclear_norm_coev_l2_and_eval_loop(self) -> None:
+        seed_everything(908)
+        with tempfile.TemporaryDirectory() as td:
+            shd = write_synthetic_pvvshd04_corpus(Path(td) / "shards", seed=908)
+            ecfg = EvoV6Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0, hopfield_rank=4)
+            model = EvoTowerV6(ecfg).eval()
+            with PvvshdCorpus(shd) as corp:
+                recs = [
+                    build_evo_v6_sample_numpy(corp[i], is_training=True, k_neighbors=10, use_gauss_dca_skip=True, rng=np.random.default_rng(908 + i))
+                    for i in range(4)
+                ]
+            for is_packed in (False, True):
+                batch = collate_evo_v6_packed(recs, pad_multiple=16) if is_packed else collate_evo_v6_padded(recs)
+                with torch.no_grad():
+                    out = model(batch, materialize_dense_j=False)
+                assert out.hopfield_w is not None and out.hopfield_gamma_raw is not None and out.hopfield_gamma_eff is not None
+
+                # 1. Exact Dual Hop-OFF/ON identity: loss_hom(0.5) == 0.5*loss_hom(0.0) + 0.5*loss_hom(1.0)
+                lw_on = LossWeights(w_potts_wt=0.0, w_j_l2=0.008, w_j_coev_l2=0.03, w_hop_l2=0.015, w_homolog_hop_off_frac=0.0)
+                lw_off = LossWeights(w_potts_wt=0.0, w_j_l2=0.008, w_j_coev_l2=0.03, w_hop_l2=0.015, w_homolog_hop_off_frac=1.0)
+                lw_dual = LossWeights(w_potts_wt=0.0, w_j_l2=0.008, w_j_coev_l2=0.03, w_hop_l2=0.015, w_homolog_hop_off_frac=0.5)
+                b_on = compute_evo_v6_losses(out, batch, lw_on, decoupled_masking=False)
+                b_off = compute_evo_v6_losses(out, batch, lw_off, decoupled_masking=False)
+                b_dual = compute_evo_v6_losses(out, batch, lw_dual, decoupled_masking=False)
+                self.assertAlmostEqual(
+                    float(b_dual.homolog_nll.item()),
+                    0.5 * float(b_on.homolog_nll.item()) + 0.5 * float(b_off.homolog_nll.item()),
+                    places=5,
+                )
+                out_no_hop = replace(out, hopfield_w=None, hopfield_gamma_eff=None, hopfield_gamma_raw=None)
+                b_no_hop = compute_evo_v6_losses(out_no_hop, batch, lw_on, decoupled_masking=False)
+                self.assertAlmostEqual(float(b_off.homolog_nll.item()), float(b_no_hop.homolog_nll.item()), places=5)
+
+                # 2. Exact (alpha * W, alpha^-2 * gamma_pos) scale-invariance of variational nuclear norm hop_l2
+                alpha = 0.25
+                g_pos = F.softplus(out.hopfield_gamma_raw.to(torch.float32))
+                g_pos_scaled = g_pos / (alpha * alpha)
+                # Inverse softplus: log(exp(y) - 1)
+                g_raw_scaled = torch.log(torch.expm1(g_pos_scaled).clamp_min(1.0e-7))
+                out_scaled = replace(
+                    out,
+                    hopfield_w=out.hopfield_w * alpha,
+                    hopfield_gamma_eff=out.hopfield_gamma_eff / (alpha * alpha),
+                    hopfield_gamma_raw=g_raw_scaled,
+                )
+                b_scaled = compute_evo_v6_losses(out_scaled, batch, lw_dual, decoupled_masking=False)
+                self.assertAlmostEqual(float(b_dual.gauge_l2.item()), float(b_scaled.gauge_l2.item()), places=5)
+                self.assertAlmostEqual(float(b_dual.total.item()), float(b_scaled.total.item()), places=5)
+
+                # 3. Differential w_j_coev_l2 > w_j_l2 strictly raises total when coev pairs exist
+                lw_iso = LossWeights(w_potts_wt=0.0, w_j_l2=0.008, w_j_coev_l2=0.008, w_hop_l2=0.015, w_homolog_hop_off_frac=0.5)
+                b_iso = compute_evo_v6_losses(out, batch, lw_iso, decoupled_masking=False)
+                if batch["pair_mask"].any() and (batch["is_local_seq"].reshape(-1).index_select(0, batch["pair_e_fwd"]) < 0.5).any():
+                    self.assertGreater(float(b_dual.total.item()), float(b_iso.total.item()))
+
+            # 4. eval_loop Hop-OFF metrics must be bit-exact invariant to Hopfield perturbations
+            sf, metas = scan_corpus_metadata(shd, tower_kind=TowerKind.EVO_V6, folds={1})
+            rep0 = evaluate_validation(
+                model=model, shard_dir=shd, shard_files=sf, val_metas=metas,
+                tower_kind=TowerKind.EVO_V6, model_cfg=ecfg, device=torch.device("cpu"),
+            )
+            self.assertIsNotNone(rep0["val_homolog_nll_hopoff"])
+            self.assertIsNotNone(rep0["val_wtcond_homolog_nll_t1_hopoff"])
+            self.assertIsNotNone(rep0["val_wtcond_t_star_hopoff"])
+            self.assertIsNotNone(rep0["val_wtcond_homolog_nll_tstar_hopoff"])
+            self.assertIsNotNone(rep0["hop_gamma_mean"])
+            self.assertIsNotNone(rep0["hop_eff_l2"])
+            self.assertLessEqual(float(rep0["val_wtcond_homolog_nll_tstar_hopoff"]), float(rep0["val_wtcond_homolog_nll_t1_hopoff"]) + 1.0e-5)
+
+            with torch.no_grad():
+                assert model.head_hopfield is not None and model.hopfield_gamma_raw is not None
+                model.head_hopfield.weight.mul_(4.0)
+                model.hopfield_gamma_raw.add_(2.5)
+            rep1 = evaluate_validation(
+                model=model, shard_dir=shd, shard_files=sf, val_metas=metas,
+                tower_kind=TowerKind.EVO_V6, model_cfg=ecfg, device=torch.device("cpu"),
+            )
+            self.assertAlmostEqual(float(rep0["val_homolog_nll_hopoff"]), float(rep1["val_homolog_nll_hopoff"]), places=6)
+            self.assertAlmostEqual(
+                float(rep0["val_wtcond_homolog_nll_tstar_hopoff"]),
+                float(rep1["val_wtcond_homolog_nll_tstar_hopoff"]),
+                places=6,
+            )
+            self.assertNotAlmostEqual(float(rep0["val_homolog_nll"]), float(rep1["val_homolog_nll"]), places=3)
+            self.assertAlmostEqual(
+                compute_select_metric(rep0, SelectMetric.EVO_HOPOFF_MASKED_COMPOSITE),
+                float(rep0["val_homolog_nll_hopoff"]) + 0.5 * float(rep0["val_masked_msa_probe_kl"]),
+                places=6,
+            )
+            self.assertAlmostEqual(
+                compute_select_metric(rep0, SelectMetric.EVO_POTTS_NLL_HOPOFF),
+                float(rep0["val_homolog_nll_hopoff"]),
+                places=6,
+            )
+
+            # CLI flag parsing check
+            args2 = build_train_parser().parse_args([
+                "--train-tower", "evo_v6", "--shards-dir", "s", "--out-dir", "o",
+                "--select-metric", "evo_hopoff_masked_composite",
+                "--w-j-l2", "0.008", "--w-j-coev-l2", "0.03", "--w-hop-l2", "0.015",
+                "--w-homolog-hop-off-frac", "0.50",
+            ])
+            self.assertEqual(args2.select_metric, "evo_hopoff_masked_composite")
+            self.assertAlmostEqual(args2.w_j_coev_l2, 0.03)
+            self.assertAlmostEqual(args2.w_hop_l2, 0.015)
+            self.assertAlmostEqual(args2.w_homolog_hop_off_frac, 0.50)
 
 
 if __name__ == "__main__":

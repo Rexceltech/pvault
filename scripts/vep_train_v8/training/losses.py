@@ -43,6 +43,9 @@ class LossWeights:
     w_gauge_l2: float = 1.0e-4
     w_h_l2: float | None = None
     w_j_l2: float | None = None
+    w_j_coev_l2: float | None = None
+    w_hop_l2: float | None = None
+    w_homolog_hop_off_frac: float = 0.0
     w_h_gnn_l2: float = 0.0
     w_unmasked_wt_kl: float = 0.0
     tjet_loss_alpha: float = 1.0
@@ -58,9 +61,14 @@ class LossWeights:
         ):
             if not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"Loss weight {name} must be finite >= 0.0, got {val!r}")
-        for name, opt in (("w_h_l2", self.w_h_l2), ("w_j_l2", self.w_j_l2)):
+        for name, opt in (
+            ("w_h_l2", self.w_h_l2), ("w_j_l2", self.w_j_l2),
+            ("w_j_coev_l2", self.w_j_coev_l2), ("w_hop_l2", self.w_hop_l2),
+        ):
             if opt is not None and (not math.isfinite(opt) or opt < 0.0):
                 raise ValueError(f"Loss weight {name} must be finite >= 0.0, got {opt!r}")
+        if not math.isfinite(self.w_homolog_hop_off_frac) or not (0.0 <= self.w_homolog_hop_off_frac <= 1.0):
+            raise ValueError(f"w_homolog_hop_off_frac must be in [0.0, 1.0], got {self.w_homolog_hop_off_frac!r}")
         if self.wt_label_smoothing >= 1.0:
             raise ValueError(f"wt_label_smoothing must be in [0, 1), got {self.wt_label_smoothing!r}")
 
@@ -71,6 +79,14 @@ class LossWeights:
     @property
     def effective_w_j_l2(self) -> float:
         return float(self.w_gauge_l2 if self.w_j_l2 is None else self.w_j_l2)
+
+    @property
+    def effective_w_j_coev_l2(self) -> float:
+        return float(self.effective_w_j_l2 if self.w_j_coev_l2 is None else self.w_j_coev_l2)
+
+    @property
+    def effective_w_hop_l2(self) -> float:
+        return float(self.effective_w_j_l2 if self.w_hop_l2 is None else self.w_hop_l2)
 
     @classmethod
     def for_tower(cls, tower_kind: TowerKind) -> LossWeights:
@@ -349,6 +365,11 @@ def compute_struct3d_losses(
         return LossBreakdown(total, loss_wt, loss_hom, loss_deep, loss_indel, loss_ins, h_l2 + j_l2, zero)
 
 
+def _homolog_nll_from_cond(cond_hom: Tensor, hom_aa: Tensor, hw: Tensor, h_den: Tensor, zero: Tensor) -> Tensor:
+    true_lp = F.log_softmax(cond_hom, dim=-1).gather(-1, hom_aa.clamp(0, NUM_AA_CHANNELS - 1).unsqueeze(-1)).squeeze(-1)
+    return torch.where(h_den > 0.0, ((-true_lp) * hw).sum() / h_den.clamp_min(1.0), zero)
+
+
 def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: LossWeights, *, decoupled_masking: bool = True) -> LossBreakdown:
     """Exact fp32 unsupervised losses for `EvoTowerV6` (packed or padded; `w_potts_wt == 0.0`)."""
     if weights.w_potts_wt != 0.0:
@@ -374,6 +395,7 @@ def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: Loss
         is_sr = batch["is_superres_tier"].to(device=device, dtype=torch.bool)
         pair_u, pair_v, pair_mask = batch["pair_u"].to(device, dtype=torch.long), batch["pair_v"].to(device, dtype=torch.long), batch["pair_mask"].to(device, dtype=torch.bool)
         gdca_u, gdca_v, gdca_j = batch["gdca_u"].to(device, dtype=torch.long), batch["gdca_v"].to(device, dtype=torch.long), batch["gdca_j"].to(device, dtype=torch.float32)
+        has_hop = outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None
 
         if batch["is_packed"]:
             bid = batch["batch_id"].to(device=device, dtype=torch.long)
@@ -384,10 +406,15 @@ def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: Loss
             kl_view = res_mask & is_mv_n if decoupled_masking else res_mask
             ctx_val = res_mask.unsqueeze(0) & (hom_aa < NUM_AA_CHANNELS)
             hom_val = hom_view.unsqueeze(0) & hom_vp[sbid].transpose(0, 1) & (hom_aa < NUM_AA_CHANNELS)
-            cond_hom = packed_lowrank_and_gdca_cond_logits(
+            cond_off = packed_lowrank_and_gdca_cond_logits(
                 h_i, j_u_dc, j_c_p, pair_u, pair_v, pair_mask, hom_aa, ctx_val,
                 gdca_u=gdca_u, gdca_v=gdca_v, gdca_j=gdca_j, gdca_pair_scale_eff=outputs.gdca_pair_scale_eff,
-                hopfield_w=outputs.hopfield_w, hopfield_gamma_eff=outputs.hopfield_gamma_eff, batch_id=bid, num_proteins=n_prot,
+                hopfield_w=None, hopfield_gamma_eff=None, batch_id=bid, num_proteins=n_prot,
+            )
+            hop_logits = (
+                hopfield_conditional_logits_packed(outputs.hopfield_w, outputs.hopfield_gamma_eff, hom_aa, ctx_val, bid, n_prot)
+                if (has_hop and outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None and n_prot > 0)
+                else None
             )
             hw = hom_val.to(torch.float32) * site_w.unsqueeze(0)
         else:
@@ -396,16 +423,28 @@ def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: Loss
             kl_view = res_mask & is_mv_n if decoupled_masking else res_mask
             ctx_val = res_mask.unsqueeze(1) & (hom_aa < NUM_AA_CHANNELS)
             hom_val = hom_view.unsqueeze(1) & hom_vp.unsqueeze(2) & (hom_aa < NUM_AA_CHANNELS)
-            cond_hom = padded_lowrank_and_gdca_cond_logits(
+            cond_off = padded_lowrank_and_gdca_cond_logits(
                 h_i, j_u_dc, j_c_p, batch["pair_b"].to(device, dtype=torch.long), pair_u, pair_v, pair_mask, hom_aa, ctx_val,
                 gdca_b=batch["gdca_b"].to(device, dtype=torch.long), gdca_u=gdca_u, gdca_v=gdca_v, gdca_j=gdca_j,
-                gdca_pair_scale_eff=outputs.gdca_pair_scale_eff, hopfield_w=outputs.hopfield_w, hopfield_gamma_eff=outputs.hopfield_gamma_eff,
+                gdca_pair_scale_eff=outputs.gdca_pair_scale_eff, hopfield_w=None, hopfield_gamma_eff=None,
+            )
+            hop_logits = (
+                hopfield_conditional_logits_padded(outputs.hopfield_w, outputs.hopfield_gamma_eff, hom_aa, ctx_val)
+                if (has_hop and outputs.hopfield_w is not None and outputs.hopfield_gamma_eff is not None)
+                else None
             )
             hw = hom_val.to(torch.float32) * site_w.unsqueeze(1)
 
-        true_lp = F.log_softmax(cond_hom, dim=-1).gather(-1, hom_aa.clamp(0, NUM_AA_CHANNELS - 1).unsqueeze(-1)).squeeze(-1)
         h_den = hw.sum()
-        loss_hom = torch.where(h_den > 0.0, ((-true_lp) * hw).sum() / h_den.clamp_min(1.0), zero)
+        hop_off_frac = float(weights.w_homolog_hop_off_frac)
+        if hop_logits is None or hop_off_frac >= 1.0:
+            loss_hom = _homolog_nll_from_cond(cond_off, hom_aa, hw, h_den, zero)
+        elif hop_off_frac <= 0.0:
+            loss_hom = _homolog_nll_from_cond(cond_off + hop_logits, hom_aa, hw, h_den, zero)
+        else:
+            loss_hom_on = _homolog_nll_from_cond(cond_off + hop_logits, hom_aa, hw, h_den, zero)
+            loss_hom_off = _homolog_nll_from_cond(cond_off, hom_aa, hw, h_den, zero)
+            loss_hom = (1.0 - hop_off_frac) * loss_hom_on + hop_off_frac * loss_hom_off
 
         lp_h = F.log_softmax(h_i, dim=-1)
         kl_mask = kl_view & batch["deep_msa_valid"].to(device, dtype=torch.bool) & (msa_cm | is_sr_n)
@@ -424,8 +463,30 @@ def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: Loss
         gram = j_u_dc.T @ j_u_dc
         j_frob_sq = torch.einsum("ab,pbc,cd,pda->p", gram, c_reg, gram, c_reg.transpose(-1, -2)) / float(NUM_AA_CHANNELS * NUM_AA_CHANNELS)
         pm_f = pair_mask.to(torch.float32)
-        j_l2 = (j_frob_sq * pm_f).sum() / pm_f.sum().clamp_min(1.0)
-        hop_l2 = ((outputs.hopfield_w.to(torch.float32) ** 2).mean(dim=(-1, -2)) * rm_f).sum() / rm_den if outputs.hopfield_w is not None else zero
+        pm_den = pm_f.sum().clamp_min(1.0)
+        j_l2 = (j_frob_sq * pm_f).sum() / pm_den
+        if weights.w_j_coev_l2 is None or j_frob_sq.numel() == 0:
+            j_l2_weighted = weights.effective_w_j_l2 * j_l2
+        else:
+            is_loc_pair = batch["is_local_seq"].to(device=device).reshape(-1).index_select(0, batch["pair_e_fwd"].to(device=device, dtype=torch.long)) > 0.5
+            w_pair = torch.where(
+                is_loc_pair,
+                j_frob_sq.new_full(j_frob_sq.shape, weights.effective_w_j_l2),
+                j_frob_sq.new_full(j_frob_sq.shape, weights.effective_w_j_coev_l2),
+            )
+            j_l2_weighted = (w_pair * j_frob_sq * pm_f).sum() / pm_den
+
+        if outputs.hopfield_w is not None:
+            w_hop_f = outputs.hopfield_w.to(torch.float32)
+            w_site_r = (w_hop_f * w_hop_f).mean(dim=-2) * rm_f.unsqueeze(-1)
+            w_sq_r = (w_site_r.sum(dim=0) if w_site_r.ndim == 2 else w_site_r.sum(dim=(0, 1))) / rm_den
+            if outputs.hopfield_gamma_raw is not None:
+                # Exact scale-invariant variational nuclear norm: invariant under W -> a*W, gamma -> a^-2*gamma.
+                hop_l2 = (F.softplus(outputs.hopfield_gamma_raw.to(torch.float32)) * w_sq_r).mean()
+            else:
+                hop_l2 = w_sq_r.mean()
+        else:
+            hop_l2 = zero
 
         loss_uwt = (
             _masked_kl(F.softmax(outputs.h_skip.to(torch.float32).detach(), dim=-1), lp_h, hom_view & (aa_u8 < NUM_AA_CHANNELS) & (~msa_cm))
@@ -434,7 +495,8 @@ def compute_evo_v6_losses(outputs: TowerOutput, batch: EvoV6Batch, weights: Loss
         )
         total = (
             weights.w_homolog_nll * loss_hom + weights.w_deep_msa_kl * loss_deep + weights.w_indel_hmm * loss_indel
-            + weights.w_ins_aa * loss_ins + weights.effective_w_h_l2 * h_l2 + weights.effective_w_j_l2 * (j_l2 + hop_l2)
+            + weights.w_ins_aa * loss_ins + weights.effective_w_h_l2 * h_l2 + j_l2_weighted
+            + weights.effective_w_hop_l2 * hop_l2
             + weights.w_h_gnn_l2 * h_gnn_l2 + weights.w_unmasked_wt_kl * loss_uwt
         )
         return LossBreakdown(total, zero, loss_hom, loss_deep, loss_indel, loss_ins, h_l2 + j_l2 + hop_l2, loss_uwt)

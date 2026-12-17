@@ -98,6 +98,8 @@ class SelectMetric(StrEnum):
     STRUCT3D_WT_NLL = "struct3d_wt_nll"
     EVO_MASKED_COMPOSITE = "evo_masked_composite"
     EVO_POTTS_NLL = "evo_potts_nll"
+    EVO_HOPOFF_MASKED_COMPOSITE = "evo_hopoff_masked_composite"
+    EVO_POTTS_NLL_HOPOFF = "evo_potts_nll_hopoff"
 
 
 class CalibTargetMode(StrEnum):

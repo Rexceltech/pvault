@@ -41,6 +41,7 @@ class TowerOutput:
     j_c_p_unshrunk: Tensor | None = None
     hopfield_w: Tensor | None = None
     hopfield_gamma_eff: Tensor | None = None
+    hopfield_gamma_raw: Tensor | None = None
     gdca_pair_scale_eff: Tensor | None = None
     is_packed: bool = False
 

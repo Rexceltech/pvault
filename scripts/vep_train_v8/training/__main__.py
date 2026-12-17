@@ -60,7 +60,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dev-pvvshd-dir", default=None)
     p.add_argument("--dev-eval-epochs", "--diag-epochs", dest="dev_eval_epochs", default="")
     p.add_argument("--save-snapshot-epochs", default="")
-    p.add_argument("--select-metric", default=None, choices=("struct3d_wt_nll", "evo_masked_composite", "evo_potts_nll"))
+    p.add_argument(
+        "--select-metric",
+        default=None,
+        choices=(
+            "struct3d_wt_nll",
+            "evo_masked_composite",
+            "evo_potts_nll",
+            "evo_hopoff_masked_composite",
+            "evo_potts_nll_hopoff",
+        ),
+    )
     p.add_argument("--max-tokens", type=int, default=16_384)
     p.add_argument("--max-batch-size", type=int, default=32)
     p.add_argument("--eval-max-tokens", type=int, default=16_384)
@@ -139,6 +149,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--w-gauge-l2", type=float, default=None)
     p.add_argument("--w-h-l2", type=float, default=None)
     p.add_argument("--w-j-l2", type=float, default=None)
+    p.add_argument("--w-j-coev-l2", type=float, default=None)
+    p.add_argument("--w-hop-l2", type=float, default=None)
+    p.add_argument("--w-homolog-hop-off-frac", type=float, default=None)
     p.add_argument("--w-h-gnn-l2", type=float, default=None)
     p.add_argument("--w-unmasked-wt-kl", type=float, default=None)
     p.add_argument("--tjet-loss-alpha", type=float, default=None)
@@ -187,6 +200,13 @@ def main(argv: list[str] | None = None) -> None:
         w_gauge_l2=(base_lw.w_gauge_l2 if args.w_gauge_l2 is None else float(args.w_gauge_l2)),
         w_h_l2=(base_lw.w_h_l2 if args.w_h_l2 is None else float(args.w_h_l2)),
         w_j_l2=(base_lw.w_j_l2 if args.w_j_l2 is None else float(args.w_j_l2)),
+        w_j_coev_l2=(base_lw.w_j_coev_l2 if args.w_j_coev_l2 is None else float(args.w_j_coev_l2)),
+        w_hop_l2=(base_lw.w_hop_l2 if args.w_hop_l2 is None else float(args.w_hop_l2)),
+        w_homolog_hop_off_frac=(
+            base_lw.w_homolog_hop_off_frac
+            if args.w_homolog_hop_off_frac is None
+            else float(args.w_homolog_hop_off_frac)
+        ),
         w_h_gnn_l2=(base_lw.w_h_gnn_l2 if args.w_h_gnn_l2 is None else float(args.w_h_gnn_l2)),
         w_unmasked_wt_kl=(base_lw.w_unmasked_wt_kl if args.w_unmasked_wt_kl is None else float(args.w_unmasked_wt_kl)),
         tjet_loss_alpha=(base_lw.tjet_loss_alpha if args.tjet_loss_alpha is None else float(args.tjet_loss_alpha)),

@@ -564,6 +564,12 @@ def train_model(
             ]
             if val_metric is not None:
                 parts.append(f"val_{select_metric.value}={val_metric:.4f}{'*' if is_best else ''}")
+            if val_report is not None and val_report.get("val_wtcond_homolog_nll_tstar_hopoff") is not None:
+                wt_nll_s = float(val_report["val_wtcond_homolog_nll_tstar_hopoff"])
+                wt_t_s = float(val_report["val_wtcond_t_star_hopoff"])
+                hg_s = val_report.get("hop_gamma_mean")
+                hg_txt = f",hg={float(hg_s):.3f}" if hg_s is not None else ""
+                parts.append(f"hopoff[wt_nll*={wt_nll_s:.4f},T*={wt_t_s:.2f}{hg_txt}]")
             if "phys_skip_weights" in row:
                 pw = row["phys_skip_weights"]
                 parts.append(
