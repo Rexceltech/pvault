@@ -224,11 +224,11 @@ fn inspect_header_line(
                 && !contains_ascii_ci(trimmed, "NOT APPLICABLE")
             {
                 sig.experimental = true;
-            } else if raw_line.starts_with("HEADER") && raw_line.len() >= 66 {
-                let id_col = raw_line[62..66].trim();
-                if is_canonical_4char_pdb_code(id_col) {
-                    sig.experimental = true;
-                }
+            } else if raw_line.starts_with("HEADER")
+                && let Some(id_col) = raw_line.get(62..66).map(str::trim)
+                && is_canonical_4char_pdb_code(id_col)
+            {
+                sig.experimental = true;
             }
         }
         StructureInputFormat::Mmcif => {
@@ -834,5 +834,21 @@ mod tests {
             err.to_string().contains("MAX_INLINE_STRUCTURE_CHAINS"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn header_line_with_multibyte_utf8_at_col62_does_not_panic() {
+        // Place multi-byte UTF-8 characters so byte offset 62 lands inside a code point ('β' is 2 bytes, 'Å' is 2 bytes).
+        let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQLR";
+        let header = format!(
+            "HEADER    {}βββÅÅÅééé\n",
+            "X".repeat(51) // "HEADER    " (10) + 51 'X' = 61 bytes; next char 'β' spans bytes 61..63 -> byte 62 is non-boundary!
+        );
+        assert!(header.len() >= 66);
+        assert!(!header.is_char_boundary(62));
+        let pdb = render_synthetic_pdb(&header, &[('A', seq, vec![0.0; seq.len()])]);
+        let parsed = parse_inline_structure_chains(&pdb, Some("utf8_hdr.pdb")).expect("no panic");
+        assert_eq!(parsed.chains.len(), 1);
+        assert_eq!(parsed.chains[0].chain_label, "A");
     }
 }
