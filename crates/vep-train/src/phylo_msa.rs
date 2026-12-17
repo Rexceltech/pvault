@@ -863,7 +863,7 @@ fn permute_pool_deterministically(
     }
 }
 
-fn build_dedup_tier_schedule(
+pub(crate) fn build_dedup_tier_schedule(
     n_rows: usize,
     full_cap: usize,
 ) -> (Vec<usize>, [u8; NUM_DEPTH_TIERS]) {

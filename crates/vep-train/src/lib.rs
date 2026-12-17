@@ -19,6 +19,7 @@
 pub mod candidate_select;
 pub mod extract_targets;
 pub mod folds;
+pub mod gemme34_sidecar;
 pub mod phylo_msa;
 pub mod shard_io;
 pub mod struct_aux;

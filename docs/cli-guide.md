@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **21 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `score-dms`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **22 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, `extract-gemme34-sidecar`, and `score-dms`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -277,4 +277,4 @@ pvault score-dms \
   --out-dir scores_vault_msa_only/
 ```
 
-For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, and `extract-vep-targets`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
+For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `extract-gemme34-sidecar`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

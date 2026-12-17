@@ -5,9 +5,10 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_topo_train, cmd_extract_vep_targets,
-    cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup,
-    cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms, cmd_train_3di,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
+    cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms,
+    cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1447,6 +1448,52 @@ pub(crate) struct ExtractVepTargetsArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct ExtractGemme34SidecarArgs {
+    /// Directory containing parent `PVVSHD04` `*.pvvshd` shards
+    #[arg(long)]
+    pub(crate) shards_dir: PathBuf,
+    /// Output directory where `<shard_stem>.gemme34` (`PVG34S01`) sidecars are written atomically
+    #[arg(long)]
+    pub(crate) out_dir: PathBuf,
+    /// Primary `UniRef30` `.pvault` path (`data/uniref30_2601.pvault`)
+    #[arg(long, alias = "u30-vault")]
+    pub(crate) uniref30_vault: PathBuf,
+    /// Optional explicit `UniRef30` `.p3djoin` path (defaults to `<uniref30-vault>.p3djoin`)
+    #[arg(long, alias = "u30-p3djoin")]
+    pub(crate) uniref30_p3djoin: Option<PathBuf>,
+    /// `Pfam-A` `.pvault` path (`data/pfam_a.pvault`)
+    #[arg(long)]
+    pub(crate) pfam_vault: PathBuf,
+    /// Optional explicit `Pfam-A` `.p3djoin` path (defaults to `<pfam-vault>.p3djoin`)
+    #[arg(long)]
+    pub(crate) pfam_p3djoin: Option<PathBuf>,
+    /// Optional explicit `Pfam-A` `.pdom` domain architecture sidecar path (verified against `--pfam-vault`)
+    #[arg(long)]
+    pub(crate) pfam_pdom: Option<PathBuf>,
+    /// Structural `.p3d` vault path (`data/structures.p3d`)
+    #[arg(long)]
+    pub(crate) p3d_vault: PathBuf,
+    /// Optional repeatable shard filename filter (e.g., `--shard shard_000.pvvshd`)
+    #[arg(long = "shard")]
+    pub(crate) shard_filter: Vec<String>,
+    /// Optional targets TSV (`accession\tseq\tp3d_hint\tuniprot_ac\ttax_id`) for `extract-vep-targets` shards
+    #[arg(long)]
+    pub(crate) targets_tsv: Option<PathBuf>,
+    /// Additionally assert bit-exact `recon_ind34_f16 == shard_sec34_f16` (for post-Wave-C shards)
+    #[arg(long)]
+    pub(crate) verify_against_shard_sec34: bool,
+    /// Skip shards whose `<out-dir>/<shard_stem>.gemme34` already exists and passes CRC-32C validation
+    #[arg(long)]
+    pub(crate) skip_existing: bool,
+    /// Worker thread count for parallel per-record reconstruction (default `8`)
+    #[arg(long, default_value_t = 8)]
+    pub(crate) threads: usize,
+    /// Emit structured JSON verification report to stdout
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1501,6 +1548,12 @@ enum Commands {
     /// Extract a 64B-aligned `PVVSHD01` multimodal shard for an explicit list of target proteins (`--targets-tsv`)
     #[command(name = "extract-vep-targets", visible_alias = "extract_vep_targets")]
     ExtractVepTargets(ExtractVepTargetsArgs),
+    /// Generate fail-closed bit-exact pure-`LW-I-7` `#34` (`PVG34S01`) companion sidecars for `PVVSHD04` shards
+    #[command(
+        name = "extract-gemme34-sidecar",
+        visible_alias = "extract_gemme34_sidecar"
+    )]
+    ExtractGemme34Sidecar(ExtractGemme34SidecarArgs),
     /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
     #[command(name = "score-dms", visible_alias = "score_dms")]
     ScoreDms(ScoreDmsArgs),
@@ -1555,6 +1608,7 @@ fn main() -> anyhow::Result<()> {
         Commands::ExtractTopoTrain(ref args) => cmd_extract_topo_train(args),
         Commands::ExtractVepTrain(ref args) => cmd_extract_vep_train(args),
         Commands::ExtractVepTargets(ref args) => cmd_extract_vep_targets(args),
+        Commands::ExtractGemme34Sidecar(ref args) => cmd_extract_gemme34_sidecar(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, model_overrides),
     }
 }

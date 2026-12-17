@@ -279,6 +279,36 @@ fn test_extract_vep_train_cli_flags() {
 }
 
 #[test]
+fn test_extract_gemme34_sidecar_cli_parse() {
+    let g34_parsed = Cli::try_parse_from([
+        "pvault",
+        "extract-gemme34-sidecar",
+        "--shards-dir",
+        "shards_v4",
+        "--out-dir",
+        "sidecars_g34",
+        "--uniref30-vault",
+        "uniref30.pvault",
+        "--pfam-vault",
+        "pfam_a.pvault",
+        "--p3d-vault",
+        "structures.p3d",
+        "--verify-against-shard-sec34",
+        "--threads",
+        "8",
+        "--json",
+    ]);
+    match g34_parsed.map(|c| c.command) {
+        Ok(Commands::ExtractGemme34Sidecar(args)) => {
+            assert!(args.verify_against_shard_sec34);
+            assert_eq!(args.threads, 8);
+            assert!(args.json);
+        }
+        other => panic!("expected ExtractGemme34Sidecar subcommand, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_all_cli_subcommands_documented_in_oss_docs() {
     use clap::CommandFactory;
     let cli_guide = include_str!("../../../docs/cli-guide.md");
@@ -298,7 +328,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 21, "Expected 21 canonical pvault CLI subcommands");
+    assert_eq!(count, 22, "Expected 22 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",

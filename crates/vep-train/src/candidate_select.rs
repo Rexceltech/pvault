@@ -869,7 +869,7 @@ fn is_disorder_enriched(seq: &[Residue]) -> bool {
     dp.saturating_mul(100) >= seq.len().saturating_mul(44)
 }
 
-fn resolve_p3d_uniprot_stem(
+pub(crate) fn resolve_p3d_uniprot_stem(
     p3d_reader: &StructureVaultReader<LocalP3dMmapStorage>,
     cid: P3dChainId,
     is_afdb: bool,
@@ -1110,7 +1110,9 @@ fn enrich_pfam_1_to_n(
     Ok(())
 }
 
-fn build_pfam_cluster_to_fam_lut(pfam_reader: &VaultReader<LocalMmapStorage>) -> Vec<u32> {
+pub(crate) fn build_pfam_cluster_to_fam_lut(
+    pfam_reader: &VaultReader<LocalMmapStorage>,
+) -> Vec<u32> {
     let pfam_view = pfam_reader.index_view();
     let num_pfam_clusters = usize::try_from(pfam_view.header().num_clusters).unwrap_or(0);
     let mut cid_to_fam = vec![0u32; num_pfam_clusters];
@@ -1285,7 +1287,7 @@ fn probe_pfam_pdom_fallback(
     }
 }
 
-fn extract_pfam_fam_from_vault_acc(acc: &str) -> Option<u32> {
+pub(crate) fn extract_pfam_fam_from_vault_acc(acc: &str) -> Option<u32> {
     if let Some(id) = parse_pfam_fam_id(acc) {
         return Some(id);
     }

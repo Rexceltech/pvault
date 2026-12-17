@@ -1,13 +1,53 @@
 //! CLI subcommand handler for `pvault extract-vep-train`.
 
-use crate::{ExtractVepTargetsArgs, ExtractVepTrainArgs};
+use crate::{ExtractGemme34SidecarArgs, ExtractVepTargetsArgs, ExtractVepTrainArgs};
 use pvault_vep_train::candidate_select::CorpusSelectionBudgets;
 use pvault_vep_train::extract_targets::{
     VepExtractTargetsConfig, run_vep_extract_targets_pipeline,
 };
+use pvault_vep_train::gemme34_sidecar::{Gemme34SidecarConfig, run_gemme34_sidecar_pipeline};
 use pvault_vep_train::shard_io::VepTrainManifest;
 use pvault_vep_train::types::FoldSplitPolicy;
 use pvault_vep_train::{VepExtractConfig, run_vep_extract_pipeline};
+
+pub(crate) fn cmd_extract_gemme34_sidecar(args: &ExtractGemme34SidecarArgs) -> anyhow::Result<()> {
+    let cfg = Gemme34SidecarConfig {
+        shards_dir: &args.shards_dir,
+        out_dir: &args.out_dir,
+        uniref30_vault: &args.uniref30_vault,
+        uniref30_p3djoin: args.uniref30_p3djoin.as_deref(),
+        pfam_vault: &args.pfam_vault,
+        pfam_p3djoin: args.pfam_p3djoin.as_deref(),
+        pfam_pdom: args.pfam_pdom.as_deref(),
+        p3d_vault: &args.p3d_vault,
+        shard_filter: &args.shard_filter,
+        targets_tsv: args.targets_tsv.as_deref(),
+        verify_against_shard_sec34: args.verify_against_shard_sec34,
+        skip_existing: args.skip_existing,
+        threads: args.threads,
+    };
+    let report = run_gemme34_sidecar_pipeline(&cfg)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Generated {} PVG34S01 sidecars (skipped_existing={}, records={}, msa_records={}, tier_res={}, b4_mismatches={}, sec34_mismatches={:?}, max_intra_lw7_spread={:.6}) in {:.2}s ({:.1} rec/s, {:.1} msa_rec/s) -> {}",
+            report.shards_processed,
+            report.shards_skipped_existing,
+            report.total_records,
+            report.total_msa_records,
+            report.total_tier_res,
+            report.total_b4_mismatched_bits,
+            report.total_sec34_mismatched_bits,
+            report.max_intra_lw7_spread,
+            report.elapsed_secs,
+            report.records_per_sec,
+            report.msa_records_per_sec,
+            args.out_dir.display()
+        );
+    }
+    Ok(())
+}
 
 pub(crate) fn cmd_extract_vep_targets(args: &ExtractVepTargetsArgs) -> anyhow::Result<()> {
     if args.max_shard_mb == 0 {
