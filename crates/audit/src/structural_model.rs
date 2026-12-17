@@ -1040,7 +1040,10 @@ pub(crate) fn is_p3d_chain_heteromeric_assembly1<S: VaultStorage>(
 ) -> bool {
     p3d_reader.is_some_and(|reader| {
         let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            p3d.resolved_3d.source;
+            p3d.resolved_3d.source
+        else {
+            return false;
+        };
         reader
             .index_view()
             .soa_3d()
@@ -2524,9 +2527,7 @@ fn composite_dominates_primary_40_to_84(
     {
         return true;
     }
-    let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-        chain_id: primary_cid,
-    } = primary.resolved_3d.source;
+    let primary_cid_opt = primary.p3d_chain_id();
     let primary_total_mapped = (0..construct_residues.len())
         .filter(|&q0| primary_proj.construct_to_atom_usize(q0).is_some())
         .count();
@@ -2548,14 +2549,17 @@ fn composite_dominates_primary_40_to_84(
             construct_residues,
             &dom.residue_map,
         );
-        let prim_key = pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
+        let prim_base = pvault_query::service::structure3d::TemplateRankKey::from_precomputed_3d(
             primary,
             prim_cov.pct_id_1d(),
             u16::try_from(prim_cov.mapped).unwrap_or(u16::MAX),
             prim_cov.effective_cov_pct(),
             primary_cov_target_pct,
-        )
-        .with_optional_ranking_policy(primary_cid, policy);
+        );
+        let prim_key = match primary_cid_opt {
+            Some(primary_cid) => prim_base.with_optional_ranking_policy(primary_cid, policy),
+            None => prim_base,
+        };
         match cand_key.cmp(&prim_key) {
             std::cmp::Ordering::Greater => return false,
             std::cmp::Ordering::Less => strictly_better = true,

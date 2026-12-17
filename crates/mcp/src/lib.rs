@@ -86,6 +86,8 @@ pub struct McpServer<S: VaultStorage> {
     pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
     pub(crate) artifact_transport: ArtifactTransport,
+    pub(crate) staged_structure_resolver:
+        Option<Arc<dyn pvault_query::service::StagedStructureResolver>>,
     pub(crate) handles: ResultSetStore,
     pub(crate) audit_handles: AuditReportStore,
     pub(crate) artifact_handles: TextArtifactStore,
@@ -125,11 +127,48 @@ impl<S: VaultStorage> McpServer<S> {
             domain_vaults,
             catalog,
             artifact_transport: ArtifactTransport::LocalFilesystem,
+            staged_structure_resolver: None,
             handles: ResultSetStore::new(),
             audit_handles: AuditReportStore::new(),
             artifact_handles: TextArtifactStore::new(),
             audit_handle_policy: AuditHandlePolicy::Enabled,
         }
+    }
+
+    /// Attaches an optional tenant-scoped [`pvault_query::service::StagedStructureResolver`]
+    /// for resolving `@s_<16-hex>[#<chain>]` staged 3D structure handles over Remote HTTP MCP
+    /// without upward dependencies on HTTP host crates (`INV-SPLIT-DAG-1`, `INV-STAGED-STRUCT-TENANT-BOUND-4`).
+    #[must_use]
+    pub fn with_staged_structure_resolver(
+        mut self,
+        resolver: Arc<dyn pvault_query::service::StagedStructureResolver>,
+    ) -> Self {
+        self.staged_structure_resolver = Some(resolver);
+        self
+    }
+
+    /// Resolves a structure argument (`pvault_search_homologs.query` in `structural_3di` mode or
+    /// `pvault_evaluate_construct.parent`) according to transport policy:
+    /// - `LocalStdio`: reads local `.pdb`/`.cif`/`.mmcif`/`.ent[.gz][#<chain>]` files bounded by
+    ///   `MAX_INLINE_STRUCTURE_BYTES` (`4 MiB`).
+    /// - `RemoteHttp`: rejects local filesystem paths pre-dispatch (`0` host filesystem I/O) with
+    ///   an actionable hint pointing to inline coordinates or `POST /api/v1/structures/stage`.
+    pub(crate) fn resolve_mcp_structure_input<'a>(
+        &self,
+        raw: &'a str,
+        field_name: &str,
+    ) -> anyhow::Result<(std::borrow::Cow<'a, str>, Option<String>)> {
+        let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw);
+        if pvault_query::service::looks_like_local_structure_path(trimmed) {
+            if self.is_remote_http_transport() {
+                anyhow::bail!(
+                    "Local structure file path '{trimmed}' in '{field_name}' is not accessible over remote HTTP MCP; pass inline .pdb/.cif coordinate text or stage the structure via POST /api/v1/structures/stage and pass the returned '@s_<16-hex>[#<chain>]' handle"
+                );
+            }
+            let loaded = pvault_query::service::read_local_structure_file_bounded(trimmed)?;
+            return Ok((std::borrow::Cow::Owned(loaded.text), loaded.chain_suffix));
+        }
+        Ok((std::borrow::Cow::Borrowed(trimmed), None))
     }
 
     /// Sets the active default vault or group identifier (`None` or `"default"` routes to this identifier).

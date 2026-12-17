@@ -103,6 +103,33 @@ fn validate_cli_audit_bounds(args: &crate::AuditArgs) -> anyhow::Result<usize> {
     Ok(max_active_cols)
 }
 
+fn resolve_cli_audit_parent_and_chain(
+    args: &crate::AuditArgs,
+) -> anyhow::Result<(Option<std::borrow::Cow<'_, str>>, Option<String>)> {
+    let Some(raw_p) = args
+        .parent
+        .as_deref()
+        .map(pvault_core::epistasis::trim_bom_and_whitespace)
+        .filter(|s| !s.is_empty())
+    else {
+        let merged =
+            pvault_query::service::merge_chain_selectors(args.parent_chain.as_deref(), None)?;
+        return Ok((None, merged.map(str::to_owned)));
+    };
+    let (parent_cow, loaded_chain) =
+        if pvault_query::service::looks_like_local_structure_path(raw_p) {
+            let loaded = pvault_query::service::read_local_structure_file_bounded(raw_p)?;
+            (std::borrow::Cow::Owned(loaded.text), loaded.chain_suffix)
+        } else {
+            (std::borrow::Cow::Borrowed(raw_p), None)
+        };
+    let merged = pvault_query::service::merge_chain_selectors(
+        args.parent_chain.as_deref(),
+        loaded_chain.as_deref(),
+    )?;
+    Ok((Some(parent_cow), merged.map(str::to_owned)))
+}
+
 pub(super) fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     overrides: CliModelOverrides<'_>,
@@ -131,11 +158,9 @@ pub(super) fn build_cli_audit_report_and_json(
         None => None,
     };
     let explicit_cid = resolve_cli_audit_explicit_cluster(args, &service)?;
-    let parent_opt = args
-        .parent
-        .as_deref()
-        .map(pvault_core::epistasis::trim_bom_and_whitespace)
-        .filter(|s| !s.is_empty());
+    let (parent_cow, parent_chain_owned) = resolve_cli_audit_parent_and_chain(args)?;
+    let parent_opt = parent_cow.as_deref();
+    let parent_chain_opt = parent_chain_owned.as_deref();
     // SYN-5: Fail fast only when NO target argument was supplied; explicit empty/whitespace
     // `--construct-seq ""` or `--fasta <empty>` flows into `audit_construct` to emit canonical
     // structured JSON (`status: "error"`, `EMPTY_SEQUENCE`).
@@ -177,6 +202,8 @@ pub(super) fn build_cli_audit_report_and_json(
         vault_name: sanitized_vault.as_deref(),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
         parent: parent_opt,
+        parent_chain: parent_chain_opt,
+        staged_structure_resolver: None,
         candidate_seqs: None,
         intent: args.intent.into(),
         host: args.host.map(Into::into),
@@ -1403,6 +1430,7 @@ mod tests {
             cluster_id: None,
             family: None,
             parent: None,
+            parent_chain: None,
             construct_seq: None,
             fasta: None,
             intent: crate::CliCompartmentIntent::Cytosolic,

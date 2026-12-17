@@ -16,6 +16,7 @@ mod dto;
 mod fasta_input;
 mod linkers_orthologs;
 mod multimer;
+mod parent_input;
 mod projection;
 mod search_seed;
 mod sibling_assembly;
@@ -60,6 +61,7 @@ pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
     parse_audit_chains_tolerant_with_dna,
 };
+pub use parent_input::ParentInputKind;
 pub use pvault_core::biophysics::ConstructCompartmentIntent;
 pub use pvault_core::types::CofactorClass;
 pub use search_seed::ClusterPin;
@@ -470,6 +472,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn resolve_explicit_parent_chains(
         self,
         query: &ConstructAuditQuery<'_>,
+        query_chains: &[ParsedFastaChain],
     ) -> anyhow::Result<Vec<ResolvedParentChain>> {
         let Some(raw) = query
             .parent
@@ -478,33 +481,74 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         else {
             return Ok(Vec::new());
         };
-        // (a) FASTA record(s)
-        if raw.starts_with('>') {
-            return parse_fasta_parent_chains(raw);
-        }
-        let is_single_token = !raw.contains(':') && !raw.bytes().any(|b| b.is_ascii_whitespace());
-        if is_single_token {
-            // (b) Vault accession (exact then stem, honoring tenant mask)
-            if let Some(vault_parent) =
-                self.resolve_single_token_vault_parent(raw, query.candidate_seqs)?
-            {
-                return Ok(vec![vault_parent]);
+        match parent_input::ParentInputKind::classify(raw) {
+            parent_input::ParentInputKind::StagedHandle(raw_handle) => {
+                let parsed_ref = parent_input::parse_parent_staged_handle(raw_handle)?;
+                let effective_chain = pvault_query::service::merge_chain_selectors(
+                    query.parent_chain,
+                    parsed_ref.chain,
+                )?;
+                let resolver = query.staged_structure_resolver.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Staged parent structure handle '{}' cannot be resolved because no StagedStructureResolver is attached in this execution mode",
+                        parsed_ref.handle
+                    )
+                })?;
+                let bundle = resolver.resolve_staged_structure(parsed_ref.handle)?;
+                parent_input::select_staged_structure_parent_chains(
+                    &bundle,
+                    effective_chain,
+                    query_chains,
+                )
             }
-            // (c) `.p3d` canonical / single-entity chain resolution
-            if let Some(p3d_parent) = self.resolve_single_token_p3d_parent(raw)? {
-                return Ok(vec![p3d_parent]);
+            parent_input::ParentInputKind::InlineStructureText(inline_text) => {
+                let clean_chain =
+                    pvault_query::service::merge_chain_selectors(query.parent_chain, None)?;
+                let parsed =
+                    pvault_3d::pdb_ingest::parse_inline_structure_chains(inline_text, None)?;
+                parent_input::select_inline_structure_parent_chains(
+                    &parsed,
+                    clean_chain,
+                    query_chains,
+                )
+            }
+            parent_input::ParentInputKind::InlineFasta(fasta_text) => {
+                parse_fasta_parent_chains(fasta_text)
+            }
+            parent_input::ParentInputKind::LocalStructurePath { path, .. } => {
+                anyhow::bail!(
+                    "Local structure file path '{path}' cannot be read directly in remote/engine audit mode; pass inline .pdb/.cif coordinate text, stage via POST /api/v1/structures/stage -> '@s_<16-hex>', or if you meant a .p3d archive accession pass e.g. '1QYS_A'"
+                )
+            }
+            parent_input::ParentInputKind::SingleTokenAccession(token) => {
+                if let Some(vault_parent) =
+                    self.resolve_single_token_vault_parent(token, query.candidate_seqs)?
+                {
+                    return Ok(vec![vault_parent]);
+                }
+                if let Some(p3d_parent) = self.resolve_single_token_p3d_parent(token)? {
+                    return Ok(vec![p3d_parent]);
+                }
+                if let Some(parsed) = try_parse_raw_aa_parent_chains(token) {
+                    return parsed;
+                }
+                let preview: String = token.chars().take(48).collect();
+                anyhow::bail!(
+                    "Could not resolve parent '{preview}': accession not found in vault or .p3d and not a valid bare canonical 20-AA sequence (supply a valid vault/.p3d accession, inline .pdb/.cif coordinates, '@s_<16-hex>' staged handle, '>header\\nSEQUENCE' FASTA, or a >= {} aa canonical 20-AA sequence <= {MAX_AUDIT_RESIDUES} aa)",
+                    stage0::MIN_BARE_RAW_PARENT_AA_LEN
+                )
+            }
+            parent_input::ParentInputKind::BareRawSequence(raw_seq) => {
+                if let Some(parsed) = try_parse_raw_aa_parent_chains(raw_seq) {
+                    return parsed;
+                }
+                let preview: String = raw_seq.chars().take(48).collect();
+                anyhow::bail!(
+                    "Could not resolve parent '{preview}': not a valid bare canonical 20-AA sequence (supply a valid vault/.p3d accession, inline .pdb/.cif coordinates, '@s_<16-hex>' staged handle, '>header\\nSEQUENCE' FASTA, or a >= {} aa canonical 20-AA sequence <= {MAX_AUDIT_RESIDUES} aa)",
+                    stage0::MIN_BARE_RAW_PARENT_AA_LEN
+                )
             }
         }
-        // (d) Raw strictly canonical 20-AA sequence (>= 25 aa per chain)
-        if let Some(parsed) = try_parse_raw_aa_parent_chains(raw) {
-            return parsed;
-        }
-        // (e) Fail closed with actionable accession-not-found error
-        let preview: String = raw.chars().take(48).collect();
-        anyhow::bail!(
-            "Could not resolve parent '{preview}': accession not found in vault or .p3d and not a valid bare canonical 20-AA sequence (supply a valid vault/.p3d accession, '>header\\nSEQUENCE' FASTA, 'sequence=', or a >= {} aa canonical 20-AA sequence <= {MAX_AUDIT_RESIDUES} aa)",
-            stage0::MIN_BARE_RAW_PARENT_AA_LEN
-        )
     }
 
     fn resolve_validated_avoid_enzymes(
@@ -669,15 +713,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> anyhow::Result<ConstructAuditReportDto> {
         validate_audit_request_stage0(query)?;
         let sanitized_vault = query.vault_name.and_then(VaultLabel::sanitize);
-        let raw_parents = self.resolve_explicit_parent_chains(query)?;
         let raw_is_empty = trim_bom_and_whitespace(query.fasta_or_seq).is_empty();
         let avoid_enzymes = Self::resolve_validated_avoid_enzymes(query)?;
         let mut parsed = pre_parsed.unwrap_or_else(|| Self::parse_chains_for_audit(query));
         // INV-W14B-DNA-FAIL-CLOSED-6: Abort immediately on any explicit-DNA Stage-0 rejection
-        // STRICTLY BEFORE `materialize_query_mutations` and `seed_or_bail_on_empty_chains`.
+        // STRICTLY BEFORE parent matching, `materialize_query_mutations`, and `seed_or_bail_on_empty_chains`.
         if let Some(ref dna_err) = parsed.dna_fail_closed_error {
             anyhow::bail!("{dna_err}");
         }
+        let raw_parents = self.resolve_explicit_parent_chains(query, &parsed.chains)?;
         let mut cluster_pin =
             self.resolve_initial_cluster_pin(query.cluster_selector, initial_pin)?;
 

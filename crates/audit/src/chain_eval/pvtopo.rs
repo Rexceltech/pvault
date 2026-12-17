@@ -1229,7 +1229,8 @@ fn resolve_spine_afdb_3d_features<S: VaultStorage>(
             .is_some_and(is_pvtopo_eligible_afdb_source);
         if is_afdb
             && candidate.atoms0.len() == cargo.len()
-            && let Ok(chain) = p3d.load_chain(candidate.chain_id())
+            && let Some(cid) = candidate.p3d_chain_id()
+            && let Ok(chain) = p3d.load_chain(cid)
             && let Some(feats) =
                 extract_pvtopo_afdb_3d_features_from_chain(&chain, &candidate.atoms0, cargo)
         {
@@ -1254,10 +1255,12 @@ fn resolve_spine_afdb_3d_features<S: VaultStorage>(
     // `PV3DREF1` `chain_ref_segments` (`O(1)` slice lookup) so exact WT and 1-point mutants
     // resolve identical `>= 99%`-ID AFDB 3D features even when `exact_seq_id` is absent or
     // non-centroid in a 50%-ID cluster (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
-    if let Some(p3d_hit) = primary_3d {
+    if let Some(p3d_hit) = primary_3d
+        && let Some(cid) = p3d_hit.p3d_chain_id()
+    {
         let view = p3d.index_view();
         if view.has_ref_seq_sub_arena() {
-            for seg in view.chain_ref_segments(p3d_hit.chain_id()) {
+            for seg in view.chain_ref_segments(cid) {
                 push_acc(seg.ref_accession_str());
             }
         }

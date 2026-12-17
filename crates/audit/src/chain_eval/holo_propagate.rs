@@ -1092,7 +1092,9 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
 ) -> Vec<RebasedLigandContactEntry<'a>> {
     use pvault_query::service::discovery::P3dChainSliceFrame;
 
-    let chain_id = p3d.chain_id();
+    let Some(chain_id) = p3d.p3d_chain_id() else {
+        return Vec::new();
+    };
     let atoms_len = p3d.atoms0.len();
     let (is_subrange, slice_start) = match p3d.slice_frame() {
         P3dChainSliceFrame::FullChain => (false, 0usize),
@@ -1173,10 +1175,9 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
     };
     let entries = rebased_chain_ligand_entries(reader, p3d);
     if entries.is_empty() {
-        let raw_has_cof2 = reader
-            .chain_ligand_entries_iter(p3d.chain_id())
-            .next()
-            .is_some();
+        let raw_has_cof2 = p3d
+            .p3d_chain_id()
+            .is_some_and(|cid| reader.chain_ligand_entries_iter(cid).next().is_some());
         if matches!(
             p3d.slice_frame(),
             pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
@@ -1189,11 +1190,15 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
     let has_non_inhibitor_organic = entries.iter().any(|e| {
         is_metal_coassist_organic_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
-    let glycan_core_presence = resolve_chain_glycan_core_presence(
-        &reader.index_view().soa_3d(),
-        p3d.chain_id().get() as usize,
-        None,
-    );
+    let glycan_core_presence = p3d
+        .p3d_chain_id()
+        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+            resolve_chain_glycan_core_presence(
+                &reader.index_view().soa_3d(),
+                cid.get() as usize,
+                None,
+            )
+        });
     let active = p3d.active_3d_residues();
     let template_res = &active[..p3d.atoms0.len().min(active.len())];
     let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
@@ -1286,10 +1291,9 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
     };
     let entries = rebased_chain_ligand_entries(reader, p3d);
     if entries.is_empty() {
-        let raw_has_cof2 = reader
-            .chain_ligand_entries_iter(p3d.chain_id())
-            .next()
-            .is_some();
+        let raw_has_cof2 = p3d
+            .p3d_chain_id()
+            .is_some_and(|cid| reader.chain_ligand_entries_iter(cid).next().is_some());
         if matches!(
             p3d.slice_frame(),
             pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
@@ -1307,11 +1311,15 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
             elect_query_aligned_ref_accession(&p3d.resolved_3d.ref_segments, proj, p3d.atoms0.len())
         })
         .flatten();
-    let glycan_core_presence = resolve_chain_glycan_core_presence(
-        &reader.index_view().soa_3d(),
-        p3d.chain_id().get() as usize,
-        target_acc.as_ref(),
-    );
+    let glycan_core_presence = p3d
+        .p3d_chain_id()
+        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+            resolve_chain_glycan_core_presence(
+                &reader.index_view().soa_3d(),
+                cid.get() as usize,
+                target_acc.as_ref(),
+            )
+        });
     let active = p3d.active_3d_residues();
     let template_res = &active[..p3d.atoms0.len().min(active.len())];
     let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
@@ -1376,7 +1384,7 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     bio_cofactors: &[CofactorCode],
     target_acc: Option<&[u8; 16]>,
 ) -> Option<ResolvedP3dSites<'a>> {
-    let chain_id = holo_ctx.chain_id();
+    let chain_id = holo_ctx.p3d_chain_id()?;
     let p3d_view = p3d.index_view();
     let chain_entry = p3d_view.chain_entry(chain_id)?;
     let entries: Vec<LigandContactEntry<'a>> = p3d.chain_ligand_entries_iter(chain_id).collect();

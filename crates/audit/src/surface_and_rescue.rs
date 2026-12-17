@@ -2339,9 +2339,10 @@ fn is_unsliced_experimental_p3d_chain<S: VaultStorage>(
     if atoms_len == 0 {
         return false;
     }
-    if let Some(reader) = p3d_reader {
-        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            p3d.resolved_3d.source;
+    if let Some(reader) = p3d_reader
+        && let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
+            p3d.resolved_3d.source
+    {
         return reader
             .index_view()
             .chain_entry(chain_id)

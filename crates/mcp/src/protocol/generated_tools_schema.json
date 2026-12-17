@@ -130,7 +130,7 @@
             "type": "string"
           },
           "query": {
-            "description": "AA sequence, 3Di accession/seq, or .pdb/.cif.",
+            "description": "AA seq, 3Di acc/seq, .pdb/.cif, or @s_xxxx[#C].",
             "type": "string"
           },
           "vault": {
@@ -365,7 +365,7 @@
             "type": "string"
           },
           "parent": {
-            "description": "WT parent (accession, FASTA, or AA; direct WT audit or mutations/DMS template).",
+            "description": "Parent (acc/FASTA/AA/.pdb/.cif/@s_xxxx[#C]).",
             "type": "string"
           },
           "scan_mutagenesis_span": {

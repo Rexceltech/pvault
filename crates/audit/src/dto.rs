@@ -1520,14 +1520,21 @@ impl DnaEmitMode {
 }
 
 /// Cohesive domain query specification for [`pvault_query::service::VaultService::audit_construct`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConstructAuditQuery<'a> {
     pub fasta_or_seq: &'a str,
     pub vault_name: Option<&'a str>,
     pub cluster_selector: Option<ClusterSelector<'a>>,
-    /// Optional polymorphic wild-type reference parent (vault accession, `.p3d` chain accession,
-    /// FASTA record(s), or raw IUPAC amino-acid sequence) (`INV-PR3-PARENT-EXACT-DIFF-5`).
+    /// Optional polymorphic wild-type reference parent (staged `@s_<16-hex>[#<chain>]`, inline
+    /// `.pdb`/`.cif` coordinates, vault accession, `.p3d` chain accession, FASTA record(s), or
+    /// raw IUPAC amino-acid sequence) (`INV-PR3-PARENT-EXACT-DIFF-5`, `INV-PARENT-ZERO-FALLTHROUGH-1`).
     pub parent: Option<&'a str>,
+    /// Optional explicit chain selector when `parent` is a multi-chain `.pdb`/`.cif` structure
+    /// or staged `@s_<16-hex>` handle (`INV-INLINE-3D-CHAIN-MATCH-3`).
+    pub parent_chain: Option<&'a str>,
+    /// Optional tenant-scoped resolver for `@s_<16-hex>` staged 3D structure handles
+    /// (`INV-STAGED-STRUCT-TENANT-BOUND-4`, `INV-SPLIT-DAG-1`).
+    pub staged_structure_resolver: Option<&'a dyn pvault_query::service::StagedStructureResolver>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub intent: ConstructCompartmentIntent,
     pub host: Option<ExpressionHost>,
@@ -1553,8 +1560,32 @@ pub struct ConstructAuditQuery<'a> {
     pub avoid_enzymes: Option<&'a [String]>,
 }
 
-/// Stage-0/1 provenance of a resolved explicit wild-type `parent` chain (`INV-PR3-PARENT-EXACT-DIFF-5`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl core::fmt::Debug for ConstructAuditQuery<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConstructAuditQuery")
+            .field("fasta_or_seq", &self.fasta_or_seq)
+            .field("vault_name", &self.vault_name)
+            .field("cluster_selector", &self.cluster_selector)
+            .field("parent", &self.parent)
+            .field("parent_chain", &self.parent_chain)
+            .field(
+                "has_staged_structure_resolver",
+                &self.staged_structure_resolver.is_some(),
+            )
+            .field("intent", &self.intent)
+            .field("host", &self.host)
+            .field("include_epistasis", &self.include_epistasis)
+            .field("detail", &self.detail)
+            .field("dms_span", &self.dms_span)
+            .field("dna_input_mode", &self.dna_input_mode)
+            .field("emit_dna", &self.emit_dna)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stage-0/1 provenance of a resolved explicit wild-type `parent` chain
+/// (`INV-PR3-PARENT-EXACT-DIFF-5`, `INV-INLINE-3D-NO-P3D-ALIAS-2`).
+#[derive(Clone)]
 pub(crate) enum ResolvedParentSource {
     VaultSequence {
         seq_id: SeqId,
@@ -1565,10 +1596,98 @@ pub(crate) enum ResolvedParentSource {
         chain_id: P3dChainId,
         accession: String,
     },
+    InlineStructure {
+        label: String,
+        chain_label: String,
+        precomputed_3d: std::sync::Arc<pvault_query::service::discovery::PrecomputedCluster3d>,
+    },
     RawSequence {
         label: String,
     },
 }
+
+impl core::fmt::Debug for ResolvedParentSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::VaultSequence {
+                seq_id,
+                cluster_id,
+                accession,
+            } => f
+                .debug_struct("VaultSequence")
+                .field("seq_id", seq_id)
+                .field("cluster_id", cluster_id)
+                .field("accession", accession)
+                .finish(),
+            Self::P3dTemplate {
+                chain_id,
+                accession,
+            } => f
+                .debug_struct("P3dTemplate")
+                .field("chain_id", chain_id)
+                .field("accession", accession)
+                .finish(),
+            Self::InlineStructure {
+                label,
+                chain_label,
+                precomputed_3d,
+            } => f
+                .debug_struct("InlineStructure")
+                .field("label", label)
+                .field("chain_label", chain_label)
+                .field("atoms_len", &precomputed_3d.atoms0.len())
+                .finish(),
+            Self::RawSequence { label } => {
+                f.debug_struct("RawSequence").field("label", label).finish()
+            }
+        }
+    }
+}
+
+impl PartialEq for ResolvedParentSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::VaultSequence {
+                    seq_id: a_sid,
+                    cluster_id: a_cid,
+                    accession: a_acc,
+                },
+                Self::VaultSequence {
+                    seq_id: b_sid,
+                    cluster_id: b_cid,
+                    accession: b_acc,
+                },
+            ) => a_sid == b_sid && a_cid == b_cid && a_acc == b_acc,
+            (
+                Self::P3dTemplate {
+                    chain_id: a_cid,
+                    accession: a_acc,
+                },
+                Self::P3dTemplate {
+                    chain_id: b_cid,
+                    accession: b_acc,
+                },
+            ) => a_cid == b_cid && a_acc == b_acc,
+            (
+                Self::InlineStructure {
+                    label: a_lbl,
+                    chain_label: a_ch,
+                    precomputed_3d: a_p3d,
+                },
+                Self::InlineStructure {
+                    label: b_lbl,
+                    chain_label: b_ch,
+                    precomputed_3d: b_p3d,
+                },
+            ) => a_lbl == b_lbl && a_ch == b_ch && std::sync::Arc::ptr_eq(a_p3d, b_p3d),
+            (Self::RawSequence { label: a }, Self::RawSequence { label: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResolvedParentSource {}
 
 /// Validated, bounded (`10..=16,384 aa`) Stage-0/1 explicit wild-type `parent` chain
 /// (`INV-PR3-PARENT-EXACT-DIFF-5`).
@@ -1790,6 +1909,8 @@ impl<'a> ConstructAuditQuery<'a> {
             vault_name: None,
             cluster_selector: None,
             parent: None,
+            parent_chain: None,
+            staged_structure_resolver: None,
             candidate_seqs: None,
             intent: ConstructAuditDefaults::INTENT,
             host: ConstructAuditDefaults::HOST,

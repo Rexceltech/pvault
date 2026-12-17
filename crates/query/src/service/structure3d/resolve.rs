@@ -972,8 +972,10 @@ impl TemplateRankKey {
         } else {
             mean_plddt.map_or(u16::MAX, |p| u16::from(100 - p))
         };
-        let EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            p3d_ctx.resolved_3d.source;
+        let chain_id_raw = match p3d_ctx.resolved_3d.source {
+            EnsembleResolutionSource::LinkedStructureVault { chain_id } => chain_id.get(),
+            EnsembleResolutionSource::InlineStructure => u32::MAX,
+        };
         Self::assemble(TemplateRankAssembleInput {
             is_experimental,
             res_hundredths,
@@ -986,7 +988,7 @@ impl TemplateRankKey {
             effective_cov_pct,
             cov_target_pct,
             neg_tm_milli: u16::MAX,
-            chain_id: chain_id.get(),
+            chain_id: chain_id_raw,
         })
     }
 

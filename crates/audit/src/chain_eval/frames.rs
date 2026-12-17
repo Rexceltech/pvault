@@ -415,12 +415,15 @@ impl PreparedChainState {
 }
 
 /// Source resolution override for a parent-anchored 3D template target
-/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`, `INV-INLINE-3D-NO-P3D-ALIAS-2`).
+#[derive(Clone)]
 pub(crate) enum ParentTemplateSourceOverride {
     /// Explicit `.p3d` parent chain (`ResolvedParentSource::P3dTemplate`): load directly without
     /// mutant `structural_hits` displacement.
     DirectP3dChain(P3dChainId),
+    /// In-memory parsed `.pdb`/`.cif` or staged `@s_<16-hex>` parent chain
+    /// (`ResolvedParentSource::InlineStructure`): bind directly even when `structure_vault == None`.
+    DirectInlineStructure(std::sync::Arc<PrecomputedCluster3d>),
     /// Vault-sequence or raw-sequence parent: resolve structural hits and templates strictly in
     /// `parent_ref_chain` coordinates (`ExactWtTier::ExactWt` outranks mutant deposits).
     VaultAnchored {
@@ -429,10 +432,73 @@ pub(crate) enum ParentTemplateSourceOverride {
     },
 }
 
+impl core::fmt::Debug for ParentTemplateSourceOverride {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::DirectP3dChain(cid) => f.debug_tuple("DirectP3dChain").field(cid).finish(),
+            Self::DirectInlineStructure(p3d) => f
+                .debug_struct("DirectInlineStructure")
+                .field("atoms_len", &p3d.atoms0.len())
+                .finish(),
+            Self::VaultAnchored {
+                target_cid,
+                exact_anchor,
+            } => f
+                .debug_struct("VaultAnchored")
+                .field("target_cid", target_cid)
+                .field("exact_anchor", exact_anchor)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for ParentTemplateSourceOverride {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DirectP3dChain(a), Self::DirectP3dChain(b)) => a == b,
+            (Self::DirectInlineStructure(a), Self::DirectInlineStructure(b)) => {
+                std::sync::Arc::ptr_eq(a, b)
+            }
+            (
+                Self::VaultAnchored {
+                    target_cid: a_cid,
+                    exact_anchor: a_anc,
+                },
+                Self::VaultAnchored {
+                    target_cid: b_cid,
+                    exact_anchor: b_anc,
+                },
+            ) => a_cid == b_cid && a_anc == b_anc,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ParentTemplateSourceOverride {}
+
+impl core::hash::Hash for ParentTemplateSourceOverride {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Self::DirectP3dChain(cid) => cid.hash(state),
+            Self::DirectInlineStructure(p3d) => std::sync::Arc::as_ptr(p3d).addr().hash(state),
+            Self::VaultAnchored {
+                target_cid,
+                exact_anchor,
+            } => {
+                target_cid.hash(state);
+                exact_anchor.hash(state);
+            }
+        }
+    }
+}
+
 /// Immutable per-chain parent-anchored 3D resolution target built strictly when `!seeded_from_parent`,
 /// a bound homologous `explicit_parent` aligns over `>= 75%` of `cargo_chain`, AND
-/// `cargo_chain.residues != parent.residues[aln.p_lo..=aln.p_hi]` (`>= 1` mutation or indel;
-/// `INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
+/// `cargo_chain.residues != parent.residues[aln.p_lo..=aln.p_hi]` (`>= 1` mutation or indel) — or
+/// unconditionally for homologous `ResolvedParentSource::InlineStructure` parents (including
+/// exact-WT, `seeded_from_parent`, and verbatim sub-slices `cargo_res == parent_slice`;
+/// `INV-W14B-PARENT-3D-ANCHOR-SSOT-1`, `INV-INLINE-3D-NO-P3D-ALIAS-2`).
 #[derive(Clone, Debug)]
 pub(crate) struct ParentAnchoredTemplateTarget {
     pub(crate) ref_chain: ParsedFastaChain,
@@ -444,26 +510,64 @@ pub(crate) struct ParentAnchoredTemplateTarget {
 /// selection onto an explicit mutated parent (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`).
 const MIN_PARENT_3D_ANCHOR_QUERY_COV_PCT: usize = 75;
 
-/// Constructs a [`ParentAnchoredTemplateTarget`] strictly when `cargo_chain` is a mutated variant
-/// (`>= 1` substitution or indel) of a homologous `explicit_parent` covering `>= 75%` of
-/// `cargo_chain` (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`). Returns `None` for exact-WT constructs,
-/// unmutated mature/sub-domain WT slices, chimeras (`< 75%`), or unrelated/non-homologous parents.
+/// Constructs a [`ParentAnchoredTemplateTarget`] for explicit parent 3D anchoring.
+///
+/// - For `ResolvedParentSource::InlineStructure`: binds directly when `seeded_from_parent` or
+///   `cargo_res == parent_res`, and preserves the BLOSUM62 homology + `>= 75%` coverage gate when
+///   `cargo_res != parent_res` (binding unconditionally once homologous, even for verbatim
+///   cropped/mature WT sub-slices `cargo_res == parent_slice`).
+/// - For vault/`.p3d`/raw parents: preserves exact `INV-W14B-PARENT-3D-ANCHOR-SSOT-1` behavior
+///   (returns `None` on `seeded_from_parent`, exact-WT, verbatim sub-slices, chimeras `< 75%`,
+///   or non-homologous parents).
 #[must_use]
 pub(crate) fn build_parent_anchored_template_target(
     seeded_from_parent: bool,
     cargo_chain: &ParsedFastaChain,
     explicit_parent: Option<&crate::dto::ResolvedParentChain>,
 ) -> Option<ParentAnchoredTemplateTarget> {
-    if seeded_from_parent {
-        return None;
-    }
     let parent = explicit_parent?;
     let cargo_res = cargo_chain.residues.as_slice();
     let parent_res = parent.residues.as_slice();
     if cargo_res.len() < crate::fasta_input::MIN_PROTEIN_AUDIT_PEPTIDE_LEN
         || parent_res.len() < crate::fasta_input::MIN_PROTEIN_AUDIT_PEPTIDE_LEN
-        || cargo_res == parent_res
     {
+        return None;
+    }
+
+    if let crate::dto::ResolvedParentSource::InlineStructure { precomputed_3d, .. } = &parent.source
+    {
+        let parent_slice = if seeded_from_parent || cargo_res == parent_res {
+            parent_res
+        } else {
+            if !crate::linkers_orthologs::are_sequences_homologous_blosum62(cargo_res, parent_res) {
+                return None;
+            }
+            let (aln, _) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
+                cargo_res,
+                parent_res,
+                Some(MIN_PARENT_3D_ANCHOR_QUERY_COV_PCT),
+                false,
+            )?;
+            parent_res.get(aln.p_lo..=aln.p_hi)?
+        };
+        let parent_ref_hash = SeqHash64::compute(parent_slice);
+        let parent_ref_chain = ParsedFastaChain {
+            chain_id: cargo_chain.chain_id,
+            header: parent.label.clone(),
+            raw_header: parent.label.clone(),
+            residues: parent_slice.to_vec(),
+            termini: cargo_chain.termini,
+        };
+        return Some(ParentAnchoredTemplateTarget {
+            ref_chain: parent_ref_chain,
+            ref_hash: parent_ref_hash,
+            source_override: ParentTemplateSourceOverride::DirectInlineStructure(
+                std::sync::Arc::clone(precomputed_3d),
+            ),
+        });
+    }
+
+    if seeded_from_parent || cargo_res == parent_res {
         return None;
     }
     if !crate::linkers_orthologs::are_sequences_homologous_blosum62(cargo_res, parent_res) {
@@ -493,7 +597,8 @@ pub(crate) fn build_parent_anchored_template_target(
                 scope: crate::ExactAnchorClusterScope::InPrimaryCluster,
             }),
         },
-        crate::dto::ResolvedParentSource::RawSequence { .. } => {
+        crate::dto::ResolvedParentSource::RawSequence { .. }
+        | crate::dto::ResolvedParentSource::InlineStructure { .. } => {
             ParentTemplateSourceOverride::VaultAnchored {
                 target_cid: None,
                 exact_anchor: None,

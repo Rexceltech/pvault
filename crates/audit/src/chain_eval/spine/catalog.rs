@@ -97,7 +97,7 @@ fn group_indices_by_cargo_and_parent(
         parent_targets
             .get(idx)
             .and_then(Option::as_ref)
-            .map(|t| (t.ref_hash, t.source_override))
+            .map(|t| (t.ref_hash, t.source_override.clone()))
     };
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for &idx in active_members {
@@ -196,9 +196,10 @@ pub(super) fn seed_phase_c_p3d_cache(
     for entry in cat.entries.iter().flatten() {
         if let Some(arc) = entry.dual_track.primary_3d.as_ref()
             && !arc.is_subrange_sliced()
+            && let Some(cid) = arc.p3d_chain_id()
         {
             cache
-                .entry(PrecomputedCluster3d::chain_id(arc))
+                .entry(cid)
                 .or_insert_with(|| std::sync::Arc::clone(arc));
         }
     }
@@ -318,14 +319,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         spec: &FreshCatalogEntrySpec<'_>,
         pt: &ParentAnchoredTemplateTarget,
     ) -> ResolvedDualTrackTemplates {
-        let mut dual_track = match pt.source_override {
+        let mut dual_track = match &pt.source_override {
             ParentTemplateSourceOverride::DirectP3dChain(cid) => {
                 let primary_3d = self
-                    .load_p3d_chain_as_precomputed(cid)
+                    .load_p3d_chain_as_precomputed(*cid)
                     .filter(|p| !is_unmodeled_or_low_complexity_p3d_template(p))
                     .map(std::sync::Arc::new);
                 ResolvedDualTrackTemplates {
                     primary_3d,
+                    afdb_disorder_track: None,
+                }
+            }
+            ParentTemplateSourceOverride::DirectInlineStructure(p3d) => {
+                ResolvedDualTrackTemplates {
+                    primary_3d: Some(std::sync::Arc::clone(p3d)),
                     afdb_disorder_track: None,
                 }
             }
@@ -347,8 +354,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     construct_slice: pt.ref_chain.as_polypeptide_slice(),
                     sp_override: SignalPeptideOverride::Predicted,
                     leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
-                    target_cid: pt_cid.or(spec.target_cid),
-                    exact_member_anchor: pt_anchor.or(spec.exact_anchor),
+                    target_cid: (*pt_cid).or(spec.target_cid),
+                    exact_member_anchor: (*pt_anchor).or(spec.exact_anchor),
                     structural_hits: &parent_hits,
                     monomer_pref: spec.monomer_pref,
                 })
@@ -391,7 +398,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .structure_source
                     .is_some_and(StructureSource::is_experimental)
             })
-            .map(PrecomputedCluster3d::chain_id);
+            .and_then(PrecomputedCluster3d::p3d_chain_id);
         let experimental_cids = if let Some(prim) = primary_exp_cid
             && (spec.is_monomer
                 || (spec.multimer_has_shared_exact
@@ -452,6 +459,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    fn resolve_inline_only_template_catalog(
+        n: usize,
+        parent_anchored_targets: &[Option<ParentAnchoredTemplateTarget>],
+    ) -> ResolvedTemplateCatalog {
+        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = (0..n).map(|_| None).collect();
+        for (idx, pt_opt) in parent_anchored_targets.iter().enumerate() {
+            if idx < n
+                && let Some(pt) = pt_opt.as_ref()
+                && let ParentTemplateSourceOverride::DirectInlineStructure(inline_p3d) =
+                    &pt.source_override
+            {
+                entries[idx] = Some(ResolvedChainTemplateEntry {
+                    dual_track: ResolvedDualTrackTemplates {
+                        primary_3d: Some(std::sync::Arc::clone(inline_p3d)),
+                        afdb_disorder_track: None,
+                    },
+                    primary_exp_cid: None,
+                    experimental_cids: Vec::new(),
+                    is_parent_anchored_3d: true,
+                });
+            }
+        }
+        ResolvedTemplateCatalog { entries }
+    }
+
     /// Resolves per-chain primary/disorder 3D templates and bounded experimental `.p3d` candidate
     /// lists once per `cargo_partition` equivalence class (Phase A, `INV-W4C-TEMPLATE-CATALOG-3`,
     /// `INV-W4C-CARGO-NORM-1`, `INV-SEAM-5`), resolving multi-copy classes header-agnostically
@@ -462,10 +494,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         input: &TemplateCatalogBuildInput<'_>,
     ) -> ResolvedTemplateCatalog {
         let n = input.prepared.len();
-        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = (0..n).map(|_| None).collect();
         let Some(p3d) = self.structure_vault() else {
-            return ResolvedTemplateCatalog { entries };
+            return Self::resolve_inline_only_template_catalog(n, input.parent_anchored_targets);
         };
+        let mut entries: Vec<Option<ResolvedChainTemplateEntry>> = (0..n).map(|_| None).collect();
         if n == 0 {
             return ResolvedTemplateCatalog { entries };
         }
@@ -695,8 +727,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return;
         };
         if resolved.primary_3d.as_deref().is_some_and(|inc| {
-            !inc.is_subrange_sliced()
-                && PrecomputedCluster3d::chain_id(inc) == best.target.source_cid
+            !inc.is_subrange_sliced() && inc.p3d_chain_id() == Some(best.target.source_cid)
         }) {
             return;
         }
@@ -762,7 +793,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let inc_aligned_aa = u16::try_from(inc_cov.aligned_pairs).unwrap_or(u16::MAX);
         let policy = self.template_ranking_policy(monomer_pref);
         let p3d_view = self.structure_vault().map(|p| p.index_view());
-        let inc_cid = PrecomputedCluster3d::chain_id(inc);
+        let inc_cid = inc.p3d_chain_id();
         let inc_base = TemplateRankKey::from_precomputed_3d(
             inc,
             inc_cov.pct_id_1d,
@@ -770,9 +801,12 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             inc_eff_cov,
             inc_cov_target_pct,
         );
-        let inc_key = match p3d_view.as_ref() {
-            Some(view) => inc_base.with_optional_ranking_policy_in_view(inc_cid, view, policy),
-            None => inc_base.with_optional_ranking_policy(inc_cid, policy),
+        let inc_key = match (inc_cid, p3d_view.as_ref()) {
+            (Some(cid), Some(view)) => {
+                inc_base.with_optional_ranking_policy_in_view(cid, view, policy)
+            }
+            (Some(cid), None) => inc_base.with_optional_ranking_policy(cid, policy),
+            (None, _) => inc_base,
         };
         if !inc_is_exp {
             let solved_tier = (

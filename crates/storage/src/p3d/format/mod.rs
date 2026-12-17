@@ -456,15 +456,18 @@ pub enum CrossTableJoinKey<'a> {
     ByAccession(&'a str),
 }
 
-/// Closed sum type identifying where `VaultService` resolved a 3D conformational ensemble (`INV-AUTHENTIC-3D-ONLY`).
+/// Closed sum type identifying where `VaultService` resolved a 3D conformational ensemble
+/// (`INV-AUTHENTIC-3D-ONLY`, `INV-INLINE-3D-NO-P3D-ALIAS-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EnsembleResolutionSource {
     /// Cross-table join against an orthogonal `.p3d` Structural Vault (`chain_id`).
     LinkedStructureVault { chain_id: P3dChainId },
+    /// In-memory parsed `.pdb`/`.cif` structure (inline upload, local workspace file, or `@s_xxxx`
+    /// staged handle) with no backing `.p3d` archive chain ID (`INV-INLINE-3D-NO-P3D-ALIAS-2`).
+    InlineStructure,
 }
 
 const _: () = assert!(core::mem::size_of::<EnsembleResolutionSource>() == 4);
-const _: () = assert!(core::mem::size_of::<Option<EnsembleResolutionSource>>() == 4);
 
 /// Closed filter for `.p3d` structural template origin (`INV-CF-EXP-TEMPLATES-3`).
 #[repr(u8)]

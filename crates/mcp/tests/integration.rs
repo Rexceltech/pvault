@@ -10,5 +10,6 @@ mod integration {
     mod common;
     mod construct_audit;
     mod multi_turn_and_routing;
+    mod staged_and_workspace_3d;
     mod structural_3di_and_dms;
 }

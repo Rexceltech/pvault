@@ -487,6 +487,20 @@ impl<S: VaultStorage> McpServer<S> {
             .map(ConstructAuditWirePayload::into_value)
     }
 
+    fn resolve_optional_mcp_parent<'a>(
+        &self,
+        raw_parent: Option<&'a str>,
+    ) -> anyhow::Result<(Option<std::borrow::Cow<'a, str>>, Option<String>)> {
+        let Some(raw_p) = raw_parent
+            .map(pvault_core::epistasis::trim_bom_and_whitespace)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok((None, None));
+        };
+        let (text, ch) = self.resolve_mcp_structure_input(raw_p, "parent")?;
+        Ok((Some(text), ch))
+    }
+
     /// Tool 7: `pvault_evaluate_construct`
     /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct
     /// evaluation directly to [`VaultService::audit_construct`], returning the trimmed inline report
@@ -514,11 +528,9 @@ impl<S: VaultStorage> McpServer<S> {
         let transl_table = pvault_core::dna::DnaTranslTable::from_requested_host(host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
         let validated_mutations = params.validate_mutations()?;
-        let parent_opt = params
-            .parent
-            .as_deref()
-            .map(pvault_core::epistasis::trim_bom_and_whitespace)
-            .filter(|s| !s.is_empty());
+        let (resolved_parent_cow, parent_chain_suffix) =
+            self.resolve_optional_mcp_parent(params.parent.as_deref())?;
+        let parent_opt = resolved_parent_cow.as_deref();
         let raw_seq_preview = params
             .sequence
             .as_deref()
@@ -557,6 +569,8 @@ impl<S: VaultStorage> McpServer<S> {
                 .user_explicit_id()
                 .map(ClusterSelector::ById),
             parent: parent_opt,
+            parent_chain: parent_chain_suffix.as_deref(),
+            staged_structure_resolver: self.staged_structure_resolver.as_deref(),
             candidate_seqs: None,
             intent,
             host,
@@ -909,9 +923,10 @@ impl<S: VaultStorage> McpServer<S> {
         fallback_seq_hint: Option<&str>,
     ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
         let trimmed = pvault_core::epistasis::trim_bom_and_whitespace(raw_parent);
-        let is_single_token = !trimmed.starts_with('>')
-            && !trimmed.contains(':')
-            && !trimmed.bytes().any(|b| b.is_ascii_whitespace());
+        let is_single_token = matches!(
+            pvault_audit::ParentInputKind::classify(trimmed),
+            pvault_audit::ParentInputKind::SingleTokenAccession(_)
+        );
         if is_single_token {
             let group = self.resolve_vault_targets(spec.params.vault.as_deref())?;
             let candidates: Vec<(String, pvault_query::VaultService<S>)> = if group.len() > 1 {

@@ -2846,9 +2846,11 @@ pub(crate) fn collect_parent_frame_template_structural_guards(
         });
     }
     if let Some(p3d) = parent_fitness_3d
-        && !domains
-            .iter()
-            .any(|d| d.template.chain_id() == p3d.chain_id())
+        && !domains.iter().any(|d| {
+            core::ptr::eq(d.template.as_ref(), p3d)
+                || (d.template.p3d_chain_id().is_some()
+                    && d.template.p3d_chain_id() == p3d.p3d_chain_id())
+        })
     {
         sources.push(ParentFrameTemplateGuardSource {
             template: p3d,

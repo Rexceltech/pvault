@@ -673,9 +673,12 @@ pub(crate) struct AuditArgs {
     /// Optional Pfam family accession (`PF00001` or versioned `PF00001.25`)
     #[arg(short, long, conflicts_with = "cluster_id")]
     pub(crate) family: Option<String>,
-    /// Optional polymorphic wild-type reference parent (vault accession, `.p3d` chain accession, FASTA, or raw AA sequence; auto-enables `--include-epistasis` unless `--include-epistasis=false`)
-    #[arg(long, value_name = "ACCESSION_OR_SEQ")]
+    /// Optional polymorphic wild-type or de novo reference parent (vault accession, `.p3d` chain accession, local `.pdb`/`.cif` file path with optional `#<chain>`, inline `.pdb`/`.cif`, FASTA, or raw AA sequence)
+    #[arg(long, value_name = "ACCESSION_PATH_OR_SEQ")]
     pub(crate) parent: Option<String>,
+    /// Optional chain selector when `--parent` is a multi-chain `.pdb`/`.cif` structure
+    #[arg(long, value_name = "CHAIN")]
+    pub(crate) parent_chain: Option<String>,
     /// Optional candidate construct sequence or inline FASTA (`>chainA\nACDEF...`)
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) construct_seq: Option<String>,
@@ -899,6 +902,9 @@ pub(crate) struct SearchArgs {
     /// Collapse redundant `--chain-3d` hits sharing the same canonical protein stem across PDB + AFDB
     #[arg(long)]
     pub(crate) dedup_by_protein: bool,
+    /// Optional chain selector when `--chain-3d` is a multi-chain `.pdb`/`.cif` file or inline structure
+    #[arg(long, value_name = "CHAIN")]
+    pub(crate) chain: Option<String>,
     /// Maximum homologous clusters or 3Di chains returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,

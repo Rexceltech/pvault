@@ -4,6 +4,7 @@ mod constellation;
 mod geometry_export;
 mod resolve;
 mod search_3di;
+pub mod staged;
 
 #[cfg(test)]
 mod tests;
@@ -30,4 +31,12 @@ pub use resolve::{
 pub use resolve::{
     chain_has_cross_species_assembly1_partner, compute_pv3dasm2_oligomer_interface_mask,
 };
-pub use search_3di::{Structural3DiQueryServices, execute_3di_search_with_services};
+pub use search_3di::{
+    Structural3DiQueryOptions, Structural3DiQueryServices, execute_3di_search_with_services,
+    execute_3di_search_with_services_and_options,
+};
+pub use staged::{
+    LAZY_CACHE_BYTES_PER_RESIDUE, LoadedLocalStructure, STAGED_SEQUENCE_PREVIEW_LEN,
+    StagedChainEntry, StagedStructureBundle, StagedStructureResolver, is_vault_domain_slice_token,
+    looks_like_local_structure_path, merge_chain_selectors, read_local_structure_file_bounded,
+};

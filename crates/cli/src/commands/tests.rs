@@ -88,6 +88,7 @@ fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
         cluster_id: None,
         family: None,
         parent: None,
+        parent_chain: None,
         construct_seq: None,
         fasta: None,
         intent: crate::CliCompartmentIntent::Cytosolic,

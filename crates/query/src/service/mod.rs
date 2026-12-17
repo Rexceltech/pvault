@@ -52,7 +52,7 @@ pub(crate) use discovery::{
 };
 pub(crate) use discovery::{
     federated_explain_filter_metadata_with_mode, federated_export_filtered_fasta,
-    federated_search_3di_with_resolution_siblings, federated_search_prosite,
+    federated_search_3di_with_options, federated_search_prosite,
 };
 pub use dto::{
     BufferZoneVerdict, CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto,
@@ -124,8 +124,12 @@ pub use pvvep::{
     resolve_vep_bundle_for_vault_path, resolve_vep_bundle_with_env_and_probe_paths,
 };
 pub use structure3d::{
-    Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,
-    order_services_for_accession,
+    LAZY_CACHE_BYTES_PER_RESIDUE, LoadedLocalStructure, STAGED_SEQUENCE_PREVIEW_LEN,
+    StagedChainEntry, StagedStructureBundle, StagedStructureResolver, Structural3DiQueryOptions,
+    Structural3DiQueryServices, execute_3di_search_with_services,
+    execute_3di_search_with_services_and_options, is_vault_domain_slice_token,
+    looks_like_local_structure_path, merge_chain_selectors, order_service_refs_for_accession,
+    order_services_for_accession, read_local_structure_file_bounded,
 };
 
 use crate::reader::VaultReader;

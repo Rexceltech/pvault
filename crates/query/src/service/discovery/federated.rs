@@ -584,6 +584,26 @@ pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<s
     params: &crate::reader::Structural3DiSearchParams,
     filter: &MetadataFilterSpec,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    federated_search_3di_with_options(
+        services,
+        resolution_siblings,
+        query,
+        params,
+        filter,
+        crate::service::Structural3DiQueryOptions::default(),
+    )
+}
+
+/// Extended federated 3Di structural homology search supporting explicit `query_chain` selection
+/// and tenant-scoped `@s_<16-hex>[#<chain>]` staged structure handles.
+pub fn federated_search_3di_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    resolution_siblings: &[VaultService<S>],
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &MetadataFilterSpec,
+    options: crate::service::Structural3DiQueryOptions<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
     params.validate()?;
     if services.is_empty() {
         return Ok(Vec::new());
@@ -636,7 +656,7 @@ pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<s
         anyhow::bail!("No orthogonal .p3d structure vault is attached to any target VaultService");
     }
     if groups.len() == 1 {
-        return crate::service::execute_3di_search_with_services(
+        return crate::service::execute_3di_search_with_services_and_options(
             groups[0].p3d,
             crate::service::Structural3DiQueryServices {
                 filter_services: &groups[0].filter_services,
@@ -645,6 +665,7 @@ pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<s
             query,
             params,
             filter,
+            options,
         );
     }
 
@@ -655,7 +676,7 @@ pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<s
     let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = groups
         .par_iter()
         .map(|g| {
-            crate::service::execute_3di_search_with_services(
+            crate::service::execute_3di_search_with_services_and_options(
                 g.p3d,
                 crate::service::Structural3DiQueryServices {
                     filter_services: &g.filter_services,
@@ -664,6 +685,7 @@ pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<s
                 query,
                 params,
                 filter,
+                options,
             )
         })
         .collect();

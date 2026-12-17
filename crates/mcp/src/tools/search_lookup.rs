@@ -19,9 +19,10 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     FederatedDedupMode, HomologSortOrder, LookupEnrichment, MetadataFilterSpec,
-    P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiQueryServices, VaultService,
-    collect_primary_and_domain_seq_ids_for_chain, execute_3di_search_with_services,
-    federated_lookup, federated_resolve_domain_architecture, federated_search_homologs,
+    P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiQueryOptions,
+    Structural3DiQueryServices, VaultService, collect_primary_and_domain_seq_ids_for_chain,
+    execute_3di_search_with_services_and_options, federated_lookup,
+    federated_resolve_domain_architecture, federated_search_homologs,
     order_service_refs_for_accession,
 };
 use pvault_storage::backend::VaultStorage;
@@ -316,21 +317,28 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     })
 }
 
-fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
-    svc: &VaultService<S>,
-    all_resolution_siblings: &[VaultService<S>],
-    params: &SearchHomologsParams,
-    filter: &MetadataFilterSpec,
+struct McpSearch3DiCtx<'a, S: VaultStorage> {
+    svc: &'a VaultService<S>,
+    all_resolution_siblings: &'a [VaultService<S>],
+    params: &'a SearchHomologsParams,
+    effective_query: &'a str,
+    options: Structural3DiQueryOptions<'a>,
+    filter: &'a MetadataFilterSpec,
     top_limit: NonZeroU32,
     need_sequences: bool,
+}
+
+fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
+    ctx: &McpSearch3DiCtx<'_, S>,
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = Structural3DiSortOrder::StructuralScoreDesc;
-    let params_3di = build_3di_search_params(params, top_limit)?;
-    let p3d = svc
+    let params_3di = build_3di_search_params(ctx.params, ctx.top_limit)?;
+    let p3d = ctx
+        .svc
         .structure_vault()
         .ok_or_else(|| anyhow::anyhow!("No companion .p3d structure vault attached"))?;
-    let mut raw_resolution_refs: Vec<&VaultService<S>> = vec![svc];
-    for sib in all_resolution_siblings {
+    let mut raw_resolution_refs: Vec<&VaultService<S>> = vec![ctx.svc];
+    for sib in ctx.all_resolution_siblings {
         if sib
             .structure_vault()
             .is_some_and(|sp| std::sync::Arc::ptr_eq(sp, p3d))
@@ -342,25 +350,26 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         }
     }
     let ordered_resolution_refs =
-        order_service_refs_for_accession(&raw_resolution_refs, &params.query);
-    let mut surviving = execute_3di_search_with_services(
+        order_service_refs_for_accession(&raw_resolution_refs, ctx.effective_query);
+    let mut surviving = execute_3di_search_with_services_and_options(
         p3d,
         Structural3DiQueryServices {
-            filter_services: std::slice::from_ref(&svc),
+            filter_services: std::slice::from_ref(&ctx.svc),
             query_resolution_services: &ordered_resolution_refs,
         },
-        &params.query,
+        ctx.effective_query,
         &params_3di,
-        filter,
+        ctx.filter,
+        ctx.options,
     )?;
     sort_order.sort_hits(&mut surviving);
-    surviving.truncate(top_limit.get() as usize);
-    let bm = materialize_3di_matched_seqs(svc, &surviving, filter);
+    surviving.truncate(ctx.top_limit.get() as usize);
+    let bm = materialize_3di_matched_seqs(ctx.svc, &surviving, ctx.filter);
     let items: Vec<Ranked3DiHit> = surviving
         .into_iter()
         .map(|dto| {
-            let sequence = if need_sequences {
-                decode_3di_hit_sequence(svc, &dto)
+            let sequence = if ctx.need_sequences {
+                decode_3di_hit_sequence(ctx.svc, &dto)
             } else {
                 None
             };
@@ -430,13 +439,16 @@ fn run_federated_search_homolog<S: VaultStorage>(
 fn run_federated_search_3di<S: VaultStorage>(
     resolved: &ResolvedVaultTargets<S>,
     params: &SearchHomologsParams,
+    effective_query: &str,
+    options: Structural3DiQueryOptions<'_>,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = Structural3DiSortOrder::StructuralScoreDesc;
     let params_3di = build_3di_search_params(params, top_limit)?;
-    let mut hits_dto = resolved.search_3di_with_params(&params.query, &params_3di, filter)?;
+    let mut hits_dto =
+        resolved.search_3di_with_options(effective_query, &params_3di, filter, options)?;
     sort_order.sort_hits(&mut hits_dto);
     hits_dto.truncate(top_limit.get() as usize);
     let items: Vec<Ranked3DiHit> = hits_dto
@@ -571,14 +583,23 @@ impl<S: VaultStorage> McpServer<S> {
                 top_limit,
                 need_sequences,
             )?,
-            SearchMode::Structural3Di => run_mcp_search_3di_with_siblings(
-                &svc,
-                &all_siblings,
-                &params,
-                &filter,
-                top_limit,
-                need_sequences,
-            )?,
+            SearchMode::Structural3Di => {
+                let (effective_query, chain_suffix) =
+                    self.resolve_mcp_structure_input(&params.query, "query")?;
+                run_mcp_search_3di_with_siblings(&McpSearch3DiCtx {
+                    svc: &svc,
+                    all_resolution_siblings: &all_siblings,
+                    params: &params,
+                    effective_query: effective_query.as_ref(),
+                    options: Structural3DiQueryOptions {
+                        query_chain: chain_suffix.as_deref(),
+                        staged_resolver: self.staged_structure_resolver.as_deref(),
+                    },
+                    filter: &filter,
+                    top_limit,
+                    need_sequences,
+                })?
+            }
         };
 
         let entry =
@@ -625,7 +646,20 @@ impl<S: VaultStorage> McpServer<S> {
                 need_sequences,
             )?,
             SearchMode::Structural3Di => {
-                run_federated_search_3di(resolved, params, &filter, top_limit, need_sequences)?
+                let (effective_query, chain_suffix) =
+                    self.resolve_mcp_structure_input(&params.query, "query")?;
+                run_federated_search_3di(
+                    resolved,
+                    params,
+                    effective_query.as_ref(),
+                    Structural3DiQueryOptions {
+                        query_chain: chain_suffix.as_deref(),
+                        staged_resolver: self.staged_structure_resolver.as_deref(),
+                    },
+                    &filter,
+                    top_limit,
+                    need_sequences,
+                )?
             }
         };
         self.finalize_search_response(

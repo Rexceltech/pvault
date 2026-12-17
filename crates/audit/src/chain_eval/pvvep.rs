@@ -252,7 +252,7 @@ impl AtomReliabilityCacheKey {
         }
         let (qual_hash_lo, qual_hash_hi) = q_h.finish();
         let p3d_chain_id_tag = if has_p3d_reader {
-            u64::from(p3d.chain_id().get()) + 1
+            p3d.p3d_chain_id().map_or(0, |cid| u64::from(cid.get()) + 1)
         } else {
             0
         };
@@ -901,7 +901,7 @@ impl ChainVepCache {
         p3d: &PrecomputedCluster3d,
     ) -> Option<Arc<Pv3dAsm2OligomerContext>> {
         let reader = self.p3d_reader.as_deref()?;
-        let chain_id = p3d.chain_id();
+        let chain_id = p3d.p3d_chain_id()?;
         let canon_gaps = canonicalize_polymer_gap_runs(
             &p3d.resolved_3d.ensemble.state0.gap_runs,
             p3d.atoms0.len(),
@@ -946,17 +946,17 @@ impl ChainVepCache {
                 {
                     overlay_oligomeric_interface_onto_reliability(iface_mask, &mut track);
                 }
-            } else if let Some(reader) = self.p3d_reader.as_deref() {
-                let chain_id = p3d.chain_id();
-                if let Some(iface_mask) = compute_pv3dasm2_oligomer_interface_mask_with_filter(
+            } else if let Some(reader) = self.p3d_reader.as_deref()
+                && let Some(chain_id) = p3d.p3d_chain_id()
+                && let Some(iface_mask) = compute_pv3dasm2_oligomer_interface_mask_with_filter(
                     reader,
                     chain_id,
                     &p3d.atoms0,
                     self.partner_filter,
                     self.tax_reader.as_deref(),
-                ) {
-                    overlay_oligomeric_interface_onto_reliability(&iface_mask, &mut track);
-                }
+                )
+            {
+                overlay_oligomeric_interface_onto_reliability(&iface_mask, &mut track);
             }
             self.base_atom_reliability = track;
         }
@@ -2220,17 +2220,45 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     active_3d: &[Residue],
     cache: &mut ChainVepCache,
 ) -> Option<FitnessEvalOutcome> {
-    let slice = extract_glocal_vep_explicit_parent_slice(
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: parent.label.clone(),
+    };
+    let Some(slice) = extract_glocal_vep_explicit_parent_slice(
         inp.mature_residues,
         &parent.residues,
         inp.p3d,
         active_3d,
         inp.mature_start_offset0,
-    )?;
+    ) else {
+        // INV-VEP-3D-ONLY-FLOOR-FAILCLOSED-6: When the explicit parent has valid 3D backbone
+        // coverage on `inp.p3d` and query-vs-parent divergence fell below the 50% glocal floor,
+        // emit `AbstainedLowIdentity` monotonically across the full `[0%, 90.0%)` range rather
+        // than collapsing back to `NotApplicable`.
+        let parent_has_3d = !parent.residues.is_empty()
+            && (parent.residues.as_slice() == active_3d
+                || project_ref_to_p3d_atoms(inp.p3d, &parent.residues)
+                    .iter()
+                    .any(Option::is_some));
+        if parent_has_3d {
+            let pair_id =
+                compute_pairwise_indel_consistent_identity(inp.mature_residues, &parent.residues);
+            let pct_id = pair_id.pct_id_rounded_1dp();
+            if pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT {
+                return Some(FitnessEvalOutcome::AbstainedLowIdentity {
+                    aligned_pct_id: pct_id,
+                    reference: anchor,
+                });
+            }
+        }
+        return None;
+    };
     let pair_id = compute_pairwise_indel_consistent_identity(slice.mature_sub, slice.parent_sub);
     let pct_id = pair_id.pct_id_rounded_1dp();
     if pair_id.aligned_positions == 0 || pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT {
-        return None;
+        return Some(FitnessEvalOutcome::AbstainedLowIdentity {
+            aligned_pct_id: pct_id,
+            reference: anchor,
+        });
     }
     let is_exact_wt = slice.mature_sub == slice.parent_sub
         || (pair_id.total_mutated_positions == 0
@@ -2258,9 +2286,6 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     if summary.mutated_positions > 0 && !aln_stats.has_modeled_mutation {
         return None;
     }
-    let anchor = ReferenceAnchor::ExplicitParent {
-        label: parent.label.clone(),
-    };
     let (parent_scored_cols, scored_span) = (aln_stats.modeled_cols, aln_stats.modeled_span);
     let Some(fitness_scope) = super::domain_cover::resolve_explicit_parent_fitness_scope(
         inp.mature_residues.len(),

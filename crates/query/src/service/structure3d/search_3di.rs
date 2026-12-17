@@ -2,8 +2,15 @@
 
 use super::super::{MetadataFilterSpec, VaultService, p3d_chain_filter};
 use super::resolve::order_service_refs_for_accession;
+use super::staged::{
+    StagedStructureResolver, looks_like_local_structure_path, merge_chain_selectors,
+};
 use crate::reader::StructureVaultSearchExt;
 use core::num::NonZeroU32;
+use pvault_3d::pdb_ingest::{
+    encode_inline_structure_query_for_chain, looks_like_staged_structure_handle,
+    parse_staged_structure_ref,
+};
 use pvault_core::types::{P3dChainId, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -47,10 +54,22 @@ impl<S: VaultStorage> VaultService<S> {
         params: &crate::reader::Structural3DiSearchParams,
         filter: &MetadataFilterSpec,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        self.search_3di_with_options(query, params, filter, Structural3DiQueryOptions::default())
+    }
+
+    /// Executes structural `State3Di` homology search with explicit chain selection (`query_chain`)
+    /// and optional tenant-scoped [`StagedStructureResolver`] (`@s_<16-hex>[#<chain>]`).
+    pub fn search_3di_with_options(
+        &self,
+        query: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter: &MetadataFilterSpec,
+        options: Structural3DiQueryOptions<'_>,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
         })?;
-        execute_3di_search_with_services(
+        execute_3di_search_with_services_and_options(
             p3d,
             Structural3DiQueryServices {
                 filter_services: &[self],
@@ -59,8 +78,17 @@ impl<S: VaultStorage> VaultService<S> {
             query,
             params,
             filter,
+            options,
         )
     }
+}
+
+/// Optional per-request chain selector and tenant-scoped staged-structure resolver for
+/// [`execute_3di_search_with_services_and_options`].
+#[derive(Copy, Clone, Default)]
+pub struct Structural3DiQueryOptions<'a> {
+    pub query_chain: Option<&'a str>,
+    pub staged_resolver: Option<&'a dyn StagedStructureResolver>,
 }
 
 /// Strictly separated `filter_services` vs. `query_resolution_services` slices for
@@ -92,7 +120,9 @@ enum ExplicitChain3DiKind<'a> {
 
 #[derive(Copy, Clone)]
 enum Query3DiClassification<'a> {
+    StagedHandle(&'a str),
     InlineStructureText(&'a str),
+    LocalStructurePath(&'a str),
     ExplicitP3dChainSelector(ExplicitChain3DiKind<'a>),
     ProteinOrDomainAccession(&'a str),
     RawSequenceOrFasta(&'a str),
@@ -102,14 +132,17 @@ fn classify_3di_query_string<'a, S: VaultStorage>(
     p3d: &pvault_storage::p3d::StructureVaultReader<S>,
     trimmed: &'a str,
 ) -> Query3DiClassification<'a> {
+    if looks_like_staged_structure_handle(trimmed) {
+        return Query3DiClassification::StagedHandle(trimmed);
+    }
     if pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed) {
         return Query3DiClassification::InlineStructureText(trimmed);
     }
     if trimmed.starts_with('>') || trimmed.contains('\n') {
         return Query3DiClassification::RawSequenceOrFasta(trimmed);
     }
-    if trimmed.contains('\\') || has_structure_file_extension(trimmed) {
-        return Query3DiClassification::RawSequenceOrFasta(trimmed);
+    if looks_like_local_structure_path(trimmed) {
+        return Query3DiClassification::LocalStructurePath(trimmed);
     }
     if let Some(P3dChainSelector::ByChainId(cid)) = P3dChainSelector::parse(trimmed) {
         return Query3DiClassification::ExplicitP3dChainSelector(ExplicitChain3DiKind::ChainId(
@@ -156,6 +189,28 @@ pub fn execute_3di_search_with_services<S: VaultStorage>(
     params: &crate::reader::Structural3DiSearchParams,
     filter: &MetadataFilterSpec,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    execute_3di_search_with_services_and_options(
+        p3d,
+        services,
+        query,
+        params,
+        filter,
+        Structural3DiQueryOptions::default(),
+    )
+}
+
+/// Extended canonical `3Di` structural homology query router supporting explicit chain selection
+/// (`query_chain`) and tenant-scoped `@s_<16-hex>[#<chain>]` staged structure handles.
+pub fn execute_3di_search_with_services_and_options<S: VaultStorage>(
+    p3d: &std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+    services: Structural3DiQueryServices<'_, S>,
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &MetadataFilterSpec,
+    options: Structural3DiQueryOptions<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
     params.validate()?;
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -190,6 +245,7 @@ pub fn execute_3di_search_with_services<S: VaultStorage>(
         trimmed,
         params,
         filter_ctx,
+        options,
     )
 }
 
@@ -199,10 +255,33 @@ fn dispatch_classified_3di_query<S: VaultStorage>(
     trimmed: &str,
     params: &crate::reader::Structural3DiSearchParams,
     filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+    options: Structural3DiQueryOptions<'_>,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
     match classify_3di_query_string(p3d, trimmed) {
+        Query3DiClassification::StagedHandle(raw_handle) => {
+            let parsed_ref = parse_staged_structure_ref(raw_handle)?;
+            let effective_chain = merge_chain_selectors(options.query_chain, parsed_ref.chain)?;
+            let resolver = options.staged_resolver.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Staged structure handle '{}' cannot be resolved because no StagedStructureResolver is attached in this execution mode",
+                    parsed_ref.handle
+                )
+            })?;
+            let bundle = resolver.resolve_staged_structure(parsed_ref.handle)?;
+            let chain = bundle.select_chain(effective_chain)?;
+            p3d.search_3di_homologs_with_params(
+                P3dStructuralQueryInput::BySequenceAnd3Di {
+                    residues: chain.precomputed_3d.active_3d_residues(),
+                    states_3di: &chain.states_3di,
+                    query_frame: Some(&chain.precomputed_3d.resolved_3d.ensemble.state0),
+                },
+                params,
+                filter_ctx,
+            )
+        }
         Query3DiClassification::InlineStructureText(inline_text) => {
-            let inline = pvault_3d::pdb_ingest::encode_inline_structure_query(inline_text)?;
+            let clean_chain = merge_chain_selectors(options.query_chain, None)?;
+            let inline = encode_inline_structure_query_for_chain(inline_text, clean_chain)?;
             p3d.search_3di_homologs_with_params(
                 P3dStructuralQueryInput::BySequenceAnd3Di {
                     residues: &inline.residues,
@@ -211,6 +290,11 @@ fn dispatch_classified_3di_query<S: VaultStorage>(
                 },
                 params,
                 filter_ctx,
+            )
+        }
+        Query3DiClassification::LocalStructurePath(raw_path) => {
+            anyhow::bail!(
+                "Local structure file path '{raw_path}' rejected because server-side file path loading is disabled; pass inline .pdb/.cif coordinate text, stage the file via POST /api/v1/structures/stage -> '@s_<16-hex>', or pass a .p3d archive accession (e.g. '1QYS_A')"
             )
         }
         Query3DiClassification::ExplicitP3dChainSelector(kind) => execute_explicit_chain_3di_query(

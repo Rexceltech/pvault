@@ -6,8 +6,8 @@ pub(crate) mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite,
+    federated_search_3di_with_options, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite,
 };
 pub use federated_filter::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
@@ -257,6 +257,44 @@ impl PrecomputedCluster3d {
         }
     }
 
+    /// Constructs an in-memory [`PrecomputedCluster3d`] from a parsed inline `.pdb`/`.cif` chain
+    /// (`EnsembleResolutionSource::InlineStructure`, `p3d_chain_id() == None`, zero `.p3d` aliasing;
+    /// `INV-INLINE-3D-NO-P3D-ALIAS-2`).
+    #[must_use]
+    pub fn from_inline_chain(chain: &pvault_3d::pdb_ingest::ParsedInlineChain) -> Self {
+        let len_u16 = u16::try_from(chain.residues.len()).unwrap_or(u16::MAX);
+        let full_chain_len = u16::try_from(chain.full_chain_len)
+            .ok()
+            .filter(|&v| v > 0)
+            .or_else(|| (len_u16 > 0).then_some(len_u16));
+        let span = pvault_core::types::CanonicalSpan0::from_raw(0, len_u16);
+        let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::InlineStructure,
+            structure_source: Some(chain.source),
+            license: None,
+            chain_residues: chain.residues.clone(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0: chain.frame.clone(),
+                variant_deltas: Vec::new(),
+            },
+            states_3di: Some(chain.states_3di.clone()),
+            span,
+            full_chain_len,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+            ref_segments: chain.ref_segments.clone(),
+            seqres_n_lead: chain.seqres_n_lead,
+            seqres_c_tail: chain.seqres_c_tail,
+            mean_plddt: chain.mean_plddt,
+            mean_b_factor: chain.mean_b_factor,
+            resolution_angstroms: chain.resolution_angstroms,
+            primary_accession: Some(chain.accession.clone()),
+            secondary_accession: None,
+            bound_cofactors: chain.bound_cofactors.clone(),
+            cofactor_contact_positions: chain.cofactor_contact_positions.clone(),
+        };
+        Self::new(chain.residues.clone(), resolved_3d, chain.atoms.clone())
+    }
+
     #[inline]
     #[must_use]
     pub const fn with_slice_frame(mut self, slice_frame: P3dChainSliceFrame) -> Self {
@@ -345,12 +383,18 @@ impl PrecomputedCluster3d {
         }
     }
 
+    /// Returns the backing `.p3d` archive `P3dChainId` when this template originated from a `.p3d`
+    /// vault (`LinkedStructureVault`), or `None` for in-memory inline/staged `.pdb`/`.cif` backbones
+    /// (`InlineStructure`, `INV-INLINE-3D-NO-P3D-ALIAS-2`).
     #[inline]
     #[must_use]
-    pub const fn chain_id(&self) -> pvault_core::types::P3dChainId {
-        let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            self.resolved_3d.source;
-        chain_id
+    pub const fn p3d_chain_id(&self) -> Option<pvault_core::types::P3dChainId> {
+        match self.resolved_3d.source {
+            pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } => {
+                Some(chain_id)
+            }
+            pvault_storage::p3d::EnsembleResolutionSource::InlineStructure => None,
+        }
     }
 
     #[inline]
@@ -1422,7 +1466,10 @@ impl<S: VaultStorage> VaultService<S> {
         atoms_len: usize,
     ) -> P3dChainSliceFrame {
         let pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } =
-            resolved_3d.source;
+            resolved_3d.source
+        else {
+            return P3dChainSliceFrame::FullChain;
+        };
         let Some(raw_entry) = p3d.index_view().chains().get(chain_id.get() as usize) else {
             return P3dChainSliceFrame::SubrangeUnresolvedOffset;
         };

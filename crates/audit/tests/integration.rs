@@ -53,3 +53,6 @@ mod wave9_corpus_regressions;
 
 #[path = "integration/wave_a2_holdout_polish.rs"]
 mod wave_a2_holdout_polish;
+
+#[path = "integration/denovo_3d_parent.rs"]
+mod denovo_3d_parent;

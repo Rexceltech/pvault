@@ -15,7 +15,7 @@ use super::{
     federated_export_filtered_fasta, federated_filter_clusters_with_summary,
     federated_filter_metadata_with_summary, federated_lookup,
     federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
+    federated_resolve_domain_architecture, federated_search_3di_with_options,
     federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
@@ -371,12 +371,30 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         params: &crate::reader::Structural3DiSearchParams,
         filter: &MetadataFilterSpec,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        federated_search_3di_with_resolution_siblings(
+        self.search_3di_with_options(
+            query,
+            params,
+            filter,
+            crate::service::Structural3DiQueryOptions::default(),
+        )
+    }
+
+    /// Executes a 3Di structural homology search with explicit chain selection (`query_chain`)
+    /// and optional tenant-scoped [`crate::service::StagedStructureResolver`].
+    pub fn search_3di_with_options(
+        &self,
+        query: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter: &MetadataFilterSpec,
+        options: crate::service::Structural3DiQueryOptions<'_>,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        federated_search_3di_with_options(
             &self.targets,
             &self.query_resolution_siblings,
             query,
             params,
             filter,
+            options,
         )
     }
 

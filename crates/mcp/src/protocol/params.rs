@@ -101,6 +101,9 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         ("pvault_evaluate_construct", "include_rescue") => Some(
             "removed across all surfaces; use factual surface_audit, dms_window, and batch ranking instead",
         ),
+        ("pvault_evaluate_construct", "parent_chain") => Some(
+            "trimmed from MCP; encode chain as '<path>#<chain>' or '@s_<16-hex>#<chain>' in 'parent', or use CLI/REST",
+        ),
         (
             "pvault_evaluate_construct",
             "where" | "detail" | "include_curves" | "max_active_cols" | "top_k"
@@ -129,6 +132,9 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         }
         ("pvault_measure_3d_geometry", "export_pdb" | "output_pdb_path" | "state_idx") => Some(
             "retired from MCP (locks state_idx=0); use CLI 'pvault measure-3d' or REST /api/v1/seq/{id}/export.pdb for PDB export",
+        ),
+        ("pvault_search_homologs", "query_chain" | "chain") => Some(
+            "trimmed from MCP; encode chain as '<path>#<chain>' or '@s_<16-hex>#<chain>' in 'query', or use CLI/REST",
         ),
         (
             "pvault_search_homologs",
@@ -588,7 +594,7 @@ pub struct SearchHomologsParams {
     pub vault: Option<String>,
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "AA sequence, 3Di accession/seq, or .pdb/.cif.")
+        schemars(description = "AA seq, 3Di acc/seq, .pdb/.cif, or @s_xxxx[#C].")
     )]
     pub query: String,
     #[serde(default)]
@@ -756,9 +762,7 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(
-            description = "WT parent (accession, FASTA, or AA; direct WT audit or mutations/DMS template)."
-        )
+        schemars(description = "Parent (acc/FASTA/AA/.pdb/.cif/@s_xxxx[#C]).")
     )]
     pub parent: Option<String>,
     #[serde(default)]

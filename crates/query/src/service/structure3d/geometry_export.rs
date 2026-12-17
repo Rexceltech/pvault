@@ -85,17 +85,23 @@ impl<S: VaultStorage> VaultService<S> {
         let col_entropies = self.project_column_entropies_for_seq(query.seq_id, active_residues);
 
         let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
-        let EnsembleResolutionSource::LinkedStructureVault { chain_id } = resolved_3d.source;
-        let ref_segments = if preserve_chimera
-            && let Some(p3d) = self.structure_vault.as_deref()
-            && p3d
-                .index_view()
-                .chain_entry(chain_id)
-                .is_some_and(|e| usize::from(e.span_len) == active_residues.len())
-        {
-            p3d.chain_ref_segments(chain_id)
-        } else {
-            &[]
+        let ref_segments = match resolved_3d.source {
+            EnsembleResolutionSource::LinkedStructureVault { chain_id }
+                if preserve_chimera
+                    && self.structure_vault.as_deref().is_some_and(|p3d| {
+                        p3d.index_view()
+                            .chain_entry(chain_id)
+                            .is_some_and(|e| usize::from(e.span_len) == active_residues.len())
+                    }) =>
+            {
+                self.structure_vault
+                    .as_deref()
+                    .map_or(&[][..], |p3d| p3d.chain_ref_segments(chain_id))
+            }
+            EnsembleResolutionSource::InlineStructure if preserve_chimera => {
+                resolved_3d.ref_segments.as_slice()
+            }
+            _ => &[],
         };
         let bare_acc = AccessionDomainQuery::parse(&accession).bare_accession;
         let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(bare_acc);

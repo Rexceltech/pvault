@@ -2329,6 +2329,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return input.spine.pre_resolved_3d.clone();
         }
         let parent = input.explicit_parent?;
+        if let crate::dto::ResolvedParentSource::InlineStructure { precomputed_3d, .. } =
+            &parent.source
+        {
+            return Some(std::sync::Arc::clone(precomputed_3d));
+        }
         if parent.residues.is_empty() || parent.residues == input.chain.residues {
             return None;
         }
@@ -2336,6 +2341,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             crate::dto::ResolvedParentSource::P3dTemplate { chain_id, .. } => self
                 .load_p3d_chain_as_precomputed(*chain_id)
                 .map(std::sync::Arc::new),
+            crate::dto::ResolvedParentSource::InlineStructure { precomputed_3d, .. } => {
+                Some(std::sync::Arc::clone(precomputed_3d))
+            }
             crate::dto::ResolvedParentSource::VaultSequence {
                 seq_id, cluster_id, ..
             } => {
@@ -2660,7 +2668,21 @@ fn apply_vep_3d_fallback<S: VaultStorage>(
             .filter(|out| out.scored().is_some())
             .unwrap_or(msa_fitness)
     } else {
-        vep_candidate.unwrap_or(msa_fitness)
+        match vep_candidate {
+            Some(cand @ FitnessEvalOutcome::AbstainedLowIdentity { .. }) => {
+                if matches!(
+                    msa_fitness,
+                    FitnessEvalOutcome::NotApplicable
+                        | FitnessEvalOutcome::AbstainedShallowClade { .. }
+                ) {
+                    cand
+                } else {
+                    msa_fitness
+                }
+            }
+            Some(cand) => cand,
+            None => msa_fitness,
+        }
     }
 }
 

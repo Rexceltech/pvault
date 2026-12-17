@@ -93,49 +93,6 @@ fn write_3di_search_results(
     Ok(())
 }
 
-fn load_cli_3di_query_or_inline(raw_query: &str) -> anyhow::Result<std::borrow::Cow<'_, str>> {
-    use std::io::{BufRead, BufReader, Read};
-    let trimmed = raw_query.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return Ok(std::borrow::Cow::Borrowed(raw_query));
-    }
-    let path = std::path::Path::new(trimmed);
-    if !path.is_file() {
-        return Ok(std::borrow::Cow::Borrowed(raw_query));
-    }
-    let max_bytes = pvault_3d::pdb_ingest::MAX_INLINE_STRUCTURE_BYTES;
-    let file = std::fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let header_peek = reader.fill_buf()?;
-    let is_gz = header_peek.len() >= 2 && header_peek[0] == 0x1f && header_peek[1] == 0x8b
-        || path
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
-    let mut buf = Vec::new();
-    let cap = (max_bytes as u64).saturating_add(1);
-    if is_gz {
-        flate2::read::MultiGzDecoder::new(reader)
-            .take(cap)
-            .read_to_end(&mut buf)?;
-    } else {
-        reader.take(cap).read_to_end(&mut buf)?;
-    }
-    if buf.len() > max_bytes {
-        anyhow::bail!(
-            "Local structure file '{}' exceeds MAX_INLINE_STRUCTURE_BYTES ({max_bytes} B)",
-            path.display()
-        );
-    }
-    let text = String::from_utf8(buf).map_err(|_| {
-        anyhow::anyhow!(
-            "Local structure file '{}' is not valid UTF-8 (.pdb or .cif text expected)",
-            path.display()
-        )
-    })?;
-    Ok(std::borrow::Cow::Owned(text))
-}
-
 fn run_search_3di(
     args: &SearchArgs,
     group: &VaultGroup<LocalMmapStorage>,
@@ -153,8 +110,28 @@ fn run_search_3di(
         limit: args.limit,
     };
     params_3di.validate()?;
-    let resolved_query = load_cli_3di_query_or_inline(query)?;
-    let hits = group.search_3di_with_params(&resolved_query, &params_3di, filter)?;
+    let trimmed = query.trim();
+    let (loaded_text, loaded_chain) =
+        if pvault_query::service::looks_like_local_structure_path(trimmed) {
+            let loaded = pvault_query::service::read_local_structure_file_bounded(trimmed)?;
+            (Some(loaded.text), loaded.chain_suffix)
+        } else {
+            (None, None)
+        };
+    let effective_query = loaded_text.as_deref().unwrap_or(trimmed);
+    let query_chain = pvault_query::service::merge_chain_selectors(
+        args.chain.as_deref(),
+        loaded_chain.as_deref(),
+    )?;
+    let hits = group.search_3di_with_options(
+        effective_query,
+        &params_3di,
+        filter,
+        pvault_query::service::Structural3DiQueryOptions {
+            query_chain,
+            staged_resolver: None,
+        },
+    )?;
 
     write_3di_search_results(args, &hits, out)
 }
@@ -550,9 +527,9 @@ pub(crate) fn cmd_serve_mcp(
 
 #[cfg(test)]
 mod tests {
-    use super::load_cli_3di_query_or_inline;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use pvault_query::service::read_local_structure_file_bounded;
     use std::io::Write;
 
     #[test]
@@ -563,9 +540,16 @@ mod tests {
 
         let plain_path = dir.path().join("query.pdb");
         std::fs::write(&plain_path, pdb_text).expect("write plain");
-        let loaded_plain =
-            load_cli_3di_query_or_inline(plain_path.to_str().expect("utf8")).expect("load plain");
-        assert_eq!(loaded_plain, pdb_text);
+        let loaded_plain = read_local_structure_file_bounded(plain_path.to_str().expect("utf8"))
+            .expect("load plain");
+        assert_eq!(loaded_plain.text, pdb_text);
+        assert_eq!(loaded_plain.chain_suffix, None);
+
+        let with_chain = format!("{}#B", plain_path.display());
+        let loaded_chain =
+            read_local_structure_file_bounded(&with_chain).expect("load plain with #B");
+        assert_eq!(loaded_chain.text, pdb_text);
+        assert_eq!(loaded_chain.chain_suffix.as_deref(), Some("B"));
 
         let gz_path = dir.path().join("query.pdb.gz");
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
@@ -573,8 +557,13 @@ mod tests {
         let gz_bytes = enc.finish().expect("gz finish");
         std::fs::write(&gz_path, gz_bytes).expect("write gz");
         let loaded_gz =
-            load_cli_3di_query_or_inline(gz_path.to_str().expect("utf8")).expect("load gz");
-        assert_eq!(loaded_gz, pdb_text);
+            read_local_structure_file_bounded(gz_path.to_str().expect("utf8")).expect("load gz");
+        assert_eq!(loaded_gz.text, pdb_text);
+
+        let missing = dir.path().join("1QYS.pdb");
+        let err = read_local_structure_file_bounded(missing.to_str().expect("utf8"))
+            .expect_err("missing local structure file must fail closed");
+        assert!(err.to_string().contains("not found on disk"));
     }
 
     #[test]
@@ -601,6 +590,7 @@ mod tests {
             },
             where_clause: None,
             dedup_by_protein: false,
+            chain: None,
             limit: NonZeroU32::new(25).expect("nonzero"),
             format: Some(CliOutputFormat::BlastM8),
             json: false,
@@ -701,6 +691,7 @@ mod tests {
             },
             where_clause: None,
             dedup_by_protein: false,
+            chain: None,
             limit: NonZeroU32::new(25).expect("nonzero"),
             format: Some(CliOutputFormat::BlastM8),
             json: false,

@@ -539,6 +539,8 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         vault_name: Some(vault_name),
         cluster_selector: None,
         parent: None,
+        parent_chain: None,
+        staged_structure_resolver: None,
         candidate_seqs: None,
         intent: ConstructCompartmentIntent::Cytosolic,
         host: None,

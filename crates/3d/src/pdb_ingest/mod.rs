@@ -13,6 +13,7 @@ mod ascii;
 pub mod assembly;
 mod chain_builder;
 mod entity_meta;
+pub mod inline;
 pub mod mmcif;
 pub mod pdb;
 mod quality;
@@ -37,6 +38,13 @@ pub use assembly::{
     Se3Transform, compute_ca_bounding_sphere, expand_oper_expression, fit_rigid_se3_kabsch,
 };
 pub use entity_meta::{AlphaFoldFragmentId, parse_alphafold_identifier};
+pub use inline::{
+    InlineProvenanceKind, MAX_CHAIN_SELECTOR_LEN, MAX_INLINE_STRUCTURE_CHAINS, ParsedInlineChain,
+    ParsedInlineStructure, STAGED_STRUCTURE_HANDLE_LEN, StagedStructureRef,
+    encode_inline_structure_query_for_chain, is_valid_chain_selector,
+    looks_like_staged_structure_handle, parse_inline_structure_chains, parse_staged_structure_ref,
+    split_structure_chain_suffix,
+};
 pub use mmcif::*;
 pub use pdb::*;
 pub use quality::{
@@ -44,10 +52,9 @@ pub use quality::{
 };
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun};
-use crate::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, P3dLigandContactInput, RawRefSeqSegment, Residue,
-    State3Di, StructureReleaseDate, StructureSource, TaxId, decode_modality_scalar_quality,
+    State3Di, StructureReleaseDate, StructureSource, TaxId,
 };
 pub use pvault_core::types::{
     LigandContactEntry, P3dLigandContactInput as ParsedLigandContact, RawLigandChemistryDesc,
@@ -340,40 +347,5 @@ pub struct InlineStructureQuery {
 /// and `MAX_3DI_QUERY_RESIDUES` (`4,096`), and encodes its Model 1 backbone into a 20-state
 /// `State3Di-v2` structural sequence and `AnchoredTorsionFrame` (`~150 µs` for 300 aa, `INV-INLINE-3DI-QUERY-ENCODE`).
 pub fn encode_inline_structure_query(raw_text: &str) -> anyhow::Result<InlineStructureQuery> {
-    if raw_text.len() > MAX_INLINE_STRUCTURE_BYTES {
-        anyhow::bail!(
-            "Inline 3D structure query ({} bytes) exceeds MAX_INLINE_STRUCTURE_BYTES ({} bytes / 4 MiB)",
-            raw_text.len(),
-            MAX_INLINE_STRUCTURE_BYTES
-        );
-    }
-    let chains = parse_structure_bytes(raw_text.as_bytes(), None)?;
-    let Some(mut chain) = chains.into_iter().find(|c| !c.models.is_empty()) else {
-        anyhow::bail!(
-            "Inline 3D structure query contains no valid polypeptide chains with >= 2 complete (N, CA, C) backbone residues"
-        );
-    };
-    let model = chain.models.swap_remove(0);
-    if model.residues.len() > MAX_3DI_QUERY_RESIDUES {
-        anyhow::bail!(
-            "Inline 3D structure chain '{}' has {} residues, exceeding MAX_3DI_QUERY_RESIDUES ({})",
-            chain.primary_accession,
-            model.residues.len(),
-            MAX_3DI_QUERY_RESIDUES
-        );
-    }
-    let states_3di = extract_3di_sequence_with_gaps(&model.atoms, &model.gap_runs);
-    let (frame, q) = model.to_anchored_torsion_frame_for_source(chain.source)?;
-    let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(chain.source, q.col0_mean_q);
-    Ok(InlineStructureQuery {
-        accession: chain.primary_accession,
-        chain_label: chain.chain_label,
-        source: chain.source,
-        residues: model.residues,
-        atoms: model.atoms,
-        states_3di,
-        frame,
-        mean_plddt,
-        mean_b_factor,
-    })
+    encode_inline_structure_query_for_chain(raw_text, None)
 }

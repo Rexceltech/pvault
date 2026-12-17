@@ -215,9 +215,10 @@ pub(crate) fn compute_template_rank_key(
         cov.effective_cov_pct(is_exp),
         cov_target_pct,
     );
-    match p3d_view {
-        Some(v) => base.with_optional_ranking_policy_in_view(p3d_ctx.chain_id(), v, policy),
-        None => base.with_optional_ranking_policy(p3d_ctx.chain_id(), policy),
+    match (p3d_ctx.p3d_chain_id(), p3d_view) {
+        (Some(cid), Some(v)) => base.with_optional_ranking_policy_in_view(cid, v, policy),
+        (Some(cid), None) => base.with_optional_ranking_policy(cid, policy),
+        (None, _) => base,
     }
 }
 
@@ -325,10 +326,8 @@ pub(super) fn precomputed_template_matches_pdb_id(
     let Some(acc) = p3d_ctx.resolved_3d.primary_accession.as_deref() else {
         return false;
     };
-    let stem = pvault_query::service::colabfold::normalize_colabfold_template_id(
-        acc,
-        p3d_ctx.chain_id().get(),
-    );
+    let cid_raw = p3d_ctx.p3d_chain_id().map_or(0, P3dChainId::get);
+    let stem = pvault_query::service::colabfold::normalize_colabfold_template_id(acc, cid_raw);
     stem.len() == 4 && stem.eq_ignore_ascii_case(pdb_id)
 }
 
@@ -903,7 +902,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let construct_len = spec.construct_slice.residues().len();
         let p3d_view = p3d.index_view();
         let policy = self.template_ranking_policy(spec.monomer_pref);
-        let incumbent_cid = incumbent.map(PrecomputedCluster3d::chain_id);
+        let incumbent_cid = incumbent.and_then(PrecomputedCluster3d::p3d_chain_id);
         let rank_ctx = ExpRankCtx {
             p3d_view: &p3d_view,
             incumbent_cid,
@@ -927,7 +926,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
         let mut inc_sec_acc: Option<&str> = None;
         if let Some(inc) = incumbent {
-            inc_sec_acc = p3d.secondary_accession(PrecomputedCluster3d::chain_id(inc));
+            inc_sec_acc = inc
+                .p3d_chain_id()
+                .and_then(|cid| p3d.secondary_accession(cid));
             for_each_by_accession_uncertified_cid(
                 p3d,
                 inc,

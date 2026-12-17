@@ -1693,7 +1693,8 @@ fn read_prosite_and_3di_schema() -> Value {
                 "@3di_beta_hairpin",
                 "@3di_rossmann_bab",
                 "@3di_coiled_coil_long"
-            ]
+            ],
+            "structure_inputs": "pvault_search_homologs(mode='structural_3di') and pvault_evaluate_construct(parent=...) accept .p3d accessions, inline .pdb/.cif (<=4MiB), local paths with optional '#<chain>' on stdio MCP, or staged '@s_<16-hex>[#<chain>]' handles from POST /api/v1/structures/stage over HTTP."
         }
     })
 }
@@ -1806,6 +1807,15 @@ fn read_workflows_guide() -> Value {
                     "Step 1: Narrow a family via pvault_query(query=\"FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
                     "Step 2 (Monomer A3M): Call pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70') -> read full .a3m via resources/read on returned artifact_uri ('pvault://artifact/<id>?offset=0&limit=12000') or download_url.",
                     "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all') -> fetch full .tar.gz via download_url or paired/uniref text via artifact_uri."
+                ]
+            },
+            {
+                "id": "denovo_3d_parent_and_fold_search",
+                "title": "4. De Novo 3D Fold Search & Structure-Anchored Construct Audit",
+                "steps": [
+                    "Step 1 (Remote HTTP): Stage a .pdb/.cif once via POST /api/v1/structures/stage (raw text/plain body, <=4MiB) -> returns '@s_<16-hex>' and chain list (on local stdio MCP, pass 'path/to/design.pdb#A' directly).",
+                    "Step 2 (3Di Fold Search): Call pvault_search_homologs(query='@s_<16-hex>#A', mode='structural_3di') -> ranks structural homologs by TM-score/3Di.",
+                    "Step 3 (De Novo Audit / VEP): Call pvault_evaluate_construct(parent='@s_<16-hex>#A', mutations=['V01=L42A']) -> anchors PVVEP07 3D-only VEP (>=90% id) and 3D surface/redox checks directly on the uploaded backbone."
                 ]
             }
         ]

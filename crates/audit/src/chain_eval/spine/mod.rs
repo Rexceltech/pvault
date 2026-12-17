@@ -209,9 +209,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         if let Some(arc) = resolved.primary_3d.as_ref()
             && !arc.is_subrange_sliced()
+            && let Some(cid) = arc.p3d_chain_id()
         {
             p3d_cache
-                .entry(arc.chain_id())
+                .entry(cid)
                 .or_insert_with(|| std::sync::Arc::clone(arc));
         }
         if !spec.is_parent_anchored_3d {
