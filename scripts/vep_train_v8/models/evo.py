@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Standalone `PVVEP08` `EvoTowerV6` (`4L d=160`, clean `218D`, optional `91D` BLOSUM62 PCA-4, `0` aux heads)."""
+"""Standalone `PVVEP08` `EvoTowerV6` (`4L d=160`, `238D` with pure-`LW-I-7` `#34`, optional `hopfield_rank=0`, optional `91D` BLOSUM62 PCA-4, `0` aux heads)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ..constants import (
     EVO_V8_OFF_CLADE_DEPTH,
     EVO_V8_OFF_CLADE_JUMP,
     EVO_V8_OFF_DH,
+    EVO_V8_OFF_E_IND,
     EVO_V8_OFF_GAUSS_DCA_SUMMARY,
     EVO_V8_OFF_HAS_MSA_COL,
     EVO_V8_OFF_JSD,
@@ -106,6 +107,12 @@ class EvoV6Config:
     ctmc_k: float = PVVEP08_DEFAULT_CTMC_K
     js_shrink_k: float = PVVEP08_DEFAULT_JS_SHRINK_K
     use_blosum_pca4_edge: bool = False
+
+    def __post_init__(self) -> None:
+        if not (1 <= int(self.j_low_rank) <= NUM_AA_CHANNELS):
+            raise ValueError(f"EvoV6Config.j_low_rank must be in 1..={NUM_AA_CHANNELS}, got {self.j_low_rank}")
+        if not (0 <= int(self.hopfield_rank) <= 8):
+            raise ValueError(f"EvoV6Config.hopfield_rank must be in 0..=8, got {self.hopfield_rank}")
 
     @classmethod
     def for_hidden_dim(
@@ -211,8 +218,9 @@ class EvoTowerV6(nn.Module):
         self.head_c_anti: nn.Linear | None = nn.Linear(self.cfg.j_head_hidden, anti_dim, bias=False) if anti_dim > 0 else None
         self.triu_r = TriuSymSkewIndex(r)
 
-        self.head_hopfield = nn.Linear(d, NUM_AA_CHANNELS * int(self.cfg.hopfield_rank))
-        self.hopfield_gamma_raw = nn.Parameter(torch.full((int(self.cfg.hopfield_rank),), -2.0))
+        r_phy = int(self.cfg.hopfield_rank)
+        self.head_hopfield: nn.Linear | None = nn.Linear(d, NUM_AA_CHANNELS * r_phy) if r_phy > 0 else None
+        self.hopfield_gamma_raw: nn.Parameter | None = nn.Parameter(torch.full((r_phy,), -2.0)) if r_phy > 0 else None
         self.head_indel_hmm = nn.Linear(d, NUM_INDEL_HMM_CHANNELS)
         self.head_ins_aa = nn.Linear(d, NUM_AA_CHANNELS)
 
@@ -293,11 +301,14 @@ class EvoTowerV6(nn.Module):
                 + g_cl[..., 1:2] * ((c_d - c_d.mean(dim=-1, keepdim=True)) * (rm & has_col & (c_d.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32))
             )
 
-            b4, b16 = nf32[..., EVO_V8_OFF_BOLTZ_B4 : EVO_V8_OFF_BOLTZ_B4 + 20], nf32[..., EVO_V8_OFF_BOLTZ_B16 : EVO_V8_OFF_BOLTZ_B16 + 20]
+            b4 = nf32[..., EVO_V8_OFF_BOLTZ_B4 : EVO_V8_OFF_BOLTZ_B4 + 20]
+            b16 = nf32[..., EVO_V8_OFF_BOLTZ_B16 : EVO_V8_OFF_BOLTZ_B16 + 20]
+            e_ind = nf32[..., EVO_V8_OFF_E_IND : EVO_V8_OFF_E_IND + 20]
             g_bo = float(self.cfg.boltz_skip_max_scale) * torch.sigmoid(self.boltz_gate_fc2(F.gelu(self.boltz_gate_fc1(gate_in))))
             boltz_skip = (
                 g_bo[..., 0:1] * ((b4 - b4.mean(dim=-1, keepdim=True)) * (rm & has_col & (b4.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32))
                 + g_bo[..., 1:2] * ((b16 - b16.mean(dim=-1, keepdim=True)) * (rm & has_col & (b16.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32))
+                + g_bo[..., 2:3] * ((e_ind - e_ind.mean(dim=-1, keepdim=True)) * (rm & has_col & (e_ind.abs().sum(dim=-1) > 1.0e-6)).unsqueeze(-1).to(torch.float32))
             )
 
             h_skip_raw = ctmc_skip + clade_skip + boltz_skip
@@ -349,9 +360,12 @@ class EvoTowerV6(nn.Module):
             s_j_b = neff_prot / (neff_prot + float(self.cfg.js_shrink_k))
             j_c_p = j_c_p_un * s_j_b.index_select(0, pb)[:, None, None]
             h_skip, gate_in = self._compute_site_skips(nf32, rm, neff_col)
-            w_raw = self.head_hopfield(h32).reshape(n_pad, NUM_AA_CHANNELS, int(self.cfg.hopfield_rank))
-            hop_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
-            hop_g = F.softplus(self.hopfield_gamma_raw.to(torch.float32)).unsqueeze(0) * (s_j_b / torch.sqrt(batch["lengths"].to(device=h_out.device, dtype=torch.float32).clamp_min(1.0))).unsqueeze(-1)
+            hop_w: Tensor | None = None
+            hop_g: Tensor | None = None
+            if self.head_hopfield is not None and self.hopfield_gamma_raw is not None:
+                w_raw = self.head_hopfield(h32).reshape(n_pad, NUM_AA_CHANNELS, int(self.cfg.hopfield_rank))
+                hop_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
+                hop_g = F.softplus(self.hopfield_gamma_raw.to(torch.float32)).unsqueeze(0) * (s_j_b / torch.sqrt(batch["lengths"].to(device=h_out.device, dtype=torch.float32).clamp_min(1.0))).unsqueeze(-1)
 
             gdca_sc: Tensor | None = None
             if self.cfg.use_gauss_dca_skip:
@@ -404,9 +418,12 @@ class EvoTowerV6(nn.Module):
             s_j_b = neff_prot / (neff_prot + float(self.cfg.js_shrink_k))
             j_c_p = j_c_p_un * s_j_b.index_select(0, pb)[:, None, None]
             h_skip, gate_in = self._compute_site_skips(nf32, rm, neff_col)
-            w_raw = self.head_hopfield(h32).reshape(bsz, seq_len, NUM_AA_CHANNELS, int(self.cfg.hopfield_rank))
-            hop_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
-            hop_g = F.softplus(self.hopfield_gamma_raw.to(torch.float32)).unsqueeze(0) * (s_j_b / torch.sqrt(rm.to(torch.float32).sum(dim=1).clamp_min(1.0))).unsqueeze(-1)
+            hop_w = None
+            hop_g = None
+            if self.head_hopfield is not None and self.hopfield_gamma_raw is not None:
+                w_raw = self.head_hopfield(h32).reshape(bsz, seq_len, NUM_AA_CHANNELS, int(self.cfg.hopfield_rank))
+                hop_w = (w_raw - w_raw.mean(dim=-2, keepdim=True)) * rm_f.unsqueeze(-1)
+                hop_g = F.softplus(self.hopfield_gamma_raw.to(torch.float32)).unsqueeze(0) * (s_j_b / torch.sqrt(rm.to(torch.float32).sum(dim=1).clamp_min(1.0))).unsqueeze(-1)
 
             gdca_sc: Tensor | None = None
             if self.cfg.use_gauss_dca_skip:

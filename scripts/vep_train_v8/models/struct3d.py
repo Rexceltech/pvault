@@ -180,20 +180,21 @@ class Struct3dV4Config:
     gpu_coord_noise_min: float = 0.02
     gpu_coord_noise_max: float = 0.30
     phys_skip_l2_anchor: float = S3D_V4_PHYS_SKIP_L2_ANCHOR
+    freeze_mj_skip: bool = False
 
     @classmethod
     def for_hidden_dim(
         cls, hidden_dim: int = 128, *, num_layers: int = 4, k_neighbors: int = VEP_DEFAULT_K_NEIGHBORS,
         partner_k_neighbors: int = VEP_DEFAULT_PARTNER_K_NEIGHBORS, max_partner_nodes: int = MAX_PARTNER_RESIDUES,
         dropout: float = 0.1, gpu_coord_noise_min: float = 0.02, gpu_coord_noise_max: float = 0.30,
-        phys_skip_l2_anchor: float = S3D_V4_PHYS_SKIP_L2_ANCHOR,
+        phys_skip_l2_anchor: float = S3D_V4_PHYS_SKIP_L2_ANCHOR, freeze_mj_skip: bool = False,
     ) -> Struct3dV4Config:
         return cls(
             hidden_dim=hidden_dim, msg_dim=hidden_dim * 2, ffn_dim=hidden_dim * 4, j_head_hidden=hidden_dim * 2,
             num_layers=num_layers, k_neighbors=k_neighbors, partner_k_neighbors=partner_k_neighbors,
             max_partner_nodes=max_partner_nodes, dropout=dropout,
             gpu_coord_noise_min=gpu_coord_noise_min, gpu_coord_noise_max=gpu_coord_noise_max,
-            phys_skip_l2_anchor=phys_skip_l2_anchor,
+            phys_skip_l2_anchor=phys_skip_l2_anchor, freeze_mj_skip=bool(freeze_mj_skip),
         )
 
     @property
@@ -223,6 +224,7 @@ class Struct3dV4Config:
             "use_gnm_dynamics": True, "gpu_coord_noise_min": float(self.gpu_coord_noise_min),
             "gpu_coord_noise_max": float(self.gpu_coord_noise_max),
             "phys_skip_l2_anchor": float(self.phys_skip_l2_anchor),
+            "freeze_mj_skip": bool(self.freeze_mj_skip),
         }
 
     @classmethod
@@ -240,6 +242,7 @@ class Struct3dV4Config:
             gpu_coord_noise_min=float(data.get("gpu_coord_noise_min", 0.0)),
             gpu_coord_noise_max=float(data.get("gpu_coord_noise_max", 0.0)),
             phys_skip_l2_anchor=float(data.get("phys_skip_l2_anchor", S3D_V4_PHYS_SKIP_L2_ANCHOR)),
+            freeze_mj_skip=bool(data.get("freeze_mj_skip", False)),
         )
 
 
@@ -288,7 +291,10 @@ class Struct3dTowerV4(nn.Module):
         self.register_buffer("_pos_phi_gly_basis_kcal", torch.from_numpy(POS_PHI_GLY_BASIS_KCAL_F32.copy()), persistent=False)
 
     def effective_phys_skip_weights(self) -> Tensor:
-        return F.softplus(self.phys_skip_weight_raw.to(torch.float32))
+        raw = self.phys_skip_weight_raw.to(torch.float32)
+        if self.cfg.freeze_mj_skip:
+            raw = torch.cat([raw[:2].detach(), raw[2:]], dim=0)
+        return F.softplus(raw)
 
     def compute_phys_skip_l2_anchor_loss(self) -> Tensor:
         lam = self.effective_phys_skip_weights()

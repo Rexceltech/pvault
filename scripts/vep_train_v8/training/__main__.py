@@ -37,10 +37,19 @@ def _parse_int_csv(spec: str) -> tuple[int, ...]:
     return tuple(sorted(set(vals)))
 
 
+def _parse_tier_probs(spec: str) -> tuple[float, float, float]:
+    parts = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"--evo-tier-probs requires exactly 3 comma-separated floats, got {spec!r}")
+    vals = tuple(float(tok) for tok in parts)
+    return (vals[0], vals[1], vals[2])
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Standalone PVVEP08 unsupervised tower trainer (Struct3dTowerV4 / EvoTowerV6)")
     p.add_argument("--train-tower", required=True, choices=("struct3d_v4", "struct3d", "evo_v6"))
     p.add_argument("--shards-dir", required=True)
+    p.add_argument("--gemme-ind-sidecar-dir", default=None)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--fold-override", default=None)
     p.add_argument("--fold-override-sha256", default=None)
@@ -64,6 +73,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Struct3dTowerV4 safe defaults (GPU noise 0.02..0.30 A)
     p.add_argument("--s3d-gpu-coord-noise-min", type=float, default=0.02)
     p.add_argument("--s3d-gpu-coord-noise-max", type=float, default=0.30)
+    p.add_argument("--freeze-mj-skip", action="store_true")
     # EvoTowerV6 knobs (Arm-B GaussDCA on by default, Shell-0 dropout 0.30 by default)
     p.add_argument("--evo-j-low-rank", type=int, default=PVVEP08_DEFAULT_J_LOW_RANK)
     p.add_argument("--evo-hopfield-rank", type=int, default=PVVEP08_DEFAULT_HOPFIELD_RANK)
@@ -72,6 +82,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--evo-ctmc-k", type=float, default=PVVEP08_DEFAULT_CTMC_K)
     p.add_argument("--evo-js-shrink-k", type=float, default=PVVEP08_DEFAULT_JS_SHRINK_K)
     p.add_argument("--evo-shell0-dropout-prob", type=float, default=0.30)
+    p.add_argument("--evo-tier-probs", default="0.25,0.35,0.40")
     # Optimization & scheduling
     p.add_argument("--optimizer", default="muon", choices=("muon", "adamw"))
     p.add_argument("--lr", type=float, default=1.0e-3)
@@ -149,6 +160,7 @@ def main(argv: list[str] | None = None) -> None:
             dropout=float(args.dropout),
             gpu_coord_noise_min=float(args.s3d_gpu_coord_noise_min),
             gpu_coord_noise_max=float(args.s3d_gpu_coord_noise_max),
+            freeze_mj_skip=bool(args.freeze_mj_skip),
         )
     else:
         model_cfg = EvoV6Config.for_hidden_dim(
@@ -209,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
             msa_col_mask_prob=float(args.msa_col_mask_prob), msa_span_mask_frac=float(args.msa_span_mask_frac),
             shallow_shell_drop_prob=float(args.shallow_shell_drop_prob), edge_3d_drop_prob=float(args.edge_3d_drop_prob),
             token_3di_drop_prob=float(args.token_3di_drop_prob), msa_depth_thin_prob=float(args.msa_depth_thin_prob),
+            tier_probs=_parse_tier_probs(args.evo_tier_probs),
         ),
         loss_weights=lw,
         optimizer_kind=OptimizerKind(args.optimizer),
@@ -229,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
         fold_override=args.fold_override,
         fold_override_sha256=args.fold_override_sha256,
         evo_shell0_dropout_prob=float(args.evo_shell0_dropout_prob),
+        gemme_ind_sidecar_dir=args.gemme_ind_sidecar_dir,
         profile_steps=(max(int(args.profile_steps), 10) if args.profile else int(args.profile_steps)),
     )
 

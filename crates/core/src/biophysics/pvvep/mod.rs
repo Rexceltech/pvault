@@ -85,9 +85,9 @@ pub use optimize::{
     PvvepOptimizeError, SiteConstraint, SiteMutation, optimize_constructs, pairwise_hamming,
 };
 pub use pvvep08_format::{
-    Pvvep08Config, Pvvep08EvoConfig, Pvvep08FusionConfig, Pvvep08Struct3dMemberView,
-    Pvvep08WeightsProof, Pvvep08WeightsView, RawPvvep08Header, SyntheticPvvep08Spec,
-    build_synthetic_pvvep08_buf, compute_pvvep08_evo_member_stride_u64,
+    Pvvep08Config, Pvvep08EvoConfig, Pvvep08EvoMemberView, Pvvep08FusionConfig,
+    Pvvep08Struct3dMemberView, Pvvep08WeightsProof, Pvvep08WeightsView, RawPvvep08Header,
+    SyntheticPvvep08Spec, build_synthetic_pvvep08_buf, compute_pvvep08_evo_member_stride_u64,
     compute_pvvep08_header_crc32c, compute_pvvep08_s3d_member_stride_u64, validate_pvvep08_bytes,
 };
 pub use pvvep08_fusion::{

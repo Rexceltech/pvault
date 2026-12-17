@@ -29,7 +29,9 @@ from ..calibration import option_a_bins as new_bins
 from ..calibration.solver import calibrate_pvvep08_temperature
 from ..constants import (
     EVO_V6_MODEL_ARCH,
+    PVVEP08_EVO_NODE_IN_DIM,
     STRUCT3D_V4_MODEL_ARCH,
+    CalibCondContext,
     CalibTargetMode,
     FusionMode,
     SelectMetric,
@@ -175,7 +177,10 @@ class TestShadowOracleParity(unittest.TestCase):
                         )
                         o_list.append(e_old)
                         n_list.append(e_new)
-                        self.assertLessEqual(float(np.max(np.abs(e_old.node_feat - e_new.node_feat))), 1.0e-6)
+                        self.assertEqual(e_new.node_feat.shape[1], PVVEP08_EVO_NODE_IN_DIM)
+                        self.assertLessEqual(float(np.max(np.abs(e_old.node_feat[:, :209] - e_new.node_feat[:, :209]))), 1.0e-6)
+                        self.assertLessEqual(float(np.max(np.abs(e_old.node_feat[:, 209:212] - e_new.node_feat[:, 229:232]))), 1.0e-6)
+                        self.assertLessEqual(float(np.max(np.abs(e_old.node_feat[:, 212:218] - e_new.node_feat[:, 232:238]))), 1.0e-6)
                         self.assertEqual(e_old.is_superres_tier, e_new.is_superres_tier)
                         self.assertEqual(e_old.is_masked_view, e_new.is_masked_view)
                         self.assertTrue(np.array_equal(e_old.nbr_idx, e_new.nbr_idx))
@@ -192,7 +197,10 @@ class TestShadowOracleParity(unittest.TestCase):
         if old_e91_s:
             op = old_v8.collate_evo_v6_packed(old_e91_s, pad_multiple=32)
             npk = collate_evo_v6_packed(new_e91_s, pad_multiple=32)
-            for k in ("node_feat", "flat_edge_idx", "edge_mask", "pair_u", "pair_v", "blosum_pca4_edge", "is_superres_tier"):
+            self.assertLessEqual(float((op["node_feat"][:, :209].float() - npk["node_feat"][:, :209].float()).abs().max().item()), 1.0e-6)
+            self.assertLessEqual(float((op["node_feat"][:, 209:212].float() - npk["node_feat"][:, 229:232].float()).abs().max().item()), 1.0e-6)
+            self.assertLessEqual(float((op["node_feat"][:, 212:218].float() - npk["node_feat"][:, 232:238].float()).abs().max().item()), 1.0e-6)
+            for k in ("flat_edge_idx", "edge_mask", "pair_u", "pair_v", "blosum_pca4_edge", "is_superres_tier"):
                 self.assertLessEqual(float((op[k].float() - npk[k].float()).abs().max().item()), 1.0e-6, f"Packed mismatch on {k}")
 
     def test_gate1_feature_and_data_parity_synthetic_and_real(self) -> None:
@@ -284,85 +292,53 @@ class TestShadowOracleParity(unittest.TestCase):
                 self.assertLessEqual(float((po - pn).abs().max().item()), 1.0e-5, f"s3d step {name}")
                 self.assertLessEqual(float((ema_os.shadow[name] - ema_ns.shadow[name]).abs().max().item()), 1.0e-5, f"s3d ema {name}")
 
-            # ---- (B) EvoTowerV6 (pca4=False/True x padded/packed) ----
+            # ---- (B) EvoTowerV6 238D (pca4=False/True x hopfield_rank=0/8: padded vs packed parity) ----
             for use_pca4 in (False, True):
-                for packed in (False, True):
-                    seed_everything(13 + int(use_pca4) * 10 + int(packed))
-                    old_ecfg = old_v8.EvoTowerV6Config.for_hidden_dim(
-                        hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
-                        use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4, use_priv3d_aux=False,
-                    )
+                for hop_r in (0, 8):
+                    seed_everything(13 + int(use_pca4) * 10 + hop_r)
                     new_ecfg = EvoV6Config.for_hidden_dim(
                         hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
-                        use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4,
+                        hopfield_rank=hop_r, use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4,
                     )
-                    m_old_e = old_v8.EvoTowerV6(old_ecfg).train()
-                    m_new_e = EvoTowerV6(new_ecfg).train()
-                    m_new_e.load_state_dict(m_old_e.state_dict(), strict=True)
-
-                    om_e, od_e, ond_e = _old_partition_name_sets(m_old_e)
-                    n_part_e = partition_params_for_muon(m_new_e)
-                    self.assertEqual(om_e, set(n_part_e.muon_names))
-                    self.assertEqual(od_e, set(n_part_e.adamw_decay_names))
-                    self.assertEqual(ond_e, set(n_part_e.adamw_nodecay_names))
-
-                    with OldCorpus(shd) as oc, NewCorpus(shd) as nc:
-                        os_list = [
-                            old_v8.build_evo_v6_sample_numpy(oc[i], is_training=True, model_cfg=old_ecfg, dropout_cfg=OldDropCfg(), rng=old_make_rng(7, 1, i), shell0_dropout_prob=0.30)
-                            for i in range(3)
-                        ]
+                    m_pad = EvoTowerV6(new_ecfg).train()
+                    m_pck = EvoTowerV6(new_ecfg).train()
+                    m_pck.load_state_dict(m_pad.state_dict(), strict=True)
+                    with NewCorpus(shd) as nc:
                         ns_list = [
-                            build_evo_v6_sample_numpy(nc[i], is_training=True, k_neighbors=10, use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4, dropout_cfg=NewDropCfg(), rng=new_make_rng(7, 1, i), shell0_dropout_prob=0.30)
+                            build_evo_v6_sample_numpy(
+                                nc[i], is_training=True, k_neighbors=10, use_gauss_dca_skip=True,
+                                use_blosum_pca4_edge=use_pca4, dropout_cfg=NewDropCfg(),
+                                rng=new_make_rng(7, 1, i), shell0_dropout_prob=0.30,
+                            )
                             for i in range(3)
                         ]
-                    ob_e = old_v8.collate_evo_v6_packed(os_list, pad_multiple=32) if packed else old_v8.collate_evo_v6_batch(os_list)
-                    nb_e: Any = collate_evo_v6_packed(ns_list, pad_multiple=32) if packed else collate_evo_v6_padded(ns_list)
-
-                    out_oe = m_old_e(ob_e, return_aux=False)
-                    out_ne = m_new_e(nb_e)
-                    self.assertLessEqual(float((out_oe.h_i - out_ne.h_i).abs().max().item()), 1.0e-6)
-                    assert out_oe.j_c_p is not None and out_ne.j_c_p is not None
-                    assert out_oe.j_u_dc is not None and out_ne.j_u_dc is not None
-                    self.assertLessEqual(float((out_oe.j_c_p - out_ne.j_c_p).abs().max().item()), 1.0e-6)
-                    self.assertLessEqual(float((out_oe.j_u_dc - out_ne.j_u_dc).abs().max().item()), 1.0e-6)
-                    self.assertLessEqual(float((out_oe.indel_hmm_logits - out_ne.indel_hmm_logits).abs().max().item()), 1.0e-6)
-                    self.assertLessEqual(float((out_oe.ins_aa_logits - out_ne.ins_aa_logits).abs().max().item()), 1.0e-6)
-                    assert out_oe.hopfield_w is not None and out_ne.hopfield_w is not None
-                    self.assertLessEqual(float((out_oe.hopfield_w - out_ne.hopfield_w).abs().max().item()), 1.0e-6)
-
-                    olw_e = _zero_aux_old_weights(OldTowerKind.EVO_V6, w_indel_hmm=0.50, w_ins_aa=0.25)
+                    b_pad = collate_evo_v6_padded(ns_list)
+                    b_pck = collate_evo_v6_packed(ns_list, pad_multiple=32)
+                    out_pad = m_pad(b_pad)
+                    out_pck = m_pck(b_pck)
+                    if hop_r == 0:
+                        self.assertIsNone(out_pad.hopfield_w)
+                        self.assertIsNone(out_pck.hopfield_w)
+                    else:
+                        assert out_pad.hopfield_w is not None and out_pck.hopfield_w is not None
                     nlw_e = LossWeights.for_tower(TowerKind.EVO_V6)
-                    obd_e = old_m2.compute_evo_v4_losses(out_oe, ob_e, olw_e, decoupled_masking=True)
-                    nbd_e = compute_evo_v6_losses(out_ne, nb_e, nlw_e, decoupled_masking=True)
-                    self.assertLessEqual(abs(float(obd_e.total.item()) - float(nbd_e.total.item())), 1.0e-6)
-                    for ok_name, nk_name in (
-                        ("potts_homolog_nll", "homolog_nll"),
-                        ("deep_msa_kl", "deep_msa_kl"),
-                        ("indel_hmm_bce", "indel_hmm"),
-                        ("ins_aa_kl", "ins_aa"),
-                        ("gauge_l2", "gauge_l2"),
-                    ):
-                        self.assertLessEqual(abs(float(getattr(obd_e, ok_name).item()) - float(getattr(nbd_e, nk_name).item())), 1.0e-6, f"evo loss {nk_name}")
-
-                    opt_oe = old_t2.MuonWithAdamW(m_old_e, muon_lr=0.02, adamw_lr=1.0e-3, muon_weight_decay=1.0e-2, adamw_weight_decay=1.0e-2)
-                    opt_ne = MuonWithAdamW(m_new_e, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
-                    ema_oe = old_train.ModelEma(m_old_e, decay=0.999)
-                    ema_ne = ModelEma(m_new_e, decay=0.999)
-                    torch.autograd.backward(obd_e.total)
-                    torch.autograd.backward(nbd_e.total)
-                    for (name, po), (_, pn) in zip(m_old_e.named_parameters(), m_new_e.named_parameters(), strict=True):
-                        if po.grad is None:
-                            self.assertIsNone(pn.grad, f"evo grad None mismatch {name}")
+                    bd_pad = compute_evo_v6_losses(out_pad, b_pad, nlw_e, decoupled_masking=True)
+                    bd_pck = compute_evo_v6_losses(out_pck, b_pck, nlw_e, decoupled_masking=True)
+                    self.assertLessEqual(abs(float(bd_pad.total.item()) - float(bd_pck.total.item())), 1.0e-5)
+                    opt_pad = MuonWithAdamW(m_pad, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+                    opt_pck = MuonWithAdamW(m_pck, muon_lr=0.02, adamw_lr=1.0e-3, weight_decay=1.0e-2)
+                    torch.autograd.backward(bd_pad.total)
+                    torch.autograd.backward(bd_pck.total)
+                    for (name, pp), (_, pk) in zip(m_pad.named_parameters(), m_pck.named_parameters(), strict=True):
+                        if pp.grad is None:
+                            self.assertIsNone(pk.grad, f"evo grad None mismatch {name}")
                             continue
-                        assert pn.grad is not None
-                        self.assertLessEqual(float((po.grad - pn.grad).abs().max().item()), 1.0e-5, f"evo grad {name}")
-                    opt_oe.step()
-                    opt_ne.step()
-                    ema_oe.update(m_old_e)
-                    ema_ne.update(m_new_e)
-                    for (name, po), (_, pn) in zip(m_old_e.named_parameters(), m_new_e.named_parameters(), strict=True):
-                        self.assertLessEqual(float((po - pn).abs().max().item()), 1.0e-5, f"evo step {name}")
-                        self.assertLessEqual(float((ema_oe.shadow[name] - ema_ne.shadow[name]).abs().max().item()), 1.0e-5, f"evo ema {name}")
+                        assert pk.grad is not None
+                        self.assertLessEqual(float((pp.grad - pk.grad).abs().max().item()), 1.0e-5, f"evo grad {name}")
+                    opt_pad.step()
+                    opt_pck.step()
+                    for (name, pp), (_, pk) in zip(m_pad.named_parameters(), m_pck.named_parameters(), strict=True):
+                        self.assertLessEqual(float((pp - pk).abs().max().item()), 1.0e-5, f"evo step {name}")
 
     def test_gate2b_validation_masked_probe_and_select_metric_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -400,47 +376,27 @@ class TestShadowOracleParity(unittest.TestCase):
             )
 
             seed_everything(37)
-            old_ecfg = old_v8.EvoTowerV6Config.for_hidden_dim(
-                hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
-                use_gauss_dca_skip=True, use_blosum_pca4_edge=True, use_priv3d_aux=False,
-            )
-            new_ecfg = EvoV6Config.for_hidden_dim(
-                hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
-                use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
-            )
-            m_old_e = old_v8.EvoTowerV6(old_ecfg).eval()
-            m_new_e = EvoTowerV6(new_ecfg).eval()
-            m_new_e.load_state_dict(m_old_e.state_dict(), strict=True)
-            osf_e, om_e = old_t2.scan_v2_corpus_metadata(shd, tower_kind=OldTowerKind.EVO_V6, folds={1})
-            nsf_e, nm_e = scan_corpus_metadata(shd, tower_kind=TowerKind.EVO_V6, folds={1})
-            ro_e = old_t2.evaluate_v2_tower_validation(
-                m_old_e, shd, osf_e, om_e, tower_kind=OldTowerKind.EVO_V6, device=torch.device("cpu"), use_bf16=False,
-            )
-            rn_e = evaluate_validation(
-                model=m_new_e, shard_dir=shd, shard_files=nsf_e, val_metas=nm_e,
-                tower_kind=TowerKind.EVO_V6, model_cfg=new_ecfg, device=torch.device("cpu"), use_bf16=False,
-            )
-            self.assertIsNotNone(rn_e["val_masked_msa_probe_kl"])
-            for k in (
-                "val_wt_nll", "val_wt_rec", "val_homolog_nll", "val_deep_msa_kl",
-                "val_indel_hmm_bce", "val_ins_aa_kl", "val_logit_rms", "val_masked_msa_probe_kl",
-            ):
-                self.assertLessEqual(abs(float(ro_e[k]) - float(rn_e[k])), 1.0e-5, f"evo val {k}")
-            self.assertEqual(default_select_metric_for_tower(TowerKind.EVO_V6), SelectMetric.EVO_MASKED_COMPOSITE)
-            self.assertLessEqual(
-                abs(
-                    old_t2.compute_v2_select_metric(ro_e, old_t2.V2SelectMetric.EVO_MASKED_COMPOSITE)
-                    - compute_select_metric(rn_e, SelectMetric.EVO_MASKED_COMPOSITE)
-                ),
-                1.0e-5,
-            )
-            self.assertLessEqual(
-                abs(
-                    old_t2.compute_v2_select_metric(ro_e, old_t2.V2SelectMetric.EVO_HOMOLOG_NLL)
-                    - compute_select_metric(rn_e, SelectMetric.EVO_POTTS_NLL)
-                ),
-                1.0e-5,
-            )
+            for hop_r in (0, 8):
+                new_ecfg = EvoV6Config.for_hidden_dim(
+                    hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
+                    hopfield_rank=hop_r, use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
+                )
+                m_new_e = EvoTowerV6(new_ecfg).eval()
+                nsf_e, nm_e = scan_corpus_metadata(shd, tower_kind=TowerKind.EVO_V6, folds={1})
+                rn_e = evaluate_validation(
+                    model=m_new_e, shard_dir=shd, shard_files=nsf_e, val_metas=nm_e,
+                    tower_kind=TowerKind.EVO_V6, model_cfg=new_ecfg, device=torch.device("cpu"), use_bf16=False,
+                )
+                self.assertIsNotNone(rn_e["val_masked_msa_probe_kl"])
+                for k in (
+                    "val_wt_nll", "val_wt_rec", "val_homolog_nll", "val_deep_msa_kl",
+                    "val_indel_hmm_bce", "val_ins_aa_kl", "val_logit_rms", "val_masked_msa_probe_kl",
+                ):
+                    self.assertTrue(np.isfinite(float(rn_e[k])), f"evo val {k} non-finite for hopfield_rank={hop_r}")
+                self.assertEqual(default_select_metric_for_tower(TowerKind.EVO_V6), SelectMetric.EVO_MASKED_COMPOSITE)
+                self.assertAlmostEqual(
+                    compute_select_metric(rn_e, SelectMetric.EVO_POTTS_NLL), float(rn_e["val_homolog_nll"]), places=6
+                )
 
     def test_gate3_option_a_calibration_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -463,36 +419,44 @@ class TestShadowOracleParity(unittest.TestCase):
             evo_ckpt = root / "evo.pt"
             _save_dual_compatible_ckpt(evo_ckpt, evo_m, EVO_V6_MODEL_ARCH, evo_cfg.to_dict())
 
-            # Struct3d in-RAM vs oracle + streaming vs in-RAM
+            # Struct3d in-RAM vs oracle (matching legacy cond_context=homolog) + streaming vs in-RAM
             ro_s = old_calib.calibrate_pvvep08_temperature(
                 checkpoint_path=s3d_ckpt, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
                 target_mode=old_calib.CalibTargetMode.HOMOLOG, device_str="cpu", amp_mode="none",
             )
             rn_s = calibrate_pvvep08_temperature(
                 checkpoint_path=s3d_ckpt, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
-                target_mode=CalibTargetMode.HOMOLOG, device_str="cpu", amp_mode="none",
+                target_mode=CalibTargetMode.HOMOLOG, cond_context=CalibCondContext.HOMOLOG, device_str="cpu", amp_mode="none",
             )
             rn_s_stream = calibrate_pvvep08_temperature(
                 checkpoint_path=s3d_ckpt, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
-                target_mode=CalibTargetMode.HOMOLOG, device_str="cpu", amp_mode="none", in_ram_max_sites=20,
+                target_mode=CalibTargetMode.HOMOLOG, cond_context=CalibCondContext.HOMOLOG,
+                device_str="cpu", amp_mode="none", in_ram_max_sites=20,
             )
             self.assertLess(abs(ro_s["weighted_t_star"] - rn_s["weighted_t_star"]), 1.0e-5)
             self.assertLess(abs(ro_s["t_hmm_diagnostic"] - rn_s["t_hmm_diagnostic"]), 1.0e-5)
             self.assertEqual(rn_s_stream["solver_mode"], "streaming_o1_hermite_newton")
             self.assertLess(abs(rn_s["weighted_t_star"] - rn_s_stream["weighted_t_star"]), 1.0e-4)
 
-            # EvoTowerV6 with & without --drop-hopfield
-            for dh in (False, True):
-                ro_e = old_calib.calibrate_pvvep08_temperature(
-                    checkpoint_path=evo_ckpt, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
-                    target_mode=old_calib.CalibTargetMode.HOMOLOG, drop_hopfield=dh, device_str="cpu", amp_mode="none",
+            # EvoTowerV6 (238D, hopfield_rank=0 and 8) in-RAM vs streaming + wt/homolog symmetry
+            for hop_r in (0, 8):
+                evo_c = EvoV6Config.for_hidden_dim(
+                    hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
+                    hopfield_rank=hop_r, use_gauss_dca_skip=True, use_blosum_pca4_edge=True,
                 )
-                rn_e = calibrate_pvvep08_temperature(
-                    checkpoint_path=evo_ckpt, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
-                    target_mode=CalibTargetMode.HOMOLOG, drop_hopfield=dh, device_str="cpu", amp_mode="none",
+                evo_t = EvoTowerV6(evo_c).eval()
+                ec_p = root / f"evo_r{hop_r}.pt"
+                _save_dual_compatible_ckpt(ec_p, evo_t, EVO_V6_MODEL_ARCH, evo_c.to_dict())
+                r_wt = calibrate_pvvep08_temperature(
+                    checkpoint_path=ec_p, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
+                    target_mode=CalibTargetMode.HOMOLOG, cond_context=CalibCondContext.WT, device_str="cpu", amp_mode="none",
                 )
-                self.assertLess(abs(ro_e["weighted_t_star"] - rn_e["weighted_t_star"]), 1.0e-5)
-                self.assertLess(abs(ro_e["t_hmm_diagnostic"] - rn_e["t_hmm_diagnostic"]), 1.0e-5)
+                r_hom = calibrate_pvvep08_temperature(
+                    checkpoint_path=ec_p, shards_dir=shd, fold_override_path=fo_json, val_fold=1,
+                    target_mode=CalibTargetMode.HOMOLOG, cond_context=CalibCondContext.HOMOLOG, device_str="cpu", amp_mode="none",
+                )
+                self.assertLess(abs(float(r_wt["hom_cond_t_star"]) - float(r_hom["weighted_t_star"])), 1.0e-5)
+                self.assertLess(abs(float(r_hom["wt_cond_t_star"]) - float(r_wt["weighted_t_star"])), 1.0e-5)
 
     def test_gate4_byte_exact_pvvep08_export_and_numpy_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -504,79 +468,71 @@ class TestShadowOracleParity(unittest.TestCase):
             s3d_ckpt = root / "s3d.pt"
             _save_dual_compatible_ckpt(s3d_ckpt, s3d_m, STRUCT3D_V4_MODEL_ARCH, s3d_cfg.to_dict())
 
+            # Struct3d-only binary remains byte-for-byte identical to frozen legacy oracle
+            old_s3d_out = root / "old_s3d_only.pvvep"
+            new_s3d_out = root / "new_s3d_only.pvvep"
+            old_v8.export_pvvep08_binary(
+                struct3d_checkpoints=[s3d_ckpt], evo_checkpoints=None, out_path=old_s3d_out,
+                s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_indel_phys3d_alpha=1.0, auto_synthetic_verify=False,
+            )
+            export_pvvep08_binary(
+                struct3d_checkpoints=[s3d_ckpt], evo_checkpoints=None, out_path=new_s3d_out,
+                s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.EQUAL_CONVEX_LOP,
+                fusion_indel_phys3d_alpha=1.0, auto_synthetic_verify=False,
+            )
+            self.assertEqual(old_s3d_out.read_bytes(), new_s3d_out.read_bytes())
+
+            # 238D EvoTowerV6 + Dual export & PyTorch<->NumPy parity across pca4 x hopfield_rank in {0, 8}
             for use_pca4 in (False, True):
-                evo_cfg = EvoV6Config.for_hidden_dim(
-                    hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
-                    use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4,
-                )
-                evo_m = EvoTowerV6(evo_cfg).eval()
-                evo_ckpt = root / f"evo_pca{int(use_pca4)}.pt"
-                _save_dual_compatible_ckpt(evo_ckpt, evo_m, EVO_V6_MODEL_ARCH, evo_cfg.to_dict())
-
-                cases: list[tuple[str, Path | None, Path | None, bool]] = [
-                    (f"dual_pca{int(use_pca4)}_dh0", s3d_ckpt, evo_ckpt, False),
-                    (f"dual_pca{int(use_pca4)}_dh1", s3d_ckpt, evo_ckpt, True),
-                    (f"s3d_only_{int(use_pca4)}", s3d_ckpt, None, False),
-                    (f"evo_only_pca{int(use_pca4)}", None, evo_ckpt, False),
-                ]
-                for tag, sc, ec, dh in cases:
-                    old_out = root / f"old_{tag}.pvvep"
-                    new_out = root / f"new_{tag}.pvvep"
-                    old_v8.export_pvvep08_binary(
-                        struct3d_checkpoints=([sc] if sc is not None else None),
-                        evo_checkpoints=([ec] if ec is not None else None),
-                        out_path=old_out,
-                        s3d_potts_temp=1.35,
-                        evo_potts_temp=0.92,
-                        fusion_indel_phys3d_alpha=1.0,
-                        drop_hopfield=dh,
-                        auto_synthetic_verify=False,
+                for hop_r in (0, 8):
+                    evo_cfg = EvoV6Config.for_hidden_dim(
+                        hidden_dim=32, num_layers=2, k_neighbors=10, dropout=0.0,
+                        hopfield_rank=hop_r, use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4,
                     )
+                    evo_m = EvoTowerV6(evo_cfg).eval()
+                    evo_ckpt = root / f"evo_pca{int(use_pca4)}_r{hop_r}.pt"
+                    _save_dual_compatible_ckpt(evo_ckpt, evo_m, EVO_V6_MODEL_ARCH, evo_cfg.to_dict())
+                    dual_path = root / f"new_dual_pca{int(use_pca4)}_r{hop_r}.pvvep"
                     export_pvvep08_binary(
-                        struct3d_checkpoints=([sc] if sc is not None else None),
-                        evo_checkpoints=([ec] if ec is not None else None),
-                        out_path=new_out,
-                        s3d_potts_temp=1.35,
-                        evo_potts_temp=0.92,
-                        fusion_mode=FusionMode.EQUAL_CONVEX_LOP,
-                        fusion_indel_phys3d_alpha=1.0,
-                        drop_hopfield=dh,
-                        auto_synthetic_verify=False,
+                        struct3d_checkpoints=[s3d_ckpt], evo_checkpoints=[evo_ckpt], out_path=dual_path,
+                        s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.EQUAL_CONVEX_LOP,
+                        fusion_indel_phys3d_alpha=1.0, auto_synthetic_verify=True,
                     )
-                    old_bytes = old_out.read_bytes()
-                    new_bytes = new_out.read_bytes()
-                    self.assertEqual(len(old_bytes), len(new_bytes), f"Size mismatch on {tag}")
-                    self.assertEqual(old_bytes, new_bytes, f"BYTE-FOR-BYTE mismatch on {tag}!")
+                    with MmapPvvep08Model(dual_path) as mm, NewCorpus(shd) as nc:
+                        self.assertEqual(mm.header.evo_node_in_dim, PVVEP08_EVO_NODE_IN_DIM)
+                        self.assertEqual(mm.header.evo_hopfield_rank, hop_r)
+                        v0 = nc[0]
+                        s_smp = build_struct3d_v4_sample_numpy(v0, is_training=False, k_neighbors=10, partner_k_neighbors=4, max_partner_nodes=8, dropout_cfg=NewDropCfg())
+                        e_smp = build_evo_v6_sample_numpy(v0, is_training=False, k_neighbors=10, use_gauss_dca_skip=True, use_blosum_pca4_edge=use_pca4, dropout_cfg=NewDropCfg())
+                        with torch.no_grad():
+                            pt_s = s3d_m(collate_struct3d_batch([s_smp]))
+                            np_s = numpy_infer_pvvep08_struct3d(
+                                mm, base_node_feat=s_smp.base_node_feat, coord_n_ca_c_o=s_smp.coord_n_ca_c_o,
+                                coord_mask=s_smp.coord_mask, torsion_pair_contig=s_smp.torsion_pair_contig,
+                                nbr_idx=s_smp.nbr_idx, edge_mask=s_smp.edge_mask, has_3d_edge=s_smp.has_3d_edge,
+                                rev_edge_slot=s_smp.rev_edge_slot, same_chain=s_smp.same_chain, query_len=s_smp.query_len,
+                            )
+                            self.assertLess(float(np.max(np.abs(pt_s.h_i[0].numpy() - np_s.h_i))), 1.0e-5)
+                            assert pt_s.j_ij is not None
+                            self.assertLess(float(np.max(np.abs(pt_s.j_ij[0].numpy() - np_s.j_ij))), 1.0e-5)
 
-            # Verify PyTorch <-> NumPy inference parity on exported dual PCA4 model
-            dual_path = root / "new_dual_pca1_dh0.pvvep"
-            with MmapPvvep08Model(dual_path) as mm, NewCorpus(shd) as nc:
-                v0 = nc[0]
-                s_smp = build_struct3d_v4_sample_numpy(v0, is_training=False, k_neighbors=10, partner_k_neighbors=4, max_partner_nodes=8, dropout_cfg=NewDropCfg())
-                e_smp = build_evo_v6_sample_numpy(v0, is_training=False, k_neighbors=10, use_gauss_dca_skip=True, use_blosum_pca4_edge=True, dropout_cfg=NewDropCfg())
-                with torch.no_grad():
-                    pt_s = s3d_m(collate_struct3d_batch([s_smp]))
-                    np_s = numpy_infer_pvvep08_struct3d(
-                        mm, base_node_feat=s_smp.base_node_feat, coord_n_ca_c_o=s_smp.coord_n_ca_c_o,
-                        coord_mask=s_smp.coord_mask, torsion_pair_contig=s_smp.torsion_pair_contig,
-                        nbr_idx=s_smp.nbr_idx, edge_mask=s_smp.edge_mask, has_3d_edge=s_smp.has_3d_edge,
-                        rev_edge_slot=s_smp.rev_edge_slot, same_chain=s_smp.same_chain, query_len=s_smp.query_len,
-                    )
-                    self.assertLess(float(np.max(np.abs(pt_s.h_i[0].numpy() - np_s.h_i))), 1.0e-5)
-                    assert pt_s.j_ij is not None
-                    self.assertLess(float(np.max(np.abs(pt_s.j_ij[0].numpy() - np_s.j_ij))), 1.0e-5)
-
-                    pt_e = evo_m(collate_evo_v6_padded([e_smp]), materialize_dense_j=True)
-                    np_e = numpy_infer_pvvep08_evo(
-                        mm, node_feat=e_smp.node_feat, nbr_idx=e_smp.nbr_idx, edge_mask=e_smp.edge_mask,
-                        rev_edge_slot=e_smp.rev_edge_slot, apc_mi_val=e_smp.apc_mi_val, gauss_dca_frob=e_smp.gauss_dca_frob,
-                        is_local_seq=e_smp.is_local_seq, gauss_dca_edge_stats=e_smp.gauss_dca_edge_stats,
-                        blosum_pca4_edge=e_smp.blosum_pca4_edge, gdca_u=e_smp.gdca_u, gdca_v=e_smp.gdca_v,
-                        gdca_k_fwd=e_smp.gdca_k_fwd, gdca_k_rev=e_smp.gdca_k_rev, gdca_j=e_smp.gdca_j,
-                    )
-                    self.assertLess(float(np.max(np.abs(pt_e.h_i[0].numpy() - np_e.h_i))), 1.0e-5)
-                    assert pt_e.j_ij is not None
-                    self.assertLess(float(np.max(np.abs(pt_e.j_ij[0].numpy() - np_e.j_ij))), 1.0e-5)
+                            pt_e = evo_m(collate_evo_v6_padded([e_smp]), materialize_dense_j=True)
+                            np_e = numpy_infer_pvvep08_evo(
+                                mm, node_feat=e_smp.node_feat, nbr_idx=e_smp.nbr_idx, edge_mask=e_smp.edge_mask,
+                                rev_edge_slot=e_smp.rev_edge_slot, apc_mi_val=e_smp.apc_mi_val, gauss_dca_frob=e_smp.gauss_dca_frob,
+                                is_local_seq=e_smp.is_local_seq, gauss_dca_edge_stats=e_smp.gauss_dca_edge_stats,
+                                blosum_pca4_edge=e_smp.blosum_pca4_edge, gdca_u=e_smp.gdca_u, gdca_v=e_smp.gdca_v,
+                                gdca_k_fwd=e_smp.gdca_k_fwd, gdca_k_rev=e_smp.gdca_k_rev, gdca_j=e_smp.gdca_j,
+                            )
+                            self.assertLess(float(np.max(np.abs(pt_e.h_i[0].numpy() - np_e.h_i))), 1.0e-5)
+                            assert pt_e.j_ij is not None
+                            self.assertLess(float(np.max(np.abs(pt_e.j_ij[0].numpy() - np_e.j_ij))), 1.0e-5)
+                            if hop_r == 0:
+                                self.assertIsNone(np_e.hopfield_w)
+                                self.assertIsNone(np_e.hopfield_gamma_eff)
+                            else:
+                                assert pt_e.hopfield_w is not None and np_e.hopfield_w is not None
+                                self.assertLess(float(np.max(np.abs(pt_e.hopfield_w[0].numpy() - np_e.hopfield_w))), 1.0e-5)
 
 
 if __name__ == "__main__":

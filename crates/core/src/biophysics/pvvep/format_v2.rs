@@ -246,6 +246,59 @@ pub struct Pvvep07EvoConfig {
     pub member_stride_bytes: usize,
 }
 
+/// Shared non-Hopfield `EvoTower` runtime/parser hyperparameters used by both `PVVEP07` and `PVVEP08`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct EvoConfigCore {
+    pub hidden_dim: usize,
+    pub msg_dim: usize,
+    pub ffn_dim: usize,
+    pub j_head_hidden: usize,
+    pub global_ctx_bottleneck: usize,
+    pub num_layers: usize,
+    pub node_in_dim: usize,
+    pub edge_in_dim: usize,
+    pub max_rel_pos: usize,
+    pub j_low_rank: NonZeroU8,
+    pub pssm_skip_hidden: usize,
+    pub pssm_skip_eps: f32,
+    pub pssm_skip_max_scale: f32,
+    pub clade_skip_hidden: usize,
+    pub clade_skip_max_scale: f32,
+    pub boltz_skip_hidden: usize,
+    pub boltz_skip_max_scale: f32,
+    pub gauss_dca_skip: Option<Pvvep07GaussDcaSkipConfig>,
+    pub ctmc_k: f32,
+    pub ln_eps: f32,
+}
+
+impl Pvvep07EvoConfig {
+    #[inline]
+    pub(super) const fn as_core(self) -> EvoConfigCore {
+        EvoConfigCore {
+            hidden_dim: self.hidden_dim,
+            msg_dim: self.msg_dim,
+            ffn_dim: self.ffn_dim,
+            j_head_hidden: self.j_head_hidden,
+            global_ctx_bottleneck: self.global_ctx_bottleneck,
+            num_layers: self.num_layers,
+            node_in_dim: self.node_in_dim,
+            edge_in_dim: self.edge_in_dim,
+            max_rel_pos: self.max_rel_pos,
+            j_low_rank: self.j_low_rank,
+            pssm_skip_hidden: self.pssm_skip_hidden,
+            pssm_skip_eps: self.pssm_skip_eps,
+            pssm_skip_max_scale: self.pssm_skip_max_scale,
+            clade_skip_hidden: self.clade_skip_hidden,
+            clade_skip_max_scale: self.clade_skip_max_scale,
+            boltz_skip_hidden: self.boltz_skip_hidden,
+            boltz_skip_max_scale: self.boltz_skip_max_scale,
+            gauss_dca_skip: self.gauss_dca_skip,
+            ctmc_k: self.ctmc_k,
+            ln_eps: self.ln_eps,
+        }
+    }
+}
+
 /// Validated Arm B `GaussDCA` pairwise skip hyperparameters.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Pvvep07GaussDcaSkipConfig {
@@ -530,6 +583,67 @@ pub struct Pvvep07EvoMemberView<'a> {
     pub head_j1: PvvepLinearView<'a>,
     pub coupling_head: Pvvep07LowRankCouplingView<'a>,
     pub hopfield_head: Pvvep07HopfieldHeadView<'a>,
+    pub head_indel_hmm: PvvepLinearView<'a>,
+    pub head_ins_aa: PvvepLinearView<'a>,
+    pub hetero_ctmc_skip: Pvvep07HeteroCtmcSkipView<'a>,
+    pub clade_skip: Pvvep07CladeSkipView<'a>,
+    pub boltz_skip: Pvvep07BoltzSkipView<'a>,
+    pub gauss_dca_skip: Pvvep07GaussDcaSkipView<'a>,
+}
+
+/// Borrowed non-Hopfield `EvoTower` member view shared by `PVVEP07` and `PVVEP08` kernels.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct EvoMemberCoreRef<'a> {
+    pub node_proj: PvvepLinearView<'a>,
+    pub node_ln: PvvepLayerNormView<'a>,
+    pub edge_proj: PvvepLinearView<'a>,
+    pub edge_ln: PvvepLayerNormView<'a>,
+    pub out_node_ln: PvvepLayerNormView<'a>,
+    pub out_edge_ln: PvvepLayerNormView<'a>,
+    pub head_h: PvvepLinearView<'a>,
+    pub head_j1: PvvepLinearView<'a>,
+    pub coupling_head: Pvvep07LowRankCouplingView<'a>,
+    pub hetero_ctmc_skip: Pvvep07HeteroCtmcSkipView<'a>,
+    pub clade_skip: Pvvep07CladeSkipView<'a>,
+    pub boltz_skip: Pvvep07BoltzSkipView<'a>,
+    pub gauss_dca_skip: Pvvep07GaussDcaSkipView<'a>,
+}
+
+impl<'a> Pvvep07EvoMemberView<'a> {
+    #[inline]
+    pub(super) const fn as_core_ref(&self) -> EvoMemberCoreRef<'a> {
+        EvoMemberCoreRef {
+            node_proj: self.node_proj,
+            node_ln: self.node_ln,
+            edge_proj: self.edge_proj,
+            edge_ln: self.edge_ln,
+            out_node_ln: self.out_node_ln,
+            out_edge_ln: self.out_edge_ln,
+            head_h: self.head_h,
+            head_j1: self.head_j1,
+            coupling_head: self.coupling_head,
+            hetero_ctmc_skip: self.hetero_ctmc_skip,
+            clade_skip: self.clade_skip,
+            boltz_skip: self.boltz_skip,
+            gauss_dca_skip: self.gauss_dca_skip,
+        }
+    }
+}
+
+/// Parsed `EvoTower` member view with optional Global Hopfield head (used by both `PVVEP07` and `PVVEP08`).
+#[derive(Clone, Debug)]
+pub(super) struct ParsedEvoMember<'a> {
+    pub node_proj: PvvepLinearView<'a>,
+    pub node_ln: PvvepLayerNormView<'a>,
+    pub edge_proj: PvvepLinearView<'a>,
+    pub edge_ln: PvvepLayerNormView<'a>,
+    pub layers: Vec<PvvepLayerView<'a>>,
+    pub out_node_ln: PvvepLayerNormView<'a>,
+    pub out_edge_ln: PvvepLayerNormView<'a>,
+    pub head_h: PvvepLinearView<'a>,
+    pub head_j1: PvvepLinearView<'a>,
+    pub coupling_head: Pvvep07LowRankCouplingView<'a>,
+    pub hopfield_head: Option<Pvvep07HopfieldHeadView<'a>>,
     pub head_indel_hmm: PvvepLinearView<'a>,
     pub head_ins_aa: PvvepLinearView<'a>,
     pub hetero_ctmc_skip: Pvvep07HeteroCtmcSkipView<'a>,
@@ -1519,7 +1633,7 @@ struct ParsedEvoV4Skips<'a> {
 
 fn parse_evo_v4_skip_heads<'a>(
     cur: &mut MemberTensorCursor<'a>,
-    cfg: Pvvep07EvoConfig,
+    cfg: EvoConfigCore,
     boltz_out_dim: usize,
     verify: bool,
 ) -> Result<ParsedEvoV4Skips<'a>, PvvepError> {
@@ -1582,13 +1696,14 @@ fn parse_evo_v4_skip_heads<'a>(
     })
 }
 
-pub(super) fn parse_evo_member_with_boltz_dim(
+pub(super) fn parse_evo_member_core(
     bytes: &[u8],
     member_idx: usize,
     verify: bool,
-    cfg: Pvvep07EvoConfig,
+    cfg: EvoConfigCore,
+    hopfield_rank: Option<NonZeroU8>,
     boltz_out_dim: usize,
-) -> Result<Pvvep07EvoMemberView<'_>, PvvepError> {
+) -> Result<ParsedEvoMember<'_>, PvvepError> {
     let mut cur = MemberTensorCursor::new(bytes, member_idx, verify);
     let d = cfg.hidden_dim;
     let m = cfg.msg_dim;
@@ -1628,18 +1743,22 @@ pub(super) fn parse_evo_member_with_boltz_dim(
         head_c_anti,
     };
 
-    let r_phy = usize::from(cfg.hopfield_rank.get());
-    let head_hopfield = cur.next_linear(NUM_AA_CHANNELS * r_phy, d, true)?;
-    let hopfield_gamma = cur.next_f32(r_phy)?;
-    if verify && hopfield_gamma.iter().any(|&v| v < 0.0) {
-        return Err(PvvepError::InvalidDimensions(
-            "hopfield_gamma scales must be non-negative",
-        ));
-    }
-    let hopfield_head = Pvvep07HopfieldHeadView {
-        rank: cfg.hopfield_rank,
-        head_hopfield,
-        hopfield_gamma,
+    let hopfield_head = if let Some(rank_nz) = hopfield_rank {
+        let r_phy = usize::from(rank_nz.get());
+        let head_hopfield = cur.next_linear(NUM_AA_CHANNELS * r_phy, d, true)?;
+        let hopfield_gamma = cur.next_f32(r_phy)?;
+        if verify && hopfield_gamma.iter().any(|&v| v < 0.0) {
+            return Err(PvvepError::InvalidDimensions(
+                "hopfield_gamma scales must be non-negative",
+            ));
+        }
+        Some(Pvvep07HopfieldHeadView {
+            rank: rank_nz,
+            head_hopfield,
+            hopfield_gamma,
+        })
+    } else {
+        None
     };
 
     let head_indel_hmm = cur.next_linear(PVVEP07_NUM_INDEL_HMM_CHANNELS, d, true)?;
@@ -1650,7 +1769,7 @@ pub(super) fn parse_evo_member_with_boltz_dim(
         return Err(PvvepError::InvalidDimensions("evo member cursor != stride"));
     }
 
-    Ok(Pvvep07EvoMemberView {
+    Ok(ParsedEvoMember {
         node_proj,
         node_ln,
         edge_proj,
@@ -1677,7 +1796,36 @@ fn parse_evo_v4_member(
     verify: bool,
     cfg: Pvvep07EvoConfig,
 ) -> Result<Pvvep07EvoMemberView<'_>, PvvepError> {
-    parse_evo_member_with_boltz_dim(bytes, member_idx, verify, cfg, 3)
+    let parsed = parse_evo_member_core(
+        bytes,
+        member_idx,
+        verify,
+        cfg.as_core(),
+        Some(cfg.hopfield_rank),
+        3,
+    )?;
+    let hopfield_head = parsed.hopfield_head.ok_or(PvvepError::InvalidDimensions(
+        "missing PVVEP07 hopfield head",
+    ))?;
+    Ok(Pvvep07EvoMemberView {
+        node_proj: parsed.node_proj,
+        node_ln: parsed.node_ln,
+        edge_proj: parsed.edge_proj,
+        edge_ln: parsed.edge_ln,
+        layers: parsed.layers,
+        out_node_ln: parsed.out_node_ln,
+        out_edge_ln: parsed.out_edge_ln,
+        head_h: parsed.head_h,
+        head_j1: parsed.head_j1,
+        coupling_head: parsed.coupling_head,
+        hopfield_head,
+        head_indel_hmm: parsed.head_indel_hmm,
+        head_ins_aa: parsed.head_ins_aa,
+        hetero_ctmc_skip: parsed.hetero_ctmc_skip,
+        clade_skip: parsed.clade_skip,
+        boltz_skip: parsed.boltz_skip,
+        gauss_dca_skip: parsed.gauss_dca_skip,
+    })
 }
 
 /// Performs one-time fail-closed validation of a 64-byte-aligned `PVVEP07` byte slice and

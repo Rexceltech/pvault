@@ -2,13 +2,17 @@
 //! (`Struct3dTowerV4` + `EvoTowerV6`), Two-Stage Proof-Token Validator, and Synthetic Builder
 //! (`pvault_core::biophysics::pvvep::pvvep08_format`, `INV-V80-FORMAT-ZERO-OOF-1`).
 
-use super::format::{AlignedPvvepBuf, MemberTensorCursor, SyntheticRng, check_64b_ptr_alignment};
+use super::format::{
+    AlignedPvvepBuf, MemberTensorCursor, PvvepLayerNormView, PvvepLayerView, PvvepLinearView,
+    SyntheticRng, check_64b_ptr_alignment,
+};
 use super::format_v2::{
-    BackboneDimsU64, Pvvep07EvoConfig, Pvvep07EvoMemberView, Pvvep07GaussDcaSkipConfig,
-    Pvvep07Struct3dConfig, Pvvep07Struct3dMemberView, add_linear_bytes, add_tensor_bytes,
-    check_blis_5, check_u32_range, compute_mpnn_backbone_bytes_u64,
-    parse_evo_member_with_boltz_dim, parse_s3d_member_from_cursor, push_synthetic_hetero_ctmc,
-    push_synthetic_mpnn_backbone,
+    BackboneDimsU64, EvoConfigCore, EvoMemberCoreRef, Pvvep07BoltzSkipView, Pvvep07CladeSkipView,
+    Pvvep07GaussDcaSkipConfig, Pvvep07GaussDcaSkipView, Pvvep07HeteroCtmcSkipView,
+    Pvvep07HopfieldHeadView, Pvvep07LowRankCouplingView, Pvvep07Struct3dConfig,
+    Pvvep07Struct3dMemberView, add_linear_bytes, add_tensor_bytes, check_blis_5, check_u32_range,
+    compute_mpnn_backbone_bytes_u64, parse_evo_member_core, parse_s3d_member_from_cursor,
+    push_synthetic_hetero_ctmc, push_synthetic_mpnn_backbone,
 };
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, PVVEP_DEFAULT_LN_EPS,
@@ -153,11 +157,66 @@ pub fn compute_pvvep08_header_crc32c(header_bytes: &[u8]) -> u32 {
     crc32c::crc32c_append(prefix, &header_bytes[72..PVVEP08_HEADER_BYTES])
 }
 
-/// Validated `PVVEP08` `EvoTowerV6` hyperparameters (`218D` clean node + optional `91D` BLOSUM62 PCA-4 edge).
+/// Validated `PVVEP08` `EvoTowerV6` hyperparameters (`238D` node with pure-`LW-I-7` `#34`,
+/// 3-channel `boltz_gate_fc2`, native optional `hopfield_rank == 0`, & optional `91D` BLOSUM62 PCA-4 edge).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Pvvep08EvoConfig {
-    pub base: Pvvep07EvoConfig,
+    pub num_members: usize,
+    pub hidden_dim: usize,
+    pub msg_dim: usize,
+    pub ffn_dim: usize,
+    pub j_head_hidden: usize,
+    pub global_ctx_bottleneck: usize,
+    pub num_layers: usize,
+    pub k_neighbors: usize,
+    pub node_in_dim: usize,
+    pub edge_in_dim: usize,
+    pub max_rel_pos: usize,
+    pub j_low_rank: NonZeroU8,
+    /// `None` when `evo_hopfield_rank == 0` (Hopfield head omitted from wire payload & forward pass).
+    pub hopfield_rank: Option<NonZeroU8>,
+    pub pssm_skip_hidden: usize,
+    pub pssm_skip_eps: f32,
+    pub pssm_skip_max_scale: f32,
+    pub clade_skip_hidden: usize,
+    pub clade_skip_max_scale: f32,
+    pub boltz_skip_hidden: usize,
+    pub boltz_skip_max_scale: f32,
+    pub gauss_dca_skip: Option<Pvvep07GaussDcaSkipConfig>,
+    pub ctmc_k: f32,
+    pub js_shrink_k: f32,
+    pub ln_eps: f32,
+    pub payload_offset: usize,
+    pub member_stride_bytes: usize,
     pub use_blosum_pca4_edge: bool,
+}
+
+impl Pvvep08EvoConfig {
+    #[inline]
+    pub(super) const fn as_core(self) -> EvoConfigCore {
+        EvoConfigCore {
+            hidden_dim: self.hidden_dim,
+            msg_dim: self.msg_dim,
+            ffn_dim: self.ffn_dim,
+            j_head_hidden: self.j_head_hidden,
+            global_ctx_bottleneck: self.global_ctx_bottleneck,
+            num_layers: self.num_layers,
+            node_in_dim: self.node_in_dim,
+            edge_in_dim: self.edge_in_dim,
+            max_rel_pos: self.max_rel_pos,
+            j_low_rank: self.j_low_rank,
+            pssm_skip_hidden: self.pssm_skip_hidden,
+            pssm_skip_eps: self.pssm_skip_eps,
+            pssm_skip_max_scale: self.pssm_skip_max_scale,
+            clade_skip_hidden: self.clade_skip_hidden,
+            clade_skip_max_scale: self.clade_skip_max_scale,
+            boltz_skip_hidden: self.boltz_skip_hidden,
+            boltz_skip_max_scale: self.boltz_skip_max_scale,
+            gauss_dca_skip: self.gauss_dca_skip,
+            ctmc_k: self.ctmc_k,
+            ln_eps: self.ln_eps,
+        }
+    }
 }
 
 /// Validated zero-OOF `PVVEP08` fusion & `UnifiedMdi` configuration (`INV-V80-FORMAT-ZERO-OOF-1`).
@@ -223,7 +282,7 @@ impl Pvvep08Config {
     #[must_use]
     pub const fn num_members_evo(&self) -> usize {
         match self.evo {
-            Some(c) => c.base.num_members,
+            Some(c) => c.num_members,
             None => 0,
         }
     }
@@ -266,12 +325,55 @@ pub struct Pvvep08Struct3dMemberView<'a> {
     pub phys_skip_weights: Pvvep08Struct3dPhysSkipWeights,
 }
 
+/// Zero-copy view of one `EvoTowerV6` member inside `PVVEP08` (`hopfield_head: None` when `evo_hopfield_rank == 0`).
+#[derive(Clone, Debug)]
+pub struct Pvvep08EvoMemberView<'a> {
+    pub node_proj: PvvepLinearView<'a>,
+    pub node_ln: PvvepLayerNormView<'a>,
+    pub edge_proj: PvvepLinearView<'a>,
+    pub edge_ln: PvvepLayerNormView<'a>,
+    pub layers: Vec<PvvepLayerView<'a>>,
+    pub out_node_ln: PvvepLayerNormView<'a>,
+    pub out_edge_ln: PvvepLayerNormView<'a>,
+    pub head_h: PvvepLinearView<'a>,
+    pub head_j1: PvvepLinearView<'a>,
+    pub coupling_head: Pvvep07LowRankCouplingView<'a>,
+    pub hopfield_head: Option<Pvvep07HopfieldHeadView<'a>>,
+    pub head_indel_hmm: PvvepLinearView<'a>,
+    pub head_ins_aa: PvvepLinearView<'a>,
+    pub hetero_ctmc_skip: Pvvep07HeteroCtmcSkipView<'a>,
+    pub clade_skip: Pvvep07CladeSkipView<'a>,
+    pub boltz_skip: Pvvep07BoltzSkipView<'a>,
+    pub gauss_dca_skip: Pvvep07GaussDcaSkipView<'a>,
+}
+
+impl<'a> Pvvep08EvoMemberView<'a> {
+    #[inline]
+    pub(super) const fn as_core_ref(&self) -> EvoMemberCoreRef<'a> {
+        EvoMemberCoreRef {
+            node_proj: self.node_proj,
+            node_ln: self.node_ln,
+            edge_proj: self.edge_proj,
+            edge_ln: self.edge_ln,
+            out_node_ln: self.out_node_ln,
+            out_edge_ln: self.out_edge_ln,
+            head_h: self.head_h,
+            head_j1: self.head_j1,
+            coupling_head: self.coupling_head,
+            hetero_ctmc_skip: self.hetero_ctmc_skip,
+            clade_skip: self.clade_skip,
+            boltz_skip: self.boltz_skip,
+            gauss_dca_skip: self.gauss_dca_skip,
+        }
+    }
+}
+
 /// Zero-copy view over a validated 64-byte-aligned `PVVEP08` dual-tower weight image.
 #[derive(Clone, Debug)]
 pub struct Pvvep08WeightsView<'a> {
     config: Pvvep08Config,
     struct3d_members: [Option<Pvvep08Struct3dMemberView<'a>>; PVVEP07_MAX_MEMBERS],
-    evo_members: [Option<Pvvep07EvoMemberView<'a>>; PVVEP07_MAX_MEMBERS],
+    evo_members: [Option<Pvvep08EvoMemberView<'a>>; PVVEP07_MAX_MEMBERS],
 }
 
 impl<'a> Pvvep08WeightsView<'a> {
@@ -322,27 +424,17 @@ impl<'a> Pvvep08WeightsView<'a> {
             }
         }
 
-        let mut evo_members: [Option<Pvvep07EvoMemberView<'a>>; PVVEP07_MAX_MEMBERS] =
+        let mut evo_members: [Option<Pvvep08EvoMemberView<'a>>; PVVEP07_MAX_MEMBERS] =
             core::array::from_fn(|_| None);
         if let Some(evo_cfg) = cfg.evo {
-            for (m_idx, slot) in evo_members
-                .iter_mut()
-                .enumerate()
-                .take(evo_cfg.base.num_members)
-            {
+            for (m_idx, slot) in evo_members.iter_mut().enumerate().take(evo_cfg.num_members) {
                 let base = member_slice_offset(
-                    evo_cfg.base.payload_offset,
+                    evo_cfg.payload_offset,
                     m_idx,
-                    evo_cfg.base.member_stride_bytes,
+                    evo_cfg.member_stride_bytes,
                 )?;
-                let slice = &bytes[base..base + evo_cfg.base.member_stride_bytes];
-                *slot = Some(parse_evo_member_with_boltz_dim(
-                    slice,
-                    m_idx,
-                    false,
-                    evo_cfg.base,
-                    PVVEP08_EVO_BOLTZ_GATE_OUT_DIM,
-                )?);
+                let slice = &bytes[base..base + evo_cfg.member_stride_bytes];
+                *slot = Some(parse_evo_v6_member(slice, m_idx, false, evo_cfg)?);
             }
         }
 
@@ -383,7 +475,7 @@ impl<'a> Pvvep08WeightsView<'a> {
 
     #[inline]
     #[must_use]
-    pub fn evo_member(&self, idx: usize) -> Option<&Pvvep07EvoMemberView<'a>> {
+    pub fn evo_member(&self, idx: usize) -> Option<&Pvvep08EvoMemberView<'a>> {
         if idx < self.num_members_evo() {
             self.evo_members[idx].as_ref()
         } else {
@@ -469,8 +561,10 @@ pub fn compute_pvvep08_evo_member_stride_u64(
     if anti_r > 0 {
         total = add_linear_bytes(total, anti_r, dims.jh, false)?;
     }
-    total = add_linear_bytes(total, aa * r_phy, dims.d, true)?;
-    total = add_tensor_bytes(total, r_phy)?;
+    if r_phy > 0 {
+        total = add_linear_bytes(total, aa * r_phy, dims.d, true)?;
+        total = add_tensor_bytes(total, r_phy)?;
+    }
     total = add_linear_bytes(total, ind_hmm, dims.d, true)?;
     total = add_linear_bytes(total, aa, dims.d, true)?;
 
@@ -488,7 +582,7 @@ pub fn compute_pvvep08_evo_member_stride_u64(
     total = add_linear_bytes(total, clade_h, gate_in, true)?;
     total = add_linear_bytes(total, 2, clade_h, true)?;
 
-    // EvoTowerV6: boltz_gate_fc2 shrunk from 3 -> 2 ([b4, b16])
+    // EvoTowerV6: 3-channel boltz_gate_fc2 ([b4, b16, #34])
     let boltz_h = u64::from(hdr.evo_boltz_skip_hidden);
     total = add_linear_bytes(total, boltz_h, gate_in, true)?;
     total = add_linear_bytes(total, PVVEP08_EVO_BOLTZ_GATE_OUT_DIM as u64, boltz_h, true)?;
@@ -786,11 +880,11 @@ fn validate_v8_evo_ranks_and_stride(
     hdr: &RawPvvep08Header,
     expected_evo_offset_u64: u64,
     use_gauss_dca_skip: bool,
-) -> Result<(NonZeroU8, NonZeroU8, usize, usize), PvvepError> {
+) -> Result<(NonZeroU8, Option<NonZeroU8>, usize, usize), PvvepError> {
     let j_r = check_u32_range(hdr.evo_j_low_rank, 1, NUM_AA_CHANNELS, "evo_j_low_rank")?;
     let hop_r = check_u32_range(
         hdr.evo_hopfield_rank,
-        1,
+        0,
         PVVEP07_MAX_HOPFIELD_RANK,
         "evo_hopfield_rank",
     )?;
@@ -804,8 +898,7 @@ fn validate_v8_evo_ranks_and_stride(
         clippy::cast_possible_truncation,
         reason = "hop_r <= 64 validated immediately above"
     )]
-    let hopfield_rank = NonZeroU8::new(hop_r as u8)
-        .ok_or(PvvepError::InvalidDimensions("evo_hopfield_rank == 0"))?;
+    let hopfield_rank = NonZeroU8::new(hop_r as u8);
 
     let expected_stride = compute_pvvep08_evo_member_stride_u64(hdr, use_gauss_dca_skip)?;
     if hdr.evo_member_stride_bytes != expected_stride
@@ -870,7 +963,7 @@ fn validate_v8_evo_header_block(
         hdr.evo_node_in_dim,
         PVVEP08_EVO_NODE_IN_DIM,
         PVVEP08_EVO_NODE_IN_DIM,
-        "evo_node_in_dim != 218",
+        "evo_node_in_dim != 238",
     )?;
     let exp_edge = compute_pvvep08_evo_edge_in_dim(max_rel_pos, use_blosum_pca4_edge);
     let edge_in_dim = check_u32_range(
@@ -885,34 +978,32 @@ fn validate_v8_evo_header_block(
         validate_v8_evo_skips(hdr, use_gauss_dca_skip)?;
 
     Ok(Pvvep08EvoConfig {
-        base: Pvvep07EvoConfig {
-            num_members,
-            hidden_dim,
-            msg_dim,
-            ffn_dim,
-            j_head_hidden,
-            global_ctx_bottleneck,
-            num_layers,
-            k_neighbors,
-            node_in_dim,
-            edge_in_dim,
-            max_rel_pos,
-            j_low_rank,
-            hopfield_rank,
-            pssm_skip_hidden,
-            pssm_skip_eps: hdr.evo_pssm_skip_eps,
-            pssm_skip_max_scale: hdr.evo_pssm_skip_max_scale,
-            clade_skip_hidden,
-            clade_skip_max_scale: hdr.evo_clade_skip_max_scale,
-            boltz_skip_hidden,
-            boltz_skip_max_scale: hdr.evo_boltz_skip_max_scale,
-            gauss_dca_skip,
-            ctmc_k: hdr.evo_ctmc_k,
-            js_shrink_k: hdr.evo_js_shrink_k,
-            ln_eps: hdr.evo_ln_eps,
-            payload_offset,
-            member_stride_bytes,
-        },
+        num_members,
+        hidden_dim,
+        msg_dim,
+        ffn_dim,
+        j_head_hidden,
+        global_ctx_bottleneck,
+        num_layers,
+        k_neighbors,
+        node_in_dim,
+        edge_in_dim,
+        max_rel_pos,
+        j_low_rank,
+        hopfield_rank,
+        pssm_skip_hidden,
+        pssm_skip_eps: hdr.evo_pssm_skip_eps,
+        pssm_skip_max_scale: hdr.evo_pssm_skip_max_scale,
+        clade_skip_hidden,
+        clade_skip_max_scale: hdr.evo_clade_skip_max_scale,
+        boltz_skip_hidden,
+        boltz_skip_max_scale: hdr.evo_boltz_skip_max_scale,
+        gauss_dca_skip,
+        ctmc_k: hdr.evo_ctmc_k,
+        js_shrink_k: hdr.evo_js_shrink_k,
+        ln_eps: hdr.evo_ln_eps,
+        payload_offset,
+        member_stride_bytes,
         use_blosum_pca4_edge,
     })
 }
@@ -1022,6 +1113,41 @@ fn parse_s3d_v4_member(
     })
 }
 
+fn parse_evo_v6_member(
+    bytes: &[u8],
+    member_idx: usize,
+    verify: bool,
+    cfg: Pvvep08EvoConfig,
+) -> Result<Pvvep08EvoMemberView<'_>, PvvepError> {
+    let parsed = parse_evo_member_core(
+        bytes,
+        member_idx,
+        verify,
+        cfg.as_core(),
+        cfg.hopfield_rank,
+        PVVEP08_EVO_BOLTZ_GATE_OUT_DIM,
+    )?;
+    Ok(Pvvep08EvoMemberView {
+        node_proj: parsed.node_proj,
+        node_ln: parsed.node_ln,
+        edge_proj: parsed.edge_proj,
+        edge_ln: parsed.edge_ln,
+        layers: parsed.layers,
+        out_node_ln: parsed.out_node_ln,
+        out_edge_ln: parsed.out_edge_ln,
+        head_h: parsed.head_h,
+        head_j1: parsed.head_j1,
+        coupling_head: parsed.coupling_head,
+        hopfield_head: parsed.hopfield_head,
+        head_indel_hmm: parsed.head_indel_hmm,
+        head_ins_aa: parsed.head_ins_aa,
+        hetero_ctmc_skip: parsed.hetero_ctmc_skip,
+        clade_skip: parsed.clade_skip,
+        boltz_skip: parsed.boltz_skip,
+        gauss_dca_skip: parsed.gauss_dca_skip,
+    })
+}
+
 /// Full fail-closed validation of a `PVVEP08` byte image (`INV-V80-FORMAT-ZERO-OOF-1`).
 pub fn validate_pvvep08_bytes(bytes: &[u8]) -> Result<Pvvep08WeightsProof, PvvepError> {
     check_64b_ptr_alignment(bytes)?;
@@ -1083,20 +1209,11 @@ pub fn validate_pvvep08_bytes(bytes: &[u8]) -> Result<Pvvep08WeightsProof, Pvvep
         }
     }
     if let Some(evo_cfg) = config.evo {
-        for m_idx in 0..evo_cfg.base.num_members {
-            let base = member_slice_offset(
-                evo_cfg.base.payload_offset,
-                m_idx,
-                evo_cfg.base.member_stride_bytes,
-            )?;
-            let slice = &bytes[base..base + evo_cfg.base.member_stride_bytes];
-            let _ = parse_evo_member_with_boltz_dim(
-                slice,
-                m_idx,
-                true,
-                evo_cfg.base,
-                PVVEP08_EVO_BOLTZ_GATE_OUT_DIM,
-            )?;
+        for m_idx in 0..evo_cfg.num_members {
+            let base =
+                member_slice_offset(evo_cfg.payload_offset, m_idx, evo_cfg.member_stride_bytes)?;
+            let slice = &bytes[base..base + evo_cfg.member_stride_bytes];
+            let _ = parse_evo_v6_member(slice, m_idx, true, evo_cfg)?;
         }
     }
 
@@ -1225,9 +1342,11 @@ fn push_synthetic_evo_v6_member(
         rng.push_lin(payload, anti_r, jh, false);
     }
     let r_phy = spec.evo_hopfield_rank as usize;
-    rng.push_lin(payload, NUM_AA_CHANNELS * r_phy, d, true);
-    let gamma = vec![0.12_f32; r_phy];
-    SyntheticRng::push_f32_slab(payload, &gamma);
+    if r_phy > 0 {
+        rng.push_lin(payload, NUM_AA_CHANNELS * r_phy, d, true);
+        let gamma = vec![0.12_f32; r_phy];
+        SyntheticRng::push_f32_slab(payload, &gamma);
+    }
     rng.push_lin(payload, PVVEP07_NUM_INDEL_HMM_CHANNELS, d, true);
     rng.push_lin(payload, NUM_AA_CHANNELS, d, true);
     push_synthetic_hetero_ctmc(rng, payload);

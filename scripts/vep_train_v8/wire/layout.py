@@ -171,8 +171,9 @@ def tensor_specs_evo_v6(
     specs.extend(_lin_specs("head_c_sym", sym_r, jh, True))
     if anti_r > 0:
         specs.extend(_lin_specs("head_c_anti", anti_r, jh, False))
-    specs.extend(_lin_specs("head_hopfield", NUM_AA_CHANNELS * r_phy, d, True))
-    specs.append(TensorSpec("hopfield_gamma", r_phy, raw_shape=(r_phy,)))
+    if r_phy > 0:
+        specs.extend(_lin_specs("head_hopfield", NUM_AA_CHANNELS * r_phy, d, True))
+        specs.append(TensorSpec("hopfield_gamma", r_phy, raw_shape=(r_phy,)))
     specs.extend(_lin_specs("head_indel_hmm", NUM_INDEL_HMM_CHANNELS, d, True))
     specs.extend(_lin_specs("head_ins_aa", NUM_AA_CHANNELS, d, True))
 

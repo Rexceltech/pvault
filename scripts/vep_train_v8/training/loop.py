@@ -13,7 +13,7 @@ import sysconfig
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -42,6 +42,8 @@ from ..data.batching import (
     scan_corpus_metadata,
 )
 from ..data.fold_override import FoldOverrideMap, load_fold_override, validate_fold_override_sha256_match
+from ..data.gemme34_sidecar import verify_gemme_ind_pure_lw7
+from ..data.shards import PvvshdCorpus
 from ..data.struct3d_features import DEFAULT_MODALITY_DROPOUT, ModalityDropoutConfig, StratumWeightsConfig
 from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.layers import count_parameters
@@ -142,6 +144,7 @@ class TrainConfig:
     fold_override: str | None = None
     fold_override_sha256: str | None = None
     evo_shell0_dropout_prob: float = 0.30
+    gemme_ind_sidecar_dir: str | None = None
     profile_steps: int = 0
 
     @property
@@ -186,13 +189,14 @@ def _maybe_compile(model: nn.Module, *, compile_model: bool, device: torch.devic
 
 def _effective_dropout_cfg(cfg: Struct3dV4Config | EvoV6Config, drop: ModalityDropoutConfig) -> ModalityDropoutConfig:
     if isinstance(cfg, Struct3dV4Config) and cfg.gpu_coord_noise_max > 0.0 and drop.coord_noise_max_angstrom > 0.0:
-        return ModalityDropoutConfig(
-            msa_col_mask_prob=drop.msa_col_mask_prob, msa_span_mask_frac=drop.msa_span_mask_frac,
-            shallow_shell_drop_prob=drop.shallow_shell_drop_prob, edge_3d_drop_prob=drop.edge_3d_drop_prob,
-            token_3di_drop_prob=drop.token_3di_drop_prob, msa_depth_thin_prob=drop.msa_depth_thin_prob,
-            coord_noise_min_angstrom=0.0, coord_noise_max_angstrom=0.0,
-        )
+        return replace(drop, coord_noise_min_angstrom=0.0, coord_noise_max_angstrom=0.0)
     return drop
+
+
+def _verify_evo_gemme_ind(shards_dir: str | Path, train_cfg: TrainConfig) -> None:
+    if train_cfg.tower_kind is TowerKind.EVO_V6:
+        with PvvshdCorpus(shards_dir, gemme_ind_sidecar_dir=train_cfg.gemme_ind_sidecar_dir) as corp:
+            verify_gemme_ind_pure_lw7(corp)
 
 
 def _collate_fn(tk: TowerKind, *, pack_tokens: bool, pad_multiple: int) -> Callable[[list[Any]], Any]:
@@ -251,6 +255,7 @@ def _build_dataset_and_sampler(
         masked_view_prob=train_cfg.masked_view_prob, progressive_crop_len=train_cfg.progressive_crop_len,
         progressive_crop_until_epoch=train_cfg.progressive_crop_until_epoch,
         evo_shell0_dropout_prob=train_cfg.evo_shell0_dropout_prob,
+        gemme_ind_sidecar_dir=train_cfg.gemme_ind_sidecar_dir,
     )
     sampler = TokenBudgetBatchSampler(
         metas=metas, tower_kind=tk,
@@ -298,6 +303,7 @@ def run_smoke_step(*, shards_dir: str | Path, model_cfg: Struct3dV4Config | EvoV
     use_pack = (tk is TowerKind.EVO_V6) and bool(train_cfg.pack_tokens)
     max_p = model_cfg.max_partner_nodes if isinstance(model_cfg, Struct3dV4Config) else 0
     fo, train_folds, _ = _resolve_fold_splits(train_cfg, ctx="--smoke-step")
+    _verify_evo_gemme_ind(shards_dir, train_cfg)
     shard_files, train_metas = scan_corpus_metadata(
         shards_dir, tower_kind=tk, folds=train_folds, max_samples=train_cfg.max_train_samples, max_partner_nodes=max_p, fold_override=fo,
     )
@@ -389,6 +395,7 @@ def train_model(
         torch.set_float32_matmul_precision("high")
 
     fo, train_folds, fo_sha = _resolve_fold_splits(train_cfg, ctx="--fold-override")
+    _verify_evo_gemme_ind(shards_dir, train_cfg)
     shard_files, train_metas = scan_corpus_metadata(shards_dir, tower_kind=tk, folds=train_folds, max_samples=train_cfg.max_train_samples, max_partner_nodes=max_p, fold_override=fo)
     _, val_metas = scan_corpus_metadata(shards_dir, tower_kind=tk, folds={train_cfg.val_fold}, max_samples=train_cfg.max_val_samples, max_partner_nodes=max_p, fold_override=fo)
     if not train_metas:
@@ -507,6 +514,7 @@ def train_model(
                         max_batch_size=train_cfg.batch.max_batch_size,
                         homolog_k_sub=train_cfg.homolog_k_sub, device=device, use_bf16=amp_en,
                         num_workers=train_cfg.num_workers,
+                        gemme_ind_sidecar_dir=train_cfg.gemme_ind_sidecar_dir,
                     )
                 last_val = val_report
                 val_metric = compute_select_metric(val_report, select_metric)

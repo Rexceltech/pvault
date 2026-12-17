@@ -107,6 +107,13 @@ class CalibTargetMode(StrEnum):
     WT = "wt"
 
 
+class CalibCondContext(StrEnum):
+    """Closed conditioning context sequence for unsupervised Potts temperature calibration."""
+
+    WT = "wt"
+    HOMOLOG = "homolog"
+
+
 class VepCorpusStratum(IntEnum):
     PDB100 = 1
     AFDB_SWISSPROT = 2
@@ -482,18 +489,19 @@ PAIR_25_DST_ATOM: Final[tuple[int, ...]] = (
 PAIR_25_SRC_NP: Final[npt.NDArray[np.int64]] = np.asarray(PAIR_25_SRC_ATOM, dtype=np.int64)
 PAIR_25_DST_NP: Final[npt.NDArray[np.int64]] = np.asarray(PAIR_25_DST_ATOM, dtype=np.int64)
 
-PVVEP08_EVO_NODE_IN_DIM: Final[int] = 218
+PVVEP08_EVO_NODE_IN_DIM: Final[int] = 238
 PVVEP08_EVO_EDGE_SCALAR_DIM: Final[int] = 10
 PVVEP08_EVO_BLOSUM_PCA4_RANK: Final[int] = 4
 PVVEP08_EVO_BLOSUM_PCA4_EDGE_DIM: Final[int] = 16
-PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: Final[int] = 2
+PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: Final[int] = 3
 PVVEP08_EVO_SKIP_GATE_IN_DIM: Final[int] = 10
 PVVEP08_EVO_CTMC_NUM_GAMMA_RATES: Final[int] = 4
 PVVEP08_EVO_DEFAULT_D_MODEL: Final[int] = 160
 PVVEP08_EVO_DEFAULT_NUM_LAYERS: Final[int] = 4
 PVVEP08_EVO_DEFAULT_K_NEIGHBORS: Final[int] = 24
 PVVEP08_DEFAULT_J_LOW_RANK: Final[int] = 16
-PVVEP08_DEFAULT_HOPFIELD_RANK: Final[int] = 8
+PVVEP08_DEFAULT_HOPFIELD_RANK: Final[int] = 0
+PVVEP08_MAX_HOPFIELD_RANK: Final[int] = 64
 PVVEP08_DEFAULT_PSSM_SKIP_HIDDEN: Final[int] = 16
 PVVEP08_DEFAULT_PSSM_SKIP_EPS: Final[float] = 1.0e-3
 PVVEP08_DEFAULT_PSSM_SKIP_MAX_SCALE: Final[float] = 2.0
@@ -530,9 +538,10 @@ EVO_V8_OFF_CLADE_JUMP: Final[int] = 129
 EVO_V8_OFF_CLADE_DEPTH: Final[int] = 149
 EVO_V8_OFF_BOLTZ_B4: Final[int] = 169
 EVO_V8_OFF_BOLTZ_B16: Final[int] = 189
-EVO_V8_OFF_GAUSS_DCA_SUMMARY: Final[int] = 209
-EVO_V8_OFF_POS: Final[int] = 212
-EVO_V8_MSA_ALL_DIM: Final[int] = 212
+EVO_V8_OFF_E_IND: Final[int] = 209
+EVO_V8_OFF_GAUSS_DCA_SUMMARY: Final[int] = 229
+EVO_V8_OFF_POS: Final[int] = 232
+EVO_V8_MSA_ALL_DIM: Final[int] = 232
 EVO_V8_NODE_IN_DIM: Final[int] = PVVEP08_EVO_NODE_IN_DIM
 
 PVVEP08_DIV_SHELL_WEIGHTS: Final[tuple[float, float, float, float, float]] = (0.05, 0.20, 0.40, 0.60, 0.80)

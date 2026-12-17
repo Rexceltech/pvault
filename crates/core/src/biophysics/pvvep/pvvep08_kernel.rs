@@ -1,6 +1,7 @@
 //! Pure-Safe-Rust `PVVEP08` (`v8.0`) Dual-Tower Forward Engine:
 //! `Struct3dTowerV4` (Decoupled WT-Free Uniform Virtual-$C_\beta$ MJ Table 3 + DSSP/Gly Skips) and
-//! `EvoTowerV6` (`4L d=160`, Clean `218D` Dropping `#34`, `boltz_gate_fc2: 3 -> 2`, & Optional
+//! `EvoTowerV6` (`4L d=160`, `238D` with pure-`LW-I-7` `#34` at `[209..229)`, 3-channel
+//! `boltz_gate_fc2` `[b4, b16, #34]`, native optional `hopfield_rank == 0`, & optional
 //! Hardcoded BLOSUM62 PCA-4 `U^T J U` `91D` Edge Summary)
 //! (`pvault_core::biophysics::pvvep::pvvep08_kernel`, `INV-V80-S3D-WTFREE-PHYS-SKIP-3`,
 //! `INV-V80-EVOV6-CLEAN-218D-PCA4-4`).
@@ -330,7 +331,7 @@ fn prepare_evo_v6_inputs(
     scratch: &mut Pvvep07Scratch,
 ) -> DualGraphTensors {
     let l = input.seq_len;
-    let k = cfg.base.k_neighbors;
+    let k = cfg.k_neighbors;
     scratch.node_in.clear();
     scratch.node_in.resize(l * PVVEP08_EVO_NODE_IN_DIM, 0.0_f32);
     scratch.evo_gdca_pairs.clear();
@@ -363,7 +364,7 @@ fn prepare_evo_v6_inputs(
             if !msa.has_msa_col[i] {
                 continue;
             }
-            // PVVEP08 EvoTowerV6 is strictly WT-free (boltz_wt_gamma0 == 0.0, #34 dropped)
+            // PVVEP08 EvoTowerV6 is strictly WT-free (boltz_wt_gamma0 == 0.0, pure LW-I-7 #34 at [209..229))
             write_evo_v4_msa_site_row(
                 row,
                 i,
@@ -407,14 +408,14 @@ fn prepare_evo_v6_inputs(
                 msa,
                 k,
                 &graph,
-                cfg.base.gauss_dca_skip.is_some(),
+                cfg.gauss_dca_skip.is_some(),
                 cfg.use_blosum_pca4_edge,
                 scratch,
             );
         }
     }
 
-    // [212..218) 6 positional channels
+    // [232..238) 6 positional channels
     let denom = (input.orig_len.saturating_sub(1).max(1)) as f32;
     #[expect(
         clippy::cast_possible_truncation,
@@ -442,14 +443,14 @@ fn run_evo_v6_members_over_prepared(
     graph: DualGraphTensors,
     scratch: &mut Pvvep07Scratch,
 ) -> Result<Pvvep07TowerOutput, PvvepError> {
-    let base = cfg.base;
+    let core_cfg = cfg.as_core();
     let l = graph.seq_len;
     let k = graph.k_neighbors;
-    let d = base.hidden_dim;
+    let d = cfg.hidden_dim;
     collect_canonical_reciprocal_pairs(&graph, &mut scratch.recip_pairs);
-    build_evo_v4_skip_gate_inputs(l, base.node_in_dim, scratch);
+    build_evo_v4_skip_gate_inputs(l, cfg.node_in_dim, scratch);
 
-    let neff_prot = compute_v4_active_tier_neff_prot(l, base.node_in_dim, &scratch.node_in);
+    let neff_prot = compute_v4_active_tier_neff_prot(l, cfg.node_in_dim, &scratch.node_in);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "James-Stein shrinkage factor s_j in [0, 1] intentionally stored in f32"
@@ -457,24 +458,26 @@ fn run_evo_v6_members_over_prepared(
     let s_j: f32 = if neff_prot <= 0.0_f32 {
         0.0_f32
     } else {
-        (f64::from(neff_prot) / (f64::from(neff_prot) + f64::from(base.js_shrink_k))) as f32
+        (f64::from(neff_prot) / (f64::from(neff_prot) + f64::from(cfg.js_shrink_k))) as f32
     };
 
-    let num_members = base.num_members;
+    let num_members = cfg.num_members;
     let accumulate_f64 = num_members > 1;
-    let total_hop_rank = num_members * usize::from(base.hopfield_rank.get());
+    let total_hop_rank = cfg
+        .hopfield_rank
+        .map_or(0, |r| num_members * usize::from(r.get()));
     let mut out = TowerOutputBuffers::new(l, k, total_hop_rank);
     if accumulate_f64 {
         reset_ensemble_accumulators(l, k, scratch);
     }
 
     let dims = MpnnLayerDims {
-        hidden_dim: base.hidden_dim,
-        msg_dim: base.msg_dim,
-        ffn_dim: base.ffn_dim,
-        j_head_hidden: base.j_head_hidden,
-        global_ctx_bottleneck: base.global_ctx_bottleneck,
-        ln_eps: base.ln_eps,
+        hidden_dim: cfg.hidden_dim,
+        msg_dim: cfg.msg_dim,
+        ffn_dim: cfg.ffn_dim,
+        j_head_hidden: cfg.j_head_hidden,
+        global_ctx_bottleneck: cfg.global_ctx_bottleneck,
+        ln_eps: cfg.ln_eps,
     };
     let g_slice = MpnnGraphSlice {
         l_q: l,
@@ -488,6 +491,7 @@ fn run_evo_v6_members_over_prepared(
         let Some(member) = weights.evo_member(m_idx) else {
             return Err(PvvepError::InvalidDimensions("missing evo v6 member view"));
         };
+        let core_ref = member.as_core_ref();
         let head_ctx = EvoMemberHeadCtx {
             m_idx,
             num_members,
@@ -497,18 +501,25 @@ fn run_evo_v6_members_over_prepared(
             accumulate_f64,
         };
         embed_evo_v4_member_nodes_and_edges(
-            member,
-            base,
+            &core_ref,
+            core_cfg,
             cfg.use_blosum_pca4_edge,
             &graph,
             scratch,
         );
         run_mpnn_layers(&member.layers, dims, g_slice, s_j == 0.0_f32, scratch);
-        eval_evo_v4_site_fields_and_skips(member, base, l, accumulate_f64, scratch, &mut out.h_i);
-        eval_evo_v4_low_rank_j_head(member, dims, head_ctx, scratch, &mut out.j_ij);
-        add_evo_v4_gauss_dca_skip(member, base, head_ctx, scratch, &mut out.j_ij);
-        if let Some(hop_out) = out.hopfield.as_mut() {
-            eval_evo_v4_hopfield_head(member, d, head_ctx, scratch, hop_out);
+        eval_evo_v4_site_fields_and_skips(
+            &core_ref,
+            core_cfg,
+            l,
+            accumulate_f64,
+            scratch,
+            &mut out.h_i,
+        );
+        eval_evo_v4_low_rank_j_head(&core_ref, dims, head_ctx, scratch, &mut out.j_ij);
+        add_evo_v4_gauss_dca_skip(&core_ref, core_cfg, head_ctx, scratch, &mut out.j_ij);
+        if let (Some(hop_head), Some(hop_out)) = (member.hopfield_head, out.hopfield.as_mut()) {
+            eval_evo_v4_hopfield_head(hop_head, d, head_ctx, scratch, hop_out);
         }
         eval_indel_heads(
             l,
@@ -534,8 +545,9 @@ fn run_evo_v6_members_over_prepared(
     ))
 }
 
-/// Runs deterministic `PVVEP08` `EvoTowerV6` multi-member inference (`218D` clean node, `#34` dropped,
-/// `boltz_gate_fc2: 3 -> 2`, optional hardcoded BLOSUM62 PCA-4 `91D` edge summary).
+/// Runs deterministic `PVVEP08` `EvoTowerV6` multi-member inference (`238D` node with pure-`LW-I-7`
+/// `#34` at `[209..229)`, 3-channel `boltz_gate_fc2`, native `hopfield_rank == 0`, optional
+/// hardcoded BLOSUM62 PCA-4 `91D` edge summary).
 pub fn run_pvvep08_evo_forward(
     weights: &Pvvep08WeightsView<'_>,
     input: &Pvvep07ProteinInput<'_>,

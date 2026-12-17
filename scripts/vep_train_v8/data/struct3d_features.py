@@ -77,6 +77,8 @@ class ModalityDropoutConfig:
                 raise ValueError(f"{name} must be finite in [0, 1], got {val}")
         if self.coord_noise_min_angstrom < 0.0 or self.coord_noise_max_angstrom < self.coord_noise_min_angstrom:
             raise ValueError("Invalid coord noise bounds")
+        if any((not math.isfinite(p)) or p < 0.0 for p in self.tier_probs):
+            raise ValueError(f"tier_probs must be 3 finite non-negative floats, got {self.tier_probs}")
         if not math.isclose(sum(self.tier_probs), 1.0, abs_tol=1.0e-6):
             raise ValueError(f"tier_probs must sum to 1.0, got {self.tier_probs}")
         if not (32 <= self.max_train_crop_len <= MAX_VEP_SEQ_LEN):

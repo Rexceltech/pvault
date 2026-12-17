@@ -11,9 +11,9 @@ use super::features::{
 };
 use super::format::{PvvepLayerNormView, PvvepLayerView, PvvepLinearView};
 use super::format_v2::{
-    Pvvep07BoltzSkipView, Pvvep07CladeSkipView, Pvvep07EvoConfig, Pvvep07EvoMemberView,
-    Pvvep07GaussDcaSkipView, Pvvep07HeteroCtmcSkipView, Pvvep07Struct3dConfig,
-    Pvvep07Struct3dMemberView, Pvvep07WeightsView,
+    EvoConfigCore, EvoMemberCoreRef, Pvvep07BoltzSkipView, Pvvep07CladeSkipView, Pvvep07EvoConfig,
+    Pvvep07GaussDcaSkipView, Pvvep07HeteroCtmcSkipView, Pvvep07HopfieldHeadView,
+    Pvvep07Struct3dConfig, Pvvep07Struct3dMemberView, Pvvep07WeightsView,
 };
 use super::kernel::{
     EDGE_TILE_RESIDUES, OVERSIZED_SCRATCH_SEQ_LEN, RECIP_PAIR_BATCH, add_row_in_place_8,
@@ -69,11 +69,11 @@ const EVO_V4_OFF_CLADE_JUMP: usize = 129; // [129..149)
 const EVO_V4_OFF_CLADE_DEPTH: usize = 149; // [149..169)
 const EVO_V4_OFF_BOLTZ_B4: usize = 169; // [169..189)
 const EVO_V4_OFF_BOLTZ_B16: usize = 189; // [189..209)
-const EVO_V4_OFF_E_IND: usize = 209; // [209..229) (dropped in PVVEP08 EvoTowerV6)
-const EVO_V4_OFF_GAUSS_DCA_SUMMARY: usize = 229; // [229..232) (209..212 in PVVEP08)
-const EVO_V4_OFF_POS: usize = 232; // [232..238) (212..218 in PVVEP08)
-pub(super) const EVO_V8_OFF_GAUSS_DCA_SUMMARY: usize = 209; // [209..212)
-pub(super) const EVO_V8_OFF_POS: usize = 212; // [212..218)
+const EVO_V4_OFF_E_IND: usize = 209; // [209..229) (pure LW-I-7 #34 in both PVVEP07 & PVVEP08)
+const EVO_V4_OFF_GAUSS_DCA_SUMMARY: usize = 229; // [229..232)
+const EVO_V4_OFF_POS: usize = 232; // [232..238)
+pub(super) const EVO_V8_OFF_GAUSS_DCA_SUMMARY: usize = EVO_V4_OFF_GAUSS_DCA_SUMMARY; // [229..232)
+pub(super) const EVO_V8_OFF_POS: usize = EVO_V4_OFF_POS; // [232..238)
 
 #[inline]
 pub(super) const fn evo_gdca_summary_off(node_in_dim: usize) -> usize {
@@ -3329,7 +3329,7 @@ fn compute_ctmc_blended_profile(
 fn add_evo_v4_hetero_ctmc_skip(
     seq_len: usize,
     ctmc: Pvvep07HeteroCtmcSkipView<'_>,
-    cfg: Pvvep07EvoConfig,
+    cfg: EvoConfigCore,
     scratch: &mut Pvvep07Scratch,
 ) {
     eval_v4_skip_gate_mlp(
@@ -3423,7 +3423,7 @@ fn add_evo_v4_hetero_ctmc_skip(
 fn add_evo_v4_clade_skip(
     seq_len: usize,
     clade: Pvvep07CladeSkipView<'_>,
-    cfg: Pvvep07EvoConfig,
+    cfg: EvoConfigCore,
     scratch: &mut Pvvep07Scratch,
 ) {
     eval_v4_skip_gate_mlp(
@@ -3469,7 +3469,7 @@ fn add_evo_v4_clade_skip(
 fn add_evo_v4_boltz_skip(
     seq_len: usize,
     boltz: Pvvep07BoltzSkipView<'_>,
-    cfg: Pvvep07EvoConfig,
+    cfg: EvoConfigCore,
     scratch: &mut Pvvep07Scratch,
 ) {
     let out_dim = boltz.gate_fc2.out_dim;
@@ -3627,7 +3627,7 @@ fn gather_and_norm_recip_edge_batch(
 }
 
 pub(super) fn eval_evo_v4_low_rank_j_head(
-    member: &Pvvep07EvoMemberView<'_>,
+    member: &EvoMemberCoreRef<'_>,
     dims: MpnnLayerDims,
     ctx: EvoMemberHeadCtx,
     scratch: &mut Pvvep07Scratch,
@@ -3739,8 +3739,8 @@ pub(super) fn eval_evo_v4_low_rank_j_head(
 /// Applies optional Arm B gated James–Stein shrunk analytical `J_Gauss` pairwise skip directly
 /// onto `j_out_f32` (or `scratch.j_acc` for multi-member ensembles).
 pub(super) fn add_evo_v4_gauss_dca_skip(
-    member: &Pvvep07EvoMemberView<'_>,
-    cfg: Pvvep07EvoConfig,
+    member: &EvoMemberCoreRef<'_>,
+    cfg: EvoConfigCore,
     ctx: EvoMemberHeadCtx,
     scratch: &mut Pvvep07Scratch,
     j_out_f32: &mut [f32],
@@ -3798,19 +3798,19 @@ pub(super) fn add_evo_v4_gauss_dca_skip(
 }
 
 pub(super) fn eval_evo_v4_hopfield_head(
-    member: &Pvvep07EvoMemberView<'_>,
+    hopfield_head: Pvvep07HopfieldHeadView<'_>,
     d: usize,
     ctx: EvoMemberHeadCtx,
     scratch: &mut Pvvep07Scratch,
     hop_out: &mut HopfieldGlobalMode,
 ) {
-    let r_phy = usize::from(member.hopfield_head.rank.get());
+    let r_phy = usize::from(hopfield_head.rank.get());
     let out_dim = NUM_AA_CHANNELS * r_phy;
     scratch.hop_raw_buf.resize(ctx.seq_len * out_dim, 0.0_f32);
     matmul_nt_packed_fused(
         &scratch.h[..ctx.seq_len * d],
-        member.hopfield_head.head_hopfield.as_packed(),
-        member.hopfield_head.head_hopfield.bias,
+        hopfield_head.head_hopfield.as_packed(),
+        hopfield_head.head_hopfield.bias,
         &mut scratch.hop_raw_buf[..ctx.seq_len * out_dim],
         ctx.seq_len,
         GemmOutputMode::Overwrite,
@@ -3842,7 +3842,7 @@ pub(super) fn eval_evo_v4_hopfield_head(
     let scale = (f64::from(ctx.s_j) / (ctx.seq_len.max(1) as f64).sqrt()) as f32;
     let inv_m = 1.0_f64 / (ctx.num_members as f64);
     for m in 0..r_phy {
-        let g = member.hopfield_head.hopfield_gamma[m] * scale;
+        let g = hopfield_head.hopfield_gamma[m] * scale;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "Averaged Hopfield gamma_eff intentionally stored in f32"
@@ -3858,8 +3858,8 @@ pub(super) fn eval_evo_v4_hopfield_head(
 }
 
 pub(super) fn embed_evo_v4_member_nodes_and_edges(
-    member: &Pvvep07EvoMemberView<'_>,
-    cfg: Pvvep07EvoConfig,
+    member: &EvoMemberCoreRef<'_>,
+    cfg: EvoConfigCore,
     use_blosum_pca4_edge: bool,
     graph: &DualGraphTensors,
     scratch: &mut Pvvep07Scratch,
@@ -3924,8 +3924,8 @@ pub(super) fn embed_evo_v4_member_nodes_and_edges(
 }
 
 pub(super) fn eval_evo_v4_site_fields_and_skips(
-    member: &Pvvep07EvoMemberView<'_>,
-    cfg: Pvvep07EvoConfig,
+    member: &EvoMemberCoreRef<'_>,
+    cfg: EvoConfigCore,
     l: usize,
     accumulate_f64: bool,
     scratch: &mut Pvvep07Scratch,
@@ -4034,13 +4034,22 @@ fn run_evo_v4_members_over_prepared(
             s_j,
             accumulate_f64,
         };
-        embed_evo_v4_member_nodes_and_edges(member, cfg, false, &graph, scratch);
+        let core_cfg = cfg.as_core();
+        let core_ref = member.as_core_ref();
+        embed_evo_v4_member_nodes_and_edges(&core_ref, core_cfg, false, &graph, scratch);
         run_mpnn_layers(&member.layers, dims, g_slice, s_j == 0.0_f32, scratch);
-        eval_evo_v4_site_fields_and_skips(member, cfg, l, accumulate_f64, scratch, &mut out.h_i);
-        eval_evo_v4_low_rank_j_head(member, dims, head_ctx, scratch, &mut out.j_ij);
-        add_evo_v4_gauss_dca_skip(member, cfg, head_ctx, scratch, &mut out.j_ij);
+        eval_evo_v4_site_fields_and_skips(
+            &core_ref,
+            core_cfg,
+            l,
+            accumulate_f64,
+            scratch,
+            &mut out.h_i,
+        );
+        eval_evo_v4_low_rank_j_head(&core_ref, dims, head_ctx, scratch, &mut out.j_ij);
+        add_evo_v4_gauss_dca_skip(&core_ref, core_cfg, head_ctx, scratch, &mut out.j_ij);
         if let Some(hop_out) = out.hopfield.as_mut() {
-            eval_evo_v4_hopfield_head(member, d, head_ctx, scratch, hop_out);
+            eval_evo_v4_hopfield_head(member.hopfield_head, d, head_ctx, scratch, hop_out);
         }
         eval_indel_heads(
             l,

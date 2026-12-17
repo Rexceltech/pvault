@@ -34,7 +34,14 @@ from ..constants import (
     VepCorpusStratum,
 )
 from ..data.fold_override import FOLD_OVERRIDE_SCHEMA_VERSION, compute_seq_hash64_sha256
-from ..data.shards import PvvshdCorpus
+from ..data.gemme34_sidecar import (
+    LW7_CLASS_LUT,
+    PVG34S01_HEADER_STRUCT,
+    PVG34S01_MAGIC,
+    PVG34S01_VERSION,
+    sidecar_path_for_shard,
+)
+from ..data.shards import PvvshdCorpus, PvvshdShard
 from ..math_utils import crc32c
 
 
@@ -47,6 +54,7 @@ def write_synthetic_pvvshd04_corpus(
     *,
     specs: list[tuple[str, int, int, float]] | None = None,
     seed: int = 20260404,
+    corrupt_gemme_ind: bool = False,
 ) -> Path:
     """Writes a strictly valid 64B-aligned 44-section `PVVSHD04` shard + `manifest.json`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -233,7 +241,12 @@ def write_synthetic_pvvshd04_corpus(
         clos_l.append(np.zeros((seq_len, NUM_CLOSURE_3D_CHANNELS), dtype=np.float16))
         iss_l.append(np.zeros(seq_len, dtype=np.uint8))
         gepi_l.append(rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float16))
-        gind_l.append(rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float16))
+        if corrupt_gemme_ind:
+            gind_l.append(rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float16))
+        else:
+            cls_vals = rng.normal(0.0, 1.0, size=(seq_len, 7)).astype(np.float32)
+            gind_pure = cls_vals[:, np.asarray(LW7_CLASS_LUT, dtype=np.int64)].astype(np.float16)
+            gind_l.append(gind_pure)
         b4_l.append(rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float16))
         b16_l.append(rng.normal(0.0, 1.0, size=(seq_len, 20)).astype(np.float16))
         tkf_l.append(rng.uniform(0.0, 1.0, size=(seq_len, NUM_TKF91_INDEL_CHANNELS)).astype(np.float16))
@@ -370,3 +383,52 @@ def write_synthetic_option_a_override(shd_dir: Path, out_json: Path, *, skew_wei
     }
     out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return out_json
+
+
+def write_pvg34s01_sidecar(
+    shard_path: Path,
+    sidecar_dir: Path,
+    *,
+    data: np.ndarray | None = None,
+    seed: int = 9991,
+    corrupt_payload_crc: bool = False,
+    corrupt_sec35_crc: bool = False,
+    bad_magic: bool = False,
+    bad_version: bool = False,
+    nonzero_reserved: bool = False,
+    bad_num_records: bool = False,
+    bad_num_tier_res: bool = False,
+    pad_64b: bool = False,
+) -> Path:
+    """Writes a `PVG34S01` companion `#34` sidecar matching `shard_path` (with optional corruption flags)."""
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+    with PvvshdShard(shard_path) as sh:
+        n_recs = len(sh)
+        assert sh.evo_gemme_ind_f16 is not None
+        n_rows = int(sh.evo_gemme_ind_f16.shape[0])
+        sec35_crc = int(sh.sections[35][2])
+    if data is None:
+        rng = np.random.Generator(np.random.PCG64(seed))
+        cls_vals = rng.normal(0.0, 1.0, size=(n_rows, 7)).astype(np.float32)
+        arr = cls_vals[:, np.asarray(LW7_CLASS_LUT, dtype=np.int64)].astype("<f2")
+    else:
+        arr = np.asarray(data, dtype="<f2").reshape(n_rows, 20)
+    raw_payload = arr.tobytes()
+    p_crc = crc32c(raw_payload) ^ (1 if corrupt_payload_crc else 0)
+    hdr = PVG34S01_HEADER_STRUCT.pack(
+        b"BADMAGIC" if bad_magic else PVG34S01_MAGIC,
+        99 if bad_version else PVG34S01_VERSION,
+        n_recs + (1 if bad_num_records else 0),
+        n_rows + (1 if bad_num_tier_res else 0),
+        p_crc,
+        sec35_crc ^ (1 if corrupt_sec35_crc else 0),
+        (b"\x01" + b"\x00" * 31) if nonzero_reserved else (b"\x00" * 32),
+    )
+    out_bytes = bytearray(hdr + raw_payload)
+    if pad_64b:
+        rem = len(out_bytes) % 64
+        if rem:
+            out_bytes.extend(b"\x00" * (64 - rem))
+    out_p = sidecar_path_for_shard(sidecar_dir, shard_path)
+    out_p.write_bytes(bytes(out_bytes))
+    return out_p

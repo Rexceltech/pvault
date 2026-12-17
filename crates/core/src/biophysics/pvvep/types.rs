@@ -267,10 +267,10 @@ pub const PVVEP08_ALIGN: usize = 64;
 pub const PVVEP08_HEADER_BYTES: usize = 512;
 /// Exact reserved tail bytes at `[324..512)` in `RawPvvep08Header` (`188 B`).
 pub const PVVEP08_HEADER_RESERVED_BYTES: usize = 188;
-/// `EvoTowerV6` clean node input width (`218` = `238` minus dropped `#34` `e_ind` 20D).
-pub const PVVEP08_EVO_NODE_IN_DIM: usize = 218;
-/// `EvoTowerV6` `boltz_gate_fc2` output width (`2`: `[b4, b16]`, dropping `#34`).
-pub const PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: usize = 2;
+/// `EvoTowerV6` node input width (`238`: includes pure-`LW-I-7` `#34` `e_ind` 20D at `[209..229)`).
+pub const PVVEP08_EVO_NODE_IN_DIM: usize = 238;
+/// `EvoTowerV6` `boltz_gate_fc2` output width (`3`: `[b4, b16, #34]`).
+pub const PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: usize = 3;
 /// Fixed BLOSUM62 PCA-4 bilinear rank (`4` principal components, `75.61%` covariance variance).
 pub const PVVEP08_EVO_BLOSUM_PCA4_RANK: usize = 4;
 /// Fixed BLOSUM62 PCA-4 bilinear edge summary dimension (`4 * 4 = 16`, `B_uv = U^T J_uv U`).

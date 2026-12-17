@@ -163,8 +163,9 @@ def evaluate_masked_msa_probe(
     num_workers: int = 0,
     mask_prob: float = MASKED_MSA_PROBE_PROB,
     seed: int = MASKED_MSA_PROBE_SEED,
+    gemme_ind_sidecar_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Deterministic fixed-seed 25%-masked `deep_msa_kl` probe on unseen `val_fold` for `EvoTowerV6`."""
+    """Deterministic fixed-seed 25%-masked `deep_msa_kl` probe on unseen `val_fold` for `EvoTowerV6` (`h_i`)."""
     if not val_metas:
         return {
             "mask_prob": float(mask_prob), "seed": int(seed), "num_proteins": 0,
@@ -178,6 +179,7 @@ def evaluate_masked_msa_probe(
         use_blosum_pca4_edge=model_cfg.use_blosum_pca4_edge,
         is_training=False, dropout_cfg=DEFAULT_MODALITY_DROPOUT,
         base_seed=seed, eval_msa_col_mask_prob=mask_prob,
+        gemme_ind_sidecar_dir=gemme_ind_sidecar_dir,
     )
     sampler = TokenBudgetBatchSampler(
         metas=val_metas, tower_kind=TowerKind.EVO_V6,
@@ -196,9 +198,7 @@ def evaluate_masked_msa_probe(
                 outputs = model(batch, materialize_dense_j=False)
             res_mask = batch["res_mask"].to(torch.bool)
             msa_col_masked = batch["msa_col_masked"].to(torch.bool)
-            aa_u8 = batch["aa_u8"].to(torch.long)
-            wt_cond = _evo_padded_cond(outputs, batch, aa_u8.unsqueeze(1), res_mask)[:, 0]
-            log_p = F.log_softmax(wt_cond, dim=-1)
+            log_p = F.log_softmax(outputs.h_i.to(torch.float32), dim=-1)
             deep_aa = batch["deep_aa_target"].to(torch.float32)
             deep_valid = (
                 batch["deep_msa_valid"].to(torch.bool)
@@ -244,6 +244,7 @@ def evaluate_validation(
     device: torch.device,
     use_bf16: bool = False,
     num_workers: int = 0,
+    gemme_ind_sidecar_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Runs residue-weighted unseen-fold validation + deterministic 25%-masked MSA probe (EvoV6)."""
     if not val_metas:
@@ -267,6 +268,7 @@ def evaluate_validation(
         is_training=False, dropout_cfg=DEFAULT_MODALITY_DROPOUT,
         partner_dropout_prob=0.0, pocket_dropout_prob=0.0,
         homolog_k_sub=homolog_k_sub, decoupled_masking=False,
+        gemme_ind_sidecar_dir=gemme_ind_sidecar_dir,
     )
     sampler = TokenBudgetBatchSampler(
         metas=val_metas, tower_kind=tower_kind,
@@ -380,6 +382,7 @@ def evaluate_validation(
             model=model, shard_dir=shard_dir, shard_files=shard_files, val_metas=val_metas,
             model_cfg=model_cfg, device=device, eval_max_tokens=eval_max_tokens,
             max_batch_size=max_batch_size, use_bf16=use_bf16, num_workers=num_workers,
+            gemme_ind_sidecar_dir=gemme_ind_sidecar_dir,
         )
         val_masked_probe_kl = masked_probe.get("val_masked_msa_probe_kl")
 

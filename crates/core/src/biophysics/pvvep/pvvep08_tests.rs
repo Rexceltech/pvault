@@ -132,8 +132,8 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
         Pvvep08FusionMode::ShannonDivK1ConvexLop
     );
     assert!(view.config().evo.expect("evo cfg").use_blosum_pca4_edge);
-    assert_eq!(view.config().evo.expect("evo cfg").base.node_in_dim, 218);
-    assert_eq!(view.config().evo.expect("evo cfg").base.edge_in_dim, 91);
+    assert_eq!(view.config().evo.expect("evo cfg").node_in_dim, 238);
+    assert_eq!(view.config().evo.expect("evo cfg").edge_in_dim, 91);
 
     // Helper that mutates header bytes, recomputes header CRC32C, and checks rejection.
     let assert_hdr_mutation_rejected = |mutate: &dyn Fn(&mut RawPvvep08Header)| {
@@ -156,7 +156,7 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
     assert_hdr_mutation_rejected(&|h| h.reserved[187] = 0xFF);
     assert_hdr_mutation_rejected(&|h| h.s3d_potts_temp = 0.0);
     assert_hdr_mutation_rejected(&|h| h.evo_potts_temp = 11.0);
-    assert_hdr_mutation_rejected(&|h| h.evo_node_in_dim = 238);
+    assert_hdr_mutation_rejected(&|h| h.evo_node_in_dim = 218);
     assert_hdr_mutation_rejected(&|h| h.evo_edge_in_dim = 75);
     assert_hdr_mutation_rejected(&|h| h.s3d_aux_exported = 1);
 
@@ -841,5 +841,170 @@ fn test_pvvep08_d4_div_k1_nan_clamping_and_pass1_decomp_coverage_gate() {
     assert!(
         decomp.struct3d_total_nats.is_some(),
         "Pass-1 struct3d_total_nats must remain Some when c_3d[3] > 0 even if alpha_3d[3] == 0"
+    );
+}
+
+#[test]
+fn test_pvvep08_native_hopfield_rank_zero_stride_forward_and_6site_exactness() {
+    let make_spec = |hop_r: u32| SyntheticPvvep08Spec {
+        num_members_3d: 1,
+        num_members_evo: 2,
+        evo_hopfield_rank: hop_r,
+        evo_use_gauss_dca_skip: true,
+        evo_use_blosum_pca4_edge: true,
+        fusion_mode: Pvvep08FusionMode::ShannonDivK1ConvexLop,
+        s3d_potts_temp: 1.25,
+        evo_potts_temp: 1.75,
+        indel_reg_half_win: 0,
+        fusion_indel_phys3d_alpha: 0.0,
+        ..SyntheticPvvep08Spec::default()
+    };
+    let buf_r0 = build_synthetic_pvvep08_buf(make_spec(0));
+    let buf_r8 = build_synthetic_pvvep08_buf(make_spec(8));
+
+    let view0 = Pvvep08WeightsView::from_bytes(buf_r0.as_bytes()).expect("valid rank=0 PVVEP08");
+    let view8 = Pvvep08WeightsView::from_bytes(buf_r8.as_bytes()).expect("valid rank=8 PVVEP08");
+    let cfg0 = view0.config().evo.expect("evo cfg r0");
+    let cfg8 = view8.config().evo.expect("evo cfg r8");
+    assert_eq!(cfg0.hopfield_rank, None);
+    assert_eq!(cfg8.hopfield_rank.map(core::num::NonZeroU8::get), Some(8));
+    assert!(cfg0.member_stride_bytes < cfg8.member_stride_bytes);
+    assert!(view0.evo_member(0).expect("m0").hopfield_head.is_none());
+    assert!(view8.evo_member(0).expect("m0").hopfield_head.is_some());
+
+    let seq_len = 16usize;
+    let coords = make_helical_coords(seq_len);
+    let coord_mask = vec![true; seq_len];
+    let shell = vec![12u8; seq_len * 20];
+    let has_col = vec![true; seq_len];
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 3 + 1) % 20).expect("aa"))
+        .collect();
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &coord_mask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 180,
+        }),
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [1.5, 2.0, 2.5, 3.0, 3.5],
+            tier_neff: 120.0,
+            tier_scalars: None,
+            has_msa_col: &has_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: Some(PvvepModalityRegime::Dual3dMsa),
+    };
+
+    let mut scratch = Pvvep07Scratch::new();
+    let fused0 = infer_pvvep08(&view0, &input, &wt_aa, &mut scratch).expect("infer r0");
+    let evo0 = fused0.evo.as_ref().expect("evo0");
+    assert!(evo0.hopfield.is_none(), "rank=0 must yield hopfield=None");
+    let s3d0 = fused0.struct3d.as_ref().expect("s3d0");
+    let (t3, te) = (
+        f64::from(fused0.s3d_potts_temp),
+        f64::from(fused0.evo_potts_temp),
+    );
+    let alive_all = vec![true; seq_len];
+    let muts = vec![(2usize, (wt_aa[2] + 3) % 20), (6, (wt_aa[6] + 7) % 20)];
+    let mut mut_seq = wt_aa.clone();
+    for &(p, a) in &muts {
+        mut_seq[p] = a;
+    }
+    let e_wt = brute_force_ew_f64(s3d0, &fused0.alpha_3d, &wt_aa, &alive_all) / t3
+        + brute_force_ew_f64(evo0, &fused0.beta_evo, &wt_aa, &alive_all) / te;
+    let e_mut = brute_force_ew_f64(s3d0, &fused0.alpha_3d, &mut_seq, &alive_all) / t3
+        + brute_force_ew_f64(evo0, &fused0.beta_evo, &mut_seq, &alive_all) / te;
+    assert!((fused0.score_multi_mutant_nats(&wt_aa, &muts) - (e_mut - e_wt)).abs() < 1e-12);
+    let del_s = score_pvvep08_indel_edit_span_unified_mdi_nats(&fused0, &wt_aa, (4, 7), b"");
+    let ins_s = score_pvvep08_indel_edit_span_unified_mdi_nats(&fused0, &wt_aa, (5, 5), b"AV");
+    assert!(del_s.is_finite() && ins_s.is_finite());
+}
+
+#[test]
+fn test_pvvep08_238d_gemme_ind_channel_and_3ch_boltz_gate_live() {
+    let seq_len = 16usize;
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        num_members_3d: 0,
+        num_members_evo: 1,
+        evo_hopfield_rank: 0,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("v8 238D view");
+    let shell = vec![12u8; seq_len * 20];
+    let has_col = vec![true; seq_len];
+    let e_ind_zero = vec![f32_to_f16_bits(0.0_f32); seq_len * 20];
+    // Pure LW-I-7 constant-within-class #34 values (20-AA vector repeating by LW-I-7 class)
+    let lw7_vals: [f32; 7] = [-1.5, -0.8, 0.2, 1.1, -2.0, 0.5, 0.9];
+    let mut e_ind_live = Vec::with_capacity(seq_len * 20);
+    for i in 0..seq_len {
+        for a in 0..20 {
+            let cls = crate::epistasis::lw7_class_for_aa(a).expect("lw7");
+            let v = lw7_vals[cls] * (1.0 + 0.05 * ((i % 4) as f32));
+            e_ind_live.push(f32_to_f16_bits(v));
+        }
+    }
+
+    let run = |e_ind: &[u16]| {
+        let input = Pvvep07ProteinInput {
+            seq_len,
+            crop_start: 0,
+            orig_len: seq_len,
+            struct_3d: None,
+            struct_3d_extra: None,
+            evo_msa: Some(Pvvep07EvoMsaInput {
+                shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+                shell_log1p_neff: [1.5, 2.0, 2.5, 3.0, 3.5],
+                tier_neff: 120.0,
+                tier_scalars: None,
+                has_msa_col: &has_col,
+                tkf91_indel_f16: None,
+                evo_clade_jump_u8: None,
+                evo_clade_depth_u8: None,
+                boltz_loo_b4_f16: None,
+                boltz_loo_b16_f16: None,
+                e_ind_wtfree_f16: Some(e_ind),
+                apc_mi: None,
+                gauss_dca: None,
+                gauss_dca_j_pairs: None,
+                has_gauss_dca: false,
+                prod_gemme_delta_e: None,
+            }),
+            regime_override: Some(PvvepModalityRegime::MsaOnly),
+        };
+        let mut scratch = Pvvep07Scratch::new();
+        run_pvvep08_evo_forward(&view, &input, &mut scratch).expect("evo forward")
+    };
+
+    let out0 = run(&e_ind_zero);
+    let out1 = run(&e_ind_live);
+    let mut max_diff = 0.0_f32;
+    for i in 0..seq_len {
+        for a in 0..20 {
+            max_diff = max_diff.max((out1.h_i[i][a] - out0.h_i[i][a]).abs());
+        }
+    }
+    assert!(
+        max_diff > 0.05,
+        "238D PVVEP08 must consume #34 e_ind_wtfree_f16 via [209..229) & 3ch boltz_gate_fc2 (max_diff={max_diff})"
     );
 }

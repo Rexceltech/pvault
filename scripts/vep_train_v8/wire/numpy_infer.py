@@ -13,6 +13,9 @@ import numpy as np
 import numpy.typing as npt
 
 from ..constants import (
+    EVO_V8_OFF_BOLTZ_B4,
+    EVO_V8_OFF_BOLTZ_B16,
+    EVO_V8_OFF_E_IND,
     EVO_V8_OFF_GAUSS_DCA_SUMMARY,
     HELIX_BASIS_KCAL_F32,
     MJ_1BODY_R_MINUS_MU_F32,
@@ -340,8 +343,8 @@ def _infer_single_evo_v6_member(
 ) -> tuple[
     npt.NDArray[np.float32],
     npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
-    npt.NDArray[np.float32],
+    npt.NDArray[np.float32] | None,
+    npt.NDArray[np.float32] | None,
     npt.NDArray[np.float32],
     npt.NDArray[np.float32],
 ]:
@@ -436,12 +439,19 @@ def _infer_single_evo_v6_member(
     g_clade = np.float32(hdr.evo_clade_skip_max_scale) * np.tanh(blis_linear_numpy(cg1, t["clade_gate_fc2.weight"], t["clade_gate_fc2.bias"], 2, hdr.evo_clade_skip_hidden)).astype(np.float32)
     clade_skip = g_clade[:, 0:1] * ((c_jump - c_jump.mean(axis=-1, keepdims=True)) * act_j) + g_clade[:, 1:2] * ((c_depth - c_depth.mean(axis=-1, keepdims=True)) * act_d)
 
-    b4, b16 = nf32[:, 169:189], nf32[:, 189:209]
+    b4 = nf32[:, EVO_V8_OFF_BOLTZ_B4 : EVO_V8_OFF_BOLTZ_B4 + 20]
+    b16 = nf32[:, EVO_V8_OFF_BOLTZ_B16 : EVO_V8_OFF_BOLTZ_B16 + 20]
+    e_ind = nf32[:, EVO_V8_OFF_E_IND : EVO_V8_OFF_E_IND + 20]
     act_b4 = (has_col & (np.abs(b4).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     act_b16 = (has_col & (np.abs(b16).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
+    act_eind = (has_col & (np.abs(e_ind).sum(axis=-1) > 1.0e-6)).astype(np.float32)[:, None]
     bg1 = _gelu_exact_numpy(blis_linear_numpy(gate_in, t["boltz_gate_fc1.weight"], t["boltz_gate_fc1.bias"], hdr.evo_boltz_skip_hidden, PVVEP08_EVO_SKIP_GATE_IN_DIM))
     g_boltz = np.float32(hdr.evo_boltz_skip_max_scale) * _sigmoid_numpy(blis_linear_numpy(bg1, t["boltz_gate_fc2.weight"], t["boltz_gate_fc2.bias"], PVVEP08_EVO_BOLTZ_GATE_OUT_DIM, hdr.evo_boltz_skip_hidden))
-    boltz_skip = g_boltz[:, 0:1] * ((b4 - b4.mean(axis=-1, keepdims=True)) * act_b4) + g_boltz[:, 1:2] * ((b16 - b16.mean(axis=-1, keepdims=True)) * act_b16)
+    boltz_skip = (
+        g_boltz[:, 0:1] * ((b4 - b4.mean(axis=-1, keepdims=True)) * act_b4)
+        + g_boltz[:, 1:2] * ((b16 - b16.mean(axis=-1, keepdims=True)) * act_b16)
+        + g_boltz[:, 2:3] * ((e_ind - e_ind.mean(axis=-1, keepdims=True)) * act_eind)
+    )
 
     h_skip_raw = ctmc_skip + clade_skip + boltz_skip
     h_i = (h_gnn + (h_skip_raw - h_skip_raw.mean(axis=-1, keepdims=True))).astype(np.float32)
@@ -488,9 +498,12 @@ def _infer_single_evo_v6_member(
         j_ij[u_a, kf_a] += j_add
         j_ij[v_a, kr_a] += j_add.transpose(0, 2, 1)
 
-    w_raw = blis_linear_numpy(h_out, t["head_hopfield.weight"], t["head_hopfield.bias"], NUM_AA_CHANNELS * r_phy, d).reshape(seq_len, NUM_AA_CHANNELS, r_phy)
-    hop_w = (w_raw - w_raw.mean(axis=-2, keepdims=True)).astype(np.float32)
-    gamma_eff = (t["hopfield_gamma"].astype(np.float32) * np.float32(s_j / math.sqrt(max(seq_len, 1)))).astype(np.float32)
+    if r_phy > 0:
+        w_raw = blis_linear_numpy(h_out, t["head_hopfield.weight"], t["head_hopfield.bias"], NUM_AA_CHANNELS * r_phy, d).reshape(seq_len, NUM_AA_CHANNELS, r_phy)
+        hop_w: npt.NDArray[np.float32] | None = (w_raw - w_raw.mean(axis=-2, keepdims=True)).astype(np.float32)
+        gamma_eff: npt.NDArray[np.float32] | None = (t["hopfield_gamma"].astype(np.float32) * np.float32(s_j / math.sqrt(max(seq_len, 1)))).astype(np.float32)
+    else:
+        hop_w, gamma_eff = None, None
     indel_hmm = blis_linear_numpy(h_out, t["head_indel_hmm.weight"], t["head_indel_hmm.bias"], NUM_INDEL_HMM_CHANNELS, d).astype(np.float32)
     ins_aa = blis_linear_numpy(h_out, t["head_ins_aa.weight"], t["head_ins_aa.bias"], NUM_AA_CHANNELS, d).astype(np.float32)
     return h_i, j_ij, hop_w, gamma_eff, indel_hmm, ins_aa
@@ -544,8 +557,9 @@ def numpy_infer_pvvep08_evo(
             gauss_dca_edge_stats=gauss_dca_edge_stats, blosum_pca4_edge=blosum_pca4_edge,
             gdca_u=gdca_u, gdca_v=gdca_v, gdca_k_fwd=gdca_k_fwd, gdca_k_rev=gdca_k_rev, gdca_j=gdca_j,
         )
-        hop_w_list.append(hw)
-        hop_g_list.append((hg.astype(np.float64) * inv_m).astype(np.float32))
+        if hw is not None and hg is not None:
+            hop_w_list.append(hw)
+            hop_g_list.append((hg.astype(np.float64) * inv_m).astype(np.float32))
         if h_acc is None:
             h_acc = hm.astype(np.float64) * inv_m
             j_acc = jm.astype(np.float64) * inv_m
@@ -561,7 +575,7 @@ def numpy_infer_pvvep08_evo(
     return EvoInferOutput(
         h_i=h_acc.astype(np.float32), j_ij=j_acc.astype(np.float32),
         nbr_idx=nbr_idx, edge_mask=edge_mask,
-        hopfield_w=np.concatenate(hop_w_list, axis=-1).astype(np.float32),
-        hopfield_gamma_eff=np.concatenate(hop_g_list, axis=0).astype(np.float32),
+        hopfield_w=(np.concatenate(hop_w_list, axis=-1).astype(np.float32) if hop_w_list else None),
+        hopfield_gamma_eff=(np.concatenate(hop_g_list, axis=0).astype(np.float32) if hop_g_list else None),
         indel_hmm_logits=hmm_acc.astype(np.float32), ins_aa_logits=ins_acc.astype(np.float32),
     )

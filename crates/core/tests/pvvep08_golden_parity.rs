@@ -1,7 +1,8 @@
 //! Env-gated cross-language golden numerical parity (`max |Δ| < 1e-5`) between PyTorch/NumPy
-//! `PVVEP08` (`Struct3dTowerV4`, `EvoTowerV6` `4L d=160 218D` with/without BLOSUM62 PCA-4 edges,
-//! 2-pass Convex `LoP` `D3-eq` / `D4-div-k1`, and 6-site `sqrt(w_i w_j)` `UnifiedMdi` indels) and
-//! pure-Rust `pvault-core`, plus real-shard 1-batch CPU train->export->Rust smoke verification.
+//! `PVVEP08` (`Struct3dTowerV4`, `EvoTowerV6` `4L d=160 238D` with/without BLOSUM62 PCA-4 edges,
+//! native `hopfield_rank=0` and `hopfield_rank=8`, 2-pass Convex `LoP` `D3-eq` / `D4-div-k1`, and
+//! 6-site `sqrt(w_i w_j)` `UnifiedMdi` indels) and pure-Rust `pvault-core`, plus real-shard
+//! 1-batch CPU train->export->Rust smoke verification.
 
 #![expect(clippy::expect_used, reason = "Integration test assertions")]
 
@@ -127,6 +128,7 @@ struct OwnedParityInputs {
     clade_depth_u8: Option<Vec<u8>>,
     boltz_b4_f16: Option<Vec<u16>>,
     boltz_b16_f16: Option<Vec<u16>>,
+    e_ind_wtfree_f16: Option<Vec<u16>>,
     apc_row_offsets: Vec<u32>,
     apc_col_indices: Vec<u16>,
     apc_vals: Vec<f32>,
@@ -214,6 +216,7 @@ impl OwnedParityInputs {
             clade_depth_u8: json_opt_u8_vec(&v["evo_clade_depth_u8"]),
             boltz_b4_f16: json_opt_u16_vec(&v["boltz_loo_b4_f16"]),
             boltz_b16_f16: json_opt_u16_vec(&v["boltz_loo_b16_f16"]),
+            e_ind_wtfree_f16: json_opt_u16_vec(&v["evo_gemme_ind_f16"]),
             apc_row_offsets: json_u32_vec(&v["apc_row_offsets"]),
             apc_col_indices: json_u16_vec(&v["apc_col_indices"]),
             apc_vals: json_f32_vec(&v["apc_vals"]),
@@ -271,7 +274,7 @@ impl OwnedParityInputs {
                 evo_clade_depth_u8: self.clade_depth_u8.as_deref(),
                 boltz_loo_b4_f16: self.boltz_b4_f16.as_deref(),
                 boltz_loo_b16_f16: self.boltz_b16_f16.as_deref(),
-                e_ind_wtfree_f16: None,
+                e_ind_wtfree_f16: self.e_ind_wtfree_f16.as_deref(),
                 apc_mi: Some(*apc),
                 gauss_dca: Some(*gdca),
                 gauss_dca_j_pairs: Some(&self.gdca_pairs),
@@ -359,7 +362,6 @@ fn verify_case_towers(
     );
 
     let evo = run_pvvep08_evo_forward(view, input, scratch).expect("evo");
-    let hop = evo.hopfield.as_ref().expect("evo hopfield");
     let dhe = max_abs_diff_f32(evo.h_i.as_flattened(), &json_f32_vec(&ref_v["evo_h_i"]));
     let (swapse, dje) = compare_tower_graph_and_j(
         &format!("{name}/evo"),
@@ -368,11 +370,22 @@ fn verify_case_towers(
         &json_u8_vec(&ref_v["evo_edge_mask"]),
         &json_f32_vec(&ref_v["evo_j_ij"]),
     );
-    let dw = max_abs_diff_f32(&hop.w, &json_f32_vec(&ref_v["evo_hopfield_w"]));
-    let dg = max_abs_diff_f32(
-        &hop.gamma_eff,
-        &json_f32_vec(&ref_v["evo_hopfield_gamma_eff"]),
-    );
+    let (dw, dg) = if ref_v["evo_hopfield_w"].is_null() {
+        assert!(
+            evo.hopfield.is_none(),
+            "{name}: expected evo.hopfield == None for hopfield_rank == 0"
+        );
+        (0.0_f32, 0.0_f32)
+    } else {
+        let hop = evo.hopfield.as_ref().expect("evo hopfield");
+        (
+            max_abs_diff_f32(&hop.w, &json_f32_vec(&ref_v["evo_hopfield_w"])),
+            max_abs_diff_f32(
+                &hop.gamma_eff,
+                &json_f32_vec(&ref_v["evo_hopfield_gamma_eff"]),
+            ),
+        )
+    };
     let dhmme = max_abs_diff_f32(
         evo.indel_hmm_logits.as_flattened(),
         &json_f32_vec(&ref_v["evo_indel_hmm"]),
@@ -550,11 +563,11 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
     let cfg = view.config();
     let s3d_cfg = cfg.struct3d.expect("smoke s3d cfg");
     let evo_cfg = cfg.evo.expect("smoke evo cfg");
-    assert_eq!(evo_cfg.base.hidden_dim, 160);
-    assert_eq!(evo_cfg.base.num_layers, 4);
-    assert_eq!(evo_cfg.base.node_in_dim, 218);
+    assert_eq!(evo_cfg.hidden_dim, 160);
+    assert_eq!(evo_cfg.num_layers, 4);
+    assert_eq!(evo_cfg.node_in_dim, 238);
     assert!(evo_cfg.use_blosum_pca4_edge);
-    assert_eq!(evo_cfg.base.edge_in_dim, 91);
+    assert_eq!(evo_cfg.edge_in_dim, 91);
 
     let seq_len = 32usize;
     let mut coords_flat = vec![0.0_f32; seq_len * 12];
@@ -632,8 +645,8 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
         buf.as_bytes().len(),
         s3d_cfg.num_layers,
         s3d_cfg.hidden_dim,
-        evo_cfg.base.num_layers,
-        evo_cfg.base.hidden_dim,
+        evo_cfg.num_layers,
+        evo_cfg.hidden_dim,
         evo_cfg.use_blosum_pca4_edge,
         cfg.fusion.fusion_mode,
     );

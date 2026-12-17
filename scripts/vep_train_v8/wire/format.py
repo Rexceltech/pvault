@@ -21,8 +21,10 @@ from typing import Final
 import numpy as np
 
 from ..constants import (
+    NUM_AA_CHANNELS,
     PVVEP08_ALIGN,
     PVVEP08_ENSEMBLE_MEAN_POTTS,
+    PVVEP08_EVO_NODE_IN_DIM,
     PVVEP08_FLAG_EVO_USE_GAUSS_DCA_SKIP,
     PVVEP08_FLAG_HAS_EVO,
     PVVEP08_FLAG_HAS_STRUCT3D,
@@ -31,6 +33,7 @@ from ..constants import (
     PVVEP08_KNOWN_FLAGS_MASK,
     PVVEP08_MAGIC,
     PVVEP08_MAX_FUSION_INDEL_PHYS3D_ALPHA,
+    PVVEP08_MAX_HOPFIELD_RANK,
     PVVEP08_MAX_MEMBERS,
     PVVEP08_MAX_POTTS_TEMP,
     PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN,
@@ -249,8 +252,15 @@ class Pvvep08Header:
             raise ValueError(f"Invalid rms_min_scale: {self.rms_min_scale}")
         if self.has_struct3d and not (math.isfinite(self.s3d_ln_eps) and self.s3d_ln_eps > 0.0):
             raise ValueError(f"Invalid s3d_ln_eps: {self.s3d_ln_eps}")
-        if self.has_evo and not (math.isfinite(self.evo_ln_eps) and self.evo_ln_eps > 0.0):
-            raise ValueError(f"Invalid evo_ln_eps: {self.evo_ln_eps}")
+        if self.has_evo:
+            if not (math.isfinite(self.evo_ln_eps) and self.evo_ln_eps > 0.0):
+                raise ValueError(f"Invalid evo_ln_eps: {self.evo_ln_eps}")
+            if int(self.evo_node_in_dim) != PVVEP08_EVO_NODE_IN_DIM:
+                raise ValueError(f"Invalid PVVEP08 evo_node_in_dim: {self.evo_node_in_dim} != {PVVEP08_EVO_NODE_IN_DIM}")
+            if not (1 <= int(self.evo_j_low_rank) <= NUM_AA_CHANNELS):
+                raise ValueError(f"Invalid PVVEP08 evo_j_low_rank: {self.evo_j_low_rank}")
+            if not (0 <= int(self.evo_hopfield_rank) <= PVVEP08_MAX_HOPFIELD_RANK):
+                raise ValueError(f"Invalid PVVEP08 evo_hopfield_rank: {self.evo_hopfield_rank}")
 
     def pack(self) -> bytes:
         self.validate()
@@ -404,6 +414,8 @@ class MmapPvvep08Model:
                 mv = read_member_view(
                     mm, view, hdr.evo_payload_offset + m_idx * stride, stride, evo_specs, self.path.name, f"evo[{m_idx}]"
                 )
+                if hdr.evo_hopfield_rank > 0 and bool(np.any(mv.tensors["hopfield_gamma"] < 0.0)):
+                    raise ValueError(f"{self.path}: evo[{m_idx}] negative hopfield_gamma")
                 self.evo_members.append(mv)
 
     def close(self) -> None:

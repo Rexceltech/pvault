@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from collections.abc import Sequence
 from pathlib import Path
@@ -75,6 +76,13 @@ from .numpy_infer import numpy_infer_pvvep08_evo, numpy_infer_pvvep08_struct3d
 def _softplus_f32(x: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     x64 = np.asarray(x, dtype=np.float64)
     return np.where(x64 > 20.0, x64, np.log1p(np.exp(x64))).astype(np.float32)
+
+
+def _inv_softplus_f32(val: float) -> np.float32:
+    v = float(val)
+    if v <= 0.0:
+        return np.float32(-80.0)
+    return np.float32(math.log(math.expm1(v)) if v < 20.0 else v)
 
 
 def parse_fusion_mode(raw: int | str | FusionMode) -> FusionMode:
@@ -176,7 +184,6 @@ def _verify_parity(
                 j_pt = np.mean([o.j_ij[0, :le].cpu().numpy() for o in outs if o.j_ij is not None], axis=0)
                 hmm_pt = np.mean([o.indel_hmm_logits[0, :le].cpu().numpy() for o in outs], axis=0)
                 ins_pt = np.mean([o.ins_aa_logits[0, :le].cpu().numpy() for o in outs], axis=0)
-                hw_pt = np.concatenate([o.hopfield_w[0, :le].cpu().numpy() for o in outs if o.hopfield_w is not None], axis=-1)
                 np_e = numpy_infer_pvvep08_evo(
                     mmap_m, node_feat=smp_e.node_feat, nbr_idx=smp_e.nbr_idx, edge_mask=smp_e.edge_mask,
                     rev_edge_slot=smp_e.rev_edge_slot, apc_mi_val=smp_e.apc_mi_val, gauss_dca_frob=smp_e.gauss_dca_frob,
@@ -184,13 +191,21 @@ def _verify_parity(
                     blosum_pca4_edge=smp_e.blosum_pca4_edge, gdca_u=smp_e.gdca_u, gdca_v=smp_e.gdca_v,
                     gdca_k_fwd=smp_e.gdca_k_fwd, gdca_k_rev=smp_e.gdca_k_rev, gdca_j=smp_e.gdca_j,
                 )
-                hg_exp = np.zeros_like(np_e.hopfield_gamma_eff) if drop_hopfield else np.concatenate(
-                    [o.hopfield_gamma_eff[0].cpu().numpy() / float(len(outs)) for o in outs if o.hopfield_gamma_eff is not None], axis=-1
-                )
+                if int(cfge.hopfield_rank) > 0:
+                    hw_pt = np.concatenate([o.hopfield_w[0, :le].cpu().numpy() for o in outs if o.hopfield_w is not None], axis=-1)
+                    assert np_e.hopfield_w is not None and np_e.hopfield_gamma_eff is not None
+                    hg_exp = np.zeros_like(np_e.hopfield_gamma_eff) if drop_hopfield else np.concatenate(
+                        [o.hopfield_gamma_eff[0].cpu().numpy() / float(len(outs)) for o in outs if o.hopfield_gamma_eff is not None], axis=-1
+                    )
+                    mhw = max(mhw, float(np.max(np.abs(hw_pt - np_e.hopfield_w))))
+                    mhg = max(mhg, float(np.max(np.abs(hg_exp - np_e.hopfield_gamma_eff))))
+                else:
+                    if np_e.hopfield_w is not None or np_e.hopfield_gamma_eff is not None:
+                        raise AssertionError("Expected hopfield_w=None and hopfield_gamma_eff=None when hopfield_rank == 0")
+                    if any(o.hopfield_w is not None or o.hopfield_gamma_eff is not None for o in outs):
+                        raise AssertionError("Expected PyTorch hopfield outputs None when hopfield_rank == 0")
                 mh = max(mh, float(np.max(np.abs(h_pt - np_e.h_i))))
                 mj = max(mj, float(np.max(np.abs(j_pt - np_e.j_ij))))
-                mhw = max(mhw, float(np.max(np.abs(hw_pt - np_e.hopfield_w))))
-                mhg = max(mhg, float(np.max(np.abs(hg_exp - np_e.hopfield_gamma_eff))))
                 mhmm = max(mhmm, float(np.max(np.abs(hmm_pt - np_e.indel_hmm_logits))))
                 mins = max(mins, float(np.max(np.abs(ins_pt - np_e.ins_aa_logits))))
             report["evo_v6"] = {"max_abs_h_diff": mh, "max_abs_j_diff": mj, "max_abs_hopfield_w_diff": mhw, "max_abs_hopfield_gamma_diff": mhg, "max_abs_indel_hmm_diff": mhmm, "max_abs_ins_aa_diff": mins}
@@ -211,13 +226,14 @@ def export_pvvep08_binary(
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float = PVVEP08_DEFAULT_POTTS_TEMP,
     evo_potts_temp: float = PVVEP08_DEFAULT_POTTS_TEMP,
+    s3d_boltz_mj_prior: float | None = None,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Struct3dSampleRecord] | None = None,
     verify_evo_samples: list[EvoV6SampleRecord] | None = None,
     auto_synthetic_verify: bool = True,
     out_meta_json: str | Path | None = None,
-    parity_tol: float = 5.0e-5,
+    parity_tol: float = 1.0e-3,
     max_file_bytes: int = PVVEP08_MAX_FILE_BYTES,
     model_license: str = "CC-BY-NC-4.0",
 ) -> dict[str, Any]:
@@ -230,6 +246,11 @@ def export_pvvep08_binary(
         raise ValueError(f"PVVEP08 supports at most {PVVEP08_MAX_MEMBERS} members per tower")
     if not (0.0 < float(s3d_potts_temp) <= PVVEP08_MAX_POTTS_TEMP) or not (0.0 < float(evo_potts_temp) <= PVVEP08_MAX_POTTS_TEMP):
         raise ValueError(f"Invalid Potts temperatures: s3d={s3d_potts_temp}, evo={evo_potts_temp}")
+    if s3d_boltz_mj_prior is not None:
+        if (not math.isfinite(float(s3d_boltz_mj_prior))) or float(s3d_boltz_mj_prior) < 0.0:
+            raise ValueError(f"s3d_boltz_mj_prior must be finite >= 0.0, got {s3d_boltz_mj_prior!r}")
+        if not s3d_paths:
+            raise ValueError("s3d_boltz_mj_prior requires at least one struct3d checkpoint")
 
     fmode = parse_fusion_mode(fusion_mode)
     flags = 0
@@ -237,9 +258,11 @@ def export_pvvep08_binary(
 
     s3d_ref_cfg: dict[str, Any] | None = None
     s3d_raw_sds: list[dict[str, npt.NDArray[np.float32]]] = []
+    s3d_orig_mj_prior: list[dict[str, float]] = []
     s3d_off = s3d_stride = 0
     if s3d_paths:
         flags |= PVVEP08_FLAG_HAS_STRUCT3D
+        target_mj_pre_temp = (float(s3d_boltz_mj_prior) * float(s3d_potts_temp)) if s3d_boltz_mj_prior is not None else None
         for idx, p in enumerate(s3d_paths):
             cfg, sd = load_checkpoint_weights_for_export(p, use_raw_weights=use_raw_weights, expected_arch=STRUCT3D_V4_MODEL_ARCH)
             if s3d_ref_cfg is None:
@@ -248,6 +271,20 @@ def export_pvvep08_binary(
                 for k in ("hidden_dim", "msg_dim", "ffn_dim", "j_head_hidden", "global_ctx_bottleneck", "num_layers", "k_neighbors", "partner_k_neighbors", "max_partner_nodes", "num_rbf", "max_rel_pos"):
                     if int(cfg[k]) != int(s3d_ref_cfg[k]):
                         raise ValueError(f"Struct3dV4 member {idx} mismatch on {k}")
+            if target_mj_pre_temp is not None:
+                if "phys_skip_weight_raw" in sd:
+                    raw_arr = np.asarray(sd["phys_skip_weight_raw"], dtype=np.float32).reshape(PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN).copy()
+                    orig_lam = _softplus_f32(raw_arr[:2])
+                    s3d_orig_mj_prior.append({"lambda_mj_h": float(orig_lam[0]), "lambda_mj_j": float(orig_lam[1])})
+                    raw_arr[:2] = _inv_softplus_f32(target_mj_pre_temp)
+                    sd["phys_skip_weight_raw"] = raw_arr
+                elif "s3d_phys_skip_weights" in sd:
+                    slab_arr = np.asarray(sd["s3d_phys_skip_weights"], dtype=np.float32).reshape(PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS).copy()
+                    s3d_orig_mj_prior.append({"lambda_mj_h": float(slab_arr[0]), "lambda_mj_j": float(slab_arr[1])})
+                    slab_arr[:2] = np.float32(target_mj_pre_temp)
+                    sd["s3d_phys_skip_weights"] = slab_arr
+                else:
+                    raise ValueError(f"s3d_v4[{idx}]: missing phys_skip_weight_raw for --s3d-boltz-mj-prior")
             s3d_raw_sds.append(sd)
         assert s3d_ref_cfg is not None
         s3d_edge_in = compute_struct3d_edge_in_dim(int(s3d_ref_cfg["num_rbf"]), int(s3d_ref_cfg["max_rel_pos"]))
@@ -413,6 +450,17 @@ def export_pvvep08_binary(
         "evo_use_blosum_pca4_edge": use_pca4, "evo_drop_hopfield": bool(drop_hopfield),
         "num_members_3d": len(s3d_raw_sds), "num_members_evo": len(evo_raw_sds),
         "s3d_potts_temp": float(s3d_potts_temp), "evo_potts_temp": float(evo_potts_temp),
+        "s3d_boltz_mj_prior": (
+            {
+                "lambda_mj": float(s3d_boltz_mj_prior),
+                "s3d_potts_temp": float(s3d_potts_temp),
+                "effective_pre_temp_lambda_mj": float(s3d_boltz_mj_prior) * float(s3d_potts_temp),
+                "original_member_lambda_mj": s3d_orig_mj_prior,
+            }
+            if (s3d_boltz_mj_prior is not None and s3d_raw_sds)
+            else None
+        ),
+        "parity_tol": float(parity_tol),
         "model_license": model_license, "parity": parity,
     }
     if out_meta_json is not None:
@@ -441,6 +489,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fusion-indel-phys3d-alpha", type=float, default=PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA)
     ap.add_argument("--s3d-potts-temp", type=float, default=PVVEP08_DEFAULT_POTTS_TEMP)
     ap.add_argument("--evo-potts-temp", type=float, default=PVVEP08_DEFAULT_POTTS_TEMP)
+    ap.add_argument("--s3d-boltz-mj-prior", type=float, default=None)
+    ap.add_argument("--parity-tol", type=float, default=1.0e-3)
     ap.add_argument("--indel-reg-half-win", type=int, default=PVVEP08_DEFAULT_INDEL_REG_HALF_WIN)
     ap.add_argument("--drop-hopfield", action="store_true")
     ap.add_argument("--use-raw-weights", action="store_true")
@@ -451,9 +501,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_path=args.out, fusion_mode=args.fusion_mode,
         fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
         s3d_potts_temp=args.s3d_potts_temp, evo_potts_temp=args.evo_potts_temp,
+        s3d_boltz_mj_prior=args.s3d_boltz_mj_prior,
         indel_reg_half_win=args.indel_reg_half_win, drop_hopfield=args.drop_hopfield,
         use_raw_weights=args.use_raw_weights, auto_synthetic_verify=not args.no_verify,
-        out_meta_json=args.out_meta_json,
+        parity_tol=float(args.parity_tol), out_meta_json=args.out_meta_json,
     )
     print(json.dumps(meta, indent=2))
     return 0

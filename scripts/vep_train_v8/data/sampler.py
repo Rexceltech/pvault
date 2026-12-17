@@ -45,15 +45,26 @@ class SampleIndexMeta:
 class LazyWorkerShardCache:
     """Per-worker lazy `mmap` cache of `PVVSHD04` shards."""
 
-    def __init__(self, shard_dir: str | Path, shard_files: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        shard_files: tuple[str, ...],
+        *,
+        gemme_ind_sidecar_dir: str | Path | None = None,
+    ) -> None:
         self._dir = Path(shard_dir)
         self._files = shard_files
+        self._gemme_ind_sidecar_dir: Path | None = Path(gemme_ind_sidecar_dir) if gemme_ind_sidecar_dir is not None else None
         self._open: dict[int, PvvshdShard] = {}
 
     def get_shard(self, shard_idx: int) -> PvvshdShard:
         sh = self._open.get(shard_idx)
         if sh is None:
-            sh = PvvshdShard(self._dir / self._files[shard_idx], verify_checksums=False)
+            sh = PvvshdShard(
+                self._dir / self._files[shard_idx],
+                verify_checksums=False,
+                gemme_ind_sidecar_dir=self._gemme_ind_sidecar_dir,
+            )
             self._open[shard_idx] = sh
         return sh
 
@@ -228,8 +239,10 @@ class TowerShardDataset(Dataset[Struct3dSampleRecord | EvoV6SampleRecord]):
         progressive_crop_len: int | None = None,
         progressive_crop_until_epoch: int = 0,
         evo_shell0_dropout_prob: float = 0.30,
+        gemme_ind_sidecar_dir: str | Path | None = None,
     ) -> None:
         self.shard_dir, self.shard_files, self.metas = str(Path(shard_dir)), shard_files, metas
+        self.gemme_ind_sidecar_dir: str | None = None if gemme_ind_sidecar_dir is None else str(Path(gemme_ind_sidecar_dir))
         self.tower_kind, self.k_neighbors = tower_kind, int(k_neighbors)
         self.partner_k_neighbors, self.max_partner_nodes = int(partner_k_neighbors), int(max_partner_nodes)
         self.partner_cutoff_angstrom = float(partner_cutoff_angstrom)
@@ -249,7 +262,11 @@ class TowerShardDataset(Dataset[Struct3dSampleRecord | EvoV6SampleRecord]):
 
     def _get_cache(self) -> LazyWorkerShardCache:
         if self._cache is None:
-            self._cache = LazyWorkerShardCache(self.shard_dir, self.shard_files)
+            self._cache = LazyWorkerShardCache(
+                self.shard_dir,
+                self.shard_files,
+                gemme_ind_sidecar_dir=self.gemme_ind_sidecar_dir,
+            )
         return self._cache
 
     def close(self) -> None:

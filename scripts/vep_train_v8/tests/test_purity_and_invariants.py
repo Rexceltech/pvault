@@ -17,6 +17,7 @@ _ZERO_TORCH_MODULES: tuple[str, ...] = (
     "vep_train_v8.constants",
     "vep_train_v8.math_utils",
     "vep_train_v8.data.shards",
+    "vep_train_v8.data.gemme34_sidecar",
     "vep_train_v8.data.fold_override",
     "vep_train_v8.data.graph",
     "vep_train_v8.data.evo_graph",
@@ -115,8 +116,8 @@ class TestPurityAndInvariants(unittest.TestCase):
             if n_lines > 600:
                 oversized.append((str(py_file.relative_to(_PKG_ROOT)), n_lines))
         self.assertEqual(oversized, [], f"Non-test files exceed 600 LOC hard ceiling: {oversized}")
-        # Clean-slate PVVEP08-only package (~11.7k LOC / 7.45k AST statements = 75% reduction vs 47k LOC legacy).
-        self.assertLessEqual(total_loc, 12500, f"Total non-test LOC {total_loc} exceeds 12500 LOC ceiling")
+        # Clean-slate PVVEP08-only package (~12.9k LOC incl. PVG34S01 sidecar + Stage A hygiene; >72% reduction vs 47k LOC legacy).
+        self.assertLessEqual(total_loc, 13200, f"Total non-test LOC {total_loc} exceeds 13200 LOC ceiling")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Pure-NumPy zero-`torch` `EvoTowerV6` (`218D` node, `75D`/`91D` edge, Shell-0 dropout) sample builder."""
+"""Pure-NumPy zero-`torch` `EvoTowerV6` (`238D` node with pure-`LW-I-7` `#34`, `75D`/`91D` edge, Shell-0 dropout) sample builder."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ..constants import (
     EVO_V8_OFF_CLADE_DEPTH,
     EVO_V8_OFF_CLADE_JUMP,
     EVO_V8_OFF_DH,
+    EVO_V8_OFF_E_IND,
     EVO_V8_OFF_GAUSS_DCA_SUMMARY,
     EVO_V8_OFF_HAS_MSA,
     EVO_V8_OFF_HAS_MSA_COL,
@@ -50,6 +51,7 @@ from .evo_graph import (
     compute_blosum62_pca4_bilinear_single_numpy,
     compute_gauss_dca_j_edge_stats_single_numpy,
 )
+from .gemme34_sidecar import LW7_CLASS_LUT
 from .shards import ApcMiCsrView, PvvshdSampleView
 from .struct3d_features import DEFAULT_MODALITY_DROPOUT, ModalityDropoutConfig, extract_unsupervised_targets
 
@@ -105,7 +107,10 @@ def _select_msa_tier(
     if not avail:
         return MsaDepthTier.FULL
     weights = np.array([dropout_cfg.tier_probs[int(t)] for t in avail], dtype=np.float64)
-    weights /= weights.sum()
+    w_sum = float(weights.sum())
+    if w_sum <= 0.0:
+        return avail[-1]
+    weights /= w_sum
     return avail[int(rng.choice(len(avail), p=weights))]
 
 
@@ -159,7 +164,7 @@ def _thin_shell_profile_multinomial_numpy(
 
 @dataclass(frozen=True, slots=True)
 class EvoV6SampleRecord:
-    """Pure-MSA `PVVSHD04` sample record for `EvoTowerV6` (`218D` node, `75D`/`91D` edge, zero 3D/aux)."""
+    """Pure-MSA `PVVSHD04` sample record for `EvoTowerV6` (`238D` node, `75D`/`91D` edge, zero 3D/aux)."""
 
     accession: str
     stratum: int
@@ -357,6 +362,11 @@ def build_evo_v6_sample_numpy(
                         if (not is_training) and float(boltz_wt_gamma0) > 0.0:
                             bf = apply_boltz_wt_gamma0_numpy(bf, aa_sl, t_jet_loc, beta=beta, gamma0=boltz_wt_gamma0)
                         nf[:, off_b : off_b + 20] = np.clip(bf, -_BOLTZ_CLAMP_ABS, _BOLTZ_CLAMP_ABS) * col_f[:, None]
+            if (aux_flags & int(AuxPresenceFlags.HAS_GEMME_WTFREE)) != 0:
+                g_ind = sample.gemme_ind_f16(msa_tier)
+                if g_ind is not None:
+                    gi = np.nan_to_num(g_ind[sl].astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                    nf[:, EVO_V8_OFF_E_IND : EVO_V8_OFF_E_IND + 20] = np.clip(gi, -_BOLTZ_CLAMP_ABS, _BOLTZ_CLAMP_ABS) * col_f[:, None]
             apc_csr, gdca_csr = sample.apc_mi_csr(msa_tier), sample.gauss_dca_csr(msa_tier)
             gdca_active = bool(((aux_flags & int(AuxPresenceFlags.HAS_GAUSS_DCA)) != 0) and (tier_neff_eff >= GAUSS_DCA_MIN_NEFF) and (gdca_csr is not None))
 
@@ -409,7 +419,7 @@ def build_evo_v6_sample_numpy(
 def build_synthetic_evo_v6_sample(
     *, k_neighbors: int = PVVEP08_EVO_DEFAULT_K_NEIGHBORS, use_blosum_pca4_edge: bool = False, seed: int = 2028
 ) -> EvoV6SampleRecord:
-    """Deterministic synthetic `218D` `EvoV6SampleRecord` for export parity."""
+    """Deterministic synthetic `238D` `EvoV6SampleRecord` for export parity."""
     rng = np.random.default_rng(seed)
     seq_len, k = 24, int(k_neighbors)
     nf = np.zeros((seq_len, EVO_V8_NODE_IN_DIM), dtype=np.float32)
@@ -425,10 +435,12 @@ def build_synthetic_evo_v6_sample(
     nf[:, 125:129] = rng.uniform(-2.0, 0.5, size=(seq_len, 4)).astype(np.float32)
     nf[:, 129:169] = rng.uniform(0.0, 1.0, size=(seq_len, 40)).astype(np.float32)
     nf[:, 169:209] = rng.normal(0.0, 0.8, size=(seq_len, 40)).astype(np.float32)
-    nf[:, 209:212] = np.array([1.0, 0.8, 0.4], dtype=np.float32)
+    lw7_cls_vals = rng.normal(0.0, 0.8, size=(seq_len, 7)).astype(np.float32)
+    nf[:, EVO_V8_OFF_E_IND : EVO_V8_OFF_E_IND + 20] = lw7_cls_vals[:, list(LW7_CLASS_LUT)]
+    nf[:, EVO_V8_OFF_GAUSS_DCA_SUMMARY : EVO_V8_OFF_GAUSS_DCA_SUMMARY + 3] = np.array([1.0, 0.8, 0.4], dtype=np.float32)
     pos = np.arange(seq_len, dtype=np.float32)
     dist_c = np.float32(seq_len - 1) - pos
-    nf[:, 212:218] = np.stack([np.exp(-pos / 10.0), np.exp(-pos / 40.0), np.exp(-dist_c / 10.0), np.exp(-dist_c / 40.0), pos / np.float32(seq_len - 1), np.full(seq_len, math.log1p(seq_len) / 8.0, dtype=np.float32)], axis=-1)
+    nf[:, EVO_V8_OFF_POS : EVO_V8_OFF_POS + 6] = np.stack([np.exp(-pos / 10.0), np.exp(-pos / 40.0), np.exp(-dist_c / 10.0), np.exp(-dist_c / 40.0), pos / np.float32(seq_len - 1), np.full(seq_len, math.log1p(seq_len) / 8.0, dtype=np.float32)], axis=-1)
 
     nbr_idx = np.zeros((seq_len, k), dtype=np.int32)
     edge_mask = np.zeros((seq_len, k), dtype=np.bool_)

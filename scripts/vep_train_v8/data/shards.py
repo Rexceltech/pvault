@@ -52,6 +52,16 @@ from .fold_override import (
     load_fold_override as load_fold_override,
     validate_fold_override_sha256_match as validate_fold_override_sha256_match,
 )
+from .gemme34_sidecar import (
+    LW7_CLASS_LUT as LW7_CLASS_LUT,
+    PVG34S01_HEADER_BYTES as PVG34S01_HEADER_BYTES,
+    PVG34S01_MAGIC as PVG34S01_MAGIC,
+    PVG34S01_VERSION as PVG34S01_VERSION,
+    Pvg34s01Sidecar as Pvg34s01Sidecar,
+    measure_lw7_intra_class_spread as measure_lw7_intra_class_spread,
+    sidecar_path_for_shard as sidecar_path_for_shard,
+    verify_gemme_ind_pure_lw7 as verify_gemme_ind_pure_lw7,
+)
 
 _T = TypeVar("_T", bound=np.generic)
 
@@ -176,6 +186,9 @@ class PvvshdSampleView:
     def evo_clade_depth_u8(self, tier: MsaDepthTier | int) -> npt.NDArray[np.uint8] | None:
         return self._evo_slice(self._shard.evo_clade_depth_u8, tier)
 
+    def gemme_ind_f16(self, tier: MsaDepthTier | int) -> npt.NDArray[np.float16] | None:
+        return self._evo_slice(self._shard.evo_gemme_ind_f16, tier)
+
     def boltz_loo_b4_f16(self, tier: MsaDepthTier | int) -> npt.NDArray[np.float16] | None:
         return self._evo_slice(self._shard.evo_boltz_loo_b4_f16, tier)
 
@@ -238,7 +251,7 @@ _SHARD_ARRAY_ATTRS = (
     "pvtopo_posteriors_f16", "dssp_3di_u8", "hse_up_down_f16", "evo_clade_jump_u8", "evo_clade_depth_u8",
     "indel_hmm_trans_f16", "indel_hmm_valid_u8", "indel_ins_aa_u8", "partner_coord_n_ca_c_o_f32",
     "partner_meta_u32", "cofactor_class_mask_u16", "cofactor_geom_f16", "closure_3d_f16",
-    "indel_ss_class_u8", "evo_boltz_loo_b4_f16", "evo_boltz_loo_b16_f16", "evo_tkf91_indel_f16",
+    "indel_ss_class_u8", "evo_gemme_ind_f16", "evo_boltz_loo_b4_f16", "evo_boltz_loo_b16_f16", "evo_tkf91_indel_f16",
     "gauss_dca_row_offsets_u32", "gauss_dca_edge_dst_u16", "gauss_dca_edge_frob_f16",
     "gauss_dca_j_pairs", "gnm_dynamics_f16",
 )
@@ -247,8 +260,16 @@ _SHARD_ARRAY_ATTRS = (
 class PvvshdShard:
     """Zero-copy read-only `mmap` handle over a single 64B-aligned `PVVSHD04` shard."""
 
-    def __init__(self, path: str | Path, verify_checksums: bool = False) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        verify_checksums: bool = False,
+        *,
+        gemme_ind_sidecar_dir: str | Path | None = None,
+    ) -> None:
         self.path: Path = Path(path)
+        self._gemme_ind_sidecar_dir: Path | None = Path(gemme_ind_sidecar_dir) if gemme_ind_sidecar_dir is not None else None
+        self._gemme_sidecar: Pvg34s01Sidecar | None = None
         self._fh: io.BufferedReader | None = self.path.open("rb")
         self._mmap: mmap.mmap | None = None
         self._mv: memoryview | None = None
@@ -264,6 +285,9 @@ class PvvshdShard:
         for attr in _SHARD_ARRAY_ATTRS:
             if hasattr(self, attr):
                 delattr(self, attr)
+        if self._gemme_sidecar is not None:
+            self._gemme_sidecar.close()
+            self._gemme_sidecar = None
         if self._mv is not None:
             self._mv.release()
             self._mv = None
@@ -364,6 +388,18 @@ class PvvshdShard:
         self.cofactor_geom_f16: npt.NDArray[np.float16] = _raw(30, "<f2").reshape(-1, NUM_COFACTOR_GEOM_CHANNELS)
         self.closure_3d_f16: npt.NDArray[np.float16] = _raw(31, "<f2").reshape(-1, NUM_CLOSURE_3D_CHANNELS)
         self.indel_ss_class_u8: npt.NDArray[np.uint8] = _raw(32, np.uint8)
+        sec34_arr: npt.NDArray[np.float16] = _raw(34, "<f2").reshape(-1, NUM_AA_CHANNELS)
+        if self._gemme_ind_sidecar_dir is not None:
+            self._gemme_sidecar = Pvg34s01Sidecar(
+                sidecar_path_for_shard(self._gemme_ind_sidecar_dir, self.path),
+                expected_num_records=self.num_records,
+                expected_num_tier_res=int(sec34_arr.shape[0]),
+                expected_parent_sec35_crc32c=self.sections[35][2],
+                verify_checksums=verify_checksums,
+            )
+            self.evo_gemme_ind_f16: npt.NDArray[np.float16] = self._gemme_sidecar.data
+        else:
+            self.evo_gemme_ind_f16 = sec34_arr
         self.evo_boltz_loo_b4_f16: npt.NDArray[np.float16] = _raw(35, "<f2").reshape(-1, NUM_AA_CHANNELS)
         self.evo_boltz_loo_b16_f16: npt.NDArray[np.float16] = _raw(36, "<f2").reshape(-1, NUM_AA_CHANNELS)
         self.evo_tkf91_indel_f16: npt.NDArray[np.float16] = _raw(37, "<f2").reshape(-1, NUM_TKF91_INDEL_CHANNELS)
@@ -413,8 +449,16 @@ class PvvshdShard:
 class PvvshdCorpus:
     """Multi-shard zero-copy `mmap` `PVVSHD04` corpus indexed by CV fold."""
 
-    def __init__(self, shard_dir: str | Path, folds: set[int] | None = None, verify_checksums: bool = False) -> None:
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        folds: set[int] | None = None,
+        verify_checksums: bool = False,
+        *,
+        gemme_ind_sidecar_dir: str | Path | None = None,
+    ) -> None:
         self.shard_dir = Path(shard_dir)
+        self.gemme_ind_sidecar_dir: Path | None = Path(gemme_ind_sidecar_dir) if gemme_ind_sidecar_dir is not None else None
         raw_manifest = json.loads((self.shard_dir / "manifest.json").read_text(encoding="utf-8"))
         if not isinstance(raw_manifest, dict):
             raise ValueError(f"{self.shard_dir / 'manifest.json'}: manifest must be a JSON object")
@@ -423,7 +467,11 @@ class PvvshdCorpus:
         self.index: list[tuple[int, int]] = []
         try:
             for s_idx, entry in enumerate(self.manifest["shards"]):
-                shard = PvvshdShard(self.shard_dir / str(entry["filename"]), verify_checksums=verify_checksums)
+                shard = PvvshdShard(
+                    self.shard_dir / str(entry["filename"]),
+                    verify_checksums=verify_checksums,
+                    gemme_ind_sidecar_dir=self.gemme_ind_sidecar_dir,
+                )
                 self.shards.append(shard)
                 if folds is None:
                     self.index.extend((s_idx, r_idx) for r_idx in range(len(shard)))
