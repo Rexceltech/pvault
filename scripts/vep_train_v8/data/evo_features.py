@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -413,6 +413,35 @@ def build_evo_v6_sample_numpy(
         tgt.aa_u8, hom_aa, hom_val, tgt.deep_aa_target, tgt.deep_msa_valid, tgt.deep_t_jet,
         tgt.indel_hmm_trans, tgt.indel_hmm_valid, tgt.indel_ins_aa_u8, tgt.aux_site_flags,
         msa_col_masked, is_superres_tier, is_masked_view, tier_neff_eff, shell_log1p_eff,
+    )
+
+
+class EvoV6FeatureConfig(Protocol):
+    """Zero-`torch` structural config contract for `EvoTowerV6` feature extraction (`EvoV6Config`)."""
+
+    @property
+    def k_neighbors(self) -> int: ...
+
+    @property
+    def use_gauss_dca_skip(self) -> bool: ...
+
+    @property
+    def use_blosum_pca4_edge(self) -> bool: ...
+
+
+def build_evo_v6_sample_for_cfg(
+    sample: PvvshdSampleView, cfg: EvoV6FeatureConfig, *, is_training: bool,
+    dropout_cfg: ModalityDropoutConfig = DEFAULT_MODALITY_DROPOUT, rng: np.random.Generator | None = None,
+    homolog_k_sub: int = 8, decoupled_masking: bool = True, masked_view_prob: float = 0.50,
+    boltz_wt_gamma0: float = 0.0, eval_msa_col_mask_prob: float = 0.0, shell0_dropout_prob: float = 0.0,
+) -> EvoV6SampleRecord:
+    """Config-driven `EvoV6SampleRecord` builder propagating `k_neighbors`, `use_gauss_dca_skip`, and `use_blosum_pca4_edge`."""
+    return build_evo_v6_sample_numpy(
+        sample, is_training=is_training, k_neighbors=int(cfg.k_neighbors),
+        use_gauss_dca_skip=bool(cfg.use_gauss_dca_skip), use_blosum_pca4_edge=bool(cfg.use_blosum_pca4_edge),
+        dropout_cfg=dropout_cfg, rng=rng, homolog_k_sub=homolog_k_sub, decoupled_masking=decoupled_masking,
+        masked_view_prob=masked_view_prob, boltz_wt_gamma0=boltz_wt_gamma0,
+        eval_msa_col_mask_prob=eval_msa_col_mask_prob, shell0_dropout_prob=shell0_dropout_prob,
     )
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from pathlib import Path
 from typing import Any
@@ -36,7 +35,7 @@ from ..constants import (
     MsaDepthTier,
 )
 from ..data.batching import collate_evo_v6_padded
-from ..data.evo_features import EvoV6SampleRecord, build_evo_v6_sample_numpy
+from ..data.evo_features import EvoV6SampleRecord, build_evo_v6_sample_for_cfg
 from ..data.fold_override import load_fold_override
 from ..data.shards import PvvshdCorpus, verify_gemme_ind_pure_lw7
 from ..data.struct3d_features import DEFAULT_MODALITY_DROPOUT
@@ -50,19 +49,22 @@ from ..models.evo_skips import (
 from ..training.losses import padded_lowrank_and_gdca_cond_logits
 from ..training.optim import atomic_write_bytes
 from .evo_skip_fold import (
+    E34_SKIP_IDX,
     EVO_RECALIB_SCHEMA_VERSION,
     SITE_SKIP_NAMES,
     SKIP_IS_TANH,
     ExtractedEvoRecalibBases,
     RecalibParamMode,
     SkipGateParamMode,
+    SkipRecalibScope,
     apply_evo_recalib_to_state_dict_and_cfg,
     compute_baseline_frozen_ref,
-    sigmoid_f64,
+    skip_gate_val_and_deriv,
     solve_single_gate_family,
 )
 from .option_a_bins import (
     DEFAULT_STRATIFIED_SEED,
+    collapse_homolog_soft_targets_np,
     collect_stratified_val_indices,
     load_option_a_cell_weights,
     option_a_cell_index,
@@ -156,25 +158,15 @@ def extract_evo_wtcond_hopoff_bases(
     eff_w = cell_weights * ht_scales
     model.eval()
 
-    chunks_h: list[NDArray[np.float32]] = []
-    chunks_jn: list[NDArray[np.float32]] = []
-    chunks_jg_l: list[NDArray[np.float32]] = []
-    chunks_jg_u: list[NDArray[np.float32]] = []
-    chunks_u: list[NDArray[np.float32]] = []
-    chunks_z: list[NDArray[np.float32]] = []
-    chunks_q: list[NDArray[np.float32]] = []
-    chunks_wi: list[NDArray[np.float64]] = []
-    chunks_wu: list[NDArray[np.float64]] = []
+    raw_chunks: list[tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float64], NDArray[np.float64]]] = []
     verify_samples: list[EvoV6SampleRecord] = []
     n_prot = n_hom_sites = 0
 
     with PvvshdCorpus(shards_dir, gemme_ind_sidecar_dir=gemme_ind_sidecar_dir) as corpus:
         verify_gemme_ind_pure_lw7(corpus)
-        offsets: list[int] = []
-        acc = 0
-        for sh in corpus.shards:
-            offsets.append(acc)
-            acc += len(sh)
+        offsets = [0]
+        for sh in corpus.shards[:-1]:
+            offsets.append(offsets[-1] + len(sh))
         b_smps: list[EvoV6SampleRecord] = []
         b_wi: list[float] = []
         cur_max = 0
@@ -228,37 +220,17 @@ def extract_evo_wtcond_hopoff_bases(
             u_np, z_np = u_sk.cpu().numpy(), z_or.cpu().numpy()
 
             for b_i, smp in enumerate(b_smps):
-                lq, wip = int(smp.seq_len), b_wi[b_i]
-                h_vb = np.asarray(smp.homolog_valid, dtype=np.bool_)
-                h_ab = np.asarray(smp.homolog_aa_u8[:, :lq], dtype=np.int64)
-                slots = [
-                    (hk, (h_ab[hk] >= 0) & (h_ab[hk] < NUM_AA_CHANNELS))
-                    for hk in range(min(homolog_k_sub, len(h_vb)))
-                    if bool(h_vb[hk]) and bool(np.any((h_ab[hk] >= 0) & (h_ab[hk] < NUM_AA_CHANNELS)))
-                ]
-                if not slots:
+                lq = int(smp.seq_len)
+                col = collapse_homolog_soft_targets_np(smp.homolog_aa_u8, smp.homolog_valid, lq, homolog_k_sub, b_wi[b_i])
+                if col is None:
                     continue
-                inv_kp = 1.0 / float(len(slots))
-                counts = np.zeros((lq, NUM_AA_CHANNELS), dtype=np.float32)
-                for hk, mk in slots:
-                    pos = np.nonzero(mk)[0]
-                    np.add.at(counts, (pos, h_ab[hk][pos]), 1.0)
-                row_sum = counts.sum(axis=-1)
-                valid_pos = row_sum > 0.0
-                if not bool(np.any(valid_pos)):
-                    continue
+                valid_pos, q_v, wi_v, wu_v, n_hs = col
                 n_prot += 1
-                n_hom_sites += int(row_sum.sum())
-                cnt_v = row_sum[valid_pos].astype(np.float64)
-                chunks_h.append(h_np[b_i, :lq][valid_pos])
-                chunks_jn.append(jn_np[b_i, :lq][valid_pos])
-                chunks_jg_l.append(jgl_np[b_i, :lq][valid_pos])
-                chunks_jg_u.append(jgu_np[b_i, :lq][valid_pos])
-                chunks_u.append(u_np[b_i, :lq][valid_pos])
-                chunks_z.append(z_np[b_i, :lq][valid_pos])
-                chunks_q.append(counts[valid_pos] / row_sum[valid_pos, None])
-                chunks_wi.append(cnt_v * (wip * inv_kp))
-                chunks_wu.append(cnt_v * inv_kp)
+                n_hom_sites += n_hs
+                raw_chunks.append((
+                    h_np[b_i, :lq][valid_pos], jn_np[b_i, :lq][valid_pos], jgl_np[b_i, :lq][valid_pos],
+                    jgu_np[b_i, :lq][valid_pos], u_np[b_i, :lq][valid_pos], z_np[b_i, :lq][valid_pos], q_v, wi_v, wu_v,
+                ))
             b_smps.clear()
             b_wi.clear()
 
@@ -270,9 +242,8 @@ def extract_evo_wtcond_hopoff_bases(
             view = corpus[offsets[s_i] + r_i]
             neff = float(view.record["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
             ci = int(option_a_cell_index(int(view.record["stratum"]), neff, int(view.record["seq_len"])))
-            smp = build_evo_v6_sample_numpy(
-                view, is_training=False, k_neighbors=model.cfg.k_neighbors, dropout_cfg=DEFAULT_MODALITY_DROPOUT,
-                use_gauss_dca_skip=model.cfg.use_gauss_dca_skip, use_blosum_pca4_edge=model.cfg.use_blosum_pca4_edge,
+            smp = build_evo_v6_sample_for_cfg(
+                view, model.cfg, is_training=False, dropout_cfg=DEFAULT_MODALITY_DROPOUT,
                 homolog_k_sub=homolog_k_sub,
             )
             eff_l = int(smp.seq_len)
@@ -284,20 +255,21 @@ def extract_evo_wtcond_hopoff_bases(
             cur_max = max(cur_max, eff_l)
         _flush()
 
-    if not chunks_h:
+    if not raw_chunks:
         raise RuntimeError(f"Zero valid WT-conditioned Evo recalibration sites in val_fold={val_fold}")
     skip_max = (
         float(model.cfg.pssm_skip_max_scale), float(model.cfg.clade_skip_max_scale),
         float(model.cfg.clade_skip_max_scale), float(model.cfg.boltz_skip_max_scale),
         float(model.cfg.boltz_skip_max_scale), float(model.cfg.boltz_skip_max_scale),
     )
-    h_cat = np.concatenate(chunks_h, axis=0)
+    h_cat = np.concatenate([c[0] for c in raw_chunks], axis=0)
     return ExtractedEvoRecalibBases(
-        h_gnn=h_cat, c_j_nn=np.concatenate(chunks_jn, axis=0),
-        c_j_gdca_learned=np.concatenate(chunks_jg_l, axis=0), c_j_gdca_ungated=np.concatenate(chunks_jg_u, axis=0),
-        u_skips=np.concatenate(chunks_u, axis=0), z_orig=np.concatenate(chunks_z, axis=0),
-        q_targets=np.concatenate(chunks_q, axis=0), w_imp=np.concatenate(chunks_wi, axis=0),
-        w_unw=np.concatenate(chunks_wu, axis=0), skip_max_scales=skip_max,
+        h_gnn=h_cat, c_j_nn=np.concatenate([c[1] for c in raw_chunks], axis=0),
+        c_j_gdca_learned=np.concatenate([c[2] for c in raw_chunks], axis=0),
+        c_j_gdca_ungated=np.concatenate([c[3] for c in raw_chunks], axis=0),
+        u_skips=np.concatenate([c[4] for c in raw_chunks], axis=0), z_orig=np.concatenate([c[5] for c in raw_chunks], axis=0),
+        q_targets=np.concatenate([c[6] for c in raw_chunks], axis=0), w_imp=np.concatenate([c[7] for c in raw_chunks], axis=0),
+        w_unw=np.concatenate([c[8] for c in raw_chunks], axis=0), skip_max_scales=skip_max,
         gdca_max_scale=float(model.cfg.gauss_dca_skip_max_scale), use_gauss_dca_skip=bool(model.cfg.use_gauss_dca_skip),
         num_proteins=n_prot, num_positions=int(h_cat.shape[0]), num_homolog_sites=n_hom_sites,
         sampling_diagnostics=samp_diag, verify_samples=verify_samples,
@@ -332,6 +304,7 @@ def _verify_folded_pytorch_parity(
     u_sk, z_or, _ = _site_skip_bases_and_logits(base_model, nf32, rm, neff_col)
     sol = recalib["selected_solution"]
     pm, gm = RecalibParamMode(sol["param_mode"]), SkipGateParamMode(sol["gate_mode"])
+    skip_scope = SkipRecalibScope(str(recalib.get("skip_scope", SkipRecalibScope.ALL.value)))
     b_h, r_jn = float(sol["b_h"]), (float(sol["r_j_nn"]) if pm is RecalibParamMode.TWO_TEMP_SKIPS else 1.0)
     zero_h = torch.zeros_like(o_base.h_gnn)
     c_jn = padded_lowrank_and_gdca_cond_logits(
@@ -365,34 +338,34 @@ def _verify_folded_pytorch_parity(
     )
     sp = sol["site_skip_params"]
     for k, name in enumerate(SITE_SKIP_NAMES):
-        mk, pv = skip_max[k], float(sp[name])
-        if gm is SkipGateParamMode.CONSTANT:
-            gk = mk * (math.tanh(pv) if SKIP_IS_TANH[k] else float(sigmoid_f64(pv)))
-            pred = pred + gk * u_np[:, :, k, :]
-        else:
-            zk = z_np[:, :, k].astype(np.float64) + pv
-            gk_a = mk * (np.tanh(zk) if SKIP_IS_TANH[k] else sigmoid_f64(zk))
-            pred = pred + gk_a[:, :, None] * u_np[:, :, k, :]
+        z_k: NDArray[np.float64] | float = (
+            z_np[:, :, k].astype(np.float64) if (skip_scope is SkipRecalibScope.E34_ONLY and k != E34_SKIP_IDX)
+            else (float(sp[name]) if gm is SkipGateParamMode.CONSTANT else z_np[:, :, k].astype(np.float64) + float(sp[name]))
+        )
+        gk, _ = skip_gate_val_and_deriv(z_k, skip_max[k], SKIP_IS_TANH[k])
+        pred = pred + (gk * u_np[:, :, k, :] if isinstance(gk, float) else gk[:, :, None] * u_np[:, :, k, :])
     pred = pred * b_h
     mask_np = rm.cpu().numpy()
     max_diff = float(np.max(np.abs(pred[mask_np] - c_fold[mask_np])))
-    if max_diff > 1.0e-4:
-        raise AssertionError(f"Folded EvoTowerV6 parity failed: max |Δz| = {max_diff:.3e} > 1e-4")
+    if max_diff >= 1.0e-5:
+        raise AssertionError(f"Folded EvoTowerV6 parity failed: max |Δz| = {max_diff:.3e} >= 1e-5")
     return max_diff
 
 
 def _solve_from_bases(
     *, model: EvoTowerV6, meta: dict[str, Any], bases: ExtractedEvoRecalibBases, param_mode: RecalibParamMode,
-    device: torch.device, cp: Path, fo_p: Path, val_fold: int, t0: float, baseline_ref: dict[str, float],
+    skip_scope: SkipRecalibScope, device: torch.device, cp: Path, fo_p: Path, val_fold: int, t0: float,
+    baseline_ref: dict[str, float],
 ) -> dict[str, Any]:
-    sol_const = solve_single_gate_family(bases, param_mode, SkipGateParamMode.CONSTANT)
-    sol_bias = solve_single_gate_family(bases, param_mode, SkipGateParamMode.BIAS_SHIFTED)
+    sol_const = solve_single_gate_family(bases, param_mode, SkipGateParamMode.CONSTANT, skip_scope=skip_scope)
+    sol_bias = solve_single_gate_family(bases, param_mode, SkipGateParamMode.BIAS_SHIFTED, skip_scope=skip_scope)
     selected = sol_const if sol_const["weighted_nll"] < sol_bias["weighted_nll"] else sol_bias
     receipt: dict[str, Any] = {
         "schema_version": EVO_RECALIB_SCHEMA_VERSION, "checkpoint_path": str(cp),
         "weights_source": meta["weights_source"], "epoch": meta["epoch"], "fold_override_path": str(fo_p),
         "val_fold": int(val_fold), "drop_hopfield": True, "use_gauss_dca_skip": bases.use_gauss_dca_skip,
-        "param_mode": param_mode.value, "num_proteins": bases.num_proteins, "num_positions": bases.num_positions,
+        "param_mode": param_mode.value, "skip_scope": skip_scope.value, "hit_bounds": list(selected["hit_bounds"]),
+        "num_proteins": bases.num_proteins, "num_positions": bases.num_positions,
         "num_homolog_sites": bases.num_homolog_sites, "baseline_frozen_gates": baseline_ref,
         "candidates": {"constant": sol_const, "bias_shifted": sol_bias},
         "selected_gate_mode": selected["gate_mode"], "selected_solution": selected,
@@ -406,7 +379,8 @@ def _solve_from_bases(
 def solve_evo_skip_recalib(
     *,
     checkpoint_path: str | Path, shards_dir: str | Path, fold_override_path: str | Path,
-    param_mode: RecalibParamMode, val_fold: int = 1, max_val_samples: int | None = 3000,
+    param_mode: RecalibParamMode, skip_scope: SkipRecalibScope = SkipRecalibScope.ALL,
+    val_fold: int = 1, max_val_samples: int | None = 3000,
     seed: int = DEFAULT_STRATIFIED_SEED, use_raw_weights: bool = False, device_str: str = "auto",
     max_tokens: int = 16_384, max_batch_size: int = 32, homolog_k_sub: int = 8,
     gemme_ind_sidecar_dir: str | Path | None = None,
@@ -425,7 +399,7 @@ def solve_evo_skip_recalib(
         homolog_k_sub=homolog_k_sub, gemme_ind_sidecar_dir=sidecar_p,
     )
     return _solve_from_bases(
-        model=model, meta=meta, bases=bases, param_mode=param_mode, device=device,
+        model=model, meta=meta, bases=bases, param_mode=param_mode, skip_scope=skip_scope, device=device,
         cp=cp, fo_p=fo_p, val_fold=val_fold, t0=t0, baseline_ref=compute_baseline_frozen_ref(bases),
     )
 
@@ -437,6 +411,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--gemme-ind-sidecar-dir", default=None)
     ap.add_argument("--fold-override", required=True)
     ap.add_argument("--param-mode", required=True, choices=("one_temp_skips", "two_temp_skips", "both"))
+    ap.add_argument("--skip-scope", default="all", choices=("all", "e34_only"))
     ap.add_argument("--val-fold", type=int, default=1)
     ap.add_argument("--max-val-samples", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=DEFAULT_STRATIFIED_SEED)
@@ -451,6 +426,7 @@ def main(argv: list[str] | None = None) -> None:
     t0 = time.perf_counter()
     cp, sd_p, fo_p = Path(args.checkpoint), Path(args.shards_dir), Path(args.fold_override)
     sidecar_p = Path(args.gemme_ind_sidecar_dir) if args.gemme_ind_sidecar_dir is not None else None
+    skip_scope = SkipRecalibScope(args.skip_scope)
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
     model, arch, meta = _load_tower_from_checkpoint(cp, use_raw_weights=bool(args.use_raw_weights), device=device)
     if arch != EVO_V6_MODEL_ARCH or not isinstance(model, EvoTowerV6):
@@ -469,15 +445,13 @@ def main(argv: list[str] | None = None) -> None:
         jobs = [(RecalibParamMode(args.param_mode), Path(args.out_json))]
     for pm, out_p in jobs:
         rec = _solve_from_bases(
-            model=model, meta=meta, bases=bases, param_mode=pm, device=device,
+            model=model, meta=meta, bases=bases, param_mode=pm, skip_scope=skip_scope, device=device,
             cp=cp, fo_p=fo_p, val_fold=int(args.val_fold), t0=t0, baseline_ref=base_ref,
         )
         out_p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(out_p, (json.dumps(rec, indent=2) + "\n").encode("utf-8"))
-        summary = {k: v for k, v in rec.items() if k != "sampling_diagnostics"}
-        summary["stratum_counts"] = rec["sampling_diagnostics"]["stratum_counts"]
-        summary["populated_cells_selected"] = rec["sampling_diagnostics"]["populated_cells_selected"]
-        print(json.dumps(summary, indent=2))
+        sd = rec["sampling_diagnostics"]
+        print(json.dumps({**{k: v for k, v in rec.items() if k != "sampling_diagnostics"}, "stratum_counts": sd["stratum_counts"], "populated_cells_selected": sd["populated_cells_selected"]}, indent=2))
 
 
 if __name__ == "__main__":

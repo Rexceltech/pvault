@@ -13,7 +13,7 @@ from typing import Any, Final
 import numpy as np
 from numpy.typing import NDArray
 
-from ..constants import NO_OFFSET, PVVEP08_MAX_POTTS_TEMP, CellId48, MsaDepthTier, VepCorpusStratum
+from ..constants import NO_OFFSET, NUM_AA_CHANNELS, PVVEP08_MAX_POTTS_TEMP, CellId48, MsaDepthTier, VepCorpusStratum
 from ..data.fold_override import FoldOverrideMap
 from ..data.shards import PvvshdCorpus
 
@@ -405,3 +405,29 @@ def collect_stratified_val_indices(
         "cell_ht_scales": ht_scales.tolist(),
     }
     return selected, ht_scales, diag
+
+
+def collapse_homolog_soft_targets_np(
+    homolog_aa_u8: NDArray[np.uint8], homolog_valid: NDArray[np.bool_], seq_len: int, homolog_k_sub: int, w_imp_prot: float
+) -> tuple[NDArray[np.bool_], NDArray[np.float32], NDArray[np.float64], NDArray[np.float64], int] | None:
+    """Exact position-collapsed homolog empirical distribution `(valid_pos, q_targets, w_imp, w_unw, n_hom_sites)`."""
+    h_vb = np.asarray(homolog_valid, dtype=np.bool_)
+    h_ab = np.asarray(homolog_aa_u8[:, :seq_len], dtype=np.int64)
+    slots = [
+        (hk, (h_ab[hk] >= 0) & (h_ab[hk] < NUM_AA_CHANNELS))
+        for hk in range(min(int(homolog_k_sub), len(h_vb)))
+        if bool(h_vb[hk]) and bool(np.any((h_ab[hk] >= 0) & (h_ab[hk] < NUM_AA_CHANNELS)))
+    ]
+    if not slots:
+        return None
+    inv_kp = 1.0 / float(len(slots))
+    counts = np.zeros((seq_len, NUM_AA_CHANNELS), dtype=np.float32)
+    for hk, mk in slots:
+        pos = np.nonzero(mk)[0]
+        np.add.at(counts, (pos, h_ab[hk][pos]), 1.0)
+    row_sum = counts.sum(axis=-1)
+    valid_pos = row_sum > 0.0
+    if not bool(np.any(valid_pos)):
+        return None
+    cnt_v = row_sum[valid_pos].astype(np.float64)
+    return (valid_pos, counts[valid_pos] / row_sum[valid_pos, None], cnt_v * (float(w_imp_prot) * inv_kp), cnt_v * inv_kp, int(row_sum.sum()))

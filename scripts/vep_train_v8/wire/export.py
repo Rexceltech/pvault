@@ -16,7 +16,8 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
-from ..calibration.evo_skip_fold import apply_evo_recalib_to_state_dict_and_cfg
+from ..calibration.evo_skip_fold import SkipRecalibScope, apply_evo_recalib_to_state_dict_and_cfg
+from ..calibration.s3d_mj_calib import S3dMjCalibMode, load_and_validate_s3d_calib_json
 from ..constants import (
     EVO_V6_MODEL_ARCH,
     NUM_INDEL_HMM_CHANNELS,
@@ -227,9 +228,10 @@ def export_pvvep08_binary(
     rms_eps: float = PVVEP08_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP08_DEFAULT_RMS_MIN_SCALE,
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
-    s3d_potts_temp: float = PVVEP08_DEFAULT_POTTS_TEMP,
+    s3d_potts_temp: float | None = None,
     evo_potts_temp: float | None = None,
     evo_recalib_json: str | Path | None = None,
+    s3d_calib_json: str | Path | None = None,
     s3d_boltz_mj_prior: float | None = None,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
@@ -258,11 +260,24 @@ def export_pvvep08_binary(
         eff_evo_temp = float(evo_recalib["selected_solution"]["t_star_evo"])
     else:
         eff_evo_temp = PVVEP08_DEFAULT_POTTS_TEMP if evo_potts_temp is None else float(evo_potts_temp)
-    if not (0.0 < float(s3d_potts_temp) <= PVVEP08_MAX_POTTS_TEMP) or not (0.0 < eff_evo_temp <= PVVEP08_MAX_POTTS_TEMP):
-        raise ValueError(f"Invalid Potts temperatures: s3d={s3d_potts_temp}, evo={eff_evo_temp}")
-    if s3d_boltz_mj_prior is not None:
-        if (not math.isfinite(float(s3d_boltz_mj_prior))) or float(s3d_boltz_mj_prior) < 0.0:
-            raise ValueError(f"s3d_boltz_mj_prior must be finite >= 0.0, got {s3d_boltz_mj_prior!r}")
+    s3d_calib: dict[str, Any] | None = None
+    eff_s3d_mj_prior: float | None
+    eff_s3d_mj_pre_temp: float | None
+    if s3d_calib_json is not None:
+        if not s3d_paths or s3d_potts_temp is not None or s3d_boltz_mj_prior is not None:
+            raise ValueError("--s3d-calib-json requires struct3d checkpoints and forbids explicit --s3d-potts-temp / --s3d-boltz-mj-prior")
+        s3d_calib, eff_s3d_temp, eff_s3d_mj_prior, eff_s3d_mj_pre_temp = load_and_validate_s3d_calib_json(
+            s3d_calib_json, checkpoint_paths=s3d_paths, use_raw_weights=bool(use_raw_weights)
+        )
+    else:
+        eff_s3d_temp = PVVEP08_DEFAULT_POTTS_TEMP if s3d_potts_temp is None else float(s3d_potts_temp)
+        eff_s3d_mj_prior = None if s3d_boltz_mj_prior is None else float(s3d_boltz_mj_prior)
+        eff_s3d_mj_pre_temp = None if eff_s3d_mj_prior is None else (eff_s3d_mj_prior * eff_s3d_temp)
+    if not (0.0 < eff_s3d_temp <= PVVEP08_MAX_POTTS_TEMP) or not (0.0 < eff_evo_temp <= PVVEP08_MAX_POTTS_TEMP):
+        raise ValueError(f"Invalid Potts temperatures: s3d={eff_s3d_temp}, evo={eff_evo_temp}")
+    if eff_s3d_mj_prior is not None:
+        if (not math.isfinite(eff_s3d_mj_prior)) or eff_s3d_mj_prior < 0.0:
+            raise ValueError(f"s3d_boltz_mj_prior must be finite >= 0.0, got {eff_s3d_mj_prior!r}")
         if not s3d_paths:
             raise ValueError("s3d_boltz_mj_prior requires at least one struct3d checkpoint")
 
@@ -277,7 +292,7 @@ def export_pvvep08_binary(
     s3d_off = s3d_stride = 0
     if s3d_paths:
         flags |= PVVEP08_FLAG_HAS_STRUCT3D
-        target_mj_pre_temp = (float(s3d_boltz_mj_prior) * float(s3d_potts_temp)) if s3d_boltz_mj_prior is not None else None
+        target_mj_pre_temp = eff_s3d_mj_pre_temp
         for idx, p in enumerate(s3d_paths):
             cfg, sd = load_checkpoint_weights_for_export(p, use_raw_weights=use_raw_weights, expected_arch=STRUCT3D_V4_MODEL_ARCH)
             if s3d_ref_cfg is None:
@@ -435,7 +450,7 @@ def export_pvvep08_binary(
         indel_reg_half_win=int(indel_reg_half_win), fusion_mode=int(fmode),
         evo_use_blosum_pca4_edge=1 if use_pca4 else 0, rms_eps=float(rms_eps), rms_min_scale=float(rms_min_scale),
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
-        s3d_potts_temp=float(s3d_potts_temp), evo_potts_temp=eff_evo_temp,
+        s3d_potts_temp=eff_s3d_temp, evo_potts_temp=eff_evo_temp,
         indel_phys_mode=indel_phys_byte,
     )
 
@@ -470,29 +485,27 @@ def export_pvvep08_binary(
         "fusion_indel_phys3d_alpha": float(fusion_indel_phys3d_alpha),
         "evo_use_blosum_pca4_edge": use_pca4, "evo_drop_hopfield": bool(drop_hopfield),
         "num_members_3d": len(s3d_raw_sds), "num_members_evo": len(evo_raw_sds),
-        "s3d_potts_temp": float(s3d_potts_temp), "evo_potts_temp": eff_evo_temp,
-        "evo_recalib": (
-            {
-                "json_path": str(evo_recalib_json),
-                "param_mode": evo_recalib["selected_solution"]["param_mode"],
-                "gate_mode": evo_recalib["selected_solution"]["gate_mode"],
-                "t_star_evo": eff_evo_temp,
-                "r_j_nn": evo_recalib["selected_solution"]["r_j_nn"],
-                "gdca_effective_scale": evo_recalib["selected_solution"]["gdca_effective_scale"],
-            }
-            if evo_recalib is not None
-            else None
-        ),
-        "s3d_boltz_mj_prior": (
-            {
-                "lambda_mj": float(s3d_boltz_mj_prior),
-                "s3d_potts_temp": float(s3d_potts_temp),
-                "effective_pre_temp_lambda_mj": float(s3d_boltz_mj_prior) * float(s3d_potts_temp),
-                "original_member_lambda_mj": s3d_orig_mj_prior,
-            }
-            if (s3d_boltz_mj_prior is not None and s3d_raw_sds)
-            else None
-        ),
+        "s3d_potts_temp": eff_s3d_temp, "evo_potts_temp": eff_evo_temp,
+        "evo_recalib": None if evo_recalib is None else {
+            "json_path": str(evo_recalib_json), "param_mode": evo_recalib["selected_solution"]["param_mode"],
+            "gate_mode": evo_recalib["selected_solution"]["gate_mode"],
+            "skip_scope": str(evo_recalib.get("skip_scope", SkipRecalibScope.ALL.value)),
+            "t_star_evo": eff_evo_temp, "r_j_nn": evo_recalib["selected_solution"]["r_j_nn"],
+            "gdca_effective_scale": evo_recalib["selected_solution"]["gdca_effective_scale"],
+        },
+        "s3d_calib": None if s3d_calib is None else {
+            "json_path": str(s3d_calib_json),
+            "calib_mode": str(s3d_calib.get("calib_mode", S3dMjCalibMode.POST_TEMP_FIXED_POINT.value)),
+            "t_star_s3d": eff_s3d_temp, "lambda_mj": eff_s3d_mj_prior,
+            "effective_pre_temp_lambda_mj": eff_s3d_mj_pre_temp,
+            "fixed_point_residual": float(s3d_calib["fixed_point_residual"]),
+            "t_hat_post_div": float(s3d_calib["t_hat_post_div"]),
+        },
+        "s3d_boltz_mj_prior": None if not (eff_s3d_mj_prior is not None and eff_s3d_mj_pre_temp is not None and s3d_raw_sds) else {
+            "lambda_mj": eff_s3d_mj_prior, "s3d_potts_temp": eff_s3d_temp,
+            "effective_pre_temp_lambda_mj": eff_s3d_mj_pre_temp,
+            "original_member_lambda_mj": s3d_orig_mj_prior,
+        },
         "parity_tol": float(parity_tol),
         "model_license": model_license, "parity": parity,
     }
@@ -521,9 +534,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--fusion-mode", default="d3_eq", choices=("d3_eq", "d4_div_k1"))
     ap.add_argument("--indel-phys-mode", default="c1_v721", choices=("c1_v721", "c2_fix_ins_bbvol_anmclos"))
     ap.add_argument("--fusion-indel-phys3d-alpha", type=float, default=PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA)
-    ap.add_argument("--s3d-potts-temp", type=float, default=PVVEP08_DEFAULT_POTTS_TEMP)
+    ap.add_argument("--s3d-potts-temp", type=float, default=None)
     ap.add_argument("--evo-potts-temp", type=float, default=None)
     ap.add_argument("--evo-recalib-json", default=None)
+    ap.add_argument("--s3d-calib-json", default=None)
     ap.add_argument("--s3d-boltz-mj-prior", type=float, default=None)
     ap.add_argument("--parity-tol", type=float, default=1.0e-3)
     ap.add_argument("--indel-reg-half-win", type=int, default=PVVEP08_DEFAULT_INDEL_REG_HALF_WIN)
@@ -536,7 +550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_path=args.out, fusion_mode=args.fusion_mode, indel_phys_mode=args.indel_phys_mode,
         fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
         s3d_potts_temp=args.s3d_potts_temp, evo_potts_temp=args.evo_potts_temp,
-        evo_recalib_json=args.evo_recalib_json,
+        evo_recalib_json=args.evo_recalib_json, s3d_calib_json=args.s3d_calib_json,
         s3d_boltz_mj_prior=args.s3d_boltz_mj_prior,
         indel_reg_half_win=args.indel_reg_half_win, drop_hopfield=args.drop_hopfield,
         use_raw_weights=args.use_raw_weights, auto_synthetic_verify=not args.no_verify,

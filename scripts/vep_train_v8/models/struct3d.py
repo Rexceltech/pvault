@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,8 +95,7 @@ def compute_struct3d_geom_torch(
         zero_f = torch.zeros((), device=device, dtype=torch.float32)
         coords = torch.where(cm[:, :, None, None], coord_n_ca_c_o.to(torch.float32), zero_f)
         n_xyz, ca_xyz, c_xyz, o_xyz = coords[:, :, 0, :], coords[:, :, 1, :], coords[:, :, 2, :], coords[:, :, 3, :]
-        b, c = ca_xyz - n_xyz, c_xyz - ca_xyz
-        cb_xyz = -0.582_734_3 * torch.linalg.cross(b, c, dim=-1) + 0.568_028_3 * b - 0.540_674_7 * c + ca_xyz
+        cb_xyz = compute_virtual_cb_xyz_torch(coord_n_ca_c_o, coord_mask)
         atoms5 = torch.stack([n_xyz, ca_xyz, c_xyz, o_xyz, cb_xyz], dim=2)
 
         torsions = torch.zeros((bsz, n_max, VEP_TORSION_DIM), device=device, dtype=torch.float32)
@@ -143,6 +143,40 @@ def compute_struct3d_geom_torch(
         rel_onehot = F.one_hot(torch.where(same_chain_b, rel_pos_same, torch.full_like(rel_pos_same, 2 * max_rel_pos)), num_classes=n_pos_bins).to(torch.float32) * em_f.unsqueeze(-1)
         scalars = torch.stack([h3d_f, ((rev_edge_slot >= 0) & edge_mask & same_chain_b).to(torch.float32), same_chain_b.to(torch.float32)], dim=-1)
         return torsions, torch.cat([rbf, se3_feat, rel_onehot, scalars], dim=-1), cb_xyz
+
+
+def compute_virtual_cb_xyz_torch(coord_n_ca_c_o: Tensor, coord_mask: Tensor) -> Tensor:
+    """Canonical SSOT virtual Cβ coordinate tensor `[B, N, 3]` from masked backbone N/CA/C atoms."""
+    cm = coord_mask.to(dtype=torch.bool)
+    coords = torch.where(cm[:, :, None, None], coord_n_ca_c_o.to(torch.float32), torch.zeros((), device=cm.device, dtype=torch.float32))
+    vb, vc = coords[:, :, 1, :] - coords[:, :, 0, :], coords[:, :, 2, :] - coords[:, :, 1, :]
+    cb_out: Tensor = -0.582_734_3 * torch.linalg.cross(vb, vc, dim=-1) + 0.568_028_3 * vb - 0.540_674_7 * vc + coords[:, :, 1, :]
+    return cb_out
+
+
+def compute_struct3d_mj_contact_mask(
+    batch: Mapping[str, Any], cb_xyz: Tensor, nbr_q: Tensor, q_em: Tensor, rev_q: Tensor, k_q: int
+) -> tuple[Tensor, Tensor]:
+    """Canonical SSOT Cβ–Cβ `<= 6.5 Å` (`|i-j| >= 2`) reciprocal contact mask `(a_ij, query_mask_q_f32)`."""
+    device, bsz, l_q_max = nbr_q.device, int(nbr_q.shape[0]), int(nbr_q.shape[1])
+    query_mask_q = batch["query_mask"][:, :l_q_max].to(device=device, dtype=torch.bool)
+    cmask_q = batch["coord_mask"][:, :l_q_max].to(device=device, dtype=torch.bool) & query_mask_q
+    cb_q = cb_xyz[:, :l_q_max].to(device=device, dtype=torch.float32)
+    valid_3d_q = cmask_q & torch.isfinite(cb_q).all(dim=-1)
+    has_3d_q = batch["has_3d_edge"][:, :, :k_q].to(device=device, dtype=torch.bool)
+    rev_ok = q_em & (rev_q >= 0)
+    safe_j = torch.where(rev_ok, nbr_q, torch.zeros_like(nbr_q)).clamp(0, max(l_q_max - 1, 0))
+    safe_r = torch.where(rev_ok, rev_q, torch.zeros_like(rev_q)).clamp(0, max(k_q - 1, 0))
+    b_idx = torch.arange(bsz, device=device, dtype=torch.long)[:, None, None]
+    pos_i = torch.arange(l_q_max, device=device, dtype=torch.long)[None, :, None]
+    cb_safe = torch.where(valid_3d_q.unsqueeze(-1), cb_q, torch.zeros_like(cb_q))
+    cb_diff = cb_safe.unsqueeze(2) - cb_safe[b_idx, safe_j]
+    a_ij = (
+        rev_ok & has_3d_q & has_3d_q[b_idx, safe_j, safe_r] & valid_3d_q.unsqueeze(-1)
+        & valid_3d_q[b_idx, safe_j] & ((safe_j - pos_i).abs() >= 2)
+        & ((cb_diff * cb_diff).sum(dim=-1) <= S3D_V4_CB_CUTOFF_SQ)
+    ).to(torch.float32)
+    return a_ij, query_mask_q.unsqueeze(-1).to(torch.float32)
 
 
 def quarantine_struct3d_query_edges(
@@ -351,27 +385,11 @@ class Struct3dTowerV4(nn.Module):
         )
 
         with torch.amp.autocast(device_type=h_out_q.device.type, enabled=False):
-            device, bsz = h_out_q.device, nbr_q.shape[0]
-            q_f = query_mask_q.unsqueeze(-1).to(torch.float32)
+            device = h_out_q.device
             cmask_q = batch["coord_mask"][:, :l_q_max].to(device=device, dtype=torch.bool) & query_mask_q
             base_q = batch["base_node_feat"][:, :l_q_max].to(device=device, dtype=torch.float32)
-            cb_q = cb_xyz[:, :l_q_max].to(device=device, dtype=torch.float32)
-            valid_3d_q = cmask_q & torch.isfinite(cb_q).all(dim=-1)
             tor_q = torsions[:, :l_q_max].to(device=device, dtype=torch.float32)
-
-            has_3d_q = has_3d_edge[:, :, :k_q].to(device=device, dtype=torch.bool)
-            rev_ok = q_em & (rev_q >= 0)
-            safe_j = torch.where(rev_ok, nbr_q, torch.zeros_like(nbr_q)).clamp(0, max(l_q_max - 1, 0))
-            safe_r = torch.where(rev_ok, rev_q, torch.zeros_like(rev_q)).clamp(0, max(k_q - 1, 0))
-            b_idx = torch.arange(bsz, device=device, dtype=torch.long)[:, None, None]
-            pos_i = torch.arange(l_q_max, device=device, dtype=torch.long)[None, :, None]
-            cb_safe = torch.where(valid_3d_q.unsqueeze(-1), cb_q, torch.zeros_like(cb_q))
-            cb_diff = cb_safe.unsqueeze(2) - cb_safe[b_idx, safe_j]
-            a_ij = (
-                rev_ok & has_3d_q & has_3d_q[b_idx, safe_j, safe_r] & valid_3d_q.unsqueeze(-1)
-                & valid_3d_q[b_idx, safe_j] & ((safe_j - pos_i).abs() >= 2)
-                & ((cb_diff * cb_diff).sum(dim=-1) <= S3D_V4_CB_CUTOFF_SQ)
-            ).to(torch.float32)
+            a_ij, q_f = compute_struct3d_mj_contact_mask(batch, cb_xyz, nbr_q, q_em, rev_q, k_q)
 
             lam = self.effective_phys_skip_weights()
             h_phys = (

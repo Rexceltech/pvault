@@ -23,7 +23,7 @@ from ..constants import (
     MsaDepthTier,
 )
 from ..data.batching import collate_evo_v6_padded, collate_struct3d_batch
-from ..data.evo_features import build_evo_v6_sample_numpy
+from ..data.evo_features import build_evo_v6_sample_for_cfg
 from ..data.fold_override import FoldOverrideMap, load_fold_override
 from ..data.shards import PvvshdCorpus, verify_gemme_ind_pure_lw7
 from ..data.struct3d_features import DEFAULT_MODALITY_DROPOUT, build_struct3d_v4_sample_numpy
@@ -313,15 +313,7 @@ def _iter_calibrated_batches(
                 eff_l = int(smp.query_len) + int(smp.partner_len)
             else:
                 assert isinstance(model, EvoTowerV6)
-                smp = build_evo_v6_sample_numpy(
-                    view,
-                    is_training=False,
-                    k_neighbors=model.cfg.k_neighbors,
-                    dropout_cfg=DEFAULT_MODALITY_DROPOUT,
-                    use_gauss_dca_skip=model.cfg.use_gauss_dca_skip,
-                    use_blosum_pca4_edge=model.cfg.use_blosum_pca4_edge,
-                    homolog_k_sub=homolog_k_sub,
-                )
+                smp = build_evo_v6_sample_for_cfg(view, model.cfg, is_training=False, dropout_cfg=DEFAULT_MODALITY_DROPOUT, homolog_k_sub=homolog_k_sub)
                 eff_l = int(smp.seq_len)
             if b_smps and (len(b_smps) >= max_batch_size or (len(b_smps) + 1) * max(cur_max_tok, eff_l) > max_tokens):
                 yield _flush()

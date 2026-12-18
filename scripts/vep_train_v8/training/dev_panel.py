@@ -22,7 +22,7 @@ from ..constants import (
     TowerKind,
 )
 from ..data.batching import collate_evo_v6_padded, collate_struct3d_batch
-from ..data.evo_features import EvoV6SampleRecord, build_evo_v6_sample_numpy
+from ..data.evo_features import EvoV6SampleRecord, build_evo_v6_sample_for_cfg
 from ..data.shards import PvvshdCorpus
 from ..data.struct3d_features import (
     DEFAULT_MODALITY_DROPOUT,
@@ -255,16 +255,7 @@ def preload_dev_panel(
                 )
             else:
                 assert isinstance(model_cfg, EvoV6Config)
-                samples.append(
-                    build_evo_v6_sample_numpy(
-                        view,
-                        is_training=False,
-                        k_neighbors=model_cfg.k_neighbors,
-                        dropout_cfg=DEFAULT_MODALITY_DROPOUT,
-                        use_gauss_dca_skip=model_cfg.use_gauss_dca_skip,
-                        use_blosum_pca4_edge=model_cfg.use_blosum_pca4_edge,
-                    )
-                )
+                samples.append(build_evo_v6_sample_for_cfg(view, model_cfg, is_training=False, dropout_cfg=DEFAULT_MODALITY_DROPOUT))
 
     return PreloadedDevPanel(
         tower_kind=tower_kind,

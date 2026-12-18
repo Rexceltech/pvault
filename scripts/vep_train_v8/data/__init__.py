@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from .evo_features import (
+    EvoV6FeatureConfig,
     EvoV6SampleRecord,
     apply_boltz_wt_gamma0_numpy,
+    build_evo_v6_sample_for_cfg,
     build_evo_v6_sample_numpy,
     build_synthetic_evo_v6_sample,
 )
@@ -51,6 +53,7 @@ from .struct3d_features import (
 __all__ = [
     "FOLD_OVERRIDE_SCHEMA_VERSION",
     "ApcMiCsrView",
+    "EvoV6FeatureConfig",
     "EvoV6SampleRecord",
     "FoldOverrideMap",
     "ModalityDropoutConfig",
@@ -66,6 +69,7 @@ __all__ = [
     "apply_symmetric_3d_edge_dropout_numpy",
     "build_evo_v6_gauss_dca_edge_features_numpy",
     "build_evo_v6_graph_numpy",
+    "build_evo_v6_sample_for_cfg",
     "build_evo_v6_sample_numpy",
     "build_struct3d_knn_graph_numpy",
     "build_struct3d_v4_sample_numpy",
