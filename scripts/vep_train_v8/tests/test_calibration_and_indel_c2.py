@@ -387,6 +387,35 @@ class TestStratifiedCalibrationAndIndelC2(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "No post-MJ 1-T fixed point"):
                 solve_s3d_mj_fixed_point_from_bases(bases_bad, lambda_mj=50.0)
 
+            # Two-root saddle-node branch test: T*_1 in (0.1, 0.5) (stable +->-) and T*_2 in (0.5, 5.0) (unstable -->+)
+            # Primary bracket [0.5, 5.0] has g(0.5) < 0 < g(5.0) and MUST fall through to grid search returning T*_1 < 0.5.
+            from ..calibration.s3d_mj_calib import _soft_nll_grad_hess_linear
+
+            rng2 = np.random.default_rng(29)
+            n_r = 256
+            y_idx = rng2.integers(0, 20, size=n_r)
+            q_two = np.full((n_r, 20), 0.25 / 20.0, dtype=np.float32)
+            q_two[np.arange(n_r), y_idx] += 0.75
+            nn_two = np.zeros((n_r, 20), dtype=np.float32)
+            nn_two[np.arange(n_r), y_idx] = 1.0
+            nn_two += rng2.normal(0.0, 0.05, size=(n_r, 20)).astype(np.float32)
+            mj_two = rng2.normal(0.0, 2.5, size=(n_r, 20)).astype(np.float32)
+            lam_two = 0.25
+            g_05 = _soft_nll_grad_hess_linear(nn_two, mj_two, lam_two * 0.5, q_two, np.ones(n_r), 1.0, inv_z_scale=2.0)[1]
+            g_50 = _soft_nll_grad_hess_linear(nn_two, mj_two, lam_two * 5.0, q_two, np.ones(n_r), 1.0, inv_z_scale=0.2)[1]
+            self.assertLess(g_05, 0.0, "Precondition: g(0.5) must be < 0 so [0.5, 5.0] brackets upward unstable crossing")
+            self.assertGreater(g_50, 0.0, "Precondition: g(5.0) must be > 0 so [0.5, 5.0] brackets upward unstable crossing")
+            bases_two = ExtractedS3dMjBases(
+                cond_nn=nn_two, cond_mj_unit=mj_two, cond_orig=nn_two, q_targets=q_two,
+                w_imp=np.ones(n_r, dtype=np.float64), w_unw=np.ones(n_r, dtype=np.float64),
+                orig_lambda_mj=(0.0, 0.0), batch0_linearity_max_abs_diff=0.0,
+                num_proteins=4, num_positions=n_r, num_homolog_sites=n_r, sampling_diagnostics={},
+            )
+            sol_two = solve_s3d_mj_fixed_point_from_bases(bases_two, lambda_mj=lam_two)
+            self.assertLess(sol_two["t_star_s3d"], 0.5, "Must select stable lower branch T*_1 < 0.5, not unstable T*_2 in (0.5, 5.0)")
+            self.assertLess(abs(sol_two["fixed_point_residual"]), 1.0e-5)
+            self.assertLess(abs(sol_two["t_hat_post_div"] - 1.0), 1.0e-5)
+
     def test_evo_skip_recalib_e34_only_preserves_5_skips_bit_exact_and_reports_hit_bounds(self) -> None:
         torch.manual_seed(321)
         evo_cfg = EvoV6Config.for_hidden_dim(

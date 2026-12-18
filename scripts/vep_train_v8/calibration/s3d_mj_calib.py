@@ -199,7 +199,7 @@ def solve_s3d_mj_fixed_point_from_bases(bases: ExtractedS3dMjBases, *, lambda_mj
 
         lo, hi = _PRIMARY_BRACKET
         g_lo, g_hi = _g_post(lo), _g_post(hi)
-        if g_lo * g_hi > 0.0:
+        if not (g_lo >= 0.0 >= g_hi):
             grid = np.geomspace(DEFAULT_MIN_TEMP, DEFAULT_MAX_TEMP, 25, dtype=np.float64)
             g_vals = [_g_post(float(t)) for t in grid]
             bracket: tuple[float, float] | None = None
