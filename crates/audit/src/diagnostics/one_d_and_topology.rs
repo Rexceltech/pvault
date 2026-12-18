@@ -1219,7 +1219,13 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     append_chain_tm_diagnostics(slice, out);
 }
 
-fn build_no_tm_in_membrane_intent_conflict_for_source(
+/// Shared single-authority constructor for `NO_TM_IN_MEMBRANE_INTENT` conflict, called inline for
+/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers with actual
+/// per-chain `topo_source` provenance (`INV-AUDIT-ADT-TRUST-7`, `INV-W8-10`,
+/// `INV-W1-PVTOPO-TM-AUTHORITY-3`). Returns `None` strictly for prokaryotic Sec/SPII lipobox
+/// lipoproteins.
+#[must_use]
+pub(super) fn build_no_tm_in_membrane_intent_conflict_for_source(
     chain_id: u32,
     zero_tm_policy: MembraneZeroTmPolicy,
     source: pvault_core::biophysics::NtermEvidenceSource,
@@ -1261,19 +1267,61 @@ fn build_no_tm_in_membrane_intent_conflict_for_source(
     }
 }
 
-/// Shared single-authority constructor for `NO_TM_IN_MEMBRANE_INTENT` conflict, called inline for
-/// monomers and deferred post-Stage-3 in `diagnostics::multimer` for multimers (`INV-AUDIT-ADT-TRUST-7`,
-/// `INV-W8-10`). Returns `None` strictly for prokaryotic Sec/SPII lipobox lipoproteins.
-#[must_use]
-pub(super) fn build_no_tm_in_membrane_intent_conflict(
+fn emit_tm_conflict_withheld_skipped(
     chain_id: u32,
-    zero_tm_policy: MembraneZeroTmPolicy,
-) -> Option<AuditConflictDto> {
-    build_no_tm_in_membrane_intent_conflict_for_source(
+    tm: u8,
+    intent: ConstructCompartmentIntent,
+    topo_source: pvault_core::biophysics::NtermEvidenceSource,
+    out: &mut DiagnosticSink,
+) {
+    // INV-W1-PVTOPO-TM-AUTHORITY-3: Never silently swallow a retained TM helix under
+    // Cytosolic/Secreted intent — emit an explicit `TOPOLOGY_CHECK_SKIPPED` witness so
+    // `no_modeled_flags` cannot misreport a withheld TM conflict as green.
+    let method_label = match topo_source {
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
+            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        }
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "legacy 1D Hessa + 3D Bayes",
+    };
+    let intent_label = match intent {
+        ConstructCompartmentIntent::Cytosolic => "Cytosolic",
+        ConstructCompartmentIntent::Secreted => "Secreted",
+        ConstructCompartmentIntent::Membrane => "Membrane",
+    };
+    out.emit_skipped_chain(
         chain_id,
-        zero_tm_policy,
-        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
-    )
+        AuditSkippedCode::TopologyCheckSkipped,
+        format!(
+            "{tm} candidate transmembrane helix/helices retained on chain, but {intent_label}-intent TM conflict was withheld because the strongest TM posterior ({method_label}) abstained or fell below the 0.50 admission floor."
+        ),
+    );
+}
+
+fn cytosolic_tm_method_clause(
+    topo_source: pvault_core::biophysics::NtermEvidenceSource,
+    strongest_tm_helix: Option<&pvault_core::biophysics::TmHelixPosterior>,
+) -> &'static str {
+    match topo_source {
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
+            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        }
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
+            let has_3d_slab = strongest_tm_helix.is_some_and(|h| {
+                h.evidence_terms.as_slice().iter().any(|t| {
+                    matches!(
+                        t.kind,
+                        pvault_core::biophysics::EvidenceTermKind::Membrane3dSlab
+                            | pvault_core::biophysics::EvidenceTermKind::AfdbMembrane3dSlab
+                    )
+                })
+            });
+            if has_3d_slab {
+                "Hessa ΔG_app + 3D membrane-slab"
+            } else {
+                "Hessa ΔG_app <= 0 kcal/mol"
+            }
+        }
+    }
 }
 
 fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
@@ -1309,34 +1357,16 @@ fn append_chain_tm_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSin
             topo_source,
             out,
         ),
-        (ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted, _)
-            if tm_posterior_blocks_conflict => {}
+        (ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted, tm)
+            if tm_posterior_blocks_conflict =>
+        {
+            emit_tm_conflict_withheld_skipped(chain.chain_id, tm, intent, topo_source, out);
+        }
         (ConstructCompartmentIntent::Cytosolic, tm) => {
-            let method_clause = match topo_source {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
-                    pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
-                }
-                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
-                    let has_3d_slab = slice
-                        .bayesian_evidence
-                        .strongest_tm_helix
-                        .as_ref()
-                        .is_some_and(|h| {
-                            h.evidence_terms.as_slice().iter().any(|t| {
-                                matches!(
-                                    t.kind,
-                                    pvault_core::biophysics::EvidenceTermKind::Membrane3dSlab
-                                        | pvault_core::biophysics::EvidenceTermKind::AfdbMembrane3dSlab
-                                )
-                            })
-                        });
-                    if has_3d_slab {
-                        "Hessa ΔG_app + 3D membrane-slab"
-                    } else {
-                        "Hessa ΔG_app <= 0 kcal/mol"
-                    }
-                }
-            };
+            let method_clause = cytosolic_tm_method_clause(
+                topo_source,
+                slice.bayesian_evidence.strongest_tm_helix.as_ref(),
+            );
             out.emit_conflict(
                 AuditConflictDto::for_chain(
                     chain.chain_id,
@@ -1514,15 +1544,22 @@ pub(crate) fn emit_host_compatibility_skipped(
 }
 
 /// Returns the 1-based cleavage end of an active Sec/SPI signal peptide (either a canonical
-/// recombinant expression leader like `pelB`/`OmpA`/`IgK`/`gp67` or a de novo predicted Sec/SPI
-/// signal peptide) on `residues` (`P1-6`).
+/// recombinant expression leader like `pelB`/`OmpA`/`IgK`/`gp67`, `PVTOPO01 v3` when loaded,
+/// or 1D `SignalP-HMM` fallback strictly when `topo_model` is `None`; `P1-6`,
+/// `INV-W1-PVTOPO-TM-AUTHORITY-3`).
 #[inline]
 #[must_use]
-fn active_secreted_sp_end(residues: &[pvault_core::types::Residue]) -> Option<u16> {
+fn active_secreted_sp_end(
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
+    residues: &[pvault_core::types::Residue],
+) -> Option<u16> {
     if let Some(hit) =
         pvault_core::biophysics::detect_canonical_expression_leader_with_core(residues)
     {
         return Some(hit.cleavage_end);
+    }
+    if let Some(model) = topo_model {
+        return crate::chain_eval::pvtopo::detect_wt_sp_end_with_pvtopo(model, residues);
     }
     pvault_core::biophysics::compute_soluble_core_crop(
         pvault_core::types::PolypeptideSlice::full_length(residues),
@@ -1533,6 +1570,7 @@ fn active_secreted_sp_end(residues: &[pvault_core::types::Residue]) -> Option<u1
 
 fn emit_single_construct_sp_deleted_conflicts(
     input: &crate::AuditCoreRequest<'_>,
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
     out: &mut DiagnosticSink,
 ) {
     if input.seeded_from_parent {
@@ -1550,14 +1588,14 @@ fn emit_single_construct_sp_deleted_conflicts(
             continue;
         };
         let seq = valid.expressed_chain.residues.as_slice();
-        let Some(sp_end) = active_secreted_sp_end(&parent.residues) else {
+        let Some(sp_end) = active_secreted_sp_end(topo_model, &parent.residues) else {
             continue;
         };
         let sp_end_usize = usize::from(sp_end);
         if seq.len() >= sp_end_usize && seq[..sp_end_usize] == parent.residues[..sp_end_usize] {
             continue;
         }
-        if active_secreted_sp_end(seq).is_some()
+        if active_secreted_sp_end(topo_model, seq).is_some()
             || crate::chain_eval::biology::detect_wt_anchored_spase_i_cleavage_block(
                 &parent.residues,
                 seq,
@@ -1582,7 +1620,11 @@ fn emit_single_construct_sp_deleted_conflicts(
     }
 }
 
-fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mut DiagnosticSink) {
+fn emit_batch_sp_deleted_conflicts(
+    input: &crate::AuditCoreRequest<'_>,
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
+    out: &mut DiagnosticSink,
+) {
     let Some(batch_seqs) = input.query.batch_construct_seqs else {
         return;
     };
@@ -1604,7 +1646,7 @@ fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mu
     let Some((ref_label, ref_residues)) = primary_parent_ref.or(primary_chain_ref) else {
         return;
     };
-    let Some(sp_end) = active_secreted_sp_end(ref_residues) else {
+    let Some(sp_end) = active_secreted_sp_end(topo_model, ref_residues) else {
         return;
     };
     let sp_end_usize = usize::from(sp_end);
@@ -1623,7 +1665,7 @@ fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mu
         {
             continue;
         }
-        if active_secreted_sp_end(&var_res).is_some()
+        if active_secreted_sp_end(topo_model, &var_res).is_some()
             || crate::chain_eval::biology::detect_wt_anchored_spase_i_cleavage_block(
                 ref_residues,
                 &var_res,
@@ -1659,17 +1701,18 @@ fn emit_batch_sp_deleted_conflicts(input: &crate::AuditCoreRequest<'_>, out: &mu
 
 /// Emits `SECRETED_SIGNAL_PEPTIDE_DELETED` under `intent == Secreted` with unified `AND`
 /// semantics across both single-construct (`parent + sequence`) and batch (`--mutations` /
-/// `construct_seqs`) modes (`P1-6`):
+/// `construct_seqs`) modes (`P1-6`, `INV-W1-PVTOPO-TM-AUTHORITY-3`):
 /// - Fires iff the reference parent carries a confirmed active Sec/SPI signal peptide (`1..=sp_end`),
 ///   the construct/variant altered or deleted `1..=sp_end`, AND the resulting sequence lacks an
 ///   active Sec/SPI signal peptide (so heterologous SP swaps like `pelB`/`OmpA` emit zero conflict).
 pub(crate) fn emit_secreted_signal_peptide_deleted_conflicts(
     input: &crate::AuditCoreRequest<'_>,
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
     out: &mut DiagnosticSink,
 ) {
     if input.query.intent != ConstructCompartmentIntent::Secreted {
         return;
     }
-    emit_single_construct_sp_deleted_conflicts(input, out);
-    emit_batch_sp_deleted_conflicts(input, out);
+    emit_single_construct_sp_deleted_conflicts(input, topo_model, out);
+    emit_batch_sp_deleted_conflicts(input, topo_model, out);
 }

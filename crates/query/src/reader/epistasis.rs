@@ -1466,11 +1466,14 @@ mod tests {
 
     #[test]
     fn test_rm43_hoisted_batch_construct_leaderboard_and_windowed_dms() -> anyhow::Result<()> {
+        const DIVERSE_TAIL: &[u8] = b"ACDEFGHIKLMNPQRSTVWY";
         let mut sto = String::from(
             "# STOCKHOLM 1.0\n#=GF ID BatchDmsTest\n#=GF AC PF90044.1\nM00 ACDEFGHIKLMNPQRSTVWY\n",
         );
         // Columns 0 and 4 (`|4 - 0| = 4 >= MIN_EPISTASIS_SEQ_SEP`) strongly co-evolve (A+F vs V+L);
-        // columns 8 and 14 vary independently so Dunn APC retains positive MI_APC(0, 4) >= 0.05.
+        // column 8 varies independently so Dunn APC retains positive MI_APC(0, 4) >= 0.05;
+        // columns 10..20 diversify across rows so Ekeberg Neff >= 6.0 (genuine clade depth,
+        // `INV-W1-CONSERVATION-NEFF-6`) while keeping 7/10 columns in the `[1, 10]` DMS window locked.
         for i in 1..22usize {
             let mut row = *b"ACDEFGHIKLMNPQRSTVWY";
             if i >= 6 {
@@ -1482,6 +1485,11 @@ mod tests {
             }
             if i % 3 == 0 {
                 row[14] = b'D';
+            }
+            if i >= 15 {
+                for (offset, slot) in row[10..18].iter_mut().enumerate() {
+                    *slot = DIVERSE_TAIL[(i * 3 + offset * 5) % DIVERSE_TAIL.len()];
+                }
             }
             let seq = std::str::from_utf8(&row)?;
             let _ = writeln!(sto, "M{i:02} {seq}");

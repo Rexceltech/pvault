@@ -195,10 +195,10 @@ pub fn create_small_test_vault(
         "#=GS A0A002.1/1-12 OS Rattus norvegicus (OX=10116)\n",
         "#=GS A0A003.1/1-12 OS Danio rerio (OX=7955)\n",
         "P12345.1/1-12 MKVLWALLVTGA\n",
-        "Q9Y263.1/1-12 MKVLWALLVTGS\n",
-        "A0A001.1/1-12 MKVLWSLLVTGA\n",
-        "A0A002.1/1-12 MKVLWALLVTGA\n",
-        "A0A003.1/1-12 MKVLWALLVTGA\n",
+        "Q9Y263.1/1-12 MKVLWAIIMTGS\n",
+        "A0A001.1/1-12 MKVLWSVVIAQA\n",
+        "A0A002.1/1-12 MKVLWDFFNYEP\n",
+        "A0A003.1/1-12 MKVLWRQQHKKD\n",
         "//\n"
     );
     let mut writer =

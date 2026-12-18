@@ -720,6 +720,11 @@ fn build_chain_evaluated_summary(
         buffer_audit: parts.buffer_audit,
         covalent_charge_input,
         membrane_zero_tm_policy,
+        topology_predictor_source: if parts.input.spine.pvtopo.is_some() {
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
+        } else {
+            pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
+        },
         mature_non_metal_non_lipobox_cys_count: 0,
         interchain_disulfide_cys_count,
         pending_unmodeled_odd_cys_secreted: None,

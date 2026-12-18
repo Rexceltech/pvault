@@ -5322,6 +5322,7 @@ fn make_req5_summary(
         buffer_audit,
         covalent_charge_input,
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
         mature_non_metal_non_lipobox_cys_count: dto.cys_count,
         interchain_disulfide_cys_count: 0,
         pending_unmodeled_odd_cys_secreted: None,

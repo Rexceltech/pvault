@@ -885,10 +885,12 @@ pub(crate) fn classify_tm_helix_3d_slab_evidence(
     Tm3dSlabEvidence::Unmodeled
 }
 
-/// Single-authority calibrated TM posterior admission predicate (`INV-W13-TM-POSTERIOR-SSOT-1`):
-/// requires finite `p_tm` & `log_odds`, rejects `ConfidentNegative` and neutral/abstained
-/// `p_tm == 0.50` under `AmbiguousAbstain` (including non-finite Hessa `ΔG_app`), and enforces
-/// `p_tm >= 0.50`.
+/// Single-authority TM posterior admission predicate (`INV-W13-TM-POSTERIOR-SSOT-1`,
+/// `INV-W1-BAYES-CALIB-SCOPE-4`): requires finite `p_tm` & `log_odds`, rejects
+/// `ConfidentNegative` and heuristic `Unlikely`, and enforces `p_tm >= 0.50` while admitting
+/// both calibrated 1D/`PVTOPO01 v3` posteriors and uncalibrated heuristic-corroborated
+/// posteriors (e.g., `MultiPassCooperative` / `Membrane3dSlab`) without conflating them with
+/// calibrated Chow tiers.
 #[inline]
 #[must_use]
 pub(crate) fn tm_helix_posterior_passes_admission(
@@ -897,9 +899,8 @@ pub(crate) fn tm_helix_posterior_passes_admission(
     post.p_tm.is_finite()
         && post.log_odds.is_finite()
         && post.tier != pvault_core::biophysics::BayesianDecisionTier::ConfidentNegative
+        && post.heuristic_verdict != pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely
         && post.p_tm >= crate::chain_eval::pvtopo::TM_HARD_CONFLICT_MIN_POSTERIOR
-        && (post.p_tm > crate::chain_eval::pvtopo::TM_HARD_CONFLICT_MIN_POSTERIOR
-            || post.tier == pvault_core::biophysics::BayesianDecisionTier::ConfidentPositive)
 }
 
 /// Classifies globular Pfam / 3D burial context for candidate TM helix `tm_idx`
@@ -1235,9 +1236,9 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors<'s>(
     pvault_core::biophysics::MembraneNTermTopology,
 ) {
     use pvault_core::biophysics::{
-        BayesianDecisionTier, DecisionCostProfile, MembraneNTermTopology, TailAnchoredPrior,
-        Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
-        TmTopologyFusionInput, fuse_tm_helix_and_loop_sidedness,
+        DecisionCostProfile, MembraneNTermTopology, TailAnchoredPrior, Tm3dSlabEvidence,
+        TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext, TmTopologyFusionInput,
+        fuse_tm_helix_and_loop_sidedness,
     };
 
     let residues = input.cargo_slice.residues();
@@ -1322,31 +1323,101 @@ pub(in crate::chain_eval) fn evaluate_chain_tm_loop_sidedness_posteriors<'s>(
     });
     let n_term_topo = if m == 0 {
         if has_sp
-            || fusion
-                .loops
-                .first()
-                .is_some_and(|l| l.tier == BayesianDecisionTier::ConfidentPositive)
+            || fusion.loops.first().is_some_and(|l| {
+                l.heuristic_verdict == pvault_core::biophysics::HeuristicDecisionVerdict::Likely
+            })
         {
             MembraneNTermTopology::LumenalOrPeriplasmicOutside
         } else {
             MembraneNTermTopology::Indeterminate
         }
     } else {
-        match fusion.loops.first().map(|l| l.tier) {
-            Some(BayesianDecisionTier::ConfidentPositive) => {
+        match fusion.loops.first().map(|l| l.heuristic_verdict) {
+            Some(pvault_core::biophysics::HeuristicDecisionVerdict::Likely) => {
                 MembraneNTermTopology::LumenalOrPeriplasmicOutside
             }
-            Some(BayesianDecisionTier::ConfidentNegative) => MembraneNTermTopology::CytosolicInside,
+            Some(pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely) => {
+                MembraneNTermTopology::CytosolicInside
+            }
             _ => MembraneNTermTopology::Indeterminate,
         }
     };
     (fusion.loops, n_term_topo)
 }
 
+/// Finite-first strongest-TM-posterior selector (`INV-W1-PVTOPO-TM-AUTHORITY-3`):
+/// prevents IEEE-754 `f32::total_cmp` (`+qNaN > 1.0`) from allowing a fail-closed `NaN`
+/// candidate to overwrite a valid finite posterior.
+#[inline]
+fn prefer_stronger_tm_posterior(
+    best: &mut Option<pvault_core::biophysics::TmHelixPosterior>,
+    cand: pvault_core::biophysics::TmHelixPosterior,
+) {
+    let replace = match best.as_ref() {
+        None => true,
+        Some(cur) => match (cand.p_tm.is_finite(), cur.p_tm.is_finite()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => cand.p_tm.total_cmp(&cur.p_tm).is_gt(),
+        },
+    };
+    if replace {
+        *best = Some(cand);
+    }
+}
+
+/// Evaluates the strongest retained [`pvault_core::biophysics::TmHelixPosterior`] directly from
+/// `PVTOPO01 v3` CRF α-TM posteriors (`alpha_tm_posteriors`) and optional `RM-177` 3D membrane-slab
+/// corroboration — ZERO legacy 1D Hessa `ΔG_app` or Pfam re-gating (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+#[must_use]
+pub(in crate::chain_eval) fn evaluate_strongest_pvtopo_tm_helix_posterior<'s>(
+    residues: &[Residue],
+    topology_spans: &[TopologySpanDto],
+    alpha_tm_posteriors: &[Option<f32>],
+    rescued_tm_spans: &[ConstructSpan1],
+    spine: &'s PrecomputedChainSpine,
+    tm_3d_cache: &mut Option<Tm3dChainEvalCache<'s>>,
+) -> Option<pvault_core::biophysics::TmHelixPosterior> {
+    use pvault_core::biophysics::{DecisionCostProfile, TmHelixPosterior};
+
+    let mut tm_spans: Vec<TopologySpanDto> = topology_spans
+        .iter()
+        .copied()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .collect();
+    if tm_spans.is_empty() {
+        return None;
+    }
+    tm_spans.sort_by_key(|s| (s.span.start_1based(), s.span.end_1based()));
+    debug_assert_eq!(
+        alpha_tm_posteriors.len(),
+        tm_spans.len(),
+        "PVTOPO01 v3 alpha_tm_posteriors must align 1:1 with sorted retained TransmembraneHelix spans"
+    );
+    let cache = Tm3dChainEvalCache::ensure_for_spans(tm_3d_cache, residues, &tm_spans, spine);
+    let mut best: Option<TmHelixPosterior> = None;
+    for (i, _) in tm_spans.iter().enumerate() {
+        let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, cache);
+        let post = match alpha_tm_posteriors.get(i).copied().flatten() {
+            Some(p_crf) => TmHelixPosterior::from_pvtopo01_v3(
+                p_crf,
+                slab_3d,
+                DecisionCostProfile::HighFpCostWarningOrCrop,
+            ),
+            None => TmHelixPosterior::from_3d_slab_only(
+                slab_3d,
+                DecisionCostProfile::HighFpCostWarningOrCrop,
+            ),
+        };
+        prefer_stronger_tm_posterior(&mut best, post);
+    }
+    best
+}
+
 /// Evaluates the strongest retained [`pvault_core::biophysics::TmHelixPosterior`] across active
 /// `TransmembraneHelix` spans in `topology_spans` (using unclamped Hessa `ΔG_app`, actual 3D
-/// lipid-belt/slab evidence, and globular domain context) for glass-box diagnostic attribution
-/// (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
+/// lipid-belt/slab evidence, and globular domain context) for legacy `--allow-no-topo` glass-box
+/// diagnostic attribution (`RM-128` Phase 2B, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
 #[must_use]
 pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior<'s>(
     residues: &[Residue],
@@ -1389,12 +1460,7 @@ pub(in crate::chain_eval) fn evaluate_strongest_retained_tm_helix_posterior<'s>(
             },
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
-        if best
-            .as_ref()
-            .is_none_or(|cur| post.p_tm.total_cmp(&cur.p_tm).is_gt())
-        {
-            best = Some(post);
-        }
+        prefer_stronger_tm_posterior(&mut best, post);
     }
     best
 }

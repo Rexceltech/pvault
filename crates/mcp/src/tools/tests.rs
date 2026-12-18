@@ -354,14 +354,23 @@ fn build_rm43_mcp_test_server() -> anyhow::Result<(
     use std::fmt::Write as _;
     use std::io::Cursor;
 
-    let mut sto = String::from(
-        "# STOCKHOLM 1.0\n#=GF ID McpBatchDms\n#=GF AC PF90045.1\nM00 ACDEFGHIKLMNPQRSTVWY\n",
+    const TAIL_ALPHA: &[u8] = b"ACDEFGHIKLMNPQRSTVWY";
+    let base_tail = "ACDEFGHIKLMNPQRSTVWY";
+    let mut sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID McpBatchDms\n#=GF AC PF90045.1\nM00 ACDEFGHIKLMNPQRSTVWY{base_tail}\n"
     );
-    for i in 1..6 {
-        let _ = writeln!(sto, "M{i:02} ACDEFGHIKLMNPQRSTVWY");
-    }
-    for i in 6..20 {
-        let _ = writeln!(sto, "M{i:02} VLDEFGHIKLMNPQRSTVWY");
+    // Keep columns 1..=20 identical (cols 1..=2 mutable, cols 3..=20 conserved) while diversifying
+    // tail columns 21..=40 so Ekeberg Neff >= 6.0 (`INV-W1-CONSERVATION-NEFF-6`).
+    for i in 1..20usize {
+        let prefix = if i < 6 {
+            "ACDEFGHIKLMNPQRSTVWY"
+        } else {
+            "VLDEFGHIKLMNPQRSTVWY"
+        };
+        let tail: String = (0..20usize)
+            .map(|k| TAIL_ALPHA[(i * 3 + k * 7) % TAIL_ALPHA.len()] as char)
+            .collect();
+        let _ = writeln!(sto, "M{i:02} {prefix}{tail}");
     }
     sto.push_str("//\n");
 
@@ -381,12 +390,13 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
 
     let (tmp, mut mcp) = build_rm43_mcp_test_server()?;
     let export_file = tmp.path().join("full_landscape.json");
+    let base_tail = "ACDEFGHIKLMNPQRSTVWY";
     let batch_128: Vec<String> = (0..128)
         .map(|i| {
             if i == 0 {
-                format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY")
+                format!("cand_{i:03}:VLDEFGHIKLMNPQRSTVWY{base_tail}")
             } else {
-                format!("cand_{i:03}:ACDEFGHIKLMNPQRSTVWY")
+                format!("cand_{i:03}:ACDEFGHIKLMNPQRSTVWY{base_tail}")
             }
         })
         .collect();
@@ -394,7 +404,7 @@ fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyh
     let uuid_id = json!("550e8400-e29b-41d4-a716-446655440000");
     let args = json!({
         "cluster": 0,
-        "sequence": "MWDEFGHIKLMNPQRSTVWY",
+        "sequence": format!("MWDEFGHIKLMNPQRSTVWY{base_tail}"),
         "host": "mammalian",
         "construct_seqs": batch_128,
         "scan_mutagenesis_span": [1, 20],

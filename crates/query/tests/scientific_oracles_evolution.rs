@@ -1764,3 +1764,163 @@ fn test_lane3_dark_oracle_3_asr_bionj_lg_gamma4_forward_simulation() {
         "Expected LG+Gamma4 root ASR Brier < 0.35, got {brier:.4}"
     );
 }
+
+fn build_and_profile_conservation(
+    name: &str,
+    rows: &[(&str, &str)],
+) -> pvault_query::reader::conservation::CladeConservationProfile {
+    use pvault_query::reader::conservation::VaultConservationExt;
+    use std::fmt::Write as _;
+
+    let mut sto = format!("# STOCKHOLM 1.0\n#=GF ID {name}\n#=GF AC PF99999.1\n");
+    for (id, seq) in rows {
+        let _ = writeln!(sto, "{id:<16} {seq}");
+    }
+    sto.push_str("//\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{name}.pvault"));
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&path).unwrap();
+    let reader = VaultReader::open(LocalMmapStorage::open(&path).unwrap()).unwrap();
+    reader
+        .compute_filtered_column_profile(ClusterId::new(0).unwrap(), None)
+        .unwrap()
+}
+
+/// Property Test #4b-1 (`INV-W1-CONSERVATION-NEFF-6`):
+/// Pure `1×` -> `10×` -> `100×` clone duplication keeps `neff == 1.0`, `neff_col == 1.0`,
+/// `smoothed_entropy_bits` and `dms_delta_e` strictly invariant, `top_residues[0] == dominant_residue`,
+/// and `is_ultraconserved() == false`.
+#[test]
+fn test_conservation_clone_duplication_invariance() {
+    use pvault_query::reader::conservation::MIN_ULTRACONSERVED_NEFF_COL;
+
+    let base_seq = "ACDEFGHIKLMNPQRSTVWY";
+    let rows_1 = [("S0".to_owned(), base_seq.to_owned())];
+    let rows_10: Vec<_> = (0..10)
+        .map(|i| (format!("C{i}"), base_seq.to_owned()))
+        .collect();
+    let rows_100: Vec<_> = (0..100)
+        .map(|i| (format!("C{i}"), base_seq.to_owned()))
+        .collect();
+    let refs_1: Vec<(&str, &str)> = rows_1
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let refs_10: Vec<(&str, &str)> = rows_10
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let refs_100: Vec<(&str, &str)> = rows_100
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+
+    let prof_1 = build_and_profile_conservation("clone_1x", &refs_1);
+    let prof_10 = build_and_profile_conservation("clone_10x", &refs_10);
+    let prof_100 = build_and_profile_conservation("clone_100x", &refs_100);
+
+    for (tag, prof) in [("1x", &prof_1), ("10x", &prof_10), ("100x", &prof_100)] {
+        assert!(
+            (prof.neff - 1.0).abs() < 1e-4,
+            "{tag} clones must have neff == 1.0, got {}",
+            prof.neff
+        );
+        for (c, col) in prof.columns.iter().enumerate() {
+            assert!(
+                (col.neff_col - 1.0).abs() < 1e-4,
+                "{tag} col {c} must have neff_col == 1.0, got {}",
+                col.neff_col
+            );
+            assert!(
+                !col.is_ultraconserved(),
+                "{tag} clones (neff_col={}) must NEVER be flagged ultraconserved (floor={MIN_ULTRACONSERVED_NEFF_COL})",
+                col.neff_col
+            );
+            assert_eq!(
+                col.top_residues[0].residue, col.dominant_residue,
+                "{tag} col {c} top_residues[0] contradicted dominant_residue"
+            );
+        }
+    }
+    for c in 0..prof_1.columns.len() {
+        assert!(
+            (prof_1.columns[c].smoothed_entropy_bits - prof_10.columns[c].smoothed_entropy_bits)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (prof_1.columns[c].smoothed_entropy_bits - prof_100.columns[c].smoothed_entropy_bits)
+                .abs()
+                < 1e-4
+        );
+        for a in 0..20 {
+            assert!(
+                (prof_1.columns[c].dms_delta_e[a] - prof_100.columns[c].dms_delta_e[a]).abs()
+                    < 1e-4
+            );
+        }
+    }
+}
+
+/// Property Test #4b-2 (`INV-W1-CONSERVATION-NEFF-6`):
+/// Paralog-burst majority hijacking resistance: weighted `top_residues[0]` follows Ekeberg
+/// `dominant_residue` rather than raw clone counts, and paralog-only gapped columns stay at
+/// `neff_col ~= 1.0` (neither ultraconserved nor evolutionary impossibility).
+#[test]
+fn test_conservation_paralog_burst_weighted_logo_and_neff_col() {
+    use pvault_query::reader::conservation::is_single_query_evolutionary_impossibility;
+
+    let diverse_seqs = [
+        "WDEFGHIKLMNPQRSTVWY-",
+        "WMNPQRSTVWYDEFGHIKL-",
+        "WYVTSRQPNMLKIHGFEDC-",
+        "WIKLMNPQRSTVWYDEFGH-",
+        "WQRSTVWYDEFGHIKLMNP-",
+        "WGHIKLMNPQRSTVWYDEF-",
+    ];
+    let clone_seq = "ACCCCCCCCCCCCCCCCCCK";
+    let mut mixed_rows: Vec<(String, String)> = diverse_seqs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (format!("DIV{i}"), (*s).to_owned()))
+        .collect();
+    for i in 0..50 {
+        mixed_rows.push((format!("BURST{i}"), clone_seq.to_owned()));
+    }
+    let mixed_refs: Vec<(&str, &str)> = mixed_rows
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let prof_mixed = build_and_profile_conservation("paralog_burst", &mixed_refs);
+    assert!(
+        (prof_mixed.neff - 7.0).abs() < 0.05,
+        "Expected neff ~= 7.0 (6 diverse + 1 burst cluster), got {}",
+        prof_mixed.neff
+    );
+    let col0 = &prof_mixed.columns[0];
+    assert_eq!(col0.dominant_residue, Residue::W);
+    assert_eq!(
+        col0.top_residues[0].residue,
+        Residue::W,
+        "top_residues[0] must follow weighted aa_frequencies (W), not raw clone count (A)"
+    );
+    assert_eq!(col0.top_residues[1].residue, Residue::A);
+    assert!(col0.top_residues[0].count > col0.top_residues[1].count);
+
+    let col19 = &prof_mixed.columns[19];
+    assert!(
+        (col19.neff_col - 1.0).abs() < 0.05,
+        "Paralog-only column 19 must have neff_col ~= 1.0, got {}",
+        col19.neff_col
+    );
+    assert!(
+        !col19.is_ultraconserved(),
+        "Paralog-only column 19 (neff_col ~= 1.0) must NEVER be ultraconserved"
+    );
+    assert!(
+        !is_single_query_evolutionary_impossibility(col19, 100.0, Residue::D),
+        "Paralog-only column with neff_col ~= 1.0 must not fire evolutionary impossibility"
+    );
+}

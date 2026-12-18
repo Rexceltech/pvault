@@ -73,7 +73,15 @@ fn cyp3a4_marginal_internal_helix_inside_pf00067_pruned_while_n_anchor_and_gpcr_
         },
         DecisionCostProfile::HighFpCostWarningOrCrop,
     );
-    assert_eq!(post_internal.tier, BayesianDecisionTier::ConfidentNegative);
+    assert_eq!(
+        post_internal.calibrated,
+        pvault_core::biophysics::CalibratedPosterior::Abstained
+    );
+    assert_eq!(post_internal.tier, BayesianDecisionTier::AmbiguousAbstain);
+    assert_eq!(
+        post_internal.heuristic_verdict,
+        pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely
+    );
 
     // Multi-pass 7TM GPCR Pfam (`PF00001` with >=2 strong TMs inside) MUST NOT be labeled globular
     let pdom_gpcr = PreDomakPdomResult {
@@ -153,8 +161,19 @@ fn loop_sidedness_bp_rescues_polar_tm7_and_avoids_suppressed_sp_lumenal_bias() {
     );
     assert_eq!(n_topo, MembraneNTermTopology::LumenalOrPeriplasmicOutside);
     assert_eq!(loops.len(), 8);
-    assert_eq!(loops[0].tier, BayesianDecisionTier::ConfidentPositive);
-    assert_eq!(loops[7].tier, BayesianDecisionTier::ConfidentNegative);
+    assert_eq!(
+        loops[0].calibrated,
+        pvault_core::biophysics::CalibratedPosterior::Abstained
+    );
+    assert_eq!(loops[0].tier, BayesianDecisionTier::AmbiguousAbstain);
+    assert_eq!(
+        loops[0].heuristic_verdict,
+        pvault_core::biophysics::HeuristicDecisionVerdict::Likely
+    );
+    assert_eq!(
+        loops[7].heuristic_verdict,
+        pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely
+    );
 
     // SuppressedCytoplasmic SP with 0 TMs must inject exact `sp_posterior = 0.0` (not `0.20`)
     let igk_like: Vec<Residue> =

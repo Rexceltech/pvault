@@ -640,9 +640,14 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     #[serde(skip)]
     pub metal_coordinated_residues: Vec<Pos1<S>>,
     /// Unmatched non-metal cysteine pairs on finite `> 2.20 Å` experimental templates falling inside
-    /// the monotone cryo-EM disulfide twilight-zone envelope (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
-    #[serde(skip)]
+    /// the monotone cryo-EM disulfide twilight-zone envelope (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`,
+    /// `INV-W1-CYS-SE3-WIRE-5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_cryoem_disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
+    /// Exact untruncated count of cysteines abstained inside `ambiguous_cryoem_disulfide_pairs`
+    /// (`2 * pairs_before_truncation`; `INV-W1-CYS-SE3-WIRE-5`).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub ambiguous_cryoem_disulfide_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -675,6 +680,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
             ambiguous_cryoem_disulfide_pairs: Vec::new(),
+            ambiguous_cryoem_disulfide_cysteines_count: 0,
             protected_interface_residues_count: 0,
             structure_accession: None,
         }
@@ -729,7 +735,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             .into_iter()
             .filter_map(&mut map_pos)
             .collect();
-        let ambiguous_cryoem_disulfide_pairs = self
+        let ambiguous_cryoem_disulfide_pairs: Vec<DisulfideCysPairDto<_>> = self
             .ambiguous_cryoem_disulfide_pairs
             .into_iter()
             .filter_map(|d| {
@@ -744,6 +750,9 @@ impl<S> SpatialConservationSummaryDto<S> {
                 })
             })
             .collect();
+        let ambiguous_cryoem_disulfide_cysteines_count =
+            u16::try_from(ambiguous_cryoem_disulfide_pairs.len().saturating_mul(2))
+                .unwrap_or(u16::MAX);
         SpatialConservationSummaryDto {
             morans_i_8a: self.morans_i_8a,
             spatial_tier: self.spatial_tier,
@@ -762,6 +771,8 @@ impl<S> SpatialConservationSummaryDto<S> {
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,
             ambiguous_cryoem_disulfide_pairs,
+            ambiguous_cryoem_disulfide_cysteines_count: ambiguous_cryoem_disulfide_cysteines_count
+                .max(self.ambiguous_cryoem_disulfide_cysteines_count),
             protected_interface_residues_count: self.protected_interface_residues_count,
             structure_accession: self.structure_accession,
         }

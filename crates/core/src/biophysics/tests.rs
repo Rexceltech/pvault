@@ -3319,3 +3319,203 @@ fn test_wave7_blocked_protease_target_core_and_ubq_cterm_gg() {
         ))
     );
 }
+
+/// Property Test #6 (`INV-W1-BAYES-CALIB-SCOPE-4` & `INV-S1A-BAYES-ADDITIVITY-MONOTONICITY-3`):
+/// Any `TmHelixPosterior` (or `LoopSidednessPosterior`) containing an uncalibrated heuristic term
+/// (`Membrane3dSlab`, `AfdbMembrane3dSlab`, `GlobularDomainPrior`, `MultiPassCooperative`,
+/// `TailAnchoredPrior`) NEVER emits `CalibratedPosterior::Calibrated` and NEVER projects
+/// `posterior_probability: Some(...)`. Also verifies full partial-order monotonicity across all
+/// `(TmHelixDomainContext, Tm3dSlabEvidence)` disproof transitions with zero 3D double-counting.
+mod bayesian_calibration_scope_property_tests {
+    use super::super::bayesian::{
+        BayesianDecisionTier, CalibratedPosterior, DecisionCostProfile, HeuristicDecisionVerdict,
+        LoopEvidenceInput, PVTOPO01_EVIDENCE_SOURCE, TailAnchoredPrior, Tm3dSlabEvidence,
+        TmHelixDomainContext, TmHelixEvidenceInput, TmHelixPosterior, TmInsertionContext,
+        TmTopologyFusionInput, fuse_single_tm_helix_posterior, fuse_tm_helix_and_loop_sidedness,
+        project_tm_helix_diagnostic_evidence,
+    };
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn proptest_uncalibrated_heuristic_terms_always_abstain_calibration_and_preserve_partial_order(
+            dg in -8.0_f32..=8.0_f32,
+            dom_idx in 0u8..4,
+            slab_idx in 0u8..4,
+            ins_idx in 0u8..2,
+            cost_idx in 0u8..2,
+            type4 in any::<bool>(),
+        ) {
+            let domain_context = match dom_idx {
+                0 => TmHelixDomainContext::None,
+                1 => TmHelixDomainContext::InsideGlobularPfam,
+                2 => TmHelixDomainContext::Inside3dGlobularFold,
+                _ => TmHelixDomainContext::InsidePfamAnd3dGlobular,
+            };
+            let slab_3d = match slab_idx {
+                0 => Tm3dSlabEvidence::Unmodeled,
+                1 => Tm3dSlabEvidence::CorroboratedByBundleSlab,
+                2 => Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab,
+                _ => Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+            };
+            let insertion_context = if ins_idx == 0 {
+                TmInsertionContext::Standalone
+            } else {
+                TmInsertionContext::MultiPassCooperative
+            };
+            let cost_profile = if cost_idx == 0 {
+                DecisionCostProfile::HighFpCostWarningOrCrop
+            } else {
+                DecisionCostProfile::LowCostInfoHint
+            };
+
+            let input = TmHelixEvidenceInput {
+                hessa_dg_kcal: dg,
+                domain_context,
+                slab_3d,
+                insertion_context,
+            };
+            let post = fuse_single_tm_helix_posterior(input, cost_profile);
+            let wire = project_tm_helix_diagnostic_evidence(&post);
+            let has_heuristic = post
+                .evidence_terms
+                .as_slice()
+                .iter()
+                .any(|t| t.kind.is_uncalibrated_heuristic());
+
+            prop_assert!(
+                (post.evidence_terms.sum_log_odds() - post.log_odds).abs() <= 1e-4,
+                "Additivity violation: sum={} vs log_odds={}",
+                post.evidence_terms.sum_log_odds(),
+                post.log_odds
+            );
+
+            if has_heuristic {
+                prop_assert_eq!(post.calibrated, CalibratedPosterior::Abstained);
+                prop_assert_eq!(post.tier, BayesianDecisionTier::AmbiguousAbstain);
+                prop_assert!(
+                    wire.posterior_probability.is_none(),
+                    "Uncalibrated heuristic TM helix leaked posterior_probability={:?}",
+                    wire.posterior_probability
+                );
+            } else {
+                let is_cal = matches!(post.calibrated, CalibratedPosterior::Calibrated { .. });
+                prop_assert!(is_cal);
+                prop_assert!(wire.posterior_probability.is_some());
+            }
+
+            // Loop sidedness BP must also abstain calibration whenever any helix or Type-IV prior
+            // is heuristic.
+            let fused = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+                helices: &[input],
+                loops: &[LoopEvidenceInput::default(), LoopEvidenceInput::default()],
+                sp_posterior: 0.10,
+                tail_anchored_prior: if type4 {
+                    TailAnchoredPrior::TypeIvTailAnchor
+                } else {
+                    TailAnchoredPrior::None
+                },
+                cost_profile,
+            });
+            if has_heuristic || type4 {
+                for lp in &fused.loops {
+                    prop_assert_eq!(lp.calibrated, CalibratedPosterior::Abstained);
+                    prop_assert_eq!(lp.tier, BayesianDecisionTier::AmbiguousAbstain);
+                }
+            }
+
+            // Full partial-order monotonicity across `(TmHelixDomainContext, Tm3dSlabEvidence)`
+            // disproof transitions + zero 3D globular double-count.
+            let eval = |d: TmHelixDomainContext, s: Tm3dSlabEvidence| {
+                fuse_single_tm_helix_posterior(
+                    TmHelixEvidenceInput {
+                        hessa_dg_kcal: dg,
+                        domain_context: d,
+                        slab_3d: s,
+                        insertion_context,
+                    },
+                    cost_profile,
+                )
+            };
+            let n_u = eval(TmHelixDomainContext::None, Tm3dSlabEvidence::Unmodeled);
+            let n_d = eval(TmHelixDomainContext::None, Tm3dSlabEvidence::DisprovedSolubleNonSlab);
+            let p_u = eval(TmHelixDomainContext::InsideGlobularPfam, Tm3dSlabEvidence::Unmodeled);
+            let p_d = eval(TmHelixDomainContext::InsideGlobularPfam, Tm3dSlabEvidence::DisprovedSolubleNonSlab);
+            let g_u = eval(TmHelixDomainContext::Inside3dGlobularFold, Tm3dSlabEvidence::Unmodeled);
+            let g_d = eval(TmHelixDomainContext::Inside3dGlobularFold, Tm3dSlabEvidence::DisprovedSolubleNonSlab);
+            let b_u = eval(TmHelixDomainContext::InsidePfamAnd3dGlobular, Tm3dSlabEvidence::Unmodeled);
+            let b_d = eval(TmHelixDomainContext::InsidePfamAnd3dGlobular, Tm3dSlabEvidence::DisprovedSolubleNonSlab);
+
+            // Lattice monotonicity: adding any disproof never increases log_odds or p_tm.
+            for (weaker, stronger) in [
+                (n_u, n_d), (n_u, p_u), (n_u, g_u),
+                (p_u, p_d), (p_u, b_u),
+                (g_u, g_d), (g_u, b_u),
+                (n_d, p_d), (n_d, g_d),
+                (p_d, b_d), (g_d, b_d),
+                (b_u, b_d),
+            ] {
+                prop_assert!(
+                    stronger.log_odds <= weaker.log_odds + 1e-5,
+                    "Monotonicity violation: stronger {} > weaker {}",
+                    stronger.log_odds,
+                    weaker.log_odds
+                );
+                prop_assert!(stronger.p_tm <= weaker.p_tm + 1e-6);
+            }
+            // Zero 3D double-count: adding DisprovedSolubleNonSlab on top of 3D globular fold is a no-op.
+            prop_assert!((g_d.log_odds - g_u.log_odds).abs() <= 1e-5);
+            prop_assert!((b_d.log_odds - b_u.log_odds).abs() <= 1e-5);
+            prop_assert!((p_d.log_odds - b_d.log_odds).abs() <= 1e-5);
+        }
+
+        #[test]
+        fn proptest_pvtopo01_v3_tm_posterior_calibration_and_fail_closed_3d_slab(
+            p_crf in 0.0_f32..=1.0_f32,
+            slab_idx in 0u8..4,
+        ) {
+            let slab = match slab_idx {
+                0 => Tm3dSlabEvidence::Unmodeled,
+                1 => Tm3dSlabEvidence::CorroboratedByBundleSlab,
+                2 => Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab,
+                _ => Tm3dSlabEvidence::DisprovedSolubleNonSlab,
+            };
+            let post = TmHelixPosterior::from_pvtopo01_v3(
+                p_crf,
+                slab,
+                DecisionCostProfile::HighFpCostWarningOrCrop,
+            );
+            prop_assert!(post.is_pvtopo01_v3());
+            let wire = project_tm_helix_diagnostic_evidence(&post);
+            prop_assert_eq!(wire.evidence_terms[0].source.as_str(), PVTOPO01_EVIDENCE_SOURCE);
+            if slab.is_corroborated() {
+                prop_assert_eq!(post.calibrated, CalibratedPosterior::Abstained);
+                prop_assert_eq!(post.tier, BayesianDecisionTier::AmbiguousAbstain);
+                prop_assert!(wire.posterior_probability.is_none());
+            } else {
+                let is_cal = matches!(post.calibrated, CalibratedPosterior::Calibrated { .. });
+                prop_assert!(is_cal);
+                let p_wire = wire.posterior_probability.expect("pure PVTOPO01 v3 exposed");
+                prop_assert!((p_wire - p_crf).abs() <= 1e-3);
+            }
+
+            // Fail-closed contract on uncorroborated `from_3d_slab_only`.
+            let slab_only = TmHelixPosterior::from_3d_slab_only(
+                slab,
+                DecisionCostProfile::HighFpCostWarningOrCrop,
+            );
+            prop_assert_eq!(slab_only.calibrated, CalibratedPosterior::Abstained);
+            prop_assert_eq!(slab_only.tier, BayesianDecisionTier::AmbiguousAbstain);
+            if slab.is_corroborated() {
+                prop_assert!(slab_only.p_tm.is_finite() && slab_only.p_tm > 0.80);
+                prop_assert_eq!(slab_only.heuristic_verdict, HeuristicDecisionVerdict::Likely);
+            } else {
+                prop_assert!(slab_only.p_tm.is_nan() && slab_only.log_odds.is_nan());
+                prop_assert_eq!(slab_only.heuristic_verdict, HeuristicDecisionVerdict::Indeterminate);
+            }
+            prop_assert!(project_tm_helix_diagnostic_evidence(&slab_only).posterior_probability.is_none());
+        }
+    }
+}

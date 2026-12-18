@@ -86,6 +86,7 @@ pub(super) struct CysAuditOutcome {
     pub(super) metal_coordinated_cysteines_count: u16,
     pub(super) metal_coordinated_residues: Vec<ModelAtomPos1>,
     pub(super) ambiguous_cryoem_disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
+    pub(super) ambiguous_cryoem_disulfide_cysteines_count: u16,
 }
 
 impl CysAuditOutcome {
@@ -101,6 +102,7 @@ impl CysAuditOutcome {
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
             ambiguous_cryoem_disulfide_pairs: Vec::new(),
+            ambiguous_cryoem_disulfide_cysteines_count: 0,
         }
     }
 }
@@ -832,14 +834,18 @@ pub(super) fn audit_3d_cysteines(
         };
     }
 
-    // Post-matching cryo-EM twilight-zone disulfide abstention (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`):
-    // strictly on remaining unmatched non-metal cysteines outside `disulfide_register_untrusted_mask`.
-    let (ambiguous_cryoem_disulfide_pairs, twilight_abstained_mask) =
+    // Post-matching cryo-EM twilight-zone disulfide abstention (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`,
+    // `INV-W1-CYS-SE3-WIRE-5`): strictly on remaining unmatched non-metal cysteines outside
+    // `disulfide_register_untrusted_mask`. Preserve exact untruncated count ahead of wire cap.
+    let (mut ambiguous_cryoem_disulfide_pairs, twilight_abstained_mask) =
         super::disulfide_geom::pair_cryoem_twilight_disulfides(
             input,
             &cys_entries,
             &per_residue_state,
         );
+    let ambiguous_cryoem_disulfide_cysteines_count =
+        u16::try_from(ambiguous_cryoem_disulfide_pairs.len().saturating_mul(2)).unwrap_or(u16::MAX);
+    ambiguous_cryoem_disulfide_pairs.truncate(max_reported);
 
     // Step 4: Classify remaining unassigned cysteines into ExposedFreeThiol vs. BuriedFreeThiol,
     // abstaining on register-untrusted Cys, their candidate partners, and cryo-EM twilight pairs.
@@ -867,6 +873,7 @@ pub(super) fn audit_3d_cysteines(
         metal_coordinated_cysteines_count: out.metal_cys_count,
         metal_coordinated_residues,
         ambiguous_cryoem_disulfide_pairs,
+        ambiguous_cryoem_disulfide_cysteines_count,
     }
 }
 

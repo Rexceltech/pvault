@@ -564,7 +564,7 @@ fn collect_neighbor_sg_occluders(
     clippy::cast_precision_loss,
     reason = "exposed_pts <= 92 and SHRAKE_RUPLEY_POINT_COUNT == 92 are exact in IEEE-754 f32 mantissa"
 )]
-pub(super) fn compute_cys_sg_sasa_a2(
+pub(crate) fn compute_cys_sg_sasa_a2(
     input: &HseSapInput<'_>,
     seq: &[Residue],
     chi_frame: &AnchoredTorsionFrame,
@@ -639,13 +639,21 @@ pub(super) fn compute_cys_sg_sasa_a2(
         collect_neighbor_sg_occluders(input, seq, chi_frame, query, 0..len, &mut occluders);
     }
 
+    // Rotate Fibonacci quadrature points into the cysteine's local orthonormal (N, CA, C) frame
+    // for exact SE(3) translational & rotational invariance (`INV-W1-CYS-SE3-WIRE-5`).
+    let [e1, e2, e3] = super::shrake_rupley::backbone_local_frame(self_bb);
     let unit_pts = shrake_rupley_unit_points();
     let mut exposed_pts = 0u32;
     for &u in unit_pts {
+        let dir = [
+            e1[0].mul_add(u[0], e2[0].mul_add(u[1], e3[0] * u[2])),
+            e1[1].mul_add(u[0], e2[1].mul_add(u[1], e3[1] * u[2])),
+            e1[2].mul_add(u[0], e2[2].mul_add(u[1], e3[2] * u[2])),
+        ];
         let p = [
-            SG_TEST_SPHERE_RADIUS_A.mul_add(u[0], sg[0]),
-            SG_TEST_SPHERE_RADIUS_A.mul_add(u[1], sg[1]),
-            SG_TEST_SPHERE_RADIUS_A.mul_add(u[2], sg[2]),
+            SG_TEST_SPHERE_RADIUS_A.mul_add(dir[0], sg[0]),
+            SG_TEST_SPHERE_RADIUS_A.mul_add(dir[1], sg[1]),
+            SG_TEST_SPHERE_RADIUS_A.mul_add(dir[2], sg[2]),
         ];
         let buried = occluders
             .iter()

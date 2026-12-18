@@ -101,8 +101,28 @@ pub enum EvidenceTermKind {
     /// Auxiliary AFDB 3D membrane-bundle slab / lipid-belt corroboration outside the primary
     /// experimental template (`A9 #1`, e.g., `CYP3A4 P08684` `1TQN_A` unmodeled `1..27`).
     AfdbMembrane3dSlab = 24,
-    /// Pre-calibrated `PVTOPO01 v3` neural CRF marginal log-odds (`INV-PVTOPO-NTERM-SSOT`).
+    /// Pre-calibrated `PVTOPO01 v3` neural CRF N-terminal marginal log-odds (`INV-PVTOPO-NTERM-SSOT`).
     Pvtopo01V3Crf = 25,
+    /// Pre-calibrated `PVTOPO01 v3` neural CRF α-TM marginal log-odds (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    Pvtopo01V3TmHelix = 26,
+}
+
+impl EvidenceTermKind {
+    /// Returns `true` iff this term is an uncalibrated engineering heuristic LLR not covered by
+    /// the pure-1D `TmHelix` (`OOF_ECE = 0.059407`) or `PVTOPO01 v3` CRF calibration envelopes
+    /// (`INV-W1-BAYES-CALIB-SCOPE-4`).
+    #[inline]
+    #[must_use]
+    pub const fn is_uncalibrated_heuristic(self) -> bool {
+        matches!(
+            self,
+            Self::GlobularDomainPrior
+                | Self::Membrane3dSlab
+                | Self::AfdbMembrane3dSlab
+                | Self::MultiPassCooperative
+                | Self::TailAnchoredPrior
+        )
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<EvidenceTermKind>() == 1);
@@ -365,6 +385,56 @@ impl CalibratedPosterior {
     }
 }
 
+/// Closed 1-byte uncalibrated operational heuristic classification strictly decoupled from
+/// empirically calibrated Chow (1970) [`BayesianDecisionTier`] (`size_of == 1`,
+/// `size_of::<Option<Self>>() == 1`, `INV-BAYES-CALIB-SSOT-FAILCLOSED`, `INV-W1-BAYES-CALIB-SCOPE-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HeuristicDecisionVerdict {
+    /// Heuristic score `sigma(log_odds) <= 0.20` (operational suppression / negative signal).
+    Unlikely = 1,
+    /// Heuristic score in `(0.20, pos_min)` or non-finite input (operational abstention).
+    #[default]
+    Indeterminate = 2,
+    /// Heuristic score `sigma(log_odds) >= pos_min` (operational support / positive signal).
+    Likely = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<HeuristicDecisionVerdict>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HeuristicDecisionVerdict>>() == 1);
+
+/// Classifies a finite operational log-odds value into [`HeuristicDecisionVerdict`] using the
+/// operational cutoffs for `profile`, failing closed to [`HeuristicDecisionVerdict::Indeterminate`]
+/// when `force_indeterminate` is `true` or `raw` is non-finite.
+#[inline]
+#[must_use]
+pub fn classify_heuristic_decision_verdict(
+    raw: RawLogOdds,
+    profile: DecisionCostProfile,
+    force_indeterminate: bool,
+) -> HeuristicDecisionVerdict {
+    if force_indeterminate || !raw.is_finite() {
+        return HeuristicDecisionVerdict::Indeterminate;
+    }
+    let prob = raw.uncalibrated_probability();
+    if !prob.is_finite() {
+        return HeuristicDecisionVerdict::Indeterminate;
+    }
+    let pos_min = match profile {
+        DecisionCostProfile::HighFpCostWarningOrCrop => CHOW_HIGH_FP_POSITIVE_MIN_F64,
+        DecisionCostProfile::LowCostInfoHint => CHOW_LOW_COST_INFO_POSITIVE_MIN_F64,
+    };
+    if prob >= pos_min {
+        HeuristicDecisionVerdict::Likely
+    } else if prob <= CHOW_CONFIDENT_NEGATIVE_MAX_F64 {
+        HeuristicDecisionVerdict::Unlikely
+    } else {
+        HeuristicDecisionVerdict::Indeterminate
+    }
+}
+
 /// Closed 1-byte N-terminal topology & signal-peptide predictor provenance (`size_of == 1`,
 /// `Option<Self> == 1`, `INV-PVTOPO-NTERM-SSOT`).
 #[repr(u8)]
@@ -372,7 +442,7 @@ impl CalibratedPosterior {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NtermEvidenceSource {
-    /// Classical 1D `SignalP-HMM` + damped Hessa `TM1` 3-class softmax model (`T = 1.098213`).
+    /// Classical 1D `SignalP-HMM` 3-class softmax model (`T = 1.0`, `OOF_ECE = 0.010389`).
     #[default]
     SignalpHmm = 1,
     /// Temperature-calibrated `PVTOPO01 v3` neural CRF (`T = 1.0`, independent marginals).
@@ -649,13 +719,144 @@ pub struct TmTopologyFusionInput<'a> {
     pub cost_profile: DecisionCostProfile,
 }
 
-/// Per-helix Bayesian posterior emitted by [`fuse_single_tm_helix_posterior`].
+/// Per-helix posterior emitted by [`fuse_single_tm_helix_posterior`],
+/// [`TmHelixPosterior::from_pvtopo01_v3`], or [`TmHelixPosterior::from_3d_slab_only`].
+///
+/// Strictly enforces `INV-W1-BAYES-CALIB-SCOPE-4`: whenever any uncalibrated heuristic term
+/// (`GlobularDomainPrior`, `Membrane3dSlab`, `AfdbMembrane3dSlab`, `MultiPassCooperative`,
+/// `TailAnchoredPrior`) is active or inputs are non-finite, `calibrated` is
+/// [`CalibratedPosterior::Abstained`] and `tier` is [`BayesianDecisionTier::AmbiguousAbstain`],
+/// while operational heuristic decisions are carried explicitly in `heuristic_verdict`.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TmHelixPosterior {
     pub p_tm: f32,
     pub log_odds: f32,
+    pub calibrated: CalibratedPosterior,
     pub tier: BayesianDecisionTier,
+    pub heuristic_verdict: HeuristicDecisionVerdict,
     pub evidence_terms: EvidenceTrail,
+}
+
+impl TmHelixPosterior {
+    /// Returns `true` iff this posterior carries `PVTOPO01 v3` CRF α-TM evidence.
+    #[inline]
+    #[must_use]
+    pub fn is_pvtopo01_v3(&self) -> bool {
+        self.evidence_terms
+            .as_slice()
+            .iter()
+            .any(|t| t.kind == EvidenceTermKind::Pvtopo01V3TmHelix)
+    }
+
+    /// Fail-closed abstained sentinel for corrupted / non-finite / uncorroborated inputs.
+    #[inline]
+    #[must_use]
+    pub const fn fail_closed_abstained(evidence_terms: EvidenceTrail) -> Self {
+        Self {
+            p_tm: f32::NAN,
+            log_odds: f32::NAN,
+            calibrated: CalibratedPosterior::Abstained,
+            tier: BayesianDecisionTier::AmbiguousAbstain,
+            heuristic_verdict: HeuristicDecisionVerdict::Indeterminate,
+            evidence_terms,
+        }
+    }
+
+    /// Constructs a TM-helix posterior directly from a temperature-calibrated (`T = 1.0`)
+    /// `PVTOPO01 v3` CRF α-TM marginal probability `p_crf` in `[0.0, 1.0]`, optionally combined
+    /// with 3D membrane-bundle slab corroboration (`INV-W1-PVTOPO-TM-AUTHORITY-3`,
+    /// `INV-W1-BAYES-CALIB-SCOPE-4`).
+    #[must_use]
+    pub fn from_pvtopo01_v3(
+        p_crf: f32,
+        slab_3d: Tm3dSlabEvidence,
+        cost_profile: DecisionCostProfile,
+    ) -> Self {
+        if !p_crf.is_finite() || !(0.0..=1.0).contains(&p_crf) {
+            return Self::fail_closed_abstained(EvidenceTrail::new());
+        }
+        let p_f64 = f64::from(p_crf);
+        let l_crf = logit_bernoulli_f64(p_f64);
+        let mut trail = EvidenceTrail::new();
+        trail.push(EvidenceTermKind::Pvtopo01V3TmHelix, l_crf);
+        let mut log_odds = l_crf;
+
+        let slab_corroborated = match slab_3d {
+            Tm3dSlabEvidence::CorroboratedByBundleSlab => {
+                trail.push(
+                    EvidenceTermKind::Membrane3dSlab,
+                    TM_3D_SLAB_CORROBORATED_LLR,
+                );
+                log_odds += TM_3D_SLAB_CORROBORATED_LLR;
+                true
+            }
+            Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab => {
+                trail.push(
+                    EvidenceTermKind::AfdbMembrane3dSlab,
+                    TM_3D_SLAB_CORROBORATED_LLR,
+                );
+                log_odds += TM_3D_SLAB_CORROBORATED_LLR;
+                true
+            }
+            Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => false,
+        };
+
+        let raw_llr = RawLogOdds::new(log_odds);
+        if slab_corroborated {
+            Self {
+                p_tm: cast_f64_to_f32_prob(raw_llr.uncalibrated_probability()),
+                log_odds: cast_f64_to_f32_llr(log_odds),
+                calibrated: CalibratedPosterior::Abstained,
+                tier: BayesianDecisionTier::AmbiguousAbstain,
+                heuristic_verdict: classify_heuristic_decision_verdict(
+                    raw_llr,
+                    cost_profile,
+                    false,
+                ),
+                evidence_terms: trail,
+            }
+        } else {
+            let calibrated = CalibratedPosterior::from_precalibrated_prob(p_f64, false);
+            let tier = classify_decision_tier(calibrated, cost_profile);
+            let heuristic_verdict =
+                classify_heuristic_decision_verdict(raw_llr, cost_profile, false);
+            Self {
+                p_tm: calibrated
+                    .probability()
+                    .map_or(f32::NAN, cast_f64_to_f32_prob),
+                log_odds: cast_f64_to_f32_llr(log_odds),
+                calibrated,
+                tier,
+                heuristic_verdict,
+                evidence_terms: trail,
+            }
+        }
+    }
+
+    /// Constructs a heuristic-only TM-helix posterior for an `RM-177` 3D membrane-bundle slab
+    /// span with zero overlapping `PVTOPO01 v3` α-TM prediction (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    /// Fails closed (`NaN` / `Abstained` / `Indeterminate`) whenever `!slab_3d.is_corroborated()`.
+    #[must_use]
+    pub fn from_3d_slab_only(slab_3d: Tm3dSlabEvidence, cost_profile: DecisionCostProfile) -> Self {
+        let kind = match slab_3d {
+            Tm3dSlabEvidence::CorroboratedByBundleSlab => EvidenceTermKind::Membrane3dSlab,
+            Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab => EvidenceTermKind::AfdbMembrane3dSlab,
+            Tm3dSlabEvidence::Unmodeled | Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
+                return Self::fail_closed_abstained(EvidenceTrail::new());
+            }
+        };
+        let mut trail = EvidenceTrail::new();
+        trail.push(kind, TM_3D_SLAB_CORROBORATED_LLR);
+        let raw_llr = RawLogOdds::new(TM_3D_SLAB_CORROBORATED_LLR);
+        Self {
+            p_tm: cast_f64_to_f32_prob(raw_llr.uncalibrated_probability()),
+            log_odds: cast_f64_to_f32_llr(TM_3D_SLAB_CORROBORATED_LLR),
+            calibrated: CalibratedPosterior::Abstained,
+            tier: BayesianDecisionTier::AmbiguousAbstain,
+            heuristic_verdict: classify_heuristic_decision_verdict(raw_llr, cost_profile, false),
+            evidence_terms: trail,
+        }
+    }
 }
 
 /// Per-loop lumenal/extracellular sidedness posterior emitted by
@@ -664,7 +865,9 @@ pub struct TmHelixPosterior {
 pub struct LoopSidednessPosterior {
     pub p_lumenal: f32,
     pub log_odds: f32,
+    pub calibrated: CalibratedPosterior,
     pub tier: BayesianDecisionTier,
+    pub heuristic_verdict: HeuristicDecisionVerdict,
     pub evidence_terms: EvidenceTrail,
 }
 
@@ -853,15 +1056,20 @@ pub fn fuse_n_term_sp_vs_tm1(input: NTermSpVsTm1Input) -> NTermSpVsTm1Posterior 
 fn eval_single_tm_helix_f64(
     helix: TmHelixEvidenceInput,
     cost_profile: DecisionCostProfile,
-) -> (TmHelixPosterior, f64, bool) {
+) -> (TmHelixPosterior, f64, bool, bool) {
     let mut trail = EvidenceTrail::new();
     let hessa_non_finite = !helix.hessa_dg_kcal.is_finite();
-    let llr_hessa = if hessa_non_finite {
-        0.0
-    } else {
-        (-f64::from(helix.hessa_dg_kcal) / HESSA_RT_KCAL_PER_MOL)
-            .clamp(-TM_HESSA_LLR_CLAMP, TM_HESSA_LLR_CLAMP)
-    };
+    if hessa_non_finite {
+        trail.push(EvidenceTermKind::HessaHelixDeltaG, 0.0);
+        return (
+            TmHelixPosterior::fail_closed_abstained(trail),
+            0.0,
+            true,
+            true,
+        );
+    }
+    let llr_hessa = (-f64::from(helix.hessa_dg_kcal) / HESSA_RT_KCAL_PER_MOL)
+        .clamp(-TM_HESSA_LLR_CLAMP, TM_HESSA_LLR_CLAMP);
     trail.push(EvidenceTermKind::HessaHelixDeltaG, llr_hessa);
     let mut log_odds = llr_hessa;
 
@@ -876,6 +1084,10 @@ fn eval_single_tm_helix_f64(
         log_odds += llr_domain;
     }
 
+    // INV-W1-BAYES-CALIB-SCOPE-4 & INV-S1A-BAYES-ADDITIVITY-MONOTONICITY-3:
+    // Enforce sub-additive partial-order monotonicity with zero 3D globular double-counting
+    // across `(TmHelixDomainContext, Tm3dSlabEvidence)` while preserving
+    // `evidence_terms.sum_log_odds() == log_odds`.
     let (slab_kind, llr_slab) = match helix.slab_3d {
         Tm3dSlabEvidence::Unmodeled => (EvidenceTermKind::Membrane3dSlab, 0.0),
         Tm3dSlabEvidence::CorroboratedByBundleSlab => (
@@ -887,7 +1099,15 @@ fn eval_single_tm_helix_f64(
             TM_3D_SLAB_CORROBORATED_LLR,
         ),
         Tm3dSlabEvidence::DisprovedSolubleNonSlab => {
-            (EvidenceTermKind::Membrane3dSlab, TM_3D_SLAB_DISPROVED_LLR)
+            let disproof = match helix.domain_context {
+                TmHelixDomainContext::None => TM_3D_SLAB_DISPROVED_LLR,
+                TmHelixDomainContext::InsideGlobularPfam => {
+                    TM_DOMAIN_GLOBULAR_BOTH_LLR - TM_DOMAIN_GLOBULAR_PFAM_LLR
+                }
+                TmHelixDomainContext::Inside3dGlobularFold
+                | TmHelixDomainContext::InsidePfamAnd3dGlobular => 0.0,
+            };
+            (EvidenceTermKind::Membrane3dSlab, disproof)
         }
     };
     if llr_slab != 0.0 {
@@ -903,8 +1123,16 @@ fn eval_single_tm_helix_f64(
         log_odds += TM_MULTIPASS_COOP_LLR;
     }
 
+    let has_uncalibrated_heuristic = trail
+        .as_slice()
+        .iter()
+        .any(|t| t.kind.is_uncalibrated_heuristic());
     let raw_llr = RawLogOdds::new(log_odds);
-    let calibrated = calibrate_log_odds(BayesianModelFamily::TmHelix, raw_llr, hessa_non_finite);
+    let calibrated = calibrate_log_odds(
+        BayesianModelFamily::TmHelix,
+        raw_llr,
+        has_uncalibrated_heuristic,
+    );
     let (p_tm, bp_helix_llr) = match calibrated {
         CalibratedPosterior::Calibrated { prob, temperature } => (
             cast_f64_to_f32_prob(prob),
@@ -916,15 +1144,19 @@ fn eval_single_tm_helix_f64(
         ),
     };
     let tier = classify_decision_tier(calibrated, cost_profile);
+    let heuristic_verdict = classify_heuristic_decision_verdict(raw_llr, cost_profile, false);
     (
         TmHelixPosterior {
             p_tm,
             log_odds: cast_f64_to_f32_llr(log_odds),
+            calibrated,
             tier,
+            heuristic_verdict,
             evidence_terms: trail,
         },
         bp_helix_llr,
-        hessa_non_finite,
+        false,
+        has_uncalibrated_heuristic,
     )
 }
 
@@ -981,13 +1213,19 @@ fn run_loop_belief_propagation(
     }
 }
 
+#[derive(Copy, Clone)]
+struct LoopBpCalibrationFlags {
+    any_corrupted: bool,
+    any_uncalibrated: bool,
+}
+
 fn write_loop_posteriors(
     input: &TmTopologyFusionInput<'_>,
     helix_llrs: &[f64],
     local_llrs: &mut [f64],
     msg_fwd: &mut [f64],
     msg_bwd: &mut [f64],
-    force_abstain_all_loops: bool,
+    flags: LoopBpCalibrationFlags,
     out_loops: &mut [LoopSidednessPosterior],
 ) {
     let m = helix_llrs.len();
@@ -999,7 +1237,8 @@ fn write_loop_posteriors(
     };
     let loop0_sp_llr = compute_loop0_sp_anchor_llr(sp_clean, helix_llrs);
     let is_type4 = m == 1 && input.tail_anchored_prior == TailAnchoredPrior::TypeIvTailAnchor;
-    // INV-BAYES-TYPE4-SINGLE-PRIOR: split the single Kutay (1993) Type-IV orientation prior
+    let force_abstain_calibrated = flags.any_corrupted || flags.any_uncalibrated || is_type4;
+    // INV-BAYES-TYPE4-SINGLE-PRIOR: split the single heuristic Type-IV orientation prior
     // symmetrically across the two ends (±0.5 * TYPE_IV_TAIL_ANCHOR_LLR) so tree BP yields exact
     // single-counted orientation log-odds (2.50 nats as q -> 1) and exact 0.0 same-side bias as q -> 0.
     let half_type4_llr = 0.5 * TYPE_IV_TAIL_ANCHOR_LLR;
@@ -1053,16 +1292,19 @@ fn write_loop_posteriors(
         }
 
         let total_llr = msg_fwd[k] + local_llrs[k] + msg_bwd[k];
+        let raw_loop = RawLogOdds::new(total_llr);
         let p_lum = cast_f64_to_f32_prob(sigma_f64(total_llr));
-        let calibrated = CalibratedPosterior::from_precalibrated_log_odds(
-            RawLogOdds::new(total_llr),
-            force_abstain_all_loops,
-        );
+        let calibrated =
+            CalibratedPosterior::from_precalibrated_log_odds(raw_loop, force_abstain_calibrated);
         let tier = classify_decision_tier(calibrated, input.cost_profile);
+        let heuristic_verdict =
+            classify_heuristic_decision_verdict(raw_loop, input.cost_profile, flags.any_corrupted);
         out_loops[k] = LoopSidednessPosterior {
             p_lumenal: p_lum,
             log_odds: cast_f64_to_f32_llr(total_llr),
+            calibrated,
             tier,
+            heuristic_verdict,
             evidence_terms: trail,
         };
     }
@@ -1095,6 +1337,7 @@ pub fn fuse_tm_helix_and_loop_sidedness_into(
     }
 
     let mut any_corrupted = !input.sp_posterior.is_finite();
+    let mut any_uncalibrated = false;
     if m <= TM_STACK_MAX_HELICES {
         let mut helix_llrs = [0.0_f64; TM_STACK_MAX_HELICES];
         let mut local_llrs = [0.0_f64; TM_STACK_MAX_HELICES + 1];
@@ -1102,10 +1345,11 @@ pub fn fuse_tm_helix_and_loop_sidedness_into(
         let mut msg_bwd = [0.0_f64; TM_STACK_MAX_HELICES + 1];
 
         for (i, &h) in input.helices.iter().enumerate() {
-            let (post, llr, non_fin) = eval_single_tm_helix_f64(h, input.cost_profile);
+            let (post, llr, non_fin, uncal) = eval_single_tm_helix_f64(h, input.cost_profile);
             out_helices[i] = post;
             helix_llrs[i] = llr;
             any_corrupted |= non_fin;
+            any_uncalibrated |= uncal;
         }
         write_loop_posteriors(
             input,
@@ -1113,7 +1357,10 @@ pub fn fuse_tm_helix_and_loop_sidedness_into(
             &mut local_llrs[..num_loops],
             &mut msg_fwd[..num_loops],
             &mut msg_bwd[..num_loops],
-            any_corrupted,
+            LoopBpCalibrationFlags {
+                any_corrupted,
+                any_uncalibrated,
+            },
             &mut out_loops[..num_loops],
         );
     } else {
@@ -1123,10 +1370,11 @@ pub fn fuse_tm_helix_and_loop_sidedness_into(
         let mut msg_bwd = vec![0.0_f64; num_loops];
 
         for (i, &h) in input.helices.iter().enumerate() {
-            let (post, llr, non_fin) = eval_single_tm_helix_f64(h, input.cost_profile);
+            let (post, llr, non_fin, uncal) = eval_single_tm_helix_f64(h, input.cost_profile);
             out_helices[i] = post;
             helix_llrs[i] = llr;
             any_corrupted |= non_fin;
+            any_uncalibrated |= uncal;
         }
         write_loop_posteriors(
             input,
@@ -1134,7 +1382,10 @@ pub fn fuse_tm_helix_and_loop_sidedness_into(
             &mut local_llrs,
             &mut msg_fwd,
             &mut msg_bwd,
-            any_corrupted,
+            LoopBpCalibrationFlags {
+                any_corrupted,
+                any_uncalibrated,
+            },
             &mut out_loops[..num_loops],
         );
     }
@@ -1150,13 +1401,17 @@ pub fn fuse_tm_helix_and_loop_sidedness(
     let placeholder_helix = TmHelixPosterior {
         p_tm: 0.0,
         log_odds: 0.0,
+        calibrated: CalibratedPosterior::Abstained,
         tier: BayesianDecisionTier::AmbiguousAbstain,
+        heuristic_verdict: HeuristicDecisionVerdict::Indeterminate,
         evidence_terms: EvidenceTrail::new(),
     };
     let placeholder_loop = LoopSidednessPosterior {
         p_lumenal: 0.0,
         log_odds: 0.0,
+        calibrated: CalibratedPosterior::Abstained,
         tier: BayesianDecisionTier::AmbiguousAbstain,
+        heuristic_verdict: HeuristicDecisionVerdict::Indeterminate,
         evidence_terms: EvidenceTrail::new(),
     };
     let mut helices = vec![placeholder_helix; m];
@@ -1520,6 +1775,10 @@ const fn evidence_kind_wire_source_and_detail(
             PVTOPO01_EVIDENCE_SOURCE,
             "PVTOPO01 v3 calibrated CRF N-terminal marginal",
         ),
+        EvidenceTermKind::Pvtopo01V3TmHelix => (
+            PVTOPO01_EVIDENCE_SOURCE,
+            "PVTOPO01 v3 calibrated CRF α-TM marginal",
+        ),
     }
 }
 
@@ -1535,13 +1794,12 @@ fn log_sum_exp2_f64(a: f64, b: f64) -> f64 {
 /// Projects a probabilistic [`NTermSpVsTm1Posterior`] (`Predicted` SP only; callers MUST omit for
 /// `Curated` or deterministically retracted SPs) into calibrated glass-box evidence.
 ///
-/// * For `PVTOPO01 v3` CRF posteriors (`post.is_pvtopo01_v3()`): bypasses `SignalP-HMM`'s
-///   `T = 1.098213` scaling, treats `sp_bg_log_odds` directly as the already-calibrated (`T = 1.0`)
-///   marginal logit without subtracting `logaddexp(tm1_bg_log_odds, 0)`, and emits
-///   [`PVTOPO01_EVIDENCE_SOURCE`] (`"pvtopo01_v3"`) provenance (`INV-PVTOPO-NTERM-SSOT`).
+/// * For `PVTOPO01 v3` CRF posteriors (`post.is_pvtopo01_v3()`): treats `sp_bg_log_odds` directly
+///   as the already-calibrated (`T = 1.0`) marginal logit without subtracting
+///   `logaddexp(tm1_bg_log_odds, 0)`, and emits [`PVTOPO01_EVIDENCE_SOURCE`] (`"pvtopo01_v3"`)
+///   provenance (`INV-PVTOPO-NTERM-SSOT`).
 /// * For 3-class `SignalP-HMM` posteriors: applies exact Guo et al. (2017) 3-class multiclass
-///   temperature scaling $\tilde{\eta}_{\text{sp|non-sp}}(T) = \eta_{\text{sp}} / T -
-///   \operatorname{logaddexp}(\eta_{\text{tm1}} / T, 0)$ matching `fuse_n_term_sp_vs_tm1`
+///   temperature scaling (`T = 1.0`, `OOF_ECE = 0.010389`) matching `fuse_n_term_sp_vs_tm1`
 ///   bit-for-bit (`INV-BAYES-CALIB-SSOT-FAILCLOSED`), negated when `flag_sp_absent == true`.
 #[must_use]
 pub fn project_sp_vs_tm1_diagnostic_evidence(
@@ -1627,28 +1885,29 @@ pub fn project_nterm_topology_diagnostic_evidence(
     }
 }
 
-/// Projects a retained [`TmHelixPosterior`] into glass-box diagnostic evidence.
+/// Projects a retained [`TmHelixPosterior`] into glass-box diagnostic evidence
+/// (`INV-W1-BAYES-CALIB-SCOPE-4`, `INV-W1-PVTOPO-TM-AUTHORITY-3`).
 ///
-/// Exposes temperature-calibrated `posterior_probability` (`T = 1.5662`, OOF `ECE = 0.0348`)
-/// strictly for the empirically calibrated 1D regime (`Membrane3dSlab` & `GlobularDomainPrior`
-/// absent); helices incorporating private 3D lipid-belt/globular-shell terms abstain
-/// `posterior_probability: None` while surfacing all `1..=4` transparent `evidence_terms`.
+/// * Pure `PVTOPO01 v3` CRF α-TM posteriors (`Pvtopo01V3TmHelix` with zero uncalibrated heuristic
+///   terms and `CalibratedPosterior::Calibrated`) emit `posterior_probability: Some(p_crf)` under
+///   source `"pvtopo01_v3"`.
+/// * Pure 1D Hessa `TmHelix` posteriors (`T = 1.0`, `OOF_ECE = 0.059407`) emit
+///   `posterior_probability: Some(p)` strictly when zero uncalibrated heuristic terms are active.
+/// * Any helix incorporating an uncalibrated heuristic term (`Membrane3dSlab`, `AfdbMembrane3dSlab`,
+///   `GlobularDomainPrior`, `MultiPassCooperative`, `TailAnchoredPrior`), non-finite `p_tm`/`log_odds`,
+///   or `CalibratedPosterior::Abstained` strictly emits `posterior_probability: None` while surfacing
+///   all `1..=4` transparent `evidence_terms`.
 #[must_use]
 pub fn project_tm_helix_diagnostic_evidence(
     post: &TmHelixPosterior,
 ) -> CalibratedDiagnosticEvidence {
     let slice = post.evidence_terms.as_slice();
-    if slice.is_empty() {
+    if slice.is_empty() || !post.p_tm.is_finite() || !post.log_odds.is_finite() {
         return CalibratedDiagnosticEvidence::default();
     }
-    let has_uncalibrated_3d_or_domain = slice.iter().any(|t| {
-        matches!(
-            t.kind,
-            EvidenceTermKind::Membrane3dSlab
-                | EvidenceTermKind::AfdbMembrane3dSlab
-                | EvidenceTermKind::GlobularDomainPrior
-        )
-    });
+    let has_uncalibrated_heuristic = slice.iter().any(|t| t.kind.is_uncalibrated_heuristic());
+    let force_abstain = has_uncalibrated_heuristic
+        || !matches!(post.calibrated, CalibratedPosterior::Calibrated { .. });
     let raw_terms: Vec<(&'static str, f64, String)> = slice
         .iter()
         .map(|t| {
@@ -1656,11 +1915,22 @@ pub fn project_tm_helix_diagnostic_evidence(
             (src, f64::from(t.log_odds_delta), det.to_owned())
         })
         .collect();
-    build_calibrated_diagnostic_evidence(
-        BayesianModelFamily::TmHelix,
-        &raw_terms,
-        has_uncalibrated_3d_or_domain,
-    )
+    if post.is_pvtopo01_v3() {
+        if force_abstain {
+            if raw_terms.iter().any(|(_, d, _)| !d.is_finite()) {
+                return CalibratedDiagnosticEvidence::default();
+            }
+            fold_scaled_diagnostic_terms(&raw_terms, 1.0, None)
+        } else {
+            build_precalibrated_diagnostic_evidence(&raw_terms)
+        }
+    } else {
+        build_calibrated_diagnostic_evidence(
+            BayesianModelFamily::TmHelix,
+            &raw_terms,
+            force_abstain,
+        )
+    }
 }
 
 /// Projects an active-band N-terminal SP-Cys cleavage probability (`0.0 < p_cleaved < 0.50`) onto
@@ -1836,14 +2106,12 @@ mod tests {
     }
 
     #[test]
-    fn tm_helix_suppresses_cyp3a4_internal_helix_and_preserves_q_to_zero_continuity() {
-        // Under calibrated T = 1.566174:
-        // - Marginal +0.48 kcal/mol CYP3A4 F-G helix inside globular Pfam (raw -3.379 nats,
-        //   cal -2.158 -> p_tm = 0.104 <= 0.20) is ConfidentNegative.
-        // - Weak -0.48 kcal/mol helix with 1D Pfam only (raw -1.821 nats, cal -1.163 -> p_tm = 0.238)
-        //   honestly abstains without 3D burial, while with 3D burial (InsidePfamAnd3dGlobular,
-        //   raw -3.221 nats, cal -2.057 -> p_tm = 0.113) is ConfidentNegative.
-        let cyp_fg_internal = fuse_single_tm_helix_posterior(
+    fn tm_helix_suppresses_buried_globular_helix_with_honest_calibration_abstention() {
+        // Under uncalibrated T = 1.0 (`INV-W1-BAYES-CALIB-SCOPE-4`):
+        // Heuristic domain/3D terms strictly abstain calibration (`calibrated == Abstained`,
+        // `tier == AmbiguousAbstain`, wire `posterior_probability: None`) while driving
+        // operational suppression cleanly via `heuristic_verdict`.
+        let buried_fg_internal = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: 0.48,
                 domain_context: TmHelixDomainContext::InsideGlobularPfam,
@@ -1853,20 +2121,28 @@ mod tests {
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
         assert!(
-            cyp_fg_internal.p_tm <= 0.20,
+            buried_fg_internal.p_tm <= 0.20,
             "Marginal +0.48 kcal/mol helix inside globular Pfam must be suppressed: p_tm={}",
-            cyp_fg_internal.p_tm
+            buried_fg_internal.p_tm
         );
         assert_eq!(
-            cyp_fg_internal.tier,
-            BayesianDecisionTier::ConfidentNegative
+            buried_fg_internal.calibrated,
+            CalibratedPosterior::Abstained
+        );
+        assert_eq!(
+            buried_fg_internal.tier,
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert_eq!(
+            buried_fg_internal.heuristic_verdict,
+            HeuristicDecisionVerdict::Unlikely
         );
         assert!(
-            (cyp_fg_internal.evidence_terms.sum_log_odds() - cyp_fg_internal.log_odds).abs()
+            (buried_fg_internal.evidence_terms.sum_log_odds() - buried_fg_internal.log_odds).abs()
                 <= 1e-5
         );
 
-        let cyp_weak_pfam_only = fuse_single_tm_helix_posterior(
+        let weak_pfam_only = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: -1.0,
                 domain_context: TmHelixDomainContext::InsideGlobularPfam,
@@ -1875,11 +2151,13 @@ mod tests {
             },
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
+        assert_eq!(weak_pfam_only.calibrated, CalibratedPosterior::Abstained);
+        assert_eq!(weak_pfam_only.tier, BayesianDecisionTier::AmbiguousAbstain);
         assert_eq!(
-            cyp_weak_pfam_only.tier,
-            BayesianDecisionTier::AmbiguousAbstain
+            weak_pfam_only.heuristic_verdict,
+            HeuristicDecisionVerdict::Indeterminate
         );
-        let cyp_weak_3d_buried = fuse_single_tm_helix_posterior(
+        let weak_3d_buried = fuse_single_tm_helix_posterior(
             TmHelixEvidenceInput {
                 hessa_dg_kcal: -1.0,
                 domain_context: TmHelixDomainContext::InsidePfamAnd3dGlobular,
@@ -1888,10 +2166,12 @@ mod tests {
             },
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
-        assert!(cyp_weak_3d_buried.p_tm <= 0.20);
+        assert!(weak_3d_buried.p_tm <= 0.20);
+        assert_eq!(weak_3d_buried.calibrated, CalibratedPosterior::Abstained);
+        assert_eq!(weak_3d_buried.tier, BayesianDecisionTier::AmbiguousAbstain);
         assert_eq!(
-            cyp_weak_3d_buried.tier,
-            BayesianDecisionTier::ConfidentNegative
+            weak_3d_buried.heuristic_verdict,
+            HeuristicDecisionVerdict::Unlikely
         );
 
         let refuted_topo = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
@@ -1916,26 +2196,21 @@ mod tests {
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert_eq!(
+            refuted_topo.loops[0].calibrated,
+            CalibratedPosterior::Abstained
+        );
+        assert_eq!(
             refuted_topo.loops[0].tier,
-            BayesianDecisionTier::ConfidentNegative
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert_eq!(
+            refuted_topo.loops[0].heuristic_verdict,
+            HeuristicDecisionVerdict::Unlikely
         );
     }
 
-    #[test]
-    fn tm_topology_propagates_borderline_gpcr_tm7_abstention_vs_confident_ctail() {
-        let strong_tm = TmHelixEvidenceInput {
-            hessa_dg_kcal: -2.5,
-            domain_context: TmHelixDomainContext::None,
-            slab_3d: Tm3dSlabEvidence::Unmodeled,
-            insertion_context: TmInsertionContext::MultiPassCooperative,
-        };
-        let borderline_tm7 = TmHelixEvidenceInput {
-            hessa_dg_kcal: 0.0,
-            domain_context: TmHelixDomainContext::None,
-            slab_3d: Tm3dSlabEvidence::Unmodeled,
-            insertion_context: TmInsertionContext::Standalone,
-        };
-        let gpcr_loops = [
+    fn sample_gpcr_loops() -> [LoopEvidenceInput; 8] {
+        [
             LoopEvidenceInput {
                 flanking_kr_count: 1,
                 flanking_window_len: 20,
@@ -1968,7 +2243,24 @@ mod tests {
                 flanking_kr_count: 0,
                 flanking_window_len: 0,
             },
-        ];
+        ]
+    }
+
+    #[test]
+    fn tm_topology_propagates_borderline_gpcr_tm7_abstention_vs_confident_ctail() {
+        let strong_tm = TmHelixEvidenceInput {
+            hessa_dg_kcal: -2.5,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::MultiPassCooperative,
+        };
+        let borderline_tm7 = TmHelixEvidenceInput {
+            hessa_dg_kcal: 0.0,
+            domain_context: TmHelixDomainContext::None,
+            slab_3d: Tm3dSlabEvidence::Unmodeled,
+            insertion_context: TmInsertionContext::Standalone,
+        };
+        let gpcr_loops = sample_gpcr_loops();
 
         let gpcr_borderline = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
             helices: &[
@@ -1986,16 +2278,24 @@ mod tests {
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert_eq!(
+            gpcr_borderline.loops[0].calibrated,
+            CalibratedPosterior::Abstained
+        );
+        assert_eq!(
             gpcr_borderline.loops[0].tier,
-            BayesianDecisionTier::ConfidentPositive
-        );
-        assert_eq!(
-            gpcr_borderline.loops[6].tier,
-            BayesianDecisionTier::ConfidentPositive
-        );
-        assert_eq!(
-            gpcr_borderline.loops[7].tier,
             BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert_eq!(
+            gpcr_borderline.loops[0].heuristic_verdict,
+            HeuristicDecisionVerdict::Likely
+        );
+        assert_eq!(
+            gpcr_borderline.loops[6].heuristic_verdict,
+            HeuristicDecisionVerdict::Likely
+        );
+        assert_eq!(
+            gpcr_borderline.loops[7].heuristic_verdict,
+            HeuristicDecisionVerdict::Indeterminate
         );
         assert!(
             gpcr_borderline.loops[7].p_lumenal > 0.20 && gpcr_borderline.loops[7].p_lumenal < 0.80
@@ -2015,8 +2315,16 @@ mod tests {
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
         assert_eq!(
+            gpcr_confident.loops[7].calibrated,
+            CalibratedPosterior::Abstained
+        );
+        assert_eq!(
             gpcr_confident.loops[7].tier,
-            BayesianDecisionTier::ConfidentNegative
+            BayesianDecisionTier::AmbiguousAbstain
+        );
+        assert_eq!(
+            gpcr_confident.loops[7].heuristic_verdict,
+            HeuristicDecisionVerdict::Unlikely
         );
     }
 
@@ -2032,6 +2340,10 @@ mod tests {
         assert_eq!(m0.loops.len(), 1);
         assert!((m0.loops[0].p_lumenal - 0.94).abs() <= 1e-4);
         assert_eq!(m0.loops[0].tier, BayesianDecisionTier::ConfidentPositive);
+        assert_eq!(
+            m0.loops[0].heuristic_verdict,
+            HeuristicDecisionVerdict::Likely
+        );
 
         let tm1 = TmHelixEvidenceInput {
             hessa_dg_kcal: -3.0,
@@ -2046,8 +2358,16 @@ mod tests {
             tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
-        assert_eq!(t4.loops[0].tier, BayesianDecisionTier::ConfidentNegative);
-        assert_eq!(t4.loops[1].tier, BayesianDecisionTier::ConfidentPositive);
+        assert_eq!(t4.loops[0].calibrated, CalibratedPosterior::Abstained);
+        assert_eq!(t4.loops[0].tier, BayesianDecisionTier::AmbiguousAbstain);
+        assert_eq!(
+            t4.loops[0].heuristic_verdict,
+            HeuristicDecisionVerdict::Unlikely
+        );
+        assert_eq!(
+            t4.loops[1].heuristic_verdict,
+            HeuristicDecisionVerdict::Likely
+        );
 
         let ultra_tm = TmHelixEvidenceInput {
             hessa_dg_kcal: -10.0,
@@ -2069,12 +2389,14 @@ mod tests {
         for (k, lp) in res70.loops.iter().enumerate() {
             assert!(lp.p_lumenal.is_finite() && lp.log_odds.is_finite());
             assert!((lp.evidence_terms.sum_log_odds() - lp.log_odds).abs() <= 1e-4);
+            assert_eq!(lp.calibrated, CalibratedPosterior::Abstained);
+            assert_eq!(lp.tier, BayesianDecisionTier::AmbiguousAbstain);
             let expected = if k % 2 == 0 {
-                BayesianDecisionTier::ConfidentPositive
+                HeuristicDecisionVerdict::Likely
             } else {
-                BayesianDecisionTier::ConfidentNegative
+                HeuristicDecisionVerdict::Unlikely
             };
-            assert_eq!(lp.tier, expected);
+            assert_eq!(lp.heuristic_verdict, expected);
         }
     }
 
@@ -2091,7 +2413,9 @@ mod tests {
         let ph_l = LoopSidednessPosterior {
             p_lumenal: 0.5,
             log_odds: 0.0,
+            calibrated: CalibratedPosterior::Abstained,
             tier: BayesianDecisionTier::AmbiguousAbstain,
+            heuristic_verdict: HeuristicDecisionVerdict::Indeterminate,
             evidence_terms: EvidenceTrail::new(),
         };
         let inp1 = TmTopologyFusionInput {
@@ -2435,7 +2759,7 @@ mod tests {
             );
         }
 
-        // 2. SpVsTm1 3-class multiclass temperature scaling (T = 1.098213) matches wire
+        // 2. SpVsTm1 3-class multiclass softmax (`T = 1.0`, `OOF_ECE = 0.010389`) matches wire
         //    project_sp_vs_tm1_diagnostic_evidence bit-for-bit across Chow boundaries.
         let borderline = fuse_n_term_sp_vs_tm1(NTermSpVsTm1Input {
             hmm: hmm_with(0.50, 0.24, Some(22)),
@@ -2487,7 +2811,7 @@ mod tests {
         assert_eq!(ev.sp_tier, BayesianDecisionTier::ConfidentPositive);
         assert_eq!(ev.tm1_tier, BayesianDecisionTier::ConfidentPositive);
 
-        // 2. Bypass SignalP-HMM T = 1.098213: p_sp = 0.80 stays 0.80 (NOT 0.7794!) and emits PVTOPO01_EVIDENCE_SOURCE.
+        // 2. Pre-calibrated PVTOPO01 v3 (`T = 1.0`): p_sp = 0.80 stays 0.80 and emits PVTOPO01_EVIDENCE_SOURCE.
         let ev80 = NtermTopologyEvidence::from_pvtopo01_v3(
             0.80,
             0.05,
@@ -2498,7 +2822,7 @@ mod tests {
         let p_wire = wire80.posterior_probability.expect("PVTOPO01 v3 exposed");
         assert!(
             (p_wire - 0.80).abs() <= 1e-3,
-            "PVTOPO01 v3 must not be double-tempered by SignalP-HMM T=1.0982: got {p_wire}"
+            "PVTOPO01 v3 must preserve pre-calibrated probability 0.80: got {p_wire}"
         );
         assert_eq!(wire80.evidence_terms.len(), 1);
         assert_eq!(wire80.evidence_terms[0].source, PVTOPO01_EVIDENCE_SOURCE);

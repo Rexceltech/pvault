@@ -11,7 +11,7 @@ use crate::reader::VaultReader;
 use crate::reader::conservation::{
     CladeConservationProfile, ColumnConservationStats, FoldabilityTier,
     compute_dirichlet_smoothed_entropy_bits_from_freqs, compute_ekeberg_weights_and_neff,
-    dominant_canonical_residue_from_freqs,
+    dominant_canonical_residue_from_freqs, top_residues_from_weighted_freqs,
 };
 use crate::reader::epistasis::{
     ColumnEpistasisReport, ColumnInsertionCounts, HoistedClusterEpistasisTable,
@@ -31,7 +31,7 @@ use pvault_core::blosum::blosum62_dirichlet_column_delta_e;
 use pvault_core::search::{CompositionBiasMode, EValueThreshold, HomologSearchPassMode};
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, ClusterMemberRole, Construct, ConstructPos0, DeltaOp,
-    FrameProjection, LogoResidueCount, Residue, SeqId, SequenceDelta, VaultEntityKind,
+    FrameProjection, Residue, SeqId, SequenceDelta, VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -2015,7 +2015,6 @@ fn summarize_pooled_column(
 ) -> ColumnConservationStats {
     let max_entropy_bits = 20.0f32.log2();
     let mut weighted_aa = [0.0f32; 20];
-    let mut raw_counts = [0u32; 20];
     let mut m_eff_i_ekeberg = 0.0f32;
     let mut m_eff_i_weighted = 0.0f32;
     let mut non_gap_count = 0u32;
@@ -2030,7 +2029,6 @@ fn summarize_pooled_column(
         if b < FLAT_MSA_GAP_BYTE {
             let aa_idx = usize::from(b);
             weighted_aa[aa_idx] += w_col;
-            raw_counts[aa_idx] += 1;
             m_eff_i_ekeberg += w_ek;
             m_eff_i_weighted += w_col;
             non_gap_count += 1;
@@ -2067,31 +2065,10 @@ fn summarize_pooled_column(
         0.0
     };
 
-    let mut ranked = [LogoResidueCount {
-        residue: anchor_aa,
-        count: 0,
-    }; 4];
-    for (aa_idx, &cnt) in raw_counts.iter().enumerate() {
-        if cnt == 0 {
-            continue;
-        }
-        let res = Residue::ALL[aa_idx];
-        for slot in 0..4 {
-            if cnt > ranked[slot].count {
-                for shift in (slot + 1..4).rev() {
-                    ranked[shift] = ranked[shift - 1];
-                }
-                ranked[slot] = LogoResidueCount {
-                    residue: res,
-                    count: cnt,
-                };
-                break;
-            }
-        }
-    }
+    let ranked = top_residues_from_weighted_freqs(&aa_frequencies, non_gap_count, anchor_aa);
 
     let smoothed_entropy_bits =
-        compute_dirichlet_smoothed_entropy_bits_from_freqs(&aa_frequencies, non_gap_count);
+        compute_dirichlet_smoothed_entropy_bits_from_freqs(&aa_frequencies, m_eff_i_weighted);
     let dominant_residue =
         dominant_canonical_residue_from_freqs(&aa_frequencies).unwrap_or(ranked[0].residue);
     let col_pos = CentroidCol0::try_from_usize(col_idx).unwrap_or(CentroidCol0::ZERO);
@@ -2099,6 +2076,7 @@ fn summarize_pooled_column(
         col_idx: col_pos,
         dominant_residue,
         non_gap_count,
+        neff_col: m_eff_i_weighted,
         occupancy,
         shannon_entropy_bits: entropy,
         smoothed_entropy_bits,
@@ -4220,12 +4198,13 @@ mod tests {
             prof[5].ins_open_bits
         );
 
-        // Trap B: invariant col 0 must have shannon_entropy == 0.0 yet Dirichlet smoothed_entropy > 0.0!
+        // Trap B: invariant col 0 must have shannon_entropy == 0.0 yet Dirichlet smoothed_entropy > 0.0
+        // computed using weighted `neff_col` (~1.0 on this 100%-identical match-column cluster -> ~0.76 bits).
         let col0 = &res.clade_profile.columns[0];
         assert_eq!(col0.shannon_entropy_bits, 0.0);
         assert!(
-            col0.smoothed_entropy_bits > 0.05 && col0.smoothed_entropy_bits < 0.5,
-            "Trap B: expected alpha=0.10 Dirichlet smoothed_entropy_bits in (0.05, 0.5), got {}",
+            col0.smoothed_entropy_bits > 0.05 && col0.smoothed_entropy_bits < 1.0,
+            "Trap B: expected alpha=0.10 weighted-neff Dirichlet smoothed_entropy_bits in (0.05, 1.0), got {}",
             col0.smoothed_entropy_bits
         );
         Ok(())

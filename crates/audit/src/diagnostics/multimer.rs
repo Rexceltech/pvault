@@ -505,14 +505,21 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
         return;
     }
     for chain_id in find_unbridged_membrane_soluble_chains(summaries, shared_pdb_assemblies) {
-        let zero_tm_policy = summaries.iter().find(|s| s.chain_id == chain_id).map_or(
-            crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
-            |s| s.membrane_zero_tm_policy,
-        );
-        if let Some(conflict) = super::one_d_and_topology::build_no_tm_in_membrane_intent_conflict(
-            chain_id,
-            zero_tm_policy,
-        ) {
+        let (zero_tm_policy, topo_source) =
+            summaries.iter().find(|s| s.chain_id == chain_id).map_or(
+                (
+                    crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+                    pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
+                ),
+                |s| (s.membrane_zero_tm_policy, s.topology_predictor_source),
+            );
+        if let Some(conflict) =
+            super::one_d_and_topology::build_no_tm_in_membrane_intent_conflict_for_source(
+                chain_id,
+                zero_tm_policy,
+                topo_source,
+            )
+        {
             raw_sink.emit_conflict(conflict);
         }
     }

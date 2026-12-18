@@ -1167,4 +1167,267 @@ proptest! {
             "globular control must never emit LOW_COMPLEXITY_HOMOPOLYMER"
         );
     }
+
+    /// Property Test #3 (`INV-W1-PVTOPO-TM-AUTHORITY-3`, `INV-W1-CYS-SE3-WIRE-5`):
+    /// 1) Intrinsic topology (`n_term_membrane_topology`, `tm_helices`, `has_signal_peptide`,
+    ///    `sp_cleavage_pos`) is strictly invariant across all 3 `ConstructCompartmentIntent` values
+    ///    (`Cytosolic`, `Secreted`, `Membrane`) for both standard archetypes AND C-terminal TM
+    ///    tail-anchored constructs (no intent injection into biophysical inference).
+    /// 2) Whenever `tm_helices >= 1` under `Cytosolic` or `Secreted`, the report MUST emit either
+    ///    the TM conflict (`TM_IN_CYTOSOLIC` / `TM_ANCHOR_IN_SECRETED`) OR an explicit
+    ///    `TOPOLOGY_CHECK_SKIPPED` witness — NEVER silently green (`no_modeled_flags`).
+    /// 3) Serialized JSON wire roundtrip preserves exact cysteine conservation including
+    ///    `ambiguous_cryoem_disulfide_cysteines_count`.
+    #[test]
+    fn proptest_w1_intent_invariant_topology_zero_silent_tm_drop_and_wire_cys_law(
+        arch_idx in 0usize..ALL_ARCHETYPES.len(),
+        c_tail_kr_c in 0usize..=5,
+    ) {
+        let f = fixture();
+        let arch = ALL_ARCHETYPES[arch_idx];
+        // Also test a C-terminal single-pass TM construct (which previously flipped orientation
+        // under `intent == Secreted` via retired `apply_secreted_type1_cterm_tm_orientation`).
+        let mut cterm_tm = format!("M{}KK", "ADEFGHQSTNV".repeat(14));
+        cterm_tm.push_str("LLLLLLLLLLLLLLLLLLLLLL");
+        cterm_tm.push_str(&"R".repeat(c_tail_kr_c));
+        cterm_tm.push_str("GSAST");
+
+        for seq in [archetype_sequence(arch), cterm_tm] {
+            let mut reports = Vec::with_capacity(3);
+            for &intent in &ALL_INTENTS {
+                let mut q = ConstructAuditQuery::new(&seq);
+                q.intent = intent;
+                let rep = f.service.audit_construct(&q).expect("audit succeeds");
+                reports.push((intent, rep));
+            }
+            let base = &reports[0].1.chains[0];
+            for (intent, rep) in &reports {
+                let ch = &rep.chains[0];
+                // (a) Strict intent-invariance of sequence-intrinsic topology fields
+                prop_assert_eq!(
+                    ch.tm_orientation,
+                    base.tm_orientation,
+                    "tm_orientation drifted under intent={:?}",
+                    intent
+                );
+                prop_assert_eq!(
+                    ch.tm_helices,
+                    base.tm_helices,
+                    "tm_helices drifted under intent={:?}",
+                    intent
+                );
+                prop_assert_eq!(
+                    ch.has_signal_peptide,
+                    base.has_signal_peptide,
+                    "has_signal_peptide drifted under intent={:?}",
+                    intent
+                );
+                prop_assert_eq!(
+                    ch.signal_peptide_cleavage_pos,
+                    base.signal_peptide_cleavage_pos,
+                    "signal_peptide_cleavage_pos drifted under intent={:?}",
+                    intent
+                );
+
+                // (b) Zero silent TM drop when tm_helices >= 1 under Cytosolic or Secreted
+                if ch.tm_helices >= 1
+                    && matches!(
+                        intent,
+                        ConstructCompartmentIntent::Cytosolic
+                            | ConstructCompartmentIntent::Secreted
+                    )
+                {
+                    let has_tm_conflict = rep.conflicts.iter().any(|c| {
+                        matches!(
+                            c.code,
+                            AuditConflictCode::TmInCytosolic
+                                | AuditConflictCode::TmAnchorInSecreted
+                        )
+                    });
+                    let has_topo_skip = rep
+                        .skipped
+                        .iter()
+                        .any(|s| s.code == AuditSkippedCode::TopologyCheckSkipped);
+                    prop_assert!(
+                        has_tm_conflict || has_topo_skip,
+                        "tm_helices={} under {intent:?} emitted neither TM conflict nor TopologyCheckSkipped witness!",
+                        ch.tm_helices
+                    );
+                }
+
+                // (c) Wire JSON roundtrip cysteine conservation law (`INV-W9-CYS-DISJOINT-5`)
+                if let Some(surf) = ch.surface_audit.as_ref() {
+                    let wire = serde_json::to_string(surf).expect("serialize surface_audit");
+                    let rt: crate::dto::ChainSurfaceAuditDto =
+                        serde_json::from_str(&wire).expect("deserialize surface_audit");
+                    let accounted = rt
+                        .disulfide_pairs_total_count
+                        .saturating_mul(2)
+                        .saturating_add(rt.interchain_disulfide_cysteines_count)
+                        .saturating_add(rt.metal_coordinated_cysteines_count)
+                        .saturating_add(rt.exposed_free_cysteines_total_count)
+                        .saturating_add(rt.buried_free_cysteines_count)
+                        .saturating_add(rt.abstained_free_cysteines_count)
+                        .saturating_add(rt.unmodeled_mature_cys_count);
+                    prop_assert_eq!(
+                        accounted,
+                        rt.mature_cys_count,
+                        "wire JSON ChainSurfaceAuditDto cysteine conservation violated: {} != {}",
+                        accounted,
+                        rt.mature_cys_count
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Property Test #3b (`INV-W1-PVTOPO-TM-AUTHORITY-3`):
+/// 1) A `PVTOPO01 v3`-predicted polar/charged single-pass TM helix (with Hessa `ΔG_app > 0`
+///    and `p_crf >= 0.50`) MUST NOT be re-gated by legacy Hessa/Pfam penalties and MUST emit
+///    `TM_IN_CYTOSOLIC` / `TM_ANCHOR_IN_SECRETED` with honest `PVTOPO01 v3` provenance.
+/// 2) SP authority consistency: deleting a parent's confirmed Sec/SPI leader under `Secreted`
+///    intent emits `SECRETED_SIGNAL_PEPTIDE_DELETED`, while keeping the leader or swapping in a
+///    canonical replacement (`pelB`) emits zero `SECRETED_SIGNAL_PEPTIDE_DELETED`.
+#[test]
+fn test_w1_pvtopo_polar_tm_no_hessa_regate_and_sp_deleted_consistency() {
+    use pvault_core::biophysics::{
+        DecisionCostProfile, EvidenceTermKind, Tm3dSlabEvidence, TmHelixPosterior,
+        project_tm_helix_diagnostic_evidence,
+    };
+
+    // 1) Polar/charged single-pass TM helix (`p_crf = 0.88`, unmodeled 3D):
+    //    `TmHelixPosterior::from_pvtopo01_v3` carries `Pvtopo01V3TmHelix` provenance,
+    //    passes admission (`>= 0.50`), projects `posterior_probability == Some(0.88)`
+    //    and `Pvtopo01V3TmHelix` term (zero legacy Hessa re-gating!).
+    let post = TmHelixPosterior::from_pvtopo01_v3(
+        0.88,
+        Tm3dSlabEvidence::Unmodeled,
+        DecisionCostProfile::HighFpCostWarningOrCrop,
+    );
+    assert!(post.is_pvtopo01_v3());
+    assert!(crate::chain_eval::spine::tm_helix_posterior_passes_admission(&post));
+    let ev = project_tm_helix_diagnostic_evidence(&post);
+    assert!(
+        ev.posterior_probability
+            .is_some_and(|p| (p - 0.88).abs() < 1e-3)
+    );
+    assert!(
+        ev.evidence_terms
+            .iter()
+            .any(|t| t.source == pvault_core::biophysics::PVTOPO01_EVIDENCE_SOURCE)
+    );
+    assert!(
+        post.evidence_terms
+            .as_slice()
+            .iter()
+            .all(|t| t.kind == EvidenceTermKind::Pvtopo01V3TmHelix)
+    );
+
+    // 2) `SECRETED_SIGNAL_PEPTIDE_DELETED` consistency:
+    //    parent with canonical SP (`MKWVTFISLLFLFSSAYS` + WT_CORE_SEQ) vs SP-deleted construct
+    //    vs `pelB`-swapped construct under Secreted intent.
+    let f = fixture();
+    let parent_with_sp = format!("MKWVTFISLLFLFSSAYS{}", &WT_CORE_SEQ[4..]);
+    let sp_deleted = format!("M{}", &WT_CORE_SEQ[4..]);
+    let pelb_swapped = format!("MKYLLPTAAAGLLLLAAQPAMA{}", &WT_CORE_SEQ[4..]);
+
+    let mut q_del = ConstructAuditQuery::new(&sp_deleted);
+    q_del.intent = ConstructCompartmentIntent::Secreted;
+    q_del.parent = Some(&parent_with_sp);
+    let rep_del = f.service.audit_construct(&q_del).expect("sp deleted audit");
+    assert!(
+        rep_del
+            .conflicts
+            .iter()
+            .any(|c| c.code == AuditConflictCode::SecretedSignalPeptideDeleted),
+        "deleting parent Sec/SPI leader under Secreted intent must emit SECRETED_SIGNAL_PEPTIDE_DELETED: {:?}",
+        rep_del.conflicts
+    );
+
+    let mut q_swap = ConstructAuditQuery::new(&pelb_swapped);
+    q_swap.intent = ConstructCompartmentIntent::Secreted;
+    q_swap.parent = Some(&parent_with_sp);
+    let rep_swap = f.service.audit_construct(&q_swap).expect("pelb swap audit");
+    assert!(
+        !rep_swap
+            .conflicts
+            .iter()
+            .any(|c| c.code == AuditConflictCode::SecretedSignalPeptideDeleted),
+        "swapping in pelB leader must NOT emit SECRETED_SIGNAL_PEPTIDE_DELETED: {:?}",
+        rep_swap.conflicts
+    );
+}
+
+/// Wire JSON serialization check for `SpatialConservationSummaryDto` cryo-EM twilight-zone
+/// abstained cysteines (`INV-W1-CYS-SE3-WIRE-5`): verifies `ambiguous_cryoem_disulfide_pairs`
+/// and `ambiguous_cryoem_disulfide_cysteines_count` survive JSON wire roundtrip and uphold
+/// exact cysteine conservation.
+#[test]
+fn test_w1_spatial_conservation_wire_json_cryoem_disulfide_roundtrip() {
+    use pvault_3d::hse::{
+        CryoEmTwilightPolicy, HseSapInput, SpatialConservationSummaryDto,
+        compute_spatial_conservation_hse_sap_with_input,
+    };
+    use pvault_3d::nerf::BackboneResidueAtoms;
+
+    let mut seq = vec![Residue::A; 10];
+    seq[2] = Residue::C;
+    seq[7] = Residue::C;
+    let mut atoms = Vec::with_capacity(10);
+    for k in 0..10usize {
+        #[expect(clippy::cast_precision_loss, reason = "k < 10 exact in f32")]
+        let x = 20.0 + (k as f32) * 3.8;
+        atoms.push(BackboneResidueAtoms {
+            n: [x - 1.0, 10.0, 0.0],
+            ca: [x, 10.0, 0.0],
+            c: [x + 1.0, 10.0, 0.0],
+            o: [x + 1.0, 11.2, 0.0],
+            cb: [x, 8.5, 0.0],
+        });
+    }
+    atoms[2] = BackboneResidueAtoms {
+        n: [-3.3, 1.46, 0.0],
+        ca: [-3.3, 0.0, 0.0],
+        c: [-3.3, -0.5, 1.4],
+        o: [-3.3, -1.6, 1.6],
+        cb: [-2.4, 0.0, -1.2],
+    };
+    atoms[7] = BackboneResidueAtoms {
+        n: [3.3, 1.46, 0.0],
+        ca: [3.3, 0.0, 0.0],
+        c: [3.3, -0.5, 1.4],
+        o: [3.3, -1.6, 1.6],
+        cb: [2.4, 0.0, -1.2],
+    };
+    let inp = HseSapInput {
+        residues: Some(&seq),
+        cryo_em_twilight_policy: CryoEmTwilightPolicy::AllowOver2_2A,
+        ..HseSapInput::new(&atoms)
+    };
+    let (_, sum) = compute_spatial_conservation_hse_sap_with_input(&inp);
+    assert_eq!(sum.ambiguous_cryoem_disulfide_pairs.len(), 1);
+    assert_eq!(sum.ambiguous_cryoem_disulfide_cysteines_count, 2);
+
+    let wire = serde_json::to_string(&sum).expect("serialize SpatialConservationSummaryDto");
+    assert!(
+        wire.contains("ambiguous_cryoem_disulfide_pairs"),
+        "wire JSON must include ambiguous_cryoem_disulfide_pairs: {wire}"
+    );
+    assert!(
+        wire.contains("ambiguous_cryoem_disulfide_cysteines_count"),
+        "wire JSON must include ambiguous_cryoem_disulfide_cysteines_count: {wire}"
+    );
+    let rt: SpatialConservationSummaryDto =
+        serde_json::from_str(&wire).expect("deserialize SpatialConservationSummaryDto");
+    assert_eq!(rt.ambiguous_cryoem_disulfide_pairs.len(), 1);
+    assert_eq!(rt.ambiguous_cryoem_disulfide_cysteines_count, 2);
+    let accounted = rt
+        .disulfide_pairs_total_count
+        .saturating_mul(2)
+        .saturating_add(rt.metal_coordinated_cysteines_count)
+        .saturating_add(rt.exposed_free_cysteines_total_count)
+        .saturating_add(rt.buried_free_cysteines_count)
+        .saturating_add(rt.ambiguous_cryoem_disulfide_cysteines_count);
+    assert_eq!(accounted, 2);
 }

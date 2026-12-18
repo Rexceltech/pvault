@@ -85,7 +85,7 @@ fn is_valid_sasa_coord(p: [f32; 3]) -> bool {
 /// Builds a right-handed orthonormal local frame `[e1, e2, e3]` from `(N, CA, C)` so Shrake–Rupley
 /// quadrature points co-rotate rigidly with the protein under any $SE(3)$ transformation.
 #[inline]
-fn backbone_local_frame(bb: &BackboneResidueAtoms) -> [[f32; 3]; 3] {
+pub(super) fn backbone_local_frame(bb: &BackboneResidueAtoms) -> [[f32; 3]; 3] {
     const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if !is_valid_sasa_coord(bb.n) || !is_valid_sasa_coord(bb.ca) || !is_valid_sasa_coord(bb.c) {
         return IDENTITY;

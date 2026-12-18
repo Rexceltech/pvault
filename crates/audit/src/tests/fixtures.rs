@@ -305,6 +305,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         buffer_audit: chain.buffer_audit.unwrap_or_default(),
         covalent_charge_input: None,
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
         mature_non_metal_non_lipobox_cys_count: chain.cys_count,
         interchain_disulfide_cys_count: chain
             .surface_audit

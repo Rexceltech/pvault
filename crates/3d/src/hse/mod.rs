@@ -51,6 +51,8 @@ pub use self::contacts::{
     overlay_oligomeric_interface_onto_reliability,
 };
 pub use self::coord_mode::HseCoordinateMode;
+#[cfg(test)]
+pub(crate) use self::cys_matching_and_sasa::compute_cys_sg_sasa_a2;
 pub use self::cys_matching_and_sasa::{
     CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX, CYS_EXPOSED_SG_SASA_MIN_A2, DISULFIDE_CB_IDEAL_A,
     DISULFIDE_FALLBACK_MIN_CA_A, DISULFIDE_FALLBACK_MIN_CB_A,

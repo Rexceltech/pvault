@@ -1838,6 +1838,9 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
     pub(crate) covalent_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
     pub(crate) membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy,
+    /// Authoritative topology predictor source (`Pvtopo01V3` vs `SignalpHmm`) threaded into
+    /// deferred multimer `NO_TM_IN_MEMBRANE_INTENT` diagnostics (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    pub(crate) topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource,
     pub(crate) mature_non_metal_non_lipobox_cys_count: u16,
     pub(crate) interchain_disulfide_cys_count: u16,
     pub(crate) pending_unmodeled_odd_cys_secreted:
@@ -1888,6 +1891,7 @@ impl ChainEvaluatedSummary {
             buffer_audit: self.buffer_audit,
             covalent_charge_input: self.covalent_charge_input,
             membrane_zero_tm_policy: self.membrane_zero_tm_policy,
+            topology_predictor_source: self.topology_predictor_source,
             mature_non_metal_non_lipobox_cys_count: self.mature_non_metal_non_lipobox_cys_count,
             interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
             pending_unmodeled_odd_cys_secreted: None,
@@ -1918,6 +1922,7 @@ impl ChainEvaluatedSummary {
             buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto::default(),
             covalent_charge_input: None,
             membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+            topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
             mature_non_metal_non_lipobox_cys_count: 0,
             interchain_disulfide_cys_count: 0,
             pending_unmodeled_odd_cys_secreted: None,
@@ -2347,6 +2352,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         ) = collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
         Ok(finalize_diagnostics_and_assemble_report(
             input,
+            self.topo_model(),
             batch_dms,
             NormalizedReportAssembly {
                 novelty_eval,
@@ -3064,6 +3070,7 @@ fn collect_report_template_caveats_and_cofactor_authority(
 
 fn finalize_diagnostics_and_assemble_report(
     input: &AuditCoreRequest<'_>,
+    topo_model: Option<&pvault_query::service::MappedPvTopoModel>,
     batch_dms: chain_eval::BatchAndDmsEvalOutcome,
     mut parts: NormalizedReportAssembly,
 ) -> ConstructAuditReportDto {
@@ -3077,7 +3084,11 @@ fn finalize_diagnostics_and_assemble_report(
         &mut parts.raw_sink,
     );
     emit_batch_validation_findings(input.batch_findings, &mut parts.raw_sink);
-    diagnostics::emit_secreted_signal_peptide_deleted_conflicts(input, &mut parts.raw_sink);
+    diagnostics::emit_secreted_signal_peptide_deleted_conflicts(
+        input,
+        topo_model,
+        &mut parts.raw_sink,
+    );
     diagnostics::emit_host_compatibility_skipped(input.query.host, &mut parts.raw_sink);
     let valid_1d_count = input
         .prepared

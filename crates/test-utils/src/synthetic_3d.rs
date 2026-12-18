@@ -662,7 +662,7 @@ impl<'a> StockholmClusterSpec<'a> {
         s.rows = rows;
         s.member_id_width = 3;
         s.alts = b"DEKRNQSTAVILMFY";
-        s.schedule = sched(1, 7, 5, 3, 5, StockholmCollisionMode::SkipIfSame);
+        s.schedule = sched(1, 7, 3, 3, 4, StockholmCollisionMode::SkipIfSame);
         s
     }
 

@@ -9,7 +9,7 @@
 //!   DP-cell-capped (`MAX_TIER1_CENTROID_DP_CELLS = 16_777_216`) with $O(L)$ zero-DP identity fast path,
 //! - Tier 2: Strictly bounded 1-pass Syncmer fallback (`<= 8` unique probes/batch, `16..=4,096 aa`,
 //!   top `1..=2` clusters at `>= 40%` ID and `>= 60%` coverage, `<= 64` projected homologs),
-//! - Tier 3: Single-sequence (`NEFF = 1.0`) calibrated BLOSUM62 pseudocount smoothing,
+//! - Tier 3: Single-sequence (`NEFF = 1.0`) raw empirical `.hhm` fallback (downstream `HHsearch` applies pseudocounts once),
 //! - Emits ASCII-sorted `pdb70_{a3m,hhm}.ff{data,index}` enforcing `MAX_COLABFOLD_TEMPLATE_UNCOMPRESSED_BYTES`
 //!   (intentionally omitting `pdb70_cs219.ff{data,index}` so stock `colabfold.py` can create its
 //!   `pdb70_cs219.ffindex -> pdb70_a3m.ffindex` symlink and empty `pdb70_cs219.ffdata` cleanly).
@@ -105,7 +105,7 @@ pub enum TemplateProfileTier {
     P3dJoinCluster = 1,
     /// Tier 2: Bounded 1-pass Syncmer fallback profile.
     SyncmerFallback = 2,
-    /// Tier 3: Single-sequence (`NEFF = 1.0`) calibrated BLOSUM62 pseudocount fallback.
+    /// Tier 3: Single-sequence (`NEFF = 1.0`) raw empirical `.hhm` fallback.
     OrphanSingleSeq = 3,
 }
 

@@ -1334,3 +1334,219 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
         );
     }
 }
+
+/// Property Test #1 (`INV-W1-PSSM-LAMBDA-1` & `INV-W1-PSSM-GAP-SUBDOMAIN-2`):
+/// Across arbitrary biased / coiled-coil / poly-X queries (including `< 20` unbiased columns)
+/// aligned against composition-matched decoys, `CompositionBiasMode::LocalSlidingWindow20` MUST
+/// satisfy `lambda(biased) <= lambda(unbiased)`, `bit_score(biased) <= bit_score(unbiased)`, and
+/// `e_val(biased) >= e_val(unbiased)`. Additionally verifies soft-subdomain local-SW $\lambda$
+/// conservatism when gapped seed centroids produce a contiguous `>= 20`-column softened subdomain.
+mod pssm_wave1_property_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use pvault_core::search::{
+        CalibratedKaModel, PssmSeedCentroid, compute_karlin_altschul_stats_with_model,
+        score_pass1_pssm_local_sw,
+    };
+    use pvault_core::types::{DeltaOp, SequenceDelta};
+
+    fn build_biased_query(
+        mode: u8,
+        aa_idx: usize,
+        len: usize,
+        unbiased_prefix: usize,
+    ) -> Vec<Residue> {
+        let primary = Residue::ALL[aa_idx % 20];
+        let secondary = Residue::ALL[(aa_idx + 5) % 20];
+        let mut q = Vec::with_capacity(len);
+        for i in 0..unbiased_prefix.min(len) {
+            q.push(Residue::ALL[(i * 7 + aa_idx) % 20]);
+        }
+        while q.len() < len {
+            let r = match mode % 3 {
+                0 => primary, // Poly-X homopolymer
+                1 => {
+                    // Coiled-coil / low-complexity heptad (E/L/K/Q enriched)
+                    const CC: [Residue; 7] = [
+                        Residue::L,
+                        Residue::E,
+                        Residue::E,
+                        Residue::L,
+                        Residue::K,
+                        Residue::Q,
+                        Residue::E,
+                    ];
+                    CC[q.len() % 7]
+                }
+                _ => {
+                    if q.len() % 2 == 0 {
+                        primary
+                    } else {
+                        secondary
+                    }
+                }
+            };
+            q.push(r);
+        }
+        q
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn proptest_hauser_pssm_local_bias_never_inflates_lambda_or_deflates_decoy_evalue(
+            mode in 0u8..3,
+            aa_idx in 0usize..20,
+            q_len in 20usize..=90,
+            unbiased_prefix in 0usize..=19,
+        ) {
+            let query = build_biased_query(mode, aa_idx, q_len, unbiased_prefix);
+            let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+            let m_disabled = pssm.calibrated_ka_model(CompositionBiasMode::Disabled);
+            let m_biased = pssm.calibrated_ka_model(CompositionBiasMode::LocalSlidingWindow20);
+
+            prop_assert!(
+                m_biased.params.lambda <= m_disabled.params.lambda + 1e-12,
+                "LocalSlidingWindow20 inflated lambda: {} > {}",
+                m_biased.params.lambda,
+                m_disabled.params.lambda
+            );
+
+            // Composition-matched decoy (reversed query preserves exact amino acid composition)
+            let mut decoy = query.clone();
+            decoy.reverse();
+            let mut scratch = AlignerScratch::new();
+            let raw_unbiased = score_pass1_pssm_local_sw(&pssm, &decoy, &[], &mut scratch);
+            let raw_biased =
+                score_pass1_pssm_local_sw(&pssm, &decoy, pssm.local_comp_bias(), &mut scratch);
+            prop_assert!(raw_biased <= raw_unbiased);
+
+            let q_len_u16 = u16::try_from(query.len()).expect("query len fits u16");
+            let d_len_u16 = u16::try_from(decoy.len()).expect("decoy len fits u16");
+            let st_unbiased = compute_karlin_altschul_stats_with_model(
+                raw_unbiased,
+                q_len_u16,
+                d_len_u16,
+                10_000_000,
+                30_000,
+                m_disabled,
+            );
+            let st_biased = compute_karlin_altschul_stats_with_model(
+                raw_biased,
+                q_len_u16,
+                d_len_u16,
+                10_000_000,
+                30_000,
+                m_biased,
+            );
+            prop_assert!(
+                st_biased.bit_score <= st_unbiased.bit_score + 1e-9,
+                "Biased bit score exceeded unbiased: {} > {}",
+                st_biased.bit_score,
+                st_unbiased.bit_score
+            );
+            prop_assert!(
+                st_biased.e_value >= st_unbiased.e_value * (1.0 - 1e-9),
+                "Biased E-value deflated below unbiased: {} < {}",
+                st_biased.e_value,
+                st_unbiased.e_value
+            );
+        }
+
+        #[test]
+        fn proptest_pssm_contiguous_soft_subdomain_caps_gapped_lambda(
+            flank_left in 10usize..=40,
+            soft_len in 20usize..=35,
+            flank_right in 10usize..=40,
+        ) {
+            let total_len = flank_left + soft_len + flank_right;
+            let query: Vec<Residue> = (0..total_len)
+                .map(|i| Residue::ALL[(i * 7 + 3) % 20])
+                .collect();
+
+            // Build 4 seed centroids: 3 ungapped diverse homologs + 1 seed deleting the entire
+            // `soft_len` subdomain (`del_rate = 0.25 >= 0.15` => `gap_open = -9` across `soft_len`).
+            let make_sub_row = |shift: usize| -> Vec<Residue> {
+                (0..total_len)
+                    .map(|i| Residue::ALL[(i * 7 + 3 + shift) % 20])
+                    .collect()
+            };
+            let s1 = make_sub_row(1);
+            let s2 = make_sub_row(2);
+            let s3 = make_sub_row(3);
+            let mut s_del = make_sub_row(4);
+            s_del.drain(flank_left..flank_left + soft_len);
+
+            let nz = |n: usize| {
+                core::num::NonZeroU16::new(u16::try_from(n).expect("len fits u16"))
+                    .expect("non-zero len")
+            };
+            let full_delta = SequenceDelta {
+                start_pos: 0,
+                ops: vec![DeltaOp::Match { len: nz(total_len) }],
+            };
+            let del_delta = SequenceDelta {
+                start_pos: 0,
+                ops: vec![
+                    DeltaOp::Match {
+                        len: nz(flank_left),
+                    },
+                    DeltaOp::Delete { len: nz(soft_len) },
+                    DeltaOp::Match {
+                        len: nz(flank_right),
+                    },
+                ],
+            };
+
+            let seeds = [
+                PssmSeedCentroid {
+                    residues: &s1,
+                    query_to_centroid: &full_delta,
+                    pct_id_aligned: 60,
+                    member_count: 1,
+                },
+                PssmSeedCentroid {
+                    residues: &s2,
+                    query_to_centroid: &full_delta,
+                    pct_id_aligned: 60,
+                    member_count: 1,
+                },
+                PssmSeedCentroid {
+                    residues: &s3,
+                    query_to_centroid: &full_delta,
+                    pct_id_aligned: 60,
+                    member_count: 1,
+                },
+                PssmSeedCentroid {
+                    residues: &s_del,
+                    query_to_centroid: &del_delta,
+                    pct_id_aligned: 60,
+                    member_count: 1,
+                },
+            ];
+
+            let pssm = QueryPssmProfile::from_seed_centroids(&query, &seeds);
+            let soft_run = (flank_left..flank_left + soft_len)
+                .filter(|&qi| pssm.col_gap_penalty(qi).gap_open >= -10)
+                .count();
+            prop_assert!(soft_run >= 20, "expected >= 20 softened cols, got {soft_run}");
+            let has_neg9_run = (flank_left..flank_left + soft_len)
+                .all(|qi| pssm.col_gap_penalty(qi).gap_open >= -9);
+
+            let ratio = pssm.ungapped_lambda_ratio(CompositionBiasMode::Disabled);
+            let model = pssm.calibrated_ka_model(CompositionBiasMode::Disabled);
+            let expected_ceiling = if has_neg9_run {
+                CalibratedKaModel::BLOSUM62_GAPPED_9_1.params.lambda * ratio
+            } else {
+                CalibratedKaModel::BLOSUM62_GAPPED_10_1.params.lambda * ratio
+            };
+            prop_assert!(
+                model.params.lambda <= expected_ceiling + 1e-12,
+                "Contiguous >= 20-col softened subdomain lambda {} exceeded conservative anchor {}",
+                model.params.lambda,
+                expected_ceiling
+            );
+        }
+    }
+}

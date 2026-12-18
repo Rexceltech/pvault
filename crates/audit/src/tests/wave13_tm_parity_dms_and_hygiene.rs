@@ -101,9 +101,11 @@ fn emit_slice_with_one_d_and_bayes(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    /// `INV-W13-TM-POSTERIOR-SSOT-1` (`A1`): `TM_IN_CYTOSOLIC` and `TM_ANCHOR_IN_SECRETED` MUST
-    /// NEVER fire when calibrated `TmHelixPosterior` is `< 0.50`, non-finite, `ConfidentNegative`,
-    /// or neutral `0.50` under `AmbiguousAbstain`, while true `>= 0.50` confident TMs still fire.
+    /// `INV-W13-TM-POSTERIOR-SSOT-1` + `INV-W1-PVTOPO-TM-AUTHORITY-3`: `TM_IN_CYTOSOLIC` and
+    /// `TM_ANCHOR_IN_SECRETED` MUST NEVER fire when `TmHelixPosterior` is `< 0.50`, non-finite,
+    /// `ConfidentNegative`, or heuristic `Unlikely`, while true `>= 0.50` TMs still fire AND any
+    /// withheld TM conflict on `tm_helices >= 1` emits an explicit `TOPOLOGY_CHECK_SKIPPED`
+    /// witness (zero silent drop).
     #[test]
     fn prop_w13_tm_conflict_never_fires_below_half_or_abstained(
         p_raw in prop_oneof![
@@ -116,6 +118,7 @@ proptest! {
             Just(f32::INFINITY),
         ],
         tier_idx in 0u8..3u8,
+        verdict_idx in 0u8..3u8,
         is_secreted in any::<bool>(),
     ) {
         let tier = match tier_idx {
@@ -123,18 +126,32 @@ proptest! {
             1 => BayesianDecisionTier::AmbiguousAbstain,
             _ => BayesianDecisionTier::ConfidentPositive,
         };
+        let heuristic_verdict = match verdict_idx {
+            0 => pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely,
+            1 => pvault_core::biophysics::HeuristicDecisionVerdict::Indeterminate,
+            _ => pvault_core::biophysics::HeuristicDecisionVerdict::Likely,
+        };
+        let calibrated = if p_raw.is_finite() {
+            pvault_core::biophysics::CalibratedPosterior::from_precalibrated_prob(
+                f64::from(p_raw),
+                false,
+            )
+        } else {
+            pvault_core::biophysics::CalibratedPosterior::Abstained
+        };
         let post = TmHelixPosterior {
             p_tm: p_raw,
-            log_odds: if p_raw.is_finite() { p_raw - 0.5 } else { 0.0 },
+            log_odds: if p_raw.is_finite() { p_raw - 0.5 } else { f32::NAN },
+            calibrated,
             tier,
+            heuristic_verdict,
             evidence_terms: EvidenceTrail::new(),
         };
         let admitted = tm_helix_posterior_passes_admission(&post);
         if !p_raw.is_finite()
             || p_raw < 0.50
             || tier == BayesianDecisionTier::ConfidentNegative
-            || (p_raw.to_bits() == 0.50_f32.to_bits()
-                && tier == BayesianDecisionTier::AmbiguousAbstain)
+            || heuristic_verdict == pvault_core::biophysics::HeuristicDecisionVerdict::Unlikely
         {
             prop_assert!(!admitted);
         } else {
@@ -168,6 +185,12 @@ proptest! {
         };
         let fired = flat.iter().any(|d| d.code == target_code);
         prop_assert_eq!(fired, admitted);
+        if !admitted {
+            prop_assert!(
+                flat.iter().any(|d| d.code == TestDiagCode::Skipped(AuditSkippedCode::TopologyCheckSkipped)),
+                "withheld TM conflict on tm_helices=1 MUST emit TopologyCheckSkipped witness (zero silent drop)"
+            );
+        }
     }
 
     /// `INV-W13-TEMPLATE-HOLO-OVERLAP-3` (`A3`): `TruncatedHoloTemplate` is entered strictly iff

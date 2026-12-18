@@ -901,9 +901,7 @@ pub struct QueryPssmProfile {
     col_gaps: Vec<QueryColGapPenalty>,
     local_comp_bias: Vec<i8>,
     score_scale_q10: u16,
-    lambda_unbiased: f64,
     ungapped_lambda_ratio_unbiased: f64,
-    ungapped_lambda_ratio_biased: OnceLock<f64>,
     gap_ka_model: CalibratedKaModel,
     striped_unbiased: OnceLock<Option<StripedPssmProfileI16>>,
     striped_local_bias: OnceLock<Option<StripedPssmProfileI16>>,
@@ -979,10 +977,9 @@ fn solve_log_mgf_bracketed(inv_denom: f64, mut eval_mgf: impl FnMut(f64) -> (f64
 /// (`40_000 * 100_000 = 4_000_000_000 < u32::MAX`, strictly overflow-free).
 const COMPACT_MGF_MAX_Q_LEN: usize = 40_000;
 
-/// Minimum number of unbiased (`bias == 0`) columns required in a heterogeneous multi-domain query
-/// to enforce the Karlin–Altschul local-alignment minimum-$\lambda$ guard (preventing a heavily
-/// penalized low-complexity tail from artificially inflating $\lambda$ for an unbiased globular core).
-const MULTIDOMAIN_UNBIASED_CORE_MIN_COLS: usize = 20;
+/// Minimum contiguous softened-gap column run (`>= 20 aa`) triggering conservative NCBI `(10,1)` /
+/// `(9,1)` local-alignment Karlin–Altschul anchoring (`INV-W1-PSSM-GAP-SUBDOMAIN-2`).
+const SOFT_GAP_SUBDOMAIN_MIN_COLS: usize = 20;
 
 /// Fast safeguarded Newton-Raphson log-MGF solver over a compact contiguous integer score range
 /// `[-16, +15]` using a single geometric recurrence (`e_cur *= e_step`) and exact 5-decimal
@@ -1045,16 +1042,11 @@ fn solve_ungapped_karlin_lambda_compact(q_len: usize, hist_per100k: &[u32; 32]) 
     clippy::cast_precision_loss,
     reason = "Score histogram weights and q_len fit in f64 mantissa"
 )]
-fn solve_ungapped_karlin_lambda_wide_with_bias(
-    rows: &[[i8; Residue::COUNT]],
-    bias: Option<&[i8]>,
-) -> f64 {
+fn solve_ungapped_karlin_lambda_wide(rows: &[[i8; Residue::COUNT]]) -> f64 {
     let mut hist_per100k = [0u64; 256];
-    for (idx, r) in rows.iter().enumerate() {
-        let b = bias.and_then(|sl| sl.get(idx).copied()).unwrap_or(0);
+    for r in rows {
         for (a, &p_100k) in BLOSUM62_BG_PER_100K.iter().enumerate() {
-            let eff = r[a].saturating_add(b);
-            let bucket = usize::from(eff.wrapping_sub(i8::MIN).cast_unsigned());
+            let bucket = usize::from(r[a].wrapping_sub(i8::MIN).cast_unsigned());
             hist_per100k[bucket] += u64::from(p_100k.cast_unsigned());
         }
     }
@@ -1101,100 +1093,27 @@ fn solve_ungapped_karlin_lambda_wide_with_bias(
     })
 }
 
-fn solve_ungapped_karlin_lambda_with_optional_bias(
-    rows: &[[i8; Residue::COUNT]],
-    bias: Option<&[i8]>,
-) -> f64 {
+fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
     if rows.is_empty() {
         return BLOSUM62_UNGAPPED_LAMBDA;
     }
     if rows.len() > COMPACT_MGF_MAX_Q_LEN {
-        return solve_ungapped_karlin_lambda_wide_with_bias(rows, bias);
+        return solve_ungapped_karlin_lambda_wide(rows);
     }
     // 128-byte (2 cache lines) branchless stack fast path for canonical score range [-16, +15].
     let mut hist_per100k = [0u32; 32];
     let mut oob = 0u8;
-    for (idx, r) in rows.iter().enumerate() {
-        let b = bias.and_then(|sl| sl.get(idx).copied()).unwrap_or(0);
+    for r in rows {
         for (a, &p_100k) in BLOSUM62_BG_PER_100K.iter().enumerate() {
-            let eff = r[a].saturating_add(b);
-            let shifted = eff.wrapping_sub(-16).cast_unsigned();
+            let shifted = r[a].wrapping_sub(-16).cast_unsigned();
             oob |= shifted & !31;
             hist_per100k[usize::from(shifted & 31)] += p_100k.cast_unsigned();
         }
     }
     if oob != 0 {
-        return solve_ungapped_karlin_lambda_wide_with_bias(rows, bias);
+        return solve_ungapped_karlin_lambda_wide(rows);
     }
     solve_ungapped_karlin_lambda_compact(rows.len(), &hist_per100k)
-}
-
-fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
-    solve_ungapped_karlin_lambda_with_optional_bias(rows, None)
-}
-
-/// Solves ungapped Karlin–Altschul $\lambda_{\text{PSSM}}$ on the active `LocalSlidingWindow20`
-/// scoring rows `rows[q][a].saturating_add(local_comp_bias[q])`, safeguarded on heterogeneous
-/// multi-domain queries (`>= 20` unbiased columns) by `min(lambda_biased_full, lambda_unbiased_core)`
-/// so a penalized low-complexity tail never inflates the local-alignment $\lambda$ of an unbiased
-/// globular core (`INV-3`).
-fn solve_ungapped_karlin_lambda_active_biased(
-    rows: &[[i8; Residue::COUNT]],
-    local_comp_bias: &[i8],
-    lambda_unbiased_full: f64,
-) -> f64 {
-    if rows.is_empty() || local_comp_bias.iter().all(|&b| b == 0) {
-        return lambda_unbiased_full;
-    }
-    let lambda_biased_full =
-        solve_ungapped_karlin_lambda_with_optional_bias(rows, Some(local_comp_bias));
-
-    // Check whether a substantial unbiased core (`>= 20` columns with `bias == 0`) coexists with
-    // biased/low-complexity regions; local SW alignments stay inside the unbiased domain whose tail
-    // decays at `lambda_unbiased_core <= lambda_biased_full`.
-    let n_unbiased = local_comp_bias
-        .iter()
-        .take(rows.len())
-        .filter(|&&b| b == 0)
-        .count();
-    if n_unbiased < MULTIDOMAIN_UNBIASED_CORE_MIN_COLS {
-        return lambda_biased_full;
-    }
-
-    let lambda_unbiased_core = if n_unbiased <= COMPACT_MGF_MAX_Q_LEN {
-        let mut hist_per100k = [0u32; 32];
-        let mut oob = 0u8;
-        for (idx, r) in rows.iter().enumerate() {
-            if local_comp_bias.get(idx).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            for (a, &p_100k) in BLOSUM62_BG_PER_100K.iter().enumerate() {
-                let shifted = r[a].wrapping_sub(-16).cast_unsigned();
-                oob |= shifted & !31;
-                hist_per100k[usize::from(shifted & 31)] += p_100k.cast_unsigned();
-            }
-        }
-        if oob != 0 {
-            let core_rows: Vec<[i8; Residue::COUNT]> = rows
-                .iter()
-                .enumerate()
-                .filter(|&(idx, _)| local_comp_bias.get(idx).copied().unwrap_or(0) == 0)
-                .map(|(_, &r)| r)
-                .collect();
-            solve_ungapped_karlin_lambda_wide_with_bias(&core_rows, None)
-        } else {
-            solve_ungapped_karlin_lambda_compact(n_unbiased, &hist_per100k)
-        }
-    } else {
-        let core_rows: Vec<[i8; Residue::COUNT]> = rows
-            .iter()
-            .enumerate()
-            .filter(|&(idx, _)| local_comp_bias.get(idx).copied().unwrap_or(0) == 0)
-            .map(|(_, &r)| r)
-            .collect();
-        solve_ungapped_karlin_lambda_wide_with_bias(&core_rows, None)
-    };
-    lambda_biased_full.min(lambda_unbiased_core)
 }
 
 /// Fast `O(L + 400)` exact Karlin-Altschul `lambda_u` solver for unaligned BLOSUM62 prior rows,
@@ -1208,7 +1127,7 @@ fn solve_ungapped_karlin_lambda_blosum62_query(query: &[Residue]) -> f64 {
             .iter()
             .map(|&q| BLOSUM62_SCORES[q.as_usize()])
             .collect();
-        return solve_ungapped_karlin_lambda_wide_with_bias(&rows, None);
+        return solve_ungapped_karlin_lambda_wide(&rows);
     }
     let mut aa_counts = [0u32; Residue::COUNT];
     for &q in query {
@@ -1431,57 +1350,26 @@ fn compute_profile_local_composition_bias(rows: &[[i8; Residue::COUNT]], out_del
     }
 }
 
+/// Returns the gap-softening $\lambda$-attenuation ratio derived directly from
+/// [`compute_gap_calibrated_ka_model`] (`INV-W1-PSSM-GAP-SUBDOMAIN-2`).
 #[cfg(test)]
-#[inline]
-const fn col_gap_lambda_ratio(gap: QueryColGapPenalty) -> f64 {
-    match gap.gap_open {
-        ..=-11 => 1.0,
-        -10 => BLOSUM62_GAPPED_LAMBDA_10_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
-        -9.. => BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1,
-    }
-}
-
-/// Computes the position-specific gap-softening $\lambda$-attenuation multiplier
-/// $\gamma_{\text{gap}} = 1 - \frac{1}{L}\sum_{i=1}^{L}(1 - r(g_{\text{open},i}))
-/// = 1 - f_{\text{soft}} \cdot \bar{d}_{\text{soft}} \in [r(-9), 1.0]$ (`INV-PSSM-GAP-LAMBDA-CALIB-1`),
-/// where $r(g)$ is the NCBI BLAST `blast_stat.c` logarithmic-regime gapped-$\lambda$ ratio for
-/// `gap_open <= -9`.
-///
-/// Strictly linear in softened fraction $f_{\text{soft}} = N_{\text{soft}} / L$ and exact at both
-/// endpoints (`== 1.0` bit-identically when `N_soft == 0` including tightened core columns `-14/-2`;
-/// equals exact `r(g)` when all `L` columns share uniform softened `gap_open = g`).
-#[cfg(test)]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Query length q_len <= 16,384 fits exactly in f64 mantissa"
-)]
 fn compute_gap_lambda_attenuation(q_len: usize, col_gaps: &[QueryColGapPenalty]) -> f64 {
-    if q_len == 0 {
-        return 1.0;
-    }
-    let mut deficit = 0.0f64;
-    let mut n_soft = 0usize;
-    for &gap in col_gaps.iter().take(q_len) {
-        if gap.gap_open > -11 {
-            deficit += 1.0 - col_gap_lambda_ratio(gap);
-            n_soft += 1;
-        }
-    }
-    if n_soft == 0 {
-        return 1.0;
-    }
-    let mean_deficit = deficit / (q_len as f64);
-    let floor = BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1;
-    (1.0 - mean_deficit).clamp(floor, 1.0)
+    compute_gap_calibrated_ka_model(q_len, col_gaps)
+        .params
+        .lambda
+        / BLOSUM62_GAPPED_LAMBDA_11_1
 }
 
 /// Interpolates all five published NCBI `blast_stat.c` BLOSUM62 gapped Karlin–Altschul parameters
 /// $(\lambda, K, H, \alpha/\lambda, \beta)$ across `(11,1)`, `(10,1)` (`0.243, 0.024, 0.100, 2.5, -44.0`),
-/// and `(9,1)` (`0.206, 0.010, 0.052, 4.0, -87.0`) by per-column gap-open fractions (`INV-3`).
-///
-/// Exact at all three published NCBI anchors (bit-identical to `BLOSUM62_GAPPED_11_1` when `n_soft == 0`),
-/// linear in $(\lambda, H, \alpha, \beta)$, and log-linear in $K$ so bit score is strictly linear in
-/// softened column fractions.
+/// and `(9,1)` (`0.206, 0.010, 0.052, 4.0, -87.0`) with a conservative contiguous softened-subdomain
+/// floor (`INV-W1-PSSM-GAP-SUBDOMAIN-2`):
+/// - Exact at all three published NCBI anchors (`(11,1)`, `(10,1)`, `(9,1)`).
+/// - If any contiguous run of `>= 20` columns has `gap_open >= -9`, returns exact `(9,1)` so local
+///   SW alignments inside flexible subdomains never overstate bit scores or understate E-values.
+/// - Else if any contiguous run of `>= 20` columns has `gap_open >= -10`, shifts `(11,1)` weight into
+///   `(10,1)` (`w_11' = 0, w_10' = w_10 + w_11, w_9' = w_9`), preserving exact `(10,1)` identity when
+///   `n_9 == 0` and strict monotonicity in all five coupled parameters as any column softens.
 #[expect(
     clippy::cast_precision_loss,
     reason = "Query length q_len <= 16,384 fits exactly in f64 mantissa"
@@ -1495,27 +1383,51 @@ fn compute_gap_calibrated_ka_model(
     }
     let mut n_10 = 0usize;
     let mut n_9 = 0usize;
+    let mut run_ge_neg10 = 0usize;
+    let mut max_run_ge_neg10 = 0usize;
+    let mut run_ge_neg9 = 0usize;
+    let mut max_run_ge_neg9 = 0usize;
     for &gap in col_gaps.iter().take(q_len) {
         match gap.gap_open {
-            ..=-11 => {}
-            -10 => n_10 += 1,
-            -9.. => n_9 += 1,
+            ..=-11 => {
+                run_ge_neg10 = 0;
+                run_ge_neg9 = 0;
+            }
+            -10 => {
+                n_10 += 1;
+                run_ge_neg10 += 1;
+                max_run_ge_neg10 = max_run_ge_neg10.max(run_ge_neg10);
+                run_ge_neg9 = 0;
+            }
+            -9.. => {
+                n_9 += 1;
+                run_ge_neg10 += 1;
+                max_run_ge_neg10 = max_run_ge_neg10.max(run_ge_neg10);
+                run_ge_neg9 += 1;
+                max_run_ge_neg9 = max_run_ge_neg9.max(run_ge_neg9);
+            }
         }
     }
     if n_10 == 0 && n_9 == 0 {
         return CalibratedKaModel::BLOSUM62_GAPPED_11_1;
     }
-    if n_10 == q_len {
-        return CalibratedKaModel::BLOSUM62_GAPPED_10_1;
-    }
-    if n_9 == q_len {
+    if n_9 == q_len || max_run_ge_neg9 >= SOFT_GAP_SUBDOMAIN_MIN_COLS {
         return CalibratedKaModel::BLOSUM62_GAPPED_9_1;
+    }
+    if n_10 == q_len || (max_run_ge_neg10 >= SOFT_GAP_SUBDOMAIN_MIN_COLS && n_9 == 0) {
+        return CalibratedKaModel::BLOSUM62_GAPPED_10_1;
     }
     let n_11 = q_len - n_10 - n_9;
     let inv_q = 1.0 / (q_len as f64);
-    let w_11 = (n_11 as f64) * inv_q;
-    let w_10 = (n_10 as f64) * inv_q;
-    let w_9 = (n_9 as f64) * inv_q;
+    let (w_11, w_10, w_9) = if max_run_ge_neg10 >= SOFT_GAP_SUBDOMAIN_MIN_COLS {
+        (0.0, ((n_11 + n_10) as f64) * inv_q, (n_9 as f64) * inv_q)
+    } else {
+        (
+            (n_11 as f64) * inv_q,
+            (n_10 as f64) * inv_q,
+            (n_9 as f64) * inv_q,
+        )
+    };
 
     let m11 = CalibratedKaModel::BLOSUM62_GAPPED_11_1;
     let m10 = CalibratedKaModel::BLOSUM62_GAPPED_10_1;
@@ -1628,9 +1540,7 @@ impl QueryPssmProfile {
             col_gaps,
             local_comp_bias,
             score_scale_q10,
-            lambda_unbiased,
             ungapped_lambda_ratio_unbiased,
-            ungapped_lambda_ratio_biased: OnceLock::new(),
             gap_ka_model,
             striped_unbiased: OnceLock::new(),
             striped_local_bias: OnceLock::new(),
@@ -1700,27 +1610,13 @@ impl QueryPssmProfile {
     }
 
     /// Returns the unattenuated ungapped Karlin–Altschul $\lambda_{\text{PSSM}} / \lambda_{u,\text{B62}}$
-    /// ratio matching `comp_bias` (`rows` for `Disabled`; active biased rows with multi-domain guard for
-    /// `LocalSlidingWindow20`).
+    /// ratio strictly anchored to the unbiased PSSM rows (`INV-W1-PSSM-LAMBDA-1`): under Hauser et al.
+    /// (2016) / `MMseqs2` `LocalSlidingWindow20`, negative local bias `b_i <= 0` is subtracted from
+    /// raw scores while $\lambda$ stays fixed so biased-decoy significance strictly decreases.
     #[inline]
     #[must_use]
-    pub fn ungapped_lambda_ratio(&self, comp_bias: CompositionBiasMode) -> f64 {
-        match comp_bias {
-            CompositionBiasMode::Disabled => self.ungapped_lambda_ratio_unbiased,
-            CompositionBiasMode::LocalSlidingWindow20 => {
-                *self.ungapped_lambda_ratio_biased.get_or_init(|| {
-                    if self.rows.is_empty() {
-                        return 1.0;
-                    }
-                    let lambda_biased = solve_ungapped_karlin_lambda_active_biased(
-                        &self.rows,
-                        &self.local_comp_bias,
-                        self.lambda_unbiased,
-                    );
-                    clamp_ungapped_lambda_ratio(lambda_biased)
-                })
-            }
-        }
+    pub const fn ungapped_lambda_ratio(&self, _comp_bias: CompositionBiasMode) -> f64 {
+        self.ungapped_lambda_ratio_unbiased
     }
 
     /// Returns the full 5-parameter gap- and active-row-calibrated Karlin–Altschul model
@@ -4155,7 +4051,7 @@ mod tests {
     fn test_pssm_gap_lambda_ncbi_table_concavity_and_uniform_exactness() {
         use super::{
             BLOSUM62_GAPPED_LAMBDA_9_1, BLOSUM62_GAPPED_LAMBDA_10_1, BLOSUM62_GAPPED_LAMBDA_11_1,
-            BLOSUM62_UNGAPPED_LAMBDA, MIN_LOGARITHMIC_GAP_OPEN_PENALTY, col_gap_lambda_ratio,
+            BLOSUM62_UNGAPPED_LAMBDA, MIN_LOGARITHMIC_GAP_OPEN_PENALTY,
             compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
             solve_ungapped_karlin_lambda,
         };
@@ -4226,7 +4122,6 @@ mod tests {
             let expected_q10 =
                 ((ungapped_ratio * expected_ratio).clamp(0.25, 1.50) * 1024.0).round() as u16;
             assert!((compute_gap_lambda_attenuation(40, &gaps) - expected_ratio).abs() < 1e-12);
-            assert!((col_gap_lambda_ratio(gaps[0]) - expected_ratio).abs() < 1e-12);
             assert_eq!(compute_pssm_score_scale_q10(&b62_rows, &gaps), expected_q10);
 
             // Profile construction enforces gap_open <= -9 even when passed -7/-4
@@ -4248,9 +4143,10 @@ mod tests {
             compute_gap_lambda_attenuation, compute_pssm_score_scale_q10,
         };
 
-        // 1. Strictly linear in f_soft (NOT quadratic f_soft^2)
+        // 1. Linear in f_soft for short (< 20-col) softened runs, and conservatively anchored at
+        //    NCBI (9,1) for any contiguous >= 20-col softened subdomain (`INV-W1-PSSM-GAP-SUBDOMAIN-2`).
         let d_9 = 1.0 - (BLOSUM62_GAPPED_LAMBDA_9_1 / BLOSUM62_GAPPED_LAMBDA_11_1);
-        for &(n_soft, q_len) in &[(0usize, 100usize), (20, 100), (50, 100), (100, 100)] {
+        for &(n_soft, q_len) in &[(0usize, 100usize), (5, 100), (10, 100), (19, 100)] {
             let mut gaps = vec![QueryColGapPenalty::DEFAULT; q_len];
             for g in &mut gaps[..n_soft] {
                 g.gap_open = -9;
@@ -4261,6 +4157,18 @@ mod tests {
             assert!(
                 (got - expected).abs() < 1e-12,
                 "f_soft={f_soft}: expected linear gamma={expected}, got {got}"
+            );
+        }
+        for &(n_soft, q_len) in &[(20usize, 100usize), (50, 100), (100, 100)] {
+            let mut gaps = vec![QueryColGapPenalty::DEFAULT; q_len];
+            for g in &mut gaps[..n_soft] {
+                g.gap_open = -9;
+            }
+            let expected = 1.0 - d_9;
+            let got = compute_gap_lambda_attenuation(q_len, &gaps);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "contiguous n_soft={n_soft} >= 20 must cap gamma at NCBI (9,1)={expected}, got {got}"
             );
         }
 
@@ -5164,26 +5072,57 @@ mod tests {
     }
 
     #[test]
-    fn active_biased_lambda_and_gap_calibrated_ka_model_monotonicity() {
-        use crate::search::stats::{
-            CalibratedKaModel, CompositionBiasMode, compute_karlin_altschul_stats_with_model,
-        };
+    fn hauser_local_bias_non_inflation_and_gap_calibrated_ka_model_conservatism() {
+        use crate::search::stats::{CompositionBiasMode, compute_karlin_altschul_stats_with_model};
 
-        // 1. Uniformly biased poly-E query: biased lambda must strictly exceed unbiased lambda
-        //    (negative bias shifts MGF down -> larger root lambda_biased > lambda_unbiased).
+        // 1. Uniformly biased poly-E query (< 20 unbiased columns): under Hauser/MMseqs2
+        //    LocalSlidingWindow20, negative local bias MUST NOT inflate lambda above Disabled!
         let poly_e = vec![Residue::E; 40];
         let pssm_e = QueryPssmProfile::from_query_blosum62_prior(&poly_e);
         let model_unbiased = pssm_e.calibrated_ka_model(CompositionBiasMode::Disabled);
         let model_biased = pssm_e.calibrated_ka_model(CompositionBiasMode::LocalSlidingWindow20);
         assert!(
-            model_biased.params.lambda > model_unbiased.params.lambda,
-            "Uniformly biased poly-E profile must have strictly higher biased lambda ({}) > unbiased ({})",
+            (model_biased.params.lambda - model_unbiased.params.lambda).abs() < 1e-12,
+            "Hauser LocalSlidingWindow20 must keep lambda strictly anchored to unbiased ({} vs {})",
             model_biased.params.lambda,
             model_unbiased.params.lambda
         );
+        // Compositional suppression on a composition-matched poly-E decoy must strictly decrease
+        // bit score and increase E-value.
+        let mut scratch = AlignerScratch::new();
+        let s_unbiased =
+            crate::search::score_pass1_pssm_local_sw(&pssm_e, &poly_e, &[], &mut scratch);
+        let s_biased = crate::search::score_pass1_pssm_local_sw(
+            &pssm_e,
+            &poly_e,
+            pssm_e.local_comp_bias(),
+            &mut scratch,
+        );
+        let q_len_u16 = u16::try_from(poly_e.len()).expect("len fits u16");
+        let st_unbiased = compute_karlin_altschul_stats_with_model(
+            s_unbiased,
+            q_len_u16,
+            q_len_u16,
+            10_000_000,
+            30_000,
+            model_unbiased,
+        );
+        let st_biased = compute_karlin_altschul_stats_with_model(
+            s_biased,
+            q_len_u16,
+            q_len_u16,
+            10_000_000,
+            30_000,
+            model_biased,
+        );
+        assert!(
+            s_biased < s_unbiased,
+            "expected bias suppression: {s_biased} < {s_unbiased}"
+        );
+        assert!(st_biased.bit_score <= st_unbiased.bit_score);
+        assert!(st_biased.e_value >= st_unbiased.e_value);
 
-        // 2. Multi-domain guard: 20-aa poly-E tail appended to 60-aa unbiased globular domain
-        //    must NOT let the poly-E bias inflate lambda of the unbiased globular core!
+        // 2. Multi-domain query (60-aa globular + 25-aa poly-E tail): lambda stays anchored.
         let mut multi_domain: Vec<Residue> =
             (0..60).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
         multi_domain.extend(std::iter::repeat_n(Residue::E, 25));
@@ -5191,14 +5130,20 @@ mod tests {
         let md_unbiased = pssm_md.calibrated_ka_model(CompositionBiasMode::Disabled);
         let md_biased = pssm_md.calibrated_ka_model(CompositionBiasMode::LocalSlidingWindow20);
         assert!(
-            (md_biased.params.lambda - md_unbiased.params.lambda).abs() < 0.03,
-            "Multi-domain local-alignment guard must keep unbiased core lambda close ({} vs {})",
+            (md_biased.params.lambda - md_unbiased.params.lambda).abs() < 1e-12,
+            "Multi-domain local bias must keep lambda invariant ({} vs {})",
             md_biased.params.lambda,
             md_unbiased.params.lambda
         );
+    }
 
-        // 3. Softened gap penalties (11,1) -> (10,1) -> (9,1) update full NCBI (lambda, K, H, alpha, beta)
-        //    and preserve bit-score monotonicity across score_to_blosum62_half_bits!
+    #[test]
+    fn gap_calibrated_ka_model_conservatism_and_subdomain_capping() {
+        use crate::search::stats::{
+            CalibratedKaModel, CompositionBiasMode, compute_karlin_altschul_stats_with_model,
+        };
+        // Softened gap penalties (11,1) -> (10,1) -> (9,1) update full NCBI (lambda, K, H, alpha, beta)
+        // and contiguous >= 20-col softened subdomains cap lambda at the softest subdomain's anchor!
         let globular: Vec<Residue> = (0..60).map(|i| Residue::ALL[(i * 7 + 3) % 20]).collect();
         let rows: Vec<[i8; Residue::COUNT]> = globular
             .iter()
@@ -5224,7 +5169,7 @@ mod tests {
         .calibrated_ka_model(CompositionBiasMode::Disabled);
         let pssm9 = QueryPssmProfile::from_rows_and_gaps(
             &globular,
-            rows,
+            rows.clone(),
             vec![
                 QueryColGapPenalty {
                     gap_open: -9,
@@ -5240,6 +5185,34 @@ mod tests {
         assert!((m10.edge.beta - (-44.0)).abs() < 1e-12);
         assert!((m9.edge.beta - (-87.0)).abs() < 1e-12);
         assert!(m11.params.lambda > m10.params.lambda && m10.params.lambda > m9.params.lambda);
+
+        // 20-column contiguous (-9, -1) subdomain inside a 60-aa (-11, -1) query must anchor at (9,1)
+        let mut mixed_9 = vec![QueryColGapPenalty::DEFAULT; 60];
+        for g in &mut mixed_9[20..40] {
+            g.gap_open = -9;
+        }
+        let m_mixed_9 = QueryPssmProfile::from_rows_and_gaps(&globular, rows.clone(), mixed_9)
+            .calibrated_ka_model(CompositionBiasMode::Disabled);
+        assert!(
+            (m_mixed_9.params.lambda - m9.params.lambda).abs() < 1e-12,
+            "20-col (-9,-1) subdomain must anchor lambda at (9,1): got {} vs {}",
+            m_mixed_9.params.lambda,
+            m9.params.lambda
+        );
+
+        // 20-column contiguous (-10, -1) subdomain inside a 60-aa (-11, -1) query must anchor at (10,1)
+        let mut mixed_10 = vec![QueryColGapPenalty::DEFAULT; 60];
+        for g in &mut mixed_10[10..30] {
+            g.gap_open = -10;
+        }
+        let m_mixed_10 = QueryPssmProfile::from_rows_and_gaps(&globular, rows, mixed_10)
+            .calibrated_ka_model(CompositionBiasMode::Disabled);
+        assert!(
+            (m_mixed_10.params.lambda - m10.params.lambda).abs() < 1e-12,
+            "20-col (-10,-1) subdomain must anchor lambda at (10,1): got {} vs {}",
+            m_mixed_10.params.lambda,
+            m10.params.lambda
+        );
 
         // Check score_to_blosum62_half_bits bit-score equivalence on (9,1) vs (11,1)
         let raw_s = 180i32;

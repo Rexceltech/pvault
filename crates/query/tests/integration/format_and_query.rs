@@ -573,11 +573,31 @@ fn assert_clade_profile_matches_brute_force(
         }
     }
     for (c, brute_col) in brute_counts.iter().enumerate() {
-        let max_brute = *brute_col.iter().max().unwrap();
+        let brute_non_gap: u32 = brute_col.iter().sum();
         assert_eq!(
-            profile.columns[c].top_residues[0].count, max_brute,
-            "Differential prefix-sum top residue count mismatch at col {c}"
+            profile.columns[c].non_gap_count, brute_non_gap,
+            "Differential prefix-sum non_gap_count mismatch at col {c}"
         );
+        assert_eq!(
+            profile.columns[c].top_residues[0].residue, profile.columns[c].dominant_residue,
+            "Weighted top_residues[0] must match dominant_residue at col {c}"
+        );
+        let canon_total: u32 = brute_col[..20].iter().sum();
+        if canon_total > 0 {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "dominant_frequency in (0, 1] and canon_total fits in f32; rounded positive count fits in u32"
+            )]
+            let expected_weighted = (profile.columns[c].dominant_frequency() * (canon_total as f32))
+                .round()
+                .max(1.0) as u32;
+            assert_eq!(
+                profile.columns[c].top_residues[0].count, expected_weighted,
+                "Weighted top_residues[0].count mismatch at col {c}"
+            );
+        }
     }
 }
 

@@ -154,6 +154,7 @@ pub(crate) struct ChainBiologyStage1<'a> {
     pub(crate) expressed_cleavage_opts: CleavageEvalOptions,
     pub(crate) cargo_cleavage_profile: CleavageMatureProfileDto,
     pub(crate) topology_spans: Vec<TopologySpanDto>,
+    pub(crate) alpha_tm_posteriors: Vec<Option<f32>>,
     pub(crate) signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub(crate) rescued_tm_spans: Vec<ConstructSpan1>,
     pub(crate) tm_3d_cache: Option<spine::Tm3dChainEvalCache<'a>>,
@@ -782,6 +783,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 struct ClampedSpTopology<'a> {
     topology_spans: Vec<TopologySpanDto>,
+    alpha_tm_posteriors: Vec<Option<f32>>,
     signal_peptide_cleavage_pos: Option<ConstructPos1>,
     cargo_cleavage_opts: CleavageEvalOptions,
     expressed_cleavage_opts: CleavageEvalOptions,
@@ -805,156 +807,6 @@ fn compute_cargo_local_sp_end0(
     } else {
         raw.min(cargo_len)
     }
-}
-
-/// Minimum fractional 1-based start (`> 70%`) of a single retained C-terminal TM anchor eligible
-/// for the `Secreted`-intent Type-I ectodomain orientation prior (`RW-4`, `INV-2`).
-const TYPE1_CTERM_TM_START_PCT_MIN: usize = 70;
-/// Von Heijne positive-inside flanking `K+R` window length (`15 aa`), matching `tm_3d_bayes.rs`.
-const TYPE1_KR_FLANK_WINDOW_AA: usize = 15;
-/// Moderate `Secreted`-intent Type-I ectodomain N-out orientation prior (`0.76`, yielding
-/// `p0_prior ≈ 0.875` / `+1.95` nats on strong TM helices while smoothly attenuating toward
-/// `Indeterminate` on weak helices) passed through `TmTopologyFusionInput::sp_posterior` with
-/// `TailAnchoredPrior::None` (replacing the retired extreme `0.95` override and `P0DTC2`-specific
-/// 60-aa asymmetric C-tail scan; `RW-4`, `INV-2`).
-const TYPE1_SECRETED_ECTODOMAIN_N_OUT_PRIOR: f32 = 0.76;
-
-/// Counts flanking `K+R` residues and window length in the 15-aa von Heijne positive-inside
-/// regions immediately N- and C-terminal to a single retained TM helix (`RW-4`, `INV-2`).
-fn count_single_tm_flanking_kr(
-    residues: &[Residue],
-    tm_span: pvault_core::types::ConstructSpan1,
-    sp_end0: usize,
-) -> (
-    pvault_core::biophysics::LoopEvidenceInput,
-    pvault_core::biophysics::LoopEvidenceInput,
-) {
-    let n = residues.len();
-    let tm_s0 = usize::from(tm_span.start_1based().saturating_sub(1)).min(n);
-    let tm_e0 = usize::from(tm_span.end_1based()).min(n);
-    let n_seg_start = sp_end0.min(tm_s0);
-    let n_win_start = tm_s0
-        .saturating_sub(TYPE1_KR_FLANK_WINDOW_AA)
-        .max(n_seg_start);
-    let kr_n = residues[n_win_start..tm_s0]
-        .iter()
-        .filter(|&&r| matches!(r, Residue::K | Residue::R))
-        .count();
-    let win_n = tm_s0 - n_win_start;
-
-    let c_win_end = tm_e0.saturating_add(TYPE1_KR_FLANK_WINDOW_AA).min(n);
-    let kr_c = residues[tm_e0..c_win_end]
-        .iter()
-        .filter(|&&r| matches!(r, Residue::K | Residue::R))
-        .count();
-    let win_c = c_win_end - tm_e0;
-
-    (
-        pvault_core::biophysics::LoopEvidenceInput {
-            flanking_kr_count: u16::try_from(kr_n).unwrap_or(u16::MAX),
-            flanking_window_len: u16::try_from(win_n).unwrap_or(u16::MAX),
-        },
-        pvault_core::biophysics::LoopEvidenceInput {
-            flanking_kr_count: u16::try_from(kr_c).unwrap_or(u16::MAX),
-            flanking_window_len: u16::try_from(win_c).unwrap_or(u16::MAX),
-        },
-    )
-}
-
-/// Cohesive input context for [`apply_secreted_type1_cterm_tm_orientation`] (`RW-4`, `INV-2`).
-pub(crate) struct Type1SecretedOrientationInput<'a> {
-    pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) resolved_sp: ResolvedSignalPeptide,
-    pub(crate) cargo_residues: &'a [Residue],
-    pub(crate) cargo_sp_end0: usize,
-    pub(crate) topology_spans: &'a [pvault_core::biophysics::TopologySpanDto],
-    pub(crate) rescued_tm_spans: &'a [ConstructSpan1],
-}
-
-/// Applies the monotone `Secreted`-intent Type-I C-terminal TM orientation prior (`RW-4`, `INV-2`)
-/// via canonical [`pvault_core::biophysics::fuse_tm_helix_and_loop_sidedness`], leaving `Membrane`
-/// and `Cytosolic` intents, `SignalP-HMM min_len = 15`, and `kr_n > kr_c` orientations untouched.
-pub(crate) fn apply_secreted_type1_cterm_tm_orientation(
-    spec: &Type1SecretedOrientationInput<'_>,
-    base_loops: Vec<pvault_core::biophysics::LoopSidednessPosterior>,
-    base_n_term_topo: MembraneNTermTopology,
-) -> (
-    Vec<pvault_core::biophysics::LoopSidednessPosterior>,
-    MembraneNTermTopology,
-) {
-    use pvault_core::biophysics::{
-        BayesianDecisionTier, DecisionCostProfile, TailAnchoredPrior, Tm3dSlabEvidence,
-        TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext, TmTopologyFusionInput,
-        fuse_tm_helix_and_loop_sidedness,
-    };
-
-    if spec.intent != ConstructCompartmentIntent::Secreted || spec.resolved_sp.is_active() {
-        return (base_loops, base_n_term_topo);
-    }
-    let seq_len = spec.cargo_residues.len();
-    if seq_len == 0 {
-        return (base_loops, base_n_term_topo);
-    }
-    let mut single_tm: Option<pvault_core::biophysics::TopologySpanDto> = None;
-    for &sp in spec.topology_spans {
-        if sp.kind == TopologySpanKind::TransmembraneHelix {
-            if single_tm.is_some() {
-                return (base_loops, base_n_term_topo);
-            }
-            single_tm = Some(sp);
-        }
-    }
-    let Some(tm) = single_tm else {
-        return (base_loops, base_n_term_topo);
-    };
-    if usize::from(tm.span.start_1based()).saturating_mul(100)
-        <= seq_len.saturating_mul(TYPE1_CTERM_TM_START_PCT_MIN)
-    {
-        return (base_loops, base_n_term_topo);
-    }
-    let (loop_n, loop_c) =
-        count_single_tm_flanking_kr(spec.cargo_residues, tm.span, spec.cargo_sp_end0);
-    // Symmetric 15-aa von Heijne positive-inside check: preserve true Type-IV tail-anchored
-    // orientations whenever the N-terminal flank carries strictly more positive charge than the
-    // symmetric 15-aa C-terminal flank.
-    if loop_c.flanking_kr_count < loop_n.flanking_kr_count {
-        return (base_loops, base_n_term_topo);
-    }
-    let slab_3d = if spec.rescued_tm_spans.contains(&tm.span) {
-        Tm3dSlabEvidence::CorroboratedByBundleSlab
-    } else {
-        Tm3dSlabEvidence::Unmodeled
-    };
-    let helix_input = [TmHelixEvidenceInput {
-        hessa_dg_kcal: (-tm.peak_score).min(0.0),
-        domain_context: TmHelixDomainContext::None,
-        slab_3d,
-        insertion_context: TmInsertionContext::Standalone,
-    }];
-    let loops_input = [loop_n, loop_c];
-    let override_fusion = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
-        helices: &helix_input,
-        loops: &loops_input,
-        sp_posterior: TYPE1_SECRETED_ECTODOMAIN_N_OUT_PRIOR,
-        tail_anchored_prior: TailAnchoredPrior::None,
-        cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
-    });
-    let base_l0_llr = base_loops.first().map_or(f32::NEG_INFINITY, |l| l.log_odds);
-    let override_l0_llr = override_fusion
-        .loops
-        .first()
-        .map_or(f32::NEG_INFINITY, |l| l.log_odds);
-    if override_l0_llr < base_l0_llr {
-        return (base_loops, base_n_term_topo);
-    }
-    let n_term_topo = match override_fusion.loops.first().map(|l| l.tier) {
-        Some(BayesianDecisionTier::ConfidentPositive) => {
-            MembraneNTermTopology::LumenalOrPeriplasmicOutside
-        }
-        Some(BayesianDecisionTier::ConfidentNegative) => MembraneNTermTopology::CytosolicInside,
-        _ => MembraneNTermTopology::Indeterminate,
-    };
-    (override_fusion.loops, n_term_topo)
 }
 
 fn compute_stage3_disulfide_sidedness_anchor(
@@ -1019,7 +871,10 @@ fn evaluate_loop_sidedness_for_chain<'a>(
         return (Vec::new(), anchored);
     }
     let cargo_sp_end0 = compute_cargo_local_sp_end0(frame, resolved_sp, input.chain.residues.len());
-    let (base_loops, base_n_term_topo) = spine::evaluate_chain_tm_loop_sidedness_posteriors(
+    // INV-W1-PVTOPO-TM-AUTHORITY-3: Sequence-intrinsic membrane topology MUST NOT inject user
+    // `ConstructCompartmentIntent` (e.g., retired `Secreted` 0.76 Type-I prior) into biophysical
+    // loop-sidedness inference.
+    spine::evaluate_chain_tm_loop_sidedness_posteriors(
         &spine::ChainLoopSidednessInput {
             cargo_slice: input.chain.as_polypeptide_slice(),
             expressed_slice: input.expressed_chain.as_polypeptide_slice(),
@@ -1032,18 +887,6 @@ fn evaluate_loop_sidedness_for_chain<'a>(
             spine: input.spine,
         },
         tm_3d_cache,
-    );
-    apply_secreted_type1_cterm_tm_orientation(
-        &Type1SecretedOrientationInput {
-            intent: input.query.intent,
-            resolved_sp,
-            cargo_residues: &input.chain.residues,
-            cargo_sp_end0,
-            topology_spans,
-            rescued_tm_spans,
-        },
-        base_loops,
-        base_n_term_topo,
     )
 }
 
@@ -1070,16 +913,30 @@ fn evaluate_stage4_tm_loop_and_posterior<'a>(
             .expressed_sp_ctx
             .as_ref()
             .is_some_and(ExpressedSpContext::has_signal_peptide);
+    // INV-W1-PVTOPO-TM-AUTHORITY-3: When `PVTOPO01 v3` ran on the spine, construct
+    // `strongest_tm_helix` strictly from `PVTOPO01 v3` CRF α-TM posteriors + optional 3D slab
+    // corroboration — ZERO legacy 1D Hessa/Pfam re-gating.
     let pre_rebase_tm_posterior = may_report_tm_posterior
         .then(|| {
-            spine::evaluate_strongest_retained_tm_helix_posterior(
-                &input.chain.residues,
-                &stage3.topology_spans,
-                &stage1.rescued_tm_spans,
-                &stage3.final_pdom,
-                input.spine,
-                &mut stage1.tm_3d_cache,
-            )
+            if input.spine.pvtopo.is_some() {
+                spine::evaluate_strongest_pvtopo_tm_helix_posterior(
+                    &input.chain.residues,
+                    &stage3.topology_spans,
+                    &stage1.alpha_tm_posteriors,
+                    &stage1.rescued_tm_spans,
+                    input.spine,
+                    &mut stage1.tm_3d_cache,
+                )
+            } else {
+                spine::evaluate_strongest_retained_tm_helix_posterior(
+                    &input.chain.residues,
+                    &stage3.topology_spans,
+                    &stage1.rescued_tm_spans,
+                    &stage3.final_pdom,
+                    input.spine,
+                    &mut stage1.tm_3d_cache,
+                )
+            }
         })
         .flatten();
     (raw_membrane_n_term_topology, pre_rebase_tm_posterior)
@@ -1099,12 +956,9 @@ fn detect_organelle_transit_conflict_span(
     topology_spans: &[TopologySpanDto],
     signal_peptide_cleavage_pos: Option<ConstructPos1>,
 ) -> Option<ConstructSpan1> {
-    if !matches!(
-        guard.input.query.intent,
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Cytosolic
-    ) {
-        return None;
-    }
+    // INV-W1-PVTOPO-TM-AUTHORITY-3: Evaluate organelle transit peptides uniformly across all
+    // compartment intents (`Secreted`, `Cytosolic`, `Membrane`) so intrinsic `has_signal_peptide`
+    // and `sp_cleavage_pos` remain strictly intent-invariant.
     let has_canonical_leader =
         pvault_core::biophysics::detect_canonical_expression_leader_with_core(
             &guard.input.expressed_chain.residues,
@@ -1580,6 +1434,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
         ClampedSpTopology {
             topology_spans,
+            alpha_tm_posteriors: init_res.alpha_tm_posteriors,
             signal_peptide_cleavage_pos,
             cargo_cleavage_opts,
             expressed_cleavage_opts,
@@ -1894,6 +1749,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let suppress_native_c_tag = self.should_suppress_native_c_tag(input, top_hit);
         let ClampedSpTopology {
             topology_spans,
+            alpha_tm_posteriors,
             signal_peptide_cleavage_pos,
             cargo_cleavage_opts,
             expressed_cleavage_opts,
@@ -1930,6 +1786,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 expressed_cleavage_opts,
                 cargo_cleavage_profile,
                 topology_spans,
+                alpha_tm_posteriors,
                 signal_peptide_cleavage_pos,
                 rescued_tm_spans,
                 tm_3d_cache,

@@ -14,17 +14,16 @@ use super::fixtures::{
     make_minimal_report, make_pdb_hit, mk_pfam_domain_span as mk_domain, mutate_ascii,
     open_sto_p3d_vault_unwarmed, open_sto_vault, parse_res, place_atom_with_cb,
     scan_and_partition_chain_motifs, shift_atoms, summary_from_test_chain,
-    synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone, topo_span,
+    synthesize_compact_core_with_extended_tails, synthesize_compact_globular_backbone,
     validate_holo_chain_cofactors, write_p3d_vault_with_ligands, write_stockholm_pvault,
 };
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
 use crate::chain_eval::holo_propagate::is_crystallographic_buffer_sugar;
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ContextualMotifContext, EvaluatedChainKind,
-    FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, ResolvedSignalPeptide,
-    SurfaceCysEval, SurfaceCysEvalContext, Type1SecretedOrientationInput,
-    UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
-    apply_secreted_type1_cterm_tm_orientation, partition_chain_motifs,
+    FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, SurfaceCysEval,
+    SurfaceCysEvalContext, UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
+    partition_chain_motifs,
 };
 use crate::linkers_orthologs::{IgClassifyInput, PdomFamilySummary, classify_ig_biology_class};
 use crate::projection::AtomConstructProjection;
@@ -38,10 +37,10 @@ use pvault_3d::nerf::{BackboneResidueAtoms, PolymerGapRun, synthesize_ideal_back
 use pvault_core::biophysics::{
     BayesianDecisionTier, CleavageEvalOptions, ConstructCompartmentIntent as Intent,
     ConstructDiagnosticCategory, DecisionCostProfile, EvidenceTermKind, ExpressionHost,
-    LoopEvidenceInput, MembraneNTermTopology, SignalPeptideOverride, TailAnchoredPrior,
-    Tm3dSlabEvidence, TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext,
-    TmTopologyFusionInput, TopologySpanKind, compute_soluble_core_crop,
-    evaluate_cleavage_and_mature_profile, evaluate_cleavage_and_mature_profile_with_options,
+    LoopEvidenceInput, SignalPeptideOverride, TailAnchoredPrior, Tm3dSlabEvidence,
+    TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext, TmTopologyFusionInput,
+    TopologySpanKind, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
+    evaluate_cleavage_and_mature_profile_with_options,
     evaluate_isoelectric_buffer_audit_with_masked_cys, fuse_tm_helix_and_loop_sidedness,
 };
 use pvault_core::types::{
@@ -3295,10 +3294,13 @@ fn make_col(
     aa_frequencies[Residue::C.as_usize()] = p_c;
     aa_frequencies[Residue::H.as_usize()] = p_h;
     aa_frequencies[Residue::A.as_usize()] = (1.0 - p_c - p_h).max(0.0);
+    #[expect(clippy::cast_precision_loss, reason = "test non_gap_count fits in f32")]
+    let neff_col = non_gap_count as f32;
     ColumnConservationStats {
         col_idx: CentroidCol0::new(col_idx).expect("col"),
         dominant_residue: if p_c >= p_h { Residue::C } else { Residue::H },
         non_gap_count,
+        neff_col,
         occupancy,
         shannon_entropy_bits: 0.0,
         smoothed_entropy_bits: 0.0,
@@ -3415,24 +3417,13 @@ fn w2b_diag_spec(chain: &ChainViabilityDto, intent: Intent) -> TestDiagFixtureSp
 }
 
 #[test]
-fn w2b_inv2_rw4_type1_cterm_tm_secreted_monotone_and_membrane_nonregression() {
-    let mut prev_p = 0.0_f32;
+fn w2b_inv2_rw4_type4_cterm_tm_sequence_intrinsic_invariance_and_tail_anchor_abstention() {
+    // INV-W1-PVTOPO-TM-AUTHORITY-3 & INV-W1-BAYES-CALIB-SCOPE-4:
+    // Sequence-intrinsic C-terminal TM orientation is computed strictly from sequence/3D evidence
+    // (never injecting user `ConstructCompartmentIntent::Secreted` as a synthetic 0.76 SP prior),
+    // and TypeIvTailAnchor honestly abstains calibrated Chow tiering while preserving heuristic verdict.
     for (kr_n, kr_c) in [(3usize, 2usize), (2, 2), (2, 3), (2, 4), (2, 7)] {
-        let mut seq = vec![Residue::A; 200];
-        seq[155..177].fill(Residue::L);
-        for i in 0..kr_n {
-            seq[154 - i] = Residue::K;
-        }
-        for i in 0..kr_c {
-            seq[177 + i] = Residue::R;
-        }
-        let spans = vec![topo_span(
-            TopologySpanKind::TransmembraneHelix,
-            156,
-            177,
-            2.8,
-        )];
-        let base_fusion = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
+        let fusion = fuse_tm_helix_and_loop_sidedness(&TmTopologyFusionInput {
             helices: &[TmHelixEvidenceInput {
                 hessa_dg_kcal: -2.8,
                 slab_3d: Tm3dSlabEvidence::Unmodeled,
@@ -3453,49 +3444,18 @@ fn w2b_inv2_rw4_type1_cterm_tm_secreted_monotone_and_membrane_nonregression() {
             tail_anchored_prior: TailAnchoredPrior::TypeIvTailAnchor,
             cost_profile: DecisionCostProfile::HighFpCostWarningOrCrop,
         });
-        let base_topo = match base_fusion.loops[0].tier {
-            BayesianDecisionTier::ConfidentPositive => {
-                MembraneNTermTopology::LumenalOrPeriplasmicOutside
-            }
-            BayesianDecisionTier::ConfidentNegative => MembraneNTermTopology::CytosolicInside,
-            BayesianDecisionTier::AmbiguousAbstain => MembraneNTermTopology::Indeterminate,
-        };
-        let apply = |intent| {
-            apply_secreted_type1_cterm_tm_orientation(
-                &Type1SecretedOrientationInput {
-                    intent,
-                    resolved_sp: ResolvedSignalPeptide::Absent,
-                    cargo_residues: &seq,
-                    cargo_sp_end0: 0,
-                    topology_spans: &spans,
-                    rescued_tm_spans: &[],
-                },
-                base_fusion.loops.clone(),
-                base_topo,
-            )
-        };
-        let (sec_loops, sec_topo) = apply(Intent::Secreted);
-        if kr_c < kr_n {
-            assert_eq!(sec_topo, base_topo);
-            assert!((sec_loops[0].p_lumenal - base_fusion.loops[0].p_lumenal).abs() < 1e-6);
-            continue;
-        }
-        let p = sec_loops[0].p_lumenal;
-        assert!((p - 1.0_f32 / (1.0_f32 + (-sec_loops[0].log_odds).exp())).abs() < 1e-5);
+        assert_eq!(
+            fusion.loops[0].calibrated,
+            pvault_core::biophysics::CalibratedPosterior::Abstained
+        );
+        assert_eq!(fusion.loops[0].tier, BayesianDecisionTier::AmbiguousAbstain);
         assert!(
-            !sec_loops[0]
+            fusion.loops[0]
                 .evidence_terms
                 .as_slice()
                 .iter()
                 .any(|t| t.kind == EvidenceTermKind::TailAnchoredPrior)
         );
-        assert!(
-            p >= prev_p - 1e-6 && sec_topo == MembraneNTermTopology::LumenalOrPeriplasmicOutside
-        );
-        prev_p = p;
-        let (mem_loops, mem_topo) = apply(Intent::Membrane);
-        assert_eq!(mem_topo, base_topo);
-        assert!((mem_loops[0].p_lumenal - base_fusion.loops[0].p_lumenal).abs() < 1e-6);
     }
 }
 

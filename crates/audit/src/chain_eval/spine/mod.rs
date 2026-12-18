@@ -54,7 +54,7 @@ pub(crate) use self::templates::{
 };
 pub(super) use self::tm_3d_bayes::{
     ChainLoopSidednessInput, evaluate_chain_tm_loop_sidedness_posteriors,
-    evaluate_strongest_retained_tm_helix_posterior,
+    evaluate_strongest_pvtopo_tm_helix_posterior, evaluate_strongest_retained_tm_helix_posterior,
 };
 pub(crate) use self::tm_3d_bayes::{
     StandaloneProjected3dTrack, Tm3dChainEvalCache, TmSpan3dEnvironment,

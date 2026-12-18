@@ -288,6 +288,7 @@ const NESTED_TRIMMABLE_PREVIEW_ARRAYS: &[(&str, &str)] = &[
     ("spatial_conservation", "top_surface_hotspots"),
     ("spatial_conservation", "disulfide_pairs"),
     ("spatial_conservation", "exposed_free_cysteines"),
+    ("spatial_conservation", "ambiguous_cryoem_disulfide_pairs"),
     ("epistasis", "top_couplings"),
 ];
 

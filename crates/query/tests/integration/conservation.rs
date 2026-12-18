@@ -76,15 +76,17 @@ fn test_zero_occupancy_entropy_small_clade_gate_and_pinned_a3m_insertions() {
         .collect();
     assert_eq!(recovered, construct_q);
 
+    // 5 genuinely diverse (< 80% pairwise identity) sequences conserving cols 0..6 ('ACDEFG') ->
+    // neff_col == 5.0 satisfies `is_ultraconserved()` and emits `ConstructViolation` at col 0.
     let sto_five = concat!(
         "# STOCKHOLM 1.0\n",
         "#=GF ID FiveFam\n",
         "#=GF AC PF99992.1\n",
         "S1/1-10 ACDEFGHIKL\n",
-        "S2/1-10 ACDEFGHIKL\n",
-        "S3/1-10 ACDEFGHIKL\n",
-        "S4/1-10 ACDEFGHIKL\n",
-        "S5/1-10 ACDEFGHIKL\n",
+        "S2/1-10 ACDEFGYMNP\n",
+        "S3/1-10 ACDEFGQRST\n",
+        "S4/1-10 ACDEFGVWYA\n",
+        "S5/1-10 ACDEFGHMWV\n",
         "//\n"
     );
     let five_path = tmp.path().join("five.pvault");

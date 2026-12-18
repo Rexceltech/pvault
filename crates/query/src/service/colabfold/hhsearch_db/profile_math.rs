@@ -9,16 +9,17 @@
 //!   sequence weights,
 //! - Pre-fallback Shannon-exponential HH-suite3 `NEFF` (`[1.0, 20.0]`) and monotonic
 //!   occupancy-bounded per-column `Neff_M`, `Neff_I`, `Neff_D`,
-//! - Calibrated BLOSUM62 pseudocount admixture (`BLOSUM62_BG_PROBS`, `BLOSUM62_CONDITIONAL_PROBS`)
-//!   with monotonically decaying `tau(Neff)`,
+//! - Raw weighted empirical amino acid match frequencies (matching upstream `hhmake` /
+//!   `HHblits::writeHMMFile`, letting downstream `HHsearch` apply context-specific pseudocounts
+//!   exactly once using `Neff_M`; `INV-W1-HHM-RAW-EMPIRICAL-7`),
 //! - End-gap-excluded Plan-7 state transition probabilities (`I->D` and `D->I` folding, exact
-//!   outgoing simplexes, `w_s > 0.0` gating).
+//!   outgoing simplexes, `w_s > 0.0` gating, trailing overhang exclusion on `col == last_idx`).
 
 use core::num::NonZeroU16;
 use pvault_3d::dssp::compute_dssp_secondary_structure_with_gaps;
 use pvault_3d::math::is_finite_xyz;
 use pvault_3d::nerf::AnchoredTorsionFrame;
-use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_CONDITIONAL_PROBS};
+use pvault_core::blosum::BLOSUM62_BG_PROBS;
 use pvault_core::hash::Fnv1a64;
 use pvault_core::types::{Residue, SecondaryStructure};
 use std::collections::HashSet;
@@ -35,12 +36,6 @@ pub(super) const MATCH_CODE_GAP: u8 = 21;
 
 /// Maximum HH-suite3 `NEFF` ceiling (`[1.0, 20.0]`, Steinegger et al. 2019).
 const MAX_HHSEARCH_NEFF: f64 = 20.0;
-
-/// Calibrated BLOSUM62 pseudocount admixture parameters `tau(Neff) = TAU_A / (1 + (Neff - 1) / TAU_B)`.
-/// Yields `tau = 0.25` at `Neff = 1.0` (smooth single-seq BLOSUM62 prior, zero `*` penalties)
-/// decaying strictly monotonically to `~0.024` at `Neff = 20.0`.
-const PSEUDOCOUNT_TAU_A: f64 = 0.25;
-const PSEUDOCOUNT_TAU_B: f64 = 2.0;
 
 /// Maps an uppercase ASCII residue byte into `FlatProjectedMsa::match_matrix` coding
 /// (`0..=19` canonical AA with `U->C` and `O->K`, `20` ambiguous, `21` gap).
@@ -464,19 +459,6 @@ pub(super) fn blosum62_null_scores() -> [u32; CANONICAL_AA_COUNT] {
     out
 }
 
-/// Computes calibrated BLOSUM62 pseudocount admixture `tau(Neff) in (0, 0.25]`, strictly
-/// decreasing in `neff >= 1.0`.
-#[inline]
-#[must_use]
-pub(super) fn blosum62_pseudocount_tau(neff: f64) -> f64 {
-    let eff = if neff.is_finite() && neff > 1.0 {
-        neff
-    } else {
-        1.0
-    };
-    PSEUDOCOUNT_TAU_A / (1.0 + (eff - 1.0) / PSEUDOCOUNT_TAU_B)
-}
-
 /// Computes permutation-invariant, zero-division-guarded Henikoff & Henikoff (1994) position-based
 /// sequence weights normalized to `sum_s w_s == 1.0` in `f64` (`INV-CF-PDB70-SCIENTIFIC-4`).
 #[must_use]
@@ -635,7 +617,6 @@ fn compute_column_empirical_stats(msa: &FlatProjectedMsa, weights: &[f64]) -> Co
 fn compute_column_emission_and_consensus(
     col: usize,
     stats: &ColumnEmpiricalStats,
-    neff_m: f64,
     emissions_out: &mut [Option<u32>],
 ) -> u8 {
     let w_sum = stats.weight_sums[col];
@@ -668,28 +649,11 @@ fn compute_column_emission_and_consensus(
         b'x'
     };
 
-    let mut prior = [0.0f64; CANONICAL_AA_COUNT];
-    for (b, &fb) in emp.iter().enumerate() {
-        if fb > 0.0 {
-            let row = &BLOSUM62_CONDITIONAL_PROBS[b];
-            for (g, &p_ab) in prior.iter_mut().zip(row.iter()) {
-                *g += fb * f64::from(p_ab);
-            }
-        }
-    }
-
-    let tau = blosum62_pseudocount_tau(neff_m);
-    let one_minus_tau = 1.0 - tau;
-    let mut post = [0.0f64; CANONICAL_AA_COUNT];
-    let mut post_sum = 0.0f64;
-    for a in 0..CANONICAL_AA_COUNT {
-        let q = one_minus_tau * emp[a] + tau * prior[a];
-        post[a] = q;
-        post_sum += q;
-    }
-    let inv = if post_sum > 0.0 { 1.0 / post_sum } else { 1.0 };
-    for (dst, &q) in emissions_out.iter_mut().zip(post.iter()) {
-        *dst = prob_to_hhm_score(q * inv);
+    // Emit raw Henikoff-weighted empirical amino acid frequencies `f_{i,a}` directly into `.hhm`
+    // match states (matching upstream `hhmake` / `HHblits::writeHMMFile`, `INV-W1-HHM-RAW-EMPIRICAL-7`),
+    // so downstream `HHsearch` applies context-specific pseudocounts exactly once using `Neff_M`.
+    for (dst, &f) in emissions_out.iter_mut().zip(emp.iter()) {
+        *dst = prob_to_hhm_score(f);
     }
     consensus_ch
 }
@@ -747,8 +711,10 @@ fn accumulate_column_transitions(
                 } else {
                     acc.c_mm += w;
                 }
-            } else if ins_k > 0 {
-                // Plan-7 I->D folding: every active insertion run exits via I->M so P(I->M) + P(I->I) == 1.0
+            } else if col < last_idx && ins_k > 0 {
+                // Plan-7 I->D folding: every active internal insertion run (`col < last_idx`,
+                // excluding trailing overhangs on truncated homologs at `col == last_idx < len - 1`;
+                // `INV-W1-HHM-RAW-EMPIRICAL-7`) exits via I->M so P(I->M) + P(I->I) == 1.0
                 // and absorbing P(I->I) == 1.0 is structurally impossible.
                 acc.c_mi += w;
                 acc.c_im += w;
@@ -902,7 +868,6 @@ pub(super) fn compute_hmm_profile(msa: &FlatProjectedMsa) -> ComputedHmmProfile 
         let cons_ch = compute_column_emission_and_consensus(
             col,
             &stats,
-            neff_m,
             &mut emissions[em_start..em_start + CANONICAL_AA_COUNT],
         );
         consensus.push(cons_ch);

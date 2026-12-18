@@ -60,11 +60,15 @@ pub(in crate::chain_eval) struct InitialTopologyTmSpec<'a, 's> {
 }
 
 pub(in crate::chain_eval) struct InitialTopologyTmResolution<'s> {
-    /// Internal read-only 1D/3D-corroborated or `PVTOPO01 v2 + RM-177` hybrid topology carrier.
+    /// Internal read-only 1D/3D-corroborated or `PVTOPO01 v3 + RM-177` hybrid topology carrier.
     pub(in crate::chain_eval) topology: SolubleCoreCropDto,
+    /// Per-retained-span `PVTOPO01 v3` CRF α-TM posteriors aligned 1:1 with sorted retained
+    /// `TransmembraneHelix` spans (`Vec::new()` in legacy 1D Hessa mode;
+    /// `INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    pub(in crate::chain_eval) alpha_tm_posteriors: Vec<Option<f32>>,
     pub(in crate::chain_eval) rescued_tm_spans: Vec<pvault_core::types::ConstructSpan1>,
     pub(in crate::chain_eval) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
-    /// Hybrid β-barrel OMP authority (`true` whenever `RM-177` 3D slab OR unrefuted `PVTOPO01 v2`
+    /// Hybrid β-barrel OMP authority (`true` whenever `RM-177` 3D slab OR unrefuted `PVTOPO01 v3`
     /// `BetaOmp` detects an outer-membrane β-barrel, including 0-3D proteins).
     pub(in crate::chain_eval) has_omp_beta_barrel: bool,
 }
@@ -119,6 +123,7 @@ fn resolve_pvtopo_initial_topology<'s>(
     crate::chain_eval::pvtopo::apply_pvtopo_hybrid_to_topology(&hybrid, &mut topology, bio);
     InitialTopologyTmResolution {
         topology,
+        alpha_tm_posteriors: hybrid.alpha_tm_posteriors,
         rescued_tm_spans: hybrid.rescued_3d_tm_spans,
         tm_3d_cache: hybrid.tm_3d_cache,
         has_omp_beta_barrel: hybrid.has_omp_beta_barrel,
@@ -136,40 +141,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let effective_sp_override = spec.effective_sp_override;
         let spine = spec.spine;
 
-        // INV-TOPO-SINGLE-PASS-SPINE-1: Whenever `PVTOPO01 v2` ran on the spine, bypass the legacy
+        // INV-TOPO-SINGLE-PASS-SPINE-1: Whenever `PVTOPO01 v3` ran on the spine, bypass the legacy
         // 1D `Tm3dRefutationOutcome::All` short-circuit and govern TM/OMP spans directly via the
-        // interval-scoped `PVTOPO01 v2 + RM-177` 3D slab hybrid (including 0-3D β-barrel OMPs).
+        // interval-scoped `PVTOPO01 v3 + RM-177` 3D slab hybrid (including 0-3D β-barrel OMPs).
         if let Some(pvtopo) = spine.pvtopo.as_ref() {
             return resolve_pvtopo_initial_topology(spec, pvtopo, bio);
         }
 
+        // INV-W1-PVTOPO-TM-AUTHORITY-3: Sequence-intrinsic topology inference MUST remain
+        // invariant across `ConstructCompartmentIntent` (`Cytosolic` / `Secreted` / `Membrane`),
+        // including in legacy `--allow-no-topo` mode (no `intent == Membrane` early-return bypass).
         let has_omp_beta_barrel = spine.core.membrane_slabs_3d.has_omp_beta_barrel_3d;
-        if intent == ConstructCompartmentIntent::Membrane {
-            let mut topology = compute_soluble_core_crop_with_request(
-                &SolubleCoreCropRequest::new(construct_slice)
-                    .with_anchors(&spine.core.anchors)
-                    .with_sp_override(effective_sp_override)
-                    .with_intent(intent),
-            );
-            if topology.signal_peptide_cleavage_pos.is_some() {
-                bio.has_signal_peptide = true;
-            }
-            let (rescued_tm_spans, tm_3d_cache) = apply_3d_tm_corroboration_and_globular_filter(
-                construct_slice,
-                intent,
-                effective_sp_override,
-                spec.pre_domak_pdom,
-                spine,
-                &mut topology,
-                bio,
-            );
-            return InitialTopologyTmResolution {
-                topology,
-                rescued_tm_spans,
-                tm_3d_cache,
-                has_omp_beta_barrel,
-            };
-        }
         let (mut topology, base_tm_refutation) = if effective_sp_override == spine.core.sp_override
         {
             (
@@ -187,6 +169,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 bio.tm_helices = 0;
                 return InitialTopologyTmResolution {
                     topology,
+                    alpha_tm_posteriors: Vec::new(),
                     rescued_tm_spans: Vec::new(),
                     tm_3d_cache: None,
                     has_omp_beta_barrel,
@@ -220,6 +203,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) {
             return InitialTopologyTmResolution {
                 topology,
+                alpha_tm_posteriors: Vec::new(),
                 rescued_tm_spans: Vec::new(),
                 tm_3d_cache: None,
                 has_omp_beta_barrel,
@@ -227,6 +211,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         InitialTopologyTmResolution {
             topology,
+            alpha_tm_posteriors: Vec::new(),
             rescued_tm_spans,
             tm_3d_cache,
             has_omp_beta_barrel,

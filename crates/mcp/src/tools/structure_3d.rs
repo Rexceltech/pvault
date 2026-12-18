@@ -233,6 +233,8 @@ impl<S: VaultStorage> McpServer<S> {
             sc.exposed_free_cysteines_total_count = 0;
             sc.buried_free_cysteines_count = 0;
             sc.metal_coordinated_cysteines_count = 0;
+            sc.ambiguous_cryoem_disulfide_pairs.clear();
+            sc.ambiguous_cryoem_disulfide_cysteines_count = 0;
             sc.protected_interface_residues_count = 0;
         }
     }
@@ -280,6 +282,7 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(ref mut sc) = dto.spatial_conservation {
             sc.top_surface_hotspots.truncate(3);
             sc.exposed_free_cysteines.truncate(2);
+            sc.ambiguous_cryoem_disulfide_pairs.truncate(2);
         }
 
         Ok(serde_json::to_value(&dto)?)

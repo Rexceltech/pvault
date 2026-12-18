@@ -579,4 +579,192 @@ proptest! {
             "BetaOmp normal drifted under SE(3): cos={b_cos}"
         );
     }
+
+    /// Property Test #2 (`INV-W1-CYS-SE3-WIRE-5`):
+    /// `compute_cys_sg_sasa_a2` and full `cys_metal_solver` (with authentic `chi_frame`) MUST be
+    /// strictly `SE(3)`-invariant (zero threshold flips across `10.0 Å²`), and cryo-EM twilight-zone
+    /// abstained cysteines MUST preserve exact cysteine conservation across `SE(3)`.
+    #[test]
+    fn prop_se3_invariance_cys_sg_sasa_and_wire_cryoem_conservation(
+        (mut seq, atoms, _) in arb_chain(12, 28),
+        cys_positions in proptest::collection::vec(1usize..11usize, 1..=3),
+        chi1_rad in -std::f32::consts::PI..=std::f32::consts::PI,
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        use crate::hse::{
+            CYS_EXPOSED_SG_SASA_MIN_A2, CryoEmTwilightPolicy, HseSapInput, compute_cys_sg_sasa_a2,
+            compute_spatial_conservation_hse_sap_with_input,
+        };
+        use crate::sidechain::try_reconstruct_cys_sg_from_frame;
+
+        for &idx in &cys_positions {
+            if idx < seq.len() {
+                seq[idx] = Residue::C;
+            }
+        }
+        let chis = vec![[chi1_rad, 0.0_f32, 0.0_f32, 0.0_f32]; seq.len()];
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+
+        let frame_orig = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, Some(&chis))
+            .expect("orig from_cartesian");
+        let frame_xform = AnchoredTorsionFrame::from_cartesian(&seq, &atoms_xform, Some(&chis))
+            .expect("xform from_cartesian");
+
+        let input_orig = HseSapInput {
+            residues: Some(&seq),
+            chi_frame: Some(&frame_orig),
+            ..HseSapInput::new(&atoms)
+        };
+        let input_xform = HseSapInput {
+            residues: Some(&seq),
+            chi_frame: Some(&frame_xform),
+            ..HseSapInput::new(&atoms_xform)
+        };
+
+        // 1) Direct local-frame `compute_cys_sg_sasa_a2` SE(3) invariance on every cysteine.
+        for (i, &res) in seq.iter().enumerate() {
+            if res != Residue::C {
+                continue;
+            }
+            let sg_orig = try_reconstruct_cys_sg_from_frame(&atoms[i], &frame_orig, atoms.len(), i)
+                .expect("orig SG");
+            let sg_xform =
+                try_reconstruct_cys_sg_from_frame(&atoms_xform[i], &frame_xform, atoms.len(), i)
+                    .expect("xform SG");
+            let sasa_orig = compute_cys_sg_sasa_a2(&input_orig, &seq, &frame_orig, i, sg_orig, None);
+            let sasa_xform =
+                compute_cys_sg_sasa_a2(&input_xform, &seq, &frame_xform, i, sg_xform, None);
+            prop_assert!(
+                (sasa_orig - sasa_xform).abs() <= 1.5,
+                "compute_cys_sg_sasa_a2 drifted under SE(3) at res {}: {} vs {}",
+                i,
+                sasa_orig,
+                sasa_xform
+            );
+            if (sasa_orig - CYS_EXPOSED_SG_SASA_MIN_A2).abs() > 1.5 {
+                prop_assert_eq!(
+                    sasa_orig >= CYS_EXPOSED_SG_SASA_MIN_A2,
+                    sasa_xform >= CYS_EXPOSED_SG_SASA_MIN_A2,
+                    "Cys SG exposure flipped across 10.0 A^2 under SE(3): {} vs {}",
+                    sasa_orig,
+                    sasa_xform
+                );
+            }
+        }
+
+        // 2) Full `cys_metal_solver` + cysteine conservation law.
+        let (hot_orig, sum_orig) = compute_spatial_conservation_hse_sap_with_input(&input_orig);
+        let (hot_xform, sum_xform) = compute_spatial_conservation_hse_sap_with_input(&input_xform);
+        prop_assert_eq!(
+            sum_orig.disulfide_pairs_total_count,
+            sum_xform.disulfide_pairs_total_count,
+            "disulfide count flipped under SE(3)"
+        );
+        prop_assert_eq!(
+            sum_orig.metal_coordinated_cysteines_count,
+            sum_xform.metal_coordinated_cysteines_count,
+            "metal-coordinated cysteine count flipped under SE(3)"
+        );
+        let total_cys = u16::try_from(seq.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(0);
+        let accounted = sum_orig
+            .disulfide_pairs_total_count
+            .saturating_mul(2)
+            .saturating_add(sum_orig.metal_coordinated_cysteines_count)
+            .saturating_add(sum_orig.exposed_free_cysteines_total_count)
+            .saturating_add(sum_orig.buried_free_cysteines_count)
+            .saturating_add(sum_orig.ambiguous_cryoem_disulfide_cysteines_count);
+        prop_assert_eq!(
+            accounted,
+            total_cys,
+            "cysteine conservation violated: {} != {}",
+            accounted,
+            total_cys
+        );
+        let all_far_from_10a2 = seq.iter().enumerate().all(|(i, &r)| {
+            if r != Residue::C {
+                return true;
+            }
+            let Some(sg) =
+                try_reconstruct_cys_sg_from_frame(&atoms[i], &frame_orig, atoms.len(), i)
+            else {
+                return true;
+            };
+            let sasa = compute_cys_sg_sasa_a2(&input_orig, &seq, &frame_orig, i, sg, None);
+            (sasa - CYS_EXPOSED_SG_SASA_MIN_A2).abs() > 1.5
+        });
+        if all_far_from_10a2 {
+            for (i, (h1, h2)) in hot_orig.iter().zip(hot_xform.iter()).enumerate() {
+                prop_assert_eq!(
+                    h1.cys_redox_state,
+                    h2.cys_redox_state,
+                    "CysRedoxState flipped under SE(3) at res {}",
+                    i
+                );
+            }
+        }
+
+        // 3) Synthetic cryo-EM twilight-zone disulfide pair (`d_CB = 4.80 A`, `d_CA = 6.60 A`,
+        //    convergent Cbeta, sep = 5 >= 4) populates `ambiguous_cryoem_disulfide_pairs` and
+        //    `ambiguous_cryoem_disulfide_cysteines_count == 2`, invariant under SE(3).
+        let mut cryo_seq = vec![Residue::A; 10];
+        cryo_seq[2] = Residue::C;
+        cryo_seq[7] = Residue::C;
+        let mut cryo_atoms = Vec::with_capacity(10);
+        for k in 0..10usize {
+            #[expect(clippy::cast_precision_loss, reason = "k < 10 exact in f32")]
+            let x = 20.0 + (k as f32) * 3.8;
+            cryo_atoms.push(BackboneResidueAtoms {
+                n: [x - 1.0, 10.0, 0.0],
+                ca: [x, 10.0, 0.0],
+                c: [x + 1.0, 10.0, 0.0],
+                o: [x + 1.0, 11.2, 0.0],
+                cb: [x, 8.5, 0.0],
+            });
+        }
+        cryo_atoms[2] = BackboneResidueAtoms {
+            n: [-3.3, 1.46, 0.0],
+            ca: [-3.3, 0.0, 0.0],
+            c: [-3.3, -0.5, 1.4],
+            o: [-3.3, -1.6, 1.6],
+            cb: [-2.4, 0.0, -1.2],
+        };
+        cryo_atoms[7] = BackboneResidueAtoms {
+            n: [3.3, 1.46, 0.0],
+            ca: [3.3, 0.0, 0.0],
+            c: [3.3, -0.5, 1.4],
+            o: [3.3, -1.6, 1.6],
+            cb: [2.4, 0.0, -1.2],
+        };
+        let cryo_xform = transform_atoms(&cryo_atoms, &rot, trans);
+        let cryo_in1 = HseSapInput {
+            residues: Some(&cryo_seq),
+            cryo_em_twilight_policy: CryoEmTwilightPolicy::AllowOver2_2A,
+            ..HseSapInput::new(&cryo_atoms)
+        };
+        let cryo_in2 = HseSapInput {
+            residues: Some(&cryo_seq),
+            cryo_em_twilight_policy: CryoEmTwilightPolicy::AllowOver2_2A,
+            ..HseSapInput::new(&cryo_xform)
+        };
+        let (_, csum1) = compute_spatial_conservation_hse_sap_with_input(&cryo_in1);
+        let (_, csum2) = compute_spatial_conservation_hse_sap_with_input(&cryo_in2);
+        prop_assert_eq!(csum1.ambiguous_cryoem_disulfide_pairs.len(), 1);
+        prop_assert_eq!(csum1.ambiguous_cryoem_disulfide_cysteines_count, 2);
+        prop_assert_eq!(
+            csum1.ambiguous_cryoem_disulfide_cysteines_count,
+            csum2.ambiguous_cryoem_disulfide_cysteines_count
+        );
+        prop_assert_eq!(
+            csum1.ambiguous_cryoem_disulfide_pairs.len(),
+            csum2.ambiguous_cryoem_disulfide_pairs.len()
+        );
+        let cryo_accounted = csum1
+            .disulfide_pairs_total_count
+            .saturating_mul(2)
+            .saturating_add(csum1.metal_coordinated_cysteines_count)
+            .saturating_add(csum1.exposed_free_cysteines_total_count)
+            .saturating_add(csum1.buried_free_cysteines_count)
+            .saturating_add(csum1.ambiguous_cryoem_disulfide_cysteines_count);
+        prop_assert_eq!(cryo_accounted, 2);
+    }
 }

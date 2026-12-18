@@ -1349,10 +1349,15 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
     validated_sec_spi_cleavage_end(&pred)
 }
 
-/// Output of the interval-scoped `PVTOPO01 v2 + RM-177` 3D membrane-slab hybrid.
+/// Output of the interval-scoped `PVTOPO01 v3 + RM-177` 3D membrane-slab hybrid.
 #[derive(Clone)]
 pub(crate) struct PvTopoHybridOutcome<'s> {
     pub(crate) alpha_tm_spans: Vec<TopologySpanDto>,
+    /// Per-retained-span `PVTOPO01 v3` CRF α-TM marginal posterior (`0..alpha_tm_spans.len()`):
+    /// `Some(p_crf)` for neural `PVTOPO01 v3` spans and `RM-177` spans overlapped (`>= 5 aa`) by
+    /// one or more `PVTOPO01 v3` spans (taking the maximum overlapping `p_crf`), or `None` for
+    /// pure `RM-177` 3D-rescued spans lacking neural overlap (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    pub(crate) alpha_tm_posteriors: Vec<Option<f32>>,
     pub(crate) rescued_3d_tm_spans: Vec<ConstructSpan1>,
     pub(crate) tm_3d_cache: Option<Tm3dChainEvalCache<'s>>,
     pub(crate) has_omp_beta_barrel: bool,
@@ -1429,6 +1434,7 @@ const _: () = assert!(core::mem::size_of::<Option<TmSpanOrigin>>() == 1);
 struct TaggedTmCandidate {
     dto: TopologySpanDto,
     origin: TmSpanOrigin,
+    crf_posterior: Option<f32>,
 }
 
 #[inline]
@@ -1461,9 +1467,14 @@ fn merge_and_filter_hybrid_tm_candidates<'s, F>(
     residues: &[Residue],
     rm177_alpha_spans: &[ConstructSpan1],
     pvtopo_alpha_spans: &[ConstructSpan1],
+    pvtopo_alpha_posteriors: &[f32],
     is_contradicted_by_beta_barrel: impl Fn(ConstructSpan1) -> bool,
     eval_3d_envs: F,
-) -> (Vec<TopologySpanDto>, Option<Tm3dChainEvalCache<'s>>)
+) -> (
+    Vec<TopologySpanDto>,
+    Vec<Option<f32>>,
+    Option<Tm3dChainEvalCache<'s>>,
+)
 where
     F: FnOnce(Vec<TopologySpanDto>) -> (Vec<TmSpan3dEnvironment>, Option<Tm3dChainEvalCache<'s>>),
 {
@@ -1475,13 +1486,23 @@ where
             .saturating_add(pvtopo_alpha_spans.len()),
     );
     for &r_span in rm177_alpha_spans {
+        let mut max_overlapping_p_crf: Option<f32> = None;
+        for (idx, &p_span) in pvtopo_alpha_spans.iter().enumerate() {
+            if spans_overlap_min(r_span, p_span, RM177_SPAN_OVERLAP_MIN_AA)
+                && let Some(&p) = pvtopo_alpha_posteriors.get(idx)
+                && p.is_finite()
+            {
+                max_overlapping_p_crf = Some(max_overlapping_p_crf.map_or(p, |cur| cur.max(p)));
+            }
+        }
         tagged.push(TaggedTmCandidate {
             dto: build_candidate_tm_topology_dto(residues, r_span, chain_bounds),
             origin: TmSpanOrigin::Rm177Slab3d,
+            crf_posterior: max_overlapping_p_crf,
         });
     }
     let mut has_pvtopo_extra = false;
-    for &p_span in pvtopo_alpha_spans {
+    for (idx, &p_span) in pvtopo_alpha_spans.iter().enumerate() {
         if rm177_alpha_spans
             .iter()
             .any(|&rs| spans_overlap_min(rs, p_span, RM177_SPAN_OVERLAP_MIN_AA))
@@ -1489,9 +1510,14 @@ where
         {
             continue;
         }
+        let crf_posterior = pvtopo_alpha_posteriors
+            .get(idx)
+            .copied()
+            .filter(|p| p.is_finite());
         tagged.push(TaggedTmCandidate {
             dto: build_candidate_tm_topology_dto(residues, p_span, chain_bounds),
             origin: TmSpanOrigin::PvTopoNeural,
+            crf_posterior,
         });
         has_pvtopo_extra = true;
     }
@@ -1499,23 +1525,29 @@ where
 
     let sorted_dtos: Vec<TopologySpanDto> = tagged.iter().map(|c| c.dto).collect();
     if !has_pvtopo_extra {
-        return (sorted_dtos, None);
+        let posteriors: Vec<Option<f32>> = tagged.iter().map(|c| c.crf_posterior).collect();
+        return (sorted_dtos, posteriors, None);
     }
 
     let (envs, tm_cache) = eval_3d_envs(sorted_dtos);
     let mut kept: Vec<TopologySpanDto> = Vec::with_capacity(tagged.len());
+    let mut kept_posteriors: Vec<Option<f32>> = Vec::with_capacity(tagged.len());
     for (cand, env) in tagged.iter().zip(envs.iter().copied()) {
         match cand.origin {
-            TmSpanOrigin::Rm177Slab3d => kept.push(cand.dto),
+            TmSpanOrigin::Rm177Slab3d => {
+                kept.push(cand.dto);
+                kept_posteriors.push(cand.crf_posterior);
+            }
             TmSpanOrigin::PvTopoNeural => {
                 if !is_pvtopo_alpha_span_refuted_by_3d_env(env, false) {
                     kept.push(cand.dto);
+                    kept_posteriors.push(cand.crf_posterior);
                 }
             }
         }
     }
     let reusable_cache = (kept.len() == tagged.len()).then_some(tm_cache).flatten();
-    (kept, reusable_cache)
+    (kept, kept_posteriors, reusable_cache)
 }
 
 /// Canonical `AlphaTm` / `BetaOmp` mutual exclusivity shared verbatim between production and
@@ -1581,10 +1613,11 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
     }
 
     // 2. Unified span merge & per-span 3D physical refutation check (zero legacy Hessa re-gating).
-    let (alpha_tm_spans, tm_3d_cache) = merge_and_filter_hybrid_tm_candidates(
+    let (alpha_tm_spans, alpha_tm_posteriors, tm_3d_cache) = merge_and_filter_hybrid_tm_candidates(
         residues,
         &rm177_alpha_spans,
         &pvtopo.alpha_tm_spans,
+        &pvtopo.alpha_tm_span_posteriors,
         |p_span| slabs.span_contradicted_by_beta_barrel(p_span),
         |sorted_dtos| {
             let n = sorted_dtos.len();
@@ -1604,6 +1637,7 @@ pub(crate) fn evaluate_pvtopo_rm177_hybrid<'s>(
 
     PvTopoHybridOutcome {
         alpha_tm_spans,
+        alpha_tm_posteriors,
         rescued_3d_tm_spans: rm177_alpha_spans,
         tm_3d_cache,
         has_omp_beta_barrel,
@@ -1667,17 +1701,18 @@ pub fn evaluate_pvtopo_rm177_hybrid_standalone(
     } else {
         Vec::new()
     };
-    let (pvtopo_alpha_spans, _) = rebase_gated_pvtopo_alpha_tm_spans(
+    let (pvtopo_alpha_spans, pvtopo_alpha_posteriors) = rebase_gated_pvtopo_alpha_tm_spans(
         &pred.alpha_tm_spans,
         &pred.state_posteriors,
         0,
         seq_len_u16,
     );
 
-    let (alpha_dtos, _) = merge_and_filter_hybrid_tm_candidates(
+    let (alpha_dtos, _, _) = merge_and_filter_hybrid_tm_candidates(
         residues,
         &rm177_alpha_spans,
         &pvtopo_alpha_spans,
+        &pvtopo_alpha_posteriors,
         |p_span| {
             slab.class == MembraneSlabClass::BetaOmp
                 && span_contradicted_by_beta_barrel_spans(p_span, &slab.proj_spans)

@@ -3816,20 +3816,20 @@ mod wave5_occupancy_tests {
 
         // Col 5 (KRAS G12-like pocket): 65% G, 35% S (H ~ 0.93 bits), D absent (p(D) = 0, BLOSUM62(D,G) = -1)
         let mut counts_g12 = [0u32; Residue::COUNT];
-        counts_g12[Residue::G.as_usize()] = 65;
-        counts_g12[Residue::S.as_usize()] = 35;
+        counts_g12[Residue::G.as_usize()] = 130;
+        counts_g12[Residue::S.as_usize()] = 70;
         // Col 7 (strict catalytic D14-like): 100% D (H = 0.00 bits), D->E (BLOSUM62 = +2, catalytic!)
         let mut counts_d14 = [0u32; Residue::COUNT];
-        counts_d14[Residue::D.as_usize()] = 100;
+        counts_d14[Residue::D.as_usize()] = 200;
         let mut counts_bg = [0u32; Residue::COUNT];
-        counts_bg[Residue::A.as_usize()] = 100;
+        counts_bg[Residue::A.as_usize()] = 200;
         let cols: Vec<ColumnConservationStats> = (0..16u16)
             .map(|c| {
                 let c0 = CentroidCol0::new(c).expect("c0");
                 match c {
-                    5 => ColumnConservationStats::from_counts(c0, &counts_g12, 100, Residue::G),
-                    7 => ColumnConservationStats::from_counts(c0, &counts_d14, 100, Residue::D),
-                    _ => ColumnConservationStats::from_counts(c0, &counts_bg, 100, Residue::A),
+                    5 => ColumnConservationStats::from_counts(c0, &counts_g12, 200, Residue::G),
+                    7 => ColumnConservationStats::from_counts(c0, &counts_d14, 200, Residue::D),
+                    _ => ColumnConservationStats::from_counts(c0, &counts_bg, 200, Residue::A),
                 }
             })
             .collect();

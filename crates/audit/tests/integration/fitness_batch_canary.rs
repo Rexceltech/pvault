@@ -85,9 +85,11 @@ fn make_cluster_stockholm(
             if locked_cols.contains(&pos) {
                 continue;
             }
-            if (pos + m * 5) % 9 == 0 {
-                let candidate = alt_aa[(pos + m) % alt_aa.len()];
-                if candidate != *slot {
+            if (pos + m * 5) % 4 == 0 {
+                let candidate = alt_aa[(pos + m * 3) % alt_aa.len()];
+                if candidate == *slot {
+                    *slot = alt_aa[(pos + m * 3 + 1) % alt_aa.len()];
+                } else {
                     *slot = candidate;
                 }
             }

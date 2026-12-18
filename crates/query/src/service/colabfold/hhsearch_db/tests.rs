@@ -4,7 +4,7 @@ use super::format::{
 };
 use super::profile_math::{
     CANONICAL_AA_COUNT, FlatProjectedMsa, TemplateDsspTrack, blosum62_null_scores,
-    blosum62_pseudocount_tau, compute_henikoff_weights, compute_hmm_profile,
+    compute_henikoff_weights, compute_hmm_profile,
 };
 use super::*;
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
@@ -129,13 +129,28 @@ fn henikoff_weights_are_permutation_invariant_and_handle_all_x_rows() {
 fn neff_monotonicity_occupancy_bounds_high_deletion_and_plan7_folding() {
     let master = residues_from_str("ACDEFGHIKLMNPQRSTVWY");
 
-    // 1. Single sequence: NEFF == 1.0, tau == 0.25, zero `*` emissions
+    // 1. Single sequence: NEFF == 1.0, raw empirical match frequencies (`0` on observed residue,
+    // `None`/`*` on unobserved residues; zero pre-blended BLOSUM62 double-pseudocounts).
     let msa1 = FlatProjectedMsa::new_master(&master, 0);
     let p1 = compute_hmm_profile(&msa1);
     assert!((p1.global_neff - 1.0).abs() < 1e-12);
-    assert!(p1.emissions.iter().all(Option::is_some));
-    assert!(blosum62_pseudocount_tau(1.0) > blosum62_pseudocount_tau(5.0));
-    assert!(blosum62_pseudocount_tau(5.0) > blosum62_pseudocount_tau(20.0));
+    for (col, &res) in master.iter().enumerate() {
+        let row = &p1.emissions[col * CANONICAL_AA_COUNT..(col + 1) * CANONICAL_AA_COUNT];
+        for (aa, &score) in row.iter().enumerate() {
+            if aa == res.as_usize() {
+                assert_eq!(
+                    score,
+                    Some(0),
+                    "col {col} observed AA must emit 0 (p = 1.0)"
+                );
+            } else {
+                assert_eq!(
+                    score, None,
+                    "col {col} unobserved AA {aa} must emit * (None)"
+                );
+            }
+        }
+    }
 
     // 2. High-deletion column (>50% deletion occupancy) + Plan-7 I->D and D->I + zero-weight all-X row
     let mut msa_del = FlatProjectedMsa::new_master(&master, 16);
@@ -496,4 +511,80 @@ fn hhm_global_neff_uses_arithmetic_mean_avoiding_jensen_geometric_bias() {
         "A8: HHM global_neff must use canonical arithmetic mean (1+4)/2 = 2.5, not geometric 2.0 (got {})",
         hhm.global_neff
     );
+}
+
+/// Property Test #5 (`INV-W1-HHM-RAW-EMPIRICAL-7`):
+/// 1) Singleton and cloned MSAs (`NEFF == 1.0`) emit exact raw empirical frequencies (`Some(0)` at
+///    observed residue, `None`/`*` at all 19 unobserved residues; zero BLOSUM62 double-pseudocounts).
+/// 2) Truncated homologs ending at `last_idx < len - 1` with arbitrary trailing lowercase overhang
+///    insertions MUST NOT perturb internal `M->I`, `I->M`, `I->I`, `M->M`, `M->D`, or `Neff_I`
+///    transitions at `last_idx`.
+#[test]
+fn hhm_raw_empirical_emissions_and_trailing_overhang_invariance() {
+    let master = residues_from_str("ACDEFGHIKLMN");
+
+    // 1) Singleton + exact-duplicate rejection + 50/50 split: exact raw empirical emissions
+    //    (`Some(0)` at 100% observed AA, `Some(1000)` at 50/50 observed AAs, `None`/`*` on
+    //    unobserved AAs; zero BLOSUM62 pre-blended double-pseudocounts).
+    let msa_single = FlatProjectedMsa::new_master(&master, 0);
+    let mut msa_clones = FlatProjectedMsa::new_master(&master, 10);
+    for i in 0..10 {
+        assert!(
+            !msa_clones.push_projected_homolog(format!("clone_{i}").as_bytes(), b"ACDEFGHIKLMN")
+        );
+    }
+    let p_single = compute_hmm_profile(&msa_single);
+    let p_clones = compute_hmm_profile(&msa_clones);
+    assert!((p_single.global_neff - 1.0).abs() < 1e-12);
+    assert!((p_clones.global_neff - 1.0).abs() < 1e-12);
+    assert_eq!(p_single.emissions, p_clones.emissions);
+    for (col, &res) in master.iter().enumerate() {
+        let slice = &p_clones.emissions[col * CANONICAL_AA_COUNT..(col + 1) * CANONICAL_AA_COUNT];
+        for (aa, &val) in slice.iter().enumerate() {
+            if aa == res.as_usize() {
+                assert_eq!(val, Some(0));
+            } else {
+                assert_eq!(val, None);
+            }
+        }
+    }
+    let mut msa_pair = FlatProjectedMsa::new_master(&master, 2);
+    assert!(msa_pair.push_projected_homolog(b"h1", b"VCDEFGHIKLMN"));
+    let p_pair = compute_hmm_profile(&msa_pair);
+    let col0 = &p_pair.emissions[0..CANONICAL_AA_COUNT];
+    for (aa, &val) in col0.iter().enumerate() {
+        if aa == Residue::A.as_usize() || aa == Residue::V.as_usize() {
+            assert_eq!(val, Some(1000), "50/50 empirical frequency must emit 1000");
+        } else {
+            assert_eq!(val, None, "unobserved AA {aa} must emit * (None)");
+        }
+    }
+
+    // 2) Trailing overhang on truncated homolog (`last_idx = 5 < len - 1 = 11`):
+    //    Homolog A ends at col 5 (`ACDEFG------`) with NO trailing insertion.
+    //    Homolog B ends at col 5 (`ACDEFGzzzzzz------`) with 6 trailing lowercase overhang residues.
+    //    Internal transitions at col 5 (`M->M`, `M->I`, `M->D`, `I->M`, `I->I`, `Neff_I`) MUST be
+    //    bit-identical between A and B!
+    let mut msa_no_overhang = FlatProjectedMsa::new_master(&master, 4);
+    assert!(msa_no_overhang.push_projected_homolog(b"full_div", b"VCDRFGHIKLMN"));
+    assert!(msa_no_overhang.push_projected_homolog(b"trunc", b"ACDEFG------"));
+
+    let mut msa_with_overhang = FlatProjectedMsa::new_master(&master, 4);
+    assert!(msa_with_overhang.push_projected_homolog(b"full_div", b"VCDRFGHIKLMN"));
+    assert!(msa_with_overhang.push_projected_homolog(b"trunc", b"ACDEFGzzzzzz------"));
+
+    let p_no = compute_hmm_profile(&msa_no_overhang);
+    let p_with = compute_hmm_profile(&msa_with_overhang);
+    assert_eq!(p_no.emissions, p_with.emissions);
+    for col in 0..master.len() {
+        assert_eq!(
+            p_no.transitions[col], p_with.transitions[col],
+            "trailing overhang after last_idx leaked into col {col} transitions"
+        );
+    }
+    // Specifically verify col 5 (last_idx of truncated homolog) recorded zero internal insertions.
+    assert_eq!(p_with.transitions[5].neff_i_milli, 0);
+    assert_eq!(p_with.transitions[5].trans[1], None); // M->I
+    assert_eq!(p_with.transitions[5].trans[3], None); // I->M
+    assert_eq!(p_with.transitions[5].trans[4], None); // I->I
 }

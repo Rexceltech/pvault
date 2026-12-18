@@ -17,6 +17,11 @@ use roaring::RoaringBitmap;
 /// Minimum observed non-gap residues required in a column before `ConstructViolation` is emitted.
 pub const MIN_VIOLATION_NON_GAP_COUNT: u32 = 5;
 
+/// Minimum Ekeberg-weighted effective column depth (`neff_col >= 5.0`) required before a column
+/// can qualify as ultraconserved (`INV-W1-CONSERVATION-NEFF-6`), preventing `10×`/`100×`
+/// identical clones (`neff == 1.0`) from passing `is_ultraconserved()`.
+pub const MIN_ULTRACONSERVED_NEFF_COL: f32 = 5.0;
+
 /// Canonical Ekeberg et al. (2013) *Physical Review E* 87(1), 012707 sequence-reweighting
 /// identity threshold numerator (`4/5 = 0.80`, `INV-S3A-5`).
 pub const NEFF_EKEBERG_IDENTITY_NUMERATOR: u32 = 4;
@@ -396,9 +401,11 @@ fn compute_ekeberg_neff_and_weighted_columns(
     (clamped_neff, per_sqrt, col_weighted_f32)
 }
 
-/// Applies Ekeberg-reweighted canonical amino acid frequencies to finalized column stats,
-/// keeping `aa_frequencies`, `dominant_residue`, `shannon_entropy_bits`, `smoothed_entropy_bits`,
-/// `info_content_bits`, and `dms_delta_e` mutually self-consistent (`INV-5`).
+/// Applies Ekeberg-reweighted canonical amino acid frequencies and weighted effective column
+/// depth `neff_col = sum(w_s * I[a_{s,i} < 20])` to finalized column stats, keeping
+/// `aa_frequencies`, `dominant_residue`, `top_residues`, `neff_col`, `shannon_entropy_bits`,
+/// `smoothed_entropy_bits`, `info_content_bits`, and `dms_delta_e` mutually self-consistent
+/// (`INV-5`, `INV-W1-CONSERVATION-NEFF-6`).
 fn apply_ekeberg_reweighted_column_stats(
     columns: &mut [ColumnConservationStats],
     centroid: &[Residue],
@@ -411,37 +418,46 @@ fn apply_ekeberg_reweighted_column_stats(
         let canon_total: u32 = col_counts
             .get(col_idx)
             .map_or(0, |cnt| cnt[..20].iter().sum());
-        if let Some(w_aa) = weighted_cols.get(col_idx) {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canon_total in a single cluster fits cleanly in f32"
+        )]
+        let canon_total_f = canon_total as f32;
+        let neff_col = if let Some(w_aa) = weighted_cols.get(col_idx) {
             let w_sum: f32 = w_aa.iter().copied().sum();
             if w_sum.is_finite() && w_sum > 0.0 {
                 let inv_w = 1.0 / w_sum;
                 let mut aa_freqs = [0.0f32; 20];
                 let mut entropy = 0.0f32;
-                for (a, (&wa, dst)) in w_aa.iter().zip(aa_freqs.iter_mut()).enumerate() {
+                for (&wa, dst) in w_aa.iter().zip(aa_freqs.iter_mut()) {
                     if wa > 0.0 {
                         let p = wa * inv_w;
                         *dst = p;
                         entropy -= p * p.log2();
                     }
-                    let _ = a;
                 }
                 entropy = entropy.clamp(0.0, max_entropy_bits);
                 col.aa_frequencies = aa_freqs;
                 col.shannon_entropy_bits = entropy;
-                col.smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits_from_freqs(
-                    &aa_freqs,
-                    canon_total.max(1),
-                );
                 col.info_content_bits =
                     (col.occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0);
                 if let Some(dom) = dominant_canonical_residue_from_freqs(&aa_freqs) {
                     col.dominant_residue = dom;
                 }
+                col.top_residues =
+                    top_residues_from_weighted_freqs(&aa_freqs, canon_total, centroid_aa);
+                w_sum
+            } else {
+                (neff * col.occupancy).clamp(0.0, canon_total_f)
             }
-        }
-        let m_eff_i = (neff * col.occupancy).max(0.0);
+        } else {
+            (neff * col.occupancy).clamp(0.0, canon_total_f)
+        };
+        col.neff_col = neff_col;
+        col.smoothed_entropy_bits =
+            compute_dirichlet_smoothed_entropy_bits_from_freqs(&col.aa_frequencies, neff_col);
         col.dms_delta_e =
-            blosum62_dirichlet_column_delta_e(&col.aa_frequencies, m_eff_i, centroid_aa);
+            blosum62_dirichlet_column_delta_e(&col.aa_frequencies, neff_col, centroid_aa);
     }
 }
 
@@ -540,19 +556,16 @@ pub const CLADE_DIRICHLET_ALPHA: f32 = 0.10;
 
 /// Computes Dirichlet-smoothed 20-state Shannon entropy (`alpha = 0.10`, normalized BLOSUM62
 /// background `q_a`) from canonical amino acid frequencies `aa_frequencies` (`sum == 1.0`)
-/// scaled by finite observed count `sample_count`, shared across unpooled `conservation.rs` and
-/// pooled `epistasis_pool.rs` (`INV-WAVE5-CLADE-ENTROPY-1`, `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+/// scaled by finite effective column depth `neff_col`, shared across unpooled `conservation.rs`
+/// and pooled `epistasis_pool.rs` (`INV-WAVE5-CLADE-ENTROPY-1`, `INV-W1-CONSERVATION-NEFF-6`,
+/// `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
 #[inline]
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Sequence counts in a single cluster fit within f32 mantissa for smoothed entropy"
-)]
 pub(super) fn compute_dirichlet_smoothed_entropy_bits_from_freqs(
     aa_frequencies: &[f32; 20],
-    sample_count: u32,
+    neff_col: f32,
 ) -> f32 {
-    if sample_count == 0 {
+    if !neff_col.is_finite() || neff_col <= 0.0 {
         return 20.0f32.log2();
     }
     let freq_sum: f32 = aa_frequencies.iter().copied().sum();
@@ -561,14 +574,13 @@ pub(super) fn compute_dirichlet_smoothed_entropy_bits_from_freqs(
     }
     let bg_sum: f32 = BLOSUM62_BG_PROBS[..20].iter().sum();
     let inv_bg = if bg_sum > 0.0 { 1.0 / bg_sum } else { 0.05 };
-    let n_f = sample_count as f32;
-    let inv_denom = 1.0 / (n_f + CLADE_DIRICHLET_ALPHA);
+    let inv_denom = 1.0 / (neff_col + CLADE_DIRICHLET_ALPHA);
     let inv_freq_sum = 1.0 / freq_sum;
     let mut h_smooth = 0.0f32;
     for (r_idx, &q_raw) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
         let q_a = q_raw * inv_bg;
         let p_obs = (aa_frequencies[r_idx] * inv_freq_sum).max(0.0);
-        let p_a = (n_f * p_obs + CLADE_DIRICHLET_ALPHA * q_a) * inv_denom;
+        let p_a = (neff_col * p_obs + CLADE_DIRICHLET_ALPHA * q_a) * inv_denom;
         if p_a > 0.0 {
             h_smooth -= p_a * p_a.log2();
         }
@@ -592,6 +604,58 @@ pub(super) fn dominant_canonical_residue_from_freqs(aa_frequencies: &[f32; 20]) 
     best_idx.map(|i| Residue::ALL[i])
 }
 
+/// Derives top-4 sequence logo residues directly from Ekeberg-reweighted `aa_frequencies`
+/// (strictly descending by weighted frequency with ascending canonical `Residue` index tie-break),
+/// guaranteeing `top_residues[0].residue == dominant_residue` (`INV-W1-CONSERVATION-NEFF-6`).
+#[must_use]
+pub(super) fn top_residues_from_weighted_freqs(
+    aa_frequencies: &[f32; 20],
+    canon_total: u32,
+    fallback_aa: Residue,
+) -> [LogoResidueCount; 4] {
+    let mut ranked = [LogoResidueCount {
+        residue: fallback_aa,
+        count: 0,
+    }; 4];
+    let mut ranked_freqs = [0.0f32; 4];
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "canon_total in a single cluster fits cleanly in f32"
+    )]
+    let canon_total_f = canon_total as f32;
+    for (aa_idx, &f) in aa_frequencies.iter().enumerate() {
+        if !f.is_finite() || f <= 0.0 {
+            continue;
+        }
+        let res = Residue::ALL[aa_idx];
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "f in (0, 1] and canon_total_f >= 0; rounded positive weighted count fits in u32"
+        )]
+        let weighted_count = if canon_total > 0 {
+            (f * canon_total_f).round().max(1.0) as u32
+        } else {
+            0
+        };
+        for slot in 0..4 {
+            if f > ranked_freqs[slot] {
+                for shift in (slot + 1..4).rev() {
+                    ranked[shift] = ranked[shift - 1];
+                    ranked_freqs[shift] = ranked_freqs[shift - 1];
+                }
+                ranked[slot] = LogoResidueCount {
+                    residue: res,
+                    count: weighted_count,
+                };
+                ranked_freqs[slot] = f;
+                break;
+            }
+        }
+    }
+    ranked
+}
+
 #[inline]
 #[expect(
     clippy::cast_precision_loss,
@@ -604,12 +668,13 @@ fn compute_dirichlet_smoothed_entropy_bits(
     if canon_total == 0 {
         return 20.0f32.log2();
     }
-    let inv_canon = 1.0 / (canon_total as f32);
+    let canon_f = canon_total as f32;
+    let inv_canon = 1.0 / canon_f;
     let mut freqs = [0.0f32; 20];
     for (dst, &c) in freqs.iter_mut().zip(counts[..20].iter()) {
         *dst = (c as f32) * inv_canon;
     }
-    compute_dirichlet_smoothed_entropy_bits_from_freqs(&freqs, canon_total)
+    compute_dirichlet_smoothed_entropy_bits_from_freqs(&freqs, canon_f)
 }
 
 /// Per-column evolutionary conservation, logo, and zero-shot DMS statistics computed across a filtered clade.
@@ -618,6 +683,11 @@ pub struct ColumnConservationStats {
     pub col_idx: CentroidCol0,
     pub dominant_residue: Residue,
     pub non_gap_count: u32,
+    /// Ekeberg-reweighted effective canonical column depth (`sum_s w_s * I[a_{s,i} < 20]`),
+    /// initialized to `canon_total as f32` for direct unweighted `from_counts` construction and
+    /// overwritten with exact weighted `w_sum` by `apply_ekeberg_reweighted_column_stats` /
+    /// `summarize_pooled_column` (`INV-W1-CONSERVATION-NEFF-6`).
+    pub neff_col: f32,
     pub occupancy: f32,
     pub shannon_entropy_bits: f32,
     /// Dirichlet-smoothed 20-state column entropy ($\alpha = 0.10$) preventing artificial
@@ -716,6 +786,7 @@ impl ColumnConservationStats {
             col_idx,
             dominant_residue: ranked[0].residue,
             non_gap_count: non_gap_total,
+            neff_col: canon_total as f32,
             occupancy,
             shannon_entropy_bits: entropy,
             smoothed_entropy_bits,
@@ -752,11 +823,14 @@ impl ColumnConservationStats {
     }
 
     /// Returns `true` when this column satisfies the Dirichlet-smoothed ultraconserved lock threshold
-    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.70 && dominant_frequency >= 0.90 && shannon_entropy_bits <= 0.15 && smoothed_entropy_bits <= 0.25`).
+    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && neff_col >= MIN_ULTRACONSERVED_NEFF_COL && occupancy >= 0.70 && dominant_frequency >= 0.90 && shannon_entropy_bits <= 0.15 && smoothed_entropy_bits <= 0.25`,
+    /// `INV-W1-CONSERVATION-NEFF-6`).
     #[inline]
     #[must_use]
     pub fn is_ultraconserved(&self) -> bool {
         self.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+            && self.neff_col.is_finite()
+            && self.neff_col >= MIN_ULTRACONSERVED_NEFF_COL
             && self.occupancy >= 0.70
             && self.dominant_frequency() >= 0.90
             && self.shannon_entropy_bits <= 0.15
@@ -764,11 +838,12 @@ impl ColumnConservationStats {
     }
 }
 
-/// Single-query unanchored evolutionary impossibility conjunction (`INV-WAVE-A1-UNANCHORED-DELTA-E`):
-/// returns `true` iff a clade column is deeply conserved (`neff >= 50.0`, `occupancy >= 0.80`,
-/// `smoothed_entropy_bits <= 1.0`) AND `query_aa` incurs a centroid-invariant site log-odds
-/// penalty `Delta_h_i <= -5.0 nats` relative to `col_stat.dominant_residue`
-/// (`LN_2 * blosum62_dirichlet_column_delta_e(&col_stat.aa_frequencies, neff * occupancy, dominant)[query_aa]`).
+/// Single-query unanchored evolutionary impossibility conjunction (`INV-WAVE-A1-UNANCHORED-DELTA-E`,
+/// `INV-W1-CONSERVATION-NEFF-6`): returns `true` iff a clade column is deeply conserved
+/// (`neff >= 50.0`, `neff_col > 0.0`, `occupancy >= 0.80`, `smoothed_entropy_bits <= 1.0`) AND
+/// `query_aa` incurs a centroid-invariant site log-odds penalty `Delta_h_i <= -5.0 nats` relative
+/// to `col_stat.dominant_residue`
+/// (`LN_2 * blosum62_dirichlet_column_delta_e(&col_stat.aa_frequencies, neff_col.min(neff), dominant)[query_aa]`).
 #[inline]
 #[must_use]
 pub fn is_single_query_evolutionary_impossibility(
@@ -783,6 +858,8 @@ pub fn is_single_query_evolutionary_impossibility(
         || query_aa == col_stat.dominant_residue
         || col_stat.non_gap_count == 0
         || !neff.is_finite()
+        || !col_stat.neff_col.is_finite()
+        || col_stat.neff_col <= 0.0
         || !col_stat.occupancy.is_finite()
         || !col_stat.smoothed_entropy_bits.is_finite()
         || neff < 50.0
@@ -795,7 +872,7 @@ pub fn is_single_query_evolutionary_impossibility(
     if !freq_sum.is_finite() || freq_sum <= 0.0 {
         return false;
     }
-    let neff_col = neff * col_stat.occupancy;
+    let neff_col = col_stat.neff_col.min(neff);
     let delta_bits = blosum62_dirichlet_column_delta_e(
         &col_stat.aa_frequencies,
         neff_col,
