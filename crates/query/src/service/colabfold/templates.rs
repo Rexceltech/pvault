@@ -810,15 +810,7 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     if !h.bit_score.is_finite() {
         return false;
     }
-    let is_verified_3d = h.tm_score.is_some() && h.superposed_rmsd_angstroms.is_some();
-    let min_bits = if is_verified_3d {
-        // Kabsch-verified 3D Mode-1 hits use real-decoy calibrated Joint 1D+3Di EVD
-        // (`lambda = 0.037, K = 0.010`) and enforce strict geometric fold purity in
-        // `passes_verified_template_3d_fold_gate` immediately below (`INV-3DI-ZERO-VEP-DRIFT-5`).
-        15.0
-    } else {
-        min_template_hit_bit_score(h)
-    };
+    let min_bits = min_template_hit_bit_score(h);
     if f64::from(h.bit_score) < min_bits {
         return false;
     }
@@ -832,12 +824,10 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
         && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 40.0);
     // Local SW cleanly clips intrinsically disordered flanks and unaligned domains instead of
     // stretching across full-length multidomain queries; admit statistically significant local
-    // interaction domains (`aln_len >= 30`) covering either `>= 70%` of the solved PDB fragment
-    // or `>= 25%` 1D identity across the aligned domain.
-    let local_domain_min_bits = if is_verified_3d { 18.0 } else { 30.0 };
-    let meets_local_domain = h.aln_len >= 30
-        && h.bit_score >= local_domain_min_bits
-        && (h.cov_target >= 70 || h.pct_id_1d >= 25);
+    // interaction domains (`aln_len >= 30`, `bit_score >= 30.0`) covering either `>= 70%` of the
+    // solved PDB fragment or `>= 25%` 1D identity across the aligned domain.
+    let meets_local_domain =
+        h.aln_len >= 30 && h.bit_score >= 30.0 && (h.cov_target >= 70 || h.pct_id_1d >= 25);
     // Rost (1999) high-identity short-peptide branch + `>= 15 aa` solved PDB peptide parity.
     let meets_short_high_id = meets_short_high_id_template_branch(h);
     if !(meets_global_cov || meets_local_domain || meets_short_high_id) {
@@ -845,7 +835,7 @@ pub fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
     }
     // Unverified (`SequenceOnly`) non-short-peptide hits must also carry a finite database E-value
     // <= 1e-2 (`A7`), preventing noise hits from bypassing significance when 3D Kabsch is absent.
-    let is_unverified = !is_verified_3d;
+    let is_unverified = h.tm_score.is_none() || h.superposed_rmsd_angstroms.is_none();
     !is_unverified
         || meets_short_high_id
         || (h.e_value.is_finite() && h.e_value >= 0.0 && h.e_value <= 1e-2)
