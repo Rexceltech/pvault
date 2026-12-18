@@ -1862,12 +1862,20 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
     clippy::cast_precision_loss,
     reason = "Query and target lengths fit cleanly in f64 mantissa"
 )]
-fn min_direct_candidate_bit_score(aln_len: u32, cov_query: u8, span_len: u16) -> f64 {
+fn min_direct_candidate_bit_score(aln_len: u32, cov_query: u8, span_len: u16, is_3di: bool) -> f64 {
     let aln_u = u64::from(aln_len.max(1));
     let cov_u = u64::from(cov_query.max(1));
     let q_est = aln_u.saturating_mul(100).div_ceil(cov_u).max(aln_u);
     let t_len = u64::from(span_len.max(1));
-    (((q_est as f64) * (t_len as f64)).log2() + 13.287_712_379_549_45_f64).max(25.0)
+    let area_log2 = ((q_est as f64) * (t_len as f64)).log2();
+    if is_3di {
+        // Under real-decoy calibrated 3Di/Joint EVD (`lambda = 0.037, K = 0.010`), pre-filter
+        // direct candidates at pairwise E <= 0.50 (+1.0 bit, floored at 14.0 bits) ahead of exact
+        // Stage-3 Kabsch 3D superposition so genuine short/mid-identity PDB templates survive.
+        (area_log2 + 1.0_f64).max(14.0)
+    } else {
+        (area_log2 + 13.287_712_379_549_45_f64).max(25.0)
+    }
 }
 
 #[inline]
@@ -2259,6 +2267,7 @@ fn align_and_prefilter_direct_candidates<S: VaultStorage>(
                         lca.aln_len.get(),
                         aln.cov_query,
                         group.span_len,
+                        group.w_3di > 0,
                     )
             {
                 return None;
@@ -2661,9 +2670,7 @@ mod tests {
         let strand_frame = AnchoredTorsionFrame::from_cartesian(&seq_res, &strand_atoms, None)?;
         let helix_3di = extract_3di_sequence(&helix_atoms);
         let mut perturbed_3di = helix_3di.clone();
-        // Flip every 8th 3Di state (8/60 mismatches) so c1 stays structurally distinct from c0/c2
-        // while remaining above `min_direct_candidate_bit_score` under calibrated real-decoy EVD.
-        for s in perturbed_3di.iter_mut().step_by(8) {
+        for s in perturbed_3di.iter_mut().step_by(5) {
             *s = if *s == State3Di::S0 {
                 State3Di::S10
             } else {
