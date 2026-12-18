@@ -116,8 +116,8 @@ class TestPurityAndInvariants(unittest.TestCase):
             if n_lines > 600:
                 oversized.append((str(py_file.relative_to(_PKG_ROOT)), n_lines))
         self.assertEqual(oversized, [], f"Non-test files exceed 600 LOC hard ceiling: {oversized}")
-        # Clean-slate PVVEP08-only package (~12.9k LOC incl. PVG34S01 sidecar + Stage A hygiene; >72% reduction vs 47k LOC legacy).
-        self.assertLessEqual(total_loc, 13200, f"Total non-test LOC {total_loc} exceeds 13200 LOC ceiling")
+        # Clean-slate PVVEP08-only package (~14.1k LOC incl. PVG34S01 sidecar + Stage A hygiene + RM-191 pre-Phase-4 skip recalib & C2 wire; >70% reduction vs 47k LOC legacy).
+        self.assertLessEqual(total_loc, 14200, f"Total non-test LOC {total_loc} exceeds 14200 LOC ceiling")
 
 
 if __name__ == "__main__":

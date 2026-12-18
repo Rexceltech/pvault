@@ -32,6 +32,7 @@ mod tests;
 #[cfg(test)]
 mod tests_v2;
 
+pub use crate::epistasis::Pvvep08IndelPhysMode;
 pub use features::{
     DualGraphConfig, DualGraphTensors, build_base_node_features_into, build_dual_graph,
     compute_backbone_torsions_and_frames, compute_edge_feature_tile, dauparas_virtual_cb_xyz,

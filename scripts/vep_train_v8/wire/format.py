@@ -40,6 +40,7 @@ from ..constants import (
     PVVEP08_VERSION,
     PVVEP08_WEIGHT_DTYPE_FP32_BLIS,
     FusionMode,
+    IndelPhysicsMode,
     crc32c,
 )
 from .layout import (
@@ -75,6 +76,28 @@ def parse_fusion_mode(raw: int | str | FusionMode) -> FusionMode:
     if s in ("1", "d4_div_k1", "d4-div-k1", "shannon", "shannon_div_k1_convex_lop"):
         return FusionMode.SHANNON_DIV_K1_CONVEX_LOP
     raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1)")
+
+
+def parse_indel_phys_mode(raw: int | str | IndelPhysicsMode) -> tuple[int, IndelPhysicsMode]:
+    """Parses `PVVEP08` wire `config_pad[0]` indel physics mode (`0=c1_v721`, `1=c2_fix_ins_bbvol_anmclos`)."""
+    if isinstance(raw, IndelPhysicsMode):
+        if raw is IndelPhysicsMode.C1_V721:
+            return (0, raw)
+        if raw is IndelPhysicsMode.C2_FIX_INS_BBVOL_ANMCLOS:
+            return (1, raw)
+        raise ValueError(f"Unsupported PVVEP08 wire indel_phys_mode: {raw!r} (expected c1_v721 | c2_fix_ins_bbvol_anmclos)")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw == 0:
+            return (0, IndelPhysicsMode.C1_V721)
+        if raw == 1:
+            return (1, IndelPhysicsMode.C2_FIX_INS_BBVOL_ANMCLOS)
+        raise ValueError(f"Unsupported PVVEP08 wire indel_phys_mode int: {raw} (expected 0 | 1)")
+    s = str(raw).strip().lower()
+    if s in ("0", "c1", "c1_v721", "c1-v721"):
+        return (0, IndelPhysicsMode.C1_V721)
+    if s in ("1", "c2", "c2_fix_ins_bbvol_anmclos", "c2-fix-ins-bbvol-anmclos"):
+        return (1, IndelPhysicsMode.C2_FIX_INS_BBVOL_ANMCLOS)
+    raise ValueError(f"Unsupported PVVEP08 wire indel_phys_mode: {raw!r} (expected c1_v721 | c2_fix_ins_bbvol_anmclos)")
 
 
 def compute_pvvep08_header_crc32c(header_bytes: bytes) -> int:
@@ -159,6 +182,7 @@ class Pvvep08Header:
     fusion_indel_phys3d_alpha: float
     s3d_potts_temp: float
     evo_potts_temp: float
+    indel_phys_mode: int = 0
 
     @property
     def has_struct3d(self) -> bool:
@@ -179,6 +203,10 @@ class Pvvep08Header:
     @property
     def fusion_mode_enum(self) -> FusionMode:
         return FusionMode(int(self.fusion_mode))
+
+    @property
+    def indel_phys_mode_enum(self) -> IndelPhysicsMode:
+        return parse_indel_phys_mode(int(self.indel_phys_mode))[1]
 
     def validate(self) -> None:
         """Full fail-closed validation matching Rust `pvvep08_format.rs`."""
@@ -237,6 +265,8 @@ class Pvvep08Header:
             raise ValueError(f"Unsupported PVVEP08 fusion_mode: {self.fusion_mode}")
         if self.evo_use_blosum_pca4_edge not in (0, 1):
             raise ValueError(f"Unsupported PVVEP08 evo_use_blosum_pca4_edge: {self.evo_use_blosum_pca4_edge}")
+        if self.indel_phys_mode not in (0, 1):
+            raise ValueError(f"Unsupported PVVEP08 indel_phys_mode in config_pad[0]: {self.indel_phys_mode}")
         if not (math.isfinite(self.s3d_potts_temp) and 0.0 < self.s3d_potts_temp <= PVVEP08_MAX_POTTS_TEMP):
             raise ValueError(f"Invalid s3d_potts_temp: {self.s3d_potts_temp}")
         if not (math.isfinite(self.evo_potts_temp) and 0.0 < self.evo_potts_temp <= PVVEP08_MAX_POTTS_TEMP):
@@ -261,6 +291,20 @@ class Pvvep08Header:
                 raise ValueError(f"Invalid PVVEP08 evo_j_low_rank: {self.evo_j_low_rank}")
             if not (0 <= int(self.evo_hopfield_rank) <= PVVEP08_MAX_HOPFIELD_RANK):
                 raise ValueError(f"Invalid PVVEP08 evo_hopfield_rank: {self.evo_hopfield_rank}")
+            for sname, sval in (
+                ("evo_pssm_skip_max_scale", self.evo_pssm_skip_max_scale),
+                ("evo_clade_skip_max_scale", self.evo_clade_skip_max_scale),
+                ("evo_boltz_skip_max_scale", self.evo_boltz_skip_max_scale),
+            ):
+                sf32 = float(np.float32(sval))
+                if not (math.isfinite(sf32) and sf32 > 0.0):
+                    raise ValueError(f"Invalid PVVEP08 {sname}: {sval}")
+            gdca_f32 = float(np.float32(self.evo_gauss_dca_skip_max_scale))
+            if self.evo_use_gauss_dca_skip:
+                if not (math.isfinite(gdca_f32) and gdca_f32 > 0.0):
+                    raise ValueError(f"Invalid PVVEP08 evo_gauss_dca_skip_max_scale: {self.evo_gauss_dca_skip_max_scale}")
+            elif gdca_f32 != 0.0 or int(self.evo_gauss_dca_skip_hidden) != 0:
+                raise ValueError("PVVEP08 evo_gauss_dca_skip_max_scale/hidden must be 0 when EVO_USE_GAUSS_DCA_SKIP is unset")
 
     def pack(self) -> bytes:
         self.validate()
@@ -286,7 +330,7 @@ class Pvvep08Header:
             float(self.evo_clade_skip_max_scale), float(self.evo_boltz_skip_max_scale),
             float(self.evo_gauss_dca_skip_max_scale), float(self.evo_ctmc_k), float(self.evo_js_shrink_k),
             self.ensemble_combine_mode, self.weight_dtype, self.indel_reg_half_win,
-            int(self.fusion_mode), int(self.evo_use_blosum_pca4_edge), b"\x00\x00",
+            int(self.fusion_mode), int(self.evo_use_blosum_pca4_edge), bytes((int(self.indel_phys_mode), 0)),
             float(self.rms_eps), float(self.rms_min_scale), float(self.fusion_indel_phys3d_alpha),
             float(self.s3d_potts_temp), float(self.evo_potts_temp),
             b"\x00" * PVVEP08_HEADER_RESERVED_BYTES,
@@ -307,8 +351,9 @@ class Pvvep08Header:
         actual_hcrc = compute_pvvep08_header_crc32c(hb)
         if actual_hcrc != vals[10]:
             raise ValueError(f"PVVEP08 header CRC32C mismatch: stored=0x{vals[10]:08x}, actual=0x{actual_hcrc:08x}")
-        if vals[63] != b"\x00\x00" or any(b != 0 for b in vals[69]):
-            raise ValueError("Non-zero config_pad or reserved tail bytes in PVVEP08 header")
+        config_pad = vals[63]
+        if config_pad[0] not in (0, 1) or config_pad[1] != 0 or any(b != 0 for b in vals[69]):
+            raise ValueError("Invalid config_pad[0] (>1) or non-zero config_pad[1]/reserved tail bytes in PVVEP08 header")
         hdr = cls(
             magic=vals[0], version=vals[1], flags=vals[2], payload_offset=vals[3], payload_bytes=vals[4],
             s3d_payload_offset=vals[5], s3d_member_stride_bytes=vals[6],
@@ -332,7 +377,7 @@ class Pvvep08Header:
             ensemble_combine_mode=vals[58], weight_dtype=vals[59], indel_reg_half_win=vals[60],
             fusion_mode=vals[61], evo_use_blosum_pca4_edge=vals[62],
             rms_eps=vals[64], rms_min_scale=vals[65], fusion_indel_phys3d_alpha=vals[66],
-            s3d_potts_temp=vals[67], evo_potts_temp=vals[68],
+            s3d_potts_temp=vals[67], evo_potts_temp=vals[68], indel_phys_mode=int(config_pad[0]),
         )
         hdr.validate()
         return hdr

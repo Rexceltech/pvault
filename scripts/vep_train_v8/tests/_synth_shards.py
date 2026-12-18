@@ -53,6 +53,8 @@ def write_synthetic_pvvshd04_corpus(
     out_dir: Path,
     *,
     specs: list[tuple[str, int, int, float]] | None = None,
+    strata: list[VepCorpusStratum] | None = None,
+    homolog_counts: list[int] | None = None,
     seed: int = 20260404,
     corrupt_gemme_ind: bool = False,
 ) -> Path:
@@ -119,9 +121,10 @@ def write_synthetic_pvvshd04_corpus(
         rec = records[idx]
         rec["seq_len"] = seq_len
         rec["num_conformers"] = 1
-        rec["homolog_count"] = 12
+        rec_hom_cnt = 12 if homolog_counts is None else int(homolog_counts[idx])
+        rec["homolog_count"] = rec_hom_cnt
         rec["num_distinct_tiers"] = 1
-        rec["stratum"] = int(VepCorpusStratum.AFDB_SWISSPROT)
+        rec["stratum"] = int(VepCorpusStratum.AFDB_SWISSPROT if strata is None else strata[idx])
         rec["modality"] = int(StructureModality.ALPHAFOLD)
         rec["fold_id"] = fold_id
         rec["msa_source"] = 1

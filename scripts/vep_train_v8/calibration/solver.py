@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -40,6 +39,7 @@ from .option_a_bins import (
     OPTION_A_NUM_CELLS,
     HmmGridStream,
     PottsGridStream,
+    collect_stratified_val_indices,
     ece_accum_np,
     finalize_ece,
     hmm_convex_nll_grad_hess_np,
@@ -107,18 +107,7 @@ def _load_tower_from_checkpoint(cp: Path, *, use_raw_weights: bool, device: torc
 
 
 def _collect_val_indices(shards_dir: Path, fo: FoldOverrideMap, val_fold: int, max_val: int | None) -> list[tuple[int, int]]:
-    m_bytes = (shards_dir / "manifest.json").read_bytes()
-    shard_files = [str(s["filename"]) for s in json.loads(m_bytes.decode("utf-8")).get("shards", [])]
-    fo.validate_val_fold(val_fold)
-    over = fo.validate_corpus_complete(shards_dir, shard_files, manifest_bytes=m_bytes)
-    out: list[tuple[int, int]] = []
-    for s_i, fn in enumerate(shard_files):
-        for r_i, fid in enumerate(over[fn]):
-            if int(fid) == int(val_fold):
-                out.append((s_i, r_i))
-                if max_val is not None and len(out) >= int(max_val):
-                    return out
-    return out
+    return collect_stratified_val_indices(shards_dir, fo, val_fold, max_val)[0]
 
 
 def _solve_potts_diag(
@@ -371,7 +360,16 @@ def calibrate_pvvep08_temperature(
 
     fo = load_fold_override(fo_p, expected_num_folds=None)
     cell_weights, cell_meta = load_option_a_cell_weights(fo_p)
-    val_indices = _collect_val_indices(sd_p, fo, val_fold, max_val_samples)
+    req_flag = int(AuxPresenceFlags.HAS_3D_COORDS) if arch == STRUCT3D_V4_MODEL_ARCH else int(AuxPresenceFlags.HAS_MSA)
+    val_indices, ht_scales, sampling_diag = collect_stratified_val_indices(
+        sd_p,
+        fo,
+        val_fold,
+        max_val_samples,
+        required_aux_flag=req_flag,
+        require_homologs=(target_mode is CalibTargetMode.HOMOLOG),
+    )
+    eff_cell_weights = cell_weights * ht_scales
 
     beta_grid = make_beta_grid()
     potts_stream = PottsGridStream.create(beta_grid)
@@ -386,7 +384,7 @@ def calibrate_pvvep08_temperature(
     ram_h: list[tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.int64], NDArray[np.float64]]] = []
     cell_counts, cell_mass = np.zeros((OPTION_A_NUM_CELLS,), dtype=np.int64), np.zeros((OPTION_A_NUM_CELLS,), dtype=np.float64)
     iter_kw: dict[str, Any] = dict(
-        model=model, arch=arch, device=device, shards_dir=sd_p, val_indices=val_indices, cell_weights=cell_weights,
+        model=model, arch=arch, device=device, shards_dir=sd_p, val_indices=val_indices, cell_weights=eff_cell_weights,
         target_mode=target_mode, cond_context=cond_context, drop_hopfield=drop_hopfield, amp_enabled=amp_en,
         max_tokens=max_tokens, max_batch_size=max_batch_size, homolog_k_sub=homolog_k_sub,
         gemme_ind_sidecar_dir=sidecar_p,
@@ -511,10 +509,11 @@ def calibrate_pvvep08_temperature(
         "weighted_ece_t1": finalize_ece(*potts_stream.w_ece), "weighted_ece_tstar": finalize_ece(*w_ece_t),
         "unweighted_ece_t1": finalize_ece(*potts_stream.u_ece), "unweighted_ece_tstar": finalize_ece(*u_ece_t),
         "t_hmm_diagnostic": t_hmm_val, "t_hmm_num_obs": int(hmm_stream.n_obs), "wt_diagnostic": wt_diag_res,
-        "elapsed_secs": round(time.perf_counter() - t0, 3),
+        "sampling_diagnostics": sampling_diag, "elapsed_secs": round(time.perf_counter() - t0, 3),
         "cell_diagnostics": [
             {"cell_index": c, "stratum": option_a_cell_labels(c)[0], "neff_bin": option_a_cell_labels(c)[1],
              "seq_len_bin": option_a_cell_labels(c)[2], "importance_weight": float(cell_weights[c]),
+             "ht_scale": float(ht_scales[c]), "effective_cell_weight": float(eff_cell_weights[c]),
              "expected_val_count": int(cell_meta[c].get("val_count", 0)), "calibrated_proteins": int(cell_counts[c]),
              "effective_weight_mass": float(cell_mass[c])}
             for c in range(OPTION_A_NUM_CELLS)

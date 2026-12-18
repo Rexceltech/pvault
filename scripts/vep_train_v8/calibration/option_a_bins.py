@@ -13,7 +13,9 @@ from typing import Any, Final
 import numpy as np
 from numpy.typing import NDArray
 
-from ..constants import PVVEP08_MAX_POTTS_TEMP, CellId48, VepCorpusStratum
+from ..constants import NO_OFFSET, PVVEP08_MAX_POTTS_TEMP, CellId48, MsaDepthTier, VepCorpusStratum
+from ..data.fold_override import FoldOverrideMap
+from ..data.shards import PvvshdCorpus
 
 OPTION_A_NUM_CELLS: Final[int] = 48
 DEFAULT_MIN_TEMP: Final[float] = 0.1
@@ -306,3 +308,100 @@ class HmmGridStream:
                 wb, ob = w_tot, n_obs
         self.w_mass += wb
         self.n_obs += ob
+
+
+DEFAULT_STRATIFIED_SEED: Final[int] = 42
+
+
+def collect_stratified_val_indices(
+    shards_dir: Path,
+    fo: FoldOverrideMap,
+    val_fold: int,
+    max_val: int | None,
+    *,
+    required_aux_flag: int = 0,
+    require_homologs: bool = False,
+    seed: int = DEFAULT_STRATIFIED_SEED,
+) -> tuple[list[tuple[int, int]], NDArray[np.float64], dict[str, Any]]:
+    """Deterministic 48-cell Option-A stratified validation sampler with exact Horvitz-Thompson cell scales."""
+    m_bytes = (shards_dir / "manifest.json").read_bytes()
+    shard_files = [str(s["filename"]) for s in json.loads(m_bytes.decode("utf-8")).get("shards", [])]
+    fo.validate_val_fold(val_fold)
+    over = fo.validate_corpus_complete(shards_dir, shard_files, manifest_bytes=m_bytes)
+    buckets: list[list[tuple[int, int]]] = [[] for _ in range(OPTION_A_NUM_CELLS)]
+    with PvvshdCorpus(shards_dir) as corpus:
+        for s_i, fn in enumerate(shard_files):
+            recs = corpus.shards[s_i].records
+            fids = over[fn]
+            for r_i, fid in enumerate(fids):
+                if int(fid) != int(val_fold):
+                    continue
+                rec = recs[r_i]
+                flags = int(rec["aux_flags"])
+                if required_aux_flag != 0 and (flags & required_aux_flag) == 0:
+                    continue
+                if require_homologs and (int(rec["homolog_count"]) <= 0 or int(rec["homolog_offset"]) == NO_OFFSET):
+                    continue
+                neff = float(rec["n_eff_tier_f16"][int(MsaDepthTier.FULL)])
+                ci = int(option_a_cell_index(int(rec["stratum"]), neff, int(rec["seq_len"])))
+                buckets[ci].append((s_i, r_i))
+
+    elig_counts = np.array([len(b) for b in buckets], dtype=np.int64)
+    total_elig = int(np.sum(elig_counts))
+    ht_scales = np.ones((OPTION_A_NUM_CELLS,), dtype=np.float64)
+    if max_val is None or int(max_val) >= total_elig:
+        selected = sorted(idx for b in buckets for idx in b)
+        sel_counts = elig_counts.copy()
+        ht_applied = False
+    else:
+        budget = max(int(max_val), 1)
+        order = [s * 16 + b for b in range(16) for s in range(3)]
+        quotas = np.zeros((OPTION_A_NUM_CELLS,), dtype=np.int64)
+        rem = budget
+        while rem > 0:
+            active = [c for c in order if quotas[c] < elig_counts[c]]
+            if not active:
+                break
+            step = max(1, rem // len(active))
+            for c in active:
+                if rem <= 0:
+                    break
+                take = min(step, int(elig_counts[c] - quotas[c]), rem)
+                quotas[c] += take
+                rem -= take
+        picked: list[tuple[int, int]] = []
+        for c in range(OPTION_A_NUM_CELLS):
+            q_c = int(quotas[c])
+            if q_c <= 0:
+                continue
+            pool = buckets[c]
+            if q_c >= len(pool):
+                picked.extend(pool)
+            else:
+                perm = np.random.default_rng(int(seed) + c).permutation(len(pool))[:q_c]
+                picked.extend(pool[int(j)] for j in perm)
+            ht_scales[c] = float(elig_counts[c]) / float(q_c)
+        selected = sorted(picked)
+        sel_counts = quotas
+        ht_applied = True
+
+    stratum_counts = {
+        "pdb100": int(np.sum(sel_counts[0:16])),
+        "afdb_swissprot": int(np.sum(sel_counts[16:32])),
+        "msa_only": int(np.sum(sel_counts[32:48])),
+    }
+    diag: dict[str, Any] = {
+        "sampling_mode": "stratified_48cell_waterfill" if ht_applied else "full_val_fold",
+        "sampling_seed": int(seed),
+        "max_val_samples": (int(max_val) if max_val is not None else None),
+        "total_eligible_val": total_elig,
+        "selected_val": len(selected),
+        "populated_cells_selected": int(np.sum(sel_counts > 0)),
+        "populated_cells_eligible": int(np.sum(elig_counts > 0)),
+        "horvitz_thompson_applied": ht_applied,
+        "stratum_counts": stratum_counts,
+        "cell_eligible_counts": elig_counts.tolist(),
+        "cell_selected_counts": sel_counts.tolist(),
+        "cell_ht_scales": ht_scales.tolist(),
+    }
+    return selected, ht_scales, diag

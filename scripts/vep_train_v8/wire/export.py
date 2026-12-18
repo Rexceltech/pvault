@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 
+from ..calibration.evo_skip_fold import apply_evo_recalib_to_state_dict_and_cfg
 from ..constants import (
     EVO_V6_MODEL_ARCH,
     NUM_INDEL_HMM_CHANNELS,
@@ -53,6 +54,7 @@ from ..constants import (
     PVVEP08_WEIGHT_DTYPE_FP32_BLIS,
     STRUCT3D_V4_MODEL_ARCH,
     FusionMode,
+    IndelPhysicsMode,
     compute_evo_v6_edge_in_dim,
     compute_struct3d_edge_in_dim,
     crc32c,
@@ -62,7 +64,7 @@ from ..data.evo_features import EvoV6SampleRecord, build_synthetic_evo_v6_sample
 from ..data.struct3d_features import Struct3dSampleRecord, build_synthetic_struct3d_v4_sample
 from ..models.evo import EvoTowerV6, EvoV6Config
 from ..models.struct3d import Struct3dTowerV4, Struct3dV4Config
-from .format import MmapPvvep08Model, Pvvep08Header
+from .format import MmapPvvep08Model, Pvvep08Header, parse_indel_phys_mode
 from .layout import (
     compute_member_layout,
     pack_member_into_payload,
@@ -220,12 +222,14 @@ def export_pvvep08_binary(
     evo_checkpoints: Sequence[str | Path] | None = None,
     out_path: str | Path,
     fusion_mode: int | str | FusionMode = FusionMode.EQUAL_CONVEX_LOP,
+    indel_phys_mode: int | str | IndelPhysicsMode = IndelPhysicsMode.C1_V721,
     indel_reg_half_win: int = PVVEP08_DEFAULT_INDEL_REG_HALF_WIN,
     rms_eps: float = PVVEP08_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP08_DEFAULT_RMS_MIN_SCALE,
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float = PVVEP08_DEFAULT_POTTS_TEMP,
-    evo_potts_temp: float = PVVEP08_DEFAULT_POTTS_TEMP,
+    evo_potts_temp: float | None = None,
+    evo_recalib_json: str | Path | None = None,
     s3d_boltz_mj_prior: float | None = None,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
@@ -244,8 +248,18 @@ def export_pvvep08_binary(
         raise ValueError("export_pvvep08_binary requires at least one struct3d or evo checkpoint")
     if len(s3d_paths) > PVVEP08_MAX_MEMBERS or len(evo_paths) > PVVEP08_MAX_MEMBERS:
         raise ValueError(f"PVVEP08 supports at most {PVVEP08_MAX_MEMBERS} members per tower")
-    if not (0.0 < float(s3d_potts_temp) <= PVVEP08_MAX_POTTS_TEMP) or not (0.0 < float(evo_potts_temp) <= PVVEP08_MAX_POTTS_TEMP):
-        raise ValueError(f"Invalid Potts temperatures: s3d={s3d_potts_temp}, evo={evo_potts_temp}")
+    evo_recalib: dict[str, Any] | None = None
+    if evo_recalib_json is not None:
+        if not evo_paths:
+            raise ValueError("--evo-recalib-json requires at least one evo checkpoint")
+        if evo_potts_temp is not None:
+            raise ValueError("Cannot pass both --evo-recalib-json and explicit --evo-potts-temp")
+        evo_recalib = json.loads(Path(evo_recalib_json).read_text(encoding="utf-8"))
+        eff_evo_temp = float(evo_recalib["selected_solution"]["t_star_evo"])
+    else:
+        eff_evo_temp = PVVEP08_DEFAULT_POTTS_TEMP if evo_potts_temp is None else float(evo_potts_temp)
+    if not (0.0 < float(s3d_potts_temp) <= PVVEP08_MAX_POTTS_TEMP) or not (0.0 < eff_evo_temp <= PVVEP08_MAX_POTTS_TEMP):
+        raise ValueError(f"Invalid Potts temperatures: s3d={s3d_potts_temp}, evo={eff_evo_temp}")
     if s3d_boltz_mj_prior is not None:
         if (not math.isfinite(float(s3d_boltz_mj_prior))) or float(s3d_boltz_mj_prior) < 0.0:
             raise ValueError(f"s3d_boltz_mj_prior must be finite >= 0.0, got {s3d_boltz_mj_prior!r}")
@@ -253,6 +267,7 @@ def export_pvvep08_binary(
             raise ValueError("s3d_boltz_mj_prior requires at least one struct3d checkpoint")
 
     fmode = parse_fusion_mode(fusion_mode)
+    indel_phys_byte, indel_phys_enum = parse_indel_phys_mode(indel_phys_mode)
     flags = 0
     payload = bytearray()
 
@@ -325,6 +340,10 @@ def export_pvvep08_binary(
         flags |= PVVEP08_FLAG_HAS_EVO
         for idx, p in enumerate(evo_paths):
             cfg, sd = load_checkpoint_weights_for_export(p, use_raw_weights=use_raw_weights, expected_arch=EVO_V6_MODEL_ARCH)
+            if evo_recalib is not None:
+                sd, cfg, eff_evo_temp = apply_evo_recalib_to_state_dict_and_cfg(
+                    sd, cfg, evo_recalib, drop_hopfield=bool(drop_hopfield)
+                )
             if evo_ref_cfg is None:
                 evo_ref_cfg = cfg
             else:
@@ -416,7 +435,8 @@ def export_pvvep08_binary(
         indel_reg_half_win=int(indel_reg_half_win), fusion_mode=int(fmode),
         evo_use_blosum_pca4_edge=1 if use_pca4 else 0, rms_eps=float(rms_eps), rms_min_scale=float(rms_min_scale),
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
-        s3d_potts_temp=float(s3d_potts_temp), evo_potts_temp=float(evo_potts_temp),
+        s3d_potts_temp=float(s3d_potts_temp), evo_potts_temp=eff_evo_temp,
+        indel_phys_mode=indel_phys_byte,
     )
 
     out_p = Path(out_path)
@@ -446,10 +466,23 @@ def export_pvvep08_binary(
         "format": "PVVEP08", "version": PVVEP08_VERSION, "out_path": str(out_p),
         "file_bytes": total_size, "file_mib": round(total_size / (1024.0 * 1024.0), 4),
         "payload_sha256": payload_sha.hex(), "payload_crc32c": f"0x{payload_crc:08x}",
-        "fusion_mode": fmode.name, "fusion_indel_phys3d_alpha": float(fusion_indel_phys3d_alpha),
+        "fusion_mode": fmode.name, "indel_phys_mode": indel_phys_enum.value,
+        "fusion_indel_phys3d_alpha": float(fusion_indel_phys3d_alpha),
         "evo_use_blosum_pca4_edge": use_pca4, "evo_drop_hopfield": bool(drop_hopfield),
         "num_members_3d": len(s3d_raw_sds), "num_members_evo": len(evo_raw_sds),
-        "s3d_potts_temp": float(s3d_potts_temp), "evo_potts_temp": float(evo_potts_temp),
+        "s3d_potts_temp": float(s3d_potts_temp), "evo_potts_temp": eff_evo_temp,
+        "evo_recalib": (
+            {
+                "json_path": str(evo_recalib_json),
+                "param_mode": evo_recalib["selected_solution"]["param_mode"],
+                "gate_mode": evo_recalib["selected_solution"]["gate_mode"],
+                "t_star_evo": eff_evo_temp,
+                "r_j_nn": evo_recalib["selected_solution"]["r_j_nn"],
+                "gdca_effective_scale": evo_recalib["selected_solution"]["gdca_effective_scale"],
+            }
+            if evo_recalib is not None
+            else None
+        ),
         "s3d_boltz_mj_prior": (
             {
                 "lambda_mj": float(s3d_boltz_mj_prior),
@@ -486,9 +519,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--out-meta-json", default=None)
     ap.add_argument("--fusion-mode", default="d3_eq", choices=("d3_eq", "d4_div_k1"))
+    ap.add_argument("--indel-phys-mode", default="c1_v721", choices=("c1_v721", "c2_fix_ins_bbvol_anmclos"))
     ap.add_argument("--fusion-indel-phys3d-alpha", type=float, default=PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA)
     ap.add_argument("--s3d-potts-temp", type=float, default=PVVEP08_DEFAULT_POTTS_TEMP)
-    ap.add_argument("--evo-potts-temp", type=float, default=PVVEP08_DEFAULT_POTTS_TEMP)
+    ap.add_argument("--evo-potts-temp", type=float, default=None)
+    ap.add_argument("--evo-recalib-json", default=None)
     ap.add_argument("--s3d-boltz-mj-prior", type=float, default=None)
     ap.add_argument("--parity-tol", type=float, default=1.0e-3)
     ap.add_argument("--indel-reg-half-win", type=int, default=PVVEP08_DEFAULT_INDEL_REG_HALF_WIN)
@@ -498,9 +533,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     meta = export_pvvep08_binary(
         struct3d_checkpoints=args.struct3d_checkpoints, evo_checkpoints=args.evo_checkpoints,
-        out_path=args.out, fusion_mode=args.fusion_mode,
+        out_path=args.out, fusion_mode=args.fusion_mode, indel_phys_mode=args.indel_phys_mode,
         fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
         s3d_potts_temp=args.s3d_potts_temp, evo_potts_temp=args.evo_potts_temp,
+        evo_recalib_json=args.evo_recalib_json,
         s3d_boltz_mj_prior=args.s3d_boltz_mj_prior,
         indel_reg_half_win=args.indel_reg_half_win, drop_hopfield=args.drop_hopfield,
         use_raw_weights=args.use_raw_weights, auto_synthetic_verify=not args.no_verify,

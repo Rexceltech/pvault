@@ -11,6 +11,7 @@ use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, Pvvep07ProteinInput,
     Pvvep08FusionMode, PvvepError,
 };
+use crate::epistasis::Pvvep08IndelPhysMode;
 
 /// Canonical identity-shell midpoint divergences `d_s = 1 - mid_id_s` for `D4-div-k1`
 /// (`Shell 0 (>90%): 0.05`, `Shell 1 (70-90%): 0.20`, `Shell 2 (50-70%): 0.40`,
@@ -373,6 +374,7 @@ fn eval_unweighted_mm_epistasis_raw_nats_f64(
 pub struct Pvvep08FusedOutput {
     pub seq_len: usize,
     pub fusion_mode: Pvvep08FusionMode,
+    pub indel_phys_mode: Pvvep08IndelPhysMode,
     pub rms_eps: f32,
     pub rms_min_scale: f32,
     pub indel_reg_policy: IndelRegisterPolicy,
@@ -798,6 +800,7 @@ pub fn fuse_pvvep08_towers(
     Ok(Pvvep08FusedOutput {
         seq_len,
         fusion_mode: fusion_cfg.fusion_mode,
+        indel_phys_mode: fusion_cfg.indel_phys_mode,
         rms_eps: fusion_cfg.rms_eps,
         rms_min_scale: fusion_cfg.rms_min_scale,
         indel_reg_policy: fusion_cfg.indel_reg_policy,

@@ -152,7 +152,8 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
 
     assert_hdr_mutation_rejected(&|h| h.fusion_mode = 2);
     assert_hdr_mutation_rejected(&|h| h.evo_use_blosum_pca4_edge = 2);
-    assert_hdr_mutation_rejected(&|h| h.config_pad[0] = 1);
+    assert_hdr_mutation_rejected(&|h| h.config_pad[0] = 2);
+    assert_hdr_mutation_rejected(&|h| h.config_pad[1] = 1);
     assert_hdr_mutation_rejected(&|h| h.reserved[187] = 0xFF);
     assert_hdr_mutation_rejected(&|h| h.s3d_potts_temp = 0.0);
     assert_hdr_mutation_rejected(&|h| h.evo_potts_temp = 11.0);
@@ -1007,4 +1008,153 @@ fn test_pvvep08_238d_gemme_ind_channel_and_3ch_boltz_gate_live() {
         max_diff > 0.05,
         "238D PVVEP08 must consume #34 e_ind_wtfree_f16 via [209..229) & 3ch boltz_gate_fc2 (max_diff={max_diff})"
     );
+}
+
+fn make_synthetic_buried_helix_sites(seq_len: usize) -> Vec<crate::epistasis::Indel3dAtomSite> {
+    use crate::epistasis::{
+        Indel3dAtomSite, IndelSsClass, OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext,
+        SiteStructuralConfidence,
+    };
+    (0..seq_len)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "i < 32")]
+            let x = (i as f32) * 3.8;
+            Indel3dAtomSite {
+                ca_xyz: [x, 0.0, 0.0],
+                chain_seg_id: 0,
+                reliability: SiteFusionReliability {
+                    hse_up: 12,
+                    confidence: SiteStructuralConfidence::PredictedPlddt(90),
+                    membrane: SiteMembraneContext::SOLUBLE,
+                    circular_variance: OptionalUnitQ8::NONE,
+                    patch_conservation: OptionalUnitQ8::NONE,
+                },
+                ss_class: IndelSsClass::HelixInterior,
+                struct3d_info_unit: OptionalUnitQ8::NONE,
+            }
+        })
+        .collect()
+}
+
+fn infer_synthetic_v8_with_indel_mode(
+    seq_len: usize,
+    wt_aa: &[u8],
+    mode: crate::epistasis::Pvvep08IndelPhysMode,
+) -> super::pvvep08_fusion::Pvvep08FusedOutput {
+    use super::types::Pvvep08FusionMode;
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        fusion_mode: Pvvep08FusionMode::EqualConvexLop,
+        indel_phys_mode: mode,
+        indel_reg_half_win: 0,
+        fusion_indel_phys3d_alpha: 1.0,
+        seed: 707,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("v8 view");
+    assert_eq!(view.config().fusion.indel_phys_mode, mode);
+    let coords = make_helical_coords(seq_len);
+    let cmask = vec![true; seq_len];
+    let plddt = vec![90.0_f32; seq_len];
+    let shell = vec![12u8; seq_len * 20];
+    let has_col = vec![true; seq_len];
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &cmask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: Some(&plddt),
+            modality: PvvepStructureModality::AlphaFold,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [1.5, 2.0, 2.5, 3.0, 3.5],
+            tier_neff: 120.0,
+            tier_scalars: None,
+            has_msa_col: &has_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    let mut scratch = Pvvep07Scratch::new();
+    infer_pvvep08(&view, &input, wt_aa, &mut scratch).expect("infer v8")
+}
+
+#[test]
+fn test_pvvep08_indel_phys_mode_c1_vs_c2_wire_and_unified_mdi_dispatch() {
+    use super::indel_scoring::score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d;
+    use crate::epistasis::{
+        Indel3dBundle, Pvvep08IndelPhysMode, score_pure_3d_indel_phys_nats_with_mode,
+    };
+    use crate::types::Residue;
+
+    let seq_len = 16usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod20"))
+        .collect();
+    let wt_res: Vec<Residue> = b"ACDEFGHIKLMNPQRS"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let fused_c1 =
+        infer_synthetic_v8_with_indel_mode(seq_len, &wt_aa, Pvvep08IndelPhysMode::C1V721);
+    let fused_c2 = infer_synthetic_v8_with_indel_mode(
+        seq_len,
+        &wt_aa,
+        Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+    );
+    let sites = make_synthetic_buried_helix_sites(seq_len);
+    let wt_to_atom: Vec<Option<usize>> = (0..seq_len).map(Some).collect();
+    let bundle = Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+
+    let s_c1 = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &fused_c1,
+        &wt_aa,
+        (4, 5),
+        b"",
+        Some((&wt_res, &bundle)),
+    );
+    let s_c2 = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &fused_c2,
+        &wt_aa,
+        (4, 5),
+        b"",
+        Some((&wt_res, &bundle)),
+    );
+    let p_c1 = score_pure_3d_indel_phys_nats_with_mode(
+        &wt_res,
+        (4, 5),
+        &[],
+        &bundle,
+        &fused_c1.c_3d,
+        Pvvep08IndelPhysMode::C1V721,
+    );
+    let p_c2 = score_pure_3d_indel_phys_nats_with_mode(
+        &wt_res,
+        (4, 5),
+        &[],
+        &bundle,
+        &fused_c2.c_3d,
+        Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+    );
+    assert!((p_c2 - p_c1).abs() > 1.0);
+    assert!(((s_c2 - s_c1) - (p_c2 - p_c1)).abs() < 1e-6);
 }

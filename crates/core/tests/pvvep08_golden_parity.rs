@@ -641,7 +641,7 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
     #[expect(clippy::cast_precision_loss, reason = "diagnostic MiB print")]
     let mib = buf.as_bytes().len() as f64 / (1024.0 * 1024.0);
     println!(
-        "SMOKE PVVEP08 OK: bytes={} ({mib:.2} MiB) s3d={}L d={} evo={}L d={} pca4={} fusion_mode={:?} mm={mm:.4} del={del:.4} ins={ins:.4}",
+        "SMOKE PVVEP08 OK: bytes={} ({mib:.2} MiB) s3d={}L d={} evo={}L d={} pca4={} fusion_mode={:?} indel_phys_mode={:?} mm={mm:.4} del={del:.4} ins={ins:.4}",
         buf.as_bytes().len(),
         s3d_cfg.num_layers,
         s3d_cfg.hidden_dim,
@@ -649,5 +649,6 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
         evo_cfg.hidden_dim,
         evo_cfg.use_blosum_pca4_edge,
         cfg.fusion.fusion_mode,
+        cfg.fusion.indel_phys_mode,
     );
 }

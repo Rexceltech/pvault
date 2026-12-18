@@ -38,6 +38,7 @@ use super::types::{
     PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
     VEP_RBF_D_MIN, compute_pvvep07_struct3d_edge_in_dim, compute_pvvep08_evo_edge_in_dim,
 };
+use crate::epistasis::Pvvep08IndelPhysMode;
 use crate::sha256::Sha256Hasher;
 use core::num::NonZeroU8;
 
@@ -113,6 +114,8 @@ pub struct RawPvvep08Header {
     pub indel_reg_half_win: u32,
     pub fusion_mode: u8,
     pub evo_use_blosum_pca4_edge: u8,
+    /// `config_pad[0]` carries `Pvvep08IndelPhysMode` (`0 = C1V721`, `1 = C2FixInsBbvolAnmclos`);
+    /// `config_pad[1]` is strictly reserved `0`.
     pub config_pad: [u8; 2],
     pub rms_eps: f32,
     pub rms_min_scale: f32,
@@ -224,6 +227,7 @@ impl Pvvep08EvoConfig {
 pub struct Pvvep08FusionConfig {
     pub ensemble_mode: PvvepEnsembleMode,
     pub fusion_mode: Pvvep08FusionMode,
+    pub indel_phys_mode: Pvvep08IndelPhysMode,
     pub indel_reg_policy: IndelRegisterPolicy,
     pub rms_eps: f32,
     pub rms_min_scale: f32,
@@ -237,6 +241,7 @@ impl Default for Pvvep08FusionConfig {
         Self {
             ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
             fusion_mode: Pvvep08FusionMode::EqualConvexLop,
+            indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
             indel_reg_policy: IndelRegisterPolicy::default(),
             rms_eps: PVVEP07_DEFAULT_RMS_EPS,
             rms_min_scale: PVVEP07_DEFAULT_RMS_MIN_SCALE,
@@ -617,9 +622,12 @@ fn validate_v8_header_meta(
     if hdr.evo_aux_exported != 0 {
         return Err(PvvepError::AuxHeadsExportedNotZero(hdr.evo_aux_exported));
     }
-    if hdr.config_pad != [0u8; 2] || hdr.reserved.iter().any(|&b| b != 0) {
+    let indel_phys_mode = Pvvep08IndelPhysMode::from_u8(hdr.config_pad[0]).ok_or(
+        PvvepError::InvalidDimensions("invalid PVVEP08 indel_phys_mode in config_pad[0]"),
+    )?;
+    if hdr.config_pad[1] != 0 || hdr.reserved.iter().any(|&b| b != 0) {
         return Err(PvvepError::InvalidDimensions(
-            "non-zero config_pad or reserved bytes in PVVEP08 header",
+            "non-zero config_pad[1] or reserved bytes in PVVEP08 header",
         ));
     }
     if hdr.ensemble_combine_mode != PVVEP07_ENSEMBLE_MEAN_POTTS {
@@ -673,6 +681,7 @@ fn validate_v8_header_meta(
     let fusion = Pvvep08FusionConfig {
         ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
         fusion_mode,
+        indel_phys_mode,
         indel_reg_policy,
         rms_eps: hdr.rms_eps,
         rms_min_scale: hdr.rms_min_scale,
@@ -1243,6 +1252,7 @@ pub struct SyntheticPvvep08Spec {
     pub evo_use_gauss_dca_skip: bool,
     pub evo_use_blosum_pca4_edge: bool,
     pub fusion_mode: Pvvep08FusionMode,
+    pub indel_phys_mode: Pvvep08IndelPhysMode,
     pub indel_reg_half_win: u8,
     pub fusion_indel_phys3d_alpha: f32,
     pub s3d_potts_temp: f32,
@@ -1269,6 +1279,7 @@ impl Default for SyntheticPvvep08Spec {
             evo_use_gauss_dca_skip: false,
             evo_use_blosum_pca4_edge: false,
             fusion_mode: Pvvep08FusionMode::EqualConvexLop,
+            indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
             indel_reg_half_win: PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
             fusion_indel_phys3d_alpha: 1.0_f32,
             s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
@@ -1476,7 +1487,7 @@ fn build_synthetic_v8_header(
         indel_reg_half_win: u32::from(spec.indel_reg_half_win),
         fusion_mode: spec.fusion_mode.as_u8(),
         evo_use_blosum_pca4_edge: u8::from(has_evo && spec.evo_use_blosum_pca4_edge),
-        config_pad: [0u8; 2],
+        config_pad: [spec.indel_phys_mode.as_u8(), 0u8],
         rms_eps: PVVEP07_DEFAULT_RMS_EPS,
         rms_min_scale: PVVEP07_DEFAULT_RMS_MIN_SCALE,
         fusion_indel_phys3d_alpha: spec.fusion_indel_phys3d_alpha,

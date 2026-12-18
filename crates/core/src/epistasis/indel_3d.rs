@@ -30,8 +30,64 @@ use super::site_reliability::{
 };
 use super::types::{DeletionRunScore, score_batch_deletion_run_with_policy_detail};
 use crate::types::{CentroidCol, Construct, Residue, Span0};
+use serde::{Deserialize, Serialize};
 
 pub use crate::blosum::LOG2_20_BITS;
+
+/// Closed 1-byte pure-3D structural indel physics mode carried in `RawPvvep08Header::config_pad[0]`
+/// (`INV-V80-INDEL-PHYS-C2-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pvvep08IndelPhysMode {
+    /// Legacy `v7.2.1` empirically bit-weighted 3D indel prior (`config_pad[0] == 0`, default).
+    #[default]
+    C1V721 = 0,
+    /// Pure textbook thermodynamic `C2` (`c2_fix_ins_bbvol_anmclos`, `config_pad[0] == 1`):
+    /// Eriksson `0.024 kcal/mol/Å³` cavity/steric volume (Gly-subtracted on deletions, full
+    /// Zamyatnin on insertions), quadratic ANM closure `0.25 kcal/mol/Å²` capped at `6.0 Å`,
+    /// literature H-bond `-1.0/-2.0 kcal/mol`, buried charge `1.50 kcal/mol`, Pace–Scholtz
+    /// helix propensity, and `SheetInterior` Proline `3.00 kcal/mol` at `1 / RT` (`298.15 K`).
+    C2FixInsBbvolAnmclos = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Pvvep08IndelPhysMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Pvvep08IndelPhysMode>>() == 1);
+
+impl Pvvep08IndelPhysMode {
+    /// Parses a wire header byte fail-closed (`0 => C1V721`, `1 => C2FixInsBbvolAnmclos`, `>=2 => None`).
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::C1V721),
+            1 => Some(Self::C2FixInsBbvolAnmclos),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Glycine residue volume (Å³, Zamyatnin 1972) subtracted on `C2` deletion cavities.
+const GLY_ZAMYATNIN_VOLUME_A3: f64 = 60.1;
+/// Fallback excess side-chain volume (Å³) for non-canonical residues on `C2` deletions.
+const C2_DEL_UNKNOWN_VOL_EX_A3: f64 = 50.0;
+/// Fallback full residue volume (Å³) for non-canonical residues on `C2` insertions.
+const C2_INS_UNKNOWN_VOL_A3: f64 = 110.0;
+/// Eriksson et al. (1992) hydrophobic cavity / steric packing cost (`kcal/mol/Å³`).
+const LIT_ERIKSSON_CAVITY_KCAL_PER_A3: f64 = 0.024;
+/// Buried charged-residue desolvation cost (`kcal/mol`) in `C2` insertions.
+const LIT_BURIED_CHARGE_KCAL: f64 = 1.50;
+/// Proline `SheetInterior` amide-H donor disruption cost (`kcal/mol`) in `C2` insertions.
+const LIT_SHEET_PRO_KCAL: f64 = 3.00;
+/// Upper excess-distance cap (`Å`) for quadratic ANM deletion loop closure in `C2`.
+const LIT_WLC_MAX_EXCESS_A: f64 = 6.0;
+/// Anisotropic Network Model spring constant (`kcal/mol/Å²`) for `C2` deletion closure.
+const C2_ANM_CLOSURE_K_KCAL_PER_A2: f64 = 0.25;
 
 /// Canonical trans-peptide $C_\alpha(i) - C_\alpha(i+1)$ contour distance (`3.80 Å`, Engh & Huber 1991).
 pub const TRANS_PEPTIDE_CA_CONTOUR_A: f32 = 3.80;
@@ -210,6 +266,16 @@ impl IndelSsClass {
     #[inline]
     const fn is_helix(self) -> bool {
         matches!(self, Self::HelixCap | Self::HelixInterior)
+    }
+
+    /// Literature backbone H-bond disruption energy (`<= 0.0` kcal/mol) for `C2` pure-3D indel physics.
+    #[inline]
+    const fn lit_hbond_kcal(self) -> f64 {
+        match self {
+            Self::CoilLoop | Self::Turn => 0.0,
+            Self::HelixCap | Self::SheetCap => -1.0,
+            Self::HelixInterior | Self::SheetInterior => -2.0,
+        }
     }
 }
 
@@ -419,12 +485,14 @@ fn sample_register_range(
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 struct DeletionBridge3d {
     confidence: f32,
+    excess_a: f32,
     closure_bits: f32,
 }
 
 impl DeletionBridge3d {
     const ZERO: Self = Self {
         confidence: 0.0,
+        excess_a: 0.0,
         closure_bits: 0.0,
     };
 }
@@ -866,6 +934,7 @@ fn compute_deletion_bridge_3d<S>(
     let excess_a = (dist_a - TRANS_PEPTIDE_CA_CONTOUR_A).max(0.0);
     DeletionBridge3d {
         confidence,
+        excess_a,
         closure_bits: -(INDEL_3D_CLOSURE_BITS_PER_A * excess_a),
     }
 }
@@ -1432,9 +1501,11 @@ fn score_pure_3d_del_phys_nats(
     del_end: usize,
     ctx: Indel3dContext<'_>,
     alpha_3d: &[f32],
+    mode: Pvvep08IndelPhysMode,
 ) -> f64 {
     let l = wt_residues.len();
     let ln2 = core::f64::consts::LN_2;
+    let is_c2 = matches!(mode, Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos);
     let mut p_ss_sum = 0.0_f64;
     let mut p_ss_min = 0.0_f64;
     let mut cav_nats = 0.0_f64;
@@ -1446,23 +1517,35 @@ fn score_pure_3d_del_phys_nats(
         if w <= 0.0 {
             continue;
         }
-        let ss_bits = match site.ss_class {
-            IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
-            cls => f64::from(cls.deletion_penalty_bits()),
+        let p_ss = if is_c2 {
+            w * site.ss_class.lit_hbond_kcal() * INV_RT_NATS_PER_KCAL
+        } else {
+            let ss_bits = match site.ss_class {
+                IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+                cls => f64::from(cls.deletion_penalty_bits()),
+            };
+            w * ss_bits * ln2
         };
-        let p_ss = w * ss_bits * ln2;
         p_ss_sum += p_ss;
         if p_ss < p_ss_min {
             p_ss_min = p_ss;
         }
         let beta = f64::from(site.reliability.burial_fraction());
-        let vol = f64::from(normalized_residue_volume(wt_res));
-        cav_nats -= w * f64::from(INDEL_3D_DEL_CAVITY_BITS) * ln2 * (beta * beta) * vol;
+        if is_c2 {
+            let vol_ex = canonical_aa_index(wt_res).map_or(C2_DEL_UNKNOWN_VOL_EX_A3, |idx| {
+                (f64::from(ZAMYATNIN_RESIDUE_VOLUMES_A3[idx]) - GLY_ZAMYATNIN_VOLUME_A3).max(0.0)
+            });
+            cav_nats -=
+                w * LIT_ERIKSSON_CAVITY_KCAL_PER_A3 * INV_RT_NATS_PER_KCAL * (beta * beta) * vol_ex;
+        } else {
+            let vol = f64::from(normalized_residue_volume(wt_res));
+            cav_nats -= w * f64::from(INDEL_3D_DEL_CAVITY_BITS) * ln2 * (beta * beta) * vol;
+        }
     }
     let ss_nats = p_ss_min + f64::from(INDEL_3D_SS_DEL_EXTEND_FACTOR) * (p_ss_sum - p_ss_min);
     let bridge_nats = if let Some(env_bounds) = Span0::<Construct>::from_half_open_usize(0, l) {
         let bridge = compute_deletion_bridge_3d(del_start, del_end - 1, env_bounds, ctx);
-        if bridge.closure_bits < 0.0 && del_start > 0 && del_end < l {
+        if bridge.excess_a > 0.0 && del_start > 0 && del_end < l {
             let w_l = alpha_3d
                 .get(del_start - 1)
                 .copied()
@@ -1473,7 +1556,12 @@ fn score_pure_3d_del_phys_nats(
             } else {
                 0.0
             };
-            w_b * f64::from(bridge.closure_bits) * ln2
+            if is_c2 {
+                let dd = f64::from(bridge.excess_a).min(LIT_WLC_MAX_EXCESS_A);
+                -w_b * 0.5 * C2_ANM_CLOSURE_K_KCAL_PER_A2 * INV_RT_NATS_PER_KCAL * (dd * dd)
+            } else {
+                w_b * f64::from(bridge.closure_bits) * ln2
+            }
         } else {
             0.0
         }
@@ -1483,14 +1571,56 @@ fn score_pure_3d_del_phys_nats(
     (ss_nats + cav_nats + bridge_nats).min(0.0)
 }
 
+fn score_inserted_residue_chem_nats(
+    res: Residue,
+    beta_sq: f64,
+    helix_w: f64,
+    is_sheet_int: bool,
+    is_c2: bool,
+) -> f64 {
+    let ln2 = core::f64::consts::LN_2;
+    let mut chem = if is_c2 {
+        let vol_full = canonical_aa_index(res).map_or(C2_INS_UNKNOWN_VOL_A3, |idx| {
+            f64::from(ZAMYATNIN_RESIDUE_VOLUMES_A3[idx])
+        });
+        let mut c = -LIT_ERIKSSON_CAVITY_KCAL_PER_A3 * INV_RT_NATS_PER_KCAL * beta_sq * vol_full;
+        if is_charged_residue(res) {
+            c -= LIT_BURIED_CHARGE_KCAL * INV_RT_NATS_PER_KCAL * beta_sq;
+        }
+        c
+    } else {
+        let vol = f64::from(normalized_residue_volume(res));
+        let mut c = -f64::from(INDEL_3D_INS_STERIC_BITS) * ln2 * beta_sq * vol;
+        if is_charged_residue(res) {
+            c -= f64::from(INDEL_3D_INS_CHARGE_BURIAL_BITS) * ln2 * beta_sq;
+        }
+        c
+    };
+    if helix_w > 0.0
+        && let Some(aa_idx) = canonical_aa_index(res)
+    {
+        chem -=
+            INV_RT_NATS_PER_KCAL * helix_w * f64::from(PACE_SCHOLTZ_HELIX_PROPENSITY_KCAL[aa_idx]);
+    } else if is_sheet_int && res == Residue::P {
+        chem -= if is_c2 {
+            LIT_SHEET_PRO_KCAL * INV_RT_NATS_PER_KCAL
+        } else {
+            f64::from(INDEL_3D_INS_SHEET_PRO_BITS) * ln2
+        };
+    }
+    chem
+}
+
 fn score_pure_3d_ins_phys_nats(
     left_r: usize,
     right_r: usize,
     inserted_residues: &[Residue],
     ctx: Indel3dContext<'_>,
     alpha_3d: &[f32],
+    mode: Pvvep08IndelPhysMode,
 ) -> f64 {
     let ln2 = core::f64::consts::LN_2;
+    let is_c2 = matches!(mode, Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos);
     let (Some(a_left), Some(a_right)) = (ctx.atom_idx_at_col(left_r), ctx.atom_idx_at_col(right_r))
     else {
         return 0.0;
@@ -1517,18 +1647,29 @@ fn score_pure_3d_ins_phys_nats(
     if w_junc <= 0.0 {
         return 0.0;
     }
-    let s_l = match left_site.ss_class {
-        IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
-        cls => f64::from(cls.insertion_penalty_bits()),
+    let ss_nats = if is_c2 {
+        left_site
+            .ss_class
+            .lit_hbond_kcal()
+            .max(right_site.ss_class.lit_hbond_kcal())
+            * INV_RT_NATS_PER_KCAL
+    } else {
+        let s_l = match left_site.ss_class {
+            IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+            cls => f64::from(cls.insertion_penalty_bits()),
+        };
+        let s_r = match right_site.ss_class {
+            IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
+            cls => f64::from(cls.insertion_penalty_bits()),
+        };
+        let ins_len = inserted_residues.len();
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "Inserted span length <= MAX_VEP_SEQ_LEN (4096) fits exact in f64"
+        )]
+        let extend_span = (ins_len - 1) as f64;
+        s_l.max(s_r) * (1.0 + f64::from(INDEL_3D_SS_INS_EXTEND_FACTOR) * extend_span) * ln2
     };
-    let s_r = match right_site.ss_class {
-        IndelSsClass::Turn | IndelSsClass::CoilLoop => 0.0_f64,
-        cls => f64::from(cls.insertion_penalty_bits()),
-    };
-    let s_junc = s_l.max(s_r);
-    let ins_len = inserted_residues.len();
-    let ss_nats =
-        s_junc * (1.0 + f64::from(INDEL_3D_SS_INS_EXTEND_FACTOR) * ((ins_len - 1) as f64)) * ln2;
     let beta_junc = f64::midpoint(
         f64::from(left_site.reliability.burial_fraction()),
         f64::from(right_site.reliability.burial_fraction()),
@@ -1543,41 +1684,23 @@ fn score_pure_3d_ins_phys_nats(
         && right_site.ss_class == IndelSsClass::SheetInterior;
     let mut chem_nats = 0.0_f64;
     for &res in inserted_residues {
-        let vol = f64::from(normalized_residue_volume(res));
-        chem_nats -= f64::from(INDEL_3D_INS_STERIC_BITS) * ln2 * beta_sq * vol;
-        if is_charged_residue(res) {
-            chem_nats -= f64::from(INDEL_3D_INS_CHARGE_BURIAL_BITS) * ln2 * beta_sq;
-        }
-        if helix_w > 0.0
-            && let Some(aa_idx) = canonical_aa_index(res)
-        {
-            chem_nats -= INV_RT_NATS_PER_KCAL
-                * helix_w
-                * f64::from(PACE_SCHOLTZ_HELIX_PROPENSITY_KCAL[aa_idx]);
-        } else if is_sheet_int && res == Residue::P {
-            chem_nats -= f64::from(INDEL_3D_INS_SHEET_PRO_BITS) * ln2;
-        }
+        chem_nats += score_inserted_residue_chem_nats(res, beta_sq, helix_w, is_sheet_int, is_c2);
     }
     w_junc * (ss_nats + chem_nats).min(0.0)
 }
 
-/// Evaluates the parameterized 3D biophysical structural indel prior in natural log units (`<= 0.0`).
-///
-/// Combines experimental physicochemical reference values—Pace & Scholtz (1998) $\alpha$-helix
-/// destabilization propensities ($\Delta\Delta G_{\text{helix}} / RT$ at `298.15 K`) and
-/// Zamyatnin (1972) / Richards (1974) amino-acid residue volumes—with empirically parameterized
-/// 3D structural prior weights for $C_\alpha$ backbone closure strain (`3.80 Å` Engh–Huber
-/// contour), DSSP interior/cap/turn/loop classes, buried cavity volume, steric insertion clash,
-/// buried charge desolvation, and sheet-interior proline disruption.
+/// Evaluates the pure-3D structural indel prior in natural log units (`<= 0.0`) under the
+/// requested [`Pvvep08IndelPhysMode`] (`C1V721` or `C2FixInsBbvolAnmclos`).
 ///
 /// Abstains (`0.0`) on WT identity, equal-length substitutions, and pure terminal insertions.
 #[must_use]
-pub fn score_pure_3d_indel_phys_nats(
+pub fn score_pure_3d_indel_phys_nats_with_mode(
     wt_residues: &[Residue],
     del_span: (usize, usize),
     inserted_residues: &[Residue],
     bundle: &Indel3dBundle<'_>,
     alpha_3d: &[f32],
+    mode: Pvvep08IndelPhysMode,
 ) -> f64 {
     let l = wt_residues.len();
     let (del_start, del_end) = del_span;
@@ -1602,17 +1725,46 @@ pub fn score_pure_3d_indel_phys_nats(
     };
     let mut total_nats = 0.0_f64;
     if del_len > 0 {
-        total_nats += score_pure_3d_del_phys_nats(wt_residues, del_start, del_end, ctx, alpha_3d);
+        total_nats +=
+            score_pure_3d_del_phys_nats(wt_residues, del_start, del_end, ctx, alpha_3d, mode);
     }
     if ins_len > 0 && del_start > 0 && del_end < l {
-        total_nats +=
-            score_pure_3d_ins_phys_nats(del_start - 1, del_end, inserted_residues, ctx, alpha_3d);
+        total_nats += score_pure_3d_ins_phys_nats(
+            del_start - 1,
+            del_end,
+            inserted_residues,
+            ctx,
+            alpha_3d,
+            mode,
+        );
     }
     if total_nats.is_finite() {
         total_nats.min(0.0)
     } else {
         0.0
     }
+}
+
+/// Evaluates the legacy `C1V721` 3D biophysical structural indel prior in natural log units (`<= 0.0`).
+///
+/// Preserved for full backwards compatibility (`PVVEP07` and `PVVEP08` `config_pad[0] == 0`);
+/// delegates directly to [`score_pure_3d_indel_phys_nats_with_mode`].
+#[must_use]
+pub fn score_pure_3d_indel_phys_nats(
+    wt_residues: &[Residue],
+    del_span: (usize, usize),
+    inserted_residues: &[Residue],
+    bundle: &Indel3dBundle<'_>,
+    alpha_3d: &[f32],
+) -> f64 {
+    score_pure_3d_indel_phys_nats_with_mode(
+        wt_residues,
+        del_span,
+        inserted_residues,
+        bundle,
+        alpha_3d,
+        Pvvep08IndelPhysMode::C1V721,
+    )
 }
 
 fn score_analytical_indel_3d_only(
@@ -3263,10 +3415,22 @@ mod tests {
         let junc_ala = score_un_damped_insertion_3d(3, 4, &[Residue::A], 1, 0, ctx);
         let bits_pro = f64::from(junc_pro.energy_bits);
         let bits_ala = f64::from(junc_ala.energy_bits);
-        let phys_pro_bits = score_pure_3d_ins_phys_nats(3, 4, &[Residue::P], ctx, &alpha_one)
-            * core::f64::consts::LOG2_E;
-        let phys_ala_bits = score_pure_3d_ins_phys_nats(3, 4, &[Residue::A], ctx, &alpha_one)
-            * core::f64::consts::LOG2_E;
+        let phys_pro_bits = score_pure_3d_ins_phys_nats(
+            3,
+            4,
+            &[Residue::P],
+            ctx,
+            &alpha_one,
+            Pvvep08IndelPhysMode::C1V721,
+        ) * core::f64::consts::LOG2_E;
+        let phys_ala_bits = score_pure_3d_ins_phys_nats(
+            3,
+            4,
+            &[Residue::A],
+            ctx,
+            &alpha_one,
+            Pvvep08IndelPhysMode::C1V721,
+        ) * core::f64::consts::LOG2_E;
         let c_junc = f64::from(junc_pro.confidence);
         let delta_undamped = bits_pro - bits_ala;
         let delta_phys = (phys_pro_bits - phys_ala_bits) / c_junc;
@@ -3287,6 +3451,288 @@ mod tests {
         assert!(
             (helix_delta - expected_pro_helix_bits).abs() < 1e-4,
             "Proline Pace-Scholtz helix breaker must equal {expected_pro_helix_bits:.5} bits, got {helix_delta:.5}"
+        );
+    }
+
+    struct GoldenIndelCase {
+        name: &'static str,
+        del_start: usize,
+        del_end: usize,
+        ins: &'static [Residue],
+        exp_c1: f64,
+        exp_c2: f64,
+    }
+
+    fn build_golden_c1_c2_track() -> ([Residue; 16], Vec<Indel3dAtomSite>) {
+        let wt_base: [Residue; 16] = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+            Residue::H,
+            Residue::I,
+            Residue::K,
+            Residue::L,
+            Residue::M,
+            Residue::N,
+            Residue::P,
+            Residue::Q,
+            Residue::R,
+            Residue::W,
+        ];
+        let ss_classes: [IndelSsClass; 16] = [
+            IndelSsClass::CoilLoop,
+            IndelSsClass::CoilLoop,
+            IndelSsClass::CoilLoop,
+            IndelSsClass::HelixCap,
+            IndelSsClass::HelixInterior,
+            IndelSsClass::HelixInterior,
+            IndelSsClass::HelixInterior,
+            IndelSsClass::HelixInterior,
+            IndelSsClass::SheetCap,
+            IndelSsClass::SheetInterior,
+            IndelSsClass::SheetInterior,
+            IndelSsClass::SheetInterior,
+            IndelSsClass::SheetInterior,
+            IndelSsClass::SheetInterior,
+            IndelSsClass::Turn,
+            IndelSsClass::Turn,
+        ];
+        let hse_up: [u8; 16] = [0, 1, 2, 6, 12, 12, 10, 11, 8, 14, 14, 12, 12, 12, 1, 1];
+        let conf = SiteStructuralConfidence::PredictedPlddt(85);
+        let sites = (0..16)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "i < 16")]
+                let x = if i < 11 {
+                    (i as f32) * 3.8
+                } else {
+                    10.0 * 3.8 + ((i - 10) as f32) * 6.5
+                };
+                make_site(
+                    x,
+                    u32::from(i >= 14),
+                    ss_classes[i],
+                    hse_up[i],
+                    conf,
+                    OptionalUnitQ8::NONE,
+                )
+            })
+            .collect();
+        (wt_base, sites)
+    }
+
+    const GOLDEN_C1_C2_CASES: &[GoldenIndelCase] = &[
+        GoldenIndelCase {
+            name: "del_helix_gly",
+            del_start: 5,
+            del_end: 6,
+            ins: &[],
+            exp_c1: -3.309_055_845_2,
+            exp_c2: -5.511_132_506_5,
+        },
+        GoldenIndelCase {
+            name: "del_helix_phe",
+            del_start: 4,
+            del_end: 5,
+            ins: &[],
+            exp_c1: -3.942_548_821_9,
+            exp_c2: -8.884_530_648_9,
+        },
+        GoldenIndelCase {
+            name: "del_helix_multi_2",
+            del_start: 4,
+            del_end: 6,
+            ins: &[],
+            exp_c1: -6.478_339_049_8,
+            exp_c2: -14.236_340_008_0,
+        },
+        GoldenIndelCase {
+            name: "del_sheet_long_bridge_cap",
+            del_start: 11,
+            del_end: 13,
+            ins: &[],
+            exp_c1: -9.764_505_338_8,
+            exp_c2: -13.633_390_571_2,
+        },
+        GoldenIndelCase {
+            name: "del_sheet_x",
+            del_start: 10,
+            del_end: 11,
+            ins: &[],
+            exp_c1: -4.965_667_585_4,
+            exp_c2: -10.831_876_100_0,
+        },
+        GoldenIndelCase {
+            name: "ins_helix_ala",
+            del_start: 5,
+            del_end: 5,
+            ins: &[Residue::A],
+            exp_c1: -2.016_279_463_3,
+            exp_c2: -5.199_427_605_5,
+        },
+        GoldenIndelCase {
+            name: "ins_helix_pro",
+            del_start: 5,
+            del_end: 5,
+            ins: &[Residue::P],
+            exp_c1: -6.696_705_279_4,
+            exp_c2: -10.402_686_828_3,
+        },
+        GoldenIndelCase {
+            name: "ins_helix_multi_dp",
+            del_start: 5,
+            del_end: 5,
+            ins: &[Residue::D, Residue::P],
+            exp_c1: -9.368_369_323_1,
+            exp_c2: -15.913_802_576_4,
+        },
+        GoldenIndelCase {
+            name: "ins_helix_cap_int",
+            del_start: 4,
+            del_end: 4,
+            ins: &[Residue::K],
+            exp_c1: -1.832_642_411_2,
+            exp_c2: -6.117_272_668_7,
+        },
+        GoldenIndelCase {
+            name: "ins_sheet_pro",
+            del_start: 10,
+            del_end: 10,
+            ins: &[Residue::P],
+            exp_c1: -3.620_997_753_7,
+            exp_c2: -10.436_615_136_8,
+        },
+        GoldenIndelCase {
+            name: "ins_sheet_x",
+            del_start: 10,
+            del_end: 10,
+            ins: &[Residue::X],
+            exp_c1: -2.424_727_037_7,
+            exp_c2: -6.014_902_760_5,
+        },
+        GoldenIndelCase {
+            name: "delins_helix_2to1",
+            del_start: 4,
+            del_end: 6,
+            ins: &[Residue::P],
+            exp_c1: -9.529_385_225_3,
+            exp_c2: -19.784_399_056_5,
+        },
+        GoldenIndelCase {
+            name: "delins_sheet_1to2",
+            del_start: 10,
+            del_end: 11,
+            ins: &[Residue::E, Residue::W],
+            exp_c1: -9.808_126_985_4,
+            exp_c2: -26.866_737_925_8,
+        },
+        GoldenIndelCase {
+            name: "ins_across_chain_break",
+            del_start: 14,
+            del_end: 14,
+            ins: &[Residue::P],
+            exp_c1: 0.0,
+            exp_c2: 0.0,
+        },
+        GoldenIndelCase {
+            name: "del_coil_exposed",
+            del_start: 1,
+            del_end: 2,
+            ins: &[],
+            exp_c1: -1.485_897_178_8,
+            exp_c2: -2.653_999_813_8,
+        },
+    ];
+
+    #[test]
+    fn pure_3d_indel_c1_and_c2_python_golden_parity_and_invariants() {
+        let (wt_base, sites) = build_golden_c1_c2_track();
+        let wt_to_atom: Vec<Option<usize>> = (0..16).map(Some).collect();
+        let bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: &wt_to_atom,
+        };
+        let alpha_one = vec![1.0_f32; 16];
+
+        for case in GOLDEN_C1_C2_CASES {
+            let mut wt_use = wt_base;
+            if case.name == "del_sheet_x" {
+                wt_use[10] = Residue::X;
+            }
+            let span = (case.del_start, case.del_end);
+            let got_c1_legacy =
+                score_pure_3d_indel_phys_nats(&wt_use, span, case.ins, &bundle, &alpha_one);
+            let got_c1 = score_pure_3d_indel_phys_nats_with_mode(
+                &wt_use,
+                span,
+                case.ins,
+                &bundle,
+                &alpha_one,
+                Pvvep08IndelPhysMode::C1V721,
+            );
+            let got_c2 = score_pure_3d_indel_phys_nats_with_mode(
+                &wt_use,
+                span,
+                case.ins,
+                &bundle,
+                &alpha_one,
+                Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+            );
+            assert!((got_c1 - got_c1_legacy).abs() < 1e-12);
+            assert!(
+                (got_c1 - case.exp_c1).abs() < 1e-5,
+                "{} C1 mismatch: got={got_c1:.8} exp={:.8}",
+                case.name,
+                case.exp_c1
+            );
+            assert!(
+                (got_c2 - case.exp_c2).abs() < 1e-5,
+                "{} C2 mismatch: got={got_c2:.8} exp={:.8}",
+                case.name,
+                case.exp_c2
+            );
+            assert!(got_c1 <= 0.0 && got_c2 <= 0.0);
+        }
+
+        let c2 = Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos;
+        assert!(
+            score_pure_3d_indel_phys_nats_with_mode(
+                &wt_base,
+                (5, 6),
+                &[Residue::W],
+                &bundle,
+                &alpha_one,
+                c2
+            )
+            .abs()
+                < 1e-12
+        );
+        assert!(
+            score_pure_3d_indel_phys_nats_with_mode(
+                &wt_base,
+                (0, 0),
+                &[Residue::P],
+                &bundle,
+                &alpha_one,
+                c2
+            )
+            .abs()
+                < 1e-12
+        );
+        let alpha_zero = vec![0.0_f32; 16];
+        assert!(
+            score_pure_3d_indel_phys_nats_with_mode(
+                &wt_base,
+                (4, 5),
+                &[],
+                &bundle,
+                &alpha_zero,
+                c2
+            )
+            .abs()
+                < 1e-12
         );
     }
 }

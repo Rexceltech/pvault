@@ -39,7 +39,9 @@ use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, PVVEP07_MAX_INDEL_REG_HALF_WIN,
     PVVEP07_NUM_INDEL_HMM_CHANNELS, PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS,
 };
-use crate::epistasis::{Indel3dBundle, score_pure_3d_indel_phys_nats};
+use crate::epistasis::{
+    Indel3dBundle, Pvvep08IndelPhysMode, score_pure_3d_indel_phys_nats_with_mode,
+};
 use crate::types::Residue;
 use std::borrow::Cow;
 
@@ -1278,6 +1280,7 @@ struct UnifiedMdiPhys3dCtx<'a> {
     bundle: &'a Indel3dBundle<'a>,
     alpha_3d: &'a [f32],
     alpha_phys3d: f64,
+    mode: Pvvep08IndelPhysMode,
 }
 
 impl UnifiedMdiPhys3dCtx<'_> {
@@ -1289,35 +1292,38 @@ impl UnifiedMdiPhys3dCtx<'_> {
     ) -> f64 {
         const STACK_CAP: usize = 32;
         let phys3d_nats = if ins_len == 0 {
-            score_pure_3d_indel_phys_nats(
+            score_pure_3d_indel_phys_nats_with_mode(
                 self.wt_residues,
                 (span.start(), span.end()),
                 &[],
                 self.bundle,
                 self.alpha_3d,
+                self.mode,
             )
         } else if ins_len <= STACK_CAP {
             let mut buf = [Residue::X; STACK_CAP];
             for (idx, slot) in buf.iter_mut().take(ins_len).enumerate() {
                 *slot = aa_u8_to_residue(ins_aa_at(idx));
             }
-            score_pure_3d_indel_phys_nats(
+            score_pure_3d_indel_phys_nats_with_mode(
                 self.wt_residues,
                 (span.start(), span.end()),
                 &buf[..ins_len],
                 self.bundle,
                 self.alpha_3d,
+                self.mode,
             )
         } else {
             let buf: Vec<Residue> = (0..ins_len)
                 .map(|idx| aa_u8_to_residue(ins_aa_at(idx)))
                 .collect();
-            score_pure_3d_indel_phys_nats(
+            score_pure_3d_indel_phys_nats_with_mode(
                 self.wt_residues,
                 (span.start(), span.end()),
                 &buf,
                 self.bundle,
                 self.alpha_3d,
+                self.mode,
             )
         };
         self.alpha_phys3d * phys3d_nats
@@ -1395,6 +1401,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                     bundle,
                     alpha_3d: &fused.alpha_3d,
                     alpha_phys3d: alpha,
+                    mode: Pvvep08IndelPhysMode::C1V721,
                 },
             )
         });
@@ -1464,6 +1471,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                     bundle,
                     alpha_3d: &fused.c_3d,
                     alpha_phys3d: alpha,
+                    mode: fused.indel_phys_mode,
                 },
             )
         });
