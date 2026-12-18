@@ -926,7 +926,7 @@ def _parse_pvvep08_fusion_mode(raw: int | str | Pvvep08FusionMode) -> int:
     if isinstance(raw, Pvvep08FusionMode):
         return int(raw)
     if isinstance(raw, int):
-        if raw in (0, 1):
+        if raw in (0, 1, 2):
             return raw
         raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw}")
     s = str(raw).strip().lower()
@@ -934,7 +934,9 @@ def _parse_pvvep08_fusion_mode(raw: int | str | Pvvep08FusionMode) -> int:
         return int(Pvvep08FusionMode.EQUAL_CONVEX_LOP)
     if s in ("1", "d4_div_k1", "d4-div-k1", "shannon", "shannon_div_k1_convex_lop"):
         return int(Pvvep08FusionMode.SHANNON_DIV_K1_CONVEX_LOP)
-    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1)")
+    if s in ("2", "v81_fp", "v81-fp", "v81", "first_principles_reliability_v81"):
+        return int(Pvvep08FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81)
+    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp)")
 
 
 def _verify_pvvep08_parity(

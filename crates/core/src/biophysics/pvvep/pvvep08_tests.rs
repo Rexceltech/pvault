@@ -150,11 +150,11 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
         );
     };
 
-    assert_hdr_mutation_rejected(&|h| h.fusion_mode = 2);
+    assert_hdr_mutation_rejected(&|h| h.fusion_mode = 3);
     assert_hdr_mutation_rejected(&|h| h.evo_use_blosum_pca4_edge = 2);
     assert_hdr_mutation_rejected(&|h| h.config_pad[0] = 2);
     assert_hdr_mutation_rejected(&|h| h.config_pad[1] = 1);
-    assert_hdr_mutation_rejected(&|h| h.reserved[187] = 0xFF);
+    assert_hdr_mutation_rejected(&|h| h.reserved[h.reserved.len() - 1] = 0xFF);
     assert_hdr_mutation_rejected(&|h| h.s3d_potts_temp = 0.0);
     assert_hdr_mutation_rejected(&|h| h.evo_potts_temp = 11.0);
     assert_hdr_mutation_rejected(&|h| h.evo_node_in_dim = 218);
@@ -1157,4 +1157,763 @@ fn test_pvvep08_indel_phys_mode_c1_vs_c2_wire_and_unified_mdi_dispatch() {
     );
     assert!((p_c2 - p_c1).abs() > 1.0);
     assert!(((s_c2 - s_c1) - (p_c2 - p_c1)).abs() < 1e-6);
+}
+
+#[test]
+fn test_pvvep08_v81_header_validation_and_fail_closed_info_gain_bounds() {
+    use super::pvvep08_format::{
+        RawPvvep08Header, compute_pvvep08_header_crc32c, validate_pvvep08_bytes,
+    };
+    use super::types::{PVVEP08_HEADER_BYTES, PVVEP08_MAX_INFO_GAIN_NATS, Pvvep08FusionMode};
+
+    assert_eq!(
+        PVVEP08_MAX_INFO_GAIN_NATS.to_bits(),
+        (20.0_f32).ln().to_bits()
+    );
+
+    // Valid mode-2 with (0.0, 0.0) equal prior and with (0.50, 0.87) r_evo = 1.74 and boundary ln(20)
+    for (s3d_ig, evo_ig) in [
+        (0.0_f32, 0.0_f32),
+        (0.50_f32, 0.87_f32),
+        (PVVEP08_MAX_INFO_GAIN_NATS, PVVEP08_MAX_INFO_GAIN_NATS),
+    ] {
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+            fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
+            s3d_info_gain_nats: s3d_ig,
+            evo_info_gain_nats: evo_ig,
+            seed: 811,
+            ..SyntheticPvvep08Spec::default()
+        });
+        let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("valid v8.1 header");
+        assert_eq!(
+            view.config().fusion.fusion_mode,
+            Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+        );
+        assert_eq!(
+            view.config().fusion.s3d_info_gain_nats.to_bits(),
+            s3d_ig.to_bits()
+        );
+        assert_eq!(
+            view.config().fusion.evo_info_gain_nats.to_bits(),
+            evo_ig.to_bits()
+        );
+    }
+
+    let mutate_and_reject = |base: &[u8], mutate: &dyn Fn(&mut RawPvvep08Header), msg: &str| {
+        let mut raw = base.to_vec();
+        let mut hdr =
+            bytemuck::pod_read_unaligned::<RawPvvep08Header>(&raw[..PVVEP08_HEADER_BYTES]);
+        mutate(&mut hdr);
+        raw[..PVVEP08_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let crc = compute_pvvep08_header_crc32c(&raw[..PVVEP08_HEADER_BYTES]);
+        hdr.header_crc32c = crc;
+        raw[..PVVEP08_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let aligned = super::format::AlignedPvvepBuf::from_slice(&raw);
+        assert!(validate_pvvep08_bytes(aligned.as_bytes()).is_err(), "{msg}");
+    };
+
+    // Modes 0 and 1 must reject any non-zero bits at [324..332) (including -0.0).
+    for mode in [
+        Pvvep08FusionMode::EqualConvexLop,
+        Pvvep08FusionMode::ShannonDivK1ConvexLop,
+    ] {
+        let base = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+            fusion_mode: mode,
+            seed: 812,
+            ..SyntheticPvvep08Spec::default()
+        });
+        mutate_and_reject(
+            base.as_bytes(),
+            &|h| {
+                h.s3d_info_gain_nats = 0.5;
+                h.evo_info_gain_nats = 0.87;
+            },
+            "v8.0 mode must reject positive info_gain",
+        );
+        mutate_and_reject(
+            base.as_bytes(),
+            &|h| h.s3d_info_gain_nats = -0.0_f32,
+            "v8.0 mode must reject -0.0 bits",
+        );
+    }
+
+    // Mode 2 must reject half-zero, -0.0, negative, NaN, Inf, > ln(20), and fusion_mode=3.
+    let base_v81 = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
+        seed: 813,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let over_ln20 = f32::from_bits(PVVEP08_MAX_INFO_GAIN_NATS.to_bits() + 1);
+    for (label, s3d_ig, evo_ig) in [
+        ("half-zero evo", 0.5_f32, 0.0_f32),
+        ("half-zero s3d", 0.0_f32, 0.5_f32),
+        ("neg-zero s3d", -0.0_f32, 0.0_f32),
+        ("neg-zero evo", 0.0_f32, -0.0_f32),
+        ("negative", -0.1_f32, 0.5_f32),
+        ("nan", f32::NAN, 0.5_f32),
+        ("inf", f32::INFINITY, 0.5_f32),
+        ("over ln20 s3d", over_ln20, 0.5_f32),
+        ("over ln20 evo", 0.5_f32, over_ln20),
+    ] {
+        mutate_and_reject(
+            base_v81.as_bytes(),
+            &|h| {
+                h.s3d_info_gain_nats = s3d_ig;
+                h.evo_info_gain_nats = evo_ig;
+            },
+            label,
+        );
+    }
+    mutate_and_reject(base_v81.as_bytes(), &|h| h.fusion_mode = 3, "mode=3");
+    mutate_and_reject(base_v81.as_bytes(), &|h| h.reserved[179] = 1, "tail byte");
+}
+
+struct V81ScenarioParams<'a> {
+    modality: PvvepStructureModality,
+    plddt: Option<&'a [f32]>,
+    coord_mask: &'a [bool],
+    has_msa: bool,
+    has_msa_col: &'a [bool],
+    tier_neff: f32,
+    shell_log1p_neff: [f32; NUM_PHYLO_SHELLS_V4],
+    s3d_info_gain_nats: f32,
+    evo_info_gain_nats: f32,
+}
+
+fn run_v81_scenario(
+    seq_len: usize,
+    wt_aa: &[u8],
+    params: &V81ScenarioParams<'_>,
+) -> super::pvvep08_fusion::Pvvep08FusedOutput {
+    use super::types::Pvvep08FusionMode;
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
+        s3d_info_gain_nats: params.s3d_info_gain_nats,
+        evo_info_gain_nats: params.evo_info_gain_nats,
+        indel_phys_mode: crate::epistasis::Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+        indel_reg_half_win: 0,
+        fusion_indel_phys3d_alpha: 1.0,
+        seed: 814,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("v8.1 view");
+    let coords = make_helical_coords(seq_len);
+    let shell = vec![12u8; seq_len * 20];
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: params.coord_mask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: params.plddt,
+            modality: params.modality,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: params.has_msa.then_some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: params.shell_log1p_neff,
+            tier_neff: params.tier_neff,
+            tier_scalars: None,
+            has_msa_col: params.has_msa_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    let mut scratch = Pvvep07Scratch::new();
+    infer_pvvep08(&view, &input, wt_aa, &mut scratch).expect("infer v8.1")
+}
+
+#[test]
+fn test_pvvep08_v81_reliability_fusion_crystal_viral_and_prior_ratio() {
+    let seq_len = 16usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod20"))
+        .collect();
+    let all_true = vec![true; seq_len];
+
+    // 1. Crystal + Deep vs Crystal + Shallow (N_eff = 2) with r_evo = 1.0 vs r_evo = 1.74
+    let crys_deep_eq = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::Experimental,
+            plddt: None,
+            coord_mask: &all_true,
+            has_msa: true,
+            has_msa_col: &all_true,
+            tier_neff: 200.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        },
+    );
+    let m_deep = 200.0_f64 / 208.0_f64;
+    let exp_a_deep = 1.0_f64 / (1.0_f64 + m_deep);
+    assert!((f64::from(crys_deep_eq.c_3d[0]) - 1.0).abs() < 1e-6);
+    assert!((f64::from(crys_deep_eq.m_evo[0]) - m_deep).abs() < 1e-6);
+    assert!((f64::from(crys_deep_eq.alpha_3d[0]) - exp_a_deep).abs() < 1e-6);
+    assert!(
+        (f64::from(crys_deep_eq.alpha_3d[0]) + f64::from(crys_deep_eq.beta_evo[0]) - 1.0).abs()
+            < 1e-6
+    );
+
+    let crys_deep_174 = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::Experimental,
+            plddt: None,
+            coord_mask: &all_true,
+            has_msa: true,
+            has_msa_col: &all_true,
+            tier_neff: 200.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.50,
+            evo_info_gain_nats: 0.87,
+        },
+    );
+    assert!(crys_deep_174.beta_evo[0] > crys_deep_eq.beta_evo[0]);
+    let r_evo = f64::from(0.87_f32) / f64::from(0.50_f32);
+    let exp_b_174 = (r_evo * m_deep) / (1.0 + r_evo * m_deep);
+    assert!((f64::from(crys_deep_174.beta_evo[0]) - exp_b_174).abs() < 1e-6);
+
+    let crys_shallow = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::Experimental,
+            plddt: None,
+            coord_mask: &all_true,
+            has_msa: true,
+            has_msa_col: &all_true,
+            tier_neff: 2.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.50,
+            evo_info_gain_nats: 0.87,
+        },
+    );
+    assert!((f64::from(crys_shallow.m_evo[0]) - 0.2_f64).abs() < 1e-6);
+    assert!(crys_shallow.alpha_3d[0] > crys_shallow.beta_evo[0]);
+
+    // 2. Viral >90%-ID clade: tier_neff = 1.0, n_div = 25.0 (Shell 0 weight 0.05 => expm1(s0) = 500 => s0 = ln(501))
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ln(501) ~= 6.216 fits in f32"
+    )]
+    let s0 = (501.0_f64).ln() as f32;
+    let viral = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::Experimental,
+            plddt: None,
+            coord_mask: &all_true,
+            has_msa: true,
+            has_msa_col: &all_true,
+            tier_neff: 1.0,
+            shell_log1p_neff: [s0, 0.0, 0.0, 0.0, 0.0],
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        },
+    );
+    let exp_viral_m = 25.0_f64 / 33.0_f64;
+    assert!((f64::from(viral.m_evo[0]) - exp_viral_m).abs() < 1e-5);
+}
+
+#[test]
+fn test_pvvep08_v81_reliability_fusion_plddt_monotonicity_and_modality_none() {
+    let seq_len = 16usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod20"))
+        .collect();
+    let all_true = vec![true; seq_len];
+
+    // 1. Monotonicity across pLDDT in {0, 30, 40, 40.1, 41.0, 41.5, 55, 70, 90} for --3d-only (m_evo = 0)
+    let plddts = [
+        0.0_f32, 30.0, 40.0, 40.1, 41.0, 41.5, 55.0, 70.0, 90.0, 90.0, 90.0, 90.0, 90.0, 90.0,
+        90.0, 90.0,
+    ];
+    let af_3d_only = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::AlphaFold,
+            plddt: Some(&plddts),
+            coord_mask: &all_true,
+            has_msa: false,
+            has_msa_col: &all_true,
+            tier_neff: 0.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        },
+    );
+    assert_eq!(af_3d_only.c_3d[0], 0.0);
+    assert_eq!(af_3d_only.c_3d[2], 0.0);
+    assert!(af_3d_only.c_3d[3] > 0.0);
+    assert!((af_3d_only.c_3d[6] - 0.5).abs() < 1e-6);
+    assert_eq!(af_3d_only.c_3d[7], 1.0);
+    assert!((af_3d_only.alpha_3d[0] - 0.005).abs() < 1e-6);
+    assert!((af_3d_only.alpha_3d[1] - 0.0375).abs() < 1e-6);
+    assert!((af_3d_only.alpha_3d[2] - 0.05).abs() < 1e-6);
+    assert!((af_3d_only.alpha_3d[3] - 0.05).abs() < 1e-6);
+    assert!((af_3d_only.alpha_3d[5] - 0.05).abs() < 1e-6);
+    for idx in 1..9 {
+        assert!(af_3d_only.alpha_3d[idx] >= af_3d_only.alpha_3d[idx - 1]);
+    }
+
+    // 2. PvvepStructureModality::None abstains completely; low-pLDDT + deep MSA gives 100% weight to Evo
+    let plddt_idr = vec![30.0_f32; seq_len];
+    let none_mod = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::None,
+            plddt: Some(&plddt_idr),
+            coord_mask: &all_true,
+            has_msa: false,
+            has_msa_col: &all_true,
+            tier_neff: 0.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        },
+    );
+    assert!(none_mod.c_3d.iter().all(|&c| c == 0.0));
+    assert!(none_mod.alpha_3d.iter().all(|&a| a == 0.0));
+
+    let idr_with_msa = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::AlphaFold,
+            plddt: Some(&plddt_idr),
+            coord_mask: &all_true,
+            has_msa: true,
+            has_msa_col: &all_true,
+            tier_neff: 72.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.50,
+            evo_info_gain_nats: 0.87,
+        },
+    );
+    assert!(idr_with_msa.alpha_3d.iter().all(|&a| a == 0.0));
+    assert!(
+        idr_with_msa
+            .beta_evo
+            .iter()
+            .all(|&b| (f64::from(b) - 72.0 / 80.0).abs() < 1e-6)
+    );
+}
+
+#[test]
+fn test_pvvep08_v81_reliability_fusion_orphan_idr_sigma_and_indels() {
+    use super::indel_scoring::score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d;
+    use crate::epistasis::{
+        Indel3dBundle, Pvvep08IndelPhysMode, score_pure_3d_indel_phys_nats_with_mode,
+    };
+    use crate::types::Residue;
+
+    let seq_len = 16usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod20"))
+        .collect();
+    let all_true = vec![true; seq_len];
+
+    // 100%-IDR orphan (pLDDT = 30, N_eff = 0): c_3d == 0, alpha_3d == 0.0375, sigma_fused_nats active,
+    // and phys3d abstains cleanly on indels!
+    let plddt_idr = vec![30.0_f32; seq_len];
+    let idr_orphan = run_v81_scenario(
+        seq_len,
+        &wt_aa,
+        &V81ScenarioParams {
+            modality: PvvepStructureModality::AlphaFold,
+            plddt: Some(&plddt_idr),
+            coord_mask: &all_true,
+            has_msa: false,
+            has_msa_col: &all_true,
+            tier_neff: 0.0,
+            shell_log1p_neff: [0.0; 5],
+            s3d_info_gain_nats: 0.50,
+            evo_info_gain_nats: 0.87,
+        },
+    );
+    assert!(idr_orphan.c_3d.iter().all(|&c| c == 0.0));
+    assert!(
+        idr_orphan
+            .alpha_3d
+            .iter()
+            .all(|&a| (a - 0.0375).abs() < 1e-6)
+    );
+    assert!(idr_orphan.beta_evo.iter().all(|&b| b == 0.0));
+    let mut manual_var_sum = 0.0_f64;
+    for row in &idr_orphan.cond_fused_nats {
+        let mean = row.iter().sum::<f64>() / 20.0;
+        manual_var_sum += row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / 20.0;
+    }
+    let expected_sigma = ((manual_var_sum / (seq_len as f64)) + f64::from(idr_orphan.rms_eps))
+        .sqrt()
+        .max(f64::from(idr_orphan.rms_min_scale));
+    assert!((idr_orphan.sigma_fused_nats() - expected_sigma).abs() < 1e-12);
+
+    let wt_res: Vec<Residue> = b"ACDEFGHIKLMNPQRS"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let sites = make_synthetic_buried_helix_sites(seq_len);
+    let wt_to_atom: Vec<Option<usize>> = (0..seq_len).map(Some).collect();
+    let bundle = Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+    let p3d_idr = score_pure_3d_indel_phys_nats_with_mode(
+        &wt_res,
+        (4, 5),
+        &[],
+        &bundle,
+        &idr_orphan.c_3d,
+        Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+    );
+    assert_eq!(p3d_idr, 0.0);
+    let indel_with_3d = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &idr_orphan,
+        &wt_aa,
+        (4, 5),
+        b"",
+        Some((&wt_res, &bundle)),
+    );
+    let indel_no_3d = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &idr_orphan,
+        &wt_aa,
+        (4, 5),
+        b"",
+        None,
+    );
+    assert!((indel_with_3d - indel_no_3d).abs() < 1e-12);
+}
+
+#[test]
+fn test_pvvep08_v80_modes_zero_ulp_legacy_preservation() {
+    use super::types::Pvvep08FusionMode;
+    let seq_len = 16usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod20"))
+        .collect();
+    let coords = make_helical_coords(seq_len);
+    let cmask = vec![true; seq_len];
+    let plddt: Vec<f32> = (0..seq_len).map(|i| 25.0 + (i as f32) * 5.0).collect();
+    let shell = vec![12u8; seq_len * 20];
+    let has_col = vec![true; seq_len];
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &cmask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: Some(&plddt),
+            modality: PvvepStructureModality::AlphaFold,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [1.0, 1.5, 2.0, 2.5, 3.0],
+            tier_neff: 50.0,
+            tier_scalars: None,
+            has_msa_col: &has_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+
+    for mode in [
+        Pvvep08FusionMode::EqualConvexLop,
+        Pvvep08FusionMode::ShannonDivK1ConvexLop,
+    ] {
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+            fusion_mode: mode,
+            seed: 800,
+            ..SyntheticPvvep08Spec::default()
+        });
+        // Bytes [324..332) MUST be exact zero in v8.0 binaries
+        assert_eq!(&buf.as_bytes()[324..332], &[0u8; 8]);
+        let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("v8.0 view");
+        let mut scratch = Pvvep07Scratch::new();
+        let fused = infer_pvvep08(&view, &input, &wt_aa, &mut scratch).expect("infer v8.0");
+        // Verify exact legacy c_3d = pLDDT / 100.0 (NOT v8.1 [40, 70] ramp)
+        for (i, &p) in plddt.iter().enumerate() {
+            let expected_c3d = (p / 100.0_f32).clamp(0.0, 1.0);
+            assert_eq!(fused.c_3d[i].to_bits(), expected_c3d.to_bits());
+        }
+        // Verify exact legacy sigma_fused_nats() weighted by max(c_3d, m_evo)
+        let mut w_sum = 0.0_f64;
+        let mut w_var = 0.0_f64;
+        for i in 0..seq_len {
+            let wi = f64::from(fused.c_3d[i]).max(f64::from(fused.m_evo[i]));
+            let row = &fused.cond_fused_nats[i];
+            let mean = row.iter().sum::<f64>() / 20.0;
+            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / 20.0;
+            w_sum += wi;
+            w_var += wi * var;
+        }
+        let expected_sigma = ((w_var / w_sum) + f64::from(fused.rms_eps))
+            .sqrt()
+            .max(f64::from(fused.rms_min_scale));
+        assert_eq!(fused.sigma_fused_nats().to_bits(), expected_sigma.to_bits());
+    }
+}
+
+struct GoldenV81Expected {
+    c3: [f64; 8],
+    me: [f64; 8],
+    a3: [f64; 8],
+    be: [f64; 8],
+    de_0_1: f64,
+    de_4_7: f64,
+    sigma: f64,
+}
+
+fn make_golden_v81_tower(h: &[[f32; 20]]) -> super::kernel_v2::Pvvep07TowerOutput {
+    use super::features::DualGraphTensors;
+    const L: usize = 8;
+    const K: usize = 2;
+    super::kernel_v2::Pvvep07TowerOutput {
+        seq_len: L,
+        k_neighbors: K,
+        h_i: h.to_vec(),
+        j_ij: vec![0.0_f32; L * K * 400],
+        hopfield: None,
+        indel_hmm_logits: vec![[0.0_f32; 4]; L],
+        ins_aa_logits: vec![[0.0_f32; 20]; L],
+        graph: DualGraphTensors {
+            seq_len: L,
+            k_neighbors: K,
+            nbr_idx: vec![0u32; L * K],
+            edge_mask: vec![false; L * K],
+            has_3d_edge: vec![false; L * K],
+            rev_edge_slot: vec![-1i16; L * K],
+            apc_mi_val: vec![0.0_f32; L * K],
+        },
+    }
+}
+
+fn make_golden_v81_fields() -> (Vec<[f32; 20]>, Vec<[f32; 20]>) {
+    let mut h3 = vec![[0.0_f32; 20]; 8];
+    let mut he = vec![[0.0_f32; 20]; 8];
+    for i in 0..8 {
+        for a in 0..20 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_precision_loss,
+                reason = "small bounded deterministic test fixture values"
+            )]
+            {
+                h3[i][a] = (((i * 17 + a * 31) % 23) as f64 * 0.07 - 0.77) as f32;
+                he[i][a] = (((i * 13 + a * 29 + 7) % 19) as f64 * 0.09 - 0.81) as f32;
+            }
+        }
+    }
+    (h3, he)
+}
+
+fn assert_v81_golden_case(
+    out: &super::pvvep08_fusion::Pvvep08FusedOutput,
+    exp: &GoldenV81Expected,
+) {
+    for i in 0..8 {
+        assert!((f64::from(out.c_3d[i]) - exp.c3[i]).abs() < 1e-6);
+        assert!((f64::from(out.m_evo[i]) - exp.me[i]).abs() < 1e-6);
+        assert!((f64::from(out.alpha_3d[i]) - exp.a3[i]).abs() < 1e-6);
+        assert!((f64::from(out.beta_evo[i]) - exp.be[i]).abs() < 1e-6);
+    }
+    assert!((out.fused_single_de_nats[0][1] - exp.de_0_1).abs() < 1e-6);
+    assert!((out.fused_single_de_nats[4][7] - exp.de_4_7).abs() < 1e-6);
+    assert!((out.sigma_fused_nats() - exp.sigma).abs() < 1e-6);
+}
+
+fn run_golden_v81_case(
+    modality: PvvepStructureModality,
+    plddt: Option<&[f32]>,
+    evo_params: Option<(f32, [f32; NUM_PHYLO_SHELLS_V4])>,
+) -> super::pvvep08_fusion::Pvvep08FusedOutput {
+    use super::pvvep08_format::Pvvep08FusionConfig;
+    use super::pvvep08_fusion::fuse_pvvep08_towers;
+    use super::types::Pvvep08FusionMode;
+    use crate::epistasis::Pvvep08IndelPhysMode;
+
+    const L: usize = 8;
+    let wt_aa: [u8; L] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let (h3, he) = make_golden_v81_fields();
+    let coords = make_helical_coords(L);
+    let cv = [true, true, true, true, true, true, true, false];
+    let hmc = [true, true, false, false, true, true, false, true];
+    let shell = vec![12u8; L * 20];
+    let cfg = Pvvep08FusionConfig {
+        fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
+        indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
+        s3d_potts_temp: 1.25_f32,
+        evo_potts_temp: 0.90_f32,
+        rms_eps: 1.0e-6_f32,
+        rms_min_scale: 1.0e-3_f32,
+        fusion_indel_phys3d_alpha: 0.0_f32,
+        s3d_info_gain_nats: 0.50_f32,
+        evo_info_gain_nats: 0.87_f32,
+        ..Pvvep08FusionConfig::default()
+    };
+    let input = Pvvep07ProteinInput {
+        seq_len: L,
+        crop_start: 0,
+        orig_len: L,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &cv,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt,
+            modality,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: evo_params.map(|(tier_neff, shell_log1p_neff)| Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff,
+            tier_neff,
+            tier_scalars: None,
+            has_msa_col: &hmc,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    let evo_t = evo_params.map(|_| make_golden_v81_tower(&he));
+    fuse_pvvep08_towers(Some(make_golden_v81_tower(&h3)), evo_t, &wt_aa, &input, cfg)
+        .expect("golden v8.1 fuse")
+}
+
+#[test]
+fn test_pvvep08_v81_python_rust_golden_numerical_parity() {
+    // Shared verbatim with `test_v81_fusion_parity.py::test_v81_python_rust_golden_numerical_parity`.
+    let plddt_mixed = [30.0_f32, 40.0, 40.5, 41.5, 55.0, 70.0, 90.0, 90.0];
+    let plddt_idr = [30.0_f32; 8];
+
+    // Case 1: af2_mixed_r174
+    let out1 = run_golden_v81_case(
+        PvvepStructureModality::AlphaFold,
+        Some(&plddt_mixed),
+        Some((12.0, [0.0, 1.0, 2.0, 0.5, 0.0])),
+    );
+    assert_v81_golden_case(
+        &out1,
+        &GoldenV81Expected {
+            c3: [0.0, 0.0, 0.016_666_7, 0.05, 0.5, 1.0, 1.0, 0.0],
+            me: [0.6, 0.6, 0.0, 0.0, 0.6, 0.6, 0.0, 0.6],
+            a3: [0.0, 0.0, 0.05, 0.05, 0.194_300_5, 0.489_236_8, 1.0, 0.0],
+            be: [0.6, 0.6, 0.0, 0.0, 0.405_699_5, 0.510_763_2, 0.0, 0.6],
+            de_0_1: 0.600_000_047_7,
+            de_4_7: 0.457_150_272_8,
+            sigma: 0.325_565_833_5,
+        },
+    );
+
+    // Case 2: orphan_idr_30
+    let out2 = run_golden_v81_case(PvvepStructureModality::AlphaFold, Some(&plddt_idr), None);
+    assert_v81_golden_case(
+        &out2,
+        &GoldenV81Expected {
+            c3: [0.0; 8],
+            me: [0.0; 8],
+            a3: [0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0],
+            be: [0.0; 8],
+            de_0_1: 0.016_800_000_3,
+            de_4_7: 0.002_099_999_9,
+            sigma: 0.013_940_161_8,
+        },
+    );
+
+    // Case 3: viral_clade_crys
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "ln(501) fits cleanly in f32"
+    )]
+    let s0 = (501.0_f64).ln() as f32;
+    let out3 = run_golden_v81_case(
+        PvvepStructureModality::Experimental,
+        None,
+        Some((1.0, [s0, 0.0, 0.0, 0.0, 0.0])),
+    );
+    assert_v81_golden_case(
+        &out3,
+        &GoldenV81Expected {
+            c3: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+            me: [
+                0.757_575_8,
+                0.757_575_8,
+                0.0,
+                0.0,
+                0.757_575_8,
+                0.757_575_8,
+                0.0,
+                0.757_575_8,
+            ],
+            a3: [
+                0.431_372_6,
+                0.431_372_6,
+                1.0,
+                1.0,
+                0.431_372_6,
+                0.431_372_6,
+                1.0,
+                0.0,
+            ],
+            be: [
+                0.568_627_5,
+                0.568_627_5,
+                0.0,
+                0.0,
+                0.568_627_5,
+                0.568_627_5,
+                0.0,
+                0.757_575_8,
+            ],
+            de_0_1: 0.761_882_398_8,
+            de_4_7: 0.649_647_090_9,
+            sigma: 0.360_493_622_0,
+        },
+    );
 }

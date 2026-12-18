@@ -42,11 +42,13 @@ pub enum Pvvep08IndelPhysMode {
     /// Legacy `v7.2.1` empirically bit-weighted 3D indel prior (`config_pad[0] == 0`, default).
     #[default]
     C1V721 = 0,
-    /// Pure textbook thermodynamic `C2` (`c2_fix_ins_bbvol_anmclos`, `config_pad[0] == 1`):
-    /// Eriksson `0.024 kcal/mol/Å³` cavity/steric volume (Gly-subtracted on deletions, full
-    /// Zamyatnin on insertions), quadratic ANM closure `0.25 kcal/mol/Å²` capped at `6.0 Å`,
-    /// literature H-bond `-1.0/-2.0 kcal/mol`, buried charge `1.50 kcal/mol`, Pace–Scholtz
-    /// helix propensity, and `SheetInterior` Proline `3.00 kcal/mol` at `1 / RT` (`298.15 K`).
+    /// Physics-inspired structural indel potential `C2` (`c2_fix_ins_bbvol_anmclos`,
+    /// `config_pad[0] == 1`): combines experimental Zamyatnin residue volumes, Pace–Scholtz helix
+    /// propensity, and literature H-bond (`-1.0/-2.0 kcal/mol`), buried-charge (`1.50 kcal/mol`),
+    /// and `SheetInterior` Proline (`3.00 kcal/mol`) penalties with an empirically selected
+    /// `0.25 kcal/(mol·Å²)` quadratic ANM closure spring (capped at `6.0 Å`) and an Eriksson
+    /// `0.024 kcal/(mol·Å³)` cavity-slope extension (Gly-subtracted on deletions, full Zamyatnin
+    /// volume on insertions) at `1 / RT` (`298.15 K`).
     C2FixInsBbvolAnmclos = 1,
 }
 

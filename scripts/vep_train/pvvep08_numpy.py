@@ -36,7 +36,9 @@ from .constants import (
     PVVEP08_HEADER_BYTES,
     PVVEP08_HEADER_RESERVED_BYTES,
     PVVEP08_MAGIC,
+    PVVEP08_MAX_INFO_GAIN_NATS,
     PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN,
+    PVVEP08_V81_NEFF_RAMP_K,
     PVVEP08_VERSION,
     S3D_V4_CB_CUTOFF_SQ,
     S3D_V4_SIN_15_DEG,
@@ -66,9 +68,14 @@ def _softplus_np_f32(raw: np.ndarray) -> np.ndarray:
 # S3D    [104..184): 16I 4f = 80 B
 # Evo    [184..288): 18I 8f = 104 B
 # Fusion [288..324): 3I 2B 2s 5f = 36 B
-# Tail   [324..512): 188s = 188 B
-_PVVEP08_HEADER_STRUCT = struct.Struct("<8s2I6Q2I32s16I4f18I8f3I2B2s5f188s")
+# InfoG  [324..332): 2f = 8 B (v8.1 prior nats; +0.0 for v8.0 modes 0/1)
+# Tail   [332..512): 180s = 180 B
+_PVVEP08_HEADER_STRUCT = struct.Struct("<8s2I6Q2I32s16I4f18I8f3I2B2s5f2f180s")
 assert _PVVEP08_HEADER_STRUCT.size == PVVEP08_HEADER_BYTES
+
+
+def _f32_bits(val: float) -> int:
+    return int(struct.unpack("<I", struct.pack("<f", float(val)))[0])
 
 
 def compute_pvvep08_header_crc32c(header_bytes: bytes) -> int:
@@ -153,6 +160,9 @@ class Pvvep08Header:
     fusion_indel_phys3d_alpha: float
     s3d_potts_temp: float
     evo_potts_temp: float
+    indel_phys_mode: int = 0
+    s3d_info_gain_nats: float = 0.0
+    evo_info_gain_nats: float = 0.0
 
     @property
     def has_struct3d(self) -> bool:
@@ -235,12 +245,14 @@ class Pvvep08Header:
             self.indel_reg_half_win,
             int(self.fusion_mode),
             int(self.evo_use_blosum_pca4_edge),
-            b"\x00\x00",
+            bytes((int(self.indel_phys_mode), 0)),
             float(self.rms_eps),
             float(self.rms_min_scale),
             float(self.fusion_indel_phys3d_alpha),
             float(self.s3d_potts_temp),
             float(self.evo_potts_temp),
+            float(self.s3d_info_gain_nats),
+            float(self.evo_info_gain_nats),
             b"\x00" * PVVEP08_HEADER_RESERVED_BYTES,
         )
         hcrc = compute_pvvep08_header_crc32c(raw_zero)
@@ -261,10 +273,25 @@ class Pvvep08Header:
         actual_hcrc = compute_pvvep08_header_crc32c(hb)
         if actual_hcrc != vals[10]:
             raise ValueError(f"PVVEP08 header CRC32C mismatch: stored=0x{vals[10]:08x}, actual=0x{actual_hcrc:08x}")
-        if vals[63] != b"\x00\x00" or any(b != 0 for b in vals[69]):
-            raise ValueError("Non-zero config_pad or reserved tail bytes in PVVEP08 header")
-        if vals[61] not in (0, 1):
+        config_pad = vals[63]
+        if config_pad[0] not in (0, 1) or config_pad[1] != 0 or any(b != 0 for b in vals[71]):
+            raise ValueError("Invalid config_pad or non-zero reserved tail bytes in PVVEP08 header")
+        if vals[61] not in (0, 1, 2):
             raise ValueError(f"Unsupported PVVEP08 fusion_mode: {vals[61]}")
+        s3d_ig_bits, evo_ig_bits = _f32_bits(vals[69]), _f32_bits(vals[70])
+        both_pos_zero = s3d_ig_bits == 0 and evo_ig_bits == 0
+        if vals[61] in (0, 1):
+            if not both_pos_zero:
+                raise ValueError(f"PVVEP08 fusion_mode {vals[61]} requires +0.0 info_gain priors")
+        elif not both_pos_zero:
+            s3d_ig_f32, evo_ig_f32 = float(np.float32(vals[69])), float(np.float32(vals[70]))
+            if not (
+                math.isfinite(s3d_ig_f32)
+                and math.isfinite(evo_ig_f32)
+                and 0.0 < s3d_ig_f32 <= PVVEP08_MAX_INFO_GAIN_NATS
+                and 0.0 < evo_ig_f32 <= PVVEP08_MAX_INFO_GAIN_NATS
+            ):
+                raise ValueError("PVVEP08 fusion_mode=2 info_gain priors out of (0.0, ln(20)]")
         if vals[62] not in (0, 1):
             raise ValueError(f"Unsupported PVVEP08 evo_use_blosum_pca4_edge: {vals[62]}")
         return cls(
@@ -336,6 +363,9 @@ class Pvvep08Header:
             fusion_indel_phys3d_alpha=vals[66],
             s3d_potts_temp=vals[67],
             evo_potts_temp=vals[68],
+            indel_phys_mode=int(config_pad[0]),
+            s3d_info_gain_nats=vals[69],
+            evo_info_gain_nats=vals[70],
         )
 
 
@@ -763,16 +793,20 @@ def compute_shannon_info_gain_site_numpy(cond_row: np.ndarray, temp: float) -> f
     return max(0.0, _LN_20_F64 - ent)
 
 
-def compute_d4_div_k1_laplace_factor_numpy(shell_log1p_neff: np.ndarray | list[float] | tuple[float, ...]) -> float:
-    """Canonical Laplace `k = 1` molecular-clock coverage `N_eff_div / (N_eff_div + 1)` with `[0, 12]` clamping."""
+def compute_n_eff_div_numpy(shell_log1p_neff: np.ndarray | list[float] | tuple[float, ...]) -> float:
+    """Divergence-weighted `N_eff_div = sum_s d_s * expm1(clamp(shell_log1p_neff[s], 0, 12))`."""
     n_eff_div = 0.0
     for s, d_s in enumerate(PVVEP08_DIV_SHELL_WEIGHTS):
         raw = float(shell_log1p_neff[s]) if s < len(shell_log1p_neff) else 0.0
         clamped = min(max(raw, 0.0), 12.0) if math.isfinite(raw) else (12.0 if raw > 0.0 else 0.0)
         n_eff_div += d_s * math.expm1(clamped)
-    if math.isfinite(n_eff_div) and n_eff_div > 0.0:
-        return n_eff_div / (n_eff_div + 1.0)
-    return 0.0
+    return n_eff_div if (math.isfinite(n_eff_div) and n_eff_div > 0.0) else 0.0
+
+
+def compute_d4_div_k1_laplace_factor_numpy(shell_log1p_neff: np.ndarray | list[float] | tuple[float, ...]) -> float:
+    """Canonical Laplace `k = 1` molecular-clock coverage `N_eff_div / (N_eff_div + 1)` with `[0, 12]` clamping."""
+    n_eff_div = compute_n_eff_div_numpy(shell_log1p_neff)
+    return n_eff_div / (n_eff_div + 1.0) if n_eff_div > 0.0 else 0.0
 
 
 def compute_convex_lop_weights_site_numpy(c_3d: float, m_evo: float, info_3d: float, info_evo: float) -> tuple[float, float]:
@@ -809,21 +843,60 @@ def numpy_pvvep08_fuse_towers(
     evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
     rms_eps: float = PVVEP07_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
+    s3d_info_gain_nats: float = 0.0,
+    evo_info_gain_nats: float = 0.0,
+    coord_valid: np.ndarray | None = None,
+    structure_modality: int | None = None,
+    plddt: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Exact 2-pass 0-parameter analytical Convex LoP fusion matching Rust `pvvep08_fusion::fuse_pvvep08_towers`."""
+    """Exact 2-pass Convex LoP (`D3-eq`/`D4-div-k1`) or `v8.1` reliability fusion matching Rust `pvvep08_fusion::fuse_pvvep08_towers`."""
     wt = np.asarray(wt_aa, dtype=np.int64)
     seq_len = int(len(wt))
-    c3 = np.asarray(c_3d, dtype=np.float32) if s3d_out is not None else np.zeros((seq_len,), dtype=np.float32)
+    is_v81 = int(fusion_mode) == int(Pvvep08FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81)
+    orphan_plddt: list[float | None] | None = None
+    if s3d_out is None:
+        c3 = np.zeros((seq_len,), dtype=np.float32)
+    elif is_v81:
+        if coord_valid is None or structure_modality is None:
+            raise ValueError("fusion_mode=2 (v81_fp) with s3d_out requires explicit coord_valid and structure_modality")
+        mod_i = int(structure_modality)
+        if mod_i not in (0, 1, 2):
+            raise ValueError(f"Invalid structure_modality: {structure_modality!r} (expected 0=None, 1=Experimental, 2=AlphaFold)")
+        cv = np.asarray(coord_valid, dtype=np.bool_)
+        c3 = np.zeros((seq_len,), dtype=np.float32)
+        orphan_plddt = [None] * seq_len
+        if mod_i == 1 or (mod_i == 2 and plddt is None):
+            c3 = np.where(cv[:seq_len], np.float32(1.0), np.float32(0.0)).astype(np.float32)
+        elif mod_i == 2 and plddt is not None:
+            p_arr = np.asarray(plddt, dtype=np.float32)
+            for i in range(seq_len):
+                if not bool(cv[i]):
+                    continue
+                raw_p = float(p_arr[i])
+                p_clean = float(np.float32(min(max(raw_p, 0.0), 100.0) if math.isfinite(raw_p) else (100.0 if raw_p > 0.0 else 0.0)))
+                c3[i] = np.float32(min(max((np.float32(p_clean) - np.float32(40.0)) / np.float32(30.0), np.float32(0.0)), np.float32(1.0)))
+                orphan_plddt[i] = p_clean
+    else:
+        c3 = np.asarray(c_3d, dtype=np.float32)
 
     m_evo = np.zeros((seq_len,), dtype=np.float32)
-    if evo_out is not None and has_msa_col is not None and math.isfinite(float(tier_neff)) and float(tier_neff) > 0.0:
+    if evo_out is not None and has_msa_col is not None:
         hmc = np.asarray(has_msa_col, dtype=np.bool_)
-        if int(fusion_mode) == int(Pvvep08FusionMode.EQUAL_CONVEX_LOP):
-            prot_factor = np.float32(1.0)
-        else:
-            sh_arr = shell_log1p_neff if shell_log1p_neff is not None else (0.0,) * NUM_PHYLO_SHELLS_V4
-            prot_factor = np.float32(compute_d4_div_k1_laplace_factor_numpy(sh_arr))
-        m_evo = np.where(hmc, prot_factor, np.float32(0.0)).astype(np.float32)
+        sh_arr = shell_log1p_neff if shell_log1p_neff is not None else (0.0,) * NUM_PHYLO_SHELLS_V4
+        tn_f = float(tier_neff)
+        if is_v81:
+            tn_clean = float(np.float32(tn_f)) if (math.isfinite(tn_f) and tn_f > 0.0) else 0.0
+            n_eff_eff = max(tn_clean, compute_n_eff_div_numpy(sh_arr))
+            if math.isfinite(n_eff_eff) and n_eff_eff > 0.0:
+                prot_factor = np.float32(n_eff_eff / (n_eff_eff + PVVEP08_V81_NEFF_RAMP_K))
+                m_evo = np.where(hmc, prot_factor, np.float32(0.0)).astype(np.float32)
+        elif math.isfinite(tn_f) and tn_f > 0.0:
+            prot_factor = (
+                np.float32(1.0)
+                if int(fusion_mode) == int(Pvvep08FusionMode.EQUAL_CONVEX_LOP)
+                else np.float32(compute_d4_div_k1_laplace_factor_numpy(sh_arr))
+            )
+            m_evo = np.where(hmc, prot_factor, np.float32(0.0)).astype(np.float32)
 
     # Pass 1: unweighted conditional logits
     s3d_cond_raw = None
@@ -846,18 +919,33 @@ def numpy_pvvep08_fuse_towers(
     t3 = float(s3d_potts_temp) if (math.isfinite(float(s3d_potts_temp)) and float(s3d_potts_temp) > 0.0) else 1.0
     te = float(evo_potts_temp) if (math.isfinite(float(evo_potts_temp)) and float(evo_potts_temp) > 0.0) else 1.0
 
+    w_evo_prior = (
+        float(np.float32(evo_info_gain_nats)) / float(np.float32(s3d_info_gain_nats))
+        if (math.isfinite(s3d_info_gain_nats) and math.isfinite(evo_info_gain_nats) and s3d_info_gain_nats > 0.0 and evo_info_gain_nats > 0.0)
+        else 1.0
+    )
     alpha_3d = np.zeros((seq_len,), dtype=np.float32)
     beta_evo = np.zeros((seq_len,), dtype=np.float32)
     for i in range(seq_len):
         ci = float(c3[i])
         mi = float(m_evo[i])
-        if int(fusion_mode) == int(Pvvep08FusionMode.EQUAL_CONVEX_LOP):
-            i3 = 1.0 if ci > 0.0 else 0.0
-            ie = 1.0 if mi > 0.0 else 0.0
+        if is_v81:
+            if mi > 0.0:
+                cap = max(ci, mi)
+                num_3d, num_evo = ci, w_evo_prior * mi
+                denom = num_3d + num_evo
+                a_i, b_i = float(np.float32(cap * (num_3d / denom))), float(np.float32(cap * (num_evo / denom)))
+            elif orphan_plddt is not None and orphan_plddt[i] is not None:
+                floor_w = 0.05 * min(max(orphan_plddt[i] / 40.0, 0.1), 1.0)
+                a_i, b_i = float(np.float32(max(ci, floor_w))), 0.0
+            else:
+                a_i, b_i = (float(np.float32(ci)), 0.0) if ci > 0.0 else (0.0, 0.0)
+        elif int(fusion_mode) == int(Pvvep08FusionMode.EQUAL_CONVEX_LOP):
+            a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, 1.0 if ci > 0.0 else 0.0, 1.0 if mi > 0.0 else 0.0)
         else:
             i3 = compute_shannon_info_gain_site_numpy(s3d_cond_raw[i], t3) if (ci > 0.0 and s3d_cond_raw is not None) else 0.0
             ie = compute_shannon_info_gain_site_numpy(evo_cond_raw[i], te) if (mi > 0.0 and evo_cond_raw is not None) else 0.0
-        a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, i3, ie)
+            a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, i3, ie)
         alpha_3d[i] = np.float32(a_i)
         beta_evo[i] = np.float32(b_i)
 
@@ -892,8 +980,12 @@ def numpy_pvvep08_fuse_towers(
         if 0 <= wi < NUM_AA_CHANNELS:
             fused_single_de_nats[i] = cond_fused_nats[i] - cond_fused_nats[i, wi]
 
-    # SSOT sigma_fused_nats() over row-centered cond_fused_nats weighted by max(c_3d, m_evo)
-    cov_w = np.maximum(c3.astype(np.float64), m_evo.astype(np.float64))
+    # SSOT sigma_fused_nats(): active alpha+beta for v8.1, max(c_3d, m_evo) for v8.0 (0 ULP preserved)
+    cov_w = (
+        alpha_3d.astype(np.float64) + beta_evo.astype(np.float64)
+        if is_v81
+        else np.maximum(c3.astype(np.float64), m_evo.astype(np.float64))
+    )
     centered = cond_fused_nats - cond_fused_nats.mean(axis=-1, keepdims=True)
     row_var = np.mean(centered * centered, axis=-1)
     w_sum = float(np.sum(np.where(cov_w > 0.0, cov_w, 0.0)))

@@ -262,7 +262,9 @@ PVVEP08_MAGIC: bytes = b"PVVEP08\x00"
 PVVEP08_VERSION: int = 8
 PVVEP08_ALIGN: int = 64
 PVVEP08_HEADER_BYTES: int = 512
-PVVEP08_HEADER_RESERVED_BYTES: int = 188
+PVVEP08_HEADER_RESERVED_BYTES: int = 180
+PVVEP08_MAX_INFO_GAIN_NATS: float = float(np.float32(np.log(20.0)))
+PVVEP08_V81_NEFF_RAMP_K: float = 8.0
 PVVEP08_EVO_NODE_IN_DIM: int = 218
 PVVEP08_EVO_BOLTZ_GATE_OUT_DIM: int = 2
 PVVEP08_EVO_DEFAULT_D_MODEL: int = 160
@@ -281,10 +283,11 @@ PVVEP08_DIV_SHELL_WEIGHTS: tuple[float, ...] = (0.05, 0.20, 0.40, 0.60, 0.80)
 
 
 class Pvvep08FusionMode(IntEnum):
-    """Closed 0-parameter analytical Convex LoP fusion mode (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`)."""
+    """Closed analytical Convex LoP / v8.1 first-principles reliability fusion mode."""
 
     EQUAL_CONVEX_LOP = 0  # D3-eq
     SHANNON_DIV_K1_CONVEX_LOP = 1  # D4-div-k1
+    FIRST_PRINCIPLES_RELIABILITY_V81 = 2  # v8.1-fp
 
 
 # Hardcoded 20 x 4 orthonormal BLOSUM62 PCA-4 eigenvector matrix U (`INV-V80-EVOV6-CLEAN-218D-PCA4-4`).

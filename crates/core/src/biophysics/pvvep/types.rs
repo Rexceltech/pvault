@@ -265,8 +265,10 @@ pub const PVVEP08_VERSION: u32 = 8;
 pub const PVVEP08_ALIGN: usize = 64;
 /// Exact fixed `PVVEP08` wire header size in bytes (`512 B`).
 pub const PVVEP08_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[324..512)` in `RawPvvep08Header` (`188 B`).
-pub const PVVEP08_HEADER_RESERVED_BYTES: usize = 188;
+/// Exact reserved tail bytes at `[332..512)` in `RawPvvep08Header` (`180 B`).
+pub const PVVEP08_HEADER_RESERVED_BYTES: usize = 180;
+/// Exact IEEE-754 `f32` ceiling `ln(20)` (`0x403f_ba14`) for `PVVEP08` `v8.1` tower information-gain priors (nats).
+pub const PVVEP08_MAX_INFO_GAIN_NATS: f32 = 2.995_732_3_f32;
 /// `EvoTowerV6` node input width (`238`: includes pure-`LW-I-7` `#34` `e_ind` 20D at `[209..229)`).
 pub const PVVEP08_EVO_NODE_IN_DIM: usize = 238;
 /// `EvoTowerV6` `boltz_gate_fc2` output width (`3`: `[b4, b16, #34]`).
@@ -424,8 +426,8 @@ pub const BLOSUM62_PCA4_U: [[f64; PVVEP08_EVO_BLOSUM_PCA4_RANK]; NUM_AA_CHANNELS
     ], // Y
 ];
 
-/// Closed 0-parameter analytical Convex `LoP` fusion rule discriminant for `PVVEP08`
-/// (`INV-PVVEP08-ZERO-OOF-SCALARS-1`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
+/// Closed analytical Convex `LoP` / first-principles reliability fusion rule discriminant for `PVVEP08`
+/// (`INV-PVVEP08-ZERO-OOF-SCALARS-1`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`, `INV-V81-FP-RELIABILITY-FUSION-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pvvep08FusionMode {
@@ -434,10 +436,14 @@ pub enum Pvvep08FusionMode {
     EqualConvexLop = 0,
     /// `D4-div-k1`: Shannon information gain + canonical Laplace `k = 1` molecular-clock `N_eff_div`.
     ShannonDivK1ConvexLop = 1,
+    /// `v8.1-fp`: First-principles pLDDT `[40, 70]` + `N_eff / (N_eff + 8)` reliability fusion
+    /// with optional unsupervised tower information-gain prior ratio and continuous orphan IDR floor.
+    FirstPrinciplesReliabilityV81 = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<Pvvep08FusionMode>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Pvvep08FusionMode>>() == 1);
+const _: () = assert!(PVVEP08_MAX_INFO_GAIN_NATS.to_bits() == 0x403f_ba14_u32);
 
 impl Pvvep08FusionMode {
     #[inline]
@@ -446,6 +452,7 @@ impl Pvvep08FusionMode {
         match raw {
             0 => Some(Self::EqualConvexLop),
             1 => Some(Self::ShannonDivK1ConvexLop),
+            2 => Some(Self::FirstPrinciplesReliabilityV81),
             _ => None,
         }
     }
