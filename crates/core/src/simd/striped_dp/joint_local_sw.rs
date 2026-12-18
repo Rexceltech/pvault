@@ -23,7 +23,7 @@ use crate::simd::{residue_slice_as_u8, state3di_slice_as_u8};
 use crate::types::{Residue, State3Di};
 
 /// Cohesive parameter bundle for score-only Local Smith-Waterman joint `1D + 3Di` evaluation
-/// (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`).
+/// (`INV-JOINT-LOCAL-SW-SIMD-PARITY-1`, `INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
 #[derive(Copy, Clone, Debug)]
 pub struct JointLocalSwSimdParams<'a> {
     pub query_aa: &'a [Residue],
@@ -35,6 +35,10 @@ pub struct JointLocalSwSimdParams<'a> {
     pub scores_3di: &'a [[i8; 21]; 21],
     pub gap_first: i32,
     pub gap_extend: i32,
+    /// Optional per-query-row 1D local composition bias (`<= 0`, applied across all `Residue::COUNT` columns).
+    pub query_1d_bias: &'a [i8],
+    /// Optional per-query-row 3Di local composition bias (`<= 0`, applied across canonical states `0..20`).
+    pub query_3di_bias: &'a [i8],
 }
 
 /// Peak Local Smith-Waterman score and 1-based `(best_i, best_j)` endpoint (`(0, 0)` when `score == 0`).
@@ -89,22 +93,41 @@ pub fn can_use_joint_local_sw_i16_simd(
         }
     }
 
+    let (min_b3, max_b3) = params
+        .query_3di_bias
+        .iter()
+        .take(q_len)
+        .fold((0i8, 0i8), |(lo, hi), &b| (lo.min(b), hi.max(b)));
     let w3 = i64::from(params.w_3di);
-    let min_3di_scaled = w3 * i64::from(min_3di);
-    let max_3di_scaled = w3 * i64::from(max_3di);
-    if min_3di_scaled < i64::from(i8::MIN) || max_3di_scaled > i64::from(i8::MAX) {
+    let min_3di_scaled = w3 * (i64::from(min_3di) + i64::from(min_b3));
+    let max_3di_scaled = w3 * (i64::from(max_3di) + i64::from(max_b3));
+    let min_3di_unbiased = w3 * i64::from(min_3di);
+    let max_3di_unbiased = w3 * i64::from(max_3di);
+    if min_3di_scaled.min(min_3di_unbiased) < i64::from(i8::MIN)
+        || max_3di_scaled.max(max_3di_unbiased) > i64::from(i8::MAX)
+    {
         return false;
     }
 
-    let mut max_pos_cell = max_3di_scaled.max(0).cast_unsigned();
+    let mut max_pos_cell = max_3di_scaled.max(max_3di_unbiased).max(0).cast_unsigned();
     if use_1d {
+        let (min_b1, max_b1) = params
+            .query_1d_bias
+            .iter()
+            .take(q_len)
+            .fold((0i8, 0i8), |(lo, hi), &b| (lo.min(b), hi.max(b)));
         let w1 = i64::from(params.w_1d);
-        let min_1d_scaled = w1 * -4;
-        let max_1d_scaled = w1 * 11;
-        if min_1d_scaled < i64::from(i8::MIN) || max_1d_scaled > i64::from(i8::MAX) {
+        let min_1d_scaled = w1 * (-4 + i64::from(min_b1));
+        let max_1d_scaled = w1 * (11 + i64::from(max_b1));
+        let min_1d_unbiased = w1 * -4;
+        let max_1d_unbiased = w1 * 11;
+        if min_1d_scaled.min(min_1d_unbiased) < i64::from(i8::MIN)
+            || max_1d_scaled.max(max_1d_unbiased) > i64::from(i8::MAX)
+        {
             return false;
         }
-        max_pos_cell = max_pos_cell.saturating_add(max_1d_scaled.max(0).cast_unsigned());
+        max_pos_cell =
+            max_pos_cell.saturating_add(max_1d_scaled.max(max_1d_unbiased).max(0).cast_unsigned());
     }
 
     if max_pos_cell > 16_383 {
@@ -196,14 +219,23 @@ fn step_local_sw_i32_row(
 ) -> i32 {
     let mut s3_lut = [0i32; 21];
     let row_3di = &params.scores_3di[params.query_3di[q_idx].as_usize()];
+    let b3 = i32::from(params.query_3di_bias.get(q_idx).copied().unwrap_or(0));
     for (idx, slot) in s3_lut.iter_mut().enumerate() {
-        *slot = i32::from(row_3di[idx]).saturating_mul(params.w_3di);
+        let biased = if idx < 20 {
+            i32::from(row_3di[idx]).saturating_add(b3)
+        } else {
+            i32::from(row_3di[idx])
+        };
+        *slot = biased.saturating_mul(params.w_3di);
     }
     let mut s1_lut = [0i32; Residue::COUNT];
     if cfg.use_1d {
         let row_1d = &BLOSUM62_SCORES[params.query_aa[q_idx].as_usize()];
+        let b1 = i32::from(params.query_1d_bias.get(q_idx).copied().unwrap_or(0));
         for (idx, slot) in s1_lut.iter_mut().enumerate() {
-            *slot = i32::from(row_1d[idx]).saturating_mul(params.w_1d);
+            *slot = i32::from(row_1d[idx])
+                .saturating_add(b1)
+                .saturating_mul(params.w_1d);
         }
     }
 
@@ -300,25 +332,30 @@ pub fn score_local_sw_joint_i32_scalar(
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "can_use_joint_local_sw_i16_simd already verified every scaled entry fits in i8"
+    reason = "can_use_joint_local_sw_i16_simd already verified every biased scaled entry fits in i8"
 )]
 fn build_row_luts_i8(
-    q_3di: State3Di,
-    q_aa: Option<Residue>,
-    w_1d: i32,
-    w_3di: i32,
-    scores_3di: &[[i8; 21]; 21],
+    params: &JointLocalSwSimdParams<'_>,
+    q_idx: usize,
+    use_1d: bool,
 ) -> ([i8; 32], [i8; 32]) {
     let mut lut_3di = [0i8; 32];
-    let row_3 = &scores_3di[q_3di.as_usize()];
+    let row_3 = &params.scores_3di[params.query_3di[q_idx].as_usize()];
+    let b3 = i32::from(params.query_3di_bias.get(q_idx).copied().unwrap_or(0));
     for (idx, &v) in row_3.iter().enumerate() {
-        lut_3di[idx] = (i32::from(v) * w_3di) as i8;
+        let biased = if idx < 20 {
+            i32::from(v) + b3
+        } else {
+            i32::from(v)
+        };
+        lut_3di[idx] = (biased * params.w_3di) as i8;
     }
     let mut lut_1d = [0i8; 32];
-    if let Some(aa) = q_aa {
-        let row_1 = &BLOSUM62_SCORES[aa.as_usize()];
+    if use_1d {
+        let row_1 = &BLOSUM62_SCORES[params.query_aa[q_idx].as_usize()];
+        let b1 = i32::from(params.query_1d_bias.get(q_idx).copied().unwrap_or(0));
         for (idx, &v) in row_1.iter().enumerate() {
-            lut_1d[idx] = (i32::from(v) * w_1d) as i8;
+            lut_1d[idx] = ((i32::from(v) + b1) * params.w_1d) as i8;
         }
     }
     (lut_3di, lut_1d)
@@ -616,13 +653,7 @@ fn score_local_sw_joint_i16_avx2(
         };
 
         for q_idx in 0..q_len {
-            let (lut_3di, lut_1d) = build_row_luts_i8(
-                params.query_3di[q_idx],
-                use_1d.then(|| params.query_aa[q_idx]),
-                params.w_1d,
-                params.w_3di,
-                params.scores_3di,
-            );
+            let (lut_3di, lut_1d) = build_row_luts_i8(params, q_idx, use_1d);
             consts.lut3_lo = _mm_loadu_si128(lut_3di.as_ptr().cast::<__m128i>());
             consts.lut3_hi = _mm_loadu_si128(lut_3di.as_ptr().add(16).cast::<__m128i>());
             consts.lut1_lo = _mm_loadu_si128(lut_1d.as_ptr().cast::<__m128i>());
@@ -801,13 +832,7 @@ fn score_local_sw_joint_i16_neon(
         };
 
         for q_idx in 0..q_len {
-            let (lut_3di, lut_1d) = build_row_luts_i8(
-                params.query_3di[q_idx],
-                use_1d.then(|| params.query_aa[q_idx]),
-                params.w_1d,
-                params.w_3di,
-                params.scores_3di,
-            );
+            let (lut_3di, lut_1d) = build_row_luts_i8(params, q_idx, use_1d);
             let lut3_tbl = uint8x16x2_t(
                 vld1q_u8(lut_3di.as_ptr().cast::<u8>()),
                 vld1q_u8(lut_3di.as_ptr().add(16).cast::<u8>()),
@@ -1021,13 +1046,7 @@ fn score_local_sw_joint_i16_wasm_simd128(
     let simd_end = t_len & !7;
 
     for q_idx in 0..q_len {
-        let (lut_3di, lut_1d) = build_row_luts_i8(
-            params.query_3di[q_idx],
-            use_1d.then(|| params.query_aa[q_idx]),
-            params.w_1d,
-            params.w_3di,
-            params.scores_3di,
-        );
+        let (lut_3di, lut_1d) = build_row_luts_i8(params, q_idx, use_1d);
         carry.prev_h_diag = 0;
         carry.e_val = 0;
         carry.h_left = 0;
@@ -1208,13 +1227,7 @@ impl Avx2LocalSwSubLoader for Avx2JointSubLoader<'_> {
         q_idx: usize,
         consts: &mut Avx2LocalSwRowConsts,
     ) -> (i16, i16) {
-        let (lut_3di, lut_1d) = build_row_luts_i8(
-            self.params.query_3di[q_idx],
-            self.use_1d.then(|| self.params.query_aa[q_idx]),
-            self.params.w_1d,
-            self.params.w_3di,
-            self.params.scores_3di,
-        );
+        let (lut_3di, lut_1d) = build_row_luts_i8(self.params, q_idx, self.use_1d);
         self.lut_3di = lut_3di;
         self.lut_1d = lut_1d;
         // SAFETY: Caller guarantees `target_feature = "avx2"` and both arrays have 32 bytes.
@@ -1836,13 +1849,7 @@ impl NeonLocalSwSubLoader for NeonJointSubLoader<'_> {
         consts: &mut NeonLocalSwTraceConsts,
     ) -> (i16, i16) {
         use core::arch::aarch64::{uint8x16x2_t, vld1q_u8};
-        let (lut_3di, lut_1d) = build_row_luts_i8(
-            self.params.query_3di[q_idx],
-            self.use_1d.then(|| self.params.query_aa[q_idx]),
-            self.params.w_1d,
-            self.params.w_3di,
-            self.params.scores_3di,
-        );
+        let (lut_3di, lut_1d) = build_row_luts_i8(self.params, q_idx, self.use_1d);
         self.lut_3di = lut_3di;
         self.lut_1d = lut_1d;
         // SAFETY: `neon` is enabled on `aarch64` and `lut_3di`/`lut_1d` are 32-byte arrays.
@@ -2284,13 +2291,7 @@ impl WasmLocalSwSubLoader for WasmJointSubLoader<'_> {
         consts: &mut WasmLocalSwTraceConsts,
     ) -> (i16, i16) {
         use core::arch::wasm32::{v128, v128_load};
-        let (lut_3di, lut_1d) = build_row_luts_i8(
-            self.params.query_3di[q_idx],
-            self.use_1d.then(|| self.params.query_aa[q_idx]),
-            self.params.w_1d,
-            self.params.w_3di,
-            self.params.scores_3di,
-        );
+        let (lut_3di, lut_1d) = build_row_luts_i8(self.params, q_idx, self.use_1d);
         self.lut_3di = lut_3di;
         self.lut_1d = lut_1d;
         // SAFETY: `lut_3di` and `lut_1d` are 32-byte arrays; both 16-byte loads are in-bounds.

@@ -9,10 +9,13 @@ use pvault_3d::metrics::{
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit_into, unpack_residues_5bit_into};
 use pvault_core::search::{
-    AlignerScratch, Joint3DiAlignment, JointDpScore, KarlinAltschulParams, PrefilterScore,
-    Query3DiScorer, QueryKmerScorer, Structural3DiRankKey, align_joint_1d_3di_into_scratch,
-    align_joint_1d_3di_scratch_targets, compute_local_pairwise_karlin_altschul_stats,
-    homolog_centroid_len_bounds, score_joint_1d_3di_scratch_targets, with_tls_aligner_scratch,
+    AlignerScratch, CompositionBiasMode, Joint3DiAlignment, JointDpScore, JointQueryCompBias,
+    JointScoringWeights, KarlinAltschulParams, OwnedJointQueryCompBias, PrefilterScore,
+    Query3DiScorer, QueryKmerScorer, Structural3DiRankKey,
+    align_joint_1d_3di_with_bias_scratch_targets,
+    align_joint_1d_3di_with_scores_and_bias_into_scratch,
+    compute_local_pairwise_karlin_altschul_stats, homolog_centroid_len_bounds,
+    score_joint_1d_3di_with_bias_scratch_targets, with_tls_aligner_scratch,
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
@@ -227,6 +230,7 @@ struct PreparedStructuralQuery<'a> {
     has_real_query_3di: bool,
     w_1d: i32,
     w_3di: i32,
+    query_bias: OwnedJointQueryCompBias,
 }
 
 /// Explicit fail-closed 3D rigid-body superposition outcome shared across `search_3di` and
@@ -655,6 +659,13 @@ pub(crate) fn collect_stage2_3di_candidates_for_msa_aug<S: VaultStorage>(
     if view.chains().is_empty() {
         return Vec::new();
     }
+    let query_bias = OwnedJointQueryCompBias::compute(
+        spec.query_aa,
+        spec.query_3di,
+        1,
+        2,
+        CompositionBiasMode::LocalSlidingWindow20,
+    );
     let prep = PreparedStructuralQuery {
         query_aa: Cow::Borrowed(spec.query_aa),
         query_3di: Cow::Borrowed(spec.query_3di),
@@ -663,6 +674,7 @@ pub(crate) fn collect_stage2_3di_candidates_for_msa_aug<S: VaultStorage>(
         has_real_query_3di: true,
         w_1d: 1,
         w_3di: 2,
+        query_bias,
     };
     let limit = NonZeroU32::new(u32::try_from(spec.stage2_cap).unwrap_or(u32::MAX))
         .unwrap_or(NonZeroU32::MIN);
@@ -924,6 +936,14 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             (false, _) => (0i32, 2i32),
         };
 
+        let query_bias = OwnedJointQueryCompBias::compute(
+            &query_aa,
+            &query_3di,
+            w_1d,
+            w_3di,
+            CompositionBiasMode::LocalSlidingWindow20,
+        );
+
         Ok(Some(PreparedStructuralQuery {
             query_aa,
             query_3di,
@@ -932,6 +952,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             has_real_query_3di,
             w_1d,
             w_3di,
+            query_bias,
         }))
     }
 
@@ -1168,6 +1189,13 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let query_len_u16 = u16::try_from(prep.query_3di.len()).unwrap_or(u16::MAX);
         let db_num_seqs = view.header().num_chains.max(1);
         let ka_params = KarlinAltschulParams::for_joint_weights(prep.w_1d, prep.w_3di);
+        let ka_ctx = Stage2KaCtx {
+            query_len: query_len_u16,
+            db_num_seqs,
+            params: ka_params,
+        };
+        let query_bias = prep.query_bias.as_view();
+        let weights = JointScoringWeights::from_weights(prep.w_1d, prep.w_3di);
 
         let mut scored_candidates: Vec<(usize, JointDpScore, f32, f64)> = candidates
             .into_par_iter()
@@ -1175,23 +1203,17 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 let target_len = chains.get(c_idx)?.span_len;
                 with_tls_aligner_scratch(|scratch| {
                     unpack_candidate_into_scratch(view, p1d_view, c_idx, prep.use_1d, scratch)?;
-                    let dp_score = score_joint_1d_3di_scratch_targets(
+                    let dp_score = score_joint_1d_3di_with_bias_scratch_targets(
                         &prep.query_aa,
                         &prep.query_3di,
-                        prep.w_1d,
-                        prep.w_3di,
+                        weights,
+                        query_bias,
                         scratch,
                     )?;
                     if dp_score.0 <= 0 && has_positive_cutoff {
                         return None;
                     }
-                    let ka = compute_local_pairwise_karlin_altschul_stats(
-                        dp_score.0,
-                        query_len_u16,
-                        target_len,
-                        db_num_seqs,
-                        ka_params,
-                    );
+                    let ka = ka_ctx.compute_stats(dp_score.0, target_len);
                     if params.max_e_value.is_some_and(|max_ev| ka.e_value > max_ev) {
                         return None;
                     }
@@ -1213,11 +1235,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             prep,
             params,
             filter_ctx,
-            ka_ctx: Stage2KaCtx {
-                query_len: query_len_u16,
-                db_num_seqs,
-                params: ka_params,
-            },
+            ka_ctx,
             cap: cap_override
                 .unwrap_or_else(|| compute_stage2_trace_cap(params, prep.query_frame.is_some())),
             has_positive_cutoff,
@@ -1281,11 +1299,11 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 {
                     continue;
                 }
-                let aln = align_joint_1d_3di_scratch_targets(
+                let aln = align_joint_1d_3di_with_bias_scratch_targets(
                     &ctx.prep.query_aa,
                     &ctx.prep.query_3di,
-                    ctx.prep.w_1d,
-                    ctx.prep.w_3di,
+                    JointScoringWeights::from_weights(ctx.prep.w_1d, ctx.prep.w_3di),
+                    ctx.prep.query_bias.as_view(),
                     trace_scratch,
                 );
                 if !stage2_passes_cutoffs(
@@ -1369,6 +1387,11 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let query_len_u16 = u16::try_from(prep.query_3di.len()).unwrap_or(u16::MAX);
         let db_num_seqs = view.header().num_chains.max(1);
         let ka_params = KarlinAltschulParams::for_joint_weights(prep.w_1d, prep.w_3di);
+        let ka_ctx = Stage2KaCtx {
+            query_len: query_len_u16,
+            db_num_seqs,
+            params: ka_params,
+        };
 
         let mut results: Vec<P3dStructuralSearchHitDto> = stage2_hits
             .into_par_iter()
@@ -1386,13 +1409,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                         return Ok(None);
                     };
                     let entry = &chains[c_idx];
-                    let ka = compute_local_pairwise_karlin_altschul_stats(
-                        aln.score,
-                        query_len_u16,
-                        entry.span_len,
-                        db_num_seqs,
-                        ka_params,
-                    );
+                    let ka = ka_ctx.compute_stats(aln.score, entry.span_len);
                     let prov = resolve_chain_dto_provenance(
                         &soa,
                         c_idx,
@@ -1459,11 +1476,36 @@ fn compute_stage2_trace_cap(params: &Structural3DiSearchParams, has_query_frame:
     }
 }
 
+/// Karlin–Altschul search-space context for Stage-2/3 structural homology E-values
+/// (`INV-3DI-EVD-REAL-DECOY-CALIB-3`, `INV-3DI-DB-SEARCH-SPACE-4`).
+///
+/// Retains Foldseek-style pairwise target-length search space `m_eff * n_eff * N_seqs`
+/// (`van Kempen et al., 2024`, Methods Par24): empirical `CalibrationFit` ablation (`570`
+/// queries / `3.7M` different-fold pairs) showed Altschul (2001) database-wide `N_db_eff`
+/// degrades both Stage-2 superfamily ROC1 (`-0.020`) and Class 1/2/3 decoy tail calibration
+/// by removing target-length penalization on long unrelated domains.
 #[derive(Copy, Clone)]
 struct Stage2KaCtx {
     query_len: u16,
     db_num_seqs: u64,
     params: KarlinAltschulParams,
+}
+
+impl Stage2KaCtx {
+    #[inline]
+    fn compute_stats(
+        self,
+        raw_score: i32,
+        target_len: u16,
+    ) -> pvault_core::search::KarlinAltschulStats {
+        compute_local_pairwise_karlin_altschul_stats(
+            raw_score,
+            self.query_len,
+            target_len,
+            self.db_num_seqs,
+            self.params,
+        )
+    }
 }
 
 #[inline]
@@ -1489,13 +1531,7 @@ fn stage2_passes_cutoffs(
         return false;
     }
     if let Some(max_ev) = params.max_e_value {
-        let ka = compute_local_pairwise_karlin_altschul_stats(
-            aln.score,
-            ka_ctx.query_len,
-            span_len,
-            ka_ctx.db_num_seqs,
-            ka_ctx.params,
-        );
+        let ka = ka_ctx.compute_stats(aln.score, span_len);
         if ka.e_value > max_ev {
             return false;
         }
@@ -2172,31 +2208,51 @@ fn align_and_prefilter_direct_candidates<S: VaultStorage>(
         fallback_3di = vec![State3Di::Unknown; query_residues.len()];
         &fallback_3di
     };
+    let owned_bias = OwnedJointQueryCompBias::compute(
+        query_residues,
+        active_query_3di,
+        1,
+        2,
+        CompositionBiasMode::LocalSlidingWindow20,
+    );
+    let full_bias = owned_bias.as_view();
 
     let groups = group_direct_candidates(p3d, view, has_real_3di, candidate_cids);
     let surviving_groups: Vec<SurvivingDirectGroup> = groups
         .into_par_iter()
         .filter_map(|group| {
+            let weights = JointScoringWeights::from_weights(group.w_1d, group.w_3di);
+            let group_bias = JointQueryCompBias {
+                bias_1d: if group.w_1d > 0 {
+                    full_bias.bias_1d
+                } else {
+                    &[]
+                },
+                bias_3di: if group.w_3di > 0 {
+                    full_bias.bias_3di
+                } else {
+                    &[]
+                },
+            };
             let aln = with_tls_aligner_scratch(|scratch| {
-                align_joint_1d_3di_into_scratch(
+                align_joint_1d_3di_with_scores_and_bias_into_scratch(
                     query_residues,
                     active_query_3di,
                     &group.target_aa,
                     &group.target_3di,
-                    group.w_1d,
-                    group.w_3di,
+                    weights,
+                    group_bias,
                     scratch,
                 )
             });
             let lca = aln.alignment.as_ref()?;
             let ka_params = KarlinAltschulParams::for_joint_weights(group.w_1d, group.w_3di);
-            let ka = compute_local_pairwise_karlin_altschul_stats(
-                aln.score,
-                query_len_u16,
-                group.span_len,
+            let ka = Stage2KaCtx {
+                query_len: query_len_u16,
                 db_num_seqs,
-                ka_params,
-            );
+                params: ka_params,
+            }
+            .compute_stats(aln.score, group.span_len);
             if !ka.bit_score.is_finite()
                 || f64::from(ka.bit_score)
                     < min_direct_candidate_bit_score(
@@ -2539,14 +2595,13 @@ mod tests {
         seq_len: u16,
         db_num_seqs: u64,
     ) {
+        let ka_ctx = Stage2KaCtx {
+            query_len: seq_len,
+            db_num_seqs,
+            params: KarlinAltschulParams::JOINT_3DI_1D_GAPPED,
+        };
         for hit in hits {
-            let expected = compute_local_pairwise_karlin_altschul_stats(
-                hit.alignment_score,
-                seq_len,
-                seq_len,
-                db_num_seqs,
-                KarlinAltschulParams::JOINT_3DI_1D_GAPPED,
-            );
+            let expected = ka_ctx.compute_stats(hit.alignment_score, hit.span_len);
             assert!(
                 (hit.e_value - expected.e_value).abs() <= expected.e_value.abs() * 1e-12 + 1e-300,
                 "reported e_value ({}) must match pairwise KA db_num_seqs={} ({})",
@@ -2564,6 +2619,36 @@ mod tests {
     }
 
     #[test]
+    fn stage2_ka_ctx_scales_monotonically_with_target_len_and_db_num_seqs() {
+        let ctx_1x = Stage2KaCtx {
+            query_len: 120,
+            db_num_seqs: 1_000,
+            params: KarlinAltschulParams::JOINT_3DI_1D_GAPPED,
+        };
+        let short_target = ctx_1x.compute_stats(480, 100);
+        let long_target = ctx_1x.compute_stats(480, 1_000);
+        assert!(
+            long_target.e_value > short_target.e_value,
+            "Foldseek pairwise KA must penalize longer unrelated targets: {} <= {}",
+            long_target.e_value,
+            short_target.e_value
+        );
+        assert!((short_target.bit_score - long_target.bit_score).abs() <= 1e-6);
+
+        let ctx_10x = Stage2KaCtx {
+            query_len: 120,
+            db_num_seqs: 10_000,
+            params: KarlinAltschulParams::JOINT_3DI_1D_GAPPED,
+        };
+        let scaled = ctx_10x.compute_stats(480, 150);
+        let base = ctx_1x.compute_stats(480, 150);
+        assert!(
+            ((scaled.e_value / base.e_value) - 10.0).abs() < 1e-9,
+            "pairwise KA must scale linearly with db_num_seqs"
+        );
+    }
+
+    #[test]
     fn direct_candidate_dedup_preserves_exact_order_and_mode_parity() -> anyhow::Result<()> {
         let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
         let seq_res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
@@ -2576,7 +2661,9 @@ mod tests {
         let strand_frame = AnchoredTorsionFrame::from_cartesian(&seq_res, &strand_atoms, None)?;
         let helix_3di = extract_3di_sequence(&helix_atoms);
         let mut perturbed_3di = helix_3di.clone();
-        for s in perturbed_3di.iter_mut().step_by(5) {
+        // Flip every 8th 3Di state (8/60 mismatches) so c1 stays structurally distinct from c0/c2
+        // while remaining above `min_direct_candidate_bit_score` under calibrated real-decoy EVD.
+        for s in perturbed_3di.iter_mut().step_by(8) {
             *s = if *s == State3Di::S0 {
                 State3Di::S10
             } else {
@@ -2705,6 +2792,16 @@ mod tests {
         );
     }
 
+    fn synth_helix_frame_and_3di(
+        seq: &[Residue],
+    ) -> anyhow::Result<(AnchoredTorsionFrame, Vec<State3Di>)> {
+        let angles = vec![(-57.0_f32.to_radians(), -47.0_f32.to_radians(), PI); seq.len()];
+        let atoms = synthesize_ideal_backbone(seq, &angles);
+        let frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None)?;
+        let states = extract_3di_sequence(&atoms);
+        Ok((frame, states))
+    }
+
     #[test]
     fn stage2_dedup_precheck_admits_fallback_chain_when_first_fails_cutoff_and_skips_after_pass()
     -> anyhow::Result<()> {
@@ -2713,27 +2810,12 @@ mod tests {
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
         let n = query_seq.len();
-        let helix_angles = vec![
-            (
-                -57.0_f32.to_radians(),
-                -47.0_f32.to_radians(),
-                std::f32::consts::PI
-            );
-            n
-        ];
-        let helix_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&query_seq, &helix_angles);
-        let helix_frame =
-            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&query_seq, &helix_atoms, None)?;
-        let helix_3di = pvault_3d::state3di::extract_3di_sequence(&helix_atoms);
+        let (helix_frame, helix_3di) = synth_helix_frame_and_3di(&query_seq)?;
 
         // Short fragment (16 aa < 50% query coverage of 50 aa) of the SAME protein `P04637`,
         // followed by two full-length 50-aa chains of `P04637`.
         let short_seq = query_seq[..16].to_vec();
-        let short_atoms =
-            pvault_3d::nerf::synthesize_ideal_backbone(&short_seq, &helix_angles[..16]);
-        let short_frame =
-            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&short_seq, &short_atoms, None)?;
-        let short_3di = pvault_3d::state3di::extract_3di_sequence(&short_atoms);
+        let (short_frame, short_3di) = synth_helix_frame_and_3di(&short_seq)?;
 
         let dir = tempfile::tempdir()?;
         let p3d_path = dir.path().join("stage2_dedup_precheck.p3d");
@@ -2745,25 +2827,27 @@ mod tests {
             short_3di,
             short_frame,
         )?)?;
-        writer.add_chain(make_stage3_test_chain(
-            "1BBB_A",
-            "P04637",
-            query_seq.clone(),
-            helix_3di.clone(),
-            helix_frame.clone(),
-        )?)?;
-        writer.add_chain(make_stage3_test_chain(
-            "1CCC_A",
-            "P04637",
-            query_seq.clone(),
-            helix_3di.clone(),
-            helix_frame,
-        )?)?;
+        for acc in ["1BBB_A", "1CCC_A"] {
+            writer.add_chain(make_stage3_test_chain(
+                acc,
+                "P04637",
+                query_seq.clone(),
+                helix_3di.clone(),
+                helix_frame.clone(),
+            )?)?;
+        }
         writer.finish(&p3d_path)?;
 
         let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
         let view = p3d.index_view();
         let p1d_view = p3d.companion_p1d().index_view();
+        let query_bias = OwnedJointQueryCompBias::compute(
+            &query_seq,
+            &helix_3di,
+            1,
+            2,
+            CompositionBiasMode::LocalSlidingWindow20,
+        );
         let prep = PreparedStructuralQuery {
             query_aa: Cow::Borrowed(&query_seq),
             query_3di: Cow::Borrowed(&helix_3di),
@@ -2772,6 +2856,7 @@ mod tests {
             has_real_query_3di: true,
             w_1d: 1,
             w_3di: 2,
+            query_bias,
         };
         let params = Structural3DiSearchParams {
             min_pct_id: 0,

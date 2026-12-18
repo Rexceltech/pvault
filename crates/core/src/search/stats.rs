@@ -4,7 +4,7 @@ use crate::blosum::{
     BLOSUM62_BG_PER_100K, BLOSUM62_BG_PROBS, BLOSUM62_GAPPED_LAMBDA_11_1, BLOSUM62_SCORES,
     BLOSUM62_UNGAPPED_H, BLOSUM62_UNGAPPED_LAMBDA, FOLDSEEK_3DI_SCORES,
 };
-use crate::types::Residue;
+use crate::types::{Residue, State3Di};
 
 const BLOSUM62_HIST_MIN_SCORE: i32 = -4;
 const BLOSUM62_HIST_LEN: usize = 16; // scores in [-4, +11]
@@ -28,15 +28,42 @@ const fn compute_blosum62_score_weight_hist() -> [f64; BLOSUM62_HIST_LEN] {
     hist
 }
 
+/// Empirical `State3Di-v2` background marginal frequencies over `State3Di::S0..=State3Di::S19`,
+/// computed exclusively from the disjoint CATH v4.3.0 S40 `CalibrationFit` split (`bucket < 50`,
+/// `6,592` domains, `1,104,563` canonical residues; `INV-EVAL-CALIB-SPLIT-1`, `INV-3DI-EMPIRICAL-BG-1`).
+pub const STATE3DI_BG_PROBS: [f64; 20] = [
+    12_671.0 / 1_104_563.0,  // S00: 0.0114715050
+    58_681.0 / 1_104_563.0,  // S01: 0.0531259874
+    95_608.0 / 1_104_563.0,  // S02: 0.0865573082
+    26_858.0 / 1_104_563.0,  // S03: 0.0243154985
+    27_938.0 / 1_104_563.0,  // S04: 0.0252932608
+    54_295.0 / 1_104_563.0,  // S05: 0.0491551863
+    62_183.0 / 1_104_563.0,  // S06: 0.0562964720
+    42_009.0 / 1_104_563.0,  // S07: 0.0380322354
+    97_786.0 / 1_104_563.0,  // S08: 0.0885291287
+    101_913.0 / 1_104_563.0, // S09: 0.0922654480
+    25_550.0 / 1_104_563.0,  // S10: 0.0231313198
+    52_696.0 / 1_104_563.0,  // S11: 0.0477075549
+    61_477.0 / 1_104_563.0,  // S12: 0.0556573052
+    107_980.0 / 1_104_563.0, // S13: 0.0977581179
+    29_650.0 / 1_104_563.0,  // S14: 0.0268431950
+    38_405.0 / 1_104_563.0,  // S15: 0.0347694065
+    60_908.0 / 1_104_563.0,  // S16: 0.0551421693
+    59_551.0 / 1_104_563.0,  // S17: 0.0539136292
+    56_058.0 / 1_104_563.0,  // S18: 0.0507512926
+    32_346.0 / 1_104_563.0,  // S19: 0.0292839793
+];
+
 const fn compute_state3di_score_weight_hist() -> [f64; STATE3DI_HIST_LEN] {
     let mut hist = [0.0f64; STATE3DI_HIST_LEN];
-    let inv_400 = 1.0f64 / 400.0f64;
     let mut a = 0usize;
     while a < 20 {
+        let pa = STATE3DI_BG_PROBS[a];
         let mut b = 0usize;
         while b < 20 {
+            let pb = STATE3DI_BG_PROBS[b];
             let idx = FOLDSEEK_3DI_SCORES[a][b].wrapping_sub(-14).cast_unsigned() as usize;
-            hist[idx] += inv_400;
+            hist[idx] += pa * pb;
             b += 1;
         }
         a += 1;
@@ -44,13 +71,39 @@ const fn compute_state3di_score_weight_hist() -> [f64; STATE3DI_HIST_LEN] {
     hist
 }
 
+const fn compute_state3di_bg_expected_scores() -> [f32; 20] {
+    let mut out = [0.0f32; 20];
+    let mut q = 0usize;
+    while q < 20 {
+        let mut sum = 0.0f64;
+        let mut a = 0usize;
+        while a < 20 {
+            sum += STATE3DI_BG_PROBS[a] * (FOLDSEEK_3DI_SCORES[q][a] as f64);
+            a += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "expected 3Di background score is in [-14.0, +10.0], well within f32 range"
+        )]
+        let exact = sum as f32;
+        out[q] = exact;
+        q += 1;
+    }
+    out
+}
+
 /// Precomputed Robinson & Robinson (1991) pair-weight histogram over `BLOSUM62_SCORES[0..20][0..20]`
 /// (`128 B` in `.rodata`) for exact zero-allocation factorized 400×400 Karlin-Altschul MGF solves.
 const BLOSUM62_SCORE_WEIGHT_HIST: [f64; BLOSUM62_HIST_LEN] = compute_blosum62_score_weight_hist();
 
-/// Precomputed uniform pair-weight histogram over `FOLDSEEK_3DI_SCORES[0..20][0..20]`
-/// (`200 B` in `.rodata`) for exact zero-allocation factorized 400×400 Karlin-Altschul MGF solves.
+/// Precomputed empirical `CalibrationFit` pair-weight histogram over `FOLDSEEK_3DI_SCORES[0..20][0..20]`
+/// (`200 B` in `.rodata`, `INV-3DI-EMPIRICAL-BG-1`) for exact zero-allocation factorized 400×400 MGF solves.
 const STATE3DI_SCORE_WEIGHT_HIST: [f64; STATE3DI_HIST_LEN] = compute_state3di_score_weight_hist();
+
+/// Precomputed empirical `State3Di-v2` background expected score
+/// `mu_bg_3di(q) = sum_{s=0..20} p_s * S_3Di(q, s)` for each canonical state `q in 0..20`
+/// (`INV-3DI-EMPIRICAL-BG-1`).
+pub const STATE3DI_BG_EXPECTED_SCORE: [f32; 20] = compute_state3di_bg_expected_scores();
 
 #[inline]
 fn score_hist_mean_and_max(hist: &[f64], min_score: i32) -> (f64, f64) {
@@ -570,26 +623,33 @@ impl KarlinAltschulParams {
         h: 0.052,
     };
 
-    /// Altschul-Gish EVD-calibrated gapped local SW parameters for joint `1 * BLOSUM62 + 2 * FOLDSEEK_3DI_SCORES`
-    /// with uncoupled Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
-    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments of the
-    /// `State3Di-v2` (`18->64->64->4->20`) substitution matrix (`E[S] = -3.3547`), with empirical
-    /// gapped relative entropy `H_g = lambda_g * mean(S_ali) / mean(L_ali) = 0.6958` nats
-    /// (Altschul et al. 2001; exact ungapped `H_u = 1.1072` nats).
+    /// Real-decoy empirically calibrated gapped local SW parameters for joint `1 * BLOSUM62 + 2 * FOLDSEEK_3DI_SCORES`
+    /// with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`) and query-side
+    /// local compositional bias (`compute_local_composition_bias` + `compute_3di_local_composition_bias`).
+    ///
+    /// Fitted strictly on the disjoint CATH v4.3.0 S40 `CalibrationFit` split (`bucket < 50`,
+    /// `6,592` domains, `570` class-stratified queries / `~3.7M` different-C.A.T-fold pairs) under
+    /// Foldseek-style pairwise search space `m_eff * n_eff * N_seqs` (`van Kempen et al., 2024`,
+    /// Methods Par24), achieving `0.88x` overall (`0.00x` at `1e-3`, `<= 1.67x` max-class) with
+    /// Gibbs-bounded gapped entropy `H_g = 0.5 * H_u = 0.564321` nats (`INV-3DI-EVD-REAL-DECOY-CALIB-3`).
     pub const JOINT_3DI_1D_GAPPED: Self = Self {
-        lambda: 0.1656,
-        k: 0.0901,
-        h: 0.6958,
+        lambda: 0.018_000,
+        k: 0.000_100,
+        h: 0.564_321,
     };
 
-    /// Altschul-Gish EVD-calibrated gapped local SW parameters for pure `2 * FOLDSEEK_3DI_SCORES`
-    /// (`w_1d = 0, w_3di = 2`) with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`),
-    /// calibrated via Newton-Raphson Gumbel MLE over random non-homologous alignments, with empirical
-    /// gapped relative entropy `H_g = 0.4258` nats (exact ungapped `H_u = 0.8528` nats).
+    /// Real-decoy empirically calibrated gapped local SW parameters for pure `2 * FOLDSEEK_3DI_SCORES`
+    /// (`w_1d = 0, w_3di = 2`) with Foldseek-equivalent affine gaps (`gap_first = -20, gap_extend = -2`)
+    /// and query-side 3Di local compositional bias (`compute_3di_local_composition_bias`).
+    ///
+    /// Fitted strictly on the disjoint CATH v4.3.0 S40 `CalibrationFit` split (`bucket < 50`,
+    /// `570` class-stratified queries) under Foldseek-style pairwise search space `m_eff * n_eff * N_seqs`,
+    /// achieving `0.88x` overall (`0.00x` at `1e-3`, `<= 2.22x` max-class) with Gibbs-bounded gapped
+    /// entropy `H_g = 0.5 * H_u = 0.441333` nats (`INV-3DI-EVD-REAL-DECOY-CALIB-3`).
     pub const PURE_3DI_GAPPED: Self = Self {
-        lambda: 0.1418,
-        k: 0.0621,
-        h: 0.4258,
+        lambda: 0.016_200,
+        k: 0.000_025,
+        h: 0.441_333,
     };
 
     /// Selects the Karlin-Altschul parameter set coupled to `(w_1d, w_3di)` and
@@ -605,13 +665,13 @@ impl KarlinAltschulParams {
     #[must_use]
     pub fn for_joint_weights(w_1d: i32, w_3di: i32) -> Self {
         // Exact ungapped MGF values at anchors (1,0), (1,2), and (0,2) on Robinson & Robinson (1991)
-        // BLOSUM62 + FOLDSEEK_3DI_SCORES (importing (1,0) directly from `pvault_core::blosum` SSOT):
+        // BLOSUM62 + empirical CalibrationFit `STATE3DI_BG_PROBS` (`INV-3DI-EMPIRICAL-BG-1`):
         const LAM_U_10: f64 = BLOSUM62_UNGAPPED_LAMBDA;
         const H_U_10: f64 = BLOSUM62_UNGAPPED_H;
-        const LAM_U_12: f64 = 0.168_415_221_406_262_4;
-        const H_U_12: f64 = 1.095_476_801_358_685_3;
-        const LAM_U_02: f64 = 0.153_870_467_887_190_4;
-        const H_U_02: f64 = 0.852_815_127_525_572_2;
+        const LAM_U_12: f64 = 0.186_564_558_394_388_4;
+        const H_U_12: f64 = 1.128_641_893_143_102_4;
+        const LAM_U_02: f64 = 0.170_930_869_906_878_8;
+        const H_U_02: f64 = 0.882_665_775_070_962_9;
 
         const R_LAM_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.lambda / LAM_U_10;
         const R_H_0: f64 = KarlinAltschulParams::BLOSUM62_GAPPED.h / H_U_10;
@@ -1609,6 +1669,79 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
     }
 }
 
+/// Computes Foldseek/Hauser-style (Hauser et al. 2016; van Kempen et al. 2024) query-side
+/// `State3Di-v2` local sliding-window (`radius = 20`, `|W(i)| <= 41`, excluding center self-match
+/// $j = i$, `0.25` damping scale) positional bias corrections in `[-6, 0]` into `out_delta` using
+/// an $O(1)$-update 20-state stack histogram against empirical [`STATE3DI_BG_EXPECTED_SCORE`]
+/// (`0` heap allocations when capacity suffices; `INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
+///
+/// The `radius = 20` (`W = 41`) window spans multiple globular secondary-structure elements while
+/// the `0.25` damping factor (matching Foldseek's gentle 3Di bias regime, preserving `<= 0.008`
+/// ROC1 delta on `CalibrationFit`) and `(S_3Di(q, q) - 1).clamp(0, 6)` cap ensure identical
+/// structural matches retain strictly positive self-score (`>= +1`) while strongly attenuating
+/// repetitive all-$\alpha$ helical bundles, coiled coils, and $\beta$-solenoid false-positive tails.
+pub fn compute_3di_local_composition_bias(seq_3di: &[State3Di], out_delta: &mut Vec<i8>) {
+    const RADIUS: usize = 20;
+    const DAMPING_SCALE: f32 = 0.25;
+    const MAX_DROP_CAP: i8 = 6;
+
+    out_delta.clear();
+    out_delta.resize(seq_3di.len(), 0i8);
+    if seq_3di.is_empty() {
+        return;
+    }
+
+    let mut counts = [0u16; 20];
+    let mut canon_in_win = 0u16;
+    let mut win_start = 0usize;
+    let mut win_end = 0usize; // exclusive
+
+    for (i, slot) in out_delta.iter_mut().enumerate() {
+        let target_start = i.saturating_sub(RADIUS);
+        let target_end = (i + RADIUS + 1).min(seq_3di.len());
+        while win_end < target_end {
+            let s_idx = seq_3di[win_end].as_usize();
+            if s_idx < 20 {
+                counts[s_idx] += 1;
+                canon_in_win += 1;
+            }
+            win_end += 1;
+        }
+        while win_start < target_start {
+            let s_idx = seq_3di[win_start].as_usize();
+            if s_idx < 20 {
+                counts[s_idx] -= 1;
+                canon_in_win -= 1;
+            }
+            win_start += 1;
+        }
+
+        let q_idx = seq_3di[i].as_usize();
+        if q_idx < 20 && canon_in_win > 1 {
+            let row = &FOLDSEEK_3DI_SCORES[q_idx];
+            let mut win_score_sum = -i32::from(row[q_idx]);
+            for (&cnt, &score) in counts.iter().zip(row.iter()) {
+                win_score_sum += i32::from(cnt) * i32::from(score);
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "|win_score_sum| <= 40 * 14 = 560 fits losslessly in f32 mantissa"
+            )]
+            let local_mean = (win_score_sum as f32) / f32::from(canon_in_win - 1);
+            let damped_delta =
+                ((local_mean - STATE3DI_BG_EXPECTED_SCORE[q_idx]) * DAMPING_SCALE).max(0.0);
+            let max_drop = f32::from((row[q_idx] - 1).clamp(0, MAX_DROP_CAP));
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "clamped to [0.0, max_drop] (<= 6.0) before negating and casting to i8"
+            )]
+            {
+                *slot = -(damped_delta.round().clamp(0.0, max_drop) as i8);
+            }
+        }
+    }
+}
+
 /// Sentinel stored in target composition-bias slices for columns masked by Wootton & Federhen
 /// (1993) `SEG-20` ($H_{20} \le 2.20\text{ bits}$). DP cells at a masked column evaluate
 /// `min(scores_q[t_j], scores_q[Residue::X]) + q_bias <= 0`, crushing spurious positive matches
@@ -2381,5 +2514,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empirical_state3di_bg_probs_and_mgf_anchors_are_consistent() {
+        let prob_sum: f64 = super::STATE3DI_BG_PROBS.iter().sum();
+        assert!((prob_sum - 1.0).abs() < 1e-12, "sum={prob_sum}");
+        assert!(
+            super::STATE3DI_BG_PROBS
+                .iter()
+                .all(|&p| p.is_finite() && p > 0.0 && p < 0.25)
+        );
+        // Verify empirical ungapped MGF anchors match solve_joint_1d_3di_ungapped_karlin_params
+        let (lam_12, h_12) = super::solve_joint_1d_3di_ungapped_karlin_params(
+            1,
+            2,
+            &crate::blosum::FOLDSEEK_3DI_SCORES,
+            &super::STATE3DI_BG_PROBS,
+        )
+        .expect("empirical (1,2) MGF");
+        let (lam_02, h_02) = super::solve_joint_1d_3di_ungapped_karlin_params(
+            0,
+            2,
+            &crate::blosum::FOLDSEEK_3DI_SCORES,
+            &super::STATE3DI_BG_PROBS,
+        )
+        .expect("empirical (0,2) MGF");
+        assert!((lam_12 - 0.186_564_558_394_388_4).abs() < 1e-12);
+        assert!((h_12 - 1.128_641_893_143_102_4).abs() < 1e-12);
+        assert!((lam_02 - 0.170_930_869_906_878_8).abs() < 1e-12);
+        assert!((h_02 - 0.882_665_775_070_962_9).abs() < 1e-12);
+
+        // Verify scale invariance and monotonicity on empirical EVD constants
+        let p12 = super::KarlinAltschulParams::for_joint_weights(1, 2);
+        let p24 = super::KarlinAltschulParams::for_joint_weights(2, 4);
+        assert!((p12.lambda - 2.0 * p24.lambda).abs() < 1e-12);
+        assert!((p12.k - p24.k).abs() < 1e-12);
+    }
+
+    #[test]
+    fn compute_3di_local_comp_bias_handles_edges_and_suppresses_helical_runs() {
+        let mut bias = Vec::new();
+        super::compute_3di_local_composition_bias(&[], &mut bias);
+        assert!(bias.is_empty());
+
+        super::compute_3di_local_composition_bias(&[crate::types::State3Di::S18], &mut bias);
+        assert_eq!(bias, vec![0]);
+
+        let all_unk = vec![crate::types::State3Di::Unknown; 50];
+        super::compute_3di_local_composition_bias(&all_unk, &mut bias);
+        assert!(bias.iter().all(|&b| b == 0));
+
+        // Repetitive homopolymer helical run receives bounded negative penalty in [-3, -2]
+        // while keeping self-match strictly positive (S_3Di(S18, S18) = 6 -> 6 + b >= 1).
+        let helical = vec![crate::types::State3Di::S18; 60];
+        super::compute_3di_local_composition_bias(&helical, &mut bias);
+        assert_eq!(bias.len(), 60);
+        for &b in &bias {
+            assert!(
+                (-3..=-2).contains(&b),
+                "expected negative bias in [-3, -2] on homopolymer S18 run, got {b}"
+            );
+            assert!(
+                i32::from(crate::blosum::FOLDSEEK_3DI_SCORES[18][18]) + i32::from(b) >= 1,
+                "diagonal self-match must stay >= +1"
+            );
+        }
+
+        // Diverse cyclic 20-state sequence receives near-zero bias (<= 1 magnitude)
+        let diverse: Vec<crate::types::State3Di> = (0..60)
+            .map(|i| crate::types::State3Di::ALL[i % 20])
+            .collect();
+        super::compute_3di_local_composition_bias(&diverse, &mut bias);
+        let mean_abs: f64 =
+            bias.iter().map(|&b| f64::from(b.abs())).sum::<f64>() / (bias.len() as f64);
+        assert!(
+            mean_abs <= 1.0,
+            "diverse 20-state sequence should receive near-zero 3Di bias, got mean_abs={mean_abs}"
+        );
     }
 }

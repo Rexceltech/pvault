@@ -7,6 +7,9 @@ use super::{
     pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
+use crate::search::stats::{
+    CompositionBiasMode, compute_3di_local_composition_bias, compute_local_composition_bias,
+};
 use crate::simd::{
     JointLocalSwScratch, JointLocalSwSimdParams, score_local_sw_joint_1d_3di_simd, select_max_i32,
     try_fill_local_sw_joint_trace_simd,
@@ -114,6 +117,66 @@ impl JointScoringWeights<'_> {
     }
 }
 
+/// Borrowed per-query-row local compositional bias slices for joint `1D + 3Di` Local SW
+/// (`INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct JointQueryCompBias<'a> {
+    pub bias_1d: &'a [i8],
+    pub bias_3di: &'a [i8],
+}
+
+impl JointQueryCompBias<'static> {
+    /// Zero-bias sentinel (disables query-side 1D and 3Di compositional bias).
+    pub const NONE: Self = Self {
+        bias_1d: &[],
+        bias_3di: &[],
+    };
+}
+
+/// Owned per-query local compositional bias buffers hoisted once per query outside per-candidate
+/// Rayon DP loops (`INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedJointQueryCompBias {
+    bias_1d: Vec<i8>,
+    bias_3di: Vec<i8>,
+}
+
+impl OwnedJointQueryCompBias {
+    /// Precomputes query-side 1D and 3Di local compositional bias vectors for `(query_aa, query_3di)`
+    /// under `(w_1d, w_3di)` and `mode`.
+    #[must_use]
+    pub fn compute(
+        query_aa: &[Residue],
+        query_3di: &[State3Di],
+        w_1d: i32,
+        w_3di: i32,
+        mode: CompositionBiasMode,
+    ) -> Self {
+        if mode == CompositionBiasMode::Disabled {
+            return Self::default();
+        }
+        let mut bias_1d = Vec::new();
+        if w_1d != 0 && !query_aa.is_empty() {
+            compute_local_composition_bias(query_aa, &mut bias_1d);
+        }
+        let mut bias_3di = Vec::new();
+        if w_3di != 0 && !query_3di.is_empty() {
+            compute_3di_local_composition_bias(query_3di, &mut bias_3di);
+        }
+        Self { bias_1d, bias_3di }
+    }
+
+    /// Borrows this hoisted bias pair as a lightweight [`JointQueryCompBias`].
+    #[inline]
+    #[must_use]
+    pub fn as_view(&self) -> JointQueryCompBias<'_> {
+        JointQueryCompBias {
+            bias_1d: &self.bias_1d,
+            bias_3di: &self.bias_3di,
+        }
+    }
+}
+
 /// Bounded target sequence slices (`0..len`) for a joint 1D+3Di DP evaluation.
 #[derive(Copy, Clone)]
 struct JointTargetSlice<'a> {
@@ -132,17 +195,32 @@ struct JointRowScoringLut {
 
 impl JointRowScoringLut {
     #[inline]
-    fn new(q_aa: Option<Residue>, q_3di: State3Di, weights: JointScoringWeights<'_>) -> Self {
+    fn new(
+        q_aa: Option<Residue>,
+        q_3di: State3Di,
+        q_bias_1d: i8,
+        q_bias_3di: i8,
+        weights: JointScoringWeights<'_>,
+    ) -> Self {
         let scores_3di_q = &weights.scores_3di[q_3di.as_usize()];
+        let b3 = i32::from(q_bias_3di);
         let mut scores_3di_lut = [0i32; 21];
         for (st_idx, slot) in scores_3di_lut.iter_mut().enumerate() {
-            *slot = i32::from(scores_3di_q[st_idx]).saturating_mul(weights.w_3di);
+            let biased = if st_idx < 20 {
+                i32::from(scores_3di_q[st_idx]).saturating_add(b3)
+            } else {
+                i32::from(scores_3di_q[st_idx])
+            };
+            *slot = biased.saturating_mul(weights.w_3di);
         }
+        let b1 = i32::from(q_bias_1d);
         let scores_1d_lut = q_aa.map(|aa| {
             let s1d = &BLOSUM62_SCORES[aa.as_usize()];
             let mut lut = [0i32; Residue::COUNT];
             for (aa_idx, slot) in lut.iter_mut().enumerate() {
-                *slot = i32::from(s1d[aa_idx]).saturating_mul(weights.w_1d);
+                *slot = i32::from(s1d[aa_idx])
+                    .saturating_add(b1)
+                    .saturating_mul(weights.w_1d);
             }
             lut
         });
@@ -209,6 +287,29 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
     weights: JointScoringWeights<'_>,
     scratch: &mut AlignerScratch,
 ) -> Option<JointDpScore> {
+    score_joint_1d_3di_with_scores_and_bias_into_scratch(
+        query_aa,
+        query_3di,
+        target_aa,
+        target_3di,
+        weights,
+        JointQueryCompBias::NONE,
+        scratch,
+    )
+}
+
+/// Computes the exact Local Smith-Waterman score using explicit [`JointScoringWeights`] and
+/// hoisted per-query [`JointQueryCompBias`] (`INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
+#[must_use]
+pub fn score_joint_1d_3di_with_scores_and_bias_into_scratch(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    weights: JointScoringWeights<'_>,
+    query_bias: JointQueryCompBias<'_>,
+    scratch: &mut AlignerScratch,
+) -> Option<JointDpScore> {
     let query_len = query_3di.len().min(usize::from(u16::MAX));
     let target_len = target_3di.len().min(usize::from(u16::MAX));
     if query_len == 0 || target_len == 0 {
@@ -226,6 +327,8 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         scores_3di: weights.scores_3di,
         gap_first: gaps.gap_first,
         gap_extend: gaps.gap_extend,
+        query_1d_bias: query_bias.bias_1d,
+        query_3di_bias: query_bias.bias_3di,
     };
     let mut simd_scratch = JointLocalSwScratch {
         h_row_i16: &mut scratch.h_row_i16,
@@ -237,6 +340,32 @@ pub fn score_joint_1d_3di_with_scores_into_scratch(
         &simd_params,
         &mut simd_scratch,
     )))
+}
+
+/// Scores `(query_aa, query_3di)` against `(scratch.target_aa, scratch.target_3di)` using
+/// hoisted per-query [`JointQueryCompBias`] without cloning or reallocating.
+#[must_use]
+pub fn score_joint_1d_3di_with_bias_scratch_targets(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    weights: JointScoringWeights<'_>,
+    query_bias: JointQueryCompBias<'_>,
+    scratch: &mut AlignerScratch,
+) -> Option<JointDpScore> {
+    let target_aa = core::mem::take(&mut scratch.target_aa);
+    let target_3di = core::mem::take(&mut scratch.target_3di);
+    let res = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+        query_aa,
+        query_3di,
+        &target_aa,
+        &target_3di,
+        weights,
+        query_bias,
+        scratch,
+    );
+    scratch.target_aa = target_aa;
+    scratch.target_3di = target_3di;
+    res
 }
 
 /// Scores `(query_aa, query_3di)` against the unpacked target sequences stored in
@@ -284,6 +413,32 @@ pub fn align_joint_1d_3di_scratch_targets(
         &target_3di,
         w_1d,
         w_3di,
+        scratch,
+    );
+    scratch.target_aa = target_aa;
+    scratch.target_3di = target_3di;
+    res
+}
+
+/// Aligns `(query_aa, query_3di)` against `(scratch.target_aa, scratch.target_3di)` using
+/// hoisted per-query [`JointQueryCompBias`] without cloning or reallocating.
+#[must_use]
+pub fn align_joint_1d_3di_with_bias_scratch_targets(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    weights: JointScoringWeights<'_>,
+    query_bias: JointQueryCompBias<'_>,
+    scratch: &mut AlignerScratch,
+) -> Joint3DiAlignment {
+    let target_aa = core::mem::take(&mut scratch.target_aa);
+    let target_3di = core::mem::take(&mut scratch.target_3di);
+    let res = align_joint_1d_3di_with_scores_and_bias_into_scratch(
+        query_aa,
+        query_3di,
+        &target_aa,
+        &target_3di,
+        weights,
+        query_bias,
         scratch,
     );
     scratch.target_aa = target_aa;
@@ -339,6 +494,29 @@ pub fn align_joint_1d_3di_with_scores_into_scratch(
     weights: JointScoringWeights<'_>,
     scratch: &mut AlignerScratch,
 ) -> Joint3DiAlignment {
+    align_joint_1d_3di_with_scores_and_bias_into_scratch(
+        query_aa,
+        query_3di,
+        target_aa,
+        target_3di,
+        weights,
+        JointQueryCompBias::NONE,
+        scratch,
+    )
+}
+
+/// Aligns `(query_aa, query_3di)` against `(target_aa, target_3di)` using explicit
+/// [`JointScoringWeights`] and hoisted per-query [`JointQueryCompBias`] (`INV-3DI-LOCAL-COMP-BIAS-SIMD-2`).
+#[must_use]
+pub fn align_joint_1d_3di_with_scores_and_bias_into_scratch(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    weights: JointScoringWeights<'_>,
+    query_bias: JointQueryCompBias<'_>,
+    scratch: &mut AlignerScratch,
+) -> Joint3DiAlignment {
     let query_len = query_3di.len().min(usize::from(u16::MAX));
     let target_len = target_3di.len().min(usize::from(u16::MAX));
     if query_len == 0 || target_len == 0 {
@@ -354,9 +532,16 @@ pub fn align_joint_1d_3di_with_scores_into_scratch(
         len: target_len,
     };
 
-    let peak = fill_joint_local_sw_trace(
-        query_aa, query_3di, query_len, target, use_1d, weights, scratch,
-    );
+    let trace_spec = JointTraceFillSpec {
+        query_aa,
+        query_3di,
+        query_len,
+        target,
+        use_1d,
+        weights,
+        query_bias,
+    };
+    let peak = fill_joint_local_sw_trace(&trace_spec, scratch);
     if peak.score <= 0 || peak.best_i == 0 || peak.best_j == 0 {
         return empty_joint_alignment();
     }
@@ -526,27 +711,34 @@ pub(super) fn build_joint_local_cigar_alignment(
     })
 }
 
-fn fill_joint_local_sw_trace(
-    query_aa: &[Residue],
-    query_3di: &[State3Di],
+struct JointTraceFillSpec<'a> {
+    query_aa: &'a [Residue],
+    query_3di: &'a [State3Di],
     query_len: usize,
-    target: JointTargetSlice<'_>,
+    target: JointTargetSlice<'a>,
     use_1d: bool,
-    weights: JointScoringWeights<'_>,
+    weights: JointScoringWeights<'a>,
+    query_bias: JointQueryCompBias<'a>,
+}
+
+fn fill_joint_local_sw_trace(
+    spec: &JointTraceFillSpec<'_>,
     scratch: &mut AlignerScratch,
 ) -> LocalSwPeak {
-    let target_len = target.len;
-    let gaps = weights.gaps();
+    let target_len = spec.target.len;
+    let gaps = spec.weights.gaps();
     let simd_params = JointLocalSwSimdParams {
-        query_aa,
-        query_3di: &query_3di[..query_len],
-        target_aa: target.aa,
-        target_3di: &target.states_3di[..target_len],
-        w_1d: weights.w_1d,
-        w_3di: weights.w_3di,
-        scores_3di: weights.scores_3di,
+        query_aa: spec.query_aa,
+        query_3di: &spec.query_3di[..spec.query_len],
+        target_aa: spec.target.aa,
+        target_3di: &spec.target.states_3di[..target_len],
+        w_1d: spec.weights.w_1d,
+        w_3di: spec.weights.w_3di,
+        scores_3di: spec.weights.scores_3di,
         gap_first: gaps.gap_first,
         gap_extend: gaps.gap_extend,
+        query_1d_bias: spec.query_bias.bias_1d,
+        query_3di_bias: spec.query_bias.bias_3di,
     };
     if let Some(p) = try_fill_local_sw_joint_trace_simd(
         &simd_params,
@@ -561,24 +753,17 @@ fn fill_joint_local_sw_trace(
         };
     }
 
-    fill_joint_local_sw_trace_scalar(
-        query_aa, query_3di, query_len, target, use_1d, weights, scratch,
-    )
+    fill_joint_local_sw_trace_scalar(spec, scratch)
 }
 
 fn fill_joint_local_sw_trace_scalar(
-    query_aa: &[Residue],
-    query_3di: &[State3Di],
-    query_len: usize,
-    target: JointTargetSlice<'_>,
-    use_1d: bool,
-    weights: JointScoringWeights<'_>,
+    spec: &JointTraceFillSpec<'_>,
     scratch: &mut AlignerScratch,
 ) -> LocalSwPeak {
-    let target_len = target.len;
-    let gaps = weights.gaps();
+    let target_len = spec.target.len;
+    let gaps = spec.weights.gaps();
     let stride = target_len + 1;
-    let trace_len = (query_len + 1) * stride;
+    let trace_len = (spec.query_len + 1) * stride;
     let non_pos_gaps = gaps.gap_first < 0 && gaps.gap_extend <= 0;
     let init_f = if non_pos_gaps { 0 } else { NEG_INF };
 
@@ -596,18 +781,29 @@ fn fill_joint_local_sw_trace_scalar(
     trace[..stride].fill(TRACE_PRED_STOP);
 
     let mut peak = LocalSwPeak::default();
-    for q_idx in 1..=query_len {
+    for q_idx in 1..=spec.query_len {
+        let q0 = q_idx - 1;
         let row_lut = JointRowScoringLut::new(
-            use_1d.then(|| query_aa[q_idx - 1]),
-            query_3di[q_idx - 1],
-            weights,
+            spec.use_1d.then(|| spec.query_aa[q0]),
+            spec.query_3di[q0],
+            spec.query_bias.bias_1d.get(q0).copied().unwrap_or(0),
+            spec.query_bias.bias_3di.get(q0).copied().unwrap_or(0),
+            spec.weights,
         );
         h_row[0] = 0;
         f_row[0] = init_f;
         let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
         row_trace[0] = TRACE_PRED_STOP;
 
-        step_joint_local_trace_row(target, &row_lut, q_idx, h_row, f_row, row_trace, &mut peak);
+        step_joint_local_trace_row(
+            spec.target,
+            &row_lut,
+            q_idx,
+            h_row,
+            f_row,
+            row_trace,
+            &mut peak,
+        );
     }
     peak
 }
@@ -811,12 +1007,15 @@ pub(super) fn traceback_joint_local_sw(
 #[cfg(test)]
 mod tests {
     use super::{
-        AlignerScratch, JointDpScore, JointGapPenalties, JointScoringWeights, JointTargetSlice,
-        align_joint_1d_3di_into_scratch, align_joint_1d_3di_with_scores_into_scratch,
-        fill_joint_local_sw_trace_scalar, score_joint_1d_3di_into_scratch,
+        AlignerScratch, JointDpScore, JointGapPenalties, JointQueryCompBias, JointScoringWeights,
+        JointTargetSlice, JointTraceFillSpec, OwnedJointQueryCompBias,
+        align_joint_1d_3di_into_scratch, align_joint_1d_3di_with_scores_and_bias_into_scratch,
+        align_joint_1d_3di_with_scores_into_scratch, fill_joint_local_sw_trace_scalar,
+        score_joint_1d_3di_into_scratch, score_joint_1d_3di_with_scores_and_bias_into_scratch,
         score_joint_1d_3di_with_scores_into_scratch, traceback_joint_local_sw,
     };
     use crate::blosum::FOLDSEEK_3DI_SCORES;
+    use crate::search::stats::CompositionBiasMode;
     use crate::simd::{
         JointLocalSwSimdParams, can_use_joint_local_sw_i16_simd, score_local_sw_joint_i32_scalar,
     };
@@ -948,6 +1147,8 @@ mod tests {
             scores_3di: &FOLDSEEK_3DI_SCORES,
             gap_first: gaps.gap_first,
             gap_extend: gaps.gap_extend,
+            query_1d_bias: &[],
+            query_3di_bias: &[],
         };
         let sc_scalar =
             score_local_sw_joint_i32_scalar(&simd_params, q_len, t_len, w_1d != 0, h32, f32);
@@ -959,12 +1160,15 @@ mod tests {
             len: t_len,
         };
         let scalar_peak = fill_joint_local_sw_trace_scalar(
-            q_aa,
-            q_3di,
-            q_len,
-            target_slice,
-            w_1d != 0,
-            weights,
+            &JointTraceFillSpec {
+                query_aa: q_aa,
+                query_3di: q_3di,
+                query_len: q_len,
+                target: target_slice,
+                use_1d: w_1d != 0,
+                weights,
+                query_bias: JointQueryCompBias::NONE,
+            },
             scratch,
         );
         let (scalar_pairs, scalar_cigar) =
@@ -1036,6 +1240,8 @@ mod tests {
             scores_3di: &FOLDSEEK_3DI_SCORES,
             gap_first: JointGapPenalties::JOINT_3DI_1D.gap_first,
             gap_extend: JointGapPenalties::JOINT_3DI_1D.gap_extend,
+            query_1d_bias: &[],
+            query_3di_bias: &[],
         };
         assert!(
             !can_use_joint_local_sw_i16_simd(1_200, 1_200, true, &simd_params),
@@ -1083,5 +1289,160 @@ mod tests {
         if let Some(ref lca) = aln.alignment {
             assert_eq!(lca.matches_1d, 0);
         }
+    }
+
+    #[test]
+    fn biased_joint_local_sw_simd_scalar_parity() {
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut scratch = AlignerScratch::new();
+        let mut h32 = Vec::new();
+        let mut f32 = Vec::new();
+        for &(q_len, t_len) in &[(17usize, 33usize), (64, 80), (129, 145)] {
+            let (mut q_aa, mut q_3di, t_aa, t_3di) =
+                synth_homologous_pair(q_len, t_len, &mut next_u64);
+            // Force a strong helical/acidic run so both 1D and 3Di biases are non-zero.
+            for idx in 0..q_len.min(32) {
+                q_aa[idx] = Residue::E;
+                q_3di[idx] = State3Di::S18;
+            }
+            if q_len > 10 {
+                q_3di[q_len - 1] = State3Di::Unknown;
+            }
+            for &(w_1d, w_3di) in &[(1, 2), (0, 2), (1, 0)] {
+                let weights = JointScoringWeights::from_weights(w_1d, w_3di);
+                let owned_bias = OwnedJointQueryCompBias::compute(
+                    &q_aa,
+                    &q_3di,
+                    w_1d,
+                    w_3di,
+                    CompositionBiasMode::LocalSlidingWindow20,
+                );
+                let bias_view = owned_bias.as_view();
+                let sc_simd = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+                    &q_aa,
+                    &q_3di,
+                    &t_aa,
+                    &t_3di,
+                    weights,
+                    bias_view,
+                    &mut scratch,
+                )
+                .expect("non-empty")
+                .0;
+                let gaps = weights.gaps();
+                let simd_params = JointLocalSwSimdParams {
+                    query_aa: &q_aa,
+                    query_3di: &q_3di,
+                    target_aa: &t_aa,
+                    target_3di: &t_3di,
+                    w_1d,
+                    w_3di,
+                    scores_3di: &FOLDSEEK_3DI_SCORES,
+                    gap_first: gaps.gap_first,
+                    gap_extend: gaps.gap_extend,
+                    query_1d_bias: bias_view.bias_1d,
+                    query_3di_bias: bias_view.bias_3di,
+                };
+                let sc_scalar = score_local_sw_joint_i32_scalar(
+                    &simd_params,
+                    q_len,
+                    t_len,
+                    w_1d != 0,
+                    &mut h32,
+                    &mut f32,
+                );
+                let aln = align_joint_1d_3di_with_scores_and_bias_into_scratch(
+                    &q_aa,
+                    &q_3di,
+                    &t_aa,
+                    &t_3di,
+                    weights,
+                    bias_view,
+                    &mut scratch,
+                );
+                let scalar_peak = fill_joint_local_sw_trace_scalar(
+                    &JointTraceFillSpec {
+                        query_aa: &q_aa,
+                        query_3di: &q_3di,
+                        query_len: q_len,
+                        target: JointTargetSlice {
+                            aa: &t_aa,
+                            states_3di: &t_3di,
+                            len: t_len,
+                        },
+                        use_1d: w_1d != 0,
+                        weights,
+                        query_bias: bias_view,
+                    },
+                    &mut scratch,
+                );
+                assert_eq!(sc_simd, sc_scalar, "biased SIMD vs scalar score");
+                assert_eq!(sc_simd, aln.score, "biased score vs SIMD trace");
+                assert_eq!(aln.score, scalar_peak.score, "biased SIMD vs scalar trace");
+            }
+        }
+    }
+
+    #[test]
+    fn biased_joint_local_sw_no_iupac_inversion() {
+        let mut scratch = AlignerScratch::new();
+        // Regression test (Plan Review Axis 4): poly-E query with active 1D comp bias must
+        // NEVER score ambiguous Z/B/X targets higher than canonical E (zero IUPAC inversion).
+        let poly_e = vec![Residue::E; 40];
+        let poly_z = vec![Residue::Z; 40];
+        let poly_x = vec![Residue::X; 40];
+        let unk_3di = vec![State3Di::Unknown; 40];
+        let weights = JointScoringWeights::from_weights(1, 2);
+        let owned_bias = OwnedJointQueryCompBias::compute(
+            &poly_e,
+            &unk_3di,
+            1,
+            2,
+            CompositionBiasMode::LocalSlidingWindow20,
+        );
+        assert!(owned_bias.as_view().bias_1d.iter().all(|&b| b < 0));
+        let sc_ee = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+            &poly_e,
+            &unk_3di,
+            &poly_e,
+            &unk_3di,
+            weights,
+            owned_bias.as_view(),
+            &mut scratch,
+        )
+        .expect("E-E")
+        .0;
+        let sc_ez = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+            &poly_e,
+            &unk_3di,
+            &poly_z,
+            &unk_3di,
+            weights,
+            owned_bias.as_view(),
+            &mut scratch,
+        )
+        .expect("E-Z")
+        .0;
+        let sc_ex = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+            &poly_e,
+            &unk_3di,
+            &poly_x,
+            &unk_3di,
+            weights,
+            owned_bias.as_view(),
+            &mut scratch,
+        )
+        .expect("E-X")
+        .0;
+        assert!(
+            sc_ee >= sc_ez && sc_ee > sc_ex,
+            "1D bias must apply across all 26 Residue columns: sc_ee={sc_ee}, sc_ez={sc_ez}, sc_ex={sc_ex}"
+        );
     }
 }

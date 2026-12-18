@@ -376,6 +376,8 @@ proptest! {
             scores_3di: &FOLDSEEK_3DI_SCORES,
             gap_first,
             gap_extend,
+            query_1d_bias: &[],
+            query_3di_bias: &[],
         };
         let mut h16 = Vec::new();
         let mut f16 = Vec::new();

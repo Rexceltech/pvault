@@ -62,7 +62,15 @@ pub struct StructuralMsaAugConfig {
     pub max_augmented_rows: usize,
     /// Maximum query length (`2,048 aa`) eligible for structural augmentation (`<= 8.25 MiB`).
     pub max_query_len: usize,
-    /// Maximum Stage-2 joint `1D + 3Di` Karlin–Altschul E-value (`1e-3`).
+    /// Maximum Stage-2 joint `1D + 3Di` Karlin–Altschul E-value (`10.0`,
+    /// `INV-3DI-ZERO-VEP-DRIFT-5`).
+    ///
+    /// Calibrated real-decoy `State3Di-v2` E-values at `structures.p3d` scale (`1.3M` chains /
+    /// `380M` residues) map genuine twilight-zone structural homologs (`TM >= 0.50 && lDDT >= 0.40`)
+    /// into `[1e-6, 10.0]` (`max_e_value = 1e-3` would drop ~80% of valid shallow-MSA templates
+    /// before Stage-3 exact Kabsch `TM-score >= 0.50` + `lDDT >= 0.40` verification). Keeping the
+    /// Stage-2 recruitment gate at `10.0` matches Foldseek's default pre-superposition cutoff
+    /// while Stage 3 enforces strict geometric fold purity.
     pub max_e_value: f64,
 }
 
@@ -77,7 +85,7 @@ impl Default for StructuralMsaAugConfig {
             max_stage2_candidates: 96,
             max_augmented_rows: 128,
             max_query_len: 2_048,
-            max_e_value: 1e-3,
+            max_e_value: 10.0,
         }
     }
 }

@@ -23,11 +23,13 @@ use pvault_core::packed::{
 };
 use pvault_core::prosite::{PrositePattern, scan_sequence_motifs};
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, Pssm3MerDiagonalPrefilter, PssmAlignmentOptions,
-    QueryKmerScorer, QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
-    align_joint_1d_3di_into_scratch, align_pssm_to_centroid_with_score_floor,
+    AlignerScratch, CompositionBiasMode, JointScoringWeights, OwnedJointQueryCompBias,
+    Pssm3MerDiagonalPrefilter, PssmAlignmentOptions, QueryKmerScorer, QueryPssmProfile,
+    ScoringMode, SeqAlignmentOptions, align_joint_1d_3di_into_scratch,
+    align_joint_1d_3di_with_scores_and_bias_into_scratch, align_pssm_to_centroid_with_score_floor,
     align_query_to_centroid, align_query_to_centroid_with_seq_options,
     align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
+    score_joint_1d_3di_with_scores_and_bias_into_scratch,
 };
 use pvault_core::simd::{
     NEG_INF_I32, PrecomputedSimdRowI16, SimdVecI32, StripedProfileI32,
@@ -594,6 +596,48 @@ fn register_joint_dp_benches(
                 black_box(&t_3di),
                 1,
                 2,
+                &mut scratch,
+            );
+            black_box((s.0, aln.score))
+        });
+    });
+
+    group.bench_function("joint_1d_3di_score_and_trace_biased_384aa", |b| {
+        let fix = core_fixtures();
+        let q_3di: Vec<State3Di> = (0..fix.homolog_query.len())
+            .map(|i| State3Di::ALL[i % 20])
+            .collect();
+        let t_3di: Vec<State3Di> = (0..fix.centroid_residues.len())
+            .map(|i| State3Di::ALL[i % 20])
+            .collect();
+        let weights = JointScoringWeights::from_weights(1, 2);
+        let owned_bias = OwnedJointQueryCompBias::compute(
+            &fix.homolog_query,
+            &q_3di,
+            1,
+            2,
+            CompositionBiasMode::LocalSlidingWindow20,
+        );
+        let bias = owned_bias.as_view();
+        let mut scratch = AlignerScratch::new();
+        b.iter(|| {
+            let s = score_joint_1d_3di_with_scores_and_bias_into_scratch(
+                black_box(&fix.homolog_query),
+                black_box(&q_3di),
+                black_box(&fix.centroid_residues),
+                black_box(&t_3di),
+                weights,
+                bias,
+                &mut scratch,
+            )
+            .expect("joint score biased");
+            let aln = align_joint_1d_3di_with_scores_and_bias_into_scratch(
+                black_box(&fix.homolog_query),
+                black_box(&q_3di),
+                black_box(&fix.centroid_residues),
+                black_box(&t_3di),
+                weights,
+                bias,
                 &mut scratch,
             );
             black_box((s.0, aln.score))
