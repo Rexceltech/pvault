@@ -201,7 +201,7 @@ struct AdmittedProtein {
     cleavage_pos: u16,
     presence_flags: u16,
     tm_span_count: u16,
-    slab_energy: f32,
+    slab_orientation_score: f32,
     slab_source: SlabSourceKind,
     afdb_mean_plddt: u8,
     afdb_slab_class: MembraneSlabClass,
@@ -540,7 +540,7 @@ fn admitted_from_direct_beta_hit(
         cleavage_pos: 0,
         presence_flags: flags,
         tm_span_count,
-        slab_energy: hit.slab.slab_energy,
+        slab_orientation_score: hit.slab.slab_orientation_score,
         slab_source: hit.slab.source,
         afdb_mean_plddt,
         afdb_slab_class,
@@ -981,7 +981,7 @@ fn build_globular_admitted(
         cleavage_pos: 0,
         presence_flags: f3d_flag,
         tm_span_count: 0,
-        slab_energy: 0.0,
+        slab_orientation_score: 0.0,
         slab_source: SlabSourceKind::None,
         afdb_mean_plddt,
         afdb_slab_class,
@@ -1189,7 +1189,7 @@ fn admit_pure_sorting_protein(
             cleavage_pos,
             presence_flags: flags,
             tm_span_count: 0,
-            slab_energy: 0.0,
+            slab_orientation_score: 0.0,
             slab_source: SlabSourceKind::None,
             afdb_mean_plddt,
             afdb_slab_class,
@@ -1254,7 +1254,7 @@ fn classify_sorting_tm_candidate(
     {
         let slab_spans = beta_slab.spans.clone();
         let slab_observed = beta_slab.slab_observed.clone();
-        let slab_energy = beta_slab.slab_energy;
+        let slab_orientation_score = beta_slab.slab_orientation_score;
         let slab_source = beta_slab.source;
         let non_rule_topo_doms: Vec<_> = row
             .topo_doms
@@ -1275,7 +1275,7 @@ fn classify_sorting_tm_candidate(
                 topo_doms: &non_rule_topo_doms,
                 intramems: &[],
                 slab_observed: Some(&slab_observed),
-                slab_energy,
+                slab_orientation_score,
                 slab_source,
                 origin: AdmitOrigin::RescuedNoFtTmBetaOmp,
                 shard_format,
@@ -1380,7 +1380,7 @@ fn classify_transmem_protein(
                 topo_doms: &non_rule_topo_doms,
                 intramems: &non_rule_intramems,
                 slab_observed: None,
-                slab_energy: 0.0,
+                slab_orientation_score: 0.0,
                 slab_source: SlabSourceKind::None,
                 origin: AdmitOrigin::SwissProtTsv,
                 shard_format,
@@ -1448,7 +1448,7 @@ fn admit_silver_slab_protein(
     };
     let slab_spans = slab.spans.clone();
     let slab_observed = slab.slab_observed.clone();
-    let slab_energy = slab.slab_energy;
+    let slab_orientation_score = slab.slab_orientation_score;
     let slab_source = slab.source;
     let marginalize_sp = ctx.has_rule_only_sorting
         || (primary_class == TopoProteinClass::BetaOmp && ctx.verified_sorting.is_none());
@@ -1465,7 +1465,7 @@ fn admit_silver_slab_protein(
             topo_doms: ctx.non_rule_topo_doms,
             intramems: ctx.non_rule_intramems,
             slab_observed: Some(&slab_observed),
-            slab_energy,
+            slab_orientation_score,
             slab_source,
             origin: AdmitOrigin::SwissProtTsv,
             shard_format: ctx.shard_format,
@@ -1501,7 +1501,7 @@ struct MembraneAdmitSpec<'a> {
     topo_doms: &'a [crate::uniprot_tsv::ParsedTopoDomFt],
     intramems: &'a [crate::uniprot_tsv::ParsedIntramemFt],
     slab_observed: Option<&'a [bool]>,
-    slab_energy: f32,
+    slab_orientation_score: f32,
     slab_source: SlabSourceKind,
     origin: AdmitOrigin,
     shard_format: PvtshdFormatVersion,
@@ -1563,7 +1563,7 @@ fn finalize_membrane_admitted(
         topo_doms,
         intramems,
         slab_observed,
-        slab_energy,
+        slab_orientation_score,
         slab_source,
         origin,
         shard_format,
@@ -1630,7 +1630,7 @@ fn finalize_membrane_admitted(
             cleavage_pos,
             presence_flags: flags,
             tm_span_count,
-            slab_energy,
+            slab_orientation_score,
             slab_source,
             afdb_mean_plddt,
             afdb_slab_class,
@@ -1813,7 +1813,7 @@ fn build_extracted_item(
         tax_id: prot.tax_id,
         msa_depth: msa.msa_depth,
         n_eff: msa.n_eff,
-        slab_energy: prot.slab_energy,
+        slab_orientation_score: prot.slab_orientation_score,
         seq_len: u16::try_from(len).unwrap_or(u16::MAX),
         cleavage_pos: prot.cleavage_pos,
         presence_flags: pflags,

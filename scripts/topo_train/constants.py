@@ -493,7 +493,7 @@ RAW_TOPO_RECORD_DTYPE = np.dtype(
         ("tax_id", "<u4"),
         ("msa_depth", "<u4"),
         ("n_eff", "<f4"),
-        ("slab_energy", "<f4"),
+        ("slab_orientation_score", "<f4"),
         ("seq_len", "<u2"),
         ("cleavage_pos", "<u2"),
         ("presence_flags", "<u2"),
@@ -511,4 +511,7 @@ RAW_TOPO_RECORD_DTYPE = np.dtype(
 )
 assert RAW_TOPO_RECORD_DTYPE.itemsize == PVTSHD_RECORD_BYTES, (
     f"RAW_TOPO_RECORD_DTYPE must be {PVTSHD_RECORD_BYTES} bytes, got {RAW_TOPO_RECORD_DTYPE.itemsize}"
+)
+assert RAW_TOPO_RECORD_DTYPE.fields["slab_orientation_score"][1] == 36, (
+    "slab_orientation_score must remain at byte offset 36 in RawTopoRecord"
 )

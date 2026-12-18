@@ -697,10 +697,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--silver-slab-weight", type=float, default=0.35, help="Loss weight for SilverSlab3d tier")
     parser.add_argument(
-        "--min-alpha-slab-energy",
+        "--min-alpha-slab-score",
         type=float,
         default=12.0,
-        help="Training-only minimum slab_energy (kcal/mol) for SilverSlab3d AlphaTM records",
+        help="Training-only minimum dimensionless slab_orientation_score for SilverSlab3d AlphaTM records",
     )
     parser.add_argument("--globular-weight", type=float, default=1.0, help="Class loss weight multiplier for Globular")
     parser.add_argument(
@@ -827,7 +827,7 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
             mtp=args.mtp_weight,
         ),
         train_filter=TrainFilterConfig(
-            min_alpha_slab_energy=args.min_alpha_slab_energy,
+            min_alpha_slab_score=args.min_alpha_slab_score,
             excluded_tiers=frozenset(excluded),
         ),
     )

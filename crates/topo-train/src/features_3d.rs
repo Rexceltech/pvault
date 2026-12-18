@@ -37,9 +37,9 @@ pub const POSITIVE_INSIDE_FLANK_BAND_A: f64 = 15.0;
 /// Normalized `|z_rel| / h` saturation cap (`2.5`) for `slab_z_abs_norm` (`ch6`).
 const SLAB_Z_ABS_CAP_MULT: f64 = 2.5;
 
-/// `RM-177` slab energy normalization scale (`30.0 kcal/mol`) for `slab_alpha_conf` (`ch8`) and
-/// `slab_beta_conf` (`ch9`).
-const SLAB_ENERGY_CONF_SCALE_KCAL: f64 = 30.0;
+/// `RM-177` dimensionless slab orientation score normalization scale (`30.0`) for
+/// `slab_alpha_conf` (`ch8`) and `slab_beta_conf` (`ch9`).
+const SLAB_SCORE_CONF_SCALE: f64 = 30.0;
 
 /// Minimum structured `DSSP::Sheet` residues required by `RM-177` `detect_beta_omp_slab`.
 pub const MIN_BETA_BARREL_SHEET_AA: usize = 48;
@@ -59,10 +59,10 @@ pub const MIN_SILVER_SLAB_OBSERVED_AA: usize = 100;
 /// Calibrated confidence/margin thresholds governing `LabelSourceTier::SilverSlab3d` admission.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlabConfidenceGate {
-    /// Minimum winning `slab_energy` (`kcal/mol`) for `AlphaTm` `SilverSlab3d` (`PDB100` or `AFDB`).
-    pub min_alpha_slab_energy: f32,
-    /// Minimum winning `slab_energy` (`kcal/mol`) for `BetaOmp` `SilverSlab3d`.
-    pub min_beta_slab_energy: f32,
+    /// Minimum winning dimensionless `slab_orientation_score` for `AlphaTm` `SilverSlab3d` (`PDB100` or `AFDB`).
+    pub min_alpha_slab_score: f32,
+    /// Minimum winning dimensionless `slab_orientation_score` for `BetaOmp` `SilverSlab3d`.
+    pub min_beta_slab_score: f32,
     /// Minimum mean AFDB `pLDDT` required when using an `AFDB` chain for `SilverSlab3d`.
     pub min_afdb_slab_mean_plddt: u8,
 }
@@ -71,8 +71,8 @@ impl Default for SlabConfidenceGate {
     #[inline]
     fn default() -> Self {
         Self {
-            min_alpha_slab_energy: 12.0,
-            min_beta_slab_energy: 18.0,
+            min_alpha_slab_score: 12.0,
+            min_beta_slab_score: 18.0,
             min_afdb_slab_mean_plddt: 70,
         }
     }
@@ -131,7 +131,7 @@ pub struct ProjectedChainSlab {
     pub chain_id: P3dChainId,
     pub source: SlabSourceKind,
     pub class: MembraneSlabClass,
-    pub slab_energy: f32,
+    pub slab_orientation_score: f32,
     pub half_thickness_a: f32,
     pub mean_plddt: Option<u8>,
     /// Target-mapped 1-based canonical spans on the full precursor sequence (`sorted`).
@@ -550,7 +550,7 @@ pub fn is_active_finite_slab(slab: &MembraneSlabResult) -> bool {
         && slab.half_thickness_a.is_finite()
         && slab.half_thickness_a > 0.0
         && slab.z_center_a.is_finite()
-        && slab.slab_energy.is_finite()
+        && slab.slab_orientation_score.is_finite()
         && slab.normal.iter().all(|v| v.is_finite())
 }
 
@@ -650,10 +650,10 @@ impl V2SlabProjectionParams {
         let signed_sign = compute_positive_inside_sign(atoms, residues, slab);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "tanh of non-negative finite energy/30.0 lies strictly in [0.0, 1.0], fitting cleanly in f32"
+            reason = "tanh of non-negative finite score/30.0 lies strictly in [0.0, 1.0], fitting cleanly in f32"
         )]
         let slab_conf =
-            (f64::from(slab.slab_energy.max(0.0)) / SLAB_ENERGY_CONF_SCALE_KCAL).tanh() as f32;
+            (f64::from(slab.slab_orientation_score.max(0.0)) / SLAB_SCORE_CONF_SCALE).tanh() as f32;
         let (ch8_const, ch9_const) = match slab.class {
             MembraneSlabClass::AlphaTm => (slab_conf, 0.0),
             MembraneSlabClass::BetaOmp => (0.0, slab_conf),
@@ -917,8 +917,8 @@ pub fn has_possible_beta_barrel_strands_for_atoms(
     false
 }
 
-/// Minimum slab energy (`kcal/mol`) required for unannotated genome-wide `BetaOmp` mining.
-pub const STRICT_UNANNOTATED_BETA_MIN_ENERGY: f32 = 35.0;
+/// Minimum dimensionless slab orientation score required for unannotated genome-wide `BetaOmp` mining.
+pub const STRICT_UNANNOTATED_BETA_MIN_SLAB_SCORE: f32 = 35.0;
 /// Minimum traversing β-strands required for unannotated genome-wide `BetaOmp` mining.
 pub const STRICT_UNANNOTATED_BETA_MIN_SPANS: usize = 8;
 /// Maximum in-slab (`|z_rel| <= h`) `DSSP::Helix` fraction allowed for unannotated `BetaOmp`
@@ -987,8 +987,8 @@ pub fn compute_in_slab_ss_fractions(
 #[must_use]
 pub fn passes_strict_unannotated_beta_barrel_gate(proj: &ProjectedChainSlab) -> bool {
     proj.class == MembraneSlabClass::BetaOmp
-        && proj.slab_energy.is_finite()
-        && proj.slab_energy >= STRICT_UNANNOTATED_BETA_MIN_ENERGY
+        && proj.slab_orientation_score.is_finite()
+        && proj.slab_orientation_score >= STRICT_UNANNOTATED_BETA_MIN_SLAB_SCORE
         && proj.spans.len() >= STRICT_UNANNOTATED_BETA_MIN_SPANS
         && proj.in_slab_helix_frac <= STRICT_UNANNOTATED_BETA_MAX_IN_SLAB_HELIX
         && proj.in_slab_sheet_frac >= STRICT_UNANNOTATED_BETA_MIN_IN_SLAB_SHEET
@@ -1056,8 +1056,8 @@ pub fn project_evaluated_chain_slab(inp: &ChainSlabProjectionInput<'_>) -> Proje
         chain_id: inp.chain.chain_id,
         source: inp.source_kind,
         class: effective_class,
-        slab_energy: if inp.raw_slab.slab_energy.is_finite() {
-            inp.raw_slab.slab_energy
+        slab_orientation_score: if inp.raw_slab.slab_orientation_score.is_finite() {
+            inp.raw_slab.slab_orientation_score
         } else {
             0.0
         },
@@ -1249,12 +1249,12 @@ pub fn passes_silver_slab_gate(
     if slab.spans.is_empty() {
         return false;
     }
-    let energy_ok = match slab.class {
-        MembraneSlabClass::AlphaTm => slab.slab_energy >= gate.min_alpha_slab_energy,
-        MembraneSlabClass::BetaOmp => slab.slab_energy >= gate.min_beta_slab_energy,
+    let score_ok = match slab.class {
+        MembraneSlabClass::AlphaTm => slab.slab_orientation_score >= gate.min_alpha_slab_score,
+        MembraneSlabClass::BetaOmp => slab.slab_orientation_score >= gate.min_beta_slab_score,
         MembraneSlabClass::Soluble => false,
     };
-    if !energy_ok {
+    if !score_ok {
         return false;
     }
     if slab.source == SlabSourceKind::Afdb

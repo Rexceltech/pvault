@@ -157,13 +157,13 @@ class SamplerConfig:
 class TrainFilterConfig:
     """Training-split-only runtime filter preserving identical Fold-0 validation denominators."""
 
-    min_alpha_slab_energy: float = 12.0
+    min_alpha_slab_score: float = 12.0
     excluded_tiers: frozenset[LabelSourceTier] = frozenset()
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.min_alpha_slab_energy) or self.min_alpha_slab_energy < 0.0:
+        if not math.isfinite(self.min_alpha_slab_score) or self.min_alpha_slab_score < 0.0:
             raise ValueError(
-                f"min_alpha_slab_energy must be finite and >= 0.0, got {self.min_alpha_slab_energy!r}"
+                f"min_alpha_slab_score must be finite and >= 0.0, got {self.min_alpha_slab_score!r}"
             )
         for tier in self.excluded_tiers:
             if not isinstance(tier, LabelSourceTier):
@@ -171,7 +171,7 @@ class TrainFilterConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "min_alpha_slab_energy": self.min_alpha_slab_energy,
+            "min_alpha_slab_score": self.min_alpha_slab_score,
             "excluded_tiers": sorted(t.display_name for t in self.excluded_tiers),
         }
 
@@ -251,8 +251,8 @@ def _validate_shard_relational_invariants(
         n_eff = records["n_eff"]
         if not np.all(np.isfinite(n_eff)) or np.any(n_eff < 1.0):
             raise ValueError(f"{shard_label}: non-finite or <1.0 n_eff")
-        if not np.all(np.isfinite(records["slab_energy"])):
-            raise ValueError(f"{shard_label}: non-finite slab_energy")
+        if not np.all(np.isfinite(records["slab_orientation_score"])):
+            raise ValueError(f"{shard_label}: non-finite slab_orientation_score")
 
         if np.any(records["primary_class"] >= len(TopoProteinClass)):
             raise ValueError(f"{shard_label}: primary_class discriminant out of range")
@@ -497,7 +497,7 @@ class ProteinIndexRef:
     cluster_key: tuple[int, int]
     u30_cid: int | None = None
     sprot_cid: int | None = None
-    slab_energy: float = 0.0
+    slab_orientation_score: float = 0.0
 
 
 def filter_train_refs(
@@ -506,7 +506,7 @@ def filter_train_refs(
 ) -> tuple[list[ProteinIndexRef], dict[str, Any]]:
     """Filters training-split refs only; NEVER invoke on validation Fold-0 refs."""
     excluded_tier_ints = {int(t) for t in cfg.excluded_tiers}
-    dropped_alpha_slab_energy = 0
+    dropped_alpha_slab_score = 0
     dropped_by_tier: dict[str, int] = {t.display_name: 0 for t in sorted(cfg.excluded_tiers)}
     kept: list[ProteinIndexRef] = []
 
@@ -518,9 +518,9 @@ def filter_train_refs(
         if (
             ref.primary_class == int(TopoProteinClass.ALPHA_TM)
             and ref.label_tier == int(LabelSourceTier.SILVER_SLAB_3D)
-            and ref.slab_energy < cfg.min_alpha_slab_energy
+            and ref.slab_orientation_score < cfg.min_alpha_slab_score
         ):
-            dropped_alpha_slab_energy += 1
+            dropped_alpha_slab_score += 1
             continue
         kept.append(ref)
 
@@ -537,7 +537,7 @@ def filter_train_refs(
         "input_train_proteins": len(train_refs),
         "kept_train_proteins": len(kept),
         "dropped_total": len(train_refs) - len(kept),
-        "dropped_alpha_slab_energy": dropped_alpha_slab_energy,
+        "dropped_alpha_slab_score": dropped_alpha_slab_score,
         "dropped_by_tier": dropped_by_tier,
         "surviving_by_class": surviving_by_class,
     }
@@ -748,7 +748,7 @@ class TopoShardCorpus:
                             cluster_key=canonical_cluster_key_from_record(rec),
                             u30_cid=None if u30_raw == UNMAPPED_CLUSTER_ID else u30_raw,
                             sprot_cid=None if sp_raw == UNMAPPED_CLUSTER_ID else sp_raw,
-                            slab_energy=float(rec["slab_energy"]),
+                            slab_orientation_score=float(rec["slab_orientation_score"]),
                         )
                     )
         except Exception:
@@ -794,7 +794,7 @@ class TopoShardCorpus:
                     cluster_key=tk,
                     u30_cid=r.u30_cid,
                     sprot_cid=r.sprot_cid,
-                    slab_energy=r.slab_energy,
+                    slab_orientation_score=r.slab_orientation_score,
                 )
                 for r, tf, tk in zip(self.refs, t_folds, t_keys)
             ]

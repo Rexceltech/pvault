@@ -381,9 +381,16 @@ pub(super) struct OrphanSweepTriggerInput {
     pub(super) remote_members: u32,
 }
 
-/// Cohesive policy replacing scattered `ORPHAN_FALLBACK_*` constants and governing smooth
-/// cliff-free short-query (`40..=100 aa`) Range-A 3-mer triggers and length-scaled
-/// `min_diag_floor` (`INV-SHORT-QUERY-SMOOTH-TAPER-1`).
+/// Cohesive empirical prefilter policy (short-domain $k$-mer sparsity analog of `blastp-short`)
+/// replacing scattered `ORPHAN_FALLBACK_*` constants and governing smooth cliff-free short-query
+/// (`40..=100 aa`) Range-A 3-mer triggers and length-scaled `min_diag_floor`
+/// (`INV-SHORT-QUERY-SMOOTH-TAPER-1`).
+///
+/// Short globular domains (`< 100 aa`) emit fewer 7-mer open syncmers than full-length proteins
+/// and therefore suffer higher Pass-1/2 seed dropout on remote (`< 45%` ID) homologs; smoothly
+/// lowering `min_diag_floor` (`22 -> 16`) and gating a native-length Range-A 3-mer sweep on
+/// remote-member breadth recovers remote homologs while keeping `L >= 100` queries at `0 ms`
+/// extra cost and skipping already-deep short families.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShortQuerySweepPolicy {
     pub(super) min_query_len: usize,
@@ -715,8 +722,8 @@ mod tests {
         assert_eq!(p.short_query_remote_member_ceiling(100), 0);
         assert_eq!(p.short_query_remote_member_ceiling(120), 0);
 
-        // 76-aa ubiquitin-like query: 50 close clusters with 10,000 members, only 900 remote (<45% ID) members
-        let ubq_trig = p.classify_trigger(&OrphanSweepTriggerInput {
+        // Short 76-aa domain query: 50 close clusters with 10,000 members, only 900 remote (<45% ID) members
+        let short_dom_trig = p.classify_trigger(&OrphanSweepTriggerInput {
             query_len: 76,
             min_pct_id: 20,
             pass_mode: HomologSearchPassMode::TwoPassForced,
@@ -725,9 +732,12 @@ mod tests {
             total_members: 10_000,
             remote_members: 900,
         });
-        assert_eq!(ubq_trig, OrphanSweepTrigger::ShortQueryRemoteBreadthSparse);
+        assert_eq!(
+            short_dom_trig,
+            OrphanSweepTrigger::ShortQueryRemoteBreadthSparse
+        );
         assert!(
-            !p.allows_range_b(ubq_trig, 0),
+            !p.allows_range_b(short_dom_trig, 0),
             "ShortQueryRemoteBreadthSparse must NEVER trigger Range B singletons"
         );
 
@@ -743,7 +753,7 @@ mod tests {
         });
         assert_eq!(long_trig, OrphanSweepTrigger::Disabled);
 
-        // Already-deep 85-aa query (e.g. 1GGR_102 with 8,000 remote members) skips at 0 ms
+        // Already-deep 85-aa short domain (8,000 remote members) skips Range-A sweep at 0 ms
         let deep_trig = p.classify_trigger(&OrphanSweepTriggerInput {
             query_len: 85,
             min_pct_id: 20,

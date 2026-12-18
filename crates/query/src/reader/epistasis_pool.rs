@@ -139,24 +139,25 @@ pub const POOLED_EPISTASIS_CONTAINED_MIN_QUERY_COV_PCT: u8 = 75;
 pub const POOLED_EPISTASIS_CONTAINED_MIN_BITS_PER_COL: f64 = 0.45;
 
 /// Maximum row count (`1,024`) below which a shallow (`Neff < 30.0`) `FullAdaptive` pool with a
-/// giant (`>= 500`-member) close (`>= 50%` ID) bidirectional cluster triggers sparse-clade
-/// ortholog top-up (rescuing collapsed viral clades such as `RDRP_I33A0`, `SPIKE_SARS2`, and
-/// `ZIKV` while leaving normal multi-cluster proteins and small PDB-enriched clusters untouched).
+/// large (`>= 500`-member) close (`>= 50%` ID) bidirectional mega-cluster triggers shallow-clade
+/// intra-cluster MSA top-up, rescuing clonal/low-diversity families (such as rapidly evolving
+/// single-clade viral or recently diverged paralog mega-clusters) while leaving diverse
+/// multi-cluster families and small low-member clusters untouched.
 const POOLED_EPISTASIS_SPARSE_CLADE_ROW_FLOOR: usize = 1_024;
 
 /// Elevated per-cluster ceiling (`512`) applied strictly to close (`>= 50%` ID) bidirectional
-/// ortholog clusters during sparse-clade top-up (`n_rows < 512 && neff < 30.0`); distant paralogs
-/// and asymmetric/contained hits remain strictly capped at `<= 32` / `<= 48`.
+/// ortholog mega-clusters during shallow-clade top-up (`n_rows < 512 && neff < 30.0`); distant
+/// paralogs and asymmetric/contained hits remain strictly capped at `<= 32` / `<= 48`.
 const POOLED_EPISTASIS_SPARSE_CLADE_ORTHOLOG_CAP: usize = 512;
 
 /// Minimum aligned/query identity (`50%`) required for a bidirectional cluster to qualify for
-/// sparse-clade ortholog top-up.
+/// shallow-clade intra-cluster ortholog top-up.
 const POOLED_EPISTASIS_CLOSE_ORTHOLOG_MIN_PCT_ID: u8 = 50;
 
-/// Minimum member count (`500`) for a close (`>= 50%` ID) bidirectional mega-cluster (e.g.,
-/// `RDRP_I33A0` 26k, `SPIKE_SARS2` 1.8k, `ZIKV` 10k) to trigger shallow sparse-clade top-up
-/// (`n_rows < 512 && neff < 15.0`). Small PDB-enriched clusters (`<= 200` members such as
-/// SARS-CoV-2 `Mpro` cluster `508998`) keep the `<= 48`-row 90%-stratum outlier filter intact.
+/// Minimum member count (`500`) for a close (`>= 50%` ID) bidirectional mega-cluster to trigger
+/// shallow-clade top-up (`n_rows < 512 && neff < 15.0`). Small clusters (`<= 200` members, e.g.
+/// heavily sequenced single-target crystallographic clusters) retain the `<= 48`-row 90%-stratum
+/// outlier filter intact.
 const POOLED_EPISTASIS_SPARSE_CLADE_MIN_CLUSTER_MEMBERS: usize = 500;
 
 /// Shallow-family `Neff` ceiling (`15.0`, matching the canonical `pfam_a` excised-domain
@@ -4270,7 +4271,7 @@ mod tests {
             448
         ));
 
-        // 2. Domain-fallback guard rejects sub-25% aligned ID (e.g. TCRG1_MOUSE 17.6%) and admits >= 25%.
+        // 2. Domain-fallback guard rejects sub-25% aligned ID and admits >= 25%.
         assert!(!admits_domain_fallback_hit(&tw));
         let mut fb_ok = tw;
         fb_ok.pct_id_aligned = 25;

@@ -490,11 +490,24 @@ impl ProjectedSeedMsa {
         }
     }
 
-    /// Computes normalized Henikoff & Henikoff (1994) position-based sequence weights scaled by
-    /// `1 + 0.25 * ilog2(weight_member_count)` (`INV-PSSM-HENIKOFF-1`) in $O(L \cdot S)$.
+    /// Computes normalized modified Henikoff & Henikoff (1994) position-based sequence weights
+    /// (`INV-PSSM-HENIKOFF-1`) in $O(L \cdot S)$.
+    ///
+    /// **Important — Modified Henikoff Weighting (Not Pure Henikoff 1994):**
+    /// On top of standard position-based Henikoff diversity `base_henikoff`, each row is scaled by
+    /// an empirically required cluster/query multiplier `cluster_mult`:
+    /// - Query row (`s == 0`): `1.25` query-anchor weight (stabilizes shallow/twilight Pass-2
+    ///   profiles against drifting off the query sequence).
+    /// - Homolog rows (`s >= 1`): `1.0 + 0.25 * ilog2(mc) + id_bonus`, where:
+    ///   - `0.25 * ilog2(weight_member_count.max(1))` accounts for compressed cluster multiplicity
+    ///     when each row represents a `UniRef30` cluster centroid rather than a single sequence.
+    ///   - `id_bonus = +0.25` for `pct_id_aligned >= 50` acts as an empirically validated
+    ///     close-homolog anti-drift anchor (removing it regresses blind heterodimer
+    ///     `paired_meff_80_full_mean` `1356.6637 -> 1338.7031`, monomer `mi_apc_full_lr_p_l5`
+    ///     `0.3699 -> 0.3650`, and blind mid-ID `S60` template recall `0.4021 -> 0.3897`).
     ///
     /// Index `0` of the returned vector is the query sequence; indices `1..=row_meta.len()`
-    /// correspond to kept rows.
+    /// correspond to kept rows, normalized to `sum(weights) == 1.5 * n_seqs`.
     fn compute_sequence_weights(&self, query: &[Residue]) -> Vec<f32> {
         let q_len = query.len();
         let n_rows = self.row_meta.len();
@@ -536,10 +549,12 @@ impl ProjectedSeedMsa {
             let cols = aligned_cols[s].max(1) as f32;
             let base_henikoff = (henikoff_accum[s] / cols).max(1e-4);
             let cluster_mult = if s == 0 {
+                // Query-anchor weight stabilizing shallow/twilight Pass-2 profiles.
                 1.25
             } else {
                 let row_m = self.row_meta[s - 1];
                 let mc = row_m.weight_member_count.max(1);
+                // Empirically required close-homolog anti-drift anchor (A/B oracle gated).
                 let id_bonus = if row_m.pct_id_aligned >= 50 {
                     0.25
                 } else {
@@ -5232,6 +5247,76 @@ mod tests {
         assert!(
             (bits_direct - bits_from_scaled).abs() < 0.6,
             "Rescaled BLOSUM62 half-bit score ({scaled} -> {bits_from_scaled:.2} bits) must match direct (9,1) bit score ({bits_direct:.2} bits)"
+        );
+    }
+
+    #[test]
+    fn sequence_weights_enforce_query_anchor_cluster_multiplicity_and_close_homolog_anchor() {
+        let query: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        let q_len = query.len();
+        // Three identical-sequence homolog rows differing only in (pct_id_aligned, weight_member_count):
+        // row 0: pct_id=49, mc=0 (clamped to 1 => ilog2=0, mult=1.00)
+        // row 1: pct_id=50, mc=1 (ilog2=0, id_bonus=+0.25 => mult=1.25, matching query anchor 1.25)
+        // row 2: pct_id=50, mc=u32::MAX (ilog2=31, id_bonus=+0.25 => mult=9.00)
+        let mut aligned_aa = Vec::with_capacity(3 * q_len);
+        for _ in 0..3 {
+            aligned_aa.extend(query.iter().map(|r| r.as_u8()));
+        }
+        let msa = super::ProjectedSeedMsa {
+            aligned_aa,
+            row_meta: vec![
+                super::PssmProjectedRowMeta {
+                    pct_id_aligned: 49,
+                    weight_member_count: 0,
+                    parent_seed_idx: None,
+                },
+                super::PssmProjectedRowMeta {
+                    pct_id_aligned: 50,
+                    weight_member_count: 1,
+                    parent_seed_idx: None,
+                },
+                super::PssmProjectedRowMeta {
+                    pct_id_aligned: 50,
+                    weight_member_count: u32::MAX,
+                    parent_seed_idx: None,
+                },
+            ],
+            match_sub_count: vec![3; q_len],
+            delete_events: vec![0; q_len],
+            insert_events: vec![0; q_len],
+            n_kept_centroids: 3,
+        };
+
+        let weights = msa.compute_sequence_weights(&query);
+        assert_eq!(weights.len(), 4);
+        assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0));
+
+        // Exact sum normalization: target_sum = n_seqs * 1.5 = 6.0
+        let sum: f32 = weights.iter().sum();
+        assert!(
+            (sum - 6.0).abs() < 1e-4,
+            "expected weight sum 6.0, got {sum}"
+        );
+
+        // All 4 rows have identical amino acids at every column => identical base_henikoff.
+        // Therefore weight ratios match exact multiplier ratios: 1.25 : 1.00 : 1.25 : 9.00.
+        assert!(
+            (weights[0] / weights[1] - 1.25).abs() < 1e-5,
+            "query anchor ratio expected 1.25, got {}",
+            weights[0] / weights[1]
+        );
+        assert!(
+            (weights[2] / weights[1] - 1.25).abs() < 1e-5,
+            "close-homolog (>=50% ID) anchor ratio expected 1.25, got {}",
+            weights[2] / weights[1]
+        );
+        assert!(
+            (weights[3] / weights[1] - 9.0).abs() < 1e-5,
+            "u32::MAX cluster multiplicity + close-homolog ratio expected 9.0, got {}",
+            weights[3] / weights[1]
         );
     }
 }

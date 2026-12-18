@@ -149,11 +149,15 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
 
 /// Per-member post-expansion BLOSUM62 `qsc` quality-gate policy (`INV-CF-MEMBER-QSC-GATE-1`).
 ///
-/// Mirrors `MMseqs2` `msa.sh` (`filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`, where
-/// `--qsc 0.8` is `0.8` half-bits/col = `0.40` bits/col ungapped, paired with a lower gapped
-/// Gotoh `-11/-1` floor `0.4` half-bits/col = `0.20` bits/col matching `api.colabfold.com`) for
-/// unpaired `uniref.a3m`, and a gentle drifted/negative-`qsc` guard (`>= 0.0` half-bits/col) for
-/// paired `pair.a3m` faithful to upstream `pair.sh`.
+/// Inspired by `MMseqs2` `msa.sh` (`filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`):
+/// note that upstream `MMseqs2` (`MsaFilter.cpp`, `bitFactor = 0.5`) / `api.colabfold.com`
+/// express `--qsc 0.8` in nominal bits/col (`0.80` nominal bits/col = `1.6` half-bits/col),
+/// whereas `pvault` intentionally uses `0.8` **raw BLOSUM62 half-bits/col** (`0.40` nominal
+/// bits/col ungapped, **2x looser** than upstream `MMseqs2` `--qsc 0.8` to preserve remote-homolog
+/// depth) paired with a gapped Gotoh `-11/-1` floor of `0.4` raw half-bits/col (`0.20` nominal
+/// bits/col) for unpaired `uniref.a3m`, and a gentle drifted/negative-`qsc` guard (`>= 0.0`
+/// half-bits/col) for paired `pair.a3m` faithful to upstream `pair.sh`.
+/// See [`pvault_core::search::QscHalfBitsPerColX10`] for the canonical unit definition.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemberQscFilterPolicy {
     pub(crate) min_ungapped_qsc: QscHalfBitsPerColX10,

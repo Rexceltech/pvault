@@ -988,13 +988,18 @@ fn refine_single_seed_correspondence(
     paired_a: &mut Vec<BackboneResidueAtoms>,
     paired_b: &mut Vec<BackboneResidueAtoms>,
 ) -> RefinedSeedAlignment {
-    let mut last_rot = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let mut last_trans = [0.0f32; 3];
-    let mut seed_tm = 0.0f32;
+    let mut iter_rot = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut iter_trans = [0.0f32; 3];
+    let mut best_rot = iter_rot;
+    let mut best_trans = iter_trans;
+    let mut best_tm = 0.0f32;
+    let mut best_pairs: Vec<(u16, u16)> = Vec::new();
+    let mut valid_pairs: Vec<(u16, u16)> = Vec::with_capacity(current_pairs.len());
 
     for iter in 0..4 {
         paired_a.clear();
         paired_b.clear();
+        valid_pairs.clear();
         for &(u, v) in &current_pairs {
             if let (Some(&aa), Some(&bb)) =
                 (atoms_a.get(usize::from(u)), atoms_b.get(usize::from(v)))
@@ -1002,12 +1007,14 @@ fn refine_single_seed_correspondence(
                 if iter == 0 {
                     paired_a.push(aa);
                     paired_b.push(bb);
+                    valid_pairs.push((u, v));
                 } else {
-                    let b_rot = transform_point(last_rot, last_trans, bb.ca);
+                    let b_rot = transform_point(iter_rot, iter_trans, bb.ca);
                     // Filter Kabsch fit to pairs within 2.5 * d0 on iterations >= 1
                     if dist_sq(aa.ca, b_rot) <= (6.25 * d0_sq).max(25.0) {
                         paired_a.push(aa);
                         paired_b.push(bb);
+                        valid_pairs.push((u, v));
                     }
                 }
             }
@@ -1016,11 +1023,16 @@ fn refine_single_seed_correspondence(
             break;
         }
         let kabsch = compute_kabsch_tm_score_normalized(paired_a, paired_b, min_len);
-        last_rot = kabsch.rotation.to_rotation_matrix();
-        last_trans = kabsch.translation;
-        seed_tm = kabsch.tm_score;
+        iter_rot = kabsch.rotation.to_rotation_matrix();
+        iter_trans = kabsch.translation;
+        if kabsch.tm_score.is_finite() && kabsch.tm_score > best_tm {
+            best_tm = kabsch.tm_score;
+            best_rot = iter_rot;
+            best_trans = iter_trans;
+            best_pairs.clone_from(&valid_pairs);
+        }
 
-        let next_pairs = align_3d_spatial_dp(atoms_a, atoms_b, last_rot, last_trans, d0_sq);
+        let next_pairs = align_3d_spatial_dp(atoms_a, atoms_b, iter_rot, iter_trans, d0_sq);
         if next_pairs.len() < 12 || next_pairs == current_pairs {
             current_pairs = next_pairs;
             break;
@@ -1028,29 +1040,32 @@ fn refine_single_seed_correspondence(
         current_pairs = next_pairs;
     }
 
-    // Final TM-score evaluation over full DP alignment
+    // Final TM-score evaluation over full DP alignment; update peak state atomically only on strict gain.
     paired_a.clear();
     paired_b.clear();
+    valid_pairs.clear();
     for &(u, v) in &current_pairs {
         if let (Some(&aa), Some(&bb)) = (atoms_a.get(usize::from(u)), atoms_b.get(usize::from(v))) {
             paired_a.push(aa);
             paired_b.push(bb);
+            valid_pairs.push((u, v));
         }
     }
     if paired_a.len() >= 16 {
         let final_kabsch = compute_kabsch_tm_score_normalized(paired_a, paired_b, min_len);
-        seed_tm = seed_tm.max(final_kabsch.tm_score);
-        if final_kabsch.tm_score >= seed_tm {
-            last_rot = final_kabsch.rotation.to_rotation_matrix();
-            last_trans = final_kabsch.translation;
+        if final_kabsch.tm_score.is_finite() && final_kabsch.tm_score > best_tm {
+            best_tm = final_kabsch.tm_score;
+            best_rot = final_kabsch.rotation.to_rotation_matrix();
+            best_trans = final_kabsch.translation;
+            best_pairs = valid_pairs;
         }
     }
 
     RefinedSeedAlignment {
-        tm_score: seed_tm,
-        rotation: last_rot,
-        translation: last_trans,
-        pairs: current_pairs,
+        tm_score: best_tm,
+        rotation: best_rot,
+        translation: best_trans,
+        pairs: best_pairs,
     }
 }
 
@@ -1299,4 +1314,151 @@ pub fn compute_feature_standardization(
         }
     }
     (mean, inv_std)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_atom(ca: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.2, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+            cb: [ca[0], ca[1] - 1.5, ca[2]],
+        }
+    }
+
+    fn build_non_monotonic_dp_fixture() -> (Vec<BackboneResidueAtoms>, Vec<BackboneResidueAtoms>) {
+        const N: usize = 40;
+        const CORE_LEN: usize = 12;
+        const SHIFT: usize = N - CORE_LEN;
+        let mut atoms_a = Vec::with_capacity(N);
+        let mut atoms_b = Vec::with_capacity(N);
+        for i in 0..N {
+            let t = i as f32;
+            let angle = t * 1.1;
+            let ca_a = if i < CORE_LEN {
+                [3.0 * angle.cos(), 3.0 * angle.sin(), t * 1.5]
+            } else {
+                [80.0 + 3.0 * angle.cos(), 3.0 * angle.sin(), t * 2.0]
+            };
+            atoms_a.push(make_atom(ca_a));
+        }
+        for j in 0..N {
+            let ca_b = if j >= SHIFT {
+                atoms_a[j - SHIFT].ca
+            } else {
+                let base = atoms_a[j].ca;
+                let s = if j % 2 == 0 { 5.5f32 } else { -5.5f32 };
+                match j % 3 {
+                    0 => [base[0] + s, base[1], base[2]],
+                    1 => [base[0], base[1] + s, base[2]],
+                    _ => [base[0], base[1], base[2] + s],
+                }
+            };
+            atoms_b.push(make_atom(ca_b));
+        }
+        (atoms_a, atoms_b)
+    }
+
+    fn gather_pair_atoms(
+        atoms_a: &[BackboneResidueAtoms],
+        atoms_b: &[BackboneResidueAtoms],
+        pairs: &[(u16, u16)],
+    ) -> (Vec<BackboneResidueAtoms>, Vec<BackboneResidueAtoms>) {
+        let pa = pairs
+            .iter()
+            .map(|&(u, _)| atoms_a[usize::from(u)])
+            .collect();
+        let pb = pairs
+            .iter()
+            .map(|&(_, v)| atoms_b[usize::from(v)])
+            .collect();
+        (pa, pb)
+    }
+
+    #[test]
+    fn refine_single_seed_keeps_atomic_peak_when_later_dp_pass_degrades_tm() {
+        // `atoms_a[0..12]` matches `atoms_b[28..40]` identically (peak TM = 0.30). Spatial DP
+        // jumps away to the non-rigid ±5.5 A decoy diagonal whose final Kabsch degrades TM; the
+        // returned `(pairs, rotation, translation, tm_score)` MUST remain locked to the peak.
+        const N: usize = 40;
+        const CORE_LEN_U16: u16 = 12;
+        const SHIFT_U16: u16 = 28;
+        let (atoms_a, atoms_b) = build_non_monotonic_dp_fixture();
+        let seed_pairs: Vec<(u16, u16)> = (0..CORE_LEN_U16).map(|k| (k, k + SHIFT_U16)).collect();
+        let l_eff = ((N - 15) as f32).cbrt();
+        let d0 = (1.24 * l_eff - 1.8).max(0.5);
+        let d0_sq = d0 * d0;
+
+        let peak_ref = compute_kabsch_tm_score_normalized(
+            &atoms_a[..usize::from(CORE_LEN_U16)],
+            &atoms_b[usize::from(SHIFT_U16)..],
+            N,
+        );
+        let dp_after_peak = align_3d_spatial_dp(
+            &atoms_a,
+            &atoms_b,
+            peak_ref.rotation.to_rotation_matrix(),
+            peak_ref.translation,
+            d0_sq,
+        );
+        assert_ne!(dp_after_peak, seed_pairs);
+        let (dp_a, dp_b) = gather_pair_atoms(&atoms_a, &atoms_b, &dp_after_peak);
+        let degraded = compute_kabsch_tm_score_normalized(&dp_a, &dp_b, N);
+        assert!(
+            degraded.tm_score < peak_ref.tm_score - 0.05,
+            "fixture must induce a non-monotonic TM drop (peak={}, degraded={})",
+            peak_ref.tm_score,
+            degraded.tm_score
+        );
+
+        let mut paired_a = Vec::new();
+        let mut paired_b = Vec::new();
+        let refined = refine_single_seed_correspondence(
+            &atoms_a,
+            &atoms_b,
+            seed_pairs.clone(),
+            N,
+            d0_sq,
+            &mut paired_a,
+            &mut paired_b,
+        );
+        assert_eq!(refined.pairs, seed_pairs);
+        assert!((refined.tm_score - peak_ref.tm_score).abs() < 1e-5);
+
+        let (reeval_a, reeval_b) = gather_pair_atoms(&atoms_a, &atoms_b, &refined.pairs);
+        let reeval = compute_kabsch_tm_score_normalized(&reeval_a, &reeval_b, N);
+        let reeval_rot = reeval.rotation.to_rotation_matrix();
+        assert!((reeval.tm_score - refined.tm_score).abs() < 1e-5);
+        for r in 0..3 {
+            assert!((reeval.translation[r] - refined.translation[r]).abs() < 1e-4);
+            for c in 0..3 {
+                assert!((reeval_rot[r][c] - refined.rotation[r][c]).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn refine_single_seed_degenerate_seed_returns_empty_zero_alignment() {
+        let atoms: Vec<BackboneResidueAtoms> = (0..10)
+            .map(|i| make_atom([i as f32 * 3.8, 0.0, 0.0]))
+            .collect();
+        let short_seed: Vec<(u16, u16)> = (0..5u16).map(|k| (k, k)).collect();
+        let mut paired_a = Vec::new();
+        let mut paired_b = Vec::new();
+        let refined = refine_single_seed_correspondence(
+            &atoms,
+            &atoms,
+            short_seed,
+            10,
+            4.0,
+            &mut paired_a,
+            &mut paired_b,
+        );
+        assert_eq!(refined.tm_score, 0.0);
+        assert!(refined.pairs.is_empty());
+    }
 }

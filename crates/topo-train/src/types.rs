@@ -622,8 +622,8 @@ pub struct RawTopoRecord {
     pub msa_depth: u32,
     /// Ekeberg (2013) `80%`-ID effective depth (`>= 1.0`, finite).
     pub n_eff: f32,
-    /// Winning `RM-177` 3D slab energy (`kcal/mol`, `0.0` if no 3D slab applied, finite).
-    pub slab_energy: f32,
+    /// Winning `RM-177` 3D slab orientation score (dimensionless, `0.0` if no 3D slab applied, finite).
+    pub slab_orientation_score: f32,
     /// Precursor sequence length `L` (`min_seq_len..=max_seq_len`).
     pub seq_len: u16,
     /// Exact 1-based last residue of N-terminal SP/TP (`0` if absent or unknown `1..?`).
@@ -658,7 +658,7 @@ const _: () = assert!(core::mem::offset_of!(RawTopoRecord, sprot_cluster_id) == 
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, tax_id) == 24);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, msa_depth) == 28);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, n_eff) == 32);
-const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_energy) == 36);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_orientation_score) == 36);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, seq_len) == 40);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cleavage_pos) == 42);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, presence_flags) == 44);

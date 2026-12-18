@@ -516,7 +516,7 @@ fn handles_nan_and_extreme_1e12_coords_without_oom_on_both_branches() {
         &[],
         PerResidue3dQuality::Unannotated,
     ));
-    assert!(nan_res.slab_energy.is_finite());
+    assert!(nan_res.slab_orientation_score.is_finite());
     assert!(nan_res.z_center_a.is_finite());
 }
 
@@ -959,9 +959,9 @@ fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
         transfer_energy_kcal(Residue::W).max(interface_transfer_energy_kcal(Residue::W));
     let max_total = (n_outward_trp as f32) * max_per_trp + 1e-3;
     assert!(
-        res.slab_energy <= max_total,
-        "β-barrel slab_energy {} exceeded non-double-counted ceiling {} ({} outward Trp × {})",
-        res.slab_energy,
+        res.slab_orientation_score <= max_total,
+        "β-barrel slab_orientation_score {} exceeded non-double-counted ceiling {} ({} outward Trp × {})",
+        res.slab_orientation_score,
         max_total,
         n_outward_trp,
         max_per_trp
@@ -969,11 +969,11 @@ fn beta_barrel_validation_never_double_counts_outward_trp_core_and_belt() {
     let max_per_strand = ((n_outward_trp / 8) as f32) * max_per_trp + 1e-3;
     for span in &res.spans {
         assert!(
-            span.lipid_exposure_energy <= max_per_strand,
-            "β-barrel span {}..={} energy {} exceeded per-strand Trp ceiling {}",
+            span.lipid_exposure_score <= max_per_strand,
+            "β-barrel span {}..={} score {} exceeded per-strand Trp ceiling {}",
             span.start_1based,
             span.end_1based,
-            span.lipid_exposure_energy,
+            span.lipid_exposure_score,
             max_per_strand
         );
     }
@@ -1008,9 +1008,9 @@ fn beta_barrel_girdle_uses_single_phase_tyr_interface_and_preserves_polar_penalt
     let max_per_tyr =
         transfer_energy_kcal(Residue::Y).max(interface_transfer_energy_kcal(Residue::Y));
     assert!(
-        res_tyr.slab_energy <= (n_outward_tyr as f32) * max_per_tyr + 1e-3,
-        "Tyr β-barrel slab_energy {} exceeded single-phase ceiling {}",
-        res_tyr.slab_energy,
+        res_tyr.slab_orientation_score <= (n_outward_tyr as f32) * max_per_tyr + 1e-3,
+        "Tyr β-barrel slab_orientation_score {} exceeded single-phase ceiling {}",
+        res_tyr.slab_orientation_score,
         (n_outward_tyr as f32) * max_per_tyr
     );
 

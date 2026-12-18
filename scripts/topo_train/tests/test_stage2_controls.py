@@ -181,7 +181,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 201,
                 "primary_class": TopoProteinClass.ALPHA_TM,
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
-                "slab_energy": 13.0,
+                "slab_orientation_score": 13.0,
                 "cv_fold": 0,
             },
             {
@@ -210,7 +210,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 204,
                 "primary_class": TopoProteinClass.ALPHA_TM,
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
-                "slab_energy": 13.5,
+                "slab_orientation_score": 13.5,
                 "cv_fold": 1,
             },
             {
@@ -220,7 +220,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 205,
                 "primary_class": TopoProteinClass.ALPHA_TM,
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
-                "slab_energy": 18.0,
+                "slab_orientation_score": 18.0,
                 "cv_fold": 1,
             },
             {
@@ -230,7 +230,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 206,
                 "primary_class": TopoProteinClass.ALPHA_TM,
                 "label_tier": LabelSourceTier.GOLD_269,
-                "slab_energy": 0.0,
+                "slab_orientation_score": 0.0,
                 "cv_fold": 2,
             },
             {
@@ -240,7 +240,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 207,
                 "primary_class": TopoProteinClass.BETA_OMP,
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
-                "slab_energy": 14.0,
+                "slab_orientation_score": 14.0,
                 "cv_fold": 2,
             },
             {
@@ -281,7 +281,7 @@ class TestStage2Controls(unittest.TestCase):
                 self.assertEqual(len(train_refs), 7)
 
                 fcfg = TrainFilterConfig(
-                    min_alpha_slab_energy=16.0,
+                    min_alpha_slab_score=16.0,
                     excluded_tiers=frozenset(
                         {LabelSourceTier.SILVER_LIPOBOX_MOTIF, LabelSourceTier.SILVER_TAT_SPROT}
                     ),
@@ -290,7 +290,7 @@ class TestStage2Controls(unittest.TestCase):
                 kept_accs = {corpus.shards[r.shard_idx].accession(r.rec_idx) for r in kept}
                 # Drops T_SLAB_LOW, T_LIPO, T_TAT; keeps T_SLAB_HIGH, T_CUR_ALPHA, T_BETA_SLAB, T_GLOB
                 self.assertEqual(kept_accs, {"T_SLAB_HIGH", "T_CUR_ALPHA", "T_BETA_SLAB", "T_GLOB"})
-                self.assertEqual(stats["dropped_alpha_slab_energy"], 1)
+                self.assertEqual(stats["dropped_alpha_slab_score"], 1)
                 self.assertEqual(stats["dropped_by_tier"]["SilverLipoboxMotif"], 1)
                 self.assertEqual(stats["dropped_by_tier"]["SilverTatSprot"], 1)
                 # Val denominator untouched
@@ -388,7 +388,7 @@ class TestStage2Controls(unittest.TestCase):
                 "0.30",
                 "--silver-slab-weight",
                 "0.20",
-                "--min-alpha-slab-energy",
+                "--min-alpha-slab-score",
                 "16.0",
                 "--globular-weight",
                 "1.50",
@@ -416,7 +416,7 @@ class TestStage2Controls(unittest.TestCase):
         self.assertAlmostEqual(cfg.class_weights.tat, 1.25)
         self.assertAlmostEqual(cfg.sampler.beta_omp_quota_boost, 1.30)
         self.assertAlmostEqual(cfg.sampler.tat_quota_boost, 1.20)
-        self.assertAlmostEqual(cfg.train_filter.min_alpha_slab_energy, 16.0)
+        self.assertAlmostEqual(cfg.train_filter.min_alpha_slab_score, 16.0)
         self.assertEqual(
             cfg.train_filter.excluded_tiers,
             frozenset({LabelSourceTier.SILVER_LIPOBOX_MOTIF, LabelSourceTier.SILVER_TAT_SPROT}),
@@ -431,7 +431,7 @@ class TestStage2Controls(unittest.TestCase):
                 "cluster_id": 500 + i,
                 "primary_class": TopoProteinClass.GLOBULAR if i % 2 == 0 else TopoProteinClass.ALPHA_TM,
                 "label_tier": LabelSourceTier.GOLD_269 if i % 2 == 0 else LabelSourceTier.SILVER_SLAB_3D,
-                "slab_energy": 18.0 if i % 2 == 1 else 0.0,
+                "slab_orientation_score": 18.0 if i % 2 == 1 else 0.0,
                 "cv_fold": 0 if i < 2 else (i % 4) + 1,
             }
             for i in range(6)
@@ -454,7 +454,7 @@ class TestStage2Controls(unittest.TestCase):
                 sampler=SamplerConfig(epoch_samples=4, max_batch_size=4),
                 modality_dropout=ModalityDropoutConfig(p_nterm_mask_3d=0.30),
                 class_weights=ClassLossWeights(globular=1.35),
-                train_filter=TrainFilterConfig(min_alpha_slab_energy=16.0),
+                train_filter=TrainFilterConfig(min_alpha_slab_score=16.0),
             )
             summary = train_candidate(
                 shards_dir=shards_dir,
@@ -573,7 +573,7 @@ class TestStage2Controls(unittest.TestCase):
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
                 "coarse_tax": CoarseTaxonomy.EUK,
                 "presence_flags": 0,
-                "slab_energy": 18.0,
+                "slab_orientation_score": 18.0,
                 "label_masks": lmask_unoriented,
                 "cv_fold": 1,
             },

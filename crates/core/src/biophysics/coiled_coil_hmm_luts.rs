@@ -1,6 +1,7 @@
 //! Generated static `.rodata` emission and pairwise MRF potential tables for the
-//! Delorenzi & Speed (2002) `MARCOIL-64` + Berger (1995) / `McDonnell` (2006) `Paircoil2` /
-//! Trigg et al. (2011) `Multicoil2` (`d = 1, 3, 4`) block-gated coiled-coil MRF-HMM.
+//! `MARCOIL-64`-inspired + `Paircoil2`/`Multicoil2` (`d = 1, 3, 4`) block-gated coiled-coil
+//! MRF-HMM (empirically calibrated dimensionless MRF scores, not generative Delorenzi & Speed
+//! 2002 HMM posterior probabilities).
 //!
 //! ## Provenance & Zero-Leakage Guarantee
 //! * Estimated exclusively from the public `CoCoNat` `training` split (`CC-BY-4.0`,
@@ -11,7 +12,7 @@
 //! * Hyperparameters frozen strictly via 5-fold out-of-fold CV on `training`
 //!   (`w_ad = 1.35`, `w_surf = 0.86`, `proline_cap = 0.005`, `alpha_shrink = 20.0`,
 //!   `lambda_pair = 0.65`, `p_init = 0.0005`, `p_exit = 0.05`, `p_shift = 0.0001`,
-//!   `P >= 0.50`, `min_len = 14`; 5-fold OOF `MCC = 0.3939`, `FPR = 0.0691`,
+//!   `score >= 0.50`, `min_len = 14`; 5-fold OOF `MCC = 0.3939`, `FPR = 0.0691`,
 //!   `Recall = 0.409`, `heptad_ad_f1 = 0.2425`).
 //! * Reproducible generator: `scripts/generate-marcoil-mrf-luts.py`.
 

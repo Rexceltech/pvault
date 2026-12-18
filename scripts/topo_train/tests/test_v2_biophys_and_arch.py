@@ -336,7 +336,7 @@ class TestV2ArchDropoutAndAuxCleavage(unittest.TestCase):
                 "label_tier": LabelSourceTier.SILVER_SLAB_3D,
                 "coarse_tax": CoarseTaxonomy.BAC,
                 "cv_fold": 1,
-                "slab_energy": 25.0,
+                "slab_orientation_score": 25.0,
             },
             {
                 "acc": "P20002",

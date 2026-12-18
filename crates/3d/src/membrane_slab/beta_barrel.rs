@@ -63,18 +63,18 @@ const MAX_AZIMUTHAL_GAP_RAD: f64 = 160.0 * (core::f64::consts::PI / 180.0);
 const MIN_ANTIPARALLEL_RING_PCT: usize = 70;
 
 /// Inside-out amphipathic β-barrel sidechain polarity thresholds (`Wimley 2003`; `Schulz 2002`),
-/// calibrated on the non-double-counted White & Wimley (1999) single-phase octanol/interface
-/// transfer scale (`INV-W1B-SLAB-DISJOINT-1`). Each traversing β-strand exposes ~4–6 outward
-/// lipid-facing residues across the 22–32 Å outer membrane core, requiring a net hydrophobic
-/// outward face (`mean_out >= 0.35 kcal/mol`), inside-out polarity contrast
-/// (`mean_out - mean_in >= 0.50 kcal/mol`), and a single-phase per-strand lipid stabilization
-/// floor (`>= 1.45 kcal/mol/strand`, excluding large hydrophilic β-propellers).
+/// calibrated on dimensionless single-phase sums of the White & Wimley (1999) octanol and
+/// Wimley & White (1996) POPC-interface scales (`INV-W1B-SLAB-DISJOINT-1`). Each traversing
+/// β-strand exposes ~4–6 outward lipid-facing residues across the 22–32 Å outer membrane core,
+/// requiring a net hydrophobic outward face (`mean_out >= 0.35`), inside-out polarity contrast
+/// (`mean_out - mean_in >= 0.50`), and a per-strand lipid exposure score floor
+/// (`>= 1.45`/strand, excluding large hydrophilic β-propellers).
 const MIN_OUTWARD_SC_ATOMS: usize = 16;
 const MIN_INWARD_SC_ATOMS: usize = 10;
-const MIN_OUTWARD_MEAN_E_KCAL: f32 = 0.35;
-const MIN_POLARITY_CONTRAST_KCAL: f32 = 0.50;
-const MIN_BETA_SLAB_ENERGY_KCAL: f32 = 9.6;
-const MIN_BETA_ENERGY_PER_STRAND_KCAL: f32 = 1.45;
+const MIN_OUTWARD_MEAN_SCORE: f32 = 0.35;
+const MIN_POLARITY_CONTRAST_SCORE: f32 = 0.50;
+const MIN_BETA_SLAB_SCORE: f32 = 9.6;
+const MIN_BETA_SCORE_PER_STRAND: f32 = 1.45;
 /// Inner boundary margin (`1.5 Å` inside `half_h`) where outward interfacial aromatic girdle
 /// residues (`W, F, Y`) receive their single-phase transfer maximum `max(core_e, aro_e)`
 /// (promoting `Tyr` from octanol `0.71` to POPC-interface `0.94` with zero double-counting).
@@ -294,12 +294,13 @@ struct BetaComponentCtx<'a> {
     comp_centroid: [f64; 3],
 }
 
-/// Stage 1 scoring of a β-sheet component along candidate axis `normal`:
-/// precomputes each sheet atom's outward radial sign **once per normal** relative to `comp_centroid`
-/// so inward aqueous-lumen residues contribute `0.0` (eliminating wide-pore lumen cancellation),
-/// weights positive outward transfer energy by strand-axis alignment `|st.axis · normal|` so
-/// sideways slabs across narrow 8-stranded barrels cannot outscore the true barrel axis, and
-/// sweeps `(z_0, h)` via the shared bounded `sweep_1d_slab_window` kernel.
+/// Stage 1 dimensionless orientation-weighted scoring of a β-sheet component along candidate axis
+/// `normal`: precomputes each sheet atom's outward radial sign **once per normal** relative to
+/// `comp_centroid` so inward aqueous-lumen residues contribute `0.0` (eliminating wide-pore lumen
+/// cancellation), multiplies positive outward terms (`> 0`) by strand-axis tilt alignment
+/// `|st.axis · normal|` while leaving negative polar penalties (`<= 0`) unweighted so sideways
+/// slabs across narrow 8-stranded barrels cannot outscore the true barrel axis, and sweeps
+/// `(z_0, h)` via the shared bounded `sweep_1d_slab_window` kernel.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "strand-axis alignment cosine in [0, 1] fits accurately in f32"
@@ -696,7 +697,7 @@ fn validate_beta_barrel_plane(
             secondary_structure: SecondaryStructure::Sheet,
             axial_span_a: st.axial_span_a as f32,
             tilt_deg: st.tilt_deg as f32,
-            lipid_exposure_energy: span_out_e,
+            lipid_exposure_score: span_out_e,
         });
     }
 
@@ -705,10 +706,10 @@ fn validate_beta_barrel_plane(
     }
     let mean_out = out_e_sum / (out_cnt as f32);
     let mean_in = in_e_sum / (in_cnt as f32);
-    let min_strand_energy = MIN_BETA_ENERGY_PER_STRAND_KCAL * (spans.len() as f32);
-    if mean_out < MIN_OUTWARD_MEAN_E_KCAL
-        || (mean_out - mean_in) < MIN_POLARITY_CONTRAST_KCAL
-        || total_slab_e < MIN_BETA_SLAB_ENERGY_KCAL.max(min_strand_energy)
+    let min_strand_score = MIN_BETA_SCORE_PER_STRAND * (spans.len() as f32);
+    if mean_out < MIN_OUTWARD_MEAN_SCORE
+        || (mean_out - mean_in) < MIN_POLARITY_CONTRAST_SCORE
+        || total_slab_e < MIN_BETA_SLAB_SCORE.max(min_strand_score)
     {
         return None;
     }
@@ -719,7 +720,7 @@ fn validate_beta_barrel_plane(
         normal,
         z_center_a: dot_f64(chain.centroid, normal) + ring_z_center,
         half_thickness_a: win.half_thickness_a,
-        slab_energy: total_slab_e,
+        slab_orientation_score: total_slab_e,
         spans,
     })
 }
@@ -875,7 +876,7 @@ pub(crate) fn detect_beta_omp_slab(
         if let Some(res) = evaluate_beta_component(chain, &strands, slice, &hemi_dirs, scratch)
             && best
                 .as_ref()
-                .is_none_or(|b| res.slab_energy > b.slab_energy + 1e-6)
+                .is_none_or(|b| res.slab_orientation_score > b.slab_orientation_score + 1e-6)
         {
             best = Some(res);
         }

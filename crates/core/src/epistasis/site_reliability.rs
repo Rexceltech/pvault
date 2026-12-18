@@ -1,5 +1,5 @@
-//! Per-Site 3D Structural Reliability, `RSALOR`/`ESCOTT` Geometry Physics, & Compartment Redox
-//! Safety Context (`pvault_core::epistasis::site_reliability`).
+//! Per-Site 3D Structural Reliability, `RSALOR`-Inspired / `ESCOTT` Geometry Physics, & Compartment
+//! Redox Safety Context (`pvault_core::epistasis::site_reliability`).
 //!
 //! Provides compact zero-heap per-atom reliability descriptors used by analytical 3D
 //! indels (`pvault_3d::indel_3d`, `pvault_core::epistasis::indel_3d`), `PVVEP07` site-safety
@@ -50,7 +50,9 @@ const ADAPTIVE_FUSION_BURIAL_MIN: f32 = 0.10;
 /// Deep hydrophobic-core ceiling (`1.00`) of the normalized 3D burial prior $b_{\text{burial}}(h)$.
 const ADAPTIVE_FUSION_BURIAL_MAX: f32 = 1.00;
 
-/// `RSALOR` (Tsishyn et al. 2025) solvent-accessibility attenuation strength ($\theta = 0.75$).
+/// Solvent-accessibility attenuation amplitude ($\theta = 0.75$, giving a `[0.25, 1.00]` affine
+/// floor) for the empirically modified `RSALOR`-inspired site-reliability scaling in
+/// [`SiteFusionReliability::rsalor_msa_scale`].
 const RSALOR_RSA_ATTENUATION: f32 = 0.75;
 
 /// Sublinear coalescent-branch scale (`1.0`) mapping `sqrt(sampled_rows)` of GEMME-active clades
@@ -358,8 +360,16 @@ impl SiteFusionReliability {
         self
     }
 
-    /// Evaluates the `RSALOR` (Tsishyn et al. 2025) + `ESCOTT` (Tekpinar et al. 2024)
-    /// conservation-protected solvent-accessibility amplitude factor.
+    /// Evaluates an empirically modified conservation-protected solvent-accessibility amplitude
+    /// factor in `[0.25, 1.00]` **inspired by** `RSALOR` (Tsishyn et al. 2025, `LOR * (1 - RSA)`)
+    /// and `ESCOTT` (Tekpinar et al. 2024), rather than the literal `LOR * (1 - RSA)` equation:
+    ///
+    /// - `beta_rsalor = burial_fraction() * epi_fold_confidence()`
+    /// - `c_eff_raw = clamp(r_msa * max(col_conservation, patch_conservation)^2, 0, 1)`
+    /// - `c_eff = sqrt(c_eff_raw)` on verified `PV3DASM2` oligomeric interfaces, else `c_eff_raw`
+    /// - `psi_var = (1 - beta_rsalor) * (1 - c_eff)`
+    /// - `scale = clamp(1 - 0.75 * psi_var, 0, 1) in [0.25, 1.00]` (failing closed to `1.0` on
+    ///   unannotated `PredictedPlddt` sentinels `> 100`).
     #[inline]
     #[must_use]
     pub fn rsalor_msa_scale(self, msa: MsaFusionContext, col_conservation: f32) -> f32 {

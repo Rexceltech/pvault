@@ -1,6 +1,12 @@
-//! Branch A: Deterministic $\alpha$-Helical Transmembrane Bilayer Slab Scanner (`TMDET` / `PPM 3.0`)
-//! with Multi-Scale Normal Refinement, AABB-Pruned Bundle-Packing Admission, and Protruding
-//! Single-Pass Bitopic TM Detection (`INV-3D-MEMBRANE-SLAB-1`, `INV-3D-MEMBRANE-SLAB-PERF-2`).
+//! Branch A: Deterministic $\alpha$-Helical Transmembrane Bilayer Slab Scanner (inspired by
+//! `TMDET` / `PPM 3.0`) with Multi-Scale Normal Refinement, AABB-Pruned Bundle-Packing Admission,
+//! and Protruding Single-Pass Bitopic TM Detection (`INV-3D-MEMBRANE-SLAB-1`,
+//! `INV-3D-MEMBRANE-SLAB-PERF-2`).
+//!
+//! Uses a dimensionless orientation-weighted hydrophobic-slab objective: favorable hydrophobic and
+//! interfacial residue terms (`> 0`) are weighted by helix-axis tilt alignment
+//! $|\hat{\mathbf{a}}_i \cdot \mathbf{n}|$ (and `0.25` for non-helix exterior residues), while
+//! polar/charged penalties (`<= 0`) remain unweighted (`1.0`).
 
 use super::scoring::{
     COARSE_ALPHA_HEMI_DIRS, ProjectedSample, SlabSweepScratch, SlabWindow1d, dot_f64,
@@ -46,30 +52,31 @@ const SLAB_HELIX_COLLECT_PAD_A: f64 = 4.0;
 /// Maximum axial distance (`h + 5.0 Å`) of a helix midpoint from `z_center`.
 const SLAB_HELIX_MIDPOINT_PAD_A: f64 = 5.0;
 
-/// Minimum lipid-exposure transfer energy (kcal/mol, White & Wimley 1999 whole-residue octanol
-/// scale) for a helix to seed a multi-pass α-TM bundle (empirical admission cutoff scaled for
-/// the whole-residue peptide-bond baseline).
-const MIN_SEED_HELIX_LIPID_E: f32 = 3.5;
+/// Minimum dimensionless lipid-exposure score (sum of White & Wimley 1999 octanol weights) for a
+/// helix to seed a multi-pass α-TM bundle (empirical admission cutoff scaled for the
+/// whole-residue peptide-bond baseline).
+const MIN_SEED_HELIX_LIPID_SCORE: f32 = 3.5;
 
-/// Minimum mean exterior transfer energy (kcal/mol/res, White & Wimley 1999 whole-residue octanol
-/// scale) for a lipid-confirmed seed helix.
-const MIN_SEED_HELIX_MEAN_EXT_E: f32 = 0.25;
+/// Minimum mean exterior lipid-exposure score per residue (White & Wimley 1999 octanol scale)
+/// for a lipid-confirmed seed helix.
+const MIN_SEED_HELIX_MEAN_EXT_SCORE: f32 = 0.25;
 
-/// Minimum whole-slab objective score (kcal/mol, WW96 octanol + interfacial aromatic belt) for a
-/// confirmed multi-pass α-TM bundle.
+/// Minimum dimensionless orientation-weighted whole-slab objective score for a confirmed
+/// multi-pass α-TM bundle.
 const MIN_MULTIPASS_SLAB_SCORE: f32 = 8.0;
 
-/// Minimum sum of seed helix lipid-exposure energies (kcal/mol) for a confirmed multi-pass bundle.
-const MIN_MULTIPASS_SEED_SUM_E: f32 = 8.0;
+/// Minimum sum of seed helix lipid-exposure scores for a confirmed multi-pass bundle.
+const MIN_MULTIPASS_SEED_SUM_SCORE: f32 = 8.0;
 
-/// Minimum whole-slab objective score (kcal/mol) for a global single-pass α-TM helix.
+/// Minimum dimensionless orientation-weighted whole-slab objective score for a global single-pass
+/// α-TM helix.
 const MIN_SINGLE_PASS_SLAB_SCORE: f32 = 5.0;
 
-/// Minimum exterior lipid-exposure energy (kcal/mol, WW96 octanol) for a global single-pass α-TM helix.
-const MIN_SINGLE_PASS_LIPID_E: f32 = 6.5;
+/// Minimum dimensionless exterior lipid-exposure score for a global single-pass α-TM helix.
+const MIN_SINGLE_PASS_LIPID_SCORE: f32 = 6.5;
 
-/// Minimum mean exterior transfer energy (kcal/mol/res, WW96 octanol) for a single-pass α-TM helix.
-const MIN_SINGLE_PASS_MEAN_EXT_E: f32 = 0.40;
+/// Minimum mean exterior lipid-exposure score per residue for a single-pass α-TM helix.
+const MIN_SINGLE_PASS_MEAN_EXT_SCORE: f32 = 0.40;
 
 /// Minimum axial traversal (`>= 18.0 Å`) for a single-pass α-TM helix.
 const MIN_SINGLE_PASS_AXIAL_SPAN_A: f64 = 18.0;
@@ -79,15 +86,15 @@ const MIN_SINGLE_PASS_LEN_AA: usize = 15;
 
 /// Strict protruding single-pass TM fallback constants (for bitopic Type-I/II receptors whose
 /// flexible linker places a large soluble ectodomain in the same z-band as TM1 or whose helix
-/// continues smoothly into a hydrophilic juxtamembrane cytoplasmic helix), calibrated to the
-/// White & Wimley (1999) whole-residue octanol scale.
+/// continues smoothly into a hydrophilic juxtamembrane cytoplasmic helix), calibrated on the
+/// dimensionless White & Wimley (1999) octanol exposure score scale.
 const PROTRUDING_TM_MIN_LEN_AA: usize = 14;
 const PROTRUDING_TM_TARGET_WIN_AA: usize = 19;
 const PROTRUDING_TM_MIN_AXIAL_A: f64 = 17.5;
 const PROTRUDING_TM_MAX_HSE_UP: u8 = 10;
 const PROTRUDING_TM_MIN_EXPOSED_PCT: usize = 75;
-const PROTRUDING_TM_MIN_LIPID_E: f32 = 7.5;
-const PROTRUDING_TM_MIN_MEAN_E: f32 = 0.45;
+const PROTRUDING_TM_MIN_LIPID_SCORE: f32 = 7.5;
+const PROTRUDING_TM_MIN_MEAN_SCORE: f32 = 0.45;
 
 /// Inter-helix $C_\alpha$ packing contact cutoff (`12.0 Å`, `144.0 Å²`) and minimum contact count
 /// for transitive bundle-packing admission of polar/pore helices in confirmed multi-pass bundles.
@@ -101,7 +108,7 @@ struct AlphaHelixCandidate {
     end0: usize,
     axis: [f64; 3],
     axial_span_a: f64,
-    lipid_exposure_energy: f32,
+    lipid_exposure_score: f32,
     mean_ext_e: f32,
     ext_count: usize,
     core_charged_ext_count: usize,
@@ -453,13 +460,14 @@ fn evaluate_helix_run(
     } else {
         0.0
     };
-    let is_seed = lipid_e >= MIN_SEED_HELIX_LIPID_E && mean_ext_e >= MIN_SEED_HELIX_MEAN_EXT_E;
+    let is_seed =
+        lipid_e >= MIN_SEED_HELIX_LIPID_SCORE && mean_ext_e >= MIN_SEED_HELIX_MEAN_EXT_SCORE;
     Some(AlphaHelixCandidate {
         start0,
         end0,
         axis: bounds.axis,
         axial_span_a,
-        lipid_exposure_energy: lipid_e,
+        lipid_exposure_score: lipid_e,
         mean_ext_e,
         ext_count,
         core_charged_ext_count,
@@ -570,7 +578,7 @@ fn admit_alpha_spans(
         if c.is_seed {
             admitted[idx] = true;
             queue.push(idx);
-            seed_sum_e += c.lipid_exposure_energy;
+            seed_sum_e += c.lipid_exposure_score;
         }
     }
     if queue.is_empty() {
@@ -593,7 +601,7 @@ fn admit_alpha_spans(
 
     let admitted_count = admitted.iter().filter(|&&b| b).count();
     if admitted_count >= 2 {
-        if win.score < MIN_MULTIPASS_SLAB_SCORE || seed_sum_e < MIN_MULTIPASS_SEED_SUM_E {
+        if win.score < MIN_MULTIPASS_SLAB_SCORE || seed_sum_e < MIN_MULTIPASS_SEED_SUM_SCORE {
             return None;
         }
     } else {
@@ -608,8 +616,8 @@ fn admit_alpha_spans(
             || span_len < MIN_SINGLE_PASS_LEN_AA
             || sole.axial_span_a < MIN_SINGLE_PASS_AXIAL_SPAN_A
             || !ext_ok
-            || sole.lipid_exposure_energy < MIN_SINGLE_PASS_LIPID_E
-            || sole.mean_ext_e < MIN_SINGLE_PASS_MEAN_EXT_E
+            || sole.lipid_exposure_score < MIN_SINGLE_PASS_LIPID_SCORE
+            || sole.mean_ext_e < MIN_SINGLE_PASS_MEAN_EXT_SCORE
             || sole.core_charged_ext_count > 1
         {
             return None;
@@ -617,7 +625,7 @@ fn admit_alpha_spans(
     }
 
     // On flat discrete-histogram plateaus, snap to the exact SO(3)-equivariant principal axis of
-    // the admitted TM helices whenever it achieves equivalent or better slab energy.
+    // the admitted TM helices whenever it achieves equivalent or better slab orientation score.
     let mut final_normal = normal;
     let mut final_win = win;
     if let Some(bundle_n) = bundle_principal_axis(&candidates, &admitted) {
@@ -650,7 +658,7 @@ fn admit_alpha_spans(
             secondary_structure: SecondaryStructure::Helix,
             axial_span_a: c.axial_span_a as f32,
             tilt_deg: tilt_deg as f32,
-            lipid_exposure_energy: c.lipid_exposure_energy,
+            lipid_exposure_score: c.lipid_exposure_score,
         });
     }
     spans.sort_by_key(|s| (s.start_1based, s.end_1based));
@@ -659,7 +667,7 @@ fn admit_alpha_spans(
         normal: final_normal,
         z_center_a: dot_f64(chain.centroid, final_normal) + final_win.z_center_rel,
         half_thickness_a: final_win.half_thickness_a,
-        slab_energy: final_win.score,
+        slab_orientation_score: final_win.score,
         spans,
     })
 }
@@ -695,8 +703,8 @@ fn score_protruding_helix_window(
     let max_charged = usize::from(len >= 16);
     if protruding_cnt.saturating_mul(100) < len.saturating_mul(PROTRUDING_TM_MIN_EXPOSED_PCT)
         || ext_cnt == 0
-        || lipid_e < PROTRUDING_TM_MIN_LIPID_E
-        || (lipid_e / (ext_cnt as f32)) < PROTRUDING_TM_MIN_MEAN_E
+        || lipid_e < PROTRUDING_TM_MIN_LIPID_SCORE
+        || (lipid_e / (ext_cnt as f32)) < PROTRUDING_TM_MIN_MEAN_SCORE
         || core_charged > max_charged
     {
         return None;
@@ -724,14 +732,14 @@ fn score_protruding_helix_window(
         normal: axis,
         z_center_a: dot_f64(chain.centroid, axis) + dot_f64(centroid, axis),
         half_thickness_a: half_h,
-        slab_energy: lipid_e,
+        slab_orientation_score: lipid_e,
         spans: vec![MembraneSlabSpan {
             start_1based: s1,
             end_1based: e1,
             secondary_structure: SecondaryStructure::Helix,
             axial_span_a: axial_span as f32,
             tilt_deg: 0.0,
-            lipid_exposure_energy: lipid_e,
+            lipid_exposure_score: lipid_e,
         }],
     })
 }
@@ -767,7 +775,7 @@ fn detect_protruding_single_pass_tm(chain: &PreparedSlabChain) -> Option<Membran
             if let Some(cand) = score_protruding_helix_window(chain, w_s0, w_s0 + win_len)
                 && best
                     .as_ref()
-                    .is_none_or(|b| cand.slab_energy > b.slab_energy + 1e-6)
+                    .is_none_or(|b| cand.slab_orientation_score > b.slab_orientation_score + 1e-6)
             {
                 best = Some(cand);
             }
@@ -817,7 +825,7 @@ pub(crate) fn detect_alpha_tm_slab(
         if let Some(res) = admit_alpha_spans(chain, &ext_atoms, ref_n, fine_w, scratch)
             && best
                 .as_ref()
-                .is_none_or(|b| res.slab_energy > b.slab_energy + 1e-6)
+                .is_none_or(|b| res.slab_orientation_score > b.slab_orientation_score + 1e-6)
         {
             best = Some(res);
         }

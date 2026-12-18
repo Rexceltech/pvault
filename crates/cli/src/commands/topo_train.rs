@@ -34,8 +34,8 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
         max_seq_len: args.max_seq_len,
         max_shard_bytes: args.max_shard_mb.saturating_mul(1024 * 1024),
         slab_gate: SlabConfidenceGate {
-            min_alpha_slab_energy: args.min_alpha_slab_energy,
-            min_beta_slab_energy: args.min_beta_slab_energy,
+            min_alpha_slab_score: args.min_alpha_slab_score,
+            min_beta_slab_score: args.min_beta_slab_score,
             min_afdb_slab_mean_plddt: args.min_afdb_slab_plddt,
         },
         scan_p3d_beta_omp: args.scan_p3d_beta_omp,

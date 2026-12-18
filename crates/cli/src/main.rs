@@ -1303,12 +1303,12 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Maximum uncompressed size in MiB per flushed `PVTSHD` shard (default `256`)
     #[arg(long, default_value_t = 256)]
     pub(crate) max_shard_mb: u64,
-    /// Minimum 3D membrane-slab energy (`kcal/mol`) to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)
+    /// Minimum dimensionless 3D membrane-slab orientation score to admit an `AlphaTM` `SilverSlab3d` label (default `12.0`)
     #[arg(long, default_value_t = 12.0)]
-    pub(crate) min_alpha_slab_energy: f32,
-    /// Minimum 3D membrane-slab energy (`kcal/mol`) to admit a `BetaOMP` `SilverSlab3d` label (default `18.0`)
+    pub(crate) min_alpha_slab_score: f32,
+    /// Minimum dimensionless 3D membrane-slab orientation score to admit a `BetaOMP` `SilverSlab3d` label (default `18.0`)
     #[arg(long, default_value_t = 18.0)]
-    pub(crate) min_beta_slab_energy: f32,
+    pub(crate) min_beta_slab_score: f32,
     /// Minimum mean AFDB `pLDDT` (`0..=100`) to admit an `AFDB` `SilverSlab3d` label (default `70`)
     #[arg(long, default_value_t = 70)]
     pub(crate) min_afdb_slab_plddt: u8,

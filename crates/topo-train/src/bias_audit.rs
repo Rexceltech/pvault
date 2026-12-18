@@ -82,12 +82,12 @@ pub struct HelixCountAgreement {
     pub within_one_rate: f64,
 }
 
-/// Single row of the `slab_energy` confidence-margin calibration grid.
+/// Single row of the `slab_orientation_score` confidence-margin calibration grid.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MarginThresholdRow {
     pub class_name: String,
     pub modality: String,
-    pub min_slab_energy: f32,
+    pub min_slab_score: f32,
     pub true_positives: usize,
     pub total_positives: usize,
     pub recall: f64,
@@ -127,7 +127,7 @@ pub struct BiasAuditSample {
 #[derive(Clone, Debug)]
 pub struct SlabAuditObs {
     pub class: MembraneSlabClass,
-    pub slab_energy: f32,
+    pub slab_orientation_score: f32,
     pub mean_plddt: Option<u8>,
     pub spans: Vec<Span1Based>,
 }
@@ -137,7 +137,7 @@ impl SlabAuditObs {
     pub fn from_projected(proj: &ProjectedChainSlab) -> Self {
         Self {
             class: proj.class,
-            slab_energy: proj.slab_energy,
+            slab_orientation_score: proj.slab_orientation_score,
             mean_plddt: proj.mean_plddt,
             spans: proj.spans.clone(),
         }
@@ -484,7 +484,7 @@ fn compute_margin_row(
             continue;
         };
         let plddt_ok = use_pdb || obs.mean_plddt.is_some_and(|p| p >= 70);
-        let fires = plddt_ok && obs.class == target_cls && obs.slab_energy >= min_energy;
+        let fires = plddt_ok && obs.class == target_cls && obs.slab_orientation_score >= min_energy;
         if s.is_soluble_negative {
             total_soluble += 1;
             if fires {
@@ -513,7 +513,7 @@ fn compute_margin_row(
     MarginThresholdRow {
         class_name: class_name.to_owned(),
         modality: modality.to_owned(),
-        min_slab_energy: min_energy,
+        min_slab_score: min_energy,
         true_positives,
         total_positives,
         recall: ratio(true_positives, total_positives),
@@ -705,11 +705,11 @@ fn write_helix_and_margin_section(md: &mut String, report: &BiasAuditReport) {
 
     let _ = writeln!(
         md,
-        "\n### Confidence Margin Grid (`slab_energy` kcal/mol)\n"
+        "\n### Confidence Margin Grid (`slab_orientation_score`, dimensionless)\n"
     );
     let _ = writeln!(
         md,
-        "| Class | Modality | Min `slab_energy` | Positive Recall | Soluble FPR | Span F1 | Exact Count Rate (on TP) |"
+        "| Class | Modality | Min `slab_orientation_score` | Positive Recall | Soluble FPR | Span F1 | Exact Count Rate (on TP) |"
     );
     let _ = writeln!(md, "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |");
     for m in &report.margin_grid {
@@ -718,7 +718,7 @@ fn write_helix_and_margin_section(md: &mut String, report: &BiasAuditReport) {
             "| {} | {} | {:.1} | {:.4} ({}/{}) | {:.4} ({}/{}) | {:.4} | {:.4} |",
             m.class_name,
             m.modality,
-            m.min_slab_energy,
+            m.min_slab_score,
             m.recall,
             m.true_positives,
             m.total_positives,
@@ -732,9 +732,9 @@ fn write_helix_and_margin_section(md: &mut String, report: &BiasAuditReport) {
 
     let _ = writeln!(
         md,
-        "\n### Active Calibrated `SilverSlab3d` Admission Gate\n- `min_alpha_slab_energy = {:.1} kcal/mol`\n- `min_beta_slab_energy = {:.1} kcal/mol`\n- `min_afdb_slab_mean_plddt = {}`\n- Modeled coverage floor: `slab_observed_count >= 50% of seq_len OR >= 100 aa` with `>= 1` surviving target-mapped span (`RefSegmentTarget::ExactAccession`).\n",
-        report.calibrated_gate.min_alpha_slab_energy,
-        report.calibrated_gate.min_beta_slab_energy,
+        "\n### Active Calibrated `SilverSlab3d` Admission Gate\n- `min_alpha_slab_score = {:.1}` (dimensionless)\n- `min_beta_slab_score = {:.1}` (dimensionless)\n- `min_afdb_slab_mean_plddt = {}`\n- Modeled coverage floor: `slab_observed_count >= 50% of seq_len OR >= 100 aa` with `>= 1` surviving target-mapped span (`RefSegmentTarget::ExactAccession`).\n",
+        report.calibrated_gate.min_alpha_slab_score,
+        report.calibrated_gate.min_beta_slab_score,
         report.calibrated_gate.min_afdb_slab_mean_plddt,
     );
 }

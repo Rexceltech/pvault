@@ -117,7 +117,7 @@ impl PvtshdShardBuilder {
         );
         ensure!(
             item.record.n_eff.is_finite()
-                && item.record.slab_energy.is_finite()
+                && item.record.slab_orientation_score.is_finite()
                 && item.msa_profile_f32.iter().all(|v| v.is_finite())
                 && item.struct_3d_f32.iter().all(|v| v.is_finite()),
             "ExtractedProteinItem '{}' contains non-finite f32 values",
@@ -497,8 +497,8 @@ fn validate_shard_relational_invariants(
             "PVTSHD01 record {i} span {start}..{end} exceeds total_residues {total_res}"
         );
         ensure!(
-            rec.n_eff.is_finite() && rec.n_eff >= 1.0 && rec.slab_energy.is_finite(),
-            "PVTSHD01 record {i} has non-finite or invalid n_eff/slab_energy"
+            rec.n_eff.is_finite() && rec.n_eff >= 1.0 && rec.slab_orientation_score.is_finite(),
+            "PVTSHD01 record {i} has non-finite or invalid n_eff/slab_orientation_score"
         );
     }
     for (pos, &mask) in label_mask_u16.iter().enumerate() {

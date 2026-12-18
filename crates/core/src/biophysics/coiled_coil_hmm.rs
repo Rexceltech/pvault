@@ -1,7 +1,15 @@
-//! Clean-room Delorenzi & Speed (2002) *Bioinformatics* 18(4):617–625 `MARCOIL-64` windowless
-//! coiled-coil Hidden Markov Model with Berger et al. (1995) `PairCoil` / `McDonnell` et al. (2006)
-//! `Paircoil2` / Trigg et al. (2011) `Multicoil2` (`d = 1, 3, 4`) block-gated pairwise MRF
-//! potentials and exact Rabiner-scaled $O(L)$ Forward-Backward decoding.
+//! Clean-room `MARCOIL-64`-inspired windowless coiled-coil MRF-HMM (combining the 64-state
+//! automaton topology of Delorenzi & Speed 2002 *Bioinformatics* 18(4):617–625 with Berger et al.
+//! 1995 `PairCoil` / `McDonnell` et al. 2006 `Paircoil2` / Trigg et al. 2011 `Multicoil2`
+//! `d = 1, 3, 4` block-gated pairwise MRF potentials and exact Rabiner-scaled $O(L)$
+//! Forward-Backward decoding).
+//!
+//! ## Score Semantics (Calibrated Dimensionless MRF Score — Not Generative HMM Posterior)
+//! Because the emission LUTs apply power-warped heptad core/surface exponents (`w_ad = 1.35`,
+//! `w_surf = 0.86`) and a Proline cap alongside `CoCoNat`-trained `(d = 1, 3, 4)` conditional PMI
+//! pairwise MRF factors (`lambda_pair = 0.65`), the normalized Forward-Backward outputs in
+//! `[0.0, 1.0]` are **empirically calibrated dimensionless MRF scores** (calibrated via 5-fold CV
+//! on `CoCoNat` `training`), **not** generative Delorenzi & Speed (2002) HMM posterior probabilities.
 //!
 //! ## Architecture & Mathematical Guarantees
 //! * **64 Hidden States & Exact Block-Gated Paircoil2 MRF (`INV-CC-MARCOIL-HMM-1`)**: State `0`
@@ -60,9 +68,13 @@ const PAIR_NEUTRAL_U8X8: [u8; 8] = [MARCOIL_PAIR_NEUTRAL_U8; 8];
 /// (Walshaw & Woolfson 2001; Delorenzi & Speed 2002 short coiled-coil minimum).
 pub const COILED_COIL_MIN_SPAN_LEN: usize = 14;
 
-/// Standard published Delorenzi & Speed (2002) posterior probability threshold (`P >= 0.50`)
-/// for calling coiled-coil segments.
-pub const MARCOIL_POSTERIOR_THRESHOLD: f32 = 0.50;
+/// Empirically calibrated dimensionless MRF score threshold (`score >= 0.50`, frozen via 5-fold CV
+/// on `CoCoNat` `training`) for calling coiled-coil segments.
+///
+/// Note: Because the model applies power-warped emission exponents (`w_ad = 1.35`, `w_surf = 0.86`)
+/// and `(d = 1, 3, 4)` pairwise MRF potentials, this threshold operates on a calibrated MRF score
+/// in `[0.0, 1.0]` rather than a Delorenzi & Speed (2002) generative HMM posterior probability.
+pub const MARCOIL_MRF_SCORE_THRESHOLD: f32 = 0.50;
 
 /// Background-to-Block-0 initiation probability (`p_init = 0.0005`, split uniformly as
 /// `p_init / 7` across all 7 entry heptad phases `a..g`; frozen via 5-fold CV on `CoCoNat`
@@ -855,14 +867,14 @@ impl CoiledCoilHmmWorkspace {
         let len = seq.len();
         let mut i = 0usize;
         while i < len {
-            if self.post_cc[i] < MARCOIL_POSTERIOR_THRESHOLD {
+            if self.post_cc[i] < MARCOIL_MRF_SCORE_THRESHOLD {
                 i += 1;
                 continue;
             }
             let start = i;
             let mut peak = self.post_cc[i];
             i += 1;
-            while i < len && self.post_cc[i] >= MARCOIL_POSTERIOR_THRESHOLD {
+            while i < len && self.post_cc[i] >= MARCOIL_MRF_SCORE_THRESHOLD {
                 if self.post_cc[i] > peak {
                     peak = self.post_cc[i];
                 }
@@ -1656,7 +1668,7 @@ mod tests {
         visit_coiled_coil_segments_residues(&seq, |s| segs.push(s));
         assert_eq!(segs.len(), usize::from(cnt));
         assert!(segs[0].len() >= COILED_COIL_MIN_SPAN_LEN);
-        assert!(segs[0].peak_hmm_score >= MARCOIL_POSTERIOR_THRESHOLD);
+        assert!(segs[0].peak_hmm_score >= MARCOIL_MRF_SCORE_THRESHOLD);
 
         let mut mask = vec![false; seq.len()];
         mark_coiled_coil_heptad_core_mask_hmm(&seq, &mut mask);

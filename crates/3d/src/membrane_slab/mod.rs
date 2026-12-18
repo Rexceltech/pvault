@@ -1,10 +1,24 @@
-//! Deterministic First-Principles 3D Lipid-Bilayer Membrane-Plane Slab Detector (`RM-177` / `E48`,
+//! Deterministic 3D Lipid-Bilayer Membrane-Plane Slab Detector (`RM-177` / `E48`,
 //! `INV-3D-MEMBRANE-SLAB-1`, `INV-3D-MEMBRANE-SLAB-PERF-2`).
 //!
 //! Implements a `#![deny(unsafe_code)]`, `wasm32`-clean, $SE(3)$-invariant 3D bilayer-plane
-//! classifier (`Tusnády et al. 2005 TMDET`; `Lomize et al. 2022 PPM 3.0`) over existing
-//! [`BackboneResidueAtoms`] (`Cα`/`Cβ`), Kabsch–Sander `DSSP` secondary structure, Hamelryck
-//! `HSE-up <= 12` exterior exposure, and modality-pure [`PerResidue3dQuality`] gating:
+//! classifier **inspired by** `Tusnády et al. 2005` (`TMDET`) and `Lomize et al. 2022` (`PPM 3.0`)
+//! over existing [`BackboneResidueAtoms`] (`Cα`/`Cβ`), Kabsch–Sander `DSSP` secondary structure,
+//! Hamelryck `HSE-up <= 12` exterior exposure, and modality-pure [`PerResidue3dQuality`] gating.
+//!
+//! ## Scoring Semantics (Dimensionless Orientation-Weighted Objective — Not Physical $\Delta G$)
+//! Per-residue input weights are drawn verbatim from the White & Wimley (1999) whole-residue
+//! octanol scale and the Wimley & White (1996) POPC-interface scale, **but** the resulting slab
+//! objective (`slab_orientation_score`) and span totals (`lipid_exposure_score`) are
+//! **dimensionless orientation-weighted scores**, not physical water-to-membrane transfer free
+//! energies ($\Delta G_{\text{transfer}}$ in `kcal/mol`):
+//! - During normal scanning, favorable hydrophobic/interfacial residue terms (`> 0`) are
+//!   multiplied by helix/strand tilt alignment $|\hat{\mathbf{a}}_i \cdot \mathbf{n}|$ (and
+//!   `0.25` for non-helix exterior residues in Branch A), whereas polar/charged penalties
+//!   (`<= 0`) remain unweighted (`1.0`) to penalize polar faces regardless of tilt.
+//! - The objective omits continuous-dielectric solvation profiles, Born/dipole electrostatics,
+//!   and explicit hydrogen-bond desolvation terms from Lomize `PPM 3.0`.
+//!
 //! - **Branch A (`AlphaTm`)**: deterministic Fibonacci-hemisphere scan + multi-scale local
 //!   refinement + AABB-pruned multi-pass bundle-packing admission + protruding single-pass TM
 //!   detection.
@@ -132,9 +146,10 @@ pub struct MembraneSlabSpan {
     pub axial_span_a: f32,
     /// Acute angle (degrees, `[0, 90]`) between the segment axis and bilayer normal $\mathbf{n}$.
     pub tilt_deg: f32,
-    /// Sum of lipid-facing water-to-hydrocarbon transfer energy across the span (kcal/mol;
-    /// positive = lipid-favorable; may be $\le 0$ on bundle-packed polar/pore helices).
-    pub lipid_exposure_energy: f32,
+    /// Dimensionless sum of lipid-facing residue exposure terms across the span (derived from
+    /// White & Wimley 1999 / Wimley & White 1996 per-residue scales; positive = lipid-favorable;
+    /// may be $\le 0$ on bundle-packed polar/pore helices; not a physical transfer $\Delta G$).
+    pub lipid_exposure_score: f32,
 }
 
 /// Cohesive borrowed input descriptor for [`detect_membrane_slab`] (`INV-3D-MEMBRANE-SLAB-1`).
@@ -186,8 +201,9 @@ pub struct MembraneSlabResult {
     pub z_center_a: f64,
     /// Fitted hydrophobic core half-thickness $h \in [11.0, 17.0]\text{ \AA}$ (`0.0` when `Soluble`).
     pub half_thickness_a: f32,
-    /// Winning lipid-facing transfer + interfacial aromatic belt objective score (`kcal/mol`).
-    pub slab_energy: f32,
+    /// Winning dimensionless orientation-weighted hydrophobic-slab + interfacial aromatic belt
+    /// objective score (not a physical transfer $\Delta G$ in `kcal/mol`).
+    pub slab_orientation_score: f32,
     /// Sorted, non-overlapping bilayer-traversing spans (`empty` when `Soluble`).
     pub spans: Vec<MembraneSlabSpan>,
 }
@@ -208,7 +224,7 @@ impl MembraneSlabResult {
             normal: [0.0, 0.0, 1.0],
             z_center_a: 0.0,
             half_thickness_a: 0.0,
-            slab_energy: 0.0,
+            slab_orientation_score: 0.0,
             spans: Vec::new(),
         }
     }
@@ -419,10 +435,10 @@ fn is_polymer_continuous_with_prev(
         && dist_sq(prev.c, curr.n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
 }
 
-/// Exact Cauchy-Schwarz + positive-energy upper-bound prefilter for Branch A (`AlphaTm`):
+/// Exact Cauchy-Schwarz + positive-score upper-bound prefilter for Branch A (`AlphaTm`):
 /// returns `true` only if at least one maximal post-SP kink-bridged (`<= 2 aa`) structured
 /// `DSSP::Helix` run can mathematically satisfy `helix_aa >= 12`, `axial_span >= 15.0 Å`, and
-/// `lipid_exposure_energy >= 3.5 kcal/mol` (White & Wimley 1999 octanol) along some unit normal $\mathbf{n} \in S^2$.
+/// `lipid_exposure_score >= 3.5` (White & Wimley 1999 octanol scale sum) along some unit normal $\mathbf{n} \in S^2$.
 fn has_possible_alpha_seed_run(
     atoms_slice: &[BackboneResidueAtoms],
     residues_slice: &[Residue],
@@ -764,11 +780,11 @@ pub fn detect_membrane_slab(input: &MembraneSlabInput<'_>) -> MembraneSlabResult
         (None, Some(b)) => b,
         (Some(a), Some(b)) => {
             // Deterministic arbitration: a verified closed >= 8-stranded β-barrel (or a β-barrel
-            // with strictly more slab residues and >= slab energy) takes precedence over a minor
+            // with strictly more slab residues and >= slab orientation score) takes precedence over a minor
             // hydrophobic plug/leader helix; otherwise predominantly α-helical bundles win.
             let beta_wins = b.spans.len() >= 8
                 || (span_residue_total(&b.spans) > span_residue_total(&a.spans)
-                    && b.slab_energy >= a.slab_energy);
+                    && b.slab_orientation_score >= a.slab_orientation_score);
             if beta_wins { b } else { a }
         }
     }

@@ -342,7 +342,7 @@ fn bench_p3d(c: &mut Criterion) {
                 &[],
                 PerResidue3dQuality::Unannotated,
             ));
-            black_box((res.class, res.spans.len(), res.slab_energy))
+            black_box((res.class, res.spans.len(), res.slab_orientation_score))
         });
     });
 

@@ -2427,8 +2427,8 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     let mut seed_cache = std::collections::HashMap::new();
     let mut initialized_tracking = false;
     // Phase A: complete native-length Pass 2 / Pass 3 strictly inside `native_min..=native_max`
-    // before evaluating adaptive excised-domain host containment, protecting deep native families
-    // (e.g., 1APS 98 aa) from Stage-0/1 TopK eviction by `200..4,096 aa` multi-domain proteins.
+    // before evaluating adaptive excised-domain host containment, protecting deep native short
+    // domain families from Stage-0/1 TopK eviction by `200..4,096 aa` multi-domain proteins.
     if ctx.should_run_pass2(&hits) {
         for hit in &hits {
             seen_clusters.insert(hit.cluster_id.get());

@@ -7,7 +7,9 @@
 //!   (Hessa et al., 2007 *Nature* 450:1026-1030, $L \in \{19..=23\}$, primary initiation at
 //!   $\le 0.00\text{ kcal/mol}$ and Fig. 4 cooperative multi-pass bound $\le +2.00\text{ kcal/mol}$).
 //!   Covers Sec61-inserted $\alpha$-helical TM domains only (excludes outer-membrane $\beta$-barrel OMPs).
-//! - Delorenzi & Speed (2002) `MARCOIL-64` MRF-HMM coiled coils and 20-aa Wootton-Federhen `SEG20` IDR tracts.
+//! - `MARCOIL-64`-inspired `(d=1,3,4)` CoCoNat-calibrated MRF-HMM coiled-coil scorer (dimensionless
+//!   MRF score, not Delorenzi & Speed 2002 generative HMM posteriors) and 20-aa Wootton-Federhen
+//!   `SEG20` IDR tracts.
 
 use super::super::{KYTE_DOOLITTLE_TENTHS_32, Residue};
 use super::terminal::{unpack_tail_w40, visit_packed_5bit_codes};
