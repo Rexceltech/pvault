@@ -86,11 +86,11 @@ curl -fL -o models/pvtopo01_v3_a1_5fold.pvtopo \
   https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo01_v3_a1_5fold.pvtopo
 echo "8d0505eef94d75dbca5750166de18a4b6a0a3d4b7583b0ea979db7e69ef50965  models/pvtopo01_v3_a1_5fold.pvtopo" | sha256sum -c -
 
-# Run a construct audit with both pvault-VEP (PVVEP07) and PVTOPO01 v3
+# Run a construct audit with both pvault-VEP (PVVEP08) and PVTOPO01 v3
 pvault audit \
   --vault sprot2503.pvault \
   --p3d structures.p3d \
-  --vep-model models/pvvep07_v72_fold1.pvvep \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
   --topo-model models/pvtopo01_v3_a1_5fold.pvtopo \
   --parent P04637 \
   --mutations R175H

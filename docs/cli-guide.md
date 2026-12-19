@@ -220,14 +220,14 @@ pvault serve-mcp \
 
 Evaluate ProteinGym-compatible deep mutational scanning (DMS) or clinical substitution/indel manifests in either **standalone** (`.a2m`/`.a3m` + optional `.pdb`/`.cif`) or **vault** (live `.pvault` + optional `.p3d`) mode.
 
-Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substitutions; `mutated_sequence,<score_column>` for indels, defaulting to `pvault_score`) and reports the resolved `PVVEP06` runtime status (`loaded` or `disabled_by_flag`). Modes are strictly isolated:
+Each invocation writes strict 2-column CSVs (`mutant,<score_column>` for substitutions; `mutated_sequence,<score_column>` for indels, defaulting to `pvault_score`) and reports the resolved `PVVEP08` / `PVVEP07` runtime status (`loaded` or `disabled_by_flag`). Modes are strictly isolated:
 
 - `--mode standalone` accepts `--msa-dir` and optional `--pdb-dir` (forbids `--p3d-vault` / `--p3d` and never invokes `State3Di` structural MSA augmentation).
 - `--mode vault` accepts `--vault`/`--sprot-vault`/`--pfam-vault`/`--env-vault` and optional `--p3d-vault` (forbids `--pdb-dir`).
-- `score-dms` uses the pure-Rust zero-copy `PVVEP06` dual-tower neural engine (`Struct3dTowerV3` + `EvoTowerV4` + `UnifiedMdi` unified sub+indel scoring), resolving weights fail-closed via `--vep-model`, `PVAULT_VEP_MODEL`, or `<vault_dir>/models/pvvep06_v60_fold1.pvvep`. Pass `--msa-only` to force zero 3D file opens (ignoring `.p3d` / `--pdb-dir`).
+- `score-dms` uses the pure-Rust zero-copy `PVVEP08` dual-tower neural engine (`Struct3dTowerV4` + `EvoTowerV6` + `C2` `UnifiedMdi` unified sub+indel scoring, 0-parameter `PoE-F1` fusion), resolving weights fail-closed via `--vep-model`, `PVAULT_VEP_MODEL`, or `<vault_dir>/models/pvvep08_v82_poe_c2_fold1.pvvep`. Pass `--msa-only` to force zero 3D file opens (ignoring `.p3d` / `--pdb-dir`).
 
 ```bash
-# Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + PVVEP06
+# Mode A (Structure & MSA): Standalone .a2m/.a3m MSAs + AF2/PDB structures + PVVEP08
 pvault score-dms \
   --mode standalone \
   --track dms-subs \
@@ -236,7 +236,7 @@ pvault score-dms \
   --msa-dir DMS_msa_files/ \
   --pdb-dir structures/ \
   --pdb-source predicted \
-  --vep-model models/pvvep06_v60_fold1.pvvep \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
   --out-dir scores_standalone/
 
 # Mode A (Pure MSA): Separate run forcing zero 3D file opens
@@ -247,10 +247,10 @@ pvault score-dms \
   --assays-dir assays/ \
   --msa-dir DMS_msa_files/ \
   --msa-only \
-  --vep-model models/pvvep06_v60_fold1.pvvep \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
   --out-dir scores_standalone_msa_only/
 
-# Mode B (Structure & MSA): Live vault retrieval + structures.p3d + PVVEP06
+# Mode B (Structure & MSA): Live vault retrieval + structures.p3d + PVVEP08
 pvault score-dms \
   --mode vault \
   --track dms-subs \

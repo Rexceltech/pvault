@@ -1796,7 +1796,7 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
-                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP07 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
+                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP08 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
                     "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (use Step 3 batch mutations for multi-mutants; drill down >8KiB via drill_down['dms'])."
                 ]
             },
@@ -1815,7 +1815,7 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1 (Remote HTTP): Stage a .pdb/.cif once via POST /api/v1/structures/stage (raw text/plain body, <=4MiB) -> returns '@s_<16-hex>' and chain list (on local stdio MCP, pass 'path/to/design.pdb#A' directly).",
                     "Step 2 (3Di Fold Search): Call pvault_search_homologs(query='@s_<16-hex>#A', mode='structural_3di') -> ranks structural homologs by TM-score/3Di.",
-                    "Step 3 (De Novo Audit / VEP): Call pvault_evaluate_construct(parent='@s_<16-hex>#A', mutations=['V01=L42A']) -> anchors PVVEP07 3D-only VEP (>=90% id) and 3D surface/redox checks directly on the uploaded backbone."
+                    "Step 3 (De Novo Audit / VEP): Call pvault_evaluate_construct(parent='@s_<16-hex>#A', mutations=['V01=L42A']) -> anchors PVVEP08 3D-only VEP (>=90% id) and 3D surface/redox checks directly on the uploaded backbone."
                 ]
             }
         ]
@@ -1841,7 +1841,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "3D BioLiP2 holo: 98.2% prec, 87.5% rec, F1=0.926 (drugs dropped). Apo Pfam-EB+PROSITE: 100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR (absence never rules out binding).",
             "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP07 v7.2.1 dual-tower zero-aux VEP (EvoTowerV5-1A + Struct3dTowerV3 + UnifiedMdi indels + pairwise J_ij couplings) with PVTOPO01 v3 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
+            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 dual-tower zero-aux VEP (Struct3dTowerV4 + EvoTowerV6 + C2 UnifiedMdi indels + exact sqrt(w_i w_j) J_ij/Hopfield couplings, 0% GEMME) with PVTOPO01 v3 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
@@ -2370,7 +2370,8 @@ mod tests {
             "metal F1=0.809",
             "disulfides F1=0.898",
             "MCC=0.827",
-            "EvoTowerV5-1A",
+            "Struct3dTowerV4",
+            "EvoTowerV6",
             "UnifiedMdi",
             "PVTOPO01 v3",
         ] {

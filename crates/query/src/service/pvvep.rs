@@ -18,8 +18,8 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Canonical production `PVVEP07` v7.2.1 model filename (`16.81 MiB`, dual-tower `Struct3dTowerV3` + `EvoTowerV5`, `UnifiedMdi`).
-pub const CANONICAL_VEP_MODEL_FILENAME: &str = "pvvep07_v72_fold1.pvvep";
+/// Canonical production `PVVEP08` v8.2 `PoE-F1` model filename (`21.28 MiB`, dual-tower `Struct3dTowerV4` + `EvoTowerV6`, `C2` `UnifiedMdi`).
+pub const CANONICAL_VEP_MODEL_FILENAME: &str = "pvvep08_v82_poe_c2_fold1.pvvep";
 
 /// Environment variable overriding implicit `.pvvep` model auto-discovery.
 pub const PVAULT_VEP_MODEL_ENV: &str = "PVAULT_VEP_MODEL";
@@ -84,23 +84,23 @@ impl VepLoadPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VepModelDescriptor {
-    /// Canonical model filename (e.g. `"pvvep07_v72_fold1.pvvep"`).
+    /// Canonical model filename (e.g. `"pvvep08_v82_poe_c2_fold1.pvvep"`).
     pub filename: String,
     /// Mapped model snapshot size in bytes.
     pub file_bytes: u64,
-    /// Validated wire magic format (`"PVVEP07"` or `"PVVEP01"`).
+    /// Validated wire magic format (`"PVVEP08"`, `"PVVEP07"`, or `"PVVEP01"`).
     pub format: String,
-    /// Validated wire format version (`5` for `PVVEP07`, `1` for `PVVEP01`).
+    /// Validated wire format version (`8` for `PVVEP08`, `5` for `PVVEP07`, `1` for `PVVEP01`).
     pub version: u32,
-    /// Number of ensemble members in the 3D tower (`Struct3dTowerV3` or `PVVEP01` joint members).
+    /// Number of ensemble members in the 3D tower (`Struct3dTowerV4`, `Struct3dTowerV3`, or `PVVEP01` joint members).
     pub num_members_3d: u8,
-    /// Number of ensemble members in the evolutionary tower (`EvoTowerV4` or `PVVEP01` joint members).
+    /// Number of ensemble members in the evolutionary tower (`EvoTowerV6`, `EvoTowerV5`/`V4`, or `PVVEP01` joint members).
     pub num_members_evo: u8,
     /// `true` iff the loaded snapshot supports 3D structure scoring.
     pub has_struct3d: bool,
     /// `true` iff the loaded snapshot supports evolutionary MSA scoring.
     pub has_evo: bool,
-    /// Wire-configured indel scoring engine (`"unified_mdi"` for `PVVEP07`, `"hybrid"` for legacy `PVVEP01`).
+    /// Wire-configured indel scoring engine (`"unified_mdi"` for `PVVEP08`/`PVVEP07`, `"hybrid"` for legacy `PVVEP01`).
     pub default_indel_mode: String,
     /// Validated header feature flag bitmask.
     pub flags: u32,
@@ -459,9 +459,9 @@ fn read_env_vep_model() -> Option<PathBuf> {
 
 /// Builds the canonical deduplicated implicit `.pvvep` probe path list for one or more base
 /// directories (`INV-VEP-TOPO-FAIL-CLOSED-1`):
-/// 1. `<dir>/models/pvvep07_v72_fold1.pvvep`
-/// 2. `<dir>/vep-models/pvvep07_v72_fold1/pvvep07_v72_fold1.pvvep`
-/// 3. `<dir>/pvvep07_v72_fold1.pvvep`
+/// 1. `<dir>/models/pvvep08_v82_poe_c2_fold1.pvvep`
+/// 2. `<dir>/vep-models/pvvep08_v82_poe_c2_fold1/pvvep08_v82_poe_c2_fold1.pvvep`
+/// 3. `<dir>/pvvep08_v82_poe_c2_fold1.pvvep`
 #[must_use]
 pub fn canonical_vep_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(base_dirs.len() * 3);
@@ -474,7 +474,7 @@ pub fn canonical_vep_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(dir.join("models").join(CANONICAL_VEP_MODEL_FILENAME));
         push_unique(
             dir.join("vep-models")
-                .join("pvvep07_v72_fold1")
+                .join("pvvep08_v82_poe_c2_fold1")
                 .join(CANONICAL_VEP_MODEL_FILENAME),
         );
         push_unique(dir.join(CANONICAL_VEP_MODEL_FILENAME));
@@ -537,7 +537,7 @@ pub fn resolve_vep_bundle_with_env_and_probe_paths(
         .map(|p| p.display().to_string())
         .collect();
     anyhow::bail!(
-        "Required PVVEP07 model '{CANONICAL_VEP_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
+        "Required PVVEP08 model '{CANONICAL_VEP_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
          Provide --vep-model <PATH>, set {PVAULT_VEP_MODEL_ENV}=<PATH>, stage '{CANONICAL_VEP_MODEL_FILENAME}' into <vault_dir>/models/, \
          or pass --allow-no-vep ({PVAULT_ALLOW_NO_VEP_ENV}=1) to fall back to analytical MSA fitness.",
         tried.join(", ")
@@ -720,9 +720,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probes = canonical_vep_probe_paths(&[dir.path().to_path_buf()]);
         assert_eq!(probes.len(), 3);
-        assert!(probes[0].ends_with("models/pvvep07_v72_fold1.pvvep"));
-        assert!(probes[1].ends_with("vep-models/pvvep07_v72_fold1/pvvep07_v72_fold1.pvvep"));
-        assert!(probes[2].ends_with("pvvep07_v72_fold1.pvvep"));
+        assert!(probes[0].ends_with("models/pvvep08_v82_poe_c2_fold1.pvvep"));
+        assert!(
+            probes[1]
+                .ends_with("vep-models/pvvep08_v82_poe_c2_fold1/pvvep08_v82_poe_c2_fold1.pvvep")
+        );
+        assert!(probes[2].ends_with("pvvep08_v82_poe_c2_fold1.pvvep"));
 
         // Missing with FailClosed -> error listing recovery hint.
         let err = resolve_vep_bundle_with_env_and_probe_paths(
@@ -745,7 +748,7 @@ mod tests {
         assert!(disabled.model.is_none());
         assert!(disabled.status.is_disabled_by_flag());
 
-        // Stage at fallback slot 2 (vep-models/pvvep07_v72_fold1/...) -> loads cleanly.
+        // Stage at fallback slot 2 (vep-models/pvvep08_v82_poe_c2_fold1/...) -> loads cleanly.
         write_synthetic_pvvep(&probes[1]);
         let loaded = resolve_vep_bundle_with_env_and_probe_paths(
             None,

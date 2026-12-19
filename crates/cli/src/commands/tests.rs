@@ -735,7 +735,9 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
     let err_vep = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
         .expect_err("audit without PVVEP07 must fail closed")
         .to_string();
-    assert!(err_vep.contains("pvvep07_v72_fold1.pvvep") && err_vep.contains("--allow-no-vep"));
+    assert!(
+        err_vep.contains("pvvep08_v82_poe_c2_fold1.pvvep") && err_vep.contains("--allow-no-vep")
+    );
 
     args.allow_no_vep = true;
     let err_topo = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
@@ -983,7 +985,7 @@ fn score_dms_cli_enforces_symmetric_mode_isolation_and_fail_closed_vep_discovery
         .err()
         .expect("score-dms without PVVEP07 must fail closed")
         .to_string();
-    assert!(err_missing.contains("PVVEP07") || err_missing.contains("pvvep06"));
+    assert!(err_missing.contains("PVVEP08") || err_missing.contains("pvvep08_v82_poe_c2_fold1"));
 
     // 4. Staging canonical `models/pvvep07_v72_fold1.pvvep` auto-discovers PVVEP06/PVVEP07 and emits
     //    2-col CSV + `vep_status: "loaded"`.
