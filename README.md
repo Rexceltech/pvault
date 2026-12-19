@@ -28,12 +28,11 @@
 
 ## 60-Second Quick Start (Prebuilt Binary + Official Weights)
 
-Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) (or build from `main` for `PVVEP08` `v8.2` support) and pull the official `pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`) + `PVTOPO01 v3` weights (`CC-BY-NC-4.0`) from Hugging Face:
+Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) and pull the official `pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`) + `PVTOPO01 v3` weights (`CC-BY-NC-4.0`) from Hugging Face:
 
 ```bash
 # 1. Download prebuilt binary (Linux x86_64-unknown-linux-musl, Linux aarch64-unknown-linux-musl, or macOS aarch64-apple-darwin)
-#    Note: PVVEP08 v8.2 requires building from `main` or `v0.1.0-rc.5+` (v0.1.0-rc.4 uses archived `pvvep07_v72_fold1.pvvep`).
-VERSION="v0.1.0-rc.4"
+VERSION="v0.1.0"
 TARGET="x86_64-unknown-linux-musl"   # or aarch64-unknown-linux-musl / aarch64-apple-darwin
 curl -fLO "https://github.com/Rexceltech/pvault/releases/download/${VERSION}/pvault-${VERSION}-${TARGET}.tar.gz"
 tar -xzf "pvault-${VERSION}-${TARGET}.tar.gz"
