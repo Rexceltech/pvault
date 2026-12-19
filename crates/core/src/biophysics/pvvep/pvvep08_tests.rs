@@ -2638,3 +2638,126 @@ fn test_pvvep08_v82_python_rust_golden_non_overlap_and_orphan() {
         },
     );
 }
+
+fn brute_force_sqrtw_epistasis(
+    tower: &super::kernel_v2::Pvvep07TowerOutput,
+    weights: &[f32],
+    wt: &[u8],
+    subs: &[(usize, u8)],
+) -> f64 {
+    let k = tower.k_neighbors;
+    let mut j_epi = 0.0_f64;
+    for &(pos_i, m_i_u8) in subs {
+        let wi = weights[pos_i];
+        if wi <= 0.0 {
+            continue;
+        }
+        let sw_i = f64::from(wi).sqrt();
+        let wt_i = usize::from(wt[pos_i]);
+        let m_i = usize::from(m_i_u8);
+        for s in 0..k {
+            if !tower.graph.edge_mask[pos_i * k + s] {
+                continue;
+            }
+            let pos_j = tower.graph.nbr_idx[pos_i * k + s] as usize;
+            if pos_j == pos_i {
+                continue;
+            }
+            let Some(&(_, m_j_u8)) = subs.iter().find(|&&(p, _)| p == pos_j) else {
+                continue;
+            };
+            let wj = weights[pos_j];
+            if wj <= 0.0 {
+                continue;
+            }
+            let w_ij = sw_i * f64::from(wj).sqrt();
+            let wt_j = usize::from(wt[pos_j]);
+            let m_j = usize::from(m_j_u8);
+            let base = (pos_i * k + s) * 400;
+            let d_ep = f64::from(tower.j_ij[base + m_i * 20 + m_j])
+                - f64::from(tower.j_ij[base + m_i * 20 + wt_j])
+                - f64::from(tower.j_ij[base + wt_i * 20 + m_j])
+                + f64::from(tower.j_ij[base + wt_i * 20 + wt_j]);
+            j_epi += w_ij * d_ep;
+        }
+    }
+    0.5 * j_epi
+}
+
+#[test]
+fn test_pvvep08_eval_sqrtw_mm_epistasis_compact_vs_wide_exact_0ulp() {
+    use super::features::DualGraphTensors;
+    use super::kernel_v2::Pvvep07TowerOutput;
+    use super::pvvep08_fusion::eval_sqrtw_mm_epistasis_raw_nats_f64;
+
+    let seq_len = 80usize;
+    let k = 4usize;
+    let mut nbr_idx = vec![0u32; seq_len * k];
+    let mut edge_mask = vec![false; seq_len * k];
+    let mut j_ij = vec![0.0_f32; seq_len * k * 400];
+    for i in 0..seq_len {
+        let nbrs = [
+            i.saturating_sub(2),
+            (i + 1).min(seq_len - 1),
+            (i + 3).min(seq_len - 1),
+            (i + 67) % seq_len,
+        ];
+        for (s, &j) in nbrs.iter().enumerate() {
+            if j != i {
+                nbr_idx[i * k + s] = u32::try_from(j).expect("small index");
+                edge_mask[i * k + s] = true;
+                let base = (i * k + s) * 400;
+                for a in 0..20 {
+                    for b in 0..20 {
+                        let seed = ((i * 31 + j * 17 + a * 7 + b * 13) % 97) as f32;
+                        j_ij[base + a * 20 + b] = (seed - 48.0) * 0.01;
+                    }
+                }
+            }
+        }
+    }
+    let tower = Pvvep07TowerOutput {
+        seq_len,
+        k_neighbors: k,
+        h_i: vec![[0.0_f32; 20]; seq_len],
+        j_ij,
+        hopfield: None,
+        indel_hmm_logits: Vec::new(),
+        ins_aa_logits: Vec::new(),
+        graph: DualGraphTensors {
+            seq_len,
+            k_neighbors: k,
+            nbr_idx,
+            edge_mask,
+            has_3d_edge: vec![false; seq_len * k],
+            rev_edge_slot: vec![-1; seq_len * k],
+            apc_mi_val: vec![0.0; seq_len * k],
+        },
+    };
+    let wt: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("aa"))
+        .collect();
+    let weights: Vec<f32> = (0..seq_len)
+        .map(|i| {
+            if i % 7 == 0 {
+                0.0_f32
+            } else {
+                0.25 + 0.01 * (i % 10) as f32
+            }
+        })
+        .collect();
+
+    // Compact span (< 64) including duplicate pos (first-occurrence semantics) and zero-weight site
+    let compact_subs = [(5, 3), (6, 9), (7, 11), (8, 2), (6, 15), (10, 4), (11, 1)];
+    let got_compact = eval_sqrtw_mm_epistasis_raw_nats_f64(&tower, &weights, &wt, &compact_subs);
+    let exp_compact = brute_force_sqrtw_epistasis(&tower, &weights, &wt, &compact_subs);
+    assert_eq!(got_compact.to_bits(), exp_compact.to_bits());
+    assert!(got_compact.abs() > 1e-6);
+
+    // Wide sparse span (>= 64) exercising the non-compact fallback path
+    let wide_subs = [(1, 4), (2, 12), (4, 8), (68, 9), (69, 3), (71, 17)];
+    let got_wide = eval_sqrtw_mm_epistasis_raw_nats_f64(&tower, &weights, &wt, &wide_subs);
+    let exp_wide = brute_force_sqrtw_epistasis(&tower, &weights, &wt, &wide_subs);
+    assert_eq!(got_wide.to_bits(), exp_wide.to_bits());
+    assert!(got_wide.abs() > 1e-6);
+}

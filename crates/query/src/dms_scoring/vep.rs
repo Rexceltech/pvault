@@ -47,6 +47,7 @@ use pvault_core::biophysics::pvvep::{
 };
 use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
 use pvault_core::types::Residue;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -1284,6 +1285,34 @@ fn score_giant_indel_windows_vep(
 
 /// Scores an indel DMS or Clinical assay (`dms-indels` / `clinical-indels`) using `PVVEP07` `UnifiedMdi`
 /// (or legacy `PVVEP01` default hybrid path).
+fn score_indel_variants_batch(
+    eval_ctx: &VepIndelEvalCtx<'_>,
+    mut_seqs: &[String],
+    scores: &mut [f64],
+) {
+    const PAR_INDEL_MIN_VARIANTS: usize = 1024;
+    if mut_seqs.len() >= PAR_INDEL_MIN_VARIANTS {
+        scores
+            .par_iter_mut()
+            .zip(mut_seqs.par_iter())
+            .for_each_init(
+                || Vec::with_capacity(32),
+                |ins_buf, (slot, seq)| {
+                    if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq, ins_buf) {
+                        *slot = sv;
+                    }
+                },
+            );
+    } else {
+        let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
+        for (idx, seq) in mut_seqs.iter().enumerate() {
+            if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq, &mut ins_buf) {
+                scores[idx] = sv;
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Protein sequence length differences <= 16384 fit losslessly in f64"
@@ -1342,12 +1371,7 @@ pub(super) fn score_indel_assay_vep(
                 analytical_msa: res.analytical_msa.as_ref(),
                 analytical_3d: bundle_opt.as_ref(),
             };
-            let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
-            for (idx, seq) in mut_seqs.iter().enumerate() {
-                if let Some(sv) = score_single_indel_in_potts(&eval_ctx, seq, &mut ins_buf) {
-                    scores[idx] = sv;
-                }
-            }
+            score_indel_variants_batch(&eval_ctx, &mut_seqs, &mut scores);
             (res.used_msa, res.used_3d, res.neff)
         } else {
             (false, false, 0.0_f32)

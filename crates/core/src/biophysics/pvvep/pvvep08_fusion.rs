@@ -292,6 +292,108 @@ pub fn compute_convex_lop_weights_site(
 }
 
 /// Exact Sites 2 & 5 `sqrt(w_i w_j)` multi-mutant epistasis (`M x M` local `J_ij` + symmetric
+fn eval_sqrtw_j_ij_epistasis_raw_nats_f64(
+    tower: &Pvvep07TowerOutput,
+    site_weights: &[f32],
+    wt_aa_u8: &[u8],
+    subs: &[(usize, u8)],
+) -> f64 {
+    const COMPACT_SPAN_CAP: usize = 64;
+    let mut min_pos = usize::MAX;
+    let mut max_pos = 0usize;
+    for &(pos, _) in subs {
+        min_pos = min_pos.min(pos);
+        max_pos = max_pos.max(pos);
+    }
+    let use_compact = (max_pos - min_pos) < COMPACT_SPAN_CAP;
+    let mut alt_by_off = [u8::MAX; COMPACT_SPAN_CAP];
+    let mut sw_by_off = [0.0_f64; COMPACT_SPAN_CAP];
+    if use_compact {
+        for &(pos, alt_u8) in subs {
+            let off = pos - min_pos;
+            if alt_by_off[off] == u8::MAX {
+                alt_by_off[off] = alt_u8;
+                let w_raw = site_weights.get(pos).copied().unwrap_or(0.0_f32);
+                if w_raw.is_finite() && w_raw > 0.0_f32 {
+                    sw_by_off[off] = f64::from(w_raw).sqrt();
+                }
+            }
+        }
+    }
+
+    let k = tower.k_neighbors;
+    let mut j_epi = 0.0_f64;
+    for &(pos_i, m_i_u8) in subs {
+        let sw_i = if use_compact {
+            let sw = sw_by_off[pos_i - min_pos];
+            if sw <= 0.0_f64 {
+                continue;
+            }
+            sw
+        } else {
+            let wi_raw = site_weights.get(pos_i).copied().unwrap_or(0.0_f32);
+            if !wi_raw.is_finite() || wi_raw <= 0.0_f32 {
+                continue;
+            }
+            f64::from(wi_raw).sqrt()
+        };
+        let wt_i_u8 = wt_aa_u8.get(pos_i).copied().unwrap_or(20);
+        if usize::from(wt_i_u8) >= NUM_AA_CHANNELS || usize::from(m_i_u8) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wt_i = usize::from(wt_i_u8);
+        let m_i = usize::from(m_i_u8);
+        let row_e = pos_i * k;
+        for s in 0..k {
+            if !tower.graph.edge_mask[row_e + s] {
+                continue;
+            }
+            let pos_j = tower.graph.nbr_idx[row_e + s] as usize;
+            if pos_j == pos_i || pos_j < min_pos || pos_j > max_pos {
+                continue;
+            }
+            let (m_j_u8, sw_j) = if use_compact {
+                let off_j = pos_j - min_pos;
+                let m_j = alt_by_off[off_j];
+                if usize::from(m_j) >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let sw = sw_by_off[off_j];
+                if sw <= 0.0_f64 {
+                    continue;
+                }
+                (m_j, sw)
+            } else {
+                let Some(&(_, m_j)) = subs.iter().find(|&&(p, _)| p == pos_j) else {
+                    continue;
+                };
+                if usize::from(m_j) >= NUM_AA_CHANNELS {
+                    continue;
+                }
+                let wj_raw = site_weights.get(pos_j).copied().unwrap_or(0.0_f32);
+                if !wj_raw.is_finite() || wj_raw <= 0.0_f32 {
+                    continue;
+                }
+                (m_j, f64::from(wj_raw).sqrt())
+            };
+            let wt_j_u8 = wt_aa_u8.get(pos_j).copied().unwrap_or(20);
+            if usize::from(wt_j_u8) >= NUM_AA_CHANNELS {
+                continue;
+            }
+            let w_ij = sw_i * sw_j;
+            let wt_j = usize::from(wt_j_u8);
+            let m_j = usize::from(m_j_u8);
+            let j_base = (row_e + s) * 400;
+            let d_ep = f64::from(tower.j_ij[j_base + m_i * 20 + m_j])
+                - f64::from(tower.j_ij[j_base + m_i * 20 + wt_j])
+                - f64::from(tower.j_ij[j_base + wt_i * 20 + m_j])
+                + f64::from(tower.j_ij[j_base + wt_i * 20 + wt_j]);
+            j_epi += w_ij * d_ep;
+        }
+    }
+    0.5_f64 * j_epi
+}
+
 /// `O(|M| * R)` Hopfield) in raw (pre-`/ T_t`) Potts nats (`f64`).
 #[must_use]
 pub fn eval_sqrtw_mm_epistasis_raw_nats_f64(
@@ -303,52 +405,7 @@ pub fn eval_sqrtw_mm_epistasis_raw_nats_f64(
     if subs.len() < 2 {
         return 0.0_f64;
     }
-    let k = tower.k_neighbors;
-    let mut j_epi = 0.0_f64;
-    for &(pos_i, m_i_u8) in subs {
-        let wi_raw = site_weights.get(pos_i).copied().unwrap_or(0.0_f32);
-        if !wi_raw.is_finite() || wi_raw <= 0.0_f32 {
-            continue;
-        }
-        let wt_i_u8 = wt_aa_u8.get(pos_i).copied().unwrap_or(20);
-        if usize::from(wt_i_u8) >= NUM_AA_CHANNELS || usize::from(m_i_u8) >= NUM_AA_CHANNELS {
-            continue;
-        }
-        let sw_i = f64::from(wi_raw).sqrt();
-        let wt_i = usize::from(wt_i_u8);
-        let m_i = usize::from(m_i_u8);
-        let row_e = pos_i * k;
-        for s in 0..k {
-            if !tower.graph.edge_mask[row_e + s] {
-                continue;
-            }
-            let pos_j = tower.graph.nbr_idx[row_e + s] as usize;
-            if pos_j == pos_i {
-                continue;
-            }
-            let Some(&(_, m_j_u8)) = subs.iter().find(|&&(p, _)| p == pos_j) else {
-                continue;
-            };
-            let wj_raw = site_weights.get(pos_j).copied().unwrap_or(0.0_f32);
-            if !wj_raw.is_finite() || wj_raw <= 0.0_f32 {
-                continue;
-            }
-            let wt_j_u8 = wt_aa_u8.get(pos_j).copied().unwrap_or(20);
-            if usize::from(wt_j_u8) >= NUM_AA_CHANNELS || usize::from(m_j_u8) >= NUM_AA_CHANNELS {
-                continue;
-            }
-            let w_ij = sw_i * f64::from(wj_raw).sqrt();
-            let wt_j = usize::from(wt_j_u8);
-            let m_j = usize::from(m_j_u8);
-            let j_base = (row_e + s) * 400;
-            let d_ep = f64::from(tower.j_ij[j_base + m_i * 20 + m_j])
-                - f64::from(tower.j_ij[j_base + m_i * 20 + wt_j])
-                - f64::from(tower.j_ij[j_base + wt_i * 20 + m_j])
-                + f64::from(tower.j_ij[j_base + wt_i * 20 + wt_j]);
-            j_epi += w_ij * d_ep;
-        }
-    }
-    let mut total = 0.5_f64 * j_epi;
+    let mut total = eval_sqrtw_j_ij_epistasis_raw_nats_f64(tower, site_weights, wt_aa_u8, subs);
 
     if let Some(hop) = &tower.hopfield {
         let r = hop.rank;
@@ -432,65 +489,72 @@ pub struct Pvvep08FusedOutput {
     pub fused_single_de_nats: Vec<[f64; NUM_AA_CHANNELS]>,
     /// WT amino-acid sequence `[L]` corresponding to cached conditional logits.
     pub cached_wt_aa: Vec<u8>,
+    /// Precomputed post-fusion cross-gene unit-RMS scale `σ_fused_nats(p)` cached once per protein.
+    cached_sigma_fused_nats: f64,
+}
+
+struct SigmaFusedParams<'a> {
+    seq_len: usize,
+    fusion_mode: Pvvep08FusionMode,
+    rms_eps: f32,
+    rms_min_scale: f32,
+    c_3d: &'a [f32],
+    m_evo: &'a [f32],
+    alpha_3d: &'a [f32],
+    beta_evo: &'a [f32],
+    cond_fused_nats: &'a [[f64; NUM_AA_CHANNELS]],
+}
+
+fn compute_sigma_fused_nats(p: &SigmaFusedParams<'_>) -> f64 {
+    let floor = f64::from(p.rms_min_scale).max(1.0e-3_f64);
+    let eps = f64::from(p.rms_eps).max(0.0_f64);
+    let use_active_weights = matches!(
+        p.fusion_mode,
+        Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+            | Pvvep08FusionMode::AdditiveBayesianPoeV82
+    );
+    let mut w_sum = 0.0_f64;
+    let mut w_var_sum = 0.0_f64;
+    for i in 0..p.seq_len {
+        let wi = if use_active_weights {
+            let a = f64::from(p.alpha_3d.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
+            let b = f64::from(p.beta_evo.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
+            a + b
+        } else {
+            let c3 = f64::from(p.c_3d.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
+            let me = f64::from(p.m_evo.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
+            c3.max(me)
+        };
+        if !wi.is_finite() || wi <= 0.0_f64 {
+            continue;
+        }
+        let row = &p.cond_fused_nats[i];
+        if !row.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let mean = row.iter().sum::<f64>() / (NUM_AA_CHANNELS as f64);
+        let var =
+            row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (NUM_AA_CHANNELS as f64);
+        w_sum += wi;
+        w_var_sum += wi * var;
+    }
+    if w_sum > 0.0_f64 {
+        ((w_var_sum / w_sum) + eps).sqrt().max(floor)
+    } else {
+        floor
+    }
 }
 
 impl Pvvep08FusedOutput {
-    /// Computes the canonical post-fusion cross-gene unit-RMS scale `σ_fused_nats(p)` over
-    /// `cond_fused_nats` with `rms_eps` and `rms_min_scale` floor (strictly WT-`i`-free):
+    /// Returns the canonical post-fusion cross-gene unit-RMS scale `σ_fused_nats(p)` over
+    /// `cond_fused_nats` with `rms_eps` and `rms_min_scale` floor (strictly WT-`i`-free, `O(1)`):
     /// - For `fusion_mode in {0, 1}`: weighted by `max(c_3d[i], m_evo[i])` (**0-ULP preserved**).
     /// - For `fusion_mode in {2, 3}` (`v8.1`, `v8.2`): weighted by `alpha_3d[i] + beta_evo[i]` so
     ///   low-pLDDT orphan IDRs with active anti-annihilation weight never collapse to the `1e-3` floor.
+    #[inline]
     #[must_use]
-    pub fn sigma_fused_nats(&self) -> f64 {
-        let floor = f64::from(self.rms_min_scale).max(1.0e-3_f64);
-        let eps = f64::from(self.rms_eps).max(0.0_f64);
-        let use_active_weights = matches!(
-            self.fusion_mode,
-            Pvvep08FusionMode::FirstPrinciplesReliabilityV81
-                | Pvvep08FusionMode::AdditiveBayesianPoeV82
-        );
-        let mut w_sum = 0.0_f64;
-        let mut w_var_sum = 0.0_f64;
-        for i in 0..self.seq_len {
-            let wi = if use_active_weights {
-                let a = f64::from(
-                    self.alpha_3d
-                        .get(i)
-                        .copied()
-                        .unwrap_or(0.0_f32)
-                        .max(0.0_f32),
-                );
-                let b = f64::from(
-                    self.beta_evo
-                        .get(i)
-                        .copied()
-                        .unwrap_or(0.0_f32)
-                        .max(0.0_f32),
-                );
-                a + b
-            } else {
-                let c3 = f64::from(self.c_3d.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
-                let me = f64::from(self.m_evo.get(i).copied().unwrap_or(0.0_f32).max(0.0_f32));
-                c3.max(me)
-            };
-            if !wi.is_finite() || wi <= 0.0_f64 {
-                continue;
-            }
-            let row = &self.cond_fused_nats[i];
-            if !row.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let mean = row.iter().sum::<f64>() / (NUM_AA_CHANNELS as f64);
-            let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
-                / (NUM_AA_CHANNELS as f64);
-            w_sum += wi;
-            w_var_sum += wi * var;
-        }
-        if w_sum > 0.0_f64 {
-            ((w_var_sum / w_sum) + eps).sqrt().max(floor)
-        } else {
-            floor
-        }
+    pub const fn sigma_fused_nats(&self) -> f64 {
+        self.cached_sigma_fused_nats
     }
 
     /// Borrows the calibrated `T = 1.0` physical-nat single-mutant `ΔE` matrix `[L, 20]`.
@@ -1153,6 +1217,18 @@ pub fn fuse_pvvep08_towers(
         wt_aa_u8,
     );
 
+    let cached_sigma_fused_nats = compute_sigma_fused_nats(&SigmaFusedParams {
+        seq_len,
+        fusion_mode: fusion_cfg.fusion_mode,
+        rms_eps: fusion_cfg.rms_eps,
+        rms_min_scale: fusion_cfg.rms_min_scale,
+        c_3d: &c_3d,
+        m_evo: &m_evo,
+        alpha_3d: &alpha_3d,
+        beta_evo: &beta_evo,
+        cond_fused_nats: &cond_fused_nats,
+    });
+
     Ok(Pvvep08FusedOutput {
         seq_len,
         fusion_mode: fusion_cfg.fusion_mode,
@@ -1176,5 +1252,6 @@ pub fn fuse_pvvep08_towers(
         cond_fused_nats,
         fused_single_de_nats,
         cached_wt_aa: wt_aa_u8.to_vec(),
+        cached_sigma_fused_nats,
     })
 }
