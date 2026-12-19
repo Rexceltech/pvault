@@ -128,9 +128,6 @@ pub(super) fn extract_solved_promotion_targets(
 ) -> Vec<Option<SolvedTemplatePromotionTarget>> {
     let n = asm_input.prepared.len();
     let mut targets = vec![None; n];
-    if asm_input.novelty_status != ConstructNoveltyStatus::AlreadySolved {
-        return targets;
-    }
     let Some(top_asm) = asm_input.shared_pdb_assemblies.first() else {
         return targets;
     };
@@ -139,7 +136,29 @@ pub(super) fn extract_solved_promotion_targets(
         .iter()
         .filter(|p| p.is_valid_protein())
         .count();
-    if valid_chains >= 2 && top_asm.subunit_mappings.len() < 2 {
+    let eligible = match asm_input.novelty_status {
+        ConstructNoveltyStatus::AlreadySolved => {
+            valid_chains < 2 || top_asm.subunit_mappings.len() >= 2
+        }
+        // INV-W15A-EXACT-100-SOLVED-3: preserve Phase-C full-length (`>= 80%` bidirectional cov,
+        // `95..=99%` ID) experimental monomer template promotion over partial fragments without
+        // elevating `novelty_status` to `AlreadySolved` or widening multimer co-complex promotion.
+        ConstructNoveltyStatus::HomologTemplateKnown if valid_chains == 1 => {
+            top_asm.subunit_mappings.len() == 1
+                && top_asm.subunit_mappings.first().is_some_and(|m| {
+                    crate::solved_tier::MonomerFullCoverageTier::classify_experimental(
+                        crate::solved_tier::TemplateCoverageMetrics::new(
+                            m.pct_id_1d,
+                            m.cov_query,
+                            m.cov_target,
+                        ),
+                    )
+                    .is_full_coverage_high_id()
+                })
+        }
+        _ => false,
+    };
+    if !eligible {
         return targets;
     }
     let Some(pdb_id) = parse_pdb_id_4_upper(&top_asm.pdb_id) else {
@@ -821,16 +840,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             );
             return solved_tier <= inc_tier;
         }
-        // `P1-5` (`INV-W6-NOVELTY-SSOT-3`, `INV-W9-SOLVED-TIER-BIDIR-4`): when Stage-5
-        // `AlreadySolved` identifies a full-length solved monomer (`eff_cov >= 80% && pct_id >= 95%`,
-        // non-worse partner species class, e.g. α-synuclein `1XQ8_A` at 100% cov) against a
+        // `P1-5` (`INV-W6-NOVELTY-SSOT-3`, `INV-W9-SOLVED-TIER-BIDIR-4`,
+        // `INV-W15A-EXACT-100-SOLVED-3`): when Stage-5 identifies a full-length high-identity
+        // experimental monomer (`eff_cov >= 80% && pct_id >= 95%`, non-worse partner species
+        // class, e.g. α-synuclein `1XQ8_A` at 100% cov or a `95–99%`-ID point mutant) against a
         // partial-coverage incumbent (`< 80%`, e.g. `9CK3_A` fibril core at 50% cov), promote the
-        // full-length solved structure so `surface_audit`, `evidence_coverage.structure_3d`, and
-        // `PDB_ALREADY_SOLVED` remain coherent.
+        // full-length experimental structure while keeping `AlreadySolved` strictly at exact 100%.
         let full_solved_replaces_partial_monomer = monomer_pref
             == MonomerAssemblyPreference::PreferSameSpeciesOrMonomer
             && best.eff_cov >= crate::solved_tier::SolvedTemplateTier::MIN_COV_QUERY_PCT
-            && best.pct_id_1d >= crate::solved_tier::SolvedTemplateTier::MIN_PCT_ID_1D
+            && best.pct_id_1d
+                >= crate::solved_tier::MonomerFullCoverageTier::HIGH_ID_FULL_COVERAGE_MIN_PCT_ID
             && inc_eff_cov < crate::solved_tier::SolvedTemplateTier::MIN_COV_QUERY_PCT
             && best.eff_cov >= inc_eff_cov.saturating_add(25)
             && best.rank_key.authority.partner_species_class

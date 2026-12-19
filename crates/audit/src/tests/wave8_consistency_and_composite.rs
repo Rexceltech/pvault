@@ -51,7 +51,7 @@ use crate::structural_model::ExcisedDisulfidePartnerEntry;
 use pvault_3d::{BrokenDisulfideCause, DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, CovalentChainChargeInput, EffectiveExpressionHost, ExpressionHost,
-    evaluate_isoelectric_buffer_audit_with_masked_cys,
+    evaluate_isoelectric_buffer_audit,
 };
 use pvault_core::dna::{DnaInputMode, DnaTranslTable};
 use pvault_core::types::{PolypeptideSlice, Residue, SequenceTermini};
@@ -176,12 +176,6 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         broken_msg.contains("via substitution") && broken_msg.contains("mutated to A in 2VB1_A"),
         "{broken_msg}"
     );
-
-    // A10: (+34 more) disclosure when total (35) > listed (1).
-    let exposed_msg = msg(TestDiagCode::Observation(
-        AuditObservationCode::ExposedFreeCysteine3d,
-    ));
-    assert!(exposed_msg.contains("+34 more"), "{exposed_msg}");
 
     // B3: TRUNCATED_GLOBULAR_DOMAIN emitted on severe globular truncation.
     let trunc_msg = msg(TestDiagCode::Conflict(
@@ -530,11 +524,10 @@ fn mk_b5_chain_summary(
     let mut dto = make_minimal_chain_dto(&residues);
     dto.chain_id = chain_id;
     dto.identical_to_chain_id = identical_to;
-    let buf = evaluate_isoelectric_buffer_audit_with_masked_cys(&residues, mature_cys);
+    let buf = evaluate_isoelectric_buffer_audit(&residues);
     let mut s = summary_from_test_chain(&dto);
     s.buffer_audit = buf;
-    s.covalent_charge_input =
-        CovalentChainChargeInput::from_mature_residues_and_masked_cys(&residues, mature_cys);
+    s.covalent_charge_input = CovalentChainChargeInput::from_mature_residues(&residues);
     s.mature_non_metal_non_lipobox_cys_count = mature_cys;
     s.interchain_disulfide_cys_count = interchain_cys;
     if deferred_odd {

@@ -790,22 +790,26 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
             .any(|v| v["label"].as_str() == Some("Mg2+"))
     );
 
-    // 2. Exact-member parent anchoring (`INV-W4A-2`): exact cluster member anchors to itself
-    //    with 0 mutations, ΔE = 0.0, 100% identity, and `nearly_neutral` even when centroid is < 90% id.
-    let fit = &chain0["construct_fitness"];
-    assert_eq!(
-        fit["mutated_positions"], 0,
-        "exact member fitness: {chain0}"
+    // 2. Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored WHERE-seeded single sequence
+    //    cleanly abstains from mutational ΔE (`construct_fitness` absent + `EPISTASIS_FITNESS_SKIPPED`),
+    //    while preserving full clade `epistasis`, `homolog_count`, `neff`, and `dms_window`.
+    assert!(
+        chain0["construct_fitness"].is_null(),
+        "unanchored WHERE-seeded member must abstain from mutational fitness: {chain0}"
     );
-    assert_eq!(fit["reference_pct_id"], 100.0);
-    assert_eq!(fit["delta_e_total"], 0.0);
-    assert_eq!(fit["effect_class"], "nearly_neutral");
+    assert!(
+        sc["skipped"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|d| d["code"] == "EPISTASIS_FITNESS_SKIPPED")),
+        "expected EPISTASIS_FITNESS_SKIPPED on unanchored WHERE-seeded member: {:?}",
+        sc["skipped"]
+    );
     assert_eq!(chain0["epistasis_gating_mode"], "apc_background_corrected");
     assert!(
         !sc["observations"].as_array().is_some_and(|arr| arr
             .iter()
             .any(|d| d["code"] == "EVOLUTIONARY_FITNESS_DESTABILIZING")),
-        "exact WT member must never emit destabilizing observation: {:?}",
+        "unanchored WT member must never emit destabilizing observation: {:?}",
         sc["observations"]
     );
 

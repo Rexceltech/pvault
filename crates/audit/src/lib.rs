@@ -1787,12 +1787,14 @@ impl SevereGlobularTruncationSummary {
 /// serialized wire `&[ChainViabilityDto]` (`RW-9`, `INV-W0-2`, `INV-W4-3`,
 /// `INV-AUDIT-WRITEONLY-SINK-1`).
 /// Closed 1-byte reason for post-Stage-2 `AlreadySolved` novelty downgrade
-/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`, `INV-W14B-HOST-LEADER-NO-CLEAVE-4`).
+/// (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`, `INV-W14B-HOST-LEADER-NO-CLEAVE-4`,
+/// `INV-W15A-EXACT-100-SOLVED-3`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AlreadySolvedDowngradeReason {
     MutatedExplicitParent = 1,
     HostIncompatibleLeader = 2,
+    AmbiguousResidues = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<AlreadySolvedDowngradeReason>() == 1);
@@ -2324,10 +2326,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut raw_sink,
         );
-        // INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi`,
-        // `net_charge_ph74`, and per-chain `non_titratable_cys_masked`) while clearing
-        // `in_precipitation_zone = false` on canonical members of a safe multi-chain covalent
-        // component so individual chains never contradict their governing `complex_buffer_audit`.
+        // INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi`
+        // and `net_charge_ph74`) while clearing `in_precipitation_zone = false` on canonical
+        // members of a safe multi-chain covalent component so individual chains never contradict
+        // their governing `complex_buffer_audit`.
         for &rep_idx in &complex_eval.buffer_eval.safe_covalent_member_rep_indices {
             if let Some(ch) = chains.get_mut(rep_idx)
                 && ch.identical_to_chain_id.is_none()

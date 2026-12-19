@@ -30,14 +30,13 @@ use pvault_core::epistasis::{
     ChromophoreTriadCheckMode, CompartmentRedoxRegime, ConstructBatchRankEntry,
     ConstructFitnessSummary, ConstructMutationEvent, DisulfideBreakSite, DisulfideRedoxState,
     DmsSingleMutantEntry, DmsWindowTarget, EffectClassStructuralGuards,
-    ExplicitParentEditAlignment, FitnessScope, FitnessSource, HoistedClusterEpistasisTable,
-    Indel3dAtomSite, Indel3dContext, MIN_BATCH_CLADE_HOMOLOGY_PCT, MsaFusionContext,
-    MutationalEffectClass, MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy,
-    PrimaryEditCandidate, PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker,
-    Residue3dSiteEntry, ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability,
-    SiteTrackFrameSpan, UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask,
-    clean_zero_f32, compute_cand_delta_mass_da_with_redox,
-    compute_pairwise_indel_consistent_identity,
+    ExplicitParentEditAlignment, FitnessSource, HoistedClusterEpistasisTable, Indel3dAtomSite,
+    Indel3dContext, MIN_BATCH_CLADE_HOMOLOGY_PCT, MsaFusionContext, MutationalEffectClass,
+    MutationalEffectClassInput, ParentAnchoredAxisScores, PottsSolvePolicy, PrimaryEditCandidate,
+    PrimaryEditIndelKind, PrimaryEditSubStyle, PrimaryEditTracker, Residue3dSiteEntry,
+    ScoredBatchEntrySpec, Site1dFlags, SiteFusionReliability, SiteTrackFrameSpan,
+    UnscoredBatchEntrySpec, WindowedDmsReport, build_tm_helix_mask, clean_zero_f32,
+    compute_cand_delta_mass_da_with_redox, compute_pairwise_indel_consistent_identity,
     count_distinct_broken_intrachain_disulfides_aligned, detect_batch_multi_mutant_mode,
     effective_dms_top_k, finalize_dms_redox_cys_note, finalize_dms_single_mutant_spectrum,
     min_batch_aligned_cols, monoisotopic_mass_da_for_residues,
@@ -2503,13 +2502,15 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     ))
 }
 
-/// Evaluates standalone `Pvvep3dOnly` single-construct fitness when MSA abstained
-/// (`NoCluster` / `ShallowClade` / `SyntheticOrEngineered` / `Abstained*`), preserving
-/// glocal explicit-parent conditioning and zero unanchored WT false positives.
+/// Evaluates standalone `Pvvep3dOnly` single-construct fitness strictly when an explicit
+/// `parent` anchor is supplied (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`), returning `None` for
+/// unanchored single-sequence queries so auto-matched template differences are never scored
+/// as engineered mutations.
 pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     inp: &Pvvep3dOnlyEvalInput<'_>,
     cache: &mut ChainVepCache,
 ) -> Option<FitnessEvalOutcome> {
+    let parent = inp.explicit_parent?;
     if !inp.vep_model.has_struct3d() {
         return None;
     }
@@ -2521,68 +2522,7 @@ pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     {
         return None;
     }
-    if let Some(parent) = inp.explicit_parent {
-        return evaluate_pvvep_3d_only_with_explicit_parent::<S>(inp, parent, active_3d, cache);
-    }
-    let template_acc = inp.p3d.resolved_3d.primary_accession.clone();
-    let pair_id = compute_pairwise_indel_consistent_identity(inp.mature_residues, active_3d);
-    let reference_pct_id = pair_id.pct_id_rounded_1dp();
-    let template_coverage_frac =
-        f32::from(pair_id.aligned_positions) / (inp.mature_residues.len() as f32);
-    if pair_id.aligned_positions == 0
-        || reference_pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT
-        || template_coverage_frac < MIN_VEP_3D_ONLY_COVERAGE_FRAC
-    {
-        return None;
-    }
-    let anchor = ReferenceAnchor::StructureTemplate {
-        template_acc: template_acc.clone(),
-    };
-    let is_exact_wt = inp.mature_residues == active_3d
-        || (pair_id.total_mutated_positions == 0
-            && usize::from(pair_id.aligned_positions) == active_3d.len());
-    if is_exact_wt {
-        let mut summary = build_exact_wt_vep_3d_only_summary(reference_pct_id, template_acc);
-        summary.fitness_scope = Some(FitnessScope::WholeCargo);
-        return Some(FitnessEvalOutcome::scored_with_aligned_cols(
-            summary,
-            anchor,
-            pair_id.aligned_positions,
-        ));
-    }
-    if pair_id.total_mutated_positions > 0 {
-        return Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            aligned_pct_id: reference_pct_id,
-            reference: anchor,
-        });
-    }
-
-    // Unanchored terminal-truncation-only subcase (`total_mutated_positions == 0 && aligned_positions
-    // < active_3d.len()`): score via `PVVEP07` `UnifiedMdi` 3D-only so zero-point WT checks stay exact.
-    let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest {
-        model: inp.vep_model,
-        ref_residues: active_3d,
-        p3d: Some(inp.p3d),
-        msa_ctx: None,
-        allow_msa: false,
-        allow_3d: true,
-    })?;
-    let mut summary =
-        score_single_construct_on_landscape(&landscape, inp.mature_residues, template_acc)?.summary;
-    summary.fitness_scope = Some(FitnessScope::WholeCargo);
-    if super::domain_cover::is_exact_wt_zero_point(&summary) {
-        summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
-        summary.fitness_source = Some(FitnessSource::Pvvep3dOnly);
-        return Some(FitnessEvalOutcome::scored_with_aligned_cols(
-            summary,
-            anchor,
-            pair_id.aligned_positions,
-        ));
-    }
-    Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-        aligned_pct_id: summary.reference_pct_id,
-        reference: anchor,
-    })
+    evaluate_pvvep_3d_only_with_explicit_parent::<S>(inp, parent, active_3d, cache)
 }
 
 /// Cohesive inputs for Stage-4 `ParentAnchored` `PVVEP07` batch leaderboard scoring.

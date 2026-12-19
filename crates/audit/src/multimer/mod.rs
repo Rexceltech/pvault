@@ -69,17 +69,17 @@ pub(crate) fn passes_monomer_pdb_novelty_floor(hit: &P3dStructuralSearchHitDto) 
     if hit.cov_query < MIN_PDB_NOVELTY_COV_QUERY {
         return false;
     }
-    let already_solved = crate::solved_tier::SolvedTemplateTier::classify_experimental(
+    let high_id_full_cov = crate::solved_tier::MonomerFullCoverageTier::classify_experimental(
         crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
     )
-    .is_already_solved();
+    .is_full_coverage_high_id();
     let same_fold_tm = hit
         .tm_score
         .is_some_and(|tm| tm.is_finite() && tm >= MONOMER_NOVELTY_MIN_TM_SCORE)
         && hit.aln_len >= MONOMER_NOVELTY_MIN_ALIGNED_LEN;
     let high_id_short = hit.aln_len >= MONOMER_NOVELTY_SHORT_MIN_ALIGNED_LEN
         && hit.pct_id_1d >= MONOMER_NOVELTY_SHORT_MIN_PCT_ID;
-    already_solved || same_fold_tm || high_id_short
+    high_id_full_cov || same_fold_tm || high_id_short
 }
 
 /// Typed Stage-4 paralogous subunit competition finding emitted in `diagnostics::multimer`

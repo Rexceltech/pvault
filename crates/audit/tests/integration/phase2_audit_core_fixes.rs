@@ -225,24 +225,23 @@ fn bug1_1_mutant_cys_template_abstains_partner_free_thiol_and_bug1_3_expressed_r
         sa.exposed_free_cysteines
     );
     let mat_res = parse_res(&wt_mature);
-    // INV-1: Whenever a 3D template (`surface_audit`) is present, `cleavage_profile.mature_*` and
-    // `exact_mass.mature_oxidized` consume the exact same authoritative 3D disulfide count (never
-    // falling back to DefaultByIntent `floor(total_cys / 2)` even when `has_untrusted_disulfide_register`).
-    let expected_3d_a280 = AaComposition::from_residues(&mat_res)
-        .extinction_coeff_280_with_disulfides(sa.disulfide_pairs_total_count);
+    // Wave 15A (`INV-W15A-REDUCED-TIER1-PHYSICS-1`): Tier-1 `cleavage_profile.mature_*` and
+    // `exact_mass` are strictly reduced sequence physics even when 3D disulfide pairs exist.
+    let expected_reduced_a280 =
+        AaComposition::from_residues(&mat_res).extinction_coeff_280_reduced();
     assert_eq!(
-        cp_3d.mature_a280_molar, expected_3d_a280,
-        "3D mature_a280_molar must use the exact same authoritative 3D disulfide count as exact_mass.mature_oxidized"
+        cp_3d.mature_a280_molar, expected_reduced_a280,
+        "3D mature_a280_molar must remain strictly reduced Pace A280"
     );
-    if let Some(mat_ox) = em_3d.mature_oxidized.as_ref() {
-        assert!(
-            (f64::from(cp_3d.mature_mw_da.expect("mature_mw_da")) - mat_ox.average_da).abs()
-                <= 0.01,
-            "3D mature_mw_da ({:?}) must match exact_mass.mature_oxidized ({})",
-            cp_3d.mature_mw_da,
-            mat_ox.average_da
-        );
-    }
+    let expected_mat_avg = em_3d
+        .mature_reduced
+        .as_ref()
+        .map_or(em_3d.expressed.average_da, |m| m.average_da);
+    assert!(
+        (f64::from(cp_3d.mature_mw_da.expect("mature_mw_da")) - expected_mat_avg).abs() <= 0.01,
+        "3D mature_mw_da ({:?}) must match reduced exact_mass ({expected_mat_avg})",
+        cp_3d.mature_mw_da
+    );
 }
 
 #[test]
@@ -342,13 +341,10 @@ fn bug1_5_sequence_and_parent_unified_pipeline_and_gap2_9b_tev_p1_prime_invarian
         .and_then(|s| s.template_accession.as_deref());
     assert_eq!(tpl_seq, tpl_par);
     assert_eq!(tpl_seq, Some("1GFL_A"));
-    assert_eq!(
-        c_seq
-            .construct_fitness
-            .as_ref()
-            .and_then(|f| f.fitness_source),
-        Some(FitnessSource::PvvepDual3dEvo)
-    );
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): bare unanchored `sequence=` abstains from VEP
+    // while `parent="P42212"` scores `PvvepDual3dEvo` identically!
+    assert!(c_seq.construct_fitness.is_none());
+    assert!(rep_seq.has_skipped_code(pvault_audit::AuditSkippedCode::EpistasisFitnessSkipped));
     assert_eq!(
         c_par
             .construct_fitness

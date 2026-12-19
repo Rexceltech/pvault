@@ -412,186 +412,57 @@ impl FitnessAnchoringMode {
     }
 }
 
-/// Closed 1-byte reference authority for unanchored cluster matches
-/// (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`). Prevents 1-aa-divergent unreviewed `UniParc`
-/// fragments (e.g., `UniRef100_UPI0002A13999` vs. mature `M + P02931[22:]`) from escalating
-/// single-position unanchored impossible-site mismatches into `EVOLUTIONARY_FITNESS_DESTABILIZING`.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum UnanchoredMatchAuthority {
-    ExactOrExplicitAnchor = 1,
-    ReviewedSwissProtHighId = 2,
-    UnreviewedOrFragmentMember = 3,
-    #[default]
-    CentroidFallback = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<UnanchoredMatchAuthority>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<UnanchoredMatchAuthority>>() == 1);
-
-impl UnanchoredMatchAuthority {
-    #[inline]
-    #[must_use]
-    pub(in crate::chain_eval) fn from_parent_match(
-        parent_match: &ClusterParentMatch,
-        has_explicit_anchor: bool,
-        centroid_len: usize,
-    ) -> Self {
-        if has_explicit_anchor {
-            return Self::ExactOrExplicitAnchor;
-        }
-        match parent_match {
-            ClusterParentMatch::ExactMember { .. } => Self::ExactOrExplicitAnchor,
-            ClusterParentMatch::HighIdentityMember {
-                accession,
-                residues,
-                ..
-            } => match pvault_core::types::ReferenceAccessionTier::classify(accession.as_deref()) {
-                pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt => {
-                    Self::ReviewedSwissProtHighId
-                }
-                pvault_core::types::ReferenceAccessionTier::UniParcUpi => {
-                    Self::UnreviewedOrFragmentMember
-                }
-                pvault_core::types::ReferenceAccessionTier::TrEmbl => {
-                    if residues.len().saturating_add(15) <= centroid_len {
-                        Self::UnreviewedOrFragmentMember
-                    } else {
-                        Self::ReviewedSwissProtHighId
-                    }
-                }
-            },
-            ClusterParentMatch::CentroidOnly { .. } => Self::CentroidFallback,
-        }
-    }
-}
-
-/// Closed 1-byte unanchored defect escalation flags replacing bare booleans on
-/// [`FitnessUnanchoredGuard`] (`INV-W12-UNANCHORED-AND-VEP-HONESTY-6`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum UnanchoredDefectEscalation {
-    #[default]
-    None = 1,
-    UltraconservedDeletion = 2,
-    ConfirmedImpossibleSite = 3,
-    Both = 4,
-}
-
-const _: () = assert!(core::mem::size_of::<UnanchoredDefectEscalation>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<UnanchoredDefectEscalation>>() == 1);
-
-impl UnanchoredDefectEscalation {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_flags(
-        has_ultraconserved_deletion: bool,
-        has_impossible_site: bool,
-    ) -> Self {
-        match (has_ultraconserved_deletion, has_impossible_site) {
-            (false, false) => Self::None,
-            (true, false) => Self::UltraconservedDeletion,
-            (false, true) => Self::ConfirmedImpossibleSite,
-            (true, true) => Self::Both,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_ultraconserved_deletion(self) -> bool {
-        matches!(self, Self::UltraconservedDeletion | Self::Both)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_impossible_site(self) -> bool {
-        matches!(self, Self::ConfirmedImpossibleSite | Self::Both)
-    }
-}
-
+/// Cohesive explicit-anchor fitness severity guard (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FitnessUnanchoredGuard {
+pub(crate) struct ExplicitFitnessGuard {
     pub(crate) anchoring: FitnessAnchoringMode,
-    pub(crate) authority: UnanchoredMatchAuthority,
-    pub(crate) escalation: UnanchoredDefectEscalation,
+    pub(crate) has_ultraconserved_deletion: bool,
     pub(crate) violation_cap: FitnessViolationSeverityCap,
 }
 
-impl FitnessUnanchoredGuard {
+impl ExplicitFitnessGuard {
     #[inline]
     pub(super) fn from_defects(
         has_explicit_reference_parent: bool,
-        authority: UnanchoredMatchAuthority,
-        has_unanchored_impossible_site: bool,
         defects: &[InternalConservationDefect],
     ) -> Self {
         let anchoring = FitnessAnchoringMode::from_explicit(has_explicit_reference_parent);
-        let has_del = has_high_confidence_core_deletion(defects, anchoring);
+        let has_ultraconserved_deletion = has_high_confidence_core_deletion(defects, anchoring);
         Self {
             anchoring,
-            authority,
-            escalation: UnanchoredDefectEscalation::from_flags(
-                has_del,
-                has_unanchored_impossible_site,
-            ),
+            has_ultraconserved_deletion,
             violation_cap: FitnessViolationSeverityCap::from_defects(defects),
         }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) const fn escalates_ultraconserved_deletion(self) -> bool {
-        self.escalation.has_ultraconserved_deletion()
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn escalates_impossible_site(self) -> bool {
-        self.escalation.has_impossible_site()
-            && !matches!(
-                self.authority,
-                UnanchoredMatchAuthority::UnreviewedOrFragmentMember
-            )
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) const fn with_core_deletion_and_cap(
         self,
-        has_core_del: bool,
+        has_ultraconserved_deletion: bool,
         violation_cap: FitnessViolationSeverityCap,
     ) -> Self {
         Self {
             anchoring: self.anchoring,
-            authority: self.authority,
-            escalation: UnanchoredDefectEscalation::from_flags(
-                has_core_del,
-                self.escalation.has_impossible_site(),
-            ),
+            has_ultraconserved_deletion,
             violation_cap,
         }
     }
 }
 
 /// Anchor-scoped high-confidence internal core deletion predicate (`INV-W3B-BURIED-CORE-DELETION-3`,
-/// `INV-COF-SSOT-UNANCHORED-2`).
+/// `INV-W15A-EXPLICIT-ANCHOR-VEP-2`). Active strictly for explicitly anchored queries.
 #[inline]
 pub(crate) fn has_high_confidence_core_deletion(
     defects: &[InternalConservationDefect],
     anchoring: FitnessAnchoringMode,
 ) -> bool {
+    if !anchoring.is_explicit() {
+        return false;
+    }
     defects.iter().any(|v| {
         v.defect_kind == InternalDefectKind::Deleted
-            && match anchoring {
-                FitnessAnchoringMode::ExplicitParent => {
-                    v.severity_tier == ViolationSeverityTier::UltraconservedError
-                }
-                FitnessAnchoringMode::Unanchored => matches!(
-                    v.severity_tier,
-                    ViolationSeverityTier::UltraconservedError
-                        | ViolationSeverityTier::ConservativeWarning
-                ),
-            }
+            && v.severity_tier == ViolationSeverityTier::UltraconservedError
     })
 }
 
@@ -656,7 +527,6 @@ fn accumulate_multidomain_window_outcome(
     win_slice: &[Residue],
     centroid_residues: &[Residue],
     has_explicit_parent_slice: bool,
-    win_impossible: bool,
     win_cols_opt: Option<&[Option<CentroidCol0>]>,
     win_defects: Vec<InternalConservationDefect>,
 ) {
@@ -668,7 +538,6 @@ fn accumulate_multidomain_window_outcome(
         state.parent_guard_flags.has_ultraconserved_deletion |=
             has_high_confidence_core_deletion(&win_defects, FitnessAnchoringMode::ExplicitParent);
     }
-    state.any_unanchored_impossible_site |= win_impossible;
     state.total_aligned_cols +=
         win_cols_opt.map_or(0, |cols| cols.iter().filter(|c| c.is_some()).count());
     let (w_exact, w_denom) =
@@ -757,7 +626,6 @@ fn compute_centroid_cleaved_exempt_bounds(
 struct WindowFitnessGuardOutcome {
     defects: Vec<InternalConservationDefect>,
     aligned_cols: Option<Vec<Option<CentroidCol0>>>,
-    has_unanchored_impossible_site: bool,
 }
 
 impl CentroidCleavedExemptBounds {
@@ -838,8 +706,8 @@ fn detect_window_initiator_m1_exemption(args: &WindowGuardEvalArgs<'_>) -> Initi
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates internal single-chain conservation guardrails strictly inside the scar-stripped
-    /// [`TargetCoreView`], returning internal defects (for fitness capping & tradeoff signaling),
-    /// full-frame `aligned_query_cols`, and `has_unanchored_impossible_site`.
+    /// [`TargetCoreView`], returning internal defects (for fitness capping & tradeoff signaling)
+    /// and full-frame `aligned_query_cols`.
     pub(super) fn collect_clustered_single_chain_fitness_guards(
         input: &SingleChainAuditInput<'_>,
         target_core: TargetCoreView<'_>,
@@ -851,7 +719,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> (
         Vec<InternalConservationDefect>,
         Option<Vec<Option<CentroidCol0>>>,
-        bool,
     ) {
         let chain = input.chain;
         let spine = input.spine;
@@ -914,11 +781,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         sort_defects_by_priority(&mut outcome.defects);
         let aligned_query_cols =
             expand_window_cols_to_construct(outcome.aligned_cols, &core_map, chain.residues.len());
-        (
-            outcome.defects,
-            aligned_query_cols,
-            outcome.has_unanchored_impossible_site,
-        )
+        (outcome.defects, aligned_query_cols)
     }
 
     /// Evaluates a multi-domain cover window strictly within the `TargetCoreView`-clamped
@@ -1017,7 +880,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             win_slice,
             &args.hoisted.centroid_residues,
             explicit_parent_aln.is_some(),
-            outcome.has_unanchored_impossible_site,
             outcome.aligned_cols.as_deref(),
             outcome.defects,
         );
@@ -1056,10 +918,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return WindowFitnessGuardOutcome {
                 defects: Vec::new(),
                 aligned_cols: None,
-                has_unanchored_impossible_site: false,
             };
         };
-        let has_unanchored_impossible_site = eval.has_unanchored_impossible_site;
         let boundary_anchor = args
             .residue_map
             .local_to_construct1(0)
@@ -1106,7 +966,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         WindowFitnessGuardOutcome {
             defects,
             aligned_cols: Some(aligned_query_cols),
-            has_unanchored_impossible_site,
         }
     }
 }

@@ -149,7 +149,7 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
     );
 
     // 3. A8 #4: Partial 3D coverage upgrades `disulfides_and_surface_3d` to `Partial` + emits
-    //    `TemplateCaveatSkipped` while preserving `EXPOSED_FREE_CYSTEINE_3D` in `observations[]`.
+    //    `TemplateCaveatSkipped` while preserving surface/disulfide observations (`ODD_CYSTEINE_COUNT_SECRETED`).
     let p53_res = parse_res(&"A".repeat(200));
     let mut ch_p53 = make_minimal_chain_dto(&p53_res);
     ch_p53.evidence_coverage.structure_3d = Structure3dCoverageTier::Partial;
@@ -164,8 +164,8 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
         .push(crate::AuditObservationDto::for_chain(
             0,
             vec![cspan(120, 120)],
-            AuditObservationCode::ExposedFreeCysteine3d,
-            "1 exposed free cysteine".to_owned(),
+            AuditObservationCode::OddCysteineCountSecreted,
+            "1 unpaired mature cysteine".to_owned(),
         ));
     finalize_epistemic_ledger(
         &mut report,
@@ -194,8 +194,8 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
         report
             .observations
             .iter()
-            .any(|o| o.code == AuditObservationCode::ExposedFreeCysteine3d),
-        "A8 #4: Partial 3D ledger must preserve EXPOSED_FREE_CYSTEINE_3D observations"
+            .any(|o| o.code == AuditObservationCode::OddCysteineCountSecreted),
+        "A8 #4: Partial 3D ledger must preserve surface_and_disulfide observations"
     );
     assert!(
         !report
@@ -493,18 +493,9 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
-        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_dpp4.catalytic_cxxc_pairs_count, 0);
     assert_eq!(part_dpp4.disulfide_pairs.len(), 1);
-    assert_eq!(
-        part_dpp4.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
-        2
-    );
-    assert_eq!(
-        part_dpp4.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
-        0
-    );
 
     let part_trx = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
         expressed_residues: &dpp4_res,
@@ -517,14 +508,13 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::RedoxFoldAnnotated),
-        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_trx.catalytic_cxxc_pairs_count, 1);
 }
 
 #[test]
-fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
-    // A5: 6 metal-coordinated Cys (`ADH1B`-like) -> `disulfide_cys_masked_count == 0` under all intents.
+fn wave9b_a5_metal_thiolates_partition_cleanly_into_metal_bucket() {
+    // 6 metal-coordinated Cys (`ADH1B`-like) stay exclusively in the metal-coordinated bucket.
     let adh_res = parse_res("ACAAACAAACAAACAAACAAACAAA");
     let adh_modeled = vec![true; adh_res.len()];
     let adh_false = vec![false; adh_res.len()];
@@ -543,21 +533,11 @@ fn wave9b_a5_disulfide_only_non_titratable_cys_excludes_metal_thiolates() {
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
-        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part_adh.metal_coordinated_cysteines_count, 6);
-    assert_eq!(
-        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
-        0
-    );
-    assert_eq!(
-        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
-        0
-    );
-    assert_eq!(
-        part_adh.disulfide_cys_masked_count(ConstructCompartmentIntent::Membrane),
-        0
-    );
+    assert_eq!(part_adh.disulfide_pairs_total_count, 0);
+    assert_eq!(part_adh.exposed_free_cysteines_total_count, 0);
+    assert_eq!(part_adh.buried_free_cysteines_count, 0);
 }
 
 #[test]

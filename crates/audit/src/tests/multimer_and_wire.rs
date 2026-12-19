@@ -1880,12 +1880,8 @@ fn evidence_coverage_rollup_and_retired_diagnostics_absent() {
             | "HYDROPHOBIC_SURFACE_PATCH_3D"
             | "PROSS_RESCUE_SKIPPED"
             | "CLADE_CONSERVATION_SKIPPED"
+            | "EXPOSED_FREE_CYSTEINE_3D"
     )));
-    assert_has_code(
-        &diags,
-        AuditObservationCode::ExposedFreeCysteine3d,
-        "factual observational EXPOSED_FREE_CYSTEINE_3D Info",
-    );
 }
 
 #[test]
@@ -1997,6 +1993,15 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     );
     hit.pct_id_1d = 96;
     assert_eq!(
+        eval_single(hit.clone()).novelty_status,
+        ConstructNoveltyStatus::HomologTemplateKnown,
+        "Wave 15A: 96% ID (< exact 100% bar) stays HomologTemplateKnown"
+    );
+    hit.pct_id_1d = 100;
+    hit.matches_1d = 120;
+    hit.mismatches_1d = 0;
+    hit.aln_len = 120;
+    assert_eq!(
         eval_single(hit).novelty_status,
         ConstructNoveltyStatus::AlreadySolved
     );
@@ -2074,11 +2079,18 @@ fn wave1_req5_pdb_already_solved_novelty_prose() {
             "at 100% sequence identity (100% query coverage)",
         ),
         (
+            100,
+            92,
+            100,
+            96,
+            "at 100% sequence identity (>= 92% query coverage)",
+        ),
+        (
             95,
             92,
             98,
             96,
-            "at >= 95% sequence identity (>= 92% query coverage)",
+            "homologous multi-chain PDB complex(es) found",
         ),
     ] {
         let mut csr = ChainStructuralHitCsr::with_chain_capacity(2);
@@ -2476,7 +2488,6 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
             aligned_span: None,
             unaudited_segments: Vec::new(),
             tradeoff_signal: crate::chain_eval::TradeoffConservationSignal::default(),
-            has_confirmed_active_site_defect: false,
         })
         .fitness(FitnessEvalOutcome::AbstainedLowCoverage {
             aligned_cov_pct: 42.5,
@@ -5016,47 +5027,16 @@ fn chainsaw_items_1_3_5_11_21_23_24_25_trust_gates_and_bloat_cuts() {
 }
 
 #[test]
-fn chainsaw_items_6_9_redox_parity_and_multi_hit_motifs() {
-    // 1. Item 6a / A5: Cytosolic reducing intent leaves structural disulfides titratable in pI
-    //    (0 masked Cys), and metal-coordinated thiolates are NEVER masked to neutral charge `0`;
-    //    only oxidized covalent disulfides under Secreted/Membrane intent are masked.
-    let part_disulfide_and_metal = crate::cys_partition::Cysteine3dPartition {
-        disulfide_pairs_total_count: 4,
-        interchain_disulfide_cysteines_count: 0,
-        experimental_mature_disulfides: crate::cys_partition::ExperimentalMatureDisulfideCounts {
-            intrachain_pairs: 4,
-            interchain_cys: 0,
-        },
-        metal_coordinated_cysteines_count: 6,
-        ..crate::cys_partition::Cysteine3dPartition::default()
-    };
-    assert_eq!(
-        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
-        0
-    );
-    assert_eq!(
-        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
-        8
-    );
-    assert_eq!(
-        part_disulfide_and_metal.disulfide_cys_masked_count(ConstructCompartmentIntent::Membrane),
-        8
-    );
+fn chainsaw_items_6_9_reduced_tier1_physics_and_multi_hit_motifs() {
+    // 1. Wave 15A (`INV-W15A-REDUCED-TIER1-PHYSICS-1`): Tier-1 Bjellqvist pI/charge is strictly
+    //    reduced across all intents (all Cys titratable).
     let lys_mature = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
     let lys_res = parse_res(lys_mature);
-    let buf_cyto =
-        pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(&lys_res, 0);
-    let buf_sec =
-        pvault_core::biophysics::evaluate_isoelectric_buffer_audit_with_masked_cys(&lys_res, 8);
+    let buf_reduced = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&lys_res);
     assert!(
-        (buf_cyto.active_pi - 9.38).abs() < 0.20,
-        "Cytosolic human lysozyme pI must match reduced ~9.38, got {}",
-        buf_cyto.active_pi
-    );
-    assert!(
-        buf_sec.active_pi > 10.0,
-        "Secreted oxidized human lysozyme pI must exceed 10.0, got {}",
-        buf_sec.active_pi
+        (buf_reduced.active_pi - 9.38).abs() < 0.20,
+        "Reduced human lysozyme pI must match ~9.38, got {}",
+        buf_reduced.active_pi
     );
 
     // 2. Item 9a: multi-hit liability_motifs (+N more)
@@ -5160,9 +5140,9 @@ fn chainsaw_r1_review_remediation_coverage_and_excised_tag_disulfide_a280() {
         assert_eq!(rep.skipped_count, 1);
     }
 
-    // 2. INV-TRUST-REDOX-1: Secreted construct carrying a 3D disulfide in an excised N-terminal
-    //    His6-Cys-tag-TEV propeptide and 2 free reduced Cys in the mature cargo reconciles
-    //    `mature_a280_molar` to reduced extinction (0 mature disulfides) with `mature_a280_molar_reduced == None`.
+    // 2. INV-W15A-REDUCED-TIER1-PHYSICS-1: Secreted construct carrying a cleaved N-terminal
+    //    His6-Cys-tag-TEV propeptide computes strictly reduced `mature_a280_molar` and
+    //    `expressed_a280_molar` independent of 3D disulfide geometry.
     let tag_with_ss = "MGSSHHHHHHCGSCGGENLYFQ";
     let mature_cargo = "SADEGKLNQRSTVWYGCAADEGKLNQRSTVYGCADEGKLNQRSTV";
     let full_seq = format!("{tag_with_ss}{mature_cargo}");
@@ -5175,30 +5155,10 @@ fn chainsaw_r1_review_remediation_coverage_and_excised_tag_disulfide_a280() {
     )
     .expect("TEV cleavage produces bounds");
     assert_eq!(bounds.mature_start + 1, tag_with_ss.len() + 1);
-    let pairs = [(11u16, 14u16)];
-    let mature_pairs = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
-        &pairs,
-        1,
-        Some((
-            u16::try_from(bounds.mature_start + 1).expect("u16"),
-            u16::try_from(bounds.mature_end).expect("u16"),
-        )),
-        4,
-        2,
-    );
-    assert_eq!(mature_pairs, 0);
-    let cp = materialize_cleavage_profile_from_bounds(
-        PolypeptideSlice::full_length(&full_res),
-        ConstructCompartmentIntent::Secreted,
-        bounds,
-        0,
-        mature_pairs,
-    );
+    let cp =
+        materialize_cleavage_profile_from_bounds(PolypeptideSlice::full_length(&full_res), bounds);
     let expected_reduced = AaComposition::from_residues(&mature_res).extinction_coeff_280_reduced();
     assert_eq!(cp.mature_a280_molar, expected_reduced);
-    assert_eq!(cp.mature_a280_molar_reduced, None);
-    // Bug 1.3 (`INV-CORE-EXPRESSED-REDUCED-2`): `expressed_a280_molar` is strictly reduced
-    // (0 disulfides), matching `exact_mass.expressed` even when Proven3d pairs are supplied.
     assert_eq!(
         cp.expressed_a280_molar,
         AaComposition::from_residues(&full_res).extinction_coeff_280_reduced()
@@ -5288,18 +5248,16 @@ fn audit_3chain_greedy_partial_rows_do_not_inflate_complete_paired_or_operon_cou
 fn make_req5_summary(
     chain_id: u32,
     seq: &str,
-    masked_cys: u16,
+    _masked_cys: u16,
     identical_to: Option<u32>,
 ) -> crate::ChainEvaluatedSummary {
     use pvault_core::biophysics::{
-        CleavageMechanism, CovalentChainChargeInput,
-        evaluate_isoelectric_buffer_audit_with_masked_cys,
+        CleavageMechanism, CovalentChainChargeInput, evaluate_isoelectric_buffer_audit,
     };
 
     let residues = parse_res(seq);
-    let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(&residues, masked_cys);
-    let covalent_charge_input =
-        CovalentChainChargeInput::from_mature_residues_and_masked_cys(&residues, masked_cys);
+    let buffer_audit = evaluate_isoelectric_buffer_audit(&residues);
+    let covalent_charge_input = CovalentChainChargeInput::from_mature_residues(&residues);
     let dto = make_minimal_chain_dto(&residues);
     crate::ChainEvaluatedSummary {
         chain_id,

@@ -97,7 +97,6 @@ fn wave1_req1_secreted_surface_3d_skipped_mw_exact_mass_and_a280_parity() {
     let ch = &rep.chains[0];
     let cp = ch.cleavage_profile.as_ref().expect("cleavage_profile");
     let em = ch.exact_mass.as_ref().expect("exact_mass");
-    assert!(em.mature_oxidized.is_none());
     let expected_mat_mw = em
         .mature_reduced
         .as_ref()
@@ -107,8 +106,8 @@ fn wave1_req1_secreted_surface_3d_skipped_mw_exact_mass_and_a280_parity() {
         "cleavage_profile.mature_mw_da ({:?}) vs exact_mass ({expected_mat_mw})",
         cp.mature_mw_da
     );
-    assert_eq!(cp.mature_a280_molar_reduced, None);
     let cp_json = serde_json::to_value(cp).expect("serialize cleavage_profile");
+    assert!(cp_json.get("mature_a280_molar_reduced").is_none());
     assert!(cp_json.get("mature_n_degron").is_none());
     assert!(cp_json.get("n_degron_summary").is_none());
 }
@@ -156,7 +155,6 @@ fn wave1_req1_cytosolic_3d_pdb_disulfide_met1_excised_uses_reduced_formula() {
         "DISULFIDE_IN_CYTOSOLIC must still fire from raw 3D template disulfide"
     );
     let em = ch.exact_mass.as_ref().expect("exact_mass");
-    assert!(em.mature_oxidized.is_none());
     let met_exc_avg = em
         .met1_excised_avg_da
         .expect("M-A construct must emit met1_excised_avg_da");
@@ -169,7 +167,6 @@ fn wave1_req1_cytosolic_3d_pdb_disulfide_met1_excised_uses_reduced_formula() {
     let expected_reduced_a280 =
         AaComposition::from_residues(&seq_res).extinction_coeff_280_reduced();
     assert_eq!(cp.mature_a280_molar, expected_reduced_a280);
-    assert_eq!(cp.mature_a280_molar_reduced, None);
     assert!(
         (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - em.expressed.average_da).abs() < 0.02
     );

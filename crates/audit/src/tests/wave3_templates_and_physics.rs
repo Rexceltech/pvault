@@ -222,7 +222,6 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Secreted,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
-            expressed_residues: &seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: SidechainGuardState::LowResGuarded {
                 scope: LowResGuardScope::AllDomains,
@@ -231,9 +230,7 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             },
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            total_mature_cys_count: 1,
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            active_site_free_cys_labels: &[],
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
             ),

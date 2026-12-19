@@ -1373,8 +1373,8 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
     cand_bm.insert(src_sid.get());
 
     // 1. Singleton WHERE seeding (`accession = 'sp|P12931|SRC_HUMAN'`): promotes SRC_HUMAN's cluster to matched[0],
-    //    anchors exact WT member (`INV-W4A-2`) with 0 mutations / ΔE = 0.0 / 100% identity even when centroid is 75% id,
-    //    AND projects exact [20, 59] + [70, 109] domains!
+    //    abstains from unanchored VEP (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`), projects exact [20, 59] + [70, 109] domains,
+    //    and scores exact 0-mutation WT fitness when explicitly anchored via `cluster_selector`!
     let mut seeded_q = build_audit_query("", "sprot");
     seeded_q.candidate_seqs = Some(&cand_bm);
     let rep = sprot_svc.audit_construct(&seeded_q).unwrap();
@@ -1383,9 +1383,17 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
         Some("sp|P12931|SRC_HUMAN")
     );
     assert_eq!(rep.chains[0].cluster_id, Some(expected_src_cid.get()));
-    let fit = rep.chains[0].construct_fitness.as_ref().expect(
-        "Exact WT member SRC_HUMAN must anchor cleanly via INV-W4A-2 even at 75% centroid id",
-    );
+    assert!(rep.chains[0].construct_fitness.is_none());
+    assert!(rep.has_skipped_code(pvault_audit::AuditSkippedCode::EpistasisFitnessSkipped));
+
+    seeded_q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
+        expected_src_cid,
+    ));
+    let rep_anchored = sprot_svc.audit_construct(&seeded_q).unwrap();
+    let fit = rep_anchored.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("Explicitly cluster-anchored exact WT member SRC_HUMAN must score cleanly");
     assert_eq!(fit.mutated_positions, 0);
     assert!((fit.reference_pct_id - 100.0).abs() < 0.05);
     assert!(fit.delta_e_total.abs() < 1e-4);

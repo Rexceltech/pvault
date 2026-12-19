@@ -286,8 +286,11 @@ fn high_divergence_ungapped_homolog_skips_3d_with_zero_ulp_fitness_parity() {
         };
     }
     assert!(
-        !FrameProjection::<Construct, pvault_core::types::CentroidCol>::build(&diverged, &centroid)
-            .is_one_to_one(),
+        !pvault_core::types::FrameProjection::<
+            pvault_core::types::Construct,
+            pvault_core::types::CentroidCol,
+        >::build(&diverged, &centroid)
+        .is_one_to_one(),
         "test precondition: D_2 > 64 must fall off FrameProjection::is_one_to_one()"
     );
     let cols = phase_a_aligned_cols(&diverged, &centroid);

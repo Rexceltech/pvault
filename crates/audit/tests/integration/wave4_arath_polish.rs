@@ -326,7 +326,6 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
     let flz1_surf = flz1.surface_audit.as_ref().expect("FLZ1 3D surface audit");
     assert_eq!(flz1_surf.metal_coordinated_cysteines_count, 4);
     assert!(flz1_surf.exposed_free_cysteines.is_empty());
-    assert_eq!(flz1_buf.non_titratable_cys_masked, 0);
     assert_eq!(flz1_cp.mature_pi.to_bits(), flz1_buf.active_pi.to_bits());
     assert_eq!(
         flz1_cp.mature_charge_ph74.to_bits(),
@@ -362,22 +361,13 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
         flz13_exp.contains(&154) || flz13_exp.contains(&155),
         "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
     );
-    let flz13_cys_obs: Vec<_> = rep
-        .observations
-        .iter()
-        .filter(|d| d.chain_id == Some(6) && d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D")
-        .collect();
-    assert_eq!(
-        flz13_cys_obs.len(),
-        1,
-        "Factual EXPOSED_FREE_CYSTEINE_3D observation must be emitted for FLZ13 exposed free thiols"
-    );
+    // Wave 15A (`INV-W15A-REDUCED-TIER1-PHYSICS-1`): `EXPOSED_FREE_CYSTEINE_3D` is retired;
+    // factual exposed Cys geometry stays on `surface_audit` without emitting warning observations.
     assert!(
-        !flz13_cys_obs[0]
-            .message
-            .to_ascii_lowercase()
-            .contains("mutate to ser"),
-        "EXPOSED_FREE_CYSTEINE_3D must use factual observational prose, not prescriptive mutagenesis orders"
+        !rep.observations
+            .iter()
+            .any(|d| d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
+        "EXPOSED_FREE_CYSTEINE_3D must never be emitted"
     );
 }
 

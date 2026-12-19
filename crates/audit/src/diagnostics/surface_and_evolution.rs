@@ -68,9 +68,6 @@ struct AuditedSurfaceCysView<'a> {
     structural_ss: usize,
     catalytic_cxxc_pairs: usize,
     counts: SurfaceCysCounts,
-    modeled_cys_count: usize,
-    total_mature_cys_count: usize,
-    active_site_free_cys_labels: &'a [(ConstructPos1, String)],
     disulfide_in_cytosolic_actionable: bool,
     unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
@@ -103,9 +100,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             structural_disulfide_pairs,
             structural_disulfide_pairs_count,
             catalytic_cxxc_pairs_count,
-            modeled_cys_count,
-            total_mature_cys_count,
-            active_site_free_cys_labels,
             disulfide_in_cytosolic_actionable,
             unmodeled_secreted_cys_guard,
             interchain_disulfide_coverage,
@@ -129,9 +123,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 structural_ss: usize::from(*structural_disulfide_pairs_count),
                 catalytic_cxxc_pairs: usize::from(*catalytic_cxxc_pairs_count),
                 counts,
-                modeled_cys_count: usize::from(*modeled_cys_count),
-                total_mature_cys_count: usize::from(*total_mature_cys_count),
-                active_site_free_cys_labels,
                 disulfide_in_cytosolic_actionable: *disulfide_in_cytosolic_actionable,
                 unmodeled_secreted_cys_guard: *unmodeled_secreted_cys_guard,
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
@@ -445,90 +436,6 @@ fn append_multimer_interchain_disulfide_skipped(
 /// `LONG_UNMODELED_OR_DISORDERED_3D` observation (`INV-7`).
 const LONG_UNMODELED_3D_MIN_LEN_AA: u16 = 50;
 
-fn append_exposed_free_cysteine_3d_obs(
-    chain: &ChainViabilityDto,
-    view: &AuditedSurfaceCysView<'_>,
-    out: &mut DiagnosticSink,
-) {
-    use pvault_core::epistasis::ResidueBurialClass;
-
-    let Some(surf) = chain.surface_audit.as_ref() else {
-        return;
-    };
-    let counts = view.counts;
-    let total =
-        usize::from(surf.exposed_free_cysteines_total_count).max(surf.exposed_free_cysteines.len());
-    if total == 0 {
-        return;
-    }
-    let spans: Vec<ConstructSpan1> = surf
-        .exposed_free_cysteines
-        .iter()
-        .filter_map(|c| ConstructSpan1::try_new(c.residue_1based, c.residue_1based))
-        .collect();
-    let preview = format_capped_preview_with_policy(
-        &surf.exposed_free_cysteines,
-        6,
-        PreviewOverflow::FromTotal(total),
-        |buf, c| {
-            let is_boundary = ResidueBurialClass::from_hse_up(u16::from(c.hse_up))
-                == ResidueBurialClass::Boundary;
-            let active_lbl = view
-                .active_site_free_cys_labels
-                .iter()
-                .find(|(p, _)| *p == c.residue_1based)
-                .map(|(_, lbl)| lbl.as_str());
-            let _ = write!(buf, "Cys{}", c.residue_1based.get());
-            match (is_boundary, active_lbl) {
-                (true, Some(lbl)) => {
-                    let _ = write!(buf, " [boundary, active site {lbl}]");
-                }
-                (true, None) => {
-                    let _ = write!(buf, " [boundary]");
-                }
-                (false, Some(lbl)) => {
-                    let _ = write!(buf, " [active site {lbl}]");
-                }
-                (false, None) => {}
-            }
-        },
-    );
-    let metal_note = if counts.metal_coordinated_cys > 0 {
-        format!(", {} metal-coordinated Cys", counts.metal_coordinated_cys)
-    } else {
-        String::new()
-    };
-    let modeled_note = if view.total_mature_cys_count > view.modeled_cys_count {
-        let unmodeled = view
-            .total_mature_cys_count
-            .saturating_sub(view.modeled_cys_count);
-        format!(
-            " ({}/{} Cys modeled; {unmodeled} unmodeled)",
-            view.modeled_cys_count, view.total_mature_cys_count
-        )
-    } else {
-        String::new()
-    };
-    let ss_trunc_note = if counts.disulfide_pairs_total > surf.disulfide_pairs.len() {
-        format!(
-            " ({} listed, +{} more)",
-            surf.disulfide_pairs.len(),
-            counts.disulfide_pairs_total - surf.disulfide_pairs.len()
-        )
-    } else {
-        String::new()
-    };
-    out.emit_observation(AuditObservationDto::for_chain(
-        chain.chain_id,
-        spans,
-        AuditObservationCode::ExposedFreeCysteine3d,
-        format!(
-            "{total} solvent-exposed free cysteine(s) observed in 3D ({preview}; {} disulfide pair(s){ss_trunc_note}{metal_note}, {} buried free Cys){modeled_note}; exposed thiols can undergo oxidation, covalent dimerization, or unintended modification depending on redox conditions.",
-            counts.disulfide_pairs_total, counts.buried_free,
-        ),
-    ));
-}
-
 fn append_long_unmodeled_3d_spans_obs(chain: &ChainViabilityDto, out: &mut DiagnosticSink) {
     if chain.surface_audit.is_none() {
         return;
@@ -802,7 +709,6 @@ fn append_chain_3d_surface_diagnostics(
     }
     let unmodeled_odd_cys =
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
-    append_exposed_free_cysteine_3d_obs(chain, view, out);
     append_long_unmodeled_3d_spans_obs(chain, out);
     append_nmr_bound_state_afdb_idp_obs(chain, slice.nmr_afdb_idp_summary, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);
@@ -1052,20 +958,9 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
             return;
         }
     }
-    let has_excised_disulfide_partner = matches!(
-        slice.surface_cys_eval,
-        SurfaceCysEval::Audited {
-            excised_disulfide_partners,
-            ..
-        } if !excised_disulfide_partners.is_empty()
-    );
-    let has_confirmed_active_site_defect = slice.clade_outcome.has_confirmed_active_site_defect()
-        || !slice.excised_active_sites.is_empty()
-        || has_excised_disulfide_partner;
     append_fitness_outcome_diagnostic(
         chain,
         slice.fitness_outcome,
-        has_confirmed_active_site_defect,
         slice.vault_depth,
         slice.suite,
         out,
@@ -1174,9 +1069,8 @@ fn append_destabilizing_fitness_obs(
 ) {
     use crate::chain_eval::outcomes::AnchorAuthority;
     let ref_label = reference.format_score_reference_label();
-    let is_3d_only = summary.fitness_source
-        == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly)
-        || reference.is_structure_template();
+    let is_3d_only =
+        summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
     let (anchor_prefix, method_label, citation) = if is_3d_only {
         let prefix = match reference.authority() {
             AnchorAuthority::ExplicitParent => "Parent-anchored",
@@ -1252,11 +1146,7 @@ fn append_parent_mutations_outside_domain_diagnostic(
         });
         format!("aa {preview}")
     };
-    let scoring_subject = if reference.is_structure_template() {
-        "3D structural ΔE fitness scoring (PVVEP07 3D)"
-    } else {
-        "Mutational ΔE fitness scoring"
-    };
+    let scoring_subject = "Mutational ΔE fitness scoring";
     let scope_note = if vault_depth.is_deep() {
         "Resolved 3D structure template does not cover the mutated site(s)."
     } else {
@@ -1272,60 +1162,26 @@ fn append_parent_mutations_outside_domain_diagnostic(
     );
 }
 
-#[derive(Copy, Clone)]
-struct UnanchoredSkipHints {
-    has_confirmed_active_site_defect: bool,
-    has_batch_construct_seqs: bool,
-    has_dms_span: bool,
-}
-
-fn append_unanchored_ortholog_fitness_skipped(
+fn append_unanchored_fitness_skipped(
     chain: &ChainViabilityDto,
-    aligned_pct_id: f32,
-    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
-    hints: UnanchoredSkipHints,
+    suite: crate::chain_eval::AuditSuiteRequest,
     out: &mut DiagnosticSink,
 ) {
-    let ref_label = reference.format_score_reference_label();
-    let relation = if aligned_pct_id >= 99.95 {
-        format!("aligns to auto-matched {ref_label} (100.0% aligned identity)")
-    } else {
-        format!("differs from auto-matched {ref_label} ({aligned_pct_id:.1}% identity)")
-    };
-    let mut hint_opts: Vec<&'static str> = if reference.is_structure_template() {
-        vec!["parent"]
-    } else {
-        vec!["parent", "cluster_id"]
-    };
-    if !hints.has_batch_construct_seqs {
+    let mut hint_opts: Vec<&'static str> = vec!["parent", "cluster_id"];
+    if !suite.has_batch() {
         hint_opts.push("construct_seqs");
     }
-    if !hints.has_dms_span {
+    if !suite.has_dms() {
         hint_opts.push("scan_mutagenesis_span");
     }
-    let hint_list = if hint_opts.len() <= 1 {
-        hint_opts.first().copied().unwrap_or("parent").to_owned()
-    } else {
-        let last = hint_opts.pop().unwrap_or("parent");
-        format!("{}, or {last}", hint_opts.join(", "))
-    };
-    let msg = if reference.is_structure_template() {
-        format!(
-            "3D structural ΔE fitness scoring (PVVEP07 3D) abstained: unanchored query {relation}; template differences are not scored as engineered mutations unless an explicit reference parent is supplied (use {hint_list})."
-        )
-    } else if hints.has_confirmed_active_site_defect {
-        format!(
-            "Mutational ΔE fitness scoring abstained: unanchored query {relation}; full mutational ΔE requires an explicit reference parent or cluster (use {hint_list})."
-        )
-    } else {
-        format!(
-            "Mutational ΔE fitness scoring abstained: unanchored query {relation} without confirmed active-site or buried-core defect; raw ortholog-to-centroid ΔE is omitted unless an explicit reference parent or cluster is supplied (use {hint_list})."
-        )
-    };
+    let last = hint_opts.pop().unwrap_or("cluster_id");
+    let hint_list = format!("{}, or {last}", hint_opts.join(", "));
     out.emit_skipped_chain(
         chain.chain_id,
         AuditSkippedCode::EpistasisFitnessSkipped,
-        msg,
+        format!(
+            "Mutational ΔE fitness scoring abstained: requires an explicit reference parent or cluster_id (unanchored sequences are audited for 1D physics, topology, leaders/tags, cofactors, and structural homolog templates only; differences vs. auto-matched homologs are not scored as mutations; use {hint_list})."
+        ),
     );
 }
 
@@ -1337,8 +1193,7 @@ fn format_low_aligned_identity_abstain_message(
     let parent_hint = match reference {
         ReferenceAnchor::AutoClusterCentroid { .. }
         | ReferenceAnchor::ExactVaultMember { .. }
-        | ReferenceAnchor::MatchedClusterMember { .. }
-        | ReferenceAnchor::StructureTemplate { .. } => {
+        | ReferenceAnchor::MatchedClusterMember { .. } => {
             " Pass an explicit `parent` accession or sequence to anchor mutational fitness and 3D template selection onto a known wild-type reference."
         }
         ReferenceAnchor::ExplicitParent { .. }
@@ -1450,7 +1305,6 @@ fn append_scored_fitness_outcome_diagnostic(
 pub(crate) fn append_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
-    has_confirmed_active_site_defect: bool,
     vault_depth: VaultDepthClass,
     suite: crate::chain_eval::AuditSuiteRequest,
     out: &mut DiagnosticSink,
@@ -1510,21 +1364,8 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 ),
             );
         }
-        FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            aligned_pct_id,
-            reference,
-        } => {
-            append_unanchored_ortholog_fitness_skipped(
-                chain,
-                *aligned_pct_id,
-                reference,
-                UnanchoredSkipHints {
-                    has_confirmed_active_site_defect,
-                    has_batch_construct_seqs: suite.has_batch(),
-                    has_dms_span: suite.has_dms(),
-                },
-                out,
-            );
+        FitnessEvalOutcome::AbstainedUnanchored => {
+            append_unanchored_fitness_skipped(chain, suite, out);
         }
         FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain {
             unscored_positions,
@@ -1589,7 +1430,6 @@ mod unit_tests {
             tradeoff_signal: TradeoffConservationSignal::EscalatedDefect {
                 top_site_1based: ConstructPos1::new(42),
             },
-            has_confirmed_active_site_defect: true,
         };
         let mut sink = DiagnosticSink::new();
         append_stability_function_tradeoff_diagnostic(&chain, &fitness_tradeoff, &clade, &mut sink);

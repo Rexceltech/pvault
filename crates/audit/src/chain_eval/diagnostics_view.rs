@@ -23,9 +23,8 @@ use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
     ConstructCompartmentIntent, DetectedTerminalTagDto, ExtremeCTagPolicy, FusionTagTerminus,
     IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology, ResolvedCleavageBounds,
-    TagTerminus, TopologySpanDto, TopologySpanKind,
-    evaluate_isoelectric_buffer_audit_with_masked_cys, evaluate_n_degron_audit,
-    find_longest_poly_gln_tract, materialize_cleavage_profile_from_bounds,
+    TagTerminus, TopologySpanDto, TopologySpanKind, evaluate_isoelectric_buffer_audit,
+    evaluate_n_degron_audit, find_longest_poly_gln_tract, materialize_cleavage_profile_from_bounds,
     resolve_cleavage_bounds_with_options,
 };
 use pvault_core::types::{
@@ -63,8 +62,6 @@ fn recover_upstream_n_cleavage_for_short_c_fusion(
         intent,
         CleavageEvalOptions {
             sp_override: cleavage_opts.sp_override,
-            non_titratable_cys_masked: 0,
-            proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
             large_n_fusion_tag: None,
             predicted_sp_clamp: cleavage_opts.predicted_sp_clamp,
@@ -282,7 +279,6 @@ fn resolve_cleaved_mature_slice<'a>(
 fn compute_chain_exact_mass_profile(
     expressed_residues: &[Residue],
     cleavage_profile: &CleavageMatureProfileDto,
-    disulfide_state: ResolvedDisulfideState,
 ) -> Option<pvault_core::biophysics::ConstructExactMassProfileDto> {
     let mature_residues = resolve_cleaved_mature_slice(expressed_residues, cleavage_profile);
     let active_slice = mature_residues.unwrap_or(expressed_residues);
@@ -292,9 +288,6 @@ fn compute_chain_exact_mass_profile(
             expressed_residues,
             mature_residues,
             has_n_cleavage: cleavage_profile.cleavage_pos.is_some(),
-            active_disulfide_bonds: disulfide_state.active_mature_disulfide_bonds,
-            interchain_disulfide_cysteines_count: disulfide_state
-                .active_interchain_disulfide_cys_count,
             map_outcome,
             nt_pyroglutamate_risk: cleavage_profile.nt_pyroglutamate_risk,
         },
@@ -366,11 +359,7 @@ fn build_initial_chain_viability_dto(
             cargo_span_opt,
             mature_bridge_span,
         );
-    let exact_mass = compute_chain_exact_mass_profile(
-        &chain.residues,
-        &parts.cleavage_profile,
-        parts.disulfide_state,
-    );
+    let exact_mass = compute_chain_exact_mass_profile(&chain.residues, &parts.cleavage_profile);
     let unmodeled_3d_spans = parts.stage3.structural_model.compute_unmodeled_3d_spans(
         chain.residues.len(),
         cargo_span_opt,
@@ -613,6 +602,14 @@ fn build_chain_novelty_reconcile_state(
         .is_some_and(|l| l.is_incompatible_with_host(parts.input.query.host))
     {
         Some(crate::AlreadySolvedDowngradeReason::HostIncompatibleLeader)
+    } else if parts
+        .input
+        .expressed_chain
+        .residues
+        .iter()
+        .any(|r| matches!(r, Residue::B | Residue::Z | Residue::J | Residue::X))
+    {
+        Some(crate::AlreadySolvedDowngradeReason::AmbiguousResidues)
     } else {
         None
     };
@@ -650,12 +647,8 @@ fn build_chain_evaluated_summary(
     let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
         compute_composite_high_id_exp_pdb_coverage(surf, seq_len, cargo_span_opt);
     let severed_pfam_domain_label = resolve_severed_pfam_domain_label(parts);
-    let covalent_charge_input = mature_residues.and_then(|res| {
-        pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues_and_masked_cys(
-            res,
-            parts.buffer_audit.non_titratable_cys_masked,
-        )
-    });
+    let covalent_charge_input = mature_residues
+        .and_then(pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues);
     let has_verified_3d_disulfides = surf.is_some_and(|s| {
         s.disulfide_pairs_total_count > 0
             || !s.disulfide_pairs.is_empty()
@@ -1081,10 +1074,7 @@ pub(crate) fn stamp_active_site_flags_on_site_track(
     active_spans
 }
 
-fn tag_active_sites_and_collect_free_cys_labels(
-    parts: &mut ChainViabilityBuildParts<'_>,
-    surf: Option<&crate::dto::ChainSurfaceAuditDto>,
-) -> Vec<(ConstructPos1, String)> {
+fn stamp_active_sites_on_site_track_for_parts(parts: &mut ChainViabilityBuildParts<'_>) {
     let shift0 = if parts.input.chain.residues.len() < parts.input.expressed_chain.residues.len() {
         super::frames::CargoToExpressedFrame::from_fusion(
             parts.input.builtin_fusion,
@@ -1095,25 +1085,11 @@ fn tag_active_sites_and_collect_free_cys_labels(
         0
     };
     let shift_u16 = u16::try_from(shift0).unwrap_or(0);
-    let active_spans = stamp_active_site_flags_on_site_track(
+    let _ = stamp_active_site_flags_on_site_track(
         &parts.input.spine.matched_motifs,
         shift_u16,
         &mut parts.stage3.structural_model.site_track,
     );
-    let Some(s) = surf else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for c in &s.exposed_free_cysteines {
-        let pos = c.residue_1based;
-        if let Some((_, lbl)) = active_spans
-            .iter()
-            .find(|(sp, _)| pos.get() >= sp.start_1based() && pos.get() <= sp.end_1based())
-        {
-            out.push((pos, lbl.clone()));
-        }
-    }
-    out
 }
 
 fn compute_lipobox_mature_cys_status(
@@ -1282,8 +1258,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         nglyc_sequon_spans,
         raw_membrane_n_term_topology,
     );
-    let active_site_free_cys_labels =
-        tag_active_sites_and_collect_free_cys_labels(&mut parts, dto.surface_audit.as_ref());
+    stamp_active_sites_on_site_track_for_parts(&mut parts);
     let raw_post_sp_cys_count = count_secreted_lumenal_cysteines(
         raw_mature_view,
         parts.biology.signal_peptide,
@@ -1298,11 +1273,8 @@ pub(super) fn assemble_and_finalize_chain_viability(
     let surface_cys_eval = build_surface_cys_eval_for_parts(
         &parts,
         &dto,
-        expressed_poly.residues(),
-        raw_post_sp_cys_count,
         lipobox_cys_status,
         unmodeled_secreted_cys_guard,
-        &active_site_free_cys_labels,
     );
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);
     let raw_pyl = collect_special_residue_positions(expressed_poly.residues(), Residue::O, 0);
@@ -1359,28 +1331,19 @@ pub(super) fn assemble_and_finalize_chain_viability(
 fn build_surface_cys_eval_for_parts(
     parts: &ChainViabilityBuildParts<'_>,
     dto: &ChainViabilityDto,
-    expressed_residues: &[Residue],
-    raw_post_sp_cys_count: u16,
     lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
     unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
-    active_site_free_cys_labels: &[(ConstructPos1, String)],
 ) -> SurfaceCysEval {
-    #[cfg(not(test))]
-    let _ = expressed_residues;
     SurfaceCysEval::from_resolved_disulfide_state(
         dto.surface_audit.as_ref(),
         parts.disulfide_state,
         &SurfaceCysEvalContext {
             intent: parts.input.query.intent,
             interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
-            #[cfg(test)]
-            expressed_residues,
             unmodeled_secreted_cys_guard,
             sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
             excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
-            total_mature_cys_count: raw_post_sp_cys_count,
             lipobox_cys_status,
-            active_site_free_cys_labels,
             redox_scope: &parts.redox_scope,
             ambiguous_cryoem_disulfide_cys_count: parts
                 .stage3
@@ -1392,7 +1355,7 @@ fn build_surface_cys_eval_for_parts(
 }
 
 pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
-    (construct_slice, expressed_cys_count): (PolypeptideSlice<'_>, u16),
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     cleavage_opts: CleavageEvalOptions,
     builtin_fusion: Option<BuiltInFusionTagHit>,
@@ -1402,29 +1365,16 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     IsoelectricBufferAuditDto,
     ResolvedDisulfideState,
 ) {
-    let expressed_residues = construct_slice.residues();
-    let physics_authority_owned =
-        structural_model.resolve_disulfide_physics_authority(expressed_residues.len());
+    let disulfide_state =
+        ResolvedDisulfideState::from_surface(structural_model.surface_audit.as_ref());
     let Some(mut bounds) =
         resolve_cleavage_bounds_with_options(construct_slice, intent, cleavage_opts)
     else {
-        let disulfide_state = ResolvedDisulfideState::from_surface_and_span(
-            &super::outcomes::DisulfideStateResolveInput {
-                intent,
-                surface_audit: structural_model.surface_audit.as_ref(),
-                active_mature_span: None,
-                expressed_cys_count,
-                active_cys_count: expressed_cys_count,
-                physics_authority: physics_authority_owned.as_borrowed(),
-                experimental_mature_disulfides: structural_model.experimental_mature_disulfides,
-            },
-        );
-        let masked_cys = disulfide_state.disulfide_cys_masked_count();
         let cp = CleavageMatureProfileDto {
             neo_n_terminus: '-',
             ..CleavageMatureProfileDto::default()
         };
-        let buf = evaluate_isoelectric_buffer_audit_with_masked_cys(&[], masked_cys);
+        let buf = evaluate_isoelectric_buffer_audit(&[]);
         return (cp, buf, disulfide_state);
     };
     if let Some(hit) = builtin_fusion
@@ -1438,39 +1388,15 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
             hit,
         );
     }
-    let active_mature_span = bounds.active_cleaved_mature_span(expressed_residues.len());
-    let active_cys_count = active_mature_span.map_or(expressed_cys_count, |sp| {
-        let range = sp.to_span0().clamp_to_len(expressed_residues.len());
-        count_cysteines_u16(&expressed_residues[range])
-    });
-    // Single-authority disulfide redox resolution (`INV-W1-REDOX-SSOT-1`, `A5`): computed ONCE from
-    // finalized mature bounds and shared identically across `cleavage_profile`, `exact_mass`,
-    // `ChainEvaluatedSummary`, `SurfaceCysEval`, and disulfide-only `non_titratable_cys_masked`.
-    let disulfide_state = ResolvedDisulfideState::from_surface_and_span(
-        &super::outcomes::DisulfideStateResolveInput {
-            intent,
-            surface_audit: structural_model.surface_audit.as_ref(),
-            active_mature_span,
-            expressed_cys_count,
-            active_cys_count,
-            physics_authority: physics_authority_owned.as_borrowed(),
-            experimental_mature_disulfides: structural_model.experimental_mature_disulfides,
-        },
-    );
-    let masked_cys = disulfide_state.disulfide_cys_masked_count();
-    let cleavage_profile = materialize_cleavage_profile_from_bounds(
-        construct_slice,
-        intent,
-        bounds,
-        masked_cys,
-        disulfide_state.active_mature_disulfide_bonds,
-    );
+    // Single-pass strictly reduced Tier-1 physics (`INV-W15A-REDUCED-TIER1-PHYSICS-1`):
+    // `cleavage_profile`, `exact_mass`, and `buffer_audit` reflect reduced sequence physics only.
+    let cleavage_profile = materialize_cleavage_profile_from_bounds(construct_slice, bounds);
     let mature_slice = MatureCargoView::from_cleavage_profile(
         ExpressedPolypeptide::new(construct_slice),
         &cleavage_profile,
     )
     .map_or(&[][..], MatureCargoView::residues);
-    let buffer_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(mature_slice, masked_cys);
+    let buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
     (cleavage_profile, buffer_audit, disulfide_state)
 }
 

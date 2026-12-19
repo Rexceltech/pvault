@@ -16,8 +16,6 @@ use pvault_core::biophysics::{
     BlockedProteaseSiteDto, CleavageMatureProfileDto, DetectedTerminalTagDto, TerminalTagKind,
 };
 use pvault_core::epistasis::ConstructFitnessSummary;
-#[cfg(test)]
-use pvault_core::types::Residue;
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1};
 use pvault_query::reader::CladeConservationProfile;
 
@@ -327,9 +325,8 @@ const _: () = assert!(core::mem::size_of::<Option<AnchorAuthority>>() == 1);
 /// `INV-P0-1-MPNN-TEMPLATE-AUTHORITY-1`).
 ///
 /// Strictly separates user-supplied explicit WT parents, exact vault members, cluster centroids,
-/// matched cluster members, and `.p3d` structural templates so `Pvvep3dOnly` can never print
-/// `"cluster centroid"`, cite `"Hopf et al., 2017"`, or format a `.p3d` template as
-/// `"Parent-anchored"` at compile time.
+/// matched cluster members so `Pvvep3dOnly` (explicit-parent anchored) never prints
+/// `"cluster centroid"` or cites `"Hopf et al., 2017"` at compile time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceAnchor {
     /// User-supplied wild-type `parent` (vault accession, `.p3d` chain accession, or raw/FASTA seq).
@@ -350,8 +347,6 @@ pub(crate) enum ReferenceAnchor {
         centroid_acc: Option<String>,
         explicit_cluster: bool,
     },
-    /// `.p3d` 3D structural template backing `Pvvep3dOnly` when no explicit `parent` was supplied.
-    StructureTemplate { template_acc: Option<String> },
 }
 
 impl ReferenceAnchor {
@@ -361,9 +356,7 @@ impl ReferenceAnchor {
         match self {
             Self::ExplicitParent { .. } => AnchorAuthority::ExplicitParent,
             Self::ExplicitClusterCentroid { .. } => AnchorAuthority::ExplicitCluster,
-            Self::AutoClusterCentroid { .. } | Self::StructureTemplate { .. } => {
-                AnchorAuthority::Unanchored
-            }
+            Self::AutoClusterCentroid { .. } => AnchorAuthority::Unanchored,
             Self::ExactVaultMember {
                 explicit_cluster, ..
             }
@@ -381,15 +374,9 @@ impl ReferenceAnchor {
 
     #[inline]
     #[must_use]
-    pub(crate) const fn is_structure_template(&self) -> bool {
-        matches!(self, Self::StructureTemplate { .. })
-    }
-
-    #[inline]
-    #[must_use]
     fn centroid_accession(&self) -> Option<&str> {
         match self {
-            Self::ExplicitParent { .. } | Self::StructureTemplate { .. } => None,
+            Self::ExplicitParent { .. } => None,
             Self::ExplicitClusterCentroid { centroid_acc }
             | Self::AutoClusterCentroid { centroid_acc }
             | Self::ExactVaultMember { centroid_acc, .. }
@@ -410,9 +397,6 @@ impl ReferenceAnchor {
                 } else {
                     format!("parent '{trimmed}'")
                 }
-            }
-            Self::StructureTemplate { template_acc, .. } => {
-                format_acc_label("3D template", template_acc.as_deref())
             }
             Self::ExplicitClusterCentroid { centroid_acc }
             | Self::AutoClusterCentroid { centroid_acc } => {
@@ -451,9 +435,7 @@ impl ReferenceAnchor {
     #[must_use]
     pub(crate) fn format_coverage_centroid_label(&self) -> String {
         match self {
-            Self::ExplicitParent { .. } | Self::StructureTemplate { .. } => {
-                self.format_score_reference_label()
-            }
+            Self::ExplicitParent { .. } => self.format_score_reference_label(),
             Self::ExactVaultMember {
                 accession: Some(m), ..
             }
@@ -562,14 +544,9 @@ pub(crate) enum FitnessEvalOutcome {
         aligned_pct_id: f32,
         reason: ShallowCladeReason,
     },
-    /// Unanchored query matched a high-identity (`>= 90%`) cluster centroid/member or `.p3d`
-    /// template without explicit parent anchoring or confirmed destabilizing defect; raw
-    /// ortholog-to-reference `ΔE` is retired to avoid scoring natural divergence or crystal
-    /// engineering mutations as user-introduced defects.
-    AbstainedUnanchoredOrtholog {
-        aligned_pct_id: f32,
-        reference: ReferenceAnchor,
-    },
+    /// Unanchored single-sequence query without explicit `parent` or `cluster_id`: mutational
+    /// `ΔE` fitness scoring unconditionally abstains (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`).
+    AbstainedUnanchored,
     /// All parent-relative mutations lie strictly outside the aligned MSA / 3D scored span
     /// (zero scored in-domain mutations), so emitting `ΔE = 0.0 / nearly_neutral` would be
     /// misleading (`INV-1`, `COH-FITNESS-UNSCORED-ZERO-1`).
@@ -649,7 +626,7 @@ impl FitnessEvalOutcome {
             | Self::AbstainedLowIdentity { .. }
             | Self::AbstainedLowCoverage { .. }
             | Self::AbstainedShallowClade { .. }
-            | Self::AbstainedUnanchoredOrtholog { .. }
+            | Self::AbstainedUnanchored
             | Self::AbstainedParentMutationsOutsideDomain { .. }
             | Self::NotApplicable => None,
         }
@@ -689,8 +666,6 @@ pub(crate) enum CladeEvalOutcome {
         unaudited_segments: Vec<ConstructSpan1>,
         /// Internal-only Stage 2 conservation guardrail signal powering `STABILITY_FUNCTION_TRADEOFF`.
         tradeoff_signal: TradeoffConservationSignal,
-        /// Internal-only flag recording whether an active-site / cofactor-contact defect was found.
-        has_confirmed_active_site_defect: bool,
     },
 }
 
@@ -797,12 +772,6 @@ impl CladeEvalOutcome {
         } else {
             let safe_neff = Self::sanitize_aligned_neff(stats.aligned_neff);
             let tradeoff_signal = TradeoffConservationSignal::from_sorted_defects(defects);
-            let has_confirmed_active_site_defect = defects.iter().any(|v| {
-                v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
-                    || (v.severity_tier
-                        == pvault_query::reader::ViolationSeverityTier::ConservativeWarning
-                        && v.in_cofactor_contact)
-            });
             Self::Audited {
                 cluster_homologs: stats.cluster_homologs.max(stats.aligned_homologs),
                 neff: safe_neff,
@@ -810,7 +779,6 @@ impl CladeEvalOutcome {
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
                 tradeoff_signal,
-                has_confirmed_active_site_defect,
             }
         }
     }
@@ -826,6 +794,9 @@ impl CladeEvalOutcome {
                 aligned_pct_id,
                 ..
             } => {
+                if matches!(msa_fitness, FitnessEvalOutcome::AbstainedUnanchored) {
+                    return FitnessEvalOutcome::AbstainedUnanchored;
+                }
                 let safe_neff = Self::sanitize_aligned_neff(*neff);
                 if safe_neff <= 1.5 {
                     FitnessEvalOutcome::AbstainedShallowClade {
@@ -842,31 +813,21 @@ impl CladeEvalOutcome {
                 aligned_pct_id,
                 reason,
                 ..
-            } => FitnessEvalOutcome::AbstainedShallowClade {
-                neff: Self::sanitize_aligned_neff(*neff),
-                aligned_pct_id: *aligned_pct_id,
-                reason: *reason,
-            },
+            } => {
+                if matches!(msa_fitness, FitnessEvalOutcome::AbstainedUnanchored) {
+                    FitnessEvalOutcome::AbstainedUnanchored
+                } else {
+                    FitnessEvalOutcome::AbstainedShallowClade {
+                        neff: Self::sanitize_aligned_neff(*neff),
+                        aligned_pct_id: *aligned_pct_id,
+                        reason: *reason,
+                    }
+                }
+            }
             Self::NoCluster
             | Self::EmptyWhereFilter
             | Self::UnalignedMismatch { .. }
             | Self::UnrelatedExplicitPin(_) => FitnessEvalOutcome::NotApplicable,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_confirmed_active_site_defect(&self) -> bool {
-        match self {
-            Self::Audited {
-                has_confirmed_active_site_defect,
-                ..
-            } => *has_confirmed_active_site_defect,
-            Self::NoCluster
-            | Self::EmptyWhereFilter
-            | Self::UnalignedMismatch { .. }
-            | Self::UnrelatedExplicitPin(_)
-            | Self::ShallowClade { .. } => false,
         }
     }
 
@@ -1180,20 +1141,13 @@ const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() 
 pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    #[cfg(test)]
-    pub(crate) expressed_residues: &'a [Residue],
     pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     pub(crate) sidechain_guard: crate::structural_model::SidechainGuardState,
     pub(crate) excised_disulfide_partners:
         &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
-    /// Total post-SP mature cysteine count used to partition modeled vs unmodeled Cys (`INV-W7-9`).
-    pub(crate) total_mature_cys_count: u16,
     /// Disjoint 3D/1D accounting state of a prokaryotic `Sec/SPII` lipobox `+1` `Cys` inside the
     /// post-SP mature span (`INV-W7-11`, `INV-1B-5`).
     pub(crate) lipobox_cys_status: LipoboxMatureCysStatus,
-    /// Matched catalytic / PROSITE active-site annotations overlapping exposed free cysteines
-    /// (e.g., `Caspase-3 P42574 Cys163` -> `"PS01122 CASPASE_CYS"`, `INV-W7-9`).
-    pub(crate) active_site_free_cys_labels: &'a [(ConstructPos1, String)],
     /// Domain-span-scoped redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
     /// (`A3`, `INV-W9B-5`).
     pub(crate) redox_scope: &'a RedoxCxxcScope,
@@ -1279,10 +1233,7 @@ pub(crate) enum SurfaceCysEval {
         buried_free_cys_count: u16,
         abstained_free_cys_count: u16,
         ambiguous_cryoem_disulfide_cys_count: u16,
-        modeled_cys_count: u16,
-        total_mature_cys_count: u16,
         lipobox_cys_status: LipoboxMatureCysStatus,
-        active_site_free_cys_labels: Vec<(ConstructPos1, String)>,
         sidechain_guard: crate::structural_model::SidechainGuardState,
         disulfide_in_cytosolic_actionable: bool,
         interchain_disulfide_coverage: InterchainDisulfideCoverage,
@@ -1292,21 +1243,17 @@ pub(crate) enum SurfaceCysEval {
 
 /// Single-authority per-chain disulfide redox and counting state (`INV-W1-REDOX-SSOT-1`).
 ///
-/// Computed once in Stage-4A immediately after cleavage bounds finalize `mature_span`, then
-/// shared identically across `cleavage_profile.mature_*`, `exact_mass`, `ChainEvaluatedSummary`,
-/// and `SurfaceCysEval` (with redox-fold-conditioned catalytic `CxxC`/`CxxxxC` classification
-/// projected in Stage-4B via [`Self::classify_structural_pairs`]).
+/// Factual 3D disulfide telemetry state resolved from `surface_audit` for structural and
+/// compartment diagnostics (`DISULFIDE_IN_CYTOSOLIC`, `EXCISED_DISULFIDE_PARTNER`,
+/// `ODD_CYSTEINE_COUNT_SECRETED`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+///
+/// Tier-1 exact physics (`exact_mass`, `mature_a280_molar`, `mature_mw_da`, `buffer_audit`) is
+/// strictly reduced sequence physics and never reads disulfide counts from this struct.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedDisulfideState {
     pub(crate) has_3d_surface: bool,
     pub(crate) disulfide_pairs_total_count: u16,
     pub(crate) unshown_overflow: u16,
-    /// Authoritative intra-chain disulfide bond count active in `mature_span` (`0` whenever
-    /// `!has_3d_surface` OR `intent == Cytosolic`).
-    pub(crate) active_mature_disulfide_bonds: u16,
-    /// Inter-chain disulfide cysteine count active under the target compartment's redox state
-    /// (`0` whenever `!has_3d_surface` OR `intent == Cytosolic`).
-    pub(crate) active_interchain_disulfide_cys_count: u16,
     /// Raw 3D inter-chain disulfide cysteine count for structural/compartment diagnostics.
     pub(crate) raw_interchain_disulfide_cys_count: u16,
     /// Overflow-preserving `Some(structural_pairs + interchain_cys)` derived from
@@ -1315,111 +1262,10 @@ pub(crate) struct ResolvedDisulfideState {
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
 }
 
-/// Cohesive read-only input bundle for [`ResolvedDisulfideState::from_surface_and_span`]
-/// (`INV-W1-REDOX-SSOT-1`, `INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct DisulfideStateResolveInput<'a> {
-    pub(crate) intent: ConstructCompartmentIntent,
-    pub(crate) surface_audit: Option<&'a ChainSurfaceAuditDto>,
-    pub(crate) active_mature_span: Option<ConstructSpan1>,
-    pub(crate) expressed_cys_count: u16,
-    pub(crate) active_cys_count: u16,
-    pub(crate) physics_authority: crate::cys_partition::DisulfidePhysicsAuthority<'a>,
-    pub(crate) experimental_mature_disulfides:
-        Option<crate::cys_partition::ExperimentalMatureDisulfideCounts>,
-}
-
-fn resolve_active_tier1_disulfides(
-    inp: &DisulfideStateResolveInput<'_>,
-    surf: &ChainSurfaceAuditDto,
-    disulfide_pairs_total_count: u16,
-    raw_interchain_disulfide_cys_count: u16,
-) -> (u16, u16) {
-    use crate::cys_partition::DisulfidePhysicsAuthority;
-
-    if inp.intent == ConstructCompartmentIntent::Cytosolic {
-        return (0, 0);
-    }
-    if let Some(counts) = inp.experimental_mature_disulfides {
-        // Post-partition Stage 4B SSOT: `counts` was already mature-span-filtered on the
-        // untruncated pair list prior to `truncate_cys_audit_lists`; bypass
-        // `reconcile_active_span_disulfide_bonds`'s `unaccounted_cleaved_cys` subtraction while
-        // clamping strictly to physical mature cysteine capacity.
-        let intra = counts.intrachain_pairs.min(inp.active_cys_count / 2);
-        let remaining_cys = inp.active_cys_count.saturating_sub(intra.saturating_mul(2));
-        let inter = counts.interchain_cys.min(remaining_cys);
-        return (intra, inter);
-    }
-    let span_tuple = inp
-        .active_mature_span
-        .map(|s| (s.start_1based(), s.end_1based()));
-    match inp.physics_authority {
-        DisulfidePhysicsAuthority::PredictedInfoOnly => (0, 0),
-        DisulfidePhysicsAuthority::AllExperimental => {
-            let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
-            let pairs_len = surf.disulfide_pairs.len().min(pairs_buf.len());
-            for (dst, p) in pairs_buf[..pairs_len]
-                .iter_mut()
-                .zip(surf.disulfide_pairs.iter())
-            {
-                *dst = (p.res_i_1based.get(), p.res_j_1based.get());
-            }
-            let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
-                &pairs_buf[..pairs_len],
-                disulfide_pairs_total_count,
-                span_tuple,
-                inp.expressed_cys_count,
-                inp.active_cys_count,
-            );
-            (reconciled, raw_interchain_disulfide_cys_count)
-        }
-        DisulfidePhysicsAuthority::PerPositionExperimentalMask(_) => {
-            // Filter the ENTIRE untruncated `surf.disulfide_pairs` slice through
-            // `physics_authority` BEFORE bounding into `pairs_buf`
-            // (`MAX_REPORTED_CYS_AUDIT_ENTRIES`).
-            let mut pairs_buf = [(0u16, 0u16); pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES];
-            let mut pairs_len = 0usize;
-            let mut exp_total = 0u16;
-            for p in &surf.disulfide_pairs {
-                let i = p.res_i_1based.get();
-                let j = p.res_j_1based.get();
-                if inp.physics_authority.allows_pair_1based(i, j) {
-                    exp_total = exp_total.saturating_add(1);
-                    if pairs_len < pairs_buf.len() {
-                        pairs_buf[pairs_len] = (i, j);
-                        pairs_len += 1;
-                    }
-                }
-            }
-            let reconciled = pvault_core::biophysics::reconcile_active_span_disulfide_bonds(
-                &pairs_buf[..pairs_len],
-                exp_total,
-                span_tuple,
-                inp.expressed_cys_count,
-                inp.active_cys_count,
-            );
-            (reconciled, raw_interchain_disulfide_cys_count)
-        }
-    }
-}
-
 impl ResolvedDisulfideState {
-    /// Single-authority disulfide-only non-titratable cysteine count for Bjellqvist `pI` / buffer
-    /// evaluation (`A5`, `INV-W9B-5`): counts strictly oxidized covalent disulfide cysteines
-    /// (`2 * active_mature_disulfide_bonds + active_interchain_disulfide_cys_count`, already `0`
-    /// under `Cytosolic` intent) and never masks metal-coordinated thiolates.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn disulfide_cys_masked_count(self) -> u16 {
-        self.active_mature_disulfide_bonds
-            .saturating_mul(2)
-            .saturating_add(self.active_interchain_disulfide_cys_count)
-    }
-
     /// Computes overflow-preserving `Some((total - catalytic_cxxc) + interchain_cys)` from a 3D
     /// surface audit (`None` when absent), serving as the single canonical counter shared by
-    /// [`Self::from_surface_and_span`] and wire-level compartment conflict adapters (`A3`,
-    /// `INV-W9B-5`).
+    /// [`Self::from_surface`] and wire-level compartment conflict adapters (`A3`, `INV-W9B-5`).
     #[must_use]
     pub(crate) fn oxidizing_3d_disulfides_from_surface(
         surface_audit: Option<&ChainSurfaceAuditDto>,
@@ -1432,31 +1278,22 @@ impl ResolvedDisulfideState {
         Some(structural_total.saturating_add(surf.interchain_disulfide_cysteines_count))
     }
 
-    /// Resolves the single authoritative per-chain disulfide state from finalized cleavage bounds
-    /// and optional 3D `surface_audit` (`INV-W1-REDOX-SSOT-1`, `INV-W14A-AFDB-DISULFIDE-TIER1-4`).
+    /// Resolves factual 3D disulfide structural telemetry from `surface_audit`
+    /// (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     #[must_use]
-    pub(crate) fn from_surface_and_span(inp: &DisulfideStateResolveInput<'_>) -> Self {
-        let Some(surf) = inp.surface_audit else {
+    pub(crate) fn from_surface(surface_audit: Option<&ChainSurfaceAuditDto>) -> Self {
+        let Some(surf) = surface_audit else {
             return Self::default();
         };
         let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = surf.disulfide_pairs_total_count.max(shown_len_u16);
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(shown_len_u16);
         let raw_interchain_disulfide_cys_count = surf.interchain_disulfide_cysteines_count;
-        let (active_mature_disulfide_bonds, active_interchain_disulfide_cys_count) =
-            resolve_active_tier1_disulfides(
-                inp,
-                surf,
-                disulfide_pairs_total_count,
-                raw_interchain_disulfide_cys_count,
-            );
         let oxidizing_3d_disulfides = Self::oxidizing_3d_disulfides_from_surface(Some(surf));
         Self {
             has_3d_surface: true,
             disulfide_pairs_total_count,
             unshown_overflow,
-            active_mature_disulfide_bonds,
-            active_interchain_disulfide_cys_count,
             raw_interchain_disulfide_cys_count,
             oxidizing_3d_disulfides,
         }
@@ -1522,20 +1359,6 @@ impl SurfaceCysEval {
         let abstained_free_cys = s
             .abstained_free_cysteines_count
             .max(ctx.sidechain_guard.abstained_free_cys());
-        let raw_modeled_cys = disulfide_state
-            .disulfide_pairs_total_count
-            .saturating_mul(2)
-            .saturating_add(interchain_disulfide_cys_count)
-            .saturating_add(s.metal_coordinated_cysteines_count)
-            .saturating_add(exposed_free_cys_total_count)
-            .saturating_add(s.buried_free_cysteines_count)
-            .saturating_add(abstained_free_cys);
-        let total_mature_cys_count = ctx.total_mature_cys_count;
-        let modeled_cys_count = if total_mature_cys_count > 0 {
-            raw_modeled_cys.min(total_mature_cys_count)
-        } else {
-            raw_modeled_cys
-        };
         Self::Audited {
             exposed_free_cys_total_count,
             unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
@@ -1548,10 +1371,7 @@ impl SurfaceCysEval {
             buried_free_cys_count: s.buried_free_cysteines_count,
             abstained_free_cys_count: abstained_free_cys,
             ambiguous_cryoem_disulfide_cys_count: ctx.ambiguous_cryoem_disulfide_cys_count,
-            modeled_cys_count,
-            total_mature_cys_count,
             lipobox_cys_status: ctx.lipobox_cys_status,
-            active_site_free_cys_labels: ctx.active_site_free_cys_labels.to_vec(),
             sidechain_guard: ctx.sidechain_guard,
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
@@ -1565,29 +1385,7 @@ impl SurfaceCysEval {
         surf: Option<&ChainSurfaceAuditDto>,
         ctx: &SurfaceCysEvalContext<'_>,
     ) -> Self {
-        let expressed_cys = u16::try_from(
-            ctx.expressed_residues
-                .iter()
-                .filter(|&&r| r == Residue::C)
-                .count(),
-        )
-        .unwrap_or(u16::MAX);
-        let state = ResolvedDisulfideState::from_surface_and_span(&DisulfideStateResolveInput {
-            intent: ctx.intent,
-            surface_audit: surf,
-            active_mature_span: None,
-            expressed_cys_count: expressed_cys,
-            active_cys_count: expressed_cys,
-            physics_authority: if surf
-                .and_then(|s| s.template_source)
-                .is_some_and(|src| !src.is_experimental())
-            {
-                crate::cys_partition::DisulfidePhysicsAuthority::PredictedInfoOnly
-            } else {
-                crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental
-            },
-            experimental_mature_disulfides: None,
-        });
+        let state = ResolvedDisulfideState::from_surface(surf);
         Self::from_resolved_disulfide_state(surf, state, ctx)
     }
 }

@@ -21,7 +21,6 @@ use crate::dto::{
 };
 use pvault_3d::hse::DisulfidePairRankKey;
 use pvault_3d::{DisulfideCysPairDto, ExposedFreeCysDto};
-use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
 /// Closed 1-byte redox-fold policy gating catalytic `C-x-x-C` and Class I flavoprotein
@@ -384,109 +383,6 @@ pub(crate) enum Cysteine3dRole {
 const _: () = assert!(core::mem::size_of::<Cysteine3dRole>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<Cysteine3dRole>>() == 1);
 
-/// Closed 3-variant authority governing which 3D cysteine disulfides may mutate Tier-1 exact
-/// physics (`mature_oxidized_mw_da`, `exact_mass.disulfide_bonds`, `mature_a280_molar`,
-/// `non_titratable_cys_masked`, oxidized Bjellqvist pI/charge) (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-///
-/// Predicted AFDB geometric Cys–Cys proximities remain informational in `surface_audit`
-/// (preserving `INV-W9-CYS-DISJOINT-5` 7-bucket conservation) and never mutate Tier-1 physics.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DisulfidePhysicsAuthority<'a> {
-    /// All modeled domains are experimental PDB/EM/NMR (zero allocation).
-    #[default]
-    AllExperimental,
-    /// All modeled domains are predicted AFDB/ESMFold (zero Tier-1 physics mutation).
-    PredictedInfoOnly,
-    /// Mixed composite model (e.g., AFDB + experimental PDB): only cysteines residing on
-    /// experimentally modeled coordinates (`mask[q0] == true`) may mutate Tier-1 physics.
-    PerPositionExperimentalMask(&'a [bool]),
-}
-
-impl DisulfidePhysicsAuthority<'_> {
-    #[inline]
-    #[must_use]
-    pub(crate) fn allows_position_0based(self, q0: usize) -> bool {
-        match self {
-            Self::AllExperimental => true,
-            Self::PredictedInfoOnly => false,
-            Self::PerPositionExperimentalMask(mask) => mask.get(q0).copied().unwrap_or(false),
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn allows_pair_0based(self, qi0: usize, qj0: usize) -> bool {
-        self.allows_position_0based(qi0) && self.allows_position_0based(qj0)
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) fn allows_pair_1based(self, res_i_1based: u16, res_j_1based: u16) -> bool {
-        let Some(qi0) = res_i_1based.checked_sub(1) else {
-            return false;
-        };
-        let Some(qj0) = res_j_1based.checked_sub(1) else {
-            return false;
-        };
-        self.allows_pair_0based(usize::from(qi0), usize::from(qj0))
-    }
-}
-
-/// Owned counterpart to [`DisulfidePhysicsAuthority`] avoiding heap allocation on
-/// single-modality chains (`AllExperimental` / `PredictedInfoOnly`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum OwnedDisulfidePhysicsAuthority {
-    #[default]
-    AllExperimental,
-    PredictedInfoOnly,
-    PerPositionExperimentalMask(Vec<bool>),
-}
-
-impl OwnedDisulfidePhysicsAuthority {
-    #[inline]
-    #[must_use]
-    pub(crate) fn as_borrowed(&self) -> DisulfidePhysicsAuthority<'_> {
-        match self {
-            Self::AllExperimental => DisulfidePhysicsAuthority::AllExperimental,
-            Self::PredictedInfoOnly => DisulfidePhysicsAuthority::PredictedInfoOnly,
-            Self::PerPositionExperimentalMask(mask) => {
-                DisulfidePhysicsAuthority::PerPositionExperimentalMask(mask.as_slice())
-            }
-        }
-    }
-}
-
-/// Exact untruncated mature-span experimental disulfide counts computed inside
-/// [`Cysteine3dPartition::partition`] prior to `truncate_cys_audit_lists`
-/// (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ExperimentalMatureDisulfideCounts {
-    pub(crate) intrachain_pairs: u16,
-    pub(crate) interchain_cys: u16,
-}
-
-impl ExperimentalMatureDisulfideCounts {
-    /// Intent-gated `(intrachain_pairs, interchain_cys)` tuple for Tier-1 exact physics
-    /// (`Secreted | Membrane` preserves experimental counts; `Cytosolic` is always `(0, 0)`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn for_intent(self, intent: ConstructCompartmentIntent) -> (u16, u16) {
-        match intent {
-            ConstructCompartmentIntent::Cytosolic => (0, 0),
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
-                (self.intrachain_pairs, self.interchain_cys)
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn masked_cys_count(self, intent: ConstructCompartmentIntent) -> u16 {
-        let (intra, inter) = self.for_intent(intent);
-        intra.saturating_mul(2).saturating_add(inter)
-    }
-}
-
 /// Cohesive read-only input bundle for [`Cysteine3dPartition::partition`].
 pub(crate) struct Cysteine3dPartitionInput<'a> {
     pub(crate) expressed_residues: &'a [Residue],
@@ -504,13 +400,11 @@ pub(crate) struct Cysteine3dPartitionInput<'a> {
     pub(crate) interchain_disulfide_mask: &'a [bool],
     pub(crate) raw_disulfide_pairs: &'a [DisulfideCysPairDto],
     /// Ambiguous cryo-EM disulfide twilight-zone cysteine pairs (`> 2.20 Å` experimental templates,
-    /// `4.50..=5.15 Å` convergent `Cβ–Cβ`) that must abstain from `EXPOSED_FREE_CYSTEINE_3D` and
-    /// route into the disjoint `FreeAbstainedLowRes` bucket (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
+    /// `4.50..=5.15 Å` convergent `Cβ–Cβ`) routed into the disjoint `FreeAbstainedLowRes` bucket
+    /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
     pub(crate) ambiguous_cryoem_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
     pub(crate) raw_exposed_free_cys: &'a [ExposedFreeCysDto],
     pub(crate) redox_scope: &'a RedoxCxxcScope,
-    /// Experimental-only Tier-1 disulfide physics gate (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-    pub(crate) physics_authority: DisulfidePhysicsAuthority<'a>,
 }
 
 /// Complete disjoint cysteine partition projected onto [`ChainSurfaceAuditDto`].
@@ -522,9 +416,6 @@ pub(crate) struct Cysteine3dPartition {
     pub(crate) disulfide_pairs_total_count: u16,
     pub(crate) catalytic_cxxc_pairs_count: u16,
     pub(crate) interchain_disulfide_cysteines_count: u16,
-    /// Exact untruncated mature experimental disulfide counts permitted to mutate Tier-1 exact
-    /// physics (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-    pub(crate) experimental_mature_disulfides: ExperimentalMatureDisulfideCounts,
     pub(crate) metal_coordinated_residues: Vec<ConstructPos1>,
     pub(crate) metal_coordinated_cysteines_count: u16,
     pub(crate) exposed_free_cysteines: Vec<ExposedFreeCysDto>,
@@ -563,32 +454,15 @@ impl Cysteine3dPartition {
         let (mut disulfide_pairs, mut disulfide_bonded_cys_1based, catalytic_cxxc_pairs_count) =
             assign_intrachain_disulfides(inp, mat_s0, mat_e0, &mut role_by_idx);
         let disulfide_pairs_total_count = u16::try_from(disulfide_pairs.len()).unwrap_or(u16::MAX);
-        // Compute untruncated experimental mature intrachain disulfide count strictly BEFORE
-        // `truncate_cys_audit_lists` (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-        let experimental_intrachain_pairs = u16::try_from(
-            disulfide_pairs
-                .iter()
-                .filter(|p| {
-                    inp.physics_authority
-                        .allows_pair_1based(p.res_i_1based.get(), p.res_j_1based.get())
-                })
-                .count(),
-        )
-        .unwrap_or(u16::MAX);
 
         // Pass 4: InterchainDisulfide.
-        let (interchain_disulfide_cysteines_count, experimental_interchain_cys) =
-            assign_interchain_disulfides(
-                inp,
-                mat_s0,
-                mat_e0,
-                &mut role_by_idx,
-                &mut disulfide_bonded_cys_1based,
-            );
-        let experimental_mature_disulfides = ExperimentalMatureDisulfideCounts {
-            intrachain_pairs: experimental_intrachain_pairs,
-            interchain_cys: experimental_interchain_cys,
-        };
+        let interchain_disulfide_cysteines_count = assign_interchain_disulfides(
+            inp,
+            mat_s0,
+            mat_e0,
+            &mut role_by_idx,
+            &mut disulfide_bonded_cys_1based,
+        );
 
         // Pass 4b: Ambiguous cryo-EM disulfide twilight-zone pairs -> FreeAbstainedLowRes strictly
         // ahead of FreeExposed | FreeBuried (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`,
@@ -613,7 +487,6 @@ impl Cysteine3dPartition {
             disulfide_pairs_total_count,
             catalytic_cxxc_pairs_count,
             interchain_disulfide_cysteines_count,
-            experimental_mature_disulfides,
             metal_coordinated_residues,
             metal_coordinated_cysteines_count,
             exposed_free_cysteines,
@@ -641,21 +514,6 @@ impl Cysteine3dPartition {
         surf.abstained_free_cysteines_count = self.abstained_free_cysteines_count;
         surf.unmodeled_mature_cys_count = self.unmodeled_mature_cys_count;
         surf.mature_cys_count = self.mature_cys_count;
-    }
-
-    /// Single-authority experimental disulfide-only non-titratable cysteine count for Bjellqvist
-    /// `pI` / buffer evaluation (`A5`, `INV-W9B-5`, `INV-W14A-AFDB-DISULFIDE-TIER1-4`): masks
-    /// strictly experimentally verified oxidized covalent disulfide cysteines
-    /// (`2 * experimental_intrachain + experimental_interchain`) under `Secreted | Membrane`
-    /// intent and `0` under reducing `Cytosolic` intent. Predicted AFDB proximities and
-    /// metal-coordinated thiolates are strictly excluded.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn disulfide_cys_masked_count(
-        &self,
-        intent: ConstructCompartmentIntent,
-    ) -> u16 {
-        self.experimental_mature_disulfides.masked_cys_count(intent)
     }
 }
 
@@ -808,9 +666,8 @@ fn assign_interchain_disulfides(
     mat_e0: usize,
     role_by_idx: &mut [Option<Cysteine3dRole>],
     disulfide_bonded_cys_1based: &mut Vec<ConstructPos1>,
-) -> (u16, u16) {
+) -> u16 {
     let mut count = 0u16;
-    let mut experimental_count = 0u16;
     for (q0, slot) in role_by_idx.iter_mut().enumerate().take(mat_e0).skip(mat_s0) {
         if inp.expressed_residues[q0] == Residue::C
             && slot.is_none()
@@ -822,9 +679,6 @@ fn assign_interchain_disulfides(
         {
             *slot = Some(Cysteine3dRole::InterchainDisulfide);
             count = count.saturating_add(1);
-            if inp.physics_authority.allows_position_0based(q0) {
-                experimental_count = experimental_count.saturating_add(1);
-            }
             if let Some(pos1) = ConstructPos1::try_from_usize(q0.saturating_add(1)) {
                 disulfide_bonded_cys_1based.push(pos1);
             }
@@ -832,7 +686,7 @@ fn assign_interchain_disulfides(
     }
     disulfide_bonded_cys_1based.sort_unstable();
     disulfide_bonded_cys_1based.dedup();
-    (count, experimental_count)
+    count
 }
 
 fn assign_ambiguous_cryoem_disulfides(
@@ -970,7 +824,6 @@ mod tests {
                 },
             ],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
-            physics_authority: DisulfidePhysicsAuthority::AllExperimental,
         });
 
         assert_eq!(part.mature_cys_count, 9);
@@ -1048,7 +901,6 @@ mod tests {
             ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &scope,
-            physics_authority: DisulfidePhysicsAuthority::AllExperimental,
         });
         assert_eq!(part.disulfide_pairs_total_count, 2);
         assert_eq!(part.catalytic_cxxc_pairs_count, 1);
@@ -1126,7 +978,6 @@ mod tests {
             ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
-            physics_authority: DisulfidePhysicsAuthority::AllExperimental,
         });
         assert_eq!(knot_part.disulfide_pairs.len(), 1);
         assert_eq!(knot_part.disulfide_pairs[0].res_i_1based, pos(10));
@@ -1162,7 +1013,6 @@ mod tests {
             ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
-            physics_authority: DisulfidePhysicsAuthority::AllExperimental,
         });
         assert_eq!(inversion_part.disulfide_pairs.len(), 1);
         assert_eq!(inversion_part.disulfide_pairs[0].res_i_1based, pos(10));

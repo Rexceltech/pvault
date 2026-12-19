@@ -39,9 +39,8 @@ pub(crate) use self::domain_cover::compute_aligned_span_and_unaudited_segments_w
 pub(crate) use self::domain_cover::fitness_guards::TradeoffConservationSignal;
 #[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::{
-    FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
-    InternalConservationDefect, InternalDefectKind, UnanchoredDefectEscalation,
-    UnanchoredMatchAuthority, apply_clade_violation_cap_to_fitness_outcome,
+    ExplicitFitnessGuard, FitnessAnchoringMode, FitnessViolationSeverityCap,
+    InternalConservationDefect, InternalDefectKind, apply_clade_violation_cap_to_fitness_outcome,
     build_buried_structured_core_centroid_states, has_high_confidence_core_deletion,
 };
 #[cfg(test)]
@@ -71,11 +70,6 @@ pub(super) use self::motifs::{
     ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
     scan_mature_nglyc_sequon_spans, scan_sequence_motifs_with_projected_3di,
 };
-#[cfg(test)]
-pub(crate) use self::outcomes::{
-    AnchorAuthority, CladeAlignmentStats, DeepCladeEvidence, ReferenceAnchor,
-    ResolvedClusterAnchorSpec, Structural3dRegime, SurfaceCysEvalContext,
-};
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
     FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LipoboxMatureCysStatus,
@@ -83,6 +77,11 @@ pub(crate) use self::outcomes::{
     ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
     SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
     requires_interchain_disulfide_verification,
+};
+#[cfg(test)]
+pub(crate) use self::outcomes::{
+    CladeAlignmentStats, DeepCladeEvidence, ReferenceAnchor, ResolvedClusterAnchorSpec,
+    Structural3dRegime, SurfaceCysEvalContext,
 };
 pub(crate) use self::spine::AssemblyInterfaceMaskInput;
 #[cfg(test)]
@@ -686,8 +685,6 @@ fn build_cargo_and_expressed_cleavage_options(
     let cargo_cleavage_opts = CleavageEvalOptions {
         sp_override: cargo_sp_override,
         predicted_sp_clamp,
-        non_titratable_cys_masked: 0,
-        proven_mature_disulfide_bonds: 0,
         c_tag_policy: cargo_c_tag_policy,
         large_n_fusion_tag: if input.builtin_fusion.is_some() {
             None
@@ -699,8 +696,6 @@ fn build_cargo_and_expressed_cleavage_options(
     let expressed_cleavage_opts = CleavageEvalOptions {
         sp_override: expressed_sp_override,
         predicted_sp_clamp,
-        non_titratable_cys_masked: 0,
-        proven_mature_disulfide_bonds: 0,
         c_tag_policy: expressed_c_tag_policy,
         large_n_fusion_tag,
         host: input.query.host,
@@ -751,21 +746,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             (0, 1.0)
         };
         let expressed_slice = input.expressed_chain.as_polypeptide_slice();
-        let expressed_cys_count = if stage1.frame.is_bifurcated() {
-            u16::try_from(
-                expressed_slice
-                    .residues()
-                    .iter()
-                    .filter(|&&r| r == Residue::C)
-                    .count(),
-            )
-            .unwrap_or(u16::MAX)
-        } else {
-            stage1.bio.cys_count
-        };
         let (cleavage_profile, buffer_audit, disulfide_state) =
             evaluate_chain_mature_buffer_and_cleavage(
-                (expressed_slice, expressed_cys_count),
+                expressed_slice,
                 input.query.intent,
                 stage1.expressed_cleavage_opts,
                 input.builtin_fusion,
@@ -2331,7 +2314,7 @@ fn finalize_explicit_parent_mismatch_outcome(
             return;
         }
         FitnessEvalOutcome::AbstainedShallowClade { .. }
-        | FitnessEvalOutcome::AbstainedUnanchoredOrtholog { .. }
+        | FitnessEvalOutcome::AbstainedUnanchored
         | FitnessEvalOutcome::NotApplicable => {}
     }
     let cargo = input.search_cargo_residues;
@@ -3023,9 +3006,6 @@ fn reconcile_chain_cys_partition_and_buffer(
         cofactors,
         surf_ref,
     );
-    let physics_authority_owned = stage3
-        .structural_model
-        .resolve_disulfide_physics_authority(seq_len);
     let Some(ref mut surf) = stage3.structural_model.surface_audit else {
         return redox_scope;
     };
@@ -3034,14 +3014,6 @@ fn reconcile_chain_cys_partition_and_buffer(
         cargo_offset0,
         seq_len,
     );
-    let prev_ss = surf.disulfide_pairs_total_count;
-    let prev_inter = surf.interchain_disulfide_cysteines_count;
-    let prev_catalytic_cxxc = surf.catalytic_cxxc_pairs_count;
-    let prev_masked = buf_state.buffer_audit.non_titratable_cys_masked;
-    let prev_active_intra = buf_state.disulfide_state.active_mature_disulfide_bonds;
-    let prev_active_inter = buf_state
-        .disulfide_state
-        .active_interchain_disulfide_cys_count;
 
     let partition = crate::cys_partition::Cysteine3dPartition::partition(
         &crate::cys_partition::Cysteine3dPartitionInput {
@@ -3057,65 +3029,20 @@ fn reconcile_chain_cys_partition_and_buffer(
                 .ambiguous_cryoem_disulfide_pairs,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
             redox_scope: &redox_scope,
-            physics_authority: physics_authority_owned.as_borrowed(),
         },
     );
     partition.apply_to_surface_audit(surf);
-    stage3.structural_model.experimental_mature_disulfides =
-        Some(partition.experimental_mature_disulfides);
     stage3
         .structural_model
         .evidence
         .ambiguous_cryoem_disulfide_cys_count = partition.ambiguous_cryoem_disulfide_cys_count;
-    let new_masked = partition.disulfide_cys_masked_count(input.query.intent);
-    let (expected_active_intra, expected_active_inter) = partition
-        .experimental_mature_disulfides
-        .for_intent(input.query.intent);
-    let buffer_changed = surf.disulfide_pairs_total_count != prev_ss
-        || surf.interchain_disulfide_cysteines_count != prev_inter
-        || new_masked != prev_masked
-        || expected_active_intra != prev_active_intra
-        || expected_active_inter != prev_active_inter;
-    let catalytic_changed = surf.catalytic_cxxc_pairs_count != prev_catalytic_cxxc;
     stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
-
-    if buffer_changed {
-        refresh_reconciled_chain_buffer_state(input, stage1, stage3, buf_state);
-    } else if catalytic_changed {
-        buf_state.disulfide_state.oxidizing_3d_disulfides =
-            outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
-                stage3.structural_model.surface_audit.as_ref(),
-            );
-    }
-    redox_scope
-}
-
-fn refresh_reconciled_chain_buffer_state(
-    input: &SingleChainAuditInput<'_>,
-    stage1: &ChainBiologyStage1<'_>,
-    stage3: &ChainStructureStage3,
-    buf_state: &mut ChainNeffAndBufferState,
-) {
-    let expressed_residues = &input.expressed_chain.residues;
-    let expressed_slice = input.expressed_chain.as_polypeptide_slice();
-    let expressed_cys_count = u16::try_from(
-        expressed_residues
-            .iter()
-            .filter(|&&r| r == Residue::C)
-            .count(),
-    )
-    .unwrap_or(u16::MAX);
-    let (mut cp, buf, ds) = evaluate_chain_mature_buffer_and_cleavage(
-        (expressed_slice, expressed_cys_count),
-        input.query.intent,
-        stage1.expressed_cleavage_opts,
-        input.builtin_fusion,
-        &stage3.structural_model,
+    // INV-W15A-REDUCED-TIER1-PHYSICS-1: Tier-1 cleavage/buffer/mass stay strictly reduced
+    // (zero redundant Stage-4B buffer recompute pass); refresh structural disulfide telemetry only.
+    buf_state.disulfide_state = outcomes::ResolvedDisulfideState::from_surface(
+        stage3.structural_model.surface_audit.as_ref(),
     );
-    sync_rebased_sp_tag_into_cleavage(stage1.resolved_sp, &stage3.topology_spans, &mut cp);
-    buf_state.cleavage_profile = cp;
-    buf_state.buffer_audit = buf;
-    buf_state.disulfide_state = ds;
+    redox_scope
 }
 
 fn stamp_stage4_active_site_flags(

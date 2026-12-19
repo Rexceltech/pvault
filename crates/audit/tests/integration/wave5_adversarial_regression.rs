@@ -556,9 +556,11 @@ fn wave2_real_protein_p0_2_hba_p1_3_insulin_and_p2_1_repeats() {
             .iter()
             .any(|i| i.code.as_str() == "TRUNCATED_GLOBULAR_DOMAIN")
     );
+    // Wave 15A (`INV-W15A-EXACT-100-SOLVED-3`): HBA_V11I (99% ID single mutant) classifies as
+    // `HomologTemplateKnown` (never `AlreadySolved`) while recovering full PF00042.
     assert_eq!(
         hba_rep.novelty_status,
-        ConstructNoveltyStatus::AlreadySolved
+        ConstructNoveltyStatus::HomologTemplateKnown
     );
 
     // P1-3: Mature two-chain Insulin (1BEN_B + 1BEN_A, Secreted) -> 0 TRUNCATED_GLOBULAR_DOMAIN

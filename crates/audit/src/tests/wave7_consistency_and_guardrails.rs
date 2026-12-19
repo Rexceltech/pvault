@@ -200,20 +200,16 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
         ..default_surface_audit()
     };
     chain.surface_audit = Some(surf.clone());
-    let active_labels = [(cpos(36), "PS01122 CASPASE_CYS".to_owned())];
     let eval = SurfaceCysEval::from_surface_audit_with_context(
         Some(&surf),
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Cytosolic,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            expressed_residues: &seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            total_mature_cys_count: 10, // > modeled (4) to verify (M/T Cys modeled; U unmodeled)
             lipobox_cys_status: LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            active_site_free_cys_labels: &active_labels,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated,
             ),
@@ -233,16 +229,6 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
         ss_diag.message.contains("catalytic CXXC"),
         "expected catalytic CXXC reconciliation note: {}",
         ss_diag.message
-    );
-    let free_diag =
-        find_code(&diags, AuditObservationCode::ExposedFreeCysteine3d).expect("free cys");
-    assert!(
-        free_diag.message.contains("boundary")
-            && free_diag.message.contains("PS01122 CASPASE_CYS")
-            && free_diag.message.contains("Cys modeled")
-            && free_diag.message.contains("unmodeled"),
-        "expected boundary + active-site tag + modeled/total Cys suffix: {}",
-        free_diag.message
     );
 }
 
@@ -329,14 +315,11 @@ fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
             &SurfaceCysEvalContext {
                 intent: ConstructCompartmentIntent::Secreted,
                 interchain_disulfide_coverage: cov,
-                expressed_residues: &seq,
                 unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
                 sidechain_guard: guard,
                 excised_disulfide_partners: &[],
                 ambiguous_cryoem_disulfide_cys_count: 0,
-                total_mature_cys_count: 7,
                 lipobox_cys_status: lipobox,
-                active_site_free_cys_labels: &[],
                 redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                     crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
                 ),
@@ -391,7 +374,7 @@ fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
 }
 
 fn eval_lipobox_parity_case(
-    seq: &[pvault_core::types::Residue],
+    _seq: &[pvault_core::types::Residue],
     surf: &ChainSurfaceAuditDto,
     total: u16,
     status: LipoboxMatureCysStatus,
@@ -402,14 +385,11 @@ fn eval_lipobox_parity_case(
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Secreted,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: guard,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            total_mature_cys_count: total,
             lipobox_cys_status: status,
-            active_site_free_cys_labels: &[],
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
             ),

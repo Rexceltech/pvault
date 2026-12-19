@@ -1825,8 +1825,8 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Exact physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Cys-masked mature_charge_ph74 via Bjellqvist pKa), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
-            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898, Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB pred-only disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB >=95% ID, >=80% query & target cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
+            "tier1_exact": "Strictly reduced sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Bjellqvist pI/charge, all Cys titratable; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
+            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb info only, no SSBOND/PTM; Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB exact 100% ID (0 mismatches/gaps/ambig), >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
             "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Section-6 bits.",
             "epistemic_ledger": "audit_scope + audit_checks (7 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
         },
@@ -1841,7 +1841,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "3D BioLiP2 holo: 98.2% prec, 87.5% rec, F1=0.926 (drugs dropped). Apo Pfam-EB+PROSITE: 100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR (absence never rules out binding).",
             "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 dual-tower zero-aux VEP (Struct3dTowerV4 + EvoTowerV6 + C2 UnifiedMdi indels + exact sqrt(w_i w_j) J_ij/Hopfield couplings, 0% GEMME) with PVTOPO01 v3 + RM-177 topology; batch_leaderboard (<=128) scores fitness only (audit_scope=batch_fitness_only).",
+            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 zero-aux VEP (Struct3dTowerV4 + EvoTowerV6 + C2 UnifiedMdi indels, 0% GEMME) + PVTOPO01 v3; requires explicit parent/cluster_id (unanchored abstains via EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, audit_scope=batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
         },
@@ -2528,7 +2528,7 @@ mod tests {
                 { "chain_id": 2, "code": "DISULFIDE_IN_CYTOSOLIC", "category": "surface_and_disulfide", "message": "SS on chain 2" }
             ],
             "observations": [
-                { "chain_id": 1, "code": "EXPOSED_FREE_CYSTEINE_3D", "category": "surface_and_disulfide", "message": "Free Cys on chain 1" }
+                { "chain_id": 1, "code": "ODD_CYSTEINE_COUNT_SECRETED", "category": "surface_and_disulfide", "message": "Odd cysteine count on chain 1" }
             ],
             "skipped": [
                 { "chain_id": 1, "code": "SURFACE_3D_SKIPPED", "reason": "No 3D on chain 1" },

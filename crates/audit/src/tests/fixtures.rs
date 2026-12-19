@@ -181,7 +181,6 @@ fn derive_test_clade_and_fitness(
                 aligned_span: None,
                 unaudited_segments: Vec::new(),
                 tradeoff_signal: crate::chain_eval::TradeoffConservationSignal::None,
-                has_confirmed_active_site_defect: false,
             },
             chain.construct_fitness.clone().map_or(
                 crate::chain_eval::FitnessEvalOutcome::NotApplicable,
@@ -1155,7 +1154,7 @@ fn assert_coherent_finding_spans(rep: &ConstructAuditReportDto, ctx: &str) {
     }
 }
 
-pub(super) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralSearchHitDto {
+pub(crate) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralSearchHitDto {
     let l = len.max(1);
     P3dStructuralSearchHitDto {
         chain_id,
@@ -1862,8 +1861,11 @@ impl crate::chain_eval::FitnessEvalOutcome {
     ) -> Self {
         let reference =
             if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly) {
-                crate::chain_eval::ReferenceAnchor::StructureTemplate {
-                    template_acc: summary.reference_accession.clone(),
+                crate::chain_eval::ReferenceAnchor::ExplicitParent {
+                    label: summary
+                        .reference_accession
+                        .clone()
+                        .unwrap_or_else(|| "parent".to_owned()),
                 }
             } else {
                 crate::chain_eval::ReferenceAnchor::ExplicitClusterCentroid {
@@ -1887,15 +1889,12 @@ impl crate::chain_eval::SurfaceCysEval {
             &crate::chain_eval::SurfaceCysEvalContext {
                 intent,
                 interchain_disulfide_coverage,
-                expressed_residues: &[],
                 unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
                 ambiguous_cryoem_disulfide_cys_count: 0,
-                total_mature_cys_count: 0,
                 lipobox_cys_status:
                     crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-                active_site_free_cys_labels: &[],
                 redox_scope: &{
                     let resolved =
                         crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofactors, &[], &[]);

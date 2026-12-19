@@ -689,8 +689,8 @@ fn batch4_multimer_already_solved_requires_all_subunits_and_operon_ignores_raw_s
     );
 
     let mut csr2 = ChainStructuralHitCsr::with_chain_capacity(2);
-    csr2.push_chain_hits(vec![mk_h(1, "1XYZ_A", 95, 95), mk_h(3, "2XYZ_A", 96, 88)]);
-    csr2.push_chain_hits(vec![mk_h(2, "1XYZ_B", 25, 30), mk_h(4, "2XYZ_B", 95, 85)]);
+    csr2.push_chain_hits(vec![mk_h(1, "1XYZ_A", 95, 95), mk_h(3, "2XYZ_A", 100, 88)]);
+    csr2.push_chain_hits(vec![mk_h(2, "1XYZ_B", 25, 30), mk_h(4, "2XYZ_B", 100, 85)]);
     let eval2 =
         crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr2, None);
     assert_eq!(
@@ -1507,13 +1507,10 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
             && !rep.has_observation_code(AuditObservationCode::OddCysteineCountSecreted)
     );
     let lc_mass = rep.chains[1].exact_mass.as_ref().expect("lc_exact_mass");
-    let lc_note = lc_mass
-        .interchain_disulfide_mass_note
-        .as_deref()
-        .expect("inter-chain disulfide mass caveat note must be populated on 5DK3_L");
-    assert!(lc_note.contains("intra-chain disulfides only"));
-    assert!(lc_note.contains("-1.008 Da"));
-    assert!(lc_note.contains("+62.5 M^-1 cm^-1"));
+    assert!(
+        lc_mass.expressed.monoisotopic_da > 0.0,
+        "LC reduced exact_mass must remain populated on 5DK3_L"
+    );
     assert_coherent(&rep, "reconciled_multimer");
 }
 
@@ -2601,15 +2598,17 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
             && eb.shared_pdb_assemblies.is_empty()
     );
 
-    let (gtm, gkn, gsol) = (
+    let (gtm, gkn, gsol, g100) = (
         mk_hit(1, "1ABC_A", 22, 65, 35, 0.55),
         mk_hit(1, "1INS_A", 58, 70, 24, 0.42),
         mk_hit(1, "2SOL_A", 96, 90, 16, 0.40),
+        mk_hit(1, "3SOL_A", 100, 90, 16, 0.40),
     );
     assert!(
         passes_monomer_pdb_novelty_floor(&gtm)
             && passes_monomer_pdb_novelty_floor(&gkn)
             && passes_monomer_pdb_novelty_floor(&gsol)
+            && passes_monomer_pdb_novelty_floor(&g100)
     );
     assert_eq!(
         mono_eval(vec![gtm]).novelty_status,
@@ -2621,6 +2620,10 @@ fn wave1b_req4_monomer_pdb_novelty_floor_and_short_peptide_guards() {
     );
     assert_eq!(
         mono_eval(vec![gsol]).novelty_status,
+        ConstructNoveltyStatus::HomologTemplateKnown
+    );
+    assert_eq!(
+        mono_eval(vec![g100]).novelty_status,
         ConstructNoveltyStatus::AlreadySolved
     );
 
@@ -5680,6 +5683,7 @@ fn w3b_large_cluster_blind_header_band1_starvation_free_and_tenant_isolation() {
     let run_epi = |fasta: &str, cands: Option<&RoaringBitmap>| {
         let mut q = ConstructAuditQuery::new(fasta);
         q.include_epistasis = true;
+        q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
         q.candidate_seqs = cands;
         h.service.audit_construct(&q).expect("audit_construct")
     };
@@ -6255,7 +6259,8 @@ fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_
     );
     let svc = &h.service;
 
-    // 1. Identity-tier dominance: 96% ID cross-species beats 75% ID monomer & preserves AlreadySolved.
+    // 1. Identity-tier dominance: 96% ID cross-species beats 75% ID monomer (`HomologTemplateKnown`),
+    //    while exact 100% ID elevates to `AlreadySolved` (`INV-W15A-EXACT-100-SOLVED-3`).
     let id_hits = vec![
         stage5_hit(svc, "1XPB_A", "wwpdb", Some(1.90), (75, 95), (1, 114), 120),
         stage5_hit(svc, "9Q0C_A", "wwpdb", Some(1.78), (96, 95), (1, 114), 120),
@@ -6267,7 +6272,10 @@ fn ki11a_stage5_monomer_novelty_rank_preserves_identity_coverage_and_resolution_
     let mut id_csr = ChainStructuralHitCsr::with_chain_capacity(1);
     id_csr.push_chain_hits(id_hits);
     let id_rep = run_core_audit_with_hits(svc, &format!(">TEM1\n{TEM1_LIKE}\n"), &id_csr);
-    assert_eq!(id_rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    assert_eq!(
+        id_rep.novelty_status,
+        ConstructNoveltyStatus::HomologTemplateKnown
+    );
     assert_eq!(
         id_rep
             .shared_pdb_assemblies

@@ -165,20 +165,16 @@ fn is_zero_charge_curve(curve: &[f32; 17]) -> bool {
     curve.iter().all(|&z| is_zero_f32(z))
 }
 
-use crate::wire::serde_skip::is_zero_u16;
-
 /// Isoelectric precipitation dead-zone check at standard pH 7.4 with crash-checked Good's
 /// alkanesulfonate escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`) and 17-knot Bjellqvist
-/// titration curves (`pH 5.50..=9.50`, rounded to 2 decimal places, excluding verified non-titratable
-/// disulfide/metal-coordinated cysteines; `INV-W3B-BUFFER-SSOT-1`, `INV-PI-BINARY-CYS-MASK-1`).
+/// titration curves (`pH 5.50..=9.50`, rounded to 2 decimal places, strictly reduced sequence state;
+/// `INV-W3B-BUFFER-SSOT-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IsoelectricBufferAuditDto {
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub in_precipitation_zone: bool,
     pub active_pi: f32,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub non_titratable_cys_masked: u16,
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_epps_ph85: f32,
@@ -339,30 +335,19 @@ impl IsoelectricBufferAuditDto {
 }
 
 /// Evaluates canonical pH 7.40 Bjellqvist isoelectric precipitation risk (`|740 - pi_x100| <= 50`),
-/// 17-knot unrounded `f64 -> f32` titration curves (`pH 5.50..=9.50`), N-to-C 1D charge dipole
-/// asymmetry, and crash-checked non-chelating Good's alkanesulfonate escape buffers.
-#[must_use]
-pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
-    evaluate_isoelectric_buffer_audit_with_masked_cys(mature_residues, 0)
-}
-
-/// Evaluates the Bjellqvist isoelectric point, 17-knot titration curve (`pH 5.50..=9.50`), and
-/// crash-checked Good's escape buffers after excluding `non_titratable_cys_masked` verified
-/// disulfide-bonded or metal-coordinated cysteines (`INV-PI-BINARY-CYS-MASK-1`).
+/// 17-knot unrounded `f64 -> f32` titration curves (`pH 5.50..=9.50`), and crash-checked
+/// non-chelating Good's alkanesulfonate escape buffers strictly in the reduced (all-free-thiol)
+/// sequence state (`INV-W3B-BUFFER-SSOT-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
 )]
-pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
-    mature_residues: &[Residue],
-    non_titratable_cys_masked: u16,
-) -> IsoelectricBufferAuditDto {
+pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
     if mature_residues.is_empty() {
         return IsoelectricBufferAuditDto {
             in_precipitation_zone: false,
             active_pi: 7.0,
-            non_titratable_cys_masked: 0,
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
             charge_epps_ph85: 0.0,
@@ -373,8 +358,7 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
             charge_curve_ph55_95: Some([0.0; 17]),
         };
     }
-    let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
-        .without_titratable_cys(non_titratable_cys_masked);
+    let comp = AaComposition::from_residues(mature_residues);
     let pi = round_2dp(comp.isoelectric_point());
     let mut charge_curve_ph55_95 = comp.compute_charge_curve_ph55_95();
     let z74 = round_2dp(comp.net_charge_at_ph_f64(7.40) as f32);
@@ -384,7 +368,6 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
     let mut dto = IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: pi,
-        non_titratable_cys_masked: clamped_masked,
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_epps_ph85: z85,
@@ -403,11 +386,10 @@ pub fn evaluate_isoelectric_buffer_audit_with_masked_cys(
 }
 
 /// Per-chain finalized mature ionizable residue counts and terminal chemistry for exact
-/// covalent disulfide-linked multi-chain Bjellqvist complex pI evaluation (`INV-SCI-1D-BJELLQVIST-BLAST11-1`,
-/// `INV-TRUST-REDOX-1`).
+/// multi-chain Bjellqvist complex pI evaluation in the strictly reduced sequence state
+/// (`INV-SCI-1D-BJELLQVIST-BLAST11-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 ///
-/// Explicitly carries Selenocysteine `U` (`pKa = 5.20`, Huber & Criddle 1967) and already-masked
-/// `free_cys_count` (never double-masking disulfide/metal-coordinated cysteines).
+/// Explicitly carries Selenocysteine `U` (`pKa = 5.20`, Huber & Criddle 1967).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CovalentChainChargeInput {
     pub k_count: u32,
@@ -418,26 +400,20 @@ pub struct CovalentChainChargeInput {
     pub u_count: u32,
     pub free_cys_count: u32,
     pub y_count: u32,
-    pub masked_cys_count: u16,
     pub n_term: Option<Residue>,
     pub c_term: Option<Residue>,
     pub copy_weight: u32,
 }
 
 impl CovalentChainChargeInput {
-    /// Builds a unit-weight (`copy_weight = 1`) covalent charge input from a finalized mature
-    /// polypeptide slice and its verified non-titratable Cys count (`None` when `mature_residues`
-    /// is empty).
+    /// Builds a unit-weight (`copy_weight = 1`) reduced charge input from a finalized mature
+    /// polypeptide slice (`None` when `mature_residues` is empty).
     #[must_use]
-    pub fn from_mature_residues_and_masked_cys(
-        mature_residues: &[Residue],
-        non_titratable_cys_masked: u16,
-    ) -> Option<Self> {
+    pub fn from_mature_residues(mature_residues: &[Residue]) -> Option<Self> {
         if mature_residues.is_empty() {
             return None;
         }
-        let (comp, clamped_masked) = AaComposition::from_residues(mature_residues)
-            .without_titratable_cys(non_titratable_cys_masked);
+        let comp = AaComposition::from_residues(mature_residues);
         Some(Self {
             k_count: u32::from(comp.counts[Residue::K.as_usize()]),
             r_count: u32::from(comp.counts[Residue::R.as_usize()]),
@@ -447,7 +423,6 @@ impl CovalentChainChargeInput {
             u_count: u32::from(comp.sec_count),
             free_cys_count: u32::from(comp.counts[Residue::C.as_usize()]),
             y_count: u32::from(comp.counts[Residue::Y.as_usize()]),
-            masked_cys_count: clamped_masked,
             n_term: comp.n_term,
             c_term: comp.c_term,
             copy_weight: 1,
@@ -469,7 +444,6 @@ struct CovalentComplexIonizableCounts {
     sidechain: [u32; 8],
     n_term_slots: [u32; N_TERM_PKA_COUNT],
     c_term_slots: [u32; C_TERM_PKA_COUNT],
-    total_masked_cys: u32,
     any_chain: bool,
 }
 
@@ -499,9 +473,6 @@ impl CovalentComplexIonizableCounts {
             let c_idx = c_term_pka_slot(c.c_term);
             agg.n_term_slots[n_idx] = agg.n_term_slots[n_idx].saturating_add(w);
             agg.c_term_slots[c_idx] = agg.c_term_slots[c_idx].saturating_add(w);
-            agg.total_masked_cys = agg
-                .total_masked_cys
-                .saturating_add(u32::from(c.masked_cys_count).saturating_mul(w));
         }
         agg
     }
@@ -649,7 +620,7 @@ impl CovalentComplexIonizableCounts {
 ///
 /// Accumulates exact integer sidechain and terminal-slot tallies prior to floating-point bisection,
 /// guaranteeing `0.0 ULP` permutation invariance across all `n!` chain orderings and bit-identity
-/// with [`evaluate_isoelectric_buffer_audit_with_masked_cys`] when `chains.len() == 1 && copy_weight == 1`.
+/// with [`evaluate_isoelectric_buffer_audit`] when `chains.len() == 1 && copy_weight == 1`.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -660,7 +631,7 @@ pub fn evaluate_covalent_complex_buffer_audit(
 ) -> IsoelectricBufferAuditDto {
     let agg = CovalentComplexIonizableCounts::from_chains(chains);
     if !agg.any_chain {
-        return evaluate_isoelectric_buffer_audit_with_masked_cys(&[], 0);
+        return evaluate_isoelectric_buffer_audit(&[]);
     }
     let pi = round_2dp(agg.isoelectric_point());
     let mut charge_curve_ph55_95 = agg.compute_charge_curve_ph55_95();
@@ -671,7 +642,6 @@ pub fn evaluate_covalent_complex_buffer_audit(
     let mut dto = IsoelectricBufferAuditDto {
         in_precipitation_zone: false,
         active_pi: pi,
-        non_titratable_cys_masked: u16::try_from(agg.total_masked_cys).unwrap_or(u16::MAX),
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_epps_ph85: z85,
@@ -1075,23 +1045,15 @@ mod buffer_zone_verdict_tests {
     }
 
     #[test]
-    fn cys_masked_charge_conservation_and_in_precipitation_parity() {
+    fn reduced_buffer_audit_charge_conservation_and_in_precipitation_parity() {
         let seq: Vec<Residue> = b"CCCCCCCCCCCCCCCCCCCCAAAAAAAAAAAAAAAAAAAA"
             .iter()
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
-        let unmasked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 0);
-        let fully_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 20);
-        assert_eq!(fully_masked.non_titratable_cys_masked, 20);
-        assert!(
-            (fully_masked.net_charge_ph74 - unmasked.net_charge_ph74).abs() > 0.25,
-            "masking 20 Cys must shift net charge at pH 7.4"
-        );
-        let half_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 10);
-        assert_eq!(
-            half_masked.in_precipitation_zone,
-            half_masked.crashes_1d_at_ph74()
-        );
+        let reduced = evaluate_isoelectric_buffer_audit(&seq);
+        assert_eq!(reduced.in_precipitation_zone, reduced.crashes_1d_at_ph74());
+        assert!(reduced.active_pi.is_finite());
+        assert!(!reduced.is_empty_slice());
     }
 
     #[test]
@@ -1246,15 +1208,14 @@ mod buffer_zone_verdict_tests {
                 .map(|b| Residue::from_ascii(b).expect("valid aa"))
                 .collect()
         };
-        // Human mature Insulin Chain B (30 aa, 2 Cys) & Chain A (21 aa, 4 Cys) covalently locked by
-        // 2 inter-chain + 1 intra-chain disulfide (all 6 Cys non-titratable under oxidizing intent).
+        // Human mature Insulin Chain B (30 aa, 2 Cys) & Chain A (21 aa, 4 Cys) evaluated strictly
+        // in the reduced sequence state (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
         let ins_b = parse("FVNQHLCGSHLVEALYLVCGERGFFYTPKT");
         let ins_a = parse("GIVEQCCTSICSLYQLENYCN");
 
-        // 1. Single-chain bit-identity (`0.0 ULP`) with `evaluate_isoelectric_buffer_audit_with_masked_cys`.
-        let single_b_ref = evaluate_isoelectric_buffer_audit_with_masked_cys(&ins_b, 2);
-        let input_b =
-            CovalentChainChargeInput::from_mature_residues_and_masked_cys(&ins_b, 2).expect("B");
+        // 1. Single-chain bit-identity (`0.0 ULP`) with `evaluate_isoelectric_buffer_audit`.
+        let single_b_ref = evaluate_isoelectric_buffer_audit(&ins_b);
+        let input_b = CovalentChainChargeInput::from_mature_residues(&ins_b).expect("B");
         let single_b_cov = evaluate_covalent_complex_buffer_audit(&[input_b]);
         assert_eq!(
             single_b_cov.active_pi.to_bits(),
@@ -1267,14 +1228,9 @@ mod buffer_zone_verdict_tests {
             "1-chain covalent solver must be 0.0 ULP bit-identical to single-chain net_charge_ph74"
         );
         assert_eq!(single_b_cov, single_b_ref);
-        assert!(
-            single_b_ref.in_precipitation_zone,
-            "Isolated Insulin B (pI ~6.92) crashes at pH 7.40"
-        );
 
-        // 2. Mature Insulin B:A covalent complex pI (~5.3, safe outside pH 7.40 +/- 0.50).
-        let input_a =
-            CovalentChainChargeInput::from_mature_residues_and_masked_cys(&ins_a, 4).expect("A");
+        // 2. Mature Insulin B:A reduced complex pI (~5.3, safe outside pH 7.40 +/- 0.50).
+        let input_a = CovalentChainChargeInput::from_mature_residues(&ins_a).expect("A");
         let ba = evaluate_covalent_complex_buffer_audit(&[input_b, input_a]);
         let ab = evaluate_covalent_complex_buffer_audit(&[input_a, input_b]);
         assert!(
@@ -1286,7 +1242,6 @@ mod buffer_zone_verdict_tests {
             !ba.in_precipitation_zone,
             "Insulin B:A covalent complex must NOT trigger ISOELECTRIC_CRASH_PH74"
         );
-        assert_eq!(ba.non_titratable_cys_masked, 6);
         assert_eq!(
             ba.active_pi.to_bits(),
             ab.active_pi.to_bits(),
@@ -1300,9 +1255,8 @@ mod buffer_zone_verdict_tests {
 
         // 3. Selenocysteine `U` (pKa = 5.20, Huber & Criddle 1967) parity + 3-chain 3! permutation invariance.
         let sec_chain = parse("MKKKUUUAAA");
-        let single_u_ref = evaluate_isoelectric_buffer_audit_with_masked_cys(&sec_chain, 0);
-        let input_u = CovalentChainChargeInput::from_mature_residues_and_masked_cys(&sec_chain, 0)
-            .expect("U");
+        let single_u_ref = evaluate_isoelectric_buffer_audit(&sec_chain);
+        let input_u = CovalentChainChargeInput::from_mature_residues(&sec_chain).expect("U");
         let single_u_cov = evaluate_covalent_complex_buffer_audit(&[input_u]);
         assert_eq!(single_u_cov, single_u_ref);
         assert_eq!(input_u.u_count, 3);

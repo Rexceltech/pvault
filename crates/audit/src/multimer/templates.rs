@@ -514,7 +514,7 @@ fn augment_class_pdb_maps_with_p1d_fallback(
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MonomerNoveltyHitRankKey {
-    solved_tier: crate::solved_tier::SolvedTemplateTier,
+    coverage_tier: crate::solved_tier::MonomerFullCoverageTier,
     authority: MonomerAuthorityTier,
     tie: TemplatePostIdentityTieKey,
     tm_milli: core::cmp::Reverse<i32>,
@@ -534,7 +534,7 @@ fn monomer_novelty_hit_rank_key(
     };
     let rk = TemplateRankKey::from_novelty_structural_hit(hit, Some(&view), Some(policy));
     MonomerNoveltyHitRankKey {
-        solved_tier: crate::solved_tier::SolvedTemplateTier::classify_experimental(
+        coverage_tier: crate::solved_tier::MonomerFullCoverageTier::classify_experimental(
             crate::solved_tier::TemplateCoverageMetrics::from_p3d_hit(hit),
         ),
         authority: rk.monomer_authority_tier(),

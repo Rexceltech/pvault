@@ -2576,9 +2576,12 @@ pub fn align_pssm_local_sw_with_score_floor(
             matches_1d += 1;
         }
     }
-    let pct_id_aligned = (matches_1d * 100)
-        .checked_div(aligned_cols)
-        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let gapped_aln_cols = clipped_cigar.as_ref().map_or(aligned_cols, |c| {
+        usize::try_from(c.aln_len)
+            .unwrap_or(aligned_cols)
+            .max(aligned_cols)
+    });
+    let pct_id_aligned = super::joint_3di_dp::gapped_alignment_pct_id(matches_1d, gapped_aln_cols);
     let cov_query = (aligned_cols * 100)
         .checked_div(query_len)
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));

@@ -16,7 +16,7 @@ use crate::sibling_assembly::{
     SiblingMatchContext, State0CaCache, chains_belong_to_same_polymer_entity,
     select_physically_connected_assembly_chains_with_heteromer_veto,
 };
-use crate::solved_tier::{SolvedTemplateTier, TemplateCoverageMetrics};
+use crate::solved_tier::{MonomerFullCoverageTier, SolvedTemplateTier, TemplateCoverageMetrics};
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ExperimentalResolution,
     MAX_ASSEMBLY1_OPS_PER_ENTRY, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta, Residue,
@@ -43,9 +43,9 @@ const MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT: u8 = 50;
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord)]
 enum MonomerNoveltyTierKey {
     /// Full/majority-coverage hits (`cov_query >= 50%`): strict lockstep with `TemplateRankKey`
-    /// and bidirectional [`SolvedTemplateTier`] (`INV-W9-SOLVED-TIER-BIDIR-4`).
+    /// and [`MonomerFullCoverageTier`] (`INV-W9-SOLVED-TIER-BIDIR-4`, `INV-W15A-EXACT-100-SOLVED-3`).
     MajorityCoverage {
-        solved_tier: SolvedTemplateTier,
+        coverage_tier: MonomerFullCoverageTier,
         authority: MonomerAuthorityTier,
         tie: TemplatePostIdentityTieKey,
     },
@@ -113,7 +113,7 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
         let rk = TemplateRankKey::from_novelty_structural_hit(hit, view_opt.as_ref(), policy_opt);
         let tier = if hit.cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT {
             MonomerNoveltyTierKey::MajorityCoverage {
-                solved_tier: SolvedTemplateTier::classify_experimental(
+                coverage_tier: MonomerFullCoverageTier::classify_experimental(
                     TemplateCoverageMetrics::from_p3d_hit(hit),
                 ),
                 authority: rk.monomer_authority_tier(),
@@ -124,7 +124,9 @@ pub(crate) fn rank_monomer_pdb_novelty_hit_indices(
                 identity_tier: rk.authority.pre_species.identity_tier,
                 neg_cov_query: core::cmp::Reverse(hit.cov_query),
                 neg_tm_milli: hit_neg_tm_milli(hit.tm_score),
-                neg_pct_id_1d: core::cmp::Reverse(hit.pct_id_1d),
+                neg_pct_id_1d: core::cmp::Reverse(TemplateCoverageMetrics::exact_hit_pct_id_1d(
+                    hit,
+                )),
                 authority: rk.monomer_authority_tier(),
                 tie: rk.post_identity_tie_key(),
             }
@@ -291,15 +293,17 @@ fn resort_restored_novelty_assemblies(
                 .map(|m| m.cov_target)
                 .min()
                 .unwrap_or(0);
-            let is_full_solved = a.subunit_mappings.len() == num_valid
-                && SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+            let cov_tier = if a.subunit_mappings.len() == num_valid {
+                MonomerFullCoverageTier::classify_experimental(TemplateCoverageMetrics::new(
                     min_pct_id_1d,
                     min_cov_query,
                     min_cov_target,
                 ))
-                .is_already_solved();
+            } else {
+                MonomerFullCoverageTier::OtherHomolog
+            };
             (
-                core::cmp::Reverse(is_full_solved),
+                cov_tier,
                 core::cmp::Reverse(a.subunit_mappings.len()),
                 core::cmp::Reverse(min_cov_query),
             )
@@ -307,11 +311,9 @@ fn resort_restored_novelty_assemblies(
     } else {
         assemblies.sort_by_key(|a| {
             let cov_target = a.subunit_mappings.first().map_or(0, |m| m.cov_target);
-            let tier = SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
-                a.max_pct_id_1d,
-                a.max_cov_query,
-                cov_target,
-            ));
+            let tier = MonomerFullCoverageTier::classify_experimental(
+                TemplateCoverageMetrics::new(a.max_pct_id_1d, a.max_cov_query, cov_target),
+            );
             let is_majority = a.max_cov_query >= MONOMER_NOVELTY_MAJORITY_COV_FLOOR_PCT;
             let partial_cov_tie = if is_majority { 0 } else { a.max_cov_query };
             (
@@ -450,6 +452,13 @@ fn try_downgrade_already_solved(
     }) {
         format!(
             "Construct retains an uncleaved host-incompatible canonical secretory leader; mature crystal {tpl_label} does not represent the expressed uncleaved preprotein, so novelty was downgraded from AlreadySolved to homologous reference template."
+        )
+    } else if valid_summaries.iter().any(|s| {
+        s.novelty_reconcile.downgrade_reason
+            == Some(crate::AlreadySolvedDowngradeReason::AmbiguousResidues)
+    }) {
+        format!(
+            "Construct contains ambiguous IUPAC residue(s) (B/Z/J/X); cannot certify exact 100% identity to {tpl_label}, so novelty was downgraded from AlreadySolved to homologous reference template."
         )
     } else {
         return false;
@@ -1038,18 +1047,19 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 })
                 .map(ExperimentalResolution::angstroms);
             let hit_tm = hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let exact_pct_id_1d = TemplateCoverageMetrics::exact_hit_pct_id_1d(hit);
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
                 subunit_mappings: vec![PdbSubunitMappingDto {
                     query_chain_id: monomer_chain_id,
                     pdb_chain,
                     template_accession: hit.accession.clone(),
-                    pct_id_1d: hit.pct_id_1d,
+                    pct_id_1d: exact_pct_id_1d,
                     cov_query: hit.cov_query,
                     cov_target: hit.cov_target,
                     tm_score: hit_tm,
                 }],
-                max_pct_id_1d: hit.pct_id_1d,
+                max_pct_id_1d: exact_pct_id_1d,
                 max_cov_query: hit.cov_query,
                 max_tm_score: hit_tm,
                 resolution_angstroms,
@@ -1757,7 +1767,7 @@ fn ingest_hits_by_stem(
             };
             let summary = HitAlignmentSummary {
                 pdb_chain,
-                pct_id_1d: hit.pct_id_1d,
+                pct_id_1d: TemplateCoverageMetrics::exact_hit_pct_id_1d(hit),
                 cov_query: hit.cov_query,
                 cov_target: hit.cov_target,
                 tm_score: hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0),
@@ -1975,11 +1985,13 @@ struct RankedSharedAssembly {
 }
 
 impl RankedSharedAssembly {
-    /// Single-authority bidirectional exact-solved classification via [`SolvedTemplateTier`]
-    /// (`min_id >= 95 && min_cov_query >= 80 && min_cov_target >= 80`, `INV-W9-SOLVED-TIER-BIDIR-4`).
+    /// Bidirectional full-coverage ranking tier (`ExactSolved100 < HighIdFullCoverage95 < OtherHomolog`)
+    /// so full-length `95–99%`-ID native complexes still outrank partial/fusion-chimera entries
+    /// (`cov_target < 80%`) while `AlreadySolved` classification remains strictly exact `100%`
+    /// (`INV-W9-SOLVED-TIER-BIDIR-4`, `INV-W15A-EXACT-100-SOLVED-3`).
     #[inline]
-    const fn solved_tier(&self) -> SolvedTemplateTier {
-        SolvedTemplateTier::classify_experimental(TemplateCoverageMetrics::new(
+    const fn coverage_ranking_tier(&self) -> MonomerFullCoverageTier {
+        MonomerFullCoverageTier::classify_experimental(TemplateCoverageMetrics::new(
             self.min_id,
             self.min_cov_query,
             self.min_cov_target,
@@ -2203,7 +2215,7 @@ fn sort_ranked_shared_assemblies(
             .subunit_mappings
             .len()
             .cmp(&a.dto.subunit_mappings.len())
-            .then_with(|| a.solved_tier().cmp(&b.solved_tier()))
+            .then_with(|| a.coverage_ranking_tier().cmp(&b.coverage_ranking_tier()))
             .then_with(|| b.sum_cov_weighted_tm.cmp(&a.sum_cov_weighted_tm))
             .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
             .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))

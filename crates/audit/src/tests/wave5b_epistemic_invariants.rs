@@ -30,7 +30,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
     assert_eq!(core::mem::size_of::<Option<Structure3dCoverageTier>>(), 1);
 
     assert_eq!(AuditConflictCode::ALL.len(), 27);
-    assert_eq!(AuditObservationCode::ALL.len(), 46);
+    assert_eq!(AuditObservationCode::ALL.len(), 45);
     assert_eq!(AuditSkippedCode::ALL.len(), 19);
 
     let mut seen = BTreeSet::new();
@@ -55,7 +55,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
             code.as_str()
         );
     }
-    assert_eq!(seen.len(), 92);
+    assert_eq!(seen.len(), 91);
 }
 
 #[test]
@@ -348,12 +348,6 @@ fn wave5b_multi_site_spans_sorted_deduped_and_bounded() {
         .find(|c| c.code == AuditConflictCode::DisulfideInCytosolic)
         .expect("DISULFIDE_IN_CYTOSOLIC");
     assert_eq!(ss_c.spans, vec![cspan(10, 40), cspan(60, 90)]);
-    let free_c = em3d
-        .iter()
-        .filter_map(|e| e.as_observation())
-        .find(|o| o.code == AuditObservationCode::ExposedFreeCysteine3d)
-        .expect("EXPOSED_FREE_CYSTEINE_3D");
-    assert_eq!(free_c.spans, vec![cspan(25, 25), cspan(85, 85)]);
 }
 
 #[test]

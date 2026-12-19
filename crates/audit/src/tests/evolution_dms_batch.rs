@@ -13,8 +13,8 @@ use crate::chain_eval::pvvep::{
 use crate::chain_eval::{
     AlignedQueryBlock, CachedDomainTableEntry, ChainBiologyClass, ChainTopologyClass,
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, DomainCompleteness,
-    DomainCoverSegment, DomainScopedFitnessGuards, DomainTableCacheRequest, FitnessAnchoringMode,
-    FitnessEvalOutcome, FitnessScopeCandidate, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
+    DomainCoverSegment, DomainScopedFitnessGuards, DomainTableCacheRequest, ExplicitFitnessGuard,
+    FitnessAnchoringMode, FitnessEvalOutcome, FitnessScopeCandidate, FitnessViolationSeverityCap,
     InitiatorMet1Exemption, InternalConservationDefect, InternalDefectKind,
     MultiDomainFitnessAccumulator, MultiDomainFitnessInput, ReferenceAnchor, ResolvedSignalPeptide,
     SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval, TradeoffConservationSignal,
@@ -243,7 +243,6 @@ fn audited_clade(n: usize, neff: f32, aligned_pct_id: f32) -> CladeEvalOutcome {
         aligned_span: None,
         unaudited_segments: Vec::new(),
         tradeoff_signal: TradeoffConservationSignal::None,
-        has_confirmed_active_site_defect: false,
     }
 }
 
@@ -404,23 +403,33 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         parent_scored_span: None,
         parent_m1_exempt: false,
         acc_fitness,
-        unanchored_guard: FitnessUnanchoredGuard {
+        fitness_guard: ExplicitFitnessGuard {
             anchoring,
-            authority: crate::chain_eval::UnanchoredMatchAuthority::CentroidFallback,
+            has_ultraconserved_deletion: has_del,
             violation_cap: FitnessViolationSeverityCap::None,
-            escalation: crate::chain_eval::UnanchoredDefectEscalation::from_flags(has_del, false),
         },
     };
-    for mode in [
-        FitnessAnchoringMode::Unanchored,
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored multi-domain queries unconditionally
+    // abstain even when a core deletion defect exists, while explicit-parent queries score!
+    assert_eq!(
+        build_multidomain_fitness_outcome(mk_input(
+            FitnessAnchoringMode::Unanchored,
+            true,
+            100,
+            neutral_acc.clone()
+        )),
+        FitnessEvalOutcome::AbstainedUnanchored
+    );
+    let out = build_multidomain_fitness_outcome(mk_input(
         FitnessAnchoringMode::ExplicitParent,
-    ] {
-        let out = build_multidomain_fitness_outcome(mk_input(mode, true, 100, neutral_acc.clone()));
-        assert_eq!(
-            out.scored().and_then(|f| f.effect_class),
-            Some(MutationalEffectClass::EvolutionarilyIntolerant)
-        );
-    }
+        true,
+        100,
+        neutral_acc,
+    ));
+    assert_eq!(
+        out.scored().and_then(|f| f.effect_class),
+        Some(MutationalEffectClass::EvolutionarilyIntolerant)
+    );
     let zero_mature = build_multidomain_fitness_outcome(mk_input(
         FitnessAnchoringMode::ExplicitParent,
         false,
@@ -625,21 +634,10 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     let p3d_6l27 = synth_helix_p3d(&crystal_6l27, "6L27_A", true);
     let mut cache = ChainVepCache::default();
 
-    let outcome = eval_vep_3d(&wt_egfp, &p3d_6l27, &models, None, &mut cache).expect("wt outcome");
-    assert!(matches!(
-        outcome,
-        FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            reference: ReferenceAnchor::StructureTemplate { template_acc: Some(ref acc) },
-            ..
-        } if acc == "6L27_A"
-    ));
-    assert_eq!(
-        ReferenceAnchor::StructureTemplate {
-            template_acc: Some("6L27_A".to_owned()),
-        }
-        .authority(),
-        crate::chain_eval::AnchorAuthority::Unanchored
-    );
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): 3D-only VEP returns `None` when unanchored,
+    // and the unanchored diagnostic emits the single crisp neutral `EPISTASIS_FITNESS_SKIPPED` message.
+    assert!(eval_vep_3d(&wt_egfp, &p3d_6l27, &models, None, &mut cache).is_none());
+    let outcome = FitnessEvalOutcome::AbstainedUnanchored;
     let chain = make_minimal_chain_dto(&wt_egfp);
     let diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &outcome);
     assert_no_code(
@@ -651,10 +649,9 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
         .expect("skip")
         .message;
     assert!(
-        skip_msg.contains("3D template '6L27_A'")
-            && !skip_msg.contains("cluster centroid")
-            && !skip_msg.contains("Hopf et al., 2017")
-            && !skip_msg.contains("cluster_id")
+        skip_msg.contains("explicit reference parent")
+            && skip_msg.contains("cluster_id")
+            && !skip_msg.contains("without confirmed active-site or buried-core defect")
     );
 
     let destab = FitnessEvalOutcome::scored_from_summary_with_anchor(
@@ -669,8 +666,8 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
             fitness_source: Some(FitnessSource::Pvvep3dOnly),
             ..ConstructFitnessSummary::default()
         },
-        ReferenceAnchor::StructureTemplate {
-            template_acc: Some("6L27_A".to_owned()),
+        ReferenceAnchor::ExplicitParent {
+            label: "6L27_A".to_owned(),
         },
     );
     let destab_diags = run_clade_fit_diags(&chain, &CladeEvalOutcome::NoCluster, &destab);
@@ -681,10 +678,9 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     .expect("warn")
     .message;
     assert!(
-        warn_msg.contains("Template-referenced 3D structural fitness")
-            && warn_msg.contains("3D template '6L27_A'")
+        warn_msg.contains("Parent-anchored 3D structural fitness")
+            && warn_msg.contains("parent '6L27_A'")
             && warn_msg.contains("PVVEP07")
-            && !warn_msg.contains("Parent-anchored")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -1445,7 +1441,6 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
                     aligned_span: Some(cspan(56, 121)),
                     unaudited_segments: Vec::new(),
                     tradeoff_signal: TradeoffConservationSignal::None,
-                    has_confirmed_active_site_defect: false,
                 },
                 clade_profile: None,
                 aligned_query_cols: None,
@@ -1520,12 +1515,12 @@ fn rw14_shallow_cluster_near_exact_stabilization_and_tenant_isolation() {
     let audit = AuditSvc(&handle.service);
     let wt_fasta = format!(">P53_WT\n{wt_full}\n");
     let mut_fasta = format!(">P53_MUT\n{mut_full}\n");
-    let wt_rep = audit
-        .audit_construct(&ConstructAuditQuery::new(&wt_fasta).with_vault_name("uniref30_2601"))
-        .expect("wt");
-    let mut_rep = audit
-        .audit_construct(&ConstructAuditQuery::new(&mut_fasta).with_vault_name("uniref30_2601"))
-        .expect("mut");
+    let mut q_wt = ConstructAuditQuery::new(&wt_fasta).with_vault_name("uniref30_2601");
+    q_wt.parent = Some("UniRef100_P04637");
+    let wt_rep = audit.audit_construct(&q_wt).expect("wt");
+    let mut q_mut = ConstructAuditQuery::new(&mut_fasta).with_vault_name("uniref30_2601");
+    q_mut.parent = Some("UniRef100_P04637");
+    let mut_rep = audit.audit_construct(&q_mut).expect("mut");
     assert_eq!(wt_rep.chains[0].cluster_id, mut_rep.chains[0].cluster_id);
     assert_eq!(wt_rep.chains[0].family_name.as_deref(), Some("DeepP53Fam"));
 
@@ -1588,32 +1583,9 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
         aligned_homologs: 1559,
         aligned_neff: 181.9,
     };
-    assert!(
-        !CladeEvalOutcome::from_alignment(
-            stats,
-            &[mk_cofactor_violation(
-                ViolationSeverityTier::CladeDivergenceInfo
-            )]
-        )
-        .has_confirmed_active_site_defect()
-    );
-    assert!(
-        CladeEvalOutcome::from_alignment(
-            stats,
-            &[mk_cofactor_violation(
-                ViolationSeverityTier::ConservativeWarning
-            )]
-        )
-        .has_confirmed_active_site_defect()
-    );
-    assert!(
-        CladeEvalOutcome::from_alignment(
-            stats,
-            &[mk_cofactor_violation(
-                ViolationSeverityTier::UltraconservedError
-            )]
-        )
-        .has_confirmed_active_site_defect()
+    let _ = (
+        stats,
+        mk_cofactor_violation(ViolationSeverityTier::CladeDivergenceInfo),
     );
 
     let mk_input = |cap: FitnessViolationSeverityCap| {
@@ -1641,11 +1613,10 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
             scope_guards: DomainScopedFitnessGuards::default(),
             primary_centroid_acc: Some("6LU7_A".to_owned()),
             acc_fitness: acc,
-            unanchored_guard: FitnessUnanchoredGuard {
+            fitness_guard: ExplicitFitnessGuard {
                 anchoring: FitnessAnchoringMode::ExplicitParent,
-                authority: crate::chain_eval::UnanchoredMatchAuthority::ExactOrExplicitAnchor,
+                has_ultraconserved_deletion: false,
                 violation_cap: cap,
-                escalation: crate::chain_eval::UnanchoredDefectEscalation::None,
             },
             explicit_parent: None,
             mature_view: None,
@@ -1788,14 +1759,8 @@ fn make_tradeoff_fit(
     delta_e_total: f32,
     verdict: FitnessVerdict,
 ) -> FitnessEvalOutcome {
-    let reference = if source == FitnessSource::Pvvep3dOnly {
-        ReferenceAnchor::StructureTemplate {
-            template_acc: Some("6LU7_A".to_owned()),
-        }
-    } else {
-        ReferenceAnchor::ExplicitParent {
-            label: "6LU7_A".to_owned(),
-        }
+    let reference = ReferenceAnchor::ExplicitParent {
+        label: "6LU7_A".to_owned(),
     };
     FitnessEvalOutcome::Scored {
         summary: Box::new(ConstructFitnessSummary {
@@ -1975,7 +1940,7 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let models = write_tiny_pvvep07_model(tmp.path());
 
-    let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG";
+    let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID TinyFam\n#=GF AC PF99145.1\nSEQ_00 {seq_str}\nSEQ_01 {seq_str}\n//\n"
     );
@@ -1987,11 +1952,20 @@ fn rm145_wave2_adt_sizes_demand_gating_and_max_residues_guard() {
     let rep = svc.audit_construct(&q).expect("default preflight");
     assert!(rep.chains[0].construct_fitness.is_none());
 
-    // Exact WT zero-point + MAX_VEP_SEQ_LEN fail-closed guard
+    // Exact WT zero-point + MAX_VEP_SEQ_LEN fail-closed guard (Wave 15A: explicit parent required).
     let seq = parse_res(seq_str);
     let p3d = synth_helix_p3d(&seq, "1TINY_A", false);
+    let tiny_parent = ResolvedParentChain {
+        label: "1TINY_A".to_owned(),
+        source: ResolvedParentSource::RawSequence {
+            label: "1TINY_A".to_owned(),
+        },
+        residues: seq.clone(),
+        domain_slice_span: None,
+    };
     let mut cache = ChainVepCache::default();
-    let wt_sum = eval_vep_3d(&seq, &p3d, &models, None, &mut cache)
+    assert!(eval_vep_3d(&seq, &p3d, &models, None, &mut cache).is_none());
+    let wt_sum = eval_vep_3d(&seq, &p3d, &models, Some(&tiny_parent), &mut cache)
         .expect("wt")
         .scored()
         .expect("sum")
@@ -2017,8 +1991,8 @@ fn rm145_wave2_decoupled_mpnn_3d_only_diagnostics() {
     // Decoupled Mpnn3dOnly diagnostics: destabilizing suppresses skipped; benign ortholog never warns
     let seq = parse_res("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG");
     let chain = make_minimal_chain_dto(&seq);
-    let anchor = ReferenceAnchor::StructureTemplate {
-        template_acc: Some("1ABC_A".to_owned()),
+    let anchor = ReferenceAnchor::ExplicitParent {
+        label: "1ABC_A".to_owned(),
     };
     let destab_out = FitnessEvalOutcome::scored_from_summary_with_anchor(
         ConstructFitnessSummary {
@@ -2162,13 +2136,7 @@ fn rm145_wave2_r1_terminal_truncation_authority() {
         domain_slice_span: None,
     };
     let (mut cache, long_trunc) = (ChainVepCache::default(), &long_res[..long_res.len() - 18]);
-    assert!(matches!(
-        eval_vep_3d(long_trunc, &long_p3d, &models, None, &mut cache),
-        Some(FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-            reference: ReferenceAnchor::StructureTemplate { .. },
-            ..
-        })
-    ));
+    assert!(eval_vep_3d(long_trunc, &long_p3d, &models, None, &mut cache).is_none());
     let trunc_sum = eval_vep_3d(
         long_trunc,
         &long_p3d,
@@ -2572,7 +2540,20 @@ fn wave1c_mature_cargo_fitness_and_multidomain_low_cov_vs_shallow_abstention() {
     );
     let svc_mixed = open_sto_vault(&sto_mixed);
     let chim_fasta = format!(">MIXED_CHIMERA\n{dom_a}GGGGSGGGGS{dom_b}");
-    let rep_mixed = audit_fasta(&svc_mixed, &chim_fasta);
+    // Unanchored chimera cleanly abstains via AbstainedUnanchored (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`);
+    // explicitly cluster-anchored chimera reports 75.0% coverage skip.
+    let rep_mixed_un = audit_fasta(&svc_mixed, &chim_fasta);
+    assert!(rep_mixed_un.chains[0].construct_fitness.is_none());
+    assert!(
+        find_code(
+            &rep_mixed_un.all_diagnostics(),
+            AuditSkippedCode::EpistasisFitnessSkipped
+        )
+        .expect("unanchored skip")
+        .message
+        .contains("explicit reference parent")
+    );
+    let rep_mixed = audit_cluster(&svc_mixed, &chim_fasta, ClusterId::ZERO);
     assert!(rep_mixed.chains[0].construct_fitness.is_none());
     assert!(
         find_code(
@@ -2588,7 +2569,7 @@ fn wave1c_mature_cargo_fitness_and_multidomain_low_cov_vs_shallow_abstention() {
         "# STOCKHOLM 1.0\n#=GF ID S_A\n#=GF AC PF90011.1\nSA_ONE {dom_a}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID S_B\n#=GF AC PF90012.1\nSB_ONE {dom_b}\n//\n"
     );
-    let rep_shallow = audit_fasta(&open_sto_vault(&sto_shallow), &chim_fasta);
+    let rep_shallow = audit_cluster(&open_sto_vault(&sto_shallow), &chim_fasta, ClusterId::ZERO);
     let diags_shallow = rep_shallow.all_diagnostics();
     let s_msg = &find_code(&diags_shallow, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
@@ -2933,18 +2914,24 @@ fn test_lazy_plmdca_audit_triggers_and_multidomain_domain2_knockout() {
             .is_some()
     );
 
-    let rep_ko = audit_fasta(&svc, &format!(">KO_DOM1\n{var_str}\n"));
+    let ko_fasta = format!(">KO_DOM1\n{var_str}\n");
+    let mut q_ko = ConstructAuditQuery::new(&ko_fasta);
+    q_ko.parent = Some(&dom1);
+    let rep_ko = svc.audit_construct(&q_ko).expect("ko");
     let fit_ko = rep_ko.chains[0].construct_fitness.as_ref().expect("ko fit");
     assert_eq!(
         (fit_ko.mutated_positions, fit_ko.effect_class),
         (1, Some(MutationalEffectClass::EvolutionarilyIntolerant))
     );
 
+    let chimera_wt = format!("{dom1}GGGGSGGGGSGGGGS{dom2}");
     let chimera = format!(
         ">CHIMERA_D2_KO\n{dom1}GGGGSGGGGSGGGGS{}\n",
         mutate_ascii(&dom2, &[(40, b'D')])
     );
-    let rep_multi = audit_fasta(&svc, &chimera);
+    let mut q_multi = ConstructAuditQuery::new(&chimera);
+    q_multi.parent = Some(&chimera_wt);
+    let rep_multi = svc.audit_construct(&q_multi).expect("multi");
     let fit_multi = rep_multi.chains[0]
         .construct_fitness
         .as_ref()
@@ -3647,7 +3634,11 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     let _ = writeln!(sto, "WT_GFP_REF/1-100 {wt_str}--\n//");
 
     let svc = open_sto_vault(&sto);
-    let rep_wt = audit_epistasis(&svc, &format!(">WT_GFP\n{wt_str}"));
+    let wt_fasta = format!(">WT_GFP\n{wt_str}");
+    let mut q_wt = ConstructAuditQuery::new(&wt_fasta);
+    q_wt.include_epistasis = true;
+    q_wt.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_wt = svc.audit_construct(&q_wt).expect("wt");
     let fit_wt = rep_wt.chains[0].construct_fitness.as_ref().expect("wt fit");
     assert_eq!(
         (fit_wt.mutated_positions, fit_wt.effect_class),
@@ -3661,7 +3652,11 @@ fn wave4a_req1_band1_parent_anchor_destabilizing_verdict_and_zero_wt_fp() {
     );
 
     let destroyed = mutate_ascii(wt_str, &[(42, b'D'), (50, b'D')]);
-    let rep_dest = audit_epistasis(&svc, &format!(">gfp_core_destroyed\n{destroyed}"));
+    let dest_fasta = format!(">gfp_core_destroyed\n{destroyed}");
+    let mut q_dest = ConstructAuditQuery::new(&dest_fasta);
+    q_dest.include_epistasis = true;
+    q_dest.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_dest = svc.audit_construct(&q_dest).expect("dest");
     let ch_dest = &rep_dest.chains[0];
     let fit_dest = ch_dest.construct_fitness.as_ref().expect("dest fit");
     assert_eq!(
@@ -3740,8 +3735,20 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_natural_ortholog_drift() {
     );
 
     let radical = mutate_ascii(parent_str, &[(core_mut_col, b'D')]);
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored radical mutant abstains cleanly;
+    // explicit `parent` flags `EVOLUTIONARY_FITNESS_DESTABILIZING`.
+    let rad_fasta = format!(">radical_core\n{radical}");
+    assert!(
+        audit_fasta(&svc, &rad_fasta).chains[0]
+            .construct_fitness
+            .is_none()
+    );
+    let mut q_rad = ConstructAuditQuery::new(&rad_fasta);
+    q_rad.parent = Some(parent_str);
     assert_has_code(
-        &audit_fasta(&svc, &format!(">radical_core\n{radical}")).all_diagnostics(),
+        &svc.audit_construct(&q_rad)
+            .expect("anchored radical")
+            .all_diagnostics(),
         AuditObservationCode::EvolutionaryFitnessDestabilizing,
         "radical buried",
     );
@@ -3834,7 +3841,11 @@ fn wave4a_req1_src_human_splice_indel_and_inv_w4a_1_conservation() {
     );
 
     let svc = open_sto_vault(&sto);
-    let rep = audit_epistasis(&svc, &format!(">SRC_HUMAN\n{wt_str}"));
+    let src_fasta = format!(">SRC_HUMAN\n{wt_str}");
+    let mut q_src = ConstructAuditQuery::new(&src_fasta);
+    q_src.include_epistasis = true;
+    q_src.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep = svc.audit_construct(&q_src).expect("src");
     let fit = rep.chains[0]
         .construct_fitness
         .as_ref()
@@ -4489,16 +4500,31 @@ fn lane1a_6a_unanchored_ortholog_retirement_and_exact_centroid() {
     let skip_msg = &find_code(&d_un, AuditSkippedCode::EpistasisFitnessSkipped)
         .expect("skip")
         .message;
-    assert!(skip_msg.contains("unanchored") && skip_msg.contains("UPI0000498077"));
+    assert!(
+        skip_msg.contains("explicit reference parent") && skip_msg.contains("cluster_id"),
+        "unexpected unanchored skip message: {skip_msg}"
+    );
     assert!(
         audit_cluster(&svc_a, &orth_fasta, ClusterId::ZERO).chains[0]
             .construct_fitness
             .is_some()
     );
-    let fit_ex = audit_fasta(&svc_a, &format!(">EXACT_CENTROID\n{ORTH_CENTROID}\n")).chains[0]
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): even an exact vault member abstains without
+    // explicit `parent` or `cluster_id`, and scores 0 mutations when explicitly anchored.
+    assert!(
+        audit_fasta(&svc_a, &format!(">EXACT_CENTROID\n{ORTH_CENTROID}\n")).chains[0]
+            .construct_fitness
+            .is_none()
+    );
+    let fit_ex = audit_cluster(
+        &svc_a,
+        &format!(">EXACT_CENTROID\n{ORTH_CENTROID}\n"),
+        ClusterId::ZERO,
+    )
+    .chains[0]
         .construct_fitness
         .clone()
-        .expect("exact");
+        .expect("exact anchored");
     assert_eq!(
         (fit_ex.mutated_positions, fit_ex.effect_class),
         (0, Some(MutationalEffectClass::NearlyNeutral))
@@ -4507,8 +4533,9 @@ fn lane1a_6a_unanchored_ortholog_retirement_and_exact_centroid() {
 }
 
 #[test]
-fn lane1a_6b_unanchored_ortholog_sabotage_escalation() {
-    // Unanchored sabotage still escalates destabilizing warning
+fn lane1a_6b_unanchored_abstains_and_explicit_anchor_scores_sabotage() {
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored sabotage abstains cleanly without
+    // guessing; providing explicit `cluster_id` (or `parent`) scores `EvolutionarilyIntolerant`.
     let mut sto_b = format!(
         "# STOCKHOLM 1.0\n#=GF ID ORTH_FAM\n#=GF AC PF97101.1\nUPI0000498077 {ORTH_CENTROID}\n"
     );
@@ -4539,7 +4566,18 @@ fn lane1a_6b_unanchored_ortholog_sabotage_escalation() {
         ORTH_CENTROID,
         &[(37, b'D'), (40, b'P'), (41, b'P'), (42, b'P'), (43, b'P')],
     );
-    let rep_sab = audit_epistasis(&svc_b, &format!(">UNANCHORED_SABOTAGE\n{sab_seq}\n"));
+    let rep_unanchored = audit_epistasis(&svc_b, &format!(">UNANCHORED_SABOTAGE\n{sab_seq}\n"));
+    assert!(rep_unanchored.chains[0].construct_fitness.is_none());
+    assert_has_code(
+        &rep_unanchored.all_diagnostics(),
+        AuditSkippedCode::EpistasisFitnessSkipped,
+        "unanchored sabotage abstains",
+    );
+    let sab_anchored_fasta = format!(">ANCHORED_SABOTAGE\n{sab_seq}\n");
+    let mut q_anchored = ConstructAuditQuery::new(&sab_anchored_fasta);
+    q_anchored.include_epistasis = true;
+    q_anchored.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let rep_sab = svc_b.audit_construct(&q_anchored).expect("anchored");
     assert_eq!(
         rep_sab.chains[0]
             .construct_fitness
@@ -4552,12 +4590,7 @@ fn lane1a_6b_unanchored_ortholog_sabotage_escalation() {
         AuditObservationCode::EvolutionaryFitnessDestabilizing,
         "sabotage",
     );
-    let abstained = FitnessEvalOutcome::AbstainedUnanchoredOrtholog {
-        aligned_pct_id: 94.1,
-        reference: ReferenceAnchor::AutoClusterCentroid {
-            centroid_acc: Some("UPI0028CB40EE".to_owned()),
-        },
-    };
+    let abstained = FitnessEvalOutcome::AbstainedUnanchored;
     assert!(abstained.scored().is_none());
 }
 
@@ -4587,10 +4620,15 @@ fn lane1a_6c_his6_tev_scar_exact_member_parity() {
     }
     sto_c.push_str("//\n");
     let svc_c = open_sto_vault(&sto_c);
-    let rep_bare = audit_fasta(&svc_c, &format!(">BARE_WT\n{ORTH_CENTROID}\n"));
-    let rep_tev = audit_fasta(
+    let rep_bare = audit_cluster(
+        &svc_c,
+        &format!(">BARE_WT\n{ORTH_CENTROID}\n"),
+        ClusterId::ZERO,
+    );
+    let rep_tev = audit_cluster(
         &svc_c,
         &format!(">HIS6_TEV_WT\nMGSSHHHHHHSSGENLYFQG{ORTH_CENTROID}\n"),
+        ClusterId::ZERO,
     );
     assert_coherent(&rep_bare, "bare");
     assert_coherent(&rep_tev, "tev");
@@ -6313,8 +6351,19 @@ fn wave2_req3_wt_preproinsulin_p01308_secreted_and_cytosolic_zero_false_warning(
     for (label, fasta, parent, intent) in cases {
         let rep = audit_with_intent(&svc, fasta, parent, intent);
         let chain = &rep.chains[0];
-        let fit = chain.construct_fitness.as_ref().expect(label);
-        assert_eq!(fit.mutated_positions, 0, "{label}: {fit:?}");
+        if parent.is_none() {
+            assert!(
+                chain.construct_fitness.is_none(),
+                "{label}: unanchored query must abstain under INV-W15A-EXPLICIT-ANCHOR-VEP-2"
+            );
+            assert!(
+                rep.has_skipped_code(AuditSkippedCode::EpistasisFitnessSkipped),
+                "{label}: unanchored query must emit EPISTASIS_FITNESS_SKIPPED"
+            );
+        } else {
+            let fit = chain.construct_fitness.as_ref().expect(label);
+            assert_eq!(fit.mutated_positions, 0, "{label}: {fit:?}");
+        }
         assert!(
             !rep.has_observation_code(AuditObservationCode::EvolutionaryFitnessDestabilizing),
             "{label}: WT preproinsulin must NEVER emit EVOLUTIONARY_FITNESS_DESTABILIZING"
@@ -6433,7 +6482,6 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         append_fitness_outcome_diagnostic(
             &chain,
             outcome,
-            false,
             VaultDepthClass::DeepHomologOrMetagenomic,
             AuditSuiteRequest::default(),
             &mut sink,
@@ -6462,8 +6510,9 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
     apply_clade_violation_cap_to_fitness_outcome(&mut wt_out, &[sub_defect]);
     assert!(!has_destab_obs(&wt_out));
 
-    // 2. Unanchored ConservativeWarning core deletion triggers has_high_confidence_core_deletion,
-    //    and UltraconservedError deletion STILL escalates (INV-W3B-BURIED-CORE-DELETION-3).
+    // 2. Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored core deletion abstains
+    //    (`has_high_confidence_core_deletion == false`), while explicitly anchored core deletion
+    //    escalates (`INV-W3B-BURIED-CORE-DELETION-3`).
     let cons_del_defect = InternalConservationDefect {
         centroid_col_1based: 12,
         shannon_entropy_bits: 0.1,
@@ -6473,12 +6522,12 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
         severity_tier: ViolationSeverityTier::ConservativeWarning,
         domain_cluster_id: None,
     };
-    assert!(has_high_confidence_core_deletion(
+    assert!(!has_high_confidence_core_deletion(
         &[cons_del_defect],
         FitnessAnchoringMode::Unanchored
     ));
-    let mut core_del_out = make_wt(ReferenceAnchor::AutoClusterCentroid {
-        centroid_acc: Some("CLUST1".to_owned()),
+    let mut core_del_out = make_wt(ReferenceAnchor::ExplicitParent {
+        label: "CLUST1".to_owned(),
     });
     let ultra_del_defect = InternalConservationDefect {
         severity_tier: ViolationSeverityTier::UltraconservedError,

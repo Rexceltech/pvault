@@ -417,32 +417,21 @@ pub struct CleavageMatureProfileDto {
     /// of the expressed polypeptide.
     pub expressed_a280_molar: u32,
     pub mature_len: u16,
-    /// Active-compartment average molecular weight (Da) of the mature polypeptide
-    /// (reduced under `Cytosolic` or when 3D disulfide count is `0`; oxidized `-2.01588 Da`/disulfide
-    /// when `proven_mature_disulfide_bonds > 0` under `Secreted`/`Membrane`). Strictly `None` when
-    /// the mature sequence is empty or contains ambiguous IUPAC letters (`B`, `Z`, `J`, `X`;
-    /// `INV-W5B-MASS-AMBIGUITY-PARITY-5`).
+    /// Reduced average molecular weight (Da) of the mature polypeptide (all-free-thiol sequence
+    /// physics, invariant across compartment intents and 3D templates;
+    /// `INV-W15A-REDUCED-TIER1-PHYSICS-1`). Strictly `None` when the mature sequence is empty or
+    /// contains ambiguous IUPAC letters (`B`, `Z`, `J`, `X`; `INV-W5B-MASS-AMBIGUITY-PARITY-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mature_mw_da: Option<f32>,
-    /// Active-compartment mature isoelectric point (Bjellqvist pKa), masking non-titratable
-    /// disulfide-bonded and 3D metal-coordinated cysteines (`buffer_audit.non_titratable_cys_masked`)
-    /// so it matches `buffer_audit.active_pi` exactly (whereas `expressed_pi` is the raw unmasked
-    /// precursor sequence pI).
+    /// Reduced mature isoelectric point (Bjellqvist pKa, all-free-thiol sequence physics),
+    /// matching `buffer_audit.active_pi` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     pub mature_pi: f32,
-    /// Active-compartment mature net charge at pH 7.4, masking non-titratable disulfide-bonded and
-    /// 3D metal-coordinated cysteines (`buffer_audit.non_titratable_cys_masked`) so it matches
-    /// `buffer_audit.net_charge_ph74` exactly (whereas `expressed_charge_ph74` is the raw unmasked
-    /// precursor sequence charge).
+    /// Reduced mature net charge at pH 7.4 (all-free-thiol sequence physics), matching
+    /// `buffer_audit.net_charge_ph74` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     pub mature_charge_ph74: f32,
-    /// Molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature polypeptide in the
-    /// active compartment redox state (reduced under `Cytosolic` or when `proven_mature_disulfide_bonds == 0`;
-    /// oxidized cystine-adjusted under `Secreted`/`Membrane` with proven 3D disulfides).
+    /// Reduced (all-free-thiol) Pace et al. (1995) molar extinction coefficient at 280 nm
+    /// (M^-1 cm^-1) for the mature polypeptide (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     pub mature_a280_molar: u32,
-    /// Reduced (all-free-thiol) molar extinction coefficient at 280 nm (M^-1 cm^-1) for the mature
-    /// polypeptide, populated whenever it differs from oxidized `mature_a280_molar` (`intent !=
-    /// Cytosolic` with `>= 1` proven active disulfide bond; `None` when identical).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mature_a280_molar_reduced: Option<u32>,
     pub neo_n_terminus: char,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub nt_pyroglutamate_risk: bool,
@@ -621,14 +610,21 @@ pub fn evaluate_cleavage_and_mature_profile(
 }
 
 /// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
-/// (`INV-SP-CURATED-HYDRATION-PARITY`) with zero non-titratable cysteines masked.
+/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[must_use]
 pub fn evaluate_cleavage_and_mature_profile_with_sp(
     polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     sp_override: super::SignalPeptideOverride,
 ) -> CleavageMatureProfileDto {
-    evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(polypeptide, intent, sp_override, 0)
+    evaluate_cleavage_and_mature_profile_with_options(
+        polypeptide,
+        intent,
+        CleavageEvalOptions {
+            sp_override,
+            ..CleavageEvalOptions::default()
+        },
+    )
 }
 
 /// Closed cleavage status of a detected N-terminal large fusion tag (`RW-1`,
@@ -764,16 +760,12 @@ impl PredictedSpClampPolicy {
 }
 
 /// Cohesive options descriptor for [`evaluate_cleavage_and_mature_profile_with_options`]
-/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-PI-BINARY-CYS-MASK-1`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`,
-/// `INV-W1B-SP-CLAMP-1`).
+/// (`INV-SP-CURATED-HYDRATION-PARITY`, `INV-D3-LARGE-FUSION-TAG-AND-CTAG-GUARD-5`,
+/// `INV-W1B-SP-CLAMP-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CleavageEvalOptions {
     pub sp_override: super::SignalPeptideOverride,
     pub predicted_sp_clamp: PredictedSpClampPolicy,
-    pub non_titratable_cys_masked: u16,
-    /// Proven 3D intra-chain disulfide pair count active in the mature span (`0` when unmodeled
-    /// 1D or under `Cytosolic` reducing intent; `INV-W1-REDOX-SSOT-1`).
-    pub proven_mature_disulfide_bonds: u16,
     pub c_tag_policy: ExtremeCTagPolicy,
     pub large_n_fusion_tag: Option<LargeFusionTagHit>,
     /// Optional explicit target expression host governing canonical-leader cleavage eligibility
@@ -787,8 +779,6 @@ impl Default for CleavageEvalOptions {
         Self {
             sp_override: super::SignalPeptideOverride::Predicted,
             predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
-            non_titratable_cys_masked: 0,
-            proven_mature_disulfide_bonds: 0,
             c_tag_policy: ExtremeCTagPolicy::Detect,
             large_n_fusion_tag: None,
             host: None,
@@ -804,13 +794,7 @@ impl CleavageEvalOptions {
     /// `large_n_fusion_tag` relative to `crop_s0`.
     #[inline]
     #[must_use]
-    pub fn for_cropped_slice(
-        self,
-        crop_s0: usize,
-        crop_e0: usize,
-        raw_len: usize,
-        cropped_non_titratable_cys_masked: u16,
-    ) -> Self {
+    pub fn for_cropped_slice(self, crop_s0: usize, crop_e0: usize, raw_len: usize) -> Self {
         let c_tag_policy = if self.c_tag_policy == ExtremeCTagPolicy::SuppressExactWildType
             && crop_e0 == raw_len
         {
@@ -870,40 +854,11 @@ impl CleavageEvalOptions {
         Self {
             sp_override: self.sp_override,
             predicted_sp_clamp: self.predicted_sp_clamp,
-            non_titratable_cys_masked: cropped_non_titratable_cys_masked,
-            proven_mature_disulfide_bonds: self.proven_mature_disulfide_bonds,
             c_tag_policy,
             large_n_fusion_tag,
             host: self.host,
         }
     }
-}
-
-/// Evaluates [`CleavageMatureProfileDto`] honoring an explicit [`super::SignalPeptideOverride`]
-/// and excluding `non_titratable_cys_masked` verified disulfide-bonded or metal-coordinated
-/// cysteines strictly from Bjellqvist pI and pH 7.40 charge calculations while preserving full
-/// molecular weight and $A_{280}$ extinction (`INV-PI-BINARY-CYS-MASK-1`).
-#[inline]
-#[must_use]
-pub fn evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
-    polypeptide: crate::types::PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
-    sp_override: super::SignalPeptideOverride,
-    non_titratable_cys_masked: u16,
-) -> CleavageMatureProfileDto {
-    evaluate_cleavage_and_mature_profile_with_options(
-        polypeptide,
-        intent,
-        CleavageEvalOptions {
-            sp_override,
-            predicted_sp_clamp: PredictedSpClampPolicy::Unclamped,
-            non_titratable_cys_masked,
-            proven_mature_disulfide_bonds: 0,
-            c_tag_policy: ExtremeCTagPolicy::Detect,
-            large_n_fusion_tag: None,
-            host: None,
-        },
-    )
 }
 
 /// Resolved terminal tag, protease cleavage, and mature/target-core boundary coordinates prior to
@@ -1250,9 +1205,8 @@ fn resolve_cleavage_and_core_bounds(
     }
 }
 
-/// Canonical single-source-of-truth cleavage and mature biophysical profile evaluator honoring
-/// [`CleavageEvalOptions`] (signal-peptide override, Bjellqvist non-titratable Cys masking,
-/// exact-wild-type `C-tag` guard, and `.pdom`-verified N-terminal large fusion tag cleavage).
+/// Canonical single-source-of-truth reduced biophysical snapshot for a polypeptide slice
+/// (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[must_use]
 struct SliceBiophysSnapshot {
     len: u16,
@@ -1260,35 +1214,22 @@ struct SliceBiophysSnapshot {
     pi: f32,
     charge_ph74: f32,
     a280_molar: u32,
-    a280_molar_reduced: Option<u32>,
 }
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Slice length is clamped to <= u16::MAX and bounded polypeptide net charge fits finite IEEE-754 f32"
+    reason = "Slice length is clamped to <= u16::MAX and bounded polypeptide MW/charge fit finite IEEE-754 f32"
 )]
-fn evaluate_slice_biophys_snapshot(
-    slice: &[crate::types::Residue],
-    intent: ConstructCompartmentIntent,
-    masked_cys: u16,
-    proven_ss: u16,
-) -> SliceBiophysSnapshot {
+fn evaluate_slice_biophys_snapshot(slice: &[crate::types::Residue]) -> SliceBiophysSnapshot {
     let comp = AaComposition::from_residues(slice);
-    let (titratable, _) = comp.without_titratable_cys(masked_cys);
-    let mw_da = (comp.non_canonical == 0 && comp.total_len() > 0).then(|| {
-        round_2dp(compute_molecular_weight_da_with_disulfides(
-            &comp, intent, proven_ss,
-        ))
-    });
+    let mw_da = (comp.non_canonical == 0 && comp.total_len() > 0)
+        .then(|| round_2dp(comp.molecular_weight_da_f64() as f32));
     SliceBiophysSnapshot {
         len: slice.len() as u16,
         mw_da,
-        pi: round_2dp(titratable.isoelectric_point()),
-        charge_ph74: round_2dp(titratable.net_charge_at_ph_f64(7.40) as f32),
-        a280_molar: compute_molar_extinction_280_with_disulfides(&comp, intent, proven_ss),
-        a280_molar_reduced: compute_optional_reduced_molar_extinction_280_with_disulfides(
-            &comp, intent, proven_ss,
-        ),
+        pi: round_2dp(comp.isoelectric_point()),
+        charge_ph74: round_2dp(comp.net_charge_at_ph_f64(7.40) as f32),
+        a280_molar: comp.extinction_coeff_280_reduced(),
     }
 }
 
@@ -1348,8 +1289,8 @@ pub fn resolve_cleavage_bounds_with_options(
 }
 
 /// Materializes [`CleavageMatureProfileDto`] in a single biophysical pass from finalized
-/// [`ResolvedCleavageBounds`], honoring `non_titratable_cys_masked` and
-/// `proven_mature_disulfide_bonds` (`INV-CORE-EXPRESSED-REDUCED-6`, `INV-W1-REDOX-SSOT-1`).
+/// [`ResolvedCleavageBounds`] strictly in the reduced (all-free-thiol) sequence state
+/// (`INV-CORE-EXPRESSED-REDUCED-6`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -1357,10 +1298,7 @@ pub fn resolve_cleavage_bounds_with_options(
 )]
 pub fn materialize_cleavage_profile_from_bounds(
     polypeptide: crate::types::PolypeptideSlice<'_>,
-    intent: ConstructCompartmentIntent,
     bounds: ResolvedCleavageBounds,
-    non_titratable_cys_masked: u16,
-    proven_mature_disulfide_bonds: u16,
 ) -> CleavageMatureProfileDto {
     let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
@@ -1381,17 +1319,10 @@ pub fn materialize_cleavage_profile_from_bounds(
     let nt_pyroglutamate_risk = (was_n_cleaved && matches!(neo_n, 'Q' | 'E'))
         || (!was_n_cleaved && polypeptide.termini().has_intact_n_term() && neo_n == 'Q');
 
-    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* metrics strictly report the reduced
-    // (all-free-thiol, 0 disulfides, 0 masked Cys) nascent polypeptide state, matching
-    // `exact_mass.expressed.average_da` within <= 0.01 Da across all compartments/templates.
-    // Oxidized disulfide adjustments and non-titratable Cys masking apply strictly to `mature_*`.
-    let exp = evaluate_slice_biophys_snapshot(slice, ConstructCompartmentIntent::Cytosolic, 0, 0);
-    let mat = evaluate_slice_biophys_snapshot(
-        mature_slice,
-        intent,
-        non_titratable_cys_masked,
-        proven_mature_disulfide_bonds,
-    );
+    // INV-W15A-REDUCED-TIER1-PHYSICS-1: both expressed_* and mature_* strictly report reduced
+    // (all-free-thiol, 0 disulfides, 0 masked Cys) sequence physics across all templates/intents.
+    let exp = evaluate_slice_biophys_snapshot(slice);
+    let mat = evaluate_slice_biophys_snapshot(mature_slice);
 
     CleavageMatureProfileDto {
         detected_tags: bounds.detected_tags,
@@ -1415,7 +1346,6 @@ pub fn materialize_cleavage_profile_from_bounds(
         mature_pi: mat.pi,
         mature_charge_ph74: mat.charge_ph74,
         mature_a280_molar: mat.a280_molar,
-        mature_a280_molar_reduced: mat.a280_molar_reduced,
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
     }
@@ -1434,13 +1364,7 @@ pub fn evaluate_cleavage_and_mature_profile_with_options(
             ..CleavageMatureProfileDto::default()
         };
     };
-    materialize_cleavage_profile_from_bounds(
-        polypeptide,
-        intent,
-        bounds,
-        options.non_titratable_cys_masked,
-        options.proven_mature_disulfide_bonds,
-    )
+    materialize_cleavage_profile_from_bounds(polypeptide, bounds)
 }
 
 #[cfg(test)]

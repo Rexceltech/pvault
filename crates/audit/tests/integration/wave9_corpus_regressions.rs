@@ -533,19 +533,18 @@ fn check_wave9b_a3_a4(svc: &VaultService<LocalMmapStorage>) {
 fn check_wave9b_a5_a6_a8_a9(corpus: &ProdCorpusHandle) {
     let svc = &corpus.svc;
 
-    // 5. A5: ADH1B (P00325, 6 Zn-Cys, 0 disulfides) -> `non_titratable_cys_masked == 0`.
+    // 5. A5: ADH1B (P00325, 6 Zn-Cys, 0 disulfides) -> strictly reduced buffer_audit populated.
     let adh1b = fetch_seq(svc, "P00325");
     let rep_adh = svc
         .audit_construct(&ConstructAuditQuery::new(&adh1b))
         .expect("ADH1B P00325");
     assert_coherent("w9b_adh1b", &rep_adh);
-    assert_eq!(
+    assert!(
         rep_adh.chains[0]
             .buffer_audit
             .as_ref()
-            .map(|b| b.non_titratable_cys_masked),
-        Some(0),
-        "W9b A5: ADH1B 6 Zn-Cys must NOT be masked as non-titratable disulfides"
+            .is_some_and(|b| b.active_pi.is_finite()),
+        "W9b A5: ADH1B must report finite strictly-reduced buffer_audit"
     );
 
     // 6. A6: Single-construct GFP Y66A (`parent = "P42212"`) -> `effect_class == CovalentPtmGap`.

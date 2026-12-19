@@ -1219,17 +1219,9 @@ fn append_chain_buffer_audit_text(
         (Some(name), Some(z)) => format!("{name} (Z={z:+.2})"),
         _ => "abstained".to_owned(),
     };
-    let cys_note = if buf.non_titratable_cys_masked > 0 {
-        format!(
-            " ({} non-titratable Cys masked)",
-            buf.non_titratable_cys_masked
-        )
-    } else {
-        String::new()
-    };
     let _ = writeln!(
         out,
-        "  {label}: pI={:.2}{cys_note} Z(pH 7.4)={:+.2} Z(MES pH 6.0)={:+.2} Z(EPPS pH 8.5)={:+.2} crash_ph74={} [acidic={acidic_esc}, basic={basic_esc}]",
+        "  {label}: pI={:.2} Z(pH 7.4)={:+.2} Z(MES pH 6.0)={:+.2} Z(EPPS pH 8.5)={:+.2} crash_ph74={} [acidic={acidic_esc}, basic={basic_esc}]",
         buf.active_pi,
         buf.net_charge_ph74,
         buf.charge_mes_ph60,
@@ -1306,7 +1298,7 @@ fn append_exact_mass_profile_text(
 
     let _ = writeln!(
         out,
-        "  Exact Mass (LC-MS, neutral): expressed mono={:.4} Da, avg={:.2} Da [{}]",
+        "  Exact Mass (LC-MS, neutral, reduced): expressed mono={:.4} Da, avg={:.2} Da [{}]",
         em.expressed.monoisotopic_da, em.expressed.average_da, em.expressed.formula,
     );
     if let Some(ref mr) = em.mature_reduced {
@@ -1314,13 +1306,6 @@ fn append_exact_mass_profile_text(
             out,
             "    Mature Reduced: mono={:.4} Da, avg={:.2} Da [{}]",
             mr.monoisotopic_da, mr.average_da, mr.formula,
-        );
-    }
-    if let Some(ref mo) = em.mature_oxidized {
-        let _ = writeln!(
-            out,
-            "    Mature Oxidized ({} SS): mono={:.4} Da, avg={:.2} Da [{}]",
-            em.disulfide_bonds, mo.monoisotopic_da, mo.average_da, mo.formula,
         );
     }
     if em.met1_excised_mono_da.is_some() || em.pyroglu_mono_da.is_some() {
@@ -1332,9 +1317,6 @@ fn append_exact_mass_profile_text(
             notes.push(format!("pyroGlu={pg:.4} Da"));
         }
         let _ = writeln!(out, "    LC-MS Proteoforms: {}", notes.join(", "));
-    }
-    if let Some(ref note) = em.interchain_disulfide_mass_note {
-        let _ = writeln!(out, "    Note: {note}");
     }
 }
 

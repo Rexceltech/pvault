@@ -548,8 +548,7 @@ pub(crate) struct ComplexBufferEvalOutcome {
     pub(crate) covalent_complex_components: Vec<CovalentComplexBufferComponentDto>,
     /// Canonical `rep_idx` indices belonging to a multi-chain covalent component that is safe at
     /// pH 7.4 (`!comp_audit.in_precipitation_zone`), so per-chain `in_precipitation_zone` is
-    /// cleared without overwriting per-chain `active_pi`, `net_charge_ph74`, or
-    /// `non_titratable_cys_masked`.
+    /// cleared without overwriting per-chain `active_pi` or `net_charge_ph74`.
     pub(crate) safe_covalent_member_rep_indices: Vec<usize>,
 }
 
@@ -1020,7 +1019,7 @@ fn emit_colysis_band_conflict_for_components(
 ///
 /// Returns [`ComplexBufferEvalOutcome`] carrying top-level `complex_buffer_audit`, all disjoint
 /// `covalent_complex_components`, and `safe_covalent_member_rep_indices` so per-chain
-/// `ChainViabilityDto::buffer_audit` retains its own chain pI / charge / `non_titratable_cys_masked`
+/// `ChainViabilityDto::buffer_audit` retains its own chain pI / charge
 /// while clearing `in_precipitation_zone = false` when governed by a safe covalent complex.
 pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     spec: &ComplexBufferEvalInput<'_>,

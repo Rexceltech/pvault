@@ -257,7 +257,7 @@ pub enum TemplateCaveatKind {
     #[serde(rename = "partial_3d_coverage")]
     Partial3dCoverage = 5,
     /// Experimental `> 2.20 Å` template contains convergent Cys pair(s) in the cryo-EM twilight
-    /// envelope (`2.50..=5.15 Å` `Cβ`), abstained from `EXPOSED_FREE_CYSTEINE_3D`
+    /// envelope (`2.50..=5.15 Å` `Cβ`), accounted in `abstained_free_cysteines_count`
     /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
     CryoEmDisulfideTwilightAmbiguous = 6,
 }
@@ -357,8 +357,7 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::PdbAlreadySolved
         | O::PdbHomologTemplateAvailable => M::TopologyAndFold,
 
-        O::ExposedFreeCysteine3d
-        | O::MultidomainComposite3dProjection
+        O::MultidomainComposite3dProjection
         | O::NativeCytosolicDisulfide
         | O::OddCysteineCountSecreted => M::DisulfidesAndSurface3d,
 

@@ -1483,11 +1483,6 @@ pub(crate) struct ChainStructuralModel {
     /// covalently disulfide-bridged (`per_res_hse` + `interchain_disulfide_mask`, excluding
     /// superseded spine anchors on composite chains; `INV-W2A-NGLYC-OST-6`, `INV-1.3`).
     pub(crate) disulfide_bonded_cys_1based: Vec<ConstructPos1>,
-    /// Post-partition untruncated mature experimental disulfide counts permitted to mutate Tier-1
-    /// exact physics (`INV-W14A-AFDB-DISULFIDE-TIER1-4`). `None` prior to Stage-4B
-    /// `Cysteine3dPartition` reconciliation.
-    pub(crate) experimental_mature_disulfides:
-        Option<crate::cys_partition::ExperimentalMatureDisulfideCounts>,
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged or 3D metal-coordinated (`INV-COF-SSOT-REDOX-3`).
     pub(crate) redox_occupied_cys_1based: Vec<ConstructPos1>,
@@ -1514,47 +1509,6 @@ pub(crate) struct ChainStructuralModel {
 }
 
 impl ChainStructuralModel {
-    /// Derives [`crate::cys_partition::OwnedDisulfidePhysicsAuthority`] governing which 3D
-    /// disulfides may mutate Tier-1 exact physics (`INV-W14A-AFDB-DISULFIDE-TIER1-4`).
-    ///
-    /// Zero heap allocation on pure-experimental or pure-predicted chains; allocates a single flat
-    /// `Vec<bool>` of length `seq_len` strictly on mixed composite models (e.g., `CD40L` AFDB +
-    /// experimental PDB `1ALY_A`). Falls back to `surface_audit.template_source` strictly when
-    /// `domains` is empty in direct DTO unit fixtures.
-    #[must_use]
-    pub(crate) fn resolve_disulfide_physics_authority(
-        &self,
-        seq_len: usize,
-    ) -> crate::cys_partition::OwnedDisulfidePhysicsAuthority {
-        use crate::cys_partition::OwnedDisulfidePhysicsAuthority;
-
-        if self.domains.is_empty() {
-            return if self
-                .surface_audit
-                .as_ref()
-                .and_then(|s| s.template_source)
-                .is_some_and(|src| !src.is_experimental())
-            {
-                OwnedDisulfidePhysicsAuthority::PredictedInfoOnly
-            } else {
-                OwnedDisulfidePhysicsAuthority::AllExperimental
-            };
-        }
-        if self.domains.iter().all(|d| d.modality.is_experimental()) {
-            return OwnedDisulfidePhysicsAuthority::AllExperimental;
-        }
-        if self.domains.iter().all(|d| !d.modality.is_experimental()) {
-            return OwnedDisulfidePhysicsAuthority::PredictedInfoOnly;
-        }
-        let mut exp_mask = vec![false; seq_len];
-        for dom in &self.domains {
-            if dom.modality.is_experimental() {
-                mark_domain_modeled_residues(dom, &mut exp_mask, None);
-            }
-        }
-        OwnedDisulfidePhysicsAuthority::PerPositionExperimentalMask(exp_mask)
-    }
-
     /// Selects the highest-mapped constituent domain template from `domains`
     /// (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     #[must_use]

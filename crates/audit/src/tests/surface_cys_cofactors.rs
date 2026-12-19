@@ -40,8 +40,8 @@ use pvault_core::biophysics::{
     LoopEvidenceInput, SignalPeptideOverride, TailAnchoredPrior, Tm3dSlabEvidence,
     TmHelixDomainContext, TmHelixEvidenceInput, TmInsertionContext, TmTopologyFusionInput,
     TopologySpanKind, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
-    evaluate_cleavage_and_mature_profile_with_options,
-    evaluate_isoelectric_buffer_audit_with_masked_cys, fuse_tm_helix_and_loop_sidedness,
+    evaluate_cleavage_and_mature_profile_with_options, evaluate_isoelectric_buffer_audit,
+    fuse_tm_helix_and_loop_sidedness,
 };
 use pvault_core::types::{
     ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CanonicalSpan0,
@@ -721,25 +721,15 @@ fn wave2_bidirectional_projection_partial_template() {
 }
 
 #[test]
-fn pr3_binary_cys_masking_shifts_1d_pi_and_titration_curve_across_intents() {
+fn wave15a_tier1_isoelectric_buffer_audit_is_strictly_reduced() {
     let c4 = parse_res("MKAVCGKCGAHGAYGKGHAYGVAGCGKCGAHGAYGKA");
-    let unmasked = evaluate_isoelectric_buffer_audit_with_masked_cys(&c4, 0);
-    let masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&c4, 4);
-    assert_eq!(
-        (
-            unmasked.non_titratable_cys_masked,
-            masked.non_titratable_cys_masked
-        ),
-        (0, 4)
-    );
-    assert!(masked.active_pi > unmasked.active_pi + 0.25, "pI shift");
-    let (mc, uc) = (
-        masked.charge_curve_ph55_95.expect("mc"),
-        unmasked.charge_curve_ph55_95.expect("uc"),
-    );
+    let reduced = evaluate_isoelectric_buffer_audit(&c4);
+    assert!(reduced.active_pi.is_finite());
+    let curve = reduced.charge_curve_ph55_95.expect("curve");
+    // Monotonically decreasing net charge from pH 5.5 to pH 9.5 with all 4 Cys titratable.
     assert!(
-        mc[16] > uc[16] + 2.0 && mc[12] > uc[12] + 0.8,
-        "titration shift pH 8.5/9.5"
+        curve[0] > curve[16],
+        "titration curve must decrease with pH"
     );
 }
 
@@ -1811,22 +1801,32 @@ fn test_wave_a1_unanchored_delta_e_scoping_impossible_site_and_x_centroid_parity
     use pvault_core::epistasis::MutationalEffectClass;
 
     let (_tmp, svc, base) = build_deep_clade_w12_test_service(b'W');
-    let run = |s: &VaultService<LocalMmapStorage>, hdr: &str, bytes: &[u8]| {
-        let fasta = format!(">{hdr}\n{}", std::str::from_utf8(bytes).expect("ascii"));
-        let mut q = ConstructAuditQuery::new(&fasta);
-        q.include_epistasis = true;
-        s.audit_construct(&q).expect(hdr)
-    };
+    let run =
+        |s: &VaultService<LocalMmapStorage>, hdr: &str, bytes: &[u8], cid: Option<ClusterId>| {
+            let fasta = format!(">{hdr}\n{}", std::str::from_utf8(bytes).expect("ascii"));
+            let mut q = ConstructAuditQuery::new(&fasta);
+            q.include_epistasis = true;
+            q.cluster_selector = cid.map(ClusterSelector::ById);
+            s.audit_construct(&q).expect(hdr)
+        };
 
     let mut wt_var = base.clone();
     (wt_var[0], wt_var[1]) = (b'V', b'L');
-    if let Some(fit) = &run(&svc, "wt_var", &wt_var).chains[0].construct_fitness {
-        assert_eq!(fit.effect_class, None);
-    }
+    assert!(
+        run(&svc, "wt_var", &wt_var, None).chains[0]
+            .construct_fitness
+            .is_none()
+    );
 
     let mut imp = base;
     imp[11] = b'D';
-    let rep_imp = run(&svc, "imp_w12d", &imp);
+    // Wave 15A (`INV-W15A-EXPLICIT-ANCHOR-VEP-2`): unanchored abstains; explicit cluster_id scores!
+    assert!(
+        run(&svc, "imp_w12d_unanchored", &imp, None).chains[0]
+            .construct_fitness
+            .is_none()
+    );
+    let rep_imp = run(&svc, "imp_w12d", &imp, Some(ClusterId::ZERO));
     assert_eq!(
         rep_imp.chains[0]
             .construct_fitness
@@ -1838,7 +1838,7 @@ fn test_wave_a1_unanchored_delta_e_scoping_impossible_site_and_x_centroid_parity
 
     let (_tmp_x, svc_x, mut imp_x) = build_deep_clade_w12_test_service(b'X');
     imp_x[11] = b'D';
-    let rep_x = run(&svc_x, "imp_w12d_x", &imp_x);
+    let rep_x = run(&svc_x, "imp_w12d_x", &imp_x, Some(ClusterId::ZERO));
     assert_eq!(
         rep_x.chains[0]
             .construct_fitness
@@ -3027,15 +3027,11 @@ fn eval_cytosolic_surface_cys_diags(
         &SurfaceCysEvalContext {
             intent: Intent::Cytosolic,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            expressed_residues: seq,
             unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            total_mature_cys_count: u16::try_from(seq.iter().filter(|&&r| r == Residue::C).count())
-                .unwrap_or(u16::MAX),
             lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            active_site_free_cys_labels: &[],
             redox_scope: &crate::cys_partition::RedoxCxxcScope::resolve(&[], cofs, &[], seq),
         },
     );
@@ -4500,7 +4496,6 @@ fn classify_disulfide_pair_vicinal_vs_structural_and_symmetry() {
 fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
     use crate::chain_eval::outcomes::ResolvedDisulfideState;
     use pvault_3d::DisulfideCysPairDto;
-    use pvault_core::biophysics::ConstructCompartmentIntent;
 
     // 18 proven 3D structural disulfides, capped at 16 wire entries + 2 overflow.
     let pairs: Vec<DisulfideCysPairDto> = (0..16u16)
@@ -4520,80 +4515,33 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
         interchain_disulfide_cysteines_count: 2,
         ..default_surface_audit()
     };
-    let span120 = cspan(1, 120);
 
-    // Secreted: preserves all 18 active/structural/oxidizing disulfides (zero >16 truncation).
-    let sec_state = ResolvedDisulfideState::from_surface_and_span(
-        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
-            intent: ConstructCompartmentIntent::Secreted,
-            surface_audit: Some(&surf),
-            active_mature_span: Some(span120),
-            expressed_cys_count: 40,
-            active_cys_count: 40,
-            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
-            experimental_mature_disulfides: None,
-        },
-    );
-    assert_eq!(sec_state.disulfide_pairs_total_count, 18);
-    assert_eq!(sec_state.active_mature_disulfide_bonds, 18);
-    assert_eq!(sec_state.active_interchain_disulfide_cys_count, 2);
+    // Structural disulfide geometry preserves all 18 intrachain + 2 interchain counts (zero >16 truncation).
+    let state = ResolvedDisulfideState::from_surface(Some(&surf));
+    assert_eq!(state.disulfide_pairs_total_count, 18);
+    assert_eq!(state.raw_interchain_disulfide_cys_count, 2);
     // oxidizing_3d_disulfides = 18 intrachain (incl. 2 overflow) + 2 interchain = 20.
-    assert_eq!(sec_state.oxidizing_3d_disulfides, Some(20));
+    assert_eq!(state.oxidizing_3d_disulfides, Some(20));
     assert_eq!(
         ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(Some(&surf)),
         Some(20)
     );
-    let (sec_struct_cnt, _) = sec_state.classify_structural_pairs(
+    let (struct_cnt, _) = state.classify_structural_pairs(
         &surf,
         &crate::cys_partition::RedoxCxxcScope::chain_wide(
             crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
         ),
     );
-    assert_eq!(sec_struct_cnt, 18);
+    assert_eq!(struct_cnt, 18);
 
-    // Cytosolic: active redox bonds = 0 (strictly reduced mass/A280), while structural/oxidizing
-    // 3D template counts still report 18/20 so DISULFIDE_IN_CYTOSOLIC and multimer checks fire!
-    let cyt_state = ResolvedDisulfideState::from_surface_and_span(
-        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
-            intent: ConstructCompartmentIntent::Cytosolic,
-            surface_audit: Some(&surf),
-            active_mature_span: Some(span120),
-            expressed_cys_count: 40,
-            active_cys_count: 40,
-            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
-            experimental_mature_disulfides: None,
-        },
-    );
-    assert_eq!(cyt_state.active_mature_disulfide_bonds, 0);
-    assert_eq!(cyt_state.active_interchain_disulfide_cys_count, 0);
-    assert_eq!(cyt_state.raw_interchain_disulfide_cys_count, 2);
-    assert_eq!(cyt_state.oxidizing_3d_disulfides, Some(20));
-    let (cyt_struct_cnt, _) = cyt_state.classify_structural_pairs(
-        &surf,
-        &crate::cys_partition::RedoxCxxcScope::chain_wide(
-            crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
-        ),
-    );
-    assert_eq!(cyt_struct_cnt, 18);
-
-    // SURFACE_3D_SKIPPED under Secreted: strictly 0 active disulfides (zero DefaultByIntent).
-    let no3d_state = ResolvedDisulfideState::from_surface_and_span(
-        &crate::chain_eval::outcomes::DisulfideStateResolveInput {
-            intent: ConstructCompartmentIntent::Secreted,
-            surface_audit: None,
-            active_mature_span: Some(span120),
-            expressed_cys_count: 40,
-            active_cys_count: 40,
-            physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
-            experimental_mature_disulfides: None,
-        },
-    );
-    assert_eq!(no3d_state.active_mature_disulfide_bonds, 0);
+    // SURFACE_3D_SKIPPED: strictly 0 structural pairs and None oxidizing_3d_disulfides.
+    let no3d_state = ResolvedDisulfideState::from_surface(None);
+    assert_eq!(no3d_state.disulfide_pairs_total_count, 0);
     assert_eq!(no3d_state.oxidizing_3d_disulfides, None);
 }
 
 #[test]
-fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_skip_emits() {
+fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits() {
     use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
     use crate::diagnostics::{
         AuditSkippedCode, AuditedSlice, TopoAuditSkipState, VepAuditSkipState,
@@ -4617,19 +4565,18 @@ fn wave1_exposed_free_cys_remediation_is_compartment_neutral_and_mpnn_length_ski
         ..default_surface_audit()
     });
 
+    // Wave 15A (`INV-W15A-REDUCED-TIER1-PHYSICS-1`): `EXPOSED_FREE_CYSTEINE_3D` is retired;
+    // factual exposed Cys geometry stays on `surface_audit` without emitting warning observations.
     for intent in [
         ConstructCompartmentIntent::Cytosolic,
         ConstructCompartmentIntent::Secreted,
     ] {
         let diags = build_test_chain_diagnostics(&chain, intent);
-        let cys_diag = find_code(&diags, AuditObservationCode::ExposedFreeCysteine3d)
-            .expect("EXPOSED_FREE_CYSTEINE_3D must emit");
         assert!(
-            !cys_diag.message.contains("DTT")
-                && !cys_diag.message.contains("TCEP")
-                && !cys_diag.message.to_ascii_lowercase().contains("cytosolic"),
-            "EXPOSED_FREE_CYSTEINE_3D message ({intent:?}) must be compartment-neutral without DTT/TCEP/cytosolic wording: {}",
-            cys_diag.message
+            !diags
+                .iter()
+                .any(|d| d.code.as_str() == "EXPOSED_FREE_CYSTEINE_3D"),
+            "EXPOSED_FREE_CYSTEINE_3D must never emit ({intent:?})"
         );
     }
 

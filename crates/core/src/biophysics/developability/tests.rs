@@ -992,45 +992,16 @@ fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overha
 }
 
 #[test]
-fn test_binary_non_titratable_cys_masking_updates_both_pi_and_alkaline_titration_curve() {
-    // C4 Zn-finger-like basic construct with 4 metal-coordinated cysteines (analogous to FLZ1/FLZ13):
-    // masking all 4 non-titratable Cys must prevent artificial thiolate deprotonation at pH 8.0-9.5
-    // on BOTH active_pi AND charge_curve_ph55_95 (and clamp cleanly when masked > cys_count).
+fn test_reduced_isoelectric_buffer_audit_titration_curve_monotonicity() {
     let znf = parse_seq("MKKKRRRCCGGCCGGKKRRAAVVLLDD");
-    let unmasked = evaluate_isoelectric_buffer_audit(&znf);
-    let masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&znf, 4);
-    assert_eq!(unmasked.non_titratable_cys_masked, 0);
-    assert_eq!(masked.non_titratable_cys_masked, 4);
-    assert!(
-        masked.active_pi > unmasked.active_pi + 0.3,
-        "masking 4 Zn-coordinated Cys must raise alkaline pI: unmasked={} masked={}",
-        unmasked.active_pi,
-        masked.active_pi
-    );
-    // Knot 12 = pH 8.50, knot 16 = pH 9.50: masked curve must stay significantly more positive
-    let masked_curve = masked.charge_curve_ph55_95.expect("masked curve");
-    let unmasked_curve = unmasked.charge_curve_ph55_95.expect("unmasked curve");
-    assert!(
-        masked_curve[12] > unmasked_curve[12] + 0.8,
-        "pH 8.50 curve knot must exclude masked Cys thiolate deprotonation"
-    );
-    assert!(
-        masked_curve[16] > unmasked_curve[16] + 2.5,
-        "pH 9.50 curve knot must exclude masked Cys thiolate deprotonation"
-    );
-
-    // Clamping safety when non_titratable_cys_masked > cys_count and > 16 disulfides (untruncated)
-    let over_masked = evaluate_isoelectric_buffer_audit_with_masked_cys(&znf, 99);
-    assert_eq!(over_masked.non_titratable_cys_masked, 4);
-    assert_eq!(
-        over_masked.charge_curve_ph55_95,
-        masked.charge_curve_ph55_95
-    );
+    let reduced = evaluate_isoelectric_buffer_audit(&znf);
+    let curve = reduced.charge_curve_ph55_95.expect("reduced curve");
+    assert!(curve[0] > curve[16], "charge curve must decrease with pH");
+    assert!(!reduced.is_empty_slice());
 
     let many_cys = parse_seq(&format!("M{}KKKK", "CG".repeat(20)));
-    let masked_36 = evaluate_isoelectric_buffer_audit_with_masked_cys(&many_cys, 18);
-    assert_eq!(masked_36.non_titratable_cys_masked, 18);
-    assert!(!masked_36.is_empty_slice());
+    let many_audit = evaluate_isoelectric_buffer_audit(&many_cys);
+    assert!(!many_audit.is_empty_slice());
 }
 
 #[test]
@@ -1218,7 +1189,6 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
     );
     let opts = CleavageEvalOptions {
         sp_override: crate::biophysics::SignalPeptideOverride::Predicted,
-        non_titratable_cys_masked: 0,
         c_tag_policy: ExtremeCTagPolicy::SuppressExactWildType,
         large_n_fusion_tag: Some(LargeFusionTagHit {
             kind: super::super::TerminalTagKind::Sumo,
@@ -1250,16 +1220,15 @@ fn d3_5_and_d3_6_large_fusion_tag_cleavage_for_cropped_slice_and_ctag_wt_guard()
     assert_eq!(prof_sumo.mature_span.map(|s| s.start_1based()), Some(119));
 
     // Cropping N-tail while retaining native C-terminus preserves SuppressExactWildType & rebases cut
-    let c_keep = opts.for_cropped_slice(10, fusion_seq.len(), fusion_seq.len(), 2);
+    let c_keep = opts.for_cropped_slice(10, fusion_seq.len(), fusion_seq.len());
     assert_eq!(
         c_keep.c_tag_policy,
         ExtremeCTagPolicy::SuppressExactWildType
     );
-    assert_eq!(c_keep.non_titratable_cys_masked, 2);
     assert_eq!(c_keep.large_n_fusion_tag.map(|h| h.scissile_cut), Some(108));
 
     // Cropping past scissile cut AND trimming C-terminus clears both large tag and WT C-tag suppression
-    let c_drop = opts.for_cropped_slice(120, fusion_seq.len() - 5, fusion_seq.len(), 0);
+    let c_drop = opts.for_cropped_slice(120, fusion_seq.len() - 5, fusion_seq.len());
     assert_eq!(c_drop.c_tag_policy, ExtremeCTagPolicy::Detect);
     assert!(c_drop.large_n_fusion_tag.is_none());
 }
@@ -2292,7 +2261,7 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
         }),
         ..CleavageEvalOptions::default()
     };
-    let kept = blk_opts.for_cropped_slice(10, 260, 260, 0);
+    let kept = blk_opts.for_cropped_slice(10, 260, 260);
     assert_eq!(
         kept.large_n_fusion_tag.map(|h| h.cleavage_status),
         Some(LargeFusionCleavageStatus::BlockedProtease {
@@ -2300,7 +2269,7 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
             p1_prime: Residue::P,
         })
     );
-    let dropped = blk_opts.for_cropped_slice(108, 260, 260, 0);
+    let dropped = blk_opts.for_cropped_slice(108, 260, 260);
     assert!(dropped.large_n_fusion_tag.is_none());
 
     // Non-canonical HRV-3C LEVLFQ|AP (P1'=A at 0-based 224, P2'=P at 0-based 225, recognition_end=226):
@@ -2321,14 +2290,14 @@ fn pr2_rw8_cleavage_mechanism_sp1_blocked_tev_and_crop_rebase() {
     };
     assert!(
         hrv_ap_opts
-            .for_cropped_slice(0, 225, 300, 0)
+            .for_cropped_slice(0, 225, 300)
             .large_n_fusion_tag
             .is_none(),
         "C-terminal crop excising P2'=Pro on LEVLFQ|AP must drop BlockedProtease"
     );
     assert_eq!(
         hrv_ap_opts
-            .for_cropped_slice(0, 226, 300, 0)
+            .for_cropped_slice(0, 226, 300)
             .large_n_fusion_tag
             .map(|h| h.cleavage_status),
         Some(LargeFusionCleavageStatus::BlockedProtease {
@@ -2400,59 +2369,38 @@ fn cleavage_mature_profile_emits_reduced_a280_only_when_proven_disulfides_differ
 }
 
 #[test]
-fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
-    // Mature BPTI (58 aa, 6 Cys = 3 intra-chain disulfides):
-    // Reduced avg MW ~= 6517.52 Da; oxidized (3 SS, -6H = -6.04764 Da) ~= 6511.47 Da.
+fn cleavage_mature_profile_mw_and_a280_are_strictly_reduced_across_intents() {
+    // Mature BPTI (58 aa, 6 Cys): under INV-W15A-REDUCED-TIER1-PHYSICS-1, Tier-1 cleavage
+    // profile MW, A280, pI, and charge are strictly reduced across all intents.
     let bpti = parse_seq("RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
     let bpti_comp = AaComposition::from_residues(&bpti);
     let reduced_mw = round_2dp(bpti_comp.molecular_weight_da());
-    let expected_ox_mw_f64 =
-        f64::from(bpti_comp.molecular_weight_da()) - 3.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
+    let reduced_a280 = bpti_comp.extinction_coeff_280_reduced();
 
-    // Without 3D disulfide proof (default options: proven_mature_disulfide_bonds == 0), both
-    // Cytosolic and Secreted remain strictly reduced (zero DefaultByIntent guessing).
     let prof_cyto =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Cytosolic);
-    assert_eq!(prof_cyto.expressed_mw_da, Some(reduced_mw));
-    assert_eq!(prof_cyto.mature_mw_da, Some(reduced_mw));
-    assert_eq!(prof_cyto.mature_a280_molar_reduced, None);
-
-    let prof_sec_unproven =
+    let prof_sec =
         evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Secreted);
-    assert_eq!(prof_sec_unproven.expressed_mw_da, Some(reduced_mw));
-    assert_eq!(prof_sec_unproven.mature_mw_da, Some(reduced_mw));
-    assert_eq!(prof_sec_unproven.mature_a280_molar_reduced, None);
+    let prof_mem =
+        evaluate_cleavage_and_mature_profile(full(&bpti), ConstructCompartmentIntent::Membrane);
 
-    // With 3 proven 3D disulfides under Secreted intent: expressed_* stays reduced while
-    // mature_* carries exact oxidized adjustments (-2.01588 Da/bond, +125 M^-1 cm^-1/bond).
-    let prof_sec = evaluate_cleavage_and_mature_profile_with_options(
-        full(&bpti),
-        ConstructCompartmentIntent::Secreted,
-        CleavageEvalOptions {
-            proven_mature_disulfide_bonds: 3,
-            ..CleavageEvalOptions::default()
-        },
-    );
-    assert_eq!(prof_sec.expressed_mw_da, Some(reduced_mw));
-    assert_eq!(
-        prof_sec.expressed_a280_molar,
-        prof_cyto.expressed_a280_molar
-    );
-    assert_eq!(
-        prof_sec.expressed_charge_ph74.to_bits(),
-        prof_cyto.expressed_charge_ph74.to_bits()
-    );
-    assert_eq!(
-        prof_sec.expressed_pi.to_bits(),
-        prof_cyto.expressed_pi.to_bits()
-    );
+    for prof in [&prof_cyto, &prof_sec, &prof_mem] {
+        assert_eq!(prof.expressed_mw_da, Some(reduced_mw));
+        assert_eq!(prof.mature_mw_da, Some(reduced_mw));
+        assert_eq!(prof.expressed_a280_molar, reduced_a280);
+        assert_eq!(prof.mature_a280_molar, reduced_a280);
+        assert_eq!(prof.mature_pi.to_bits(), prof_cyto.mature_pi.to_bits());
+        assert_eq!(
+            prof.mature_charge_ph74.to_bits(),
+            prof_cyto.mature_charge_ph74.to_bits()
+        );
+    }
+
     let exact_mass = crate::biophysics::compute_construct_exact_mass_profile(
         crate::biophysics::ConstructExactMassInput {
             expressed_residues: &bpti,
             mature_residues: None,
             has_n_cleavage: false,
-            active_disulfide_bonds: 3,
-            interchain_disulfide_cysteines_count: 0,
             map_outcome: None,
             nt_pyroglutamate_risk: false,
         },
@@ -2465,26 +2413,7 @@ fn cleavage_mature_profile_mw_is_redox_consistent_with_proven_disulfides() {
         "expressed_mw_da ({exp_mw}) must match exact_mass.expressed.average_da ({}) within 0.01 Da",
         exact_mass.expressed.average_da
     );
-    assert!((f64::from(mat_mw) - expected_ox_mw_f64).abs() < 0.01);
-    assert!(
-        ((reduced_mw - mat_mw) - 6.05).abs() < 0.02,
-        "Expected ~6.05 Da loss for 3 disulfides, got {reduced_mw} -> {mat_mw}",
-    );
-
-    // Single-pass materialization with 2 proven disulfides updates BOTH mature_a280_molar and
-    // mature_mw_da consistently (+2.02 Da, -125 M^-1 cm^-1 vs 3 disulfides).
-    let prof_2ss = evaluate_cleavage_and_mature_profile_with_options(
-        full(&bpti),
-        ConstructCompartmentIntent::Secreted,
-        CleavageEvalOptions {
-            proven_mature_disulfide_bonds: 2,
-            ..CleavageEvalOptions::default()
-        },
-    );
-    let expected_2ss_mw_f64 =
-        f64::from(bpti_comp.molecular_weight_da()) - 2.0 * DISULFIDE_BOND_AVG_MASS_LOSS_DA;
-    assert!((f64::from(prof_2ss.mature_mw_da.expect("2ss mw")) - expected_2ss_mw_f64).abs() < 0.01);
-    assert_eq!(prof_sec.mature_a280_molar - prof_2ss.mature_a280_molar, 125);
+    assert_eq!(exp_mw.to_bits(), mat_mw.to_bits());
 }
 
 #[test]

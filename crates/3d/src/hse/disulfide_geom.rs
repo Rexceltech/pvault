@@ -155,7 +155,7 @@ pub enum CryoEmTwilightPolicy {
     StrictCutoffOnly = 1,
     /// Experimental templates with finite `resolution > 2.20 Å`: convergent non-divergent pairs
     /// failing strict `VerifiedDisulfide` inside the monotone `[2.50, 5.15] Å` `Cβ` envelope
-    /// abstain from `EXPOSED_FREE_CYSTEINE_3D`.
+    /// are accounted in `abstained_free_cysteines_count`.
     AllowOver2_2A = 2,
 }
 
@@ -197,7 +197,7 @@ pub enum CysPairGeometryVerdict {
     VerifiedDisulfide(DisulfideCandidateGeom),
     /// Convergent, non-divergent cysteine pair on a finite `> 2.20 Å` experimental template inside
     /// the monotone cryo-EM twilight envelope (`2.50..=5.15 Å` `Cβ`, `3.00..=7.50 Å` `Cα`,
-    /// `sep >= 4` or interchain): abstain from `EXPOSED_FREE_CYSTEINE_3D`.
+    /// `sep >= 4` or interchain): accounted in `abstained_free_cysteines_count`.
     CryoEmTwilightAmbiguous { cb_dist_a: f32, ca_dist_a: f32 },
     /// Not a disulfide bond or twilight-zone candidate.
     NotDisulfide,

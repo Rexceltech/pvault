@@ -1869,7 +1869,6 @@ fn canary_p0_2_and_p2_1_reference_anchor_prose() {
         aligned_span: None,
         unaudited_segments: Vec::new(),
         tradeoff_signal: TradeoffConservationSignal::None,
-        has_confirmed_active_site_defect: false,
     };
     let clade_fitness = FitnessEvalOutcome::AbstainedLowCoverage {
         aligned_cov_pct: 60.8,
@@ -1899,7 +1898,6 @@ fn canary_p0_2_and_p2_1_reference_anchor_prose() {
         aligned_span: None,
         unaudited_segments: Vec::new(),
         tradeoff_signal: TradeoffConservationSignal::None,
-        has_confirmed_active_site_defect: false,
     };
     let unanchored_fitness = FitnessEvalOutcome::scored_from_summary_with_anchor(
         ConstructFitnessSummary {

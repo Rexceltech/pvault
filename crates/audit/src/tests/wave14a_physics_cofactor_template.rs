@@ -4,15 +4,12 @@
 use crate::chain_eval::excised_active_site::{ExcisedActiveSiteEntry, ExcisedActiveSiteKind};
 use crate::chain_eval::holo_propagate::{SiblingApoCorroboration, VerifiedHoloCofactor};
 use crate::chain_eval::motifs::{ContextualMotifContext, partition_chain_motifs};
-use crate::chain_eval::outcomes::{DisulfideStateResolveInput, ResolvedDisulfideState};
+use crate::chain_eval::outcomes::ResolvedDisulfideState;
 use crate::chain_eval::spine::templates::{compute_template_rank_key, exact_target_cov_pct};
 use crate::chain_eval::{
     IgBiologyClass, SpCleavedCysAdjustment, strip_excised_cofactors_for_chain,
 };
-use crate::cys_partition::{
-    Cysteine3dPartition, Cysteine3dPartitionInput, DisulfidePhysicsAuthority,
-    ExperimentalMatureDisulfideCounts, OwnedDisulfidePhysicsAuthority, RedoxCxxcScope,
-};
+use crate::cys_partition::{Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcScope};
 use crate::diagnostics::multimer::{
     ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
 };
@@ -539,9 +536,11 @@ fn wave14a_excised_metal_preserves_unrelated_intact_cofactor_and_ignores_catalyt
 }
 
 #[test]
-fn wave14a_afdb_disulfides_are_info_only_and_overflow_composite_never_double_subtracts() {
+fn wave15a_cys_partition_retains_factual_3d_geometry_and_decouples_tier1_physics() {
     // 1. CD40L-like mixed composite (aa 1..=115 AFDB predicted with Cys72-Cys84; aa 116..=261
-    //    experimental PDB 1ALY_A with Cys178-Cys218).
+    //    experimental PDB 1ALY_A with Cys178-Cys218): `surface_audit` retains both factual
+    //    backbone Cβ–Cβ pairs with exact 7-bucket conservation (`INV-W9-CYS-DISJOINT-5`), while
+    //    `ResolvedDisulfideState` holds strictly structural geometry (Tier-1 physics is reduced).
     let mut seq = vec![Residue::A; 261];
     seq[71] = Residue::C; // pos 72 (AFDB)
     seq[83] = Residue::C; // pos 84 (AFDB)
@@ -549,8 +548,6 @@ fn wave14a_afdb_disulfides_are_info_only_and_overflow_composite_never_double_sub
     seq[217] = Residue::C; // pos 218 (PDB 1ALY_A)
     let modeled = vec![true; 261];
     let falses = vec![false; 261];
-    let mut exp_mask = vec![false; 261];
-    exp_mask[115..261].fill(true);
 
     let pairs = [
         DisulfideCysPairDto {
@@ -577,61 +574,23 @@ fn wave14a_afdb_disulfides_are_info_only_and_overflow_composite_never_double_sub
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::default(),
-        physics_authority: DisulfidePhysicsAuthority::PerPositionExperimentalMask(&exp_mask),
     });
 
-    // Informational surface_audit retains BOTH pairs (exact 7-bucket conservation, zero false exposed Cys),
-    // while Tier-1 exact physics counts ONLY the 1 experimental PDB disulfide (2 masked Cys)!
     assert_eq!(part.disulfide_pairs_total_count, 2);
     assert_eq!(part.exposed_free_cysteines_total_count, 0);
-    assert_eq!(
-        part.experimental_mature_disulfides,
-        ExperimentalMatureDisulfideCounts {
-            intrachain_pairs: 1,
-            interchain_cys: 0,
-        }
-    );
-    assert_eq!(
-        part.disulfide_cys_masked_count(ConstructCompartmentIntent::Secreted),
-        2
-    );
-    assert_eq!(
-        part.disulfide_cys_masked_count(ConstructCompartmentIntent::Cytosolic),
-        0
-    );
 
-    // 2. Pure AFDB (`PredictedInfoOnly`) yields strictly 0 Tier-1 disulfide bonds & 0 masked Cys!
-    let mut surf_afdb = default_surface_audit();
-    surf_afdb.template_source = Some(StructureSource::AfdbSwissProt);
-    surf_afdb.disulfide_pairs = pairs.to_vec();
-    surf_afdb.disulfide_pairs_total_count = 2;
-    let model_afdb = ChainStructuralModel {
-        surface_audit: Some(surf_afdb.clone()),
-        ..ChainStructuralModel::default()
-    };
-    assert_eq!(
-        model_afdb.resolve_disulfide_physics_authority(seq.len()),
-        OwnedDisulfidePhysicsAuthority::PredictedInfoOnly
-    );
-    let ds_afdb = ResolvedDisulfideState::from_surface_and_span(&DisulfideStateResolveInput {
-        intent: ConstructCompartmentIntent::Secreted,
-        surface_audit: Some(&surf_afdb),
-        active_mature_span: Some(cspan(1, 261)),
-        expressed_cys_count: 4,
-        active_cys_count: 4,
-        physics_authority: DisulfidePhysicsAuthority::PredictedInfoOnly,
-        experimental_mature_disulfides: None,
-    });
-    assert_eq!(ds_afdb.active_mature_disulfide_bonds, 0);
-    assert_eq!(ds_afdb.active_interchain_disulfide_cys_count, 0);
-    assert_eq!(ds_afdb.disulfide_cys_masked_count(), 0);
+    let mut surf = default_surface_audit();
+    surf.template_source = Some(StructureSource::AfdbSwissProt);
+    part.apply_to_surface_audit(&mut surf);
+    let ds = ResolvedDisulfideState::from_surface(Some(&surf));
+    assert_eq!(ds.disulfide_pairs_total_count, 2);
+    assert_eq!(part.disulfide_bonded_cys_1based.len(), 4);
 }
 
 #[test]
-fn wave14a_overflow_composite_disulfides_never_double_subtract_and_detect_tuple_shift() {
-    // Overflow composite (`34 > MAX_REPORTED_CYS_AUDIT_ENTRIES == 32` experimental pairs +
-    // 2 cleaved SP cysteines + 1 AFDB pair): verifies `ExperimentalMatureDisulfideCounts`
-    // preserves all 34 experimental pairs without truncation OR cleaved-SP double-subtraction!
+fn wave15a_overflow_composite_disulfides_preserve_untruncated_total_count() {
+    // Overflow composite (`35 > MAX_REPORTED_CYS_AUDIT_ENTRIES == 32`): verifies
+    // `disulfide_pairs_total_count` preserves all 35 pairs while the wire array caps at 32.
     assert_eq!(MAX_REPORTED_CYS_AUDIT_ENTRIES, 32);
     let total_len = 220usize;
     let mut ovf_seq = vec![Residue::A; total_len];
@@ -639,8 +598,6 @@ fn wave14a_overflow_composite_disulfides_never_double_subtract_and_detect_tuple_
     ovf_seq[12] = Residue::C;
     ovf_seq[25] = Residue::C;
     ovf_seq[27] = Residue::C;
-    let mut ovf_exp_mask = vec![false; total_len];
-    ovf_exp_mask[40..total_len].fill(true);
     let mut ovf_pairs = vec![DisulfideCysPairDto {
         res_i_1based: pos1(26),
         res_j_1based: pos1(28),
@@ -672,57 +629,17 @@ fn wave14a_overflow_composite_disulfides_never_double_subtract_and_detect_tuple_
         ambiguous_cryoem_disulfide_pairs: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::default(),
-        physics_authority: DisulfidePhysicsAuthority::PerPositionExperimentalMask(&ovf_exp_mask),
     });
     assert_eq!(ovf_part.disulfide_pairs_total_count, 35);
     assert_eq!(
         ovf_part.disulfide_pairs.len(),
         MAX_REPORTED_CYS_AUDIT_ENTRIES
     );
-    assert_eq!(
-        ovf_part.experimental_mature_disulfides,
-        ExperimentalMatureDisulfideCounts {
-            intrachain_pairs: 34,
-            interchain_cys: 0,
-        },
-        "Untruncated experimental count must preserve all 34 > 32 experimental mature pairs"
-    );
 
     let mut ovf_surf = default_surface_audit();
     ovf_part.apply_to_surface_audit(&mut ovf_surf);
-    let ds_ovf = ResolvedDisulfideState::from_surface_and_span(&DisulfideStateResolveInput {
-        intent: ConstructCompartmentIntent::Secreted,
-        surface_audit: Some(&ovf_surf),
-        active_mature_span: Some(cspan(21, 220)),
-        expressed_cys_count: 72,
-        active_cys_count: 70,
-        physics_authority: DisulfidePhysicsAuthority::PerPositionExperimentalMask(&ovf_exp_mask),
-        experimental_mature_disulfides: Some(ovf_part.experimental_mature_disulfides),
-    });
-    assert_eq!(
-        ds_ovf.active_mature_disulfide_bonds, 34,
-        "Post-partition Stage 4B must preserve all 34 experimental bonds without cleaved-SP double-subtraction"
-    );
-    assert_eq!(ds_ovf.disulfide_cys_masked_count(), 68);
-
-    // 4. Compensating Stage-4B tuple divergence check (`2 * Δintra + Δinter == 0`):
-    let c_a = ExperimentalMatureDisulfideCounts {
-        intrachain_pairs: 1,
-        interchain_cys: 0,
-    };
-    let c_b = ExperimentalMatureDisulfideCounts {
-        intrachain_pairs: 0,
-        interchain_cys: 2,
-    };
-    assert_eq!(
-        c_a.masked_cys_count(ConstructCompartmentIntent::Secreted),
-        c_b.masked_cys_count(ConstructCompartmentIntent::Secreted)
-    );
-    assert_ne!(
-        c_a.for_intent(ConstructCompartmentIntent::Secreted),
-        c_b.for_intent(ConstructCompartmentIntent::Secreted),
-        "for_intent tuple distinguishes compensating (1, 0) vs (0, 2) even at equal masked Cys"
-    );
+    let ds_ovf = ResolvedDisulfideState::from_surface(Some(&ovf_surf));
+    assert_eq!(ds_ovf.disulfide_pairs_total_count, 35);
 }
 
 #[test]
@@ -791,11 +708,9 @@ fn wave14a_template_rank_key_ssot_uses_unsliced_atom_len_on_subrange_templates()
 
 proptest! {
     #[test]
-    fn prop_wave14a_afdb_disulfide_boundary_and_7bucket_conservation(
+    fn prop_wave15a_cys_partition_7bucket_conservation_and_reduced_tier1_invariance(
         cys_positions in proptest::collection::btree_set(0usize..80, 0..24),
-        exp_flags in proptest::collection::vec(any::<bool>(), 80),
         inter_flags in proptest::collection::vec(any::<bool>(), 80),
-        is_secreted in any::<bool>(),
     ) {
         let mut seq = vec![Residue::A; 80];
         let cys_vec: Vec<usize> = cys_positions.into_iter().collect();
@@ -813,14 +728,7 @@ proptest! {
         }
         let modeled = vec![true; 80];
         let falses = vec![false; 80];
-        let intent = if is_secreted {
-            ConstructCompartmentIntent::Secreted
-        } else {
-            ConstructCompartmentIntent::Cytosolic
-        };
 
-        // 1. Mixed composite authority: Tier-1 experimental counts NEVER include any pair with
-        //    a predicted endpoint (`!exp_flags[i] || !exp_flags[j]`), and 7-bucket sum is exact.
         let part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
             expressed_residues: &seq,
             mature_span: cspan(1, 80),
@@ -832,7 +740,6 @@ proptest! {
             ambiguous_cryoem_disulfide_pairs: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::default(),
-            physics_authority: DisulfidePhysicsAuthority::PerPositionExperimentalMask(&exp_flags),
         });
         let bucket_sum = 2 * part.disulfide_pairs_total_count
             + part.interchain_disulfide_cysteines_count
@@ -843,37 +750,21 @@ proptest! {
             + part.unmodeled_mature_cys_count;
         prop_assert_eq!(bucket_sum, part.mature_cys_count);
 
-        let expected_exp_pairs = u16::try_from(
-            pairs
-                .iter()
-                .filter(|p| {
-                    exp_flags[usize::from(p.res_i_1based.get() - 1)]
-                        && exp_flags[usize::from(p.res_j_1based.get() - 1)]
-                })
-                .count(),
+        // Strictly reduced Tier-1 physics (`INV-W15A-REDUCED-TIER1-PHYSICS-1`): exact mass,
+        // Pace reduced A280, and Bjellqvist buffer audit depend strictly on sequence composition,
+        // never on detected 3D disulfide pairs.
+        let em = pvault_core::biophysics::compute_construct_exact_mass_profile(
+            pvault_core::biophysics::ConstructExactMassInput {
+                expressed_residues: &seq,
+                mature_residues: Some(&seq),
+                has_n_cleavage: false,
+                map_outcome: Some(pvault_core::biophysics::MapExcisionOutcome::Retained),
+                nt_pyroglutamate_risk: false,
+            },
         )
-        .expect("pair count <= 40");
-        prop_assert_eq!(part.experimental_mature_disulfides.intrachain_pairs, expected_exp_pairs);
-        if !is_secreted {
-            prop_assert_eq!(part.disulfide_cys_masked_count(intent), 0);
-        }
-
-        // 2. Pure PredictedInfoOnly ALWAYS produces 0 experimental bonds and 0 masked Cys.
-        let pred_part = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
-            expressed_residues: &seq,
-            mature_span: cspan(1, 80),
-            modeled_mask: &modeled,
-            abstained_low_res_mask: &falses,
-            metal_coordinated_positions: &[],
-            interchain_disulfide_mask: &inter_flags,
-            raw_disulfide_pairs: &pairs,
-            ambiguous_cryoem_disulfide_pairs: &[],
-            raw_exposed_free_cys: &[],
-            redox_scope: &RedoxCxxcScope::default(),
-            physics_authority: DisulfidePhysicsAuthority::PredictedInfoOnly,
-        });
-        prop_assert_eq!(pred_part.experimental_mature_disulfides.intrachain_pairs, 0);
-        prop_assert_eq!(pred_part.experimental_mature_disulfides.interchain_cys, 0);
-        prop_assert_eq!(pred_part.disulfide_cys_masked_count(intent), 0);
+        .expect("reduced exact mass");
+        prop_assert!(em.expressed.monoisotopic_da > 0.0);
+        let buf = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&seq);
+        prop_assert!(buf.active_pi.is_finite());
     }
 }

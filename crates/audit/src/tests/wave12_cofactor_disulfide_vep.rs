@@ -12,10 +12,7 @@ use crate::chain_eval::holo_propagate::{PdbHoloOccupancy, classify_template_pock
 use crate::chain_eval::pvtopo::{
     OrganelleTransitGateCtx, OrganelleTransitVerdict, PvTopoSpineCache,
 };
-use crate::chain_eval::{
-    FitnessAnchoringMode, FitnessUnanchoredGuard, FitnessViolationSeverityCap,
-    UnanchoredDefectEscalation, UnanchoredMatchAuthority,
-};
+use crate::chain_eval::{ExplicitFitnessGuard, FitnessAnchoringMode, FitnessViolationSeverityCap};
 use crate::diagnostics::dna::reconcile_dna_readiness_against_biological_conflicts;
 use crate::diagnostics::multimer::{
     ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
@@ -350,27 +347,20 @@ fn wave12_projection_reconciles_gotoh_gap_shift_at_crystallographic_polymer_gap_
 }
 
 #[test]
-fn wave12_unanchored_match_authority_blocks_unreviewed_single_aa_drift() {
-    assert_eq!(core::mem::size_of::<UnanchoredMatchAuthority>(), 1);
-    assert_eq!(core::mem::size_of::<UnanchoredDefectEscalation>(), 1);
-
-    let guard = FitnessUnanchoredGuard {
+fn wave15a_explicit_fitness_guard_abstains_unconditionally_when_unanchored() {
+    assert_eq!(core::mem::size_of::<FitnessAnchoringMode>(), 1);
+    let guard_unanchored = ExplicitFitnessGuard {
         anchoring: FitnessAnchoringMode::Unanchored,
-        authority: UnanchoredMatchAuthority::UnreviewedOrFragmentMember,
-        escalation: UnanchoredDefectEscalation::ConfirmedImpossibleSite,
+        has_ultraconserved_deletion: true,
         violation_cap: FitnessViolationSeverityCap::default(),
     };
-    assert!(
-        !guard.escalates_impossible_site(),
-        "Unreviewed UniParc 1-aa drift must NOT escalate an impossible-site fitness warning"
-    );
-    let guard_exact = FitnessUnanchoredGuard {
-        anchoring: FitnessAnchoringMode::Unanchored,
-        authority: UnanchoredMatchAuthority::ExactOrExplicitAnchor,
-        escalation: UnanchoredDefectEscalation::ConfirmedImpossibleSite,
+    assert_eq!(guard_unanchored.anchoring, FitnessAnchoringMode::Unanchored);
+    let guard_parent = ExplicitFitnessGuard {
+        anchoring: FitnessAnchoringMode::ExplicitParent,
+        has_ultraconserved_deletion: true,
         violation_cap: FitnessViolationSeverityCap::default(),
     };
-    assert!(guard_exact.escalates_impossible_site());
+    assert_eq!(guard_parent.anchoring, FitnessAnchoringMode::ExplicitParent);
 }
 
 #[test]

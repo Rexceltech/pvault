@@ -2215,64 +2215,34 @@ fn test_bjellqvist_masked_cys_analytical_differential_and_cleavage_parity() {
         );
     }
 
-    // Cleavage/mature profile with masked Cys must match IsoelectricBufferAuditDto bit-for-bit
-    // while keeping MW and A280 invariant against the unmasked profile.
+    // Cleavage/mature profile must match strictly reduced IsoelectricBufferAuditDto bit-for-bit
+    // (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     let sp_none = SignalPeptideOverride::Curated {
         has_signal_peptide: false,
         cleavage_end: None,
     };
-    let unmasked_prof = evaluate_cleavage_and_mature_profile_with_sp(
+    let reduced_prof = evaluate_cleavage_and_mature_profile_with_sp(
         full(&seq),
         ConstructCompartmentIntent::Cytosolic,
         sp_none,
     );
-    let masked_prof = evaluate_cleavage_and_mature_profile_with_sp_and_masked_cys(
-        full(&seq),
-        ConstructCompartmentIntent::Cytosolic,
-        sp_none,
-        4,
-    );
-    let buf_audit = evaluate_isoelectric_buffer_audit_with_masked_cys(&seq, 4);
+    let buf_audit = evaluate_isoelectric_buffer_audit(&seq);
 
     assert_eq!(
-        masked_prof.expressed_mw_da.map(f32::to_bits),
-        unmasked_prof.expressed_mw_da.map(f32::to_bits)
-    );
-    assert_eq!(
-        masked_prof.mature_mw_da.map(f32::to_bits),
-        unmasked_prof.mature_mw_da.map(f32::to_bits)
-    );
-    assert_eq!(
-        masked_prof.expressed_a280_molar,
-        unmasked_prof.expressed_a280_molar
-    );
-    assert_eq!(
-        masked_prof.mature_a280_molar,
-        unmasked_prof.mature_a280_molar
-    );
-    assert!(
-        masked_prof.mature_pi > unmasked_prof.mature_pi,
-        "masking 4 Cys must raise alkaline pI: masked={} vs unmasked={}",
-        masked_prof.mature_pi,
-        unmasked_prof.mature_pi
-    );
-    assert_eq!(
-        masked_prof.mature_pi.to_bits(),
+        reduced_prof.mature_pi.to_bits(),
         buf_audit.active_pi.to_bits()
     );
     assert_eq!(
-        masked_prof.mature_charge_ph74.to_bits(),
+        reduced_prof.mature_charge_ph74.to_bits(),
         buf_audit.net_charge_ph74.to_bits()
     );
-    // INV-CORE-EXPRESSED-REDUCED-6: expressed_* stays strictly reduced (0 masked Cys),
-    // while mature_* matches the masked-Cys buffer audit.
     assert_eq!(
-        masked_prof.expressed_charge_ph74.to_bits(),
-        unmasked_prof.expressed_charge_ph74.to_bits()
+        reduced_prof.expressed_charge_ph74.to_bits(),
+        buf_audit.net_charge_ph74.to_bits()
     );
     assert_eq!(
-        masked_prof.expressed_pi.to_bits(),
-        unmasked_prof.expressed_pi.to_bits()
+        reduced_prof.expressed_pi.to_bits(),
+        buf_audit.active_pi.to_bits()
     );
 }
 

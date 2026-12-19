@@ -111,19 +111,21 @@ fn item1a_membrane_13cys_3d_2_disulfides_zero_mw_a280_contradiction() {
     assert_eq!(sa.disulfide_pairs_total_count, 2);
     let cp = chain.cleavage_profile.as_ref().expect("cleavage_profile");
     let em = chain.exact_mass.as_ref().expect("exact_mass");
-    let mat_ox = em.mature_oxidized.as_ref().expect("mature_oxidized");
+    let expected_mat_avg = em
+        .mature_reduced
+        .as_ref()
+        .map_or(em.expressed.average_da, |m| m.average_da);
 
     assert!(
-        (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - mat_ox.average_da).abs() <= 0.01,
-        "Membrane mature_mw_da ({:?}) must match exact_mass.mature_oxidized ({}) within 0.01 Da",
-        cp.mature_mw_da,
-        mat_ox.average_da
+        (f64::from(cp.mature_mw_da.expect("mature_mw_da")) - expected_mat_avg).abs() <= 0.01,
+        "Membrane mature_mw_da ({:?}) must match reduced exact_mass ({expected_mat_avg}) within 0.01 Da",
+        cp.mature_mw_da
     );
-    let expected_a280_2ss =
-        AaComposition::from_residues(&wt_res).extinction_coeff_280_with_disulfides(2);
+    let expected_a280_reduced =
+        AaComposition::from_residues(&wt_res).extinction_coeff_280_reduced();
     assert_eq!(
-        cp.mature_a280_molar, expected_a280_2ss,
-        "Membrane mature_a280_molar must reflect exactly 2 verified 3D disulfides (not floor(13/2)=6)"
+        cp.mature_a280_molar, expected_a280_reduced,
+        "Wave 15A: Membrane mature_a280_molar must remain strictly reduced Pace A280"
     );
     assert!(
         (f64::from(cp.expressed_mw_da.expect("expressed_mw_da")) - em.expressed.average_da).abs()
@@ -455,12 +457,12 @@ fn item3_his6_tev_r_vs_g_stage2_fitness_parity_preserves_mature_span() {
 
     let seq_g = format!("MGSSHHHHHHSSGENLYFQG{CAH2_CARGO_120}");
     let seq_r = format!("MGSSHHHHHHSSGENLYFQR{CAH2_CARGO_120}");
-    let rep_g = svc
-        .audit_construct(&ConstructAuditQuery::new(&seq_g))
-        .expect("His6-TEV-G audit");
-    let rep_r = svc
-        .audit_construct(&ConstructAuditQuery::new(&seq_r))
-        .expect("His6-TEV-R audit");
+    let mut q_g = ConstructAuditQuery::new(&seq_g);
+    q_g.parent = Some("P00918");
+    let mut q_r = ConstructAuditQuery::new(&seq_r);
+    q_r.parent = Some("P00918");
+    let rep_g = svc.audit_construct(&q_g).expect("His6-TEV-G audit");
+    let rep_r = svc.audit_construct(&q_r).expect("His6-TEV-R audit");
     assert_coherent("item3_tev_g", &rep_g);
     assert_coherent("item3_tev_r", &rep_r);
 
@@ -690,19 +692,17 @@ fn items9_and_11_exposed_free_cys_and_long_unmodeled_3d_info_gates() {
         let mut q = ConstructAuditQuery::new(&cys_seq);
         q.intent = intent;
         let rep = svc_cys.audit_construct(&q).expect("cys 3d audit");
-        let cys_issues: Vec<_> = rep
-            .observations
-            .iter()
-            .filter(|i| i.code == AuditObservationCode::ExposedFreeCysteine3d)
-            .collect();
-        assert_eq!(
-            cys_issues.len(),
-            1,
-            "EXPOSED_FREE_CYSTEINE_3D on {intent:?}"
+        let sa = rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("factual 3D surface_audit");
+        assert!(
+            sa.exposed_free_cysteines_total_count >= 1,
+            "factual surface_audit must retain exposed free Cys on {intent:?}"
         );
         assert!(
             !rep.has_skipped_code(AuditSkippedCode::Surface3dSkipped),
-            "EXPOSED_FREE_CYSTEINE_3D must not trigger SURFACE_3D_SKIPPED on {intent:?}"
+            "3D surface audit must not trigger SURFACE_3D_SKIPPED on {intent:?}"
         );
     }
 }

@@ -449,7 +449,6 @@ fn wave9_suite2_mixed_resolution_abstained_low_res_cys_partition_exact_conservat
         redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
             crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
         ),
-        physics_authority: crate::cys_partition::DisulfidePhysicsAuthority::AllExperimental,
     });
     assert_eq!(part.mature_cys_count, 6);
     assert_eq!(part.unmodeled_mature_cys_count, 1);

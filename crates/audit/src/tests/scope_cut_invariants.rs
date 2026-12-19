@@ -449,7 +449,6 @@ fn test_inv_w5b_coverage_detail_invariance_and_aligned_clade_gating() {
             aligned_span: Some(cspan(1, 59)),
             unaudited_segments: Vec::new(),
             tradeoff_signal: TradeoffConservationSignal::None,
-            has_confirmed_active_site_defect: false,
         },
     ];
     for outcome in &aligned_outcomes {
@@ -553,7 +552,6 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
         aligned_span: Some(cspan(18, 323)),
         unaudited_segments: Vec::new(),
         tradeoff_signal: rebased_sig,
-        has_confirmed_active_site_defect: true,
     };
     let ch_stub = ChainViabilityDto::new_stub(
         1,
@@ -594,7 +592,7 @@ fn test_internal_fitness_guards_core_deletion_and_zero_wire_violations() {
         &[core_del],
         FitnessAnchoringMode::ExplicitParent
     ));
-    assert!(has_high_confidence_core_deletion(
+    assert!(!has_high_confidence_core_deletion(
         &[core_del],
         FitnessAnchoringMode::Unanchored
     ));

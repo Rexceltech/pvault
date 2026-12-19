@@ -27,13 +27,13 @@ fn parse_seq(ascii: &[u8]) -> Vec<Residue> {
         .collect()
 }
 
-fn bpti_mature_a280(res: &[Residue], intent: ConstructCompartmentIntent, ss: u16) -> u32 {
-    let opts = CleavageEvalOptions {
-        proven_mature_disulfide_bonds: ss,
-        ..Default::default()
-    };
-    evaluate_cleavage_and_mature_profile_with_options(PolypeptideSlice::cropped(res), intent, opts)
-        .mature_a280_molar
+fn bpti_mature_a280(res: &[Residue], intent: ConstructCompartmentIntent) -> u32 {
+    evaluate_cleavage_and_mature_profile_with_options(
+        PolypeptideSlice::cropped(res),
+        intent,
+        CleavageEvalOptions::default(),
+    )
+    .mature_a280_molar
 }
 
 /// Golden Oracle `1D-05`, `1D-06`, `1D-07`: `ExPASy` `ProtParam` reference values on
@@ -82,17 +82,18 @@ fn expasy_protparam_golden_reference_oracles() {
     assert_eq!(bpti_comp.extinction_coeff_280_reduced(), 5960);
     assert!(bpti_comp.uv280_extinction() > bpti_comp.abs_280_1g_per_l_reduced());
 
-    // Verify compartment-aware extinction coefficient (`1D-06`, `INV-W1-REDOX-SSOT-1`)
+    // Verify strictly reduced Tier-1 extinction coefficient across all intents
+    // (`1D-06`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     assert_eq!(
-        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Secreted, 0),
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Secreted),
         5960
     );
     assert_eq!(
-        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Secreted, 3),
-        6335
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Membrane),
+        5960
     );
     assert_eq!(
-        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Cytosolic, 3),
+        bpti_mature_a280(&bpti_res, ConstructCompartmentIntent::Cytosolic),
         5960
     );
 

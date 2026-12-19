@@ -1254,13 +1254,10 @@ mod tests {
                 formula: "C378H629N105O118S".to_owned(),
             },
             mature_reduced: None,
-            mature_oxidized: None,
-            disulfide_bonds: 0,
             met1_excised_mono_da: Some(8428.5762),
             met1_excised_avg_da: Some(8433.6492),
             pyroglu_mono_da: None,
             pyroglu_avg_da: None,
-            interchain_disulfide_mass_note: None,
         };
 
         // 1. Sub-mDa precision survives MCP JSON float normalization verbatim.
