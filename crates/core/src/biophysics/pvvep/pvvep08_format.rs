@@ -720,7 +720,8 @@ fn validate_v8_info_gain_priors(
             }
             Ok(())
         }
-        Pvvep08FusionMode::FirstPrinciplesReliabilityV81 => {
+        Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+        | Pvvep08FusionMode::AdditiveBayesianPoeV82 => {
             if both_pos_zero {
                 return Ok(());
             }
@@ -732,7 +733,7 @@ fn validate_v8_info_gain_priors(
                 && evo_info_gain_nats <= PVVEP08_MAX_INFO_GAIN_NATS;
             if !valid_pair {
                 return Err(PvvepError::InvalidDimensions(
-                    "fusion_mode == 2 requires (s3d_info_gain_nats, evo_info_gain_nats) both +0.0 or both finite in (0.0, ln(20)]",
+                    "fusion_mode in {2, 3} requires (s3d_info_gain_nats, evo_info_gain_nats) both +0.0 or both finite in (0.0, ln(20)]",
                 ));
             }
             Ok(())

@@ -522,7 +522,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--evo-checkpoints", nargs="*", default=[])
     ap.add_argument("--out", required=True)
     ap.add_argument("--out-meta-json", default=None)
-    ap.add_argument("--fusion-mode", default="d3_eq", choices=("d3_eq", "d4_div_k1", "v81_fp", "v81-fp", "0", "1", "2"))
+    ap.add_argument(
+        "--fusion-mode",
+        default="d3_eq",
+        choices=("d3_eq", "d4_div_k1", "v81_fp", "v81-fp", "v82_poe", "v82-poe", "poe_f1", "0", "1", "2", "3"),
+    )
     ap.add_argument("--indel-phys-mode", default="c1_v721", choices=("c1_v721", "c2_fix_ins_bbvol_anmclos", "c1", "c2", "0", "1"))
     ap.add_argument("--s3d-info-gain-nats", type=float, default=0.0)
     ap.add_argument("--evo-info-gain-nats", type=float, default=0.0)

@@ -138,7 +138,8 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
     // Helper that mutates header bytes, recomputes header CRC32C, and checks rejection.
     let assert_hdr_mutation_rejected = |mutate: &dyn Fn(&mut RawPvvep08Header)| {
         let mut raw = buf.as_bytes().to_vec();
-        let mut hdr = *bytemuck::from_bytes::<RawPvvep08Header>(&raw[..PVVEP08_HEADER_BYTES]);
+        let mut hdr =
+            bytemuck::pod_read_unaligned::<RawPvvep08Header>(&raw[..PVVEP08_HEADER_BYTES]);
         mutate(&mut hdr);
         let pre = bytemuck::bytes_of(&hdr);
         hdr.header_crc32c = compute_pvvep08_header_crc32c(pre);
@@ -150,7 +151,7 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
         );
     };
 
-    assert_hdr_mutation_rejected(&|h| h.fusion_mode = 3);
+    assert_hdr_mutation_rejected(&|h| h.fusion_mode = 4);
     assert_hdr_mutation_rejected(&|h| h.evo_use_blosum_pca4_edge = 2);
     assert_hdr_mutation_rejected(&|h| h.config_pad[0] = 2);
     assert_hdr_mutation_rejected(&|h| h.config_pad[1] = 1);
@@ -167,7 +168,8 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
     let skip_end = s3d_cfg.payload_offset + s3d_cfg.member_stride_bytes;
     let pad_slot_off = skip_end - 4;
     bad_phys[pad_slot_off..pad_slot_off + 4].copy_from_slice(&1.0_f32.to_le_bytes());
-    let mut hdr = *bytemuck::from_bytes::<RawPvvep08Header>(&bad_phys[..PVVEP08_HEADER_BYTES]);
+    let mut hdr =
+        bytemuck::pod_read_unaligned::<RawPvvep08Header>(&bad_phys[..PVVEP08_HEADER_BYTES]);
     let payload = &bad_phys[PVVEP08_HEADER_BYTES..];
     hdr.payload_crc32c = crc32c::crc32c(payload);
     let mut sha = crate::sha256::Sha256Hasher::new();
@@ -1237,7 +1239,7 @@ fn test_pvvep08_v81_header_validation_and_fail_closed_info_gain_bounds() {
         );
     }
 
-    // Mode 2 must reject half-zero, -0.0, negative, NaN, Inf, > ln(20), and fusion_mode=3.
+    // Mode 2 must reject half-zero, -0.0, negative, NaN, Inf, > ln(20), and fusion_mode=4.
     let base_v81 = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
         fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
         seed: 813,
@@ -1264,7 +1266,7 @@ fn test_pvvep08_v81_header_validation_and_fail_closed_info_gain_bounds() {
             label,
         );
     }
-    mutate_and_reject(base_v81.as_bytes(), &|h| h.fusion_mode = 3, "mode=3");
+    mutate_and_reject(base_v81.as_bytes(), &|h| h.fusion_mode = 4, "mode=4");
     mutate_and_reject(base_v81.as_bytes(), &|h| h.reserved[179] = 1, "tail byte");
 }
 
@@ -1914,6 +1916,725 @@ fn test_pvvep08_v81_python_rust_golden_numerical_parity() {
             de_0_1: 0.761_882_398_8,
             de_4_7: 0.649_647_090_9,
             sigma: 0.360_493_622_0,
+        },
+    );
+}
+
+#[test]
+fn test_pvvep08_v82_header_wire_validation_and_fail_closed() {
+    use super::pvvep08_format::{
+        Pvvep08WeightsView, RawPvvep08Header, SyntheticPvvep08Spec, build_synthetic_pvvep08_buf,
+        compute_pvvep08_header_crc32c, validate_pvvep08_bytes,
+    };
+    use super::types::{PVVEP08_HEADER_BYTES, PVVEP08_MAX_INFO_GAIN_NATS, Pvvep08FusionMode};
+
+    assert_eq!(
+        Pvvep08FusionMode::from_u8(3),
+        Some(Pvvep08FusionMode::AdditiveBayesianPoeV82)
+    );
+    assert_eq!(Pvvep08FusionMode::from_u8(4), None);
+
+    // Valid mode 3 with locked PoE-F1 (+0.0, +0.0) and custom (0.50, 0.87) and (ln(20), ln(20))
+    for (s3d_ig, evo_ig) in [
+        (0.0_f32, 0.0_f32),
+        (0.50_f32, 0.87_f32),
+        (PVVEP08_MAX_INFO_GAIN_NATS, PVVEP08_MAX_INFO_GAIN_NATS),
+    ] {
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            s3d_info_gain_nats: s3d_ig,
+            evo_info_gain_nats: evo_ig,
+            seed: 821,
+            ..SyntheticPvvep08Spec::default()
+        });
+        let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("valid v8.2 binary");
+        assert_eq!(
+            view.config().fusion.fusion_mode,
+            Pvvep08FusionMode::AdditiveBayesianPoeV82
+        );
+        assert_eq!(
+            view.config().fusion.s3d_info_gain_nats.to_bits(),
+            s3d_ig.to_bits()
+        );
+        assert_eq!(
+            view.config().fusion.evo_info_gain_nats.to_bits(),
+            evo_ig.to_bits()
+        );
+    }
+
+    let mutate_and_reject = |base: &[u8], mutate: &dyn Fn(&mut RawPvvep08Header), label: &str| {
+        let mut raw = base.to_vec();
+        let mut hdr =
+            bytemuck::pod_read_unaligned::<RawPvvep08Header>(&raw[..PVVEP08_HEADER_BYTES]);
+        mutate(&mut hdr);
+        hdr.header_crc32c = compute_pvvep08_header_crc32c(bytemuck::bytes_of(&hdr));
+        raw[..PVVEP08_HEADER_BYTES].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let aligned = AlignedPvvepBuf::from_slice(&raw);
+        assert!(
+            validate_pvvep08_bytes(aligned.as_bytes()).is_err(),
+            "expected v8.2 rejection for {label}"
+        );
+    };
+
+    let base_v82 = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        seed: 822,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let over_ln20 = f32::from_bits(PVVEP08_MAX_INFO_GAIN_NATS.to_bits() + 1);
+    for (label, s3d_ig, evo_ig) in [
+        ("half-zero evo", 0.5_f32, 0.0_f32),
+        ("half-zero s3d", 0.0_f32, 0.5_f32),
+        ("neg-zero s3d", -0.0_f32, 0.0_f32),
+        ("neg-zero evo", 0.0_f32, -0.0_f32),
+        ("negative", -0.1_f32, 0.5_f32),
+        ("nan", f32::NAN, 0.5_f32),
+        ("inf", f32::INFINITY, 0.5_f32),
+        ("over ln20 s3d", over_ln20, 0.5_f32),
+        ("over ln20 evo", 0.5_f32, over_ln20),
+    ] {
+        mutate_and_reject(
+            base_v82.as_bytes(),
+            &|h| {
+                h.s3d_info_gain_nats = s3d_ig;
+                h.evo_info_gain_nats = evo_ig;
+            },
+            label,
+        );
+    }
+    mutate_and_reject(base_v82.as_bytes(), &|h| h.fusion_mode = 4, "mode=4");
+    mutate_and_reject(base_v82.as_bytes(), &|h| h.fusion_mode = 255, "mode=255");
+}
+
+struct V82ScenarioParams<'a> {
+    fusion_mode: super::types::Pvvep08FusionMode,
+    include_s3d: bool,
+    include_evo: bool,
+    modality: PvvepStructureModality,
+    plddt: Option<&'a [f32]>,
+    coord_mask: &'a [bool],
+    has_msa_col: &'a [bool],
+    tier_neff: f32,
+    shell_log1p_neff: [f32; NUM_PHYLO_SHELLS_V4],
+    tier_scalars: Option<&'a [f32]>,
+    s3d_info_gain_nats: f32,
+    evo_info_gain_nats: f32,
+}
+
+fn run_v82_scenario(
+    params: &V82ScenarioParams<'_>,
+) -> Result<super::pvvep08_fusion::Pvvep08FusedOutput, super::types::PvvepError> {
+    use super::pvvep08_format::Pvvep08FusionConfig;
+    use super::pvvep08_fusion::fuse_pvvep08_towers;
+    use crate::epistasis::Pvvep08IndelPhysMode;
+
+    let seq_len = params.coord_mask.len();
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from(i % 20).expect("mod 20 fits u8"))
+        .collect();
+    let (h3_base, he_base) = make_golden_v81_fields();
+    let h3: Vec<[f32; 20]> = (0..seq_len).map(|i| h3_base[i % h3_base.len()]).collect();
+    let he: Vec<[f32; 20]> = (0..seq_len).map(|i| he_base[i % he_base.len()]).collect();
+    let make_tower = |h: &[[f32; 20]]| {
+        use super::features::DualGraphTensors;
+        const K: usize = 2;
+        super::kernel_v2::Pvvep07TowerOutput {
+            seq_len,
+            k_neighbors: K,
+            h_i: h.to_vec(),
+            j_ij: vec![0.0_f32; seq_len * K * 400],
+            hopfield: None,
+            indel_hmm_logits: vec![[0.0_f32; 4]; seq_len],
+            ins_aa_logits: vec![[0.0_f32; 20]; seq_len],
+            graph: DualGraphTensors {
+                seq_len,
+                k_neighbors: K,
+                nbr_idx: vec![0u32; seq_len * K],
+                edge_mask: vec![false; seq_len * K],
+                has_3d_edge: vec![false; seq_len * K],
+                rev_edge_slot: vec![-1i16; seq_len * K],
+                apc_mi_val: vec![0.0_f32; seq_len * K],
+            },
+        }
+    };
+    let coords = make_helical_coords(seq_len);
+    // Single-AA conserved profile for fallback test (site i puts all 255 weight on AA 0 -> cons = 1.0)
+    let mut shell = vec![0u8; seq_len * 20];
+    for i in 0..seq_len {
+        shell[i * 20] = 255;
+    }
+    let cfg = Pvvep08FusionConfig {
+        fusion_mode: params.fusion_mode,
+        indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
+        s3d_potts_temp: 1.25_f32,
+        evo_potts_temp: 0.90_f32,
+        rms_eps: 1.0e-6_f32,
+        rms_min_scale: 1.0e-3_f32,
+        fusion_indel_phys3d_alpha: 0.0_f32,
+        s3d_info_gain_nats: params.s3d_info_gain_nats,
+        evo_info_gain_nats: params.evo_info_gain_nats,
+        ..Pvvep08FusionConfig::default()
+    };
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: params.include_s3d.then_some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: params.coord_mask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: params.plddt,
+            modality: params.modality,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: params.include_evo.then_some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [Some(&shell); NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: params.shell_log1p_neff,
+            tier_neff: params.tier_neff,
+            tier_scalars: params.tier_scalars,
+            has_msa_col: params.has_msa_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    let s3d_t = params.include_s3d.then(|| make_tower(&h3));
+    let evo_t = params.include_evo.then(|| make_tower(&he));
+    fuse_pvvep08_towers(s3d_t, evo_t, &wt_aa, &input, cfg)
+}
+
+fn make_v82_dual_tier_scalars() -> [f32; 32] {
+    [
+        0.9,
+        0.0,
+        0.0,
+        0.0,
+        0.1,
+        1.0,
+        0.1,
+        0.0,
+        0.8,
+        0.0,
+        0.1,
+        0.0,
+        0.5,
+        0.0,
+        1.0,
+        0.0,
+        0.5,
+        1.0,
+        0.1,
+        0.0,
+        0.6,
+        0.4,
+        0.2,
+        0.0,
+        0.6,
+        0.2,
+        0.1,
+        0.0,
+        0.5,
+        f32::NAN,
+        0.1,
+        0.0,
+    ]
+}
+
+#[test]
+fn test_pvvep08_v82_poe_dual_deep_shallow_and_gap_guard() {
+    use super::types::Pvvep08FusionMode;
+
+    let all_t = [true; 8];
+    let plddt_dual = [90.0_f32, 30.0, 35.0, 90.0, 90.0, 55.0, 70.0, 90.0];
+    let ts_dual = make_v82_dual_tier_scalars();
+
+    // Regimes 1, 2, 3 & 9 (gap_frac == 1.0 guard): Dual deep MSA
+    let out_deep = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&plddt_dual),
+        coord_mask: &all_t,
+        has_msa_col: &all_t,
+        tier_neff: 10_000.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&ts_dual),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 dual deep");
+    assert!(((out_deep.alpha_3d[0] + out_deep.beta_evo[0]) - 1.0_f32).abs() < 1e-6);
+    assert_eq!(out_deep.alpha_3d[1], 0.0_f32);
+    assert!((out_deep.beta_evo[1] - 0.25_f32).abs() < 2e-3);
+    assert_eq!(out_deep.alpha_3d[2], 0.0_f32);
+    assert!((out_deep.beta_evo[2] - 0.50_f32).abs() < 2e-3);
+    // Regime 9: gap_frac == 1.0 (site 3) & NaN div_rate (site 7) match div_rate == 1.0 (site 4)
+    assert_eq!(
+        out_deep.alpha_3d[3].to_bits(),
+        out_deep.alpha_3d[4].to_bits()
+    );
+    assert_eq!(
+        out_deep.beta_evo[3].to_bits(),
+        out_deep.beta_evo[4].to_bits()
+    );
+    assert_eq!(
+        out_deep.alpha_3d[7].to_bits(),
+        out_deep.alpha_3d[4].to_bits()
+    );
+    for i in 0..8 {
+        assert!(out_deep.alpha_3d[i] >= 0.0 && out_deep.beta_evo[i] >= 0.0);
+        assert!(out_deep.alpha_3d[i] + out_deep.beta_evo[i] <= 1.0 + 1e-6);
+    }
+
+    // Regime 4: Dual folded + shallow MSA (N_eff = 2 -> m_evo = 0.2, smooth, no blow-up)
+    let out_shallow = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::Experimental,
+        plddt: None,
+        coord_mask: &all_t,
+        has_msa_col: &all_t,
+        tier_neff: 2.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&ts_dual),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 shallow");
+    assert!(((out_shallow.alpha_3d[0] + out_shallow.beta_evo[0]) - 1.0_f32).abs() < 1e-6);
+    assert!((out_shallow.alpha_3d[0] - (1.0_f32 / 1.2_f32)).abs() < 1e-6);
+    assert!((out_shallow.beta_evo[0] - (0.2_f32 / 1.2_f32)).abs() < 1e-6);
+}
+
+#[test]
+fn test_pvvep08_v82_poe_orphan_3d_msa_and_non_overlapping() {
+    use super::types::Pvvep08FusionMode;
+
+    let all_t = [true; 8];
+    let all_f = [false; 8];
+    let plddt_dual = [90.0_f32, 30.0, 35.0, 90.0, 90.0, 55.0, 70.0, 90.0];
+    let ts_dual = make_v82_dual_tier_scalars();
+
+    // Regimes 5 & 6: Dual DeNovo orphan (N_eff = 0) and 3D-only MUST be 0-ULP bit-identical to v8.1!
+    for include_evo in [true, false] {
+        let mut p = V82ScenarioParams {
+            fusion_mode: Pvvep08FusionMode::FirstPrinciplesReliabilityV81,
+            include_s3d: true,
+            include_evo,
+            modality: PvvepStructureModality::AlphaFold,
+            plddt: Some(&plddt_dual),
+            coord_mask: &all_t,
+            has_msa_col: &all_f,
+            tier_neff: 0.0,
+            shell_log1p_neff: [0.0; 5],
+            tier_scalars: Some(&ts_dual),
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        };
+        let v81 = run_v82_scenario(&p).expect("v8.1 orphan/3d-only");
+        p.fusion_mode = Pvvep08FusionMode::AdditiveBayesianPoeV82;
+        let v82 = run_v82_scenario(&p).expect("v8.2 orphan/3d-only");
+        for i in 0..8 {
+            assert_eq!(v82.c_3d[i].to_bits(), v81.c_3d[i].to_bits());
+            assert_eq!(v82.m_evo[i].to_bits(), v81.m_evo[i].to_bits());
+            assert_eq!(v82.alpha_3d[i].to_bits(), v81.alpha_3d[i].to_bits());
+            assert_eq!(v82.beta_evo[i].to_bits(), v81.beta_evo[i].to_bits());
+        }
+        assert_eq!(
+            v82.sigma_fused_nats().to_bits(),
+            v81.sigma_fused_nats().to_bits()
+        );
+    }
+
+    // Regime 7: MSA-only deep & shallow (no blow-up, cons_site applied)
+    for (neff, exp_m) in [(200.0_f32, 200.0_f32 / 208.0_f32), (2.0_f32, 0.2_f32)] {
+        let msa_only = run_v82_scenario(&V82ScenarioParams {
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            include_s3d: false,
+            include_evo: true,
+            modality: PvvepStructureModality::None,
+            plddt: None,
+            coord_mask: &all_f,
+            has_msa_col: &all_t,
+            tier_neff: neff,
+            shell_log1p_neff: [0.0; 5],
+            tier_scalars: Some(&ts_dual),
+            s3d_info_gain_nats: 0.0,
+            evo_info_gain_nats: 0.0,
+        })
+        .expect("v8.2 msa-only");
+        assert!((msa_only.beta_evo[0] - exp_m).abs() < 1e-6);
+        assert!((msa_only.beta_evo[1] - exp_m * (1.0_f32 - 0.5_f32 * exp_m)).abs() < 1e-6);
+        assert!(msa_only.alpha_3d.iter().all(|&a| a == 0.0_f32));
+    }
+
+    // Regime 10: Non-overlapping 3D + MSA domains -> max_sum == 1.0 -> norm == 1.0 (NOT 0.5!)
+    let non_ov = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::Experimental,
+        plddt: None,
+        coord_mask: &[true, true, true, true, false, false, false, false],
+        has_msa_col: &[false, false, false, false, true, true, true, true],
+        tier_neff: 200.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&ts_dual),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 non-overlapping");
+    for i in 0..4 {
+        assert_eq!(non_ov.alpha_3d[i], 1.0_f32);
+        assert_eq!(non_ov.beta_evo[i], 0.0_f32);
+    }
+    assert!(
+        (non_ov.beta_evo[5] - (200.0 / 208.0) * (1.0 - 0.5 * (200.0 / 208.0) * 0.4)).abs() < 1e-6
+    );
+}
+
+#[test]
+fn test_pvvep08_v82_poe_idr_continuity_fallback_and_shape_guard() {
+    use super::types::{Pvvep08FusionMode, PvvepError};
+
+    let all_t = [true; 8];
+    let all_f = [false; 8];
+    // Regime 8: 100%-IDR orphan continuous across pLDDT=40, sigma finite, c_3d==0 at pLDDT<=40
+    let plddt_ramp = [0.0_f32, 30.0, 40.0, 40.1, 41.5, 55.0, 70.0, 90.0];
+    let ramp_out = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: false,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&plddt_ramp),
+        coord_mask: &all_t,
+        has_msa_col: &all_f,
+        tier_neff: 0.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: None,
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 ramp");
+    assert_eq!(ramp_out.c_3d[2], 0.0_f32);
+    assert!(ramp_out.c_3d[3] > 0.0_f32);
+    assert!((ramp_out.alpha_3d[2] - 0.05_f32).abs() < 1e-6);
+    assert!((ramp_out.alpha_3d[3] - 0.05_f32).abs() < 1e-6);
+    for i in 1..8 {
+        assert!(ramp_out.alpha_3d[i] >= ramp_out.alpha_3d[i - 1]);
+    }
+    let idr_all = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: false,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&[30.0_f32; 8]),
+        coord_mask: &all_t,
+        has_msa_col: &all_f,
+        tier_neff: 0.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: None,
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 100%-IDR");
+    assert!(idr_all.c_3d.iter().all(|&c| c == 0.0_f32));
+    assert!(idr_all.sigma_fused_nats().is_finite() && idr_all.sigma_fused_nats() > 1.0e-2);
+
+    // Regime 11: tier_scalars == None falls back to compute_v5_shell_conservation + shape guard
+    let fb_out = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::Experimental,
+        plddt: None,
+        coord_mask: &all_t,
+        has_msa_col: &all_t,
+        tier_neff: 200.0,
+        shell_log1p_neff: [2.0; 5],
+        tier_scalars: None,
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("v8.2 None fallback");
+    assert!(((fb_out.alpha_3d[0] + fb_out.beta_evo[0]) - 1.0_f32).abs() < 1e-6);
+
+    let bad_ts = [0.0_f32; 12];
+    let err = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::Experimental,
+        plddt: None,
+        coord_mask: &all_t,
+        has_msa_col: &all_t,
+        tier_neff: 200.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&bad_ts),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect_err("wrong tier_scalars len must fail closed");
+    assert!(matches!(
+        err,
+        PvvepError::FeatureShapeMismatch {
+            field: "evo_msa.tier_scalars",
+            actual: 12,
+            expected: 32,
+        }
+    ));
+}
+
+fn make_golden_v82_tier_scalars() -> [f32; 32] {
+    [
+        0.9,
+        0.0,
+        0.0,
+        0.0,
+        0.1,
+        1.0,
+        0.1,
+        0.0,
+        0.8,
+        0.0,
+        0.1,
+        0.0,
+        0.5,
+        0.2,
+        0.0,
+        0.0,
+        0.5,
+        0.0,
+        1.0,
+        0.0,
+        0.6,
+        0.4,
+        0.2,
+        0.0,
+        0.5,
+        0.1,
+        0.0,
+        0.0,
+        0.2,
+        f32::NAN,
+        0.1,
+        0.0,
+    ]
+}
+
+#[test]
+fn test_pvvep08_v82_python_rust_golden_case1_dual_poe_f1() {
+    use super::types::Pvvep08FusionMode;
+
+    // Shared verbatim with `test_v82_poe_fusion_parity.py::test_v82_python_rust_golden_numerical_parity`.
+    let ts1 = make_golden_v82_tier_scalars();
+    let cv1 = [true, true, true, true, true, true, true, false];
+    let hmc1 = [true, true, true, false, true, true, false, true];
+    let plddt1 = [90.0_f32, 30.0, 35.0, 40.0, 55.0, 70.0, 90.0, 90.0];
+
+    let out1 = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&plddt1),
+        coord_mask: &cv1,
+        has_msa_col: &hmc1,
+        tier_neff: 200.0,
+        shell_log1p_neff: [0.0, 1.0, 2.0, 0.5, 0.0],
+        tier_scalars: Some(&ts1),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("golden v8.2 case 1");
+    assert_v81_golden_case(
+        &out1,
+        &GoldenV81Expected {
+            c3: [1.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0],
+            me: [
+                0.961_538_4,
+                0.961_538_4,
+                0.961_538_4,
+                0.0,
+                0.961_538_4,
+                0.961_538_4,
+                0.0,
+                0.961_538_4,
+            ],
+            a3: [
+                0.509_804_0,
+                0.0,
+                0.0,
+                0.025_490_2,
+                0.132_352_9,
+                0.411_764_7,
+                0.509_804_0,
+                0.0,
+            ],
+            be: [
+                0.490_196_1,
+                0.254_524_9,
+                0.490_196_1,
+                0.0,
+                0.254_524_9,
+                0.395_927_6,
+                0.0,
+                0.254_524_9,
+            ],
+            de_0_1: 0.718_588_263_3,
+            de_4_7: 0.287_389_142_3,
+            sigma: 0.237_718_301_4,
+        },
+    );
+}
+
+#[test]
+fn test_pvvep08_v82_python_rust_golden_case2_dual_shallow_r174() {
+    use super::types::Pvvep08FusionMode;
+
+    let ts1 = make_golden_v82_tier_scalars();
+    let cv1 = [true, true, true, true, true, true, true, false];
+    let hmc1 = [true, true, true, false, true, true, false, true];
+    let plddt1 = [90.0_f32, 30.0, 35.0, 40.0, 55.0, 70.0, 90.0, 90.0];
+
+    let out2 = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&plddt1),
+        coord_mask: &cv1,
+        has_msa_col: &hmc1,
+        tier_neff: 2.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&ts1),
+        s3d_info_gain_nats: 0.50,
+        evo_info_gain_nats: 0.87,
+    })
+    .expect("golden v8.2 case 2");
+    assert_v81_golden_case(
+        &out2,
+        &GoldenV81Expected {
+            c3: [1.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 0.0],
+            me: [0.2, 0.2, 0.2, 0.0, 0.2, 0.2, 0.0, 0.2],
+            a3: [
+                0.741_839_8,
+                0.0,
+                0.0,
+                0.037_092_0,
+                0.333_827_9,
+                0.712_166_2,
+                0.741_839_8,
+                0.0,
+            ],
+            be: [
+                0.258_160_2,
+                0.232_344_2,
+                0.258_160_2,
+                0.0,
+                0.232_344_2,
+                0.247_833_8,
+                0.0,
+                0.232_344_2,
+            ],
+            de_0_1: 0.590_504_451_7,
+            de_4_7: 0.274_272_993_2,
+            sigma: 0.246_595_171_1,
+        },
+    );
+}
+
+#[test]
+fn test_pvvep08_v82_python_rust_golden_non_overlap_and_orphan() {
+    use super::types::Pvvep08FusionMode;
+
+    let ts1 = make_golden_v82_tier_scalars();
+    let cv1 = [true, true, true, true, true, true, true, false];
+
+    let out3 = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: true,
+        modality: PvvepStructureModality::Experimental,
+        plddt: None,
+        coord_mask: &[true, true, true, true, false, false, false, false],
+        has_msa_col: &[false, false, false, false, true, true, true, true],
+        tier_neff: 200.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: Some(&ts1),
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("golden v8.2 case 3");
+    assert_v81_golden_case(
+        &out3,
+        &GoldenV81Expected {
+            c3: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            me: [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.961_538_4,
+                0.961_538_4,
+                0.961_538_4,
+                0.961_538_4,
+            ],
+            a3: [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            be: [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.499_260_4,
+                0.776_627_2,
+                0.915_310_6,
+                0.499_260_4,
+            ],
+            de_0_1: 0.447_999_990_0,
+            de_4_7: 0.549_186_407_8,
+            sigma: 0.384_026_378_3,
+        },
+    );
+
+    let out4 = run_v82_scenario(&V82ScenarioParams {
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        include_s3d: true,
+        include_evo: false,
+        modality: PvvepStructureModality::AlphaFold,
+        plddt: Some(&[30.0_f32; 8]),
+        coord_mask: &cv1,
+        has_msa_col: &[false; 8],
+        tier_neff: 0.0,
+        shell_log1p_neff: [0.0; 5],
+        tier_scalars: None,
+        s3d_info_gain_nats: 0.0,
+        evo_info_gain_nats: 0.0,
+    })
+    .expect("golden v8.2 case 4");
+    assert_v81_golden_case(
+        &out4,
+        &GoldenV81Expected {
+            c3: [0.0; 8],
+            me: [0.0; 8],
+            a3: [0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0375, 0.0],
+            be: [0.0; 8],
+            de_0_1: 0.016_800_000_3,
+            de_4_7: 0.002_099_999_9,
+            sigma: 0.013_940_161_8,
         },
     );
 }

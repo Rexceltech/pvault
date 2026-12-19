@@ -78,15 +78,11 @@ class FusedTowerOutput:
 
 
 def sanitize_potts_temp(raw: float | None) -> float:
-    if raw is None:
-        return 1.0
-    v = float(raw)
-    return v if (math.isfinite(v) and v > 0.0) else 1.0
+    return v if (raw is not None and math.isfinite(v := float(raw)) and v > 0.0) else 1.0
 
 
 def sanitize_sqrt_site_weights_f64(
-    site_weights: npt.NDArray[np.float32] | npt.NDArray[np.float64],
-    seq_len: int,
+    site_weights: npt.NDArray[np.float32] | npt.NDArray[np.float64], seq_len: int
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     sw_raw = np.asarray(site_weights, dtype=np.float64)
     w = np.where(np.isfinite(sw_raw) & (sw_raw > 0.0), sw_raw, 0.0)
@@ -357,13 +353,11 @@ def eval_sqrtw_md_coupling_raw_nats_numpy(
 
 def compute_shannon_info_gain_site_numpy(cond_row: npt.NDArray[np.float32] | npt.NDArray[np.float64], temp: float) -> float:
     """Exact fp64 Shannon information gain `I = max(0, ln(20) - H(softmax(cond / T)))`."""
-    t_eff = sanitize_potts_temp(temp)
     row = np.asarray(cond_row, dtype=np.float64)
     if not bool(np.all(np.isfinite(row))):
         return 0.0
-    scaled = row / t_eff
-    m = float(np.max(scaled))
-    ex = np.exp(scaled - m)
+    scaled = row / sanitize_potts_temp(temp)
+    ex = np.exp(scaled - float(np.max(scaled)))
     z = float(np.sum(ex))
     if not (math.isfinite(z) and z > 0.0):
         return 0.0
@@ -382,32 +376,25 @@ def compute_n_eff_div_numpy(shell_log1p_neff: npt.NDArray[np.float32] | Sequence
     return n_eff_div if (math.isfinite(n_eff_div) and n_eff_div > 0.0) else 0.0
 
 
-def compute_d4_div_k1_laplace_factor_numpy(
-    shell_log1p_neff: npt.NDArray[np.float32] | Sequence[float],
-) -> float:
+def compute_d4_div_k1_laplace_factor_numpy(shell_log1p_neff: npt.NDArray[np.float32] | Sequence[float]) -> float:
     """Canonical Laplace `k = 1` molecular-clock coverage `N_eff_div / (N_eff_div + 1)`."""
     n_eff_div = compute_n_eff_div_numpy(shell_log1p_neff)
     return n_eff_div / (n_eff_div + 1.0) if n_eff_div > 0.0 else 0.0
 
 
 def _resolve_v81_s3d_site_state_numpy(
-    seq_len: int,
-    *,
-    coord_valid: npt.NDArray[np.bool_] | None,
-    structure_modality: StructureModality | int | None,
-    plddt: npt.NDArray[np.float32] | None,
+    seq_len: int, *, coord_valid: npt.NDArray[np.bool_] | None,
+    structure_modality: StructureModality | int | None, plddt: npt.NDArray[np.float32] | None,
 ) -> tuple[npt.NDArray[np.float32], list[float | None]]:
     if coord_valid is None or structure_modality is None:
-        raise ValueError("fusion_mode=2 (v81_fp) with s3d_out requires explicit coord_valid and structure_modality")
-    mod = StructureModality(int(structure_modality))
-    cv = np.asarray(coord_valid, dtype=np.bool_)
+        raise ValueError("fusion_mode in {2, 3} with s3d_out requires explicit coord_valid and structure_modality")
+    mod, cv = StructureModality(int(structure_modality)), np.asarray(coord_valid, dtype=np.bool_)
     c3 = np.zeros((seq_len,), dtype=np.float32)
     orphan_plddt: list[float | None] = [None] * seq_len
     if mod is StructureModality.NONE:
         return c3, orphan_plddt
     if mod is StructureModality.EXPERIMENTAL or plddt is None:
-        c3 = np.where(cv[:seq_len], np.float32(1.0), np.float32(0.0)).astype(np.float32)
-        return c3, orphan_plddt
+        return np.where(cv[:seq_len], np.float32(1.0), np.float32(0.0)).astype(np.float32), orphan_plddt
     p_arr = np.asarray(plddt, dtype=np.float32)
     for i in range(seq_len):
         if not bool(cv[i]):
@@ -419,9 +406,45 @@ def _resolve_v81_s3d_site_state_numpy(
     return c3, orphan_plddt
 
 
-def compute_convex_lop_weights_site_numpy(
-    c_3d: float, m_evo: float, info_3d: float, info_evo: float
-) -> tuple[float, float]:
+def _resolve_v82_site_conservation_numpy(
+    seq_len: int, *, has_msa_col: npt.NDArray[np.bool_] | None, tier_scalars: npt.NDArray[np.float32] | None,
+) -> npt.NDArray[np.float32]:
+    """Fail-closed per-site `cons_i in [0, 1]` from `tier_scalars [L, 4]` with `gap_frac < 1.0` guard."""
+    if tier_scalars is None:
+        raise ValueError("fusion_mode=3 (v82_poe) with evo_out requires explicit tier_scalars of shape (L, 4)")
+    ts = np.asarray(tier_scalars, dtype=np.float32)
+    if ts.ndim != 2 or ts.shape != (seq_len, 4):
+        raise ValueError(f"fusion_mode=3 (v82_poe) requires tier_scalars with shape ({seq_len}, 4), got {ts.shape}")
+    if has_msa_col is None or seq_len == 0:
+        return np.zeros((seq_len,), dtype=np.float32)
+    hmc = np.zeros((seq_len,), dtype=np.bool_)
+    hmc_in = np.asarray(has_msa_col, dtype=np.bool_)
+    hmc[: min(len(hmc_in), seq_len)] = hmc_in[: min(len(hmc_in), seq_len)]
+    div, gap = ts[:, 1], ts[:, 2]
+    ok = hmc & np.isfinite(div) & np.isfinite(gap) & (gap < np.float32(1.0))
+    d_clamped = np.clip(np.where(ok, div, np.float32(0.0)), np.float32(0.0), np.float32(1.0))
+    return np.where(ok, np.clip(np.float32(1.0) - d_clamped, np.float32(0.0), np.float32(1.0)), np.float32(0.0)).astype(np.float32)
+
+
+def _compute_v82_poe_weights_numpy(
+    c3: npt.NDArray[np.float32], m_evo: npt.NDArray[np.float32], cons: npt.NDArray[np.float32],
+    orphan_plddt: list[float | None] | None, w_evo_prior: float,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Exact mirror of Rust `pvvep08_fusion::compute_v82_poe_weights` (`INV-V82-POE-FUSION-1`)."""
+    c64 = np.where(np.isfinite(c3), np.clip(c3.astype(np.float64), 0.0, 1.0), 0.0)
+    m64 = np.where(np.isfinite(m_evo), np.clip(m_evo.astype(np.float64), 0.0, 1.0), 0.0)
+    norm = 1.0 / max(float(np.max(c64 + w_evo_prior * m64)) if len(c3) > 0 else 0.0, 1.0)
+    cons64 = np.where(np.isfinite(cons), np.clip(cons.astype(np.float64), 0.0, 1.0), 0.0)
+    cons_site = 1.0 - 0.5 * m64 * (1.0 - cons64)
+    c_eff = c64.copy()
+    if orphan_plddt is not None:
+        for i, p_orph in enumerate(orphan_plddt):
+            if m64[i] == 0.0 and p_orph is not None:
+                c_eff[i] = max(float(c64[i]), 0.05 * min(max(p_orph / 40.0, 0.1), 1.0))
+    return (norm * cons_site * c_eff).astype(np.float32), (norm * cons_site * w_evo_prior * m64).astype(np.float32)
+
+
+def compute_convex_lop_weights_site_numpy(c_3d: float, m_evo: float, info_3d: float, info_evo: float) -> tuple[float, float]:
     """Exact mirror of Rust `pvvep08_fusion::compute_convex_lop_weights_site`."""
     c = min(max(float(c_3d), 0.0), 1.0) if math.isfinite(float(c_3d)) else 0.0
     m = min(max(float(m_evo), 0.0), 1.0) if math.isfinite(float(m_evo)) else 0.0
@@ -431,11 +454,9 @@ def compute_convex_lop_weights_site_numpy(
     i3 = max(float(info_3d), 0.0) if math.isfinite(float(info_3d)) else 0.0
     ie = max(float(info_evo), 0.0) if math.isfinite(float(info_evo)) else 0.0
     u3, ue = c * i3, m * ie
-    denom = u3 + ue
-    if denom > 0.0:
+    if (denom := u3 + ue) > 0.0:
         return float(np.float32(cap * (u3 / denom))), float(np.float32(cap * (ue / denom)))
-    cm_sum = c + m
-    if cm_sum > 0.0:
+    if (cm_sum := c + m) > 0.0:
         return float(np.float32(cap * (c / cm_sum))), float(np.float32(cap * (m / cm_sum)))
     return 0.0, 0.0
 
@@ -459,51 +480,52 @@ def fuse_pvvep08_towers_numpy(
     coord_valid: npt.NDArray[np.bool_] | None = None,
     structure_modality: StructureModality | int | None = None,
     plddt: npt.NDArray[np.float32] | None = None,
+    tier_scalars: npt.NDArray[np.float32] | None = None,
 ) -> FusedTowerOutput:
-    """Exact 2-pass Convex LoP (`D3-eq`/`D4-div-k1`) or `v8.1` reliability fusion matching Rust `pvvep08_fusion`."""
+    """Exact 2-pass Convex LoP (`D3-eq`/`D4-div-k1`), `v8.1` reliability, or `v8.2` PoE fusion."""
     wt = np.asarray(wt_aa, dtype=np.int64)
     seq_len = len(wt)
     is_v81 = fusion_mode is FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81
+    is_v82 = fusion_mode is FusionMode.ADDITIVE_BAYESIAN_POE_V82
+    is_v81_or_v82 = is_v81 or is_v82
     orphan_plddt: list[float | None] | None = None
     if s3d_out is None:
         c3 = np.zeros((seq_len,), dtype=np.float32)
-    elif is_v81:
+    elif is_v81_or_v82:
         c3, orphan_plddt = _resolve_v81_s3d_site_state_numpy(
             seq_len, coord_valid=coord_valid, structure_modality=structure_modality, plddt=plddt
         )
     else:
         c3 = np.asarray(c_3d, dtype=np.float32)
 
+    v82_cons = (
+        _resolve_v82_site_conservation_numpy(seq_len, has_msa_col=has_msa_col, tier_scalars=tier_scalars)
+        if (is_v82 and evo_out is not None)
+        else np.zeros((seq_len,), dtype=np.float32)
+    )
+
     m_evo = np.zeros((seq_len,), dtype=np.float32)
     if evo_out is not None and has_msa_col is not None:
         hmc = np.asarray(has_msa_col, dtype=np.bool_)
         sh_arr = shell_log1p_neff if shell_log1p_neff is not None else (0.0,) * NUM_PHYLO_SHELLS_V4
         tn_f = float(tier_neff)
-        if is_v81:
+        if is_v81_or_v82:
             tn_clean = float(np.float32(tn_f)) if (math.isfinite(tn_f) and tn_f > 0.0) else 0.0
             n_eff_eff = max(tn_clean, compute_n_eff_div_numpy(sh_arr))
             if math.isfinite(n_eff_eff) and n_eff_eff > 0.0:
-                prot_factor = np.float32(n_eff_eff / (n_eff_eff + PVVEP08_V81_NEFF_RAMP_K))
-                m_evo = np.where(hmc, prot_factor, np.float32(0.0)).astype(np.float32)
+                m_evo = np.where(hmc, np.float32(n_eff_eff / (n_eff_eff + PVVEP08_V81_NEFF_RAMP_K)), np.float32(0.0)).astype(np.float32)
         elif math.isfinite(tn_f) and tn_f > 0.0:
-            prot_factor = (
-                np.float32(1.0)
-                if fusion_mode is FusionMode.EQUAL_CONVEX_LOP
-                else np.float32(compute_d4_div_k1_laplace_factor_numpy(sh_arr))
-            )
-            m_evo = np.where(hmc, prot_factor, np.float32(0.0)).astype(np.float32)
+            pf = np.float32(1.0) if fusion_mode is FusionMode.EQUAL_CONVEX_LOP else np.float32(compute_d4_div_k1_laplace_factor_numpy(sh_arr))
+            m_evo = np.where(hmc, pf, np.float32(0.0)).astype(np.float32)
 
-    s3d_cond_raw: npt.NDArray[np.float32] | None = None
-    if s3d_out is not None:
-        s3d_cond_raw, _ = compute_tower_cond_and_single_de_numpy(
-            s3d_out.h_i, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, wt
-        )
-    evo_cond_raw: npt.NDArray[np.float32] | None = None
-    if evo_out is not None:
-        evo_cond_raw, _ = compute_tower_cond_and_single_de_numpy(
+    s3d_cond_raw = compute_tower_cond_and_single_de_numpy(s3d_out.h_i, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, wt)[0] if s3d_out is not None else None
+    evo_cond_raw = (
+        compute_tower_cond_and_single_de_numpy(
             evo_out.h_i, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, wt,
             hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-        )
+        )[0]
+        if evo_out is not None else None
+    )
 
     t3, te = sanitize_potts_temp(s3d_potts_temp), sanitize_potts_temp(evo_potts_temp)
     w_evo_prior = (
@@ -511,41 +533,36 @@ def fuse_pvvep08_towers_numpy(
         if (math.isfinite(s3d_info_gain_nats) and math.isfinite(evo_info_gain_nats) and s3d_info_gain_nats > 0.0 and evo_info_gain_nats > 0.0)
         else 1.0
     )
-    alpha_3d = np.zeros((seq_len,), dtype=np.float32)
-    beta_evo = np.zeros((seq_len,), dtype=np.float32)
-    for i in range(seq_len):
-        ci, mi = float(c3[i]), float(m_evo[i])
-        if is_v81:
-            if mi > 0.0:
-                cap = max(ci, mi)
-                num_3d, num_evo = ci, w_evo_prior * mi
-                denom = num_3d + num_evo
-                a_i, b_i = float(np.float32(cap * (num_3d / denom))), float(np.float32(cap * (num_evo / denom)))
-            elif orphan_plddt is not None and (p_orph := orphan_plddt[i]) is not None:
-                floor_w = 0.05 * min(max(p_orph / 40.0, 0.1), 1.0)
-                a_i, b_i = float(np.float32(max(ci, floor_w))), 0.0
+    if is_v82:
+        alpha_3d, beta_evo = _compute_v82_poe_weights_numpy(c3, m_evo, v82_cons, orphan_plddt, w_evo_prior)
+    else:
+        alpha_3d, beta_evo = np.zeros((seq_len,), dtype=np.float32), np.zeros((seq_len,), dtype=np.float32)
+        for i in range(seq_len):
+            ci, mi = float(c3[i]), float(m_evo[i])
+            if is_v81:
+                if mi > 0.0:
+                    cap, num_evo = max(ci, mi), w_evo_prior * mi
+                    denom = ci + num_evo
+                    a_i, b_i = float(np.float32(cap * (ci / denom))), float(np.float32(cap * (num_evo / denom)))
+                elif orphan_plddt is not None and (p_orph := orphan_plddt[i]) is not None:
+                    a_i, b_i = float(np.float32(max(ci, 0.05 * min(max(p_orph / 40.0, 0.1), 1.0)))), 0.0
+                else:
+                    a_i, b_i = (float(np.float32(ci)), 0.0) if ci > 0.0 else (0.0, 0.0)
+            elif fusion_mode is FusionMode.EQUAL_CONVEX_LOP:
+                a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, 1.0 if ci > 0.0 else 0.0, 1.0 if mi > 0.0 else 0.0)
             else:
-                a_i, b_i = (float(np.float32(ci)), 0.0) if ci > 0.0 else (0.0, 0.0)
-        elif fusion_mode is FusionMode.EQUAL_CONVEX_LOP:
-            a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, 1.0 if ci > 0.0 else 0.0, 1.0 if mi > 0.0 else 0.0)
-        else:
-            i3 = compute_shannon_info_gain_site_numpy(s3d_cond_raw[i], t3) if (ci > 0.0 and s3d_cond_raw is not None) else 0.0
-            ie = compute_shannon_info_gain_site_numpy(evo_cond_raw[i], te) if (mi > 0.0 and evo_cond_raw is not None) else 0.0
-            a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, i3, ie)
-        alpha_3d[i], beta_evo[i] = np.float32(a_i), np.float32(b_i)
+                i3 = compute_shannon_info_gain_site_numpy(s3d_cond_raw[i], t3) if (ci > 0.0 and s3d_cond_raw is not None) else 0.0
+                ie = compute_shannon_info_gain_site_numpy(evo_cond_raw[i], te) if (mi > 0.0 and evo_cond_raw is not None) else 0.0
+                a_i, b_i = compute_convex_lop_weights_site_numpy(ci, mi, i3, ie)
+            alpha_3d[i], beta_evo[i] = np.float32(a_i), np.float32(b_i)
 
-    s3d_cond_w = (
-        compute_tower_cond_w_numpy(s3d_out.h_i, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, wt, alpha_3d)
-        if s3d_out is not None
-        else None
-    )
+    s3d_cond_w = compute_tower_cond_w_numpy(s3d_out.h_i, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, wt, alpha_3d) if s3d_out is not None else None
     evo_cond_w = (
         compute_tower_cond_w_numpy(
             evo_out.h_i, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, wt, beta_evo,
             hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
         )
-        if evo_out is not None
-        else None
+        if evo_out is not None else None
     )
 
     cond_fused_nats = np.zeros((seq_len, NUM_AA_CHANNELS), dtype=np.float64)
@@ -553,23 +570,16 @@ def fuse_pvvep08_towers_numpy(
         cond_fused_nats += s3d_cond_w / t3
     if evo_cond_w is not None:
         cond_fused_nats += evo_cond_w / te
+    valid_wt = (wt >= 0) & (wt < NUM_AA_CHANNELS)
+    safe_wt = np.where(valid_wt, wt, 0)
+    fused_single_de_nats = np.where(valid_wt[:, None], cond_fused_nats - cond_fused_nats[np.arange(seq_len), safe_wt][:, None], 0.0)
 
-    fused_single_de_nats = np.zeros((seq_len, NUM_AA_CHANNELS), dtype=np.float64)
-    for i in range(seq_len):
-        wi = int(wt[i])
-        if 0 <= wi < NUM_AA_CHANNELS:
-            fused_single_de_nats[i] = cond_fused_nats[i] - cond_fused_nats[i, wi]
-
-    cov_w = alpha_3d.astype(np.float64) + beta_evo.astype(np.float64) if is_v81 else np.maximum(c3.astype(np.float64), m_evo.astype(np.float64))
+    cov_w = alpha_3d.astype(np.float64) + beta_evo.astype(np.float64) if is_v81_or_v82 else np.maximum(c3.astype(np.float64), m_evo.astype(np.float64))
     centered = cond_fused_nats - cond_fused_nats.mean(axis=-1, keepdims=True)
     row_var = np.mean(centered * centered, axis=-1)
     w_sum = float(np.sum(np.where(cov_w > 0.0, cov_w, 0.0)))
     floor_rms = max(float(rms_min_scale), 1.0e-3)
-    if w_sum > 0.0:
-        w_var = float(np.sum(np.where(cov_w > 0.0, cov_w * row_var, 0.0))) / w_sum
-        sigma_fused_nats = max(math.sqrt(w_var + max(float(rms_eps), 0.0)), floor_rms)
-    else:
-        sigma_fused_nats = floor_rms
+    sigma_fused_nats = max(math.sqrt(float(np.sum(np.where(cov_w > 0.0, cov_w * row_var, 0.0))) / w_sum + max(float(rms_eps), 0.0)), floor_rms) if w_sum > 0.0 else floor_rms
 
     return FusedTowerOutput(
         seq_len=seq_len, fusion_mode=fusion_mode, c_3d=c3, m_evo=m_evo,

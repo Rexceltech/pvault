@@ -71,7 +71,7 @@ def parse_fusion_mode(raw: int | str | FusionMode) -> FusionMode:
     if isinstance(raw, FusionMode):
         return raw
     if isinstance(raw, int) and not isinstance(raw, bool):
-        if raw in (0, 1, 2):
+        if raw in (0, 1, 2, 3):
             return FusionMode(raw)
         raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw}")
     s = str(raw).strip().lower()
@@ -81,7 +81,9 @@ def parse_fusion_mode(raw: int | str | FusionMode) -> FusionMode:
         return FusionMode.SHANNON_DIV_K1_CONVEX_LOP
     if s in ("2", "v81_fp", "v81-fp", "v81", "first_principles_reliability_v81"):
         return FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81
-    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp)")
+    if s in ("3", "v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "additive_bayesian_poe_v82"):
+        return FusionMode.ADDITIVE_BAYESIAN_POE_V82
+    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp | v82_poe)")
 
 
 def parse_indel_phys_mode(raw: int | str | IndelPhysicsMode) -> tuple[int, IndelPhysicsMode]:
@@ -269,7 +271,7 @@ class Pvvep08Header:
         )
         if self.payload_bytes != expected_payload:
             raise ValueError(f"PVVEP08 payload_bytes mismatch: {self.payload_bytes} != {expected_payload}")
-        if self.fusion_mode not in (0, 1, 2):
+        if self.fusion_mode not in (0, 1, 2, 3):
             raise ValueError(f"Unsupported PVVEP08 fusion_mode: {self.fusion_mode}")
         s3d_ig_bits, evo_ig_bits = _f32_bits(self.s3d_info_gain_nats), _f32_bits(self.evo_info_gain_nats)
         both_pos_zero = s3d_ig_bits == 0 and evo_ig_bits == 0
@@ -288,7 +290,7 @@ class Pvvep08Header:
                 and 0.0 < evo_ig_f32 <= PVVEP08_MAX_INFO_GAIN_NATS
             ):
                 raise ValueError(
-                    f"PVVEP08 fusion_mode=2 requires info_gain priors both +0.0 or both finite in "
+                    f"PVVEP08 fusion_mode={self.fusion_mode} requires info_gain priors both +0.0 or both finite in "
                     f"(0.0, {PVVEP08_MAX_INFO_GAIN_NATS}], got ({self.s3d_info_gain_nats!r}, {self.evo_info_gain_nats!r})"
                 )
         if self.evo_use_blosum_pca4_edge not in (0, 1):

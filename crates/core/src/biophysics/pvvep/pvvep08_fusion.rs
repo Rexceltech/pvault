@@ -3,13 +3,14 @@
 //! (`pvault_core::biophysics::pvvep::pvvep08_fusion`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`).
 
 use super::fusion::{
-    Pvvep07DecomposedVariantScore, compute_s3d_c3d_site_weights, sanitize_potts_temp,
+    Pvvep07DecomposedVariantScore, compute_s3d_c3d_site_weights, compute_v5_shell_conservation,
+    sanitize_potts_temp,
 };
 use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::pvvep08_format::Pvvep08FusionConfig;
 use super::types::{
-    IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, Pvvep07ProteinInput,
-    Pvvep08FusionMode, PvvepError, PvvepStructureModality,
+    IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS,
+    Pvvep07ProteinInput, Pvvep08FusionMode, PvvepError, PvvepStructureModality,
 };
 use crate::epistasis::Pvvep08IndelPhysMode;
 
@@ -437,8 +438,8 @@ impl Pvvep08FusedOutput {
     /// Computes the canonical post-fusion cross-gene unit-RMS scale `σ_fused_nats(p)` over
     /// `cond_fused_nats` with `rms_eps` and `rms_min_scale` floor (strictly WT-`i`-free):
     /// - For `fusion_mode in {0, 1}`: weighted by `max(c_3d[i], m_evo[i])` (**0-ULP preserved**).
-    /// - For `fusion_mode == 2` (`v8.1`): weighted by `alpha_3d[i] + beta_evo[i]` so low-pLDDT
-    ///   orphan IDRs with active anti-annihilation weight never collapse to the `1e-3` floor.
+    /// - For `fusion_mode in {2, 3}` (`v8.1`, `v8.2`): weighted by `alpha_3d[i] + beta_evo[i]` so
+    ///   low-pLDDT orphan IDRs with active anti-annihilation weight never collapse to the `1e-3` floor.
     #[must_use]
     pub fn sigma_fused_nats(&self) -> f64 {
         let floor = f64::from(self.rms_min_scale).max(1.0e-3_f64);
@@ -446,6 +447,7 @@ impl Pvvep08FusedOutput {
         let use_active_weights = matches!(
             self.fusion_mode,
             Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+                | Pvvep08FusionMode::AdditiveBayesianPoeV82
         );
         let mut w_sum = 0.0_f64;
         let mut w_var_sum = 0.0_f64;
@@ -771,7 +773,8 @@ fn compute_v8_evo_coverage(
             }
             compute_d4_div_k1_laplace_factor(&msa.shell_log1p_neff) as f32
         }
-        Pvvep08FusionMode::FirstPrinciplesReliabilityV81 => {
+        Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+        | Pvvep08FusionMode::AdditiveBayesianPoeV82 => {
             let tier_clean = if msa.tier_neff.is_finite() && msa.tier_neff > 0.0_f32 {
                 f64::from(msa.tier_neff)
             } else {
@@ -801,11 +804,60 @@ struct V8FusionWeightCtx<'a> {
     fusion_cfg: Pvvep08FusionConfig,
     c_3d: &'a [f32],
     m_evo: &'a [f32],
+    cons: Option<&'a [f32]>,
     orphan_plddt: Option<&'a [Option<f32>]>,
     struct3d_cond_raw: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
     evo_cond_raw: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
     t3: f64,
     te: f64,
+}
+
+#[inline]
+fn v81_orphan_floor_f64(p_clean: f32) -> f64 {
+    PVVEP08_V81_ORPHAN_FLOOR_SCALE
+        * (f64::from(p_clean) / f64::from(PVVEP08_V81_PLDDT_MIN))
+            .clamp(PVVEP08_V81_ORPHAN_PLDDT_RATIO_MIN, 1.0_f64)
+}
+
+/// Canonical per-site conservation `cons_i in [0.0, 1.0]` for `v8.2` (`INV-V82-POE-FUSION-1`):
+/// reads `hom_div_rate` (`tier_scalars[4*i + 1]`) with a strict `gap_frac < 1.0` guard
+/// (`tier_scalars[4*i + 2]`) so 100%-gapped columns abstain (`cons_i = 0.0`), falling back to
+/// `compute_v5_shell_conservation` only when legacy/synthetic Rust callers pass `tier_scalars: None`.
+fn compute_v82_site_conservation(
+    seq_len: usize,
+    has_evo_tower: bool,
+    input: &Pvvep07ProteinInput<'_>,
+) -> Result<Vec<f32>, PvvepError> {
+    if !has_evo_tower {
+        return Ok(vec![0.0_f32; seq_len]);
+    }
+    let Some(msa) = input.evo_msa else {
+        return Ok(vec![0.0_f32; seq_len]);
+    };
+    let Some(sc) = msa.tier_scalars else {
+        return Ok(compute_v5_shell_conservation(
+            seq_len,
+            input.evo_msa.as_ref(),
+        ));
+    };
+    let expected = seq_len * NUM_TIER_SCALAR_CHANNELS;
+    if sc.len() != expected {
+        return Err(PvvepError::FeatureShapeMismatch {
+            field: "evo_msa.tier_scalars",
+            actual: sc.len(),
+            expected,
+        });
+    }
+    let mut cons = vec![0.0_f32; seq_len];
+    for (i, dst) in cons.iter_mut().enumerate().take(seq_len) {
+        let has_col = msa.has_msa_col.get(i).copied().unwrap_or(false);
+        let div_rate = sc[i * NUM_TIER_SCALAR_CHANNELS + 1];
+        let gap_frac = sc[i * NUM_TIER_SCALAR_CHANNELS + 2];
+        if has_col && div_rate.is_finite() && gap_frac.is_finite() && gap_frac < 1.0_f32 {
+            *dst = (1.0_f32 - div_rate.clamp(0.0_f32, 1.0_f32)).clamp(0.0_f32, 1.0_f32);
+        }
+    }
+    Ok(cons)
 }
 
 #[inline]
@@ -832,9 +884,7 @@ fn compute_v81_reliability_weights_site(
         let denom = num_3d + num_evo;
         (cap * (num_3d / denom), cap * (num_evo / denom))
     } else if let Some(p_clean) = orphan_plddt {
-        let floor = PVVEP08_V81_ORPHAN_FLOOR_SCALE
-            * (f64::from(p_clean) / f64::from(PVVEP08_V81_PLDDT_MIN))
-                .clamp(PVVEP08_V81_ORPHAN_PLDDT_RATIO_MIN, 1.0_f64);
+        let floor = v81_orphan_floor_f64(p_clean);
         (c.max(floor), 0.0_f64)
     } else if c > 0.0_f64 {
         (c, 0.0_f64)
@@ -848,10 +898,72 @@ fn compute_v81_reliability_weights_site(
     (a as f32, b as f32)
 }
 
-fn compute_v8_convex_lop_site_vectors(ctx: &V8FusionWeightCtx<'_>) -> (Vec<f32>, Vec<f32>) {
-    let seq_len = ctx.c_3d.len();
+/// Computes `v8.2` Additive Bayesian `PoE` per-site weights `(alpha_3d, beta_evo)` using `N2`
+/// sitewise-max-sum protein scaling, Bayesian-shrunk per-site conservation modulation, and the
+/// continuous `v8.1` orphan IDR floor (`INV-V82-POE-FUSION-1`).
+fn compute_v82_poe_weights(
+    c_3d: &[f32],
+    m_evo: &[f32],
+    cons: &[f32],
+    orphan_plddt: Option<&[Option<f32>]>,
+    w_evo_prior: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let seq_len = c_3d.len();
     let mut alpha_3d = vec![0.0_f32; seq_len];
     let mut beta_evo = vec![0.0_f32; seq_len];
+    let mut max_sum = 0.0_f64;
+    for i in 0..seq_len {
+        let c = if c_3d[i].is_finite() {
+            f64::from(c_3d[i]).clamp(0.0_f64, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        let m = if m_evo[i].is_finite() {
+            f64::from(m_evo[i]).clamp(0.0_f64, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        max_sum = max_sum.max(c + w_evo_prior * m);
+    }
+    let norm = 1.0_f64 / max_sum.max(1.0_f64);
+    for i in 0..seq_len {
+        let c = if c_3d[i].is_finite() {
+            f64::from(c_3d[i]).clamp(0.0_f64, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        let m = if m_evo[i].is_finite() {
+            f64::from(m_evo[i]).clamp(0.0_f64, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        let cons_raw = cons.get(i).copied().unwrap_or(0.0_f32);
+        let cons_i = if cons_raw.is_finite() {
+            f64::from(cons_raw).clamp(0.0_f64, 1.0_f64)
+        } else {
+            0.0_f64
+        };
+        let cons_site = 1.0_f64 - 0.5_f64 * m * (1.0_f64 - cons_i);
+        let c_eff = if m == 0.0_f64
+            && let Some(p_clean) = orphan_plddt.and_then(|sl| sl.get(i).copied()).flatten()
+        {
+            c.max(v81_orphan_floor_f64(p_clean))
+        } else {
+            c
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "v8.2 PoE weights (alpha, beta) satisfy 0.0 <= alpha + beta <= 1.0 and fit cleanly in f32"
+        )]
+        {
+            alpha_3d[i] = (norm * cons_site * c_eff) as f32;
+            beta_evo[i] = (norm * cons_site * w_evo_prior * m) as f32;
+        }
+    }
+    (alpha_3d, beta_evo)
+}
+
+fn compute_v8_convex_lop_site_vectors(ctx: &V8FusionWeightCtx<'_>) -> (Vec<f32>, Vec<f32>) {
     let w_evo_prior = if ctx.fusion_cfg.s3d_info_gain_nats.is_finite()
         && ctx.fusion_cfg.evo_info_gain_nats.is_finite()
         && ctx.fusion_cfg.s3d_info_gain_nats > 0.0_f32
@@ -861,16 +973,33 @@ fn compute_v8_convex_lop_site_vectors(ctx: &V8FusionWeightCtx<'_>) -> (Vec<f32>,
     } else {
         1.0_f64
     };
-    for i in 0..seq_len {
-        let c = f64::from(ctx.c_3d[i]);
-        let m = f64::from(ctx.m_evo[i]);
-        let (a_i, b_i) = match ctx.fusion_cfg.fusion_mode {
-            Pvvep08FusionMode::EqualConvexLop => {
+    let seq_len = ctx.c_3d.len();
+    match ctx.fusion_cfg.fusion_mode {
+        Pvvep08FusionMode::AdditiveBayesianPoeV82 => compute_v82_poe_weights(
+            ctx.c_3d,
+            ctx.m_evo,
+            ctx.cons.unwrap_or(&[]),
+            ctx.orphan_plddt,
+            w_evo_prior,
+        ),
+        Pvvep08FusionMode::EqualConvexLop => {
+            let mut alpha_3d = vec![0.0_f32; seq_len];
+            let mut beta_evo = vec![0.0_f32; seq_len];
+            for i in 0..seq_len {
+                let c = f64::from(ctx.c_3d[i]);
+                let m = f64::from(ctx.m_evo[i]);
                 let i3 = if c > 0.0_f64 { 1.0_f64 } else { 0.0_f64 };
                 let ie = if m > 0.0_f64 { 1.0_f64 } else { 0.0_f64 };
-                compute_convex_lop_weights_site(c, m, i3, ie)
+                (alpha_3d[i], beta_evo[i]) = compute_convex_lop_weights_site(c, m, i3, ie);
             }
-            Pvvep08FusionMode::ShannonDivK1ConvexLop => {
+            (alpha_3d, beta_evo)
+        }
+        Pvvep08FusionMode::ShannonDivK1ConvexLop => {
+            let mut alpha_3d = vec![0.0_f32; seq_len];
+            let mut beta_evo = vec![0.0_f32; seq_len];
+            for i in 0..seq_len {
+                let c = f64::from(ctx.c_3d[i]);
+                let m = f64::from(ctx.m_evo[i]);
                 let g3 = if c > 0.0_f64
                     && let Some(cond) = ctx.struct3d_cond_raw
                 {
@@ -885,22 +1014,71 @@ fn compute_v8_convex_lop_site_vectors(ctx: &V8FusionWeightCtx<'_>) -> (Vec<f32>,
                 } else {
                     0.0_f64
                 };
-                compute_convex_lop_weights_site(c, m, g3, ge)
+                (alpha_3d[i], beta_evo[i]) = compute_convex_lop_weights_site(c, m, g3, ge);
             }
-            Pvvep08FusionMode::FirstPrinciplesReliabilityV81 => {
+            (alpha_3d, beta_evo)
+        }
+        Pvvep08FusionMode::FirstPrinciplesReliabilityV81 => {
+            let mut alpha_3d = vec![0.0_f32; seq_len];
+            let mut beta_evo = vec![0.0_f32; seq_len];
+            for i in 0..seq_len {
+                let c = f64::from(ctx.c_3d[i]);
+                let m = f64::from(ctx.m_evo[i]);
                 let orph = ctx.orphan_plddt.and_then(|sl| sl.get(i).copied()).flatten();
-                compute_v81_reliability_weights_site(c, m, w_evo_prior, orph)
+                (alpha_3d[i], beta_evo[i]) =
+                    compute_v81_reliability_weights_site(c, m, w_evo_prior, orph);
             }
-        };
-        alpha_3d[i] = a_i;
-        beta_evo[i] = b_i;
+            (alpha_3d, beta_evo)
+        }
     }
-    (alpha_3d, beta_evo)
 }
 
-/// Executes 2-pass analytical Convex `LoP` (`D3-eq`, `D4-div-k1`) or `v8.1` first-principles
-/// reliability fusion and builds exact `f64` Pass-2 `sqrt(w_i w_j)` conditional logits
-/// (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`, `INV-V81-FP-RELIABILITY-FUSION-1`).
+fn combine_fused_cond_and_single_de(
+    seq_len: usize,
+    struct3d_cond_w: Option<&[[f64; NUM_AA_CHANNELS]]>,
+    evo_cond_w: Option<&[[f64; NUM_AA_CHANNELS]]>,
+    t3: f64,
+    te: f64,
+    wt_aa_u8: &[u8],
+) -> (Vec<[f64; NUM_AA_CHANNELS]>, Vec<[f64; NUM_AA_CHANNELS]>) {
+    let mut cond_fused_nats = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
+    if let Some(c3) = struct3d_cond_w {
+        for (dst, src) in cond_fused_nats.iter_mut().zip(c3) {
+            for a in 0..NUM_AA_CHANNELS {
+                dst[a] += src[a] / t3;
+            }
+        }
+    }
+    if let Some(ce) = evo_cond_w {
+        for (dst, src) in cond_fused_nats.iter_mut().zip(ce) {
+            for a in 0..NUM_AA_CHANNELS {
+                dst[a] += src[a] / te;
+            }
+        }
+    }
+    let mut fused_single_de_nats = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
+    for (i, (de_row, c_row)) in fused_single_de_nats
+        .iter_mut()
+        .zip(&cond_fused_nats)
+        .enumerate()
+        .take(seq_len)
+    {
+        let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wt_val = c_row[usize::from(wt_i)];
+        for a in 0..NUM_AA_CHANNELS {
+            de_row[a] = c_row[a] - wt_val;
+        }
+    }
+    (cond_fused_nats, fused_single_de_nats)
+}
+
+/// Executes 2-pass analytical Convex `LoP` (`D3-eq`, `D4-div-k1`), `v8.1` first-principles
+/// reliability, or `v8.2` additive Bayesian `PoE` fusion and builds exact `f64` Pass-2
+/// `sqrt(w_i w_j)` conditional logits (`INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`,
+/// `INV-V81-FP-RELIABILITY-FUSION-1`, `INV-V82-POE-FUSION-1`).
 pub fn fuse_pvvep08_towers(
     struct3d: Option<Pvvep07TowerOutput>,
     evo: Option<Pvvep07TowerOutput>,
@@ -918,12 +1096,22 @@ pub fn fuse_pvvep08_towers(
             };
             (c, None)
         }
-        Pvvep08FusionMode::FirstPrinciplesReliabilityV81 => {
+        Pvvep08FusionMode::FirstPrinciplesReliabilityV81
+        | Pvvep08FusionMode::AdditiveBayesianPoeV82 => {
             let st = compute_v81_s3d_site_state(seq_len, struct3d.is_some(), input);
             (st.c_3d, Some(st.orphan_plddt))
         }
     };
     let m_evo = compute_v8_evo_coverage(seq_len, evo.is_some(), input, fusion_cfg.fusion_mode);
+    let v82_cons = if fusion_cfg.fusion_mode == Pvvep08FusionMode::AdditiveBayesianPoeV82 {
+        Some(compute_v82_site_conservation(
+            seq_len,
+            evo.is_some(),
+            input,
+        )?)
+    } else {
+        None
+    };
 
     // Pass 1: unweighted conditional logits (retained for unattenuated single-tower decomposition)
     let struct3d_cond_raw = struct3d
@@ -940,6 +1128,7 @@ pub fn fuse_pvvep08_towers(
         fusion_cfg,
         c_3d: &c_3d,
         m_evo: &m_evo,
+        cons: v82_cons.as_deref(),
         orphan_plddt: orphan_plddt.as_deref(),
         struct3d_cond_raw: struct3d_cond_raw.as_deref(),
         evo_cond_raw: evo_cond_raw.as_deref(),
@@ -955,38 +1144,14 @@ pub fn fuse_pvvep08_towers(
         .as_ref()
         .map(|e| compute_pvvep08_tower_cond_w_f64(e, wt_aa_u8, &beta_evo));
 
-    let mut cond_fused_nats = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
-    if let Some(c3) = struct3d_cond_w.as_deref() {
-        for (dst, src) in cond_fused_nats.iter_mut().zip(c3) {
-            for a in 0..NUM_AA_CHANNELS {
-                dst[a] += src[a] / t3;
-            }
-        }
-    }
-    if let Some(ce) = evo_cond_w.as_deref() {
-        for (dst, src) in cond_fused_nats.iter_mut().zip(ce) {
-            for a in 0..NUM_AA_CHANNELS {
-                dst[a] += src[a] / te;
-            }
-        }
-    }
-
-    let mut fused_single_de_nats = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
-    for (i, (de_row, c_row)) in fused_single_de_nats
-        .iter_mut()
-        .zip(&cond_fused_nats)
-        .enumerate()
-        .take(seq_len)
-    {
-        let wt_i = wt_aa_u8.get(i).copied().unwrap_or(20);
-        if usize::from(wt_i) >= NUM_AA_CHANNELS {
-            continue;
-        }
-        let wt_val = c_row[usize::from(wt_i)];
-        for a in 0..NUM_AA_CHANNELS {
-            de_row[a] = c_row[a] - wt_val;
-        }
-    }
+    let (cond_fused_nats, fused_single_de_nats) = combine_fused_cond_and_single_de(
+        seq_len,
+        struct3d_cond_w.as_deref(),
+        evo_cond_w.as_deref(),
+        t3,
+        te,
+        wt_aa_u8,
+    );
 
     Ok(Pvvep08FusedOutput {
         seq_len,

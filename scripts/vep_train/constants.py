@@ -283,11 +283,12 @@ PVVEP08_DIV_SHELL_WEIGHTS: tuple[float, ...] = (0.05, 0.20, 0.40, 0.60, 0.80)
 
 
 class Pvvep08FusionMode(IntEnum):
-    """Closed analytical Convex LoP / v8.1 first-principles reliability fusion mode."""
+    """Closed analytical Convex LoP / v8.1 reliability / v8.2 additive Bayesian PoE fusion mode."""
 
     EQUAL_CONVEX_LOP = 0  # D3-eq
     SHANNON_DIV_K1_CONVEX_LOP = 1  # D4-div-k1
     FIRST_PRINCIPLES_RELIABILITY_V81 = 2  # v8.1-fp
+    ADDITIVE_BAYESIAN_POE_V82 = 3  # v8.2-poe
 
 
 # Hardcoded 20 x 4 orthonormal BLOSUM62 PCA-4 eigenvector matrix U (`INV-V80-EVOV6-CLEAN-218D-PCA4-4`).

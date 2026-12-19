@@ -426,8 +426,10 @@ pub const BLOSUM62_PCA4_U: [[f64; PVVEP08_EVO_BLOSUM_PCA4_RANK]; NUM_AA_CHANNELS
     ], // Y
 ];
 
-/// Closed analytical Convex `LoP` / first-principles reliability fusion rule discriminant for `PVVEP08`
-/// (`INV-PVVEP08-ZERO-OOF-SCALARS-1`, `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`, `INV-V81-FP-RELIABILITY-FUSION-1`).
+/// Closed analytical Convex `LoP` / first-principles reliability / additive Bayesian `PoE` fusion
+/// rule discriminant for `PVVEP08` (`INV-PVVEP08-ZERO-OOF-SCALARS-1`,
+/// `INV-V80-CONVEX-LOP-SQRTW-HAMILTONIAN-5`, `INV-V81-FP-RELIABILITY-FUSION-1`,
+/// `INV-V82-POE-FUSION-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pvvep08FusionMode {
@@ -439,6 +441,10 @@ pub enum Pvvep08FusionMode {
     /// `v8.1-fp`: First-principles pLDDT `[40, 70]` + `N_eff / (N_eff + 8)` reliability fusion
     /// with optional unsupervised tower information-gain prior ratio and continuous orphan IDR floor.
     FirstPrinciplesReliabilityV81 = 2,
+    /// `v8.2-poe`: Additive Bayesian Product-of-Experts (`PoE`) fusion with `N2` sitewise-max-sum
+    /// protein scaling, Bayesian-shrunk per-site conservation modulation (`gap_frac < 1.0` guard),
+    /// and continuous `v8.1` orphan IDR floor.
+    AdditiveBayesianPoeV82 = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Pvvep08FusionMode>() == 1);
@@ -453,6 +459,7 @@ impl Pvvep08FusionMode {
             0 => Some(Self::EqualConvexLop),
             1 => Some(Self::ShannonDivK1ConvexLop),
             2 => Some(Self::FirstPrinciplesReliabilityV81),
+            3 => Some(Self::AdditiveBayesianPoeV82),
             _ => None,
         }
     }

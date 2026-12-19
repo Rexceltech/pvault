@@ -925,8 +925,8 @@ def build_synthetic_evo_v6_sample(cfg_dict: dict[str, Any], *, seed: int = 2028)
 def _parse_pvvep08_fusion_mode(raw: int | str | Pvvep08FusionMode) -> int:
     if isinstance(raw, Pvvep08FusionMode):
         return int(raw)
-    if isinstance(raw, int):
-        if raw in (0, 1, 2):
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw in (0, 1, 2, 3):
             return raw
         raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw}")
     s = str(raw).strip().lower()
@@ -936,7 +936,11 @@ def _parse_pvvep08_fusion_mode(raw: int | str | Pvvep08FusionMode) -> int:
         return int(Pvvep08FusionMode.SHANNON_DIV_K1_CONVEX_LOP)
     if s in ("2", "v81_fp", "v81-fp", "v81", "first_principles_reliability_v81"):
         return int(Pvvep08FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81)
-    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp)")
+    if s in ("3", "v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "additive_bayesian_poe_v82"):
+        return int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82)
+    raise ValueError(
+        f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp | v82_poe)"
+    )
 
 
 def _verify_pvvep08_parity(
@@ -1077,6 +1081,8 @@ def export_pvvep08_binary(
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
     evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
+    s3d_info_gain_nats: float = 0.0,
+    evo_info_gain_nats: float = 0.0,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
@@ -1331,17 +1337,24 @@ def export_pvvep08_binary(
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
         s3d_potts_temp=float(s3d_potts_temp),
         evo_potts_temp=float(evo_potts_temp),
+        s3d_info_gain_nats=float(s3d_info_gain_nats),
+        evo_info_gain_nats=float(evo_info_gain_nats),
     )
 
+    header_bytes = hdr.pack()
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
-    with tmp_p.open("wb") as f:
-        f.write(hdr.pack())
-        f.write(payload_bytes)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_p, out_p)
+    tmp_p = out_p.with_name(f".tmp_{out_p.name}.{os.getpid()}")
+    try:
+        with tmp_p.open("wb") as f:
+            f.write(header_bytes)
+            f.write(payload_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_p, out_p)
+    except BaseException:
+        tmp_p.unlink(missing_ok=True)
+        raise
 
     parity: dict[str, Any] = {}
     if auto_synthetic_verify or verify_struct3d_samples or verify_evo_samples:

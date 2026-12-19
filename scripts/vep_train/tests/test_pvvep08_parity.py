@@ -705,6 +705,64 @@ class TestPvvep08Parity(unittest.TestCase):
         diff = float(np.max(np.abs(score_nz[sample_nz.accession][0] - score_z[sample_nz.accession][0])))
         self.assertGreater(diff, 1e-5, "_score_evo_v2_samples_with_rms_and_pm07 dropped blosum_pca4_edge")
 
+    def test_pvvep08_v82_header_prewrite_validation_and_fusion(self) -> None:
+        torch.manual_seed(8282)
+        s3d_cfg = Struct3dTowerV4Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=8, partner_k_neighbors=4)
+        s3d_m = Struct3dTowerV4(s3d_cfg).eval()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ckpt = root / "s3d.pt"
+            torch.save({"model_arch": STRUCT3D_V4_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()}, ckpt)
+            out_ok = root / "v82_poe.pvvep"
+            meta = export_pvvep08_binary(
+                struct3d_checkpoints=[ckpt],
+                out_path=out_ok,
+                fusion_mode="v82_poe",
+                auto_synthetic_verify=False,
+            )
+            self.assertEqual(meta["fusion_mode"], "ADDITIVE_BAYESIAN_POE_V82")
+            orig_bytes = out_ok.read_bytes()
+            with MmapPvvep08Model(out_ok) as mm:
+                self.assertEqual(mm.header.fusion_mode, int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82))
+
+            # Invalid info_gain_nats must fail closed BEFORE overwriting out_ok!
+            for bad_mode, ig3, ige in (
+                ("v82_poe", 0.5, 0.0),
+                ("v82_poe", -0.0, 0.0),
+                ("d3_eq", 0.5, 0.87),
+            ):
+                with self.assertRaises(ValueError):
+                    export_pvvep08_binary(
+                        struct3d_checkpoints=[ckpt],
+                        out_path=out_ok,
+                        fusion_mode=bad_mode,
+                        s3d_info_gain_nats=ig3,
+                        evo_info_gain_nats=ige,
+                        auto_synthetic_verify=False,
+                    )
+                self.assertEqual(out_ok.read_bytes(), orig_bytes)
+
+        # Verify legacy numpy_pvvep08_fuse_towers mode 3 fail-closed tier_scalars + gap_frac == 1.0 guard
+        seq_len, k = 6, 2
+        wt = np.arange(seq_len, dtype=np.int64)
+        zeros_j = np.zeros((seq_len, k, NUM_AA_CHANNELS, NUM_AA_CHANNELS), dtype=np.float32)
+        h = np.ones((seq_len, NUM_AA_CHANNELS), dtype=np.float32) * 0.25
+        td_out = {"h_i": h, "j_ij": zeros_j, "nbr_idx": np.zeros((seq_len, k), dtype=np.int32), "edge_mask": np.zeros((seq_len, k), dtype=np.bool_)}
+        all_t = np.ones((seq_len,), dtype=np.bool_)
+        with self.assertRaises(ValueError):
+            numpy_pvvep08_fuse_towers(
+                s3d_out=td_out, evo_out=td_out, wt_aa=wt, c_3d=np.ones((seq_len,), dtype=np.float32),
+                has_msa_col=all_t, tier_neff=200.0, fusion_mode=int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82),
+                coord_valid=all_t, structure_modality=1, tier_scalars=None,
+            )
+        ts = np.array([[0.5, 0.0, 1.0, 0.0], [0.5, 1.0, 0.1, 0.0]] + [[0.5, 0.0, 0.0, 0.0]] * 4, dtype=np.float32)
+        fused = numpy_pvvep08_fuse_towers(
+            s3d_out=td_out, evo_out=td_out, wt_aa=wt, c_3d=np.ones((seq_len,), dtype=np.float32),
+            has_msa_col=all_t, tier_neff=200.0, fusion_mode=int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82),
+            coord_valid=all_t, structure_modality=1, tier_scalars=ts,
+        )
+        self.assertEqual(float(fused["beta_evo"][0]), float(fused["beta_evo"][1]))
+
 
 if __name__ == "__main__":
     unittest.main()
