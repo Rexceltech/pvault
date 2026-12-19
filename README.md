@@ -1,5 +1,7 @@
 # `pvault` — Zero-Copy Referential Proteome & 3D Structure Engine
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25201269.svg)](https://doi.org/10.5281/zenodo.25201269)
+
 `pvault` is a pure-Rust, zero-copy referential compression, indexing, structural homology, and CPU-native neural variant-effect/topology engine for massive protein sequence clusters (`.pvault`) and 3D macromolecular conformational ensembles (`.p3d`).
 
 - **Hosted Workbench, REST API & Remote MCP**: Try the hosted instance backed by pre-indexed UniRef30, Pfam, Swiss-Prot, and 3D structure corpora at **[pvault.rexceltech.com](https://pvault.rexceltech.com)**.
@@ -166,15 +168,16 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 - See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CLA.md`](CLA.md) for local build, test, and pull-request guidelines.
 - See [`SECURITY.md`](SECURITY.md) for responsible vulnerability disclosure.
 - See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
-- See [`NOTICE.md`](NOTICE.md) for software and biological dataset licensing attributions, and [`CITATION.cff`](CITATION.cff) for software citation metadata.
+- See [`NOTICE.md`](NOTICE.md) for software and biological dataset licensing attributions, and [`CITATION.cff`](CITATION.cff) for software citation metadata (Zenodo Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269); `v0.1.0` Version DOI [`10.5281/zenodo.25425692`](https://doi.org/10.5281/zenodo.25425692)).
 
 ```bibtex
 @software{heffern_2026_pvault,
   author       = {Heffern, Graham and Joseph, Soumya},
   title        = {{pvault: Zero-Copy Referential Proteome \& 3D Structure Engine}},
   year         = 2026,
-  publisher    = {RexCelTech},
+  publisher    = {Zenodo},
   version      = {0.1.0},
-  url          = {https://github.com/Rexceltech/pvault}
+  doi          = {10.5281/zenodo.25201269},
+  url          = {https://doi.org/10.5281/zenodo.25201269}
 }
 ```

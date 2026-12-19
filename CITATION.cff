@@ -20,6 +20,14 @@ authors:
     orcid: "https://orcid.org/0000-0002-0487-1378"
 repository-code: "https://github.com/Rexceltech/pvault"
 url: "https://github.com/Rexceltech/pvault"
+doi: "10.5281/zenodo.25201269"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25201269"
+    description: "Zenodo Concept DOI (resolves to the latest release of pvault)"
+  - type: doi
+    value: "10.5281/zenodo.25425692"
+    description: "Zenodo Version DOI for pvault v0.1.0"
 license: AGPL-3.0-or-later
 version: "0.1.0"
 date-released: "2026-12-19"

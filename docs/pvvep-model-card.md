@@ -122,3 +122,7 @@ pvault score-dms \
 ```
 
 For full training, distillation, and binary export instructions, see [`scripts/vep_train/README.md`](../scripts/vep_train/README.md).
+
+## 7. Citation
+
+If you use `pvault` or `pvault-VEP` (`PVVEP08`) in academic research or benchmarks, please cite the archived Zenodo software record (Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269); `v0.1.0` Version DOI [`10.5281/zenodo.25425692`](https://doi.org/10.5281/zenodo.25425692); see [`CITATION.cff`](../CITATION.cff)).
