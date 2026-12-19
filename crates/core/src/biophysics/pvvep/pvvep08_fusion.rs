@@ -420,6 +420,39 @@ fn compute_sigma_fused_nats(p: &SigmaFusedParams<'_>) -> f64 {
     }
 }
 
+#[derive(Copy, Clone, Default)]
+struct V8TowerMasks<'a> {
+    struct3d_active_mask: Option<&'a [bool]>,
+    msa_active_mask: Option<&'a [bool]>,
+}
+
+impl V8TowerMasks<'_> {
+    const UNMASKED: Self = Self {
+        struct3d_active_mask: None,
+        msa_active_mask: None,
+    };
+
+    #[inline]
+    fn s3d_allows(self, pos: usize) -> bool {
+        self.struct3d_active_mask
+            .is_none_or(|m| m.get(pos).copied().unwrap_or(false))
+    }
+
+    #[inline]
+    fn msa_allows(self, pos: usize) -> bool {
+        self.msa_active_mask
+            .is_none_or(|m| m.get(pos).copied().unwrap_or(false))
+    }
+}
+
+#[inline]
+fn site_weight_positive(weights: &[f32], pos: usize) -> bool {
+    weights
+        .get(pos)
+        .copied()
+        .is_some_and(|w| w.is_finite() && w > 0.0_f32)
+}
+
 impl Pvvep08FusedOutput {
     /// Returns the canonical post-fusion cross-gene unit-RMS scale `σ_fused_nats(p)` over
     /// `cond_fused_nats` weighted by active `alpha_3d[i] + beta_evo[i]` with `rms_eps` and
@@ -469,68 +502,205 @@ impl Pvvep08FusedOutput {
         if dedup.is_empty() {
             return 0.0_f64;
         }
-        let (indep_nats, epi_nats) = self.eval_fused_indep_and_epi_nats(wt_aa_u8, &dedup);
+        let (indep_nats, epi_nats) =
+            self.eval_fused_indep_and_epi_nats_with_masks(wt_aa_u8, &dedup, V8TowerMasks::UNMASKED);
         indep_nats + epi_nats
     }
 
-    fn eval_fused_indep_and_epi_nats(&self, wt_aa_u8: &[u8], dedup: &[(usize, u8)]) -> (f64, f64) {
-        let t3 = sanitize_potts_temp(self.s3d_potts_temp);
-        let te = sanitize_potts_temp(self.evo_potts_temp);
+    #[inline]
+    fn is_fused_s3d_active(&self, pos: usize, masks: V8TowerMasks<'_>) -> bool {
+        self.struct3d.is_some()
+            && site_weight_positive(&self.alpha_3d, pos)
+            && masks.s3d_allows(pos)
+    }
+
+    #[inline]
+    fn is_fused_evo_active(&self, pos: usize, masks: V8TowerMasks<'_>) -> bool {
+        self.evo.is_some() && site_weight_positive(&self.beta_evo, pos) && masks.msa_allows(pos)
+    }
+
+    fn eval_fused_indep_nats_with_masks(
+        &self,
+        wt_aa_u8: &[u8],
+        dedup: &[(usize, u8)],
+        masks: V8TowerMasks<'_>,
+        t3: f64,
+        te: f64,
+    ) -> f64 {
         let same_wt = self.cached_wt_aa.as_slice() == wt_aa_u8;
+        let mut owned_s3d_cond: Option<Vec<[f64; NUM_AA_CHANNELS]>> = None;
+        let mut owned_evo_cond: Option<Vec<[f64; NUM_AA_CHANNELS]>> = None;
 
-        let indep_nats: f64 = if same_wt {
-            dedup
-                .iter()
-                .map(|&(pos, aa)| self.fused_single_de_nats[pos][usize::from(aa)])
-                .sum()
-        } else {
-            let mut acc = 0.0_f64;
-            if let Some(s3d) = &self.struct3d {
-                let cond_w = compute_pvvep08_tower_cond_w_f64(s3d, wt_aa_u8, &self.alpha_3d);
-                for &(pos, aa) in dedup {
-                    acc += (cond_w[pos][usize::from(aa)] - cond_w[pos][usize::from(wt_aa_u8[pos])])
-                        / t3;
-                }
+        let mut acc = 0.0_f64;
+        for &(pos, aa) in dedup {
+            let s3d_has_w = self.struct3d.is_some() && site_weight_positive(&self.alpha_3d, pos);
+            let evo_has_w = self.evo.is_some() && site_weight_positive(&self.beta_evo, pos);
+            let s3d_active = s3d_has_w && masks.s3d_allows(pos);
+            let evo_active = evo_has_w && masks.msa_allows(pos);
+            if !s3d_active && !evo_active {
+                continue;
             }
-            if let Some(evo) = &self.evo {
-                let cond_w = compute_pvvep08_tower_cond_w_f64(evo, wt_aa_u8, &self.beta_evo);
-                for &(pos, aa) in dedup {
-                    acc += (cond_w[pos][usize::from(aa)] - cond_w[pos][usize::from(wt_aa_u8[pos])])
-                        / te;
-                }
+            let s3d_masked_out = s3d_has_w && !s3d_active;
+            let evo_masked_out = evo_has_w && !evo_active;
+            if same_wt && !s3d_masked_out && !evo_masked_out {
+                acc += self.fused_single_de_nats[pos][usize::from(aa)];
+                continue;
             }
-            acc
-        };
-
-        let mut epi_nats = 0.0_f64;
-        if dedup.len() >= 2 {
-            if let Some(s3d) = &self.struct3d {
-                epi_nats +=
-                    eval_sqrtw_mm_epistasis_raw_nats_f64(s3d, &self.alpha_3d, wt_aa_u8, dedup) / t3;
+            let wt_idx = usize::from(wt_aa_u8[pos]);
+            let aa_idx = usize::from(aa);
+            if s3d_active && let Some(s3d) = &self.struct3d {
+                let cond = if same_wt && let Some(cached) = self.struct3d_cond_w.as_deref() {
+                    cached
+                } else {
+                    owned_s3d_cond.get_or_insert_with(|| {
+                        compute_pvvep08_tower_cond_w_f64(s3d, wt_aa_u8, &self.alpha_3d)
+                    })
+                };
+                acc += (cond[pos][aa_idx] - cond[pos][wt_idx]) / t3;
             }
-            if let Some(evo) = &self.evo {
-                epi_nats +=
-                    eval_sqrtw_mm_epistasis_raw_nats_f64(evo, &self.beta_evo, wt_aa_u8, dedup) / te;
+            if evo_active && let Some(evo) = &self.evo {
+                let cond = if same_wt && let Some(cached) = self.evo_cond_w.as_deref() {
+                    cached
+                } else {
+                    owned_evo_cond.get_or_insert_with(|| {
+                        compute_pvvep08_tower_cond_w_f64(evo, wt_aa_u8, &self.beta_evo)
+                    })
+                };
+                acc += (cond[pos][aa_idx] - cond[pos][wt_idx]) / te;
             }
         }
+        acc
+    }
+
+    fn eval_fused_epi_nats_with_masks(
+        &self,
+        wt_aa_u8: &[u8],
+        dedup: &[(usize, u8)],
+        masks: V8TowerMasks<'_>,
+        t3: f64,
+        te: f64,
+    ) -> f64 {
+        if dedup.len() < 2 {
+            return 0.0_f64;
+        }
+        let mut epi_nats = 0.0_f64;
+        if let Some(s3d) = &self.struct3d {
+            let active_3d: Vec<(usize, u8)> = dedup
+                .iter()
+                .copied()
+                .filter(|&(p, _)| self.is_fused_s3d_active(p, masks))
+                .collect();
+            if active_3d.len() >= 2 {
+                epi_nats +=
+                    eval_sqrtw_mm_epistasis_raw_nats_f64(s3d, &self.alpha_3d, wt_aa_u8, &active_3d)
+                        / t3;
+            }
+        }
+        if let Some(evo) = &self.evo {
+            let active_evo: Vec<(usize, u8)> = dedup
+                .iter()
+                .copied()
+                .filter(|&(p, _)| self.is_fused_evo_active(p, masks))
+                .collect();
+            if active_evo.len() >= 2 {
+                epi_nats += eval_sqrtw_mm_epistasis_raw_nats_f64(
+                    evo,
+                    &self.beta_evo,
+                    wt_aa_u8,
+                    &active_evo,
+                ) / te;
+            }
+        }
+        epi_nats
+    }
+
+    fn eval_fused_indep_and_epi_nats_with_masks(
+        &self,
+        wt_aa_u8: &[u8],
+        dedup: &[(usize, u8)],
+        masks: V8TowerMasks<'_>,
+    ) -> (f64, f64) {
+        let t3 = sanitize_potts_temp(self.s3d_potts_temp);
+        let te = sanitize_potts_temp(self.evo_potts_temp);
+        let indep_nats = self.eval_fused_indep_nats_with_masks(wt_aa_u8, dedup, masks, t3, te);
+        let epi_nats = self.eval_fused_epi_nats_with_masks(wt_aa_u8, dedup, masks, t3, te);
         (indep_nats, epi_nats)
+    }
+
+    fn eval_pass1_tower_decomp_nats(
+        tower: &Pvvep07TowerOutput,
+        cached_cond_raw: Option<&[[f32; NUM_AA_CHANNELS]]>,
+        same_wt: bool,
+        potts_temp: f32,
+        wt_aa_u8: &[u8],
+        active: &[(usize, u8)],
+    ) -> (f64, f64) {
+        let owned_cond;
+        let cond = if same_wt && let Some(cached) = cached_cond_raw {
+            cached
+        } else {
+            owned_cond = compute_pvvep07_tower_cond_logits(tower, wt_aa_u8);
+            &owned_cond
+        };
+        let temp = sanitize_potts_temp(potts_temp);
+        let ind_nats = active
+            .iter()
+            .map(|&(p, a)| {
+                f64::from(cond[p][usize::from(a)]) - f64::from(cond[p][usize::from(wt_aa_u8[p])])
+            })
+            .sum::<f64>()
+            / temp;
+        let epi_nats = eval_unweighted_mm_epistasis_raw_nats_f64(tower, wt_aa_u8, active) / temp;
+        (ind_nats, ind_nats + epi_nats)
     }
 
     /// Evaluates single- or multi-mutant substitutions with exact `T = 1.0` nat/bit decomposition:
     /// - Fused fields (`delta_e_*_bits`) use Pass-2 `sqrt(w_i w_j)` Convex `LoP` weights (`alpha_3d`, `beta_evo`).
     /// - Unattenuated single-tower fields (`struct3d_total_nats`, `evo_indep_bits`, `evo_total_bits`)
-    ///   use Pass-1 unweighted `cond_raw` gated strictly on tower coverage (`c_3d > 0`, `m_evo > 0`)!
+    ///   use Pass-1 unweighted `cond_raw` gated strictly on physical tower coverage (`c_3d > 0`, `m_evo > 0`)!
     #[must_use]
     pub fn score_substitutions_decomposed(
         &self,
         wt_aa_u8: &[u8],
         mutations: &[(usize, u8)],
     ) -> Pvvep07DecomposedVariantScore {
+        self.score_substitutions_decomposed_with_masks(wt_aa_u8, mutations, None, None)
+    }
+
+    /// Mask-aware variant of [`Self::score_substitutions_decomposed`] enforcing external per-tower
+    /// active-site masks (`struct3d_active_mask` for `Struct3dTowerV4` and `msa_active_mask` for
+    /// `EvoTowerV6`) so unmodeled 3D gaps and MSA-uncovered overhangs never leak tower or fused
+    /// single-site logits or pairwise `J_ij`/Hopfield couplings (`INV-VEP-CALIBRATION-UNITS-1`,
+    /// `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W1-POTTS-STATE-1`, `INV-V82-POE-FUSION-1`).
+    ///
+    /// Pass-1 unattenuated single-tower scores (`struct3d_total_nats`, `evo_indep_bits`,
+    /// `evo_total_bits`) remain gated strictly on physical tower coverage (`c_3d > 0.0` /
+    /// `m_evo > 0.0`) intersected with the external mask so orphan low-pLDDT AF2 IDR sites
+    /// (`pLDDT <= 40.0`, `c_3d == 0.0`, `alpha_3d > 0.0`) retain their damped fused ranking signal
+    /// without emitting unattenuated `1.0x` `struct3d_total_nats`.
+    #[must_use]
+    pub fn score_substitutions_decomposed_with_masks(
+        &self,
+        wt_aa_u8: &[u8],
+        mutations: &[(usize, u8)],
+        struct3d_active_mask: Option<&[bool]>,
+        msa_active_mask: Option<&[bool]>,
+    ) -> Pvvep07DecomposedVariantScore {
         let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
         if dedup.is_empty() {
-            return Pvvep07DecomposedVariantScore::default();
+            return Pvvep07DecomposedVariantScore {
+                evo_indep_bits: self.evo.as_ref().map(|_| 0.0),
+                evo_total_bits: self.evo.as_ref().map(|_| 0.0),
+                struct3d_total_nats: self.struct3d.as_ref().map(|_| 0.0),
+                ..Pvvep07DecomposedVariantScore::default()
+            };
         }
-        let (indep_nats, epi_nats) = self.eval_fused_indep_and_epi_nats(wt_aa_u8, &dedup);
+        let masks = V8TowerMasks {
+            struct3d_active_mask,
+            msa_active_mask,
+        };
+        let (indep_nats, epi_nats) =
+            self.eval_fused_indep_and_epi_nats_with_masks(wt_aa_u8, &dedup, masks);
         let log2_e = core::f64::consts::LOG2_E;
         let same_wt = self.cached_wt_aa.as_slice() == wt_aa_u8;
 
@@ -538,60 +708,40 @@ impl Pvvep08FusedOutput {
             let active: Vec<(usize, u8)> = dedup
                 .iter()
                 .copied()
-                .filter(|&(p, _)| self.c_3d.get(p).copied().unwrap_or(0.0_f32) > 0.0_f32)
+                .filter(|&(p, _)| site_weight_positive(&self.c_3d, p) && masks.s3d_allows(p))
                 .collect();
             if active.is_empty() {
                 return None;
             }
-            let owned_cond;
-            let cond = if same_wt && let Some(cached) = self.struct3d_cond_raw.as_deref() {
-                cached
-            } else {
-                owned_cond = compute_pvvep07_tower_cond_logits(s3d, wt_aa_u8);
-                &owned_cond
-            };
-            let t3 = sanitize_potts_temp(self.s3d_potts_temp);
-            let ind: f64 = active
-                .iter()
-                .map(|&(p, a)| {
-                    f64::from(cond[p][usize::from(a)])
-                        - f64::from(cond[p][usize::from(wt_aa_u8[p])])
-                })
-                .sum();
-            let epi = eval_unweighted_mm_epistasis_raw_nats_f64(s3d, wt_aa_u8, &active);
-            Some((ind + epi) / t3)
+            let (_, total_nats) = Self::eval_pass1_tower_decomp_nats(
+                s3d,
+                self.struct3d_cond_raw.as_deref(),
+                same_wt,
+                self.s3d_potts_temp,
+                wt_aa_u8,
+                &active,
+            );
+            Some(total_nats)
         });
 
         let (evo_indep_bits, evo_total_bits) = self.evo.as_ref().map_or((None, None), |evo| {
             let active: Vec<(usize, u8)> = dedup
                 .iter()
                 .copied()
-                .filter(|&(p, _)| self.m_evo.get(p).copied().unwrap_or(0.0_f32) > 0.0_f32)
+                .filter(|&(p, _)| site_weight_positive(&self.m_evo, p) && masks.msa_allows(p))
                 .collect();
             if active.is_empty() {
                 return (None, None);
             }
-            let owned_cond;
-            let cond = if same_wt && let Some(cached) = self.evo_cond_raw.as_deref() {
-                cached
-            } else {
-                owned_cond = compute_pvvep07_tower_cond_logits(evo, wt_aa_u8);
-                &owned_cond
-            };
-            let te = sanitize_potts_temp(self.evo_potts_temp);
-            let ind_nats: f64 = active
-                .iter()
-                .map(|&(p, a)| {
-                    f64::from(cond[p][usize::from(a)])
-                        - f64::from(cond[p][usize::from(wt_aa_u8[p])])
-                })
-                .sum::<f64>()
-                / te;
-            let epi_nats = eval_unweighted_mm_epistasis_raw_nats_f64(evo, wt_aa_u8, &active) / te;
-            (
-                Some(ind_nats * log2_e),
-                Some((ind_nats + epi_nats) * log2_e),
-            )
+            let (ind_nats, total_nats) = Self::eval_pass1_tower_decomp_nats(
+                evo,
+                self.evo_cond_raw.as_deref(),
+                same_wt,
+                self.evo_potts_temp,
+                wt_aa_u8,
+                &active,
+            );
+            (Some(ind_nats * log2_e), Some(total_nats * log2_e))
         });
 
         Pvvep07DecomposedVariantScore {

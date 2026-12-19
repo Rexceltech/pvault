@@ -1,6 +1,7 @@
-//! Single-Pass `PVVEP07` Dual-Tower Protein Landscape Cache, Generic Storage MSA/3D Feature
-//! Extraction, and Construct Audit Fitness/Batch/DMS Scorer (`pvault_audit::chain_eval::pvvep`,
-//! `INV-VEP-CALIBRATION-UNITS-1`, `INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-NO-DUP-SEARCH-1`).
+//! Single-Pass `PVVEP08` / `PVVEP07` Dual-Tower Protein Landscape Cache, Generic Storage MSA/3D
+//! Feature Extraction, and Construct Audit Fitness/Batch/DMS Scorer
+//! (`pvault_audit::chain_eval::pvvep`, `INV-VEP-CALIBRATION-UNITS-1`,
+//! `INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-NO-DUP-SEARCH-1`, `INV-V82-POE-FUSION-1`).
 
 use super::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
 use crate::dto::{ConstructAuditQuery, ResolvedParentChain, canonical_f32_bits};
@@ -15,11 +16,14 @@ use pvault_3d::indel_3d::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07FusedOutput, Pvvep07ProteinInput,
-    Pvvep07Scratch, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput, PvvepProteinInput,
-    PvvepScratch, fuse_pvvep07_towers, infer_pvvep, resolve_pvvep_regime, run_pvvep07_evo_forward,
-    run_pvvep07_struct3d_forward, score_indel_edit, score_multi_mutant_delta_e,
-    score_pvvep07_indel_edit_span_unified_mdi_with_3d, score_single_mutant_delta_e,
+    IndelRegisterPolicy, MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07FusedOutput,
+    Pvvep07ProteinInput, Pvvep07Scratch, Pvvep07WeightsView, Pvvep08FusedOutput,
+    Pvvep08WeightsView, PvvepAnyWeightsProof, PvvepAnyWeightsView, PvvepModalityRegime,
+    PvvepPottsOutput, PvvepProteinInput, PvvepScratch, fuse_pvvep07_towers, fuse_pvvep08_towers,
+    infer_pvvep, resolve_pvvep_regime, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward,
+    run_pvvep08_evo_forward, run_pvvep08_struct3d_forward, score_indel_edit,
+    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span_unified_mdi_with_3d,
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d, score_single_mutant_delta_e,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -267,6 +271,80 @@ impl AtomReliabilityCacheKey {
     }
 }
 
+#[inline]
+fn write_f32_pair(h: &mut Digest128, a: f32, b: f32) {
+    h.write_u64(u64::from(canonical_f32_bits(a)) | (u64::from(canonical_f32_bits(b)) << 32));
+}
+
+#[inline]
+fn write_indel_reg_policy(h: &mut Digest128, policy: IndelRegisterPolicy) {
+    match policy {
+        IndelRegisterPolicy::BoltzmannMarginalized { half_window, beta } => {
+            h.write_u64(u64::from(half_window));
+            let beta_bits = if beta == 0.0_f64 {
+                0_u64
+            } else if beta.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                beta.to_bits()
+            };
+            h.write_u64(beta_bits);
+        }
+    }
+}
+
+/// Content-addressed zero-allocation 128-bit identity hash over a validated [`PvvepAnyWeightsProof`]
+/// (variant discriminant, `payload_sha256`, flags, and all fusion/indel/calibration hyperparameters)
+/// so distinct models (`C1` vs `C2`, re-calibrated temperatures, or atomically replaced checkpoints)
+/// never collide in [`ChainVepCache`].
+fn hash_vep_model_proof(proof: &PvvepAnyWeightsProof) -> (u64, u64) {
+    let mut h = Digest128::new(0x5056_5645_504D_0008);
+    h.write_bytes(&proof.payload_sha256());
+    match *proof {
+        PvvepAnyWeightsProof::V1(p) => {
+            let cfg = p.config();
+            h.write_u64(1);
+            h.write_u64(cfg.num_members as u64);
+            h.write_u64(cfg.hidden_dim as u64);
+            h.write_u64(cfg.num_layers as u64);
+            h.write_u64(cfg.k_neighbors as u64);
+            h.write_u64(cfg.max_rel_pos as u64);
+            h.write_u64(cfg.num_rbf as u64);
+            write_f32_pair(&mut h, cfg.ln_eps, cfg.rbf_d_min);
+            write_f32_pair(&mut h, cfg.rbf_d_max, 0.0_f32);
+        }
+        PvvepAnyWeightsProof::V7(p) => {
+            let cfg = p.config();
+            let f = cfg.fusion;
+            h.write_u64(7);
+            h.write_u64(u64::from(cfg.flags.bits()));
+            write_f32_pair(&mut h, f.fusion_weight, f.neff_ramp_k);
+            write_f32_pair(&mut h, f.rms_eps, f.rms_min_scale);
+            write_f32_pair(&mut h, f.fusion_cons_lambda, f.boltz_wt_gamma0);
+            write_indel_reg_policy(&mut h, f.indel_reg_policy);
+            write_f32_pair(&mut h, f.fusion_gemme_alpha_max, f.fusion_gemme_neff_mid);
+            write_f32_pair(&mut h, f.fusion_gemme_gap_power, f.fusion_phys_ddg_alpha);
+            write_f32_pair(&mut h, f.fusion_msa_ic_floor, f.fusion_afdb_pack_k);
+            write_f32_pair(&mut h, f.fusion_indel_phys3d_alpha, f.s3d_potts_temp);
+            write_f32_pair(&mut h, f.evo_potts_temp, 0.0_f32);
+        }
+        PvvepAnyWeightsProof::V8(p) => {
+            let cfg = p.config();
+            let f = cfg.fusion;
+            h.write_u64(8);
+            h.write_u64(u64::from(cfg.flags.bits()));
+            h.write_u64(
+                u64::from(f.fusion_mode.as_u8()) | (u64::from(f.indel_phys_mode.as_u8()) << 8),
+            );
+            write_indel_reg_policy(&mut h, f.indel_reg_policy);
+            write_f32_pair(&mut h, f.rms_eps, f.rms_min_scale);
+            write_f32_pair(&mut h, f.fusion_indel_phys3d_alpha, f.s3d_potts_temp);
+            write_f32_pair(&mut h, f.evo_potts_temp, 0.0_f32);
+        }
+    }
+    h.finish()
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct LandscapeCacheKey {
     ref_len: u32,
@@ -276,7 +354,8 @@ struct LandscapeCacheKey {
     cluster_id_tag: u64,
     allow_msa: bool,
     allow_3d: bool,
-    model_version: u32,
+    model_hash_lo: u64,
+    model_hash_hi: u64,
 }
 
 impl LandscapeCacheKey {
@@ -287,11 +366,12 @@ impl LandscapeCacheKey {
         cluster_id: Option<ClusterId>,
         allow_msa: bool,
         allow_3d: bool,
-        model_version: u32,
+        model_proof: &PvvepAnyWeightsProof,
     ) -> Self {
         let mut h = Digest128::new(0x5056_5645_5035_0007);
         h.write_residues(ref_residues);
         let (ref_hash_lo, ref_hash_hi) = h.finish();
+        let (model_hash_lo, model_hash_hi) = hash_vep_model_proof(model_proof);
         Self {
             ref_len: u32::try_from(ref_residues.len()).unwrap_or(u32::MAX),
             ref_hash_lo,
@@ -300,13 +380,16 @@ impl LandscapeCacheKey {
             cluster_id_tag: cluster_id.map_or(0, |c| u64::from(c.get()) + 1),
             allow_msa,
             allow_3d,
-            model_version,
+            model_hash_lo,
+            model_hash_hi,
         }
     }
 }
 
-/// Closed neural output carrier unifying `PVVEP07` dual-tower and legacy `PVVEP01` Potts landscapes.
+/// Closed neural output carrier unifying `PVVEP08` (`v8.2 PoE-F1`), `PVVEP07` dual-tower, and
+/// legacy `PVVEP01` Potts landscapes.
 enum LandscapeNeuralOutput {
+    V8(Box<Pvvep08FusedOutput>),
     V7(Box<Pvvep07FusedOutput>),
     V1 {
         potts: Box<PvvepPottsOutput>,
@@ -316,8 +399,8 @@ enum LandscapeNeuralOutput {
     },
 }
 
-/// Reusable single-pass neural `PVVEP07` (or `PVVEP01`) mutational landscape for one parent protein
-/// (`INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
+/// Reusable single-pass neural `PVVEP08` / `PVVEP07` (or legacy `PVVEP01`) mutational landscape for
+/// one parent protein (`INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
 pub(crate) struct PvvepProteinLandscape {
     pub(crate) ref_residues: Vec<Residue>,
     wt_aa: Vec<u8>,
@@ -439,6 +522,13 @@ impl PvvepProteinLandscape {
         covered_3d_count: usize,
     ) -> Pvvep07DecomposedVariantScore {
         match &self.neural {
+            LandscapeNeuralOutput::V8(fused) => fused.score_substitutions_decomposed_with_masks(
+                &self.wt_aa,
+                mutations,
+                self.has_3d()
+                    .then_some(self.struct3d_col_covered.as_slice()),
+                self.has_evo().then_some(self.msa_col_covered.as_slice()),
+            ),
             LandscapeNeuralOutput::V7(fused) => fused.score_substitutions_decomposed_with_masks(
                 &self.wt_aa,
                 mutations,
@@ -653,8 +743,8 @@ impl PvvepProteinLandscape {
     /// cargo coordinates in canonical wire bits (`INV-VEP-CALIBRATION-UNITS-1`,
     /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`, `INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
     ///
-    /// `PVVEP07` unconditionally executes `UnifiedMdi` (zero bolt-on analytical bits); legacy
-    /// `PVVEP01` retains its single default hybrid path.
+    /// `PVVEP08` and `PVVEP07` unconditionally execute `UnifiedMdi` (zero bolt-on analytical bits);
+    /// legacy `PVVEP01` retains its single default hybrid path.
     #[must_use]
     pub(crate) fn score_indel_span_bits(
         &self,
@@ -671,6 +761,23 @@ impl PvvepProteinLandscape {
         }
         let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
         let total_bits = match &self.neural {
+            LandscapeNeuralOutput::V8(fused) => {
+                let bundle = self
+                    .analytical_3d
+                    .as_ref()
+                    .map(OwnedAnalyticalIndel3d::as_bundle);
+                let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+                    fused,
+                    &self.wt_aa,
+                    (ds0, de0),
+                    &ins_ascii,
+                    bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
+                );
+                if !score_nats.is_finite() {
+                    return None;
+                }
+                score_nats * core::f64::consts::LOG2_E
+            }
             LandscapeNeuralOutput::V7(fused) => {
                 let bundle = self
                     .analytical_3d
@@ -803,14 +910,14 @@ pub(crate) struct PvvepLandscapeRequest<'a, S: VaultStorage> {
     pub(crate) allow_3d: bool,
 }
 
-/// Per-chain `PVVEP07` landscape and shared 3D geometry/oligomer cache
+/// Per-chain `PVVEP08` / `PVVEP07` / `PVVEP01` landscape and shared 3D geometry/oligomer cache
 /// (`INV-VEP-LANDSCAPE-REUSE-1`, replacing `ChainMpnnCache`).
 #[derive(Default)]
 pub(crate) struct ChainVepCache {
     landscapes: Vec<(LandscapeCacheKey, Arc<PvvepProteinLandscape>)>,
     msa_scratch: VepPhyloMsaScratch,
     v1_scratch: PvvepScratch,
-    v5_scratch: Pvvep07Scratch,
+    dual_tower_scratch: Pvvep07Scratch,
     p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     tax_reader: Option<Arc<TaxPvtaxView>>,
     partner_filter: AssemblyPartnerFilter,
@@ -822,6 +929,38 @@ pub(crate) struct ChainVepCache {
     base_indel_3d_geom: Vec<BaseIndel3dAtomGeom>,
     cofactor_blind_key: Option<AtomReliabilityCacheKey>,
     cofactor_blind_atom_mask: Vec<bool>,
+}
+
+#[derive(Copy, Clone)]
+enum DualTowerWeightsView<'a> {
+    V7(&'a Pvvep07WeightsView<'a>),
+    V8(&'a Pvvep08WeightsView<'a>),
+}
+
+impl DualTowerWeightsView<'_> {
+    #[inline]
+    fn has_struct3d(&self) -> bool {
+        match self {
+            Self::V7(v) => v.config().has_struct3d(),
+            Self::V8(v) => v.config().has_struct3d(),
+        }
+    }
+
+    #[inline]
+    fn has_evo(&self) -> bool {
+        match self {
+            Self::V7(v) => v.config().has_evo(),
+            Self::V8(v) => v.config().has_evo(),
+        }
+    }
+
+    #[inline]
+    const fn vep_model_label(&self) -> &'static str {
+        match self {
+            Self::V7(_) => "PVVEP07",
+            Self::V8(_) => "PVVEP08",
+        }
+    }
 }
 
 struct PreparedLandscapeInputs {
@@ -1000,6 +1139,7 @@ impl ChainVepCache {
             return None;
         }
         let cluster_id = req.msa_ctx.and_then(|c| c.primary_cluster_id);
+        let model_proof = req.model.proof();
         let key = LandscapeCacheKey::build(
             req.ref_residues,
             req.p3d,
@@ -1007,7 +1147,7 @@ impl ChainVepCache {
             cluster_id,
             req.allow_msa,
             req.allow_3d,
-            req.model.descriptor().version,
+            &model_proof,
         );
         if let Some((_, existing)) = self.landscapes.iter().rev().find(|(k, _)| *k == key) {
             return Some(Arc::clone(existing));
@@ -1135,13 +1275,21 @@ impl ChainVepCache {
         });
 
         match view {
-            PvvepAnyWeightsView::V7(v5_view) => {
-                self.build_v5_landscape(&v5_view, ref_residues, staged_pool.as_ref(), prep)
-            }
+            PvvepAnyWeightsView::V8(v8_view) => self.build_dual_tower_landscape(
+                DualTowerWeightsView::V8(&v8_view),
+                ref_residues,
+                staged_pool.as_ref(),
+                prep,
+            ),
+            PvvepAnyWeightsView::V7(v5_view) => self.build_dual_tower_landscape(
+                DualTowerWeightsView::V7(&v5_view),
+                ref_residues,
+                staged_pool.as_ref(),
+                prep,
+            ),
             PvvepAnyWeightsView::V1(v1_view) => {
                 self.build_v1_landscape(&v1_view, ref_residues, staged_pool.as_ref(), prep)
             }
-            PvvepAnyWeightsView::V8(_) => None,
         }
     }
 
@@ -1188,52 +1336,67 @@ impl ChainVepCache {
 
     fn run_v5_towers_and_fuse(
         &mut self,
-        v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
-        struct_3d_opt: Option<&OwnedPvvepStruct3d>,
-        evo_bundle_opt: Option<&pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle>,
+        v5_view: &Pvvep07WeightsView<'_>,
+        input: &Pvvep07ProteinInput<'_>,
         wt_aa: &[u8],
     ) -> Option<Pvvep07FusedOutput> {
         let seq_len = wt_aa.len();
-        let input = Pvvep07ProteinInput {
-            seq_len,
-            crop_start: 0,
-            orig_len: seq_len,
-            struct_3d: struct_3d_opt.map(OwnedPvvepStruct3d::as_input),
-            struct_3d_extra: struct_3d_opt.map(OwnedPvvepStruct3d::as_v5_extra),
-            evo_msa: evo_bundle_opt
-                .map(pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle::as_v5_input),
-            regime_override: None,
-        };
-        let s3d_out = if struct_3d_opt.is_some() {
-            Some(run_pvvep07_struct3d_forward(v5_view, &input, &mut self.v5_scratch).ok()?)
+        let s3d_out = if input.struct_3d.is_some() {
+            Some(run_pvvep07_struct3d_forward(v5_view, input, &mut self.dual_tower_scratch).ok()?)
         } else {
             None
         };
-        let evo_out = if evo_bundle_opt.is_some() {
-            Some(run_pvvep07_evo_forward(v5_view, &input, Some(wt_aa), &mut self.v5_scratch).ok()?)
+        let evo_out = if input.evo_msa.is_some() {
+            Some(
+                run_pvvep07_evo_forward(v5_view, input, Some(wt_aa), &mut self.dual_tower_scratch)
+                    .ok()?,
+            )
         } else {
             None
         };
         let fused =
-            fuse_pvvep07_towers(s3d_out, evo_out, wt_aa, &input, v5_view.config().fusion).ok()?;
-        self.v5_scratch.release_oversized(seq_len);
+            fuse_pvvep07_towers(s3d_out, evo_out, wt_aa, input, v5_view.config().fusion).ok()?;
+        self.dual_tower_scratch.release_oversized(seq_len);
         Some(fused)
     }
 
-    fn build_v5_landscape(
+    fn run_v8_towers_and_fuse(
         &mut self,
-        v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
+        v8_view: &Pvvep08WeightsView<'_>,
+        input: &Pvvep07ProteinInput<'_>,
+        wt_aa: &[u8],
+    ) -> Option<Pvvep08FusedOutput> {
+        let seq_len = wt_aa.len();
+        let s3d_out = if input.struct_3d.is_some() {
+            Some(run_pvvep08_struct3d_forward(v8_view, input, &mut self.dual_tower_scratch).ok()?)
+        } else {
+            None
+        };
+        let evo_out = if input.evo_msa.is_some() {
+            Some(run_pvvep08_evo_forward(v8_view, input, &mut self.dual_tower_scratch).ok()?)
+        } else {
+            None
+        };
+        let fused =
+            fuse_pvvep08_towers(s3d_out, evo_out, wt_aa, input, v8_view.config().fusion).ok()?;
+        self.dual_tower_scratch.release_oversized(seq_len);
+        Some(fused)
+    }
+
+    fn build_dual_tower_landscape(
+        &mut self,
+        view: DualTowerWeightsView<'_>,
         ref_residues: &[Residue],
         staged_pool: Option<&StagedSequencePool<'_>>,
         prep: PreparedLandscapeInputs,
     ) -> Option<PvvepProteinLandscape> {
         let l = ref_residues.len();
-        let v5_cfg = v5_view.config();
         let evo_bundle_opt = staged_pool.and_then(|pool| {
-            // Pass `0.0_f32` so `run_pvvep07_evo_forward` applies `v5_cfg.fusion.boltz_wt_gamma0`
-            // exactly once post-hoc on the f16-rounded tracks (`kernel_v2.rs`), maintaining
-            // bit-for-bit parity with `dms_scoring::vep` and `sci-oracles::fitness_shared`.
-            // `hoist_analytical = false`: `PVVEP07` `UnifiedMdi` never consumes bolt-on analytical MSA.
+            // Pass `0.0_f32` so `PVVEP07` applies `boltz_wt_gamma0` once post-hoc (`kernel_v2.rs`)
+            // and `PVVEP08` receives strictly WT-free tracks (`tier_scalars` populated for `v8.2`
+            // `cons_i` with `gap_frac < 1.0`), maintaining parity with `dms_scoring::vep` and
+            // `sci-oracles::fitness_shared`.
+            // `hoist_analytical = false`: `UnifiedMdi` never consumes bolt-on analytical MSA.
             summarize_evo_v5_from_staged_pool(
                 ref_residues,
                 pool,
@@ -1246,20 +1409,34 @@ impl ChainVepCache {
         let has_evo = evo_bundle_opt
             .as_ref()
             .is_some_and(|b| b.n_eff_full.is_finite() && b.n_eff_full > 0.0);
-        let run_3d = v5_cfg.has_struct3d() && prep.has_3d;
-        let run_evo = v5_cfg.has_evo() && has_evo;
+        let run_3d = view.has_struct3d() && prep.has_3d;
+        let run_evo = view.has_evo() && has_evo;
         let fitness_source = match (run_3d, run_evo) {
             (true, true) => FitnessSource::PvvepDual3dEvo,
             (false, true) => FitnessSource::PvvepEvoOnly,
             (true, false) => FitnessSource::Pvvep3dOnly,
             (false, false) => return None,
         };
-        let fused = self.run_v5_towers_and_fuse(
-            v5_view,
-            run_3d.then_some(prep.struct_3d_opt.as_ref()).flatten(),
-            run_evo.then_some(evo_bundle_opt.as_ref()).flatten(),
-            &prep.wt_aa,
-        )?;
+        let s3d_opt = run_3d.then_some(prep.struct_3d_opt.as_ref()).flatten();
+        let evo_opt = run_evo.then_some(evo_bundle_opt.as_ref()).flatten();
+        let input = Pvvep07ProteinInput {
+            seq_len: l,
+            crop_start: 0,
+            orig_len: l,
+            struct_3d: s3d_opt.map(OwnedPvvepStruct3d::as_input),
+            struct_3d_extra: s3d_opt.map(OwnedPvvepStruct3d::as_v5_extra),
+            evo_msa: evo_opt
+                .map(pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle::as_v5_input),
+            regime_override: None,
+        };
+        let neural = match view {
+            DualTowerWeightsView::V7(v5_view) => LandscapeNeuralOutput::V7(Box::new(
+                self.run_v5_towers_and_fuse(v5_view, &input, &prep.wt_aa)?,
+            )),
+            DualTowerWeightsView::V8(v8_view) => LandscapeNeuralOutput::V8(Box::new(
+                self.run_v8_towers_and_fuse(v8_view, &input, &prep.wt_aa)?,
+            )),
+        };
         let struct3d_col_covered: Vec<bool> = if run_3d {
             let coord_mask = prep.struct_3d_opt.as_ref().map(|s| s.coord_mask.as_slice());
             (0..l)
@@ -1289,7 +1466,7 @@ impl ChainVepCache {
             ref_residues: ref_residues.to_vec(),
             wt_aa: prep.wt_aa,
             wt_ascii: prep.wt_ascii,
-            neural: LandscapeNeuralOutput::V7(Box::new(fused)),
+            neural,
             ref_to_atom: prep.ref_to_atom,
             struct3d_col_covered,
             msa_col_covered,
@@ -1298,7 +1475,7 @@ impl ChainVepCache {
             cofactor_blind_atom_mask: prep.cofactor_blind,
             template_mismatch_atom_mask: prep.template_mismatch,
             fitness_source,
-            vep_model_label: "PVVEP07".to_owned(),
+            vep_model_label: view.vep_model_label().to_owned(),
             neff,
         })
     }

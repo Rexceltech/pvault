@@ -1089,3 +1089,139 @@ fn test_rm172_vep_disabled_by_flag_emits_skipped_code_on_3d_eval() {
     );
     assert!(check_report_coherence(&rep_loaded).is_empty());
 }
+
+fn write_tiny_pvvep08_model(dir: &Path) -> Arc<MappedPvvepModel> {
+    use pvault_core::biophysics::pvvep::{
+        Pvvep08FusionMode, Pvvep08IndelPhysMode, SyntheticPvvep08Spec, build_synthetic_pvvep08_buf,
+    };
+
+    let models_dir = dir.join("models_v8");
+    std::fs::create_dir_all(&models_dir).expect("mkdir models_v8");
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        num_members_3d: 1,
+        num_members_evo: 1,
+        s3d_hidden_dim: 16,
+        evo_hidden_dim: 16,
+        s3d_num_layers: 1,
+        evo_num_layers: 1,
+        s3d_k_neighbors: 4,
+        evo_k_neighbors: 4,
+        partner_k_neighbors: 2,
+        evo_use_gauss_dca_skip: false,
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+        indel_phys_mode: Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+        fusion_indel_phys3d_alpha: 1.0,
+        seed: 0x0082_E2E0,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let path = models_dir.join("pvvep08_v82_poe_c2_synth.pvvep");
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep08");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep08"))
+}
+
+#[test]
+fn test_rm191_pvvep08_audit_svc_end_to_end_single_indel_batch_and_dms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wt = HBB_HUMAN_147;
+    let sto = make_cluster_stockholm("HBB_V8", "P68871", wt, 28, &[]);
+    let v8_model = write_tiny_pvvep08_model(dir.path());
+    let svc = build_fixture_service(
+        dir.path(),
+        &sto,
+        vec![("1A3N_B", Some("P68871"), wt)],
+        Some(v8_model),
+    );
+
+    // 1. Single-construct point mutant scored via PVVEP08 Dual (zero silent analytical fallback).
+    let sub_seq = mutate_ascii(wt, &[(20, b'W')]);
+    let mut q_sub = ConstructAuditQuery::new(&sub_seq);
+    q_sub.parent = Some(wt);
+    q_sub.include_epistasis = true;
+    let rep_sub = svc.audit_construct(&q_sub).expect("audit pvvep08 sub");
+    let fit_sub = rep_sub.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("construct_fitness present for point mutant");
+    assert_eq!(fit_sub.fitness_source, Some(FitnessSource::PvvepDual3dEvo));
+    assert!(fit_sub.delta_e_total.is_finite());
+    assert!(fit_sub.struct3d_delta_e.is_some_and(f32::is_finite));
+    assert!(
+        check_report_coherence(&rep_sub).is_empty(),
+        "PVVEP08 single-sub report coherence: {:?}",
+        check_report_coherence(&rep_sub)
+    );
+
+    // 2. Single-construct in-frame deletion scored via PVVEP08 UnifiedMdi + C2 3D indel physics.
+    let del_seq = format!("{}{}", &wt[..40], &wt[42..]);
+    let mut q_del = ConstructAuditQuery::new(&del_seq);
+    q_del.parent = Some(wt);
+    q_del.include_epistasis = true;
+    let rep_del = svc.audit_construct(&q_del).expect("audit pvvep08 indel");
+    let fit_del = rep_del.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("construct_fitness present for deletion");
+    assert_eq!(fit_del.fitness_source, Some(FitnessSource::PvvepDual3dEvo));
+    assert!(fit_del.delta_e_total.is_finite());
+    assert!(
+        check_report_coherence(&rep_del).is_empty(),
+        "PVVEP08 single-indel report coherence: {:?}",
+        check_report_coherence(&rep_del)
+    );
+
+    // 3. Batch leaderboard (WT + point sub + double mutant + deletion + insertion) + windowed DMS.
+    let dbl_seq = mutate_ascii(wt, &[(20, b'W'), (25, b'A')]);
+    let ins_seq = format!("{}AG{}", &wt[..50], &wt[50..]);
+    let batch_seqs = vec![
+        format!(">WT\n{wt}"),
+        format!(">SUB\n{sub_seq}"),
+        format!(">DBL\n{dbl_seq}"),
+        format!(">DEL\n{del_seq}"),
+        format!(">INS\n{ins_seq}"),
+    ];
+    let mut q_batch = ConstructAuditQuery::new(wt);
+    q_batch.parent = Some(wt);
+    q_batch.include_epistasis = true;
+    q_batch.batch_construct_seqs = Some(&batch_seqs);
+    q_batch.dms_span = ConstructSpan1::from_raw_1based(15, 22);
+    let rep_batch = svc
+        .audit_construct(&q_batch)
+        .expect("audit pvvep08 batch + dms");
+    let meta = rep_batch
+        .batch_leaderboard_meta
+        .as_ref()
+        .expect("batch_leaderboard_meta");
+    assert_eq!(meta.vep_model.as_deref(), Some("PVVEP08"));
+    assert_eq!(meta.fitness_source, FitnessSource::PvvepDual3dEvo);
+
+    let lb = rep_batch
+        .batch_leaderboard
+        .as_ref()
+        .expect("batch_leaderboard");
+    assert_eq!(lb.len(), 5);
+    for entry in lb {
+        assert!(
+            entry.composite_score.is_some_and(f32::is_finite),
+            "PVVEP08 batch entry '{}' must have finite composite_score: {entry:?}",
+            entry.construct_label
+        );
+    }
+
+    let dms = rep_batch.dms_window.as_ref().expect("dms_window present");
+    assert_eq!(dms.fitness_source, Some(FitnessSource::PvvepDual3dEvo));
+    assert!(dms.evaluated_single_mutants > 0);
+    assert_eq!(
+        dms.all_single_mutants.len(),
+        usize::try_from(dms.evaluated_single_mutants).expect("u32 fits usize")
+    );
+    assert!(
+        dms.all_single_mutants
+            .iter()
+            .all(|m| m.composite_score.is_finite() && m.struct3d_delta_e.is_some())
+    );
+    assert!(
+        check_report_coherence(&rep_batch).is_empty(),
+        "PVVEP08 batch+DMS report coherence: {:?}",
+        check_report_coherence(&rep_batch)
+    );
+}
