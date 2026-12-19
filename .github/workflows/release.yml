@@ -559,9 +559,9 @@ jobs:
 
           ### Official Pre-Trained Model Weights (`CC-BY-NC-4.0`)
 
-          Official pure-CPU zero-copy `pvault-VEP` (`PVVEP07` `v7.2.1`, `16.81 MiB`, zero-aux, Boltzmann-3D `UnifiedMdi`) and `PVTOPO01 v3` (`8.46 MiB`, semi-Markov `D_min = 10 aa`, Axis-5 quarantined) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
+          Official pure-CPU zero-copy `pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`, `21.28 MiB`, 100% zero-OOF, 0%-GEMME, zero-aux, `C2` `UnifiedMdi`) and `PVTOPO01 v3` (`8.46 MiB`, semi-Markov `D_min = 10 aa`, Axis-5 quarantined) model weights are hosted at [huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models) (licensed under [`LICENSE-MODEL.md`](https://github.com/Rexceltech/pvault/blob/main/LICENSE-MODEL.md)):
 
-          - `pvvep07_v72_fold1.pvvep` (`SHA-256: 85f45e0cd55b118d30c182135b98ead3ca66634df7569a6af2c702966bc0218d`)
+          - `pvvep08_v82_poe_c2_fold1.pvvep` (`SHA-256: 4bc595822dd02e2f2ff6b096299f806257601e40c3ee50da25c2eff61269299b`)
           - `pvtopo01_v3_a1_5fold.pvtopo` (`SHA-256: 8d0505eef94d75dbca5750166de18a4b6a0a3d4b7583b0ea979db7e69ef50965`)
 
           ### Minimum CPU Requirements
