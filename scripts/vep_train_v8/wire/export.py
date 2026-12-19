@@ -209,7 +209,7 @@ def export_pvvep08_binary(
     struct3d_checkpoints: Sequence[str | Path] | None = None,
     evo_checkpoints: Sequence[str | Path] | None = None,
     out_path: str | Path,
-    fusion_mode: int | str | FusionMode = FusionMode.EQUAL_CONVEX_LOP,
+    fusion_mode: int | str | FusionMode = FusionMode.ADDITIVE_BAYESIAN_POE_V82,
     indel_phys_mode: int | str | IndelPhysicsMode = IndelPhysicsMode.C1_V721,
     indel_reg_half_win: int = PVVEP08_DEFAULT_INDEL_REG_HALF_WIN,
     rms_eps: float = PVVEP08_DEFAULT_RMS_EPS,
@@ -217,8 +217,6 @@ def export_pvvep08_binary(
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float | None = None,
     evo_potts_temp: float | None = None,
-    s3d_info_gain_nats: float = 0.0,
-    evo_info_gain_nats: float = 0.0,
     evo_recalib_json: str | Path | None = None,
     s3d_calib_json: str | Path | None = None,
     s3d_boltz_mj_prior: float | None = None,
@@ -441,7 +439,6 @@ def export_pvvep08_binary(
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
         s3d_potts_temp=eff_s3d_temp, evo_potts_temp=eff_evo_temp,
         indel_phys_mode=indel_phys_byte,
-        s3d_info_gain_nats=float(s3d_info_gain_nats), evo_info_gain_nats=float(evo_info_gain_nats),
     )
 
     out_p = Path(out_path)
@@ -476,7 +473,6 @@ def export_pvvep08_binary(
         "evo_use_blosum_pca4_edge": use_pca4, "evo_drop_hopfield": bool(drop_hopfield),
         "num_members_3d": len(s3d_raw_sds), "num_members_evo": len(evo_raw_sds),
         "s3d_potts_temp": eff_s3d_temp, "evo_potts_temp": eff_evo_temp,
-        "s3d_info_gain_nats": float(s3d_info_gain_nats), "evo_info_gain_nats": float(evo_info_gain_nats),
         "evo_recalib": None if evo_recalib is None else {
             "json_path": str(evo_recalib_json), "param_mode": evo_recalib["selected_solution"]["param_mode"],
             "gate_mode": evo_recalib["selected_solution"]["gate_mode"],
@@ -524,12 +520,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out-meta-json", default=None)
     ap.add_argument(
         "--fusion-mode",
-        default="d3_eq",
-        choices=("d3_eq", "d4_div_k1", "v81_fp", "v81-fp", "v82_poe", "v82-poe", "poe_f1", "0", "1", "2", "3"),
+        default="v82_poe",
+        choices=("v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "3"),
     )
     ap.add_argument("--indel-phys-mode", default="c1_v721", choices=("c1_v721", "c2_fix_ins_bbvol_anmclos", "c1", "c2", "0", "1"))
-    ap.add_argument("--s3d-info-gain-nats", type=float, default=0.0)
-    ap.add_argument("--evo-info-gain-nats", type=float, default=0.0)
     ap.add_argument("--fusion-indel-phys3d-alpha", type=float, default=PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA)
     ap.add_argument("--s3d-potts-temp", type=float, default=None)
     ap.add_argument("--evo-potts-temp", type=float, default=None)
@@ -547,7 +541,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_path=args.out, fusion_mode=args.fusion_mode, indel_phys_mode=args.indel_phys_mode,
         fusion_indel_phys3d_alpha=args.fusion_indel_phys3d_alpha,
         s3d_potts_temp=args.s3d_potts_temp, evo_potts_temp=args.evo_potts_temp,
-        s3d_info_gain_nats=args.s3d_info_gain_nats, evo_info_gain_nats=args.evo_info_gain_nats,
         evo_recalib_json=args.evo_recalib_json, s3d_calib_json=args.s3d_calib_json,
         s3d_boltz_mj_prior=args.s3d_boltz_mj_prior,
         indel_reg_half_win=args.indel_reg_half_win, drop_hopfield=args.drop_hopfield,

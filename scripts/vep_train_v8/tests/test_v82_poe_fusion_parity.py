@@ -15,7 +15,7 @@ from ..constants import (
     EVO_V6_MODEL_ARCH,
     NUM_AA_CHANNELS,
     PVVEP08_HEADER_BYTES,
-    PVVEP08_MAX_INFO_GAIN_NATS,
+    PVVEP08_HEADER_RESERVED_BYTES,
     STRUCT3D_V4_MODEL_ARCH,
     FusionMode,
     StructureModality,
@@ -70,12 +70,12 @@ def _make_golden_towers() -> tuple[Struct3dInferOutput, EvoInferOutput, np.ndarr
 
 class TestV82PoeFusionAndWire(unittest.TestCase):
     def test_v82_header_wire_export_and_fail_closed_validation(self) -> None:
+        self.assertEqual(PVVEP08_HEADER_RESERVED_BYTES, 188)
         for alias in (3, "3", "v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "additive_bayesian_poe_v82"):
             self.assertEqual(parse_fusion_mode(alias), FusionMode.ADDITIVE_BAYESIAN_POE_V82)
-        with self.assertRaises(ValueError):
-            parse_fusion_mode(4)
-        with self.assertRaises(ValueError):
-            parse_fusion_mode(True)
+        for retired_or_invalid in (0, 1, 2, 4, 255, True, "0", "1", "2", "d3_eq", "d4_div_k1", "v81_fp"):
+            with self.assertRaises(ValueError):
+                parse_fusion_mode(retired_or_invalid)
 
         torch.manual_seed(82)
         s3d_cfg = Struct3dV4Config.for_hidden_dim(hidden_dim=32, num_layers=2, k_neighbors=8, partner_k_neighbors=4)
@@ -90,61 +90,41 @@ class TestV82PoeFusionAndWire(unittest.TestCase):
             torch.save({"model_arch": STRUCT3D_V4_MODEL_ARCH, "model_config": s3d_cfg.to_dict(), "model_state_dict": s3d_m.state_dict()}, s3d_ckpt)
             torch.save({"model_arch": EVO_V6_MODEL_ARCH, "model_config": evo_cfg.to_dict(), "model_state_dict": evo_m.state_dict()}, evo_ckpt)
 
-            # Default locked PoE-F1: (+0.0, +0.0)
+            # Default locked PoE-F1: mode 3, zeroed 188B reserved tail [324..512)
             out_poe = root / "v82_poe.pvvep"
             meta = export_pvvep08_binary(
                 struct3d_checkpoints=[s3d_ckpt],
                 evo_checkpoints=[evo_ckpt],
                 out_path=out_poe,
-                fusion_mode="v82_poe",
                 auto_synthetic_verify=False,
             )
             self.assertEqual(meta["fusion_mode"], "ADDITIVE_BAYESIAN_POE_V82")
             raw = bytearray(out_poe.read_bytes())
             self.assertEqual(raw[300], 3)
-            self.assertEqual(raw[324:332], b"\x00" * 8)
+            self.assertEqual(raw[324:512], b"\x00" * 188)
             with MmapPvvep08Model(out_poe) as mm:
                 self.assertIs(mm.header.fusion_mode_enum, FusionMode.ADDITIVE_BAYESIAN_POE_V82)
 
-            # Custom valid priors (0.50, 0.87)
-            out_r174 = root / "v82_r174.pvvep"
-            export_pvvep08_binary(
-                struct3d_checkpoints=[s3d_ckpt],
-                evo_checkpoints=[evo_ckpt],
-                out_path=out_r174,
-                fusion_mode="poe_f1",
-                s3d_info_gain_nats=0.50,
-                evo_info_gain_nats=0.87,
-                auto_synthetic_verify=False,
-            )
-            with MmapPvvep08Model(out_r174) as mm:
-                self.assertAlmostEqual(mm.header.s3d_info_gain_nats, 0.50, places=6)
-                self.assertAlmostEqual(mm.header.evo_info_gain_nats, 0.87, places=6)
-
-            # Mutating mode 3 to invalid priors or mode=4 fails closed
-            over_ln20 = struct.unpack("<f", struct.pack("<I", 0x403F_BA15))[0]
-            for bad_s3d, bad_evo in (
-                (0.50, 0.0),
-                (0.0, 0.50),
-                (-0.0, 0.0),
-                (0.0, -0.0),
-                (-0.1, 0.5),
-                (float("nan"), 0.5),
-                (float("inf"), 0.5),
-                (over_ln20, 0.5),
-                (0.5, over_ln20),
+            # Mutating any byte in retired [324..332) (including -0.0 sign bits or legacy floats) fails closed
+            for mut_slice in (
+                struct.pack("<ff", 0.50, 0.87),
+                struct.pack("<ff", -0.0, 0.0),
+                struct.pack("<ff", 0.0, -0.0),
+                b"\x01" + b"\x00" * 7,
             ):
                 mut = bytearray(raw[:PVVEP08_HEADER_BYTES])
-                mut[324:332] = struct.pack("<ff", bad_s3d, bad_evo)
+                mut[324:332] = mut_slice
                 mut[68:72] = struct.pack("<I", compute_pvvep08_header_crc32c(bytes(mut)))
                 with self.assertRaises(ValueError):
                     Pvvep08Header.unpack_checked(bytes(mut))
 
-            mut4 = bytearray(raw[:PVVEP08_HEADER_BYTES])
-            mut4[300] = 4
-            mut4[68:72] = struct.pack("<I", compute_pvvep08_header_crc32c(bytes(mut4)))
-            with self.assertRaises(ValueError):
-                Pvvep08Header.unpack_checked(bytes(mut4))
+            # Retired modes {0, 1, 2} and unknown modes {4, 255} fail closed
+            for bad_mode in (0, 1, 2, 4, 255):
+                mut_m = bytearray(raw[:PVVEP08_HEADER_BYTES])
+                mut_m[300] = bad_mode
+                mut_m[68:72] = struct.pack("<I", compute_pvvep08_header_crc32c(bytes(mut_m)))
+                with self.assertRaises(ValueError):
+                    Pvvep08Header.unpack_checked(bytes(mut_m))
 
     def test_v82_all_regimes_gap_guard_and_fail_closed_api(self) -> None:
         s3d, evo, wt = _make_golden_towers()
@@ -210,22 +190,31 @@ class TestV82PoeFusionAndWire(unittest.TestCase):
         self.assertEqual(float(out_deep.beta_evo[7]), float(out_deep.beta_evo[4]))
         self.assertTrue(np.all(out_deep.alpha_3d + out_deep.beta_evo <= 1.0 + 1e-6))
 
-        # 0-ULP identity to v8.1 on Dual DeNovo orphan and 3D-only
-        for use_evo in (evo, None):
-            v81 = fuse_pvvep08_towers_numpy(
-                s3d_out=s3d, evo_out=use_evo, wt_aa=wt, c_3d=zeros_c3, has_msa_col=all_f,
-                tier_neff=0.0, fusion_mode=FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81,
-                coord_valid=all_t, structure_modality=StructureModality.ALPHAFOLD, plddt=plddt_dual,
-            )
-            v82 = fuse_pvvep08_towers_numpy(
-                s3d_out=s3d, evo_out=use_evo, wt_aa=wt, c_3d=zeros_c3, has_msa_col=all_f,
-                tier_neff=0.0, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
-                coord_valid=all_t, structure_modality=StructureModality.ALPHAFOLD,
-                plddt=plddt_dual, tier_scalars=ts_dual if use_evo is not None else None,
-            )
-            self.assertTrue(np.array_equal(v82.alpha_3d, v81.alpha_3d))
-            self.assertTrue(np.array_equal(v82.beta_evo, v81.beta_evo))
-            self.assertEqual(v82.sigma_fused_nats, v81.sigma_fused_nats)
+        # 0-ULP identity between Dual DeNovo orphan (N_eff=0) and 3D-only
+        dual_orphan = fuse_pvvep08_towers_numpy(
+            s3d_out=s3d, evo_out=evo, wt_aa=wt, c_3d=zeros_c3, has_msa_col=all_f,
+            tier_neff=0.0, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
+            coord_valid=all_t, structure_modality=StructureModality.ALPHAFOLD,
+            plddt=plddt_dual, tier_scalars=ts_dual,
+        )
+        only_3d = fuse_pvvep08_towers_numpy(
+            s3d_out=s3d, evo_out=None, wt_aa=wt, c_3d=zeros_c3, has_msa_col=all_f,
+            tier_neff=0.0, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
+            coord_valid=all_t, structure_modality=StructureModality.ALPHAFOLD,
+            plddt=plddt_dual, tier_scalars=None,
+        )
+        self.assertTrue(np.array_equal(dual_orphan.alpha_3d, only_3d.alpha_3d))
+        self.assertTrue(np.array_equal(dual_orphan.beta_evo, only_3d.beta_evo))
+        self.assertEqual(dual_orphan.sigma_fused_nats, only_3d.sigma_fused_nats)
+
+        # Retired fusion modes fail closed at fuse_pvvep08_towers_numpy
+        for bad_fm in (0, 1, 2, 4, 255):
+            with self.assertRaises(ValueError):
+                fuse_pvvep08_towers_numpy(
+                    s3d_out=s3d, evo_out=None, wt_aa=wt, c_3d=zeros_c3, has_msa_col=None,
+                    tier_neff=0.0, fusion_mode=bad_fm,
+                    coord_valid=all_t, structure_modality=StructureModality.EXPERIMENTAL,
+                )
 
         # MSA-only deep & shallow (no blow-up, cons_site applied)
         for neff, exp_m in ((200.0, 200.0 / 208.0), (2.0, 0.2)):
@@ -262,9 +251,6 @@ class TestV82PoeFusionAndWire(unittest.TestCase):
         )
         self.assertTrue(np.all(non_ov.alpha_3d[:4] == 1.0))
         self.assertTrue(np.all(non_ov.beta_evo[:4] == 0.0))
-
-        # Verify PVVEP08_MAX_INFO_GAIN_NATS exact bit pattern preserved
-        self.assertEqual(struct.unpack("<I", struct.pack("<f", PVVEP08_MAX_INFO_GAIN_NATS))[0], 0x403F_BA14)
 
     def test_v82_python_rust_golden_numerical_parity(self) -> None:
         """Exact golden vectors matched verbatim against Rust `test_pvvep08_v82_python_rust_golden_numerical_parity` (< 1e-6)."""
@@ -305,21 +291,20 @@ class TestV82PoeFusionAndWire(unittest.TestCase):
         self.assertAlmostEqual(float(out1.fused_single_de_nats[4, 7]), 0.2873891423, places=6)
         self.assertAlmostEqual(float(out1.sigma_fused_nats), 0.2377183014, places=6)
 
-        # Case 2: dual_shallow_r174
+        # Case 2: dual_shallow_poe_f1 (r_evo = 1.0, tier_neff = 2.0, N2 norm = 1/1.2)
         out2 = fuse_pvvep08_towers_numpy(
             s3d_out=s3d, evo_out=evo, wt_aa=wt, c_3d=zeros_c3, has_msa_col=hmc1,
             tier_neff=2.0, shell_log1p_neff=(0.0,) * 5,
             s3d_potts_temp=1.25, evo_potts_temp=0.90,
             fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
-            s3d_info_gain_nats=0.50, evo_info_gain_nats=0.87,
             coord_valid=cv1, structure_modality=StructureModality.ALPHAFOLD,
             plddt=plddt1, tier_scalars=ts1,
         )
-        self.assertTrue(np.allclose(out2.alpha_3d, [0.7418398, 0.0, 0.0, 0.0370920, 0.3338279, 0.7121662, 0.7418398, 0.0], atol=1e-6))
-        self.assertTrue(np.allclose(out2.beta_evo, [0.2581602, 0.2323442, 0.2581602, 0.0, 0.2323442, 0.2478338, 0.0, 0.2323442], atol=1e-6))
-        self.assertAlmostEqual(float(out2.fused_single_de_nats[0, 1]), 0.5905044517, places=6)
-        self.assertAlmostEqual(float(out2.fused_single_de_nats[4, 7]), 0.2742729932, places=6)
-        self.assertAlmostEqual(float(out2.sigma_fused_nats), 0.2465951711, places=6)
+        self.assertTrue(np.allclose(out2.alpha_3d, [0.8333333, 0.0, 0.0, 0.0416667, 0.375, 0.8, 0.8333333, 0.0], atol=1e-6))
+        self.assertTrue(np.allclose(out2.beta_evo, [0.1666667, 0.15, 0.1666667, 0.0, 0.15, 0.16, 0.0, 0.15], atol=1e-6))
+        self.assertAlmostEqual(float(out2.fused_single_de_nats[0, 1]), 0.5399999943, places=6)
+        self.assertAlmostEqual(float(out2.fused_single_de_nats[4, 7]), 0.1860000060, places=6)
+        self.assertAlmostEqual(float(out2.sigma_fused_nats), 0.2682849663, places=6)
 
         # Case 3: non_overlapping
         out3 = fuse_pvvep08_towers_numpy(

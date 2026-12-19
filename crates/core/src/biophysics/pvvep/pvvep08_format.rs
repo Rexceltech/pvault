@@ -33,11 +33,10 @@ use super::types::{
     PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS, PVVEP07_STRUCT3D_NODE_IN_DIM,
     PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS, PVVEP07_WEIGHT_DTYPE_FP32_BLIS, PVVEP08_ALIGN,
     PVVEP08_EVO_BOLTZ_GATE_OUT_DIM, PVVEP08_EVO_NODE_IN_DIM, PVVEP08_HEADER_BYTES,
-    PVVEP08_HEADER_RESERVED_BYTES, PVVEP08_MAGIC, PVVEP08_MAX_INFO_GAIN_NATS,
-    PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS, PVVEP08_VERSION, Pvvep07HeaderFlags, Pvvep08FusionMode,
-    Pvvep08Struct3dPhysSkipWeights, PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS,
-    VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX, VEP_RBF_D_MIN, compute_pvvep07_struct3d_edge_in_dim,
-    compute_pvvep08_evo_edge_in_dim,
+    PVVEP08_HEADER_RESERVED_BYTES, PVVEP08_MAGIC, PVVEP08_S3D_PHYS_SKIP_SLAB_FLOATS,
+    PVVEP08_VERSION, Pvvep07HeaderFlags, Pvvep08FusionMode, Pvvep08Struct3dPhysSkipWeights,
+    PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
+    VEP_RBF_D_MIN, compute_pvvep07_struct3d_edge_in_dim, compute_pvvep08_evo_edge_in_dim,
 };
 use crate::epistasis::Pvvep08IndelPhysMode;
 use crate::sha256::Sha256Hasher;
@@ -123,10 +122,7 @@ pub struct RawPvvep08Header {
     pub fusion_indel_phys3d_alpha: f32,
     pub s3d_potts_temp: f32,
     pub evo_potts_temp: f32,
-    // v8.1 First-Principles Fusion information-gain priors [324..332) (2*f32 = 8 B; 0.0 for v8.0 modes 0/1)
-    pub s3d_info_gain_nats: f32,
-    pub evo_info_gain_nats: f32,
-    // Zero reserved tail [332..512) (180 B)
+    // Zero reserved tail [324..512) (188 B)
     pub reserved: [u8; PVVEP08_HEADER_RESERVED_BYTES],
 }
 
@@ -153,9 +149,7 @@ const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, rms_min_scale) == 
 const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, fusion_indel_phys3d_alpha) == 312);
 const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, s3d_potts_temp) == 316);
 const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, evo_potts_temp) == 320);
-const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, s3d_info_gain_nats) == 324);
-const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, evo_info_gain_nats) == 328);
-const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, reserved) == 332);
+const _: () = assert!(core::mem::offset_of!(RawPvvep08Header, reserved) == 324);
 
 /// Computes exact 508-byte `header_crc32c` over `header[0..68] || header[72..512]` matching
 /// `pvvep08.py::Pvvep08Header.pack`.
@@ -240,15 +234,13 @@ pub struct Pvvep08FusionConfig {
     pub fusion_indel_phys3d_alpha: f32,
     pub s3d_potts_temp: f32,
     pub evo_potts_temp: f32,
-    pub s3d_info_gain_nats: f32,
-    pub evo_info_gain_nats: f32,
 }
 
 impl Default for Pvvep08FusionConfig {
     fn default() -> Self {
         Self {
             ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
-            fusion_mode: Pvvep08FusionMode::EqualConvexLop,
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
             indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
             indel_reg_policy: IndelRegisterPolicy::default(),
             rms_eps: PVVEP07_DEFAULT_RMS_EPS,
@@ -256,8 +248,6 @@ impl Default for Pvvep08FusionConfig {
             fusion_indel_phys3d_alpha: 1.0_f32,
             s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
             evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
-            s3d_info_gain_nats: 0.0_f32,
-            evo_info_gain_nats: 0.0_f32,
         }
     }
 }
@@ -649,8 +639,7 @@ fn validate_v8_header_meta(
         return Err(PvvepError::UnsupportedWeightDtype(hdr.weight_dtype));
     }
     let fusion_mode = Pvvep08FusionMode::from_u8(hdr.fusion_mode)
-        .ok_or(PvvepError::InvalidDimensions("invalid PVVEP08 fusion_mode"))?;
-    validate_v8_info_gain_priors(fusion_mode, hdr.s3d_info_gain_nats, hdr.evo_info_gain_nats)?;
+        .ok_or(PvvepError::UnsupportedFusionMode(hdr.fusion_mode))?;
     let use_blosum_pca4 = match hdr.evo_use_blosum_pca4_edge {
         0 => false,
         1 => true,
@@ -699,46 +688,8 @@ fn validate_v8_header_meta(
         fusion_indel_phys3d_alpha: hdr.fusion_indel_phys3d_alpha,
         s3d_potts_temp: hdr.s3d_potts_temp,
         evo_potts_temp: hdr.evo_potts_temp,
-        s3d_info_gain_nats: hdr.s3d_info_gain_nats,
-        evo_info_gain_nats: hdr.evo_info_gain_nats,
     };
     Ok((flags, fusion, use_blosum_pca4))
-}
-
-fn validate_v8_info_gain_priors(
-    fusion_mode: Pvvep08FusionMode,
-    s3d_info_gain_nats: f32,
-    evo_info_gain_nats: f32,
-) -> Result<(), PvvepError> {
-    let both_pos_zero = s3d_info_gain_nats.to_bits() == 0 && evo_info_gain_nats.to_bits() == 0;
-    match fusion_mode {
-        Pvvep08FusionMode::EqualConvexLop | Pvvep08FusionMode::ShannonDivK1ConvexLop => {
-            if !both_pos_zero {
-                return Err(PvvepError::InvalidDimensions(
-                    "s3d_info_gain_nats and evo_info_gain_nats must be +0.0 for fusion_mode in {0, 1}",
-                ));
-            }
-            Ok(())
-        }
-        Pvvep08FusionMode::FirstPrinciplesReliabilityV81
-        | Pvvep08FusionMode::AdditiveBayesianPoeV82 => {
-            if both_pos_zero {
-                return Ok(());
-            }
-            let valid_pair = s3d_info_gain_nats.is_finite()
-                && evo_info_gain_nats.is_finite()
-                && s3d_info_gain_nats > 0.0_f32
-                && s3d_info_gain_nats <= PVVEP08_MAX_INFO_GAIN_NATS
-                && evo_info_gain_nats > 0.0_f32
-                && evo_info_gain_nats <= PVVEP08_MAX_INFO_GAIN_NATS;
-            if !valid_pair {
-                return Err(PvvepError::InvalidDimensions(
-                    "fusion_mode in {2, 3} requires (s3d_info_gain_nats, evo_info_gain_nats) both +0.0 or both finite in (0.0, ln(20)]",
-                ));
-            }
-            Ok(())
-        }
-    }
 }
 
 fn validate_v8_s3d_floats_and_stride(hdr: &RawPvvep08Header) -> Result<(usize, usize), PvvepError> {
@@ -1306,8 +1257,6 @@ pub struct SyntheticPvvep08Spec {
     pub fusion_indel_phys3d_alpha: f32,
     pub s3d_potts_temp: f32,
     pub evo_potts_temp: f32,
-    pub s3d_info_gain_nats: f32,
-    pub evo_info_gain_nats: f32,
     pub s3d_indel_hb_weights: [f32; PVVEP07_NUM_S3D_INDEL_HB_WEIGHTS],
     pub s3d_phys_skip_weights: Pvvep08Struct3dPhysSkipWeights,
     pub seed: u64,
@@ -1329,14 +1278,12 @@ impl Default for SyntheticPvvep08Spec {
             evo_hopfield_rank: u32::try_from(PVVEP07_DEFAULT_HOPFIELD_RANK).unwrap_or(8),
             evo_use_gauss_dca_skip: false,
             evo_use_blosum_pca4_edge: false,
-            fusion_mode: Pvvep08FusionMode::EqualConvexLop,
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
             indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
             indel_reg_half_win: PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
             fusion_indel_phys3d_alpha: 1.0_f32,
             s3d_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
             evo_potts_temp: PVVEP07_DEFAULT_POTTS_TEMP,
-            s3d_info_gain_nats: 0.0_f32,
-            evo_info_gain_nats: 0.0_f32,
             s3d_indel_hb_weights: [0.5_f32, 0.5_f32],
             s3d_phys_skip_weights: Pvvep08Struct3dPhysSkipWeights::default(),
             seed: 42,
@@ -1546,8 +1493,6 @@ fn build_synthetic_v8_header(
         fusion_indel_phys3d_alpha: spec.fusion_indel_phys3d_alpha,
         s3d_potts_temp: spec.s3d_potts_temp,
         evo_potts_temp: spec.evo_potts_temp,
-        s3d_info_gain_nats: spec.s3d_info_gain_nats,
-        evo_info_gain_nats: spec.evo_info_gain_nats,
         reserved: [0u8; PVVEP08_HEADER_RESERVED_BYTES],
     }
 }

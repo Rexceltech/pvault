@@ -140,14 +140,11 @@ from .pvvep08_numpy import (  # noqa: F401
     PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     MmapPvvep08Model,
     Pvvep08Header,
-    _LN_20_F64,
     _PVVEP08_HEADER_STRUCT,
     _compute_s3d_v4_phys_skip_numpy,
     _softplus_np_f32,
-    compute_convex_lop_weights_site_numpy,
-    compute_d4_div_k1_laplace_factor_numpy,
+    compute_n_eff_div_numpy,
     compute_pvvep08_header_crc32c,
-    compute_shannon_info_gain_site_numpy,
     numpy_infer_pvvep08_evo,
     numpy_infer_pvvep08_struct3d,
     numpy_pvvep08_fuse_towers,
@@ -926,20 +923,14 @@ def _parse_pvvep08_fusion_mode(raw: int | str | Pvvep08FusionMode) -> int:
     if isinstance(raw, Pvvep08FusionMode):
         return int(raw)
     if isinstance(raw, int) and not isinstance(raw, bool):
-        if raw in (0, 1, 2, 3):
+        if raw == int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82):
             return raw
-        raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw}")
+        raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw} (expected 3 = v82_poe)")
     s = str(raw).strip().lower()
-    if s in ("0", "d3_eq", "d3-eq", "equal", "equal_convex_lop"):
-        return int(Pvvep08FusionMode.EQUAL_CONVEX_LOP)
-    if s in ("1", "d4_div_k1", "d4-div-k1", "shannon", "shannon_div_k1_convex_lop"):
-        return int(Pvvep08FusionMode.SHANNON_DIV_K1_CONVEX_LOP)
-    if s in ("2", "v81_fp", "v81-fp", "v81", "first_principles_reliability_v81"):
-        return int(Pvvep08FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81)
     if s in ("3", "v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "additive_bayesian_poe_v82"):
         return int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82)
     raise ValueError(
-        f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp | v82_poe)"
+        f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected v82_poe / poe_f1 / 3)"
     )
 
 
@@ -1074,15 +1065,13 @@ def export_pvvep08_binary(
     struct3d_checkpoints: list[str | Path] | None = None,
     evo_checkpoints: list[str | Path] | None = None,
     out_path: str | Path,
-    fusion_mode: int | str | Pvvep08FusionMode = Pvvep08FusionMode.EQUAL_CONVEX_LOP,
+    fusion_mode: int | str | Pvvep08FusionMode = Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82,
     indel_reg_half_win: int = PVVEP07_DEFAULT_INDEL_REG_HALF_WIN,
     rms_eps: float = PVVEP07_DEFAULT_RMS_EPS,
     rms_min_scale: float = PVVEP07_DEFAULT_RMS_MIN_SCALE,
     fusion_indel_phys3d_alpha: float = PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA,
     s3d_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
     evo_potts_temp: float = PVVEP07_DEFAULT_POTTS_TEMP,
-    s3d_info_gain_nats: float = 0.0,
-    evo_info_gain_nats: float = 0.0,
     drop_hopfield: bool = False,
     use_raw_weights: bool = False,
     verify_struct3d_samples: list[Any] | None = None,
@@ -1337,8 +1326,6 @@ def export_pvvep08_binary(
         fusion_indel_phys3d_alpha=float(fusion_indel_phys3d_alpha),
         s3d_potts_temp=float(s3d_potts_temp),
         evo_potts_temp=float(evo_potts_temp),
-        s3d_info_gain_nats=float(s3d_info_gain_nats),
-        evo_info_gain_nats=float(evo_info_gain_nats),
     )
 
     header_bytes = hdr.pack()
@@ -1410,12 +1397,10 @@ __all__ = [
     "build_synthetic_evo_v6_sample",
     "collate_evo_v6_batch",
     "collate_evo_v6_packed",
-    "compute_convex_lop_weights_site_numpy",
-    "compute_d4_div_k1_laplace_factor_numpy",
     "compute_evo_v6_edge_features_packed_torch",
     "compute_evo_v6_edge_features_torch",
+    "compute_n_eff_div_numpy",
     "compute_pvvep08_header_crc32c",
-    "compute_shannon_info_gain_site_numpy",
     "export_pvvep08_binary",
     "numpy_infer_pvvep08_evo",
     "numpy_infer_pvvep08_struct3d",

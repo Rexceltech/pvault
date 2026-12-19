@@ -34,7 +34,6 @@ from ..constants import (
     PVVEP08_MAGIC,
     PVVEP08_MAX_FUSION_INDEL_PHYS3D_ALPHA,
     PVVEP08_MAX_HOPFIELD_RANK,
-    PVVEP08_MAX_INFO_GAIN_NATS,
     PVVEP08_MAX_MEMBERS,
     PVVEP08_MAX_POTTS_TEMP,
     PVVEP08_S3D_PHYS_SKIP_ACTIVE_LEN,
@@ -56,34 +55,23 @@ from .layout import (
 # S3D    [104..184): 16I 4f = 80 B
 # Evo    [184..288): 18I 8f = 104 B
 # Fusion [288..324): 3I 2B 2s 5f = 36 B
-# InfoG  [324..332): 2f = 8 B (v8.1 prior nats; +0.0 for v8.0 modes 0/1)
-# Tail   [332..512): 180s = 180 B
-_PVVEP08_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("<8s2I6Q2I32s16I4f18I8f3I2B2s5f2f180s")
+# Tail   [324..512): 188s = 188 B
+_PVVEP08_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("<8s2I6Q2I32s16I4f18I8f3I2B2s5f188s")
 if _PVVEP08_HEADER_STRUCT.size != PVVEP08_HEADER_BYTES:
     raise AssertionError("PVVEP08 header struct must be exactly 512 bytes")
-
-
-def _f32_bits(val: float) -> int:
-    return int(struct.unpack("<I", struct.pack("<f", float(val)))[0])
 
 
 def parse_fusion_mode(raw: int | str | FusionMode) -> FusionMode:
     if isinstance(raw, FusionMode):
         return raw
     if isinstance(raw, int) and not isinstance(raw, bool):
-        if raw in (0, 1, 2, 3):
-            return FusionMode(raw)
-        raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw}")
+        if raw == int(FusionMode.ADDITIVE_BAYESIAN_POE_V82):
+            return FusionMode.ADDITIVE_BAYESIAN_POE_V82
+        raise ValueError(f"Unsupported PVVEP08 fusion_mode int: {raw} (expected 3 = v82_poe)")
     s = str(raw).strip().lower()
-    if s in ("0", "d3_eq", "d3-eq", "equal", "equal_convex_lop"):
-        return FusionMode.EQUAL_CONVEX_LOP
-    if s in ("1", "d4_div_k1", "d4-div-k1", "shannon", "shannon_div_k1_convex_lop"):
-        return FusionMode.SHANNON_DIV_K1_CONVEX_LOP
-    if s in ("2", "v81_fp", "v81-fp", "v81", "first_principles_reliability_v81"):
-        return FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81
     if s in ("3", "v82_poe", "v82-poe", "poe_f1", "poe-f1", "v82", "additive_bayesian_poe_v82"):
         return FusionMode.ADDITIVE_BAYESIAN_POE_V82
-    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected d3_eq | d4_div_k1 | v81_fp | v82_poe)")
+    raise ValueError(f"Unsupported PVVEP08 fusion_mode: {raw!r} (expected v82_poe / poe_f1 / 3)")
 
 
 def parse_indel_phys_mode(raw: int | str | IndelPhysicsMode) -> tuple[int, IndelPhysicsMode]:
@@ -191,8 +179,6 @@ class Pvvep08Header:
     s3d_potts_temp: float
     evo_potts_temp: float
     indel_phys_mode: int = 0
-    s3d_info_gain_nats: float = 0.0
-    evo_info_gain_nats: float = 0.0
 
     @property
     def has_struct3d(self) -> bool:
@@ -271,28 +257,10 @@ class Pvvep08Header:
         )
         if self.payload_bytes != expected_payload:
             raise ValueError(f"PVVEP08 payload_bytes mismatch: {self.payload_bytes} != {expected_payload}")
-        if self.fusion_mode not in (0, 1, 2, 3):
-            raise ValueError(f"Unsupported PVVEP08 fusion_mode: {self.fusion_mode}")
-        s3d_ig_bits, evo_ig_bits = _f32_bits(self.s3d_info_gain_nats), _f32_bits(self.evo_info_gain_nats)
-        both_pos_zero = s3d_ig_bits == 0 and evo_ig_bits == 0
-        if self.fusion_mode in (0, 1):
-            if not both_pos_zero:
-                raise ValueError(
-                    f"PVVEP08 fusion_mode {self.fusion_mode} requires +0.0 info_gain priors, "
-                    f"got ({self.s3d_info_gain_nats!r}, {self.evo_info_gain_nats!r})"
-                )
-        elif not both_pos_zero:
-            s3d_ig_f32, evo_ig_f32 = float(np.float32(self.s3d_info_gain_nats)), float(np.float32(self.evo_info_gain_nats))
-            if not (
-                math.isfinite(s3d_ig_f32)
-                and math.isfinite(evo_ig_f32)
-                and 0.0 < s3d_ig_f32 <= PVVEP08_MAX_INFO_GAIN_NATS
-                and 0.0 < evo_ig_f32 <= PVVEP08_MAX_INFO_GAIN_NATS
-            ):
-                raise ValueError(
-                    f"PVVEP08 fusion_mode={self.fusion_mode} requires info_gain priors both +0.0 or both finite in "
-                    f"(0.0, {PVVEP08_MAX_INFO_GAIN_NATS}], got ({self.s3d_info_gain_nats!r}, {self.evo_info_gain_nats!r})"
-                )
+        if self.fusion_mode != int(FusionMode.ADDITIVE_BAYESIAN_POE_V82):
+            raise ValueError(
+                f"Unsupported PVVEP08 fusion_mode: {self.fusion_mode} (expected 3 = ADDITIVE_BAYESIAN_POE_V82)"
+            )
         if self.evo_use_blosum_pca4_edge not in (0, 1):
             raise ValueError(f"Unsupported PVVEP08 evo_use_blosum_pca4_edge: {self.evo_use_blosum_pca4_edge}")
         if self.indel_phys_mode not in (0, 1):
@@ -363,7 +331,6 @@ class Pvvep08Header:
             int(self.fusion_mode), int(self.evo_use_blosum_pca4_edge), bytes((int(self.indel_phys_mode), 0)),
             float(self.rms_eps), float(self.rms_min_scale), float(self.fusion_indel_phys3d_alpha),
             float(self.s3d_potts_temp), float(self.evo_potts_temp),
-            float(self.s3d_info_gain_nats), float(self.evo_info_gain_nats),
             b"\x00" * PVVEP08_HEADER_RESERVED_BYTES,
         )
         hcrc = compute_pvvep08_header_crc32c(raw_zero)
@@ -383,7 +350,7 @@ class Pvvep08Header:
         if actual_hcrc != vals[10]:
             raise ValueError(f"PVVEP08 header CRC32C mismatch: stored=0x{vals[10]:08x}, actual=0x{actual_hcrc:08x}")
         config_pad = vals[63]
-        if config_pad[0] not in (0, 1) or config_pad[1] != 0 or any(b != 0 for b in vals[71]):
+        if config_pad[0] not in (0, 1) or config_pad[1] != 0 or any(b != 0 for b in vals[69]):
             raise ValueError("Invalid config_pad[0] (>1) or non-zero config_pad[1]/reserved tail bytes in PVVEP08 header")
         hdr = cls(
             magic=vals[0], version=vals[1], flags=vals[2], payload_offset=vals[3], payload_bytes=vals[4],
@@ -409,7 +376,6 @@ class Pvvep08Header:
             fusion_mode=vals[61], evo_use_blosum_pca4_edge=vals[62],
             rms_eps=vals[64], rms_min_scale=vals[65], fusion_indel_phys3d_alpha=vals[66],
             s3d_potts_temp=vals[67], evo_potts_temp=vals[68], indel_phys_mode=int(config_pad[0]),
-            s3d_info_gain_nats=vals[69], evo_info_gain_nats=vals[70],
         )
         hdr.validate()
         return hdr

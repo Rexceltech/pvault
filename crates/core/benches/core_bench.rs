@@ -1812,7 +1812,7 @@ fn bench_pvvep08_500aa_variant(
         evo_j_low_rank: 16,
         evo_hopfield_rank: 8,
         evo_use_blosum_pca4_edge: use_pca4,
-        fusion_mode: Pvvep08FusionMode::ShannonDivK1ConvexLop,
+        fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
         ..SyntheticPvvep08Spec::default()
     });
     let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("view PVVEP08");

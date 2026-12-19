@@ -7292,9 +7292,9 @@ def _cli() -> None:
     parser.add_argument("--out", required=True, help="Output .pvvep binary path")
     parser.add_argument(
         "--fusion-mode",
-        choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons", "d3_eq", "d4_div_k1"),
+        choices=("per_residue_convex", "global", "c3d_gated_additive", "c3d_gated_additive_cons", "v82_poe"),
         default=None,
-        help="Late-fusion mode (PVVEP02 default: per_residue_convex; PVVEP08 default: d3_eq, valid: d3_eq|d4_div_k1)",
+        help="Late-fusion mode (PVVEP02 default: per_residue_convex; PVVEP08 default: v82_poe)",
     )
     parser.add_argument(
         "--fusion-cons-lambda",
@@ -7474,13 +7474,13 @@ def _cli() -> None:
             from .pvvep08 import PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA, export_pvvep08_binary
 
             if args.fusion_mode is None:
-                v8_mode = "d3_eq"
-            elif args.fusion_mode in ("d3_eq", "d4_div_k1"):
+                v8_mode = "v82_poe"
+            elif args.fusion_mode == "v82_poe":
                 v8_mode = args.fusion_mode
             else:
                 raise ValueError(
                     f"Unsupported --fusion-mode {args.fusion_mode!r} for --format pvvep08 "
-                    "(expected 'd3_eq' or 'd4_div_k1')"
+                    "(expected 'v82_poe')"
                 )
             v8_indel_phys_alpha = (
                 PVVEP08_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA

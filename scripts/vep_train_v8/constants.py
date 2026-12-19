@@ -49,12 +49,9 @@ class TowerKind(StrEnum):
 
 
 class FusionMode(IntEnum):
-    """Closed analytical Convex LoP / v8.1 reliability / v8.2 additive Bayesian PoE fusion mode."""
+    """Closed analytical `v8.2` Additive Bayesian `PoE-F1` fusion mode (`INV-V82-POE-FUSION-1`)."""
 
-    EQUAL_CONVEX_LOP = 0  # D3-eq
-    SHANNON_DIV_K1_CONVEX_LOP = 1  # D4-div-k1
-    FIRST_PRINCIPLES_RELIABILITY_V81 = 2  # v8.1-fp
-    ADDITIVE_BAYESIAN_POE_V82 = 3  # v8.2-poe
+    ADDITIVE_BAYESIAN_POE_V82 = 3  # v8.2-poe / PoE-F1
 
 
 class EvalRegime(StrEnum):
@@ -444,8 +441,7 @@ PVVEP08_MAGIC: Final[bytes] = b"PVVEP08\x00"
 PVVEP08_VERSION: Final[int] = 8
 PVVEP08_ALIGN: Final[int] = 64
 PVVEP08_HEADER_BYTES: Final[int] = 512
-PVVEP08_HEADER_RESERVED_BYTES: Final[int] = 180
-PVVEP08_MAX_INFO_GAIN_NATS: Final[float] = float(np.float32(np.log(20.0)))
+PVVEP08_HEADER_RESERVED_BYTES: Final[int] = 188
 PVVEP08_V81_NEFF_RAMP_K: Final[float] = 8.0
 PVVEP08_MAX_MEMBERS: Final[int] = 5
 PVVEP08_MAX_FILE_BYTES: Final[int] = 128 * 1024 * 1024

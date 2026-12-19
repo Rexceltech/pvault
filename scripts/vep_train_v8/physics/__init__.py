@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-`torch` `PVVEP08` analytical physics: 2-pass Convex LoP fusion, 6-site `sqrt(w_i w_j)`
-Hamiltonian, `UnifiedMdi` indel scoring, and `C0`/`C1`/`C2-fix-ins-bbvol-anmclos` 3D indel physics.
+"""Zero-`torch` `PVVEP08` analytical physics: 2-pass `v8.2` Additive Bayesian `PoE-F1` fusion,
+6-site `sqrt(w_i w_j)` Hamiltonian, `UnifiedMdi` indel scoring, and `C0`/`C1`/`C2-fix-ins-bbvol-anmclos` 3D indel physics.
 
 Strictly ZERO `torch` imports (`INV-V8-ZERO-TORCH-1`).
 """
@@ -13,9 +13,7 @@ from .fusion import (
     EvoInferOutput,
     FusedTowerOutput,
     Struct3dInferOutput,
-    compute_convex_lop_weights_site_numpy,
-    compute_d4_div_k1_laplace_factor_numpy,
-    compute_shannon_info_gain_site_numpy,
+    compute_n_eff_div_numpy,
     compute_tower_cond_and_single_de_numpy,
     compute_tower_cond_w_numpy,
     eval_sqrtw_md_coupling_raw_nats_numpy,
@@ -45,10 +43,8 @@ __all__: Final[tuple[str, ...]] = (
     "Struct3dInferOutput",
     "build_indel_3d_site_track_numpy",
     "compute_afdb_packing_c3d_numpy",
-    "compute_convex_lop_weights_site_numpy",
-    "compute_d4_div_k1_laplace_factor_numpy",
+    "compute_n_eff_div_numpy",
     "compute_nonlocal_ca10_counts_numpy",
-    "compute_shannon_info_gain_site_numpy",
     "compute_tower_cond_and_single_de_numpy",
     "compute_tower_cond_w_numpy",
     "diff_wt_to_edit_span",

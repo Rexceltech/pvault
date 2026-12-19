@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -47,8 +50,7 @@ from vep_train.pvvep08 import (
     build_synthetic_evo_v6_sample,
     collate_evo_v6_batch,
     collate_evo_v6_packed,
-    compute_convex_lop_weights_site_numpy,
-    compute_d4_div_k1_laplace_factor_numpy,
+    compute_n_eff_div_numpy,
     export_pvvep08_binary,
     numpy_infer_pvvep08_evo,
     numpy_infer_pvvep08_struct3d,
@@ -218,7 +220,7 @@ class TestPvvep08Parity(unittest.TestCase):
                         struct3d_checkpoints=[s3d_ckpt],
                         evo_checkpoints=[evo_ckpt],
                         out_path=out_bin,
-                        fusion_mode=Pvvep08FusionMode.SHANNON_DIV_K1_CONVEX_LOP if use_pca4 else Pvvep08FusionMode.EQUAL_CONVEX_LOP,
+                        fusion_mode=Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82,
                         s3d_potts_temp=1.314,
                         evo_potts_temp=2.255,
                         parity_tol=1.0e-5,
@@ -292,95 +294,107 @@ class TestPvvep08Parity(unittest.TestCase):
 
         s3d_out = _make_tower(False)
         evo_out = _make_tower(True)
-        c_3d = np.linspace(0.0, 1.0, seq_len, dtype=np.float32)  # c_3d[0] == 0 boundary
+        plddt = np.linspace(30.0, 90.0, seq_len, dtype=np.float32)  # c_3d[0] == 0 boundary
+        coord_valid = np.ones((seq_len,), dtype=np.bool_)
         has_col = np.ones((seq_len,), dtype=np.bool_)
         has_col[-1] = False  # m_evo[-1] == 0 boundary
+        ts = np.zeros((seq_len, 4), dtype=np.float32)
+        ts[:, 1] = np.linspace(0.0, 1.0, seq_len, dtype=np.float32)
 
-        for mode in (Pvvep08FusionMode.EQUAL_CONVEX_LOP, Pvvep08FusionMode.SHANNON_DIV_K1_CONVEX_LOP):
-            fused = numpy_pvvep08_fuse_towers(
-                s3d_out=s3d_out,
-                evo_out=evo_out,
-                wt_aa=wt,
-                c_3d=c_3d,
-                has_msa_col=has_col,
-                tier_neff=64.0,
-                shell_log1p_neff=[1.5, 2.0, 2.5, 3.0, 3.5],
-                fusion_mode=int(mode),
-                s3d_potts_temp=1.314,
-                evo_potts_temp=2.255,
-            )
-            a3 = fused["alpha_3d"]
-            be = fused["beta_evo"]
-            self.assertTrue(bool(np.all(a3 + be <= 1.0 + 1e-6)))
-            t3 = fused["s3d_potts_temp"]
-            te = fused["evo_potts_temp"]
-            alive_all = np.ones((seq_len,), dtype=np.bool_)
+        fused = numpy_pvvep08_fuse_towers(
+            s3d_out=s3d_out,
+            evo_out=evo_out,
+            wt_aa=wt,
+            has_msa_col=has_col,
+            tier_neff=64.0,
+            shell_log1p_neff=[1.5, 2.0, 2.5, 3.0, 3.5],
+            fusion_mode=int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82),
+            s3d_potts_temp=1.314,
+            evo_potts_temp=2.255,
+            coord_valid=coord_valid,
+            structure_modality=2,
+            plddt=plddt,
+            tier_scalars=ts,
+        )
+        a3 = fused["alpha_3d"]
+        be = fused["beta_evo"]
+        self.assertTrue(bool(np.all(a3 + be <= 1.0 + 1e-6)))
+        t3 = fused["s3d_potts_temp"]
+        te = fused["evo_potts_temp"]
+        alive_all = np.ones((seq_len,), dtype=np.bool_)
 
-            def _bf(seq: np.ndarray, alive: np.ndarray) -> float:
-                return (
-                    _brute_force_ew_f64(s3d_out["h_i"], s3d_out["j_ij"], nbr, em, a3, seq, alive) / t3
-                    + _brute_force_ew_f64(
-                        evo_out["h_i"], evo_out["j_ij"], nbr, em, be, seq, alive,
-                        evo_out["hopfield_w"], evo_out["hopfield_gamma_eff"],
-                    ) / te
-                )
-
-            e_wt = _bf(wt, alive_all)
-            # Multi-mutant including both w_i == 0 endpoints
-            muts = [(0, int((wt[0] + 1) % 20)), (3, int((wt[3] + 4) % 20)), (6, int((wt[6] + 7) % 20)), (seq_len - 1, int((wt[-1] + 2) % 20))]
-            seq_m = wt.copy()
-            for p, a in muts:
-                seq_m[p] = a
-            exp_mm = _bf(seq_m, alive_all) - e_wt
-            got_mm = (
-                sum(float(fused["fused_single_de_nats"][p, a]) for p, a in muts)
-                + eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(s3d_out["j_ij"], nbr, em, a3, wt, muts) / t3
-                + eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(
-                    evo_out["j_ij"], nbr, em, be, wt, muts,
-                    hopfield_w=evo_out["hopfield_w"], hopfield_gamma_eff=evo_out["hopfield_gamma_eff"],
+        def _bf(seq: np.ndarray, alive: np.ndarray) -> float:
+            return (
+                _brute_force_ew_f64(s3d_out["h_i"], s3d_out["j_ij"], nbr, em, a3, seq, alive) / t3
+                + _brute_force_ew_f64(
+                    evo_out["h_i"], evo_out["j_ij"], nbr, em, be, seq, alive,
+                    evo_out["hopfield_w"], evo_out["hopfield_gamma_eff"],
                 ) / te
             )
-            self.assertLess(abs(got_mm - exp_mm), 1e-12)
 
-            # Pure deletion [4..8) & delins (4, 8) -> [alt] (p=4: del [4..7), sub (7, alt))
-            sx = indel_transition_simplex_numpy([0.0, 0.0, 0.0, 0.0])
-            def _hmm_del(ds: int, de: int) -> float:
-                acc = 0.0
-                for i in range(ds, de):
-                    w_i = float(a3[i]) + float(be[i])
-                    acc += w_i * ((sx[1] - sx[0]) if i == ds else (sx[3] - sx[0]))
-                if de < seq_len:
-                    acc += (float(a3[de]) + float(be[de])) * (sx[4] - sx[0])
-                return acc
+        e_wt = _bf(wt, alive_all)
+        # Multi-mutant including both w_i == 0 endpoints
+        muts = [(0, int((wt[0] + 1) % 20)), (3, int((wt[3] + 4) % 20)), (6, int((wt[6] + 7) % 20)), (seq_len - 1, int((wt[-1] + 2) % 20))]
+        seq_m = wt.copy()
+        for p, a in muts:
+            seq_m[p] = a
+        exp_mm = _bf(seq_m, alive_all) - e_wt
+        got_mm = (
+            sum(float(fused["fused_single_de_nats"][p, a]) for p, a in muts)
+            + eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(s3d_out["j_ij"], nbr, em, a3, wt, muts) / t3
+            + eval_pvvep08_sqrtw_mm_epistasis_raw_nats_numpy(
+                evo_out["j_ij"], nbr, em, be, wt, muts,
+                hopfield_w=evo_out["hopfield_w"], hopfield_gamma_eff=evo_out["hopfield_gamma_eff"],
+            ) / te
+        )
+        self.assertLess(abs(got_mm - exp_mm), 1e-12)
 
-            alive_del = alive_all.copy()
-            alive_del[4:8] = False
-            exp_del = (_bf(wt, alive_del) - e_wt) + _hmm_del(4, 8)
-            got_del = score_pvvep08_fused_indel_edit_unified_mdi_nats_numpy(
-                wt_aa=wt, del_start=4, del_end=8, ins_aa=np.zeros((0,), dtype=np.int64),
-                fused=fused, s3d_out=s3d_out, evo_out=evo_out, indel_reg_half_win=0,
-            )
-            self.assertLess(abs(got_del - exp_del), 1e-12)
+        # Pure deletion [4..8) & delins (4, 8) -> [alt] (p=4: del [4..7), sub (7, alt))
+        sx = indel_transition_simplex_numpy([0.0, 0.0, 0.0, 0.0])
+        def _hmm_del(ds: int, de: int) -> float:
+            acc = 0.0
+            for i in range(ds, de):
+                w_i = float(a3[i]) + float(be[i])
+                acc += w_i * ((sx[1] - sx[0]) if i == ds else (sx[3] - sx[0]))
+            if de < seq_len:
+                acc += (float(a3[de]) + float(be[de])) * (sx[4] - sx[0])
+            return acc
 
-            alt = next(a for a in range(NUM_AA_CHANNELS) if a not in set(wt[4:8].tolist()))
-            seq_di = wt.copy()
-            seq_di[7] = alt
-            alive_di = alive_all.copy()
-            alive_di[4:7] = False
-            exp_di = (_bf(seq_di, alive_di) - e_wt) + _hmm_del(4, 7)
-            got_di = score_pvvep08_fused_indel_edit_unified_mdi_nats_numpy(
-                wt_aa=wt, del_start=4, del_end=8, ins_aa=np.array([alt], dtype=np.int64),
-                fused=fused, s3d_out=s3d_out, evo_out=evo_out, indel_reg_half_win=0,
-            )
-            self.assertLess(abs(got_di - exp_di), 1e-12)
+        alive_del = alive_all.copy()
+        alive_del[4:8] = False
+        exp_del = (_bf(wt, alive_del) - e_wt) + _hmm_del(4, 8)
+        got_del = score_pvvep08_fused_indel_edit_unified_mdi_nats_numpy(
+            wt_aa=wt, del_start=4, del_end=8, ins_aa=np.zeros((0,), dtype=np.int64),
+            fused=fused, s3d_out=s3d_out, evo_out=evo_out, indel_reg_half_win=0,
+        )
+        self.assertLess(abs(got_del - exp_del), 1e-12)
 
-    def test_d4_div_k1_nan_clamping_and_zero_info_fallback(self) -> None:
-        f = compute_d4_div_k1_laplace_factor_numpy([float("inf"), float("nan"), -5.0, 0.0, 100.0])
-        self.assertTrue(math.isfinite(f) and 0.0 <= f <= 1.0)
-        self.assertEqual(compute_d4_div_k1_laplace_factor_numpy([0.0] * 5), 0.0)
-        a, b = compute_convex_lop_weights_site_numpy(0.8, 0.4, 0.0, 0.0)
-        self.assertAlmostEqual(a, 0.8 * 0.8 / 1.2, places=6)
-        self.assertAlmostEqual(b, 0.8 * 0.4 / 1.2, places=6)
+        alt = next(a for a in range(NUM_AA_CHANNELS) if a not in set(wt[4:8].tolist()))
+        seq_di = wt.copy()
+        seq_di[7] = alt
+        alive_di = alive_all.copy()
+        alive_di[4:7] = False
+        exp_di = (_bf(seq_di, alive_di) - e_wt) + _hmm_del(4, 7)
+        got_di = score_pvvep08_fused_indel_edit_unified_mdi_nats_numpy(
+            wt_aa=wt, del_start=4, del_end=8, ins_aa=np.array([alt], dtype=np.int64),
+            fused=fused, s3d_out=s3d_out, evo_out=evo_out, indel_reg_half_win=0,
+        )
+        self.assertLess(abs(got_di - exp_di), 1e-12)
+
+    def test_n_eff_div_nan_clamping_and_zero_torch_isolation(self) -> None:
+        n_mixed = compute_n_eff_div_numpy([float("inf"), float("nan"), -5.0, 0.0, 100.0])
+        self.assertTrue(math.isfinite(n_mixed) and n_mixed > 0.0)
+        self.assertAlmostEqual(compute_n_eff_div_numpy([float("inf"), 0.0, 0.0, 0.0, 0.0]), 0.05 * math.expm1(12.0), places=6)
+        self.assertEqual(compute_n_eff_div_numpy([float("nan"), float("-inf"), -5.0, 0.0, 0.0]), 0.0)
+        self.assertEqual(compute_n_eff_div_numpy([0.0] * 5), 0.0)
+        # Verify vep_train.pvvep08_numpy -> vep_train_v8.physics.fusion preserves INV-V8-ZERO-TORCH-1
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
+        proc = subprocess.run(
+            [sys.executable, "-c", "import sys, vep_train.pvvep08_numpy; assert 'torch' not in sys.modules"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_shell0_dropout_and_clean_218d_feature_builder(self) -> None:
         from vep_train.constants import EVO_V8_NODE_IN_DIM, EVO_V8_OFF_GAUSS_DCA_SUMMARY
@@ -671,7 +685,7 @@ class TestPvvep08Parity(unittest.TestCase):
                 [
                     sys.executable, "-m", "vep_train.export_pvvep",
                     "--format", "pvvep08",
-                    "--fusion-mode", "d4_div_k1",
+                    "--fusion-mode", "v82_poe",
                     "--drop-hopfield",
                     "--struct3d-checkpoints", str(s3d_ckpt),
                     "--evo-checkpoints", str(evo_ckpt),
@@ -725,19 +739,13 @@ class TestPvvep08Parity(unittest.TestCase):
             with MmapPvvep08Model(out_ok) as mm:
                 self.assertEqual(mm.header.fusion_mode, int(Pvvep08FusionMode.ADDITIVE_BAYESIAN_POE_V82))
 
-            # Invalid info_gain_nats must fail closed BEFORE overwriting out_ok!
-            for bad_mode, ig3, ige in (
-                ("v82_poe", 0.5, 0.0),
-                ("v82_poe", -0.0, 0.0),
-                ("d3_eq", 0.5, 0.87),
-            ):
+            # Retired fusion modes must fail closed BEFORE overwriting out_ok!
+            for bad_mode in ("d3_eq", "d4_div_k1", "v81_fp", 0, 1, 2, 4):
                 with self.assertRaises(ValueError):
                     export_pvvep08_binary(
                         struct3d_checkpoints=[ckpt],
                         out_path=out_ok,
                         fusion_mode=bad_mode,
-                        s3d_info_gain_nats=ig3,
-                        evo_info_gain_nats=ige,
                         auto_synthetic_verify=False,
                     )
                 self.assertEqual(out_ok.read_bytes(), orig_bytes)

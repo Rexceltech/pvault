@@ -477,7 +477,7 @@ class TestShadowOracleParity(unittest.TestCase):
             )
             export_pvvep08_binary(
                 struct3d_checkpoints=[s3d_ckpt], evo_checkpoints=None, out_path=new_s3d_out,
-                s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.EQUAL_CONVEX_LOP,
+                s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
                 fusion_indel_phys3d_alpha=1.0, auto_synthetic_verify=False,
             )
             self.assertEqual(old_s3d_out.read_bytes(), new_s3d_out.read_bytes())
@@ -495,7 +495,7 @@ class TestShadowOracleParity(unittest.TestCase):
                     dual_path = root / f"new_dual_pca{int(use_pca4)}_r{hop_r}.pvvep"
                     export_pvvep08_binary(
                         struct3d_checkpoints=[s3d_ckpt], evo_checkpoints=[evo_ckpt], out_path=dual_path,
-                        s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.EQUAL_CONVEX_LOP,
+                        s3d_potts_temp=1.35, evo_potts_temp=0.92, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
                         fusion_indel_phys3d_alpha=1.0, auto_synthetic_verify=True,
                     )
                     with MmapPvvep08Model(dual_path) as mm, NewCorpus(shd) as nc:
@@ -533,64 +533,6 @@ class TestShadowOracleParity(unittest.TestCase):
                             else:
                                 assert pt_e.hopfield_w is not None and np_e.hopfield_w is not None
                                 self.assertLess(float(np.max(np.abs(pt_e.hopfield_w[0].numpy() - np_e.hopfield_w))), 1.0e-5)
-
-    def test_v81_fusion_v8_vs_legacy_pvvep08_numpy_parity(self) -> None:
-        from vep_train.pvvep08_numpy import numpy_pvvep08_fuse_towers
-
-        from ..constants import StructureModality
-        from ..physics.fusion import EvoInferOutput, Struct3dInferOutput, fuse_pvvep08_towers_numpy
-
-        rng = np.random.default_rng(20261218)
-        seq_len, k = 12, 4
-        wt = np.arange(seq_len, dtype=np.int64) % 20
-        nbr = np.zeros((seq_len, k), dtype=np.int32)
-        emask = np.zeros((seq_len, k), dtype=np.bool_)
-        for i in range(seq_len):
-            s = 0
-            for d in (-2, -1, 1, 2):
-                j = i + d
-                if 0 <= j < seq_len and s < k:
-                    nbr[i, s] = j
-                    emask[i, s] = True
-                    s += 1
-        h3 = rng.normal(0.0, 0.7, size=(seq_len, 20)).astype(np.float32)
-        he = rng.normal(0.0, 0.9, size=(seq_len, 20)).astype(np.float32)
-        j0 = np.zeros((seq_len, k, 20, 20), dtype=np.float32)
-        s3d_t = Struct3dInferOutput(h3, j0, nbr, emask, np.zeros((seq_len, 4), dtype=np.float32), np.zeros((seq_len, 20), dtype=np.float32))
-        evo_t = EvoInferOutput(he, j0, nbr, emask, None, None, np.zeros((seq_len, 4), dtype=np.float32), np.zeros((seq_len, 20), dtype=np.float32))
-        s3d_d = {"h_i": h3, "j_ij": j0, "nbr_idx": nbr, "edge_mask": emask}
-        evo_d = {"h_i": he, "j_ij": j0, "nbr_idx": nbr, "edge_mask": emask}
-        cv = np.array([True] * 10 + [False, False], dtype=np.bool_)
-        plddt = np.array([0.0, 30.0, 40.0, 40.5, 41.5, 55.0, 70.0, 90.0, 35.0, 80.0, 90.0, 90.0], dtype=np.float32)
-        hmc = np.array([True] * 6 + [False] * 6, dtype=np.bool_)
-        zeros_c3 = np.zeros((seq_len,), dtype=np.float32)
-
-        for mod, p_arr, neff, sh, ig3, ige in (
-            (StructureModality.ALPHAFOLD, plddt, 12.0, (0.0, 1.0, 2.0, 0.5, 0.0), 0.50, 0.87),
-            (StructureModality.ALPHAFOLD, plddt, 0.0, (0.0,) * 5, 0.0, 0.0),
-            (StructureModality.EXPERIMENTAL, None, 2.0, (6.2166, 0.0, 0.0, 0.0, 0.0), 0.50, 0.87),
-            (StructureModality.NONE, plddt, 0.0, (0.0,) * 5, 0.0, 0.0),
-        ):
-            v8_out = fuse_pvvep08_towers_numpy(
-                s3d_out=s3d_t, evo_out=evo_t, wt_aa=wt, c_3d=zeros_c3, has_msa_col=hmc,
-                tier_neff=neff, shell_log1p_neff=sh,
-                fusion_mode=FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81,
-                s3d_info_gain_nats=ig3, evo_info_gain_nats=ige,
-                coord_valid=cv, structure_modality=mod, plddt=p_arr,
-            )
-            leg_out = numpy_pvvep08_fuse_towers(
-                s3d_out=s3d_d, evo_out=evo_d, wt_aa=wt, c_3d=zeros_c3, has_msa_col=hmc,
-                tier_neff=neff, shell_log1p_neff=sh,
-                fusion_mode=int(FusionMode.FIRST_PRINCIPLES_RELIABILITY_V81),
-                s3d_info_gain_nats=ig3, evo_info_gain_nats=ige,
-                coord_valid=cv, structure_modality=int(mod), plddt=p_arr,
-            )
-            self.assertLess(float(np.max(np.abs(v8_out.c_3d - leg_out["c_3d"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.m_evo - leg_out["m_evo"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.alpha_3d - leg_out["alpha_3d"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.beta_evo - leg_out["beta_evo"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.fused_single_de_nats - leg_out["fused_single_de_nats"]))), 1.0e-6)
-            self.assertLess(abs(v8_out.sigma_fused_nats - leg_out["sigma_fused_nats"]), 1.0e-6)
 
     def test_v82_fusion_v8_vs_legacy_pvvep08_numpy_parity(self) -> None:
         from vep_train.pvvep08_numpy import numpy_pvvep08_fuse_towers
@@ -640,12 +582,12 @@ class TestShadowOracleParity(unittest.TestCase):
         )
         zeros_c3 = np.zeros((seq_len,), dtype=np.float32)
 
-        for use_s3d, use_evo, mod, p_arr, neff, sh, ig3, ige in (
-            (True, True, StructureModality.ALPHAFOLD, plddt, 200.0, (0.0, 1.0, 2.0, 0.5, 0.0), 0.0, 0.0),
-            (True, True, StructureModality.ALPHAFOLD, plddt, 2.0, (0.0,) * 5, 0.50, 0.87),
-            (True, False, StructureModality.ALPHAFOLD, plddt, 0.0, (0.0,) * 5, 0.0, 0.0),
-            (False, True, StructureModality.NONE, None, 200.0, (0.0,) * 5, 0.0, 0.0),
-            (True, True, StructureModality.EXPERIMENTAL, None, 0.0, (0.0,) * 5, 0.0, 0.0),
+        for use_s3d, use_evo, mod, p_arr, neff, sh in (
+            (True, True, StructureModality.ALPHAFOLD, plddt, 200.0, (0.0, 1.0, 2.0, 0.5, 0.0)),
+            (True, True, StructureModality.ALPHAFOLD, plddt, 2.0, (0.0,) * 5),
+            (True, False, StructureModality.ALPHAFOLD, plddt, 0.0, (0.0,) * 5),
+            (False, True, StructureModality.NONE, None, 200.0, (0.0,) * 5),
+            (True, True, StructureModality.EXPERIMENTAL, None, 0.0, (0.0,) * 5),
         ):
             v8_out = fuse_pvvep08_towers_numpy(
                 s3d_out=s3d_t if use_s3d else None,
@@ -653,7 +595,6 @@ class TestShadowOracleParity(unittest.TestCase):
                 wt_aa=wt, c_3d=zeros_c3, has_msa_col=hmc if use_evo else None,
                 tier_neff=neff, shell_log1p_neff=sh,
                 fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
-                s3d_info_gain_nats=ig3, evo_info_gain_nats=ige,
                 coord_valid=cv if use_s3d else None,
                 structure_modality=mod if use_s3d else None,
                 plddt=p_arr if use_s3d else None,
@@ -665,18 +606,17 @@ class TestShadowOracleParity(unittest.TestCase):
                 wt_aa=wt, c_3d=zeros_c3, has_msa_col=hmc if use_evo else None,
                 tier_neff=neff, shell_log1p_neff=sh,
                 fusion_mode=int(FusionMode.ADDITIVE_BAYESIAN_POE_V82),
-                s3d_info_gain_nats=ig3, evo_info_gain_nats=ige,
                 coord_valid=cv if use_s3d else None,
                 structure_modality=int(mod) if use_s3d else None,
                 plddt=p_arr if use_s3d else None,
                 tier_scalars=ts if use_evo else None,
             )
-            self.assertLess(float(np.max(np.abs(v8_out.c_3d - leg_out["c_3d"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.m_evo - leg_out["m_evo"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.alpha_3d - leg_out["alpha_3d"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.beta_evo - leg_out["beta_evo"]))), 1.0e-6)
-            self.assertLess(float(np.max(np.abs(v8_out.fused_single_de_nats - leg_out["fused_single_de_nats"]))), 1.0e-6)
-            self.assertLess(abs(v8_out.sigma_fused_nats - leg_out["sigma_fused_nats"]), 1.0e-6)
+            self.assertTrue(np.array_equal(v8_out.c_3d, leg_out["c_3d"]))
+            self.assertTrue(np.array_equal(v8_out.m_evo, leg_out["m_evo"]))
+            self.assertTrue(np.array_equal(v8_out.alpha_3d, leg_out["alpha_3d"]))
+            self.assertTrue(np.array_equal(v8_out.beta_evo, leg_out["beta_evo"]))
+            self.assertTrue(np.array_equal(v8_out.fused_single_de_nats, leg_out["fused_single_de_nats"]))
+            self.assertEqual(v8_out.sigma_fused_nats, leg_out["sigma_fused_nats"])
 
         with self.assertRaises(ValueError):
             numpy_pvvep08_fuse_towers(
