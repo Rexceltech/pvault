@@ -16,9 +16,11 @@
 //!   over spatially connected `d_{Cβ} <= 10.50 Å` components of template-side vetted biological
 //!   metals (`MetalClass::from_code`, `pct_id_1d >= 85%`).
 //! - **Source B (3D-Corroborated DOMAK-Scoped Catalytic Motif Excision)**: fires on curated
-//!   `MotifCategory::Catalytic` PROSITE motifs corroborated on the experimental template
-//!   (`pct_id_1d >= 90%`) strictly when truncation/deletion completely excises the motif span
-//!   (`0` template motif positions mapped) inside a scoped DOMAK domain.
+//!   `MotifCategory::Catalytic` and official PROSITE `"active site"` motifs via the shared
+//!   `is_catalytic_or_prosite_active_site_motif` SSOT (`INV-W15B-ACTIVE-SITE-EXCISION-SSOT-1`)
+//!   corroborated on the experimental template (`pct_id_1d >= 90%`) when truncation/deletion
+//!   completely excises the motif span (`0` mapped atoms) OR partially excises it (`0 < retained
+//!   < total`) and abolishes the motif on the construct inside a scoped DOMAK globular domain.
 
 use super::holo_propagate::{
     COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
@@ -169,6 +171,28 @@ impl DomakSiteScope {
             }
         }
         false
+    }
+
+    /// Returns `true` iff at least one atom in `site_atoms` belongs to a DOMAK globular domain
+    /// with sufficient construct alignment (`domain_count <= 1` or `aligned_per_dom[d] >= 20`).
+    /// Used by Source-B partial catalytic-motif excision so `1..=19 aa` inter-domain linker bleed
+    /// cannot falsely scope an adjacent unaligned domain (`INV-W15B-ACTIVE-SITE-EXCISION-SSOT-1`).
+    fn is_catalytic_domain_scoped(&self, site_atoms: &[u16]) -> bool {
+        if self.total_aligned == 0 || site_atoms.is_empty() {
+            return false;
+        }
+        if self.part.domain_count <= 1 {
+            return true;
+        }
+        site_atoms.iter().any(|&raw_a| {
+            self.part
+                .atom_domain
+                .get(usize::from(raw_a))
+                .copied()
+                .flatten()
+                .and_then(|d| self.aligned_per_dom.get(usize::from(d)).copied())
+                .is_some_and(|cnt| cnt >= MIN_COMPLETENESS_RETAINED_ATOMS)
+        })
     }
 }
 
@@ -1062,15 +1086,48 @@ fn is_3d_folded_catalytic_motif(p3d: &PrecomputedCluster3d, motif_atoms: &[u16])
     })
 }
 
+fn construct_retains_overlapping_catalytic_motif(
+    construct_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    motif_id: &str,
+    motif_atoms: &[u16],
+    proj: &AtomConstructProjection,
+) -> bool {
+    let mut mapped_min_pos1 = u16::MAX;
+    let mut mapped_max_pos1 = 0u16;
+    for &a in motif_atoms {
+        if let Some(q0) = proj.atom_to_construct_usize(usize::from(a))
+            && let Ok(pos1) = u16::try_from(q0.saturating_add(1))
+        {
+            mapped_min_pos1 = mapped_min_pos1.min(pos1);
+            mapped_max_pos1 = mapped_max_pos1.max(pos1);
+        }
+    }
+    if mapped_max_pos1 == 0 || mapped_min_pos1 > mapped_max_pos1 {
+        return false;
+    }
+    let Some(mapped_span) = ConstructSpan1::from_raw_1based(mapped_min_pos1, mapped_max_pos1)
+    else {
+        return false;
+    };
+    construct_motifs.iter().any(|cm| {
+        cm.id == motif_id
+            && super::diagnostics_view::is_catalytic_or_prosite_active_site_motif(cm)
+            && cm.spans.iter().any(|sp| sp.overlaps(mapped_span))
+    })
+}
+
 fn detect_source_b_excised_catalytic_motifs<S: VaultStorage>(
     res: &LazyActiveSiteResources<'_, S>,
+    win_slice: &[Residue],
     template_accession: &str,
     out: &mut Vec<ExcisedActiveSiteEntry>,
 ) {
     let slice = PolypeptideSlice::full_length(res.template_res);
     let hits = pvault_query::prosite::scan_sequence_motifs(slice, None, false);
+    let mut construct_motifs_cache: Option<Vec<pvault_query::prosite::MatchedCatalogMotifDto>> =
+        None;
     for hit in hits {
-        if hit.category != pvault_query::prosite::MotifCategory::Catalytic {
+        if !super::diagnostics_view::is_catalytic_or_prosite_active_site_motif(&hit) {
             continue;
         }
         for span in &hit.spans {
@@ -1080,10 +1137,11 @@ fn detect_source_b_excised_catalytic_motifs<S: VaultStorage>(
                 continue;
             }
             let motif_atoms: Vec<u16> = (s0..e0).filter_map(|a| u16::try_from(a).ok()).collect();
-            let any_mapped = motif_atoms
+            let retained_count = motif_atoms
                 .iter()
-                .any(|&a| res.proj.atom_to_construct_usize(usize::from(a)).is_some());
-            if any_mapped {
+                .filter(|&&a| res.proj.atom_to_construct_usize(usize::from(a)).is_some())
+                .count();
+            if retained_count >= motif_atoms.len() {
                 continue;
             }
             let scope = res.scope();
@@ -1096,18 +1154,41 @@ fn detect_source_b_excised_catalytic_motifs<S: VaultStorage>(
                     .flatten()
                     .is_some()
             });
+            let domain_scoped = if retained_count == 0 {
+                scope.is_site_scoped(&motif_atoms, res.proj)
+            } else {
+                scope.is_catalytic_domain_scoped(&motif_atoms)
+            };
             if !all_in_globular_domain
-                || !scope.is_site_scoped(&motif_atoms, res.proj)
+                || !domain_scoped
                 || !is_3d_folded_catalytic_motif(res.p3d, &motif_atoms)
             {
                 continue;
             }
+            if retained_count > 0 {
+                let construct_motifs = construct_motifs_cache.get_or_insert_with(|| {
+                    pvault_query::prosite::scan_sequence_motifs(
+                        PolypeptideSlice::full_length(win_slice),
+                        None,
+                        false,
+                    )
+                });
+                if construct_retains_overlapping_catalytic_motif(
+                    construct_motifs,
+                    &hit.id,
+                    &motif_atoms,
+                    res.proj,
+                ) {
+                    continue;
+                }
+            }
             let motif_len = u16::try_from(motif_atoms.len()).unwrap_or(u16::MAX);
+            let retained_u16 = u16::try_from(retained_count).unwrap_or(u16::MAX);
             out.push(ExcisedActiveSiteEntry {
                 kind: ExcisedActiveSiteKind::CatalyticMotif,
                 template_accession: template_accession.to_owned(),
                 site_label: format!("{} ({})", hit.name, hit.id),
-                retained_donors: 0,
+                retained_donors: retained_u16,
                 total_donors: motif_len,
                 spans: Vec::new(),
             });
@@ -1170,12 +1251,17 @@ pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
         template_accession,
         &mut out,
     );
-    // Source B only fires when a catalytic motif has 0 mapped atoms, impossible when every
-    // template residue is aligned (`aligned_pairs >= template_res.len()`).
+    // Source B only fires when a catalytic motif has >= 1 unmapped template atom, impossible when
+    // every template residue is aligned (`aligned_pairs >= template_res.len()`).
     if cov.pct_id_1d >= MIN_EXCISED_CATALYTIC_MOTIF_TEMPLATE_ID_PCT
         && cov.aligned_pairs < template_res.len()
     {
-        detect_source_b_excised_catalytic_motifs(&lazy_res, template_accession, &mut out);
+        detect_source_b_excised_catalytic_motifs(
+            &lazy_res,
+            win_slice,
+            template_accession,
+            &mut out,
+        );
     }
     out
 }

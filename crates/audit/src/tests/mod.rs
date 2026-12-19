@@ -18,6 +18,7 @@ mod wave13_tm_parity_dms_and_hygiene;
 mod wave14a_physics_cofactor_template;
 mod wave14b_anchoring_leaders_dna_ledger;
 mod wave15a_scope_reduction;
+mod wave15b_wiring_and_precision_fixes;
 mod wave3_templates_and_physics;
 mod wave5b_epistemic_invariants;
 mod wave6_trust_and_seams;

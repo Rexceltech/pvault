@@ -2100,6 +2100,21 @@ fn build_ranked_shared_assembly(
     }
 }
 
+/// Pure-homomer paralog identity prefilter (`INV-W15B-PURE-HOMOMER-PARALOG-GUARD-6`; Levy et al.,
+/// *Nature* 2008): rejects `< VERIFIED_COCOMPLEX_MIN_PCT_ID` (`80%`) stems prior to SE(3) expansion.
+#[inline]
+fn stem_passes_pure_homomer_id_prefilter(
+    is_pure_homomer_query: bool,
+    stem_entities: &BTreeMap<PolymerEntityKey, StemPolymerEntity>,
+) -> bool {
+    !is_pure_homomer_query
+        || stem_entities.values().any(|ent| {
+            ent.class_best
+                .values()
+                .any(|s| s.pct_id_1d >= super::VERIFIED_COCOMPLEX_MIN_PCT_ID)
+        })
+}
+
 fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
     per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
@@ -2110,6 +2125,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     let (classes, chain_to_class) = build_query_equivalence_classes(parsed_chains, num_chains);
     let by_stem = ingest_hits_by_stem(parsed_chains, per_chain_hits, &chain_to_class, p3d_opt);
     let has_homomer_class = classes.iter().any(|c| c.chain_indices.len() >= 2);
+    let is_pure_homomer_query = classes.len() == 1 && classes[0].chain_indices.len() >= 2;
     let expand_stems = if has_homomer_class && p3d_opt.is_some() {
         select_top_homomer_expansion_stems(&by_stem)
     } else {
@@ -2124,6 +2140,9 @@ fn collect_bipartite_shared_pdb_assemblies(
     let mut coassembled_distinct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     for (pdb_id, stem_entities) in by_stem {
+        if !stem_passes_pure_homomer_id_prefilter(is_pure_homomer_query, &stem_entities) {
+            continue;
+        }
         let do_expand = expand_stems.contains(&pdb_id);
         let entities = canonicalize_and_optionally_expand_stem_entities(
             &pdb_id,
@@ -2152,7 +2171,12 @@ fn collect_bipartite_shared_pdb_assemblies(
             allowed_opt.as_ref(),
             orig_chain_ids,
         );
-        let is_multichain = materialized.mappings.len() >= 2;
+        let is_multichain = materialized.mappings.len() >= 2
+            && (!is_pure_homomer_query
+                || materialized
+                    .mappings
+                    .iter()
+                    .all(|m| m.pct_id_1d >= super::VERIFIED_COCOMPLEX_MIN_PCT_ID));
         if is_multichain {
             record_coassembled_distinct_pairs(
                 &classes,

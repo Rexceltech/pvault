@@ -4617,6 +4617,7 @@ fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits(
         pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
         has_resolved_3d_template: true,
         effective_vep_len: 2527,
+        vep_model_label: None,
         nmr_afdb_idp_summary: None,
         excised_active_sites: &[],
     })
@@ -4713,6 +4714,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: true,
             effective_vep_len: 82,
+            vep_model_label: None,
             nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })

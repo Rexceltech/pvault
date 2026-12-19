@@ -561,7 +561,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
         EvidenceCoverageDto::default(),
     );
     crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic(
-        &ch_stub, &fitness, &clade, &mut sink,
+        &ch_stub, &fitness, &clade, None, &mut sink,
     );
     let emissions = sink.into_emissions();
     let tradeoff = emissions

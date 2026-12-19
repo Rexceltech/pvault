@@ -660,7 +660,7 @@ impl UnscoredNtermLeaderKind {
                 span.len_u16(),
             ),
             Self::EukaryoticOrganelleTransit => format!(
-                "Unmodeled N-terminal segment ({}..={}, {} aa) in a eukaryotic mitochondrial/plastid protein was not scored as a transit peptide; the 1D signal-peptide HMM covers Sec/SPI secretory leaders only and does not model mitochondrial (mTP) or chloroplast (cTP) transit peptides. Reported mature_mw_da and mature_len therefore reflect the uncleaved precursor.",
+                "Unmodeled N-terminal segment ({}..={}, {} aa) in a strictly mitochondrial/plastid protein may contain an unmodeled organelle transit peptide; organelle mTP/cTP cleavage is not modeled, so reported mature_mw_da and mature_len reflect the uncleaved input.",
                 span.start_1based(),
                 span.end_1based(),
                 span.len_u16(),
@@ -743,27 +743,52 @@ fn find_bounded_curated_organelle_nterm_span(
     })
 }
 
-fn emit_cytosolic_organelle_transit_observation(
+fn emit_pvtopo_cytosolic_organelle_transit_conflict(
     chain: &ChainViabilityDto,
-    presequence_span: ConstructSpan1,
-    leader_label: &str,
+    signal: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
+    posterior: f32,
     out: &mut DiagnosticSink,
 ) {
+    use pvault_core::biophysics::pvtopo::TopoSortingKind;
+
     let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-    let end1 = presequence_span.end_1based().min(seq_len_u16);
+    let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
+    let sp_span = ConstructSpan1::from_raw_1based(1, end1);
     let strip_action = ConstructSpan1::from_raw_1based(end1.saturating_add(1), seq_len_u16)
         .map(DiagnosticAction::StripSignal);
-    out.emit_observation(
-        AuditObservationDto::for_chain_span(
+    let (leader_label, detail) = match signal.kind {
+        TopoSortingKind::Ctp => (
+            "chloroplast/plastid transit peptide (cTP)",
+            "PVTOPO01 v3 calibrated cTP N-terminal posterior",
+        ),
+        _ => (
+            "mitochondrial transit peptide (mTP)",
+            "PVTOPO01 v3 calibrated mTP N-terminal posterior",
+        ),
+    };
+    let p_clamped = posterior.clamp(0.0, 1.0);
+    let p_eps = p_clamped.clamp(1e-6_f32, 1.0_f32 - 1e-6_f32);
+    let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
+        posterior_probability: Some(p_clamped),
+        evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
+            source: "pvtopo01_crf".to_owned(),
+            delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
+            detail: detail.to_owned(),
+        }],
+    };
+    out.emit_conflict(
+        AuditConflictDto::for_chain_span(
             chain.chain_id,
-            Some(presequence_span),
-            AuditObservationCode::OrganelleTransitPeptideConflict,
+            sp_span,
+            AuditConflictCode::OrganelleTransitPeptideInCytosolic,
             format!(
-                "Uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) remains attached under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and potentially impairing folding or solubility."
+                "PVTOPO01 predicted an uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and impairing folding or solubility."
             ),
         )
-        .with_opt_typed_action(strip_action),
+        .with_opt_typed_action(strip_action)
+        .with_calibrated_evidence(cal_ev),
     );
+    emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, leader_label, out);
 }
 
 fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
@@ -831,6 +856,23 @@ fn emit_pvtopo_evaluated_non_sec_spi_leader(
         emit_pvtopo_cytosolic_bacterial_leader_conflict(chain, signal, posterior, out);
         return;
     }
+    if policy.intent == ConstructCompartmentIntent::Cytosolic
+        && matches!(signal.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp)
+        && posterior.is_finite()
+        && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
+    {
+        let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
+        let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
+        let max_len = if signal.kind == TopoSortingKind::Ctp {
+            MAX_TARGETP2_CTP_LEN_AA
+        } else {
+            MAX_TARGETP2_MTP_LEN_AA
+        };
+        if end1 <= max_len && usize::from(end1).saturating_mul(2) < chain.seq_len {
+            emit_pvtopo_cytosolic_organelle_transit_conflict(chain, signal, posterior, out);
+            return;
+        }
+    }
     out.emit_skipped_chain(
         chain.chain_id,
         AuditSkippedCode::NonSecSpiLeaderSkipped,
@@ -844,30 +886,10 @@ fn emit_pvtopo_evaluated_non_sec_spi_leader(
         TopoSortingKind::SecSpi => "non-Sec/SPI leader",
     };
     emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, cleavage_label, out);
-    if policy.intent == ConstructCompartmentIntent::Cytosolic
-        && matches!(signal.kind, TopoSortingKind::Mtp | TopoSortingKind::Ctp)
-        && posterior.is_finite()
-        && posterior >= crate::chain_eval::pvtopo::SP_HARD_CONFLICT_MIN_POSTERIOR
-    {
-        let seq_len_u16 = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
-        let end1 = signal.cleavage_end0.max(1).min(seq_len_u16);
-        let max_len = if signal.kind == TopoSortingKind::Ctp {
-            MAX_TARGETP2_CTP_LEN_AA
-        } else {
-            MAX_TARGETP2_MTP_LEN_AA
-        };
-        if end1 <= max_len
-            && usize::from(end1).saturating_mul(2) < chain.seq_len
-            && let Some(sp) = ConstructSpan1::from_raw_1based(1, end1)
-        {
-            emit_cytosolic_organelle_transit_observation(chain, sp, cleavage_label, out);
-        }
-    }
 }
 
 fn emit_unavailable_pvtopo_non_sec_spi_leader(
     chain: &ChainViabilityDto,
-    policy: AuditPolicyContext,
     compartment_flags: CompartmentHintFlags,
     out: &mut DiagnosticSink,
 ) {
@@ -906,11 +928,6 @@ fn emit_unavailable_pvtopo_non_sec_spi_leader(
         }
     };
     emit_cleavage_check_skipped_for_uncleaved_leader(chain.chain_id, cleavage_label, out);
-    if policy.intent == ConstructCompartmentIntent::Cytosolic
-        && leader_kind == UnscoredNtermLeaderKind::EukaryoticOrganelleTransit
-    {
-        emit_cytosolic_organelle_transit_observation(chain, unmodeled_n_span, cleavage_label, out);
-    }
 }
 
 fn emit_non_sec_spi_leader_skipped(
@@ -925,9 +942,11 @@ fn emit_non_sec_spi_leader_skipped(
             emit_pvtopo_evaluated_non_sec_spi_leader(chain, policy, signal, posterior, out);
         }
         super::PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader => {
-            // INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5: zero sequence heuristics — strictly
-            // organelle-only curated compartment hints + experimental crystal N-terminal unmodeled
-            // overhang bounded by TargetP 2.0 presequence limits with zero `.pdom` overlap (`SOD2`).
+            // INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5 & INV-W15B-ORGANELLE-TRANSIT-EPISTEMIC-SPLIT-3:
+            // Strictly organelle-only curated compartment hints + experimental crystal N-terminal
+            // unmodeled overhang bounded by TargetP 2.0 presequence limits with zero `.pdom` overlap
+            // (`SOD2`) abstain cleanly via `NON_SEC_SPI_LEADER_SKIPPED` + `CLEAVAGE_CHECK_SKIPPED`
+            // ONLY (zero observation, zero `StripSignal` action).
             if compartment_flags.is_strictly_organelle_only()
                 && let Some(unmodeled_n_span) =
                     find_bounded_curated_organelle_nterm_span(chain, compartment_flags, true, 10)
@@ -943,18 +962,10 @@ fn emit_non_sec_spi_leader_skipped(
                     "organelle transit peptide (mTP/cTP)",
                     out,
                 );
-                if policy.intent == ConstructCompartmentIntent::Cytosolic {
-                    emit_cytosolic_organelle_transit_observation(
-                        chain,
-                        unmodeled_n_span,
-                        "organelle transit peptide (mTP/cTP)",
-                        out,
-                    );
-                }
             }
         }
         super::PvTopoLeaderEvidence::Unavailable => {
-            emit_unavailable_pvtopo_non_sec_spi_leader(chain, policy, compartment_flags, out);
+            emit_unavailable_pvtopo_non_sec_spi_leader(chain, compartment_flags, out);
         }
     }
 }
@@ -1022,9 +1033,9 @@ fn emit_sp_organelle_transit_observation(
     out.emit_observation(AuditObservationDto::for_chain_span(
         chain.chain_id,
         Some(raw_span),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         format!(
-            "{predictor_label} ({}..={}) conflicts with organelle/mitochondrial compartment hints (mitochondrial or chloroplast transit peptide overlap); ER Signal Peptidase I cleavage was not applied and the intact polypeptide was retained.",
+            "{predictor_label} ({}..={}) overlaps organelle/mitochondrial compartment hints (mitochondrial or chloroplast transit peptide overlap); ER Signal Peptidase I cleavage was withheld and the intact polypeptide was retained.",
             raw_span.start_1based(),
             raw_span.end_1based(),
         ),

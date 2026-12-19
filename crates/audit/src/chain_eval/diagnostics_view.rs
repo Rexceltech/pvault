@@ -1011,15 +1011,22 @@ fn finalize_sp_cleaved_cys_adjustment(
     SpCleavedCysAdjustment::None
 }
 
+/// Zero-allocation SSOT predicate identifying catalytic / PROSITE active-site motifs shared by
+/// VEP active-site stamping, parent-frame mutational guards, and Source-B excised catalytic-motif
+/// detection (`INV-W15B-ACTIVE-SITE-EXCISION-SSOT-1`).
 #[inline]
-pub(super) fn is_catalytic_or_prosite_active_site_motif(
+#[must_use]
+pub(crate) fn is_catalytic_or_prosite_active_site_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
 ) -> bool {
+    const NEEDLE: &[u8] = b"active site";
     match m.category {
         pvault_query::prosite::MotifCategory::Catalytic => true,
-        pvault_query::prosite::MotifCategory::PrositeOfficial => {
-            m.name.to_ascii_lowercase().contains("active site")
-        }
+        pvault_query::prosite::MotifCategory::PrositeOfficial => m
+            .name
+            .as_bytes()
+            .windows(NEEDLE.len())
+            .any(|w| w.eq_ignore_ascii_case(NEEDLE)),
         _ => false,
     }
 }
@@ -1564,6 +1571,11 @@ fn emit_slice_for_parts(
         TopoAuditSkipState::ActiveOrNotApplicable
     };
     let pvtopo_leader_evidence = resolve_pvtopo_leader_evidence(parts);
+    let vep_model_label = match &parts.input.vep_status {
+        pvault_query::service::VepRuntimeStatus::Loaded(desc) => Some(desc.format.as_str()),
+        pvault_query::service::VepRuntimeStatus::DisabledByFlag { .. }
+        | pvault_query::service::VepRuntimeStatus::Missing { .. } => None,
+    };
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         vault_depth: parts.input.vault_depth,
@@ -1601,6 +1613,7 @@ fn emit_slice_for_parts(
         topo_skip,
         pvtopo_leader_evidence,
         effective_vep_len,
+        vep_model_label,
         nmr_afdb_idp_summary: parts.stage3.structural_model.evidence.nmr_afdb_idp_summary,
     })
 }

@@ -204,6 +204,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) topo_skip: TopoAuditSkipState,
     pub(crate) pvtopo_leader_evidence: PvTopoLeaderEvidence,
     pub(crate) effective_vep_len: u16,
+    pub(crate) vep_model_label: Option<&'a str>,
     pub(crate) nmr_afdb_idp_summary: Option<crate::structural_model::NmrBoundStateAfdbIdpSummary>,
 }
 

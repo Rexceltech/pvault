@@ -821,16 +821,22 @@ fn wave11_apo_predicted_pdb_holo_cofactor_authority_monomer_and_negative_control
 
 #[test]
 fn wave11_precursor_mw_disclosure_and_tem1_structural_disulfide_active_site_guard() {
-    for kind in [
-        UnscoredNtermLeaderKind::EukaryoticOrganelleTransit,
-        UnscoredNtermLeaderKind::BacterialNonSecSpi,
+    for (kind, expected_uncleaved) in [
+        (
+            UnscoredNtermLeaderKind::EukaryoticOrganelleTransit,
+            "uncleaved input",
+        ),
+        (
+            UnscoredNtermLeaderKind::BacterialNonSecSpi,
+            "uncleaved precursor",
+        ),
     ] {
         let msg = kind.format_skipped_message(cspan(1, 24));
         assert!(
             msg.contains("mature_mw_da")
                 && msg.contains("mature_len")
-                && msg.contains("uncleaved precursor"),
-            "missing precursor MW disclosure in: {msg}"
+                && msg.contains(expected_uncleaved),
+            "missing uncleaved MW disclosure in: {msg}"
         );
     }
     let pvtopo_msg = format_pvtopo_non_sec_spi_message(PvTopoSortingSignal {

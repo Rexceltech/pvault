@@ -27,6 +27,8 @@ pub(crate) use self::biology::{
     PredictedSpClampOutcome, ResolvedSignalPeptide, SequenceComplexityClass,
 };
 #[cfg(test)]
+pub(crate) use self::diagnostics_view::is_catalytic_or_prosite_active_site_motif;
+#[cfg(test)]
 pub(crate) use self::diagnostics_view::{
     count_post_sp_mature_cysteines,
     stamp_active_site_flags_on_site_track as stamp_active_site_flags_on_site_track_for_test,
@@ -3830,6 +3832,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 topology_spans: &topology_spans,
                 signal_peptide_cleavage_pos,
                 has_signal_peptide: stage1.resolved_sp.is_active(),
+                active_mature_span: stage1.cargo_cleavage_profile.mature_span,
                 labeled_domains: &final_pdom.spans,
                 pdom: super::surface_and_rescue::PdomCompletenessContext {
                     completeness: final_pdom.domain_completeness(),

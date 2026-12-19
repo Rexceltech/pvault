@@ -1289,6 +1289,22 @@ pub(crate) struct ProjectedDomain3d {
 impl ProjectedDomain3d {
     /// Returns the number of domain-local residues mapped onto modeled template atoms.
     #[must_use]
+    fn mapped_residue_count_in_range(&self, mat_s0: usize, mat_e0: usize) -> usize {
+        self.projection
+            .construct_to_atom
+            .iter()
+            .take(self.residue_map.domain_len())
+            .enumerate()
+            .filter(|&(local0, slot)| {
+                slot.is_some()
+                    && self
+                        .residue_map
+                        .local_to_construct0(local0)
+                        .is_some_and(|q0| q0 >= mat_s0 && q0 < mat_e0)
+            })
+            .count()
+    }
+
     fn mapped_residue_count(&self) -> usize {
         self.projection
             .construct_to_atom
@@ -1615,23 +1631,50 @@ impl ChainStructuralModel {
         )
     }
 
+    /// Resolves the 0-based half-open active mature/cargo span `[mat_s0, mat_e0)` for experimental
+    /// PDB coverage authority (`INV-W15B-MATURE-APO-COVERAGE-AUTHORITY-4`), falling back to the
+    /// full expressed length `[0, construct_len)` when uncleaved or degenerate.
+    #[inline]
+    #[must_use]
+    pub(crate) fn resolve_mature_coverage_range(
+        construct_len: usize,
+        active_mature_span: Option<ConstructSpan1>,
+    ) -> (usize, usize) {
+        if let Some(sp) = active_mature_span {
+            let s0 = usize::from(sp.start_1based().saturating_sub(1)).min(construct_len);
+            let e0 = usize::from(sp.end_1based()).min(construct_len).max(s0);
+            if e0 > s0 {
+                return (s0, e0);
+            }
+        }
+        (0, construct_len)
+    }
+
     /// Computes [`ExpPdbCoverageAuthority`] uniformly over a set of resolved [`ProjectedDomain3d`]
-    /// domains for a construct of length `construct_len`.
+    /// domains against the active mature/cargo span (`active_mature_span`, falling back to
+    /// `construct_len` when uncleaved; `INV-W15B-MATURE-APO-COVERAGE-AUTHORITY-4`).
     #[must_use]
     pub(crate) fn compute_exp_pdb_authority(
         domains: &[ProjectedDomain3d],
         construct_len: usize,
+        active_mature_span: Option<ConstructSpan1>,
     ) -> ExpPdbCoverageAuthority {
-        if domains.is_empty() || construct_len == 0 {
+        let (mat_s0, mat_e0) =
+            Self::resolve_mature_coverage_range(construct_len, active_mature_span);
+        let mature_len = mat_e0.saturating_sub(mat_s0);
+        if domains.is_empty() || mature_len == 0 {
             return ExpPdbCoverageAuthority::None;
         }
         if domains.len() == 1 {
             let d = &domains[0];
+            let mapped = d
+                .mapped_residue_count_in_range(mat_s0, mat_e0)
+                .min(mature_len);
             return Self::compute_single_template_exp_pdb_authority(
                 d.modality,
                 d.sibling_apo_corroboration,
-                d.mapped_residue_count(),
-                construct_len,
+                mapped,
+                mature_len,
             );
         }
         let all_exp_half = domains
@@ -1640,11 +1683,26 @@ impl ChainStructuralModel {
         if !all_exp_half {
             return ExpPdbCoverageAuthority::None;
         }
-        let total_mapped: usize = domains
-            .iter()
-            .map(ProjectedDomain3d::mapped_residue_count)
-            .sum();
-        let full_cov = total_mapped.saturating_mul(10) >= construct_len.saturating_mul(7);
+        let mut mapped_mask = vec![false; mature_len];
+        for d in domains {
+            for (local0, slot) in d
+                .projection
+                .construct_to_atom
+                .iter()
+                .take(d.residue_map.domain_len())
+                .enumerate()
+            {
+                if slot.is_some()
+                    && let Some(q0) = d.residue_map.local_to_construct0(local0)
+                    && q0 >= mat_s0
+                    && q0 < mat_e0
+                {
+                    mapped_mask[q0 - mat_s0] = true;
+                }
+            }
+        }
+        let total_mapped = mapped_mask.into_iter().filter(|&m| m).count();
+        let full_cov = total_mapped.saturating_mul(10) >= mature_len.saturating_mul(7);
         let all_apo_resolved = full_cov
             && domains.iter().all(|d| {
                 d.modality

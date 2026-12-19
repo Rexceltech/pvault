@@ -257,6 +257,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             pvtopo_leader_evidence: crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
+            vep_model_label: None,
             nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })
@@ -1544,6 +1545,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             pvtopo_leader_evidence: self.pvtopo_leader_evidence,
             has_resolved_3d_template: false,
             effective_vep_len: 0,
+            vep_model_label: None,
             nmr_afdb_idp_summary: None,
             excised_active_sites: &[],
         })

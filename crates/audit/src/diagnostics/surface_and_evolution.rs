@@ -432,20 +432,103 @@ fn append_multimer_interchain_disulfide_skipped(
     }
 }
 
+/// Canonical runtime VEP model citation label SSOT (`INV-W15B-VEP-CITATION-SSOT-7`): returns the
+/// active `.pvvep` format (`"PVVEP08"`, `"PVVEP07"`, `"PVVEP01"`) when loaded, or model-agnostic
+/// `"PVVEP"` when unloaded/disabled/model-independent.
+#[inline]
+#[must_use]
+pub(crate) fn format_vep_model_label(vep_model_label: Option<&str>) -> &str {
+    vep_model_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("PVVEP")
+}
+
 /// Minimum unmodeled/disordered 3D segment length (`>= 50 aa`) emitting factual
 /// `LONG_UNMODELED_OR_DISORDERED_3D` observation (`INV-7`).
 const LONG_UNMODELED_3D_MIN_LEN_AA: u16 = 50;
 
-fn append_long_unmodeled_3d_spans_obs(chain: &ChainViabilityDto, out: &mut DiagnosticSink) {
+/// Subtracts all `TransmembraneHelix` spans (`tm_spans`) from `unmodeled_spans` in exact 1-based
+/// closed coordinates (splitting around interior TM helices with zero magic padding) and retains
+/// only non-TM remainder intervals of length `>= min_len` (`INV-W15B-UNMODELED-3D-TM-EXCLUSION-5`).
+pub(crate) fn filter_long_non_tm_unmodeled_3d_spans(
+    unmodeled_spans: &[ConstructSpan1],
+    tm_spans: &[ConstructSpan1],
+    min_len: u16,
+) -> Vec<ConstructSpan1> {
+    if tm_spans.is_empty() {
+        return unmodeled_spans
+            .iter()
+            .copied()
+            .filter(|sp| sp.len_u16() >= min_len)
+            .collect();
+    }
+    let mut tm_intervals: Vec<(u16, u16)> = tm_spans
+        .iter()
+        .map(|sp| (sp.start_1based(), sp.end_1based()))
+        .collect();
+    tm_intervals.sort_unstable();
+    let mut merged_tm: Vec<(u16, u16)> = Vec::with_capacity(tm_intervals.len());
+    for (s, e) in tm_intervals {
+        if let Some((_, last_e)) = merged_tm.last_mut()
+            && s <= last_e.saturating_add(1)
+        {
+            *last_e = (*last_e).max(e);
+        } else {
+            merged_tm.push((s, e));
+        }
+    }
+    let mut out = Vec::new();
+    for &sp in unmodeled_spans {
+        let sp_start = sp.start_1based();
+        let sp_end = sp.end_1based();
+        let mut cursor = sp_start;
+        let mut exhausted = false;
+        for &(tm_s, tm_e) in &merged_tm {
+            if tm_e < cursor {
+                continue;
+            }
+            if tm_s > sp_end {
+                break;
+            }
+            if tm_s > cursor {
+                let left_end = tm_s.saturating_sub(1).min(sp_end);
+                if let Some(rem) = ConstructSpan1::from_raw_1based(cursor, left_end)
+                    && rem.len_u16() >= min_len
+                {
+                    out.push(rem);
+                }
+            }
+            if tm_e >= sp_end || tm_e == u16::MAX {
+                exhausted = true;
+                break;
+            }
+            cursor = tm_e.saturating_add(1);
+        }
+        if !exhausted
+            && cursor <= sp_end
+            && let Some(rem) = ConstructSpan1::from_raw_1based(cursor, sp_end)
+            && rem.len_u16() >= min_len
+        {
+            out.push(rem);
+        }
+    }
+    out
+}
+
+fn append_long_unmodeled_3d_spans_obs(
+    chain: &ChainViabilityDto,
+    tm_spans: &[ConstructSpan1],
+    out: &mut DiagnosticSink,
+) {
     if chain.surface_audit.is_none() {
         return;
     }
-    let long_spans: Vec<ConstructSpan1> = chain
-        .unmodeled_3d_spans
-        .iter()
-        .copied()
-        .filter(|sp| sp.len_u16() >= LONG_UNMODELED_3D_MIN_LEN_AA)
-        .collect();
+    let long_spans = filter_long_non_tm_unmodeled_3d_spans(
+        &chain.unmodeled_3d_spans,
+        tm_spans,
+        LONG_UNMODELED_3D_MIN_LEN_AA,
+    );
     if long_spans.is_empty() {
         return;
     }
@@ -666,8 +749,11 @@ fn append_excised_metal_or_catalytic_site_conflict(
         ExcisedActiveSiteKind::CatalyticMotif => {
             let _ = write!(
                 buf,
-                "catalytic motif {} in {} (0/{} residues retained)",
-                entry.site_label, entry.template_accession, entry.total_donors
+                "catalytic motif {} in {} ({}/{} residues retained)",
+                entry.site_label,
+                entry.template_accession,
+                entry.retained_donors,
+                entry.total_donors
             );
         }
     });
@@ -709,7 +795,7 @@ fn append_chain_3d_surface_diagnostics(
     }
     let unmodeled_odd_cys =
         append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
-    append_long_unmodeled_3d_spans_obs(chain, out);
+    append_long_unmodeled_3d_spans_obs(chain, slice.tm_spans, out);
     append_nmr_bound_state_afdb_idp_obs(chain, slice.nmr_afdb_idp_summary, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);
     if view.sidechain_guard.is_guarded() {
@@ -880,15 +966,16 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::VepDisabledByFlagSkipped,
-                "Neural variant effect prediction (PVVEP07) was intentionally disabled via --allow-no-vep (PVAULT_ALLOW_NO_VEP); mutational fitness, batch ranking, and DMS fell back to analytical MSA scoring (3D-only scoring skipped).",
+                "Neural variant effect prediction (PVVEP) was intentionally disabled via --allow-no-vep (PVAULT_ALLOW_NO_VEP); mutational fitness, batch ranking, and DMS fell back to analytical MSA scoring (3D-only scoring skipped).",
             );
         }
         super::VepAuditSkipState::ExceedsResidueLimit => {
+            let vep_label = format_vep_model_label(slice.vep_model_label);
             out.emit_skipped_chain(
                 chain.chain_id,
                 AuditSkippedCode::VepLengthLimitSkipped,
                 format!(
-                    "Neural variant effect prediction (PVVEP07) skipped because the construct/template length ({} residues) exceeds the {}-residue PVVEP ceiling (MAX_VEP_SEQ_LEN); fitness and DMS fell back to analytical MSA scoring.",
+                    "Neural variant effect prediction ({vep_label}) skipped because the construct/template length ({} residues) exceeds the {}-residue PVVEP ceiling (MAX_VEP_SEQ_LEN); fitness and DMS fell back to analytical MSA scoring.",
                     slice.effective_vep_len,
                     pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN,
                 ),
@@ -963,24 +1050,27 @@ fn append_chain_fitness_track(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink
         slice.fitness_outcome,
         slice.vault_depth,
         slice.suite,
+        slice.vep_model_label,
         out,
     );
     append_stability_function_tradeoff_diagnostic(
         chain,
         slice.fitness_outcome,
         slice.clade_outcome,
+        slice.vep_model_label,
         out,
     );
 }
 
 /// Emits `STABILITY_FUNCTION_TRADEOFF` observation whenever apo-backbone 3D structural scoring
-/// (`PVVEP07 Struct3dTowerV3`) strongly favors a substitution (`> +0.5`) while Stage 2 internal
+/// (`PVVEP` `Struct3dTower`) strongly favors a substitution (`> +0.5`) while Stage 2 internal
 /// evolutionary conservation guardrails simultaneously detect an escalated catalytic/ultraconserved
-/// defect (`INV-A3-TRADEOFF-DIAG-2`, `INV-DIAG-OFFENDING-SPAN-1`).
+/// defect (`INV-A3-TRADEOFF-DIAG-2`, `INV-DIAG-OFFENDING-SPAN-1`, `INV-W15B-VEP-CITATION-SSOT-7`).
 pub(crate) fn append_stability_function_tradeoff_diagnostic(
     chain: &ChainViabilityDto,
     fitness: &FitnessEvalOutcome,
     clade: &CladeEvalOutcome,
+    vep_model_label: Option<&str>,
     out: &mut DiagnosticSink,
 ) {
     let FitnessEvalOutcome::Scored { summary, .. } = fitness else {
@@ -996,12 +1086,13 @@ pub(crate) fn append_stability_function_tradeoff_diagnostic(
     let top_span = conservation_signal
         .top_site_1based()
         .and_then(|pos| ConstructSpan1::try_new(pos, pos));
+    let vep_label = format_vep_model_label(vep_model_label);
     out.emit_observation(AuditObservationDto::for_chain_span(
         chain.chain_id,
         top_span,
         AuditObservationCode::StabilityFunctionTradeoff,
         format!(
-            "3D apo-backbone stability (PVVEP07 3D structural log-odds ΔE_3D = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
+            "3D apo-backbone stability ({vep_label} 3D structural log-odds ΔE_3D = {}) favors this substitution, but evolutionary conservation flags an active-site / conserved-column defect — likely a stability–function tradeoff (catalytic or binding knockout) rather than a beneficial design (Shoichet et al. 1995; Tokuriki & Tawfik 2009).",
             signal.format_ddg()
         ),
     ));
@@ -1022,7 +1113,7 @@ fn append_shallow_clade_fitness_skipped(
             "Mutational ΔE fitness scoring abstained: low-identity twilight-zone clade match ({aligned_pct_id:.1}% identity < 90.0% parent-reference threshold, aligned Neff = {neff:.1} < {CLADE_MIN_NEFF:.1})."
         ),
         ShallowCladeReason::SyntheticOrEngineeredCluster => {
-            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D PVVEP07 scoring where available.".to_owned()
+            "Mutational ΔE evolutionary MSA scoring abstained: matched cluster consists predominantly of synthetic/engineered constructs lacking natural evolutionary clade diversity; routing to 3D PVVEP scoring where available.".to_owned()
         }
     };
     out.emit_skipped_chain(
@@ -1061,14 +1152,14 @@ fn format_fitness_scope_clause(
     )
 }
 
-fn append_destabilizing_fitness_obs(
-    chain: &ChainViabilityDto,
+fn format_deleterious_fitness_message(
     summary: &pvault_core::epistasis::ConstructFitnessSummary,
     reference: &crate::chain_eval::outcomes::ReferenceAnchor,
-    out: &mut DiagnosticSink,
-) {
+    vep_model_label: Option<&str>,
+) -> String {
     use crate::chain_eval::outcomes::AnchorAuthority;
     let ref_label = reference.format_score_reference_label();
+    let vep_label = format_vep_model_label(vep_model_label);
     let is_3d_only =
         summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly);
     let (anchor_prefix, method_label, citation) = if is_3d_only {
@@ -1076,13 +1167,17 @@ fn append_destabilizing_fitness_obs(
             AnchorAuthority::ExplicitParent => "Parent-anchored",
             AnchorAuthority::ExplicitCluster | AnchorAuthority::Unanchored => "Template-referenced",
         };
-        (prefix, "3D structural fitness", "PVVEP07 3D")
+        (prefix, "3D structural fitness", format!("{vep_label} 3D"))
     } else {
         let prefix = match reference.authority() {
             AnchorAuthority::ExplicitParent | AnchorAuthority::ExplicitCluster => "Parent-anchored",
             AnchorAuthority::Unanchored => "Clade-referenced",
         };
-        (prefix, "evolutionary fitness", "Hopf et al., 2017; PVVEP07")
+        (
+            prefix,
+            "evolutionary fitness",
+            format!("Hopf et al., 2017; {vep_label}"),
+        )
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
@@ -1119,14 +1214,41 @@ fn append_destabilizing_fitness_obs(
         )
         | None => "is evolutionarily intolerant",
     };
+    format!(
+        "{anchor_prefix} {method_label} {effect_phrase} ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
+        summary.mutated_positions, summary.reference_pct_id
+    )
+}
+
+fn append_destabilizing_fitness_obs(
+    chain: &ChainViabilityDto,
+    summary: &pvault_core::epistasis::ConstructFitnessSummary,
+    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
+    vep_model_label: Option<&str>,
+    out: &mut DiagnosticSink,
+) {
+    let msg = format_deleterious_fitness_message(summary, reference, vep_model_label);
     out.emit_observation(AuditObservationDto::for_chain(
         chain.chain_id,
         Vec::new(),
         AuditObservationCode::EvolutionaryFitnessDestabilizing,
-        format!(
-            "{anchor_prefix} {method_label} {effect_phrase} ({score_clause}{scope_clause}, {} mutated position(s) vs. {ref_label} at {:.1}% identity; {citation}).",
-            summary.mutated_positions, summary.reference_pct_id
-        ),
+        msg,
+    ));
+}
+
+fn append_active_site_disruption_conflict(
+    chain: &ChainViabilityDto,
+    summary: &pvault_core::epistasis::ConstructFitnessSummary,
+    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
+    vep_model_label: Option<&str>,
+    out: &mut DiagnosticSink,
+) {
+    let msg = format_deleterious_fitness_message(summary, reference, vep_model_label);
+    out.emit_conflict(AuditConflictDto::for_chain(
+        chain.chain_id,
+        Vec::new(),
+        AuditConflictCode::ActiveSiteDisruption,
+        msg,
     ));
 }
 
@@ -1253,33 +1375,62 @@ fn format_explicit_parent_mismatch_message(
     }
 }
 
+struct ScoredFitnessDiagCtx<'a> {
+    summary: &'a pvault_core::epistasis::ConstructFitnessSummary,
+    verdict: FitnessVerdict,
+    reference: &'a ReferenceAnchor,
+    evo_fallback_skip: Option<&'a crate::chain_eval::outcomes::EvoTo3dFallbackReason>,
+    vep_model_label: Option<&'a str>,
+}
+
 fn append_scored_fitness_outcome_diagnostic(
     chain: &ChainViabilityDto,
-    summary: &pvault_core::epistasis::ConstructFitnessSummary,
-    verdict: FitnessVerdict,
-    reference: &ReferenceAnchor,
-    evo_fallback_skip: Option<&crate::chain_eval::outcomes::EvoTo3dFallbackReason>,
+    ctx: &ScoredFitnessDiagCtx<'_>,
     out: &mut DiagnosticSink,
 ) {
-    if verdict == FitnessVerdict::DeleteriousWarning
-        && summary
+    use crate::chain_eval::outcomes::AnchorAuthority;
+    use pvault_core::epistasis::MutationalEffectClass;
+
+    if ctx.verdict == FitnessVerdict::DeleteriousWarning
+        && ctx
+            .summary
             .effect_class
-            .is_some_and(pvault_core::epistasis::MutationalEffectClass::is_deleterious)
+            .is_some_and(MutationalEffectClass::is_deleterious)
     {
-        append_destabilizing_fitness_obs(chain, summary, reference, out);
-    } else if summary.effect_class
-        == Some(pvault_core::epistasis::MutationalEffectClass::CovalentPtmGap)
-    {
-        let ref_label = reference.format_score_reference_label();
+        if ctx.summary.effect_class == Some(MutationalEffectClass::ActiveSiteDisruption)
+            && matches!(
+                ctx.reference.authority(),
+                AnchorAuthority::ExplicitParent | AnchorAuthority::ExplicitCluster
+            )
+        {
+            append_active_site_disruption_conflict(
+                chain,
+                ctx.summary,
+                ctx.reference,
+                ctx.vep_model_label,
+                out,
+            );
+        } else {
+            append_destabilizing_fitness_obs(
+                chain,
+                ctx.summary,
+                ctx.reference,
+                ctx.vep_model_label,
+                out,
+            );
+        }
+    } else if ctx.summary.effect_class == Some(MutationalEffectClass::CovalentPtmGap) {
+        let ref_label = ctx.reference.format_score_reference_label();
+        let vep_label = format_vep_model_label(ctx.vep_model_label);
         out.emit_skipped_chain(
             chain.chain_id,
             AuditSkippedCode::EpistasisFitnessSkipped,
             format!(
-                "3D structural fitness (PVVEP07) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
+                "3D structural fitness ({vep_label}) abstained on mutated covalent PTM chromophore backbone gap relative to {ref_label} (effect_class = covalent_ptm_gap; experimental PDB coordinates omit post-translationally cyclized chromophore backbone atoms, so 3D fold stability at this site cannot be scored without specialized PTM modeling)."
             ),
         );
     }
-    if let Some(reason) = evo_fallback_skip {
+    if let Some(reason) = ctx.evo_fallback_skip {
         let detail = match reason {
             crate::chain_eval::outcomes::EvoTo3dFallbackReason::LowAlignedIdentity {
                 aligned_pct_id,
@@ -1307,6 +1458,7 @@ pub(crate) fn append_fitness_outcome_diagnostic(
     fitness: &FitnessEvalOutcome,
     vault_depth: VaultDepthClass,
     suite: crate::chain_eval::AuditSuiteRequest,
+    vep_model_label: Option<&str>,
     out: &mut DiagnosticSink,
 ) {
     match fitness {
@@ -1318,10 +1470,13 @@ pub(crate) fn append_fitness_outcome_diagnostic(
             ..
         } => append_scored_fitness_outcome_diagnostic(
             chain,
-            summary,
-            *verdict,
-            reference,
-            evo_fallback_skip.as_ref(),
+            &ScoredFitnessDiagCtx {
+                summary,
+                verdict: *verdict,
+                reference,
+                evo_fallback_skip: evo_fallback_skip.as_ref(),
+                vep_model_label,
+            },
             out,
         ),
         FitnessEvalOutcome::ExplicitParentMismatch(kind) => {
@@ -1432,7 +1587,13 @@ mod unit_tests {
             },
         };
         let mut sink = DiagnosticSink::new();
-        append_stability_function_tradeoff_diagnostic(&chain, &fitness_tradeoff, &clade, &mut sink);
+        append_stability_function_tradeoff_diagnostic(
+            &chain,
+            &fitness_tradeoff,
+            &clade,
+            None,
+            &mut sink,
+        );
         let emissions = sink.into_emissions();
         let obs = emissions
             .iter()
@@ -1462,6 +1623,7 @@ mod unit_tests {
             &ReferenceAnchor::ExplicitParent {
                 label: "WT_REF".to_owned(),
             },
+            None,
             &mut sink2,
         );
         let emissions2 = sink2.into_emissions();

@@ -430,13 +430,25 @@ fn wave10_pvtopo_gpx1_suppresses_false_non_sec_spi_leader_skipped() {
         },
         &mut sink_mtp,
     );
-    let (_, _, skipped_mtp) =
+    let (conflicts_mtp, _, skipped_mtp) =
         crate::diagnostics::partition_check_emissions(sink_mtp.into_emissions());
+    assert!(
+        conflicts_mtp
+            .iter()
+            .any(|c| c.code == AuditConflictCode::OrganelleTransitPeptideInCytosolic),
+        "PVTOPO01 mTP prediction under Cytosolic must emit OrganelleTransitPeptideInCytosolic"
+    );
+    assert!(
+        !skipped_mtp
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::NonSecSpiLeaderSkipped),
+        "PVTOPO01 cytosolic mTP conflict must suppress contradictory NonSecSpiLeaderSkipped"
+    );
     assert!(
         skipped_mtp
             .iter()
-            .any(|s| s.code == AuditSkippedCode::NonSecSpiLeaderSkipped),
-        "PVTOPO01 mTP prediction must emit NonSecSpiLeaderSkipped"
+            .any(|s| s.code == AuditSkippedCode::CleavageCheckSkipped),
+        "PVTOPO01 cytosolic mTP conflict must still emit CleavageCheckSkipped"
     );
 }
 

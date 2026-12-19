@@ -91,6 +91,7 @@ fn emit_slice_with_one_d_and_bayes(
         pvtopo_leader_evidence,
         has_resolved_3d_template: false,
         effective_vep_len: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
+        vep_model_label: None,
         nmr_afdb_idp_summary: None,
         excised_active_sites: &[],
     })
@@ -430,9 +431,16 @@ fn wave13_a2_non_cytosolic_bacterial_and_organelle_leaders_preserve_skipped_cont
         );
         assert!(
             org.iter().any(|d| {
+                d.code
+                    == TestDiagCode::Conflict(AuditConflictCode::OrganelleTransitPeptideInCytosolic)
+            }),
+            "{kind:?} under Cytosolic must emit ORGANELLE_TRANSIT_PEPTIDE_IN_CYTOSOLIC"
+        );
+        assert!(
+            !org.iter().any(|d| {
                 d.code == TestDiagCode::Skipped(AuditSkippedCode::NonSecSpiLeaderSkipped)
             }),
-            "{kind:?} must retain NON_SEC_SPI_LEADER_SKIPPED"
+            "{kind:?} cytosolic hard conflict must suppress contradictory NON_SEC_SPI_LEADER_SKIPPED"
         );
     }
 }
@@ -749,6 +757,7 @@ fn wave13_a8_and_a9_excised_coord_frame_and_non_iupac_spans() {
         pvtopo_leader_evidence: PvTopoLeaderEvidence::Unavailable,
         has_resolved_3d_template: true,
         effective_vep_len: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
+        vep_model_label: None,
         nmr_afdb_idp_summary: None,
         excised_active_sites: &[],
     })

@@ -1197,6 +1197,10 @@ pub(crate) struct UnifiedDomain3dEvalInput<'a> {
     pub(crate) topology_spans: &'a [TopologySpanDto],
     pub(crate) signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub(crate) has_signal_peptide: bool,
+    /// Post-cleavage active mature/cargo span in `construct_slice` coordinates when Sec/SPI,
+    /// yeast Kex2/Ste13 (`MFα`), or cleavable terminal protease cleavage is active
+    /// (`INV-W15B-MATURE-APO-COVERAGE-AUTHORITY-4`); `None` when uncleaved.
+    pub(crate) active_mature_span: Option<ConstructSpan1>,
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) pdom: PdomCompletenessContext,
     pub(crate) resolved_3d_mask: FrameMask<Construct>,
@@ -3052,11 +3056,14 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
         owned_proj = AtomConstructProjection::build(p3d, inp.construct_slice.residues());
         &owned_proj
     };
+    let (mat_s0, mat_e0) =
+        ChainStructuralModel::resolve_mature_coverage_range(seq_len, inp.active_mature_span);
+    let mature_len = mat_e0.saturating_sub(mat_s0);
     let mapped = proj_ref
         .construct_to_atom
-        .iter()
-        .filter(|slot| slot.is_some())
-        .count();
+        .get(mat_s0..mat_e0)
+        .map_or(0, |s| s.iter().filter(|slot| slot.is_some()).count())
+        .min(mature_len);
     let heteromeric = is_p3d_chain_heteromeric_assembly1(p3d_reader, p3d);
     let modality = Domain3dModality::classify_with_reader(p3d, heteromeric, p3d_reader);
     let holo_overlap = if modality.is_experimental() {
@@ -3087,7 +3094,7 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
             modality,
             spine.sibling_apo_corroboration,
             mapped,
-            seq_len,
+            mature_len,
         ),
         exp_pdb_cofactor_census: spine.exp_pdb_cofactor_census,
         any_heteromeric_assembly1: modality.is_heteromeric_assembly1(),
@@ -3246,11 +3253,15 @@ fn build_chain_3d_evidence<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     cover_kind: TemplateCoverKind,
     domains: &[ProjectedDomain3d],
-    afdb_track: Option<&AfdbDisorderTrack>,
-    construct_len: usize,
+    inp: &UnifiedDomain3dEvalInput<'_>,
     acc: &Domain3dEvalAccumulators,
 ) -> Chain3dEvidence {
-    let exp_pdb_authority = ChainStructuralModel::compute_exp_pdb_authority(domains, construct_len);
+    let construct_len = inp.construct_slice.len();
+    let exp_pdb_authority = ChainStructuralModel::compute_exp_pdb_authority(
+        domains,
+        construct_len,
+        inp.active_mature_span,
+    );
     let exp_pdb_cofactor_census = ChainStructuralModel::compute_exp_pdb_cofactor_census(domains);
     let any_heteromeric_assembly1 = domains
         .iter()
@@ -3268,7 +3279,7 @@ fn build_chain_3d_evidence<S: VaultStorage>(
     }
     let nmr_afdb_idp_summary = evaluate_nmr_afdb_idp_crosscheck(
         domains,
-        afdb_track,
+        inp.spine.core.afdb_disorder_track.as_ref(),
         construct_len,
         acc.nmr_disulfide_pairs_total_count,
     );
@@ -3315,21 +3326,13 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         };
     let surface_audit =
         std::mem::take(&mut acc.surf_acc).finalize_untruncated_with_single_meta(single_meta);
-    let construct_len = inp.construct_slice.len();
     let is_single_spine = cover_kind == TemplateCoverKind::SingleSpine;
     let primary_template = if is_single_spine {
         inp.spine.pre_resolved_3d.clone()
     } else {
         ChainStructuralModel::select_primary_domain_template(&domains)
     };
-    let evidence = build_chain_3d_evidence(
-        p3d_reader,
-        cover_kind,
-        &domains,
-        inp.spine.core.afdb_disorder_track.as_ref(),
-        construct_len,
-        &acc,
-    );
+    let evidence = build_chain_3d_evidence(p3d_reader, cover_kind, &domains, inp, &acc);
     #[cfg(test)]
     let effective_fold_authority = if acc.any_globular_compact_domain {
         Some(GlobularFoldAuthority::GlobularCompact)

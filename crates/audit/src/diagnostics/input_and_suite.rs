@@ -1024,7 +1024,7 @@ pub(crate) enum DmsWindowUnalignedOrigin {
     /// cluster nor an admitted `.p3d` structural template in the active vault.
     OrphanNoHomologOrTemplate { reason: String },
     /// Construct is an MSA orphan that resolved an admitted `.p3d` structural template
-    /// (`surface_audit.is_some()`), yet standalone `PVVEP07` 3D DMS scoring was unavailable
+    /// (`surface_audit.is_some()`), yet standalone `PVVEP` 3D DMS scoring was unavailable
     /// (missing `.pvvep` weights, template `> 2,048 aa`, or backbone overlay abstention).
     OrphanVep3dUnavailable { reason: String },
 }
@@ -1099,7 +1099,7 @@ fn emit_dms_window_unaligned_obs(
             span.end_1based()
         ),
         DmsWindowUnalignedOrigin::OrphanVep3dUnavailable { reason } => format!(
-            "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and PVVEP07 3D scoring was unavailable for the admitted 3D template (missing .pvvep weights, template > 2,048 aa, or backbone alignment abstention); 0 single mutants evaluated.",
+            "Windowed in-silico DMS ({}..={}) could not score any column because {reason} and PVVEP 3D scoring was unavailable for the admitted 3D template (missing .pvvep weights, template > 2,048 aa, or backbone alignment abstention); 0 single mutants evaluated.",
             span.start_1based(),
             span.end_1based()
         ),

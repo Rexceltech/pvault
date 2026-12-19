@@ -348,10 +348,14 @@ fn wave14b_req2_host_incompatible_canonical_leaders_withhold_cleavage_and_alread
     }
 }
 
-/// Req 2 & 4 (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`): Strictly organelle-only curated
-/// `SOD2`-like N-term experimental overhang AND `PVTOPO01` `mTP` (`OTC`-like) emit
-/// `NON_SEC_SPI_LEADER_SKIPPED`, `CLEAVAGE_CHECK_SKIPPED` (`cleavage_and_proteases: "partial"`),
-/// and cytosolic `ORGANELLE_TRANSIT_PEPTIDE_CONFLICT` with bounded `StripSignal`.
+/// Req 2 & 4 (`INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`,
+/// `INV-W15B-ORGANELLE-TRANSIT-EPISTEMIC-SPLIT-3`):
+/// - Case B (`SOD2`-like curated N-term experimental overhang without `PVTOPO01` `mTP` call):
+///   abstains cleanly with `NON_SEC_SPI_LEADER_SKIPPED` + `CLEAVAGE_CHECK_SKIPPED` ONLY
+///   (zero organelle observation, zero `StripSignal` action).
+/// - Case A (`OTC`-like `PVTOPO01` `mTP` prediction under `Cytosolic`): emits hard conflict
+///   `ORGANELLE_TRANSIT_PEPTIDE_IN_CYTOSOLIC` with bounded `StripSignal` + `CLEAVAGE_CHECK_SKIPPED`
+///   and zero contradictory `NON_SEC_SPI_LEADER_SKIPPED`.
 #[test]
 fn wave14b_req2_honest_mtp_abstention_and_cleavage_ledger() {
     let seq222 = "M".to_owned() + &"ALEK".repeat(55) + "A";
@@ -380,15 +384,26 @@ fn wave14b_req2_honest_mtp_abstention_and_cleavage_ledger() {
         AuditSkippedCode::CleavageCheckSkipped,
         "SOD2 cleavage_and_proteases partial",
     );
-    let mtp_obs = diags_sod2_cyto
-        .iter()
-        .find(|d| d.code == AuditObservationCode::OrganelleTransitPeptideConflict)
-        .expect("SOD2 cytosolic mTP must emit ORGANELLE_TRANSIT_PEPTIDE_CONFLICT");
-    assert_eq!(mtp_obs.action_kind, Some(DiagnosticActionKind::StripSignal));
-    assert_eq!(mtp_obs.action_payload.as_deref(), Some("25:222"));
+    assert_no_code(
+        &diags_sod2_cyto,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
+        "SOD2 Case B must not emit organelle observation",
+    );
+    assert_no_code(
+        &diags_sod2_cyto,
+        AuditConflictCode::OrganelleTransitPeptideInCytosolic,
+        "SOD2 Case B must not emit hard mTP conflict",
+    );
+    assert!(
+        diags_sod2_cyto
+            .iter()
+            .all(|d| d.action_kind != Some(DiagnosticActionKind::StripSignal)),
+        "SOD2 Case B must emit zero StripSignal actions: {diags_sod2_cyto:?}"
+    );
 
-    // OTC-like: PVTOPO01 detects mTP directly -> emits NON_SEC_SPI_LEADER_SKIPPED +
-    // CLEAVAGE_CHECK_SKIPPED + cytosolic ORGANELLE_TRANSIT_PEPTIDE_CONFLICT.
+    // OTC-like: PVTOPO01 detects mTP directly under Cytosolic -> emits hard conflict
+    // ORGANELLE_TRANSIT_PEPTIDE_IN_CYTOSOLIC (with bounded StripSignal) + CLEAVAGE_CHECK_SKIPPED
+    // and suppresses contradictory NON_SEC_SPI_LEADER_SKIPPED.
     let otc_diags = TestDiagFixtureSpec::new(&sod2)
         .intent(ConstructCompartmentIntent::Cytosolic)
         .pvtopo_leader(PvTopoLeaderEvidence::EvaluatedNonSecSpiLeader {
@@ -399,21 +414,25 @@ fn wave14b_req2_honest_mtp_abstention_and_cleavage_ledger() {
             posterior: 0.94,
         })
         .emit();
-    assert_has_code(
+    assert_no_code(
         &otc_diags,
         AuditSkippedCode::NonSecSpiLeaderSkipped,
-        "OTC mTP",
+        "OTC cytosolic hard conflict suppresses contradictory NON_SEC_SPI_LEADER_SKIPPED",
     );
     assert_has_code(
         &otc_diags,
         AuditSkippedCode::CleavageCheckSkipped,
         "OTC cleavage",
     );
-    assert_has_code(
-        &otc_diags,
-        AuditObservationCode::OrganelleTransitPeptideConflict,
-        "OTC cytosolic retention",
+    let otc_conflict = otc_diags
+        .iter()
+        .find(|d| d.code == AuditConflictCode::OrganelleTransitPeptideInCytosolic)
+        .expect("OTC cytosolic retention must emit ORGANELLE_TRANSIT_PEPTIDE_IN_CYTOSOLIC");
+    assert_eq!(
+        otc_conflict.action_kind,
+        Some(DiagnosticActionKind::StripSignal)
     );
+    assert_eq!(otc_conflict.action_payload.as_deref(), Some("33:222"));
 }
 
 /// Negative controls for `INV-W14B-MTP-ABSTENTION-AND-COVERAGE-PARITY-5`: dual-localized `GPX1`,

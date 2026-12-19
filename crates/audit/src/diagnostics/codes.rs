@@ -182,6 +182,7 @@ define_closed_code_enum! {
         schema_id: "pvault_audit::AuditConflictCode",
         expecting: "a canonical SCREAMING_SNAKE_CASE AuditConflictCode token",
         finding_variants: [
+            ActiveSiteDisruption => ("ACTIVE_SITE_DISRUPTION", EvolutionaryEpistasis),
             BlockedProteaseCleavageSite => ("BLOCKED_PROTEASE_CLEAVAGE_SITE", CleavageAndTermini),
             DisulfideInCytosolic => ("DISULFIDE_IN_CYTOSOLIC", SurfaceAndDisulfide),
             DnaMissingStartCodon => ("DNA_MISSING_START_CODON", InputValidation),
@@ -201,6 +202,7 @@ define_closed_code_enum! {
             NucleotideLikeSequence => ("NUCLEOTIDE_LIKE_SEQUENCE", InputValidation),
             OmpBetaBarrelInCytosolic => ("OMP_BETA_BARREL_IN_CYTOSOLIC", TopologyAndIntent),
             OmpBetaBarrelInSecreted => ("OMP_BETA_BARREL_IN_SECRETED", TopologyAndIntent),
+            OrganelleTransitPeptideInCytosolic => ("ORGANELLE_TRANSIT_PEPTIDE_IN_CYTOSOLIC", TopologyAndIntent),
             PyrrolysineUagRecodingRisk => ("PYRROLYSINE_UAG_RECODING_RISK", InputValidation),
             SecretedSignalPeptideDeleted => ("SECRETED_SIGNAL_PEPTIDE_DELETED", TopologyAndIntent),
             SelenocysteineUgaStopRisk => ("SELENOCYSTEINE_UGA_STOP_RISK", InputValidation),
@@ -252,7 +254,7 @@ define_closed_code_enum! {
             NeoNtermPyroglutamate => ("NEO_NTERM_PYROGLUTAMATE", CleavageAndTermini),
             NonIupacCharactersStripped => ("NON_IUPAC_CHARACTERS_STRIPPED", InputValidation),
             OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
-            OrganelleTransitPeptideConflict => ("ORGANELLE_TRANSIT_PEPTIDE_CONFLICT", TopologyAndIntent),
+            OrganelleLeaderCleavageWithheld => ("ORGANELLE_LEADER_CLEAVAGE_WITHHELD", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
             OuterMembraneBetaBarrelDetected => ("OUTER_MEMBRANE_BETA_BARREL_DETECTED", TopologyAndIntent),
             ParalogousSubunitCompetition => ("PARALOGOUS_SUBUNIT_COMPETITION", StructuralNovelty),
@@ -309,7 +311,7 @@ mod tests {
 
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
-        assert_eq!(AuditConflictCode::ALL.len(), 27);
+        assert_eq!(AuditConflictCode::ALL.len(), 29);
         assert_eq!(AuditObservationCode::ALL.len(), 45);
         assert_eq!(AuditSkippedCode::ALL.len(), 19);
         assert!(
@@ -367,6 +369,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 91);
+        assert_eq!(seen.len(), 93);
     }
 }

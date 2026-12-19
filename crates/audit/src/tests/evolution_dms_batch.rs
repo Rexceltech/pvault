@@ -680,7 +680,8 @@ fn pr3_req1_mpnn_3d_only_structure_template_anchor_prose_and_wt_egfp_zero_fpr() 
     assert!(
         warn_msg.contains("Parent-anchored 3D structural fitness")
             && warn_msg.contains("parent '6L27_A'")
-            && warn_msg.contains("PVVEP07")
+            && warn_msg.contains("PVVEP 3D")
+            && !warn_msg.contains("PVVEP07")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -792,7 +793,8 @@ fn pr3_req1_mpnn_3d_only_explicit_parent_cropped_wt_and_mut_prose() {
     assert!(
         warn_msg.contains("Parent-anchored 3D structural fitness")
             && warn_msg.contains("parent 'P01116'")
-            && warn_msg.contains("PVVEP07")
+            && warn_msg.contains("PVVEP 3D")
+            && !warn_msg.contains("PVVEP07")
             && !warn_msg.contains("cluster centroid")
             && !warn_msg.contains("Hopf et al., 2017")
     );
@@ -1798,6 +1800,7 @@ fn stability_function_tradeoff_emission_matrix() {
             FitnessVerdict::NeutralOrBeneficial,
         ),
         &fx.clade_warn,
+        None,
         &mut diags,
     );
     let flat_diags =
@@ -1849,7 +1852,7 @@ fn stability_function_tradeoff_emission_matrix() {
         ),
     ] {
         let mut sink = DiagnosticSink::new();
-        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut sink);
+        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, None, &mut sink);
         let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&fx.chain));
         assert_eq!(flat.len(), 1);
         assert_eq!(
@@ -1917,7 +1920,7 @@ fn stability_function_tradeoff_abstention_matrix() {
     for (idx, (muts, src, mpnn, total, clade)) in cases.into_iter().enumerate() {
         let fit = make_tradeoff_fit(muts, src, mpnn, total, FitnessVerdict::NeutralOrBeneficial);
         let mut diags = DiagnosticSink::new();
-        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, &mut diags);
+        append_stability_function_tradeoff_diagnostic(&fx.chain, &fit, clade, None, &mut diags);
         let emitted = diags.into_emissions();
         assert!(emitted.is_empty(), "abstention case {idx}: {emitted:?}");
     }
@@ -5820,10 +5823,8 @@ fn p2_2_orphan_with_admitted_p3d_template_without_mpnn_weights_warns_truthfully(
         dms_obs.message
     );
     assert!(
-        dms_obs
-            .message
-            .contains("PVVEP07 3D scoring was unavailable"),
-        "diagnostic should explain PVVEP07 3D unavailability: {}",
+        dms_obs.message.contains("PVVEP 3D scoring was unavailable"),
+        "diagnostic should explain PVVEP 3D unavailability: {}",
         dms_obs.message
     );
     assert_coherent(&rep, "orphan admitted p3d no mpnn");
@@ -6484,6 +6485,7 @@ fn wave2_req3_stage2_stage4_lockstep_and_buried_core_del_unit() {
             outcome,
             VaultDepthClass::DeepHomologOrMetagenomic,
             AuditSuiteRequest::default(),
+            None,
             &mut sink,
         );
         let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&chain));

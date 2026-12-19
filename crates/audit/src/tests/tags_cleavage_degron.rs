@@ -2553,7 +2553,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
     );
     assert_has_code(
         &rep_sec.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "mito_secreted",
     );
 
@@ -2575,7 +2575,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
     );
     assert_no_code(
         &rep_cyto.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "mito_cytosolic",
     );
     let rep_dual = audit_req4_mito(
@@ -2588,7 +2588,7 @@ fn wave5a_req4_mitochondrial_transit_peptide_guard_under_secreted() {
     assert!(rep_dual.chains[0].has_signal_peptide);
     assert_no_code(
         &rep_dual.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "dual_secreted",
     );
 }
@@ -2612,12 +2612,12 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
     );
     assert_no_code(
         &rep_igk.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "igk_mito_fusion",
     );
 
     // 5. Bifurcated fusions: MBP-TEV-mTP suppresses cargo SP and emits shifted
-    //    ORGANELLE_TRANSIT_PEPTIDE_CONFLICT; MalE-MBP-TEV-mTP preserves exogenous MalE SP.
+    //    ORGANELLE_LEADER_CLEAVAGE_WITHHELD; MalE-MBP-TEV-mTP preserves exogenous MalE SP.
     let rep_mbp = audit_req4_mito(
         &svc_mito,
         &format!("MGSSHHHHHHSSG{CANONICAL_MBP}GGGGSENLYFQG{gpx4_mtp_full}"),
@@ -2628,7 +2628,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
     assert!(!rep_mbp.chains[0].has_signal_peptide);
     assert_has_code(
         &rep_mbp.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "mbp_tev_mito",
     );
     let rep_male = audit_req4_mito(
@@ -2641,7 +2641,7 @@ fn wave5a_req4_mitochondrial_exogenous_leader_and_bifurcated_fusions() {
     assert!(rep_male.chains[0].has_signal_peptide);
     assert_no_code(
         &rep_male.all_diagnostics(),
-        AuditObservationCode::OrganelleTransitPeptideConflict,
+        AuditObservationCode::OrganelleLeaderCleavageWithheld,
         "male_mbp_tev_mito",
     );
 }
