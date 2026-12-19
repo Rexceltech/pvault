@@ -260,7 +260,7 @@ pvault score-dms \
   --sprot-vault sprot.pvault \
   --pfam-vault pfam_a.pvault \
   --p3d-vault structures.p3d \
-  --vep-model models/pvvep06_v60_fold1.pvvep \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
   --out-dir scores_vault/
 
 # Mode B (Pure MSA): Live sequence vaults only (zero .p3d, zero State3Di)
@@ -273,7 +273,7 @@ pvault score-dms \
   --sprot-vault sprot.pvault \
   --pfam-vault pfam_a.pvault \
   --msa-only \
-  --vep-model models/pvvep06_v60_fold1.pvvep \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
   --out-dir scores_vault_msa_only/
 ```
 

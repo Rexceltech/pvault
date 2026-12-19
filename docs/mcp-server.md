@@ -115,7 +115,7 @@ To keep the 8-tool `tools/list` schema compact (`< 16 KiB`), `pvault-mcp` expose
 2. **Zero-Shot Variant Ranking, Construct Audit & Windowed DMS**:
    - Call `pvault_lookup_accession(query="<uniprot_id>")` to obtain `cluster_id` and the wild-type sequence.
    - Call `pvault_inspect_cluster(target=<cid>)` to inspect conserved columns, Shannon entropy, and 3D hotspots.
-   - Call `pvault_evaluate_construct(parent="<uniprot_id>", mutations=["V01=S100R", "V02=A42V:K89E", "V03=del54-56"], scan_mutagenesis_span={"start": start_1based, "end": end_1based})` to rank variants (`PVVEP05` Evo + 3D $\Delta E$) and scan a saturation mutagenesis window in a single call.
+   - Call `pvault_evaluate_construct(parent="<uniprot_id>", mutations=["V01=S100R", "V02=A42V:K89E", "V03=del54-56"], scan_mutagenesis_span={"start": start_1based, "end": end_1based})` to rank variants (`PVVEP08 v8.2` Evo + 3D $\Delta E$) and scan a saturation mutagenesis window in a single call.
 3. **Filtered Clade `.a3m` & ColabFold Multimer MSA Synthesis**:
    - Narrow a family via `pvault_query(query="FROM default WHERE family = 'PF00069' AND @preset:active_protein_kinases_hrd_dfg")` $\rightarrow$ `@h_0003`.
    - Materialize a filtered monomer `.a3m` via `pvault_materialize_msa(target="@h_0003", max_sequences=512, where="pct_id >= 40 AND cov >= 70")` or synthesize a paired hetero-multimer `.tar.gz` via `target=">A\n...\n>B\n..."`.
