@@ -1108,8 +1108,13 @@ impl HitAlignmentSummary {
         )
     }
 
+    /// Returns `true` iff this alignment covers a genuine subunit-scale portion of the query
+    /// (`cov_query >= 50%`) with either high structural similarity (`tm_score >= 0.60`) or
+    /// paralogous sequence identity (`pct_id_1d >= 35%`). Requiring `cov_query >= 50%` on both
+    /// branches prevents target-length-normalized isolated-domain crystals (e.g. SMAD MH2 domains
+    /// with `TM_target >= 0.85` but `cov_query ~ 34–46%`) from triggering false paralog competition.
     fn is_strong_paralog_match(&self) -> bool {
-        self.tm_score.is_some_and(|tm| tm >= 0.60) || (self.pct_id_1d >= 35 && self.cov_query >= 50)
+        self.cov_query >= 50 && (self.tm_score.is_some_and(|tm| tm >= 0.60) || self.pct_id_1d >= 35)
     }
 
     /// Returns `true` iff two query chains map to overlapping residue intervals (`>= 30%` of the

@@ -24,8 +24,8 @@ use std::sync::Arc;
 pub use crate::colabfold::ParalogPairingStrategy;
 pub use template_resolver::NeoNTermTrimProbe;
 pub use templates::{
-    boost_shared_quaternary_template_hits, extract_bracket_tag, hit_raw_accession_source,
-    min_template_hit_bit_score, min_template_hit_bit_score_with_db,
+    AuditTmBackfillChain, boost_shared_quaternary_template_hits, extract_bracket_tag,
+    hit_raw_accession_source, min_template_hit_bit_score, min_template_hit_bit_score_with_db,
     normalize_colabfold_template_id, passes_template_hit_gate, passes_template_hit_gate_with_db,
     split_colabfold_template_and_chain,
 };

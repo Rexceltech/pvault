@@ -856,7 +856,7 @@ fn reduce_modality_status(
 }
 
 /// Finalizes `audit_scope`, `template_caveats`, `skipped[]` witnesses, the `audit_checks`
-/// ledger (7 core keys + optional `quaternary_and_assembly` on multimers), and all paired summary
+/// ledger (8 core keys + optional `quaternary_and_assembly` on multimers), and all paired summary
 /// counters in a single post-assembly reducer pass (`INV-W9-LEDGER-DERIVED-1`,
 /// `INV-W9-SKIPPED-BIJECTION-2`, `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`,
 /// `INV-W10-2`).

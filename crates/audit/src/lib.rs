@@ -1253,6 +1253,14 @@ pub(crate) fn record_unrebased_cargo_cov_query(
     }
 }
 
+struct PendingMultimerTmSubgroup {
+    rep_idx: usize,
+    members: Vec<usize>,
+    q_id: String,
+    seed_hint_cids: Vec<pvault_core::types::P3dChainId>,
+    batch: Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>,
+}
+
 impl<S: VaultStorage> AuditSvc<'_, S> {
     fn populate_multi_copy_novelty_hits(
         self,
@@ -1408,9 +1416,246 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 &mut per_chain_hits,
                 &mut unrebased_cargo_cov_query,
             );
+            self.backfill_multimer_shared_assembly_tm_scores(
+                p3d,
+                prepared,
+                cargo_chains,
+                primary_clusters,
+                &mut per_chain_hits,
+            );
             boost_shared_quaternary_template_hits(&mut per_chain_hits);
         }
         (per_chain_hits, unrebased_cargo_cov_query)
+    }
+
+    /// Selects up to `max_pdbs` multi-chain shared experimental PDB IDs ranked by chain count,
+    /// summed query coverage, and best resolution.
+    fn select_top_shared_multimer_pdb_ids(
+        valid_indices: &[usize],
+        per_chain_hits: &ChainStructuralHitCsr,
+        max_pdbs: usize,
+    ) -> std::collections::BTreeSet<[u8; 4]> {
+        let mut pdb_stats: std::collections::BTreeMap<[u8; 4], (usize, u32, u16)> =
+            std::collections::BTreeMap::new();
+        for &c_idx in valid_indices {
+            let mut per_pdb_best: std::collections::BTreeMap<[u8; 4], (u8, u16)> =
+                std::collections::BTreeMap::new();
+            for hit in per_chain_hits.hits_for_chain(c_idx) {
+                let Some(pdb_id) = multimer::parse_experimental_pdb_id_4(
+                    pvault_query::service::colabfold::hit_raw_accession_source(hit),
+                    hit.chain_id,
+                ) else {
+                    continue;
+                };
+                let res_x100 = hit
+                    .resolution_angstroms
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .map_or(u16::MAX, |r| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "positive finite resolution clamped to <= 650.0 A fits in u16 when scaled by 100"
+                        )]
+                        {
+                            (r.min(650.0) * 100.0).round() as u16
+                        }
+                    });
+                per_pdb_best
+                    .entry(pdb_id)
+                    .and_modify(|(best_cov, best_res)| {
+                        *best_cov = (*best_cov).max(hit.cov_query);
+                        *best_res = (*best_res).min(res_x100);
+                    })
+                    .or_insert((hit.cov_query, res_x100));
+            }
+            for (pdb_id, (cov, res_x100)) in per_pdb_best {
+                pdb_stats
+                    .entry(pdb_id)
+                    .and_modify(|(cnt, sum_cov, best_res)| {
+                        *cnt += 1;
+                        *sum_cov = sum_cov.saturating_add(u32::from(cov));
+                        *best_res = (*best_res).min(res_x100);
+                    })
+                    .or_insert((1, u32::from(cov), res_x100));
+            }
+        }
+        let mut shared_pdbs: Vec<([u8; 4], usize, u32, u16)> = pdb_stats
+            .into_iter()
+            .filter(|(_, (cnt, _, _))| *cnt >= 2)
+            .map(|(pdb_id, (cnt, sum_cov, best_res))| (pdb_id, cnt, sum_cov, best_res))
+            .collect();
+        shared_pdbs.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        shared_pdbs.truncate(max_pdbs);
+        shared_pdbs
+            .into_iter()
+            .map(|(pdb_id, _, _, _)| pdb_id)
+            .collect()
+    }
+
+    /// Collects one bounded representative batch (`<= members.len()` hits per selected PDB) for
+    /// each exact-sequence subgroup so redundant asymmetric-unit copies are not re-superposed.
+    fn collect_pending_multimer_tm_subgroup(
+        rep_idx: usize,
+        members: Vec<usize>,
+        cargo_chains: &[ParsedFastaChain],
+        per_chain_hits: &ChainStructuralHitCsr,
+        selected_pdbs: &std::collections::BTreeSet<[u8; 4]>,
+    ) -> Option<PendingMultimerTmSubgroup> {
+        let per_pdb_cap = members.len().max(1);
+        let mut by_pdb: std::collections::BTreeMap<
+            [u8; 4],
+            Vec<pvault_storage::p3d::P3dStructuralSearchHitDto>,
+        > = std::collections::BTreeMap::new();
+        let mut seen_cids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut seed_hint_cids: Vec<pvault_core::types::P3dChainId> = Vec::new();
+        for &m in &members {
+            for hit in per_chain_hits.hits_for_chain(m) {
+                if let Some(cid) = pvault_core::types::P3dChainId::new(hit.chain_id)
+                    && !seed_hint_cids.contains(&cid)
+                {
+                    seed_hint_cids.push(cid);
+                }
+                if hit.tm_score.is_none()
+                    && let Some(pdb_id) = multimer::parse_experimental_pdb_id_4(
+                        pvault_query::service::colabfold::hit_raw_accession_source(hit),
+                        hit.chain_id,
+                    )
+                    && selected_pdbs.contains(&pdb_id)
+                    && seen_cids.insert(hit.chain_id)
+                {
+                    by_pdb.entry(pdb_id).or_default().push(hit.clone());
+                }
+            }
+        }
+        let mut batch: Vec<pvault_storage::p3d::P3dStructuralSearchHitDto> = Vec::new();
+        for mut pdb_hits in by_pdb.into_values() {
+            pdb_hits.sort_unstable_by(|a, b| {
+                b.cov_query
+                    .cmp(&a.cov_query)
+                    .then_with(|| b.pct_id_1d.cmp(&a.pct_id_1d))
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                    .then_with(|| a.chain_id.cmp(&b.chain_id))
+            });
+            pdb_hits.truncate(per_pdb_cap);
+            batch.extend(pdb_hits);
+        }
+        if batch.is_empty() {
+            return None;
+        }
+        let q_id = cargo_chains[rep_idx]
+            .header
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("query")
+            .to_owned();
+        Some(PendingMultimerTmSubgroup {
+            rep_idx,
+            members,
+            q_id,
+            seed_hint_cids,
+            batch,
+        })
+    }
+
+    /// Backfills authentic Kabsch `tm_score` onto the top `<= 16` multi-chain shared PDB
+    /// assemblies across both `direct_cids` and cluster-PDB-intersection hits in a single
+    /// flattened parallel pass (`INV-AUDIT-1-0-FREEZE-1`).
+    fn backfill_multimer_shared_assembly_tm_scores(
+        self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        prepared: &[PreparedChainState],
+        cargo_chains: &[ParsedFastaChain],
+        primary_clusters: &ChainClusterHitCsr,
+        per_chain_hits: &mut ChainStructuralHitCsr,
+    ) {
+        const MAX_MULTIMER_TM_BACKFILL_PDBS: usize = 16;
+        #[derive(Copy, Clone)]
+        struct BackfilledTm {
+            tm_score: Option<f32>,
+            rmsd: Option<f32>,
+            fold_class: Option<pvault_3d::FoldSimilarityClass>,
+        }
+        let valid_indices: Vec<usize> = (0..cargo_chains.len())
+            .filter(|&i| prepared[i].is_full_protein() && !cargo_chains[i].residues.is_empty())
+            .collect();
+        if valid_indices.len() < 2 {
+            return;
+        }
+        let selected_pdbs = Self::select_top_shared_multimer_pdb_ids(
+            &valid_indices,
+            per_chain_hits,
+            MAX_MULTIMER_TM_BACKFILL_PDBS,
+        );
+        if selected_pdbs.is_empty() {
+            return;
+        }
+
+        let exact_subgroups =
+            sibling_assembly::group_indices_by_exact_residues(&valid_indices, |idx| {
+                cargo_chains[idx].residues.as_slice()
+            });
+        let mut pending: Vec<PendingMultimerTmSubgroup> = Vec::with_capacity(exact_subgroups.len());
+        for (rep_idx, members) in exact_subgroups {
+            if let Some(subgroup) = Self::collect_pending_multimer_tm_subgroup(
+                rep_idx,
+                members,
+                cargo_chains,
+                per_chain_hits,
+                &selected_pdbs,
+            ) {
+                pending.push(subgroup);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let mut reqs: Vec<pvault_query::service::colabfold::AuditTmBackfillChain<'_>> = pending
+            .iter_mut()
+            .map(|p| pvault_query::service::colabfold::AuditTmBackfillChain {
+                q_id: &p.q_id,
+                query_residues: &cargo_chains[p.rep_idx].residues,
+                matched_clusters: primary_clusters.hits_for_chain(p.rep_idx),
+                seed_hint_cids: &p.seed_hint_cids,
+                hits: &mut p.batch,
+            })
+            .collect();
+        self.backfill_audit_chains_kabsch_tm_scores(p3d, &mut reqs);
+        for subgroup in pending {
+            let computed: std::collections::BTreeMap<u32, BackfilledTm> = subgroup
+                .batch
+                .into_iter()
+                .filter(|h| h.tm_score.is_some())
+                .map(|h| {
+                    (
+                        h.chain_id,
+                        BackfilledTm {
+                            tm_score: h.tm_score,
+                            rmsd: h.superposed_rmsd_angstroms,
+                            fold_class: h.fold_similarity_class,
+                        },
+                    )
+                })
+                .collect();
+            if computed.is_empty() {
+                continue;
+            }
+            for &m in &subgroup.members {
+                for hit in per_chain_hits.hits_for_chain_mut(m) {
+                    if hit.tm_score.is_none()
+                        && let Some(&bf) = computed.get(&hit.chain_id)
+                    {
+                        hit.tm_score = bf.tm_score;
+                        hit.superposed_rmsd_angstroms = bf.rmsd;
+                        hit.fold_similarity_class = bf.fold_class;
+                    }
+                }
+            }
+        }
     }
 
     fn compute_audit_multimer_pairing(

@@ -176,7 +176,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
 pub(crate) use pvault_core::types::parse_pdb_id_4_upper;
 
-fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
+pub(crate) fn parse_experimental_pdb_id_4(raw_acc: &str, chain_id: u32) -> Option<[u8; 4]> {
     if raw_acc.is_empty()
         || raw_acc
             .get(..3)

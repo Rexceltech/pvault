@@ -4501,6 +4501,36 @@ fn commit1_unsuperposed_high_cov_assembly_outranks_stray_partial_tm_and_direct_c
 }
 
 #[test]
+fn commit1_partial_domain_high_target_tm_does_not_trigger_false_paralog_competition() {
+    let chains = wave3c_sample_4_chains();
+    let mut csr = ChainStructuralHitCsr::with_chain_capacity(2);
+    csr.push_chain_hits(vec![wave3c_pdb_hit(
+        10,
+        "6FZT_A",
+        95,
+        42,
+        100,
+        0.90,
+        Some(2.60),
+    )]);
+    csr.push_chain_hits(vec![wave3c_pdb_hit(
+        10,
+        "6FZT_A",
+        82,
+        44,
+        100,
+        0.90,
+        Some(2.60),
+    )]);
+    let ev = AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains[..2], &csr, None);
+    assert!(
+        ev.paralog_competitions.is_empty(),
+        "isolated partial-domain crystal (cov_query < 50%) with high target-normalized TM must not emit false PARALOGOUS_SUBUNIT_COMPETITION: {:?}",
+        ev.paralog_competitions
+    );
+}
+
+#[test]
 fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
     // 1. Authority-preserving order: exact >=80%-ID 95%-cov co-complex precedes <80%-ID 100%-cov homolog
     let mk_asm = |pdb_id: &str, q1: u32, q2: u32, pid: u8, cov: u8| SharedPdbAssemblyDto {

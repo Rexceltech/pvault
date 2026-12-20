@@ -25,9 +25,11 @@ use crate::reader::search_3di::{
 };
 use core::fmt::Write as _;
 use pvault_3d::export::{ExportTempFactorTrack, MmcifChainSliceSpec};
-use pvault_3d::nerf::AnchoredTorsionFrame;
+use pvault_3d::metrics::{FoldSimilarityClass, compute_kabsch_tm_score_normalized};
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::types::{
-    ExperimentalResolution, P3dChainId, Residue, SeqHash64, StructureReleaseDate, StructureSource,
+    ByteExtent, ConstructSpan1, ExperimentalResolution, ModelAtomSpan1, P3dChainId,
+    RawConformationEntry, Residue, SeqHash64, StructureReleaseDate, StructureSource,
     decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
@@ -35,6 +37,7 @@ use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
     P3dStructuralSearchHitDto, StructureVaultReader,
 };
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -73,15 +76,34 @@ pub(crate) struct ProjectedQuery3DiSeed {
     projected_atoms: Option<CompactedProjectedAtoms>,
 }
 
+enum SeedProjection {
+    Identity(usize),
+    Frame(
+        pvault_core::types::FrameProjection<
+            pvault_core::types::ModelAtom,
+            pvault_core::types::Construct,
+        >,
+    ),
+}
+
+impl SeedProjection {
+    #[inline]
+    fn project_back_0based_index(&self, q_idx: usize) -> Option<usize> {
+        match self {
+            Self::Identity(len) => (q_idx < *len).then_some(q_idx),
+            Self::Frame(proj) => proj
+                .project_back_raw_0based(q_idx)
+                .map(pvault_core::types::Pos0::as_usize),
+        }
+    }
+}
+
 struct WinningProjectedSeed {
     key: ProjectedSeedRankKey,
     cid: P3dChainId,
     seed_aa: Vec<Residue>,
     states_3di: Vec<pvault_core::types::State3Di>,
-    proj: pvault_core::types::FrameProjection<
-        pvault_core::types::ModelAtom,
-        pvault_core::types::Construct,
-    >,
+    proj: SeedProjection,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -129,23 +151,17 @@ impl ProjectedQuery3DiSeed {
         self.projected_atoms.as_ref()
     }
 
-    pub(crate) fn select_best(
+    fn collect_ordered_seed_candidates(
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        query_residues: &[Residue],
+        q_len: usize,
+        min_aligned: usize,
         candidate_cids: impl IntoIterator<Item = P3dChainId>,
-    ) -> Option<Self> {
-        let q_len = query_residues.len();
-        if q_len == 0 {
-            return None;
-        }
-        let min_aligned = (q_len * 70).div_ceil(100);
-        let query_counts = count_residue_multiset(query_residues);
+    ) -> Vec<(bool, bool, P3dChainId, usize)> {
         let p3d_view = p3d.index_view();
         let chains = p3d_view.chains();
         let soa = p3d_view.soa_3d();
         let mut seen = HashSet::new();
-        let mut best: Option<WinningProjectedSeed> = None;
-
+        let mut ordered_cids: Vec<(bool, bool, P3dChainId, usize)> = Vec::new();
         for cid in candidate_cids {
             if !seen.insert(cid) {
                 continue;
@@ -161,6 +177,37 @@ impl ProjectedQuery3DiSeed {
             let is_experimental = soa
                 .source(c_idx)
                 .is_some_and(StructureSource::is_experimental);
+            ordered_cids.push((span_len == q_len, is_experimental, cid, span_len));
+        }
+        // Evaluate exact-length experimental candidates with lowest `cid` first so exact
+        // `BySeqHash` matches hit `SeedProjection::Identity` and immediately prune the rest.
+        ordered_cids.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.get().cmp(&b.2.get()))
+        });
+        ordered_cids
+    }
+
+    pub(crate) fn select_best(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        candidate_cids: impl IntoIterator<Item = P3dChainId>,
+    ) -> Option<Self> {
+        let q_len = query_residues.len();
+        if q_len == 0 {
+            return None;
+        }
+        let min_aligned = (q_len * 70).div_ceil(100);
+        let query_counts = count_residue_multiset(query_residues);
+        let ordered_cids =
+            Self::collect_ordered_seed_candidates(p3d, q_len, min_aligned, candidate_cids);
+
+        let mut best: Option<WinningProjectedSeed> = None;
+        let mut deferred_non_exact: Vec<(ProjectedSeedRankKey, P3dChainId, bool, Vec<Residue>)> =
+            Vec::new();
+
+        for (_, is_experimental, cid, span_len) in ordered_cids {
             let max_pairs = span_len.min(q_len);
             let max_key = ProjectedSeedRankKey {
                 matches_1d: max_pairs,
@@ -177,6 +224,15 @@ impl ProjectedQuery3DiSeed {
             if seed_aa.len() < min_aligned {
                 continue;
             }
+            if seed_aa.as_slice() == query_residues {
+                if let Some(cand) =
+                    Self::evaluate_exact_seed_candidate(p3d, cid, is_experimental, seed_aa, q_len)
+                    && best.as_ref().is_none_or(|w| cand.key > w.key)
+                {
+                    best = Some(cand);
+                }
+                continue;
+            }
             let upper_matches = residue_multiset_upper_matches(&seed_aa, &query_counts);
             let comp_key = ProjectedSeedRankKey {
                 matches_1d: upper_matches,
@@ -187,6 +243,14 @@ impl ProjectedQuery3DiSeed {
             if upper_matches * 100 < min_aligned * 50
                 || best.as_ref().is_some_and(|w| w.key >= comp_key)
             {
+                continue;
+            }
+            deferred_non_exact.push((comp_key, cid, is_experimental, seed_aa));
+        }
+
+        deferred_non_exact.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+        for (comp_key, cid, is_experimental, seed_aa) in deferred_non_exact {
+            if best.as_ref().is_some_and(|w| w.key >= comp_key) {
                 continue;
             }
             if let Some(cand) =
@@ -208,6 +272,31 @@ impl ProjectedQuery3DiSeed {
                 states_3di: winner.states_3di,
                 projected_atoms,
             }
+        })
+    }
+
+    fn evaluate_exact_seed_candidate(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        cid: P3dChainId,
+        is_experimental: bool,
+        seed_aa: Vec<Residue>,
+        q_len: usize,
+    ) -> Option<WinningProjectedSeed> {
+        let seed_3di = p3d.unpack_chain_3di(cid).ok()?;
+        if seed_3di.len() != q_len {
+            return None;
+        }
+        Some(WinningProjectedSeed {
+            key: ProjectedSeedRankKey {
+                matches_1d: q_len,
+                aligned_pairs: q_len,
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            },
+            cid,
+            seed_aa,
+            states_3di: seed_3di,
+            proj: SeedProjection::Identity(q_len),
         })
     }
 
@@ -259,7 +348,7 @@ impl ProjectedQuery3DiSeed {
             cid,
             seed_aa,
             states_3di: projected,
-            proj,
+            proj: SeedProjection::Frame(proj),
         })
     }
 
@@ -267,10 +356,7 @@ impl ProjectedQuery3DiSeed {
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         cid: P3dChainId,
         seed_aa: &[Residue],
-        proj: &pvault_core::types::FrameProjection<
-            pvault_core::types::ModelAtom,
-            pvault_core::types::Construct,
-        >,
+        proj: &SeedProjection,
         query_len: usize,
     ) -> Option<CompactedProjectedAtoms> {
         let (frame, _, _) = p3d.load_state0_frame(cid).ok()?;
@@ -284,8 +370,8 @@ impl ProjectedQuery3DiSeed {
         let mut dense_atoms = Vec::with_capacity(query_len);
         let mut query_to_dense = Vec::with_capacity(query_len);
         for q_idx in 0..query_len {
-            if let Some(atom_pos) = proj.project_back_raw_0based(q_idx)
-                && let Some(&atom) = seed_atoms.get(atom_pos.as_usize())
+            if let Some(atom_idx) = proj.project_back_0based_index(q_idx)
+                && let Some(&atom) = seed_atoms.get(atom_idx)
                 && let Ok(dense_idx) = u16::try_from(dense_atoms.len())
             {
                 dense_atoms.push(atom);
@@ -1725,6 +1811,38 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    fn evaluate_audit_subsequence_fallback_hits(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        direct_cids: &[P3dChainId],
+        source_filter: P3dSourceFilter,
+        db_num_seqs: u64,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        if query_residues.len() < pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
+            || pvault_core::biophysics::is_low_complexity_template_region(query_residues)
+        {
+            return Vec::new();
+        }
+        let subseq_spec = SubsequenceP1dSearchSpec::for_query(query_residues, source_filter, 64);
+        let subseq_cids: Vec<P3dChainId> = p3d
+            .query_1d_syncmer_subsequence_candidates(&subseq_spec)
+            .into_iter()
+            .filter(|cid| !direct_cids.contains(cid))
+            .collect();
+        if subseq_cids.is_empty() {
+            return Vec::new();
+        }
+        let mut subseq_hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+            query_residues,
+            None,
+            None,
+            &subseq_cids,
+        );
+        subseq_hits
+            .retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
+        subseq_hits
+    }
+
     fn resolve_audit_p3d_novelty_hits_with_filter(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
@@ -1734,6 +1852,7 @@ impl<S: VaultStorage> VaultService<S> {
         is_multimer: bool,
         source_filter: P3dSourceFilter,
     ) -> Vec<P3dStructuralSearchHitDto> {
+        const MAX_MONOMER_KABSCH_BACKFILL_HITS: usize = 4;
         if pvault_core::biophysics::is_low_complexity_template_region(query_residues) {
             return Vec::new();
         }
@@ -1767,44 +1886,23 @@ impl<S: VaultStorage> VaultService<S> {
         let mut candidates = if direct_cids.is_empty() {
             Vec::new()
         } else {
-            let projected_atoms = ensure_seed().projected_atoms();
             let mut h = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
                 query_residues,
                 None,
-                projected_atoms,
+                None,
                 &direct_cids,
             );
             h.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
             h
         };
-        // Cold-path bounded `.p3d.p1d` subsequence Syncmer fallback (`P0-1`,
-        // `INV-W6-SUBSEQ-P1D-BOUNDED-1`): recovers full-length PDB templates for severed globular
-        // fragments (e.g., 93-aa TEM-1 vs 263-aa `1XPB_A`) pruned by standard `2 * query_len`
-        // bounds, evaluating all `<= 64` candidates directly with zero prefix truncation.
-        if candidates.is_empty()
-            && query_residues.len() >= pvault_core::search::SYNCMER_BYPASS_QUERY_LEN
-            && !pvault_core::biophysics::is_low_complexity_template_region(query_residues)
-        {
-            let subseq_spec =
-                SubsequenceP1dSearchSpec::for_query(query_residues, source_filter, 64);
-            let subseq_cids: Vec<P3dChainId> = p3d
-                .query_1d_syncmer_subsequence_candidates(&subseq_spec)
-                .into_iter()
-                .filter(|cid| !direct_cids.contains(cid))
-                .collect();
-            if !subseq_cids.is_empty() {
-                let projected_atoms = ensure_seed().projected_atoms();
-                let mut subseq_hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
-                    query_residues,
-                    None,
-                    projected_atoms,
-                    &subseq_cids,
-                );
-                subseq_hits.retain(|hit| {
-                    passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs)
-                });
-                candidates.extend(subseq_hits);
-            }
+        if candidates.is_empty() {
+            candidates = Self::evaluate_audit_subsequence_fallback_hits(
+                p3d,
+                query_residues,
+                &direct_cids,
+                source_filter,
+                db_num_seqs,
+            );
         }
         if candidates.is_empty() && !want_fallback_scan {
             return Vec::new();
@@ -1822,12 +1920,93 @@ impl<S: VaultStorage> VaultService<S> {
             .retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
         let ranked = Self::rank_and_filter_template_candidates(candidates);
         let view = p3d.index_view();
-        Self::dedup_template_hits_by_sequence(
+        let mut deduped = Self::dedup_template_hits_by_sequence(
             None,
             view.chains(),
             ranked,
             TemplateDedupPolicy::uncapped_protein_diversity(max_templates),
-        )
+        );
+        if !is_multimer {
+            let backfill_len = deduped.len().min(MAX_MONOMER_KABSCH_BACKFILL_HITS);
+            if deduped[..backfill_len].iter().any(|h| h.tm_score.is_none())
+                && let Some(atoms) = ensure_seed().projected_atoms()
+            {
+                superpose_single_chain_hits_kabsch_tm_only(
+                    p3d,
+                    atoms,
+                    &mut deduped[..backfill_len],
+                );
+            }
+        }
+        deduped
+    }
+
+    /// Backfills authentic Kabsch `tm_score` (`superposed_rmsd_angstroms`, `fold_similarity_class`)
+    /// across one or more query chains in a single flattened Rayon parallel pass (`INV-AUDIT-1-0-FREEZE-1`).
+    pub fn backfill_audit_chains_kabsch_tm_scores(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        chains: &mut [AuditTmBackfillChain<'_>],
+    ) {
+        if chains.is_empty() {
+            return;
+        }
+        let seeds: Vec<Option<CompactedProjectedAtoms>> = chains
+            .par_iter()
+            .map(|ch| {
+                if ch.hits.iter().all(|h| h.tm_score.is_some()) {
+                    return None;
+                }
+                let seed_spec = ChainTemplateSearchSpec {
+                    p3d,
+                    q_id: ch.q_id,
+                    query_residues: ch.query_residues,
+                    msa_bundle: None,
+                    is_multimer: true,
+                    seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
+                };
+                match self.resolve_audit_query_3di_seed(
+                    &seed_spec,
+                    ch.matched_clusters,
+                    ch.seed_hint_cids,
+                ) {
+                    ColabFoldTemplateSearchSeed::StructuralProfile(seed) => seed.projected_atoms,
+                    ColabFoldTemplateSearchSeed::SequenceOnly => None,
+                }
+            })
+            .collect();
+
+        let mut work: Vec<KabschBackfillItem> = Vec::new();
+        for (chain_slot, ch) in chains.iter().enumerate() {
+            if seeds[chain_slot].is_none() {
+                continue;
+            }
+            for (hit_idx, hit) in ch.hits.iter().enumerate() {
+                if hit.tm_score.is_none()
+                    && !hit.cigar.is_empty()
+                    && let Some(cid) = P3dChainId::new(hit.chain_id)
+                {
+                    work.push(KabschBackfillItem {
+                        chain_slot,
+                        hit_idx,
+                        cid,
+                        query_span: hit.query_span,
+                        target_span: hit.target_span,
+                        cigar: hit.cigar.clone(),
+                    });
+                }
+            }
+        }
+        if work.is_empty() {
+            return;
+        }
+        let results = run_parallel_kabsch_tm_backfill(p3d, &seeds, work);
+        for (chain_slot, hit_idx, out) in results {
+            let hit = &mut chains[chain_slot].hits[hit_idx];
+            hit.tm_score = Some(out.tm_score);
+            hit.superposed_rmsd_angstroms = Some(out.superposed_rmsd);
+            hit.fold_similarity_class = Some(out.fold_class);
+        }
     }
 
     fn resolve_audit_query_3di_seed(
@@ -2520,4 +2699,291 @@ pub fn split_colabfold_template_and_chain(
         "A".to_owned()
     };
     (template_id, pdb_chain_id)
+}
+
+/// Per-chain request descriptor for batched parallel Kabsch `tm_score` backfilling on
+/// multimer shared PDB assemblies (`INV-AUDIT-1-0-FREEZE-1`).
+pub struct AuditTmBackfillChain<'a> {
+    pub q_id: &'a str,
+    pub query_residues: &'a [Residue],
+    pub matched_clusters: &'a [TransitiveClusterHit],
+    pub seed_hint_cids: &'a [P3dChainId],
+    pub hits: &'a mut [P3dStructuralSearchHitDto],
+}
+
+struct KabschBackfillItem {
+    chain_slot: usize,
+    hit_idx: usize,
+    cid: P3dChainId,
+    query_span: ConstructSpan1,
+    target_span: ModelAtomSpan1,
+    cigar: String,
+}
+
+#[derive(Copy, Clone)]
+struct KabschTmOutcome {
+    tm_score: f32,
+    superposed_rmsd: f32,
+    fold_class: FoldSimilarityClass,
+}
+
+/// Decodes query-centric `MMseqs2`/SAM CIGAR (`INV-CIGAR-MMSEQS-BIJECTION-1`) into 0-based
+/// `(query_pos, target_pos)` match pairs in $O(L)$ time without re-running Smith-Waterman DP.
+fn decode_cigar_aligned_pairs(
+    query_span: ConstructSpan1,
+    target_span: ModelAtomSpan1,
+    cigar: &str,
+    out: &mut Vec<(u16, u16)>,
+) {
+    out.clear();
+    let mut q_pos = query_span.start().get().saturating_sub(1);
+    let mut t_pos = target_span.start().get().saturating_sub(1);
+    let mut run: u32 = 0;
+    for b in cigar.bytes() {
+        if b.is_ascii_digit() {
+            run = run.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+            continue;
+        }
+        let count = run.max(1);
+        run = 0;
+        match b {
+            b'M' | b'=' | b'X' => {
+                let n = usize::try_from(count).unwrap_or(0);
+                out.reserve(n);
+                for _ in 0..n {
+                    out.push((q_pos, t_pos));
+                    q_pos = q_pos.saturating_add(1);
+                    t_pos = t_pos.saturating_add(1);
+                }
+            }
+            b'I' => {
+                q_pos = q_pos.saturating_add(u16::try_from(count).unwrap_or(u16::MAX));
+            }
+            b'D' => {
+                t_pos = t_pos.saturating_add(u16::try_from(count).unwrap_or(u16::MAX));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn evaluate_single_kabsch_tm(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    projected_atoms: &CompactedProjectedAtoms,
+    item: &KabschBackfillItem,
+    aligned_pairs: &mut Vec<(u16, u16)>,
+    paired_q: &mut Vec<BackboneResidueAtoms>,
+    paired_t: &mut Vec<BackboneResidueAtoms>,
+) -> Option<KabschTmOutcome> {
+    decode_cigar_aligned_pairs(
+        item.query_span,
+        item.target_span,
+        &item.cigar,
+        aligned_pairs,
+    );
+    if aligned_pairs.len() < 3 {
+        return None;
+    }
+    let (t_frame, _, _) = p3d.load_state0_frame(item.cid).ok()?;
+    let t_res = p3d.unpack_chain_residues(item.cid).ok()?;
+    if t_res.len() != t_frame.len() {
+        return None;
+    }
+    let t_atoms = t_frame.reconstruct_full(&t_res).ok()?;
+    paired_q.clear();
+    paired_t.clear();
+    paired_q.reserve(aligned_pairs.len());
+    paired_t.reserve(aligned_pairs.len());
+    for &(qp, tp) in aligned_pairs.iter() {
+        if let Some(&Some(dense_idx)) = projected_atoms.query_to_dense.get(usize::from(qp))
+            && let (Some(&qa), Some(&ta)) = (
+                projected_atoms.dense_atoms.get(usize::from(dense_idx)),
+                t_atoms.get(usize::from(tp)),
+            )
+        {
+            paired_q.push(qa);
+            paired_t.push(ta);
+        }
+    }
+    if paired_q.len() < 3 {
+        return None;
+    }
+    let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
+    Some(KabschTmOutcome {
+        tm_score: tm_res.tm_score,
+        superposed_rmsd: tm_res.superposed_rmsd,
+        fold_class: tm_res.fold_class,
+    })
+}
+
+fn run_parallel_kabsch_tm_backfill(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    seeds: &[Option<CompactedProjectedAtoms>],
+    work: Vec<KabschBackfillItem>,
+) -> Vec<(usize, usize, KabschTmOutcome)> {
+    let view = p3d.index_view();
+    let chains = view.chains();
+    let confs = view.confs();
+    let mut prefetch_extents: Vec<ByteExtent> = work
+        .iter()
+        .filter_map(|item| {
+            chains
+                .get(item.cid.get() as usize)
+                .and_then(|e| confs.get(e.first_conf_id as usize))
+                .and_then(RawConformationEntry::frame_extent)
+        })
+        .collect();
+    prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
+    let _ = p3d.storage().fetch_extents(&prefetch_extents);
+
+    work.into_par_iter()
+        .map_init(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(aligned_pairs, paired_q, paired_t), item| {
+                let atoms = seeds[item.chain_slot].as_ref()?;
+                let out = evaluate_single_kabsch_tm(
+                    p3d,
+                    atoms,
+                    &item,
+                    aligned_pairs,
+                    paired_q,
+                    paired_t,
+                )?;
+                Some((item.chain_slot, item.hit_idx, out))
+            },
+        )
+        .flatten()
+        .collect()
+}
+
+fn superpose_single_chain_hits_kabsch_tm_only(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    projected_atoms: &CompactedProjectedAtoms,
+    hits: &mut [P3dStructuralSearchHitDto],
+) {
+    let work: Vec<KabschBackfillItem> = hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.tm_score.is_none() && !h.cigar.is_empty())
+        .filter_map(|(hit_idx, h)| {
+            P3dChainId::new(h.chain_id).map(|cid| KabschBackfillItem {
+                chain_slot: 0,
+                hit_idx,
+                cid,
+                query_span: h.query_span,
+                target_span: h.target_span,
+                cigar: h.cigar.clone(),
+            })
+        })
+        .collect();
+    if work.is_empty() {
+        return;
+    }
+    let seeds = [Some(projected_atoms.clone())];
+    for (_, hit_idx, out) in run_parallel_kabsch_tm_backfill(p3d, &seeds, work) {
+        let hit = &mut hits[hit_idx];
+        hit.tm_score = Some(out.tm_score);
+        hit.superposed_rmsd_angstroms = Some(out.superposed_rmsd);
+        hit.fold_similarity_class = Some(out.fold_class);
+    }
+}
+
+#[cfg(test)]
+mod kabsch_backfill_tests {
+    use super::*;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+    use std::f32::consts::PI;
+
+    #[test]
+    fn superpose_kabsch_tm_only_matches_direct_atoms_on_gapped_cigar() -> anyhow::Result<()> {
+        let chain_seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let chain_res: Vec<Residue> = chain_seq_str
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); chain_res.len()];
+        let atoms = synthesize_ideal_backbone(&chain_res, &angles);
+        let frame0 = AnchoredTorsionFrame::from_cartesian(&chain_res, &atoms, None)?;
+        let states_3di = extract_3di_sequence(&atoms);
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("kabsch_tm_only.p3d");
+        let mut writer = StructureVaultWriter::new();
+        writer.add_chain(P3dChainInput {
+            accession: "8BIK_A".to_owned(),
+            secondary_accession: None,
+            description: "Synthetic PDB chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: chain_res.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(chain_res.len())?)
+                .ok_or_else(|| anyhow::anyhow!("invalid span"))?,
+            resolution: ExperimentalResolution::from_angstroms(2.50),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 25,
+            col1_worst_quality_q: 25,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        writer.finish(&p3d_path)?;
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let mut gapped_query = chain_res;
+        gapped_query.insert(15, Residue::G);
+        gapped_query.remove(35);
+        let projected_atoms = CompactedProjectedAtoms {
+            dense_atoms: atoms,
+            query_to_dense: (0..gapped_query.len())
+                .map(|i| {
+                    if i < 15 {
+                        u16::try_from(i).ok()
+                    } else if i == 15 {
+                        None
+                    } else if i <= 35 {
+                        u16::try_from(i - 1).ok()
+                    } else {
+                        u16::try_from(i).ok()
+                    }
+                })
+                .collect(),
+        };
+        let cid0 = P3dChainId::new(0).ok_or_else(|| anyhow::anyhow!("cid 0"))?;
+        let direct_with_atoms = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+            &gapped_query,
+            None,
+            Some(&projected_atoms),
+            &[cid0],
+        );
+        let mut direct_1d = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
+            &gapped_query,
+            None,
+            None,
+            &[cid0],
+        );
+        assert_eq!(direct_with_atoms.len(), 1);
+        assert_eq!(direct_1d.len(), 1);
+        assert!(direct_1d[0].tm_score.is_none());
+        assert!(
+            direct_1d[0].cigar.contains('I') && direct_1d[0].cigar.contains('D'),
+            "expected gapped CIGAR with I and D, got {}",
+            direct_1d[0].cigar
+        );
+        superpose_single_chain_hits_kabsch_tm_only(&p3d, &projected_atoms, &mut direct_1d);
+        assert_eq!(direct_1d[0].tm_score, direct_with_atoms[0].tm_score);
+        assert_eq!(
+            direct_1d[0].superposed_rmsd_angstroms,
+            direct_with_atoms[0].superposed_rmsd_angstroms
+        );
+        assert_eq!(
+            direct_1d[0].fold_similarity_class,
+            direct_with_atoms[0].fold_similarity_class
+        );
+        assert!(direct_1d[0].tm_score.is_some_and(|tm| tm > 0.85));
+        Ok(())
+    }
 }
