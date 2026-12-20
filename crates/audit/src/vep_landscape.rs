@@ -2384,7 +2384,7 @@ fn score_subs_on_landscape_nats(
     let epistatic = f64::from(bits.delta_e_epistatic) * inv_log2_e;
     let total = additive + epistatic;
     let evo = bits.evo_total_bits.map(|b| f64::from(b) * inv_log2_e);
-    let struct3d = bits.struct3d_delta_e.map(f64::from);
+    let struct3d = bits.struct3d_delta_e.map(|b| f64::from(b) * inv_log2_e);
     Some(LocalVariantNats {
         total,
         additive,
@@ -3521,7 +3521,7 @@ mod tests {
 
     fn helical_pdb_text(seq: &str, chain: char) -> String {
         use std::fmt::Write as _;
-        let mut out = String::new();
+        let mut out = String::from("EXPDTA    X-RAY DIFFRACTION\n");
         let mut serial = 1usize;
         for (i, ch) in seq.chars().enumerate() {
             let res3 = match ch {
@@ -3562,7 +3562,7 @@ mod tests {
             for (name, x, y, az) in atoms {
                 let _ = writeln!(
                     out,
-                    "ATOM  {serial:5}  {name} {res3} {chain}{res_num:4}    {x:8.3}{y:8.3}{az:8.3}  1.00 85.00           C",
+                    "ATOM  {serial:5}  {name} {res3} {chain}{res_num:4}    {x:8.3}{y:8.3}{az:8.3}  1.00 20.00           C",
                     res_num = i + 1
                 );
                 serial += 1;
@@ -3678,6 +3678,8 @@ mod tests {
 
     #[test]
     fn standalone_inline_pdb_landscape_pvvl01_and_batch_scoring_work_end_to_end() {
+        use VepVariantScoreKind as K;
+        use VepVariantScoreStatus as S;
         let tmp = tempfile::tempdir().expect("tempdir");
         let model = load_synthetic_pvvep08_model(tmp.path());
         let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
@@ -3746,43 +3748,43 @@ mod tests {
         )
         .expect("batch score");
 
-        assert!(!batch.windowed_giant_chain);
-        assert!(batch.sigma_fused_nats.is_some());
-        assert_eq!(
-            batch.variants[0].variant_kind,
-            VepVariantScoreKind::WildType
-        );
+        assert!(!batch.windowed_giant_chain && batch.sigma_fused_nats.is_some());
         assert_eq!(batch.variants[0].total_delta_e, Some(0.0));
-        assert_eq!(batch.variants[1].status, VepVariantScoreStatus::Scored);
+        let got: Vec<_> = batch
+            .variants
+            .iter()
+            .map(|v| (v.variant_kind, v.status))
+            .collect();
         assert_eq!(
-            batch.variants[2].variant_kind,
-            VepVariantScoreKind::MultiMutant
+            got,
+            vec![
+                (K::WildType, S::Scored),
+                (K::SingleMissense, S::Scored),
+                (K::MultiMutant, S::Scored),
+                (K::Deletion, S::Scored),
+                (K::Insertion, S::Scored),
+                (K::Truncation, S::Scored),
+                (K::Invalid, S::InvalidSpec),
+                (K::Invalid, S::InvalidSpec),
+                (K::Invalid, S::WtMismatch),
+                (K::Invalid, S::OutOfBounds),
+            ]
         );
-        assert_eq!(batch.variants[2].status, VepVariantScoreStatus::Scored);
-        assert_eq!(
-            batch.variants[3].variant_kind,
-            VepVariantScoreKind::Deletion
-        );
-        assert_eq!(batch.variants[3].status, VepVariantScoreStatus::Scored);
-        assert_eq!(
-            batch.variants[4].variant_kind,
-            VepVariantScoreKind::Insertion
-        );
-        assert_eq!(batch.variants[4].status, VepVariantScoreStatus::Scored);
-        assert_eq!(
-            batch.variants[5].variant_kind,
-            VepVariantScoreKind::Truncation
-        );
-        assert_eq!(batch.variants[5].status, VepVariantScoreStatus::Scored);
-        assert_eq!(batch.variants[6].status, VepVariantScoreStatus::InvalidSpec);
-        assert_eq!(batch.variants[7].status, VepVariantScoreStatus::InvalidSpec);
-        assert_eq!(batch.variants[8].status, VepVariantScoreStatus::WtMismatch);
-        assert_eq!(batch.variants[9].status, VepVariantScoreStatus::OutOfBounds);
 
-        // Verify exact batch single-mutant parity with PVVL01 view.
+        // Verify exact batch single-mutant parity with PVVL01 view (both total and struct3d pillar
+        // strictly in calibrated physical nats, `INV-VEP-UNITS-HOMOGENEITY-6`).
         let pvvl_a1v = view.score_single_nats(0, Residue::V.as_u8()).expect("A1V");
         let batch_a1v = f64::from(batch.variants[1].total_delta_e.expect("A1V score"));
+        let batch_s3d_a1v = f64::from(
+            batch.variants[1]
+                .struct3d_delta_e
+                .expect("A1V struct3d nats"),
+        );
         assert!((pvvl_a1v - batch_a1v).abs() < 1e-3);
+        assert!(
+            (pvvl_a1v - batch_s3d_a1v).abs() < 1e-3,
+            "Struct3dOnly batch struct3d_delta_e ({batch_s3d_a1v}) must match calibrated nats ({pvvl_a1v})"
+        );
     }
 
     #[test]

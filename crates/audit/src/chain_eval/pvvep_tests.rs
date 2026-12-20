@@ -181,8 +181,9 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     let land_dual = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
     let mut query = land_dual.ref_residues.clone();
     query[0] = Residue::A;
-    let res_dual = score_single_construct_on_landscape(&land_dual, &query, Some("REF".to_owned()))
-        .expect("dual score");
+    let res_dual =
+        score_single_construct_on_landscape(&land_dual, &query, Some("REF".to_owned()), &[])
+            .expect("dual score");
     assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_bits);
     assert!(
         (res_dual.summary.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E))
@@ -195,14 +196,15 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     );
 
     let land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
-    let res_3d = score_single_construct_on_landscape(&land_3d, &query, Some("REF".to_owned()))
+    let res_3d = score_single_construct_on_landscape(&land_3d, &query, Some("REF".to_owned()), &[])
         .expect("3d-only score");
     assert_eq!(res_3d.summary.evo_delta_e, None);
     assert!(res_3d.summary.struct3d_delta_e.is_some());
 
     let land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
-    let res_evo = score_single_construct_on_landscape(&land_evo, &query, Some("REF".to_owned()))
-        .expect("evo-only score");
+    let res_evo =
+        score_single_construct_on_landscape(&land_evo, &query, Some("REF".to_owned()), &[])
+            .expect("evo-only score");
     assert!(res_evo.summary.evo_delta_e.is_some());
     assert_eq!(res_evo.summary.struct3d_delta_e, None);
 

@@ -84,10 +84,10 @@ pub(crate) struct CompactChainFitnessSummaryDto {
     pub(crate) epistatic_delta_e: f32,
     /// Total fused `ΔE` (`additive + epistatic`) in calibrated log-odds bits.
     pub(crate) total_delta_e: f32,
-    /// Decomposed `Struct3dTower` 3D `ΔΔG` in calibrated physical nats (`None` if 3D absent).
+    /// Decomposed `Struct3dTower` 3D structural pillar $\Delta E$ in calibrated log-odds bits (`log2`; `None` if 3D absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) struct3d_delta_e: Option<f32>,
-    /// Decomposed `EvoTower` MSA `ΔE` in calibrated log-odds bits (`None` if Evo absent).
+    /// Decomposed `EvoTower` MSA evolutionary pillar $\Delta E$ in calibrated log-odds bits (`log2`; `None` if Evo absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) evo_delta_e: Option<f32>,
     /// Bounded top stabilizing single-site mutations (`<= 3`, unlocked sites, calibrated bits).
