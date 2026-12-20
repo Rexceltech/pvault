@@ -120,7 +120,10 @@ def _solve_potts_diag(
     bw_i = solve_beta_from_grid_hermite(beta_grid, stream.w_g, stream.w_h)[0]
     bu_i = solve_beta_from_grid_hermite(beta_grid, stream.u_g, stream.u_h)[0]
     if in_ram and ram_chunks:
-        al, ay, awi, awu = (np.concatenate([c[i] for c in ram_chunks]) for i in range(4))
+        al = np.concatenate([c[0] for c in ram_chunks])
+        ay = np.concatenate([c[1] for c in ram_chunks])
+        awi = np.concatenate([c[2] for c in ram_chunks])
+        awu = np.concatenate([c[3] for c in ram_chunks])
         bw, _, _ = solve_convex_beta_newton(lambda b: (lambda r: (r[0] / stream.w_mass, r[1] / stream.w_mass, r[2] / stream.w_mass))(potts_nll_grad_hess_dual_weights_np(al, ay, awi, awu, b)), init_beta=bw_i)
         bu, _, _ = solve_convex_beta_newton(lambda b: (lambda r: (r[3] / stream.u_mass, r[4] / stream.u_mass, r[5] / stream.u_mass))(potts_nll_grad_hess_dual_weights_np(al, ay, awi, awu, b)), init_beta=bu_i)
         mode = "in_ram_exact_newton"
@@ -435,7 +438,10 @@ def calibrate_pvvep08_temperature(
     u_ece_t = (np.zeros(DEFAULT_ECE_BINS), np.zeros(DEFAULT_ECE_BINS), np.zeros(DEFAULT_ECE_BINS))
 
     if not spilled:
-        apl, apy, apwi, apwu = (np.concatenate([c[i] for c in ram_p]) for i in range(4))
+        apl = np.concatenate([c[0] for c in ram_p])
+        apy = np.concatenate([c[1] for c in ram_p])
+        apwi = np.concatenate([c[2] for c in ram_p])
+        apwu = np.concatenate([c[3] for c in ram_p])
         wm, um = potts_stream.w_mass, potts_stream.u_mass
         bw, bw_bnd, _ = solve_convex_beta_newton(lambda b: (lambda r: (r[0] / wm, r[1] / wm, r[2] / wm))(potts_nll_grad_hess_dual_weights_np(apl, apy, apwi, apwu, b)), init_beta=bw_init)
         bu, bu_bnd, _ = solve_convex_beta_newton(lambda b: (lambda r: (r[3] / um, r[4] / um, r[5] / um))(potts_nll_grad_hess_dual_weights_np(apl, apy, apwi, apwu, b)), init_beta=bu_init)
@@ -445,7 +451,10 @@ def calibrate_pvvep08_temperature(
         ece_accum_np(apl, apy, apwu, bu, *u_ece_t)
         solver_mode = "in_ram_exact_newton"
         if ram_h and hmm_stream.w_mass > 0.0:
-            ahl, ahq, ahv, ahwi = (np.concatenate([c[i] for c in ram_h]) for i in range(4))
+            ahl = np.concatenate([c[0] for c in ram_h])
+            ahq = np.concatenate([c[1] for c in ram_h])
+            ahv = np.concatenate([c[2] for c in ram_h])
+            ahwi = np.concatenate([c[3] for c in ram_h])
             bh_i, _ = solve_beta_from_grid_hermite(beta_grid, hmm_stream.g, hmm_stream.h)
             bh, _, _ = solve_convex_beta_newton(lambda b: (lambda r: (r[0] / r[3], r[1] / r[3], r[2] / r[3]))(hmm_convex_nll_grad_hess_np(ahl, ahq, ahv, ahwi, b)), init_beta=bh_i)
             t_hmm_val = float(1.0 / bh)

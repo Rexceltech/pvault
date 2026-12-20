@@ -104,7 +104,7 @@ def compute_nonlocal_ca10_counts_numpy(
     idx = np.arange(seq_len, dtype=np.int64)
     ca_sq = np.sum(ca_safe * ca_safe, axis=-1)
     d2 = np.maximum(ca_sq[:, None] + ca_sq[None, :] - 2.0 * (ca_safe @ ca_safe.T), 0.0)
-    return (valid[:, None] & valid[None, :] & (np.abs(idx[:, None] - idx[None, :]) >= 6) & (d2 <= 100.0)).sum(axis=-1).astype(np.int32)
+    return np.asarray((valid[:, None] & valid[None, :] & (np.abs(idx[:, None] - idx[None, :]) >= 6) & (d2 <= 100.0)).sum(axis=-1), dtype=np.int32)
 
 
 def compute_afdb_packing_c3d_numpy(

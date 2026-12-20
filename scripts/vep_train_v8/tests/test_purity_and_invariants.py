@@ -64,8 +64,6 @@ def _iter_imported_roots(tree: ast.AST) -> set[str]:
 class TestPurityAndInvariants(unittest.TestCase):
     def test_zero_legacy_vep_train_imports(self) -> None:
         for py_file in sorted(_PKG_ROOT.rglob("*.py")):
-            if py_file.name == "test_shadow_oracle_parity.py":
-                continue
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             roots = _iter_imported_roots(tree)
             self.assertNotIn("vep_train", roots, f"Forbidden legacy vep_train import in {py_file}")

@@ -61,7 +61,7 @@ def _layer_norm_numpy(x: npt.NDArray[np.float32], weight: npt.NDArray[np.float32
     x32 = np.asarray(x, dtype=np.float32)
     mean = x32.mean(axis=-1, keepdims=True)
     var = np.mean((x32 - mean) ** 2, axis=-1, keepdims=True)
-    return (((x32 - mean) / np.sqrt(var + np.float32(eps))) * weight.astype(np.float32) + bias.astype(np.float32)).astype(np.float32)
+    return np.asarray(((x32 - mean) / np.sqrt(var + np.float32(eps))) * weight.astype(np.float32) + bias.astype(np.float32), dtype=np.float32)
 
 
 def _symmetrize_and_gauge_j_numpy(
@@ -72,7 +72,7 @@ def _symmetrize_and_gauge_j_numpy(
     j_sym = np.float32(0.5) * (j_raw + np.swapaxes(j_rev, -1, -2))
     j_sym = j_sym - j_sym.mean(axis=-1, keepdims=True)
     j_sym = j_sym - j_sym.mean(axis=-2, keepdims=True)
-    return (j_sym * recip.astype(np.float32)[:, :, None, None]).astype(np.float32)
+    return np.asarray(j_sym * recip.astype(np.float32)[:, :, None, None], dtype=np.float32)
 
 
 def quarantine_struct3d_query_edges_numpy(

@@ -58,7 +58,7 @@ def dequantize_gauss_dca_j_pair(
     j = arr * sc
     j = j - j.mean(axis=-1, keepdims=True)
     j = j - j.mean(axis=-2, keepdims=True)
-    return j.astype(np.float32)
+    return np.asarray(j, dtype=np.float32)
 
 
 def compute_cross_shell_jsd_dh_numpy(
