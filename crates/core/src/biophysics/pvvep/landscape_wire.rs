@@ -862,16 +862,16 @@ fn write_pvvl_payload_sections(
             write_f32_slab(raw, layout.gnm_dynamics as usize, gnm);
         }
         if flags.has_couplings() {
-            let mut edge_hdrs = Vec::with_capacity(edges.len());
-            let mut mats = Vec::with_capacity(edges.len() * 400);
-            for (hdr, mat) in edges {
-                edge_hdrs.push(*hdr);
-                mats.extend_from_slice(mat);
-            }
-            let edge_bytes: &[u8] = bytemuck::cast_slice(&edge_hdrs);
             let e_off = layout.coupling_edges as usize;
-            raw[e_off..e_off + edge_bytes.len()].copy_from_slice(edge_bytes);
-            write_f32_slab(raw, layout.coupling_matrices as usize, &mats);
+            let m_off = layout.coupling_matrices as usize;
+            let edge_stride = core::mem::size_of::<RawPvvlCouplingEdge>();
+            let mat_stride = 400 * core::mem::size_of::<f32>();
+            for (idx, (hdr, mat)) in edges.iter().enumerate() {
+                let eo = e_off + idx * edge_stride;
+                raw[eo..eo + edge_stride].copy_from_slice(bytemuck::bytes_of(hdr));
+                let mo = m_off + idx * mat_stride;
+                raw[mo..mo + mat_stride].copy_from_slice(bytemuck::cast_slice(mat));
+            }
         }
         if flags.has_hopfield()
             && let Some(hop) = fused.evo.as_ref().and_then(|e| e.hopfield.as_ref())

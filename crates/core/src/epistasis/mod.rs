@@ -296,7 +296,7 @@ pub use self::mutation_spec::{
     ExplicitParentEditAlignment, MAX_MUTATION_LABEL_BYTES, MaterializedMutationBatch,
     MutationEditOp, MutationSpecError, ParsedMutationSpec, RebasedExplicitCandWindow,
     apply_mutation_edits, apply_mutation_edits_with_max_len, materialize_mutation_specs,
-    materialize_mutation_specs_with_edits, parse_mutation_spec,
+    materialize_mutation_specs_with_edits, parse_mutation_spec, validate_mutation_edits_against_wt,
 };
 pub use self::parent_projection::*;
 pub use self::parsers::*;

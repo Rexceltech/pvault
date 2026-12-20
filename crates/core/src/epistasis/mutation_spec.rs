@@ -774,6 +774,66 @@ fn edits_conflict(lhs: &MutationEditOp, rhs: &MutationEditOp) -> Option<u16> {
     }
 }
 
+/// Validates a slice of [`MutationEditOp`] against `wt` (bounds, WT residue matches, pairwise
+/// non-overlap, and resulting length in `1..=max_len`) with **zero sequence cloning**
+/// (`O(|edits|^2)` time, `0 B` heap allocation), returning the exact resulting sequence length.
+pub fn validate_mutation_edits_against_wt(
+    edits: &[MutationEditOp],
+    wt: &[Residue],
+    idx: usize,
+    max_len: usize,
+) -> Result<usize, MutationSpecError> {
+    for edit in edits {
+        validate_edit_against_wt(edit, wt, idx)?;
+    }
+    for i in 0..edits.len() {
+        for j in (i + 1)..edits.len() {
+            if let Some(conflict_pos) = edits_conflict(&edits[i], &edits[j]) {
+                return Err(MutationSpecError::OverlappingEdits {
+                    idx,
+                    pos_1based: conflict_pos,
+                });
+            }
+        }
+    }
+    let mut base_len = wt.len();
+    let mut deleted_total = 0usize;
+    let mut inserted_total = 0usize;
+    for edit in edits {
+        match edit {
+            MutationEditOp::Substitution { .. } => {}
+            MutationEditOp::Deletion {
+                start_1based,
+                end_1based,
+                ..
+            } => {
+                deleted_total = deleted_total
+                    .saturating_add(usize::from(*end_1based) - usize::from(*start_1based) + 1);
+            }
+            MutationEditOp::Insertion { inserted, .. } => {
+                inserted_total = inserted_total.saturating_add(inserted.len());
+            }
+            MutationEditOp::Truncation { pos_1based, .. } => {
+                base_len = usize::from(*pos_1based) - 1;
+            }
+        }
+    }
+    let out_len = base_len
+        .saturating_sub(deleted_total)
+        .saturating_add(inserted_total);
+    if out_len == 0 {
+        return Err(MutationSpecError::EmptyResultSequence { idx });
+    }
+    if out_len > max_len {
+        return Err(MutationSpecError::ResultTooLong {
+            idx,
+            len: out_len,
+            max: max_len,
+        });
+    }
+    Ok(out_len)
+}
+
 /// Validates and applies a slice of [`MutationEditOp`] simultaneously against `wt` in descending
 /// parent-coordinate order (`INV-MUTATION-SPEC-SSOT-3`), enforcing `MAX_CONSTRUCT_SEQ_LEN`.
 pub fn apply_mutation_edits(
@@ -793,19 +853,7 @@ pub fn apply_mutation_edits_with_max_len(
     idx: usize,
     max_len: usize,
 ) -> Result<Vec<Residue>, MutationSpecError> {
-    for edit in edits {
-        validate_edit_against_wt(edit, wt, idx)?;
-    }
-    for i in 0..edits.len() {
-        for j in (i + 1)..edits.len() {
-            if let Some(conflict_pos) = edits_conflict(&edits[i], &edits[j]) {
-                return Err(MutationSpecError::OverlappingEdits {
-                    idx,
-                    pos_1based: conflict_pos,
-                });
-            }
-        }
-    }
+    let _expected_len = validate_mutation_edits_against_wt(edits, wt, idx, max_len)?;
 
     let mut ordered: Vec<&MutationEditOp> = edits.iter().collect();
     ordered.sort_by_key(|edit| std::cmp::Reverse(edit.descending_anchor_key()));
@@ -843,16 +891,6 @@ pub fn apply_mutation_edits_with_max_len(
         }
     }
 
-    if out.is_empty() {
-        return Err(MutationSpecError::EmptyResultSequence { idx });
-    }
-    if out.len() > max_len {
-        return Err(MutationSpecError::ResultTooLong {
-            idx,
-            len: out.len(),
-            max: max_len,
-        });
-    }
     Ok(out)
 }
 

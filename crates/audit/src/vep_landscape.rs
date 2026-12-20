@@ -16,7 +16,7 @@ use crate::chain_eval::holo_propagate::{
 use crate::chain_eval::is_catalytic_or_prosite_active_site_motif;
 use crate::chain_eval::pvvep::{
     ChainVepCache, PreprojectedWindow3dInput, PvvepLandscapeRequest, PvvepMsaStageCtx,
-    PvvepProteinLandscape,
+    PvvepProteinLandscape, build_mutant_backbone_atom_mask,
 };
 use crate::parent_input::{
     ParentInputKind, parse_parent_staged_handle, select_inline_structure_parent_chains,
@@ -35,8 +35,8 @@ use pvault_core::biophysics::pvvep::{
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::epistasis::{
     FitnessSource, MutationEditOp, MutationSpecError, VepTopCompensatoryPairDto,
-    VepTopStabilizingPickDto, apply_mutation_edits_with_max_len, clean_zero_f32,
-    parse_mutation_spec, trim_bom_and_whitespace,
+    VepTopStabilizingPickDto, clean_zero_f32, parse_mutation_spec, trim_bom_and_whitespace,
+    validate_mutation_edits_against_wt,
 };
 use pvault_core::types::{
     ClusterId, CofactorClass, LIGAND_MIN_DIST_UNKNOWN, P3dChainId, Percentage, PolypeptideSlice,
@@ -1945,17 +1945,27 @@ fn resolve_vep_target<S: VaultStorage>(
     }
 }
 
+/// Full-backbone 3D precomputation bundle shared across windowed landscapes and giant-chain
+/// batch streaming (`INV-VEP-GIANT-STREAM-3`), preserving full-backbone `cofactor_blind` and
+/// `template_mismatch` atom masks for every projected window.
+struct FullBackboneGiant3d {
+    giant_3d: ResolvedGiantVep3d,
+    cofactor_blind_atom_mask: Vec<bool>,
+    template_mismatch_atom_mask: Vec<bool>,
+}
+
 /// Precomputes full-backbone 3D features (`DSSP`, `HSE`, closure, `State3Di`, `Indel3dAtomSite`,
-/// cofactor pocket, and oligomer partners) ONCE over the full backbone for $O(L_{\text{win}})$
-/// giant-chain window projection without cross-boundary neighbor amputation
-/// (`INV-VEP-GIANT-STREAM-3`).
+/// cofactor pocket, oligomer partners, and full-backbone `cofactor_blind` / `template_mismatch`
+/// masks) ONCE over the full backbone for $O(L_{\text{win}})$ giant-chain window projection
+/// without cross-boundary neighbor amputation (`INV-VEP-GIANT-STREAM-3`).
 fn build_full_backbone_giant_3d(
     full_wt: &[Residue],
     p3d: &PrecomputedCluster3d,
     p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     tax_reader: Option<&TaxPvtaxView>,
+    cache: &mut ChainVepCache,
     build_indel_3d: bool,
-) -> Option<ResolvedGiantVep3d> {
+) -> Option<FullBackboneGiant3d> {
     let active_3d = p3d.active_3d_residues();
     if p3d.atoms0.is_empty() || active_3d.len() != p3d.atoms0.len() {
         return None;
@@ -2034,48 +2044,44 @@ fn build_full_backbone_giant_3d(
     };
     let frag =
         build_resolved_vep_fragment_with_indel_3d(full_wt, &resolved_vep_bb, build_indel_3d)?;
-    Some(ResolvedGiantVep3d {
-        fragments: vec![frag],
+    let full_ref_to_atom: Vec<Option<usize>> = frag
+        .wt_to_frag_res
+        .iter()
+        .map(|opt| opt.map(|idx| idx as usize))
+        .collect();
+    let cofactor_blind_atom_mask = cache.cofactor_blind_atom_mask(p3d);
+    let template_mismatch_atom_mask =
+        build_mutant_backbone_atom_mask(active_3d, full_wt, &full_ref_to_atom);
+    Some(FullBackboneGiant3d {
+        giant_3d: ResolvedGiantVep3d {
+            fragments: vec![frag],
+        },
+        cofactor_blind_atom_mask,
+        template_mismatch_atom_mask,
     })
 }
 
 fn project_giant_window_3d(
-    giant_3d: &ResolvedGiantVep3d,
+    full_3d: &FullBackboneGiant3d,
     ws: usize,
     we: usize,
     win_wt: &[Residue],
-    full_cofactor_blind: Option<&[bool]>,
-    full_template_mismatch: Option<&[bool]>,
 ) -> Option<PreprojectedWindow3dInput> {
-    let projected = giant_3d.project_window_struct_3d_and_indel(ws, we, win_wt)?;
-    let (analytical_3d, ref_to_atom) = if let Some((sites, w2a)) = projected.indel_3d {
-        let r2a = w2a.clone();
-        (
-            Some(OwnedAnalyticalIndel3d {
-                sites: sites.to_vec(),
-                wt_to_atom: w2a,
-            }),
-            r2a,
-        )
-    } else {
-        let r2a = projected
-            .struct_3d
-            .coord_mask
-            .iter()
-            .enumerate()
-            .map(|(i, &valid)| valid.then_some(i))
-            .collect();
-        (None, r2a)
-    };
-    let cofactor_blind_atom_mask = full_cofactor_blind.map_or_else(Vec::new, <[bool]>::to_vec);
-    let template_mismatch_atom_mask =
-        full_template_mismatch.map_or_else(Vec::new, <[bool]>::to_vec);
+    let projected = full_3d
+        .giant_3d
+        .project_window_struct_3d_and_indel(ws, we, win_wt)?;
+    let analytical_3d = projected
+        .indel_3d
+        .map(|(sites, w2a)| OwnedAnalyticalIndel3d {
+            sites: sites.to_vec(),
+            wt_to_atom: w2a,
+        });
     Some(PreprojectedWindow3dInput {
         struct_3d: projected.struct_3d,
         analytical_3d,
-        ref_to_atom,
-        cofactor_blind_atom_mask,
-        template_mismatch_atom_mask,
+        ref_to_atom: projected.wt_to_frag_atom,
+        cofactor_blind_atom_mask: full_3d.cofactor_blind_atom_mask.clone(),
+        template_mismatch_atom_mask: full_3d.template_mismatch_atom_mask.clone(),
     })
 }
 
@@ -2147,7 +2153,7 @@ fn parse_batch_variant_entry(
     };
 
     if let Err(err) =
-        apply_mutation_edits_with_max_len(&parsed.edits, wt_residues, idx, usize::from(u16::MAX))
+        validate_mutation_edits_against_wt(&parsed.edits, wt_residues, idx, usize::from(u16::MAX))
     {
         return ParsedBatchVariant {
             index: idx,
@@ -2388,12 +2394,59 @@ fn score_subs_on_landscape_nats(
     })
 }
 
+#[inline]
+fn is_site_epistemically_reliable(landscape: &PvvepProteinLandscape, i: usize) -> bool {
+    if !landscape.can_score_site(i) {
+        return false;
+    }
+    !(landscape.is_site_template_mismatch(i)
+        && !(landscape.has_evo() && landscape.is_site_covered_by_msa(i)))
+}
+
+/// Enforces epistemic abstention on indels & truncations prior to `UnifiedMdi` evaluation:
+/// - Pure N/C-terminal insertions (`local_ds == 0 || local_ds >= l`) abstain (`false`).
+/// - Internal pure insertions require at least one epistemically reliable flanking site.
+/// - Deletions/truncations require at least one epistemically reliable residue inside the deleted
+///   span `[local_ds..local_de)`.
+fn indel_has_epistemic_coverage(
+    landscape: &PvvepProteinLandscape,
+    local_ds: usize,
+    local_de: usize,
+    ins_len: usize,
+) -> bool {
+    let l = landscape.seq_len();
+    if l == 0 {
+        return false;
+    }
+    if local_ds == local_de {
+        if ins_len == 0 || local_ds == 0 || local_ds >= l {
+            return false;
+        }
+        is_site_epistemically_reliable(landscape, local_ds - 1)
+            || is_site_epistemically_reliable(landscape, local_ds)
+    } else {
+        let de = local_de.min(l);
+        if local_ds >= de {
+            return false;
+        }
+        (local_ds..de).any(|i| is_site_epistemically_reliable(landscape, i))
+    }
+}
+
 fn score_indel_on_landscape_nats(
     landscape: &PvvepProteinLandscape,
     local_del_start0: usize,
     local_del_end0: usize,
     ins_residues: &[Residue],
 ) -> Option<f64> {
+    if !indel_has_epistemic_coverage(
+        landscape,
+        local_del_start0,
+        local_del_end0,
+        ins_residues.len(),
+    ) {
+        return None;
+    }
     let ins_ascii: Vec<u8> = ins_residues.iter().map(|r| r.to_char() as u8).collect();
     let bundle = landscape
         .analytical_3d
@@ -2409,6 +2462,133 @@ fn score_indel_on_landscape_nats(
             .map(|b| (landscape.ref_residues.as_slice(), b)),
     );
     nats.is_finite().then_some(nats)
+}
+
+/// Builds the minimal contiguous differing `(span_start, span_end, mut_span_ascii)` for a
+/// validated disjoint single indel + substitutions on a single landscape so `UnifiedMdi` evaluates
+/// exact Site-6 `M×D` coupling removal, Site-4/5 `M×M` epistasis, and register-shift marginalization.
+fn build_combined_indel_sub_span_ascii(
+    wt_residues: &[Residue],
+    local_ds: usize,
+    local_de: usize,
+    ins_residues: &[Residue],
+    local_subs: &[(usize, u8)],
+) -> (usize, usize, Vec<u8>) {
+    let span_s = local_subs
+        .iter()
+        .map(|&(p, _)| p)
+        .fold(local_ds, usize::min);
+    let span_e = local_subs
+        .iter()
+        .map(|&(p, _)| p + 1)
+        .fold(local_de, usize::max);
+    let mut mut_ascii = Vec::with_capacity(
+        span_e
+            .saturating_sub(span_s)
+            .saturating_sub(local_de.saturating_sub(local_ds))
+            .saturating_add(ins_residues.len()),
+    );
+    for (pos, &wt_res) in wt_residues.iter().enumerate().take(span_e).skip(span_s) {
+        if pos == local_ds {
+            for r in ins_residues {
+                mut_ascii.push(r.to_char() as u8);
+            }
+        }
+        if pos >= local_ds && pos < local_de {
+            continue;
+        }
+        if let Some(&(_, alt_u8)) = local_subs.iter().find(|&&(p, _)| p == pos) {
+            mut_ascii.push(aa_char(alt_u8) as u8);
+        } else {
+            mut_ascii.push(wt_res.to_char() as u8);
+        }
+    }
+    if local_ds == local_de && local_ds == span_e {
+        for r in ins_residues {
+            mut_ascii.push(r.to_char() as u8);
+        }
+    }
+    (span_s, span_e, mut_ascii)
+}
+
+/// Evaluates a single indel (plus optional co-occurring substitutions on the same landscape) via
+/// `PVVEP08` `UnifiedMdi` in calibrated physical nats, preserving exact Site-6 `M×D` coupling
+/// removal, Site-4/5 `M×M` epistasis, and omitting substitution-only pillar fields
+/// (`struct3d = None`, `evo = None`).
+fn score_indel_and_subs_on_landscape_nats(
+    landscape: &PvvepProteinLandscape,
+    local_ds: usize,
+    local_de: usize,
+    ins_residues: &[Residue],
+    local_subs: &[(usize, u8)],
+) -> Option<LocalVariantNats> {
+    let pure_indel_nats =
+        score_indel_on_landscape_nats(landscape, local_ds, local_de, ins_residues)?;
+    if local_subs.is_empty() {
+        return Some(LocalVariantNats {
+            total: pure_indel_nats,
+            additive: pure_indel_nats,
+            epistatic: 0.0,
+            struct3d: None,
+            evo: None,
+        });
+    }
+    let any_sub_covered = local_subs
+        .iter()
+        .any(|&(pos, _)| is_site_epistemically_reliable(landscape, pos));
+    let any_unbacked_mismatch = local_subs.iter().any(|&(pos, _)| {
+        landscape.is_site_template_mismatch(pos)
+            && !(landscape.has_evo() && landscape.is_site_covered_by_msa(pos))
+    });
+    if !any_sub_covered || any_unbacked_mismatch {
+        return None;
+    }
+
+    let (span_s, span_e, mut_span_ascii) = build_combined_indel_sub_span_ascii(
+        &landscape.ref_residues,
+        local_ds,
+        local_de,
+        ins_residues,
+        local_subs,
+    );
+    let bundle = landscape
+        .analytical_3d
+        .as_ref()
+        .map(OwnedAnalyticalIndel3d::as_bundle);
+    let total = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &landscape.fused,
+        &landscape.wt_aa,
+        (span_s, span_e),
+        &mut_span_ascii,
+        bundle
+            .as_ref()
+            .map(|b| (landscape.ref_residues.as_slice(), b)),
+    );
+    if !total.is_finite() {
+        return None;
+    }
+    let mut subs_indep_nats = 0.0_f64;
+    for &(pos, alt) in local_subs {
+        let de = landscape
+            .fused
+            .fused_single_de_nats
+            .get(pos)
+            .and_then(|row| row.get(usize::from(alt)))
+            .copied()
+            .unwrap_or(0.0);
+        if de.is_finite() {
+            subs_indep_nats += de;
+        }
+    }
+    let additive = pure_indel_nats + subs_indep_nats;
+    let epistatic = total - additive;
+    Some(LocalVariantNats {
+        total,
+        additive,
+        epistatic,
+        struct3d: None,
+        evo: None,
+    })
 }
 
 fn scored_variant_dto(
@@ -2487,47 +2667,16 @@ fn score_variant_on_single_landscape(
             del_end0,
             ins_residues,
             extra_subs,
-        } => {
-            let Some(indel_nats) =
-                score_indel_on_landscape_nats(landscape, del_start0, del_end0, &ins_residues)
-            else {
-                return abstained_variant_dto(index, label, raw_spec, kind, lock_hits);
-            };
-            if extra_subs.is_empty() {
-                return scored_variant_dto(
-                    index,
-                    label,
-                    raw_spec,
-                    kind,
-                    LocalVariantNats {
-                        total: indel_nats,
-                        additive: indel_nats,
-                        epistatic: 0.0,
-                        struct3d: None,
-                        evo: None,
-                    },
-                    lock_hits,
-                );
-            }
-            let Some(sub_sc) = score_subs_on_landscape_nats(landscape, &extra_subs) else {
-                return abstained_variant_dto(index, label, raw_spec, kind, lock_hits);
-            };
-            let add = indel_nats + sub_sc.additive;
-            scored_variant_dto(
-                index,
-                label,
-                raw_spec,
-                kind,
-                LocalVariantNats {
-                    total: add + sub_sc.epistatic,
-                    additive: add,
-                    epistatic: sub_sc.epistatic,
-                    struct3d: sub_sc.struct3d,
-                    evo: sub_sc.evo,
-                },
-                lock_hits,
-            )
-        }
+        } => match score_indel_and_subs_on_landscape_nats(
+            landscape,
+            del_start0,
+            del_end0,
+            &ins_residues,
+            &extra_subs,
+        ) {
+            Some(sc) => scored_variant_dto(index, label, raw_spec, kind, sc, lock_hits),
+            None => abstained_variant_dto(index, label, raw_spec, kind, lock_hits),
+        },
     }
 }
 
@@ -2642,7 +2791,13 @@ impl VepLandscapeDriver {
             full_locks.slice_window(ws, we)
         };
 
-        let landscape = build_window_landscape(ctx, &resolved, ws, we, win_residues, None)?;
+        let mut cache = ChainVepCache::with_p3d_and_policy(
+            ctx.p3d_reader.clone(),
+            ctx.tax_reader.clone(),
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+        let landscape =
+            build_window_landscape(ctx, &resolved, ws, we, win_residues, None, &mut cache)?;
         let regime =
             VepLandscapeRegime::from_fitness_source(landscape.fitness_source).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -2753,14 +2908,10 @@ fn build_window_landscape<S: VaultStorage>(
     ws: usize,
     we: usize,
     win_residues: &[Residue],
-    giant_3d_opt: Option<&ResolvedGiantVep3d>,
+    full_3d_opt: Option<&FullBackboneGiant3d>,
+    cache: &mut ChainVepCache,
 ) -> anyhow::Result<PvvepProteinLandscape> {
     let full_len = resolved.residues.len();
-    let mut cache = ChainVepCache::with_p3d_and_policy(
-        ctx.p3d_reader.clone(),
-        ctx.tax_reader.clone(),
-        AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
-    );
     let msa_ctx_owned = ctx.service.map(|svc| PvvepMsaStageCtx {
         reader: svc.reader().as_ref(),
         env_vaults: svc.env_vaults(),
@@ -2775,7 +2926,7 @@ fn build_window_landscape<S: VaultStorage>(
         precomputed_primary_hits: None,
     });
 
-    let needs_giant_proj = giant_3d_opt.is_some()
+    let needs_giant_proj = full_3d_opt.is_some()
         || (resolved.p3d.is_some()
             && (ws > 0
                 || we < full_len
@@ -2783,22 +2934,23 @@ fn build_window_landscape<S: VaultStorage>(
                     .p3d
                     .as_deref()
                     .is_some_and(|p| p.atoms0.len() > MAX_VEP_SEQ_LEN)));
-    let owned_giant_3d = if giant_3d_opt.is_none() && needs_giant_proj {
+    let owned_full_3d = if full_3d_opt.is_none() && needs_giant_proj {
         resolved.p3d.as_deref().and_then(|p3d| {
             build_full_backbone_giant_3d(
                 &resolved.residues,
                 p3d,
                 ctx.p3d_reader.as_deref(),
                 ctx.tax_reader.as_deref(),
+                cache,
                 true,
             )
         })
     } else {
         None
     };
-    let effective_giant_3d = giant_3d_opt.or(owned_giant_3d.as_ref());
-    let preprojected = effective_giant_3d
-        .and_then(|g3d| project_giant_window_3d(g3d, ws, we, win_residues, None, None));
+    let effective_full_3d = full_3d_opt.or(owned_full_3d.as_ref());
+    let preprojected =
+        effective_full_3d.and_then(|f3d| project_giant_window_3d(f3d, ws, we, win_residues));
 
     let p3d_direct = if preprojected.is_some() {
         None
@@ -2835,7 +2987,20 @@ fn score_batch_normal_chain<S: VaultStorage>(
     parsed: Vec<ParsedBatchVariant>,
 ) -> anyhow::Result<VepScoreVariantsResponseDto> {
     let full_len = resolved.residues.len();
-    let landscape = build_window_landscape(ctx, resolved, 0, full_len, &resolved.residues, None)?;
+    let mut cache = ChainVepCache::with_p3d_and_policy(
+        ctx.p3d_reader.clone(),
+        ctx.tax_reader.clone(),
+        AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+    );
+    let landscape = build_window_landscape(
+        ctx,
+        resolved,
+        0,
+        full_len,
+        &resolved.residues,
+        None,
+        &mut cache,
+    )?;
     let regime = VepLandscapeRegime::from_fitness_source(landscape.fitness_source)
         .ok_or_else(|| anyhow::anyhow!("PVVEP08 produced unsupported regime for batch scoring"))?;
     let sigma = f64_to_clean_f32(landscape.fused.sigma_fused_nats());
@@ -2884,8 +3049,9 @@ impl GiantVariantAccum {
         self.scored_parts += 1;
     }
 
-    fn add_indel_score(&mut self, nats: f64) {
-        self.additive_nats += nats;
+    fn add_indel_score(&mut self, sc: LocalVariantNats) {
+        self.additive_nats += sc.additive;
+        self.epistatic_nats += sc.epistatic;
         self.scored_parts += 1;
     }
 }
@@ -2893,6 +3059,65 @@ impl GiantVariantAccum {
 struct GiantBatchWindowPlan {
     sub_windows: Vec<(usize, usize)>,
     indel_windows: Vec<((usize, usize), Vec<usize>)>,
+    /// True for `SingleIndelAndSubs` variants whose indel + all `extra_subs` fit within a single
+    /// `<= MAX_VEP_SEQ_LEN` window and are evaluated jointly in `stream_giant_indel_windows`.
+    joint_indel_entry: Vec<bool>,
+    /// Per-entry, per-substitution pre-assigned window index in `sub_windows` so every
+    /// intra-window multi-mutant (`max_pos - min_pos < MAX_VEP_SEQ_LEN`) is evaluated jointly in
+    /// one window preserving exact Potts `J_ij` + Hopfield epistasis.
+    sub_window_assignments: Vec<Vec<Option<usize>>>,
+}
+
+fn best_covering_window(
+    sub_windows: &[(usize, usize)],
+    min_pos: usize,
+    max_pos: usize,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (win_idx, &(ws, we)) in sub_windows.iter().enumerate() {
+        if ws <= min_pos && max_pos < we {
+            let margin = (min_pos - ws).min(we - 1 - max_pos);
+            if best.is_none_or(|(_, best_margin)| margin > best_margin) {
+                best = Some((win_idx, margin));
+            }
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn assign_subs_to_giant_windows(
+    parsed: &[ParsedBatchVariant],
+    joint_indel_entry: &[bool],
+    sub_windows: &[(usize, usize)],
+) -> Vec<Vec<Option<usize>>> {
+    parsed
+        .iter()
+        .enumerate()
+        .map(|(entry_idx, entry)| {
+            let subs = match &entry.plan {
+                VariantEvalPlan::PureSubstitutions(s) => s.as_slice(),
+                VariantEvalPlan::SingleIndelAndSubs { extra_subs, .. }
+                    if !joint_indel_entry[entry_idx] =>
+                {
+                    extra_subs.as_slice()
+                }
+                _ => return Vec::new(),
+            };
+            if subs.is_empty() {
+                return Vec::new();
+            }
+            let min_pos = subs.iter().map(|&(p, _)| p).min().unwrap_or(0);
+            let max_pos = subs.iter().map(|&(p, _)| p).max().unwrap_or(0);
+            if max_pos.saturating_sub(min_pos) < MAX_VEP_SEQ_LEN
+                && let Some(joint_win) = best_covering_window(sub_windows, min_pos, max_pos)
+            {
+                return vec![Some(joint_win); subs.len()];
+            }
+            subs.iter()
+                .map(|&(pos0, _)| best_covering_window(sub_windows, pos0, pos0))
+                .collect()
+        })
+        .collect()
 }
 
 fn plan_giant_batch_windows(
@@ -2901,6 +3126,7 @@ fn plan_giant_batch_windows(
 ) -> GiantBatchWindowPlan {
     let mut sub_pos_sets: Vec<Vec<usize>> = Vec::new();
     let mut indel_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut joint_indel_entry = vec![false; parsed.len()];
     for (entry_idx, entry) in parsed.iter().enumerate() {
         match &entry.plan {
             VariantEvalPlan::PureSubstitutions(subs) => {
@@ -2912,48 +3138,88 @@ fn plan_giant_batch_windows(
                 extra_subs,
                 ..
             } => {
-                indel_spans.push((entry_idx, *del_start0, *del_end0));
-                if !extra_subs.is_empty() {
-                    sub_pos_sets.push(extra_subs.iter().map(|&(p, _)| p).collect());
+                if extra_subs.is_empty() {
+                    joint_indel_entry[entry_idx] = true;
+                    indel_spans.push((entry_idx, *del_start0, *del_end0));
+                } else {
+                    let min_s = extra_subs
+                        .iter()
+                        .map(|&(p, _)| p)
+                        .fold(*del_start0, usize::min);
+                    let max_e = extra_subs
+                        .iter()
+                        .map(|&(p, _)| p + 1)
+                        .fold(*del_end0, usize::max);
+                    if max_e.saturating_sub(min_s) <= MAX_VEP_SEQ_LEN {
+                        joint_indel_entry[entry_idx] = true;
+                        indel_spans.push((entry_idx, min_s, max_e));
+                    } else {
+                        indel_spans.push((entry_idx, *del_start0, *del_end0));
+                        sub_pos_sets.push(extra_subs.iter().map(|&(p, _)| p).collect());
+                    }
                 }
             }
             VariantEvalPlan::WildType | VariantEvalPlan::Failed { .. } => {}
         }
     }
+    let sub_windows = build_giant_sub_windows_for_sets(full_len, &sub_pos_sets);
+    let indel_windows = build_giant_explicit_indel_windows(full_len, &indel_spans);
+    let sub_window_assignments =
+        assign_subs_to_giant_windows(parsed, &joint_indel_entry, &sub_windows);
     GiantBatchWindowPlan {
-        sub_windows: build_giant_sub_windows_for_sets(full_len, &sub_pos_sets),
-        indel_windows: build_giant_explicit_indel_windows(full_len, &indel_spans),
+        sub_windows,
+        indel_windows,
+        joint_indel_entry,
+        sub_window_assignments,
     }
 }
 
+struct GiantStreamContext<'a, S: VaultStorage> {
+    driver: &'a VepDriverContext<'a, S>,
+    resolved: &'a ResolvedVepTarget,
+    full_3d: Option<&'a FullBackboneGiant3d>,
+    parsed: &'a [ParsedBatchVariant],
+    plan: &'a GiantBatchWindowPlan,
+}
+
 fn stream_giant_sub_windows<S: VaultStorage>(
-    ctx: &VepDriverContext<'_, S>,
-    resolved: &ResolvedVepTarget,
-    giant_3d: Option<&ResolvedGiantVep3d>,
-    parsed: &[ParsedBatchVariant],
-    sub_windows: &[(usize, usize)],
+    stream: &GiantStreamContext<'_, S>,
+    cache: &mut ChainVepCache,
     accums: &mut [GiantVariantAccum],
-    sub_assigned: &mut [Vec<bool>],
+    sub_scored: &mut [Vec<bool>],
 ) -> (bool, bool) {
     let mut saw_3d = false;
     let mut saw_evo = false;
-    for &(ws, we) in sub_windows {
-        let win_res = &resolved.residues[ws..we];
-        let Ok(landscape) = build_window_landscape(ctx, resolved, ws, we, win_res, giant_3d) else {
+    for (win_idx, &(ws, we)) in stream.plan.sub_windows.iter().enumerate() {
+        let win_res = &stream.resolved.residues[ws..we];
+        let Ok(landscape) = build_window_landscape(
+            stream.driver,
+            stream.resolved,
+            ws,
+            we,
+            win_res,
+            stream.full_3d,
+            cache,
+        ) else {
             continue;
         };
         saw_3d |= landscape.has_3d();
         saw_evo |= landscape.has_evo();
-        for (entry_idx, entry) in parsed.iter().enumerate() {
+        for (entry_idx, entry) in stream.parsed.iter().enumerate() {
             let subs = match &entry.plan {
                 VariantEvalPlan::PureSubstitutions(s) => s.as_slice(),
-                VariantEvalPlan::SingleIndelAndSubs { extra_subs, .. } => extra_subs.as_slice(),
-                VariantEvalPlan::WildType | VariantEvalPlan::Failed { .. } => continue,
+                VariantEvalPlan::SingleIndelAndSubs { extra_subs, .. }
+                    if !stream.plan.joint_indel_entry[entry_idx] =>
+                {
+                    extra_subs.as_slice()
+                }
+                _ => continue,
             };
+            let assignments = &stream.plan.sub_window_assignments[entry_idx];
             let mut local_batch: Vec<(usize, u8)> = Vec::new();
             for (sub_i, &(pos0, alt)) in subs.iter().enumerate() {
-                if !sub_assigned[entry_idx][sub_i] && pos0 >= ws && pos0 < we {
-                    sub_assigned[entry_idx][sub_i] = true;
+                if assignments.get(sub_i).copied().flatten() == Some(win_idx) {
+                    sub_scored[entry_idx][sub_i] = true;
                     local_batch.push((pos0 - ws, alt));
                 }
             }
@@ -2971,19 +3237,23 @@ fn stream_giant_sub_windows<S: VaultStorage>(
 }
 
 fn stream_giant_indel_windows<S: VaultStorage>(
-    ctx: &VepDriverContext<'_, S>,
-    resolved: &ResolvedVepTarget,
-    giant_3d: Option<&ResolvedGiantVep3d>,
-    parsed: &[ParsedBatchVariant],
-    indel_windows: &[((usize, usize), Vec<usize>)],
+    stream: &GiantStreamContext<'_, S>,
+    cache: &mut ChainVepCache,
     accums: &mut [GiantVariantAccum],
 ) -> (bool, bool) {
     let mut saw_3d = false;
     let mut saw_evo = false;
-    for ((ws, we), members) in indel_windows {
-        let win_res = &resolved.residues[*ws..*we];
-        let Ok(landscape) = build_window_landscape(ctx, resolved, *ws, *we, win_res, giant_3d)
-        else {
+    for ((ws, we), members) in &stream.plan.indel_windows {
+        let win_res = &stream.resolved.residues[*ws..*we];
+        let Ok(landscape) = build_window_landscape(
+            stream.driver,
+            stream.resolved,
+            *ws,
+            *we,
+            win_res,
+            stream.full_3d,
+            cache,
+        ) else {
             for &entry_idx in members {
                 accums[entry_idx].abstained = true;
             }
@@ -2996,18 +3266,27 @@ fn stream_giant_indel_windows<S: VaultStorage>(
                 del_start0,
                 del_end0,
                 ins_residues,
-                ..
-            } = &parsed[entry_idx].plan
+                extra_subs,
+            } = &stream.parsed[entry_idx].plan
             else {
                 continue;
             };
-            if let Some(nats) = score_indel_on_landscape_nats(
+            let local_subs: Vec<(usize, u8)> = if stream.plan.joint_indel_entry[entry_idx] {
+                extra_subs
+                    .iter()
+                    .map(|&(p, a)| (p.saturating_sub(*ws), a))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(sc) = score_indel_and_subs_on_landscape_nats(
                 &landscape,
                 del_start0.saturating_sub(*ws),
                 del_end0.saturating_sub(*ws),
                 ins_residues,
+                &local_subs,
             ) {
-                accums[entry_idx].add_indel_score(nats);
+                accums[entry_idx].add_indel_score(sc);
             } else {
                 accums[entry_idx].abstained = true;
             }
@@ -3025,12 +3304,18 @@ fn score_batch_giant_chain<S: VaultStorage>(
     let any_indels = parsed
         .iter()
         .any(|p| matches!(p.plan, VariantEvalPlan::SingleIndelAndSubs { .. }));
-    let giant_3d = resolved.p3d.as_deref().and_then(|p3d| {
+    let mut cache = ChainVepCache::with_p3d_and_policy(
+        ctx.p3d_reader.clone(),
+        ctx.tax_reader.clone(),
+        AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+    );
+    let full_3d = resolved.p3d.as_deref().and_then(|p3d| {
         build_full_backbone_giant_3d(
             &resolved.residues,
             p3d,
             ctx.p3d_reader.as_deref(),
             ctx.tax_reader.as_deref(),
+            &mut cache,
             any_indels,
         )
     });
@@ -3038,32 +3323,22 @@ fn score_batch_giant_chain<S: VaultStorage>(
     let mut accums: Vec<GiantVariantAccum> = (0..parsed.len())
         .map(|_| GiantVariantAccum::default())
         .collect();
-    let mut sub_assigned: Vec<Vec<bool>> = parsed
+    let mut sub_scored: Vec<Vec<bool>> = plan
+        .sub_window_assignments
         .iter()
-        .map(|entry| match &entry.plan {
-            VariantEvalPlan::PureSubstitutions(subs) => vec![false; subs.len()],
-            VariantEvalPlan::SingleIndelAndSubs { extra_subs, .. } => vec![false; extra_subs.len()],
-            VariantEvalPlan::WildType | VariantEvalPlan::Failed { .. } => Vec::new(),
-        })
+        .map(|a| vec![false; a.len()])
         .collect();
+    let stream = GiantStreamContext {
+        driver: ctx,
+        resolved,
+        full_3d: full_3d.as_ref(),
+        parsed: &parsed,
+        plan: &plan,
+    };
 
-    let (sub_3d, sub_evo) = stream_giant_sub_windows(
-        ctx,
-        resolved,
-        giant_3d.as_ref(),
-        &parsed,
-        &plan.sub_windows,
-        &mut accums,
-        &mut sub_assigned,
-    );
-    let (ind_3d, ind_evo) = stream_giant_indel_windows(
-        ctx,
-        resolved,
-        giant_3d.as_ref(),
-        &parsed,
-        &plan.indel_windows,
-        &mut accums,
-    );
+    let (sub_3d, sub_evo) =
+        stream_giant_sub_windows(&stream, &mut cache, &mut accums, &mut sub_scored);
+    let (ind_3d, ind_evo) = stream_giant_indel_windows(&stream, &mut cache, &mut accums);
     let mut saw_3d = sub_3d || ind_3d;
     let mut saw_evo = sub_evo || ind_evo;
     if !saw_3d && !saw_evo {
@@ -3074,7 +3349,8 @@ fn score_batch_giant_chain<S: VaultStorage>(
             0,
             probe_end,
             &resolved.residues[..probe_end],
-            giant_3d.as_ref(),
+            full_3d.as_ref(),
+            &mut cache,
         ) {
             saw_3d = probe.has_3d();
             saw_evo = probe.has_evo();
@@ -3094,7 +3370,7 @@ fn score_batch_giant_chain<S: VaultStorage>(
             finalize_giant_variant_dto(
                 entry,
                 &accums[entry_idx],
-                &sub_assigned[entry_idx],
+                &sub_scored[entry_idx],
                 saw_3d,
                 saw_evo,
             )
@@ -3162,7 +3438,7 @@ fn finalize_giant_variant_dto(
             lock_hits,
             error: Some(error),
         },
-        VariantEvalPlan::PureSubstitutions(_) | VariantEvalPlan::SingleIndelAndSubs { .. } => {
+        VariantEvalPlan::PureSubstitutions(_) => {
             if acc.abstained || acc.scored_parts == 0 || assigned.iter().any(|&a| !a) {
                 return abstained_variant_dto(index, label, raw_spec, kind, lock_hits);
             }
@@ -3178,6 +3454,26 @@ fn finalize_giant_variant_dto(
                 epistatic_delta_e: Some(f64_to_clean_f32(acc.epistatic_nats)),
                 struct3d_delta_e: acc.struct3d_nats.map(f64_to_clean_f32),
                 evo_delta_e: acc.evo_nats.map(f64_to_clean_f32),
+                lock_hits,
+                error: None,
+            }
+        }
+        VariantEvalPlan::SingleIndelAndSubs { .. } => {
+            if acc.abstained || acc.scored_parts == 0 || assigned.iter().any(|&a| !a) {
+                return abstained_variant_dto(index, label, raw_spec, kind, lock_hits);
+            }
+            let total = acc.additive_nats + acc.epistatic_nats;
+            VepScoredVariantDto {
+                index,
+                label,
+                raw_spec,
+                variant_kind: kind,
+                status: VepVariantScoreStatus::Scored,
+                total_delta_e: Some(f64_to_clean_f32(total)),
+                additive_delta_e: Some(f64_to_clean_f32(acc.additive_nats)),
+                epistatic_delta_e: Some(f64_to_clean_f32(acc.epistatic_nats)),
+                struct3d_delta_e: None,
+                evo_delta_e: None,
                 lock_hits,
                 error: None,
             }
@@ -3567,6 +3863,299 @@ mod tests {
         );
         assert_eq!(batch.variants[4].status, VepVariantScoreStatus::Scored);
         assert_eq!(batch.variants[5].status, VepVariantScoreStatus::InvalidSpec);
+        assert!(
+            batch.variants[2].struct3d_delta_e.is_none() && batch.variants[2].evo_delta_e.is_none(),
+            "delins variant must not emit substitution-only pillar scores"
+        );
+    }
+
+    #[test]
+    fn giant_chain_intra_window_straddling_double_mutant_preserves_epistasis() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let giant_seq: String = "ACDEFGHIKLMNPQRSTVWY".repeat(130); // 2,600 aa
+        let pdb = helical_pdb_text(&giant_seq, 'A');
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+
+        // Regression test (Fix 3): Intra-window multi-mutant straddling index 2048 must stay in a
+        // single covering window (preserving exact Potts J_ij epistasis) even when an N-terminal
+        // variant creates Window 0 [0..2048).
+        let aa_2047 = giant_seq.as_bytes()[2046] as char; // 1-based 2047 (inside [0..2048))
+        let aa_2049 = giant_seq.as_bytes()[2048] as char; // 1-based 2049 (outside [0..2048))
+        let alt_2047 = if aa_2047 == 'A' { 'V' } else { 'A' };
+        let alt_2049 = if aa_2049 == 'A' { 'V' } else { 'A' };
+        let straddling_double = format!("{aa_2047}2047{alt_2047}:{aa_2049}2049{alt_2049}");
+        let straddle_batch = VepLandscapeDriver::score_variants_batch(
+            &ctx,
+            VepTargetInput::InlineStructure {
+                text: &pdb,
+                chain: Some("A"),
+            },
+            &[
+                "A1V".to_owned(),
+                straddling_double.clone(),
+                format!("{aa_2047}2047{alt_2047}"),
+                format!("{aa_2049}2049{alt_2049}"),
+            ],
+            None,
+        )
+        .expect("straddling giant batch");
+        assert_eq!(
+            straddle_batch.variants[1].status,
+            VepVariantScoreStatus::Scored
+        );
+        // Verify pre-assignment placed both sites of straddling_double into the exact same window.
+        let giant_res: Vec<Residue> = giant_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical"))
+            .collect();
+        let empty_locks = FunctionalSiteLocks::default();
+        let parsed_check: Vec<ParsedBatchVariant> = [
+            "A1V".to_owned(),
+            straddling_double,
+            format!("{aa_2047}2047{alt_2047}"),
+            format!("{aa_2049}2049{alt_2049}"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| parse_batch_variant_entry(i, s, &giant_res, &empty_locks))
+        .collect();
+        let win_plan = plan_giant_batch_windows(giant_res.len(), &parsed_check);
+        assert_eq!(win_plan.sub_window_assignments[1].len(), 2);
+        assert!(win_plan.sub_window_assignments[1][0].is_some());
+        assert_eq!(
+            win_plan.sub_window_assignments[1][0], win_plan.sub_window_assignments[1][1],
+            "intra-window straddling double mutant must be assigned jointly to one window"
+        );
+        assert!(
+            straddle_batch.variants[1]
+                .epistatic_delta_e
+                .expect("epistatic")
+                .abs()
+                > 1e-6,
+            "straddling double mutant at 2047:2049 must preserve non-zero pairwise J_ij epistasis"
+        );
+    }
+
+    #[test]
+    fn indel_epistemic_abstention_and_delins_unified_mdi_parity() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        let pdb = helical_pdb_text(seq, 'A');
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+
+        // 1. Terminal insertions (`ins0_GG` / `ins50_GG`) must abstain (`AbstainedUncovered`),
+        //    while `delins` (`I9V:del10-12`) must match direct `UnifiedMdi` parity and omit
+        //    substitution-only pillar scores.
+        let batch = VepLandscapeDriver::score_variants_batch(
+            &ctx,
+            VepTargetInput::InlineStructure {
+                text: &pdb,
+                chain: Some("A"),
+            },
+            &[
+                "ins0_GG".to_owned(),
+                "ins50_GG".to_owned(),
+                "K9V:del10-12".to_owned(),
+                "del10-12:P13V".to_owned(),
+            ],
+            None,
+        )
+        .expect("batch");
+        assert_eq!(
+            batch.variants[0].status,
+            VepVariantScoreStatus::AbstainedUncovered
+        );
+        assert_eq!(
+            batch.variants[1].status,
+            VepVariantScoreStatus::AbstainedUncovered
+        );
+        for v in [&batch.variants[2], &batch.variants[3]] {
+            assert_eq!(v.status, VepVariantScoreStatus::Scored);
+            assert_eq!(v.variant_kind, VepVariantScoreKind::Delins);
+            assert!(v.struct3d_delta_e.is_none());
+            assert!(v.evo_delta_e.is_none());
+        }
+
+        // Verify exact UnifiedMdi parity for `I9V:del10-12` (`span = (8, 12)`, `mut_span = b"V"`).
+        let landscape_res = VepLandscapeDriver::compute_landscape(
+            &ctx,
+            &VepLandscapeRequest {
+                target: VepTargetInput::InlineStructure {
+                    text: &pdb,
+                    chain: Some("A"),
+                },
+                window: None,
+                top_k_stabilizing: 3,
+                top_k_couplings: 3,
+                intent: ConstructCompartmentIntent::Cytosolic,
+                host: None,
+                staged_resolver: None,
+            },
+        )
+        .expect("landscape");
+        let resolved = resolve_vep_target(
+            &ctx,
+            VepTargetInput::InlineStructure {
+                text: &pdb,
+                chain: Some("A"),
+            },
+            None,
+        )
+        .expect("resolve");
+        let mut cache = ChainVepCache::with_p3d_and_policy(
+            None,
+            None,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+        let full_landscape = build_window_landscape(
+            &ctx,
+            &resolved,
+            0,
+            resolved.residues.len(),
+            &resolved.residues,
+            None,
+            &mut cache,
+        )
+        .expect("full landscape");
+        let bundle = full_landscape
+            .analytical_3d
+            .as_ref()
+            .map(OwnedAnalyticalIndel3d::as_bundle);
+        let expected_delins = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+            &landscape_res.fused,
+            &landscape_res.wt_aa,
+            (8, 12),
+            b"V",
+            bundle
+                .as_ref()
+                .map(|b| (full_landscape.ref_residues.as_slice(), b)),
+        );
+        let actual_delins = f64::from(batch.variants[2].total_delta_e.expect("delins score"));
+        assert!(
+            (expected_delins - actual_delins).abs() < 1e-4,
+            "delins UnifiedMdi parity mismatch: expected={expected_delins}, actual={actual_delins}"
+        );
+    }
+
+    #[test]
+    fn indel_wholly_inside_unmodeled_3d_gap_abstains() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+        let mut cache = ChainVepCache::with_p3d_and_policy(
+            None,
+            None,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+
+        let mut gapped_wt: Vec<Residue> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical"))
+            .collect();
+        let mut p3d_full = make_synthetic_p3d_with_disulfide_and_zn(&gapped_wt);
+        // Zero out atoms 20..24 via NaN coords so `coord_mask[20..24] == false` while keeping length.
+        for a in &mut p3d_full.atoms0[20..24] {
+            a.ca = [f32::NAN; 3];
+            a.n = [f32::NAN; 3];
+            a.c = [f32::NAN; 3];
+            a.o = [f32::NAN; 3];
+        }
+        let gapped_target = ResolvedVepTarget {
+            label: "GAPPED".to_owned(),
+            residues: std::mem::take(&mut gapped_wt),
+            p3d: Some(Arc::new(p3d_full)),
+            primary_cluster_id: None,
+            pinned_seq_id: None,
+        };
+        let gapped_landscape = build_window_landscape(
+            &ctx,
+            &gapped_target,
+            0,
+            gapped_target.residues.len(),
+            &gapped_target.residues,
+            None,
+            &mut cache,
+        )
+        .expect("gapped landscape");
+        assert!(
+            score_indel_on_landscape_nats(&gapped_landscape, 20, 24, &[]).is_none(),
+            "deletion wholly inside an unmodeled 3D gap must abstain"
+        );
+    }
+
+    #[test]
+    fn windowed_3d_projection_propagates_cofactor_blind_and_template_mismatch_masks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+        let mut template_seq: Vec<Residue> =
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAA"
+                .bytes()
+                .map(|b| Residue::from_ascii(b).expect("canonical"))
+                .collect();
+        // Place a real tetrahedral Zn-coordinating C2H2 motif at full-chain indices 24..=27 inside
+        // window [20..70) so `compute_cofactor_blind_atom_mask` marks them genuinely cofactor-blind.
+        template_seq[24] = Residue::C;
+        template_seq[25] = Residue::C;
+        template_seq[26] = Residue::H;
+        template_seq[27] = Residue::H;
+        let mut p3d = make_synthetic_p3d_with_disulfide_and_zn(&template_seq);
+        p3d.resolved_3d.cofactor_contact_positions = vec![24, 25, 26, 27];
+        // Introduce a template mismatch at full-chain position 30 (1-based 31) in query vs template.
+        let mut query_seq = template_seq.clone();
+        query_seq[30] = if query_seq[30] == Residue::W {
+            Residue::A
+        } else {
+            Residue::W
+        };
+
+        let mut cache = ChainVepCache::with_p3d_and_policy(
+            None,
+            None,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+        let full_cofactor_mask = cache.cofactor_blind_atom_mask(&p3d);
+        assert!(
+            full_cofactor_mask[25],
+            "fixture must produce a real full-backbone cofactor_blind atom at index 25"
+        );
+
+        let target = ResolvedVepTarget {
+            label: "WIN_MASK_TEST".to_owned(),
+            residues: query_seq,
+            p3d: Some(Arc::new(p3d)),
+            primary_cluster_id: None,
+            pinned_seq_id: None,
+        };
+        let ws = 20usize;
+        let we = 70usize;
+        let win_landscape = build_window_landscape(
+            &ctx,
+            &target,
+            ws,
+            we,
+            &target.residues[ws..we],
+            None,
+            &mut cache,
+        )
+        .expect("windowed landscape");
+
+        assert!(
+            win_landscape.is_site_cofactor_blind(25 - ws),
+            "windowed 3D projection must propagate full-backbone cofactor_blind mask"
+        );
+        assert!(
+            win_landscape.is_site_template_mismatch(30 - ws),
+            "windowed 3D projection must propagate full-backbone template_mismatch mask"
+        );
+        assert!(
+            score_subs_on_landscape_nats(&win_landscape, &[(30 - ws, Residue::V.as_u8())])
+                .is_none(),
+            "unbacked template_mismatch site on windowed Struct3dOnly landscape must abstain"
+        );
     }
 
     impl VepLandscapeResult {

@@ -463,6 +463,9 @@ fn aa3_to_aa1(code: &str) -> Option<char> {
 }
 
 fn parse_hgvs_aa_and_pos(s: &str) -> anyhow::Result<(char, u16)> {
+    if !s.is_ascii() {
+        anyhow::bail!("Malformed non-ASCII HGVS protein residue coordinate '{s}'");
+    }
     let bytes = s.as_bytes();
     if bytes.len() >= 4
         && let Some(aa1) = aa3_to_aa1(&s[..3])
@@ -512,6 +515,9 @@ fn parse_hgvs_aa_seq(s: &str) -> anyhow::Result<String> {
 /// Converts a protein-level HGVS string (`p.Arg175His`, `p.Gln150Ter`, `p.Gln150*`,
 /// `p.Phe508del`, `p.Glu54_Gly56del`, `p.Ser54_Gly55insGlyGly`) into canonical `mutation_spec`.
 pub(crate) fn hgvsp_to_canonical_spec(raw: &str) -> anyhow::Result<String> {
+    if !raw.is_ascii() {
+        anyhow::bail!("HGVS protein annotation '{raw}' contains non-ASCII characters");
+    }
     let body = raw
         .trim()
         .strip_prefix("p.")
@@ -740,5 +746,15 @@ chr17\t7675088\trs28934576\tA\tG\t.\tPASS\tDP=50;AF=0.01
             parse_json_variants(json).expect("json"),
             vec!["J1=A45V", "del10-12"]
         );
+    }
+
+    #[test]
+    fn hgvsp_rejects_non_ascii_utf8_without_panicking() {
+        for bad in ["p.Arg175–His", "p.Å175H", "p.Arg175Hisé", "p.Phe508–del"] {
+            assert!(
+                hgvsp_to_canonical_spec(bad).is_err(),
+                "expected Err for non-ASCII HGVS input '{bad}'"
+            );
+        }
     }
 }

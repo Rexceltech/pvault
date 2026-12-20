@@ -1484,7 +1484,7 @@ fn project_col_to_atom(
 }
 
 #[must_use]
-fn build_mutant_backbone_atom_mask(
+pub(crate) fn build_mutant_backbone_atom_mask(
     active_3d: &[Residue],
     ref_residues: &[Residue],
     ref_to_atom: &[Option<usize>],

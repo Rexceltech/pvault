@@ -538,6 +538,9 @@ pub struct ResolvedVepFragment {
 pub struct ProjectedGiantWindow3d<'a> {
     pub struct_3d: OwnedPvvepStruct3d,
     pub p3d_chain_id: Option<P3dChainId>,
+    /// Per-window-residue index into the selected coherent fragment's full-backbone atom array
+    /// (`atoms0`), always populated whether or not `indel_3d` sites were built.
+    pub wt_to_frag_atom: Vec<Option<usize>>,
     pub indel_3d: Option<(&'a [Indel3dAtomSite], Vec<Option<usize>>)>,
 }
 
@@ -2295,7 +2298,7 @@ impl ResolvedGiantVep3d {
             (frag.modality == PvvepStructureModality::AlphaFold).then(|| vec![0.0_f32; win_len]);
         let mut closure_3d_f16 = vec![0u16; win_len * PVVEP07_NUM_CLOSURE_3D_CHANNELS];
         let mut indel_ss_class_u8 = vec![0u8; win_len];
-        let mut win_wt_to_atom = frag.indel_3d_sites.is_some().then(|| vec![None; win_len]);
+        let mut win_wt_to_atom = vec![None; win_len];
 
         for (local_i, &mapped_opt) in frag.wt_to_frag_res[ws..we].iter().enumerate() {
             let Some(frag_idx_u32) = mapped_opt else {
@@ -2326,9 +2329,7 @@ impl ResolvedGiantVep3d {
             if let Some(&ss) = frag.indel_ss_class_u8.get(frag_idx) {
                 indel_ss_class_u8[local_i] = ss;
             }
-            if let Some(ref mut w2a) = win_wt_to_atom {
-                w2a[local_i] = Some(frag_idx);
-            }
+            win_wt_to_atom[local_i] = Some(frag_idx);
         }
 
         let (cofactor_class_mask_u16, cofactor_geom_f16) = project_fragment_cofactor_window(
@@ -2356,7 +2357,10 @@ impl ResolvedGiantVep3d {
             &dssp_3di_u8,
         );
 
-        let indel_3d = frag.indel_3d_sites.as_deref().zip(win_wt_to_atom);
+        let indel_3d = frag
+            .indel_3d_sites
+            .as_deref()
+            .map(|sites| (sites, win_wt_to_atom.clone()));
 
         Some(ProjectedGiantWindow3d {
             struct_3d: OwnedPvvepStruct3d {
@@ -2380,6 +2384,7 @@ impl ResolvedGiantVep3d {
                 phys_ddg_f16: v5_phys.phys_ddg_f16,
             },
             p3d_chain_id: frag.p3d_chain_id,
+            wt_to_frag_atom: win_wt_to_atom,
             indel_3d,
         })
     }
