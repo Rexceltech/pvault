@@ -5,7 +5,7 @@
 `pvault` is a pure-Rust, zero-copy referential compression, indexing, structural homology, and CPU-native neural variant-effect/topology engine for massive protein sequence clusters (`.pvault`) and 3D macromolecular conformational ensembles (`.p3d`).
 
 - **Hosted Workbench, REST API & Remote MCP**: Try the hosted instance backed by pre-indexed UniRef30, Pfam, Swiss-Prot, and 3D structure corpora at **[pvault.rexceltech.com](https://pvault.rexceltech.com)**.
-- **Official Pre-Trained Model Weights**: Download zero-copy pure-CPU `pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`, `21.28 MiB`) and `PVTOPO01 v3` (`8.46 MiB`) binaries from **[huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models)**.
+- **Official Pre-Trained Model Weights**: Download zero-copy pure-CPU `pvault-VEP` (`21.28 MiB`) and `PVTOPO01 v3` (`8.46 MiB`) binaries from **[huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models)**.
 - **Licensing**: Source code is open source under **`AGPL-3.0-or-later`** ([`LICENSE`](LICENSE)); official pre-trained model weights (`*.pvvep`, `*.pvtopo`) are licensed separately under **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](LICENSE-MODEL.md)). Commercial dual licensing for both code and model weights is available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
 
 ---
@@ -15,8 +15,8 @@
 - **Referential Sequence Compression (`.pvault` `PVAULT31`)**: Stores homologous MSA clusters as 5-bit packed centroids plus BLOSUM62/entropy-conditioned 32-bit rANS delta streams (`~1.0–1.5 bits/residue` across Pfam and UniRef30), queryable directly via `mmap` without full-archive decompression.
 - **Orthogonal 3D Structure Vaults (`.p3d` v6 `PVAULT32`)**: Compresses backbone kinematics via periodic rigid-body anchors (`ANCHOR_STRIDE = 25`) and closed-loop NeRF v2 torsion/bond-angle residuals (`< 0.02 Å` backbone RMSD), paired with precomputed `State3Di-v2` structural states, `PV3DCOF2` heavy-atom cofactor contacts, `PV3DGAP1` missing-density spans, and `PV3DASM2` biological assembly transforms.
 - **Pure-CPU Zero-Copy Neural Biophysics (`pvault-VEP` + `PVTOPO01 v3`)**:
-  - **[`pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`)](docs/pvvep-model-card.md)** (`21.28 MiB`, `#![forbid(unsafe_code)]`, BLIS AVX2/NEON/WASM): 100% zero-OOF, 0%-external-GEMME, zero-aux (`--disable-all-aux`) Factorized Dual-Tower Potts + Global Hopfield VEP (`Struct3dTowerV4` + `EvoTowerV6` + 0-parameter Additive Bayesian `PoE-F1` + `C2` `UnifiedMdi` substitution & indel scoring on a single physical `nats` scale) across all 4 ProteinGym v1.3 zero-shot tracks (`0.498` DMS Subs `#4/98` & `#1/23` unified, `0.462` 3D-only `#1/4` Structure & `0.691` Stability, `0.447` DMS Indels / `#1/25` NDCG `0.775`, `0.905` Clinical Subs `#5/14`, `0.872` SA / `0.888` Vault Clinical Indels `#6/19`, Post-2025 ClinVar Indels `0.9241`) on CPU with zero GPU or Python runtime.
-  - **[`PVTOPO01 v3`](docs/pvtopo-model-card.md)** (`8.46 MiB`, 5-fold dilated ConvNeXt + semi-Markov `D_min = 10 aa` 13-state CRF, Axis-5 homology quarantined): Tri-modal signal peptide (`0.977` `Sec/SPI` MCC), α-TM (`0.918` MCC / `0.911` segment F1), and β-barrel OMP (`0.870` MCC at `0.00%` FPR) predictor running in `~17 ms` (`3.5 ms` 1-fold) on 1 CPU core.
+  - **[`pvault-VEP`](docs/pvvep-model-card.md)** (`21.28 MiB`, memory-safe pure Rust, AVX2/NEON/WASM): Strictly self-supervised Factorized Dual-Tower Potts + Global Hopfield VEP combining orthogonal 3D structure and MSA evolutionary towers via zero-parameter Bayesian Product-of-Experts fusion with unified substitution and indel scoring across ProteinGym v1.3 (`0.498` DMS Subs, `0.462` `3D-only` / `0.691` Stability, `0.447` DMS Indels / `0.775` NDCG, `0.905` Clinical Subs, `0.872` standalone / `0.888` vault Clinical Indels) and Post-2025 ClinVar Indels (`0.9241`) on CPU with zero GPU or Python runtime.
+  - **[`PVTOPO01 v3`](docs/pvtopo-model-card.md)** (`8.46 MiB`, 5-fold dilated ConvNeXt + semi-Markov `D_min = 10 aa` 13-state CRF, Smith–Waterman homology quarantined): Tri-modal signal peptide (`0.977` `Sec/SPI` MCC), α-TM (`0.918` MCC / `0.911` segment F1), and β-barrel OMP (`0.870` MCC at `0.00%` FPR) predictor running in `~17 ms` (`3.5 ms` 1-fold) on 1 CPU core.
 - **Sub-Millisecond & Streaming Queries**:
   - Declarative 4-tier SQL-style `WHERE` query engine (`FROM ... WHERE ... GROUP BY cluster ORDER BY ... LIMIT ... SELECT ...`) across metadata, biophysics, terminus intactness, PROSITE/ELM motifs, and 3D constellations.
   - Two-stage context-free Open Syncmer (`k = 7, s = 2, t = 2`) + SWAR Gotoh affine-gap DP homology search with Karlin-Altschul statistics and local compositional bias correction.
@@ -30,7 +30,7 @@
 
 ## 60-Second Quick Start (Prebuilt Binary + Official Weights)
 
-Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) and pull the official `pvault-VEP` (`PVVEP08` `v8.2 PoE-F1`) + `PVTOPO01 v3` weights (`CC-BY-NC-4.0`) from Hugging Face:
+Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) and pull the official `pvault-VEP` + `PVTOPO01 v3` weights (`CC-BY-NC-4.0`) from Hugging Face:
 
 ```bash
 # 1. Download prebuilt binary (Linux x86_64-unknown-linux-musl, Linux aarch64-unknown-linux-musl, or macOS aarch64-apple-darwin)
@@ -145,8 +145,8 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 - [**CLI Reference & Walkthrough**](docs/cli-guide.md) — Examples for `inspect`, `audit`, `lookup`, `query`, `search`, `msa`, `asr`, `measure-3d`, `export-pdb`, `colabfold`, `score-dms`, and `serve-mcp`.
 - [**MCP Server & Agent Setup**](docs/mcp-server.md) — Configuring `pvault serve-mcp` in Claude Desktop, Cursor, or Gemini CLI and chaining handles across the 8 consolidated MCP tools.
 - [**Container Architecture & Binary Formats**](docs/architecture.md) — Overview of the `.pvault` (`PVAULT31`), `.p3d` v6 (`PVAULT32`), `.pdom` (`PVDOM23`), `tax.pvtax` (`PVTAX10`), and `.p3djoin` (`P3DJOIN2` v10) zero-copy `mmap` section layouts.
-- [**`pvault-VEP` Model Card & Release History (`PVVEP08` `v8.2`)**](docs/pvvep-model-card.md) — 100% zero-OOF, 0%-GEMME, zero-aux dual-tower Potts + Hopfield architecture, `PoE-F1` Bayesian fusion, `C2` `UnifiedMdi` sub+indel scoring, ProteinGym v1.3 & post-2025 blind results, `SHA-256` checksums, licensing (`CC-BY-NC-4.0`), and `v1.0 → v8.2` ablation history.
-- [**`PVTOPO` Model Card (`PVTOPO01` v3)**](docs/pvtopo-model-card.md) — Axis-5 quarantined 5-fold dilated ConvNeXt + semi-Markov `D_min = 10` 13-state CRF topology & signal peptide predictor, blind oracle metrics, and `SHA-256` checksums.
+- [**`pvault-VEP` Model Card**](docs/pvvep-model-card.md) — Self-supervised dual-tower Potts + Hopfield architecture, zero-parameter Bayesian Product-of-Experts fusion, unified substitution and indel scoring, ProteinGym v1.3 & post-2025 blind holdout results, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.
+- [**`pvault-Topo` (`PVTOPO01`) Model Card**](docs/pvtopo-model-card.md) — Homology-quarantined 5-fold dilated ConvNeXt + semi-Markov `D_min = 10` 13-state CRF topology & signal peptide predictor, blind benchmarks, and `SHA-256` checksums.
 
 ---
 

@@ -19,7 +19,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` bounded response guarantee across all 8 consolidated MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
    - Overview of the `.pvault` (`PVAULT31`) and `.p3d` (v6 `PVAULT32`) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` `PVPACK11` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).
-5. [**`pvault-VEP` Model Card & Release History (`pvvep-model-card.md`)**](pvvep-model-card.md)
-   - 100% zero-OOF, `0%`-GEMME zero-aux dual-tower architecture (`Struct3dTowerV4` + `EvoTowerV6`, `PoE-F1` fusion), `C2` `UnifiedMdi` sub+indel scoring, ProteinGym v1.3 & post-2024/2025 blind results, `SHA-256` checksums, licensing (`CC-BY-NC-4.0`), and `v1.0 → v8.2` release/ablation history.
-6. [**`PVTOPO` Model Card (`pvtopo-model-card.md`)**](pvtopo-model-card.md)
-   - Axis-5 homology-quarantined 5-fold tri-modal dilated ConvNeXt + semi-Markov `D_min = 10` 13-state CRF topology & signal peptide predictor (`PVTOPO01` v3), blind `uniprot_signal_peptide` & `DeepTMHMM` benchmarks, `SHA-256` checksums, and usage.
+5. [**`pvault-VEP` Model Card (`pvvep-model-card.md`)**](pvvep-model-card.md)
+   - Self-supervised dual-tower Potts + Hopfield architecture, zero-parameter Bayesian Product-of-Experts fusion, unified substitution and indel scoring, ProteinGym v1.3 & post-2024/2025 blind holdout results, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.
+6. [**`pvault-Topo` Model Card (`pvtopo-model-card.md`)**](pvtopo-model-card.md)
+   - Homology-quarantined 5-fold tri-modal dilated ConvNeXt + semi-Markov `D_min = 10` 13-state CRF topology & signal peptide predictor (`PVTOPO01` v3), blind UniProt & DeepTMHMM benchmarks, `SHA-256` checksums, and usage.
