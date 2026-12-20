@@ -419,6 +419,7 @@ fn canary_in_domain_deletion_plus_flank_sub_and_rule35_coherence_bounds() {
         reference_accession: Some("HBB_WT".to_owned()),
         reference_pct_id: 98.6,
         struct3d_delta_e: None,
+        evo_delta_e: Some(0.0),
         fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
         fitness_scope: Some(FitnessScope::DomainScoped {
             scored_span,

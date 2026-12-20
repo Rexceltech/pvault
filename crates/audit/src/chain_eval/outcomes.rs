@@ -1903,14 +1903,18 @@ pub(crate) const fn requires_interchain_disulfide_verification(
     !matches!(intent, ConstructCompartmentIntent::Cytosolic)
 }
 
-/// Minimum positive apo-backbone stabilization (`> +0.5`) required alongside an active conserved
-/// column violation to trigger `STABILITY_FUNCTION_TRADEOFF` (`INV-A3-TRADEOFF-DIAG-2`).
-const STABILITY_FUNCTION_TRADEOFF_MIN_DDG: f32 = 0.5;
+/// Minimum positive apo-backbone 3D structural stabilization (`> +0.5 * LOG2_E ≈ +0.7213` bits,
+/// equivalent to `+0.5` nats) required alongside an active conserved column violation to trigger
+/// `STABILITY_FUNCTION_TRADEOFF` (`INV-A3-TRADEOFF-DIAG-2`).
+const STABILITY_FUNCTION_TRADEOFF_MIN_STRUCT3D_BITS: f32 = 0.5 * core::f32::consts::LOG2_E;
+/// Minimum positive `Pvvep3dOnly` fused `delta_e_total` (`> +0.5` bits) required alongside an
+/// active conserved column violation to trigger `STABILITY_FUNCTION_TRADEOFF`.
+const STABILITY_FUNCTION_TRADEOFF_MIN_VEP3D_BITS: f32 = 0.5;
 
-/// Closed unit-safe apo-backbone stabilization signal triggering `STABILITY_FUNCTION_TRADEOFF`.
+/// Closed unit-safe apo-backbone stabilization signal in bits triggering `STABILITY_FUNCTION_TRADEOFF`.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum TradeoffStabilitySignal {
-    Struct3dNats(f32),
+    Struct3dBits(f32),
     Vep3dOnlyBits(f32),
 }
 
@@ -1933,13 +1937,13 @@ impl TradeoffStabilitySignal {
         }
         if let Some(ddg) = summary
             .struct3d_delta_e
-            .filter(|v| v.is_finite() && *v > STABILITY_FUNCTION_TRADEOFF_MIN_DDG)
+            .filter(|v| v.is_finite() && *v > STABILITY_FUNCTION_TRADEOFF_MIN_STRUCT3D_BITS)
         {
-            return Some(Self::Struct3dNats(ddg));
+            return Some(Self::Struct3dBits(ddg));
         }
         if summary.fitness_source == Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly)
             && summary.delta_e_total.is_finite()
-            && summary.delta_e_total > STABILITY_FUNCTION_TRADEOFF_MIN_DDG
+            && summary.delta_e_total > STABILITY_FUNCTION_TRADEOFF_MIN_VEP3D_BITS
         {
             return Some(Self::Vep3dOnlyBits(summary.delta_e_total));
         }
@@ -1949,8 +1953,7 @@ impl TradeoffStabilitySignal {
     #[must_use]
     pub(crate) fn format_ddg(self) -> String {
         match self {
-            Self::Struct3dNats(v) => format!("{v:+.2} nats"),
-            Self::Vep3dOnlyBits(v) => format!("{v:+.2} bits"),
+            Self::Struct3dBits(v) | Self::Vep3dOnlyBits(v) => format!("{v:+.2} bits"),
         }
     }
 }

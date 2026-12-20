@@ -272,9 +272,9 @@ fn bug_1_7_deletion_anchor_msa_and_streaming_parity() {
         "Pure deletion must never gain phantom positive delta_e_epistatic"
     );
     assert!(
-        del_msa.msa_delta_e.expect("msa") <= 0.0,
-        "Pure deletion msa_delta_e must be <= 0.0, got {:?}",
-        del_msa.msa_delta_e
+        del_msa.evo_delta_e.expect("evo") <= 0.0,
+        "Pure deletion evo_delta_e must be <= 0.0, got {:?}",
+        del_msa.evo_delta_e
     );
     assert!(
         del_msa.composite_score.expect("comp") <= 0.0,
@@ -315,7 +315,7 @@ fn bug_1_7_deletion_anchor_auto_and_self_glocal() {
             .find(|e| e.construct_label == "DEL50_100")
             .expect("DEL50_100");
         assert_eq!(del.delta_e_epistatic, Some(0.0));
-        assert!(del.msa_delta_e.expect("msa") <= 0.0);
+        assert!(del.evo_delta_e.expect("evo") <= 0.0);
         assert!(del.composite_score.expect("comp") <= 0.0);
     }
 
@@ -467,7 +467,7 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.4,
             msa_total_delta_e: Some(0.2),
-            struct3d_delta_e: Some(-1.4),
+            struct3d_delta_e: Some(-1.4 * core::f32::consts::LOG2_E),
             fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty,
         }),
@@ -630,7 +630,8 @@ proptest::proptest! {
         //    without disulfide/PTM/metal/active-site locks -> DiscordantMsa3d even if composite < -1.0.
         let strong_dir_b_discordant = fitness_source == FitnessSource::PvvepDual3dEvo
             && msa_total_delta_e.is_some_and(|m| m < -1.0)
-            && struct3d_delta_e.is_some_and(|d| d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS)
+            && struct3d_delta_e
+                .is_some_and(|d| d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS)
             && !guards.breaks_3d_disulfide()
             && !guards.hits_covalent_ptm_gap()
             && !guards.hits_metal_ligand()
@@ -639,10 +640,10 @@ proptest::proptest! {
             proptest::prop_assert_eq!(cls, MutationalEffectClass::DiscordantMsa3d);
         }
 
-        // 3. Modeled 3D (>= -1.0) + composite < -1.0 + no disulfide/PTM/active-site/metal lock
+        // 3. Modeled 3D (>= DELETERIOUS_STRUCT3D_BITS) + composite < -1.0 + no disulfide/PTM/active-site/metal lock
         //    + non-3D-only + not strong Direction-B discordant -> EvolutionarilyIntolerant.
         if composite_score < -1.0
-            && struct3d_delta_e.is_some_and(|d| d >= -1.0)
+            && struct3d_delta_e.is_some_and(|d| d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS)
             && fitness_source != FitnessSource::Pvvep3dOnly
             && !guards.breaks_3d_disulfide()
             && !guards.hits_active_site()
@@ -711,9 +712,9 @@ fn bug_1_6_explicit_edits_preserve_cargo_met1_del_and_precleaved_cargo_parity() 
     let del_m21 = &res_a.entries[0];
     assert_eq!(del_m21.mutated_sites, 1);
     assert!(
-        del_m21.msa_delta_e.expect("msa") < 0.0,
+        del_m21.evo_delta_e.expect("evo") < 0.0,
         "explicit cargo Met1 deletion must not be silently erased by initiator_norm, got {:?}",
-        del_m21.msa_delta_e
+        del_m21.evo_delta_e
     );
 
     // (b) Pre-cleaved cargo lacking native Met1 (`cargo_no_m1`) wrapped in His6-TEV tag:
@@ -745,15 +746,16 @@ fn bug_1_6_explicit_edits_preserve_cargo_met1_del_and_precleaved_cargo_parity() 
         .find(|e| e.construct_label == "SUB_D22A")
         .expect("SUB_D22A");
     assert_eq!(
-        wt_b.msa_delta_e,
+        wt_b.evo_delta_e,
         Some(0.0),
         "pre-cleaved cargo WT control must not gain phantom Met1 credit"
     );
-    let (exp_indep, _) = table.site_delta_e_parts(2, Residue::A);
+    let (exp_indep, exp_epi) = table.site_delta_e_parts(2, Residue::A);
+    let exp_evo = exp_indep + exp_epi;
     assert!(
-        (sub_b.msa_delta_e.expect("sub msa") - exp_indep).abs() < 1e-4,
-        "pre-cleaved cargo substitution must match exact site_delta_e without phantom Met1 bias (got {:?}, expected {exp_indep})",
-        sub_b.msa_delta_e
+        (sub_b.evo_delta_e.expect("sub evo") - exp_evo).abs() < 1e-4,
+        "pre-cleaved cargo substitution must match exact site_delta_e without phantom Met1 bias (got {:?}, expected {exp_evo})",
+        sub_b.evo_delta_e
     );
 }
 

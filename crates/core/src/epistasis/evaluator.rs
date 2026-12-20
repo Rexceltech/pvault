@@ -1512,6 +1512,8 @@ impl HoistedClusterEpistasisTable {
             reference_accession: None,
             reference_pct_id,
             struct3d_delta_e: None,
+            evo_delta_e: (pair_id.alignment_denominator() > 0 && delta_e_total.is_finite())
+                .then_some(delta_e_total),
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -1529,6 +1531,7 @@ impl HoistedClusterEpistasisTable {
             reference_accession: None,
             reference_pct_id,
             struct3d_delta_e: None,
+            evo_delta_e: Some(0.0),
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -1596,6 +1599,7 @@ impl HoistedClusterEpistasisTable {
                 effect_class: (scan.aligned_positions > 0)
                     .then_some(MutationalEffectClass::NearlyNeutral),
                 reference_pct_id,
+                evo_delta_e: (scan.aligned_positions > 0).then_some(0.0),
                 fitness_source: (scan.aligned_positions > 0)
                     .then_some(FitnessSource::AnalyticalMsaFallback),
                 ..ConstructFitnessSummary::default()
@@ -1615,6 +1619,7 @@ impl HoistedClusterEpistasisTable {
             reference_accession: None,
             reference_pct_id,
             struct3d_delta_e: None,
+            evo_delta_e: delta_e_total.is_finite().then_some(delta_e_total),
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -2964,7 +2969,7 @@ mod wave_d2_glocal_tests {
                     let expected_epi = single.delta_e_epistatic - parent_ref_fit.delta_e_epistatic;
                     let expected_comp = expected_indep + expected_epi;
                     assert_eq!(
-                        entry.msa_delta_e.expect("msa_delta_e").to_bits(),
+                        entry.evo_delta_e.expect("evo_delta_e").to_bits(),
                         expected_indep.to_bits()
                     );
                     assert_eq!(

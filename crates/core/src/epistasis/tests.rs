@@ -1714,7 +1714,7 @@ fn test_wave3a_batch_contextual_parent_and_envelope_gate() {
     assert_eq!(
         (
             lb_tag.entries[0].composite_score,
-            lb_tag.entries[0].msa_delta_e,
+            lb_tag.entries[0].evo_delta_e,
             lb_tag.entries[0].delta_e_epistatic
         ),
         (Some(0.0), Some(0.0), Some(0.0))
@@ -1895,7 +1895,7 @@ fn test_s3a_retired_additive_pmi_zero_epistatic_delta_e_on_unobserved_lethal_mut
         .expect("windowed dms");
     assert!(dms_rep.top_single_mutants.iter().all(|m| {
         m.delta_e_epistatic == Some(0.0)
-            && m.composite_score.to_bits() == m.msa_delta_e.expect("msa").to_bits()
+            && m.composite_score.to_bits() == m.evo_delta_e.expect("evo").to_bits()
     }));
 }
 
@@ -1965,9 +1965,9 @@ fn test_s3a_non_canonical_residues_abstain_without_tyrosine_aliasing() {
             .find(|m| m.mut_aa == centroid[3].to_char())
             .expect("wt candidate");
         assert!(
-            to_wt.msa_delta_e.unwrap_or(0.0).abs() < 1e-6,
-            "mutating {non_canon:?} -> WT must have 0.0 msa_delta_e, got {:?}",
-            to_wt.msa_delta_e
+            to_wt.evo_delta_e.unwrap_or(0.0).abs() < 1e-6,
+            "mutating {non_canon:?} -> WT must have 0.0 evo_delta_e, got {:?}",
+            to_wt.evo_delta_e
         );
     }
 }
@@ -3322,7 +3322,7 @@ fn rw3_batch_kras_panel_msa_invariants() {
         let (r_wt, r_tag, r_idr) = (by("wt"), by("his6_tev_wt"), by("idr_crop_1_80"));
         assert!((r_wt.composite_score.expect("wt") - 0.0).abs() < 1e-6);
         assert!((r_tag.composite_score.expect("tag") - 0.0).abs() < 1e-6);
-        assert_eq!(r_tag.msa_delta_e, r_wt.msa_delta_e);
+        assert_eq!(r_tag.evo_delta_e, r_wt.evo_delta_e);
         assert_eq!(r_tag.delta_e_epistatic, r_wt.delta_e_epistatic);
         assert_eq!(
             r_tag.ultraconserved_violations,
@@ -3431,7 +3431,11 @@ fn audit_ki14_4state_mutational_effect_class_matrix() {
         MutationalEffectClass::Destabilizing3d
     );
     assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(0.8, Some(-1.075), false),
+        MutationalEffectClass::from_delta_e_and_struct3d(
+            0.8,
+            Some(-1.075 * core::f32::consts::LOG2_E),
+            false
+        ),
         MutationalEffectClass::Destabilizing3d
     );
     assert_eq!(
@@ -4121,7 +4125,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
     // 1. Parent with an 8-aa C-terminal overhang strictly outside the MSA centroid, WITH active
     //    `indel_3d_context: Some(...)` (`has_indel_3d == true`). Both an overhang deletion and an
     //    overhang insertion MUST abstain (`UnscoredOutsideCoverage`, `composite_score: None`,
-    //    `msa_delta_e: None`, `primary_edit: None`, non-empty `unscored_positions`).
+    //    `evo_delta_e: None`, `primary_edit: None`, non-empty `unscored_positions`).
     let parent_with_overhang = format!("{full_centroid}PPPPPPPP");
     let parent_res = extract_construct_residues_clean(&parent_with_overhang);
     let col_to_atom: Vec<Option<usize>> = (0..c_len).map(Some).collect();
@@ -4165,7 +4169,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
             "{lbl} must abstain even with indel_3d_context active: {row:?}"
         );
         assert!(row.composite_score.is_none());
-        assert!(row.msa_delta_e.is_none());
+        assert!(row.evo_delta_e.is_none());
         assert!(row.primary_edit.is_none());
         assert!(!row.unscored_positions.is_empty());
     }
@@ -4197,7 +4201,7 @@ fn rm171_r2_overhang_indels_with_indel_3d_and_terminal_insertions_abstain() -> a
             "{lbl} terminal insertion must abstain: {row:?}"
         );
         assert!(row.composite_score.is_none());
-        assert!(row.msa_delta_e.is_none());
+        assert!(row.evo_delta_e.is_none());
         assert!(row.primary_edit.is_none());
         assert!(!row.unscored_positions.is_empty());
     }

@@ -5339,9 +5339,9 @@ fn commit11_his_tev_and_sumo_tagged_wt_batch_zero_penalty_and_chains0_anchor() {
             let row = lb.iter().find(|e| e.construct_label == lbl).expect(lbl);
             assert_eq!(row.mutated_sites, 0, "{mode} {lbl}");
             assert!(
-                row.msa_delta_e.is_some_and(|v| v.abs() < 1e-4),
+                row.evo_delta_e.is_some_and(|v| v.abs() < 1e-4),
                 "{mode} {lbl} dlo={:?}",
-                row.msa_delta_e
+                row.evo_delta_e
             );
             if mode == "warm" {
                 assert_eq!(row.primary_edit.as_deref(), None, "{lbl}");

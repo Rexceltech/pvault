@@ -1775,7 +1775,7 @@ fn masked_anchor_for_cand(
 /// MSA epistatic, 3D structural, and composite axes.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ParentAnchoredAxisScores {
-    pub msa_delta_e: Option<f32>,
+    pub evo_delta_e: Option<f32>,
     pub delta_e_epistatic: Option<f32>,
     pub struct3d_delta_e: Option<f32>,
     pub composite_score: Option<f32>,
@@ -2015,7 +2015,7 @@ pub fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatch
         status: spec.status,
         mutated_sites: spec.mutated_sites,
         composite_score: None,
-        msa_delta_e: None,
+        evo_delta_e: None,
         delta_e_epistatic: None,
         struct3d_delta_e: None,
         ultraconserved_violations: spec.ultraconserved_violations,
@@ -2126,7 +2126,7 @@ pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRank
         status: BatchVariantStatus::Scored,
         mutated_sites: spec.mutated_sites,
         composite_score: verdict.composite_score,
-        msa_delta_e: spec.scores.msa_delta_e,
+        evo_delta_e: spec.scores.evo_delta_e,
         delta_e_epistatic: spec.scores.delta_e_epistatic,
         struct3d_delta_e: spec.scores.struct3d_delta_e,
         ultraconserved_violations: spec.ultraconserved_violations,
@@ -2149,7 +2149,7 @@ fn compute_parent_anchored_axis_scores(
 ) -> ParentAnchoredAxisScores {
     if diff.mutated_sites == 0 {
         return ParentAnchoredAxisScores {
-            msa_delta_e: Some(0.0),
+            evo_delta_e: Some(0.0),
             delta_e_epistatic: Some(0.0),
             struct3d_delta_e: None,
             composite_score: Some(0.0),
@@ -2158,14 +2158,19 @@ fn compute_parent_anchored_axis_scores(
     let (anc_indep, anc_epi, anc_fused) = eff_anchor.map_or((0.0, 0.0, 0.0), |a| {
         (a.pure_msa_indep, a.effective_msa_epi, a.fused_total)
     });
-    let msa_delta_e =
-        (diff.s_msa_count > 0).then(|| clean_zero_f32(cand.pure_msa_indep - anc_indep));
     let delta_e_epistatic = (diff.s_msa_count > 0)
         .then(|| clean_zero_f32((cand.effective_msa_epi - anc_epi) + potts.delta_j_bits));
+    let evo_delta_e = (diff.s_msa_count > 0).then(|| {
+        clean_zero_f32(
+            (cand.pure_msa_indep - anc_indep)
+                + (cand.effective_msa_epi - anc_epi)
+                + potts.delta_j_bits,
+        )
+    });
     let raw_comp = (cand.fused_total - anc_fused) + potts.delta_j_bits;
     let composite_score = raw_comp.is_finite().then(|| clean_zero_f32(raw_comp));
     ParentAnchoredAxisScores {
-        msa_delta_e,
+        evo_delta_e,
         delta_e_epistatic,
         struct3d_delta_e: None,
         composite_score,
@@ -2178,14 +2183,9 @@ fn classify_parent_anchored_entry_effect(
     scores: ParentAnchoredAxisScores,
     site_guards: EffectClassStructuralGuards,
 ) -> MutationalEffectClass {
-    let msa_total_delta_e = match (scores.msa_delta_e, scores.delta_e_epistatic) {
-        (Some(indep), Some(epi)) => Some(indep + epi),
-        (Some(indep), None) => Some(indep),
-        _ => None,
-    };
     MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score,
-        msa_total_delta_e,
+        msa_total_delta_e: scores.evo_delta_e,
         struct3d_delta_e: scores.struct3d_delta_e,
         fitness_source: FitnessSource::AnalyticalMsaFallback,
         guards: site_guards,
@@ -2498,7 +2498,11 @@ fn build_unanchored_or_divergent_entry(
         mutated_sites: cand.mutated_sites,
         scored_edit_count: 0,
         scores: ParentAnchoredAxisScores {
-            msa_delta_e: msa_i.is_finite().then_some(msa_i),
+            evo_delta_e: if msa_i.is_finite() && msa_e.is_finite() {
+                Some(clean_zero_f32(msa_i + msa_e))
+            } else {
+                msa_i.is_finite().then_some(msa_i)
+            },
             delta_e_epistatic: msa_e.is_finite().then_some(msa_e),
             struct3d_delta_e: None,
             composite_score: Some(comp),
@@ -2636,7 +2640,7 @@ mod batch_eval_tests {
             Some(anchor),
             no_potts,
         );
-        assert_eq!(wt_scores.msa_delta_e, Some(0.0));
+        assert_eq!(wt_scores.evo_delta_e, Some(0.0));
         assert_eq!(wt_scores.delta_e_epistatic, Some(0.0));
         assert_eq!(wt_scores.struct3d_delta_e, None);
         assert_eq!(wt_scores.composite_score, Some(0.0));
@@ -2651,7 +2655,7 @@ mod batch_eval_tests {
         };
         let scores =
             compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), no_potts);
-        assert_eq!(scores.msa_delta_e, Some(-2.25));
+        assert_eq!(scores.evo_delta_e, Some(-3.5));
         assert_eq!(scores.delta_e_epistatic, Some(-1.25));
         assert_eq!(scores.struct3d_delta_e, None);
         assert_eq!(scores.composite_score, Some(-3.5));
@@ -2662,6 +2666,7 @@ mod batch_eval_tests {
         };
         let potts_scores =
             compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), potts_contrib);
+        assert_eq!(potts_scores.evo_delta_e, Some(-5.0));
         assert_eq!(potts_scores.delta_e_epistatic, Some(-2.75));
         assert_eq!(potts_scores.composite_score, Some(-5.0));
     }
@@ -2772,7 +2777,7 @@ mod batch_eval_tests {
             mutated_sites: u16::from(label != "WT"),
             scored_edit_count: u16::from(label != "WT"),
             scores: ParentAnchoredAxisScores {
-                msa_delta_e: msa,
+                evo_delta_e: msa,
                 delta_e_epistatic: (!is_3d_only).then_some(0.0),
                 struct3d_delta_e: struct3d,
                 composite_score: Some(comp),
@@ -2804,15 +2809,16 @@ mod batch_eval_tests {
         let ss = EffectClassStructuralGuards::EMPTY.with_disulfide_break();
         let ptm = EffectClassStructuralGuards::EMPTY.with_covalent_ptm_gap();
         let none = EffectClassStructuralGuards::EMPTY;
+        let l2e = core::f32::consts::LOG2_E;
         [
-            (0, "C75A", 0.82, Some(0.82), Some(-1.075), ss, false),
-            (1, "C123S_orphan", 0.65, None, Some(-0.20), ss, true),
+            (0, "C75A", 0.82, Some(0.82), Some(-1.075 * l2e), ss, false),
+            (1, "C123S_orphan", 0.65, None, Some(-0.20 * l2e), ss, true),
             (
                 2,
                 "L40P_3d_destab",
                 -0.80,
                 Some(-0.75),
-                Some(-1.25),
+                Some(-1.25 * l2e),
                 none,
                 false,
             ),
@@ -2821,7 +2827,7 @@ mod batch_eval_tests {
                 "N239Y_discordant",
                 0.60,
                 Some(0.80),
-                Some(-1.25),
+                Some(-1.25 * l2e),
                 none,
                 false,
             ),
@@ -2830,7 +2836,7 @@ mod batch_eval_tests {
                 "M182T_safe_ben",
                 0.95,
                 Some(0.95),
-                Some(0.30),
+                Some(0.30 * l2e),
                 none,
                 false,
             ),
@@ -2840,7 +2846,7 @@ mod batch_eval_tests {
                 "A184V_safe_neut",
                 -0.35,
                 Some(-0.35),
-                Some(-0.15),
+                Some(-0.15 * l2e),
                 none,
                 false,
             ),
@@ -2851,7 +2857,7 @@ mod batch_eval_tests {
                 "S70A_evo_severe",
                 -8.50,
                 Some(-8.50),
-                Some(-0.20),
+                Some(-0.20 * l2e),
                 none,
                 false,
             ),
@@ -2860,7 +2866,7 @@ mod batch_eval_tests {
                 "V90A_mild_3d",
                 -1.10,
                 Some(-1.10),
-                Some(-1.05),
+                Some(-1.05 * l2e),
                 none,
                 false,
             ),
@@ -2944,7 +2950,7 @@ mod batch_eval_tests {
                 status: BatchVariantStatus::UnscoredOutsideCoverage,
                 mutated_sites: 1,
                 composite_score: None,
-                msa_delta_e: None,
+                evo_delta_e: None,
                 delta_e_epistatic: None,
                 struct3d_delta_e: None,
                 ultraconserved_violations: 0,
@@ -2964,7 +2970,7 @@ mod batch_eval_tests {
                 status: BatchVariantStatus::Scored,
                 mutated_sites: 1,
                 composite_score: Some(-9.5),
-                msa_delta_e: Some(-9.5),
+                evo_delta_e: Some(-9.5),
                 delta_e_epistatic: None,
                 struct3d_delta_e: None,
                 ultraconserved_violations: 1,
@@ -2984,7 +2990,7 @@ mod batch_eval_tests {
                 status: BatchVariantStatus::Scored,
                 mutated_sites: 0,
                 composite_score: Some(0.0),
-                msa_delta_e: Some(0.0),
+                evo_delta_e: Some(0.0),
                 delta_e_epistatic: None,
                 struct3d_delta_e: None,
                 ultraconserved_violations: 0,
@@ -3004,7 +3010,7 @@ mod batch_eval_tests {
                 status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
                 mutated_sites: 0,
                 composite_score: None,
-                msa_delta_e: None,
+                evo_delta_e: None,
                 delta_e_epistatic: None,
                 struct3d_delta_e: None,
                 ultraconserved_violations: 0,

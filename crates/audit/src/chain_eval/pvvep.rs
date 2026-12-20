@@ -573,12 +573,12 @@ impl PvvepProteinLandscape {
         }
 
         let all_sites_unmodeled_3d = self.has_3d() && unmodeled_3d_count == mutations.len();
-        let mut struct3d_nats = if all_sites_unmodeled_3d {
+        let mut struct3d_bits = if all_sites_unmodeled_3d {
             None
         } else {
             raw.struct3d_total_nats
                 .filter(|v| v.is_finite())
-                .map(Self::f64_to_clean_f32)
+                .map(|v| Self::f64_to_clean_f32(v * core::f64::consts::LOG2_E))
         };
         let mut delta_e_indep = Self::f64_to_clean_f32(raw.delta_e_indep_bits);
         let mut delta_e_epistatic = Self::f64_to_clean_f32(raw.delta_e_epistatic_bits);
@@ -589,7 +589,7 @@ impl PvvepProteinLandscape {
             Self::clamp_cofactor_blind_scores(
                 has_active_evo,
                 &raw,
-                &mut struct3d_nats,
+                &mut struct3d_bits,
                 &mut delta_e_indep,
                 &mut delta_e_epistatic,
                 &mut delta_e_total,
@@ -608,7 +608,7 @@ impl PvvepProteinLandscape {
                 .evo_total_bits
                 .filter(|v| v.is_finite())
                 .map(Self::f64_to_clean_f32),
-            struct3d_delta_e: struct3d_nats,
+            struct3d_delta_e: struct3d_bits,
             has_template_mismatch_abstained: false,
         })
     }
@@ -616,12 +616,12 @@ impl PvvepProteinLandscape {
     fn clamp_cofactor_blind_scores(
         has_evo: bool,
         raw: &Pvvep07DecomposedVariantScore,
-        struct3d_nats: &mut Option<f32>,
+        struct3d_bits: &mut Option<f32>,
         delta_e_indep: &mut f32,
         delta_e_epistatic: &mut f32,
         delta_e_total: &mut f32,
     ) {
-        if let Some(s3) = struct3d_nats.as_mut()
+        if let Some(s3) = struct3d_bits.as_mut()
             && *s3 > 0.0
         {
             *s3 = 0.0;
@@ -1690,6 +1690,7 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 reference_accession: inp.reference_accession.clone(),
                 reference_pct_id: 100.0,
                 struct3d_delta_e: has_3d.then_some(0.0),
+                evo_delta_e: has_evo.then_some(0.0),
                 fitness_source: Some(fitness_source),
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
@@ -1734,6 +1735,7 @@ fn score_single_construct_on_landscape(
                 reference_accession,
                 reference_pct_id: pct_id,
                 struct3d_delta_e: landscape.has_3d().then_some(0.0),
+                evo_delta_e: landscape.has_evo().then_some(0.0),
                 fitness_source: Some(landscape.fitness_source),
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
@@ -1780,6 +1782,7 @@ fn score_single_construct_on_landscape(
                     reference_accession,
                     reference_pct_id: pct_id,
                     struct3d_delta_e: scored.struct3d_delta_e,
+                    evo_delta_e: scored.evo_total_bits,
                     fitness_source: Some(landscape.fitness_source),
                     fitness_scope: None,
                     unscored_out_of_domain_positions: Vec::new(),
@@ -1808,6 +1811,7 @@ fn score_single_construct_on_landscape(
                     reference_accession,
                     reference_pct_id: pct_id,
                     struct3d_delta_e: None,
+                    evo_delta_e: landscape.has_evo().then_some(total_bits),
                     fitness_source: Some(landscape.fitness_source),
                     fitness_scope: None,
                     unscored_out_of_domain_positions: Vec::new(),
@@ -2086,6 +2090,7 @@ fn build_exact_wt_vep_3d_only_summary(
         reference_accession,
         reference_pct_id: pct_id,
         struct3d_delta_e: Some(0.0),
+        evo_delta_e: None,
         fitness_source: Some(FitnessSource::Pvvep3dOnly),
         fitness_scope: None,
         unscored_out_of_domain_positions: Vec::new(),
@@ -3061,7 +3066,7 @@ fn score_single_batch_entry(
                 mutated_sites: 0,
                 scored_edit_count: 0,
                 scores: ParentAnchoredAxisScores {
-                    msa_delta_e: landscape.has_evo().then_some(0.0),
+                    evo_delta_e: landscape.has_evo().then_some(0.0),
                     delta_e_epistatic: Some(0.0),
                     struct3d_delta_e: landscape.has_3d().then_some(0.0),
                     composite_score: Some(0.0),
@@ -3352,7 +3357,7 @@ fn score_batch_substitution_entry(
         mutated_sites: total_mutated_sites,
         scored_edit_count,
         scores: ParentAnchoredAxisScores {
-            msa_delta_e: scored.evo_indep_bits,
+            evo_delta_e: scored.evo_total_bits,
             delta_e_epistatic: Some(scored.delta_e_epistatic),
             struct3d_delta_e: scored.struct3d_delta_e,
             composite_score: Some(scored.delta_e_total),
@@ -3394,12 +3399,12 @@ fn select_batch_substitution_primary_edit(
     Option<(DisulfideBreakSite, f32)>,
 ) {
     let style = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
-        PrimaryEditSubStyle::Struct3dOnlyNats
+        PrimaryEditSubStyle::Struct3dOnlyBits
     } else {
         PrimaryEditSubStyle::Bits
     };
     let display_for = |score: &LandscapeSubScore| -> f32 {
-        if style == PrimaryEditSubStyle::Struct3dOnlyNats {
+        if style == PrimaryEditSubStyle::Struct3dOnlyBits {
             score.struct3d_delta_e.unwrap_or(score.delta_e_total)
         } else {
             score.delta_e_total
@@ -3829,7 +3834,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         mutated_sites: total_mutated_sites,
         scored_edit_count,
         scores: ParentAnchoredAxisScores {
-            msa_delta_e: landscape.has_evo().then_some(scored.total_bits),
+            evo_delta_e: landscape.has_evo().then_some(scored.total_bits),
             delta_e_epistatic: Some(scored.sub_scored.map_or(0.0, |s| s.delta_e_epistatic)),
             struct3d_delta_e: None,
             composite_score: Some(scored.total_bits),
@@ -3981,7 +3986,7 @@ fn push_pvvep_dms_site_singles(
             mut_aa: alt_res.to_char(),
             mutation_code: format!("{}{pos1_raw}{}", wt_res.to_char(), alt_res.to_char()),
             composite_score: scored.delta_e_total,
-            msa_delta_e: scored.evo_indep_bits,
+            evo_delta_e: scored.evo_total_bits,
             delta_e_epistatic: Some(scored.delta_e_epistatic),
             struct3d_delta_e: scored.struct3d_delta_e,
             ultraconserved: false,

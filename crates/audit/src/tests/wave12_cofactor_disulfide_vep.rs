@@ -90,7 +90,7 @@ fn stub_batch_entry(
         status: BatchVariantStatus::Scored,
         mutated_sites: 1,
         composite_score: Some(score),
-        msa_delta_e: Some(score),
+        evo_delta_e: Some(score),
         delta_e_epistatic: Some(0.0),
         struct3d_delta_e: None,
         ultraconserved_violations: 0,

@@ -167,10 +167,10 @@ impl EffectClassStructuralGuards {
 pub struct MutationalEffectClassInput {
     /// Authoritative composite $\Delta E$ in bits (`composite_score` / `delta_e_total`).
     pub composite_score: f32,
-    /// Pure unblended evolutionary MSA $\Delta E$ in bits (`evo_total_delta_e` or `msa_delta_e + delta_e_epistatic`),
+    /// Pure unblended evolutionary MSA $\Delta E$ in bits (`evo_delta_e`),
     /// `None` under `Pvvep3dOnly` or when no MSA-covered sites mutated.
     pub msa_total_delta_e: Option<f32>,
-    /// Raw `Struct3dTowerV3` 3D $\Delta\Delta G$ in nats (`None` when 3D did not score).
+    /// Unattenuated 3D structural pillar $\Delta E$ in calibrated bits (`log2`, `None` when 3D did not score).
     pub struct3d_delta_e: Option<f32>,
     /// Active scoring modality provenance (`PvvepEvoOnly` | `Pvvep3dOnly` | `PvvepDual3dEvo` | `AnalyticalMsaFallback`).
     pub fitness_source: FitnessSource,
@@ -237,24 +237,33 @@ impl MutationalEffectClass {
     /// Minimum evolutionary MSA $\Delta E$ (`-0.5` bits) for rigid-backbone steric-clash
     /// discordance (`Direction A`: evolution tolerates/favors the variant while rigid 3D clashes).
     pub const DISCORDANT_DIR_A_MIN_MSA_BITS: f32 = -0.5;
-    /// Catastrophic composite severity floor (`-2.0` bits) below which `struct3d < -1.0` transitions
-    /// monotonically from `DiscordantMsa3d` into `Destabilizing3d`.
+    /// Catastrophic composite severity floor (`-2.0` bits) below which `struct3d < DELETERIOUS_STRUCT3D_BITS`
+    /// transitions monotonically from `DiscordantMsa3d` into `Destabilizing3d`.
     pub const DISCORDANT_DIR_A_MIN_COMPOSITE_BITS: f32 = -2.0;
-    /// Minimum favorable apo-3D $\Delta\Delta G$ (`+0.5` nats) for Direction-B discordance when
-    /// `composite_score >= -1.0` (`msa_total < -1.0` offset by favorable 3D without locks).
-    pub const DISCORDANT_DIR_B_MIN_STRUCT3D_NATS: f32 = 0.5;
-    /// Strong stabilizing 3D $\Delta\Delta G$ (`+1.0` nats) for Direction-B discordance even when
-    /// `composite_score < -1.0` (e.g., non-catalytic stabilizing suppressor `p53 N239Y`:
-    /// `struct3d_delta_e = +1.33`, `msa_delta_e = -10.79`, `INV-W11-DISCORDANT-3D-STABILIZING-8`).
-    pub const DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS: f32 = 1.0;
+    /// Exact $\log_2$-scaled 3D structural destabilization threshold (`-1.0 * LOG2_E ≈ -1.4427` bits,
+    /// mathematically identical to the calibrated `-1.0` nat threshold for zero oracle verdict drift).
+    pub const DELETERIOUS_STRUCT3D_BITS: f32 = -core::f32::consts::LOG2_E;
+    /// Minimum favorable apo-3D $\Delta E$ (`+0.5 * LOG2_E ≈ +0.7213` bits, equivalent to `+0.5` nats)
+    /// for Direction-B discordance when `composite_score >= -1.0` (`msa_total < -1.0` offset by
+    /// favorable 3D without locks).
+    pub const DISCORDANT_DIR_B_MIN_STRUCT3D_BITS: f32 = 0.5 * core::f32::consts::LOG2_E;
+    /// Strong stabilizing 3D $\Delta E$ (`+1.0 * LOG2_E ≈ +1.4427` bits, equivalent to `+1.0` nat)
+    /// for Direction-B discordance even when `composite_score < -1.0` (e.g., non-catalytic
+    /// stabilizing suppressor `p53 N239Y`: `struct3d_delta_e ≈ +1.92` bits, `evo_delta_e = -10.79`
+    /// bits, `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+    pub const DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS: f32 = core::f32::consts::LOG2_E;
 
     /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D scoring confirms
-    /// thermodynamic fold destabilization (finite `struct3d_delta_e < -1.0` or pure `Pvvep3dOnly`),
-    /// otherwise [`Self::EvolutionarilyIntolerant`] (`INV-KI14-4STATE-EFFECT-CLASS-2`).
+    /// thermodynamic fold destabilization (finite `struct3d_delta_e < DELETERIOUS_STRUCT3D_BITS`
+    /// or pure `Pvvep3dOnly`), otherwise [`Self::EvolutionarilyIntolerant`]
+    /// (`INV-KI14-4STATE-EFFECT-CLASS-2`).
     #[inline]
     #[must_use]
     pub fn deleterious_for_struct3d(struct3d_delta_e: Option<f32>, is_3d_only: bool) -> Self {
-        if is_3d_only || struct3d_delta_e.is_some_and(|m| m.is_finite() && m < -1.0) {
+        if is_3d_only
+            || struct3d_delta_e
+                .is_some_and(|m| m.is_finite() && m < Self::DELETERIOUS_STRUCT3D_BITS)
+        {
             Self::Destabilizing3d
         } else {
             Self::EvolutionarilyIntolerant
@@ -285,10 +294,11 @@ impl MutationalEffectClass {
 
         let direction_a_discordant = is_dual
             && finite_msa.is_some_and(|m| m >= Self::DISCORDANT_DIR_A_MIN_MSA_BITS)
-            && finite_3d.is_some_and(|d| d < -1.0)
+            && finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_BITS)
             && inp.composite_score >= Self::DISCORDANT_DIR_A_MIN_COMPOSITE_BITS;
 
-        if finite_3d.is_some_and(|d| d < -1.0) && !direction_a_discordant {
+        if finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_BITS) && !direction_a_discordant
+        {
             return Self::Destabilizing3d;
         }
         if inp.guards.hits_covalent_ptm_gap() {
@@ -305,8 +315,8 @@ impl MutationalEffectClass {
                 return Self::EvolutionarilyIntolerant;
             }
             let discordant_dir_b = (inp.composite_score >= -1.0
-                && s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_NATS)
-                || s3d >= Self::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS;
+                && s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_BITS)
+                || s3d >= Self::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS;
             if discordant_dir_b {
                 return Self::DiscordantMsa3d;
             }
@@ -438,9 +448,12 @@ pub struct ConstructFitnessSummary {
     pub reference_accession: Option<String>,
     #[serde(default)]
     pub reference_pct_id: f32,
-    /// Raw `Struct3dTowerV3` 3D structural $\Delta\Delta G$ in nats; `None` when 3D scoring did not run.
+    /// Unattenuated 3D structural pillar total $\Delta E$ in calibrated bits (`log2`); `None` when 3D scoring did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub struct3d_delta_e: Option<f32>,
+    /// Unattenuated evolutionary pillar total $\Delta E$ in calibrated bits (`log2`); `None` when Evo/MSA did not score or under `Pvvep3dOnly`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evo_delta_e: Option<f32>,
     /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
@@ -465,6 +478,7 @@ impl Default for ConstructFitnessSummary {
             reference_accession: None,
             reference_pct_id: 0.0,
             struct3d_delta_e: None,
+            evo_delta_e: None,
             fitness_source: None,
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
@@ -752,15 +766,15 @@ pub struct ConstructBatchRankEntry {
     /// Authoritative scalar score used for ranking and `effect_class` (`None` iff `status != Scored`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite_score: Option<f32>,
-    /// Pure unblended independent evolutionary $\Delta E$ in bits (`None` under `Pvvep3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
+    /// Unattenuated evolutionary pillar total $\Delta E$ in calibrated bits (`log2`, `None` under `Pvvep3dOnly`, non-`Scored`, or `M > 0 && S_MSA == ∅`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub msa_delta_e: Option<f32>,
+    pub evo_delta_e: Option<f32>,
     /// Epistatic $\Delta E$ in bits (`+` = beneficial, `-` = deleterious):
-    /// pairwise `J_ij` + Hopfield cross-terms under `PVVEP07`, or analytical GEMME/Potts terms
+    /// pairwise `J_ij` + Hopfield cross-terms under `PVVEP08`, or analytical GEMME/Potts terms
     /// under `AnalyticalMsaFallback` (`None` when non-`Scored` or unmapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,
-    /// Raw `Struct3dTowerV3` 3D $\Delta\Delta G$ in nats (`None` under `PvvepEvoOnly`/`AnalyticalMsaFallback`, non-`Scored`, non-finite, or unmodeled).
+    /// Unattenuated 3D structural pillar total $\Delta E$ in calibrated bits (`log2`, `None` under `PvvepEvoOnly`/`AnalyticalMsaFallback`, non-`Scored`, non-finite, or unmodeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub struct3d_delta_e: Option<f32>,
     pub ultraconserved_violations: u16,
@@ -874,13 +888,13 @@ pub struct DmsSingleMutantEntry {
     pub mut_aa: char,
     pub mutation_code: String,
     pub composite_score: f32,
-    /// Pure unblended independent MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Pvvep3dOnly`).
+    /// Unattenuated evolutionary pillar total $\Delta E$ in calibrated bits (`log2`, `None` on 3D-only overhangs and `Pvvep3dOnly`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub msa_delta_e: Option<f32>,
+    pub evo_delta_e: Option<f32>,
     /// Pure unblended epistatic MSA $\Delta E$ in bits (`None` on 3D-only overhangs and `Pvvep3dOnly`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,
-    /// Pure unblended raw `Struct3dTowerV3` $\Delta\Delta G$ in nats when 3D is active and modeled at this site.
+    /// Unattenuated 3D structural pillar total $\Delta E$ in calibrated bits (`log2`) when 3D is active and modeled at this site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub struct3d_delta_e: Option<f32>,
     pub ultraconserved: bool,

@@ -287,10 +287,10 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::Constru
 pub enum PrimaryEditSubStyle {
     /// Standard composite / MSA bits readout: `"{ref}{pos}{cand} ({score:+.2})"`.
     Bits,
-    /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} nats)"`.
-    Overhang3dNats,
-    /// Orphan `Pvvep3dOnly` scoring: `"{ref}{pos}{cand} (3D={ddg:+.2} nats)"`.
-    Struct3dOnlyNats,
+    /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} bits)"`.
+    Overhang3dBits,
+    /// Orphan `Pvvep3dOnly` scoring: `"{ref}{pos}{cand} (3D={ddg:+.2} bits)"`.
+    Struct3dOnlyBits,
 }
 
 /// Closed indel descriptor for [`PrimaryEditCandidate::Indel`], unifying all deletion rendering
@@ -474,7 +474,7 @@ impl PrimaryEditCandidate {
                 display_score,
                 style:
                     style
-                    @ (PrimaryEditSubStyle::Overhang3dNats | PrimaryEditSubStyle::Struct3dOnlyNats),
+                    @ (PrimaryEditSubStyle::Overhang3dBits | PrimaryEditSubStyle::Struct3dOnlyBits),
                 ..
             } => Self::Substitution {
                 ref_aa,
@@ -587,13 +587,13 @@ impl PrimaryEditCandidate {
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
-                PrimaryEditSubStyle::Overhang3dNats => format!(
-                    "{}{pos}{} (3D:{display_score:+.2} nats)",
+                PrimaryEditSubStyle::Overhang3dBits => format!(
+                    "{}{pos}{} (3D:{display_score:+.2} bits)",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
-                PrimaryEditSubStyle::Struct3dOnlyNats => format!(
-                    "{}{pos}{} (3D={display_score:+.2} nats)",
+                PrimaryEditSubStyle::Struct3dOnlyBits => format!(
+                    "{}{pos}{} (3D={display_score:+.2} bits)",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),

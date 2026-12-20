@@ -505,6 +505,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             reference_accession: Some("6LU7_A".to_owned()),
             reference_pct_id: 99.7,
             struct3d_delta_e: Some(1.2),
+            evo_delta_e: Some(0.4),
             fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),

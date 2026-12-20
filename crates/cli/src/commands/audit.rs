@@ -1020,10 +1020,10 @@ fn append_batch_and_dms_audit_text(
             let rank_disp = row.rank.map_or_else(|| "-".to_owned(), |r| format!("#{r}"));
             let _ = writeln!(
                 out,
-                "    {rank_disp:<4} {:<24} score={}{class_clause} (msa={}, epistatic={}{struct3d_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
+                "    {rank_disp:<4} {:<24} score={}{class_clause} (evo={}, epistatic={}{struct3d_clause}{mass_clause}, muts={}, ultra_viol={}, primary_edit={edit_disp}{site_clause})",
                 row.construct_label,
                 fmt_opt(row.composite_score),
-                fmt_opt(row.msa_delta_e),
+                fmt_opt(row.evo_delta_e),
                 fmt_opt(row.delta_e_epistatic),
                 row.mutated_sites,
                 row.ultraconserved_violations,
@@ -1112,6 +1112,9 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
         let struct3d_clause = fit
             .struct3d_delta_e
             .map_or_else(String::new, |v| format!(", ΔE_3d = {v:+.2}"));
+        let evo_clause = fit
+            .evo_delta_e
+            .map_or_else(String::new, |v| format!(", ΔE_evo = {v:+.2}"));
         let src_clause = fit
             .fitness_source
             .map_or_else(String::new, |s| format!(", source = {}", s.as_str()));
@@ -1138,7 +1141,7 @@ fn append_chain_fitness_and_epistasis_text(out: &mut String, ch: &ChainViability
         };
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{struct3d_clause}, muts = {}, effect = {effect}{src_clause}{scope_clause}{ref_clause})",
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}{struct3d_clause}{evo_clause}, muts = {}, effect = {effect}{src_clause}{scope_clause}{ref_clause})",
             fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }
@@ -1394,11 +1397,11 @@ fn append_dms_window_text(
                 .map_or_else(String::new, |v| format!(", struct3d={v:+.3}"));
             let _ = writeln!(
                 out,
-                "      #{:<2} {:<8} score={:+.3} (msa={}, epistatic={}{struct3d_clause}, locked={})",
+                "      #{:<2} {:<8} score={:+.3} (evo={}, epistatic={}{struct3d_clause}, locked={})",
                 m.rank,
                 m.mutation_code,
                 m.composite_score,
-                fmt_opt(m.msa_delta_e),
+                fmt_opt(m.evo_delta_e),
                 fmt_opt(m.delta_e_epistatic),
                 m.ultraconserved,
             );
@@ -1777,7 +1780,7 @@ mod tests {
             status,
             mutated_sites,
             composite_score: score,
-            msa_delta_e: score,
+            evo_delta_e: score,
             delta_e_epistatic: None,
             struct3d_delta_e: None,
             ultraconserved_violations: 0,

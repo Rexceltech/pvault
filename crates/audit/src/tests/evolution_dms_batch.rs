@@ -1822,7 +1822,7 @@ fn stability_function_tradeoff_emission_matrix() {
         Some((145, 145))
     );
     assert!(
-        flat_diags[0].message.contains("+1.57 nats")
+        flat_diags[0].message.contains("+1.57 bits")
             && flat_diags[0].message.contains("Shoichet et al. 1995")
             && flat_diags[0].message.contains("Tokuriki & Tawfik 2009")
     );
@@ -1837,7 +1837,7 @@ fn stability_function_tradeoff_emission_matrix() {
                 FitnessVerdict::DeleteriousWarning,
             ),
             &fx.clade_err,
-            "+1.29 nats",
+            "+1.29 bits",
         ),
         (
             make_tradeoff_fit(
@@ -5363,8 +5363,8 @@ fn rm168_mutations_shorthand_parity_template_precedence_and_fail_closed() {
             b.composite_score.map(f32::to_bits)
         );
         assert_eq!(
-            a.msa_delta_e.map(f32::to_bits),
-            b.msa_delta_e.map(f32::to_bits)
+            a.evo_delta_e.map(f32::to_bits),
+            b.evo_delta_e.map(f32::to_bits)
         );
     }
 

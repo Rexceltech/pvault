@@ -138,7 +138,9 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
     let m1a = land.score_substitutions(&[(0, 0)]).expect("M1A score");
     assert!(m1a.delta_e_total > 0.0);
     assert_eq!(m1a.delta_e_epistatic, 0.0);
-    assert!((m1a.struct3d_delta_e.expect("3d nats") - 1.2).abs() < 1e-4);
+    assert!(
+        (m1a.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E)).abs() < 1e-3
+    );
     assert!(
         (m1a.evo_indep_bits.expect("evo bits") - (0.5 * core::f32::consts::LOG2_E)).abs() < 1e-3
     );
@@ -162,6 +164,81 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     land_3d.template_mismatch_atom_mask[1] = true;
     assert!(land_3d.score_substitutions(&[(1, 0)]).is_none());
+}
+
+#[test]
+fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
+    use pvault_core::epistasis::{
+        EffectClassStructuralGuards, FitnessSource, MutationalEffectClass,
+        MutationalEffectClassInput,
+    };
+
+    // 1. Single-construct summary carries all 3 unit-homogeneous bits fields under Dual,
+    //    omits evo_delta_e under Pvvep3dOnly, and omits struct3d_delta_e under PvvepEvoOnly.
+    let land_dual = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
+    let mut query = land_dual.ref_residues.clone();
+    query[0] = Residue::A;
+    let res_dual = score_single_construct_on_landscape(&land_dual, &query, Some("REF".to_owned()))
+        .expect("dual score");
+    assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_bits);
+    assert!(
+        (res_dual.summary.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E))
+            .abs()
+            < 1e-3
+    );
+    assert!(
+        (res_dual.summary.evo_delta_e.expect("evo bits") - (0.5 * core::f32::consts::LOG2_E)).abs()
+            < 1e-3
+    );
+
+    let land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
+    let res_3d = score_single_construct_on_landscape(&land_3d, &query, Some("REF".to_owned()))
+        .expect("3d-only score");
+    assert_eq!(res_3d.summary.evo_delta_e, None);
+    assert!(res_3d.summary.struct3d_delta_e.is_some());
+
+    let land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
+    let res_evo = score_single_construct_on_landscape(&land_evo, &query, Some("REF".to_owned()))
+        .expect("evo-only score");
+    assert!(res_evo.summary.evo_delta_e.is_some());
+    assert_eq!(res_evo.summary.struct3d_delta_e, None);
+
+    // 2. LOG2_E-scaled threshold boundary invariance (0 flips vs legacy nats cutoffs).
+    let eps = 1e-3_f32;
+    assert_eq!(
+        MutationalEffectClass::deleterious_for_struct3d(
+            Some(-core::f32::consts::LOG2_E - eps),
+            false
+        ),
+        MutationalEffectClass::Destabilizing3d
+    );
+    assert_eq!(
+        MutationalEffectClass::deleterious_for_struct3d(
+            Some(-core::f32::consts::LOG2_E + eps),
+            false
+        ),
+        MutationalEffectClass::EvolutionarilyIntolerant
+    );
+    assert_eq!(
+        MutationalEffectClass::classify(MutationalEffectClassInput {
+            composite_score: -0.4,
+            msa_total_delta_e: Some(-2.5),
+            struct3d_delta_e: Some(0.5 * core::f32::consts::LOG2_E + eps),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
+            guards: EffectClassStructuralGuards::EMPTY,
+        }),
+        MutationalEffectClass::DiscordantMsa3d
+    );
+    assert_eq!(
+        MutationalEffectClass::classify(MutationalEffectClassInput {
+            composite_score: -0.4,
+            msa_total_delta_e: Some(-2.5),
+            struct3d_delta_e: Some(0.5 * core::f32::consts::LOG2_E - eps),
+            fitness_source: FitnessSource::PvvepDual3dEvo,
+            guards: EffectClassStructuralGuards::EMPTY,
+        }),
+        MutationalEffectClass::NearlyNeutral
+    );
 }
 
 #[test]
@@ -279,10 +356,10 @@ fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
     .expect("primary edit");
     let rendered = primary.render();
     // Must blame catastrophic site 2 (D2A) rather than benign first mutation M1A, and display
-    // exact nat units (-4.00 nats), NOT bit-scaled (-5.77 nats).
+    // exact calibrated bit units (-4.0 * LOG2_E ≈ -5.77 bits).
     assert!(
-        rendered.contains("D2A") && rendered.contains("-4.00 nats"),
-        "expected D2A (-4.00 nats), got: {rendered}"
+        rendered.contains("D2A") && rendered.contains("-5.77 bits"),
+        "expected D2A (-5.77 bits), got: {rendered}"
     );
 }
 

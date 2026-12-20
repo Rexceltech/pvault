@@ -925,7 +925,7 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
     let n239y = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: -4.96,
         msa_total_delta_e: Some(-10.79),
-        struct3d_delta_e: Some(1.33),
+        struct3d_delta_e: Some(1.33 * core::f32::consts::LOG2_E),
         fitness_source: FitnessSource::PvvepDual3dEvo,
         guards: EffectClassStructuralGuards::EMPTY,
     });

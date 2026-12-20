@@ -320,6 +320,11 @@ impl MultiDomainFitnessAccumulator {
             self.summary.fitness_source,
             win_fit.fitness_source,
         );
+        let evo_acc = (self.summary.fitness_source
+            != Some(pvault_core::epistasis::FitnessSource::Pvvep3dOnly))
+        .then_some(self.msa_total_acc)
+        .flatten();
+        self.summary.evo_delta_e = evo_acc;
         if (win_fit.mutated_positions > 0
             || win_fit
                 .effect_class
@@ -989,6 +994,7 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
                 reference_accession: ref_acc,
                 reference_pct_id: 100.0,
                 struct3d_delta_e: None,
+                evo_delta_e: Some(0.0),
                 fitness_source: Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback),
                 fitness_scope: Some(fitness_scope),
                 unscored_out_of_domain_positions: Vec::new(),

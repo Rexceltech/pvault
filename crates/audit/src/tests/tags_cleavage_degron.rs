@@ -413,7 +413,7 @@ fn pass1_p1_8_tolerant_batch_empty_dna_unaligned_and_aligned_ranking() {
     let (gfp_idx, dna_idx, empty_idx) = (pos("gfp_unaligned"), pos("dna_seq"), pos("empty_first"));
     assert!(gfp_idx < dna_idx && dna_idx < empty_idx);
     assert_eq!(batch[dna_idx].mutated_sites, 0);
-    assert!(batch[dna_idx].msa_delta_e.is_none());
+    assert!(batch[dna_idx].evo_delta_e.is_none());
     assert!(batch[dna_idx].composite_score.is_none());
     assert_eq!(batch[empty_idx].mutated_sites, 0);
     assert!(batch[empty_idx].composite_score.is_none());

@@ -7,7 +7,7 @@
 //! 2. Disjoint, strictly sorted 1-based `locked_positions` & `unaligned_positions` within `span`.
 //! 3. `top_single_mutants` enforces `<= 3` entries per site and positive-only filtering.
 //! 4. Differential oracle: every sampled single mutant in `top_single_mutants` agrees within
-//!    `<= 1e-4` across ALL active axes (`composite_score`, `msa_delta_e`, `delta_e_epistatic`)
+//!    `<= 1e-4` across ALL active axes (`composite_score`, `evo_delta_e`, `delta_e_epistatic`)
 //!    with `evaluate_construct_batch_with_options`, and `delta_mass_da` matches
 //!    `monoisotopic_mass_delta_da` exactly.
 
@@ -309,7 +309,7 @@ proptest! {
                     1e-4,
                     "composite_score",
                 )?;
-                assert_opt_f32_close(dms_entry.msa_delta_e, batch_row.msa_delta_e, 1e-4, "msa_delta_e")?;
+                assert_opt_f32_close(dms_entry.evo_delta_e, batch_row.evo_delta_e, 1e-4, "evo_delta_e")?;
                 assert_opt_f32_close(
                     dms_entry.delta_e_epistatic,
                     batch_row.delta_e_epistatic,

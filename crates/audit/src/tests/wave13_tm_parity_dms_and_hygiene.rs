@@ -259,7 +259,7 @@ proptest! {
             mutated_sites: 1,
             scored_edit_count: 1,
             scores: ParentAnchoredAxisScores {
-                msa_delta_e: Some(-4.2),
+                evo_delta_e: Some(-4.2),
                 delta_e_epistatic: Some(0.0),
                 struct3d_delta_e: None,
                 composite_score: Some(-4.2),

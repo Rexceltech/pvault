@@ -136,7 +136,7 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) composite_score: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) msa_delta_e: Option<f32>,
+    pub(crate) evo_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delta_e_epistatic: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -483,7 +483,7 @@ fn build_compact_leaderboard_rows(
             ),
             status: entry.status,
             composite_score: entry.composite_score,
-            msa_delta_e: entry.msa_delta_e,
+            evo_delta_e: entry.evo_delta_e,
             delta_e_epistatic: entry.delta_e_epistatic,
             struct3d_delta_e: entry.struct3d_delta_e,
             effect_class: entry.effect_class,
@@ -1396,7 +1396,7 @@ mod tests {
                     status: BatchVariantStatus::Scored,
                     mutated_sites: 1,
                     composite_score: Some(1.25 - (idx as f32) * 0.05),
-                    msa_delta_e: Some(0.8),
+                    evo_delta_e: Some(0.8),
                     delta_e_epistatic: Some(-0.1),
                     struct3d_delta_e: Some(0.55),
                     ultraconserved_violations: 1,
@@ -1510,7 +1510,7 @@ mod tests {
                     mut_aa: 'V',
                     mutation_code: format!("A{p}V"),
                     composite_score: 2.0 - (i as f32) * 0.02,
-                    msa_delta_e: Some(1.1),
+                    evo_delta_e: Some(1.1),
                     delta_e_epistatic: Some(0.2),
                     struct3d_delta_e: Some(0.7),
                     ultraconserved: false,
@@ -1622,7 +1622,7 @@ mod tests {
                 mut_aa: 'V',
                 mutation_code: format!("A{pos}V"),
                 composite_score: score,
-                msa_delta_e: Some(score),
+                evo_delta_e: Some(score),
                 delta_e_epistatic: Some(0.0),
                 struct3d_delta_e: Some(score * 0.5),
                 ultraconserved: false,

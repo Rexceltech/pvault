@@ -1181,13 +1181,14 @@ fn format_deleterious_fitness_message(
     };
     let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
         format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
-    } else if let Some(struct3d_de) = summary
-        .struct3d_delta_e
-        .filter(|m| m.is_finite() && *m < -1.0)
-    {
+    } else if let Some(struct3d_de) = summary.struct3d_delta_e.filter(|m| {
+        m.is_finite()
+            && *m < pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
+    }) {
         format!(
-            "ΔE = {:+.2}, 3D structural log-odds (ΔE_3D = {struct3d_de:+.2} nats) < -1.00",
-            summary.delta_e_total
+            "ΔE = {:+.2}, 3D structural log-odds (ΔE_3D = {struct3d_de:+.2} bits) < {:.2}",
+            summary.delta_e_total,
+            pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
         )
     } else {
         format!(
@@ -1602,7 +1603,7 @@ mod unit_tests {
             .expect("STABILITY_FUNCTION_TRADEOFF observation");
         assert!(
             obs.message
-                .contains("3D structural log-odds ΔE_3D = +1.57 nats")
+                .contains("3D structural log-odds ΔE_3D = +1.57 bits")
                 && !obs.message.contains("3D ΔΔG"),
             "unexpected tradeoff message: {}",
             obs.message
@@ -1633,7 +1634,7 @@ mod unit_tests {
             .expect("destabilizing fitness observation");
         assert!(
             obs2.message
-                .contains("3D structural log-odds (ΔE_3D = -1.85 nats) < -1.00")
+                .contains("3D structural log-odds (ΔE_3D = -1.85 bits) < -1.44")
                 && !obs2.message.contains("3D ΔΔG"),
             "unexpected destabilizing message: {}",
             obs2.message
