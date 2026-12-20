@@ -5,7 +5,7 @@ use super::common::{build_sample_stockholm, unwrap_rpc_tool_payload};
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::pdb_ingest::parse_inline_structure_chains;
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
 use pvault_mcp::protocol::McpTransportKind;
 use pvault_mcp::{JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, McpServer};
@@ -137,7 +137,7 @@ fn build_mcp_fixture(
 
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
     let vep_path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
     std::fs::write(&vep_path, buf.as_bytes()).expect("write pvvep");
     let vep = Arc::new(MappedPvvepModel::open(&vep_path).expect("open pvvep"));

@@ -1,5 +1,5 @@
 //! CLI handler for `pvault score-dms`: dual-mode zero-shot DMS & Clinical variant scoring
-//! (`standalone` `.a2m`+`.pdb` vs `vault` live `.pvault`+`.p3d`) powered by `PVVEP07` / `PVVEP01`
+//! (`standalone` `.a2m`+`.pdb` vs `vault` live `.pvault`+`.p3d`) powered by `PVVEP08`
 //! with fail-closed model auto-discovery (`--vep-model`, `PVAULT_VEP_MODEL`, or `<vault_dir>/models/`).
 
 use crate::{CliModelOverrides, ScoreDmsArgs};
@@ -192,13 +192,13 @@ pub(crate) fn resolve_score_dms_full_preflight_with_env(
         .ok_or_else(|| anyhow::anyhow!("PVVEP model resolved empty under FailClosed policy"))?;
     if vep_modality.is_force_msa_only() && !vep_model.has_evo() {
         anyhow::bail!(
-            "--msa-only cannot be used with PVVEP07 model '{}' because it contains no EvoTower weights",
+            "--msa-only cannot be used with PVVEP08 model '{}' because it contains no EvoTower weights",
             vep_model.source_path().display()
         );
     }
     if vep_modality.is_force_3d_only() && !vep_model.has_struct3d() {
         anyhow::bail!(
-            "--3d-only cannot be used with PVVEP07 model '{}' because it contains no Struct3dTower weights",
+            "--3d-only cannot be used with PVVEP08 model '{}' because it contains no Struct3dTower weights",
             vep_model.source_path().display()
         );
     }
@@ -262,7 +262,7 @@ fn open_dms_vault_bundle(
     );
 
     let model = pre.vep_bundle.model.ok_or_else(|| {
-        anyhow::anyhow!("score-dms requires a validated PVVEP07 / PVVEP01 model (fail-closed)")
+        anyhow::anyhow!("score-dms requires a validated PVVEP08 model (fail-closed)")
     })?;
     let backend = DmsScoringBackend::NeuralPvvep {
         model,

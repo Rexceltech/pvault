@@ -1,34 +1,31 @@
-//! `PVVEP01` Multimodal Neural DMS & Clinical Variant Scoring Driver (`pvault_query::dms_scoring::vep`).
+//! `PVVEP08` Multimodal Neural DMS & Clinical Variant Scoring Driver (`pvault_query::dms_scoring::vep`).
 //!
-//! Executes pure-Rust zero-copy `PVVEP01` inference across all 4 benchmark tracks (`dms-subs`,
-//! `dms-indels`, `clinical-subs`, `clinical-indels`) in both `--mode standalone` and `--mode vault`,
-//! enforcing:
-//! - Strict modality isolation and `--msa-only` 0-3D execution,
+//! Executes pure-Rust zero-copy `PVVEP08` inference (`Struct3dTowerV4` + `EvoTowerV6` +
+//! `UnifiedMdi` indels) across all 4 benchmark tracks (`dms-subs`, `dms-indels`, `clinical-subs`,
+//! `clinical-indels`) in both `--mode standalone` and `--mode vault`, enforcing:
+//! - Strict modality isolation and `--msa-only` / `--3d-only` execution,
 //! - Deterministic zero-modality fallback (`BLOSUM62` / `-|len(mut) - len(wt)|`) with explicit
-//!   `fallback_variants` accounting (never evaluating a sequence-blind neural pass),
+//!   `fallback_variants` accounting (never evaluating a sequence-blind neural pass).
+//!
 //! ## Score Unit Transparency (`score-dms` vs. `pvault audit`)
-//! * **`score-dms` (`PVVEP07` dual-tower)**: emits cross-gene unit-RMS standardized scores
+//! * **`score-dms` (`PVVEP08` dual-tower)**: emits cross-gene unit-RMS standardized scores
 //!   ([`VepScoreUnit::CrossGeneUnitRmsZ`]) for direct Spearman/AUROC ranking across `ProteinGym` and
 //!   `ClinVar` cohorts.
-//! * **`score-dms` (`PVVEP01` legacy Potts)**: emits Potts log-energy differences in nats
-//!   ([`VepScoreUnit::LegacyPottsNats`]).
 //! * **`pvault audit` (`ConstructFitnessSummary::delta_e_total`)**: converts the exact same
 //!   underlying tower outputs into calibrated log-odds bits ([`VepScoreUnit::CalibratedLogOddsBits`])
-//!   via the exact affine map `audit_bits = score_dms_z * fused.scale_bits()` (`PVVEP07`) or
-//!   `audit_bits = score_dms_nats * std::f64::consts::LOG2_E` (`PVVEP01`), guaranteeing identical
-//!   within-protein variant ordering (zero silent unit divergence).
+//!   via the exact affine map `audit_bits = score_dms_z * fused.sigma_fused_nats() * LOG2_E`,
+//!   guaranteeing identical within-protein variant ordering (zero silent unit divergence).
 
 use super::scorers::{
     build_giant_indel_windows, find_indel_edit_span, parse_csv_line, parse_mutant_spec,
     seq_str_to_residues, slice_variant_to_window, write_score_csv_row,
 };
 use super::vep_features::{
-    EvoV5FeatureBundle, OwnedAnalyticalIndel3d, OwnedPvvepPhyloMsa, OwnedPvvepStruct3d,
-    OwnedVepAnalyticalMsa, ResolvedVepBackbone, StandaloneEvoV5MsaSpec, VepPhyloMsaScratch,
-    build_vep_struct_3d_and_indel_from_backbone, build_vep_struct_3d_from_backbone,
-    extract_standalone_a2m_phylo_msa_for_vep_with_analytical, extract_standalone_evo_v5_features,
-    extract_vault_evo_v5_features, extract_vault_phylo_msa_for_vep_with_analytical,
-    resolve_giant_vep_assay_3d, resolve_giant_vep_assay_3d_with_indel, resolve_vep_assay_backbone,
+    EvoV5FeatureBundle, OwnedAnalyticalIndel3d, OwnedPvvepStruct3d, ResolvedVepBackbone,
+    StandaloneEvoV5MsaSpec, VepPhyloMsaScratch, build_vep_struct_3d_and_indel_from_backbone,
+    build_vep_struct_3d_from_backbone, extract_standalone_evo_v5_features,
+    extract_vault_evo_v5_features, resolve_giant_vep_assay_3d,
+    resolve_giant_vep_assay_3d_with_indel, resolve_vep_assay_backbone,
 };
 use super::{
     AssayScoringDiag, DmsScoreConfig, DmsScoringMode, DmsVaultBundle, ManifestEntry,
@@ -36,16 +33,11 @@ use super::{
 };
 use crate::service::MappedPvvepModel;
 use pvault_core::biophysics::pvvep::{
-    MAX_VEP_SEQ_LEN, Pvvep07FusedOutput, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep08FusedOutput,
-    Pvvep08WeightsView, PvvepAnyWeightsView, PvvepModalityRegime, PvvepPottsOutput,
-    PvvepProteinInput, PvvepScratch, fuse_pvvep07_towers, fuse_pvvep08_towers, infer_pvvep,
-    resolve_pvvep_regime, run_pvvep07_evo_forward, run_pvvep07_struct3d_forward,
-    run_pvvep08_evo_forward, run_pvvep08_struct3d_forward, score_indel_edit,
-    score_multi_mutant_delta_e, score_pvvep07_indel_edit_span_unified_mdi_with_3d,
-    score_pvvep07_multi_mutant, score_pvvep07_single_mutant,
-    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d, score_single_mutant_delta_e,
+    MAX_VEP_SEQ_LEN, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep08FusedOutput, Pvvep08WeightsView,
+    fuse_pvvep08_towers, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
 };
-use pvault_core::epistasis::{Indel3dBundle, score_analytical_indel_edit_bits};
+use pvault_core::epistasis::Indel3dBundle;
 use pvault_core::types::Residue;
 use rayon::prelude::*;
 use std::fs::File;
@@ -57,14 +49,11 @@ use std::path::Path;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum VepScoreUnit {
-    /// `PVVEP07` `score-dms` cross-gene unit-RMS standardized score (`z`; convert to `pvault audit`
-    /// bits via `z * fused.scale_bits()`).
+    /// `PVVEP08` `score-dms` cross-gene unit-RMS standardized score (`z`; convert to `pvault audit`
+    /// bits via `z * fused.sigma_fused_nats() * LOG2_E`).
     CrossGeneUnitRmsZ = 1,
-    /// Legacy `PVVEP01` Potts `score-dms` score in natural log units (`nats`; convert to `pvault
-    /// audit` bits via `nats * LOG2_E`).
-    LegacyPottsNats = 2,
     /// `pvault audit` calibrated log-odds mutational fitness units (`bits`, `delta_e_total`).
-    CalibratedLogOddsBits = 3,
+    CalibratedLogOddsBits = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<VepScoreUnit>() == 1);
@@ -74,59 +63,17 @@ impl VepScoreUnit {
     /// Returns the explicit unit emitted by `score-dms` for `model`.
     #[inline]
     #[must_use]
-    pub fn for_score_dms_model(model: &MappedPvvepModel) -> Self {
-        if model.is_v7() || model.is_v8() {
-            Self::CrossGeneUnitRmsZ
-        } else {
-            Self::LegacyPottsNats
-        }
+    pub const fn for_score_dms_model(_model: &MappedPvvepModel) -> Self {
+        Self::CrossGeneUnitRmsZ
     }
 
     /// Converts a `score-dms` raw score into exact `pvault audit` calibrated log-odds bits.
     #[inline]
     #[must_use]
-    pub fn to_audit_calibrated_bits(self, raw_score: f64, pvvep07_scale_bits: f64) -> f64 {
+    pub fn to_audit_calibrated_bits(self, raw_score: f64, scale_bits: f64) -> f64 {
         match self {
-            Self::CrossGeneUnitRmsZ => raw_score * pvvep07_scale_bits,
-            Self::LegacyPottsNats => raw_score * core::f64::consts::LOG2_E,
+            Self::CrossGeneUnitRmsZ => raw_score * scale_bits,
             Self::CalibratedLogOddsBits => raw_score,
-        }
-    }
-}
-
-/// Fixed power-of-two scale factor converting canonical analytical indel bits (`LN_2 * bits`)
-/// into legacy `PVVEP01` Potts nat units (`INV-VEP-INDEL-HYBRID-1`).
-pub const VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT: f64 = 2.0;
-
-/// Per-worker reusable inference scratch bundle covering both `PVVEP01` and `PVVEP07`.
-struct VepModelScratch {
-    v1: PvvepScratch,
-    v5: Pvvep07Scratch,
-}
-
-impl VepModelScratch {
-    fn new() -> Self {
-        Self {
-            v1: PvvepScratch::new(),
-            v5: Pvvep07Scratch::new(),
-        }
-    }
-}
-
-/// Closed 3-variant per-window neural output unifying `PVVEP01`, `PVVEP07`, and `PVVEP08` scoring.
-enum WindowNeuralOutput {
-    V1(Box<PvvepPottsOutput>),
-    V7(Box<Pvvep07FusedOutput>),
-    V8(Box<Pvvep08FusedOutput>),
-}
-
-impl WindowNeuralOutput {
-    #[inline]
-    fn seq_len(&self) -> usize {
-        match self {
-            Self::V1(p) => p.seq_len,
-            Self::V7(f) => f.seq_len,
-            Self::V8(f) => f.seq_len,
         }
     }
 }
@@ -167,19 +114,12 @@ impl VepTaskMode {
 
     #[inline]
     #[must_use]
-    const fn hoist_v1_analytical(self, model: &MappedPvvepModel) -> bool {
-        self.is_indel() && !(model.is_v7() || model.is_v8())
-    }
-
-    #[inline]
-    #[must_use]
     const fn hoist_3d_indel(self, model: &MappedPvvepModel) -> bool {
-        self.is_indel()
-            && (!(model.is_v7() || model.is_v8()) || model.fusion_indel_phys3d_alpha() > 0.0)
+        self.is_indel() && model.fusion_indel_phys3d_alpha() > 0.0
     }
 }
 
-/// Borrowed execution context shared across per-window `PVVEP01` / `PVVEP07` MSA resolution and inference.
+/// Borrowed execution context shared across per-window `PVVEP08` MSA resolution and inference.
 #[derive(Copy, Clone)]
 struct VepRunContext<'a> {
     cfg: &'a DmsScoreConfig,
@@ -191,15 +131,13 @@ struct VepRunContext<'a> {
     task: VepTaskMode,
 }
 
-/// Borrowed per-window Potts + optional analytical indel evaluation context.
+/// Borrowed per-window `PVVEP08` + optional 3D structural indel evaluation context.
 #[derive(Copy, Clone)]
 struct VepIndelEvalCtx<'a> {
-    output: &'a WindowNeuralOutput,
+    output: &'a Pvvep08FusedOutput,
     wt_aa: &'a [u8],
-    single_de: &'a [[f32; 20]],
     wt_str: &'a str,
     wt_residues: &'a [Residue],
-    analytical_msa: Option<&'a OwnedVepAnalyticalMsa>,
     analytical_3d: Option<&'a Indel3dBundle<'a>>,
 }
 
@@ -209,15 +147,14 @@ struct ParsedSubRow {
     parsed: Option<(Vec<(usize, u8)>, f64)>,
 }
 
-/// Output of a single `PVVEP01` / `PVVEP07` window forward pass.
+/// Output of a single `PVVEP08` window forward pass.
 struct WindowPottsResult {
     wt_aa: Vec<u8>,
-    output: WindowNeuralOutput,
+    output: Box<Pvvep08FusedOutput>,
     single_de: Vec<[f32; 20]>,
     used_msa: bool,
     used_3d: bool,
     neff: f32,
-    analytical_msa: Option<OwnedVepAnalyticalMsa>,
     analytical_3d: Option<OwnedAnalyticalIndel3d>,
 }
 
@@ -292,59 +229,14 @@ fn read_substitution_rows(in_csv: &Path, wt: &[Residue]) -> anyhow::Result<Vec<P
     Ok(rows)
 }
 
-fn resolve_window_msa(
-    ctx: VepRunContext<'_>,
-    span: VepWindowSpan,
-    anchor_cid: Option<pvault_core::types::P3dChainId>,
-    msa_scratch: &mut VepPhyloMsaScratch,
-) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let hoist_analytical = ctx.task.hoist_v1_analytical(ctx.model);
-    match ctx.cfg.mode {
-        DmsScoringMode::Standalone => ctx.cfg.msa_dir.as_deref().and_then(|d| {
-            let win_override = if span.start == 0 && span.end == ctx.wt.len() {
-                None
-            } else {
-                Some((span.start, span.end))
-            };
-            extract_standalone_a2m_phylo_msa_for_vep_with_analytical(
-                d,
-                ctx.entry,
-                ctx.wt,
-                win_override,
-                hoist_analytical,
-                msa_scratch,
-            )
-        }),
-        DmsScoringMode::Vault => {
-            let win_wt = &ctx.wt[span.start..span.end];
-            let full_len = span.start == 0 && span.end == ctx.wt.len();
-            extract_vault_phylo_msa_for_vep_with_analytical(
-                win_wt,
-                full_len
-                    .then_some(ctx.entry.uniprot_id.as_deref())
-                    .flatten(),
-                full_len.then_some(anchor_cid).flatten(),
-                ctx.vaults,
-                hoist_analytical,
-                msa_scratch,
-            )
-        }
-    }
-}
-
 fn resolve_window_msa_v5(
     ctx: VepRunContext<'_>,
     span: VepWindowSpan,
     msa_scratch: &mut VepPhyloMsaScratch,
-) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
-    // `PVVEP07` unconditionally executes `UnifiedMdi` and never consumes bolt-on `OwnedVepAnalyticalMsa`.
-    let hoist_analytical = false;
+) -> Option<EvoV5FeatureBundle> {
     // Pass `boltz_wt_gamma0 = 0.0` into live MSA extraction so `kernel_v2.rs` applies
     // `header.boltz_wt_gamma0` post-hoc on the `f16`-rounded `b4`/`b16` tracks (exact Stage 1
     // Python <-> Live Rust parity for both `gamma0 = 0.0` and `gamma0 > 0.0`).
-    // Single-pass hoisting computes `prod_gemme_delta_e` AND optional `RowCsr` Durbin
-    // analytical indel profiles over the exact same fetched `<= 2,048`-row pool with zero
-    // duplicate disk reads or vault queries (`INV-V50-FUSION-3`).
     match ctx.cfg.mode {
         DmsScoringMode::Standalone => {
             let msa_dir = ctx.cfg.msa_dir.as_deref()?;
@@ -364,35 +256,12 @@ fn resolve_window_msa_v5(
                 ctx.wt,
                 win_override,
                 0.0_f32,
-                hoist_analytical,
                 msa_scratch.mi_scratch_mut(),
             )
         }
         DmsScoringMode::Vault => {
             let win_wt = &ctx.wt[span.start..span.end];
-            extract_vault_evo_v5_features(
-                win_wt,
-                ctx.vaults,
-                0.0_f32,
-                hoist_analytical,
-                msa_scratch.mi_scratch_mut(),
-            )
-        }
-    }
-}
-
-/// Wire-version-dispatched window MSA payload (`PVVEP01` 3-shell vs `PVVEP07` 5-shell `EvoV5`).
-enum WindowResolvedMsa {
-    V1(Box<OwnedPvvepPhyloMsa>),
-    V7(Box<EvoV5FeatureBundle>),
-}
-
-impl WindowResolvedMsa {
-    #[inline]
-    fn n_eff_full(&self) -> f32 {
-        match self {
-            Self::V1(m) => m.n_eff_full,
-            Self::V7(b) => b.n_eff_full,
+            extract_vault_evo_v5_features(win_wt, ctx.vaults, 0.0_f32, msa_scratch.mi_scratch_mut())
         }
     }
 }
@@ -404,144 +273,19 @@ enum WindowStruct3dSource<'a> {
     NormalBackbone(Option<&'a ResolvedVepBackbone>),
     GiantPreprojected {
         struct_3d: Option<Box<OwnedPvvepStruct3d>>,
-        p3d_chain_id: Option<pvault_core::types::P3dChainId>,
     },
 }
 
-type WindowInferenceTuple = (WindowNeuralOutput, Vec<[f32; 20]>, bool, bool);
+type WindowInferenceTuple = (Box<Pvvep08FusedOutput>, Vec<[f32; 20]>, bool, bool);
 
 #[derive(Copy, Clone)]
 struct WindowPreparedInputs<'a> {
     span: VepWindowSpan,
     struct_3d: Option<&'a OwnedPvvepStruct3d>,
-    phylo_msa: Option<&'a OwnedPvvepPhyloMsa>,
     evo_v5: Option<&'a EvoV5FeatureBundle>,
     has_3d: bool,
     has_msa: bool,
     wt_aa: &'a [u8],
-}
-
-fn run_window_pvvep_v1(
-    ctx: VepRunContext<'_>,
-    v1_view: &pvault_core::biophysics::pvvep::PvvepWeightsView<'_>,
-    prep: WindowPreparedInputs<'_>,
-    scratch: &mut PvvepScratch,
-) -> anyhow::Result<WindowInferenceTuple> {
-    let win_len = prep.span.end - prep.span.start;
-    let regime = match ctx.modality {
-        VepModalityPolicy::ForceMsaOnly => PvvepModalityRegime::MsaOnly,
-        VepModalityPolicy::Force3dOnly => PvvepModalityRegime::Struct3dOnly,
-        VepModalityPolicy::Auto => resolve_pvvep_regime(prep.has_3d, prep.has_msa, None),
-    };
-    let s3d_input = prep.struct_3d.map(OwnedPvvepStruct3d::as_input);
-    let msa_input = prep.phylo_msa.map(OwnedPvvepPhyloMsa::as_input);
-    let input = PvvepProteinInput {
-        seq_len: win_len,
-        crop_start: prep.span.start,
-        orig_len: ctx.wt.len(),
-        struct_3d: if regime.uses_3d() { s3d_input } else { None },
-        phylo_msa: if regime.uses_msa() { msa_input } else { None },
-        regime_override: Some(regime),
-    };
-    let potts = infer_pvvep(v1_view, &input, scratch).map_err(|err| {
-        anyhow::anyhow!("PVVEP01 inference failed for '{}': {err}", ctx.entry.dms_id)
-    })?;
-    scratch.release_oversized(win_len);
-    let single_de = score_single_mutant_delta_e(&potts, prep.wt_aa);
-    let used_msa = regime.uses_msa() && prep.has_msa;
-    let used_3d = regime.uses_3d() && prep.has_3d;
-    Ok((
-        WindowNeuralOutput::V1(Box::new(potts)),
-        single_de,
-        used_msa,
-        used_3d,
-    ))
-}
-
-fn run_window_pvvep_v5(
-    ctx: VepRunContext<'_>,
-    v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
-    prep: WindowPreparedInputs<'_>,
-    scratch: &mut Pvvep07Scratch,
-) -> anyhow::Result<Option<WindowInferenceTuple>> {
-    let win_len = prep.span.end - prep.span.start;
-    let v5_cfg = v5_view.config();
-    let run_3d = match ctx.modality {
-        VepModalityPolicy::ForceMsaOnly => false,
-        VepModalityPolicy::Force3dOnly | VepModalityPolicy::Auto => {
-            v5_cfg.has_struct3d() && prep.has_3d
-        }
-    };
-    let run_evo = match ctx.modality {
-        VepModalityPolicy::Force3dOnly => false,
-        VepModalityPolicy::ForceMsaOnly | VepModalityPolicy::Auto => {
-            v5_cfg.has_evo() && prep.has_msa
-        }
-    };
-    if !run_3d && !run_evo {
-        return Ok(None);
-    }
-
-    let s3d_input = run_3d
-        .then(|| prep.struct_3d.map(OwnedPvvepStruct3d::as_input))
-        .flatten();
-    let s3d_extra = run_3d
-        .then(|| prep.struct_3d.map(OwnedPvvepStruct3d::as_v5_extra))
-        .flatten();
-    let evo_input = run_evo
-        .then(|| prep.evo_v5.map(EvoV5FeatureBundle::as_v5_input))
-        .flatten();
-
-    let input = Pvvep07ProteinInput {
-        seq_len: win_len,
-        crop_start: prep.span.start,
-        orig_len: ctx.wt.len(),
-        struct_3d: s3d_input,
-        struct_3d_extra: s3d_extra,
-        evo_msa: evo_input,
-        regime_override: None,
-    };
-
-    let s3d_out = if run_3d {
-        Some(
-            run_pvvep07_struct3d_forward(v5_view, &input, scratch).map_err(|err| {
-                anyhow::anyhow!(
-                    "PVVEP07 Struct3dTowerV3 inference failed for '{}': {err}",
-                    ctx.entry.dms_id
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let evo_out = if run_evo {
-        Some(
-            run_pvvep07_evo_forward(v5_view, &input, Some(prep.wt_aa), scratch).map_err(|err| {
-                anyhow::anyhow!(
-                    "PVVEP07 EvoTowerV4 inference failed for '{}': {err}",
-                    ctx.entry.dms_id
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let fused = fuse_pvvep07_towers(s3d_out, evo_out, prep.wt_aa, &input, v5_cfg.fusion).map_err(
-        |err| {
-            anyhow::anyhow!(
-                "PVVEP07 dual-tower fusion failed for '{}': {err}",
-                ctx.entry.dms_id
-            )
-        },
-    )?;
-    scratch.release_oversized(win_len);
-    let single_de = score_pvvep07_single_mutant(&fused).to_vec();
-    Ok(Some((
-        WindowNeuralOutput::V7(Box::new(fused)),
-        single_de,
-        run_evo,
-        run_3d,
-    )))
 }
 
 #[expect(
@@ -631,47 +375,32 @@ fn run_window_pvvep_v8(
         .iter()
         .map(|row| core::array::from_fn(|a| (row[a] * inv_sigma) as f32))
         .collect();
-    Ok(Some((
-        WindowNeuralOutput::V8(Box::new(fused)),
-        single_de,
-        run_evo,
-        run_3d,
-    )))
+    Ok(Some((Box::new(fused), single_de, run_evo, run_3d)))
 }
 
 fn resolve_window_struct_3d(
     ctx: VepRunContext<'_>,
     win_wt: &[Residue],
     struct_source: WindowStruct3dSource<'_>,
-) -> (
-    Option<OwnedPvvepStruct3d>,
-    Option<pvault_core::types::P3dChainId>,
-    Option<OwnedAnalyticalIndel3d>,
-) {
+) -> (Option<OwnedPvvepStruct3d>, Option<OwnedAnalyticalIndel3d>) {
     if ctx.modality.is_force_msa_only() || !ctx.model.has_struct3d() {
-        return (None, None, None);
+        return (None, None);
     }
     match struct_source {
         WindowStruct3dSource::NormalBackbone(bb_opt) => {
-            let anchor_cid = bb_opt.and_then(|bb| bb.p3d_chain_id);
             let hoist_3d_indel = ctx.task.hoist_3d_indel(ctx.model);
             if hoist_3d_indel {
-                let (s3d, a3d) = bb_opt
+                bb_opt
                     .and_then(|bb| build_vep_struct_3d_and_indel_from_backbone(win_wt, bb))
-                    .map_or((None, None), |(s, a)| (Some(s), Some(a)));
-                (s3d, anchor_cid, a3d)
+                    .map_or((None, None), |(s, a)| (Some(s), Some(a)))
             } else {
                 (
                     bb_opt.and_then(|bb| build_vep_struct_3d_from_backbone(win_wt, bb)),
-                    anchor_cid,
                     None,
                 )
             }
         }
-        WindowStruct3dSource::GiantPreprojected {
-            struct_3d,
-            p3d_chain_id,
-        } => (struct_3d.map(|b| *b), p3d_chain_id, None),
+        WindowStruct3dSource::GiantPreprojected { struct_3d } => (struct_3d.map(|b| *b), None),
     }
 }
 
@@ -680,7 +409,7 @@ fn run_window_pvvep(
     span: VepWindowSpan,
     struct_source: WindowStruct3dSource<'_>,
     msa_scratch: &mut VepPhyloMsaScratch,
-    vep_scratch: &mut VepModelScratch,
+    vep_scratch: &mut Pvvep07Scratch,
 ) -> anyhow::Result<Option<WindowPottsResult>> {
     let win_wt = &ctx.wt[span.start..span.end];
     let win_len = win_wt.len();
@@ -688,19 +417,12 @@ fn run_window_pvvep(
         return Ok(None);
     }
 
-    let (struct_3d, anchor_cid, analytical_3d) =
-        resolve_window_struct_3d(ctx, win_wt, struct_source);
+    let (struct_3d, analytical_3d) = resolve_window_struct_3d(ctx, win_wt, struct_source);
     let skip_msa = ctx.modality.is_force_3d_only() || !ctx.model.has_evo();
-    let (resolved_msa, analytical_msa) = if skip_msa {
-        (None, None)
-    } else if ctx.model.is_v7() || ctx.model.is_v8() {
-        resolve_window_msa_v5(ctx, span, msa_scratch).map_or((None, None), |(b, a)| {
-            (Some(WindowResolvedMsa::V7(Box::new(b))), a)
-        })
+    let resolved_msa = if skip_msa {
+        None
     } else {
-        resolve_window_msa(ctx, span, anchor_cid, msa_scratch).map_or((None, None), |(m, a)| {
-            (Some(WindowResolvedMsa::V1(Box::new(m))), a)
-        })
+        resolve_window_msa_v5(ctx, span, msa_scratch)
     };
 
     let has_3d = struct_3d
@@ -708,7 +430,7 @@ fn run_window_pvvep(
         .is_some_and(|s| s.coord_mask.iter().any(|&m| m));
     let has_msa = resolved_msa
         .as_ref()
-        .is_some_and(|m| m.n_eff_full().is_finite() && m.n_eff_full() > 0.0_f32);
+        .is_some_and(|m| m.n_eff_full.is_finite() && m.n_eff_full > 0.0_f32);
 
     // Zero-modality fail-safe: NEVER run a sequence-blind neural pass.
     let modality_ready = match ctx.modality {
@@ -721,47 +443,27 @@ fn run_window_pvvep(
     }
 
     let wt_aa = residues_to_aa_u8(win_wt);
-    let (phylo_msa_ref, evo_v5_ref) = match resolved_msa.as_ref() {
-        Some(WindowResolvedMsa::V1(m)) => (Some(m.as_ref()), None),
-        Some(WindowResolvedMsa::V7(b)) => (None, Some(b.as_ref())),
-        None => (None, None),
-    };
     let prep = WindowPreparedInputs {
         span,
         struct_3d: struct_3d.as_ref(),
-        phylo_msa: phylo_msa_ref,
-        evo_v5: evo_v5_ref,
+        evo_v5: resolved_msa.as_ref(),
         has_3d,
         has_msa,
         wt_aa: &wt_aa,
     };
-    let view = ctx
+    let v8_view = ctx
         .model
         .view()
-        .map_err(|err| anyhow::anyhow!("PVVEP view construction failed: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("PVVEP08 view construction failed: {err}"))?;
 
-    let (output, single_de, used_msa, used_3d) = match view {
-        PvvepAnyWeightsView::V1(v1_view) => {
-            run_window_pvvep_v1(ctx, &v1_view, prep, &mut vep_scratch.v1)?
-        }
-        PvvepAnyWeightsView::V7(v5_view) => {
-            let Some(tuple) = run_window_pvvep_v5(ctx, &v5_view, prep, &mut vep_scratch.v5)? else {
-                return Ok(None);
-            };
-            tuple
-        }
-        PvvepAnyWeightsView::V8(v8_view) => {
-            let Some(tuple) = run_window_pvvep_v8(ctx, &v8_view, prep, &mut vep_scratch.v5)? else {
-                return Ok(None);
-            };
-            tuple
-        }
+    let Some((output, single_de, used_msa, used_3d)) =
+        run_window_pvvep_v8(ctx, &v8_view, prep, vep_scratch)?
+    else {
+        return Ok(None);
     };
 
     let neff = if used_msa {
-        resolved_msa
-            .as_ref()
-            .map_or(0.0, WindowResolvedMsa::n_eff_full)
+        resolved_msa.as_ref().map_or(0.0, |m| m.n_eff_full)
     } else {
         0.0
     };
@@ -772,7 +474,6 @@ fn run_window_pvvep(
         used_msa,
         used_3d,
         neff,
-        analytical_msa: if used_msa { analytical_msa } else { None },
         analytical_3d: if used_3d { analytical_3d } else { None },
     }))
 }
@@ -790,17 +491,7 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
         let (p, aa) = local_muts[0];
         f64::from(win.single_de[p][usize::from(aa)])
     } else {
-        match &win.output {
-            WindowNeuralOutput::V1(potts) => {
-                score_multi_mutant_delta_e(potts, &win.wt_aa, &win.single_de, local_muts)
-            }
-            WindowNeuralOutput::V7(fused) => {
-                score_pvvep07_multi_mutant(fused, &win.wt_aa, local_muts)
-            }
-            WindowNeuralOutput::V8(fused) => {
-                fused.score_multi_mutant_nats(&win.wt_aa, local_muts) / fused.sigma_fused_nats()
-            }
-        }
+        win.output.score_multi_mutant_nats(&win.wt_aa, local_muts) / win.output.sigma_fused_nats()
     };
     // Return cross-gene unit-RMS standardized scores in `score-dms` (`INV-V72-CROSS-GENE-UNIT-RMS-1`),
     // preserving exact within-protein ranking while preventing high-sigma genes from swamping
@@ -987,21 +678,18 @@ fn resolve_sub_window_struct_source<'a>(
     wt: &[Residue],
 ) -> WindowStruct3dSource<'a> {
     if is_giant {
-        let (struct_3d, p3d_chain_id) = giant_3d_opt
+        let struct_3d = giant_3d_opt
             .and_then(|g| {
                 g.project_window_struct_3d(span.start, span.end, &wt[span.start..span.end])
             })
-            .map_or((None, None), |(s, cid)| (Some(Box::new(s)), cid));
-        WindowStruct3dSource::GiantPreprojected {
-            struct_3d,
-            p3d_chain_id,
-        }
+            .map(|(s, _)| Box::new(s));
+        WindowStruct3dSource::GiantPreprojected { struct_3d }
     } else {
         WindowStruct3dSource::NormalBackbone(normal_bb_opt)
     }
 }
 
-/// Scores a substitution DMS or Clinical assay (`dms-subs` / `clinical-subs`) using `PVVEP01`,
+/// Scores a substitution DMS or Clinical assay (`dms-subs` / `clinical-subs`) using `PVVEP08`,
 /// streaming at most one `WindowPottsResult` at a time to bound peak per-worker RSS even on
 /// multi-window giant proteins (`L > 2048`).
 pub(super) fn score_substitution_assay_vep(
@@ -1010,7 +698,7 @@ pub(super) fn score_substitution_assay_vep(
     let wt = seq_str_to_residues(&assay.entry.target_seq);
     let rows = read_substitution_rows(assay.in_csv, &wt)?;
     let mut msa_scratch = VepPhyloMsaScratch::new();
-    let mut vep_scratch = VepModelScratch::new();
+    let mut vep_scratch = Pvvep07Scratch::new();
     let skip_3d = assay.modality.is_force_msa_only() || !assay.model.has_struct3d();
     let run_ctx = VepRunContext {
         cfg: assay.cfg,
@@ -1116,13 +804,9 @@ pub(super) fn score_substitution_assay_vep(
     })
 }
 
-fn score_single_indel_in_potts(
-    eval: &VepIndelEvalCtx<'_>,
-    mut_seq: &str,
-    ins_buf: &mut Vec<Residue>,
-) -> Option<f64> {
-    if eval.wt_str.len() != eval.output.seq_len()
-        || eval.wt_residues.len() != eval.output.seq_len()
+fn score_single_indel_in_potts(eval: &VepIndelEvalCtx<'_>, mut_seq: &str) -> Option<f64> {
+    if eval.wt_str.len() != eval.output.seq_len
+        || eval.wt_residues.len() != eval.output.seq_len
         || mut_seq.is_empty()
     {
         return None;
@@ -1140,72 +824,23 @@ fn score_single_indel_in_potts(
         return Some(0.0);
     }
 
-    // `PVVEP07` & `PVVEP08` unconditionally use `UnifiedMdi` (`INV-W26-SINGLE-PVVEP07-INDEL-ENGINE-2`).
-    if let WindowNeuralOutput::V7(fused) = eval.output {
-        let phys3d = eval.analytical_3d.map(|bundle| (eval.wt_residues, bundle));
-        let score = score_pvvep07_indel_edit_span_unified_mdi_with_3d(
-            fused,
-            eval.wt_aa,
-            (del_start, del_end),
-            &mb[del_start..ins_end],
-            phys3d,
-        );
-        return score.is_finite().then_some(score);
-    }
-    if let WindowNeuralOutput::V8(fused) = eval.output {
-        let phys3d = eval.analytical_3d.map(|bundle| (eval.wt_residues, bundle));
-        let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
-            fused,
-            eval.wt_aa,
-            (del_start, del_end),
-            &mb[del_start..ins_end],
-            phys3d,
-        );
-        let score = score_nats / fused.sigma_fused_nats();
-        return score.is_finite().then_some(score);
-    }
-
-    // Legacy `PVVEP01` retains its single default hybrid path.
-    let WindowNeuralOutput::V1(potts) = eval.output else {
-        return None;
-    };
-    let score_potts_nats = score_indel_edit(potts, eval.wt_aa, eval.single_de, wb, mb);
-    if !score_potts_nats.is_finite() {
-        return None;
-    }
-    if del_len == ins_len {
-        return Some(score_potts_nats);
-    }
-
-    ins_buf.clear();
-    for &b in &mb[del_start..ins_end] {
-        ins_buf.push(Residue::from_ascii(b.to_ascii_uppercase()).unwrap_or(Residue::X));
-    }
-    let (msa_profiles, r_msa) = match eval.analytical_msa {
-        Some(a) => (
-            Some((a.profiles.as_slice(), a.cov_start, a.cov_end)),
-            a.r_msa,
-        ),
-        None => (None, 0.0),
-    };
-    let analytical_bits = score_analytical_indel_edit_bits(
-        eval.wt_residues,
+    let phys3d = eval.analytical_3d.map(|bundle| (eval.wt_residues, bundle));
+    let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        eval.output,
+        eval.wt_aa,
         (del_start, del_end),
-        ins_buf,
-        msa_profiles,
-        r_msa,
-        eval.analytical_3d,
+        &mb[del_start..ins_end],
+        phys3d,
     );
-    let score_hybrid = score_potts_nats
-        + VEP_HYBRID_INDEL_ANALYTICAL_WEIGHT * (core::f64::consts::LN_2 * analytical_bits);
-    score_hybrid.is_finite().then_some(score_hybrid)
+    let score = score_nats / eval.output.sigma_fused_nats();
+    score.is_finite().then_some(score)
 }
 
 fn score_giant_indel_windows_vep(
     ctx: VepRunContext<'_>,
     mut_seqs: &[String],
     msa_scratch: &mut VepPhyloMsaScratch,
-    vep_scratch: &mut VepModelScratch,
+    vep_scratch: &mut Pvvep07Scratch,
     scores: &mut [f64],
 ) -> anyhow::Result<(bool, bool, f32)> {
     let mut used_msa = false;
@@ -1221,24 +856,18 @@ fn score_giant_indel_windows_vep(
         skip_3d,
         hoist_3d_indel,
     );
-    let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
 
     for ((ws, we), member_indices) in
         build_giant_indel_windows(&ctx.entry.target_seq, mut_seqs, MAX_VEP_SEQ_LEN)
     {
-        let (struct_3d, p3d_chain_id, giant_indel_opt) = giant_3d_opt
+        let (struct_3d, giant_indel_opt) = giant_3d_opt
             .as_ref()
             .and_then(|g| g.project_window_struct_3d_and_indel(ws, we, &ctx.wt[ws..we]))
-            .map_or((None, None, None), |p| {
-                (Some(Box::new(p.struct_3d)), p.p3d_chain_id, p.indel_3d)
-            });
+            .map_or((None, None), |p| (Some(Box::new(p.struct_3d)), p.indel_3d));
         let Some(res) = run_window_pvvep(
             ctx,
             VepWindowSpan { start: ws, end: we },
-            WindowStruct3dSource::GiantPreprojected {
-                struct_3d,
-                p3d_chain_id,
-            },
+            WindowStruct3dSource::GiantPreprojected { struct_3d },
             msa_scratch,
             vep_scratch,
         )?
@@ -1261,10 +890,8 @@ fn score_giant_indel_windows_vep(
         let eval_ctx = VepIndelEvalCtx {
             output: &res.output,
             wt_aa: &res.wt_aa,
-            single_de: &res.single_de,
             wt_str: win_wt_str,
             wt_residues: win_wt_res,
-            analytical_msa: res.analytical_msa.as_ref(),
             analytical_3d: giant_bundle.as_ref(),
         };
         for &orig_i in &member_indices {
@@ -1274,7 +901,7 @@ fn score_giant_indel_windows_vep(
             }
             if let Some(sub) =
                 slice_variant_to_window(&ctx.entry.target_seq, &mut_seqs[orig_i], ws, we)
-                && let Some(sv) = score_single_indel_in_potts(&eval_ctx, sub, &mut ins_buf)
+                && let Some(sv) = score_single_indel_in_potts(&eval_ctx, sub)
             {
                 scores[orig_i] = sv;
             }
@@ -1283,8 +910,7 @@ fn score_giant_indel_windows_vep(
     Ok((used_msa, used_3d, max_neff))
 }
 
-/// Scores an indel DMS or Clinical assay (`dms-indels` / `clinical-indels`) using `PVVEP07` `UnifiedMdi`
-/// (or legacy `PVVEP01` default hybrid path).
+/// Scores an indel DMS or Clinical assay (`dms-indels` / `clinical-indels`) using `PVVEP08` `UnifiedMdi`.
 fn score_indel_variants_batch(
     eval_ctx: &VepIndelEvalCtx<'_>,
     mut_seqs: &[String],
@@ -1295,18 +921,14 @@ fn score_indel_variants_batch(
         scores
             .par_iter_mut()
             .zip(mut_seqs.par_iter())
-            .for_each_init(
-                || Vec::with_capacity(32),
-                |ins_buf, (slot, seq)| {
-                    if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq, ins_buf) {
-                        *slot = sv;
-                    }
-                },
-            );
+            .for_each(|(slot, seq)| {
+                if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq) {
+                    *slot = sv;
+                }
+            });
     } else {
-        let mut ins_buf: Vec<Residue> = Vec::with_capacity(32);
         for (idx, seq) in mut_seqs.iter().enumerate() {
-            if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq, &mut ins_buf) {
+            if let Some(sv) = score_single_indel_in_potts(eval_ctx, seq) {
                 scores[idx] = sv;
             }
         }
@@ -1327,7 +949,7 @@ pub(super) fn score_indel_assay_vep(
     )?;
     let mut scores = vec![f64::NAN; mut_seqs.len()];
     let mut msa_scratch = VepPhyloMsaScratch::new();
-    let mut vep_scratch = VepModelScratch::new();
+    let mut vep_scratch = Pvvep07Scratch::new();
     let skip_3d = assay.modality.is_force_msa_only() || !assay.model.has_struct3d();
     let run_ctx = VepRunContext {
         cfg: assay.cfg,
@@ -1365,10 +987,8 @@ pub(super) fn score_indel_assay_vep(
             let eval_ctx = VepIndelEvalCtx {
                 output: &res.output,
                 wt_aa: &res.wt_aa,
-                single_de: &res.single_de,
                 wt_str: &assay.entry.target_seq,
                 wt_residues: &wt,
-                analytical_msa: res.analytical_msa.as_ref(),
                 analytical_3d: bundle_opt.as_ref(),
             };
             score_indel_variants_batch(&eval_ctx, &mut_seqs, &mut scores);
@@ -1491,20 +1111,25 @@ mod tests {
         assert!(*ws <= es && ee <= *we && *we - *ws <= MAX_VEP_SEQ_LEN);
     }
 
-    fn make_synthetic_potts(seq_len: usize) -> PvvepPottsOutput {
-        use pvault_core::biophysics::pvvep::DualGraphTensors;
+    fn make_synthetic_v8_3d_output(wt_aa: &[u8]) -> Pvvep08FusedOutput {
+        use pvault_core::biophysics::pvvep::{
+            DualGraphTensors, Pvvep07TowerOutput, Pvvep08FusionConfig, Pvvep08FusionMode,
+            PvvepModalityRegime,
+        };
+        let seq_len = wt_aa.len();
         let k = 2usize;
         let mut h_i = vec![[0.0_f32; 20]; seq_len];
         for (i, row) in h_i.iter_mut().enumerate() {
-            row[i % 20] = 1.5;
+            row[usize::from(wt_aa[i])] = 1.5;
         }
-        PvvepPottsOutput {
+        let s3d = Pvvep07TowerOutput {
             seq_len,
             k_neighbors: k,
-            regime: PvvepModalityRegime::Dual3dMsa,
             h_i,
             j_ij: vec![0.0_f32; seq_len * k * 400],
-            indel_logits: vec![[-0.5_f32, -1.0_f32]; seq_len],
+            hopfield: None,
+            indel_hmm_logits: vec![[0.0, -1.0, -1.5, -0.5]; seq_len],
+            ins_aa_logits: vec![[0.0_f32; 20]; seq_len],
             graph: DualGraphTensors {
                 seq_len,
                 k_neighbors: k,
@@ -1514,36 +1139,49 @@ mod tests {
                 rev_edge_slot: vec![-1i16; seq_len * k],
                 apc_mi_val: vec![0.0_f32; seq_len * k],
             },
-        }
+        };
+        let coords = vec![0.0_f32; seq_len * 12];
+        let coord_mask = vec![true; seq_len];
+        let input = Pvvep07ProteinInput {
+            seq_len,
+            crop_start: 0,
+            orig_len: seq_len,
+            struct_3d: Some(pvault_core::biophysics::pvvep::PvvepStruct3dInput {
+                coord_n_ca_c_o: &coords,
+                coord_mask: &coord_mask,
+                dssp_3di_u8: None,
+                hse_up_down: None,
+                plddt: None,
+                modality: pvault_core::biophysics::pvvep::PvvepStructureModality::Experimental,
+                resolution_hundredths: 200,
+            }),
+            struct_3d_extra: None,
+            evo_msa: None,
+            regime_override: Some(PvvepModalityRegime::Struct3dOnly),
+        };
+        fuse_pvvep08_towers(
+            Some(s3d),
+            None,
+            wt_aa,
+            &input,
+            Pvvep08FusionConfig {
+                fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+                fusion_indel_phys3d_alpha: 1.0,
+                ..Pvvep08FusionConfig::default()
+            },
+        )
+        .expect("valid synthetic PVVEP08 3D-only fused output")
     }
 
-    fn make_test_partial_msa_and_sites(
+    fn make_test_3d_indel_sites(
         seq_len: usize,
     ) -> (
-        OwnedVepAnalyticalMsa,
         Vec<pvault_core::epistasis::Indel3dAtomSite>,
         Vec<Option<usize>>,
     ) {
         use pvault_core::epistasis::{
-            ColumnIndelProfile, Indel3dAtomSite, IndelSsClass, OptionalUnitQ8,
-            SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence,
-        };
-        let prof = ColumnIndelProfile {
-            match_occupancy: 0.95,
-            del_open_bits: -4.0,
-            del_extend_bits: -0.6,
-            del_close_bits: -1.2,
-            junction_co_occ: 0.95,
-            match_info_bits: 1.8,
-            ins_open_bits: -5.0,
-            ins_extend_bits: -1.0,
-            ins_close_bits: -1.0,
-        };
-        let partial_msa = OwnedVepAnalyticalMsa {
-            profiles: vec![prof; 6],
-            cov_start: 6,
-            cov_end: 12,
-            r_msa: 0.65,
+            Indel3dAtomSite, IndelSsClass, OptionalUnitQ8, SiteFusionReliability,
+            SiteMembraneContext, SiteStructuralConfidence,
         };
         let sites: Vec<Indel3dAtomSite> = (0..seq_len)
             .map(|i| Indel3dAtomSite {
@@ -1561,55 +1199,45 @@ mod tests {
             })
             .collect();
         let wt_to_atom: Vec<Option<usize>> = (0..seq_len).map(Some).collect();
-        (partial_msa, sites, wt_to_atom)
+        (sites, wt_to_atom)
     }
 
     #[test]
-    fn hybrid_indel_identity_sub_bypass_and_partial_span() {
+    fn pvvep08_unified_mdi_identity_sub_bypass_and_3d_phys_prior() {
         let wt_str = "ACDEFGHIKLMNPQRS";
         let wt = seq_str_to_residues(wt_str);
-        let potts = make_synthetic_potts(wt.len());
         let wt_aa = residues_to_aa_u8(&wt);
-        let single_de = score_single_mutant_delta_e(&potts, &wt_aa);
-        let (partial_msa, sites, wt_to_atom) = make_test_partial_msa_and_sites(wt.len());
+        let fused = make_synthetic_v8_3d_output(&wt_aa);
+        let (sites, wt_to_atom) = make_test_3d_indel_sites(wt.len());
         let bundle = Indel3dBundle {
             sites: &sites,
             wt_to_atom: &wt_to_atom,
         };
-        let mut ins_buf = Vec::new();
-        let output = WindowNeuralOutput::V1(Box::new(potts));
-        let eval = |seq: &str, msa, b3d, buf: &mut Vec<Residue>| {
+        let eval = |seq: &str, b3d| {
             let ctx = VepIndelEvalCtx {
-                output: &output,
+                output: &fused,
                 wt_aa: &wt_aa,
-                single_de: &single_de,
                 wt_str,
                 wt_residues: &wt,
-                analytical_msa: msa,
                 analytical_3d: b3d,
             };
-            score_single_indel_in_potts(&ctx, seq, buf).expect("finite score")
+            score_single_indel_in_potts(&ctx, seq).expect("finite score")
         };
 
-        assert_eq!(
-            eval(wt_str, Some(&partial_msa), Some(&bundle), &mut ins_buf),
-            0.0
-        );
+        assert_eq!(eval(wt_str, Some(&bundle)).to_bits(), 0.0_f64.to_bits());
         let sub_seq = format!("{}VV{}", &wt_str[..8], &wt_str[10..]);
-        let s_sub_no_an = eval(&sub_seq, None, None, &mut ins_buf);
-        let s_sub_hyb = eval(&sub_seq, Some(&partial_msa), Some(&bundle), &mut ins_buf);
-        assert_eq!(s_sub_no_an.to_bits(), s_sub_hyb.to_bits());
+        let s_sub_no_3d = eval(&sub_seq, None);
+        let s_sub_with_3d = eval(&sub_seq, Some(&bundle));
+        assert_eq!(s_sub_no_3d.to_bits(), s_sub_with_3d.to_bits());
 
-        let del_flank = format!("{}{}", &wt_str[..2], &wt_str[3..]);
-        let s_flank_partial = eval(&del_flank, Some(&partial_msa), Some(&bundle), &mut ins_buf);
-        let s_flank_3d_only = eval(&del_flank, None, Some(&bundle), &mut ins_buf);
-        let s_flank_no_an = eval(&del_flank, None, None, &mut ins_buf);
-        assert_eq!(s_flank_partial.to_bits(), s_flank_3d_only.to_bits());
-        assert!(s_flank_partial < s_flank_no_an);
+        let del_core = format!("{}{}", &wt_str[..6], &wt_str[7..]);
+        let s_del_no_3d = eval(&del_core, None);
+        let s_del_with_3d = eval(&del_core, Some(&bundle));
+        assert!(s_del_with_3d < s_del_no_3d);
     }
 
     #[test]
-    fn hybrid_indel_giant_window_projection_preserves_full_chain_dssp() {
+    fn pvvep08_indel_giant_window_projection_preserves_full_chain_dssp() {
         use super::super::backbone::ResolvedBackbone;
         use super::super::vep_features::{
             ResolvedGiantVep3d, build_resolved_vep_fragment_with_indel_3d,
@@ -1670,37 +1298,31 @@ mod tests {
 
         let win_wt_str = &giant_wt_str[ws..we];
         let win_wt = &giant_wt[ws..we];
-        let win_potts = make_synthetic_potts(win_wt.len());
         let win_wt_aa = residues_to_aa_u8(win_wt);
-        let win_single_de = score_single_mutant_delta_e(&win_potts, &win_wt_aa);
+        let win_fused = make_synthetic_v8_3d_output(&win_wt_aa);
         let win_bundle = Indel3dBundle {
             sites: proj_sites,
             wt_to_atom: &proj_w2a,
         };
-        let mut ins_buf = Vec::new();
         let del_win = format!("{}{}", &win_wt_str[..500], &win_wt_str[503..]);
-        let win_output = WindowNeuralOutput::V1(Box::new(win_potts));
-        let eval_win = |b3d, buf: &mut Vec<Residue>| {
+        let eval_win = |b3d| {
             score_single_indel_in_potts(
                 &VepIndelEvalCtx {
-                    output: &win_output,
+                    output: &win_fused,
                     wt_aa: &win_wt_aa,
-                    single_de: &win_single_de,
                     wt_str: win_wt_str,
                     wt_residues: win_wt,
-                    analytical_msa: None,
                     analytical_3d: b3d,
                 },
                 &del_win,
-                buf,
             )
             .expect("giant score")
         };
-        let g_no_3d = eval_win(None, &mut ins_buf);
-        let g_hyb = eval_win(Some(&win_bundle), &mut ins_buf);
+        let g_no_3d = eval_win(None);
+        let g_hyb = eval_win(Some(&win_bundle));
         assert!(
             g_hyb < g_no_3d - 1.0,
-            "giant windowed hybrid deletion in helix interior must add negative 3D penalty: g_hyb={g_hyb}, g_no_3d={g_no_3d}"
+            "giant windowed PVVEP08 deletion in helix interior must add negative 3D penalty: g_hyb={g_hyb}, g_no_3d={g_no_3d}"
         );
     }
 
@@ -1769,9 +1391,10 @@ mod tests {
     }
 
     #[test]
-    fn pvvep07_live_query_wires_evo_v5_bundle_boltz_loo_hopfield_and_s2_indels() {
+    fn pvvep08_live_query_wires_evo_v5_bundle_boltz_loo_hopfield_and_unified_mdi_indels() {
         use pvault_core::biophysics::pvvep::{
-            Pvvep07WeightsView, SyntheticPvvep07Spec, build_synthetic_pvvep07_buf, infer_pvvep07,
+            SyntheticPvvep08Spec, build_synthetic_pvvep08_buf, infer_pvvep08,
+            score_pvvep08_indel_edit_span_unified_mdi_nats,
         };
 
         let l = 24usize;
@@ -1782,14 +1405,13 @@ mod tests {
         assert_eq!(evo_in.e_ind_wtfree_f16.map(<[u16]>::len), Some(l * 20));
         assert_eq!(evo_in.tkf91_indel_f16.map(<[u16]>::len), Some(l * 4));
 
-        let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
             num_members_3d: 0,
             num_members_evo: 1,
             evo_use_gauss_dca_skip: false,
-            boltz_wt_gamma0: 0.25,
-            ..SyntheticPvvep07Spec::default()
+            ..SyntheticPvvep08Spec::default()
         });
-        let view = Pvvep07WeightsView::from_bytes(buf.as_bytes()).expect("valid v5 view");
+        let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("valid v8 view");
         let wt_aa: Vec<u8> = (0..l).map(|i| u8::try_from(i % 20).unwrap_or(0)).collect();
         let input = Pvvep07ProteinInput {
             seq_len: l,
@@ -1802,7 +1424,7 @@ mod tests {
         };
         let mut scratch = Pvvep07Scratch::new();
         let fused_with_boltz =
-            infer_pvvep07(&view, &input, &wt_aa, &mut scratch).expect("v5 infer with boltz");
+            infer_pvvep08(&view, &input, &wt_aa, &mut scratch).expect("v8 infer with boltz");
         let mut evo_no_boltz = evo_in;
         evo_no_boltz.boltz_loo_b4_f16 = None;
         evo_no_boltz.boltz_loo_b16_f16 = None;
@@ -1811,11 +1433,11 @@ mod tests {
             evo_msa: Some(evo_no_boltz),
             ..input
         };
-        let fused_no_boltz = infer_pvvep07(&view, &input_no_boltz, &wt_aa, &mut scratch)
-            .expect("v5 infer without boltz");
-        let de_with = score_pvvep07_single_mutant(&fused_with_boltz);
-        let de_without = score_pvvep07_single_mutant(&fused_no_boltz);
-        let mut max_diff = 0.0_f32;
+        let fused_no_boltz = infer_pvvep08(&view, &input_no_boltz, &wt_aa, &mut scratch)
+            .expect("v8 infer without boltz");
+        let de_with = fused_with_boltz.fused_single_de_nats();
+        let de_without = fused_no_boltz.fused_single_de_nats();
+        let mut max_diff = 0.0_f64;
         for i in 0..l {
             for a in 0..20 {
                 max_diff = max_diff.max((de_with[i][a] - de_without[i][a]).abs());
@@ -1823,83 +1445,40 @@ mod tests {
         }
         assert!(
             max_diff > 1e-2,
-            "live EvoV5FeatureBundle Boltz-LOO/E_ind tracks must visibly influence EvoTowerV4 scores (max_diff={max_diff})"
+            "live EvoV5FeatureBundle Boltz-LOO/E_ind tracks must visibly influence EvoTowerV6 scores (max_diff={max_diff})"
         );
         let wt_str: String = wt_aa
             .iter()
             .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)] as char)
             .collect();
+        let wt_res = seq_str_to_residues(&wt_str);
         let del_str = format!("{}{}", &wt_str[..8], &wt_str[10..]);
         let ins_str = format!("{}AG{}", &wt_str[..8], &wt_str[8..]);
-        let s_del = pvault_core::biophysics::pvvep::score_pvvep07_indel_edit(
+        let s_del_nats =
+            score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_with_boltz, &wt_aa, (8, 10), b"");
+        let s_ins_nats = score_pvvep08_indel_edit_span_unified_mdi_nats(
             &fused_with_boltz,
             &wt_aa,
-            wt_str.as_bytes(),
-            del_str.as_bytes(),
+            (8, 8),
+            b"AG",
         );
-        let s_ins = pvault_core::biophysics::pvvep::score_pvvep07_indel_edit(
-            &fused_with_boltz,
-            &wt_aa,
-            wt_str.as_bytes(),
-            ins_str.as_bytes(),
-        );
-        assert!(
-            s_del.is_finite() && s_del != 0.0,
-            "UnifiedMdi deletion={s_del}"
-        );
-        assert!(
-            s_ins.is_finite() && s_ins != 0.0,
-            "UnifiedMdi insertion={s_ins}"
-        );
-        assert_unified_mdi_bypasses_bolt_on_analytical(
-            fused_with_boltz,
-            &wt_aa,
-            &wt_str,
-            &del_str,
-            s_del,
-        );
-    }
+        assert!(s_del_nats.is_finite() && s_del_nats != 0.0);
+        assert!(s_ins_nats.is_finite() && s_ins_nats != 0.0);
 
-    fn assert_unified_mdi_bypasses_bolt_on_analytical(
-        fused_umdi: Pvvep07FusedOutput,
-        wt_aa: &[u8],
-        wt_str: &str,
-        del_str: &str,
-        s_del_expected: f64,
-    ) {
-        let wt_res = seq_str_to_residues(wt_str);
-        let single_de = fused_umdi.fused_single_de.clone();
-        let win_out = WindowNeuralOutput::V7(Box::new(fused_umdi));
-        let mut ins_buf = Vec::new();
-        let eval = |msa: Option<&OwnedVepAnalyticalMsa>, buf: &mut Vec<Residue>| {
-            score_single_indel_in_potts(
-                &VepIndelEvalCtx {
-                    output: &win_out,
-                    wt_aa,
-                    single_de: &single_de,
-                    wt_str,
-                    wt_residues: &wt_res,
-                    analytical_msa: msa,
-                    analytical_3d: None,
-                },
-                del_str,
-                buf,
-            )
-            .expect("finite score")
+        let ctx = VepIndelEvalCtx {
+            output: &fused_with_boltz,
+            wt_aa: &wt_aa,
+            wt_str: &wt_str,
+            wt_residues: &wt_res,
+            analytical_3d: None,
         };
-        let (dummy_msa, _, _) = make_test_partial_msa_and_sites(wt_str.len());
-        let umdi_no_an = eval(None, &mut ins_buf);
-        let umdi_with_an = eval(Some(&dummy_msa), &mut ins_buf);
-        assert_eq!(
-            umdi_no_an.to_bits(),
-            umdi_with_an.to_bits(),
-            "UnifiedMdi must bypass bolt-on analytical_bits completely"
+        let s_del_z = score_single_indel_in_potts(&ctx, &del_str).expect("finite del z");
+        let s_ins_z = score_single_indel_in_potts(&ctx, &ins_str).expect("finite ins z");
+        assert!(
+            (s_del_z - s_del_nats / fused_with_boltz.sigma_fused_nats()).abs() <= 1e-12,
+            "PVVEP08 indel dispatch must match UnifiedMdi / sigma_fused_nats exactly"
         );
-        assert_eq!(
-            umdi_no_an.to_bits(),
-            s_del_expected.to_bits(),
-            "PVVEP07 indel dispatch must route directly to UnifiedMdi"
-        );
+        assert!((s_ins_z - s_ins_nats / fused_with_boltz.sigma_fused_nats()).abs() <= 1e-12);
     }
 
     #[test]
@@ -1916,13 +1495,6 @@ mod tests {
         assert!(
             (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_bits(z_indel, scale_bits)
                 - z_indel * scale_bits)
-                .abs()
-                <= 1e-12
-        );
-        let nats = -3.1_f64;
-        assert!(
-            (VepScoreUnit::LegacyPottsNats.to_audit_calibrated_bits(nats, scale_bits)
-                - nats * core::f64::consts::LOG2_E)
                 .abs()
                 <= 1e-12
         );

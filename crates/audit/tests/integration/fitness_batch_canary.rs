@@ -24,7 +24,7 @@ use super::common::{
     mutate_ascii, parse_res,
 };
 use pvault_audit::{AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 use pvault_core::epistasis::{
     ApcMiInitMode, BatchEvalOptions, BatchParentPolicy, BatchRankingMode, ColumnEpistasisReport,
     ConstructFitnessSummary, EpistasisCoordinateFrame, FitnessScope, FitnessSource,
@@ -63,10 +63,10 @@ const TP53_CORE_220: &str = concat!(
 fn write_nonuniform_tiny_pvvep_model(dir: &Path) -> Arc<MappedPvvepModel> {
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
     let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
-    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep07"))
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep08");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep08"))
 }
 
 fn make_cluster_stockholm(

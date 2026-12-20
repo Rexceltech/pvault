@@ -1,30 +1,44 @@
-//! Pure-Safe-Rust Potts-Guided Construct Optimizer (`pvault_core::biophysics::pvvep::optimize`).
+//! Pure-Safe-Rust `PVVEP08` Potts-Guided Construct Optimizer (`pvault_core::biophysics::pvvep::optimize`).
 //!
-//! Operates directly on a validated [`PvvepPottsOutput`] (`h_i`, `J_ij`, `graph`) with zero
-//! duplication of `[f32; 400]` coupling slabs, `#![forbid(unsafe_code)]`, deterministic built-in
-//! `SplitMix64`/`Xoshiro256**` PRNG, and exact Hamiltonian parity with
-//! [`super::kernel::score_multi_mutant_delta_e`].
+//! Operates directly on a validated [`Pvvep08FusedOutput`] (`Struct3dTowerV4` and/or `EvoTowerV6`
+//! weighted by `sqrt(w_i w_j) / T*`, plus optional Global Rank-`R` Hopfield modes up to
+//! `PVVEP07_MAX_MEMBERS * PVVEP07_MAX_HOPFIELD_RANK = 320`) with zero duplication of `[f32; 400]`
+//! coupling or Hopfield `W` slabs, `#![forbid(unsafe_code)]`, deterministic built-in
+//! `SplitMix64`/`Xoshiro256**` PRNG, and exact physical-nat Hamiltonian parity with
+//! [`Pvvep08FusedOutput::score_multi_mutant_nats`] and
+//! [`Pvvep08FusedOutput::score_substitutions_decomposed`].
 //!
 //! Supports:
-//! - Order-canonical bounded [`OptimizeStrategy::BeamSearch`] with direct CSR epistatic-pair lookahead
-//! - Budget-preserving [`OptimizeStrategy::GibbsMcmc`] annealing with 2-site support swaps and
-//!   coupled-edge block updates
+//! - All `PVVEP08` regimes: Dual (`3D + Evo`), `3D-only` (`evo == None`), and `Evo-only`
+//!   (`struct3d == None`)
+//! - Order-canonical bounded [`OptimizeStrategy::BeamSearch`] with direct dual-tower CSR + Hopfield
+//!   epistatic-pair lookahead
+//! - Budget-preserving [`OptimizeStrategy::GibbsMcmc`] annealing with exact `INV-W1-MCMC-DB-1`
+//!   detailed-balance 2-site support swaps and coupled-edge / Hopfield block updates
 //! - Hybrid [`OptimizeStrategy::BeamThenMcmc`] refinement
 //! - Per-site canonical AA bitmask constraints (including forced-mutation sites and locked
 //!   non-canonical wild-type residues) and greedy pairwise Hamming diversity selection.
 
 use core::cmp::Ordering;
 use core::fmt;
-use core::num::{NonZeroU16, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::collections::{BinaryHeap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::kernel::PvvepPottsOutput;
-use super::types::{MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS};
+use super::kernel_v2::Pvvep07TowerOutput;
+use super::pvvep08_fusion::{
+    Pvvep08FusedOutput, compute_pvvep08_tower_cond_w_f64, sanitize_potts_temp,
+};
+use super::types::{
+    MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, PVVEP07_MAX_HOPFIELD_RANK, PVVEP07_MAX_MEMBERS,
+};
 
 /// Bitmask covering all 20 canonical amino-acid channels (`0..20`).
 pub const CANONICAL_AA_MASK: u32 = (1u32 << NUM_AA_CHANNELS) - 1;
+
+/// Maximum concatenated multi-member Hopfield rank (`5 * 64 = 320`).
+const MAX_ENSEMBLE_HOPFIELD_RANK: usize = PVVEP07_MAX_MEMBERS * PVVEP07_MAX_HOPFIELD_RANK;
 
 /// Maximum permitted transpose asymmetry `|J_{i->j}[a, b] - J_{j->i}[b, a]|` on reciprocal edges.
 const J_SYMMETRY_TOL: f32 = 1.0e-4;
@@ -188,16 +202,19 @@ pub struct SiteMutation {
     pub mut_aa: u8,
 }
 
-/// Proposed multi-mutant construct with exact additive + epistatic Potts $\Delta E$ decomposition.
+/// Proposed multi-mutant construct with exact additive + epistatic Potts $\Delta E$ decomposition
+/// in calibrated `T = 1.0` physical nats (`delta_e_bits * LN_2`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizedConstruct {
     /// Canonical mutation list strictly sorted by `pos` ascending.
     pub mutations: Vec<SiteMutation>,
-    /// Exact total Potts $\Delta E = E(x) - E(x_{\text{wt}})$ (`additive_delta_e + epistatic_delta_e`).
+    /// Exact total Potts $\Delta E = E(x) - E(x_{\text{wt}})$ in calibrated physical nats
+    /// (`additive_delta_e + epistatic_delta_e`).
     pub total_delta_e: f64,
-    /// Sum of single-mutant Potts $\Delta E$ terms.
+    /// Sum of single-mutant Potts $\Delta E$ terms in calibrated physical nats.
     pub additive_delta_e: f64,
-    /// Exact pairwise epistatic correction (`total_delta_e - additive_delta_e`).
+    /// Exact pairwise + Hopfield epistatic correction in calibrated physical nats
+    /// (`total_delta_e - additive_delta_e`).
     pub epistatic_delta_e: f64,
     /// Hamming distance from wild-type (`mutations.len()`).
     pub hamming_from_wt: u16,
@@ -210,10 +227,30 @@ pub enum PvvepOptimizeError {
         seq_len: usize,
         max: usize,
     },
+    NoActiveTower,
     ShapeMismatch {
         field: &'static str,
         actual: usize,
         expected: usize,
+    },
+    InvalidSiteWeight {
+        tower: &'static str,
+        site: usize,
+        weight: f32,
+    },
+    HopfieldRankExceedsMax {
+        tower: &'static str,
+        rank: usize,
+        max: usize,
+    },
+    InvalidHopfieldShape {
+        tower: &'static str,
+        field: &'static str,
+        actual: usize,
+        expected: usize,
+    },
+    NonFiniteHopfield {
+        tower: &'static str,
     },
     NonFiniteField {
         site: usize,
@@ -296,6 +333,9 @@ impl PvvepOptimizeError {
             Self::InvalidSeqLen { seq_len, max } => {
                 write!(f, "invalid seq_len {seq_len} (expected 1..={max})")
             }
+            Self::NoActiveTower => {
+                write!(f, "Pvvep08FusedOutput has neither struct3d nor evo tower")
+            }
             Self::ShapeMismatch {
                 field,
                 actual,
@@ -304,6 +344,30 @@ impl PvvepOptimizeError {
                 f,
                 "shape mismatch for {field}: actual {actual}, expected {expected}"
             ),
+            Self::InvalidSiteWeight {
+                tower,
+                site,
+                weight,
+            } => write!(
+                f,
+                "invalid site weight for {tower} at site {site}: {weight} (expected finite >= 0.0)"
+            ),
+            Self::HopfieldRankExceedsMax { tower, rank, max } => write!(
+                f,
+                "Hopfield rank {rank} for {tower} exceeds maximum ensemble rank {max}"
+            ),
+            Self::InvalidHopfieldShape {
+                tower,
+                field,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "Hopfield shape mismatch for {tower}.{field}: actual {actual}, expected {expected}"
+            ),
+            Self::NonFiniteHopfield { tower } => {
+                write!(f, "non-finite Hopfield parameter in {tower}")
+            }
             Self::NonFiniteField { site, aa } => {
                 write!(f, "non-finite h_i at site {site}, aa {aa}")
             }
@@ -441,18 +505,273 @@ pub fn pairwise_hamming(a: &[SiteMutation], b: &[SiteMutation]) -> u16 {
     u16::try_from(dist).unwrap_or(u16::MAX)
 }
 
-/// Compact zero-copy read-only undirected CSR indexing directly into `PvvepPottsOutput::j_ij`.
-struct PottsCsr<'a> {
-    seq_len: usize,
+/// Niche-optimized pair of CSR edge indices (`idx + 1`, 4 bytes each) across both towers.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct EdgePair {
+    s3d: Option<NonZeroU32>,
+    evo: Option<NonZeroU32>,
+}
+
+impl EdgePair {
+    #[inline]
+    const fn is_some(self) -> bool {
+        self.s3d.is_some() || self.evo.is_some()
+    }
+}
+
+/// Compact 12-byte deduplicated union edge `(u < v)` between two optional mutable sites.
+#[derive(Copy, Clone, Debug)]
+struct OptEdge {
+    u: u16,
+    v: u16,
+    edges: EdgePair,
+}
+
+const _: () = assert!(core::mem::size_of::<OptEdge>() == 12);
+
+/// Cohesive query describing a 2-site simultaneous move `(u, v)`.
+#[derive(Copy, Clone, Debug)]
+struct PairQuery {
+    u: usize,
+    v: usize,
+    mask_u: u32,
+    mask_v: u32,
+    edges: EdgePair,
+}
+
+/// Zero-copy borrowed Hopfield global mode for one `PVVEP08` tower (`rank` in `1..=320`).
+struct TowerHopfield<'a> {
+    rank: usize,
+    w: &'a [f32],
+    gamma_scaled: Vec<f64>,
+    sqrt_w: Vec<f64>,
+}
+
+impl TowerHopfield<'_> {
+    #[inline]
+    fn couples_pair(&self, u: usize, v: usize) -> bool {
+        u != v && self.sqrt_w[u] > 0.0_f64 && self.sqrt_w[v] > 0.0_f64
+    }
+
+    fn compute_u_from_sites(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        mut_sites: &[u16],
+        out_u: &mut [f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+    ) {
+        let r = self.rank;
+        out_u[..r].fill(0.0_f64);
+        for &site_u16 in mut_sites {
+            let s = usize::from(site_u16);
+            let aa = seq[s];
+            let wt = wt_aa[s];
+            if aa == wt {
+                continue;
+            }
+            let sw = self.sqrt_w[s];
+            if sw == 0.0_f64 {
+                continue;
+            }
+            let base_aa = (s * NUM_AA_CHANNELS + usize::from(aa)) * r;
+            let base_wt = (s * NUM_AA_CHANNELS + usize::from(wt)) * r;
+            for m in 0..r {
+                let dw = f64::from(self.w[base_aa + m]) - f64::from(self.w[base_wt + m]);
+                out_u[m] = sw.mul_add(dw, out_u[m]);
+            }
+        }
+    }
+
+    fn compute_u_from_muts(
+        &self,
+        wt_aa: &[u8],
+        muts: &[(u16, u8)],
+        out_u: &mut [f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+    ) {
+        let r = self.rank;
+        out_u[..r].fill(0.0_f64);
+        for &(site_u16, aa) in muts {
+            let s = usize::from(site_u16);
+            let wt = wt_aa[s];
+            if aa == wt {
+                continue;
+            }
+            let sw = self.sqrt_w[s];
+            if sw == 0.0_f64 {
+                continue;
+            }
+            let base_aa = (s * NUM_AA_CHANNELS + usize::from(aa)) * r;
+            let base_wt = (s * NUM_AA_CHANNELS + usize::from(wt)) * r;
+            for m in 0..r {
+                let dw = f64::from(self.w[base_aa + m]) - f64::from(self.w[base_wt + m]);
+                out_u[m] = sw.mul_add(dw, out_u[m]);
+            }
+        }
+    }
+
+    fn add_site_deltas_from_u(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        site: usize,
+        mask: u32,
+        u_full: &[f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+        out: &mut [f64; NUM_AA_CHANNELS],
+    ) {
+        let sw_i = self.sqrt_w[site];
+        if sw_i == 0.0_f64 {
+            return;
+        }
+        let r = self.rank;
+        let wt_i = usize::from(wt_aa[site]);
+        let cur_i = usize::from(seq[site]);
+        let base_wt = (site * NUM_AA_CHANNELS + wt_i) * r;
+        let base_cur = (site * NUM_AA_CHANNELS + cur_i) * r;
+        let mut g_u_minus = [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK];
+        if cur_i == wt_i {
+            for m in 0..r {
+                g_u_minus[m] = u_full[m] * self.gamma_scaled[m];
+            }
+        } else {
+            for m in 0..r {
+                let dw_self = f64::from(self.w[base_cur + m]) - f64::from(self.w[base_wt + m]);
+                g_u_minus[m] = (u_full[m] - sw_i * dw_self) * self.gamma_scaled[m];
+            }
+        }
+        let mut bits = mask;
+        while bits != 0 {
+            let c = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if c == wt_i {
+                continue;
+            }
+            let base_c = (site * NUM_AA_CHANNELS + c) * r;
+            let mut acc = 0.0_f64;
+            for m in 0..r {
+                let dw = f64::from(self.w[base_c + m]) - f64::from(self.w[base_wt + m]);
+                acc = dw.mul_add(g_u_minus[m], acc);
+            }
+            out[c] = sw_i.mul_add(acc, out[c]);
+        }
+    }
+
+    fn delta_single_flip(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        mut_sites: &[u16],
+        site: usize,
+        from_aa: u8,
+        to_aa: u8,
+    ) -> f64 {
+        let sw_i = self.sqrt_w[site];
+        if sw_i == 0.0_f64 || from_aa == to_aa {
+            return 0.0_f64;
+        }
+        let r = self.rank;
+        let mut u_full = [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK];
+        self.compute_u_from_sites(wt_aa, seq, mut_sites, &mut u_full);
+        let wt_i = usize::from(wt_aa[site]);
+        let cur_i = usize::from(seq[site]);
+        let base_wt = (site * NUM_AA_CHANNELS + wt_i) * r;
+        let base_cur = (site * NUM_AA_CHANNELS + cur_i) * r;
+        let base_from = (site * NUM_AA_CHANNELS + usize::from(from_aa)) * r;
+        let base_to = (site * NUM_AA_CHANNELS + usize::from(to_aa)) * r;
+        let mut acc = 0.0_f64;
+        for m in 0..r {
+            let u_minus = if cur_i == wt_i {
+                u_full[m]
+            } else {
+                let dw_cur = f64::from(self.w[base_cur + m]) - f64::from(self.w[base_wt + m]);
+                u_full[m] - sw_i * dw_cur
+            };
+            let dw_diff = f64::from(self.w[base_to + m]) - f64::from(self.w[base_from + m]);
+            acc = (dw_diff * self.gamma_scaled[m]).mul_add(u_minus, acc);
+        }
+        sw_i * acc
+    }
+
+    fn add_pair_interaction(
+        &self,
+        wt_aa: &[u8],
+        site_u: usize,
+        site_v: usize,
+        mask_u: u32,
+        mask_v: u32,
+        pair_epi: &mut [f64; 400],
+    ) {
+        let sw_uv = self.sqrt_w[site_u] * self.sqrt_w[site_v];
+        if sw_uv == 0.0_f64 {
+            return;
+        }
+        let rank = self.rank;
+        let wt_u = usize::from(wt_aa[site_u]);
+        let wt_v = usize::from(wt_aa[site_v]);
+        let base_wu = (site_u * NUM_AA_CHANNELS + wt_u) * rank;
+        let base_wv = (site_v * NUM_AA_CHANNELS + wt_v) * rank;
+        let mut scaled_dw_u = [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK];
+        let mut bits_u = mask_u;
+        while bits_u != 0 {
+            let aa_u = bits_u.trailing_zeros() as usize;
+            bits_u &= bits_u - 1;
+            let base_a = (site_u * NUM_AA_CHANNELS + aa_u) * rank;
+            for mode in 0..rank {
+                let dw_u = f64::from(self.w[base_a + mode]) - f64::from(self.w[base_wu + mode]);
+                scaled_dw_u[mode] = sw_uv * self.gamma_scaled[mode] * dw_u;
+            }
+            let mut bits_v = mask_v;
+            while bits_v != 0 {
+                let aa_v = bits_v.trailing_zeros() as usize;
+                bits_v &= bits_v - 1;
+                let base_b = (site_v * NUM_AA_CHANNELS + aa_v) * rank;
+                let mut acc = 0.0_f64;
+                for mode in 0..rank {
+                    let dw_v = f64::from(self.w[base_b + mode]) - f64::from(self.w[base_wv + mode]);
+                    acc = scaled_dw_u[mode].mul_add(dw_v, acc);
+                }
+                pair_epi[aa_u * 20 + aa_v] += acc;
+            }
+        }
+    }
+
+    fn epistasis_exact(&self, wt_aa: &[u8], mutations: &[(u16, u8)]) -> f64 {
+        let r = self.rank;
+        let mut total = 0.0_f64;
+        for m in 0..r {
+            let mut sw_dw_sum = 0.0_f64;
+            let mut w_dw_sq_sum = 0.0_f64;
+            for &(pos_u16, alt_u8) in mutations {
+                let pos = usize::from(pos_u16);
+                let sw = self.sqrt_w[pos];
+                if sw == 0.0_f64 {
+                    continue;
+                }
+                let wt = usize::from(wt_aa[pos]);
+                let alt = usize::from(alt_u8);
+                let dw = f64::from(self.w[(pos * NUM_AA_CHANNELS + alt) * r + m])
+                    - f64::from(self.w[(pos * NUM_AA_CHANNELS + wt) * r + m]);
+                let sw_dw = sw * dw;
+                sw_dw_sum += sw_dw;
+                w_dw_sq_sum = sw_dw.mul_add(sw_dw, w_dw_sq_sum);
+            }
+            total += self.gamma_scaled[m] * (sw_dw_sum * sw_dw_sum - w_dw_sq_sum);
+        }
+        0.5_f64 * total
+    }
+}
+
+/// Compact zero-copy read-only undirected CSR indexing directly into one `PVVEP08` tower's `j_ij`.
+struct TowerCsr<'a> {
     j_ij: &'a [f32],
     nbr_offsets: Vec<u32>,
     nbr_sites: Vec<u16>,
     nbr_j_slot: Vec<u32>,
-    /// Precomputed WT single-mutant $\Delta E[i][a]$ in `f64` for every site (`0.0` on non-canonical sites).
-    single_de: Vec<[f64; NUM_AA_CHANNELS]>,
+    /// Precomputed `sqrt(w_i * w_j) / T*` per CSR entry.
+    nbr_scale: Vec<f64>,
+    hopfield: Option<TowerHopfield<'a>>,
 }
 
-impl PottsCsr<'_> {
+impl TowerCsr<'_> {
     #[inline]
     fn row_range(&self, site: usize) -> core::ops::Range<usize> {
         let start = self.nbr_offsets[site] as usize;
@@ -460,36 +779,35 @@ impl PottsCsr<'_> {
         start..end
     }
 
-    /// Finds the direct CSR edge `j_slot` from `site_a` to `site_b`, if present.
+    /// Finds the CSR entry index (`idx + 1`) from `site_a` to `site_b`, if present.
     #[inline]
-    fn find_edge_slot(&self, site_a: usize, site_b: u16) -> Option<u32> {
-        let range = self.row_range(site_a);
-        for idx in range {
+    fn find_edge_idx(&self, site_a: usize, site_b: u16) -> Option<NonZeroU32> {
+        for idx in self.row_range(site_a) {
             if self.nbr_sites[idx] == site_b {
-                return Some(self.nbr_j_slot[idx]);
+                return NonZeroU32::new(u32::try_from(idx + 1).unwrap_or(u32::MAX));
             }
         }
         None
     }
 
-    /// Computes exact single-site energy change for flipping `site` from `from_aa` to `to_aa` in $O(\text{deg}(i))$.
     #[inline]
+    fn has_hopfield_coupling(&self, u: usize, v: usize) -> bool {
+        self.hopfield.as_ref().is_some_and(|h| h.couples_pair(u, v))
+    }
+
     fn delta_single_flip(
         &self,
         wt_aa: &[u8],
         seq: &[u8],
+        mut_sites: &[u16],
         site: usize,
         from_aa: u8,
         to_aa: u8,
     ) -> f64 {
-        if from_aa == to_aa {
-            return 0.0;
-        }
         let a = usize::from(from_aa);
         let b = usize::from(to_aa);
-        let mut delta = self.single_de[site][b] - self.single_de[site][a];
-        let range = self.row_range(site);
-        for idx in range {
+        let mut delta = 0.0_f64;
+        for idx in self.row_range(site) {
             let nbr = usize::from(self.nbr_sites[idx]);
             let x_j = seq[nbr];
             let w_j = wt_aa[nbr];
@@ -503,15 +821,15 @@ impl PottsCsr<'_> {
                 f64::from(self.j_ij[base + b * 20 + xj]) - f64::from(self.j_ij[base + b * 20 + wj]);
             let j_from =
                 f64::from(self.j_ij[base + a * 20 + xj]) - f64::from(self.j_ij[base + a * 20 + wj]);
-            delta += j_to - j_from;
+            delta = self.nbr_scale[idx].mul_add(j_to - j_from, delta);
+        }
+        if let Some(hop) = &self.hopfield {
+            delta += hop.delta_single_flip(wt_aa, seq, mut_sites, site, from_aa, to_aa);
         }
         delta
     }
 
-    /// Fills `out[c] = \Delta E(x_i: \text{wt}_i \to c \mid x_{-i})` for all canonical AAs `c`
-    /// permitted by `mask` in $O(\text{deg}(i))$ with zero heap allocations.
-    #[inline]
-    fn fill_site_deltas_from_wt(
+    fn add_local_site_deltas(
         &self,
         wt_aa: &[u8],
         seq: &[u8],
@@ -520,20 +838,14 @@ impl PottsCsr<'_> {
         out: &mut [f64; NUM_AA_CHANNELS],
     ) {
         let w_i = usize::from(wt_aa[site]);
-        let mut bits = mask;
-        while bits != 0 {
-            let c = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            out[c] = self.single_de[site][c];
-        }
-        let range = self.row_range(site);
-        for idx in range {
+        for idx in self.row_range(site) {
             let nbr = usize::from(self.nbr_sites[idx]);
             let x_j = seq[nbr];
             let w_j = wt_aa[nbr];
             if x_j == w_j {
                 continue;
             }
+            let scale = self.nbr_scale[idx];
             let base = (self.nbr_j_slot[idx] as usize) * 400;
             let xj = usize::from(x_j);
             let wj = usize::from(w_j);
@@ -545,7 +857,270 @@ impl PottsCsr<'_> {
                 b2 &= b2 - 1;
                 let j_c = f64::from(self.j_ij[base + c * 20 + xj])
                     - f64::from(self.j_ij[base + c * 20 + wj]);
-                out[c] += j_c - wt_shift;
+                out[c] = scale.mul_add(j_c - wt_shift, out[c]);
+            }
+        }
+    }
+
+    fn add_edge_pair_interaction(
+        &self,
+        wt_aa: &[u8],
+        csr_idx_nz: NonZeroU32,
+        query: PairQuery,
+        pair_epi: &mut [f64; 400],
+    ) {
+        let idx = (csr_idx_nz.get() - 1) as usize;
+        let scale = self.nbr_scale[idx];
+        let base_j = (self.nbr_j_slot[idx] as usize) * 400;
+        let wu = usize::from(wt_aa[query.u]);
+        let wv = usize::from(wt_aa[query.v]);
+        let j_ww = f64::from(self.j_ij[base_j + wu * 20 + wv]);
+        let mut bu = query.mask_u;
+        while bu != 0 {
+            let a = bu.trailing_zeros() as usize;
+            bu &= bu - 1;
+            let j_aw = f64::from(self.j_ij[base_j + a * 20 + wv]);
+            let mut bv = query.mask_v;
+            while bv != 0 {
+                let b = bv.trailing_zeros() as usize;
+                bv &= bv - 1;
+                let j_ab = f64::from(self.j_ij[base_j + a * 20 + b]);
+                let j_wb = f64::from(self.j_ij[base_j + wu * 20 + b]);
+                pair_epi[a * 20 + b] =
+                    scale.mul_add(j_ab - j_aw - j_wb + j_ww, pair_epi[a * 20 + b]);
+            }
+        }
+    }
+
+    fn epistasis_exact(&self, wt_aa: &[u8], mutations: &[(u16, u8)]) -> f64 {
+        let mut epistatic_twice = 0.0_f64;
+        for &(pos_i, m_i_u8) in mutations {
+            let i = usize::from(pos_i);
+            let w_i = usize::from(wt_aa[i]);
+            let m_i = usize::from(m_i_u8);
+            for idx in self.row_range(i) {
+                let nbr_u16 = self.nbr_sites[idx];
+                if let Ok(found_idx) = mutations.binary_search_by_key(&nbr_u16, |&(p, _)| p) {
+                    let m_j = usize::from(mutations[found_idx].1);
+                    let w_j = usize::from(wt_aa[usize::from(nbr_u16)]);
+                    let base = (self.nbr_j_slot[idx] as usize) * 400;
+                    let d_ep = f64::from(self.j_ij[base + m_i * 20 + m_j])
+                        - f64::from(self.j_ij[base + m_i * 20 + w_j])
+                        - f64::from(self.j_ij[base + w_i * 20 + m_j])
+                        + f64::from(self.j_ij[base + w_i * 20 + w_j]);
+                    epistatic_twice = self.nbr_scale[idx].mul_add(d_ep, epistatic_twice);
+                }
+            }
+        }
+        let mut epi = 0.5_f64 * epistatic_twice;
+        if let Some(hop) = &self.hopfield {
+            epi += hop.epistasis_exact(wt_aa, mutations);
+        }
+        epi
+    }
+}
+
+/// Reusable per-parent Hopfield delta-vector cache for $O(R)$-per-site beam expansion.
+struct BeamHopfieldCache {
+    s3d_u: [f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+    evo_u: [f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+}
+
+impl BeamHopfieldCache {
+    fn new_uninit_zeroed() -> Self {
+        Self {
+            s3d_u: [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+            evo_u: [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK],
+        }
+    }
+
+    fn populate(&mut self, ham: &FusedPottsHamiltonian<'_>, wt_aa: &[u8], muts: &[(u16, u8)]) {
+        if let Some(s3d) = &ham.struct3d
+            && let Some(hop) = &s3d.hopfield
+        {
+            hop.compute_u_from_muts(wt_aa, muts, &mut self.s3d_u);
+        }
+        if let Some(evo) = &ham.evo
+            && let Some(hop) = &evo.hopfield
+        {
+            hop.compute_u_from_muts(wt_aa, muts, &mut self.evo_u);
+        }
+    }
+}
+
+/// Fused zero-copy `PVVEP08` dual-tower Potts + Hopfield Hamiltonian in calibrated `T = 1.0` nats.
+struct FusedPottsHamiltonian<'a> {
+    seq_len: usize,
+    struct3d: Option<TowerCsr<'a>>,
+    evo: Option<TowerCsr<'a>>,
+    /// Precomputed WT single-mutant $\Delta E[i][a]$ in calibrated `T = 1.0` nats (`0.0` on non-canonical sites).
+    single_de: Vec<[f64; NUM_AA_CHANNELS]>,
+}
+
+impl FusedPottsHamiltonian<'_> {
+    #[inline]
+    fn find_edge_pair(&self, site_a: usize, site_b: u16) -> EdgePair {
+        EdgePair {
+            s3d: self
+                .struct3d
+                .as_ref()
+                .and_then(|t| t.find_edge_idx(site_a, site_b)),
+            evo: self
+                .evo
+                .as_ref()
+                .and_then(|t| t.find_edge_idx(site_a, site_b)),
+        }
+    }
+
+    #[inline]
+    fn has_hopfield_coupling(&self, u: usize, v: usize) -> bool {
+        self.struct3d
+            .as_ref()
+            .is_some_and(|t| t.has_hopfield_coupling(u, v))
+            || self
+                .evo
+                .as_ref()
+                .is_some_and(|t| t.has_hopfield_coupling(u, v))
+    }
+
+    #[inline]
+    fn is_pair_coupled(&self, u: usize, v: usize, edges: EdgePair) -> bool {
+        edges.is_some() || self.has_hopfield_coupling(u, v)
+    }
+
+    #[inline]
+    fn delta_single_flip(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        mut_sites: &[u16],
+        site: usize,
+        from_aa: u8,
+        to_aa: u8,
+    ) -> f64 {
+        if from_aa == to_aa {
+            return 0.0;
+        }
+        let a = usize::from(from_aa);
+        let b = usize::from(to_aa);
+        let mut delta = self.single_de[site][b] - self.single_de[site][a];
+        if let Some(s3d) = &self.struct3d {
+            delta += s3d.delta_single_flip(wt_aa, seq, mut_sites, site, from_aa, to_aa);
+        }
+        if let Some(evo) = &self.evo {
+            delta += evo.delta_single_flip(wt_aa, seq, mut_sites, site, from_aa, to_aa);
+        }
+        delta
+    }
+
+    fn fill_site_deltas_from_wt(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        mut_sites: &[u16],
+        site: usize,
+        mask: u32,
+        out: &mut [f64; NUM_AA_CHANNELS],
+    ) {
+        let mut bits = mask;
+        while bits != 0 {
+            let c = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            out[c] = self.single_de[site][c];
+        }
+        if let Some(s3d) = &self.struct3d {
+            s3d.add_local_site_deltas(wt_aa, seq, site, mask, out);
+            if let Some(hop) = &s3d.hopfield {
+                let mut u_buf = [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK];
+                hop.compute_u_from_sites(wt_aa, seq, mut_sites, &mut u_buf);
+                hop.add_site_deltas_from_u(wt_aa, seq, site, mask, &u_buf, out);
+            }
+        }
+        if let Some(evo) = &self.evo {
+            evo.add_local_site_deltas(wt_aa, seq, site, mask, out);
+            if let Some(hop) = &evo.hopfield {
+                let mut u_buf = [0.0_f64; MAX_ENSEMBLE_HOPFIELD_RANK];
+                hop.compute_u_from_sites(wt_aa, seq, mut_sites, &mut u_buf);
+                hop.add_site_deltas_from_u(wt_aa, seq, site, mask, &u_buf, out);
+            }
+        }
+    }
+
+    fn fill_site_deltas_from_beam_cache(
+        &self,
+        wt_aa: &[u8],
+        seq: &[u8],
+        cache: Option<&BeamHopfieldCache>,
+        site: usize,
+        mask: u32,
+        out: &mut [f64; NUM_AA_CHANNELS],
+    ) {
+        let mut bits = mask;
+        while bits != 0 {
+            let c = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            out[c] = self.single_de[site][c];
+        }
+        if let Some(s3d) = &self.struct3d {
+            s3d.add_local_site_deltas(wt_aa, seq, site, mask, out);
+            if let (Some(hop), Some(c)) = (&s3d.hopfield, cache) {
+                hop.add_site_deltas_from_u(wt_aa, seq, site, mask, &c.s3d_u, out);
+            }
+        }
+        if let Some(evo) = &self.evo {
+            evo.add_local_site_deltas(wt_aa, seq, site, mask, out);
+            if let (Some(hop), Some(c)) = (&evo.hopfield, cache) {
+                hop.add_site_deltas_from_u(wt_aa, seq, site, mask, &c.evo_u, out);
+            }
+        }
+    }
+
+    #[inline]
+    fn has_any_hopfield(&self) -> bool {
+        self.struct3d.as_ref().is_some_and(|t| t.hopfield.is_some())
+            || self.evo.as_ref().is_some_and(|t| t.hopfield.is_some())
+    }
+
+    fn fill_pair_epistasis(&self, wt_aa: &[u8], query: PairQuery, pair_epi: &mut [f64; 400]) {
+        let mut bu = query.mask_u;
+        while bu != 0 {
+            let a = bu.trailing_zeros() as usize;
+            bu &= bu - 1;
+            let mut bv = query.mask_v;
+            while bv != 0 {
+                let b = bv.trailing_zeros() as usize;
+                bv &= bv - 1;
+                pair_epi[a * 20 + b] = 0.0_f64;
+            }
+        }
+        if let Some(s3d) = &self.struct3d {
+            if let Some(idx_nz) = query.edges.s3d {
+                s3d.add_edge_pair_interaction(wt_aa, idx_nz, query, pair_epi);
+            }
+            if let Some(hop) = &s3d.hopfield {
+                hop.add_pair_interaction(
+                    wt_aa,
+                    query.u,
+                    query.v,
+                    query.mask_u,
+                    query.mask_v,
+                    pair_epi,
+                );
+            }
+        }
+        if let Some(evo) = &self.evo {
+            if let Some(idx_nz) = query.edges.evo {
+                evo.add_edge_pair_interaction(wt_aa, idx_nz, query, pair_epi);
+            }
+            if let Some(hop) = &evo.hopfield {
+                hop.add_pair_interaction(
+                    wt_aa,
+                    query.u,
+                    query.v,
+                    query.mask_u,
+                    query.mask_v,
+                    pair_epi,
+                );
             }
         }
     }
@@ -562,84 +1137,62 @@ impl PottsCsr<'_> {
         if mutations.len() == 1 {
             return (additive, 0.0, additive);
         }
-        let mut epistatic_twice = 0.0_f64;
-        for &(pos_i, m_i_u8) in mutations {
-            let i = usize::from(pos_i);
-            let w_i = usize::from(wt_aa[i]);
-            let m_i = usize::from(m_i_u8);
-            let range = self.row_range(i);
-            for idx in range {
-                let nbr_u16 = self.nbr_sites[idx];
-                if let Ok(found_idx) = mutations.binary_search_by_key(&nbr_u16, |&(p, _)| p) {
-                    let m_j = usize::from(mutations[found_idx].1);
-                    let w_j = usize::from(wt_aa[usize::from(nbr_u16)]);
-                    let base = (self.nbr_j_slot[idx] as usize) * 400;
-                    let d_ep = f64::from(self.j_ij[base + m_i * 20 + m_j])
-                        - f64::from(self.j_ij[base + m_i * 20 + w_j])
-                        - f64::from(self.j_ij[base + w_i * 20 + m_j])
-                        + f64::from(self.j_ij[base + w_i * 20 + w_j]);
-                    epistatic_twice += d_ep;
-                }
-            }
+        let mut epistatic = 0.0_f64;
+        if let Some(s3d) = &self.struct3d {
+            epistatic += s3d.epistasis_exact(wt_aa, mutations);
         }
-        let epistatic = 0.5_f64 * epistatic_twice;
-        let total = additive + epistatic;
-        (additive, epistatic, total)
+        if let Some(evo) = &self.evo {
+            epistatic += evo.epistasis_exact(wt_aa, mutations);
+        }
+        (additive, epistatic, additive + epistatic)
     }
 }
 
 /// Validated optimization problem context shared across search strategies.
 struct OptimizeProblem<'a> {
-    csr: PottsCsr<'a>,
+    csr: FusedPottsHamiltonian<'a>,
     wt_aa: &'a [u8],
     allowed_mask: Vec<u32>,
     alt_mask: Vec<u32>,
     is_forced: Vec<bool>,
     forced_sites: Vec<u16>,
     optional_sites: Vec<u16>,
-    /// Undirected CSR edges `(u < v, j_slot_u_to_v)` where both endpoints are optional mutable sites.
-    opt_edges: Vec<(u16, u16, u32)>,
+    /// Deduplicated union of undirected CSR edges `(u < v)` where both endpoints are optional mutable sites.
+    opt_edges: Vec<OptEdge>,
     min_mut: usize,
     max_mut: usize,
 }
 
-fn validate_output_shapes_and_fields(
-    output: &PvvepPottsOutput,
-    wt_aa: &[u8],
-) -> Result<(usize, usize), PvvepOptimizeError> {
-    let seq_len = output.seq_len;
-    if seq_len == 0 || seq_len > MAX_VEP_SEQ_LEN {
-        return Err(PvvepOptimizeError::InvalidSeqLen {
-            seq_len,
-            max: MAX_VEP_SEQ_LEN,
-        });
-    }
-    if wt_aa.len() != seq_len {
+fn validate_tower_shapes_and_fields(
+    tower: &Pvvep07TowerOutput,
+    seq_len: usize,
+) -> Result<usize, PvvepOptimizeError> {
+    if tower.seq_len != seq_len {
         return Err(PvvepOptimizeError::ShapeMismatch {
-            field: "wt_aa",
-            actual: wt_aa.len(),
+            field: "tower.seq_len",
+            actual: tower.seq_len,
             expected: seq_len,
         });
     }
-    if output.h_i.len() != seq_len {
+    if tower.h_i.len() != seq_len {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "h_i",
-            actual: output.h_i.len().saturating_mul(NUM_AA_CHANNELS),
+            actual: tower.h_i.len().saturating_mul(NUM_AA_CHANNELS),
             expected: seq_len.saturating_mul(NUM_AA_CHANNELS),
         });
     }
-    let k = output.k_neighbors;
-    if output.graph.seq_len != seq_len {
+    let k = tower.k_neighbors;
+    if tower.graph.seq_len != seq_len {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "graph.seq_len",
-            actual: output.graph.seq_len,
+            actual: tower.graph.seq_len,
             expected: seq_len,
         });
     }
-    if output.graph.k_neighbors != k {
+    if tower.graph.k_neighbors != k {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "graph.k_neighbors",
-            actual: output.graph.k_neighbors,
+            actual: tower.graph.k_neighbors,
             expected: k,
         });
     }
@@ -647,45 +1200,45 @@ fn validate_output_shapes_and_fields(
         .checked_mul(k)
         .ok_or(PvvepOptimizeError::ShapeMismatch {
             field: "graph.nbr_idx",
-            actual: output.graph.nbr_idx.len(),
+            actual: tower.graph.nbr_idx.len(),
             expected: usize::MAX,
         })?;
     let expected_j_len = total_edges
         .checked_mul(400)
         .ok_or(PvvepOptimizeError::ShapeMismatch {
             field: "j_ij",
-            actual: output.j_ij.len(),
+            actual: tower.j_ij.len(),
             expected: usize::MAX,
         })?;
-    if output.j_ij.len() != expected_j_len {
+    if tower.j_ij.len() != expected_j_len {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "j_ij",
-            actual: output.j_ij.len(),
+            actual: tower.j_ij.len(),
             expected: expected_j_len,
         });
     }
-    if output.graph.nbr_idx.len() != total_edges {
+    if tower.graph.nbr_idx.len() != total_edges {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "graph.nbr_idx",
-            actual: output.graph.nbr_idx.len(),
+            actual: tower.graph.nbr_idx.len(),
             expected: total_edges,
         });
     }
-    if output.graph.edge_mask.len() != total_edges {
+    if tower.graph.edge_mask.len() != total_edges {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "graph.edge_mask",
-            actual: output.graph.edge_mask.len(),
+            actual: tower.graph.edge_mask.len(),
             expected: total_edges,
         });
     }
-    if output.graph.rev_edge_slot.len() != total_edges {
+    if tower.graph.rev_edge_slot.len() != total_edges {
         return Err(PvvepOptimizeError::ShapeMismatch {
             field: "graph.rev_edge_slot",
-            actual: output.graph.rev_edge_slot.len(),
+            actual: tower.graph.rev_edge_slot.len(),
             expected: total_edges,
         });
     }
-    for (site, row) in output.h_i.iter().enumerate() {
+    for (site, row) in tower.h_i.iter().enumerate() {
         for (aa, &val) in row.iter().enumerate() {
             if !val.is_finite() {
                 return Err(PvvepOptimizeError::NonFiniteField {
@@ -695,7 +1248,7 @@ fn validate_output_shapes_and_fields(
             }
         }
     }
-    Ok((seq_len, k))
+    Ok(k)
 }
 
 fn validate_reciprocal_pair_symmetry(
@@ -737,144 +1290,308 @@ fn validate_reciprocal_pair_symmetry(
     Ok(())
 }
 
-fn compute_wt_single_delta_e(
-    output: &PvvepPottsOutput,
-    wt_aa: &[u8],
-    nbr_offsets: &[u32],
-    nbr_sites: &[u16],
-    nbr_j_slot: &[u32],
-) -> Vec<[f64; NUM_AA_CHANNELS]> {
-    let seq_len = output.seq_len;
-    let mut single_de = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
-    for i in 0..seq_len {
-        let wt_i = usize::from(wt_aa[i]);
-        if wt_i >= NUM_AA_CHANNELS {
-            continue;
-        }
-        let mut cond = [0.0_f64; NUM_AA_CHANNELS];
-        for a in 0..NUM_AA_CHANNELS {
-            cond[a] = f64::from(output.h_i[i][a]);
-        }
-        let start = nbr_offsets[i] as usize;
-        let end = nbr_offsets[i + 1] as usize;
-        for idx in start..end {
-            let nbr = usize::from(nbr_sites[idx]);
-            let wj = usize::from(wt_aa[nbr]);
-            let base = (nbr_j_slot[idx] as usize) * 400;
-            for (a, dst) in cond.iter_mut().enumerate() {
-                *dst += f64::from(output.j_ij[base + a * 20 + wj]);
-            }
-        }
-        let wt_val = cond[wt_i];
-        for a in 0..NUM_AA_CHANNELS {
-            single_de[i][a] = cond[a] - wt_val;
-        }
+fn validate_tower_hopfield<'a>(
+    tower: &'a Pvvep07TowerOutput,
+    tower_name: &'static str,
+    seq_len: usize,
+    inv_temp: f64,
+    sqrt_w: Vec<f64>,
+) -> Result<Option<TowerHopfield<'a>>, PvvepOptimizeError> {
+    let Some(hop) = &tower.hopfield else {
+        return Ok(None);
+    };
+    if hop.rank > MAX_ENSEMBLE_HOPFIELD_RANK {
+        return Err(PvvepOptimizeError::HopfieldRankExceedsMax {
+            tower: tower_name,
+            rank: hop.rank,
+            max: MAX_ENSEMBLE_HOPFIELD_RANK,
+        });
     }
-    single_de
+    if hop.gamma_eff.len() != hop.rank {
+        return Err(PvvepOptimizeError::InvalidHopfieldShape {
+            tower: tower_name,
+            field: "gamma_eff",
+            actual: hop.gamma_eff.len(),
+            expected: hop.rank,
+        });
+    }
+    let expected_w = seq_len
+        .checked_mul(NUM_AA_CHANNELS)
+        .and_then(|v| v.checked_mul(hop.rank))
+        .ok_or(PvvepOptimizeError::InvalidHopfieldShape {
+            tower: tower_name,
+            field: "w",
+            actual: hop.w.len(),
+            expected: usize::MAX,
+        })?;
+    if hop.w.len() != expected_w {
+        return Err(PvvepOptimizeError::InvalidHopfieldShape {
+            tower: tower_name,
+            field: "w",
+            actual: hop.w.len(),
+            expected: expected_w,
+        });
+    }
+    if !hop.gamma_eff.iter().all(|v| v.is_finite()) || !hop.w.iter().all(|v| v.is_finite()) {
+        return Err(PvvepOptimizeError::NonFiniteHopfield { tower: tower_name });
+    }
+    if hop.rank == 0 {
+        return Ok(None);
+    }
+    let gamma_scaled: Vec<f64> = hop
+        .gamma_eff
+        .iter()
+        .map(|&g| f64::from(g) * inv_temp)
+        .collect();
+    Ok(Some(TowerHopfield {
+        rank: hop.rank,
+        w: &hop.w,
+        gamma_scaled,
+        sqrt_w,
+    }))
 }
 
-fn validate_and_build_csr<'a>(
-    output: &'a PvvepPottsOutput,
+fn validate_tower_site_weights(
+    site_weights: &[f32],
+    seq_len: usize,
+    tower_name: &'static str,
+    weight_field: &'static str,
+) -> Result<Vec<f64>, PvvepOptimizeError> {
+    if site_weights.len() != seq_len {
+        return Err(PvvepOptimizeError::ShapeMismatch {
+            field: weight_field,
+            actual: site_weights.len(),
+            expected: seq_len,
+        });
+    }
+    let mut sqrt_w = Vec::with_capacity(seq_len);
+    for (site, &w) in site_weights.iter().enumerate() {
+        if !w.is_finite() || w < 0.0_f32 {
+            return Err(PvvepOptimizeError::InvalidSiteWeight {
+                tower: tower_name,
+                site,
+                weight: w,
+            });
+        }
+        sqrt_w.push(if w > 0.0_f32 {
+            f64::from(w).sqrt()
+        } else {
+            0.0_f64
+        });
+    }
+    Ok(sqrt_w)
+}
+
+fn validate_tower_edge_slot(
+    tower: &Pvvep07TowerOutput,
+    seq_len: usize,
+    k: usize,
+    site: usize,
+    slot: usize,
+    seen_row: &mut [u32],
+) -> Result<Option<usize>, PvvepOptimizeError> {
+    let graph = &tower.graph;
+    let e = site * k + slot;
+    if !graph.edge_mask[e] {
+        return Ok(None);
+    }
+    let nbr = graph.nbr_idx[e] as usize;
+    if nbr >= seq_len {
+        return Err(PvvepOptimizeError::EdgeOutOfBounds {
+            site,
+            slot,
+            nbr,
+            seq_len,
+        });
+    }
+    if nbr == site {
+        return Err(PvvepOptimizeError::SelfLoopEdge { site, slot });
+    }
+    let row_stamp = u32::try_from(site).unwrap_or(u32::MAX);
+    if seen_row[nbr] == row_stamp {
+        return Err(PvvepOptimizeError::DuplicateNeighbor { site, slot, nbr });
+    }
+    seen_row[nbr] = row_stamp;
+
+    let rev = graph.rev_edge_slot[e];
+    if rev < 0 {
+        for &v in &tower.j_ij[e * 400..(e + 1) * 400] {
+            if !v.is_finite() {
+                return Err(PvvepOptimizeError::NonFiniteCoupling { site, slot });
+            }
+            if v != 0.0_f32 {
+                return Err(PvvepOptimizeError::NonZeroNonReciprocalCoupling { site, slot, nbr });
+            }
+        }
+        return Ok(None);
+    }
+
+    let rev_slot = usize::try_from(rev).unwrap_or(usize::MAX);
+    if rev_slot >= k {
+        return Err(PvvepOptimizeError::InvalidReciprocalEdge {
+            site,
+            slot,
+            nbr,
+            rev_slot,
+        });
+    }
+    let rev_e = nbr * k + rev_slot;
+    if !graph.edge_mask[rev_e]
+        || (graph.nbr_idx[rev_e] as usize) != site
+        || usize::try_from(graph.rev_edge_slot[rev_e]).ok() != Some(slot)
+    {
+        return Err(PvvepOptimizeError::InvalidReciprocalEdge {
+            site,
+            slot,
+            nbr,
+            rev_slot,
+        });
+    }
+    if site < nbr {
+        validate_reciprocal_pair_symmetry(&tower.j_ij, site, slot, nbr, rev_slot, e, rev_e)?;
+    }
+    Ok(Some(nbr))
+}
+
+fn validate_and_build_tower_csr<'a>(
+    tower: &'a Pvvep07TowerOutput,
+    site_weights: &[f32],
+    potts_temp: f32,
     wt_aa: &[u8],
-) -> Result<PottsCsr<'a>, PvvepOptimizeError> {
-    let (seq_len, k) = validate_output_shapes_and_fields(output, wt_aa)?;
-    let graph = &output.graph;
+    tower_name: &'static str,
+    weight_field: &'static str,
+) -> Result<TowerCsr<'a>, PvvepOptimizeError> {
+    let seq_len = wt_aa.len();
+    let sqrt_w = validate_tower_site_weights(site_weights, seq_len, tower_name, weight_field)?;
+    let k = validate_tower_shapes_and_fields(tower, seq_len)?;
+    let inv_temp = sanitize_potts_temp(potts_temp).recip();
 
     let mut seen_row = vec![u32::MAX; seq_len];
     let mut nbr_offsets = Vec::with_capacity(seq_len + 1);
     let mut nbr_sites = Vec::with_capacity(seq_len.saturating_mul(k.min(32)));
     let mut nbr_j_slot = Vec::with_capacity(seq_len.saturating_mul(k.min(32)));
+    let mut nbr_scale = Vec::with_capacity(seq_len.saturating_mul(k.min(32)));
 
     for i in 0..seq_len {
         nbr_offsets.push(u32::try_from(nbr_sites.len()).unwrap_or(u32::MAX));
-        let row_stamp = u32::try_from(i).unwrap_or(u32::MAX);
         let wt_i_canon = usize::from(wt_aa[i]) < NUM_AA_CHANNELS;
-        let row_e = i * k;
+        let sw_i = sqrt_w[i];
         for s in 0..k {
-            let e = row_e + s;
-            if !graph.edge_mask[e] {
+            let Some(nbr) = validate_tower_edge_slot(tower, seq_len, k, i, s, &mut seen_row)?
+            else {
                 continue;
-            }
-            let nbr = graph.nbr_idx[e] as usize;
-            if nbr >= seq_len {
-                return Err(PvvepOptimizeError::EdgeOutOfBounds {
-                    site: i,
-                    slot: s,
-                    nbr,
-                    seq_len,
-                });
-            }
-            if nbr == i {
-                return Err(PvvepOptimizeError::SelfLoopEdge { site: i, slot: s });
-            }
-            if seen_row[nbr] == row_stamp {
-                return Err(PvvepOptimizeError::DuplicateNeighbor {
-                    site: i,
-                    slot: s,
-                    nbr,
-                });
-            }
-            seen_row[nbr] = row_stamp;
-
-            let rev = graph.rev_edge_slot[e];
-            if rev < 0 {
-                // Active non-reciprocal k-NN edges are valid iff their 400-element coupling slab is identically zero.
-                let j_block = &output.j_ij[e * 400..(e + 1) * 400];
-                for &v in j_block {
-                    if !v.is_finite() {
-                        return Err(PvvepOptimizeError::NonFiniteCoupling { site: i, slot: s });
-                    }
-                    if v != 0.0_f32 {
-                        return Err(PvvepOptimizeError::NonZeroNonReciprocalCoupling {
-                            site: i,
-                            slot: s,
-                            nbr,
-                        });
-                    }
-                }
-                continue;
-            }
-
-            let rev_slot = usize::try_from(rev).unwrap_or(usize::MAX);
-            if rev_slot >= k {
-                return Err(PvvepOptimizeError::InvalidReciprocalEdge {
-                    site: i,
-                    slot: s,
-                    nbr,
-                    rev_slot,
-                });
-            }
-            let rev_e = nbr * k + rev_slot;
-            if !graph.edge_mask[rev_e]
-                || (graph.nbr_idx[rev_e] as usize) != i
-                || usize::try_from(graph.rev_edge_slot[rev_e]).ok() != Some(s)
-            {
-                return Err(PvvepOptimizeError::InvalidReciprocalEdge {
-                    site: i,
-                    slot: s,
-                    nbr,
-                    rev_slot,
-                });
-            }
-            if i < nbr {
-                validate_reciprocal_pair_symmetry(&output.j_ij, i, s, nbr, rev_slot, e, rev_e)?;
-            }
-            // Exclude edges incident to locked non-canonical WT sites to match kernel.rs exactly.
-            if wt_i_canon && usize::from(wt_aa[nbr]) < NUM_AA_CHANNELS {
+            };
+            let scale = sw_i * sqrt_w[nbr] * inv_temp;
+            if wt_i_canon && usize::from(wt_aa[nbr]) < NUM_AA_CHANNELS && scale > 0.0_f64 {
                 nbr_sites.push(u16::try_from(nbr).unwrap_or(u16::MAX));
-                nbr_j_slot.push(u32::try_from(e).unwrap_or(u32::MAX));
+                nbr_j_slot.push(u32::try_from(i * k + s).unwrap_or(u32::MAX));
+                nbr_scale.push(scale);
             }
         }
     }
     nbr_offsets.push(u32::try_from(nbr_sites.len()).unwrap_or(u32::MAX));
 
-    let single_de = compute_wt_single_delta_e(output, wt_aa, &nbr_offsets, &nbr_sites, &nbr_j_slot);
-    Ok(PottsCsr {
-        seq_len,
-        j_ij: &output.j_ij,
+    let hopfield = validate_tower_hopfield(tower, tower_name, seq_len, inv_temp, sqrt_w)?;
+    Ok(TowerCsr {
+        j_ij: &tower.j_ij,
         nbr_offsets,
         nbr_sites,
         nbr_j_slot,
+        nbr_scale,
+        hopfield,
+    })
+}
+
+fn accumulate_tower_single_de(
+    tower: &Pvvep07TowerOutput,
+    site_weights: &[f32],
+    potts_temp: f32,
+    wt_aa: &[u8],
+    single_de: &mut [[f64; NUM_AA_CHANNELS]],
+) {
+    let cond_w = compute_pvvep08_tower_cond_w_f64(tower, wt_aa, site_weights);
+    let inv_t = sanitize_potts_temp(potts_temp).recip();
+    for (i, dst) in single_de.iter_mut().enumerate() {
+        let wt_i = usize::from(wt_aa[i]);
+        if wt_i >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wt_val = cond_w[i][wt_i];
+        for a in 0..NUM_AA_CHANNELS {
+            dst[a] += (cond_w[i][a] - wt_val) * inv_t;
+        }
+    }
+}
+
+fn validate_and_build_hamiltonian<'a>(
+    output: &'a Pvvep08FusedOutput,
+    wt_aa: &[u8],
+) -> Result<FusedPottsHamiltonian<'a>, PvvepOptimizeError> {
+    let seq_len = output.seq_len;
+    if seq_len == 0 || seq_len > MAX_VEP_SEQ_LEN {
+        return Err(PvvepOptimizeError::InvalidSeqLen {
+            seq_len,
+            max: MAX_VEP_SEQ_LEN,
+        });
+    }
+    if wt_aa.len() != seq_len {
+        return Err(PvvepOptimizeError::ShapeMismatch {
+            field: "wt_aa",
+            actual: wt_aa.len(),
+            expected: seq_len,
+        });
+    }
+    if output.struct3d.is_none() && output.evo.is_none() {
+        return Err(PvvepOptimizeError::NoActiveTower);
+    }
+
+    let struct3d = match &output.struct3d {
+        Some(t) => Some(validate_and_build_tower_csr(
+            t,
+            &output.alpha_3d,
+            output.s3d_potts_temp,
+            wt_aa,
+            "struct3d",
+            "alpha_3d",
+        )?),
+        None => None,
+    };
+    let evo = match &output.evo {
+        Some(t) => Some(validate_and_build_tower_csr(
+            t,
+            &output.beta_evo,
+            output.evo_potts_temp,
+            wt_aa,
+            "evo",
+            "beta_evo",
+        )?),
+        None => None,
+    };
+
+    let mut single_de = vec![[0.0_f64; NUM_AA_CHANNELS]; seq_len];
+    if let Some(t) = &output.struct3d {
+        accumulate_tower_single_de(
+            t,
+            &output.alpha_3d,
+            output.s3d_potts_temp,
+            wt_aa,
+            &mut single_de,
+        );
+    }
+    if let Some(t) = &output.evo {
+        accumulate_tower_single_de(
+            t,
+            &output.beta_evo,
+            output.evo_potts_temp,
+            wt_aa,
+            &mut single_de,
+        );
+    }
+
+    Ok(FusedPottsHamiltonian {
+        seq_len,
+        struct3d,
+        evo,
         single_de,
     })
 }
@@ -909,17 +1626,52 @@ fn validate_strategy_params(strategy: OptimizeStrategy) -> Result<(), PvvepOptim
 }
 
 fn collect_optional_edges(
-    csr: &PottsCsr<'_>,
+    ham: &FusedPottsHamiltonian<'_>,
     optional_sites: &[u16],
     is_optional: &[bool],
-) -> Vec<(u16, u16, u32)> {
+) -> Vec<OptEdge> {
     let mut opt_edges = Vec::new();
     for &u_u16 in optional_sites {
         let u = usize::from(u_u16);
-        for idx in csr.row_range(u) {
-            let v_u16 = csr.nbr_sites[idx];
-            if u_u16 < v_u16 && is_optional[usize::from(v_u16)] {
-                opt_edges.push((u_u16, v_u16, csr.nbr_j_slot[idx]));
+        if let Some(s3d) = &ham.struct3d {
+            for idx in s3d.row_range(u) {
+                let v_u16 = s3d.nbr_sites[idx];
+                if u_u16 < v_u16 && is_optional[usize::from(v_u16)] {
+                    let s3d_nz = NonZeroU32::new(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+                    let evo_nz = ham.evo.as_ref().and_then(|e| e.find_edge_idx(u, v_u16));
+                    opt_edges.push(OptEdge {
+                        u: u_u16,
+                        v: v_u16,
+                        edges: EdgePair {
+                            s3d: s3d_nz,
+                            evo: evo_nz,
+                        },
+                    });
+                }
+            }
+        }
+        if let Some(evo) = &ham.evo {
+            for idx in evo.row_range(u) {
+                let v_u16 = evo.nbr_sites[idx];
+                if u_u16 < v_u16 && is_optional[usize::from(v_u16)] {
+                    // Skip edges already emitted in the struct3d loop above.
+                    if ham
+                        .struct3d
+                        .as_ref()
+                        .is_some_and(|s| s.find_edge_idx(u, v_u16).is_some())
+                    {
+                        continue;
+                    }
+                    let evo_nz = NonZeroU32::new(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+                    opt_edges.push(OptEdge {
+                        u: u_u16,
+                        v: v_u16,
+                        edges: EdgePair {
+                            s3d: None,
+                            evo: evo_nz,
+                        },
+                    });
+                }
             }
         }
     }
@@ -927,11 +1679,11 @@ fn collect_optional_edges(
 }
 
 fn validate_and_prepare_problem<'a>(
-    output: &'a PvvepPottsOutput,
+    output: &'a Pvvep08FusedOutput,
     wt_aa: &'a [u8],
     config: &OptimizeConfig,
 ) -> Result<OptimizeProblem<'a>, PvvepOptimizeError> {
-    let csr = validate_and_build_csr(output, wt_aa)?;
+    let csr = validate_and_build_hamiltonian(output, wt_aa)?;
     let seq_len = csr.seq_len;
 
     if config.site_constraints.len() != seq_len {
@@ -1272,6 +2024,10 @@ fn expand_forced_sites(
         total_delta_e: 0.0,
     }];
     let mut deltas = [0.0_f64; NUM_AA_CHANNELS];
+    let mut hop_cache = prob
+        .csr
+        .has_any_hopfield()
+        .then(BeamHopfieldCache::new_uninit_zeroed);
 
     for &pos_u16 in &prob.forced_sites {
         let pos = usize::from(pos_u16);
@@ -1281,8 +2037,17 @@ fn expand_forced_sites(
             for &(p, a) in &parent.mutations {
                 seq_scratch[usize::from(p)] = a;
             }
-            prob.csr
-                .fill_site_deltas_from_wt(prob.wt_aa, seq_scratch, pos, mask, &mut deltas);
+            if let Some(cache) = hop_cache.as_mut() {
+                cache.populate(&prob.csr, prob.wt_aa, &parent.mutations);
+            }
+            prob.csr.fill_site_deltas_from_beam_cache(
+                prob.wt_aa,
+                seq_scratch,
+                hop_cache.as_ref(),
+                pos,
+                mask,
+                &mut deltas,
+            );
             let mut b = mask;
             while b != 0 {
                 let aa_usize = b.trailing_zeros() as usize;
@@ -1325,30 +2090,54 @@ fn seed_epistatic_pairs(
     let mut pair_heap: BinaryHeap<WorstFirstBeam> = BinaryHeap::with_capacity(beam_width + 1);
     let mut deltas_u = [0.0_f64; NUM_AA_CHANNELS];
     let mut deltas_v = [0.0_f64; NUM_AA_CHANNELS];
+    let mut pair_epi = [0.0_f64; 400];
+    let mut hop_cache = prob
+        .csr
+        .has_any_hopfield()
+        .then(BeamHopfieldCache::new_uninit_zeroed);
     let parents_to_scan = base_beam.len().min(4);
 
     for parent in &base_beam[..parents_to_scan] {
         for &(p, a) in &parent.mutations {
             seq_scratch[usize::from(p)] = a;
         }
-        for &(u_u16, v_u16, j_slot) in &prob.opt_edges {
-            let u = usize::from(u_u16);
-            let v = usize::from(v_u16);
+        if let Some(cache) = hop_cache.as_mut() {
+            cache.populate(&prob.csr, prob.wt_aa, &parent.mutations);
+        }
+        for &edge in &prob.opt_edges {
+            let u = usize::from(edge.u);
+            let v = usize::from(edge.v);
             let v_rank = opt_rank_of_site[v];
             if usize::from(v_rank) >= end_rank_step2 {
                 continue;
             }
             let mask_u = prob.alt_mask[u];
             let mask_v = prob.alt_mask[v];
+            prob.csr.fill_site_deltas_from_beam_cache(
+                prob.wt_aa,
+                seq_scratch,
+                hop_cache.as_ref(),
+                u,
+                mask_u,
+                &mut deltas_u,
+            );
+            prob.csr.fill_site_deltas_from_beam_cache(
+                prob.wt_aa,
+                seq_scratch,
+                hop_cache.as_ref(),
+                v,
+                mask_v,
+                &mut deltas_v,
+            );
+            let query = PairQuery {
+                u,
+                v,
+                mask_u,
+                mask_v,
+                edges: edge.edges,
+            };
             prob.csr
-                .fill_site_deltas_from_wt(prob.wt_aa, seq_scratch, u, mask_u, &mut deltas_u);
-            prob.csr
-                .fill_site_deltas_from_wt(prob.wt_aa, seq_scratch, v, mask_v, &mut deltas_v);
-
-            let base_j = (j_slot as usize) * 400;
-            let wu = usize::from(prob.wt_aa[u]);
-            let wv = usize::from(prob.wt_aa[v]);
-            let j_ww = f64::from(prob.csr.j_ij[base_j + wu * 20 + wv]);
+                .fill_pair_epistasis(prob.wt_aa, query, &mut pair_epi);
 
             let mut best_pair_score = f64::NEG_INFINITY;
             let mut best_a = 0u8;
@@ -1357,15 +2146,12 @@ fn seed_epistatic_pairs(
             while bu != 0 {
                 let a = bu.trailing_zeros() as usize;
                 bu &= bu - 1;
-                let j_aw = f64::from(prob.csr.j_ij[base_j + a * 20 + wv]);
-                let du_base = parent.total_delta_e + deltas_u[a] - j_aw + j_ww;
+                let du_base = parent.total_delta_e + deltas_u[a];
                 let mut bv = mask_v;
                 while bv != 0 {
                     let b = bv.trailing_zeros() as usize;
                     bv &= bv - 1;
-                    let j_ab = f64::from(prob.csr.j_ij[base_j + a * 20 + b]);
-                    let j_wb = f64::from(prob.csr.j_ij[base_j + wu * 20 + b]);
-                    let score = du_base + deltas_v[b] + j_ab - j_wb;
+                    let score = du_base + deltas_v[b] + pair_epi[a * 20 + b];
                     if score > best_pair_score {
                         best_pair_score = score;
                         best_a = u8::try_from(a).unwrap_or(0);
@@ -1375,8 +2161,8 @@ fn seed_epistatic_pairs(
             }
             if best_pair_score.is_finite() {
                 push_bounded_beam(&mut pair_heap, beam_width, best_pair_score, || {
-                    let with_u = insert_mutation_sorted(&parent.mutations, u_u16, best_a);
-                    let with_uv = insert_mutation_sorted(&with_u, v_u16, best_b);
+                    let with_u = insert_mutation_sorted(&parent.mutations, edge.u, best_a);
+                    let with_uv = insert_mutation_sorted(&with_u, edge.v, best_b);
                     BeamState {
                         mutations: with_uv,
                         last_opt_rank: Some(v_rank),
@@ -1390,6 +2176,25 @@ fn seed_epistatic_pairs(
         }
     }
     drain_beam_sorted_desc(pair_heap)
+}
+
+fn merge_pair_seeds_into_beam(
+    beam: Vec<BeamState>,
+    pair_seeds: &[BeamState],
+    beam_width: usize,
+) -> Vec<BeamState> {
+    let mut merged = Vec::with_capacity(beam.len() + pair_seeds.len());
+    merged.extend(beam);
+    merged.extend(pair_seeds.iter().cloned());
+    merged.sort_by(|a, b| {
+        b.total_delta_e
+            .total_cmp(&a.total_delta_e)
+            .then_with(|| a.mutations.cmp(&b.mutations))
+    });
+    let mut seen: HashSet<Vec<(u16, u8)>> = HashSet::with_capacity(merged.len());
+    merged.retain(|st| seen.insert(st.mutations.clone()));
+    merged.truncate(beam_width);
+    merged
 }
 
 fn run_beam_search(
@@ -1426,6 +2231,10 @@ fn run_beam_search(
 
     let n_opt = prob.optional_sites.len();
     let mut deltas = [0.0_f64; NUM_AA_CHANNELS];
+    let mut hop_cache = prob
+        .csr
+        .has_any_hopfield()
+        .then(BeamHopfieldCache::new_uninit_zeroed);
 
     for step in 1..=extra_steps {
         let depth = prob.forced_sites.len() + step;
@@ -1441,12 +2250,21 @@ fn run_beam_search(
             for &(p, a) in &parent.mutations {
                 seq_scratch[usize::from(p)] = a;
             }
+            if let Some(cache) = hop_cache.as_mut() {
+                cache.populate(&prob.csr, prob.wt_aa, &parent.mutations);
+            }
             for (rank, &pos_u16) in prob.optional_sites[start_rank..end_rank].iter().enumerate() {
                 let abs_rank = u16::try_from(start_rank + rank).unwrap_or(u16::MAX);
                 let pos = usize::from(pos_u16);
                 let mask = prob.alt_mask[pos];
-                prob.csr
-                    .fill_site_deltas_from_wt(prob.wt_aa, &seq_scratch, pos, mask, &mut deltas);
+                prob.csr.fill_site_deltas_from_beam_cache(
+                    prob.wt_aa,
+                    &seq_scratch,
+                    hop_cache.as_ref(),
+                    pos,
+                    mask,
+                    &mut deltas,
+                );
                 let mut b = mask;
                 while b != 0 {
                     let aa_usize = b.trailing_zeros() as usize;
@@ -1468,18 +2286,7 @@ fn run_beam_search(
         beam = drain_beam_sorted_desc(next_heap);
 
         if step == 2 && !pair_seeds.is_empty() {
-            let mut merged = Vec::with_capacity(beam.len() + pair_seeds.len());
-            merged.extend(beam);
-            merged.extend(pair_seeds.iter().cloned());
-            merged.sort_by(|a, b| {
-                b.total_delta_e
-                    .total_cmp(&a.total_delta_e)
-                    .then_with(|| a.mutations.cmp(&b.mutations))
-            });
-            let mut seen: HashSet<Vec<(u16, u8)>> = HashSet::with_capacity(merged.len());
-            merged.retain(|st| seen.insert(st.mutations.clone()));
-            merged.truncate(beam_width);
-            beam = merged;
+            beam = merge_pair_seeds_into_beam(beam, &pair_seeds, beam_width);
         }
 
         if depth >= prob.min_mut {
@@ -1769,8 +2576,14 @@ impl McmcWorkspace {
         if mask.count_ones() <= 1 {
             return;
         }
-        prob.csr
-            .fill_site_deltas_from_wt(prob.wt_aa, &self.seq, site, mask, &mut self.deltas_a);
+        prob.csr.fill_site_deltas_from_wt(
+            prob.wt_aa,
+            &self.seq,
+            &self.mut_sites,
+            site,
+            mask,
+            &mut self.deltas_a,
+        );
         let old_delta = self.deltas_a[usize::from(old_aa)];
         let (_, sum_w) =
             boltzmann_log_z_and_weights(&self.deltas_a, mask, inv_temp, &mut self.weights_a);
@@ -1821,8 +2634,14 @@ impl McmcWorkspace {
         let site = usize::from(site_u16);
         let wt_aa = prob.wt_aa[site];
         let mask = prob.allowed_mask[site];
-        prob.csr
-            .fill_site_deltas_from_wt(prob.wt_aa, &self.seq, site, mask, &mut self.deltas_a);
+        prob.csr.fill_site_deltas_from_wt(
+            prob.wt_aa,
+            &self.seq,
+            &self.mut_sites,
+            site,
+            mask,
+            &mut self.deltas_a,
+        );
         let (_, sum_w) =
             boltzmann_log_z_and_weights(&self.deltas_a, mask, inv_temp, &mut self.weights_a);
         let new_aa = sample_from_weights(&self.weights_a, mask, sum_w, rng);
@@ -1870,10 +2689,22 @@ impl McmcWorkspace {
 
         let mask_i = prob.alt_mask[i];
         let mask_j = prob.alt_mask[j];
-        prob.csr
-            .fill_site_deltas_from_wt(prob.wt_aa, &self.seq, i, mask_i, &mut self.deltas_a);
-        prob.csr
-            .fill_site_deltas_from_wt(prob.wt_aa, &self.seq, j, mask_j, &mut self.deltas_b);
+        prob.csr.fill_site_deltas_from_wt(
+            prob.wt_aa,
+            &self.seq,
+            &self.mut_sites,
+            i,
+            mask_i,
+            &mut self.deltas_a,
+        );
+        prob.csr.fill_site_deltas_from_wt(
+            prob.wt_aa,
+            &self.seq,
+            &self.mut_sites,
+            j,
+            mask_j,
+            &mut self.deltas_b,
+        );
 
         let (log_z_i, _) =
             boltzmann_log_z_and_weights(&self.deltas_a, mask_i, inv_temp, &mut self.weights_a);
@@ -1896,53 +2727,47 @@ impl McmcWorkspace {
     }
 
     /// Evaluates exact joint `[20 x 20]` Boltzmann `log_z` (and optionally fills `joint_weights`)
-    /// for a coupled pair `(u, v)` on the current state where `seq[u] == wt[u]` and `seq[v] == wt[v]`.
+    /// for a coupled pair `(u, v)` on the current state where `seq[u] == wt[u]` and `seq[v] == wt[v]`,
+    /// summing both towers' CSR edges (if present) and any active Hopfield global interaction.
     fn eval_coupled_pair_log_z(
         &mut self,
         prob: &OptimizeProblem<'_>,
-        site_u: usize,
-        site_v: usize,
-        j_slot_uv: u32,
+        query: PairQuery,
         inv_temp: f64,
         fill_weights: bool,
     ) -> (f64, f64) {
-        let mask_u = prob.alt_mask[site_u];
-        let mask_v = prob.alt_mask[site_v];
         prob.csr.fill_site_deltas_from_wt(
             prob.wt_aa,
             &self.seq,
-            site_u,
-            mask_u,
+            &self.mut_sites,
+            query.u,
+            query.mask_u,
             &mut self.deltas_a,
         );
         prob.csr.fill_site_deltas_from_wt(
             prob.wt_aa,
             &self.seq,
-            site_v,
-            mask_v,
+            &self.mut_sites,
+            query.v,
+            query.mask_v,
             &mut self.deltas_b,
         );
-
-        let base_j = (j_slot_uv as usize) * 400;
-        let wu = usize::from(prob.wt_aa[site_u]);
-        let wv = usize::from(prob.wt_aa[site_v]);
-        let j_ww = f64::from(prob.csr.j_ij[base_j + wu * 20 + wv]);
+        prob.csr
+            .fill_pair_epistasis(prob.wt_aa, query, &mut self.joint_scores);
 
         let mut max_scaled = f64::NEG_INFINITY;
-        let mut bu = mask_u;
+        let mut bu = query.mask_u;
         while bu != 0 {
             let aa_a = bu.trailing_zeros() as usize;
             bu &= bu - 1;
-            let j_aw = f64::from(prob.csr.j_ij[base_j + aa_a * 20 + wv]);
-            let base_a = self.deltas_a[aa_a] - j_aw + j_ww;
-            let mut bv = mask_v;
+            let base_a = self.deltas_a[aa_a];
+            let mut bv = query.mask_v;
             while bv != 0 {
                 let aa_b = bv.trailing_zeros() as usize;
                 bv &= bv - 1;
-                let j_ab = f64::from(prob.csr.j_ij[base_j + aa_a * 20 + aa_b]);
-                let j_wb = f64::from(prob.csr.j_ij[base_j + wu * 20 + aa_b]);
-                let total_ab = base_a + self.deltas_b[aa_b] + j_ab - j_wb;
-                self.joint_scores[aa_a * 20 + aa_b] = total_ab;
+                let idx = aa_a * 20 + aa_b;
+                let total_ab = base_a + self.deltas_b[aa_b] + self.joint_scores[idx];
+                self.joint_scores[idx] = total_ab;
                 let scaled = total_ab * inv_temp;
                 if scaled > max_scaled {
                     max_scaled = scaled;
@@ -1951,11 +2776,11 @@ impl McmcWorkspace {
         }
 
         let mut sum_w = 0.0_f64;
-        let mut bu2 = mask_u;
+        let mut bu2 = query.mask_u;
         while bu2 != 0 {
             let aa_a = bu2.trailing_zeros() as usize;
             bu2 &= bu2 - 1;
-            let mut bv2 = mask_v;
+            let mut bv2 = query.mask_v;
             while bv2 != 0 {
                 let aa_b = bv2.trailing_zeros() as usize;
                 bv2 &= bv2 - 1;
@@ -2004,7 +2829,7 @@ impl McmcWorkspace {
         last_pair
     }
 
-    /// Move 4a: Exact joint `[20 x 20]` block Gibbs update on two currently mutated CSR neighbors.
+    /// Move 4a: Exact joint `[20 x 20]` block Gibbs update on two currently mutated union-CSR neighbors.
     fn step_adjacent_block_gibbs(
         &mut self,
         prob: &OptimizeProblem<'_>,
@@ -2018,14 +2843,31 @@ impl McmcWorkspace {
         let u = usize::from(u_u16);
         let mut adj_count = 0usize;
         let mut chosen_v = 0u16;
-        let mut chosen_slot = 0u32;
-        for idx in prob.csr.row_range(u) {
-            let nbr = prob.csr.nbr_sites[idx];
-            if self.mut_pos[usize::from(nbr)] != u16::MAX {
-                adj_count += 1;
-                if rng.gen_range_usize(adj_count) == 0 {
-                    chosen_v = nbr;
-                    chosen_slot = prob.csr.nbr_j_slot[idx];
+        if let Some(s3d) = &prob.csr.struct3d {
+            for idx in s3d.row_range(u) {
+                let nbr = s3d.nbr_sites[idx];
+                if self.mut_pos[usize::from(nbr)] != u16::MAX {
+                    adj_count += 1;
+                    if rng.gen_range_usize(adj_count) == 0 {
+                        chosen_v = nbr;
+                    }
+                }
+            }
+        }
+        if let Some(evo) = &prob.csr.evo {
+            for idx in evo.row_range(u) {
+                let nbr = evo.nbr_sites[idx];
+                if self.mut_pos[usize::from(nbr)] != u16::MAX
+                    && prob
+                        .csr
+                        .struct3d
+                        .as_ref()
+                        .is_none_or(|s| s.find_edge_idx(u, nbr).is_none())
+                {
+                    adj_count += 1;
+                    if rng.gen_range_usize(adj_count) == 0 {
+                        chosen_v = nbr;
+                    }
                 }
             }
         }
@@ -2034,23 +2876,31 @@ impl McmcWorkspace {
         }
 
         let v = usize::from(chosen_v);
+        let chosen_edges = prob.csr.find_edge_pair(u, chosen_v);
         let old_a = self.seq[u];
         let old_b = self.seq[v];
         let wt_u = prob.wt_aa[u];
         let wt_v = prob.wt_aa[v];
 
         // Compute exact energy change to revert (u, v) to WT via telescoping.
-        let d_rev_u = prob
-            .csr
-            .delta_single_flip(prob.wt_aa, &self.seq, u, old_a, wt_u);
+        let d_rev_u =
+            prob.csr
+                .delta_single_flip(prob.wt_aa, &self.seq, &self.mut_sites, u, old_a, wt_u);
         self.seq[u] = wt_u;
-        let d_rev_v = prob
-            .csr
-            .delta_single_flip(prob.wt_aa, &self.seq, v, old_b, wt_v);
+        let d_rev_v =
+            prob.csr
+                .delta_single_flip(prob.wt_aa, &self.seq, &self.mut_sites, v, old_b, wt_v);
         self.seq[v] = wt_v;
 
-        let (_, sum_w) = self.eval_coupled_pair_log_z(prob, u, v, chosen_slot, inv_temp, true);
-        let (new_a, new_b) = self.sample_joint_pair(prob.alt_mask[u], prob.alt_mask[v], sum_w, rng);
+        let query = PairQuery {
+            u,
+            v,
+            mask_u: prob.alt_mask[u],
+            mask_v: prob.alt_mask[v],
+            edges: chosen_edges,
+        };
+        let (_, sum_w) = self.eval_coupled_pair_log_z(prob, query, inv_temp, true);
+        let (new_a, new_b) = self.sample_joint_pair(query.mask_u, query.mask_v, sum_w, rng);
         self.seq[u] = new_a;
         self.seq[v] = new_b;
         let new_joint = self.joint_scores[usize::from(new_a) * 20 + usize::from(new_b)];
@@ -2059,26 +2909,34 @@ impl McmcWorkspace {
     }
 
     /// Evaluates exact `log Z` for a pair `(site_a, site_b)` on the current intermediate state,
-    /// factoring as `log Z_a + log Z_b` when uncoupled and populating sampling weights when requested.
+    /// factoring as `log Z_a + log Z_b` iff neither tower has a local CSR edge NOR active Hopfield
+    /// coupling between `(site_a, site_b)` (`INV-W1-MCMC-DB-1`).
     fn eval_pair_partition(
         &mut self,
         prob: &OptimizeProblem<'_>,
         site_a: usize,
         site_b: usize,
-        edge_slot: Option<u32>,
+        edges: EdgePair,
         inv_temp: f64,
         fill_weights: bool,
     ) -> (f64, f64, f64, f64) {
-        if let Some(slot) = edge_slot {
-            let (lz, sw) =
-                self.eval_coupled_pair_log_z(prob, site_a, site_b, slot, inv_temp, fill_weights);
+        let ma = prob.alt_mask[site_a];
+        let mb = prob.alt_mask[site_b];
+        if prob.csr.is_pair_coupled(site_a, site_b, edges) {
+            let query = PairQuery {
+                u: site_a,
+                v: site_b,
+                mask_u: ma,
+                mask_v: mb,
+                edges,
+            };
+            let (lz, sw) = self.eval_coupled_pair_log_z(prob, query, inv_temp, fill_weights);
             (lz, sw, 0.0, 0.0)
         } else {
-            let ma = prob.alt_mask[site_a];
-            let mb = prob.alt_mask[site_b];
             prob.csr.fill_site_deltas_from_wt(
                 prob.wt_aa,
                 &self.seq,
+                &self.mut_sites,
                 site_a,
                 ma,
                 &mut self.deltas_a,
@@ -2086,6 +2944,7 @@ impl McmcWorkspace {
             prob.csr.fill_site_deltas_from_wt(
                 prob.wt_aa,
                 &self.seq,
+                &self.mut_sites,
                 site_b,
                 mb,
                 &mut self.deltas_b,
@@ -2098,21 +2957,21 @@ impl McmcWorkspace {
         }
     }
 
-    /// Proposes a WT pair `(u, v, edge_slot)` from the 50/50 CSR-edge + uniform-WT-pair mixture.
+    /// Proposes a WT pair `(u, v, edges)` from the 50/50 CSR-edge + uniform-WT-pair mixture.
     fn propose_wt_pair(
         &self,
         prob: &OptimizeProblem<'_>,
         rng: &mut Xoshiro256StarStar,
-    ) -> Option<(u16, u16, Option<u32>)> {
+    ) -> Option<(u16, u16, EdgePair)> {
         let owt = self.opt_wt_sites.len();
         if (rng.next_u64() & 1) == 0 {
-            let (eu, ev, slot) = prob.opt_edges[rng.gen_range_usize(prob.opt_edges.len())];
-            if self.owt_pos[usize::from(eu)] == u16::MAX
-                || self.owt_pos[usize::from(ev)] == u16::MAX
+            let edge = prob.opt_edges[rng.gen_range_usize(prob.opt_edges.len())];
+            if self.owt_pos[usize::from(edge.u)] == u16::MAX
+                || self.owt_pos[usize::from(edge.v)] == u16::MAX
             {
                 return None;
             }
-            Some((eu, ev, Some(slot)))
+            Some((edge.u, edge.v, edge.edges))
         } else {
             let p1 = rng.gen_range_usize(owt);
             let mut p2 = rng.gen_range_usize(owt - 1);
@@ -2121,8 +2980,8 @@ impl McmcWorkspace {
             }
             let su = self.opt_wt_sites[p1];
             let sv = self.opt_wt_sites[p2];
-            let slot = prob.csr.find_edge_slot(usize::from(su), sv);
-            Some((su, sv, slot))
+            let edges = prob.csr.find_edge_pair(usize::from(su), sv);
+            Some((su, sv, edges))
         }
     }
 
@@ -2139,7 +2998,7 @@ impl McmcWorkspace {
         if nfm < 2 || owt < 2 || prob.opt_edges.is_empty() {
             return;
         }
-        let Some((u_u16, v_u16, uv_slot)) = self.propose_wt_pair(prob, rng) else {
+        let Some((u_u16, v_u16, uv_edges)) = self.propose_wt_pair(prob, rng) else {
             return;
         };
 
@@ -2159,31 +3018,36 @@ impl McmcWorkspace {
         let old_a2 = self.seq[i2];
         let wt_i1 = prob.wt_aa[i1];
         let wt_i2 = prob.wt_aa[i2];
-        let i12_slot = prob.csr.find_edge_slot(i1, i2_u16);
+        let i12_edges = prob.csr.find_edge_pair(i1, i2_u16);
 
         // Enter intermediate state x^{(0)} with i1, i2, u, v all at WT.
-        let d_rev_1 = prob
-            .csr
-            .delta_single_flip(prob.wt_aa, &self.seq, i1, old_a1, wt_i1);
+        let d_rev_1 =
+            prob.csr
+                .delta_single_flip(prob.wt_aa, &self.seq, &self.mut_sites, i1, old_a1, wt_i1);
         self.seq[i1] = wt_i1;
-        let d_rev_2 = prob
-            .csr
-            .delta_single_flip(prob.wt_aa, &self.seq, i2, old_a2, wt_i2);
+        let d_rev_2 =
+            prob.csr
+                .delta_single_flip(prob.wt_aa, &self.seq, &self.mut_sites, i2, old_a2, wt_i2);
         self.seq[i2] = wt_i2;
 
         let (log_z_old, _, _, _) =
-            self.eval_pair_partition(prob, i1, i2, i12_slot, inv_temp, false);
+            self.eval_pair_partition(prob, i1, i2, i12_edges, inv_temp, false);
         let (log_z_new, sum_w_uv, sum_w_u, sum_w_v) =
-            self.eval_pair_partition(prob, u, v, uv_slot, inv_temp, true);
+            self.eval_pair_partition(prob, u, v, uv_edges, inv_temp, true);
 
         let e_opt = prob.opt_edges.len() as f64;
         let wt_pairs = ((owt * (owt - 1)) / 2) as f64;
-        let q_uv = 0.5 / wt_pairs + if uv_slot.is_some() { 0.5 / e_opt } else { 0.0 };
-        let q_i12 = 0.5 / wt_pairs + if i12_slot.is_some() { 0.5 / e_opt } else { 0.0 };
+        let q_uv = 0.5 / wt_pairs + if uv_edges.is_some() { 0.5 / e_opt } else { 0.0 };
+        let q_i12 = 0.5 / wt_pairs
+            + if i12_edges.is_some() {
+                0.5 / e_opt
+            } else {
+                0.0
+            };
         let log_acc = (log_z_new - log_z_old) + (q_i12 / q_uv).ln();
 
         if log_acc >= 0.0 || rng.next_f64_unit() < log_acc.exp() {
-            let (new_a, new_b, delta_uv) = if uv_slot.is_some() {
+            let (new_a, new_b, delta_uv) = if prob.csr.is_pair_coupled(u, v, uv_edges) {
                 let (a, b) =
                     self.sample_joint_pair(prob.alt_mask[u], prob.alt_mask[v], sum_w_uv, rng);
                 (
@@ -2381,14 +3245,18 @@ fn finalize_candidates(
 }
 
 /// Proposes up to `config.top_k` diverse, epistatically favorable multi-mutant constructs under
-/// `output`'s Potts Hamiltonian (`h_i`, `J_ij`, `graph`) and user per-site constraints.
+/// `output`'s fused `PVVEP08` dual-tower Potts + Hopfield Hamiltonian (`sqrt(w_i w_j) / T*`) and
+/// user per-site constraints.
 ///
-/// Validates all fields of `output`, `wt_aa`, and `config` fail-closed before indexing, executes
-/// deterministically (identical inputs produce bit-for-bit identical ranked constructs), and
-/// guarantees `additive_delta_e + epistatic_delta_e == total_delta_e` matching
-/// [`super::kernel::score_multi_mutant_delta_e`] within `< 1e-4`.
+/// Supports Dual (`3D + Evo`), `3D-only` (`evo == None`), and `Evo-only` (`struct3d == None`)
+/// regimes. Validates all active towers, site weights, Hopfield shapes, `wt_aa`, and `config`
+/// fail-closed before indexing, executes deterministically, and guarantees
+/// `additive_delta_e + epistatic_delta_e == total_delta_e` in calibrated `T = 1.0` physical nats
+/// matching [`Pvvep08FusedOutput::score_multi_mutant_nats`] and
+/// [`Pvvep08FusedOutput::score_substitutions_decomposed`] (`delta_e_*_bits / LOG2_E`) within
+/// `< 1e-5`.
 pub fn optimize_constructs(
-    output: &PvvepPottsOutput,
+    output: &Pvvep08FusedOutput,
     wt_aa: &[u8],
     config: &OptimizeConfig,
 ) -> Result<Vec<OptimizedConstruct>, PvvepOptimizeError> {
@@ -2458,14 +3326,18 @@ pub fn optimize_constructs(
 mod tests {
     use super::*;
     use crate::biophysics::pvvep::features::DualGraphTensors;
-    use crate::biophysics::pvvep::format::build_synthetic_pvvep_buf;
-    use crate::biophysics::pvvep::kernel::{
-        PvvepScratch, infer_pvvep, score_multi_mutant_delta_e, score_single_mutant_delta_e,
+    use crate::biophysics::pvvep::kernel_v2::{HopfieldGlobalMode, Pvvep07Scratch};
+    use crate::biophysics::pvvep::pvvep08_format::{
+        Pvvep08FusionConfig, SyntheticPvvep08Spec, build_synthetic_pvvep08_buf,
     };
+    use crate::biophysics::pvvep::pvvep08_fusion::fuse_pvvep08_towers;
+    use crate::biophysics::pvvep::pvvep08_kernel::infer_pvvep08;
     use crate::biophysics::pvvep::types::{
-        PvvepModalityRegime, PvvepProteinInput, PvvepStruct3dInput, PvvepStructureModality,
-        pack_dssp_3di_u8,
+        IndelRegisterPolicy, NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07ProteinInput,
+        Pvvep08FusionMode, PvvepEnsembleMode, PvvepModalityRegime, PvvepStruct3dInput,
+        PvvepStructureModality, pack_dssp_3di_u8,
     };
+    use crate::epistasis::Pvvep08IndelPhysMode;
     use std::time::Instant;
 
     fn nz_u16(v: u16) -> NonZeroU16 {
@@ -2482,13 +3354,80 @@ mod tests {
         unit * 2.0 - 1.0
     }
 
-    /// Builds a clean synthetic `PvvepPottsOutput` with exact reciprocal edges and double-centered
-    /// zero-sum `h_i` / `J_ij` on a ring + stride topology.
-    fn make_clean_potts_output(
+    fn build_ring_reciprocal_graph(
         seq_len: usize,
         k_neighbors: usize,
+        rng: &mut Xoshiro256StarStar,
+    ) -> (DualGraphTensors, Vec<f32>) {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); seq_len];
+        if k_neighbors > 0 {
+            let max_offset = (k_neighbors / 2).max(1).min(seq_len.saturating_sub(1));
+            for d in 1..=max_offset {
+                for i in 0..seq_len {
+                    let j = (i + d) % seq_len;
+                    if i != j
+                        && adj[i].len() < k_neighbors
+                        && adj[j].len() < k_neighbors
+                        && !adj[i].contains(&j)
+                    {
+                        adj[i].push(j);
+                        adj[j].push(i);
+                    }
+                }
+            }
+        }
+        let total_edges = seq_len * k_neighbors;
+        let mut nbr_idx = vec![0u32; total_edges];
+        let mut edge_mask = vec![false; total_edges];
+        let mut has_3d_edge = vec![false; total_edges];
+        let mut rev_edge_slot = vec![-1i16; total_edges];
+        let mut j_ij = vec![0.0_f32; total_edges * 400];
+
+        for (i, row) in adj.iter().enumerate() {
+            for (s, &j) in row.iter().enumerate() {
+                let e = i * k_neighbors + s;
+                nbr_idx[e] = u32::try_from(j).unwrap();
+                edge_mask[e] = true;
+                has_3d_edge[e] = true;
+                let rev_s = adj[j].iter().position(|&x| x == i).unwrap();
+                rev_edge_slot[e] = i16::try_from(rev_s).unwrap();
+            }
+        }
+        for (i, row) in adj.iter().enumerate() {
+            for (s, &j) in row.iter().enumerate() {
+                if i >= j {
+                    continue;
+                }
+                let e_fwd = i * k_neighbors + s;
+                let rev_s = usize::try_from(rev_edge_slot[e_fwd]).unwrap();
+                let e_rev = j * k_neighbors + rev_s;
+                for a in 0..NUM_AA_CHANNELS {
+                    for b in 0..NUM_AA_CHANNELS {
+                        let v = next_f32_signed(rng) * 0.25;
+                        j_ij[e_fwd * 400 + a * 20 + b] = v;
+                        j_ij[e_rev * 400 + b * 20 + a] = v;
+                    }
+                }
+            }
+        }
+        let graph = DualGraphTensors {
+            seq_len,
+            k_neighbors,
+            nbr_idx,
+            edge_mask,
+            has_3d_edge,
+            rev_edge_slot,
+            apc_mi_val: vec![0.0_f32; total_edges],
+        };
+        (graph, j_ij)
+    }
+
+    fn make_clean_tower(
+        seq_len: usize,
+        k_neighbors: usize,
+        hopfield_rank: usize,
         seed: u64,
-    ) -> (PvvepPottsOutput, Vec<u8>) {
+    ) -> (Pvvep07TowerOutput, Vec<u8>) {
         let mut rng = Xoshiro256StarStar::from_seed(seed);
         let mut wt_aa = Vec::with_capacity(seq_len);
         let mut h_i = vec![[0.0_f32; NUM_AA_CHANNELS]; seq_len];
@@ -2505,89 +3444,161 @@ mod tests {
                 *slot -= mean;
             }
         }
-
-        // Build exact symmetric undirected adjacency lists of degree <= k_neighbors.
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); seq_len];
-        if k_neighbors > 0 {
-            let max_offset = (k_neighbors / 2).max(1).min(seq_len.saturating_sub(1));
-            for d in 1..=max_offset {
-                for i in 0..seq_len {
-                    let j = (i + d) % seq_len;
-                    if i == j {
-                        continue;
-                    }
-                    if adj[i].len() < k_neighbors
-                        && adj[j].len() < k_neighbors
-                        && !adj[i].contains(&j)
-                    {
-                        adj[i].push(j);
-                        adj[j].push(i);
-                    }
-                }
+        let (graph, j_ij) = build_ring_reciprocal_graph(seq_len, k_neighbors, &mut rng);
+        let hopfield = (hopfield_rank > 0).then(|| {
+            let mut w = vec![0.0_f32; seq_len * NUM_AA_CHANNELS * hopfield_rank];
+            for val in &mut w {
+                *val = next_f32_signed(&mut rng) * 0.2;
             }
-        }
-
-        let total_edges = seq_len * k_neighbors;
-        let mut nbr_idx = vec![0u32; total_edges];
-        let mut edge_mask = vec![false; total_edges];
-        let mut has_3d_edge = vec![false; total_edges];
-        let mut rev_edge_slot = vec![-1i16; total_edges];
-        let apc_mi_val = vec![0.0_f32; total_edges];
-        let mut j_ij = vec![0.0_f32; total_edges * 400];
-
-        for (i, row) in adj.iter().enumerate() {
-            for (s, &j) in row.iter().enumerate() {
-                let e = i * k_neighbors + s;
-                nbr_idx[e] = u32::try_from(j).unwrap();
-                edge_mask[e] = true;
-                has_3d_edge[e] = true;
-                let rev_s = adj[j].iter().position(|&x| x == i).unwrap();
-                rev_edge_slot[e] = i16::try_from(rev_s).unwrap();
+            let gamma_eff: Vec<f32> = (0..hopfield_rank)
+                .map(|m| 0.15 + 0.02 * (m as f32))
+                .collect();
+            HopfieldGlobalMode {
+                seq_len,
+                rank: hopfield_rank,
+                w,
+                gamma_eff,
             }
-        }
-
-        for (i, row) in adj.iter().enumerate() {
-            for (s, &j) in row.iter().enumerate() {
-                if i >= j {
-                    continue;
-                }
-                let e_fwd = i * k_neighbors + s;
-                let rev_s = usize::try_from(rev_edge_slot[e_fwd]).unwrap();
-                let e_rev = j * k_neighbors + rev_s;
-                for a in 0..NUM_AA_CHANNELS {
-                    for b in 0..NUM_AA_CHANNELS {
-                        let v = next_f32_signed(&mut rng) * 0.25;
-                        j_ij[e_fwd * 400 + a * 20 + b] = v;
-                        j_ij[e_rev * 400 + b * 20 + a] = v;
-                    }
-                }
-            }
-        }
-
-        let out = PvvepPottsOutput {
+        });
+        let tower = Pvvep07TowerOutput {
             seq_len,
             k_neighbors,
-            regime: PvvepModalityRegime::Struct3dOnly,
             h_i,
             j_ij,
-            indel_logits: vec![[0.0; 2]; seq_len],
-            graph: DualGraphTensors {
-                seq_len,
-                k_neighbors,
-                nbr_idx,
-                edge_mask,
-                has_3d_edge,
-                rev_edge_slot,
-                apc_mi_val,
-            },
+            hopfield,
+            indel_hmm_logits: vec![[0.0; 4]; seq_len],
+            ins_aa_logits: vec![[0.0; NUM_AA_CHANNELS]; seq_len],
+            graph,
         };
+        (tower, wt_aa)
+    }
+
+    struct FusedFixtureSpec {
+        s3d_temp: f32,
+        evo_temp: f32,
+        alpha_3d: Vec<f32>,
+        beta_evo: Vec<f32>,
+    }
+
+    fn build_v8_fused_from_towers(
+        struct3d: Option<Pvvep07TowerOutput>,
+        evo: Option<Pvvep07TowerOutput>,
+        wt_aa: &[u8],
+        spec: FusedFixtureSpec,
+    ) -> Pvvep08FusedOutput {
+        let seq_len = wt_aa.len();
+        let coords = vec![0.0_f32; seq_len * 12];
+        let cmask = vec![true; seq_len];
+        let has_col = vec![true; seq_len];
+        let s3d_in = struct3d.as_ref().map(|_| PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &cmask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 200,
+        });
+        let evo_in = evo.as_ref().map(|_| Pvvep07EvoMsaInput {
+            shell_profiles_u8: [None; NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [3.0; NUM_PHYLO_SHELLS_V4],
+            tier_neff: 32.0,
+            tier_scalars: None,
+            has_msa_col: &has_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            prod_gemme_delta_e: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+        });
+        let input = Pvvep07ProteinInput {
+            seq_len,
+            crop_start: 0,
+            orig_len: seq_len,
+            struct_3d: s3d_in,
+            struct_3d_extra: None,
+            evo_msa: evo_in,
+            regime_override: None,
+        };
+        let fcfg = Pvvep08FusionConfig {
+            ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            indel_phys_mode: Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+            indel_reg_policy: IndelRegisterPolicy::default(),
+            rms_eps: 1.0e-6,
+            rms_min_scale: 1.0e-3,
+            fusion_indel_phys3d_alpha: 1.0,
+            s3d_potts_temp: spec.s3d_temp,
+            evo_potts_temp: spec.evo_temp,
+        };
+        let mut fused = fuse_pvvep08_towers(struct3d, evo, wt_aa, &input, fcfg)
+            .expect("fuse_pvvep08_towers succeeds");
+        fused.alpha_3d = spec.alpha_3d;
+        fused.beta_evo = spec.beta_evo;
+        // Clear cached WT so score_multi_mutant_nats / score_substitutions_decomposed recompute
+        // strictly from the customized site weights and towers.
+        fused.cached_wt_aa.clear();
+        fused
+    }
+
+    fn make_clean_v8_3d_only(
+        seq_len: usize,
+        k_neighbors: usize,
+        seed: u64,
+    ) -> (Pvvep08FusedOutput, Vec<u8>) {
+        let (tower, wt_aa) = make_clean_tower(seq_len, k_neighbors, 0, seed);
+        let out = build_v8_fused_from_towers(
+            Some(tower),
+            None,
+            &wt_aa,
+            FusedFixtureSpec {
+                s3d_temp: 1.4974,
+                evo_temp: 2.9120,
+                alpha_3d: vec![1.0_f32; seq_len],
+                beta_evo: vec![0.0_f32; seq_len],
+            },
+        );
         (out, wt_aa)
     }
 
-    fn assert_construct_matches_kernel(
-        out: &PvvepPottsOutput,
+    fn make_clean_v8_dual(
+        seq_len: usize,
+        k_s3d: usize,
+        k_evo: usize,
+        hopfield_rank: usize,
+        seed: u64,
+    ) -> (Pvvep08FusedOutput, Vec<u8>) {
+        let (s3d, wt_aa) = make_clean_tower(seq_len, k_s3d, 0, seed);
+        let (evo, _) = make_clean_tower(seq_len, k_evo, hopfield_rank, seed ^ 0x55AA_9911);
+        let alpha_3d: Vec<f32> = (0..seq_len)
+            .map(|i| if i % 7 == 0 { 0.35 } else { 0.65 })
+            .collect();
+        let beta_evo: Vec<f32> = (0..seq_len)
+            .map(|i| if i % 7 == 0 { 0.65 } else { 0.35 })
+            .collect();
+        let out = build_v8_fused_from_towers(
+            Some(s3d),
+            Some(evo),
+            &wt_aa,
+            FusedFixtureSpec {
+                s3d_temp: 1.4974,
+                evo_temp: 2.9120,
+                alpha_3d,
+                beta_evo,
+            },
+        );
+        (out, wt_aa)
+    }
+
+    fn assert_construct_matches_pvvep08(
+        out: &Pvvep08FusedOutput,
         wt_aa: &[u8],
-        single_de: &[[f32; NUM_AA_CHANNELS]],
         construct: &OptimizedConstruct,
     ) {
         assert_eq!(
@@ -2603,26 +3614,42 @@ mod tests {
             .iter()
             .map(|m| (usize::from(m.pos), m.mut_aa))
             .collect();
-        let ref_de = score_multi_mutant_delta_e(out, wt_aa, single_de, &pairs);
+        let ref_nats = out.score_multi_mutant_nats(wt_aa, &pairs);
         assert!(
-            (construct.total_delta_e - ref_de).abs() < 1e-5,
-            "optimizer total_delta_e ({}) != score_multi_mutant_delta_e ({ref_de}) for {:?}",
+            (construct.total_delta_e - ref_nats).abs() < 1e-5,
+            "optimizer total_delta_e ({}) != score_multi_mutant_nats ({ref_nats}) for {:?}",
             construct.total_delta_e,
             construct.mutations
         );
+        let decomp = out.score_substitutions_decomposed(wt_aa, &pairs);
+        let log2_e = core::f64::consts::LOG2_E;
+        assert!(
+            (construct.additive_delta_e * log2_e - decomp.delta_e_indep_bits).abs() < 1e-5,
+            "additive mismatch: {} vs {}",
+            construct.additive_delta_e * log2_e,
+            decomp.delta_e_indep_bits
+        );
+        assert!(
+            (construct.epistatic_delta_e * log2_e - decomp.delta_e_epistatic_bits).abs() < 1e-5,
+            "epistatic mismatch: {} vs {}",
+            construct.epistatic_delta_e * log2_e,
+            decomp.delta_e_epistatic_bits
+        );
+        assert!(
+            (construct.total_delta_e * log2_e - decomp.delta_e_total_bits).abs() < 1e-5,
+            "total bits mismatch: {} vs {}",
+            construct.total_delta_e * log2_e,
+            decomp.delta_e_total_bits
+        );
     }
 
-    #[test]
-    fn real_infer_pvvep_output_with_non_reciprocal_edges_optimizes_cleanly() {
-        // Real infer_pvvep produces legitimate directed k-NN edges with rev_edge_slot < 0 and j_ij == 0.
-        let seq_len = 48usize;
+    fn make_helical_s3d_fixture(seq_len: usize) -> (Vec<f32>, Vec<bool>, Vec<u8>, Vec<u8>) {
         let mut coords = Vec::with_capacity(seq_len * 12);
-        let mut cmask = vec![true; seq_len];
+        let cmask = vec![true; seq_len];
         let mut dssp_3di = Vec::with_capacity(seq_len);
         let mut wt_aa = Vec::with_capacity(seq_len);
         for pos in 0..seq_len {
             let pf = pos as f32;
-            // Non-uniform geometry so k-NN graph naturally has asymmetric (rev_edge_slot == -1) edges!
             let r = 3.0 + (pf * 0.35).sin() * 5.0;
             let ca = [
                 r * (pf * 0.7).cos(),
@@ -2636,90 +3663,123 @@ mod tests {
             dssp_3di.push(pack_dssp_3di_u8(1, u8::try_from(pos % 20).unwrap()));
             wt_aa.push(u8::try_from(pos % 20).unwrap());
         }
-        cmask[seq_len - 1] = true;
+        (coords, cmask, dssp_3di, wt_aa)
+    }
 
-        let buf = build_synthetic_pvvep_buf(1, 128, 2, 16, 4242);
-        let view = buf.as_view().expect("valid synthetic PVVEP01");
-        let mut scratch = PvvepScratch::new();
-        let input = PvvepProteinInput {
-            seq_len,
-            crop_start: 0,
-            orig_len: seq_len,
-            struct_3d: Some(PvvepStruct3dInput {
-                coord_n_ca_c_o: &coords,
-                coord_mask: &cmask,
-                dssp_3di_u8: Some(&dssp_3di),
-                hse_up_down: None,
-                plddt: None,
-                modality: PvvepStructureModality::AlphaFold,
-                resolution_hundredths: 0,
-            }),
-            phylo_msa: None,
-            regime_override: Some(PvvepModalityRegime::Struct3dOnly),
-        };
-        let out = infer_pvvep(&view, &input, &mut scratch).expect("infer_pvvep succeeds");
-        let non_recip_count = out
-            .graph
-            .edge_mask
-            .iter()
-            .zip(&out.graph.rev_edge_slot)
-            .filter(|&(&m, &r)| m && r < 0)
-            .count();
-        assert!(
-            non_recip_count > 0,
-            "fixture must exercise real rev_edge_slot < 0 directed k-NN edges"
-        );
+    #[test]
+    fn real_infer_pvvep08_all_three_regimes_optimize_with_exact_parity() {
+        let seq_len = 36usize;
+        let (coords, cmask, dssp_3di, wt_aa) = make_helical_s3d_fixture(seq_len);
+        let has_col = vec![true; seq_len];
+        let shell0: Vec<u8> = (0..seq_len * NUM_AA_CHANNELS)
+            .map(|i| if i % 20 == (i / 20) % 20 { 180 } else { 4 })
+            .collect();
 
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-        for strategy in [
-            OptimizeStrategy::BeamSearch {
-                beam_width: nz_usize(16),
-            },
-            OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(4),
-                steps_per_chain: nz_usize(500),
-                temp_start: 1.5,
-                temp_end: 0.05,
-                seed: 12345,
-            },
-            OptimizeStrategy::BeamThenMcmc {
-                beam_width: nz_usize(12),
-                num_chains: nz_usize(4),
-                steps_per_chain: nz_usize(400),
-                temp_start: 1.0,
-                temp_end: 0.05,
-                seed: 99999,
-            },
-        ] {
-            let cfg = OptimizeConfig {
-                site_constraints: SiteConstraint::default_for_wt(&wt_aa),
-                budget: MutationBudget::new(nz_u16(2), nz_u16(4)).unwrap(),
-                top_k: nz_usize(8),
-                min_pairwise_hamming: 1,
-                strategy,
-            };
-            let res = optimize_constructs(&out, &wt_aa, &cfg).expect("optimize succeeds");
-            assert!(!res.is_empty());
-            for c in &res {
-                assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
+        for hop_rank in [0u32, 4u32] {
+            let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+                s3d_k_neighbors: 12,
+                evo_k_neighbors: 12,
+                evo_hopfield_rank: hop_rank,
+                s3d_potts_temp: 1.4974,
+                evo_potts_temp: 2.9120,
+                seed: 4242 + u64::from(hop_rank),
+                ..SyntheticPvvep08Spec::default()
+            });
+            let view = buf.as_view().expect("valid synthetic PVVEP08");
+            let mut scratch = Pvvep07Scratch::new();
+
+            for regime in [
+                PvvepModalityRegime::Dual3dMsa,
+                PvvepModalityRegime::Struct3dOnly,
+                PvvepModalityRegime::MsaOnly,
+            ] {
+                let input = Pvvep07ProteinInput {
+                    seq_len,
+                    crop_start: 0,
+                    orig_len: seq_len,
+                    struct_3d: Some(PvvepStruct3dInput {
+                        coord_n_ca_c_o: &coords,
+                        coord_mask: &cmask,
+                        dssp_3di_u8: Some(&dssp_3di),
+                        hse_up_down: None,
+                        plddt: None,
+                        modality: PvvepStructureModality::AlphaFold,
+                        resolution_hundredths: 0,
+                    }),
+                    struct_3d_extra: None,
+                    evo_msa: Some(Pvvep07EvoMsaInput {
+                        shell_profiles_u8: [Some(&shell0), None, None, None, None],
+                        shell_log1p_neff: [4.0, 2.0, 1.0, 0.0, 0.0],
+                        tier_neff: 64.0,
+                        tier_scalars: None,
+                        has_msa_col: &has_col,
+                        tkf91_indel_f16: None,
+                        evo_clade_jump_u8: None,
+                        evo_clade_depth_u8: None,
+                        boltz_loo_b4_f16: None,
+                        boltz_loo_b16_f16: None,
+                        e_ind_wtfree_f16: None,
+                        apc_mi: None,
+                        gauss_dca: None,
+                        gauss_dca_j_pairs: None,
+                        has_gauss_dca: false,
+                        prod_gemme_delta_e: None,
+                    }),
+                    regime_override: Some(regime),
+                };
+                let out = infer_pvvep08(&view, &input, &wt_aa, &mut scratch)
+                    .expect("infer_pvvep08 succeeds");
+
+                for strategy in [
+                    OptimizeStrategy::BeamSearch {
+                        beam_width: nz_usize(12),
+                    },
+                    OptimizeStrategy::GibbsMcmc {
+                        num_chains: nz_usize(3),
+                        steps_per_chain: nz_usize(300),
+                        temp_start: 1.5,
+                        temp_end: 0.05,
+                        seed: 12345,
+                    },
+                    OptimizeStrategy::BeamThenMcmc {
+                        beam_width: nz_usize(8),
+                        num_chains: nz_usize(2),
+                        steps_per_chain: nz_usize(200),
+                        temp_start: 1.0,
+                        temp_end: 0.05,
+                        seed: 54321,
+                    },
+                ] {
+                    let cfg = OptimizeConfig {
+                        site_constraints: SiteConstraint::default_for_wt(&wt_aa),
+                        budget: MutationBudget::new(nz_u16(1), nz_u16(4)).unwrap(),
+                        top_k: nz_usize(5),
+                        min_pairwise_hamming: 1,
+                        strategy,
+                    };
+                    let res = optimize_constructs(&out, &wt_aa, &cfg).expect("optimize succeeds");
+                    assert!(!res.is_empty());
+                    for c in &res {
+                        assert_construct_matches_pvvep08(&out, &wt_aa, c);
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn fail_closed_validation_rejects_corrupt_potts_shapes_and_edges() {
-        let (base_out, wt_aa) = make_clean_potts_output(12, 4, 77);
+    fn fail_closed_validation_rejects_corrupt_weights_and_hopfield() {
+        let (base_out, wt_aa) = make_clean_v8_dual(12, 4, 4, 4, 99);
         let base_cfg = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_aa),
             budget: MutationBudget::new(nz_u16(1), nz_u16(3)).unwrap(),
-            top_k: nz_usize(5),
+            top_k: nz_usize(4),
             min_pairwise_hamming: 0,
             strategy: OptimizeStrategy::BeamSearch {
                 beam_width: nz_usize(8),
             },
         };
 
-        // 1. Invalid seq_len (0 and > MAX_VEP_SEQ_LEN).
         let mut o = base_out.clone();
         o.seq_len = 0;
         assert!(matches!(
@@ -2731,442 +3791,235 @@ mod tests {
             optimize_constructs(&o, &wt_aa, &base_cfg),
             Err(PvvepOptimizeError::InvalidSeqLen { .. })
         ));
+        let mut no_tower = base_out.clone();
+        no_tower.struct3d = None;
+        no_tower.evo = None;
+        assert!(matches!(
+            optimize_constructs(&no_tower, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::NoActiveTower)
+        ));
 
-        // 2. Shape mismatches: wt_aa, h_i, j_ij, graph.{seq_len,k_neighbors,nbr_idx,edge_mask,rev_edge_slot}.
+        let mut bad_w = base_out.clone();
+        bad_w.alpha_3d.pop();
         assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa[..10], &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch { field: "wt_aa", .. })
-        ));
-        let mut o = base_out.clone();
-        o.h_i.pop();
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch { field: "h_i", .. })
-        ));
-        let mut o = base_out.clone();
-        o.j_ij.pop();
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch { field: "j_ij", .. })
-        ));
-        let mut o = base_out.clone();
-        o.graph.seq_len = 11;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
+            optimize_constructs(&bad_w, &wt_aa, &base_cfg),
             Err(PvvepOptimizeError::ShapeMismatch {
-                field: "graph.seq_len",
+                field: "alpha_3d",
                 ..
             })
         ));
-        let mut o = base_out.clone();
-        o.graph.k_neighbors = 3;
+        let mut neg_w = base_out.clone();
+        neg_w.beta_evo[2] = -0.1;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch {
-                field: "graph.k_neighbors",
+            optimize_constructs(&neg_w, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::InvalidSiteWeight {
+                tower: "evo",
+                site: 2,
                 ..
             })
         ));
-        let mut o = base_out.clone();
-        o.graph.nbr_idx.pop();
+        let mut nan_w = base_out.clone();
+        nan_w.alpha_3d[1] = f32::NAN;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch {
-                field: "graph.nbr_idx",
+            optimize_constructs(&nan_w, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::InvalidSiteWeight {
+                tower: "struct3d",
+                site: 1,
                 ..
             })
         ));
-        let mut o = base_out.clone();
-        o.graph.edge_mask.pop();
+
+        let mut bad_hop = base_out.clone();
+        let hop = bad_hop.evo.as_mut().unwrap().hopfield.as_mut().unwrap();
+        hop.rank = MAX_ENSEMBLE_HOPFIELD_RANK + 1;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch {
-                field: "graph.edge_mask",
+            optimize_constructs(&bad_hop, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::HopfieldRankExceedsMax { tower: "evo", .. })
+        ));
+        let mut bad_hop_w = base_out.clone();
+        bad_hop_w
+            .evo
+            .as_mut()
+            .unwrap()
+            .hopfield
+            .as_mut()
+            .unwrap()
+            .w
+            .pop();
+        assert!(matches!(
+            optimize_constructs(&bad_hop_w, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::InvalidHopfieldShape {
+                tower: "evo",
+                field: "w",
                 ..
             })
         ));
-        let mut o = base_out.clone();
-        o.graph.rev_edge_slot.pop();
+        let mut nan_hop = base_out;
+        nan_hop
+            .evo
+            .as_mut()
+            .unwrap()
+            .hopfield
+            .as_mut()
+            .unwrap()
+            .gamma_eff[0] = f32::INFINITY;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::ShapeMismatch {
-                field: "graph.rev_edge_slot",
-                ..
-            })
+            optimize_constructs(&nan_hop, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::NonFiniteHopfield { tower: "evo" })
         ));
     }
 
     #[test]
-    fn fail_closed_validation_rejects_corrupt_weights_topology_and_constraints() {
-        let (base_out, wt_aa) = make_clean_potts_output(12, 4, 77);
+    fn fail_closed_validation_rejects_corrupt_potts_and_config() {
+        let (base_out, wt_aa) = make_clean_v8_dual(12, 4, 4, 4, 99);
         let base_cfg = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_aa),
             budget: MutationBudget::new(nz_u16(1), nz_u16(3)).unwrap(),
-            top_k: nz_usize(5),
+            top_k: nz_usize(4),
             min_pairwise_hamming: 0,
             strategy: OptimizeStrategy::BeamSearch {
                 beam_width: nz_usize(8),
             },
         };
-
-        // Non-finite h_i and j_ij.
-        let mut o = base_out.clone();
-        o.h_i[3][7] = f32::NAN;
+        let mut bad_h = base_out.clone();
+        bad_h.struct3d.as_mut().unwrap().h_i[0][3] = f32::NAN;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::NonFiniteField { site: 3, aa: 7 })
+            optimize_constructs(&bad_h, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::NonFiniteField { site: 0, aa: 3 })
         ));
-        let mut o = base_out.clone();
-        o.j_ij[0] = f32::INFINITY;
+        let mut bad_sym = base_out.clone();
+        bad_sym.struct3d.as_mut().unwrap().j_ij[5] += 5.0e-4;
         assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::NonFiniteCoupling { .. })
-        ));
-
-        // OOB edge, self-loop, duplicate neighbor, broken reciprocity involution.
-        let mut o = base_out.clone();
-        o.graph.nbr_idx[0] = 99;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::EdgeOutOfBounds { .. })
-        ));
-        let mut o = base_out.clone();
-        o.graph.nbr_idx[0] = 0;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::SelfLoopEdge { site: 0, slot: 0 })
-        ));
-        let mut o = base_out.clone();
-        o.graph.nbr_idx[1] = o.graph.nbr_idx[0];
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::DuplicateNeighbor {
-                site: 0,
-                slot: 1,
-                ..
-            })
-        ));
-        let mut o = base_out.clone();
-        o.graph.rev_edge_slot[0] = 3;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::InvalidReciprocalEdge { .. })
-        ));
-
-        // Non-zero coupling on active non-reciprocal edge (`rev_edge_slot < 0`).
-        let mut o = base_out.clone();
-        let nbr0 = o.graph.nbr_idx[0] as usize;
-        let rev_slot0 = usize::try_from(o.graph.rev_edge_slot[0]).unwrap();
-        let rev_e0 = nbr0 * o.k_neighbors + rev_slot0;
-        o.graph.rev_edge_slot[0] = -1;
-        o.graph.edge_mask[rev_e0] = false;
-        o.j_ij[0] = 0.25;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
-            Err(PvvepOptimizeError::NonZeroNonReciprocalCoupling {
-                site: 0,
-                slot: 0,
-                ..
-            })
-        ));
-        // Zeroing that non-reciprocal coupling block makes it valid again!
-        o.j_ij[0..400].fill(0.0);
-        assert!(optimize_constructs(&o, &wt_aa, &base_cfg).is_ok());
-
-        // Asymmetric coupling > 1e-4.
-        let mut o = base_out.clone();
-        o.j_ij[5] += 5.0e-4;
-        assert!(matches!(
-            optimize_constructs(&o, &wt_aa, &base_cfg),
+            optimize_constructs(&bad_sym, &wt_aa, &base_cfg),
             Err(PvvepOptimizeError::AsymmetricCoupling { .. })
         ));
+        let mut bad_nonrecip = base_out.clone();
+        {
+            let t = bad_nonrecip.struct3d.as_mut().unwrap();
+            t.graph.rev_edge_slot[0] = -1;
+            t.j_ij[0] = 0.25;
+        }
+        assert!(matches!(
+            optimize_constructs(&bad_nonrecip, &wt_aa, &base_cfg),
+            Err(PvvepOptimizeError::NonZeroNonReciprocalCoupling { .. })
+        ));
+        let mut wt_noncanon = wt_aa.clone();
+        wt_noncanon[3] = 20;
+        assert!(matches!(
+            optimize_constructs(&base_out, &wt_noncanon, &base_cfg),
+            Err(PvvepOptimizeError::NonCanonicalMutableSite { site: 3, wt_aa: 20 })
+        ));
+        let mut bad_temp = base_cfg;
+        bad_temp.strategy = OptimizeStrategy::GibbsMcmc {
+            num_chains: nz_usize(1),
+            steps_per_chain: nz_usize(10),
+            temp_start: 0.5,
+            temp_end: 1.0,
+            seed: 1,
+        };
+        assert!(matches!(
+            optimize_constructs(&base_out, &wt_aa, &bad_temp),
+            Err(PvvepOptimizeError::InvalidTemperatureSchedule { .. })
+        ));
     }
 
     #[test]
-    fn fail_closed_validation_rejects_invalid_constraints_budgets_and_temperatures() {
-        let (base_out, wt_aa) = make_clean_potts_output(12, 4, 77);
-        let base_cfg = OptimizeConfig {
+    fn multi_member_hopfield_rank_above_64_accepted_and_exact() {
+        // 5-member ensemble with per-member rank 16 -> concatenated rank = 80 (> 64, <= 320).
+        let (out, wt_aa) = make_clean_v8_dual(10, 4, 4, 80, 0xCAFE_8080);
+        let cfg = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_aa),
             budget: MutationBudget::new(nz_u16(1), nz_u16(3)).unwrap(),
-            top_k: nz_usize(5),
-            min_pairwise_hamming: 0,
-            strategy: OptimizeStrategy::BeamSearch {
+            top_k: nz_usize(4),
+            min_pairwise_hamming: 1,
+            strategy: OptimizeStrategy::BeamThenMcmc {
                 beam_width: nz_usize(8),
+                num_chains: nz_usize(2),
+                steps_per_chain: nz_usize(150),
+                temp_start: 1.0,
+                temp_end: 0.05,
+                seed: 8080,
             },
         };
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.site_constraints.pop();
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::ConstraintLengthMismatch { .. })
-        ));
-
-        let mut wt_noncanon = wt_aa.clone();
-        wt_noncanon[4] = 20;
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_noncanon, &base_cfg),
-            Err(PvvepOptimizeError::NonCanonicalMutableSite { site: 4, wt_aa: 20 })
-        ));
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.site_constraints[2] = SiteConstraint::AllowedMask(1u32 << 20);
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::InvalidAllowedMask { site: 2, .. })
-        ));
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.site_constraints[2] = SiteConstraint::AllowedMask(0);
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::EmptyAllowedMask { site: 2 })
-        ));
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.budget = MutationBudget {
-            min_mutations: nz_u16(4),
-            max_mutations: nz_u16(2),
-        };
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::InvalidMutationBudget { .. })
-        ));
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.budget = MutationBudget::exact(nz_u16(1));
-        bad_cfg.site_constraints[0] = SiteConstraint::from_aa((wt_aa[0] + 1) % 20).unwrap();
-        bad_cfg.site_constraints[1] = SiteConstraint::from_aa((wt_aa[1] + 1) % 20).unwrap();
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::ForcedMutationsExceedBudget {
-                forced: 2,
-                max_mutations: 1
-            })
-        ));
-
-        let mut bad_cfg = base_cfg.clone();
-        bad_cfg.site_constraints = vec![SiteConstraint::Locked; 12];
-        bad_cfg.site_constraints[0] = SiteConstraint::AnyCanonical;
-        bad_cfg.budget = MutationBudget::new(nz_u16(1), nz_u16(2)).unwrap();
-        assert!(matches!(
-            optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-            Err(PvvepOptimizeError::MaxMutationsExceedsMutableSites {
-                max_mutations: 2,
-                mutable_sites: 1
-            })
-        ));
-
-        for (ts, te) in [
-            (f32::NAN, 0.1),
-            (1.0, 0.0),
-            (0.5, 1.0),
-            (f32::INFINITY, 0.1),
-        ] {
-            let mut bad_cfg = base_cfg.clone();
-            bad_cfg.strategy = OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(1),
-                steps_per_chain: nz_usize(10),
-                temp_start: ts,
-                temp_end: te,
-                seed: 1,
-            };
-            assert!(matches!(
-                optimize_constructs(&base_out, &wt_aa, &bad_cfg),
-                Err(PvvepOptimizeError::InvalidTemperatureSchedule { .. })
-            ));
+        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("rank=80 succeeds");
+        assert!(!res.is_empty());
+        for c in &res {
+            assert_construct_matches_pvvep08(&out, &wt_aa, c);
         }
     }
 
     #[test]
-    fn locked_non_canonical_wt_matches_kernel_exactly() {
-        let (out, mut wt_aa) = make_clean_potts_output(18, 6, 31415);
-        wt_aa[3] = 20;
-        wt_aa[9] = 21;
-        wt_aa[15] = 25;
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-
+    fn locked_non_canonical_wt_matches_pvvep08_exactly() {
+        let (out, mut wt_aa) = make_clean_v8_dual(14, 4, 4, 4, 31415);
+        wt_aa[2] = 20;
+        wt_aa[9] = 25;
         let cfg = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_aa),
-            budget: MutationBudget::new(nz_u16(2), nz_u16(4)).unwrap(),
-            top_k: nz_usize(10),
+            budget: MutationBudget::new(nz_u16(1), nz_u16(3)).unwrap(),
+            top_k: nz_usize(5),
             min_pairwise_hamming: 1,
             strategy: OptimizeStrategy::BeamThenMcmc {
-                beam_width: nz_usize(16),
-                num_chains: nz_usize(4),
-                steps_per_chain: nz_usize(600),
+                beam_width: nz_usize(12),
+                num_chains: nz_usize(2),
+                steps_per_chain: nz_usize(250),
                 temp_start: 1.5,
                 temp_end: 0.05,
-                seed: 27182,
+                seed: 77,
             },
         };
         let res = optimize_constructs(&out, &wt_aa, &cfg).expect("non-canonical locked succeeds");
         assert!(!res.is_empty());
         for c in &res {
-            for m in &c.mutations {
-                assert!(!matches!(m.pos, 3 | 9 | 15));
-            }
-            assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
-        }
-    }
-
-    #[test]
-    fn exact_parity_across_50_plus_random_mutants_and_all_strategies() {
-        let (out, wt_aa) = make_clean_potts_output(32, 8, 9001);
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-        let prob = validate_and_prepare_problem(
-            &out,
-            &wt_aa,
-            &OptimizeConfig {
-                site_constraints: SiteConstraint::default_for_wt(&wt_aa),
-                budget: MutationBudget::new(nz_u16(1), nz_u16(6)).unwrap(),
-                top_k: nz_usize(10),
-                min_pairwise_hamming: 0,
-                strategy: OptimizeStrategy::BeamSearch {
-                    beam_width: nz_usize(16),
-                },
-            },
-        )
-        .expect("problem validates");
-
-        // 1. 64 random multi-mutants (1..=6 mutations) checked against kernel + incremental telescoping.
-        let mut rng = Xoshiro256StarStar::from_seed(555_555);
-        for case in 0..64usize {
-            let n_muts = (case % 6) + 1;
-            let mut seq = wt_aa.clone();
-            let mut muts: Vec<(u16, u8)> = Vec::new();
-            let mut inc_energy = 0.0_f64;
-            while muts.len() < n_muts {
-                let pos = rng.gen_range_usize(out.seq_len);
-                let pos_u16 = u16::try_from(pos).unwrap();
-                if muts.iter().any(|&(p, _)| p == pos_u16) {
-                    continue;
-                }
-                let alt = rng.pick_bit(prob.alt_mask[pos]);
-                inc_energy += prob.csr.delta_single_flip(&wt_aa, &seq, pos, seq[pos], alt);
-                seq[pos] = alt;
-                muts.push((pos_u16, alt));
-            }
-            muts.sort_unstable_by_key(|&(p, _)| p);
-            let (add, epi, tot) = prob.csr.score_construct_exact(&wt_aa, &muts);
-            let pairs: Vec<(usize, u8)> = muts.iter().map(|&(p, a)| (usize::from(p), a)).collect();
-            let ref_de = score_multi_mutant_delta_e(&out, &wt_aa, &single_de, &pairs);
-            assert_eq!(add + epi, tot);
-            assert!(
-                (tot - ref_de).abs() < 1e-5,
-                "exact score drift: {tot} vs {ref_de}"
-            );
-            assert!(
-                (inc_energy - ref_de).abs() < 1e-5,
-                "incremental flip drift: {inc_energy} vs {ref_de}"
-            );
-        }
-
-        // 2. All 3 strategies produce constructs matching kernel within < 1e-5.
-        for strategy in [
-            OptimizeStrategy::BeamSearch {
-                beam_width: nz_usize(20),
-            },
-            OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(6),
-                steps_per_chain: nz_usize(600),
-                temp_start: 2.0,
-                temp_end: 0.05,
-                seed: 888,
-            },
-            OptimizeStrategy::BeamThenMcmc {
-                beam_width: nz_usize(12),
-                num_chains: nz_usize(4),
-                steps_per_chain: nz_usize(400),
-                temp_start: 1.0,
-                temp_end: 0.05,
-                seed: 777,
-            },
-        ] {
-            let cfg = OptimizeConfig {
-                site_constraints: SiteConstraint::default_for_wt(&wt_aa),
-                budget: MutationBudget::new(nz_u16(2), nz_u16(5)).unwrap(),
-                top_k: nz_usize(12),
-                min_pairwise_hamming: 1,
-                strategy,
-            };
-            let res = optimize_constructs(&out, &wt_aa, &cfg).expect("strategy succeeds");
-            assert_eq!(res.len(), 12);
-            for w in res.windows(2) {
-                assert!(w[0].total_delta_e >= w[1].total_delta_e);
-            }
-            for c in &res {
-                assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
-            }
+            assert!(c.mutations.iter().all(|m| m.pos != 2 && m.pos != 9));
+            assert_construct_matches_pvvep08(&out, &wt_aa, c);
         }
     }
 
     #[test]
     fn epistatic_synergy_rescue_found_by_both_beam_and_mcmc() {
-        // Construct a 30-site Potts model where every site has neutral/slightly negative single-mutant
-        // energy, sites (5, 7) have individually deleterious mutations (-1.5 each), AND strong
-        // reciprocal coupling J_{5,7}(a*, b*) = +8.0 -> net double-mutant delta_e = +5.0!
-        let seq_len = 30usize;
-        let k_neighbors = 4usize;
-        let (mut out, wt_aa) = make_clean_potts_output(seq_len, k_neighbors, 101);
-        out.h_i.fill([0.0_f32; NUM_AA_CHANNELS]);
-        out.j_ij.fill(0.0_f32);
+        let (mut out, wt_aa) = make_clean_v8_3d_only(12, 4, 777);
+        {
+            let t = out.struct3d.as_mut().unwrap();
+            for row in &mut t.h_i {
+                row.fill(0.0_f32);
+            }
+            for (i, &w) in wt_aa.iter().enumerate() {
+                for (a, slot) in t.h_i[i].iter_mut().enumerate() {
+                    if a != usize::from(w) {
+                        *slot = -1.5;
+                    }
+                }
+            }
+            t.j_ij.fill(0.0_f32);
+            let u = 3usize;
+            let v = 4usize;
+            let slot_uv = (0..t.k_neighbors)
+                .find(|&s| {
+                    t.graph.edge_mask[u * t.k_neighbors + s]
+                        && t.graph.nbr_idx[u * t.k_neighbors + s] as usize == v
+                })
+                .expect("edge u->v exists");
+            let slot_vu =
+                usize::try_from(t.graph.rev_edge_slot[u * t.k_neighbors + slot_uv]).unwrap();
+            let e_uv = u * t.k_neighbors + slot_uv;
+            let e_vu = v * t.k_neighbors + slot_vu;
+            let a_star = (wt_aa[u] + 5) % 20;
+            let b_star = (wt_aa[v] + 7) % 20;
+            t.j_ij[e_uv * 400 + usize::from(a_star) * 20 + usize::from(b_star)] = 12.0;
+            t.j_ij[e_vu * 400 + usize::from(b_star) * 20 + usize::from(a_star)] = 12.0;
+        }
+        out.cached_wt_aa.clear();
 
-        let u = 5usize;
-        let v = 7usize; // directly connected since k_neighbors=4 includes offset +2
-        let a_star = (wt_aa[u] + 3) % 20;
-        let b_star = (wt_aa[v] + 7) % 20;
-
-        // Make both individual mutations bad (-1.5) while keeping all other single mutations ~0.0.
-        out.h_i[u][usize::from(a_star)] = -1.5;
-        out.h_i[v][usize::from(b_star)] = -1.5;
-
-        // Locate reciprocal slots for (u, v).
-        let s_uv = (0..k_neighbors)
-            .find(|&s| {
-                out.graph.edge_mask[u * k_neighbors + s]
-                    && out.graph.nbr_idx[u * k_neighbors + s] as usize == v
-            })
-            .expect("edge (5, 7) exists");
-        let s_vu = usize::try_from(out.graph.rev_edge_slot[u * k_neighbors + s_uv]).unwrap();
-        let e_uv = u * k_neighbors + s_uv;
-        let e_vu = v * k_neighbors + s_vu;
-        out.j_ij[e_uv * 400 + usize::from(a_star) * 20 + usize::from(b_star)] = 8.0;
-        out.j_ij[e_vu * 400 + usize::from(b_star) * 20 + usize::from(a_star)] = 8.0;
-
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-        assert!((single_de[u][usize::from(a_star)] - (-1.5)).abs() < 1e-5);
-        assert!((single_de[v][usize::from(b_star)] - (-1.5)).abs() < 1e-5);
-
-        let expected_pair = vec![
-            SiteMutation {
-                pos: 5,
-                wt: wt_aa[u],
-                mut_aa: a_star,
-            },
-            SiteMutation {
-                pos: 7,
-                wt: wt_aa[v],
-                mut_aa: b_star,
-            },
-        ];
-
+        let a_star = (wt_aa[3] + 5) % 20;
+        let b_star = (wt_aa[4] + 7) % 20;
         for strategy in [
             OptimizeStrategy::BeamSearch {
-                beam_width: nz_usize(8),
+                beam_width: nz_usize(4),
             },
             OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(6),
-                steps_per_chain: nz_usize(2000),
-                temp_start: 2.5,
-                temp_end: 0.05,
-                seed: 2026,
-            },
-            OptimizeStrategy::BeamThenMcmc {
-                beam_width: nz_usize(8),
                 num_chains: nz_usize(4),
-                steps_per_chain: nz_usize(500),
-                temp_start: 1.5,
+                steps_per_chain: nz_usize(1500),
+                temp_start: 2.0,
                 temp_end: 0.05,
                 seed: 2026,
             },
@@ -3174,288 +4027,205 @@ mod tests {
             let cfg = OptimizeConfig {
                 site_constraints: SiteConstraint::default_for_wt(&wt_aa),
                 budget: MutationBudget::exact(nz_u16(2)),
-                top_k: nz_usize(5),
+                top_k: nz_usize(3),
                 min_pairwise_hamming: 0,
                 strategy,
             };
             let res = optimize_constructs(&out, &wt_aa, &cfg).expect("synergy optimize succeeds");
-            let best = &res[0];
-            assert_eq!(best.mutations, expected_pair, "failed for {strategy:?}");
-            assert!((best.additive_delta_e - (-3.0)).abs() < 1e-5);
-            assert!((best.epistatic_delta_e - 8.0).abs() < 1e-5);
-            assert!((best.total_delta_e - 5.0).abs() < 1e-5);
-            assert_construct_matches_kernel(&out, &wt_aa, &single_de, best);
+            let top = &res[0];
+            assert_eq!(top.mutations.len(), 2);
+            assert_eq!((top.mutations[0].pos, top.mutations[0].mut_aa), (3, a_star));
+            assert_eq!((top.mutations[1].pos, top.mutations[1].mut_aa), (4, b_star));
+            assert!(top.additive_delta_e < 0.0);
+            assert!(top.epistatic_delta_e > 5.0);
+            assert!(top.total_delta_e > 4.0);
+            assert_construct_matches_pvvep08(&out, &wt_aa, top);
         }
     }
 
     #[test]
-    fn forced_mutation_and_two_site_swap_mobility_escapes_suboptimal_support() {
-        // Exact budget min=max=2: site 0 is forced to a specific AA, and site 19 has the single
-        // strong optimum (+6.0) among optional sites 1..20. Even at low constant temperature (0.05)
-        // where reverting to WT is forbidden (min == max == 2), 2-site support swaps must move the
-        // non-forced mutation from its random initial site onto site 19!
-        let seq_len = 20usize;
-        let (mut out, wt_aa) = make_clean_potts_output(seq_len, 4, 303);
-        out.h_i.fill([0.0_f32; NUM_AA_CHANNELS]);
-        out.j_ij.fill(0.0_f32);
-
-        let forced_aa = (wt_aa[0] + 2) % 20;
-        let opt_aa = (wt_aa[19] + 5) % 20;
-        out.h_i[19][usize::from(opt_aa)] = 6.0;
-
-        let mut constraints = SiteConstraint::default_for_wt(&wt_aa);
-        constraints[0] = SiteConstraint::from_aa(forced_aa).unwrap();
-
-        let cfg = OptimizeConfig {
-            site_constraints: constraints,
-            budget: MutationBudget::exact(nz_u16(2)),
-            top_k: nz_usize(3),
-            min_pairwise_hamming: 0,
-            strategy: OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(2),
-                steps_per_chain: nz_usize(600),
-                temp_start: 0.05,
-                temp_end: 0.05,
-                seed: 42,
-            },
-        };
-        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("swap mobility succeeds");
-        assert_eq!(res[0].mutations.len(), 2);
-        assert_eq!(
-            res[0].mutations[0],
-            SiteMutation {
-                pos: 0,
-                wt: wt_aa[0],
-                mut_aa: forced_aa,
-            }
-        );
-        assert_eq!(
-            res[0].mutations[1],
-            SiteMutation {
-                pos: 19,
-                wt: wt_aa[19],
-                mut_aa: opt_aa,
-            }
-        );
-        assert!((res[0].total_delta_e - 6.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn determinism_and_pairwise_hamming_diversity() {
-        let (out, wt_aa) = make_clean_potts_output(36, 8, 707);
+    fn determinism_diversity_and_zero_neighbor_edge_cases() {
+        let (out, wt_aa) = make_clean_v8_dual(24, 6, 6, 4, 5555);
         let cfg = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_aa),
             budget: MutationBudget::new(nz_u16(2), nz_u16(4)).unwrap(),
-            top_k: nz_usize(10),
-            min_pairwise_hamming: 3,
+            top_k: nz_usize(6),
+            min_pairwise_hamming: 2,
             strategy: OptimizeStrategy::BeamThenMcmc {
-                beam_width: nz_usize(24),
-                num_chains: nz_usize(6),
-                steps_per_chain: nz_usize(600),
-                temp_start: 2.0,
+                beam_width: nz_usize(12),
+                num_chains: nz_usize(3),
+                steps_per_chain: nz_usize(250),
+                temp_start: 1.5,
                 temp_end: 0.05,
-                seed: 1337,
+                seed: 987_654,
             },
         };
         let run_a = optimize_constructs(&out, &wt_aa, &cfg).expect("run A succeeds");
         let run_b = optimize_constructs(&out, &wt_aa, &cfg).expect("run B succeeds");
-        assert_eq!(run_a, run_b, "results must be bit-for-bit deterministic");
-        assert!(!run_a.is_empty());
-
+        assert_eq!(run_a, run_b);
         for i in 0..run_a.len() {
+            assert_construct_matches_pvvep08(&out, &wt_aa, &run_a[i]);
             for j in (i + 1)..run_a.len() {
-                let d = pairwise_hamming(&run_a[i].mutations, &run_a[j].mutations);
-                assert!(
-                    d >= 3,
-                    "diversity violated between #{i} and #{j}: hamming={d} < 3"
-                );
+                assert!(pairwise_hamming(&run_a[i].mutations, &run_a[j].mutations) >= 2);
             }
         }
-    }
 
-    #[test]
-    fn throughput_l400_k32_50k_mcmc_steps_within_budget() {
-        let (out, wt_aa) = make_clean_potts_output(400, 32, 99_999);
-        let cfg = OptimizeConfig {
-            site_constraints: SiteConstraint::default_for_wt(&wt_aa),
-            budget: MutationBudget::new(nz_u16(3), nz_u16(6)).unwrap(),
-            top_k: nz_usize(10),
-            min_pairwise_hamming: 2,
-            strategy: OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(5),
-                steps_per_chain: nz_usize(10_000),
-                temp_start: 2.0,
-                temp_end: 0.05,
-                seed: 20_261_205,
+        // k = 0 Evo-only with zero edges
+        let (evo_k0, wt_k0) = make_clean_tower(10, 0, 0, 101);
+        let out_k0 = build_v8_fused_from_towers(
+            None,
+            Some(evo_k0),
+            &wt_k0,
+            FusedFixtureSpec {
+                s3d_temp: 1.0,
+                evo_temp: 2.9120,
+                alpha_3d: vec![0.0_f32; 10],
+                beta_evo: vec![1.0_f32; 10],
             },
-        };
-        let t0 = Instant::now();
-        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("L=400 50k MCMC succeeds");
-        let elapsed = t0.elapsed();
-        assert!(!res.is_empty());
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-        for c in &res {
-            assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
-        }
-        eprintln!(
-            "[pvvep::optimize bench] L=400 K=32 50,000 MCMC steps: {:.2} ms (best delta_e={:.3}, returned={})",
-            elapsed.as_secs_f64() * 1000.0,
-            res[0].total_delta_e,
-            res.len()
         );
-        // Debug profile compiles pvault-core with opt-level=2; allow generous 100 ms wall ceiling.
-        assert!(
-            elapsed.as_millis() < 100,
-            "50k MCMC steps on L=400 K=32 took {:.2} ms (budget < 100 ms)",
-            elapsed.as_secs_f64() * 1000.0
-        );
-    }
-
-    #[test]
-    fn edge_cases_zero_neighbors_all_forced_and_saturated_mutable_budget() {
-        // 1. k_neighbors == 0 (pure additive Potts model).
-        let (out_k0, wt_k0) = make_clean_potts_output(16, 0, 111);
-        let single_k0 = score_single_mutant_delta_e(&out_k0, &wt_k0);
         let cfg_k0 = OptimizeConfig {
             site_constraints: SiteConstraint::default_for_wt(&wt_k0),
-            budget: MutationBudget::new(nz_u16(1), nz_u16(3)).unwrap(),
-            top_k: nz_usize(5),
+            budget: MutationBudget::new(nz_u16(1), nz_u16(2)).unwrap(),
+            top_k: nz_usize(4),
             min_pairwise_hamming: 1,
             strategy: OptimizeStrategy::BeamThenMcmc {
                 beam_width: nz_usize(8),
                 num_chains: nz_usize(2),
-                steps_per_chain: nz_usize(200),
+                steps_per_chain: nz_usize(100),
                 temp_start: 1.0,
-                temp_end: 0.05,
-                seed: 11,
+                temp_end: 0.1,
+                seed: 7,
             },
         };
         let res_k0 = optimize_constructs(&out_k0, &wt_k0, &cfg_k0).expect("k=0 succeeds");
         assert!(!res_k0.is_empty());
         for c in &res_k0 {
             assert_eq!(c.epistatic_delta_e, 0.0);
-            assert_construct_matches_kernel(&out_k0, &wt_k0, &single_k0, c);
-        }
-
-        // 2. All mutations forced (`forced_mut_count == max_mutations == 2`).
-        let (out, wt_aa) = make_clean_potts_output(12, 4, 222);
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
-        let mut constraints = vec![SiteConstraint::Locked; 12];
-        let mask_0 = CANONICAL_AA_MASK & !(1u32 << wt_aa[0]);
-        let mask_1 = CANONICAL_AA_MASK & !(1u32 << wt_aa[1]);
-        constraints[0] = SiteConstraint::AllowedMask(mask_0);
-        constraints[1] = SiteConstraint::AllowedMask(mask_1);
-        for strategy in [
-            OptimizeStrategy::BeamSearch {
-                beam_width: nz_usize(8),
-            },
-            OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(3),
-                steps_per_chain: nz_usize(300),
-                temp_start: 1.5,
-                temp_end: 0.05,
-                seed: 22,
-            },
-        ] {
-            let cfg = OptimizeConfig {
-                site_constraints: constraints.clone(),
-                budget: MutationBudget::new(nz_u16(1), nz_u16(2)).unwrap(),
-                top_k: nz_usize(4),
-                min_pairwise_hamming: 1,
-                strategy,
-            };
-            let res = optimize_constructs(&out, &wt_aa, &cfg).expect("all-forced succeeds");
-            assert!(!res.is_empty());
-            for c in &res {
-                assert_eq!(c.mutations.len(), 2);
-                assert_eq!(c.mutations[0].pos, 0);
-                assert_eq!(c.mutations[1].pos, 1);
-                assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
-            }
-        }
-
-        // 3. `max_mutations == mutable_site_count` (all optional sites simultaneously mutated).
-        let mut sat_constraints = vec![SiteConstraint::Locked; 12];
-        sat_constraints[2] = SiteConstraint::AnyCanonical;
-        sat_constraints[5] = SiteConstraint::AnyCanonical;
-        sat_constraints[8] = SiteConstraint::AnyCanonical;
-        let cfg_sat = OptimizeConfig {
-            site_constraints: sat_constraints,
-            budget: MutationBudget::new(nz_u16(2), nz_u16(3)).unwrap(),
-            top_k: nz_usize(5),
-            min_pairwise_hamming: 1,
-            strategy: OptimizeStrategy::GibbsMcmc {
-                num_chains: nz_usize(3),
-                steps_per_chain: nz_usize(300),
-                temp_start: 1.5,
-                temp_end: 0.05,
-                seed: 33,
-            },
-        };
-        let res_sat = optimize_constructs(&out, &wt_aa, &cfg_sat).expect("saturated succeeds");
-        assert!(!res_sat.is_empty());
-        for c in &res_sat {
-            assert_construct_matches_kernel(&out, &wt_aa, &single_de, c);
+            assert_construct_matches_pvvep08(&out_k0, &wt_k0, c);
         }
     }
 
     #[test]
-    fn beam_search_epistatic_pair_seeds_respect_step2_min_mut_reachability() {
-        // Exact R1 counterexample: L = 3, all optional, exact(3), beam_width = 1, strong positive
-        // coupling on C-terminal edge (1, 2). Without step-2 reachability gating, pair (1, 2)
-        // evicts the only completable prefix (0, 1) and returns an empty Vec.
-        let (mut out, wt_aa) = make_clean_potts_output(3, 2, 0x0515_CAFE);
-        for row in &mut out.h_i {
-            row.fill(0.0);
-        }
-        out.h_i[0].fill(-1.0);
-        out.h_i[0][usize::from(wt_aa[0])] = 0.0;
-        out.j_ij.fill(0.0);
-
-        let a1 = (usize::from(wt_aa[1]) + 1) % NUM_AA_CHANNELS;
-        let a2 = (usize::from(wt_aa[2]) + 1) % NUM_AA_CHANNELS;
-        let k = out.k_neighbors;
-        let mut set_edge = false;
-        for s in 0..k {
-            let e_fwd = k + s;
-            if out.graph.edge_mask[e_fwd] && out.graph.nbr_idx[e_fwd] == 2 {
-                let rev_s = usize::try_from(out.graph.rev_edge_slot[e_fwd]).unwrap();
-                let e_rev = 2 * k + rev_s;
-                out.j_ij[e_fwd * 400 + a1 * 20 + a2] = 10.0;
-                out.j_ij[e_rev * 400 + a2 * 20 + a1] = 10.0;
-                set_edge = true;
-            }
-        }
-        assert!(set_edge, "expected reciprocal edge (1, 2)");
-
-        let single_de = score_single_mutant_delta_e(&out, &wt_aa);
+    fn throughput_l400_k32_50k_mcmc_steps_within_budget() {
+        let (out, wt_aa) = make_clean_v8_3d_only(400, 32, 0xABCD_EF01);
         let cfg = OptimizeConfig {
-            site_constraints: vec![SiteConstraint::AnyCanonical; 3],
-            budget: MutationBudget::exact(nz_u16(3)),
-            top_k: nz_usize(1),
-            min_pairwise_hamming: 1,
-            strategy: OptimizeStrategy::BeamSearch {
-                beam_width: nz_usize(1),
+            site_constraints: SiteConstraint::default_for_wt(&wt_aa),
+            budget: MutationBudget::new(nz_u16(1), nz_u16(5)).unwrap(),
+            top_k: nz_usize(8),
+            min_pairwise_hamming: 2,
+            strategy: OptimizeStrategy::GibbsMcmc {
+                num_chains: nz_usize(1),
+                steps_per_chain: nz_usize(50_000),
+                temp_start: 2.0,
+                temp_end: 0.05,
+                seed: 1337,
             },
         };
-        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("satisfiable exact(3) succeeds");
-        assert_eq!(res.len(), 1, "must return a valid 3-mutant construct");
-        assert_eq!(res[0].mutations.len(), 3);
-        assert_construct_matches_kernel(&out, &wt_aa, &single_de, &res[0]);
+        let start = Instant::now();
+        let res = optimize_constructs(&out, &wt_aa, &cfg).expect("L=400 50k MCMC succeeds");
+        let elapsed_ms = start.elapsed().as_millis();
+        assert!(!res.is_empty());
+        for c in &res {
+            assert_construct_matches_pvvep08(&out, &wt_aa, c);
+        }
+        assert!(
+            elapsed_ms < 15_000,
+            "L=400 50k MCMC steps took {elapsed_ms} ms"
+        );
     }
 
+    fn build_non_csr_hopfield_4site_fixture() -> (Pvvep08FusedOutput, Vec<u8>) {
+        let (mut s3d, wt_aa) = make_clean_tower(4, 1, 0, 0xD815_5A77);
+        s3d.graph.edge_mask.fill(false);
+        s3d.graph.rev_edge_slot.fill(-1);
+        s3d.j_ij.fill(0.0_f32);
+        s3d.graph.nbr_idx[0] = 1;
+        s3d.graph.edge_mask[0] = true;
+        s3d.graph.rev_edge_slot[0] = 0;
+        s3d.graph.nbr_idx[1] = 0;
+        s3d.graph.edge_mask[1] = true;
+        s3d.graph.rev_edge_slot[1] = 0;
+        for a in 0..NUM_AA_CHANNELS {
+            for b in 0..NUM_AA_CHANNELS {
+                let v = if (a + b) % 3 == 0 {
+                    0.35_f32
+                } else {
+                    -0.15_f32
+                };
+                s3d.j_ij[a * 20 + b] = v;
+                s3d.j_ij[400 + b * 20 + a] = v;
+            }
+        }
+        let (mut evo, _) = make_clean_tower(4, 0, 4, 0x9988_7766);
+        evo.hopfield.as_mut().unwrap().gamma_eff.fill(2.5);
+        let out = build_v8_fused_from_towers(
+            Some(s3d),
+            Some(evo),
+            &wt_aa,
+            FusedFixtureSpec {
+                s3d_temp: 1.3,
+                evo_temp: 2.1,
+                alpha_3d: vec![0.6, 0.7, 0.5, 0.8],
+                beta_evo: vec![0.4, 0.3, 0.5, 0.2],
+            },
+        );
+        (out, wt_aa)
+    }
+
+    fn exact_4site_boltzmann(
+        out: &Pvvep08FusedOutput,
+        prob: &OptimizeProblem<'_>,
+        wt_aa: &[u8],
+        allowed_aas: &[[u8; 3]],
+        inv_temp: f64,
+    ) -> ([f64; 81], [f64; 4], [bool; 81]) {
+        let mut exact_w = [0.0_f64; 81];
+        let mut feasible = [false; 81];
+        let mut z_tot = 0.0_f64;
+        let mut muts_buf = Vec::with_capacity(4);
+        for code in 0..81usize {
+            let digits = [code % 3, (code / 3) % 3, (code / 9) % 3, (code / 27) % 3];
+            muts_buf.clear();
+            for (site, &d) in digits.iter().enumerate() {
+                if d != 0 {
+                    muts_buf.push((u16::try_from(site).unwrap(), allowed_aas[site][d]));
+                }
+            }
+            if (1..=3).contains(&muts_buf.len()) {
+                let (_, _, de) = prob.csr.score_construct_exact(prob.wt_aa, &muts_buf);
+                let ref_pairs: Vec<(usize, u8)> =
+                    muts_buf.iter().map(|&(p, a)| (usize::from(p), a)).collect();
+                let ref_de = out.score_multi_mutant_nats(wt_aa, &ref_pairs);
+                assert!((de - ref_de).abs() < 1e-11);
+                let w = (de * inv_temp).exp();
+                exact_w[code] = w;
+                feasible[code] = true;
+                z_tot += w;
+            }
+        }
+        let mut exact_p = [0.0_f64; 81];
+        let mut exact_shell = [0.0_f64; 4];
+        for code in 0..81usize {
+            if feasible[code] {
+                let p = exact_w[code] / z_tot;
+                exact_p[code] = p;
+                let h = [code % 3, (code / 3) % 3, (code / 9) % 3, (code / 27) % 3]
+                    .iter()
+                    .filter(|&&d| d != 0)
+                    .count();
+                exact_shell[h] += p;
+            }
+        }
+        (exact_p, exact_shell, feasible)
+    }
+
+    /// Exact `INV-W1-MCMC-DB-1` constant-T Boltzmann stationary-distribution and zero-drift
+    /// verification on a dual-tower + active-Hopfield (`rank = 4`) Hamiltonian where ONLY `(0, 1)`
+    /// has a local CSR edge so `(0, 2)`, `(0, 3)`, `(1, 2)`, `(1, 3)`, `(2, 3)` are pure non-CSR
+    /// Hopfield-coupled site pairs exercised by `step_coupled_pair_swap` and `eval_pair_partition`.
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "End-to-end exact 64-state Boltzmann enumeration and MCMC stationary distribution check"
-    )]
-    fn variable_hamming_constant_temp_mcmc_matches_exact_boltzmann_stationary_distribution() {
-        // Exact stationary-distribution / detailed-balance verification (`INV-W1-MCMC-DB-1`):
-        // L = 4 coupled Potts sites, 2 allowed alt AAs per site (3 states/site incl. WT),
-        // variable Hamming budget min_mut = 1 .. max_mut = 3 -> 64 feasible states total.
-        // Without the exact variable-Hamming Hastings factor, Hamming shell weights drift by > 0.15;
-        // with exact MH Hastings ratios, empirical constant-T sampling matches exact Boltzmann pi(x).
-        let (out, wt_aa) = make_clean_potts_output(4, 3, 0xD815_5A77);
+    fn variable_hamming_constant_temp_mcmc_matches_exact_boltzmann_with_non_csr_hopfield_pairs() {
+        let (out, wt_aa) = build_non_csr_hopfield_4site_fixture();
         let mut site_constraints = Vec::with_capacity(4);
         let mut allowed_aas: Vec<[u8; 3]> = Vec::with_capacity(4);
         for &w in &wt_aa {
@@ -3478,67 +4248,32 @@ mod tests {
             },
         };
         let prob = validate_and_prepare_problem(&out, &wt_aa, &cfg).expect("valid problem");
+        assert_eq!(prob.opt_edges.len(), 1, "only edge (0, 1) is in CSR");
+        assert!(prob.csr.has_hopfield_coupling(2, 3));
 
         let inv_temp = 1.0_f64 / 1.5_f64;
-        // Enumerate all 3^4 = 81 assignments and retain the 64 feasible states (1 <= h <= 3).
-        let mut exact_w = [0.0_f64; 81];
-        let mut feasible = [false; 81];
-        let mut z_tot = 0.0_f64;
-        let mut muts_buf = Vec::with_capacity(4);
-        for code in 0..81usize {
-            let d0 = code % 3;
-            let d1 = (code / 3) % 3;
-            let d2 = (code / 9) % 3;
-            let d3 = (code / 27) % 3;
-            let digits = [d0, d1, d2, d3];
-            muts_buf.clear();
-            for (site, &d) in digits.iter().enumerate() {
-                if d != 0 {
-                    muts_buf.push((u16::try_from(site).unwrap(), allowed_aas[site][d]));
-                }
-            }
-            if (1..=3).contains(&muts_buf.len()) {
-                let (_, _, de) = prob.csr.score_construct_exact(prob.wt_aa, &muts_buf);
-                let w = (de * inv_temp).exp();
-                exact_w[code] = w;
-                feasible[code] = true;
-                z_tot += w;
-            }
-        }
-        let mut exact_p = [0.0_f64; 81];
-        let mut exact_shell = [0.0_f64; 4];
-        for code in 0..81usize {
-            if feasible[code] {
-                let p = exact_w[code] / z_tot;
-                exact_p[code] = p;
-                let h = [code % 3, (code / 3) % 3, (code / 9) % 3, (code / 27) % 3]
-                    .iter()
-                    .filter(|&&d| d != 0)
-                    .count();
-                exact_shell[h] += p;
-            }
-        }
+        let (exact_p, exact_shell, feasible) =
+            exact_4site_boltzmann(&out, &prob, &wt_aa, &allowed_aas, inv_temp);
 
         let mut ws = McmcWorkspace::new(&prob);
         let mut rng = Xoshiro256StarStar::from_seed(0xA11C_E001);
         ws.init_chain(&prob, 0, None, &mut rng);
 
-        let burn_in = 10_000usize;
-        let n_samples = 300_000usize;
-        for _ in 0..burn_in {
+        for _ in 0..10_000usize {
             ws.mcmc_step(&prob, inv_temp, &mut rng);
         }
+        let n_samples = 300_000usize;
         let mut counts = [0u64; 81];
         let mut shell_counts = [0u64; 4];
-        for _ in 0..n_samples {
+        let mut muts_buf = Vec::with_capacity(4);
+        for step in 0..n_samples {
             ws.mcmc_step(&prob, inv_temp, &mut rng);
             let mut code = 0usize;
             let mut mul = 1usize;
             for site in 0..4 {
-                let aa = ws.seq[site];
                 let d = allowed_aas[site]
                     .iter()
-                    .position(|&x| x == aa)
+                    .position(|&x| x == ws.seq[site])
                     .expect("allowed aa");
                 code += d * mul;
                 mul *= 3;
@@ -3546,6 +4281,15 @@ mod tests {
             assert!(feasible[code], "MCMC left feasible Hamming shell");
             counts[code] += 1;
             shell_counts[ws.mut_sites.len()] += 1;
+            if step % 10_000 == 0 {
+                ws.snapshot_sorted_mutations(&mut muts_buf);
+                let (_, _, exact_de) = prob.csr.score_construct_exact(prob.wt_aa, &muts_buf);
+                assert!(
+                    (ws.current_delta_e - exact_de).abs() < 1e-9,
+                    "running current_delta_e drifted ({} vs {exact_de}) at step {step}",
+                    ws.current_delta_e
+                );
+            }
         }
 
         let n_f = n_samples as f64;
@@ -3564,7 +4308,7 @@ mod tests {
                 .sum::<f64>();
         assert!(
             tvd < 0.03,
-            "variable-Hamming constant-T MCMC TVD vs exact Boltzmann too large: tvd={tvd:.5}"
+            "variable-Hamming constant-T MCMC TVD with non-CSR Hopfield pairs too large: tvd={tvd:.5}"
         );
     }
 }

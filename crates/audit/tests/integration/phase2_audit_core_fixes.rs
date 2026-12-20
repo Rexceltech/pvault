@@ -16,7 +16,7 @@ use crate::common::{
     make_experimental_p3d_chain, mutate_ascii, parse_res, place_atom_with_cb,
 };
 use pvault_audit::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
-use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 use pvault_core::biophysics::{AaComposition, ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::dna::{
     DnaCodonHost, DnaInputMode, DnaOptimizeConfig, DnaOptimizeInput, optimize_coding_dna,
@@ -54,10 +54,10 @@ const P53_DISTINCT_100: &str = concat!(
 fn write_tiny_pvvep07_model(dir: &std::path::Path) -> Arc<MappedPvvepModel> {
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
     let path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
-    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep07"))
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep08");
+    Arc::new(MappedPvvepModel::open(&path).expect("open synthetic pvvep08"))
 }
 
 #[test]

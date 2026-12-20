@@ -1,6 +1,7 @@
 use super::*;
 use pvault_core::biophysics::pvvep::{
-    DualGraphTensors, IndelRegisterPolicy, Pvvep07FusionConfig, Pvvep07TowerOutput,
+    DualGraphTensors, IndelRegisterPolicy, Pvvep07TowerOutput, Pvvep08FusionConfig,
+    Pvvep08FusionMode, PvvepStruct3dInput, PvvepStructureModality,
 };
 
 fn residues_from_ascii(s: &str) -> Vec<Residue> {
@@ -35,9 +36,9 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
     let l = ref_residues.len();
     let wt_aa = residues_to_aa_u8(&ref_residues);
     let wt_ascii: Vec<u8> = ref_residues.iter().map(|r| r.to_char() as u8).collect();
-    let make_matrix = |pos_val: f32, neg_val: f32| {
-        let mut m = vec![[0.0_f32; 20]; l];
-        for (i, row) in m.iter_mut().enumerate() {
+    let make_tower = |pos_val: f32, neg_val: f32| {
+        let mut t = empty_tower_output(l);
+        for (i, row) in t.h_i.iter_mut().enumerate() {
             let wt = usize::from(wt_aa[i]);
             for (a, slot) in row.iter_mut().enumerate() {
                 if a != wt {
@@ -45,60 +46,62 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
                 }
             }
         }
-        m
+        t
     };
-    let s3d_tilde = with_3d.then(|| make_matrix(1.2, -0.8));
-    let s_msa_tilde = with_evo.then(|| make_matrix(0.5, -1.1));
-    let alpha_3d = vec![
-        if with_3d {
-            if with_evo { 0.4_f32 } else { 1.0_f32 }
-        } else {
-            0.0_f32
-        };
-        l
-    ];
-    let beta_evo = vec![
-        if with_evo {
-            if with_3d { 0.6_f32 } else { 1.0_f32 }
-        } else {
-            0.0_f32
-        };
-        l
-    ];
-    let mut fused_single_de = vec![[0.0_f32; 20]; l];
-    for i in 0..l {
-        for a in 0..20 {
-            let v3 = s3d_tilde.as_ref().map_or(0.0, |m| m[i][a]);
-            let ve = s_msa_tilde.as_ref().map_or(0.0, |m| m[i][a]);
-            fused_single_de[i][a] = alpha_3d[i] * v3 + beta_evo[i] * ve;
-        }
-    }
-    let s3d_tower = with_3d.then(|| empty_tower_output(l));
-    let evo_tower = with_evo.then(|| empty_tower_output(l));
-    let struct3d_cond_logits = s3d_tower.as_ref().map(|t| t.h_i.clone());
-    let evo_cond_logits = evo_tower.as_ref().map(|t| t.h_i.clone());
-    let fused = Pvvep07FusedOutput {
+    let s3d_tower = with_3d.then(|| make_tower(1.2, -0.8));
+    let evo_tower = with_evo.then(|| make_tower(0.5, -1.1));
+    let coords = vec![0.0_f32; l * 12];
+    let coord_mask = vec![true; l];
+    let has_msa_col = vec![true; l];
+    let input = Pvvep07ProteinInput {
         seq_len: l,
-        rms_min_scale: Pvvep07FusionConfig::default().rms_min_scale,
-        indel_reg_policy: IndelRegisterPolicy::default(),
-        fusion_indel_phys3d_alpha: 0.0,
-        s3d_potts_temp: 1.0,
-        evo_potts_temp: 1.0,
-        struct3d: s3d_tower,
-        evo: evo_tower,
-        sigma_3d: with_3d.then_some(1.5_f32),
-        sigma_evo: with_evo.then_some(2.0_f32),
-        alpha_3d,
-        beta_evo,
-        pillar_3d_nn_scale: vec![if with_3d { 1.0_f32 } else { 0.0_f32 }; l],
-        pillar_evo_nn_scale: vec![if with_evo { 1.0_f32 } else { 0.0_f32 }; l],
-        s_3d_tilde: s3d_tilde,
-        s_msa_tilde,
-        fused_single_de,
-        cached_wt_aa: wt_aa.clone(),
-        struct3d_cond_logits,
-        evo_cond_logits,
+        crop_start: 0,
+        orig_len: l,
+        struct_3d: with_3d.then_some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &coord_mask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 200,
+        }),
+        struct_3d_extra: None,
+        evo_msa: with_evo.then_some(pvault_core::biophysics::pvvep::Pvvep07EvoMsaInput {
+            shell_profiles_u8: [None; 5],
+            shell_log1p_neff: [3.5, 2.5, 1.5, 0.0, 0.0],
+            tier_neff: 25.0,
+            tier_scalars: None,
+            has_msa_col: &has_msa_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
     };
+    let fused = fuse_pvvep08_towers(
+        s3d_tower,
+        evo_tower,
+        &wt_aa,
+        &input,
+        Pvvep08FusionConfig {
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            s3d_potts_temp: 1.0,
+            evo_potts_temp: 1.0,
+            fusion_indel_phys3d_alpha: 0.0,
+            indel_reg_policy: IndelRegisterPolicy::default(),
+            ..Pvvep08FusionConfig::default()
+        },
+    )
+    .expect("valid synthetic PVVEP08 landscape");
     let fitness_source = match (with_3d, with_evo) {
         (true, true) => FitnessSource::PvvepDual3dEvo,
         (false, true) => FitnessSource::PvvepEvoOnly,
@@ -109,16 +112,15 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         ref_residues,
         wt_aa,
         wt_ascii,
-        neural: LandscapeNeuralOutput::V7(Box::new(fused)),
+        fused: Box::new(fused),
         ref_to_atom: (0..l).map(Some).collect(),
         struct3d_col_covered: vec![with_3d; l],
         msa_col_covered: vec![with_evo; l],
-        analytical_msa: None,
         analytical_3d: None,
         cofactor_blind_atom_mask: vec![false; l],
         template_mismatch_atom_mask: vec![false; l],
         fitness_source,
-        vep_model_label: "PVVEP07".to_owned(),
+        vep_model_label: "PVVEP08".to_owned(),
         neff: if with_evo { 25.0 } else { 1.0 },
     }
 }
@@ -136,10 +138,9 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
     let m1a = land.score_substitutions(&[(0, 0)]).expect("M1A score");
     assert!(m1a.delta_e_total > 0.0);
     assert_eq!(m1a.delta_e_epistatic, 0.0);
-    assert!((m1a.struct3d_delta_e.expect("3d nats") - 1.8).abs() < 1e-4);
+    assert!((m1a.struct3d_delta_e.expect("3d nats") - 1.2).abs() < 1e-4);
     assert!(
-        (m1a.evo_indep_bits.expect("evo bits") - (0.5 * 2.0 * core::f32::consts::LOG2_E)).abs()
-            < 1e-3
+        (m1a.evo_indep_bits.expect("evo bits") - (0.5 * core::f32::consts::LOG2_E)).abs() < 1e-3
     );
 
     // Cofactor-blind atom mask clamps positive apo-3D credit to 0.0.
@@ -240,15 +241,21 @@ fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     // Construct a benign first mutation (pos 0 -> A = +0.5 nats) and a catastrophic second
     // mutation (pos 1 -> A = -4.0 nats) under `Pvvep3dOnly`.
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_3d.neural {
-        fused.sigma_3d = Some(1.0);
+    {
+        let fused = land_3d.fused.as_mut();
         fused.alpha_3d.fill(1.0);
         fused.beta_evo.fill(0.0);
-        fused.fused_single_de[0][0] = 0.5;
-        fused.fused_single_de[1][0] = -4.0;
-        if let Some(ref mut s3d) = fused.s_3d_tilde {
-            s3d[0][0] = 0.5;
-            s3d[1][0] = -4.0;
+        fused.fused_single_de_nats[0][0] = 0.5;
+        fused.fused_single_de_nats[1][0] = -4.0;
+        let wt0 = usize::from(land_3d.wt_aa[0]);
+        let wt1 = usize::from(land_3d.wt_aa[1]);
+        if let Some(ref mut c3) = fused.struct3d_cond_w {
+            c3[0][0] = c3[0][wt0] + 0.5;
+            c3[1][0] = c3[1][wt1] - 4.0;
+        }
+        if let Some(ref mut r3) = fused.struct3d_cond_raw {
+            r3[0][0] = r3[0][wt0] + 0.5;
+            r3[1][0] = r3[1][wt1] - 4.0;
         }
     }
     let ref_res = land_3d.ref_residues.clone();
@@ -470,8 +477,8 @@ fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
     assert_eq!(unrel.rank, None);
 }
 
-fn eval_v5_evo_m1a_bits(
-    v5_view: &pvault_core::biophysics::pvvep::Pvvep07WeightsView<'_>,
+fn eval_v8_evo_m1a_bits(
+    v8_view: &pvault_core::biophysics::pvvep::Pvvep08WeightsView<'_>,
     wt_aa: &[u8],
     bundle: &pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle,
 ) -> f64 {
@@ -484,25 +491,23 @@ fn eval_v5_evo_m1a_bits(
         evo_msa: Some(bundle.as_v5_input()),
         regime_override: None,
     };
-    let mut v5_scratch = Pvvep07Scratch::new();
-    let evo =
-        run_pvvep07_evo_forward(v5_view, &inp, Some(wt_aa), &mut v5_scratch).expect("evo forward");
+    let mut v8_scratch = Pvvep07Scratch::new();
+    let evo = run_pvvep08_evo_forward(v8_view, &inp, &mut v8_scratch).expect("evo forward");
     let fused =
-        fuse_pvvep07_towers(None, Some(evo), wt_aa, &inp, v5_view.config().fusion).expect("fuse");
+        fuse_pvvep08_towers(None, Some(evo), wt_aa, &inp, v8_view.config().fusion).expect("fuse");
     fused
         .score_substitutions_decomposed(wt_aa, &[(0, 0)])
         .delta_e_total_bits
 }
 
-fn build_gamma_test_vault_and_model(
+fn build_v8_evo_test_vault_and_model(
     wt: &str,
-    boltz_wt_gamma0: f32,
 ) -> (
     tempfile::TempDir,
     VaultReader<pvault_storage::backend::LocalMmapStorage>,
     MappedPvvepModel,
 ) {
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     use pvault_core::types::TopologyMode;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::writer::VaultWriter;
@@ -511,31 +516,32 @@ fn build_gamma_test_vault_and_model(
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID GAMMA_TEST\nWT {wt}\n\
+        "# STOCKHOLM 1.0\n#=GF ID V8_EVO_TEST\nWT {wt}\n\
          H1 MDEFGHIKLMNPQRSTVWYA\nH2 MDEFGHIKLMNPQRSTAWYK\n\
          H3 MDEFGHIKLMAPQRSTVWYK\nH4 MDEFGHIKAMNPQRSTVWYK\n//\n"
     );
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
     parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
         .expect("parse sto");
-    let vault_path = tmp.path().join("gamma.pvault");
+    let vault_path = tmp.path().join("v8_evo.pvault");
     writer.finish(&vault_path).expect("finish vault");
     let reader =
         VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("open vault");
 
-    let model_path = tmp.path().join("v5_gamma025.pvvep");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+    let model_path = tmp.path().join("v8_evo.pvvep");
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
         num_members_3d: 0,
         num_members_evo: 1,
-        hidden_dim: 16,
+        s3d_hidden_dim: 16,
+        evo_hidden_dim: 16,
         s3d_num_layers: 0,
         evo_num_layers: 1,
-        k_neighbors: 4,
+        s3d_k_neighbors: 4,
+        evo_k_neighbors: 4,
         partner_k_neighbors: 2,
         evo_use_gauss_dca_skip: false,
-        boltz_wt_gamma0,
         seed: 0x6A44_A025,
-        ..SyntheticPvvep07Spec::default()
+        ..SyntheticPvvep08Spec::default()
     });
     std::fs::write(&model_path, buf.as_bytes()).expect("write model");
     let model = MappedPvvepModel::open(&model_path).expect("open model");
@@ -543,9 +549,9 @@ fn build_gamma_test_vault_and_model(
 }
 
 #[test]
-fn build_v5_landscape_applies_boltz_wt_gamma0_once_matching_vep_parity() {
+fn build_v8_landscape_matches_direct_evo_forward_parity() {
     let wt = "MDEFGHIKLMNPQRSTVWYK";
-    let (_tmp, reader, model) = build_gamma_test_vault_and_model(wt, 0.25);
+    let (_tmp, reader, model) = build_v8_evo_test_vault_and_model(wt);
 
     let ref_res = residues_from_ascii(wt);
     let msa_ctx = PvvepMsaStageCtx {
@@ -581,37 +587,20 @@ fn build_v5_landscape_applies_boltz_wt_gamma0_once_matching_vep_parity() {
     let pool = stage_pooled_sequence_msa_with_env_vaults(&reader, &[], &ref_res, &pool_params)
         .expect("staged pool");
     let mut ref_msa_scratch = VepPhyloMsaScratch::new();
-    let (single_bundle, _) = summarize_evo_v5_from_staged_pool(
+    let wt_free_bundle = summarize_evo_v5_from_staged_pool(
         &ref_res,
         &pool,
         0.0_f32,
-        false,
         ref_msa_scratch.mi_scratch_mut(),
     )
-    .expect("single bundle");
-    let (double_bundle, _) = summarize_evo_v5_from_staged_pool(
-        &ref_res,
-        &pool,
-        0.25_f32,
-        false,
-        ref_msa_scratch.mi_scratch_mut(),
-    )
-    .expect("double bundle");
-    let PvvepAnyWeightsView::V7(v5_view) = model.view().expect("v5 view") else {
-        panic!("expected v5");
-    };
+    .expect("wt-free bundle");
+    let v8_view = model.view().expect("v8 view");
     let wt_aa = residues_to_aa_u8(&ref_res);
-    let single_bits = eval_v5_evo_m1a_bits(&v5_view, &wt_aa, &single_bundle);
-    let double_bits = eval_v5_evo_m1a_bits(&v5_view, &wt_aa, &double_bundle);
+    let expected_bits = eval_v8_evo_m1a_bits(&v8_view, &wt_aa, &wt_free_bundle);
     assert_eq!(
         audit_m1a.delta_e_total.to_bits(),
-        PvvepProteinLandscape::f64_to_clean_f32(single_bits).to_bits(),
-        "audit landscape must match single-applied boltz_wt_gamma0 bit-for-bit"
-    );
-    assert_ne!(
-        single_bits.to_bits(),
-        double_bits.to_bits(),
-        "sanity check: double-applied boltz_wt_gamma0=0.25 must be measurably distinct"
+        PvvepProteinLandscape::f64_to_clean_f32(expected_bits).to_bits(),
+        "audit PVVEP08 landscape must match direct EvoTowerV6 forward pass bit-for-bit"
     );
 }
 
@@ -620,24 +609,34 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
     let mut land = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
     // Pos 0: modeled 3D + MSA covered.
     // Pos 1: unmodeled 3D gap (`alpha_3d[1] = 0.0`, `ref_to_atom[1] = None`), but carries
-    //        fabricated non-zero `s_3d_tilde[1]` and a non-zero `j_ij` coupling to pos 0!
+    //        fabricated non-zero 3D score and a non-zero `j_ij` coupling to pos 0!
     // Pos 2: 3D-covered, MSA-uncovered overhang (`msa_col_covered[2] = false`, `alpha_3d[2] > 0`,
-    //        `beta_evo[2] > 0`, fabricated non-zero `s_msa_tilde[2]`).
+    //        `beta_evo[2] > 0`, fabricated non-zero Evo score).
     land.ref_to_atom[1] = None;
     land.struct3d_col_covered[1] = false;
     land.msa_col_covered[2] = false;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land.neural {
+    {
+        let fused = land.fused.as_mut();
         fused.alpha_3d[1] = 0.0;
         fused.beta_evo[1] = 1.0;
         fused.alpha_3d[2] = 1.0;
         fused.beta_evo[2] = 0.5;
-        if let Some(ref mut s3d) = fused.s_3d_tilde {
-            s3d[1][0] = -5.0; // fabricated unmodeled 3D score that MUST NOT leak
+        let wt1 = usize::from(land.wt_aa[1]);
+        let wt2 = usize::from(land.wt_aa[2]);
+        if let Some(ref mut r3) = fused.struct3d_cond_raw {
+            r3[1][0] = r3[1][wt1] - 5.0; // fabricated unmodeled 3D score that MUST NOT leak
         }
-        if let Some(ref mut smsa) = fused.s_msa_tilde {
-            smsa[2][0] = 3.5; // fabricated empty-MSA score that MUST NOT leak
+        if let Some(ref mut c3) = fused.struct3d_cond_w {
+            c3[1][0] = c3[1][wt1] - 5.0;
+            c3[2][0] = c3[2][wt2] + 1.2;
         }
-        fused.fused_single_de[2][0] = 1.2;
+        if let Some(ref mut re) = fused.evo_cond_raw {
+            re[2][0] = re[2][wt2] + 3.5; // fabricated empty-MSA score that MUST NOT leak
+        }
+        if let Some(ref mut ce) = fused.evo_cond_w {
+            ce[2][0] = ce[2][wt2] + 3.5;
+        }
+        fused.fused_single_de_nats[2][0] = 1.2;
         // Inject a strong synthetic 3D pairwise edge (0 <-> 1) to verify epistasis filtering.
         let l = fused.seq_len;
         let mut s3d_tower = empty_tower_output(l);
@@ -657,10 +656,21 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
         s3d_tower.j_ij[400..800].fill(-9.0);
         fused.struct3d = Some(s3d_tower);
 
-        // 1. `struct3d_single_de_nats` must zero out the unmodeled (`alpha_3d[1] == 0.0`) row.
-        let ddg = fused.struct3d_single_de_nats().expect("ddg matrix");
-        assert!(ddg[1].iter().all(|&v| v == 0.0));
-        assert!(ddg[0][0] != 0.0);
+        // 1. Unmodeled site 1 (`struct3d_col_covered[1] == false`) must abstain on `struct3d_total_nats`.
+        let unmodeled_only = fused.score_substitutions_decomposed_with_masks(
+            &land.wt_aa,
+            &[(1, 0)],
+            Some(&land.struct3d_col_covered),
+            None,
+        );
+        assert_eq!(unmodeled_only.struct3d_total_nats, None);
+        let modeled_only = fused.score_substitutions_decomposed_with_masks(
+            &land.wt_aa,
+            &[(0, 0)],
+            Some(&land.struct3d_col_covered),
+            None,
+        );
+        assert!(modeled_only.struct3d_total_nats.is_some_and(|v| v != 0.0));
     }
 
     // 2. Mixed `[modeled=0, unmodeled=1]` double mutant MUST match `[modeled=0]` `struct3d_delta_e`
@@ -707,12 +717,17 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     land_3d.ref_to_atom[1] = None;
     land_3d.struct3d_col_covered[1] = false;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_3d.neural {
+    {
+        let fused = land_3d.fused.as_mut();
         assert_eq!(fused.alpha_3d[1], 1.0);
-        if let Some(ref mut s3d) = fused.s_3d_tilde {
-            s3d[1][0] = -7.5;
+        let wt1 = usize::from(land_3d.wt_aa[1]);
+        if let Some(ref mut r3) = fused.struct3d_cond_raw {
+            r3[1][0] = r3[1][wt1] - 7.5;
         }
-        fused.fused_single_de[1][0] = -7.5;
+        if let Some(ref mut c3) = fused.struct3d_cond_w {
+            c3[1][0] = c3[1][wt1] - 7.5;
+        }
+        fused.fused_single_de_nats[1][0] = -7.5;
         let l = fused.seq_len;
         let mut s3d_tower = empty_tower_output(l);
         s3d_tower.k_neighbors = 1;
@@ -729,10 +744,13 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
         s3d_tower.graph.edge_mask[1] = true;
         s3d_tower.j_ij[0..800].fill(-6.0);
         fused.struct3d = Some(s3d_tower);
-        let masked_ddg = fused
-            .struct3d_single_de_nats_with_mask(Some(&land_3d.struct3d_col_covered))
-            .expect("ddg");
-        assert!(masked_ddg[1].iter().all(|&v| v == 0.0));
+        let unmodeled_3d = fused.score_substitutions_decomposed_with_masks(
+            &land_3d.wt_aa,
+            &[(1, 0)],
+            Some(&land_3d.struct3d_col_covered),
+            None,
+        );
+        assert_eq!(unmodeled_3d.struct3d_total_nats, None);
     }
     let s0 = land_3d.score_substitutions(&[(0, 0)]).expect("modeled 0");
     let s01 = land_3d
@@ -745,16 +763,21 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
         s0.struct3d_delta_e.map(f32::to_bits)
     );
 
-    // 2. Single-tower `PvvepEvoOnly` (`beta_evo = [1.0; L]`): MSA-uncovered pos 1 MUST NOT leak
+    // 2. Single-tower `PvvepEvoOnly` (`beta_evo = [m_evo; L]` > 0): MSA-uncovered pos 1 MUST NOT leak
     //    into `delta_e_total` and batch entry MUST report `unscored_positions = [2]`, `scored_edit_count = 1`.
     let mut land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
     land_evo.msa_col_covered[1] = false;
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_evo.neural {
-        assert_eq!(fused.beta_evo[1], 1.0);
-        if let Some(ref mut smsa) = fused.s_msa_tilde {
-            smsa[1][0] = -8.0;
+    {
+        let fused = land_evo.fused.as_mut();
+        assert!(fused.beta_evo[1] > 0.0 && fused.beta_evo[1] <= 1.0);
+        let wt1 = usize::from(land_evo.wt_aa[1]);
+        if let Some(ref mut re) = fused.evo_cond_raw {
+            re[1][0] = re[1][wt1] - 8.0;
         }
-        fused.fused_single_de[1][0] = -8.0;
+        if let Some(ref mut ce) = fused.evo_cond_w {
+            ce[1][0] = ce[1][wt1] - 8.0;
+        }
+        fused.fused_single_de_nats[1][0] = -8.0;
     }
     let e0 = land_evo.score_substitutions(&[(0, 0)]).expect("covered 0");
     let e01 = land_evo
@@ -1203,91 +1226,56 @@ fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultrac
 }
 
 #[test]
-fn unified_mdi_landscape_bypasses_bolt_on_analytical_bits() {
-    use pvault_core::biophysics::pvvep::score_pvvep07_indel_edit_span_unified_mdi;
+fn unified_mdi_landscape_matches_wire_bits_and_equal_len_substitutions() {
+    use pvault_core::biophysics::pvvep::score_pvvep08_indel_edit_span_unified_mdi_nats;
 
     let seq = "MDEFGHIKLMNPQRSTVWYD";
-    let land_no_an = synthetic_v5_landscape(seq, true, true);
-    let mut land_with_an = synthetic_v5_landscape(seq, true, true);
-    land_with_an.analytical_msa = Some(OwnedVepAnalyticalMsa {
-        profiles: vec![
-            pvault_core::epistasis::ColumnIndelProfile {
-                match_occupancy: 0.95,
-                del_open_bits: -4.0,
-                del_extend_bits: -0.6,
-                del_close_bits: -1.2,
-                junction_co_occ: 0.95,
-                match_info_bits: 1.8,
-                ins_open_bits: -5.0,
-                ins_extend_bits: -1.0,
-                ins_close_bits: -1.0,
-            };
-            seq.len()
-        ],
-        cov_start: 0,
-        cov_end: seq.len(),
-        r_msa: 0.95,
-    });
-
+    let land = synthetic_v5_landscape(seq, true, true);
     let del_res = residues_from_ascii("MDEFGHKLMNPQRSTVWYD"); // del I7
-    let b_no_an = land_no_an
+    let b_del = land
         .score_indel_bits(&del_res)
-        .expect("UnifiedMdi without analytical");
-    let b_with_an = land_with_an
-        .score_indel_bits(&del_res)
-        .expect("UnifiedMdi with analytical");
-    assert_eq!(
-        b_no_an.to_bits(),
-        b_with_an.to_bits(),
-        "UnifiedMdi must bypass bolt-on 2.0 * analytical_bits completely"
+        .expect("UnifiedMdi deletion bits");
+
+    let expected_nats =
+        score_pvvep08_indel_edit_span_unified_mdi_nats(&land.fused, &land.wt_aa, (6, 7), b"");
+    let expected_bits =
+        PvvepProteinLandscape::f64_to_clean_f32(expected_nats * core::f64::consts::LOG2_E);
+    assert_eq!(b_del.to_bits(), expected_bits.to_bits());
+
+    // Equal-length replacement routed through `score_indel_span_bits` must match
+    // `score_substitutions_decomposed_with_masks` identically.
+    let mut repl_res = residues_from_ascii(seq);
+    repl_res[5] = Residue::A;
+    repl_res[6] = Residue::W;
+    let eq_bits = land
+        .score_indel_span_bits(5, 7, &repl_res[5..7])
+        .expect("equal-length replacement bits");
+    let decomp = land
+        .score_substitutions(&[(5, Residue::A.as_u8()), (6, Residue::W.as_u8())])
+        .expect("decomposed substitution bits");
+    assert!(
+        (f64::from(eq_bits) - f64::from(decomp.delta_e_total)).abs() < 1e-5,
+        "equal-length indel span ({eq_bits}) must match substitution scorer ({})",
+        decomp.delta_e_total
     );
 
-    // Exact match against `score_pvvep07_indel_edit_span_unified_mdi * fused.scale_bits()`
-    // (`INV-V70-UNIT-HOMOGENEITY-1`: single-tower `sigma_t / sigma_t = 1` exact bit recovery).
-    if let LandscapeNeuralOutput::V7(ref fused) = land_no_an.neural {
-        let expected_z =
-            score_pvvep07_indel_edit_span_unified_mdi(fused, &land_no_an.wt_aa, (6, 7), b"");
-        let expected_bits =
-            PvvepProteinLandscape::f64_to_clean_f32(expected_z * fused.scale_bits());
-        assert_eq!(b_no_an.to_bits(), expected_bits.to_bits());
-
-        // Equal-length replacement routed through `score_indel_span_bits` must match
-        // `score_substitutions_decomposed_with_masks` identically.
-        let mut repl_res = residues_from_ascii(seq);
-        repl_res[5] = Residue::A;
-        repl_res[6] = Residue::W;
-        let eq_bits = land_no_an
-            .score_indel_span_bits(5, 7, &repl_res[5..7])
-            .expect("equal-length replacement bits");
-        let decomp = land_no_an
-            .score_substitutions(&[(5, Residue::A.as_u8()), (6, Residue::W.as_u8())])
-            .expect("decomposed substitution bits");
-        assert!(
-            (f64::from(eq_bits) - f64::from(decomp.delta_e_total)).abs() < 1e-5,
-            "equal-length indel span ({eq_bits}) must match substitution scorer ({})",
-            decomp.delta_e_total
-        );
-    } else {
-        panic!("expected V5 landscape");
-    }
-
     // Non-unit temperature calibration (`T_s3d = 1.314, T_evo = 2.255`): `score_indel_bits` must
-    // scale by calibrated `sigma_cal_ref_nats() * LOG2_E`, never inflated by uncalibrated `sigma_ref`.
+    // scale calibrated physical nats by exact `LOG2_E`.
     let mut land_cal = synthetic_v5_landscape(seq, true, false);
-    if let LandscapeNeuralOutput::V7(ref mut fused) = land_cal.neural {
-        fused.s3d_potts_temp = 1.314;
-        fused.evo_potts_temp = 2.255;
-    }
+    land_cal.fused.s3d_potts_temp = 1.314;
+    land_cal.fused.evo_potts_temp = 2.255;
     let b_cal = land_cal
         .score_indel_bits(&del_res)
         .expect("calibrated UnifiedMdi indel");
-    if let LandscapeNeuralOutput::V7(ref fused) = land_cal.neural {
-        let z_cal = score_pvvep07_indel_edit_span_unified_mdi(fused, &land_cal.wt_aa, (6, 7), b"");
-        let expected_cal = PvvepProteinLandscape::f64_to_clean_f32(
-            z_cal * fused.sigma_cal_ref_nats() * core::f64::consts::LOG2_E,
-        );
-        assert_eq!(b_cal.to_bits(), expected_cal.to_bits());
-    }
+    let nats_cal = score_pvvep08_indel_edit_span_unified_mdi_nats(
+        &land_cal.fused,
+        &land_cal.wt_aa,
+        (6, 7),
+        b"",
+    );
+    let expected_cal =
+        PvvepProteinLandscape::f64_to_clean_f32(nats_cal * core::f64::consts::LOG2_E);
+    assert_eq!(b_cal.to_bits(), expected_cal.to_bits());
 }
 
 #[test]
@@ -1604,8 +1592,7 @@ fn pvvep08_chain_cache_dispatches_dual_3d_and_evo_landscapes() {
         .expect("V8 Dual landscape must build (zero silent fallback)");
     assert_eq!(land_dual.vep_model_label, "PVVEP08");
     assert_eq!(land_dual.fitness_source, FitnessSource::PvvepDual3dEvo);
-    assert!(land_dual.analytical_msa.is_none() && land_dual.analytical_3d.is_some());
-    assert!(matches!(land_dual.neural, LandscapeNeuralOutput::V8(_)));
+    assert!(land_dual.analytical_3d.is_some());
 
     let land_3d = cache
         .get_or_build_landscape(&build_v8_dual_req(
@@ -1633,11 +1620,8 @@ fn pvvep08_chain_cache_dispatches_dual_3d_and_evo_landscapes() {
 }
 
 #[test]
-fn pvvep08_chain_cache_content_addressed_keys_isolate_v7_and_c1_c2_same_path() {
-    use pvault_core::biophysics::pvvep::{
-        Pvvep08IndelPhysMode, SyntheticPvvep07Spec, SyntheticPvvep08Spec,
-        build_synthetic_pvvep07_buf,
-    };
+fn pvvep08_chain_cache_content_addressed_keys_isolate_c1_c2_and_recalibrated_same_path() {
+    use pvault_core::biophysics::pvvep::{Pvvep08IndelPhysMode, SyntheticPvvep08Spec};
 
     let wt = "MDEFGHIKLMNPQRSTVWYK";
     let ref_res = residues_from_ascii(wt);
@@ -1645,24 +1629,14 @@ fn pvvep08_chain_cache_content_addressed_keys_isolate_v7_and_c1_c2_same_path() {
     let msa_ctx = v8_test_msa_ctx(&reader);
     let base_v8 = base_v8_test_spec(0x0082_C201);
 
-    let v7_path = tmp.path().join("v7.pvvep");
-    std::fs::write(
-        &v7_path,
-        build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
-            num_members_3d: 1,
-            num_members_evo: 1,
-            hidden_dim: 16,
-            s3d_num_layers: 1,
-            evo_num_layers: 1,
-            k_neighbors: 4,
-            partner_k_neighbors: 2,
-            evo_use_gauss_dca_skip: false,
-            ..SyntheticPvvep07Spec::default()
-        })
-        .as_bytes(),
-    )
-    .expect("write v7");
-    let v7_model = MappedPvvepModel::open(&v7_path).expect("open v7");
+    let alt_path = tmp.path().join("v8_temp_alt.pvvep");
+    let alt_model = write_synthetic_v8_model(
+        &alt_path,
+        SyntheticPvvep08Spec {
+            s3d_potts_temp: 1.75,
+            ..base_v8
+        },
+    );
 
     let shared_path = tmp.path().join("same_slot.pvvep");
     let c1_model = write_synthetic_v8_model(
@@ -1682,11 +1656,11 @@ fn pvvep08_chain_cache_content_addressed_keys_isolate_v7_and_c1_c2_same_path() {
     let land_c1 = cache
         .get_or_build_landscape(&build_v8_dual_req(&c1_model, &ref_res, &p3d, &msa_ctx))
         .expect("C1");
-    let land_v7 = cache
-        .get_or_build_landscape(&build_v8_dual_req(&v7_model, &ref_res, &p3d, &msa_ctx))
-        .expect("V7");
-    assert_eq!(land_v7.vep_model_label, "PVVEP07");
-    assert!(!Arc::ptr_eq(&land_c1, &land_v7));
+    let land_alt = cache
+        .get_or_build_landscape(&build_v8_dual_req(&alt_model, &ref_res, &p3d, &msa_ctx))
+        .expect("alt temp");
+    assert_eq!(land_alt.vep_model_label, "PVVEP08");
+    assert!(!Arc::ptr_eq(&land_c1, &land_alt));
 
     let land_c2 = cache
         .get_or_build_landscape(&build_v8_dual_req(&c2_model, &ref_res, &p3d, &msa_ctx))
@@ -1695,15 +1669,9 @@ fn pvvep08_chain_cache_content_addressed_keys_isolate_v7_and_c1_c2_same_path() {
         !Arc::ptr_eq(&land_c1, &land_c2),
         "C1 and C2 at identical path must not alias"
     );
-    let LandscapeNeuralOutput::V8(ref f1) = land_c1.neural else {
-        panic!("expected V8 C1");
-    };
-    let LandscapeNeuralOutput::V8(ref f2) = land_c2.neural else {
-        panic!("expected V8 C2");
-    };
-    assert_eq!(f1.indel_phys_mode, Pvvep08IndelPhysMode::C1V721);
+    assert_eq!(land_c1.fused.indel_phys_mode, Pvvep08IndelPhysMode::C1V721);
     assert_eq!(
-        f2.indel_phys_mode,
+        land_c2.fused.indel_phys_mode,
         Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos
     );
 }
@@ -1769,7 +1737,8 @@ fn pvvep08_landscape_substitutions_safety_masks_and_unmodeled_leakage() {
     land.msa_col_covered[2] = false;
     land.cofactor_blind_atom_mask = vec![false; ref_res.len()];
     land.cofactor_blind_atom_mask[2] = true;
-    if let LandscapeNeuralOutput::V8(ref mut fused) = land.neural {
+    {
+        let fused = land.fused.as_mut();
         fused.fused_single_de_nats[2][0] = 2.5;
         if let Some(ref mut c3) = fused.struct3d_cond_w {
             let wt2 = usize::from(land.wt_aa[2]);
@@ -1829,9 +1798,7 @@ fn pvvep08_landscape_indels_wire_bits_equal_len_parity_and_c1_vs_c2_propagation(
         .expect("delins bits");
     assert!(del_bits.is_finite() && ins_bits.is_finite() && delins_bits.is_finite());
 
-    let LandscapeNeuralOutput::V8(ref fused_c2) = land_c2.neural else {
-        panic!("expected V8");
-    };
+    let fused_c2 = &land_c2.fused;
     let bundle = land_c2
         .analytical_3d
         .as_ref()
@@ -2019,7 +1986,7 @@ fn make_inline_exp_pdb(chains: &[(char, &str, [f32; 3])]) -> String {
 #[test]
 fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
     use pvault_3d::pdb_ingest::parse_inline_structure_chains;
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     use pvault_query::service::discovery::{PrecomputedCluster3d, SameFrameBundleId};
 
     let seq_a = "MDAQELAKRVKDLLEKAEQLGVKVEVDGEKVKVTFDPKTAEELAKKVKEI";
@@ -2055,8 +2022,8 @@ fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
     assert_ne!(p3d_c1.inline_oligomer_hash(), p3d_c2.inline_oligomer_hash());
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
-    let vep_path = tmp.path().join("pvvep07.pvvep");
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
+    let vep_path = tmp.path().join("pvvep08.pvvep");
     std::fs::write(&vep_path, buf.as_bytes()).expect("write vep");
     let model = MappedPvvepModel::open(&vep_path).expect("open vep");
 

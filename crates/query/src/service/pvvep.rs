@@ -1,16 +1,15 @@
-//! Zero-Copy `Arc<Mmap>` `PVVEP01` / `PVVEP07` Multimodal Variant-Effect Predictor Weight Handle,
+//! Zero-Copy `Arc<Mmap>` `PVVEP08` Multimodal Variant-Effect Predictor Weight Handle,
 //! Auto-Discovery & Fail-Closed Startup Policy (`pvault_query::service::pvvep`,
-//! `INV-VEP-RUST-WIRE-1`, `INV-V50-WIRE-CLEANBREAK-1`, `INV-VEP-TOPO-FAIL-CLOSED-1`).
+//! `INV-VEP-RUST-WIRE-1`, `INV-V80-FORMAT-ZERO-OOF-1`, `INV-VEP-TOPO-FAIL-CLOSED-1`).
 //!
 //! Maps an immutable `.pvvep` binary weight snapshot read-only via `memmap2::Mmap`, runs
 //! fail-closed Castagnoli CRC-32C + SHA-256 + `aux_heads_exported == 0` + tensor finiteness
-//! validation once at startup via [`pvault_core::biophysics::pvvep::validate_pvvep_any_bytes`],
-//! and hands out `< 1 µs` zero-copy [`PvvepAnyWeightsView`] borrows across Rayon worker threads.
+//! validation once at startup via [`pvault_core::biophysics::pvvep::validate_pvvep08_bytes`],
+//! and hands out `< 1 µs` zero-copy [`Pvvep08WeightsView`] borrows across Rayon worker threads.
 
 use memmap2::Mmap;
 use pvault_core::biophysics::pvvep::{
-    PVVEP_HEADER_BYTES, PVVEP_VERSION, PVVEP07_VERSION, PVVEP08_VERSION, PvvepAnyWeightsProof,
-    PvvepAnyWeightsView, PvvepError, PvvepWeightsView, validate_pvvep_any_bytes,
+    PVVEP08_VERSION, Pvvep08WeightsProof, Pvvep08WeightsView, PvvepError, validate_pvvep08_bytes,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -24,10 +23,10 @@ pub const CANONICAL_VEP_MODEL_FILENAME: &str = "pvvep08_v82_poe_c2_fold1.pvvep";
 /// Environment variable overriding implicit `.pvvep` model auto-discovery.
 pub const PVAULT_VEP_MODEL_ENV: &str = "PVAULT_VEP_MODEL";
 
-/// Environment variable explicitly opting out of fail-closed `PVVEP07` model loading (`1` / `true` / `yes` / `on`).
+/// Environment variable explicitly opting out of fail-closed `PVVEP08` model loading (`1` / `true` / `yes` / `on`).
 pub const PVAULT_ALLOW_NO_VEP_ENV: &str = "PVAULT_ALLOW_NO_VEP";
 
-/// Closed 1-byte execution policy governing fail-closed `PVVEP07` loading (`INV-VEP-TOPO-FAIL-CLOSED-1`,
+/// Closed 1-byte execution policy governing fail-closed `PVVEP08` loading (`INV-VEP-TOPO-FAIL-CLOSED-1`,
 /// `Option<VepLoadPolicy>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -88,19 +87,19 @@ pub struct VepModelDescriptor {
     pub filename: String,
     /// Mapped model snapshot size in bytes.
     pub file_bytes: u64,
-    /// Validated wire magic format (`"PVVEP08"`, `"PVVEP07"`, or `"PVVEP01"`).
+    /// Validated wire magic format (`"PVVEP08"`).
     pub format: String,
-    /// Validated wire format version (`8` for `PVVEP08`, `5` for `PVVEP07`, `1` for `PVVEP01`).
+    /// Validated wire format version (`8` for `PVVEP08`).
     pub version: u32,
-    /// Number of ensemble members in the 3D tower (`Struct3dTowerV4`, `Struct3dTowerV3`, or `PVVEP01` joint members).
+    /// Number of ensemble members in the 3D tower (`Struct3dTowerV4`).
     pub num_members_3d: u8,
-    /// Number of ensemble members in the evolutionary tower (`EvoTowerV6`, `EvoTowerV5`/`V4`, or `PVVEP01` joint members).
+    /// Number of ensemble members in the evolutionary tower (`EvoTowerV6`).
     pub num_members_evo: u8,
     /// `true` iff the loaded snapshot supports 3D structure scoring.
     pub has_struct3d: bool,
     /// `true` iff the loaded snapshot supports evolutionary MSA scoring.
     pub has_evo: bool,
-    /// Wire-configured indel scoring engine (`"unified_mdi"` for `PVVEP08`/`PVVEP07`, `"hybrid"` for legacy `PVVEP01`).
+    /// Wire-configured indel scoring engine (`"unified_mdi"` for `PVVEP08`).
     pub default_indel_mode: String,
     /// Validated header feature flag bitmask.
     pub flags: u32,
@@ -113,7 +112,7 @@ pub struct VepModelDescriptor {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VepRuntimeStatus {
-    /// Validated `PVVEP07` / `PVVEP01` model mapped zero-copy read-only.
+    /// Validated `PVVEP08` model mapped zero-copy read-only.
     Loaded(VepModelDescriptor),
     /// Intentionally disabled via `--allow-no-vep` / `PVAULT_ALLOW_NO_VEP=1` (`0 B` mapped).
     DisabledByFlag { reason: String },
@@ -242,47 +241,50 @@ impl ResolvedVepBundle {
     }
 }
 
-/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP01` or `PVVEP07` neural VEP model file.
+/// Zero-copy read-only `Arc<Mmap>` handle to a validated `PVVEP08` neural VEP model file.
 #[derive(Clone, Debug)]
 pub struct MappedPvvepModel {
     mmap: Arc<Mmap>,
-    proof: PvvepAnyWeightsProof,
+    proof: Pvvep08WeightsProof,
     file_bytes: u64,
     filename: String,
     source_path: PathBuf,
 }
 
 impl MappedPvvepModel {
-    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP01` / `PVVEP07`
-    /// validation once upfront (`INV-VEP-RUST-WIRE-1`).
+    /// Maps an immutable `.pvvep` file read-only and performs full fail-closed `PVVEP08`
+    /// validation once upfront (`INV-VEP-RUST-WIRE-1`, `INV-V80-FORMAT-ZERO-OOF-1`).
+    ///
+    /// Pre-`mmap` validation rejects only non-files and zero-byte files so retired `256 B`
+    /// `PVVEP01` or `512 B` `PVVEP07` files surface [`PvvepError::RetiredFormat`] migration hints.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = File::open(path).map_err(|err| {
-            anyhow::anyhow!("Failed to open PVVEP model '{}': {err}", path.display())
+            anyhow::anyhow!("Failed to open PVVEP08 model '{}': {err}", path.display())
         })?;
         let meta = file.metadata().map_err(|err| {
-            anyhow::anyhow!("Failed to stat PVVEP model '{}': {err}", path.display())
+            anyhow::anyhow!("Failed to stat PVVEP08 model '{}': {err}", path.display())
         })?;
         let file_bytes = meta.len();
-        if !meta.is_file() || file_bytes < PVVEP_HEADER_BYTES as u64 {
+        if !meta.is_file() || file_bytes == 0 {
             anyhow::bail!(
-                "PVVEP model '{}' is not a valid non-empty file ({file_bytes} B)",
+                "PVVEP08 model '{}' is not a valid non-empty file ({file_bytes} B)",
                 path.display()
             );
         }
         #[expect(
             unsafe_code,
-            reason = "Mmap::map over immutable read-only PVVEP weight file staged atomically via rename"
+            reason = "Mmap::map over immutable read-only PVVEP08 weight file staged atomically via rename"
         )]
         // SAFETY: `.pvvep` weight files are read-only immutable binary snapshots staged
         // atomically before serving and never modified or truncated in-place while mapped.
         let mmap = unsafe { Mmap::map(&file) }.map_err(|err| {
-            anyhow::anyhow!("Failed to mmap PVVEP model '{}': {err}", path.display())
+            anyhow::anyhow!("Failed to mmap PVVEP08 model '{}': {err}", path.display())
         })?;
-        let proof = validate_pvvep_any_bytes(&mmap)
-            .map_err(|err| anyhow::anyhow!("Invalid PVVEP model '{}': {err}", path.display()))?;
-        let _view = PvvepAnyWeightsView::from_validated_bytes(&mmap, proof).map_err(|err| {
+        let proof = validate_pvvep08_bytes(&mmap)
+            .map_err(|err| anyhow::anyhow!("Invalid PVVEP08 model '{}': {err}", path.display()))?;
+        let _view = Pvvep08WeightsView::from_validated_bytes(&mmap, proof).map_err(|err| {
             anyhow::anyhow!(
-                "Failed to construct validated PVVEP view for '{}': {err}",
+                "Failed to construct validated PVVEP08 view for '{}': {err}",
                 path.display()
             )
         })?;
@@ -300,23 +302,10 @@ impl MappedPvvepModel {
         })
     }
 
-    /// Constructs a `< 1 µs` zero-copy [`PvvepAnyWeightsView`] over the already-validated mmap.
+    /// Constructs a `< 1 µs` zero-copy [`Pvvep08WeightsView`] over the already-validated mmap.
     #[inline]
-    pub fn view(&self) -> Result<PvvepAnyWeightsView<'_>, PvvepError> {
-        PvvepAnyWeightsView::from_validated_bytes(&self.mmap, self.proof)
-    }
-
-    /// Returns `true` iff the mapped snapshot uses the `PVVEP07` independent dual-tower wire format.
-    #[inline]
-    #[must_use]
-    pub const fn is_v7(&self) -> bool {
-        matches!(self.proof, PvvepAnyWeightsProof::V7(_))
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn is_v8(&self) -> bool {
-        matches!(self.proof, PvvepAnyWeightsProof::V8(_))
+    pub fn view(&self) -> Result<Pvvep08WeightsView<'_>, PvvepError> {
+        Pvvep08WeightsView::from_validated_bytes(&self.mmap, self.proof)
     }
 
     /// Returns the mapped file size in bytes.
@@ -343,111 +332,47 @@ impl MappedPvvepModel {
     /// Builds a serializable [`VepModelDescriptor`] summarizing this validated model.
     #[must_use]
     pub fn descriptor(&self) -> VepModelDescriptor {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(p) => {
-                let n = u8::try_from(p.config().num_members).unwrap_or(u8::MAX);
-                VepModelDescriptor {
-                    filename: self.filename.clone(),
-                    file_bytes: self.file_bytes,
-                    format: "PVVEP01".to_owned(),
-                    version: PVVEP_VERSION,
-                    num_members_3d: n,
-                    num_members_evo: n,
-                    has_struct3d: true,
-                    has_evo: true,
-                    default_indel_mode: "hybrid".to_owned(),
-                    flags: 0,
-                }
-            }
-            PvvepAnyWeightsProof::V7(p) => {
-                let cfg = p.config();
-                VepModelDescriptor {
-                    filename: self.filename.clone(),
-                    file_bytes: self.file_bytes,
-                    format: "PVVEP07".to_owned(),
-                    version: PVVEP07_VERSION,
-                    num_members_3d: u8::try_from(cfg.num_members_3d()).unwrap_or(u8::MAX),
-                    num_members_evo: u8::try_from(cfg.num_members_evo()).unwrap_or(u8::MAX),
-                    has_struct3d: cfg.has_struct3d(),
-                    has_evo: cfg.has_evo(),
-                    default_indel_mode: "unified_mdi".to_owned(),
-                    flags: cfg.flags.bits(),
-                }
-            }
-            PvvepAnyWeightsProof::V8(p) => {
-                let cfg = p.config();
-                VepModelDescriptor {
-                    filename: self.filename.clone(),
-                    file_bytes: self.file_bytes,
-                    format: "PVVEP08".to_owned(),
-                    version: PVVEP08_VERSION,
-                    num_members_3d: u8::try_from(cfg.num_members_3d()).unwrap_or(u8::MAX),
-                    num_members_evo: u8::try_from(cfg.num_members_evo()).unwrap_or(u8::MAX),
-                    has_struct3d: cfg.has_struct3d(),
-                    has_evo: cfg.has_evo(),
-                    default_indel_mode: "unified_mdi".to_owned(),
-                    flags: cfg.flags.bits(),
-                }
-            }
+        let cfg = self.proof.config();
+        VepModelDescriptor {
+            filename: self.filename.clone(),
+            file_bytes: self.file_bytes,
+            format: "PVVEP08".to_owned(),
+            version: PVVEP08_VERSION,
+            num_members_3d: u8::try_from(cfg.num_members_3d()).unwrap_or(u8::MAX),
+            num_members_evo: u8::try_from(cfg.num_members_evo()).unwrap_or(u8::MAX),
+            has_struct3d: cfg.has_struct3d(),
+            has_evo: cfg.has_evo(),
+            default_indel_mode: "unified_mdi".to_owned(),
+            flags: cfg.flags.bits(),
         }
     }
 
-    /// Returns the `PVVEP07`/`PVVEP08` pure-3D thermodynamic indel prior weight (`0.0` for `PVVEP01` or pure neural `UnifiedMdi`).
+    /// Returns the `PVVEP08` pure-3D thermodynamic indel prior weight (`0.0` for pure neural `UnifiedMdi`).
     #[inline]
     #[must_use]
     pub const fn fusion_indel_phys3d_alpha(&self) -> f32 {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(_) => 0.0,
-            PvvepAnyWeightsProof::V7(p) => p.config().fusion.fusion_indel_phys3d_alpha,
-            PvvepAnyWeightsProof::V8(p) => p.config().fusion.fusion_indel_phys3d_alpha,
-        }
+        self.proof.config().fusion.fusion_indel_phys3d_alpha
     }
 
-    /// Returns `true` iff this model supports 3D structure scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP07`/`PVVEP08`).
+    /// Returns `true` iff this model contains `Struct3dTowerV4` weights.
     #[inline]
     #[must_use]
     pub const fn has_struct3d(&self) -> bool {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V7(p) => p.config().has_struct3d(),
-            PvvepAnyWeightsProof::V8(p) => p.config().has_struct3d(),
-        }
+        self.proof.config().has_struct3d()
     }
 
-    /// Returns `true` iff this model supports evolutionary MSA scoring (`true` for `PVVEP01`;
-    /// tower-specific for `PVVEP07`/`PVVEP08`).
+    /// Returns `true` iff this model contains `EvoTowerV6` weights.
     #[inline]
     #[must_use]
     pub const fn has_evo(&self) -> bool {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(_) => true,
-            PvvepAnyWeightsProof::V7(p) => p.config().has_evo(),
-            PvvepAnyWeightsProof::V8(p) => p.config().has_evo(),
-        }
+        self.proof.config().has_evo()
     }
 
-    /// Returns the validated unified wire proof token.
+    /// Returns the validated `PVVEP08` wire proof token.
     #[inline]
     #[must_use]
-    pub const fn proof(&self) -> PvvepAnyWeightsProof {
+    pub const fn proof(&self) -> Pvvep08WeightsProof {
         self.proof
-    }
-
-    /// Legacy `PVVEP01`-only view accessor; returns `Err(UnsupportedVersion)` on `PVVEP07`/`PVVEP08` files.
-    #[inline]
-    pub fn as_view(&self) -> Result<PvvepWeightsView<'_>, PvvepError> {
-        match self.proof {
-            PvvepAnyWeightsProof::V1(p) => PvvepWeightsView::from_validated_bytes(&self.mmap, p),
-            PvvepAnyWeightsProof::V7(_) => Err(PvvepError::UnsupportedVersion {
-                found: PVVEP07_VERSION,
-                expected: PVVEP_VERSION,
-            }),
-            PvvepAnyWeightsProof::V8(_) => Err(PvvepError::UnsupportedVersion {
-                found: PVVEP08_VERSION,
-                expected: PVVEP_VERSION,
-            }),
-        }
     }
 }
 
@@ -482,7 +407,7 @@ pub fn canonical_vep_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// Resolves the `PVVEP07` model bundle under the exact 5-step fail-closed precedence contract
+/// Resolves the `PVVEP08` model bundle under the exact 5-step fail-closed precedence contract
 /// (`INV-VEP-TOPO-FAIL-CLOSED-1`):
 /// 1. `explicit_cli_path` (`--vep-model`) — ALWAYS fails closed if missing/corrupt (even under `AllowMissingByFlag`).
 /// 2. `env_model_path` (`PVAULT_VEP_MODEL`, non-empty) — ALWAYS fails closed if missing/corrupt.
@@ -544,7 +469,7 @@ pub fn resolve_vep_bundle_with_env_and_probe_paths(
     )
 }
 
-/// Resolves the `PVVEP07` model bundle reading `PVAULT_VEP_MODEL` from the environment and probing
+/// Resolves the `PVVEP08` model bundle reading `PVAULT_VEP_MODEL` from the environment and probing
 /// canonical relative locations beneath `base_dirs` (`INV-VEP-TOPO-FAIL-CLOSED-1`).
 pub fn resolve_vep_bundle_for_base_dirs(
     base_dirs: &[PathBuf],
@@ -561,7 +486,7 @@ pub fn resolve_vep_bundle_for_base_dirs(
     )
 }
 
-/// Resolves the `PVVEP07` model bundle beneath a single `base_dir` (`INV-VEP-TOPO-FAIL-CLOSED-1`).
+/// Resolves the `PVVEP08` model bundle beneath a single `base_dir` (`INV-VEP-TOPO-FAIL-CLOSED-1`).
 pub fn resolve_vep_bundle_for_base_dir(
     base_dir: &Path,
     explicit_cli_path: Option<&Path>,
@@ -570,7 +495,7 @@ pub fn resolve_vep_bundle_for_base_dir(
     resolve_vep_bundle_for_base_dirs(&[base_dir.to_path_buf()], explicit_cli_path, policy)
 }
 
-/// Resolves the `PVVEP07` model bundle relative to a `.pvault` / `.p3d` file's parent directory.
+/// Resolves the `PVVEP08` model bundle relative to a `.pvault` / `.p3d` file's parent directory.
 pub fn resolve_vep_bundle_for_vault_path(
     vault_path: &Path,
     explicit_cli_path: Option<&Path>,
@@ -647,19 +572,19 @@ pub fn probe_vep_inspect_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 
     fn write_synthetic_pvvep(path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dirs");
         }
-        let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
             num_members_3d: 1,
             num_members_evo: 1,
             evo_use_gauss_dca_skip: false,
-            ..SyntheticPvvep07Spec::default()
+            ..SyntheticPvvep08Spec::default()
         });
-        std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep");
+        std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep08");
     }
 
     #[test]
@@ -761,8 +686,8 @@ mod tests {
         assert_eq!(model.source_path(), probes[1].as_path());
         assert!(loaded.status.is_loaded());
         let desc = loaded.status.descriptor().expect("descriptor");
-        assert_eq!(desc.format, "PVVEP07");
-        assert_eq!(desc.version, PVVEP07_VERSION);
+        assert_eq!(desc.format, "PVVEP08");
+        assert_eq!(desc.version, PVVEP08_VERSION);
         assert!(desc.has_struct3d && desc.has_evo);
 
         // Stage higher-precedence models/ slot -> takes precedence over slot 1.
@@ -794,5 +719,25 @@ mod tests {
         )
         .expect_err("corrupt implicit model must fail closed");
         assert!(err.to_string().contains("Auto-discovered VEP model"));
+    }
+
+    #[test]
+    fn mapped_open_surfaces_retired_format_for_256b_pvvep01_and_512b_pvvep07() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (tag, magic, len) in [
+            ("PVVEP01", *b"PVVEP01\0", 256usize),
+            ("PVVEP07", *b"PVVEP07\0", 512usize),
+        ] {
+            let p = dir.path().join(format!("legacy_{tag}.pvvep"));
+            let mut raw = vec![0u8; len];
+            raw[..8].copy_from_slice(&magic);
+            std::fs::write(&p, &raw).expect("write retired file");
+            let err = MappedPvvepModel::open(&p).expect_err("retired format must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("retired VEP wire format") && msg.contains(tag),
+                "expected RetiredFormat migration hint for {tag}, got: {msg}"
+            );
+        }
     }
 }

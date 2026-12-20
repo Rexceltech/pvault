@@ -8,17 +8,17 @@
 
 use super::features::{DualGraphTensors, dist_sq3, nan_to_num};
 use super::format_v2::Pvvep07Struct3dConfig;
-use super::kernel::collect_canonical_reciprocal_pairs;
 use super::kernel_v2::{
     EVO_V8_OFF_GAUSS_DCA_SUMMARY, EVO_V8_OFF_POS, EvoMemberHeadCtx, IndelHeadViews, MpnnGraphSlice,
     MpnnLayerDims, Pvvep07Scratch, Pvvep07TowerOutput, TowerOutputBuffers,
     add_evo_v4_gauss_dca_skip, build_evo_v4_graph, build_evo_v4_skip_gate_inputs,
-    compute_v4_active_tier_neff_prot, embed_evo_v4_member_nodes_and_edges,
-    embed_s3d_member_nodes_and_edges, eval_evo_v4_hopfield_head, eval_evo_v4_low_rank_j_head,
-    eval_evo_v4_site_fields_and_skips, eval_indel_heads, eval_s3d_dense_reciprocal_j_head,
-    eval_s3d_site_fields, finalize_tower_ensemble, populate_evo_v5_gauss_dca_edge_stats_and_pairs,
-    prepare_rbf_grid, prepare_s3d_inputs, reset_ensemble_accumulators, run_mpnn_layers,
-    validate_evo_v4_inputs, validate_s3d_inputs, write_evo_v4_msa_site_row,
+    collect_canonical_reciprocal_pairs, compute_v4_active_tier_neff_prot,
+    embed_evo_v4_member_nodes_and_edges, embed_s3d_member_nodes_and_edges,
+    eval_evo_v4_hopfield_head, eval_evo_v4_low_rank_j_head, eval_evo_v4_site_fields_and_skips,
+    eval_indel_heads, eval_s3d_dense_reciprocal_j_head, eval_s3d_site_fields,
+    finalize_tower_ensemble, populate_evo_v5_gauss_dca_edge_stats_and_pairs, prepare_rbf_grid,
+    prepare_s3d_inputs, reset_ensemble_accumulators, run_mpnn_layers, validate_evo_v4_inputs,
+    validate_s3d_inputs, write_evo_v4_msa_site_row,
 };
 use super::pvvep08_format::{Pvvep08EvoConfig, Pvvep08WeightsView};
 use super::pvvep08_fusion::{Pvvep08FusedOutput, fuse_pvvep08_towers};

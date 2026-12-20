@@ -5117,7 +5117,7 @@ mod wave2_periodic_and_topology_tests {
         pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
         pvault_query::service::MappedPvvepModel,
     ) {
-        use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
         use pvault_core::types::TopologyMode;
         use pvault_storage::backend::LocalMmapStorage;
         use pvault_storage::writer::VaultWriter;
@@ -5140,18 +5140,20 @@ mod wave2_periodic_and_topology_tests {
         )
         .expect("open");
 
-        let model_path = tmp.path().join("v5_evo.pvvep");
-        let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+        let model_path = tmp.path().join("v8_evo.pvvep");
+        let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
             num_members_3d: 0,
             num_members_evo: 1,
-            hidden_dim: 16,
+            s3d_hidden_dim: 16,
+            evo_hidden_dim: 16,
             s3d_num_layers: 0,
             evo_num_layers: 1,
-            k_neighbors: 4,
+            s3d_k_neighbors: 4,
+            evo_k_neighbors: 4,
             partner_k_neighbors: 2,
             evo_use_gauss_dca_skip: false,
             seed: 0x5404_5404,
-            ..SyntheticPvvep07Spec::default()
+            ..SyntheticPvvep08Spec::default()
         });
         std::fs::write(&model_path, buf.as_bytes()).expect("write model");
         let model = pvault_query::service::MappedPvvepModel::open(&model_path).expect("open model");

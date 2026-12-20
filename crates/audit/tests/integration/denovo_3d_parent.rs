@@ -8,7 +8,7 @@ use pvault_audit::{
     VaultAuditExt,
 };
 use pvault_core::biophysics::ConstructCompartmentIntent;
-use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 use pvault_core::epistasis::{BatchVariantStatus, FitnessSource};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ConstructSpan1, Residue, TopologyMode};
@@ -141,10 +141,10 @@ fn build_unrelated_vault_service_without_p3d(dir: &Path) -> VaultService<LocalMm
 
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
     let vep_path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&vep_path, buf.as_bytes()).expect("write pvvep07");
-    let vep = Arc::new(MappedPvvepModel::open(&vep_path).expect("open pvvep07"));
+    std::fs::write(&vep_path, buf.as_bytes()).expect("write pvvep08");
+    let vep = Arc::new(MappedPvvepModel::open(&vep_path).expect("open pvvep08"));
 
     // Intentionally NO .p3d structure vault attached (`structure_vault == None`)!
     VaultService::new(reader).with_vep_model(vep)
@@ -598,7 +598,10 @@ fn multichain_inline_and_staged_rules_1_3_pvvep_and_surface_audit() {
             ('B', DENOVO_CHAIN_B, [120.0, 0.0, 0.0], 20.0),
         ],
     );
-    let mut_a = mutate_positions(DENOVO_CHAIN_A, &[(15, 'W')]);
+    // Interior E5W substitution: under `SyntheticPvvep08Spec::default()` (`0.05/sqrt(d)` random
+    // MPNN weights superimposed on `Struct3dTowerV4` query-only MJ/helix skips), E5W preserves a
+    // clean non-zero partner-message delta above `f32` ULP rounding.
+    let mut_a = mutate_positions(DENOVO_CHAIN_A, &[(5, 'W')]);
 
     // Monomer baseline vs. distant non-contacting partner (120 A): bit-identical PVVEP, 0 interface.
     let (mono_bits, mono_iface) = chain0_de_and_iface(

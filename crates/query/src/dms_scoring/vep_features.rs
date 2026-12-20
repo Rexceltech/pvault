@@ -48,21 +48,20 @@ use pvault_core::biophysics::pvvep::{
     NUM_PHYLO_SHELLS, NUM_TIER_SCALAR_CHANNELS, PVVEP07_DEFAULT_PARTNER_CUTOFF_ANGSTROM,
     PVVEP07_MAX_PARTNER_RESIDUES, PVVEP07_NUM_CLOSURE_3D_CHANNELS,
     PVVEP07_NUM_COFACTOR_GEOM_CHANNELS, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
-    Pvvep07PartnerInput, Pvvep07Struct3dExtra, PvvepApcMiCsr, PvvepPhyloMsaInput,
-    PvvepStruct3dInput, PvvepStructureModality, STATE3DI_UNMODELED_CODE,
-    compute_bounded_gnm_dynamics, compute_pure_physics_ddg_f16, f16_bits_to_f32, f32_to_f16_bits,
-    pack_dssp_3di_u8, quantize_simplex_20_u8,
+    Pvvep07PartnerInput, Pvvep07Struct3dExtra, PvvepApcMiCsr, PvvepStruct3dInput,
+    PvvepStructureModality, STATE3DI_UNMODELED_CODE, compute_bounded_gnm_dynamics,
+    compute_pure_physics_ddg_f16, f16_bits_to_f32, f32_to_f16_bits, pack_dssp_3di_u8,
+    quantize_simplex_20_u8,
 };
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::epistasis::{
-    BoltzmannLooParams, ColumnIndelProfile, ColumnInsertionCounts, FLAT_MSA_GAP_BYTE,
-    FlatMsaInsertionInput, GaussDcaPairRecord, GemmeDistanceScope, GemmeEpistasisResult,
-    Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA, MIN_EPISTASIS_SEQ_SEP,
-    MIN_GEMME_SAMPLED_ROWS, MIN_POTTS_EFFECTIVE_NEFF, MsaFusionContext, PottsSolvePolicy,
+    BoltzmannLooParams, FLAT_MSA_GAP_BYTE, GaussDcaPairRecord, GemmeDistanceScope,
+    GemmeEpistasisResult, Indel3dAtomSite, Indel3dBundle, MI_COVERAGE_DAMPING_KAPPA,
+    MIN_EPISTASIS_SEQ_SEP, MIN_GEMME_SAMPLED_ROWS, MIN_POTTS_EFFECTIVE_NEFF, PottsSolvePolicy,
     SampledRowBitmask, TRANS_PEPTIDE_CA_CONTOUR_A, build_tm_helix_mask,
     compute_boltzmann_loo_from_homologs, compute_gemme_epistasis_from_flat_msa,
-    compute_homolog_conservation_trace, hoist_column_indel_profiles_from_flat_msa,
-    project_seq_mask_to_atoms, solve_homolog_gauss_dca_from_flat_msa,
+    compute_homolog_conservation_trace, project_seq_mask_to_atoms,
+    solve_homolog_gauss_dca_from_flat_msa,
 };
 use pvault_core::types::{
     CentroidCol, Construct, ConstructPos0, FrameProjection, LIGAND_MIN_DIST_UNKNOWN,
@@ -331,12 +330,11 @@ pub struct BitmaskMiScratch {
     pub row_sums: Vec<f64>,
 }
 
-/// Reusable scratch buffers for `PVVEP01` phylogenetic MSA extraction across Rayon workers.
+/// Reusable scratch buffers for phylogenetic MSA extraction across Rayon workers.
 #[derive(Default)]
 pub struct VepPhyloMsaScratch {
     flat_msa: Vec<u8>,
     flat_ins: Vec<u8>,
-    col_ins_counts: Vec<ColumnInsertionCounts>,
     tier_msa: Vec<u8>,
     tier_ins: Vec<u8>,
     tier_identities: Vec<f32>,
@@ -356,8 +354,7 @@ impl VepPhyloMsaScratch {
     }
 }
 
-/// Owned Full-tier phylogenetic MSA feature payload ready to borrow into [`PvvepPhyloMsaInput`]
-/// for untouched `PVVEP01` inference.
+/// Owned Full-tier phylogenetic MSA feature payload (retained for `pvault-vep-train` parity tests).
 #[derive(Clone, Debug)]
 pub struct OwnedPvvepPhyloMsa {
     pub seq_len: usize,
@@ -369,45 +366,16 @@ pub struct OwnedPvvepPhyloMsa {
     pub apc_row_offsets: Vec<u32>,
     pub apc_edge_dst: Vec<u16>,
     pub apc_edge_val: Vec<f32>,
-    /// `PVVSHD02` / `PVVEP02` strictly non-anchor closest-homolog identity `[L * 20]` (`0..=255`).
+    /// Strictly non-anchor closest-homolog identity `[L * 20]` (`0..=255`).
     pub evo_clade_jump_u8: Vec<u8>,
-    /// `PVVSHD02` / `PVVEP02` Ekeberg-weighted evolutionary depth support `[L * 20]` (`0..=255`).
+    /// Ekeberg-weighted evolutionary depth support `[L * 20]` (`0..=255`).
     pub evo_clade_depth_u8: Vec<u8>,
-    /// `PVVSHD03` / `PVVEP02` v3.0 strictly WT-free LOO GEMME epistatic potential `[L * 20]` (`f16` bits).
+    /// Strictly WT-free LOO GEMME epistatic potential `[L * 20]` (`f16` bits).
     pub gemme_epi_wtfree_f16: Vec<u16>,
-    /// `PVVSHD03` / `PVVEP02` v3.0 strictly WT-free homolog-only GEMME independent potential `[L * 20]` (`f16` bits).
+    /// Strictly WT-free homolog-only GEMME independent potential `[L * 20]` (`f16` bits).
     pub gemme_ind_wtfree_f16: Vec<u16>,
-    /// `PVVEP02` v3.1 Prod Rust GEMME combined `ΔE` `[L * 20]` (row-major `L × 20`, WT->WT = 0.0, higher = fitter).
+    /// Prod Rust GEMME combined `ΔE` `[L * 20]` (row-major `L × 20`, WT->WT = 0.0, higher = fitter).
     pub prod_gemme_delta_e: Vec<f32>,
-}
-
-impl OwnedPvvepPhyloMsa {
-    /// Borrows this owned MSA feature payload as a zero-copy [`PvvepPhyloMsaInput`].
-    #[must_use]
-    pub fn as_input(&self) -> PvvepPhyloMsaInput<'_> {
-        let apc_mi = (self.apc_row_offsets.len() == self.seq_len + 1
-            && self.apc_edge_dst.len() == self.apc_edge_val.len()
-            && !self.apc_edge_dst.is_empty())
-        .then_some(PvvepApcMiCsr {
-            row_offsets: &self.apc_row_offsets,
-            edge_dst: &self.apc_edge_dst,
-            edge_val: &self.apc_edge_val,
-            base_offset: 0,
-            is_window_local: true,
-        });
-        PvvepPhyloMsaInput {
-            tier_neff: self.n_eff_full,
-            shell_log1p_neff: self.shell_log1p_neff,
-            shell_profiles_u8: [
-                self.shell_profiles_u8[0].as_deref(),
-                self.shell_profiles_u8[1].as_deref(),
-                self.shell_profiles_u8[2].as_deref(),
-            ],
-            tier_scalars: Some(&self.tier_scalars),
-            has_msa_col: &self.has_msa_col,
-            apc_mi,
-        }
-    }
 }
 
 /// Owned 3D backbone + canonical `DSSP`/`State3Di-v2`/`HSE_up,down` + `PVVEP07` closure/cofactor/
@@ -512,25 +480,8 @@ pub struct ResolvedVepBackbone {
     pub cofactor_pocket: Option<CofactorPocketTrack>,
 }
 
-/// Window-scoped Durbin et al. (1998) profile-HMM indel parameters hoisted in-memory in the
-/// same single pass as [`OwnedPvvepPhyloMsa`], preserving explicit window-local MSA coverage
-/// bounds `[cov_start..cov_end)` so partial-span `.a2m` alignments rebase columns accurately
-/// and abstain on uncovered flanks (`INV-VEP-INDEL-HYBRID-1`).
-#[derive(Clone, Debug)]
-pub struct OwnedVepAnalyticalMsa {
-    /// Per-column Durbin profiles covering `window_wt[cov_start..cov_end]`
-    /// (`profiles.len() == cov_end - cov_start`).
-    pub profiles: Vec<ColumnIndelProfile>,
-    /// Inclusive 0-based start offset inside the window (`0 <= cov_start < cov_end <= win_len`).
-    pub cov_start: usize,
-    /// Exclusive 0-based end offset inside the window.
-    pub cov_end: usize,
-    /// Smooth MSA evolutionary precision `r_MSA in [0.0, 1.0]`.
-    pub r_msa: f64,
-}
-
-/// Owned window-scoped 3D structural geometry for normal-length (`L <= MAX_VEP_SEQ_LEN`) hybrid
-/// indel scoring (`INV-VEP-INDEL-HYBRID-1`).
+/// Owned window-scoped 3D structural geometry for normal-length (`L <= MAX_VEP_SEQ_LEN`) pure-3D
+/// structural indel physics (`INV-V70-INDEL-PHYS3D-1`).
 #[derive(Clone, Debug)]
 pub struct OwnedAnalyticalIndel3d {
     pub sites: Vec<Indel3dAtomSite>,
@@ -3159,7 +3110,6 @@ struct FullTierPhyloSummaryInput<'a> {
     n_rows: usize,
     seq_hash64: u64,
     anchor_policy: Shell0AnchorPolicy,
-    analytical_ins: Option<FlatMsaInsertionInput<'a>>,
 }
 
 fn permute_full_tier_pool_into_scratch(
@@ -3190,7 +3140,7 @@ fn permute_full_tier_pool_into_scratch(
 fn summarize_full_tier_phylo_msa_inner(
     input: &FullTierPhyloSummaryInput<'_>,
     scratch: &mut VepPhyloMsaScratch,
-) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
+) -> Option<OwnedPvvepPhyloMsa> {
     let l_cols = input.anchor.len();
     let take_rows = input.n_rows.min(MAX_VEP_POOL_ROWS);
     if l_cols == 0
@@ -3217,23 +3167,6 @@ fn summarize_full_tier_phylo_msa_inner(
         1.0
     };
     let n_eff_full = f16_bits_to_f32(f32_to_f16_bits(raw_neff));
-
-    let analytical = input.analytical_ins.map(|ins_input| {
-        let profiles = hoist_column_indel_profiles_from_flat_msa(
-            input.anchor,
-            &input.flat_msa[..take_rows * l_cols],
-            take_rows,
-            ins_input,
-            raw_neff,
-        );
-        let r_msa = f64::from(MsaFusionContext::new_sanitized(raw_neff, 1.0).reliability());
-        OwnedVepAnalyticalMsa {
-            profiles,
-            cov_start: 0,
-            cov_end: l_cols,
-            r_msa,
-        }
-    });
 
     let tier_input = TierPhyloSummaryInput {
         anchor: input.anchor,
@@ -3271,25 +3204,22 @@ fn summarize_full_tier_phylo_msa_inner(
     );
     let apc_edge_val: Vec<f32> = apc_edge_val_f16.into_iter().map(f16_bits_to_f32).collect();
 
-    Some((
-        OwnedPvvepPhyloMsa {
-            seq_len: l_cols,
-            n_eff_full,
-            shell_log1p_neff,
-            shell_profiles_u8,
-            tier_scalars,
-            has_msa_col,
-            apc_row_offsets,
-            apc_edge_dst,
-            apc_edge_val,
-            evo_clade_jump_u8,
-            evo_clade_depth_u8,
-            gemme_epi_wtfree_f16,
-            gemme_ind_wtfree_f16,
-            prod_gemme_delta_e,
-        },
-        analytical,
-    ))
+    Some(OwnedPvvepPhyloMsa {
+        seq_len: l_cols,
+        n_eff_full,
+        shell_log1p_neff,
+        shell_profiles_u8,
+        tier_scalars,
+        has_msa_col,
+        apc_row_offsets,
+        apc_edge_dst,
+        apc_edge_val,
+        evo_clade_jump_u8,
+        evo_clade_depth_u8,
+        gemme_epi_wtfree_f16,
+        gemme_ind_wtfree_f16,
+        prod_gemme_delta_e,
+    })
 }
 
 /// Summarizes an already-aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) into the
@@ -3313,211 +3243,13 @@ pub fn summarize_full_tier_phylo_msa(
             n_rows,
             seq_hash64,
             anchor_policy,
-            analytical_ins: None,
         },
         scratch,
     )
-    .map(|(msa, _)| msa)
-}
-
-/// Embeds a partial-span [`OwnedPvvepPhyloMsa`] covering `[span_start..span_start + sub.seq_len)`
-/// into full target length `full_len`, rebasing APC-MI CSR row offsets & destination indices by
-/// `+span_start` and leaving columns outside the span cleanly masked (`has_msa_col = false`).
-fn embed_partial_span_phylo_msa(
-    sub: OwnedPvvepPhyloMsa,
-    span_start: usize,
-    full_len: usize,
-) -> OwnedPvvepPhyloMsa {
-    let sub_len = sub.seq_len;
-    if span_start == 0 && sub_len == full_len {
-        return sub;
-    }
-    let span_end = (span_start + sub_len).min(full_len);
-    let copy_len = span_end.saturating_sub(span_start);
-
-    let mut shell_profiles_u8: [Option<Vec<u8>>; NUM_PHYLO_SHELLS] = [None, None, None];
-    for (s, opt) in sub.shell_profiles_u8.into_iter().enumerate() {
-        if let Some(src) = opt {
-            let mut dst = vec![0u8; full_len * NUM_AA_CHANNELS];
-            dst[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-                .copy_from_slice(&src[..copy_len * NUM_AA_CHANNELS]);
-            shell_profiles_u8[s] = Some(dst);
-        }
-    }
-
-    let mut tier_scalars = vec![0.0_f32; full_len * NUM_TIER_SCALAR_CHANNELS];
-    tier_scalars[span_start * NUM_TIER_SCALAR_CHANNELS..span_end * NUM_TIER_SCALAR_CHANNELS]
-        .copy_from_slice(&sub.tier_scalars[..copy_len * NUM_TIER_SCALAR_CHANNELS]);
-
-    let mut has_msa_col = vec![false; full_len];
-    has_msa_col[span_start..span_end].copy_from_slice(&sub.has_msa_col[..copy_len]);
-
-    let mut evo_clade_jump_u8 = vec![0u8; full_len * NUM_AA_CHANNELS];
-    if sub.evo_clade_jump_u8.len() >= copy_len * NUM_AA_CHANNELS {
-        evo_clade_jump_u8[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-            .copy_from_slice(&sub.evo_clade_jump_u8[..copy_len * NUM_AA_CHANNELS]);
-    }
-    let mut evo_clade_depth_u8 = vec![0u8; full_len * NUM_AA_CHANNELS];
-    if sub.evo_clade_depth_u8.len() >= copy_len * NUM_AA_CHANNELS {
-        evo_clade_depth_u8[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-            .copy_from_slice(&sub.evo_clade_depth_u8[..copy_len * NUM_AA_CHANNELS]);
-    }
-    let mut gemme_epi_wtfree_f16 = vec![0u16; full_len * NUM_AA_CHANNELS];
-    if sub.gemme_epi_wtfree_f16.len() >= copy_len * NUM_AA_CHANNELS {
-        gemme_epi_wtfree_f16[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-            .copy_from_slice(&sub.gemme_epi_wtfree_f16[..copy_len * NUM_AA_CHANNELS]);
-    }
-    let mut gemme_ind_wtfree_f16 = vec![0u16; full_len * NUM_AA_CHANNELS];
-    if sub.gemme_ind_wtfree_f16.len() >= copy_len * NUM_AA_CHANNELS {
-        gemme_ind_wtfree_f16[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-            .copy_from_slice(&sub.gemme_ind_wtfree_f16[..copy_len * NUM_AA_CHANNELS]);
-    }
-    let mut prod_gemme_delta_e = vec![0.0_f32; full_len * NUM_AA_CHANNELS];
-    if sub.prod_gemme_delta_e.len() >= copy_len * NUM_AA_CHANNELS {
-        prod_gemme_delta_e[span_start * NUM_AA_CHANNELS..span_end * NUM_AA_CHANNELS]
-            .copy_from_slice(&sub.prod_gemme_delta_e[..copy_len * NUM_AA_CHANNELS]);
-    }
-
-    let mut apc_row_offsets = vec![0u32; full_len + 1];
-    let mut apc_edge_dst = Vec::with_capacity(sub.apc_edge_dst.len());
-    let mut apc_edge_val = Vec::with_capacity(sub.apc_edge_val.len());
-    if sub.apc_row_offsets.len() == sub_len + 1 {
-        for (r, off_slot) in apc_row_offsets.iter_mut().enumerate().take(full_len) {
-            *off_slot = u32::try_from(apc_edge_dst.len()).unwrap_or(u32::MAX);
-            if r >= span_start && r < span_end {
-                let lr = r - span_start;
-                let s0 = sub.apc_row_offsets[lr] as usize;
-                let s1 = sub.apc_row_offsets[lr + 1] as usize;
-                for idx in s0..s1.min(sub.apc_edge_dst.len()) {
-                    let shifted = usize::from(sub.apc_edge_dst[idx]) + span_start;
-                    if let Ok(dst_u16) = u16::try_from(shifted)
-                        && shifted < full_len
-                    {
-                        apc_edge_dst.push(dst_u16);
-                        apc_edge_val.push(sub.apc_edge_val[idx]);
-                    }
-                }
-            }
-        }
-        apc_row_offsets[full_len] = u32::try_from(apc_edge_dst.len()).unwrap_or(u32::MAX);
-    }
-
-    OwnedPvvepPhyloMsa {
-        seq_len: full_len,
-        n_eff_full: sub.n_eff_full,
-        shell_log1p_neff: sub.shell_log1p_neff,
-        shell_profiles_u8,
-        tier_scalars,
-        has_msa_col,
-        apc_row_offsets,
-        apc_edge_dst,
-        apc_edge_val,
-        evo_clade_jump_u8,
-        evo_clade_depth_u8,
-        gemme_epi_wtfree_f16,
-        gemme_ind_wtfree_f16,
-        prod_gemme_delta_e,
-    }
-}
-
-/// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] from a standalone `.a2m`/`.a3m` file (strictly
-/// opening zero `.pvault`/`.p3d` files), handling both full-length and partial-span MSAs cleanly,
-/// and optionally hoisting window-framed [`OwnedVepAnalyticalMsa`] Durbin profiles in the same
-/// single disk read (`INV-VEP-INDEL-HYBRID-1`).
-#[must_use]
-pub(super) fn extract_standalone_a2m_phylo_msa_for_vep_with_analytical(
-    msa_dir: &Path,
-    entry: &ManifestEntry,
-    wt: &[Residue],
-    window_override: Option<(usize, usize)>,
-    hoist_analytical: bool,
-    scratch: &mut VepPhyloMsaScratch,
-) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let msa_name = entry.msa_filename.as_deref()?;
-    let msa_path = resolve_existing_file(msa_dir, msa_name)?;
-    let raw_start0 = entry
-        .msa_start_1based
-        .unwrap_or(1)
-        .saturating_sub(1)
-        .min(wt.len());
-    let raw_end0 = entry
-        .msa_end_1based
-        .unwrap_or(wt.len())
-        .min(wt.len())
-        .max(raw_start0);
-    if raw_end0 <= raw_start0 {
-        return None;
-    }
-
-    let (target_start0, target_end0) = window_override.unwrap_or((0, wt.len()));
-    let target_len = target_end0.saturating_sub(target_start0);
-    if target_len == 0 {
-        return None;
-    }
-
-    let overlap_s = target_start0.max(raw_start0);
-    let overlap_e = target_end0.min(raw_end0);
-    if overlap_e <= overlap_s {
-        return None;
-    }
-    let col_win = A2mColumnWindow {
-        start_col: overlap_s - raw_start0,
-        end_col: overlap_e - raw_start0,
-    };
-    let span_len = overlap_e - overlap_s;
-    let anchor_slice = &wt[overlap_s..overlap_e];
-    let summary = parse_a2m_file_with_summary(&msa_path, anchor_slice, col_win).ok()?;
-    let mat = summary.matrix;
-    let take_rows = mat.n_rows.min(MAX_VEP_POOL_ROWS);
-    if take_rows <= 1 || mat.anchor_residues.len() != span_len {
-        return None;
-    }
-
-    let mut flat_ins = vec![0u8; take_rows * span_len];
-    for r in 0..take_rows {
-        let off0 = mat.row_ins_offsets.get(r).copied().unwrap_or(0) as usize;
-        let off1 = mat.row_ins_offsets.get(r + 1).copied().unwrap_or(0) as usize;
-        let row_base = r * span_len;
-        for &(col, len) in &mat.row_ins_events[off0..off1.min(mat.row_ins_events.len())] {
-            let c = usize::from(col);
-            if len > 0 && c < span_len {
-                flat_ins[row_base + c] = 1;
-            }
-        }
-    }
-
-    let analytical_ins = hoist_analytical.then_some(FlatMsaInsertionInput::RowCsr {
-        row_ins_offsets: &mat.row_ins_offsets,
-        row_ins_events: &mat.row_ins_events,
-    });
-    let seq_hash64 = SeqHash64::compute(anchor_slice).get();
-    let (sub, mut analytical) = summarize_full_tier_phylo_msa_inner(
-        &FullTierPhyloSummaryInput {
-            anchor: anchor_slice,
-            flat_msa: &mat.flat_msa[..take_rows * span_len],
-            flat_ins: &flat_ins,
-            n_rows: take_rows,
-            seq_hash64,
-            anchor_policy: Shell0AnchorPolicy::ExcludeAnchor,
-            analytical_ins,
-        },
-        scratch,
-    )?;
-
-    let embed_start = overlap_s - target_start0;
-    if let Some(ref mut a) = analytical {
-        a.cov_start = embed_start;
-        a.cov_end = (embed_start + span_len).min(target_len);
-    }
-    Some((
-        embed_partial_span_phylo_msa(sub, embed_start, target_len),
-        analytical,
-    ))
 }
 
 fn copy_staged_msa_view_into_scratch_inner(
     view: &StagedSequenceMsaView<'_>,
-    record_col_ins_counts: bool,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
     let l_cols = view.seq_len;
@@ -3539,12 +3271,6 @@ fn copy_staged_msa_view_into_scratch_inner(
     scratch.flat_ins.clear();
     scratch.flat_msa.reserve(out_cells);
     scratch.flat_ins.resize(out_cells, 0);
-    scratch.col_ins_counts.clear();
-    if record_col_ins_counts {
-        scratch
-            .col_ins_counts
-            .resize(l_cols, ColumnInsertionCounts::default());
-    }
 
     let avail_homologs = total_rows - 1;
     let take_homologs = take_rows - 1;
@@ -3569,9 +3295,6 @@ fn copy_staged_msa_view_into_scratch_inner(
                 let col = usize::from(col_u16);
                 if ins_len > 0 && col < l_cols {
                     scratch.flat_ins[dst_base + col] = 1;
-                    if record_col_ins_counts {
-                        scratch.col_ins_counts[col].record_event(ins_len);
-                    }
                 }
             }
         }
@@ -3592,7 +3315,7 @@ pub fn copy_staged_msa_view_into_scratch(
     view: &StagedSequenceMsaView<'_>,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
-    copy_staged_msa_view_into_scratch_inner(view, false, scratch)
+    copy_staged_msa_view_into_scratch_inner(view, scratch)
 }
 
 #[inline]
@@ -3611,7 +3334,6 @@ fn vep_pool_params(
 fn stage_and_copy_best_vault_pool_into_scratch(
     anchor: &[Residue],
     vaults: &DmsVaultBundle,
-    record_col_ins_counts: bool,
     scratch: &mut VepPhyloMsaScratch,
 ) -> usize {
     let sources = VaultEpistasisSources::from_bundle(vaults);
@@ -3698,55 +3420,8 @@ fn stage_and_copy_best_vault_pool_into_scratch(
 
     staged.map_or(0, |pool| {
         let msa_view = pool.msa_view();
-        copy_staged_msa_view_into_scratch_inner(&msa_view, record_col_ins_counts, scratch)
+        copy_staged_msa_view_into_scratch_inner(&msa_view, scratch)
     })
-}
-
-/// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s and optionally hoists
-/// window-scoped [`OwnedVepAnalyticalMsa`] Durbin profiles in-memory from the exact same staged
-/// homolog pool with zero second vault query and zero GEMME execution (`INV-VEP-INDEL-HYBRID-1`).
-#[must_use]
-pub fn extract_vault_phylo_msa_for_vep_with_analytical(
-    anchor: &[Residue],
-    _uniprot_id: Option<&str>,
-    _anchor_cid: Option<P3dChainId>,
-    vaults: &DmsVaultBundle,
-    hoist_analytical: bool,
-    scratch: &mut VepPhyloMsaScratch,
-) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let l_cols = anchor.len();
-    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
-        return None;
-    }
-
-    let n_rows =
-        stage_and_copy_best_vault_pool_into_scratch(anchor, vaults, hoist_analytical, scratch);
-    if n_rows <= 1 {
-        return None;
-    }
-
-    let seq_hash64 = SeqHash64::compute(anchor).get();
-    let flat_msa = core::mem::take(&mut scratch.flat_msa);
-    let flat_ins = core::mem::take(&mut scratch.flat_ins);
-    let col_ins_counts = core::mem::take(&mut scratch.col_ins_counts);
-    let analytical_ins =
-        hoist_analytical.then_some(FlatMsaInsertionInput::ColumnCounts(&col_ins_counts));
-    let res = summarize_full_tier_phylo_msa_inner(
-        &FullTierPhyloSummaryInput {
-            anchor,
-            flat_msa: &flat_msa,
-            flat_ins: &flat_ins,
-            n_rows,
-            seq_hash64,
-            anchor_policy: Shell0AnchorPolicy::ExcludeAnchor,
-            analytical_ins,
-        },
-        scratch,
-    );
-    scratch.flat_msa = flat_msa;
-    scratch.flat_ins = flat_ins;
-    scratch.col_ins_counts = col_ins_counts;
-    res
 }
 
 /// Extracts a Full-tier [`OwnedPvvepPhyloMsa`] live from attached `.pvault`s via `dms_scoring`'s
@@ -3760,15 +3435,38 @@ pub fn extract_vault_phylo_msa_for_vep_with_analytical(
 #[must_use]
 pub fn extract_vault_phylo_msa_for_vep(
     anchor: &[Residue],
-    uniprot_id: Option<&str>,
-    anchor_cid: Option<P3dChainId>,
+    _uniprot_id: Option<&str>,
+    _anchor_cid: Option<P3dChainId>,
     vaults: &DmsVaultBundle,
     scratch: &mut VepPhyloMsaScratch,
 ) -> Option<OwnedPvvepPhyloMsa> {
-    extract_vault_phylo_msa_for_vep_with_analytical(
-        anchor, uniprot_id, anchor_cid, vaults, false, scratch,
-    )
-    .map(|(msa, _)| msa)
+    let l_cols = anchor.len();
+    if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
+        return None;
+    }
+
+    let n_rows = stage_and_copy_best_vault_pool_into_scratch(anchor, vaults, scratch);
+    if n_rows <= 1 {
+        return None;
+    }
+
+    let seq_hash64 = SeqHash64::compute(anchor).get();
+    let flat_msa = core::mem::take(&mut scratch.flat_msa);
+    let flat_ins = core::mem::take(&mut scratch.flat_ins);
+    let res = summarize_full_tier_phylo_msa_inner(
+        &FullTierPhyloSummaryInput {
+            anchor,
+            flat_msa: &flat_msa,
+            flat_ins: &flat_ins,
+            n_rows,
+            seq_hash64,
+            anchor_policy: Shell0AnchorPolicy::ExcludeAnchor,
+        },
+        scratch,
+    );
+    scratch.flat_msa = flat_msa;
+    scratch.flat_ins = flat_ins;
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -4695,8 +4393,7 @@ pub fn summarize_evo_v4_tier_from_raw_pool(
 }
 
 /// Summarizes a raw aligned homolog pool (`n_rows × anchor.len()`, Row 0 = anchor) directly into
-/// a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`] Durbin
-/// indel profiles (`INV-V40-POOLING-ORDER-3`, `INV-V40-LIVE-TRAIN-PARITY-9`, `INV-V50-FUSION-3`).
+/// a Full-tier [`EvoV5FeatureBundle`] (`INV-V40-POOLING-ORDER-3`, `INV-V40-LIVE-TRAIN-PARITY-9`).
 ///
 /// Computes production GEMME combined `ΔE` (`prod_gemme_delta_e`) in the same pass over the
 /// fetched `<= 2,048`-row pool (strictly live-inference only; `pvault-vep-train` calls
@@ -4708,9 +4405,8 @@ pub fn summarize_evo_v5_from_raw_pool(
     raw_ins: &[u8],
     n_raw_rows: usize,
     boltz_wt_gamma0: f32,
-    analytical_ins: Option<FlatMsaInsertionInput<'_>>,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+) -> Option<EvoV5FeatureBundle> {
     let l_cols = anchor.len();
     let take_rows = n_raw_rows.min(MAX_VEP_V4_POOL_ROWS);
     if l_cols == 0
@@ -4765,22 +4461,9 @@ pub fn summarize_evo_v5_from_raw_pool(
         None
     };
 
-    let analytical = analytical_ins.map(|ins_input| {
-        let profiles = hoist_column_indel_profiles_from_flat_msa(
-            anchor, msa_slice, take_rows, ins_input, pool_neff,
-        );
-        let r_msa = f64::from(MsaFusionContext::new_sanitized(pool_neff, 1.0).reliability());
-        OwnedVepAnalyticalMsa {
-            profiles,
-            cov_start: 0,
-            cov_end: l_cols,
-            r_msa,
-        }
-    });
-
     let mut bundle = EvoV5FeatureBundle::from(summary);
     bundle.prod_gemme_delta_e = prod_gemme_delta_e;
-    Some((bundle, analytical))
+    Some(bundle)
 }
 
 fn rebase_csr_for_partial_span<T: Copy>(
@@ -4951,19 +4634,16 @@ pub struct StandaloneEvoV5MsaSpec<'a> {
     pub msa_end_1based: Option<usize>,
 }
 
-/// Extracts a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
-/// from a standalone `.a2m`/`.a3m` file (pulling up to `MAX_VEP_V4_POOL_ROWS = 2,048` raw rows,
-/// applying `INV-V40-POOLING-ORDER-3`, and hoisting `FlatMsaInsertionInput::RowCsr` Durbin indel
-/// profiles with rebased `cov_start`/`cov_end` in one disk read).
+/// Extracts a Full-tier [`EvoV5FeatureBundle`] from a standalone `.a2m`/`.a3m` file (pulling up
+/// to `MAX_VEP_V4_POOL_ROWS = 2,048` raw rows and applying `INV-V40-POOLING-ORDER-3`).
 #[must_use]
 pub fn extract_standalone_evo_v5_features(
     spec: StandaloneEvoV5MsaSpec<'_>,
     wt: &[Residue],
     window_override: Option<(usize, usize)>,
     boltz_wt_gamma0: f32,
-    hoist_analytical: bool,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+) -> Option<EvoV5FeatureBundle> {
     let msa_path = resolve_existing_file(spec.msa_dir, spec.msa_filename)?;
     let raw_start0 = spec
         .msa_start_1based
@@ -5015,51 +4695,31 @@ pub fn extract_standalone_evo_v5_features(
         }
     }
 
-    let analytical_ins = (hoist_analytical && mat.row_ins_offsets.len() > take_rows).then_some(
-        FlatMsaInsertionInput::RowCsr {
-            row_ins_offsets: &mat.row_ins_offsets[..=take_rows],
-            row_ins_events: &mat.row_ins_events,
-        },
-    );
-    let (sub, mut analytical) = summarize_evo_v5_from_raw_pool(
+    let sub = summarize_evo_v5_from_raw_pool(
         anchor_slice,
         &mat.flat_msa[..take_rows * span_len],
         &flat_ins,
         take_rows,
         boltz_wt_gamma0,
-        analytical_ins,
         mi_scratch,
     )?;
     let embed_start = overlap_s - target_start0;
-    if let Some(ref mut a) = analytical {
-        a.cov_start = embed_start;
-        a.cov_end = (embed_start + span_len).min(target_len);
-    }
-    Some((
-        embed_partial_span_evo_v5_bundle(sub, embed_start, target_len),
-        analytical,
+    Some(embed_partial_span_evo_v5_bundle(
+        sub,
+        embed_start,
+        target_len,
     ))
-}
-
-struct SampledRowInsCsr {
-    offsets: Vec<u32>,
-    events: Vec<(u16, u32)>,
 }
 
 struct CopiedVaultMsaPool {
     flat_msa: Vec<u8>,
     flat_ins: Vec<u8>,
     take_rows: usize,
-    /// Strided `RowCsr` alignment built ONLY when `hoist_row_csr && total_rows > take_rows`.
-    /// When `total_rows <= take_rows`, callers borrow `&view.row_ins_offsets[..=take_rows]`
-    /// and `view.row_ins_events` zero-copy.
-    sampled_row_csr: Option<SampledRowInsCsr>,
 }
 
 fn copy_staged_msa_view_up_to_cap(
     view: &StagedSequenceMsaView<'_>,
     max_rows: usize,
-    hoist_row_csr: bool,
 ) -> Option<CopiedVaultMsaPool> {
     let l_cols = view.seq_len;
     let total_rows = view.n_rows;
@@ -5076,15 +4736,6 @@ fn copy_staged_msa_view_up_to_cap(
     let out_cells = take_rows * l_cols;
     let mut flat_msa = Vec::with_capacity(out_cells);
     let mut flat_ins = vec![0u8; out_cells];
-    let need_strided_csr = hoist_row_csr && total_rows > take_rows;
-    let mut sampled_offsets = if need_strided_csr {
-        let mut v = Vec::with_capacity(take_rows + 1);
-        v.push(0u32);
-        v
-    } else {
-        Vec::new()
-    };
-    let mut sampled_events = Vec::new();
     let avail_homologs = total_rows - 1;
     let take_homologs = take_rows - 1;
     for out_r in 0..take_rows {
@@ -5105,24 +4756,14 @@ fn copy_staged_msa_view_up_to_cap(
                 let col = usize::from(col_u16);
                 if ins_len > 0 && col < l_cols {
                     flat_ins[dst_base + col] = 1;
-                    if need_strided_csr {
-                        sampled_events.push((col_u16, ins_len));
-                    }
                 }
             }
-        }
-        if need_strided_csr {
-            sampled_offsets.push(u32::try_from(sampled_events.len()).unwrap_or(u32::MAX));
         }
     }
     Some(CopiedVaultMsaPool {
         flat_msa,
         flat_ins,
         take_rows,
-        sampled_row_csr: need_strided_csr.then_some(SampledRowInsCsr {
-            offsets: sampled_offsets,
-            events: sampled_events,
-        }),
     })
 }
 
@@ -5218,111 +4859,42 @@ fn with_best_vault_sequence_pool<R>(
 }
 
 /// Summarizes a pre-staged [`StagedSequencePool`] (generic over any `VaultStorage` backend) into a
-/// Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
-/// (`INV-VEP-NO-DUP-SEARCH-1`, `INV-V40-POOLING-ORDER-3`).
+/// Full-tier [`EvoV5FeatureBundle`] (`INV-VEP-NO-DUP-SEARCH-1`, `INV-V40-POOLING-ORDER-3`).
 #[must_use]
 pub fn summarize_evo_v5_from_staged_pool(
     anchor: &[Residue],
     pool: &StagedSequencePool<'_>,
     boltz_wt_gamma0: f32,
-    hoist_analytical: bool,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+) -> Option<EvoV5FeatureBundle> {
     let msa_view = pool.msa_view();
-    let copied = copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS, hoist_analytical)?;
-    let analytical_ins = hoist_analytical.then(|| match &copied.sampled_row_csr {
-        Some(csr) => FlatMsaInsertionInput::RowCsr {
-            row_ins_offsets: &csr.offsets,
-            row_ins_events: &csr.events,
-        },
-        None => FlatMsaInsertionInput::RowCsr {
-            row_ins_offsets: &msa_view.row_ins_offsets[..=copied.take_rows],
-            row_ins_events: msa_view.row_ins_events,
-        },
-    });
+    let copied = copy_staged_msa_view_up_to_cap(&msa_view, MAX_VEP_V4_POOL_ROWS)?;
     summarize_evo_v5_from_raw_pool(
         anchor,
         &copied.flat_msa,
         &copied.flat_ins,
         copied.take_rows,
         boltz_wt_gamma0,
-        analytical_ins,
         mi_scratch,
     )
 }
 
-/// Summarizes a pre-staged [`StagedSequencePool`] into a legacy `PVVEP01` [`OwnedPvvepPhyloMsa`]
-/// plus optional single-pass [`OwnedVepAnalyticalMsa`].
-#[must_use]
-pub fn summarize_v1_phylo_msa_from_staged_pool(
-    anchor: &[Residue],
-    pool: &StagedSequencePool<'_>,
-    hoist_analytical: bool,
-    scratch: &mut VepPhyloMsaScratch,
-) -> Option<(OwnedPvvepPhyloMsa, Option<OwnedVepAnalyticalMsa>)> {
-    let msa_view = pool.msa_view();
-    let take_rows = copy_staged_msa_view_into_scratch_inner(&msa_view, hoist_analytical, scratch);
-    if take_rows <= 1 {
-        return None;
-    }
-    let l_cols = anchor.len();
-    let seq_hash = SeqHash64::compute(anchor).get();
-    let msa_slice = &scratch.flat_msa[..take_rows * l_cols];
-    let ins_slice = &scratch.flat_ins[..take_rows * l_cols];
-    let analytical = hoist_analytical.then(|| {
-        let profiles = hoist_column_indel_profiles_from_flat_msa(
-            anchor,
-            msa_slice,
-            take_rows,
-            FlatMsaInsertionInput::ColumnCounts(&scratch.col_ins_counts),
-            pool.seq_neff(),
-        );
-        let r_msa = f64::from(MsaFusionContext::new_sanitized(pool.seq_neff(), 1.0).reliability());
-        OwnedVepAnalyticalMsa {
-            profiles,
-            cov_start: 0,
-            cov_end: l_cols,
-            r_msa,
-        }
-    });
-    let flat_msa_owned = msa_slice.to_vec();
-    let flat_ins_owned = ins_slice.to_vec();
-    let phylo = summarize_full_tier_phylo_msa(
-        anchor,
-        &flat_msa_owned,
-        &flat_ins_owned,
-        take_rows,
-        seq_hash,
-        Shell0AnchorPolicy::ExcludeAnchor,
-        scratch,
-    )?;
-    Some((phylo, analytical))
-}
-
-/// Extracts a Full-tier [`EvoV5FeatureBundle`] plus optional single-pass [`OwnedVepAnalyticalMsa`]
-/// live from attached `.pvault`s (pulling up to `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows,
-/// applying `INV-V40-POOLING-ORDER-3` + `INV-V40-LIVE-TRAIN-PARITY-9`, and hoisting row-aligned
-/// `FlatMsaInsertionInput::RowCsr` Durbin indel profiles with zero second vault query).
+/// Extracts a Full-tier [`EvoV5FeatureBundle`] live from attached `.pvault`s (pulling up to
+/// `MAX_VEP_V4_POOL_ROWS = 2,048` raw aligned rows, applying `INV-V40-POOLING-ORDER-3` +
+/// `INV-V40-LIVE-TRAIN-PARITY-9` with zero second vault query).
 #[must_use]
 pub fn extract_vault_evo_v5_features(
     anchor: &[Residue],
     vaults: &DmsVaultBundle,
     boltz_wt_gamma0: f32,
-    hoist_analytical: bool,
     mi_scratch: &mut BitmaskMiScratch,
-) -> Option<(EvoV5FeatureBundle, Option<OwnedVepAnalyticalMsa>)> {
+) -> Option<EvoV5FeatureBundle> {
     let l_cols = anchor.len();
     if l_cols == 0 || l_cols > POOLED_EPISTASIS_MAX_QUERY_LEN {
         return None;
     }
     with_best_vault_sequence_pool(anchor, vaults, MAX_VEP_V4_POOL_ROWS - 1, |pool| {
-        summarize_evo_v5_from_staged_pool(
-            anchor,
-            pool,
-            boltz_wt_gamma0,
-            hoist_analytical,
-            mi_scratch,
-        )
+        summarize_evo_v5_from_staged_pool(anchor, pool, boltz_wt_gamma0, mi_scratch)
     })
 }
 
@@ -5345,27 +4917,29 @@ mod tests {
     fn empty_test_dms_vault_bundle() -> DmsVaultBundle {
         use crate::dms_scoring::{DmsScoringBackend, VepModalityPolicy};
         use crate::service::MappedPvvepModel;
-        use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+        use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
         use std::sync::OnceLock;
 
         static TEST_MODEL: OnceLock<Arc<MappedPvvepModel>> = OnceLock::new();
         let model = Arc::clone(TEST_MODEL.get_or_init(|| {
-            let tmp = tempfile::tempdir().expect("tempdir for synthetic pvvep07");
+            let tmp = tempfile::tempdir().expect("tempdir for synthetic pvvep08");
             let path = tmp.path().join("test_stub.pvvep");
-            let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+            let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
                 num_members_3d: 1,
                 num_members_evo: 1,
-                hidden_dim: 16,
+                s3d_hidden_dim: 16,
+                evo_hidden_dim: 16,
                 s3d_num_layers: 1,
                 evo_num_layers: 1,
-                k_neighbors: 4,
+                s3d_k_neighbors: 4,
+                evo_k_neighbors: 4,
                 partner_k_neighbors: 2,
                 evo_use_gauss_dca_skip: false,
                 seed: 0x5EED_0505,
-                ..SyntheticPvvep07Spec::default()
+                ..SyntheticPvvep08Spec::default()
             });
-            std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
-            Arc::new(MappedPvvepModel::open(&path).expect("mmap synthetic pvvep07"))
+            std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep08");
+            Arc::new(MappedPvvepModel::open(&path).expect("mmap synthetic pvvep08"))
         }));
         DmsVaultBundle::new(DmsScoringBackend::NeuralPvvep {
             model,
@@ -6378,117 +5952,6 @@ mod tests {
         );
     }
 
-    fn assert_embedded_track_eq_and_zero_outside<T: Copy + PartialEq + core::fmt::Debug>(
-        embedded: &[T],
-        sub_ref: &[T],
-        span_start: usize,
-        sub_len: usize,
-        full_len: usize,
-        zero: T,
-    ) {
-        assert_eq!(embedded.len(), full_len * NUM_AA_CHANNELS);
-        let lo = span_start * NUM_AA_CHANNELS;
-        let hi = (span_start + sub_len) * NUM_AA_CHANNELS;
-        assert_eq!(&embedded[lo..hi], sub_ref);
-        assert!(embedded[..lo].iter().all(|&v| v == zero));
-        assert!(embedded[hi..].iter().all(|&v| v == zero));
-    }
-
-    #[test]
-    fn embed_partial_span_phylo_msa_propagates_and_zeros_gemme_wtfree() {
-        let sub_len = 24usize;
-        let full_len = 40usize;
-        let span_start = 7usize;
-        let anchor: Vec<Residue> = (0..sub_len)
-            .map(|i| Residue::from_u8(u8::try_from(i % 20).expect("aa")).expect("res"))
-            .collect();
-        let n_rows = 32usize;
-        let mut flat_msa = vec![0u8; n_rows * sub_len];
-        for c in 0..sub_len {
-            flat_msa[c] = anchor[c].as_u8();
-        }
-        for r in 1..n_rows {
-            for c in 0..sub_len {
-                flat_msa[r * sub_len + c] = if (r + c) % 4 == 0 {
-                    u8::try_from((usize::from(anchor[c].as_u8()) + r) % 20).expect("aa")
-                } else {
-                    anchor[c].as_u8()
-                };
-            }
-        }
-        let flat_ins = vec![0u8; n_rows * sub_len];
-        let mut scratch = VepPhyloMsaScratch::new();
-        let sub = summarize_full_tier_phylo_msa(
-            &anchor,
-            &flat_msa,
-            &flat_ins,
-            n_rows,
-            0xBEEF,
-            Shell0AnchorPolicy::ExcludeAnchor,
-            &mut scratch,
-        )
-        .expect("sub msa");
-        assert_eq!(sub.gemme_epi_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
-        assert_eq!(sub.gemme_ind_wtfree_f16.len(), sub_len * NUM_AA_CHANNELS);
-        assert_eq!(sub.prod_gemme_delta_e.len(), sub_len * NUM_AA_CHANNELS);
-        assert!(
-            sub.gemme_epi_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)
-                && sub.gemme_ind_wtfree_f16.iter().any(|&b| (b & 0x7FFF) != 0)
-                && sub
-                    .prod_gemme_delta_e
-                    .iter()
-                    .any(|&v| v.is_finite() && v != 0.0_f32),
-            "expected non-zero hoisted WT-free and prod GEMME tracks"
-        );
-        for (c, res) in anchor.iter().enumerate() {
-            assert_eq!(
-                sub.prod_gemme_delta_e[c * NUM_AA_CHANNELS + usize::from(res.as_u8())].to_bits(),
-                0.0_f32.to_bits()
-            );
-        }
-        assert!(
-            sub.prod_gemme_delta_e
-                .iter()
-                .any(|&v| v.is_finite() && v != 0.0_f32)
-        );
-
-        let sub_epi_ref = sub.gemme_epi_wtfree_f16.clone();
-        let sub_ind_ref = sub.gemme_ind_wtfree_f16.clone();
-        let sub_prod_ref = sub.prod_gemme_delta_e.clone();
-        let embedded = embed_partial_span_phylo_msa(sub, span_start, full_len);
-        assert_eq!(embedded.seq_len, full_len);
-        assert!(
-            embedded
-                .prod_gemme_delta_e
-                .iter()
-                .any(|&v| v.is_finite() && v != 0.0_f32)
-        );
-        assert_embedded_track_eq_and_zero_outside(
-            &embedded.gemme_epi_wtfree_f16,
-            &sub_epi_ref,
-            span_start,
-            sub_len,
-            full_len,
-            0u16,
-        );
-        assert_embedded_track_eq_and_zero_outside(
-            &embedded.gemme_ind_wtfree_f16,
-            &sub_ind_ref,
-            span_start,
-            sub_len,
-            full_len,
-            0u16,
-        );
-        assert_embedded_track_eq_and_zero_outside(
-            &embedded.prod_gemme_delta_e,
-            &sub_prod_ref,
-            span_start,
-            sub_len,
-            full_len,
-            0.0_f32,
-        );
-    }
-
     fn build_synthetic_evo_v4_pool(
         n_rows: usize,
         l: usize,
@@ -6612,36 +6075,15 @@ mod tests {
     }
 
     #[test]
-    fn evo_v5_single_pass_hoists_prod_gemme_and_row_csr_analytical_indels_over_1024_rows() {
+    fn evo_v5_single_pass_hoists_prod_gemme_over_1024_rows() {
         let l = 32usize;
         let n_rows = 1_200usize; // > MAX_EPISTASIS_SAMPLED_ROWS (1024)
         let (anchor, raw_msa, raw_ins, _) = build_synthetic_evo_v4_pool(n_rows, l);
 
-        let mut row_ins_offsets = Vec::with_capacity(n_rows + 1);
-        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
-        row_ins_offsets.push(0u32);
-        row_ins_offsets.push(0u32); // anchor row 0 has no insertions
-        for r in 1..n_rows {
-            if r % 2 == 0 {
-                row_ins_events.push((20u16, 2u32));
-            }
-            row_ins_offsets.push(u32::try_from(row_ins_events.len()).expect("u32"));
-        }
-
         let mut mi = BitmaskMiScratch::default();
-        let (bundle, analytical_opt) = summarize_evo_v5_from_raw_pool(
-            &anchor,
-            &raw_msa,
-            &raw_ins,
-            n_rows,
-            0.0,
-            Some(FlatMsaInsertionInput::RowCsr {
-                row_ins_offsets: &row_ins_offsets,
-                row_ins_events: &row_ins_events,
-            }),
-            &mut mi,
-        )
-        .expect("EvoV5 summary with RowCsr analytical indels");
+        let bundle =
+            summarize_evo_v5_from_raw_pool(&anchor, &raw_msa, &raw_ins, n_rows, 0.0, &mut mi)
+                .expect("EvoV5 summary");
 
         let prod_gemme = bundle
             .prod_gemme_delta_e
@@ -6658,19 +6100,6 @@ mod tests {
         for (c, res) in anchor.iter().enumerate() {
             assert_eq!(prod_gemme[c][usize::from(res.as_u8())].to_bits(), 0);
         }
-
-        let analytical = analytical_opt.expect("OwnedVepAnalyticalMsa must be hoisted");
-        assert_eq!(analytical.cov_start, 0);
-        assert_eq!(analytical.cov_end, l);
-        assert_eq!(analytical.profiles.len(), l);
-        assert!(analytical.r_msa.is_finite() && analytical.r_msa > 0.0);
-        // Column 20 has 50% homolog insertions -> insertion open log-odds strictly less negative than col 5.
-        assert!(
-            analytical.profiles[20].ins_open_bits > analytical.profiles[5].ins_open_bits,
-            "RowCsr ins_open_bits at col 20 ({}) must exceed col 5 ({})",
-            analytical.profiles[20].ins_open_bits,
-            analytical.profiles[5].ins_open_bits
-        );
 
         // Partial-span embedding must zero-fill prod_gemme_delta_e strictly outside [span_start..span_end).
         let full_len = 48usize;
@@ -6698,7 +6127,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_staged_msa_view_up_to_cap_builds_strided_row_csr_over_cap() {
+    fn copy_staged_msa_view_up_to_cap_stride_samples_insertions_over_cap() {
         let l = 16usize;
         let total_rows = 2_400usize; // > MAX_VEP_V4_POOL_ROWS (2048)
         let mut flat_msa = vec![0u8; total_rows * l];
@@ -6725,23 +6154,16 @@ mod tests {
             row_ins_offsets: &row_ins_offsets,
             row_ins_events: &row_ins_events,
         };
-        let copied = copy_staged_msa_view_up_to_cap(&view, MAX_VEP_V4_POOL_ROWS, true)
-            .expect("strided copy");
+        let copied =
+            copy_staged_msa_view_up_to_cap(&view, MAX_VEP_V4_POOL_ROWS).expect("strided copy");
         assert_eq!(copied.take_rows, MAX_VEP_V4_POOL_ROWS);
-        let csr = copied
-            .sampled_row_csr
-            .as_ref()
-            .expect("strided copy over cap must emit sampled_row_csr");
-        assert_eq!(csr.offsets.len(), copied.take_rows + 1);
-        // Every sampled row's RowCsr events must align 1-to-1 with flat_ins[out_r * l + 4].
-        for out_r in 0..copied.take_rows {
-            let s0 = csr.offsets[out_r] as usize;
-            let s1 = csr.offsets[out_r + 1] as usize;
-            let has_col4 = csr.events[s0..s1]
-                .iter()
-                .any(|&(col, len)| col == 4 && len == 2);
-            assert_eq!(has_col4, copied.flat_ins[out_r * l + 4] == 1);
-        }
+        assert_eq!(copied.flat_msa.len(), MAX_VEP_V4_POOL_ROWS * l);
+        assert_eq!(copied.flat_ins.len(), MAX_VEP_V4_POOL_ROWS * l);
+        assert!(copied.flat_ins[..l].iter().all(|&b| b == 0));
+        let col4_hits: usize = (1..copied.take_rows)
+            .filter(|&r| copied.flat_ins[r * l + 4] == 1)
+            .count();
+        assert!(col4_hits > 500, "expected strided col4 insertion flags");
     }
 
     #[test]
@@ -6755,8 +6177,8 @@ mod tests {
         let (anchor, raw_msa, raw_ins, _) = build_synthetic_evo_v4_pool(n_rows, l);
 
         let mut mi = BitmaskMiScratch::default();
-        let (base, _) =
-            summarize_evo_v5_from_raw_pool(&anchor, &raw_msa, &raw_ins, n_rows, 0.0, None, &mut mi)
+        let base =
+            summarize_evo_v5_from_raw_pool(&anchor, &raw_msa, &raw_ins, n_rows, 0.0, &mut mi)
                 .expect("baseline live EvoV5 summary");
         assert!(base.has_gauss_dca, "deep pool must solve GaussDCA");
         assert!(
@@ -6772,13 +6194,12 @@ mod tests {
             let mut mut_msa = raw_msa.clone();
             mut_msa[site] = alt_aa;
 
-            let (perturbed, _) = summarize_evo_v5_from_raw_pool(
+            let perturbed = summarize_evo_v5_from_raw_pool(
                 &mut_anchor,
                 &mut_msa,
                 &raw_ins,
                 n_rows,
                 0.0,
-                None,
                 &mut mi,
             )
             .expect("perturbed live EvoV5 summary");

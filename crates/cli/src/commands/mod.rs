@@ -130,7 +130,7 @@ pub(crate) fn open_vault_service(
     Ok(service)
 }
 
-/// Opens a [`VaultService`] and resolves both canonical `PVVEP07` and `PVTOPO01` neural models via
+/// Opens a [`VaultService`] and resolves both canonical `PVVEP08` and `PVTOPO01` neural models via
 /// fail-closed auto-discovery (`INV-VEP-TOPO-FAIL-CLOSED-1`).
 pub(crate) fn open_vault_service_with_models(
     vault_path: &std::path::Path,

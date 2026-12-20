@@ -2,17 +2,14 @@
 //! (`Struct3dTowerV4` + `EvoTowerV6`), Two-Stage Proof-Token Validator, and Synthetic Builder
 //! (`pvault_core::biophysics::pvvep::pvvep08_format`, `INV-V80-FORMAT-ZERO-OOF-1`).
 
-use super::format::{
-    AlignedPvvepBuf, MemberTensorCursor, PvvepLayerNormView, PvvepLayerView, PvvepLinearView,
-    SyntheticRng, check_64b_ptr_alignment,
-};
 use super::format_v2::{
-    BackboneDimsU64, EvoConfigCore, EvoMemberCoreRef, Pvvep07BoltzSkipView, Pvvep07CladeSkipView,
-    Pvvep07GaussDcaSkipConfig, Pvvep07GaussDcaSkipView, Pvvep07HeteroCtmcSkipView,
-    Pvvep07HopfieldHeadView, Pvvep07LowRankCouplingView, Pvvep07Struct3dConfig,
-    Pvvep07Struct3dMemberView, add_linear_bytes, add_tensor_bytes, check_blis_5, check_u32_range,
-    compute_mpnn_backbone_bytes_u64, parse_evo_member_core, parse_s3d_member_from_cursor,
-    push_synthetic_hetero_ctmc, push_synthetic_mpnn_backbone,
+    AlignedPvvepBuf, BackboneDimsU64, EvoConfigCore, EvoMemberCoreRef, MemberTensorCursor,
+    Pvvep07BoltzSkipView, Pvvep07CladeSkipView, Pvvep07GaussDcaSkipConfig, Pvvep07GaussDcaSkipView,
+    Pvvep07HeteroCtmcSkipView, Pvvep07HopfieldHeadView, Pvvep07LowRankCouplingView,
+    Pvvep07Struct3dConfig, Pvvep07Struct3dMemberView, PvvepLayerNormView, PvvepLayerView,
+    PvvepLinearView, SyntheticRng, add_linear_bytes, add_tensor_bytes, check_64b_ptr_alignment,
+    check_blis_5, check_u32_range, compute_mpnn_backbone_bytes_u64, parse_evo_member_core,
+    parse_s3d_member_from_cursor, push_synthetic_hetero_ctmc, push_synthetic_mpnn_backbone,
 };
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, PVVEP_DEFAULT_LN_EPS,
@@ -37,6 +34,7 @@ use super::types::{
     PVVEP08_VERSION, Pvvep07HeaderFlags, Pvvep08FusionMode, Pvvep08Struct3dPhysSkipWeights,
     PvvepEnsembleMode, PvvepError, VEP_DEFAULT_MAX_REL_POS, VEP_DEFAULT_NUM_RBF, VEP_RBF_D_MAX,
     VEP_RBF_D_MIN, compute_pvvep07_struct3d_edge_in_dim, compute_pvvep08_evo_edge_in_dim,
+    is_retired_pvvep_magic,
 };
 use crate::epistasis::Pvvep08IndelPhysMode;
 use crate::sha256::Sha256Hasher;
@@ -1158,7 +1156,26 @@ fn parse_evo_v6_member(
 }
 
 /// Full fail-closed validation of a `PVVEP08` byte image (`INV-V80-FORMAT-ZERO-OOF-1`).
+///
+/// Inspects the 8-byte magic prefix prior to 64-byte alignment, `< 512 B` header length, and
+/// CRC-32C validation so retired pre-`PVVEP08` files (`PVVEP01`..=`PVVEP07`, including `256 B`
+/// `PVVEP01` files) fail closed immediately with [`PvvepError::RetiredFormat`] and an actionable
+/// migration hint rather than a misleading alignment, short-buffer, or checksum error.
 pub fn validate_pvvep08_bytes(bytes: &[u8]) -> Result<Pvvep08WeightsProof, PvvepError> {
+    if bytes.len() < 8 {
+        return Err(PvvepError::BufferTooShort {
+            actual: bytes.len(),
+            min_required: PVVEP08_HEADER_BYTES,
+        });
+    }
+    let mut magic = [0u8; 8];
+    magic.copy_from_slice(&bytes[..8]);
+    if is_retired_pvvep_magic(magic) {
+        return Err(PvvepError::RetiredFormat(magic));
+    }
+    if magic != PVVEP08_MAGIC {
+        return Err(PvvepError::InvalidMagic(magic));
+    }
     check_64b_ptr_alignment(bytes)?;
     if bytes.len() < PVVEP08_HEADER_BYTES {
         return Err(PvvepError::BufferTooShort {

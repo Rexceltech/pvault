@@ -123,8 +123,6 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
         ..SyntheticPvvep08Spec::default()
     });
     let proof = validate_pvvep08_bytes(buf.as_bytes()).expect("valid PVVEP08");
-    let any_proof = validate_pvvep_any_bytes(buf.as_bytes()).expect("unified V8");
-    assert!(matches!(any_proof, PvvepAnyWeightsProof::V8(_)));
     let view = Pvvep08WeightsView::from_validated_bytes(buf.as_bytes(), proof)
         .expect("zero-copy PVVEP08 view");
     assert_eq!(
@@ -134,6 +132,44 @@ fn test_pvvep08_wire_validation_and_fail_closed_mutations() {
     assert!(view.config().evo.expect("evo cfg").use_blosum_pca4_edge);
     assert_eq!(view.config().evo.expect("evo cfg").node_in_dim, 238);
     assert_eq!(view.config().evo.expect("evo cfg").edge_in_dim, 91);
+
+    // Every retired pre-PVVEP08 magic (PVVEP01..=PVVEP07) must fail closed immediately with
+    // `PvvepError::RetiredFormat` and an actionable migration message — even for 256 B PVVEP01
+    // headers or unaligned slices.
+    for (retired, len) in [
+        (*b"PVVEP01\0", 256usize),
+        (*b"PVVEP02\0", 256usize),
+        (*b"PVVEP03\0", 512usize),
+        (*b"PVVEP04\0", 512usize),
+        (*b"PVVEP05\0", 512usize),
+        (*b"PVVEP06\0", 512usize),
+        (*b"PVVEP07\0", 512usize),
+    ] {
+        let mut legacy = vec![0u8; len];
+        legacy[..8].copy_from_slice(&retired);
+        let err = validate_pvvep08_bytes(&legacy).expect_err("retired magic must fail closed");
+        assert_eq!(err, PvvepError::RetiredFormat(retired));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("retired VEP wire format") && msg.contains("PVVEP08"),
+            "missing actionable migration hint in: {msg}"
+        );
+    }
+
+    // Unknown magic fails closed with `PvvepError::InvalidMagic`, and < 8 B fails with `BufferTooShort`.
+    let mut unknown = vec![0u8; 512];
+    unknown[..8].copy_from_slice(b"NOPE1234");
+    assert_eq!(
+        validate_pvvep08_bytes(&unknown),
+        Err(PvvepError::InvalidMagic(*b"NOPE1234"))
+    );
+    assert!(matches!(
+        validate_pvvep08_bytes(&unknown[..4]),
+        Err(PvvepError::BufferTooShort {
+            actual: 4,
+            min_required: 512,
+        })
+    ));
 
     // Helper that mutates header bytes, recomputes header CRC32C, and checks rejection.
     let assert_hdr_mutation_rejected = |mutate: &dyn Fn(&mut RawPvvep08Header)| {

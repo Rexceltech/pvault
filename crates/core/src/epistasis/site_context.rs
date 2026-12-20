@@ -276,7 +276,7 @@ pub struct BatchLeaderboardMeta {
     /// `Pvvep3dOnly`), explicitly distinct from precomputed vault cluster `chains[].neff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
-    /// Active VEP neural model identifier when `PVVEP06` / `PVVEP07` / `PVVEP01` is active (e.g. `"pvvep07_v72_fold1"`).
+    /// Active VEP neural model identifier when `PVVEP08` is active (e.g. `"pvvep08_v82_poe_c2_fold1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vep_model: Option<String>,
     /// Multi-mutant coupling regime (`"additive_single_site"` vs `"pairwise_coupled"`); emitted

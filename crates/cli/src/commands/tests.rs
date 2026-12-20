@@ -664,14 +664,14 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
 
 fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     use pvault_query::service::{CANONICAL_TOPO_MODEL_FILENAME, CANONICAL_VEP_MODEL_FILENAME};
 
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
     let vep_path = models_dir.join(CANONICAL_VEP_MODEL_FILENAME);
-    let vep_buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
-    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep07");
+    let vep_buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep08");
     let topo_path = models_dir.join(CANONICAL_TOPO_MODEL_FILENAME);
     let topo_buf =
         build_synthetic_a1_pvtopo_buf(1, 16, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo01");
@@ -820,11 +820,11 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
             && svc_disabled.topo_status().is_disabled_by_flag()
     );
 
-    // 2. Canonical `<dir>/models/{pvvep07_v72_fold1.pvvep,pvtopo01_v3_a1_5fold.pvtopo}` loads fail-closed.
+    // 2. Canonical `<dir>/models/{pvvep08_v82_poe_c2_fold1.pvvep,pvtopo01_v3_a1_5fold.pvtopo}` loads fail-closed.
     write_test_cli_synthetic_models(tmp.path());
     (args.allow_no_vep, args.allow_no_topo) = (false, false);
     build_cli_audit_report_and_json(&args, CliModelOverrides::default())
-        .expect("audit with canonical PVVEP07 + PVTOPO01 models");
+        .expect("audit with canonical PVVEP08 + PVTOPO01 models");
     let svc_loaded = open_vault_service_with_models(
         &vault_path,
         CliModelOverrides::default(),
@@ -834,7 +834,7 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
     .expect("open loaded");
     assert!(matches!(
         svc_loaded.vep_status(),
-        VepRuntimeStatus::Loaded(d) if d.format == "PVVEP07"
+        VepRuntimeStatus::Loaded(d) if d.format == "PVVEP08"
     ));
     assert!(matches!(
         svc_loaded.topo_status(),
@@ -1100,12 +1100,15 @@ fn inspect_p3d_release_date_summary_formats_text_and_json() {
 #[test]
 fn score_dms_vep_model_preflight_invariants() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
-    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 
     let f = setup_score_dms_test_fixture();
-    let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
-    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
-    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+    let vep_path = f.tmp.path().join("synthetic_v8.pvvep");
+    let vep_buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        seed: 0xC0DE_1780,
+        ..SyntheticPvvep08Spec::default()
+    });
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep08");
 
     // 1. Missing model fails closed upfront at preflight.
     let mut sa = default_score_dms_args(
@@ -1149,12 +1152,15 @@ fn score_dms_vep_model_preflight_invariants() {
 fn score_dms_vep_model_end_to_end_tracks() {
     use super::score_dms::{cmd_score_dms, resolve_score_dms_full_preflight_with_env};
     use crate::CliModelOverrides;
-    use pvault_core::biophysics::pvvep::build_synthetic_pvvep_buf;
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
 
     let f = setup_score_dms_test_fixture();
-    let vep_path = f.tmp.path().join("synthetic_d32.pvvep");
-    let vep_buf = build_synthetic_pvvep_buf(1, 32, 1, 16, 0xC0DE_1780);
-    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep");
+    let vep_path = f.tmp.path().join("synthetic_v8.pvvep");
+    let vep_buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        seed: 0xC0DE_1780,
+        ..SyntheticPvvep08Spec::default()
+    });
+    std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep08");
     let vep_ov = CliModelOverrides {
         vep_model: Some(&vep_path),
         ..CliModelOverrides::default()
@@ -1246,20 +1252,22 @@ fn score_dms_vep_model_end_to_end_tracks() {
 }
 
 fn write_synthetic_v5_model(path: &std::path::Path, num_3d: usize, num_evo: usize, seed: u64) {
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec {
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
         num_members_3d: num_3d,
         num_members_evo: num_evo,
-        hidden_dim: 32,
+        s3d_hidden_dim: 32,
+        evo_hidden_dim: 32,
         s3d_num_layers: usize::from(num_3d > 0),
         evo_num_layers: usize::from(num_evo > 0),
-        k_neighbors: 16,
+        s3d_k_neighbors: 16,
+        evo_k_neighbors: 16,
         partner_k_neighbors: 4,
         evo_use_gauss_dca_skip: false,
         seed,
-        ..SyntheticPvvep07Spec::default()
+        ..SyntheticPvvep08Spec::default()
     });
-    std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep07");
+    std::fs::write(path, buf.as_bytes()).expect("write synthetic pvvep08");
 }
 
 fn parse_two_col_scores_csv(csv_path: &std::path::Path) -> Vec<f64> {
@@ -1338,14 +1346,14 @@ fn score_dms_vep_v5_3d_only_flag_preflight() {
             .contains("--p3d-vault")
     );
 
-    // 3. Dual-tower PVVEP07 with `--3d-only` clears `effective_msa_dir` and exposes V5 capabilities.
+    // 3. Dual-tower PVVEP08 with `--3d-only` clears `effective_msa_dir` and exposes tower capabilities.
     sa_3d.pdb_dir = Some(f.pdb_dir);
     let pre_3d = resolve_score_dms_full_preflight_with_env(&sa_3d, None, Some(&dual_path), None)
         .expect("standalone --3d-only with --pdb-dir succeeds");
     assert_eq!(pre_3d.vep_modality, VepModalityPolicy::Force3dOnly);
     assert!(pre_3d.effective_msa_dir.is_none());
-    let model = pre_3d.vep_bundle.model.expect("v5 model");
-    assert!(model.is_v7() && model.has_struct3d() && model.has_evo());
+    let model = pre_3d.vep_bundle.model.expect("v8 model");
+    assert!(model.has_struct3d() && model.has_evo());
 }
 
 #[test]
@@ -1353,12 +1361,12 @@ fn score_dms_vep_v5_single_tower_preflight() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
 
     let f = setup_score_dms_test_fixture();
-    let s3d_only_path = f.tmp.path().join("v5_s3d_only.pvvep");
+    let s3d_only_path = f.tmp.path().join("v8_s3d_only.pvvep");
     write_synthetic_v5_model(&s3d_only_path, 1, 0, 101);
-    let evo_only_path = f.tmp.path().join("v5_evo_only.pvvep");
+    let evo_only_path = f.tmp.path().join("v8_evo_only.pvvep");
     write_synthetic_v5_model(&evo_only_path, 0, 1, 202);
 
-    // Struct3d-only PVVEP07 rejects `--msa-only` and accepts `--3d-only`.
+    // Struct3d-only PVVEP08 rejects `--msa-only` and accepts `--3d-only`.
     let mut s3d_args = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1372,7 +1380,7 @@ fn score_dms_vep_v5_single_tower_preflight() {
     assert!(
         resolve_score_dms_full_preflight_with_env(&s3d_args, None, Some(&s3d_only_path), None)
             .err()
-            .expect("--msa-only with Struct3d-only PVVEP07 must fail closed")
+            .expect("--msa-only with Struct3d-only PVVEP08 must fail closed")
             .to_string()
             .contains("EvoTower")
     );
@@ -1380,11 +1388,11 @@ fn score_dms_vep_v5_single_tower_preflight() {
     s3d_args.struct_3d_only = true;
     let pre_s3d =
         resolve_score_dms_full_preflight_with_env(&s3d_args, None, Some(&s3d_only_path), None)
-            .expect("--3d-only with Struct3d-only PVVEP07 succeeds");
+            .expect("--3d-only with Struct3d-only PVVEP08 succeeds");
     let m_s3d = pre_s3d.vep_bundle.model.expect("s3d model");
-    assert!(m_s3d.is_v7() && m_s3d.has_struct3d() && !m_s3d.has_evo());
+    assert!(m_s3d.has_struct3d() && !m_s3d.has_evo());
 
-    // Evo-only PVVEP07 rejects `--3d-only` and accepts `--msa-only`.
+    // Evo-only PVVEP08 rejects `--3d-only` and accepts `--msa-only`.
     let mut evo_args = default_score_dms_args(
         crate::CliDmsMode::Vault,
         crate::CliDmsTrack::DmsSubs,
@@ -1398,7 +1406,7 @@ fn score_dms_vep_v5_single_tower_preflight() {
     assert!(
         resolve_score_dms_full_preflight_with_env(&evo_args, None, Some(&evo_only_path), None)
             .err()
-            .expect("--3d-only with Evo-only PVVEP07 must fail closed")
+            .expect("--3d-only with Evo-only PVVEP08 must fail closed")
             .to_string()
             .contains("Struct3dTower")
     );
@@ -1406,9 +1414,9 @@ fn score_dms_vep_v5_single_tower_preflight() {
     evo_args.msa_only = true;
     let pre_evo =
         resolve_score_dms_full_preflight_with_env(&evo_args, None, Some(&evo_only_path), None)
-            .expect("--msa-only with Evo-only PVVEP07 succeeds");
+            .expect("--msa-only with Evo-only PVVEP08 succeeds");
     let m_evo = pre_evo.vep_bundle.model.expect("evo model");
-    assert!(m_evo.is_v7() && !m_evo.has_struct3d() && m_evo.has_evo());
+    assert!(!m_evo.has_struct3d() && m_evo.has_evo());
 }
 
 #[test]

@@ -6,16 +6,27 @@ use crate::types::{CofactorClass, CofactorCode, RawLigandChemistryDesc};
 use core::fmt;
 use serde::{Deserialize, Serialize};
 
-/// 8-byte `PVVEP01` magic header (`b"PVVEP01\x00"`).
-pub const PVVEP_MAGIC: [u8; 8] = *b"PVVEP01\0";
-/// Supported `PVVEP01` wire format version (`1`).
-pub const PVVEP_VERSION: u32 = 1;
+/// All retired pre-`PVVEP08` wire magics (`PVVEP01`..=`PVVEP07`), rejected fail-closed with
+/// [`PvvepError::RetiredFormat`] and a migration hint.
+pub const RETIRED_PVVEP_MAGICS: [[u8; 8]; 7] = [
+    *b"PVVEP01\0",
+    *b"PVVEP02\0",
+    *b"PVVEP03\0",
+    *b"PVVEP04\0",
+    *b"PVVEP05\0",
+    *b"PVVEP06\0",
+    *b"PVVEP07\0",
+];
+
+/// Returns `true` iff `magic` matches a retired pre-`PVVEP08` wire format (`PVVEP01`..=`PVVEP07`).
+#[inline]
+#[must_use]
+pub fn is_retired_pvvep_magic(magic: [u8; 8]) -> bool {
+    RETIRED_PVVEP_MAGICS.contains(&magic)
+}
+
 /// Mandatory cache-line alignment in bytes for header, members, and every tensor slab (`64 B`).
 pub const PVVEP_ALIGN: usize = 64;
-/// Exact fixed wire header size in bytes (`256 B`).
-pub const PVVEP_HEADER_BYTES: usize = 256;
-/// Maximum supported ensemble members (`5` folds).
-pub const PVVEP_MAX_MEMBERS: usize = 5;
 /// Default `LayerNorm` epsilon (`1e-5`).
 pub const PVVEP_DEFAULT_LN_EPS: f32 = 1.0e-5;
 /// Canonical ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
@@ -56,49 +67,27 @@ pub const VEP_NUM_PAIR_ATOMS: usize = 25;
 pub const VEP_SE3_EDGE_DIM: usize = 15;
 pub const VEP_EDGE_SCALAR_DIM: usize = 4;
 
-/// Strict zero-WT-leakage encoder channel layout: `117` base + `9` backbone torsions = `126`.
-pub const VEP_BASE_NODE_DIM: usize = 117;
+/// Backbone torsion channel width (`sin/cos` of `phi, psi, omega` + 3 validity flags = `9`).
 pub const VEP_TORSION_DIM: usize = 9;
-pub const VEP_NODE_IN_DIM: usize = VEP_BASE_NODE_DIM + VEP_TORSION_DIM;
-pub const VEP_NUM_INDEL_CHANNELS: usize = 2;
-
-/// Exact edge input width for `(num_rbf, max_rel_pos)` matching `constants.py::compute_vep_edge_in_dim`.
-#[inline]
-#[must_use]
-pub const fn compute_vep_edge_in_dim(num_rbf: usize, max_rel_pos: usize) -> usize {
-    VEP_NUM_PAIR_ATOMS * num_rbf + VEP_SE3_EDGE_DIM + (2 * max_rel_pos + 1) + VEP_EDGE_SCALAR_DIM
-}
 
 // ---------------------------------------------------------------------------
-// Stage 5 `PVVEP07` Clean-Break Dual-Tower Wire & Architecture Constants
+// Shared Dual-Tower Wire & Architecture Constants (`PVVEP08` + Shared Tower Kernels)
 // ---------------------------------------------------------------------------
 
-/// Number of phylogenetic sequence-identity shells in `PVVEP07` / `EvoTowerV4`:
+/// Number of phylogenetic sequence-identity shells in `EvoTowerV6`:
 /// `0 (>90%)`, `1 (70-90%)`, `2 (50-70%)`, `3 (30-50%)`, `4 (<30%)`.
 pub const NUM_PHYLO_SHELLS_V4: usize = 5;
 /// Number of per-residue Boltzmann-weighted MSA flank indel persistence channels
 /// (`PVVSHD04` section `#37`: `[del_persist, ins_persist, span_gap_open, span_ins_open]`).
 pub const NUM_TKF91_INDEL_CHANNELS: usize = 4;
 
-/// 8-byte `PVVEP07` magic header (`b"PVVEP07\x00"`).
-pub const PVVEP07_MAGIC: [u8; 8] = *b"PVVEP07\0";
-/// Supported `PVVEP07` wire format version (`7`).
-pub const PVVEP07_VERSION: u32 = 7;
-/// Mandatory cache-line alignment in bytes for `PVVEP07` header, members, and tensor slabs (`64 B`).
-pub const PVVEP07_ALIGN: usize = 64;
-/// Exact fixed `PVVEP07` wire header size in bytes (`512 B`).
-pub const PVVEP07_HEADER_BYTES: usize = 512;
-/// Exact reserved tail bytes at `[372..512)` in `RawPvvep07Header` (`140 B`).
-pub const PVVEP07_HEADER_RESERVED_BYTES: usize = 140;
-/// Default `PVVEP07` pure-3D thermodynamic indel prior weight (`0.0` = pure neural `UnifiedMdi`).
-pub const PVVEP07_DEFAULT_FUSION_INDEL_PHYS3D_ALPHA: f32 = 0.0;
 /// Default unsupervised `val_fold_1` Potts likelihood calibration temperature (`1.0` = unscaled).
 pub const PVVEP07_DEFAULT_POTTS_TEMP: f32 = 1.0;
-/// Fail-closed upper ceiling for Potts calibration temperature (`(0.0, 10.0]`, `0.0` legacy -> `1.0`).
+/// Fail-closed upper ceiling for Potts calibration temperature (`(0.0, 10.0]`).
 pub const PVVEP07_MAX_POTTS_TEMP: f32 = 10.0;
-/// Maximum supported ensemble members per tower in `PVVEP07` (`5` folds).
+/// Maximum supported ensemble members per tower (`5` folds).
 pub const PVVEP07_MAX_MEMBERS: usize = 5;
-/// Multi-member file footprint ceiling (`128.0 MiB`; single `1+1` Option 1A binary is `~16.81 MiB`).
+/// Multi-member file footprint ceiling (`128.0 MiB`).
 pub const PVVEP07_MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 
 /// `PVVEP07` header flag bit 0: file contains `Struct3dTowerV3` members (`num_members_3d > 0`).
@@ -152,21 +141,14 @@ impl Pvvep07HeaderFlags {
     }
 }
 
-/// Canonical `PVVEP07` ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
+/// Canonical ensemble combination mode tag (`0` = `MEAN_POTTS_PARAMETERS`).
 pub const PVVEP07_ENSEMBLE_MEAN_POTTS: u32 = 0;
-/// Canonical `PVVEP07` weight dtype tag (`0` = `FP32_BLIS`).
+/// Canonical weight dtype tag (`0` = `FP32_BLIS`).
 pub const PVVEP07_WEIGHT_DTYPE_FP32_BLIS: u32 = 0;
 
-/// Wire tag for `default_indel_mode` (`[356..360)`): `UnifiedMdi` (sole `PVVEP07` indel engine;
-/// legacy tags `0` = `PurePotts` and `1` = `HybridS2` are retired and rejected fail-closed).
-pub const PVVEP07_DEFAULT_INDEL_MODE_UNIFIED_MDI: u32 = 2;
-
-/// Default `PVVEP07` hierarchical 3-pillar fusion, targeted gating, & `UnifiedMdi` indel hyperparameters.
-pub const PVVEP07_DEFAULT_FUSION_WEIGHT: f32 = 2.0;
-pub const PVVEP07_DEFAULT_NEFF_RAMP_K: f32 = 8.0;
+/// Default RMS and `UnifiedMdi` indel hyperparameters.
 pub const PVVEP07_DEFAULT_RMS_EPS: f32 = 1.0e-6;
 pub const PVVEP07_DEFAULT_RMS_MIN_SCALE: f32 = 1.0e-3;
-pub const PVVEP07_DEFAULT_FUSION_CONS_LAMBDA: f32 = 0.5;
 pub const PVVEP07_DEFAULT_BOLTZ_WT_GAMMA0: f32 = 0.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_BETA: f32 = 0.5;
 /// Exact thermodynamic inverse temperature (`beta = 1.0 nat^-1`) enforced by `UnifiedMdi`
@@ -176,14 +158,6 @@ pub const PVVEP07_UNIFIED_MDI_PHYSICAL_BETA_NATS: f64 = 1.0;
 pub const PVVEP07_DEFAULT_INDEL_REG_HALF_WIN: u8 = 3;
 /// Maximum allowed `UnifiedMdi` register shift half-window (`<= 16`).
 pub const PVVEP07_MAX_INDEL_REG_HALF_WIN: usize = 16;
-
-/// Default `PVVEP07` `[332..360)` 3-pillar fusion & targeted gating hyperparameters.
-pub const PVVEP07_DEFAULT_FUSION_GEMME_ALPHA_MAX: f32 = 0.0;
-pub const PVVEP07_DEFAULT_FUSION_GEMME_NEFF_MID: f32 = 16.0;
-pub const PVVEP07_DEFAULT_FUSION_GEMME_GAP_POWER: f32 = 0.0;
-pub const PVVEP07_DEFAULT_FUSION_PHYS_DDG_ALPHA: f32 = 0.0;
-pub const PVVEP07_DEFAULT_FUSION_MSA_IC_FLOOR: f32 = 1.0;
-pub const PVVEP07_DEFAULT_FUSION_AFDB_PACK_K: f32 = 0.0;
 
 /// `Struct3dTowerV3` exact node & edge channel widths (`67` base + `4` GNM at `[67..71)` + `9` torsions = `80`).
 pub const PVVEP07_STRUCT3D_GNM_DIM: usize = 4;
@@ -817,41 +791,7 @@ pub struct PvvepStruct3dInput<'a> {
     pub resolution_hundredths: u16,
 }
 
-/// Borrowed Full-tier phylogenetic MSA inputs aligned to `[0..seq_len)`.
-#[derive(Copy, Clone, Debug)]
-pub struct PvvepPhyloMsaInput<'a> {
-    /// Per-shell `[L * 20]` quantized simplex (`0..=255`) profiles for shells `0` (>70%), `1` (40–70%), `2` (<40%).
-    pub shell_profiles_u8: [Option<&'a [u8]>; NUM_PHYLO_SHELLS],
-    /// Per-shell `log1p(N_eff_shell)` values for shells `0, 1, 2`.
-    pub shell_log1p_neff: [f32; NUM_PHYLO_SHELLS],
-    /// Full-tier effective sequence count `N_eff`.
-    pub tier_neff: f32,
-    /// Flat `[L * 4]` per-residue scalars (`t_jet`, `branch_rate`, `gap_frac`, `ins_rate`).
-    pub tier_scalars: Option<&'a [f32]>,
-    /// Per-column MSA validity (`>= 2` positively weighted rows; `len == L`).
-    pub has_msa_col: &'a [bool],
-    /// Optional bounded APC-MI coevolution CSR graph.
-    pub apc_mi: Option<PvvepApcMiCsr<'a>>,
-}
-
-/// Complete single-protein input to [`crate::biophysics::pvvep::infer_pvvep`].
-#[derive(Copy, Clone, Debug)]
-pub struct PvvepProteinInput<'a> {
-    /// Active sequence window length (`1 <= seq_len <= MAX_VEP_SEQ_LEN`).
-    pub seq_len: usize,
-    /// Starting 0-based offset within full-length sequence (`0` for uncropped proteins).
-    pub crop_start: usize,
-    /// Original full-length protein length (`>= crop_start + seq_len`; equals `seq_len` when uncropped).
-    pub orig_len: usize,
-    /// Optional 3D backbone coordinates and canonical local-geometry tracks.
-    pub struct_3d: Option<PvvepStruct3dInput<'a>>,
-    /// Optional Full-tier phylogenetic MSA features and APC-MI CSR.
-    pub phylo_msa: Option<PvvepPhyloMsaInput<'a>>,
-    /// Optional explicit regime override (e.g., `Some(MsaOnly)` for `--msa-only` or ablation parity).
-    pub regime_override: Option<PvvepModalityRegime>,
-}
-
-/// Borrowed `BioAssembly` 1 static partner-chain backbone residues for `PVVEP07` `Struct3dTowerV3`.
+/// Borrowed `BioAssembly` 1 static partner-chain backbone residues for `Struct3dTowerV4`.
 #[derive(Copy, Clone, Debug)]
 pub struct Pvvep07PartnerInput<'a> {
     /// Flat `[P * 12]` `f32` backbone coordinates (`N, CA, C, O × 3`).
@@ -947,7 +887,7 @@ pub struct Pvvep07EvoMsaInput<'a> {
     pub prod_gemme_delta_e: Option<&'a [[f32; NUM_AA_CHANNELS]]>,
 }
 
-/// Complete single-protein input to [`crate::biophysics::pvvep::infer_pvvep07`].
+/// Complete single-protein input to [`crate::biophysics::pvvep::infer_pvvep08`].
 #[derive(Copy, Clone, Debug)]
 pub struct Pvvep07ProteinInput<'a> {
     /// Active sequence window length (`1 <= seq_len <= MAX_VEP_SEQ_LEN`).
@@ -966,7 +906,7 @@ pub struct Pvvep07ProteinInput<'a> {
     pub regime_override: Option<PvvepModalityRegime>,
 }
 
-/// Fail-closed validation & inference errors for `PVVEP01`.
+/// Fail-closed validation & inference errors for `PVVEP08`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PvvepError {
     BufferTooShort {
@@ -977,6 +917,8 @@ pub enum PvvepError {
         addr: usize,
         required_align: usize,
     },
+    /// Retired pre-`PVVEP08` wire format (`PVVEP01`..=`PVVEP07`) rejected fail-closed.
+    RetiredFormat([u8; 8]),
     InvalidMagic([u8; 8]),
     UnsupportedVersion {
         found: u32,
@@ -1030,42 +972,53 @@ pub enum PvvepError {
     },
 }
 
-impl fmt::Display for PvvepError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+impl PvvepError {
+    fn fmt_header_or_integrity(&self, f: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match *self {
             Self::BufferTooShort {
                 actual,
                 min_required,
-            } => write!(f, "PVVEP01 buffer too short: {actual} B < {min_required} B"),
+            } => write!(f, "PVVEP08 buffer too short: {actual} B < {min_required} B"),
             Self::UnalignedBuffer {
                 addr,
                 required_align,
             } => write!(
                 f,
-                "PVVEP01 buffer address {addr:#x} is not {required_align}-byte aligned"
+                "PVVEP08 buffer address {addr:#x} is not {required_align}-byte aligned"
             ),
-            Self::InvalidMagic(m) => write!(f, "PVVEP01 invalid magic: {m:?}"),
+            Self::RetiredFormat(m) => {
+                let tag = core::str::from_utf8(&m)
+                    .unwrap_or("PVVEP??")
+                    .trim_end_matches('\0');
+                write!(
+                    f,
+                    "retired VEP wire format '{tag}' is no longer supported (PVVEP08-only runtime); migrate to a PVVEP08 snapshot (e.g. pvvep08_v82_poe_c2_fold1.pvvep)"
+                )
+            }
+            Self::InvalidMagic(m) => {
+                write!(f, "PVVEP08 invalid magic: {m:?} (expected b\"PVVEP08\\0\")")
+            }
             Self::UnsupportedVersion { found, expected } => {
                 write!(
                     f,
-                    "PVVEP01 unsupported version {found} (expected {expected})"
+                    "PVVEP08 unsupported version {found} (expected {expected})"
                 )
             }
-            Self::UnsupportedFlags(fl) => write!(f, "PVVEP01 unsupported non-zero flags {fl:#x}"),
+            Self::UnsupportedFlags(fl) => write!(f, "PVVEP08 unsupported flags {fl:#x}"),
             Self::NonZeroReservedBytes => {
-                write!(f, "PVVEP01 header reserved[108] bytes must all be zero")
+                write!(f, "PVVEP08 header reserved bytes must all be zero")
             }
             Self::AuxHeadsExportedNotZero(v) => {
                 write!(
                     f,
-                    "PVVEP01 invariant violated: aux_heads_exported must be 0, got {v}"
+                    "PVVEP08 invariant violated: aux_heads_exported must be 0, got {v}"
                 )
             }
             Self::UnsupportedEnsembleMode(m) => {
-                write!(f, "PVVEP unsupported ensemble_combine_mode {m}")
+                write!(f, "PVVEP08 unsupported ensemble_combine_mode {m}")
             }
             Self::UnsupportedWeightDtype(d) => {
-                write!(f, "PVVEP07 unsupported weight_dtype {d}")
+                write!(f, "PVVEP08 unsupported weight_dtype {d}")
             }
             Self::UnsupportedFusionMode(m) => {
                 write!(
@@ -1074,28 +1027,39 @@ impl fmt::Display for PvvepError {
                 )
             }
             Self::TowerNotPresent(tower) => {
-                write!(f, "PVVEP07 model does not contain {tower} tower members")
+                write!(f, "PVVEP08 model does not contain {tower} tower members")
             }
             Self::HeaderCrcMismatch { stored, actual } => write!(
                 f,
-                "PVVEP01 header CRC-32C mismatch (stored {stored:#010x}, actual {actual:#010x})"
+                "PVVEP08 header CRC-32C mismatch (stored {stored:#010x}, actual {actual:#010x})"
             ),
             Self::PayloadCrcMismatch { stored, actual } => write!(
                 f,
-                "PVVEP01 payload CRC-32C mismatch (stored {stored:#010x}, actual {actual:#010x})"
+                "PVVEP08 payload CRC-32C mismatch (stored {stored:#010x}, actual {actual:#010x})"
             ),
-            Self::PayloadSha256Mismatch => write!(f, "PVVEP01 payload SHA-256 mismatch"),
-            Self::InvalidDimensions(msg) => write!(f, "PVVEP01 invalid dimensions: {msg}"),
+            Self::PayloadSha256Mismatch => write!(f, "PVVEP08 payload SHA-256 mismatch"),
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for PvvepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(res) = self.fmt_header_or_integrity(f) {
+            return res;
+        }
+        match *self {
+            Self::InvalidDimensions(msg) => write!(f, "PVVEP08 invalid dimensions: {msg}"),
             Self::LengthMismatch { actual, expected } => write!(
                 f,
-                "PVVEP01 byte length mismatch: actual {actual} B != expected {expected} B"
+                "PVVEP08 byte length mismatch: actual {actual} B != expected {expected} B"
             ),
             Self::NonZeroTailPadding {
                 member_idx,
                 tensor_idx,
             } => write!(
                 f,
-                "PVVEP01 member {member_idx} tensor {tensor_idx} has non-zero 64B tail padding"
+                "PVVEP08 member {member_idx} tensor {tensor_idx} has non-zero 64B tail padding"
             ),
             Self::NonFiniteWeight {
                 member_idx,
@@ -1103,12 +1067,12 @@ impl fmt::Display for PvvepError {
                 elem_idx,
             } => write!(
                 f,
-                "PVVEP01 member {member_idx} tensor {tensor_idx} has non-finite weight at element {elem_idx}"
+                "PVVEP08 member {member_idx} tensor {tensor_idx} has non-finite weight at element {elem_idx}"
             ),
-            Self::ProofMismatch(msg) => write!(f, "PVVEP01 proof mismatch: {msg}"),
-            Self::EmptySequence => write!(f, "PVVEP01 sequence length must be >= 1"),
+            Self::ProofMismatch(msg) => write!(f, "PVVEP08 proof mismatch: {msg}"),
+            Self::EmptySequence => write!(f, "PVVEP08 sequence length must be >= 1"),
             Self::SequenceTooLong { len, max } => {
-                write!(f, "PVVEP01 sequence length {len} exceeds maximum {max}")
+                write!(f, "PVVEP08 sequence length {len} exceeds maximum {max}")
             }
             Self::InvalidCropBounds {
                 crop_start,
@@ -1116,7 +1080,7 @@ impl fmt::Display for PvvepError {
                 orig_len,
             } => write!(
                 f,
-                "PVVEP01 invalid crop bounds: crop_start={crop_start} + seq_len={seq_len} > orig_len={orig_len}"
+                "PVVEP08 invalid crop bounds: crop_start={crop_start} + seq_len={seq_len} > orig_len={orig_len}"
             ),
             Self::FeatureShapeMismatch {
                 field,
@@ -1124,8 +1088,9 @@ impl fmt::Display for PvvepError {
                 expected,
             } => write!(
                 f,
-                "PVVEP01 feature '{field}' length mismatch: actual {actual} != expected {expected}"
+                "PVVEP08 feature '{field}' length mismatch: actual {actual} != expected {expected}"
             ),
+            _ => unreachable!("handled by fmt_header_or_integrity"),
         }
     }
 }

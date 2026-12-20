@@ -9,10 +9,9 @@
 use pvault_core::biophysics::pvvep::{
     AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
     Pvvep07PartnerInput, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep07Struct3dExtra,
-    Pvvep07TowerOutput, Pvvep08WeightsView, PvvepAnyWeightsProof, PvvepApcMiCsr,
-    PvvepStruct3dInput, PvvepStructureModality, infer_pvvep08, run_pvvep08_evo_forward,
-    run_pvvep08_struct3d_forward, score_pvvep08_indel_edit_span_unified_mdi_nats,
-    validate_pvvep_any_bytes,
+    Pvvep07TowerOutput, Pvvep08WeightsView, PvvepApcMiCsr, PvvepStruct3dInput,
+    PvvepStructureModality, infer_pvvep08, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
+    score_pvvep08_indel_edit_span_unified_mdi_nats, validate_pvvep08_bytes,
 };
 use pvault_core::epistasis::{GaussDcaPairRecord, POTTS_BLOCK_LEN};
 use serde_json::Value;
@@ -501,11 +500,7 @@ fn verify_case(case: &Value, tol: f32) {
     let name = case["name"].as_str().expect("case name");
     let bin_path = Path::new(case["bin_path"].as_str().expect("bin_path"));
     let buf = load_aligned_bytes(bin_path);
-    let proof = validate_pvvep_any_bytes(buf.as_bytes()).expect("validate_pvvep_any_bytes");
-    assert!(
-        matches!(proof, PvvepAnyWeightsProof::V8(_)),
-        "{name}: expected PvvepAnyWeightsProof::V8"
-    );
+    let _proof = validate_pvvep08_bytes(buf.as_bytes()).expect("validate_pvvep08_bytes");
     let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("Pvvep08WeightsView");
 
     let owned = OwnedParityInputs::from_json(&case["inputs"]);
@@ -557,8 +552,7 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
     let bin_path = std::env::var("PVAULT_PVVEP08_SMOKE_BIN")
         .expect("set PVAULT_PVVEP08_SMOKE_BIN to run smoke binary check");
     let buf = load_aligned_bytes(Path::new(&bin_path));
-    let proof = validate_pvvep_any_bytes(buf.as_bytes()).expect("validate smoke PVVEP08");
-    assert!(matches!(proof, PvvepAnyWeightsProof::V8(_)));
+    let _proof = validate_pvvep08_bytes(buf.as_bytes()).expect("validate smoke PVVEP08");
     let view = Pvvep08WeightsView::from_bytes(buf.as_bytes()).expect("Pvvep08WeightsView");
     let cfg = view.config();
     let s3d_cfg = cfg.struct3d.expect("smoke s3d cfg");

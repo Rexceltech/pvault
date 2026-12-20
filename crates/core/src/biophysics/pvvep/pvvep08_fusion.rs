@@ -2,16 +2,136 @@
 //! and Complete 6-Site Exact `sqrt(w_i w_j)` Potts + Global Hopfield + `UnifiedMdi` Hamiltonian
 //! for `PVVEP08` (`pvault_core::biophysics::pvvep::pvvep08_fusion`, `INV-V82-POE-FUSION-1`).
 
-use super::fusion::{
-    Pvvep07DecomposedVariantScore, compute_v5_shell_conservation, sanitize_potts_temp,
-};
+use super::features::nan_to_num;
 use super::kernel_v2::{Pvvep07TowerOutput, compute_pvvep07_tower_cond_logits};
 use super::pvvep08_format::Pvvep08FusionConfig;
 use super::types::{
     IndelRegisterPolicy, NUM_AA_CHANNELS, NUM_PHYLO_SHELLS_V4, NUM_TIER_SCALAR_CHANNELS,
-    Pvvep07ProteinInput, Pvvep08FusionMode, PvvepError, PvvepStructureModality,
+    Pvvep07EvoMsaInput, Pvvep07ProteinInput, Pvvep08FusionMode, PvvepError, PvvepStructureModality,
 };
 use crate::epistasis::Pvvep08IndelPhysMode;
+
+/// Decomposed unit-homogeneous `PVVEP08` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Pvvep07DecomposedVariantScore {
+    /// Independent additive fused `ΔE` in calibrated wire bit units (`indep_nats * LOG2_E`).
+    pub delta_e_indep_bits: f64,
+    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units.
+    pub delta_e_epistatic_bits: f64,
+    /// Total fused `ΔE` in wire bit units (`delta_e_indep_bits + delta_e_epistatic_bits`).
+    pub delta_e_total_bits: f64,
+    /// Independent evolutionary pillar `ΔE` in wire bit units (`None` when `EvoTowerV6` absent).
+    pub evo_indep_bits: Option<f64>,
+    /// Total evolutionary pillar `ΔE` (indep + evo epistatic) in wire bit units.
+    pub evo_total_bits: Option<f64>,
+    /// Total 3D structural pillar `ΔE` in calibrated `T = 1.0` `Struct3dTowerV4` nat units (`None` when 3D absent).
+    pub struct3d_total_nats: Option<f64>,
+}
+
+/// Sanitizes an unsupervised tower Potts calibration temperature (`> 0.0` and finite, else `1.0`).
+#[inline]
+#[must_use]
+pub(super) fn sanitize_potts_temp(raw: f32) -> f64 {
+    if raw.is_finite() && raw > 0.0_f32 {
+        f64::from(raw)
+    } else {
+        1.0_f64
+    }
+}
+
+/// Computes strictly WT-free per-residue 5-shell conservation
+/// `shell_cons[i] = clamp(1.0 - H(p_bar_i) / ln(20), 0.0, 1.0)`.
+#[must_use]
+pub fn compute_v5_shell_conservation(
+    seq_len: usize,
+    msa: Option<&Pvvep07EvoMsaInput<'_>>,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; seq_len];
+    let Some(msa) = msa else {
+        return out;
+    };
+    if seq_len == 0 {
+        return out;
+    }
+
+    let sh_neff_w: [f32; NUM_PHYLO_SHELLS_V4] = core::array::from_fn(|sh| {
+        let raw_log = nan_to_num(msa.shell_log1p_neff[sh], 0.0, 12.0, 0.0).clamp(0.0_f32, 12.0_f32);
+        raw_log.exp_m1()
+    });
+    let inv_255 = 1.0_f32 / 255.0_f32;
+    let inv_ln20 = (NUM_AA_CHANNELS as f32).ln().recip();
+
+    for (i, dst) in out.iter_mut().enumerate().take(seq_len) {
+        if !msa.has_msa_col.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let mut sh_pres = [false; NUM_PHYLO_SHELLS_V4];
+        let mut w_sh = [0.0_f32; NUM_PHYLO_SHELLS_V4];
+        let mut w_sum = 0.0_f32;
+        let mut pres_cnt = 0u32;
+        for sh in 0..NUM_PHYLO_SHELLS_V4 {
+            if let Some(prof) = msa.shell_profiles_u8[sh]
+                && let Some(slice) = prof.get(i * NUM_AA_CHANNELS..(i + 1) * NUM_AA_CHANNELS)
+                && slice.iter().map(|&b| u32::from(b)).sum::<u32>() > 0
+            {
+                sh_pres[sh] = true;
+                w_sh[sh] = sh_neff_w[sh];
+                w_sum += sh_neff_w[sh];
+                pres_cnt += 1;
+            }
+        }
+        if pres_cnt == 0 {
+            continue;
+        }
+        let eff_w: [f32; NUM_PHYLO_SHELLS_V4] = if w_sum > 1.0e-6_f32 {
+            let inv_w = w_sum.recip();
+            core::array::from_fn(|sh| {
+                if sh_pres[sh] {
+                    w_sh[sh] * inv_w
+                } else {
+                    0.0_f32
+                }
+            })
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "pres_cnt in 1..=5 fits losslessly in f32"
+            )]
+            let inv_cnt = (pres_cnt as f32).recip();
+            core::array::from_fn(|sh| if sh_pres[sh] { inv_cnt } else { 0.0_f32 })
+        };
+
+        let mut p_bar = [0.0_f32; NUM_AA_CHANNELS];
+        let mut p_sum = 0.0_f32;
+        for a in 0..NUM_AA_CHANNELS {
+            let mut val = 0.0_f32;
+            for sh in 0..NUM_PHYLO_SHELLS_V4 {
+                if sh_pres[sh]
+                    && let Some(prof) = msa.shell_profiles_u8[sh]
+                {
+                    let p = f32::from(prof[i * NUM_AA_CHANNELS + a]) * inv_255;
+                    val = p.mul_add(eff_w[sh], val);
+                }
+            }
+            let vc = val.max(0.0_f32);
+            p_bar[a] = vc;
+            p_sum += vc;
+        }
+        if p_sum <= 1.0e-6_f32 {
+            continue;
+        }
+        let inv_p = p_sum.recip();
+        let mut ent = 0.0_f32;
+        for &pv in &p_bar {
+            let pn = pv * inv_p;
+            if pn > 0.0_f32 {
+                ent -= pn * pn.max(1.0e-30_f32).ln();
+            }
+        }
+        *dst = (1.0_f32 - ent * inv_ln20).clamp(0.0_f32, 1.0_f32);
+    }
+    out
+}
 
 /// Canonical identity-shell midpoint divergences `d_s = 1 - mid_id_s` for `N_eff_div`
 /// (`Shell 0 (>90%): 0.05`, `Shell 1 (70-90%): 0.20`, `Shell 2 (50-70%): 0.40`,

@@ -387,7 +387,7 @@ struct Cli {
     /// Optional companion `.p3d` 3D Structure & Conformation Vault path (auto-discovered at `<stem>.p3d` when omitted)
     #[arg(long, global = true)]
     p3d: Option<PathBuf>,
-    /// Optional `PVVEP08` / `PVVEP07` / `PVVEP01` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep08_v82_poe_c2_fold1.pvvep` when omitted)
+    /// Optional `PVVEP08` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep08_v82_poe_c2_fold1.pvvep` when omitted)
     #[arg(long = "vep-model", global = true)]
     vep_model: Option<PathBuf>,
     /// Optional `PVTOPO01` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo01_v3_a1_5fold.pvtopo` when omitted)
@@ -736,7 +736,7 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a gene-synthesis order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
-    /// Explicitly disable fail-closed `PVVEP08` / `PVVEP07` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
+    /// Explicitly disable fail-closed `PVVEP08` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
     pub(crate) allow_no_vep: bool,
     /// Explicitly disable fail-closed `PVTOPO01` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
@@ -993,7 +993,7 @@ pub(crate) struct ServeMcpArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    /// Explicitly disable fail-closed `PVVEP08` / `PVVEP07` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
+    /// Explicitly disable fail-closed `PVVEP08` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
     pub(crate) allow_no_vep: bool,
     /// Explicitly disable fail-closed `PVTOPO01` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
@@ -1192,10 +1192,10 @@ pub(crate) struct ScoreDmsArgs {
     /// Optional `.p3d` structure vault override (for `--mode vault` only; forbidden in `--mode standalone`)
     #[arg(long = "p3d-vault")]
     pub(crate) p3d_override: Option<PathBuf>,
-    /// Force `MSA_ONLY` regime when `PVVEP08` / `PVVEP07` / `PVVEP01` is active (opens zero 3D structure files)
+    /// Force `MSA_ONLY` regime when `PVVEP08` is active (opens zero 3D structure files)
     #[arg(long = "msa-only")]
     pub(crate) msa_only: bool,
-    /// Force `STRUCT_3D_ONLY` regime when `PVVEP08` / `PVVEP07` / `PVVEP01` is active (opens zero MSA vaults or `.a2m` files)
+    /// Force `STRUCT_3D_ONLY` regime when `PVVEP08` is active (opens zero MSA vaults or `.a2m` files)
     #[arg(long = "3d-only", default_value_t = false)]
     pub(crate) struct_3d_only: bool,
     /// Output column name for the model score

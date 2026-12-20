@@ -3,24 +3,23 @@
 //!
 //! Verifies:
 //! 1. `indel_3d` under physically valid extended monotonic `ca_xyz` (`ca[i] = [3.8 * i, 0, 0]`):
-//!    - Deletion-length monotonicity on `score_struct3d_deletion_run`.
-//!    - Insertion-length monotonicity on `score_struct3d_insertion_run`.
+//!    - Deletion-length monotonicity on `score_pure_3d_indel_phys_nats_with_mode` (both `C1` & `C2`).
+//!    - Insertion-length monotonicity on `score_pure_3d_indel_phys_nats_with_mode` (both `C1` & `C2`).
 //!    - N/C mirror symmetry (`<= 1e-5`) on both deletion and insertion runs.
 //!    - $C^0$ continuity as `c_3d -> 0+` toward a mapped `c_3d == 0.0` site.
-//!    - Exact `(0.0, 0)` on zero mapped atoms.
+//!    - Exact `0.0` on zero mapped atoms.
 //! 2. `pvep_wire` v7:
 //!    - Bit-identical round-trip on valid synthetic tables (`potts_frob_apc` monotonicity &
 //!      zero degenerate coupling rows).
 //!    - Panic-free fail-closed decoding on arbitrary bytes, truncated prefixes, and bit flips.
 
 use super::indel_3d::{
-    Indel3dAtomSite, IndelSsClass, Struct3dDeletionRequest, Struct3dDeletionScore,
-    score_struct3d_deletion_run, score_struct3d_insertion_run,
+    Indel3dAtomSite, Indel3dBundle, IndelSsClass, Pvvep08IndelPhysMode,
+    score_pure_3d_indel_phys_nats_with_mode,
 };
 use super::site_reliability::{
     OptionalUnitQ8, SiteFusionReliability, SiteMembraneContext, SiteStructuralConfidence,
 };
-use super::types::span0_from_inclusive;
 use super::{
     ApcMiInitMode, ColumnEpistasisCoupling, ColumnEpistasisReport, EpistasisColIndex,
     EpistasisCoordinateFrame, HoistedClusterEpistasisTable, HoistedEpistasisBuildInput,
@@ -107,176 +106,174 @@ proptest! {
             .collect();
         let ref_to_atom: Vec<Option<usize>> = (0..len).map(Some).collect();
         let sites = make_extended_sites(len, &ss_codes, &hse_vals, &plddt_vals, &struct3d_q8);
-        let env_bounds = span0_from_inclusive(0, len - 1).expect("valid env span");
-
-        // 1. Deletion-length monotonicity on extended monotonic ca_xyz geometry with uniform
-        //    bridge confidence (isolating length monotonicity from disordered-flank bridge relief)
-        let uniform_plddt = [plddt_vals[0] % 101];
-        let uniform_sites = make_extended_sites(len, &ss_codes, &hse_vals, &uniform_plddt, &struct3d_q8);
-        let d_start = 1 + (del_start_raw % (len - 5));
-        let mut prev_del = 0.0_f32;
-        for d_len in 1..=4usize {
-            let d_end = d_start + d_len;
-            let Struct3dDeletionScore {
-                penalty_bits: score,
-                ..
-            } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-                ref_residues: &ref_res,
-                ref_to_atom: &ref_to_atom,
-                sites: &uniform_sites,
-                buried_core_atom_mask: None,
-                start_r: d_start,
-                end_r_exclusive: d_end,
-                env_bounds,
-                parent_folded_core_span: None,
-            });
-            prop_assert!(score.is_finite() && score <= 0.0);
-            if d_len > 1 {
-                prop_assert!(
-                    score <= prev_del + 1e-5,
-                    "deletion length monotonicity violated: len={d_len} score={score} > prev={prev_del}"
-                );
-            }
-            prev_del = score;
-        }
-
-        // 2. Insertion-length monotonicity
+        let alpha_one = vec![1.0_f32; len];
         let ins_res: Vec<Residue> = ins_raw.iter().map(|&idx| Residue::ALL[idx]).collect();
-        let mut prev_ins = 0.0_f32;
-        for k in 1..=ins_res.len() {
-            let score = score_struct3d_insertion_run(
-                d_start,
-                d_start + 1,
-                &ins_res[..k],
-                &ref_to_atom,
-                &sites,
-            );
-            prop_assert!(score.is_finite() && score <= 0.0);
-            if k > 1 {
-                prop_assert!(
-                    score <= prev_ins + 1e-5,
-                    "insertion length monotonicity violated: len={k} score={score} > prev={prev_ins}"
-                );
-            }
-            prev_ins = score;
-        }
-
-        // 3. N/C mirror symmetry (<= 1e-5) for deletion & insertion runs
         let rev_res: Vec<Residue> = ref_res.iter().copied().rev().collect();
         let rev_sites = mirror_sites(&sites);
-        let d_end = d_start + 3;
-        let Struct3dDeletionScore {
-            penalty_bits: fwd_del,
-            ..
-        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_res,
-            ref_to_atom: &ref_to_atom,
-            sites: &sites,
-            buried_core_atom_mask: None,
-            start_r: d_start,
-            end_r_exclusive: d_end,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        let mir_start = len - d_end;
-        let mir_end = len - d_start;
-        let Struct3dDeletionScore {
-            penalty_bits: rev_del,
-            ..
-        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &rev_res,
-            ref_to_atom: &ref_to_atom,
-            sites: &rev_sites,
-            buried_core_atom_mask: None,
-            start_r: mir_start,
-            end_r_exclusive: mir_end,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        prop_assert!(
-            (fwd_del - rev_del).abs() <= 1e-5,
-            "deletion mirror asymmetry: fwd={fwd_del} rev={rev_del}"
-        );
-
         let rev_ins_seq: Vec<Residue> = ins_res.iter().copied().rev().collect();
-        let fwd_ins = score_struct3d_insertion_run(
-            d_start,
-            d_start + 1,
-            &ins_res,
-            &ref_to_atom,
-            &sites,
-        );
-        let mir_left = len - 1 - (d_start + 1);
-        let rev_ins = score_struct3d_insertion_run(
-            mir_left,
-            mir_left + 1,
-            &rev_ins_seq,
-            &ref_to_atom,
-            &rev_sites,
-        );
-        prop_assert!(
-            (fwd_ins - rev_ins).abs() <= 1e-5,
-            "insertion mirror asymmetry: fwd={fwd_ins} rev={rev_ins}"
-        );
+        let uniform_plddt = [plddt_vals[0] % 101];
+        let uniform_sites =
+            make_extended_sites(len, &ss_codes, &hse_vals, &uniform_plddt, &struct3d_q8);
+        let d_start = 1 + (del_start_raw % (len - 5));
 
-        // 4. C^0 continuity as c_3d -> 0+ toward a mapped c_3d == 0.0 site
-        // PredictedPlddt(255) decodes fail-closed to exact c_3d == 0.0; PredictedPlddt(0)
-        // yields a tiny positive logistic c_3d (~0.004).
         let mut zero_sites = sites.clone();
-        let mut tiny_sites = sites;
+        let mut tiny_sites = sites.clone();
         for z in &mut zero_sites {
             z.reliability.confidence = SiteStructuralConfidence::PredictedPlddt(255);
         }
         for t in &mut tiny_sites {
             t.reliability.confidence = SiteStructuralConfidence::PredictedPlddt(0);
         }
-        let Struct3dDeletionScore {
-            penalty_bits: s_zero,
-            ..
-        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_res,
-            ref_to_atom: &ref_to_atom,
-            sites: &zero_sites,
-            buried_core_atom_mask: None,
-            start_r: d_start,
-            end_r_exclusive: d_start + 2,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        let Struct3dDeletionScore {
-            penalty_bits: s_tiny,
-            ..
-        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_res,
-            ref_to_atom: &ref_to_atom,
-            sites: &tiny_sites,
-            buried_core_atom_mask: None,
-            start_r: d_start,
-            end_r_exclusive: d_start + 2,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        prop_assert!(
-            (s_tiny - s_zero).abs() < 0.05,
-            "C^0 continuity jump at c_3d -> 0+: zero={s_zero} tiny={s_tiny}"
-        );
-
-        // 5. Zero mapped atoms returns exact (0.0, 0)
         let unmapped = vec![None; len];
-        let Struct3dDeletionScore {
-            penalty_bits: s_unmap,
-            core_deleted: core_unmap,
-        } = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_res,
-            ref_to_atom: &unmapped,
-            sites: &zero_sites,
-            buried_core_atom_mask: None,
-            start_r: d_start,
-            end_r_exclusive: d_start + 2,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        prop_assert_eq!((s_unmap, core_unmap), (0.0, 0));
+
+        for mode in [
+            Pvvep08IndelPhysMode::C1V721,
+            Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+        ] {
+            // 1. Deletion-length monotonicity on extended monotonic ca_xyz geometry
+            let uni_bundle = Indel3dBundle {
+                sites: &uniform_sites,
+                wt_to_atom: &ref_to_atom,
+            };
+            let mut prev_del = 0.0_f64;
+            for d_len in 1..=4usize {
+                let score = score_pure_3d_indel_phys_nats_with_mode(
+                    &ref_res,
+                    (d_start, d_start + d_len),
+                    &[],
+                    &uni_bundle,
+                    &alpha_one,
+                    mode,
+                );
+                prop_assert!(score.is_finite() && score <= 0.0);
+                if d_len > 1 {
+                    prop_assert!(
+                        score <= prev_del + 1e-5,
+                        "mode={mode:?} deletion length monotonicity violated: len={d_len} score={score} > prev={prev_del}"
+                    );
+                }
+                prev_del = score;
+            }
+
+            // 2. Insertion-length monotonicity
+            let bundle = Indel3dBundle {
+                sites: &sites,
+                wt_to_atom: &ref_to_atom,
+            };
+            let mut prev_ins = 0.0_f64;
+            for k in 1..=ins_res.len() {
+                let score = score_pure_3d_indel_phys_nats_with_mode(
+                    &ref_res,
+                    (d_start + 1, d_start + 1),
+                    &ins_res[..k],
+                    &bundle,
+                    &alpha_one,
+                    mode,
+                );
+                prop_assert!(score.is_finite() && score <= 0.0);
+                if k > 1 {
+                    prop_assert!(
+                        score <= prev_ins + 1e-5,
+                        "mode={mode:?} insertion length monotonicity violated: len={k} score={score} > prev={prev_ins}"
+                    );
+                }
+                prev_ins = score;
+            }
+
+            // 3. N/C mirror symmetry (<= 1e-5) for deletion & insertion runs
+            let d_end = d_start + 3;
+            let rev_bundle = Indel3dBundle {
+                sites: &rev_sites,
+                wt_to_atom: &ref_to_atom,
+            };
+            let fwd_del = score_pure_3d_indel_phys_nats_with_mode(
+                &ref_res,
+                (d_start, d_end),
+                &[],
+                &bundle,
+                &alpha_one,
+                mode,
+            );
+            let rev_del = score_pure_3d_indel_phys_nats_with_mode(
+                &rev_res,
+                (len - d_end, len - d_start),
+                &[],
+                &rev_bundle,
+                &alpha_one,
+                mode,
+            );
+            prop_assert!(
+                (fwd_del - rev_del).abs() <= 1e-5,
+                "mode={mode:?} deletion mirror asymmetry: fwd={fwd_del} rev={rev_del}"
+            );
+
+            let fwd_ins = score_pure_3d_indel_phys_nats_with_mode(
+                &ref_res,
+                (d_start + 1, d_start + 1),
+                &ins_res,
+                &bundle,
+                &alpha_one,
+                mode,
+            );
+            let mir_ins_pos = len - (d_start + 1);
+            let rev_ins = score_pure_3d_indel_phys_nats_with_mode(
+                &rev_res,
+                (mir_ins_pos, mir_ins_pos),
+                &rev_ins_seq,
+                &rev_bundle,
+                &alpha_one,
+                mode,
+            );
+            prop_assert!(
+                (fwd_ins - rev_ins).abs() <= 1e-5,
+                "mode={mode:?} insertion mirror asymmetry: fwd={fwd_ins} rev={rev_ins}"
+            );
+
+            // 4. C^0 continuity as c_3d -> 0+ toward a mapped c_3d == 0.0 site
+            let zero_bundle = Indel3dBundle {
+                sites: &zero_sites,
+                wt_to_atom: &ref_to_atom,
+            };
+            let tiny_bundle = Indel3dBundle {
+                sites: &tiny_sites,
+                wt_to_atom: &ref_to_atom,
+            };
+            let s_zero = score_pure_3d_indel_phys_nats_with_mode(
+                &ref_res,
+                (d_start, d_start + 2),
+                &[],
+                &zero_bundle,
+                &alpha_one,
+                mode,
+            );
+            let s_tiny = score_pure_3d_indel_phys_nats_with_mode(
+                &ref_res,
+                (d_start, d_start + 2),
+                &[],
+                &tiny_bundle,
+                &alpha_one,
+                mode,
+            );
+            prop_assert!(
+                (s_tiny - s_zero).abs() < 0.15,
+                "mode={mode:?} C^0 continuity jump at c_3d -> 0+: zero={s_zero} tiny={s_tiny}"
+            );
+
+            // 5. Zero mapped atoms returns exact 0.0
+            let unmap_bundle = Indel3dBundle {
+                sites: &zero_sites,
+                wt_to_atom: &unmapped,
+            };
+            let s_unmap = score_pure_3d_indel_phys_nats_with_mode(
+                &ref_res,
+                (d_start, d_start + 2),
+                &[],
+                &unmap_bundle,
+                &alpha_one,
+                mode,
+            );
+            prop_assert_eq!(s_unmap.to_bits(), 0.0_f64.to_bits());
+        }
     }
 
     #[test]

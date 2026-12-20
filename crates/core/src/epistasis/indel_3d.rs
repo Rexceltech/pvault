@@ -25,9 +25,7 @@ use super::evaluator::{BatchDeletionPolicy, attenuate_terminal_idr_deletion};
 use super::indel_hmm::{
     ColumnIndelProfile, IndelRunSpan, score_deletion_run, score_internal_insertion,
 };
-use super::site_reliability::{
-    ADAPTIVE_FUSION_NEFF_HALF_SAT, MsaFusionContext, OptionalUnitQ8, SiteFusionReliability,
-};
+use super::site_reliability::{MsaFusionContext, OptionalUnitQ8, SiteFusionReliability};
 use super::types::{DeletionRunScore, score_batch_deletion_run_with_policy_detail};
 use crate::types::{CentroidCol, Construct, Residue, Span0};
 use serde::{Deserialize, Serialize};
@@ -111,12 +109,6 @@ pub const INDEL_3D_DEL_CAVITY_BITS: f32 = 2.50;
 /// Weight on 3D structural sequence-constraint information content $I_{\text{3D}}(a)$
 /// (bits) when scoring deletions at mapped 3D sites.
 pub const INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT: f32 = 0.60;
-
-/// Strictly monotonic structural gap-open penalty (bits) for 3D-only analytical indels.
-const INDEL_3D_GAP_OPEN_BITS: f32 = -1.0;
-
-/// Structural gap-extension penalty (bits/residue) for coil/exposed 3D-only analytical indels.
-const INDEL_3D_COIL_EXTEND_BITS: f32 = -0.5;
 
 /// Transmembrane attenuation factor for single-chain 3D structural constraint information.
 const INDEL_3D_TM_ATTENUATION: f32 = 0.55;
@@ -515,13 +507,6 @@ impl InsertionJunction3d {
     };
 }
 
-/// Scored 3D-only analytical deletion run result (`Copy`, stack-only).
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub(super) struct Struct3dDeletionScore {
-    pub(super) penalty_bits: f32,
-    pub(super) core_deleted: usize,
-}
-
 #[inline]
 fn site_3d_info_attenuation(site: Indel3dAtomSite, msa: MsaFusionContext, beta: f32) -> f32 {
     let m_tm = if site.reliability.membrane.is_transmembrane() {
@@ -542,13 +527,6 @@ fn site_3d_info_attenuation(site: Indel3dAtomSite, msa: MsaFusionContext, beta: 
 enum ConstructColView<'a> {
     /// Explicit per-column residue slice from a general alignment (`evaluator.rs`).
     Projected(&'a [Option<Residue>]),
-    /// Single-edit WT overlay: `None` strictly inside `[del_start..del_end)` and
-    /// `Some(wt_residues[c])` everywhere else (zero heap allocation).
-    SingleEdit {
-        wt_residues: &'a [Residue],
-        del_start: usize,
-        del_end: usize,
-    },
 }
 
 impl ConstructColView<'_> {
@@ -556,7 +534,6 @@ impl ConstructColView<'_> {
     const fn len(self) -> usize {
         match self {
             Self::Projected(s) => s.len(),
-            Self::SingleEdit { wt_residues, .. } => wt_residues.len(),
         }
     }
 
@@ -564,17 +541,6 @@ impl ConstructColView<'_> {
     fn get(self, idx: usize) -> Option<Residue> {
         match self {
             Self::Projected(s) => s.get(idx).copied().flatten(),
-            Self::SingleEdit {
-                wt_residues,
-                del_start,
-                del_end,
-            } => {
-                if idx >= del_start && idx < del_end {
-                    None
-                } else {
-                    wt_residues.get(idx).copied()
-                }
-            }
         }
     }
 }
@@ -749,11 +715,6 @@ impl DeletionScoreRequest<'_> {
                 self.policy.parent_folded_core_cols,
             ),
         }
-    }
-
-    fn score_boltzmann_with_view(&self, construct_col: ConstructColView<'_>) -> f32 {
-        self.score_boltzmann_with_view_detail(construct_col)
-            .penalty_bits
     }
 
     /// Evaluates one concrete deletion register `[r_start..=r_end]` including single-count
@@ -1232,133 +1193,6 @@ pub(super) fn score_insertion_run_boltzmann_with_3d(req: &InsertionScoreRequest<
     req.score_boltzmann_with_view(ConstructColView::Projected(req.construct_at_col))
 }
 
-/// Cohesive parameter bundle for 3D-only analytical deletion scoring (`INV-INDEL-7`).
-#[derive(Copy, Clone)]
-pub(super) struct Struct3dDeletionRequest<'a> {
-    pub(super) ref_residues: &'a [Residue],
-    pub(super) ref_to_atom: &'a [Option<usize>],
-    pub(super) sites: &'a [Indel3dAtomSite],
-    pub(super) buried_core_atom_mask: Option<&'a [bool]>,
-    pub(super) start_r: usize,
-    pub(super) end_r_exclusive: usize,
-    pub(super) env_bounds: Span0<Construct>,
-    pub(super) parent_folded_core_span: Option<Span0<Construct>>,
-}
-
-/// Scores a single deletion run `[start_r..end_r_exclusive)` in 3D-only mode (`r_MSA = 0`).
-#[must_use]
-pub(super) fn score_struct3d_deletion_run(
-    req: &Struct3dDeletionRequest<'_>,
-) -> Struct3dDeletionScore {
-    if req.start_r >= req.end_r_exclusive
-        || req.end_r_exclusive > req.ref_residues.len()
-        || !(req.start_r..req.end_r_exclusive)
-            .any(|r| req.ref_to_atom.get(r).copied().flatten().is_some())
-    {
-        return Struct3dDeletionScore::default();
-    }
-    let ctx = Indel3dContext {
-        sites: req.sites,
-        col_to_atom: req.ref_to_atom,
-        msa_context: MsaFusionContext::ZERO,
-    };
-    let r_start = req.start_r;
-    let r_end = req.end_r_exclusive - 1;
-    let mut core_deleted = 0usize;
-    let mut w_fallback_max = 0.0_f32;
-    let mut p_ss_sum = 0.0_f32;
-    let mut p_ss_min = 0.0_f32;
-    let mut body_sum = 0.0_f32;
-
-    for r in r_start..=r_end {
-        let atom_opt = req.ref_to_atom.get(r).copied().flatten();
-        if let Some(a_idx) = atom_opt
-            && req
-                .buried_core_atom_mask
-                .and_then(|m| m.get(a_idx).copied())
-                .unwrap_or(false)
-        {
-            core_deleted += 1;
-        }
-        let site_opt = ctx.site_at_col(r);
-        let w_fb = if site_opt.is_some() {
-            INDEL_MSA_WEIGHT_FLOOR
-        } else {
-            1.0
-        };
-        w_fallback_max = w_fallback_max.max(w_fb);
-        body_sum += w_fb * INDEL_3D_COIL_EXTEND_BITS;
-
-        if let Some(site) = site_opt {
-            let c_3d = site.reliability.confidence.confidence_factor();
-            let w_3d = indel_3d_fusion_weight(c_3d, 0.0);
-            if w_3d > 0.0 {
-                let p_ss = w_3d * site.ss_class.deletion_penalty_bits();
-                p_ss_sum += p_ss;
-                if p_ss < p_ss_min {
-                    p_ss_min = p_ss;
-                }
-                let beta = site.reliability.burial_fraction();
-                let vol = normalized_residue_volume(req.ref_residues[r]);
-                let info_scale = site_3d_info_attenuation(site, MsaFusionContext::ZERO, beta);
-                let s3d_bits = site.struct3d_info_bits().unwrap_or(0.0);
-                let e_cav_s3d = -(INDEL_3D_DEL_CAVITY_BITS * (beta * beta) * vol
-                    + INDEL_3D_DEL_STRUCT3D_INFO_WEIGHT * info_scale * s3d_bits);
-                body_sum += w_3d * e_cav_s3d;
-            }
-        }
-    }
-
-    let ss_del = p_ss_min + INDEL_3D_SS_DEL_EXTEND_FACTOR * (p_ss_sum - p_ss_min);
-    let fb_open = w_fallback_max * INDEL_3D_GAP_OPEN_BITS;
-    let bridge = compute_deletion_bridge_3d(r_start, r_end, req.env_bounds, ctx);
-    let w_3d_bridge = indel_3d_fusion_weight(bridge.confidence, 0.0);
-    let raw = (ss_del + fb_open + body_sum + w_3d_bridge * bridge.closure_bits).min(0.0);
-
-    let penalty_bits = if core_deleted == 0 {
-        apply_terminal_idr_policy(
-            raw,
-            r_start,
-            r_end,
-            req.env_bounds,
-            req.parent_folded_core_span,
-        )
-        .penalty_bits
-    } else {
-        raw
-    };
-    Struct3dDeletionScore {
-        penalty_bits,
-        core_deleted,
-    }
-}
-
-/// Scores a single internal insertion in 3D-only mode (`r_MSA = 0`).
-#[must_use]
-pub(super) fn score_struct3d_insertion_run(
-    left_r: usize,
-    right_r: usize,
-    ins_slice: &[Residue],
-    ref_to_atom: &[Option<usize>],
-    sites: &[Indel3dAtomSite],
-) -> f32 {
-    if ins_slice.is_empty() {
-        return 0.0;
-    }
-    let ctx = Indel3dContext {
-        sites,
-        col_to_atom: ref_to_atom,
-        msa_context: MsaFusionContext::ZERO,
-    };
-    let fb = INDEL_3D_GAP_OPEN_BITS + INDEL_3D_COIL_EXTEND_BITS * (ins_slice.len() as f32);
-    let junc = score_un_damped_insertion_3d(left_r, right_r, ins_slice, ins_slice.len(), 0, ctx);
-    if !junc.mapped {
-        return fb;
-    }
-    let w_3d = indel_3d_fusion_weight(junc.confidence, 0.0);
-    (INDEL_MSA_WEIGHT_FLOOR * fb + w_3d * junc.energy_bits).min(0.0)
-}
-
 /// Borrowed window-scoped 3D structural geometry for zero-allocation analytical indel edit
 /// scoring (`INV-VEP-INDEL-HYBRID-1`).
 #[derive(Copy, Clone, Debug)]
@@ -1367,106 +1201,6 @@ pub struct Indel3dBundle<'a> {
     pub sites: &'a [Indel3dAtomSite],
     /// Mapping from `0..wt_residues.len()` window residue index -> `Option<atom_idx0>` in `sites`.
     pub wt_to_atom: &'a [Option<usize>],
-}
-
-#[inline]
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Effective depth mapped cleanly into finite f32 for MsaFusionContext::reliability()"
-)]
-fn msa_context_from_reliability(r_msa: f64) -> MsaFusionContext {
-    if !r_msa.is_finite() || r_msa <= 0.0 {
-        return MsaFusionContext::ZERO;
-    }
-    let r = r_msa.clamp(0.0, 1.0);
-    if r >= 1.0 - 1e-6 {
-        return MsaFusionContext::new_sanitized(1e9_f32, 1.0);
-    }
-    let neff = (f64::from(ADAPTIVE_FUSION_NEFF_HALF_SAT) * r / (1.0 - r)) as f32;
-    MsaFusionContext::new_sanitized(neff, 1.0)
-}
-
-fn score_analytical_indel_with_msa(
-    wt_residues: &[Residue],
-    del_span: (usize, usize),
-    inserted_residues: &[Residue],
-    profiles: &[ColumnIndelProfile],
-    cov_bounds: (usize, usize),
-    r_msa: f64,
-    valid_3d: Option<&Indel3dBundle<'_>>,
-) -> f64 {
-    let (del_start, del_end) = del_span;
-    let (cov_start, cov_end) = cov_bounds;
-    let del_len = del_end - del_start;
-    let ins_len = inserted_residues.len();
-    let span_len = cov_end - cov_start;
-    let span_wt = &wt_residues[cov_start..cov_end];
-    let rel_del_start = del_start - cov_start;
-    let rel_del_end = del_end - cov_start;
-    let col_view = ConstructColView::SingleEdit {
-        wt_residues: span_wt,
-        del_start: rel_del_start,
-        del_end: rel_del_end,
-    };
-    let msa_context = msa_context_from_reliability(r_msa);
-    let indel_3d_ctx = valid_3d.map(|b| Indel3dContext {
-        sites: b.sites,
-        col_to_atom: &b.wt_to_atom[cov_start..cov_end],
-        msa_context,
-    });
-
-    let ins_span_opt =
-        (ins_len > 0 && del_start > cov_start && del_end < cov_end).then(|| IndelRunSpan {
-            left_col: rel_del_start - 1,
-            right_col: rel_del_end,
-            inserted_len: u16::try_from(ins_len).unwrap_or(u16::MAX),
-            ins_start_q0: 0,
-            after_construct_pos: None,
-        });
-    let ins_slice_spans: &[IndelRunSpan] = ins_span_opt.as_slice();
-
-    let mut total_bits = 0.0_f64;
-    if del_len > 0 {
-        let Some(env_bounds) = Span0::<CentroidCol>::from_half_open_usize(0, span_len) else {
-            return 0.0;
-        };
-        let rel_del_end_incl = rel_del_end - 1;
-        let del_req = DeletionScoreRequest {
-            profiles,
-            centroid_residues: span_wt,
-            parent_at_col: None,
-            construct_at_col: &[],
-            insertions: ins_slice_spans,
-            run_start: rel_del_start,
-            run_end: rel_del_end_incl,
-            scored_start: rel_del_start,
-            scored_end: rel_del_end_incl,
-            env_bounds,
-            active_self_glocal: false,
-            policy: BatchDeletionPolicy::default(),
-            indel_3d: indel_3d_ctx,
-        };
-        total_bits += f64::from(del_req.score_boltzmann_with_view(col_view));
-    }
-    if let Some(span) = ins_span_opt {
-        let ins_req = InsertionScoreRequest {
-            profiles,
-            centroid_residues: span_wt,
-            parent_at_col: None,
-            construct_at_col: &[],
-            construct_residues: inserted_residues,
-            all_insertions: ins_slice_spans,
-            span,
-            indel_3d: indel_3d_ctx,
-        };
-        total_bits += f64::from(ins_req.score_boltzmann_with_view(col_view));
-    }
-    if total_bits.is_finite() {
-        total_bits.min(0.0)
-    } else {
-        0.0
-    }
 }
 
 /// Scores pure 3D structural folding free energy (`<= 0.0` in exact `nats = ΔG / RT`) for an
@@ -1769,122 +1503,6 @@ pub fn score_pure_3d_indel_phys_nats(
     )
 }
 
-fn score_analytical_indel_3d_only(
-    wt_residues: &[Residue],
-    del_span: (usize, usize),
-    inserted_residues: &[Residue],
-    bundle: &Indel3dBundle<'_>,
-) -> f64 {
-    let l = wt_residues.len();
-    let (del_start, del_end) = del_span;
-    let del_len = del_end - del_start;
-    let ins_len = inserted_residues.len();
-    let mut total_bits = 0.0_f64;
-    if del_len > 0 {
-        let Some(env_bounds) = Span0::<Construct>::from_half_open_usize(0, l) else {
-            return 0.0;
-        };
-        let del_score = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: wt_residues,
-            ref_to_atom: bundle.wt_to_atom,
-            sites: bundle.sites,
-            buried_core_atom_mask: None,
-            start_r: del_start,
-            end_r_exclusive: del_end,
-            env_bounds,
-            parent_folded_core_span: None,
-        });
-        total_bits += f64::from(del_score.penalty_bits);
-    }
-    if ins_len > 0 && del_start > 0 && del_end < l {
-        let ins_bits = score_struct3d_insertion_run(
-            del_start - 1,
-            del_end,
-            inserted_residues,
-            bundle.wt_to_atom,
-            bundle.sites,
-        );
-        total_bits += f64::from(ins_bits);
-    }
-    if total_bits.is_finite() {
-        total_bits.min(0.0)
-    } else {
-        0.0
-    }
-}
-
-/// Zero-allocation, regime-exact analytical indel edit scorer returning log₂-odds in base-2 bits
-/// (`<= 0.0`, higher = more benign, `INV-VEP-INDEL-HYBRID-1`).
-///
-/// Dispatches strictly by available modalities and explicit window-frame MSA coverage bounds:
-/// - **Identity (`mut == wt`) or equal-length substitution (`del_len == ins_len`)**: returns `0.0`.
-/// - **Dual / MSA-only** (`msa_profiles = Some((profiles, cov_start, cov_end))` AND edit covered
-///   by `[cov_start..cov_end)`): rebases column coordinates onto `profiles` and delegates directly
-///   to canonical [`score_deletion_run_boltzmann_with_3d`] and/or
-///   [`score_insertion_run_boltzmann_with_3d`] (handling deletions, insertions, delins
-///   co-occurrence, terminal insertion boundaries, cavity volume, inserted steric/charge/breaker
-///   chemistry, and Boltzmann repeat-register marginalization identically to `Prod`).
-/// - **3D-only / Uncovered-MSA-flank fallback** (`msa_profiles = None` OR edit falls outside
-///   `[cov_start..cov_end)`, with `indel_3d = Some(bundle)`): delegates directly to canonical
-///   [`score_struct3d_deletion_run`] and/or [`score_struct3d_insertion_run`] without fabricating
-///   Dirichlet-prior MSA penalties on unaligned flanks.
-/// - **Zero analytical modality**: returns `0.0`.
-#[must_use]
-pub fn score_analytical_indel_edit_bits(
-    wt_residues: &[Residue],
-    del_span: (usize, usize),
-    inserted_residues: &[Residue],
-    msa_profiles: Option<(&[ColumnIndelProfile], usize, usize)>,
-    r_msa: f64,
-    indel_3d: Option<&Indel3dBundle<'_>>,
-) -> f64 {
-    let l = wt_residues.len();
-    let (del_start, del_end) = del_span;
-    if l == 0 || del_start > del_end || del_end > l {
-        return 0.0;
-    }
-    let del_len = del_end - del_start;
-    let ins_len = inserted_residues.len();
-    // Identity (0 == 0) and equal-length substitutions bypass analytical indel penalties completely.
-    if del_len == ins_len {
-        return 0.0;
-    }
-    // Pure terminal insertion (no internal flanking residues on both sides): matches Prod (`0.0`).
-    if del_len == 0 && (del_start == 0 || del_start == l) {
-        return 0.0;
-    }
-
-    let valid_3d = indel_3d.filter(|b| !b.sites.is_empty() && b.wt_to_atom.len() == l);
-    let valid_msa = msa_profiles.filter(|&(profiles, cov_start, cov_end)| {
-        cov_start < cov_end && cov_end <= l && profiles.len() == cov_end - cov_start
-    });
-
-    if let Some((profiles, cov_start, cov_end)) = valid_msa {
-        let msa_covers_edit = if del_len == 0 {
-            del_start > cov_start && del_start < cov_end
-        } else {
-            del_start >= cov_start && del_end <= cov_end
-        };
-        if msa_covers_edit {
-            return score_analytical_indel_with_msa(
-                wt_residues,
-                del_span,
-                inserted_residues,
-                profiles,
-                (cov_start, cov_end),
-                r_msa,
-                valid_3d,
-            );
-        }
-    }
-
-    // 3D-only or uncovered-MSA-flank fallback: delegate directly to canonical `score_struct3d_*`
-    // without fabricating Dirichlet-prior MSA penalties on unaligned flanks.
-    valid_3d.map_or(0.0, |bundle| {
-        score_analytical_indel_3d_only(wt_residues, del_span, inserted_residues, bundle)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1898,10 +1516,6 @@ mod tests {
 
     fn col_span(lo: usize, hi: usize) -> Span0<CentroidCol> {
         span0_from_inclusive(lo, hi).expect("valid centroid span")
-    }
-
-    fn con_span(lo: usize, hi: usize) -> Span0<Construct> {
-        span0_from_inclusive(lo, hi).expect("valid construct span")
     }
 
     fn uniform_profile(
@@ -2829,6 +2443,7 @@ mod tests {
     fn struct3d_only_indel_continuity_and_monotonicity() {
         let ref_seq = parse_seq("ACDEFGHIKL");
         let ref_to_atom: Vec<Option<usize>> = (0..10).map(Some).collect();
+        let alpha_one = vec![1.0_f32; 10];
         let sites: Vec<Indel3dAtomSite> = (0..10)
             .map(|i| {
                 let conf = if i == 4 {
@@ -2846,31 +2461,15 @@ mod tests {
                 )
             })
             .collect();
-        let p4 = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_seq,
-            ref_to_atom: &ref_to_atom,
+        let bundle = Indel3dBundle {
             sites: &sites,
-            buried_core_atom_mask: None,
-            start_r: 4,
-            end_r_exclusive: 5,
-            env_bounds: con_span(4, 4),
-            parent_folded_core_span: None,
-        })
-        .penalty_bits;
-        let p34 = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &ref_seq,
-            ref_to_atom: &ref_to_atom,
-            sites: &sites,
-            buried_core_atom_mask: None,
-            start_r: 3,
-            end_r_exclusive: 5,
-            env_bounds: con_span(3, 4),
-            parent_folded_core_span: None,
-        })
-        .penalty_bits;
+            wt_to_atom: &ref_to_atom,
+        };
+        let p4 = score_pure_3d_indel_phys_nats(&ref_seq, (4, 5), &[], &bundle, &alpha_one);
+        let p34 = score_pure_3d_indel_phys_nats(&ref_seq, (3, 5), &[], &bundle, &alpha_one);
         assert!(
             p4 < 0.0,
-            "modeled zero-conf disordered site must stay strictly negative: {p4}"
+            "modeled low-conf disordered site must stay strictly negative: {p4}"
         );
         assert!(
             p34 < p4 - 1.0,
@@ -2983,291 +2582,6 @@ mod tests {
             g_23 <= g_2 + 1e-6,
             "unmapped bridge inverted: g_23={g_23} > g_2={g_2}"
         );
-    }
-
-    fn build_synthetic_hoisted_profiles(wt: &[Residue]) -> Vec<ColumnIndelProfile> {
-        use crate::epistasis::indel_hmm::{
-            ColumnInsertionCounts, FlatMsaInsertionInput, hoist_column_indel_profiles_from_flat_msa,
-        };
-        let l = wt.len();
-        let n_rows = 24usize;
-        let mut flat_msa = Vec::with_capacity(n_rows * l);
-        for r in 0..n_rows {
-            for (c, &aa) in wt.iter().enumerate() {
-                if r > 0 && r % 4 == 0 && c == 2 {
-                    flat_msa.push(20);
-                } else {
-                    flat_msa.push(aa.as_u8());
-                }
-            }
-        }
-        let mut row_ins_offsets = vec![0u32; n_rows + 1];
-        let mut row_ins_events: Vec<(u16, u32)> = Vec::new();
-        let mut col_ins_counts = vec![ColumnInsertionCounts::default(); l];
-        for r in 0..n_rows {
-            if r > 0 && r % 3 == 0 {
-                row_ins_events.push((2, 2));
-                col_ins_counts[2].record_event(2);
-            }
-            row_ins_offsets[r + 1] = u32::try_from(row_ins_events.len()).unwrap_or(u32::MAX);
-        }
-        let prof_csr = hoist_column_indel_profiles_from_flat_msa(
-            wt,
-            &flat_msa,
-            n_rows,
-            FlatMsaInsertionInput::RowCsr {
-                row_ins_offsets: &row_ins_offsets,
-                row_ins_events: &row_ins_events,
-            },
-            18.0,
-        );
-        let prof_cnt = hoist_column_indel_profiles_from_flat_msa(
-            wt,
-            &flat_msa,
-            n_rows,
-            FlatMsaInsertionInput::ColumnCounts(&col_ins_counts),
-            18.0,
-        );
-        assert_eq!(prof_csr, prof_cnt);
-        assert_eq!(prof_csr.len(), l);
-        prof_csr
-    }
-
-    #[test]
-    fn analytical_indel_edit_identity_sub_bypass_and_zero_modality() {
-        let wt = parse_seq("ACDEFGHIKL");
-        let l = wt.len();
-        let prof = build_synthetic_hoisted_profiles(&wt);
-        let ord = SiteStructuralConfidence::ExperimentalOrdered;
-        let sites: Vec<Indel3dAtomSite> = (0..l)
-            .map(|i| {
-                make_site(
-                    (i as f32) * 3.8,
-                    0,
-                    IndelSsClass::HelixInterior,
-                    18,
-                    ord,
-                    OptionalUnitQ8::NONE,
-                )
-            })
-            .collect();
-        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
-        let bundle = Indel3dBundle {
-            sites: &sites,
-            wt_to_atom: &wt_to_atom,
-        };
-        let r_msa = f64::from(MsaFusionContext::new_sanitized(18.0, 1.0).reliability());
-
-        // Identity (mut == wt) -> exact 0.0.
-        assert_eq!(
-            score_analytical_indel_edit_bits(
-                &wt,
-                (3, 3),
-                &[],
-                Some((&prof, 0, l)),
-                r_msa,
-                Some(&bundle),
-            ),
-            0.0
-        );
-        // Equal-length substitution (del_len == ins_len > 0) -> exact 0.0 bypass.
-        assert_eq!(
-            score_analytical_indel_edit_bits(
-                &wt,
-                (3, 5),
-                &[Residue::A, Residue::V],
-                Some((&prof, 0, l)),
-                r_msa,
-                Some(&bundle),
-            ),
-            0.0
-        );
-        // Zero analytical modality -> exact 0.0.
-        assert_eq!(
-            score_analytical_indel_edit_bits(&wt, (4, 5), &[], None, 0.0, None),
-            0.0
-        );
-        // Pure terminal insertions -> exact 0.0.
-        for pos in [0usize, l] {
-            assert_eq!(
-                score_analytical_indel_edit_bits(
-                    &wt,
-                    (pos, pos),
-                    &[Residue::G],
-                    Some((&prof, 0, l)),
-                    r_msa,
-                    Some(&bundle),
-                ),
-                0.0
-            );
-        }
-    }
-
-    #[test]
-    fn analytical_indel_edit_regime_exact_dispatch_and_delins() {
-        let wt = parse_seq("ACDEFGHIKL");
-        let l = wt.len();
-        let prof = build_synthetic_hoisted_profiles(&wt);
-        let ord = SiteStructuralConfidence::ExperimentalOrdered;
-        let sites: Vec<Indel3dAtomSite> = (0..l)
-            .map(|i| {
-                make_site(
-                    (i as f32) * 3.8,
-                    0,
-                    IndelSsClass::HelixInterior,
-                    18,
-                    ord,
-                    OptionalUnitQ8::NONE,
-                )
-            })
-            .collect();
-        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
-        let bundle = Indel3dBundle {
-            sites: &sites,
-            wt_to_atom: &wt_to_atom,
-        };
-        let r_msa = f64::from(MsaFusionContext::new_sanitized(18.0, 1.0).reliability());
-
-        let s_msa =
-            score_analytical_indel_edit_bits(&wt, (5, 6), &[], Some((&prof, 0, l)), r_msa, None);
-        let s_dual = score_analytical_indel_edit_bits(
-            &wt,
-            (5, 6),
-            &[],
-            Some((&prof, 0, l)),
-            r_msa,
-            Some(&bundle),
-        );
-        let s_3d = score_analytical_indel_edit_bits(&wt, (5, 6), &[], None, 0.0, Some(&bundle));
-        assert!(s_msa < 0.0 && s_dual < 0.0 && s_3d < 0.0);
-
-        let expected_3d = score_struct3d_deletion_run(&Struct3dDeletionRequest {
-            ref_residues: &wt,
-            ref_to_atom: &wt_to_atom,
-            sites: &sites,
-            buried_core_atom_mask: None,
-            start_r: 5,
-            end_r_exclusive: 6,
-            env_bounds: con_span(0, l - 1),
-            parent_folded_core_span: None,
-        })
-        .penalty_bits;
-        assert!((s_3d - f64::from(expected_3d)).abs() < 1e-6);
-
-        let ins_3d =
-            score_analytical_indel_edit_bits(&wt, (5, 5), &[Residue::P], None, 0.0, Some(&bundle));
-        let expected_ins_3d =
-            score_struct3d_insertion_run(4, 5, &[Residue::P], &wt_to_atom, &sites);
-        assert!((ins_3d - f64::from(expected_ins_3d)).abs() < 1e-6);
-
-        let delins_dual = score_analytical_indel_edit_bits(
-            &wt,
-            (4, 6),
-            &[Residue::P],
-            Some((&prof, 0, l)),
-            r_msa,
-            Some(&bundle),
-        );
-        let del_only_dual = score_analytical_indel_edit_bits(
-            &wt,
-            (4, 6),
-            &[],
-            Some((&prof, 0, l)),
-            r_msa,
-            Some(&bundle),
-        );
-        assert!(delins_dual < del_only_dual);
-    }
-
-    #[test]
-    fn partial_span_msa_uncovered_flank_abstains_to_3d_only_and_rebases_covered_edits() {
-        let wt = parse_seq("ACDEFGHIKL");
-        let l = wt.len();
-        // Partial-span MSA covering ONLY columns [3..8) (length 5).
-        let partial_profiles = vec![uniform_profile(-4.2, -0.55, -1.4, 1.5); 5];
-        let ord = SiteStructuralConfidence::ExperimentalOrdered;
-        let sites: Vec<Indel3dAtomSite> = (0..l)
-            .map(|i| {
-                make_site(
-                    (i as f32) * 3.8,
-                    0,
-                    IndelSsClass::HelixInterior,
-                    16,
-                    ord,
-                    OptionalUnitQ8::NONE,
-                )
-            })
-            .collect();
-        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
-        let bundle = Indel3dBundle {
-            sites: &sites,
-            wt_to_atom: &wt_to_atom,
-        };
-
-        // 1. Deletion on uncovered N-flank [1..2) MUST abstain from MSA:
-        //    - With no 3D -> exact 0.0 (never fabricating Dirichlet-prior penalties!).
-        assert_eq!(
-            score_analytical_indel_edit_bits(
-                &wt,
-                (1, 2),
-                &[],
-                Some((&partial_profiles, 3, 8)),
-                0.7,
-                None,
-            ),
-            0.0
-        );
-        //    - With 3D -> exact 3D-only fallback matching `msa_profiles = None`.
-        let flank_with_partial_msa = score_analytical_indel_edit_bits(
-            &wt,
-            (1, 2),
-            &[],
-            Some((&partial_profiles, 3, 8)),
-            0.7,
-            Some(&bundle),
-        );
-        let flank_3d_only =
-            score_analytical_indel_edit_bits(&wt, (1, 2), &[], None, 0.0, Some(&bundle));
-        assert_eq!(flank_with_partial_msa.to_bits(), flank_3d_only.to_bits());
-        assert!(flank_with_partial_msa < 0.0);
-
-        // 2. Insertion straddling boundary `del_start = 3` (left flank col 2 uncovered) abstains to 3D-only.
-        let boundary_ins = score_analytical_indel_edit_bits(
-            &wt,
-            (3, 3),
-            &[Residue::G],
-            Some((&partial_profiles, 3, 8)),
-            0.7,
-            Some(&bundle),
-        );
-        let boundary_ins_3d =
-            score_analytical_indel_edit_bits(&wt, (3, 3), &[Residue::G], None, 0.0, Some(&bundle));
-        assert_eq!(boundary_ins.to_bits(), boundary_ins_3d.to_bits());
-
-        // 3. Covered deletion [5..6) rebases onto `partial_profiles[2]` identically to full-frame slice.
-        let rebased_cov = score_analytical_indel_edit_bits(
-            &wt,
-            (5, 6),
-            &[],
-            Some((&partial_profiles, 3, 8)),
-            0.7,
-            Some(&bundle),
-        );
-        let sub_wt = &wt[3..8];
-        let sub_w2a = &wt_to_atom[3..8];
-        let sub_bundle = Indel3dBundle {
-            sites: &sites,
-            wt_to_atom: sub_w2a,
-        };
-        let direct_sub = score_analytical_indel_edit_bits(
-            sub_wt,
-            (2, 3),
-            &[],
-            Some((&partial_profiles, 0, 5)),
-            0.7,
-            Some(&sub_bundle),
-        );
-        assert_eq!(rebased_cov.to_bits(), direct_sub.to_bits());
     }
 
     #[test]

@@ -802,13 +802,13 @@ fn write_dirty_crystal_p3d(
 }
 
 fn load_tiny_test_vep_model(dir: &std::path::Path) -> Arc<pvault_query::service::MappedPvvepModel> {
-    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
-    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec::default());
     let path = models_dir.join(pvault_query::service::CANONICAL_VEP_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep07");
-    Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("load pvvep07"))
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvvep08");
+    Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("load pvvep08"))
 }
 
 fn build_dirty_crystal_fixture(
