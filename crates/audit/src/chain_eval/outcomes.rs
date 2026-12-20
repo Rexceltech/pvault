@@ -1891,16 +1891,16 @@ impl SurfaceCysEval {
 /// Returns `true` iff inter-chain structural disulfide verification is biochemically applicable
 /// for a cysteine-bearing multimer chain lacking a shared 3D co-complex template
 /// (`INV-W3C-HYGIENE-TOTALITY-3`).
+///
+/// Reducing cytosolic compartments do not form structural inter-chain disulfide bridges;
+/// misconfigured secreted proteins under `Cytosolic` intent are handled by dedicated leader and
+/// compartment conflict checks rather than emitting spurious `SURFACE_3D_SKIPPED`.
 #[inline]
 #[must_use]
 pub(crate) const fn requires_interchain_disulfide_verification(
     intent: ConstructCompartmentIntent,
-    biology: super::biology::ChainBiologyClass,
 ) -> bool {
     !matches!(intent, ConstructCompartmentIntent::Cytosolic)
-        || biology.signal_peptide.cleavage_pos().is_some()
-        || !matches!(biology.ig_class, super::biology::IgBiologyClass::None)
-        || biology.compartment_flags.has_oxidizing_or_secretory_hint()
 }
 
 /// Minimum positive apo-backbone stabilization (`> +0.5`) required alongside an active conserved

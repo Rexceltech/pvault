@@ -1254,10 +1254,28 @@ pub struct SkippedCheckDto {
     pub code: AuditSkippedCode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_id: Option<u32>,
+    /// Sorted ascending, deduplicated 1-based chain IDs for identical skipped checks rolled up
+    /// across `>= 2` chains; omitted (`0 B`) on single-chain or complex-wide skips.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_ids: Vec<u32>,
     pub reason: String,
 }
 
 impl SkippedCheckDto {
+    /// Returns `true` iff this skipped check applies to 1-based `chain_id` (single-chain match,
+    /// grouped `chain_ids` membership, or complex-wide `chain_id: None && chain_ids.is_empty()`).
+    #[inline]
+    #[must_use]
+    pub fn affects_chain(&self, chain_id: u32) -> bool {
+        if self.chain_id == Some(chain_id) {
+            return true;
+        }
+        if !self.chain_ids.is_empty() {
+            return self.chain_ids.contains(&chain_id);
+        }
+        self.chain_id.is_none()
+    }
+
     /// Constructs a chain-scoped skipped-check abstention record.
     #[inline]
     #[must_use]
@@ -1265,6 +1283,27 @@ impl SkippedCheckDto {
         Self {
             code,
             chain_id: Some(chain_id),
+            chain_ids: Vec::new(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs a multi-chain grouped skipped-check abstention record with normalized
+    /// (non-zero, sorted ascending, deduplicated) 1-based `chain_ids`.
+    #[inline]
+    #[must_use]
+    pub fn for_chains(
+        mut chain_ids: Vec<u32>,
+        code: AuditSkippedCode,
+        reason: impl Into<String>,
+    ) -> Self {
+        chain_ids.retain(|&id| id > 0);
+        chain_ids.sort_unstable();
+        chain_ids.dedup();
+        Self {
+            code,
+            chain_id: None,
+            chain_ids,
             reason: reason.into(),
         }
     }
@@ -1276,6 +1315,7 @@ impl SkippedCheckDto {
         Self {
             code,
             chain_id: None,
+            chain_ids: Vec::new(),
             reason: reason.into(),
         }
     }
@@ -1451,17 +1491,14 @@ impl ConstructAuditReportDto {
     }
 
     /// Returns `true` iff `code` was skipped for 1-based `chain_id` (resolving homomer duplicates
-    /// to their canonical representative).
+    /// to their canonical representative and honoring grouped `chain_ids`).
     #[inline]
     #[must_use]
     pub fn has_chain_skipped_code(&self, chain_id: u32, code: AuditSkippedCode) -> bool {
         let rep_id = self.representative_chain_id(chain_id);
-        self.skipped.iter().any(|s| {
-            s.code == code
-                && (s.chain_id == Some(chain_id)
-                    || s.chain_id == Some(rep_id)
-                    || s.chain_id.is_none())
-        })
+        self.skipped
+            .iter()
+            .any(|s| s.code == code && (s.affects_chain(chain_id) || s.affects_chain(rep_id)))
     }
 }
 

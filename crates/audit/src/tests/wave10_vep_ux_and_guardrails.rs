@@ -195,11 +195,7 @@ proptest::proptest! {
         }
         for idx in skip_idxs {
             let code = AuditSkippedCode::ALL[idx];
-            rep.skipped.push(SkippedCheckDto {
-                code,
-                reason: "s".to_owned(),
-                chain_id: Some(1),
-            });
+            rep.skipped.push(SkippedCheckDto::for_chain(1, code, "s"));
         }
         let scope = if chain_count >= 2 {
             AuditScope::MultimerConstructFull
@@ -222,11 +218,9 @@ proptest::proptest! {
             rep.skipped_count >= rep.partial_checks + rep.not_evaluated_checks
         );
         let modalities: Vec<AuditCheckModality> = if chain_count >= 2 {
-            let mut m = AuditCheckModality::CORE_SEVEN.to_vec();
-            m.push(AuditCheckModality::QuaternaryAndAssembly);
-            m
+            AuditCheckModality::ALL.to_vec()
         } else {
-            AuditCheckModality::CORE_SEVEN.to_vec()
+            AuditCheckModality::CORE_EIGHT.to_vec()
         };
         for modality in modalities {
             let status = rep.audit_checks.get(modality);

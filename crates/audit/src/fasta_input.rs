@@ -2313,6 +2313,7 @@ pub(crate) fn sort_and_dedup_skipped_slice(skipped: &mut Vec<SkippedCheckDto>) {
     skipped.sort_by(|a, b| {
         a.chain_id
             .cmp(&b.chain_id)
+            .then_with(|| a.chain_ids.cmp(&b.chain_ids))
             .then_with(|| a.code.cmp(&b.code))
             .then_with(|| a.reason.cmp(&b.reason))
     });

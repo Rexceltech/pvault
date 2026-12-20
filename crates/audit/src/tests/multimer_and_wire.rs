@@ -4799,6 +4799,9 @@ fn wave3c_part3_hygiene_cytosolic_surface() {
         "cyto no skip",
     );
 
+    // Under `intent == Cytosolic`, noisy homolog secretory hints MUST NOT emit spurious
+    // inter-chain `SURFACE_3D_SKIPPED` (reducing compartments do not form inter-chain disulfides);
+    // under `intent == Secreted`, inter-chain `SURFACE_3D_SKIPPED` still fires.
     let sec_origin_bio = ChainBiologyClass {
         compartment_flags: crate::chain_eval::biology::CompartmentHintFlags::from_hint_strings(&[
             "Secreted".to_owned(),
@@ -4811,10 +4814,10 @@ fn wave3c_part3_hygiene_cytosolic_surface() {
         .surface_cys(eval_cyto)
         .stoichiometry(ComplexStoichiometryKind::Heteromer)
         .emit();
-    assert_has_code(
+    assert_no_code(
         &d_cyto_sec_origin,
         AuditSkippedCode::Surface3dSkipped,
-        "cyto secreted-origin still skipped",
+        "cyto noisy secreted hint must not emit inter-chain SURFACE_3D_SKIPPED",
     );
 
     let eval_sec = SurfaceCysEval::from_surface_audit_with_coverage(

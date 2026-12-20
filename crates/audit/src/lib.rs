@@ -3130,6 +3130,11 @@ fn finalize_diagnostics_and_assemble_report(
                 );
                 parts.raw_sink.emit_skipped_chain(
                     cid,
+                    AuditSkippedCode::BufferCheckSkipped,
+                    "Chain failed Stage-0 sequence validation; 1D isoelectric point and buffer solubility checks skipped.",
+                );
+                parts.raw_sink.emit_skipped_chain(
+                    cid,
                     AuditSkippedCode::EpistasisFitnessSkipped,
                     "Chain failed Stage-0 sequence validation; homology search and evolutionary fitness scoring skipped.",
                 );

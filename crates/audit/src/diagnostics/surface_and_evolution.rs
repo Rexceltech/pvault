@@ -419,7 +419,7 @@ fn append_multimer_interchain_disulfide_skipped(
     if interchain_disulfide_coverage == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
         && counts.disulfide_pairs_total == 0
         && counts.interchain_disulfide_cys == 0
-        && requires_interchain_disulfide_verification(slice.policy.intent, slice.biology)
+        && requires_interchain_disulfide_verification(slice.policy.intent)
     {
         out.emit_skipped_chain(
             chain.chain_id,
@@ -850,7 +850,7 @@ fn append_low_res_sidechain_surface_skipped(
         == InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
         && view.counts.disulfide_pairs_total == 0
         && view.counts.interchain_disulfide_cys == 0
-        && requires_interchain_disulfide_verification(slice.policy.intent, slice.biology)
+        && requires_interchain_disulfide_verification(slice.policy.intent)
     {
         "; inter-chain 3D disulfides also unverified (multimer partner chains lack a shared 3D co-complex template)"
     } else {

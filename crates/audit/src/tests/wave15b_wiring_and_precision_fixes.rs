@@ -252,7 +252,7 @@ fn make_req2_scored_outcome(
 
 /// Req 2 (`INV-W15B-ACTIVE-SITE-CONFLICT-PARITY-2`):
 /// Explicit-anchor `ActiveSiteDisruption` (deleterious verdict) emits `AuditConflictCode::ActiveSiteDisruption`
-/// (`variant_biophysics = "conflict"`) without double-emitting `EvolutionaryFitnessDestabilizing`.
+/// (`mutational_fitness = "conflict"`) without double-emitting `EvolutionaryFitnessDestabilizing`.
 #[test]
 fn wave15b_req2_active_site_disruption_conflict_parity() {
     let seq_res = parse_res(TEM1_MATURE_263);
@@ -290,7 +290,7 @@ fn wave15b_req2_active_site_disruption_conflict_parity() {
     assert!(skipped.is_empty());
     assert_eq!(
         conflict_ledger_modality(AuditConflictCode::ActiveSiteDisruption),
-        AuditCheckModality::VariantBiophysics
+        AuditCheckModality::MutationalFitness
     );
 
     let mut report = ConstructAuditReportDto {
@@ -312,7 +312,7 @@ fn wave15b_req2_active_site_disruption_conflict_parity() {
     );
     assert_eq!(report.detected_conflicts, 1);
     assert_eq!(
-        report.audit_checks.variant_biophysics,
+        report.audit_checks.mutational_fitness,
         AuditCheckStatus::Conflict
     );
     assert_ne!(

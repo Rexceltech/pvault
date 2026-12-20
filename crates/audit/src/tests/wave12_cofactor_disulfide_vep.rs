@@ -366,7 +366,7 @@ fn wave15a_explicit_fitness_guard_abstains_unconditionally_when_unanchored() {
 #[test]
 fn wave12_batch_fitness_only_ledger_reflects_deleterious_variants_and_cluster_mismatch_clears_id() {
     let seq = test_seq(120);
-    // 1. Batch fitness ledger with deleterious row -> variant_biophysics = Observation +
+    // 1. Batch fitness ledger with deleterious row -> mutational_fitness = Observation +
     //    BATCH_DELETERIOUS_VARIANTS_SUMMARY.
     let mut rep = ConstructAuditReportDto::default();
     let mut ch = make_minimal_chain_dto(&seq);
@@ -395,7 +395,7 @@ fn wave12_batch_fitness_only_ledger_reflects_deleterious_variants_and_cluster_mi
         "Deleterious batch_fitness_only leaderboard must emit BATCH_DELETERIOUS_VARIANTS_SUMMARY"
     );
     assert_eq!(
-        rep.audit_checks.variant_biophysics,
+        rep.audit_checks.mutational_fitness,
         AuditCheckStatus::Observation
     );
 
@@ -424,7 +424,7 @@ fn wave12_batch_fitness_only_ledger_reflects_deleterious_variants_and_cluster_mi
             .any(|o| o.code == AuditObservationCode::BatchDeleteriousVariantsSummary)
     );
     assert_eq!(
-        neutral_rep.audit_checks.variant_biophysics,
+        neutral_rep.audit_checks.mutational_fitness,
         AuditCheckStatus::NoModeledFlags
     );
 

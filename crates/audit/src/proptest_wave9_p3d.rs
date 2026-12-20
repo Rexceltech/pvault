@@ -524,7 +524,8 @@ fn wave9_r1_mixed_multimer_short_circuited_chain_downgrades_all_downstream_modal
         crate::audit_ledger::AuditCheckModality::TopologyAndFold,
         crate::audit_ledger::AuditCheckModality::DisulfidesAndSurface3d,
         crate::audit_ledger::AuditCheckModality::CofactorsAndMetals,
-        crate::audit_ledger::AuditCheckModality::VariantBiophysics,
+        crate::audit_ledger::AuditCheckModality::BufferAndPi,
+        crate::audit_ledger::AuditCheckModality::MutationalFitness,
         crate::audit_ledger::AuditCheckModality::QuaternaryAndAssembly,
     ] {
         let status = rep

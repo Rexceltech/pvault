@@ -313,7 +313,7 @@ fn append_endogenous_protease_liability_diagnostics(
 }
 
 /// Consolidates all non-elevated `chains[i].liability_motifs` into a single compact
-/// `SEQUENCE_LIABILITY_MOTIF_DETECTED` observation mapped to `variant_biophysics`
+/// `SEQUENCE_LIABILITY_MOTIF_DETECTED` observation mapped to `mutational_fitness`
 /// (`INV-W14B-LEDGER-AND-SURFACE-PARITY-7`, `INV-5.1` wire budget).
 fn append_sequence_liability_motif_observation(
     chain: &ChainViabilityDto,

@@ -870,7 +870,7 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
         crate::audit_ledger::observation_ledger_modality(
             AuditObservationCode::SequenceLiabilityMotifDetected
         ),
-        crate::audit_ledger::AuditCheckModality::VariantBiophysics
+        crate::audit_ledger::AuditCheckModality::MutationalFitness
     );
 }
 

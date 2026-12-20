@@ -414,8 +414,16 @@ fn finding_affects_chain_json(finding: &Value, chain_id: u32) -> bool {
 }
 
 fn skipped_affects_chain_json(skipped: &Value, chain_id: u32) -> bool {
-    let cid = skipped.get("chain_id").and_then(Value::as_u64);
-    cid.is_none() || cid == Some(u64::from(chain_id))
+    let target = u64::from(chain_id);
+    if let Some(cid) = skipped.get("chain_id").and_then(Value::as_u64) {
+        return cid == target;
+    }
+    if let Some(arr) = skipped.get("chain_ids").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        return arr.iter().any(|v| v.as_u64() == Some(target));
+    }
+    true
 }
 
 fn read_audit_chain_view(
@@ -1828,7 +1836,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "tier1_exact": "Strictly reduced sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Bjellqvist pI/charge, all Cys titratable; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
             "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb info only, no SSBOND/PTM; Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB exact 100% ID (0 mismatches/gaps/ambig), >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
             "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Section-6 bits.",
-            "epistemic_ledger": "audit_scope + audit_checks (7 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
+            "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
@@ -2617,6 +2625,21 @@ mod tests {
             )
             .is_err()
         );
+
+        // Grouped skipped[] row with chain_ids: [1, 3] matches chains 1 & 3, excludes chain 2.
+        let grouped = json!({
+            "code": "COFACTOR_CHECK_SKIPPED",
+            "chain_ids": [1, 3],
+            "reason": "Chains #1, #3: apo template."
+        });
+        assert!(skipped_affects_chain_json(&grouped, 1));
+        assert!(!skipped_affects_chain_json(&grouped, 2));
+        assert!(skipped_affects_chain_json(&grouped, 3));
+        let complex_wide = json!({
+            "code": "HOST_COMPATIBILITY_SKIPPED",
+            "reason": "host omitted."
+        });
+        assert!(skipped_affects_chain_json(&complex_wide, 2));
     }
 
     #[test]

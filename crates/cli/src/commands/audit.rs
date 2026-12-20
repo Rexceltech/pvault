@@ -711,14 +711,15 @@ fn append_audit_header_and_ledger_text(
         .map_or_else(String::new, |q| format!(", quaternary={}", q.as_str()));
     let _ = writeln!(
         out,
-        "  Audit Checks: input={}, leader_host={}, cleavage={}, topology={}, surface_3d={}, cofactors={}, variant={}{quaternary_suffix}",
+        "  Audit Checks: input={}, leader_host={}, cleavage={}, topology={}, surface_3d={}, cofactors={}, buffer_pi={}, fitness={}{quaternary_suffix}",
         chk.input_and_translation.as_str(),
         chk.leader_and_host.as_str(),
         chk.cleavage_and_proteases.as_str(),
         chk.topology_and_fold.as_str(),
         chk.disulfides_and_surface_3d.as_str(),
         chk.cofactors_and_metals.as_str(),
-        chk.variant_biophysics.as_str(),
+        chk.buffer_and_pi.as_str(),
+        chk.mutational_fitness.as_str(),
     );
     if !report.template_caveats.is_empty() {
         let caveats: Vec<&str> = report.template_caveats.iter().map(|c| c.as_str()).collect();

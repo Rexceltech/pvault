@@ -851,17 +851,22 @@ fn wave9c_multimer_ledger_bijection() {
     assert_coherent(&multimer_rep, "wave9c_multimer_buffer_mismatch");
     assert_eq!(multimer_rep.audit_scope, AuditScope::MultimerConstructFull);
     assert_eq!(
-        multimer_rep.audit_checks.quaternary_and_assembly,
-        Some(AuditCheckStatus::Observation)
+        multimer_rep.audit_checks.buffer_and_pi,
+        AuditCheckStatus::Observation
     );
     assert_eq!(
-        multimer_rep.audit_checks.variant_biophysics,
+        multimer_rep.audit_checks.mutational_fitness,
         AuditCheckStatus::NoModeledFlags
     );
+    assert_eq!(
+        multimer_rep.audit_checks.quaternary_and_assembly,
+        Some(AuditCheckStatus::NoModeledFlags)
+    );
     let multimer_json = serde_json::to_value(multimer_rep.audit_checks).expect("multimer json");
+    assert_eq!(multimer_json["buffer_and_pi"].as_str(), Some("observation"));
     assert_eq!(
         multimer_json["quaternary_and_assembly"].as_str(),
-        Some("observation")
+        Some("no_modeled_flags")
     );
 
     // Homomer skip on multimer rolls into `quaternary_and_assembly = Partial` and `unchecked_modalities`.
@@ -1080,4 +1085,146 @@ fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
     let asm_nan_val = serde_json::to_value(&asm_nan).expect("serialize non-finite asm");
     assert!(asm_nan_val["resolution_angstroms"].is_null());
     assert!(asm_nan_val["max_tm_score"].is_null());
+}
+
+#[test]
+fn commit2_cytosolic_disulfide_scope_cut_and_aborted_buffer_check_skipped() {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditCheckStatus, AuditScope, EpistemicLedgerContext,
+        finalize_epistemic_ledger,
+    };
+    use crate::chain_eval::requires_interchain_disulfide_verification;
+    use crate::dto::ConstructAuditReportDto;
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    assert!(!requires_interchain_disulfide_verification(
+        ConstructCompartmentIntent::Cytosolic
+    ));
+    assert!(requires_interchain_disulfide_verification(
+        ConstructCompartmentIntent::Secreted
+    ));
+    assert!(requires_interchain_disulfide_verification(
+        ConstructCompartmentIntent::Membrane
+    ));
+
+    // AbortedAmbiguousInput emits BUFFER_CHECK_SKIPPED so buffer_and_pi == NotEvaluated.
+    let mut aborted = ConstructAuditReportDto::default();
+    finalize_epistemic_ledger(
+        &mut aborted,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::AbortedAmbiguousInput,
+            valid_1d_chain_count: 0,
+            any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
+        },
+    );
+    assert_coherent(&aborted, "commit2_aborted_buffer_check_skipped");
+    assert_eq!(
+        aborted.audit_checks.buffer_and_pi,
+        AuditCheckStatus::NotEvaluated
+    );
+    assert!(aborted.has_skipped_code(AuditSkippedCode::BufferCheckSkipped));
+}
+
+#[test]
+fn commit2_grouped_skipped_rollup_and_orthogonal_ledger_split() {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditCheckModality, AuditCheckStatus, AuditScope,
+        EpistemicLedgerContext, finalize_epistemic_ledger,
+    };
+    use crate::dto::{AuditObservationDto, ConstructAuditReportDto, SkippedCheckDto};
+
+    let seq = parse_res(
+        "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGADEFGHIKLMNPQRSTVWY",
+    );
+    let mut rep = ConstructAuditReportDto::default();
+    for cid in 1..=6u32 {
+        let mut ch = make_minimal_chain_dto(&seq);
+        ch.chain_id = cid;
+        rep.chains.push(ch);
+        rep.skipped.push(SkippedCheckDto::for_chain(
+            cid,
+            AuditSkippedCode::EpistasisFitnessSkipped,
+            "Mutational ΔE fitness scoring abstained: unanchored.",
+        ));
+    }
+    for cid in [1u32, 2, 3] {
+        rep.skipped.push(SkippedCheckDto::for_chain(
+            cid,
+            AuditSkippedCode::CofactorCheckSkipped,
+            "Apo template: holo cofactor check skipped.",
+        ));
+    }
+    rep.skipped.push(SkippedCheckDto::for_chain(
+        5,
+        AuditSkippedCode::Surface3dSkipped,
+        "No 3D template resolved for chain.",
+    ));
+    rep.observations.push(AuditObservationDto::for_chain(
+        1,
+        Vec::new(),
+        AuditObservationCode::IsoelectricCrashPh74,
+        "pI 7.35 near pH 7.40.".to_owned(),
+    ));
+
+    let ctx = EpistemicLedgerContext {
+        scope: AuditScope::MultimerConstructFull,
+        valid_1d_chain_count: 6,
+        any_experimental_cofactor_authority: false,
+        apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
+    };
+    finalize_epistemic_ledger(&mut rep, Vec::new(), ctx);
+    assert_coherent(&rep, "commit2_grouped_skipped_round1");
+
+    assert_eq!(
+        rep.audit_checks.buffer_and_pi,
+        AuditCheckStatus::Observation
+    );
+    assert_eq!(
+        rep.audit_checks.mutational_fitness,
+        AuditCheckStatus::NotEvaluated
+    );
+    assert_eq!(
+        rep.audit_checks.get(AuditCheckModality::BufferAndPi),
+        Some(AuditCheckStatus::Observation)
+    );
+    assert_eq!(
+        rep.audit_checks.get(AuditCheckModality::MutationalFitness),
+        Some(AuditCheckStatus::NotEvaluated)
+    );
+    assert_eq!(rep.skipped.len(), 3, "skipped: {:?}", rep.skipped);
+    assert_eq!(rep.skipped_count, 3);
+
+    let epi = rep
+        .skipped
+        .iter()
+        .find(|s| s.code == AuditSkippedCode::EpistasisFitnessSkipped)
+        .expect("grouped epistasis skip");
+    assert_eq!(epi.chain_id, None);
+    assert_eq!(epi.chain_ids, vec![1, 2, 3, 4, 5, 6]);
+    assert!(epi.reason.starts_with("All 6 unique chains: "));
+
+    let cof = rep
+        .skipped
+        .iter()
+        .find(|s| s.code == AuditSkippedCode::CofactorCheckSkipped)
+        .expect("grouped cofactor skip");
+    assert_eq!(cof.chain_id, None);
+    assert_eq!(cof.chain_ids, vec![1, 2, 3]);
+    assert!(cof.reason.starts_with("Chains #1, #2, #3: "));
+    assert!(rep.has_chain_skipped_code(2, AuditSkippedCode::CofactorCheckSkipped));
+    assert!(!rep.has_chain_skipped_code(4, AuditSkippedCode::CofactorCheckSkipped));
+
+    let surf = rep
+        .skipped
+        .iter()
+        .find(|s| s.code == AuditSkippedCode::Surface3dSkipped)
+        .expect("single-chain surface skip");
+    assert_eq!(surf.chain_id, Some(5));
+    assert!(surf.chain_ids.is_empty());
+
+    let snapshot = rep.skipped.clone();
+    finalize_epistemic_ledger(&mut rep, Vec::new(), ctx);
+    assert_eq!(rep.skipped, snapshot);
 }

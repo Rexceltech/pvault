@@ -2,7 +2,7 @@
 //! (`pvault_audit::audit_ledger`, `INV-W9-LEDGER-DERIVED-1`, `INV-W9-SKIPPED-BIJECTION-2`,
 //! `INV-W9C-MULTIMER-LEDGER-2`, `INV-W9C-TEMPLATE-CAVEATS-SSOT-3`).
 //!
-//! Computes `audit_scope`, the 7-key (+ optional `quaternary_and_assembly` on multimers)
+//! Computes `audit_scope`, the 8-key (+ optional `quaternary_and_assembly` on multimers)
 //! `audit_checks` ledger, `template_caveats`, `detected_conflicts`, `partial_checks`, and
 //! `not_evaluated_checks` in one deterministic post-assembly pass across every report exit path
 //! (normal, multimer, batch, 1D-only, empty, short-circuit).
@@ -54,7 +54,7 @@ impl AuditScope {
     }
 }
 
-/// Closed 1-byte enumeration of the 7 always-present modalities plus optional multimer
+/// Closed 1-byte enumeration of the 8 always-present modalities plus optional multimer
 /// `QuaternaryAndAssembly` in [`AuditChecksLedgerDto`].
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -68,32 +68,35 @@ pub enum AuditCheckModality {
     #[serde(rename = "disulfides_and_surface_3d")]
     DisulfidesAndSurface3d = 5,
     CofactorsAndMetals = 6,
-    VariantBiophysics = 7,
-    QuaternaryAndAssembly = 8,
+    BufferAndPi = 7,
+    MutationalFitness = 8,
+    QuaternaryAndAssembly = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<AuditCheckModality>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<AuditCheckModality>>() == 1);
 
 impl AuditCheckModality {
-    pub const CORE_SEVEN: [Self; 7] = [
+    pub const CORE_EIGHT: [Self; 8] = [
         Self::InputAndTranslation,
         Self::LeaderAndHost,
         Self::CleavageAndProteases,
         Self::TopologyAndFold,
         Self::DisulfidesAndSurface3d,
         Self::CofactorsAndMetals,
-        Self::VariantBiophysics,
+        Self::BufferAndPi,
+        Self::MutationalFitness,
     ];
 
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::InputAndTranslation,
         Self::LeaderAndHost,
         Self::CleavageAndProteases,
         Self::TopologyAndFold,
         Self::DisulfidesAndSurface3d,
         Self::CofactorsAndMetals,
-        Self::VariantBiophysics,
+        Self::BufferAndPi,
+        Self::MutationalFitness,
         Self::QuaternaryAndAssembly,
     ];
 
@@ -107,7 +110,8 @@ impl AuditCheckModality {
             Self::TopologyAndFold => "topology_and_fold",
             Self::DisulfidesAndSurface3d => "disulfides_and_surface_3d",
             Self::CofactorsAndMetals => "cofactors_and_metals",
-            Self::VariantBiophysics => "variant_biophysics",
+            Self::BufferAndPi => "buffer_and_pi",
+            Self::MutationalFitness => "mutational_fitness",
             Self::QuaternaryAndAssembly => "quaternary_and_assembly",
         }
     }
@@ -159,7 +163,7 @@ impl AuditCheckStatus {
     }
 }
 
-/// Epistemic check ledger: 7 always-present core keys + optional `quaternary_and_assembly` on
+/// Epistemic check ledger: 8 always-present core keys + optional `quaternary_and_assembly` on
 /// multimers (`chains.len() >= 2`, omitted on monomers; `INV-W9-LEDGER-DERIVED-1`,
 /// `INV-W9C-MULTIMER-LEDGER-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,12 +175,13 @@ pub struct AuditChecksLedgerDto {
     pub topology_and_fold: AuditCheckStatus,
     pub disulfides_and_surface_3d: AuditCheckStatus,
     pub cofactors_and_metals: AuditCheckStatus,
-    pub variant_biophysics: AuditCheckStatus,
+    pub buffer_and_pi: AuditCheckStatus,
+    pub mutational_fitness: AuditCheckStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quaternary_and_assembly: Option<AuditCheckStatus>,
 }
 
-const _: () = assert!(core::mem::size_of::<AuditChecksLedgerDto>() == 8);
+const _: () = assert!(core::mem::size_of::<AuditChecksLedgerDto>() == 9);
 
 impl AuditChecksLedgerDto {
     #[inline]
@@ -189,7 +194,8 @@ impl AuditChecksLedgerDto {
             AuditCheckModality::TopologyAndFold => Some(self.topology_and_fold),
             AuditCheckModality::DisulfidesAndSurface3d => Some(self.disulfides_and_surface_3d),
             AuditCheckModality::CofactorsAndMetals => Some(self.cofactors_and_metals),
-            AuditCheckModality::VariantBiophysics => Some(self.variant_biophysics),
+            AuditCheckModality::BufferAndPi => Some(self.buffer_and_pi),
+            AuditCheckModality::MutationalFitness => Some(self.mutational_fitness),
             AuditCheckModality::QuaternaryAndAssembly => self.quaternary_and_assembly,
         }
     }
@@ -203,7 +209,8 @@ impl AuditChecksLedgerDto {
             AuditCheckModality::TopologyAndFold => self.topology_and_fold = status,
             AuditCheckModality::DisulfidesAndSurface3d => self.disulfides_and_surface_3d = status,
             AuditCheckModality::CofactorsAndMetals => self.cofactors_and_metals = status,
-            AuditCheckModality::VariantBiophysics => self.variant_biophysics = status,
+            AuditCheckModality::BufferAndPi => self.buffer_and_pi = status,
+            AuditCheckModality::MutationalFitness => self.mutational_fitness = status,
             AuditCheckModality::QuaternaryAndAssembly => {
                 self.quaternary_and_assembly = Some(status);
             }
@@ -319,7 +326,7 @@ pub(crate) const fn conflict_ledger_modality(code: AuditConflictCode) -> AuditCh
 
         C::ExcisedMetalOrCatalyticSite => M::CofactorsAndMetals,
 
-        C::ActiveSiteDisruption => M::VariantBiophysics,
+        C::ActiveSiteDisruption => M::MutationalFitness,
 
         C::MultimerCompartmentConflict => M::QuaternaryAndAssembly,
     }
@@ -369,21 +376,20 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::CofactorSupplementationHint
         | O::FeSClusterO2LabileWarn => M::CofactorsAndMetals,
 
+        O::ComplexBufferPhMismatch | O::IsoelectricCrashPh74 => M::BufferAndPi,
+
         O::BatchDeleteriousVariantsSummary
         | O::BatchHeterogeneousFamiliesWarn
         | O::ClusterHomologyMismatch
         | O::DmsWindowUnaligned
         | O::EvolutionaryFitnessDestabilizing
-        | O::IsoelectricCrashPh74
         | O::ParentHomologyMismatch
         | O::SequenceLiabilityMotifDetected
         | O::StabilityFunctionTradeoff
         | O::UnauditedUnalignedSegment
-        | O::WhereFilterEmpty => M::VariantBiophysics,
+        | O::WhereFilterEmpty => M::MutationalFitness,
 
-        O::ComplexBufferPhMismatch
-        | O::MultimerZeroPairedSpecies
-        | O::ParalogousSubunitCompetition => M::QuaternaryAndAssembly,
+        O::MultimerZeroPairedSpecies | O::ParalogousSubunitCompetition => M::QuaternaryAndAssembly,
     }
 }
 
@@ -403,13 +409,14 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
         }
         S::Surface3dSkipped | S::TemplateCaveatSkipped => M::DisulfidesAndSurface3d,
         S::CofactorCheckSkipped => M::CofactorsAndMetals,
+        S::BufferCheckSkipped => M::BufferAndPi,
         S::BatchRankingSkipped
         | S::DmsSkipped
         | S::EpistasisFitnessSkipped
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped
         | S::VepDisabledByFlagSkipped
-        | S::VepLengthLimitSkipped => M::VariantBiophysics,
+        | S::VepLengthLimitSkipped => M::MutationalFitness,
         S::HomomerCoevolutionSkipped | S::MultimerPairingSkipped => M::QuaternaryAndAssembly,
     }
 }
@@ -511,6 +518,11 @@ fn ensure_aborted_downstream_skips(skipped: &mut Vec<SkippedCheckDto>) {
         skipped,
         AuditSkippedCode::CofactorCheckSkipped,
         "Construct input aborted during Stage-0 validation; 3D holo cofactor and metal coordination checks skipped.",
+    );
+    ensure_skipped_present(
+        skipped,
+        AuditSkippedCode::BufferCheckSkipped,
+        "Construct input aborted during Stage-0 validation; 1D isoelectric point and buffer solubility checks skipped.",
     );
     ensure_skipped_present(
         skipped,
@@ -652,7 +664,7 @@ fn ensure_template_caveat_skips(
     }
 }
 
-fn resolve_variant_biophysics_skipped_status(report: &ConstructAuditReportDto) -> AuditCheckStatus {
+fn resolve_mutational_fitness_skipped_status(report: &ConstructAuditReportDto) -> AuditCheckStatus {
     use AuditCheckModality as M;
     use AuditCheckStatus as St;
     use AuditSkippedCode as S;
@@ -668,7 +680,7 @@ fn resolve_variant_biophysics_skipped_status(report: &ConstructAuditReportDto) -
     let is_partial = report
         .skipped
         .iter()
-        .filter(|s| skipped_ledger_modality(s.code) == M::VariantBiophysics)
+        .filter(|s| skipped_ledger_modality(s.code) == M::MutationalFitness)
         .any(|s| match s.code {
             S::ParentMutationsOutsideScoredDomainSkipped => true,
             S::VepLengthLimitSkipped | S::VepDisabledByFlagSkipped => {
@@ -712,7 +724,7 @@ fn resolve_skipped_modality_status(
                 St::Partial
             }
         }
-        M::CleavageAndProteases | M::TopologyAndFold => {
+        M::CleavageAndProteases | M::TopologyAndFold | M::BufferAndPi => {
             if has_any_valid_1d {
                 St::Partial
             } else {
@@ -736,7 +748,7 @@ fn resolve_skipped_modality_status(
                 St::NotEvaluated
             }
         }
-        M::VariantBiophysics => resolve_variant_biophysics_skipped_status(report),
+        M::MutationalFitness => resolve_mutational_fitness_skipped_status(report),
         M::QuaternaryAndAssembly => {
             if ctx.valid_1d_chain_count >= 2 {
                 St::Partial
@@ -745,6 +757,72 @@ fn resolve_skipped_modality_status(
             }
         }
     }
+}
+
+fn format_grouped_skipped_chain_prefix(chain_ids: &[u32], all_unique_chain_ids: &[u32]) -> String {
+    if all_unique_chain_ids.len() >= 2 && chain_ids == all_unique_chain_ids {
+        return format!("All {} unique chains", chain_ids.len());
+    }
+    let formatted = crate::diagnostics::format_offending_chain_ids(chain_ids);
+    let mut chars = formatted.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Deterministically rolls up identical `(code, reason)` chain-scoped `skipped[]` rows across
+/// `>= 2` unique non-zero chains into one compact [`SkippedCheckDto::for_chains`] row while
+/// preserving single-chain skips (`chain_id: Some(k)`, `chain_ids: []`), complex-wide skips, and
+/// idempotency across repeated calls (`INV-W9-SKIPPED-BIJECTION-2`).
+fn collapse_repeated_chain_skipped_checks(report: &mut ConstructAuditReportDto) {
+    if report.skipped.len() < 2 {
+        return;
+    }
+    let mut all_unique_chain_ids: Vec<u32> = report
+        .chains
+        .iter()
+        .filter(|c| c.identical_to_chain_id.is_none() && c.chain_id > 0)
+        .map(|c| c.chain_id)
+        .collect();
+    all_unique_chain_ids.sort_unstable();
+    all_unique_chain_ids.dedup();
+
+    let mut groups: std::collections::BTreeMap<(AuditSkippedCode, String), Vec<u32>> =
+        std::collections::BTreeMap::new();
+    let mut passthrough: Vec<SkippedCheckDto> = Vec::new();
+    for item in report.skipped.drain(..) {
+        if let Some(cid) = item.chain_id
+            && item.chain_ids.is_empty()
+            && cid > 0
+        {
+            groups
+                .entry((item.code, item.reason))
+                .or_default()
+                .push(cid);
+        } else {
+            passthrough.push(item);
+        }
+    }
+    let mut out = passthrough;
+    for ((code, reason), mut cids) in groups {
+        cids.sort_unstable();
+        cids.dedup();
+        match cids.as_slice() {
+            [] => {}
+            &[single_cid] => out.push(SkippedCheckDto::for_chain(single_cid, code, reason)),
+            _ => {
+                let prefix = format_grouped_skipped_chain_prefix(&cids, &all_unique_chain_ids);
+                out.push(SkippedCheckDto::for_chains(
+                    cids,
+                    code,
+                    format!("{prefix}: {reason}"),
+                ));
+            }
+        }
+    }
+    crate::fasta_input::sort_and_dedup_skipped_slice(&mut out);
+    report.skipped = out;
 }
 
 fn reduce_modality_status(
@@ -841,9 +919,10 @@ pub(crate) fn finalize_epistemic_ledger(
         ctx.apo_predicted_cofactor_authority,
         &mut report.skipped,
     );
+    collapse_repeated_chain_skipped_checks(report);
 
     let mut ledger = AuditChecksLedgerDto::default();
-    for modality in AuditCheckModality::CORE_SEVEN {
+    for modality in AuditCheckModality::CORE_EIGHT {
         ledger.set(modality, reduce_modality_status(modality, report, ctx));
     }
     if is_multimer {
@@ -872,12 +951,12 @@ mod tests {
             .as_object()
             .expect("monomer ledger must serialize as JSON object")
             .clone();
-        assert_eq!(monomer_obj.len(), AuditCheckModality::CORE_SEVEN.len());
+        assert_eq!(monomer_obj.len(), AuditCheckModality::CORE_EIGHT.len());
         assert!(
             !monomer_obj.contains_key(AuditCheckModality::QuaternaryAndAssembly.as_str()),
             "monomer ledger must omit quaternary_and_assembly"
         );
-        for modality in AuditCheckModality::CORE_SEVEN {
+        for modality in AuditCheckModality::CORE_EIGHT {
             assert!(
                 monomer_obj.contains_key(modality.as_str()),
                 "AuditChecksLedgerDto missing serialized key '{}'",

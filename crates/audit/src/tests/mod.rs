@@ -137,6 +137,7 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         | S::ParentMutationsOutsideScoredDomainSkipped
         | S::ShortPeptideHomologySkipped => ConstructDiagnosticCategory::EvolutionaryEpistasis,
         S::CofactorCheckSkipped => ConstructDiagnosticCategory::ChemicalLiability,
+        S::BufferCheckSkipped => ConstructDiagnosticCategory::BufferAndIsoelectric,
         S::Surface3dSkipped | S::TemplateCaveatSkipped => {
             ConstructDiagnosticCategory::SurfaceAndDisulfide
         }
@@ -274,7 +275,7 @@ fn reconstruct_slice_diagnostics(
             kind: TestFindingKind::Skipped,
             category: category_for_skipped(skip.code),
             chain_id: skip.chain_id,
-            chain_ids: Vec::new(),
+            chain_ids: skip.chain_ids.clone(),
             chain_header: header_for(skip.chain_id),
             span: None,
             spans: Vec::new(),

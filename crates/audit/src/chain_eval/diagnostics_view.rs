@@ -394,6 +394,13 @@ fn build_initial_chain_viability_dto(
             .and_then(|s| s.template_target_coverage_pct),
         structure_3d_constraint,
     });
+    let construct_fitness = parts.stage2.fitness_outcome.scored().cloned();
+    let epistasis = parts.epistasis.take();
+    let epistasis_gating_mode = if construct_fitness.is_some() || epistasis.is_some() {
+        parts.epistasis_gating_mode
+    } else {
+        None
+    };
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -429,10 +436,10 @@ fn build_initial_chain_viability_dto(
         domains,
         unmodeled_3d_spans,
         nglyc_sequon_spans,
-        construct_fitness: parts.stage2.fitness_outcome.scored().cloned(),
+        construct_fitness,
         surface_audit,
-        epistasis_gating_mode: parts.epistasis_gating_mode,
-        epistasis: parts.epistasis.take(),
+        epistasis_gating_mode,
+        epistasis,
     }
 }
 

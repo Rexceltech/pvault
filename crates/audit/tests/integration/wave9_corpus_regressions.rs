@@ -237,7 +237,7 @@ fn check_cases_8_to_11_edge_and_parity(corpus: &ProdCorpusHandle, data_dir: &Pat
     assert_coherent("case10_brca2", &rep10);
     assert!(rep10.has_skipped_code(AuditSkippedCode::VepLengthLimitSkipped));
     assert!(matches!(
-        rep10.audit_checks.variant_biophysics,
+        rep10.audit_checks.mutational_fitness,
         AuditCheckStatus::Partial | AuditCheckStatus::NotEvaluated
     ));
 

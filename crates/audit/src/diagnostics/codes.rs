@@ -282,6 +282,7 @@ define_closed_code_enum! {
         expecting: "a canonical SCREAMING_SNAKE_CASE AuditSkippedCode token",
         variants: [
             BatchRankingSkipped => "BATCH_RANKING_SKIPPED",
+            BufferCheckSkipped => "BUFFER_CHECK_SKIPPED",
             CleavageCheckSkipped => "CLEAVAGE_CHECK_SKIPPED",
             CofactorCheckSkipped => "COFACTOR_CHECK_SKIPPED",
             DmsSkipped => "DMS_SKIPPED",
@@ -313,7 +314,7 @@ mod tests {
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 29);
         assert_eq!(AuditObservationCode::ALL.len(), 45);
-        assert_eq!(AuditSkippedCode::ALL.len(), 19);
+        assert_eq!(AuditSkippedCode::ALL.len(), 20);
         assert!(
             AuditConflictCode::WIRE_NAMES
                 .windows(2)
@@ -369,6 +370,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 93);
+        assert_eq!(seen.len(), 94);
     }
 }
