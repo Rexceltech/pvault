@@ -14,13 +14,13 @@ use crate::dto::{ResolvedParentChain, ResolvedParentSource};
 use crate::fasta_input::MAX_AUDIT_CHAINS;
 use crate::stage0::validate_parent_chain_length;
 use pvault_3d::pdb_ingest::{
-    ParsedInlineChain, ParsedInlineStructure, looks_like_inline_structure_text,
-    looks_like_staged_structure_handle, parse_staged_structure_ref, split_structure_chain_suffix,
+    ParsedInlineStructure, looks_like_inline_structure_text, looks_like_staged_structure_handle,
+    parse_staged_structure_ref, split_structure_chain_suffix,
 };
 use pvault_core::epistasis::compute_pairwise_indel_consistent_identity;
 use pvault_core::types::Residue;
 use pvault_query::colabfold::ParsedFastaChain;
-use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::discovery::{PrecomputedCluster3d, SameFrameBundleId};
 use pvault_query::service::{
     StagedChainEntry, StagedStructureBundle, looks_like_local_structure_path,
 };
@@ -92,48 +92,29 @@ pub(crate) fn parse_parent_staged_handle(
     parse_staged_structure_ref(raw)
 }
 
-struct InlineParentCandidate {
-    label: String,
-    chain_label: String,
-    residues: Vec<Residue>,
-    precomputed_3d: Arc<PrecomputedCluster3d>,
+struct InlineParentCandidateMeta<'a> {
+    chain_label: &'a str,
+    residues: &'a [Residue],
 }
 
-impl InlineParentCandidate {
-    fn from_parsed_inline(chain: &ParsedInlineChain) -> Self {
-        let precomputed_3d = Arc::new(PrecomputedCluster3d::from_inline_chain(chain));
-        let label = format_inline_parent_label(&chain.accession, &chain.chain_label);
-        Self {
+fn build_resolved_parent_chain(
+    accession: &str,
+    chain_label: &str,
+    residues: Vec<Residue>,
+    precomputed_3d: Arc<PrecomputedCluster3d>,
+) -> anyhow::Result<ResolvedParentChain> {
+    let label = format_inline_parent_label(accession, chain_label);
+    validate_parent_chain_length(&label, residues.len())?;
+    Ok(ResolvedParentChain {
+        label: label.clone(),
+        residues,
+        source: ResolvedParentSource::InlineStructure {
             label,
-            chain_label: chain.chain_label.clone(),
-            residues: chain.residues.clone(),
+            chain_label: chain_label.to_owned(),
             precomputed_3d,
-        }
-    }
-
-    fn from_staged_entry(entry: &StagedChainEntry) -> Self {
-        let label = format_inline_parent_label(&entry.accession, &entry.chain_id);
-        Self {
-            label,
-            chain_label: entry.chain_id.clone(),
-            residues: entry.precomputed_3d.active_3d_residues().to_vec(),
-            precomputed_3d: Arc::clone(&entry.precomputed_3d),
-        }
-    }
-
-    fn into_resolved_parent(self) -> anyhow::Result<ResolvedParentChain> {
-        validate_parent_chain_length(&self.label, self.residues.len())?;
-        Ok(ResolvedParentChain {
-            label: self.label.clone(),
-            residues: self.residues,
-            source: ResolvedParentSource::InlineStructure {
-                label: self.label,
-                chain_label: self.chain_label,
-                precomputed_3d: self.precomputed_3d,
-            },
-            domain_slice_span: None,
-        })
-    }
+        },
+        domain_slice_span: None,
+    })
 }
 
 fn format_inline_parent_label(accession: &str, chain_label: &str) -> String {
@@ -147,7 +128,7 @@ fn format_inline_parent_label(accession: &str, chain_label: &str) -> String {
     }
 }
 
-fn format_available_chains(cands: &[InlineParentCandidate]) -> String {
+fn format_available_chains(cands: &[InlineParentCandidateMeta<'_>]) -> String {
     cands
         .iter()
         .map(|c| format!("{} ({} aa)", c.chain_label, c.residues.len()))
@@ -155,7 +136,10 @@ fn format_available_chains(cands: &[InlineParentCandidate]) -> String {
         .join(", ")
 }
 
-fn find_candidate_by_chain_label(cands: &[InlineParentCandidate], req: &str) -> Option<usize> {
+fn find_candidate_by_chain_label(
+    cands: &[InlineParentCandidateMeta<'_>],
+    req: &str,
+) -> Option<usize> {
     if let Some(idx) = cands.iter().position(|c| c.chain_label == req) {
         return Some(idx);
     }
@@ -212,12 +196,12 @@ fn score_chain_for_auto_match(
 
 fn auto_match_single_query_to_multichain_parent(
     query_res: &[Residue],
-    mut cands: Vec<InlineParentCandidate>,
-) -> anyhow::Result<Vec<ResolvedParentChain>> {
+    cands: &[InlineParentCandidateMeta<'_>],
+) -> anyhow::Result<Vec<usize>> {
     let scores: Vec<ChainAutoMatchScore> = cands
         .iter()
         .enumerate()
-        .map(|(idx, c)| score_chain_for_auto_match(idx, query_res, &c.residues))
+        .map(|(idx, c)| score_chain_for_auto_match(idx, query_res, c.residues))
         .collect();
     let mut qualifying: Vec<ChainAutoMatchScore> =
         scores.iter().copied().filter(|s| s.qualifies).collect();
@@ -231,8 +215,7 @@ fn auto_match_single_query_to_multichain_parent(
             (best.pct_id - second.pct_id) <= MIN_INLINE_AUTO_MATCH_MARGIN_PCT
         });
         if !ambiguous {
-            let chosen = cands.swap_remove(best.idx);
-            return Ok(vec![chosen.into_resolved_parent()?]);
+            return Ok(vec![best.idx]);
         }
     }
     let summary = scores
@@ -250,30 +233,28 @@ fn auto_match_single_query_to_multichain_parent(
     )
 }
 
-fn select_candidates_for_audit(
-    mut cands: Vec<InlineParentCandidate>,
+fn select_candidate_indices_for_audit(
+    cands: &[InlineParentCandidateMeta<'_>],
     explicit_chain: Option<&str>,
     query_chains: &[ParsedFastaChain],
-) -> anyhow::Result<Vec<ResolvedParentChain>> {
+) -> anyhow::Result<Vec<usize>> {
     if cands.is_empty() {
         anyhow::bail!("3D parent structure contains no valid polypeptide chains");
     }
     // Rule 1: Explicit chain selector picks exact chain (fail closed listing available chains).
     if let Some(req) = explicit_chain.map(str::trim).filter(|s| !s.is_empty()) {
-        let Some(idx) = find_candidate_by_chain_label(&cands, req) else {
+        let Some(idx) = find_candidate_by_chain_label(cands, req) else {
             anyhow::bail!(
                 "Requested parent_chain '{}' not found in 3D parent structure (available chains: [{}])",
                 req,
-                format_available_chains(&cands)
+                format_available_chains(cands)
             );
         };
-        let chosen = cands.swap_remove(idx);
-        return Ok(vec![chosen.into_resolved_parent()?]);
+        return Ok(vec![idx]);
     }
     // Single-chain structure: always binds cleanly (Rule 2/3/4 degenerate case).
     if cands.len() == 1 {
-        let only = cands.swap_remove(0);
-        return Ok(vec![only.into_resolved_parent()?]);
+        return Ok(vec![0]);
     }
     // Rule 4: Omitted `sequence` (`parent` alone) seeds all chains up to `MAX_AUDIT_CHAINS` (`16`).
     if query_chains.is_empty() {
@@ -281,20 +262,14 @@ fn select_candidates_for_audit(
             anyhow::bail!(
                 "3D parent structure has {} chains, exceeding MAX_AUDIT_CHAINS ({MAX_AUDIT_CHAINS}) for parent-only audit; available chains: [{}]. Select a chain via 'parent_chain' or '#<chain>'.",
                 cands.len(),
-                format_available_chains(&cands)
+                format_available_chains(cands)
             );
         }
-        return cands
-            .into_iter()
-            .map(InlineParentCandidate::into_resolved_parent)
-            .collect();
+        return Ok((0..cands.len()).collect());
     }
     // Rule 2: Multi-chain PDB with N chains matching an N-chain query FASTA binds 1:1.
     if query_chains.len() == cands.len() {
-        return cands
-            .into_iter()
-            .map(InlineParentCandidate::into_resolved_parent)
-            .collect();
+        return Ok((0..cands.len()).collect());
     }
     // Rule 3: Single-chain query sequence against multi-chain PDB auto-matches unambiguously.
     if query_chains.len() == 1 {
@@ -303,35 +278,80 @@ fn select_candidates_for_audit(
     anyhow::bail!(
         "Multi-chain 3D parent has {} chains ({}) which does not match {}-chain construct query; supply matching chain count or specify 'parent_chain' / '#<chain>'.",
         cands.len(),
-        format_available_chains(&cands),
+        format_available_chains(cands),
         query_chains.len()
     )
 }
 
-/// Resolves selected [`ResolvedParentChain`]s from a parsed inline `.pdb`/`.cif` structure.
+/// Resolves selected [`ResolvedParentChain`]s from a parsed inline `.pdb`/`.cif` structure,
+/// preserving multi-chain same-frame partner context and [`SameFrameBundleId`] across all four
+/// selection rules (`INV-INLINE-MULTICHAIN-PARTNER-SSOT-1`, `INV-INLINE-SAMEFRAME-PAIRING-3`).
 pub(crate) fn select_inline_structure_parent_chains(
     parsed: &ParsedInlineStructure,
     explicit_chain: Option<&str>,
     query_chains: &[ParsedFastaChain],
 ) -> anyhow::Result<Vec<ResolvedParentChain>> {
-    let cands: Vec<InlineParentCandidate> = parsed
+    let metas: Vec<InlineParentCandidateMeta<'_>> = parsed
         .chains
         .iter()
-        .map(InlineParentCandidate::from_parsed_inline)
+        .map(|c| InlineParentCandidateMeta {
+            chain_label: c.chain_label.as_str(),
+            residues: c.residues.as_slice(),
+        })
         .collect();
-    select_candidates_for_audit(cands, explicit_chain, query_chains)
+    let selected_indices =
+        select_candidate_indices_for_audit(&metas, explicit_chain, query_chains)?;
+    let bundle_id =
+        (parsed.chains.len() > 1).then(|| SameFrameBundleId::from_parsed_inline_structure(parsed));
+    selected_indices
+        .into_iter()
+        .map(|idx| {
+            let chain = &parsed.chains[idx];
+            let precomputed_3d = match bundle_id {
+                Some(bid) => Arc::new(
+                    PrecomputedCluster3d::from_inline_chain_in_bundle(&parsed.chains, idx, bid)
+                        .unwrap_or_else(|| PrecomputedCluster3d::from_inline_chain(chain)),
+                ),
+                None => Arc::new(PrecomputedCluster3d::from_inline_chain(chain)),
+            };
+            build_resolved_parent_chain(
+                &chain.accession,
+                &chain.chain_label,
+                chain.residues.clone(),
+                precomputed_3d,
+            )
+        })
+        .collect()
 }
 
-/// Resolves selected [`ResolvedParentChain`]s from a tenant-scoped [`StagedStructureBundle`].
+/// Resolves selected [`ResolvedParentChain`]s from a tenant-scoped [`StagedStructureBundle`],
+/// preserving each staged entry's pre-built multi-chain partner context and [`SameFrameBundleId`]
+/// across all four selection rules (`INV-INLINE-MULTICHAIN-PARTNER-SSOT-1`).
 pub(crate) fn select_staged_structure_parent_chains(
     bundle: &StagedStructureBundle,
     explicit_chain: Option<&str>,
     query_chains: &[ParsedFastaChain],
 ) -> anyhow::Result<Vec<ResolvedParentChain>> {
-    let cands: Vec<InlineParentCandidate> = bundle
+    let metas: Vec<InlineParentCandidateMeta<'_>> = bundle
         .chains
         .iter()
-        .map(InlineParentCandidate::from_staged_entry)
+        .map(|e: &StagedChainEntry| InlineParentCandidateMeta {
+            chain_label: e.chain_id.as_str(),
+            residues: e.precomputed_3d.active_3d_residues(),
+        })
         .collect();
-    select_candidates_for_audit(cands, explicit_chain, query_chains)
+    let selected_indices =
+        select_candidate_indices_for_audit(&metas, explicit_chain, query_chains)?;
+    selected_indices
+        .into_iter()
+        .map(|idx| {
+            let entry = &bundle.chains[idx];
+            build_resolved_parent_chain(
+                &entry.accession,
+                &entry.chain_id,
+                entry.precomputed_3d.active_3d_residues().to_vec(),
+                Arc::clone(&entry.precomputed_3d),
+            )
+        })
+        .collect()
 }

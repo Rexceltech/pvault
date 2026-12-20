@@ -525,3 +525,280 @@ fn multichain_pdb_parent_selection_rules_and_max_audit_chains_cap() {
     assert_eq!(rep_staged.chains.len(), 1);
     assert_eq!(rep_staged.chains[0].seq_len, DENOVO_CHAIN_B.len());
 }
+
+fn build_shifted_synthetic_pdb(header: &str, chains: &[(char, &str, [f32; 3], f32)]) -> String {
+    let mut out = String::from(header);
+    let mut serial = 1usize;
+    for &(chain_id, seq, shift, bf) in chains {
+        let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        for (idx, (res, bb)) in residues.iter().zip(atoms.iter()).enumerate() {
+            let rn = three_letter(*res);
+            let rs = idx + 1;
+            for (aname, elem, xyz) in [
+                (" N  ", "N", bb.n),
+                (" CA ", "C", bb.ca),
+                (" C  ", "C", bb.c),
+                (" O  ", "O", bb.o),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ATOM  {serial:5} {aname} {rn} {chain_id}{rs:4}    {:8.3}{:8.3}{:8.3}  1.00{:6.2}           {elem}",
+                    xyz[0] + shift[0],
+                    xyz[1] + shift[1],
+                    xyz[2] + shift[2],
+                    bf
+                );
+                serial += 1;
+            }
+        }
+        let _ = writeln!(out, "TER");
+    }
+    out.push_str("END\n");
+    out
+}
+
+const EXP_PDB_HDR: &str =
+    "EXPDTA    X-RAY DIFFRACTION\nREMARK   2 RESOLUTION.    1.85 ANGSTROMS.\n";
+
+fn chain0_de_and_iface(rep: &pvault_audit::ConstructAuditReportDto) -> (u32, u16) {
+    let de_bits = rep.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("chain 0 fitness")
+        .delta_e_total
+        .to_bits();
+    let iface = rep.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("chain 0 surf")
+        .protected_interface_residues_count;
+    (de_bits, iface)
+}
+
+#[test]
+fn multichain_inline_and_staged_rules_1_3_pvvep_and_surface_audit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_unrelated_vault_service_without_p3d(tmp.path());
+
+    let mono_pdb =
+        build_shifted_synthetic_pdb(EXP_PDB_HDR, &[('A', DENOVO_CHAIN_A, [0.0, 0.0, 0.0], 20.0)]);
+    let contact_pdb = build_shifted_synthetic_pdb(
+        EXP_PDB_HDR,
+        &[
+            ('A', DENOVO_CHAIN_A, [0.0, 0.0, 0.0], 20.0),
+            ('B', DENOVO_CHAIN_B, [5.5, 0.0, 0.0], 20.0),
+        ],
+    );
+    let distant_pdb = build_shifted_synthetic_pdb(
+        EXP_PDB_HDR,
+        &[
+            ('A', DENOVO_CHAIN_A, [0.0, 0.0, 0.0], 20.0),
+            ('B', DENOVO_CHAIN_B, [120.0, 0.0, 0.0], 20.0),
+        ],
+    );
+    let mut_a = mutate_positions(DENOVO_CHAIN_A, &[(15, 'W')]);
+
+    // Monomer baseline vs. distant non-contacting partner (120 A): bit-identical PVVEP, 0 interface.
+    let (mono_bits, mono_iface) = chain0_de_and_iface(
+        &svc.audit_construct(&base_audit_query(&mut_a, Some(&mono_pdb), None))
+            .expect("monomer audit"),
+    );
+    let (dist_bits, dist_iface) = chain0_de_and_iface(
+        &svc.audit_construct(&base_audit_query(&mut_a, Some(&distant_pdb), Some("A")))
+            .expect("distant partner audit"),
+    );
+    assert_eq!(mono_iface, 0);
+    assert_eq!(dist_iface, 0);
+    assert_eq!(mono_bits, dist_bits);
+
+    // Rule 1 (explicit parent_chain=A), Rule 3 (auto-match), & staged @s_<hex>#A:
+    let (r1_bits, r1_iface) = chain0_de_and_iface(
+        &svc.audit_construct(&base_audit_query(&mut_a, Some(&contact_pdb), Some("A")))
+            .expect("rule 1"),
+    );
+    assert_ne!(mono_bits, r1_bits);
+    assert!(r1_iface > 0);
+
+    let (r3_bits, r3_iface) = chain0_de_and_iface(
+        &svc.audit_construct(&base_audit_query(&mut_a, Some(&contact_pdb), None))
+            .expect("rule 3"),
+    );
+    assert_eq!(r3_bits, r1_bits);
+    assert!(r3_iface > 0);
+
+    let parsed_contact =
+        parse_inline_structure_chains(&contact_pdb, Some("boltz_complex.pdb")).expect("parse");
+    let bundle = Arc::new(StagedStructureBundle::from_parsed_inline(&parsed_contact));
+    let mut map = HashMap::new();
+    map.insert("@s_abcdef0123456789".to_owned(), bundle);
+    let resolver = MockStagedResolver { bundles: map };
+    let mut q_staged = base_audit_query(&mut_a, Some("@s_abcdef0123456789#A"), None);
+    q_staged.staged_structure_resolver = Some(&resolver);
+    let (staged_bits, staged_iface) =
+        chain0_de_and_iface(&svc.audit_construct(&q_staged).expect("staged rule 1"));
+    assert_eq!(staged_bits, r1_bits);
+    assert!(staged_iface > 0);
+}
+
+#[test]
+fn multichain_inline_rules_2_4_heterodimer_and_homodimer() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_unrelated_vault_service_without_p3d(tmp.path());
+
+    let contact_pdb = build_shifted_synthetic_pdb(
+        EXP_PDB_HDR,
+        &[
+            ('A', DENOVO_CHAIN_A, [0.0, 0.0, 0.0], 20.0),
+            ('B', DENOVO_CHAIN_B, [5.5, 0.0, 0.0], 20.0),
+        ],
+    );
+    let homodimer_pdb = build_shifted_synthetic_pdb(
+        EXP_PDB_HDR,
+        &[
+            ('A', DENOVO_CHAIN_A, [0.0, 0.0, 0.0], 20.0),
+            ('B', DENOVO_CHAIN_A, [5.5, 0.0, 0.0], 20.0),
+        ],
+    );
+    let mut_a = mutate_positions(DENOVO_CHAIN_A, &[(15, 'W')]);
+    let mut_b = mutate_positions(DENOVO_CHAIN_B, &[(15, 'W')]);
+
+    let rep_r1 = svc
+        .audit_construct(&base_audit_query(&mut_a, Some(&contact_pdb), Some("A")))
+        .expect("rule 1 ref");
+    let r1_de = rep_r1.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("r1 fitness")
+        .delta_e_total;
+
+    // Rule 2 (N:N multimer FASTA): both chains get partner PVVEP + interface protection.
+    let multimer_fasta = format!(">cA\n{mut_a}\n>cB\n{mut_b}");
+    let rep_r2 = svc
+        .audit_construct(&base_audit_query(&multimer_fasta, Some(&contact_pdb), None))
+        .expect("rule 2 multimer");
+    assert_eq!(rep_r2.chains.len(), 2);
+    assert_eq!(
+        rep_r2.chains[0]
+            .construct_fitness
+            .as_ref()
+            .expect("r2 chain A fitness")
+            .delta_e_total
+            .to_bits(),
+        r1_de.to_bits()
+    );
+    assert!(
+        rep_r2.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("r2 A surf")
+            .protected_interface_residues_count
+            > 0
+            && rep_r2.chains[1]
+                .surface_audit
+                .as_ref()
+                .expect("r2 B surf")
+                .protected_interface_residues_count
+                > 0
+    );
+
+    // Rule 4 (parent-only on contacting homodimer): SpineClassKey preserves distinct chain coords.
+    let rep_homo_r4 = svc
+        .audit_construct(&base_audit_query("", Some(&homodimer_pdb), None))
+        .expect("rule 4 homodimer");
+    assert_eq!(rep_homo_r4.chains.len(), 2);
+    assert!(
+        rep_homo_r4.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("homodimer surf")
+            .protected_interface_residues_count
+            > 0
+    );
+}
+
+fn build_boltz_cys_cif(seq_a: &str, seq_b: &str, plddt_a: f32, plddt_b: f32) -> String {
+    let mut out = String::from(
+        "data_boltz_model_0\n\
+         _struct.title 'Boltz-2 predicted heterodimer complex'\n\
+         loop_\n\
+         _atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n\
+         _atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n\
+         _atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+         _atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n",
+    );
+    let mut serial = 1usize;
+    for (cid, seq, shift, plddt) in [
+        ("A", seq_a, [0.0f32, 0.0, 0.0], plddt_a),
+        ("B", seq_b, [3.9f32, 0.0, 0.0], plddt_b),
+    ] {
+        let residues: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        for (idx, (res, bb)) in residues.iter().zip(atoms.iter()).enumerate() {
+            let rn = three_letter(*res);
+            let rs = idx + 1;
+            for (aname, elem, xyz) in [
+                ("N", "N", bb.n),
+                ("CA", "C", bb.ca),
+                ("C", "C", bb.c),
+                ("O", "O", bb.o),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ATOM {serial} {elem} {aname} {rn} {cid} {rs} {:.3} {:.3} {:.3} 1.00 {plddt:.2} {cid} 1",
+                    xyz[0] + shift[0],
+                    xyz[1] + shift[1],
+                    xyz[2] + shift[2]
+                );
+                serial += 1;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn non_pdb_id_boltz_af3_complex_spine_interface_disulfide_and_plddt_guard() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_unrelated_vault_service_without_p3d(tmp.path());
+
+    let seq_a_cys = mutate_positions(DENOVO_CHAIN_A, &[(15, 'C')]);
+    let seq_b_cys = mutate_positions(DENOVO_CHAIN_B, &[(15, 'C')]);
+
+    // 1. High-pLDDT (90.0) Boltz-2 complex: non-PDB-ID chains pair via SameFrameBundleId!
+    let high_cif = build_boltz_cys_cif(&seq_a_cys, &seq_b_cys, 90.0, 90.0);
+    let mut q_high = base_audit_query("", Some(&high_cif), None);
+    q_high.intent = ConstructCompartmentIntent::Secreted;
+    let rep_high = svc
+        .audit_construct(&q_high)
+        .expect("high-pLDDT boltz complex");
+    assert_eq!(rep_high.chains.len(), 2);
+    let surf_a_high = rep_high.chains[0].surface_audit.as_ref().expect("surf A");
+    let surf_b_high = rep_high.chains[1].surface_audit.as_ref().expect("surf B");
+    assert!(
+        surf_a_high.protected_interface_residues_count > 0
+            && surf_b_high.protected_interface_residues_count > 0
+    );
+    assert!(
+        surf_a_high.interchain_disulfide_cysteines_count > 0
+            && surf_b_high.interchain_disulfide_cysteines_count > 0
+    );
+    assert!(!rep_high.covalent_complex_components.is_empty());
+
+    // 2. Disordered partner chain B (pLDDT = 35.0 < 50): 0 false interfaces & 0 false disulfides!
+    let low_cif = build_boltz_cys_cif(&seq_a_cys, &seq_b_cys, 90.0, 35.0);
+    let mut q_low = base_audit_query("", Some(&low_cif), None);
+    q_low.intent = ConstructCompartmentIntent::Secreted;
+    let rep_low = svc
+        .audit_construct(&q_low)
+        .expect("low-pLDDT boltz complex");
+    let surf_a_low = rep_low.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("surf A low");
+    assert_eq!(surf_a_low.protected_interface_residues_count, 0);
+    assert_eq!(surf_a_low.interchain_disulfide_cysteines_count, 0);
+    assert!(rep_low.covalent_complex_components.is_empty());
+}

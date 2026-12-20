@@ -222,6 +222,14 @@ impl IndelGeomCacheKey {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct OligomerCtxCacheKey {
+    backbone: BackboneIdentityKey,
+    p3d_chain_id_tag: u64,
+    inline_oligomer_hash_lo: u64,
+    inline_oligomer_hash_hi: u64,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct AtomReliabilityCacheKey {
     indel: IndelGeomCacheKey,
     cb_hash_lo: u64,
@@ -229,6 +237,8 @@ struct AtomReliabilityCacheKey {
     qual_hash_lo: u64,
     qual_hash_hi: u64,
     p3d_chain_id_tag: u64,
+    inline_oligomer_hash_lo: u64,
+    inline_oligomer_hash_hi: u64,
 }
 
 impl AtomReliabilityCacheKey {
@@ -259,6 +269,7 @@ impl AtomReliabilityCacheKey {
         } else {
             0
         };
+        let (inline_oligomer_hash_lo, inline_oligomer_hash_hi) = p3d.inline_oligomer_hash();
         Self {
             indel,
             cb_hash_lo,
@@ -266,6 +277,8 @@ impl AtomReliabilityCacheKey {
             qual_hash_lo,
             qual_hash_hi,
             p3d_chain_id_tag,
+            inline_oligomer_hash_lo,
+            inline_oligomer_hash_hi,
         }
     }
 }
@@ -920,7 +933,7 @@ pub(crate) struct ChainVepCache {
     p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     tax_reader: Option<Arc<TaxPvtaxView>>,
     partner_filter: AssemblyPartnerFilter,
-    oligomer_ctx_key: Option<(BackboneIdentityKey, u64)>,
+    oligomer_ctx_key: Option<OligomerCtxCacheKey>,
     oligomer_ctx: Option<Arc<Pv3dAsm2OligomerContext>>,
     base_rel_key: Option<AtomReliabilityCacheKey>,
     base_atom_reliability: Vec<SiteFusionReliability>,
@@ -1031,21 +1044,49 @@ impl ChainVepCache {
         self.cofactor_blind_atom_mask.clone()
     }
 
-    /// Resolves and caches the fused `PV3DASM2` Biological Assembly 1 oligomer context
-    /// (`8.0 Å` interface mask + `15.0 Å` partner backbone context) shared between `PVVEP07`
-    /// `Struct3dTowerV3` and `surface_and_rescue::build_per_residue_3d_site_track`.
+    /// Resolves and caches the fused oligomer context (`8.0 Å` interface mask + `15.0 Å` partner
+    /// backbone context) shared between `PVVEP` `Struct3dTower` and
+    /// `surface_and_rescue::build_per_residue_3d_site_track`, preferring pre-attached same-frame
+    /// inline/staged complex context (`INV-INLINE-MULTICHAIN-PARTNER-SSOT-1`) before falling back
+    /// to `.p3d` `PV3DASM2` Biological Assembly 1 lookup.
     pub(crate) fn resolve_or_cache_oligomer_context(
         &mut self,
         p3d: &PrecomputedCluster3d,
     ) -> Option<Arc<Pv3dAsm2OligomerContext>> {
+        if let Some(inline_ctx) = p3d.inline_oligomer_context() {
+            let canon_gaps = canonicalize_polymer_gap_runs(
+                &p3d.resolved_3d.ensemble.state0.gap_runs,
+                p3d.atoms0.len(),
+            );
+            let backbone = BackboneIdentityKey::from_atoms_and_gaps(&p3d.atoms0, &canon_gaps);
+            let (inline_oligomer_hash_lo, inline_oligomer_hash_hi) = p3d.inline_oligomer_hash();
+            let cache_key = OligomerCtxCacheKey {
+                backbone,
+                p3d_chain_id_tag: 0,
+                inline_oligomer_hash_lo,
+                inline_oligomer_hash_hi,
+            };
+            if self.oligomer_ctx_key == Some(cache_key) {
+                return self.oligomer_ctx.clone();
+            }
+            let resolved = Some(Arc::clone(inline_ctx));
+            self.oligomer_ctx_key = Some(cache_key);
+            self.oligomer_ctx.clone_from(&resolved);
+            return resolved;
+        }
         let reader = self.p3d_reader.as_deref()?;
         let chain_id = p3d.p3d_chain_id()?;
         let canon_gaps = canonicalize_polymer_gap_runs(
             &p3d.resolved_3d.ensemble.state0.gap_runs,
             p3d.atoms0.len(),
         );
-        let bb_key = BackboneIdentityKey::from_atoms_and_gaps(&p3d.atoms0, &canon_gaps);
-        let cache_key = (bb_key, u64::from(chain_id.get()) + 1);
+        let backbone = BackboneIdentityKey::from_atoms_and_gaps(&p3d.atoms0, &canon_gaps);
+        let cache_key = OligomerCtxCacheKey {
+            backbone,
+            p3d_chain_id_tag: u64::from(chain_id.get()) + 1,
+            inline_oligomer_hash_lo: 0,
+            inline_oligomer_hash_hi: 0,
+        };
         if self.oligomer_ctx_key == Some(cache_key) {
             return self.oligomer_ctx.clone();
         }
@@ -1075,8 +1116,17 @@ impl ChainVepCache {
                 tm_atom_mask: None,
                 atom_conservation: None,
             });
-            let cached_key = (key.indel.backbone, key.p3d_chain_id_tag);
-            if self.oligomer_ctx_key == Some(cached_key) {
+            let cached_key = OligomerCtxCacheKey {
+                backbone: key.indel.backbone,
+                p3d_chain_id_tag: key.p3d_chain_id_tag,
+                inline_oligomer_hash_lo: key.inline_oligomer_hash_lo,
+                inline_oligomer_hash_hi: key.inline_oligomer_hash_hi,
+            };
+            if let Some(inline_ctx) = p3d.inline_oligomer_context() {
+                if let Some(iface_mask) = inline_ctx.interface_mask.as_deref() {
+                    overlay_oligomeric_interface_onto_reliability(iface_mask, &mut track);
+                }
+            } else if self.oligomer_ctx_key == Some(cached_key) {
                 if let Some(iface_mask) = self
                     .oligomer_ctx
                     .as_deref()

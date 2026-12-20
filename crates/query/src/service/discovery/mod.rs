@@ -230,11 +230,99 @@ impl P3dChainSliceFrame {
     }
 }
 
+/// Content-addressed 128-bit identifier for a multi-chain same-frame inline/staged 3D structure
+/// bundle (`INV-INLINE-SAMEFRAME-PAIRING-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SameFrameBundleId {
+    lo: u64,
+    hi: u64,
+}
+
+impl SameFrameBundleId {
+    #[inline]
+    const fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn canonical_f32_bits(v: f32) -> u32 {
+        if v == 0.0 {
+            0
+        } else if v.is_nan() {
+            f32::NAN.to_bits()
+        } else {
+            v.to_bits()
+        }
+    }
+
+    /// Deterministically hashes a multi-chain [`pvault_3d::pdb_ingest::ParsedInlineStructure`]
+    /// into a content-addressed 128-bit bundle identity.
+    #[must_use]
+    pub fn from_parsed_inline_structure(
+        parsed: &pvault_3d::pdb_ingest::ParsedInlineStructure,
+    ) -> Self {
+        let mut lo = Self::mix(0x5346_4244_4c49_0001);
+        let mut hi = Self::mix(0x5346_4244_4c49_0001 ^ 0xa5a5_5a5a_f0f0_0f0f);
+        let mut feed = |v: u64| {
+            lo = Self::mix(lo ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15));
+            hi = Self::mix(hi.rotate_left(17) ^ v.wrapping_mul(0xd6e8_feb8_6659_fd93));
+        };
+        let fmt_tag: u64 = match parsed.format {
+            pvault_3d::pdb_ingest::StructureInputFormat::LegacyPdb => 1,
+            pvault_3d::pdb_ingest::StructureInputFormat::Mmcif => 2,
+        };
+        feed(fmt_tag);
+        feed(parsed.chains.len() as u64);
+        for chain in &parsed.chains {
+            feed(chain.chain_label.len() as u64);
+            for &b in chain.chain_label.as_bytes() {
+                feed(u64::from(b));
+            }
+            feed(chain.accession.len() as u64);
+            for &b in chain.accession.as_bytes() {
+                feed(u64::from(b));
+            }
+            feed(chain.residues.len() as u64);
+            for &r in &chain.residues {
+                feed(u64::from(r.as_u8()));
+            }
+            feed(chain.atoms.len() as u64);
+            for atom in &chain.atoms {
+                let x = u64::from(Self::canonical_f32_bits(atom.ca[0]));
+                let y = u64::from(Self::canonical_f32_bits(atom.ca[1]));
+                let z = u64::from(Self::canonical_f32_bits(atom.ca[2]));
+                feed(x | (y << 32));
+                feed(z);
+            }
+        }
+        Self { lo, hi }
+    }
+}
+
+/// Same-frame multi-chain bundle identity linking sibling chains parsed from one uploaded or
+/// staged `.pdb`/`.cif` complex regardless of whether accessions follow the 4-character PDB ID
+/// naming convention (`INV-INLINE-SAMEFRAME-PAIRING-3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SameFrameBundleIdentity {
+    pub bundle_id: SameFrameBundleId,
+    pub chain_label: String,
+}
+
+struct InlineOligomerAttachment {
+    context: std::sync::Arc<crate::service::structure3d::Pv3dAsm2OligomerContext>,
+    content_hash: (u64, u64),
+}
+
 pub struct PrecomputedCluster3d {
     pub rep_residues: Vec<Residue>,
     pub resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
     pub atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
     slice_frame: P3dChainSliceFrame,
+    inline_oligomer: Option<InlineOligomerAttachment>,
+    same_frame_bundle: Option<SameFrameBundleIdentity>,
     dssp_cache: std::sync::OnceLock<pvault_3d::dssp::DsspAssignment>,
     disorder_contacts_cache: std::sync::OnceLock<Precomputed3dDisorderContacts>,
 }
@@ -252,6 +340,8 @@ impl PrecomputedCluster3d {
             resolved_3d,
             atoms0,
             slice_frame: P3dChainSliceFrame::FullChain,
+            inline_oligomer: None,
+            same_frame_bundle: None,
             dssp_cache: std::sync::OnceLock::new(),
             disorder_contacts_cache: std::sync::OnceLock::new(),
         }
@@ -293,6 +383,101 @@ impl PrecomputedCluster3d {
             cofactor_contact_positions: chain.cofactor_contact_positions.clone(),
         };
         Self::new(chain.residues.clone(), resolved_3d, chain.atoms.clone())
+    }
+
+    /// Constructs an in-memory [`PrecomputedCluster3d`] for chain `self_idx` of a multi-chain
+    /// parsed inline/staged structure, attaching both its [`SameFrameBundleIdentity`] and its
+    /// same-frame [`crate::service::structure3d::Pv3dAsm2OligomerContext`] built from all sibling
+    /// chains `j != self_idx` (`INV-INLINE-MULTICHAIN-PARTNER-SSOT-1`,
+    /// `INV-PREDICTED-PARTNER-PLDDT-GUARD-2`, `INV-INLINE-SAMEFRAME-PAIRING-3`).
+    ///
+    /// For single-chain bundles (`all_chains.len() <= 1`), delegates cleanly to
+    /// [`Self::from_inline_chain`] with zero oligomer/bundle overhead (`INV-MONOMER-ZERO-OVERHEAD-4`).
+    #[must_use]
+    pub fn from_inline_chain_in_bundle(
+        all_chains: &[pvault_3d::pdb_ingest::ParsedInlineChain],
+        self_idx: usize,
+        bundle_id: SameFrameBundleId,
+    ) -> Option<Self> {
+        let chain = all_chains.get(self_idx)?;
+        let mut pre = Self::from_inline_chain(chain);
+        if all_chains.len() <= 1 {
+            return Some(pre);
+        }
+        let self_quality = pvault_3d::PerResidue3dQuality::from_quality_q(
+            chain.source.is_experimental(),
+            &chain.frame.quality_q,
+        );
+        let self_desc = crate::service::structure3d::SameFrameSelfChain {
+            atoms: &chain.atoms,
+            quality: self_quality,
+        };
+        let partners: Vec<crate::service::structure3d::SameFramePartnerChain<'_>> = all_chains
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != self_idx)
+            .map(
+                |(_, sibling)| crate::service::structure3d::SameFramePartnerChain {
+                    atoms: &sibling.atoms,
+                    residues: &sibling.residues,
+                    gap_runs: &sibling.frame.gap_runs,
+                    quality: pvault_3d::PerResidue3dQuality::from_quality_q(
+                        sibling.source.is_experimental(),
+                        &sibling.frame.quality_q,
+                    ),
+                    chain_label: sibling.chain_label.as_str(),
+                },
+            )
+            .collect();
+        let max_total_residues = chain
+            .atoms
+            .len()
+            .saturating_add(pvault_core::biophysics::pvvep::PVVEP07_MAX_PARTNER_RESIDUES);
+        if let Some(ctx) = crate::service::structure3d::build_same_frame_oligomer_context(
+            &self_desc,
+            &partners,
+            max_total_residues,
+        ) {
+            let content_hash = crate::service::structure3d::hash_oligomer_context_128(&ctx);
+            pre.inline_oligomer = Some(InlineOligomerAttachment {
+                context: std::sync::Arc::new(ctx),
+                content_hash,
+            });
+        }
+        pre.same_frame_bundle = Some(SameFrameBundleIdentity {
+            bundle_id,
+            chain_label: chain.chain_label.clone(),
+        });
+        Some(pre)
+    }
+
+    /// Returns the attached same-frame oligomer context for multi-chain inline/staged structures,
+    /// or `None` for `.p3d` vault chains and single-chain uploads.
+    #[inline]
+    #[must_use]
+    pub fn inline_oligomer_context(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::service::structure3d::Pv3dAsm2OligomerContext>> {
+        self.inline_oligomer.as_ref().map(|a| &a.context)
+    }
+
+    /// Returns the precomputed deterministic 128-bit content hash of `inline_oligomer_context()`,
+    /// or `(0, 0)` when absent ($O(1)$ constant read for `ChainVepCache`, `INV-MONOMER-ZERO-OVERHEAD-4`).
+    #[inline]
+    #[must_use]
+    pub const fn inline_oligomer_hash(&self) -> (u64, u64) {
+        match self.inline_oligomer.as_ref() {
+            Some(a) => a.content_hash,
+            None => (0, 0),
+        }
+    }
+
+    /// Returns the same-frame bundle identity for chains parsed from a multi-chain inline/staged
+    /// complex, or `None` for `.p3d` vault chains and single-chain structures.
+    #[inline]
+    #[must_use]
+    pub const fn same_frame_bundle(&self) -> Option<&SameFrameBundleIdentity> {
+        self.same_frame_bundle.as_ref()
     }
 
     #[inline]

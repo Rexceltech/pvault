@@ -778,6 +778,7 @@ pub fn resolve_p3d_backbone_with_excised_slicing(
 fn load_manifest_standalone_pdb_backbone(
     cfg: &DmsScoreConfig,
     entry: &ManifestEntry,
+    wt: Option<&[Residue]>,
     max_residues: usize,
 ) -> Option<ResolvedBackbone> {
     let pdb_dir = cfg.pdb_dir.as_deref()?;
@@ -790,7 +791,7 @@ fn load_manifest_standalone_pdb_backbone(
     ];
     for name in candidate_names.into_iter().flatten() {
         if let Some(pdb_path) = resolve_existing_file(pdb_dir, name)
-            && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source)
+            && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, cfg.pdb_source, wt)
             && bb.residues.len() <= max_residues
         {
             return Some(bb);

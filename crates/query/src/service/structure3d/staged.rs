@@ -12,7 +12,7 @@
 //!   filesystem paths (with optional `#<chain>` suffix) from vault domain-slice accessions
 //!   (`<acc>/<start>-<end>`).
 
-use crate::service::discovery::PrecomputedCluster3d;
+use crate::service::discovery::{PrecomputedCluster3d, SameFrameBundleId};
 use pvault_3d::pdb_ingest::{
     MAX_INLINE_STRUCTURE_BYTES, ParsedInlineChain, ParsedInlineStructure, StructureInputFormat,
     is_valid_chain_selector, looks_like_inline_structure_text, looks_like_staged_structure_handle,
@@ -48,16 +48,16 @@ pub struct StagedChainEntry {
 }
 
 impl StagedChainEntry {
-    /// Builds a compact [`StagedChainEntry`] from a parsed inline chain (retaining zero raw text).
-    #[must_use]
-    pub fn from_parsed_inline(chain: &ParsedInlineChain) -> Self {
+    fn from_chain_and_precomputed(
+        chain: &ParsedInlineChain,
+        precomputed_3d: Arc<PrecomputedCluster3d>,
+    ) -> Self {
         let seq_len = u16::try_from(chain.residues.len()).unwrap_or(u16::MAX);
         let preview_len = chain.residues.len().min(STAGED_SEQUENCE_PREVIEW_LEN);
         let sequence_preview: String = chain.residues[..preview_len]
             .iter()
             .map(|r| char::from(r.to_ascii_upper()))
             .collect();
-        let precomputed_3d = Arc::new(PrecomputedCluster3d::from_inline_chain(chain));
         let states_3di: Arc<[State3Di]> = Arc::from(chain.states_3di.as_slice());
         Self {
             chain_id: chain.chain_label.clone(),
@@ -73,8 +73,16 @@ impl StagedChainEntry {
         }
     }
 
+    /// Builds a compact [`StagedChainEntry`] from a parsed inline chain (retaining zero raw text).
+    #[must_use]
+    pub fn from_parsed_inline(chain: &ParsedInlineChain) -> Self {
+        let precomputed_3d = Arc::new(PrecomputedCluster3d::from_inline_chain(chain));
+        Self::from_chain_and_precomputed(chain, precomputed_3d)
+    }
+
     /// Deterministic upper-bound heap footprint of this staged chain including lazy `OnceLock`
-    /// audit caches (`INV-STAGED-STRUCT-TENANT-BOUND-4`).
+    /// audit caches and any attached multi-chain same-frame oligomer partner context
+    /// (`INV-STAGED-STRUCT-TENANT-BOUND-4`).
     #[must_use]
     pub fn estimated_heap_bytes(&self) -> usize {
         let n = self.precomputed_3d.atoms0.len();
@@ -82,6 +90,39 @@ impl StagedChainEntry {
             + core::mem::size_of::<Residue>() * 2
             + core::mem::size_of::<State3Di>() * 2
             + 32; // torsion frame + quality + anchors
+        let oligomer_bytes = self
+            .precomputed_3d
+            .inline_oligomer_context()
+            .map_or(0, |ctx| {
+                let mask_b = ctx.interface_mask.as_ref().map_or(0, Vec::len);
+                let contacts_b = ctx.interface_contacts.as_ref().map_or(0, |c| {
+                    c.len().saturating_mul(core::mem::size_of::<
+                        Option<(pvault_core::epistasis::SmallAsciiTag, u16)>,
+                    >())
+                });
+                let partner_b = ctx.partner_context.as_ref().map_or(0, |p| {
+                    let pn = p.atoms.len();
+                    pn.saturating_mul(
+                        core::mem::size_of::<pvault_3d::nerf::BackboneResidueAtoms>()
+                            + core::mem::size_of::<Residue>()
+                            + core::mem::size_of::<u16>() * 2
+                            + usize::from(p.membrane_labels.is_some()),
+                    )
+                    .saturating_add(
+                        p.partner_gap_runs
+                            .len()
+                            .saturating_mul(core::mem::size_of::<pvault_3d::nerf::PolymerGapRun>()),
+                    )
+                });
+                core::mem::size_of::<crate::service::structure3d::Pv3dAsm2OligomerContext>()
+                    .saturating_add(mask_b)
+                    .saturating_add(contacts_b)
+                    .saturating_add(partner_b)
+            });
+        let bundle_id_bytes = self
+            .precomputed_3d
+            .same_frame_bundle()
+            .map_or(0, |b| b.chain_label.capacity());
         let fixed = core::mem::size_of::<Self>()
             + core::mem::size_of::<PrecomputedCluster3d>()
             + self.chain_id.capacity()
@@ -93,7 +134,9 @@ impl StagedChainEntry {
                 .cofactor_contact_positions
                 .len()
                 * 2
-            + self.precomputed_3d.resolved_3d.bound_cofactors.len() * 4;
+            + self.precomputed_3d.resolved_3d.bound_cofactors.len() * 4
+            + oligomer_bytes
+            + bundle_id_bytes;
         fixed.saturating_add(n.saturating_mul(eager_per_res + LAZY_CACHE_BYTES_PER_RESIDUE))
     }
 }
@@ -106,14 +149,37 @@ pub struct StagedStructureBundle {
 }
 
 impl StagedStructureBundle {
-    /// Converts a parsed inline structure into a compact [`StagedStructureBundle`].
+    /// Converts a parsed inline structure into a compact [`StagedStructureBundle`], attaching
+    /// same-frame multi-chain partner context and bundle identity when `parsed.chains.len() > 1`
+    /// (`INV-INLINE-MULTICHAIN-PARTNER-SSOT-1`, `INV-MONOMER-ZERO-OVERHEAD-4`).
     #[must_use]
     pub fn from_parsed_inline(parsed: &ParsedInlineStructure) -> Self {
-        let chains = parsed
-            .chains
-            .iter()
-            .map(StagedChainEntry::from_parsed_inline)
-            .collect();
+        let chains = if parsed.chains.len() <= 1 {
+            parsed
+                .chains
+                .iter()
+                .map(StagedChainEntry::from_parsed_inline)
+                .collect()
+        } else {
+            let bundle_id = SameFrameBundleId::from_parsed_inline_structure(parsed);
+            parsed
+                .chains
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, chain)| {
+                    let precomputed_3d =
+                        Arc::new(PrecomputedCluster3d::from_inline_chain_in_bundle(
+                            &parsed.chains,
+                            idx,
+                            bundle_id,
+                        )?);
+                    Some(StagedChainEntry::from_chain_and_precomputed(
+                        chain,
+                        precomputed_3d,
+                    ))
+                })
+                .collect()
+        };
         Self {
             format: parsed.format,
             chains,

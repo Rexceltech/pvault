@@ -229,6 +229,7 @@ fn wave14b_req1_wt_parent_vs_sequence_msa_pool_parity_and_spine_class_key_isolat
         cargo_offset_in_eval: 0,
         target_cid: None,
         parent_ref_hash: None,
+        direct_inline_p3d_addr: None,
     };
     let key_parented = SpineClassKey {
         parent_ref_hash: Some(pvault_core::types::SeqHash64::compute(&wt_res)),

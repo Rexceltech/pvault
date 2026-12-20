@@ -82,10 +82,10 @@ pub use crate::hse::{
     is_helical_or_sheet_core_with_gaps, is_helical_or_sheet_core_with_residues_and_gaps,
     is_residue_in_alpha_helix_3d, is_residue_in_alpha_helix_3d_with_gaps,
     mark_conserved_surface_patch_protected_priors, mark_interchain_3d_disulfide_pair,
-    mark_interchain_3d_interface_pair, max_pairwise_cb_dist_sq, min_cross_knuckle_cb_dist_sq,
-    overlay_conserved_surface_patch_onto_reliability, partition_cofactor_contact_clusters,
-    partition_metal_positions_into_knuckle_spans, select_apo_metal_span_3d_atoms,
-    smooth_predicted_plddt_modeled_mask, truncate_cys_audit_lists,
+    mark_interchain_3d_interface_pair, mask_low_plddt_backbone_atoms, max_pairwise_cb_dist_sq,
+    min_cross_knuckle_cb_dist_sq, overlay_conserved_surface_patch_onto_reliability,
+    partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
+    select_apo_metal_span_3d_atoms, smooth_predicted_plddt_modeled_mask, truncate_cys_audit_lists,
     valid_apo_metal_tetrad_cb_variance, verify_soft_ch_first_shell_excludes_carboxylates,
 };
 pub use crate::indel_3d::{

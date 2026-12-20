@@ -3078,3 +3078,204 @@ fn wave14a_disulfide_resolution_tier_demotes_non_asm1_under_monomer_policy() {
         "Native 2.40 A monomer must strictly outrank 1.50 A NonAssembly1AsuCopy under PreferSameSpeciesOrMonomer"
     );
 }
+
+fn shift_ideal_helix_atoms(seq: &[Residue], dx: f32) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); seq.len()];
+    let mut atoms = pvault_3d::nerf::synthesize_ideal_backbone(seq, &angles);
+    if dx != 0.0 {
+        for atom in &mut atoms {
+            for p in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
+                p[0] += dx;
+            }
+        }
+    }
+    atoms
+}
+
+#[test]
+fn build_same_frame_oligomer_context_experimental_budget_gaps_and_distant_chain() {
+    use super::{
+        SameFramePartnerChain, SameFrameSelfChain, build_same_frame_oligomer_context,
+        hash_oligomer_context_128,
+    };
+    use pvault_3d::PerResidue3dQuality;
+
+    let seq_a: Vec<Residue> = "MDAQELAKRVKDLLEKAEQLGVKVEVDGEKVKVTFDPKTA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let seq_b: Vec<Residue> = "GSVLKKLDEAAKTVAEELKKAGVEVKVDGKTVTFNPKTAE"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let atoms_a = shift_ideal_helix_atoms(&seq_a, 0.0);
+    let atoms_b_close = shift_ideal_helix_atoms(&seq_b, 5.5);
+    let atoms_c_far = shift_ideal_helix_atoms(&seq_b, 155.5);
+
+    let self_desc = SameFrameSelfChain {
+        atoms: &atoms_a,
+        quality: PerResidue3dQuality::Unannotated,
+    };
+    // 1. Distant non-contacting chain yields 0 interface marks and 0 partner residues.
+    let far_partner = SameFramePartnerChain {
+        atoms: &atoms_c_far,
+        residues: &seq_b,
+        gap_runs: &[],
+        quality: PerResidue3dQuality::Unannotated,
+        chain_label: "C",
+    };
+    let far_ctx =
+        build_same_frame_oligomer_context(&self_desc, &[far_partner], atoms_a.len() + 256)
+            .expect("evaluated distant partner");
+    assert_eq!(far_ctx.partners_evaluated, 1);
+    assert!(far_ctx.interface_mask.is_none());
+    assert!(far_ctx.interface_contacts.is_none());
+    assert!(far_ctx.partner_context.is_none());
+
+    // 2. Contacting experimental partner populates 8 A interface mask/contacts + 15 A crop.
+    let exp_q = vec![40u8; seq_b.len()];
+    let close_partner = SameFramePartnerChain {
+        atoms: &atoms_b_close,
+        residues: &seq_b,
+        gap_runs: &[],
+        quality: PerResidue3dQuality::ExperimentalHalfBFactor(&exp_q),
+        chain_label: "B",
+    };
+    let ctx = build_same_frame_oligomer_context(
+        &self_desc,
+        &[close_partner, far_partner],
+        atoms_a.len() + 256,
+    )
+    .expect("contacting complex");
+    let mask = ctx.interface_mask.as_deref().expect("interface mask");
+    assert!(mask.iter().any(|&m| m));
+    let contacts = ctx.interface_contacts.as_deref().expect("contacts");
+    assert!(
+        contacts
+            .iter()
+            .flatten()
+            .any(|(tag, dist)| tag.as_str() == "B" && *dist <= 80),
+        "expected chain B <= 8.0 A interface contact"
+    );
+    let partner = ctx.partner_context.as_ref().expect("partner context");
+    assert!(!partner.is_empty() && partner.len() <= 256);
+    assert!(partner.chain_ids.iter().all(|&cid| cid == 1));
+    assert_ne!(hash_oligomer_context_128(&ctx), (0, 0));
+    assert_ne!(
+        hash_oligomer_context_128(&ctx),
+        hash_oligomer_context_128(&far_ctx)
+    );
+
+    // 3. Tight and exhausted max_total_residues budgets.
+    let tight = build_same_frame_oligomer_context(&self_desc, &[close_partner], atoms_a.len() + 4)
+        .expect("tight budget");
+    assert!(tight.interface_mask.is_some());
+    assert_eq!(
+        tight.partner_context.as_ref().expect("tight partner").len(),
+        4
+    );
+
+    let zero_budget =
+        build_same_frame_oligomer_context(&self_desc, &[close_partner], atoms_a.len())
+            .expect("zero budget");
+    assert!(zero_budget.interface_mask.is_some());
+    assert!(zero_budget.partner_context.is_none());
+}
+
+#[test]
+fn build_same_frame_oligomer_context_predicted_plddt_guard_and_fail_safe_sentinels() {
+    use super::{SameFramePartnerChain, SameFrameSelfChain, build_same_frame_oligomer_context};
+    use pvault_3d::PerResidue3dQuality;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::UNANNOTATED_PLDDT_SENTINEL;
+
+    let seq: Vec<Residue> = "MDAQELAKRVKDLLEKAEQLGVKVEVDGEKVKVTFDPKTA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); seq.len()];
+    let atoms_a = synthesize_ideal_backbone(&seq, &angles);
+    let mut atoms_b = synthesize_ideal_backbone(&seq, &angles);
+    for atom in &mut atoms_b {
+        for p in [
+            &mut atom.n,
+            &mut atom.ca,
+            &mut atom.c,
+            &mut atom.o,
+            &mut atom.cb,
+        ] {
+            p[0] += 5.5;
+        }
+    }
+
+    let high_q = vec![88u8; seq.len()];
+    let low_q = vec![35u8; seq.len()];
+    let sentinel_q = vec![UNANNOTATED_PLDDT_SENTINEL; seq.len()];
+
+    let self_pred = SameFrameSelfChain {
+        atoms: &atoms_a,
+        quality: PerResidue3dQuality::PredictedPlddt(&high_q),
+    };
+
+    // 1. All-disordered partner (pLDDT = 35 < 50) contributes 0 contacts and 0 partner residues.
+    let low_partner = SameFramePartnerChain {
+        atoms: &atoms_b,
+        residues: &seq,
+        gap_runs: &[],
+        quality: PerResidue3dQuality::PredictedPlddt(&low_q),
+        chain_label: "B",
+    };
+    let low_ctx = build_same_frame_oligomer_context(&self_pred, &[low_partner], seq.len() + 256);
+    assert!(
+        low_ctx.is_none(),
+        "all-disordered pLDDT < 50 partner must produce None (0 contacts, 0 partner residues)"
+    );
+
+    // 2. Interior disordered dip on partner emits exact PolymerGapRun while retaining ordered flanks.
+    let mut mixed_q = vec![88u8; seq.len()];
+    for q in &mut mixed_q[10..15] {
+        *q = 30;
+    }
+    let mixed_partner = SameFramePartnerChain {
+        atoms: &atoms_b,
+        residues: &seq,
+        gap_runs: &[],
+        quality: PerResidue3dQuality::PredictedPlddt(&mixed_q),
+        chain_label: "B",
+    };
+    let mixed_ctx =
+        build_same_frame_oligomer_context(&self_pred, &[mixed_partner], seq.len() + 256)
+            .expect("mixed pLDDT partner");
+    let mixed_p = mixed_ctx.partner_context.as_ref().expect("mixed partner");
+    assert!(
+        !mixed_p
+            .partner_orig_res_idx
+            .iter()
+            .any(|&idx| (10..15).contains(&idx)),
+        "pLDDT < 50 residues 10..15 must be excluded from partner_context"
+    );
+    assert!(
+        !mixed_p.partner_gap_runs.is_empty(),
+        "excluded interior low-pLDDT partner span must emit PolymerGapRun"
+    );
+
+    // 3. UNANNOTATED_PLDDT_SENTINEL (255) and Unannotated fail safe to retained contacts.
+    let sentinel_partner = SameFramePartnerChain {
+        atoms: &atoms_b,
+        residues: &seq,
+        gap_runs: &[],
+        quality: PerResidue3dQuality::PredictedPlddt(&sentinel_q),
+        chain_label: "B",
+    };
+    let sentinel_ctx =
+        build_same_frame_oligomer_context(&self_pred, &[sentinel_partner], seq.len() + 256)
+            .expect("sentinel partner fails safe");
+    assert!(sentinel_ctx.interface_mask.is_some());
+    assert!(sentinel_ctx.partner_context.is_some());
+}

@@ -96,7 +96,7 @@ fn project_pair_atom_masks(
     }
 }
 
-fn project_interchain_3d_disulfide_pair(
+fn project_interchain_3d_disulfide_pair_premasked(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
 ) -> bool {
@@ -151,6 +151,20 @@ fn project_interchain_3d_disulfide_pair(
     )
 }
 
+fn project_interchain_3d_disulfide_pair(
+    chain_a: &mut InterfaceChainProjection<'_>,
+    chain_b: &mut InterfaceChainProjection<'_>,
+) -> bool {
+    let masked_a =
+        pvault_3d::mask_low_plddt_backbone_atoms(chain_a.atoms, chain_a.p3d_ctx.quality_track());
+    let masked_b =
+        pvault_3d::mask_low_plddt_backbone_atoms(chain_b.atoms, chain_b.p3d_ctx.quality_track());
+    project_interchain_3d_disulfide_pair_premasked(
+        &mut chain_a.with_atoms(masked_a.as_ref()),
+        &mut chain_b.with_atoms(masked_b.as_ref()),
+    )
+}
+
 #[derive(Copy, Clone, Default)]
 struct InterfacePairOutcome {
     has_contacts: bool,
@@ -160,21 +174,26 @@ struct InterfacePairOutcome {
 /// Projects inter-chain 3D contacts (`pvault_3d::mark_interchain_3d_interface_pair`) and covalent
 /// inter-chain disulfide bridges (`pvault_3d::mark_interchain_3d_disulfide_pair`) onto both
 /// construct masks strictly when the pair passes the `>= 10` inter-chain $C_\alpha \le 8.0\text{ \AA}$
-/// crystal-packing guard (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`).
+/// crystal-packing guard (`INV-2`, `INV-3`, `INV-D3-INTERCHAIN-DISULFIDE-1`,
+/// `INV-PREDICTED-PARTNER-PLDDT-GUARD-2`).
 fn project_interchain_3d_contact_pair(
     chain_a: &mut InterfaceChainProjection<'_>,
     chain_b: &mut InterfaceChainProjection<'_>,
 ) -> InterfacePairOutcome {
+    let masked_a =
+        pvault_3d::mask_low_plddt_backbone_atoms(chain_a.atoms, chain_a.p3d_ctx.quality_track());
+    let masked_b =
+        pvault_3d::mask_low_plddt_backbone_atoms(chain_b.atoms, chain_b.p3d_ctx.quality_track());
+    let atoms_a = masked_a.as_ref();
+    let atoms_b = masked_b.as_ref();
     if !has_min_interchain_ca_contacts(
-        chain_a.atoms,
-        chain_b.atoms,
+        atoms_a,
+        atoms_b,
         QUATERNARY_CA_CONTACT_DIST_A,
         MIN_QUATERNARY_CA_CONTACTS,
     ) {
         return InterfacePairOutcome::default();
     }
-    let atoms_a = chain_a.atoms;
-    let atoms_b = chain_b.atoms;
     let _ = project_pair_atom_masks(
         &mut PairMaskTarget {
             projection: chain_a.projection,
@@ -191,7 +210,10 @@ fn project_interchain_3d_contact_pair(
             true
         },
     );
-    let has_disulfide = project_interchain_3d_disulfide_pair(chain_a, chain_b);
+    let has_disulfide = project_interchain_3d_disulfide_pair_premasked(
+        &mut chain_a.with_atoms(atoms_a),
+        &mut chain_b.with_atoms(atoms_b),
+    );
     InterfacePairOutcome {
         has_contacts: true,
         has_disulfide,
@@ -720,6 +742,33 @@ fn project_shared_entry_pairwise_interfaces(
     Some(any_disulfide)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SharedComplexPairKind {
+    SameFrameInlineBundle,
+    SharedPdbStem,
+}
+
+fn classify_shared_complex_pair(
+    p3d_i: &PrecomputedCluster3d,
+    p3d_j: &PrecomputedCluster3d,
+) -> Option<SharedComplexPairKind> {
+    if let (Some(bi), Some(bj)) = (p3d_i.same_frame_bundle(), p3d_j.same_frame_bundle())
+        && bi.bundle_id == bj.bundle_id
+        && bi.chain_label != bj.chain_label
+    {
+        return Some(SharedComplexPairKind::SameFrameInlineBundle);
+    }
+    if let (Some((stem_i, chain_i)), Some((stem_j, chain_j))) = (
+        p3d_i.pdb_entry_and_chain_id(),
+        p3d_j.pdb_entry_and_chain_id(),
+    ) && stem_i == stem_j
+        && chain_i != chain_j
+    {
+        return Some(SharedComplexPairKind::SharedPdbStem);
+    }
+    None
+}
+
 pub(super) fn mark_pairwise_interchain_3d_interfaces(
     prepared: &[PreparedChainState],
     spines: &mut [PrecomputedChainSpine],
@@ -739,15 +788,9 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
             ) else {
                 continue;
             };
-            let (Some((stem_i, chain_i)), Some((stem_j, chain_j))) = (
-                p3d_i.pdb_entry_and_chain_id(),
-                p3d_j.pdb_entry_and_chain_id(),
-            ) else {
+            let Some(pair_kind) = classify_shared_complex_pair(p3d_i, p3d_j) else {
                 continue;
             };
-            if stem_i != stem_j || chain_i == chain_j {
-                continue;
-            }
             let mut iface_i = InterfaceChainProjection {
                 atoms: &p3d_i.atoms0,
                 p3d_ctx: p3d_i.as_ref(),
@@ -764,7 +807,10 @@ pub(super) fn mark_pairwise_interchain_3d_interfaces(
                 mask: &mut sp_j.quaternary_interface_mask,
                 disulfide_mask: &mut sp_j.interchain_disulfide_mask,
             };
-            if let Some(p3d) = p3d_opt
+            if pair_kind == SharedComplexPairKind::SharedPdbStem
+                && p3d_i.p3d_chain_id().is_some()
+                && p3d_j.p3d_chain_id().is_some()
+                && let Some(p3d) = p3d_opt
                 && let (Some((cid_i, meta_i)), Some((cid_j, meta_j))) = (
                     resolve_precomputed_p3d_cid_and_meta(p3d, p3d_i),
                     resolve_precomputed_p3d_cid_and_meta(p3d, p3d_j),

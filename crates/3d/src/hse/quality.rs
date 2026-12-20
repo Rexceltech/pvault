@@ -4,6 +4,7 @@
 
 use crate::nerf::BackboneResidueAtoms;
 use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs};
+use std::borrow::Cow;
 
 /// Maximum contiguous strictly-interior predicted-model low-`pLDDT` dip (`<= 2 aa`) flanked on
 /// BOTH sides by modeled residues that is closed before flicker bridging (`INV-W9C-PLDDT-SMOOTH-1`;
@@ -368,4 +369,35 @@ pub fn compute_experimental_bfactor_z_scores(half_bfactors: &[u8], len: usize) -
         }
     }
     z_scores
+}
+
+/// Masks predicted-structure residues with decoded `pLDDT < 50` (Jumper et al. 2021 disorder
+/// threshold, matching `unmodeled_3d_spans`) to non-finite coordinates while preserving exact
+/// slice length and residue indexing (`INV-PREDICTED-PARTNER-PLDDT-GUARD-2`).
+///
+/// Zero-allocation (`Cow::Borrowed`) on experimental structures (`ExperimentalHalfBFactor`),
+/// unannotated models (`Unannotated`), and predicted chains with zero `pLDDT < 50` residues.
+/// Missing/unannotated sentinel bytes (`> 100`, e.g. `255`) and out-of-bounds indices fail safe
+/// to retained coordinates.
+#[must_use]
+pub fn mask_low_plddt_backbone_atoms<'a>(
+    atoms: &'a [BackboneResidueAtoms],
+    quality: PerResidue3dQuality<'_>,
+) -> Cow<'a, [BackboneResidueAtoms]> {
+    if !quality.is_predicted()
+        || !(0..atoms.len()).any(|idx| quality.is_predicted_low_plddt_at(idx))
+    {
+        return Cow::Borrowed(atoms);
+    }
+    let mut masked = atoms.to_vec();
+    for (idx, atom) in masked.iter_mut().enumerate() {
+        if quality.is_predicted_low_plddt_at(idx) {
+            atom.n = [f32::NAN; 3];
+            atom.ca = [f32::NAN; 3];
+            atom.c = [f32::NAN; 3];
+            atom.o = [f32::NAN; 3];
+            atom.cb = [f32::NAN; 3];
+        }
+    }
+    Cow::Owned(masked)
 }

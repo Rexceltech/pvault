@@ -1956,3 +1956,176 @@ fn pvvep08_real_frozen_v82_poe_c2_fold1_smoke_test() {
         .expect("real v8.2 insertion");
     assert!(del_bits.is_finite() && ins_bits.is_finite());
 }
+
+fn test_aa3(r: Residue) -> &'static str {
+    match r.to_ascii_upper() {
+        b'A' => "ALA",
+        b'C' => "CYS",
+        b'D' => "ASP",
+        b'E' => "GLU",
+        b'F' => "PHE",
+        b'G' => "GLY",
+        b'H' => "HIS",
+        b'I' => "ILE",
+        b'K' => "LYS",
+        b'L' => "LEU",
+        b'M' => "MET",
+        b'N' => "ASN",
+        b'P' => "PRO",
+        b'Q' => "GLN",
+        b'R' => "ARG",
+        b'S' => "SER",
+        b'T' => "THR",
+        b'V' => "VAL",
+        b'W' => "TRP",
+        b'Y' => "TYR",
+        _ => "UNK",
+    }
+}
+
+fn make_inline_exp_pdb(chains: &[(char, &str, [f32; 3])]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("EXPDTA    X-RAY DIFFRACTION\n");
+    let mut serial = 1usize;
+    for &(cid, seq, shift) in chains {
+        let res = residues_from_ascii(seq);
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); res.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&res, &angles);
+        for (idx, (r, bb)) in res.iter().zip(atoms.iter()).enumerate() {
+            let rn = test_aa3(*r);
+            let rs = idx + 1;
+            for (aname, elem, xyz) in [
+                (" N  ", "N", bb.n),
+                (" CA ", "C", bb.ca),
+                (" C  ", "C", bb.c),
+                (" O  ", "O", bb.o),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "ATOM  {serial:5} {aname} {rn} {cid}{rs:4}    {:8.3}{:8.3}{:8.3}  1.00 20.00           {elem}",
+                    xyz[0] + shift[0],
+                    xyz[1] + shift[1],
+                    xyz[2] + shift[2],
+                );
+                serial += 1;
+            }
+        }
+        let _ = writeln!(out, "TER");
+    }
+    out.push_str("END\n");
+    out
+}
+
+#[test]
+fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
+    use pvault_3d::pdb_ingest::parse_inline_structure_chains;
+    use pvault_core::biophysics::pvvep::{SyntheticPvvep07Spec, build_synthetic_pvvep07_buf};
+    use pvault_query::service::discovery::{PrecomputedCluster3d, SameFrameBundleId};
+
+    let seq_a = "MDAQELAKRVKDLLEKAEQLGVKVEVDGEKVKVTFDPKTAEELAKKVKEI";
+    let seq_b = "GSVLKKLDEAAKTVAEELKKAGVEVKVDGKTVTFNPKTAEELAKKVKEIL";
+    let ref_res = residues_from_ascii(seq_a);
+
+    let parsed_mono =
+        parse_inline_structure_chains(&make_inline_exp_pdb(&[('A', seq_a, [0.0, 0.0, 0.0])]), None)
+            .expect("parse mono");
+    let p3d_mono = PrecomputedCluster3d::from_inline_chain(&parsed_mono.chains[0]);
+    assert!(p3d_mono.inline_oligomer_context().is_none());
+    assert_eq!(p3d_mono.inline_oligomer_hash(), (0, 0));
+
+    let parsed_c1 = parse_inline_structure_chains(
+        &make_inline_exp_pdb(&[('A', seq_a, [0.0, 0.0, 0.0]), ('B', seq_b, [5.5, 0.0, 0.0])]),
+        None,
+    )
+    .expect("parse c1");
+    let bid_c1 = SameFrameBundleId::from_parsed_inline_structure(&parsed_c1);
+    let p3d_c1 = PrecomputedCluster3d::from_inline_chain_in_bundle(&parsed_c1.chains, 0, bid_c1)
+        .expect("c1 bundle");
+
+    let parsed_c2 = parse_inline_structure_chains(
+        &make_inline_exp_pdb(&[('A', seq_a, [0.0, 0.0, 0.0]), ('B', seq_b, [7.2, 0.8, 0.0])]),
+        None,
+    )
+    .expect("parse c2");
+    let bid_c2 = SameFrameBundleId::from_parsed_inline_structure(&parsed_c2);
+    let p3d_c2 = PrecomputedCluster3d::from_inline_chain_in_bundle(&parsed_c2.chains, 0, bid_c2)
+        .expect("c2 bundle");
+
+    assert_ne!(p3d_c1.inline_oligomer_hash(), (0, 0));
+    assert_ne!(p3d_c1.inline_oligomer_hash(), p3d_c2.inline_oligomer_hash());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let buf = build_synthetic_pvvep07_buf(SyntheticPvvep07Spec::default());
+    let vep_path = tmp.path().join("pvvep07.pvvep");
+    std::fs::write(&vep_path, buf.as_bytes()).expect("write vep");
+    let model = MappedPvvepModel::open(&vep_path).expect("open vep");
+
+    let mut cache = ChainVepCache::default();
+    assert!(cache.resolve_or_cache_oligomer_context(&p3d_mono).is_none());
+    let rel_mono = cache.base_atom_reliability(&p3d_mono).to_vec();
+    let land_mono = cache
+        .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
+            &PvvepLandscapeRequest {
+                model: &model,
+                ref_residues: &ref_res,
+                p3d: Some(&p3d_mono),
+                msa_ctx: None,
+                allow_msa: false,
+                allow_3d: true,
+            },
+        )
+        .expect("monomer landscape");
+
+    let ctx_c1 = cache
+        .resolve_or_cache_oligomer_context(&p3d_c1)
+        .expect("c1 oligomer context");
+    assert!(ctx_c1.interface_mask.is_some() && ctx_c1.partner_context.is_some());
+    assert_ne!(rel_mono, cache.base_atom_reliability(&p3d_c1));
+    let land_c1 = cache
+        .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
+            &PvvepLandscapeRequest {
+                model: &model,
+                ref_residues: &ref_res,
+                p3d: Some(&p3d_c1),
+                msa_ctx: None,
+                allow_msa: false,
+                allow_3d: true,
+            },
+        )
+        .expect("c1 landscape");
+    assert!(!Arc::ptr_eq(&land_mono, &land_c1));
+    assert_eq!(cache.cached_landscape_count(), 2);
+
+    let land_c2 = cache
+        .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
+            &PvvepLandscapeRequest {
+                model: &model,
+                ref_residues: &ref_res,
+                p3d: Some(&p3d_c2),
+                msa_ctx: None,
+                allow_msa: false,
+                allow_3d: true,
+            },
+        )
+        .expect("c2 landscape");
+    assert!(!Arc::ptr_eq(&land_c1, &land_c2));
+
+    let any_diff = |a: &PvvepProteinLandscape, b: &PvvepProteinLandscape| {
+        (0..ref_res.len()).any(|pos| {
+            let sa = a.score_substitutions(&[(pos, Residue::W.as_u8())]);
+            let sb = b.score_substitutions(&[(pos, Residue::W.as_u8())]);
+            match (sa, sb) {
+                (Some(va), Some(vb)) => va.delta_e_total.to_bits() != vb.delta_e_total.to_bits(),
+                _ => false,
+            }
+        })
+    };
+    assert!(
+        any_diff(&land_mono, &land_c1),
+        "contacting inline partner must measurably change PVVEP landscape vs. monomer"
+    );
+    assert!(
+        any_diff(&land_c1, &land_c2),
+        "shifted partner geometry must produce distinct PVVEP landscape (no cache collision)"
+    );
+}

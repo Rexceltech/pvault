@@ -19,12 +19,13 @@ pub use resolve::{
     BidirectionalCompleteTier, BioHoloPriority, DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS,
     DisulfideResolutionTier, ExactWtTier, FoldedCoreCompleteTier, MonomerAssemblyPreference,
     MonomerAuthorityTier, PARTNER_INTERFACE_CROP_CUTOFF_A, PreSpeciesAuthorityTier,
-    Pv3dAsm2OligomerContext, StructuralAccuracyTier, TargetCompletenessTier, TemplateCoverageTier,
-    TemplateIdentityTier, TemplatePostIdentityTieKey, TemplateRankKey, TemplateRankingPolicy,
-    are_same_species_tax_ids, chain_has_cross_species_assembly1_partner_in_view,
+    Pv3dAsm2OligomerContext, SameFramePartnerChain, SameFrameSelfChain, StructuralAccuracyTier,
+    TargetCompletenessTier, TemplateCoverageTier, TemplateIdentityTier, TemplatePostIdentityTieKey,
+    TemplateRankKey, TemplateRankingPolicy, are_same_species_tax_ids,
+    build_same_frame_oligomer_context, chain_has_cross_species_assembly1_partner_in_view,
     classify_assembly1_partner_species_in_view,
-    compute_pv3dasm2_oligomer_interface_mask_with_filter, optimistic_target_cov_pct,
-    order_service_refs_for_accession, order_services_for_accession,
+    compute_pv3dasm2_oligomer_interface_mask_with_filter, hash_oligomer_context_128,
+    optimistic_target_cov_pct, order_service_refs_for_accession, order_services_for_accession,
     resolve_pv3dasm2_oligomer_context, resolve_pv3dasm2_oligomer_context_with_filter,
 };
 #[cfg(test)]

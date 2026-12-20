@@ -14,6 +14,7 @@ pub(crate) struct SpineClassKey {
     pub(crate) cargo_offset_in_eval: u16,
     pub(crate) target_cid: Option<ClusterId>,
     pub(crate) parent_ref_hash: Option<pvault_core::types::SeqHash64>,
+    pub(crate) direct_inline_p3d_addr: Option<usize>,
 }
 
 fn build_spine_class_key(
@@ -23,17 +24,25 @@ fn build_spine_class_key(
     valid: &crate::ValidPreparedChain,
     target_cid: Option<ClusterId>,
 ) -> SpineClassKey {
-    let parent_ref_hash = asm_input
+    let parent_target = asm_input
         .parent_anchored_targets
         .get(idx)
-        .and_then(Option::as_ref)
-        .map(|t| t.ref_hash);
+        .and_then(Option::as_ref);
+    let parent_ref_hash = parent_target.map(|t| t.ref_hash);
+    let direct_inline_p3d_addr = parent_target.and_then(|t| match &t.source_override {
+        super::frames::ParentTemplateSourceOverride::DirectInlineStructure(p3d) => {
+            Some(std::sync::Arc::as_ptr(p3d).addr())
+        }
+        super::frames::ParentTemplateSourceOverride::DirectP3dChain(_)
+        | super::frames::ParentTemplateSourceOverride::VaultAnchored { .. } => None,
+    });
     SpineClassKey {
         chain_kind,
         cassette_strip_kind: valid.cassette_strip_kind,
         cargo_offset_in_eval: valid.cargo_offset_in_eval,
         target_cid,
         parent_ref_hash,
+        direct_inline_p3d_addr,
     }
 }
 
@@ -383,6 +392,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             &mut covalent_edges,
         );
         propagate_homotypic_partial_template_masks(asm_input.prepared, asm_input.partition, spines);
+
+        // Single-chain queries against a multi-chain uploaded/staged complex (Rules 1 & 3 in
+        // `parent_input.rs`) carry sibling partner contacts on `inline_oligomer_context()`;
+        // project `interface_mask` through `ModelAtom -> Construct` so `surface_audit` (`SAP-8Å`,
+        // `protected_interface_residues_count`), `cys_metal_solver`, and rescue stay 100%
+        // consistent with `PVVEP` (`INV-INLINE-SAMEFRAME-PAIRING-3`).
+        if spines.len() == 1
+            && let Some(sp) = spines.first_mut()
+            && let Some(p3d) = sp.pre_resolved_3d.as_ref()
+            && let Some(proj) = sp.core.projection.as_ref()
+            && let Some(iface_mask) = p3d
+                .inline_oligomer_context()
+                .and_then(|ctx| ctx.interface_mask.as_deref())
+            && iface_mask.len() == p3d.atoms0.len()
+        {
+            proj.project_atom_mask_to_construct(
+                pvault_core::types::FrameMaskRef::<pvault_core::types::ModelAtom>::new(iface_mask),
+                &mut sp.quaternary_interface_mask,
+            );
+        }
 
         for (sp, prep) in spines.iter_mut().zip(asm_input.prepared) {
             let Some((_, valid)) = prep.as_valid() else {

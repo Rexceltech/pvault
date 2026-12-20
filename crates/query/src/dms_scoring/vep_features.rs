@@ -1714,7 +1714,7 @@ pub(super) fn resolve_vep_assay_backbone(
     }
     match cfg.mode {
         DmsScoringMode::Standalone => {
-            load_manifest_standalone_pdb_backbone(cfg, entry, max_residues).map(|bb| {
+            load_manifest_standalone_pdb_backbone(cfg, entry, Some(wt), max_residues).map(|bb| {
                 ResolvedVepBackbone {
                     backbone: bb,
                     p3d_chain_id: None,
@@ -2444,7 +2444,7 @@ fn resolve_standalone_giant_vep_3d(
             }
             tried_names.push(token.to_owned());
             if let Some(pdb_path) = resolve_existing_file(pdb_dir, token)
-                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source)
+                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source, Some(wt))
             {
                 let resolved = ResolvedVepBackbone {
                     backbone: bb,
@@ -2473,7 +2473,7 @@ fn resolve_standalone_giant_vep_3d(
             }
             tried_names.push(name.clone());
             if let Some(pdb_path) = resolve_existing_file(pdb_dir, &name)
-                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source)
+                && let Some(bb) = load_standalone_pdb_backbone(&pdb_path, pdb_source, Some(wt))
             {
                 let resolved = ResolvedVepBackbone {
                     backbone: bb,
