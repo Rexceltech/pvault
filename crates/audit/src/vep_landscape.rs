@@ -3138,23 +3138,32 @@ fn plan_giant_batch_windows(
                 extra_subs,
                 ..
             } => {
+                // Internal insertions evaluate the junction between `del_start0 - 1` and
+                // `del_start0` in `UnifiedMdi`, so any covering window must contain both flanking
+                // residues `[del_start0 - 1, del_start0 + 1)` (`1 <= local_ds <= win_len - 1`).
+                let (indel_req_s, indel_req_e) =
+                    if *del_start0 == *del_end0 && *del_start0 > 0 && *del_end0 < full_len {
+                        (*del_start0 - 1, *del_end0 + 1)
+                    } else {
+                        (*del_start0, *del_end0)
+                    };
                 if extra_subs.is_empty() {
                     joint_indel_entry[entry_idx] = true;
-                    indel_spans.push((entry_idx, *del_start0, *del_end0));
+                    indel_spans.push((entry_idx, indel_req_s, indel_req_e));
                 } else {
                     let min_s = extra_subs
                         .iter()
                         .map(|&(p, _)| p)
-                        .fold(*del_start0, usize::min);
+                        .fold(indel_req_s, usize::min);
                     let max_e = extra_subs
                         .iter()
                         .map(|&(p, _)| p + 1)
-                        .fold(*del_end0, usize::max);
+                        .fold(indel_req_e, usize::max);
                     if max_e.saturating_sub(min_s) <= MAX_VEP_SEQ_LEN {
                         joint_indel_entry[entry_idx] = true;
                         indel_spans.push((entry_idx, min_s, max_e));
                     } else {
-                        indel_spans.push((entry_idx, *del_start0, *del_end0));
+                        indel_spans.push((entry_idx, indel_req_s, indel_req_e));
                         sub_pos_sets.push(extra_subs.iter().map(|&(p, _)| p).collect());
                     }
                 }
@@ -3935,6 +3944,48 @@ mod tests {
                 > 1e-6,
             "straddling double mutant at 2047:2049 must preserve non-zero pairwise J_ij epistasis"
         );
+    }
+
+    #[test]
+    fn giant_chain_internal_insertion_boundary_flanks_prevent_false_terminal_abstention() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let giant_seq: String = "ACDEFGHIKLMNPQRSTVWY".repeat(130); // 2,600 aa
+        let pdb = helical_pdb_text(&giant_seq, 'A');
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+
+        let aa_101 = giant_seq.as_bytes()[100] as char;
+        let aa_102 = giant_seq.as_bytes()[101] as char;
+        let aa_2148 = giant_seq.as_bytes()[2147] as char;
+        let alt_for = |wt: char| if wt == 'A' { 'V' } else { 'A' };
+        // `ins100_GG` + sub at 2148: flanks [99..101) + pos 2147 => span 2049 > 2048 -> splits cleanly.
+        let v_split_left = format!("ins100_GG:{aa_2148}2148{}", alt_for(aa_2148));
+        // sub at 101 + `ins2148_GG`: pos 100 + flanks [2147..2149) => span 2049 > 2048 -> splits cleanly.
+        let v_split_right = format!("{aa_101}101{}:ins2148_GG", alt_for(aa_101));
+        // sub at 102 + `ins2148_GG`: pos 101 + flanks [2147..2149) => span 2048 <= 2048 -> joint [101..2149), local_ds=2047.
+        let v_joint_boundary = format!("{aa_102}102{}:ins2148_GG", alt_for(aa_102));
+
+        let batch = VepLandscapeDriver::score_variants_batch(
+            &ctx,
+            VepTargetInput::InlineStructure {
+                text: &pdb,
+                chain: Some("A"),
+            },
+            &[v_split_left, v_split_right, v_joint_boundary],
+            None,
+        )
+        .expect("giant internal insertion boundary batch");
+
+        for (idx, v) in batch.variants.iter().enumerate() {
+            assert_eq!(
+                v.status,
+                VepVariantScoreStatus::Scored,
+                "variant {idx} ({}) must not falsely abstain as terminal insertion",
+                v.raw_spec
+            );
+            assert!(v.total_delta_e.is_some());
+            assert!(v.struct3d_delta_e.is_none() && v.evo_delta_e.is_none());
+        }
     }
 
     #[test]
