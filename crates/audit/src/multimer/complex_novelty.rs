@@ -1046,7 +1046,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         .and_then(ExperimentalResolution::from_angstroms)
                 })
                 .map(ExperimentalResolution::angstroms);
-            let hit_tm = hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let hit_tm = hit.tm_score.filter(|v| v.is_finite());
             let exact_pct_id_1d = TemplateCoverageMetrics::exact_hit_pct_id_1d(hit);
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
@@ -1093,7 +1093,7 @@ pub(super) struct HitAlignmentSummary {
     pub(super) pct_id_1d: u8,
     pub(super) cov_query: u8,
     pub(super) cov_target: u8,
-    pub(super) tm_score: f32,
+    pub(super) tm_score: Option<f32>,
     pub(super) resolution_x100: u16,
     pub(super) target_span: pvault_core::types::ModelAtomSpan1,
 }
@@ -1104,12 +1104,12 @@ impl HitAlignmentSummary {
             self.pct_id_1d,
             self.cov_query,
             self.cov_target,
-            tm_milli_i32(self.tm_score),
+            self.tm_score.map_or(-1, tm_milli_i32),
         )
     }
 
     fn is_strong_paralog_match(&self) -> bool {
-        self.tm_score >= 0.60 || (self.pct_id_1d >= 35 && self.cov_query >= 50)
+        self.tm_score.is_some_and(|tm| tm >= 0.60) || (self.pct_id_1d >= 35 && self.cov_query >= 50)
     }
 
     /// Returns `true` iff two query chains map to overlapping residue intervals (`>= 30%` of the
@@ -1770,7 +1770,7 @@ fn ingest_hits_by_stem(
                 pct_id_1d: TemplateCoverageMetrics::exact_hit_pct_id_1d(hit),
                 cov_query: hit.cov_query,
                 cov_target: hit.cov_target,
-                tm_score: hit.tm_score.filter(|v| v.is_finite()).unwrap_or(0.0),
+                tm_score: hit.tm_score.filter(|v| v.is_finite()),
                 resolution_x100: hit
                     .resolution_angstroms
                     .and_then(ExperimentalResolution::from_angstroms)
@@ -1978,6 +1978,7 @@ struct RankedSharedAssembly {
     min_id: u8,
     min_cov_query: u8,
     min_cov_target: u8,
+    all_subunits_have_tm: bool,
     sum_cov_weighted_tm: u64,
     sum_tm_micro: u64,
     sum_cov_query: u32,
@@ -2060,21 +2061,22 @@ fn build_ranked_shared_assembly(
     let max_cov_query = mappings.iter().map(|m| m.cov_query).max().unwrap_or(0);
     let max_tm_score = mappings
         .iter()
-        .map(|m| {
-            if m.tm_score.is_finite() {
-                m.tm_score
-            } else {
-                0.0
-            }
-        })
-        .fold(0.0_f32, f32::max);
+        .filter_map(|m| m.tm_score.filter(|v| v.is_finite()))
+        .reduce(f32::max);
+    let all_subunits_have_tm = !mappings.is_empty()
+        && mappings
+            .iter()
+            .all(|m| m.tm_score.is_some_and(f32::is_finite));
     let sum_cov_weighted_tm: u64 = mappings
         .iter()
-        .map(|m| u64::from(tm_micro_u32(m.tm_score)).saturating_mul(u64::from(m.cov_query)))
+        .filter_map(|m| {
+            m.tm_score
+                .map(|tm| u64::from(tm_micro_u32(tm)).saturating_mul(u64::from(m.cov_query)))
+        })
         .sum();
     let sum_tm_micro: u64 = mappings
         .iter()
-        .map(|m| u64::from(tm_micro_u32(m.tm_score)))
+        .filter_map(|m| m.tm_score.map(|tm| u64::from(tm_micro_u32(tm))))
         .sum();
     let sum_cov_query: u32 = mappings.iter().map(|m| u32::from(m.cov_query)).sum();
     let resolution_angstroms = (effective_resolution_x100 != u16::MAX)
@@ -2093,6 +2095,7 @@ fn build_ranked_shared_assembly(
         min_id,
         min_cov_query,
         min_cov_target,
+        all_subunits_have_tm,
         sum_cov_weighted_tm,
         sum_tm_micro,
         sum_cov_query,
@@ -2231,26 +2234,70 @@ fn collect_bipartite_shared_pdb_assemblies(
 /// Deterministically sorts all shared multi-chain PDB assemblies without truncating so internal
 /// Stage-5 consumers (`interfaces.rs`, pairing, membrane-bridging) see the complete ranked
 /// universe (`INV-W3C-SHARED-PDB-RANK-2`).
+///
+/// Partitions assemblies into disjoint `(subunit_count, coverage_ranking_tier)` cohorts and
+/// applies a symmetric cohort-invariant total order: when every assembly in a cohort has verified
+/// Kabsch `tm_score` on all mapped subunits, `sum_cov_weighted_tm` / `sum_tm_micro` lead; when
+/// any assembly in the cohort lacks superposition (`tm_score: None`), coverage completeness and
+/// resolution lead so a stray partial `Some(0.346)` hit can never outrank an unsuperposed
+/// higher-coverage / higher-resolution complex.
 fn sort_ranked_shared_assemblies(
     mut ranked: Vec<RankedSharedAssembly>,
 ) -> Vec<SharedPdbAssemblyDto> {
+    let mut cohort_all_verified_tm: BTreeMap<(usize, MonomerFullCoverageTier), bool> =
+        BTreeMap::new();
+    for item in &ranked {
+        let cohort = (
+            item.dto.subunit_mappings.len(),
+            item.coverage_ranking_tier(),
+        );
+        cohort_all_verified_tm
+            .entry(cohort)
+            .and_modify(|all_tm| *all_tm &= item.all_subunits_have_tm)
+            .or_insert(item.all_subunits_have_tm);
+    }
     ranked.sort_by(|a, b| {
+        let cohort_a = (a.dto.subunit_mappings.len(), a.coverage_ranking_tier());
+        let cohort_b = (b.dto.subunit_mappings.len(), b.coverage_ranking_tier());
         b.dto
             .subunit_mappings
             .len()
             .cmp(&a.dto.subunit_mappings.len())
             .then_with(|| a.coverage_ranking_tier().cmp(&b.coverage_ranking_tier()))
-            .then_with(|| b.sum_cov_weighted_tm.cmp(&a.sum_cov_weighted_tm))
-            .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
-            .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))
-            .then_with(|| b.min_cov_query.cmp(&a.min_cov_query))
             .then_with(|| {
-                a.effective_resolution_x100
-                    .cmp(&b.effective_resolution_x100)
+                debug_assert_eq!(cohort_a, cohort_b);
+                let use_tm_primary = cohort_all_verified_tm
+                    .get(&cohort_a)
+                    .copied()
+                    .unwrap_or(false);
+                if use_tm_primary {
+                    b.sum_cov_weighted_tm
+                        .cmp(&a.sum_cov_weighted_tm)
+                        .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
+                        .then_with(|| b.sum_cov_query.cmp(&a.sum_cov_query))
+                        .then_with(|| b.min_cov_query.cmp(&a.min_cov_query))
+                        .then_with(|| {
+                            a.effective_resolution_x100
+                                .cmp(&b.effective_resolution_x100)
+                        })
+                        .then_with(|| b.min_id.cmp(&a.min_id))
+                        .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
+                        .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
+                } else {
+                    b.sum_cov_query
+                        .cmp(&a.sum_cov_query)
+                        .then_with(|| b.min_cov_query.cmp(&a.min_cov_query))
+                        .then_with(|| {
+                            a.effective_resolution_x100
+                                .cmp(&b.effective_resolution_x100)
+                        })
+                        .then_with(|| b.min_id.cmp(&a.min_id))
+                        .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
+                        .then_with(|| b.sum_cov_weighted_tm.cmp(&a.sum_cov_weighted_tm))
+                        .then_with(|| b.sum_tm_micro.cmp(&a.sum_tm_micro))
+                        .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
+                }
             })
-            .then_with(|| b.min_id.cmp(&a.min_id))
-            .then_with(|| b.dto.max_pct_id_1d.cmp(&a.dto.max_pct_id_1d))
-            .then_with(|| a.dto.pdb_id.cmp(&b.dto.pdb_id))
     });
     ranked.into_iter().map(|r| r.dto).collect()
 }
@@ -2352,7 +2399,7 @@ fn compute_class_entity_weight(
     copies_i64 * 1_000_000_000
         + i64::from(edge.pct_id_1d) * 100_000
         + i64::from(edge.cov_query) * 1_000
-        + i64::from(tm_milli_i32(edge.tm_score))
+        + i64::from(edge.tm_score.map_or(0, tm_milli_i32))
 }
 
 /// Exact integer Kuhn-Munkres (`Hungarian`) maximum-weight bipartite matching over
@@ -2683,7 +2730,10 @@ fn record_paralog_competition_witnesses(
                 is_multichain_assembly: ctx.is_multichain_assembly,
                 min_pct_id: edge_u.pct_id_1d.min(edge_v.pct_id_1d),
                 min_cov: edge_u.cov_query.min(edge_v.cov_query),
-                min_tm_milli: tm_milli_i32(edge_u.tm_score).min(tm_milli_i32(edge_v.tm_score)),
+                min_tm_milli: edge_u
+                    .tm_score
+                    .map_or(0, tm_milli_i32)
+                    .min(edge_v.tm_score.map_or(0, tm_milli_i32)),
                 pdb_id: ctx.pdb_id.to_owned(),
                 pdb_chain: materialized_pdb_chain
                     .unwrap_or(edge_u.pdb_chain.as_str())

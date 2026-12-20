@@ -822,21 +822,29 @@ fn append_shared_pdb_assemblies_text(
             .subunit_mappings
             .iter()
             .map(|m| {
+                let tm_clause = m
+                    .tm_score
+                    .filter(|v| v.is_finite())
+                    .map_or_else(String::new, |v| format!(", TM={v:.2}"));
                 format!(
-                    "Chain #{}->{}_{} (id={}%, cov={}%, TM={:.2})",
-                    m.query_chain_id, asm.pdb_id, m.pdb_chain, m.pct_id_1d, m.cov_query, m.tm_score
+                    "Chain #{}->{}_{} (id={}%, cov={}%{tm_clause})",
+                    m.query_chain_id, asm.pdb_id, m.pdb_chain, m.pct_id_1d, m.cov_query
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let max_tm_clause = asm
+            .max_tm_score
+            .filter(|v| v.is_finite())
+            .map_or_else(String::new, |v| format!(", max_TM={v:.2}"));
         let res_clause = asm
             .resolution_angstroms
             .filter(|r| r.is_finite() && *r > 0.0)
             .map_or_else(String::new, |r| format!(", res={r:.2}A"));
         let _ = writeln!(
             out,
-            "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}{res_clause}]: {mappings_str}",
-            asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query, asm.max_tm_score
+            "    - {} [max_id={}%, max_cov={}%{max_tm_clause}{res_clause}]: {mappings_str}",
+            asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query
         );
     }
 }

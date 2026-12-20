@@ -1469,12 +1469,14 @@ impl<S: VaultStorage> VaultService<S> {
         let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
         let min_seed_len = ((query_len_u16.saturating_mul(7)) / 10).max(1);
         let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(direct_cids.len() + 32);
-        candidate_cids.extend_from_slice(direct_cids);
+        // Probe exact `BySeqHash` first so identical-length 100%-ID self/AFDB seeds trigger
+        // `ProjectedQuery3DiSeed::select_best`'s `max_key` early-prune before unpacking `direct_cids`.
         candidate_cids.extend(
             p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
                 query_residues,
             ))),
         );
+        candidate_cids.extend_from_slice(direct_cids);
         candidate_cids
             .extend(p3d.resolve_matching_chain_ids_for_accession(spec.q_id, min_seed_len));
         if let Some(bundle) = spec.msa_bundle {
@@ -1747,12 +1749,29 @@ impl<S: VaultStorage> VaultService<S> {
         let want_fallback_scan =
             is_multimer || p3d.companion_p1d().index_view().syncmer_index().is_none();
         let db_num_seqs = p3d.index_view().chains().len() as u64;
+        let seed_spec = ChainTemplateSearchSpec {
+            p3d,
+            q_id,
+            query_residues,
+            msa_bundle: None,
+            is_multimer,
+            seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
+        };
+        let resolved_seed: std::cell::OnceCell<ColabFoldTemplateSearchSeed> =
+            std::cell::OnceCell::new();
+        let ensure_seed = || -> &ColabFoldTemplateSearchSeed {
+            resolved_seed.get_or_init(|| {
+                self.resolve_audit_query_3di_seed(&seed_spec, matched_clusters, &direct_cids)
+            })
+        };
         let mut candidates = if direct_cids.is_empty() {
             Vec::new()
         } else {
-            let mut h = p3d.evaluate_direct_template_candidates_with_3di(
+            let projected_atoms = ensure_seed().projected_atoms();
+            let mut h = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
                 query_residues,
                 None,
+                projected_atoms,
                 &direct_cids,
             );
             h.retain(|hit| passes_template_hit_gate_for_query(hit, query_residues, db_num_seqs));
@@ -1774,9 +1793,11 @@ impl<S: VaultStorage> VaultService<S> {
                 .filter(|cid| !direct_cids.contains(cid))
                 .collect();
             if !subseq_cids.is_empty() {
-                let mut subseq_hits = p3d.evaluate_direct_template_candidates_with_3di(
+                let projected_atoms = ensure_seed().projected_atoms();
+                let mut subseq_hits = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(
                     query_residues,
                     None,
+                    projected_atoms,
                     &subseq_cids,
                 );
                 subseq_hits.retain(|hit| {
@@ -1789,16 +1810,10 @@ impl<S: VaultStorage> VaultService<S> {
             return Vec::new();
         }
         if candidates.is_empty() && want_fallback_scan {
-            candidates = self.resolve_audit_fallback_3di_hits(
-                &ChainTemplateSearchSpec {
-                    p3d,
-                    q_id,
-                    query_residues,
-                    msa_bundle: None,
-                    is_multimer,
-                    seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
-                },
-                matched_clusters,
+            let search_seed = ensure_seed();
+            candidates = Self::resolve_audit_fallback_3di_hits(
+                &seed_spec,
+                search_seed,
                 &direct_cids,
                 source_filter,
             );
@@ -1815,24 +1830,37 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
-    fn resolve_audit_fallback_3di_hits(
+    fn resolve_audit_query_3di_seed(
         &self,
         seed_spec: &ChainTemplateSearchSpec<'_>,
         matched_clusters: &[TransitiveClusterHit],
+        direct_cids: &[P3dChainId],
+    ) -> ColabFoldTemplateSearchSeed {
+        let mut search_seed = self.resolve_query_3di_seed(seed_spec, direct_cids);
+        if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly)
+            && !matched_clusters.is_empty()
+        {
+            search_seed = self.resolve_audit_3di_seed_from_clusters(
+                seed_spec.p3d,
+                seed_spec.query_residues,
+                matched_clusters,
+            );
+        }
+        search_seed
+    }
+
+    fn resolve_audit_fallback_3di_hits(
+        seed_spec: &ChainTemplateSearchSpec<'_>,
+        search_seed: &ColabFoldTemplateSearchSeed,
         direct_cids: &[P3dChainId],
         source_filter: P3dSourceFilter,
     ) -> Vec<P3dStructuralSearchHitDto> {
         let p3d = seed_spec.p3d;
         let query_residues = seed_spec.query_residues;
-        let mut search_seed = self.resolve_query_3di_seed(seed_spec, direct_cids);
-        if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
-            search_seed =
-                self.resolve_audit_3di_seed_from_clusters(p3d, query_residues, matched_clusters);
-        }
         let projected_atoms = search_seed.projected_atoms();
         let db_num_seqs = p3d.index_view().chains().len() as u64;
         let mut candidates = Vec::new();
-        if let ColabFoldTemplateSearchSeed::StructuralProfile(ref seed) = search_seed
+        if let ColabFoldTemplateSearchSeed::StructuralProfile(seed) = search_seed
             && !direct_cids.is_empty()
         {
             candidates = p3d.evaluate_direct_template_candidates_with_3di_and_atoms(

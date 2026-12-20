@@ -997,11 +997,18 @@ fn round_f32_to_f64_dp(val: f32, scale: f64) -> f64 {
 }
 
 #[expect(
+    clippy::ref_option,
     clippy::trivially_copy_pass_by_ref,
-    reason = "serde serialize_with requires &T signature"
+    reason = "serde serialize_with requires &Option<T> signature"
 )]
-fn serialize_f32_3dp<S: serde::Serializer>(val: &f32, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_f64(round_f32_to_f64_dp(*val, 1000.0))
+fn serialize_opt_f32_3dp<S: serde::Serializer>(
+    val: &Option<f32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match val {
+        Some(v) if v.is_finite() => serializer.serialize_f64(round_f32_to_f64_dp(*v, 1000.0)),
+        _ => serializer.serialize_none(),
+    }
 }
 
 #[expect(
@@ -1030,8 +1037,12 @@ pub struct PdbSubunitMappingDto {
     pub cov_query: u8,
     #[serde(default)]
     pub cov_target: u8,
-    #[serde(serialize_with = "serialize_f32_3dp")]
-    pub tm_score: f32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_f32_3dp"
+    )]
+    pub tm_score: Option<f32>,
 }
 
 /// Experimental PDB assembly shared across query chains (co-complex novelty check).
@@ -1044,8 +1055,12 @@ pub struct SharedPdbAssemblyDto {
     pub max_pct_id_1d: u8,
     #[serde(default)]
     pub max_cov_query: u8,
-    #[serde(serialize_with = "serialize_f32_3dp")]
-    pub max_tm_score: f32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_f32_3dp"
+    )]
+    pub max_tm_score: Option<f32>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

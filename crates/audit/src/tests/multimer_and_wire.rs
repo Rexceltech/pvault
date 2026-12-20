@@ -102,7 +102,7 @@ fn mk_shared_pdb(pdb_id: &str, mappings: &[(u32, &str, u8, u8, f32)]) -> SharedP
         pdb_id: pdb_id.to_owned(),
         max_pct_id_1d: mappings.iter().map(|m| m.2).max().unwrap_or(0),
         max_cov_query: mappings.iter().map(|m| m.3).max().unwrap_or(0),
-        max_tm_score: mappings.iter().map(|m| m.4).fold(0.0f32, f32::max),
+        max_tm_score: mappings.iter().map(|m| m.4).reduce(f32::max),
         resolution_angstroms: None,
         subunit_mappings: mappings
             .iter()
@@ -115,7 +115,7 @@ fn mk_shared_pdb(pdb_id: &str, mappings: &[(u32, &str, u8, u8, f32)]) -> SharedP
                         pct_id_1d,
                         cov_query,
                         cov_target: cov_query,
-                        tm_score,
+                        tm_score: Some(tm_score),
                     }
                 },
             )
@@ -3860,7 +3860,7 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
                     pct_id_1d: 99,
                     cov_query: 92,
                     cov_target: 92,
-                    tm_score: 0.95,
+                    tm_score: Some(0.95),
                 },
                 PdbSubunitMappingDto {
                     query_chain_id: b2m_cid,
@@ -3869,12 +3869,12 @@ fn audit_adt_trust_complex_membrane_intent_permutation_invariance() {
                     pct_id_1d: 100,
                     cov_query: 98,
                     cov_target: 98,
-                    tm_score: 0.97,
+                    tm_score: Some(0.97),
                 },
             ],
             max_pct_id_1d: 100,
             max_cov_query: 98,
-            max_tm_score: 0.97,
+            max_tm_score: Some(0.97),
             resolution_angstroms: None,
         }]
     };
@@ -4410,6 +4410,97 @@ fn wave3c_part2_subset_diverse_wire_cap_and_permutation_invariance() {
 }
 
 #[test]
+fn commit1_unsuperposed_high_cov_assembly_outranks_stray_partial_tm_and_direct_cids_get_kabsch_tm()
+{
+    let chains = wave3c_sample_4_chains();
+    let mk_opt_h = |chain_id: u32,
+                    acc: &str,
+                    pct_id_1d: u8,
+                    cov_query: u8,
+                    cov_target: u8,
+                    tm_score: Option<f32>,
+                    resolution_angstroms: Option<f32>| {
+        let mut h = wave3c_pdb_hit(
+            chain_id,
+            acc,
+            pct_id_1d,
+            cov_query,
+            cov_target,
+            0.0,
+            resolution_angstroms,
+        );
+        h.tm_score = tm_score;
+        h
+    };
+
+    // 1. Stray partial Some(0.346) assembly (5T5T, 50% cov, 3.50 A) MUST NOT outrank unsuperposed
+    //    85% cov / 2.50 A assembly (8BIK) or even equal-cov unsuperposed 85% / 2.50 A vs 3.50 A.
+    let mut csr_mixed = ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_mixed.push_chain_hits(vec![
+        mk_opt_h(1, "5T5T_A", 50, 50, 50, Some(0.346), Some(3.50)),
+        mk_opt_h(3, "8BIK_A", 54, 85, 85, None, Some(2.50)),
+        mk_opt_h(5, "5EZV_A", 54, 85, 85, None, Some(2.90)),
+    ]);
+    csr_mixed.push_chain_hits(vec![
+        mk_opt_h(2, "5T5T_B", 50, 50, 50, Some(0.346), Some(3.50)),
+        mk_opt_h(4, "8BIK_B", 54, 85, 85, None, Some(2.50)),
+        mk_opt_h(6, "5EZV_B", 54, 85, 85, None, Some(2.90)),
+    ]);
+    let ev_mixed =
+        AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains[..2], &csr_mixed, None);
+    let ids: Vec<&str> = ev_mixed
+        .shared_pdb_assemblies
+        .iter()
+        .map(|a| a.pdb_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["8BIK", "5EZV", "5T5T"]);
+    assert_eq!(ev_mixed.shared_pdb_assemblies[0].max_tm_score, None);
+    assert!(
+        ev_mixed.shared_pdb_assemblies[0]
+            .subunit_mappings
+            .iter()
+            .all(|m| m.tm_score.is_none())
+    );
+    assert_eq!(ev_mixed.shared_pdb_assemblies[2].max_tm_score, Some(0.346));
+
+    // 2. Direct-cid experimental PDB novelty hits compute authentic non-zero Kabsch tm_score when
+    //    a query AFDB/PDB 3D seed exists in structures.p3d!
+    let seq_q = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    // Homologous experimental PDB (~85% ID, same backbone geometry -> Kabsch TM ~ 1.0)
+    let seq_pdb = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKELPDAQFEVVHA";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID F_SEED\nQ_ARATH {seq_q}\n//\n");
+    let specs = vec![
+        TestP3dChainSpec::new("AF-Q99999-F1", seq_q)
+            .source(StructureSource::AfdbSwissProt)
+            .build(),
+        TestP3dChainSpec::new("8BIK_A", seq_pdb)
+            .source(StructureSource::WwPdb)
+            .resolution(2.50)
+            .build(),
+    ];
+    let h = open_sto_p3d_vault_unwarmed(&sto, specs);
+    let rep = h
+        .service
+        .audit_construct(&ConstructAuditQuery::new(seq_q))
+        .expect("audit");
+    let bik = rep
+        .shared_pdb_assemblies
+        .iter()
+        .find(|asm| asm.pdb_id == "8BIK")
+        .expect("8BIK direct novelty hit must appear in shared_pdb_assemblies");
+    assert!(
+        bik.max_tm_score.is_some_and(|tm| tm > 0.50),
+        "direct-cid novelty hit must receive real Kabsch tm_score from query AFDB 3D seed, got {:?}",
+        bik.max_tm_score
+    );
+    assert!(
+        bik.subunit_mappings[0].tm_score.is_some_and(|tm| tm > 0.50),
+        "subunit mapping tm_score must carry authentic Kabsch score, got {:?}",
+        bik.subunit_mappings[0].tm_score
+    );
+}
+
+#[test]
 fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
     // 1. Authority-preserving order: exact >=80%-ID 95%-cov co-complex precedes <80%-ID 100%-cov homolog
     let mk_asm = |pdb_id: &str, q1: u32, q2: u32, pid: u8, cov: u8| SharedPdbAssemblyDto {
@@ -4422,7 +4513,7 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
                 pct_id_1d: pid,
                 cov_query: cov,
                 cov_target: cov,
-                tm_score: 0.90,
+                tm_score: Some(0.90),
             },
             PdbSubunitMappingDto {
                 query_chain_id: q2,
@@ -4431,12 +4522,12 @@ fn wave3c_part2_interfaces_authority_order_and_rank_beyond_8_contact_masking() {
                 pct_id_1d: pid,
                 cov_query: cov,
                 cov_target: cov,
-                tm_score: 0.90,
+                tm_score: Some(0.90),
             },
         ],
         max_pct_id_1d: pid,
         max_cov_query: cov,
-        max_tm_score: 0.90,
+        max_tm_score: Some(0.90),
         resolution_angstroms: None,
     };
     let asms = vec![
@@ -4537,7 +4628,7 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
         pct_id_1d: 100,
         cov_query: 100,
         cov_target: 100,
-        tm_score: 0.99,
+        tm_score: Some(0.99),
     };
     for k in 0..24u32 {
         let pdb = format!("5A{k:02}");
@@ -4559,7 +4650,7 @@ fn wave3c_part2_interfaces_hard_decode_ceiling_under_abundant_high_id_assemblies
             subunit_mappings: vec![mk_map(1, "A", &pdb), mk_map(2, "B", &pdb)],
             max_pct_id_1d: 100,
             max_cov_query: 100,
-            max_tm_score: 0.99,
+            max_tm_score: Some(0.99),
             resolution_angstroms: None,
         });
     }
@@ -5072,11 +5163,11 @@ fn chainsaw_items_15_18_rollup_and_pdb_cov() {
             pct_id_1d: 100,
             cov_query: 100,
             cov_target: 100,
-            tm_score: 0.99,
+            tm_score: Some(0.99),
         }],
         max_pct_id_1d: 100,
         max_cov_query: 100,
-        max_tm_score: 0.99,
+        max_tm_score: Some(0.99),
         resolution_angstroms: None,
     };
     let mut nov_eval = crate::multimer::PdbNoveltyEvaluation {

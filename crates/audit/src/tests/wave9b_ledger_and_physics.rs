@@ -1009,11 +1009,11 @@ fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
             pct_id_1d: 99,
             cov_query: 95,
             cov_target: 95,
-            tm_score: 0.466_000_02_f32,
+            tm_score: Some(0.466_000_02_f32),
         }],
         max_pct_id_1d: 99,
         max_cov_query: 95,
-        max_tm_score: 0.466_000_02_f32,
+        max_tm_score: Some(0.466_000_02_f32),
         resolution_angstroms: Some(3.919_999_8_f32),
     };
     let asm_a_json = serde_json::to_string(&asm_a).expect("serialize asm_a");
@@ -1036,7 +1036,7 @@ fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
         subunit_mappings: Vec::new(),
         max_pct_id_1d: 90,
         max_cov_query: 90,
-        max_tm_score: -0.0_f32,
+        max_tm_score: Some(-0.0_f32),
         resolution_angstroms: Some(2.649_999_9_f32),
     };
     let asm_b_json = serde_json::to_string(&asm_b).expect("serialize asm_b");
@@ -1046,15 +1046,38 @@ fn wave9c_cytosolic_nglyc_gating_and_assembly_f32_wire_rounding() {
     );
     assert!(asm_b_json.contains("\"max_tm_score\":0.0"), "{asm_b_json}");
 
+    // Unsuperposed hits omit tm_score / max_tm_score completely (never fabricate 0.0).
+    let asm_unsuperposed = SharedPdbAssemblyDto {
+        pdb_id: "8BIK".to_owned(),
+        subunit_mappings: vec![PdbSubunitMappingDto {
+            query_chain_id: 1,
+            pdb_chain: "A".to_owned(),
+            template_accession: "8BIK_A".to_owned(),
+            pct_id_1d: 55,
+            cov_query: 85,
+            cov_target: 85,
+            tm_score: None,
+        }],
+        max_pct_id_1d: 55,
+        max_cov_query: 85,
+        max_tm_score: None,
+        resolution_angstroms: Some(2.50),
+    };
+    let asm_unsup_json = serde_json::to_string(&asm_unsuperposed).expect("serialize unsup");
+    assert!(
+        !asm_unsup_json.contains("tm_score") && !asm_unsup_json.contains("max_tm_score"),
+        "unsuperposed assembly must omit tm_score/max_tm_score: {asm_unsup_json}"
+    );
+
     let asm_nan = SharedPdbAssemblyDto {
         pdb_id: "9NAN".to_owned(),
         subunit_mappings: Vec::new(),
         max_pct_id_1d: 50,
         max_cov_query: 50,
-        max_tm_score: f32::NAN,
+        max_tm_score: Some(f32::NAN),
         resolution_angstroms: Some(f32::INFINITY),
     };
     let asm_nan_val = serde_json::to_value(&asm_nan).expect("serialize non-finite asm");
     assert!(asm_nan_val["resolution_angstroms"].is_null());
-    assert_eq!(asm_nan_val["max_tm_score"].as_f64(), Some(0.0));
+    assert!(asm_nan_val["max_tm_score"].is_null());
 }

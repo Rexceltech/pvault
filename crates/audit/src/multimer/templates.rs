@@ -1253,7 +1253,7 @@ pub(super) fn select_top_homomer_expansion_stems(
                 matched_classes.insert(u);
                 max_id = max_id.max(edge.pct_id_1d);
                 max_cov = max_cov.max(edge.cov_query);
-                max_tm = max_tm.max(tm_milli_i32(edge.tm_score));
+                max_tm = max_tm.max(edge.tm_score.map_or(0, tm_milli_i32));
             }
         }
         ranked.push((matched_classes.len(), max_id, max_cov, max_tm, pdb_id));

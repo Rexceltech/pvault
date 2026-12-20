@@ -563,7 +563,7 @@ fn mk_partition(seqs: &[&str]) -> SequenceEquivalencePartition {
 fn mk_shared_asm(pdb_id: &str, pairs: &[(u32, u8)]) -> SharedPdbAssemblyDto {
     SharedPdbAssemblyDto {
         pdb_id: pdb_id.to_owned(),
-        max_tm_score: 0.95,
+        max_tm_score: Some(0.95),
         max_pct_id_1d: pairs.iter().map(|p| p.1).max().unwrap_or(0),
         max_cov_query: 95,
         resolution_angstroms: Some(2.0),
@@ -579,7 +579,7 @@ fn mk_shared_asm(pdb_id: &str, pairs: &[(u32, u8)]) -> SharedPdbAssemblyDto {
                     pct_id_1d: pid,
                     cov_query: 95,
                     cov_target: 95,
-                    tm_score: 0.95,
+                    tm_score: Some(0.95),
                 }
             })
             .collect(),

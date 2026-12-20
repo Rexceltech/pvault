@@ -565,7 +565,7 @@ fn complex_cov_range_formatting() {
                 pct_id_1d: 99,
                 cov_query: 100,
                 cov_target: 100,
-                tm_score: 0.98,
+                tm_score: Some(0.98),
             },
             PdbSubunitMappingDto {
                 query_chain_id: 2,
@@ -574,12 +574,12 @@ fn complex_cov_range_formatting() {
                 pct_id_1d: 99,
                 cov_query: 60,
                 cov_target: 60,
-                tm_score: 0.96,
+                tm_score: Some(0.96),
             },
         ],
         max_pct_id_1d: 99,
         max_cov_query: 100,
-        max_tm_score: 0.98,
+        max_tm_score: Some(0.98),
         resolution_angstroms: None,
     };
     let formatted = format_homolog_complex_novelty_note(1, &asm, "2/2 chains");
@@ -5931,7 +5931,7 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
                 pct_id_1d: 95,
                 cov_query: cov,
                 cov_target: cov,
-                tm_score: tm,
+                tm_score: Some(tm),
             },
             PdbSubunitMappingDto {
                 query_chain_id: 2,
@@ -5940,12 +5940,12 @@ fn chainsaw_item19_shared_pdb_assembly_coverage_weighted_ranking_and_diversity()
                 pct_id_1d: 95,
                 cov_query: cov,
                 cov_target: cov,
-                tm_score: tm,
+                tm_score: Some(tm),
             },
         ],
         max_pct_id_1d: 95,
         max_cov_query: cov,
-        max_tm_score: tm,
+        max_tm_score: Some(tm),
         resolution_angstroms: None,
     };
     let candidates = vec![
