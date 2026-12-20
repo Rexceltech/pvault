@@ -14,6 +14,7 @@ pub mod features;
 pub mod format_v2;
 pub mod indel_scoring;
 pub mod kernel_v2;
+pub mod landscape_wire;
 pub mod optimize;
 pub mod pvvep08_format;
 pub mod pvvep08_fusion;
@@ -45,6 +46,15 @@ pub use kernel_v2::{
     compute_gauss_dca_j_edge_stats, compute_pvvep07_tower_cond_logits,
     dequantize_gauss_dca_j_pair_double_centered, log_sigmoid_f64,
 };
+pub use landscape_wire::{
+    FunctionalLockBits, PVVL_FLAG_COUPLINGS_TRUNCATED, PVVL_FLAG_HAS_COUPLINGS, PVVL_FLAG_HAS_EVO,
+    PVVL_FLAG_HAS_GNM, PVVL_FLAG_HAS_HOPFIELD, PVVL_FLAG_HAS_INDEL_PARAMS, PVVL_FLAG_HAS_STRUCT3D,
+    PVVL_FLAG_HOPFIELD_OMITTED, PVVL_KNOWN_FLAGS_MASK, PVVL01_GNM_CHANNELS, PVVL01_HEADER_BYTES,
+    PVVL01_INDEL_SLAB_FLOATS_PER_SITE, PVVL01_MAGIC, PVVL01_MAX_HOPFIELD_RANK, PVVL01_VERSION,
+    PvvlDecomposedScore, PvvlEncodeOptions, PvvlEncodeSpec, PvvlError, PvvlHeaderFlags,
+    PvvlLandscapeView, PvvlRegime, RawPvvlCouplingEdge, RawPvvlHeader,
+    compute_pvvl01_header_crc32c, encode_pvvl01,
+};
 pub use optimize::{
     CANONICAL_AA_MASK, MutationBudget, OptimizeConfig, OptimizeStrategy, OptimizedConstruct,
     PvvepOptimizeError, SiteConstraint, SiteMutation, optimize_constructs, pairwise_hamming,
@@ -59,6 +69,7 @@ pub use pvvep08_fusion::{
     PVVEP08_DIV_SHELL_WEIGHTS, PVVEP08_V81_NEFF_RAMP_K, Pvvep07DecomposedVariantScore,
     Pvvep08FusedOutput, compute_pvvep08_n_eff_div, compute_pvvep08_tower_cond_w_f64,
     compute_v5_shell_conservation, eval_sqrtw_mm_epistasis_raw_nats_f64, fuse_pvvep08_towers,
+    sanitize_potts_temp,
 };
 pub use pvvep08_kernel::{infer_pvvep08, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward};
 pub use struct_physics::{

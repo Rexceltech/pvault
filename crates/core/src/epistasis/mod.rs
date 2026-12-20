@@ -295,8 +295,8 @@ pub use self::msa_mi::*;
 pub use self::mutation_spec::{
     ExplicitParentEditAlignment, MAX_MUTATION_LABEL_BYTES, MaterializedMutationBatch,
     MutationEditOp, MutationSpecError, ParsedMutationSpec, RebasedExplicitCandWindow,
-    apply_mutation_edits, materialize_mutation_specs, materialize_mutation_specs_with_edits,
-    parse_mutation_spec,
+    apply_mutation_edits, apply_mutation_edits_with_max_len, materialize_mutation_specs,
+    materialize_mutation_specs_with_edits, parse_mutation_spec,
 };
 pub use self::parent_projection::*;
 pub use self::parsers::*;

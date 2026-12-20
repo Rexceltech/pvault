@@ -28,7 +28,8 @@ use pvault_audit::{
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::dna::DnaEditReason;
 use pvault_core::epistasis::{
-    BatchLeaderboardMeta, BatchVariantStatus, MutationalEffectClass, WindowedDmsReport,
+    BatchLeaderboardMeta, BatchVariantStatus, ConstructFitnessSummary, MutationalEffectClass,
+    VepTopCompensatoryPairDto, VepTopStabilizingPickDto, WindowedDmsReport,
 };
 use pvault_core::types::ConstructPos1;
 use serde::Serialize;
@@ -73,8 +74,46 @@ pub(crate) struct AuditSummaryCountsDto {
     pub(crate) skipped: usize,
 }
 
+/// Compact decomposed `PVVEP08` fitness & highlight rollup surfaced inside
+/// [`AuditChainSummaryDto`] (`RM-181`, `INV-5.1`; zero new MCP `tools/list` parameters).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct CompactChainFitnessSummaryDto {
+    /// Additive (independent) fused `ΔE` in calibrated log-odds bits.
+    pub(crate) additive_delta_e: f32,
+    /// Pairwise `J_ij` + Hopfield epistatic `ΔE` in calibrated log-odds bits.
+    pub(crate) epistatic_delta_e: f32,
+    /// Total fused `ΔE` (`additive + epistatic`) in calibrated log-odds bits.
+    pub(crate) total_delta_e: f32,
+    /// Decomposed `Struct3dTower` 3D `ΔΔG` in calibrated physical nats (`None` if 3D absent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) struct3d_delta_e: Option<f32>,
+    /// Decomposed `EvoTower` MSA `ΔE` in calibrated log-odds bits (`None` if Evo absent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) evo_delta_e: Option<f32>,
+    /// Bounded top stabilizing single-site mutations (`<= 3`, unlocked sites, calibrated bits).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top_stabilizing: Vec<VepTopStabilizingPickDto>,
+    /// Bounded top compensatory pairwise `J_ij` pairs (`<= 2`, unlocked sites, calibrated bits).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) top_compensatory_pairs: Vec<VepTopCompensatoryPairDto>,
+}
+
+impl CompactChainFitnessSummaryDto {
+    fn from_summary(s: &ConstructFitnessSummary) -> Self {
+        Self {
+            additive_delta_e: s.delta_e_indep,
+            epistatic_delta_e: s.delta_e_epistatic,
+            total_delta_e: s.delta_e_total,
+            struct3d_delta_e: s.struct3d_delta_e,
+            evo_delta_e: s.evo_delta_e,
+            top_stabilizing: s.top_stabilizing.iter().take(3).cloned().collect(),
+            top_compensatory_pairs: s.top_compensatory_pairs.iter().take(2).cloned().collect(),
+        }
+    }
+}
+
 /// Compact 1-line per-chain overview emitted on [`McpAuditExecutiveSummaryResponse`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct AuditChainSummaryDto {
     pub(crate) chain_id: u32,
     pub(crate) header: String,
@@ -92,6 +131,8 @@ pub(crate) struct AuditChainSummaryDto {
     pub(crate) top_conflict_codes: Vec<AuditConflictCode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) top_observation_codes: Vec<AuditObservationCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vep_fitness: Option<CompactChainFitnessSummaryDto>,
 }
 
 /// Lossless inline MCP response flattening the single-source canonical [`ConstructAuditReportDto`].
@@ -440,6 +481,10 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                     .as_ref()
                     .and_then(|s| s.template_accession.clone())
             });
+            let vep_fitness = resolved
+                .construct_fitness
+                .as_ref()
+                .map(CompactChainFitnessSummaryDto::from_summary);
             AuditChainSummaryDto {
                 chain_id: ch.chain_id,
                 header: truncate_header_utf8(&ch.header, MAX_SUMMARY_HEADER_CHARS),
@@ -459,6 +504,7 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                     Some(ch.chain_id),
                     MAX_CHAIN_TOP_ISSUE_CODES,
                 ),
+                vep_fitness,
             }
         })
         .collect()
@@ -500,6 +546,21 @@ fn build_compact_leaderboard_rows(
 }
 
 fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
+    for ch in summary.chains.iter_mut().rev() {
+        if let Some(ref mut vf) = ch.vep_fitness {
+            if vf.top_compensatory_pairs.pop().is_some() {
+                return true;
+            }
+            if vf.top_stabilizing.pop().is_some() {
+                return true;
+            }
+        }
+    }
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.vep_fitness.take().is_some() {
+            return true;
+        }
+    }
     if let Some(ref mut dms) = summary.dms_window {
         if dms.top_single_mutants.pop().is_some() {
             summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
@@ -1805,6 +1866,69 @@ mod tests {
         assert_eq!(
             rep.chains[1].epistasis_gating_mode,
             Some(EpistasisGatingMode::Contact3dGated)
+        );
+    }
+
+    #[test]
+    fn rm181_mcp_executive_summary_surfaces_decomposed_vep_fitness_and_stays_under_budget() {
+        let mut rep = make_synthetic_report(1, 200);
+        rep.chains[0].construct_fitness = Some(ConstructFitnessSummary {
+            mutated_positions: 2,
+            delta_e_indep: -1.25,
+            delta_e_epistatic: 0.45,
+            delta_e_total: -0.80,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession: Some("P04637".to_owned()),
+            reference_pct_id: 99.0,
+            struct3d_delta_e: Some(-0.60),
+            evo_delta_e: Some(-0.90),
+            fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: vec![VepTopStabilizingPickDto {
+                mutation: "S100R".to_owned(),
+                delta_e_bits: 1.42,
+            }],
+            top_compensatory_pairs: vec![VepTopCompensatoryPairDto {
+                pair: "A45V:K112E".to_owned(),
+                epistatic_delta_e_bits: 0.75,
+                total_delta_e_bits: 1.10,
+            }],
+        });
+        let summary_val = build_executive_summary_under_budget(
+            &rep,
+            None,
+            AuditSummaryReason::RequestedSummary,
+            AuditSpillPointers {
+                report_handle: None,
+                report_path: Some("/tmp/audit.json".to_owned()),
+                download_url: None,
+                report_bytes: 12_345,
+            },
+            &serde_json::json!(1),
+        )
+        .expect("summary under budget");
+        let wrapped = wrap_lossless_tool_call_response(
+            serde_json::json!(1),
+            summary_val.clone(),
+            MAX_MCP_AUDIT_SUMMARY_BYTES,
+        )
+        .expect("wrap")
+        .expect("fits under 6144 B ceiling");
+        assert!(serde_json::to_string(&wrapped).expect("ser").len() <= MAX_MCP_AUDIT_SUMMARY_BYTES);
+        let vf = &summary_val["chains"][0]["vep_fitness"];
+        assert_eq!(vf["additive_delta_e"], serde_json::json!(-1.25));
+        assert_eq!(vf["epistatic_delta_e"], serde_json::json!(0.45));
+        assert_eq!(vf["total_delta_e"], serde_json::json!(-0.8));
+        assert_eq!(vf["struct3d_delta_e"], serde_json::json!(-0.6));
+        assert_eq!(vf["evo_delta_e"], serde_json::json!(-0.9));
+        assert_eq!(
+            vf["top_stabilizing"][0]["mutation"],
+            serde_json::json!("S100R")
+        );
+        assert_eq!(
+            vf["top_compensatory_pairs"][0]["pair"],
+            serde_json::json!("A45V:K112E")
         );
     }
 }

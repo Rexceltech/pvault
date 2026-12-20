@@ -332,7 +332,7 @@ impl IndelTransitionSimplex {
 }
 
 #[inline]
-fn log_softmax_20_f64(logits: &[f32; NUM_AA_CHANNELS]) -> [f64; NUM_AA_CHANNELS] {
+pub(super) fn log_softmax_20_f64(logits: &[f32; NUM_AA_CHANNELS]) -> [f64; NUM_AA_CHANNELS] {
     let mut max_v = f64::NEG_INFINITY;
     for &x in logits {
         let xf = f64::from(x);
@@ -366,12 +366,12 @@ fn zero_sum_wt_margin_nats_from_f64(logits: &[f64; NUM_AA_CHANNELS], aa: usize) 
 }
 
 #[inline]
-fn ascii_to_aa_u8(ch: u8) -> u8 {
+pub(super) fn ascii_to_aa_u8(ch: u8) -> u8 {
     Residue::from_ascii(ch.to_ascii_uppercase()).map_or(20u8, Residue::as_u8)
 }
 
 #[inline]
-fn aa_u8_to_residue(aa: u8) -> Residue {
+pub(super) fn aa_u8_to_residue(aa: u8) -> Residue {
     if usize::from(aa) < NUM_AA_CHANNELS {
         Residue::from_u8(aa).unwrap_or(Residue::X)
     } else {
@@ -918,16 +918,16 @@ impl UnifiedMdiTowerSlot<'_> {
 }
 
 #[derive(Copy, Clone)]
-struct UnifiedMdiPhys3dCtx<'a> {
-    wt_residues: &'a [Residue],
-    bundle: &'a Indel3dBundle<'a>,
-    alpha_3d: &'a [f32],
-    alpha_phys3d: f64,
-    mode: Pvvep08IndelPhysMode,
+pub(super) struct UnifiedMdiPhys3dCtx<'a> {
+    pub(super) wt_residues: &'a [Residue],
+    pub(super) bundle: &'a Indel3dBundle<'a>,
+    pub(super) alpha_3d: &'a [f32],
+    pub(super) alpha_phys3d: f64,
+    pub(super) mode: Pvvep08IndelPhysMode,
 }
 
 impl UnifiedMdiPhys3dCtx<'_> {
-    fn eval_span_nats(
+    pub(super) fn eval_span_nats(
         self,
         span: IndelSpan,
         ins_len: usize,
@@ -1156,8 +1156,82 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     }
 }
 
-fn score_unified_mdi_deletion_marginalized_nats(
-    views: &UnifiedMdiTowerViews<'_>,
+/// Shared evaluation backend abstraction allowing both live [`Pvvep08FusedOutput`] and decoded
+/// `PVVL01` wire views ([`super::landscape_wire::PvvlLandscapeView`]) to execute the exact same
+/// Durbin (1998) Profile-HMM Forward `log_sum_exp` and `delins` placement engine (`INV-PVVL-EXACT-PARITY-2`).
+pub(super) trait UnifiedMdiEvalBackend {
+    fn has_span_evidence(&self, lo: usize, hi: usize) -> bool;
+    fn has_any_sub_neural_evidence(&self, subs: &[(usize, u8)]) -> bool;
+    fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64;
+    fn eval_ins_and_subs_nats<F>(
+        &self,
+        prefix: usize,
+        ins_len: usize,
+        ins_aa_at: F,
+        subs: &[(usize, u8)],
+    ) -> f64
+    where
+        F: Fn(usize) -> u8;
+}
+
+impl UnifiedMdiEvalBackend for UnifiedMdiTowerViews<'_> {
+    #[inline]
+    fn has_span_evidence(&self, lo: usize, hi: usize) -> bool {
+        Self::has_span_evidence(self, lo, hi)
+    }
+
+    #[inline]
+    fn has_any_sub_neural_evidence(&self, subs: &[(usize, u8)]) -> bool {
+        Self::has_any_sub_neural_evidence(self, subs)
+    }
+
+    #[inline]
+    fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        Self::eval_del_and_subs_nats(self, span, subs)
+    }
+
+    #[inline]
+    fn eval_ins_and_subs_nats<F>(
+        &self,
+        prefix: usize,
+        ins_len: usize,
+        ins_aa_at: F,
+        subs: &[(usize, u8)],
+    ) -> f64
+    where
+        F: Fn(usize) -> u8,
+    {
+        Self::eval_ins_and_subs_nats(self, prefix, ins_len, ins_aa_at, subs)
+    }
+}
+
+/// Shared Durbin (1998) Profile-HMM Forward `log_sum_exp` dispatcher for pure deletions, pure
+/// insertions, net-deletion `delins`, and net-insertion `delins` (`INV-PVVL-EXACT-PARITY-2`).
+pub(super) fn score_unified_mdi_dispatch<B: UnifiedMdiEvalBackend>(
+    views: &B,
+    wt_aa_u8: &[u8],
+    span: IndelSpan,
+    ins_ascii: &[u8],
+    window: RegisterShiftWindow,
+) -> f64 {
+    let mut_view = MutSeqView {
+        wt_aa_u8,
+        span,
+        ins_ascii,
+    };
+    if span.is_empty() {
+        score_unified_mdi_insertion_marginalized_nats(views, mut_view, window)
+    } else if ins_ascii.is_empty() {
+        score_unified_mdi_deletion_marginalized_nats(views, wt_aa_u8, span, window)
+    } else if span.len() > ins_ascii.len() {
+        score_unified_mdi_net_del_delins_nats(views, mut_view, window)
+    } else {
+        score_unified_mdi_net_ins_delins_nats(views, mut_view, window)
+    }
+}
+
+fn score_unified_mdi_deletion_marginalized_nats<B: UnifiedMdiEvalBackend>(
+    views: &B,
     wt_aa_u8: &[u8],
     span0: IndelSpan,
     window: RegisterShiftWindow,
@@ -1187,8 +1261,8 @@ fn score_unified_mdi_deletion_marginalized_nats(
     window.marginalize_f64(&cand_nats[..n_cands])
 }
 
-fn score_unified_mdi_insertion_marginalized_nats(
-    views: &UnifiedMdiTowerViews<'_>,
+fn score_unified_mdi_insertion_marginalized_nats<B: UnifiedMdiEvalBackend>(
+    views: &B,
     mut_view: MutSeqView<'_>,
     window: RegisterShiftWindow,
 ) -> f64 {
@@ -1240,8 +1314,8 @@ fn score_unified_mdi_insertion_marginalized_nats(
 
 /// Computes the exact `O(del_len)` / `O(1)`-space prefix-suffix minimum-mismatch placement plan
 /// for net-deletion `delins` (`del_len > ins_len > 0`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
-fn plan_net_del_delins(
-    views: &UnifiedMdiTowerViews<'_>,
+fn plan_net_del_delins<B: UnifiedMdiEvalBackend>(
+    views: &B,
     mut_view: MutSeqView<'_>,
     net_del: usize,
     window: RegisterShiftWindow,
@@ -1309,8 +1383,8 @@ fn plan_net_del_delins(
 
 /// Evaluates mixed `delins` with net deletion (`del_len > ins_len > 0`) via exact single-gap
 /// Durbin Forward `log_sum_exp` (`INV-W27-UNIFIED-DELINS-FORWARD-2`).
-fn score_unified_mdi_net_del_delins_nats(
-    views: &UnifiedMdiTowerViews<'_>,
+fn score_unified_mdi_net_del_delins_nats<B: UnifiedMdiEvalBackend>(
+    views: &B,
     mut_view: MutSeqView<'_>,
     window: RegisterShiftWindow,
 ) -> f64 {
@@ -1358,8 +1432,8 @@ fn score_unified_mdi_net_del_delins_nats(
 /// Computes the exact `O(del_len)` / `O(1)`-space prefix-suffix minimum-mismatch placement plan
 /// for net-insertion `delins` (`ins_len > del_len > 0`, `l >= 2`,
 /// `INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`, `INV-W27-UNIFIED-DELINS-FORWARD-2`).
-fn plan_net_ins_delins(
-    views: &UnifiedMdiTowerViews<'_>,
+fn plan_net_ins_delins<B: UnifiedMdiEvalBackend>(
+    views: &B,
     mut_view: MutSeqView<'_>,
     net_ins: usize,
     window: RegisterShiftWindow,
@@ -1420,8 +1494,8 @@ fn plan_net_ins_delins(
 /// Evaluates mixed `delins` with net insertion (`ins_len > del_len > 0`) via exact single-gap
 /// internal Durbin Forward `log_sum_exp` (`INV-W27-SEMI-GLOBAL-TERMINAL-INS-1`,
 /// `INV-W27-UNIFIED-DELINS-FORWARD-2`).
-fn score_unified_mdi_net_ins_delins_nats(
-    views: &UnifiedMdiTowerViews<'_>,
+fn score_unified_mdi_net_ins_delins_nats<B: UnifiedMdiEvalBackend>(
+    views: &B,
     mut_view: MutSeqView<'_>,
     window: RegisterShiftWindow,
 ) -> f64 {
@@ -1535,21 +1609,7 @@ pub fn score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d<'a>(
     let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
     let need_cond = !span.is_empty() || (!window.is_disabled() && ins_len > 0);
     let views = UnifiedMdiTowerViews::build_v8(fused, wt_aa_u8, need_cond, phys3d);
-    let mut_view = MutSeqView {
-        wt_aa_u8,
-        span,
-        ins_ascii,
-    };
-
-    if span.is_empty() {
-        score_unified_mdi_insertion_marginalized_nats(&views, mut_view, window)
-    } else if ins_len == 0 {
-        score_unified_mdi_deletion_marginalized_nats(&views, wt_aa_u8, span, window)
-    } else if span.len() > ins_len {
-        score_unified_mdi_net_del_delins_nats(&views, mut_view, window)
-    } else {
-        score_unified_mdi_net_ins_delins_nats(&views, mut_view, window)
-    }
+    score_unified_mdi_dispatch(&views, wt_aa_u8, span, ins_ascii, window)
 }
 
 /// Evaluates a `PVVEP08` indel edit directly from WT and mutant ASCII sequences in calibrated

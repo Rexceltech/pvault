@@ -41,6 +41,10 @@ pub enum MutationEditOp {
         expected_right_wt: Option<Residue>,
         inserted: Vec<Residue>,
     },
+    Truncation {
+        pos_1based: u16,
+        expected_wt: Residue,
+    },
 }
 
 impl MutationEditOp {
@@ -93,6 +97,10 @@ impl MutationEditOp {
                     _ => format!("ins{after_pos_1based}{ins_str}"),
                 }
             }
+            Self::Truncation {
+                pos_1based,
+                expected_wt,
+            } => format!("{}{pos_1based}*", char::from(expected_wt.to_ascii_upper())),
         }
     }
 
@@ -103,6 +111,7 @@ impl MutationEditOp {
             } => (*after_pos_1based, 1),
             Self::Substitution { pos_1based, .. } => (*pos_1based, 0),
             Self::Deletion { end_1based, .. } => (*end_1based, 0),
+            Self::Truncation { pos_1based, .. } => (*pos_1based, 2),
         }
     }
 }
@@ -395,7 +404,7 @@ fn parse_insertion_atom(
     lower: &str,
     idx: usize,
 ) -> Result<MutationEditOp, MutationSpecError> {
-    // Form 1: `ins54G`, `ins54GSG`, `ins0M`
+    // Form 1: `ins54G`, `ins54GSG`, `ins54_GG`, `ins0M`
     if lower.starts_with("ins") {
         let rest = &token[3..];
         let digit_end = rest
@@ -406,7 +415,10 @@ fn parse_insertion_atom(
                 token: token.to_owned(),
             })?;
         let after_pos = parse_pos_u16(&rest[..digit_end], idx, token)?;
-        let inserted = parse_insertion_residues(&rest[digit_end..], idx, token)?;
+        let ins_tail = rest[digit_end..]
+            .strip_prefix('_')
+            .unwrap_or(&rest[digit_end..]);
+        let inserted = parse_insertion_residues(ins_tail, idx, token)?;
         return Ok(MutationEditOp::Insertion {
             after_pos_1based: after_pos,
             expected_left_wt: None,
@@ -457,7 +469,7 @@ fn parse_insertion_atom(
 
 fn parse_single_edit_atom(token: &str, idx: usize) -> Result<MutationEditOp, MutationSpecError> {
     let trimmed = token.trim();
-    if trimmed.len() < 3 {
+    if trimmed.len() < 3 || !trimmed.is_ascii() {
         return Err(MutationSpecError::MalformedToken {
             idx,
             token: trimmed.to_owned(),
@@ -475,7 +487,6 @@ fn parse_single_edit_atom(token: &str, idx: usize) -> Result<MutationEditOp, Mut
     }
     let bytes = trimmed.as_bytes();
     let wt = parse_canonical_residue(bytes[0], idx, trimmed)?;
-    let alt = parse_canonical_residue(bytes[bytes.len() - 1], idx, trimmed)?;
     let pos_1based = parse_pos_u16(&trimmed[1..trimmed.len() - 1], idx, trimmed)?;
     if pos_1based == 0 {
         return Err(MutationSpecError::MalformedToken {
@@ -483,6 +494,13 @@ fn parse_single_edit_atom(token: &str, idx: usize) -> Result<MutationEditOp, Mut
             token: trimmed.to_owned(),
         });
     }
+    if bytes[bytes.len() - 1] == b'*' {
+        return Ok(MutationEditOp::Truncation {
+            pos_1based,
+            expected_wt: wt,
+        });
+    }
+    let alt = parse_canonical_residue(bytes[bytes.len() - 1], idx, trimmed)?;
     Ok(MutationEditOp::Substitution {
         pos_1based,
         wt,
@@ -647,10 +665,35 @@ fn validate_edit_against_wt(
             }
             Ok(())
         }
+        MutationEditOp::Truncation {
+            pos_1based,
+            expected_wt,
+        } => check_wt_residue(wt, *pos_1based, *expected_wt, idx),
+    }
+}
+
+fn truncation_conflicts_with(trunc_pos: u16, other: &MutationEditOp) -> Option<u16> {
+    match other {
+        MutationEditOp::Truncation { pos_1based, .. } => Some(trunc_pos.min(*pos_1based)),
+        MutationEditOp::Substitution { pos_1based, .. } => {
+            (*pos_1based >= trunc_pos).then_some(*pos_1based)
+        }
+        MutationEditOp::Deletion { end_1based, .. } => {
+            (*end_1based >= trunc_pos).then_some(trunc_pos.max(*end_1based))
+        }
+        MutationEditOp::Insertion {
+            after_pos_1based, ..
+        } => (*after_pos_1based >= trunc_pos.saturating_sub(1)).then_some(*after_pos_1based),
     }
 }
 
 fn edits_conflict(lhs: &MutationEditOp, rhs: &MutationEditOp) -> Option<u16> {
+    if let MutationEditOp::Truncation { pos_1based, .. } = lhs {
+        return truncation_conflicts_with(*pos_1based, rhs);
+    }
+    if let MutationEditOp::Truncation { pos_1based, .. } = rhs {
+        return truncation_conflicts_with(*pos_1based, lhs);
+    }
     match (lhs, rhs) {
         (
             MutationEditOp::Substitution { pos_1based: p1, .. },
@@ -725,16 +768,30 @@ fn edits_conflict(lhs: &MutationEditOp, rhs: &MutationEditOp) -> Option<u16> {
         // Adjacent substitution and insertion (e.g. `S54R:ins54G` or `S55R:ins54G`) are strictly
         // disjoint and order-independent.
         (MutationEditOp::Substitution { .. }, MutationEditOp::Insertion { .. })
-        | (MutationEditOp::Insertion { .. }, MutationEditOp::Substitution { .. }) => None,
+        | (MutationEditOp::Insertion { .. }, MutationEditOp::Substitution { .. })
+        | (MutationEditOp::Truncation { .. }, _)
+        | (_, MutationEditOp::Truncation { .. }) => None,
     }
 }
 
 /// Validates and applies a slice of [`MutationEditOp`] simultaneously against `wt` in descending
-/// parent-coordinate order (`INV-MUTATION-SPEC-SSOT-3`).
+/// parent-coordinate order (`INV-MUTATION-SPEC-SSOT-3`), enforcing `MAX_CONSTRUCT_SEQ_LEN`.
 pub fn apply_mutation_edits(
     edits: &[MutationEditOp],
     wt: &[Residue],
     idx: usize,
+) -> Result<Vec<Residue>, MutationSpecError> {
+    apply_mutation_edits_with_max_len(edits, wt, idx, MAX_CONSTRUCT_SEQ_LEN)
+}
+
+/// Validates and applies a slice of [`MutationEditOp`] simultaneously against `wt` in descending
+/// parent-coordinate order with an explicit caller-supplied result length ceiling `max_len`
+/// (enabling giant-chain `L > 2048` batch variant scoring without artificial `MAX_CONSTRUCT_SEQ_LEN` caps).
+pub fn apply_mutation_edits_with_max_len(
+    edits: &[MutationEditOp],
+    wt: &[Residue],
+    idx: usize,
+    max_len: usize,
 ) -> Result<Vec<Residue>, MutationSpecError> {
     for edit in edits {
         validate_edit_against_wt(edit, wt, idx)?;
@@ -779,17 +836,21 @@ pub fn apply_mutation_edits(
                 let at = usize::from(*after_pos_1based);
                 out.splice(at..at, inserted.iter().copied());
             }
+            MutationEditOp::Truncation { pos_1based, .. } => {
+                let cut = usize::from(*pos_1based) - 1;
+                out.truncate(cut);
+            }
         }
     }
 
     if out.is_empty() {
         return Err(MutationSpecError::EmptyResultSequence { idx });
     }
-    if out.len() > MAX_CONSTRUCT_SEQ_LEN {
+    if out.len() > max_len {
         return Err(MutationSpecError::ResultTooLong {
             idx,
             len: out.len(),
-            max: MAX_CONSTRUCT_SEQ_LEN,
+            max: max_len,
         });
     }
     Ok(out)
@@ -849,6 +910,9 @@ impl ExplicitParentEditAlignment {
                     ..
                 } => {
                     ins_after.push((usize::from(*after_pos_1based), inserted.len()));
+                }
+                MutationEditOp::Truncation { pos_1based, .. } => {
+                    del_spans.push((usize::from(*pos_1based) - 1, parent_len));
                 }
             }
         }
@@ -1307,5 +1371,59 @@ mod tests {
                 ref label,
             }) if label == "ins0M"
         ));
+    }
+
+    #[test]
+    fn mutation_spec_supports_underscore_insertion_and_nonsense_truncation() {
+        let wt = to_res("MACDEFGHIK");
+        let ins_u = parse_mutation_spec("ins5_GG", 0).expect("ins5_GG");
+        assert_eq!(
+            apply_mutation_edits(&ins_u.edits, &wt, 0).expect("apply ins5_GG"),
+            to_res("MACDEGGFGHIK")
+        );
+
+        let trunc = parse_mutation_spec("G7*", 0).expect("G7*");
+        assert_eq!(trunc.label, "G7*");
+        assert_eq!(
+            apply_mutation_edits(&trunc.edits, &wt, 0).expect("apply G7*"),
+            to_res("MACDEF")
+        );
+        let up_sub_trunc = parse_mutation_spec("A2V:G7*", 0).expect("A2V:G7*");
+        assert_eq!(
+            apply_mutation_edits(&up_sub_trunc.edits, &wt, 0).expect("apply A2V:G7*"),
+            to_res("MVCDEF")
+        );
+
+        // Truncation at pos 1 deletes entire sequence -> EmptyResultSequence.
+        let m1 = parse_mutation_spec("M1*", 0).expect("M1*");
+        assert!(matches!(
+            apply_mutation_edits(&m1.edits, &wt, 0),
+            Err(MutationSpecError::EmptyResultSequence { idx: 0 })
+        ));
+
+        // Conflicts with downstream sub, overlapping/downstream del, flanking/downstream ins, or second truncation.
+        for bad in ["G7*:H8R", "G7*:G7A", "G7*:del6-8", "G7*:ins6A", "G7*:H8*"] {
+            let parsed = parse_mutation_spec(bad, 0).expect("parse conflict case");
+            assert!(
+                matches!(
+                    apply_mutation_edits(&parsed.edits, &wt, 0),
+                    Err(MutationSpecError::OverlappingEdits { .. })
+                ),
+                "expected OverlappingEdits for '{bad}'"
+            );
+        }
+
+        // Giant-chain max_len override allows applying edits beyond MAX_CONSTRUCT_SEQ_LEN.
+        let giant_wt = vec![Residue::A; MAX_CONSTRUCT_SEQ_LEN + 64];
+        let parsed = parse_mutation_spec("A5V", 0).expect("A5V");
+        assert!(matches!(
+            apply_mutation_edits(&parsed.edits, &giant_wt, 0),
+            Err(MutationSpecError::ResultTooLong { .. })
+        ));
+        let applied =
+            apply_mutation_edits_with_max_len(&parsed.edits, &giant_wt, 0, usize::from(u16::MAX))
+                .expect("giant chain edit");
+        assert_eq!(applied.len(), giant_wt.len());
+        assert_eq!(applied[4], Residue::V);
     }
 }

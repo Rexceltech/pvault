@@ -13,7 +13,7 @@ pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
-pub(crate) use resolve::filter_biological_cofactors;
+pub use resolve::filter_biological_cofactors;
 pub use resolve::{
     AfdbDisorderRankKey, AssemblyPartnerFilter, AssemblyPartnerSpeciesClass,
     BidirectionalCompleteTier, BioHoloPriority, DISULFIDE_TWILIGHT_RESOLUTION_MAX_HUNDREDTHS,

@@ -8,7 +8,7 @@ use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
     cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
     cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms,
-    cmd_train_3di,
+    cmd_score_variants, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1500,6 +1500,65 @@ pub(crate) struct ExtractGemme34SidecarArgs {
     pub(crate) json: bool,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliScoreVariantsFormat {
+    #[default]
+    Table = 1,
+    Json = 2,
+    Csv = 3,
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub(crate) struct CliScoreVariantsTarget {
+    /// Vault or `.p3d` target protein accession (e.g. `P04637` or `1QYS_A`)
+    #[arg(long)]
+    pub(crate) accession: Option<String>,
+    /// Raw target amino-acid sequence
+    #[arg(long)]
+    pub(crate) seq: Option<String>,
+    /// Path to a single-record target FASTA file
+    #[arg(long)]
+    pub(crate) fasta: Option<PathBuf>,
+    /// Path to a local `.pdb` or `.cif` target 3D structure file
+    #[arg(long)]
+    pub(crate) pdb: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ScoreVariantsArgs {
+    #[command(flatten)]
+    pub(crate) target: CliScoreVariantsTarget,
+    /// Optional chain selector when `--pdb` points to a multi-chain structure
+    #[arg(long)]
+    pub(crate) pdb_chain: Option<String>,
+    /// Variant list path (`.csv`, `.tsv`, `.json`, HGVS-annotated `.vcf`, or newline text) or inline comma/semicolon-separated specs (`A45V,A45V:K112E,del54-56,ins54_GG,Q150*`)
+    #[arg(long)]
+    pub(crate) variants: String,
+    /// Optional primary `.pvault` database path for MSA homolog retrieval
+    #[arg(long)]
+    pub(crate) vault: Option<PathBuf>,
+    /// Optional structural `.p3d` vault path
+    #[arg(long)]
+    pub(crate) p3d: Option<PathBuf>,
+    /// Optional explicit `PVVEP08` neural model weights path
+    #[arg(long)]
+    pub(crate) vep_model: Option<PathBuf>,
+    /// Output format (`table`, `json`, or `csv`; default `table`)
+    #[arg(long, value_enum, default_value_t = CliScoreVariantsFormat::Table)]
+    pub(crate) format: CliScoreVariantsFormat,
+    /// Optional compartment intent (`cytosolic`, `secreted`, `membrane`, `nuclear`)
+    #[arg(long, value_enum, default_value_t = CliCompartmentIntent::Cytosolic)]
+    pub(crate) intent: CliCompartmentIntent,
+    /// Optional expression host (`e-coli`, `mammalian`, `insect`, `yeast`)
+    #[arg(long, value_enum)]
+    pub(crate) host: Option<CliExpressionHost>,
+    /// Optional file path to write formatted output instead of stdout
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1563,6 +1622,9 @@ enum Commands {
     /// Score `ProteinGym`-compatible DMS or clinical substitution/indel manifests in standalone (`.a2m`/`.pdb`) or live vault mode
     #[command(name = "score-dms", visible_alias = "score_dms")]
     ScoreDms(ScoreDmsArgs),
+    /// Score missense, multi-mutant, indel, and truncation variants (including `L > 2048` giant chains) via `PVVEP08`
+    #[command(name = "score-variants", visible_alias = "score_variants")]
+    ScoreVariants(ScoreVariantsArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1616,6 +1678,7 @@ fn main() -> anyhow::Result<()> {
         Commands::ExtractVepTargets(ref args) => cmd_extract_vep_targets(args),
         Commands::ExtractGemme34Sidecar(ref args) => cmd_extract_gemme34_sidecar(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, model_overrides),
+        Commands::ScoreVariants(ref args) => cmd_score_variants(args, model_overrides),
     }
 }
 

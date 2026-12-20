@@ -32,6 +32,14 @@ pub struct AlignedPvvepBuf {
 }
 
 impl AlignedPvvepBuf {
+    /// Allocates a zero-initialized 64-byte-aligned buffer of exact logical length `len`.
+    #[must_use]
+    pub fn zeroed(len: usize) -> Self {
+        let num_blocks = len.div_ceil(PVVEP_ALIGN);
+        let blocks = vec![AlignedBlock64([0u8; PVVEP_ALIGN]); num_blocks];
+        Self { blocks, len }
+    }
+
     /// Copies `bytes` into a guaranteed 64-byte-aligned allocation.
     #[must_use]
     pub fn from_slice(bytes: &[u8]) -> Self {

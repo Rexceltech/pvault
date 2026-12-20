@@ -117,6 +117,9 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         struct3d_col_covered: vec![with_3d; l],
         msa_col_covered: vec![with_evo; l],
         analytical_3d: None,
+        gnm_dynamics_f16: None,
+        gnm_valid_components: 0,
+        gnm_max_component_size: 0,
         cofactor_blind_atom_mask: vec![false; l],
         template_mismatch_atom_mask: vec![false; l],
         fitness_source,
@@ -642,14 +645,14 @@ fn build_v8_landscape_matches_direct_evo_forward_parity() {
     };
     let mut cache = ChainVepCache::default();
     let land = cache
-        .get_or_build_landscape(&PvvepLandscapeRequest {
-            model: &model,
-            ref_residues: &ref_res,
-            p3d: None,
-            msa_ctx: Some(&msa_ctx),
-            allow_msa: true,
-            allow_3d: false,
-        })
+        .get_or_build_landscape(&PvvepLandscapeRequest::unwindowed(
+            &model,
+            &ref_res,
+            None,
+            Some(&msa_ctx),
+            true,
+            false,
+        ))
         .expect("landscape builds");
     let audit_m1a = land.score_substitutions(&[(0, 0)]).expect("audit M1A");
 
@@ -1625,14 +1628,7 @@ fn build_v8_dual_req<'a>(
     p3d: &'a PrecomputedCluster3d,
     msa_ctx: &'a PvvepMsaStageCtx<'a, pvault_storage::backend::LocalMmapStorage>,
 ) -> PvvepLandscapeRequest<'a, pvault_storage::backend::LocalMmapStorage> {
-    PvvepLandscapeRequest {
-        model,
-        ref_residues,
-        p3d: Some(p3d),
-        msa_ctx: Some(msa_ctx),
-        allow_msa: true,
-        allow_3d: true,
-    }
+    PvvepLandscapeRequest::unwindowed(model, ref_residues, Some(p3d), Some(msa_ctx), true, true)
 }
 
 #[test]
@@ -1955,14 +1951,7 @@ fn pvvep08_real_frozen_v82_poe_c2_fold1_smoke_test() {
     let mut cache = ChainVepCache::default();
     let land_3d = cache
         .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
-            &PvvepLandscapeRequest {
-                model: &model,
-                ref_residues: &ref_res,
-                p3d: Some(&p3d),
-                msa_ctx: None,
-                allow_msa: false,
-                allow_3d: true,
-            },
+            &PvvepLandscapeRequest::unwindowed(&model, &ref_res, Some(&p3d), None, false, true),
         )
         .expect("real v8.2 3D-only landscape");
     assert_eq!(land_3d.vep_model_label, "PVVEP08");
@@ -1973,14 +1962,14 @@ fn pvvep08_real_frozen_v82_poe_c2_fold1_smoke_test() {
     assert!(s3d.delta_e_total.is_finite() && s3d.struct3d_delta_e.is_some());
 
     let land_dual = cache
-        .get_or_build_landscape(&PvvepLandscapeRequest {
-            model: &model,
-            ref_residues: &ref_res,
-            p3d: Some(&p3d),
-            msa_ctx: Some(&msa_ctx),
-            allow_msa: true,
-            allow_3d: true,
-        })
+        .get_or_build_landscape(&PvvepLandscapeRequest::unwindowed(
+            &model,
+            &ref_res,
+            Some(&p3d),
+            Some(&msa_ctx),
+            true,
+            true,
+        ))
         .expect("real v8.2 Dual landscape");
     assert_eq!(land_dual.vep_model_label, "PVVEP08");
     assert_eq!(land_dual.fitness_source, FitnessSource::PvvepDual3dEvo);
@@ -2109,14 +2098,14 @@ fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
     let rel_mono = cache.base_atom_reliability(&p3d_mono).to_vec();
     let land_mono = cache
         .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
-            &PvvepLandscapeRequest {
-                model: &model,
-                ref_residues: &ref_res,
-                p3d: Some(&p3d_mono),
-                msa_ctx: None,
-                allow_msa: false,
-                allow_3d: true,
-            },
+            &PvvepLandscapeRequest::unwindowed(
+                &model,
+                &ref_res,
+                Some(&p3d_mono),
+                None,
+                false,
+                true,
+            ),
         )
         .expect("monomer landscape");
 
@@ -2127,14 +2116,7 @@ fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
     assert_ne!(rel_mono, cache.base_atom_reliability(&p3d_c1));
     let land_c1 = cache
         .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
-            &PvvepLandscapeRequest {
-                model: &model,
-                ref_residues: &ref_res,
-                p3d: Some(&p3d_c1),
-                msa_ctx: None,
-                allow_msa: false,
-                allow_3d: true,
-            },
+            &PvvepLandscapeRequest::unwindowed(&model, &ref_res, Some(&p3d_c1), None, false, true),
         )
         .expect("c1 landscape");
     assert!(!Arc::ptr_eq(&land_mono, &land_c1));
@@ -2142,14 +2124,7 @@ fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
 
     let land_c2 = cache
         .get_or_build_landscape::<pvault_storage::backend::LocalMmapStorage>(
-            &PvvepLandscapeRequest {
-                model: &model,
-                ref_residues: &ref_res,
-                p3d: Some(&p3d_c2),
-                msa_ctx: None,
-                allow_msa: false,
-                allow_3d: true,
-            },
+            &PvvepLandscapeRequest::unwindowed(&model, &ref_res, Some(&p3d_c2), None, false, true),
         )
         .expect("c2 landscape");
     assert!(!Arc::ptr_eq(&land_c1, &land_c2));

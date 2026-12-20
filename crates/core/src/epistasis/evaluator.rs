@@ -1517,6 +1517,8 @@ impl HoistedClusterEpistasisTable {
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
         }
     }
 
@@ -1535,6 +1537,8 @@ impl HoistedClusterEpistasisTable {
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
         }
     }
 
@@ -1623,6 +1627,8 @@ impl HoistedClusterEpistasisTable {
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
         }
     }
 

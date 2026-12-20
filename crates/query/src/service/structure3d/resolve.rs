@@ -1293,7 +1293,7 @@ pub fn order_services_for_accession<'a, S: VaultStorage>(
 /// (`INV-5`).
 #[inline]
 #[must_use]
-pub(crate) fn filter_biological_cofactors(
+pub fn filter_biological_cofactors(
     mut bound_cofactors: Vec<pvault_core::types::CofactorCode>,
     mut contact_positions: Vec<u16>,
 ) -> (Vec<pvault_core::types::CofactorCode>, Vec<u16>) {

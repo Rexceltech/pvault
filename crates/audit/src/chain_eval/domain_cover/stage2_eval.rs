@@ -998,6 +998,8 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
                 fitness_source: Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback),
                 fitness_scope: Some(fitness_scope),
                 unscored_out_of_domain_positions: Vec::new(),
+                top_stabilizing: Vec::new(),
+                top_compensatory_pairs: Vec::new(),
             },
             Some(0.0),
             Some(0.0),

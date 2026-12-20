@@ -277,4 +277,16 @@ pvault score-dms \
   --out-dir scores_vault_msa_only/
 ```
 
+### `pvault score-variants`
+
+Score missense substitutions, multi-mutants (exact Potts `(h_i, J_ij)` + Hopfield epistasis), in-frame deletions/insertions, and nonsense truncations (`Q150*`) in calibrated physical nats — including automatic full-backbone windowed streaming on `L > 2048` giant chains. Accepts `--accession`, `--seq`, `--fasta`, or `--pdb` alongside `--variants` (inline list, CSV, TSV, JSON, or protein-HGVS-annotated VCF with `INFO` `HGVSp`/`CSQ`/`ANN` `p.` tags) and emits `table`, `json`, or `csv`.
+
+```bash
+pvault score-variants \
+  --pdb target.pdb \
+  --variants "A45V,A45V:K112E,del54-56,ins54_GG,Q150*" \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
+  --format table
+```
+
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `extract-gemme34-sidecar`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

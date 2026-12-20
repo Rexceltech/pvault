@@ -321,6 +321,8 @@ fn hash_vep_model_proof(proof: &Pvvep08WeightsProof) -> (u64, u64) {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct LandscapeCacheKey {
     ref_len: u32,
+    crop_start: u32,
+    orig_len: u32,
     ref_hash_lo: u64,
     ref_hash_hi: u64,
     p3d_key: Option<AtomReliabilityCacheKey>,
@@ -332,27 +334,33 @@ struct LandscapeCacheKey {
 }
 
 impl LandscapeCacheKey {
-    fn build(
-        ref_residues: &[Residue],
-        p3d_opt: Option<&PrecomputedCluster3d>,
+    fn build<S: VaultStorage>(
+        req: &PvvepLandscapeRequest<'_, S>,
         has_p3d_reader: bool,
         cluster_id: Option<ClusterId>,
-        allow_msa: bool,
-        allow_3d: bool,
         model_proof: &Pvvep08WeightsProof,
     ) -> Self {
         let mut h = Digest128::new(0x5056_5645_5035_0007);
-        h.write_residues(ref_residues);
+        h.write_residues(req.ref_residues);
         let (ref_hash_lo, ref_hash_hi) = h.finish();
         let (model_hash_lo, model_hash_hi) = hash_vep_model_proof(model_proof);
+        let orig_len = if req.orig_len == 0 {
+            req.ref_residues.len()
+        } else {
+            req.orig_len
+        };
         Self {
-            ref_len: u32::try_from(ref_residues.len()).unwrap_or(u32::MAX),
+            ref_len: u32::try_from(req.ref_residues.len()).unwrap_or(u32::MAX),
+            crop_start: u32::try_from(req.crop_start).unwrap_or(u32::MAX),
+            orig_len: u32::try_from(orig_len).unwrap_or(u32::MAX),
             ref_hash_lo,
             ref_hash_hi,
-            p3d_key: p3d_opt.map(|p| AtomReliabilityCacheKey::from_p3d(p, has_p3d_reader)),
+            p3d_key: req
+                .p3d
+                .map(|p| AtomReliabilityCacheKey::from_p3d(p, has_p3d_reader)),
             cluster_id_tag: cluster_id.map_or(0, |c| u64::from(c.get()) + 1),
-            allow_msa,
-            allow_3d,
+            allow_msa: req.allow_msa,
+            allow_3d: req.allow_3d,
             model_hash_lo,
             model_hash_hi,
         }
@@ -363,13 +371,16 @@ impl LandscapeCacheKey {
 /// (`INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-CALIBRATION-UNITS-1`).
 pub(crate) struct PvvepProteinLandscape {
     pub(crate) ref_residues: Vec<Residue>,
-    wt_aa: Vec<u8>,
+    pub(crate) wt_aa: Vec<u8>,
     wt_ascii: Vec<u8>,
     pub(crate) fused: Box<Pvvep08FusedOutput>,
     pub(crate) ref_to_atom: Vec<Option<usize>>,
     pub(crate) struct3d_col_covered: Vec<bool>,
     pub(crate) msa_col_covered: Vec<bool>,
     pub(crate) analytical_3d: Option<OwnedAnalyticalIndel3d>,
+    pub(crate) gnm_dynamics_f16: Option<Vec<u16>>,
+    pub(crate) gnm_valid_components: u16,
+    pub(crate) gnm_max_component_size: u16,
     pub(crate) cofactor_blind_atom_mask: Vec<bool>,
     pub(crate) template_mismatch_atom_mask: Vec<bool>,
     pub(crate) fitness_source: FitnessSource,
@@ -416,7 +427,7 @@ impl PvvepProteinLandscape {
 
     #[inline]
     #[must_use]
-    fn is_site_template_mismatch(&self, pos0: usize) -> bool {
+    pub(crate) fn is_site_template_mismatch(&self, pos0: usize) -> bool {
         self.ref_to_atom
             .get(pos0)
             .copied()
@@ -431,7 +442,7 @@ impl PvvepProteinLandscape {
 
     #[inline]
     #[must_use]
-    fn is_site_cofactor_blind(&self, pos0: usize) -> bool {
+    pub(crate) fn is_site_cofactor_blind(&self, pos0: usize) -> bool {
         self.ref_to_atom
             .get(pos0)
             .copied()
@@ -753,6 +764,43 @@ pub(crate) struct PvvepLandscapeRequest<'a, S: VaultStorage> {
     pub(crate) msa_ctx: Option<&'a PvvepMsaStageCtx<'a, S>>,
     pub(crate) allow_msa: bool,
     pub(crate) allow_3d: bool,
+    /// 0-based start offset inside the full parent protein (`0` when unwindowed).
+    pub(crate) crop_start: usize,
+    /// Full parent protein length (`0` defaults to `ref_residues.len()`).
+    pub(crate) orig_len: usize,
+}
+
+impl<'a, S: VaultStorage> PvvepLandscapeRequest<'a, S> {
+    #[inline]
+    pub(crate) const fn unwindowed(
+        model: &'a MappedPvvepModel,
+        ref_residues: &'a [Residue],
+        p3d: Option<&'a PrecomputedCluster3d>,
+        msa_ctx: Option<&'a PvvepMsaStageCtx<'a, S>>,
+        allow_msa: bool,
+        allow_3d: bool,
+    ) -> Self {
+        Self {
+            model,
+            ref_residues,
+            p3d,
+            msa_ctx,
+            allow_msa,
+            allow_3d,
+            crop_start: 0,
+            orig_len: ref_residues.len(),
+        }
+    }
+}
+
+/// Optional pre-projected 3D window payload produced by `ResolvedGiantVep3d::project_window_struct_3d_and_indel`
+/// for giant chains (`L > MAX_VEP_SEQ_LEN`, `INV-VEP-GIANT-STREAM-3`).
+pub(crate) struct PreprojectedWindow3dInput {
+    pub(crate) struct_3d: OwnedPvvepStruct3d,
+    pub(crate) analytical_3d: Option<OwnedAnalyticalIndel3d>,
+    pub(crate) ref_to_atom: Vec<Option<usize>>,
+    pub(crate) cofactor_blind_atom_mask: Vec<bool>,
+    pub(crate) template_mismatch_atom_mask: Vec<bool>,
 }
 
 /// Per-chain `PVVEP08` landscape and shared 3D geometry/oligomer cache
@@ -989,25 +1037,33 @@ impl ChainVepCache {
         }
         let cluster_id = req.msa_ctx.and_then(|c| c.primary_cluster_id);
         let model_proof = req.model.proof();
-        let key = LandscapeCacheKey::build(
-            req.ref_residues,
-            req.p3d,
-            self.p3d_reader.is_some(),
-            cluster_id,
-            req.allow_msa,
-            req.allow_3d,
-            &model_proof,
-        );
+        let key =
+            LandscapeCacheKey::build(req, self.p3d_reader.is_some(), cluster_id, &model_proof);
         if let Some((_, existing)) = self.landscapes.iter().rev().find(|(k, _)| *k == key) {
             return Some(Arc::clone(existing));
         }
 
-        let built = Arc::new(self.build_landscape_uncached(req)?);
+        let built = Arc::new(self.build_landscape_uncached(req, None)?);
         if self.landscapes.len() >= MAX_CACHED_LANDSCAPES {
             self.landscapes.remove(0);
         }
         self.landscapes.push((key, Arc::clone(&built)));
         Some(built)
+    }
+
+    /// Uncached single-pass landscape builder accepting an optional giant-chain pre-projected 3D
+    /// window (`INV-VEP-GIANT-STREAM-3`), preserving exact `(crop_start, orig_len)` positional
+    /// encodings without retaining multiple `<= 105 MiB` landscapes concurrently.
+    pub(crate) fn build_landscape_uncached_with_preprojected<S: VaultStorage>(
+        &mut self,
+        req: &PvvepLandscapeRequest<'_, S>,
+        preprojected_3d: Option<PreprojectedWindow3dInput>,
+    ) -> Option<PvvepProteinLandscape> {
+        let l = req.ref_residues.len();
+        if l == 0 || l > MAX_VEP_SEQ_LEN {
+            return None;
+        }
+        self.build_landscape_uncached(req, preprojected_3d)
     }
 
     fn build_struct_3d_for_landscape(
@@ -1088,10 +1144,29 @@ impl ChainVepCache {
     fn build_landscape_uncached<S: VaultStorage>(
         &mut self,
         req: &PvvepLandscapeRequest<'_, S>,
+        preprojected_3d: Option<PreprojectedWindow3dInput>,
     ) -> Option<PvvepProteinLandscape> {
         let view = req.model.view().ok()?;
         let ref_residues = req.ref_residues;
-        let prep = self.prepare_landscape_inputs(req, ref_residues);
+        let prep = if let Some(pre) = preprojected_3d {
+            let wt_aa = residues_to_aa_u8(ref_residues);
+            let wt_ascii: Vec<u8> = ref_residues.iter().map(|r| r.to_char() as u8).collect();
+            let has_3d = req.allow_3d
+                && req.model.has_struct3d()
+                && pre.struct_3d.coord_mask.iter().any(|&m| m);
+            PreparedLandscapeInputs {
+                wt_aa,
+                wt_ascii,
+                struct_3d_opt: has_3d.then_some(pre.struct_3d),
+                analytical_3d: has_3d.then_some(pre.analytical_3d).flatten(),
+                ref_to_atom: pre.ref_to_atom,
+                cofactor_blind: pre.cofactor_blind_atom_mask,
+                template_mismatch: pre.template_mismatch_atom_mask,
+                has_3d,
+            }
+        } else {
+            self.prepare_landscape_inputs(req, ref_residues)
+        };
         let params_opt = (req.allow_msa && req.model.has_evo())
             .then_some(req.msa_ctx)
             .flatten()
@@ -1122,8 +1197,19 @@ impl ChainVepCache {
             )
             .filter(|pool| pool.msa_view().n_rows > 1)
         });
-
-        self.build_dual_tower_landscape(&view, ref_residues, staged_pool.as_ref(), prep)
+        let orig_len = if req.orig_len == 0 {
+            ref_residues.len()
+        } else {
+            req.orig_len
+        };
+        self.build_dual_tower_landscape(
+            &view,
+            ref_residues,
+            req.crop_start,
+            orig_len,
+            staged_pool.as_ref(),
+            prep,
+        )
     }
 
     fn prepare_landscape_inputs<S: VaultStorage>(
@@ -1194,6 +1280,8 @@ impl ChainVepCache {
         &mut self,
         v8_view: &Pvvep08WeightsView<'_>,
         ref_residues: &[Residue],
+        crop_start: usize,
+        orig_len: usize,
         staged_pool: Option<&StagedSequencePool<'_>>,
         prep: PreparedLandscapeInputs,
     ) -> Option<PvvepProteinLandscape> {
@@ -1225,8 +1313,8 @@ impl ChainVepCache {
         let evo_opt = run_evo.then_some(evo_bundle_opt.as_ref()).flatten();
         let input = Pvvep07ProteinInput {
             seq_len: l,
-            crop_start: 0,
-            orig_len: l,
+            crop_start,
+            orig_len: orig_len.max(crop_start.saturating_add(l)),
             struct_3d: s3d_opt.map(OwnedPvvepStruct3d::as_input),
             struct_3d_extra: s3d_opt.map(OwnedPvvepStruct3d::as_v5_extra),
             evo_msa: evo_opt
@@ -1245,6 +1333,16 @@ impl ChainVepCache {
         } else {
             Vec::new()
         };
+        let (gnm_dynamics_f16, gnm_valid_components, gnm_max_component_size) =
+            if run_3d && let Some(s3d) = prep.struct_3d_opt {
+                (
+                    s3d.gnm_dynamics_f16,
+                    s3d.gnm_valid_components,
+                    s3d.gnm_max_component_size,
+                )
+            } else {
+                (None, 0, 0)
+            };
         let neff = if run_evo {
             evo_bundle_opt
                 .as_ref()
@@ -1268,6 +1366,9 @@ impl ChainVepCache {
             struct3d_col_covered,
             msa_col_covered,
             analytical_3d: run_3d.then_some(prep.analytical_3d).flatten(),
+            gnm_dynamics_f16,
+            gnm_valid_components,
+            gnm_max_component_size,
             cofactor_blind_atom_mask: prep.cofactor_blind,
             template_mismatch_atom_mask: prep.template_mismatch,
             fitness_source,
@@ -1694,6 +1795,8 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 fitness_source: Some(fitness_source),
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
+                top_stabilizing: Vec::new(),
+                top_compensatory_pairs: Vec::new(),
             },
             evo_indep_bits: has_evo.then_some(0.0),
             evo_total_bits: has_evo.then_some(0.0),
@@ -1701,18 +1804,31 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
         });
     }
 
-    let landscape = cache.get_or_build_landscape(&PvvepLandscapeRequest {
-        model: inp.model,
-        ref_residues: inp.ref_residues,
-        p3d: inp.p3d_opt,
-        msa_ctx: Some(inp.msa_ctx),
-        allow_msa: true,
-        allow_3d: inp.p3d_opt.is_some(),
-    })?;
+    let landscape = cache.get_or_build_landscape(&PvvepLandscapeRequest::unwindowed(
+        inp.model,
+        inp.ref_residues,
+        inp.p3d_opt,
+        Some(inp.msa_ctx),
+        true,
+        inp.p3d_opt.is_some(),
+    ))?;
+    let cached_oligomer = inp
+        .p3d_opt
+        .and_then(|p3d| cache.resolve_or_cache_oligomer_context(p3d));
+    let lock_mask = crate::vep_landscape::extract_functional_lock_mask_fast(
+        &landscape.ref_residues,
+        inp.p3d_opt,
+        cache.p3d_reader.as_deref(),
+        cache.tax_reader.as_deref(),
+        cached_oligomer
+            .as_deref()
+            .and_then(|c| c.interface_mask.as_deref()),
+    );
     score_single_construct_on_landscape(
         &landscape,
         inp.query_residues,
         inp.reference_accession.clone(),
+        &lock_mask,
     )
 }
 
@@ -1720,108 +1836,153 @@ fn score_single_construct_on_landscape(
     landscape: &PvvepProteinLandscape,
     query_residues: &[Residue],
     reference_accession: Option<String>,
+    lock_mask: &[u8],
 ) -> Option<PvvepSingleScoredResult> {
     let pair_id =
         compute_pairwise_indel_consistent_identity(query_residues, &landscape.ref_residues);
     let pct_id = pair_id.pct_id_rounded_1dp();
-    match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
-        PairwiseEditClassification::ExactWt => Some(PvvepSingleScoredResult {
-            summary: ConstructFitnessSummary {
-                mutated_positions: 0,
-                delta_e_indep: 0.0,
-                delta_e_epistatic: 0.0,
-                delta_e_total: 0.0,
-                effect_class: Some(MutationalEffectClass::NearlyNeutral),
-                reference_accession,
-                reference_pct_id: pct_id,
-                struct3d_delta_e: landscape.has_3d().then_some(0.0),
-                evo_delta_e: landscape.has_evo().then_some(0.0),
-                fitness_source: Some(landscape.fitness_source),
-                fitness_scope: None,
-                unscored_out_of_domain_positions: Vec::new(),
-            },
-            evo_indep_bits: landscape.has_evo().then_some(0.0),
-            evo_total_bits: landscape.has_evo().then_some(0.0),
-            stage2_guards: EffectClassStructuralGuards::EMPTY,
-        }),
+    let (top_stabilizing, top_compensatory_pairs) =
+        crate::vep_landscape::extract_compact_fitness_highlights_bits(
+            landscape, lock_mask, 3, 2, 16,
+        );
+    let mut res = match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
+        PairwiseEditClassification::ExactWt => {
+            build_exact_wt_single_result(landscape, reference_accession, pct_id)
+        }
         PairwiseEditClassification::PureSubstitutions(muts) => {
-            if landscape.has_evo()
-                && muts
-                    .iter()
-                    .all(|&(pos, _)| !landscape.is_site_covered_by_msa(pos))
-            {
-                // Stage-2 MSA-anchored path: if 100% of substitutions lie outside MSA homolog
-                // coverage, abstain here so `apply_parent_domain_scope_to_summary` emits
-                // `AbstainedParentMutationsOutsideDomain` and `apply_vep_3d_fallback` cleanly
-                // delegates to `Pvvep3dOnly` (with full-template scope) when 3D covers the site.
-                return None;
-            }
-            let scored = landscape.score_substitutions(&muts)?;
-            let mutated_positions = u16::try_from(muts.len()).unwrap_or(u16::MAX);
-            let any_unmodeled_3d = landscape.fitness_source == FitnessSource::PvvepDual3dEvo
-                && muts.iter().any(|&(p, _)| landscape.is_site_unmodeled_3d(p));
-            let guards = if any_unmodeled_3d {
-                EffectClassStructuralGuards::UNMODELED_3D_GAP
-            } else {
-                EffectClassStructuralGuards::EMPTY
-            };
-            let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
-                composite_score: scored.delta_e_total,
-                msa_total_delta_e: scored.evo_total_bits,
-                struct3d_delta_e: scored.struct3d_delta_e,
-                fitness_source: landscape.fitness_source,
-                guards,
-            });
-            Some(PvvepSingleScoredResult {
-                summary: ConstructFitnessSummary {
-                    mutated_positions,
-                    delta_e_indep: scored.delta_e_indep,
-                    delta_e_epistatic: scored.delta_e_epistatic,
-                    delta_e_total: scored.delta_e_total,
-                    effect_class: Some(effect_class),
-                    reference_accession,
-                    reference_pct_id: pct_id,
-                    struct3d_delta_e: scored.struct3d_delta_e,
-                    evo_delta_e: scored.evo_total_bits,
-                    fitness_source: Some(landscape.fitness_source),
-                    fitness_scope: None,
-                    unscored_out_of_domain_positions: Vec::new(),
-                },
-                evo_indep_bits: scored.evo_indep_bits,
-                evo_total_bits: scored.evo_total_bits,
-                stage2_guards: guards,
-            })
+            score_pure_substitutions_single_result(landscape, &muts, reference_accession, pct_id)?
         }
         PairwiseEditClassification::IndelOrMixed { mutated_positions } => {
-            let total_bits = landscape.score_indel_bits(query_residues)?;
-            let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
-                composite_score: total_bits,
-                msa_total_delta_e: landscape.has_evo().then_some(total_bits),
-                struct3d_delta_e: None,
-                fitness_source: landscape.fitness_source,
-                guards: EffectClassStructuralGuards::EMPTY,
-            });
-            Some(PvvepSingleScoredResult {
-                summary: ConstructFitnessSummary {
-                    mutated_positions,
-                    delta_e_indep: total_bits,
-                    delta_e_epistatic: 0.0,
-                    delta_e_total: total_bits,
-                    effect_class: Some(effect_class),
-                    reference_accession,
-                    reference_pct_id: pct_id,
-                    struct3d_delta_e: None,
-                    evo_delta_e: landscape.has_evo().then_some(total_bits),
-                    fitness_source: Some(landscape.fitness_source),
-                    fitness_scope: None,
-                    unscored_out_of_domain_positions: Vec::new(),
-                },
-                evo_indep_bits: landscape.has_evo().then_some(total_bits),
-                evo_total_bits: landscape.has_evo().then_some(total_bits),
-                stage2_guards: EffectClassStructuralGuards::EMPTY,
-            })
+            score_indel_single_result(
+                landscape,
+                query_residues,
+                mutated_positions,
+                reference_accession,
+                pct_id,
+            )?
         }
+    };
+    res.summary.top_stabilizing = top_stabilizing;
+    res.summary.top_compensatory_pairs = top_compensatory_pairs;
+    Some(res)
+}
+
+fn build_exact_wt_single_result(
+    landscape: &PvvepProteinLandscape,
+    reference_accession: Option<String>,
+    pct_id: f32,
+) -> PvvepSingleScoredResult {
+    PvvepSingleScoredResult {
+        summary: ConstructFitnessSummary {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: Some(MutationalEffectClass::NearlyNeutral),
+            reference_accession,
+            reference_pct_id: pct_id,
+            struct3d_delta_e: landscape.has_3d().then_some(0.0),
+            evo_delta_e: landscape.has_evo().then_some(0.0),
+            fitness_source: Some(landscape.fitness_source),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
+        },
+        evo_indep_bits: landscape.has_evo().then_some(0.0),
+        evo_total_bits: landscape.has_evo().then_some(0.0),
+        stage2_guards: EffectClassStructuralGuards::EMPTY,
     }
+}
+
+fn score_pure_substitutions_single_result(
+    landscape: &PvvepProteinLandscape,
+    muts: &[(usize, u8)],
+    reference_accession: Option<String>,
+    pct_id: f32,
+) -> Option<PvvepSingleScoredResult> {
+    if landscape.has_evo()
+        && muts
+            .iter()
+            .all(|&(pos, _)| !landscape.is_site_covered_by_msa(pos))
+    {
+        return None;
+    }
+    let scored = landscape.score_substitutions(muts)?;
+    let mutated_positions = u16::try_from(muts.len()).unwrap_or(u16::MAX);
+    let any_unmodeled_3d = landscape.fitness_source == FitnessSource::PvvepDual3dEvo
+        && muts.iter().any(|&(p, _)| landscape.is_site_unmodeled_3d(p));
+    let guards = if any_unmodeled_3d {
+        EffectClassStructuralGuards::UNMODELED_3D_GAP
+    } else {
+        EffectClassStructuralGuards::EMPTY
+    };
+    let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
+        composite_score: scored.delta_e_total,
+        msa_total_delta_e: scored.evo_total_bits,
+        struct3d_delta_e: scored.struct3d_delta_e,
+        fitness_source: landscape.fitness_source,
+        guards,
+    });
+    Some(PvvepSingleScoredResult {
+        summary: ConstructFitnessSummary {
+            mutated_positions,
+            delta_e_indep: scored.delta_e_indep,
+            delta_e_epistatic: scored.delta_e_epistatic,
+            delta_e_total: scored.delta_e_total,
+            effect_class: Some(effect_class),
+            reference_accession,
+            reference_pct_id: pct_id,
+            struct3d_delta_e: scored.struct3d_delta_e,
+            evo_delta_e: scored.evo_total_bits,
+            fitness_source: Some(landscape.fitness_source),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
+        },
+        evo_indep_bits: scored.evo_indep_bits,
+        evo_total_bits: scored.evo_total_bits,
+        stage2_guards: guards,
+    })
+}
+
+fn score_indel_single_result(
+    landscape: &PvvepProteinLandscape,
+    query_residues: &[Residue],
+    mutated_positions: u16,
+    reference_accession: Option<String>,
+    pct_id: f32,
+) -> Option<PvvepSingleScoredResult> {
+    let total_bits = landscape.score_indel_bits(query_residues)?;
+    let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
+        composite_score: total_bits,
+        msa_total_delta_e: landscape.has_evo().then_some(total_bits),
+        struct3d_delta_e: None,
+        fitness_source: landscape.fitness_source,
+        guards: EffectClassStructuralGuards::EMPTY,
+    });
+    Some(PvvepSingleScoredResult {
+        summary: ConstructFitnessSummary {
+            mutated_positions,
+            delta_e_indep: total_bits,
+            delta_e_epistatic: 0.0,
+            delta_e_total: total_bits,
+            effect_class: Some(effect_class),
+            reference_accession,
+            reference_pct_id: pct_id,
+            struct3d_delta_e: None,
+            evo_delta_e: landscape.has_evo().then_some(total_bits),
+            fitness_source: Some(landscape.fitness_source),
+            fitness_scope: None,
+            unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
+        },
+        evo_indep_bits: landscape.has_evo().then_some(total_bits),
+        evo_total_bits: landscape.has_evo().then_some(total_bits),
+        stage2_guards: EffectClassStructuralGuards::EMPTY,
+    })
 }
 
 /// Cohesive inputs for standalone `Pvvep3dOnly` single-construct fitness evaluation (orphan /
@@ -2094,7 +2255,43 @@ fn build_exact_wt_vep_3d_only_summary(
         fitness_source: Some(FitnessSource::Pvvep3dOnly),
         fitness_scope: None,
         unscored_out_of_domain_positions: Vec::new(),
+        top_stabilizing: Vec::new(),
+        top_compensatory_pairs: Vec::new(),
     }
+}
+
+fn score_3d_only_parent_slice<S: VaultStorage>(
+    inp: &Pvvep3dOnlyEvalInput<'_>,
+    parent_label: &str,
+    parent_sub: &[Residue],
+    mature_sub: &[Residue],
+    cache: &mut ChainVepCache,
+) -> Option<ConstructFitnessSummary> {
+    let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest::unwindowed(
+        inp.vep_model,
+        parent_sub,
+        Some(inp.p3d),
+        None,
+        false,
+        true,
+    ))?;
+    let cached_oligomer = cache.resolve_or_cache_oligomer_context(inp.p3d);
+    let lock_mask = crate::vep_landscape::extract_functional_lock_mask_fast(
+        &landscape.ref_residues,
+        Some(inp.p3d),
+        cache.p3d_reader.as_deref(),
+        cache.tax_reader.as_deref(),
+        cached_oligomer
+            .as_deref()
+            .and_then(|c| c.interface_mask.as_deref()),
+    );
+    score_single_construct_on_landscape(
+        &landscape,
+        mature_sub,
+        Some(parent_label.to_owned()),
+        &lock_mask,
+    )
+    .map(|r| r.summary)
 }
 
 fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
@@ -2113,10 +2310,6 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         active_3d,
         inp.mature_start_offset0,
     ) else {
-        // INV-VEP-3D-ONLY-FLOOR-FAILCLOSED-6: When the explicit parent has valid 3D backbone
-        // coverage on `inp.p3d` and query-vs-parent divergence fell below the 50% glocal floor,
-        // emit `AbstainedLowIdentity` monotonically across the full `[0%, 90.0%)` range rather
-        // than collapsing back to `NotApplicable`.
         let parent_has_3d = !parent.residues.is_empty()
             && (parent.residues.as_slice() == active_3d
                 || project_ref_to_p3d_atoms(inp.p3d, &parent.residues)
@@ -2149,20 +2342,13 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     let mut summary = if is_exact_wt && inp.preserve_exact_wt_zero_nn {
         build_exact_wt_vep_3d_only_summary(pct_id, Some(parent.label.clone()))
     } else {
-        let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest {
-            model: inp.vep_model,
-            ref_residues: slice.parent_sub,
-            p3d: Some(inp.p3d),
-            msa_ctx: None,
-            allow_msa: false,
-            allow_3d: true,
-        })?;
-        score_single_construct_on_landscape(
-            &landscape,
+        score_3d_only_parent_slice::<S>(
+            inp,
+            &parent.label,
+            slice.parent_sub,
             slice.mature_sub,
-            Some(parent.label.clone()),
+            cache,
         )?
-        .summary
     };
 
     let aln_stats = analyze_modeled_3d_parent_alignment(&slice, inp.mature_start_offset0);

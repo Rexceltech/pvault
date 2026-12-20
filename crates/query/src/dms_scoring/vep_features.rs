@@ -406,6 +406,10 @@ pub struct OwnedPvvepStruct3d {
     pub partner_meta_u32: Vec<u32>,
     /// Optional bounded pure-Rust GNM spectral dynamics `[L * 3]` `f16` bits (`PVVEP07`).
     pub gnm_dynamics_f16: Option<Vec<u16>>,
+    /// Number of valid GNM connected components solved (`16 <= n_c <= 384`; `0` when absent).
+    pub gnm_valid_components: u16,
+    /// Largest connected Cα component size observed during GNM eigensolve (`0` when absent).
+    pub gnm_max_component_size: u16,
     /// Optional pure-physics side-chain `ΔΔG` `[L * 20]` `f16` bits (post-neural 3D pillar fusion only;
     /// NEVER fed to neural `Struct3dTowerV3`, `INV-V50-WTFREE-2`).
     pub phys_ddg_f16: Option<Vec<u16>>,
@@ -1295,21 +1299,35 @@ fn build_indel_3d_sites_for_backbone(
     })
 }
 
+struct V5GnmAndPhysDdg {
+    gnm_dynamics_f16: Option<Vec<u16>>,
+    gnm_valid_components: u16,
+    gnm_max_component_size: u16,
+    phys_ddg_f16: Option<Vec<u16>>,
+}
+
 fn compute_v5_gnm_and_phys_ddg_f16(
     anchor: &[Residue],
     coord_n_ca_c_o: &[f32],
     coord_mask_u8: &[u8],
     hse_f16: &[u16],
     dssp_3di_u8: &[u8],
-) -> (Option<Vec<u16>>, Option<Vec<u16>>) {
+) -> V5GnmAndPhysDdg {
     let gnm_summary = compute_bounded_gnm_dynamics(coord_n_ca_c_o, coord_mask_u8);
+    let gnm_valid_components = u16::try_from(gnm_summary.valid_components).unwrap_or(u16::MAX);
+    let gnm_max_component_size = u16::try_from(gnm_summary.max_component_size).unwrap_or(u16::MAX);
     let gnm_dynamics_f16 = gnm_summary
         .has_gnm_dynamics
         .then_some(gnm_summary.gnm_dynamics_f16);
     let (phys_f16, has_phys) =
         compute_pure_physics_ddg_f16(anchor, coord_n_ca_c_o, coord_mask_u8, hse_f16, dssp_3di_u8);
     let phys_ddg_f16 = has_phys.then_some(phys_f16);
-    (gnm_dynamics_f16, phys_ddg_f16)
+    V5GnmAndPhysDdg {
+        gnm_dynamics_f16,
+        gnm_valid_components,
+        gnm_max_component_size,
+        phys_ddg_f16,
+    }
 }
 
 struct ProjectedBackboneCoords {
@@ -1401,7 +1419,7 @@ fn build_vep_struct_3d_inner(
         &map,
         &coord_mask_u8,
     );
-    let (gnm_dynamics_f16, phys_ddg_f16) = compute_v5_gnm_and_phys_ddg_f16(
+    let v5_phys = compute_v5_gnm_and_phys_ddg_f16(
         anchor,
         &coord_n_ca_c_o,
         &coord_mask_u8,
@@ -1449,8 +1467,10 @@ fn build_vep_struct_3d_inner(
             partner_coords_n_ca_c_o_f32: partner_crop.coord_n_ca_c_o_f32,
             partner_coord_mask_u8,
             partner_meta_u32: partner_crop.meta_u32,
-            gnm_dynamics_f16,
-            phys_ddg_f16,
+            gnm_dynamics_f16: v5_phys.gnm_dynamics_f16,
+            gnm_valid_components: v5_phys.gnm_valid_components,
+            gnm_max_component_size: v5_phys.gnm_max_component_size,
+            phys_ddg_f16: v5_phys.phys_ddg_f16,
         },
         analytical_3d,
     ))
@@ -2328,7 +2348,7 @@ impl ResolvedGiantVep3d {
         let partner_coord_mask_u8 = vec![1u8; win_partners.len()];
         let coord_mask_u8: Vec<u8> = coord_mask.iter().map(|&v| u8::from(v)).collect();
         let hse_f16: Vec<u16> = hse_up_down.iter().map(|&v| f32_to_f16_bits(v)).collect();
-        let (gnm_dynamics_f16, phys_ddg_f16) = compute_v5_gnm_and_phys_ddg_f16(
+        let v5_phys = compute_v5_gnm_and_phys_ddg_f16(
             win_wt,
             &coord_n_ca_c_o,
             &coord_mask_u8,
@@ -2354,8 +2374,10 @@ impl ResolvedGiantVep3d {
                 partner_coords_n_ca_c_o_f32: win_partners.coord_n_ca_c_o_f32,
                 partner_coord_mask_u8,
                 partner_meta_u32: win_partners.meta_u32,
-                gnm_dynamics_f16,
-                phys_ddg_f16,
+                gnm_dynamics_f16: v5_phys.gnm_dynamics_f16,
+                gnm_valid_components: v5_phys.gnm_valid_components,
+                gnm_max_component_size: v5_phys.gnm_max_component_size,
+                phys_ddg_f16: v5_phys.phys_ddg_f16,
             },
             p3d_chain_id: frag.p3d_chain_id,
             indel_3d,

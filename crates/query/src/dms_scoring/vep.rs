@@ -502,23 +502,27 @@ fn score_mutations_in_window(win: &WindowPottsResult, local_muts: &[(usize, u8)]
 /// Greedily covers mutated 0-based positions and in-span multi-mutants of a giant protein
 /// (`wt_len > MAX_VEP_SEQ_LEN`) with minimal `<= MAX_VEP_SEQ_LEN` residue windows
 /// (`INV-VEP-RUST-GIANT-WINDOW-1`).
-fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, usize)> {
+/// Greedily covers mutated 0-based positions and in-span multi-mutants of a giant protein
+/// (`wt_len > MAX_VEP_SEQ_LEN`) with minimal `<= MAX_VEP_SEQ_LEN` residue windows
+/// (`INV-VEP-RUST-GIANT-WINDOW-1`, shared across `score-dms` and `VepLandscapeDriver`).
+#[must_use]
+pub fn build_giant_sub_windows_for_sets(
+    wt_len: usize,
+    variant_pos_sets: &[Vec<usize>],
+) -> Vec<(usize, usize)> {
     let max_win = MAX_VEP_SEQ_LEN;
     let half = max_win / 2;
     let mut windows: Vec<(usize, usize)> = Vec::new();
 
     // 1. Ensure every in-span multi-mutant (`max_p - min_p < MAX_VEP_SEQ_LEN`) fits jointly in one
     //    window so exact intra-window Potts epistasis is preserved.
-    for row in rows {
-        let Some((muts, _)) = row.parsed.as_ref() else {
-            continue;
-        };
+    for muts in variant_pos_sets {
         if muts.len() < 2 {
             continue;
         }
         let mut min_p = usize::MAX;
         let mut max_p = 0usize;
-        for &(p, _) in muts {
+        for &p in muts {
             if p >= wt_len {
                 min_p = usize::MAX;
                 break;
@@ -558,10 +562,9 @@ fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, 
     }
 
     // 2. Cover all remaining unique mutated positions with padded windows.
-    let mut positions: Vec<usize> = rows
+    let mut positions: Vec<usize> = variant_pos_sets
         .iter()
-        .filter_map(|r| r.parsed.as_ref())
-        .flat_map(|(muts, _)| muts.iter().map(|&(p, _)| p))
+        .flat_map(|muts| muts.iter().copied())
         .filter(|&p| p < wt_len)
         .collect();
     positions.sort_unstable();
@@ -586,6 +589,15 @@ fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, 
         windows.push((ws, we));
     }
     windows
+}
+
+fn build_giant_sub_windows(wt_len: usize, rows: &[ParsedSubRow]) -> Vec<(usize, usize)> {
+    let sets: Vec<Vec<usize>> = rows
+        .iter()
+        .filter_map(|r| r.parsed.as_ref())
+        .map(|(muts, _)| muts.iter().map(|&(p, _)| p).collect())
+        .collect();
+    build_giant_sub_windows_for_sets(wt_len, &sets)
 }
 
 /// Pre-assigns each parsed substitution row's mutations to window index(es) using only `(ws, we)`

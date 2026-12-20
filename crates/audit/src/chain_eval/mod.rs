@@ -26,7 +26,6 @@ pub(crate) use self::biology::{
     ChainBiologyClass, ChainTopologyClass, IgBiologyClass, LowComplexityPresentation,
     PredictedSpClampOutcome, ResolvedSignalPeptide, SequenceComplexityClass,
 };
-#[cfg(test)]
 pub(crate) use self::diagnostics_view::is_catalytic_or_prosite_active_site_motif;
 #[cfg(test)]
 pub(crate) use self::diagnostics_view::{
@@ -4078,14 +4077,14 @@ impl<S: VaultStorage> PvvepStage4LandscapeCtx<'_, S> {
         let p3d_opt = p3d_arc.as_deref();
         self.handoff
             .vep_cache
-            .get_or_build_landscape(&pvvep::PvvepLandscapeRequest {
-                model: self.model,
+            .get_or_build_landscape(&pvvep::PvvepLandscapeRequest::unwindowed(
+                self.model,
                 ref_residues,
-                p3d: p3d_opt,
-                msa_ctx: self.msa_ctx.as_ref(),
-                allow_msa: self.allow_msa,
-                allow_3d: self.allow_3d && p3d_opt.is_some(),
-            })
+                p3d_opt,
+                self.msa_ctx.as_ref(),
+                self.allow_msa,
+                self.allow_3d && p3d_opt.is_some(),
+            ))
     }
 }
 

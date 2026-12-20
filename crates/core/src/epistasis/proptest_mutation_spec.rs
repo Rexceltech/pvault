@@ -54,6 +54,10 @@ fn format_edit_token(edit: &MutationEditOp) -> String {
                 _ => format!("ins{after_pos_1based}{ins_str}"),
             }
         }
+        MutationEditOp::Truncation {
+            pos_1based,
+            expected_wt,
+        } => format!("{}{pos_1based}*", expected_wt.to_char()),
     }
 }
 
@@ -213,6 +217,12 @@ proptest! {
                 MutationEditOp::Insertion { inserted, .. } => {
                     for &r in inserted {
                         expected_delta += dehydrated_mono(r);
+                    }
+                }
+                MutationEditOp::Truncation { pos_1based, .. } => {
+                    let s0 = usize::from(*pos_1based) - 1;
+                    for &r in &wt[s0..] {
+                        expected_delta -= dehydrated_mono(r);
                     }
                 }
             }

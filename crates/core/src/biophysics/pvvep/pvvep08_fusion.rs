@@ -31,7 +31,7 @@ pub struct Pvvep07DecomposedVariantScore {
 /// Sanitizes an unsupervised tower Potts calibration temperature (`> 0.0` and finite, else `1.0`).
 #[inline]
 #[must_use]
-pub(super) fn sanitize_potts_temp(raw: f32) -> f64 {
+pub fn sanitize_potts_temp(raw: f32) -> f64 {
     if raw.is_finite() && raw > 0.0_f32 {
         f64::from(raw)
     } else {

@@ -509,6 +509,8 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
+            top_stabilizing: Vec::new(),
+            top_compensatory_pairs: Vec::new(),
         }),
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ReferenceAnchor::ExplicitParent {

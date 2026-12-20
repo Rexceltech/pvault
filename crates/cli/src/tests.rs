@@ -309,6 +309,28 @@ fn test_extract_gemme34_sidecar_cli_parse() {
 }
 
 #[test]
+fn test_score_variants_subcommand_cli_parse() {
+    let sv_parsed = Cli::try_parse_from([
+        "pvault",
+        "score-variants",
+        "--seq",
+        "ACDEFGHIKLMNPQRSTVWY",
+        "--variants",
+        "A1V,A1V:C2S,del5-7,ins5_GG,Y20*",
+        "--format",
+        "json",
+    ])
+    .expect("score-variants CLI parse");
+    match sv_parsed.command {
+        Commands::ScoreVariants(ref sv) => {
+            assert_eq!(sv.target.seq.as_deref(), Some("ACDEFGHIKLMNPQRSTVWY"));
+            assert_eq!(sv.format, CliScoreVariantsFormat::Json);
+        }
+        ref other => panic!("expected ScoreVariants subcommand, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_all_cli_subcommands_documented_in_oss_docs() {
     use clap::CommandFactory;
     let cli_guide = include_str!("../../../docs/cli-guide.md");
@@ -328,7 +350,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 22, "Expected 22 canonical pvault CLI subcommands");
+    assert_eq!(count, 23, "Expected 23 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",
