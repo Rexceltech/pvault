@@ -42,14 +42,62 @@ use crate::service::{
     VaultService,
 };
 use bytes::Bytes;
+use pvault_core::prosite::{MotifTaxonScope, filter_lookup_motifs_for_taxon};
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, FamilyId, Member, MemberSpan1, Percentage, Residue, SeqHash64,
-    SeqId, TaxId,
+    CentroidCol1, CentroidColSpan1, ClusterId, ClusterMemberRole, ConstructPos1, ConstructSpan1,
+    FamilyId, Member, MemberSpan1, Percentage, Residue, SeqHash64, SeqId, TaxId,
+    extract_canonical_uniprot_base_ac_norm,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+
+const NCBI_SUPERKINGDOM_BACTERIA: u32 = 2;
+const NCBI_SUPERKINGDOM_ARCHAEA: u32 = 2_157;
+const NCBI_SUPERKINGDOM_EUKARYOTA: u32 = 2_759;
+const NCBI_SUPERKINGDOM_VIRUSES: u32 = 10_239;
+
+const DISCOVERY_STAGE1C_MAX_UNIQUE_SIDS: usize = 64;
+const DISCOVERY_STAGE2_CLUSTER_WINDOW: usize = 32;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ExactDiscoveryMemberMatch {
+    cluster_id: ClusterId,
+    seq_id: SeqId,
+}
+
+#[inline]
+fn resolve_motif_taxon_scope(
+    tax_id: Option<TaxId>,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> MotifTaxonScope {
+    let Some(tid) = tax_id else {
+        return MotifTaxonScope::Unknown;
+    };
+    let sk = pvtax
+        .and_then(|t| t.superkingdom_tax_id(tid))
+        .map_or_else(|| tid.get(), TaxId::get);
+    match sk {
+        NCBI_SUPERKINGDOM_EUKARYOTA => MotifTaxonScope::Eukaryota,
+        NCBI_SUPERKINGDOM_BACTERIA | NCBI_SUPERKINGDOM_ARCHAEA | NCBI_SUPERKINGDOM_VIRUSES => {
+            MotifTaxonScope::NonEukaryota
+        }
+        _ => MotifTaxonScope::Unknown,
+    }
+}
+
+fn scan_lookup_motifs_for_taxon(
+    poly: pvault_core::types::PolypeptideSlice<'_>,
+    states_3di: Option<&[pvault_core::types::State3Di]>,
+    tax_id: Option<TaxId>,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> Vec<crate::prosite::MatchedCatalogMotifDto<Member>> {
+    let mut matched = crate::prosite::scan_sequence_motifs_in::<Member>(poly, states_3di, true);
+    let scope = resolve_motif_taxon_scope(tax_id, pvtax);
+    filter_lookup_motifs_for_taxon(&mut matched, scope);
+    matched
+}
 
 /// Projects reconstructed backbone $C_\alpha$ coordinates (`atoms0`, aligned 1:1 with
 /// `chain_residues`) onto `anchor_residues` via certified [`pvault_core::types::FrameProjection`].
@@ -835,6 +883,7 @@ impl<S: VaultStorage> VaultService<S> {
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         cid: pvault_core::types::P3dChainId,
         enrichment: LookupEnrichment,
+        fallback_pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
     ) -> Option<SequenceLookupRecordDto> {
         let resolved = p3d.load_chain(cid).ok()?;
         let termini = resolved.termini;
@@ -873,11 +922,12 @@ impl<S: VaultStorage> VaultService<S> {
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
         let matched_motifs = if enrichment.includes_motifs() {
-            crate::prosite::scan_sequence_motifs_in::<Member>(
-                poly,
-                Some(&resolved.states_3di),
-                true,
-            )
+            let pvtax = p3d
+                .metadata()
+                .taxonomy()
+                .map(std::sync::Arc::as_ref)
+                .or(fallback_pvtax);
+            scan_lookup_motifs_for_taxon(poly, Some(&resolved.states_3di), resolved.tax_id, pvtax)
         } else {
             Vec::new()
         };
@@ -918,11 +968,12 @@ impl<S: VaultStorage> VaultService<S> {
         candidate_chain_ids: Vec<pvault_core::types::P3dChainId>,
         limit: usize,
         enrichment: LookupEnrichment,
+        fallback_pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
     ) -> Vec<SequenceLookupRecordDto> {
         candidate_chain_ids
             .into_iter()
             .take(limit)
-            .filter_map(|cid| Self::load_p3d_chain_lookup_dto(p3d, cid, enrichment))
+            .filter_map(|cid| Self::load_p3d_chain_lookup_dto(p3d, cid, enrichment, fallback_pvtax))
             .collect()
     }
 
@@ -951,11 +1002,17 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(ref p3d) = self.structure_vault {
             let (candidate_chain_ids, limit) = Self::resolve_p3d_lookup_candidates(p3d, query);
             if !candidate_chain_ids.is_empty() {
+                let fallback_pvtax = self
+                    .reader
+                    .metadata()
+                    .taxonomy()
+                    .map(std::sync::Arc::as_ref);
                 return Ok(Self::build_p3d_chain_lookup_dtos(
                     p3d,
                     candidate_chain_ids,
                     limit.get() as usize,
                     enrichment,
+                    fallback_pvtax,
                 ));
             }
         }
@@ -1283,9 +1340,13 @@ impl<S: VaultStorage> VaultService<S> {
             external_seed_centroids: params.external_seed_centroids,
             centroid_len_policy: params.centroid_len_policy,
         };
-        let hits = self
+        let mut hits = self
             .reader
             .search_homologous_clusters_with_params(&residues, &merged_params);
+        let exact_match = self.probe_exact_member_for_discovery(&residues, &hits, active_mask);
+        if let Some(exact) = exact_match {
+            self.anchor_exact_member_hit(&mut hits, exact, &residues, &merged_params);
+        }
         let seeds = if max_seeds > 0 {
             self.reader
                 .extract_seed_centroids(&residues, &hits, max_seeds)
@@ -1323,7 +1384,11 @@ impl<S: VaultStorage> VaultService<S> {
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
             .take(cap)
-            .map(|h| self.map_homolog_cluster_hit(h))
+            .map(|h| {
+                let exact_sid =
+                    exact_match.and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
+                self.map_homolog_cluster_hit(h, exact_sid)
+            })
             .collect();
 
         let dto = HomologSearchDto {
@@ -1343,9 +1408,269 @@ impl<S: VaultStorage> VaultService<S> {
         ))
     }
 
+    /// 4-stage zero-copy exact-member cluster anchor lookup (`INV-G1-ZERO-COPY-EXACT-ANCHOR`):
+    /// Stage 1a (`CentroidArena`), Stage 1b (bounded compact-vault zone scan), Stage 1c
+    /// (`.p3d` `BySeqHash` + `.p3djoin` reverse bridge with mandatory byte-exact verification),
+    /// and Stage 2 (`find_exact_member_in_clusters` over the top 32 candidate clusters).
+    fn probe_exact_member_for_discovery(
+        &self,
+        residues: &[Residue],
+        hits: &[crate::reader::TransitiveClusterHit],
+        active_mask: Option<&RoaringBitmap>,
+    ) -> Option<ExactDiscoveryMemberMatch> {
+        if residues.is_empty() {
+            return None;
+        }
+        if let Some((cluster_id, seq_id)) = self
+            .reader
+            .find_exact_centroid_seq_id(residues, active_mask)
+        {
+            return Some(ExactDiscoveryMemberMatch { cluster_id, seq_id });
+        }
+        if let Some((cluster_id, seq_id)) = self
+            .reader
+            .find_exact_member_in_compact_vault(residues, active_mask)
+        {
+            return Some(ExactDiscoveryMemberMatch { cluster_id, seq_id });
+        }
+        if let Some(m) = self.probe_exact_member_stage1c_p3d_bridge(residues, active_mask) {
+            return Some(m);
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        let cand_cids: Vec<ClusterId> = hits
+            .iter()
+            .take(DISCOVERY_STAGE2_CLUSTER_WINDOW)
+            .map(|h| h.cluster_id)
+            .collect();
+        self.reader
+            .find_exact_member_in_clusters(&cand_cids, residues, active_mask)
+            .map(|(cluster_id, seq_id)| ExactDiscoveryMemberMatch { cluster_id, seq_id })
+    }
+
+    fn probe_exact_member_stage1c_p3d_bridge(
+        &self,
+        residues: &[Residue],
+        active_mask: Option<&RoaringBitmap>,
+    ) -> Option<ExactDiscoveryMemberMatch> {
+        let (Some(p3d), Some(join_idx)) = (self.structure_vault(), self.p3d_join_bitmaps()) else {
+            return None;
+        };
+        let view = self.reader.index_view();
+        let meta = self.reader.metadata();
+        let universe = self.universe_mask();
+        let seq_hash = SeqHash64::compute(residues);
+        let mut cands: Vec<(bool, SeqId, ClusterId)> =
+            Vec::with_capacity(DISCOVERY_STAGE1C_MAX_UNIQUE_SIDS);
+
+        for p3d_cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash)) {
+            let Some(sid) = join_idx.chain_to_seq_id.seq_id_for_chain(p3d_cid) else {
+                continue;
+            };
+            let raw_sid = sid.get();
+            if universe.is_some_and(|u| !u.contains(raw_sid))
+                || active_mask.is_some_and(|bm| !bm.contains(raw_sid))
+            {
+                continue;
+            }
+            let Some(entry) = view.seq_entry(sid) else {
+                continue;
+            };
+            if usize::from(entry.seq_len) != residues.len()
+                || cands.iter().any(|&(_, prev, _)| prev == sid)
+            {
+                continue;
+            }
+            let Some(cid) = view.cluster_id_for_seq(sid) else {
+                continue;
+            };
+            let is_non_uniprot = meta
+                .get_accession(sid)
+                .ok()
+                .and_then(|acc| extract_canonical_uniprot_base_ac_norm(&acc))
+                .is_none();
+            cands.push((is_non_uniprot, sid, cid));
+            if cands.len() >= DISCOVERY_STAGE1C_MAX_UNIQUE_SIDS {
+                break;
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        cands.sort_unstable();
+        let mut scratch: Vec<Residue> = Vec::with_capacity(residues.len());
+        let mut cluster_cache = None;
+        for &(_, sid, cid) in &cands {
+            if self
+                .reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
+                .is_ok()
+                && scratch.as_slice() == residues
+            {
+                return Some(ExactDiscoveryMemberMatch {
+                    cluster_id: cid,
+                    seq_id: sid,
+                });
+            }
+        }
+        None
+    }
+
+    fn anchor_exact_member_hit(
+        &self,
+        hits: &mut Vec<crate::reader::TransitiveClusterHit>,
+        exact: ExactDiscoveryMemberMatch,
+        residues: &[Residue],
+        params: &HomologSearchParams<'_>,
+    ) {
+        if let Some(pos) = hits.iter().position(|h| h.cluster_id == exact.cluster_id) {
+            if pos > 0 {
+                let anchored = hits.remove(pos);
+                hits.insert(0, anchored);
+            }
+            return;
+        }
+        if let Some(synth) = self.synthesize_exact_anchor_cluster_hit(exact, residues, params) {
+            hits.insert(0, synth);
+        }
+    }
+
+    fn synthesize_exact_anchor_cluster_hit(
+        &self,
+        exact: ExactDiscoveryMemberMatch,
+        residues: &[Residue],
+        params: &HomologSearchParams<'_>,
+    ) -> Option<crate::reader::TransitiveClusterHit> {
+        let view = self.reader.index_view();
+        let meta = view.cluster_meta(exact.cluster_id)?;
+        let centroid_seq_id = SeqId::new(meta.first_seq_id)?;
+        let centroid_res = self.reader.decode_sequence(centroid_seq_id).ok()?;
+        let centroid_len = meta.centroid_len;
+        let q_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+        let search_space = view.centroid_search_space().clamped_for_ka();
+
+        let aln_opt = pvault_core::search::with_tls_aligner_scratch(|scratch| {
+            scratch.target_aa.clear();
+            scratch.target_aa.extend_from_slice(&centroid_res);
+            pvault_core::search::align_query_local_sw_scratch_target(
+                residues,
+                pvault_core::search::SeqLocalCentroidSpec {
+                    opts: pvault_core::search::SeqAlignmentOptions {
+                        min_score: 0,
+                        min_pct_id: 0,
+                        comp_bias: params.comp_bias,
+                        scoring_mode: params.scoring_mode,
+                        centroid_entropy_bins: None,
+                        precomputed_comp_bias: None,
+                    },
+                    target_comp_bias: pvault_core::search::TargetCompBiasMode::Disabled,
+                    pass1_profile: None,
+                },
+                scratch,
+            )
+        });
+
+        if let Some(aln) = aln_opt
+            && let Some(lca) = aln.alignment
+        {
+            let ka = pvault_core::search::compute_karlin_altschul_stats_with_num_seqs(
+                aln.score,
+                q_len_u16,
+                centroid_len,
+                search_space.total_residues,
+                search_space.num_clusters,
+            );
+            return Some(crate::reader::TransitiveClusterHit {
+                cluster_id: exact.cluster_id,
+                centroid_seq_id,
+                alignment_score: aln.score,
+                bit_score: ka.bit_score,
+                e_value: ka.e_value,
+                pct_id_to_query: 100,
+                pct_id_aligned: aln.pct_id_aligned,
+                core_pct_id: aln.core_pct_id,
+                cov_query: 100,
+                cov_target: aln.cov_target,
+                query_span: lca.query_span,
+                centroid_span: lca.target_span,
+                centroid_len,
+                aln_len: lca.aln_len.get(),
+                matches_1d: lca.matches_1d,
+                mismatches_1d: lca.mismatches_1d,
+                gap_opens: lca.gap_opens,
+                cigar: lca.cigar,
+                member_count: meta.member_count,
+                query_to_centroid: aln.query_to_centroid,
+            });
+        }
+
+        Self::synthesize_exact_anchor_fallback_hit(
+            exact,
+            centroid_seq_id,
+            &meta,
+            residues,
+            search_space,
+        )
+    }
+
+    fn synthesize_exact_anchor_fallback_hit(
+        exact: ExactDiscoveryMemberMatch,
+        centroid_seq_id: SeqId,
+        meta: &pvault_core::types::RawClusterMeta,
+        residues: &[Residue],
+        search_space: pvault_storage::format::CentroidSearchSpace,
+    ) -> Option<crate::reader::TransitiveClusterHit> {
+        let q_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+        let centroid_len = meta.centroid_len;
+        let self_score: i32 = residues
+            .iter()
+            .map(|&r| {
+                let idx = usize::from(r.as_u8());
+                i32::from(pvault_core::blosum::BLOSUM62_SCORES[idx][idx])
+            })
+            .sum();
+        let ka = pvault_core::search::compute_karlin_altschul_stats_with_num_seqs(
+            self_score,
+            q_len_u16,
+            centroid_len.max(1),
+            search_space.total_residues,
+            search_space.num_clusters,
+        );
+        let q_end = ConstructPos1::new(q_len_u16.max(1))?;
+        let c_end = CentroidCol1::new(centroid_len.max(1))?;
+        let is_centroid = exact.seq_id == centroid_seq_id;
+        Some(crate::reader::TransitiveClusterHit {
+            cluster_id: exact.cluster_id,
+            centroid_seq_id,
+            alignment_score: self_score,
+            bit_score: ka.bit_score,
+            e_value: ka.e_value,
+            pct_id_to_query: 100,
+            pct_id_aligned: if is_centroid { 100 } else { 0 },
+            core_pct_id: if is_centroid { 100 } else { 0 },
+            cov_query: 100,
+            cov_target: if is_centroid { 100 } else { 0 },
+            query_span: ConstructSpan1::try_new(ConstructPos1::ONE, q_end)?,
+            centroid_span: CentroidColSpan1::try_new(CentroidCol1::ONE, c_end)?,
+            centroid_len,
+            aln_len: u32::from(q_len_u16),
+            matches_1d: q_len_u16,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: format!("{q_len_u16}M"),
+            member_count: meta.member_count,
+            query_to_centroid: pvault_core::types::SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        })
+    }
+
     fn map_homolog_cluster_hit(
         &self,
         h: crate::reader::TransitiveClusterHit,
+        exact_member_sid: Option<SeqId>,
     ) -> HomologClusterHitDto {
         let meta_index = self.reader.metadata();
         let family_name = self
@@ -1359,6 +1684,24 @@ impl<S: VaultStorage> VaultService<S> {
         let centroid_tax_id = tid_opt.map(TaxId::get);
         let centroid_taxon_label = tid_opt.map(|tid| meta_index.taxon_display_label(tid));
         let has_3d = self.cluster_has_3d(h.cluster_id);
+        let (
+            exact_member_match,
+            exact_member_seq_id,
+            exact_member_accession,
+            pct_id_to_query,
+            cov_query,
+        ) = if let Some(sid) = exact_member_sid {
+            let acc = if sid == h.centroid_seq_id {
+                centroid_accession.clone()
+            } else {
+                meta_index
+                    .get_accession(sid)
+                    .unwrap_or_else(|_| format!("seq_{}", sid.get()))
+            };
+            (true, Some(sid.get()), Some(acc), 100, 100)
+        } else {
+            (false, None, None, h.pct_id_to_query, h.cov_query)
+        };
         HomologClusterHitDto {
             vault: None,
             cluster_id: h.cluster_id.get(),
@@ -1371,10 +1714,10 @@ impl<S: VaultStorage> VaultService<S> {
             alignment_score: h.alignment_score,
             bit_score: h.bit_score,
             e_value: h.e_value,
-            pct_id_to_query: h.pct_id_to_query,
+            pct_id_to_query,
             pct_id_aligned: h.pct_id_aligned,
             core_pct_id: h.core_pct_id,
-            cov_query: h.cov_query,
+            cov_query,
             cov_target: h.cov_target,
             query_span: h.query_span,
             centroid_span: h.centroid_span,
@@ -1386,6 +1729,9 @@ impl<S: VaultStorage> VaultService<S> {
             cigar: h.cigar,
             member_count: h.member_count,
             has_3d,
+            exact_member_match,
+            exact_member_seq_id,
+            exact_member_accession,
         }
     }
 
@@ -2272,7 +2618,12 @@ impl<S: VaultStorage> VaultService<S> {
                 let biophysics = bio_ctx.hydrate_for_seq(poly, seq_idx, r.seq_len);
                 let sequence = r.residues_ascii();
                 let matched_motifs = if enrichment.includes_motifs() {
-                    crate::prosite::scan_sequence_motifs_in::<Member>(poly, None, true)
+                    scan_lookup_motifs_for_taxon(
+                        poly,
+                        None,
+                        r.tax_id,
+                        meta_index.taxonomy().map(std::sync::Arc::as_ref),
+                    )
                 } else {
                     Vec::new()
                 };
@@ -2402,6 +2753,370 @@ mod rm161_service_tests {
         assert!(
             table.contacts_3d.is_some(),
             "VaultService must attach reused 3D contacts from resolved_3d_ca_coords"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lane_g_exact_member_cluster_anchoring_and_where_mask_isolation() -> anyhow::Result<()> {
+        use std::io::Cursor;
+
+        // Query matches MEM_EXACT (member of Cluster 1) 100%, while Cluster 1's centroid is only
+        // ~40% identical and Cluster 0's centroid is ~75% identical so centroid alignment ranks Cluster 0 #1!
+        let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let cent_high = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQWWWWWWWWWWWWWWW"; // ~75% ID
+        let cent_div = "MKTAYIAKQRQISFVKSHFSRQLEWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"; // ~40% ID
+        let a3m_high = format!("#HighFam\n>CENT_HIGH\n{cent_high}\n");
+        let a3m_div =
+            format!("#DivFam\n>CENT_DIV\n{cent_div}\n>UniRef100_A0A1H8SZG4\n{query_str}\n");
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("exact_anchor.pvault");
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m_high.as_bytes()), "HighFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m_div.as_bytes()), "DivFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp)?,
+        )?);
+        let svc = VaultService::new(reader);
+
+        // 1. Even with cluster_limit=1, exact-member DivFam cluster MUST be boosted ahead of HighFam
+        //    with 100% ID & exact-member metadata.
+        let mut dto = svc.search_homologs(
+            query_str,
+            Percentage::new(20).expect("20%"),
+            &MetadataFilterSpec::default(),
+            NonZeroU32::new(1).expect("nz"),
+        )?;
+        assert_eq!(dto.clusters.len(), 1);
+        crate::service::HomologSortOrder::ScoreDesc.sort_clusters(&mut dto.clusters);
+        let top = &dto.clusters[0];
+        assert_eq!(
+            top.centroid_accession, "CENT_DIV",
+            "Exact-member cluster (CENT_DIV) must be boosted to #1 ahead of CENT_HIGH"
+        );
+        assert!(top.exact_member_match);
+        assert_eq!(
+            top.exact_member_accession.as_deref(),
+            Some("UniRef100_A0A1H8SZG4")
+        );
+        assert_eq!(top.pct_id_to_query, 100);
+        assert_eq!(top.cov_query, 100);
+
+        // 2. WHERE filter excluding UniRef100_A0A1H8SZG4 must prevent anchoring it (mask isolation)
+        //    and let the higher-identity CENT_HIGH centroid rank #1.
+        let masked_filter =
+            MetadataFilterSpec::parse_where(Some("accession != 'UniRef100_A0A1H8SZG4'"))?;
+        let masked_dto = svc.search_homologs(
+            query_str,
+            Percentage::new(20).expect("20%"),
+            &masked_filter,
+            NonZeroU32::new(5).expect("nz"),
+        )?;
+        assert!(
+            masked_dto.clusters.iter().all(|c| !c.exact_member_match),
+            "Masked exact member must never leak through exact-member anchoring"
+        );
+        assert_eq!(
+            masked_dto.clusters[0].centroid_accession, "CENT_HIGH",
+            "Without exact-member anchor, higher-identity CENT_HIGH must rank #1"
+        );
+        Ok(())
+    }
+
+    fn build_lane_g_slim_gate_fixture()
+    -> anyhow::Result<(tempfile::TempDir, VaultService<LocalMmapStorage>)> {
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir()?;
+        let nodes = "\
+1\t|\t1\t|\tno rank\t|\n\
+2\t|\t1\t|\tsuperkingdom\t|\n\
+511145\t|\t2\t|\tspecies\t|\n\
+2157\t|\t1\t|\tsuperkingdom\t|\n\
+10239\t|\t1\t|\tsuperkingdom\t|\n\
+10665\t|\t10239\t|\tspecies\t|\n\
+2759\t|\t1\t|\tsuperkingdom\t|\n\
+9606\t|\t2759\t|\tspecies\t|\n";
+        let names = "\
+2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+511145\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+2157\t|\tArchaea\t|\t\t|\tscientific name\t|\n\
+10239\t|\tViruses\t|\t\t|\tscientific name\t|\n\
+10665\t|\tEscherichia virus T4\t|\t\t|\tscientific name\t|\n\
+2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n";
+        let taxdump_dir = dir.path().join("taxdump");
+        std::fs::create_dir_all(&taxdump_dir)?;
+        std::fs::write(taxdump_dir.join("nodes.dmp"), nodes)?;
+        std::fs::write(taxdump_dir.join("names.dmp"), names)?;
+        let pvtax_path = dir.path().join("tax.pvtax");
+        let tax_src = pvault_storage::taxonomy::TaxonomyInputSource::detect(&taxdump_dir)?;
+        pvault_storage::taxonomy::TaxPvtaxBuilder::build_to_file(&tax_src, &pvtax_path, "2026_01")?;
+        let pvtax = Arc::new(pvault_storage::taxonomy::TaxPvtaxView::open(
+            &pvtax_path,
+            pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+        )?);
+
+        // Sequence matching @nls_monopartite, @nes_crm1, @tyr_sorting_yxxphi, @pdz_class1_cterm, AND @serine_hydrolase_gxsxg
+        let slim_seq = "MKKKRAAAGVSGGALVMLVMLVMLAAAAYAALAAASTV";
+        let a3m = format!(
+            "#SlimFam\n>BACT_1 OX=511145\n{slim_seq}\n>ARCH_1 OX=2157\n{slim_seq}\n>VIR_1 OX=10665\n{slim_seq}\n>EUK_1 OX=9606\n{slim_seq}\n>UNK_1\n{slim_seq}\n"
+        );
+        let vp = dir.path().join("slim_gate.pvault");
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "SlimFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = Arc::new(
+            pvault_storage::reader::VaultReader::open(LocalMmapStorage::open(&vp)?)?
+                .with_taxonomy(Arc::clone(&pvtax)),
+        );
+
+        // Also build a .p3d fallback vault WITHOUT its own pvtax attached, carrying bacterial (511145) & eukaryotic (9606) PDB chains!
+        let p3d_path = dir.path().join("slim_p3d.p3d");
+        let res: Vec<Residue> = slim_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let atoms = synthesize_ideal_backbone(&res, &[(-1.0, -0.8, core::f32::consts::PI); 38]);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+        let mut pw = StructureVaultWriter::new();
+        for (acc, tid) in [("1BAC_A", 511_145_u32), ("1EUK_A", 9_606_u32)] {
+            pw.add_chain(P3dChainInput {
+                accession: acc.to_owned(),
+                secondary_accession: None,
+                description: format!("chain {acc}"),
+                tax_id: TaxId::new(tid),
+                residues: res.clone(),
+                span: CanonicalSpan0::from_raw(0, 38).expect("span"),
+                resolution: None,
+                source: StructureSource::AfdbSwissProt,
+                col0_quality_q: 95,
+                col1_worst_quality_q: 95,
+                states_3di: states_3di.clone(),
+                state0_frame: frame.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })?;
+        }
+        pw.finish(&p3d_path)?;
+        let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+            &p3d_path,
+        )?)?);
+        Ok((dir, VaultService::new(reader).with_structure_vault(p3d)))
+    }
+
+    #[test]
+    fn lane_g_lookup_slim_taxon_gate_pvault_and_p3d_fallback() -> anyhow::Result<()> {
+        let (_dir, svc) = build_lane_g_slim_gate_fixture()?;
+
+        // 1. .pvault non-Eukaryota (Bacteria/Archaea/Viruses) suppress eukaryotic trafficking SLiMs + gxsxg.
+        for acc in ["BACT_1", "ARCH_1", "VIR_1"] {
+            let recs = svc.lookup(
+                LookupQuery::ExactAccession(acc),
+                LookupEnrichment::WithMotifs,
+            )?;
+            assert_eq!(recs.len(), 1);
+            for blocked in [
+                "nes_crm1",
+                "tyr_sorting_yxxphi",
+                "nls_monopartite",
+                "pdz_class1_cterm",
+                "serine_hydrolase_gxsxg",
+            ] {
+                assert!(
+                    !recs[0].matched_motifs.iter().any(|m| m.id == blocked),
+                    "{acc} lookup must suppress '{blocked}'"
+                );
+            }
+        }
+
+        // 2. .pvault Eukaryota and Unknown retain eukaryotic trafficking SLiMs while suppressing gxsxg.
+        for acc in ["EUK_1", "UNK_1"] {
+            let recs = svc.lookup(
+                LookupQuery::ExactAccession(acc),
+                LookupEnrichment::WithMotifs,
+            )?;
+            assert_eq!(recs.len(), 1);
+            for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+                assert!(
+                    recs[0].matched_motifs.iter().any(|m| m.id == *slim),
+                    "{acc} lookup must retain '{slim}'"
+                );
+            }
+            assert!(
+                !recs[0]
+                    .matched_motifs
+                    .iter()
+                    .any(|m| m.id == "serine_hydrolase_gxsxg")
+            );
+        }
+
+        // 3. .p3d fallback lookup propagates fallback_pvtax from parent VaultService:
+        //    bacterial 1BAC_A suppresses eukaryotic SLiMs while eukaryotic 1EUK_A retains them.
+        let p3d_bact = svc.lookup(
+            LookupQuery::ExactAccession("1BAC_A"),
+            LookupEnrichment::WithMotifs,
+        )?;
+        assert_eq!(p3d_bact.len(), 1);
+        for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+            assert!(
+                !p3d_bact[0].matched_motifs.iter().any(|m| m.id == *slim),
+                ".p3d bacterial fallback 1BAC_A must suppress '{slim}' via fallback_pvtax"
+            );
+        }
+        let p3d_euk = svc.lookup(
+            LookupQuery::ExactAccession("1EUK_A"),
+            LookupEnrichment::WithMotifs,
+        )?;
+        assert_eq!(p3d_euk.len(), 1);
+        for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+            assert!(
+                p3d_euk[0].matched_motifs.iter().any(|m| m.id == *slim),
+                ".p3d eukaryotic fallback 1EUK_A must retain '{slim}'"
+            );
+        }
+
+        // 4. Explicit WHERE DSL queries on @serine_hydrolase_gxsxg and @nes_crm1 remain 100% functional!
+        for dsl in ["motif = '@serine_hydrolase_gxsxg'", "motif = '@nes_crm1'"] {
+            let bm = svc.filter_metadata(&MetadataFilterSpec::parse_where(Some(dsl))?)?;
+            assert_eq!(
+                bm.len(),
+                5,
+                "Explicit DSL '{dsl}' must still match all 5 records"
+            );
+        }
+        Ok(())
+    }
+
+    fn build_unmapped_p3d_chain_for_frame_test(
+        dir: &std::path::Path,
+        seq_str: &str,
+    ) -> anyhow::Result<Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+        let res: Vec<Residue> = seq_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let atoms = synthesize_ideal_backbone(&res, &[(-1.0, -0.8, core::f32::consts::PI); 38]);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+        let p3d_path = dir.join("custom_unmapped.p3d");
+        let mut pw = StructureVaultWriter::new();
+        pw.add_chain(P3dChainInput {
+            accession: "9DEN_A".to_owned(),
+            secondary_accession: None,
+            description: "unmapped synthetic construct".to_owned(),
+            tax_id: None,
+            residues: res,
+            span: CanonicalSpan0::from_raw(13, 38).expect("span"),
+            resolution: None,
+            source: StructureSource::WwPdb,
+            col0_quality_q: 95,
+            col1_worst_quality_q: 95,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        pw.finish(&p3d_path)?;
+        Ok(Arc::new(StructureVaultReader::open(
+            LocalP3dMmapStorage::open(&p3d_path)?,
+        )?))
+    }
+
+    #[test]
+    fn lane_g_measure_3d_geometry_coordinate_frame_custom_vs_uniprot_vault() -> anyhow::Result<()> {
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir()?;
+        let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILS";
+        let p3d = build_unmapped_p3d_chain_for_frame_test(dir.path(), seq_str)?;
+
+        // 1. Non-coindexed Custom vault with non-UniProt accession linked by seq-hash to unmapped WwPdb chain
+        //    MUST report Chain1Based (even though origin_0based == 13 > 0!).
+        let vp_custom = dir.path().join("custom.pvault");
+        let mut w_custom =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(
+            Cursor::new(format!("#CustomFam\n>DENOVO_DESIGN_01\n{seq_str}\n").as_bytes()),
+            "CustomFam",
+            |c| w_custom.add_cluster(c),
+        )?;
+        w_custom.finish(&vp_custom)?;
+        let svc_custom = VaultService::new(Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp_custom)?,
+        )?))
+        .with_structure_vault(Arc::clone(&p3d));
+        let rep_custom = svc_custom.measure_3d_geometry(&crate::service::Geometry3dQuery::new(
+            SeqId::new(0).expect("sid"),
+            vec![crate::service::ResidueContactQuery::from_1based(14, 15).expect("pair")],
+        ))?;
+        assert_eq!(
+            rep_custom.coordinate_frame,
+            crate::service::GeometryCoordinateFrame::Chain1Based,
+            "Custom non-UniProt vault linked to unmapped WwPdb chain must stay chain_1based"
+        );
+        assert_eq!(rep_custom.pair_distances[0].r1_aa, 'F');
+        assert_eq!(rep_custom.pair_distances[0].r2_aa, 'V');
+
+        // Direct unmapped WwPdb chain lookup via VaultService (rebased against custom 38aa sequence)
+        // AND raw StructureVaultReader (un-rebased origin_0based = 13 > 0) MUST BOTH report Chain1Based.
+        let rep_p3d_direct = svc_custom.measure_3d_by_accession(
+            "9DEN_A",
+            vec![crate::service::ResidueContactQuery::from_1based(14, 15).expect("pair")],
+        )?;
+        assert_eq!(
+            rep_p3d_direct.coordinate_frame,
+            crate::service::GeometryCoordinateFrame::Chain1Based,
+            "Direct unmapped WwPdb chain via custom vault must report chain_1based"
+        );
+        assert_eq!(rep_p3d_direct.pair_distances[0].r1_aa, 'F');
+        assert_eq!(rep_p3d_direct.pair_distances[0].r2_aa, 'V');
+
+        let rep_p3d_raw = p3d.measure_chain_geometry_by_selector(
+            pvault_storage::p3d::P3dChainSelector::ByAccession("9DEN_A"),
+            &[crate::service::ResidueContactQuery::from_1based(14, 15).expect("pair")],
+        )?;
+        assert_eq!(
+            rep_p3d_raw.coordinate_frame,
+            crate::service::GeometryCoordinateFrame::Chain1Based,
+            "Unmapped WwPdb chain with origin_0based > 0 must report chain_1based"
+        );
+        assert_eq!(rep_p3d_raw.pair_distances[0].r1_aa, 'M');
+        assert_eq!(rep_p3d_raw.pair_distances[0].r2_aa, 'K');
+
+        // 2. Canonical UniProt accession vault (`P0A7D4`) reports CanonicalUniprot.
+        let vp_up = dir.path().join("uniprot.pvault");
+        let mut w_up =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(
+            Cursor::new(format!("#UpFam\n>sp|P0A7D4|PURA_ECOLI\n{seq_str}\n").as_bytes()),
+            "UpFam",
+            |c| w_up.add_cluster(c),
+        )?;
+        w_up.finish(&vp_up)?;
+        let svc_up = VaultService::new(Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp_up)?,
+        )?))
+        .with_structure_vault(p3d);
+        let rep_up = svc_up.measure_3d_geometry(&crate::service::Geometry3dQuery::new(
+            SeqId::new(0).expect("sid"),
+            vec![crate::service::ResidueContactQuery::from_1based(14, 15).expect("pair")],
+        ))?;
+        assert_eq!(
+            rep_up.coordinate_frame,
+            crate::service::GeometryCoordinateFrame::CanonicalUniprot
         );
         Ok(())
     }

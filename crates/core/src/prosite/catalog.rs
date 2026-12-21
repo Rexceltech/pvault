@@ -568,6 +568,75 @@ pub const FREQUENT_CURATED_HANDLES: &[&str] = &[
     "degron_ken_box",
 ];
 
+/// Eukaryotic trafficking `SLiM` handles gated to `Eukaryota` on default `lookup_accession` / `WithMotifs`
+/// scans (`INV-G4-SLIM-TAXON-GATE`: suppressed on `Bacteria`, `Archaea`, and `Viruses`; retained on
+/// `Eukaryota` and `Unknown` taxonomy). Every ID MUST exist in [`CURATED_MOTIFS`].
+pub const EUKARYOTIC_TRAFFICKING_SLIM_HANDLES: &[&str] = &[
+    "nes_crm1",
+    "tyr_sorting_yxxphi",
+    "nls_monopartite",
+    "pdz_class1_cterm",
+];
+
+/// Degenerate low-specificity 5-aa motif handles suppressed in default `lookup_accession` / `WithMotifs`
+/// lists (`INV-G4-SLIM-TAXON-GATE`) while remaining 100% active in explicit `WHERE motif = '@...'`
+/// DSL queries and 3D-corroborated construct audits (`FREQUENT_CURATED_HANDLES` intentionally unchanged).
+pub const LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS: &[&str] = &["serine_hydrolase_gxsxg"];
+
+/// Closed 1-byte taxonomic domain scope for lookup motif gating (`Option<MotifTaxonScope>` is 1 byte;
+/// `INV-G4-SLIM-TAXON-GATE`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MotifTaxonScope {
+    /// Confirmed `Eukaryota` (NCBI superkingdom `2759`).
+    Eukaryota = 1,
+    /// Confirmed non-eukaryotic superkingdom (`Bacteria` `2`, `Archaea` `2157`, `Viruses` `10239`).
+    NonEukaryota = 2,
+    /// Unannotated or unresolved taxonomy (fail-open: retains eukaryotic `SLiMs`).
+    #[default]
+    Unknown = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MotifTaxonScope>>() == 1);
+
+/// Returns `true` iff `handle_id` is a eukaryotic trafficking `SLiM` gated to `Eukaryota` in lookup.
+#[inline]
+#[must_use]
+pub fn is_eukaryotic_trafficking_slim(handle_id: &str) -> bool {
+    EUKARYOTIC_TRAFFICKING_SLIM_HANDLES
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(handle_id))
+}
+
+/// Returns `true` iff `handle_id` is a degenerate low-specificity motif suppressed in default lookup.
+#[inline]
+#[must_use]
+pub fn is_lookup_suppressed_degenerate_motif(handle_id: &str) -> bool {
+    LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(handle_id))
+}
+
+/// Applies `INV-G4-SLIM-TAXON-GATE` to default `lookup_accession` / `WithMotifs` results:
+/// 1. Suppresses eukaryotic trafficking `SLiMs` when `scope == MotifTaxonScope::NonEukaryota`
+///    (retaining them on `Eukaryota` and `Unknown`).
+/// 2. Suppresses degenerate low-specificity `@serine_hydrolase_gxsxg` from default lookup lists
+///    while leaving explicit `WHERE motif = '@...'` DSL queries and `pvault-audit` untouched.
+pub fn filter_lookup_motifs_for_taxon<S>(
+    motifs: &mut Vec<MatchedCatalogMotifDto<S>>,
+    scope: MotifTaxonScope,
+) {
+    motifs.retain(|m| {
+        if is_lookup_suppressed_degenerate_motif(&m.id) {
+            return false;
+        }
+        if scope == MotifTaxonScope::NonEukaryota && is_eukaryotic_trafficking_slim(&m.id) {
+            return false;
+        }
+        true
+    });
+}
+
 /// Classifies short, unspecific PTM or low-information motifs (matching `ScanProsite` `SKIP_FREQUENT`).
 #[must_use]
 pub fn is_high_frequency_catalog_motif(
@@ -2021,6 +2090,75 @@ pub fn mark_catalytic_and_cofactor_conserved_residues(residues: &[Residue], mask
                 span.end_pos.get(),
                 2,
                 mask,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod lane_g_lookup_slim_tests {
+    use super::*;
+    use crate::types::{Member, PolypeptideSlice, Residue};
+
+    #[test]
+    fn lane_g_lookup_slim_taxon_gate_and_gxsxg_isolation() {
+        // 1. FREQUENT_CURATED_HANDLES must NOT include serine_hydrolase_gxsxg so pvault-audit INV-B3 stays intact.
+        assert!(
+            !FREQUENT_CURATED_HANDLES.contains(&"serine_hydrolase_gxsxg"),
+            "serine_hydrolase_gxsxg must stay outside FREQUENT_CURATED_HANDLES"
+        );
+        // Explicit PROSITE compilation for WHERE motif = '@serine_hydrolase_gxsxg' remains functional.
+        let pat = PrositePattern::compile("@serine_hydrolase_gxsxg").expect("compile gxsxg");
+        let seq: Vec<Residue> = "MKKKRAAAGVSGGALVMLVMLVMLAAAAYAALAAASTV"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let slice = PolypeptideSlice::full_length(&seq);
+        assert!(pat.is_match(slice));
+
+        let raw = scan_sequence_motifs_in::<Member>(slice, None, true);
+        for req in [
+            "nls_monopartite",
+            "nes_crm1",
+            "tyr_sorting_yxxphi",
+            "pdz_class1_cterm",
+            "serine_hydrolase_gxsxg",
+        ] {
+            assert!(
+                raw.iter().any(|m| m.id == req),
+                "synthetic probe must match '{req}' prior to lookup filtering"
+            );
+        }
+
+        // 2. NonEukaryota suppresses all 4 eukaryotic trafficking SLiMs AND serine_hydrolase_gxsxg.
+        let mut non_euk = raw.clone();
+        filter_lookup_motifs_for_taxon(&mut non_euk, MotifTaxonScope::NonEukaryota);
+        for suppressed in [
+            "nls_monopartite",
+            "nes_crm1",
+            "tyr_sorting_yxxphi",
+            "pdz_class1_cterm",
+            "serine_hydrolase_gxsxg",
+        ] {
+            assert!(
+                !non_euk.iter().any(|m| m.id == suppressed),
+                "NonEukaryota lookup must suppress '{suppressed}'"
+            );
+        }
+
+        // 3. Eukaryota and Unknown retain eukaryotic trafficking SLiMs while suppressing degenerate gxsxg.
+        for scope in [MotifTaxonScope::Eukaryota, MotifTaxonScope::Unknown] {
+            let mut kept = raw.clone();
+            filter_lookup_motifs_for_taxon(&mut kept, scope);
+            for slim in EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+                assert!(
+                    kept.iter().any(|m| m.id == *slim),
+                    "{scope:?} lookup must retain '{slim}'"
+                );
+            }
+            assert!(
+                !kept.iter().any(|m| m.id == "serine_hydrolase_gxsxg"),
+                "{scope:?} default lookup must suppress degenerate serine_hydrolase_gxsxg"
             );
         }
     }

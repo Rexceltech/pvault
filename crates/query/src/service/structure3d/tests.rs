@@ -553,6 +553,7 @@ fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
         gap_opens: 0,
         cigar: "100M".to_owned(),
         tm_score: Some(spec.tm),
+        tm_score_query: Some(spec.tm),
         superposed_rmsd_angstroms: None,
         lddt: None,
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
@@ -1435,6 +1436,7 @@ fn eval_chimeric_chain_geometry(
         pvault_storage::p3d::GeometryReportEvalInput {
             seq_id: chain.chain_id.get(),
             accession: accession.to_owned(),
+            coordinate_frame: pvault_storage::p3d::GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: chain.span.start().get(),
             seq_residues: &chain.residues,
             ensemble: &chain.ensemble,
@@ -1731,6 +1733,7 @@ fn make_pass1_rank_hit(s: &Pass1HitSpec<'_>) -> pvault_storage::p3d::P3dStructur
         gap_opens: 0,
         cigar: String::new(),
         tm_score: Some(s.tm),
+        tm_score_query: Some(s.tm),
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.95),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),

@@ -262,6 +262,9 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
             cigar: "100M".to_owned(),
             member_count: 1 + (i % 20),
             has_3d: false,
+            exact_member_match: false,
+            exact_member_seq_id: None,
+            exact_member_accession: None,
         }
     };
 

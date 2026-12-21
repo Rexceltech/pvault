@@ -127,7 +127,9 @@ impl<S: VaultStorage> McpServer<S> {
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
-            obj.insert("handle_id".to_owned(), json!(handle_id));
+            if let Some(hid) = handle_id {
+                obj.insert("handle_id".to_owned(), json!(hid));
+            }
             obj.insert("algorithm".to_owned(), json!(phy.algorithm.as_str()));
             obj.insert(
                 "sampled_leaf_count".to_owned(),

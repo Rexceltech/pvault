@@ -102,7 +102,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "1D sequence or 3Di fold search; mints @h_xxxx on single sequence vaults (omitted when unjoined/federated).",
+      "description": "1D seq or 3Di fold search; mints @h_xxxx on single-vault homolog_align or joined 3Di (omitted if unjoined/federated/empty).",
       "inputSchema": {
         "properties": {
           "limit": {

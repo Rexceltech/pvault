@@ -597,6 +597,17 @@ impl ExportedA3mSlab {
         self.total_rows == 0
     }
 
+    /// Counts strictly cluster-member rows (`row.seq_id.is_some()`), excluding any synthetic
+    /// `>query` Row 0 emitted in `MsaProjectionMode::QueryProjected` (`INV-G8-MSA-MEMBER-CONSERVATION`).
+    #[must_use]
+    pub fn member_row_count(&self) -> usize {
+        self.chunks
+            .iter()
+            .flat_map(|c| c.rows.iter())
+            .filter(|r| r.seq_id.is_some())
+            .count()
+    }
+
     #[inline]
     pub fn iter_rows(&self) -> impl Iterator<Item = (&ExportedA3mRowSpan, &str, &[u8])> {
         self.chunks.iter().flat_map(|chunk| {
@@ -767,6 +778,121 @@ pub fn format_accession_with_emitted_span(
     }
 }
 
+/// Transparent per-stage cluster-member drop accounting emitted by
+/// [`VaultExportExt::export_cluster_a3m_subsampled_slab_with_stats`] (`INV-G8-MSA-MEMBER-CONSERVATION`).
+///
+/// Upholds `written_member_count + dropped_count == cluster_member_count` across both
+/// `CentroidAnchored` and `QueryProjected` modes by counting strictly cluster-member rows
+/// (`seq_id.is_some()`, excluding synthetic `>query` Row 0).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MsaExportDropStats {
+    pub cluster_member_count: u32,
+    pub after_filter_count: u32,
+    pub after_pool_cap_count: u32,
+    pub written_member_count: u32,
+    pub dropped_count: u32,
+    pub drop_reason: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct MsaExportStageCounts {
+    cluster_members: u32,
+    after_filter: u32,
+    after_pool_cap: u32,
+    decoded_members: u32,
+    written_members: u32,
+}
+
+impl MsaExportDropStats {
+    fn from_counts(
+        counts: MsaExportStageCounts,
+        subsampling: MsaSubsamplingMode,
+        max_rows: Option<NonZeroU32>,
+    ) -> Self {
+        let dropped_count = counts
+            .cluster_members
+            .saturating_sub(counts.written_members);
+        if dropped_count == 0 {
+            return Self {
+                cluster_member_count: counts.cluster_members,
+                after_filter_count: counts.after_filter,
+                after_pool_cap_count: counts.after_pool_cap,
+                written_member_count: counts.written_members,
+                dropped_count: 0,
+                drop_reason: None,
+            };
+        }
+
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let filter_dropped = counts.cluster_members.saturating_sub(counts.after_filter);
+        if filter_dropped > 0 {
+            parts.push(format!("where_or_constraint_filter(-{filter_dropped})"));
+        }
+        let cap_dropped = counts.after_filter.saturating_sub(counts.after_pool_cap);
+        if cap_dropped > 0 {
+            if matches!(subsampling, MsaSubsamplingMode::TopIdentity) {
+                let cap_label = max_rows.map_or(counts.after_pool_cap, NonZeroU32::get);
+                parts.push(format!("max_sequences(cap={cap_label}, -{cap_dropped})"));
+            } else {
+                parts.push(format!(
+                    "pool_cap(cap={}, -{cap_dropped})",
+                    counts.after_pool_cap
+                ));
+            }
+        }
+        let proj_dropped = counts.after_pool_cap.saturating_sub(counts.decoded_members);
+        if proj_dropped > 0 {
+            parts.push(format!("empty_projected_window(-{proj_dropped})"));
+        }
+        let sub_dropped = counts
+            .decoded_members
+            .saturating_sub(counts.written_members);
+        if sub_dropped > 0 {
+            match subsampling {
+                MsaSubsamplingMode::MaxDiversityHhfilter {
+                    max_seq_identity,
+                    target_depth,
+                } => {
+                    parts.push(format!(
+                        "hhfilter_dedup_and_max_sequences(id<={}%, max_sequences={}, -{})",
+                        max_seq_identity.get(),
+                        target_depth.get(),
+                        sub_dropped
+                    ));
+                }
+                MsaSubsamplingMode::SubCladeAfCluster {
+                    num_subclades,
+                    target_clade_idx,
+                } => {
+                    parts.push(format!(
+                        "subclade_afcluster(clade={}/{}, -{})",
+                        target_clade_idx,
+                        num_subclades.get(),
+                        sub_dropped
+                    ));
+                }
+                MsaSubsamplingMode::TopIdentity => {
+                    parts.push(format!("max_sequences(-{sub_dropped})"));
+                }
+            }
+        }
+
+        let drop_reason = if parts.is_empty() {
+            Some(format!("filtered_or_subsampled(-{dropped_count})"))
+        } else {
+            Some(parts.join("; "))
+        };
+        Self {
+            cluster_member_count: counts.cluster_members,
+            after_filter_count: counts.after_filter,
+            after_pool_cap_count: counts.after_pool_cap,
+            written_member_count: counts.written_members,
+            dropped_count,
+            drop_reason,
+        }
+    }
+}
+
 pub trait VaultExportExt<S: VaultStorage> {
     fn export_cluster_a3m(&self, query: &MsaExportQuery<'_>)
     -> anyhow::Result<Vec<ExportedA3mRow>>;
@@ -787,6 +913,14 @@ pub trait VaultExportExt<S: VaultStorage> {
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<ExportedA3mSlab>;
+
+    /// Subsampled slab export paired with exact cluster-member drop statistics
+    /// (`INV-G8-MSA-MEMBER-CONSERVATION`).
+    fn export_cluster_a3m_subsampled_slab_with_stats(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)>;
 
     #[cfg(test)]
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String;
@@ -883,22 +1017,45 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<ExportedA3mSlab> {
+        self.export_cluster_a3m_subsampled_slab_with_stats(query, subsampling)
+            .map(|(slab, _)| slab)
+    }
+
+    fn export_cluster_a3m_subsampled_slab_with_stats(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)> {
         let view = self.index_view();
         let meta = view
             .cluster_meta(query.cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", query.cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
-        let candidate_raw_ids = select_subclade_af_cluster_ids(
+        let (filtered_ids, after_filter_count) = select_filtered_member_ids_with_counts(
             self,
-            query,
+            query.cluster_id,
             &meta,
+            query,
             subsampling,
-            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?,
-        );
+        )?;
+        let candidate_raw_ids =
+            select_subclade_af_cluster_ids(self, query, &meta, subsampling, filtered_ids);
+        let after_pool_cap_count = u32::try_from(candidate_raw_ids.len()).unwrap_or(u32::MAX);
         if candidate_raw_ids.is_empty()
             && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
         {
-            return Ok(ExportedA3mSlab::default());
+            let stats = MsaExportDropStats::from_counts(
+                MsaExportStageCounts {
+                    cluster_members: meta.member_count,
+                    after_filter: after_filter_count,
+                    after_pool_cap: 0,
+                    decoded_members: 0,
+                    written_members: 0,
+                },
+                subsampling,
+                query.max_rows,
+            );
+            return Ok((ExportedA3mSlab::default(), stats));
         }
         let block_bytes = if candidate_raw_ids.is_empty()
             || (candidate_raw_ids.len() == 1 && candidate_raw_ids[0] == meta.first_seq_id)
@@ -925,12 +1082,26 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 export_query_projected_slab(self, &ctx, q_res, cols, query.header_format)?
             }
         };
+        let decoded_member_count = u32::try_from(slab.member_row_count()).unwrap_or(u32::MAX);
         let post_mode = if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. }) {
             MsaSubsamplingMode::TopIdentity
         } else {
             subsampling
         };
-        Ok(subsample_exported_a3m_slab(slab, post_mode))
+        let final_slab = subsample_exported_a3m_slab(slab, post_mode);
+        let written_member_count = u32::try_from(final_slab.member_row_count()).unwrap_or(u32::MAX);
+        let stats = MsaExportDropStats::from_counts(
+            MsaExportStageCounts {
+                cluster_members: meta.member_count,
+                after_filter: after_filter_count,
+                after_pool_cap: after_pool_cap_count,
+                decoded_members: decoded_member_count,
+                written_members: written_member_count,
+            },
+            subsampling,
+            query.max_rows,
+        );
+        Ok((final_slab, stats))
     }
 
     #[cfg(test)]
@@ -1501,6 +1672,17 @@ fn select_filtered_member_ids<S: VaultStorage>(
     query: &MsaExportQuery<'_>,
     subsampling: MsaSubsamplingMode,
 ) -> anyhow::Result<Vec<u32>> {
+    select_filtered_member_ids_with_counts(reader, cluster_id, meta, query, subsampling)
+        .map(|(ids, _)| ids)
+}
+
+fn select_filtered_member_ids_with_counts<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    meta: &RawClusterMeta,
+    query: &MsaExportQuery<'_>,
+    subsampling: MsaSubsamplingMode,
+) -> anyhow::Result<(Vec<u32>, u32)> {
     let has_content_filters = query.prosite_pattern.is_some() || !query.sdp_constraints.is_empty();
     let is_unconstrained = query.filter.is_unconstrained() && !has_content_filters;
 
@@ -1516,12 +1698,14 @@ fn select_filtered_member_ids<S: VaultStorage>(
     };
 
     if is_unconstrained {
+        let after_filter_count = meta.member_count;
         if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. })
             && (meta.member_count as usize) > cap
         {
             let empty_bm = RoaringBitmap::new();
-            return Ok(select_coverage_aware_range_ids(
-                reader, cluster_id, meta, 100, cap, &empty_bm,
+            return Ok((
+                select_coverage_aware_range_ids(reader, cluster_id, meta, 100, cap, &empty_bm),
+                after_filter_count,
             ));
         }
         if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. })
@@ -1533,10 +1717,13 @@ fn select_filtered_member_ids<S: VaultStorage>(
                 let off = u32::try_from((s * total) / cap).unwrap_or(0);
                 ids.push(meta.first_seq_id.saturating_add(off));
             }
-            return Ok(ids);
+            return Ok((ids, after_filter_count));
         }
         let count = u32::try_from((meta.member_count as usize).min(cap)).unwrap_or(u32::MAX);
-        Ok((meta.first_seq_id..meta.first_seq_id.saturating_add(count)).collect())
+        Ok((
+            (meta.first_seq_id..meta.first_seq_id.saturating_add(count)).collect(),
+            after_filter_count,
+        ))
     } else {
         let mut bm = reader.filter_cluster_members(cluster_id, &query.filter)?;
         if let Some(pat) = query.prosite_pattern {
@@ -1553,6 +1740,7 @@ fn select_filtered_member_ids<S: VaultStorage>(
                 query.sdp_constraints,
             )?;
         }
+        let after_filter_count = u32::try_from(bm.len()).unwrap_or(u32::MAX);
         let bm_len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
         if matches!(
             subsampling,
@@ -1561,9 +1749,12 @@ fn select_filtered_member_ids<S: VaultStorage>(
         ) && bm_len > cap
         {
             let all_filtered: Vec<u32> = bm.iter().collect();
-            return Ok(select_strided_slice_ids(&all_filtered, cap));
+            return Ok((
+                select_strided_slice_ids(&all_filtered, cap),
+                after_filter_count,
+            ));
         }
-        Ok(bm.iter().take(cap).collect())
+        Ok((bm.iter().take(cap).collect(), after_filter_count))
     }
 }
 
@@ -3571,5 +3762,161 @@ mod tests {
             w[4],
             w[0]
         );
+    }
+
+    fn build_lane_g_drop_stats_vault() -> anyhow::Result<(
+        tempfile::TempDir,
+        VaultReader<pvault_storage::backend::LocalMmapStorage>,
+    )> {
+        use pvault_ingest::parse_a3m_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        // 4-member cluster: centroid + 3 members (2 identical clones to trigger hhfilter dedup).
+        let a3m = "\
+#DropFam
+>CENT_1
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKL
+>MEM_CLONE_A
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKL
+>MEM_CLONE_B
+ACDEFGHIKLMNPQRSTVWYACDEFGHIKL
+>MEM_DIV
+ACDEFGHIKLMNPQRSTVWYWWWWWWWWWW
+";
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("drop_stats.pvault");
+        let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        parse_a3m_stream(Cursor::new(a3m.as_bytes()), "DropFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+        Ok((dir, reader))
+    }
+
+    #[test]
+    fn lane_g_msa_export_drop_stats_centroid_and_hhfilter() -> anyhow::Result<()> {
+        use crate::reader::ClusterFacetFilter;
+
+        let (_dir, reader) = build_lane_g_drop_stats_vault()?;
+        let cid = ClusterId::new(0).expect("cid 0");
+        let q0 = MsaExportQuery {
+            cluster_id: cid,
+            mode: MsaProjectionMode::CentroidAnchored { cols: None },
+            filter: ClusterFacetFilter::default(),
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            max_rows: NonZeroU32::new(16),
+            header_format: MsaHeaderFormat::Accession,
+        };
+        let (slab0, st0) = reader
+            .export_cluster_a3m_subsampled_slab_with_stats(&q0, MsaSubsamplingMode::TopIdentity)?;
+        assert_eq!(
+            (
+                st0.cluster_member_count,
+                st0.written_member_count,
+                st0.dropped_count
+            ),
+            (4, 4, 0)
+        );
+        assert_eq!(st0.drop_reason, None);
+        assert_eq!(slab0.len(), 4);
+
+        let hh = MsaSubsamplingMode::parse_spec("hhfilter", 128).expect("hhfilter");
+        let (_, st_hh) = reader.export_cluster_a3m_subsampled_slab_with_stats(&q0, hh)?;
+        assert_eq!(
+            st_hh.written_member_count + st_hh.dropped_count,
+            st_hh.cluster_member_count
+        );
+        assert!(st_hh.dropped_count >= 1);
+        assert!(
+            st_hh
+                .drop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hhfilter_dedup"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lane_g_msa_export_drop_stats_query_projected() -> anyhow::Result<()> {
+        use crate::reader::ClusterFacetFilter;
+        use pvault_core::types::PercentageRange;
+
+        let (_dir, reader) = build_lane_g_drop_stats_vault()?;
+        let cid = ClusterId::new(0).expect("cid 0");
+        let query_res: Vec<Residue> = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let q_proj0 = MsaExportQuery {
+            cluster_id: cid,
+            mode: MsaProjectionMode::QueryProjected {
+                query: &query_res,
+                cols: None,
+            },
+            filter: ClusterFacetFilter::default(),
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            max_rows: NonZeroU32::new(16),
+            header_format: MsaHeaderFormat::Accession,
+        };
+        let (slab_p0, st_p0) = reader.export_cluster_a3m_subsampled_slab_with_stats(
+            &q_proj0,
+            MsaSubsamplingMode::TopIdentity,
+        )?;
+        assert_eq!(slab_p0.len(), 5, "QueryProjected includes synthetic >query");
+        assert_eq!((st_p0.written_member_count, st_p0.dropped_count), (4, 0));
+        assert_eq!(st_p0.drop_reason, None);
+
+        let mut mask_3 = RoaringBitmap::new();
+        for id in [0, 1, 3] {
+            mask_3.insert(id);
+        }
+        let q_proj1 = MsaExportQuery {
+            filter: ClusterFacetFilter {
+                pct_id: PercentageRange::ALL,
+                coverage: PercentageRange::ALL,
+                candidate_seqs: Some(&mask_3),
+                ..Default::default()
+            },
+            ..q_proj0.clone()
+        };
+        let (slab_p1, st_p1) = reader.export_cluster_a3m_subsampled_slab_with_stats(
+            &q_proj1,
+            MsaSubsamplingMode::TopIdentity,
+        )?;
+        assert_eq!(slab_p1.len(), 4, ">query + 3 members");
+        assert_eq!((st_p1.written_member_count, st_p1.dropped_count), (3, 1));
+        assert!(
+            st_p1
+                .drop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("where_or_constraint_filter"))
+        );
+
+        let empty_mask = RoaringBitmap::new();
+        let q_proj_all = MsaExportQuery {
+            filter: ClusterFacetFilter {
+                pct_id: PercentageRange::ALL,
+                coverage: PercentageRange::ALL,
+                candidate_seqs: Some(&empty_mask),
+                ..Default::default()
+            },
+            ..q_proj0
+        };
+        let (slab_pall, st_pall) = reader.export_cluster_a3m_subsampled_slab_with_stats(
+            &q_proj_all,
+            MsaSubsamplingMode::TopIdentity,
+        )?;
+        assert_eq!(slab_pall.len(), 1, "only synthetic >query Row 0");
+        assert_eq!(
+            (st_pall.written_member_count, st_pall.dropped_count),
+            (0, 4)
+        );
+        assert!(st_pall.drop_reason.is_some());
+        Ok(())
     }
 }

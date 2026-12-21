@@ -3373,3 +3373,179 @@ fn test_lane_e_mcp_structures_handles_clamping_resolution_coords_and_histograms(
     );
     Ok(())
 }
+
+fn build_lane_g_mcp_fixture() -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    String,
+)> {
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let long_seq: String = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILS".repeat(8); // 304 aa (> 256)
+    let short_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILS"; // 38 aa (<= 256)
+    let padded_short = format!(
+        "{short_seq}{}",
+        "-".repeat(long_seq.len() - short_seq.len())
+    );
+    let sto1 = format!(
+        "# STOCKHOLM 1.0\n#=GF ID LaneGFam\n#=GF AC PF90001.1\nLONG_1 {long_seq}\nLONG_CLONE_A {long_seq}\nLONG_CLONE_B {long_seq}\nSHORT_1 {padded_short}\n//\n"
+    );
+    let vp1 = tmp.path().join("sprot.pvault");
+    let mut w1 =
+        pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto1.as_bytes()), |c| w1.add_cluster(c))?;
+    w1.finish(&vp1)?;
+    let r1 = Arc::new(pvault_storage::reader::VaultReader::open(
+        LocalMmapStorage::open(&vp1)?,
+    )?);
+
+    let sto2 =
+        format!("# STOCKHOLM 1.0\n#=GF ID DomFam\n#=GF AC PF90002.1\nDOM_1 {short_seq}\n//\n");
+    let vp2 = tmp.path().join("pfam.pvault");
+    let mut w2 =
+        pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto2.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&vp2)?;
+    let r2 = Arc::new(pvault_storage::reader::VaultReader::open(
+        LocalMmapStorage::open(&vp2)?,
+    )?);
+
+    let mcp = crate::McpServer::with_shared(Arc::clone(&r1))
+        .with_named_vault(
+            "sprot",
+            pvault_query::service::VaultService::new(Arc::clone(&r1)),
+        )
+        .with_named_vault(
+            "pfam",
+            pvault_query::service::VaultService::new(Arc::clone(&r2)),
+        )
+        .with_default_vault_name("sprot");
+    Ok((tmp, mcp, short_seq.to_owned()))
+}
+
+#[test]
+fn lane_g_mcp_handle_hygiene_and_pdb_hint() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp, short_seq) = build_lane_g_mcp_fixture()?;
+
+    // 1. P2 #12: 0-hit lookup_accession (single-vault & vault="all") MUST NEVER mint a dead @h_xxxx handle.
+    let before_handles = mcp.handles.stats().active_handles;
+    let miss_single = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "NONEXISTENT_ACC_999" }),
+    )?;
+    assert_eq!(miss_single["matched_count"], 0);
+    assert!(miss_single.get("handle_id").is_none());
+    let miss_fed = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "all", "query": "NONEXISTENT_ACC_999" }),
+    )?;
+    assert_eq!(miss_fed["matched_count"], 0);
+    assert!(miss_fed.get("handle_id").is_none());
+    assert_eq!(mcp.handles.stats().active_handles, before_handles);
+
+    // 2. P2 #13: 4-char PDB-like 0-hit queries emit executable FROM structures hint; non-PDB tokens do not.
+    for (q, expected_sub) in [
+        ("6FM1", "FROM structures WHERE accession ^= '6FM1'"),
+        ("6FM1_A", "FROM structures WHERE accession = '6FM1_A'"),
+    ] {
+        let res = mcp.call_tool(
+            "pvault_lookup_accession",
+            &json!({ "vault": "all", "query": q }),
+        )?;
+        let hint = res["hint"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected PDB hint for '{q}': {res}"));
+        assert!(hint.contains(expected_sub), "unexpected hint: {hint}");
+        assert!(pvault_query::dsl::QueryStatement::parse(expected_sub).is_ok());
+    }
+    for non_pdb in ["EGFR", "0000"] {
+        let res = mcp.call_tool(
+            "pvault_lookup_accession",
+            &json!({ "vault": "all", "query": non_pdb }),
+        )?;
+        assert!(res.get("hint").is_none());
+    }
+
+    // 3. P2 #12: Oversized result sets emit handle_omitted_reason on BOTH pvault_query & search_homologs.
+    mcp.handles = crate::handle_store::ResultSetStore::with_limits(
+        pvault_core::types::ItemCountCeiling::new_const(8),
+        pvault_core::types::ByteBudget::new_const(16),
+    );
+    let q_cap = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE len >= 10 LIMIT 2" }),
+    )?;
+    assert!(q_cap.get("handle_id").is_none());
+    assert!(
+        q_cap["handle_omitted_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("memory cap"))
+    );
+    let sh_cap = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "sprot", "mode": "homolog_align", "query": short_seq, "min_pct_id": 20 }),
+    )?;
+    assert!(sh_cap.get("handle_id").is_none());
+    assert!(
+        sh_cap["handle_omitted_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("memory cap"))
+    );
+    Ok(())
+}
+
+#[test]
+fn lane_g_mcp_select_sequence_truncation_and_msa_drops() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp, _short_seq) = build_lane_g_mcp_fixture()?;
+
+    // 1. P2 #14: SELECT sequence clipping at 256 chars emits sequence_truncated=true & full_length; <=256 omits both.
+    let q_seq = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE accession IN ('LONG_1', 'SHORT_1') ORDER BY len_desc SELECT accession, sequence" }),
+    )?;
+    let recs = q_seq["records"].as_array().expect("records");
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[0]["accession"], "LONG_1");
+    assert_eq!(recs[0]["sequence_truncated"], true);
+    assert_eq!(recs[0]["full_length"], 304);
+    assert_eq!(recs[1]["accession"], "SHORT_1");
+    assert!(recs[1].get("sequence_truncated").is_none());
+    assert!(recs[1].get("full_length").is_none());
+
+    // 2. P2 #14: pvault_materialize_msa emits cluster_member_count, dropped_count, and drop_reason on drops.
+    let msa_dropped = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "vault": "sprot", "target": "0", "where": "accession = 'LONG_1'" }),
+    )?;
+    assert_eq!(msa_dropped["cluster_member_count"], 4);
+    assert_eq!(msa_dropped["dropped_count"], 3);
+    assert!(
+        msa_dropped["drop_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("where_or_constraint_filter"))
+    );
+    let msa_clean = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "vault": "pfam", "target": "0" }),
+    )?;
+    assert_eq!(msa_clean["cluster_member_count"], 1);
+    assert_eq!(msa_clean["dropped_count"], 0);
+    assert!(msa_clean.get("drop_reason").is_none());
+    assert_eq!(
+        serde_json::to_string(&pvault_query::service::GeometryCoordinateFrame::Chain1Based)?,
+        "\"chain_1based\""
+    );
+    assert_eq!(
+        serde_json::to_string(&pvault_query::service::GeometryCoordinateFrame::CanonicalUniprot)?,
+        "\"canonical_uniprot\""
+    );
+    Ok(())
+}

@@ -230,12 +230,17 @@ fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
         }
     }
 
+    let fallback_pvtax = services
+        .iter()
+        .find_map(|(_, svc)| svc.reader().metadata().taxonomy().map(Arc::as_ref));
     let mut merged = Vec::new();
     for p3d in unique_p3ds {
         let (candidate_chain_ids, limit) =
             VaultService::<S>::resolve_p3d_lookup_candidates(&p3d, query);
         for cid in candidate_chain_ids.into_iter().take(limit.get() as usize) {
-            if let Some(dto) = VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid, enrichment) {
+            if let Some(dto) =
+                VaultService::<S>::load_p3d_chain_lookup_dto(&p3d, cid, enrichment, fallback_pvtax)
+            {
                 if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
                     && !seen.insert(&dto.accession, dto.seq_len)
                 {
@@ -467,7 +472,7 @@ fn rescale_and_tag_federated_dto(
             ka_space.num_clusters,
             KarlinAltschulParams::BLOSUM62_GAPPED,
         );
-        max_e_value.is_none_or(|max_ev| hit.e_value <= max_ev.get())
+        hit.exact_member_match || max_e_value.is_none_or(|max_ev| hit.e_value <= max_ev.get())
     });
     dto
 }
@@ -604,8 +609,9 @@ fn merge_federated_homolog_dtos(
             || hit.core_pct_id >= min_pct_id
     };
     all_clusters.sort_unstable_by(|a, b| {
-        is_direct_hit(b)
-            .cmp(&is_direct_hit(a))
+        b.exact_member_match
+            .cmp(&a.exact_member_match)
+            .then_with(|| is_direct_hit(b).cmp(&is_direct_hit(a)))
             .then_with(|| a.e_value.total_cmp(&b.e_value))
             .then_with(|| b.bit_score.total_cmp(&a.bit_score))
             .then_with(|| b.alignment_score.cmp(&a.alignment_score))
@@ -626,9 +632,11 @@ fn merge_federated_homolog_dtos(
         }
         deduped.push(hit);
     }
-    crate::reader::search::dp_refine::partition_domain_leaders_first_by(&mut deduped, |h| {
-        h.query_span
-    });
+    let exact_prefix_len = deduped.iter().take_while(|h| h.exact_member_match).count();
+    crate::reader::search::dp_refine::partition_domain_leaders_first_by(
+        &mut deduped[exact_prefix_len..],
+        |h| h.query_span,
+    );
     deduped.truncate(cap);
 
     HomologSearchDto {
@@ -881,6 +889,9 @@ mod tests {
             cigar: String::new(),
             member_count: 10,
             has_3d: false,
+            exact_member_match: false,
+            exact_member_seq_id: None,
+            exact_member_accession: None,
         }
     }
 
@@ -955,5 +966,94 @@ mod tests {
             rescale_and_tag_federated_dto("v1", dto, non_empty, EValueThreshold::new(1e-3));
         assert_eq!(rescaled.clusters.len(), 1);
         assert_eq!(rescaled.clusters[0].cluster_id, 2);
+    }
+
+    #[test]
+    fn lane_g_federated_exact_member_max_evalue_exemption_and_prefix_partition() {
+        let combined = CentroidSearchSpace {
+            total_residues: 500_000_000,
+            num_clusters: 2_000_000,
+        };
+        // Exact-member hit with a divergent centroid (low bit_score -> rescaled E-value >> 1e-5)
+        // MUST survive tight `max_e_value`.
+        let mut exact_div = mk_hit(10, 120, 120, 18.0);
+        exact_div.exact_member_match = true;
+        exact_div.exact_member_seq_id = Some(99);
+        exact_div.exact_member_accession = Some("EXACT_MEM_1".to_owned());
+        exact_div.pct_id_to_query = 100;
+        exact_div.cov_query = 100;
+
+        let non_exact_weak = mk_hit(11, 120, 120, 18.0);
+        let dto_v1 = HomologSearchDto {
+            query_len: 120,
+            min_pct_id: 25,
+            matched_cluster_count: 2,
+            total_homolog_seqs: 20,
+            clusters: vec![exact_div, non_exact_weak],
+        };
+        let rescaled_v1 =
+            rescale_and_tag_federated_dto("v1", dto_v1, combined, EValueThreshold::new(1e-5));
+        assert_eq!(
+            rescaled_v1.clusters.len(),
+            1,
+            "Exact-member hit must be exempt from centroid max_e_value eviction while weak non-exact hit is pruned"
+        );
+        assert_eq!(rescaled_v1.clusters[0].cluster_id, 10);
+        assert!(rescaled_v1.clusters[0].exact_member_match);
+
+        // Two overlapping exact-member hits in v1 & v2 (query span 1..=60) + a strong non-exact
+        // hit on a disjoint domain (61..=120): BOTH exact-member hits must remain ahead of the
+        // non-exact domain leader after `partition_domain_leaders_first_by`.
+        let mut ex_a = mk_hit(1, 120, 60, 45.0);
+        ex_a.vault = Some("v1".to_owned());
+        ex_a.centroid_accession = "CENT_EX_A".to_owned();
+        ex_a.query_span = ConstructSpan1::from_raw_1based(1, 60).expect("span");
+        ex_a.exact_member_match = true;
+        ex_a.pct_id_to_query = 100;
+        ex_a.e_value = 1e-4;
+
+        let mut ex_b = mk_hit(2, 120, 60, 40.0);
+        ex_b.vault = Some("v2".to_owned());
+        ex_b.centroid_accession = "CENT_EX_B".to_owned();
+        ex_b.query_span = ConstructSpan1::from_raw_1based(1, 60).expect("span");
+        ex_b.exact_member_match = true;
+        ex_b.pct_id_to_query = 100;
+        ex_b.e_value = 1e-3;
+
+        let mut dom2 = mk_hit(3, 120, 60, 120.0);
+        dom2.vault = Some("v1".to_owned());
+        dom2.centroid_accession = "CENT_DOM2".to_owned();
+        dom2.query_span = ConstructSpan1::from_raw_1based(61, 120).expect("span");
+        dom2.e_value = 1e-25;
+
+        let merged = merge_federated_homolog_dtos(
+            vec![
+                HomologSearchDto {
+                    query_len: 120,
+                    min_pct_id: 25,
+                    matched_cluster_count: 2,
+                    total_homolog_seqs: 20,
+                    clusters: vec![dom2, ex_a],
+                },
+                HomologSearchDto {
+                    query_len: 120,
+                    min_pct_id: 25,
+                    matched_cluster_count: 1,
+                    total_homolog_seqs: 10,
+                    clusters: vec![ex_b],
+                },
+            ],
+            25,
+            NonZeroU32::new(10).expect("nz"),
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        );
+        assert_eq!(merged.clusters.len(), 3);
+        assert!(merged.clusters[0].exact_member_match);
+        assert!(
+            merged.clusters[1].exact_member_match,
+            "Second exact-member hit must NOT be demoted behind non-exact domain leader"
+        );
+        assert!(!merged.clusters[2].exact_member_match);
+        assert_eq!(merged.clusters[2].cluster_id, 3);
     }
 }

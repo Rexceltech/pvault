@@ -188,13 +188,13 @@ fn serialize_ranked_homolog_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\tcentroid_len\tmember_count\thas_3d\tcigar\tsequence"
+                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\tcentroid_len\tmember_count\thas_3d\texact_member_match\texact_member_accession\tcigar\tsequence"
             )?;
             for item in items {
                 let c = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     c.cluster_id,
                     c.centroid_seq_id,
                     c.centroid_accession,
@@ -216,6 +216,8 @@ fn serialize_ranked_homolog_hits(
                     c.centroid_len,
                     c.member_count,
                     c.has_3d,
+                    c.exact_member_match,
+                    c.exact_member_accession.as_deref().unwrap_or(""),
                     c.cigar,
                     item.sequence.as_deref().unwrap_or("")
                 )?;
@@ -236,11 +238,13 @@ fn serialize_ranked_3di_hits(
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    ">{} {} chain_id={} tm_score={} lddt={} bit_score={:.2} e_value={:.3e} pct_id_3di={} pct_id_1d={} cov_query={}",
+                    ">{} {} chain_id={} tm_score={} tm_score_query={} lddt={} bit_score={:.2} e_value={:.3e} pct_id_3di={} pct_id_1d={} cov_query={}",
                     h.accession,
                     h.description,
                     h.chain_id,
                     h.tm_score
+                        .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
+                    h.tm_score_query
                         .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
                     h.lddt
                         .map_or_else(|| "NA".to_owned(), |v| format!("{v:.4}")),
@@ -269,13 +273,13 @@ fn serialize_ranked_3di_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tmean_b_factor\tresolution_angstroms\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\ttm_score\trmsd\tlddt\tsequence"
+                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tmean_b_factor\tresolution_angstroms\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\ttm_score\ttm_score_query\trmsd\tlddt\tsequence"
             )?;
             for item in items {
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     h.chain_id,
                     h.accession,
                     h.secondary_accession.as_deref().unwrap_or(""),
@@ -301,6 +305,8 @@ fn serialize_ranked_3di_hits(
                     h.target_span.start_1based(),
                     h.target_span.end_1based(),
                     h.tm_score.map_or_else(String::new, |v| format!("{v:.4}")),
+                    h.tm_score_query
+                        .map_or_else(String::new, |v| format!("{v:.4}")),
                     h.superposed_rmsd_angstroms
                         .map_or_else(String::new, |v| format!("{v:.4}")),
                     h.lddt.map_or_else(String::new, |v| format!("{v:.4}")),

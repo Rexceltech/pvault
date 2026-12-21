@@ -175,6 +175,7 @@ impl<'a> McpQueryCtx<'a> {
 
 struct ResolvedQueryHandleState {
     handle_id: Option<ResultSetHandleId>,
+    handle_omitted_reason: Option<String>,
     vault_name: String,
     seq_bitmap: roaring::RoaringBitmap,
     cluster_bitmap: roaring::RoaringBitmap,
@@ -185,6 +186,7 @@ impl ResolvedQueryHandleState {
     fn meta(&self) -> QueryHandleEnvelopeMeta<'_> {
         QueryHandleEnvelopeMeta {
             handle_id: self.handle_id,
+            handle_omitted_reason: self.handle_omitted_reason.as_deref(),
             vault_name: &self.vault_name,
             matched_seq_count: self.seq_bitmap.len(),
             matched_cluster_count: self.cluster_bitmap.len(),
@@ -628,8 +630,11 @@ impl<S: VaultStorage> McpServer<S> {
             FilterPageRequest::summary_only().with_histograms(ctx.histogram_policy()),
         )?;
         let mut out = format_clusters_inline_envelope(
-            entry.handle_id,
-            &entry.vault_name,
+            ClusterInlineEnvelopeMeta {
+                handle_id: entry.handle_id,
+                handle_omitted_reason: entry.handle_omitted_reason.as_deref(),
+                vault_label: &entry.vault_name,
+            },
             &report.summary,
             &clusters,
             cluster_sort,
@@ -665,8 +670,11 @@ impl<S: VaultStorage> McpServer<S> {
             let (summary, clusters) =
                 federated_filter_clusters_with_summary(&group.targets, &spec, cluster_page)?;
             let mut out = format_clusters_inline_envelope(
-                None,
-                &group.target_label,
+                ClusterInlineEnvelopeMeta {
+                    handle_id: None,
+                    handle_omitted_reason: None,
+                    vault_label: &group.target_label,
+                },
                 &summary,
                 &clusters,
                 cluster_sort,
@@ -777,6 +785,7 @@ impl<S: VaultStorage> McpServer<S> {
             if scope_matches {
                 return Ok(ResolvedQueryHandleState {
                     handle_id: Some(existing_entry.handle_id),
+                    handle_omitted_reason: None,
                     vault_name: existing_entry.vault_name,
                     seq_bitmap: existing_entry.seq_bitmap,
                     cluster_bitmap: existing_entry.cluster_bitmap,
@@ -798,22 +807,24 @@ impl<S: VaultStorage> McpServer<S> {
         concrete_vname: &str,
         seq_bitmap: roaring::RoaringBitmap,
     ) -> ResolvedQueryHandleState {
-        if let Some(entry) =
-            self.store_handle_for_service(svc, Some(concrete_vname), seq_bitmap.clone())
-        {
-            ResolvedQueryHandleState {
+        let matched_len = seq_bitmap.len();
+        match self.store_handle_for_service_outcome(svc, Some(concrete_vname), seq_bitmap.clone()) {
+            crate::HandleMintOutcome::Minted(entry) => ResolvedQueryHandleState {
                 handle_id: Some(entry.handle_id),
+                handle_omitted_reason: None,
                 vault_name: entry.vault_name,
                 seq_bitmap: entry.seq_bitmap,
                 cluster_bitmap: entry.cluster_bitmap,
-            }
-        } else {
-            let cluster_bitmap = svc.reader().clusters_for_bitmap(&seq_bitmap);
-            ResolvedQueryHandleState {
-                handle_id: None,
-                vault_name: concrete_vname.to_owned(),
-                seq_bitmap,
-                cluster_bitmap,
+            },
+            crate::HandleMintOutcome::Omitted(reason) => {
+                let cluster_bitmap = svc.reader().clusters_for_bitmap(&seq_bitmap);
+                ResolvedQueryHandleState {
+                    handle_id: None,
+                    handle_omitted_reason: reason.wire_message(matched_len),
+                    vault_name: concrete_vname.to_owned(),
+                    seq_bitmap,
+                    cluster_bitmap,
+                }
             }
         }
     }
@@ -836,7 +847,6 @@ fn build_export_envelope_json(meta: &QueryExportEnvelopeMeta<'_>) -> Value {
         "target": meta.target,
         "vault": meta.target,
         "query": meta.raw_stmt,
-        "handle_id": Value::Null,
         "exported_rows": meta.exported_rows,
         "format": meta.exp.format.as_str(),
         "output_path": meta.out_path,
@@ -888,7 +898,6 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
     let has_more = summary.limit > 0 && next_end < meta.matched_seq_count;
     let mut val = json!({
-        "handle_id": meta.handle_id,
         "vault": meta.vault_name,
         "matched_seq_count": meta.matched_seq_count,
         "matched_cluster_count": meta.matched_cluster_count,
@@ -899,6 +908,11 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         "has_more": has_more,
         "records": projected,
     });
+    if let Some(hid) = meta.handle_id {
+        val["handle_id"] = json!(hid);
+    } else if let Some(reason) = meta.handle_omitted_reason {
+        val["handle_omitted_reason"] = json!(reason);
+    }
     if ctx.histograms {
         val["length_bucket_histogram"] = json!(label_length_bucket_histogram(
             &summary.length_bucket_histogram
@@ -912,9 +926,15 @@ fn format_projected_single_vault_records<S: VaultStorage>(
     val
 }
 
-fn format_clusters_inline_envelope(
+#[derive(Copy, Clone)]
+struct ClusterInlineEnvelopeMeta<'a> {
     handle_id: Option<crate::handle_store::ResultSetHandleId>,
-    vault_label: &str,
+    handle_omitted_reason: Option<&'a str>,
+    vault_label: &'a str,
+}
+
+fn format_clusters_inline_envelope(
+    env: ClusterInlineEnvelopeMeta<'_>,
     summary: &pvault_query::service::MetadataFilterSummaryDto,
     clusters: &[pvault_query::dsl::FilteredClusterRecordDto],
     cluster_sort: FilterClusterSortOrder,
@@ -933,8 +953,7 @@ fn format_clusters_inline_envelope(
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
     let has_more = ctx.inline_limit > 0 && next_end < summary.matched_cluster_count;
     let mut out = json!({
-        "handle_id": handle_id,
-        "vault": vault_label,
+        "vault": env.vault_label,
         "matched_seq_count": summary.matched_seq_count,
         "matched_cluster_count": summary.matched_cluster_count,
         "offset": ctx.offset,
@@ -944,6 +963,11 @@ fn format_clusters_inline_envelope(
         "has_more": has_more,
         "clusters": clusters_val,
     });
+    if let Some(hid) = env.handle_id {
+        out["handle_id"] = json!(hid);
+    } else if let Some(reason) = env.handle_omitted_reason {
+        out["handle_omitted_reason"] = json!(reason);
+    }
     if ctx.histograms {
         out["length_bucket_histogram"] = json!(label_length_bucket_histogram(
             &summary.length_bucket_histogram
@@ -1075,7 +1099,6 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
         .saturating_add(u64::try_from(returned_count).unwrap_or(0));
     let has_more = summary.limit > 0 && next_end < summary.matched_seq_count;
     let mut out = json!({
-        "handle_id": Value::Null,
         "vault": target_label,
         "matched_seq_count": summary.matched_seq_count,
         "matched_cluster_count": summary.matched_cluster_count,

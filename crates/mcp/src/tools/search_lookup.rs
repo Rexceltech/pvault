@@ -476,12 +476,18 @@ fn run_federated_search_3di<S: VaultStorage>(
     })
 }
 
+#[derive(Copy, Clone)]
+struct SearchResponseEnvelope<'a> {
+    handle_id: Option<crate::handle_store::ResultSetHandleId>,
+    handle_omitted_reason: Option<&'a str>,
+    vault_label: &'a str,
+    mode: SearchMode,
+}
+
 impl<S: VaultStorage> McpServer<S> {
     fn finalize_search_response(
         &self,
-        handle_id: Option<crate::handle_store::ResultSetHandleId>,
-        vault_label: &str,
-        mode: SearchMode,
+        env: SearchResponseEnvelope<'_>,
         outcome: SearchExecutionOutcome,
         mask: SearchProjectionMask,
         export_spec: Option<&McpExportSpec>,
@@ -492,8 +498,8 @@ impl<S: VaultStorage> McpServer<S> {
             let (output_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
             let mut out = json!({
-                "vault": vault_label,
-                "mode": mode.as_str(),
+                "vault": env.vault_label,
+                "mode": env.mode.as_str(),
                 "sort": outcome.sort_str,
                 "matched_seq_count": outcome.matched_seq_count,
                 "exported_rows": exported_rows,
@@ -501,10 +507,12 @@ impl<S: VaultStorage> McpServer<S> {
                 "output_path": output_path,
                 "download_url": download_url,
             });
-            if let Some(hid) = handle_id {
+            if let Some(hid) = env.handle_id {
                 out["handle_id"] = json!(hid);
+            } else if let Some(reason) = env.handle_omitted_reason {
+                out["handle_omitted_reason"] = json!(reason);
             }
-            if mode != SearchMode::Structural3Di {
+            if env.mode != SearchMode::Structural3Di {
                 out["matched_cluster_count"] = json!(outcome.matched_cluster_count);
             }
             if let Some(acc) = outcome.resolved_query_accession {
@@ -514,17 +522,19 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let top_hits = outcome.hits.into_inline_values(mask);
         let mut out = json!({
-            "vault": vault_label,
-            "mode": mode.as_str(),
+            "vault": env.vault_label,
+            "mode": env.mode.as_str(),
             "sort": outcome.sort_str,
             "matched_seq_count": outcome.matched_seq_count,
             "returned_count": top_hits.len(),
             "top_hits": top_hits,
         });
-        if let Some(hid) = handle_id {
+        if let Some(hid) = env.handle_id {
             out["handle_id"] = json!(hid);
+        } else if let Some(reason) = env.handle_omitted_reason {
+            out["handle_omitted_reason"] = json!(reason);
         }
-        if mode != SearchMode::Structural3Di {
+        if env.mode != SearchMode::Structural3Di {
             out["matched_cluster_count"] = json!(outcome.matched_cluster_count);
         }
         if let Some(acc) = outcome.resolved_query_accession {
@@ -610,30 +620,54 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
 
-        let (handle_id, vault_label) = if params.mode == SearchMode::Structural3Di
-            && outcome.matched_seqs.is_empty()
-        {
-            (None, concrete_vname)
-        } else if let Some(e) =
-            self.store_handle_for_service(&svc, concrete_vault_opt, outcome.matched_seqs.clone())
-        {
-            outcome.matched_cluster_count = e.cluster_bitmap.len();
-            (Some(e.handle_id), e.vault_name)
-        } else {
-            outcome.matched_cluster_count = svc
-                .reader()
-                .clusters_for_bitmap(&outcome.matched_seqs)
-                .len();
-            (None, concrete_vname)
-        };
+        let (handle_id, handle_omitted_reason, vault_label) =
+            self.mint_search_homolog_handle(&svc, concrete_vname, params.mode, &mut outcome);
         self.finalize_search_response(
-            handle_id,
-            &vault_label,
-            params.mode,
+            SearchResponseEnvelope {
+                handle_id,
+                handle_omitted_reason: handle_omitted_reason.as_deref(),
+                vault_label: &vault_label,
+                mode: params.mode,
+            },
             outcome,
             mask,
             export_spec.as_ref(),
         )
+    }
+
+    fn mint_search_homolog_handle(
+        &mut self,
+        svc: &VaultService<S>,
+        concrete_vname: String,
+        mode: SearchMode,
+        outcome: &mut SearchExecutionOutcome,
+    ) -> (
+        Option<crate::handle_store::ResultSetHandleId>,
+        Option<String>,
+        String,
+    ) {
+        if mode == SearchMode::Structural3Di && outcome.matched_seqs.is_empty() {
+            return (None, None, concrete_vname);
+        }
+        let matched_len = outcome.matched_seqs.len();
+        let concrete_vault_opt = Some(concrete_vname.as_str());
+        match self.store_handle_for_service_outcome(
+            svc,
+            concrete_vault_opt,
+            outcome.matched_seqs.clone(),
+        ) {
+            crate::HandleMintOutcome::Minted(e) => {
+                outcome.matched_cluster_count = e.cluster_bitmap.len();
+                (Some(e.handle_id), None, e.vault_name)
+            }
+            crate::HandleMintOutcome::Omitted(reason) => {
+                outcome.matched_cluster_count = svc
+                    .reader()
+                    .clusters_for_bitmap(&outcome.matched_seqs)
+                    .len();
+                (None, reason.wire_message(matched_len), concrete_vname)
+            }
+        }
     }
 
     fn search_homologs_federated(
@@ -675,9 +709,12 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
         self.finalize_search_response(
-            None,
-            &resolved.target_label,
-            params.mode,
+            SearchResponseEnvelope {
+                handle_id: None,
+                handle_omitted_reason: None,
+                vault_label: &resolved.target_label,
+                mode: params.mode,
+            },
             outcome,
             mask,
             export_spec,
@@ -963,6 +1000,7 @@ impl<S: VaultStorage> McpServer<S> {
             &mut out,
             domain_omission.as_ref(),
             &params.query,
+            matched_count,
             pfam_fallback_vault,
         );
         Ok(out)
@@ -1113,6 +1151,7 @@ impl<S: VaultStorage> McpServer<S> {
             &mut out,
             domain_omission.as_ref(),
             &params.query,
+            matched_count,
             pfam_fallback_vault,
         );
         Ok(out)
@@ -1131,7 +1170,6 @@ impl<S: VaultStorage> McpServer<S> {
         let (out_path, download_url) =
             self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
         let mut out = json!({
-            "handle_id": handle_id,
             "vault": vault_label,
             "matched_count": records.len(),
             "exported_rows": records.len(),
@@ -1139,7 +1177,10 @@ impl<S: VaultStorage> McpServer<S> {
             "output_path": out_path,
             "download_url": download_url,
         });
-        attach_lookup_hints(&mut out, domain_omission, query, None);
+        if let Some(hid) = handle_id {
+            out["handle_id"] = json!(hid);
+        }
+        attach_lookup_hints(&mut out, domain_omission, query, records.len(), None);
         Ok(out)
     }
 }
@@ -1191,6 +1232,7 @@ fn attach_lookup_hints(
     out: &mut Value,
     domain_omission: Option<&pvault_query::service::ExactFallbackDomainOmission>,
     query: &str,
+    matched_count: usize,
     pfam_fallback_vault: Option<&str>,
 ) {
     if let Some(om) = domain_omission {
@@ -1198,6 +1240,50 @@ fn attach_lookup_hints(
         out["hint"] = json!(om.format_hint(query, false));
     } else if let Some(domain_vault) = pfam_fallback_vault {
         out["hint"] = json!(format_pfam_family_lookup_hint(query, domain_vault));
+    } else if matched_count == 0
+        && let Some((pdb_id, chain)) = parse_pdb_accession_token(query)
+    {
+        out["hint"] = json!(format_pdb_lookup_hint(pdb_id, chain));
+    }
+}
+
+/// Pure-ASCII stack detector matching 4-char PDB codes (`6FM1`) or chain-qualified PDB codes
+/// (`6FM1_A`, `6FM1:A`, `6FM1.A`). Rejects leading `0` or alphabetic gene symbols (`EGFR`, `TP53`).
+fn parse_pdb_accession_token(raw: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 4 || !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !matches!(bytes[0], b'1'..=b'9') || !bytes[1..4].iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let pdb_id = &trimmed[..4];
+    if trimmed.len() == 4 {
+        return Some((pdb_id, None));
+    }
+    if matches!(bytes[4], b'_' | b':' | b'.') {
+        let chain = &trimmed[5..];
+        if !chain.is_empty() && chain.len() <= 4 && chain.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Some((pdb_id, Some(chain)));
+        }
+    }
+    None
+}
+
+fn format_pdb_lookup_hint(pdb_id: &str, chain: Option<&str>) -> String {
+    let pdb_upper = pdb_id.to_ascii_uppercase();
+    match chain {
+        Some(ch) => {
+            let acc = format!("{pdb_upper}_{ch}");
+            format!(
+                "Query '{pdb_id}_{ch}' looks like a PDB structure chain ID; pvault_lookup_accession searches sequence vaults. Use pvault_query(query=\"FROM structures WHERE accession = '{acc}'\") or pvault_measure_3d_geometry(accession='{acc}') instead."
+            )
+        }
+        None => format!(
+            "Query '{pdb_id}' looks like a 4-char PDB ID; pvault_lookup_accession searches sequence vaults. Use pvault_query(query=\"FROM structures WHERE accession ^= '{pdb_upper}'\") to list its 3D chains and mapped UniProt accessions."
+        ),
     }
 }
 
@@ -1280,12 +1366,14 @@ fn format_lookup_matches_payload(
     let truncated = returned_count < matched_count || limit_clamped;
 
     let mut out = json!({
-        "handle_id": spec.handle_id,
         "vault": spec.vault_label,
         "matched_count": matched_count,
         "returned_count": returned_count,
         "matches": previews,
     });
+    if let Some(hid) = spec.handle_id {
+        out["handle_id"] = json!(hid);
+    }
     if truncated {
         out["truncated"] = json!(true);
     }

@@ -42,12 +42,15 @@ fn write_3di_search_results(
             let tm_str = h
                 .tm_score
                 .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
+            let tm_q_str = h
+                .tm_score_query
+                .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
             let fold_str = h
                 .fold_similarity_class
                 .map_or("-", pvault_3d::FoldSimilarityClass::as_str);
             writeln!(
                 out,
-                "{}\t{}\t{tm_str}\t{}\t{}\t{:.1}\t{:.2e}\t{fold_str}\t{}",
+                "{}\t{}\t{tm_str}\t{tm_q_str}\t{}\t{}\t{:.1}\t{:.2e}\t{fold_str}\t{}",
                 h.chain_id, h.accession, h.pct_id_3di, h.pct_id_1d, h.bit_score, h.e_value, h.cigar
             )?;
         }
@@ -57,6 +60,9 @@ fn write_3di_search_results(
     for h in hits {
         let tm_str = h
             .tm_score
+            .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
+        let tm_q_str = h
+            .tm_score_query
             .map_or_else(|| "-".to_owned(), |tm| format!("{tm:.3}"));
         let fold_str = h
             .fold_similarity_class
@@ -74,7 +80,7 @@ fn write_3di_search_results(
         };
         writeln!(
             out,
-            "  chain_id={} acc={} tm={tm_str} ({fold_str}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
+            "  chain_id={} acc={} tm={tm_str} tm_q={tm_q_str} ({fold_str}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
             h.chain_id,
             h.accession,
             h.pct_id_3di,
@@ -200,9 +206,17 @@ fn write_homolog_search_results(
     for c in &dto.clusters {
         let tax_str = c.centroid_taxon_label.as_deref().unwrap_or("-");
         let fam_str = c.family_name.as_deref().unwrap_or("-");
+        let exact_tag = if c.exact_member_match {
+            format!(
+                " exact_member={}",
+                c.exact_member_accession.as_deref().unwrap_or("true")
+            )
+        } else {
+            String::new()
+        };
         if let Err(e) = writeln!(
             out,
-            "  cluster_id={} family={fam_str} centroid={} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
+            "  cluster_id={} family={fam_str} centroid={}{exact_tag} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
             c.cluster_id,
             c.centroid_accession,
             c.alignment_score,
@@ -337,10 +351,11 @@ pub(crate) fn cmd_measure_3d(
     }
 
     println!(
-        "3D Geometry Report: seq_id={} ({}) len={} anchor_stride={} 3Di_prefix={}",
+        "3D Geometry Report: seq_id={} ({}) len={} frame={} anchor_stride={} 3Di_prefix={}",
         report.seq_id,
         report.accession,
         report.seq_len,
+        report.coordinate_frame.as_str(),
         report.anchor_stride,
         report.state3di_prefix_32
     );
@@ -357,8 +372,15 @@ pub(crate) fn cmd_measure_3d(
     }
     for p in &report.pair_distances {
         println!(
-            "  Pair ({}, {}): Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={} [anchors={:?}]",
-            p.r1, p.r2, p.ca_ca_angstroms, p.cb_cb_angstroms, p.contact_8a, p.anchor_blocks_decoded
+            "  Pair ({}{}, {}{}): Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={} [anchors={:?}]",
+            p.r1_aa,
+            p.r1,
+            p.r2_aa,
+            p.r2,
+            p.ca_ca_angstroms,
+            p.cb_cb_angstroms,
+            p.contact_8a,
+            p.anchor_blocks_decoded
         );
     }
     if let Some(matched) = report.constellation_matched {
@@ -629,6 +651,9 @@ mod tests {
                 cigar: format!("{len}M"),
                 member_count: 10,
                 has_3d: false,
+                exact_member_match: false,
+                exact_member_seq_id: None,
+                exact_member_accession: None,
             }
         };
 
@@ -726,6 +751,9 @@ mod tests {
             cigar: String::new(),
             member_count: 10,
             has_3d: false,
+            exact_member_match: false,
+            exact_member_seq_id: None,
+            exact_member_accession: None,
         };
         let fallback_dto = HomologSearchDto {
             query_len: 40,
