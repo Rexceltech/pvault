@@ -23,7 +23,7 @@ pub const MAX_MCP_AUDIT_SUMMARY_BYTES: usize = 6_144;
 /// (`<= 16,383 B`, strictly `< MAX_MCP_RESPONSE_BYTES`, `INV-5.1`).
 pub const MAX_MCP_AUDIT_RESOURCE_BYTES: usize = MAX_MCP_RESPONSE_BYTES - 1;
 
-/// Static schema discovery ceiling for `tools/list` (`16 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
+/// Static schema discovery ceiling for `tools/list` (`16 KiB`, `INV-MCP-SURFACE-9`) so all 9 tools
 /// carry explicit JSON Schema parameter types and self-contained usage descriptions.
 pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
 
@@ -43,6 +43,8 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "sample_members",
     "pair_distances",
     "polymer_gap_runs",
+    "candidates",
+    "functional_locks",
 ];
 
 /// Closed ADT describing the envelope representation for a `tools/call` result.

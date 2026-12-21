@@ -69,6 +69,10 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "output_path",
         ],
     ),
+    (
+        "pvault_optimize_construct",
+        &["target", "budget", "top_k", "lock_sites", "intent", "vault"],
+    ),
 ];
 
 #[test]
@@ -87,14 +91,14 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     let payload = list_tools_payload();
     let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
     assert!(
-        serialized_len > 0 && serialized_len < 7_500 && serialized_len < MAX_MCP_TOOLS_LIST_BYTES,
-        "stdio tools/list serialized length ({serialized_len}) must fit inside < 7,500 B lean budget"
+        serialized_len > 0 && serialized_len < 8_300 && serialized_len < MAX_MCP_TOOLS_LIST_BYTES,
+        "stdio tools/list serialized length ({serialized_len}) must fit inside < 8,300 B lean budget"
     );
 
     let Some(tools) = payload["tools"].as_array() else {
         panic!("tools array missing");
     };
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     for (tool_name, expected_keys) in EXPECTED_TOOL_SCHEMAS {
         let Some(tool) = tools
@@ -2374,7 +2378,7 @@ fn regression_mcp_tools_list_budget_and_stage0_error_propagation() -> anyhow::Re
     let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
         .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
 
-    // 1. Verify stdio & HTTP tools/list budgets (< 7,500 B stdio, < 7,000 B HTTP)
+    // 1. Verify stdio & HTTP tools/list budgets (< 8,300 B stdio, < 7,800 B HTTP)
     let stdio_bytes = serde_json::to_string(&crate::protocol::list_tools_payload_for_transport(
         crate::protocol::McpTransportKind::LocalStdio,
     ))?
@@ -2384,12 +2388,12 @@ fn regression_mcp_tools_list_budget_and_stage0_error_propagation() -> anyhow::Re
     ))?
     .len();
     assert!(
-        stdio_bytes < 7_500,
-        "stdio tools/list {stdio_bytes} B >= 7,500 B"
+        stdio_bytes < 8_300,
+        "stdio tools/list {stdio_bytes} B >= 8,300 B"
     );
     assert!(
-        http_bytes < 7_000,
-        "HTTP tools/list {http_bytes} B >= 7,000 B"
+        http_bytes < 7_800,
+        "HTTP tools/list {http_bytes} B >= 7,800 B"
     );
 
     // 5. Stage-0 error message propagation on MCP (INV-AUDIT-ADT-TRUST-4): never swallow into generic fallback

@@ -156,6 +156,28 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         ("pvault_vault_overview", "include") => Some(
             "trimmed from MCP (always returns counts, entity_kind, vaults, groups, and concise provenance)",
         ),
+        (
+            "pvault_optimize_construct",
+            "sequence" | "accession" | "parent" | "cluster" | "fasta" | "pdb",
+        ) => Some("use 'target' instead (accepts accession, sequence/FASTA, @s_<hex>, or cluster)"),
+        (
+            "pvault_optimize_construct",
+            "min_mutations" | "max_mutations" | "min_muts" | "max_muts",
+        ) => Some("use 'budget' instead (e.g. '1-3' or '3'); or use CLI/REST for separate min/max"),
+        (
+            "pvault_optimize_construct",
+            "strategy"
+            | "seed"
+            | "allowed_aas"
+            | "auto_lock_functional"
+            | "check_developability"
+            | "min_hamming"
+            | "min_pairwise_hamming"
+            | "host"
+            | "output_path",
+        ) => Some(
+            "trimmed from MCP (locks auto_lock_functional=true, check_developability=true, strategy='beam_then_mcmc'); use CLI 'pvault optimize-construct' or REST POST /api/v1/construct/optimize for full flags",
+        ),
         _ => None,
     }
 }
@@ -1056,6 +1078,127 @@ pub struct MaterializeMsaParams {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Export .a3m or .tar.gz."))]
     pub output_path: Option<String>,
+}
+
+/// Hard upper bound on `top_k` returned by lean MCP `pvault_optimize_construct`.
+pub const MAX_MCP_OPTIMIZE_TOP_K: u8 = 20;
+
+/// Default `top_k` returned by lean MCP `pvault_optimize_construct`.
+pub const DEFAULT_MCP_OPTIMIZE_TOP_K: u8 = 8;
+
+/// Typed lean parameters for `pvault_optimize_construct` (6 parameters, zero `output_path` on
+/// both transports; `RM-179`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
+#[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OptimizeConstructParams {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Accession, seq/FASTA, @s_<hex>[#<chain>], or cluster.")
+    )]
+    pub target: McpTargetId,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Mutation count 'K' or 'min-max' (default '1-3', max 12).")
+    )]
+    pub budget: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Top diverse designs 1..=20 (default 8).")
+    )]
+    pub top_k: Option<u8>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Extra 1-based locked positions/spans e.g. '42,67-70'.")
+    )]
+    pub lock_sites: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "schema_compartment_intent")
+    )]
+    pub intent: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(description = "Vault selector."))]
+    pub vault: Option<String>,
+}
+
+impl OptimizeConstructParams {
+    /// Parses compact MCP `budget` (`"3"` or `"2-4"`, default `"1-3"`, bounded `1..=12`).
+    pub fn resolve_budget(&self) -> anyhow::Result<(u16, u16)> {
+        parse_mcp_optimize_budget(self.budget.as_deref())
+    }
+
+    /// Validates `top_k` (`1..=20`, default `8`).
+    pub fn resolve_top_k(&self) -> anyhow::Result<usize> {
+        let k = self.top_k.unwrap_or(DEFAULT_MCP_OPTIMIZE_TOP_K);
+        if k == 0 || k > MAX_MCP_OPTIMIZE_TOP_K {
+            anyhow::bail!(
+                "Invalid top_k ({k}): MCP pvault_optimize_construct requires 1..={MAX_MCP_OPTIMIZE_TOP_K}"
+            );
+        }
+        Ok(usize::from(k))
+    }
+
+    /// Resolves `intent` into [`pvault_core::biophysics::ConstructCompartmentIntent`].
+    pub fn resolve_intent(
+        &self,
+    ) -> anyhow::Result<pvault_core::biophysics::ConstructCompartmentIntent> {
+        let Some(raw) = self
+            .intent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic);
+        };
+        match raw.to_ascii_lowercase().as_str() {
+            "cytosolic" | "cytoplasmic" => {
+                Ok(pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic)
+            }
+            "secreted" | "extracellular" | "periplasmic" => {
+                Ok(pvault_core::biophysics::ConstructCompartmentIntent::Secreted)
+            }
+            "membrane" | "transmembrane" => {
+                Ok(pvault_core::biophysics::ConstructCompartmentIntent::Membrane)
+            }
+            other => anyhow::bail!(
+                "Unsupported intent '{other}'; expected one of 'cytosolic', 'secreted', or 'membrane'"
+            ),
+        }
+    }
+}
+
+/// Parses compact MCP mutation budget (`"K"` or `"min-max"`, default `(1, 3)`, bounded `1..=12`).
+pub fn parse_mcp_optimize_budget(raw: Option<&str>) -> anyhow::Result<(u16, u16)> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((
+            pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MIN_MUTATIONS,
+            pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MAX_MUTATIONS,
+        ));
+    };
+    let (min_m, max_m) = if let Some((lo, hi)) = text.split_once('-') {
+        let min_v: u16 = lo.trim().parse().map_err(|_| {
+            anyhow::anyhow!("Invalid budget '{text}': expected 'K' or 'min-max' (e.g. '1-3')")
+        })?;
+        let max_v: u16 = hi.trim().parse().map_err(|_| {
+            anyhow::anyhow!("Invalid budget '{text}': expected 'K' or 'min-max' (e.g. '1-3')")
+        })?;
+        (min_v, max_v)
+    } else {
+        let exact: u16 = text.parse().map_err(|_| {
+            anyhow::anyhow!("Invalid budget '{text}': expected 'K' or 'min-max' (e.g. '1-3')")
+        })?;
+        (exact, exact)
+    };
+    let cap = pvault_audit::vep_optimize::MAX_OPTIMIZE_MUTATIONS;
+    if min_m == 0 || max_m == 0 || min_m > max_m || max_m > cap {
+        anyhow::bail!("Invalid budget '{text}': requires 1 <= min <= max <= {cap}");
+    }
+    Ok((min_m, max_m))
 }
 
 /// Returns `true` when `raw` looks like a FASTA record, multi-chain `:` sequence, or pure

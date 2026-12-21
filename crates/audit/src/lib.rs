@@ -26,6 +26,7 @@ mod structural_model;
 mod surface_and_rescue;
 mod terminal_arch;
 pub mod vep_landscape;
+pub mod vep_optimize;
 
 #[cfg(test)]
 mod proptest_dna_roundtrip;

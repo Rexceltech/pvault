@@ -10,7 +10,7 @@ fn test_all_mcp_tools_documented_in_mcp_server_md() {
     let tools = payload["tools"]
         .as_array()
         .expect("list_tools_payload must contain tools array");
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     for tool in tools {
         let name = tool["name"]
             .as_str()
@@ -86,20 +86,76 @@ fn assert_read_only_tool_annotations(name: &str, tool: &Value) {
     }
 }
 
+fn assert_tool_schema_invariants(name: &str, props: &serde_json::Map<String, Value>) {
+    assert!(
+        !props.contains_key("explain"),
+        "{name} must not expose explain"
+    );
+    assert!(!props.contains_key("prosite_scan_mode"));
+    assert!(!props.contains_key("min_plddt"));
+    assert!(!props.contains_key("max_b_factor"));
+    if name == "pvault_query" {
+        assert_eq!(props.len(), 3);
+        for k in ["query", "histograms", "output_path"] {
+            assert!(props.contains_key(k), "pvault_query missing property {k}");
+        }
+    }
+    if name == "pvault_materialize_msa" {
+        assert!(!props.contains_key("min_pct_id"));
+        assert!(!props.contains_key("min_cov"));
+        assert!(props.contains_key("target"));
+    }
+    if name == "pvault_search_homologs" {
+        assert_eq!(
+            props["mode"]["enum"],
+            json!(["homolog_align", "structural_3di"]),
+            "pvault_search_homologs.mode enum must match SearchMode::as_str()"
+        );
+    }
+    if name == "pvault_measure_3d_geometry" {
+        assert!(!props.contains_key("where"));
+        assert!(!props.contains_key("export_pdb"));
+        assert!(!props.contains_key("output_pdb_path"));
+        assert!(!props.contains_key("output_path"));
+    }
+    if name == "pvault_evaluate_construct" {
+        assert!(props.contains_key("sequence"));
+        assert!(props.contains_key("cluster"));
+        assert!(props.contains_key("mutations"));
+        assert!(props.contains_key("translate_dna"));
+        assert!(!props.contains_key("construct_seq"));
+        assert!(!props.contains_key("fasta_query"));
+        assert!(!props.contains_key("dna_input_mode"));
+        assert!(!props.contains_key("include_rescue"));
+    }
+    if name == "pvault_optimize_construct" {
+        assert_eq!(props.len(), 6);
+        for k in ["target", "budget", "top_k", "lock_sites", "intent", "vault"] {
+            assert!(
+                props.contains_key(k),
+                "pvault_optimize_construct missing property {k}"
+            );
+        }
+        assert!(!props.contains_key("output_path"));
+        assert!(!props.contains_key("strategy"));
+        assert!(!props.contains_key("allowed_aas"));
+    }
+}
+
 #[test]
 fn test_transport_scoped_tools_list_budgets_and_annotations() {
     let stdio_payload = list_tools_payload_for_transport(McpTransportKind::LocalStdio);
     let stdio_bytes = serde_json::to_vec(&stdio_payload).expect("serialize stdio tools/list");
     assert!(
-        stdio_bytes.len() < 7_500,
-        "stdio tools/list schema {} bytes must stay < 7,500 B",
+        stdio_bytes.len() < 8_300,
+        "stdio tools/list schema {} bytes must stay < 8,300 B",
         stdio_bytes.len()
     );
     let http_payload = list_tools_payload_for_transport(McpTransportKind::RemoteHttp);
     let http_bytes = serde_json::to_vec(&http_payload).expect("serialize http tools/list");
     assert!(
-        http_bytes.len() < 7_000,
-        "http tools/list schema {} bytes must stay < 7,000 B",
+        http_bytes.len() < 7_800,
+        "http tools/list schema {} bytes must stay < 7,800 B",
         http_bytes.len()
     );
 
@@ -112,47 +168,7 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
             .as_object()
             .expect("properties object");
         stdio_param_count += props.len();
-        assert!(
-            !props.contains_key("explain"),
-            "{name} must not expose explain"
-        );
-        assert!(!props.contains_key("prosite_scan_mode"));
-        assert!(!props.contains_key("min_plddt"));
-        assert!(!props.contains_key("max_b_factor"));
-        if name == "pvault_query" {
-            assert_eq!(props.len(), 3);
-            for k in ["query", "histograms", "output_path"] {
-                assert!(props.contains_key(k), "pvault_query missing property {k}");
-            }
-        }
-        if name == "pvault_materialize_msa" {
-            assert!(!props.contains_key("min_pct_id"));
-            assert!(!props.contains_key("min_cov"));
-            assert!(props.contains_key("target"));
-        }
-        if name == "pvault_search_homologs" {
-            assert_eq!(
-                props["mode"]["enum"],
-                json!(["homolog_align", "structural_3di"]),
-                "pvault_search_homologs.mode enum must match SearchMode::as_str()"
-            );
-        }
-        if name == "pvault_measure_3d_geometry" {
-            assert!(!props.contains_key("where"));
-            assert!(!props.contains_key("export_pdb"));
-            assert!(!props.contains_key("output_pdb_path"));
-            assert!(!props.contains_key("output_path"));
-        }
-        if name == "pvault_evaluate_construct" {
-            assert!(props.contains_key("sequence"));
-            assert!(props.contains_key("cluster"));
-            assert!(props.contains_key("mutations"));
-            assert!(props.contains_key("translate_dna"));
-            assert!(!props.contains_key("construct_seq"));
-            assert!(!props.contains_key("fasta_query"));
-            assert!(!props.contains_key("dna_input_mode"));
-            assert!(!props.contains_key("include_rescue"));
-        }
+        assert_tool_schema_invariants(name, props);
     }
     let stdio_str = String::from_utf8(stdio_bytes).expect("utf8 stdio tools/list");
     assert!(
@@ -165,8 +181,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
     );
     assert_eq!(
-        stdio_param_count, 47,
-        "stdio tools/list must advertise exactly 47 params"
+        stdio_param_count, 53,
+        "stdio tools/list must advertise exactly 53 params"
     );
 
     let mut http_param_count = 0usize;
@@ -182,8 +198,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         );
     }
     assert_eq!(
-        http_param_count, 41,
-        "HTTP tools/list must advertise exactly 41 params"
+        http_param_count, 47,
+        "HTTP tools/list must advertise exactly 47 params"
     );
 }
 
@@ -282,4 +298,30 @@ fn test_evaluate_construct_params_accepts_parent_mutations_and_polymorphic_targe
     )
     .expect_err("legacy dna_input_mode must fail closed");
     assert!(dna_err.to_string().contains("translate_dna: true"));
+
+    let opt_params: OptimizeConstructParams = serde_json::from_value(json!({
+        "target": "P04637",
+        "budget": "2-4",
+        "top_k": 6,
+        "lock_sites": "42,67-70",
+        "intent": "secreted"
+    }))
+    .expect("OptimizeConstructParams deserializes cleanly");
+    assert_eq!(opt_params.resolve_budget().expect("budget"), (2, 4));
+    assert_eq!(opt_params.resolve_top_k().expect("top_k"), 6);
+    assert_eq!(
+        opt_params.resolve_intent().expect("intent"),
+        pvault_core::biophysics::ConstructCompartmentIntent::Secreted
+    );
+    assert_eq!(parse_mcp_optimize_budget(Some("3")).expect("exact"), (3, 3));
+    assert!(parse_mcp_optimize_budget(Some("0")).is_err());
+    assert!(parse_mcp_optimize_budget(Some("5-2")).is_err());
+    assert!(parse_mcp_optimize_budget(Some("1-13")).is_err());
+
+    let opt_hint = deserialize_mcp_params::<OptimizeConstructParams>(
+        "pvault_optimize_construct",
+        &json!({ "target": "P04637", "strategy": "beam" }),
+    )
+    .expect_err("trimmed strategy must fail closed on MCP");
+    assert!(opt_hint.to_string().contains("trimmed from MCP"));
 }

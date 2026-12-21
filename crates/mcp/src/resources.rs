@@ -1805,7 +1805,8 @@ fn read_workflows_guide() -> Value {
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
                     "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP08 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
-                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (use Step 3 batch mutations for multi-mutants; drill down >8KiB via drill_down['dms'])."
+                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (drill down >8KiB via drill_down['dms']).",
+                    "Step 5 (Potts Multi-Mutant Design): Call pvault_optimize_construct(target='<uniprot_id_or_seq>', budget='1-3', top_k=8) -> proposes ranked epistatic multi-mutants with auto-locked functional sites and biophysical developability checks."
                 ]
             },
             {

@@ -289,4 +289,20 @@ pvault score-variants \
   --format table
 ```
 
+### `pvault optimize-construct`
+
+Propose diverse, epistatically optimal multi-mutant constructs in a single `PVVEP08` pass (Potts `(h_i, J_ij)` + Global Rank-`R` Hopfield modes) with automatic functional site locking (`--auto-lock-functional` default ON: catalytic active sites, `PV3DCOF2` metal/cofactor contacts, intrachain disulfides, oligomeric interfaces, and apo-metal sites) and fast hoisted 1D/3D biophysical developability cross-checks (`--no-developability` to disable). Supports `--strategy beam|mcmc|beam-then-mcmc`, `--min-muts`, `--max-muts`, `--lock-sites`, `--allowed-aas`, `--top-k`, `--min-hamming`, `--seed`, `--intent`, `--host`, and `--format table|json|fasta`.
+
+```bash
+pvault optimize-construct \
+  --pdb target.pdb \
+  --min-muts 1 \
+  --max-muts 3 \
+  --lock-sites "42,67-70" \
+  --strategy beam-then-mcmc \
+  --top-k 10 \
+  --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
+  --format table
+```
+
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `extract-gemme34-sidecar`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

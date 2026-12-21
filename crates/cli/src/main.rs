@@ -7,8 +7,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
     cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_query, cmd_refresh_pdom, cmd_score_dms,
-    cmd_score_variants, cmd_train_3di,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_optimize_construct, cmd_query,
+    cmd_refresh_pdom, cmd_score_dms, cmd_score_variants, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1559,6 +1559,100 @@ pub(crate) struct ScoreVariantsArgs {
     pub(crate) output: Option<PathBuf>,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliOptimizeFormat {
+    #[default]
+    Table = 1,
+    Json = 2,
+    Fasta = 3,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliOptimizeStrategy {
+    #[value(name = "beam")]
+    Beam = 1,
+    #[value(name = "mcmc")]
+    Mcmc = 2,
+    #[default]
+    #[value(name = "beam-then-mcmc", alias = "beam_then_mcmc")]
+    BeamThenMcmc = 3,
+}
+
+impl From<CliOptimizeStrategy> for pvault_audit::vep_optimize::OptimizeStrategyKind {
+    fn from(s: CliOptimizeStrategy) -> Self {
+        match s {
+            CliOptimizeStrategy::Beam => Self::Beam,
+            CliOptimizeStrategy::Mcmc => Self::Mcmc,
+            CliOptimizeStrategy::BeamThenMcmc => Self::BeamThenMcmc,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct OptimizeConstructArgs {
+    #[command(flatten)]
+    pub(crate) target: CliScoreVariantsTarget,
+    /// Optional chain selector when `--pdb` points to a multi-chain structure
+    #[arg(long)]
+    pub(crate) pdb_chain: Option<String>,
+    /// Optional primary `.pvault` database path for MSA homolog retrieval
+    #[arg(long)]
+    pub(crate) vault: Option<PathBuf>,
+    /// Optional structural `.p3d` vault path
+    #[arg(long)]
+    pub(crate) p3d: Option<PathBuf>,
+    /// Optional explicit `PVVEP08` neural model weights path
+    #[arg(long)]
+    pub(crate) vep_model: Option<PathBuf>,
+    /// Minimum mutation count per proposed construct (default `1`)
+    #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MIN_MUTATIONS)]
+    pub(crate) min_muts: u16,
+    /// Maximum mutation count per proposed construct (default `3`, ceiling `12`)
+    #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MAX_MUTATIONS)]
+    pub(crate) max_muts: u16,
+    /// Lock catalytic, cofactor/metal, disulfide, oligomer interface, and apo-metal sites (default ON)
+    #[arg(long, overrides_with = "no_auto_lock_functional")]
+    pub(crate) auto_lock_functional: bool,
+    /// Disable automatic functional site locking (epistemic and 3D-safety locks remain enforced)
+    #[arg(long, overrides_with = "auto_lock_functional")]
+    pub(crate) no_auto_lock_functional: bool,
+    /// Optional 1-based positions/spans to lock (e.g. `"42,67-70"`)
+    #[arg(long)]
+    pub(crate) lock_sites: Option<String>,
+    /// Optional per-site allowed amino-acid rules (e.g. `"42=V,I,L;67-70=A,S"`)
+    #[arg(long)]
+    pub(crate) allowed_aas: Option<String>,
+    /// Potts optimization strategy (`beam`, `mcmc`, or `beam-then-mcmc`; default `beam-then-mcmc`)
+    #[arg(long, value_enum, default_value_t = CliOptimizeStrategy::BeamThenMcmc)]
+    pub(crate) strategy: CliOptimizeStrategy,
+    /// Maximum diverse top-ranked constructs to return (`1..=50`, default `10`)
+    #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_TOP_K)]
+    pub(crate) top_k: usize,
+    /// Minimum pairwise Hamming distance between returned constructs (default `1`)
+    #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MIN_HAMMING)]
+    pub(crate) min_hamming: u16,
+    /// Deterministic PRNG seed for MCMC annealing (default `42`)
+    #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_SEED)]
+    pub(crate) seed: u64,
+    /// Skip fast 1D/3D biophysical developability cross-checks on proposed constructs
+    #[arg(long)]
+    pub(crate) no_developability: bool,
+    /// Compartment intent (`cytosolic`, `secreted`, or `membrane`; default `cytosolic`)
+    #[arg(long, value_enum, default_value_t = CliCompartmentIntent::Cytosolic)]
+    pub(crate) intent: CliCompartmentIntent,
+    /// Optional expression host (`e_coli`, `mammalian`, `insect`, `yeast`)
+    #[arg(long, value_enum)]
+    pub(crate) host: Option<CliExpressionHost>,
+    /// Output format (`table`, `json`, or `fasta`; default `table`)
+    #[arg(long, value_enum, default_value_t = CliOptimizeFormat::Table)]
+    pub(crate) format: CliOptimizeFormat,
+    /// Optional file path to write formatted output instead of stdout
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
@@ -1625,6 +1719,9 @@ enum Commands {
     /// Score missense, multi-mutant, indel, and truncation variants (including `L > 2048` giant chains) via `PVVEP08`
     #[command(name = "score-variants", visible_alias = "score_variants")]
     ScoreVariants(ScoreVariantsArgs),
+    /// Propose epistatically optimal multi-mutant constructs under `PVVEP08` Potts + Hopfield couplings with functional site locking and developability cross-checks
+    #[command(name = "optimize-construct", visible_alias = "optimize_construct")]
+    OptimizeConstruct(OptimizeConstructArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1679,6 +1776,7 @@ fn main() -> anyhow::Result<()> {
         Commands::ExtractGemme34Sidecar(ref args) => cmd_extract_gemme34_sidecar(args),
         Commands::ScoreDms(ref args) => cmd_score_dms(args, model_overrides),
         Commands::ScoreVariants(ref args) => cmd_score_variants(args, model_overrides),
+        Commands::OptimizeConstruct(ref args) => cmd_optimize_construct(args, model_overrides),
     }
 }
 

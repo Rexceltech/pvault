@@ -412,6 +412,60 @@
         "type": "object"
       },
       "name": "pvault_evaluate_construct"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Propose diverse epistatically optimal multi-mutant constructs via PVVEP08 Potts couplings with functional site locks and developability deltas.",
+      "inputSchema": {
+        "properties": {
+          "budget": {
+            "description": "Mutation count 'K' or 'min-max' (default '1-3', max 12).",
+            "type": "string"
+          },
+          "intent": {
+            "description": "Compartment intent (default: cytosolic).",
+            "enum": [
+              "cytosolic",
+              "secreted",
+              "membrane"
+            ],
+            "type": "string"
+          },
+          "lock_sites": {
+            "description": "Extra 1-based locked positions/spans e.g. '42,67-70'.",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "description": "Accession, seq/FASTA, @s_<hex>[#<chain>], or cluster."
+          },
+          "top_k": {
+            "description": "Top diverse designs 1..=20 (default 8).",
+            "type": "integer"
+          },
+          "vault": {
+            "description": "Vault selector.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "name": "pvault_optimize_construct"
     }
   ]
 }

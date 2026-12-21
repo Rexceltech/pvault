@@ -1020,7 +1020,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
-    /// Executes one of the 8 consolidated `pvault_*` MCP tools (`INV-MCP-SURFACE-8`).
+    /// Executes one of the 9 consolidated `pvault_*` MCP tools (`INV-MCP-SURFACE-9`).
     pub fn call_tool(&mut self, name: &str, args: &Value) -> anyhow::Result<Value> {
         self.call_tool_for_id(name, args, &json!(1))
     }
@@ -1041,6 +1041,7 @@ impl<S: VaultStorage> McpServer<S> {
             "pvault_measure_3d_geometry" => self.tool_measure_3d_geometry(args),
             "pvault_materialize_msa" => self.tool_materialize_msa(args),
             "pvault_evaluate_construct" => self.tool_evaluate_construct_for_id(args, req_id),
+            "pvault_optimize_construct" => self.tool_optimize_construct_for_id(args, req_id),
             _ => anyhow::bail!("Unknown tool: {name}"),
         }?;
         compaction::normalize_mcp_json_floats(&mut val);

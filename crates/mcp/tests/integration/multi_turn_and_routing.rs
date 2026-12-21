@@ -33,7 +33,7 @@ fn verify_handshake_and_scoped_search(
     let list_val: Value = serde_json::from_str(&list_resp)?;
     assert_eq!(
         list_val["result"]["tools"].as_array().map(Vec::len),
-        Some(8)
+        Some(9)
     );
 
     let turn1_str = server.handle_jsonrpc(JsonRpcRequest {

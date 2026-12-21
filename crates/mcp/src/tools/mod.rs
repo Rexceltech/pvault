@@ -10,6 +10,7 @@ mod export_formats;
 mod filter_overview;
 mod formatting;
 mod msa_construct;
+mod optimize_construct;
 mod search_lookup;
 mod structure_3d;
 #[cfg(test)]

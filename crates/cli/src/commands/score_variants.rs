@@ -47,7 +47,7 @@ pub(crate) fn run_score_variants_cli(
         topo_model: overrides.topo_model,
     };
 
-    let target_buf = load_cli_target_buffer(args)?;
+    let target_buf = load_cli_target_buffer(&args.target)?;
     let target = target_buf.as_input(args.pdb_chain.as_deref());
 
     if let Some(ref vault_path) = args.vault {
@@ -61,7 +61,7 @@ pub(crate) fn run_score_variants_cli(
         return VepLandscapeDriver::score_variants_batch(&ctx, target, &variants, None);
     }
 
-    let vep_model = load_standalone_vep_model(eff_vep, eff_p3d)?;
+    let vep_model = load_standalone_vep_model(eff_vep, eff_p3d, "score-variants")?;
     let p3d_reader = if let Some(p3d_path) = eff_p3d {
         let storage = LocalP3dMmapStorage::open(p3d_path)?;
         Some(Arc::new(StructureVaultReader::open(storage)?))
@@ -72,9 +72,10 @@ pub(crate) fn run_score_variants_cli(
     VepLandscapeDriver::score_variants_batch(&ctx, target, &variants, None)
 }
 
-fn load_standalone_vep_model(
+pub(super) fn load_standalone_vep_model(
     explicit_vep: Option<&Path>,
     p3d_path: Option<&Path>,
+    command_name: &str,
 ) -> anyhow::Result<Arc<MappedPvvepModel>> {
     if let Some(path) = explicit_vep {
         return Ok(Arc::new(MappedPvvepModel::open(path)?));
@@ -96,19 +97,19 @@ fn load_standalone_vep_model(
     )?;
     bundle.model.ok_or_else(|| {
         anyhow::anyhow!(
-            "score-variants requires a validated PVVEP08 model; pass --vep-model or set {PVAULT_VEP_MODEL_ENV}"
+            "{command_name} requires a validated PVVEP08 model; pass --vep-model or set {PVAULT_VEP_MODEL_ENV}"
         )
     })
 }
 
-enum OwnedCliTarget {
+pub(super) enum OwnedCliTarget {
     Accession(String),
     SequenceOrFasta(String),
     InlineStructure(String),
 }
 
 impl OwnedCliTarget {
-    fn as_input<'a>(&'a self, pdb_chain: Option<&'a str>) -> VepTargetInput<'a> {
+    pub(super) fn as_input<'a>(&'a self, pdb_chain: Option<&'a str>) -> VepTargetInput<'a> {
         match self {
             Self::Accession(s) => VepTargetInput::Accession(s),
             Self::SequenceOrFasta(s) => VepTargetInput::SequenceOrFasta(s),
@@ -120,18 +121,20 @@ impl OwnedCliTarget {
     }
 }
 
-fn load_cli_target_buffer(args: &ScoreVariantsArgs) -> anyhow::Result<OwnedCliTarget> {
-    if let Some(ref acc) = args.target.accession {
+pub(super) fn load_cli_target_buffer(
+    target: &crate::CliScoreVariantsTarget,
+) -> anyhow::Result<OwnedCliTarget> {
+    if let Some(ref acc) = target.accession {
         return Ok(OwnedCliTarget::Accession(acc.trim().to_owned()));
     }
-    if let Some(ref seq) = args.target.seq {
+    if let Some(ref seq) = target.seq {
         return Ok(OwnedCliTarget::SequenceOrFasta(seq.clone()));
     }
-    if let Some(ref fasta_path) = args.target.fasta {
+    if let Some(ref fasta_path) = target.fasta {
         let text = std::fs::read_to_string(fasta_path)?;
         return Ok(OwnedCliTarget::SequenceOrFasta(text));
     }
-    if let Some(ref pdb_path) = args.target.pdb {
+    if let Some(ref pdb_path) = target.pdb {
         let loaded = pvault_query::service::read_local_structure_file_bounded(
             &pdb_path.display().to_string(),
         )?;

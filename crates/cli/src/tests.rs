@@ -331,6 +331,60 @@ fn test_score_variants_subcommand_cli_parse() {
 }
 
 #[test]
+fn test_optimize_construct_subcommand_cli_parse() {
+    let parsed = Cli::try_parse_from([
+        "pvault",
+        "optimize-construct",
+        "--seq",
+        "ACDEFGHIKLMNPQRSTVWY",
+        "--min-muts",
+        "2",
+        "--max-muts",
+        "4",
+        "--no-auto-lock-functional",
+        "--lock-sites",
+        "1,5-7",
+        "--allowed-aas",
+        "10=V,I,L",
+        "--strategy",
+        "beam",
+        "--top-k",
+        "6",
+        "--min-hamming",
+        "2",
+        "--seed",
+        "77",
+        "--no-developability",
+        "--intent",
+        "secreted",
+        "--host",
+        "mammalian",
+        "--format",
+        "fasta",
+    ])
+    .expect("optimize-construct CLI parse");
+    match parsed.command {
+        Commands::OptimizeConstruct(ref opt) => {
+            assert_eq!(opt.target.seq.as_deref(), Some("ACDEFGHIKLMNPQRSTVWY"));
+            assert_eq!(opt.min_muts, 2);
+            assert_eq!(opt.max_muts, 4);
+            assert!(opt.no_auto_lock_functional);
+            assert_eq!(opt.lock_sites.as_deref(), Some("1,5-7"));
+            assert_eq!(opt.allowed_aas.as_deref(), Some("10=V,I,L"));
+            assert_eq!(opt.strategy, CliOptimizeStrategy::Beam);
+            assert_eq!(opt.top_k, 6);
+            assert_eq!(opt.min_hamming, 2);
+            assert_eq!(opt.seed, 77);
+            assert!(opt.no_developability);
+            assert_eq!(opt.intent, CliCompartmentIntent::Secreted);
+            assert_eq!(opt.host, Some(CliExpressionHost::Mammalian));
+            assert_eq!(opt.format, CliOptimizeFormat::Fasta);
+        }
+        ref other => panic!("expected OptimizeConstruct subcommand, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_all_cli_subcommands_documented_in_oss_docs() {
     use clap::CommandFactory;
     let cli_guide = include_str!("../../../docs/cli-guide.md");
@@ -350,7 +404,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 23, "Expected 23 canonical pvault CLI subcommands");
+    assert_eq!(count, 24, "Expected 24 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",

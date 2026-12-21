@@ -593,6 +593,20 @@ pub struct VepLandscapeResult {
     pub functional_locks: FunctionalSiteLocks,
     pub top_stabilizing: Vec<VepStabilizingMutationDto>,
     pub top_couplings: Vec<VepCompensatoryPairDto>,
+    /// Retained single-pass 3D template (`Arc` move, zero re-decode) for `RM-179` 3D surface
+    /// developability cross-checks (`INV-PVVEP-OPTIMIZE-4SURFACE-1`).
+    pub(crate) resolved_p3d: Option<Arc<PrecomputedCluster3d>>,
+    /// Construct-to-3D-atom index projection (`[L]`) moved directly from `PvvepProteinLandscape`.
+    pub(crate) ref_to_atom: Vec<Option<usize>>,
+    /// Per-residue epistemic scoring mask (`[L]`): `true` iff at least one active tower covers `i`.
+    pub(crate) site_can_score: Vec<bool>,
+    /// Per-residue homolog template mismatch mask (`[L]`): `true` iff WT != mapped 3D template AA.
+    pub(crate) site_template_mismatch: Vec<bool>,
+    /// Per-residue apo-metal / cofactor-blind ligand mask (`[L]`).
+    pub(crate) site_cofactor_blind: Vec<bool>,
+    /// Resolved atom-frame oligomeric interface mask (`[atoms0.len()]`), reused across both
+    /// functional lock extraction and `RM-179` WT `HseSapInput`.
+    pub(crate) quaternary_interface_mask: Option<Vec<bool>>,
 }
 
 impl VepLandscapeResult {
@@ -692,8 +706,23 @@ pub fn extract_functional_site_locks(
     p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     tax_reader: Option<&TaxPvtaxView>,
 ) -> FunctionalSiteLocks {
-    let mask =
-        extract_functional_lock_mask_fast(ref_residues, p3d_opt, p3d_reader, tax_reader, None);
+    extract_functional_site_locks_with_oligomer(ref_residues, p3d_opt, p3d_reader, tax_reader, None)
+}
+
+pub(crate) fn extract_functional_site_locks_with_oligomer(
+    ref_residues: &[Residue],
+    p3d_opt: Option<&PrecomputedCluster3d>,
+    p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    tax_reader: Option<&TaxPvtaxView>,
+    cached_oligomer_mask: Option<&[bool]>,
+) -> FunctionalSiteLocks {
+    let mask = extract_functional_lock_mask_fast(
+        ref_residues,
+        p3d_opt,
+        p3d_reader,
+        tax_reader,
+        cached_oligomer_mask,
+    );
     let mut locked_sites = Vec::new();
     for (i, &bits) in mask.iter().enumerate() {
         if bits == 0 {
@@ -2767,6 +2796,28 @@ fn rollup_giant_window_regime(saw_3d: bool, saw_evo: bool) -> Option<VepLandscap
 /// (`RM-181`, `INV-PVVEP05-LANDSCAPE-API-1`).
 pub struct VepLandscapeDriver;
 
+fn resolve_quaternary_interface_mask(
+    p3d: &PrecomputedCluster3d,
+    p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    tax_reader: Option<&TaxPvtaxView>,
+) -> Option<Vec<bool>> {
+    if let Some(inline_mask) = p3d
+        .inline_oligomer_context()
+        .and_then(|c| c.interface_mask.as_deref())
+    {
+        return Some(inline_mask.to_vec());
+    }
+    let reader = p3d_reader?;
+    let cid = p3d.p3d_chain_id()?;
+    compute_pv3dasm2_oligomer_interface_mask_with_filter(
+        reader,
+        cid,
+        &p3d.atoms0,
+        AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        tax_reader,
+    )
+}
+
 impl VepLandscapeDriver {
     /// Runs a single `PVVEP08` pass on the requested target (or validated window on `L > 2048`)
     /// and returns [`VepLandscapeResult`] carrying fused outputs, lazy zero-duplicate GNM dynamics,
@@ -2779,11 +2830,19 @@ impl VepLandscapeDriver {
         let full_len = resolved.residues.len();
         let (ws, we) = resolve_landscape_window_bounds(full_len, req.window)?;
         let win_residues = &resolved.residues[ws..we];
-        let full_locks = extract_functional_site_locks(
+        let quaternary_interface_mask = resolved.p3d.as_deref().and_then(|p3d| {
+            resolve_quaternary_interface_mask(
+                p3d,
+                ctx.p3d_reader.as_deref(),
+                ctx.tax_reader.as_deref(),
+            )
+        });
+        let full_locks = extract_functional_site_locks_with_oligomer(
             &resolved.residues,
             resolved.p3d.as_deref(),
             ctx.p3d_reader.as_deref(),
             ctx.tax_reader.as_deref(),
+            quaternary_interface_mask.as_deref(),
         );
         let win_locks = if ws == 0 && we == full_len {
             full_locks
@@ -2814,6 +2873,14 @@ impl VepLandscapeDriver {
             req.top_k_couplings,
             window_start_1,
         );
+        let seq_len = landscape.seq_len();
+        let site_can_score = (0..seq_len).map(|i| landscape.can_score_site(i)).collect();
+        let site_template_mismatch = (0..seq_len)
+            .map(|i| landscape.is_site_template_mismatch(i))
+            .collect();
+        let site_cofactor_blind = (0..seq_len)
+            .map(|i| landscape.is_site_cofactor_blind(i))
+            .collect();
         Ok(VepLandscapeResult {
             target_label: resolved.label,
             wt_residues: landscape.ref_residues,
@@ -2828,6 +2895,12 @@ impl VepLandscapeDriver {
             functional_locks: win_locks,
             top_stabilizing,
             top_couplings,
+            resolved_p3d: resolved.p3d,
+            ref_to_atom: landscape.ref_to_atom,
+            site_can_score,
+            site_template_mismatch,
+            site_cofactor_blind,
+            quaternary_interface_mask,
         })
     }
 
