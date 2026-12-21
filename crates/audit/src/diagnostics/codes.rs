@@ -244,6 +244,7 @@ define_closed_code_enum! {
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
             InternalWhitespaceStripped => ("INTERNAL_WHITESPACE_STRIPPED", InputValidation),
             IsoelectricCrashPh74 => ("ISOELECTRIC_CRASH_PH74", BufferAndIsoelectric),
+            LigandContactDisrupted => ("LIGAND_CONTACT_DISRUPTED", ChemicalLiability),
             LongUnmodeledOrDisordered3d => ("LONG_UNMODELED_OR_DISORDERED_3D", TopologyAndIntent),
             LowComplexityHomopolymer => ("LOW_COMPLEXITY_HOMOPOLYMER", TopologyAndIntent),
             MissingInitiatorMet => ("MISSING_INITIATOR_MET", CleavageAndTermini),
@@ -313,7 +314,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 29);
-        assert_eq!(AuditObservationCode::ALL.len(), 45);
+        assert_eq!(AuditObservationCode::ALL.len(), 46);
         assert_eq!(AuditSkippedCode::ALL.len(), 20);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -370,6 +371,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 94);
+        assert_eq!(seen.len(), 95);
     }
 }

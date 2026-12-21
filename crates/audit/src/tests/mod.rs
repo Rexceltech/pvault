@@ -4,6 +4,7 @@ mod chimeras_domains_3d;
 mod evolution_dms_batch;
 pub(crate) mod fixtures;
 mod ingress_and_dna;
+mod lane_c_unified_cofactor_ligands;
 mod multimer_and_wire;
 mod scope_cut_invariants;
 mod surface_cys_cofactors;

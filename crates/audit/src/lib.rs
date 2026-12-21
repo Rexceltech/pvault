@@ -51,8 +51,8 @@ pub use diagnostics::{AuditConflictCode, AuditObservationCode, AuditSkippedCode}
 pub use dna::{ChainDnaReportDto, ConstructDnaReportDto};
 pub use dto::{
     AuditConflictDto, AuditDetailLevel, AuditObservationDto, AuditTargetKind, ChainSurfaceAuditDto,
-    ChainViabilityDto, CleavageMatureProfileDto, CofactorAnnotationDto, CofactorProvenance,
-    ComplexViabilityReportDto, ConstructAuditDefaults, ConstructAuditQuery,
+    ChainViabilityDto, CleavageMatureProfileDto, CofactorAnnotationDto, CofactorEvidenceTier,
+    CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
     CovalentComplexBufferComponentDto, DiagnosticActionKind, DnaEmitMode, DomainCoverageTier,
     EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier, MAX_FINDING_SPANS,

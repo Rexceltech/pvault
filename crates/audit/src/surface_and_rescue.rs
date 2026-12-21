@@ -6,8 +6,8 @@ use super::projection::AtomConstructProjection;
 #[cfg(test)]
 use crate::chain_eval::Structural3dRegime;
 use crate::chain_eval::holo_propagate::{
-    VerifiedHoloCofactor, VettedCofactorContactsBuf, sort_and_dedup_verified_holo_cofactors,
-    upsert_verified_holo_cofactor_span,
+    ObservedHoloLigand, VettedCofactorContactsBuf, sort_and_dedup_observed_holo_ligands,
+    upsert_observed_holo_ligand,
 };
 use crate::chain_eval::spine::{DualTrackMembraneSlabs3d, Tm3dTemplateTrack};
 use crate::chain_eval::{DomainCompleteness, PrecomputedChainSpine, SurfaceEvalBounds};
@@ -1373,7 +1373,7 @@ impl CompositeSurfaceAccumulator {
 #[derive(Default)]
 pub(crate) struct Domain3dEvalAccumulators {
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
-    pub(crate) verified_3d_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) verified_3d_cofactor_spans: Vec<ObservedHoloLigand>,
     pub(crate) vetted_cofactor_contacts: VettedCofactorContactsBuf,
     pub(crate) cofactor_pocket_mask: Vec<bool>,
     pub(crate) surf_acc: CompositeSurfaceAccumulator,
@@ -1536,6 +1536,7 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) pdom_bounds: PdomBoundsPresence,
     pub(crate) is_composite_windows: bool,
     pub(crate) is_parent_anchored: bool,
+    pub(crate) explicit_parent_residues: Option<&'a [Residue]>,
 }
 
 struct WindowHseOutput {
@@ -2196,7 +2197,7 @@ fn merge_stage31_window_holo_into_acc(
         }
     }
     for &span in &holo.construct_verified_cofactor_spans {
-        upsert_verified_holo_cofactor_span(&mut acc.verified_3d_cofactor_spans, span);
+        upsert_observed_holo_ligand(&mut acc.verified_3d_cofactor_spans, span);
     }
     residue_map.scatter_local_mask_to_construct(
         &holo.local_cofactor_pocket_mask,
@@ -2597,12 +2598,13 @@ pub(crate) fn evaluate_single_admitted_domain<S: VaultStorage>(
         .extend(hse.excised_disulfide_partners);
     let opt_res_map = (!dom.from_primary_spine).then_some(&dom.residue_map);
     acc.excised_active_sites.extend(
-        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
+        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites_with_parent(
             p3d_reader,
             p3d,
             &dom.proj,
             win_slice,
             opt_res_map,
+            shared.explicit_parent_residues,
         ),
     );
 
@@ -2722,7 +2724,7 @@ fn finalize_domain_accumulators(
     );
     acc.verified_3d_cofactors.sort_unstable();
     acc.verified_3d_cofactors.dedup();
-    sort_and_dedup_verified_holo_cofactors(&mut acc.verified_3d_cofactor_spans);
+    sort_and_dedup_observed_holo_ligands(&mut acc.verified_3d_cofactor_spans);
     acc.disulfide_bonded_cys_1based.sort_unstable();
     acc.disulfide_bonded_cys_1based.dedup();
     acc.redox_occupied_cys_1based.sort_unstable();
@@ -2960,7 +2962,7 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
     track
 }
 
-fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
+pub(crate) fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
     reader: &pvault_storage::p3d::StructureVaultReader<S>,
     dom: &ProjectedDomain3d,
     verified_3d_cofactors: &[pvault_core::types::CofactorCode],
@@ -2981,7 +2983,7 @@ fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
             || dom
                 .verified_cofactor_spans
                 .iter()
-                .any(|vc| vc.code == entry.code);
+                .any(|vc| vc.code == entry.code && vc.tier.is_vetted_holo());
         if !is_vetted {
             continue;
         }
@@ -3082,12 +3084,13 @@ fn evaluate_no_surface_spine_template<S: VaultStorage>(
     );
     let domain_completeness = merge_domain_completeness(inp.pdom.completeness, win_comp);
     let excised_active_sites =
-        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites(
+        crate::chain_eval::excised_active_site::detect_excised_metal_or_catalytic_sites_with_parent(
             p3d_reader,
             p3d,
             proj_ref,
             inp.construct_slice.residues(),
             None,
+            inp.explicit_parent_residues,
         );
     NoSurfaceSpineEval {
         exp_pdb_authority: ChainStructuralModel::compute_single_template_exp_pdb_authority(
@@ -3401,6 +3404,7 @@ fn build_unified_window_eval_shared<'a>(
         pdom_bounds: inp.pdom.bounds_presence,
         is_composite_windows,
         is_parent_anchored: inp.explicit_parent_residues.is_some(),
+        explicit_parent_residues: inp.explicit_parent_residues,
     }
 }
 

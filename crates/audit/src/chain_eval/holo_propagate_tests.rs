@@ -54,6 +54,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         glycan_core_sites: &[],
         glycan_core_presence: SugarChainPresence::NoGlycanCore,
         is_heteromeric_assembly1: false,
+        biotin_corroborated: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),
     };
@@ -91,8 +92,10 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
     let mut sites_distant = [make_pgd_site(), distant_6mo];
     let (accepted_distant, _) = evaluate_resolved_sites(&mut sites_distant, &env);
     assert!(
-        !accepted_distant.iter().any(|a| a.code == code_6mo),
-        "Non-colocalized 6MO must be rejected: {accepted_distant:?}"
+        !accepted_distant
+            .iter()
+            .any(|a| a.code == code_6mo && a.tier.is_vetted_holo()),
+        "Non-colocalized 6MO must NOT be vetted as ProstheticOrVettedMetal: {accepted_distant:?}"
     );
     let standalone_6mo = ResolvedLigandSite {
         code: code_6mo,
@@ -103,8 +106,8 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
     let mut sites_alone = [standalone_6mo];
     let (accepted_alone, _) = evaluate_resolved_sites(&mut sites_alone, &env);
     assert!(
-        accepted_alone.is_empty(),
-        "Standalone 6MO without pterin cofactor must be rejected: {accepted_alone:?}"
+        !accepted_alone.iter().any(|a| a.tier.is_vetted_holo()),
+        "Standalone 6MO without pterin cofactor must NOT be vetted as ProstheticOrVettedMetal: {accepted_alone:?}"
     );
 }
 
@@ -209,6 +212,7 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         glycan_core_sites: &[],
         glycan_core_presence: SugarChainPresence::NoGlycanCore,
         is_heteromeric_assembly1: false,
+        biotin_corroborated: false,
         census: None,
         ca_blocks: std::cell::OnceCell::new(),
     };
@@ -218,14 +222,30 @@ fn gap2_4_inhibitor_b22_excluded_from_metal_atom_contacts_and_cu_coassistance() 
         "SmallMoleculeLigandOrInhibitor B22 must NEVER enter organic co-assist list: {coassist_organic:?}"
     );
     assert!(
-        !accepted.iter().any(|a| a.code == cu),
-        "Crystal-soaked 1-donor CU must NOT be co-assisted by inhibitor B22: {accepted:?}"
+        accepted
+            .iter()
+            .any(|a| a.code == b22 && a.tier == CofactorEvidenceTier::SmallMoleculeOrInhibitor),
+        "Inhibitor B22 must surface transparently as SmallMoleculeOrInhibitor: {accepted:?}"
+    );
+    assert!(
+        accepted
+            .iter()
+            .any(|a| a.code == cu && a.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal),
+        "Crystal-soaked 1-donor CU must surface transparently as LowOccupancyOrUnvettedMetal (not vetted): {accepted:?}"
     );
     let mut out = ValidatedHoloCofactorResult::empty(seq.len());
     finalize_accepted_sites(&sites, &accepted, &env, &mut out);
     assert!(out.verified_cofactors.contains(&zn));
     assert!(!out.verified_cofactors.contains(&b22));
     assert!(!out.verified_cofactors.contains(&cu));
+    assert!(
+        out.verified_cofactor_spans
+            .iter()
+            .any(|o| o.code == b22 && o.tier == CofactorEvidenceTier::SmallMoleculeOrInhibitor)
+    );
+    assert!(out.verified_cofactor_spans.iter().any(|o| o.code == cu
+        && o.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+        && o.chemistry.donor_atom_count == 1));
     assert_eq!(
         out.vetted_primary_metal_atom_contacts.as_slice(),
         &[6, 7, 8],

@@ -1840,29 +1840,29 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Strictly reduced sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Bjellqvist pI/charge, all Cys titratable; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
-            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb info only, no SSBOND/PTM; Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB exact 100% ID (0 mismatches/gaps/ambig), >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
-            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Sec-6.",
-            "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
+            "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, mature GRAVY, Bjellqvist pI/charge; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 filter (0.07% artifact rate).",
+            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb, no SSBOND/PTM; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: exp PDB 100% ID, >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no refolding.",
+            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reconciles SPs via PVTOPO01 v3; WHERE has_signal_peptide scans Sec-6.",
+            "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
             "longest_idr": CAVEAT_LONGEST_IDR,
             "tm_helices": CAVEAT_TM_HELICES,
             "has_signal_peptide": CAVEAT_SIGNAL_PEPTIDE,
-            "precision_mode": "Default PRECISION QUANTIZED uses 8-bit SoA bins; PRECISION EXACT refines f32 boundaries."
+            "precision_mode": "PRECISION QUANTIZED uses 8-bit bins; PRECISION EXACT refines f32 bounds."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "3D BioLiP2 holo: 98.2% prec, 87.5% rec, F1=0.926 (drugs dropped). Apo Pfam-EB+PROSITE: 100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR (absence never rules out binding).",
-            "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a mAb viscosity classifier.",
+            "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal surface w/ facts (0 hints/Cys-shield); apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
+            "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 zero-aux VEP (Struct3dTowerV4 + EvoTowerV6 + C2 UnifiedMdi indels, 0% GEMME) + PVTOPO01 v3; requires explicit parent/cluster_id (unanchored abstains via EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, audit_scope=batch_fitness_only).",
+            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 (Struct3dTowerV4+EvoTowerV6+C2 UnifiedMdi indels) + PVTOPO01 v3; needs parent/cluster_id (else EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
-            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) is optional (no 'auto'); omitting skips host & emit_dna via skipped[]. Governs codon tables & canonical leaders only (PTMs/chaperones unmodeled)."
+            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional (no 'auto'); omitting skips host & emit_dna. Codons & leaders only."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage={homology,domains,structure_3d}; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation (n_out|n_in|indeterminate when tm_helices>0). effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
-            "intentionally_omitted": "No status/severity prose, continuum 3D electrostatics, drug ligands in cofactors[], opt-in @motifs, bare KR/RR (Furin on eukaryotic secretory synthetic linkers only), host-specific N-glyc, native SP taxonomy, missing-SP-in-secreted, compartment-hint prescriptions, AFDB-over-PDB erasure, or Assembly-1 oligomer guesses."
+            "coverage_and_effect": "evidence_coverage; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation. effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "intentionally_omitted": "No status/severity prose, 3D electrostatics, opt-in @motifs, bare KR/RR (Furin on euk secretory synthetic linkers only), host N-glyc, native SP tax, missing-SP-in-secreted, compartment-hint advice, AFDB-over-PDB erasure, or Assembly-1 guesses."
         }
     })
 }
@@ -2690,6 +2690,25 @@ mod tests {
             assert!(
                 omitted.contains(retired_note),
                 "scientific-accuracy guide intentionally_omitted must document '{retired_note}': {omitted}"
+            );
+        }
+        assert!(
+            !serialized.contains("(drugs dropped)"),
+            "scientific-accuracy guide must not contain retired '(drugs dropped)' claim"
+        );
+        let cof_note = guide["construct_audit_caveats"]["cofactors_3d_vs_apo"]
+            .as_str()
+            .expect("cofactors_3d_vs_apo");
+        for tier_str in [
+            "prosthetic_or_vetted_metal",
+            "catalytic_nucleotide_or_substrate",
+            "small_molecule_or_inhibitor",
+            "low_occupancy_or_unvetted_metal",
+            "family_or_sequence_prior",
+        ] {
+            assert!(
+                cof_note.contains(tier_str),
+                "scientific-accuracy guide must document tier '{tier_str}': {cof_note}"
             );
         }
     }

@@ -209,7 +209,7 @@ pub(crate) struct PrecomputedChainSpine {
         holo_propagate::VettedPrimaryMetalAtomContactsBuf,
     pub(super) direct_fes_cys_construct_indices: Vec<usize>,
     pub(super) verified_3d_cofactors: Vec<CofactorCode>,
-    pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::VerifiedHoloCofactor>,
+    pub(super) verified_3d_cofactor_spans: Vec<holo_propagate::ObservedHoloLigand>,
     pub(super) sibling_apo_corroboration: holo_propagate::SiblingApoCorroboration,
     pub(super) exp_pdb_cofactor_census: holo_propagate::ExpPdbCofactorCensusSummary,
     pub(super) has_shared_3d_co_complex: bool,
@@ -3216,7 +3216,7 @@ pub(crate) fn apply_pure_antibody_substrate_gate(
     structural_model.verified_3d_cofactor_spans.retain(|e| {
         e.code.classify_cofactor() != Some(CofactorClass::ReversibleCatalyticSubstrate)
     });
-    if !cofactors.iter().any(|c| c.verified_3d) {
+    if !cofactors.iter().any(|c| c.tier.is_vetted_holo()) {
         let mask_len = structural_model.cofactor_pocket_mask.as_bool_slice().len();
         structural_model.cofactor_pocket_mask =
             pvault_core::types::FrameMask::from_vec(vec![false; mask_len]);
@@ -3299,7 +3299,7 @@ pub(crate) fn strip_excised_cofactors_for_chain(
     if !changed {
         return false;
     }
-    if !cofactors.iter().any(|c| c.verified_3d) {
+    if !cofactors.iter().any(|c| c.tier.is_vetted_holo()) {
         let mask_len = structural_model.cofactor_pocket_mask.as_bool_slice().len();
         structural_model.cofactor_pocket_mask =
             pvault_core::types::FrameMask::from_vec(vec![false; mask_len]);

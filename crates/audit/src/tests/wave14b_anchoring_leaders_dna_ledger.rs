@@ -852,8 +852,8 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
         liab_obs.message
     );
 
-    // 4. `AuditObservationCode::ALL` cardinality locked at 45 (EXPOSED_FREE_CYSTEINE_3D retired in Wave 15A) and every code maps into ledger.
-    assert_eq!(AuditObservationCode::ALL.len(), 45);
+    // 4. `AuditObservationCode::ALL` cardinality locked at 46 (+LIGAND_CONTACT_DISRUPTED) and every code maps into ledger.
+    assert_eq!(AuditObservationCode::ALL.len(), 46);
     assert_eq!(
         crate::audit_ledger::observation_ledger_modality(
             AuditObservationCode::InternalWhitespaceStripped

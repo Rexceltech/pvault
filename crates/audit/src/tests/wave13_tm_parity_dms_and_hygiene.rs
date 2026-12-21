@@ -217,6 +217,7 @@ proptest! {
         let state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
             has_annotations,
             has_excised_active_sites: has_excised,
+            has_ligand_contact_disruptions: false,
             holo_overlap,
             exp_pdb_authority,
         });
@@ -456,6 +457,7 @@ fn wave13_a3_and_a4_holo_overlap_multimer_host_parity_and_a12_edge_cases() {
     let state_hsa = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
         has_annotations: false,
         has_excised_active_sites: false,
+        has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::OverlappingVettedOut,
         exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
     });

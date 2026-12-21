@@ -763,6 +763,15 @@ fn canary_rw7_pv3dcof2_cah2_separate_spans_and_abl1_crystal_salt() {
         ConstructSpan1::from_raw_1based(21, 31),
         "RW-7: CAH2 ZN binding_span must stay 21..=31 isolated from B22"
     );
+    let b22 = rep_cah2.chains[0]
+        .cofactors
+        .iter()
+        .find(|c| c.label == "B22")
+        .expect("RW-7: B22 inhibitor must surface transparently as SmallMoleculeOrInhibitor");
+    assert_eq!(
+        b22.tier,
+        pvault_audit::CofactorEvidenceTier::SmallMoleculeOrInhibitor
+    );
     assert!(check_report_coherence(&rep_cah2).is_empty());
 
     let rep_abl1 = svc
@@ -772,10 +781,22 @@ fn canary_rw7_pv3dcof2_cah2_separate_spans_and_abl1_crystal_salt() {
         !rep_abl1.chains[0]
             .cofactors
             .iter()
-            .any(|c| c.label.contains("Zn") || c.label.contains("ZN")),
-        "RW-7: 1-donor crystal-salt ZN on ABL1 must be rejected: {:?}",
+            .any(|c| (c.label.contains("Zn") || c.label.contains("ZN"))
+                && c.tier.is_biological_cofactor()),
+        "RW-7: 1-donor crystal-salt ZN on ABL1 must not be admitted as biological cofactor: {:?}",
         rep_abl1.chains[0].cofactors
     );
+    let abl1_salt = rep_abl1.chains[0]
+        .cofactors
+        .iter()
+        .find(|c| c.label == "ZN")
+        .expect("RW-7: 1-donor crystal-salt ZN on ABL1 must surface transparently");
+    assert_eq!(
+        abl1_salt.tier,
+        pvault_audit::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+    );
+    assert_eq!(abl1_salt.donor_count, Some(1));
+    assert!(!rep_abl1.has_observation_code(AuditObservationCode::CofactorSupplementationHint));
     assert!(check_report_coherence(&rep_abl1).is_empty());
 }
 

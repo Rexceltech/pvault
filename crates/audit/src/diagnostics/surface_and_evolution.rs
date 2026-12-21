@@ -721,51 +721,88 @@ fn append_excised_metal_or_catalytic_site_conflict(
     if entries.is_empty() {
         return;
     }
-    let mut spans: Vec<ConstructSpan1> = Vec::new();
-    for entry in entries {
-        spans.extend_from_slice(&entry.spans);
+    let hard_entries: Vec<&_> = entries
+        .iter()
+        .filter(|e| e.kind.is_hard_excision_conflict())
+        .collect();
+    if !hard_entries.is_empty() {
+        let mut spans: Vec<ConstructSpan1> = Vec::new();
+        for entry in &hard_entries {
+            spans.extend_from_slice(&entry.spans);
+        }
+        let preview = format_capped_preview(&hard_entries, 4, |buf, entry| match entry.kind {
+            ExcisedActiveSiteKind::HoloMetalSite => {
+                let _ = write!(
+                    buf,
+                    "{} metal site in {} ({}/{} template donors retained)",
+                    entry.site_label,
+                    entry.template_accession,
+                    entry.retained_donors,
+                    entry.total_donors
+                );
+            }
+            ExcisedActiveSiteKind::HoloProstheticCofactor => {
+                let _ = write!(
+                    buf,
+                    "{} prosthetic cofactor pocket in {} ({}/{} pocket contacts retained)",
+                    entry.site_label,
+                    entry.template_accession,
+                    entry.retained_donors,
+                    entry.total_donors
+                );
+            }
+            ExcisedActiveSiteKind::CatalyticMotif => {
+                let _ = write!(
+                    buf,
+                    "catalytic motif {} in {} ({}/{} residues retained)",
+                    entry.site_label,
+                    entry.template_accession,
+                    entry.retained_donors,
+                    entry.total_donors
+                );
+            }
+            ExcisedActiveSiteKind::CatalyticLigandContact => {}
+        });
+        out.emit_conflict(AuditConflictDto::for_chain(
+            chain.chain_id,
+            spans,
+            AuditConflictCode::ExcisedMetalOrCatalyticSite,
+            format!(
+                "{} 3D-verified metal-coordinating or catalytic active site(s) disrupted/excised relative to the matched experimental template ({preview}); active-site loss abolishes native metal binding or catalysis.",
+                hard_entries.len(),
+            ),
+        ));
     }
-    let preview = format_capped_preview(entries, 4, |buf, entry| match entry.kind {
-        ExcisedActiveSiteKind::HoloMetalSite => {
+
+    let ligand_entries: Vec<&_> = entries
+        .iter()
+        .filter(|e| e.kind.is_ligand_contact_disruption())
+        .collect();
+    if !ligand_entries.is_empty() {
+        let mut spans: Vec<ConstructSpan1> = Vec::new();
+        for entry in &ligand_entries {
+            spans.extend_from_slice(&entry.spans);
+        }
+        let preview = format_capped_preview(&ligand_entries, 4, |buf, entry| {
             let _ = write!(
                 buf,
-                "{} metal site in {} ({}/{} template donors retained)",
+                "{} ligand pocket in {} ({}/{} template contacts retained)",
                 entry.site_label,
                 entry.template_accession,
                 entry.retained_donors,
                 entry.total_donors
             );
-        }
-        ExcisedActiveSiteKind::HoloProstheticCofactor => {
-            let _ = write!(
-                buf,
-                "{} prosthetic cofactor pocket in {} ({}/{} pocket contacts retained)",
-                entry.site_label,
-                entry.template_accession,
-                entry.retained_donors,
-                entry.total_donors
-            );
-        }
-        ExcisedActiveSiteKind::CatalyticMotif => {
-            let _ = write!(
-                buf,
-                "catalytic motif {} in {} ({}/{} residues retained)",
-                entry.site_label,
-                entry.template_accession,
-                entry.retained_donors,
-                entry.total_donors
-            );
-        }
-    });
-    out.emit_conflict(AuditConflictDto::for_chain(
-        chain.chain_id,
-        spans,
-        AuditConflictCode::ExcisedMetalOrCatalyticSite,
-        format!(
-            "{} 3D-verified metal-coordinating or catalytic active site(s) disrupted/excised relative to the matched experimental template ({preview}); active-site loss abolishes native metal binding or catalysis.",
-            entries.len(),
-        ),
-    ));
+        });
+        out.emit_observation(AuditObservationDto::for_chain(
+            chain.chain_id,
+            spans,
+            AuditObservationCode::LigandContactDisrupted,
+            format!(
+                "{} primary-template catalytic ligand/nucleotide contact site(s) mutated or truncated relative to the matched experimental template ({preview}).",
+                ligand_entries.len(),
+            ),
+        ));
+    }
 }
 
 fn append_chain_3d_surface_diagnostics(

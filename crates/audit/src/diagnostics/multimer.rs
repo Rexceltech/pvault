@@ -171,6 +171,9 @@ fn partition_cofactor_buckets(
 
     let mut b = ClassifiedCofactorBuckets::default();
     for ann in all_annotations {
+        if !ann.tier.is_biological_cofactor() {
+            continue;
+        }
         match ann.cofactor_class {
             CofactorClass::ProstheticMetalOrRedox => {
                 if ann.is_actionable_o2_labile_fes() {
@@ -223,11 +226,12 @@ fn emit_cofactor_bucket_observation(spec: CofactorBucketEmitSpec, sink: &mut Dia
 }
 
 /// Closed 1-byte per-chain cofactor audit state replacing complex-wide bool-OR flattening
-/// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`).
+/// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`, `INV-C6`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ChainCofactorAuditState {
-    /// Chain carries `>= 1` emitted cofactor annotation.
+    /// Chain carries `>= 1` emitted biological cofactor/substrate annotation
+    /// (`tier.is_biological_cofactor()`).
     Annotated = 1,
     /// Chain carries `>= 1` excised metal, prosthetic, or catalytic active-site conflict; never
     /// emits `COFACTOR_CHECK_SKIPPED` or claims apo compatibility alongside an active-site loss.
@@ -236,12 +240,16 @@ pub(crate) enum ChainCofactorAuditState {
     /// not overlap the modeled construct region (never mislabeled as an unoccupied apo crystal).
     TruncatedHoloTemplate = 3,
     /// High-resolution unoccupied experimental apo crystal (`<= 3.00 Å`, directly on primary or
-    /// corroborated by an unoccupied high-res sibling PDB entry) showed no bound cofactor
+    /// corroborated by an unoccupied high-res sibling PDB entry) observed 0 biological cofactors
     /// (`partial`: transient/weak reversible substrates cannot be ruled out).
     ExperimentalHighResApo = 4,
     /// No high-resolution unoccupied experimental apo template was available (`not_evaluated`).
     #[default]
     UnverifiedOrPredicted = 5,
+    /// Chain emitted `LIGAND_CONTACT_DISRUPTED` on a primary-template catalytic ligand/nucleotide
+    /// or `MG` pocket; suppresses contradictory `COFACTOR_CHECK_SKIPPED` so
+    /// `audit_checks.cofactors_and_metals` resolves cleanly to `Observation` (`INV-C6`).
+    LigandContactDisrupted = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<ChainCofactorAuditState>() == 1);
@@ -252,6 +260,7 @@ const _: () = assert!(core::mem::size_of::<Option<ChainCofactorAuditState>>() ==
 pub(crate) struct ChainCofactorEvidenceInput {
     pub(crate) has_annotations: bool,
     pub(crate) has_excised_active_sites: bool,
+    pub(crate) has_ligand_contact_disruptions: bool,
     pub(crate) holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
     pub(crate) exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
 }
@@ -264,6 +273,8 @@ impl ChainCofactorAuditState {
             Self::Annotated
         } else if inp.has_excised_active_sites {
             Self::ExcisedActiveSiteConflict
+        } else if inp.has_ligand_contact_disruptions {
+            Self::LigandContactDisrupted
         } else if matches!(
             inp.holo_overlap,
             crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated
@@ -286,15 +297,17 @@ impl ChainCofactorAuditState {
     #[must_use]
     const fn skipped_reason(self) -> Option<&'static str> {
         match self {
-            Self::Annotated | Self::ExcisedActiveSiteConflict => None,
+            Self::Annotated | Self::ExcisedActiveSiteConflict | Self::LigandContactDisrupted => {
+                None
+            }
             Self::TruncatedHoloTemplate => Some(
                 "Experimental holo template contains BioLiP2-filtered cofactor/metal ligand(s) that did not overlap the modeled construct region; apo compatibility cannot be asserted and cofactor requirements were not evaluated.",
             ),
             Self::ExperimentalHighResApo => Some(
-                "Experimental high-resolution apo crystal template (<= 3.00 Å, unoccupied pocket) showed no BioLiP2-filtered bound cofactor or metal and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",
+                "Experimental high-resolution apo crystal template (<= 3.00 Å) observed 0 BioLiP2-filtered biological cofactors or vetted metals and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",
             ),
             Self::UnverifiedOrPredicted => Some(
-                "No BioLiP2-filtered 3D holo ligand or sequence/UniProt metal/cofactor motif detected and no high-resolution unoccupied experimental apo crystal was available; cofactor and metal requirements were not evaluated.",
+                "No experimental holo PDB template (AFDB/predicted or no 3D structure) and no sequence/Pfam cofactor motif detected; cofactor and metal requirements were not evaluated.",
             ),
         }
     }
@@ -302,18 +315,21 @@ impl ChainCofactorAuditState {
 
 /// Emits complex cofactor supplementation / buffer-stability / substrate / Fe-S / skipped
 /// diagnostics from aggregated complex [`CofactorAnnotationDto`] records and per-chain
-/// [`ChainCofactorAuditState`] entries into `sink` (`INV-W12-COFACTOR-SSOT-1`).
+/// [`ChainCofactorAuditState`] entries into `sink` (`INV-W12-COFACTOR-SSOT-1`, `INV-C6`).
 pub(crate) fn emit_complex_cofactor_diagnostics(
     all_annotations: &[CofactorAnnotationDto],
     chain_states: &[(u32, ChainCofactorAuditState)],
     sink: &mut DiagnosticSink,
 ) {
-    if !all_annotations.is_empty() {
+    let has_biological = all_annotations
+        .iter()
+        .any(|c| c.tier.is_biological_cofactor());
+    if has_biological {
         emit_classified_cofactor_diagnostics(all_annotations, sink);
     }
     match chain_states {
         [] => {
-            if all_annotations.is_empty()
+            if !has_biological
                 && let Some(reason) =
                     ChainCofactorAuditState::UnverifiedOrPredicted.skipped_reason()
             {
@@ -321,9 +337,7 @@ pub(crate) fn emit_complex_cofactor_diagnostics(
             }
         }
         [(_cid, state)] => {
-            if all_annotations.is_empty()
-                && let Some(reason) = state.skipped_reason()
-            {
+            if !has_biological && let Some(reason) = state.skipped_reason() {
                 sink.emit_skipped_complex(AuditSkippedCode::CofactorCheckSkipped, reason);
             }
         }

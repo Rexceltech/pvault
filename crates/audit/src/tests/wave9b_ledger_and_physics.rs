@@ -102,7 +102,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     assert!(
         unver_skips[0]
             .reason
-            .contains("no high-resolution unoccupied experimental apo crystal"),
+            .contains("No experimental holo PDB template"),
         "UnverifiedOrPredicted must use distinct unverified wording: {}",
         unver_skips[0].reason
     );

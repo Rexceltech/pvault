@@ -23,7 +23,7 @@ use crate::diagnostics::{
 use crate::dna::{ChainDnaReportDto, ConstructDnaReportDto};
 use crate::dto::{
     AuditConflictDto, AuditObservationDto, ChainViabilityDto, CofactorAnnotationDto,
-    CofactorProvenance, ConstructAuditReportDto, FeSLigationSupport,
+    CofactorProvenance, ConstructAuditReportDto,
 };
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::{ExpPdbCoverageAuthority, PocketOccupancyAuthority};
@@ -116,6 +116,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     let state_trunc_holo = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
         has_annotations: false,
         has_excised_active_sites: false,
+        has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
     });
@@ -129,6 +130,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     let state_excised = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
         has_annotations: false,
         has_excised_active_sites: true,
+        has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
     });
@@ -140,17 +142,18 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     // 4. Heteromultimer CAII (Chain 1: ZN annotated) + LYZ (Chain 2: unoccupied high-res apo)
     //    MUST preserve Chain 2's chain-scoped COFACTOR_CHECK_SKIPPED even though Chain 1 has ZN.
     let zn_ann = CofactorAnnotationDto {
-        label: "ZN".to_owned(),
-        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
         binding_span: Some(cspan(94, 119)),
         chain_ids: vec![1],
         pdb_holo_occupancy: Some(PdbHoloOccupancy {
             holo_entries: 10,
             total_entries: 10,
         }),
-        fe_s_ligation_support: FeSLigationSupport::default(),
+        ..CofactorAnnotationDto::new(
+            "ZN",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::PdbHolo,
+            true,
+        )
     };
     let mut sink = DiagnosticSink::default();
     emit_complex_cofactor_diagnostics(

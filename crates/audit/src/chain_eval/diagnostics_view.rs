@@ -583,14 +583,17 @@ fn classify_severe_globular_truncation(
 fn resolve_chain_cofactor_audit_state(
     parts: &ChainViabilityBuildParts<'_>,
 ) -> crate::diagnostics::multimer::ChainCofactorAuditState {
+    let excised = &parts.stage3.structural_model.excised_active_sites;
     crate::diagnostics::multimer::ChainCofactorAuditState::from_evidence(
         crate::diagnostics::multimer::ChainCofactorEvidenceInput {
-            has_annotations: !parts.cofactors.is_empty(),
-            has_excised_active_sites: !parts
-                .stage3
-                .structural_model
-                .excised_active_sites
-                .is_empty(),
+            has_annotations: parts
+                .cofactors
+                .iter()
+                .any(|c| c.tier.is_biological_cofactor()),
+            has_excised_active_sites: excised.iter().any(|e| e.kind.is_hard_excision_conflict()),
+            has_ligand_contact_disruptions: excised
+                .iter()
+                .any(|e| e.kind.is_ligand_contact_disruption()),
             holo_overlap: parts.stage3.structural_model.evidence.holo_overlap,
             exp_pdb_authority: parts.stage3.structural_model.evidence.exp_pdb_authority,
         },
@@ -686,11 +689,12 @@ fn build_chain_evaluated_summary(
             .evidence
             .ambiguous_cryoem_disulfide_cys_count,
     );
-    let has_excised_active_sites = !parts
+    let has_excised_active_sites = parts
         .stage3
         .structural_model
         .excised_active_sites
-        .is_empty();
+        .iter()
+        .any(|e| e.kind.is_hard_excision_conflict());
     let cofactor_audit_state = resolve_chain_cofactor_audit_state(parts);
     let severe_globular_truncation = classify_severe_globular_truncation(parts, surf);
     let novelty_reconcile = build_chain_novelty_reconcile_state(parts, surf);

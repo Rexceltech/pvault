@@ -440,12 +440,15 @@ fn item2_low_res_cryoem_sibling_zn_consensus_promotes_holo_and_protects_cys() {
             .any(|cf| cf.label.contains("ZN") || cf.label.contains("Zn")),
         "unpinned_4hje must retain physiological ZN cofactor"
     );
-    assert!(
-        !unpinned_rep.chains[0]
-            .cofactors
-            .iter()
-            .any(|cf| cf.label.contains("B22")),
-        "unpinned_4hje must not leak inhibitor B22 into cofactors"
+    let b22 = unpinned_rep.chains[0]
+        .cofactors
+        .iter()
+        .find(|cf| cf.label == "B22")
+        .expect("unpinned_4hje must surface primary inhibitor B22 transparently");
+    assert_eq!(
+        b22.tier,
+        pvault_audit::CofactorEvidenceTier::SmallMoleculeOrInhibitor,
+        "unpinned_4hje B22 must be SmallMoleculeOrInhibitor (never biological)"
     );
 }
 

@@ -446,18 +446,37 @@ fn pv3dcof2_cah2_separates_zn_and_b22_binding_spans_and_rejects_abl1_crystal_sal
         .iter()
         .find(|c| c.label == "ZN")
         .expect("ZN");
-    assert!(
-        !rep.chains[0].cofactors.iter().any(|c| c.label == "B22"),
-        "SmallMoleculeLigandOrInhibitor B22 must be dropped at source"
-    );
+    assert_eq!(zn.tier, CofactorEvidenceTier::ProstheticOrVettedMetal);
+    assert!(zn.in_primary_template);
+    assert_eq!(zn.donor_count, Some(3));
+    let b22 = rep.chains[0]
+        .cofactors
+        .iter()
+        .find(|c| c.label == "B22")
+        .expect("SmallMoleculeOrInhibitor B22 must surface transparently in unified cofactors[]");
+    assert_eq!(b22.tier, CofactorEvidenceTier::SmallMoleculeOrInhibitor);
+    assert!(b22.in_primary_template);
+    assert!(b22.verified_3d);
     assert_eq!(zn.binding_span, Some(cspan(21, 31)));
 
     let salt_ligs = vec![mk_lig_contact(b"ZN", (2, 0, 1), 24, 0, vec![20, 24, 30])];
     let svc_salt = build_service_with_pv3dcof2(&sto, vec![(chain, salt_ligs)]);
     let rep_salt = audit_fasta(&svc_salt, &format!(">ABL1_SALT\n{seq}"));
+    let salt_zn = rep_salt.chains[0]
+        .cofactors
+        .iter()
+        .find(|c| c.label == "ZN")
+        .expect(
+            "Unvetted crystal-salt ZN must surface transparently as LowOccupancyOrUnvettedMetal",
+        );
+    assert_eq!(
+        salt_zn.tier,
+        CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+    );
+    assert_eq!(salt_zn.donor_count, Some(2));
     assert!(
-        !rep_salt.chains[0].cofactors.iter().any(|c| c.label == "ZN"),
-        "salt ZN rejected"
+        !rep_salt.has_observation_code(AuditObservationCode::CofactorSupplementationHint),
+        "LowOccupancyOrUnvettedMetal salt ZN must never emit COFACTOR_SUPPLEMENTATION_HINT"
     );
 }
 
@@ -2027,7 +2046,14 @@ fn pr3_holo_pdb100_propagation_vs_pseudoenzyme_abstention_and_apo_skip() {
     );
 
     let rep_p = audit_fasta(&svc, &format!(">PSEUDO\n{pseudo_str}"));
-    assert!(rep_p.cofactors.is_empty());
+    assert!(
+        !rep_p
+            .cofactors
+            .iter()
+            .any(|c| c.tier.is_biological_cofactor()),
+        "pseudoenzyme must have zero biological cofactors, got: {:?}",
+        rep_p.cofactors
+    );
     let pd = rep_p.all_diagnostics();
     // A1 (`INV-W9B-1`): mutated catalytic metal site fires EXCISED_METAL_OR_CATALYTIC_SITE and
     // suppresses contradictory COFACTOR_CHECK_SKIPPED.
@@ -2362,23 +2388,26 @@ fn req3_small_molecule_ligand_routing_motif1d_provenance_and_pocket_mask() {
     let sub = find_code(&otsa_d, AuditObservationCode::CofactorSubstrateNote).expect("UDP note");
     assert!(sub.message.contains("UDP") && !sub.message.contains("VDO"));
 
-    // INV-AUDIT-RETIRE-LIGAND-NOTE-2: unclassified small-molecule ligands stay in `cofactors[]`
-    // (preserving 3D pocket protection) without emitting an issue or false COFACTOR_CHECK_SKIPPED.
+    // INV-C6: small-molecule-only ligand surfaces transparently in `cofactors[]` with zero
+    // supplementation/substrate observations while honestly emitting COFACTOR_CHECK_SKIPPED
+    // because no biological cofactor was evaluated.
     let (inh_cofs, inh_d) = collect(&[vec![mk(
         "STI",
         Cls::SmallMoleculeLigandOrInhibitor,
         Prov::PdbHolo,
         true,
     )]]);
-    assert!(
-        inh_cofs
-            .iter()
-            .any(|c| c.label == "STI" && c.cofactor_class == Cls::SmallMoleculeLigandOrInhibitor)
+    assert!(inh_cofs.iter().any(|c| {
+        c.label == "STI"
+            && c.cofactor_class == Cls::SmallMoleculeLigandOrInhibitor
+            && c.tier == CofactorEvidenceTier::SmallMoleculeOrInhibitor
+    }));
+    assert_eq!(
+        inh_d.len(),
+        1,
+        "Small-molecule-only ligand must emit zero conflict/observation hints and only honest COFACTOR_CHECK_SKIPPED: {inh_d:?}"
     );
-    assert!(
-        inh_d.is_empty(),
-        "Small-molecule-only ligand must emit zero issues and zero false skipped: {inh_d:?}"
-    );
+    assert_has_code(&inh_d, AuditSkippedCode::CofactorCheckSkipped, "sti");
 
     let (_, leak_d) = collect(&[
         vec![mk(
@@ -2606,12 +2635,15 @@ fn cmm3_stage1_gsh_guard_cassette_invariance_and_predicted_sp() {
         format!(">Q9TEST\n{cargo_str}"),
         format!(">Q9TEST_TAG\nMHHHHHHSSGENLYFQG{cargo_str}"),
     ] {
+        let rep = audit_fasta(&svc, &fasta);
         assert!(
-            !audit_fasta(&svc, &fasta)
-                .cofactors
+            !rep.cofactors
                 .iter()
-                .any(|c| c.label == "GSH")
+                .any(|c| c.label == "GSH" && c.tier.is_biological_cofactor()),
+            "Secreted SP GSH must not be admitted as biological cofactor: {:?}",
+            rep.cofactors
         );
+        assert!(!rep.has_observation_code(AuditObservationCode::CofactorSubstrateNote));
     }
 }
 
@@ -2685,7 +2717,16 @@ fn rw3_3cys_4fe4s_recovery_cys_masking_and_4cys_strictness() {
             .any(|c| c.label == "SF4" && c.verified_3d)
     );
     assert!(rep_3.has_observation_code(AuditObservationCode::FeSClusterO2LabileWarn));
-    assert!(!run_sf4(4).cofactors.iter().any(|c| c.label == "SF4"));
+    let rep_4 = run_sf4(4);
+    assert!(
+        !rep_4
+            .cofactors
+            .iter()
+            .any(|c| c.label == "SF4" && c.tier.is_biological_cofactor()),
+        "4-Cys SF4 with mutated Cys35 must not be admitted as biological cofactor: {:?}",
+        rep_4.cofactors
+    );
+    assert!(!rep_4.has_observation_code(AuditObservationCode::FeSClusterO2LabileWarn));
 }
 
 // --- Domain Biology Rules (Ig Class, TM Burial, Flavoprotein CxxxxC, Antibody Gate) & Surface/Patch Rescue ---
@@ -3235,7 +3276,9 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
         cofactor_pocket_mask: FrameMask::from_vec(vec![true; 20]),
         ..ChainStructuralModel::default()
     };
-    assert!(!apply_pure_antibody_substrate_gate(
+    // INV-C4: stripping ATP leaves only SmallMoleculeOrInhibitor VDO (not vetted holo), so
+    // `apply_pure_antibody_substrate_gate` retains VDO transparently while clearing the pocket mask.
+    assert!(apply_pure_antibody_substrate_gate(
         ab_bio,
         0,
         pure_ig,
@@ -3248,7 +3291,7 @@ fn pr4_req4_pure_antibody_substrate_gate_ssot_and_chimera_negative_controls() {
             .cofactor_pocket_mask
             .as_bool_slice()
             .iter()
-            .any(|&b| b)
+            .all(|&b| !b)
     );
 
     let mut cofs_rtk = vec![atp_ann];

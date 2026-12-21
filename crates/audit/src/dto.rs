@@ -10,8 +10,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    ClusterId, CofactorClass, ConstructPos1, ConstructSpan1, P3dChainId, Residue, SeqId,
-    StructureSource,
+    ClusterId, CofactorClass, CofactorCode, ConstructPos1, ConstructSpan1, LIGAND_MIN_DIST_UNKNOWN,
+    P3dChainId, RawLigandChemistryDesc, Residue, SeqId, StructureSource,
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{
@@ -620,6 +620,130 @@ impl CofactorProvenance {
     }
 }
 
+/// Closed 1-byte transparent factual evidence tier for [`CofactorAnnotationDto`]
+/// (`INV-C2`..`INV-C6`, `size_of == 1`, `size_of::<Option<Self>>() == 1`).
+///
+/// Replaces opaque silent-censoring adjudication with transparent factual classification of every
+/// non-solvent/non-buffer `BioLiP2` PDB ligand and sequence/family prior:
+/// - [`Self::ProstheticOrVettedMetal`]: vetted experimental holo prosthetic redox/covalent cofactors
+///   and coordination/consensus-vetted physiological metals (drives supplementation/buffer hints,
+///   Cys-Sγ shielding, active-site excision conflicts, and positive `uniprot_apo_cofactor` scoring).
+/// - [`Self::CatalyticNucleotideOrSubstrate`]: experimental holo biological nucleotides, coenzymes,
+///   and endogenous substrates (`GTP`, `GDP`, `DGP`, `ATP`, `ADP`, `IMP`, `NAD`, `SAM`, `COA`, etc.).
+/// - [`Self::SmallMoleculeOrInhibitor`]: exogenous synthetic drugs, probes, or inhibitors observed in
+///   primary experimental PDBs (surfaced transparently; zero supplementation hints or oracle FP).
+/// - [`Self::LowOccupancyOrUnvettedMetal`]: crystallographic metal salts or low-occupancy carrier/
+///   additive soaks observed in primary experimental PDBs (surfaced transparently with occupancy &
+///   donor stats; zero supplementation hints, Cys shielding, or oracle FP).
+/// - [`Self::FamilyOrSequencePrior`]: Pfam-EB / curated 1D motif / apo `Geometry3d` priors when no
+///   experimental holo PDB confirms the ligand (`verified_3d == false`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CofactorEvidenceTier {
+    ProstheticOrVettedMetal = 1,
+    CatalyticNucleotideOrSubstrate = 2,
+    SmallMoleculeOrInhibitor = 3,
+    LowOccupancyOrUnvettedMetal = 4,
+    FamilyOrSequencePrior = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<CofactorEvidenceTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CofactorEvidenceTier>>() == 1);
+
+impl CofactorEvidenceTier {
+    /// Returns the canonical lowercase `snake_case` wire string for this evidence tier.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProstheticOrVettedMetal => "prosthetic_or_vetted_metal",
+            Self::CatalyticNucleotideOrSubstrate => "catalytic_nucleotide_or_substrate",
+            Self::SmallMoleculeOrInhibitor => "small_molecule_or_inhibitor",
+            Self::LowOccupancyOrUnvettedMetal => "low_occupancy_or_unvetted_metal",
+            Self::FamilyOrSequencePrior => "family_or_sequence_prior",
+        }
+    }
+
+    /// Single-source biological cofactor/substrate predicate (`INV-C4`, `INV-C6`,
+    /// `INV-SCI-EXTERNAL-ORACLE-1`): strictly `true` for high-confidence biological tiers
+    /// (`ProstheticOrVettedMetal`, `CatalyticNucleotideOrSubstrate`, `FamilyOrSequencePrior`) and
+    /// `false` for transparent non-biological ligands (`SmallMoleculeOrInhibitor`,
+    /// `LowOccupancyOrUnvettedMetal`).
+    #[inline]
+    #[must_use]
+    pub const fn is_biological_cofactor(self) -> bool {
+        matches!(
+            self,
+            Self::ProstheticOrVettedMetal
+                | Self::CatalyticNucleotideOrSubstrate
+                | Self::FamilyOrSequencePrior
+        )
+    }
+
+    /// Single-source vetted experimental holo predicate (`INV-C2`, `INV-C4`): strictly `true` for
+    /// `ProstheticOrVettedMetal | CatalyticNucleotideOrSubstrate` backing `cofactor_pocket_mask`,
+    /// `PerResidue3dSiteTrack`, `ApoPredictedCofactorAuthority`, and Stage-3 sibling propagation.
+    #[inline]
+    #[must_use]
+    pub const fn is_vetted_holo(self) -> bool {
+        matches!(
+            self,
+            Self::ProstheticOrVettedMetal | Self::CatalyticNucleotideOrSubstrate
+        )
+    }
+
+    /// Strictly `true` for high-confidence prosthetic cofactors and vetted physiological metals.
+    #[inline]
+    #[must_use]
+    pub const fn is_prosthetic_or_vetted_metal(self) -> bool {
+        matches!(self, Self::ProstheticOrVettedMetal)
+    }
+
+    /// Strict dominance rank for the `INV-C5` tier-isolated merge semilattice.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn dominance_rank(self) -> u8 {
+        match self {
+            Self::ProstheticOrVettedMetal => 4,
+            Self::CatalyticNucleotideOrSubstrate => 3,
+            Self::FamilyOrSequencePrior => 2,
+            Self::LowOccupancyOrUnvettedMetal => 1,
+            Self::SmallMoleculeOrInhibitor => 0,
+        }
+    }
+
+    /// Derives the canonical default tier from `(label, cofactor_class, provenance)` for
+    /// constructors and unit-test helpers.
+    #[must_use]
+    pub fn default_for(
+        label: &str,
+        cofactor_class: CofactorClass,
+        provenance: CofactorProvenance,
+    ) -> Self {
+        if provenance != CofactorProvenance::PdbHolo {
+            return Self::FamilyOrSequencePrior;
+        }
+        match cofactor_class {
+            CofactorClass::ProstheticMetalOrRedox => Self::ProstheticOrVettedMetal,
+            CofactorClass::FoldingEssentialLigand => {
+                if CofactorCode::from_ascii_trimmed(label)
+                    .is_some_and(|c| !c.is_alkaline_earth_cation())
+                {
+                    Self::CatalyticNucleotideOrSubstrate
+                } else {
+                    Self::ProstheticOrVettedMetal
+                }
+            }
+            CofactorClass::ReversibleCatalyticSubstrate => Self::CatalyticNucleotideOrSubstrate,
+            CofactorClass::SmallMoleculeLigandOrInhibitor => Self::SmallMoleculeOrInhibitor,
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(CofactorEvidenceTier);
+
 /// Closed 1-byte internal evidence tag distinguishing verified/motif-supported iron-sulfur
 /// annotations from bare `.pdom` Pfam superfamily priors (`AUDIT-KI-09`,
 /// `INV-KI09-FES-LIGATION-GATE-1`). Never serialized on wire.
@@ -653,14 +777,40 @@ impl FeSLigationSupport {
     }
 }
 
-/// Structured biological cofactor annotation synced across all 4 surfaces (CLI, MCP, Python SDK, REST/Web).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Unified factual biological cofactor and observed PDB ligand annotation synced across all 4
+/// surfaces (CLI, MCP, Python SDK, REST/Web; `INV-C2`..`INV-C6`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CofactorAnnotationDto {
     pub label: String,
     pub cofactor_class: CofactorClass,
+    pub tier: CofactorEvidenceTier,
     pub provenance: CofactorProvenance,
     pub verified_3d: bool,
+    /// `true` iff directly observed on the primary matched experimental PDB template.
+    #[serde(
+        default,
+        skip_serializing_if = "pvault_core::wire::serde_skip::is_false"
+    )]
+    pub in_primary_template: bool,
+    /// Compact experimental PDB occupancy ratio `"k/N"` across same-accession PDBs when available
+    /// (`1 <= k <= N`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdb_occupancy: Option<String>,
+    /// Coordinating protein heavy donor atom count from `PV3DCOF2` `RawLigandChemistryDesc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_count: Option<u8>,
+    /// Coordinating Cys `SG` donor residue count from `PV3DCOF2` `RawLigandChemistryDesc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cys_donors: Option<u8>,
+    /// Minimum protein-to-ligand heavy-atom distance in Å (`0.1 Å` resolution, serialized cleanly
+    /// to 1 decimal place per `INV-W9C-WIRE-HYGIENE-3`) from `PV3DCOF2`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_f32_1dp"
+    )]
+    pub min_dist_a: Option<f32>,
     /// Expressed-construct 1-based residue span of the coordinating pocket when localized in 3D
     /// (`PdbHolo` / `Geometry3d`) on per-chain [`ChainViabilityDto::cofactors`]; strictly omitted
     /// (`None`) on complex-level [`ConstructAuditReportDto::cofactors`] (`P1-5`).
@@ -671,10 +821,15 @@ pub struct CofactorAnnotationDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chain_ids: Vec<u32>,
     /// Verbatim experimental PDB holo occupancy `(holo_entries, total_entries)` (`k / N`) across
-    /// mapped homologous experimental PDB entries (never serialized on wire; surfaced in prose).
+    /// mapped homologous experimental PDB entries for exact integer merges and prose formatting.
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     pub(crate) pdb_holo_occupancy: Option<crate::chain_eval::holo_propagate::PdbHoloOccupancy>,
+    /// Atomic `PV3DCOF2` heavy-atom chemistry carrier (`INV-C5` semilattice SSOT; never serialized
+    /// directly — projected into `donor_count`, `cys_donors`, `min_dist_a`).
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) chemistry: RawLigandChemistryDesc,
     /// Internal 1-byte Fe-S ligation support carrier (`AUDIT-KI-09`; never serialized on wire).
     #[serde(skip)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -682,8 +837,8 @@ pub struct CofactorAnnotationDto {
 }
 
 impl CofactorAnnotationDto {
-    /// Constructs a [`CofactorAnnotationDto`] with empty `binding_span`, empty `chain_ids`, and
-    /// no internal posterior or occupancy carriers.
+    /// Constructs a [`CofactorAnnotationDto`] with canonical default [`CofactorEvidenceTier`],
+    /// empty `binding_span`, empty `chain_ids`, and unknown/absent `PV3DCOF2` chemistry/occupancy.
     #[must_use]
     pub fn new(
         label: impl Into<String>,
@@ -691,24 +846,52 @@ impl CofactorAnnotationDto {
         provenance: CofactorProvenance,
         verified_3d: bool,
     ) -> Self {
+        let label = label.into();
+        let tier = CofactorEvidenceTier::default_for(&label, cofactor_class, provenance);
         Self {
-            label: label.into(),
+            label,
             cofactor_class,
+            tier,
             provenance,
             verified_3d,
+            in_primary_template: false,
+            pdb_occupancy: None,
+            donor_count: None,
+            cys_donors: None,
+            min_dist_a: None,
             binding_span: None,
             chain_ids: Vec::new(),
             pdb_holo_occupancy: None,
+            chemistry: RawLigandChemistryDesc::UNKNOWN,
             fe_s_ligation_support: FeSLigationSupport::VerifiedOrMotifSupported,
         }
     }
 
+    /// Synchronizes serialized factual wire fields (`pdb_occupancy`, `donor_count`, `cys_donors`,
+    /// `min_dist_a`) from authoritative internal `(pdb_holo_occupancy, chemistry)` carriers.
+    pub(crate) fn sync_wire_facts(&mut self) {
+        self.pdb_occupancy = self
+            .pdb_holo_occupancy
+            .filter(|o| o.is_valid())
+            .map(|o| format!("{}/{}", o.holo_entries, o.total_entries));
+        if self.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN {
+            self.donor_count = None;
+            self.cys_donors = None;
+            self.min_dist_a = None;
+        } else {
+            self.donor_count = Some(self.chemistry.donor_atom_count);
+            self.cys_donors = Some(self.chemistry.cys_donors);
+            self.min_dist_a = Some(f32::from(self.chemistry.min_dist_tenth_a) / 10.0);
+        }
+    }
+
     /// Single-authority predicate governing `Warning: FE_S_CLUSTER_O2_LABILE_WARN` emission and
-    /// cytosolic Fe-S disulfide suppression (`AUDIT-KI-09`, `INV-KI09-FES-LIGATION-GATE-1`).
+    /// cytosolic Fe-S disulfide suppression (`AUDIT-KI-09`, `INV-KI09-FES-LIGATION-GATE-1`, `INV-C4`).
     #[inline]
     #[must_use]
     pub(crate) fn is_actionable_o2_labile_fes(&self) -> bool {
-        crate::chain_eval::holo_propagate::is_o2_labile_fes_hint(&self.label)
+        self.tier.is_biological_cofactor()
+            && crate::chain_eval::holo_propagate::is_o2_labile_fes_hint(&self.label)
             && (self.provenance != CofactorProvenance::Motif1d
                 || self.fe_s_ligation_support == FeSLigationSupport::VerifiedOrMotifSupported)
     }
@@ -1007,6 +1190,21 @@ fn serialize_opt_f32_3dp<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match val {
         Some(v) if v.is_finite() => serializer.serialize_f64(round_f32_to_f64_dp(*v, 1000.0)),
+        _ => serializer.serialize_none(),
+    }
+}
+
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde serialize_with requires &Option<T> signature"
+)]
+fn serialize_opt_f32_1dp<S: serde::Serializer>(
+    val: &Option<f32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match val {
+        Some(v) if v.is_finite() => serializer.serialize_f64(round_f32_to_f64_dp(*v, 10.0)),
         _ => serializer.serialize_none(),
     }
 }

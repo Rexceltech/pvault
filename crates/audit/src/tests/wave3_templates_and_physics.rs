@@ -345,8 +345,17 @@ fn wave3_req4_unified_holo_consensus_vetoes_rare_hem_fad_adp_and_mn() {
         !rep_hsa
             .cofactors
             .iter()
-            .any(|c| c.label == "HEM" || c.label == "FAD"),
-        "1/6 (< 25%) HEM and FAD must be vetoed on primary template: {:?}",
+            .any(|c| (c.label == "HEM" || c.label == "FAD") && c.tier.is_biological_cofactor()),
+        "1/6 (< 25%) HEM and FAD must NOT be promoted to biological tiers on primary template: {:?}",
+        rep_hsa.cofactors
+    );
+    assert!(
+        rep_hsa.cofactors.iter().any(|c| {
+            c.label == "HEM"
+                && c.tier == crate::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                && c.pdb_occupancy.as_deref() == Some("1/6")
+        }),
+        "1/6 HEM must surface transparently as LowOccupancyOrUnvettedMetal with 1/6 occupancy: {:?}",
         rep_hsa.cofactors
     );
 
@@ -355,8 +364,17 @@ fn wave3_req4_unified_holo_consensus_vetoes_rare_hem_fad_adp_and_mn() {
         !rep_cam
             .cofactors
             .iter()
-            .any(|c| c.label == "ADP" || c.label == "MN"),
-        "1/12 (< 10%) ADP and (< 25%) MN must be vetoed on primary template: {:?}",
+            .any(|c| (c.label == "ADP" || c.label == "MN") && c.tier.is_biological_cofactor()),
+        "1/12 (< 10%) ADP and (< 25%) MN must NOT be promoted to biological tiers: {:?}",
+        rep_cam.cofactors
+    );
+    assert!(
+        rep_cam.cofactors.iter().any(|c| {
+            c.label == "ADP"
+                && c.tier == crate::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                && c.pdb_occupancy.as_deref() == Some("1/12")
+        }),
+        "1/12 ADP must surface transparently as LowOccupancyOrUnvettedMetal with 1/12 occupancy: {:?}",
         rep_cam.cofactors
     );
 }

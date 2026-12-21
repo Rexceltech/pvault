@@ -16,6 +16,7 @@ use super::frames::{
     expand_bool_mask_at_offset, is_low_complexity_sequence,
     is_unmodeled_or_low_complexity_p3d_template, shift_usize_indices_at_offset,
 };
+use crate::dto::CofactorEvidenceTier;
 use crate::projection::AtomConstructProjection;
 use pvault_3d::math::dist_sq;
 pub(crate) use pvault_core::types::CanonicalCofactorGroup;
@@ -73,7 +74,7 @@ const _: () = assert!(core::mem::size_of::<PdbHoloOccupancy>() == 4);
 impl PdbHoloOccupancy {
     #[inline]
     #[must_use]
-    const fn is_valid(self) -> bool {
+    pub(crate) const fn is_valid(self) -> bool {
         self.holo_entries >= 1 && self.holo_entries <= self.total_entries
     }
 
@@ -145,11 +146,51 @@ const fn is_occupancy_strictly_better(
     }
 }
 
+/// Strict total-order sort key over [`RawLigandChemistryDesc`] for atomic `INV-C5` semilattice
+/// merging (`(is_valid DESC, donor_atom_count DESC, cys_donors DESC, min_dist_tenth_a ASC,
+/// his_asp_glu_donors DESC, flags ASC)`). Preserves `cys_donors <= donor_atom_count` unconditionally.
+#[inline]
+const fn chemistry_join_key(c: RawLigandChemistryDesc) -> (u8, u8, u8, u8, u8, u16) {
+    let is_valid = if c.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN {
+        0u8
+    } else {
+        1u8
+    };
+    (
+        is_valid,
+        c.donor_atom_count,
+        c.cys_donors,
+        u8::MAX - c.min_dist_tenth_a,
+        c.his_asp_glu_donors,
+        u16::MAX - c.flags,
+    )
+}
+
+/// Commutative, associative, idempotent atomic join over two [`RawLigandChemistryDesc`] descriptors
+/// (`INV-C5`). Never mixes fields across distinct crystal observations.
+#[inline]
+#[must_use]
+pub(crate) fn join_ligand_chemistry(
+    a: RawLigandChemistryDesc,
+    b: RawLigandChemistryDesc,
+) -> RawLigandChemistryDesc {
+    if chemistry_join_key(a) >= chemistry_join_key(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Stack-allocated `Copy` carrier for every BioLiP2-filtered experimental PDB ligand observed on
+/// the primary template or recovered from same-accession consensus siblings (`INV-C1`..`INV-C5`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedHoloCofactor {
+pub(crate) struct ObservedHoloLigand {
     pub(crate) code: CofactorCode,
+    pub(crate) tier: CofactorEvidenceTier,
+    pub(crate) in_primary_template: bool,
     pub(crate) binding_span: Option<ConstructSpan1>,
     pub(crate) pdb_holo_occupancy: Option<PdbHoloOccupancy>,
+    pub(crate) chemistry: RawLigandChemistryDesc,
 }
 
 #[inline]
@@ -160,35 +201,50 @@ const fn span_tiebreak_key(span: Option<ConstructSpan1>) -> (u8, u16, u16) {
     }
 }
 
-fn merge_verified_entry_into(dst: &mut VerifiedHoloCofactor, cand: VerifiedHoloCofactor) {
-    let prefer = is_occupancy_strictly_better(cand.pdb_holo_occupancy, dst.pdb_holo_occupancy)
-        || (dst.pdb_holo_occupancy == cand.pdb_holo_occupancy
-            && span_tiebreak_key(cand.binding_span) < span_tiebreak_key(dst.binding_span));
-    if prefer {
-        dst.binding_span = cand.binding_span;
+/// Strictly associative tier-isolated semilattice merge over [`ObservedHoloLigand`] (`INV-C5`):
+/// higher `dominance_rank` retains its own `(tier, in_primary_template, binding_span,
+/// pdb_holo_occupancy, chemistry)` unconditionally; equal tiers join atomically.
+fn merge_observed_entry_into(dst: &mut ObservedHoloLigand, cand: ObservedHoloLigand) {
+    match cand.tier.dominance_rank().cmp(&dst.tier.dominance_rank()) {
+        std::cmp::Ordering::Greater => {
+            *dst = cand;
+        }
+        std::cmp::Ordering::Less => {}
+        std::cmp::Ordering::Equal => {
+            let prefer_span =
+                is_occupancy_strictly_better(cand.pdb_holo_occupancy, dst.pdb_holo_occupancy)
+                    || (dst.pdb_holo_occupancy == cand.pdb_holo_occupancy
+                        && span_tiebreak_key(cand.binding_span)
+                            < span_tiebreak_key(dst.binding_span));
+            if prefer_span {
+                dst.binding_span = cand.binding_span;
+            }
+            dst.in_primary_template |= cand.in_primary_template;
+            dst.pdb_holo_occupancy =
+                merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, cand.pdb_holo_occupancy);
+            dst.chemistry = join_ligand_chemistry(dst.chemistry, cand.chemistry);
+        }
     }
-    dst.pdb_holo_occupancy =
-        merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, cand.pdb_holo_occupancy);
 }
 
-pub(crate) fn upsert_verified_holo_cofactor_span(
-    dst: &mut Vec<VerifiedHoloCofactor>,
-    entry: VerifiedHoloCofactor,
+pub(crate) fn upsert_observed_holo_ligand(
+    dst: &mut Vec<ObservedHoloLigand>,
+    entry: ObservedHoloLigand,
 ) {
     if let Some(existing) = dst.iter_mut().find(|e| e.code == entry.code) {
-        merge_verified_entry_into(existing, entry);
+        merge_observed_entry_into(existing, entry);
     } else {
         dst.push(entry);
     }
 }
 
-pub(crate) fn sort_and_dedup_verified_holo_cofactors(spans: &mut Vec<VerifiedHoloCofactor>) {
+pub(crate) fn sort_and_dedup_observed_holo_ligands(spans: &mut Vec<ObservedHoloLigand>) {
     spans.sort_unstable_by_key(|e| (e.code, span_tiebreak_key(e.binding_span)));
     let mut write = 0usize;
     for read in 0..spans.len() {
         let cur = spans[read];
         if write > 0 && spans[write - 1].code == cur.code {
-            merge_verified_entry_into(&mut spans[write - 1], cur);
+            merge_observed_entry_into(&mut spans[write - 1], cur);
         } else {
             spans[write] = cur;
             write += 1;
@@ -197,7 +253,7 @@ pub(crate) fn sort_and_dedup_verified_holo_cofactors(spans: &mut Vec<VerifiedHol
     spans.truncate(write);
 }
 
-impl VerifiedHoloCofactor {
+impl ObservedHoloLigand {
     #[inline]
     #[must_use]
     pub(crate) fn shift_by(self, offset0: usize, max_len: usize) -> Self {
@@ -470,7 +526,7 @@ impl ExpPdbCofactorCensusSummary {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ValidatedHoloCofactorResult {
     pub(crate) verified_cofactors: Vec<CofactorCode>,
-    pub(crate) verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) verified_cofactor_spans: Vec<ObservedHoloLigand>,
     pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
     /// Construct-frame Cys indices directly verified by a primary-template 3-Cys `[4Fe-4S]`
     /// `PV3DCOF2` site (`RW-3`, spanning `> 10.50 Å` Cβ-Cβ).
@@ -580,7 +636,7 @@ struct ResolvedLigandSite<'a> {
 /// (`INV-W14A-GLYCAN-SSOT-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum SugarChainPresence {
+pub(super) enum SugarChainPresence {
     NoGlycanCore = 0,
     HasGlycanCore = 1,
 }
@@ -632,6 +688,45 @@ fn is_colocalized_molybdopterin_mo_center(code: CofactorCode) -> bool {
     code.as_str() == "6MO"
 }
 
+/// Returns `true` iff `code` is a canonical biological ribo-/deoxyribonucleotide or nucleotide
+/// analog (`GTP`, `GDP`, `GNP`, `GCP`, `GSP`, `DGP`, `ATP`, `ADP`, `ANP`, `ACP`, `AGS`, `APC`,
+/// `AMP`, `DTP`, `DCP`, `IMP`, `GMP`, `XMP`, `CTP`, `CDP`, `CMP`, `UTP`, `UDP`, `UMP`, `TTP`, `TMP`).
+#[inline]
+pub(super) fn is_catalytic_nucleotide_code(code: CofactorCode) -> bool {
+    matches!(
+        code.as_str(),
+        "GTP"
+            | "GDP"
+            | "GNP"
+            | "GCP"
+            | "GSP"
+            | "DGP"
+            | "ATP"
+            | "ADP"
+            | "ANP"
+            | "ACP"
+            | "AGS"
+            | "APC"
+            | "AMP"
+            | "DTP"
+            | "DCP"
+            | "IMP"
+            | "GMP"
+            | "XMP"
+            | "CTP"
+            | "CDP"
+            | "CMP"
+            | "UTP"
+            | "UDP"
+            | "UMP"
+            | "TTP"
+            | "TMP"
+            | "5GP"
+            | "C5P"
+            | "U5P"
+    )
+}
+
 #[inline]
 fn is_audit_cofactor_class(class: CofactorClass) -> bool {
     class != CofactorClass::SmallMoleculeLigandOrInhibitor
@@ -668,20 +763,20 @@ fn is_standalone_organic_non_heme_candidate(code: CofactorCode) -> bool {
 /// Optional 3D backbone/sequon spatial context for [`is_excluded_site_sugar_3d`].
 /// `Some` on primary-template evaluation / pocket-occupancy / holo-overlap paths; `None` on
 /// lightweight sibling-chain scans that do not decode full backbone coordinates.
-struct SiteSugarSpatialCtx<'a> {
-    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
-    template_residues: &'a [Residue],
-    canon_gaps: &'a [pvault_core::types::PolymerGapRun],
-    glycan_core_sites: &'a [Cow<'a, [u16]>],
-    ca_blocks: Option<&'a [pvault_3d::state3di::CaBlockAabb]>,
+pub(super) struct SiteSugarSpatialCtx<'a> {
+    pub(super) atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    pub(super) template_residues: &'a [Residue],
+    pub(super) canon_gaps: &'a [pvault_core::types::PolymerGapRun],
+    pub(super) glycan_core_sites: &'a [Cow<'a, [u16]>],
+    pub(super) ca_blocks: Option<&'a [pvault_3d::state3di::CaBlockAabb]>,
 }
 
-struct SiteSugarGateCtx<'a> {
-    code: CofactorCode,
-    chemistry: RawLigandChemistryDesc,
-    contact_atoms: &'a [u16],
-    glycan_core_presence: SugarChainPresence,
-    spatial: Option<SiteSugarSpatialCtx<'a>>,
+pub(super) struct SiteSugarGateCtx<'a> {
+    pub(super) code: CofactorCode,
+    pub(super) chemistry: RawLigandChemistryDesc,
+    pub(super) contact_atoms: &'a [u16],
+    pub(super) glycan_core_presence: SugarChainPresence,
+    pub(super) spatial: Option<SiteSugarSpatialCtx<'a>>,
 }
 
 /// Returns `true` iff `contact_atoms` directly contact or sit within `<= 10.0 Å` $C_\beta$
@@ -828,7 +923,7 @@ where
 /// enzyme/lectin substrate pockets (`GLC`, `GAL`, `MAN`, `FUC`, `SIA`, `BGC`, `GLA`) from covalent
 /// or distal N-/O-glycan tree residues across all primary and sibling ligand paths
 /// (`INV-W1B-CCD-ORTHOGONALITY-4`, `INV-W14A-GLYCAN-SSOT-1`).
-fn is_excluded_site_sugar_3d(ctx: &SiteSugarGateCtx<'_>) -> bool {
+pub(super) fn is_excluded_site_sugar_3d(ctx: &SiteSugarGateCtx<'_>) -> bool {
     if is_glycan_core_marker(ctx.code) || is_crystallographic_buffer_sugar(ctx.code) {
         return true;
     }
@@ -869,7 +964,7 @@ fn is_excluded_site_sugar_3d(ctx: &SiteSugarGateCtx<'_>) -> bool {
 /// When `target_acc` is supplied on a chimeric multi-segment chain, checks glycan-core contact
 /// overlap strictly in unsliced chain coordinates against `soa.chain_ref_segments(chain_id)`
 /// (`INV-W14A-GLYCAN-SSOT-1`).
-fn resolve_chain_glycan_core_presence(
+pub(super) fn resolve_chain_glycan_core_presence(
     soa: &pvault_core::types::SoaStructure3dView<'_>,
     c_idx: usize,
     target_acc: Option<&[u8; 16]>,
@@ -1003,7 +1098,8 @@ fn find_slice_start_offset<S: VaultStorage>(
     best.map(|(_, _, start)| start)
 }
 
-fn elect_query_aligned_ref_accession(
+#[inline]
+pub(super) fn elect_query_aligned_ref_accession(
     segments: &[RawRefSeqSegment],
     proj: &AtomConstructProjection,
     atoms_len: usize,
@@ -1040,7 +1136,7 @@ fn elect_query_aligned_ref_accession(
 }
 
 #[inline]
-fn is_atom_in_ref_acc(
+pub(super) fn is_atom_in_ref_acc(
     segments: &[RawRefSeqSegment],
     target_acc: &[u8; 16],
     atom_idx: usize,
@@ -1073,6 +1169,7 @@ fn filter_clusters_to_ref_accession(
 
 /// Single-source-of-truth slice-rebased `PV3DCOF2` ligand contact entry aligned strictly to
 /// `PrecomputedCluster3d::atoms0` (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+#[derive(Clone)]
 pub(crate) struct RebasedLigandContactEntry<'a> {
     pub(crate) code: CofactorCode,
     pub(crate) chemistry: RawLigandChemistryDesc,
@@ -1137,7 +1234,7 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
 /// RejectedCrystalSalt`, `passes_chain_local_contact_dist`, `co_assisted` organic awareness),
 /// falling back to `p3d.resolved_3d.bound_cofactors` strictly when `p3d_reader` is absent or when
 /// `PV3DCOF2` entries are absent/unannotated (`INV-W12-COFACTOR-SSOT-1`).
-fn build_rebased_glycan_tree_sites<'a>(
+pub(super) fn build_rebased_glycan_tree_sites<'a>(
     p3d: &PrecomputedCluster3d,
     template_res: &[Residue],
     canon_gaps: &[pvault_core::types::PolymerGapRun],
@@ -1632,6 +1729,7 @@ struct SiteEvalEnv<'a> {
     glycan_core_sites: &'a [Cow<'a, [u16]>],
     glycan_core_presence: SugarChainPresence,
     is_heteromeric_assembly1: bool,
+    biotin_corroborated: bool,
     census: Option<&'a SameAccessionCofactorCensus>,
     ca_blocks: std::cell::OnceCell<Vec<pvault_3d::state3di::CaBlockAabb>>,
 }
@@ -2054,6 +2152,7 @@ enum SiteGeometryTier {
 struct AcceptedSite {
     site_idx: usize,
     code: CofactorCode,
+    tier: CofactorEvidenceTier,
     binding_span: Option<ConstructSpan1>,
     grade: SiteGeometryTier,
     is_direct_fes_3cys: bool,
@@ -2081,9 +2180,62 @@ pub(super) const fn passes_chain_local_contact_dist(chem: RawLigandChemistryDesc
         || chem.min_dist_tenth_a <= MAX_CHAIN_LOCAL_CONTACT_TENTH_A
 }
 
-/// Evaluates organic non-heme ligands with chain-local contact proof, heteromer partner-chain
-/// bleed guard, and multi-PDB chemical-family occupancy consensus STRICTLY BEFORE populating
-/// `validated_coassist_organic_indices` (`INV-CORE-METAL-INHIBITOR-ISO-4`, Requirement 4).
+/// Evaluates genuine synthetic small-molecule drugs and inhibitors on the primary experimental
+/// template (`INV-C2`), surfacing them factually under [`CofactorEvidenceTier::SmallMoleculeOrInhibitor`]
+/// without ever admitting them into `validated_coassist_organic_indices`, `cofactor_pocket_mask`,
+/// or `vetted_primary_metal_atom_contacts`.
+fn evaluate_small_molecule_sites(
+    sites: &[ResolvedLigandSite<'_>],
+    env: &SiteEvalEnv<'_>,
+    accepted: &mut Vec<AcceptedSite>,
+) {
+    for (idx, site) in sites.iter().enumerate() {
+        if !is_genuine_small_molecule_inhibitor(site.code)
+            || !passes_chain_local_contact_dist(site.chemistry)
+        {
+            continue;
+        }
+        if site.atoms.is_empty() {
+            if site.originally_empty_contacts && env.proj.is_identity {
+                accepted.push(AcceptedSite {
+                    site_idx: idx,
+                    code: site.code,
+                    tier: CofactorEvidenceTier::SmallMoleculeOrInhibitor,
+                    binding_span: None,
+                    grade: SiteGeometryTier::Unavailable,
+                    is_direct_fes_3cys: false,
+                    exact_matches: 0,
+                    mapped_count: 0,
+                });
+            }
+            continue;
+        }
+        let st = compute_site_stats(&site.atoms, env, false);
+        if st.mapped_count >= 1 {
+            accepted.push(AcceptedSite {
+                site_idx: idx,
+                code: site.code,
+                tier: CofactorEvidenceTier::SmallMoleculeOrInhibitor,
+                binding_span: st.binding_span,
+                grade: SiteGeometryTier::Unavailable,
+                is_direct_fes_3cys: false,
+                exact_matches: st.exact_query_matches,
+                mapped_count: st.mapped_count,
+            });
+        }
+    }
+}
+
+/// Evaluates organic non-heme biological ligands (`INV-C2`, `INV-C3`):
+/// - Prosthetic redox/covalent cofactors (`FAD`, `FMN`, `PLP`, `BTN`, `MGD`, `PQQ`, `H4B`, etc.)
+///   passing consensus & conservation emit [`CofactorEvidenceTier::ProstheticOrVettedMetal`] and
+///   enter `validated_coassist_organic_indices`.
+/// - Biological nucleotides/coenzymes/substrates (`GTP`, `GDP`, `GNP`, `GCP`, `DGP`, `ATP`, `ADP`,
+///   `IMP`, `NAD`, `SAM`, `COA`, etc.) passing unified `10%` substrate consensus & conservation emit
+///   [`CofactorEvidenceTier::CatalyticNucleotideOrSubstrate`] and enter `validated_coassist_organic_indices`.
+/// - Sites failing consensus, biotin corroboration, heteromer contact guard, or conservation still
+///   surface transparently under [`CofactorEvidenceTier::LowOccupancyOrUnvettedMetal`] (zero silent
+///   drops), while never entering `validated_coassist_organic_indices`.
 fn evaluate_organic_sites(
     sites: &[ResolvedLigandSite<'_>],
     env: &SiteEvalEnv<'_>,
@@ -2091,10 +2243,9 @@ fn evaluate_organic_sites(
 ) -> Vec<usize> {
     let mut validated_coassist_organic_indices = Vec::new();
     for (idx, site) in sites.iter().enumerate() {
-        if !is_standalone_organic_non_heme_candidate(site.code) {
-            continue;
-        }
-        if !passes_chain_local_contact_dist(site.chemistry) {
+        if !is_standalone_organic_non_heme_candidate(site.code)
+            || !passes_chain_local_contact_dist(site.chemistry)
+        {
             continue;
         }
         if is_excluded_site_sugar_3d(&SiteSugarGateCtx {
@@ -2112,16 +2263,31 @@ fn evaluate_organic_sites(
         }) {
             continue;
         }
-        if let Some(census) = env.census
-            && !census.passes_primary_consensus(site.code)
-        {
-            continue;
-        }
+        let is_prosthetic =
+            site.code.classify_cofactor() == Some(CofactorClass::ProstheticMetalOrRedox);
+        let biotin_ok = site.code.as_str() != "BTN" || env.biotin_corroborated;
+        let consensus_ok = env.census.is_none_or(|c| {
+            if is_prosthetic {
+                c.passes_primary_prosthetic_consensus(site.code)
+            } else {
+                c.passes_primary_substrate_consensus(site.code)
+            }
+        });
         if site.atoms.is_empty() {
             if site.originally_empty_contacts && env.proj.is_identity {
+                let tier = if biotin_ok && consensus_ok {
+                    if is_prosthetic {
+                        CofactorEvidenceTier::ProstheticOrVettedMetal
+                    } else {
+                        CofactorEvidenceTier::CatalyticNucleotideOrSubstrate
+                    }
+                } else {
+                    CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                };
                 accepted.push(AcceptedSite {
                     site_idx: idx,
                     code: site.code,
+                    tier,
                     binding_span: None,
                     grade: SiteGeometryTier::Unavailable,
                     is_direct_fes_3cys: false,
@@ -2132,26 +2298,38 @@ fn evaluate_organic_sites(
             continue;
         }
         let st = compute_site_stats(&site.atoms, env, false);
-        if env.is_heteromeric_assembly1 && st.mapped_count < HETEROMER_ORGANIC_MIN_MAPPED_CONTACTS {
+        if st.mapped_count == 0 {
             continue;
         }
+        let heteromer_ok = !env.is_heteromeric_assembly1
+            || is_catalytic_nucleotide_code(site.code)
+            || st.mapped_count >= HETEROMER_ORGANIC_MIN_MAPPED_CONTACTS;
         let gsh_ok = site.code.as_str() != "GSH"
             || env.redox_ctx != SecretoryRedoxContext::OxidizingSecretory
             || !st.has_unpaired_template_cys;
-        if st.passes_organic() && gsh_ok {
+        let vetted = biotin_ok && consensus_ok && heteromer_ok && st.passes_organic() && gsh_ok;
+        let tier = if vetted {
             if is_metal_coassist_organic_cofactor(site.code) {
                 validated_coassist_organic_indices.push(idx);
             }
-            accepted.push(AcceptedSite {
-                site_idx: idx,
-                code: site.code,
-                binding_span: st.binding_span,
-                grade: SiteGeometryTier::Unavailable,
-                is_direct_fes_3cys: false,
-                exact_matches: st.exact_query_matches,
-                mapped_count: st.mapped_count,
-            });
-        }
+            if is_prosthetic {
+                CofactorEvidenceTier::ProstheticOrVettedMetal
+            } else {
+                CofactorEvidenceTier::CatalyticNucleotideOrSubstrate
+            }
+        } else {
+            CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+        };
+        accepted.push(AcceptedSite {
+            site_idx: idx,
+            code: site.code,
+            tier,
+            binding_span: st.binding_span,
+            grade: SiteGeometryTier::Unavailable,
+            is_direct_fes_3cys: false,
+            exact_matches: st.exact_query_matches,
+            mapped_count: st.mapped_count,
+        });
     }
     validated_coassist_organic_indices
 }
@@ -2228,6 +2406,107 @@ fn prune_fe_s_site_spectator_cysteines(site: &mut ResolvedLigandSite<'_>, env: &
     }
 }
 
+/// Evaluates a single primary-template non-porphyrin metal/Fe-S site under `INV-C2` and `INV-C3`:
+/// - Nucleotide-co-assisted `MG` uses unified `10%` catalytic consensus and admits either standard
+///   `OrganicCoAssisted` donor conservation OR backbone-only P-loop coordination (`template_alkaline_donors == 0 && chem.has_backbone_donor() && chem.donor_atom_count >= 1 && exact_query_matches >= 1`).
+/// - Standalone metals remain strictly gated by `INV-CMM-1` (`evaluate_holo_metal_coordination`)
+///   and `25%` consensus.
+/// - Any site with `mapped_count >= 1` failing valence, burial, conservation, or consensus surfaces
+///   transparently as [`CofactorEvidenceTier::LowOccupancyOrUnvettedMetal`] instead of being dropped.
+fn evaluate_single_metal_site(
+    idx: usize,
+    site: &mut ResolvedLigandSite<'_>,
+    mc: pvault_3d::MetalClass,
+    co_assisted: bool,
+    env: &SiteEvalEnv<'_>,
+) -> Option<AcceptedSite> {
+    prune_fe_s_site_spectator_cysteines(site, env);
+    if site.atoms.is_empty() {
+        return None;
+    }
+    let code = site.code;
+    let is_coassisted_mg = code.as_str() == "MG" && co_assisted;
+    let consensus_ok = env.census.is_none_or(|c| {
+        if is_coassisted_mg {
+            c.passes_primary_substrate_consensus(code)
+        } else {
+            c.passes_primary_prosthetic_consensus(code)
+        }
+    });
+    let val_dec = classify_metal_valence(code, site.chemistry, co_assisted);
+    let st = compute_site_stats(
+        &site.atoms,
+        env,
+        mc == pvault_3d::MetalClass::AlkalineEarthHard,
+    );
+    if st.mapped_count == 0 {
+        return None;
+    }
+    if val_dec == MetalValenceDecision::VerifiedFeS3Cys {
+        let req_cys = usize::from(site.chemistry.cys_donors)
+            .min(st.template_non_disulfide_cys)
+            .max(3);
+        let vetted = consensus_ok
+            && st.template_non_disulfide_cys >= 3
+            && st.query_conserved_non_disulfide_cys >= req_cys;
+        return Some(AcceptedSite {
+            site_idx: idx,
+            code,
+            tier: if vetted {
+                CofactorEvidenceTier::ProstheticOrVettedMetal
+            } else {
+                CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+            },
+            binding_span: st.binding_span,
+            grade: if vetted {
+                SiteGeometryTier::CanonicalVetted
+            } else {
+                SiteGeometryTier::RejectedStericOrArtifact
+            },
+            is_direct_fes_3cys: vetted,
+            exact_matches: st.exact_query_matches,
+            mapped_count: st.mapped_count,
+        });
+    }
+    let support = if co_assisted {
+        pvault_3d::ClusterOrganicSupport::CoLocalizedValidatedOrganic
+    } else {
+        pvault_3d::ClusterOrganicSupport::Absent
+    };
+    let verdict = pvault_3d::evaluate_holo_metal_coordination(mc, &st.metal_summary, support);
+    let backbone_only_ploop_mg = is_coassisted_mg
+        && val_dec != MetalValenceDecision::RejectedCrystalSalt
+        && st.metal_summary.template_alkaline_donors == 0
+        && site.chemistry.has_backbone_donor()
+        && site.chemistry.donor_atom_count >= 1
+        && st.exact_query_matches >= 1;
+    let vetted = consensus_ok
+        && val_dec != MetalValenceDecision::RejectedCrystalSalt
+        && (verdict.is_accepted() || backbone_only_ploop_mg);
+    Some(AcceptedSite {
+        site_idx: idx,
+        code,
+        tier: if vetted {
+            CofactorEvidenceTier::ProstheticOrVettedMetal
+        } else {
+            CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+        },
+        binding_span: st.binding_span,
+        grade: if vetted {
+            if verdict.is_accepted() {
+                grade_from_verdict(verdict)
+            } else {
+                SiteGeometryTier::PartialCoordination
+            }
+        } else {
+            SiteGeometryTier::RejectedStericOrArtifact
+        },
+        is_direct_fes_3cys: false,
+        exact_matches: st.exact_query_matches,
+        mapped_count: st.mapped_count,
+    })
+}
+
 fn evaluate_metal_and_heme_sites(
     sites: &mut [ResolvedLigandSite<'_>],
     validated_coassist_organic_indices: &[usize],
@@ -2239,78 +2518,38 @@ fn evaluate_metal_and_heme_sites(
             continue;
         }
         let code = sites[idx].code;
-        if let Some(census) = env.census
-            && !census.passes_primary_consensus(code)
-        {
-            continue;
-        }
         if let Some(mc) = pvault_3d::MetalClass::from_code(code) {
-            prune_fe_s_site_spectator_cysteines(&mut sites[idx], env);
-            if sites[idx].atoms.is_empty() {
-                continue;
-            }
             let co_assisted = validated_coassist_organic_indices.iter().any(|&o_idx| {
                 sites_spatially_colocalized(env.atoms0, &sites[idx].atoms, &sites[o_idx].atoms)
             });
-            let val_dec = classify_metal_valence(code, sites[idx].chemistry, co_assisted);
-            if val_dec == MetalValenceDecision::RejectedCrystalSalt {
-                continue;
-            }
-            let st = compute_site_stats(
-                &sites[idx].atoms,
-                env,
-                mc == pvault_3d::MetalClass::AlkalineEarthHard,
-            );
-            if val_dec == MetalValenceDecision::VerifiedFeS3Cys {
-                let req_cys = usize::from(sites[idx].chemistry.cys_donors)
-                    .min(st.template_non_disulfide_cys)
-                    .max(3);
-                if st.template_non_disulfide_cys >= 3
-                    && st.query_conserved_non_disulfide_cys >= req_cys
-                {
-                    accepted.push(AcceptedSite {
-                        site_idx: idx,
-                        code,
-                        binding_span: st.binding_span,
-                        grade: SiteGeometryTier::CanonicalVetted,
-                        is_direct_fes_3cys: true,
-                        exact_matches: st.exact_query_matches,
-                        mapped_count: st.mapped_count,
-                    });
-                }
-                continue;
-            }
-            let support = if co_assisted {
-                pvault_3d::ClusterOrganicSupport::CoLocalizedValidatedOrganic
-            } else {
-                pvault_3d::ClusterOrganicSupport::Absent
-            };
-            let verdict =
-                pvault_3d::evaluate_holo_metal_coordination(mc, &st.metal_summary, support);
-            if verdict.is_accepted() {
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code,
-                    binding_span: st.binding_span,
-                    grade: grade_from_verdict(verdict),
-                    is_direct_fes_3cys: false,
-                    exact_matches: st.exact_query_matches,
-                    mapped_count: st.mapped_count,
-                });
+            if let Some(acc) =
+                evaluate_single_metal_site(idx, &mut sites[idx], mc, co_assisted, env)
+            {
+                accepted.push(acc);
             }
         } else if code.is_porphyrin_heme() {
             let st = compute_site_stats(&sites[idx].atoms, env, false);
-            if st.passes_heme() {
-                accepted.push(AcceptedSite {
-                    site_idx: idx,
-                    code,
-                    binding_span: st.binding_span,
-                    grade: SiteGeometryTier::Unavailable,
-                    is_direct_fes_3cys: false,
-                    exact_matches: st.exact_query_matches,
-                    mapped_count: st.mapped_count,
-                });
+            if st.mapped_count == 0 {
+                continue;
             }
+            let consensus_ok = env
+                .census
+                .is_none_or(|c| c.passes_primary_prosthetic_consensus(code));
+            let vetted = consensus_ok && st.passes_heme();
+            accepted.push(AcceptedSite {
+                site_idx: idx,
+                code,
+                tier: if vetted {
+                    CofactorEvidenceTier::ProstheticOrVettedMetal
+                } else {
+                    CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                },
+                binding_span: st.binding_span,
+                grade: SiteGeometryTier::Unavailable,
+                is_direct_fes_3cys: false,
+                exact_matches: st.exact_query_matches,
+                mapped_count: st.mapped_count,
+            });
         }
     }
 }
@@ -2322,31 +2561,37 @@ fn evaluate_colocalized_molybdopterin_mo_sites(
     accepted: &mut Vec<AcceptedSite>,
 ) {
     for (idx, site) in sites.iter().enumerate() {
-        if !is_colocalized_molybdopterin_mo_center(site.code) || site.atoms.is_empty() {
+        if !is_colocalized_molybdopterin_mo_center(site.code)
+            || site.atoms.is_empty()
+            || !passes_chain_local_contact_dist(site.chemistry)
+        {
+            continue;
+        }
+        let st = compute_site_stats(&site.atoms, env, false);
+        if st.mapped_count == 0 {
             continue;
         }
         let colocalized_with_pterin = validated_coassist_organic_indices.iter().any(|&o_idx| {
             sites[o_idx].code.canonical_group() == Some(CanonicalCofactorGroup::Molybdopterin)
                 && sites_spatially_colocalized(env.atoms0, &site.atoms, &sites[o_idx].atoms)
         });
-        if !colocalized_with_pterin {
-            continue;
-        }
-        let st = compute_site_stats(&site.atoms, env, false);
-        if st.mapped_count >= 1
+        let vetted = colocalized_with_pterin
             && st.passes_coverage()
-            && st.exact_query_matches.saturating_mul(10) >= st.mapped_count.saturating_mul(7)
-        {
-            accepted.push(AcceptedSite {
-                site_idx: idx,
-                code: site.code,
-                binding_span: st.binding_span,
-                grade: SiteGeometryTier::Unavailable,
-                is_direct_fes_3cys: false,
-                exact_matches: st.exact_query_matches,
-                mapped_count: st.mapped_count,
-            });
-        }
+            && st.exact_query_matches.saturating_mul(10) >= st.mapped_count.saturating_mul(7);
+        accepted.push(AcceptedSite {
+            site_idx: idx,
+            code: site.code,
+            tier: if vetted {
+                CofactorEvidenceTier::ProstheticOrVettedMetal
+            } else {
+                CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+            },
+            binding_span: st.binding_span,
+            grade: SiteGeometryTier::Unavailable,
+            is_direct_fes_3cys: false,
+            exact_matches: st.exact_query_matches,
+            mapped_count: st.mapped_count,
+        });
     }
 }
 
@@ -2355,6 +2600,7 @@ fn evaluate_resolved_sites(
     env: &SiteEvalEnv<'_>,
 ) -> (Vec<AcceptedSite>, Vec<usize>) {
     let mut accepted = Vec::new();
+    evaluate_small_molecule_sites(sites, env, &mut accepted);
     let validated_coassist = evaluate_organic_sites(sites, env, &mut accepted);
     evaluate_colocalized_molybdopterin_mo_sites(sites, &validated_coassist, env, &mut accepted);
     evaluate_metal_and_heme_sites(sites, &validated_coassist, env, &mut accepted);
@@ -2425,8 +2671,10 @@ fn is_biotin_pdom_family_label(family_label: &str) -> bool {
 }
 
 fn accepted_site_beats(cand: &AcceptedSite, cur: &AcceptedSite) -> bool {
-    cand.grade
-        .cmp(&cur.grade)
+    cand.tier
+        .dominance_rank()
+        .cmp(&cur.tier.dominance_rank())
+        .then_with(|| cand.grade.cmp(&cur.grade))
         .then_with(|| cand.exact_matches.cmp(&cur.exact_matches))
         .then_with(|| cand.mapped_count.cmp(&cur.mapped_count))
         .then_with(|| {
@@ -2456,13 +2704,17 @@ fn finalize_accepted_sites(
                 *best = acc;
             }
         } else {
-            out.verified_cofactors.push(acc.code);
             best_by_code.push((acc.code, acc));
         }
-        // INV-CORE-METAL-INHIBITOR-ISO-4: only coordinating prosthetic metals, porphyrin hemes,
-        // and Fe-S clusters populate `vetted_primary_metal_atom_contacts` — strictly excluding
-        // `SmallMoleculeLigandOrInhibitor` (e.g. `2FOU` `B22`) and non-metal organics.
-        let is_coordinating_metal = acc.code.is_coordinating_metal_or_cluster();
+        // INV-C4 & INV-CORE-METAL-INHIBITOR-ISO-4: strictly vetted biological holo tiers populate
+        // `cofactor_pocket_mask` / `vetted_construct_contacts`, and strictly `ProstheticOrVettedMetal`
+        // coordinating metals/hemes/Fe-S populate `vetted_primary_metal_atom_contacts` & Fe-S Cys
+        // shielding (never `SmallMoleculeOrInhibitor` or `LowOccupancyOrUnvettedMetal`).
+        if !acc.tier.is_vetted_holo() {
+            continue;
+        }
+        let is_vetted_coordinating_metal =
+            acc.tier.is_prosthetic_or_vetted_metal() && acc.code.is_coordinating_metal_or_cluster();
         for &pos0 in sites[acc.site_idx].atoms.as_ref() {
             let a_idx = usize::from(pos0);
             if let Some(q_idx) = env.proj.atom_to_construct_usize(a_idx)
@@ -2484,26 +2736,34 @@ fn finalize_accepted_sites(
                     direct_fes_cys_q.push(q_idx);
                 }
             }
-            if is_coordinating_metal {
+            if is_vetted_coordinating_metal {
                 primary_metal_atom_contacts.push(pos0);
             }
         }
     }
     for (code, best) in best_by_code {
-        upsert_verified_holo_cofactor_span(
+        if best.tier.is_vetted_holo() {
+            out.verified_cofactors.push(code);
+        }
+        if best.tier.is_prosthetic_or_vetted_metal() {
+            out.direct_primary_verified_cofactors.push(code);
+        }
+        let occ = env.census.and_then(|c| c.valid_occupancy_for_code(code));
+        upsert_observed_holo_ligand(
             &mut out.verified_cofactor_spans,
-            VerifiedHoloCofactor {
+            ObservedHoloLigand {
                 code,
+                tier: best.tier,
+                in_primary_template: true,
                 binding_span: best.binding_span,
-                pdb_holo_occupancy: None,
+                pdb_holo_occupancy: occ,
+                chemistry: sites[best.site_idx].chemistry,
             },
         );
     }
     out.vetted_construct_contacts = VettedCofactorContactsBuf::from_unsorted(construct_contacts);
     out.vetted_primary_metal_atom_contacts =
         VettedPrimaryMetalAtomContactsBuf::from_unsorted(primary_metal_atom_contacts);
-    out.direct_primary_verified_cofactors
-        .clone_from(&out.verified_cofactors);
     direct_fes_cys_q.sort_unstable();
     direct_fes_cys_q.dedup();
     out.direct_fes_cys_construct_indices = direct_fes_cys_q;
@@ -2650,8 +2910,7 @@ fn validate_direct_template_cofactors_scoped(
     let holo_ctx = spec.holo_ctx;
     let construct_residues = spec.construct_residues;
     let mut out = ValidatedHoloCofactorResult::empty(construct_residues.len());
-    let mut biotin_cache: Option<bool> = None;
-    let bio_cofactors: Vec<CofactorCode> = holo_ctx
+    let candidate_cofactors: Vec<CofactorCode> = holo_ctx
         .resolved_3d
         .bound_cofactors
         .iter()
@@ -2663,26 +2922,20 @@ fn validate_direct_template_cofactors_scoped(
             {
                 return false;
             }
-            if c.as_str() == "BTN"
-                && !*biotin_cache.get_or_insert_with(|| {
-                    spec.biotin_pdom_corroborated
-                        || is_biotin_sequence_corroborated(construct_residues)
-                })
-            {
-                return false;
-            }
-            c.classify_cofactor().is_some_and(is_audit_cofactor_class)
+            c.classify_cofactor().is_some()
                 && !is_glycan_core_marker(*c)
                 && !is_crystallographic_buffer_sugar(*c)
         })
         .collect();
-    if bio_cofactors.is_empty()
+    if candidate_cofactors.is_empty()
         || spec
             .target_code
-            .is_some_and(|tc| !bio_cofactors.contains(&tc))
+            .is_some_and(|tc| !candidate_cofactors.contains(&tc))
     {
         return out;
     }
+    let biotin_corroborated = candidate_cofactors.iter().any(|c| c.as_str() == "BTN")
+        && (spec.biotin_pdom_corroborated || is_biotin_sequence_corroborated(construct_residues));
     let atoms0 = &holo_ctx.atoms0;
     let active = holo_ctx.active_3d_residues();
     let template_slice = &active[..atoms0.len().min(active.len())];
@@ -2693,7 +2946,7 @@ fn validate_direct_template_cofactors_scoped(
         owned_proj = AtomConstructProjection::<Construct>::build(holo_ctx, construct_residues);
         &owned_proj
     };
-    let mut resolved = resolve_ligand_sites(holo_ctx, spec.p3d_opt, &bio_cofactors, proj);
+    let mut resolved = resolve_ligand_sites(holo_ctx, spec.p3d_opt, &candidate_cofactors, proj);
     if resolved.sites.is_empty() {
         return out;
     }
@@ -2735,6 +2988,7 @@ fn validate_direct_template_cofactors_scoped(
         glycan_core_sites: &glycan_tree_sites,
         glycan_core_presence: resolved.glycan_core_presence,
         is_heteromeric_assembly1,
+        biotin_corroborated,
         census: spec.census,
         ca_blocks: std::cell::OnceCell::new(),
     };
@@ -3328,22 +3582,42 @@ impl SameAccessionCofactorCensus {
         self.family_occupancy_for_parts(fam, holo_entries, fam_span)
     }
 
+    pub(crate) fn valid_occupancy_for_code(&self, code: CofactorCode) -> Option<PdbHoloOccupancy> {
+        let occ = self.family_occupancy(code);
+        occ.is_valid().then_some(occ)
+    }
+
+    /// Primary-template prosthetic/metal `>= 25%` consensus gate across `>= 4` covering PDBs.
+    pub(crate) fn passes_primary_prosthetic_consensus(&self, code: CofactorCode) -> bool {
+        let occ = self.family_occupancy(code);
+        occ.total_entries < PRIMARY_PROSTHETIC_CONSENSUS_MIN_PDBS
+            || u32::from(occ.holo_entries).saturating_mul(4) >= u32::from(occ.total_entries)
+    }
+
+    /// Unified `>= 10%` catalytic nucleotide/substrate/co-assisted-`MG` consensus gate across
+    /// `>= 5` covering PDBs (`INV-C3`, `INV-C6`).
+    pub(crate) fn passes_primary_substrate_consensus(&self, code: CofactorCode) -> bool {
+        let occ = self.family_occupancy(code);
+        occ.total_entries < PRIMARY_SUBSTRATE_CONSENSUS_MIN_PDBS
+            || u32::from(occ.holo_entries).saturating_mul(10) >= u32::from(occ.total_entries)
+    }
+
     pub(crate) fn passes_primary_consensus(&self, code: CofactorCode) -> bool {
         let Some(class) = code.classify_cofactor() else {
             return true;
         };
         match class {
             CofactorClass::SmallMoleculeLigandOrInhibitor => false,
-            CofactorClass::ProstheticMetalOrRedox | CofactorClass::FoldingEssentialLigand => {
-                let occ = self.family_occupancy(code);
-                occ.total_entries < PRIMARY_PROSTHETIC_CONSENSUS_MIN_PDBS
-                    || u32::from(occ.holo_entries).saturating_mul(4) >= u32::from(occ.total_entries)
+            CofactorClass::ProstheticMetalOrRedox => self.passes_primary_prosthetic_consensus(code),
+            CofactorClass::FoldingEssentialLigand => {
+                if code.is_alkaline_earth_cation() {
+                    self.passes_primary_prosthetic_consensus(code)
+                } else {
+                    self.passes_primary_substrate_consensus(code)
+                }
             }
             CofactorClass::ReversibleCatalyticSubstrate => {
-                let occ = self.family_occupancy(code);
-                occ.total_entries < PRIMARY_SUBSTRATE_CONSENSUS_MIN_PDBS
-                    || u32::from(occ.holo_entries).saturating_mul(10)
-                        >= u32::from(occ.total_entries)
+                self.passes_primary_substrate_consensus(code)
             }
         }
     }
@@ -3703,6 +3977,50 @@ fn collect_same_accession_cofactor_census(
     collect_same_accession_cofactor_census_generic(p3d, target_acc_str, scope, policy)
 }
 
+/// Reprojects sibling metal donor contacts into `primary_3d.atoms0` via both construct-mapped
+/// donors (`primary_proj`) and direct template-to-template `FrameProjection(rep_p3d -> primary_3d)`
+/// so even a deleted metal-coordinating donor on an AFDB + holo-propagated template (e.g.,
+/// `P18146 ΔC350`) is preserved in primary template coordinates for Stage-4 parent-frame
+/// `METAL_LIGAND` lock reconciliation (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
+fn reproject_sibling_metal_donors_to_primary(
+    cand_metal_construct_positions: &[usize],
+    rep_p3d: &PrecomputedCluster3d,
+    rep_atoms_slice: &[u16],
+    primary_proj: &AtomConstructProjection,
+    primary_3d: &PrecomputedCluster3d,
+    out: &mut ValidatedHoloCofactorResult,
+) {
+    let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
+    for &q_idx in cand_metal_construct_positions {
+        if let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
+            && let Ok(prim_u16) = u16::try_from(prim_a)
+        {
+            reprojected_primary_atoms.push(prim_u16);
+        }
+    }
+    let rep_res = rep_p3d.active_3d_residues();
+    let prim_res = primary_3d.active_3d_residues();
+    if !rep_atoms_slice.is_empty() && !rep_res.is_empty() && !prim_res.is_empty() {
+        let tpl_proj = FrameProjection::<ModelAtom, ModelAtom>::build(rep_res, prim_res);
+        for &rep_atom_u16 in rep_atoms_slice {
+            let rep_idx = usize::from(rep_atom_u16);
+            if let Some(rep_p0) = Pos0::<ModelAtom>::try_from_usize(rep_idx)
+                && let Some(prim_p0) = tpl_proj.project_0based(rep_p0)
+                && prim_p0.as_usize() < primary_3d.atoms0.len()
+                && rep_res.get(rep_idx) == prim_res.get(prim_p0.as_usize())
+                && let Ok(prim_u16) = u16::try_from(prim_p0.as_usize())
+            {
+                reprojected_primary_atoms.push(prim_u16);
+            }
+        }
+    }
+    if !reprojected_primary_atoms.is_empty() {
+        out.vetted_primary_metal_atom_contacts.extend_merge(
+            &VettedPrimaryMetalAtomContactsBuf::from_unsorted(reprojected_primary_atoms),
+        );
+    }
+}
+
 fn merge_verified_sibling_cofactor_into_primary(
     cand: &SiblingConsensusCandidate,
     rep_p3d: &PrecomputedCluster3d,
@@ -3717,7 +4035,7 @@ fn merge_verified_sibling_cofactor_into_primary(
     let Some(&rep_span_entry) = rep_holo
         .verified_cofactor_spans
         .iter()
-        .find(|e| e.code == cand.code)
+        .find(|e| e.code == cand.code && e.tier.is_vetted_holo())
     else {
         return;
     };
@@ -3752,12 +4070,15 @@ fn merge_verified_sibling_cofactor_into_primary(
     if !out.verified_cofactors.contains(&cand.code) {
         out.verified_cofactors.push(cand.code);
     }
-    upsert_verified_holo_cofactor_span(
+    upsert_observed_holo_ligand(
         &mut out.verified_cofactor_spans,
-        VerifiedHoloCofactor {
+        ObservedHoloLigand {
             code: cand.code,
+            tier: rep_span_entry.tier,
+            in_primary_template: false,
             binding_span: rep_span_entry.binding_span,
             pdb_holo_occupancy: Some(cand.occupancy),
+            chemistry: rep_span_entry.chemistry,
         },
     );
     let pocket_dst = out.cofactor_pocket_mask.as_bool_mut_slice();
@@ -3780,45 +4101,17 @@ fn merge_verified_sibling_cofactor_into_primary(
             out.direct_primary_verified_cofactors.push(cand.code);
         }
         metal_occupancy.mark_admitted(&cand_metal_construct_positions);
-        // Reproject sibling metal donor contacts into `primary_3d.atoms0`:
-        // 1. Construct-mapped donors via `primary_proj` (exact construct alignment).
-        // 2. Direct template-to-template `FrameProjection(rep_p3d -> primary_3d)` so even a
-        //    deleted metal-coordinating donor on an AFDB + holo-propagated template (e.g.,
-        //    `P18146 ΔC350`) is preserved in primary template coordinates for Stage-4
-        //    parent-frame `METAL_LIGAND` lock reconciliation (`INV-W11-DISCORDANT-3D-STABILIZING-8`).
-        let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
-        for &q_idx in &cand_metal_construct_positions {
-            if let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
-                && let Ok(prim_u16) = u16::try_from(prim_a)
-            {
-                reprojected_primary_atoms.push(prim_u16);
-            }
-        }
-        let rep_atoms_slice = rep_holo
-            .vetted_primary_metal_atom_contacts
-            .as_ref()
-            .as_slice();
-        let rep_res = rep_p3d.active_3d_residues();
-        let prim_res = primary_3d.active_3d_residues();
-        if !rep_atoms_slice.is_empty() && !rep_res.is_empty() && !prim_res.is_empty() {
-            let tpl_proj = FrameProjection::<ModelAtom, ModelAtom>::build(rep_res, prim_res);
-            for &rep_atom_u16 in rep_atoms_slice {
-                let rep_idx = usize::from(rep_atom_u16);
-                if let Some(rep_p0) = Pos0::<ModelAtom>::try_from_usize(rep_idx)
-                    && let Some(prim_p0) = tpl_proj.project_0based(rep_p0)
-                    && prim_p0.as_usize() < primary_3d.atoms0.len()
-                    && rep_res.get(rep_idx) == prim_res.get(prim_p0.as_usize())
-                    && let Ok(prim_u16) = u16::try_from(prim_p0.as_usize())
-                {
-                    reprojected_primary_atoms.push(prim_u16);
-                }
-            }
-        }
-        if !reprojected_primary_atoms.is_empty() {
-            out.vetted_primary_metal_atom_contacts.extend_merge(
-                &VettedPrimaryMetalAtomContactsBuf::from_unsorted(reprojected_primary_atoms),
-            );
-        }
+        reproject_sibling_metal_donors_to_primary(
+            &cand_metal_construct_positions,
+            rep_p3d,
+            rep_holo
+                .vetted_primary_metal_atom_contacts
+                .as_ref()
+                .as_slice(),
+            primary_proj,
+            primary_3d,
+            out,
+        );
     }
 }
 
@@ -4149,95 +4442,93 @@ pub(crate) fn extend_unique_sorted_chain_ids(dst: &mut Vec<u32>, src: &[u32]) {
     }
 }
 
-fn merge_cofactor_metadata(
+#[inline]
+fn same_cofactor_code_label(a: &str, b: &str) -> bool {
+    match (
+        CofactorCode::from_ascii_trimmed(a),
+        CofactorCode::from_ascii_trimmed(b),
+    ) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
+#[inline]
+const fn biological_rank_key(ann: &crate::dto::CofactorAnnotationDto) -> (u8, u8) {
+    (ann.tier.dominance_rank(), ann.provenance as u8)
+}
+
+#[inline]
+fn spans_overlap_for_equal_tier(a: Option<ConstructSpan1>, b: Option<ConstructSpan1>) -> bool {
+    match (a, b) {
+        (Some(sa), Some(sb)) => {
+            sa.start_1based() <= sb.end_1based() && sb.start_1based() <= sa.end_1based()
+        }
+        _ => true,
+    }
+}
+
+/// Equal-tier commutative, associative, idempotent merge (`INV-C5`).
+fn merge_equal_tier_cofactor_into(
     dst: &mut crate::dto::CofactorAnnotationDto,
     src: &crate::dto::CofactorAnnotationDto,
 ) {
     extend_unique_sorted_chain_ids(&mut dst.chain_ids, &src.chain_ids);
+    dst.in_primary_template |= src.in_primary_template;
     dst.pdb_holo_occupancy =
         merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, src.pdb_holo_occupancy);
+    dst.chemistry = join_ligand_chemistry(dst.chemistry, src.chemistry);
+    dst.binding_span = ConstructSpan1::union_opt(dst.binding_span, src.binding_span);
     dst.fe_s_ligation_support = dst
         .fe_s_ligation_support
         .merge_stronger(src.fe_s_ligation_support);
+    dst.sync_wire_facts();
 }
 
-#[derive(Default)]
-struct AbsorbedCofactorMeta {
-    chain_ids: Vec<u32>,
-    pdb_holo_occupancy: Option<PdbHoloOccupancy>,
-    fe_s_ligation_support: Option<crate::dto::FeSLigationSupport>,
-}
-
-impl AbsorbedCofactorMeta {
-    fn absorb(&mut self, src: &crate::dto::CofactorAnnotationDto) {
-        self.chain_ids.extend_from_slice(&src.chain_ids);
-        self.pdb_holo_occupancy =
-            merge_pdb_holo_occupancy(self.pdb_holo_occupancy, src.pdb_holo_occupancy);
-        self.fe_s_ligation_support = Some(match self.fe_s_ligation_support {
-            Some(cur) => cur.merge_stronger(src.fe_s_ligation_support),
-            None => src.fe_s_ligation_support,
-        });
-    }
-
-    fn apply_into(self, dst: &mut crate::dto::CofactorAnnotationDto) {
-        extend_unique_sorted_chain_ids(&mut dst.chain_ids, &self.chain_ids);
-        dst.pdb_holo_occupancy =
-            merge_pdb_holo_occupancy(dst.pdb_holo_occupancy, self.pdb_holo_occupancy);
-        if let Some(sup) = self.fe_s_ligation_support {
-            dst.fe_s_ligation_support = dst.fe_s_ligation_support.merge_stronger(sup);
-        }
-    }
-}
-
-fn absorb_lower_provenance_group(
-    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
-    group: CanonicalCofactorGroup,
-    min_prov: crate::dto::CofactorProvenance,
-) -> AbsorbedCofactorMeta {
-    let mut absorbed = AbsorbedCofactorMeta::default();
-    for e in cofactors.iter() {
-        if e.provenance < min_prov
-            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
-        {
-            absorbed.absorb(e);
-        }
-    }
-    cofactors.retain(|e| {
-        !(e.provenance < min_prov
-            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group))
-    });
-    absorbed
-}
-
-fn merge_into_existing_cofactor_annotation(
-    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
-    idx: usize,
-    ann: &crate::dto::CofactorAnnotationDto,
-    group_opt: Option<CanonicalCofactorGroup>,
+/// Strictly dominant merge (`INV-C5`): dominant entry retains its own `(chemistry,
+/// in_primary_template, pdb_holo_occupancy, binding_span)` unconditionally, absorbing ONLY
+/// `chain_ids` and (between biological tiers) `fe_s_ligation_support`.
+fn absorb_subordinate_into_dominant(
+    dominant: &mut crate::dto::CofactorAnnotationDto,
+    subordinate: &crate::dto::CofactorAnnotationDto,
 ) {
-    merge_cofactor_metadata(&mut cofactors[idx], ann);
-    if ann.provenance > cofactors[idx].provenance {
-        let up = ann.provenance;
-        cofactors[idx].provenance = up;
-        cofactors[idx].verified_3d = up.is_verified_3d();
-        if ann.binding_span.is_some() {
-            cofactors[idx].binding_span = ann.binding_span;
-        }
-        if let Some(group) = group_opt {
-            let absorbed = absorb_lower_provenance_group(cofactors, group, up);
-            if let Some(e) = cofactors
-                .iter_mut()
-                .find(|e| e.label == ann.label && e.cofactor_class == ann.cofactor_class)
-            {
-                absorbed.apply_into(e);
+    extend_unique_sorted_chain_ids(&mut dominant.chain_ids, &subordinate.chain_ids);
+    if dominant.tier.is_biological_cofactor() && subordinate.tier.is_biological_cofactor() {
+        dominant.fe_s_ligation_support = dominant
+            .fe_s_ligation_support
+            .merge_stronger(subordinate.fe_s_ligation_support);
+    }
+}
+
+fn upsert_non_biological_cofactor(
+    cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
+    ann: crate::dto::CofactorAnnotationDto,
+) {
+    if ann.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal {
+        let mut dominated = false;
+        for e in cofactors.iter_mut() {
+            if e.tier.is_vetted_holo() && same_cofactor_code_label(&e.label, &ann.label) {
+                absorb_subordinate_into_dominant(e, &ann);
+                dominated = true;
             }
         }
-    } else if ann.provenance == cofactors[idx].provenance {
-        cofactors[idx].binding_span =
-            ConstructSpan1::union_opt(cofactors[idx].binding_span, ann.binding_span);
+        if dominated {
+            return;
+        }
+    }
+    if let Some(ex) = cofactors.iter_mut().find(|e| {
+        e.tier == ann.tier
+            && e.label == ann.label
+            && e.cofactor_class == ann.cofactor_class
+            && spans_overlap_for_equal_tier(e.binding_span, ann.binding_span)
+    }) {
+        merge_equal_tier_cofactor_into(ex, &ann);
+    } else {
+        cofactors.push(ann);
     }
 }
 
+/// Strictly commutative, associative, idempotent tier-isolated canonical cofactor upsert (`INV-C5`).
 pub(crate) fn upsert_cofactor_annotation_canonical(
     cofactors: &mut Vec<crate::dto::CofactorAnnotationDto>,
     mut ann: crate::dto::CofactorAnnotationDto,
@@ -4245,54 +4536,103 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
     ann.chain_ids.retain(|&id| id > 0);
     ann.chain_ids.sort_unstable();
     ann.chain_ids.dedup();
-    let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
-    let existing_idx = cofactors.iter().position(|e| {
-        e.label == ann.label
-            && e.cofactor_class == ann.cofactor_class
-            && match (e.binding_span, ann.binding_span) {
-                (Some(sa), Some(sb)) if e.provenance == ann.provenance => {
-                    sa.start_1based() <= sb.end_1based() && sb.start_1based() <= sa.end_1based()
-                }
-                _ => true,
-            }
-    });
-    if let Some(idx) = existing_idx {
-        merge_into_existing_cofactor_annotation(cofactors, idx, &ann, group_opt);
+    ann.sync_wire_facts();
+
+    if !ann.tier.is_biological_cofactor() {
+        upsert_non_biological_cofactor(cofactors, ann);
         return;
     }
-    let Some(group) = group_opt else {
-        cofactors.push(ann);
-        return;
-    };
-    let mut had_higher = false;
+
+    if ann.tier.is_vetted_holo() {
+        for e in cofactors.iter() {
+            if e.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                && same_cofactor_code_label(&e.label, &ann.label)
+            {
+                absorb_subordinate_into_dominant(&mut ann, e);
+            }
+        }
+        cofactors.retain(|e| {
+            !(e.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                && same_cofactor_code_label(&e.label, &ann.label))
+        });
+    }
+
+    let ann_rank = biological_rank_key(&ann);
+    let group_opt = canonical_cofactor_chemical_group(&ann.label, ann.cofactor_class);
+
+    // 1. Check if any existing biological entry strictly dominates `ann` (same label or same group).
+    let mut had_strictly_higher = false;
     for e in cofactors.iter_mut() {
-        if e.provenance > ann.provenance
-            && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
-        {
-            merge_cofactor_metadata(e, &ann);
-            had_higher = true;
+        if !e.tier.is_biological_cofactor() {
+            continue;
+        }
+        let matches = (e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+            || group_opt.is_some_and(|g| {
+                canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(g)
+            });
+        if matches && biological_rank_key(e) > ann_rank {
+            absorb_subordinate_into_dominant(e, &ann);
+            had_strictly_higher = true;
         }
     }
-    if had_higher {
+    if had_strictly_higher {
         return;
     }
-    absorb_lower_provenance_group(cofactors, group, ann.provenance).apply_into(&mut ann);
+
+    // 2. Absorb any existing strictly subordinate biological entries (same label or same group).
+    for e in cofactors.iter() {
+        if !e.tier.is_biological_cofactor() {
+            continue;
+        }
+        let matches = (e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+            || group_opt.is_some_and(|g| {
+                canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(g)
+            });
+        if matches && biological_rank_key(e) < ann_rank {
+            absorb_subordinate_into_dominant(&mut ann, e);
+        }
+    }
+    cofactors.retain(|e| {
+        if !e.tier.is_biological_cofactor() {
+            return true;
+        }
+        let matches = (e.label == ann.label && e.cofactor_class == ann.cofactor_class)
+            || group_opt.is_some_and(|g| {
+                canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(g)
+            });
+        !(matches && biological_rank_key(e) < ann_rank)
+    });
+
+    // 3. Equal-rank merge on exact same (label, class) with overlapping span.
+    if let Some(ex) = cofactors.iter_mut().find(|e| {
+        e.tier == ann.tier
+            && e.provenance == ann.provenance
+            && e.label == ann.label
+            && e.cofactor_class == ann.cofactor_class
+            && spans_overlap_for_equal_tier(e.binding_span, ann.binding_span)
+    }) {
+        merge_equal_tier_cofactor_into(ex, &ann);
+        return;
+    }
+
+    // 4. Equal-rank non-PdbHolo group deduplication (canonical shortest-label tiebreak).
     if ann.provenance != crate::dto::CofactorProvenance::PdbHolo
+        && let Some(group) = group_opt
         && let Some(ex) = cofactors.iter_mut().find(|e| {
-            e.provenance == ann.provenance
+            e.tier == ann.tier
+                && e.provenance == ann.provenance
                 && canonical_cofactor_chemical_group(&e.label, e.cofactor_class) == Some(group)
         })
     {
         if (ann.label.len(), ann.label.as_str()) < (ex.label.len(), ex.label.as_str()) {
-            merge_cofactor_metadata(&mut ann, ex);
-            ann.binding_span = ConstructSpan1::union_opt(ann.binding_span, ex.binding_span);
+            merge_equal_tier_cofactor_into(&mut ann, ex);
             *ex = ann;
         } else {
-            merge_cofactor_metadata(ex, &ann);
-            ex.binding_span = ConstructSpan1::union_opt(ex.binding_span, ann.binding_span);
+            merge_equal_tier_cofactor_into(ex, &ann);
         }
         return;
     }
+
     cofactors.push(ann);
 }
 
@@ -4301,33 +4641,48 @@ pub(crate) fn upsert_cofactor_annotation_canonical(
 pub(crate) fn annotation_from_verified_3d_code(
     code: CofactorCode,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
-    annotation_from_verified_3d_entry(VerifiedHoloCofactor {
+    let class = code.classify_cofactor()?;
+    let tier = CofactorEvidenceTier::default_for(
+        code.as_str(),
+        class,
+        crate::dto::CofactorProvenance::PdbHolo,
+    );
+    annotation_from_observed_holo_ligand(ObservedHoloLigand {
         code,
+        tier,
+        in_primary_template: true,
         binding_span: None,
         pdb_holo_occupancy: None,
+        chemistry: RawLigandChemistryDesc::UNKNOWN,
     })
 }
 
 #[inline]
 #[must_use]
-pub(super) fn annotation_from_verified_3d_entry(
-    entry: VerifiedHoloCofactor,
+pub(super) fn annotation_from_observed_holo_ligand(
+    entry: ObservedHoloLigand,
 ) -> Option<crate::dto::CofactorAnnotationDto> {
-    let cofactor_class = entry
-        .code
-        .classify_cofactor()
-        .filter(|&c| is_audit_cofactor_class(c))?;
+    let cofactor_class = entry.code.classify_cofactor()?;
     let provenance = crate::dto::CofactorProvenance::PdbHolo;
-    Some(crate::dto::CofactorAnnotationDto {
+    let mut dto = crate::dto::CofactorAnnotationDto {
         label: entry.code.as_str().to_owned(),
         cofactor_class,
+        tier: entry.tier,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        in_primary_template: entry.in_primary_template,
+        pdb_occupancy: None,
+        donor_count: None,
+        cys_donors: None,
+        min_dist_a: None,
         binding_span: entry.binding_span,
         chain_ids: Vec::new(),
         pdb_holo_occupancy: entry.pdb_holo_occupancy,
+        chemistry: entry.chemistry,
         fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
-    })
+    };
+    dto.sync_wire_facts();
+    Some(dto)
 }
 
 #[inline]
@@ -4336,14 +4691,23 @@ pub(super) fn annotation_from_cofactor_hint(
     hint: &str,
     provenance: crate::dto::CofactorProvenance,
 ) -> crate::dto::CofactorAnnotationDto {
+    let cofactor_class = pvault_core::types::classify_cofactor_hint(hint);
+    let tier = CofactorEvidenceTier::default_for(hint, cofactor_class, provenance);
     crate::dto::CofactorAnnotationDto {
         label: hint.to_owned(),
-        cofactor_class: pvault_core::types::classify_cofactor_hint(hint),
+        cofactor_class,
+        tier,
         provenance,
         verified_3d: provenance.is_verified_3d(),
+        in_primary_template: false,
+        pdb_occupancy: None,
+        donor_count: None,
+        cys_donors: None,
+        min_dist_a: None,
         binding_span: None,
         chain_ids: Vec::new(),
         pdb_holo_occupancy: None,
+        chemistry: RawLigandChemistryDesc::UNKNOWN,
         fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
     }
 }
@@ -4390,7 +4754,7 @@ fn token_is_soft_thiolate_metal(tok: &str, class: CofactorClass) -> bool {
 }
 
 /// Exempts soft $d^{10}$ `Zn`/`Cd`/`Cu` and mononuclear `Fe`-thiolate cages from oxidizing
-/// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`).
+/// `SHuffle`/`Origami` recommendations (`INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-C4`).
 #[must_use]
 pub(super) fn has_soft_thiolate_metal_cage(
     cofactors: &[crate::dto::CofactorAnnotationDto],
@@ -4401,7 +4765,8 @@ pub(super) fn has_soft_thiolate_metal_cage(
     }
     surf.metal_coordinated_cysteines_count >= 2
         && cofactors.iter().any(|cf| {
-            cf.cofactor_class == CofactorClass::ProstheticMetalOrRedox
+            cf.tier.is_biological_cofactor()
+                && cf.cofactor_class == CofactorClass::ProstheticMetalOrRedox
                 && cf
                     .label
                     .split('/')
@@ -4409,27 +4774,29 @@ pub(super) fn has_soft_thiolate_metal_cage(
         })
 }
 
-/// Returns `true` iff `cofactors` contains a flavin prosthetic cofactor (`FAD`, `FMN`, or
-/// `"flavin"`) via canonical chemical-group matching (`RW-7`).
+/// Returns `true` iff `cofactors` contains a biological flavin prosthetic cofactor (`FAD`, `FMN`,
+/// or `"flavin"`) via canonical chemical-group matching (`RW-7`, `INV-C4`).
 #[inline]
 #[must_use]
 pub(crate) fn has_flavin_prosthetic_cofactor(
     cofactors: &[crate::dto::CofactorAnnotationDto],
 ) -> bool {
     cofactors.iter().any(|cf| {
-        canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
-            == Some(CanonicalCofactorGroup::Flavin)
+        cf.tier.is_biological_cofactor()
+            && canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+                == Some(CanonicalCofactorGroup::Flavin)
     })
 }
 
-/// Returns `true` iff `cofactors` contains a pyridine nucleotide cofactor (`NAD`, `NAP`, `NAI`,
-/// `NDP`, or `"NAD(P)"`) via canonical chemical-group matching (`RW-7`).
+/// Returns `true` iff `cofactors` contains a biological pyridine nucleotide cofactor (`NAD`,
+/// `NAP`, `NAI`, `NDP`, or `"NAD(P)"`) via canonical chemical-group matching (`RW-7`, `INV-C4`).
 #[inline]
 #[must_use]
 pub(crate) fn has_nad_cofactor(cofactors: &[crate::dto::CofactorAnnotationDto]) -> bool {
     cofactors.iter().any(|cf| {
-        canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
-            == Some(CanonicalCofactorGroup::Nad)
+        cf.tier.is_biological_cofactor()
+            && canonical_cofactor_chemical_group(&cf.label, cf.cofactor_class)
+                == Some(CanonicalCofactorGroup::Nad)
     })
 }
 

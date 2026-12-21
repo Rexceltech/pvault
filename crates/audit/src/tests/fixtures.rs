@@ -1026,14 +1026,34 @@ pub(crate) fn assert_coherent(rep: &ConstructAuditReportDto, ctx: &str) {
             rep.audit_checks.disulfides_and_surface_3d
         );
     }
-    // Zero SmallMoleculeLigandOrInhibitor in cofactors[] (INV-W9-COF-NO-DRUGS).
-    assert!(
-        !rep.cofactors.iter().any(|c| c.cofactor_class
-            == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor),
-        "{ctx}: SmallMoleculeLigandOrInhibitor leaked into report.cofactors"
-    );
+    assert_cofactor_tier_invariants(&rep.cofactors, &format!("{ctx} report.cofactors"));
     assert_coherent_chains_and_dna(rep, ctx);
     assert_coherent_finding_spans(rep, ctx);
+}
+
+fn assert_cofactor_tier_invariants(cofs: &[crate::dto::CofactorAnnotationDto], scope: &str) {
+    for c in cofs {
+        if c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor {
+            assert!(
+                c.tier == crate::dto::CofactorEvidenceTier::SmallMoleculeOrInhibitor
+                    && c.verified_3d
+                    && c.provenance == crate::dto::CofactorProvenance::PdbHolo
+                    && c.in_primary_template,
+                "{scope}: SmallMoleculeLigandOrInhibitor '{}' has invalid tier/provenance: {:?}",
+                c.label,
+                c.tier
+            );
+        }
+        if c.tier == crate::dto::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal {
+            assert!(
+                c.verified_3d
+                    && c.provenance == crate::dto::CofactorProvenance::PdbHolo
+                    && c.in_primary_template,
+                "{scope}: LowOccupancyOrUnvettedMetal '{}' must be verified_3d PdbHolo in_primary_template",
+                c.label
+            );
+        }
+    }
 }
 
 fn assert_coherent_chains_and_dna(rep: &ConstructAuditReportDto, ctx: &str) {
@@ -1046,14 +1066,7 @@ fn assert_coherent_chains_and_dna(rep: &ConstructAuditReportDto, ctx: &str) {
                 ch.nglyc_sequon_spans
             );
         }
-        assert!(
-            !ch.cofactors.iter().any(|c| {
-                c.cofactor_class
-                    == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
-            }),
-            "{ctx}: SmallMoleculeLigandOrInhibitor leaked into chain #{} cofactors",
-            ch.chain_id
-        );
+        assert_cofactor_tier_invariants(&ch.cofactors, &format!("{ctx} chain #{}", ch.chain_id));
         if let Some(ref surf) = ch.surface_audit {
             // Disjoint unmodeled_3d_spans vs modeled 3D cysteines (INV-W9-CYS-DISJOINT-5).
             for sp in &ch.unmodeled_3d_spans {
@@ -1668,6 +1681,7 @@ impl<S: pvault_storage::backend::VaultStorage> crate::AuditSvc<'_, S> {
             pdom_bounds: PdomBoundsPresence::Absent,
             is_composite_windows: false,
             is_parent_anchored: false,
+            explicit_parent_residues: None,
         };
         let modality = crate::structural_model::Domain3dModality::classify(&p3d_arc, false);
         let dom = AdmittedDomainTemplate {

@@ -898,6 +898,7 @@ fn append_report_cofactors_text(
     out: &mut String,
     cofactors: &[pvault_audit::CofactorAnnotationDto],
 ) {
+    use pvault_audit::CofactorEvidenceTier;
     use std::fmt::Write as _;
 
     if cofactors.is_empty() {
@@ -905,12 +906,17 @@ fn append_report_cofactors_text(
     }
     let genuine: Vec<String> = cofactors
         .iter()
-        .filter(|c| c.cofactor_class != pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor)
+        .filter(|c| c.tier.is_biological_cofactor())
         .map(format_cofactor_annotation_text)
         .collect();
     let ligands: Vec<String> = cofactors
         .iter()
-        .filter(|c| c.cofactor_class == pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor)
+        .filter(|c| c.tier == CofactorEvidenceTier::SmallMoleculeOrInhibitor)
+        .map(format_bound_ligand_annotation_text)
+        .collect();
+    let unvetted: Vec<String> = cofactors
+        .iter()
+        .filter(|c| c.tier == CofactorEvidenceTier::LowOccupancyOrUnvettedMetal)
         .map(format_bound_ligand_annotation_text)
         .collect();
     if !genuine.is_empty() {
@@ -918,6 +924,13 @@ fn append_report_cofactors_text(
     }
     if !ligands.is_empty() {
         let _ = writeln!(out, "  Bound Ligand / Pocket: {}", ligands.join(", "));
+    }
+    if !unvetted.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Low-Occupancy / Unvetted Crystal Ligands: {}",
+            unvetted.join(", ")
+        );
     }
 }
 
@@ -929,24 +942,45 @@ fn format_cofactor_provenance_text(prov: pvault_audit::CofactorProvenance) -> &'
     }
 }
 
-fn format_cofactor_class_label(cls: pvault_audit::CofactorClass) -> &'static str {
-    match cls {
-        pvault_audit::CofactorClass::ProstheticMetalOrRedox => "prosthetic",
-        pvault_audit::CofactorClass::FoldingEssentialLigand => "folding-essential",
-        pvault_audit::CofactorClass::ReversibleCatalyticSubstrate => "substrate",
-        pvault_audit::CofactorClass::SmallMoleculeLigandOrInhibitor => "ligand",
+fn format_cofactor_tier_label(tier: pvault_audit::CofactorEvidenceTier) -> &'static str {
+    match tier {
+        pvault_audit::CofactorEvidenceTier::ProstheticOrVettedMetal => "prosthetic/vetted",
+        pvault_audit::CofactorEvidenceTier::CatalyticNucleotideOrSubstrate => "catalytic substrate",
+        pvault_audit::CofactorEvidenceTier::SmallMoleculeOrInhibitor => "small molecule",
+        pvault_audit::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal => "low-occ/unvetted",
+        pvault_audit::CofactorEvidenceTier::FamilyOrSequencePrior => "family prior",
+    }
+}
+
+fn format_cofactor_facts_suffix(c: &pvault_audit::CofactorAnnotationDto) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ref occ) = c.pdb_occupancy {
+        parts.push(format!("{occ} PDB"));
+    }
+    if let Some(donors) = c.donor_count {
+        parts.push(format!("{donors}d"));
+    }
+    if let Some(dist) = c.min_dist_a {
+        parts.push(format!("{dist:.1}A"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", parts.join(" "))
     }
 }
 
 fn format_cofactor_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
     let src = format_cofactor_provenance_text(c.provenance);
-    let cls = format_cofactor_class_label(c.cofactor_class);
-    format!("{} [{cls}, {src}]", c.label)
+    let tier = format_cofactor_tier_label(c.tier);
+    let facts = format_cofactor_facts_suffix(c);
+    format!("{} [{tier}, {src}{facts}]", c.label)
 }
 
 fn format_bound_ligand_annotation_text(c: &pvault_audit::CofactorAnnotationDto) -> String {
     let src = format_cofactor_provenance_text(c.provenance);
-    format!("{} ({src})", c.label)
+    let facts = format_cofactor_facts_suffix(c);
+    format!("{} ({src}{facts})", c.label)
 }
 
 fn append_batch_and_dms_audit_text(

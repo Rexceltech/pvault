@@ -843,8 +843,10 @@ impl CofactorCode {
                 "TPP" | "TDP" => Some(G::Thiamine),
                 "BTN" => Some(G::Biotin),
                 "B12" | "CNC" | "COB" => Some(G::Cobalamin),
-                "GDP" | "GTP" | "GNP" | "GSP" | "GCP" => Some(G::GuanineNucleotide),
-                "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" => Some(G::AdenineNucleotide),
+                "GDP" | "GTP" | "GNP" | "GSP" | "GCP" | "DGP" | "GMP" => Some(G::GuanineNucleotide),
+                "ATP" | "ADP" | "AMP" | "ANP" | "ACP" | "AGS" | "APC" | "DTP" => {
+                    Some(G::AdenineNucleotide)
+                }
                 "NAD" | "NAI" | "NAP" | "NDP" => Some(G::Nad),
                 "SAM" | "SAH" => Some(G::Sam),
                 "COA" | "ACO" => Some(G::Coa),

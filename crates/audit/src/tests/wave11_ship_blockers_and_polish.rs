@@ -757,17 +757,14 @@ fn wave11_cleaved_pdb_novelty_subject_binding_and_interior_sse_deletion() {
 
 #[test]
 fn wave11_apo_predicted_pdb_holo_cofactor_authority_monomer_and_negative_controls() {
-    let mk_cof =
-        |name: &str, verified_3d: bool, provenance: CofactorProvenance| CofactorAnnotationDto {
-            label: name.to_owned(),
-            cofactor_class: CofactorClass::ProstheticMetalOrRedox,
+    let mk_cof = |name: &str, verified_3d: bool, provenance: CofactorProvenance| {
+        CofactorAnnotationDto::new(
+            name,
+            CofactorClass::ProstheticMetalOrRedox,
             provenance,
             verified_3d,
-            binding_span: None,
-            chain_ids: Vec::new(),
-            pdb_holo_occupancy: None,
-            fe_s_ligation_support: crate::dto::FeSLigationSupport::default(),
-        };
+        )
+    };
     let mut p18146 = ChainEvaluatedSummary::short_circuit(1, None);
     p18146.template_caveats = vec![TemplateCaveatKind::ApoPredictedTemplate];
     p18146.cofactors = vec![mk_cof("ZN", true, CofactorProvenance::PdbHolo)];

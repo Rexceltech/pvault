@@ -295,12 +295,23 @@ fn canary_req1_biotin_gating_rejects_trastuzumab_and_leakv_and_preserves_canonic
             .audit_construct(&ConstructAuditQuery::new(&format!(">q\n{seq}\n")))
             .expect("audit");
         assert_coherent(label, &rep);
+        let btn = rep.chains[0]
+            .cofactors
+            .iter()
+            .find(|c| c.label.eq_ignore_ascii_case("BTN"))
+            .expect("BTN must be present (biological or transparent)");
         assert_eq!(
-            has_cofactor_code(&rep, "BTN"),
+            btn.tier.is_biological_cofactor(),
             expect_btn,
-            "{label}: unexpected BTN cofactor state, got {:?}",
-            rep.chains[0].cofactors
+            "{label}: unexpected biological BTN tier, got {btn:?}"
         );
+        if !expect_btn {
+            assert_eq!(
+                btn.tier,
+                pvault_audit::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+            );
+            assert!(!rep.has_observation_code(AuditObservationCode::CofactorSupplementationHint));
+        }
     }
 }
 

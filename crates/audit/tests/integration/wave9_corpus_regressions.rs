@@ -216,18 +216,16 @@ fn check_cases_8_to_11_edge_and_parity(corpus: &ProdCorpusHandle, data_dir: &Pat
     assert_eq!(rep8.audit_scope, AuditScope::AbortedAmbiguousInput);
     assert!(rep8.skipped_count >= 5);
 
-    // Case 9: OmpF P02931 (Membrane) — zero SmallMoleculeLigandOrInhibitor (QLB).
+    // Case 9: OmpF P02931 (Membrane) — SmallMoleculeLigandOrInhibitor (QLB) never enters biological tiers.
     let ompf = fetch_seq(svc, "P02931");
     let mut q9 = ConstructAuditQuery::new(&ompf);
     q9.intent = ConstructCompartmentIntent::Membrane;
     let rep9 = svc.audit_construct(&q9).expect("OmpF");
     assert_coherent("case9_ompf", &rep9);
-    assert!(
-        !rep9
-            .cofactors
-            .iter()
-            .any(|c| c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor)
-    );
+    assert!(!rep9.cofactors.iter().any(|c| {
+        c.cofactor_class == CofactorClass::SmallMoleculeLigandOrInhibitor
+            && c.tier.is_biological_cofactor()
+    }));
 
     // Case 10: BRCA2 P51587 (3,418 aa, include_epistasis: true) — VEP_LENGTH_LIMIT_SKIPPED.
     let brca2 = fetch_seq(svc, "P51587");

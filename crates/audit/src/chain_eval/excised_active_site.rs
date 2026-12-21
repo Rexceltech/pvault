@@ -24,10 +24,13 @@
 
 use super::holo_propagate::{
     COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
-    SameAccessionCofactorCensus, build_template_primary_census, classify_metal_valence,
-    compute_alkaline_mean_ca_neighbors_10a, has_compact_2donor_shell, has_compact_3donor_shell,
+    SameAccessionCofactorCensus, SiteSugarGateCtx, SiteSugarSpatialCtx, SugarChainPresence,
+    build_rebased_glycan_tree_sites, build_template_primary_census, classify_metal_valence,
+    compute_alkaline_mean_ca_neighbors_10a, elect_query_aligned_ref_accession,
+    has_compact_2donor_shell, has_compact_3donor_shell, is_atom_in_ref_acc,
+    is_crystallographic_buffer_sugar, is_excluded_site_sugar_3d,
     is_metal_coassist_organic_cofactor, passes_chain_local_contact_dist,
-    rebased_chain_ligand_entries, sites_spatially_colocalized,
+    rebased_chain_ligand_entries, resolve_chain_glycan_core_presence, sites_spatially_colocalized,
 };
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::DomainResidueMap;
@@ -58,10 +61,31 @@ pub(crate) enum ExcisedActiveSiteKind {
     /// Excised or axial-ligand-ablated organic prosthetic cofactor (heme/porphyrin, FAD/FMN,
     /// PLP, MGD, etc.) (`INV-W12-EXCISION-PROSTHETIC-DONORS-2`).
     HoloProstheticCofactor = 3,
+    /// Mutated or truncated direct contact residue of a primary-template catalytic nucleotide/
+    /// substrate (`GTP`, `GDP`, `DGP`, `ATP`, `ADP`, `IMP`, `NAD`, `SAM`, `COA`, etc.) or
+    /// nucleotide-co-assisted catalytic `MG` (`INV-C6`; emits `LIGAND_CONTACT_DISRUPTED` observation).
+    CatalyticLigandContact = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<ExcisedActiveSiteKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ExcisedActiveSiteKind>>() == 1);
+
+impl ExcisedActiveSiteKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_hard_excision_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::HoloMetalSite | Self::CatalyticMotif | Self::HoloProstheticCofactor
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_ligand_contact_disruption(self) -> bool {
+        matches!(self, Self::CatalyticLigandContact)
+    }
+}
 
 /// Structured active-site excision/substitution record driving `EXCISED_METAL_OR_CATALYTIC_SITE`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -660,21 +684,80 @@ struct TemplateLigandBuckets<'a> {
     metals: Vec<RebasedLigandContactEntry<'a>>,
     organics: Vec<Vec<u16>>,
     prosthetics: Vec<RebasedLigandContactEntry<'a>>,
+    catalytic_substrates: Vec<RebasedLigandContactEntry<'a>>,
+    catalytic_mg: Vec<RebasedLigandContactEntry<'a>>,
+}
+
+/// Filters `raw_atoms` to the query-aligned reference accession on chimeric fusion templates
+/// (`ref_segments`), matching `holo_propagate.rs` SSOT (`INV-C6`).
+fn filter_contacts_to_target_acc(
+    p3d: &PrecomputedCluster3d,
+    target_acc: Option<&[u8; 16]>,
+    raw_atoms: &[u16],
+) -> Option<Vec<u16>> {
+    let Some(acc) = target_acc else {
+        return Some(raw_atoms.to_vec());
+    };
+    if raw_atoms.is_empty() {
+        return None;
+    }
+    let segs = &p3d.resolved_3d.ref_segments;
+    let atoms_len = p3d.atoms0.len();
+    let in_seg: Vec<u16> = raw_atoms
+        .iter()
+        .copied()
+        .filter(|&a| is_atom_in_ref_acc(segs, acc, usize::from(a), atoms_len))
+        .collect();
+    if in_seg.is_empty() || in_seg.len().saturating_mul(2) < raw_atoms.len() {
+        None
+    } else {
+        Some(in_seg)
+    }
 }
 
 fn collect_template_ligand_buckets<'a, S: VaultStorage>(
     p3d_reader: Option<&'a StructureVaultReader<S>>,
     p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    template_res: &[Residue],
 ) -> TemplateLigandBuckets<'a> {
+    use pvault_core::types::CofactorClass;
+
     let mut buckets = TemplateLigandBuckets {
         metals: Vec::new(),
         organics: Vec::new(),
         prosthetics: Vec::new(),
+        catalytic_substrates: Vec::new(),
+        catalytic_mg: Vec::new(),
     };
     let Some(reader) = p3d_reader else {
         return buckets;
     };
-    for lig in rebased_chain_ligand_entries(reader, p3d) {
+    let raw_entries = rebased_chain_ligand_entries(reader, p3d);
+    if raw_entries.is_empty() {
+        return buckets;
+    }
+    let target_acc = (!p3d.resolved_3d.ref_segments.is_empty())
+        .then(|| {
+            elect_query_aligned_ref_accession(&p3d.resolved_3d.ref_segments, proj, p3d.atoms0.len())
+        })
+        .flatten();
+    let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
+        p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+        p3d.atoms0.len(),
+    );
+    let glycan_core_sites =
+        build_rebased_glycan_tree_sites(p3d, template_res, &canon_gaps, &raw_entries);
+    let glycan_core_presence = p3d
+        .p3d_chain_id()
+        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+            resolve_chain_glycan_core_presence(
+                &reader.index_view().soa_3d(),
+                cid.get() as usize,
+                target_acc.as_ref(),
+            )
+        });
+    for lig in &raw_entries {
         if !passes_chain_local_contact_dist(lig.chemistry) || lig.contact_positions.is_empty() {
             continue;
         }
@@ -682,9 +765,49 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
             buckets.organics.push(lig.contact_positions.to_vec());
         }
         if pvault_3d::MetalClass::from_code(lig.code).is_some() {
-            buckets.metals.push(lig);
+            if lig.code.as_str() == "MG"
+                && let Some(scoped_atoms) =
+                    filter_contacts_to_target_acc(p3d, target_acc.as_ref(), &lig.contact_positions)
+            {
+                buckets.catalytic_mg.push(RebasedLigandContactEntry {
+                    code: lig.code,
+                    chemistry: lig.chemistry,
+                    contact_positions: std::borrow::Cow::Owned(scoped_atoms),
+                });
+            }
+            buckets.metals.push(lig.clone());
         } else if lig.code.is_polyatomic_prosthetic_cofactor() {
-            buckets.prosthetics.push(lig);
+            buckets.prosthetics.push(lig.clone());
+        } else if matches!(
+            lig.code.classify_cofactor(),
+            Some(
+                CofactorClass::FoldingEssentialLigand | CofactorClass::ReversibleCatalyticSubstrate
+            )
+        ) && !is_crystallographic_buffer_sugar(lig.code)
+            && !is_excluded_site_sugar_3d(&SiteSugarGateCtx {
+                code: lig.code,
+                chemistry: lig.chemistry,
+                contact_atoms: lig.contact_positions.as_ref(),
+                glycan_core_presence,
+                spatial: Some(SiteSugarSpatialCtx {
+                    atoms0: &p3d.atoms0,
+                    template_residues: template_res,
+                    canon_gaps: &canon_gaps,
+                    glycan_core_sites: &glycan_core_sites,
+                    ca_blocks: None,
+                }),
+            })
+            && let Some(scoped_atoms) =
+                filter_contacts_to_target_acc(p3d, target_acc.as_ref(), &lig.contact_positions)
+            && scoped_atoms.len() >= 2
+        {
+            buckets
+                .catalytic_substrates
+                .push(RebasedLigandContactEntry {
+                    code: lig.code,
+                    chemistry: lig.chemistry,
+                    contact_positions: std::borrow::Cow::Owned(scoped_atoms),
+                });
         }
     }
     buckets
@@ -695,9 +818,11 @@ struct LazyActiveSiteResources<'a, S: VaultStorage> {
     p3d: &'a PrecomputedCluster3d,
     template_res: &'a [Residue],
     proj: &'a AtomConstructProjection,
+    explicit_parent: Option<&'a [Residue]>,
     scope: std::cell::OnceCell<DomakSiteScope>,
     sg_mask: std::cell::OnceCell<Vec<bool>>,
     census: std::cell::OnceCell<Option<SameAccessionCofactorCensus>>,
+    parent_proj: std::cell::OnceCell<Option<AtomConstructProjection>>,
 }
 
 impl<'a, S: VaultStorage> LazyActiveSiteResources<'a, S> {
@@ -706,16 +831,33 @@ impl<'a, S: VaultStorage> LazyActiveSiteResources<'a, S> {
         p3d: &'a PrecomputedCluster3d,
         template_res: &'a [Residue],
         proj: &'a AtomConstructProjection,
+        explicit_parent: Option<&'a [Residue]>,
     ) -> Self {
         Self {
             p3d_reader,
             p3d,
             template_res,
             proj,
+            explicit_parent,
             scope: std::cell::OnceCell::new(),
             sg_mask: std::cell::OnceCell::new(),
             census: std::cell::OnceCell::new(),
+            parent_proj: std::cell::OnceCell::new(),
         }
+    }
+
+    fn qualified_parent_proj(&self) -> Option<(&AtomConstructProjection, &[Residue])> {
+        let parent = self.explicit_parent?;
+        let opt = self.parent_proj.get_or_init(|| {
+            if parent.is_empty() {
+                return None;
+            }
+            let p_proj = AtomConstructProjection::build(self.p3d, parent);
+            let p_cov = p_proj.projected_identity_and_coverage(self.template_res, parent, 0);
+            (p_cov.aligned_pairs > 0 && p_cov.pct_id_1d >= MIN_EXCISED_METAL_TEMPLATE_ID_PCT)
+                .then_some(p_proj)
+        });
+        opt.as_ref().map(|p| (p, parent))
     }
 
     fn scope(&self) -> &DomakSiteScope {
@@ -1196,9 +1338,278 @@ fn detect_source_b_excised_catalytic_motifs<S: VaultStorage>(
     }
 }
 
-/// Detects template-side excised/mutated bio-metal coordination sites (Source A, `pct_id >= 85%`)
-/// and completely excised 3D-corroborated catalytic motifs (Source B, `pct_id >= 90%`) inside
-/// DOMAK-overlapped domains of an experimental `.p3d` template (`INV-CMM-1`, `0.0000` WT FPR).
+/// Evaluates Rule A (exact `INV-C3` pocket-conservation negation) and Rule B (explicit
+/// parent-anchored single-construct user mutation/deletion in template atom coordinates) over a
+/// single DOMAK-scoped catalytic substrate pocket component (`INV-C6`).
+fn evaluate_catalytic_substrate_component<S: VaultStorage>(
+    comp: &[u16],
+    res: &LazyActiveSiteResources<'_, S>,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+) -> Option<(u16, u16, Vec<ConstructSpan1>)> {
+    let mut total_contacts = 0usize;
+    let mut mapped_contacts = 0usize;
+    let mut exact_matches = 0usize;
+    let mut parent_mutated = false;
+    let mut spans = Vec::new();
+    let parent_ctx = res.qualified_parent_proj();
+
+    for &raw_a in comp {
+        let a_idx = usize::from(raw_a);
+        let Some(&t_res) = res.template_res.get(a_idx) else {
+            continue;
+        };
+        total_contacts += 1;
+        let query_opt = res
+            .proj
+            .atom_to_construct_usize(a_idx)
+            .and_then(|q0| win_slice.get(q0).copied().map(|r| (q0, r)));
+        if let Some((local_q, q_res)) = query_opt {
+            mapped_contacts += 1;
+            if q_res == t_res {
+                exact_matches += 1;
+            } else {
+                let cq = residue_map
+                    .and_then(|m| m.local_to_construct0(local_q))
+                    .unwrap_or(local_q);
+                if let Ok(p1) = u16::try_from(cq.saturating_add(1))
+                    && let Some(sp) = ConstructSpan1::from_raw_1based(p1, p1)
+                {
+                    spans.push(sp);
+                }
+            }
+        }
+        if let Some((p_proj, parent)) = parent_ctx
+            && let Some(p_res) = p_proj
+                .atom_to_construct_usize(a_idx)
+                .and_then(|pq| parent.get(pq).copied())
+        {
+            match query_opt {
+                None => parent_mutated = true,
+                Some((_, q_res)) if q_res != p_res => parent_mutated = true,
+                _ => {}
+            }
+        }
+    }
+    if total_contacts < 2 {
+        return None;
+    }
+    // Rule A (universal monotone pocket-conservation negation matching `INV-C3`):
+    let rule_a_broken = mapped_contacts < 2
+        || mapped_contacts.saturating_mul(2) < total_contacts
+        || exact_matches.saturating_mul(10) < mapped_contacts.saturating_mul(7);
+    (rule_a_broken || parent_mutated).then(|| {
+        (
+            u16::try_from(exact_matches).unwrap_or(u16::MAX),
+            u16::try_from(total_contacts).unwrap_or(u16::MAX),
+            spans,
+        )
+    })
+}
+
+/// Evaluates Rule A (`INV-C3` co-assisted `MG` donor-conservation negation, including backbone-only
+/// P-loop `MG` parity) and Rule B (explicit parent-anchored user mutation/deletion) over a single
+/// DOMAK-scoped catalytic `MG` component (`INV-C6`).
+fn evaluate_catalytic_mg_component<S: VaultStorage>(
+    comp: &[u16],
+    chem: RawLigandChemistryDesc,
+    res: &LazyActiveSiteResources<'_, S>,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+) -> Option<(u16, u16, Vec<ConstructSpan1>)> {
+    let eval_ctx = MetalSiteComponentEval {
+        p3d: res.p3d,
+        template_res: res.template_res,
+        template_sg_mask: res.sg_mask(),
+        proj: res.proj,
+        win_slice,
+        residue_map,
+    };
+    let stats = build_cmm_summaries_for_component(
+        comp,
+        pvault_3d::MetalClass::AlkalineEarthHard,
+        &eval_ctx,
+    );
+    let tpl_alk = stats
+        .tpl_ms
+        .template_alkaline_donors
+        .saturating_add(stats.tpl_ms.template_backbone_carbonyl_donors);
+    let qry_alk = stats
+        .qry_ms
+        .query_alkaline_donors
+        .saturating_add(stats.qry_ms.query_backbone_carbonyl_donors);
+    let mut total_contacts = 0usize;
+    let mut exact_matches = 0usize;
+    let mut parent_mutated = false;
+    let mut spans = stats.spans;
+    let parent_ctx = res.qualified_parent_proj();
+
+    for &raw_a in comp {
+        let a_idx = usize::from(raw_a);
+        let Some(&t_res) = res.template_res.get(a_idx) else {
+            continue;
+        };
+        total_contacts += 1;
+        let query_opt = res
+            .proj
+            .atom_to_construct_usize(a_idx)
+            .and_then(|q0| win_slice.get(q0).copied().map(|r| (q0, r)));
+        if let Some((local_q, q_res)) = query_opt {
+            if q_res == t_res {
+                exact_matches += 1;
+            } else {
+                let cq = residue_map
+                    .and_then(|m| m.local_to_construct0(local_q))
+                    .unwrap_or(local_q);
+                if let Ok(p1) = u16::try_from(cq.saturating_add(1))
+                    && let Some(sp) = ConstructSpan1::from_raw_1based(p1, p1)
+                    && !spans.contains(&sp)
+                {
+                    spans.push(sp);
+                }
+            }
+        }
+        if let Some((p_proj, parent)) = parent_ctx
+            && let Some(p_res) = p_proj
+                .atom_to_construct_usize(a_idx)
+                .and_then(|pq| parent.get(pq).copied())
+        {
+            match query_opt {
+                None => parent_mutated = true,
+                Some((_, q_res)) if q_res != p_res => parent_mutated = true,
+                _ => {}
+            }
+        }
+    }
+    let rule_a_broken = if tpl_alk >= 1 {
+        qry_alk == 0
+    } else if stats.tpl_ms.template_alkaline_donors == 0
+        && chem.has_backbone_donor()
+        && chem.donor_atom_count >= 1
+    {
+        exact_matches == 0
+    } else {
+        false
+    };
+    (rule_a_broken || parent_mutated).then(|| {
+        (
+            u16::try_from(exact_matches).unwrap_or(u16::MAX),
+            u16::try_from(total_contacts).unwrap_or(u16::MAX),
+            spans,
+        )
+    })
+}
+
+/// Template-side chimera-scoped, DOMAK-scoped, consensus-gated `LIGAND_CONTACT_DISRUPTED`
+/// detector for primary-template catalytic nucleotides/substrates and co-localized `MG` (`INV-C6`).
+fn detect_source_c_catalytic_ligand_disruptions<S: VaultStorage>(
+    res: &LazyActiveSiteResources<'_, S>,
+    buckets: &TemplateLigandBuckets<'_>,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+    template_accession: &str,
+    out: &mut Vec<ExcisedActiveSiteEntry>,
+) {
+    let already_hard_excised = |code_str: &str, entries: &[ExcisedActiveSiteEntry]| {
+        entries.iter().any(|e| {
+            matches!(
+                e.kind,
+                ExcisedActiveSiteKind::HoloMetalSite
+                    | ExcisedActiveSiteKind::HoloProstheticCofactor
+            ) && e.site_label.eq_ignore_ascii_case(code_str)
+        })
+    };
+
+    for lig in &buckets.catalytic_substrates {
+        if already_hard_excised(lig.code.as_str(), out)
+            || !any_raw_contact_changed(
+                &lig.contact_positions,
+                res.proj,
+                res.template_res,
+                win_slice,
+            )
+            || res
+                .census()
+                .is_some_and(|c| !c.passes_primary_substrate_consensus(lig.code))
+        {
+            continue;
+        }
+        let scope = res.scope();
+        for comp in split_cb_spatial_components(
+            &res.p3d.atoms0,
+            &lig.contact_positions,
+            PROSTHETIC_POCKET_CB_MAX_SQ,
+        ) {
+            if !scope.is_site_scoped(&comp, res.proj) {
+                continue;
+            }
+            if let Some((retained_donors, total_donors, spans)) =
+                evaluate_catalytic_substrate_component(&comp, res, win_slice, residue_map)
+            {
+                out.push(ExcisedActiveSiteEntry {
+                    kind: ExcisedActiveSiteKind::CatalyticLigandContact,
+                    template_accession: template_accession.to_owned(),
+                    site_label: lig.code.as_str().to_owned(),
+                    retained_donors,
+                    total_donors,
+                    spans,
+                });
+            }
+        }
+    }
+
+    if buckets.catalytic_mg.is_empty() || buckets.catalytic_substrates.is_empty() {
+        return;
+    }
+    for lig in &buckets.catalytic_mg {
+        if already_hard_excised(lig.code.as_str(), out)
+            || !any_raw_contact_changed(
+                &lig.contact_positions,
+                res.proj,
+                res.template_res,
+                win_slice,
+            )
+            || res
+                .census()
+                .is_some_and(|c| !c.passes_primary_substrate_consensus(lig.code))
+        {
+            continue;
+        }
+        let scope = res.scope();
+        for comp in split_cb_spatial_components(
+            &res.p3d.atoms0,
+            &lig.contact_positions,
+            COMPACT_METAL_SHELL_CB_MAX_SQ,
+        ) {
+            if !scope.is_site_scoped(&comp, res.proj) {
+                continue;
+            }
+            let co_assisted = buckets.catalytic_substrates.iter().any(|sub| {
+                sites_spatially_colocalized(&res.p3d.atoms0, &comp, &sub.contact_positions)
+            });
+            if !co_assisted {
+                continue;
+            }
+            if let Some((retained_donors, total_donors, spans)) =
+                evaluate_catalytic_mg_component(&comp, lig.chemistry, res, win_slice, residue_map)
+            {
+                out.push(ExcisedActiveSiteEntry {
+                    kind: ExcisedActiveSiteKind::CatalyticLigandContact,
+                    template_accession: template_accession.to_owned(),
+                    site_label: lig.code.as_str().to_owned(),
+                    retained_donors,
+                    total_donors,
+                    spans,
+                });
+            }
+        }
+    }
+}
+
+/// Detects template-side excised/mutated bio-metal coordination sites (Source A, `pct_id >= 85%`),
+/// Convenience wrapper for tests invoking [`detect_excised_metal_or_catalytic_sites_with_parent`]
+/// without an explicit parent sequence.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
     p3d_reader: Option<&StructureVaultReader<S>>,
@@ -1206,6 +1617,27 @@ pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
     proj: &AtomConstructProjection,
     win_slice: &[Residue],
     residue_map: Option<&DomainResidueMap>,
+) -> Vec<ExcisedActiveSiteEntry> {
+    detect_excised_metal_or_catalytic_sites_with_parent(
+        p3d_reader,
+        p3d,
+        proj,
+        win_slice,
+        residue_map,
+        None,
+    )
+}
+
+/// Explicit-parent-aware entry point for [`detect_excised_metal_or_catalytic_sites`] enabling
+/// `INV-C6` Rule B single-contact mutation detection strictly in template atom coordinates.
+#[must_use]
+pub(crate) fn detect_excised_metal_or_catalytic_sites_with_parent<S: VaultStorage>(
+    p3d_reader: Option<&StructureVaultReader<S>>,
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    win_slice: &[Residue],
+    residue_map: Option<&DomainResidueMap>,
+    explicit_parent: Option<&[Residue]>,
 ) -> Vec<ExcisedActiveSiteEntry> {
     if !p3d
         .resolved_3d
@@ -1232,8 +1664,9 @@ pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
         .primary_accession
         .as_deref()
         .unwrap_or("PDB");
-    let lazy_res = LazyActiveSiteResources::new(p3d_reader, p3d, template_res, proj);
-    let buckets = collect_template_ligand_buckets(p3d_reader, p3d);
+    let lazy_res =
+        LazyActiveSiteResources::new(p3d_reader, p3d, template_res, proj, explicit_parent);
+    let buckets = collect_template_ligand_buckets(p3d_reader, p3d, proj, template_res);
     let mut out = Vec::new();
     detect_source_a_excised_metals(
         &lazy_res,
@@ -1244,6 +1677,14 @@ pub(crate) fn detect_excised_metal_or_catalytic_sites<S: VaultStorage>(
         &mut out,
     );
     detect_source_a2_excised_prosthetics(
+        &lazy_res,
+        &buckets,
+        win_slice,
+        residue_map,
+        template_accession,
+        &mut out,
+    );
+    detect_source_c_catalytic_ligand_disruptions(
         &lazy_res,
         &buckets,
         win_slice,

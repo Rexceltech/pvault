@@ -3008,8 +3008,16 @@ fn wave3_glassbox_cofactor_and_ligand_evidence_terms() {
     crate::diagnostics::multimer::emit_complex_cofactor_diagnostics(&lig_agg, &[], &mut lig_d);
     let lig_flat = flatten_check_emissions(&lig_d.into_emissions(), std::slice::from_ref(&lig_ch));
     assert!(
-        lig_flat.is_empty(),
-        "Unclassified small-molecule ligand must remain in cofactors[] with zero issues: {lig_flat:?}"
+        !lig_flat.iter().any(|d| matches!(
+            d.code,
+            TestDiagCode::Observation(
+                AuditObservationCode::CofactorSupplementationHint
+                    | AuditObservationCode::CofactorBufferStabilityHint
+                    | AuditObservationCode::CofactorSubstrateNote
+                    | AuditObservationCode::FeSClusterO2LabileWarn
+            )
+        )),
+        "Small-molecule inhibitor ligand must remain in cofactors[] with zero biological cofactor hints: {lig_flat:?}"
     );
 }
 

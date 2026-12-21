@@ -374,7 +374,8 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         O::CofactorBufferStabilityHint
         | O::CofactorSubstrateNote
         | O::CofactorSupplementationHint
-        | O::FeSClusterO2LabileWarn => M::CofactorsAndMetals,
+        | O::FeSClusterO2LabileWarn
+        | O::LigandContactDisrupted => M::CofactorsAndMetals,
 
         O::ComplexBufferPhMismatch | O::IsoelectricCrashPh74 => M::BufferAndPi,
 
@@ -454,11 +455,22 @@ impl ApoPredictedCofactorAuthority {
                 continue;
             }
             saw_apo_chain = true;
-            let all_verified_pdb_holo = !summary.cofactors.is_empty()
-                && summary.cofactors.iter().all(|c| {
-                    c.verified_3d && c.provenance == crate::dto::CofactorProvenance::PdbHolo
-                });
-            if !all_verified_pdb_holo {
+            let mut has_bio_cofactor = false;
+            let mut all_bio_verified_pdb_holo = true;
+            for c in &summary.cofactors {
+                if !c.tier.is_biological_cofactor() {
+                    continue;
+                }
+                has_bio_cofactor = true;
+                if !c.verified_3d
+                    || c.provenance != crate::dto::CofactorProvenance::PdbHolo
+                    || !c.tier.is_vetted_holo()
+                {
+                    all_bio_verified_pdb_holo = false;
+                    break;
+                }
+            }
+            if !has_bio_cofactor || !all_bio_verified_pdb_holo {
                 return Self::UnverifiedApoTemplate;
             }
         }
@@ -742,7 +754,12 @@ fn resolve_skipped_modality_status(
             }
         }
         M::CofactorsAndMetals => {
-            if !report.cofactors.is_empty() || ctx.any_experimental_cofactor_authority {
+            if report
+                .cofactors
+                .iter()
+                .any(|c| c.tier.is_biological_cofactor())
+                || ctx.any_experimental_cofactor_authority
+            {
                 St::Partial
             } else {
                 St::NotEvaluated
@@ -908,14 +925,22 @@ pub(crate) fn finalize_epistemic_ledger(
     template_caveats.dedup();
     report.template_caveats = template_caveats;
 
-    let has_excised_metal_or_catalytic_conflict = report
+    let has_excised_or_disrupted_ligand = report
         .conflicts
         .iter()
-        .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite);
+        .any(|c| c.code == AuditConflictCode::ExcisedMetalOrCatalyticSite)
+        || report
+            .observations
+            .iter()
+            .any(|o| o.code == AuditObservationCode::LigandContactDisrupted);
+    let has_biological_cofactors = report
+        .cofactors
+        .iter()
+        .any(|c| c.tier.is_biological_cofactor());
     ensure_template_caveat_skips(
         &report.template_caveats,
-        !report.cofactors.is_empty(),
-        has_excised_metal_or_catalytic_conflict,
+        has_biological_cofactors,
+        has_excised_or_disrupted_ligand,
         ctx.apo_predicted_cofactor_authority,
         &mut report.skipped,
     );

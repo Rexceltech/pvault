@@ -13,8 +13,8 @@
 //!   predicates (`INV-STAGE23-DOMAIN-MAP-TOTALITY`).
 
 use crate::chain_eval::holo_propagate::{
-    SecretoryRedoxContext, VerifiedHoloCofactor, VettedCofactorContactsBuf,
-    VettedPrimaryMetalAtomContactsBuf, upsert_verified_holo_cofactor_span,
+    ObservedHoloLigand, SecretoryRedoxContext, VettedCofactorContactsBuf,
+    VettedPrimaryMetalAtomContactsBuf, upsert_observed_holo_ligand,
 };
 use crate::chain_eval::{
     CachedDomainEvoEntry, ChainBiologyStage1, ChainHomologyStage2, DomainCompleteness,
@@ -1272,7 +1272,7 @@ pub(crate) struct ProjectedDomain3d {
     /// Strictly coordinating metal/heme/Fe-S template atom indices (`is_coordinating_metal_or_cluster()`,
     /// isolated from organic inhibitors/substrates per `INV-CORE-METAL-INHIBITOR-ISO-4`).
     pub(crate) vetted_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
-    pub(crate) verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) verified_cofactor_spans: Vec<ObservedHoloLigand>,
     pub(crate) direct_fes_cys_construct_indices: Vec<usize>,
     pub(crate) provenance_segments: Vec<ProjectedDomainTemplateDto>,
     pub(crate) per_res_hse: Vec<pvault_3d::ResidueSpatialHotspot>,
@@ -1414,7 +1414,7 @@ pub(crate) struct WindowHoloVetting {
     pub(crate) construct_vetted_contacts: VettedCofactorContactsBuf,
     pub(crate) vetted_primary_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
     pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
-    pub(crate) construct_verified_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) construct_verified_cofactor_spans: Vec<ObservedHoloLigand>,
     pub(crate) sibling_apo_corroboration:
         crate::chain_eval::holo_propagate::SiblingApoCorroboration,
     pub(crate) exp_pdb_cofactor_census:
@@ -1493,7 +1493,7 @@ pub(crate) struct ChainStructuralModel {
     pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
     pub(crate) cofactor_pocket_mask: FrameMask<Construct>,
     pub(crate) verified_3d_cofactors: Vec<CofactorCode>,
-    pub(crate) verified_3d_cofactor_spans: Vec<VerifiedHoloCofactor>,
+    pub(crate) verified_3d_cofactor_spans: Vec<ObservedHoloLigand>,
     pub(crate) vetted_cofactor_contacts: VettedCofactorContactsBuf,
     /// Untruncated sorted, deduplicated 1-based construct coordinates of every Cys proven
     /// covalently disulfide-bridged (`per_res_hse` + `interchain_disulfide_mask`, excluding
@@ -2841,10 +2841,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             Vec::with_capacity(holo.verified_cofactor_spans.len());
         for entry in holo.verified_cofactor_spans {
             for projected in entry.project_with_map(residue_map, full_len) {
-                upsert_verified_holo_cofactor_span(
-                    &mut construct_verified_cofactor_spans,
-                    projected,
-                );
+                upsert_observed_holo_ligand(&mut construct_verified_cofactor_spans, projected);
             }
         }
         let construct_vetted_contacts = holo

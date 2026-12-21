@@ -7136,6 +7136,6 @@ mod tests {
         // Verify BioLiP2 artifact table remains untouched (Oracle 8 parity) and endogenous
         // substrates exclude crystallographic buffer sugars (`FRU`, `TRE`).
         assert_eq!(BIOLIP2_ARTIFACT_CODES.len(), 463);
-        assert_eq!(ENDOGENOUS_SUBSTRATE_CCD_CODES.len(), 53);
+        assert_eq!(ENDOGENOUS_SUBSTRATE_CCD_CODES.len(), 58);
     }
 }

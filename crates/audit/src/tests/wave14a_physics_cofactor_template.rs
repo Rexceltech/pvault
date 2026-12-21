@@ -2,7 +2,7 @@
 //! Ranking SSOT Unit & Property Tests (`INV-W14A-GLYCAN-SSOT-1`..`INV-W14A-DISULFIDE-RES-RANK-5`).
 
 use crate::chain_eval::excised_active_site::{ExcisedActiveSiteEntry, ExcisedActiveSiteKind};
-use crate::chain_eval::holo_propagate::{SiblingApoCorroboration, VerifiedHoloCofactor};
+use crate::chain_eval::holo_propagate::{ObservedHoloLigand, SiblingApoCorroboration};
 use crate::chain_eval::motifs::{ContextualMotifContext, partition_chain_motifs};
 use crate::chain_eval::outcomes::ResolvedDisulfideState;
 use crate::chain_eval::spine::templates::{compute_template_rank_key, exact_target_cov_pct};
@@ -397,22 +397,25 @@ fn wave14a_excised_metal_strips_cofactor_hints_per_chain_and_clears_pocket_mask(
 
     // 1. CA2-like chain with excised ZN (HoloMetalSite) AND surviving ZN annotation:
     let mut cofactors = vec![CofactorAnnotationDto {
-        label: "ZN".to_owned(),
-        cofactor_class: CofactorClass::ProstheticMetalOrRedox,
-        provenance: CofactorProvenance::PdbHolo,
-        verified_3d: true,
         chain_ids: vec![1],
         binding_span: Some(cspan(94, 96)),
-        pdb_holo_occupancy: None,
-        fe_s_ligation_support: FeSLigationSupport::VerifiedOrMotifSupported,
+        ..CofactorAnnotationDto::new(
+            "ZN",
+            CofactorClass::ProstheticMetalOrRedox,
+            CofactorProvenance::PdbHolo,
+            true,
+        )
     }];
     let mut model = ChainStructuralModel {
         cofactor_pocket_mask: FrameMask::from_vec(vec![true; 115]),
         verified_3d_cofactors: vec![zn],
-        verified_3d_cofactor_spans: vec![VerifiedHoloCofactor {
+        verified_3d_cofactor_spans: vec![ObservedHoloLigand {
             code: zn,
+            tier: crate::CofactorEvidenceTier::ProstheticOrVettedMetal,
+            in_primary_template: true,
             binding_span: Some(cspan(94, 96)),
             pdb_holo_occupancy: None,
+            chemistry: pvault_core::types::RawLigandChemistryDesc::UNKNOWN,
         }],
         excised_active_sites: vec![ExcisedActiveSiteEntry {
             kind: ExcisedActiveSiteKind::HoloMetalSite,
@@ -445,8 +448,9 @@ fn wave14a_excised_metal_strips_cofactor_hints_per_chain_and_clears_pocket_mask(
     // Downstream ChainCofactorAuditState resolves cleanly to ExcisedActiveSiteConflict
     // (zero COFACTOR_SUPPLEMENTATION_HINT, zero COFACTOR_BUFFER_STABILITY_HINT, zero COFACTOR_CHECK_SKIPPED).
     let state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: !cofactors.is_empty(),
+        has_annotations: cofactors.iter().any(|c| c.tier.is_biological_cofactor()),
         has_excised_active_sites: !model.excised_active_sites.is_empty(),
+        has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::None,
         exp_pdb_authority: ExpPdbCoverageAuthority::LowResOrUnannotated,
     });
@@ -495,15 +499,21 @@ fn wave14a_excised_metal_preserves_unrelated_intact_cofactor_and_ignores_catalyt
         cofactor_pocket_mask: FrameMask::from_vec(vec![true; 60]),
         verified_3d_cofactors: vec![zn, hem],
         verified_3d_cofactor_spans: vec![
-            VerifiedHoloCofactor {
+            ObservedHoloLigand {
                 code: zn,
+                tier: crate::CofactorEvidenceTier::ProstheticOrVettedMetal,
+                in_primary_template: true,
                 binding_span: Some(cspan(10, 15)),
                 pdb_holo_occupancy: None,
+                chemistry: pvault_core::types::RawLigandChemistryDesc::UNKNOWN,
             },
-            VerifiedHoloCofactor {
+            ObservedHoloLigand {
                 code: hem,
+                tier: crate::CofactorEvidenceTier::ProstheticOrVettedMetal,
+                in_primary_template: true,
                 binding_span: Some(cspan(30, 45)),
                 pdb_holo_occupancy: None,
+                chemistry: pvault_core::types::RawLigandChemistryDesc::UNKNOWN,
             },
         ],
         excised_active_sites: vec![

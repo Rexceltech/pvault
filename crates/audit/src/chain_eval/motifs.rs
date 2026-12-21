@@ -1,11 +1,13 @@
 //! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
 
 use super::holo_propagate::{
-    annotation_from_cofactor_hint, annotation_from_verified_3d_code,
-    annotation_from_verified_3d_entry, upsert_cofactor_annotation_canonical,
+    annotation_from_cofactor_hint, annotation_from_observed_holo_ligand,
+    annotation_from_verified_3d_code, upsert_cofactor_annotation_canonical,
 };
 use super::{ChainHomologyStage2, ChainStructureStage3, SingleChainAuditInput};
-use crate::dto::{ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorProvenance};
+use crate::dto::{
+    ChainSurfaceAuditDto, CofactorAnnotationDto, CofactorEvidenceTier, CofactorProvenance,
+};
 use crate::projection::AtomConstructProjection;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
@@ -389,11 +391,14 @@ fn merge_extra_cofactors(
         );
     }
     let has_specific_metal_or_fes = cofactors.iter().any(|c| {
-        let l = c.label.to_ascii_lowercase();
-        l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
+        c.tier.is_biological_cofactor() && {
+            let l = c.label.to_ascii_lowercase();
+            l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
+        }
     });
     let has_pdb_holo_prosthetic_metal_or_redox = cofactors.iter().any(|c| {
-        c.provenance == CofactorProvenance::PdbHolo
+        c.tier.is_prosthetic_or_vetted_metal()
+            && c.provenance == CofactorProvenance::PdbHolo
             && c.cofactor_class == pvault_core::types::CofactorClass::ProstheticMetalOrRedox
     });
     if let Some(s) = ctx.surface_audit
@@ -501,7 +506,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         }
     } else {
         for &entry in &model.verified_3d_cofactor_spans {
-            if let Some(ann) = annotation_from_verified_3d_entry(entry) {
+            if let Some(ann) = annotation_from_observed_holo_ligand(entry) {
                 upsert_cofactor_annotation_canonical(&mut motifs.cofactors, ann);
             }
         }
@@ -929,11 +934,18 @@ fn append_bayesian_pdom_cofactors(
             CofactorAnnotationDto {
                 label: pfam_cf.label.to_owned(),
                 cofactor_class: pfam_cf.cofactor_class,
+                tier: CofactorEvidenceTier::FamilyOrSequencePrior,
                 provenance: CofactorProvenance::Motif1d,
                 verified_3d: false,
+                in_primary_template: false,
+                pdb_occupancy: None,
+                donor_count: None,
+                cys_donors: None,
+                min_dist_a: None,
                 chain_ids: Vec::new(),
                 binding_span: None,
                 pdb_holo_occupancy: None,
+                chemistry: pvault_core::types::RawLigandChemistryDesc::UNKNOWN,
                 fe_s_ligation_support,
             },
         );
@@ -1047,11 +1059,18 @@ fn append_active_kinase_atp_cofactor_if_eligible(
         CofactorAnnotationDto {
             label: "ATP".to_owned(),
             cofactor_class: pvault_core::types::CofactorClass::ReversibleCatalyticSubstrate,
+            tier: CofactorEvidenceTier::FamilyOrSequencePrior,
             provenance: CofactorProvenance::Motif1d,
             verified_3d: false,
+            in_primary_template: false,
+            pdb_occupancy: None,
+            donor_count: None,
+            cys_donors: None,
+            min_dist_a: None,
             chain_ids: Vec::new(),
             binding_span: ps00107_hit.spans.first().copied(),
             pdb_holo_occupancy: None,
+            chemistry: pvault_core::types::RawLigandChemistryDesc::UNKNOWN,
             fe_s_ligation_support: crate::dto::FeSLigationSupport::VerifiedOrMotifSupported,
         },
     );

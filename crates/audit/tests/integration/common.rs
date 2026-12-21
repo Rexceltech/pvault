@@ -156,10 +156,28 @@ pub(crate) fn check_report_invariants(rep: &ConstructAuditReportDto) -> Vec<Stri
             rep.audit_checks.disulfides_and_surface_3d
         ));
     }
-    if rep.cofactors.iter().any(|c| {
-        c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
-    }) {
-        errs.push("SmallMoleculeLigandOrInhibitor leaked into report.cofactors".to_owned());
+    for c in &rep.cofactors {
+        if c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
+            && (c.tier != pvault_audit::CofactorEvidenceTier::SmallMoleculeOrInhibitor
+                || !c.verified_3d
+                || c.provenance != pvault_audit::CofactorProvenance::PdbHolo
+                || !c.in_primary_template)
+        {
+            errs.push(format!(
+                "SmallMoleculeLigandOrInhibitor '{}' has invalid tier/provenance in report.cofactors: {:?}",
+                c.label, c.tier
+            ));
+        }
+        if c.tier == pvault_audit::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+            && (!c.verified_3d
+                || c.provenance != pvault_audit::CofactorProvenance::PdbHolo
+                || !c.in_primary_template)
+        {
+            errs.push(format!(
+                "LowOccupancyOrUnvettedMetal '{}' must be verified_3d PdbHolo in_primary_template in report.cofactors",
+                c.label
+            ));
+        }
     }
     check_chain_cys_and_cofactor_invariants(rep, &mut errs);
     check_finding_span_invariants(rep, &mut errs);
@@ -222,13 +240,28 @@ fn check_chain_cys_and_cofactor_invariants(rep: &ConstructAuditReportDto, errs: 
                 ch.chain_id, ch.nglyc_sequon_spans
             ));
         }
-        if ch.cofactors.iter().any(|c| {
-            c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
-        }) {
-            errs.push(format!(
-                "SmallMoleculeLigandOrInhibitor leaked into chain #{} cofactors",
-                ch.chain_id
-            ));
+        for c in &ch.cofactors {
+            if c.cofactor_class == pvault_core::types::CofactorClass::SmallMoleculeLigandOrInhibitor
+                && (c.tier != pvault_audit::CofactorEvidenceTier::SmallMoleculeOrInhibitor
+                    || !c.verified_3d
+                    || c.provenance != pvault_audit::CofactorProvenance::PdbHolo
+                    || !c.in_primary_template)
+            {
+                errs.push(format!(
+                    "SmallMoleculeLigandOrInhibitor '{}' has invalid tier/provenance in chain #{} cofactors: {:?}",
+                    c.label, ch.chain_id, c.tier
+                ));
+            }
+            if c.tier == pvault_audit::CofactorEvidenceTier::LowOccupancyOrUnvettedMetal
+                && (!c.verified_3d
+                    || c.provenance != pvault_audit::CofactorProvenance::PdbHolo
+                    || !c.in_primary_template)
+            {
+                errs.push(format!(
+                    "LowOccupancyOrUnvettedMetal '{}' must be verified_3d PdbHolo in_primary_template in chain #{}",
+                    c.label, ch.chain_id
+                ));
+            }
         }
         let Some(ref surf) = ch.surface_audit else {
             continue;
