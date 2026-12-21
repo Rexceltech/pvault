@@ -429,4 +429,75 @@ impl FilterExpr {
             }
         }
     }
+
+    /// Returns the first positive-polarity canonical 5-digit Pfam family accession (`PF\d{5}`,
+    /// normalized to uppercase without version suffix) referenced on `family` at even `NOT`
+    /// nesting depth, or `None` if absent.
+    #[must_use]
+    pub fn first_positive_pfam_pf5_family_literal(&self) -> Option<String> {
+        self.extract_pfam_pf5_family_literal(false)
+    }
+
+    fn extract_pfam_pf5_family_literal(&self, negated: bool) -> Option<String> {
+        match self {
+            Self::Pred(FieldPredicate::FamilyName(sp)) => {
+                extract_pfam_pf5_from_string_pred(sp, negated)
+            }
+            Self::Not(inner) => inner.extract_pfam_pf5_family_literal(!negated),
+            Self::ClustersOf(inner) | Self::Chain(inner) | Self::Protein(inner) => {
+                inner.extract_pfam_pf5_family_literal(negated)
+            }
+            Self::And(children) | Self::Or(children) => children
+                .iter()
+                .find_map(|c| c.extract_pfam_pf5_family_literal(negated)),
+            Self::All
+            | Self::Empty
+            | Self::Handle(_)
+            | Self::Bitmap(_)
+            | Self::Abs(_)
+            | Self::Pred(_) => None,
+        }
+    }
+}
+
+fn normalize_pfam_pf5_accession(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 7 || !bytes[..2].eq_ignore_ascii_case(b"PF") {
+        return None;
+    }
+    let rest = &trimmed[2..];
+    let (digits, version) = match rest.split_once('.') {
+        Some((d, v)) => (d, Some(v)),
+        None => (rest, None),
+    };
+    if digits.len() == 5
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && version.is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(format!("PF{digits}"))
+    } else {
+        None
+    }
+}
+
+fn extract_pfam_pf5_from_string_pred(
+    sp: &super::fields::StringMatchPredicate,
+    negated: bool,
+) -> Option<String> {
+    use super::fields::StringMatchPredicate;
+
+    if sp.split_negation().1 != negated {
+        return None;
+    }
+    match sp {
+        StringMatchPredicate::Exact { pattern, .. } => normalize_pfam_pf5_accession(pattern),
+        StringMatchPredicate::Prefix { prefix, .. } => normalize_pfam_pf5_accession(prefix),
+        StringMatchPredicate::Contains { needle, .. } => normalize_pfam_pf5_accession(needle),
+        StringMatchPredicate::Suffix { suffix, .. } => normalize_pfam_pf5_accession(suffix),
+        StringMatchPredicate::InSet { values, .. } => values
+            .iter()
+            .find_map(|v| normalize_pfam_pf5_accession(v.as_str())),
+        StringMatchPredicate::AnyNonEmpty { .. } => None,
+    }
 }

@@ -5,9 +5,11 @@ use super::super::dto::{
     Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery,
 };
 use super::resolve::ChimericResolutionPolicy;
+use super::staged::StagedChainEntry;
 use crate::reader::conservation::VaultConservationExt;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
+use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
     CentroidCol1, DatasetProvenance, ProvenancePreset, RefSegmentTarget, Residue, SeqId,
     StructureSource, VaultEntityKind, extract_canonical_uniprot_base_ac_norm,
@@ -442,4 +444,90 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Ok(pairs)
     }
+}
+
+/// Evaluates 3D geometry, surface geometry, biological cofactor filtering, and an optional
+/// 3D [`pvault_3d::ConstellationSpec`] directly on a tenant-scoped staged structure chain
+/// (`@s_<16-hex>[#<chain>]`, `INV-STAGED-GEOM-ZERO-RECONSTRUCT-4`).
+pub fn measure_staged_chain_geometry(
+    chain: &StagedChainEntry,
+    contact_pairs: &[ResidueContactQuery],
+    constellation: Option<&pvault_3d::ConstellationSpec>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    let resolved_3d = &chain.precomputed_3d.resolved_3d;
+    let active_residues = chain.precomputed_3d.active_3d_residues();
+    let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
+    let ref_segments = resolved_3d.ref_segments.as_slice();
+    let coordinate_frame = if !ref_segments.is_empty()
+        || resolved_3d.secondary_accession.is_some()
+        || matches!(
+            chain.source,
+            StructureSource::AfdbSwissProt | StructureSource::AfdbProteome
+        ) {
+        GeometryCoordinateFrame::CanonicalUniprot
+    } else {
+        GeometryCoordinateFrame::Chain1Based
+    };
+    let (bound_cofactors, cofactor_contact_positions) = super::resolve::filter_biological_cofactors(
+        resolved_3d.bound_cofactors.clone(),
+        resolved_3d.cofactor_contact_positions.clone(),
+    );
+    let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+        seq_id: 0,
+        accession: chain.accession.clone(),
+        coordinate_frame,
+        origin_0based,
+        seq_residues: active_residues,
+        ensemble: &resolved_3d.ensemble,
+        precomputed_3di: Some(&chain.states_3di),
+        contact_pairs,
+        col_entropies: None,
+        atom_to_centroid_col: None,
+        is_experimental: chain.source.is_experimental(),
+        termini: resolved_3d.termini,
+        signal_peptide_override: SignalPeptideOverride::Predicted,
+        bound_cofactors: &bound_cofactors,
+        raw_cofactor_contacts_0based: &cofactor_contact_positions,
+        ref_segments,
+        ref_segment_target: RefSegmentTarget::PrimaryAccession,
+    })?;
+    if let Some(spec) = constellation {
+        let eval_frame = if ref_segments.is_empty() {
+            ConstellationEvalFrame::Linear { origin_0based }
+        } else {
+            ConstellationEvalFrame::RefSegments {
+                ref_segments,
+                target: RefSegmentTarget::PrimaryAccession,
+            }
+        };
+        let ranked = if spec.matches_stage1_in_frame(
+            active_residues,
+            eval_frame,
+            &report.polymer_gap_runs,
+        ) {
+            let reconstructed;
+            let atoms: &[pvault_3d::nerf::BackboneResidueAtoms] =
+                if chain.precomputed_3d.atoms0.len() == active_residues.len() {
+                    &chain.precomputed_3d.atoms0
+                } else {
+                    reconstructed = resolved_3d
+                        .ensemble
+                        .state0
+                        .reconstruct_full(active_residues)?;
+                    &reconstructed
+                };
+            spec.evaluate_stage2_match_ranked_in_frame(
+                active_residues,
+                atoms,
+                eval_frame,
+                &report.polymer_gap_runs,
+                None,
+                pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
+            )
+        } else {
+            Vec::new()
+        };
+        report.set_constellation_evaluation(ranked);
+    }
+    Ok(report)
 }

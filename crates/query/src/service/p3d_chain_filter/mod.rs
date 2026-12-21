@@ -360,8 +360,38 @@ fn eval_p3d_chain_filter_expr_inner<'a, S: VaultStorage>(
     chain_eval::eval_chain_expr(&ctx, expr, &scope)
 }
 
-pub(super) fn child_eval_order_key(expr: &FilterExpr) -> (bool, u8) {
-    (expr.contains_constellation(), expr.max_cost_tier() as u8)
+/// Returns `true` iff `expr` contains a cold prose `Description` or `DescriptionFused`
+/// header-page scan (recursing across scope wrappers and Boolean connectives).
+pub(super) fn expr_contains_description(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Abs(_)
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_) => false,
+        FilterExpr::Pred(p) => matches!(
+            p,
+            FieldPredicate::Description(_) | FieldPredicate::DescriptionFused(_)
+        ),
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => expr_contains_description(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_contains_description)
+        }
+    }
+}
+
+/// Orders child expressions in `FROM structures` `AND`/`OR` evaluation so fast `.p3d` / `SoA`
+/// filters narrow `scope` strictly before cold prose description header-page scans
+/// (`INV-P3D-DESC-DEFER-ORDER-4`), while keeping 3D `triad` constellations strictly last.
+pub(super) fn child_eval_order_key(expr: &FilterExpr) -> (bool, bool, u8) {
+    (
+        expr.contains_constellation(),
+        expr_contains_description(expr),
+        expr.max_cost_tier() as u8,
+    )
 }
 
 pub(super) fn expr_contains_clade(expr: &FilterExpr) -> bool {

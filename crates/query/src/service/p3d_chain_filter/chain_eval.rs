@@ -896,19 +896,6 @@ fn eval_arch_rel<S: VaultStorage>(
     )
 }
 
-fn eval_desc_fused_chain<S: VaultStorage>(
-    ctx: &P3dChainEvalCtx<'_, S>,
-    preds: &[StringMatchPredicate],
-    scope: &RoaringBitmap,
-) -> anyhow::Result<RoaringBitmap> {
-    let children = preds
-        .iter()
-        .cloned()
-        .map(|sp| FilterExpr::Pred(FieldPredicate::Description(sp)))
-        .collect();
-    eval_chain_expr(ctx, &FilterExpr::And(children), scope)
-}
-
 fn eval_chain_pred<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
     pred: &FieldPredicate,
@@ -940,8 +927,6 @@ enum ChainNativePred<'a> {
 enum ChainExistentialPred<'a> {
     Accession(&'a StringMatchPredicate),
     Species(&'a StringMatchPredicate),
-    Description(&'a StringMatchPredicate),
-    DescriptionFused(&'a [StringMatchPredicate]),
     TaxId(&'a NumericPredicate<TaxId>),
     Clade {
         selectors: &'a [CladeSelector],
@@ -1006,7 +991,9 @@ fn classify_chain_pred(pred: &FieldPredicate) -> ChainPredDispatch<'_> {
                 polarity: *polarity,
             })
         }
-        FieldPredicate::SeqLen(_)
+        FieldPredicate::Description(_)
+        | FieldPredicate::DescriptionFused(_)
+        | FieldPredicate::SeqLen(_)
         | FieldPredicate::Biophysics1d { .. }
         | FieldPredicate::TmHelices(_)
         | FieldPredicate::HasSignalPeptide(_)
@@ -1019,8 +1006,6 @@ fn classify_chain_pred(pred: &FieldPredicate) -> ChainPredDispatch<'_> {
         FieldPredicate::Pe(np) => D::CuratedPe(np),
         FieldPredicate::Accession(sp) => D::Existential(E::Accession(sp)),
         FieldPredicate::Species(sp) => D::Existential(E::Species(sp)),
-        FieldPredicate::Description(sp) => D::Existential(E::Description(sp)),
-        FieldPredicate::DescriptionFused(fd) => D::Existential(E::DescriptionFused(&fd.preds)),
         FieldPredicate::TaxId(np) => D::Existential(E::TaxId(np)),
         FieldPredicate::Clade {
             selectors,
@@ -1092,10 +1077,6 @@ fn eval_chain_existential_pred<S: VaultStorage>(
             eval_str_dual(ctx, sp, FieldPredicate::Accession, scope)
         }
         ChainExistentialPred::Species(sp) => eval_str_dual(ctx, sp, FieldPredicate::Species, scope),
-        ChainExistentialPred::Description(sp) => {
-            eval_str_dual(ctx, sp, FieldPredicate::Description, scope)
-        }
-        ChainExistentialPred::DescriptionFused(preds) => eval_desc_fused_chain(ctx, preds, scope),
         ChainExistentialPred::TaxId(np) => eval_num_dual(ctx, np, FieldPredicate::TaxId, scope),
         ChainExistentialPred::Clade {
             selectors,

@@ -3549,3 +3549,321 @@ fn lane_g_mcp_select_sequence_truncation_and_msa_drops() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_vault_overview_exposes_server_version_and_git_sha() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp_no_sha = build_cross_tool_contracts_server(&tmp)?;
+    // Explicitly clear via "unknown" so ambient env vars cannot make this test flaky.
+    mcp_no_sha = mcp_no_sha.with_git_sha("unknown");
+
+    for args in [json!({ "vault": "sprot" }), json!({ "vault": "all" })] {
+        let ov = mcp_no_sha.call_tool("pvault_vault_overview", &args)?;
+        assert!(serde_json::to_string(&ov)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+        assert_eq!(
+            ov["server_version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(
+            ov.get("git_sha").is_none(),
+            "git_sha must be omitted (not null) when unavailable: {ov}"
+        );
+    }
+
+    let mut mcp_with_sha = mcp_no_sha.with_git_sha("  deadbeef1234  ");
+    for args in [json!({ "vault": "sprot" }), json!({ "vault": "all" })] {
+        let ov = mcp_with_sha.call_tool("pvault_vault_overview", &args)?;
+        assert!(serde_json::to_string(&ov)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+        assert_eq!(
+            ov["server_version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(ov["git_sha"].as_str(), Some("deadbeef1234"));
+    }
+    Ok(())
+}
+
+fn build_non_pfam_hint_test_server(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<crate::McpServer<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let sprot_path = tmp.path().join("sprot.pvault");
+    let sprot_sto = "# STOCKHOLM 1.0\n#=GS sp|P00918|CAH2_HUMAN DE Carbonic anhydrase 2\nsp|P00918|CAH2_HUMAN ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |mut c| {
+        c.family_accession.clear();
+        c.family_id_name.clear();
+        sw.add_cluster(c)
+    })?;
+    sw.finish(&sprot_path)?;
+    let sprot_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+    assert_eq!(sprot_reader.metadata().family_count(), 0);
+    assert!(sprot_reader.domain_sidecar().is_none());
+
+    let uniref_path = tmp.path().join("uniref.pvault");
+    let uniref_sto = "# STOCKHOLM 1.0\nUniRef50_Q11111 MNPQRSTVWYACDEFGHIKL\n//\n";
+    let mut uw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(uniref_sto.as_bytes()), |mut c| {
+        c.family_accession.clear();
+        c.family_id_name.clear();
+        uw.add_cluster(c)
+    })?;
+    uw.finish(&uniref_path)?;
+    let uniref_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&uniref_path)?)?);
+
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let pfam_sto = "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.25\nP00533/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let mut pw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| pw.add_cluster(c))?;
+    pw.finish(&pfam_path)?;
+    let pfam_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    assert!(pfam_reader.metadata().family_count() > 0);
+
+    Ok(crate::McpServer::with_shared(Arc::clone(&sprot_reader))
+        .with_default_vault_name("sprot")
+        .with_named_vault("sprot", VaultService::new(sprot_reader))
+        .with_named_vault("uniref", VaultService::new(uniref_reader))
+        .with_named_vault("pfam_a", VaultService::new(pfam_reader)))
+}
+
+#[test]
+fn test_query_non_pfam_family_pf5_zero_result_hint() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_non_pfam_hint_test_server(&tmp)?;
+
+    // Positive cases on non-Pfam vaults: single-vault, SELECT projection, GROUP BY cluster,
+    // lowercase, versioned, IN-set, and federated non-Pfam vaults.
+    for q in [
+        "FROM sprot WHERE family = 'PF13738'",
+        "FROM sprot WHERE family = 'pf13738' SELECT accession",
+        "FROM sprot WHERE family = 'PF13738.3' GROUP BY cluster",
+        "FROM sprot WHERE family IN ('P00001', 'PF13738') AND len >= 5",
+        "FROM sprot UNION uniref WHERE family = 'PF13738'",
+        "FROM sprot UNION uniref WHERE family = 'PF13738' GROUP BY cluster",
+    ] {
+        let res = mcp.call_tool("pvault_query", &json!({ "query": q }))?;
+        assert_eq!(res["matched_seq_count"].as_u64(), Some(0), "query: {q}");
+        let hint = res["hint"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected non-Pfam hint for `{q}`, got {res}"));
+        assert!(
+            hint.contains("FROM pfam_a WHERE family = 'PF13738'"),
+            "hint mismatch for `{q}`: {hint}"
+        );
+    }
+
+    // Negative controls: no hint on Pfam vault, negated predicates, non-PF5 literals, or non-zero hits.
+    for q in [
+        "FROM pfam_a WHERE family = 'PF99999'",
+        "FROM sprot UNION pfam_a WHERE family = 'PF99999'",
+        "FROM sprot WHERE family = 'P04637'",
+        "FROM sprot WHERE family = 'PF1234'",
+        "FROM sprot WHERE family = 'PF123456'",
+        "FROM sprot WHERE family != 'PF13738' AND len > 9999",
+        "FROM sprot WHERE NOT (family = 'PF13738') AND len > 9999",
+        "FROM sprot WHERE family = 'sp|P00918|CAH2_HUMAN'",
+    ] {
+        let res = mcp.call_tool("pvault_query", &json!({ "query": q }))?;
+        assert!(
+            res.get("hint").is_none(),
+            "unexpected hint emitted for `{q}`: {res}"
+        );
+    }
+    Ok(())
+}
+
+struct InMemoryStagedResolver {
+    handle: String,
+    bundle: std::sync::Arc<pvault_query::service::StagedStructureBundle>,
+}
+
+impl pvault_query::service::StagedStructureResolver for InMemoryStagedResolver {
+    fn resolve_staged_structure(
+        &self,
+        handle: &str,
+    ) -> anyhow::Result<std::sync::Arc<pvault_query::service::StagedStructureBundle>> {
+        if handle == self.handle {
+            Ok(std::sync::Arc::clone(&self.bundle))
+        } else {
+            anyhow::bail!("Unknown or expired staged structure handle '{handle}'")
+        }
+    }
+}
+
+fn build_two_chain_staged_test_pdb() -> String {
+    use core::f32::consts::PI;
+    use std::fmt::Write as _;
+
+    let seq_a: Vec<pvault_core::types::Residue> = b"ASGHDFGHIKLMNPQRSTVW"
+        .iter()
+        .filter_map(|&b| pvault_core::types::Residue::from_ascii(b))
+        .collect();
+    let seq_b: Vec<pvault_core::types::Residue> = b"MKVLWAALLVTFLAGCQAKV"
+        .iter()
+        .filter_map(|&b| pvault_core::types::Residue::from_ascii(b))
+        .collect();
+    let angles_a = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_a.len()];
+    let angles_b = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq_b.len()];
+    let atoms_a = pvault_3d::nerf::synthesize_ideal_backbone(&seq_a, &angles_a);
+    let atoms_b = pvault_3d::nerf::synthesize_ideal_backbone(&seq_b, &angles_b);
+
+    let mut pdb = String::new();
+    let mut serial = 1u32;
+    for (chain_id, seq, atoms) in [('A', &seq_a, &atoms_a), ('B', &seq_b, &atoms_b)] {
+        for (idx, (res, bb)) in seq.iter().zip(atoms.iter()).enumerate() {
+            let res_seq = idx + 1;
+            let res3 = res.to_three_letter();
+            for (atom_name, coord) in [
+                (" N  ", bb.n),
+                (" CA ", bb.ca),
+                (" C  ", bb.c),
+                (" O  ", bb.o),
+            ] {
+                let _ = writeln!(
+                    pdb,
+                    "ATOM  {serial:>5} {atom_name} {res3:>3} {chain_id}{res_seq:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 90.00           C",
+                    coord[0], coord[1], coord[2]
+                );
+                serial += 1;
+            }
+            if *res != pvault_core::types::Residue::G {
+                let cb = bb.cb;
+                let _ = writeln!(
+                    pdb,
+                    "ATOM  {serial:>5}  CB  {res3:>3} {chain_id}{res_seq:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 90.00           C",
+                    cb[0], cb[1], cb[2]
+                );
+                serial += 1;
+            }
+        }
+        let _ = writeln!(pdb, "TER");
+    }
+    let _ = writeln!(pdb, "END");
+    pdb
+}
+
+#[test]
+fn test_measure_3d_geometry_staged_structure_handles() -> anyhow::Result<()> {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let pdb_text = build_two_chain_staged_test_pdb();
+    let parsed =
+        pvault_3d::pdb_ingest::parse_inline_structure_chains(&pdb_text, Some("design.pdb"))?;
+    let bundle =
+        Arc::new(pvault_query::service::StagedStructureBundle::from_parsed_inline(&parsed));
+    let handle = "@s_0123456789abcdef";
+
+    // Without resolver attached: crisp fail-closed error.
+    let mut mcp_no_resolver = build_cross_tool_contracts_server(&tmp)?;
+    let no_res_err = mcp_no_resolver
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({ "accession": handle }),
+        )
+        .expect_err("unattached staged resolver must fail closed");
+    assert!(no_res_err.to_string().contains("StagedStructureResolver"));
+
+    let mut mcp =
+        mcp_no_resolver.with_staged_structure_resolver(Arc::new(InMemoryStagedResolver {
+            handle: handle.to_owned(),
+            bundle,
+        }));
+
+    // 1. Default chain A with residue_pairs + matching constellation + surface_geometry.
+    let rep_a = mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({
+            "accession": handle,
+            "residue_pairs": [[2, 4], [1, 5]],
+            "constellation": "S-H:1.0..15.0"
+        }),
+    )?;
+    assert!(serde_json::to_string(&rep_a)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(rep_a["seq_len"].as_u64(), Some(20));
+    assert_eq!(rep_a["coordinate_frame"].as_str(), Some("chain_1based"));
+    let pairs = rep_a["pair_distances"].as_array().expect("pair_distances");
+    assert_eq!(pairs.len(), 2);
+    assert!(
+        pairs[0]["ca_ca_angstroms"]
+            .as_f64()
+            .is_some_and(|d| d > 0.0)
+    );
+    assert!(
+        pairs[0]["cb_cb_angstroms"]
+            .as_f64()
+            .is_some_and(|d| d > 0.0)
+    );
+    assert_eq!(rep_a["constellation_matched"].as_bool(), Some(true));
+    assert!(
+        !rep_a["constellation_matches"]
+            .as_array()
+            .expect("constellation_matches")
+            .is_empty()
+    );
+    assert!(
+        rep_a["surface_geometry"].is_object(),
+        "expected surface_geometry on staged chain report: {rep_a}"
+    );
+
+    // 2. Explicit chain B selector + non-matching constellation.
+    let rep_b = mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({
+            "accession": format!("{handle}#B"),
+            "residue_pairs": [[1, 3]],
+            "constellation": "S-H:2.0..4.0"
+        }),
+    )?;
+    assert_eq!(rep_b["seq_len"].as_u64(), Some(20));
+    assert_eq!(rep_b["constellation_matched"].as_bool(), Some(false));
+
+    // 3. Crisp fail-closed errors: malformed handle (zero fallthrough), unknown handle, invalid chain.
+    let bad_syntax = mcp
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({ "accession": "@s_bad" }),
+        )
+        .expect_err("malformed @s_ handle must fail closed");
+    assert!(
+        bad_syntax
+            .to_string()
+            .contains("Invalid staged structure handle")
+    );
+
+    let unknown_err = mcp
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({ "accession": "@s_fedcba9876543210" }),
+        )
+        .expect_err("unknown handle must fail closed");
+    assert!(unknown_err.to_string().contains("Unknown or expired"));
+
+    let bad_chain = mcp
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({ "accession": format!("{handle}#Z") }),
+        )
+        .expect_err("missing chain must fail closed");
+    let bad_chain_msg = bad_chain.to_string();
+    assert!(
+        bad_chain_msg.contains("Chain 'Z' not found") && bad_chain_msg.contains("A, B"),
+        "expected available chain listing, got: {bad_chain_msg}"
+    );
+    Ok(())
+}

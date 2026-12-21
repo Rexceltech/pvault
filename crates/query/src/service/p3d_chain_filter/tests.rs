@@ -3074,3 +3074,271 @@ fn test_dsl_spot_fixes_p3d_whitespace_species_and_secondary_accession() -> anyho
     assert!(eval("accession ~= 'P00533.2 '").is_empty());
     Ok(())
 }
+
+struct DescIsolationChainSpec<'a> {
+    acc: &'a str,
+    sec: Option<&'a str>,
+    desc: &'a str,
+    source: StructureSource,
+    cofactors: &'a [&'a str],
+    seq: &'a str,
+}
+
+struct DescIsolationFixture {
+    _tmp: tempfile::TempDir,
+    p3d: Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    sprot_svc: VaultService<LocalMmapStorage>,
+    c_halo: u32,
+    c_dehyd: u32,
+    c_empty: u32,
+    u_p3d: RoaringBitmap,
+}
+
+fn build_desc_isolation_fixture() -> anyhow::Result<DescIsolationFixture> {
+    let tmp = tempfile::tempdir()?;
+    let pvtax = build_synthetic_pvtax(tmp.path())?;
+    let p3d_path = tmp.path().join("desc_p1d_only.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let specs = [
+        DescIsolationChainSpec {
+            acc: "1HAL_A",
+            sec: Some("P11111"),
+            desc: "FAD-dependent halogenase chain A",
+            source: StructureSource::WwPdb,
+            cofactors: &["FAD"],
+            seq: "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
+        },
+        DescIsolationChainSpec {
+            acc: "2DEH_A",
+            sec: Some("P22222"),
+            desc: "NAD-dependent dehydrogenase chain A",
+            source: StructureSource::WwPdb,
+            cofactors: &["FAD"],
+            seq: "MNPQRSTVWYACDEFGHIKLMNPQRSTVWY",
+        },
+        DescIsolationChainSpec {
+            acc: "3EMP_A",
+            sec: None,
+            desc: "",
+            source: StructureSource::AfdbSwissProt,
+            cofactors: &[],
+            seq: "GGGGGGGGGGAAAAAAAAAAVVVVVVVVVV",
+        },
+    ];
+    for spec in &specs {
+        let res: Vec<Residue> = spec.seq.bytes().filter_map(Residue::from_ascii).collect();
+        let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &ang);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let s3di = extract_3di_sequence(&atoms);
+        pw.add_chain(P3dChainInput {
+            accession: spec.acc.to_owned(),
+            secondary_accession: spec.sec.map(str::to_owned),
+            description: spec.desc.to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: res.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(res.len())?).unwrap(),
+            resolution: ExperimentalResolution::from_hundredths(180),
+            source: spec.source,
+            col0_quality_q: 36,
+            col1_worst_quality_q: 48,
+            states_3di: s3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: spec
+                .cofactors
+                .iter()
+                .filter_map(|c| CofactorCode::from_ascii_trimmed(c))
+                .collect(),
+            cofactor_contact_positions: if spec.cofactors.is_empty() {
+                Vec::new()
+            } else {
+                vec![5]
+            },
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+    let p1d_meta = p3d.companion_p1d().metadata();
+    let c_halo = p1d_meta.lookup_accession("1HAL_A").expect("1HAL_A").get();
+    let c_dehyd = p1d_meta.lookup_accession("2DEH_A").expect("2DEH_A").get();
+    let c_empty = p1d_meta.lookup_accession("3EMP_A").expect("3EMP_A").get();
+    let mut u_p3d = RoaringBitmap::new();
+    u_p3d.insert_range(0..3);
+
+    // Relational vault deliberately carries different descriptions (no "halogenase", plus a unique
+    // relational-only token) so any fan-out from top-level `FROM structures` is immediately exposed.
+    let sprot_sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID HaloFam\n#=GF AC PF91001.1\n",
+        "#=GS sp|P11111|HALO_HUMAN DE RelOnlyMagicToken OS=Homo sapiens OX=9606 PE=1 SV=1\n",
+        "sp|P11111|HALO_HUMAN ACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID DehFam\n#=GF AC PF91002.1\n",
+        "#=GS sp|P22222|DEHY_HUMAN DE RelOnlyOtherToken OS=Homo sapiens OX=9606 PE=1 SV=1\n",
+        "sp|P22222|DEHY_HUMAN MNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n//\n",
+    );
+    let sprot_svc = build_test_vault_svc(
+        tmp.path(),
+        "sprot_desc.pvault",
+        sprot_sto,
+        VaultEntityKind::FullLengthProtein,
+        None,
+        &pvtax,
+        &p3d,
+    )?;
+    Ok(DescIsolationFixture {
+        _tmp: tmp,
+        p3d,
+        sprot_svc,
+        c_halo,
+        c_dehyd,
+        c_empty,
+        u_p3d,
+    })
+}
+
+#[test]
+fn test_from_structures_description_uses_p1d_only_and_preserves_protein_scope() -> anyhow::Result<()>
+{
+    let fx = build_desc_isolation_fixture()?;
+    let svcs = [&fx.sprot_svc];
+    let eval_checked = |q: &str| -> RoaringBitmap {
+        let ast = FilterExpr::parse(q).unwrap_or_else(|e| panic!("parse `{q}`: {e}"));
+        let opt = eval_p3d_chain_filter_expr(&fx.p3d, &svcs, &ast)
+            .unwrap_or_else(|e| panic!("eval opt `{q}`: {e}"));
+        let unopt = eval_p3d_chain_filter_expr_unoptimized(&fx.p3d, &svcs, &ast)
+            .unwrap_or_else(|e| panic!("eval unopt `{q}`: {e}"));
+        assert_eq!(opt, unopt, "eval_optimized != eval_unoptimized for `{q}`");
+        opt
+    };
+
+    // 1. Canonical P1-1 query resolves strictly against `.p3d.p1d` with attached relational vaults.
+    let halo_hits =
+        eval_checked("source = 'pdb100' AND cofactor = 'FAD' AND description ~= 'halogenase'");
+    assert_eq!(halo_hits.iter().collect::<Vec<_>>(), vec![fx.c_halo]);
+
+    // 2. Top-level `FROM structures` NEVER fans out `description` to relational vaults,
+    //    whereas explicit `protein(description ~= ...)` preserves `INV-P3D-PROTEIN-AUTHORITY-6`.
+    assert!(eval_checked("description ~= 'RelOnlyMagicToken'").is_empty());
+    assert_eq!(
+        eval_checked("protein(description ~= 'RelOnlyMagicToken')")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_halo]
+    );
+
+    // 3. Negated polarity, De Morgan totality, fused conjunctions, suffix, empty, wildcard, and InSet.
+    for (pos_q, neg_q) in [
+        (
+            "description ~= 'halogenase'",
+            "description !~= 'halogenase'",
+        ),
+        (
+            "description = 'FAD-dependent halogenase chain A'",
+            "description != 'FAD-dependent halogenase chain A'",
+        ),
+        (
+            "description ^= 'FAD-dependent'",
+            "description !^= 'FAD-dependent'",
+        ),
+        (
+            "description ENDS_WITH 'chain A'",
+            "description NOT ENDS_WITH 'chain A'",
+        ),
+        ("description = '*'", "description != '*'"),
+        (
+            "description IN ('FAD-dependent halogenase chain A', 'missing')",
+            "description NOT IN ('FAD-dependent halogenase chain A', 'missing')",
+        ),
+    ] {
+        let pos = eval_checked(pos_q);
+        let neg = eval_checked(neg_q);
+        let not_pos = eval_checked(&format!("NOT ({pos_q})"));
+        assert_eq!(neg, not_pos, "negation parity mismatch for `{pos_q}`");
+        assert!((&pos & &neg).is_empty(), "overlap for `{pos_q}`");
+        assert_eq!(&pos | &neg, fx.u_p3d, "union != U_p3d for `{pos_q}`");
+    }
+
+    assert_eq!(
+        eval_checked("description ~= 'dependent' AND description !~= 'dehydrogenase'")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_halo]
+    );
+    assert_eq!(
+        eval_checked("description ~= 'FAD' AND description ~= 'halogenase'")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_halo]
+    );
+    assert_eq!(
+        eval_checked("description != '*'")
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![fx.c_empty]
+    );
+    assert_eq!(
+        eval_checked("description = '*'"),
+        RoaringBitmap::from_iter([fx.c_halo, fx.c_dehyd])
+    );
+
+    // 4. `EXPLAIN` plan optimization round-trips inverted and fused description predicates cleanly.
+    let neg_plan = crate::dsl::build_p3d_chain_explain_plan(
+        &fx.p3d,
+        &crate::service::MetadataFilterSpec::new(FilterExpr::parse(
+            "NOT (description ~= 'halogenase')",
+        )?),
+        None,
+    );
+    assert!(neg_plan.optimized_where.contains("!~="));
+    let fused_plan = crate::dsl::build_p3d_chain_explain_plan(
+        &fx.p3d,
+        &crate::service::MetadataFilterSpec::new(FilterExpr::parse(
+            "description ~= 'FAD' AND description ~= 'halogenase'",
+        )?),
+        None,
+    );
+    assert!(!fused_plan.short_circuited_empty);
+    assert!(FilterExpr::parse(&fused_plan.optimized_where).is_ok());
+
+    // 5. Selective empty `.p3d` filter short-circuits before short `<3`-char description evaluation.
+    assert!(
+        eval_checked("source = 'pdb100' AND cofactor = 'HEM' AND description ~= 'x'").is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_p3d_chain_child_eval_order_key_defers_description_after_p3d_and_soa_before_triad()
+-> anyhow::Result<()> {
+    let p3d_src = FilterExpr::parse("source = 'pdb100'")?;
+    let p3d_cof = FilterExpr::parse("cofactor = 'FAD'")?;
+    let soa_len = FilterExpr::parse("len >= 50")?;
+    let soa_pi = FilterExpr::parse("pi >= 6.0")?;
+    let desc_pos = FilterExpr::parse("description ~= 'halogenase'")?;
+    let desc_not = FilterExpr::parse("NOT (description ~= 'halogenase')")?;
+    let desc_prot = FilterExpr::parse("protein(description ~= 'halogenase')")?;
+    let desc_fused = crate::dsl::optimize_filter_expr_with_config(
+        &FilterExpr::parse("description ~= 'FAD' AND description ~= 'halogenase'")?,
+        crate::dsl::OptimizerConfig::for_p3d_chain(FilterFloatPrecision::Quantized),
+    )
+    .expr;
+    assert!(matches!(
+        desc_fused,
+        FilterExpr::Pred(FieldPredicate::DescriptionFused(_))
+    ));
+    let triad = FilterExpr::parse("triad = 'S-H:2.5..5.5'")?;
+
+    for fast in [&p3d_src, &p3d_cof, &soa_len, &soa_pi] {
+        for desc in [&desc_pos, &desc_not, &desc_prot, &desc_fused] {
+            assert!(
+                child_eval_order_key(fast) < child_eval_order_key(desc),
+                "fast predicate `{fast:?}` must evaluate before cold description `{desc:?}`"
+            );
+            assert!(
+                child_eval_order_key(desc) < child_eval_order_key(&triad),
+                "description predicate `{desc:?}` must evaluate before 3D triad `{triad:?}`"
+            );
+        }
+    }
+    Ok(())
+}

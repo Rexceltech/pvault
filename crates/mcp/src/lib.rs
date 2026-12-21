@@ -126,6 +126,7 @@ pub struct McpServer<S: VaultStorage> {
     pub(crate) artifact_transport: ArtifactTransport,
     pub(crate) staged_structure_resolver:
         Option<Arc<dyn pvault_query::service::StagedStructureResolver>>,
+    pub(crate) git_sha: Option<String>,
     pub(crate) handles: ResultSetStore,
     pub(crate) audit_handles: AuditReportStore,
     pub(crate) artifact_handles: TextArtifactStore,
@@ -166,6 +167,7 @@ impl<S: VaultStorage> McpServer<S> {
             catalog,
             artifact_transport: ArtifactTransport::LocalFilesystem,
             staged_structure_resolver: None,
+            git_sha: resolve_default_git_sha(),
             handles: ResultSetStore::new(),
             audit_handles: AuditReportStore::new(),
             artifact_handles: TextArtifactStore::new(),
@@ -182,6 +184,15 @@ impl<S: VaultStorage> McpServer<S> {
         resolver: Arc<dyn pvault_query::service::StagedStructureResolver>,
     ) -> Self {
         self.staged_structure_resolver = Some(resolver);
+        self
+    }
+
+    /// Attaches an optional build commit SHA (`git_sha`) surfaced in `pvault_vault_overview`
+    /// responses (`INV-SPLIT-DAG-1`: HTTP hosts inject build metadata downward into OSS `McpServer`).
+    /// Empty or `"unknown"` values normalize to `None` so unavailable SHAs are cleanly omitted.
+    #[must_use]
+    pub fn with_git_sha(mut self, sha: impl Into<String>) -> Self {
+        self.git_sha = normalize_git_sha(&sha.into());
         self
     }
 
@@ -1143,6 +1154,24 @@ impl<S: VaultStorage> McpServer<S> {
         }
         Ok(())
     }
+}
+
+fn normalize_git_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn resolve_default_git_sha() -> Option<String> {
+    if let Ok(val) = std::env::var("PVAULT_BUILD_SHA")
+        && let Some(norm) = normalize_git_sha(&val)
+    {
+        return Some(norm);
+    }
+    option_env!("PVAULT_BUILD_SHA").and_then(normalize_git_sha)
 }
 
 #[cfg(test)]

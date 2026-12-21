@@ -1955,7 +1955,16 @@ fn test_field_capabilities_exhaustive_67_fields_and_niche_sizes() {
         ]
     );
     assert_eq!(tax_bound, vec![F::TaxId, F::Clade, F::Species]);
-    assert_eq!(dual_source.len(), 9);
+    assert_eq!(dual_source.len(), 8);
+    assert_eq!(
+        F::Description.capabilities().chain_resolution,
+        ChainAttrResolution::ChainNative
+    );
+    assert_eq!(
+        F::Description.capabilities().p3d_presence,
+        P3dPresenceKind::ChainNativeTotal
+    );
+    assert!(F::Description.capabilities().p3d_chain_native_total);
     assert_eq!(relational_only.len(), 12);
     assert_eq!(quantized_soa.len(), 9);
     assert_eq!(abs_count, 41);

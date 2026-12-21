@@ -1005,12 +1005,9 @@ impl CanonicalFilterField {
     pub const fn capabilities(self) -> FieldCapabilities {
         match self {
             Self::TaxId | Self::Clade | Self::Species => FieldCapabilities::TAX_AUTHORITY_DUAL,
-            Self::Accession
-            | Self::Gene
-            | Self::Description
-            | Self::Ec
-            | Self::Location
-            | Self::Reviewed => FieldCapabilities::DUAL_SOURCE_NON_FLOAT,
+            Self::Accession | Self::Gene | Self::Ec | Self::Location | Self::Reviewed => {
+                FieldCapabilities::DUAL_SOURCE_NON_FLOAT
+            }
             Self::Pe => FieldCapabilities::CURATED_PE,
             Self::Family | Self::FamilyId => FieldCapabilities::RELATIONAL_FAMILY,
             Self::Tier | Self::Arch => FieldCapabilities::RELATIONAL_DOMAIN_LAYER,
@@ -1022,7 +1019,8 @@ impl CanonicalFilterField {
             | Self::Cov
             | Self::IsCentroid => FieldCapabilities::RELATIONAL_NON_FLOAT,
             Self::ConservedPct => FieldCapabilities::RELATIONAL_EXACT_FLOAT,
-            Self::Len
+            Self::Description
+            | Self::Len
             | Self::Has3d
             | Self::ChainCount
             | Self::TmHelices

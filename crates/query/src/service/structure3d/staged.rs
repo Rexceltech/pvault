@@ -15,8 +15,10 @@
 use crate::service::discovery::{PrecomputedCluster3d, SameFrameBundleId};
 use pvault_3d::pdb_ingest::{
     MAX_INLINE_STRUCTURE_BYTES, ParsedInlineChain, ParsedInlineStructure, StructureInputFormat,
-    is_valid_chain_selector, looks_like_inline_structure_text, looks_like_staged_structure_handle,
-    split_structure_chain_suffix,
+    is_valid_chain_selector, looks_like_inline_structure_text, split_structure_chain_suffix,
+};
+pub use pvault_3d::pdb_ingest::{
+    StagedStructureRef, looks_like_staged_structure_handle, parse_staged_structure_ref,
 };
 use pvault_core::types::{Residue, State3Di, StructureSource};
 use pvault_storage::p3d::has_structure_file_extension;
