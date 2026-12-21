@@ -88,6 +88,9 @@ fn homolog_hits_1024_fixture() -> &'static Vec<HomologClusterHitDto> {
                     cigar: "200M".to_owned(),
                     member_count: members,
                     has_3d: i.is_multiple_of(4),
+                    exact_member_match: false,
+                    exact_member_seq_id: None,
+                    exact_member_accession: None,
                 }
             })
             .collect()

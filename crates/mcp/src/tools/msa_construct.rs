@@ -400,12 +400,21 @@ impl<S: VaultStorage> McpServer<S> {
             header_format,
         };
 
-        let slab = reader.export_cluster_a3m_subsampled_slab(&export_query, ctx.subsampling)?;
+        let (slab, drop_stats) =
+            reader.export_cluster_a3m_subsampled_slab_with_stats(&export_query, ctx.subsampling)?;
         let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&slab, None);
 
         let mut payload = serde_json::Map::new();
         payload.insert("cluster_id".to_owned(), json!(cluster_id.get()));
         payload.insert("sequences_written".to_owned(), json!(slab.len()));
+        payload.insert(
+            "cluster_member_count".to_owned(),
+            json!(drop_stats.cluster_member_count),
+        );
+        payload.insert("dropped_count".to_owned(), json!(drop_stats.dropped_count));
+        if let Some(reason) = drop_stats.drop_reason {
+            payload.insert("drop_reason".to_owned(), json!(reason));
+        }
         payload.insert("centroid_columns".to_owned(), json!(meta.centroid_len));
         payload.insert(
             "elapsed_ms".to_owned(),

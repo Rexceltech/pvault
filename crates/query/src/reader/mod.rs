@@ -43,8 +43,9 @@ pub(crate) use export::{
     A3mChunkSlab, ExportedA3mRowSpan, ExportedA3mSlab, subsample_exported_a3m_slab,
 };
 pub use export::{
-    ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode,
-    VaultExportExt, format_exported_a3m_slab_bytes, subsample_exported_a3m_rows,
+    ExportedA3mRow, MsaExportDropStats, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
+    MsaSubsamplingMode, VaultExportExt, format_exported_a3m_slab_bytes,
+    subsample_exported_a3m_rows,
 };
 pub(crate) use lookup::SequenceLookupRecord;
 pub use lookup::{

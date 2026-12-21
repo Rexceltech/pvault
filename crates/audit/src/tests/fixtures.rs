@@ -1197,6 +1197,7 @@ pub(crate) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralS
         gap_opens: 0,
         cigar: format!("{l}M"),
         tm_score: Some(0.95),
+        tm_score_query: None,
         superposed_rmsd_angstroms: Some(0.5),
         lddt: Some(0.95),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),

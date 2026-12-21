@@ -68,6 +68,44 @@ pub enum ArtifactTransport {
     },
 }
 
+/// Closed 1-byte reason explaining why a session `@h_xxxx` result-set handle was not minted
+/// (`Option<HandleOmittedReason>` is 1 byte via niche optimization; `INV-G5-HANDLE-NONEMPTY-HYGIENE`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HandleOmittedReason {
+    /// Zero matched sequences in the result bitmap (silently omits `handle_id`).
+    EmptyResultSet = 1,
+    /// Non-empty result bitmap exceeded the session handle store's `max_bytes` memory cap.
+    ExceedsSessionMemoryCap = 2,
+    /// Session handle minting is disabled by active `AuditHandlePolicy::Disabled`.
+    HandlesDisabled = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HandleOmittedReason>>() == 1);
+
+impl HandleOmittedReason {
+    /// Returns an actionable wire explanation when handle omission is non-trivial (giant bitmap
+    /// exceeding session memory cap or disabled handle policy), or `None` for empty result sets.
+    #[must_use]
+    pub(crate) fn wire_message(self, matched_seq_count: u64) -> Option<String> {
+        match self {
+            Self::EmptyResultSet => None,
+            Self::ExceedsSessionMemoryCap => Some(format!(
+                "Result set ({matched_seq_count} sequences) exceeds session handle memory cap; narrow the WHERE filter or refine inline with ORDER BY / LIMIT / SELECT."
+            )),
+            Self::HandlesDisabled => Some(
+                "Session result-set handles are disabled for this transport/policy.".to_owned(),
+            ),
+        }
+    }
+}
+
+/// Cohesive outcome returned by [`McpServer::store_handle_for_service_outcome`].
+pub(crate) enum HandleMintOutcome {
+    Minted(ResultSetEntry),
+    Omitted(HandleOmittedReason),
+}
+
 /// Compact session-level MCP `initialize.instructions` guidance injected once into client agents.
 /// Directs agents to read `pvault://guides/scientific-accuracy` and encodes the highest-impact
 /// interpretation guardrails inline so clients that skip resource reads still avoid common traps.
@@ -774,13 +812,22 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Allocates and stores a bounded `ResultSetEntry` tagged with `vault_name` and the
     /// [`HandleUniverseScope`] matching `svc.universe_mask()` under the session's active
-    /// [`AuditHandlePolicy`] (`INV-MCP-HANDLE-TIER-ISOLATION-2`, `INV-MCP-CROSS-TOOL-HANDLE-1`).
-    pub(crate) fn store_handle_for_service(
+    /// [`AuditHandlePolicy`] (`INV-MCP-HANDLE-TIER-ISOLATION-2`, `INV-MCP-CROSS-TOOL-HANDLE-1`,
+    /// `INV-G5-HANDLE-NONEMPTY-HYGIENE`).
+    ///
+    /// Never mints a dead `@h_xxxx` handle on an empty bitmap (`seq_bitmap.is_empty()`).
+    pub(crate) fn store_handle_for_service_outcome(
         &mut self,
         svc: &VaultService<S>,
         vault_name: Option<&str>,
         seq_bitmap: RoaringBitmap,
-    ) -> Option<ResultSetEntry> {
+    ) -> HandleMintOutcome {
+        if seq_bitmap.is_empty() {
+            return HandleMintOutcome::Omitted(HandleOmittedReason::EmptyResultSet);
+        }
+        if !self.audit_handle_policy.permits_handles() {
+            return HandleMintOutcome::Omitted(HandleOmittedReason::HandlesDisabled);
+        }
         let vname = vault_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -791,13 +838,29 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             crate::handle_store::HandleUniverseScope::Unmasked
         };
-        self.handles.insert_from_sequences_for_vault_with_policy(
+        match self.handles.insert_from_sequences_for_vault_with_policy(
             self.audit_handle_policy,
             &vname,
             svc.reader(),
             scope,
             seq_bitmap,
-        )
+        ) {
+            Some(entry) => HandleMintOutcome::Minted(entry),
+            None => HandleMintOutcome::Omitted(HandleOmittedReason::ExceedsSessionMemoryCap),
+        }
+    }
+
+    /// Convenience wrapper over [`Self::store_handle_for_service_outcome`] returning `Option<ResultSetEntry>`.
+    pub(crate) fn store_handle_for_service(
+        &mut self,
+        svc: &VaultService<S>,
+        vault_name: Option<&str>,
+        seq_bitmap: RoaringBitmap,
+    ) -> Option<ResultSetEntry> {
+        match self.store_handle_for_service_outcome(svc, vault_name, seq_bitmap) {
+            HandleMintOutcome::Minted(entry) => Some(entry),
+            HandleMintOutcome::Omitted(_) => None,
+        }
     }
 
     /// Dispatches a JSON-RPC 2.0 frame, discriminating notifications (`McpDispatchOutcome::NotificationAccepted`)

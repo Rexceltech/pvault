@@ -217,7 +217,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D sequence or 3Di fold search; mints @h_xxxx on single sequence vaults (omitted when unjoined/federated).",
+            "1D seq or 3Di fold search; mints @h_xxxx on single-vault homolog_align or joined 3Di (omitted if unjoined/federated/empty).",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",

@@ -234,13 +234,14 @@ struct PreparedStructuralQuery<'a> {
 }
 
 /// Explicit fail-closed 3D rigid-body superposition outcome shared across `search_3di` and
-/// `pssm_p1d_templates` (`INV-SCI-EXTERNAL-ORACLE-1(c)`): guarantees `tm_score` and
-/// `fold_similarity_class` are populated strictly from genuine Kabsch superposition over `>= 3`
+/// `pssm_p1d_templates` (`INV-SCI-EXTERNAL-ORACLE-1(c)`): guarantees `tm_score`, `tm_score_query`,
+/// and `fold_similarity_class` are populated strictly from genuine Kabsch superposition over `>= 3`
 /// aligned $C_\alpha$ pairs and cleanly abstain (`None`) when 3D coordinates are absent.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(super) enum SuperpositionOutcome {
     Superposed {
         tm_score: f32,
+        tm_score_query: f32,
         superposed_rmsd: f32,
         lddt: f32,
         fold_class: FoldSimilarityClass,
@@ -249,29 +250,39 @@ pub(super) enum SuperpositionOutcome {
     CorruptOrMissingTargetFrame,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) struct SuperpositionDtoFields {
+    pub(super) tm_score: Option<f32>,
+    pub(super) tm_score_query: Option<f32>,
+    pub(super) superposed_rmsd_angstroms: Option<f32>,
+    pub(super) lddt: Option<f32>,
+    pub(super) fold_similarity_class: Option<FoldSimilarityClass>,
+}
+
 impl SuperpositionOutcome {
     #[inline]
-    pub(super) const fn to_dto_fields(
-        self,
-    ) -> (
-        Option<f32>,
-        Option<f32>,
-        Option<f32>,
-        Option<FoldSimilarityClass>,
-    ) {
+    pub(super) const fn to_dto_fields(self) -> SuperpositionDtoFields {
         match self {
             Self::Superposed {
                 tm_score,
+                tm_score_query,
                 superposed_rmsd,
                 lddt,
                 fold_class,
-            } => (
-                Some(tm_score),
-                Some(superposed_rmsd),
-                Some(lddt),
-                Some(fold_class),
-            ),
-            Self::UnverifiedNo3d | Self::CorruptOrMissingTargetFrame => (None, None, None, None),
+            } => SuperpositionDtoFields {
+                tm_score: Some(tm_score),
+                tm_score_query: Some(tm_score_query),
+                superposed_rmsd_angstroms: Some(superposed_rmsd),
+                lddt: Some(lddt),
+                fold_similarity_class: Some(fold_class),
+            },
+            Self::UnverifiedNo3d | Self::CorruptOrMissingTargetFrame => SuperpositionDtoFields {
+                tm_score: None,
+                tm_score_query: None,
+                superposed_rmsd_angstroms: None,
+                lddt: None,
+                fold_similarity_class: None,
+            },
         }
     }
 }
@@ -326,6 +337,12 @@ pub(super) fn evaluate_aligned_pair_superposition<S: VaultStorage>(
         return SuperpositionOutcome::UnverifiedNo3d;
     }
     let tm_res = compute_kabsch_tm_score_normalized(paired_q, paired_t, t_atoms.len());
+    let q_full_len = q_atoms_view.full_query_len();
+    let tm_score_query = if q_full_len == t_atoms.len() {
+        tm_res.tm_score
+    } else {
+        compute_kabsch_tm_score_normalized(paired_q, paired_t, q_full_len).tm_score
+    };
     let lddt_res = compute_ca_lddt_normalized(
         q_atoms_view.dense_slice(),
         &t_atoms,
@@ -334,6 +351,7 @@ pub(super) fn evaluate_aligned_pair_superposition<S: VaultStorage>(
     );
     SuperpositionOutcome::Superposed {
         tm_score: tm_res.tm_score,
+        tm_score_query,
         superposed_rmsd: tm_res.superposed_rmsd,
         lddt: lddt_res.global_lddt,
         fold_class: tm_res.fold_class,
@@ -605,6 +623,17 @@ impl<'a> Query3dAtomsView<'a> {
         match self {
             Self::Dense(s) => s,
             Self::Compacted(c) => &c.dense_atoms,
+        }
+    }
+
+    /// Full query sequence length $L_{\text{query}}$ used for canonical Zhang & Skolnick (2004)
+    /// query-normalized TM-score (`INV-G7-TM-SCORE-QUERY-FIDELITY`), never substituting partial
+    /// seed length `dense_atoms.len()` under `Compacted`.
+    #[inline]
+    pub(super) fn full_query_len(self) -> usize {
+        match self {
+            Self::Dense(s) => s.len(),
+            Self::Compacted(c) => c.query_to_dense.len(),
         }
     }
 
@@ -1553,8 +1582,7 @@ struct Stage3HitParts {
 fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitDto> {
     let (accession, description, tax_id) = parts.hdr;
     let (bit_score, e_value) = parts.ka;
-    let (tm_score, superposed_rmsd_angstroms, lddt, fold_similarity_class) =
-        parts.sup.to_dto_fields();
+    let sup = parts.sup.to_dto_fields();
     let aln = parts.aln;
     let lca = aln.alignment?;
     let prov = parts.prov;
@@ -1584,10 +1612,11 @@ fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitD
         mismatches_1d: lca.mismatches_1d,
         gap_opens: lca.gap_opens,
         cigar: lca.cigar,
-        tm_score,
-        superposed_rmsd_angstroms,
-        lddt,
-        fold_similarity_class,
+        tm_score: sup.tm_score,
+        tm_score_query: sup.tm_score_query,
+        superposed_rmsd_angstroms: sup.superposed_rmsd_angstroms,
+        lddt: sup.lddt,
+        fold_similarity_class: sup.fold_similarity_class,
     })
 }
 
@@ -2900,6 +2929,111 @@ mod tests {
             vec![1],
             "chain 0 failure must not poison dedup for chain 1, and chain 2 must be skipped"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lane_g_tm_score_query_compacted_multidomain_and_abstention() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("tmq.p3d");
+        let n_target = 40usize;
+        let target_seq = vec![Residue::A; n_target];
+        let target_atoms =
+            synthesize_ideal_backbone(&target_seq, &[(-1.0, -0.8, core::f32::consts::PI); 40]);
+        let target_frame = AnchoredTorsionFrame::from_cartesian(&target_seq, &target_atoms, None)?;
+        let target_3di = vec![State3Di::from_u8(17).expect("state"); n_target];
+
+        let mut pw = StructureVaultWriter::new();
+        pw.add_chain(P3dChainInput {
+            accession: "1DOM_A".to_owned(),
+            secondary_accession: None,
+            description: "single domain 40aa".to_owned(),
+            tax_id: None,
+            residues: target_seq.clone(),
+            span: CanonicalSpan0::from_raw(0, 40).expect("span"),
+            resolution: None,
+            source: StructureSource::WwPdb,
+            col0_quality_q: 95,
+            col1_worst_quality_q: 95,
+            states_3di: target_3di,
+            state0_frame: target_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        pw.finish(&p3d_path)?;
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let cid = P3dChainId::new(0).expect("cid");
+        let pairs: Vec<(u16, u16)> = (0..40u16).map(|i| (i, i)).collect();
+        let (mut pq, mut pt, mut dp) = (Vec::new(), Vec::new(), Vec::new());
+
+        // 1. Equal length (L_query = 40 == L_target = 40): tm_score_query == tm_score (~1.0).
+        let out_eq = evaluate_aligned_pair_superposition(
+            &p3d,
+            cid,
+            Some(Query3dAtomsView::Dense(&target_atoms)),
+            &pairs,
+            &mut pq,
+            &mut pt,
+            &mut dp,
+        );
+        let f_eq = out_eq.to_dto_fields();
+        assert!(f_eq.tm_score.is_some_and(|v| v > 0.99));
+        assert_eq!(f_eq.tm_score, f_eq.tm_score_query);
+
+        // 2. Multi-domain Dense query (L_query = 160 > L_target = 40): tm_score ~ 1.0, tm_score_query ~ 0.25.
+        let mut long_atoms = target_atoms.clone();
+        long_atoms.extend_from_slice(&target_atoms);
+        long_atoms.extend_from_slice(&target_atoms);
+        long_atoms.extend_from_slice(&target_atoms);
+        let out_dense_multi = evaluate_aligned_pair_superposition(
+            &p3d,
+            cid,
+            Some(Query3dAtomsView::Dense(&long_atoms)),
+            &pairs,
+            &mut pq,
+            &mut pt,
+            &mut dp,
+        );
+        let f_multi = out_dense_multi.to_dto_fields();
+        assert!(f_multi.tm_score.is_some_and(|v| v > 0.99));
+        assert!(
+            f_multi.tm_score_query.is_some_and(|v| v > 0.20 && v < 0.30),
+            "160aa query matching 40aa target must normalize tm_score_query by 160 (got {:?})",
+            f_multi.tm_score_query
+        );
+
+        // 3. CompactedProjectedAtoms (dense_atoms.len() == 40 == L_target, but query_to_dense.len() == 160):
+        //    MUST normalize tm_score_query by full query length 160, NOT dense_atoms.len() == 40!
+        let mut q2d = vec![None; 160];
+        for (i, slot) in q2d.iter_mut().enumerate().take(40) {
+            *slot = Some(u16::try_from(i).expect("u16"));
+        }
+        let compacted = CompactedProjectedAtoms {
+            dense_atoms: target_atoms.clone(),
+            query_to_dense: q2d,
+        };
+        let out_comp = evaluate_aligned_pair_superposition(
+            &p3d,
+            cid,
+            Some(Query3dAtomsView::Compacted(&compacted)),
+            &pairs,
+            &mut pq,
+            &mut pt,
+            &mut dp,
+        );
+        let f_comp = out_comp.to_dto_fields();
+        assert_eq!(
+            f_comp.tm_score_query, f_multi.tm_score_query,
+            "CompactedProjectedAtoms must normalize tm_score_query strictly by query_to_dense.len() (160), not dense_atoms.len() (40)"
+        );
+
+        // 4. Absent 3D query coordinates: strict abstention (tm_score == None && tm_score_query == None).
+        let out_none =
+            evaluate_aligned_pair_superposition(&p3d, cid, None, &pairs, &mut pq, &mut pt, &mut dp);
+        let f_none = out_none.to_dto_fields();
+        assert_eq!(f_none.tm_score, None);
+        assert_eq!(f_none.tm_score_query, None);
         Ok(())
     }
 }

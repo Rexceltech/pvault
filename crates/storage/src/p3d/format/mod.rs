@@ -83,12 +83,51 @@ impl ResidueContactQuery {
     }
 }
 
-/// Local `NeRF` segment distance measurement for a single `1-based` canonical residue pair (`r1, r2`).
+/// Authoritative 1-based coordinate frame of a [`Geometry3dReportDto`] (`Option<GeometryCoordinateFrame>`
+/// is 1 byte via niche optimization; `INV-G3-GEOM-FRAME-TOTALITY`).
+///
+/// Defaults fail-safe to `Chain1Based` so unmapped experimental PDB chains (including those with
+/// missing N-terminal density) and standalone/de-novo structures never falsely claim canonical
+/// `UniProt` numbering.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum GeometryCoordinateFrame {
+    /// Chain-local 1-based residue numbering (unmapped experimental PDB chains, de-novo/custom
+    /// backbones, or standalone coordinate frames without canonical `UniProt` mapping).
+    #[default]
+    #[serde(rename = "chain_1based")]
+    Chain1Based = 1,
+    /// Canonical `UniProt` 1-based numbering (AFDB models, SIFTS/`PV3DREF1`-mapped PDB chains,
+    /// or canonical full-length/domain `UniProt` `.pvault` records).
+    #[serde(rename = "canonical_uniprot")]
+    CanonicalUniprot = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<GeometryCoordinateFrame>>() == 1);
+
+impl GeometryCoordinateFrame {
+    /// Canonical wire string representation (`"canonical_uniprot"` or `"chain_1based"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chain1Based => "chain_1based",
+            Self::CanonicalUniprot => "canonical_uniprot",
+        }
+    }
+}
+
+/// Local `NeRF` segment distance measurement for a single `1-based` residue pair (`r1, r2`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResidueContactMeasurementDto {
     pub r1: CanonicalPos1,
     pub r2: CanonicalPos1,
+    /// Uppercase 1-letter IUPAC amino acid code at `r1` in the evaluated structure (`INV-G3-GEOM-FRAME-TOTALITY`).
+    pub r1_aa: char,
+    /// Uppercase 1-letter IUPAC amino acid code at `r2` in the evaluated structure (`INV-G3-GEOM-FRAME-TOTALITY`).
+    pub r2_aa: char,
     pub anchor_blocks_decoded: [usize; 2],
     pub ca_ca_angstroms: f32,
     pub cb_cb_angstroms: f32,
@@ -189,6 +228,8 @@ pub struct Geometry3dReportDto {
     pub accession: String,
     pub seq_len: usize,
     #[serde(default)]
+    pub coordinate_frame: GeometryCoordinateFrame,
+    #[serde(default)]
     pub canonical_span: Option<CanonicalSpan1>,
     pub anchor_stride: usize,
     pub pair_distances: Vec<ResidueContactMeasurementDto>,
@@ -243,6 +284,7 @@ impl Serialize for Geometry3dReportDto {
             seq_id: u32,
             accession: &'a str,
             seq_len: usize,
+            coordinate_frame: GeometryCoordinateFrame,
             #[serde(skip_serializing_if = "Option::is_none")]
             canonical_span: Option<CanonicalSpan1>,
             anchor_stride: usize,
@@ -277,6 +319,7 @@ impl Serialize for Geometry3dReportDto {
             seq_id: self.seq_id,
             accession: &self.accession,
             seq_len: self.seq_len,
+            coordinate_frame: self.coordinate_frame,
             canonical_span: self.canonical_span,
             anchor_stride: self.anchor_stride,
             pair_distances: &self.pair_distances,
@@ -306,6 +349,7 @@ impl schemars::JsonSchema for Geometry3dReportDto {
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         // Mirrors `Geometry3dReportWire` exactly (custom `Serialize` skips empty vecs & None options).
+        let coord_frame = generator.subschema_for::<GeometryCoordinateFrame>();
         let span1 = generator.subschema_for::<Option<CanonicalSpan1>>();
         let pair_item = generator.subschema_for::<ResidueContactMeasurementDto>();
         let conf_cmp = generator.subschema_for::<Option<ConformationComparisonDto>>();
@@ -320,6 +364,7 @@ impl schemars::JsonSchema for Geometry3dReportDto {
                 "seq_id",
                 "accession",
                 "seq_len",
+                "coordinate_frame",
                 "anchor_stride",
                 "pair_distances",
                 "state3di_prefix_32"
@@ -328,6 +373,7 @@ impl schemars::JsonSchema for Geometry3dReportDto {
                 "seq_id": { "type": "integer", "minimum": 0 },
                 "accession": { "type": "string" },
                 "seq_len": { "type": "integer", "minimum": 0 },
+                "coordinate_frame": coord_frame,
                 "canonical_span": span1,
                 "anchor_stride": { "type": "integer", "minimum": 0 },
                 "pair_distances": { "type": "array", "items": pair_item },
@@ -1056,6 +1102,11 @@ pub struct P3dStructuralSearchHitDto {
     pub cigar: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tm_score: Option<f32>,
+    /// Query-length-normalized Zhang & Skolnick (2004) Kabsch TM-score (`L_norm = L_query`;
+    /// `INV-G7-TM-SCORE-QUERY-FIDELITY`), paired with target-normalized `tm_score` (`L_norm = L_target`)
+    /// so multi-domain hits remain immediately interpretable alongside query-normalized `lddt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_score_query: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superposed_rmsd_angstroms: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

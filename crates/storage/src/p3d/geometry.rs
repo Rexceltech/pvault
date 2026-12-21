@@ -3,8 +3,8 @@
 
 use super::format::{
     AccessionDomainQuery, ConformationComparisonDto, Geometry3dReportDto, GeometryCoordError,
-    P3dChainSelector, P3dPinnedIndexView, ResidueContactMeasurementDto, ResidueContactQuery,
-    StoredEnsemble3D,
+    GeometryCoordinateFrame, P3dChainSelector, P3dPinnedIndexView, ResidueContactMeasurementDto,
+    ResidueContactQuery, StoredEnsemble3D,
 };
 use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
@@ -52,6 +52,7 @@ impl FullChainAtomsState {
 pub struct GeometryReportEvalInput<'a> {
     pub seq_id: u32,
     pub accession: String,
+    pub coordinate_frame: GeometryCoordinateFrame,
     pub origin_0based: u16,
     pub seq_residues: &'a [Residue],
     pub ensemble: &'a StoredEnsemble3D,
@@ -232,9 +233,14 @@ fn measure_requested_contact_pairs(
         let ca_rounded = (ca_dist * 1000.0).round() / 1000.0;
         let cb_rounded = (cb_dist * 1000.0).round() / 1000.0;
 
+        let r1_aa = char::from(input.seq_residues[r1_0].to_ascii_upper());
+        let r2_aa = char::from(input.seq_residues[r2_0].to_ascii_upper());
+
         pair_distances.push(ResidueContactMeasurementDto {
             r1: pair.r1,
             r2: pair.r2,
+            r1_aa,
+            r2_aa,
             anchor_blocks_decoded: [
                 state0.anchor_block_index(r1_0),
                 state0.anchor_block_index(r2_0),
@@ -261,6 +267,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
     evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
         seq_id,
         accession,
+        coordinate_frame: GeometryCoordinateFrame::Chain1Based,
         origin_0based: 0,
         seq_residues,
         ensemble,
@@ -461,6 +468,7 @@ pub fn evaluate_3d_geometry_report_rebased(
         seq_id: input.seq_id,
         accession: input.accession,
         seq_len,
+        coordinate_frame: input.coordinate_frame,
         canonical_span,
         anchor_stride: ANCHOR_STRIDE,
         pair_distances,
@@ -536,9 +544,21 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         constellation: Option<&pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let origin_0based = resolved.span.start().get();
+        let coordinate_frame = if !resolved.ref_segments.is_empty()
+            || resolved.secondary_accession.is_some()
+            || matches!(
+                resolved.source,
+                pvault_core::types::StructureSource::AfdbSwissProt
+                    | pvault_core::types::StructureSource::AfdbProteome
+            ) {
+            GeometryCoordinateFrame::CanonicalUniprot
+        } else {
+            GeometryCoordinateFrame::Chain1Based
+        };
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: resolved.chain_id.get(),
             accession: resolved.accession,
+            coordinate_frame,
             origin_0based,
             seq_residues: &resolved.residues,
             ensemble: &resolved.ensemble,
@@ -808,6 +828,7 @@ mod tests {
         let gap_err = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: 42,
             accession: "1M17_A".to_owned(),
+            coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: 694,
             seq_residues: &seq,
             ensemble: &ensemble,
@@ -837,6 +858,7 @@ mod tests {
         let report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: 42,
             accession: "1M17_A".to_owned(),
+            coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: 694,
             seq_residues: &seq,
             ensemble: &ensemble,
@@ -971,6 +993,7 @@ mod tests {
             let rep = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
                 seq_id: 1,
                 accession: acc.to_owned(),
+                coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
                 origin_0based: 29,
                 seq_residues: &seq,
                 ensemble: &ens,
@@ -1139,5 +1162,116 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn mk_lane_g_resolved_chain(
+        seq: &[Residue],
+        state0: &AnchoredTorsionFrame,
+        acc: &str,
+        sec: Option<&str>,
+        source: pvault_core::types::StructureSource,
+        origin_0: u16,
+    ) -> crate::p3d::ResolvedP3dChain {
+        use pvault_core::types::{CanonicalSpan0, LicenseKind, SeqHash64};
+        let len_u16 = u16::try_from(seq.len()).expect("len");
+        crate::p3d::ResolvedP3dChain {
+            chain_id: P3dChainId::new(0).expect("cid"),
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: String::new(),
+            tax_id: None,
+            seq_hash: SeqHash64::compute(seq),
+            span: CanonicalSpan0::from_raw(origin_0, origin_0 + len_u16).expect("span"),
+            full_chain_len: len_u16,
+            seqres_full_len: len_u16,
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            termini: SequenceTermini::NONE,
+            mean_plddt: None,
+            mean_b_factor: None,
+            col0_quality_q: 95,
+            col1_worst_quality_q: 95,
+            resolution: None,
+            release_date: None,
+            source,
+            license: LicenseKind::Cc0PublicDomain,
+            residues: seq.to_vec(),
+            state_roles: Vec::new(),
+            states_3di: vec![State3Di::from_u8(0).expect("state"); seq.len()],
+            ensemble: StoredEnsemble3D {
+                state0: state0.clone(),
+                variant_deltas: Vec::new(),
+            },
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            ref_segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lane_g_geometry_r1_r2_aa_and_coordinate_frame_provenance() -> anyhow::Result<()> {
+        use crate::p3d::StructureVaultReader;
+        use pvault_core::types::StructureSource;
+
+        let seq: Vec<Residue> = "AAAAAAAAAAAGDAAAAAAA"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let atoms = synthesize_ideal_backbone(&seq, &[(-1.0, -0.8, core::f32::consts::PI); 20]);
+        let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)?;
+
+        let pair_13_14 = ResidueContactQuery::from_1based(13, 14).expect("pair");
+        let rep_1gim =
+            StructureVaultReader::<crate::p3d::LocalP3dMmapStorage>::measure_resolved_chain_geometry(
+                mk_lane_g_resolved_chain(
+                    &seq,
+                    &state0,
+                    "1GIM_A",
+                    Some("P0A7D4"),
+                    StructureSource::WwPdb,
+                    1,
+                ),
+                RefSegmentTarget::PrimaryAccession,
+                &[pair_13_14],
+                None,
+            )?;
+        assert_eq!(
+            rep_1gim.coordinate_frame,
+            GeometryCoordinateFrame::CanonicalUniprot
+        );
+        assert_eq!(rep_1gim.pair_distances[0].r1.get(), 13);
+        assert_eq!(rep_1gim.pair_distances[0].r1_aa, 'G');
+        assert_eq!(rep_1gim.pair_distances[0].r2.get(), 14);
+        assert_eq!(rep_1gim.pair_distances[0].r2_aa, 'D');
+
+        for (acc, origin_0, r1, r2) in [("9XYZ_A", 0u16, 12u16, 13u16), ("9XYZ_B", 13, 25, 26)] {
+            let rep = StructureVaultReader::<crate::p3d::LocalP3dMmapStorage>::measure_resolved_chain_geometry(
+                mk_lane_g_resolved_chain(&seq, &state0, acc, None, StructureSource::WwPdb, origin_0),
+                RefSegmentTarget::PrimaryAccession,
+                &[ResidueContactQuery::from_1based(r1, r2).expect("pair")],
+                None,
+            )?;
+            assert_eq!(rep.coordinate_frame, GeometryCoordinateFrame::Chain1Based);
+            assert_eq!(rep.pair_distances[0].r1_aa, 'G');
+            assert_eq!(rep.pair_distances[0].r2_aa, 'D');
+        }
+
+        for af_src in [
+            StructureSource::AfdbSwissProt,
+            StructureSource::AfdbProteome,
+        ] {
+            let rep_af = StructureVaultReader::<crate::p3d::LocalP3dMmapStorage>::measure_resolved_chain_geometry(
+                mk_lane_g_resolved_chain(&seq, &state0, "AF-P0A7D4-F1", None, af_src, 0),
+                RefSegmentTarget::PrimaryAccession,
+                &[],
+                None,
+            )?;
+            assert_eq!(
+                rep_af.coordinate_frame,
+                GeometryCoordinateFrame::CanonicalUniprot
+            );
+        }
+        Ok(())
     }
 }

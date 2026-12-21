@@ -9,14 +9,27 @@ use crate::reader::conservation::VaultConservationExt;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{
-    CentroidCol1, DatasetProvenance, RefSegmentTarget, Residue, SeqId, StructureSource,
-    VaultEntityKind,
+    CentroidCol1, DatasetProvenance, ProvenancePreset, RefSegmentTarget, Residue, SeqId,
+    StructureSource, VaultEntityKind, extract_canonical_uniprot_base_ac_norm,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, EnsembleResolutionSource, GeometryCoordError,
-    GeometryReportEvalInput, P3dChainSelector, evaluate_3d_geometry_report_rebased,
+    GeometryCoordinateFrame, GeometryReportEvalInput, P3dChainSelector,
+    evaluate_3d_geometry_report_rebased,
 };
+
+#[derive(Copy, Clone)]
+struct GeometryConstellationEvalCtx<'a> {
+    seq_id: SeqId,
+    seq_residues: &'a [Residue],
+    active_residues: &'a [Residue],
+    state0: &'a pvault_3d::nerf::AnchoredTorsionFrame,
+    origin_0based: u16,
+    ref_segments: &'a [pvault_core::types::RawRefSeqSegment],
+    ref_segment_target: RefSegmentTarget<'a>,
+    spec: &'a pvault_3d::ConstellationSpec,
+}
 
 impl<S: VaultStorage> VaultService<S> {
     fn project_column_entropies_and_cols_for_seq(
@@ -62,6 +75,40 @@ impl<S: VaultStorage> VaultService<S> {
                 resolved_3d.ref_segments.as_slice()
             }
             _ => &[],
+        }
+    }
+
+    fn resolve_measure_3d_coordinate_frame(
+        &self,
+        accession: &str,
+        resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+        ref_segments: &[pvault_core::types::RawRefSeqSegment],
+        has_explicit_domain: bool,
+    ) -> GeometryCoordinateFrame {
+        if !ref_segments.is_empty()
+            || has_explicit_domain
+            || resolved_3d.secondary_accession.is_some()
+            || matches!(
+                resolved_3d.structure_source,
+                Some(StructureSource::AfdbSwissProt | StructureSource::AfdbProteome)
+            )
+            || (!self.is_coindexed_p3d()
+                && self.reader.entity_kind() == VaultEntityKind::FullLengthProtein
+                && !matches!(
+                    resolved_3d.source,
+                    EnsembleResolutionSource::InlineStructure
+                )
+                && (matches!(
+                    self.reader.provenance().preset,
+                    ProvenancePreset::UniProtSwissProt
+                        | ProvenancePreset::UniRef30
+                        | ProvenancePreset::AlphaFoldDbV4
+                        | ProvenancePreset::AlphaFoldDbV6
+                ) || extract_canonical_uniprot_base_ac_norm(accession).is_some()))
+        {
+            GeometryCoordinateFrame::CanonicalUniprot
+        } else {
+            GeometryCoordinateFrame::Chain1Based
         }
     }
 
@@ -119,9 +166,16 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let bare_acc = AccessionDomainQuery::parse(&accession).bare_accession;
         let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(bare_acc);
+        let coordinate_frame = self.resolve_measure_3d_coordinate_frame(
+            &accession,
+            &resolved_3d,
+            ref_segments,
+            explicit_domain.is_some(),
+        );
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: query.seq_id.get(),
             accession: accession.clone(),
+            coordinate_frame,
             origin_0based,
             seq_residues: active_residues,
             ensemble: &resolved_3d.ensemble,
@@ -138,42 +192,65 @@ impl<S: VaultStorage> VaultService<S> {
             ref_segment_target,
         })?;
         if let Some(ref spec) = query.constellation {
-            let eval_frame = if ref_segments.is_empty() {
-                ConstellationEvalFrame::Linear { origin_0based }
-            } else {
-                ConstellationEvalFrame::RefSegments {
+            self.evaluate_constellation_on_geometry_report(
+                GeometryConstellationEvalCtx {
+                    seq_id: query.seq_id,
+                    seq_residues: &seq_residues,
+                    active_residues,
+                    state0: &resolved_3d.ensemble.state0,
+                    origin_0based,
                     ref_segments,
-                    target: ref_segment_target,
-                }
-            };
-            let ranked = if spec.matches_stage1_in_frame(
-                active_residues,
-                eval_frame,
-                &report.polymer_gap_runs,
-            ) {
-                // Lazily project cluster column entropies strictly for Stage-2 triad ranking
-                // (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`) without leaking evolutionary
-                // conservation onto `measure_3d_geometry`'s pure-3D wire output (`INV-E-GEOM-NO-CONSERVATION-3`).
-                let projected_cluster = self.project_column_entropies_and_cols_for_seq(
-                    query.seq_id,
-                    &seq_residues,
-                    active_residues,
-                );
-                let col_entropies = projected_cluster.as_ref().map(|(h, _)| h.as_slice());
-                spec.evaluate_stage2_frame_ranked_in_frame(
-                    active_residues,
-                    &resolved_3d.ensemble.state0,
-                    0,
-                    eval_frame,
-                    col_entropies,
-                    pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
-                )?
-            } else {
-                Vec::new()
-            };
-            report.set_constellation_evaluation(ranked);
+                    ref_segment_target,
+                    spec,
+                },
+                &mut report,
+            )?;
         }
         Ok(report)
+    }
+
+    fn evaluate_constellation_on_geometry_report(
+        &self,
+        ctx: GeometryConstellationEvalCtx<'_>,
+        report: &mut Geometry3dReportDto,
+    ) -> anyhow::Result<()> {
+        let eval_frame = if ctx.ref_segments.is_empty() {
+            ConstellationEvalFrame::Linear {
+                origin_0based: ctx.origin_0based,
+            }
+        } else {
+            ConstellationEvalFrame::RefSegments {
+                ref_segments: ctx.ref_segments,
+                target: ctx.ref_segment_target,
+            }
+        };
+        let ranked = if ctx.spec.matches_stage1_in_frame(
+            ctx.active_residues,
+            eval_frame,
+            &report.polymer_gap_runs,
+        ) {
+            // Lazily project cluster column entropies strictly for Stage-2 triad ranking
+            // (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`) without leaking evolutionary
+            // conservation onto `measure_3d_geometry`'s pure-3D wire output (`INV-E-GEOM-NO-CONSERVATION-3`).
+            let projected_cluster = self.project_column_entropies_and_cols_for_seq(
+                ctx.seq_id,
+                ctx.seq_residues,
+                ctx.active_residues,
+            );
+            let col_entropies = projected_cluster.as_ref().map(|(h, _)| h.as_slice());
+            ctx.spec.evaluate_stage2_frame_ranked_in_frame(
+                ctx.active_residues,
+                ctx.state0,
+                0,
+                eval_frame,
+                col_entropies,
+                pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
+            )?
+        } else {
+            Vec::new()
+        };
+        report.set_constellation_evaluation(ranked);
+        Ok(())
     }
 
     /// Reconstructs and exports an explicit atomistic `PDB` string (`N, CA, C, O, CB` + `REMARK 800`

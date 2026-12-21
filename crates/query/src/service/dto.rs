@@ -26,8 +26,8 @@ use pvault_core::types::{
 };
 use pvault_core::wire::serde_skip::{is_false, is_zero_u16};
 pub use pvault_storage::p3d::{
-    ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
-    ResidueContactQuery, StoredEnsemble3D,
+    ConformationComparisonDto, Geometry3dReportDto, GeometryCoordinateFrame,
+    ResidueContactMeasurementDto, ResidueContactQuery, StoredEnsemble3D,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -385,6 +385,8 @@ pub struct Measure3dGeometryReportWireDto {
     pub accession: String,
     pub seq_len: usize,
     #[serde(default)]
+    pub coordinate_frame: GeometryCoordinateFrame,
+    #[serde(default)]
     pub canonical_span: Option<CanonicalSpan1>,
     pub anchor_stride: usize,
     pub pair_distances: Vec<ResidueContactMeasurementDto>,
@@ -414,6 +416,7 @@ impl Measure3dGeometryReportWireDto {
             seq_id: rep.seq_id,
             accession: rep.accession.clone(),
             seq_len: rep.seq_len,
+            coordinate_frame: rep.coordinate_frame,
             canonical_span: rep.canonical_span,
             anchor_stride: rep.anchor_stride,
             pair_distances: rep.pair_distances.clone(),
@@ -440,6 +443,7 @@ impl Serialize for Measure3dGeometryReportWireDto {
             seq_id: u32,
             accession: &'a str,
             seq_len: usize,
+            coordinate_frame: GeometryCoordinateFrame,
             #[serde(skip_serializing_if = "Option::is_none")]
             canonical_span: Option<CanonicalSpan1>,
             anchor_stride: usize,
@@ -472,6 +476,7 @@ impl Serialize for Measure3dGeometryReportWireDto {
             seq_id: self.seq_id,
             accession: &self.accession,
             seq_len: self.seq_len,
+            coordinate_frame: self.coordinate_frame,
             canonical_span: self.canonical_span,
             anchor_stride: self.anchor_stride,
             pair_distances: &self.pair_distances,
@@ -500,6 +505,7 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let coord_frame = generator.subschema_for::<GeometryCoordinateFrame>();
         let span1 = generator.subschema_for::<Option<CanonicalSpan1>>();
         let pair_item = generator.subschema_for::<ResidueContactMeasurementDto>();
         let conf_cmp = generator.subschema_for::<Option<ConformationComparisonDto>>();
@@ -513,6 +519,7 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
                 "seq_id",
                 "accession",
                 "seq_len",
+                "coordinate_frame",
                 "anchor_stride",
                 "pair_distances",
                 "state3di_prefix_32"
@@ -521,6 +528,7 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
                 "seq_id": { "type": "integer", "minimum": 0 },
                 "accession": { "type": "string" },
                 "seq_len": { "type": "integer", "minimum": 0 },
+                "coordinate_frame": coord_frame,
                 "canonical_span": span1,
                 "anchor_stride": { "type": "integer", "minimum": 0 },
                 "pair_distances": { "type": "array", "items": pair_item },
@@ -747,6 +755,16 @@ pub struct HomologClusterHitDto {
     pub member_count: u32,
     #[serde(default)]
     pub has_3d: bool,
+    /// `true` iff the query sequence matched a 100%-identical ungapped member inside this cluster
+    /// (`INV-G1-ZERO-COPY-EXACT-ANCHOR`, `INV-G2-EXACT-ANCHOR-RANK-PARITY`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_member_match: bool,
+    /// `SeqId` of the 100%-identical member inside this cluster when `exact_member_match` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_member_seq_id: Option<u32>,
+    /// Accession of the 100%-identical member inside this cluster when `exact_member_match` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_member_accession: Option<String>,
 }
 
 /// Serializable DTO returned by `VaultService::search_homologs` (`GET|POST /api/v1/search`).
@@ -841,7 +859,11 @@ impl HomologSortOrder {
 
         let align_desc_u32 = !(hit.alignment_score.cast_unsigned() ^ 0x8000_0000);
         match self {
-            Self::ScoreDesc => f64_total_cmp_key(hit.e_value),
+            Self::ScoreDesc => {
+                // Exact-member cluster anchors rank strictly before non-exact hits (`INV-G2-EXACT-ANCHOR-RANK-PARITY`);
+                // bit 63 is 0 for exact-member hits and 1 for non-exact hits, with full `e_value` order broken cleanly in tie-break.
+                (u64::from(!hit.exact_member_match) << 63) | (f64_total_cmp_key(hit.e_value) >> 1)
+            }
             Self::PctIdDesc => (u64::from(!hit.pct_id_to_query) << 32) | u64::from(align_desc_u32),
             Self::CovQueryDesc => (u64::from(!hit.cov_query) << 32) | u64::from(align_desc_u32),
             Self::MemberCountDesc => {
@@ -862,8 +884,10 @@ impl HomologSortOrder {
     ) -> core::cmp::Ordering {
         let secondary = match self {
             Self::ScoreDesc => b
-                .bit_score
-                .total_cmp(&a.bit_score)
+                .exact_member_match
+                .cmp(&a.exact_member_match)
+                .then_with(|| a.e_value.total_cmp(&b.e_value))
+                .then_with(|| b.bit_score.total_cmp(&a.bit_score))
                 .then_with(|| b.alignment_score.cmp(&a.alignment_score))
                 .then_with(|| b.pct_id_aligned.cmp(&a.pct_id_aligned))
                 .then_with(|| b.cov_query.cmp(&a.cov_query)),

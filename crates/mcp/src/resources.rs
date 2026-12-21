@@ -1541,6 +1541,7 @@ fn read_where_dsl_overview() -> Value {
             "structures": "chain_id, accession, secondary_accession, description, tax_id, len, canonical_span, sequence, biophysics, conformations, plddt, min_plddt, b_factor, max_b_factor, resolution, helix_pct, sheet_pct, coil_pct, source, license, cofactor, hinge_residues, hinge_rmsd, plus 1D biophysics scalars.",
             "group_by_cluster": "vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d."
         },
+        "taxonomy_resolution": "pfam_a uses coarse UniProt mnemonic taxonomy (e.g. _9GAMM -> 1236) vs full species-level NCBI taxonomy in uniref30_2601.",
         "tiers": {
             "tier0": {
                 "uri": "pvault://schema/where-dsl/tier0",
@@ -1863,6 +1864,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
             "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 (Struct3dTowerV4+EvoTowerV6+C2 UnifiedMdi indels) + PVTOPO01 v3; needs parent/cluster_id (else EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
+            "homolog_align": "1D Syncmer+SW anchors exact members to #1; recall drops below ~40% ID twilight zone—use structural_3di for <40% ID remote folds.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional (no 'auto'); omitting skips host & emit_dna. Codons & leaders only."
         },
         "interpretation_rules": {
@@ -2759,5 +2761,42 @@ mod tests {
                 "expected actionable audit URI hint for '{bad_uri}', got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn lane_g_resources_document_homolog_align_twilight_and_pfam_taxonomy_under_4096b() {
+        let sci_raw = read_resource_payload("pvault://guides/scientific-accuracy").expect("sci");
+        let sci_text = sci_raw["contents"][0]["text"].as_str().expect("sci text");
+        assert!(
+            sci_text.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
+            "scientific-accuracy {} B >= {MAX_MCP_CATALOG_RESOURCE_BYTES}",
+            sci_text.len()
+        );
+        let sci: serde_json::Value = serde_json::from_str(sci_text).expect("sci json");
+        let h_note = sci["construct_audit_caveats"]["homolog_align"]
+            .as_str()
+            .expect("homolog_align caveat");
+        assert!(
+            h_note.contains("40%") && h_note.contains("structural_3di"),
+            "scientific-accuracy must document ~40% ID homolog_align boundary & structural_3di referral: {h_note}"
+        );
+
+        let dsl_raw = read_resource_payload("pvault://schema/where-dsl").expect("where-dsl");
+        let dsl_text = dsl_raw["contents"][0]["text"].as_str().expect("dsl text");
+        assert!(
+            dsl_text.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
+            "where-dsl {} B >= {MAX_MCP_CATALOG_RESOURCE_BYTES}",
+            dsl_text.len()
+        );
+        let dsl: serde_json::Value = serde_json::from_str(dsl_text).expect("dsl json");
+        let tax_note = dsl["taxonomy_resolution"]
+            .as_str()
+            .expect("taxonomy_resolution note");
+        assert!(
+            tax_note.contains("pfam_a")
+                && tax_note.contains("_9GAMM")
+                && tax_note.contains("uniref30_2601"),
+            "where-dsl must document pfam_a coarse mnemonic taxonomy vs uniref30_2601: {tax_note}"
+        );
     }
 }

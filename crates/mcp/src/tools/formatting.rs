@@ -381,6 +381,7 @@ pub(super) fn format_cluster_record_inline(c: &FilteredClusterRecordDto) -> Valu
 #[derive(Clone, Copy)]
 pub(super) struct QueryHandleEnvelopeMeta<'a> {
     pub(super) handle_id: Option<ResultSetHandleId>,
+    pub(super) handle_omitted_reason: Option<&'a str>,
     pub(super) vault_name: &'a str,
     pub(super) matched_seq_count: u64,
     pub(super) matched_cluster_count: u64,
@@ -408,7 +409,6 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
     let has_more = summary.limit > 0 && next_end < meta.matched_seq_count;
 
     let mut out = json!({
-        "handle_id": meta.handle_id,
         "vault": meta.vault_name,
         "matched_seq_count": meta.matched_seq_count,
         "matched_cluster_count": meta.matched_cluster_count,
@@ -419,6 +419,11 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         "has_more": has_more,
         "records": records,
     });
+    if let Some(hid) = meta.handle_id {
+        out["handle_id"] = json!(hid);
+    } else if let Some(reason) = meta.handle_omitted_reason {
+        out["handle_omitted_reason"] = json!(reason);
+    }
     if include_histograms {
         out["length_bucket_histogram"] = json!(label_length_bucket_histogram(
             &summary.length_bucket_histogram
@@ -542,6 +547,15 @@ fn format_homolog_cluster_hit(item: RankedHomologHit, mask: SearchProjectionMask
         "target_end": c.centroid_span.end_1based(),
         "member_count": c.member_count,
     });
+    if c.exact_member_match {
+        obj["exact_member_match"] = json!(true);
+        if let Some(sid) = c.exact_member_seq_id {
+            obj["exact_member_seq_id"] = json!(sid);
+        }
+        if let Some(ref acc) = c.exact_member_accession {
+            obj["exact_member_accession"] = json!(acc);
+        }
+    }
     if let Some(ref fam) = c.family_name {
         obj["family_name"] = json!(fam);
     }
@@ -581,6 +595,9 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
         "tm_score": h.tm_score,
         "lddt": h.lddt,
     });
+    if let Some(tmq) = h.tm_score_query {
+        obj["tm_score_query"] = json!(tmq);
+    }
     if let Some(p) = h.mean_plddt {
         obj["mean_plddt"] = json!(p);
     }

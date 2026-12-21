@@ -25,14 +25,26 @@ pub fn parse_select_columns(names: &[String]) -> anyhow::Result<Vec<SelectColumn
 }
 
 #[inline]
-fn cap_optional_sequence(seq: Option<&str>, max_seq_chars: Option<usize>) -> Option<String> {
-    let s = seq?;
+fn cap_optional_sequence(
+    seq: Option<&str>,
+    max_seq_chars: Option<usize>,
+) -> (Option<String>, Option<usize>) {
+    let Some(s) = seq else {
+        return (None, None);
+    };
     match max_seq_chars {
         Some(max_chars) if s.len() > max_chars => {
-            let shown = &s[..max_chars];
-            Some(format!("{shown}...(+{} aa)", s.len() - max_chars))
+            let mut end = max_chars;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            let shown = &s[..end];
+            (
+                Some(format!("{shown}...(+{} aa)", s.len() - end)),
+                Some(s.len()),
+            )
         }
-        _ => Some(s.to_owned()),
+        _ => (Some(s.to_owned()), None),
     }
 }
 
@@ -79,7 +91,7 @@ pub struct ProjectedVaultRecord<'a> {
 
 impl Serialize for ProjectedVaultRecord<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.cols.len()))?;
+        let mut map = serializer.serialize_map(None)?;
         let rec = self.record;
         for &col in self.cols {
             if serialize_biophys_entry(&mut map, &rec.biophysics, col)? {
@@ -93,8 +105,13 @@ impl Serialize for ProjectedVaultRecord<'_> {
                 SelectColumn::Len => map.serialize_entry(key, &rec.seq_len)?,
                 SelectColumn::CanonicalSpan => map.serialize_entry(key, &rec.canonical_span)?,
                 SelectColumn::Sequence => {
-                    let capped = cap_optional_sequence(self.sequence, self.max_seq_chars);
+                    let (capped, truncated_full_len) =
+                        cap_optional_sequence(self.sequence, self.max_seq_chars);
                     map.serialize_entry(key, &capped)?;
+                    if let Some(full_len) = truncated_full_len {
+                        map.serialize_entry("sequence_truncated", &true)?;
+                        map.serialize_entry("full_length", &full_len)?;
+                    }
                 }
                 SelectColumn::Vault => map.serialize_entry(key, &rec.vault)?,
                 SelectColumn::SeqId => map.serialize_entry(key, &rec.seq_id)?,
@@ -130,7 +147,7 @@ pub struct ProjectedStructureChain<'a> {
 
 impl Serialize for ProjectedStructureChain<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.cols.len()))?;
+        let mut map = serializer.serialize_map(None)?;
         let ch = self.chain;
         for &col in self.cols {
             if let Some(bio) = ch.biophysics.as_ref()
@@ -146,8 +163,13 @@ impl Serialize for ProjectedStructureChain<'_> {
                 SelectColumn::Len => map.serialize_entry(key, &ch.span_len)?,
                 SelectColumn::CanonicalSpan => map.serialize_entry(key, &ch.canonical_span)?,
                 SelectColumn::Sequence => {
-                    let capped = cap_optional_sequence(self.sequence, self.max_seq_chars);
+                    let (capped, truncated_full_len) =
+                        cap_optional_sequence(self.sequence, self.max_seq_chars);
                     map.serialize_entry(key, &capped)?;
+                    if let Some(full_len) = truncated_full_len {
+                        map.serialize_entry("sequence_truncated", &true)?;
+                        map.serialize_entry("full_length", &full_len)?;
+                    }
                 }
                 SelectColumn::ChainId => map.serialize_entry(key, &ch.chain_id)?,
                 SelectColumn::SecondaryAccession => {

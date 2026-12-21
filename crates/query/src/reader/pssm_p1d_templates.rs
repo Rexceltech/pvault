@@ -586,7 +586,7 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
         return None;
     }
     let require_seq_only_gate = matches!(outcome, SuperpositionOutcome::UnverifiedNo3d);
-    let (tm_score, rmsd_opt, lddt_opt, fold_similarity_class) = outcome.to_dto_fields();
+    let sup = outcome.to_dto_fields();
     let soa = view.soa_3d();
     let prov =
         resolve_chain_dto_provenance(&soa, c_idx, view.confs().get(entry.first_conf_id as usize));
@@ -618,10 +618,11 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
         mismatches_1d: cand.alignment.mismatches_1d,
         gap_opens: cand.alignment.gap_opens,
         cigar: cand.alignment.cigar.clone(),
-        tm_score,
-        superposed_rmsd_angstroms: rmsd_opt,
-        lddt: lddt_opt,
-        fold_similarity_class,
+        tm_score: sup.tm_score,
+        tm_score_query: sup.tm_score_query,
+        superposed_rmsd_angstroms: sup.superposed_rmsd_angstroms,
+        lddt: sup.lddt,
+        fold_similarity_class: sup.fold_similarity_class,
     };
     if !crate::service::colabfold::passes_template_hit_gate(&dto) {
         return None;
