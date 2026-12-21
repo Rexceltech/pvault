@@ -51,7 +51,7 @@ pub(super) use self::stage2_eval::is_exact_wt_zero_point;
 pub(crate) use self::stage2_eval::{
     CachedDomainTableEntry, DomainTableCacheRequest, HoistedStage4HandoffRole,
     MultiDomainFitnessInput, SegmentPass2PolicyCtx, build_multidomain_fitness_outcome,
-    initial_gemme_build_policy, initial_potts_solve_policy, initial_primary_pool_pass2_policy,
-    pre_reduce_multidomain_cluster_plans, resolve_segment_pool_pass2_policy,
-    with_forced_full_gemme,
+    forced_full_gemme_counter_snapshot, initial_gemme_build_policy, initial_potts_solve_policy,
+    initial_primary_pool_pass2_policy, pre_reduce_multidomain_cluster_plans,
+    resolve_segment_pool_pass2_policy, with_forced_full_gemme, with_forced_full_gemme_counter,
 };

@@ -6797,10 +6797,14 @@ fn gemme_lazy_skip_is_strictly_byte_for_byte_json_identical_across_unanchored_au
         ],
     );
 
-    let assert_bit_identical = |label: &str, q: &ConstructAuditQuery<'_>| {
+    let assert_bit_identical = |label: &str, min_overrides: usize, q: &ConstructAuditQuery<'_>| {
         let rep_skip = svc.audit_construct(q).expect("audit with GEMME skip");
-        let rep_full = with_forced_full_gemme(|| svc.audit_construct(q))
-            .expect("audit with forced full GEMME");
+        let (rep_full_res, overrides) = with_forced_full_gemme(|| svc.audit_construct(q));
+        let rep_full = rep_full_res.expect("audit with forced full GEMME");
+        assert!(
+            overrides >= min_overrides,
+            "{label}: expected >= {min_overrides} GemmeBuildPolicy::Skip override(s), observed {overrides}"
+        );
         let json_skip = serde_json::to_string(&rep_skip).expect("serialize skip report");
         let json_full = serde_json::to_string(&rep_full).expect("serialize full report");
         assert_eq!(
@@ -6813,23 +6817,23 @@ fn gemme_lazy_skip_is_strictly_byte_for_byte_json_identical_across_unanchored_au
     let single_mut = mutate_ascii(&dom1, &[(22, b'W'), (55, b'Y')]);
     let single_fasta = format!(">SINGLE\n{single_mut}\n");
     let q_single = ConstructAuditQuery::new(&single_fasta);
-    assert_bit_identical("single_domain_default", &q_single);
+    assert_bit_identical("single_domain_default", 1, &q_single);
     let mut q_single_epi = ConstructAuditQuery::new(&single_fasta);
     q_single_epi.include_epistasis = true;
-    assert_bit_identical("single_domain_epistasis", &q_single_epi);
+    assert_bit_identical("single_domain_epistasis", 1, &q_single_epi);
 
     // 2. Unanchored multi-domain chimera (dom1 + linker + dom2)
     let chimera_fasta = format!(">CHIMERA\n{dom1}GGGGSGGGGS{dom2}\n");
     let q_multi = ConstructAuditQuery::new(&chimera_fasta);
-    assert_bit_identical("multi_domain_default", &q_multi);
+    assert_bit_identical("multi_domain_default", 2, &q_multi);
     let mut q_multi_epi = ConstructAuditQuery::new(&chimera_fasta);
     q_multi_epi.include_epistasis = true;
-    assert_bit_identical("multi_domain_epistasis", &q_multi_epi);
+    assert_bit_identical("multi_domain_epistasis", 2, &q_multi_epi);
 
-    // 3. Unanchored multimer (heterodimer)
+    // 3. Unanchored multimer (heterodimer; exercises Rayon par_iter() propagation across classes)
     let heterodimer_fasta = format!(">CHAIN_A\n{dom1}\n>CHAIN_B\n{dom2}\n");
     let q_hetero = ConstructAuditQuery::new(&heterodimer_fasta);
-    assert_bit_identical("multimer_heterodimer", &q_hetero);
+    assert_bit_identical("multimer_heterodimer", 2, &q_hetero);
 }
 
 #[test]
@@ -6850,16 +6854,23 @@ fn gemme_lazy_gate_preserves_anchored_batch_and_dms_analytical_fallback_scores()
     let single_mut = mutate_ascii(&dom1, &[(22, b'W'), (55, b'Y')]);
     let single_fasta = format!(">SINGLE\n{single_mut}\n");
 
+    let assert_no_skip = |label: &str, q: &ConstructAuditQuery<'_>| -> ConstructAuditReportDto {
+        let rep = svc.audit_construct(q).expect(label);
+        let (rep_forced_res, overrides) = with_forced_full_gemme(|| svc.audit_construct(q));
+        let rep_forced = rep_forced_res.expect(label);
+        assert_eq!(overrides, 0, "{label}: must never skip GEMME");
+        assert_eq!(
+            serde_json::to_string(&rep).expect("ser"),
+            serde_json::to_string(&rep_forced).expect("ser"),
+            "{label}: JSON mismatch"
+        );
+        rep
+    };
+
     let mut q_parent = ConstructAuditQuery::new(&single_fasta);
     q_parent.parent = Some(&dom1);
-    let rep_parent_default = svc.audit_construct(&q_parent).expect("parent fallback");
-    let rep_parent_forced =
-        with_forced_full_gemme(|| svc.audit_construct(&q_parent)).expect("parent fallback forced");
-    assert_eq!(
-        serde_json::to_string(&rep_parent_default).expect("ser"),
-        serde_json::to_string(&rep_parent_forced).expect("ser")
-    );
-    let fit = rep_parent_default.chains[0]
+    let rep_parent = assert_no_skip("parent_fallback", &q_parent);
+    let fit = rep_parent.chains[0]
         .construct_fitness
         .as_ref()
         .expect("analytical fallback construct_fitness");
@@ -6875,13 +6886,7 @@ fn gemme_lazy_gate_preserves_anchored_batch_and_dms_analytical_fallback_scores()
 
     let mut q_cluster = ConstructAuditQuery::new(&single_fasta);
     q_cluster.cluster_selector = Some(ClusterSelector::ByFamily("PF99411"));
-    let rep_cluster = svc.audit_construct(&q_cluster).expect("cluster_selector");
-    let rep_cluster_forced =
-        with_forced_full_gemme(|| svc.audit_construct(&q_cluster)).expect("cluster forced");
-    assert_eq!(
-        serde_json::to_string(&rep_cluster).expect("ser"),
-        serde_json::to_string(&rep_cluster_forced).expect("ser")
-    );
+    let rep_cluster = assert_no_skip("cluster_selector", &q_cluster);
     let cfit = rep_cluster.chains[0]
         .construct_fitness
         .as_ref()
@@ -6894,13 +6899,7 @@ fn gemme_lazy_gate_preserves_anchored_batch_and_dms_analytical_fallback_scores()
     let batch_seqs = vec![format!(">M1\n{single_mut}")];
     let mut q_batch = ConstructAuditQuery::new(&wt_fasta);
     q_batch.batch_construct_seqs = Some(&batch_seqs);
-    let rep_batch = svc.audit_construct(&q_batch).expect("batch fallback");
-    let rep_batch_forced =
-        with_forced_full_gemme(|| svc.audit_construct(&q_batch)).expect("batch forced");
-    assert_eq!(
-        serde_json::to_string(&rep_batch).expect("ser"),
-        serde_json::to_string(&rep_batch_forced).expect("ser")
-    );
+    let rep_batch = assert_no_skip("batch_fallback", &q_batch);
     let lb = rep_batch
         .batch_leaderboard
         .as_ref()
@@ -6916,12 +6915,6 @@ fn gemme_lazy_gate_preserves_anchored_batch_and_dms_analytical_fallback_scores()
 
     let mut q_dms = ConstructAuditQuery::new(&wt_fasta);
     q_dms.dms_span = Some(cspan(15, 25));
-    let rep_dms = svc.audit_construct(&q_dms).expect("dms fallback");
-    let rep_dms_forced =
-        with_forced_full_gemme(|| svc.audit_construct(&q_dms)).expect("dms forced");
-    assert_eq!(
-        serde_json::to_string(&rep_dms).expect("ser"),
-        serde_json::to_string(&rep_dms_forced).expect("ser")
-    );
+    let rep_dms = assert_no_skip("dms_fallback", &q_dms);
     assert!(rep_dms.dms_window.is_some());
 }

@@ -51,11 +51,12 @@ pub(crate) use self::domain_cover::{
     MultiDomainFitnessInput, SegmentPass2PolicyCtx, aligned_intervals_from_cols,
     aligned_intervals_from_cols_with_map, build_multidomain_fitness_outcome,
     compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
-    initial_gemme_build_policy, initial_potts_solve_policy, initial_primary_pool_pass2_policy,
-    is_segment_non_globular_idr_or_sp_overhang, partition_parent_mutations_by_scored_span,
-    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope,
-    resolve_mature_scored_span_and_count_with_centroid, resolve_segment_pool_pass2_policy,
-    select_non_overlapping_domain_cover, strip_micro_islands_fixed_point, with_forced_full_gemme,
+    forced_full_gemme_counter_snapshot, initial_gemme_build_policy, initial_potts_solve_policy,
+    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
+    partition_parent_mutations_by_scored_span, pre_reduce_multidomain_cluster_plans,
+    resolve_fitness_scope, resolve_mature_scored_span_and_count_with_centroid,
+    resolve_segment_pool_pass2_policy, select_non_overlapping_domain_cover,
+    strip_micro_islands_fixed_point, with_forced_full_gemme, with_forced_full_gemme_counter,
 };
 pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, collect_pass1_cover_indices_and_uncovered,

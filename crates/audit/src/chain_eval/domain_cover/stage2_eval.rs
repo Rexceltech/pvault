@@ -124,23 +124,51 @@ pub(crate) const fn initial_gemme_build_policy(
 
 #[cfg(test)]
 thread_local! {
-    static FORCE_FULL_GEMME_FOR_PARITY_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static FORCE_FULL_GEMME_FOR_PARITY_TEST: core::cell::RefCell<
+        Option<std::sync::Arc<core::sync::atomic::AtomicUsize>>,
+    > = const { core::cell::RefCell::new(None) };
+}
+
+/// Captures the active test-only forced-GEMME override counter on the calling thread so Rayon
+/// `par_iter()` multimer workers inherit the exact per-test scope without cross-test global state
+/// (`INV-GEMME-BIT-IDENTICAL-AUDIT-2`).
+#[cfg(test)]
+pub(crate) fn forced_full_gemme_counter_snapshot()
+-> Option<std::sync::Arc<core::sync::atomic::AtomicUsize>> {
+    FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|slot| slot.borrow().clone())
+}
+
+/// Installs `counter` on the current thread for the duration of `f`, restoring the previous value
+/// via RAII drop guard (safe across panics and Rayon caller-thread work stealing).
+#[cfg(test)]
+pub(crate) fn with_forced_full_gemme_counter<T>(
+    counter: Option<std::sync::Arc<core::sync::atomic::AtomicUsize>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct ResetGuard(Option<std::sync::Arc<core::sync::atomic::AtomicUsize>>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|slot| {
+                slot.replace(prev);
+            });
+        }
+    }
+    let prev = FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|slot| slot.replace(counter));
+    let _guard = ResetGuard(prev);
+    f()
 }
 
 /// Test-only scoped helper forcing [`GemmeBuildPolicy::FromFlatMsaAlignedDomain`] across all
-/// Construct Audit Stage-2 hoisted table builds to verify exact byte-for-byte JSON parity against
-/// [`GemmeBuildPolicy::Skip`] (`INV-GEMME-BIT-IDENTICAL-AUDIT-2`).
+/// Construct Audit Stage-2 hoisted table builds (including Rayon multimer workers), returning
+/// `(result, skip_overrides_count)` so vacuous parity checks are structurally impossible
+/// (`INV-GEMME-BIT-IDENTICAL-AUDIT-2`).
 #[cfg(test)]
-pub(crate) fn with_forced_full_gemme<T>(f: impl FnOnce() -> T) -> T {
-    struct ResetGuard(bool);
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|flag| flag.set(self.0));
-        }
-    }
-    let prev = FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|flag| flag.replace(true));
-    let _guard = ResetGuard(prev);
-    f()
+pub(crate) fn with_forced_full_gemme<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let counter = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let out = with_forced_full_gemme_counter(Some(std::sync::Arc::clone(&counter)), f);
+    let overrides = counter.load(core::sync::atomic::Ordering::Relaxed);
+    (out, overrides)
 }
 
 #[inline]
@@ -149,11 +177,21 @@ fn resolve_audit_gemme_build_policy(
     explicit_parent: Option<&ResolvedParentChain>,
     stage4_role: HoistedStage4HandoffRole,
 ) -> GemmeBuildPolicy {
+    let base = initial_gemme_build_policy(query, explicit_parent, stage4_role);
     #[cfg(test)]
-    if FORCE_FULL_GEMME_FOR_PARITY_TEST.with(core::cell::Cell::get) {
+    if matches!(base, GemmeBuildPolicy::Skip)
+        && FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|slot| {
+            if let Some(counter) = slot.borrow().as_ref() {
+                counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        })
+    {
         return GemmeBuildPolicy::FromFlatMsaAlignedDomain;
     }
-    initial_gemme_build_policy(query, explicit_parent, stage4_role)
+    base
 }
 
 /// Resolves the [`PottsSolvePolicy`] for a chain or domain (`INV-PLMDCA-LAZY-GATE-1`).

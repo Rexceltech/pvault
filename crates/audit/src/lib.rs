@@ -2832,9 +2832,22 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let classes = eval_ctx.partition.classes();
         let outcomes: Vec<EvaluatedAuditClassOutcome> = if classes.len() > 1 {
             use rayon::prelude::*;
+            #[cfg(test)]
+            let forced_gemme = chain_eval::forced_full_gemme_counter_snapshot();
             classes
                 .par_iter()
-                .map(|class| self.evaluate_single_audit_class(input, eval_ctx, class))
+                .map(|class| {
+                    #[cfg(test)]
+                    {
+                        chain_eval::with_forced_full_gemme_counter(forced_gemme.clone(), || {
+                            self.evaluate_single_audit_class(input, eval_ctx, class)
+                        })
+                    }
+                    #[cfg(not(test))]
+                    {
+                        self.evaluate_single_audit_class(input, eval_ctx, class)
+                    }
+                })
                 .collect()
         } else {
             classes
