@@ -2048,6 +2048,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
 
         reconcile_rebased_expressed_sp(
+            input.expressed_chain.residues.as_slice(),
             stage1.expressed_sp_ctx.as_ref(),
             &stage3.topology_spans,
             stage3.signal_peptide_cleavage_pos,
@@ -3532,7 +3533,8 @@ fn resolve_probabilistic_sp_vs_tm1_evidence(
     (!sp_retracted_or_blocked).then(|| source.into_nterm_evidence())
 }
 
-fn reconcile_rebased_expressed_sp(
+pub(crate) fn reconcile_rebased_expressed_sp(
+    expressed_residues: &[Residue],
     expressed_sp_ctx: Option<&ExpressedSpContext>,
     topology_spans: &[TopologySpanDto],
     signal_peptide_cleavage_pos: Option<ConstructPos1>,
@@ -3551,7 +3553,20 @@ fn reconcile_rebased_expressed_sp(
         bio.tm_helices = u8::try_from(rebased_tm).unwrap_or(u8::MAX);
     } else if let Some(shifted_sp) = signal_peptide_cleavage_pos {
         bio.has_signal_peptide = true;
-        *resolved_sp = ResolvedSignalPeptide::from_cleavage_pos(Some(shifted_sp));
+        let cleavage_competence = if pvault_core::biophysics::detect_spase_i_cleavage_block_at(
+            expressed_residues,
+            shifted_sp.get(),
+        )
+        .is_some()
+        {
+            crate::terminal_arch::SpCleavageCompetence::Blocked
+        } else {
+            crate::terminal_arch::SpCleavageCompetence::Cleavable
+        };
+        *resolved_sp = ResolvedSignalPeptide::Active {
+            cleavage_pos: shifted_sp,
+            cleavage_competence,
+        };
     } else {
         bio.has_signal_peptide = false;
     }

@@ -721,18 +721,20 @@ fn collect_low_plddt_disordered_tail_mask(landscape: &VepLandscapeResult) -> Opt
     let PerResidue3dQuality::PredictedPlddt(plddt) = p3d.quality_track() else {
         return None;
     };
-    let has_folded_core = plddt
-        .iter()
-        .any(|&q| (FOLDED_CORE_MIN_PLDDT..=MAX_CALIBRATED_PLDDT).contains(&q));
-    if !has_folded_core {
-        return None;
-    }
     let seq_len = landscape.wt_residues.len();
     let ref_to_atom = if landscape.ref_to_atom.len() == seq_len {
         landscape.ref_to_atom.as_slice()
     } else {
         return None;
     };
+    let has_folded_core = ref_to_atom
+        .iter()
+        .flatten()
+        .filter_map(|&atom_idx| plddt.get(atom_idx).copied())
+        .any(|q| (FOLDED_CORE_MIN_PLDDT..=MAX_CALIBRATED_PLDDT).contains(&q));
+    if !has_folded_core {
+        return None;
+    }
     let classify = |pos0: usize| -> Option<bool> {
         match ref_to_atom.get(pos0).copied().flatten() {
             None => None,
@@ -748,46 +750,34 @@ fn collect_low_plddt_disordered_tail_mask(landscape: &VepLandscapeResult) -> Opt
     };
 
     let mut tail_mask = vec![false; seq_len];
-    let mut n_end = 0usize;
-    let mut n_saw_low = false;
-    while n_end < seq_len {
-        match classify(n_end) {
-            Some(true) => {
-                n_saw_low = true;
-                n_end += 1;
-            }
-            None => {
-                n_end += 1;
-            }
-            Some(false) => break,
+    let mut n_last_low_end: Option<usize> = None;
+    for pos in 0..seq_len {
+        match classify(pos) {
+            Some(true) => n_last_low_end = Some(pos + 1),
+            None if n_last_low_end.is_none() => {}
+            None | Some(false) => break,
         }
     }
-    if n_saw_low {
-        for slot in tail_mask.iter_mut().take(n_end) {
+    if let Some(end) = n_last_low_end {
+        for slot in tail_mask.iter_mut().take(end) {
             *slot = true;
         }
     }
 
-    let mut c_start = seq_len;
-    let mut c_saw_low = false;
-    while c_start > 0 {
-        match classify(c_start - 1) {
-            Some(true) => {
-                c_saw_low = true;
-                c_start -= 1;
-            }
-            None => {
-                c_start -= 1;
-            }
-            Some(false) => break,
+    let mut c_first_low_start: Option<usize> = None;
+    for pos in (0..seq_len).rev() {
+        match classify(pos) {
+            Some(true) => c_first_low_start = Some(pos),
+            None if c_first_low_start.is_none() => {}
+            None | Some(false) => break,
         }
     }
-    if c_saw_low {
-        for slot in tail_mask.iter_mut().skip(c_start) {
+    if let Some(start) = c_first_low_start {
+        for slot in tail_mask.iter_mut().skip(start) {
             *slot = true;
         }
     }
-    (n_saw_low || c_saw_low).then_some(tail_mask)
+    (n_last_low_end.is_some() || c_first_low_start.is_some()).then_some(tail_mask)
 }
 
 fn apply_sp_unaligned_and_disordered_auto_locks(
@@ -2594,8 +2584,11 @@ mod tests {
                 .expect("orphan opt");
         assert_eq!(resp_orphan.total_locked_sites, 0);
         assert!(resp_orphan.functional_locks.is_empty());
+    }
 
-        // 3. Low-pLDDT (< 50) terminal tail locks strictly when calibrated folded core (70..=100)
+    #[test]
+    fn lane_b_optimizer_low_plddt_tail_sentinel_and_internal_gap_guards() {
+        // 1. Low-pLDDT (< 50) terminal tail locks strictly when calibrated folded core (70..=100)
         //    exists; UNANNOTATED_PLDDT_SENTINEL (255) must NOT count as folded!
         let p3d = build_synthetic_surface_p3d(24);
         let wt24 = "KKKKKKKKKKKKKKKKKKKKKKKK";
@@ -2632,6 +2625,65 @@ mod tests {
         assert_eq!(
             resp_unannot.total_locked_sites, 0,
             "UNANNOTATED_PLDDT_SENTINEL (255) must not trigger low-pLDDT tail auto-locking"
+        );
+
+        // 4. Internal unmapped gap guard & partial-template mapped-core guard (`INV-B4` R1 fix):
+        //    Layout: [0..2 unmapped overhang][2..5 low-pLDDT atoms 18..21][5..8 internal unmapped gap][8..14 folded atoms 0..6]
+        //    Only overhang (0..2) + low-pLDDT N-tail (2..5) lock; internal unmapped gap (5..8) MUST stay mutable!
+        let p3d_gap = build_synthetic_surface_p3d(24);
+        let wt14 = "KKKKKKKKKKKKKK";
+        let gap_map = vec![
+            None,
+            None,
+            Some(18),
+            Some(19),
+            Some(20),
+            None,
+            None,
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+        ];
+        let land_gap = build_synthetic_landscape(wt14, &[], &[], &[], &[], Some(p3d_gap), gap_map);
+        let mask_gap =
+            collect_low_plddt_disordered_tail_mask(&land_gap).expect("N-tail mask present");
+        assert_eq!(
+            mask_gap,
+            vec![
+                true, true, true, true, true, false, false, false, false, false, false, false,
+                false, false
+            ],
+            "only leading overhang + low-pLDDT N-tail may lock; internal unmapped gap must remain mutable"
+        );
+
+        // Partial template where mapped atoms are ONLY low-pLDDT (18..21) and remaining query is
+        // unmapped (folded template atoms 0..18 are NOT mapped onto query) -> must return None (no 100% lockout).
+        let p3d_partial = build_synthetic_surface_p3d(24);
+        let partial_map = vec![
+            Some(18),
+            Some(19),
+            Some(20),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let land_partial =
+            build_synthetic_landscape(wt14, &[], &[], &[], &[], Some(p3d_partial), partial_map);
+        assert!(
+            collect_low_plddt_disordered_tail_mask(&land_partial).is_none(),
+            "partial template with no mapped folded core must never lock 100% of construct"
         );
     }
 

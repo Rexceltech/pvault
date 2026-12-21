@@ -616,4 +616,30 @@ fn lane_b_p1_3_cytosolic_sp_wording_never_calls_cleavage_blocked_site_cleavable(
         "blocked SP wording must note cleavage-blocked status: {}",
         diag.message
     );
+
+    // 2. Bifurcated N-terminal fusion (`reconcile_rebased_expressed_sp`) must preserve
+    //    `SpCleavageCompetence::Blocked` when a rebased cargo SP has a blocked (-3, -1) site.
+    let mut fused_blocked_str = "MHHHHHHSSGENLYFQG".to_owned(); // 17-aa tag
+    fused_blocked_str.push_str("MLLLLLLLLLLLLLLLLLPPPPP"); // cargo 1..=23 ends on P (expressed pos 40)
+    fused_blocked_str.push_str("KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAK");
+    let fused_res = parse_res(&fused_blocked_str);
+    let mut bio = pvault_core::BiophysicsSummaryDto::default();
+    let mut resolved = crate::chain_eval::biology::ResolvedSignalPeptide::Absent;
+    let sp_ctx = crate::chain_eval::frames::ExpressedSpContext::default();
+    crate::chain_eval::reconcile_rebased_expressed_sp(
+        &fused_res,
+        Some(&sp_ctx),
+        &[],
+        Some(cpos(40)),
+        &mut bio,
+        &mut resolved,
+    );
+    assert_eq!(
+        resolved,
+        crate::chain_eval::biology::ResolvedSignalPeptide::Active {
+            cleavage_pos: cpos(40),
+            cleavage_competence: SpCleavageCompetence::Blocked,
+        },
+        "rebased blocked cargo SP behind N-terminal fusion must resolve as Blocked"
+    );
 }
