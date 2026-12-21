@@ -11,6 +11,7 @@ pub use pvault_3d::{
     MAX_CONSTELLATION_CONSTRAINTS, ResidueAtomAnchor, ResidueEvolutionaryPrior,
     SpatialConservationSummaryDto, compute_spatial_conservation_hse_sap_with_input,
 };
+use pvault_core::biophysics::SignalPeptideProvenance;
 pub use pvault_core::biophysics::{
     BiophysicsSummaryDto, BufferZoneVerdict, CleavageMatureProfileDto, ConstructCompartmentIntent,
     ConstructDiagnosticCategory, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
@@ -19,9 +20,11 @@ pub use pvault_core::biophysics::{
     evaluate_n_degron_audit,
 };
 use pvault_core::types::{
-    Canonical, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, Member,
-    MemberSpan1, SeqId, StructureSourceSummaryDto, VaultEntityKind,
+    Canonical, CanonicalPos1, CanonicalSpan1, CentroidCol1, CentroidColSpan1, ConstructSpan1,
+    DatasetProvenance, Member, MemberSpan1, PolymerGapRun, SeqId, StructureSourceSummaryDto,
+    VaultEntityKind,
 };
+use pvault_core::wire::serde_skip::{is_false, is_zero_u16};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
     ResidueContactQuery, StoredEnsemble3D,
@@ -111,10 +114,10 @@ pub struct ClusterInspectionDto {
     pub centroid_accession: String,
     pub centroid_description: String,
     pub member_count: u32,
-    #[serde(default)]
-    pub intact_n_term_count: u32,
-    #[serde(default)]
-    pub intact_c_term_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intact_n_term_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intact_c_term_count: Option<u32>,
     pub centroid_len: u16,
     pub mean_pct_id: u64,
     pub distinct_tax_count: usize,
@@ -301,6 +304,331 @@ impl LookupEnrichment {
     }
 }
 
+/// Pure 3D structural surface & cysteine geometry summary emitted by `measure_3d_geometry`
+/// (`INV-E-GEOM-NO-CONSERVATION-3`: excludes all evolutionary/MSA spatial conservation fields,
+/// which are exclusively owned by `inspect_cluster`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SurfaceGeometry3dDto {
+    pub mean_coord_8a: f32,
+    pub mean_hse_up: f32,
+    pub max_sap_8a: f32,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub folded_surface_residues_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto<Canonical>>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub interchain_disulfide_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto<Canonical>>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub exposed_free_cysteines_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exposed_free_cysteines_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub buried_free_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub metal_coordinated_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambiguous_cryoem_disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto<Canonical>>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub ambiguous_cryoem_disulfide_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub protected_interface_residues_count: u16,
+}
+
+impl SurfaceGeometry3dDto {
+    /// Projects strictly the pure 3D structural surface & cysteine metrics out of a
+    /// [`SpatialConservationSummaryDto`], discarding all evolutionary/conservation fields.
+    #[must_use]
+    pub fn from_spatial_summary(sc: &SpatialConservationSummaryDto<Canonical>) -> Self {
+        Self {
+            mean_coord_8a: sc.mean_coord_8a,
+            mean_hse_up: sc.mean_hse_up,
+            max_sap_8a: sc.max_sap_8a,
+            folded_surface_residues_count: sc.folded_surface_residues_count,
+            disulfide_pairs: sc.disulfide_pairs.clone(),
+            disulfide_pairs_total_count: sc.disulfide_pairs_total_count,
+            interchain_disulfide_cysteines_count: sc.interchain_disulfide_cysteines_count,
+            exposed_free_cysteines: sc.exposed_free_cysteines.clone(),
+            exposed_free_cysteines_total_count: sc.exposed_free_cysteines_total_count,
+            exposed_free_cysteines_truncated: sc.exposed_free_cysteines_truncated,
+            buried_free_cysteines_count: sc.buried_free_cysteines_count,
+            metal_coordinated_cysteines_count: sc.metal_coordinated_cysteines_count,
+            ambiguous_cryoem_disulfide_pairs: sc.ambiguous_cryoem_disulfide_pairs.clone(),
+            ambiguous_cryoem_disulfide_cysteines_count: sc
+                .ambiguous_cryoem_disulfide_cysteines_count,
+            protected_interface_residues_count: sc.protected_interface_residues_count,
+        }
+    }
+
+    /// Truncates `exposed_free_cysteines` to `max_len` while preserving
+    /// `exposed_free_cysteines_total_count` and synchronizing `exposed_free_cysteines_truncated`.
+    #[inline]
+    pub fn truncate_exposed_free_cysteines(&mut self, max_len: usize) {
+        self.exposed_free_cysteines.truncate(max_len);
+        self.exposed_free_cysteines_truncated = self.exposed_free_cysteines.len()
+            < usize::from(self.exposed_free_cysteines_total_count);
+    }
+}
+
+/// Canonical 4-surface wire DTO for `measure_3d_geometry` (`INV-E-GEOM-NO-CONSERVATION-3`).
+///
+/// Mirrors [`Geometry3dReportDto`] wire presence rules (including explicit `constellation_matches: []`
+/// when `constellation_matched == Some(false)` and nullable `conformation_comparison`) while replacing
+/// `spatial_conservation` with pure-3D [`SurfaceGeometry3dDto`].
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Measure3dGeometryReportWireDto {
+    pub seq_id: u32,
+    pub accession: String,
+    pub seq_len: usize,
+    #[serde(default)]
+    pub canonical_span: Option<CanonicalSpan1>,
+    pub anchor_stride: usize,
+    pub pair_distances: Vec<ResidueContactMeasurementDto>,
+    pub state3di_prefix_32: String,
+    pub conformation_comparison: Option<ConformationComparisonDto>,
+    #[serde(default)]
+    pub surface_geometry: Option<SurfaceGeometry3dDto>,
+    #[serde(default)]
+    pub bound_cofactors: Vec<String>,
+    #[serde(default)]
+    pub cofactor_contact_positions: Vec<CanonicalPos1>,
+    #[serde(default)]
+    pub constellation_matched: Option<bool>,
+    #[serde(default)]
+    pub constellation_matches: Vec<ConstellationConstraintMatchDto<Canonical>>,
+    #[serde(default)]
+    pub constellation_alternatives: Vec<Vec<ConstellationConstraintMatchDto<Canonical>>>,
+    #[serde(default)]
+    pub polymer_gap_runs: Vec<PolymerGapRun>,
+}
+
+impl Measure3dGeometryReportWireDto {
+    /// Converts a [`Geometry3dReportDto`] into the canonical 4-surface pure-3D wire DTO.
+    #[must_use]
+    pub fn from_geometry_report(rep: &Geometry3dReportDto) -> Self {
+        Self {
+            seq_id: rep.seq_id,
+            accession: rep.accession.clone(),
+            seq_len: rep.seq_len,
+            canonical_span: rep.canonical_span,
+            anchor_stride: rep.anchor_stride,
+            pair_distances: rep.pair_distances.clone(),
+            state3di_prefix_32: rep.state3di_prefix_32.clone(),
+            conformation_comparison: rep.conformation_comparison.clone(),
+            surface_geometry: rep
+                .spatial_conservation
+                .as_ref()
+                .map(SurfaceGeometry3dDto::from_spatial_summary),
+            bound_cofactors: rep.bound_cofactors.clone(),
+            cofactor_contact_positions: rep.cofactor_contact_positions.clone(),
+            constellation_matched: rep.constellation_matched,
+            constellation_matches: rep.constellation_matches.clone(),
+            constellation_alternatives: rep.constellation_alternatives.clone(),
+            polymer_gap_runs: rep.polymer_gap_runs.clone(),
+        }
+    }
+}
+
+impl Serialize for Measure3dGeometryReportWireDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            seq_id: u32,
+            accession: &'a str,
+            seq_len: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            canonical_span: Option<CanonicalSpan1>,
+            anchor_stride: usize,
+            pair_distances: &'a [ResidueContactMeasurementDto],
+            state3di_prefix_32: &'a str,
+            conformation_comparison: &'a Option<ConformationComparisonDto>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            surface_geometry: &'a Option<SurfaceGeometry3dDto>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            bound_cofactors: &'a [String],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            cofactor_contact_positions: &'a [CanonicalPos1],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            constellation_matched: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            constellation_matches: Option<&'a [ConstellationConstraintMatchDto<Canonical>]>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            constellation_alternatives: &'a [Vec<ConstellationConstraintMatchDto<Canonical>>],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            polymer_gap_runs: &'a [PolymerGapRun],
+        }
+
+        const fn slice_is_empty<T>(s: &&[T]) -> bool {
+            s.is_empty()
+        }
+
+        let show_matches =
+            self.constellation_matched.is_some() || !self.constellation_matches.is_empty();
+        Wire {
+            seq_id: self.seq_id,
+            accession: &self.accession,
+            seq_len: self.seq_len,
+            canonical_span: self.canonical_span,
+            anchor_stride: self.anchor_stride,
+            pair_distances: &self.pair_distances,
+            state3di_prefix_32: &self.state3di_prefix_32,
+            conformation_comparison: &self.conformation_comparison,
+            surface_geometry: &self.surface_geometry,
+            bound_cofactors: &self.bound_cofactors,
+            cofactor_contact_positions: &self.cofactor_contact_positions,
+            constellation_matched: self.constellation_matched,
+            constellation_matches: show_matches.then_some(self.constellation_matches.as_slice()),
+            constellation_alternatives: &self.constellation_alternatives,
+            polymer_gap_runs: &self.polymer_gap_runs,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Geometry3dReportDto")
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("pvault_query::service::Measure3dGeometryReportWireDto")
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let span1 = generator.subschema_for::<Option<CanonicalSpan1>>();
+        let pair_item = generator.subschema_for::<ResidueContactMeasurementDto>();
+        let conf_cmp = generator.subschema_for::<Option<ConformationComparisonDto>>();
+        let surf_geom = generator.subschema_for::<Option<SurfaceGeometry3dDto>>();
+        let pos1 = generator.subschema_for::<CanonicalPos1>();
+        let const_match = generator.subschema_for::<ConstellationConstraintMatchDto<Canonical>>();
+        let gap_run = generator.subschema_for::<PolymerGapRun>();
+        schemars::json_schema!({
+            "type": "object",
+            "required": [
+                "seq_id",
+                "accession",
+                "seq_len",
+                "anchor_stride",
+                "pair_distances",
+                "state3di_prefix_32"
+            ],
+            "properties": {
+                "seq_id": { "type": "integer", "minimum": 0 },
+                "accession": { "type": "string" },
+                "seq_len": { "type": "integer", "minimum": 0 },
+                "canonical_span": span1,
+                "anchor_stride": { "type": "integer", "minimum": 0 },
+                "pair_distances": { "type": "array", "items": pair_item },
+                "state3di_prefix_32": { "type": "string" },
+                "conformation_comparison": conf_cmp,
+                "surface_geometry": surf_geom,
+                "bound_cofactors": { "type": "array", "items": { "type": "string" } },
+                "cofactor_contact_positions": { "type": "array", "items": pos1 },
+                "constellation_matched": { "type": ["boolean", "null"] },
+                "constellation_matches": { "type": "array", "items": const_match },
+                "constellation_alternatives": {
+                    "type": "array",
+                    "items": { "type": "array", "items": const_match }
+                },
+                "polymer_gap_runs": { "type": "array", "items": gap_run }
+            }
+        })
+    }
+}
+
+/// Zero-allocation wire wrapper enforcing curated-only signal peptide serialization on
+/// `lookup_accession` across MCP inline, MCP JSONL, REST `/api/v1/lookup`, and CLI JSON
+/// (`INV-E-LOOKUP-SP-CURATED-ONLY-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct LookupBiophysicsWire<'a>(pub &'a BiophysicsSummaryDto);
+
+impl<'a> LookupBiophysicsWire<'a> {
+    /// Wraps a [`BiophysicsSummaryDto`] for curated-only lookup wire serialization.
+    #[inline]
+    #[must_use]
+    pub const fn new(bio: &'a BiophysicsSummaryDto) -> Self {
+        Self(bio)
+    }
+
+    /// Returns `true` iff `bio` carries curated signal peptide provenance (e.g., Swiss-Prot).
+    #[inline]
+    #[must_use]
+    pub const fn is_curated(bio: &BiophysicsSummaryDto) -> bool {
+        matches!(
+            bio.signal_peptide_provenance,
+            Some(SignalPeptideProvenance::Curated)
+        )
+    }
+}
+
+impl Serialize for LookupBiophysicsWire<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire {
+            pi: f32,
+            net_charge_ph74: f32,
+            gravy: f32,
+            cys_count: u16,
+            cys_pct: f32,
+            aromatic_pct: f32,
+            trp_tyr_count: u16,
+            seq_entropy: f32,
+            mw_da: f32,
+            aliphatic_index: f32,
+            pro_count: u16,
+            pro_pct: f32,
+            a280_01pct: f32,
+            fcr: f32,
+            max_hydro_19: f32,
+            tm_helices: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            has_signal_peptide: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            signal_peptide_provenance: Option<SignalPeptideProvenance>,
+            coiled_coils: u8,
+            longest_idr: u16,
+        }
+
+        let b = self.0;
+        let curated = Self::is_curated(b);
+        Wire {
+            pi: b.pi,
+            net_charge_ph74: b.net_charge_ph74,
+            gravy: b.gravy,
+            cys_count: b.cys_count,
+            cys_pct: b.cys_pct,
+            aromatic_pct: b.aromatic_pct,
+            trp_tyr_count: b.trp_tyr_count,
+            seq_entropy: b.seq_entropy,
+            mw_da: b.mw_da,
+            aliphatic_index: b.aliphatic_index,
+            pro_count: b.pro_count,
+            pro_pct: b.pro_pct,
+            a280_01pct: b.a280_01pct,
+            fcr: b.fcr,
+            max_hydro_19: b.max_hydro_19,
+            tm_helices: b.tm_helices,
+            has_signal_peptide: curated.then_some(b.has_signal_peptide),
+            signal_peptide_provenance: curated.then_some(SignalPeptideProvenance::Curated),
+            coiled_coils: b.coiled_coils,
+            longest_idr: b.longest_idr,
+        }
+        .serialize(serializer)
+    }
+}
+
+fn serialize_lookup_biophysics<S: serde::Serializer>(
+    bio: &BiophysicsSummaryDto,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    LookupBiophysicsWire::new(bio).serialize(serializer)
+}
+
 /// Serializable DTO for a looked-up sequence record (`GET /api/v1/lookup`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -329,7 +657,7 @@ pub struct SequenceLookupRecordDto {
     #[serde(default)]
     pub has_3d: bool,
     pub sequence: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_lookup_biophysics")]
     pub biophysics: BiophysicsSummaryDto,
     /// Exact `f64` neutral monoisotopic/average mass & Hill elemental formula (`RM-136`; `None` on ambiguous `B/Z/J/X`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

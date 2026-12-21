@@ -15,11 +15,12 @@ pub use ast::{
     FilterClusterSortOrder, FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
     FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto, HandleName,
-    HandleNameParseError, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
-    MAX_EXPORT_ROWS, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MetadataFilterSpec,
-    MetadataFilterSummaryDto, NumericPredicate, Polarized, PositiveCompOp,
+    HandleNameParseError, LabeledLengthBucketDto, MAX_3D_CONSTELLATION_CANDIDATES,
+    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXPORT_ROWS, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
+    MetadataFilterSpec, MetadataFilterSummaryDto, NumericPredicate, Polarized, PositiveCompOp,
     PositiveNumericPredicate, PredicatePolarity, RangeBound, ResidueAtomAnchor, ScopedBitmap,
-    TaxonCountDto, TerminalWindowPredicate, TerminiFlagsDto,
+    TaxonCountDto, TerminalWindowPredicate, TerminiFlagsDto, label_length_bucket_histogram,
+    label_length_bucket_histogram_u64,
 };
 pub(crate) use ast::{
     ArchPattern, DomainLayerRole, MAX_SORT_CHAIN_KEYS, MetadataFilterReport,

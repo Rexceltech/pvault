@@ -6,12 +6,13 @@ use crate::protocol::{LookupProjectionMask, OverviewProjectionMask, SearchProjec
 use pvault_core::types::{MemberSpan1, Residue, SeqId};
 use pvault_query::dsl::{
     FieldPredicate, FilterExpr, FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    PredicatePolarity,
+    PredicatePolarity, label_length_bucket_histogram,
 };
 use pvault_query::prosite::PrositePattern;
 use pvault_query::service::{
-    HomologClusterHitDto, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
-    SequenceLookupRecordDto, VaultOverviewDto,
+    HomologClusterHitDto, LookupBiophysicsWire, MetadataFilterSummaryDto,
+    P3dStructuralSearchHitDto, SequenceLookupRecordDto, VaultOverviewDto,
+    round_resolution_angstroms_2dp,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -196,8 +197,11 @@ pub(super) fn format_structure_chain_inline(
     if let Some(bf) = chain.mean_b_factor {
         map.insert("mean_b_factor".to_owned(), json!(bf));
     }
-    if let Some(res) = chain.resolution_angstroms {
-        map.insert("resolution_angstroms".to_owned(), json!(res));
+    if let Some(res) = chain.resolution_angstroms.filter(|v| v.is_finite()) {
+        map.insert(
+            "resolution_angstroms".to_owned(),
+            json!(round_resolution_angstroms_2dp(res)),
+        );
     }
     insert_structure_chain_optional_fields(&mut map, chain, select, sort);
     Value::Object(map)
@@ -416,7 +420,9 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         "records": records,
     });
     if include_histograms {
-        out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+        out["length_bucket_histogram"] = json!(label_length_bucket_histogram(
+            &summary.length_bucket_histogram
+        ));
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
@@ -530,6 +536,10 @@ fn format_homolog_cluster_hit(item: RankedHomologHit, mask: SearchProjectionMask
         "pct_id_to_query": c.pct_id_to_query,
         "core_pct_id": c.core_pct_id,
         "cov_query": c.cov_query,
+        "query_start": c.query_span.start_1based(),
+        "query_end": c.query_span.end_1based(),
+        "target_start": c.centroid_span.start_1based(),
+        "target_end": c.centroid_span.end_1based(),
         "member_count": c.member_count,
     });
     if let Some(ref fam) = c.family_name {
@@ -564,6 +574,10 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
         "pct_id_1d": h.pct_id_1d,
         "pct_id_3di": h.pct_id_3di,
         "cov_query": h.cov_query,
+        "query_start": h.query_span.start_1based(),
+        "query_end": h.query_span.end_1based(),
+        "target_start": h.target_span.start_1based(),
+        "target_end": h.target_span.end_1based(),
         "tm_score": h.tm_score,
         "lddt": h.lddt,
     });
@@ -573,8 +587,8 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
     if let Some(b) = h.mean_b_factor {
         obj["mean_b_factor"] = json!(b);
     }
-    if let Some(r) = h.resolution_angstroms {
-        obj["resolution_angstroms"] = json!(r);
+    if let Some(r) = h.resolution_angstroms.filter(|v| v.is_finite()) {
+        obj["resolution_angstroms"] = json!(round_resolution_angstroms_2dp(r));
     }
     if mask.has_description() {
         obj["description"] = json!(h.description);
@@ -641,7 +655,10 @@ pub(super) fn format_lookup_record_inline(
         map.insert("cov_to_centroid".to_owned(), json!(rec.cov_to_centroid));
     }
     if mask.has_biophysics() {
-        map.insert("biophysics".to_owned(), json!(rec.biophysics));
+        map.insert(
+            "biophysics".to_owned(),
+            json!(LookupBiophysicsWire::new(&rec.biophysics)),
+        );
         if let Some(em) = rec.exact_mass {
             map.insert("exact_mass".to_owned(), json!(em));
         }

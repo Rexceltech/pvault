@@ -942,9 +942,15 @@ fn rca2_and_rca7_mcp_full_disulfides_homomer_and_constellation_visibility() -> a
             "constellation": "S-H:4.5..7.5, H-D:4.5..7.0"
         }),
     )?;
-    let sc = &geom_match["spatial_conservation"];
-    assert_eq!(sc["disulfide_pairs"].as_array().map(Vec::len), Some(6));
-    assert_eq!(sc["disulfide_pairs_total_count"].as_u64(), Some(6));
+    assert!(
+        geom_match.get("spatial_conservation").is_none(),
+        "pvault_measure_3d_geometry must omit spatial_conservation"
+    );
+    let sg = &geom_match["surface_geometry"];
+    assert_eq!(sg["disulfide_pairs"].as_array().map(Vec::len), Some(6));
+    assert_eq!(sg["disulfide_pairs_total_count"].as_u64(), Some(6));
+    assert!(sg.get("morans_i_8a").is_none());
+    assert!(sg.get("top_surface_hotspots").is_none());
     assert_eq!(geom_match["constellation_matched"].as_bool(), Some(true));
     assert_eq!(
         geom_match["constellation_matches"].as_array().map(Vec::len),
@@ -1294,6 +1300,12 @@ fn test_federated_motif_exact_evaluation_and_group_by_cluster_export() -> anyhow
     assert_eq!(grp["matched_cluster_count"].as_u64(), Some(1));
     assert_eq!(grp["clusters"][0]["matched_member_count"].as_u64(), Some(2));
     assert!(grp["length_bucket_histogram"].is_array());
+    assert_eq!(grp["length_bucket_histogram"][0]["label"], "<100");
+    assert_eq!(grp["length_bucket_histogram"][0]["min_len"], 0);
+    assert_eq!(grp["length_bucket_histogram"][0]["max_len"], 99);
+    assert_eq!(grp["length_bucket_histogram"][0]["count"], 2);
+    assert_eq!(grp["length_bucket_histogram"][4]["label"], ">=1000");
+    assert!(grp["length_bucket_histogram"][4].get("max_len").is_none());
     Ok(())
 }
 
@@ -3098,6 +3110,266 @@ fn test_lane_a_mcp_under_budget_evaluate_construct_emits_drilldown() -> anyhow::
     assert!(
         raw_bytes <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
         "inline response with drill_down exceeded 8 KiB: {raw_bytes}"
+    );
+    Ok(())
+}
+
+const LANE_E_SEQ_SP: &str = concat!(
+    "MKALIVLGLVLLSVTVQGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRW",
+    "WCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL"
+);
+
+fn build_lane_e_mcp_fixture(
+    dir: &std::path::Path,
+) -> anyhow::Result<crate::McpServer<pvault_storage::backend::LocalMmapStorage>> {
+    use crate::McpServer;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, Residue, StructureSource, TaxId, TopologyMode,
+        VaultEntityKind,
+    };
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{CuratedSignalPeptideMode, VaultWriter};
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::f32::consts::PI;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let residues: Vec<Residue> = LANE_E_SEQ_SP
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+
+    let sprot_path = dir.join("sprot.pvault");
+    let sto_sp = format!(
+        "# STOCKHOLM 1.0\n#=GF ID LYSC_CUR\n#=GF AC PF00062.1\n#=GS sp|Q8IWF2|LYSC_HUMAN DE TaxID=9606 Lysozyme [SIGNAL=1..18]\nsp|Q8IWF2|LYSC_HUMAN {LANE_E_SEQ_SP}\n//\n"
+    );
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_curated_signal_peptide_mode(CuratedSignalPeptideMode::SwissProtFtSignal);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sprot_path)?;
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+
+    let uniref_path = dir.join("uniref.pvault");
+    let sto_ur = format!(
+        "# STOCKHOLM 1.0\n#=GF ID UNIREF_CL\n#=GF AC UR00001\n#=GS UniRef100_Q8IWF2 DE TaxID=9606 Lysozyme\nUniRef100_Q8IWF2 {LANE_E_SEQ_SP}\n//\n"
+    );
+    let mut w_ur = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sto_ur.as_bytes()), |c| w_ur.add_cluster(c))?;
+    w_ur.finish(&uniref_path)?;
+    let r_ur = Arc::new(VaultReader::open(LocalMmapStorage::open(&uniref_path)?)?);
+
+    let pfam_path = dir.join("pfam_a.pvault");
+    let dom1 = &LANE_E_SEQ_SP[..60];
+    let dom2 = &LANE_E_SEQ_SP[60..120];
+    let sto_pf = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomA\n#=GF AC PF00001.1\nQ8IWF2/1-60 {dom1}\n//\n# STOCKHOLM 1.0\n#=GF ID DomB\n#=GF AC PF00002.1\nQ8IWF2/61-120 {dom2}\n//\n"
+    );
+    let mut w_pf =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_pf.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&pfam_path)?;
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+    let atoms = synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+    let p3d_path = dir.join("lane_e.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for (acc, res_h) in [("1REX_A", 183_u16), ("2REX_A", 290_u16)] {
+        let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None)?;
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some("Q8IWF2".to_owned()),
+            description: format!("test {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap(),
+            resolution: ExperimentalResolution::from_hundredths(res_h),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 30,
+            states_3di: states_3di.clone(),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    Ok(McpServer::with_shared(Arc::clone(&r_sp))
+        .with_named_vault(
+            "sprot",
+            pvault_query::service::VaultService::new(Arc::clone(&r_sp))
+                .with_structure_vault(Arc::clone(&p3d)),
+        )
+        .with_named_vault(
+            "uniref",
+            pvault_query::service::VaultService::new(Arc::clone(&r_ur))
+                .with_structure_vault(Arc::clone(&p3d)),
+        )
+        .with_named_vault(
+            "pfam_a",
+            pvault_query::service::VaultService::new(Arc::clone(&r_pf))
+                .with_structure_vault(Arc::clone(&p3d)),
+        )
+        .with_default_vault_name("sprot")
+        .with_structure_vault(Arc::clone(&p3d)))
+}
+
+#[test]
+fn test_lane_e_mcp_curated_sp_domain_arch_and_domain_slice_termini() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_lane_e_mcp_fixture(tmp.path())?;
+
+    // P0 #1: Curated sprot lookup emits has_signal_peptide + "curated"; uncurated uniref omits both
+    let lk_sp = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "Q8IWF2", "mode": "exact" }),
+    )?;
+    assert_eq!(
+        lk_sp["matches"][0]["biophysics"]["signal_peptide_provenance"].as_str(),
+        Some("curated")
+    );
+    assert!(lk_sp["matches"][0]["biophysics"]["has_signal_peptide"].is_boolean());
+
+    let lk_ur = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "uniref", "query": "UniRef100_Q8IWF2", "mode": "exact" }),
+    )?;
+    assert!(
+        lk_ur["matches"][0]["biophysics"]
+            .get("has_signal_peptide")
+            .is_none(),
+        "uncurated vault lookup must omit has_signal_peptide: {lk_ur}"
+    );
+    assert!(
+        lk_ur["matches"][0]["biophysics"]
+            .get("signal_peptide_provenance")
+            .is_none(),
+        "uncurated vault lookup must omit signal_peptide_provenance: {lk_ur}"
+    );
+
+    // P1 #11c: DomainSlice inspect_cluster omits intact_n_term_count/intact_c_term_count
+    let insp_pf = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "pfam_a", "target": 0 }),
+    )?;
+    assert!(insp_pf.get("intact_n_term_count").is_none());
+    assert!(insp_pf.get("intact_c_term_count").is_none());
+    let insp_sp = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "sprot", "target": 0 }),
+    )?;
+    assert!(insp_sp["intact_n_term_count"].is_u64());
+    assert!(insp_sp["intact_c_term_count"].is_u64());
+
+    // P1 #11d: domain_architecture with vault="all" scopes strictly to pfam_a + emits note
+    let arch_all = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "all", "query": "Q8IWF2", "mode": "domain_architecture" }),
+    )?;
+    assert_eq!(arch_all["domain_count"].as_u64(), Some(2));
+    assert!(
+        arch_all["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("pfam_a") && n.contains("sprot")),
+        "domain_architecture(vault='all') must emit scoping note: {arch_all}"
+    );
+    let arch_sprot_only = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "Q8IWF2", "mode": "domain_architecture" }),
+    )?;
+    assert_eq!(arch_sprot_only["domain_count"].as_u64(), Some(0));
+    assert!(arch_sprot_only.get("handle_id").is_none());
+    assert!(arch_sprot_only["note"].is_string());
+    Ok(())
+}
+
+#[test]
+fn test_lane_e_mcp_structures_handles_clamping_resolution_coords_and_histograms()
+-> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_lane_e_mcp_fixture(tmp.path())?;
+
+    // P1 #6, P1 #10a, P1 #11b: FROM structures omits handle_id, emits limit_clamped_from, rounds resolution
+    let q_st = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures ORDER BY resolution_asc LIMIT 20" }),
+    )?;
+    assert!(
+        q_st.get("handle_id").is_none(),
+        "FROM structures must omit null handle_id: {q_st}"
+    );
+    assert_eq!(q_st["limit"].as_u64(), Some(16));
+    assert_eq!(q_st["limit_clamped_from"].as_u64(), Some(20));
+    let chains = q_st["chains"].as_array().expect("chains");
+    assert_eq!(
+        serde_json::to_string(&chains[0]["resolution_angstroms"])?,
+        "1.83"
+    );
+    assert_eq!(
+        serde_json::to_string(&chains[1]["resolution_angstroms"])?,
+        "2.9"
+    );
+
+    let q_unclamped = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot LIMIT 8", "histograms": true }),
+    )?;
+    assert!(q_unclamped.get("limit_clamped_from").is_none());
+    assert_eq!(
+        q_unclamped["length_bucket_histogram"][1]["label"],
+        "100-249"
+    );
+    assert_eq!(q_unclamped["length_bucket_histogram"][1]["count"], 1);
+
+    // P2 #12 & P1 #6: search_homologs emits 1-based alignment coords; structural_3di omits matched_cluster_count & null handle_id
+    let sh_1d = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "sprot", "mode": "homolog_align", "query": LANE_E_SEQ_SP, "min_pct_id": 20 }),
+    )?;
+    let hit_1d = &sh_1d["top_hits"][0];
+    assert!(hit_1d["query_start"].as_u64().is_some_and(|v| v >= 1));
+    assert!(hit_1d["query_end"].as_u64() >= hit_1d["query_start"].as_u64());
+    assert!(hit_1d["target_start"].as_u64().is_some_and(|v| v >= 1));
+    assert!(hit_1d["target_end"].as_u64() >= hit_1d["target_start"].as_u64());
+
+    let sh_3di_fed = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "all", "mode": "structural_3di", "query": "1REX_A" }),
+    )?;
+    assert!(
+        sh_3di_fed.get("handle_id").is_none(),
+        "federated structural_3di must omit null handle_id: {sh_3di_fed}"
+    );
+    assert!(
+        sh_3di_fed.get("matched_cluster_count").is_none(),
+        "structural_3di must omit matched_cluster_count: {sh_3di_fed}"
+    );
+    let hit_3di = &sh_3di_fed["top_hits"][0];
+    assert!(hit_3di["query_start"].as_u64().is_some_and(|v| v >= 1));
+    assert!(hit_3di["query_end"].as_u64() >= hit_3di["query_start"].as_u64());
+    assert!(hit_3di["target_start"].as_u64().is_some_and(|v| v >= 1));
+    assert!(hit_3di["target_end"].as_u64() >= hit_3di["target_start"].as_u64());
+    assert_eq!(
+        serde_json::to_string(&hit_3di["resolution_angstroms"])?,
+        "1.83"
     );
     Ok(())
 }

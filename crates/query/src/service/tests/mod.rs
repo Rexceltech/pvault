@@ -736,8 +736,89 @@ fn lane_a_domain_slice_spatial_conservation_offset_and_member_projection() -> an
         .expect("P87303 sid");
     let geo = svc_pf.measure_3d_geometry(&Geometry3dQuery::new(p87303_sid, Vec::new()))?;
     let geo_sc = geo.spatial_conservation.as_ref().expect("geo spatial");
-    assert_eq!(geo_sc.top_surface_hotspots, sc.top_surface_hotspots);
-    assert_eq!(geo_sc.quadrant_counts, sc.quadrant_counts);
+    // P1 #11a: measure_3d_geometry passes col_entropies: None so zero evolutionary hotspots leak.
+    assert!(geo_sc.top_surface_hotspots.is_empty());
+    assert!(geo_sc.morans_i_8a.is_none());
+    let wire = crate::service::Measure3dGeometryReportWireDto::from_geometry_report(&geo);
+    assert!(wire.surface_geometry.is_some());
+    assert_eq!(wire.accession, geo.accession);
+    Ok(())
+}
+
+#[test]
+fn test_lane_e_lookup_sp_curated_only_resolution_2dp_domain_arch_and_histogram()
+-> anyhow::Result<()> {
+    use crate::dsl::label_length_bucket_histogram;
+    use crate::reader::LookupQuery;
+    use crate::service::{
+        FederatedDedupMode, LookupBiophysicsWire, LookupEnrichment,
+        federated_resolve_domain_architecture, round_resolution_angstroms_2dp,
+    };
+    use pvault_core::biophysics::SignalPeptideProvenance;
+
+    // 1. Curated-only SP predicate (`INV-E-LOOKUP-SP-CURATED-ONLY-2`).
+    let tmp = tempfile::tempdir()?;
+    let (svc_sp, svc_pf) = build_lane_a_vault_pair(tmp.path())?;
+    let mut curated_rec = svc_sp.lookup(
+        LookupQuery::ExactAccession("Q8IWF2"),
+        LookupEnrichment::ExactBiophysics,
+    )?[0]
+        .clone();
+    curated_rec.biophysics.has_signal_peptide = false;
+    curated_rec.biophysics.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
+    assert!(LookupBiophysicsWire::is_curated(&curated_rec.biophysics));
+
+    let mut uncurated_rec = curated_rec.clone();
+    uncurated_rec.biophysics.has_signal_peptide = true;
+    uncurated_rec.biophysics.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
+    assert!(!LookupBiophysicsWire::is_curated(&uncurated_rec.biophysics));
+
+    // 2. P1 #11b: Exact 2-decimal resolution rounding (no f32 1.8299999 / 2.8999999 noise).
+    for (hundredths, expected) in [(183_u16, 1.83_f64), (290_u16, 2.9_f64), (200_u16, 2.0_f64)] {
+        let raw_mul = f32::from(hundredths) * 0.01_f32;
+        let rounded = round_resolution_angstroms_2dp(raw_mul);
+        assert_eq!(rounded.to_bits(), expected.to_bits());
+    }
+    assert_eq!(
+        round_resolution_angstroms_2dp(f32::NAN).to_bits(),
+        0.0_f64.to_bits()
+    );
+
+    // 3. P1 #11d: federated_resolve_domain_architecture excludes full-length sprot rows.
+    let mixed = vec![
+        ("sprot".to_owned(), svc_sp.clone()),
+        ("pfam".to_owned(), svc_pf),
+    ];
+    let arch = federated_resolve_domain_architecture(
+        &mixed,
+        "Q8IWF2",
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
+    assert_eq!(arch.bricks.len(), 2);
+    assert!(
+        arch.bricks
+            .iter()
+            .all(|b| b.vault.as_deref() == Some("pfam"))
+    );
+
+    let full_only = vec![("sprot".to_owned(), svc_sp)];
+    let empty_arch = federated_resolve_domain_architecture(
+        &full_only,
+        "Q8IWF2",
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
+    assert!(empty_arch.bricks.is_empty());
+
+    // 4. P2 #14: Labeled length bucket histogram covers all 5 canonical LengthBucket strata.
+    let labeled = label_length_bucket_histogram(&[1, 2, 3, 4, 5]);
+    assert_eq!(labeled[0].label, "<100");
+    assert_eq!(labeled[0].min_len, 0);
+    assert_eq!(labeled[0].max_len, Some(99));
+    assert_eq!(labeled[0].count, 1);
+    assert_eq!(labeled[4].label, ">=1000");
+    assert_eq!(labeled[4].min_len, 1000);
+    assert_eq!(labeled[4].max_len, None);
+    assert_eq!(labeled[4].count, 5);
     Ok(())
 }
 

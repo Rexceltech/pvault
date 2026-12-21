@@ -511,6 +511,99 @@ impl MetadataFilterSpec {
     }
 }
 
+/// Explicitly labeled length-bucket histogram entry derived from [`LengthBucket::ALL`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LabeledLengthBucketDto {
+    pub label: &'static str,
+    pub min_len: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_len: Option<u16>,
+    pub count: u64,
+}
+
+/// Converts a `[u64; LengthBucket::COUNT]` (or slice) histogram into a stack-allocated labeled
+/// `[LabeledLengthBucketDto; LengthBucket::COUNT]` array synchronized across all 4 surfaces.
+#[inline]
+#[must_use]
+pub fn label_length_bucket_histogram_u64(
+    counts: &[u64],
+) -> [LabeledLengthBucketDto; LengthBucket::COUNT] {
+    let at = |i: usize| counts.get(i).copied().unwrap_or(0);
+    [
+        LabeledLengthBucketDto {
+            label: "<100",
+            min_len: LengthBucket::Tiny.min_len(),
+            max_len: Some(LengthBucket::Tiny.max_len()),
+            count: at(0),
+        },
+        LabeledLengthBucketDto {
+            label: "100-249",
+            min_len: LengthBucket::Short.min_len(),
+            max_len: Some(LengthBucket::Short.max_len()),
+            count: at(1),
+        },
+        LabeledLengthBucketDto {
+            label: "250-499",
+            min_len: LengthBucket::Medium.min_len(),
+            max_len: Some(LengthBucket::Medium.max_len()),
+            count: at(2),
+        },
+        LabeledLengthBucketDto {
+            label: "500-999",
+            min_len: LengthBucket::Long.min_len(),
+            max_len: Some(LengthBucket::Long.max_len()),
+            count: at(3),
+        },
+        LabeledLengthBucketDto {
+            label: ">=1000",
+            min_len: LengthBucket::Giant.min_len(),
+            max_len: None,
+            count: at(4),
+        },
+    ]
+}
+
+/// Converts a raw `[u32; LengthBucket::COUNT]` histogram into a stack-allocated labeled
+/// `[LabeledLengthBucketDto; LengthBucket::COUNT]` array synchronized across all 4 surfaces.
+#[inline]
+#[must_use]
+pub const fn label_length_bucket_histogram(
+    counts: &[u32; LengthBucket::COUNT],
+) -> [LabeledLengthBucketDto; LengthBucket::COUNT] {
+    [
+        LabeledLengthBucketDto {
+            label: "<100",
+            min_len: LengthBucket::Tiny.min_len(),
+            max_len: Some(LengthBucket::Tiny.max_len()),
+            count: counts[0] as u64,
+        },
+        LabeledLengthBucketDto {
+            label: "100-249",
+            min_len: LengthBucket::Short.min_len(),
+            max_len: Some(LengthBucket::Short.max_len()),
+            count: counts[1] as u64,
+        },
+        LabeledLengthBucketDto {
+            label: "250-499",
+            min_len: LengthBucket::Medium.min_len(),
+            max_len: Some(LengthBucket::Medium.max_len()),
+            count: counts[2] as u64,
+        },
+        LabeledLengthBucketDto {
+            label: "500-999",
+            min_len: LengthBucket::Long.min_len(),
+            max_len: Some(LengthBucket::Long.max_len()),
+            count: counts[3] as u64,
+        },
+        LabeledLengthBucketDto {
+            label: ">=1000",
+            min_len: LengthBucket::Giant.min_len(),
+            max_len: None,
+            count: counts[4] as u64,
+        },
+    ]
+}
+
 /// Taxon frequency entry used in metadata filter and cluster inspection summaries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

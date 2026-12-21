@@ -158,7 +158,13 @@ fn verify_inspect_and_geometry_turns(
             .unwrap()
             > 0.0
     );
-    assert!(turn4_val["result"]["structuredContent"]["spatial_conservation"].is_object());
+    assert!(
+        turn4_val["result"]["structuredContent"]
+            .get("spatial_conservation")
+            .is_none(),
+        "pvault_measure_3d_geometry must omit spatial_conservation"
+    );
+    assert!(turn4_val["result"]["structuredContent"]["surface_geometry"].is_object());
     Ok(())
 }
 

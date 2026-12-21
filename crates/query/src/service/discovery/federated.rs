@@ -251,7 +251,23 @@ fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
     merged
 }
 
+/// Canonical predicate identifying vaults that hold protein domain annotations
+/// (`VaultEntityKind::DomainSlice` such as `pfam_a`, or any vault with an attached `.pdom` sidecar).
+#[inline]
+#[must_use]
+pub fn is_domain_architecture_vault<S: VaultStorage>(
+    reader: &pvault_storage::reader::VaultReader<S>,
+) -> bool {
+    reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+        || reader.domain_sidecar().is_some()
+}
+
 /// Federated N-to-C 1D multi-domain architecture stitching across multiple named `.pvault` services.
+///
+/// Scopes domain brick resolution strictly to [`is_domain_architecture_vault`] targets so
+/// full-length protein vaults (`sprot2503`, `uniref30_2601`) are never mixed into `bricks` /
+/// `domain_count`. Returns an empty architecture (`bricks: []`) when zero domain-capable vaults
+/// are present.
 pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sync>(
     services: &[(N, VaultService<S>)],
     uniprot_stem: &str,
@@ -260,9 +276,29 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
     if services.is_empty() {
         anyhow::bail!("No target vaults provided for domain architecture resolution");
     }
-    if services.len() == 1 {
-        let (vname, svc) = &services[0];
-        let vname_str = vname.as_ref();
+
+    let domain_services: Vec<(&str, &VaultService<S>)> = services
+        .iter()
+        .filter(|(_, svc)| is_domain_architecture_vault(svc.reader()))
+        .map(|(vname, svc)| (vname.as_ref(), svc))
+        .collect();
+
+    if domain_services.is_empty() {
+        let base_stem = pvault_storage::pdom::extract_uniprot_protein_stem(uniprot_stem).to_owned();
+        return Ok(ProteinDomainArchitecture {
+            uniprot_stem: if base_stem.is_empty() {
+                uniprot_stem.to_owned()
+            } else {
+                base_stem
+            },
+            organism: None,
+            tax_id: None,
+            bricks: Vec::new(),
+        });
+    }
+
+    if domain_services.len() == 1 {
+        let (vname_str, svc) = domain_services[0];
         let mut arch = svc.resolve_domain_architecture(uniprot_stem)?;
         for brick in &mut arch.bricks {
             brick.vault = Some(vname_str.to_owned());
@@ -270,10 +306,9 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
         return Ok(arch);
     }
 
-    let per_vault: Vec<(&str, ProteinDomainArchitecture)> = services
+    let per_vault: Vec<(&str, ProteinDomainArchitecture)> = domain_services
         .par_iter()
-        .map(|(vname, svc)| {
-            let vname_str = vname.as_ref();
+        .map(|&(vname_str, svc)| {
             let mut arch = svc.resolve_domain_architecture(uniprot_stem)?;
             for brick in &mut arch.bricks {
                 brick.vault = Some(vname_str.to_owned());

@@ -188,13 +188,13 @@ fn serialize_ranked_homolog_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tcentroid_len\tmember_count\thas_3d\tcigar\tsequence"
+                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\tcentroid_len\tmember_count\thas_3d\tcigar\tsequence"
             )?;
             for item in items {
                 let c = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     c.cluster_id,
                     c.centroid_seq_id,
                     c.centroid_accession,
@@ -209,6 +209,10 @@ fn serialize_ranked_homolog_hits(
                     c.core_pct_id,
                     c.cov_query,
                     c.cov_target,
+                    c.query_span.start_1based(),
+                    c.query_span.end_1based(),
+                    c.centroid_span.start_1based(),
+                    c.centroid_span.end_1based(),
                     c.centroid_len,
                     c.member_count,
                     c.has_3d,
@@ -265,13 +269,13 @@ fn serialize_ranked_3di_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tmean_b_factor\tresolution_angstroms\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\ttm_score\trmsd\tlddt\tsequence"
+                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tmean_b_factor\tresolution_angstroms\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\ttm_score\trmsd\tlddt\tsequence"
             )?;
             for item in items {
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     h.chain_id,
                     h.accession,
                     h.secondary_accession.as_deref().unwrap_or(""),
@@ -292,6 +296,10 @@ fn serialize_ranked_3di_hits(
                     h.pct_id_3di,
                     h.cov_query,
                     h.cov_target,
+                    h.query_span.start_1based(),
+                    h.query_span.end_1based(),
+                    h.target_span.start_1based(),
+                    h.target_span.end_1based(),
                     h.tm_score.map_or_else(String::new, |v| format!("{v:.4}")),
                     h.superposed_rmsd_angstroms
                         .map_or_else(String::new, |v| format!("{v:.4}")),
@@ -378,7 +386,15 @@ pub(super) fn serialize_wide_lookup_records(
                     b.a280_01pct,
                     b.max_hydro_19,
                     b.tm_helices,
-                    b.has_signal_peptide,
+                    if pvault_query::service::LookupBiophysicsWire::is_curated(b) {
+                        if b.has_signal_peptide {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    } else {
+                        ""
+                    },
                     b.coiled_coils,
                     b.longest_idr,
                     b.mw_da,

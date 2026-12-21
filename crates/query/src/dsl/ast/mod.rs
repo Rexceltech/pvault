@@ -25,8 +25,9 @@ pub use pvault_core::predicates::{
 pub use dto::{
     ExplainExecutionMode, FilterBiophysicsMode, FilterDescriptionPolicy, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilteredClusterRecordDto,
-    FilteredSeqRecordDto, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
-    QueryExplainTargetMode, TaxonCountDto, TerminiFlagsDto,
+    FilteredSeqRecordDto, LabeledLengthBucketDto, MetadataFilterReport, MetadataFilterSpec,
+    MetadataFilterSummaryDto, QueryExplainTargetMode, TaxonCountDto, TerminiFlagsDto,
+    label_length_bucket_histogram, label_length_bucket_histogram_u64,
 };
 pub use expr::{
     AbsPredicate, AbsTarget, FilterExpr, HandleName, HandleNameParseError, ScopedBitmap,

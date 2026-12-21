@@ -72,7 +72,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx.",
+      "description": "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx on sequence vaults (not structures).",
       "inputSchema": {
         "properties": {
           "histograms": {
@@ -102,7 +102,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "1D sequence or 3Di structural homology search; mints @h_xxxx with ranked hits.",
+      "description": "1D sequence or 3Di fold search; mints @h_xxxx on single sequence vaults (omitted when unjoined/federated).",
       "inputSchema": {
         "properties": {
           "limit": {

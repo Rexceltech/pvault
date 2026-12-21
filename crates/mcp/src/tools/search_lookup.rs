@@ -22,7 +22,7 @@ use pvault_query::service::{
     P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiQueryOptions,
     Structural3DiQueryServices, VaultService, collect_primary_and_domain_seq_ids_for_chain,
     execute_3di_search_with_services_and_options, federated_lookup,
-    federated_resolve_domain_architecture, federated_search_homologs,
+    federated_resolve_domain_architecture, federated_search_homologs, is_domain_architecture_vault,
     order_service_refs_for_accession,
 };
 use pvault_storage::backend::VaultStorage;
@@ -492,17 +492,21 @@ impl<S: VaultStorage> McpServer<S> {
             let (output_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
             let mut out = json!({
-                "handle_id": handle_id,
                 "vault": vault_label,
                 "mode": mode.as_str(),
                 "sort": outcome.sort_str,
                 "matched_seq_count": outcome.matched_seq_count,
-                "matched_cluster_count": outcome.matched_cluster_count,
                 "exported_rows": exported_rows,
                 "format": exp.format.as_str(),
                 "output_path": output_path,
                 "download_url": download_url,
             });
+            if let Some(hid) = handle_id {
+                out["handle_id"] = json!(hid);
+            }
+            if mode != SearchMode::Structural3Di {
+                out["matched_cluster_count"] = json!(outcome.matched_cluster_count);
+            }
             if let Some(acc) = outcome.resolved_query_accession {
                 out["resolved_query_accession"] = json!(acc);
             }
@@ -510,15 +514,19 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let top_hits = outcome.hits.into_inline_values(mask);
         let mut out = json!({
-            "handle_id": handle_id,
             "vault": vault_label,
             "mode": mode.as_str(),
             "sort": outcome.sort_str,
             "matched_seq_count": outcome.matched_seq_count,
-            "matched_cluster_count": outcome.matched_cluster_count,
             "returned_count": top_hits.len(),
             "top_hits": top_hits,
         });
+        if let Some(hid) = handle_id {
+            out["handle_id"] = json!(hid);
+        }
+        if mode != SearchMode::Structural3Di {
+            out["matched_cluster_count"] = json!(outcome.matched_cluster_count);
+        }
         if let Some(acc) = outcome.resolved_query_accession {
             out["resolved_query_accession"] = json!(acc);
         }
@@ -602,9 +610,13 @@ impl<S: VaultStorage> McpServer<S> {
             }
         };
 
-        let entry =
-            self.store_handle_for_service(&svc, concrete_vault_opt, outcome.matched_seqs.clone());
-        let (handle_id, vault_label) = if let Some(e) = entry {
+        let (handle_id, vault_label) = if params.mode == SearchMode::Structural3Di
+            && outcome.matched_seqs.is_empty()
+        {
+            (None, concrete_vname)
+        } else if let Some(e) =
+            self.store_handle_for_service(&svc, concrete_vault_opt, outcome.matched_seqs.clone())
+        {
             outcome.matched_cluster_count = e.cluster_bitmap.len();
             (Some(e.handle_id), e.vault_name)
         } else {
@@ -786,19 +798,50 @@ impl<S: VaultStorage> McpServer<S> {
         query: &str,
     ) -> anyhow::Result<Value> {
         Self::reject_pfam_family_in_domain_architecture(query)?;
+        let mut domain_targets: Vec<(String, VaultService<S>)> = Vec::new();
+        let mut excluded_vaults: Vec<&str> = Vec::new();
+        for (name, svc) in targets {
+            if is_domain_architecture_vault(svc.reader()) {
+                domain_targets.push((name.clone(), svc.clone()));
+            } else {
+                excluded_vaults.push(name.as_str());
+            }
+        }
+        if domain_targets.is_empty() {
+            let base_stem = pvault_storage::pdom::extract_uniprot_protein_stem(query);
+            let stem_out = if base_stem.is_empty() {
+                query.trim()
+            } else {
+                base_stem
+            };
+            return Ok(json!({
+                "vault": target_label,
+                "mode": "domain_architecture",
+                "uniprot_stem": stem_out,
+                "organism": Value::Null,
+                "tax_id": Value::Null,
+                "domain_count": 0,
+                "returned_count": 0,
+                "domains": [],
+                "note": format!(
+                    "No domain_slice vault (e.g. pfam_a) is loaded among requested targets [{}]; domain_architecture excludes full-length protein vaults so full-length rows are not mixed into domain_count.",
+                    excluded_vaults.join(", ")
+                ),
+            }));
+        }
+
         let mut arch = federated_resolve_domain_architecture(
-            targets,
+            &domain_targets,
             query,
             FederatedDedupMode::DeduplicateByAccessionAndLength,
         )?;
         let domain_count = arch.bricks.len();
-        let minted = self.mint_federated_domain_arch_handle(targets, &arch.bricks);
+        let minted = self.mint_federated_domain_arch_handle(&domain_targets, &arch.bricks);
         let truncated = domain_count > 32;
         if truncated {
             arch.bricks.truncate(32);
         }
         let mut out = json!({
-            "handle_id": minted.as_ref().map(|(h, _)| *h),
             "vault": target_label,
             "mode": "domain_architecture",
             "uniprot_stem": arch.uniprot_stem,
@@ -808,8 +851,17 @@ impl<S: VaultStorage> McpServer<S> {
             "returned_count": arch.bricks.len(),
             "domains": arch.bricks,
         });
-        if let Some((_, hv)) = minted {
+        if let Some((hid, hv)) = minted {
+            out["handle_id"] = json!(hid);
             out["handle_vault"] = json!(hv);
+        }
+        if !excluded_vaults.is_empty() {
+            let domain_names: Vec<&str> = domain_targets.iter().map(|(n, _)| n.as_str()).collect();
+            out["note"] = json!(format!(
+                "Scoped domain_architecture strictly to domain_slice vault(s) [{}]; excluded full-length vault(s) [{}] from domain_count.",
+                domain_names.join(", "),
+                excluded_vaults.join(", ")
+            ));
         }
         if truncated {
             out["truncated"] = json!(true);
@@ -923,6 +975,27 @@ impl<S: VaultStorage> McpServer<S> {
         const MAX_INLINE_DOMAIN_BRICKS: usize = 48;
         Self::reject_pfam_family_in_domain_architecture(&params.query)?;
         let (concrete_vname, svc) = self.resolve_domain_capable_vault(params.vault.as_deref())?;
+        if !is_domain_architecture_vault(svc.reader()) {
+            let base_stem = pvault_storage::pdom::extract_uniprot_protein_stem(&params.query);
+            let stem_out = if base_stem.is_empty() {
+                params.query.trim()
+            } else {
+                base_stem
+            };
+            return Ok(json!({
+                "vault": concrete_vname,
+                "mode": "domain_architecture",
+                "uniprot_stem": stem_out,
+                "organism": Value::Null,
+                "tax_id": Value::Null,
+                "domain_count": 0,
+                "returned_count": 0,
+                "domains": [],
+                "note": format!(
+                    "Vault '{concrete_vname}' is a full-length protein vault without domain annotations; mode='domain_architecture' requires a domain_slice vault (e.g. pfam_a) so full-length rows are not mixed into domain_count."
+                ),
+            }));
+        }
         let concrete_vault_opt = Some(concrete_vname.as_str());
         let mut arch = svc.resolve_domain_architecture(&params.query)?;
         let domain_count = arch.bricks.len();
@@ -940,7 +1013,6 @@ impl<S: VaultStorage> McpServer<S> {
             None => (None, concrete_vname),
         };
         let mut out = json!({
-            "handle_id": handle_id,
             "vault": vault_label,
             "mode": "domain_architecture",
             "uniprot_stem": arch.uniprot_stem,
@@ -950,6 +1022,9 @@ impl<S: VaultStorage> McpServer<S> {
             "returned_count": arch.bricks.len(),
             "domains": arch.bricks,
         });
+        if let Some(hid) = handle_id {
+            out["handle_id"] = json!(hid);
+        }
         if truncated {
             out["truncated"] = json!(true);
         }

@@ -408,8 +408,15 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
         .unwrap();
     assert_eq!(c0_inspect.entity_kind, VaultEntityKind::FullLengthProtein);
     assert_eq!(c0_inspect.member_count, 3);
-    assert_eq!(c0_inspect.intact_n_term_count, 2);
-    assert_eq!(c0_inspect.intact_c_term_count, 2);
+    assert_eq!(c0_inspect.intact_n_term_count, Some(2));
+    assert_eq!(c0_inspect.intact_c_term_count, Some(2));
+
+    let slice_inspect = slice_svc
+        .inspect_cluster(ClusterSelector::ById(ClusterId::ZERO), 4)
+        .unwrap();
+    assert_eq!(slice_inspect.entity_kind, VaultEntityKind::DomainSlice);
+    assert_eq!(slice_inspect.intact_n_term_count, None);
+    assert_eq!(slice_inspect.intact_c_term_count, None);
 
     // 2. OtsA P31677: full-length (474 aa, BOTH_INTACT, aligned_span = 17..=453) vs DomainSlice 17-453 (NONE)
     let otsa_full_dto = full_svc

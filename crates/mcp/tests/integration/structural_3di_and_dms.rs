@@ -441,6 +441,20 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
     // MCP locks dedup_by_protein=true by default (collapses 5 raw chains -> 3 unique proteins).
     assert_eq!(hits_unfiltered.len(), 3);
     assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
+    assert!(
+        res_unfiltered.get("matched_cluster_count").is_none(),
+        "structural_3di must omit matched_cluster_count"
+    );
+    assert!(
+        hits_unfiltered[0]["query_start"]
+            .as_u64()
+            .is_some_and(|v| v >= 1)
+    );
+    assert!(
+        hits_unfiltered[0]["target_start"]
+            .as_u64()
+            .is_some_and(|v| v >= 1)
+    );
     let pfam_handle = res_unfiltered["handle_id"].as_str().expect("handle_id");
     assert!(pfam_handle.starts_with("@h_"));
     let pfam_handle_check = server.call_tool(
@@ -627,7 +641,8 @@ fn test_mcp_measure_3d_geometry_multi_vault_full_length_first_and_domain_slice_t
     assert_eq!(res_all["canonical_span"]["end"], 50);
     assert_eq!(res_all["pair_distances"][0]["r1"], 21);
     assert_eq!(res_all["pair_distances"][0]["r2"], 49);
-    assert!(res_all["spatial_conservation"].is_object());
+    assert!(res_all.get("spatial_conservation").is_none());
+    assert!(res_all["surface_geometry"].is_object());
 
     let oob_pfam = server
         .call_tool(
