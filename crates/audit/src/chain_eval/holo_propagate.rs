@@ -532,11 +532,15 @@ pub(crate) struct ValidatedHoloCofactorResult {
     /// `PV3DCOF2` site (`RW-3`, spanning `> 10.50 Å` Cβ-Cβ).
     pub(crate) direct_fes_cys_construct_indices: Vec<usize>,
     pub(crate) vetted_construct_contacts: VettedCofactorContactsBuf,
-    /// Primary-template atom indices strictly from accepted coordinating metals, hemes, and Fe-S
-    /// clusters (`code.is_coordinating_metal_or_cluster()`), strictly excluding
-    /// `SmallMoleculeLigandOrInhibitor` (e.g., `2FOU` `B22`) and non-metal organics
-    /// (`INV-CORE-METAL-INHIBITOR-ISO-4`).
+    /// Primary-template atom indices strictly from accepted Cys-coordinating physiological metals,
+    /// hemes, and Fe-S clusters (`is_cys_shielding_metal_or_cluster`), strictly excluding
+    /// alkaline-earth cations (`MG`/`CA`), `SmallMoleculeLigandOrInhibitor`, and non-metal organics
+    /// (`INV-C4`, `INV-CORE-METAL-INHIBITOR-ISO-4`).
     pub(crate) vetted_primary_metal_atom_contacts: VettedPrimaryMetalAtomContactsBuf,
+    /// Construct-frame donor positions of vetted primary-template alkaline-earth metals (`MG`/`CA`),
+    /// tracked strictly for Stage-3 same-site isomorphous metal-substitution exclusion without
+    /// entering `vetted_primary_metal_atom_contacts` or `direct_primary_verified_cofactors` (`INV-C4`).
+    pub(crate) vetted_primary_alkaline_metal_construct_contacts: VettedCofactorContactsBuf,
     pub(crate) direct_primary_verified_cofactors: Vec<CofactorCode>,
     /// Cross-stage carrier recording whether a high-resolution unoccupied apo sibling crystal
     /// corroborated zero biological cofactors on an inhibitor-occupied primary template.
@@ -580,6 +584,9 @@ impl ValidatedHoloCofactorResult {
             .collect();
         self.vetted_construct_contacts = self
             .vetted_construct_contacts
+            .shift_by(cargo_offset0, eval_len);
+        self.vetted_primary_alkaline_metal_construct_contacts = self
+            .vetted_primary_alkaline_metal_construct_contacts
             .shift_by(cargo_offset0, eval_len);
         self
     }
@@ -2706,6 +2713,7 @@ fn finalize_accepted_sites(
     }
     let mut construct_contacts = Vec::new();
     let mut primary_metal_atom_contacts = Vec::new();
+    let mut primary_alkaline_metal_construct_contacts = Vec::new();
     let mut direct_fes_cys_q: Vec<usize> = Vec::new();
     let mut best_by_code: Vec<(CofactorCode, &AcceptedSite)> = Vec::new();
     let pocket_bits = out.cofactor_pocket_mask.as_bool_mut_slice();
@@ -2720,13 +2728,17 @@ fn finalize_accepted_sites(
         }
         // INV-C4 & INV-CORE-METAL-INHIBITOR-ISO-4: strictly vetted biological holo tiers populate
         // `cofactor_pocket_mask` / `vetted_construct_contacts`, and strictly `ProstheticOrVettedMetal`
-        // coordinating metals/hemes/Fe-S populate `vetted_primary_metal_atom_contacts` & Fe-S Cys
-        // shielding (never `SmallMoleculeOrInhibitor` or `LowOccupancyOrUnvettedMetal`).
+        // Cys-coordinating metals/hemes/Fe-S populate `vetted_primary_metal_atom_contacts` & Fe-S
+        // Cys shielding; alkaline-earth metals (`MG`/`CA`) populate only
+        // `vetted_primary_alkaline_metal_construct_contacts` for Stage-3 same-site exclusion.
         if !acc.tier.is_vetted_holo() {
             continue;
         }
         let is_vetted_coordinating_metal =
             acc.tier.is_prosthetic_or_vetted_metal() && is_cys_shielding_metal_or_cluster(acc.code);
+        let is_vetted_alkaline_metal = acc.tier.is_prosthetic_or_vetted_metal()
+            && pvault_3d::MetalClass::from_code(acc.code)
+                == Some(pvault_3d::MetalClass::AlkalineEarthHard);
         for &pos0 in sites[acc.site_idx].atoms.as_ref() {
             let a_idx = usize::from(pos0);
             if let Some(q_idx) = env.proj.atom_to_construct_usize(a_idx)
@@ -2735,6 +2747,9 @@ fn finalize_accepted_sites(
                 *slot = true;
                 if let Ok(q16) = u16::try_from(q_idx) {
                     construct_contacts.push(q16);
+                    if is_vetted_alkaline_metal {
+                        primary_alkaline_metal_construct_contacts.push(q16);
+                    }
                 }
                 if acc.is_direct_fes_3cys
                     && env.template_residues.get(a_idx) == Some(&Residue::C)
@@ -2776,6 +2791,8 @@ fn finalize_accepted_sites(
     out.vetted_construct_contacts = VettedCofactorContactsBuf::from_unsorted(construct_contacts);
     out.vetted_primary_metal_atom_contacts =
         VettedPrimaryMetalAtomContactsBuf::from_unsorted(primary_metal_atom_contacts);
+    out.vetted_primary_alkaline_metal_construct_contacts =
+        VettedCofactorContactsBuf::from_unsorted(primary_alkaline_metal_construct_contacts);
     direct_fes_cys_q.sort_unstable();
     direct_fes_cys_q.dedup();
     out.direct_fes_cys_construct_indices = direct_fes_cys_q;
@@ -3087,6 +3104,16 @@ impl OccupiedMetalConstructState {
             if let Some(q_idx) = primary_proj.atom_to_construct_usize(usize::from(atom_u16))
                 && let Some(slot) = occupied.get_mut(q_idx)
             {
+                *slot = true;
+                any_occupied = true;
+            }
+        }
+        for &q_u16 in out
+            .vetted_primary_alkaline_metal_construct_contacts
+            .as_ref()
+            .as_slice()
+        {
+            if let Some(slot) = occupied.get_mut(usize::from(q_u16)) {
                 *slot = true;
                 any_occupied = true;
             }
@@ -4068,7 +4095,11 @@ fn merge_verified_sibling_cofactor_into_primary(
             }
         }
     } else if is_metal {
-        for &q_u16 in rep_holo.vetted_construct_contacts.as_ref().as_slice() {
+        for &q_u16 in rep_holo
+            .vetted_primary_alkaline_metal_construct_contacts
+            .as_ref()
+            .as_slice()
+        {
             let q_idx = usize::from(q_u16);
             if q_idx < metal_occupancy.occupied.len() {
                 cand_metal_construct_positions.push(q_idx);

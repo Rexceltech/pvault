@@ -1421,3 +1421,154 @@ fn lane_c_source_c_rejects_zero_donor_mg_salt_with_parent() {
         "zero_donor_mg_salt_must_not_emit",
     );
 }
+
+// Stage-3 same-site metal-occupancy exclusion with primary `MG` (`INV-C4` + `MIN_DISJOINT_SIBLING_METAL_DONORS`):
+// a primary experimental PDB with vetted `GTP + MG` at donor shell `{16, 17, 19}` blocks same-site
+// isomorphous sibling `MN` soaks at `{16, 17, 19}` while still admitting a disjoint sibling `ZN`
+// at `{42, 45, 49}`.
+#[test]
+fn lane_c_primary_mg_blocks_same_site_sibling_mn_soak_and_admits_disjoint_zn() {
+    let mut seq_b = KRAS_188.as_bytes()[..70].to_vec();
+    (seq_b[16], seq_b[17], seq_b[19]) = (b'D', b'E', b'H');
+    (seq_b[42], seq_b[45], seq_b[49]) = (b'H', b'H', b'H');
+    let seq = String::from_utf8(seq_b).expect("utf8");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID MgIsoGuard\nQ9MG01 {seq}\n//\n");
+    let coords = [
+        (10, [0.0, 0.0, 0.0]),
+        (12, [3.0, 0.0, 0.0]),
+        (16, [2.0, 2.5, 0.0]),
+        (17, [3.5, 2.5, 0.0]),
+        (19, [2.5, 4.0, 0.5]),
+        (42, [30.0, 0.0, 0.0]),
+        (45, [32.5, 0.0, 0.0]),
+        (49, [31.2, 2.2, 0.0]),
+    ];
+    let prim = build_pocket_chain(
+        "1MG0_A",
+        "Q9MG01",
+        &seq,
+        1.40,
+        vec![
+            CofactorCode::from_ascii_const(b"GTP"),
+            CofactorCode::from_ascii_const(b"MG"),
+        ],
+        vec![10, 12, 16, 17, 19],
+        &coords,
+    );
+    let prim_ligs = vec![
+        mk_lig(b"GTP", (5, 0, 1), 27, 0, vec![10, 12]),
+        mk_lig(
+            b"MG",
+            (3, 0, 3),
+            21,
+            LIGAND_FLAG_HAS_BACKBONE_DONOR,
+            vec![16, 17, 19],
+        ),
+    ];
+    let mk_sib = |acc: &str| {
+        let ch = build_pocket_chain(
+            acc,
+            "Q9MG01",
+            &seq,
+            1.90,
+            vec![
+                CofactorCode::from_ascii_const(b"MN"),
+                CofactorCode::from_ascii_const(b"ZN"),
+            ],
+            vec![16, 17, 19, 42, 45, 49],
+            &coords,
+        );
+        let ligs = vec![
+            mk_lig(
+                b"MN",
+                (3, 0, 3),
+                21,
+                LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+                vec![16, 17, 19],
+            ),
+            mk_lig(
+                b"ZN",
+                (3, 0, 3),
+                20,
+                LIGAND_FLAG_COORD_VALENCE_VERIFIED,
+                vec![42, 45, 49],
+            ),
+        ];
+        (ch, ligs)
+    };
+    let svc = build_pv3dcof2_svc(
+        &sto,
+        vec![(prim, prim_ligs), mk_sib("2MN1_A"), mk_sib("3MN2_A")],
+    );
+    let rep = audit_fasta(&svc, &format!(">MG_ISO\n{seq}"));
+    assert_coherent(&rep, "primary_mg_iso");
+    let cofs = &rep.chains[0].cofactors;
+    assert!(
+        cofs.iter()
+            .any(|c| c.label == "MG" && c.tier == CofactorEvidenceTier::ProstheticOrVettedMetal),
+        "Primary MG must be retained: {cofs:?}"
+    );
+    assert!(
+        !cofs.iter().any(|c| c.label == "MN"),
+        "Same-site sibling MN soak on primary MG donor shell must be rejected: {cofs:?}"
+    );
+    let zn = cofs
+        .iter()
+        .find(|c| c.label == "ZN")
+        .expect("Disjoint sibling ZN site must still be recovered");
+    assert_eq!(zn.tier, CofactorEvidenceTier::ProstheticOrVettedMetal);
+    assert!(!zn.in_primary_template);
+}
+
+// `INV-C3`/`INV-C6`: free monosaccharide (`GLC`) near a 1-2 donor `MG` must not co-assist `MG`
+// into emitting `LIGAND_CONTACT_DISRUPTED` (aligning Source C with `is_metal_coassist_organic_cofactor`).
+#[test]
+fn lane_c_source_c_monosaccharide_glc_does_not_coassist_mg() {
+    let mut seq_b = KRAS_188.as_bytes()[..65].to_vec();
+    seq_b[16] = b'S';
+    let seq = String::from_utf8(seq_b).expect("utf8");
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID GlcMg\nQ9GLC1 {seq}\n//\n");
+    let ch = build_pocket_chain(
+        "5GL1_A",
+        "Q9GLC1",
+        &seq,
+        1.70,
+        vec![
+            CofactorCode::from_ascii_const(b"GLC"),
+            CofactorCode::from_ascii_const(b"MG"),
+        ],
+        vec![10, 12, 16, 17],
+        &[
+            (10, [0.0, 0.0, 0.0]),
+            (12, [3.0, 0.0, 0.0]),
+            (16, [2.0, 2.5, 0.0]),
+            (17, [3.5, 2.5, 0.0]),
+        ],
+    );
+    let svc = build_pv3dcof2_svc(
+        &sto,
+        vec![(
+            ch,
+            vec![
+                mk_lig(b"GLC", (4, 0, 1), 27, 0, vec![10, 12]),
+                mk_lig(
+                    b"MG",
+                    (2, 0, 1),
+                    21,
+                    LIGAND_FLAG_HAS_BACKBONE_DONOR,
+                    vec![16, 17],
+                ),
+            ],
+        )],
+    );
+    let mut_mg = mutate_ascii(&seq, &[(16, b'A'), (17, b'W')]);
+    let fasta = format!(">GLC_MG_MUT\n{mut_mg}");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.parent = Some(&seq);
+    let rep = svc.audit_construct(&q).expect("glc_mg");
+    assert_no_code(
+        &rep.all_diagnostics(),
+        AuditObservationCode::LigandContactDisrupted,
+        "free_glc_must_not_coassist_mg",
+    );
+}

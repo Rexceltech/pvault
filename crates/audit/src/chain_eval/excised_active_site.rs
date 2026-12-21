@@ -1588,7 +1588,8 @@ fn detect_source_c_catalytic_ligand_disruptions<S: VaultStorage>(
                 continue;
             }
             let co_assisted = buckets.catalytic_substrates.iter().any(|sub| {
-                census.is_none_or(|c| c.passes_primary_substrate_consensus(sub.code))
+                is_metal_coassist_organic_cofactor(sub.code)
+                    && census.is_none_or(|c| c.passes_primary_substrate_consensus(sub.code))
                     && sites_spatially_colocalized(&res.p3d.atoms0, &comp, &sub.contact_positions)
             });
             if !co_assisted {
