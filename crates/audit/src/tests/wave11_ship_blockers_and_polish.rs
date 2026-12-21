@@ -412,19 +412,26 @@ proptest! {
             prop_assert_eq!(class, MutationalEffectClass::Destabilizing3d);
         } else if comp < -1.0 && (guards.hits_metal_ligand() || guards.hits_active_site()) {
             prop_assert_eq!(class, MutationalEffectClass::ActiveSiteDisruption);
-        } else if !guards.hits_covalent_ptm_gap() && s3d >= 1.0 && msa < -1.0 {
+        } else if !guards.hits_covalent_ptm_gap()
+            && s3d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS
+            && msa < -1.0
+        {
             if guards.hits_metal_ligand() || guards.hits_active_site() {
                 prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
             } else {
                 prop_assert_eq!(class, MutationalEffectClass::DiscordantMsa3d);
             }
         } else if !guards.hits_covalent_ptm_gap()
-            && s3d >= -1.0
+            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
             && msa < -1.0
             && (guards.hits_metal_ligand() || guards.hits_active_site())
         {
             prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
-        } else if !guards.hits_covalent_ptm_gap() && s3d >= -1.0 && msa >= -1.0 && comp >= -1.0 {
+        } else if !guards.hits_covalent_ptm_gap()
+            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
+            && msa >= -1.0
+            && comp >= -1.0
+        {
             prop_assert!(!class.is_deleterious());
         }
     }
