@@ -1036,12 +1036,13 @@ impl MsaSourceKind {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
 pub enum EpistasisContactSource {
     /// Derived from the construct's own admitted Stage-3 3D template (`surface_audit`).
+    #[serde(rename = "construct_template_3d")]
     ConstructTemplate3d = 1,
     /// Derived from a homologous `.p3d` structure mapped to the cluster centroid while the
     /// construct itself has no admitted 3D surface model (`structure_3d = "none"`).
+    #[serde(rename = "cluster_centroid_3d")]
     ClusterCentroid3d = 2,
 }
 

@@ -248,3 +248,72 @@ fn inv_f2_detail_summary_clears_epistasis_contact_provenance_in_lockstep() {
     assert_eq!(report.chains[0].epistasis_contact_source, None);
     assert_eq!(report.chains[0].epistasis_contact_template, None);
 }
+
+#[test]
+fn inv_f2_provenance_enum_serde_matches_as_str_exactly() {
+    for src in [
+        MsaSourceKind::PinnedCluster,
+        MsaSourceKind::SingleCluster,
+        MsaSourceKind::PooledMultiCluster,
+        MsaSourceKind::None,
+    ] {
+        assert_eq!(
+            serde_json::to_value(src).expect("serialize MsaSourceKind"),
+            serde_json::json!(src.as_str())
+        );
+    }
+    for contact_src in [
+        EpistasisContactSource::ConstructTemplate3d,
+        EpistasisContactSource::ClusterCentroid3d,
+    ] {
+        assert_eq!(
+            serde_json::to_value(contact_src).expect("serialize EpistasisContactSource"),
+            serde_json::json!(contact_src.as_str())
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(EpistasisContactSource::ConstructTemplate3d).expect("ser"),
+        serde_json::json!("construct_template_3d")
+    );
+    assert_eq!(
+        serde_json::to_value(EpistasisContactSource::ClusterCentroid3d).expect("ser"),
+        serde_json::json!("cluster_centroid_3d")
+    );
+}
+
+#[test]
+fn inv_f2_unpinned_batch_auto_seeded_cluster_pin_preserves_pooling_and_stage4_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (svc, wt_seq, _cid0) = build_two_homologous_clusters_with_vep(dir.path());
+    let mut mut1 = wt_seq.as_bytes().to_vec();
+    mut1[0] = b'V';
+    let mut2 = {
+        let mut b = wt_seq.as_bytes().to_vec();
+        b[1] = b'A';
+        String::from_utf8(b).expect("ascii")
+    };
+    let batch = [String::from_utf8(mut1).expect("ascii"), mut2];
+
+    // Unpinned batch with empty `fasta_or_seq` triggers `ClusterPin::AutoSeededForSuite` —
+    // MUST preserve unpinned multi-cluster pooling (NOT `PinnedCluster`) and keep
+    // `chains[0].msa_neff == batch_leaderboard_meta.msa_neff`.
+    let mut q = ConstructAuditQuery::new("");
+    q.batch_construct_seqs = Some(&batch);
+    let rep = svc.audit_construct(&q).expect("unpinned batch audit");
+    let ch0 = &rep.chains[0];
+    assert_eq!(
+        ch0.msa_source,
+        Some(MsaSourceKind::PooledMultiCluster),
+        "AutoSeededForSuite on unpinned batch must retain PooledMultiCluster"
+    );
+    let meta_neff = rep
+        .batch_leaderboard_meta
+        .as_ref()
+        .and_then(|m| m.msa_neff)
+        .expect("batch_leaderboard_meta.msa_neff");
+    assert_eq!(
+        ch0.msa_neff,
+        Some(meta_neff),
+        "chains[0].msa_neff must match batch_leaderboard_meta.msa_neff without split-brain"
+    );
+}

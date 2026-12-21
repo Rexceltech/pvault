@@ -749,7 +749,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             return Some(1.0);
         }
         let is_explicit_pin =
-            input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+            input.query.cluster_selector.is_some() || input.cluster_pin.is_user_explicit();
         if is_explicit_pin {
             if let Some(raw_neff) = stage2
                 .anchor
@@ -3877,7 +3877,8 @@ fn resolve_chain_msa_neff_and_source(
     vep_msa_provenance: Option<(Option<f32>, crate::dto::MsaSourceKind)>,
 ) -> (Option<f32>, crate::dto::MsaSourceKind) {
     let is_aligned = stage2.anchor.clade_outcome().is_aligned_clade();
-    let is_explicit_pin = input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+    let is_explicit_pin =
+        input.query.cluster_selector.is_some() || input.cluster_pin.is_user_explicit();
     let msa_neff = vep_msa_provenance
         .and_then(|(n, _)| n)
         .filter(|n| n.is_finite());

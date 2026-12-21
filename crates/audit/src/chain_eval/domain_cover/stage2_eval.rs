@@ -3060,7 +3060,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             input.explicit_parent,
             HoistedStage4HandoffRole::from_positions(input.idx == 0, true),
         );
-        let is_explicit_pin = query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+        let is_explicit_pin =
+            query.cluster_selector.is_some() || input.cluster_pin.is_user_explicit();
         if is_explicit_pin {
             return self
                 .load_pinned_single_cluster_epistasis(
@@ -3168,7 +3169,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         pinned_seq_id: Option<pvault_core::types::SeqId>,
     ) -> crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S> {
         let is_explicit_pin =
-            input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+            input.query.cluster_selector.is_some() || input.cluster_pin.is_user_explicit();
         crate::chain_eval::pvvep::PvvepMsaStageCtx {
             reader: self.reader(),
             env_vaults: if is_explicit_pin {
