@@ -640,3 +640,178 @@ fn wave2_req4_ordered_3d_clears_1d_idr_tag_while_low_plddt_and_unmodeled_retain_
         "pLDDT < 70 disordered modeled residue must retain 1D idr tag"
     );
 }
+
+fn make_lane_f_afdb_p3d(
+    seq_str: &str,
+    source: StructureSource,
+    mean_plddt: Option<u8>,
+    span_start: u16,
+    seqres_c_tail: u16,
+) -> PrecomputedCluster3d {
+    let (_dir, _reader, mut p3d) = build_p3d_with_chain(
+        "AF-A0A1H8T0G2-F1",
+        seq_str,
+        span_start,
+        source,
+        Vec::new(),
+        0,
+        seqres_c_tail,
+    );
+    p3d.resolved_3d.mean_plddt = mean_plddt;
+    p3d.resolved_3d.mean_b_factor = None;
+    p3d
+}
+
+fn lane_f_seq_str(len: usize) -> String {
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    (0..len).map(|i| AA[(i * 7 + 3) % 20] as char).collect()
+}
+
+fn eval_lane_f_afdb_exemption(
+    p3d: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    proj_cov: crate::projection::ProjectedIdentityCoverage,
+    win_slice: &[Residue],
+    is_composite_windows: bool,
+    pdom_missing_vs_canon_aa: Option<u16>,
+    current_completeness: DomainCompleteness,
+) -> IntactAfdbPdomExemptionVerdict {
+    evaluate_intact_curated_afdb_pdom_exemption(&IntactAfdbPdomExemptionInput {
+        p3d,
+        modality: Domain3dModality::PredictedApo {
+            fold: GlobularFoldAuthority::GlobularCompact,
+        },
+        proj,
+        proj_cov,
+        win_slice,
+        is_composite_windows,
+        pdom_missing_vs_canon_aa,
+        current_completeness,
+        window_completeness: DomainCompleteness::Complete,
+    })
+}
+
+#[test]
+fn lane_f_inv_f1_intact_curated_afdb_pdom_exemption_and_negative_controls() {
+    let full_str = lane_f_seq_str(355);
+    let full_seq = parse_res(&full_str);
+    let trunc_a0a1 = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 298,
+        family_p50_aa: 417,
+        family_p10_aa: 311,
+        near_exact: true,
+    };
+    let proj_full = AtomConstructProjection::identity(355);
+    let cov_full = crate::projection::ProjectedIdentityCoverage {
+        aligned_pairs: 355,
+        exact_matches: 355,
+        pct_id_1d: 100,
+        raw_cov_pct: 100,
+        mature_cov_pct: 100,
+    };
+
+    // 1. Positive control: intact 355 aa A0A1H8T0G2 AfdbProteome (pLDDT 93, 298/417 = 71.5%)
+    let p3d_intact = make_lane_f_afdb_p3d(&full_str, StructureSource::AfdbProteome, Some(93), 0, 0);
+    assert_eq!(
+        eval_lane_f_afdb_exemption(
+            &p3d_intact,
+            &proj_full,
+            cov_full,
+            &full_seq,
+            false,
+            Some(0),
+            trunc_a0a1
+        ),
+        IntactAfdbPdomExemptionVerdict::ExemptIntactFullLengthPredicted
+    );
+
+    // 2. Negative controls: < 50% partial-ORF fragment (120/417) and missing >= 15 aa
+    let trunc_half = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 120,
+        family_p50_aa: 417,
+        family_p10_aa: 311,
+        near_exact: true,
+    };
+    assert_eq!(
+        eval_lane_f_afdb_exemption(
+            &p3d_intact,
+            &proj_full,
+            cov_full,
+            &full_seq,
+            false,
+            Some(0),
+            trunc_half
+        ),
+        IntactAfdbPdomExemptionVerdict::NotEligible
+    );
+    assert_eq!(
+        eval_lane_f_afdb_exemption(
+            &p3d_intact,
+            &proj_full,
+            cov_full,
+            &full_seq,
+            false,
+            Some(20),
+            trunc_a0a1
+        ),
+        IntactAfdbPdomExemptionVerdict::NotEligible
+    );
+
+    // 3. Negative controls: Custom / AlphaFold3 / low-pLDDT / sliced / seqres tail / composite
+    for (src, plddt, span_start, seqres_tail, composite) in [
+        (StructureSource::Custom, Some(93), 0, 0, false),
+        (StructureSource::AlphaFold3, Some(93), 0, 0, false),
+        (StructureSource::AfdbProteome, Some(65), 0, 0, false),
+        (StructureSource::AfdbProteome, Some(93), 20, 0, false),
+        (StructureSource::AfdbProteome, Some(93), 0, 30, false),
+        (StructureSource::AfdbProteome, Some(93), 0, 0, true),
+    ] {
+        let p3d_bad = make_lane_f_afdb_p3d(&full_str, src, plddt, span_start, seqres_tail);
+        assert_eq!(
+            eval_lane_f_afdb_exemption(
+                &p3d_bad,
+                &proj_full,
+                cov_full,
+                &full_seq,
+                composite,
+                Some(0),
+                trunc_a0a1
+            ),
+            IntactAfdbPdomExemptionVerdict::NotEligible
+        );
+    }
+}
+
+#[test]
+fn lane_f_inv_f1_intact_curated_afdb_pdom_exemption_rejects_excised_gfp() {
+    let trunc_a0a1 = DomainCompleteness::TruncatedPdom {
+        mapped_aa: 298,
+        family_p50_aa: 417,
+        family_p10_aa: 311,
+        near_exact: true,
+    };
+    let gfp_str = lane_f_seq_str(238);
+    let gfp_full = parse_res(&gfp_str);
+    let gfp_excised = &gfp_full[..120];
+    let p3d_gfp = make_lane_f_afdb_p3d(&gfp_str, StructureSource::AfdbSwissProt, Some(95), 0, 0);
+    let proj_gfp = AtomConstructProjection::build(&p3d_gfp, gfp_excised);
+    let cov_gfp = crate::projection::ProjectedIdentityCoverage {
+        aligned_pairs: 120,
+        exact_matches: 120,
+        pct_id_1d: 100,
+        raw_cov_pct: 100,
+        mature_cov_pct: 100,
+    };
+    assert_eq!(
+        eval_lane_f_afdb_exemption(
+            &p3d_gfp,
+            &proj_gfp,
+            cov_gfp,
+            gfp_excised,
+            false,
+            Some(0),
+            trunc_a0a1
+        ),
+        IntactAfdbPdomExemptionVerdict::NotEligible
+    );
+}

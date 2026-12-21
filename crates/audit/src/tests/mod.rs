@@ -5,6 +5,7 @@ mod evolution_dms_batch;
 pub(crate) mod fixtures;
 mod ingress_and_dna;
 mod lane_c_unified_cofactor_ligands;
+mod lane_f_audit_vep_coherence;
 mod multimer_and_wire;
 mod scope_cut_invariants;
 mod surface_cys_cofactors;

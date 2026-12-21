@@ -314,7 +314,9 @@ fn wave6_p1_5_and_p1_6_novelty_ssot_composite_note_and_homology_tier() {
     let mut sum_sev = sum;
     sum_sev.composite_pdb_domain_count = 0;
     sum_sev.composite_pdb_coverage_pct = 0;
-    sum_sev.severed_pfam_domain_label = Some("PF13354".to_owned());
+    sum_sev.truncated_pfam_label = Some(crate::TruncatedPfamLabel::SevereBelowHalf(
+        "PF13354".to_owned(),
+    ));
     let mut nov_sev = PdbNoveltyEvaluation {
         novelty_status: ConstructNoveltyStatus::NovelMonomer,
         novelty_note: "No close experimental PDB template found.".to_owned(),

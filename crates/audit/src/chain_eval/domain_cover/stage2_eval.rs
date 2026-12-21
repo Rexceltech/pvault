@@ -37,16 +37,21 @@ use crate::dto::{ConstructAuditQuery, ResolvedParentChain};
 use crate::structural_model::DomainResidueMap;
 use pvault_core::biophysics::TopologySpanDto;
 use pvault_core::epistasis::{
-    ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, FitnessScope,
-    MutationalEffectClass, PottsSolvePolicy, compute_pairwise_indel_consistent_identity,
+    ApcMiInitMode, ColumnEpistasisReport, ConstructFitnessSummary,
+    DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisGatingMode, FitnessScope, HoistedColumn3dContacts,
+    MutationalEffectClass, PottsColumnScope, PottsSolvePolicy,
+    compute_pairwise_indel_consistent_identity,
 };
 use pvault_core::types::{CentroidCol0, ClusterId, ConstructSpan1, Residue, SeqId};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::{
-    CladeConservationProfile, HoistedClusterEpistasisTable, PrecomputedPrimarySearchHits,
+    CladeConservationProfile, HoistedClusterEpistasisTable, HoistedTableBuildPolicies,
+    HoistedTableBuildSpec, PrecomputedPrimarySearchHits, VaultConservationExt, VaultEpistasisExt,
     VaultIdentityFingerprint, VaultViewportExt,
 };
-use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
+use pvault_query::service::discovery::{
+    HoistedEpistasisBuildOptions, PrecomputedCluster3d, resolve_aligned_ca_coords_from_p3d,
+};
 use pvault_query::service::{EpistasisPoolPass2Policy, GemmeBuildPolicy};
 use pvault_storage::backend::VaultStorage;
 
@@ -212,16 +217,16 @@ pub(crate) const fn initial_potts_solve_policy(
 }
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a primary chain or single-chain audit
-/// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`): explicit-parent (`parent=`),
-/// epistasis, batch, DMS, and explicit-cluster queries execute `FullAdaptive` MSA pooling, while
-/// unanchored sequence-only and multimer-chain audits execute `AdaptiveShallow20` to stay within
-/// the fast construct-audit latency budget (`A12`).
+/// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`, `INV-F2-EXPLICIT-CLUSTER-PIN-1`):
+/// explicit-cluster pins strictly enforce `Pass1Only` (zero cross-cluster pooling); explicit-parent
+/// (`parent=`), epistasis, batch, and DMS queries execute `FullAdaptive` MSA pooling; unanchored
+/// sequence-only and multimer-chain audits execute `AdaptiveShallow20`.
 #[inline]
 const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> bool {
-    query.include_epistasis
-        || query.batch_construct_seqs.is_some()
-        || query.dms_span.is_some()
-        || query.cluster_selector.is_some()
+    query.cluster_selector.is_none()
+        && (query.include_epistasis
+            || query.batch_construct_seqs.is_some()
+            || query.dms_span.is_some())
 }
 
 /// Returns `true` iff `explicit_parent` differs from tag-stripped `cargo_residues` by at least
@@ -272,7 +277,9 @@ pub(crate) fn initial_primary_pool_pass2_policy(
     explicit_parent: Option<&ResolvedParentChain>,
     cargo_residues: &[Residue],
 ) -> EpistasisPoolPass2Policy {
-    if requires_full_epistasis_pool(query, explicit_parent, cargo_residues) {
+    if query.cluster_selector.is_some() {
+        EpistasisPoolPass2Policy::Pass1Only
+    } else if requires_full_epistasis_pool(query, explicit_parent, cargo_residues) {
         EpistasisPoolPass2Policy::FullAdaptive
     } else {
         EpistasisPoolPass2Policy::AdaptiveShallow20
@@ -1834,6 +1841,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     .is_primary
                     .then_some(precomputed_primary_hits)
                     .flatten(),
+                pool_scope: crate::chain_eval::pvvep::MsaPoolScope::MultiClusterPooled,
             };
             let mode = if will_score_fitness {
                 MatureWindowEvalMode::AccumulateFitness {
@@ -3044,20 +3052,41 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cid,
             parent_match.as_ref(),
         );
+        let max_active_cols = query.max_active_cols.clamp(2, 64);
+        let top_k = query.top_k.clamp(1, 32);
+        let potts_policy = initial_potts_solve_policy(query, true);
+        let gemme_policy = resolve_audit_gemme_build_policy(
+            query,
+            input.explicit_parent,
+            HoistedStage4HandoffRole::from_positions(input.idx == 0, true),
+        );
+        let is_explicit_pin = query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+        if is_explicit_pin {
+            return self
+                .load_pinned_single_cluster_epistasis(
+                    cid,
+                    &PinnedClusterEpistasisSpec {
+                        filtered_seqs: query.candidate_seqs,
+                        pinned_seq_id,
+                        max_active_cols,
+                        top_k,
+                        precomputed_3d: ctx.fitness_3d_opt(),
+                        potts_policy,
+                        gemme_policy,
+                    },
+                )
+                .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match));
+        }
         self.build_hoisted_epistasis_table_with_options(
             cid,
             HoistedEpistasisBuildOptions {
                 filtered_seqs: query.candidate_seqs,
                 pinned_seq_id,
-                max_active_cols: query.max_active_cols.clamp(2, 64),
-                top_k: query.top_k.clamp(1, 32),
+                max_active_cols,
+                top_k,
                 precomputed_3d: ctx.fitness_3d_opt(),
-                potts_policy: initial_potts_solve_policy(query, true),
-                gemme_policy: resolve_audit_gemme_build_policy(
-                    query,
-                    input.explicit_parent,
-                    HoistedStage4HandoffRole::from_positions(input.idx == 0, true),
-                ),
+                potts_policy,
+                gemme_policy,
                 pass2_policy: initial_primary_pool_pass2_policy(
                     query,
                     input.explicit_parent,
@@ -3070,27 +3099,108 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         .map(|(clade_profile, hoisted)| (cid, clade_profile, hoisted, parent_match))
     }
 
+    /// Strict single-cluster epistasis builder invoked when `cluster=` is explicitly pinned
+    /// (`INV-F2-EXPLICIT-CLUSTER-PIN-1`): bypasses shallow-cluster multi-cluster pooling while
+    /// executing identical 3D contact gating (`apply_3d_contact_gating_or_fallback`), APC
+    /// background initialization (`ApcMiInitMode::ComputeIfDeep`), and `top_k` truncation.
+    fn load_pinned_single_cluster_epistasis(
+        self,
+        cid: ClusterId,
+        spec: &PinnedClusterEpistasisSpec<'_>,
+    ) -> Option<(CladeConservationProfile, HoistedClusterEpistasisTable)> {
+        let scoped_filter =
+            crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+                spec.filtered_seqs,
+                self.universe_mask(),
+            );
+        let reader = self.reader();
+        let clade = reader
+            .compute_filtered_column_profile(cid, scoped_filter.as_deref())
+            .ok()?;
+        let has_any_3d = spec.precomputed_3d.is_some() || self.structure_vault().is_some();
+        let candidate_top_k = if has_any_3d {
+            spec.top_k.saturating_mul(8).max(64)
+        } else {
+            spec.top_k
+        };
+        let mut hoisted = reader
+            .build_hoisted_epistasis_table_with_policies(
+                HoistedTableBuildSpec {
+                    cluster_id: cid,
+                    clade_profile: &clade,
+                    filtered_seqs: scoped_filter.as_deref(),
+                    pinned_seq_id: spec.pinned_seq_id,
+                    epistasis_report: None,
+                    max_active_cols: spec.max_active_cols,
+                    top_k: candidate_top_k,
+                    apc_init: ApcMiInitMode::ComputeIfDeep,
+                },
+                HoistedTableBuildPolicies {
+                    potts_scope: PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy: spec.potts_policy,
+                    gemme_policy: spec.gemme_policy,
+                },
+            )
+            .ok()?;
+        let ca_coords = spec
+            .precomputed_3d
+            .and_then(|p3d| project_3d_ca_coords_onto_centroid(p3d, &hoisted.centroid_residues))
+            .or_else(|| {
+                self.structure_vault().and_then(|p3d| {
+                    resolve_aligned_ca_coords_from_p3d(p3d, &hoisted.centroid_residues)
+                })
+            });
+        if let Some(ca_coords) = ca_coords {
+            annotate_coupling_3d_distances_local(&mut hoisted.epistasis_report, &ca_coords);
+            pvault_query::service::VaultService::<S>::apply_3d_contact_gating_or_fallback(
+                &mut hoisted,
+                &ca_coords,
+            );
+        }
+        hoisted.epistasis_report.top_couplings.truncate(spec.top_k);
+        Some((clade, hoisted))
+    }
+
     fn build_single_cluster_vep_msa_ctx<'a>(
         &'a self,
         input: &'a SingleChainAuditInput<'a>,
         cid: ClusterId,
         pinned_seq_id: Option<pvault_core::types::SeqId>,
     ) -> crate::chain_eval::pvvep::PvvepMsaStageCtx<'a, S> {
+        let is_explicit_pin =
+            input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
         crate::chain_eval::pvvep::PvvepMsaStageCtx {
             reader: self.reader(),
-            env_vaults: self.env_vaults(),
+            env_vaults: if is_explicit_pin {
+                &[]
+            } else {
+                self.env_vaults()
+            },
             primary_cluster_id: Some(cid),
             filtered_seqs: crate::chain_eval::pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
                 input.query.candidate_seqs,
                 self.universe_mask(),
             ),
             pinned_seq_id,
-            pass2_policy: initial_primary_pool_pass2_policy(
-                input.query,
-                input.explicit_parent,
-                input.search_cargo_residues,
-            ),
-            precomputed_primary_hits: self.build_precomputed_primary_hits(input),
+            pass2_policy: if is_explicit_pin {
+                EpistasisPoolPass2Policy::Pass1Only
+            } else {
+                initial_primary_pool_pass2_policy(
+                    input.query,
+                    input.explicit_parent,
+                    input.search_cargo_residues,
+                )
+            },
+            precomputed_primary_hits: if is_explicit_pin {
+                None
+            } else {
+                self.build_precomputed_primary_hits(input)
+            },
+            pool_scope: if is_explicit_pin {
+                crate::chain_eval::pvvep::MsaPoolScope::PinnedSingleCluster
+            } else {
+                crate::chain_eval::pvvep::MsaPoolScope::MultiClusterPooled
+            },
         }
     }
 
@@ -3192,6 +3302,111 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             fitness_outcome,
             domain_evo_cache: Vec::new(),
             parent_fitness_3d: ctx.parent_fitness_3d.clone(),
+        }
+    }
+}
+
+struct PinnedClusterEpistasisSpec<'a> {
+    filtered_seqs: Option<&'a roaring::RoaringBitmap>,
+    pinned_seq_id: Option<SeqId>,
+    max_active_cols: usize,
+    top_k: usize,
+    precomputed_3d: Option<&'a PrecomputedCluster3d>,
+    potts_policy: PottsSolvePolicy,
+    gemme_policy: GemmeBuildPolicy,
+}
+
+/// Projects raw 3D chain $C_\alpha$ coordinates onto `centroid_residues` using the exact SSOT
+/// `>= 12.min(centroid_len)` aligned-pair admission rule from `pvault-query`
+/// (`INV-F2-EXPLICIT-CLUSTER-PIN-1`, `INV-F2-CONTACT3D-PROVENANCE-3`).
+pub(crate) fn project_raw_chain_ca_coords_onto_centroid(
+    chain_residues: &[Residue],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    centroid_residues: &[Residue],
+) -> Option<Vec<Option<[f32; 3]>>> {
+    if chain_residues.is_empty()
+        || centroid_residues.is_empty()
+        || chain_residues.len() != atoms0.len()
+    {
+        return None;
+    }
+    let proj = pvault_core::types::FrameProjection::<
+        pvault_core::types::Construct,
+        pvault_core::types::Canonical,
+    >::build(chain_residues, centroid_residues);
+    if proj.aligned_pair_count() < 12.min(centroid_residues.len()) {
+        return None;
+    }
+    let mut coords = vec![None; centroid_residues.len()];
+    let mut finite_count = 0usize;
+    for (a_idx, atom) in atoms0.iter().enumerate() {
+        let Some(q0) = pvault_core::types::ConstructPos0::try_from_usize(a_idx) else {
+            continue;
+        };
+        if let Some(c0) = proj.project_0based(q0)
+            && atom.ca.iter().all(|v| v.is_finite())
+        {
+            let ci = c0.as_usize();
+            if let Some(slot) = coords.get_mut(ci) {
+                *slot = Some(atom.ca);
+                finite_count += 1;
+            }
+        }
+    }
+    (finite_count >= 12.min(centroid_residues.len())).then_some(coords)
+}
+
+/// Projects `p3d`'s $C_\alpha$ coordinates onto `centroid_residues` using the exact SSOT
+/// `>= 12.min(centroid_len)` aligned-pair admission rule from `pvault-query`
+/// (`INV-F2-EXPLICIT-CLUSTER-PIN-1`, `INV-F2-CONTACT3D-PROVENANCE-3`).
+pub(crate) fn project_3d_ca_coords_onto_centroid(
+    p3d: &PrecomputedCluster3d,
+    centroid_residues: &[Residue],
+) -> Option<Vec<Option<[f32; 3]>>> {
+    project_raw_chain_ca_coords_onto_centroid(
+        p3d.active_3d_residues(),
+        &p3d.atoms0,
+        centroid_residues,
+    )
+}
+
+/// Returns `true` iff `p3d` satisfies the exact frozen `pvault-query` 3D contact-gating admission
+/// predicate on `centroid_residues` (`>= 12.min(L)` aligned $C_\alpha$ pairs AND non-empty
+/// `HoistedColumn3dContacts::from_ca_coords` neighbors; `INV-F2-CONTACT3D-PROVENANCE-3`).
+#[must_use]
+pub(crate) fn construct_template_supports_contact3d_gating(
+    p3d: &PrecomputedCluster3d,
+    centroid_residues: &[Residue],
+) -> bool {
+    let Some(ca_coords) = project_3d_ca_coords_onto_centroid(p3d, centroid_residues) else {
+        return false;
+    };
+    !HoistedColumn3dContacts::from_ca_coords(&ca_coords, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A)
+        .neighbors
+        .is_empty()
+}
+
+fn annotate_coupling_3d_distances_local(
+    report: &mut ColumnEpistasisReport,
+    ca_coords: &[Option<[f32; 3]>],
+) {
+    let frame = report.coordinate_frame;
+    for c in &mut report.top_couplings {
+        let Some((ci0, cj0)) = c
+            .col_i
+            .as_centroid_col0(frame)
+            .zip(c.col_j.as_centroid_col0(frame))
+        else {
+            continue;
+        };
+        if let (Some(Some(ai)), Some(Some(aj))) =
+            (ca_coords.get(ci0.as_usize()), ca_coords.get(cj0.as_usize()))
+        {
+            let dx = ai[0] - aj[0];
+            let dy = ai[1] - aj[1];
+            let dz = ai[2] - aj[2];
+            let dist = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
+            c.distance_angstroms = Some((dist * 100.0).round() / 100.0);
         }
     }
 }

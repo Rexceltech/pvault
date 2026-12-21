@@ -318,6 +318,23 @@ fn hash_vep_model_proof(proof: &Pvvep08WeightsProof) -> (u64, u64) {
     h.finish()
 }
 
+/// Closed 1-byte MSA pooling scope passed into [`PvvepMsaStageCtx`] and [`LandscapeCacheKey`]
+/// (`INV-F2-EXPLICIT-CLUSTER-PIN-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum MsaPoolScope {
+    /// Strictly single-cluster MSA restricted to the explicitly pinned `ClusterId`
+    /// (`max_clusters = 1`, cluster-scoped `RoaringBitmap`, `Pass1Only`, `NativeLengthBoundsOnly`,
+    /// zero `env_vaults`).
+    PinnedSingleCluster = 1,
+    /// Default 5-shell multi-cluster `PVVEP08` pooling matching `EvoTower` training distribution.
+    #[default]
+    MultiClusterPooled = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MsaPoolScope>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MsaPoolScope>>() == 1);
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct LandscapeCacheKey {
     ref_len: u32,
@@ -327,6 +344,7 @@ struct LandscapeCacheKey {
     ref_hash_hi: u64,
     p3d_key: Option<AtomReliabilityCacheKey>,
     cluster_id_tag: u64,
+    pool_scope: MsaPoolScope,
     allow_msa: bool,
     allow_3d: bool,
     model_hash_lo: u64,
@@ -359,12 +377,46 @@ impl LandscapeCacheKey {
                 .p3d
                 .map(|p| AtomReliabilityCacheKey::from_p3d(p, has_p3d_reader)),
             cluster_id_tag: cluster_id.map_or(0, |c| u64::from(c.get()) + 1),
+            pool_scope: req
+                .msa_ctx
+                .map_or(MsaPoolScope::MultiClusterPooled, |c| c.pool_scope),
             allow_msa: req.allow_msa,
             allow_3d: req.allow_3d,
             model_hash_lo,
             model_hash_hi,
         }
     }
+}
+
+struct DualTowerWindowSpec<'a> {
+    ref_residues: &'a [Residue],
+    crop_start: usize,
+    orig_len: usize,
+    staged_pool: Option<&'a StagedSequencePool<'a>>,
+    pool_scope: MsaPoolScope,
+}
+
+fn resolve_landscape_evo_provenance(
+    run_evo: bool,
+    seq_len: usize,
+    evo_bundle_opt: Option<&pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle>,
+    staged_pool: Option<&StagedSequencePool<'_>>,
+    pool_scope: MsaPoolScope,
+) -> (f32, Vec<bool>, crate::dto::MsaSourceKind) {
+    if !run_evo {
+        return (1.0, Vec::new(), crate::dto::MsaSourceKind::None);
+    }
+    let neff = evo_bundle_opt.map_or(1.0, |b| b.n_eff_full.max(1.0));
+    let msa_col_covered =
+        evo_bundle_opt.map_or_else(|| vec![false; seq_len], |b| b.has_msa_col.clone());
+    let msa_source = if pool_scope == MsaPoolScope::PinnedSingleCluster {
+        crate::dto::MsaSourceKind::PinnedCluster
+    } else if staged_pool.is_some_and(|p| p.pooled_cluster_count() > 1) {
+        crate::dto::MsaSourceKind::PooledMultiCluster
+    } else {
+        crate::dto::MsaSourceKind::SingleCluster
+    };
+    (neff, msa_col_covered, msa_source)
 }
 
 /// Reusable single-pass neural `PVVEP08` mutational landscape for one parent protein
@@ -386,6 +438,7 @@ pub(crate) struct PvvepProteinLandscape {
     pub(crate) fitness_source: FitnessSource,
     pub(crate) vep_model_label: String,
     pub(crate) neff: f32,
+    pub(crate) msa_source: crate::dto::MsaSourceKind,
 }
 
 /// Safety-adjusted substitution scoring result produced from a [`PvvepProteinLandscape`].
@@ -736,9 +789,31 @@ pub(crate) struct PvvepMsaStageCtx<'a, S: VaultStorage> {
     pub(crate) pinned_seq_id: Option<SeqId>,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
+    pub(crate) pool_scope: MsaPoolScope,
 }
 
 impl<'a, S: VaultStorage> PvvepMsaStageCtx<'a, S> {
+    /// Builds a `RoaringBitmap` strictly restricted to `primary_cid`'s `seq_id_range()` intersected
+    /// with any caller `filtered_seqs` / `universe_mask`, failing closed to `None` when the cluster
+    /// is missing or the intersection is empty (`INV-F2-EXPLICIT-CLUSTER-PIN-1`).
+    #[must_use]
+    pub(crate) fn build_pinned_cluster_bitmap(
+        reader: &VaultReader<S>,
+        primary_cid: ClusterId,
+        filtered_seqs: Option<&roaring::RoaringBitmap>,
+    ) -> Option<roaring::RoaringBitmap> {
+        let meta = reader.index_view().cluster_meta(primary_cid)?;
+        let range = meta.seq_id_range();
+        if range.is_empty() {
+            return None;
+        }
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert_range(range);
+        if let Some(mask) = filtered_seqs {
+            bm &= mask;
+        }
+        (!bm.is_empty()).then_some(bm)
+    }
     /// Intersects optional user `WHERE` `candidate_seqs` with the service's tenant/tier
     /// `universe_mask()` with zero cloning in the common single-mask or unmasked cases.
     #[inline]
@@ -1025,6 +1100,18 @@ impl ChainVepCache {
         rel
     }
 
+    /// Returns `(msa_neff, msa_source)` from the most recently built [`PvvepProteinLandscape`]
+    /// in this chain cache (`msa_neff` is strictly `None` when `!landscape.has_evo()`,
+    /// `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+    #[must_use]
+    pub(crate) fn last_landscape_msa_provenance(
+        &self,
+    ) -> Option<(Option<f32>, crate::dto::MsaSourceKind)> {
+        self.landscapes
+            .last()
+            .map(|(_, l)| (l.has_evo().then_some(l.neff), l.msa_source))
+    }
+
     /// Computes or returns the cached single-pass [`PvvepProteinLandscape`] for `req.ref_residues`
     /// (`INV-VEP-LANDSCAPE-REUSE-1`, `INV-VEP-NO-DUP-SEARCH-1`), enforcing the `<= 2` slot cap.
     pub(crate) fn get_or_build_landscape<S: VaultStorage>(
@@ -1167,13 +1254,46 @@ impl ChainVepCache {
         } else {
             self.prepare_landscape_inputs(req, ref_residues)
         };
-        let params_opt = (req.allow_msa && req.model.has_evo())
+        let pool_scope = req
+            .msa_ctx
+            .map_or(MsaPoolScope::MultiClusterPooled, |c| c.pool_scope);
+        let pinned_cluster_bm = (req.allow_msa && req.model.has_evo())
             .then_some(req.msa_ctx)
             .flatten()
-            .map(|msa_ctx| {
-                (
-                    msa_ctx,
-                    PooledEpistasisParams {
+            .filter(|ctx| ctx.pool_scope == MsaPoolScope::PinnedSingleCluster)
+            .and_then(|ctx| {
+                let cid = ctx.primary_cluster_id?;
+                PvvepMsaStageCtx::build_pinned_cluster_bitmap(
+                    ctx.reader,
+                    cid,
+                    ctx.filtered_seqs.as_deref(),
+                )
+            });
+        let mut pooled_env_refs: Vec<&VaultReader<S>> = Vec::new();
+        let staged_params_and_ctx = (req.allow_msa && req.model.has_evo())
+            .then_some(req.msa_ctx)
+            .flatten()
+            .and_then(|msa_ctx| match msa_ctx.pool_scope {
+                MsaPoolScope::PinnedSingleCluster => {
+                    let cid = msa_ctx.primary_cluster_id?;
+                    let bm = pinned_cluster_bm.as_ref()?;
+                    let params = PooledEpistasisParams {
+                        primary_cluster_id: Some(cid),
+                        filtered_seqs: Some(bm),
+                        pinned_seq_id: msa_ctx.pinned_seq_id,
+                        max_clusters: 1,
+                        max_seqs_per_cluster: MAX_VEP_V4_POOL_ROWS - 1,
+                        potts_policy: PottsSolvePolicy::Skip,
+                        pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
+                        excised_host_policy: ExcisedHostSearchPolicy::NativeLengthBoundsOnly,
+                        precomputed_primary_hits: None,
+                        ..PooledEpistasisParams::default()
+                    };
+                    Some((msa_ctx.reader, params))
+                }
+                MsaPoolScope::MultiClusterPooled => {
+                    pooled_env_refs.extend(msa_ctx.env_vaults.iter().map(Arc::as_ref));
+                    let params = PooledEpistasisParams {
                         primary_cluster_id: msa_ctx.primary_cluster_id,
                         filtered_seqs: msa_ctx.filtered_seqs.as_deref(),
                         pinned_seq_id: msa_ctx.pinned_seq_id,
@@ -1183,15 +1303,14 @@ impl ChainVepCache {
                         excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
                         precomputed_primary_hits: msa_ctx.precomputed_primary_hits,
                         ..PooledEpistasisParams::default()
-                    },
-                )
+                    };
+                    Some((msa_ctx.reader, params))
+                }
             });
-        let staged_pool = params_opt.as_ref().and_then(|(msa_ctx, params)| {
-            let env_refs: Vec<&VaultReader<S>> =
-                msa_ctx.env_vaults.iter().map(Arc::as_ref).collect();
+        let staged_pool = staged_params_and_ctx.as_ref().and_then(|(reader, params)| {
             stage_pooled_sequence_msa_with_env_vaults(
-                msa_ctx.reader,
-                &env_refs,
+                reader,
+                &pooled_env_refs,
                 ref_residues,
                 params,
             )
@@ -1204,10 +1323,13 @@ impl ChainVepCache {
         };
         self.build_dual_tower_landscape(
             &view,
-            ref_residues,
-            req.crop_start,
-            orig_len,
-            staged_pool.as_ref(),
+            &DualTowerWindowSpec {
+                ref_residues,
+                crop_start: req.crop_start,
+                orig_len,
+                staged_pool: staged_pool.as_ref(),
+                pool_scope,
+            },
             prep,
         )
     }
@@ -1279,12 +1401,16 @@ impl ChainVepCache {
     fn build_dual_tower_landscape(
         &mut self,
         v8_view: &Pvvep08WeightsView<'_>,
-        ref_residues: &[Residue],
-        crop_start: usize,
-        orig_len: usize,
-        staged_pool: Option<&StagedSequencePool<'_>>,
+        spec: &DualTowerWindowSpec<'_>,
         prep: PreparedLandscapeInputs,
     ) -> Option<PvvepProteinLandscape> {
+        let &DualTowerWindowSpec {
+            ref_residues,
+            crop_start,
+            orig_len,
+            staged_pool,
+            pool_scope,
+        } = spec;
         let l = ref_residues.len();
         let evo_bundle_opt = staged_pool.and_then(|pool| {
             // Pass `0.0_f32` so `PVVEP08` receives strictly WT-free tracks (`tier_scalars`
@@ -1343,20 +1469,13 @@ impl ChainVepCache {
             } else {
                 (None, 0, 0)
             };
-        let neff = if run_evo {
-            evo_bundle_opt
-                .as_ref()
-                .map_or(1.0, |b| b.n_eff_full.max(1.0))
-        } else {
-            1.0
-        };
-        let msa_col_covered = if run_evo {
-            evo_bundle_opt
-                .as_ref()
-                .map_or_else(|| vec![false; l], |b| b.has_msa_col.clone())
-        } else {
-            Vec::new()
-        };
+        let (neff, msa_col_covered, msa_source) = resolve_landscape_evo_provenance(
+            run_evo,
+            l,
+            evo_bundle_opt.as_ref(),
+            staged_pool,
+            pool_scope,
+        );
         Some(PvvepProteinLandscape {
             ref_residues: ref_residues.to_vec(),
             wt_aa: prep.wt_aa,
@@ -1374,6 +1493,7 @@ impl ChainVepCache {
             fitness_source,
             vep_model_label: "PVVEP08".to_owned(),
             neff,
+            msa_source,
         })
     }
 }
@@ -3150,7 +3270,7 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
     let meta = BatchLeaderboardMeta {
         ranking_mode: BatchRankingMode::ParentAnchored,
         fitness_source: landscape.fitness_source,
-        msa_neff: Some(landscape.neff),
+        msa_neff: landscape.has_evo().then_some(landscape.neff),
         vep_model: Some(landscape.vep_model_label.clone()),
         multi_mutant_mode,
         epistemic_note: BatchLeaderboardMeta::build_epistemic_note(

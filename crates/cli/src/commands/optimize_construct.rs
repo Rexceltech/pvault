@@ -180,10 +180,17 @@ fn format_optimize_table(report: &ConstructOptimizeResponseDto) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Target: {} ({} aa) | Regime: {:?} | Model: {} | Strategy: {} | Budget: {}..={} | Seed: {} | Locked: {}/{} (auto_lock={}) | Unit: {}",
+        "Target: {} ({} aa) | Regime: {:?} | MSA: {} (msa_neff={}, cluster_neff={}) | Model: {} | Strategy: {} | Budget: {}..={} | Seed: {} | Locked: {}/{} (auto_lock={}) | Unit: {}",
         report.target_label,
         report.seq_len,
         report.regime,
+        report.msa_source.as_str(),
+        report
+            .msa_neff
+            .map_or_else(|| "-".to_owned(), |n| format!("{n:.1}")),
+        report
+            .cluster_neff
+            .map_or_else(|| "-".to_owned(), |n| format!("{n:.1}")),
         report.vep_model_label,
         report.strategy.as_str(),
         report.min_mutations,

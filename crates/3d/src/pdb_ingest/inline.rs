@@ -123,6 +123,7 @@ pub enum InlineProvenanceKind {
 #[derive(Default)]
 struct InlineHeaderSignals {
     predicted: Option<StructureSource>,
+    alphafold_db_hint: bool,
     experimental: bool,
     uncalibrated_design: bool,
 }
@@ -183,11 +184,14 @@ fn inspect_header_line(
     // 1. Calibrated pLDDT predictor markers
     if contains_ascii_ci(trimmed, "ALPHAFOLD 3") || contains_ascii_ci(trimmed, "ALPHAFOLD3") {
         sig.predicted = Some(StructureSource::AlphaFold3);
-    } else if contains_ascii_ci(trimmed, "ALPHAFOLD")
-        || contains_ascii_ci(trimmed, "COLABFOLD")
+    } else if contains_ascii_ci(trimmed, "ALPHAFOLDDB")
         || contains_ascii_ci(trimmed, "AFDB")
+        || contains_ascii_ci(trimmed, "ALPHAFOLD MONOMER")
     {
-        sig.predicted.get_or_insert(StructureSource::AfdbSwissProt);
+        sig.alphafold_db_hint = true;
+        sig.predicted.get_or_insert(StructureSource::Custom);
+    } else if contains_ascii_ci(trimmed, "ALPHAFOLD") || contains_ascii_ci(trimmed, "COLABFOLD") {
+        sig.predicted.get_or_insert(StructureSource::Custom);
     } else if contains_ascii_ci(trimmed, "BOLTZ") || contains_ascii_ci(trimmed, "OPENFOLD") {
         sig.predicted.get_or_insert(StructureSource::BoltzOpenFold);
     } else if contains_ascii_ci(trimmed, "ESMFOLD") {
@@ -283,6 +287,23 @@ fn is_continuous_fractional_confidence_track(raw_b_factors: &[f32]) -> bool {
     interior_count >= 3
 }
 
+fn resolve_inline_predicted_source(
+    signals: &InlineHeaderSignals,
+    chain: &ParsedStructureChain,
+) -> StructureSource {
+    if signals.predicted == Some(StructureSource::Custom)
+        && signals.alphafold_db_hint
+        && let Some(uniprot_acc) =
+            pvault_core::types::extract_canonical_uniprot_stem(&chain.primary_accession)
+    {
+        return super::entity_meta::classify_afdb_structure_source(
+            Some(uniprot_acc),
+            chain.secondary_entry_code.as_deref(),
+        );
+    }
+    signals.predicted.unwrap_or(StructureSource::Custom)
+}
+
 fn classify_inline_chain_provenance(
     signals: &InlineHeaderSignals,
     chain: &ParsedStructureChain,
@@ -292,12 +313,14 @@ fn classify_inline_chain_provenance(
         return InlineProvenanceKind::CalibratedPredicted(chain.source);
     }
     if model.global_plddt_override.is_some() {
-        return InlineProvenanceKind::CalibratedPredicted(
-            signals.predicted.unwrap_or(StructureSource::Custom),
-        );
+        return InlineProvenanceKind::CalibratedPredicted(resolve_inline_predicted_source(
+            signals, chain,
+        ));
     }
-    if let Some(pred_src) = signals.predicted {
-        return InlineProvenanceKind::CalibratedPredicted(pred_src);
+    if signals.predicted.is_some() {
+        return InlineProvenanceKind::CalibratedPredicted(resolve_inline_predicted_source(
+            signals, chain,
+        ));
     }
     if signals.uncalibrated_design {
         return InlineProvenanceKind::UnannotatedCustom;
@@ -730,15 +753,59 @@ mod tests {
     fn modality_pure_provenance_separates_predicted_experimental_and_unannotated() {
         let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAP";
 
-        // 1. AlphaFold explicit provenance -> AlphaFoldDb + PredictedPlddt
+        // 1a. Generic uploaded AlphaFold2/ColabFold model (no AFDB accession) -> Custom + PredictedPlddt
         let af_pdb = render_synthetic_pdb(
             "TITLE     ALPHAFOLD MONOMER PREDICTION\n",
             &[('A', seq, vec![91.0; seq.len()])],
         );
         let af = parse_inline_structure_chains(&af_pdb, Some("af_model.pdb")).expect("af");
-        assert_eq!(af.chains[0].source, StructureSource::AfdbSwissProt);
+        assert_eq!(af.chains[0].source, StructureSource::Custom);
+        assert_eq!(
+            af.chains[0].provenance,
+            InlineProvenanceKind::CalibratedPredicted(StructureSource::Custom)
+        );
         assert_eq!(af.chains[0].mean_plddt, Some(91));
         assert_eq!(af.chains[0].mean_b_factor, None);
+
+        // 1b. Staged AFDB Swiss-Prot model -> AfdbSwissProt + PredictedPlddt
+        let af_sp = parse_inline_structure_chains(&af_pdb, Some("AF-P0A6F5-F1-model_v4.pdb"))
+            .expect("af_sp");
+        assert_eq!(af_sp.chains[0].source, StructureSource::AfdbSwissProt);
+        assert_eq!(af_sp.chains[0].mean_plddt, Some(91));
+
+        // 1c. Staged AFDB TrEMBL 10-char model -> AfdbProteome (never mislabeled afdb_swissprot)
+        let af_tr = parse_inline_structure_chains(&af_pdb, Some("AF-A0A1H8T0G2-F1-model_v4.pdb"))
+            .expect("af_tr");
+        assert_eq!(af_tr.chains[0].source, StructureSource::AfdbProteome);
+        assert_eq!(af_tr.chains[0].mean_plddt, Some(91));
+
+        // 1d. Staged AFDB TrEMBL 6-char entry with `<acc>_<species>` db_code -> AfdbProteome
+        let af_tr6_cif = "data_AF-Q12345-F1\n\
+             _entry.id AF-Q12345-F1\n\
+             _database_2.database_id AlphaFoldDB\n\
+             _ma_target_ref_db_details.db_accession Q12345\n\
+             _ma_target_ref_db_details.db_code Q12345_9CAUD\n\
+             loop_\n\
+             _atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n\
+             _atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n\
+             _atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+             _atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n\
+             ATOM 1 N N MET A 1 0.000 0.000 0.000 92.00 1\n\
+             ATOM 2 C CA MET A 1 1.458 0.000 0.000 92.00 1\n\
+             ATOM 3 C C MET A 1 2.009 1.420 0.000 92.00 1\n\
+             ATOM 4 O O MET A 1 1.251 2.390 0.000 92.00 1\n\
+             ATOM 5 N N ALA A 2 3.320 1.540 0.000 93.00 1\n\
+             ATOM 6 C CA ALA A 2 3.970 2.840 0.000 93.00 1\n\
+             ATOM 7 C C ALA A 2 5.480 2.750 0.000 93.00 1\n\
+             ATOM 8 O O ALA A 2 6.050 1.660 0.000 93.00 1\n\
+             ATOM 9 N N SER A 3 6.100 3.920 0.000 94.00 1\n\
+             ATOM 10 C CA SER A 3 7.550 4.020 0.000 94.00 1\n\
+             ATOM 11 C C SER A 3 8.100 5.440 0.000 94.00 1\n\
+             ATOM 12 O O SER A 3 7.350 6.410 0.000 94.00 1\n";
+        let af_tr6 = parse_inline_structure_chains(af_tr6_cif, Some("AF-Q12345-F1-model_v4.cif"))
+            .expect("af_tr6");
+        assert_eq!(af_tr6.chains[0].source, StructureSource::AfdbProteome);
+        assert_eq!(af_tr6.chains[0].mean_plddt, Some(93));
 
         // 2. ESMFold explicit provenance -> EsmAtlas + PredictedPlddt
         let esm_pdb = render_synthetic_pdb(

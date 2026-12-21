@@ -295,7 +295,7 @@ impl ChainCofactorAuditState {
 
     #[inline]
     #[must_use]
-    const fn skipped_reason(self) -> Option<&'static str> {
+    pub(crate) const fn skipped_reason(self) -> Option<&'static str> {
         match self {
             Self::Annotated | Self::ExcisedActiveSiteConflict | Self::LigandContactDisrupted => {
                 None
@@ -307,7 +307,7 @@ impl ChainCofactorAuditState {
                 "Experimental high-resolution apo crystal template (<= 3.00 Å) observed 0 BioLiP2-filtered biological cofactors or vetted metals and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",
             ),
             Self::UnverifiedOrPredicted => Some(
-                "No experimental holo PDB template (AFDB/predicted or no 3D structure) and no sequence/Pfam cofactor motif detected; cofactor and metal requirements were not evaluated.",
+                "No experimental holo-3D ligand or prosthetic metal/redox motif detected (AFDB/predicted or no 3D structure); transient NTP/Mg2+ or catalytic cofactor sites (e.g., Walker-A / nucleases) require an experimental holo structure to evaluate.",
             ),
         }
     }

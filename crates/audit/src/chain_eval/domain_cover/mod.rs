@@ -43,10 +43,13 @@ pub(super) use self::parent_scope::{
     apply_parent_domain_scope_to_summary, resolve_explicit_parent_fitness_scope,
 };
 
-pub(crate) use self::stage2_eval::CachedDomainEvoEntry;
 #[cfg(test)]
 pub(crate) use self::stage2_eval::MultiDomainFitnessAccumulator;
 pub(super) use self::stage2_eval::is_exact_wt_zero_point;
+pub(crate) use self::stage2_eval::{
+    CachedDomainEvoEntry, construct_template_supports_contact3d_gating,
+    project_raw_chain_ca_coords_onto_centroid,
+};
 #[cfg(test)]
 pub(crate) use self::stage2_eval::{
     CachedDomainTableEntry, DomainTableCacheRequest, HoistedStage4HandoffRole,

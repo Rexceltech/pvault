@@ -55,9 +55,10 @@ pub use dto::{
     CofactorProvenance, ComplexViabilityReportDto, ConstructAuditDefaults, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
     CovalentComplexBufferComponentDto, DiagnosticActionKind, DnaEmitMode, DomainCoverageTier,
-    EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier, MAX_FINDING_SPANS,
-    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
-    Structure3dCoverageTier, TmOrientation, VaultLabel, opt_structure_source_wire,
+    EpistasisContactSource, EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier,
+    MAX_FINDING_SPANS, MsaSourceKind, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
+    SharedPdbAssemblyDto, SkippedCheckDto, Structure3dCoverageTier, TmOrientation, VaultLabel,
+    opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -2065,6 +2066,37 @@ pub(crate) struct ChainNoveltyReconcileState {
     pub(crate) withheld_optimistic_sp: Option<WithheldOptimisticSpReconcile>,
 }
 
+/// Decoupled truncated-Pfam label separating severe `< 50%` severed-fragment novelty suppression
+/// from `50%..79%` severe-truncation display labels (`INV-F1-SEVERED-PFAM-LABEL-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TruncatedPfamLabel {
+    /// `< 50%` of `max(family_p50_aa, canon_len_aa)`: drives BOTH `TRUNCATED_GLOBULAR_DOMAIN`
+    /// display and `NovelMonomer` suppression in `multimer/complex_novelty.rs`.
+    SevereBelowHalf(String),
+    /// `>= 50%` while `is_severe_globular_truncation()` holds: drives `TRUNCATED_GLOBULAR_DOMAIN`
+    /// display label only without emitting a false `"< 50%"` novelty suppression.
+    SevereAboveHalf(String),
+}
+
+impl TruncatedPfamLabel {
+    #[inline]
+    #[must_use]
+    pub(crate) fn display_label(&self) -> &str {
+        match self {
+            Self::SevereBelowHalf(s) | Self::SevereAboveHalf(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn below_half_label(&self) -> Option<&str> {
+        match self {
+            Self::SevereBelowHalf(s) => Some(s.as_str()),
+            Self::SevereAboveHalf(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ChainEvaluatedSummary {
     pub(crate) chain_id: u32,
@@ -2078,7 +2110,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) severe_globular_truncation: SevereGlobularTruncationSummary,
     pub(crate) has_excised_active_site_or_disulfide: bool,
     pub(crate) novelty_reconcile: ChainNoveltyReconcileState,
-    pub(crate) severed_pfam_domain_label: Option<String>,
+    pub(crate) truncated_pfam_label: Option<TruncatedPfamLabel>,
     pub(crate) composite_pdb_domain_count: u8,
     pub(crate) composite_pdb_coverage_pct: u8,
     pub(crate) compartment_hints: Vec<String>,
@@ -2131,7 +2163,7 @@ impl ChainEvaluatedSummary {
             severe_globular_truncation: self.severe_globular_truncation,
             has_excised_active_site_or_disulfide: self.has_excised_active_site_or_disulfide,
             novelty_reconcile: self.novelty_reconcile,
-            severed_pfam_domain_label: self.severed_pfam_domain_label.clone(),
+            truncated_pfam_label: self.truncated_pfam_label.clone(),
             composite_pdb_domain_count: self.composite_pdb_domain_count,
             composite_pdb_coverage_pct: self.composite_pdb_coverage_pct,
             compartment_hints: self.compartment_hints.clone(),
@@ -2162,7 +2194,7 @@ impl ChainEvaluatedSummary {
             severe_globular_truncation: SevereGlobularTruncationSummary::None,
             has_excised_active_site_or_disulfide: false,
             novelty_reconcile: ChainNoveltyReconcileState::default(),
-            severed_pfam_domain_label: None,
+            truncated_pfam_label: None,
             composite_pdb_domain_count: 0,
             composite_pdb_coverage_pct: 0,
             compartment_hints: Vec::new(),
@@ -3461,6 +3493,15 @@ fn assemble_and_finalize_audit_report(
         let (_, dna_obs, _) = partition_check_emissions(post_dna_sink.into_emissions());
         observations.extend(dna_obs);
     }
+    let mut chains = parts.chains;
+    if let Some(primary_chain) = chains.first_mut()
+        && batch_dms.stage4_msa_source.is_some()
+    {
+        primary_chain.msa_neff = batch_dms.stage4_msa_neff;
+        if primary_chain.msa_source != Some(MsaSourceKind::PinnedCluster) {
+            primary_chain.msa_source = batch_dms.stage4_msa_source;
+        }
+    }
     let mut report = ConstructAuditReportDto {
         vault: query.vault_name.map(str::to_owned),
         evidence_coverage: EvidenceCoverageDto::default(),
@@ -3481,7 +3522,7 @@ fn assemble_and_finalize_audit_report(
         conflicts,
         observations,
         skipped,
-        chains: parts.chains,
+        chains,
         batch_leaderboard_meta: batch_dms.batch_leaderboard_meta,
         batch_leaderboard: batch_dms.batch_leaderboard,
         dms_window: batch_dms.dms_window,

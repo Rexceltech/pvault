@@ -2387,6 +2387,8 @@ fn project_chain_for_detail(
             chain.construct_fitness = None;
             chain.surface_audit = None;
             chain.epistasis_gating_mode = None;
+            chain.epistasis_contact_source = None;
+            chain.epistasis_contact_template = None;
             chain.epistasis = None;
         }
     }

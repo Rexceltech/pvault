@@ -637,7 +637,7 @@ fn ensure_template_caveat_skips(
                     let msg = if has_cofactors {
                         "Resolved 3D template is an apo predicted model (no crystallographic holo ligands); cofactor audit is partial (1D/geometry annotations unverified in experimental holo 3D)."
                     } else {
-                        "Resolved 3D template is an apo predicted model with no detected cofactor motifs; experimental holo cofactor check skipped."
+                        "Resolved 3D template is an apo predicted model with no experimental holo-3D ligand or prosthetic metal/redox motif detected; transient NTP/Mg2+ or catalytic cofactor sites (e.g., Walker-A / nucleases) require an experimental holo structure to evaluate."
                     };
                     skipped.push(SkippedCheckDto::for_complex(
                         AuditSkippedCode::CofactorCheckSkipped,

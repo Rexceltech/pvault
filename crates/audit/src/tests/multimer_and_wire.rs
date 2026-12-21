@@ -5396,7 +5396,7 @@ fn make_req5_summary(
         severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
         novelty_reconcile: crate::ChainNoveltyReconcileState::default(),
-        severed_pfam_domain_label: None,
+        truncated_pfam_label: None,
         composite_pdb_domain_count: 0,
         composite_pdb_coverage_pct: 0,
         compartment_hints: Vec::new(),

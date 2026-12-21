@@ -1187,6 +1187,9 @@ impl PdomBoundsPresence {
 pub(crate) struct PdomCompletenessContext {
     pub(crate) completeness: DomainCompleteness,
     pub(crate) bounds_presence: PdomBoundsPresence,
+    /// Exact missing residues vs the protein's own canonical `.pdom` span (`canon_len - mapped`),
+    /// `None` when no `.pdom` truncation fired (`INV-F1-INTACT-AFDB-PDOM-GUARD-3`).
+    pub(crate) missing_vs_canon_aa: Option<u16>,
 }
 
 /// Input for Stage 3.3 unified `0..=N` factual 3D surface, holo-cofactor & cysteine redox evaluation
@@ -1534,6 +1537,7 @@ pub(crate) struct UnifiedWindowEvalShared<'a> {
     pub(crate) full_membrane_tm_mask: &'a [bool],
     pub(crate) labeled_domains: &'a [crate::linkers_orthologs::LabeledDomainSpan],
     pub(crate) pdom_bounds: PdomBoundsPresence,
+    pub(crate) pdom_missing_vs_canon_aa: Option<u16>,
     pub(crate) is_composite_windows: bool,
     pub(crate) is_parent_anchored: bool,
     pub(crate) explicit_parent_residues: Option<&'a [Residue]>,
@@ -2504,6 +2508,135 @@ pub(crate) fn reconcile_window_domain_completeness(
     }
 }
 
+/// Closed 1-byte verdict for exempting `TruncatedPdom` on an intact full-length curated AFDB
+/// shorter-subfamily fold (`INV-F1-INTACT-AFDB-PDOM-GUARD-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum IntactAfdbPdomExemptionVerdict {
+    NotEligible = 1,
+    ExemptIntactFullLengthPredicted = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<IntactAfdbPdomExemptionVerdict>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IntactAfdbPdomExemptionVerdict>>() == 1);
+
+const INTACT_AFDB_EXEMPT_MIN_PLDDT: u8 = 70;
+const INTACT_AFDB_EXEMPT_MIN_COV_PCT: usize = 90;
+const INTACT_AFDB_EXEMPT_MIN_ID_PCT: u8 = 85;
+const INTACT_AFDB_EXEMPT_MIN_P50_RETENTION_PCT: usize = 50;
+const INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA: usize = 15;
+
+struct IntactAfdbPdomExemptionInput<'a> {
+    p3d: &'a PrecomputedCluster3d,
+    modality: Domain3dModality,
+    proj: &'a AtomConstructProjection,
+    proj_cov: crate::projection::ProjectedIdentityCoverage,
+    win_slice: &'a [Residue],
+    is_composite_windows: bool,
+    pdom_missing_vs_canon_aa: Option<u16>,
+    current_completeness: DomainCompleteness,
+    window_completeness: DomainCompleteness,
+}
+
+/// Evaluates all 8 quantitative criteria of `INV-F1-INTACT-AFDB-PDOM-GUARD-3` for exempting
+/// `TruncatedPdom` on an intact full-length curated AFDB shorter-subfamily protein (e.g., intact
+/// `355 aa` `PurZ` `A0A1H8T0G2` vs `PF00709` `p50 = 417 aa`), while strictly preserving genuine
+/// excised-domain, `< 50%` partial-ORF, low-pLDDT/non-globular, and ad-hoc predicted fragment
+/// truncation conflicts.
+fn evaluate_intact_curated_afdb_pdom_exemption(
+    inp: &IntactAfdbPdomExemptionInput<'_>,
+) -> IntactAfdbPdomExemptionVerdict {
+    let DomainCompleteness::TruncatedPdom {
+        mapped_aa,
+        family_p50_aa,
+        ..
+    } = inp.current_completeness
+    else {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    };
+    let p3d = inp.p3d;
+    let atoms_len = p3d.atoms0.len();
+    if inp.is_composite_windows
+        || inp.window_completeness.is_truncated()
+        || inp.win_slice.is_empty()
+        || atoms_len == 0
+        || family_p50_aa == 0
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if inp
+        .pdom_missing_vs_canon_aa
+        .is_none_or(|m| usize::from(m) >= INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA)
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if usize::from(mapped_aa).saturating_mul(100)
+        < usize::from(family_p50_aa).saturating_mul(INTACT_AFDB_EXEMPT_MIN_P50_RETENTION_PCT)
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if !matches!(
+        p3d.resolved_3d.structure_source,
+        Some(StructureSource::AfdbSwissProt | StructureSource::AfdbProteome)
+    ) {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if !matches!(
+        inp.modality,
+        Domain3dModality::PredictedApo {
+            fold: GlobularFoldAuthority::GlobularCompact
+        }
+    ) || p3d
+        .resolved_3d
+        .mean_plddt
+        .is_none_or(|q| q < INTACT_AFDB_EXEMPT_MIN_PLDDT)
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if p3d.resolved_3d.span.is_some_and(|s| s.start().get() > 0)
+        || p3d.resolved_3d.seqres_n_lead > 0
+        || p3d.resolved_3d.seqres_c_tail > 0
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    if inp.proj_cov.pct_id_1d < INTACT_AFDB_EXEMPT_MIN_ID_PCT
+        || inp.proj_cov.aligned_pairs.saturating_mul(100)
+            < inp
+                .win_slice
+                .len()
+                .saturating_mul(INTACT_AFDB_EXEMPT_MIN_COV_PCT)
+        || inp.proj_cov.aligned_pairs.saturating_mul(100)
+            < atoms_len.saturating_mul(INTACT_AFDB_EXEMPT_MIN_COV_PCT)
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    let mut first_pair: Option<(usize, usize)> = None;
+    let mut last_pair: Option<(usize, usize)> = None;
+    for q_idx in 0..inp.win_slice.len() {
+        if let Some(a_idx) = inp.proj.construct_to_atom_usize(q_idx)
+            && a_idx < atoms_len
+        {
+            if first_pair.is_none() {
+                first_pair = Some((q_idx, a_idx));
+            }
+            last_pair = Some((q_idx, a_idx));
+        }
+    }
+    let Some(((first_q, first_a), (last_q, last_a))) = first_pair.zip(last_pair) else {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    };
+    let q_c_overhang = inp.win_slice.len().saturating_sub(last_q.saturating_add(1));
+    let a_c_overhang = atoms_len.saturating_sub(last_a.saturating_add(1));
+    if first_q >= INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA
+        || first_a >= INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA
+        || q_c_overhang >= INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA
+        || a_c_overhang >= INTACT_AFDB_EXEMPT_MAX_OVERHANG_AA
+    {
+        return IntactAfdbPdomExemptionVerdict::NotEligible;
+    }
+    IntactAfdbPdomExemptionVerdict::ExemptIntactFullLengthPredicted
+}
+
 fn update_window_domain_completeness<S: VaultStorage>(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     dom: &AdmittedDomainTemplate<'_>,
@@ -2546,7 +2679,7 @@ fn update_window_domain_completeness<S: VaultStorage>(
         suppress_template_fallback,
     );
     if !shared.is_composite_windows
-        && evaluate_mature_experimental_pdb_pdom_exemption(
+        && (evaluate_mature_experimental_pdb_pdom_exemption(
             p3d_reader,
             p3d,
             &dom.proj,
@@ -2554,6 +2687,17 @@ fn update_window_domain_completeness<S: VaultStorage>(
             acc.domain_completeness,
             win_comp,
         ) == MaturePdbExemptionVerdict::ExemptPrecursorPfam
+            || evaluate_intact_curated_afdb_pdom_exemption(&IntactAfdbPdomExemptionInput {
+                p3d,
+                modality: dom.modality,
+                proj: &dom.proj,
+                proj_cov,
+                win_slice,
+                is_composite_windows: shared.is_composite_windows,
+                pdom_missing_vs_canon_aa: shared.pdom_missing_vs_canon_aa,
+                current_completeness: acc.domain_completeness,
+                window_completeness: win_comp,
+            }) == IntactAfdbPdomExemptionVerdict::ExemptIntactFullLengthPredicted)
     {
         acc.domain_completeness = DomainCompleteness::Complete;
     } else {
@@ -3402,6 +3546,7 @@ fn build_unified_window_eval_shared<'a>(
         full_membrane_tm_mask: &masks.membrane_tm,
         labeled_domains: inp.labeled_domains,
         pdom_bounds: inp.pdom.bounds_presence,
+        pdom_missing_vs_canon_aa: inp.pdom.missing_vs_canon_aa,
         is_composite_windows,
         is_parent_anchored: inp.explicit_parent_residues.is_some(),
         explicit_parent_residues: inp.explicit_parent_residues,

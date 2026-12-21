@@ -15,9 +15,10 @@ use crate::chain_eval::holo_propagate::{
 };
 use crate::chain_eval::is_catalytic_or_prosite_active_site_motif;
 use crate::chain_eval::pvvep::{
-    ChainVepCache, PreprojectedWindow3dInput, PvvepLandscapeRequest, PvvepMsaStageCtx,
-    PvvepProteinLandscape, build_mutant_backbone_atom_mask,
+    ChainVepCache, MsaPoolScope, PreprojectedWindow3dInput, PvvepLandscapeRequest,
+    PvvepMsaStageCtx, PvvepProteinLandscape, build_mutant_backbone_atom_mask,
 };
+use crate::dto::MsaSourceKind;
 use crate::parent_input::{
     ParentInputKind, parse_parent_staged_handle, select_inline_structure_parent_chains,
     select_staged_structure_parent_chains,
@@ -48,6 +49,7 @@ use pvault_query::dms_scoring::vep_features::{
     OwnedAnalyticalIndel3d, ResolvedGiantVep3d, ResolvedVepBackbone,
     build_resolved_vep_fragment_with_indel_3d, extract_aa_agnostic_cofactor_pocket,
 };
+use pvault_query::reader::VaultConservationExt;
 use pvault_query::reader::epistasis_pool::EpistasisPoolPass2Policy;
 use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::structure3d::{
@@ -396,6 +398,15 @@ pub struct VepLandscapeResponseDto {
     pub score_unit: String,
     pub sigma_fused_nats: f32,
     pub neff: f32,
+    /// Scoring MSA Ekeberg `Neff` actually consumed by `PVVEP08` `EvoTower` (`None` under 3D-only;
+    /// `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff: Option<f32>,
+    /// Single-cluster Ekeberg `Neff` of the matched vault cluster prior to multi-cluster pooling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff: Option<f32>,
+    /// Provenance of the evolutionary MSA used for `PVVEP08` scoring.
+    pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
     pub functional_lock_mask: Vec<u8>,
     pub functional_locks: Vec<FunctionalSiteLockEntryDto>,
@@ -598,6 +609,9 @@ pub struct VepLandscapeResult {
     pub full_seq_len: u32,
     pub regime: VepLandscapeRegime,
     pub neff: f32,
+    pub msa_neff: Option<f32>,
+    pub cluster_neff: Option<f32>,
+    pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
     pub fused: Box<Pvvep08FusedOutput>,
     pub gnm: GnmDynamicsSummary,
@@ -754,6 +768,9 @@ impl VepLandscapeResult {
             score_unit: VEP_SCORE_UNIT_CALIBRATED_NATS.to_owned(),
             sigma_fused_nats: f64_to_clean_f32(self.fused.sigma_fused_nats()),
             neff: clean_finite_f32(self.neff),
+            msa_neff: self.msa_neff.map(clean_finite_f32),
+            cluster_neff: self.cluster_neff.map(clean_finite_f32),
+            msa_source: self.msa_source,
             vep_model_label: self.vep_model_label.clone(),
             functional_lock_mask: self.functional_locks.per_residue_mask.clone(),
             functional_locks: self.functional_locks.locked_sites.clone(),
@@ -2010,15 +2027,88 @@ fn resolve_target_accession<S: VaultStorage>(
         && let Some(parent) = p3d_reader.resolve_canonical_parent_for_token(token)?
     {
         let p3d = load_precomputed_p3d_chain(p3d_reader, parent.chain_id).map(Arc::new);
+        let (primary_cluster_id, pinned_seq_id) =
+            resolve_target_cluster_for_sequence(ctx, &parent.residues);
         return Ok(ResolvedVepTarget {
             label: parent.accession,
             residues: parent.residues,
             p3d,
-            primary_cluster_id: None,
-            pinned_seq_id: None,
+            primary_cluster_id,
+            pinned_seq_id,
         });
     }
     anyhow::bail!("Could not resolve accession '{token}' in attached vault or .p3d structure store")
+}
+
+/// Resolves `(primary_cluster_id, pinned_seq_id)` for a sequence in the attached vault without
+/// overwriting any caller-provided `.p3d`, staged, or inline 3D template
+/// (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+fn resolve_target_cluster_for_sequence<S: VaultStorage>(
+    ctx: &VepDriverContext<'_, S>,
+    residues: &[Residue],
+) -> (Option<ClusterId>, Option<SeqId>) {
+    let Some(service) = ctx.service else {
+        return (None, None);
+    };
+    if residues.is_empty() {
+        return (None, None);
+    }
+    let reader = service.reader();
+    if let (Some(p3d), Some(join_idx)) = (service.structure_vault(), service.p3d_join_bitmaps()) {
+        let seq_hash = pvault_core::types::SeqHash64::compute(residues);
+        for p3d_cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::BySeqHash(seq_hash))
+        {
+            if let Some(sid) = join_idx.chain_to_seq_id.seq_id_for_chain(p3d_cid)
+                && service
+                    .universe_mask()
+                    .is_none_or(|m| m.contains(sid.get()))
+                && let Some(cid) = reader.index_view().cluster_id_for_seq(sid)
+            {
+                return (Some(cid), Some(sid));
+            }
+        }
+    }
+    let search_slice = if residues.len() > MAX_VEP_SEQ_LEN {
+        &residues[..MAX_VEP_SEQ_LEN]
+    } else {
+        residues
+    };
+    let query_str: String = search_slice.iter().map(|r| r.to_char()).collect();
+    let Some(limit_one) = std::num::NonZeroU32::new(1) else {
+        return (None, None);
+    };
+    let min_id = Percentage::new(20).unwrap_or(Percentage::ZERO);
+    let Ok(hits) = service.search_homologs(
+        &query_str,
+        min_id,
+        &MetadataFilterSpec::default(),
+        limit_one,
+    ) else {
+        return (None, None);
+    };
+    let Some(top) = hits.clusters.first() else {
+        return (None, None);
+    };
+    let cluster_id = ClusterId::new(top.cluster_id);
+    (cluster_id, None)
+}
+
+fn resolve_single_cluster_neff_for_driver<S: VaultStorage>(
+    ctx: &VepDriverContext<'_, S>,
+    primary_cluster_id: Option<ClusterId>,
+) -> Option<f32> {
+    let cid = primary_cluster_id?;
+    let svc = ctx.service?;
+    let reader = svc.reader();
+    let meta = reader.index_view().cluster_meta(cid)?;
+    if meta.member_count <= 1 {
+        return Some(1.0);
+    }
+    reader
+        .compute_filtered_column_profile(cid, svc.universe_mask())
+        .ok()
+        .map(|p| p.neff)
+        .filter(|n| n.is_finite())
 }
 
 fn resolve_target_p3d_and_cluster_for_sequence<S: VaultStorage>(
@@ -2029,34 +2119,15 @@ fn resolve_target_p3d_and_cluster_for_sequence<S: VaultStorage>(
     Option<ClusterId>,
     Option<SeqId>,
 ) {
+    let (cluster_id, pinned_seq_id) = resolve_target_cluster_for_sequence(ctx, residues);
     let Some(service) = ctx.service else {
-        return (None, None, None);
+        return (None, cluster_id, pinned_seq_id);
     };
-    let search_slice = if residues.len() > MAX_VEP_SEQ_LEN {
-        &residues[..MAX_VEP_SEQ_LEN]
-    } else {
-        residues
-    };
-    let query_str: String = search_slice.iter().map(|r| r.to_char()).collect();
-    let Some(limit_one) = std::num::NonZeroU32::new(1) else {
-        return (None, None, None);
-    };
-    let min_id = Percentage::new(20).unwrap_or(Percentage::ZERO);
-    let Ok(hits) = service.search_homologs(
-        &query_str,
-        min_id,
-        &MetadataFilterSpec::default(),
-        limit_one,
-    ) else {
-        return (None, None, None);
-    };
-    let Some(top) = hits.clusters.first() else {
-        return (None, None, None);
-    };
-    let cluster_id = ClusterId::new(top.cluster_id);
-    let rep_sid = cluster_id
-        .and_then(|cid| service.reader().index_view().cluster_meta(cid))
-        .and_then(|m| SeqId::new(m.first_seq_id));
+    let rep_sid = pinned_seq_id.or_else(|| {
+        cluster_id
+            .and_then(|cid| service.reader().index_view().cluster_meta(cid))
+            .and_then(|m| SeqId::new(m.first_seq_id))
+    });
     let p3d = rep_sid
         .and_then(|sid| service.resolve_p3d_chain_for_seq(sid))
         .and_then(|join| {
@@ -2065,7 +2136,7 @@ fn resolve_target_p3d_and_cluster_for_sequence<S: VaultStorage>(
                 .and_then(|r| load_precomputed_p3d_chain(r, join.chain_id))
         })
         .map(Arc::new);
-    (p3d, cluster_id, None)
+    (p3d, cluster_id, pinned_seq_id)
 }
 
 fn resolve_vep_target<S: VaultStorage>(
@@ -2117,12 +2188,14 @@ fn resolve_vep_target<S: VaultStorage>(
                 }
                 _ => None,
             };
+            let (primary_cluster_id, pinned_seq_id) =
+                resolve_target_cluster_for_sequence(ctx, &selected.residues);
             Ok(ResolvedVepTarget {
                 label: selected.label,
                 residues: selected.residues,
                 p3d,
-                primary_cluster_id: None,
-                pinned_seq_id: None,
+                primary_cluster_id,
+                pinned_seq_id,
             })
         }
         VepTargetInput::InlineStructure { text, chain } => {
@@ -2144,12 +2217,14 @@ fn resolve_vep_target<S: VaultStorage>(
                 }
                 _ => None,
             };
+            let (primary_cluster_id, pinned_seq_id) =
+                resolve_target_cluster_for_sequence(ctx, &selected.residues);
             Ok(ResolvedVepTarget {
                 label: selected.label,
                 residues: selected.residues,
                 p3d,
-                primary_cluster_id: None,
-                pinned_seq_id: None,
+                primary_cluster_id,
+                pinned_seq_id,
             })
         }
     }
@@ -3062,6 +3137,9 @@ impl VepLandscapeDriver {
         let site_cofactor_blind = (0..seq_len)
             .map(|i| landscape.is_site_cofactor_blind(i))
             .collect();
+        let cluster_neff = resolve_single_cluster_neff_for_driver(ctx, resolved.primary_cluster_id);
+        let msa_neff = landscape.has_evo().then_some(landscape.neff);
+        let msa_source = landscape.msa_source;
         Ok(VepLandscapeResult {
             target_label: resolved.label,
             wt_residues: landscape.ref_residues,
@@ -3070,6 +3148,9 @@ impl VepLandscapeDriver {
             full_seq_len,
             regime,
             neff: landscape.neff,
+            msa_neff,
+            cluster_neff,
+            msa_source,
             vep_model_label: landscape.vep_model_label,
             fused: landscape.fused,
             gnm,
@@ -3180,8 +3261,9 @@ fn build_window_landscape<S: VaultStorage>(
         pinned_seq_id: (ws == 0 && we == full_len)
             .then_some(resolved.pinned_seq_id)
             .flatten(),
-        pass2_policy: EpistasisPoolPass2Policy::AdaptiveShallow15,
+        pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
         precomputed_primary_hits: None,
+        pool_scope: MsaPoolScope::MultiClusterPooled,
     });
 
     let needs_giant_proj = full_3d_opt.is_some()

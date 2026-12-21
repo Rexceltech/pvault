@@ -3381,3 +3381,50 @@ ATOM      6  C   GLY A   2       5.500   2.700   0.000  1.00 15.00           C
     let c3 = parse_pdb_bytes(pdb_non_ascii.as_bytes(), Some("1utf.pdb")).expect("non-ascii");
     assert_eq!(c3[0].release_date, None);
 }
+
+#[test]
+fn lane_f_afdb_mmcif_and_pdb_trembl_vs_swissprot_classification() {
+    use pvault_core::types::StructureSource;
+
+    // 1. Swiss-Prot AFDB mmCIF (`AF-P0A6F5-F1`, `CH60_ECOLI`) -> AfdbSwissProt
+    let sp_cif = format!(
+        "data_AF-P0A6F5-F1\n\
+         _entry.id AF-P0A6F5-F1\n\
+         _database_2.database_id AlphaFoldDB\n\
+         _struct_ref.db_name UNP\n\
+         _struct_ref.pdbx_db_accession P0A6F5\n\
+         _struct_ref.db_code CH60_ECOLI\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let sp_chains =
+        parse_mmcif_bytes(sp_cif.as_bytes(), Some("AF-P0A6F5-F1-model_v4.cif")).expect("sp cif");
+    assert_eq!(sp_chains[0].source, StructureSource::AfdbSwissProt);
+
+    // 2. 10-char TrEMBL AFDB mmCIF (`AF-A0A1H8T0G2-F1`) -> AfdbProteome (NOT AfdbSwissProt!)
+    let tr10_cif = format!(
+        "data_AF-A0A1H8T0G2-F1\n\
+         _entry.id AF-A0A1H8T0G2-F1\n\
+         _database_2.database_id AlphaFoldDB\n\
+         _struct_ref.db_name UNP\n\
+         _struct_ref.pdbx_db_accession A0A1H8T0G2\n\
+         _struct_ref.db_code A0A1H8T0G2_9CAUD\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let tr10_chains = parse_mmcif_bytes(tr10_cif.as_bytes(), Some("AF-A0A1H8T0G2-F1-model_v4.cif"))
+        .expect("tr10 cif");
+    assert_eq!(tr10_chains[0].source, StructureSource::AfdbProteome);
+
+    // 3. 6-char TrEMBL AFDB mmCIF (`AF-Q12345-F1`, `db_code = Q12345_9CAUD`) -> AfdbProteome
+    let tr6_cif = format!(
+        "data_AF-Q12345-F1\n\
+         _entry.id AF-Q12345-F1\n\
+         _database_2.database_id AlphaFoldDB\n\
+         _struct_ref.db_name UNP\n\
+         _struct_ref.pdbx_db_accession Q12345\n\
+         _struct_ref.db_code Q12345_9CAUD\n\
+         {MINIMAL_MMCIF_ATOMS_2RES}"
+    );
+    let tr6_chains =
+        parse_mmcif_bytes(tr6_cif.as_bytes(), Some("AF-Q12345-F1-model_v4.cif")).expect("tr6 cif");
+    assert_eq!(tr6_chains[0].source, StructureSource::AfdbProteome);
+}

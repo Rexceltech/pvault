@@ -11,6 +11,7 @@ use crate::chain_eval::pvtopo::{
     PvTopoWtSpModalities, VaultPvTopoSpContext, detect_wt_sp_end_with_pvtopo_in_vault,
     detect_wt_sp_end_with_pvtopo_modalities, extract_standalone_afdb_3d_features,
 };
+use crate::dto::MsaSourceKind;
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::Domain3dModality;
 use crate::vep_landscape::{
@@ -19,7 +20,7 @@ use crate::vep_landscape::{
     VepLandscapeResult, VepTargetInput,
 };
 use pvault_3d::hse::{
-    HseSapInput, PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX, SurfaceSapProfile,
+    CysRedoxState, HseSapInput, PerResidue3dQuality, SAP_8A_PATCH_THRESHOLD, SurfaceSapProfile,
     compute_surface_sap_profile,
 };
 use pvault_core::biophysics::pvvep::{
@@ -30,7 +31,9 @@ use pvault_core::biophysics::{
     AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, ConstructCompartmentIntent, ExpressionHost,
     PROTEIN_SOL_LOW_THRESHOLD, is_in_ph74_isoelectric_zone, signal_peptide_cleavage_pos,
 };
-use pvault_core::epistasis::{build_tm_helix_mask, clean_zero_f32, project_seq_mask_to_atoms};
+use pvault_core::epistasis::{
+    ResidueBurialClass, build_tm_helix_mask, clean_zero_f32, project_seq_mask_to_atoms,
+};
 use pvault_core::types::{ConstructSpan1, PolypeptideSlice, Residue, StructureSource};
 #[cfg(test)]
 use pvault_query::service::MappedPvTopoModel;
@@ -265,6 +268,10 @@ pub struct ConstructDevelopabilityDeltaDto {
     pub has_3d_surface: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposed_mutations_count: Option<u16>,
+    /// Count of mutated sites in the Hamelryck (2005) semi-buried boundary shell (`6 <= hse_up <= 12`,
+    /// excluding buried/disulfide/metal-coordinated cysteines; `INV-F3-SURFACE-BURIAL-COHERENCE-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_mutations_count: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buried_mutations_count: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +328,15 @@ pub struct ConstructOptimizeResponseDto {
     pub developability_span: Option<ConstructSpan1>,
     pub sigma_fused_nats: f32,
     pub neff: f32,
+    /// Scoring MSA Ekeberg `Neff` actually consumed by `PVVEP08` `EvoTower` (`None` under 3D-only;
+    /// matches `evaluate_construct` on the same target, `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff: Option<f32>,
+    /// Single-cluster Ekeberg `Neff` of the matched vault cluster prior to multi-cluster pooling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff: Option<f32>,
+    /// Provenance of the evolutionary MSA used for `PVVEP08` scoring.
+    pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
     pub strategy: OptimizeStrategyKind,
     pub min_mutations: u16,
@@ -1542,10 +1558,90 @@ fn build_developability_baseline(
 
 struct Surface3dMutationSummary {
     exposed_mutations_count: u16,
+    boundary_mutations_count: u16,
     buried_mutations_count: u16,
     exposed_hydrophobic_gain_count: u16,
     max_mutated_site_wt_sap_8a: f32,
     surface_note: String,
+}
+
+/// Classifies a folded mapped WT residue for developability surface burial in strict coherence with
+/// `evaluate_construct`'s `SurfaceSapProfile.cys_states` and Hamelryck (2005)
+/// [`ResidueBurialClass`] (`INV-F3-SURFACE-BURIAL-COHERENCE-1`).
+#[inline]
+fn classify_folded_site_burial(
+    profile: &SurfaceSapProfile,
+    atom_idx: usize,
+    hse_up: u8,
+) -> ResidueBurialClass {
+    if matches!(
+        profile.cys_states.get(atom_idx).copied().flatten(),
+        Some(
+            CysRedoxState::BuriedFreeThiol
+                | CysRedoxState::DisulfideBridged
+                | CysRedoxState::MetalCoordinated
+        )
+    ) {
+        return ResidueBurialClass::Core;
+    }
+    ResidueBurialClass::from_hse_up(u16::from(hse_up))
+}
+
+#[derive(Copy, Clone)]
+struct Surface3dNoteCounts {
+    exposed: u16,
+    boundary: u16,
+    buried: u16,
+    disordered: u16,
+    unmapped: u16,
+    exposed_hydrophobic_gain: u16,
+    max_sap: f32,
+    any_folded_mapped: bool,
+    total_mature_muts: usize,
+}
+
+fn format_candidate_surface_3d_note(c: Surface3dNoteCounts) -> String {
+    let mut note = String::new();
+    if c.any_folded_mapped {
+        if c.boundary > 0 {
+            let _ = write!(
+                note,
+                "{} exposed, {} boundary, {} buried (max WT SAP-8A={:.2})",
+                c.exposed, c.boundary, c.buried, c.max_sap
+            );
+        } else {
+            let _ = write!(
+                note,
+                "{} exposed, {} buried (max WT SAP-8A={:.2})",
+                c.exposed, c.buried, c.max_sap
+            );
+        }
+        if c.disordered > 0 {
+            let _ = write!(note, ", {} disordered (pLDDT<50)", c.disordered);
+        }
+        if c.unmapped > 0 {
+            let _ = write!(note, ", {} unmodeled", c.unmapped);
+        }
+        if c.exposed_hydrophobic_gain > 0 {
+            let _ = write!(
+                note,
+                "; +{} globular exposed hydrophobic gain",
+                c.exposed_hydrophobic_gain
+            );
+        }
+    } else if c.disordered > 0 {
+        let _ = write!(note, "{} disordered (pLDDT<50)", c.disordered);
+        if c.unmapped > 0 {
+            let _ = write!(note, ", {} unmodeled", c.unmapped);
+        }
+    } else {
+        let _ = write!(
+            note,
+            "0/{} mutated sites mapped onto 3D backbone",
+            c.total_mature_muts
+        );
+    }
+    note
 }
 
 fn evaluate_candidate_surface_3d(
@@ -1553,6 +1649,7 @@ fn evaluate_candidate_surface_3d(
     cand: &OptimizedConstruct,
 ) -> Surface3dMutationSummary {
     let mut exposed = 0u16;
+    let mut boundary = 0u16;
     let mut buried = 0u16;
     let mut disordered = 0u16;
     let mut unmapped = 0u16;
@@ -1585,65 +1682,65 @@ fn evaluate_candidate_surface_3d(
             continue;
         }
         any_folded_mapped = true;
-        if let Some(&sap) = surface.profile.sap_scores.get(atom_idx)
-            && sap.is_finite()
-            && sap > max_sap
-        {
-            max_sap = sap;
+        let site_sap = surface
+            .profile
+            .sap_scores
+            .get(atom_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        if site_sap > max_sap {
+            max_sap = site_sap;
         }
-        if hse_up <= SURFACE_LIABILITY_HSE_UP_MAX {
-            exposed = exposed.saturating_add(1);
-            let is_globular = surface
-                .profile
-                .sap_globular_flags
-                .get(atom_idx)
-                .copied()
-                .unwrap_or(false);
-            if is_globular
-                && usize::from(m.wt) < NUM_AA_CHANNELS
-                && usize::from(m.mut_aa) < NUM_AA_CHANNELS
-            {
+        let burial = classify_folded_site_burial(&surface.profile, atom_idx, hse_up);
+        let is_globular = surface
+            .profile
+            .sap_globular_flags
+            .get(atom_idx)
+            .copied()
+            .unwrap_or(false);
+        let is_hydrophobic_gain = is_globular
+            && usize::from(m.wt) < NUM_AA_CHANNELS
+            && usize::from(m.mut_aa) < NUM_AA_CHANNELS
+            && {
                 let h_wt = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.wt)];
                 let h_mut = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.mut_aa)];
-                if h_mut > 0.0 && h_mut > h_wt {
+                h_mut > 0.0 && h_mut > h_wt
+            };
+        match burial {
+            ResidueBurialClass::Surface => {
+                exposed = exposed.saturating_add(1);
+                if is_hydrophobic_gain {
                     exposed_hydrophobic_gain = exposed_hydrophobic_gain.saturating_add(1);
                 }
             }
-        } else {
-            buried = buried.saturating_add(1);
+            ResidueBurialClass::Boundary => {
+                boundary = boundary.saturating_add(1);
+                if is_hydrophobic_gain && site_sap >= SAP_8A_PATCH_THRESHOLD {
+                    exposed_hydrophobic_gain = exposed_hydrophobic_gain.saturating_add(1);
+                }
+            }
+            ResidueBurialClass::Core => {
+                buried = buried.saturating_add(1);
+            }
         }
     }
 
-    let mut note = String::new();
-    let total = mature_mut_count;
-    if any_folded_mapped {
-        let _ = write!(
-            note,
-            "{exposed} exposed, {buried} buried (max WT SAP-8A={max_sap:.2})"
-        );
-        if disordered > 0 {
-            let _ = write!(note, ", {disordered} disordered (pLDDT<50)");
-        }
-        if unmapped > 0 {
-            let _ = write!(note, ", {unmapped} unmodeled");
-        }
-        if exposed_hydrophobic_gain > 0 {
-            let _ = write!(
-                note,
-                "; +{exposed_hydrophobic_gain} globular exposed hydrophobic gain"
-            );
-        }
-    } else if disordered > 0 {
-        let _ = write!(note, "{disordered} disordered (pLDDT<50)");
-        if unmapped > 0 {
-            let _ = write!(note, ", {unmapped} unmodeled");
-        }
-    } else {
-        let _ = write!(note, "0/{total} mutated sites mapped onto 3D backbone");
-    }
+    let note = format_candidate_surface_3d_note(Surface3dNoteCounts {
+        exposed,
+        boundary,
+        buried,
+        disordered,
+        unmapped,
+        exposed_hydrophobic_gain,
+        max_sap,
+        any_folded_mapped,
+        total_mature_muts: mature_mut_count,
+    });
 
     Surface3dMutationSummary {
         exposed_mutations_count: exposed,
+        boundary_mutations_count: boundary,
         buried_mutations_count: buried,
         exposed_hydrophobic_gain_count: exposed_hydrophobic_gain,
         max_mutated_site_wt_sap_8a: clean_finite_f32(max_sap),
@@ -1772,6 +1869,7 @@ fn evaluate_candidate_developability(
     let (
         has_3d_surface,
         exposed_mutations_count,
+        boundary_mutations_count,
         buried_mutations_count,
         exposed_hydrophobic_gain_count,
         max_mutated_site_wt_sap_8a,
@@ -1781,13 +1879,14 @@ fn evaluate_candidate_developability(
         (
             true,
             Some(s.exposed_mutations_count),
+            Some(s.boundary_mutations_count),
             Some(s.buried_mutations_count),
             Some(s.exposed_hydrophobic_gain_count),
             Some(s.max_mutated_site_wt_sap_8a),
             Some(s.surface_note),
         )
     } else {
-        (false, None, None, None, None, None)
+        (false, None, None, None, None, None, None)
     };
 
     let solubility_delta = clean_finite_f32(solubility_mutant - baseline.solubility_wt);
@@ -1818,6 +1917,7 @@ fn evaluate_candidate_developability(
         introduced_liabilities,
         has_3d_surface,
         exposed_mutations_count,
+        boundary_mutations_count,
         buried_mutations_count,
         exposed_hydrophobic_gain_count,
         max_mutated_site_wt_sap_8a,
@@ -1920,6 +2020,9 @@ impl PvvepOptimizeService {
             developability_span,
             sigma_fused_nats: f64_to_clean_f32(landscape.fused.sigma_fused_nats()),
             neff: clean_finite_f32(landscape.neff),
+            msa_neff: landscape.msa_neff.map(clean_finite_f32),
+            cluster_neff: landscape.cluster_neff.map(clean_finite_f32),
+            msa_source: landscape.msa_source,
             vep_model_label: landscape.vep_model_label.clone(),
             strategy: req.strategy,
             min_mutations: validated.min_mutations.get(),
@@ -2303,6 +2406,9 @@ mod tests {
             full_seq_len: u32::try_from(l).expect("seq_len fits u32"),
             regime: VepLandscapeRegime::Struct3dOnly,
             neff: 0.0,
+            msa_neff: None,
+            cluster_neff: None,
+            msa_source: crate::dto::MsaSourceKind::None,
             vep_model_label: "synthetic_v8".to_owned(),
             fused: Box::new(fused),
             gnm: GnmDynamicsSummary::default(),
@@ -2660,7 +2766,8 @@ mod tests {
         // Monotonicity on a globular exposed atom: K -> W (+1 gain), K -> D (0 gain).
         if let Some(glob_atom) = (0..18).find(|&a| {
             s3d.profile.sap_globular_flags[a]
-                && s3d.profile.hse_up[a] <= SURFACE_LIABILITY_HSE_UP_MAX
+                && ResidueBurialClass::from_hse_up(u16::from(s3d.profile.hse_up[a]))
+                    == ResidueBurialClass::Surface
         }) {
             let pos0 = u16::try_from(glob_atom + 4).expect("pos0 fits u16");
             assert_eq!(
@@ -3579,6 +3686,232 @@ mod tests {
             s3d_cb,
             Some(0.0),
             "cofactor_blind must clamp positive struct3d_delta_e to 0.0"
+        );
+    }
+
+    #[test]
+    fn lane_f_buried_cys_and_boundary_classifier_coherence() {
+        // Direct unit test for `INV-F3-SURFACE-BURIAL-COHERENCE-1`:
+        // - atom 0: Buried free Cys (hse_up = 10, BuriedFreeThiol) -> Core (0 exposed, 0 boundary, 0 hydro gain)
+        // - atom 1: Low-SAP Boundary (hse_up = 9, sap = 0.10 < 0.50) -> Boundary (0 exposed, 1 boundary, 0 hydro gain)
+        // - atom 2: High-SAP Boundary (hse_up = 9, sap = 0.72 >= 0.50) -> Boundary (1 boundary, 1 hydro gain on K->W)
+        // - atom 3: Globular Surface (hse_up = 3 <= 5, sap = 0.10) -> Surface (1 exposed, 1 hydro gain on K->W, 0 on K->D)
+        let wt_res = [Residue::C, Residue::K, Residue::K, Residue::K];
+        let profile = SurfaceSapProfile {
+            sap_scores: vec![0.10, 0.10, 0.72, 0.10],
+            sap_globular_flags: vec![true, true, true, true],
+            hse_up: vec![10, 9, 9, 3],
+            cys_states: vec![Some(CysRedoxState::BuriedFreeThiol), None, None, None],
+        };
+        let baseline = WtSurface3dBaseline {
+            profile,
+            predicted_plddt: Some(vec![95, 95, 95, 95]),
+            ref_to_atom: vec![Some(0), Some(1), Some(2), Some(3)],
+            mature_start0: 0,
+        };
+        let mk_cand = |pos0: u16, wt: Residue, mut_aa: Residue| OptimizedConstruct {
+            mutations: vec![pvault_core::biophysics::pvvep::SiteMutation {
+                pos: pos0,
+                wt: wt.as_u8(),
+                mut_aa: mut_aa.as_u8(),
+            }],
+            hamming_from_wt: 1,
+            total_delta_e: 0.5,
+            additive_delta_e: 0.5,
+            epistatic_delta_e: 0.0,
+        };
+
+        // 1. Buried free Cys (like C298 on A0A1H8T0G2): classified strictly as Buried!
+        let cys_sum = evaluate_candidate_surface_3d(&baseline, &mk_cand(0, wt_res[0], Residue::W));
+        assert_eq!(cys_sum.buried_mutations_count, 1);
+        assert_eq!(cys_sum.boundary_mutations_count, 0);
+        assert_eq!(cys_sum.exposed_mutations_count, 0);
+        assert_eq!(cys_sum.exposed_hydrophobic_gain_count, 0);
+
+        // 2. Low-SAP Boundary (hse_up = 9, sap = 0.10): Boundary count = 1, zero false warning!
+        let low_bnd = evaluate_candidate_surface_3d(&baseline, &mk_cand(1, wt_res[1], Residue::W));
+        assert_eq!(low_bnd.boundary_mutations_count, 1);
+        assert_eq!(low_bnd.exposed_mutations_count, 0);
+        assert_eq!(low_bnd.buried_mutations_count, 0);
+        assert_eq!(low_bnd.exposed_hydrophobic_gain_count, 0);
+
+        // 3. High-SAP Boundary (hse_up = 9, sap = 0.72): Boundary count = 1 AND hydro gain = 1!
+        let high_bnd = evaluate_candidate_surface_3d(&baseline, &mk_cand(2, wt_res[2], Residue::W));
+        assert_eq!(high_bnd.boundary_mutations_count, 1);
+        assert_eq!(high_bnd.exposed_mutations_count, 0);
+        assert_eq!(high_bnd.exposed_hydrophobic_gain_count, 1);
+
+        // 4. Globular Surface (hse_up = 3): Exposed = 1, K->W gains +1, K->D gains 0.
+        let surf_w = evaluate_candidate_surface_3d(&baseline, &mk_cand(3, wt_res[3], Residue::W));
+        assert_eq!(surf_w.exposed_mutations_count, 1);
+        assert_eq!(surf_w.boundary_mutations_count, 0);
+        assert_eq!(surf_w.exposed_hydrophobic_gain_count, 1);
+        let surf_d = evaluate_candidate_surface_3d(&baseline, &mk_cand(3, wt_res[3], Residue::D));
+        assert_eq!(surf_d.exposed_mutations_count, 1);
+        assert_eq!(surf_d.exposed_hydrophobic_gain_count, 0);
+    }
+
+    fn build_coupled_jij_fused_output(
+        wt_aa: &[u8],
+    ) -> pvault_core::biophysics::pvvep::Pvvep08FusedOutput {
+        use pvault_core::biophysics::pvvep::{
+            DualGraphTensors, IndelRegisterPolicy, Pvvep07ProteinInput, Pvvep07TowerOutput,
+            Pvvep08FusionConfig, Pvvep08FusionMode, Pvvep08IndelPhysMode, PvvepEnsembleMode,
+            PvvepStruct3dInput, PvvepStructureModality, fuse_pvvep08_towers,
+        };
+
+        let l = wt_aa.len();
+        let mut h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let v_idx = usize::from(Residue::V.as_u8());
+        h[2][v_idx] = 0.6;
+        h[8][v_idx] = 0.6;
+        h[14][v_idx] = 0.6;
+
+        let mut nbr_idx = vec![0u32; l];
+        let mut edge_mask = vec![false; l];
+        let mut has_3d_edge = vec![false; l];
+        let mut rev_edge_slot = vec![-1i16; l];
+        let mut j_ij = vec![0.0_f32; l * 400];
+        for (src, dst) in [(2usize, 8u32), (8usize, 2u32)] {
+            nbr_idx[src] = dst;
+            edge_mask[src] = true;
+            has_3d_edge[src] = true;
+            rev_edge_slot[src] = 0;
+            j_ij[src * 400 + v_idx * 20 + v_idx] = 1.5;
+        }
+        let s3d = Pvvep07TowerOutput {
+            seq_len: l,
+            k_neighbors: 1,
+            h_i: h,
+            j_ij,
+            hopfield: None,
+            indel_hmm_logits: vec![[0.0; 4]; l],
+            ins_aa_logits: vec![[0.0; NUM_AA_CHANNELS]; l],
+            graph: DualGraphTensors {
+                seq_len: l,
+                k_neighbors: 1,
+                nbr_idx,
+                edge_mask,
+                has_3d_edge,
+                rev_edge_slot,
+                apc_mi_val: vec![0.0_f32; l],
+            },
+        };
+        let coords = vec![0.0_f32; l * 12];
+        let cmask = vec![true; l];
+        let p_in = Pvvep07ProteinInput {
+            seq_len: l,
+            crop_start: 0,
+            orig_len: l,
+            struct_3d: Some(PvvepStruct3dInput {
+                coord_n_ca_c_o: &coords,
+                coord_mask: &cmask,
+                dssp_3di_u8: None,
+                hse_up_down: None,
+                plddt: None,
+                modality: PvvepStructureModality::Experimental,
+                resolution_hundredths: 200,
+            }),
+            struct_3d_extra: None,
+            evo_msa: None,
+            regime_override: None,
+        };
+        let fcfg = Pvvep08FusionConfig {
+            ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            indel_phys_mode: Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+            indel_reg_policy: IndelRegisterPolicy::default(),
+            rms_eps: 1.0e-6,
+            rms_min_scale: 1.0e-3,
+            fusion_indel_phys3d_alpha: 1.0,
+            s3d_potts_temp: 1.0,
+            evo_potts_temp: 1.0,
+        };
+        let mut fused =
+            fuse_pvvep08_towers(Some(s3d), None, wt_aa, &p_in, fcfg).expect("fuse with J_ij");
+        fused.alpha_3d = vec![1.0_f32; l];
+        fused.beta_evo = vec![0.0_f32; l];
+        fused.cached_wt_aa.clear();
+        fused
+    }
+
+    fn build_coupled_jij_synthetic_landscape(seq: &str) -> VepLandscapeResult {
+        let l = seq.len();
+        let wt_res: Vec<Residue> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let wt_aa: Vec<u8> = wt_res.iter().map(|r| r.as_u8()).collect();
+        let fused = build_coupled_jij_fused_output(&wt_aa);
+        VepLandscapeResult {
+            target_label: "jij_test".to_owned(),
+            wt_residues: wt_res,
+            wt_aa,
+            window_start_1: 1,
+            full_seq_len: u32::try_from(l).expect("u32"),
+            regime: VepLandscapeRegime::Struct3dOnly,
+            neff: 0.0,
+            msa_neff: None,
+            cluster_neff: None,
+            msa_source: MsaSourceKind::None,
+            vep_model_label: "synthetic_v8".to_owned(),
+            fused: Box::new(fused),
+            gnm: GnmDynamicsSummary::default(),
+            functional_locks: FunctionalSiteLocks {
+                per_residue_mask: vec![0; l],
+                locked_sites: Vec::new(),
+            },
+            top_stabilizing: Vec::new(),
+            top_couplings: Vec::new(),
+            resolved_p3d: None,
+            ref_to_atom: vec![None; l],
+            quaternary_interface_mask: None,
+            primary_cluster_id: None,
+            pinned_seq_id: None,
+            struct3d_col_covered: vec![true; l],
+            msa_col_covered: Vec::new(),
+            site_can_score: vec![true; l],
+            site_template_mismatch: vec![false; l],
+            site_cofactor_blind: vec![false; l],
+        }
+    }
+
+    #[test]
+    fn lane_f_epistatic_delta_e_nonzero_on_coupled_sparse_jij_and_zero_uncoupled() {
+        let seq = "ACDEFGHIKLMNPQRSTVWY";
+        let land = build_coupled_jij_synthetic_landscape(seq);
+        let mut req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq));
+        req.min_mutations = 2;
+        req.max_mutations = 2;
+        req.top_k = 5;
+        req.strategy = OptimizeStrategyKind::Beam;
+        req.developability_mode = DevelopabilityCheckMode::Skipped;
+        let val = validate_request_pre_landscape(&req).expect("val");
+        let resp = PvvepOptimizeService::optimize_from_landscape(&land, &req, &val, None)
+            .expect("optimize");
+
+        // Top-ranked double mutant MUST pick the coupled pair (pos 3 + pos 9, 1-based) with
+        // strictly non-zero epistatic_delta_e!
+        let top = &resp.candidates[0];
+        assert!(
+            top.epistatic_delta_e > 0.5,
+            "coupled J_ij pair must emit strictly positive epistatic_delta_e, got {}",
+            top.epistatic_delta_e
+        );
+        assert!(
+            ((top.additive_delta_e + top.epistatic_delta_e) - top.total_delta_e).abs() < 1e-4,
+            "total_delta_e must equal additive + epistatic"
+        );
+        // Any uncoupled pair (involving pos 15, 1-based) must have epistatic_delta_e == 0.0.
+        let uncoupled = resp
+            .candidates
+            .iter()
+            .find(|c| c.mutations.iter().any(|m| m.pos_1based == 15))
+            .expect("uncoupled candidate in top_k");
+        assert!(
+            uncoupled.epistatic_delta_e.abs() < 1e-6,
+            "uncoupled pair must emit epistatic_delta_e == 0.0, got {}",
+            uncoupled.epistatic_delta_e
         );
     }
 }

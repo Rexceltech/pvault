@@ -351,6 +351,9 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) organelle_transit_verdict: pvtopo::OrganelleTransitVerdict,
     pub(super) annotations: ChainVaultAnnotations,
     pub(super) neff: f32,
+    pub(super) cluster_neff: Option<f32>,
+    pub(super) msa_neff: Option<f32>,
+    pub(super) msa_source: Option<crate::dto::MsaSourceKind>,
     pub(super) homolog_count: usize,
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
@@ -362,6 +365,8 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) stage2: ChainHomologyStage2,
     pub(super) stage3: ChainStructureStage3,
     pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
+    pub(super) epistasis_contact_source: Option<crate::dto::EpistasisContactSource>,
+    pub(super) epistasis_contact_template: Option<String>,
     pub(super) epistasis: Option<ColumnEpistasisReport>,
     pub(super) biology: ChainBiologyClass,
     pub(super) bayesian_evidence: ChainBayesianEvidence,
@@ -708,12 +713,76 @@ fn build_cargo_and_expressed_cleavage_options(
 struct ChainNeffAndBufferState {
     homolog_count: usize,
     neff: f32,
+    cluster_neff: Option<f32>,
     cleavage_profile: CleavageMatureProfileDto,
     buffer_audit: IsoelectricBufferAuditDto,
     disulfide_state: outcomes::ResolvedDisulfideState,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    /// Resolves single-cluster Ekeberg `Neff` for `target_cid` with an airtight zero-duplicate-work
+    /// guard against frozen `pvault-query` (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`):
+    /// - Reuses `1.0` in $O(1)$ for singletons (`member_count <= 1`).
+    /// - Reuses `stage2_neff` in $O(1)$ when explicitly pinned (`ClusterPin::UserExplicit`) OR when
+    ///   unpinned and `clade.neff >= 100.0 && clade.total_cluster_seqs == meta.member_count &&
+    ///   (meta.member_count > 4096 || clade.matched_seq_count != clade.total_cluster_seqs)` (where
+    ///   pooled outputs always have `total_cluster_seqs == matched_seq_count == n_rows <= 4096`).
+    /// - Otherwise computes the single-cluster profile once via `compute_filtered_column_profile`.
+    fn resolve_chain_single_cluster_neff(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        target_cid: Option<ClusterId>,
+        stage2: &ChainHomologyStage2,
+        stage2_neff: f32,
+    ) -> Option<f32> {
+        use pvault_query::reader::VaultConservationExt;
+
+        const POOLED_EPISTASIS_SHALLOW_NEFF_FLOOR: f32 = 100.0;
+        const POOLED_EPISTASIS_EXTENDED_MAX_ROWS: u32 = 4_096;
+
+        let cid = target_cid?;
+        if !stage2.anchor.clade_outcome().is_aligned_clade() {
+            return None;
+        }
+        let meta = self.reader().index_view().cluster_meta(cid)?;
+        if meta.member_count <= 1 {
+            return Some(1.0);
+        }
+        let is_explicit_pin =
+            input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+        if is_explicit_pin {
+            if let Some(raw_neff) = stage2
+                .anchor
+                .clade_outcome()
+                .neff()
+                .filter(|n| n.is_finite())
+            {
+                return Some(raw_neff);
+            }
+            if stage2_neff.is_finite() {
+                return Some(stage2_neff);
+            }
+        }
+        if let Some(clade) = stage2.anchor.clade_profile()
+            && clade.neff.is_finite()
+            && clade.neff >= POOLED_EPISTASIS_SHALLOW_NEFF_FLOOR
+            && clade.total_cluster_seqs == meta.member_count
+            && (meta.member_count > POOLED_EPISTASIS_EXTENDED_MAX_ROWS
+                || clade.matched_seq_count != clade.total_cluster_seqs)
+        {
+            return Some(clade.neff);
+        }
+        let scoped_filter = pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
+            input.query.candidate_seqs,
+            self.universe_mask(),
+        );
+        self.reader()
+            .compute_filtered_column_profile(cid, scoped_filter.as_deref())
+            .ok()
+            .map(|p| p.neff)
+            .filter(|n| n.is_finite())
+    }
+
     fn evaluate_chain_neff_and_buffer_state(
         self,
         input: &SingleChainAuditInput<'_>,
@@ -747,6 +816,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             // `UnalignedMismatch`, ensuring `evidence_coverage.homology == None`.
             (0, 1.0)
         };
+        let cluster_neff = self.resolve_chain_single_cluster_neff(input, target_cid, stage2, neff);
         let expressed_slice = input.expressed_chain.as_polypeptide_slice();
         let (cleavage_profile, buffer_audit, disulfide_state) =
             evaluate_chain_mature_buffer_and_cleavage(
@@ -759,6 +829,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ChainNeffAndBufferState {
             homolog_count,
             neff,
+            cluster_neff,
             cleavage_profile,
             buffer_audit,
             disulfide_state,
@@ -3077,6 +3148,56 @@ fn stamp_stage4_active_site_flags(
     );
 }
 
+struct Stage4EpistasisAndMsaProvenance {
+    primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    epistasis_gating_mode: Option<pvault_core::epistasis::EpistasisGatingMode>,
+    epistasis_contact_source: Option<crate::dto::EpistasisContactSource>,
+    epistasis_contact_template: Option<String>,
+    epistasis: Option<pvault_core::epistasis::ColumnEpistasisReport>,
+    msa_neff: Option<f32>,
+    msa_source: crate::dto::MsaSourceKind,
+}
+
+fn resolve_stage4_epistasis_and_msa_provenance(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage2: &ChainHomologyStage2,
+    stage3: &ChainStructureStage3,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+    bundle: &Stage4ResolvedBundle,
+) -> Stage4EpistasisAndMsaProvenance {
+    let primary_3d = stage3.structural_model.primary_template();
+    let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
+        bundle.hoisted.as_ref(),
+        input.query.include_epistasis,
+        stage1.frame,
+    );
+    let (epistasis_contact_source, epistasis_contact_template) =
+        resolve_epistasis_contact_provenance(
+            epistasis_gating_mode,
+            bundle.hoisted.as_ref(),
+            stage3.structural_model.surface_audit.is_some(),
+            primary_3d.as_deref(),
+            p3d_reader,
+        );
+    let (msa_neff, msa_source) = resolve_chain_msa_neff_and_source(
+        input,
+        stage2,
+        bundle.buf_state.neff,
+        bundle.buf_state.cluster_neff,
+        bundle.vep_cache.last_landscape_msa_provenance(),
+    );
+    Stage4EpistasisAndMsaProvenance {
+        primary_3d,
+        epistasis_gating_mode,
+        epistasis_contact_source,
+        epistasis_contact_template,
+        epistasis,
+        msa_neff,
+        msa_source,
+    }
+}
+
 fn assemble_stage4_chain_output(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
@@ -3111,7 +3232,7 @@ fn assemble_stage4_chain_output(
             bundle.taxonomic_kingdom,
         ),
     );
-    let domains = bundle.domains_and_linkers.domains;
+    let domains = std::mem::take(&mut bundle.domains_and_linkers.domains);
     let redox_scope = reconcile_chain_cys_partition_and_buffer(
         input,
         stage1,
@@ -3120,11 +3241,8 @@ fn assemble_stage4_chain_output(
         &bundle.motifs.cofactors,
         &mut bundle.buf_state,
     );
-    let primary_3d = stage3.structural_model.primary_template();
-    let (epistasis_gating_mode, epistasis) = project_chain_epistasis_for_frame(
-        bundle.hoisted.as_ref(),
-        input.query.include_epistasis,
-        stage1.frame,
+    let epi_msa = resolve_stage4_epistasis_and_msa_provenance(
+        input, stage1, &stage2, &stage3, p3d_reader, &bundle,
     );
     let (_, expressed_cofactor_pocket_mask) = resolve_expressed_cofactor_masks(
         input,
@@ -3150,6 +3268,9 @@ fn assemble_stage4_chain_output(
             organelle_transit_verdict: stage1.organelle_transit_verdict,
             annotations,
             neff: bundle.buf_state.neff,
+            cluster_neff: bundle.buf_state.cluster_neff,
+            msa_neff: epi_msa.msa_neff,
+            msa_source: Some(epi_msa.msa_source),
             homolog_count: bundle.buf_state.homolog_count,
             liability_motifs: bundle.motifs.liability_motifs,
             cofactors: bundle.motifs.cofactors,
@@ -3160,8 +3281,10 @@ fn assemble_stage4_chain_output(
             domains,
             stage2,
             stage3,
-            epistasis_gating_mode,
-            epistasis,
+            epistasis_gating_mode: epi_msa.epistasis_gating_mode,
+            epistasis_contact_source: epi_msa.epistasis_contact_source,
+            epistasis_contact_template: epi_msa.epistasis_contact_template,
+            epistasis: epi_msa.epistasis,
             biology,
             bayesian_evidence: bundle.bayesian_evidence,
             interchain_disulfide_coverage,
@@ -3177,7 +3300,7 @@ fn assemble_stage4_chain_output(
         hoisted: bundle.hoisted,
         expressed_cofactor_pocket_mask,
         vep_cache: bundle.vep_cache,
-        primary_3d,
+        primary_3d: epi_msa.primary_3d,
         primary_cluster_id,
         site_track,
     }
@@ -3619,6 +3742,172 @@ fn project_chain_epistasis_for_frame(
     })
 }
 
+/// Resolves the `.p3d` template accession backing cluster-centroid 3D contact gating
+/// (`INV-F2-CONTACT3D-PROVENANCE-3`), mirroring `pvault_query::service::resolve_aligned_ca_coords_from_p3d`.
+fn resolve_centroid_3d_contact_template_accession(
+    p3d: &pvault_storage::p3d::StructureVaultReader,
+    centroid_residues: &[Residue],
+) -> Option<String> {
+    use pvault_core::epistasis::{DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, HoistedColumn3dContacts};
+    use pvault_core::types::{P3dChainId, SeqHash64};
+    use pvault_query::reader::{
+        CentroidLengthPolicy, HomologSearchParams, VaultSearchExt, excised_domain_host_bounds,
+    };
+    use pvault_storage::p3d::CrossTableJoinKey;
+
+    const CONTAINED_MIN_QUERY_COV_PCT: u8 = 75;
+
+    if centroid_residues.is_empty() {
+        return None;
+    }
+    let check_chain_contacts = |cid: P3dChainId| -> Option<String> {
+        let chain = p3d.load_chain(cid).ok()?;
+        let atoms0 = chain
+            .ensemble
+            .state0
+            .reconstruct_full(&chain.residues)
+            .ok()?;
+        let ca_coords = domain_cover::project_raw_chain_ca_coords_onto_centroid(
+            &chain.residues,
+            &atoms0,
+            centroid_residues,
+        )?;
+        let contacts =
+            HoistedColumn3dContacts::from_ca_coords(&ca_coords, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A);
+        if contacts.neighbors.is_empty() {
+            return None;
+        }
+        let acc = chain.accession.trim();
+        (!acc.is_empty()).then(|| acc.to_owned())
+    };
+
+    let target_len = u16::try_from(centroid_residues.len()).ok();
+    let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+        centroid_residues,
+    )));
+    if !hash_cids.is_empty() {
+        hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
+        for cid in hash_cids.into_iter().take(4) {
+            if let Some(acc) = check_chain_contacts(cid) {
+                return Some(acc);
+            }
+        }
+    }
+
+    let mut hits = p3d
+        .companion_p1d()
+        .search_homologous_clusters(centroid_residues, 40, None);
+    hits.retain(|h| h.cov_query >= 40 || h.aln_len >= 30);
+    if hits.is_empty()
+        && let Some(host_bounds) = excised_domain_host_bounds(centroid_residues.len())
+    {
+        let params = HomologSearchParams {
+            min_pct_id: 40,
+            centroid_len_policy: CentroidLengthPolicy::ExplicitBounds {
+                min_len: host_bounds.min_len,
+                max_len: host_bounds.max_len,
+            },
+            ..HomologSearchParams::default()
+        };
+        hits = p3d
+            .companion_p1d()
+            .search_homologous_clusters_with_params(centroid_residues, &params);
+        hits.retain(|h| h.cov_query >= CONTAINED_MIN_QUERY_COV_PCT);
+    }
+    hits.sort_by(|a, b| {
+        b.pct_id_to_query
+            .cmp(&a.pct_id_to_query)
+            .then_with(|| b.cov_query.cmp(&a.cov_query))
+            .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+    });
+    for hit in hits.into_iter().take(4) {
+        if let Some(cid) = P3dChainId::new(hit.cluster_id.get())
+            && let Some(acc) = check_chain_contacts(cid)
+        {
+            return Some(acc);
+        }
+    }
+    None
+}
+
+/// Reconciles `epistasis_contact_source` and `epistasis_contact_template` strictly against the
+/// final admitted Stage-3 `surface_audit` (`INV-F2-CONTACT3D-PROVENANCE-3`).
+fn resolve_epistasis_contact_provenance(
+    epistasis_gating_mode: Option<pvault_core::epistasis::EpistasisGatingMode>,
+    hoisted_tuple: Option<&HoistedEpistasisTuple>,
+    has_admitted_surface_3d: bool,
+    primary_3d: Option<&PrecomputedCluster3d>,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+) -> (Option<crate::dto::EpistasisContactSource>, Option<String>) {
+    if epistasis_gating_mode != Some(pvault_core::epistasis::EpistasisGatingMode::Contact3dGated) {
+        return (None, None);
+    }
+    let Some((_, _, hoisted)) = hoisted_tuple else {
+        return (None, None);
+    };
+    if has_admitted_surface_3d
+        && primary_3d.is_some_and(|p3d| {
+            domain_cover::construct_template_supports_contact3d_gating(
+                p3d,
+                &hoisted.centroid_residues,
+            )
+        })
+    {
+        return (
+            Some(crate::dto::EpistasisContactSource::ConstructTemplate3d),
+            None,
+        );
+    }
+    let template = p3d_reader.and_then(|r| {
+        resolve_centroid_3d_contact_template_accession(r, &hoisted.centroid_residues)
+    });
+    (
+        Some(crate::dto::EpistasisContactSource::ClusterCentroid3d),
+        template,
+    )
+}
+
+/// Resolves canonical `(msa_neff, msa_source)` across Stage-2 VEP-scored, pinned, and unanchored
+/// pre-flight audit regimes (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+fn resolve_chain_msa_neff_and_source(
+    input: &SingleChainAuditInput<'_>,
+    stage2: &ChainHomologyStage2,
+    stage2_neff: f32,
+    cluster_neff: Option<f32>,
+    vep_msa_provenance: Option<(Option<f32>, crate::dto::MsaSourceKind)>,
+) -> (Option<f32>, crate::dto::MsaSourceKind) {
+    let is_aligned = stage2.anchor.clade_outcome().is_aligned_clade();
+    let is_explicit_pin = input.query.cluster_selector.is_some() || input.cluster_pin.is_pinned();
+    let msa_neff = vep_msa_provenance
+        .and_then(|(n, _)| n)
+        .filter(|n| n.is_finite());
+    let raw_stage2_neff = stage2
+        .anchor
+        .clade_outcome()
+        .neff()
+        .filter(|n| n.is_finite())
+        .unwrap_or(stage2_neff);
+    let msa_source = if is_explicit_pin && is_aligned {
+        crate::dto::MsaSourceKind::PinnedCluster
+    } else if let Some((_, vep_src)) = vep_msa_provenance
+        && msa_neff.is_some()
+        && vep_src != crate::dto::MsaSourceKind::None
+    {
+        vep_src
+    } else if is_aligned {
+        if cluster_neff.is_some_and(|cn| {
+            raw_stage2_neff.is_finite() && cn.is_finite() && raw_stage2_neff > cn + 1e-2
+        }) {
+            crate::dto::MsaSourceKind::PooledMultiCluster
+        } else {
+            crate::dto::MsaSourceKind::SingleCluster
+        }
+    } else {
+        crate::dto::MsaSourceKind::None
+    };
+    (msa_neff, msa_source)
+}
+
 /// Canonical Pfam `PF07654` (`C1-set`) domain label matcher re-exported for `coherence.rs` Rule 32
 /// and `diagnostics_view.rs` (`INV-1B-2`, `RW-1`).
 pub(crate) use super::linkers_orthologs::is_ig_c1_set_pfam_family_name as is_ig_c1_set_domain_label;
@@ -3869,6 +4158,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     bounds_presence: super::surface_and_rescue::PdomBoundsPresence::from_bool(
                         final_pdom.has_canonical_bounds,
                     ),
+                    missing_vs_canon_aa: final_pdom
+                        .truncated_domain
+                        .as_ref()
+                        .map(|t| t.missing_vs_canon_aa),
                 },
                 resolved_3d_mask,
                 explicit_parent_residues: input.explicit_parent.map(|p| p.residues.as_slice()),
@@ -3901,6 +4194,11 @@ pub(crate) struct BatchAndDmsEvalOutcome {
     pub(crate) batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     pub(crate) dms_window: Option<WindowedDmsReport>,
     pub(crate) diag_outcomes: Vec<BatchDmsDiagOutcome>,
+    /// Stage-4 `PVVEP08` scoring MSA `Neff` (`None` when `EvoTower` did not run) back-propagated
+    /// onto `chains[0].msa_neff` (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+    pub(crate) stage4_msa_neff: Option<f32>,
+    /// Stage-4 `PVVEP08` MSA source provenance back-propagated onto `chains[0].msa_source`.
+    pub(crate) stage4_msa_source: Option<crate::dto::MsaSourceKind>,
 }
 
 fn validate_optional_batch_and_dms_inputs(
@@ -4371,11 +4669,18 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )?;
         let mut diag_outcomes = batch.diag_outcomes;
         diag_outcomes.append(&mut dms_diags);
+        let (stage4_msa_neff, stage4_msa_source) = vep_ctx
+            .handoff
+            .vep_cache
+            .last_landscape_msa_provenance()
+            .map_or((None, None), |(neff, src)| (neff, Some(src)));
         Ok(BatchAndDmsEvalOutcome {
             batch_leaderboard_meta: batch.meta,
             batch_leaderboard: batch.entries,
             dms_window,
             diag_outcomes,
+            stage4_msa_neff,
+            stage4_msa_source,
         })
     }
 
@@ -4421,17 +4726,31 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !blocked_orphan_3d
             && let (Some(model), Some(handoff)) = (vep.model, vep.handoff.as_deref_mut())
         {
+            let is_explicit_pin = query.cluster_selector.is_some();
             let msa_ctx = usable_msa.then(|| pvvep::PvvepMsaStageCtx {
                 reader: self.reader(),
-                env_vaults: self.env_vaults(),
+                env_vaults: if is_explicit_pin {
+                    &[]
+                } else {
+                    self.env_vaults()
+                },
                 primary_cluster_id: handoff.primary_cluster_id,
                 filtered_seqs: pvvep::PvvepMsaStageCtx::<S>::intersect_filtered_seqs(
                     query.candidate_seqs,
                     self.universe_mask(),
                 ),
                 pinned_seq_id: None,
-                pass2_policy: pvault_query::service::EpistasisPoolPass2Policy::default(),
+                pass2_policy: if is_explicit_pin {
+                    pvault_query::service::EpistasisPoolPass2Policy::Pass1Only
+                } else {
+                    pvault_query::service::EpistasisPoolPass2Policy::default()
+                },
                 precomputed_primary_hits: None,
+                pool_scope: if is_explicit_pin {
+                    pvvep::MsaPoolScope::PinnedSingleCluster
+                } else {
+                    pvvep::MsaPoolScope::MultiClusterPooled
+                },
             });
             let mut vep_ctx = PvvepStage4LandscapeCtx {
                 model,
@@ -4511,6 +4830,8 @@ fn evaluate_hoisted_batch_and_dms_fallback(
         batch_leaderboard,
         dms_window,
         diag_outcomes,
+        stage4_msa_neff: None,
+        stage4_msa_source: None,
     })
 }
 
@@ -5206,6 +5527,7 @@ mod wave2_periodic_and_topology_tests {
                 pinned_seq_id: None,
                 pass2_policy: pvault_query::service::EpistasisPoolPass2Policy::Pass1Only,
                 precomputed_primary_hits: None,
+                pool_scope: pvvep::MsaPoolScope::MultiClusterPooled,
             }),
             cargo_cofactor_pocket_mask: None,
             allow_msa: true,

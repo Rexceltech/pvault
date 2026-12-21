@@ -618,9 +618,11 @@ pub(crate) fn reconcile_post_stage2_novelty(
     }
 
     if novelty_eval.novelty_status == ConstructNoveltyStatus::NovelMonomer
-        && let Some(pfam_label) = valid_summaries
-            .iter()
-            .find_map(|s| s.severed_pfam_domain_label.as_deref())
+        && let Some(pfam_label) = valid_summaries.iter().find_map(|s| {
+            s.truncated_pfam_label
+                .as_ref()
+                .and_then(crate::TruncatedPfamLabel::below_half_label)
+        })
     {
         novelty_eval.novelty_status = ConstructNoveltyStatus::None;
         novelty_eval.monomer_assembly_outcome = MonomerAssemblyOutcome::None;

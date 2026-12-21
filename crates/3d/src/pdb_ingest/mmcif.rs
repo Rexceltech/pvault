@@ -20,7 +20,7 @@ use super::entity_meta::{
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue,
-    StructureReleaseDate, StructureSource, TaxId,
+    StructureReleaseDate, TaxId,
 };
 
 const MAX_MMCIF_COLS: usize = 48;
@@ -1110,7 +1110,7 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
     match key {
         "_entry.id" => val.clone_into(&mut meta.entry_id),
         "_database_2.database_id" if val.eq_ignore_ascii_case("AlphaFoldDB") => {
-            meta.source = Some(StructureSource::AfdbSwissProt);
+            meta.is_alphafold_db = true;
         }
         "_entity.pdbx_description" | "_struct.title" if meta.title.is_empty() => {
             val.clone_into(&mut meta.title);

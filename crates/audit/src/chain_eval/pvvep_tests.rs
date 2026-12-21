@@ -125,6 +125,11 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         fitness_source,
         vep_model_label: "PVVEP08".to_owned(),
         neff: if with_evo { 25.0 } else { 1.0 },
+        msa_source: if with_evo {
+            crate::dto::MsaSourceKind::SingleCluster
+        } else {
+            crate::dto::MsaSourceKind::None
+        },
     }
 }
 
@@ -645,6 +650,7 @@ fn build_v8_landscape_matches_direct_evo_forward_parity() {
         pinned_seq_id: None,
         pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
         precomputed_primary_hits: None,
+        pool_scope: MsaPoolScope::MultiClusterPooled,
     };
     let mut cache = ChainVepCache::default();
     let land = cache
@@ -1622,6 +1628,7 @@ fn v8_test_msa_ctx(
         pinned_seq_id: None,
         pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
         precomputed_primary_hits: None,
+        pool_scope: MsaPoolScope::MultiClusterPooled,
     }
 }
 
@@ -1949,6 +1956,7 @@ fn pvvep08_real_frozen_v82_poe_c2_fold1_smoke_test() {
         pinned_seq_id: None,
         pass2_policy: EpistasisPoolPass2Policy::Pass1Only,
         precomputed_primary_hits: None,
+        pool_scope: MsaPoolScope::MultiClusterPooled,
     };
 
     let mut cache = ChainVepCache::default();

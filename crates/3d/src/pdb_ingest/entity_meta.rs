@@ -388,6 +388,7 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) title: String,
     pub(super) tax_id: Option<TaxId>,
     pub(super) source: Option<StructureSource>,
+    pub(super) is_alphafold_db: bool,
     pub(super) resolution: Option<ExperimentalResolution>,
     /// Tier 1 primary public release date (`_pdbx_audit_revision_history.revision_date` / PDB `REVDAT 1`).
     pub(super) primary_revision_date: Option<StructureReleaseDate>,
@@ -1290,6 +1291,31 @@ impl ExtractedStructureMeta {
         (opers, rules)
     }
 
+    fn resolve_structure_source(
+        &self,
+        af_from_entry: Option<(&str, AlphaFoldFragmentId)>,
+        effective_db_acc: &str,
+    ) -> StructureSource {
+        let af_acc_candidate = af_from_entry
+            .map(|(af_acc, _)| {
+                if af_acc.contains('-') || effective_db_acc.is_empty() {
+                    af_acc
+                } else {
+                    effective_db_acc
+                }
+            })
+            .or_else(|| (!effective_db_acc.is_empty()).then_some(effective_db_acc));
+        self.source
+            .unwrap_or(if self.is_alphafold_db || af_from_entry.is_some() {
+                classify_afdb_structure_source(
+                    af_acc_candidate,
+                    (!self.db_code.is_empty()).then_some(self.db_code.as_str()),
+                )
+            } else {
+                StructureSource::WwPdb
+            })
+    }
+
     pub(super) fn resolve_identifiers(
         &self,
         file_name_hint: Option<&str>,
@@ -1307,13 +1333,8 @@ impl ExtractedStructureMeta {
             .flatten()
             .or_else(|| file_name_hint.and_then(parse_alphafold_identifier));
 
-        let source = self.source.unwrap_or(if af_from_entry.is_some() {
-            StructureSource::AfdbSwissProt
-        } else {
-            StructureSource::WwPdb
-        });
-
         let effective_db_acc = chain_db_accession.unwrap_or(self.db_accession.as_str());
+        let source = self.resolve_structure_source(af_from_entry, effective_db_acc);
 
         if let Some((af_acc, frag_id)) = af_from_entry {
             let is_explicit_isoform = af_acc.contains('-');
@@ -1421,5 +1442,38 @@ impl ExtractedStructureMeta {
             let _ = write!(desc, " [OS={}]", self.organism_scientific);
         }
         desc
+    }
+}
+
+/// Classifies an `AlphaFold` Database (`AlphaFoldDB` / `AF-<acc>-F*`) structure strictly into
+/// [`StructureSource::AfdbSwissProt`] vs [`StructureSource::AfdbProteome`] using canonical
+/// `UniProt` accession and entry-name (`db_code`) provenance (`INV-F5-AFDB-PROVENANCE-PURE-1`).
+///
+/// - `TrEMBL` entries whose `db_code` has the `<accession>_<species>` form (e.g. `A0A1H8T0G2_9GAMM`
+///   or `Q12345_9CAUD`) or whose accession classifies as `ReferenceAccessionTier::TrEmbl` /
+///   `UniParcUpi` resolve to [`StructureSource::AfdbProteome`].
+/// - Reviewed Swiss-Prot accessions (`ReferenceAccessionTier::ReviewedSwissProt`, e.g. `P0A6F5`
+///   with mnemonic `CH60_ECOLI`) resolve to [`StructureSource::AfdbSwissProt`].
+#[must_use]
+pub(super) fn classify_afdb_structure_source(
+    accession: Option<&str>,
+    db_code: Option<&str>,
+) -> StructureSource {
+    let Some(raw_acc) = accession.map(str::trim).filter(|s| !s.is_empty()) else {
+        return StructureSource::AfdbProteome;
+    };
+    let base_acc = raw_acc.split('-').next().unwrap_or(raw_acc);
+    if let Some(code) = db_code.map(str::trim).filter(|s| !s.is_empty())
+        && let Some((prefix, _species)) = code.split_once('_')
+        && prefix.eq_ignore_ascii_case(base_acc)
+    {
+        return StructureSource::AfdbProteome;
+    }
+    match pvault_core::types::ReferenceAccessionTier::classify(Some(base_acc)) {
+        pvault_core::types::ReferenceAccessionTier::ReviewedSwissProt => {
+            StructureSource::AfdbSwissProt
+        }
+        pvault_core::types::ReferenceAccessionTier::TrEmbl
+        | pvault_core::types::ReferenceAccessionTier::UniParcUpi => StructureSource::AfdbProteome,
     }
 }

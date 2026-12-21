@@ -181,6 +181,7 @@ fn mk_trunc(mapped: u16, canon: u16, p10: u16, p50: u16, fam: &str) -> PdomDomai
     PdomDomainTruncation {
         mapped_aa: mapped,
         canon_len_aa: canon,
+        missing_vs_canon_aa: canon.saturating_sub(mapped),
         family_p10_aa: p10,
         family_p50_aa: p50,
         near_exact: false,
@@ -562,6 +563,7 @@ fn pdom_batch_ranker_merge_two_and_case_b_c_truncation_parity() {
     let mk_trunc = |mapped: u16, p10: u16, p50: u16| PdomDomainTruncation {
         mapped_aa: mapped,
         canon_len_aa: p50,
+        missing_vs_canon_aa: p50.saturating_sub(mapped),
         family_p10_aa: p10,
         family_p50_aa: p50,
         near_exact: false,
@@ -595,4 +597,211 @@ fn pdom_batch_ranker_merge_two_and_case_b_c_truncation_parity() {
         merged.truncated_domain.as_ref().map(|t| t.mapped_aa),
         Some(40)
     );
+}
+
+fn synthetic_diverse_residues(len: usize, seed: usize) -> Vec<Residue> {
+    const AA: &[u8; 20] = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut state = (seed as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            Residue::from_ascii(AA[usize::try_from(state % 20).expect("< 20")])
+                .expect("canonical aa")
+        })
+        .collect()
+}
+
+fn mk_resolved_dom(
+    s1: u16,
+    e1: u16,
+    fam: Option<&str>,
+    bounds: Option<(u16, u16)>,
+) -> ResolvedDomainRecord {
+    ResolvedDomainRecord {
+        canon_span_1based: ConstructSpan1::from_raw_1based(s1, e1).expect("valid span"),
+        source: DomainRecordSource::PrimaryVault,
+        seq_id: None,
+        family_name: fam.map(str::to_owned),
+        canonical_len_bounds: bounds,
+    }
+}
+
+#[test]
+fn lane_f_split_same_family_pf00709_coalescing_parent_tier_and_permutation_invariance() {
+    // Reproduces A0A1H8T0G2 (355 aa) with split overlapping PF00709 (5..=156 + 144..=302,
+    // p10=311, p50=417) interleaved with an unrelated PF01234 (310..=350), plus a tandem
+    // repeat PF00096 separated by > 15 aa that must NOT merge, and two unlabeled spans.
+    let seq = synthetic_diverse_residues(355, 11);
+    let rec_a = mk_resolved_dom(5, 156, Some("PF00709"), Some((311, 417)));
+    let rec_b = mk_resolved_dom(144, 302, Some("PF00709"), Some((311, 417)));
+    let rec_other = mk_resolved_dom(310, 350, Some("PF01234"), Some((35, 40)));
+
+    let groups_fwd =
+        coalesce_same_family_domain_records(&[rec_a.clone(), rec_other.clone(), rec_b.clone()]);
+    let groups_rev = coalesce_same_family_domain_records(&[rec_b, rec_other, rec_a]);
+    let res_fwd = project_canonical_domains_with_parent(
+        &seq,
+        &seq,
+        &groups_fwd,
+        pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        TruncationEvalPolicy::FullConstruct,
+    );
+    let res_rev = project_canonical_domains_with_parent(
+        &seq,
+        &seq,
+        &groups_rev,
+        pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        TruncationEvalPolicy::FullConstruct,
+    );
+    // Permutation invariance across interleaved input orderings.
+    assert_eq!(res_fwd.spans.len(), res_rev.spans.len());
+    assert_eq!(res_fwd.spans.len(), 2);
+    assert_eq!(res_fwd.spans[0].family_name.as_deref(), Some("PF00709"));
+    assert_eq!(res_fwd.spans[0].span.start_1based(), 5);
+    assert_eq!(res_fwd.spans[0].span.end_1based(), 302);
+    assert_eq!(res_fwd.spans[1].family_name.as_deref(), Some("PF01234"));
+
+    // Coalesced PF00709 retains 298 aa (NOT clipped 146 aa) with missing_vs_canon_aa == 0!
+    let tr = res_fwd
+        .truncated_domain
+        .as_ref()
+        .expect("298 aa < floor 333 emits TruncatedPdom before AFDB guard");
+    assert_eq!(tr.mapped_aa, 298);
+    assert_eq!(tr.canon_len_aa, 298);
+    assert_eq!(tr.missing_vs_canon_aa, 0);
+    assert_eq!(tr.family_label.as_deref(), Some("PF00709"));
+    assert_eq!(
+        res_rev.truncated_domain.as_ref().map(|t| t.mapped_aa),
+        Some(298)
+    );
+
+    // Tandem repeats of the SAME family separated by > 15 aa (gap = 20 aa) stay distinct,
+    // and empty/whitespace family labels never coalesce.
+    let tandem_1 = mk_resolved_dom(10, 60, Some("PF00096"), Some((40, 50)));
+    let tandem_2 = mk_resolved_dom(81, 131, Some("PF00096"), Some((40, 50)));
+    let empty_1 = mk_resolved_dom(150, 190, None, None);
+    let empty_2 = mk_resolved_dom(185, 225, Some("  "), None);
+    let merged_groups =
+        coalesce_same_family_domain_records(&[tandem_2, empty_2, tandem_1, empty_1]);
+    assert_eq!(
+        merged_groups.len(),
+        4,
+        "tandem repeats (>15 aa gap) and empty-label records must never merge"
+    );
+}
+
+#[test]
+fn lane_f_tier5_brick_tail_coalescing_and_exact_union_length() {
+    let seq = synthetic_diverse_residues(355, 29);
+
+    // 1. Overlapping PF00709 bricks (5..=156 + 144..=302) -> exact union = 298 aa, missing = 0.
+    let spans_ov = [
+        ConstructSpan1::from_raw_1based(5, 156).expect("5..=156"),
+        ConstructSpan1::from_raw_1based(144, 302).expect("144..=302"),
+    ];
+    let mut scratch = vec![BrickMatchQuality::Unmapped; seq.len()];
+    accumulate_member_brick_match_quality(&seq[143..302], &seq, &mut scratch);
+    accumulate_member_brick_match_quality(&seq[4..156], &seq, &mut scratch);
+    let (mapped, exact, conserved, locus) = summarize_brick_match_scratch(&scratch, 0);
+    let canon_len = canonical_interval_union_len(&spans_ov);
+    assert_eq!(canon_len, 298);
+    assert_eq!(mapped, 298);
+    assert_eq!(exact, 298);
+    assert_eq!(conserved, 298);
+    assert_eq!(locus, ConstructSpan1::from_raw_1based(5, 302));
+    let (_, tr_ov) = evaluate_pdom_record_truncation(&PdomTruncationSample {
+        mapped,
+        canon_len,
+        exact,
+        conserved,
+        canonical_len_bounds: Some((311, 417)),
+        family_name: Some("PF00709"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        truncation_policy: TruncationEvalPolicy::FullConstruct,
+    });
+    let tr_ov = tr_ov.expect("298 < 333");
+    assert_eq!(tr_ov.mapped_aa, 298);
+    assert_eq!(tr_ov.canon_len_aa, 298);
+    assert_eq!(tr_ov.missing_vs_canon_aa, 0);
+
+    // 2. Adjacent <= 15 aa gap bricks (5..=150 + 160..=302, gap = 9 aa): Tier-5 effective
+    //    canon_len is exact union length 146 + 143 = 289 aa, so intact WT has missing == 0!
+    let spans_gap = [
+        ConstructSpan1::from_raw_1based(5, 150).expect("5..=150"),
+        ConstructSpan1::from_raw_1based(160, 302).expect("160..=302"),
+    ];
+    scratch.fill(BrickMatchQuality::Unmapped);
+    accumulate_member_brick_match_quality(&seq[4..150], &seq, &mut scratch);
+    accumulate_member_brick_match_quality(&seq[159..302], &seq, &mut scratch);
+    let (mapped_g, exact_g, conserved_g, _) = summarize_brick_match_scratch(&scratch, 0);
+    let canon_gap = canonical_interval_union_len(&spans_gap);
+    assert_eq!(canon_gap, 289);
+    assert_eq!(mapped_g, 289);
+    let (_, tr_gap) = evaluate_pdom_record_truncation(&PdomTruncationSample {
+        mapped: mapped_g,
+        canon_len: canon_gap,
+        exact: exact_g,
+        conserved: conserved_g,
+        canonical_len_bounds: Some((311, 417)),
+        family_name: Some("PF00709"),
+        donor_tier: pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        truncation_policy: TruncationEvalPolicy::FullConstruct,
+    });
+    let tr_gap = tr_gap.expect("289 < 333");
+    assert_eq!(tr_gap.mapped_aa, 289);
+    assert_eq!(tr_gap.canon_len_aa, 289);
+    assert_eq!(tr_gap.missing_vs_canon_aa, 0);
+}
+
+#[test]
+fn lane_f_exact_match_short_domain_pf36219_retained_over_two_domain_sibling() {
+    // Reproduces A0A1H8SZZ9 (660 aa): PF36219 (3..=50, 48 aa vs p10=54, p50=56; missing=8 < 15)
+    // + PF13482 (92..=243) + PF13238 (518..=656). Previously `all_meet_floor` demoted the 100%
+    // exact match below a divergent 2-domain sibling lacking PF36219.
+    let seq = synthetic_diverse_residues(660, 41);
+    let mut sibling = seq.clone();
+    for i in (0..sibling.len()).step_by(3) {
+        sibling[i] = Residue::A;
+    }
+
+    let exact_recs = [
+        mk_resolved_dom(3, 50, Some("PF36219"), Some((54, 56))),
+        mk_resolved_dom(92, 243, Some("PF13482"), Some((140, 152))),
+        mk_resolved_dom(518, 656, Some("PF13238"), Some((120, 140))),
+    ];
+    let sibling_recs = [exact_recs[1].clone(), exact_recs[2].clone()];
+
+    let exact_groups = coalesce_same_family_domain_records(&exact_recs);
+    let sibling_groups = coalesce_same_family_domain_records(&sibling_recs);
+
+    let cand_exact = project_canonical_domains_with_parent(
+        &seq,
+        &seq,
+        &exact_groups,
+        pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        TruncationEvalPolicy::FullConstruct,
+    );
+    let cand_sibling = project_canonical_domains_with_parent(
+        &seq,
+        &sibling,
+        &sibling_groups,
+        pvault_core::types::ReferenceAccessionTier::TrEmbl,
+        TruncationEvalPolicy::FullConstruct,
+    );
+    assert!(
+        cand_exact.parent_meets_full_length_floor,
+        "PF36219 (48 aa vs p10=54, p50=56; missing=8 < 15) must keep parent_meets_full_length_floor=true"
+    );
+    assert!(cand_exact.truncated_domain.is_none());
+
+    let mut ranker = PdomBatchRanker::default();
+    ranker.push(cand_sibling, Some("SIBLING_2DOM"));
+    ranker.push(cand_exact, Some("A0A1H8SZZ9"));
+    let winner = ranker.finish();
+    assert_eq!(winner.spans.len(), 3, "exact 3-domain candidate must win");
+    assert_eq!(winner.spans[0].family_name.as_deref(), Some("PF36219"));
 }

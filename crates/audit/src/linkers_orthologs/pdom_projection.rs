@@ -61,6 +61,9 @@ pub(crate) struct LabeledDomainSpan {
 pub(crate) struct PdomDomainTruncation {
     pub(crate) mapped_aa: u16,
     pub(crate) canon_len_aa: u16,
+    /// Exact missing residues relative to the protein's own canonical `.pdom` span (`canon_len - mapped`),
+    /// prior to any `TrEMBL` `p50` floor boost (`INV-F1-INTACT-AFDB-PDOM-GUARD-3`).
+    pub(crate) missing_vs_canon_aa: u16,
     pub(crate) family_p10_aa: u16,
     pub(crate) family_p50_aa: u16,
     pub(crate) near_exact: bool,
@@ -398,7 +401,9 @@ impl PdomCandidateOverlapStats {
         {
             self.bounded_count += 1;
             let floor = pdom_full_length_floor_aa(p10, p50);
-            self.all_meet_floor &= canon_len >= floor;
+            let meets_non_fragment = canon_len >= floor
+                || usize::from(p50).saturating_sub(canon_len) < PDOM_TRUNC_MIN_MISSING_AA;
+            self.all_meet_floor &= meets_non_fragment;
             let bp = ratio_capped_bp(canon_len, usize::from(p50));
             self.min_parent_canon_len_bp =
                 Some(self.min_parent_canon_len_bp.map_or(bp, |prev| prev.min(bp)));
@@ -960,6 +965,7 @@ fn evaluate_pdom_record_truncation(
         Some(PdomDomainTruncation {
             mapped_aa: u16::try_from(sample.mapped).unwrap_or(u16::MAX),
             canon_len_aa: u16::try_from(sample.canon_len).unwrap_or(u16::MAX),
+            missing_vs_canon_aa: u16::try_from(missing_vs_canon).unwrap_or(u16::MAX),
             family_p10_aa: p10,
             family_p50_aa: p50,
             near_exact,
@@ -1106,9 +1112,246 @@ const PDOM_DISCONTINUOUS_MIN_SEG_LEN: u16 = 30;
 const PDOM_BOUNDARY_TOUCH_MAX_OVERLAP_AA: u16 = 5;
 const PDOM_BOUNDARY_TOUCH_MIN_REMAINING_AA: u16 = 15;
 
+/// Closed 1-byte commutative max-lattice per-construct-position match quality used when computing
+/// deduplicated union `(mapped, exact, conserved)` counts across overlapping constituent bricks of
+/// a [`MergedDomainGroup`] (`INV-F1-PFAM-SAME-FAMILY-MERGE-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BrickMatchQuality {
+    #[default]
+    Unmapped = 0,
+    AlignedMismatch = 1,
+    Conserved = 2,
+    Exact = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<BrickMatchQuality>() == 1);
+
+fn accumulate_member_brick_match_quality(
+    member_seq: &[Residue],
+    rem_construct: &[Residue],
+    match_scratch: &mut [BrickMatchQuality],
+) {
+    let proj = FrameProjection::<Member, Construct>::build(member_seq, rem_construct);
+    for (m_idx, &m_res) in member_seq.iter().enumerate() {
+        if let Some(m0) = MemberPos0::try_from_usize(m_idx)
+            && let Some(c0) = proj.project_0based(m0)
+        {
+            let c_rel = c0.as_usize();
+            let Some(&c_res) = rem_construct.get(c_rel) else {
+                continue;
+            };
+            let quality = if m_res == c_res {
+                BrickMatchQuality::Exact
+            } else if BLOSUM62_SCORES[m_res.as_usize()][c_res.as_usize()] > 0 {
+                BrickMatchQuality::Conserved
+            } else {
+                BrickMatchQuality::AlignedMismatch
+            };
+            if let Some(slot) = match_scratch.get_mut(c_rel)
+                && quality > *slot
+            {
+                *slot = quality;
+            }
+        }
+    }
+}
+
+fn summarize_brick_match_scratch(
+    match_scratch: &[BrickMatchQuality],
+    offset_0based: usize,
+) -> (usize, usize, usize, Option<ConstructSpan1>) {
+    let mut mapped = 0usize;
+    let mut exact = 0usize;
+    let mut conserved = 0usize;
+    let mut first_rel: Option<usize> = None;
+    let mut last_rel: Option<usize> = None;
+    for (c_rel, &q) in match_scratch.iter().enumerate() {
+        if q == BrickMatchQuality::Unmapped {
+            continue;
+        }
+        mapped += 1;
+        if q >= BrickMatchQuality::Conserved {
+            conserved += 1;
+        }
+        if q == BrickMatchQuality::Exact {
+            exact += 1;
+        }
+        if first_rel.is_none() {
+            first_rel = Some(c_rel);
+        }
+        last_rel = Some(c_rel);
+    }
+    let mapped_locus = first_rel.zip(last_rel).and_then(|(s_rel, e_rel)| {
+        let s1 = u16::try_from(offset_0based.checked_add(s_rel)?.checked_add(1)?).ok()?;
+        let e1 = u16::try_from(offset_0based.checked_add(e_rel)?.checked_add(1)?).ok()?;
+        ConstructSpan1::from_raw_1based(s1, e1)
+    });
+    (mapped, exact, conserved, mapped_locus)
+}
+
+/// Maximum 1-based closed inter-interval gap (`15 aa`, matching `PDOM_TRUNC_MIN_MISSING_AA`) for
+/// coalescing split local HMMER hits of the same Pfam family (`INV-F1-PFAM-SAME-FAMILY-MERGE-1`).
+const PDOM_SAME_FAMILY_MERGE_MAX_GAP_AA: u16 = 15;
+
+/// Permutation-invariant merged same-family `.pdom` domain group coalesced prior to truncation
+/// evaluation and projection (`INV-F1-PFAM-SAME-FAMILY-MERGE-1`).
+#[derive(Clone)]
+struct MergedDomainGroup {
+    merged_span: ConstructSpan1,
+    family_token: String,
+    family_name: Option<String>,
+    canonical_len_bounds: Option<(u16, u16)>,
+    records: Vec<ResolvedDomainRecord>,
+}
+
+/// Commutative, associative lattice reduction over valid `(p10, p50)` family length bounds.
+#[inline]
+fn merge_canonical_len_bounds(a: Option<(u16, u16)>, b: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    let valid = |x: Option<(u16, u16)>| x.filter(|&(p10, p50)| p10 > 0 && p50 >= p10);
+    match (valid(a), valid(b)) {
+        (Some((a10, a50)), Some((b10, b50))) => {
+            if (b50, b10) > (a50, a10) {
+                Some((b10, b50))
+            } else {
+                Some((a10, a50))
+            }
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
+/// Computes the exact 1-based closed interval-union length of a slice of canonical spans.
+#[must_use]
+fn canonical_interval_union_len(spans: &[ConstructSpan1]) -> usize {
+    if spans.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<(u16, u16)> = spans
+        .iter()
+        .map(|s| (s.start_1based(), s.end_1based()))
+        .collect();
+    sorted.sort_unstable();
+    let mut total = 0usize;
+    let mut cur_s = sorted[0].0;
+    let mut cur_e = sorted[0].1;
+    for &(s, e) in &sorted[1..] {
+        if s <= cur_e.saturating_add(1) {
+            cur_e = cur_e.max(e);
+        } else {
+            total = total.saturating_add(usize::from(cur_e - cur_s) + 1);
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    total.saturating_add(usize::from(cur_e - cur_s) + 1)
+}
+
+/// Groups `ResolvedDomainRecord`s by normalized non-empty `pfam_base_token` first (so interleaved
+/// unrelated families never split a same-family pair, while empty-label records stay singletons),
+/// merges overlapping or `<= 15 aa`-gapped intervals within each family, and returns a
+/// permutation-invariant list of [`MergedDomainGroup`]s sorted by `(merged_span, family_token)`
+/// (`INV-F1-PFAM-SAME-FAMILY-MERGE-1`).
+fn coalesce_same_family_domain_records(records: &[ResolvedDomainRecord]) -> Vec<MergedDomainGroup> {
+    let mut by_family: std::collections::BTreeMap<String, Vec<ResolvedDomainRecord>> =
+        std::collections::BTreeMap::new();
+    let mut unlabeled: Vec<ResolvedDomainRecord> = Vec::new();
+    for rec in records {
+        let token = rec
+            .family_name
+            .as_deref()
+            .map(pfam_base_token)
+            .filter(|t| !t.is_empty());
+        if let Some(tok) = token {
+            by_family
+                .entry(tok.to_ascii_uppercase())
+                .or_default()
+                .push(rec.clone());
+        } else {
+            unlabeled.push(rec.clone());
+        }
+    }
+
+    let mut groups: Vec<MergedDomainGroup> = Vec::with_capacity(records.len());
+    for (family_token, mut fam_recs) in by_family {
+        fam_recs.sort_unstable_by_key(|a| a.canon_span_1based);
+        let mut iter = fam_recs.into_iter();
+        let Some(first) = iter.next() else {
+            continue;
+        };
+        let mut cur_s = first.canon_span_1based.start_1based();
+        let mut cur_e = first.canon_span_1based.end_1based();
+        let mut cur_label = first.family_name.clone();
+        let mut cur_bounds = first.canonical_len_bounds;
+        let mut cur_recs = vec![first];
+
+        for rec in iter {
+            let ns = rec.canon_span_1based.start_1based();
+            let ne = rec.canon_span_1based.end_1based();
+            let gap = ns.saturating_sub(cur_e).saturating_sub(1);
+            if gap <= PDOM_SAME_FAMILY_MERGE_MAX_GAP_AA {
+                cur_e = cur_e.max(ne);
+                cur_bounds = merge_canonical_len_bounds(cur_bounds, rec.canonical_len_bounds);
+                if let Some(ref incoming) = rec.family_name
+                    && cur_label
+                        .as_ref()
+                        .is_none_or(|prev| incoming.as_str() < prev.as_str())
+                {
+                    cur_label = Some(incoming.clone());
+                }
+                cur_recs.push(rec);
+            } else {
+                if let Some(merged_span) = ConstructSpan1::from_raw_1based(cur_s, cur_e) {
+                    groups.push(MergedDomainGroup {
+                        merged_span,
+                        family_token: family_token.clone(),
+                        family_name: cur_label.take(),
+                        canonical_len_bounds: cur_bounds,
+                        records: std::mem::take(&mut cur_recs),
+                    });
+                }
+                cur_s = ns;
+                cur_e = ne;
+                cur_label.clone_from(&rec.family_name);
+                cur_bounds = rec.canonical_len_bounds;
+                cur_recs.clear();
+                cur_recs.push(rec);
+            }
+        }
+        if let Some(merged_span) = ConstructSpan1::from_raw_1based(cur_s, cur_e) {
+            groups.push(MergedDomainGroup {
+                merged_span,
+                family_token,
+                family_name: cur_label,
+                canonical_len_bounds: cur_bounds,
+                records: cur_recs,
+            });
+        }
+    }
+
+    for rec in unlabeled {
+        groups.push(MergedDomainGroup {
+            merged_span: rec.canon_span_1based,
+            family_token: String::new(),
+            family_name: rec.family_name.clone(),
+            canonical_len_bounds: rec.canonical_len_bounds,
+            records: vec![rec],
+        });
+    }
+
+    groups.sort_by(|a, b| {
+        a.merged_span
+            .cmp(&b.merged_span)
+            .then_with(|| a.family_token.cmp(&b.family_token))
+    });
+    groups
+}
+
 fn push_projected_canonical_runs(
     mapped_q: &mut Vec<u16>,
-    rec: &ResolvedDomainRecord,
+    family_name: Option<&str>,
+    canonical_len_bounds: Option<(u16, u16)>,
     prev_end_1b: &mut u16,
     has_canonical_bounds: &mut bool,
     out: &mut Vec<LabeledDomainSpan>,
@@ -1136,16 +1379,13 @@ fn push_projected_canonical_runs(
         if qs > *prev_end_1b
             && let Some(span) = ConstructSpan1::from_raw_1based(qs, qe)
         {
-            if rec
-                .canonical_len_bounds
-                .is_some_and(|(p10, p50)| p10 > 0 && p50 >= p10)
-            {
+            if canonical_len_bounds.is_some_and(|(p10, p50)| p10 > 0 && p50 >= p10) {
                 *has_canonical_bounds = true;
             }
             out.push(LabeledDomainSpan {
                 span,
-                family_name: rec.family_name.clone(),
-                canonical_len_bounds: rec.canonical_len_bounds,
+                family_name: family_name.map(str::to_owned),
+                canonical_len_bounds,
             });
             *prev_end_1b = qe;
             emitted = true;
@@ -1157,20 +1397,20 @@ fn push_projected_canonical_runs(
 fn project_canonical_domains_with_parent(
     parent_seq: &[Residue],
     construct_residues: &[Residue],
-    records: &[ResolvedDomainRecord],
+    groups: &[MergedDomainGroup],
     donor_tier: pvault_core::types::ReferenceAccessionTier,
     truncation_policy: TruncationEvalPolicy,
 ) -> PdomProjectionResult {
     let proj = FrameProjection::<Canonical, Construct>::build(parent_seq, construct_residues);
-    let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(records.len());
+    let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(groups.len());
     let mut truncated_domain: Option<PdomDomainTruncation> = None;
     let mut truncated_locus: Option<ConstructSpan1> = None;
     let mut has_canonical_bounds = false;
     let mut overlap_stats = PdomCandidateOverlapStats::new();
     let mut prev_end_1b = 0u16;
-    for rec in records {
-        let cs = rec.canon_span_1based.start_1based();
-        let ce = rec.canon_span_1based.end_1based();
+    for group in groups {
+        let cs = group.merged_span.start_1based();
+        let ce = group.merged_span.end_1based();
         if usize::from(ce) > parent_seq.len() {
             continue;
         }
@@ -1211,7 +1451,7 @@ fn project_canonical_domains_with_parent(
             canon_len,
             exact,
             conserved,
-            rec.canonical_len_bounds,
+            group.canonical_len_bounds,
         );
         // Evaluate PVDOM23 truncation strictly BEFORE the >= 70% intact-domain filter (`INV-2`).
         let (ov_bounds, rec_trunc) = evaluate_pdom_record_truncation(&PdomTruncationSample {
@@ -1219,8 +1459,8 @@ fn project_canonical_domains_with_parent(
             canon_len,
             exact,
             conserved,
-            canonical_len_bounds: rec.canonical_len_bounds,
-            family_name: rec.family_name.as_deref(),
+            canonical_len_bounds: group.canonical_len_bounds,
+            family_name: group.family_name.as_deref(),
             donor_tier,
             truncation_policy,
         });
@@ -1237,7 +1477,8 @@ fn project_canonical_domains_with_parent(
             if mapped * 10 >= canon_len * 7 && conserved * 2 >= mapped && !mapped_q.is_empty() {
                 push_projected_canonical_runs(
                     &mut mapped_q,
-                    rec,
+                    group.family_name.as_deref(),
+                    group.canonical_len_bounds,
                     &mut prev_end_1b,
                     &mut has_canonical_bounds,
                     &mut out,
@@ -1246,7 +1487,7 @@ fn project_canonical_domains_with_parent(
                 false
             };
         if pre_overlapped || emitted {
-            overlap_stats.record_overlap(mapped, exact, canon_len, rec.canonical_len_bounds);
+            overlap_stats.record_overlap(mapped, exact, canon_len, group.canonical_len_bounds);
         }
     }
     let (parent_meets_full_length_floor, exact_id_bp, min_parent_canon_len_bp) =
@@ -3053,24 +3294,26 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let mut ordered = records.to_vec();
         ordered.sort_unstable_by_key(|r| r.canon_span_1based);
         ordered.dedup_by_key(|r| r.canon_span_1based);
+        let groups = coalesce_same_family_domain_records(&ordered);
 
-        let max_canon_end = ordered
+        let max_canon_end = groups
             .iter()
-            .map(|r| usize::from(r.canon_span_1based.end_1based()))
+            .map(|g| usize::from(g.merged_span.end_1based()))
             .max()
             .unwrap_or(0);
         let mut ranker = PdomBatchRanker::default();
         if max_canon_end > 0 {
-            let parent_res = self.try_project_parent_domain_tiers(&ordered, spec, max_canon_end);
+            let parent_res =
+                self.try_project_parent_domain_tiers(&ordered, &groups, spec, max_canon_end);
             if parent_res.spans.len() >= 2 {
                 return parent_res;
             }
             ranker.push(parent_res, spec.active_stem);
         }
 
-        // Fallback Tier 5: reader-scoped per-brick decoding onto construct tail
+        // Fallback Tier 5: reader-scoped per-group brick decoding onto construct tail
         let member_res = self.project_member_bricks_onto_construct(
-            &ordered,
+            &groups,
             spec.construct_residues,
             spec.truncation_policy,
         );
@@ -3081,6 +3324,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn try_project_parent_domain_tiers(
         self,
         ordered: &[ResolvedDomainRecord],
+        groups: &[MergedDomainGroup],
         spec: DomainProjectionSpec<'_>,
         max_canon_end: usize,
     ) -> PdomProjectionResult {
@@ -3103,7 +3347,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 && push_tier(project_canonical_domains_with_parent(
                     &parent_seq,
                     spec.construct_residues,
-                    ordered,
+                    groups,
                     donor_tier,
                     spec.truncation_policy,
                 ))
@@ -3121,7 +3365,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         ) && push_tier(project_canonical_domains_with_parent(
             &parent_seq,
             spec.construct_residues,
-            ordered,
+            groups,
             donor_tier,
             spec.truncation_policy,
         )) {
@@ -3135,7 +3379,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             && push_tier(project_canonical_domains_with_parent(
                 p3d.active_3d_residues(),
                 spec.construct_residues,
-                ordered,
+                groups,
                 donor_tier,
                 spec.truncation_policy,
             ))
@@ -3155,7 +3399,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     && push_tier(project_canonical_domains_with_parent(
                         &stitched,
                         spec.construct_residues,
-                        ordered,
+                        groups,
                         donor_tier,
                         spec.truncation_policy,
                     ))
@@ -3169,41 +3413,59 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
 
     fn project_member_bricks_onto_construct(
         self,
-        ordered: &[ResolvedDomainRecord],
+        groups: &[MergedDomainGroup],
         construct_residues: &[Residue],
         truncation_policy: TruncationEvalPolicy,
     ) -> PdomProjectionResult {
-        let mut member_spans: Vec<LabeledDomainSpan> = Vec::with_capacity(ordered.len());
+        let mut member_spans: Vec<LabeledDomainSpan> = Vec::with_capacity(groups.len());
         let mut truncated_domain: Option<PdomDomainTruncation> = None;
         let mut truncated_locus: Option<ConstructSpan1> = None;
         let mut has_canonical_bounds = false;
         let mut overlap_stats = PdomCandidateOverlapStats::new();
         let mut search_offset = 0usize;
-        for rec in ordered {
+        let mut match_scratch: Vec<BrickMatchQuality> = Vec::new();
+        let mut decoded_spans: Vec<ConstructSpan1> = Vec::new();
+        for group in groups {
             if search_offset >= construct_residues.len() {
                 break;
             }
-            let Some(sid) = rec.seq_id else {
-                continue;
+            let rem_construct = &construct_residues[search_offset..];
+            let proj = if group.records.len() == 1 {
+                let rec = &group.records[0];
+                let Some(sid) = rec.seq_id else {
+                    continue;
+                };
+                let Some(target_reader) = rec.source.reader(self) else {
+                    continue;
+                };
+                let Ok(member_seq) = target_reader.decode_sequence(sid) else {
+                    continue;
+                };
+                let donor_acc = target_reader.metadata().get_accession(sid).ok();
+                let donor_tier =
+                    pvault_core::types::ReferenceAccessionTier::classify(donor_acc.as_deref());
+                project_member_domain_onto_construct_tail(
+                    &member_seq,
+                    rem_construct,
+                    search_offset,
+                    group.canonical_len_bounds,
+                    group.family_name.as_deref(),
+                    donor_tier,
+                    truncation_policy,
+                )
+            } else {
+                let Some(merged_proj) = self.project_merged_member_group_onto_tail(
+                    group,
+                    rem_construct,
+                    search_offset,
+                    truncation_policy,
+                    &mut match_scratch,
+                    &mut decoded_spans,
+                ) else {
+                    continue;
+                };
+                merged_proj
             };
-            let Some(target_reader) = rec.source.reader(self) else {
-                continue;
-            };
-            let Ok(member_seq) = target_reader.decode_sequence(sid) else {
-                continue;
-            };
-            let donor_acc = target_reader.metadata().get_accession(sid).ok();
-            let donor_tier =
-                pvault_core::types::ReferenceAccessionTier::classify(donor_acc.as_deref());
-            let proj = project_member_domain_onto_construct_tail(
-                &member_seq,
-                &construct_residues[search_offset..],
-                search_offset,
-                rec.canonical_len_bounds,
-                rec.family_name.as_deref(),
-                donor_tier,
-                truncation_policy,
-            );
             has_canonical_bounds |= proj.has_canonical_bounds;
             if let Some(ref incoming) = proj.truncated_domain {
                 update_worst_truncation(
@@ -3218,15 +3480,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     proj.mapped,
                     proj.exact,
                     proj.canon_len,
-                    rec.canonical_len_bounds,
+                    group.canonical_len_bounds,
                 );
             }
             if let Some(span) = proj.span {
                 let end1 = span.end_1based();
                 member_spans.push(LabeledDomainSpan {
                     span,
-                    family_name: rec.family_name.clone(),
-                    canonical_len_bounds: rec.canonical_len_bounds,
+                    family_name: group.family_name.clone(),
+                    canonical_len_bounds: group.canonical_len_bounds,
                 });
                 search_offset = usize::from(end1);
             }
@@ -3243,6 +3505,98 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             min_parent_canon_len_bp,
             uniprot_tier: pvault_core::types::ReferenceAccessionTier::UniParcUpi,
         }
+    }
+
+    /// Projects all constituent bricks of a multi-brick same-family [`MergedDomainGroup`] against
+    /// the same construct tail slice using a flat 1-byte [`BrickMatchQuality`] max-lattice so
+    /// overlapping local HMMER hits aggregate permutation-invariantly without overlap double-counting
+    /// or artificial inter-brick gap inflation (`INV-F1-PFAM-SAME-FAMILY-MERGE-1`).
+    fn project_merged_member_group_onto_tail(
+        self,
+        group: &MergedDomainGroup,
+        rem_construct: &[Residue],
+        offset_0based: usize,
+        truncation_policy: TruncationEvalPolicy,
+        match_scratch: &mut Vec<BrickMatchQuality>,
+        decoded_spans: &mut Vec<ConstructSpan1>,
+    ) -> Option<MemberTailProjection> {
+        if rem_construct.is_empty() {
+            return None;
+        }
+        match_scratch.clear();
+        match_scratch.resize(rem_construct.len(), BrickMatchQuality::Unmapped);
+        decoded_spans.clear();
+        let mut donor_tier = pvault_core::types::ReferenceAccessionTier::UniParcUpi;
+        let mut decoded_any = false;
+
+        for rec in &group.records {
+            let Some(sid) = rec.seq_id else {
+                continue;
+            };
+            let Some(target_reader) = rec.source.reader(self) else {
+                continue;
+            };
+            let Ok(member_seq) = target_reader.decode_sequence(sid) else {
+                continue;
+            };
+            if member_seq.is_empty() {
+                continue;
+            }
+            decoded_any = true;
+            decoded_spans.push(rec.canon_span_1based);
+            let donor_acc = target_reader.metadata().get_accession(sid).ok();
+            donor_tier = donor_tier.better(pvault_core::types::ReferenceAccessionTier::classify(
+                donor_acc.as_deref(),
+            ));
+            accumulate_member_brick_match_quality(&member_seq, rem_construct, match_scratch);
+        }
+        if !decoded_any {
+            return None;
+        }
+
+        let canon_len = canonical_interval_union_len(decoded_spans);
+        let (mapped, exact, conserved, mapped_locus) =
+            summarize_brick_match_scratch(match_scratch, offset_0based);
+        let overlapped = record_satisfies_overlap_precondition(
+            mapped,
+            canon_len,
+            exact,
+            conserved,
+            group.canonical_len_bounds,
+        );
+        let (mut has_canonical_bounds, truncated_domain) =
+            evaluate_pdom_record_truncation(&PdomTruncationSample {
+                mapped,
+                canon_len,
+                exact,
+                conserved,
+                canonical_len_bounds: group.canonical_len_bounds,
+                family_name: group.family_name.as_deref(),
+                donor_tier,
+                truncation_policy,
+            });
+        let span = if mapped * 10 >= canon_len * 7 && conserved * 2 >= mapped {
+            mapped_locus
+        } else {
+            None
+        };
+        if span.is_some()
+            && group
+                .canonical_len_bounds
+                .is_some_and(|(p10, p50)| p10 > 0 && p50 >= p10)
+        {
+            has_canonical_bounds = true;
+        }
+        Some(MemberTailProjection {
+            span,
+            mapped_locus,
+            has_canonical_bounds,
+            truncated_domain,
+            overlapped: overlapped || span.is_some(),
+            mapped,
+            exact,
+            canon_len,
+        })
     }
 }
 

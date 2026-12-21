@@ -305,6 +305,8 @@ pub(crate) fn apply_default_mcp_inline_trim(
             ch.epistasis = None;
             if ch.construct_fitness.is_none() {
                 ch.epistasis_gating_mode = None;
+                ch.epistasis_contact_source = None;
+                ch.epistasis_contact_template = None;
             }
         }
     }
@@ -1869,12 +1871,18 @@ mod tests {
         use pvault_core::epistasis::{ConstructFitnessSummary, EpistasisGatingMode};
 
         let mut rep = make_synthetic_report(2, 16);
-        // Chain 0: no construct_fitness, epistasis stripped -> epistasis_gating_mode must clear to None.
+        // Chain 0: no construct_fitness, epistasis stripped -> epistasis_gating_mode and
+        // contact provenance must clear to None in lockstep (`INV-F2-CONTACT3D-PROVENANCE-3`).
         rep.chains[0].construct_fitness = None;
-        rep.chains[0].epistasis_gating_mode = Some(EpistasisGatingMode::ApcBackgroundCorrected);
-        // Chain 1: has construct_fitness -> epistasis_gating_mode preserved.
+        rep.chains[0].epistasis_gating_mode = Some(EpistasisGatingMode::Contact3dGated);
+        rep.chains[0].epistasis_contact_source =
+            Some(pvault_audit::EpistasisContactSource::ClusterCentroid3d);
+        rep.chains[0].epistasis_contact_template = Some("AF-P04637-F1".to_owned());
+        // Chain 1: has construct_fitness -> epistasis_gating_mode & contact provenance preserved.
         rep.chains[1].construct_fitness = Some(ConstructFitnessSummary::default());
         rep.chains[1].epistasis_gating_mode = Some(EpistasisGatingMode::Contact3dGated);
+        rep.chains[1].epistasis_contact_source =
+            Some(pvault_audit::EpistasisContactSource::ConstructTemplate3d);
 
         apply_default_mcp_inline_trim(
             &mut rep,
@@ -1885,9 +1893,15 @@ mod tests {
         );
         assert_eq!(rep.chains[0].epistasis, None);
         assert_eq!(rep.chains[0].epistasis_gating_mode, None);
+        assert_eq!(rep.chains[0].epistasis_contact_source, None);
+        assert_eq!(rep.chains[0].epistasis_contact_template, None);
         assert_eq!(
             rep.chains[1].epistasis_gating_mode,
             Some(EpistasisGatingMode::Contact3dGated)
+        );
+        assert_eq!(
+            rep.chains[1].epistasis_contact_source,
+            Some(pvault_audit::EpistasisContactSource::ConstructTemplate3d)
         );
     }
 

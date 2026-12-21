@@ -995,6 +995,70 @@ impl DiagnosticAction {
     }
 }
 
+/// Provenance of the evolutionary MSA backing clade/VEP scoring (`INV-F2-EXPLICIT-CLUSTER-PIN-1`,
+/// `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MsaSourceKind {
+    /// Strictly pinned to the user-specified `cluster=` (`max_clusters = 1`, zero cross-cluster pooling).
+    PinnedCluster = 1,
+    /// Single homologous cluster without multi-cluster pooling (`pooled_cluster_count <= 1`).
+    SingleCluster = 2,
+    /// Default 5-shell multi-cluster pooled MSA (`pooled_cluster_count > 1`, `EvoTower` distribution).
+    PooledMultiCluster = 3,
+    /// No evolutionary MSA available or executed (3D-only / orphan / unaligned).
+    #[default]
+    None = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<MsaSourceKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MsaSourceKind>>() == 1);
+
+impl MsaSourceKind {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PinnedCluster => "pinned_cluster",
+            Self::SingleCluster => "single_cluster",
+            Self::PooledMultiCluster => "pooled_multi_cluster",
+            Self::None => "none",
+        }
+    }
+}
+
+/// 3D template provenance used to compute `contact3d_gated` epistasis distances
+/// (`INV-F2-CONTACT3D-PROVENANCE-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EpistasisContactSource {
+    /// Derived from the construct's own admitted Stage-3 3D template (`surface_audit`).
+    ConstructTemplate3d = 1,
+    /// Derived from a homologous `.p3d` structure mapped to the cluster centroid while the
+    /// construct itself has no admitted 3D surface model (`structure_3d = "none"`).
+    ClusterCentroid3d = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<EpistasisContactSource>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EpistasisContactSource>>() == 1);
+
+impl EpistasisContactSource {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConstructTemplate3d => "construct_template_3d",
+            Self::ClusterCentroid3d => "cluster_centroid_3d",
+        }
+    }
+}
+
 /// Provenance source for a resolved construct domain span (`INV-SCHEMATIC-2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1035,6 +1099,18 @@ pub struct ChainViabilityDto {
     pub family_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neff: Option<f32>,
+    /// Single-cluster Ekeberg `Neff` of the matched/pinned cluster prior to any multi-cluster
+    /// pooling (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`; matches `inspect_cluster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff: Option<f32>,
+    /// Scoring MSA Ekeberg `Neff` actually consumed by `PVVEP08` `EvoTower` (`None` when `EvoTower`
+    /// did not execute; matches `batch_leaderboard_meta.msa_neff` and `optimize_construct.msa_neff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff: Option<f32>,
+    /// Provenance of the active evolutionary MSA (`pinned_cluster` | `single_cluster` |
+    /// `pooled_multi_cluster` | `none`; `INV-F2-EXPLICIT-CLUSTER-PIN-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_source: Option<MsaSourceKind>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub homolog_count: usize,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1098,6 +1174,14 @@ pub struct ChainViabilityDto {
     pub surface_audit: Option<ChainSurfaceAuditDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistasis_gating_mode: Option<EpistasisGatingMode>,
+    /// 3D template provenance for `contact3d_gated` epistasis (`None` when APC-only or absent;
+    /// `INV-F2-CONTACT3D-PROVENANCE-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistasis_contact_source: Option<EpistasisContactSource>,
+    /// `.p3d` template accession used for centroid 3D contact gating when
+    /// `epistasis_contact_source == Some(ClusterCentroid3d)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistasis_contact_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistasis: Option<ColumnEpistasisReport>,
 }
@@ -1125,6 +1209,9 @@ impl ChainViabilityDto {
             cluster_id: None,
             family_name: None,
             neff: None,
+            cluster_neff: None,
+            msa_neff: None,
+            msa_source: None,
             homolog_count: 0,
             has_signal_peptide: false,
             signal_peptide_cleavage_pos: None,
@@ -1149,6 +1236,8 @@ impl ChainViabilityDto {
             construct_fitness: None,
             surface_audit: None,
             epistasis_gating_mode: None,
+            epistasis_contact_source: None,
+            epistasis_contact_template: None,
             epistasis: None,
         }
     }

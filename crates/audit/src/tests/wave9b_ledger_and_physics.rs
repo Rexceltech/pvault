@@ -102,7 +102,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     assert!(
         unver_skips[0]
             .reason
-            .contains("No experimental holo PDB template"),
+            .contains("No experimental holo-3D ligand or prosthetic metal/redox motif detected"),
         "UnverifiedOrPredicted must use distinct unverified wording: {}",
         unver_skips[0].reason
     );

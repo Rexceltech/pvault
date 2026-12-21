@@ -337,6 +337,39 @@ impl MatureBioSummary {
     }
 }
 
+fn resolve_chain_epistasis_wire_fields(
+    parts: &mut ChainViabilityBuildParts<'_>,
+    has_construct_fitness: bool,
+) -> (
+    Option<pvault_core::epistasis::ColumnEpistasisReport>,
+    Option<pvault_core::epistasis::EpistasisGatingMode>,
+    Option<crate::dto::EpistasisContactSource>,
+    Option<String>,
+) {
+    let epistasis = parts.epistasis.take();
+    let epistasis_gating_mode = if has_construct_fitness || epistasis.is_some() {
+        parts.epistasis_gating_mode
+    } else {
+        None
+    };
+    let (epistasis_contact_source, epistasis_contact_template) = if epistasis_gating_mode
+        == Some(pvault_core::epistasis::EpistasisGatingMode::Contact3dGated)
+    {
+        (
+            parts.epistasis_contact_source,
+            parts.epistasis_contact_template.take(),
+        )
+    } else {
+        (None, None)
+    };
+    (
+        epistasis,
+        epistasis_gating_mode,
+        epistasis_contact_source,
+        epistasis_contact_template,
+    )
+}
+
 fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     liability_motif_strings: Vec<String>,
@@ -345,7 +378,7 @@ fn build_initial_chain_viability_dto(
 ) -> ChainViabilityDto {
     let input = parts.input;
     let chain = input.expressed_chain;
-    let bio = &parts.bio;
+    let bio = parts.bio;
     let mature_bridge_span = parts.cleavage_profile.mature_span;
     let cargo_span_opt = parts
         .cleavage_profile
@@ -369,17 +402,17 @@ fn build_initial_chain_viability_dto(
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
     let domains = std::mem::take(&mut parts.domains);
     let surface_audit = parts.stage3.structural_model.surface_audit.take();
-    let is_severe_trunc = parts
+    let structure_3d_constraint = if parts
         .stage3
         .structural_model
         .domain_completeness
-        .is_severe_globular_truncation();
-    let is_multidomain_composite = surface_audit
-        .as_ref()
-        .is_some_and(|s| s.projected_domains.len() >= 2);
-    let structure_3d_constraint = if is_severe_trunc {
+        .is_severe_globular_truncation()
+    {
         Structure3dCoverageConstraint::SevereTruncation
-    } else if is_multidomain_composite {
+    } else if surface_audit
+        .as_ref()
+        .is_some_and(|s| s.projected_domains.len() >= 2)
+    {
         Structure3dCoverageConstraint::MultidomainComposite
     } else {
         Structure3dCoverageConstraint::Unconstrained
@@ -395,12 +428,8 @@ fn build_initial_chain_viability_dto(
         structure_3d_constraint,
     });
     let construct_fitness = parts.stage2.fitness_outcome.scored().cloned();
-    let epistasis = parts.epistasis.take();
-    let epistasis_gating_mode = if construct_fitness.is_some() || epistasis.is_some() {
-        parts.epistasis_gating_mode
-    } else {
-        None
-    };
+    let (epistasis, epistasis_gating_mode, epistasis_contact_source, epistasis_contact_template) =
+        resolve_chain_epistasis_wire_fields(parts, construct_fitness.is_some());
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -411,6 +440,9 @@ fn build_initial_chain_viability_dto(
         cluster_id: parts.annotations.cluster_id,
         family_name: parts.annotations.family_name.take(),
         neff: Some(parts.neff),
+        cluster_neff: parts.cluster_neff,
+        msa_neff: parts.msa_neff,
+        msa_source: parts.msa_source,
         homolog_count: parts.homolog_count,
         has_signal_peptide: parts.biology.signal_peptide.is_active(),
         signal_peptide_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
@@ -439,6 +471,8 @@ fn build_initial_chain_viability_dto(
         construct_fitness,
         surface_audit,
         epistasis_gating_mode,
+        epistasis_contact_source,
+        epistasis_contact_template,
         epistasis,
     }
 }
@@ -506,22 +540,28 @@ fn compute_composite_high_id_exp_pdb_coverage(
     (count, cov_pct)
 }
 
-fn resolve_severed_pfam_domain_label(parts: &ChainViabilityBuildParts<'_>) -> Option<String> {
-    parts
+fn resolve_truncated_pfam_label(
+    parts: &ChainViabilityBuildParts<'_>,
+) -> Option<crate::TruncatedPfamLabel> {
+    if !parts
         .stage3
-        .final_pdom
-        .truncated_domain
-        .as_ref()
-        .and_then(|tr| {
-            let denom = tr.family_p50_aa.max(tr.canon_len_aa);
-            (denom > 0 && usize::from(tr.mapped_aa).saturating_mul(2) < usize::from(denom)).then(
-                || {
-                    tr.family_label
-                        .clone()
-                        .unwrap_or_else(|| "Pfam domain".to_owned())
-                },
-            )
-        })
+        .structural_model
+        .domain_completeness
+        .is_severe_globular_truncation()
+    {
+        return None;
+    }
+    let tr = parts.stage3.final_pdom.truncated_domain.as_ref()?;
+    let label = tr
+        .family_label
+        .clone()
+        .unwrap_or_else(|| "Pfam domain".to_owned());
+    let denom = tr.family_p50_aa.max(tr.canon_len_aa);
+    if denom > 0 && usize::from(tr.mapped_aa).saturating_mul(2) < usize::from(denom) {
+        Some(crate::TruncatedPfamLabel::SevereBelowHalf(label))
+    } else {
+        Some(crate::TruncatedPfamLabel::SevereAboveHalf(label))
+    }
 }
 
 fn collect_chain_template_caveats(
@@ -656,7 +696,7 @@ fn build_chain_evaluated_summary(
         .or(parts.cleavage_profile.mature_span);
     let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
         compute_composite_high_id_exp_pdb_coverage(surf, seq_len, cargo_span_opt);
-    let severed_pfam_domain_label = resolve_severed_pfam_domain_label(parts);
+    let truncated_pfam_label = resolve_truncated_pfam_label(parts);
     let covalent_charge_input = mature_residues
         .and_then(pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues);
     let has_verified_3d_disulfides = surf.is_some_and(|s| {
@@ -715,7 +755,7 @@ fn build_chain_evaluated_summary(
                 .excised_disulfide_partners
                 .is_empty(),
         novelty_reconcile,
-        severed_pfam_domain_label,
+        truncated_pfam_label,
         composite_pdb_domain_count,
         composite_pdb_coverage_pct,
         compartment_hints: parts.annotations.compartment_hints.clone(),
@@ -1338,7 +1378,10 @@ pub(super) fn assemble_and_finalize_chain_viability(
             clade_outcome: parts.stage2.anchor.clade_outcome(),
             fitness_outcome: &parts.stage2.fitness_outcome,
             surface_cys_eval: &surface_cys_eval,
-            severed_pfam_domain_label: summary.severed_pfam_domain_label.as_deref(),
+            severed_pfam_domain_label: summary
+                .truncated_pfam_label
+                .as_ref()
+                .map(crate::TruncatedPfamLabel::display_label),
             membrane_zero_tm_policy: summary.membrane_zero_tm_policy,
         },
     );
