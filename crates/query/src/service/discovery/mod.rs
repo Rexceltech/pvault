@@ -1623,42 +1623,82 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Option<crate::reader::TransitiveClusterHit> {
         let q_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
         let centroid_len = meta.centroid_len;
-        let self_score: i32 = residues
-            .iter()
-            .map(|&r| {
-                let idx = usize::from(r.as_u8());
-                i32::from(pvault_core::blosum::BLOSUM62_SCORES[idx][idx])
-            })
-            .sum();
-        let ka = pvault_core::search::compute_karlin_altschul_stats_with_num_seqs(
-            self_score,
+        let is_centroid = exact.seq_id == centroid_seq_id;
+        if is_centroid {
+            let self_score: i32 = residues
+                .iter()
+                .map(|&r| {
+                    let idx = usize::from(r.as_u8());
+                    i32::from(pvault_core::blosum::BLOSUM62_SCORES[idx][idx])
+                })
+                .sum::<i32>()
+                .max(0);
+            let ka = pvault_core::search::compute_karlin_altschul_stats_with_num_seqs(
+                self_score,
+                q_len_u16,
+                centroid_len.max(1),
+                search_space.total_residues,
+                search_space.num_clusters,
+            );
+            let q_end = ConstructPos1::new(q_len_u16.max(1))?;
+            let c_end = CentroidCol1::new(centroid_len.max(1))?;
+            return Some(crate::reader::TransitiveClusterHit {
+                cluster_id: exact.cluster_id,
+                centroid_seq_id,
+                alignment_score: self_score,
+                bit_score: ka.bit_score,
+                e_value: ka.e_value,
+                pct_id_to_query: 100,
+                pct_id_aligned: 100,
+                core_pct_id: 100,
+                cov_query: 100,
+                cov_target: 100,
+                query_span: ConstructSpan1::try_new(ConstructPos1::ONE, q_end)?,
+                centroid_span: CentroidColSpan1::try_new(CentroidCol1::ONE, c_end)?,
+                centroid_len,
+                aln_len: u32::from(q_len_u16),
+                matches_1d: q_len_u16,
+                mismatches_1d: 0,
+                gap_opens: 0,
+                cigar: format!("{q_len_u16}M"),
+                member_count: meta.member_count,
+                query_to_centroid: pvault_core::types::SequenceDelta {
+                    start_pos: 0,
+                    ops: Vec::new(),
+                },
+            });
+        }
+
+        // Non-centroid exact member whose centroid produced zero positive local SW alignment:
+        // emit honest zero-alignment centroid statistics (never fabricate self-BLOSUM scores or
+        // contradictory CIGAR strings); the hit still ranks #1 and bypasses `max_e_value` via
+        // `exact_member_match == true`.
+        let ka_zero = pvault_core::search::compute_karlin_altschul_stats_with_num_seqs(
+            0,
             q_len_u16,
             centroid_len.max(1),
             search_space.total_residues,
             search_space.num_clusters,
         );
-        let q_end = ConstructPos1::new(q_len_u16.max(1))?;
-        let c_end = CentroidCol1::new(centroid_len.max(1))?;
-        let is_centroid = exact.seq_id == centroid_seq_id;
         Some(crate::reader::TransitiveClusterHit {
             cluster_id: exact.cluster_id,
             centroid_seq_id,
-            alignment_score: self_score,
-            bit_score: ka.bit_score,
-            e_value: ka.e_value,
+            alignment_score: 0,
+            bit_score: ka_zero.bit_score,
+            e_value: ka_zero.e_value,
             pct_id_to_query: 100,
-            pct_id_aligned: if is_centroid { 100 } else { 0 },
-            core_pct_id: if is_centroid { 100 } else { 0 },
+            pct_id_aligned: 0,
+            core_pct_id: 0,
             cov_query: 100,
-            cov_target: if is_centroid { 100 } else { 0 },
-            query_span: ConstructSpan1::try_new(ConstructPos1::ONE, q_end)?,
-            centroid_span: CentroidColSpan1::try_new(CentroidCol1::ONE, c_end)?,
+            cov_target: 0,
+            query_span: ConstructSpan1::try_new(ConstructPos1::ONE, ConstructPos1::ONE)?,
+            centroid_span: CentroidColSpan1::try_new(CentroidCol1::ONE, CentroidCol1::ONE)?,
             centroid_len,
-            aln_len: u32::from(q_len_u16),
-            matches_1d: q_len_u16,
+            aln_len: 0,
+            matches_1d: 0,
             mismatches_1d: 0,
             gap_opens: 0,
-            cigar: format!("{q_len_u16}M"),
+            cigar: String::new(),
             member_count: meta.member_count,
             query_to_centroid: pvault_core::types::SequenceDelta {
                 start_pos: 0,
@@ -3118,6 +3158,51 @@ mod rm161_service_tests {
             rep_up.coordinate_frame,
             crate::service::GeometryCoordinateFrame::CanonicalUniprot
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lane_g_exact_member_fallback_non_centroid_unaligned_has_honest_zero_stats()
+    -> anyhow::Result<()> {
+        use std::io::Cursor;
+
+        // All-X centroid of different length (20 aa) yields zero local SW alignment against
+        // a 38-aa query that matches non-centroid member EXACT_MEM 100% identically.
+        let cent_x = "XXXXXXXXXXXXXXXXXXXX";
+        let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILS";
+        let a3m_mem = "MKTAYIAKQRQISFVKSHFSrqleerlglievqapils";
+        let a3m = format!("#UnalignedCentFam\n>CENT_X\n{cent_x}\n>EXACT_MEM\n{a3m_mem}\n");
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("unaligned_cent.pvault");
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "UnalignedCentFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp)?,
+        )?);
+        let svc = VaultService::new(reader);
+        let dto = svc.search_homologs(
+            query_str,
+            Percentage::new(20).expect("20%"),
+            &MetadataFilterSpec::default(),
+            NonZeroU32::new(5).expect("nz"),
+        )?;
+        assert_eq!(dto.clusters.len(), 1);
+        let top = &dto.clusters[0];
+        assert!(top.exact_member_match);
+        assert_eq!(top.exact_member_accession.as_deref(), Some("EXACT_MEM"));
+        assert_eq!(top.pct_id_to_query, 100);
+        assert_eq!(top.cov_query, 100);
+        assert_eq!(top.alignment_score, 0);
+        assert_eq!(top.pct_id_aligned, 0);
+        assert_eq!(top.core_pct_id, 0);
+        assert_eq!(top.cov_target, 0);
+        assert_eq!(top.aln_len, 0);
+        assert_eq!(top.matches_1d, 0);
+        assert!(top.cigar.is_empty());
         Ok(())
     }
 }

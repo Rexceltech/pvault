@@ -799,6 +799,7 @@ struct MsaExportStageCounts {
     cluster_members: u32,
     after_filter: u32,
     after_pool_cap: u32,
+    after_subclade: u32,
     decoded_members: u32,
     written_members: u32,
 }
@@ -823,7 +824,7 @@ impl MsaExportDropStats {
             };
         }
 
-        let mut parts: Vec<String> = Vec::with_capacity(4);
+        let mut parts: Vec<String> = Vec::with_capacity(5);
         let filter_dropped = counts.cluster_members.saturating_sub(counts.after_filter);
         if filter_dropped > 0 {
             parts.push(format!("where_or_constraint_filter(-{filter_dropped})"));
@@ -840,7 +841,21 @@ impl MsaExportDropStats {
                 ));
             }
         }
-        let proj_dropped = counts.after_pool_cap.saturating_sub(counts.decoded_members);
+        let subclade_dropped = counts.after_pool_cap.saturating_sub(counts.after_subclade);
+        if subclade_dropped > 0
+            && let MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades,
+                target_clade_idx,
+            } = subsampling
+        {
+            parts.push(format!(
+                "subclade_afcluster(clade={}/{}, -{})",
+                target_clade_idx,
+                num_subclades.get(),
+                subclade_dropped
+            ));
+        }
+        let proj_dropped = counts.after_subclade.saturating_sub(counts.decoded_members);
         if proj_dropped > 0 {
             parts.push(format!("empty_projected_window(-{proj_dropped})"));
         }
@@ -1038,9 +1053,10 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             query,
             subsampling,
         )?;
+        let after_pool_cap_count = u32::try_from(filtered_ids.len()).unwrap_or(u32::MAX);
         let candidate_raw_ids =
             select_subclade_af_cluster_ids(self, query, &meta, subsampling, filtered_ids);
-        let after_pool_cap_count = u32::try_from(candidate_raw_ids.len()).unwrap_or(u32::MAX);
+        let after_subclade_count = u32::try_from(candidate_raw_ids.len()).unwrap_or(u32::MAX);
         if candidate_raw_ids.is_empty()
             && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
         {
@@ -1048,7 +1064,8 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 MsaExportStageCounts {
                     cluster_members: meta.member_count,
                     after_filter: after_filter_count,
-                    after_pool_cap: 0,
+                    after_pool_cap: after_pool_cap_count,
+                    after_subclade: 0,
                     decoded_members: 0,
                     written_members: 0,
                 },
@@ -1095,6 +1112,7 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 cluster_members: meta.member_count,
                 after_filter: after_filter_count,
                 after_pool_cap: after_pool_cap_count,
+                after_subclade: after_subclade_count,
                 decoded_members: decoded_member_count,
                 written_members: written_member_count,
             },
@@ -3917,6 +3935,65 @@ ACDEFGHIKLMNPQRSTVWYWWWWWWWWWW
             (0, 4)
         );
         assert!(st_pall.drop_reason.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn lane_g_msa_export_drop_stats_subclade_afcluster() -> anyhow::Result<()> {
+        use crate::reader::ClusterFacetFilter;
+        use pvault_ingest::parse_a3m_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        // 8-member cluster with two clearly separated clades (A vs B) well below AF_CLUSTER_MAX_ROWS.
+        let clade_a = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        let clade_b = "WWWWWWWWWWWWWWWWWWWWYYYYYYYYYY";
+        let a3m = format!(
+            "#AfCladeFam\n>A0\n{clade_a}\n>A1\n{clade_a}\n>A2\n{clade_a}\n>A3\n{clade_a}\n\
+             >B0\n{clade_b}\n>B1\n{clade_b}\n>B2\n{clade_b}\n>B3\n{clade_b}\n"
+        );
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("af_clade_stats.pvault");
+        let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        parse_a3m_stream(Cursor::new(a3m.as_bytes()), "AfCladeFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+        let q = MsaExportQuery {
+            cluster_id: ClusterId::new(0).expect("cid 0"),
+            mode: MsaProjectionMode::CentroidAnchored { cols: None },
+            filter: ClusterFacetFilter::default(),
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            max_rows: NonZeroU32::new(16),
+            header_format: MsaHeaderFormat::Accession,
+        };
+        let sub = MsaSubsamplingMode::SubCladeAfCluster {
+            num_subclades: core::num::NonZeroU8::new(2).expect("2"),
+            target_clade_idx: 0,
+        };
+        let (_slab, st) = reader.export_cluster_a3m_subsampled_slab_with_stats(&q, sub)?;
+        assert_eq!(st.cluster_member_count, 8);
+        assert_eq!(
+            st.after_pool_cap_count, 8,
+            "Small cluster must not lose rows at pool_cap"
+        );
+        assert_eq!(
+            st.written_member_count + st.dropped_count,
+            st.cluster_member_count
+        );
+        assert!(st.dropped_count > 0, "Subclade 0/2 must drop clade B rows");
+        let reason = st.drop_reason.as_deref().expect("drop_reason");
+        assert!(
+            reason.contains("subclade_afcluster"),
+            "SubCladeAfCluster drops must report subclade_afcluster, got: {reason}"
+        );
+        assert!(
+            !reason.contains("pool_cap"),
+            "Small cluster must NOT falsely attribute subclade drops to pool_cap: {reason}"
+        );
         Ok(())
     }
 }
