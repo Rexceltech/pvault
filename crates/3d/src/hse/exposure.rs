@@ -6,22 +6,99 @@
 //! `compute_spatial_conservation_*` Entrypoints, and 3D Secondary-Structure Core Gates
 //! (`INV-COFACTOR-3D-HELIX-GATE-1`, `3D-15`).
 
-use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines};
+use super::cys_metal::{CysAuditOutcome, audit_3d_cysteines_with_mask};
 use super::dto::{
     HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_HOTSPOTS,
-    ResidueExposure, ResidueSpatialHotspot, SpatialConservationSummaryDto, SpatialConservationTier,
+    PerResidue3dQuality, ResidueExposure, ResidueSpatialHotspot, SpatialConservationSummaryDto,
+    SpatialConservationTier,
 };
 use super::is_mask_set;
 use super::sap_electrostatics::{SapSurfaceOutcome, compute_sap_surface_only};
-use crate::math::{dist_sq, dot, normalize, orthogonal_unit_axis_checked, sub};
-use crate::nerf::{BackboneResidueAtoms, has_peptide_bond_continuity};
-use crate::state3di::{
-    CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
-};
+use crate::math::{dot, normalize, orthogonal_unit_axis_checked, sub};
+use crate::nerf::BackboneResidueAtoms;
+use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb};
 use pvault_core::types::{
-    Construct, ModelAtom, ModelAtomPos1, PolymerGapRun, Residue, canonicalize_polymer_gap_runs,
-    has_gap_run_at_slice, polymer_sep_slice,
+    CentroidCol1, Construct, ModelAtom, ModelAtomPos1, Residue, canonicalize_polymer_gap_runs,
 };
+
+/// Single-pass precomputed per-residue structural quality masks shared across 3D cysteine
+/// auditing, `SAP-8Å` globular gating, spatial entropy pooling, and hotspot ranking
+/// (`INV-LANE-A-2`, `INV-W9C-PLDDT-SMOOTH-1`).
+pub(super) struct HseQualityMasks {
+    predicted_modeled_mask: Option<Vec<bool>>,
+    exp_z_scores: Option<Vec<f32>>,
+}
+
+impl HseQualityMasks {
+    pub(super) fn for_input(input: &HseSapInput<'_>, len: usize) -> Self {
+        let predicted_modeled_mask = input.quality_track.build_predicted_modeled_mask(
+            input.atoms,
+            input.excised_atom_mask,
+            input.polymer_gap_runs,
+            input.min_predicted_plddt,
+        );
+        let exp_z_scores = input.quality_track.exp_bfactor_z_scores(len);
+        Self {
+            predicted_modeled_mask,
+            exp_z_scores,
+        }
+    }
+
+    #[inline]
+    pub(super) fn predicted_modeled_mask(&self) -> Option<&[bool]> {
+        self.predicted_modeled_mask.as_deref()
+    }
+
+    /// Returns `true` iff atom `idx` belongs to the folded structural core (included by
+    /// `coord_mode`, not excised by `excised_atom_mask`, smoothed-modeled at `min_predicted_plddt`
+    /// on predicted structures, and not a mobile crystal loop on experimental structures).
+    /// Keeps `membrane_tm_atom_mask` scoped strictly to aqueous surface alerts (`INV-LANE-A-2`).
+    #[inline]
+    pub(super) fn is_folded_core_atom(&self, input: &HseSapInput<'_>, idx: usize) -> bool {
+        if !input.includes_atom(idx) || is_mask_set(input.excised_atom_mask, idx) {
+            return false;
+        }
+        match input.quality_track {
+            PerResidue3dQuality::Unannotated => true,
+            PerResidue3dQuality::PredictedPlddt(_) => self
+                .predicted_modeled_mask
+                .as_deref()
+                .is_none_or(|m| m.get(idx).copied().unwrap_or(false)),
+            PerResidue3dQuality::ExperimentalHalfBFactor(_) => !input
+                .quality_track
+                .is_mobile_or_disordered_at(self.exp_z_scores.as_deref(), idx),
+        }
+    }
+
+    /// Evaluates canonical Jumper et al. (2021) `pLDDT >= 70` globular quality for `SAP-8Å`:
+    /// reuses the single-pass smoothed `predicted_modeled_mask` when `min_predicted_plddt >= 70`,
+    /// while preserving the `>= 70` `is_globular_structured_at` floor for `min_predicted_plddt < 70`
+    /// callers (`pvault-audit` globular AFDB models, `workbench-wasm`; `INV-LANE-A-2`).
+    #[inline]
+    pub(super) fn is_sap_globular_quality_ok(&self, input: &HseSapInput<'_>, idx: usize) -> bool {
+        if input.quality_track.is_predicted() && input.min_predicted_plddt >= 70 {
+            self.predicted_modeled_mask
+                .as_deref()
+                .is_none_or(|m| m.get(idx).copied().unwrap_or(false))
+        } else {
+            input
+                .quality_track
+                .is_globular_structured_at(self.exp_z_scores.as_deref(), idx)
+        }
+    }
+
+    /// Returns `true` when at least one per-atom exclusion condition may mask atoms out of the
+    /// folded core (`RefSegmentRebased`, `excised_atom_mask`, predicted `pLDDT`, or experimental B).
+    #[inline]
+    fn needs_folded_core_mask(&self, input: &HseSapInput<'_>) -> bool {
+        matches!(
+            input.coord_mode,
+            super::dto::HseCoordinateMode::RefSegmentRebased { .. }
+        ) || input.excised_atom_mask.is_some()
+            || self.predicted_modeled_mask.is_some()
+            || self.exp_z_scores.is_some()
+    }
+}
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
 /// (`INV-HSE-HEMISPHERE-ORTHONORMAL`, Hamelryck 2005).
@@ -335,6 +412,8 @@ pub(super) fn resolve_residue_entropies(
 #[derive(Copy, Clone)]
 struct ResidueHotspotMetrics {
     residue_num: ModelAtomPos1,
+    centroid_col_1based: Option<CentroidCol1>,
+    aa: Option<char>,
     hse_up: u8,
     coord_8a: u8,
     shannon_entropy_bits: f32,
@@ -354,6 +433,8 @@ fn record_hotspot_quadrant_and_candidate(
             if is_mapped {
                 surface_hotspot_candidates.push(HotspotResidueDto {
                     residue_num: metrics.residue_num,
+                    centroid_col_1based: metrics.centroid_col_1based,
+                    aa: metrics.aa,
                     hse_up: metrics.hse_up,
                     coord_8a: metrics.coord_8a,
                     shannon_entropy_bits: (metrics.shannon_entropy_bits * 1000.0).round() / 1000.0,
@@ -404,21 +485,31 @@ fn update_max_sap_center(
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Chain length n <= 65535 and sums <= 65535 * 255 = 16,711,425 < 2^24 are exact in IEEE-754 f32 mantissa"
-)]
-fn build_spatial_summary_and_hotspots(
-    frames: &[ResidueHseFrame],
-    map_buf: &EntropyMappingBuffer,
+struct SpatialSummaryBuildCtx<'a> {
+    frames: &'a [ResidueHseFrame],
+    map_buf: &'a EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
-    input: &HseSapInput<'_>,
-    sap_out: &SapSurfaceOutcome,
+    input: &'a HseSapInput<'a>,
+    atom_to_centroid_col: Option<&'a [Option<CentroidCol1>]>,
+    sap_out: &'a SapSurfaceOutcome,
+    q_masks: &'a HseQualityMasks,
+}
+
+fn build_spatial_summary_and_hotspots(
+    ctx: &SpatialSummaryBuildCtx<'_>,
     cys_audit: CysAuditOutcome,
 ) -> (
     Vec<ResidueSpatialHotspot>,
     SpatialConservationSummaryDto<ModelAtom>,
 ) {
+    let (frames, map_buf, morans_i_8a, input, sap_out, q_masks) = (
+        ctx.frames,
+        ctx.map_buf,
+        ctx.morans_i_8a,
+        ctx.input,
+        ctx.sap_out,
+        ctx.q_masks,
+    );
     let n = frames.len();
     let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
     let mut residues = Vec::with_capacity(n);
@@ -442,24 +533,37 @@ fn build_spatial_summary_and_hotspots(
         let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
 
         if let Some(residue_pos1) = input.atom_pos1_opt(i) {
-            record_hotspot_quadrant_and_candidate(
-                quadrant,
-                exp.is_mapped,
-                ResidueHotspotMetrics {
-                    residue_num: residue_pos1,
-                    hse_up: up,
-                    coord_8a: c8,
-                    shannon_entropy_bits: exp.shannon_entropy_1d,
-                    contact_entropy_8a: exp.contact_entropy_8a,
-                },
-                &mut quadrant_counts,
-                &mut surface_hotspot_candidates,
-            );
+            let is_folded = q_masks.is_folded_core_atom(input, i);
+            if is_folded {
+                if map_buf.mapped_count == 0 || exp.is_mapped {
+                    let centroid_col_1based = ctx
+                        .atom_to_centroid_col
+                        .and_then(|cols| cols.get(i).copied().flatten());
+                    let aa = input
+                        .residues
+                        .and_then(|seq| seq.get(i).map(|r| char::from(r.to_ascii_upper())));
+                    record_hotspot_quadrant_and_candidate(
+                        quadrant,
+                        exp.is_mapped,
+                        ResidueHotspotMetrics {
+                            residue_num: residue_pos1,
+                            centroid_col_1based,
+                            aa,
+                            hse_up: up,
+                            coord_8a: c8,
+                            shannon_entropy_bits: exp.shannon_entropy_1d,
+                            contact_entropy_8a: exp.contact_entropy_8a,
+                        },
+                        &mut quadrant_counts,
+                        &mut surface_hotspot_candidates,
+                    );
+                }
+                sum_coord_8a += u32::from(c8);
+                sum_hse_up += u32::from(up);
+                included_count += 1;
+            }
             let sap_globular = sap_out.sap_globular_flags.get(i).copied().unwrap_or(false);
             update_max_sap_center(input, i, sap_globular, sap_val, &mut max_sap_8a);
-            sum_coord_8a += u32::from(c8);
-            sum_hse_up += u32::from(up);
-            included_count += 1;
         }
 
         residues.push(ResidueSpatialHotspot {
@@ -477,30 +581,69 @@ fn build_spatial_summary_and_hotspots(
     }
 
     finalize_sorted_hotspots(&mut surface_hotspot_candidates);
+    let summary = assemble_spatial_summary_dto(
+        SpatialSummaryAssembleInput {
+            morans_i_8a,
+            spatial_tier,
+            sum_coord_8a,
+            sum_hse_up,
+            included_count,
+            quadrant_counts,
+            top_surface_hotspots: surface_hotspot_candidates,
+            max_sap_8a,
+        },
+        sap_out,
+        cys_audit,
+    );
+    (residues, summary)
+}
 
-    let (mean_coord_8a, mean_hse_up) = if included_count > 0 {
-        let inv_n = 1.0 / (included_count as f32);
+struct SpatialSummaryAssembleInput {
+    morans_i_8a: Option<f32>,
+    spatial_tier: SpatialConservationTier,
+    sum_coord_8a: u32,
+    sum_hse_up: u32,
+    included_count: u32,
+    quadrant_counts: HotspotQuadrantCounts,
+    top_surface_hotspots: Vec<HotspotResidueDto<ModelAtom>>,
+    max_sap_8a: f32,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Chain length n <= 65535 and sums <= 65535 * 255 = 16,711,425 < 2^24 are exact in IEEE-754 f32 mantissa"
+)]
+fn assemble_spatial_summary_dto(
+    acc: SpatialSummaryAssembleInput,
+    sap_out: &SapSurfaceOutcome,
+    cys_audit: CysAuditOutcome,
+) -> SpatialConservationSummaryDto<ModelAtom> {
+    let (mean_coord_8a, mean_hse_up) = if acc.included_count > 0 {
+        let inv_n = 1.0 / (acc.included_count as f32);
         (
-            ((sum_coord_8a as f32) * inv_n * 100.0).round() / 100.0,
-            ((sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
+            ((acc.sum_coord_8a as f32) * inv_n * 100.0).round() / 100.0,
+            ((acc.sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
         )
     } else {
         (0.0, 0.0)
     };
-    let summary = SpatialConservationSummaryDto {
-        morans_i_8a: morans_i_8a.map(|v| (v * 1000.0).round() / 1000.0),
-        spatial_tier,
+    let exposed_free_cysteines_truncated = cys_audit.exposed_free_cysteines.len()
+        < usize::from(cys_audit.exposed_free_cysteines_total_count);
+    SpatialConservationSummaryDto {
+        morans_i_8a: acc.morans_i_8a.map(|v| (v * 1000.0).round() / 1000.0),
+        spatial_tier: acc.spatial_tier,
         mean_coord_8a,
         mean_hse_up,
-        quadrant_counts,
-        top_surface_hotspots: surface_hotspot_candidates,
-        max_sap_8a,
+        quadrant_counts: acc.quadrant_counts,
+        top_surface_hotspots: acc.top_surface_hotspots,
+        max_sap_8a: acc.max_sap_8a,
         folded_surface_residues_count: sap_out.folded_surface_residues_count,
         disulfide_pairs: cys_audit.disulfide_pairs,
         disulfide_pairs_total_count: cys_audit.disulfide_pairs_total_count,
         interchain_disulfide_cysteines_count: cys_audit.interchain_disulfide_cysteines_count,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
         exposed_free_cysteines_total_count: cys_audit.exposed_free_cysteines_total_count,
+        exposed_free_cysteines_truncated,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
         metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
         metal_coordinated_residues: cys_audit.metal_coordinated_residues,
@@ -509,9 +652,7 @@ fn build_spatial_summary_and_hotspots(
             .ambiguous_cryoem_disulfide_cysteines_count,
         protected_interface_residues_count: sap_out.protected_interface_residues_count,
         structure_accession: None,
-    };
-
-    (residues, summary)
+    }
 }
 
 /// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
@@ -567,12 +708,24 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
 /// `hse_up`) and clamps Global Moran's $I_{8\text{\AA}}$ to `[-1.0, 1.0]` to bound spectral
 /// excursions from non-row-standardized Gaussian edge weights.
 #[must_use]
+pub fn compute_spatial_conservation_hse_sap_in<S>(
+    input: &HseSapInput<'_>,
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto<S>) {
+    compute_spatial_conservation_hse_sap_in_with_centroid_cols(input, None)
+}
+
+/// Variant of [`compute_spatial_conservation_hse_sap_in`] accepting an optional per-atom
+/// `0..atoms.len()` mapping onto 1-based cluster centroid columns (`CentroidCol1`) so
+/// `top_surface_hotspots` unambiguously links structure `residue_num` to `centroid_col_1based`
+/// (`INV-LANE-A-1`).
+#[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
 )]
-pub fn compute_spatial_conservation_hse_sap_in<S>(
+pub fn compute_spatial_conservation_hse_sap_in_with_centroid_cols<S>(
     input: &HseSapInput<'_>,
+    atom_to_centroid_col: Option<&[Option<CentroidCol1>]>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto<S>) {
     let atoms = input.atoms;
     let n = atoms.len();
@@ -588,13 +741,15 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
     let input = &canon_input;
 
     let mut frames = build_hse_frames(atoms);
-    let ref_segment_mask: Option<Vec<bool>> = matches!(
-        input.coord_mode,
-        super::dto::HseCoordinateMode::RefSegmentRebased { .. }
-    )
-    .then(|| (0..n).map(|i| input.includes_atom(i)).collect());
+    let q_masks = HseQualityMasks::for_input(input, n);
+    let folded_core_mask: Option<Vec<bool>> =
+        (input.col_entropies.is_some() && q_masks.needs_folded_core_mask(input)).then(|| {
+            (0..n)
+                .map(|i| q_masks.is_folded_core_atom(input, i))
+                .collect()
+        });
     let mut map_buf =
-        init_entropy_mapping_with_mask(n, input.col_entropies, ref_segment_mask.as_deref());
+        init_entropy_mapping_with_mask(n, input.col_entropies, folded_core_mask.as_deref());
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
         accumulate_hse_and_coord_8a_unmapped(&mut frames);
@@ -610,289 +765,25 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
         None
     };
 
-    let cys_audit = audit_3d_cysteines(input, &frames);
+    let cys_audit = audit_3d_cysteines_with_mask(input, &frames, q_masks.predicted_modeled_mask());
     let sap_out = compute_sap_surface_only(
         input,
         &frames,
         &cys_audit.per_residue_state,
         cys_audit.metal_coordinated_cysteines_count > 0,
+        &q_masks,
     );
     let (hotspots, summary) = build_spatial_summary_and_hotspots(
-        &frames,
-        &map_buf,
-        morans_i_8a,
-        input,
-        &sap_out,
+        &SpatialSummaryBuildCtx {
+            frames: &frames,
+            map_buf: &map_buf,
+            morans_i_8a,
+            input,
+            atom_to_centroid_col,
+            sap_out: &sap_out,
+            q_masks: &q_masks,
+        },
         cys_audit,
     );
     (hotspots, summary.reinterpret_coord_mode())
-}
-
-const CA_CONTIGUOUS_DIST_SQ_MAX: f32 = 4.5 * 4.5;
-
-#[inline]
-pub(super) fn is_peptide_window_contiguous(
-    atoms: &[BackboneResidueAtoms],
-    start: usize,
-    end_inclusive: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    if gap_runs.is_empty() {
-        (start..end_inclusive).all(|k| {
-            dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
-                && has_peptide_bond_continuity(&atoms[k], &atoms[k + 1])
-        })
-    } else {
-        (start..end_inclusive).all(|k| {
-            !has_gap_run_at_slice(gap_runs, k + 1)
-                && dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
-                && has_peptide_bond_continuity(&atoms[k], &atoms[k + 1])
-        })
-    }
-}
-
-#[inline]
-fn is_alpha_helical_i_i4_segment_canonical(
-    atoms: &[BackboneResidueAtoms],
-    start_idx: usize,
-    canon_gap_runs: &[PolymerGapRun],
-) -> bool {
-    if start_idx + 4 >= atoms.len() {
-        return false;
-    }
-    let d3 = sub(atoms[start_idx + 3].ca, atoms[start_idx].ca);
-    let d3_sq = dot(d3, d3);
-    let d4 = sub(atoms[start_idx + 4].ca, atoms[start_idx].ca);
-    let d4_sq = dot(d4, d4);
-    (20.25..=33.64).contains(&d3_sq)
-        && (25.00..=46.24).contains(&d4_sq)
-        && is_peptide_window_contiguous(atoms, start_idx, start_idx + 4, canon_gap_runs)
-}
-
-/// Returns `true` if the 5-residue segment `start_idx ..= start_idx + 4` has canonical
-/// $\alpha$-helical backbone $C_\alpha$ geometry ($d_{C_\alpha}(i, i+3)^2 \in [20.25, 33.64]\text{ \AA}^2$
-/// and $d_{C_\alpha}(i, i+4)^2 \in [25.00, 46.24]\text{ \AA}^2$, i.e. $4.5..5.8\text{ \AA}$ and $5.0..6.8\text{ \AA}$)
-/// **and** zero internal peptide breaks (`INV-COFACTOR-3D-HELIX-GATE-1`, `INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
-#[inline]
-#[must_use]
-pub fn is_alpha_helical_i_i4_segment(atoms: &[BackboneResidueAtoms], start_idx: usize) -> bool {
-    is_alpha_helical_i_i4_segment_canonical(atoms, start_idx, &[])
-}
-
-/// Polymer-gap-aware variant of [`is_alpha_helical_i_i4_segment`].
-#[inline]
-#[must_use]
-pub fn is_alpha_helical_i_i4_segment_with_gaps(
-    atoms: &[BackboneResidueAtoms],
-    start_idx: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
-    is_alpha_helical_i_i4_segment_canonical(atoms, start_idx, canon_gaps.as_ref())
-}
-
-/// Returns `true` if 0-based `idx` belongs to any overlapping 5-residue $\alpha$-helical segment.
-#[inline]
-#[must_use]
-pub fn is_residue_in_alpha_helix_3d(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
-    is_residue_in_alpha_helix_3d_with_gaps(atoms, idx, &[])
-}
-
-/// Polymer-gap-aware variant of [`is_residue_in_alpha_helix_3d`].
-#[inline]
-#[must_use]
-pub fn is_residue_in_alpha_helix_3d_with_gaps(
-    atoms: &[BackboneResidueAtoms],
-    idx: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    if idx >= atoms.len() {
-        return false;
-    }
-    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
-    let canon_slice = canon_gaps.as_ref();
-    (idx.saturating_sub(4)..=idx)
-        .any(|h| is_alpha_helical_i_i4_segment_canonical(atoms, h, canon_slice))
-}
-
-/// Closed residue-sequence context for Kabsch–Sander (1983) DSSP secondary-structure evaluation
-/// (`INV-LANE1-DSSP-PROLINE-2`).
-#[derive(Copy, Clone, Debug)]
-pub enum DsspResidueContext<'a> {
-    /// Residue identities are supplied; Proline (`Residue::P`) is physically excluded from
-    /// backbone amide `N-H` H-bond donation (Kabsch & Sander 1983).
-    WithResidues(&'a [Residue]),
-    /// Backbone-only geometry without sequence identities (legacy fallback; cannot exclude Proline).
-    BackboneOnly,
-}
-
-impl<'a> DsspResidueContext<'a> {
-    #[inline]
-    #[must_use]
-    pub const fn as_option(self) -> Option<&'a [Residue]> {
-        match self {
-            Self::WithResidues(res) => Some(res),
-            Self::BackboneOnly => None,
-        }
-    }
-}
-
-/// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
-/// core (exact Kabsch & Sander 1983 H-bond DSSP) that must be protected from `SERp` surface-entropy
-/// reduction mutagenesis (`3D-15`, Derewenda 2004/2011).
-///
-/// **Limitation**: Without residue identities, Proline amide `N-H` exclusion cannot be enforced.
-/// Callers that hold `residues` should prefer [`is_helical_or_sheet_core_with_residues_and_gaps`]
-/// (or call [`crate::dssp::compute_dssp_secondary_structure_with_gaps`] once per chain in $O(N)$ expected time).
-#[inline]
-#[must_use]
-pub fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
-    is_helical_or_sheet_core_canonical(atoms, DsspResidueContext::BackboneOnly, idx, &[])
-}
-
-#[inline]
-pub(super) fn is_helical_or_sheet_core_canonical(
-    atoms: &[BackboneResidueAtoms],
-    ctx: DsspResidueContext<'_>,
-    idx: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    if idx >= atoms.len() {
-        return false;
-    }
-    crate::dssp::compute_dssp_secondary_structure_with_gaps(atoms, ctx.as_option(), gap_runs)
-        .is_core(idx)
-}
-
-/// Polymer-gap-aware variant of [`is_helical_or_sheet_core`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
-///
-/// **Limitation**: Without residue identities, Proline amide `N-H` exclusion cannot be enforced;
-/// prefer [`is_helical_or_sheet_core_with_residues_and_gaps`] whenever sequence identities are available.
-#[inline]
-#[must_use]
-pub fn is_helical_or_sheet_core_with_gaps(
-    atoms: &[BackboneResidueAtoms],
-    idx: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
-    is_helical_or_sheet_core_canonical(
-        atoms,
-        DsspResidueContext::BackboneOnly,
-        idx,
-        canon_gaps.as_ref(),
-    )
-}
-
-/// Residue- and polymer-gap-aware Kabsch–Sander (1983) DSSP core predicate (`INV-LANE1-DSSP-PROLINE-2`),
-/// passing `Some(residues)` so Proline residues never fabricate physically impossible amide `N-H`
-/// hydrogen-bond donors.
-#[inline]
-#[must_use]
-pub fn is_helical_or_sheet_core_with_residues_and_gaps(
-    atoms: &[BackboneResidueAtoms],
-    residues: &[Residue],
-    idx: usize,
-    gap_runs: &[PolymerGapRun],
-) -> bool {
-    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
-    is_helical_or_sheet_core_canonical(
-        atoms,
-        DsspResidueContext::WithResidues(residues),
-        idx,
-        canon_gaps.as_ref(),
-    )
-}
-
-/// Finds the closest 0-based index of a sequence-distant 3rd divalent metal-coordinating residue
-/// (`Cys, His, Asp, Glu`) when `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad
-/// (`INV-WAVE3-METAL-COORD-3D-1`, `INV-WAVE5-HX3H-3D-ONLY-1`).
-#[inline]
-#[must_use]
-pub fn find_3d_third_metal_ligand_near_hx3h(
-    atoms: &[BackboneResidueAtoms],
-    residues: &[Residue],
-    start_idx: usize,
-) -> Option<usize> {
-    find_3d_third_metal_ligand_near_hx3h_masked(atoms, residues, start_idx, None)
-}
-
-/// Construct-crop-aware variant of [`find_3d_third_metal_ligand_near_hx3h`].
-#[inline]
-#[must_use]
-pub fn find_3d_third_metal_ligand_near_hx3h_masked(
-    atoms: &[BackboneResidueAtoms],
-    residues: &[Residue],
-    start_idx: usize,
-    excised_atom_mask: Option<&[bool]>,
-) -> Option<usize> {
-    find_3d_third_metal_ligand_near_hx3h_with_gaps(
-        atoms,
-        residues,
-        start_idx,
-        excised_atom_mask,
-        &[],
-    )
-}
-
-/// Polymer-gap-aware variant of [`find_3d_third_metal_ligand_near_hx3h_masked`].
-#[must_use]
-pub fn find_3d_third_metal_ligand_near_hx3h_with_gaps(
-    atoms: &[BackboneResidueAtoms],
-    residues: &[Residue],
-    start_idx: usize,
-    excised_atom_mask: Option<&[bool]>,
-    gap_runs: &[PolymerGapRun],
-) -> Option<usize> {
-    let n = atoms.len().min(residues.len());
-    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
-    let gap_runs = canon_gaps.as_ref();
-    if start_idx + 4 >= n
-        || is_mask_set(excised_atom_mask, start_idx)
-        || is_mask_set(excised_atom_mask, start_idx + 4)
-        || !is_alpha_helical_i_i4_segment_canonical(&atoms[..n], start_idx, gap_runs)
-    {
-        return None;
-    }
-    let cb0 = resolve_residue_cb(&atoms[start_idx]);
-    let cb4 = resolve_residue_cb(&atoms[start_idx + 4]);
-    let mid = [
-        f32::midpoint(cb0[0], cb4[0]),
-        f32::midpoint(cb0[1], cb4[1]),
-        f32::midpoint(cb0[2], cb4[2]),
-    ];
-    let mut best: Option<(usize, f32)> = None;
-    for (k, &res) in residues.iter().take(n).enumerate() {
-        let sep0 = polymer_sep_slice(gap_runs, k.min(start_idx), k.max(start_idx));
-        let sep4 = polymer_sep_slice(gap_runs, k.min(start_idx + 4), k.max(start_idx + 4));
-        if is_mask_set(excised_atom_mask, k) || sep0 < 6 || sep4 < 6 {
-            continue;
-        }
-        if !matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {
-            continue;
-        }
-        let cb_k = resolve_residue_cb(&atoms[k]);
-        let d0 = sub(cb_k, cb0);
-        let d4 = sub(cb_k, cb4);
-        if dot(d0, d0).min(dot(d4, d4)) < 3.20 * 3.20 {
-            continue;
-        }
-        let dm = sub(cb_k, mid);
-        let dm_sq = dot(dm, dm);
-        if dm_sq <= 8.00 * 8.00 && best.is_none_or(|(_, b_sq)| dm_sq < b_sq) {
-            best = Some((k, dm_sq));
-        }
-    }
-    best.map(|(k, _)| k)
-}
-
-/// Returns `true` if `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad with a 3rd ligand.
-#[inline]
-#[must_use]
-pub fn has_3d_third_metal_ligand_near_hx3h(
-    atoms: &[BackboneResidueAtoms],
-    residues: &[Residue],
-    start_idx: usize,
-) -> bool {
-    find_3d_third_metal_ligand_near_hx3h(atoms, residues, start_idx).is_some()
 }

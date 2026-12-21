@@ -381,7 +381,7 @@ pub struct QueryParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "FROM <vault|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...]."
+            description = "FROM <vault|structures> [WHERE family/clade/motif/arch='PF1~PF2'/...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...]."
         )
     )]
     pub query: String,
@@ -1050,6 +1050,39 @@ pub enum MsaSynthesisRequest {
     },
 }
 
+/// Closed 1-byte `ColabFold` synthesis mode enum for `pvault_materialize_msa`
+/// (`size_of::<Option<McpMsaMode>>() == 1`, fail-closed serde validation; `INV-LANE-A-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpMsaMode {
+    #[default]
+    All = 1,
+    Unpaired = 2,
+    Paired = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<McpMsaMode>>() == 1);
+
+impl McpMsaMode {
+    /// Resolves this lean MCP mode into the concrete [`ColabFoldSearchMode`] for `num_chains`.
+    #[inline]
+    #[must_use]
+    pub const fn to_colabfold_search_mode(self, num_chains: usize) -> ColabFoldSearchMode {
+        match self {
+            Self::All => {
+                if num_chains >= 2 {
+                    ColabFoldSearchMode::UnpairedAndPaired
+                } else {
+                    ColabFoldSearchMode::UnpairedOnly
+                }
+            }
+            Self::Unpaired => ColabFoldSearchMode::UnpairedOnly,
+            Self::Paired => ColabFoldSearchMode::PairedOnly,
+        }
+    }
+}
+
 /// Typed parameters for `pvault_materialize_msa` (5 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1065,7 +1098,7 @@ pub struct MaterializeMsaParams {
     pub target: McpTargetId,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(schema_with = "schema_msa_mode"))]
-    pub mode: Option<String>,
+    pub mode: Option<McpMsaMode>,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -1243,19 +1276,10 @@ impl MaterializeMsaParams {
                 if target_text_is_fasta_or_sequence(trimmed) {
                     let parsed_chains = pvault_query::colabfold::parse_colabfold_fasta(trimmed)?;
                     let num_chains = parsed_chains.len().max(1);
-                    let raw_mode = self.mode.as_deref().unwrap_or("all").trim();
-                    // Keep MCP's lean 3-value `mode` enum ("all" | "unpaired" | "paired") mapping
-                    // "all" on multimers to combined unpaired+paired synthesis without bloating
-                    // MCP's tool schema (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
-                    let mode = if raw_mode.is_empty() || raw_mode.eq_ignore_ascii_case("all") {
-                        if num_chains >= 2 {
-                            ColabFoldSearchMode::UnpairedAndPaired
-                        } else {
-                            ColabFoldSearchMode::UnpairedOnly
-                        }
-                    } else {
-                        ColabFoldSearchMode::from_wire_mode(raw_mode, num_chains)
-                    };
+                    let mode = self
+                        .mode
+                        .unwrap_or_default()
+                        .to_colabfold_search_mode(num_chains);
                     return Ok(MsaSynthesisRequest::ColabFoldMultimer {
                         fasta_query: trimmed.to_owned(),
                         mode,
@@ -1342,7 +1366,7 @@ mod tests {
     #[test]
     fn mcp_mode_all_preserves_multimer_unpaired_and_paired() {
         let fasta = ">A\nMKTAYIAKQRQISFVKSHFSRQLEERLGL\n>B\nACDEFGHIKLMNPQRSTVWYACDEFGHIK\n";
-        for mode in [None, Some("all".to_owned()), Some("ALL".to_owned())] {
+        for mode in [None, Some(McpMsaMode::All)] {
             let p = MaterializeMsaParams {
                 vault: None,
                 target: McpTargetId::Text(fasta.to_owned()),
@@ -1359,6 +1383,34 @@ mod tests {
                     panic!("expected ColabFoldMultimer, got {other:?}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mcp_materialize_msa_mode_rejects_unknown_strings_fail_closed() {
+        for bad in ["colabfold_msa", "", "ALL", "single_chain"] {
+            let err = serde_json::from_value::<MaterializeMsaParams>(serde_json::json!({
+                "target": ">A\nMKTAYIAKQRQISFVKSHFSRQLEERLGL\n",
+                "mode": bad
+            }))
+            .expect_err("unknown mode string must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("all") && msg.contains("unpaired") && msg.contains("paired"),
+                "error must list valid modes for '{bad}': {msg}"
+            );
+        }
+        for (raw, expected) in [
+            ("all", McpMsaMode::All),
+            ("unpaired", McpMsaMode::Unpaired),
+            ("paired", McpMsaMode::Paired),
+        ] {
+            let p: MaterializeMsaParams = serde_json::from_value(serde_json::json!({
+                "target": ">A\nMKTAYIAKQRQISFVKSHFSRQLEERLGL\n",
+                "mode": raw
+            }))
+            .expect("valid mode must deserialize");
+            assert_eq!(p.mode, Some(expected));
         }
     }
 }

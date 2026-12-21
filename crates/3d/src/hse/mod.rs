@@ -9,6 +9,7 @@
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
 mod apo_metal;
+mod backbone_geom;
 mod cmm;
 mod contacts;
 mod coord_mode;
@@ -32,6 +33,14 @@ mod tests;
 mod thiolate_cluster;
 mod workbench_profile;
 
+pub use self::backbone_geom::{
+    DsspResidueContext, find_3d_third_metal_ligand_near_hx3h,
+    find_3d_third_metal_ligand_near_hx3h_masked, find_3d_third_metal_ligand_near_hx3h_with_gaps,
+    has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment,
+    is_alpha_helical_i_i4_segment_with_gaps, is_helical_or_sheet_core,
+    is_helical_or_sheet_core_with_gaps, is_helical_or_sheet_core_with_residues_and_gaps,
+    is_residue_in_alpha_helix_3d, is_residue_in_alpha_helix_3d_with_gaps,
+};
 pub use self::cmm::{
     ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, ClusterOrganicSupport, CompactShellFlags, MetalClass,
     MetalCoordinationVerdict, MetalShellGeometrySummary,
@@ -93,15 +102,10 @@ pub use self::excised_disulfide::{
     find_excised_native_disulfide_partners, solve_native_template_disulfide_pairs,
 };
 pub use self::exposure::{
-    DsspResidueContext, compute_outward_sidechain_unit_vector,
-    compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
-    compute_spatial_conservation_hse_sap_in, compute_spatial_conservation_hse_sap_with_input,
-    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
-    find_3d_third_metal_ligand_near_hx3h_with_gaps, has_3d_third_metal_ligand_near_hx3h,
-    is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
-    is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps,
-    is_helical_or_sheet_core_with_residues_and_gaps, is_residue_in_alpha_helix_3d,
-    is_residue_in_alpha_helix_3d_with_gaps,
+    compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
+    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_in,
+    compute_spatial_conservation_hse_sap_in_with_centroid_cols,
+    compute_spatial_conservation_hse_sap_with_input,
 };
 pub use self::first_shell_verify::{
     METAL_FIRST_SHELL_CARBOXYLATE_MAX_A, verify_soft_ch_first_shell_excludes_carboxylates,

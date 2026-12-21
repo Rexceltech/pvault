@@ -17,12 +17,8 @@ use crate::protocol::{
 };
 use pvault_audit::{ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt};
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{
-    CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue,
-};
-use pvault_query::colabfold::{
-    ColabFoldSearchMode, MultiClusterMsaQuery, ParalogPairingStrategy, VaultColabFoldExt,
-};
+use pvault_core::types::{CentroidColSpan0, ClusterId, PercentageRange, QueryColSpan0, Residue};
+use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, LookupQuery, MAX_DMS_WINDOW_COLS,
     MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
@@ -33,7 +29,7 @@ use pvault_query::service::{
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::NonZeroU32;
 use std::time::Instant;
 
 const DEFAULT_MCP_MSA_MAX_SEQUENCES: usize = 128;
@@ -125,55 +121,6 @@ impl<S: VaultStorage> McpServer<S> {
         payload.insert("preview_truncated".to_owned(), json!(preview_truncated));
         payload.insert("total_bytes".to_owned(), json!(total_bytes));
         Ok(Value::Object(payload))
-    }
-
-    fn materialize_multi_cluster_msa(
-        &mut self,
-        ctx: &MsaMaterializeContext<'_, S>,
-        cluster_ids: &[ClusterId],
-    ) -> anyhow::Result<Value> {
-        let reader = ctx.svc.reader();
-        let raw_max = ctx
-            .params
-            .max_sequences
-            .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
-        let max_rows =
-            NonZeroU32::new(u32::try_from(raw_max).unwrap_or(128)).unwrap_or(NonZeroU32::MIN);
-        let mut mc_query = MultiClusterMsaQuery::new("query", ctx.query_residues);
-        mc_query.min_centroid_pct_id = Percentage::ZERO;
-        mc_query.max_clusters =
-            NonZeroU16::new(u16::try_from(cluster_ids.len().min(64)).unwrap_or(8))
-                .unwrap_or(NonZeroU16::MIN);
-        mc_query.max_total_seqs = max_rows;
-        mc_query.subsampling = ctx.subsampling;
-        mc_query.filter = ClusterFacetFilter {
-            tax_ids: &[],
-            exclude_tax_ids: &[],
-            pct_id: PercentageRange::ALL,
-            coverage: PercentageRange::ALL,
-            candidate_seqs: ctx.where_bm,
-            ..Default::default()
-        };
-        let bundle = reader.synthesize_query_msa(&mc_query)?;
-        let sequences_written = bundle.member_slab.len() + 1;
-        let a3m_bytes = bundle.to_wire_bytes(
-            pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
-        );
-        let mut payload = serde_json::Map::new();
-        payload.insert(
-            "cluster_count".to_owned(),
-            json!(bundle.matched_clusters.len()),
-        );
-        payload.insert("sequences_written".to_owned(), json!(sequences_written));
-        payload.insert(
-            "centroid_columns".to_owned(),
-            json!(ctx.query_residues.len()),
-        );
-        payload.insert(
-            "elapsed_ms".to_owned(),
-            json!(ctx.start.elapsed().as_secs_f64() * 1000.0),
-        );
-        self.finalize_monomer_a3m_payload(ctx.params.output_path.as_deref(), a3m_bytes, payload)
     }
 
     fn materialize_colabfold_multimer(
@@ -332,7 +279,7 @@ impl<S: VaultStorage> McpServer<S> {
                     target_trimmed,
                     params.where_clause.as_deref(),
                 )?;
-                let cluster_ids = self.resolve_mcp_cluster_ids(
+                let cluster_id = self.resolve_materialize_msa_single_cluster(
                     &svc,
                     Some(concrete_vname.as_str()),
                     target_trimmed,
@@ -360,11 +307,7 @@ impl<S: VaultStorage> McpServer<S> {
                     start,
                 };
 
-                if cluster_ids.len() > 1 && !query_residues.is_empty() {
-                    return self.materialize_multi_cluster_msa(&ctx, &cluster_ids);
-                }
-
-                self.materialize_single_cluster_msa(&ctx, cluster_ids[0])
+                self.materialize_single_cluster_msa(&ctx, cluster_id)
             }
         }
     }
@@ -662,11 +605,12 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         // Batch/DMS parent sub-objects were stripped: NEVER emit without a lossless recovery
-        // handle, and NEVER insert into AuditReportStore unless the handle placeholder fits <= 8 KiB.
+        // handle + populated-only drill_down URIs, and NEVER insert into AuditReportStore unless
+        // the handle+drill_down placeholder fits <= 8 KiB (`INV-LANE-A-6`).
         let Some(placeholder) = self.audit_handle_policy.placeholder_handle() else {
             return Ok(None);
         };
-        mcp_inline_resp.report_handle = Some(placeholder);
+        mcp_inline_resp.set_report_handle_with_drilldown(Some(placeholder), canonical_report);
         let (probe_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
         let fits_with_handle = wrap_lossless_tool_call_response(
             spec.req_id.clone(),
@@ -675,7 +619,7 @@ impl<S: VaultStorage> McpServer<S> {
         )?
         .is_some();
         if !fits_with_handle {
-            mcp_inline_resp.report_handle = None;
+            mcp_inline_resp.set_report_handle_with_drilldown(None, canonical_report);
             return Ok(None);
         }
         let Some(real_handle) = maybe_register_audit_handle(
@@ -685,10 +629,10 @@ impl<S: VaultStorage> McpServer<S> {
             spec.resolved_cid,
             std::sync::Arc::clone(canonical_raw),
         ) else {
-            mcp_inline_resp.report_handle = None;
+            mcp_inline_resp.set_report_handle_with_drilldown(None, canonical_report);
             return Ok(None);
         };
-        mcp_inline_resp.report_handle = Some(real_handle);
+        mcp_inline_resp.set_report_handle_with_drilldown(Some(real_handle), canonical_report);
         let (final_val, _) = serialize_normalized_audit_json(mcp_inline_resp)?;
         if wrap_lossless_tool_call_response(
             spec.req_id.clone(),
@@ -703,7 +647,7 @@ impl<S: VaultStorage> McpServer<S> {
                 has_evidence,
             )));
         }
-        mcp_inline_resp.report_handle = None;
+        mcp_inline_resp.set_report_handle_with_drilldown(None, canonical_report);
         Ok(None)
     }
 
@@ -721,6 +665,7 @@ impl<S: VaultStorage> McpServer<S> {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: std::collections::BTreeMap::new(),
             report,
         };
         let (_, canonical_json_str) = serialize_normalized_audit_json(&canonical_resp)?;
@@ -782,6 +727,7 @@ impl<S: VaultStorage> McpServer<S> {
         if spec.requested_detail != pvault_audit::AuditDetailLevel::Summary
             && let Some(compacted_payload) = try_stage1_and_stage2_inline_compaction(
                 &mcp_inline_resp,
+                &canonical_resp.report,
                 &spill,
                 has_dna,
                 spec.req_id,
@@ -1064,12 +1010,13 @@ fn run_resolved_construct_audit<S: VaultStorage>(
 
 fn try_stage1_and_stage2_inline_compaction(
     inline_resp: &McpAuditInlineResponse,
+    canonical_report: &ConstructAuditReportDto,
     spill: &AuditSpillPointers,
     has_dna: bool,
     req_id: &Value,
 ) -> anyhow::Result<Option<ConstructAuditWirePayload>> {
     let mut compacted = inline_resp.clone();
-    compacted.report_handle = spill.report_handle;
+    compacted.set_report_handle_with_drilldown(spill.report_handle, canonical_report);
     compacted.report_path.clone_from(&spill.report_path);
     compacted.download_url.clone_from(&spill.download_url);
     compacted.report_bytes = Some(spill.report_bytes);
@@ -1400,6 +1347,7 @@ mod pass1_batch_tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: std::collections::BTreeMap::new(),
             report,
         }
     }
@@ -1428,11 +1376,25 @@ mod pass1_batch_tests {
             report_bytes: 12_000,
         };
 
-        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(11))
-            .expect("compaction ok");
+        let compacted = try_stage1_and_stage2_inline_compaction(
+            &inline,
+            &inline.report,
+            &spill,
+            false,
+            &json!(11),
+        )
+        .expect("compaction ok");
         let Some(ConstructAuditWirePayload::InlineEvidenceTrimmed(val)) = compacted else {
             panic!("expected Stage-1 InlineEvidenceTrimmed under 8 KiB budget");
         };
+        assert_eq!(
+            val["drill_down"]["findings"],
+            json!("pvault://audit/@a_0001/findings?offset=0")
+        );
+        assert_eq!(
+            val["drill_down"]["raw"],
+            json!("pvault://audit/@a_0001/raw?offset=0")
+        );
 
         let frame =
             wrap_lossless_tool_call_response(json!(11), val.clone(), MAX_MCP_EVIDENCE_INLINE_BYTES)
@@ -1500,11 +1462,21 @@ mod pass1_batch_tests {
             report_bytes: 24_000,
         };
 
-        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, true, &json!(12))
-            .expect("compaction ok");
+        let compacted = try_stage1_and_stage2_inline_compaction(
+            &inline,
+            &inline.report,
+            &spill,
+            true,
+            &json!(12),
+        )
+        .expect("compaction ok");
         let Some(ConstructAuditWirePayload::InlineDnaBounded(val)) = compacted else {
             panic!("expected Stage-1 + Stage-2 InlineDnaBounded");
         };
+        assert_eq!(
+            val["drill_down"]["dna"],
+            json!("pvault://audit/@a_0002/dna")
+        );
         let frame =
             wrap_lossless_tool_call_response(json!(12), val.clone(), MAX_MCP_DNA_INLINE_BYTES)
                 .expect("wrap 8k")
@@ -1552,8 +1524,14 @@ mod pass1_batch_tests {
             report_bytes: 12_000,
         };
 
-        let compacted = try_stage1_and_stage2_inline_compaction(&inline, &spill, false, &json!(13))
-            .expect("compaction ok");
+        let compacted = try_stage1_and_stage2_inline_compaction(
+            &inline,
+            &inline.report,
+            &spill,
+            false,
+            &json!(13),
+        )
+        .expect("compaction ok");
         let Some(ConstructAuditWirePayload::InlineEvidenceTrimmed(val)) = compacted else {
             panic!("expected InlineEvidenceTrimmed under disabled handle policy");
         };
@@ -1563,6 +1541,7 @@ mod pass1_batch_tests {
                 .expect("Stage-1 disabled-handle report must fit <= 8,192 B");
         assert!(frame.len() <= MAX_MCP_EVIDENCE_INLINE_BYTES);
         assert!(val.get("report_handle").is_none());
+        assert!(val.get("drill_down").is_none());
         assert!(!frame.contains("pvault://audit/"));
     }
 }

@@ -2970,3 +2970,134 @@ fn test_mcp_chainsaw_include_rescue_rejected_and_charge_curve_stripped() -> anyh
     }
     Ok(())
 }
+
+#[test]
+fn test_lane_a_mcp_materialize_msa_guards_and_lookup_omission() -> anyhow::Result<()> {
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let seq_a = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let seq_b = "MNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let sto_pf = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DOM1\n#=GF AC PF13738.1\nsp|Q8IWF2|FXRD2_HUMAN/34-63 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DOM2\n#=GF AC PF32047.1\nsp|Q8IWF2|FXRD2_HUMAN/401-430 {seq_b}\n//\n"
+    );
+    let sto_sp = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FXRD2\n#=GF AC SP00001\nsp|Q8IWF2|FXRD2_HUMAN {seq_a}{seq_b}\n//\n"
+    );
+    let pf_path = tmp.path().join("pfam.pvault");
+    let sp_path = tmp.path().join("sprot.pvault");
+    let mut w_pf =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_pf.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&pf_path)?;
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sp_path)?;
+
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&pf_path)?)?);
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sp_path)?)?);
+    let mut mcp = crate::McpServer::with_shared(Arc::clone(&r_sp))
+        .with_default_vault_name("sprot")
+        .with_named_vault("sprot", VaultService::new(Arc::clone(&r_sp)))
+        .with_named_vault("pfam", VaultService::new(Arc::clone(&r_pf)))
+        .with_vault_group("all", vec!["sprot".to_owned(), "pfam".to_owned()]);
+
+    let bad_mode = mcp
+        .call_tool(
+            "pvault_materialize_msa",
+            &json!({ "target": format!(">A\n{seq_a}\n"), "mode": "colabfold_msa" }),
+        )
+        .expect_err("invalid mode string must fail closed");
+    assert!(bad_mode.to_string().contains("unpaired"));
+
+    let q_multi = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM pfam WHERE len >= 10" }),
+    )?;
+    let multi_h = q_multi["handle_id"].as_str().expect("handle").to_owned();
+    let multi_err = mcp
+        .call_tool("pvault_materialize_msa", &json!({ "target": multi_h }))
+        .expect_err("multi-cluster handle must fail closed in materialize_msa");
+    let multi_msg = multi_err.to_string();
+    assert!(
+        multi_msg.contains("spans 2 clusters")
+            && multi_msg.contains("PF13738")
+            && multi_msg.contains("PF32047")
+    );
+
+    let lk_pf = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "pfam", "query": "Q8IWF2" }),
+    )?;
+    assert_eq!(lk_pf["additional_domains_omitted"], json!(1));
+    assert!(
+        lk_pf["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("mode='domain_architecture'"))
+    );
+
+    let lk_all = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "all", "query": "Q8IWF2" }),
+    )?;
+    assert_eq!(lk_all["additional_domains_omitted"], json!(1));
+    assert!(lk_all["hint"].as_str().is_some_and(|h| h.contains("pfam")));
+
+    let export_path = tmp.path().join("q8iwf2.tsv");
+    let lk_exp = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "vault": "all",
+            "query": "Q8IWF2",
+            "output_path": export_path.to_string_lossy()
+        }),
+    )?;
+    assert_eq!(lk_exp["additional_domains_omitted"], json!(1));
+    assert!(lk_exp["hint"].as_str().is_some());
+    Ok(())
+}
+
+#[test]
+fn test_lane_a_mcp_under_budget_evaluate_construct_emits_drilldown() -> anyhow::Result<()> {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let fix = mcp_audit_prop_fixture();
+    let mut mcp_audit = crate::McpServer::with_shared(Arc::clone(&fix.reader))
+        .with_structure_vault(Arc::clone(&fix.p3d));
+    let wt1 = fix.seq_str.chars().next().expect("wt1");
+    let to1 = if wt1 == 'A' { 'V' } else { 'A' };
+    let mut_resp = mcp_audit.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "parent": fix.seq_str,
+            "mutations": [format!("V01={wt1}1{to1}")],
+        }),
+    )?;
+    let handle = mut_resp["report_handle"]
+        .as_str()
+        .expect("compact batch call must emit report_handle");
+    let drill = mut_resp["drill_down"]
+        .as_object()
+        .expect("under-budget report_handle response must include drill_down");
+    assert_eq!(
+        drill.get("raw").and_then(serde_json::Value::as_str),
+        Some(format!("pvault://audit/@{handle}/raw?offset=0").as_str())
+    );
+    let raw_bytes = serde_json::to_vec(&mut_resp)?.len();
+    assert!(
+        raw_bytes <= crate::MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+        "inline response with drill_down exceeded 8 KiB: {raw_bytes}"
+    );
+    Ok(())
+}

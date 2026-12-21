@@ -3,7 +3,9 @@
 
 pub(super) use super::coord_mode::HseCoordinateMode;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
-use pvault_core::types::{CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue};
+use pvault_core::types::{
+    CentroidCol1, CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue,
+};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
@@ -601,13 +603,17 @@ pub struct HotspotQuadrantCounts {
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct HotspotResidueDto<S = Construct> {
     pub residue_num: Pos1<S>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centroid_col_1based: Option<CentroidCol1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa: Option<char>,
     pub hse_up: u8,
     pub coord_8a: u8,
     pub shannon_entropy_bits: f32,
     pub contact_entropy_8a: f32,
 }
 
-use pvault_core::wire::serde_skip::is_zero_u16;
+use pvault_core::wire::serde_skip::{is_false, is_zero_u16};
 
 /// Whole-structure 3D spatial conservation, `HSE × H` hotspot, continuous `SAP-8Å` peak
 /// (for 3D ribbon coloring & PROSS rescue), and Cysteine disulfide/free-thiol/metal summary DTO.
@@ -633,6 +639,8 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub exposed_free_cysteines_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exposed_free_cysteines_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -676,6 +684,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
+            exposed_free_cysteines_truncated: false,
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
@@ -684,6 +693,33 @@ impl<S> SpatialConservationSummaryDto<S> {
             protected_interface_residues_count: 0,
             structure_accession: None,
         }
+    }
+
+    /// Truncates `exposed_free_cysteines` to `max_len` while preserving
+    /// `exposed_free_cysteines_total_count` and synchronizing `exposed_free_cysteines_truncated`
+    /// (`INV-LANE-A-3`).
+    #[inline]
+    pub fn truncate_exposed_free_cysteines(&mut self, max_len: usize) {
+        self.exposed_free_cysteines.truncate(max_len);
+        self.exposed_free_cysteines_truncated = self.exposed_free_cysteines.len()
+            < usize::from(self.exposed_free_cysteines_total_count);
+    }
+
+    /// Clears cysteine/surface-audit detail fields (used on compact cluster inspection responses)
+    /// while keeping `exposed_free_cysteines_truncated == false` (`INV-LANE-A-3`).
+    #[inline]
+    pub fn clear_cysteine_and_surface_details(&mut self) {
+        self.folded_surface_residues_count = 0;
+        self.disulfide_pairs.clear();
+        self.disulfide_pairs_total_count = 0;
+        self.exposed_free_cysteines.clear();
+        self.exposed_free_cysteines_total_count = 0;
+        self.exposed_free_cysteines_truncated = false;
+        self.buried_free_cysteines_count = 0;
+        self.metal_coordinated_cysteines_count = 0;
+        self.ambiguous_cryoem_disulfide_pairs.clear();
+        self.ambiguous_cryoem_disulfide_cysteines_count = 0;
+        self.protected_interface_residues_count = 0;
     }
 
     #[must_use]
@@ -697,6 +733,8 @@ impl<S> SpatialConservationSummaryDto<S> {
             .filter_map(|h| {
                 Some(HotspotResidueDto {
                     residue_num: map_pos(h.residue_num)?,
+                    centroid_col_1based: h.centroid_col_1based,
+                    aa: h.aa,
                     hse_up: h.hse_up,
                     coord_8a: h.coord_8a,
                     shannon_entropy_bits: h.shannon_entropy_bits,
@@ -719,7 +757,7 @@ impl<S> SpatialConservationSummaryDto<S> {
                 })
             })
             .collect();
-        let exposed_free_cysteines = self
+        let exposed_free_cysteines: Vec<ExposedFreeCysDto<Dst>> = self
             .exposed_free_cysteines
             .into_iter()
             .filter_map(|c| {
@@ -753,6 +791,8 @@ impl<S> SpatialConservationSummaryDto<S> {
         let ambiguous_cryoem_disulfide_cysteines_count =
             u16::try_from(ambiguous_cryoem_disulfide_pairs.len().saturating_mul(2))
                 .unwrap_or(u16::MAX);
+        let exposed_free_cysteines_truncated =
+            exposed_free_cysteines.len() < usize::from(self.exposed_free_cysteines_total_count);
         SpatialConservationSummaryDto {
             morans_i_8a: self.morans_i_8a,
             spatial_tier: self.spatial_tier,
@@ -767,6 +807,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
+            exposed_free_cysteines_truncated,
             buried_free_cysteines_count: self.buried_free_cysteines_count,
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,

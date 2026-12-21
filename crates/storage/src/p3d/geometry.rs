@@ -11,17 +11,19 @@ use crate::backend::VaultStorage;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
-use pvault_3d::hse::{HseCoordinateMode, HseSapInput};
+use pvault_3d::hse::{HseCoordinateMode, HseSapInput, PerResidue3dQuality};
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt, compute_kabsch_tm_score};
 use pvault_3d::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, compute_backbone_rmsd, dist_sq,
 };
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+use pvault_core::biophysics::{SignalPeptideOverride, resolve_signal_peptide_residues};
 use pvault_core::types::{
-    ByteExtent, Canonical, CanonicalPos1, CanonicalPosError, CanonicalSpan1, CofactorCode,
-    P3dChainId, PolymerGapRun, RawRefSeqSegment, RefSegmentTarget, Residue, State3Di,
-    canonical_envelope_1based_with_segments, canonical_pos_1based_for_atom_with_segments,
-    canonicalize_polymer_gap_runs, translate_canonical_pos_1based_with_segments,
+    ByteExtent, Canonical, CanonicalPos1, CanonicalPosError, CanonicalSpan1, CentroidCol1,
+    CofactorCode, P3dChainId, PolymerGapRun, PolypeptideSlice, RawRefSeqSegment, RefSegmentTarget,
+    Residue, SequenceTermini, State3Di, canonical_envelope_1based_with_segments,
+    canonical_pos_1based_for_atom_with_segments, canonicalize_polymer_gap_runs,
+    resolve_target_ref_accession, translate_canonical_pos_1based_with_segments,
 };
 
 enum FullChainAtomsState {
@@ -56,12 +58,89 @@ pub struct GeometryReportEvalInput<'a> {
     pub precomputed_3di: Option<&'a [State3Di]>,
     pub contact_pairs: &'a [ResidueContactQuery],
     pub col_entropies: Option<&'a [f32]>,
+    pub atom_to_centroid_col: Option<&'a [Option<CentroidCol1>]>,
+    pub is_experimental: bool,
+    pub termini: SequenceTermini,
+    pub signal_peptide_override: SignalPeptideOverride,
     pub bound_cofactors: &'a [CofactorCode],
     pub raw_cofactor_contacts_0based: &'a [u16],
     /// Optional piecewise-affine `PV3DREF1` reference segments for chimeric chains (`&[]` on linear chains).
     pub ref_segments: &'a [RawRefSeqSegment],
     /// Active reference accession target for `ref_segments` (`RefSegmentTarget::PrimaryAccession` on linear/chain-ID queries).
     pub ref_segment_target: RefSegmentTarget<'a>,
+}
+
+/// Cohesive input descriptor for gap-free, target-frame-contiguous N-terminal signal-peptide
+/// excision shared by `measure_3d_geometry` and `inspect_cluster` (`INV-LANE-A-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct SignalPeptideExcisionInput<'a> {
+    pub origin_0based: u16,
+    pub seq_residues: &'a [Residue],
+    pub canon_gap_runs: &'a [PolymerGapRun],
+    pub termini: SequenceTermini,
+    pub signal_peptide_override: SignalPeptideOverride,
+    pub ref_segments: &'a [RawRefSeqSegment],
+    pub ref_segment_target: RefSegmentTarget<'a>,
+}
+
+/// Builds a per-atom `excised_atom_mask` covering a cleaved N-terminal signal peptide (`1..=cleavage_end`)
+/// strictly when canonical residue 1 sits at physical atom index `0` with an intact N-terminus and
+/// zero leading/interior `PolymerGapRun` inside `1..=cleavage_end` (`INV-LANE-A-2`).
+#[must_use]
+pub fn build_n_terminal_sp_excised_mask(
+    input: &SignalPeptideExcisionInput<'_>,
+) -> Option<Vec<bool>> {
+    let n = input.seq_residues.len();
+    if n == 0 || !input.termini.has_intact_n_term() {
+        return None;
+    }
+    if input
+        .canon_gap_runs
+        .first()
+        .is_some_and(|g| g.atom_idx == 0 && g.missing_residues > 0)
+    {
+        return None;
+    }
+
+    let (eval_slice, eval_termini) = if input.ref_segments.is_empty() {
+        if input.origin_0based != 0 {
+            return None;
+        }
+        (input.seq_residues, input.termini)
+    } else {
+        let target_acc =
+            resolve_target_ref_accession(input.ref_segments, input.ref_segment_target)?;
+        let seg = input.ref_segments.iter().find(|s| {
+            s.ref_accession == target_acc && s.ref_start_1based == 1 && s.chain_atom_start == 0
+        })?;
+        let seg_end = usize::from(seg.chain_atom_end).min(n);
+        if seg_end == 0 {
+            return None;
+        }
+        (&input.seq_residues[..seg_end], SequenceTermini::INTACT_N)
+    };
+
+    let sp = resolve_signal_peptide_residues(
+        PolypeptideSlice::with_termini(eval_slice, eval_termini),
+        input.signal_peptide_override,
+    );
+    if !sp.has_signal_peptide || sp.cleavage_end == 0 {
+        return None;
+    }
+    let end = usize::from(sp.cleavage_end).min(eval_slice.len());
+    if end == 0 {
+        return None;
+    }
+    if input
+        .canon_gap_runs
+        .iter()
+        .any(|g| g.missing_residues > 0 && usize::from(g.atom_idx) < end)
+    {
+        return None;
+    }
+    let mut mask = vec![false; n];
+    mask[..end].fill(true);
+    Some(mask)
 }
 
 #[inline]
@@ -188,6 +267,10 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         precomputed_3di,
         contact_pairs,
         col_entropies,
+        atom_to_centroid_col: None,
+        is_experimental: false,
+        termini: SequenceTermini::NONE,
+        signal_peptide_override: SignalPeptideOverride::Predicted,
         bound_cofactors: &[],
         raw_cofactor_contacts_0based: &[],
         ref_segments: &[],
@@ -269,17 +352,36 @@ fn build_spatial_and_cofactor_summary(
                 .unwrap_or(input.raw_cofactor_contacts_0based),
             chi_frame: Some(&input.ensemble.state0),
         });
+    let sp_excised_mask = build_n_terminal_sp_excised_mask(&SignalPeptideExcisionInput {
+        origin_0based: input.origin_0based,
+        seq_residues: input.seq_residues,
+        canon_gap_runs,
+        termini: input.termini,
+        signal_peptide_override: input.signal_peptide_override,
+        ref_segments: input.ref_segments,
+        ref_segment_target: input.ref_segment_target,
+    });
+    let quality_track = PerResidue3dQuality::from_quality_q(
+        input.is_experimental,
+        &input.ensemble.state0.quality_q,
+    );
     let (_, spatial_summary) =
-        pvault_3d::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
-            residues: Some(input.seq_residues),
-            chi_frame: Some(&input.ensemble.state0),
-            col_entropies: input.col_entropies,
-            motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
-            motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
-            polymer_gap_runs: canon_gap_runs,
-            coord_mode,
-            ..HseSapInput::new(full_atoms0)
-        });
+        pvault_3d::compute_spatial_conservation_hse_sap_in_with_centroid_cols::<Canonical>(
+            &HseSapInput {
+                residues: Some(input.seq_residues),
+                chi_frame: Some(&input.ensemble.state0),
+                col_entropies: input.col_entropies,
+                quality_track,
+                min_predicted_plddt: 70,
+                excised_atom_mask: sp_excised_mask.as_deref(),
+                motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
+                motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
+                polymer_gap_runs: canon_gap_runs,
+                coord_mode,
+                ..HseSapInput::new(full_atoms0)
+            },
+            input.atom_to_centroid_col,
+        );
     let cofactor_contact_positions: Vec<CanonicalPos1> = input
         .raw_cofactor_contacts_0based
         .iter()
@@ -443,6 +545,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             precomputed_3di: Some(&resolved.states_3di),
             contact_pairs,
             col_entropies: None,
+            atom_to_centroid_col: None,
+            is_experimental: resolved.source.is_experimental(),
+            termini: resolved.termini,
+            signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
             ref_segments: &resolved.ref_segments,
@@ -708,6 +814,10 @@ mod tests {
             precomputed_3di: None,
             contact_pairs: &[gap_pair],
             col_entropies: None,
+            atom_to_centroid_col: None,
+            is_experimental: true,
+            termini: SequenceTermini::NONE,
+            signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
             ref_segments: &[],
@@ -733,6 +843,10 @@ mod tests {
             precomputed_3di: None,
             contact_pairs: &[valid_pair],
             col_entropies: None,
+            atom_to_centroid_col: None,
+            is_experimental: true,
+            termini: SequenceTermini::NONE,
+            signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
             ref_segments: &[],
@@ -863,6 +977,10 @@ mod tests {
                 precomputed_3di: None,
                 contact_pairs: &[],
                 col_entropies: None,
+                atom_to_centroid_col: None,
+                is_experimental: true,
+                termini: SequenceTermini::NONE,
+                signal_peptide_override: SignalPeptideOverride::Predicted,
                 bound_cofactors: &[],
                 raw_cofactor_contacts_0based: &[],
                 ref_segments: &[],
@@ -921,5 +1039,105 @@ mod tests {
         let compiled = PrositePattern::compile_3di(&query_pat)?;
         assert!(compiled.is_match_3di(&states_3di));
         Ok(())
+    }
+
+    #[test]
+    fn lane_a_n_terminal_sp_excision_guards_gaps_curated_override_and_chimeras() {
+        let sp_seq: Vec<Residue> = "MKKLLLAALLLVLCAAASAQAAADKGEVKAAKDKGEVKAAKDKGEVKAAK"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let eval = |origin: u16,
+                    gaps: &[PolymerGapRun],
+                    ov: SignalPeptideOverride,
+                    segs: &[RawRefSeqSegment],
+                    tgt: RefSegmentTarget<'_>| {
+            build_n_terminal_sp_excised_mask(&SignalPeptideExcisionInput {
+                origin_0based: origin,
+                seq_residues: &sp_seq,
+                canon_gap_runs: gaps,
+                termini: SequenceTermini::INTACT_N,
+                signal_peptide_override: ov,
+                ref_segments: segs,
+                ref_segment_target: tgt,
+            })
+        };
+
+        let mask_ok = eval(
+            0,
+            &[],
+            SignalPeptideOverride::Predicted,
+            &[],
+            RefSegmentTarget::PrimaryAccession,
+        )
+        .expect("canonical Sec/SPI precursor must excise N-terminal SP");
+        assert!(mask_ok[0] && mask_ok[13]);
+        assert!(!mask_ok[sp_seq.len() - 1]);
+
+        assert!(
+            eval(
+                374,
+                &[],
+                SignalPeptideOverride::Predicted,
+                &[],
+                RefSegmentTarget::PrimaryAccession
+            )
+            .is_none()
+        );
+        let curated_no = SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            cleavage_end: None,
+        };
+        assert!(eval(0, &[], curated_no, &[], RefSegmentTarget::PrimaryAccession).is_none());
+        assert!(
+            eval(
+                0,
+                &[PolymerGapRun::new(0, 4)],
+                SignalPeptideOverride::Predicted,
+                &[],
+                RefSegmentTarget::PrimaryAccession
+            )
+            .is_none()
+        );
+        assert!(
+            eval(
+                0,
+                &[PolymerGapRun::new(8, 3)],
+                SignalPeptideOverride::Predicted,
+                &[],
+                RefSegmentTarget::PrimaryAccession
+            )
+            .is_none()
+        );
+
+        let target_seg = RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("TARGET1").expect("acc"),
+            chain_atom_start: 20,
+            chain_atom_end: u16::try_from(sp_seq.len()).expect("len"),
+            ref_start_1based: 1,
+            ref_end_1based: u16::try_from(sp_seq.len() - 20).expect("len"),
+            flags: pvault_core::types::REF_SEG_FLAG_PRIMARY_ACC,
+            reserved: [0; 7],
+        };
+        let foreign_seg = RawRefSeqSegment {
+            ref_accession: RawRefSeqSegment::encode_ref_accession("FOREIGN").expect("acc"),
+            chain_atom_start: 0,
+            chain_atom_end: 20,
+            ref_start_1based: 1,
+            ref_end_1based: 20,
+            flags: 0,
+            reserved: [0; 7],
+        };
+        let segs = [foreign_seg, target_seg];
+        assert!(
+            eval(
+                0,
+                &[],
+                SignalPeptideOverride::Predicted,
+                &segs,
+                RefSegmentTarget::ExactAccession("TARGET1"),
+            )
+            .is_none()
+        );
     }
 }

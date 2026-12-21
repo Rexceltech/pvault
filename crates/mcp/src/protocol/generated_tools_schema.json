@@ -84,7 +84,7 @@
             "type": "string"
           },
           "query": {
-            "description": "FROM <vault|structures> [WHERE ...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...].",
+            "description": "FROM <vault|structures> [WHERE family/clade/motif/arch='PF1~PF2'/...] [GROUP BY cluster] [ORDER BY ...] [LIMIT n] [OFFSET n] [SELECT ...].",
             "type": "string"
           }
         },

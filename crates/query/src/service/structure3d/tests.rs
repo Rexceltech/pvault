@@ -1425,15 +1425,40 @@ fn build_s4a_chimeric_p3d_readers(
     (merged_reader, wwpdb_reader)
 }
 
+fn eval_chimeric_chain_geometry(
+    chain: &pvault_storage::p3d::ResolvedP3dChain,
+    accession: &str,
+    contact_pairs: &[pvault_storage::p3d::ResidueContactQuery],
+    ref_segment_target: pvault_core::types::RefSegmentTarget<'_>,
+) -> anyhow::Result<pvault_storage::p3d::Geometry3dReportDto> {
+    pvault_storage::p3d::evaluate_3d_geometry_report_rebased(
+        pvault_storage::p3d::GeometryReportEvalInput {
+            seq_id: chain.chain_id.get(),
+            accession: accession.to_owned(),
+            origin_0based: chain.span.start().get(),
+            seq_residues: &chain.residues,
+            ensemble: &chain.ensemble,
+            precomputed_3di: Some(&chain.states_3di),
+            contact_pairs,
+            col_entropies: None,
+            atom_to_centroid_col: None,
+            is_experimental: true,
+            termini: chain.termini,
+            signal_peptide_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            bound_cofactors: &chain.bound_cofactors,
+            raw_cofactor_contacts_0based: &chain.cofactor_contact_positions,
+            ref_segments: &chain.ref_segments,
+            ref_segment_target,
+        },
+    )
+}
+
 fn assert_standalone_2rh1_chimeric_geometry(
     p3d_reader: &StructureVaultReader,
     p3d_only_wwpdb: &StructureVaultReader,
 ) {
     use pvault_core::types::{CanonicalSpan1, RefSegmentTarget};
-    use pvault_storage::p3d::{
-        GeometryCoordError, GeometryReportEvalInput, ResidueContactQuery,
-        evaluate_3d_geometry_report_rebased,
-    };
+    use pvault_storage::p3d::{GeometryCoordError, ResidueContactQuery};
 
     let c_2rh1 = p3d_reader
         .resolve_and_load_chain_by_selector("2RH1_A")
@@ -1449,20 +1474,12 @@ fn assert_standalone_2rh1_chimeric_geometry(
     let q_113_245 = ResidueContactQuery::from_1based(113, 245).expect("113-245");
     let q_10_20 = ResidueContactQuery::from_1based(10, 20).expect("10-20");
 
-    let rep_2rh1 = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
-        seq_id: c_2rh1.chain_id.get(),
-        accession: c_2rh1.accession.clone(),
-        origin_0based: c_2rh1.span.start().get(),
-        seq_residues: &c_2rh1.residues,
-        ensemble: &c_2rh1.ensemble,
-        precomputed_3di: Some(&c_2rh1.states_3di),
-        contact_pairs: &[q_113_293],
-        col_entropies: None,
-        bound_cofactors: &c_2rh1.bound_cofactors,
-        raw_cofactor_contacts_0based: &c_2rh1.cofactor_contact_positions,
-        ref_segments: &c_2rh1.ref_segments,
-        ref_segment_target: RefSegmentTarget::PrimaryAccession,
-    })
+    let rep_2rh1 = eval_chimeric_chain_geometry(
+        &c_2rh1,
+        &c_2rh1.accession,
+        &[q_113_293],
+        RefSegmentTarget::PrimaryAccession,
+    )
     .expect("measure 2RH1_A Asp113-Asn293");
     assert_eq!(
         rep_2rh1.canonical_span,
@@ -1475,20 +1492,12 @@ fn assert_standalone_2rh1_chimeric_geometry(
         "2RH1_A Asp113-Asn293 must measure true ADRB2 distance ~15.38 A (NOT ~50+ A into T4L), got {ca_dist:.2} A"
     );
 
-    let err_245 = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
-        seq_id: c_2rh1.chain_id.get(),
-        accession: c_2rh1.accession.clone(),
-        origin_0based: c_2rh1.span.start().get(),
-        seq_residues: &c_2rh1.residues,
-        ensemble: &c_2rh1.ensemble,
-        precomputed_3di: Some(&c_2rh1.states_3di),
-        contact_pairs: &[q_113_245],
-        col_entropies: None,
-        bound_cofactors: &c_2rh1.bound_cofactors,
-        raw_cofactor_contacts_0based: &c_2rh1.cofactor_contact_positions,
-        ref_segments: &c_2rh1.ref_segments,
-        ref_segment_target: RefSegmentTarget::PrimaryAccession,
-    })
+    let err_245 = eval_chimeric_chain_geometry(
+        &c_2rh1,
+        &c_2rh1.accession,
+        &[q_113_245],
+        RefSegmentTarget::PrimaryAccession,
+    )
     .expect_err("Excised ICL3 residue 245 must fail closed");
     assert_eq!(
         err_245.downcast_ref::<GeometryCoordError>(),
@@ -1503,20 +1512,12 @@ fn assert_standalone_2rh1_chimeric_geometry(
     let c_t4l = p3d_reader
         .resolve_and_load_chain_by_selector("P00720")
         .expect("resolve P00720 via PV3DREF1 reverse acc_index");
-    let rep_t4l = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
-        seq_id: c_t4l.chain_id.get(),
-        accession: "P00720".to_owned(),
-        origin_0based: c_t4l.span.start().get(),
-        seq_residues: &c_t4l.residues,
-        ensemble: &c_t4l.ensemble,
-        precomputed_3di: Some(&c_t4l.states_3di),
-        contact_pairs: &[q_10_20],
-        col_entropies: None,
-        bound_cofactors: &c_t4l.bound_cofactors,
-        raw_cofactor_contacts_0based: &c_t4l.cofactor_contact_positions,
-        ref_segments: &c_t4l.ref_segments,
-        ref_segment_target: RefSegmentTarget::AccessionOrPrimary("P00720"),
-    })
+    let rep_t4l = eval_chimeric_chain_geometry(
+        &c_t4l,
+        "P00720",
+        &[q_10_20],
+        RefSegmentTarget::AccessionOrPrimary("P00720"),
+    )
     .expect("measure P00720");
     assert_eq!(
         rep_t4l.canonical_span,

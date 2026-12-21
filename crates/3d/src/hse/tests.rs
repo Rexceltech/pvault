@@ -404,7 +404,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
     assert_eq!(clusters[1], vec![3, 4]);
 }
 
-const HSE_PROD_FILES: [(&str, &str); 21] = [
+const HSE_PROD_FILES: [(&str, &str); 22] = [
     ("mod.rs", include_str!("mod.rs")),
     ("apo_metal.rs", include_str!("apo_metal.rs")),
     ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -418,6 +418,7 @@ const HSE_PROD_FILES: [(&str, &str); 21] = [
     ("dto.rs", include_str!("dto.rs")),
     ("excised_disulfide.rs", include_str!("excised_disulfide.rs")),
     ("exposure.rs", include_str!("exposure.rs")),
+    ("backbone_geom.rs", include_str!("backbone_geom.rs")),
     (
         "first_shell_verify.rs",
         include_str!("first_shell_verify.rs"),
@@ -2732,4 +2733,119 @@ fn wave_d_canonical_all_atom_sap_outliers_disabled_mode_and_color_parity() {
     assert_eq!(surface_sap_rgba(0.50), surface_sap_rgba(1.50));
     assert_eq!(surface_sap_rgba(-0.50), surface_sap_rgba(-1.50));
     assert_ne!(surface_sap_rgba(0.25), surface_sap_rgba(0.50));
+}
+
+fn make_lane_a_tailed_helix_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>, Vec<u8>, Vec<f32>)
+{
+    let n = 44usize;
+    let mut seq = vec![Residue::A; n];
+    seq[0] = Residue::M;
+    seq[2] = Residue::C;
+    seq[14] = Residue::C;
+    seq[18] = Residue::Q;
+    seq[40] = Residue::C;
+    let atoms: Vec<BackboneResidueAtoms> = (0..n)
+        .map(|i| {
+            let ca = if (10..34).contains(&i) {
+                let k = (i - 10) as f32;
+                let angle = k * 1.1;
+                [angle.cos() * 4.2, angle.sin() * 4.2, k * 0.7]
+            } else if i < 10 {
+                [-30.0 - (10 - i) as f32 * 3.8, 0.0, 0.0]
+            } else {
+                [30.0 + (i - 34) as f32 * 3.8, 0.0, 0.0]
+            };
+            BackboneResidueAtoms {
+                n: [ca[0] - 1.1, ca[1] - 0.4, ca[2]],
+                ca,
+                c: [ca[0] + 1.1, ca[1] + 0.4, ca[2]],
+                o: [ca[0] + 1.1, ca[1] + 1.5, ca[2]],
+                cb: [ca[0], ca[1] - 1.5, ca[2] + 0.2],
+            }
+        })
+        .collect();
+    let mut plddt = vec![92u8; n];
+    plddt[0..10].fill(40);
+    plddt[4] = 75;
+    plddt[5] = 76;
+    plddt[34..n].fill(42);
+    let mut entropies = vec![3.2f32; n];
+    entropies[0] = 0.0;
+    entropies[4] = 0.0;
+    entropies[18] = 0.05;
+    entropies[19] = 0.10;
+    entropies[40] = 0.0;
+    (seq, atoms, plddt, entropies)
+}
+
+#[test]
+fn lane_a_low_plddt_tail_masking_sap_floor_invariance_and_cys_truncation() {
+    use pvault_core::types::{Canonical, CentroidCol1};
+
+    let (seq, atoms, plddt, entropies) = make_lane_a_tailed_helix_fixture();
+    let n = seq.len();
+    let cols: Vec<Option<CentroidCol1>> = (0..n)
+        .map(|i| CentroidCol1::new(u16::try_from(i + 1).expect("col")))
+        .collect();
+
+    let (_, sum70) = super::compute_spatial_conservation_hse_sap_in_with_centroid_cols::<Canonical>(
+        &HseSapInput {
+            residues: Some(&seq),
+            col_entropies: Some(&entropies),
+            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+            min_predicted_plddt: 70,
+            coord_mode: HseCoordinateMode::PolymerRebased { origin_0based: 374 },
+            ..HseSapInput::new(&atoms)
+        },
+        Some(&cols),
+    );
+    let total_quads = sum70.quadrant_counts.surface_hotspot
+        + sum70.quadrant_counts.buried_core
+        + sum70.quadrant_counts.surface_mutable
+        + sum70.quadrant_counts.buried_variable;
+    assert_eq!(total_quads, 24);
+    for h in &sum70.top_surface_hotspots {
+        assert!((385..=408).contains(&h.residue_num.get()));
+        assert!(h.centroid_col_1based.is_some());
+        assert!(h.aa.is_some());
+    }
+    assert_eq!(sum70.exposed_free_cysteines_total_count, 1);
+    assert_eq!(sum70.exposed_free_cysteines[0].residue_1based.get(), 389);
+    assert!(!sum70.exposed_free_cysteines_truncated);
+
+    let plddt_mid = vec![60u8; n];
+    let mut hydro_seq = vec![Residue::L; n];
+    hydro_seq[14] = Residue::W;
+    let (_, sum_sap50) =
+        super::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
+            residues: Some(&hydro_seq),
+            quality_track: PerResidue3dQuality::PredictedPlddt(&plddt_mid),
+            min_predicted_plddt: 50,
+            ..HseSapInput::new(&atoms)
+        });
+    assert_eq!(sum_sap50.folded_surface_residues_count, 0);
+    assert_eq!(sum_sap50.max_sap_8a, 0.0);
+
+    let mut trunc = sum70.clone();
+    trunc.exposed_free_cysteines_total_count = 3;
+    trunc.truncate_exposed_free_cysteines(1);
+    assert!(trunc.exposed_free_cysteines_truncated);
+    trunc.clear_cysteine_and_surface_details();
+    assert!(!trunc.exposed_free_cysteines_truncated);
+    assert_eq!(trunc.exposed_free_cysteines_total_count, 0);
+
+    let tm_mask = vec![true; n];
+    let (_, sum_tm) = super::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
+        residues: Some(&seq),
+        col_entropies: Some(&entropies),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+        min_predicted_plddt: 70,
+        membrane_tm_atom_mask: Some(&tm_mask),
+        ..HseSapInput::new(&atoms)
+    });
+    let tm_quads = sum_tm.quadrant_counts.surface_hotspot
+        + sum_tm.quadrant_counts.buried_core
+        + sum_tm.quadrant_counts.surface_mutable
+        + sum_tm.quadrant_counts.buried_variable;
+    assert_eq!(tm_quads, 24);
 }

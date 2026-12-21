@@ -174,6 +174,43 @@ pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
     ))
 }
 
+/// Computes aggregated per-`DomainSlice`-vault omission metadata across a federated vault group
+/// for `LookupQuery::ExactAccession(acc)` (`INV-LANE-A-4`).
+///
+/// Counts omitted domain bricks strictly per `VaultEntityKind::DomainSlice` vault so hits from
+/// `FullLengthProtein` vaults (`sprot2503`) or `.p3d`-only fallbacks never mask omitted domains.
+#[must_use]
+pub fn federated_exact_fallback_domain_omission<S: VaultStorage, N: AsRef<str>>(
+    services: &[(N, VaultService<S>)],
+    acc: &str,
+    records: &[SequenceLookupRecordDto],
+) -> Option<crate::service::ExactFallbackDomainOmission> {
+    let mut additional_domains_omitted = 0usize;
+    let mut total_domains = 0usize;
+    let mut returned_domains = 0usize;
+    let mut affected_vaults = Vec::new();
+    let match_vault_tag = services.len() > 1 || records.iter().any(|r| r.vault.is_some());
+
+    for (vname, svc) in services {
+        if let Some(om) =
+            svc.exact_fallback_domain_omission(acc, vname.as_ref(), match_vault_tag, records)
+        {
+            additional_domains_omitted =
+                additional_domains_omitted.saturating_add(om.additional_domains_omitted);
+            total_domains = total_domains.saturating_add(om.total_domains);
+            returned_domains = returned_domains.saturating_add(om.returned_domains);
+            affected_vaults.extend(om.affected_vaults);
+        }
+    }
+
+    (additional_domains_omitted > 0).then_some(crate::service::ExactFallbackDomainOmission {
+        additional_domains_omitted,
+        total_domains,
+        returned_domains,
+        affected_vaults,
+    })
+}
+
 fn fallback_p3d_lookup<S: VaultStorage, N: AsRef<str>>(
     services: &[(N, VaultService<S>)],
     query: LookupQuery<'_>,

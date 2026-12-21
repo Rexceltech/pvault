@@ -782,9 +782,10 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
     })
 }
 
-pub(super) fn audit_3d_cysteines(
+pub(super) fn audit_3d_cysteines_with_mask(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
+    predicted_modeled_mask: Option<&[bool]>,
 ) -> CysAuditOutcome {
     let n = frames.len();
     let mut per_residue_state = vec![None; n];
@@ -793,19 +794,7 @@ pub(super) fn audit_3d_cysteines(
     };
     let len = n.min(seq.len());
     let chi_frame = valid_chi_frame_for_input(input);
-    let predicted_modeled_mask = input.quality_track.build_predicted_modeled_mask(
-        input.atoms,
-        input.excised_atom_mask,
-        input.polymer_gap_runs,
-        input.min_predicted_plddt,
-    );
-    let cys_entries = collect_indexed_cysteines(
-        input,
-        seq,
-        len,
-        chi_frame,
-        predicted_modeled_mask.as_deref(),
-    );
+    let cys_entries = collect_indexed_cysteines(input, seq, len, chi_frame, predicted_modeled_mask);
 
     let max_reported = input.cys_list_limit.max_entries();
     let out = run_disulfide_and_metal_pipeline(
@@ -815,7 +804,7 @@ pub(super) fn audit_3d_cysteines(
             seq,
             chi_frame,
             cys_entries: &cys_entries,
-            predicted_modeled_mask: predicted_modeled_mask.as_deref(),
+            predicted_modeled_mask,
             max_reported_disulfides: max_reported,
         },
         &mut per_residue_state,

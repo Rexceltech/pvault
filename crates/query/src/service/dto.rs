@@ -19,7 +19,7 @@ pub use pvault_core::biophysics::{
     evaluate_n_degron_audit,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, Member,
+    Canonical, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, Member,
     MemberSpan1, SeqId, StructureSourceSummaryDto, VaultEntityKind,
 };
 pub use pvault_storage::p3d::{
@@ -128,11 +128,48 @@ pub struct ClusterInspectionDto {
     pub top_tax_ids: Vec<TaxonCountDto>,
     pub consensus_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spatial_conservation: Option<SpatialConservationSummaryDto<CentroidCol>>,
+    pub spatial_conservation: Option<SpatialConservationSummaryDto<Canonical>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_cofactors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactor_contact_positions: Vec<CentroidCol1>,
+}
+
+/// Summary of additional domain bricks omitted when `LookupQuery::ExactAccession` falls back to
+/// stem lookup on one or more `VaultEntityKind::DomainSlice` vaults (`INV-LANE-A-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExactFallbackDomainOmission {
+    pub additional_domains_omitted: usize,
+    pub total_domains: usize,
+    pub returned_domains: usize,
+    pub affected_vaults: Vec<String>,
+}
+
+impl ExactFallbackDomainOmission {
+    /// Formats an actionable surface hint instructing the caller to list all domains via
+    /// `mode='domain_architecture'` (MCP/REST) or `--domains` (CLI).
+    #[must_use]
+    pub fn format_hint(&self, query: &str, cli_flag: bool) -> String {
+        let q = query.trim();
+        let action = if cli_flag {
+            format!("Use `--domains '{q}'` to list all domains.")
+        } else {
+            "Use mode='domain_architecture' to list all domains.".to_owned()
+        };
+        if self.affected_vaults.len() == 1 {
+            let v = &self.affected_vaults[0];
+            format!(
+                "Matched {} of {} domains for '{q}' on domain_slice vault '{v}'. {action}",
+                self.returned_domains, self.total_domains
+            )
+        } else {
+            let vaults = self.affected_vaults.join(", ");
+            format!(
+                "Omitted {} additional domain(s) for '{q}' across domain_slice vaults ({vaults}). {action}",
+                self.additional_domains_omitted
+            )
+        }
+    }
 }
 
 /// Pairs a serializable search response DTO with its underlying `RoaringBitmap` for stateful handle registration.

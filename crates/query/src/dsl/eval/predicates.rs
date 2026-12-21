@@ -414,7 +414,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         let dom_opt = reader.domain_sidecar();
         if dom_opt.is_none() && meta.family_count() == 0 {
             anyhow::bail!(
-                "Cannot evaluate domain architecture filter '{}' on this vault ({} sequences): no companion .pdom domain sidecar or Pfam family index is present.",
+                "Cannot evaluate domain architecture filter '{}' on this vault ({} sequences): no companion .pdom domain sidecar or Pfam family index is present (use FROM pfam_a WHERE arch = 'PF1~PF2').",
                 pat.raw,
                 meta.num_seqs()
             );

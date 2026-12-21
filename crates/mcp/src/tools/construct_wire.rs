@@ -148,8 +148,23 @@ pub(crate) struct McpAuditInlineResponse {
     pub(crate) download_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) drill_down: BTreeMap<String, String>,
     #[serde(flatten)]
     pub(crate) report: ConstructAuditReportDto,
+}
+
+impl McpAuditInlineResponse {
+    /// Synchronizes `report_handle` and populated-only `drill_down` URIs in lockstep so every
+    /// inline response exposing `report_handle` also exposes `drill_down` (`INV-LANE-A-6`).
+    pub(crate) fn set_report_handle_with_drilldown(
+        &mut self,
+        handle: Option<AuditReportHandleId>,
+        canonical_report: &ConstructAuditReportDto,
+    ) {
+        self.report_handle = handle;
+        self.drill_down = handle.map_or_default(|h| build_audit_drilldown_map(h, canonical_report));
+    }
 }
 
 #[inline]
@@ -1043,6 +1058,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep,
         };
         let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Standard, &json!(1))
@@ -1072,6 +1088,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep.clone(),
         };
         let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Standard, &json!(2))
@@ -1189,6 +1206,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep.clone(),
         };
         let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Standard, &json!(7))
@@ -1293,6 +1311,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep,
         };
         let decision = evaluate_inline_or_spill(&inline, AuditDetailLevel::Summary, &json!(9))
@@ -1490,6 +1509,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report,
         };
         let (inline_val, _) =
@@ -1611,6 +1631,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep.clone(),
         };
         let (_, full_raw) = serialize_normalized_audit_json(&full_resp).expect("full raw");
@@ -1728,6 +1749,7 @@ mod tests {
             report_path: None,
             download_url: None,
             report_bytes: None,
+            drill_down: BTreeMap::new(),
             report: rep.clone(),
         };
         let (inline_val, full_raw) = serialize_normalized_audit_json(&full_resp).expect("full raw");

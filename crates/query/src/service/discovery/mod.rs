@@ -5,9 +5,10 @@ mod federated;
 pub(crate) mod federated_filter;
 
 pub use federated::{
-    CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_with_options, federated_search_3di_with_resolution_siblings,
-    federated_search_homologs, federated_search_prosite,
+    CrossVaultDedupSet, federated_exact_fallback_domain_omission, federated_lookup,
+    federated_resolve_domain_architecture, federated_search_3di_with_options,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
+    federated_search_prosite,
 };
 pub use federated_filter::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,
@@ -959,6 +960,93 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         Ok(records)
+    }
+
+    /// Computes per-`DomainSlice`-vault omission metadata when `LookupQuery::ExactAccession(acc)`
+    /// misses exact accession match and falls back to stem / `.pdom` CSR lookup (`INV-LANE-A-4`).
+    ///
+    /// Returns `None` on non-`DomainSlice` vaults, exact accession hits, explicit `/start-end`
+    /// range queries, or when every active domain brick in this vault is already present in
+    /// `records`. Counts strictly `.pvault` rows belonging to this vault (excluding `.p3d`-only
+    /// synthetic fallback records) and respects `universe_mask`.
+    #[must_use]
+    pub fn exact_fallback_domain_omission(
+        &self,
+        acc: &str,
+        vault_name: &str,
+        match_vault_tag: bool,
+        records: &[SequenceLookupRecordDto],
+    ) -> Option<crate::service::ExactFallbackDomainOmission> {
+        const STEM_COUNT_CAP: NonZeroU32 = match NonZeroU32::new(64) {
+            Some(v) => v,
+            None => unreachable!(),
+        };
+        if self.reader.entity_kind() != pvault_core::types::VaultEntityKind::DomainSlice {
+            return None;
+        }
+        let trimmed = acc.trim();
+        if trimmed.is_empty()
+            || AccessionDomainQuery::parse(trimmed)
+                .domain_range_1based
+                .is_some()
+            || self.reader.metadata().lookup_accession(trimmed).is_some()
+        {
+            return None;
+        }
+
+        let meta = self.reader.metadata();
+        let mut active_sids: Vec<SeqId> = meta
+            .lookup_accession_stem(trimmed, STEM_COUNT_CAP)
+            .into_iter()
+            .map(|(sid, _)| sid)
+            .filter(|sid| self.universe_mask().is_none_or(|m| m.contains(sid.get())))
+            .collect();
+        if active_sids.is_empty()
+            && let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
+                self.reader.as_ref(),
+                trimmed,
+                &[],
+                self.universe_mask(),
+                crate::reader::lookup::PdomSeedLookupMode::AllowPipeScan,
+            )
+        {
+            active_sids.extend(loci.into_iter().map(|l| l.seq_id));
+        }
+        active_sids.sort_unstable();
+        active_sids.dedup();
+        let total_domains = active_sids.len();
+        if total_domains <= 1 {
+            return None;
+        }
+
+        let returned_domains = records
+            .iter()
+            .filter(|rec| {
+                if match_vault_tag
+                    && !rec
+                        .vault
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(vault_name))
+                {
+                    return false;
+                }
+                SeqId::new(rec.seq_id).is_some_and(|sid| {
+                    active_sids.binary_search(&sid).is_ok()
+                        && meta
+                            .get_accession(sid)
+                            .is_ok_and(|stored| stored == rec.accession)
+                })
+            })
+            .count();
+        if returned_domains == 0 || returned_domains >= total_domains {
+            return None;
+        }
+        Some(crate::service::ExactFallbackDomainOmission {
+            additional_domains_omitted: total_domains - returned_domains,
+            total_domains,
+            returned_domains,
+            affected_vaults: vec![vault_name.to_owned()],
+        })
     }
 
     /// Executes a bit-parallel PROSITE motif scan and returns both the serializable [`PrositeSearchDto`]

@@ -41,11 +41,12 @@ pub use colabfold::{
 pub use discovery::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,
     encode_cluster_centroid_fasta, federated_evaluate_vault_bitmaps_with_summary,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_cluster_page_from_bitmaps,
-    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
-    federated_materialize_seq_page_from_bitmaps, federated_resolve_domain_architecture,
-    federated_search_homologs, resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
+    federated_exact_fallback_domain_omission, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
+    federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
+    federated_resolve_domain_architecture, federated_search_homologs,
+    resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
 };
 #[cfg(test)]
 pub(crate) use discovery::{
@@ -58,14 +59,15 @@ pub(crate) use discovery::{
 pub use dto::{
     BufferZoneVerdict, CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto,
     ConformationFilter, ConservedColumnDto, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto,
-    HomologClusterHitDto, HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto,
-    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass, LookupEnrichment,
-    MapExcisionOutcome, Measure3dTarget, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, ResidueContactMeasurementDto,
-    ResidueContactQuery, ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D,
-    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
-    classify_buffer_zone_ph74, evaluate_n_degron_audit,
+    ConstructDiagnosticCategory, ExactFallbackDomainOmission, FederatedDedupMode, Geometry3dQuery,
+    Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
+    HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass,
+    LookupEnrichment, MapExcisionOutcome, Measure3dTarget, MetadataFilterSpec,
+    MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway, NDegronStabilityTier,
+    ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
+    SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto,
+    TerminiFlagsDto, VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74,
+    evaluate_n_degron_audit,
 };
 pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,

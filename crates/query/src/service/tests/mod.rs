@@ -582,3 +582,237 @@ fn test_lookup_enrichment_policies_and_section6_topology_reuse() -> anyhow::Resu
 
     Ok(())
 }
+
+const LANE_A_DOMAIN_SEQ: &str =
+    "DQIRLWELERNRLKFTEGYLYKDFLSQADFEALRDYARELGVLLWENDKKRMFFVTKEGHEQVKAAKE";
+const LANE_A_DOM2_SEQ: &str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+
+fn build_lane_a_domain_p3d(
+    dir: &std::path::Path,
+) -> anyhow::Result<
+    Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
+> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let full_len = 447usize;
+    let mut full_res = vec![Residue::A; full_len];
+    for (k, b) in LANE_A_DOMAIN_SEQ.bytes().enumerate() {
+        full_res[374 + k] = Residue::from_ascii(b).expect("aa");
+    }
+    let atoms: Vec<BackboneResidueAtoms> = (0..full_len)
+        .map(|i| {
+            let ca = if (374..442).contains(&i) {
+                let k = (i - 374) as f32;
+                let a = k * 0.95;
+                [a.cos() * 5.0, a.sin() * 5.0, k * 0.65]
+            } else {
+                [-100.0 - (i as f32) * 3.8, 0.0, 0.0]
+            };
+            BackboneResidueAtoms {
+                n: [ca[0] - 1.1, ca[1] - 0.4, ca[2]],
+                ca,
+                c: [ca[0] + 1.1, ca[1] + 0.4, ca[2]],
+                o: [ca[0] + 1.1, ca[1] + 1.5, ca[2]],
+                cb: [ca[0], ca[1] - 1.5, ca[2] + 0.2],
+            }
+        })
+        .collect();
+    let mut plddt = vec![40u8; full_len];
+    plddt[374..442].fill(92);
+    let mut state0 = AnchoredTorsionFrame::from_cartesian(&full_res, &atoms, None)?;
+    state0.quality_q = plddt;
+    let states_3di = extract_3di_sequence(&atoms);
+
+    let p3d_path = dir.join("pfam_test.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(P3dChainInput {
+        accession: "sp|P87303|TFB2_SCHPO".to_owned(),
+        secondary_accession: Some("P87303".to_owned()),
+        description: "TFB2_SCHPO".to_owned(),
+        tax_id: TaxId::new(284_812),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(full_len)?).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 85,
+        col1_worst_quality_q: 40,
+        residues: full_res,
+        states_3di,
+        state0_frame: state0,
+        variants: Vec::new(),
+        bound_cofactors: vec![CofactorCode::from_ascii_const(b"ZN")],
+        cofactor_contact_positions: vec![375],
+    })?;
+    pw.finish(&p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(&p3d_path)?,
+    )?))
+}
+
+fn build_lane_a_vault_pair(
+    dir: &std::path::Path,
+) -> anyhow::Result<(
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+)> {
+    use pvault_core::types::{TopologyMode, VaultEntityKind};
+
+    let sto_pf = format!(
+        "# STOCKHOLM 1.0\n#=GF ID PF18307_TEST\n#=GF AC PF18307.1\n\
+         tr|S2JR12|S2JR12_MUCC1/397-464 {LANE_A_DOMAIN_SEQ}\n\
+         sp|P87303|TFB2_SCHPO/375-442   {LANE_A_DOMAIN_SEQ}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID PF13738_TEST\n#=GF AC PF13738.1\n\
+         sp|Q8IWF2|FXRD2_HUMAN/34-101   {LANE_A_DOMAIN_SEQ}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID PF32047_TEST\n#=GF AC PF32047.1\n\
+         sp|Q8IWF2|FXRD2_HUMAN/401-440  {LANE_A_DOM2_SEQ}\n//\n"
+    );
+    let sto_sp = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FXRD2\n#=GF AC SP00001\n\
+         sp|Q8IWF2|FXRD2_HUMAN {LANE_A_DOMAIN_SEQ}{LANE_A_DOM2_SEQ}\n//\n"
+    );
+    let pf_path = dir.join("pfam_test.pvault");
+    let sp_path = dir.join("sprot_test.pvault");
+    let mut w_pf =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
+    parse_stockholm_stream(Cursor::new(sto_pf.as_bytes()), |c| w_pf.add_cluster(c))?;
+    w_pf.finish(&pf_path)?;
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sp_path)?;
+
+    let p3d = build_lane_a_domain_p3d(dir)?;
+    let r_pf = Arc::new(VaultReader::open(LocalMmapStorage::open(&pf_path)?)?);
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sp_path)?)?);
+    let svc_pf = VaultService::new(r_pf).with_structure_vault(Arc::clone(&p3d));
+    let svc_sp = VaultService::new(r_sp).with_structure_vault(p3d);
+    Ok((svc_sp, svc_pf))
+}
+
+#[test]
+fn lane_a_domain_slice_spatial_conservation_offset_and_member_projection() -> anyhow::Result<()> {
+    use crate::service::Geometry3dQuery;
+
+    let tmp = tempfile::tempdir()?;
+    let (_svc_sp, svc_pf) = build_lane_a_vault_pair(tmp.path())?;
+
+    let insp = svc_pf.inspect_cluster(ClusterSelector::ByFamily("PF18307"), 5)?;
+    let sc = insp
+        .spatial_conservation
+        .as_ref()
+        .expect("PF18307 spatial_conservation");
+    assert!(sc.quadrant_counts.buried_core + sc.quadrant_counts.surface_hotspot > 0);
+    assert!(!sc.top_surface_hotspots.is_empty());
+    for h in &sc.top_surface_hotspots {
+        assert!((375..=442).contains(&h.residue_num.get()));
+        let col1 = h.centroid_col_1based.expect("centroid_col_1based").get();
+        assert_eq!(
+            usize::from(h.residue_num.get() - 375 + 1),
+            usize::from(col1)
+        );
+        assert_eq!(
+            h.aa,
+            Some(char::from(
+                LANE_A_DOMAIN_SEQ.as_bytes()[usize::from(col1 - 1)]
+            ))
+        );
+    }
+    assert_eq!(
+        insp.cofactor_contact_positions
+            .iter()
+            .map(|c| c.get())
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+
+    let p87303_sid = svc_pf
+        .reader()
+        .metadata()
+        .lookup_accession("sp|P87303|TFB2_SCHPO/375-442")
+        .expect("P87303 sid");
+    let geo = svc_pf.measure_3d_geometry(&Geometry3dQuery::new(p87303_sid, Vec::new()))?;
+    let geo_sc = geo.spatial_conservation.as_ref().expect("geo spatial");
+    assert_eq!(geo_sc.top_surface_hotspots, sc.top_surface_hotspots);
+    assert_eq!(geo_sc.quadrant_counts, sc.quadrant_counts);
+    Ok(())
+}
+
+#[test]
+fn lane_a_exact_lookup_domain_omission_and_arch_hint() -> anyhow::Result<()> {
+    use crate::reader::LookupQuery;
+    use crate::service::{
+        FederatedDedupMode, LookupEnrichment, federated_exact_fallback_domain_omission,
+        federated_lookup,
+    };
+    use pvault_core::types::TopologyMode;
+
+    let tmp = tempfile::tempdir()?;
+    let (svc_sp, svc_pf) = build_lane_a_vault_pair(tmp.path())?;
+
+    let single_recs = svc_pf.lookup(
+        LookupQuery::ExactAccession("Q8IWF2"),
+        LookupEnrichment::FastSoa,
+    )?;
+    assert_eq!(single_recs.len(), 1);
+    let single_om = svc_pf
+        .exact_fallback_domain_omission("Q8IWF2", "pfam_test", false, &single_recs)
+        .expect("must detect 1 omitted domain on pfam_test");
+    assert_eq!(single_om.additional_domains_omitted, 1);
+    assert_eq!(single_om.total_domains, 2);
+    assert!(
+        single_om
+            .format_hint("Q8IWF2", false)
+            .contains("domain_architecture")
+    );
+
+    let ranged_recs = svc_pf.lookup(
+        LookupQuery::ExactAccession("sp|Q8IWF2|FXRD2_HUMAN/34-101"),
+        LookupEnrichment::FastSoa,
+    )?;
+    assert!(
+        svc_pf
+            .exact_fallback_domain_omission(
+                "sp|Q8IWF2|FXRD2_HUMAN/34-101",
+                "pfam_test",
+                false,
+                &ranged_recs,
+            )
+            .is_none()
+    );
+
+    let fed_targets = vec![("sprot_test", svc_sp), ("pfam_test", svc_pf)];
+    let fed_recs = federated_lookup(
+        &fed_targets,
+        LookupQuery::ExactAccession("Q8IWF2"),
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+        LookupEnrichment::FastSoa,
+    )?;
+    assert_eq!(fed_recs.len(), 2);
+    let fed_om = federated_exact_fallback_domain_omission(&fed_targets, "Q8IWF2", &fed_recs)
+        .expect("federated lookup must preserve pfam_test omission");
+    assert_eq!(fed_om.additional_domains_omitted, 1);
+    assert_eq!(fed_om.affected_vaults, vec!["pfam_test".to_owned()]);
+
+    let no_fam_sto = "# STOCKHOLM 1.0\nsp|P00001|TEST_HUMAN ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let no_fam_path = tmp.path().join("no_fam.pvault");
+    let mut w_nf = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(no_fam_sto.as_bytes()), |c| w_nf.add_cluster(c))?;
+    w_nf.finish(&no_fam_path)?;
+    let svc_nf = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &no_fam_path,
+    )?)?));
+    let arch_err = svc_nf
+        .evaluate_filter_expr(&crate::dsl::FilterExpr::parse("arch = 'PF1~PF2'")?)
+        .expect_err("arch without .pdom/family must fail closed");
+    assert!(
+        arch_err
+            .to_string()
+            .contains("(use FROM pfam_a WHERE arch = 'PF1~PF2')"),
+        "arch error must include pfam_a hint: {arch_err}"
+    );
+    Ok(())
+}

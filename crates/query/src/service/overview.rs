@@ -8,15 +8,19 @@ use super::{
     VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
-use crate::reader::{
-    CladeConservationProfile, ClusterSelector, VaultConservationExt,
-    project_model_atom_contacts_to_centroid_cols,
+use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt};
+use pvault_codec::delta_codec::{
+    DeltaDecodeContext, DeltaOpVisitor, MemberFrameView, drive_rans_delta_visitor,
 };
+use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, ClusterId, FrameProjection, ModelAtom, ModelAtomIdx0,
-    ProvenancePreset, SectionKind, SeqId, TaxId,
+    Canonical, CentroidCol, CentroidCol0, CentroidCol1, ClusterId, ClusterMemberRole,
+    FrameProjection, Member, ModelAtom, ModelAtomIdx0, ProvenancePreset, RefSegmentTarget, Residue,
+    SectionKind, SeqId, SubRank, TaxId, canonicalize_polymer_gap_runs,
 };
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{SignalPeptideExcisionInput, build_n_terminal_sp_excised_mask};
+use pvault_storage::reader::CentroidProfile;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
@@ -657,14 +661,238 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    /// Resolves authoritative curated Swiss-Prot `SignalPeptideOverride` when evaluating a full-length
+    /// `.pvault` entry on a curated-SP vault (`INV-W9-EXACT-VAULT-PARITY-9`, `INV-LANE-A-2`).
+    #[must_use]
+    pub(crate) fn resolve_signal_peptide_override_for_seq(
+        &self,
+        seq_id: SeqId,
+        origin_0based: u16,
+        ref_segments_empty: bool,
+        seq_len: usize,
+        active_len: usize,
+    ) -> SignalPeptideOverride {
+        if self.reader.has_curated_signal_peptide()
+            && origin_0based == 0
+            && ref_segments_empty
+            && seq_len == active_len
+            && let Some(soa) = self.reader.index_view().soa_biophys()
+        {
+            return SignalPeptideOverride::Curated {
+                has_signal_peptide: soa.has_signal_peptide(seq_id.get() as usize),
+                cleavage_end: None,
+            };
+        }
+        SignalPeptideOverride::Predicted
+    }
+
+    /// Maps each 0-based residue of cluster member `seq_id` to its exact stored `CentroidCol0`
+    /// directly from Section 5's `MemberFrameView` `DeltaOp` stream (zero DP realignment on
+    /// twilight-zone Pfam families; `INV-LANE-A-1`).
+    fn resolve_stored_member_to_centroid_cols(
+        &self,
+        cluster_id: ClusterId,
+        seq_id: SeqId,
+        centroid_prof: &CentroidProfile,
+    ) -> Option<Vec<Option<CentroidCol0>>> {
+        let view = self.reader.index_view();
+        let meta = view.cluster_meta(cluster_id)?;
+        let (entry, role) = view.resolve_cluster_member(cluster_id, &meta, seq_id)?;
+        match role {
+            ClusterMemberRole::Centroid => Some(
+                (0..centroid_prof.residues.len())
+                    .map(CentroidCol0::try_from_usize)
+                    .collect(),
+            ),
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let extent = meta.delta_extent()?;
+                let block_bytes = self.reader.storage().fetch_extent(extent).ok()?;
+                let rec = role.slice_from_block(&block_bytes)?;
+                let frame = MemberFrameView::parse_unbounded(rec).ok()?;
+                let mut cols = Vec::with_capacity(usize::from(entry.seq_len));
+                cols.resize(usize::from(frame.n_prefix_len), None);
+                let ctx = DeltaDecodeContext {
+                    tables: &view.header().global_rans_cdfs,
+                    luts: self.reader.decode_luts(),
+                    centroid: &centroid_prof.residues,
+                    col_entropy_bins: &centroid_prof.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                let mut visitor = MemberToCentroidColsVisitor { cols: &mut cols };
+                drive_rans_delta_visitor(&ctx, frame.core_delta, &mut visitor).ok()?;
+                cols.resize(
+                    cols.len().saturating_add(usize::from(frame.c_suffix_len)),
+                    None,
+                );
+                Some(cols)
+            }
+        }
+    }
+
+    /// Single-source projection mapping each 3D `ModelAtom` (`0..active_residues.len()`) to
+    /// `(col_entropies, atom_to_centroid_col)` shared by BOTH `inspect_cluster` and
+    /// `measure_3d_geometry` (`INV-LANE-A-1`).
+    ///
+    /// Composes `FrameProjection<ModelAtom, Member>` with the cluster's exact stored
+    /// `MemberFrameView` alignment whenever readable (falling back to pairwise
+    /// `FrameProjection<ModelAtom, CentroidCol>`), and emits `f32::NAN` for unaligned atoms so
+    /// unaligned insertions/overhangs never contaminate $8\text{ \AA}$ entropy pooling or Moran's $I$.
+    pub(crate) fn project_cluster_entropies_and_cols(
+        &self,
+        cluster_id: ClusterId,
+        seq_id: SeqId,
+        member_residues: &[Residue],
+        active_residues: &[Residue],
+        profile: &CladeConservationProfile,
+    ) -> Option<(Vec<f32>, Vec<Option<CentroidCol1>>)> {
+        let centroid_prof = self.reader.unpack_centroid_profile(cluster_id).ok()?;
+        let n = active_residues.len();
+        let mut atom_to_centroid_col = Vec::with_capacity(n);
+        let mut col_entropies = Vec::with_capacity(n);
+
+        if let Some(member_cols) =
+            self.resolve_stored_member_to_centroid_cols(cluster_id, seq_id, &centroid_prof)
+            && member_cols.len() == member_residues.len()
+        {
+            let atom_to_member =
+                FrameProjection::<ModelAtom, Member>::build(active_residues, member_residues);
+            for a_idx in 0..n {
+                let c0 = ModelAtomIdx0::try_from_usize(a_idx)
+                    .and_then(|a0| atom_to_member.project_0based(a0))
+                    .and_then(|m0| member_cols.get(m0.as_usize()).copied().flatten());
+                atom_to_centroid_col.push(c0.map(CentroidCol0::to_1based));
+                let h = c0
+                    .and_then(|col| profile.columns.get(col.as_usize()))
+                    .map_or(f32::NAN, |c| c.shannon_entropy_bits);
+                col_entropies.push(h);
+            }
+            return Some((col_entropies, atom_to_centroid_col));
+        }
+
+        let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+            active_residues,
+            &centroid_prof.residues,
+        );
+        for a_idx in 0..n {
+            let c0 = ModelAtomIdx0::try_from_usize(a_idx).and_then(|a0| proj.project_0based(a0));
+            atom_to_centroid_col.push(c0.map(CentroidCol0::to_1based));
+            let h = c0
+                .and_then(|col| profile.columns.get(col.as_usize()))
+                .map_or(f32::NAN, |c| c.shannon_entropy_bits);
+            col_entropies.push(h);
+        }
+        Some((col_entropies, atom_to_centroid_col))
+    }
+
+    fn resolve_cluster_spatial_origin_0based(
+        &self,
+        sid: SeqId,
+        resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+        atoms_len: usize,
+        member_len: usize,
+    ) -> u16 {
+        let span_start = resolved_3d.span.map_or(0, |s| s.start().get());
+        if span_start > 0 {
+            return span_start;
+        }
+        let is_unrebased_domain_only = resolved_3d.full_chain_len.map(usize::from)
+            == Some(atoms_len)
+            && atoms_len == member_len;
+        if is_unrebased_domain_only
+            && let Some((s1, _)) = self.explicit_canonical_domain_for_seq(sid)
+        {
+            return s1.get().saturating_sub(1);
+        }
+        0
+    }
+
+    fn evaluate_cluster_spatial_summary(
+        &self,
+        ctx: &ClusterSpatialEvalCtx<'_>,
+    ) -> pvault_3d::SpatialConservationSummaryDto<Canonical> {
+        let origin_0based = self.resolve_cluster_spatial_origin_0based(
+            ctx.sid,
+            ctx.resolved_3d,
+            ctx.atoms0.len(),
+            ctx.residues.len(),
+        );
+        let canon_gaps = canonicalize_polymer_gap_runs(
+            &ctx.resolved_3d.ensemble.state0.gap_runs,
+            ctx.atoms0.len(),
+        );
+        let sp_override = self.resolve_signal_peptide_override_for_seq(
+            ctx.sid,
+            origin_0based,
+            true,
+            ctx.residues.len(),
+            ctx.active_slice.len(),
+        );
+        let sp_excised_mask = build_n_terminal_sp_excised_mask(&SignalPeptideExcisionInput {
+            origin_0based,
+            seq_residues: ctx.active_slice,
+            canon_gap_runs: canon_gaps.as_ref(),
+            termini: ctx.resolved_3d.termini,
+            signal_peptide_override: sp_override,
+            ref_segments: &[],
+            ref_segment_target: RefSegmentTarget::PrimaryAccession,
+        });
+        let is_exp = ctx
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental);
+        let chi_frame = (!(is_exp
+            && ctx
+                .resolved_3d
+                .resolution_angstroms
+                .is_some_and(|r| r > 3.50)))
+        .then_some(&ctx.resolved_3d.ensemble.state0);
+        let holo_masks =
+            pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+                atoms: ctx.atoms0,
+                template_residues: ctx.active_slice,
+                construct_atom_residues: None,
+                unmapped_atom_exclude_mask: None,
+                polymer_gap_runs: canon_gaps.as_ref(),
+                bound_cofactors: &ctx.resolved_3d.bound_cofactors,
+                raw_cofactor_contacts_0based: &ctx.resolved_3d.cofactor_contact_positions,
+                chi_frame,
+            });
+        let (_, mut mapped) =
+            pvault_3d::compute_spatial_conservation_hse_sap_in_with_centroid_cols::<Canonical>(
+                &pvault_3d::HseSapInput {
+                    residues: Some(ctx.active_slice),
+                    chi_frame,
+                    col_entropies: Some(ctx.col_entropies),
+                    quality_track: pvault_3d::PerResidue3dQuality::from_quality_q(
+                        is_exp,
+                        &ctx.resolved_3d.ensemble.state0.quality_q,
+                    ),
+                    min_predicted_plddt: 70,
+                    excised_atom_mask: sp_excised_mask.as_deref(),
+                    motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
+                    motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
+                    polymer_gap_runs: canon_gaps.as_ref(),
+                    coord_mode: pvault_3d::HseCoordinateMode::PolymerRebased { origin_0based },
+                    ..pvault_3d::HseSapInput::new(ctx.atoms0)
+                },
+                Some(ctx.atom_to_centroid_col),
+            );
+        mapped.structure_accession = ctx
+            .resolved_3d
+            .primary_accession
+            .clone()
+            .or_else(|| self.reader.metadata().get_accession(ctx.sid).ok());
+        mapped
+    }
+
     fn compute_cluster_spatial_and_cofactors(
         &self,
         cluster_id: ClusterId,
         profile: &CladeConservationProfile,
     ) -> (
-        Option<pvault_3d::SpatialConservationSummaryDto<CentroidCol>>,
+        Option<pvault_3d::SpatialConservationSummaryDto<Canonical>>,
         Vec<String>,
-        Vec<pvault_core::types::CentroidCol1>,
+        Vec<CentroidCol1>,
     ) {
         let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
             return (None, Vec::new(), Vec::new());
@@ -675,24 +903,13 @@ impl<S: VaultStorage> VaultService<S> {
         let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &residues) else {
             return (None, Vec::new(), Vec::new());
         };
-        let active_residues: &[pvault_core::types::Residue] =
+        let active_residues: &[Residue] =
             if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
                 &resolved_3d.chain_residues
             } else {
                 &residues
             };
-        let centroid_prof = self.reader.unpack_centroid_profile(cluster_id).ok();
-        let projected_contacts = centroid_prof.as_ref().map_or_else(Vec::new, |cp| {
-            project_model_atom_contacts_to_centroid_cols(
-                active_residues,
-                &cp.residues,
-                &resolved_3d.cofactor_contact_positions,
-            )
-            .into_iter()
-            .map(CentroidCol0::to_1based)
-            .collect()
-        });
-        let max_entropy_bits = 20.0f32.log2();
+        let mut projected_contacts = Vec::new();
         let summary = resolved_3d
             .ensemble
             .state0
@@ -700,59 +917,36 @@ impl<S: VaultStorage> VaultService<S> {
             .ok()
             .and_then(|atoms0| {
                 let active_slice = &active_residues[..atoms0.len().min(active_residues.len())];
-                let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
-                    active_slice,
-                    &centroid_prof.as_ref()?.residues,
-                );
-                let col_entropies: Vec<f32> = (0..atoms0.len())
-                    .map(|a_idx| {
-                        ModelAtomIdx0::try_from_usize(a_idx)
-                            .and_then(|a0| proj.project_0based(a0))
-                            .and_then(|c0| profile.columns.get(c0.as_usize()))
-                            .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
-                    })
-                    .collect();
-                let is_exp = resolved_3d
-                    .structure_source
-                    .is_some_and(pvault_core::types::StructureSource::is_experimental);
-                let chi_frame = (!(is_exp
-                    && resolved_3d.resolution_angstroms.is_some_and(|r| r > 3.50)))
-                .then_some(&resolved_3d.ensemble.state0);
-                let holo_masks = pvault_3d::build_holo_cofactor_metal_masks(
-                    &pvault_3d::HoloCofactorMetalMaskInput {
-                        atoms: &atoms0,
-                        template_residues: active_slice,
-                        construct_atom_residues: None,
-                        unmapped_atom_exclude_mask: None,
-                        polymer_gap_runs: &resolved_3d.ensemble.state0.gap_runs,
-                        bound_cofactors: &resolved_3d.bound_cofactors,
-                        raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
-                        chi_frame,
-                    },
-                );
-                let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(
-                    &pvault_3d::HseSapInput {
-                        residues: Some(active_slice),
-                        col_entropies: Some(&col_entropies),
-                        quality_track: pvault_3d::PerResidue3dQuality::from_quality_q(
-                            is_exp,
-                            &resolved_3d.ensemble.state0.quality_q,
-                        ),
-                        motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
-                        motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
-                        polymer_gap_runs: &resolved_3d.ensemble.state0.gap_runs,
-                        ..pvault_3d::HseSapInput::new(&atoms0)
-                    },
-                );
-                let mut mapped = s.filter_map_positions(|atom_pos1| {
-                    proj.project_0based(atom_pos1.to_0based())
-                        .map(CentroidCol0::to_1based)
-                });
-                mapped.structure_accession = resolved_3d
-                    .primary_accession
-                    .clone()
-                    .or_else(|| self.reader.metadata().get_accession(sid).ok());
-                Some(mapped)
+                let (col_entropies, atom_to_centroid_col) = self
+                    .project_cluster_entropies_and_cols(
+                        cluster_id,
+                        sid,
+                        &residues,
+                        active_slice,
+                        profile,
+                    )?;
+                for &raw_pos in &resolved_3d.cofactor_contact_positions {
+                    if let Some(c1) = atom_to_centroid_col
+                        .get(usize::from(raw_pos))
+                        .copied()
+                        .flatten()
+                        && !projected_contacts.contains(&c1)
+                    {
+                        projected_contacts.push(c1);
+                    }
+                }
+                projected_contacts.sort_unstable();
+                Some(
+                    self.evaluate_cluster_spatial_summary(&ClusterSpatialEvalCtx {
+                        sid,
+                        resolved_3d: &resolved_3d,
+                        residues: &residues,
+                        active_slice,
+                        atoms0: &atoms0,
+                        col_entropies: &col_entropies,
+                        atom_to_centroid_col: &atom_to_centroid_col,
+                    }),
+                )
             });
         (
             summary,
@@ -764,6 +958,77 @@ impl<S: VaultStorage> VaultService<S> {
             projected_contacts,
         )
     }
+}
+
+struct MemberToCentroidColsVisitor<'a> {
+    cols: &'a mut Vec<Option<CentroidCol0>>,
+}
+
+impl DeltaOpVisitor for MemberToCentroidColsVisitor<'_> {
+    #[inline]
+    fn on_header(
+        &mut self,
+        _start_pos: usize,
+        _op_count: usize,
+        _c_len: usize,
+    ) -> anyhow::Result<core::ops::ControlFlow<()>> {
+        Ok(core::ops::ControlFlow::Continue(()))
+    }
+
+    #[inline]
+    fn on_match(
+        &mut self,
+        c_pos: usize,
+        run_len: usize,
+        _centroid: &[Residue],
+    ) -> anyhow::Result<()> {
+        for offset in 0..run_len {
+            self.cols.push(CentroidCol0::try_from_usize(c_pos + offset));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_sub_start(&mut self, _c_pos: usize, _run_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
+        Ok(centroid.get(col).copied().unwrap_or(Residue::A))
+    }
+
+    #[inline]
+    fn on_sub_step(&mut self, col: usize, _ref_aa: Residue, _rank: SubRank) -> anyhow::Result<()> {
+        self.cols.push(CentroidCol0::try_from_usize(col));
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, _c_pos: usize, _run_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_step(&mut self, _c_pos: usize, _ins_aa: Residue) -> anyhow::Result<()> {
+        self.cols.push(None);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_del(&mut self, _c_pos: usize, _run_len: usize, _c_len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct ClusterSpatialEvalCtx<'a> {
+    sid: SeqId,
+    resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+    residues: &'a [Residue],
+    active_slice: &'a [Residue],
+    atoms0: &'a [pvault_3d::nerf::BackboneResidueAtoms],
+    col_entropies: &'a [f32],
+    atom_to_centroid_col: &'a [Option<CentroidCol1>],
 }
 
 struct ClusterTaxonSummary {

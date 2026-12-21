@@ -22,7 +22,10 @@ pub use self::format::{
     compute_p3d_header_crc32c, find_best_p3d_in_dir, has_structure_file_extension,
     resolve_companion_p3d_path,
 };
-pub use self::geometry::{GeometryReportEvalInput, evaluate_3d_geometry_report_rebased};
+pub use self::geometry::{
+    GeometryReportEvalInput, SignalPeptideExcisionInput, build_n_terminal_sp_excised_mask,
+    evaluate_3d_geometry_report_rebased,
+};
 pub use self::reader::{
     P3dChainMetadataSearchSpec, P3dPackedResidueTable, P3dResidueSlice, ResolvedP3dParent,
     StructureVaultReader, evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,

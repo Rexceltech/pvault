@@ -167,6 +167,36 @@ fn verify_materialization_and_lookup_turns(
     tmp_dir: &std::path::Path,
     handle_2: &str,
 ) -> anyhow::Result<()> {
+    // [P2-24]: Multi-cluster handles fail closed in pvault_materialize_msa with top clusters listed.
+    let multi_str = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: json!(70),
+        method: "tools/call".to_string(),
+        params: json!({
+            "name": "pvault_materialize_msa",
+            "arguments": {
+                "target": handle_2
+            }
+        }),
+    })?;
+    let multi_val: Value = serde_json::from_str(&multi_str)?;
+    assert!(
+        multi_val["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("spans 3 clusters") && m.contains("PF00001")),
+        "multi-cluster handle must fail closed in materialize_msa, got: {multi_str}"
+    );
+
+    // Narrow to a single cluster before materializing .a3m.
+    let single_q = server.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {handle_2} AND family = 'PF00001'") }),
+    )?;
+    let single_handle = single_q["handle_id"]
+        .as_str()
+        .expect("single-cluster handle")
+        .to_owned();
+
     let a3m_out = tmp_dir.join("materialized.a3m");
     let turn5_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -175,7 +205,7 @@ fn verify_materialization_and_lookup_turns(
         params: json!({
             "name": "pvault_materialize_msa",
             "arguments": {
-                "target": handle_2,
+                "target": single_handle,
                 "output_path": a3m_out.to_str().unwrap()
             }
         }),

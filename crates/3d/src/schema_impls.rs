@@ -112,6 +112,8 @@ impl<S> JsonSchema for HotspotResidueDto<S> {
             ],
             "properties": {
                 "residue_num": pos1,
+                "centroid_col_1based": { "type": ["integer", "null"], "minimum": 1, "maximum": 65_535 },
+                "aa": { "type": ["string", "null"], "minLength": 1, "maxLength": 1 },
                 "hse_up": { "type": "integer", "minimum": 0, "maximum": 255 },
                 "coord_8a": { "type": "integer", "minimum": 0, "maximum": 255 },
                 "shannon_entropy_bits": { "type": "number" },
@@ -160,6 +162,7 @@ impl<S> JsonSchema for SpatialConservationSummaryDto<S> {
                 "interchain_disulfide_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "exposed_free_cysteines": { "type": "array", "items": exposed },
                 "exposed_free_cysteines_total_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
+                "exposed_free_cysteines_truncated": { "type": "boolean" },
                 "buried_free_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "metal_coordinated_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "ambiguous_cryoem_disulfide_pairs": { "type": "array", "items": disulfide },

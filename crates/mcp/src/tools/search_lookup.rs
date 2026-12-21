@@ -830,36 +830,14 @@ impl<S: VaultStorage> McpServer<S> {
             return self.lookup_domain_architecture_federated(target_label, targets, &params.query);
         }
 
-        let residues_buf: Vec<Residue>;
-        let lookup_query = match params.mode {
-            McpLookupMode::Exact => LookupQuery::ExactAccession(&params.query),
-            McpLookupMode::Prefix => LookupQuery::AccessionPrefix {
-                prefix: &params.query,
-                limit: capped_limit,
-            },
-            McpLookupMode::Stem => LookupQuery::AccessionStem {
-                stem: &params.query,
-                limit: capped_limit,
-            },
-            McpLookupMode::SeqId => {
-                anyhow::bail!(
-                    "Vault-local `seq_id` lookup requires a single concrete `.pvault` target (cannot fan out across {} vaults)",
-                    targets.len()
-                );
-            }
-            McpLookupMode::SeqHash => {
-                residues_buf = params
-                    .query
-                    .bytes()
-                    .filter_map(Residue::from_ascii)
-                    .collect();
-                LookupQuery::BySequenceHash {
-                    residues: &residues_buf,
-                    limit: capped_limit,
-                }
-            }
-            McpLookupMode::DomainArchitecture => unreachable!(),
-        };
+        let mut residues_buf = Vec::new();
+        let lookup_query = build_mcp_lookup_query(
+            params.mode,
+            &params.query,
+            capped_limit,
+            Some(targets.len()),
+            &mut residues_buf,
+        )?;
 
         let enrichment = resolve_mcp_lookup_enrichment(mask, export_spec);
         let mut records = federated_lookup(
@@ -880,20 +858,25 @@ impl<S: VaultStorage> McpServer<S> {
             )?;
         }
         let matched_count = records.len();
+        let domain_omission = if matches!(params.mode, McpLookupMode::Exact) {
+            pvault_query::service::federated_exact_fallback_domain_omission(
+                targets,
+                &params.query,
+                &records,
+            )
+        } else {
+            None
+        };
         let minted = self.mint_federated_lookup_handle(targets, &records);
         if let Some(exp) = export_spec {
-            let payload_bytes = serialize_wide_lookup_records(&records, exp.format)?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            let mut out = json!({
-                "handle_id": minted.as_ref().map(|(h, _)| *h),
-                "vault": target_label,
-                "matched_count": matched_count,
-                "exported_rows": matched_count,
-                "format": exp.format.as_str(),
-                "output_path": out_path,
-                "download_url": download_url,
-            });
+            let mut out = self.export_lookup_records_payload(
+                minted.as_ref().map(|(h, _)| *h),
+                target_label,
+                &records,
+                exp,
+                domain_omission.as_ref(),
+                &params.query,
+            )?;
             if let Some((_, hv)) = minted {
                 out["handle_vault"] = json!(hv);
             }
@@ -914,14 +897,22 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some((_, hv)) = minted {
             out["handle_vault"] = json!(hv);
         }
-        if matched_count == 0
-            && is_pfam_family_token(&params.query)
-            && let Some((domain_vault, _)) = targets.iter().find(|(_, s)| {
-                s.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+        let pfam_fallback_vault = (matched_count == 0 && is_pfam_family_token(&params.query))
+            .then(|| {
+                targets
+                    .iter()
+                    .find(|(_, s)| {
+                        s.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
+                    })
+                    .map(|(name, _)| name.as_str())
             })
-        {
-            out["hint"] = json!(format_pfam_family_lookup_hint(&params.query, domain_vault));
-        }
+            .flatten();
+        attach_lookup_hints(
+            &mut out,
+            domain_omission.as_ref(),
+            &params.query,
+            pfam_fallback_vault,
+        );
         Ok(out)
     }
 
@@ -979,40 +970,14 @@ impl<S: VaultStorage> McpServer<S> {
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
 
-        let residues_buf: Vec<Residue>;
-        let lookup_query = match params.mode {
-            McpLookupMode::Exact => LookupQuery::ExactAccession(&params.query),
-            McpLookupMode::Prefix => LookupQuery::AccessionPrefix {
-                prefix: &params.query,
-                limit: capped_limit,
-            },
-            McpLookupMode::Stem => LookupQuery::AccessionStem {
-                stem: &params.query,
-                limit: capped_limit,
-            },
-            McpLookupMode::SeqId => {
-                let raw_id: u32 = params
-                    .query
-                    .trim_start_matches("seq_")
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("Invalid SeqId '{}'", params.query))?;
-                let seq_id = SeqId::new(raw_id)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid SeqId '{raw_id}'"))?;
-                LookupQuery::BySeqId(seq_id)
-            }
-            McpLookupMode::SeqHash => {
-                residues_buf = params
-                    .query
-                    .bytes()
-                    .filter_map(Residue::from_ascii)
-                    .collect();
-                LookupQuery::BySequenceHash {
-                    residues: &residues_buf,
-                    limit: capped_limit,
-                }
-            }
-            McpLookupMode::DomainArchitecture => unreachable!(),
-        };
+        let mut residues_buf = Vec::new();
+        let lookup_query = build_mcp_lookup_query(
+            params.mode,
+            &params.query,
+            capped_limit,
+            None,
+            &mut residues_buf,
+        )?;
 
         let enrichment = resolve_mcp_lookup_enrichment(mask, export_spec);
         let mut records = svc.lookup(lookup_query, enrichment)?;
@@ -1037,20 +1002,21 @@ impl<S: VaultStorage> McpServer<S> {
             Some(h) => (Some(h.handle_id), h.vault_name),
             None => (None, concrete_vname),
         };
+        let domain_omission = if matches!(params.mode, McpLookupMode::Exact) {
+            svc.exact_fallback_domain_omission(&params.query, &vault_label, false, &records)
+        } else {
+            None
+        };
 
         if let Some(exp) = export_spec {
-            let payload_bytes = serialize_wide_lookup_records(&records, exp.format)?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(json!({
-                "handle_id": handle_id,
-                "vault": vault_label,
-                "matched_count": matched_count,
-                "exported_rows": matched_count,
-                "format": exp.format.as_str(),
-                "output_path": out_path,
-                "download_url": download_url,
-            }));
+            return self.export_lookup_records_payload(
+                handle_id,
+                &vault_label,
+                &records,
+                exp,
+                domain_omission.as_ref(),
+                &params.query,
+            );
         }
 
         let mut out = format_lookup_matches_payload(
@@ -1064,13 +1030,99 @@ impl<S: VaultStorage> McpServer<S> {
             },
             records,
         );
-        if matched_count == 0
+        let pfam_fallback_vault = (matched_count == 0
             && svc.reader().entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice
-            && is_pfam_family_token(&params.query)
-        {
-            out["hint"] = json!(format_pfam_family_lookup_hint(&params.query, &vault_label));
-        }
+            && is_pfam_family_token(&params.query))
+        .then_some(vault_label.as_str());
+        attach_lookup_hints(
+            &mut out,
+            domain_omission.as_ref(),
+            &params.query,
+            pfam_fallback_vault,
+        );
         Ok(out)
+    }
+
+    fn export_lookup_records_payload(
+        &mut self,
+        handle_id: Option<crate::ResultSetHandleId>,
+        vault_label: &str,
+        records: &[pvault_query::service::SequenceLookupRecordDto],
+        exp: &McpExportSpec,
+        domain_omission: Option<&pvault_query::service::ExactFallbackDomainOmission>,
+        query: &str,
+    ) -> anyhow::Result<Value> {
+        let payload_bytes = serialize_wide_lookup_records(records, exp.format)?;
+        let (out_path, download_url) =
+            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let mut out = json!({
+            "handle_id": handle_id,
+            "vault": vault_label,
+            "matched_count": records.len(),
+            "exported_rows": records.len(),
+            "format": exp.format.as_str(),
+            "output_path": out_path,
+            "download_url": download_url,
+        });
+        attach_lookup_hints(&mut out, domain_omission, query, None);
+        Ok(out)
+    }
+}
+
+fn build_mcp_lookup_query<'a>(
+    mode: McpLookupMode,
+    query: &'a str,
+    capped_limit: NonZeroU32,
+    federated_target_count: Option<usize>,
+    residues_buf: &'a mut Vec<Residue>,
+) -> anyhow::Result<LookupQuery<'a>> {
+    match mode {
+        McpLookupMode::Exact => Ok(LookupQuery::ExactAccession(query)),
+        McpLookupMode::Prefix => Ok(LookupQuery::AccessionPrefix {
+            prefix: query,
+            limit: capped_limit,
+        }),
+        McpLookupMode::Stem => Ok(LookupQuery::AccessionStem {
+            stem: query,
+            limit: capped_limit,
+        }),
+        McpLookupMode::SeqId => {
+            if let Some(target_count) = federated_target_count {
+                anyhow::bail!(
+                    "Vault-local `seq_id` lookup requires a single concrete `.pvault` target (cannot fan out across {target_count} vaults)"
+                );
+            }
+            let raw_id: u32 = query
+                .trim_start_matches("seq_")
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid SeqId '{query}'"))?;
+            let seq_id =
+                SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId '{raw_id}'"))?;
+            Ok(LookupQuery::BySeqId(seq_id))
+        }
+        McpLookupMode::SeqHash => {
+            residues_buf.clear();
+            residues_buf.extend(query.bytes().filter_map(Residue::from_ascii));
+            Ok(LookupQuery::BySequenceHash {
+                residues: residues_buf.as_slice(),
+                limit: capped_limit,
+            })
+        }
+        McpLookupMode::DomainArchitecture => unreachable!(),
+    }
+}
+
+fn attach_lookup_hints(
+    out: &mut Value,
+    domain_omission: Option<&pvault_query::service::ExactFallbackDomainOmission>,
+    query: &str,
+    pfam_fallback_vault: Option<&str>,
+) {
+    if let Some(om) = domain_omission {
+        out["additional_domains_omitted"] = json!(om.additional_domains_omitted);
+        out["hint"] = json!(om.format_hint(query, false));
+    } else if let Some(domain_vault) = pfam_fallback_vault {
+        out["hint"] = json!(format_pfam_family_lookup_hint(query, domain_vault));
     }
 }
 

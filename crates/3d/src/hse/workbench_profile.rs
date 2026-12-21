@@ -6,14 +6,14 @@
 //! [`super::sap_electrostatics`] so Web Workbench, ribbon coloring, and construct audits share one
 //! biophysical source of truth.
 
-use super::cys_metal::audit_3d_cysteines;
+use super::cys_metal::audit_3d_cysteines_with_mask;
 use super::dto::{
     HotspotQuadrant, HotspotQuadrantCounts, HseSapInput, MAX_REPORTED_HOTSPOTS, SapComputeMode,
     SpatialConservationTier,
 };
 use super::exposure::{
-    EntropyMappingBuffer, accumulate_entropy_8a_pair, accumulate_hse_with_hook, build_hse_frames,
-    init_entropy_mapping_with_mask, resolve_residue_entropies,
+    EntropyMappingBuffer, HseQualityMasks, accumulate_entropy_8a_pair, accumulate_hse_with_hook,
+    build_hse_frames, init_entropy_mapping_with_mask, resolve_residue_entropies,
 };
 use super::sap_electrostatics::compute_sap_surface_only;
 use crate::nerf::BackboneResidueAtoms;
@@ -386,13 +386,16 @@ pub fn compute_workbench_spatial_profile(
         sap_mode: input.sap_mode,
         ..HseSapInput::new(input.atoms)
     };
-    let cys_audit = audit_3d_cysteines(&hse_input, &frames);
+    let q_masks = HseQualityMasks::for_input(&hse_input, n);
+    let cys_audit =
+        audit_3d_cysteines_with_mask(&hse_input, &frames, q_masks.predicted_modeled_mask());
     let has_metal_cys = cys_audit.metal_coordinated_cysteines_count > 0;
     let sap_out = compute_sap_surface_only(
         &hse_input,
         &frames,
         &cys_audit.per_residue_state,
         has_metal_cys,
+        &q_masks,
     );
 
     finalize_workbench_report(

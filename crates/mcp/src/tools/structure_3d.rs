@@ -226,16 +226,7 @@ impl<S: VaultStorage> McpServer<S> {
     ) {
         if let Some(ref mut sc) = dto.spatial_conservation {
             sc.top_surface_hotspots.truncate(max_hotspots);
-            sc.folded_surface_residues_count = 0;
-            sc.disulfide_pairs.clear();
-            sc.disulfide_pairs_total_count = 0;
-            sc.exposed_free_cysteines.clear();
-            sc.exposed_free_cysteines_total_count = 0;
-            sc.buried_free_cysteines_count = 0;
-            sc.metal_coordinated_cysteines_count = 0;
-            sc.ambiguous_cryoem_disulfide_pairs.clear();
-            sc.ambiguous_cryoem_disulfide_cysteines_count = 0;
-            sc.protected_interface_residues_count = 0;
+            sc.clear_cysteine_and_surface_details();
         }
     }
 
@@ -281,7 +272,7 @@ impl<S: VaultStorage> McpServer<S> {
         };
         if let Some(ref mut sc) = dto.spatial_conservation {
             sc.top_surface_hotspots.truncate(3);
-            sc.exposed_free_cysteines.truncate(2);
+            sc.truncate_exposed_free_cysteines(2);
             sc.ambiguous_cryoem_disulfide_pairs.truncate(2);
         }
 

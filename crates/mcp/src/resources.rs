@@ -1205,6 +1205,12 @@ pub fn read_artifact_resource_payload_with_policy(
     };
     let (raw_id, query) = rest.split_once('?').unwrap_or((rest, ""));
     let raw_id = raw_id.trim().trim_end_matches('/');
+    let bare_id = raw_id.trim_start_matches('@');
+    if bare_id.starts_with("a_") {
+        anyhow::bail!(
+            "Handle '{raw_id}' is a Construct Audit report handle (not a text artifact handle 'r_*'). Read audit sections via 'pvault://audit/@{bare_id}/{{leaderboard,dms,findings,chain/1,raw}}' instead of 'pvault://artifact/'."
+        );
+    }
     let handle_id: TextArtifactHandleId = raw_id.parse().map_err(|_| {
         anyhow::anyhow!(
             "Invalid artifact handle '{raw_id}' in URI '{uri}' (expected r_0001 or r_<16-hex>)"
@@ -1563,7 +1569,7 @@ fn read_where_dsl_overview() -> Value {
 /// Shared single-source-of-truth scientific caveat snippets consumed by BOTH
 /// `pvault://schema/where-dsl/tier3a` and `pvault://guides/scientific-accuracy` so headline
 /// oracle metrics and predictor caveats never drift across MCP resources.
-const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs de novo 1D HMM uniformly across all vaults.";
+const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs PVTOPO01 v3 (vault-MSA-aware neural CRF topology) uniformly across all vaults.";
 const CAVEAT_COILED_COILS: &str = "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.";
 const CAVEAT_LONGEST_IDR: &str = "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.809) for full disorder.";
 const CAVEAT_TM_HELICES: &str = "SP-gated Hessa (2007) alpha-TM only (MCC=0.827). Misses outer-membrane beta-barrel OMPs (1.4%).";
@@ -1836,7 +1842,7 @@ fn read_scientific_accuracy_guide() -> Value {
         "exactness_tiers": {
             "tier1_exact": "Strictly reduced sequence physics (MW incl. U=150.04 Da, Pace A280, post-cleavage GRAVY, Bjellqvist pI/charge, all Cys titratable; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 holo filter (0.07% artifact rate).",
             "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb info only, no SSBOND/PTM; Cys/His metal F1=0.809, M-CSA top1=69.8% x-hom, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved requires exp PDB exact 100% ID (0 mismatches/gaps/ambig), >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no mutant refolding.",
-            "tier3_cpu_prescreen": "Millisecond CPU pre-screens with FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Section-6 bits.",
+            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reconciles predicted SPs live via PVTOPO01 v3; WHERE has_signal_peptide scans Sec-6.",
             "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation; skipped_count >= partial_checks + not_evaluated_checks."
         },
         "dsl_field_caveats": {
@@ -2369,7 +2375,7 @@ mod tests {
             "MCC=0.879",
             "4.4% TM1 FPR",
             "3.4% mTP FPR",
-            "Construct Audit runs de novo 1D HMM",
+            "Construct Audit runs PVTOPO01 v3 (vault-MSA-aware neural CRF topology)",
             "sprot2503",
             "MARCOIL-64",
             "98.2% prec, 87.5% rec, F1=0.926",
@@ -2684,6 +2690,29 @@ mod tests {
             assert!(
                 omitted.contains(retired_note),
                 "scientific-accuracy guide intentionally_omitted must document '{retired_note}': {omitted}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_artifact_resource_rejects_audit_handle_with_actionable_audit_uri_hint() {
+        let mut store = TextArtifactStore::new();
+        for bad_uri in [
+            "pvault://artifact/a_0002",
+            "pvault://artifact/@a_0002",
+            "pvault://artifact/a_0123456789abcdef?offset=0",
+        ] {
+            let err = read_artifact_resource_payload_with_policy(
+                &mut store,
+                AuditHandlePolicy::Enabled,
+                bad_uri,
+            )
+            .expect_err("a_* handle on pvault://artifact/ must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("pvault://audit/@a_")
+                    && msg.contains("leaderboard,dms,findings,chain/1"),
+                "expected actionable audit URI hint for '{bad_uri}', got: {msg}"
             );
         }
     }

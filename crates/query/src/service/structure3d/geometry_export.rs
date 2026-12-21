@@ -9,8 +9,8 @@ use crate::reader::conservation::VaultConservationExt;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{
-    CentroidCol, DatasetProvenance, FrameProjection, ModelAtom, ModelAtomIdx0, RefSegmentTarget,
-    Residue, SeqId, StructureSource, VaultEntityKind,
+    CentroidCol1, DatasetProvenance, RefSegmentTarget, Residue, SeqId, StructureSource,
+    VaultEntityKind,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -19,32 +19,50 @@ use pvault_storage::p3d::{
 };
 
 impl<S: VaultStorage> VaultService<S> {
-    fn project_column_entropies_for_seq(
+    fn project_column_entropies_and_cols_for_seq(
         &self,
         seq_id: SeqId,
+        member_residues: &[Residue],
         active_residues: &[Residue],
-    ) -> Option<Vec<f32>> {
-        let max_entropy_bits = 20.0f32.log2();
+    ) -> Option<(Vec<f32>, Vec<Option<CentroidCol1>>)> {
         let cid = self.reader.index_view().cluster_id_for_seq(seq_id)?;
         let prof = self
             .reader
             .compute_filtered_column_profile(cid, None)
             .ok()?;
-        let centroid_prof = self.reader.unpack_centroid_profile(cid).ok()?;
-        let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+        self.project_cluster_entropies_and_cols(
+            cid,
+            seq_id,
+            member_residues,
             active_residues,
-            &centroid_prof.residues,
-        );
-        Some(
-            (0..active_residues.len())
-                .map(|a_idx| {
-                    ModelAtomIdx0::try_from_usize(a_idx)
-                        .and_then(|a0| proj.project_0based(a0))
-                        .and_then(|c0| prof.columns.get(c0.as_usize()))
-                        .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
-                })
-                .collect(),
+            &prof,
         )
+    }
+
+    fn resolve_active_chimera_ref_segments<'a>(
+        &'a self,
+        resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+        preserve_chimera: bool,
+        active_len: usize,
+    ) -> &'a [pvault_core::types::RawRefSeqSegment] {
+        match resolved_3d.source {
+            EnsembleResolutionSource::LinkedStructureVault { chain_id }
+                if preserve_chimera
+                    && self.structure_vault.as_deref().is_some_and(|p3d| {
+                        p3d.index_view()
+                            .chain_entry(chain_id)
+                            .is_some_and(|e| usize::from(e.span_len) == active_len)
+                    }) =>
+            {
+                self.structure_vault
+                    .as_deref()
+                    .map_or(&[][..], |p3d| p3d.chain_ref_segments(chain_id))
+            }
+            EnsembleResolutionSource::InlineStructure if preserve_chimera => {
+                resolved_3d.ref_segments.as_slice()
+            }
+            _ => &[],
+        }
     }
 
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
@@ -82,27 +100,30 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 &seq_residues
             };
-        let col_entropies = self.project_column_entropies_for_seq(query.seq_id, active_residues);
+        let projected_cluster = self.project_column_entropies_and_cols_for_seq(
+            query.seq_id,
+            &seq_residues,
+            active_residues,
+        );
+        let col_entropies = projected_cluster.as_ref().map(|(h, _)| h.as_slice());
+        let atom_to_centroid_col = projected_cluster.as_ref().map(|(_, c)| c.as_slice());
 
         let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
-        let ref_segments = match resolved_3d.source {
-            EnsembleResolutionSource::LinkedStructureVault { chain_id }
-                if preserve_chimera
-                    && self.structure_vault.as_deref().is_some_and(|p3d| {
-                        p3d.index_view()
-                            .chain_entry(chain_id)
-                            .is_some_and(|e| usize::from(e.span_len) == active_residues.len())
-                    }) =>
-            {
-                self.structure_vault
-                    .as_deref()
-                    .map_or(&[][..], |p3d| p3d.chain_ref_segments(chain_id))
-            }
-            EnsembleResolutionSource::InlineStructure if preserve_chimera => {
-                resolved_3d.ref_segments.as_slice()
-            }
-            _ => &[],
-        };
+        let ref_segments = self.resolve_active_chimera_ref_segments(
+            &resolved_3d,
+            preserve_chimera,
+            active_residues.len(),
+        );
+        let is_experimental = resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental);
+        let signal_peptide_override = self.resolve_signal_peptide_override_for_seq(
+            query.seq_id,
+            origin_0based,
+            ref_segments.is_empty(),
+            seq_residues.len(),
+            active_residues.len(),
+        );
         let bare_acc = AccessionDomainQuery::parse(&accession).bare_accession;
         let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(bare_acc);
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
@@ -113,7 +134,11 @@ impl<S: VaultStorage> VaultService<S> {
             ensemble: &resolved_3d.ensemble,
             precomputed_3di: resolved_3d.states_3di.as_deref(),
             contact_pairs: &query.contact_pairs,
-            col_entropies: col_entropies.as_deref(),
+            col_entropies,
+            atom_to_centroid_col,
+            is_experimental,
+            termini: resolved_3d.termini,
+            signal_peptide_override,
             bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
             ref_segments,
@@ -138,7 +163,7 @@ impl<S: VaultStorage> VaultService<S> {
                     &resolved_3d.ensemble.state0,
                     0,
                     eval_frame,
-                    col_entropies.as_deref(),
+                    col_entropies,
                     pvault_3d::MAX_RANKED_CONSTELLATION_TOP_K,
                 )?
             } else {

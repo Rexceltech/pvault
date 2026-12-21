@@ -4,11 +4,11 @@
 //! Delegates all-atom Shrake–Rupley (1973) SASA and Chennamsetty et al. (2009) *PNAS* 106:11937
 //! spatial aggregation propensity kernels to [`super::shrake_rupley`].
 
-use super::cys_metal::audit_3d_cysteines;
+use super::backbone_geom::is_peptide_window_contiguous;
+use super::cys_metal::audit_3d_cysteines_with_mask;
 use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX, SapComputeMode};
 use super::exposure::{
-    ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
-    is_peptide_window_contiguous,
+    HseQualityMasks, ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
 };
 use super::is_mask_set;
 use super::shrake_rupley::AllAtomSapArena;
@@ -89,7 +89,14 @@ pub fn compute_cys_redox_profile(input: &HseSapInput<'_>) -> CysRedoxProfile {
     };
     let mut frames = build_hse_frames(canon_input.atoms);
     accumulate_hse_and_coord_8a_unmapped(&mut frames);
-    let cys_audit = audit_3d_cysteines(&canon_input, &frames);
+    let predicted_modeled_mask = canon_input.quality_track.build_predicted_modeled_mask(
+        canon_input.atoms,
+        canon_input.excised_atom_mask,
+        canon_input.polymer_gap_runs,
+        canon_input.min_predicted_plddt,
+    );
+    let cys_audit =
+        audit_3d_cysteines_with_mask(&canon_input, &frames, predicted_modeled_mask.as_deref());
     CysRedoxProfile {
         hse_up: frames.iter().map(|f| f.up).collect(),
         cys_states: cys_audit.per_residue_state,
@@ -121,13 +128,16 @@ pub fn compute_surface_sap_profile(input: &HseSapInput<'_>) -> SurfaceSapProfile
     };
     let mut frames = build_hse_frames(canon_input.atoms);
     accumulate_hse_and_coord_8a_unmapped(&mut frames);
-    let cys_audit = audit_3d_cysteines(&canon_input, &frames);
+    let q_masks = HseQualityMasks::for_input(&canon_input, n);
+    let cys_audit =
+        audit_3d_cysteines_with_mask(&canon_input, &frames, q_masks.predicted_modeled_mask());
     let has_metal_cys = cys_audit.metal_coordinated_cysteines_count > 0;
     let sap = compute_sap_surface_only(
         &canon_input,
         &frames,
         &cys_audit.per_residue_state,
         has_metal_cys,
+        &q_masks,
     );
     SurfaceSapProfile {
         sap_scores: sap.sap_scores,
@@ -191,7 +201,7 @@ fn is_bilaterally_stem_anchored(
 fn classify_sap_globular_statuses(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
-    exp_z_scores: Option<&[f32]>,
+    q_masks: &HseQualityMasks,
     len: usize,
 ) -> Vec<SapGlobularStatus> {
     let mut statuses = vec![SapGlobularStatus::Excluded; len];
@@ -202,12 +212,7 @@ fn classify_sap_globular_statuses(
     for i in 0..len {
         let is_surface_excluded = input.is_surface_excluded_atom(i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
-        if is_surface_excluded
-            || is_interface
-            || !input
-                .quality_track
-                .is_globular_structured_at(exp_z_scores, i)
-        {
+        if is_surface_excluded || is_interface || !q_masks.is_sap_globular_quality_ok(input, i) {
             continue;
         }
         let coord_10a = frames[i].up.saturating_add(frames[i].down);
@@ -241,6 +246,7 @@ pub(super) fn compute_sap_surface_only(
     frames: &[ResidueHseFrame],
     cys_states: &[Option<CysRedoxState>],
     has_metal_cys: bool,
+    q_masks: &HseQualityMasks,
 ) -> SapSurfaceOutcome {
     let n = frames.len();
     let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
@@ -265,9 +271,8 @@ pub(super) fn compute_sap_surface_only(
     let len = n.min(seq.len());
     let mut sap_globular_flags = vec![false; n];
     let mut folded_surface_residues_count = 0u16;
-    let exp_z_scores = input.quality_track.exp_bfactor_z_scores(len);
 
-    let statuses = classify_sap_globular_statuses(input, frames, exp_z_scores.as_deref(), len);
+    let statuses = classify_sap_globular_statuses(input, frames, q_masks, len);
     let mut residue_allowed = vec![false; len];
     for i in 0..len {
         let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);

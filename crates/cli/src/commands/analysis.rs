@@ -196,6 +196,15 @@ pub(crate) fn cmd_lookup(
         FederatedDedupMode::DeduplicateByAccessionAndLength,
         enrichment,
     )?;
+    if let Some(ref acc) = args.target.accession
+        && let Some(omission) = group.exact_fallback_domain_omission(acc, &records)
+    {
+        eprintln!(
+            "Hint ({} additional domain(s) omitted): {}",
+            omission.additional_domains_omitted,
+            omission.format_hint(acc, true)
+        );
+    }
 
     write_lookup_records(&records, args.format, &mut out)
 }

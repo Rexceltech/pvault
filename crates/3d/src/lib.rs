@@ -69,6 +69,7 @@ pub use crate::hse::{
     compute_hse_up_counts, compute_hse_up_down_counts, compute_long_range_ca_contact_mask,
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
     compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_in,
+    compute_spatial_conservation_hse_sap_in_with_centroid_cols,
     compute_spatial_conservation_hse_sap_with_input, compute_surface_sap_profile,
     compute_workbench_spatial_profile, conservation_dms_proxy,
     count_convergent_backbone_carbonyl_donors, detect_3d_metal_and_disulfide_anchor_spans,

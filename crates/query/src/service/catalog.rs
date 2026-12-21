@@ -301,6 +301,21 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         federated_lookup(&self.targets, query, dedup_mode, enrichment)
     }
 
+    /// Computes per-`DomainSlice`-vault omission metadata when `ExactAccession(acc)` fell back to
+    /// stem lookup across this vault group (`INV-LANE-A-4`).
+    #[must_use]
+    pub fn exact_fallback_domain_omission(
+        &self,
+        acc: &str,
+        records: &[SequenceLookupRecordDto],
+    ) -> Option<crate::service::ExactFallbackDomainOmission> {
+        if self.omit_single_vault_tag() {
+            let (vname, svc) = &self.targets[0];
+            return svc.exact_fallback_domain_omission(acc, vname, false, records);
+        }
+        crate::service::federated_exact_fallback_domain_omission(&self.targets, acc, records)
+    }
+
     /// Resolves N-to-C 1D domain architecture across all member vaults in this group.
     pub fn resolve_domain_architecture(
         &self,
