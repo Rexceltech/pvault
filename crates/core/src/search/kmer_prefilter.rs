@@ -1582,10 +1582,117 @@ impl Structural3DiGroup {
 /// Base-20 3Di 3-mer key space (`20^3 = 8,000` buckets; fits in 13 bits).
 const BASE20_3MER_SPACE: usize = 8_000;
 const BASE20_BITSET_WORDS: usize = BASE20_3MER_SPACE / 64; // 125 u64 words = 1,000 B (L1D-resident)
+/// Padded power-of-two CSR offset table length (`8,192 >= 8,001`) enabling bounds-check-free
+/// indexing of `(head_offsets[k], head_offsets[k + 1])`.
+const BASE20_CSR_PADDED_LEN: usize = 8_192;
+/// Occupied-bucket threshold (`6.25%` of `8,000` = `500`) above which direct CSR offset loads
+/// (`16 KiB` L1D-resident `CompactU16`) replace the unpredictable `presence_bits` branch.
+const DENSE_3DI_BUCKET_THRESHOLD: usize = BASE20_3MER_SPACE / 16;
 const MIN_3MER_NEIGHBOR_SCORE: i16 = 16;
 const MAX_3MER_NEIGHBORS_PER_POS: usize = 24;
 const TOP_DIAGONALS_FOR_UNGAPPED: usize = 6;
 const MAX_TLS_DIAG_CAP: usize = 8_192;
+
+/// Power-of-two (`1,024 B`, stride `32`) flattened `BLOSUM62` table eliminating `qa * 26`
+/// multiplies and 2D bounds checks inside the hot ungapped Kadane diagonal loop.
+const BLOSUM62_FLAT_1024: [i8; 1_024] = {
+    let mut flat = [0i8; 1_024];
+    let mut r = 0usize;
+    while r < 26 {
+        let mut c = 0usize;
+        while c < 26 {
+            flat[(r << 5) | c] = BLOSUM62_SCORES[r][c];
+            c += 1;
+        }
+        r += 1;
+    }
+    flat
+};
+
+/// Pre-shifted stride-32 row offsets `(qs3 << 5, qa << 5)` for single-load joint Kadane scoring.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct QueryJointRowOff {
+    s3_off: u16,
+    aa_off: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<QueryJointRowOff>() == 4);
+
+/// Closed 1-byte CSR lookup policy chosen once during [`Query3DiScorer`] construction.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PresenceLookupPolicy {
+    /// Very sparse query (`< 6.25%` occupied buckets): gate offset loads behind `1,000 B` `presence_bits`.
+    BitsetGated = 0,
+    /// Typical/dense query (`>= 6.25%` occupied buckets): load contiguous CSR `(start, end)` directly.
+    DirectOffsets = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<PresenceLookupPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<PresenceLookupPolicy>>() == 1);
+
+/// Sealed offset index trait for [`CsrHeadOffsets`] (`u16` compact vs `u32` wide CSR offsets).
+trait CsrOffset: Copy {
+    fn as_usize(self) -> usize;
+}
+
+impl CsrOffset for u16 {
+    #[inline]
+    fn as_usize(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl CsrOffset for u32 {
+    #[inline]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Compact CSR bucket offset table for [`IndexedQuery3DiKmers`].
+///
+/// Padded to `8,192` entries (`16 KiB` for `CompactU16` whenever `total_postings <= u16::MAX`,
+/// `32 KiB` for `WideU32` up to `128,000` postings) so `(offsets[k], offsets[k + 1])` compiles
+/// without bounds-check branches for any `k < 8,000`.
+#[derive(Clone, Debug)]
+enum CsrHeadOffsets {
+    CompactU16(Box<[u16]>),
+    WideU32(Box<[u32]>),
+}
+
+impl CsrHeadOffsets {
+    fn from_u32_offsets(offsets: &[u32], total_postings: usize) -> Self {
+        if u16::try_from(total_postings).is_ok() {
+            let mut compact = vec![0u16; BASE20_CSR_PADDED_LEN];
+            for (dst, &v) in compact.iter_mut().zip(offsets) {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Monotonic CSR offsets bounded by total_postings <= u16::MAX fit losslessly in u16"
+                )]
+                {
+                    *dst = v as u16;
+                }
+            }
+            Self::CompactU16(compact.into_boxed_slice())
+        } else {
+            let mut wide = vec![0u32; BASE20_CSR_PADDED_LEN];
+            for (dst, &v) in wide.iter_mut().zip(offsets) {
+                *dst = v;
+            }
+            Self::WideU32(wide.into_boxed_slice())
+        }
+    }
+}
+
+/// Top-$K$ seeded exact diagonals and peak raw seed weight extracted from a target scan.
+#[derive(Copy, Clone, Debug)]
+struct TopSeededDiagonals {
+    diags: [(u16, u32); TOP_DIAGONALS_FOR_UNGAPPED],
+    len: usize,
+    peak_seed_sum: u16,
+}
 
 /// Compact `4-byte` CSR posting entry mapping a base-20 3Di 3-mer bucket to a query position
 /// and excess substitution-matrix weight (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
@@ -1607,17 +1714,21 @@ impl Seed3DiPosting {
 
 const _: () = assert!(core::mem::size_of::<Seed3DiPosting>() == 4);
 
-/// Flat, zero-jagged-allocation base-20 matrix-scored 3Di 3-mer index + query slices for
-/// exact-diagonal ungapped Kadane prefiltering (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
+/// Flat, zero-jagged-allocation base-20 matrix-scored 3Di 3-mer index + pre-shifted query row
+/// profiles for exact-diagonal ungapped Kadane prefiltering (`INV-3DI-PREFILTER-MATRIX-DIAG-1`).
 #[derive(Clone, Debug)]
 pub struct IndexedQuery3DiKmers {
     query_len: NonZeroU16,
     presence_bits: [u64; BASE20_BITSET_WORDS],
-    head_offsets: Box<[u32]>,
+    head_offsets: CsrHeadOffsets,
+    lookup_policy: PresenceLookupPolicy,
     postings: Vec<Seed3DiPosting>,
-    query_3di: Vec<State3Di>,
-    query_aa: Vec<Residue>,
-    scores_3di: [[i8; 21]; 21],
+    /// Pre-shifted `qs3 << 5` row bases for stride-32 `scores_3di_x2_flat` indexing.
+    query_3di_row_off: Vec<u16>,
+    /// Interleaved `(qs3 << 5, qa << 5)` row bases when `query_aa` is present (`4 B/pos`).
+    query_joint_row_off: Vec<QueryJointRowOff>,
+    /// Pre-multiplied (`2 * scores_3di[r][c]`) stride-32 flat lookup table (`2 KiB`, L1D-resident).
+    scores_3di_x2_flat: [i16; 1_024],
 }
 
 /// Matrix-scored similar-3-mer exact-diagonal + ungapped Kadane `State3Di` prefilter
@@ -1647,25 +1758,26 @@ impl DiagonalScoreScratch {
     }
 
     #[inline]
-    fn ensure_diag_len(&mut self, needed: usize) {
-        if self.diag_scores.len() < needed {
-            self.diag_scores.resize(needed, 0);
+    fn ensure_diag_buffers(&mut self, diag_len: usize) {
+        if self.diag_scores.len() < diag_len {
+            self.diag_scores.resize(diag_len, 0);
+        }
+        // Extra `+1` sentinel slot ensures unconditional branchless writes at `touched[touched_len]`
+        // are always in-bounds even if every distinct diagonal in `0..diag_len` is touched.
+        let touched_needed = diag_len + 1;
+        if self.touched_diags.len() < touched_needed {
+            self.touched_diags.resize(touched_needed, 0);
         }
     }
 
     #[inline]
-    fn clear_and_trim_high_water(&mut self) {
-        for &d in &self.touched_diags {
-            if let Some(slot) = self.diag_scores.get_mut(d as usize) {
-                *slot = 0;
-            }
-        }
-        self.touched_diags.clear();
+    fn trim_high_water(&mut self) {
         if self.diag_scores.capacity() > MAX_TLS_DIAG_CAP {
             self.diag_scores.clear();
             self.diag_scores.shrink_to(MAX_TLS_DIAG_CAP);
         }
         if self.touched_diags.capacity() > MAX_TLS_DIAG_CAP {
+            self.touched_diags.clear();
             self.touched_diags.shrink_to(MAX_TLS_DIAG_CAP);
         }
         self.target_3di.clear();
@@ -1703,8 +1815,13 @@ impl Tls3DiDiagScratchGuard {
 impl Drop for Tls3DiDiagScratchGuard {
     #[inline]
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Unwind isolation: discard checked-out scratch instead of returning potentially
+            // dirty `diag_scores` to TLS.
+            return;
+        }
         if let Some(mut scratch) = self.scratch.take() {
-            scratch.clear_and_trim_high_water();
+            scratch.trim_high_water();
             TLS_3DI_DIAG_SCRATCH.with(|cell| {
                 if let Some(existing) = cell.take() {
                     cell.set(Some(existing));
@@ -1856,7 +1973,7 @@ fn eval_ungapped_kadane_diagonal(
     target_aa: Option<&[Residue]>,
     diag_idx: usize,
 ) -> i32 {
-    let q_len = ix.query_3di.len();
+    let q_len = usize::from(ix.query_len.get());
     let t_len = target_3di.len();
     let (q_start, t_start) = if diag_idx >= q_len {
         (0usize, diag_idx - q_len)
@@ -1868,28 +1985,55 @@ fn eval_ungapped_kadane_diagonal(
         return 0;
     }
 
-    let q3 = &ix.query_3di[q_start..q_start + overlap];
+    let s3_tbl = &ix.scores_3di_x2_flat;
     let t3 = &target_3di[t_start..t_start + overlap];
     let mut cur = 0i32;
     let mut best = 0i32;
 
     if let Some(t_aa_full) = target_aa
-        && ix.query_aa.len() == q_len
+        && ix.query_joint_row_off.len() == q_len
         && t_aa_full.len() >= t_start + overlap
     {
-        let q1 = &ix.query_aa[q_start..q_start + overlap];
+        let qj = &ix.query_joint_row_off[q_start..q_start + overlap];
         let t1 = &t_aa_full[t_start..t_start + overlap];
-        for (((&qs3, &ts3), &qa), &ta) in q3.iter().zip(t3).zip(q1).zip(t1) {
-            let s3 = i32::from(ix.scores_3di[qs3.as_usize()][ts3.as_usize()]) * 2;
-            let s1 = i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
+        let (qj_c, qj_r) = qj.as_chunks::<4>();
+        let (t3_c, t3_r) = t3.as_chunks::<4>();
+        let (t1_c, t1_r) = t1.as_chunks::<4>();
+        for ((q4, t34), t14) in qj_c.iter().zip(t3_c).zip(t1_c) {
+            for i in 0..4 {
+                let s3 = i32::from(s3_tbl[(usize::from(q4[i].s3_off) + t34[i].as_usize()) & 1_023]);
+                let s1 = i32::from(
+                    BLOSUM62_FLAT_1024[(usize::from(q4[i].aa_off) + t14[i].as_usize()) & 1_023],
+                );
+                cur = (cur + s3 + s1).max(0);
+                if cur > best {
+                    best = cur;
+                }
+            }
+        }
+        for ((q, &ts3), &ta) in qj_r.iter().zip(t3_r).zip(t1_r) {
+            let s3 = i32::from(s3_tbl[(usize::from(q.s3_off) + ts3.as_usize()) & 1_023]);
+            let s1 = i32::from(BLOSUM62_FLAT_1024[(usize::from(q.aa_off) + ta.as_usize()) & 1_023]);
             cur = (cur + s3 + s1).max(0);
             if cur > best {
                 best = cur;
             }
         }
     } else {
-        for (&qs3, &ts3) in q3.iter().zip(t3) {
-            let s3 = i32::from(ix.scores_3di[qs3.as_usize()][ts3.as_usize()]) * 2;
+        let q3 = &ix.query_3di_row_off[q_start..q_start + overlap];
+        let (q3_c, q3_r) = q3.as_chunks::<4>();
+        let (t3_c, t3_r) = t3.as_chunks::<4>();
+        for (q4, t34) in q3_c.iter().zip(t3_c) {
+            for i in 0..4 {
+                let s3 = i32::from(s3_tbl[(usize::from(q4[i]) + t34[i].as_usize()) & 1_023]);
+                cur = (cur + s3).max(0);
+                if cur > best {
+                    best = cur;
+                }
+            }
+        }
+        for (&q_off, &ts3) in q3_r.iter().zip(t3_r) {
+            let s3 = i32::from(s3_tbl[(usize::from(q_off) + ts3.as_usize()) & 1_023]);
             cur = (cur + s3).max(0);
             if cur > best {
                 best = cur;
@@ -2033,30 +2177,56 @@ impl Query3DiScorer {
         }
 
         // Prefix sum with per-bucket cap `MAX_POSTINGS_PER_KMER` (`<= 128,000` total postings)
-        let (head_offsets, total_postings) = build_capped_3di_csr_offsets(&raw_counts);
+        let (head_offsets_u32, total_postings) = build_capped_3di_csr_offsets(&raw_counts);
         let postings = scatter_strided_3di_postings(
             query_slice,
             &neighbors,
             scores_3di,
             &raw_counts,
-            &head_offsets,
+            &head_offsets_u32,
             total_postings,
         );
+        let occupied_buckets: usize = presence_bits.iter().map(|&w| w.count_ones() as usize).sum();
+        let lookup_policy = if occupied_buckets >= DENSE_3DI_BUCKET_THRESHOLD {
+            PresenceLookupPolicy::DirectOffsets
+        } else {
+            PresenceLookupPolicy::BitsetGated
+        };
+        let head_offsets = CsrHeadOffsets::from_u32_offsets(&head_offsets_u32, total_postings);
 
-        let stored_aa = if query_aa.len() >= capped_len {
-            query_aa[..capped_len].to_vec()
+        let query_3di_row_off: Vec<u16> = query_slice
+            .iter()
+            .map(|st| u16::from(st.as_u8()) << 5)
+            .collect();
+        let query_joint_row_off: Vec<QueryJointRowOff> = if query_aa.len() >= capped_len {
+            query_slice
+                .iter()
+                .zip(&query_aa[..capped_len])
+                .map(|(st, aa)| QueryJointRowOff {
+                    s3_off: u16::from(st.as_u8()) << 5,
+                    aa_off: u16::from(aa.as_u8()) << 5,
+                })
+                .collect()
         } else {
             Vec::new()
         };
+        let mut scores_3di_x2_flat = [0i16; 1_024];
+        for (r, row) in scores_3di.iter().enumerate() {
+            let base = r << 5;
+            for (c, &v) in row.iter().enumerate() {
+                scores_3di_x2_flat[base | c] = i16::from(v) * 2;
+            }
+        }
 
         Self::Indexed(Box::new(IndexedQuery3DiKmers {
             query_len,
             presence_bits,
             head_offsets,
+            lookup_policy,
             postings,
-            query_3di: query_slice.to_vec(),
-            query_aa: stored_aa,
-            scores_3di: *scores_3di,
+            query_3di_row_off,
+            query_joint_row_off,
+            scores_3di_x2_flat,
         }))
     }
 
@@ -2084,10 +2254,17 @@ impl Query3DiScorer {
             if !unpack_3di_5bit_into(packed_3di, t_len, &mut sc.target_3di) {
                 return PrefilterScore::default();
             }
-            let target_3di = core::mem::take(&mut sc.target_3di);
-            let score = Self::score_unpacked_with_scratch(ix, &target_3di, None, sc);
-            sc.target_3di = target_3di;
-            score
+            let diag_len = usize::from(ix.query_len.get()) + t_len + 1;
+            sc.ensure_diag_buffers(diag_len);
+            let Some(top) = seed_top_diagonals_slices(
+                ix,
+                &sc.target_3di[..t_len],
+                &mut sc.diag_scores[..diag_len],
+                &mut sc.touched_diags[..=diag_len],
+            ) else {
+                return PrefilterScore::default();
+            };
+            finish_ungapped_score(ix, &sc.target_3di[..t_len], None, &top)
         })
     }
 
@@ -2111,15 +2288,20 @@ impl Query3DiScorer {
             if !unpack_3di_5bit_into(packed_3di, t_len, &mut sc.target_3di) {
                 return PrefilterScore::default();
             }
-            let has_aa = !ix.query_aa.is_empty()
+            let diag_len = usize::from(ix.query_len.get()) + t_len + 1;
+            sc.ensure_diag_buffers(diag_len);
+            let Some(top) = seed_top_diagonals_slices(
+                ix,
+                &sc.target_3di[..t_len],
+                &mut sc.diag_scores[..diag_len],
+                &mut sc.touched_diags[..=diag_len],
+            ) else {
+                return PrefilterScore::default();
+            };
+            let has_aa = !ix.query_joint_row_off.is_empty()
                 && unpack_residues_5bit_into(packed_aa, t_len, &mut sc.target_aa);
-            let target_3di = core::mem::take(&mut sc.target_3di);
-            let target_aa = core::mem::take(&mut sc.target_aa);
-            let aa_opt = has_aa.then_some(target_aa.as_slice());
-            let score = Self::score_unpacked_with_scratch(ix, &target_3di, aa_opt, sc);
-            sc.target_3di = target_3di;
-            sc.target_aa = target_aa;
-            score
+            let aa_opt = has_aa.then_some(sc.target_aa.as_slice());
+            finish_ungapped_score(ix, &sc.target_3di[..t_len], aa_opt, &top)
         })
     }
 
@@ -2142,92 +2324,222 @@ impl Query3DiScorer {
         })
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "diag_idx < q_len + t_len <= 131_070 fits losslessly in u32"
-    )]
     fn score_unpacked_with_scratch(
         ix: &IndexedQuery3DiKmers,
         target_3di: &[State3Di],
         target_aa: Option<&[Residue]>,
         sc: &mut DiagonalScoreScratch,
     ) -> PrefilterScore {
-        let q_len = ix.query_3di.len();
+        let q_len = usize::from(ix.query_len.get());
         let t_len = target_3di.len().min(usize::from(u16::MAX));
         if t_len < 3 {
             return PrefilterScore::default();
         }
-        sc.ensure_diag_len(q_len + t_len + 1);
-        sc.touched_diags.clear();
-
-        let diag_scores = &mut sc.diag_scores;
-        let touched = &mut sc.touched_diags;
-        for (t_pos, win) in target_3di[..t_len].windows(3).enumerate() {
-            let (a, b, c) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
-            if a >= 20 || b >= 20 || c >= 20 {
-                continue;
-            }
-            let key = (a * 20 + b) * 20 + c;
-            if (ix.presence_bits[key >> 6] & (1u64 << (key & 63))) == 0 {
-                continue;
-            }
-            let start = ix.head_offsets[key] as usize;
-            let end = ix.head_offsets[key + 1] as usize;
-            let base_d = t_pos + q_len;
-            for &posting in &ix.postings[start..end] {
-                let d = base_d - usize::from(posting.query_pos.get());
-                let prev = diag_scores[d];
-                if prev == 0 {
-                    touched.push(d as u32);
-                }
-                diag_scores[d] = prev.saturating_add(u16::from(posting.weight));
-            }
-        }
-
-        if touched.is_empty() {
+        let diag_len = q_len + t_len + 1;
+        sc.ensure_diag_buffers(diag_len);
+        let Some(top) = seed_top_diagonals_slices(
+            ix,
+            &target_3di[..t_len],
+            &mut sc.diag_scores[..diag_len],
+            &mut sc.touched_diags[..=diag_len],
+        ) else {
             return PrefilterScore::default();
-        }
+        };
+        finish_ungapped_score(ix, target_3di, target_aa, &top)
+    }
+}
 
-        let mut top_diags: [(u16, u32); TOP_DIAGONALS_FOR_UNGAPPED] =
-            [(0, 0); TOP_DIAGONALS_FOR_UNGAPPED];
-        let mut top_len = 0usize;
-        let mut peak_seed_sum = 0u16;
+/// Sliding base-20 3-mer seeding pass with branchless first-touch diagonal recording.
+///
+/// Every posting carries `weight >= 1`, so `prev == 0` holds at most once per distinct diagonal,
+/// preserving exact first-touch insertion order into `touched[..touched_len]` with zero `prev == 0`
+/// branch mispredictions and zero `Vec::push` capacity checks.
+#[inline]
+fn accumulate_3di_diagonals<O: CsrOffset, const USE_PRESENCE_BITS: bool>(
+    ix: &IndexedQuery3DiKmers,
+    head_offsets: &[O; BASE20_CSR_PADDED_LEN],
+    target_3di: &[State3Di],
+    diag_scores: &mut [u16],
+    touched: &mut [u32],
+) -> usize {
+    let q_len = usize::from(ix.query_len.get());
+    let postings = ix.postings.as_slice();
+    let presence_bits = &ix.presence_bits;
 
-        for &d_u32 in touched.iter() {
-            let d = d_u32 as usize;
-            let s = diag_scores[d];
-            diag_scores[d] = 0;
-            if s > peak_seed_sum {
-                peak_seed_sum = s;
+    let t0 = target_3di[0].as_usize();
+    let t1 = target_3di[1].as_usize();
+    let (mut pair, mut prev_state, mut invalid_countdown) = if t1 >= 20 {
+        (0usize, 0usize, 2u8)
+    } else if t0 >= 20 {
+        (t1, t1, 1u8)
+    } else {
+        (t0 * 20 + t1, t1, 0u8)
+    };
+
+    let mut touched_len = 0usize;
+    for (t_pos, &st) in target_3di[2..].iter().enumerate() {
+        let s = st.as_usize();
+        if s >= 20 || invalid_countdown != 0 {
+            if s >= 20 {
+                invalid_countdown = 2;
+            } else {
+                pair = prev_state * 20 + s;
+                prev_state = s;
+                invalid_countdown -= 1;
             }
-            if top_len < TOP_DIAGONALS_FOR_UNGAPPED {
-                top_diags[top_len] = (s, d_u32);
-                top_len += 1;
-            } else if let Some((min_i, min_v)) = top_diags
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, x)| (x.0, core::cmp::Reverse(x.1)))
-                && s > min_v.0
-            {
-                top_diags[min_i] = (s, d_u32);
+            continue;
+        }
+        let key = pair * 20 + s;
+        pair = prev_state * 20 + s;
+        prev_state = s;
+
+        if USE_PRESENCE_BITS && (presence_bits[key >> 6] & (1u64 << (key & 63))) == 0 {
+            continue;
+        }
+        let k = key & (BASE20_CSR_PADDED_LEN - 1);
+        let start = head_offsets[k].as_usize();
+        let end = head_offsets[(k + 1) & (BASE20_CSR_PADDED_LEN - 1)].as_usize();
+        let base_d = t_pos + q_len;
+        for &posting in &postings[start..end] {
+            let d = base_d - usize::from(posting.query_pos.get());
+            if let Some(slot) = diag_scores.get_mut(d) {
+                let prev = *slot;
+                if let Some(t_slot) = touched.get_mut(touched_len) {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "d < diag_len = q_len + t_len + 1 <= 131_071 fits losslessly in u32"
+                    )]
+                    {
+                        *t_slot = d as u32;
+                    }
+                }
+                touched_len += usize::from(prev == 0);
+                *slot = prev.saturating_add(u16::from(posting.weight));
             }
         }
-        touched.clear();
+    }
+    touched_len
+}
 
-        let mut best_ungapped = 0i32;
-        for &(_, d_u32) in &top_diags[..top_len] {
-            let ungapped = eval_ungapped_kadane_diagonal(ix, target_3di, target_aa, d_u32 as usize);
-            if ungapped > best_ungapped {
-                best_ungapped = ungapped;
+#[inline]
+fn find_min_top_diag(top_diags: &[(u16, u32); TOP_DIAGONALS_FOR_UNGAPPED]) -> (usize, u16) {
+    let mut min_i = 0usize;
+    let mut min_v = top_diags[0];
+    for (i, &v) in top_diags.iter().enumerate().skip(1) {
+        if v.0 < min_v.0 || (v.0 == min_v.0 && v.1 > min_v.1) {
+            min_i = i;
+            min_v = v;
+        }
+    }
+    (min_i, min_v.0)
+}
+
+#[inline]
+fn extract_top_k_diagonals_and_zero(
+    diag_scores: &mut [u16],
+    touched: &[u32],
+) -> TopSeededDiagonals {
+    let mut diags = [(0u16, 0u32); TOP_DIAGONALS_FOR_UNGAPPED];
+    let len = touched.len().min(TOP_DIAGONALS_FOR_UNGAPPED);
+    let mut peak_seed_sum = 0u16;
+
+    for (slot, &d_u32) in diags[..len].iter_mut().zip(&touched[..len]) {
+        let Some(cell) = diag_scores.get_mut(d_u32 as usize) else {
+            continue;
+        };
+        let s = *cell;
+        *cell = 0;
+        if s > peak_seed_sum {
+            peak_seed_sum = s;
+        }
+        *slot = (s, d_u32);
+    }
+
+    if touched.len() > TOP_DIAGONALS_FOR_UNGAPPED {
+        let (mut min_idx, mut min_score) = find_min_top_diag(&diags);
+        for &d_u32 in &touched[TOP_DIAGONALS_FOR_UNGAPPED..] {
+            let Some(cell) = diag_scores.get_mut(d_u32 as usize) else {
+                continue;
+            };
+            let s = *cell;
+            *cell = 0;
+            if s > min_score {
+                if s > peak_seed_sum {
+                    peak_seed_sum = s;
+                }
+                diags[min_idx] = (s, d_u32);
+                (min_idx, min_score) = find_min_top_diag(&diags);
             }
         }
+    }
 
-        let best_u16 =
-            u16::try_from(best_ungapped.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
-        PrefilterScore {
-            best_diagonal_hits: best_u16,
-            exact_3mer_hits: peak_seed_sum,
+    TopSeededDiagonals {
+        diags,
+        len,
+        peak_seed_sum,
+    }
+}
+
+#[inline]
+fn seed_top_diagonals_slices(
+    ix: &IndexedQuery3DiKmers,
+    target_3di: &[State3Di],
+    diag_scores: &mut [u16],
+    touched: &mut [u32],
+) -> Option<TopSeededDiagonals> {
+    let touched_len = match (&ix.head_offsets, ix.lookup_policy) {
+        (CsrHeadOffsets::CompactU16(off), PresenceLookupPolicy::DirectOffsets) => {
+            let Ok(arr) = <&[u16; BASE20_CSR_PADDED_LEN]>::try_from(off.as_ref()) else {
+                return None;
+            };
+            accumulate_3di_diagonals::<u16, false>(ix, arr, target_3di, diag_scores, touched)
         }
+        (CsrHeadOffsets::CompactU16(off), PresenceLookupPolicy::BitsetGated) => {
+            let Ok(arr) = <&[u16; BASE20_CSR_PADDED_LEN]>::try_from(off.as_ref()) else {
+                return None;
+            };
+            accumulate_3di_diagonals::<u16, true>(ix, arr, target_3di, diag_scores, touched)
+        }
+        (CsrHeadOffsets::WideU32(off), PresenceLookupPolicy::DirectOffsets) => {
+            let Ok(arr) = <&[u32; BASE20_CSR_PADDED_LEN]>::try_from(off.as_ref()) else {
+                return None;
+            };
+            accumulate_3di_diagonals::<u32, false>(ix, arr, target_3di, diag_scores, touched)
+        }
+        (CsrHeadOffsets::WideU32(off), PresenceLookupPolicy::BitsetGated) => {
+            let Ok(arr) = <&[u32; BASE20_CSR_PADDED_LEN]>::try_from(off.as_ref()) else {
+                return None;
+            };
+            accumulate_3di_diagonals::<u32, true>(ix, arr, target_3di, diag_scores, touched)
+        }
+    };
+    if touched_len == 0 {
+        return None;
+    }
+    Some(extract_top_k_diagonals_and_zero(
+        diag_scores,
+        &touched[..touched_len],
+    ))
+}
+
+#[inline]
+fn finish_ungapped_score(
+    ix: &IndexedQuery3DiKmers,
+    target_3di: &[State3Di],
+    target_aa: Option<&[Residue]>,
+    top: &TopSeededDiagonals,
+) -> PrefilterScore {
+    let mut best_ungapped = 0i32;
+    for &(_, d_u32) in &top.diags[..top.len] {
+        let ungapped = eval_ungapped_kadane_diagonal(ix, target_3di, target_aa, d_u32 as usize);
+        if ungapped > best_ungapped {
+            best_ungapped = ungapped;
+        }
+    }
+    let best_u16 = u16::try_from(best_ungapped.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
+    PrefilterScore {
+        best_diagonal_hits: best_u16,
+        exact_3mer_hits: top.peak_seed_sum,
     }
 }
 
@@ -2539,5 +2851,364 @@ mod query_3di_scorer_tests {
         let (accepted, score) = multi.evaluate_packed_centroid(&packed_x, 30, 30);
         assert!(!accepted, "MultiQueryKmerScorer must reject 30x X target");
         assert_eq!(score, PrefilterScore::default());
+    }
+
+    fn reference_kadane_diag_original(
+        ix: &super::IndexedQuery3DiKmers,
+        target_3di: &[State3Di],
+        target_aa: Option<&[Residue]>,
+        diag_idx: usize,
+    ) -> i32 {
+        let q_len = usize::from(ix.query_len.get());
+        let (q_start, t_start) = if diag_idx >= q_len {
+            (0usize, diag_idx - q_len)
+        } else {
+            (q_len - diag_idx, 0usize)
+        };
+        let overlap = (q_len.saturating_sub(q_start)).min(target_3di.len().saturating_sub(t_start));
+        let mut cur = 0i32;
+        let mut best = 0i32;
+        if let Some(t_aa_full) = target_aa
+            && ix.query_joint_row_off.len() == q_len
+            && t_aa_full.len() >= t_start + overlap
+        {
+            for idx in 0..overlap {
+                let q_s3 = usize::from(ix.query_joint_row_off[q_start + idx].s3_off);
+                let q_aa = usize::from(ix.query_joint_row_off[q_start + idx].aa_off) >> 5;
+                let s3 =
+                    i32::from(ix.scores_3di_x2_flat[q_s3 + target_3di[t_start + idx].as_usize()]);
+                let s1 =
+                    i32::from(super::BLOSUM62_SCORES[q_aa][t_aa_full[t_start + idx].as_usize()]);
+                cur = (cur + s3 + s1).max(0);
+                if cur > best {
+                    best = cur;
+                }
+            }
+        } else {
+            for idx in 0..overlap {
+                let q_s3 = usize::from(ix.query_3di_row_off[q_start + idx]);
+                let s3 =
+                    i32::from(ix.scores_3di_x2_flat[q_s3 + target_3di[t_start + idx].as_usize()]);
+                cur = (cur + s3).max(0);
+                if cur > best {
+                    best = cur;
+                }
+            }
+        }
+        best
+    }
+
+    fn reference_score_unpacked_original(
+        scorer: &Query3DiScorer,
+        target_3di: &[State3Di],
+        target_aa: Option<&[Residue]>,
+    ) -> super::PrefilterScore {
+        let Query3DiScorer::Indexed(ix) = scorer else {
+            return super::PrefilterScore::default();
+        };
+        let q_len = usize::from(ix.query_len.get());
+        let t_len = target_3di.len().min(usize::from(u16::MAX));
+        if t_len < 3 {
+            return super::PrefilterScore::default();
+        }
+        let mut diag_scores = vec![0u16; q_len + t_len + 1];
+        let mut touched: Vec<u32> = Vec::new();
+        for (t_pos, win) in target_3di[..t_len].windows(3).enumerate() {
+            let (a, b, c) = (win[0].as_usize(), win[1].as_usize(), win[2].as_usize());
+            if a >= 20 || b >= 20 || c >= 20 {
+                continue;
+            }
+            let key = (a * 20 + b) * 20 + c;
+            if (ix.presence_bits[key >> 6] & (1u64 << (key & 63))) == 0 {
+                continue;
+            }
+            let (start, end) = match &ix.head_offsets {
+                super::CsrHeadOffsets::CompactU16(off) => {
+                    (usize::from(off[key]), usize::from(off[key + 1]))
+                }
+                super::CsrHeadOffsets::WideU32(off) => (off[key] as usize, off[key + 1] as usize),
+            };
+            let base_d = t_pos + q_len;
+            for &posting in &ix.postings[start..end] {
+                let d = base_d - usize::from(posting.query_pos.get());
+                let prev = diag_scores[d];
+                if prev == 0 {
+                    touched.push(u32::try_from(d).expect("d fits u32"));
+                }
+                diag_scores[d] = prev.saturating_add(u16::from(posting.weight));
+            }
+        }
+        if touched.is_empty() {
+            return super::PrefilterScore::default();
+        }
+
+        let mut top_diags: [(u16, u32); super::TOP_DIAGONALS_FOR_UNGAPPED] =
+            [(0, 0); super::TOP_DIAGONALS_FOR_UNGAPPED];
+        let mut top_len = 0usize;
+        let mut peak_seed_sum = 0u16;
+        for &d_u32 in &touched {
+            let d = d_u32 as usize;
+            let s = diag_scores[d];
+            diag_scores[d] = 0;
+            if s > peak_seed_sum {
+                peak_seed_sum = s;
+            }
+            if top_len < super::TOP_DIAGONALS_FOR_UNGAPPED {
+                top_diags[top_len] = (s, d_u32);
+                top_len += 1;
+            } else if let Some((min_i, min_v)) = top_diags
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, x)| (x.0, core::cmp::Reverse(x.1)))
+                && s > min_v.0
+            {
+                top_diags[min_i] = (s, d_u32);
+            }
+        }
+        let mut best_ungapped = 0i32;
+        for &(_, d_u32) in &top_diags[..top_len] {
+            let best = reference_kadane_diag_original(ix, target_3di, target_aa, d_u32 as usize);
+            if best > best_ungapped {
+                best_ungapped = best;
+            }
+        }
+        let best_u16 =
+            u16::try_from(best_ungapped.clamp(0, i32::from(u16::MAX))).unwrap_or(u16::MAX);
+        super::PrefilterScore {
+            best_diagonal_hits: best_u16,
+            exact_3mer_hits: peak_seed_sum,
+        }
+    }
+
+    fn lcg_next(state: &mut u64) -> usize {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 32) as u32 as usize
+    }
+
+    #[test]
+    fn query_3di_scorer_bit_identical_to_reference_across_edge_cases_and_ties() {
+        // 1. Sparse (`BitsetGated`, `CompactU16`) and dense (`DirectOffsets`, `CompactU16`) queries
+        let sparse_q: Vec<State3Di> = (0..18usize).map(|i| State3Di::ALL[(i * 3) % 20]).collect();
+        let sparse_aa: Vec<Residue> = (0..18usize).map(|i| Residue::ALL[i % 20]).collect();
+        let sparse_scorer = Query3DiScorer::new_joint(&sparse_q, &sparse_aa);
+        if let Query3DiScorer::Indexed(ref ix) = sparse_scorer {
+            assert_eq!(ix.lookup_policy, super::PresenceLookupPolicy::BitsetGated);
+            assert!(matches!(
+                ix.head_offsets,
+                super::CsrHeadOffsets::CompactU16(_)
+            ));
+        }
+
+        let mut rng = 0x5EED_3D10_u64;
+        let dense_q: Vec<State3Di> = (0..1_200usize)
+            .map(|_| State3Di::ALL[lcg_next(&mut rng) % 20])
+            .collect();
+        let dense_aa: Vec<Residue> = (0..1_200usize)
+            .map(|_| Residue::ALL[lcg_next(&mut rng) % 20])
+            .collect();
+        let dense_scorer = Query3DiScorer::new_joint(&dense_q, &dense_aa);
+        if let Query3DiScorer::Indexed(ref ix) = dense_scorer {
+            assert_eq!(ix.lookup_policy, super::PresenceLookupPolicy::DirectOffsets);
+            assert!(matches!(
+                ix.head_offsets,
+                super::CsrHeadOffsets::CompactU16(_)
+            ));
+        }
+
+        // Edge-case targets: short (<3), Unknown at positions 0/1/2/mid/end, dense Unknown runs,
+        // zero-hit targets, and exact top-6 tie stress targets
+        let mut edge_targets: Vec<Vec<State3Di>> = vec![
+            vec![],
+            vec![State3Di::S0],
+            vec![State3Di::S0, State3Di::S1],
+            vec![State3Di::Unknown; 10],
+            vec![State3Di::Unknown, State3Di::S0, State3Di::S3, State3Di::S6],
+            vec![State3Di::S0, State3Di::Unknown, State3Di::S3, State3Di::S6],
+            vec![State3Di::S0, State3Di::S3, State3Di::Unknown, State3Di::S6],
+            vec![
+                State3Di::S0,
+                State3Di::S3,
+                State3Di::S6,
+                State3Di::Unknown,
+                State3Di::S9,
+                State3Di::S12,
+                State3Di::S15,
+            ],
+            vec![
+                State3Di::S0,
+                State3Di::S3,
+                State3Di::S6,
+                State3Di::Unknown,
+                State3Di::Unknown,
+                State3Di::S9,
+                State3Di::S12,
+                State3Di::S15,
+            ],
+            vec![State3Di::S17; 64],
+        ];
+        // Repeated motif generating >6 tied diagonals in non-monotonic first-touch order
+        let mut tie_target = Vec::new();
+        for rep in 0..12usize {
+            tie_target.push(sparse_q[0]);
+            tie_target.push(sparse_q[1]);
+            tie_target.push(sparse_q[2]);
+            for _ in 0..=(rep % 4) {
+                tie_target.push(State3Di::Unknown);
+            }
+        }
+        edge_targets.push(tie_target);
+
+        for scorer in [&sparse_scorer, &dense_scorer] {
+            for target in &edge_targets {
+                let t_aa: Vec<Residue> = (0..target.len())
+                    .map(|i| Residue::ALL[(i * 7 + 1) % 20])
+                    .collect();
+                let exp_3di = reference_score_unpacked_original(scorer, target, None);
+                let exp_joint = reference_score_unpacked_original(scorer, target, Some(&t_aa));
+                assert_eq!(scorer.score_unpacked_joint(target, None), exp_3di);
+                assert_eq!(scorer.score_unpacked_joint(target, Some(&t_aa)), exp_joint);
+
+                let packed_3di = pack_3di_5bit(target);
+                let packed_aa = pack_residues_5bit(&t_aa);
+                let t_len = u16::try_from(target.len()).expect("fits");
+                assert_eq!(scorer.score_packed_3di(&packed_3di, t_len), exp_3di);
+                assert_eq!(
+                    scorer.score_packed_joint(&packed_3di, &packed_aa, t_len),
+                    exp_joint
+                );
+                // Corrupt/truncated packed_aa falls back to pure-3Di Kadane identically to original
+                assert_eq!(scorer.score_packed_joint(&packed_3di, &[], t_len), exp_3di);
+            }
+        }
+    }
+
+    #[test]
+    fn query_3di_scorer_bit_identical_on_u16_saturation_wide_u32_long_targets_and_unwind() {
+        // 1. u16::MAX diagonal saturation with exact-only high-weight matrix (fast O(1) neighbors)
+        let mut exact_hi_scores = [[-10i8; 21]; 21];
+        for (i, row) in exact_hi_scores.iter_mut().take(20).enumerate() {
+            row[i] = 100;
+        }
+        let mut sat_rng = 0x1111_2222_3333_4444_u64;
+        let sat_q: Vec<State3Di> = (0..320usize)
+            .map(|_| State3Di::ALL[lcg_next(&mut sat_rng) % 20])
+            .collect();
+        let sat_scorer = Query3DiScorer::with_scores(&sat_q, &exact_hi_scores);
+        let sat_got = sat_scorer.score_unpacked_joint(&sat_q, None);
+        let sat_exp = reference_score_unpacked_original(&sat_scorer, &sat_q, None);
+        assert_eq!(sat_got, sat_exp);
+        assert_eq!(sat_got.exact_3mer_hits, u16::MAX);
+
+        // 2. WideU32 CSR (> 65,535 postings) + long target (> MAX_TLS_DIAG_CAP = 8_192)
+        // Sparse 4-neighbor matrix (`diag = 10`, `next = 6`, rest `-10`) builds in milliseconds.
+        let mut sparse_nb_scores = [[-10i8; 21]; 21];
+        for i in 0..20usize {
+            sparse_nb_scores[i][i] = 10;
+            sparse_nb_scores[i][(i + 1) % 20] = 6;
+        }
+        let mut rng = 0xCAFE_BABE_1234_5678_u64;
+        let wide_q: Vec<State3Di> = (0..22_000usize)
+            .map(|_| State3Di::ALL[lcg_next(&mut rng) % 20])
+            .collect();
+        let wide_scorer = Query3DiScorer::with_scores(&wide_q, &sparse_nb_scores);
+        if let Query3DiScorer::Indexed(ref ix) = wide_scorer {
+            assert!(
+                ix.postings.len() > usize::from(u16::MAX),
+                "22,000-residue 4-neighbor query must exercise WideU32 CSR ({} postings)",
+                ix.postings.len()
+            );
+            assert!(matches!(ix.head_offsets, super::CsrHeadOffsets::WideU32(_)));
+        }
+        let long_t: Vec<State3Di> = (0..4_500usize)
+            .map(|i| {
+                if i % 311 == 0 {
+                    State3Di::Unknown
+                } else {
+                    State3Di::ALL[lcg_next(&mut rng) % 20]
+                }
+            })
+            .collect();
+        assert_eq!(
+            wide_scorer.score_unpacked_joint(&long_t, None),
+            reference_score_unpacked_original(&wide_scorer, &long_t, None)
+        );
+
+        // 3. Verify unwind isolation: panicking while holding TLS scratch never poisons next call
+        let _ = std::panic::catch_unwind(|| {
+            super::with_tls_3di_diag_scratch(|sc| {
+                sc.ensure_diag_buffers(128);
+                sc.diag_scores[10] = 9999;
+                panic!("simulated unwind mid-scoring");
+            });
+        });
+        let probe_q = vec![State3Di::S0, State3Di::S1, State3Di::S2, State3Di::S3];
+        let probe_scorer = Query3DiScorer::new(&probe_q);
+        assert_eq!(
+            probe_scorer.score_unpacked_joint(&probe_q, None),
+            reference_score_unpacked_original(&probe_scorer, &probe_q, None)
+        );
+    }
+
+    #[test]
+    fn query_3di_scorer_bit_identical_across_pseudorandom_corpus() {
+        let mut rng = 0xD1A6_5C07_9E37_79B9_u64;
+        for case in 0..220usize {
+            let q_len = 3 + (lcg_next(&mut rng) % 450);
+            let t_len = 3 + (lcg_next(&mut rng) % 600);
+            let q_3di: Vec<State3Di> = (0..q_len)
+                .map(|_| {
+                    let r = lcg_next(&mut rng) % 22;
+                    if r >= 20 {
+                        State3Di::Unknown
+                    } else {
+                        State3Di::ALL[r]
+                    }
+                })
+                .collect();
+            let q_aa: Vec<Residue> = (0..q_len)
+                .map(|_| Residue::ALL[lcg_next(&mut rng) % 20])
+                .collect();
+            let t_3di: Vec<State3Di> = (0..t_len)
+                .map(|_| {
+                    let r = lcg_next(&mut rng) % 23;
+                    if r >= 20 {
+                        State3Di::Unknown
+                    } else {
+                        State3Di::ALL[r]
+                    }
+                })
+                .collect();
+            let t_aa: Vec<Residue> = (0..t_len)
+                .map(|_| Residue::ALL[lcg_next(&mut rng) % 20])
+                .collect();
+
+            let scorer = if case % 2 == 0 {
+                Query3DiScorer::new_joint(&q_3di, &q_aa)
+            } else {
+                Query3DiScorer::new(&q_3di)
+            };
+            let aa_opt = (case % 2 == 0).then_some(t_aa.as_slice());
+            let expected = reference_score_unpacked_original(&scorer, &t_3di, aa_opt);
+            let actual = scorer.score_unpacked_joint(&t_3di, aa_opt);
+            assert_eq!(
+                actual, expected,
+                "random corpus mismatch at case={case} q_len={q_len} t_len={t_len}"
+            );
+
+            let p3 = pack_3di_5bit(&t_3di);
+            let t_len_u16 = u16::try_from(t_len).expect("fits");
+            let packed_actual = if case % 2 == 0 {
+                let pa = pack_residues_5bit(&t_aa);
+                scorer.score_packed_joint(&p3, &pa, t_len_u16)
+            } else {
+                scorer.score_packed_3di(&p3, t_len_u16)
+            };
+            assert_eq!(
+                packed_actual, expected,
+                "packed random corpus mismatch at case={case} q_len={q_len} t_len={t_len}"
+            );
+        }
     }
 }

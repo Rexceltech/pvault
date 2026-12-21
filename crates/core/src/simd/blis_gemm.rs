@@ -2,31 +2,24 @@
 //! (`pvault_core::simd::blis_gemm`).
 //!
 //! Shared single source of truth for both `pvault_core::biophysics::pvtopo` (`PVTOPO01` v1) and
-//! `pvault-core` neural inference kernels (`PVVEP07` / `PVTOPO01`): zero `unsafe`, zero runtime weight repacking, L1D-resident
-//! `NC=2 x KC=128 x NR=16` panel blocking (`16 KiB W + 3 KiB x6 < 32 KiB L1D`), and branchless
+//! `pvault-core` neural inference kernels (`PVVEP08` / `PVTOPO01`): zero `unsafe`, zero runtime
+//! weight repacking, L1D-resident `NC=2 × KC=128 × NR=16` panel blocking (`16 KiB W + 3 KiB x6 < 32 KiB`
+//! L1D, plus exact tail slices `32`/`64` for `PVVEP08` `EvoTowerV6` `K=160/320`), and branchless
 //! 8-lane auto-vectorized activations for `x86-64-v3` (`AVX2+FMA`), `aarch64` (`NEON`), and
 //! `wasm32` (`simd128`).
 
 #![forbid(unsafe_code)]
 
-/// L1D-resident panel group width for `KC = 128` (`2` panels × `8 KiB` = `16 KiB` + `3 KiB` `x6`
-/// + `0.75 KiB` `out` = `19.75 KiB << 32 KiB` L1D).
+/// L1D-resident panel group width for `KC = 128` (`2` panels = `32` output columns).
 pub const GEMM_NC_PANELS: usize = 2;
 
-/// L1D-resident inner depth block (`KC = 128`; `128 * 16 * 4 B = 8 KiB` per pre-packed `W` panel).
+/// L1D-resident inner depth block (`KC = 128`; `2` panels × `8 KiB` = `16 KiB` `W` [4 of 8 L1D
+/// ways] + `3 KiB` `x6` + `0.75 KiB` `out6` = `19.75 KiB << 32 KiB` L1D).
 pub const GEMM_KC: usize = 128;
 
 /// L1D-resident panel group width for narrow stem depth `K = 59` (`4` panels × `59 × 64 B`
 /// = `14.75 KiB` + `1.38 KiB` `x6` + `1.5 KiB` `out` = `17.63 KiB << 32 KiB` L1D, single-pass).
 const GEMM_STEM59_NC_PANELS: usize = 4;
-
-/// L1D-resident depth block for `K = 256` (`2` panels × `128 × 64 B` = `16 KiB` `W` [4 of 8 L1D
-/// ways] + `3 KiB` `x6` + `0.75 KiB` `out6` = `19.75 KiB << 32 KiB` L1D, halving `x` reloads vs
-/// `NC = 1` with only a single `LoadOut` accumulation pass and L1D/L2-resident `32`-col outputs).
-const GEMM_K256_KC: usize = 128;
-
-/// L1D-resident panel group width for `K = 256` (`2` panels = `32` output columns per group).
-const GEMM_K256_NC_PANELS: usize = 2;
 
 /// Closed 1-byte output accumulation policy for [`matmul_nt_packed_fused`].
 #[repr(u8)]
@@ -366,8 +359,6 @@ struct GemmTileCoord {
     out_stride: usize,
     n0: usize,
     m0: usize,
-    init_mode: TileInitMode,
-    epilogue: GemmEpilogue,
 }
 
 const INIT_ZERO: u8 = 0;
@@ -527,10 +518,10 @@ fn fma_step_6x16(acc: &mut [[f32; 16]; 6], xs: [f32; 6], wp: &[f32; 16]) {
 }
 
 /// Specialized `6x16` microkernel for compile-time constant row stride `K_STRIDE` (`59`, `128`,
-/// `256`), inner depth block `KC` (`59`, `128`, `64`), accumulation mode `INIT`, and epilogue
-/// `EPI` — single base pointer `x_rows: &[[f32; K_STRIDE]; 6]`, 4x unrolled depth loop for
-/// multiples of 4, zero runtime branch dispatch, zero inner-loop bounds checks, and `15` `ymm`
-/// regs (`12` accumulators + `2` `W` + `1` `x`).
+/// `160`, `256`, `320`, `512`, `640`), inner depth block `KC` (`32`, `59`, `64`, `128`),
+/// accumulation mode `INIT`, and epilogue `EPI` — single base pointer `x_rows: &[[f32; K_STRIDE]; 6]`,
+/// 4x unrolled depth loop for multiples of 4, zero runtime branch dispatch, zero inner-loop bounds
+/// checks, and `15` `ymm` regs (`12` accumulators + `2` `W` + `1` `x`).
 #[inline]
 fn gemm_kernel_6x16_fixed<const K_STRIDE: usize, const KC: usize, const INIT: u8, const EPI: u8>(
     x_rows: &[[f32; K_STRIDE]; 6],
@@ -592,10 +583,11 @@ fn gemm_kernel_6x16_fixed<const K_STRIDE: usize, const KC: usize, const INIT: u8
     store_acc_6x16_const::<EPI>(out6, stride, n0, &acc);
 }
 
-/// `6x16` outer-product AVX2/NEON/SIMD128 microkernel (`12` `ymm` accumulators + `2` `w` loads +
-/// `1` broadcast `x` = `15` `ymm` regs, zero register spills, zero horizontal reductions).
+/// `6x16` outer-product AVX2/NEON/SIMD128 microkernel with compile-time hoisted `INIT` and `EPI`
+/// (`12` `ymm` accumulators + `2` `w` loads + `1` broadcast `x` = `15` `ymm` regs, zero register
+/// spills, zero per-tile mode branching).
 #[inline]
-fn gemm_kernel_6x16(
+fn gemm_kernel_6x16_const<const INIT: u8, const EPI: u8>(
     x: &[f32],
     panel: &[[f32; 16]],
     out: &mut [f32],
@@ -603,20 +595,7 @@ fn gemm_kernel_6x16(
     bias: &[f32; 16],
 ) {
     let out6 = &mut out[coord.m0 * coord.out_stride..(coord.m0 + 6) * coord.out_stride];
-    let mut acc = match coord.init_mode {
-        TileInitMode::Zero => {
-            init_acc_6x16_const::<INIT_ZERO>(out6, coord.out_stride, coord.n0, bias)
-        }
-        TileInitMode::Bias => {
-            init_acc_6x16_const::<INIT_BIAS>(out6, coord.out_stride, coord.n0, bias)
-        }
-        TileInitMode::LoadOut => {
-            init_acc_6x16_const::<INIT_LOAD_OUT>(out6, coord.out_stride, coord.n0, bias)
-        }
-        TileInitMode::LoadOutPlusBias => {
-            init_acc_6x16_const::<INIT_LOAD_OUT_PLUS_BIAS>(out6, coord.out_stride, coord.n0, bias)
-        }
-    };
+    let mut acc = init_acc_6x16_const::<INIT>(out6, coord.out_stride, coord.n0, bias);
 
     let kb = panel.len();
     let stride = coord.x_k_in;
@@ -636,17 +615,7 @@ fn gemm_kernel_6x16(
         );
     }
 
-    match coord.epilogue {
-        GemmEpilogue::None => {
-            store_acc_6x16_const::<EPI_NONE>(out6, coord.out_stride, coord.n0, &acc);
-        }
-        GemmEpilogue::GeluExact => {
-            store_acc_6x16_const::<EPI_GELU>(out6, coord.out_stride, coord.n0, &acc);
-        }
-        GemmEpilogue::Sigmoid => {
-            store_acc_6x16_const::<EPI_SIGMOID>(out6, coord.out_stride, coord.n0, &acc);
-        }
-    }
+    store_acc_6x16_const::<EPI>(out6, coord.out_stride, coord.n0, &acc);
 }
 
 /// `1x16` outer-product tail microkernel for trailing rows (`rows % 6 != 0`).
@@ -838,6 +807,20 @@ fn dispatch_fixed_panel_init<const K_STRIDE: usize, const KC: usize, const EPI: 
 }
 
 #[inline]
+fn collect_fixed_panels<const KC: usize, const MAX_P: usize>(
+    w: PackedWeights<'_>,
+    spec: GemmPanelGroupSpec,
+) -> Option<[&[[f32; 16]; KC]; MAX_P]> {
+    let group_len = spec.n_blk1 - spec.n_blk0;
+    let first_panel = <&[[f32; 16]; KC]>::try_from(w.panel_slice(spec.n_blk0, spec.k0, KC)).ok()?;
+    let mut panels: [&[[f32; 16]; KC]; MAX_P] = [first_panel; MAX_P];
+    for (p, slot) in panels.iter_mut().enumerate().take(group_len).skip(1) {
+        *slot = <&[[f32; 16]; KC]>::try_from(w.panel_slice(spec.n_blk0 + p, spec.k0, KC)).ok()?;
+    }
+    Some(panels)
+}
+
+#[inline]
 fn matmul_panel_group_fixed<const K_STRIDE: usize, const KC: usize, const MAX_P: usize>(
     x: &[f32],
     w: PackedWeights<'_>,
@@ -847,19 +830,9 @@ fn matmul_panel_group_fixed<const K_STRIDE: usize, const KC: usize, const MAX_P:
 ) {
     let group_len = spec.n_blk1 - spec.n_blk0;
     let biases = load_panel_group_biases::<MAX_P>(bias, spec.n_blk0, group_len, spec.init_mode);
-    let n_out = w.out_dim;
-    let Ok(first_panel) = <&[[f32; 16]; KC]>::try_from(w.panel_slice(spec.n_blk0, spec.k0, KC))
-    else {
+    let Some(panels) = collect_fixed_panels::<KC, MAX_P>(w, spec) else {
         return;
     };
-    let mut panels: [&[[f32; 16]; KC]; MAX_P] = [first_panel; MAX_P];
-    for (p, slot) in panels.iter_mut().enumerate().take(group_len).skip(1) {
-        let Ok(panel) = <&[[f32; 16]; KC]>::try_from(w.panel_slice(spec.n_blk0 + p, spec.k0, KC))
-        else {
-            return;
-        };
-        *slot = panel;
-    }
     let active_panels = &panels[..group_len];
     let active_biases = &biases[..group_len];
     let x_rows = x[..spec.rows * K_STRIDE].as_chunks::<K_STRIDE>().0;
@@ -871,7 +844,7 @@ fn matmul_panel_group_fixed<const K_STRIDE: usize, const KC: usize, const MAX_P:
             active_biases,
             out,
             spec,
-            n_out,
+            w.out_dim,
         ),
         GemmEpilogue::GeluExact => dispatch_fixed_panel_init::<K_STRIDE, KC, EPI_GELU>(
             x_rows,
@@ -879,7 +852,7 @@ fn matmul_panel_group_fixed<const K_STRIDE: usize, const KC: usize, const MAX_P:
             active_biases,
             out,
             spec,
-            n_out,
+            w.out_dim,
         ),
         GemmEpilogue::Sigmoid => dispatch_fixed_panel_init::<K_STRIDE, KC, EPI_SIGMOID>(
             x_rows,
@@ -887,8 +860,179 @@ fn matmul_panel_group_fixed<const K_STRIDE: usize, const KC: usize, const MAX_P:
             active_biases,
             out,
             spec,
-            n_out,
+            w.out_dim,
         ),
+    }
+}
+
+/// First `k0 = 0` depth slice of a multi-slice fixed-`K` GEMM: always `EPI_NONE` (`4` `INIT` arms).
+#[inline]
+fn matmul_panel_group_fixed_first<const K_STRIDE: usize, const KC: usize, const MAX_P: usize>(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    let group_len = spec.n_blk1 - spec.n_blk0;
+    let biases = load_panel_group_biases::<MAX_P>(bias, spec.n_blk0, group_len, spec.init_mode);
+    let Some(panels) = collect_fixed_panels::<KC, MAX_P>(w, spec) else {
+        return;
+    };
+    let x_rows = x[..spec.rows * K_STRIDE].as_chunks::<K_STRIDE>().0;
+    dispatch_fixed_panel_init::<K_STRIDE, KC, EPI_NONE>(
+        x_rows,
+        &panels[..group_len],
+        &biases[..group_len],
+        out,
+        spec,
+        w.out_dim,
+    );
+}
+
+/// Interior depth slice (`0 < k0 < K_STRIDE - KC`) of a multi-slice fixed-`K` GEMM: always
+/// `INIT_LOAD_OUT` + `EPI_NONE` (`1` monomorphization, zero bias loads).
+#[inline]
+fn matmul_panel_group_fixed_mid<const K_STRIDE: usize, const KC: usize, const MAX_P: usize>(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    let group_len = spec.n_blk1 - spec.n_blk0;
+    let Some(panels) = collect_fixed_panels::<KC, MAX_P>(w, spec) else {
+        return;
+    };
+    let zero_biases = [[0.0_f32; 16]; MAX_P];
+    let x_rows = x[..spec.rows * K_STRIDE].as_chunks::<K_STRIDE>().0;
+    run_fixed_panel_loop::<K_STRIDE, KC, INIT_LOAD_OUT, EPI_NONE>(
+        x_rows,
+        &panels[..group_len],
+        &zero_biases[..group_len],
+        out,
+        spec,
+        w.out_dim,
+    );
+}
+
+/// Final depth slice (`k0 = K_STRIDE - KC > 0`) of a multi-slice fixed-`K` GEMM: always
+/// `INIT_LOAD_OUT` (`3` `EPI` arms, zero bias loads).
+#[inline]
+fn matmul_panel_group_fixed_last<const K_STRIDE: usize, const KC: usize, const MAX_P: usize>(
+    x: &[f32],
+    w: PackedWeights<'_>,
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+) {
+    let group_len = spec.n_blk1 - spec.n_blk0;
+    let Some(panels) = collect_fixed_panels::<KC, MAX_P>(w, spec) else {
+        return;
+    };
+    let zero_biases = [[0.0_f32; 16]; MAX_P];
+    let active_panels = &panels[..group_len];
+    let active_biases = &zero_biases[..group_len];
+    let x_rows = x[..spec.rows * K_STRIDE].as_chunks::<K_STRIDE>().0;
+
+    match spec.epilogue {
+        GemmEpilogue::None => run_fixed_panel_loop::<K_STRIDE, KC, INIT_LOAD_OUT, EPI_NONE>(
+            x_rows,
+            active_panels,
+            active_biases,
+            out,
+            spec,
+            w.out_dim,
+        ),
+        GemmEpilogue::GeluExact => run_fixed_panel_loop::<K_STRIDE, KC, INIT_LOAD_OUT, EPI_GELU>(
+            x_rows,
+            active_panels,
+            active_biases,
+            out,
+            spec,
+            w.out_dim,
+        ),
+        GemmEpilogue::Sigmoid => run_fixed_panel_loop::<K_STRIDE, KC, INIT_LOAD_OUT, EPI_SIGMOID>(
+            x_rows,
+            active_panels,
+            active_biases,
+            out,
+            spec,
+            w.out_dim,
+        ),
+    }
+}
+
+#[inline]
+fn run_generic_panel_loop<const INIT: u8, const EPI: u8>(
+    x: &[f32],
+    panels: &[&[[f32; 16]]],
+    biases: &[[f32; 16]],
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+    dims: (usize, usize),
+) {
+    let (n_out, k_in) = dims;
+    let n0_base = spec.n_blk0 * 16;
+    let mut m = 0;
+    while m + 6 <= spec.rows {
+        for (p, &panel) in panels.iter().enumerate() {
+            gemm_kernel_6x16_const::<INIT, EPI>(
+                x,
+                panel,
+                out,
+                GemmTileCoord {
+                    x_k_in: k_in,
+                    k0: spec.k0,
+                    out_stride: n_out,
+                    n0: n0_base + p * 16,
+                    m0: m,
+                },
+                &biases[p],
+            );
+        }
+        m += 6;
+    }
+    while m < spec.rows {
+        let x_row = &x[m * k_in + spec.k0..m * k_in + spec.k0 + spec.kb];
+        for (p, &panel) in panels.iter().enumerate() {
+            let n0 = n0_base + p * 16;
+            let out_slice = &mut out[m * n_out + n0..m * n_out + n0 + 16];
+            gemm_kernel_1x16(
+                x_row,
+                panel,
+                out_slice,
+                &biases[p],
+                spec.init_mode,
+                spec.epilogue,
+            );
+        }
+        m += 1;
+    }
+}
+
+#[inline]
+fn dispatch_generic_panel_init<const EPI: u8>(
+    x: &[f32],
+    panels: &[&[[f32; 16]]],
+    biases: &[[f32; 16]],
+    out: &mut [f32],
+    spec: GemmPanelGroupSpec,
+    dims: (usize, usize),
+) {
+    match spec.init_mode {
+        TileInitMode::Zero => {
+            run_generic_panel_loop::<INIT_ZERO, EPI>(x, panels, biases, out, spec, dims);
+        }
+        TileInitMode::Bias => {
+            run_generic_panel_loop::<INIT_BIAS, EPI>(x, panels, biases, out, spec, dims);
+        }
+        TileInitMode::LoadOut => {
+            run_generic_panel_loop::<INIT_LOAD_OUT, EPI>(x, panels, biases, out, spec, dims);
+        }
+        TileInitMode::LoadOutPlusBias => {
+            run_generic_panel_loop::<INIT_LOAD_OUT_PLUS_BIAS, EPI>(
+                x, panels, biases, out, spec, dims,
+            );
+        }
     }
 }
 
@@ -900,8 +1044,6 @@ fn matmul_panel_group_generic(
     out: &mut [f32],
     spec: GemmPanelGroupSpec,
 ) {
-    let n_out = w.out_dim;
-    let k_in = w.in_dim;
     let group_len = spec.n_blk1 - spec.n_blk0;
     let biases =
         load_panel_group_biases::<GEMM_NC_PANELS>(bias, spec.n_blk0, group_len, spec.init_mode);
@@ -910,44 +1052,41 @@ fn matmul_panel_group_generic(
     for (p, slot) in panels.iter_mut().enumerate().take(group_len) {
         *slot = w.panel_slice(spec.n_blk0 + p, spec.k0, spec.kb);
     }
+    let active_panels = &panels[..group_len];
+    let active_biases = &biases[..group_len];
+    let dims = (w.out_dim, w.in_dim);
 
-    let mut m = 0;
-    while m + 6 <= spec.rows {
-        for p in 0..group_len {
-            let n0 = (spec.n_blk0 + p) * 16;
-            gemm_kernel_6x16(
+    match spec.epilogue {
+        GemmEpilogue::None => {
+            dispatch_generic_panel_init::<EPI_NONE>(
                 x,
-                panels[p],
+                active_panels,
+                active_biases,
                 out,
-                GemmTileCoord {
-                    x_k_in: k_in,
-                    k0: spec.k0,
-                    out_stride: n_out,
-                    n0,
-                    m0: m,
-                    init_mode: spec.init_mode,
-                    epilogue: spec.epilogue,
-                },
-                &biases[p],
+                spec,
+                dims,
             );
         }
-        m += 6;
-    }
-    while m < spec.rows {
-        let x_row = &x[m * k_in + spec.k0..m * k_in + spec.k0 + spec.kb];
-        for p in 0..group_len {
-            let n0 = (spec.n_blk0 + p) * 16;
-            let out_slice = &mut out[m * n_out + n0..m * n_out + n0 + 16];
-            gemm_kernel_1x16(
-                x_row,
-                panels[p],
-                out_slice,
-                &biases[p],
-                spec.init_mode,
-                spec.epilogue,
+        GemmEpilogue::GeluExact => {
+            dispatch_generic_panel_init::<EPI_GELU>(
+                x,
+                active_panels,
+                active_biases,
+                out,
+                spec,
+                dims,
             );
         }
-        m += 1;
+        GemmEpilogue::Sigmoid => {
+            dispatch_generic_panel_init::<EPI_SIGMOID>(
+                x,
+                active_panels,
+                active_biases,
+                out,
+                spec,
+                dims,
+            );
+        }
     }
 }
 
@@ -1013,8 +1152,20 @@ fn matmul_row_major_tail(
     }
 }
 
+/// Unified compile-time-specialized BLIS panel driver for `K_STRIDE = q * KC + REM` (`KC = 128`
+/// L1D-resident full depth blocks + optional exact tail slice `REM ∈ {32, 64}`).
+///
+/// Prunes unreachable `(INIT × EPI)` monomorphizations by slice role (first slice never runs an
+/// epilogue, interior slices run `LoadOut + None` only, final slice runs `LoadOut` only) while
+/// matching [`matmul_generic_blocked`]'s exact `KC = 128` + tail depth-slicing and ascending
+/// `k = 0..K_STRIDE` IEEE-754 `f32::mul_add` accumulation order (`0 ULP` bit-exact).
 #[inline]
-fn matmul_k256_blocked(
+fn matmul_k_fixed_blocked<
+    const K_STRIDE: usize,
+    const KC: usize,
+    const REM: usize,
+    const NC_PANELS: usize,
+>(
     x: &[f32],
     w: PackedWeights<'_>,
     bias: Option<&[f32]>,
@@ -1023,35 +1174,70 @@ fn matmul_k256_blocked(
     output_mode: GemmOutputMode,
     epilogue: GemmEpilogue,
 ) {
+    const {
+        assert!(K_STRIDE > 0 && KC > 0 && K_STRIDE % KC == REM);
+        assert!(REM == 0 || K_STRIDE > KC);
+    }
     let num_panels = w.out_dim / 16;
     let has_bias = bias.is_some();
-    // Outer `n_blk` (`NC = 2` = 32 cols) + inner `k0` (`KC = 128`): each `W` tile is `16 KiB`
-    // (`4` of `8` L1D ways), `x6` is `3 KiB`, and the active `[rows × 32]` output strip stays
-    // L1D/L2-hot across both depth slices (`2x` fewer `x` L1D reloads than `NC = 1`).
+    let first_init = TileInitMode::for_k_slice(output_mode, has_bias, true);
     let mut n_blk0 = 0;
     while n_blk0 < num_panels {
-        let n_blk1 = (n_blk0 + GEMM_K256_NC_PANELS).min(num_panels);
-        let mut k0 = 0;
-        while k0 < 256 {
-            let init_mode = TileInitMode::for_k_slice(output_mode, has_bias, k0 == 0);
-            let slice_epilogue = if k0 + GEMM_K256_KC == 256 {
-                epilogue
-            } else {
-                GemmEpilogue::None
-            };
+        let n_blk1 = (n_blk0 + NC_PANELS).min(num_panels);
+        if K_STRIDE == KC {
             let spec = GemmPanelGroupSpec {
                 rows,
-                k0,
-                kb: GEMM_K256_KC,
+                k0: 0,
+                kb: KC,
                 n_blk0,
                 n_blk1,
-                init_mode,
-                epilogue: slice_epilogue,
+                init_mode: first_init,
+                epilogue,
             };
-            matmul_panel_group_fixed::<256, GEMM_K256_KC, GEMM_K256_NC_PANELS>(
-                x, w, bias, out, spec,
-            );
-            k0 += GEMM_K256_KC;
+            matmul_panel_group_fixed::<K_STRIDE, KC, NC_PANELS>(x, w, bias, out, spec);
+        } else {
+            let first_spec = GemmPanelGroupSpec {
+                rows,
+                k0: 0,
+                kb: KC,
+                n_blk0,
+                n_blk1,
+                init_mode: first_init,
+                epilogue: GemmEpilogue::None,
+            };
+            matmul_panel_group_fixed_first::<K_STRIDE, KC, NC_PANELS>(x, w, bias, out, first_spec);
+
+            let last_kc = if REM == 0 { KC } else { REM };
+            let last_k0 = K_STRIDE - last_kc;
+            let mut k0 = KC;
+            while k0 < last_k0 {
+                let mid_spec = GemmPanelGroupSpec {
+                    rows,
+                    k0,
+                    kb: KC,
+                    n_blk0,
+                    n_blk1,
+                    init_mode: TileInitMode::LoadOut,
+                    epilogue: GemmEpilogue::None,
+                };
+                matmul_panel_group_fixed_mid::<K_STRIDE, KC, NC_PANELS>(x, w, out, mid_spec);
+                k0 += KC;
+            }
+
+            let last_spec = GemmPanelGroupSpec {
+                rows,
+                k0: last_k0,
+                kb: last_kc,
+                n_blk0,
+                n_blk1,
+                init_mode: TileInitMode::LoadOut,
+                epilogue,
+            };
+            if REM == 0 {
+                matmul_panel_group_fixed_last::<K_STRIDE, KC, NC_PANELS>(x, w, out, last_spec);
+            } else {
+                matmul_panel_group_fixed_last::<K_STRIDE, REM, NC_PANELS>(x, w, out, last_spec);
+            }
         }
         n_blk0 = n_blk1;
     }
@@ -1099,9 +1285,9 @@ fn matmul_generic_blocked(
 }
 
 /// Computes batched `out[m, n] = epilogue(init(out[m, n], bias[n]) + dot(x[m], w[n]))` directly
-/// over zero-copy pre-packed `[N/16][K][16]` BLIS panels using L1D-resident panel blocking
-/// (`NC=4` for `K=59`, `NC=2` for `K=128`, `KC=128 × NC=2` for `K=256`), fused in-register
-/// [`GemmEpilogue`], and exact row-major tail handling.
+/// over zero-copy pre-packed `[N/16][K][16]` BLIS panels using L1D-resident fixed-`K` blocking
+/// (`NC=4` for `K=59`; `KC=128 × NC=2` + exact `32`/`64` tail slices for `K ∈ {128, 160, 256,
+/// 320, 512, 640}`), fused in-register [`GemmEpilogue`], and exact row-major tail handling.
 pub fn matmul_nt_packed_fused(
     x: &[f32],
     w: PackedWeights<'_>,
@@ -1122,47 +1308,73 @@ pub fn matmul_nt_packed_fused(
     }
 
     let num_panels = n_out / 16;
-    let has_bias = bias.is_some();
 
     if num_panels > 0 {
-        if k_in == 256 {
-            matmul_k256_blocked(x, w, bias, out, rows, output_mode, epilogue);
-        } else if k_in == GEMM_KC {
-            let init_mode = TileInitMode::for_k_slice(output_mode, has_bias, true);
-            let mut n_blk0 = 0;
-            while n_blk0 < num_panels {
-                let n_blk1 = (n_blk0 + GEMM_NC_PANELS).min(num_panels);
-                let spec = GemmPanelGroupSpec {
-                    rows,
-                    k0: 0,
-                    kb: GEMM_KC,
-                    n_blk0,
-                    n_blk1,
-                    init_mode,
-                    epilogue,
-                };
-                matmul_panel_group_fixed::<GEMM_KC, GEMM_KC, GEMM_NC_PANELS>(x, w, bias, out, spec);
-                n_blk0 = n_blk1;
-            }
-        } else if k_in == 59 {
-            let init_mode = TileInitMode::for_k_slice(output_mode, has_bias, true);
-            let mut n_blk0 = 0;
-            while n_blk0 < num_panels {
-                let n_blk1 = (n_blk0 + GEMM_STEM59_NC_PANELS).min(num_panels);
-                let spec = GemmPanelGroupSpec {
-                    rows,
-                    k0: 0,
-                    kb: 59,
-                    n_blk0,
-                    n_blk1,
-                    init_mode,
-                    epilogue,
-                };
-                matmul_panel_group_fixed::<59, 59, GEMM_STEM59_NC_PANELS>(x, w, bias, out, spec);
-                n_blk0 = n_blk1;
-            }
-        } else {
-            matmul_generic_blocked(x, w, bias, out, rows, output_mode, epilogue);
+        match k_in {
+            59 => matmul_k_fixed_blocked::<59, 59, 0, GEMM_STEM59_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            128 => matmul_k_fixed_blocked::<128, GEMM_KC, 0, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            160 => matmul_k_fixed_blocked::<160, GEMM_KC, 32, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            256 => matmul_k_fixed_blocked::<256, GEMM_KC, 0, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            320 => matmul_k_fixed_blocked::<320, GEMM_KC, 64, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            512 => matmul_k_fixed_blocked::<512, GEMM_KC, 0, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            640 => matmul_k_fixed_blocked::<640, GEMM_KC, 0, GEMM_NC_PANELS>(
+                x,
+                w,
+                bias,
+                out,
+                rows,
+                output_mode,
+                epilogue,
+            ),
+            _ => matmul_generic_blocked(x, w, bias, out, rows, output_mode, epilogue),
         }
     }
 
@@ -1284,7 +1496,11 @@ mod tests {
     fn matmul_nt_packed_fused_handles_nonzero_col_offset_subblock() {
         for (in_dim, full_in_dim, col_offset, epilogue) in [
             (128, 192, 64, GemmEpilogue::GeluExact),
+            (160, 224, 64, GemmEpilogue::GeluExact),
             (256, 320, 64, GemmEpilogue::Sigmoid),
+            (320, 384, 64, GemmEpilogue::Sigmoid),
+            (512, 576, 64, GemmEpilogue::None),
+            (640, 704, 64, GemmEpilogue::GeluExact),
         ] {
             let rows = 13;
             let out_dim = 85;
@@ -1396,7 +1612,7 @@ mod tests {
             0.0_f32,
             1.25_f32,
         ];
-        for in_dim in [0usize, 17, 128, 256] {
+        for in_dim in [0usize, 17, 128, 160, 256, 320, 512, 640] {
             let x = vec![0.0_f32; rows * in_dim];
             let w_rm = vec![0.0_f32; out_dim * in_dim];
             let (panels, tail) = pack_row_major(&w_rm, out_dim, in_dim);
@@ -1435,6 +1651,197 @@ mod tests {
                                 "K={in_dim} probe={probe} ({m},{n}): got {got}, expected {expected}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_generic_reference(
+        x: &[f32],
+        w: PackedWeights<'_>,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+        rows: usize,
+        output_mode: GemmOutputMode,
+        epilogue: GemmEpilogue,
+    ) {
+        if rows == 0 || w.out_dim == 0 {
+            return;
+        }
+        if w.in_dim == 0 {
+            apply_zero_depth_output(bias, out, rows, w.out_dim, output_mode, epilogue);
+            return;
+        }
+        if w.out_dim / 16 > 0 {
+            matmul_generic_blocked(x, w, bias, out, rows, output_mode, epilogue);
+        }
+        matmul_row_major_tail(x, w, bias, out, rows, output_mode, epilogue);
+    }
+
+    #[test]
+    fn matmul_specialized_k_shapes_are_strictly_bit_identical_to_generic_blocked() {
+        let specialized_ks = [59usize, 128, 160, 256, 320, 512, 640];
+        let row_counts = [0usize, 1, 5, 6, 7, 13, 24];
+        let out_dims = [16usize, 21, 32, 48, 85];
+
+        for &in_dim in &specialized_ks {
+            for &out_dim in &out_dims {
+                let w_rm: Vec<f32> = (0..out_dim * in_dim)
+                    .map(|i| match i % 29 {
+                        0 => -0.0_f32,
+                        1 => f32::MIN_POSITIVE * 0.5_f32,
+                        2 => -f32::MIN_POSITIVE * 0.25_f32,
+                        _ => ((i * 11 + 5) % 23) as f32 * 0.08 - 0.88,
+                    })
+                    .collect();
+                let (panels, tail) = pack_row_major(&w_rm, out_dim, in_dim);
+                let w = PackedWeights {
+                    panels: &panels,
+                    tail: &tail,
+                    out_dim,
+                    in_dim,
+                    full_in_dim: in_dim,
+                    col_offset: 0,
+                };
+                let bias: Vec<f32> = (0..out_dim)
+                    .map(|i| {
+                        if i % 11 == 0 {
+                            -0.0_f32
+                        } else {
+                            (i as f32) * 0.03 - 0.35
+                        }
+                    })
+                    .collect();
+
+                for &rows in &row_counts {
+                    let x: Vec<f32> = (0..rows * in_dim)
+                        .map(|i| match i % 31 {
+                            0 => -0.0_f32,
+                            1 => f32::MIN_POSITIVE * 0.5_f32,
+                            _ => ((i * 7 + 3) % 19) as f32 * 0.11 - 0.95,
+                        })
+                        .collect();
+                    let init: Vec<f32> = (0..rows * out_dim)
+                        .map(|i| {
+                            if i % 13 == 0 {
+                                -0.0_f32
+                            } else {
+                                ((i % 7) as f32) * 0.25 - 0.5
+                            }
+                        })
+                        .collect();
+
+                    for use_bias in [false, true] {
+                        let b_opt = use_bias.then_some(bias.as_slice());
+                        for mode in [
+                            GemmOutputMode::Overwrite,
+                            GemmOutputMode::Accumulate,
+                            GemmOutputMode::AccumulateWithBias,
+                        ] {
+                            for epilogue in [
+                                GemmEpilogue::None,
+                                GemmEpilogue::GeluExact,
+                                GemmEpilogue::Sigmoid,
+                            ] {
+                                let mut out_spec = init.clone();
+                                let mut out_gen = init.clone();
+                                matmul_nt_packed_fused(
+                                    &x,
+                                    w,
+                                    b_opt,
+                                    &mut out_spec,
+                                    rows,
+                                    mode,
+                                    epilogue,
+                                );
+                                run_generic_reference(
+                                    &x,
+                                    w,
+                                    b_opt,
+                                    &mut out_gen,
+                                    rows,
+                                    mode,
+                                    epilogue,
+                                );
+                                for i in 0..out_spec.len() {
+                                    assert_eq!(
+                                        out_spec[i].to_bits(),
+                                        out_gen[i].to_bits(),
+                                        "0-ULP mismatch: k={in_dim} out_dim={out_dim} rows={rows} bias={use_bias} mode={mode:?} epi={epilogue:?} idx={i} spec={} ({:#010x}) gen={} ({:#010x})",
+                                        out_spec[i],
+                                        out_spec[i].to_bits(),
+                                        out_gen[i],
+                                        out_gen[i].to_bits(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matmul_specialized_k_shapes_bit_exact_on_zero_negzero_subnormals_and_col_offset() {
+        for (in_dim, full_in_dim, col_offset) in [
+            (160usize, 192usize, 32usize),
+            (320, 384, 64),
+            (512, 576, 64),
+            (640, 704, 64),
+        ] {
+            let rows = 13usize;
+            let out_dim = 53usize;
+            let x: Vec<f32> = (0..rows * in_dim)
+                .map(|i| match i % 5 {
+                    0 => 0.0_f32,
+                    1 => -0.0_f32,
+                    2 => f32::MIN_POSITIVE * 0.125_f32,
+                    3 => -f32::MIN_POSITIVE * 0.5_f32,
+                    _ => 1.0e-20_f32,
+                })
+                .collect();
+            let w_rm: Vec<f32> = (0..out_dim * full_in_dim)
+                .map(|i| match i % 4 {
+                    0 => -0.0_f32,
+                    1 => 0.0_f32,
+                    2 => -f32::MIN_POSITIVE * 0.25_f32,
+                    _ => 1.0e-20_f32,
+                })
+                .collect();
+            let (panels, tail) = pack_row_major(&w_rm, out_dim, full_in_dim);
+            let w = PackedWeights {
+                panels: &panels,
+                tail: &tail,
+                out_dim,
+                in_dim,
+                full_in_dim,
+                col_offset,
+            };
+            let bias = vec![-0.0_f32; out_dim];
+            let init = vec![-0.0_f32; rows * out_dim];
+
+            for mode in [
+                GemmOutputMode::Overwrite,
+                GemmOutputMode::Accumulate,
+                GemmOutputMode::AccumulateWithBias,
+            ] {
+                for epilogue in [
+                    GemmEpilogue::None,
+                    GemmEpilogue::GeluExact,
+                    GemmEpilogue::Sigmoid,
+                ] {
+                    let mut out_spec = init.clone();
+                    let mut out_gen = init.clone();
+                    matmul_nt_packed_fused(&x, w, Some(&bias), &mut out_spec, rows, mode, epilogue);
+                    run_generic_reference(&x, w, Some(&bias), &mut out_gen, rows, mode, epilogue);
+                    for i in 0..out_spec.len() {
+                        assert_eq!(
+                            out_spec[i].to_bits(),
+                            out_gen[i].to_bits(),
+                            "edge bit-exact mismatch: k={in_dim} col_offset={col_offset} mode={mode:?} epi={epilogue:?} idx={i}"
+                        );
                     }
                 }
             }
