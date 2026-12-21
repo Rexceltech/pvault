@@ -15,16 +15,17 @@ use crate::chain_eval::{
     CladeAlignmentStats, CladeEvalOutcome, DeepCladeEvidence, DomainCompleteness,
     DomainCoverSegment, DomainScopedFitnessGuards, DomainTableCacheRequest, ExplicitFitnessGuard,
     FitnessAnchoringMode, FitnessEvalOutcome, FitnessScopeCandidate, FitnessViolationSeverityCap,
-    InitiatorMet1Exemption, InternalConservationDefect, InternalDefectKind,
-    MultiDomainFitnessAccumulator, MultiDomainFitnessInput, ReferenceAnchor, ResolvedSignalPeptide,
-    SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval, TradeoffConservationSignal,
-    VaultDepthClass, aligned_intervals_from_cols, build_buried_structured_core_centroid_states,
-    build_multidomain_fitness_outcome, compute_mature_scored_span_and_count,
-    detect_synthetic_initiator_m1_vs_ref, fused_sp_cys_cleavage_posterior,
-    has_high_confidence_core_deletion, initial_potts_solve_policy,
-    initial_primary_pool_pass2_policy, is_segment_non_globular_idr_or_sp_overhang,
-    pre_reduce_multidomain_cluster_plans, resolve_fitness_scope, resolve_segment_pool_pass2_policy,
-    strip_micro_islands_fixed_point,
+    HoistedStage4HandoffRole, InitiatorMet1Exemption, InternalConservationDefect,
+    InternalDefectKind, MultiDomainFitnessAccumulator, MultiDomainFitnessInput, ReferenceAnchor,
+    ResolvedSignalPeptide, SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval,
+    TradeoffConservationSignal, VaultDepthClass, aligned_intervals_from_cols,
+    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
+    compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
+    fused_sp_cys_cleavage_posterior, has_high_confidence_core_deletion, initial_gemme_build_policy,
+    initial_potts_solve_policy, initial_primary_pool_pass2_policy,
+    is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
+    resolve_fitness_scope, resolve_segment_pool_pass2_policy, strip_micro_islands_fixed_point,
+    with_forced_full_gemme,
 };
 use crate::diagnostics::DiagnosticSink;
 use crate::diagnostics::surface_and_evolution::append_stability_function_tradeoff_diagnostic;
@@ -3177,6 +3178,7 @@ fn test_pool_pass2_policy_matrix() {
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
         stage1_topology_spans: None,
+        is_primary_chain: true,
     };
     let mut lazy_topo = None;
     // INV-W14B-MSA-POOL-PARITY-2: plain WT parent and unmutated WT sub-slice stay on
@@ -3226,6 +3228,7 @@ fn test_pool_pass2_policy_matrix() {
         explicit_parent: None,
         mature_bounds: Some((0, 180)),
         stage1_topology_spans: None,
+        is_primary_chain: true,
     };
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo_dms),
@@ -3260,6 +3263,7 @@ fn assert_epistasis_segment_pass2_policy_short_tag_and_long(
         explicit_parent: Some(parent),
         mature_bounds: Some((45, 180)),
         stage1_topology_spans: None,
+        is_primary_chain: true,
     };
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_epi, &map_short, false, &mut lazy_topo_epi),
@@ -3320,6 +3324,7 @@ fn test_pool_pass2_interval_union_and_permutation_invariance() {
         explicit_parent: None,
         mature_bounds: Some((0, 200)),
         stage1_topology_spans: None,
+        is_primary_chain: true,
     };
     let mk_hit = |s1: u16, e1: u16| {
         let len = e1 - s1 + 1;
@@ -3367,29 +3372,35 @@ fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
     let audit_svc = AuditSvc(&handle.service);
     let mut cache: Vec<CachedDomainTableEntry> = Vec::new();
 
-    for (use_3d, potts, pass2, expect_3d, expect_potts, expect_pass2) in [
+    for (use_3d, potts, gemme, pass2, expect_3d, expect_potts, expect_gemme, expect_pass2) in [
         (
             false,
             PottsSolvePolicy::Skip,
+            pvault_query::service::GemmeBuildPolicy::Skip,
             EpistasisPoolPass2Policy::Pass1Only,
             false,
             PottsSolvePolicy::Skip,
+            pvault_query::service::GemmeBuildPolicy::Skip,
             EpistasisPoolPass2Policy::Pass1Only,
         ),
         (
             true,
             PottsSolvePolicy::ContactMfDcaOnly,
+            pvault_query::service::GemmeBuildPolicy::FromFlatMsaAlignedDomain,
             EpistasisPoolPass2Policy::FullAdaptive,
             true,
             PottsSolvePolicy::ContactMfDcaOnly,
+            pvault_query::service::GemmeBuildPolicy::FromFlatMsaAlignedDomain,
             EpistasisPoolPass2Policy::FullAdaptive,
         ),
         (
             false,
             PottsSolvePolicy::Skip,
+            pvault_query::service::GemmeBuildPolicy::Skip,
             EpistasisPoolPass2Policy::Pass1Only,
             true,
             PottsSolvePolicy::ContactMfDcaOnly,
+            pvault_query::service::GemmeBuildPolicy::FromFlatMsaAlignedDomain,
             EpistasisPoolPass2Policy::FullAdaptive,
         ),
     ] {
@@ -3402,6 +3413,7 @@ fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
                     pre_resolved_3d: Some(&p3d),
                     use_primary_3d: use_3d,
                     potts_policy: potts,
+                    gemme_policy: gemme,
                     pass2_policy: pass2,
                     pinned_seq_id: None,
                     precomputed_primary_hits: None,
@@ -3413,9 +3425,10 @@ fn test_ensure_domain_table_cached_defensive_three_field_lattice_join() {
             (
                 cache[0].use_primary_3d,
                 cache[0].potts_policy,
+                cache[0].gemme_policy,
                 cache[0].pass2_policy
             ),
-            (expect_3d, expect_potts, expect_pass2)
+            (expect_3d, expect_potts, expect_gemme, expect_pass2)
         );
     }
     assert_eq!(
@@ -6644,4 +6657,271 @@ fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
             Some(pvault_core::epistasis::BatchStruct3dStatus::TemplateMismatchAbstained)
         );
     }
+}
+
+#[test]
+fn gemme_lazy_gate_policy_routing_and_4field_tandem_lattice() {
+    use pvault_query::service::GemmeBuildPolicy;
+
+    let seq = diverse_seq(96, 0x3141_5926);
+    let residues = parse_res(&seq);
+    let fasta = format!(">Q\n{seq}\n");
+    let parent = ResolvedParentChain {
+        label: "PARENT".to_owned(),
+        residues: residues.clone(),
+        source: ResolvedParentSource::RawSequence {
+            label: "PARENT".to_owned(),
+        },
+        domain_slice_span: None,
+    };
+
+    let q_plain = ConstructAuditQuery::new(&fasta);
+    let mut q_epi = ConstructAuditQuery::new(&fasta);
+    q_epi.include_epistasis = true;
+    let mut q_cid = ConstructAuditQuery::new(&fasta);
+    q_cid.cluster_selector = Some(ClusterSelector::ByFamily("PF99101"));
+    let batch = vec![fasta.clone()];
+    let mut q_batch = ConstructAuditQuery::new(&fasta);
+    q_batch.batch_construct_seqs = Some(&batch);
+    let mut q_dms = ConstructAuditQuery::new(&fasta);
+    q_dms.dms_span = Some(cspan(1, 10));
+
+    let primary = HoistedStage4HandoffRole::PrimaryStage4Eligible;
+    let stage2_only = HoistedStage4HandoffRole::Stage2Only;
+
+    for (q, par, role, expected) in [
+        (&q_plain, None, primary, GemmeBuildPolicy::Skip),
+        (&q_plain, None, stage2_only, GemmeBuildPolicy::Skip),
+        (&q_epi, None, primary, GemmeBuildPolicy::Skip),
+        (&q_epi, None, stage2_only, GemmeBuildPolicy::Skip),
+        (
+            &q_plain,
+            Some(&parent),
+            primary,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (
+            &q_plain,
+            Some(&parent),
+            stage2_only,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (
+            &q_cid,
+            None,
+            primary,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (
+            &q_cid,
+            None,
+            stage2_only,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (
+            &q_batch,
+            None,
+            primary,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (&q_batch, None, stage2_only, GemmeBuildPolicy::Skip),
+        (
+            &q_dms,
+            None,
+            primary,
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        ),
+        (&q_dms, None, stage2_only, GemmeBuildPolicy::Skip),
+    ] {
+        assert_eq!(initial_gemme_build_policy(q, par, role), expected);
+    }
+}
+
+#[test]
+fn gemme_lazy_gate_4field_tandem_lattice_pre_reduction() {
+    use pvault_query::service::GemmeBuildPolicy;
+
+    // Tandem repeat sharing ClusterId(7): primary segment needs GEMME for DMS while secondary
+    // skips; pre-reduction must produce the exact same supremum regardless of segment order.
+    let mut h_a = default_transitive_hit(7, 80);
+    h_a.query_span = cspan(1, 80);
+    let mut h_b = default_transitive_hit(7, 80);
+    h_b.query_span = cspan(81, 160);
+    let seq2 = diverse_seq(160, 0x2718_2818);
+    let res2 = parse_res(&seq2);
+    let fasta2 = format!(">TANDEM\n{seq2}\n");
+    let mut q_tandem_dms = ConstructAuditQuery::new(&fasta2);
+    q_tandem_dms.dms_span = Some(cspan(1, 10));
+    let ctx_tandem = SegmentPass2PolicyCtx {
+        chain_residues: &res2,
+        cargo_residues: &res2,
+        query: &q_tandem_dms,
+        explicit_parent: None,
+        mature_bounds: Some((0, 160)),
+        stage1_topology_spans: None,
+        is_primary_chain: true,
+    };
+    let mk_tandem_pair = || {
+        let mut seg_sec = mk_pass2_domain_seg(&h_a, 0, 80, "SEC");
+        seg_sec.is_primary = false;
+        let mut seg_pri = mk_pass2_domain_seg(&h_b, 80, 160, "PRI");
+        seg_pri.is_primary = true;
+        (seg_sec, seg_pri)
+    };
+    let (seg_sec_1, seg_pri_1) = mk_tandem_pair();
+    let (seg_sec_2, seg_pri_2) = mk_tandem_pair();
+    let fwd = pre_reduce_multidomain_cluster_plans(&ctx_tandem, true, &[seg_sec_1, seg_pri_1]);
+    let rev = pre_reduce_multidomain_cluster_plans(&ctx_tandem, true, &[seg_pri_2, seg_sec_2]);
+    assert_eq!(fwd, rev);
+    assert_eq!(fwd.len(), 1);
+    assert_eq!(
+        fwd[0].gemme_policy,
+        GemmeBuildPolicy::FromFlatMsaAlignedDomain
+    );
+}
+
+#[test]
+fn gemme_lazy_skip_is_strictly_byte_for_byte_json_identical_across_unanchored_audits() {
+    let dom1 = diverse_seq(96, 0x5151_6262);
+    let dom2 = diverse_seq(96, 0x7373_8484);
+    let sto = format!(
+        "{}{}",
+        build_deep_plmdca_stockholm("UNI_DOM1", "PF99411", &dom1, &[15, 30, 45, 60], 110),
+        build_deep_plmdca_stockholm("UNI_DOM2", "PF99412", &dom2, &[15, 30, 45, 60], 110),
+    );
+    let svc = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![
+            wwpdb_helix_p3d_chain("UNI_DOM1_CENTROID", None, &dom1, Vec::new(), Vec::new()),
+            wwpdb_helix_p3d_chain("UNI_DOM2_CENTROID", None, &dom2, Vec::new(), Vec::new()),
+        ],
+    );
+
+    let assert_bit_identical = |label: &str, q: &ConstructAuditQuery<'_>| {
+        let rep_skip = svc.audit_construct(q).expect("audit with GEMME skip");
+        let rep_full = with_forced_full_gemme(|| svc.audit_construct(q))
+            .expect("audit with forced full GEMME");
+        let json_skip = serde_json::to_string(&rep_skip).expect("serialize skip report");
+        let json_full = serde_json::to_string(&rep_full).expect("serialize full report");
+        assert_eq!(
+            json_skip, json_full,
+            "{label}: unanchored Construct Audit JSON must be 100% byte-for-byte identical"
+        );
+    };
+
+    // 1. Unanchored single-domain monomer (default + include_epistasis = true)
+    let single_mut = mutate_ascii(&dom1, &[(22, b'W'), (55, b'Y')]);
+    let single_fasta = format!(">SINGLE\n{single_mut}\n");
+    let q_single = ConstructAuditQuery::new(&single_fasta);
+    assert_bit_identical("single_domain_default", &q_single);
+    let mut q_single_epi = ConstructAuditQuery::new(&single_fasta);
+    q_single_epi.include_epistasis = true;
+    assert_bit_identical("single_domain_epistasis", &q_single_epi);
+
+    // 2. Unanchored multi-domain chimera (dom1 + linker + dom2)
+    let chimera_fasta = format!(">CHIMERA\n{dom1}GGGGSGGGGS{dom2}\n");
+    let q_multi = ConstructAuditQuery::new(&chimera_fasta);
+    assert_bit_identical("multi_domain_default", &q_multi);
+    let mut q_multi_epi = ConstructAuditQuery::new(&chimera_fasta);
+    q_multi_epi.include_epistasis = true;
+    assert_bit_identical("multi_domain_epistasis", &q_multi_epi);
+
+    // 3. Unanchored multimer (heterodimer)
+    let heterodimer_fasta = format!(">CHAIN_A\n{dom1}\n>CHAIN_B\n{dom2}\n");
+    let q_hetero = ConstructAuditQuery::new(&heterodimer_fasta);
+    assert_bit_identical("multimer_heterodimer", &q_hetero);
+}
+
+#[test]
+fn gemme_lazy_gate_preserves_anchored_batch_and_dms_analytical_fallback_scores() {
+    let dom1 = diverse_seq(96, 0x5151_6262);
+    let sto = build_deep_plmdca_stockholm("UNI_DOM1", "PF99411", &dom1, &[15, 30, 45, 60], 110);
+    let svc = open_sto_p3d_vault_unwarmed(
+        &sto,
+        vec![wwpdb_helix_p3d_chain(
+            "UNI_DOM1_CENTROID",
+            None,
+            &dom1,
+            Vec::new(),
+            Vec::new(),
+        )],
+    );
+    let wt_fasta = format!(">WT\n{dom1}\n");
+    let single_mut = mutate_ascii(&dom1, &[(22, b'W'), (55, b'Y')]);
+    let single_fasta = format!(">SINGLE\n{single_mut}\n");
+
+    let mut q_parent = ConstructAuditQuery::new(&single_fasta);
+    q_parent.parent = Some(&dom1);
+    let rep_parent_default = svc.audit_construct(&q_parent).expect("parent fallback");
+    let rep_parent_forced =
+        with_forced_full_gemme(|| svc.audit_construct(&q_parent)).expect("parent fallback forced");
+    assert_eq!(
+        serde_json::to_string(&rep_parent_default).expect("ser"),
+        serde_json::to_string(&rep_parent_forced).expect("ser")
+    );
+    let fit = rep_parent_default.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("analytical fallback construct_fitness");
+    assert_eq!(
+        fit.fitness_source,
+        Some(FitnessSource::AnalyticalMsaFallback)
+    );
+    assert!(
+        fit.delta_e_epistatic.abs() > 1e-4,
+        "explicit-parent analytical fallback must retain non-zero GEMME epistatic score, got {}",
+        fit.delta_e_epistatic
+    );
+
+    let mut q_cluster = ConstructAuditQuery::new(&single_fasta);
+    q_cluster.cluster_selector = Some(ClusterSelector::ByFamily("PF99411"));
+    let rep_cluster = svc.audit_construct(&q_cluster).expect("cluster_selector");
+    let rep_cluster_forced =
+        with_forced_full_gemme(|| svc.audit_construct(&q_cluster)).expect("cluster forced");
+    assert_eq!(
+        serde_json::to_string(&rep_cluster).expect("ser"),
+        serde_json::to_string(&rep_cluster_forced).expect("ser")
+    );
+    let cfit = rep_cluster.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("cluster_selector construct_fitness");
+    assert!(
+        cfit.delta_e_epistatic.abs() > 1e-4,
+        "cluster_selector analytical fallback must retain non-zero GEMME epistatic score"
+    );
+
+    let batch_seqs = vec![format!(">M1\n{single_mut}")];
+    let mut q_batch = ConstructAuditQuery::new(&wt_fasta);
+    q_batch.batch_construct_seqs = Some(&batch_seqs);
+    let rep_batch = svc.audit_construct(&q_batch).expect("batch fallback");
+    let rep_batch_forced =
+        with_forced_full_gemme(|| svc.audit_construct(&q_batch)).expect("batch forced");
+    assert_eq!(
+        serde_json::to_string(&rep_batch).expect("ser"),
+        serde_json::to_string(&rep_batch_forced).expect("ser")
+    );
+    let lb = rep_batch
+        .batch_leaderboard
+        .as_ref()
+        .expect("batch leaderboard");
+    assert!(
+        lb[0]
+            .delta_e_epistatic
+            .expect("batch epistatic score")
+            .abs()
+            > 1e-4,
+        "batch analytical fallback must retain non-zero GEMME epistatic score"
+    );
+
+    let mut q_dms = ConstructAuditQuery::new(&wt_fasta);
+    q_dms.dms_span = Some(cspan(15, 25));
+    let rep_dms = svc.audit_construct(&q_dms).expect("dms fallback");
+    let rep_dms_forced =
+        with_forced_full_gemme(|| svc.audit_construct(&q_dms)).expect("dms forced");
+    assert_eq!(
+        serde_json::to_string(&rep_dms).expect("ser"),
+        serde_json::to_string(&rep_dms_forced).expect("ser")
+    );
+    assert!(rep_dms.dms_window.is_some());
 }

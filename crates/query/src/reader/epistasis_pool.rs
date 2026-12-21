@@ -401,6 +401,10 @@ pub struct PooledEpistasisParams<'a> {
     /// Potts direct-coupling solve policy (`ContactMfDcaOnly` by default; `pvault-audit`,
     /// `dms_scoring`, and fitness-only callers pass `Skip` under `INV-PLMDCA-LAZY-GATE-1`).
     pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    /// GEMME construction policy (`FromFlatMsaAlignedDomain` by default; `pvault-audit` passes
+    /// `Skip` strictly when GEMME-mutated table fields are provably unread downstream under
+    /// `INV-GEMME-LAZY-GATE-1`).
+    pub gemme_policy: GemmeBuildPolicy,
     /// Conditional Pass-2 `QueryPssmProfile` search expansion policy (`FullAdaptive` by default;
     /// `pvault-audit` uses `Pass1Only` on default pre-flight audits and non-globular/short
     /// secondary domain-cover fragments under `INV-POOL-PASS2-POLICY-1`).
@@ -426,6 +430,7 @@ impl Default for PooledEpistasisParams<'_> {
             apc_init: pvault_core::epistasis::ApcMiInitMode::ComputeIfDeep,
             potts_column_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
+            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
             excised_host_policy: ExcisedHostSearchPolicy::ExpandIfShallow,
             precomputed_primary_hits: None,
@@ -2110,20 +2115,79 @@ fn populate_bitmasks_from_flat_msa(
 }
 
 /// Closed 1-byte policy governing how GEMME ($T_{\text{JET}}$ + `PE_Ind`/`PE_Epi`) is computed
-/// inside [`finalize_pooled_profile_and_table`] (`INV-GEMME-STREAMING-20K-11`).
+/// inside [`finalize_pooled_profile_and_table`] and single-cluster
+/// [`crate::reader::VaultEpistasisExt::build_hoisted_epistasis_table_with_policies`]
+/// (`INV-GEMME-STREAMING-20K-11`, `INV-GEMME-LAZY-GATE-1`).
 #[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GemmeBuildPolicy {
-    /// Compute canonical GEMME directly over the finalized pooled flat MSA using `AlignedDomainColumns`.
+    /// Compute canonical GEMME directly over the finalized flat MSA using `AlignedDomainColumns`.
+    #[default]
     FromFlatMsaAlignedDomain = 1,
-    /// Compute canonical GEMME directly over the finalized pooled flat MSA using `FullQuery`.
+    /// Compute canonical GEMME directly over the finalized flat MSA using `FullQuery`.
     FromFlatMsaFullQuery = 2,
     /// Defer GEMME attachment to caller (e.g. Mode A `20,000`-row streaming via `GemmeStreamingStats`).
     DeferredToCaller = 3,
+    /// Provably skip GEMME construction when GEMME-mutated table fields (`fitness_model`,
+    /// `dms_delta_e`, `dms_delta_e_epistatic`, `col_t_jet`) are unread downstream
+    /// (`INV-GEMME-LAZY-GATE-1`).
+    Skip = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<GemmeBuildPolicy>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<GemmeBuildPolicy>>() == 1);
+
+impl GemmeBuildPolicy {
+    /// Returns `true` iff this policy computes and attaches GEMME inside the table builder.
+    #[inline]
+    #[must_use]
+    pub const fn computes_in_builder(self) -> bool {
+        matches!(
+            self,
+            Self::FromFlatMsaAlignedDomain | Self::FromFlatMsaFullQuery
+        )
+    }
+
+    /// Returns the [`pvault_core::epistasis::GemmeDistanceScope`] when [`Self::computes_in_builder`]
+    /// holds, or `None` for [`Self::DeferredToCaller`] / [`Self::Skip`].
+    #[inline]
+    #[must_use]
+    pub const fn distance_scope(self) -> Option<pvault_core::epistasis::GemmeDistanceScope> {
+        match self {
+            Self::FromFlatMsaAlignedDomain => {
+                Some(pvault_core::epistasis::GemmeDistanceScope::AlignedDomainColumns)
+            }
+            Self::FromFlatMsaFullQuery => {
+                Some(pvault_core::epistasis::GemmeDistanceScope::FullQuery)
+            }
+            Self::DeferredToCaller | Self::Skip => None,
+        }
+    }
+
+    /// Returns `true` iff a table built under `self` satisfies a downstream request for `required`
+    /// (`Skip` is satisfied by any built table; all other policies require exact match).
+    #[inline]
+    #[must_use]
+    pub const fn satisfies(self, required: Self) -> bool {
+        matches!(required, Self::Skip) || (self as u8) == (required as u8)
+    }
+
+    /// Returns the lattice join over audit GEMME policies treating [`Self::Skip`] as bottom.
+    #[inline]
+    #[must_use]
+    pub const fn join_audit_policy(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Skip, x) | (x, Self::Skip) => x,
+            (Self::FromFlatMsaAlignedDomain, _) | (_, Self::FromFlatMsaAlignedDomain) => {
+                Self::FromFlatMsaAlignedDomain
+            }
+            (Self::FromFlatMsaFullQuery, _) | (_, Self::FromFlatMsaFullQuery) => {
+                Self::FromFlatMsaFullQuery
+            }
+            (Self::DeferredToCaller, Self::DeferredToCaller) => Self::DeferredToCaller,
+        }
+    }
+}
 
 #[derive(Copy, Clone)]
 struct PooledFinalizeSpec<'a> {
@@ -2275,7 +2339,7 @@ fn apply_pooled_gemme_policy(
             n_rows,
             pvault_core::epistasis::GemmeDistanceScope::FullQuery,
         ),
-        GemmeBuildPolicy::DeferredToCaller => hoisted,
+        GemmeBuildPolicy::DeferredToCaller | GemmeBuildPolicy::Skip => hoisted,
     }
 }
 
@@ -2416,6 +2480,7 @@ fn collect_env_vault_plans<S: VaultStorage>(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
+        gemme_policy: params.gemme_policy,
         pass2_policy: params.pass2_policy,
         excised_host_policy: params.excised_host_policy,
         precomputed_primary_hits: None,
@@ -3060,7 +3125,7 @@ impl StagedSequencePool<'_> {
             apc_init: self.params.apc_init,
             potts_column_scope: self.params.potts_column_scope,
             potts_policy: self.params.potts_policy,
-            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+            gemme_policy: self.params.gemme_policy,
         });
 
         Some(PooledEpistasisResult {
@@ -3740,7 +3805,7 @@ pub fn build_subfamily_weighted_cluster_epistasis_table<S: VaultStorage>(
         apc_init: params.apc_init,
         potts_column_scope: params.potts_column_scope,
         potts_policy: params.potts_policy,
-        gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        gemme_policy: params.gemme_policy,
     });
 
     Ok(Some(PooledEpistasisResult {
@@ -6059,6 +6124,111 @@ mod tests {
             },
         )?;
         assert_eq!(long_p1.is_some(), long_full.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_gemme_policy_skip_preserves_clade_profile_epistasis_and_lattice_laws()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Lattice laws on GemmeBuildPolicy
+        let all = [
+            GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+            GemmeBuildPolicy::FromFlatMsaFullQuery,
+            GemmeBuildPolicy::DeferredToCaller,
+            GemmeBuildPolicy::Skip,
+        ];
+        for p in all {
+            assert!(p.satisfies(GemmeBuildPolicy::Skip));
+            assert!(p.satisfies(p));
+            assert_eq!(GemmeBuildPolicy::Skip.join_audit_policy(p), p);
+            assert_eq!(p.join_audit_policy(GemmeBuildPolicy::Skip), p);
+            assert_eq!(p.join_audit_policy(p), p);
+        }
+        assert!(!GemmeBuildPolicy::Skip.satisfies(GemmeBuildPolicy::FromFlatMsaAlignedDomain));
+        assert!(!GemmeBuildPolicy::Skip.computes_in_builder());
+        assert!(GemmeBuildPolicy::FromFlatMsaAlignedDomain.computes_in_builder());
+        assert!(GemmeBuildPolicy::FromFlatMsaFullQuery.computes_in_builder());
+
+        let base = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID PoolGemme0\n");
+        let _ = writeln!(sto, "P0_0 {base}");
+        for i in 1..24usize {
+            let _ = writeln!(sto, "P0_{i} {}", mutate_pattern(base, 5 + (i % 7), i));
+        }
+        sto.push_str("//\n");
+        for h in 0..3usize {
+            let cent = mutate_pattern(base, 4 + h, h + 3);
+            let _ = writeln!(
+                sto,
+                "# STOCKHOLM 1.0\n#=GF ID PoolGemmeHom_{h}\nH{h}_0 {cent}"
+            );
+            for m in 1..12usize {
+                let _ = writeln!(
+                    sto,
+                    "H{h}_{m} {}",
+                    mutate_pattern(&cent, 6 + (m % 5), m + h * 7)
+                );
+            }
+            sto.push_str("//\n");
+        }
+        let tmp = tempfile::tempdir()?;
+        let reader = open_temp_sto_vault(tmp.path(), "pool_gemme_skip.pvault", &sto)?;
+        let anchor = residues_from_str(base);
+
+        let full = build_pooled_epistasis_table(
+            &reader,
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("full pooled");
+        let skipped = build_pooled_epistasis_table(
+            &reader,
+            &anchor,
+            &PooledEpistasisParams {
+                primary_cluster_id: Some(ClusterId::ZERO),
+                gemme_policy: GemmeBuildPolicy::Skip,
+                ..PooledEpistasisParams::default()
+            },
+        )?
+        .expect("skipped pooled");
+
+        assert_eq!(
+            full.hoisted.fitness_model(),
+            pvault_core::epistasis::EpistaticFitnessModel::GemmeTraceAndMinDist
+        );
+        assert_eq!(
+            skipped.hoisted.fitness_model(),
+            pvault_core::epistasis::EpistaticFitnessModel::IndependentDirichlet
+        );
+        assert!(skipped.hoisted.dms_delta_e_epistatic().is_empty());
+        assert_eq!(skipped.hoisted.column_t_jet(0), None);
+        assert_eq!(
+            skipped.clade_profile.neff.to_bits(),
+            full.clade_profile.neff.to_bits()
+        );
+        assert_eq!(skipped.clade_profile.columns, full.clade_profile.columns);
+        assert_eq!(skipped.hoisted.sampled_rows, full.hoisted.sampled_rows);
+        assert_eq!(
+            skipped.hoisted.column_residue_masks(),
+            full.hoisted.column_residue_masks()
+        );
+        assert_eq!(
+            skipped.hoisted.column_insertion_counts(),
+            full.hoisted.column_insertion_counts()
+        );
+        assert_eq!(
+            skipped.hoisted.epistasis_report,
+            full.hoisted.epistasis_report
+        );
+        assert_eq!(skipped.hoisted.potts_regime(), full.hoisted.potts_regime());
+        assert_eq!(
+            skipped.hoisted.top_potts_direct_couplings(5, 16),
+            full.hoisted.top_potts_direct_couplings(5, 16)
+        );
         Ok(())
     }
 }

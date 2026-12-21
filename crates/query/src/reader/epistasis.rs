@@ -8,6 +8,7 @@ use crate::reader::VaultReader;
 use crate::reader::conservation::{
     CladeConservationProfile, ColumnConservationStats, finalize_column_stats_from_counts,
 };
+use crate::reader::epistasis_pool::GemmeBuildPolicy;
 use core::ops::ControlFlow;
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, DeltaOpVisitor, MemberFrameView,
@@ -163,6 +164,49 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
         potts_scope: PottsColumnScope,
         potts_policy: pvault_core::epistasis::PottsSolvePolicy,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+
+    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] with cohesive
+    /// [`HoistedTableBuildPolicies`] (`INV-PLMDCA-LAZY-GATE-1`, `INV-GEMME-LAZY-GATE-1`).
+    fn build_hoisted_epistasis_table_with_policies(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+        policies: HoistedTableBuildPolicies,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+}
+
+/// Cohesive Potts and GEMME build policies for
+/// [`VaultEpistasisExt::build_hoisted_epistasis_table_with_policies`]
+/// (`INV-PLMDCA-LAZY-GATE-1`, `INV-GEMME-LAZY-GATE-1`, `INV-GEMME-ZERO-ALLOC-FLAT-MSA-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HoistedTableBuildPolicies {
+    pub potts_scope: PottsColumnScope,
+    pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    pub gemme_policy: GemmeBuildPolicy,
+}
+
+impl Default for HoistedTableBuildPolicies {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            potts_scope: PottsColumnScope::FullOccupancyFiltered,
+            potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
+            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+        }
+    }
+}
+
+impl HoistedTableBuildPolicies {
+    /// Returns `true` iff either GEMME or Potts requires the sampled row-major `flat_msa` buffer
+    /// (`INV-GEMME-ZERO-ALLOC-FLAT-MSA-3`).
+    #[inline]
+    #[must_use]
+    pub const fn needs_flat_msa(self) -> bool {
+        self.gemme_policy.computes_in_builder()
+            || matches!(
+                self.potts_policy,
+                pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly
+            )
+    }
 }
 
 /// Cohesive build specification for [`VaultEpistasisExt::build_hoisted_epistasis_table_with_spec`].
@@ -314,12 +358,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         &self,
         spec: HoistedTableBuildSpec<'_>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(
-            self,
-            spec,
-            PottsColumnScope::FullOccupancyFiltered,
-            pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
-        )
+        build_hoisted_epistasis_table_inner(self, spec, HoistedTableBuildPolicies::default())
     }
 
     fn build_hoisted_epistasis_table_with_potts_policy(
@@ -328,7 +367,23 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         potts_scope: PottsColumnScope,
         potts_policy: pvault_core::epistasis::PottsSolvePolicy,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        build_hoisted_epistasis_table_inner(self, spec, potts_scope, potts_policy)
+        build_hoisted_epistasis_table_inner(
+            self,
+            spec,
+            HoistedTableBuildPolicies {
+                potts_scope,
+                potts_policy,
+                gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+            },
+        )
+    }
+
+    fn build_hoisted_epistasis_table_with_policies(
+        &self,
+        spec: HoistedTableBuildSpec<'_>,
+        policies: HoistedTableBuildPolicies,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
+        build_hoisted_epistasis_table_inner(self, spec, policies)
     }
 }
 
@@ -339,8 +394,7 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
 fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     reader: &VaultReader<S>,
     spec: HoistedTableBuildSpec<'_>,
-    potts_scope: PottsColumnScope,
-    potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    policies: HoistedTableBuildPolicies,
 ) -> anyhow::Result<HoistedClusterEpistasisTable> {
     let profile = reader.unpack_centroid_profile(spec.cluster_id)?;
     let c_len = profile.residues.len();
@@ -363,16 +417,18 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
         .map(|c| c.dominant_residue)
         .collect();
 
+    let slice_spec = SampledClusterSliceSpec {
+        cluster_id: spec.cluster_id,
+        profile: &profile,
+        filtered_seqs: spec.filtered_seqs,
+        pinned_seq_id: spec.pinned_seq_id,
+        effective_neff: spec.clade_profile.neff,
+    };
     let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
     let mut pop = populate_sampled_column_bitmasks(
         reader,
-        &SampledClusterSliceSpec {
-            cluster_id: spec.cluster_id,
-            profile: &profile,
-            filtered_seqs: spec.filtered_seqs,
-            pinned_seq_id: spec.pinned_seq_id,
-            effective_neff: spec.clade_profile.neff,
-        },
+        &slice_spec,
+        policies.needs_flat_msa(),
         &mut col_residue_masks,
     );
 
@@ -402,23 +458,17 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
     )
     .with_column_insertion_counts(core::mem::take(&mut pop.col_ins_counts));
 
-    let table = attach_cluster_gemme(
-        table,
-        reader,
-        &SampledClusterSliceSpec {
-            cluster_id: spec.cluster_id,
-            profile: &profile,
-            filtered_seqs: spec.filtered_seqs,
-            pinned_seq_id: spec.pinned_seq_id,
-            effective_neff: spec.clade_profile.neff,
-        },
-        &pop,
-    );
+    let table = match policies.gemme_policy.distance_scope() {
+        Some(distance_scope) => {
+            attach_cluster_gemme(table, reader, &slice_spec, &pop, distance_scope)
+        }
+        None => table,
+    };
     let table = if pop.flat_msa.is_empty() || spec.clade_profile.neff < MIN_EPISTASIS_PAIRWISE_NEFF
     {
         table
     } else {
-        match potts_policy {
+        match policies.potts_policy {
             pvault_core::epistasis::PottsSolvePolicy::Skip => table,
             pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly => table
                 .with_potts_from_flat_msa(
@@ -426,7 +476,7 @@ fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
                     pop.sampled_rows,
                     spec.top_k,
                     PottsSolverConfig {
-                        column_scope: potts_scope,
+                        column_scope: policies.potts_scope,
                         ..PottsSolverConfig::default()
                     },
                 ),
@@ -465,6 +515,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
     reader: &VaultReader<S>,
     slice: &SampledClusterSliceSpec<'_>,
     pop: &SampledBitmaskPopulation,
+    distance_scope: GemmeDistanceScope,
 ) -> HoistedClusterEpistasisTable {
     if pop.flat_msa.is_empty() {
         return table;
@@ -481,7 +532,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
             &pop.flat_msa,
             pop.sampled_rows,
             table.effective_neff,
-            GemmeDistanceScope::AlignedDomainColumns,
+            distance_scope,
             self_policy,
         ) else {
             return table;
@@ -500,7 +551,7 @@ fn attach_cluster_gemme<S: VaultStorage>(
         &pop.flat_msa,
         pop.sampled_rows,
         table.effective_neff,
-        GemmeDistanceScope::AlignedDomainColumns,
+        distance_scope,
         GemmeSelfCopyPolicy::AlreadyExcludedByCaller,
     ) else {
         return table;
@@ -890,6 +941,7 @@ fn should_capture_sampled_flat_msa(c_len: usize, effective_neff: f32, sampled_le
 fn populate_sampled_column_bitmasks<S: VaultStorage>(
     reader: &VaultReader<S>,
     slice: &SampledClusterSliceSpec<'_>,
+    needs_flat_msa: bool,
     col_residue_masks: &mut [[SampledRowBitmask; 21]],
 ) -> SampledBitmaskPopulation {
     let (cluster_id, profile) = (slice.cluster_id, slice.profile);
@@ -918,8 +970,8 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
         slice.filtered_seqs,
         slice.pinned_seq_id,
     );
-    let capture_flat_msa =
-        should_capture_sampled_flat_msa(c_len, slice.effective_neff, sampled_ids.len());
+    let capture_flat_msa = needs_flat_msa
+        && should_capture_sampled_flat_msa(c_len, slice.effective_neff, sampled_ids.len());
     let mut flat_msa = Vec::with_capacity(if capture_flat_msa {
         sampled_ids.len().min(MAX_EPISTASIS_SAMPLED_ROWS) * c_len
     } else {
@@ -2034,5 +2086,91 @@ mod tests {
         let oob = SeqId::new(start + 9_999).expect("oob");
         let (oob_ids, _) = sample_strided_cluster_seq_ids(range, None, Some(oob));
         assert!(oob_ids.binary_search(&oob.get()).is_err());
+    }
+
+    #[test]
+    fn gemme_build_policy_skip_preserves_bit_identical_non_gemme_table_fields() -> anyhow::Result<()>
+    {
+        let mut sto =
+            String::from("# STOCKHOLM 1.0\n#=GF ID GemmeSkipCluster\n#=GF AC PF90399.1\n");
+        let base = *b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let alphabet = *b"ACDEFGHIKLMNPQRSTVWY";
+        let _ = writeln!(sto, "WT {}", std::str::from_utf8(&base)?);
+        for i in 1..64usize {
+            let mut row = base;
+            for m in 0..(2 + (i % 6)) {
+                let pos = (i * 5 + m * 7) % base.len();
+                row[pos] = alphabet[(i * 11 + m * 3) % 20];
+            }
+            let _ = writeln!(sto, "M{i:03} {}", std::str::from_utf8(&row)?);
+        }
+        sto.push_str("//\n");
+        let tmp = tempfile::tempdir()?;
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let path = tmp.path().join("gemme_skip.pvault");
+        writer.finish(&path)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+        let cid = ClusterId::ZERO;
+        let clade = reader.compute_filtered_column_profile(cid, None)?;
+
+        for potts_policy in [PottsSolvePolicy::Skip, PottsSolvePolicy::ContactMfDcaOnly] {
+            let mk_spec = || HoistedTableBuildSpec {
+                cluster_id: cid,
+                clade_profile: &clade,
+                filtered_seqs: None,
+                pinned_seq_id: None,
+                epistasis_report: None,
+                max_active_cols: 32,
+                top_k: 16,
+                apc_init: ApcMiInitMode::ComputeIfDeep,
+            };
+            let full = reader.build_hoisted_epistasis_table_with_policies(
+                mk_spec(),
+                HoistedTableBuildPolicies {
+                    potts_scope: PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy,
+                    gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
+                },
+            )?;
+            let skipped = reader.build_hoisted_epistasis_table_with_policies(
+                mk_spec(),
+                HoistedTableBuildPolicies {
+                    potts_scope: PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy,
+                    gemme_policy: GemmeBuildPolicy::Skip,
+                },
+            )?;
+            assert_eq!(
+                full.fitness_model(),
+                EpistaticFitnessModel::GemmeTraceAndMinDist
+            );
+            assert_eq!(
+                skipped.fitness_model(),
+                EpistaticFitnessModel::IndependentDirichlet
+            );
+            assert!(skipped.dms_delta_e_epistatic().is_empty());
+            assert_eq!(skipped.column_t_jet(0), None);
+            assert_eq!(skipped.sampled_rows, full.sampled_rows);
+            assert_eq!(
+                skipped.effective_neff.to_bits(),
+                full.effective_neff.to_bits()
+            );
+            assert_eq!(skipped.centroid_residues, full.centroid_residues);
+            assert_eq!(skipped.column_residue_masks(), full.column_residue_masks());
+            assert_eq!(
+                skipped.column_insertion_counts(),
+                full.column_insertion_counts()
+            );
+            assert_eq!(skipped.ultraconserved_flags, full.ultraconserved_flags);
+            assert_eq!(skipped.dominant_residues, full.dominant_residues);
+            assert_eq!(skipped.epistasis_report, full.epistasis_report);
+            assert_eq!(skipped.potts_regime(), full.potts_regime());
+            assert_eq!(
+                skipped.top_potts_direct_couplings(5, 16),
+                full.top_potts_direct_couplings(5, 16)
+            );
+        }
+        Ok(())
     }
 }

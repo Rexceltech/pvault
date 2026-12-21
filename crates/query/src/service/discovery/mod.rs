@@ -27,12 +27,13 @@ use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
-    EpistasisGatingMode, EpistasisPoolPass2Policy, HoistedColumn3dContacts, HomologSearchParams,
-    LookupQuery, POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams,
-    PrecomputedPrimarySearchHits, PrositeScanMode, ProteinDomainArchitecture,
-    Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput, TreeAlgorithm,
-    TreeBuildQuery, TreeLeafLimit, TreeNodeId, VaultConservationExt, VaultEpistasisExt,
-    VaultLookupExt, VaultSearchExt, VaultTreeExt, stage_pooled_sequence_msa_with_env_vaults,
+    EpistasisGatingMode, EpistasisPoolPass2Policy, GemmeBuildPolicy, HoistedColumn3dContacts,
+    HoistedTableBuildPolicies, HomologSearchParams, LookupQuery,
+    POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD, PooledEpistasisParams, PrecomputedPrimarySearchHits,
+    PrositeScanMode, ProteinDomainArchitecture, Query3dEvidenceSource, StructuralMsaAugConfig,
+    StructuralMsaAugInput, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
+    VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    stage_pooled_sequence_msa_with_env_vaults,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
@@ -88,6 +89,7 @@ pub struct HoistedEpistasisBuildOptions<'a> {
     pub top_k: usize,
     pub precomputed_3d: Option<&'a PrecomputedCluster3d>,
     pub potts_policy: pvault_core::epistasis::PottsSolvePolicy,
+    pub gemme_policy: GemmeBuildPolicy,
     pub pass2_policy: EpistasisPoolPass2Policy,
     /// Optional request-scoped Stage-1 primary-vault Pass-1 hits verified before pooling reuse
     /// (`INV-LANE7-STAGE1-REUSE-1`). Defaults to `None` (fresh search).
@@ -104,6 +106,7 @@ impl Default for HoistedEpistasisBuildOptions<'_> {
             top_k: 16,
             precomputed_3d: None,
             potts_policy: pvault_core::epistasis::PottsSolvePolicy::ContactMfDcaOnly,
+            gemme_policy: GemmeBuildPolicy::FromFlatMsaAlignedDomain,
             pass2_policy: EpistasisPoolPass2Policy::FullAdaptive,
             precomputed_primary_hits: None,
         }
@@ -1476,6 +1479,7 @@ impl<S: VaultStorage> VaultService<S> {
                 top_k: candidate_top_k,
                 apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
                 potts_policy: options.potts_policy,
+                gemme_policy: options.gemme_policy,
                 pass2_policy: options.pass2_policy,
                 precomputed_primary_hits: options.precomputed_primary_hits,
                 ..PooledEpistasisParams::default()
@@ -1512,22 +1516,23 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let mut hoisted = match hoisted_opt {
             Some(h) => h,
-            None => self
-                .reader
-                .build_hoisted_epistasis_table_with_potts_policy(
-                    crate::reader::HoistedTableBuildSpec {
-                        cluster_id,
-                        clade_profile: &clade,
-                        filtered_seqs: options.filtered_seqs,
-                        pinned_seq_id: options.pinned_seq_id,
-                        epistasis_report: None,
-                        max_active_cols: options.max_active_cols,
-                        top_k: candidate_top_k,
-                        apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
-                    },
-                    pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
-                    options.potts_policy,
-                )?,
+            None => self.reader.build_hoisted_epistasis_table_with_policies(
+                crate::reader::HoistedTableBuildSpec {
+                    cluster_id,
+                    clade_profile: &clade,
+                    filtered_seqs: options.filtered_seqs,
+                    pinned_seq_id: options.pinned_seq_id,
+                    epistasis_report: None,
+                    max_active_cols: options.max_active_cols,
+                    top_k: candidate_top_k,
+                    apc_init: pvault_core::epistasis::ApcMiInitMode::DeferUntilGatingResolved,
+                },
+                HoistedTableBuildPolicies {
+                    potts_scope: pvault_core::epistasis::PottsColumnScope::FullOccupancyFiltered,
+                    potts_policy: options.potts_policy,
+                    gemme_policy: options.gemme_policy,
+                },
+            )?,
         };
 
         self.finalize_hoisted_3d_gating_and_apc(

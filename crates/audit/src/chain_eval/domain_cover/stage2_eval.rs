@@ -46,8 +46,8 @@ use pvault_query::reader::{
     CladeConservationProfile, HoistedClusterEpistasisTable, PrecomputedPrimarySearchHits,
     VaultIdentityFingerprint, VaultViewportExt,
 };
-use pvault_query::service::EpistasisPoolPass2Policy;
 use pvault_query::service::discovery::{HoistedEpistasisBuildOptions, PrecomputedCluster3d};
+use pvault_query::service::{EpistasisPoolPass2Policy, GemmeBuildPolicy};
 use pvault_storage::backend::VaultStorage;
 
 /// Applies the uniform `DeepCladeEvidence` gate (`INV-W4A-7`) and projects `top_couplings` onto
@@ -73,6 +73,87 @@ fn target_core_bounds_0based(target_core: Option<TargetCoreView<'_>>) -> Option<
     let view = target_core?;
     let (s0, e0) = view.bounds_0based();
     (e0 > s0).then_some((s0, e0))
+}
+
+/// Closed 1-byte role indicating whether a hoisted epistasis table can be handed off as
+/// `primary_hoisted` to Stage-4 batch construct ranking / windowed DMS (`INV-GEMME-LAZY-GATE-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum HoistedStage4HandoffRole {
+    /// Chain `0` primary domain: may be retained as `primary_hoisted` for Stage-4 batch/DMS.
+    PrimaryStage4Eligible = 1,
+    /// Non-primary chain (`idx > 0`) or non-primary multi-domain segment: dropped before Stage 4.
+    Stage2Only = 2,
+}
+
+impl HoistedStage4HandoffRole {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_positions(is_primary_chain: bool, is_primary_domain: bool) -> Self {
+        if is_primary_chain && is_primary_domain {
+            Self::PrimaryStage4Eligible
+        } else {
+            Self::Stage2Only
+        }
+    }
+}
+
+/// Resolves the [`GemmeBuildPolicy`] for a Construct Audit hoisted table (`INV-GEMME-LAZY-GATE-1`).
+///
+/// Computes canonical GEMME (`FromFlatMsaAlignedDomain`) whenever GEMME-mutated fields
+/// (`fitness_model`, `dms_delta_e`, `dms_delta_e_epistatic`, `col_t_jet`) can possibly be read
+/// downstream (Stage-2 anchored fitness evaluation or Stage-4 primary batch/DMS fallback); skips
+/// GEMME (`GemmeBuildPolicy::Skip`) strictly when provably unread for 100% bit-identical outputs.
+#[inline]
+#[must_use]
+pub(crate) const fn initial_gemme_build_policy(
+    query: &ConstructAuditQuery<'_>,
+    explicit_parent: Option<&ResolvedParentChain>,
+    stage4_role: HoistedStage4HandoffRole,
+) -> GemmeBuildPolicy {
+    let stage2_fitness_enabled = explicit_parent.is_some() || query.cluster_selector.is_some();
+    let stage4_batch_or_dms_eligible =
+        matches!(stage4_role, HoistedStage4HandoffRole::PrimaryStage4Eligible)
+            && (query.batch_construct_seqs.is_some() || query.dms_span.is_some());
+    if stage2_fitness_enabled || stage4_batch_or_dms_eligible {
+        GemmeBuildPolicy::FromFlatMsaAlignedDomain
+    } else {
+        GemmeBuildPolicy::Skip
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_FULL_GEMME_FOR_PARITY_TEST: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Test-only scoped helper forcing [`GemmeBuildPolicy::FromFlatMsaAlignedDomain`] across all
+/// Construct Audit Stage-2 hoisted table builds to verify exact byte-for-byte JSON parity against
+/// [`GemmeBuildPolicy::Skip`] (`INV-GEMME-BIT-IDENTICAL-AUDIT-2`).
+#[cfg(test)]
+pub(crate) fn with_forced_full_gemme<T>(f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORCE_FULL_GEMME_FOR_PARITY_TEST.with(|flag| flag.replace(true));
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+#[inline]
+fn resolve_audit_gemme_build_policy(
+    query: &ConstructAuditQuery<'_>,
+    explicit_parent: Option<&ResolvedParentChain>,
+    stage4_role: HoistedStage4HandoffRole,
+) -> GemmeBuildPolicy {
+    #[cfg(test)]
+    if FORCE_FULL_GEMME_FOR_PARITY_TEST.with(core::cell::Cell::get) {
+        return GemmeBuildPolicy::FromFlatMsaAlignedDomain;
+    }
+    initial_gemme_build_policy(query, explicit_parent, stage4_role)
 }
 
 /// Resolves the [`PottsSolvePolicy`] for a chain or domain (`INV-PLMDCA-LAZY-GATE-1`).
@@ -170,6 +251,7 @@ pub(crate) struct SegmentPass2PolicyCtx<'a> {
     pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
     pub(crate) mature_bounds: Option<(usize, usize)>,
     pub(crate) stage1_topology_spans: Option<&'a [TopologySpanDto]>,
+    pub(crate) is_primary_chain: bool,
 }
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a multi-domain cover segment, reusing Stage 1
@@ -216,19 +298,21 @@ pub(crate) fn resolve_segment_pool_pass2_policy(
     }
 }
 
-/// Pre-reduced per-`ClusterId` 3-field build supremum across all non-empty segments of a chain
-/// (`INV-POOL-PASS2-PRE-REDUCE-5`).
+/// Pre-reduced per-`ClusterId` 4-field build supremum across all non-empty segments of a chain
+/// (`INV-POOL-PASS2-PRE-REDUCE-5`, `INV-GEMME-LATTICE-PRE-REDUCE-4`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreReducedClusterBuildPlan {
     pub(crate) cluster_id: ClusterId,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) gemme_policy: GemmeBuildPolicy,
     pub(crate) use_primary_3d: bool,
 }
 
-/// Pre-reduces the exact per-`ClusterId` 3-field lattice supremum (`max(pass2_policy)`,
-/// `max(potts_policy)`, `any(use_primary_3d)`) across all non-empty `segments` in a single
-/// $O(K)$ pass (`K <= 8`) strictly before Phase A violation collection (`INV-POOL-PASS2-PRE-REDUCE-5`).
+/// Pre-reduces the exact per-`ClusterId` 4-field lattice supremum (`max(pass2_policy)`,
+/// `max(potts_policy)`, `join(gemme_policy)`, `any(use_primary_3d)`) across all non-empty
+/// `segments` in a single $O(K)$ pass (`K <= 8`) strictly before Phase A violation collection
+/// (`INV-POOL-PASS2-PRE-REDUCE-5`, `INV-GEMME-LATTICE-PRE-REDUCE-4`).
 pub(crate) fn pre_reduce_multidomain_cluster_plans(
     ctx: &SegmentPass2PolicyCtx<'_>,
     has_primary_3d: bool,
@@ -247,6 +331,11 @@ pub(crate) fn pre_reduce_multidomain_cluster_plans(
             &mut lazy_topo_spans,
         );
         let potts_policy = initial_potts_solve_policy(ctx.query, seg.is_primary);
+        let gemme_policy = resolve_audit_gemme_build_policy(
+            ctx.query,
+            ctx.explicit_parent,
+            HoistedStage4HandoffRole::from_positions(ctx.is_primary_chain, seg.is_primary),
+        );
         let use_primary_3d = seg.is_primary && has_primary_3d;
         if let Some(existing) = plans
             .iter_mut()
@@ -254,12 +343,14 @@ pub(crate) fn pre_reduce_multidomain_cluster_plans(
         {
             existing.pass2_policy = existing.pass2_policy.join(pass2_policy);
             existing.potts_policy = existing.potts_policy.join(potts_policy);
+            existing.gemme_policy = existing.gemme_policy.join_audit_policy(gemme_policy);
             existing.use_primary_3d |= use_primary_3d;
         } else {
             plans.push(PreReducedClusterBuildPlan {
                 cluster_id: seg.hit.cluster_id,
                 pass2_policy,
                 potts_policy,
+                gemme_policy,
                 use_primary_3d,
             });
         }
@@ -1745,6 +1836,7 @@ pub(crate) struct CachedDomainTableEntry {
     pub(crate) hoisted: HoistedClusterEpistasisTable,
     pub(crate) use_primary_3d: bool,
     pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) gemme_policy: GemmeBuildPolicy,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) pinned_seq_id: Option<SeqId>,
 }
@@ -1756,6 +1848,7 @@ pub(crate) struct DomainTableCacheRequest<'a> {
     pub(crate) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
     pub(crate) use_primary_3d: bool,
     pub(crate) potts_policy: PottsSolvePolicy,
+    pub(crate) gemme_policy: GemmeBuildPolicy,
     pub(crate) pass2_policy: EpistasisPoolPass2Policy,
     pub(crate) pinned_seq_id: Option<SeqId>,
     pub(crate) precomputed_primary_hits: Option<PrecomputedPrimarySearchHits<'a>>,
@@ -1982,6 +2075,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     input.search_cargo_residues,
                 ),
                 potts_policy: initial_potts_solve_policy(query, seg.is_primary),
+                gemme_policy: resolve_audit_gemme_build_policy(
+                    query,
+                    input.explicit_parent,
+                    HoistedStage4HandoffRole::from_positions(input.idx == 0, seg.is_primary),
+                ),
                 use_primary_3d: seg.is_primary && pre_resolved_3d.is_some(),
             });
         let pinned_seq_id = seg
@@ -1994,6 +2092,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             pre_resolved_3d,
             use_primary_3d: plan.use_primary_3d,
             potts_policy: plan.potts_policy,
+            gemme_policy: plan.gemme_policy,
             pass2_policy: plan.pass2_policy,
             pinned_seq_id,
             precomputed_primary_hits: seg.is_primary.then_some(precomputed_primary_hits).flatten(),
@@ -2027,6 +2126,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 explicit_parent: input.explicit_parent,
                 mature_bounds: ctx.mature_bounds,
                 stage1_topology_spans: Some(&ctx.stage1.topology_spans),
+                is_primary_chain: input.idx == 0,
             },
             pre_resolved_3d.is_some(),
             segments,
@@ -2286,13 +2386,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let existing_pos = table_cache
             .iter()
             .position(|e| e.cluster_id == req.cluster_id);
-        let (target_pass2, target_potts, target_use_3d, target_pin) =
+        let (target_pass2, target_potts, target_gemme, target_use_3d, target_pin) =
             if let Some(pos) = existing_pos {
                 let entry = &table_cache[pos];
                 let pin_satisfied =
                     req.pinned_seq_id.is_none() || entry.pinned_seq_id == req.pinned_seq_id;
                 if entry.pass2_policy.satisfies(req.pass2_policy)
                     && entry.potts_policy.satisfies(req.potts_policy)
+                    && entry.gemme_policy.satisfies(req.gemme_policy)
                     && (!req_use_primary_3d || entry.use_primary_3d)
                     && pin_satisfied
                 {
@@ -2301,6 +2402,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 (
                     entry.pass2_policy.join(req.pass2_policy),
                     entry.potts_policy.join(req.potts_policy),
+                    entry.gemme_policy.join_audit_policy(req.gemme_policy),
                     entry.use_primary_3d || req_use_primary_3d,
                     req.pinned_seq_id.or(entry.pinned_seq_id),
                 )
@@ -2308,6 +2410,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 (
                     req.pass2_policy,
                     req.potts_policy,
+                    req.gemme_policy,
                     req_use_primary_3d,
                     req.pinned_seq_id,
                 )
@@ -2323,6 +2426,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     top_k: req.query.top_k.clamp(1, 32),
                     precomputed_3d: effective_p3d,
                     potts_policy: target_potts,
+                    gemme_policy: target_gemme,
                     pass2_policy: target_pass2,
                     precomputed_primary_hits: req.precomputed_primary_hits,
                 },
@@ -2334,6 +2438,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             hoisted: h,
             use_primary_3d: effective_p3d.is_some(),
             potts_policy: target_potts,
+            gemme_policy: target_gemme,
             pass2_policy: target_pass2,
             pinned_seq_id: target_pin,
         };
@@ -2901,6 +3006,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 top_k: query.top_k.clamp(1, 32),
                 precomputed_3d: ctx.fitness_3d_opt(),
                 potts_policy: initial_potts_solve_policy(query, true),
+                gemme_policy: resolve_audit_gemme_build_policy(
+                    query,
+                    input.explicit_parent,
+                    HoistedStage4HandoffRole::from_positions(input.idx == 0, true),
+                ),
                 pass2_policy: initial_primary_pool_pass2_policy(
                     query,
                     input.explicit_parent,

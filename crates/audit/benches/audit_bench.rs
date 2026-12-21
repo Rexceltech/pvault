@@ -265,8 +265,29 @@ struct U30AuditFixture {
     svc: VaultService<LocalMmapStorage>,
     short_monomer_fasta: String,
     cah2_p00918_fasta: Option<String>,
+    cah2_p00918_mutated_fasta: Option<String>,
     fab_1n8z_fasta: Option<String>,
     hb_a2b2_fasta: Option<String>,
+}
+
+/// Deterministically introduces 3 non-wild-type point substitutions at well-structured interior
+/// quartile offsets (`len/4`, `len/2`, `3*len/4`) so `cah2_p00918_parent_mutated` exercises live
+/// `PVVEP08` neural inference without hardcoding a magic sequence (`INV-BENCH-LIVE-VEP-5`).
+fn build_mutated_cah2_fasta(wt_fasta: &str) -> Option<String> {
+    let mut seq: Vec<u8> = wt_fasta
+        .lines()
+        .filter(|line| !line.starts_with('>'))
+        .flat_map(|line| line.trim().bytes())
+        .collect();
+    let len = seq.len();
+    if len < 100 {
+        return None;
+    }
+    for idx in [len / 4, len / 2, (3 * len) / 4] {
+        seq[idx] = if seq[idx] == b'A' { b'V' } else { b'A' };
+    }
+    let mutated_ascii = std::str::from_utf8(&seq).ok()?;
+    Some(format!(">CAH2_P00918_mut3\n{mutated_ascii}\n"))
 }
 
 fn u30_fixture() -> &'static U30AuditFixture {
@@ -344,10 +365,14 @@ fn u30_fixture() -> &'static U30AuditFixture {
         let _ = svc
             .audit_construct(&warm_q)
             .expect("warm u30 audit_construct");
+        let cah2_p00918_mutated_fasta = cah2_p00918_fasta
+            .as_deref()
+            .and_then(build_mutated_cah2_fasta);
         U30AuditFixture {
             svc,
             short_monomer_fasta,
             cah2_p00918_fasta,
+            cah2_p00918_mutated_fasta,
             fab_1n8z_fasta,
             hb_a2b2_fasta,
         }
@@ -452,6 +477,71 @@ fn bench_sprot_multimer_audit(c: &mut Criterion, data: &Path) {
     grp.finish();
 }
 
+fn bench_u30_monomer_audit(c: &mut Criterion, cah2_fasta: &str) {
+    let mut mono_grp = c.benchmark_group("u30_monomer_audit");
+    mono_grp
+        .sample_size(10)
+        .warm_up_time(Duration::from_secs(2))
+        .measurement_time(Duration::from_secs(8));
+    mono_grp.bench_function("cah2_p00918_default", |b| {
+        let fx = u30_fixture();
+        let q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
+        run_query_iter(b, &fx.svc, &q);
+    });
+    mono_grp.bench_function("cah2_p00918_parent", |b| {
+        let fx = u30_fixture();
+        let mut q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
+        q.parent = Some("P00918");
+        run_query_iter(b, &fx.svc, &q);
+    });
+    if let Some(cah2_mut_fasta) = u30_fixture().cah2_p00918_mutated_fasta.as_deref() {
+        mono_grp.bench_function("cah2_p00918_parent_mutated", |b| {
+            let fx = u30_fixture();
+            let mut q = ConstructAuditQuery::new(cah2_mut_fasta).with_vault_name("uniref30_2601");
+            q.parent = Some("P00918");
+            // Verify live PVVEP08 neural inference strictly once outside the measurement loop.
+            let warm = fx
+                .svc
+                .audit_construct(&q)
+                .expect("warm cah2_p00918_parent_mutated audit");
+            assert_eq!(warm.chains.len(), 1, "mutated CAH2 should audit 1 chain");
+            let fit = warm.chains[0]
+                .construct_fitness
+                .as_ref()
+                .expect("cah2_p00918_parent_mutated must populate construct_fitness");
+            assert!(
+                fit.mutated_positions >= 2,
+                "cah2_p00918_parent_mutated must score >= 2 mutations, got {}",
+                fit.mutated_positions
+            );
+            assert!(
+                matches!(
+                    fit.fitness_source,
+                    Some(
+                        pvault_core::epistasis::FitnessSource::PvvepDual3dEvo
+                            | pvault_core::epistasis::FitnessSource::PvvepEvoOnly
+                            | pvault_core::epistasis::FitnessSource::Pvvep3dOnly
+                    )
+                ),
+                "cah2_p00918_parent_mutated must exercise live PVVEP08, got {:?}",
+                fit.fitness_source
+            );
+            b.iter(|| {
+                let rep = fx
+                    .svc
+                    .audit_construct(black_box(&q))
+                    .expect("audit_construct");
+                black_box((
+                    rep.chains.len(),
+                    rep.detected_conflicts + rep.observation_count,
+                    rep.shared_pdb_assemblies.len(),
+                ))
+            });
+        });
+    }
+    mono_grp.finish();
+}
+
 fn bench_u30_audit(c: &mut Criterion, data: &Path) {
     if !data.join("uniref30_2601.pvault").exists() {
         return;
@@ -474,23 +564,7 @@ fn bench_u30_audit(c: &mut Criterion, data: &Path) {
         return;
     }
     if let Some(cah2_fasta) = u30_fixture().cah2_p00918_fasta.as_deref() {
-        let mut mono_grp = c.benchmark_group("u30_monomer_audit");
-        mono_grp
-            .sample_size(10)
-            .warm_up_time(Duration::from_secs(2))
-            .measurement_time(Duration::from_secs(8));
-        mono_grp.bench_function("cah2_p00918_default", |b| {
-            let fx = u30_fixture();
-            let q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
-            run_query_iter(b, &fx.svc, &q);
-        });
-        mono_grp.bench_function("cah2_p00918_parent", |b| {
-            let fx = u30_fixture();
-            let mut q = ConstructAuditQuery::new(cah2_fasta).with_vault_name("uniref30_2601");
-            q.parent = Some("P00918");
-            run_query_iter(b, &fx.svc, &q);
-        });
-        mono_grp.finish();
+        bench_u30_monomer_audit(c, cah2_fasta);
     }
     let mut multimer_grp = c.benchmark_group("u30_multimer_audit");
     multimer_grp
