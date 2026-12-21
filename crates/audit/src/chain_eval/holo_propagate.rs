@@ -2683,6 +2683,18 @@ fn accepted_site_beats(cand: &AcceptedSite, cur: &AcceptedSite) -> bool {
         .is_gt()
 }
 
+/// Returns `true` iff `code` is a Cys-coordinating physiological metal, metallocluster, or
+/// metalloporphyrin (`ZN`, `FE`, `CU`, `MN`, `SF4`/`FES`, `HEM`, etc.) — strictly excluding
+/// alkaline-earth cations (`MG`, `CA`) and non-coordinating organics (`INV-C4`).
+#[inline]
+fn is_cys_shielding_metal_or_cluster(code: CofactorCode) -> bool {
+    code.is_coordinating_metal_or_cluster()
+        && !matches!(
+            pvault_3d::MetalClass::from_code(code),
+            Some(pvault_3d::MetalClass::AlkalineEarthHard)
+        )
+}
+
 fn finalize_accepted_sites(
     sites: &[ResolvedLigandSite<'_>],
     accepted: &[AcceptedSite],
@@ -2714,7 +2726,7 @@ fn finalize_accepted_sites(
             continue;
         }
         let is_vetted_coordinating_metal =
-            acc.tier.is_prosthetic_or_vetted_metal() && acc.code.is_coordinating_metal_or_cluster();
+            acc.tier.is_prosthetic_or_vetted_metal() && is_cys_shielding_metal_or_cluster(acc.code);
         for &pos0 in sites[acc.site_idx].atoms.as_ref() {
             let a_idx = usize::from(pos0);
             if let Some(q_idx) = env.proj.atom_to_construct_usize(a_idx)
@@ -2745,7 +2757,7 @@ fn finalize_accepted_sites(
         if best.tier.is_vetted_holo() {
             out.verified_cofactors.push(code);
         }
-        if best.tier.is_prosthetic_or_vetted_metal() {
+        if best.tier.is_prosthetic_or_vetted_metal() && is_cys_shielding_metal_or_cluster(code) {
             out.direct_primary_verified_cofactors.push(code);
         }
         let occ = env.census.and_then(|c| c.valid_occupancy_for_code(code));
@@ -4040,11 +4052,10 @@ fn merge_verified_sibling_cofactor_into_primary(
         return;
     };
     let is_metal = pvault_3d::MetalClass::from_code(cand.code).is_some();
-    let is_coord_metal_or_cluster = cand.code.is_coordinating_metal_or_cluster();
-    let rep_proj = (is_metal || is_coord_metal_or_cluster)
-        .then(|| AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues));
+    let is_cys_metal = is_cys_shielding_metal_or_cluster(cand.code);
     let mut cand_metal_construct_positions: Vec<usize> = Vec::new();
-    if let Some(ref rproj) = rep_proj {
+    if is_cys_metal {
+        let rproj = AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues);
         for &rep_atom_u16 in rep_holo
             .vetted_primary_metal_atom_contacts
             .as_ref()
@@ -4056,6 +4067,15 @@ fn merge_verified_sibling_cofactor_into_primary(
                 cand_metal_construct_positions.push(q_idx);
             }
         }
+    } else if is_metal {
+        for &q_u16 in rep_holo.vetted_construct_contacts.as_ref().as_slice() {
+            let q_idx = usize::from(q_u16);
+            if q_idx < metal_occupancy.occupied.len() {
+                cand_metal_construct_positions.push(q_idx);
+            }
+        }
+    }
+    if !cand_metal_construct_positions.is_empty() {
         cand_metal_construct_positions.sort_unstable();
         cand_metal_construct_positions.dedup();
     }
@@ -4096,7 +4116,7 @@ fn merge_verified_sibling_cofactor_into_primary(
         out.direct_fes_cys_construct_indices.sort_unstable();
         out.direct_fes_cys_construct_indices.dedup();
     }
-    if is_coord_metal_or_cluster {
+    if is_cys_metal {
         if !out.direct_primary_verified_cofactors.contains(&cand.code) {
             out.direct_primary_verified_cofactors.push(cand.code);
         }
@@ -4112,6 +4132,8 @@ fn merge_verified_sibling_cofactor_into_primary(
             primary_3d,
             out,
         );
+    } else if is_metal {
+        metal_occupancy.mark_admitted(&cand_metal_construct_positions);
     }
 }
 

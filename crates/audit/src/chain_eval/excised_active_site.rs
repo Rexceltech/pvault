@@ -1481,15 +1481,17 @@ fn evaluate_catalytic_mg_component<S: VaultStorage>(
             }
         }
     }
-    let rule_a_broken = if tpl_alk >= 1 {
-        qry_alk == 0
-    } else if stats.tpl_ms.template_alkaline_donors == 0
+    let template_has_alkaline_or_carbonyl = tpl_alk >= 1;
+    let template_is_backbone_only_ploop = stats.tpl_ms.template_alkaline_donors == 0
         && chem.has_backbone_donor()
-        && chem.donor_atom_count >= 1
-    {
-        exact_matches == 0
+        && chem.donor_atom_count >= 1;
+    if !template_has_alkaline_or_carbonyl && !template_is_backbone_only_ploop {
+        return None;
+    }
+    let rule_a_broken = if template_has_alkaline_or_carbonyl {
+        qry_alk == 0
     } else {
-        false
+        exact_matches == 0
     };
     (rule_a_broken || parent_mutated).then(|| {
         (
@@ -1561,17 +1563,18 @@ fn detect_source_c_catalytic_ligand_disruptions<S: VaultStorage>(
     if buckets.catalytic_mg.is_empty() || buckets.catalytic_substrates.is_empty() {
         return;
     }
+    let census = res.census();
     for lig in &buckets.catalytic_mg {
         if already_hard_excised(lig.code.as_str(), out)
+            || classify_metal_valence(lig.code, lig.chemistry, true)
+                == MetalValenceDecision::RejectedCrystalSalt
             || !any_raw_contact_changed(
                 &lig.contact_positions,
                 res.proj,
                 res.template_res,
                 win_slice,
             )
-            || res
-                .census()
-                .is_some_and(|c| !c.passes_primary_substrate_consensus(lig.code))
+            || census.is_some_and(|c| !c.passes_primary_substrate_consensus(lig.code))
         {
             continue;
         }
@@ -1585,7 +1588,8 @@ fn detect_source_c_catalytic_ligand_disruptions<S: VaultStorage>(
                 continue;
             }
             let co_assisted = buckets.catalytic_substrates.iter().any(|sub| {
-                sites_spatially_colocalized(&res.p3d.atoms0, &comp, &sub.contact_positions)
+                census.is_none_or(|c| c.passes_primary_substrate_consensus(sub.code))
+                    && sites_spatially_colocalized(&res.p3d.atoms0, &comp, &sub.contact_positions)
             });
             if !co_assisted {
                 continue;

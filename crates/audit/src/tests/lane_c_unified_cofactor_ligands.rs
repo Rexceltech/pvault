@@ -1208,3 +1208,216 @@ fn lane_c_stage3_sibling_recovery_in_primary_false_and_no_non_vetted_leak() {
         rep_sib.chains[0].cofactors
     );
 }
+
+// `INV-C4` (`direct_primary_verified_cofactors`): vetted `MG` appears in `verified_cofactors`
+// and `verified_cofactor_spans` (`ProstheticOrVettedMetal`) while remaining strictly excluded
+// from `direct_primary_verified_cofactors` (reserved for Cys-coordinating physiological metals).
+#[test]
+fn lane_c_vetted_mg_excluded_from_direct_primary_verified_cofactors() {
+    let seq = &KRAS_188[..60];
+    let q_res = parse_res(seq);
+    let mut atoms = synthesize_compact_core_with_extended_tails(&q_res, 0, q_res.len());
+    for (idx, cb) in [
+        (10, [0.0, 0.0, 0.0]),
+        (12, [3.0, 0.0, 0.0]),
+        (16, [2.0, 2.5, 0.0]),
+        (17, [3.5, 2.5, 1.0]),
+    ] {
+        atoms[idx] = place_atom_with_cb(cb);
+    }
+    let dir = tempfile::tempdir().expect("mg_direct");
+    let ch = build_pocket_chain(
+        "8V2J_M",
+        "P07437",
+        seq,
+        1.90,
+        vec![
+            CofactorCode::from_ascii_const(b"GTP"),
+            CofactorCode::from_ascii_const(b"MG"),
+        ],
+        vec![10, 12, 16, 17],
+        &[
+            (10, [0.0, 0.0, 0.0]),
+            (12, [3.0, 0.0, 0.0]),
+            (16, [2.0, 2.5, 0.0]),
+            (17, [3.5, 2.5, 1.0]),
+        ],
+    );
+    let reader = write_p3d_vault_with_ligands(
+        dir.path(),
+        "mg_dir",
+        vec![(
+            ch,
+            vec![
+                mk_lig(b"GTP", (5, 0, 1), 27, 0, vec![10, 12]),
+                mk_lig(
+                    b"MG",
+                    (2, 0, 1),
+                    21,
+                    LIGAND_FLAG_HAS_BACKBONE_DONOR,
+                    vec![16, 17],
+                ),
+            ],
+        )],
+    )
+    .expect("p3d");
+    let mut p3d = build_synthetic_precomputed_3d(&q_res, atoms, None);
+    p3d.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+    p3d.resolved_3d.primary_accession = Some("8V2J_M".to_owned());
+    p3d.resolved_3d.bound_cofactors = vec![
+        CofactorCode::from_ascii_const(b"GTP"),
+        CofactorCode::from_ascii_const(b"MG"),
+    ];
+    p3d.resolved_3d.cofactor_contact_positions = vec![10, 12, 16, 17];
+    let holo = crate::chain_eval::holo_propagate::validate_direct_template_cofactors(
+        &p3d,
+        Some(reader.as_ref()),
+        &q_res,
+        crate::chain_eval::holo_propagate::SecretoryRedoxContext::ReducingIntracellular,
+        false,
+    );
+    let mg_code = CofactorCode::from_ascii_const(b"MG");
+    assert!(holo.verified_cofactors.contains(&mg_code));
+    assert!(
+        holo.verified_cofactor_spans.iter().any(|e| {
+            e.code == mg_code && e.tier == CofactorEvidenceTier::ProstheticOrVettedMetal
+        })
+    );
+    assert!(
+        !holo.direct_primary_verified_cofactors.contains(&mg_code),
+        "Non-Cys-coordinating MG must never enter direct_primary_verified_cofactors: {:?}",
+        holo.direct_primary_verified_cofactors
+    );
+}
+
+// `INV-C3`/`INV-C6`: a low-occupancy (`1/12`) additive `ATP` failing 10% substrate consensus
+// must not co-assist `2/12` `MG` into emitting `LIGAND_CONTACT_DISRUPTED`.
+#[test]
+fn lane_c_source_c_rejects_low_occ_substrate_coassist() {
+    let mut seq_alk = KRAS_188.as_bytes()[..65].to_vec();
+    (seq_alk[16], seq_alk[17]) = (b'S', b'V');
+    let seq_alk_s = String::from_utf8(seq_alk).expect("utf8");
+    let sto_alk = format!("# STOCKHOLM 1.0\n#=GF ID LowSubMg\nQ9LOW1 {seq_alk_s}\n//\n");
+    let mut chains = Vec::new();
+    let prim = build_pocket_chain(
+        "1PR1_A",
+        "Q9LOW1",
+        &seq_alk_s,
+        1.40,
+        vec![
+            CofactorCode::from_ascii_const(b"ATP"),
+            CofactorCode::from_ascii_const(b"MG"),
+        ],
+        vec![10, 12, 16, 17],
+        &[
+            (10, [0.0, 0.0, 0.0]),
+            (12, [3.0, 0.0, 0.0]),
+            (16, [2.0, 2.5, 0.0]),
+            (17, [3.5, 2.5, 0.0]),
+        ],
+    );
+    chains.push((
+        prim,
+        vec![
+            mk_lig(b"ATP", (5, 0, 1), 27, 0, vec![10, 12]),
+            mk_lig(
+                b"MG",
+                (2, 0, 1),
+                21,
+                LIGAND_FLAG_HAS_BACKBONE_DONOR,
+                vec![16, 17],
+            ),
+        ],
+    ));
+    let sib_mg = build_pocket_chain(
+        "2MG1_A",
+        "Q9LOW1",
+        &seq_alk_s,
+        1.80,
+        vec![CofactorCode::from_ascii_const(b"MG")],
+        vec![16, 17],
+        &[(16, [2.0, 2.5, 0.0]), (17, [3.5, 2.5, 0.0])],
+    );
+    chains.push((
+        sib_mg,
+        vec![mk_lig(
+            b"MG",
+            (2, 0, 1),
+            21,
+            LIGAND_FLAG_HAS_BACKBONE_DONOR,
+            vec![16, 17],
+        )],
+    ));
+    for i in 1..11u8 {
+        chains.push((
+            build_pocket_chain(
+                &format!("3A{i:02}_A"),
+                "Q9LOW1",
+                &seq_alk_s,
+                1.90,
+                Vec::new(),
+                Vec::new(),
+                &[],
+            ),
+            Vec::new(),
+        ));
+    }
+    let svc_a = build_pv3dcof2_svc(&sto_alk, chains);
+    let mut_mg_only = mutate_ascii(&seq_alk_s, &[(16, b'A'), (17, b'W')]);
+    let fasta_a = format!(">MUT_MG\n{mut_mg_only}");
+    let mut q_a = ConstructAuditQuery::new(&fasta_a);
+    q_a.parent = Some(&seq_alk_s);
+    let rep_a = svc_a.audit_construct(&q_a).expect("low_occ_atp_mg");
+    assert_no_code(
+        &rep_a.all_diagnostics(),
+        AuditObservationCode::LigandContactDisrupted,
+        "low_occ_atp_must_not_coassist_mg",
+    );
+}
+
+// `INV-C3`/`INV-C6`: a 0-donor `RejectedCrystalSalt` `MG` near a valid substrate with
+// `explicit_parent` mutating a non-donor contact must not emit `LIGAND_CONTACT_DISRUPTED`.
+#[test]
+fn lane_c_source_c_rejects_zero_donor_mg_salt_with_parent() {
+    let mut seq_b = KRAS_188.as_bytes()[..65].to_vec();
+    (seq_b[16], seq_b[17]) = (b'A', b'V');
+    let seq = String::from_utf8(seq_b).expect("utf8");
+    let sto_b = format!("# STOCKHOLM 1.0\n#=GF ID ZeroDonorMg\nQ9ZDM1 {seq}\n//\n");
+    let ch_b = build_pocket_chain(
+        "4ZD1_A",
+        "Q9ZDM1",
+        &seq,
+        1.70,
+        vec![
+            CofactorCode::from_ascii_const(b"GTP"),
+            CofactorCode::from_ascii_const(b"MG"),
+        ],
+        vec![10, 12, 16, 17],
+        &[
+            (10, [0.0, 0.0, 0.0]),
+            (12, [3.0, 0.0, 0.0]),
+            (16, [2.0, 2.5, 0.0]),
+            (17, [3.5, 2.5, 0.0]),
+        ],
+    );
+    let svc_b = build_pv3dcof2_svc(
+        &sto_b,
+        vec![(
+            ch_b,
+            vec![
+                mk_lig(b"GTP", (5, 0, 1), 27, 0, vec![10, 12]),
+                mk_lig(b"MG", (0, 0, 0), 34, 0, vec![16, 17]),
+            ],
+        )],
+    );
+    let mut_b = mutate_ascii(&seq, &[(16, b'W')]);
+    let fasta_b = format!(">ZERO_DONOR_MUT\n{mut_b}");
+    let mut q_b = ConstructAuditQuery::new(&fasta_b);
+    q_b.parent = Some(&seq);
+    let rep_b = svc_b.audit_construct(&q_b).expect("zero_donor_mg");
+    assert_no_code(
+        &rep_b.all_diagnostics(),
+        AuditObservationCode::LigandContactDisrupted,
+        "zero_donor_mg_salt_must_not_emit",
+    );
+}
