@@ -231,6 +231,53 @@ fn build_mcp_optimize_value(
     Ok(val)
 }
 
+fn resolve_single_token_optimize_target<S: VaultStorage>(
+    svc: &VaultService<S>,
+    trimmed: &str,
+) -> anyhow::Result<ResolvedMcpOptimizeTarget> {
+    let reader = svc.reader();
+    let meta = reader.metadata();
+    if let Some(sid) = meta.lookup_accession(trimmed) {
+        if svc.universe_mask().is_some_and(|m| !m.contains(sid.get())) {
+            anyhow::bail!("Accession '{trimmed}' is not accessible in this vault scope");
+        }
+        return Ok(ResolvedMcpOptimizeTarget::Accession(trimmed.to_owned()));
+    }
+    if let Some(lim) = std::num::NonZeroU32::new(16) {
+        let stem_hits = meta.lookup_accession_stem_fast(trimmed, lim);
+        if !stem_hits.is_empty() {
+            if stem_hits
+                .iter()
+                .any(|(sid, _)| svc.universe_mask().is_none_or(|m| m.contains(sid.get())))
+            {
+                return Ok(ResolvedMcpOptimizeTarget::Accession(trimmed.to_owned()));
+            }
+            anyhow::bail!("Accession '{trimmed}' is not accessible in this vault scope");
+        }
+    }
+    if svc.universe_mask().is_none()
+        && svc.structure_vault().is_some_and(|p3d| {
+            p3d.resolve_canonical_parent_for_token(trimmed)
+                .ok()
+                .flatten()
+                .is_some()
+        })
+    {
+        return Ok(ResolvedMcpOptimizeTarget::Accession(trimmed.to_owned()));
+    }
+    if let Ok(cid) = reader.resolve_cluster(ClusterSelector::ByFamily(trimmed)) {
+        return resolve_cluster_to_target(svc, cid, trimmed);
+    }
+    if target_text_is_fasta_or_sequence(trimmed) {
+        return Ok(ResolvedMcpOptimizeTarget::SequenceOrFasta(
+            trimmed.to_owned(),
+        ));
+    }
+    anyhow::bail!(
+        "Unrecognized target '{trimmed}': provide a vault/.p3d accession, cluster ID/family, @s_<hex> staged structure, inline .pdb/.cif, or amino-acid sequence (>=15 canonical residues or FASTA)"
+    )
+}
+
 impl<S: VaultStorage> McpServer<S> {
     fn resolve_mcp_optimize_target(
         &self,
@@ -305,37 +352,8 @@ impl<S: VaultStorage> McpServer<S> {
                     return resolve_cluster_to_target(svc, resolved_cid, trimmed);
                 }
 
-                // Step 5: Single-token accession (vault + tenant mask, then .p3d) -> family cluster -> bare single-line AA sequence.
-                let reader = svc.reader();
-                if let Some(sid) = reader.metadata().lookup_accession(trimmed) {
-                    if svc.universe_mask().is_some_and(|m| !m.contains(sid.get())) {
-                        anyhow::bail!(
-                            "Accession '{trimmed}' is not accessible in this vault scope"
-                        );
-                    }
-                    return Ok(ResolvedMcpOptimizeTarget::Accession(trimmed.to_owned()));
-                }
-                if svc.universe_mask().is_none()
-                    && svc.structure_vault().is_some_and(|p3d| {
-                        p3d.resolve_canonical_parent_for_token(trimmed)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    })
-                {
-                    return Ok(ResolvedMcpOptimizeTarget::Accession(trimmed.to_owned()));
-                }
-                if let Ok(cid) = reader.resolve_cluster(ClusterSelector::ByFamily(trimmed)) {
-                    return resolve_cluster_to_target(svc, cid, trimmed);
-                }
-                if target_text_is_fasta_or_sequence(trimmed) {
-                    return Ok(ResolvedMcpOptimizeTarget::SequenceOrFasta(
-                        trimmed.to_owned(),
-                    ));
-                }
-                anyhow::bail!(
-                    "Unrecognized target '{trimmed}': provide a vault/.p3d accession, cluster ID/family, @s_<hex> staged structure, inline .pdb/.cif, or amino-acid sequence (>=15 canonical residues or FASTA)"
-                )
+                // Step 5: Single-token accession (exact + stem fallback with tenant mask, then .p3d) -> family cluster -> bare single-line AA sequence.
+                resolve_single_token_optimize_target(svc, trimmed)
             }
         }
     }
@@ -491,6 +509,33 @@ mod tests {
             )
             .expect("optimize by family name");
         assert_eq!(by_fam["seq_len"], json!(30));
+
+        // 3. Bare accession stem ("OPT_WT" matching "OPT_WT/1-30") resolves identically to CLI/REST.
+        let by_stem = mcp
+            .call_tool(
+                "pvault_optimize_construct",
+                &json!({ "target": "OPT_WT", "budget": "1", "top_k": 2 }),
+            )
+            .expect("optimize by bare accession stem");
+        assert_eq!(by_stem["seq_len"], json!(30));
+        assert_eq!(by_stem["target_label"], json!("OPT_WT/1-30"));
+    }
+
+    #[test]
+    fn test_mcp_optimize_stem_respects_tenant_mask() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut masked_mcp = build_tiny_vault_with_vep(dir.path(), true);
+        let err = masked_mcp
+            .call_tool(
+                "pvault_optimize_construct",
+                &json!({ "target": "OPT_WT", "budget": "1", "top_k": 2 }),
+            )
+            .expect_err("masked bare stem must fail closed");
+        assert!(
+            err.to_string()
+                .contains("not accessible in this vault scope"),
+            "unexpected masked bare stem error: {err}"
+        );
     }
 
     #[test]
