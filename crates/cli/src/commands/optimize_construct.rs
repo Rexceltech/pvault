@@ -104,17 +104,26 @@ pub(crate) fn format_optimize_construct_output(
 fn format_optimize_fasta(report: &ConstructOptimizeResponseDto) -> String {
     let mut out = String::new();
     for cand in &report.candidates {
-        let _ = writeln!(
+        let _ = write!(
             out,
-            ">{}_opt{} {} total_dE={:+.4} add_dE={:+.4} epi_dE={:+.4} unit={} hamming={}",
+            ">{}_opt{} {} total_dE={:+.4} add_dE={:+.4} epi_dE={:+.4}",
             report.target_label,
             cand.rank,
             cand.mutation_summary,
             cand.total_delta_e,
             cand.additive_delta_e,
             cand.epistatic_delta_e,
-            report.score_unit,
-            cand.hamming_from_wt
+        );
+        if let Some(evo) = cand.evo_delta_e {
+            let _ = write!(out, " evo_dE={evo:+.4}");
+        }
+        if let Some(s3d) = cand.struct3d_delta_e {
+            let _ = write!(out, " s3d_dE={s3d:+.4}");
+        }
+        let _ = writeln!(
+            out,
+            " unit={} hamming={}",
+            report.score_unit, cand.hamming_from_wt
         );
         for chunk in cand.mutated_sequence.as_bytes().chunks(80) {
             if let Ok(line) = std::str::from_utf8(chunk) {
@@ -123,6 +132,48 @@ fn format_optimize_fasta(report: &ConstructOptimizeResponseDto) -> String {
         }
     }
     out
+}
+
+fn format_candidate_developability_columns(
+    cand: &pvault_audit::vep_optimize::OptimizedConstructCandidateDto,
+) -> (String, String, String, String) {
+    let Some(ref dev) = cand.developability else {
+        return (
+            "-".to_owned(),
+            "-".to_owned(),
+            "-".to_owned(),
+            "skipped".to_owned(),
+        );
+    };
+    let mut parts = Vec::new();
+    if dev.introduced_free_cys_count > 0 {
+        parts.push(format!("+{}Cys", dev.introduced_free_cys_count));
+    }
+    let non_cys = dev
+        .introduced_liabilities
+        .iter()
+        .filter(|l| l.kind != pvault_audit::vep_optimize::IntroducedLiabilityKind::FreeCys)
+        .count();
+    if non_cys > 0 {
+        parts.push(format!("+{non_cys}motif"));
+    }
+    if let Some(ref sn) = dev.surface_note {
+        parts.push(sn.clone());
+    }
+    if !dev.developability_warnings.is_empty() {
+        parts.push(format!("WARN: {}", dev.developability_warnings.join(" | ")));
+    }
+    let summary = if parts.is_empty() {
+        "clean".to_owned()
+    } else {
+        parts.join("; ")
+    };
+    (
+        format!("{:+.2}", dev.pi_delta),
+        format!("{:+.2}", dev.net_charge_ph74_delta),
+        format!("{:+.3}", dev.solubility_delta),
+        summary,
+    )
 }
 
 fn format_optimize_table(report: &ConstructOptimizeResponseDto) -> String {
@@ -143,62 +194,54 @@ fn format_optimize_table(report: &ConstructOptimizeResponseDto) -> String {
         report.auto_lock_functional,
         report.score_unit
     );
+    if let Some(span) = report.developability_span {
+        let _ = writeln!(
+            out,
+            "Objective: {} | Developability span: {}..={}",
+            report.objective,
+            span.start_1based(),
+            span.end_1based()
+        );
+    } else {
+        let _ = writeln!(out, "Objective: {}", report.objective);
+    }
     if let Some(ref note) = report.lock_coverage_note {
         let _ = writeln!(out, "Note: {note}");
     }
     let _ = writeln!(
         out,
-        "{:<5} {:<28} {:>3} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} Developability",
-        "Rank", "Mutations", "H", "Total_dE", "Add_dE", "Epi_dE", "d_pI", "d_Q7.4", "d_Sol"
+        "{:<5} {:<28} {:>3} {:>10} {:>10} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} Developability",
+        "Rank",
+        "Mutations",
+        "H",
+        "Total_dE",
+        "Add_dE",
+        "Epi_dE",
+        "Evo_dE",
+        "3D_dE",
+        "d_pI",
+        "d_Q7.4",
+        "d_Sol"
     );
     for cand in &report.candidates {
-        let (dpi, dq, dsol, note) = if let Some(ref dev) = cand.developability {
-            let mut parts = Vec::new();
-            if dev.introduced_free_cys_count > 0 {
-                parts.push(format!("+{}Cys", dev.introduced_free_cys_count));
-            }
-            let non_cys = dev
-                .introduced_liabilities
-                .iter()
-                .filter(|l| l.kind != pvault_audit::vep_optimize::IntroducedLiabilityKind::FreeCys)
-                .count();
-            if non_cys > 0 {
-                parts.push(format!("+{non_cys}motif"));
-            }
-            if let Some(ref sn) = dev.surface_note {
-                parts.push(sn.clone());
-            }
-            if !dev.developability_warnings.is_empty() {
-                parts.push(format!("WARN: {}", dev.developability_warnings.join(" | ")));
-            }
-            let summary = if parts.is_empty() {
-                "clean".to_owned()
-            } else {
-                parts.join("; ")
-            };
-            (
-                format!("{:+.2}", dev.pi_delta),
-                format!("{:+.2}", dev.net_charge_ph74_delta),
-                format!("{:+.3}", dev.solubility_delta),
-                summary,
-            )
-        } else {
-            (
-                "-".to_owned(),
-                "-".to_owned(),
-                "-".to_owned(),
-                "skipped".to_owned(),
-            )
-        };
+        let evo_col = cand
+            .evo_delta_e
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:+.4}"));
+        let s3d_col = cand
+            .struct3d_delta_e
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:+.4}"));
+        let (dpi, dq, dsol, note) = format_candidate_developability_columns(cand);
         let _ = writeln!(
             out,
-            "{:<5} {:<28} {:>3} {:>+10.4} {:>+10.4} {:>+10.4} {:>8} {:>8} {:>8} {}",
+            "{:<5} {:<28} {:>3} {:>+10.4} {:>+10.4} {:>+10.4} {:>10} {:>10} {:>8} {:>8} {:>8} {}",
             cand.rank,
             cand.mutation_summary,
             cand.hamming_from_wt,
             cand.total_delta_e,
             cand.additive_delta_e,
             cand.epistatic_delta_e,
+            evo_col,
+            s3d_col,
             dpi,
             dq,
             dsol,
@@ -324,14 +367,24 @@ mod tests {
         let table = format_optimize_construct_output(&report, CliOptimizeFormat::Table)
             .expect("format table");
         assert!(table.contains("calibrated_nats"));
+        assert!(table.contains("Objective: maximize_pvvep08_total_delta_e_nats"));
+        assert!(table.contains("Developability span: 1..=30"));
+        assert!(table.contains("Evo_dE"));
+        assert!(table.contains("3D_dE"));
         let json_str = format_optimize_construct_output(&report, CliOptimizeFormat::Json)
             .expect("format json");
         let parsed: ConstructOptimizeResponseDto =
             serde_json::from_str(&json_str).expect("parse JSON output");
         assert_eq!(parsed.candidates.len(), report.candidates.len());
+        assert_eq!(
+            parsed.objective,
+            pvault_audit::vep_optimize::OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS
+        );
+        assert!(parsed.candidates[0].struct3d_delta_e.is_some());
         let fasta = format_optimize_construct_output(&report, CliOptimizeFormat::Fasta)
             .expect("format fasta");
         assert!(fasta.starts_with('>'));
         assert!(fasta.contains("total_dE="));
+        assert!(fasta.contains("s3d_dE="));
     }
 }

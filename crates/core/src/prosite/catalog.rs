@@ -1174,14 +1174,31 @@ impl CatalogMotifPreIndex {
 static CATALOG_PRE_INDEX: LazyLock<CatalogMotifPreIndex> =
     LazyLock::new(|| CatalogMotifPreIndex::build(&COMPILED_CATALOG_MOTIFS));
 
+/// Biophysical exclusion (`INV-MYRISTOYL-SP-EXCLUSION-5`): N-myristoyltransferase (NMT) is
+/// strictly cytosolic, so an N-terminal `<M-G-...` match (`@myristoylation_n_gly`, `1..=7`)
+/// embedded inside a cleaved `Sec/SPI` signal peptide is biophysically impossible. Evaluated
+/// lazily ONLY when `@myristoylation_n_gly` actually matches (`0` overhead on >99% of sequences).
+#[inline]
+fn is_myristoylation_suppressed_by_sp(slice: crate::types::PolypeptideSlice<'_>) -> bool {
+    slice.termini().has_intact_n_term()
+        && crate::biophysics::signal_peptide_cleavage_pos(slice).is_some()
+}
+
 #[inline]
 fn push_matched_catalog_dto<S>(
+    slice: crate::types::PolypeptideSlice<'_>,
     item: &CompiledCatalogMotif,
     raw_spans: Vec<super::MotifSpan>,
     is_3di: bool,
     hits: &mut Vec<MatchedCatalogMotifDto<S>>,
 ) {
     if raw_spans.is_empty() {
+        return;
+    }
+    if !is_3di
+        && item.meta.handle_id == "myristoylation_n_gly"
+        && is_myristoylation_suppressed_by_sp(slice)
+    {
         return;
     }
     let spans: Vec<Span1<S>> = raw_spans
@@ -1277,7 +1294,13 @@ fn scan_catalog_buckets_1_and_2<S>(
             .iter()
             .any(|b| branch_passes_terminal_gate(b, residues, termini))
         {
-            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+            push_matched_catalog_dto(
+                ctx.slice,
+                item,
+                item.compiled.find_all_spans(ctx.slice),
+                false,
+                hits,
+            );
         }
     }
 
@@ -1295,7 +1318,13 @@ fn scan_catalog_buckets_1_and_2<S>(
             .composition_bounds()
             .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
         {
-            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+            push_matched_catalog_dto(
+                ctx.slice,
+                item,
+                item.compiled.find_all_spans(ctx.slice),
+                false,
+                hits,
+            );
         }
     }
 
@@ -1319,7 +1348,13 @@ fn scan_catalog_buckets_1_and_2<S>(
                 .composition_bounds()
                 .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
         {
-            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+            push_matched_catalog_dto(
+                ctx.slice,
+                item,
+                item.compiled.find_all_spans(ctx.slice),
+                false,
+                hits,
+            );
         }
     }
 }
@@ -1391,6 +1426,7 @@ fn scan_catalog_bucket_3<S>(
                     .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
             {
                 push_matched_catalog_dto(
+                    ctx.slice,
                     item,
                     item.compiled.find_all_spans(ctx.slice),
                     false,
@@ -1439,7 +1475,13 @@ pub fn scan_sequence_motifs_in<S>(
             if (!include_frequent && item.high_frequency) || s3d.len() < item.compiled.min_len() {
                 continue;
             }
-            push_matched_catalog_dto(item, item.compiled.find_all_spans_3di(s3d), true, &mut hits);
+            push_matched_catalog_dto(
+                slice,
+                item,
+                item.compiled.find_all_spans_3di(s3d),
+                true,
+                &mut hits,
+            );
         }
     }
 
@@ -1477,7 +1519,7 @@ pub(super) fn scan_sequence_motifs_unindexed_oracle(
             }
             item.compiled.find_all_spans(slice)
         };
-        push_matched_catalog_dto(item, raw_spans, is_3di, &mut hits);
+        push_matched_catalog_dto(slice, item, raw_spans, is_3di, &mut hits);
     }
     sort_matched_catalog_hits(&mut hits);
     hits

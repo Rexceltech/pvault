@@ -618,9 +618,112 @@ pub struct VepLandscapeResult {
     /// Resolved atom-frame oligomeric interface mask (`[atoms0.len()]`), reused across both
     /// functional lock extraction and `RM-179` WT `HseSapInput`.
     pub(crate) quaternary_interface_mask: Option<Vec<bool>>,
+    /// Primary vault cluster resolved for this target (reused for MSA-backed `PVTOPO01 v3` SP
+    /// detection in `vep_optimize` without re-searching the vault; `INV-OPT-SP-MSA-PARITY-2`).
+    pub(crate) primary_cluster_id: Option<ClusterId>,
+    /// Exact pinned vault sequence ID resolved for this target (`INV-OPT-SP-MSA-PARITY-2`).
+    pub(crate) pinned_seq_id: Option<SeqId>,
+    /// Per-residue 3D tower physical coverage mask (`[L]` when 3D tower active, empty otherwise),
+    /// moved directly from `PvvepProteinLandscape` for per-tower candidate scoring (`INV-OPT-TOWER-UNITS-4`).
+    pub(crate) struct3d_col_covered: Vec<bool>,
+    /// Per-residue Evo MSA tower physical coverage mask (`[L]` when Evo tower active, empty
+    /// otherwise), moved directly from `PvvepProteinLandscape` (`INV-OPT-TOWER-UNITS-4`).
+    pub(crate) msa_col_covered: Vec<bool>,
 }
 
 impl VepLandscapeResult {
+    /// Evaluates Pass-1 unattenuated `(evo_delta_e, struct3d_delta_e)` in calibrated physical
+    /// **nats** for a candidate substitution list `[(pos0, alt_aa)]`, matching
+    /// [`PvvepProteinLandscape::score_substitutions`] SSOT (`INV-OPT-TOWER-UNITS-4`):
+    /// - Returns `(None, None)` when neither active tower covers any mutated site.
+    /// - Abstains `struct3d_delta_e = None` when the 3D tower is inactive, all mutated sites are
+    ///   unmodeled in 3D, or any mutated site is `template_mismatch`.
+    /// - Clamps positive `struct3d_delta_e` to `<= 0.0` when any mutated site is `cofactor_blind`.
+    #[must_use]
+    pub(crate) fn score_candidate_tower_nats(
+        &self,
+        mutations: &[(usize, u8)],
+    ) -> (Option<f32>, Option<f32>) {
+        let has_evo = self.fused.evo.is_some();
+        let has_3d = self.fused.struct3d.is_some();
+        if mutations.is_empty() {
+            return (has_evo.then_some(0.0), has_3d.then_some(0.0));
+        }
+
+        let seq_len = self.wt_aa.len();
+        let s3d_mask = (has_3d && self.struct3d_col_covered.len() == seq_len)
+            .then_some(self.struct3d_col_covered.as_slice());
+        let msa_mask = (has_evo && self.msa_col_covered.len() == seq_len)
+            .then_some(self.msa_col_covered.as_slice());
+
+        let mut any_template_mismatch = false;
+        let mut any_cofactor_blind = false;
+        let mut unmodeled_3d_count = 0usize;
+        let mut covered_msa_count = 0usize;
+        let mut covered_3d_count = 0usize;
+        for &(pos, alt) in mutations {
+            if pos >= seq_len || alt >= 20 || self.wt_aa[pos] >= 20 {
+                return (None, None);
+            }
+            any_template_mismatch |= self
+                .site_template_mismatch
+                .get(pos)
+                .copied()
+                .unwrap_or(false);
+            any_cofactor_blind |= self.site_cofactor_blind.get(pos).copied().unwrap_or(false);
+            let s3d_cov = has_3d && s3d_mask.is_none_or(|m| m[pos]);
+            let msa_cov = has_evo && msa_mask.is_none_or(|m| m[pos]);
+            if has_3d && !s3d_cov {
+                unmodeled_3d_count += 1;
+            }
+            if msa_cov {
+                covered_msa_count += 1;
+            }
+            if s3d_cov {
+                covered_3d_count += 1;
+            }
+        }
+        if covered_msa_count == 0 && covered_3d_count == 0 {
+            return (None, None);
+        }
+
+        let raw = self.fused.score_substitutions_decomposed_with_masks(
+            &self.wt_aa,
+            mutations,
+            s3d_mask,
+            msa_mask,
+        );
+        if !raw.delta_e_total_bits.is_finite() {
+            return (None, None);
+        }
+        let evo_nats = raw
+            .evo_total_bits
+            .filter(|v| v.is_finite())
+            .map(|b| f64_to_clean_f32(b * core::f64::consts::LN_2));
+
+        if any_template_mismatch {
+            if !has_evo || covered_msa_count == 0 {
+                return (None, None);
+            }
+            return (evo_nats, None);
+        }
+
+        let all_sites_unmodeled_3d = has_3d && unmodeled_3d_count == mutations.len();
+        let struct3d_nats = if all_sites_unmodeled_3d {
+            None
+        } else {
+            raw.struct3d_total_nats.filter(|v| v.is_finite()).map(|v| {
+                let n = f64_to_clean_f32(v);
+                if any_cofactor_blind && n > 0.0 {
+                    0.0
+                } else {
+                    n
+                }
+            })
+        };
+        (evo_nats, struct3d_nats)
+    }
+
     /// Encodes this landscape into a canonical 64-byte-aligned, CRC32C-checksummed `PVVL01`
     /// binary wire frame (`INV-PVVL-WIRE-64B-1`).
     pub fn encode_pvvl01(&self, opts: PvvlEncodeOptions) -> Result<AlignedPvvepBuf, PvvlError> {
@@ -2979,6 +3082,10 @@ impl VepLandscapeDriver {
             site_template_mismatch,
             site_cofactor_blind,
             quaternary_interface_mask,
+            primary_cluster_id: resolved.primary_cluster_id,
+            pinned_seq_id: resolved.pinned_seq_id,
+            struct3d_col_covered: landscape.struct3d_col_covered,
+            msa_col_covered: landscape.msa_col_covered,
         })
     }
 

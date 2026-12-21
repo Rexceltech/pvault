@@ -303,6 +303,19 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
 }
 
+/// Suppresses `@myristoylation_n_gly` from construct-audit `matched_motifs` whenever a cleaved
+/// N-terminal `Sec/SPI` signal peptide is detected (including MSA-backed `PVTOPO01 v3` calls that
+/// 1D `SignalP-HMM` misses; `INV-MYRISTOYL-SP-EXCLUSION-5`). Leaves `@rossmann_gxggxg` and all
+/// other catalog motifs strictly unchanged.
+pub(crate) fn filter_biophysically_impossible_sp_motifs(
+    matched_motifs: &mut Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
+    has_active_sec_spi: bool,
+) {
+    if has_active_sec_spi {
+        matched_motifs.retain(|m| m.id != "myristoylation_n_gly");
+    }
+}
+
 pub(crate) fn scan_sequence_motifs_with_projected_3di(
     construct_slice: PolypeptideSlice<'_>,
     pre_resolved_3d: Option<&PrecomputedCluster3d>,

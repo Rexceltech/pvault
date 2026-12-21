@@ -1301,6 +1301,61 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
 }
 
 #[test]
+fn lane_d_myristoylation_n_gly_suppressed_by_sec_spi_signal_peptide() {
+    use crate::prosite::scan_sequence_motifs;
+
+    // Cytosolic KINB2 (N-terminal M-G-N-V-N-A-R without Sec/SPI SP) MUST report @myristoylation_n_gly.
+    let kinb2 = parse_seq(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP\
+         LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
+    );
+    let kinb2_motifs = scan_sequence_motifs(full(&kinb2), None, true);
+    assert!(
+        kinb2_motifs.iter().any(|m| m.id == "myristoylation_n_gly"),
+        "cytosolic KINB2 M-G-... without Sec/SPI must report @myristoylation_n_gly"
+    );
+
+    // Cleaved Sec/SPI signal peptide starting with M-G-... MUST suppress @myristoylation_n_gly
+    // while leaving @rossmann_gxggxg (GAGPAG) intact!
+    let sp_mg_seq = parse_seq("MGLSLLLLLLLLLLLLLLALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFEAAAA");
+    assert!(
+        crate::biophysics::signal_peptide_cleavage_pos(full(&sp_mg_seq)).is_some(),
+        "test fixture must trigger 1D Sec/SPI signal peptide detection"
+    );
+    let sp_mg_motifs = scan_sequence_motifs(full(&sp_mg_seq), None, true);
+    assert!(
+        !sp_mg_motifs.iter().any(|m| m.id == "myristoylation_n_gly"),
+        "Sec/SPI signal peptide starting with M-G-... must suppress @myristoylation_n_gly: {:?}",
+        sp_mg_motifs.iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+    assert!(
+        sp_mg_motifs.iter().any(|m| m.id == "rossmann_gxggxg"),
+        "@rossmann_gxggxg must remain untouched when suppressing @myristoylation_n_gly"
+    );
+
+    // Defense-in-depth on SolubleCoreCropDto: active signal_peptide_cleavage_pos suppresses
+    // myristoylation_n_gly even when topology_spans omits the SignalPeptide span.
+    let mut sp_crop_no_span = SolubleCoreCropDto {
+        recommended_span: crate::types::ConstructSpan1::from_raw_1based(24, 59),
+        crop_applied: true,
+        trimmed_n_term_residues: 23,
+        trimmed_c_term_residues: 0,
+        signal_peptide_cleavage_pos: crate::types::ConstructPos1::new(21),
+        topology_spans: Vec::new(),
+        rationale: Vec::new(),
+        removed_functional_motifs: Vec::new(),
+    };
+    sp_crop_no_span.populate_removed_functional_motifs(full(&sp_mg_seq));
+    assert!(
+        !sp_crop_no_span
+            .removed_functional_motifs
+            .iter()
+            .any(|m| m.motif_id == "myristoylation_n_gly"),
+        "SolubleCoreCropDto with active signal_peptide_cleavage_pos must suppress myristoylation_n_gly"
+    );
+}
+
+#[test]
 fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     use crate::prosite::{mark_catalytic_and_cofactor_conserved_residues, scan_sequence_motifs};
 

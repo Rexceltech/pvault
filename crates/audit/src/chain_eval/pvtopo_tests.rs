@@ -522,20 +522,89 @@ fn lane_b_p1_3_von_heijne_sp_cleavage_snapping_and_blocked_controls() {
         "blocked site next to L-L-L h-region must not snap into hydrophobic L-L-L"
     );
 
-    // 6. Low posterior (< 0.80): must NOT snap.
-    let pred_low = mk_pred(q8iwf2.len(), 29, 0.72);
-    assert_eq!(
-        validated_sec_spi_cleavage_end_with_residues(&pred_low, Some(&q8iwf2)),
-        Some(29),
-        "sub-0.80 posterior must not snap raw argmax"
-    );
-
-    // 7. Short/truncated state_posteriors guard: must never panic and still snap via von Heijne LR.
+    // 6. Short/truncated state_posteriors guard: must never panic and still snap via von Heijne LR.
     let mut pred_short = mk_pred(q8iwf2.len(), 29, 0.94);
     pred_short.state_posteriors.truncate(5);
     assert_eq!(
         validated_sec_spi_cleavage_end_with_residues(&pred_short, Some(&q8iwf2)),
         Some(26),
         "short state_posteriors must safely fall back without panicking"
+    );
+}
+
+#[test]
+fn lane_d_p0_2_sp_snap_posterior_floor_aligned_to_0_50() {
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect()
+    };
+    let mk_pred = |len: usize, raw_end: u16, p_sp: f32| -> PvTopoPrediction {
+        let mut state_path = vec![CrfState::Outside; len];
+        let mut state_posteriors = vec![[0.0f32; PVTOPO_NUM_CRF_STATES]; len];
+        let end_u = usize::from(raw_end).min(len);
+        for i in 0..end_u {
+            state_path[i] = CrfState::SecSpi;
+            state_posteriors[i][CrfState::SecSpi.index()] = p_sp;
+            state_posteriors[i][CrfState::Outside.index()] = (1.0 - p_sp).max(0.0);
+        }
+        for row in state_posteriors.iter_mut().skip(end_u) {
+            row[CrfState::Outside.index()] = 0.95;
+            row[CrfState::SecSpi.index()] = 0.05;
+        }
+        PvTopoPrediction {
+            primary_class: TopoProteinClass::SecSpi,
+            sorting_signal: Some(PvTopoSortingSignal {
+                kind: TopoSortingKind::SecSpi,
+                cleavage_end0: raw_end,
+            }),
+            cleavage_end0: Some(raw_end),
+            alpha_tm_spans: Vec::new(),
+            beta_omp_spans: Vec::new(),
+            state_path,
+            state_posteriors,
+            emissions: Vec::new(),
+            regime: ModalityRegime::Seq1dOnly,
+            temperature: 1.0,
+            log_z: 0.0,
+            class_confidence: p_sp,
+        }
+    };
+
+    // 1. Real Q9P2K2 (TXNDC16_HUMAN) at p_sec_spi = 0.60 in [0.50, 0.80):
+    //    raw argmax 25 (P23 at -3) snaps cleanly to canonical 1..27 (V-N-S | L).
+    let q9p2k2 = parse("MFSGFNVFRVGISFVIMCIFYMPTVNSLPELSPQKYFSTLQPGKASLAYFCQADSPRTSV");
+    let pred_q9_mid = mk_pred(q9p2k2.len(), 25, 0.60);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_q9_mid, Some(&q9p2k2)),
+        Some(27),
+        "Q9P2K2 at p_sec_spi=0.60 in [0.50, 0.80) must snap 25 -> 27 (V-N-S | L)"
+    );
+
+    // 2. Negative control: genuine poly-Pro cleavage-blocked SP at p_sec_spi = 0.60 stays blocked.
+    let blocked_pro = parse("MLLLLLLLLLLLLLLLLLPPPPPPPPPKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAK");
+    let pred_blk_mid = mk_pred(blocked_pro.len(), 22, 0.60);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_blk_mid, Some(&blocked_pro)),
+        Some(22),
+        "genuine cleavage-blocked poly-Pro mutant at p_sec_spi=0.60 must remain unsnapped at 22"
+    );
+    assert!(
+        pvault_core::biophysics::detect_spase_i_cleavage_block_at(&blocked_pro, 22).is_some(),
+        "unsnapped cleavage-blocked mutant must still trigger SIGNAL_PEPTIDE_CLEAVAGE_BLOCKED"
+    );
+
+    // 3. Sub-0.50 posterior (0.42): rejected by Stage-1 gate AND must NOT snap raw argmax.
+    let q8iwf2 = parse("MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE");
+    let pred_low = mk_pred(q8iwf2.len(), 29, 0.42);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_low, Some(&q8iwf2)),
+        None,
+        "sub-0.50 posterior must be rejected by validated_sec_spi_cleavage_end_with_residues"
+    );
+    assert_eq!(
+        snap_sec_spi_cleavage_if_blocked(&pred_low, &q8iwf2, 29, 0.42),
+        29,
+        "sub-0.50 posterior must not snap raw argmax"
     );
 }

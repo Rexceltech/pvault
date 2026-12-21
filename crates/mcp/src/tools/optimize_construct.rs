@@ -20,7 +20,7 @@ use pvault_audit::vep_optimize::{
     PvvepOptimizeService,
 };
 use pvault_core::epistasis::trim_bom_and_whitespace;
-use pvault_core::types::{ClusterId, SeqId};
+use pvault_core::types::{ClusterId, ConstructSpan1, SeqId};
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
@@ -69,6 +69,10 @@ struct McpOptimizeCandidateDto {
     additive_delta_e: f32,
     epistatic_delta_e: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    evo_delta_e: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    struct3d_delta_e: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     developability: Option<ConstructDevelopabilityDeltaDto>,
 }
 
@@ -79,6 +83,9 @@ struct McpOptimizePayloadDto {
     seq_len: usize,
     regime: pvault_audit::vep_landscape::VepLandscapeRegime,
     score_unit: String,
+    objective: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    developability_span: Option<ConstructSpan1>,
     sigma_fused_nats: f32,
     neff: f32,
     vep_model_label: String,
@@ -170,6 +177,8 @@ fn build_mcp_optimize_value(
         seq_len: report.seq_len,
         regime: report.regime,
         score_unit: report.score_unit,
+        objective: report.objective,
+        developability_span: report.developability_span,
         sigma_fused_nats: report.sigma_fused_nats,
         neff: report.neff,
         vep_model_label: report.vep_model_label,
@@ -196,6 +205,8 @@ fn build_mcp_optimize_value(
                 total_delta_e: c.total_delta_e,
                 additive_delta_e: c.additive_delta_e,
                 epistatic_delta_e: c.epistatic_delta_e,
+                evo_delta_e: c.evo_delta_e,
+                struct3d_delta_e: c.struct3d_delta_e,
                 developability: c.developability,
             })
             .collect(),
@@ -574,6 +585,66 @@ mod tests {
         );
     }
 
+    fn build_worst_case_mcp_candidate(
+        rank: u16,
+        wt_seq: &str,
+    ) -> pvault_audit::vep_optimize::OptimizedConstructCandidateDto {
+        let muts: Vec<OptimizeMutationDto> = (0..10u16)
+            .map(|j| {
+                let p = 100 + rank * 12 + j;
+                OptimizeMutationDto {
+                    notation: format!("A{p}V"),
+                    pos_1based: p,
+                    wt_aa: "A".to_owned(),
+                    mut_aa: "V".to_owned(),
+                }
+            })
+            .collect();
+        let mut summary = String::new();
+        for (k, m) in muts.iter().enumerate() {
+            if k > 0 {
+                summary.push(':');
+            }
+            let _ = write!(summary, "{}", m.notation);
+        }
+        pvault_audit::vep_optimize::OptimizedConstructCandidateDto {
+            rank,
+            mutations: muts,
+            mutation_summary: summary,
+            hamming_from_wt: 10,
+            total_delta_e: 2.5,
+            additive_delta_e: 2.0,
+            epistatic_delta_e: 0.5,
+            evo_delta_e: Some(2.1),
+            struct3d_delta_e: Some(1.8),
+            mutated_sequence: wt_seq.to_owned(),
+            developability: Some(ConstructDevelopabilityDeltaDto {
+                pi_wt: 6.0,
+                pi_mutant: 6.1,
+                pi_delta: 0.1,
+                net_charge_ph74_wt: -1.0,
+                net_charge_ph74_mutant: -0.9,
+                net_charge_ph74_delta: 0.1,
+                gravy_wt: 0.1,
+                gravy_mutant: 0.15,
+                gravy_delta: 0.05,
+                solubility_wt: 0.55,
+                solubility_mutant: 0.54,
+                solubility_delta: -0.01,
+                introduced_free_cys_count: 0,
+                introduced_free_cys_positions: Vec::new(),
+                introduced_liabilities: Vec::new(),
+                has_3d_surface: true,
+                exposed_mutations_count: Some(6),
+                buried_mutations_count: Some(4),
+                exposed_hydrophobic_gain_count: Some(2),
+                max_mutated_site_wt_sap_8a: Some(0.42),
+                surface_note: Some("6 exposed, 4 buried (max WT SAP-8A=0.42)".to_owned()),
+                developability_warnings: Vec::new(),
+            }),
+        }
+    }
+
     #[test]
     fn test_mcp_optimize_wrapped_frame_compaction_never_exceeds_16k() {
         // Construct a worst-case 1800-aa response with 20 candidates and 60 functional locks
@@ -592,60 +663,7 @@ mod tests {
             .collect();
         let candidates: Vec<pvault_audit::vep_optimize::OptimizedConstructCandidateDto> = (1
             ..=20u16)
-            .map(|rank| {
-                let muts: Vec<OptimizeMutationDto> = (0..10u16)
-                    .map(|j| {
-                        let p = 100 + rank * 12 + j;
-                        OptimizeMutationDto {
-                            notation: format!("A{p}V"),
-                            pos_1based: p,
-                            wt_aa: "A".to_owned(),
-                            mut_aa: "V".to_owned(),
-                        }
-                    })
-                    .collect();
-                let mut summary = String::new();
-                for (k, m) in muts.iter().enumerate() {
-                    if k > 0 {
-                        summary.push(':');
-                    }
-                    let _ = write!(summary, "{}", m.notation);
-                }
-                pvault_audit::vep_optimize::OptimizedConstructCandidateDto {
-                    rank,
-                    mutations: muts,
-                    mutation_summary: summary,
-                    hamming_from_wt: 10,
-                    total_delta_e: 2.5,
-                    additive_delta_e: 2.0,
-                    epistatic_delta_e: 0.5,
-                    mutated_sequence: wt_seq.clone(),
-                    developability: Some(ConstructDevelopabilityDeltaDto {
-                        pi_wt: 6.0,
-                        pi_mutant: 6.1,
-                        pi_delta: 0.1,
-                        net_charge_ph74_wt: -1.0,
-                        net_charge_ph74_mutant: -0.9,
-                        net_charge_ph74_delta: 0.1,
-                        gravy_wt: 0.1,
-                        gravy_mutant: 0.15,
-                        gravy_delta: 0.05,
-                        solubility_wt: 0.55,
-                        solubility_mutant: 0.54,
-                        solubility_delta: -0.01,
-                        introduced_free_cys_count: 0,
-                        introduced_free_cys_positions: Vec::new(),
-                        introduced_liabilities: Vec::new(),
-                        has_3d_surface: true,
-                        exposed_mutations_count: Some(6),
-                        buried_mutations_count: Some(4),
-                        exposed_hydrophobic_gain_count: Some(2),
-                        max_mutated_site_wt_sap_8a: Some(0.42),
-                        surface_note: Some("6 exposed, 4 buried (max WT SAP-8A=0.42)".to_owned()),
-                        developability_warnings: Vec::new(),
-                    }),
-                }
-            })
+            .map(|rank| build_worst_case_mcp_candidate(rank, &wt_seq))
             .collect();
         let report = ConstructOptimizeResponseDto {
             target_label: "giant_test".to_owned(),
@@ -653,6 +671,8 @@ mod tests {
             seq_len: 1800,
             regime: pvault_audit::vep_landscape::VepLandscapeRegime::Dual3dEvo,
             score_unit: "calibrated_nats".to_owned(),
+            objective: pvault_audit::vep_optimize::OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS.to_owned(),
+            developability_span: ConstructSpan1::from_raw_1based(1, 1800),
             sigma_fused_nats: 1.0,
             neff: 120.0,
             vep_model_label: "pvvep08".to_owned(),

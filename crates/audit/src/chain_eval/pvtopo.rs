@@ -305,10 +305,11 @@ impl OrientationPosteriorQ8 {
     }
 }
 
-/// Minimum calibrated N-terminal `PVTOPO01` `Sec/SPI` posterior (`0.80`) required before snapping
-/// a von Heijne `(-3, -1)` cleavage-blocked raw Viterbi argmax to a biochemically competent
-/// neighboring cleavage site within `±3 aa` (`INV-B1`).
-const PVTOPO_SP_SNAP_MIN_POSTERIOR: f32 = 0.80;
+/// Minimum calibrated N-terminal `PVTOPO01` `Sec/SPI` posterior (`0.50`, unified SSOT with
+/// [`SP_HARD_CONFLICT_MIN_POSTERIOR`]) required before snapping a von Heijne `(-3, -1)`
+/// cleavage-blocked raw Viterbi argmax to a biochemically competent neighboring cleavage site
+/// within `±3 aa` (`INV-B1`, `INV-SP-SNAP-FLOOR-SSOT-1`).
+const PVTOPO_SP_SNAP_MIN_POSTERIOR: f32 = SP_HARD_CONFLICT_MIN_POSTERIOR;
 
 /// Half-width (`±3 aa`) searched around a cleavage-blocked `PVTOPO01` raw argmax cleavage site
 /// (`INV-B1`).
@@ -452,14 +453,14 @@ fn crf_local_cleavage_posterior(
     }
 }
 
-/// Pure sequence-based `±3 aa` von Heijne `(-3, -1)` cleavage snapping for high-confidence
-/// (`p_sec_spi >= 0.80`) `PVTOPO01` `Sec/SPI` predictions whose raw Viterbi argmax lands on a
-/// cleavage-blocked residue (`INV-B1`).
+/// Pure sequence-based `±3 aa` von Heijne `(-3, -1)` cleavage snapping for admitted
+/// (`p_sec_spi >= SP_HARD_CONFLICT_MIN_POSTERIOR == 0.50`) `PVTOPO01` `Sec/SPI` predictions whose
+/// raw Viterbi argmax lands on a cleavage-blocked residue (`INV-B1`, `INV-SP-SNAP-FLOOR-SSOT-1`).
 ///
 /// Ranks biochemically competent candidates in `[max(15, raw - 3)..=min(L - 1, raw + 3)]` by
 /// exact Bayesian log-score `ln(p_cleave_crf(c).max(1e-4)) + ln(L_vonHeijne(-3, -1, +1))`,
 /// breaking ties by proximity `|c - raw|` and then smaller `c`. Returns `raw_end` unchanged when
-/// already unblocked, below `0.80` posterior, or no competent site exists in `±3 aa`.
+/// already unblocked, below `0.50` posterior, or no competent site exists in `±3 aa`.
 #[must_use]
 pub(crate) fn snap_sec_spi_cleavage_if_blocked(
     pred: &PvTopoPrediction,
@@ -1599,12 +1600,48 @@ fn resolve_spine_afdb_3d_features<S: VaultStorage>(
     None
 }
 
-/// Queries `PVTOPO01 v2` (1D) on `wt_residues` for `try_detect_wt_spase_i_block_on_ref` (`INV-W7-8`),
-/// falling back to `None` if `wt_residues` is outside `[19..=u16::MAX]` or no `Sec/SPI` is predicted.
+/// Borrowed optional modalities (`22-ch Ekeberg MSA`, full-length commercial `AFDB 6-ch 3D`,
+/// and coarse superkingdom taxonomy) for `PVTOPO01 v3` WT `Sec/SPI` cleavage detection
+/// (`INV-OPT-SP-MSA-PARITY-2`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PvTopoWtSpModalities<'a> {
+    pub(crate) msa: Option<&'a pvault_query::service::PvTopoMsaFeatures>,
+    pub(crate) afdb_3d: Option<&'a PvTopoAfdb3dFeatures>,
+    pub(crate) coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy,
+}
+
+impl Default for PvTopoWtSpModalities<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            msa: None,
+            afdb_3d: None,
+            coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+        }
+    }
+}
+
+/// Cohesive vault-backed context for resolving WT `Sec/SPI` cleavage via `PVTOPO01 v3` with
+/// identical MSA, full-length AFDB 3D, and coarse-taxonomy modalities as `build_spine_pvtopo_cache`
+/// (`INV-OPT-SP-MSA-PARITY-2`).
+pub(crate) struct VaultPvTopoSpContext<'a, S: VaultStorage> {
+    pub(crate) reader: &'a VaultReader<S>,
+    pub(crate) structure_vault: Option<&'a StructureVaultReader<LocalP3dMmapStorage>>,
+    pub(crate) tax_view: Option<&'a TaxPvtaxView>,
+    pub(crate) primary_cluster_id: Option<ClusterId>,
+    pub(crate) exact_seq_id: Option<SeqId>,
+    pub(crate) universe_mask: Option<&'a roaring::RoaringBitmap>,
+    pub(crate) primary_3d: Option<&'a PrecomputedCluster3d>,
+}
+
+/// Queries `PVTOPO01 v3` on `wt_residues` with explicit optional MSA, full-length AFDB 3D, and
+/// coarse-taxonomy modalities, applying the canonical Stage-1 `>= 0.50` posterior gate and
+/// `±3 aa` von Heijne `(-3, -1)` cleavage snapping (`INV-OPT-SP-MSA-PARITY-2`, `INV-B1`).
 #[must_use]
-pub(crate) fn detect_wt_sp_end_with_pvtopo(
+pub(crate) fn detect_wt_sp_end_with_pvtopo_modalities(
     topo_model: &MappedPvTopoModel,
     wt_residues: &[Residue],
+    modalities: &PvTopoWtSpModalities<'_>,
 ) -> Option<u16> {
     if wt_residues.len() < MIN_PVTOPO_SEQ_LEN
         || wt_residues.len() > usize::from(u16::MAX)
@@ -1613,9 +1650,106 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
         return None;
     }
     let view = topo_model.view().ok()?;
-    let inp = PvTopoInput::from_residues(wt_residues);
+    let mut inp = PvTopoInput::from_residues(wt_residues).with_coarse_tax(modalities.coarse_tax);
+    if let Some(msa) = modalities.msa
+        && msa.has_any_msa_col()
+    {
+        inp = inp.with_msa(PvTopoMsaInput {
+            profile_f32: &msa.profile_f32,
+            has_msa_col: &msa.has_msa_col,
+        });
+    }
+    if let Some(s3d) = modalities.afdb_3d {
+        inp = inp.with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d.features_f32,
+            has_3d_col: &s3d.has_3d_col,
+        });
+    }
     let pred = with_tls_pvtopo_scratch(|scratch| infer_pvtopo(&view, &inp, scratch).ok())?;
     validated_sec_spi_cleavage_end_with_residues(&pred, Some(wt_residues))
+}
+
+/// Queries `PVTOPO01 v3` on `wt_residues` using the vault's 22-channel Ekeberg MSA profile,
+/// coarse taxonomy, and full-length commercial AFDB 6-channel 3D features (matching
+/// [`build_spine_pvtopo_cache`] 1:1 while honoring tenant `universe_mask` isolation;
+/// `INV-OPT-SP-MSA-PARITY-2`).
+#[must_use]
+pub(crate) fn detect_wt_sp_end_with_pvtopo_in_vault<S: VaultStorage>(
+    topo_model: &MappedPvTopoModel,
+    wt_residues: &[Residue],
+    vault_ctx: &VaultPvTopoSpContext<'_, S>,
+) -> Option<u16> {
+    if wt_residues.len() < MIN_PVTOPO_SEQ_LEN
+        || wt_residues.len() > usize::from(u16::MAX)
+        || !has_any_canonical_aa(wt_residues)
+    {
+        return None;
+    }
+    let tax_id = resolve_chain_tax_id(
+        vault_ctx.reader,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+    );
+    let coarse_tax = resolve_pvtopo_coarse_taxonomy(vault_ctx.tax_view, tax_id);
+    let msa_feats = extract_pvtopo_msa_features(
+        vault_ctx.reader,
+        wt_residues,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+        PvTopoPrecomputedHits::Unsearched,
+        vault_ctx.universe_mask,
+    );
+    let afdb_feats = resolve_spine_afdb_3d_features(
+        vault_ctx.structure_vault,
+        vault_ctx.primary_3d,
+        None,
+        vault_ctx.reader,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+        wt_residues,
+    );
+    let modalities = PvTopoWtSpModalities {
+        msa: msa_feats.has_any_msa_col().then_some(&msa_feats),
+        afdb_3d: afdb_feats.as_ref(),
+        coarse_tax,
+    };
+    detect_wt_sp_end_with_pvtopo_modalities(topo_model, wt_residues, &modalities)
+}
+
+/// Extracts strictly full-length commercial AFDB 6-channel 3D features for a standalone
+/// `PrecomputedCluster3d` handle without an attached sequence vault (`INV-OPT-SP-MSA-PARITY-2`).
+#[must_use]
+pub(crate) fn extract_standalone_afdb_3d_features(
+    p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    primary_3d: Option<&PrecomputedCluster3d>,
+    wt_residues: &[Residue],
+) -> Option<PvTopoAfdb3dFeatures> {
+    let (p3d, candidate) = (p3d_reader?, primary_3d?);
+    let is_afdb = candidate
+        .resolved_3d
+        .structure_source
+        .is_some_and(is_pvtopo_eligible_afdb_source);
+    if !is_afdb || candidate.atoms0.len() != wt_residues.len() {
+        return None;
+    }
+    let cid = candidate.p3d_chain_id()?;
+    let chain = p3d.load_chain(cid).ok()?;
+    extract_pvtopo_afdb_3d_features_from_chain(&chain, &candidate.atoms0, wt_residues)
+}
+
+/// Queries `PVTOPO01 v3` (1D single-sequence) on `wt_residues` for
+/// `try_detect_wt_spase_i_block_on_ref` (`INV-W7-8`), falling back to `None` if `wt_residues` is
+/// outside `[19..=u16::MAX]` or no `Sec/SPI` is predicted.
+#[must_use]
+pub(crate) fn detect_wt_sp_end_with_pvtopo(
+    topo_model: &MappedPvTopoModel,
+    wt_residues: &[Residue],
+) -> Option<u16> {
+    detect_wt_sp_end_with_pvtopo_modalities(
+        topo_model,
+        wt_residues,
+        &PvTopoWtSpModalities::default(),
+    )
 }
 
 /// Output of the interval-scoped `PVTOPO01 v3 + RM-177` 3D membrane-slab hybrid.

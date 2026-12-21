@@ -89,7 +89,9 @@ use self::interfaces::{
 };
 use super::frames::{CassetteStripKind, ResolvedChainTemplateEntry};
 use super::holo_propagate::ValidatedHoloCofactorResult;
-use super::motifs::scan_sequence_motifs_with_projected_3di;
+use super::motifs::{
+    filter_biophysically_impossible_sp_motifs, scan_sequence_motifs_with_projected_3di,
+};
 use super::{EvaluatedChainKind, PrecomputedChainSpine};
 use crate::ExactMemberAnchor;
 use crate::surface_and_rescue::{
@@ -332,11 +334,16 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             vetted_primary_metal_atom_contacts: holo.vetted_primary_metal_atom_contacts.as_ref(),
             direct_primary_verified_cofactors: &holo.direct_primary_verified_cofactors,
         });
-        let matched_motifs = scan_sequence_motifs_with_projected_3di(
+        let mut matched_motifs = scan_sequence_motifs_with_projected_3di(
             chain_slice,
             resolved.primary_3d.as_deref(),
             core.projection.as_ref(),
         );
+        let has_active_sec_spi = pvtopo.as_ref().map_or(
+            core.soluble_core_crop.signal_peptide_cleavage_pos.is_some(),
+            |cache| cache.cleavage_end0.is_some(),
+        );
+        filter_biophysically_impossible_sp_motifs(&mut matched_motifs, has_active_sec_spi);
         PrecomputedChainSpine {
             matched_motifs,
             pre_resolved_3d: resolved.primary_3d,

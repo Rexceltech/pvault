@@ -83,6 +83,9 @@ impl SolubleCoreCropDto {
                 .into_iter()
                 .filter(|hit| {
                     hit.motif_id != crate::prosite::ExcisedFunctionalMotifId::NesCrm1
+                        && !(hit.motif_id
+                            == crate::prosite::ExcisedFunctionalMotifId::MyristoylationNGly
+                            && self.signal_peptide_cleavage_pos.is_some())
                         && !self.topology_spans.iter().any(|sp| {
                             matches!(
                                 sp.kind,

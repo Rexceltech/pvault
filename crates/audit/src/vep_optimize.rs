@@ -7,7 +7,10 @@
 //! `allowed_aas` constraint merging, and hoisted 1D/3D biophysical developability cross-checks.
 
 use crate::chain_eval::motifs::scan_mature_nglyc_sequon_spans;
-use crate::chain_eval::pvtopo::detect_wt_sp_end_with_pvtopo;
+use crate::chain_eval::pvtopo::{
+    PvTopoWtSpModalities, VaultPvTopoSpContext, detect_wt_sp_end_with_pvtopo_in_vault,
+    detect_wt_sp_end_with_pvtopo_modalities, extract_standalone_afdb_3d_features,
+};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::Domain3dModality;
 use crate::vep_landscape::{
@@ -28,8 +31,10 @@ use pvault_core::biophysics::{
     PROTEIN_SOL_LOW_THRESHOLD, is_in_ph74_isoelectric_zone, signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{build_tm_helix_mask, clean_zero_f32, project_seq_mask_to_atoms};
-use pvault_core::types::{PolypeptideSlice, Residue, StructureSource};
-use pvault_query::service::{MappedPvTopoModel, StagedStructureResolver};
+use pvault_core::types::{ConstructSpan1, PolypeptideSlice, Residue, StructureSource};
+#[cfg(test)]
+use pvault_query::service::MappedPvTopoModel;
+use pvault_query::service::StagedStructureResolver;
 use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -56,6 +61,11 @@ pub const DEFAULT_OPTIMIZE_MIN_HAMMING: u16 = 1;
 
 /// Default deterministic PRNG seed (`42`).
 pub const DEFAULT_OPTIMIZE_SEED: u64 = 42;
+
+/// Canonical optimization objective statement clarifying that candidates strictly maximize pure
+/// calibrated `PVVEP08` `total_delta_e` (nats) while developability metrics are zero-weight
+/// diagnostic telemetry (`INV-OPT-TOWER-UNITS-4`).
+pub const OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS: &str = "maximize_pvvep08_total_delta_e_nats; developability is diagnostic telemetry (zero penalty weight)";
 
 const DEFAULT_BEAM_WIDTH: usize = 16;
 const DEFAULT_MCMC_CHAINS: usize = 4;
@@ -278,6 +288,15 @@ pub struct OptimizedConstructCandidateDto {
     pub total_delta_e: f32,
     pub additive_delta_e: f32,
     pub epistatic_delta_e: f32,
+    /// Pass-1 unattenuated `EvoTowerV6` total ΔE in calibrated physical nats (`None` when Evo
+    /// tower is inactive or uncovered at mutated sites; `INV-OPT-TOWER-UNITS-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evo_delta_e: Option<f32>,
+    /// Pass-1 unattenuated `Struct3dTowerV4` total ΔE in calibrated physical nats (`None` when 3D
+    /// tower is inactive, all mutated sites are unmodeled, or any site is `template_mismatch`;
+    /// clamped `<= 0.0` on `cofactor_blind` sites; `INV-OPT-TOWER-UNITS-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub struct3d_delta_e: Option<f32>,
     pub mutated_sequence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developability: Option<ConstructDevelopabilityDeltaDto>,
@@ -292,6 +311,14 @@ pub struct ConstructOptimizeResponseDto {
     pub seq_len: usize,
     pub regime: VepLandscapeRegime,
     pub score_unit: String,
+    /// Explicit optimization objective & diagnostic telemetry contract (`INV-OPT-TOWER-UNITS-4`).
+    pub objective: String,
+    /// 1-based closed residue span on which developability metrics were computed
+    /// (`(sp_end + 1)..=seq_len` when a cleaved SP is detected under `Secreted` intent,
+    /// `1..=seq_len` when full-length developability is active, `None` when skipped;
+    /// `INV-OPT-MATURE-DEV-COORDS-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developability_span: Option<ConstructSpan1>,
     pub sigma_fused_nats: f32,
     pub neff: f32,
     pub vep_model_label: String,
@@ -627,10 +654,10 @@ struct AssembledSiteConstraints {
     functional_locks: Vec<FunctionalSiteLockEntryDto>,
 }
 
-struct AutoLockContext<'a> {
+#[derive(Copy, Clone, Debug)]
+struct AutoLockContext {
     lock_policy: FunctionalLockPolicy,
-    intent: ConstructCompartmentIntent,
-    topo_model: Option<&'a MappedPvTopoModel>,
+    detected_sp_end1: Option<u16>,
 }
 
 fn apply_safety_and_functional_locks(
@@ -697,10 +724,59 @@ fn apply_safety_and_functional_locks(
     }
 }
 
-fn detect_optimizer_sp_cleavage_end(
+fn detect_optimizer_sp_cleavage_end<S: VaultStorage>(
+    ctx: &VepDriverContext<'_, S>,
+    landscape: &VepLandscapeResult,
+    intent: ConstructCompartmentIntent,
+) -> Option<u16> {
+    if !matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) || landscape.window_start_1 != 1
+    {
+        return None;
+    }
+    let wt_residues = &landscape.wt_residues;
+    let topo_model = ctx
+        .service
+        .and_then(pvault_query::service::VaultService::topo_model);
+    let end1 = if let Some(model) = topo_model {
+        if let Some(svc) = ctx.service {
+            let vault_ctx = VaultPvTopoSpContext {
+                reader: svc.reader().as_ref(),
+                structure_vault: ctx.p3d_reader.as_deref(),
+                tax_view: ctx.tax_reader.as_deref(),
+                primary_cluster_id: landscape.primary_cluster_id,
+                exact_seq_id: landscape.pinned_seq_id,
+                universe_mask: svc.universe_mask(),
+                primary_3d: landscape.resolved_p3d.as_deref(),
+            };
+            detect_wt_sp_end_with_pvtopo_in_vault(model, wt_residues, &vault_ctx)?
+        } else {
+            let afdb_3d = extract_standalone_afdb_3d_features(
+                ctx.p3d_reader.as_deref(),
+                landscape.resolved_p3d.as_deref(),
+                wt_residues,
+            );
+            let modalities = PvTopoWtSpModalities {
+                msa: None,
+                afdb_3d: afdb_3d.as_ref(),
+                coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+            };
+            detect_wt_sp_end_with_pvtopo_modalities(model, wt_residues, &modalities)?
+        }
+    } else {
+        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(wt_residues))?
+    };
+    (usize::from(end1) < wt_residues.len()).then_some(end1)
+}
+
+#[cfg(test)]
+fn detect_optimizer_sp_cleavage_end_with_modalities(
     wt_residues: &[Residue],
     intent: ConstructCompartmentIntent,
     topo_model: Option<&MappedPvTopoModel>,
+    modalities: &PvTopoWtSpModalities<'_>,
 ) -> Option<u16> {
     if !matches!(
         intent,
@@ -709,7 +785,7 @@ fn detect_optimizer_sp_cleavage_end(
         return None;
     }
     let end1 = if let Some(model) = topo_model {
-        detect_wt_sp_end_with_pvtopo(model, wt_residues)?
+        detect_wt_sp_end_with_pvtopo_modalities(model, wt_residues, modalities)?
     } else {
         signal_peptide_cleavage_pos(PolypeptideSlice::full_length(wt_residues))?
     };
@@ -782,7 +858,7 @@ fn collect_low_plddt_disordered_tail_mask(landscape: &VepLandscapeResult) -> Opt
 
 fn apply_sp_unaligned_and_disordered_auto_locks(
     landscape: &VepLandscapeResult,
-    auto_ctx: &AutoLockContext<'_>,
+    auto_ctx: AutoLockContext,
     constraints: &mut [SiteConstraint],
     origins: &mut [SiteLockOrigin],
     reason_masks: &mut [u16],
@@ -790,11 +866,7 @@ fn apply_sp_unaligned_and_disordered_auto_locks(
     if !auto_ctx.lock_policy.is_auto_lock() {
         return;
     }
-    if let Some(sp_end1) = detect_optimizer_sp_cleavage_end(
-        &landscape.wt_residues,
-        auto_ctx.intent,
-        auto_ctx.topo_model,
-    ) {
+    if let Some(sp_end1) = auto_ctx.detected_sp_end1 {
         let sp_end = usize::from(sp_end1).min(constraints.len());
         for i in 0..sp_end {
             constraints[i] = SiteConstraint::Locked;
@@ -949,7 +1021,7 @@ fn assemble_functional_lock_entries(
 fn build_site_constraints(
     landscape: &VepLandscapeResult,
     validated: &ValidatedOptimizeRequest,
-    auto_ctx: &AutoLockContext<'_>,
+    auto_ctx: AutoLockContext,
 ) -> anyhow::Result<AssembledSiteConstraints> {
     let seq_len = landscape.wt_aa.len();
     if seq_len == 0 || seq_len > MAX_VEP_SEQ_LEN {
@@ -1059,9 +1131,13 @@ struct WtSurface3dBaseline {
     /// Calibrated per-atom predicted pLDDT (`0..=100`, `255` sentinel), present strictly when
     /// `p3d.quality_track()` is [`PerResidue3dQuality::PredictedPlddt`] (`INV-B4`).
     predicted_plddt: Option<Vec<u8>>,
+    /// 0-based start of mature polypeptide (`sp_end` under `Secreted` with cleaved SP, else `0`).
+    mature_start0: usize,
 }
 
 struct DevelopabilityBaseline {
+    mature_start0: usize,
+    developability_span: Option<ConstructSpan1>,
     pi_wt: f32,
     net_charge_ph74_wt: f32,
     gravy_wt: f32,
@@ -1078,10 +1154,12 @@ fn push_span_key(
     label: &'static str,
     start0: usize,
     len: usize,
+    pos_offset0: usize,
 ) {
+    let abs_start0 = start0.saturating_add(pos_offset0);
     if let (Ok(p1), Ok(e1)) = (
-        u16::try_from(start0.saturating_add(1)),
-        u16::try_from(start0.saturating_add(len)),
+        u16::try_from(abs_start0.saturating_add(1)),
+        u16::try_from(abs_start0.saturating_add(len)),
     ) {
         out.insert(LiabilityKey {
             kind,
@@ -1094,6 +1172,7 @@ fn push_span_key(
 
 fn scan_dipeptide_and_protease_liabilities(
     residues: &[Residue],
+    pos_offset0: usize,
     intent: ConstructCompartmentIntent,
     host: Option<ExpressionHost>,
     out: &mut BTreeSet<LiabilityKey>,
@@ -1101,13 +1180,16 @@ fn scan_dipeptide_and_protease_liabilities(
     let allow_nglyc = intent != ConstructCompartmentIntent::Cytosolic
         && !matches!(host, Some(ExpressionHost::EColi));
     if allow_nglyc {
+        let offset_u16 = u16::try_from(pos_offset0).unwrap_or(u16::MAX);
         for sp in scan_mature_nglyc_sequon_spans(residues, None, None) {
-            out.insert(LiabilityKey {
-                kind: IntroducedLiabilityKind::NGlycosylation,
-                label: "N-glycosylation (NxS/T)",
-                pos_1based: sp.start_1based(),
-                span_end_1based: sp.end_1based(),
-            });
+            if let Some(shifted) = sp.checked_shift(offset_u16) {
+                out.insert(LiabilityKey {
+                    kind: IntroducedLiabilityKind::NGlycosylation,
+                    label: "N-glycosylation (NxS/T)",
+                    pos_1based: shifted.start_1based(),
+                    span_end_1based: shifted.end_1based(),
+                });
+            }
         }
     }
 
@@ -1120,6 +1202,7 @@ fn scan_dipeptide_and_protease_liabilities(
                     "Deamidation (NG)",
                     i,
                     2,
+                    pos_offset0,
                 );
             }
             (Residue::N, Residue::S) => {
@@ -1129,6 +1212,7 @@ fn scan_dipeptide_and_protease_liabilities(
                     "Deamidation (NS)",
                     i,
                     2,
+                    pos_offset0,
                 );
             }
             (Residue::D, Residue::G) => {
@@ -1138,6 +1222,7 @@ fn scan_dipeptide_and_protease_liabilities(
                     "Asp isomerization (DG)",
                     i,
                     2,
+                    pos_offset0,
                 );
             }
             (Residue::D, Residue::S) => {
@@ -1147,27 +1232,30 @@ fn scan_dipeptide_and_protease_liabilities(
                     "Asp isomerization (DS)",
                     i,
                     2,
+                    pos_offset0,
                 );
             }
             _ => {}
         }
     }
 
-    scan_protease_liabilities(residues, intent, host, out);
+    scan_protease_liabilities(residues, pos_offset0, intent, host, out);
 }
 
 fn scan_protease_liabilities(
     residues: &[Residue],
+    pos_offset0: usize,
     intent: ConstructCompartmentIntent,
     host: Option<ExpressionHost>,
     out: &mut BTreeSet<LiabilityKey>,
 ) {
-    scan_short_protease_liabilities(residues, intent, host, out);
-    scan_long_protease_liabilities(residues, out);
+    scan_short_protease_liabilities(residues, pos_offset0, intent, host, out);
+    scan_long_protease_liabilities(residues, pos_offset0, out);
 }
 
 fn scan_short_protease_liabilities(
     residues: &[Residue],
+    pos_offset0: usize,
     intent: ConstructCompartmentIntent,
     host: Option<ExpressionHost>,
     out: &mut BTreeSet<LiabilityKey>,
@@ -1185,6 +1273,7 @@ fn scan_short_protease_liabilities(
                 "Factor Xa (I[DE]GR)",
                 i,
                 4,
+                pos_offset0,
             );
         }
     }
@@ -1199,6 +1288,7 @@ fn scan_short_protease_liabilities(
                 "Enterokinase (DDDDK)",
                 i,
                 5,
+                pos_offset0,
             );
         }
         if w[0] == Residue::D
@@ -1213,6 +1303,7 @@ fn scan_short_protease_liabilities(
                 "Caspase-3/7 (DEVD[GASC])",
                 i,
                 5,
+                pos_offset0,
             );
         }
         if allow_furin
@@ -1229,12 +1320,17 @@ fn scan_short_protease_liabilities(
                 "Furin/PCSK (Rx[RK]R)",
                 i,
                 4,
+                pos_offset0,
             );
         }
     }
 }
 
-fn scan_long_protease_liabilities(residues: &[Residue], out: &mut BTreeSet<LiabilityKey>) {
+fn scan_long_protease_liabilities(
+    residues: &[Residue],
+    pos_offset0: usize,
+    out: &mut BTreeSet<LiabilityKey>,
+) {
     // Thrombin: LVPRGS (6 aa)
     for (i, w) in residues.windows(6).enumerate() {
         if w == [
@@ -1251,6 +1347,7 @@ fn scan_long_protease_liabilities(residues: &[Residue], out: &mut BTreeSet<Liabi
                 "Thrombin (LVPRGS)",
                 i,
                 6,
+                pos_offset0,
             );
         }
     }
@@ -1268,6 +1365,7 @@ fn scan_long_protease_liabilities(residues: &[Residue], out: &mut BTreeSet<Liabi
                 "TEV (Ex[LIVM]YxQ[GAS])",
                 i,
                 7,
+                pos_offset0,
             );
         }
     }
@@ -1289,6 +1387,7 @@ fn scan_long_protease_liabilities(residues: &[Residue], out: &mut BTreeSet<Liabi
                 "HRV-3C (LEVLFQGP)",
                 i,
                 8,
+                pos_offset0,
             );
         }
     }
@@ -1297,6 +1396,7 @@ fn scan_long_protease_liabilities(residues: &[Residue], out: &mut BTreeSet<Liabi
 fn build_wt_surface_3d_baseline(
     landscape: &VepLandscapeResult,
     intent: ConstructCompartmentIntent,
+    mature_start0: usize,
 ) -> Option<WtSurface3dBaseline> {
     let p3d = landscape.resolved_p3d.as_deref()?;
     let active_3d = p3d.active_3d_residues();
@@ -1339,12 +1439,43 @@ fn build_wt_surface_3d_baseline(
         None
     };
 
-    let mut input = HseSapInput::new(&p3d.atoms0);
+    // INV-OPT-MATURE-DEV-COORDS-3: excise cleaved signal-peptide atoms `0..mature_start0` from
+    // `HseSapInput` (both `excised_atom_mask` for Shrake-Rupley SASA / SAP / quality masks and
+    // non-finite coordinates so `accumulate_hse_and_coord_8a_unmapped` never counts cleaved SP
+    // atoms toward mature `hse_up`) on full-length AFDB templates.
+    let excised_sp_atom_mask = if mature_start0 > 0 {
+        let mut sp_seq_mask = vec![false; landscape.wt_residues.len()];
+        let sp_lim = mature_start0.min(sp_seq_mask.len());
+        sp_seq_mask[..sp_lim].fill(true);
+        project_seq_mask_to_atoms(Some(&sp_seq_mask), &ref_to_atom, atoms_len)
+    } else {
+        None
+    };
+    let excised_atoms_owned = excised_sp_atom_mask.as_deref().map(|mask| {
+        let mut cloned = p3d.atoms0.clone();
+        let nan_atom = pvault_3d::nerf::BackboneResidueAtoms {
+            n: [f32::NAN; 3],
+            ca: [f32::NAN; 3],
+            c: [f32::NAN; 3],
+            o: [f32::NAN; 3],
+            cb: [f32::NAN; 3],
+        };
+        for (slot, &is_excised) in cloned.iter_mut().zip(mask.iter()) {
+            if is_excised {
+                *slot = nan_atom;
+            }
+        }
+        cloned
+    });
+    let effective_atoms = excised_atoms_owned.as_deref().unwrap_or(&p3d.atoms0);
+
+    let mut input = HseSapInput::new(effective_atoms);
     input.residues = Some(&wt_atom_residues);
     input.native_residues = Some(&active_3d[..atoms_len]);
     input.quality_track = p3d.quality_track();
     input.quaternary_interface_mask = landscape.quaternary_interface_mask.as_deref();
     input.membrane_tm_atom_mask = membrane_tm_atom_mask.as_deref();
+    input.excised_atom_mask = excised_sp_atom_mask.as_deref();
     input.polymer_gap_runs = &p3d.resolved_3d.ensemble.state0.gap_runs;
     input.chi_frame = Domain3dModality::trusted_chi_frame_for_template(p3d);
 
@@ -1360,6 +1491,7 @@ fn build_wt_surface_3d_baseline(
         ref_to_atom,
         profile,
         predicted_plddt,
+        mature_start0,
     })
 }
 
@@ -1367,17 +1499,36 @@ fn build_developability_baseline(
     landscape: &VepLandscapeResult,
     intent: ConstructCompartmentIntent,
     host: Option<ExpressionHost>,
+    detected_sp_end1: Option<u16>,
 ) -> DevelopabilityBaseline {
-    let wt_comp = AaComposition::from_residues(&landscape.wt_residues);
+    let seq_len = landscape.wt_residues.len();
+    let mature_start0 = if intent == ConstructCompartmentIntent::Secreted {
+        detected_sp_end1
+            .map(usize::from)
+            .filter(|&end| end > 0 && end < seq_len)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let developability_span = u16::try_from(mature_start0.saturating_add(1))
+        .ok()
+        .zip(u16::try_from(seq_len).ok())
+        .and_then(|(s1, e1)| ConstructSpan1::from_raw_1based(s1, e1));
+
+    let wt_mature = &landscape.wt_residues[mature_start0..];
+    let wt_comp = AaComposition::from_residues(wt_mature);
     let mut wt_liabilities = BTreeSet::new();
     scan_dipeptide_and_protease_liabilities(
-        &landscape.wt_residues,
+        wt_mature,
+        mature_start0,
         intent,
         host,
         &mut wt_liabilities,
     );
-    let surface_3d = build_wt_surface_3d_baseline(landscape, intent);
+    let surface_3d = build_wt_surface_3d_baseline(landscape, intent, mature_start0);
     DevelopabilityBaseline {
+        mature_start0,
+        developability_span,
         pi_wt: clean_finite_f32(wt_comp.isoelectric_point()),
         net_charge_ph74_wt: clean_finite_f32(wt_comp.net_charge_ph74()),
         gravy_wt: clean_finite_f32(wt_comp.gravy()),
@@ -1408,9 +1559,14 @@ fn evaluate_candidate_surface_3d(
     let mut exposed_hydrophobic_gain = 0u16;
     let mut max_sap = 0.0_f32;
     let mut any_folded_mapped = false;
+    let mut mature_mut_count = 0usize;
 
     for m in &cand.mutations {
         let pos0 = usize::from(m.pos);
+        if pos0 < surface.mature_start0 {
+            continue;
+        }
+        mature_mut_count += 1;
         let Some(atom_idx) = surface.ref_to_atom.get(pos0).copied().flatten() else {
             unmapped = unmapped.saturating_add(1);
             continue;
@@ -1459,7 +1615,7 @@ fn evaluate_candidate_surface_3d(
     }
 
     let mut note = String::new();
-    let total = cand.mutations.len();
+    let total = mature_mut_count;
     if any_folded_mapped {
         let _ = write!(
             note,
@@ -1543,6 +1699,7 @@ fn build_developability_warnings(
 
 fn apply_mutations_to_scratch_and_collect_cys(
     cand: &OptimizedConstruct,
+    mature_start0: usize,
     scratch: &mut [Residue],
 ) -> (Vec<u16>, Vec<IntroducedMotifLiabilityDto>) {
     let mut introduced_free_cys_positions = Vec::new();
@@ -1553,7 +1710,7 @@ fn apply_mutations_to_scratch_and_collect_cys(
             if let Some(slot) = scratch.get_mut(pos0) {
                 *slot = mut_res;
             }
-            if mut_res == Residue::C && m.wt != Residue::C.as_u8() {
+            if pos0 >= mature_start0 && mut_res == Residue::C && m.wt != Residue::C.as_u8() {
                 let pos1 = m.pos.saturating_add(1);
                 introduced_free_cys_positions.push(pos1);
                 introduced_liabilities.push(IntroducedMotifLiabilityDto {
@@ -1575,9 +1732,10 @@ fn evaluate_candidate_developability(
     mut_liabilities_buf: &mut BTreeSet<LiabilityKey>,
 ) -> ConstructDevelopabilityDeltaDto {
     let (introduced_free_cys_positions, mut introduced_liabilities) =
-        apply_mutations_to_scratch_and_collect_cys(cand, scratch);
+        apply_mutations_to_scratch_and_collect_cys(cand, baseline.mature_start0, scratch);
 
-    let mut_comp = AaComposition::from_residues(scratch);
+    let mature_scratch = &scratch[baseline.mature_start0..];
+    let mut_comp = AaComposition::from_residues(mature_scratch);
     let pi_mutant = clean_finite_f32(mut_comp.isoelectric_point());
     let net_charge_ph74_mutant = clean_finite_f32(mut_comp.net_charge_ph74());
     let gravy_mutant = clean_finite_f32(mut_comp.gravy());
@@ -1585,7 +1743,8 @@ fn evaluate_candidate_developability(
 
     mut_liabilities_buf.clear();
     scan_dipeptide_and_protease_liabilities(
-        scratch,
+        mature_scratch,
+        baseline.mature_start0,
         baseline.intent,
         baseline.host,
         mut_liabilities_buf,
@@ -1696,24 +1855,21 @@ impl PvvepOptimizeService {
                 staged_resolver: req.staged_resolver,
             },
         )?;
-        let topo_model = ctx
-            .service
-            .and_then(pvault_query::service::VaultService::topo_model);
-        Self::optimize_from_landscape(&landscape, req, &validated, topo_model)
+        let detected_sp_end1 = detect_optimizer_sp_cleavage_end(ctx, &landscape, req.intent);
+        Self::optimize_from_landscape(&landscape, req, &validated, detected_sp_end1)
     }
 
     fn optimize_from_landscape(
         landscape: &VepLandscapeResult,
         req: &PvvepOptimizeRequest<'_>,
         validated: &ValidatedOptimizeRequest,
-        topo_model: Option<&MappedPvTopoModel>,
+        detected_sp_end1: Option<u16>,
     ) -> anyhow::Result<ConstructOptimizeResponseDto> {
         let auto_ctx = AutoLockContext {
             lock_policy: req.lock_policy,
-            intent: req.intent,
-            topo_model,
+            detected_sp_end1,
         };
-        let assembled = build_site_constraints(landscape, validated, &auto_ctx)?;
+        let assembled = build_site_constraints(landscape, validated, auto_ctx)?;
         let min_m = usize::from(validated.min_mutations.get());
         let max_m = usize::from(validated.max_mutations.get());
         if min_m > assembled.mutable_sites_count {
@@ -1746,40 +1902,13 @@ impl PvvepOptimizeService {
             req.strategy.to_core_strategy(req.seed),
         )?;
 
+        let baseline = req.developability_mode.is_enabled().then(|| {
+            build_developability_baseline(landscape, req.intent, req.host, detected_sp_end1)
+        });
+        let developability_span = baseline.as_ref().and_then(|b| b.developability_span);
+        let candidates = assemble_candidate_dtos(landscape, &raw_candidates, baseline.as_ref());
+
         let wt_seq: String = landscape.wt_residues.iter().map(|r| r.to_char()).collect();
-        let baseline = req
-            .developability_mode
-            .is_enabled()
-            .then(|| build_developability_baseline(landscape, req.intent, req.host));
-        let mut scratch = landscape.wt_residues.clone();
-        let mut mut_liabilities_buf = BTreeSet::new();
-
-        let mut candidates = Vec::with_capacity(raw_candidates.len());
-        for (idx, cand) in raw_candidates.iter().enumerate() {
-            let mutations = format_mutations(cand);
-            let mutation_summary = mutations
-                .iter()
-                .map(|m| m.notation.as_str())
-                .collect::<Vec<_>>()
-                .join(":");
-            let mutated_sequence = build_mutated_sequence(&landscape.wt_residues, cand);
-            let developability = baseline.as_ref().map(|b| {
-                evaluate_candidate_developability(b, cand, &mut scratch, &mut mut_liabilities_buf)
-            });
-            let rank = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
-            candidates.push(OptimizedConstructCandidateDto {
-                rank,
-                mutations,
-                mutation_summary,
-                hamming_from_wt: cand.hamming_from_wt,
-                total_delta_e: f64_to_clean_f32(cand.total_delta_e),
-                additive_delta_e: f64_to_clean_f32(cand.additive_delta_e),
-                epistatic_delta_e: f64_to_clean_f32(cand.epistatic_delta_e),
-                mutated_sequence,
-                developability,
-            });
-        }
-
         let lock_coverage_note = build_lock_coverage_note(landscape, req.lock_policy);
         Ok(ConstructOptimizeResponseDto {
             target_label: landscape.target_label.clone(),
@@ -1787,6 +1916,8 @@ impl PvvepOptimizeService {
             seq_len: landscape.wt_residues.len(),
             regime: landscape.regime,
             score_unit: VEP_SCORE_UNIT_CALIBRATED_NATS.to_owned(),
+            objective: OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS.to_owned(),
+            developability_span,
             sigma_fused_nats: f64_to_clean_f32(landscape.fused.sigma_fused_nats()),
             neff: clean_finite_f32(landscape.neff),
             vep_model_label: landscape.vep_model_label.clone(),
@@ -1802,6 +1933,52 @@ impl PvvepOptimizeService {
             candidates,
         })
     }
+}
+
+fn assemble_candidate_dtos(
+    landscape: &VepLandscapeResult,
+    raw_candidates: &[OptimizedConstruct],
+    baseline: Option<&DevelopabilityBaseline>,
+) -> Vec<OptimizedConstructCandidateDto> {
+    let mut scratch = landscape.wt_residues.clone();
+    let mut mut_liabilities_buf = BTreeSet::new();
+    let mut mut_pairs_buf: Vec<(usize, u8)> = Vec::new();
+    let mut candidates = Vec::with_capacity(raw_candidates.len());
+
+    for (idx, cand) in raw_candidates.iter().enumerate() {
+        let mutations = format_mutations(cand);
+        let mutation_summary = mutations
+            .iter()
+            .map(|m| m.notation.as_str())
+            .collect::<Vec<_>>()
+            .join(":");
+        let mutated_sequence = build_mutated_sequence(&landscape.wt_residues, cand);
+        let developability = baseline.map(|b| {
+            evaluate_candidate_developability(b, cand, &mut scratch, &mut mut_liabilities_buf)
+        });
+        mut_pairs_buf.clear();
+        mut_pairs_buf.extend(
+            cand.mutations
+                .iter()
+                .map(|m| (usize::from(m.pos), m.mut_aa)),
+        );
+        let (evo_delta_e, struct3d_delta_e) = landscape.score_candidate_tower_nats(&mut_pairs_buf);
+        let rank = u16::try_from(idx.saturating_add(1)).unwrap_or(u16::MAX);
+        candidates.push(OptimizedConstructCandidateDto {
+            rank,
+            mutations,
+            mutation_summary,
+            hamming_from_wt: cand.hamming_from_wt,
+            total_delta_e: f64_to_clean_f32(cand.total_delta_e),
+            additive_delta_e: f64_to_clean_f32(cand.additive_delta_e),
+            epistatic_delta_e: f64_to_clean_f32(cand.epistatic_delta_e),
+            evo_delta_e,
+            struct3d_delta_e,
+            mutated_sequence,
+            developability,
+        });
+    }
+    candidates
 }
 
 fn run_optimize_with_diversity_floor(
@@ -2141,6 +2318,10 @@ mod tests {
             site_template_mismatch,
             site_cofactor_blind,
             quaternary_interface_mask: None,
+            primary_cluster_id: None,
+            pinned_seq_id: None,
+            struct3d_col_covered: vec![true; l],
+            msa_col_covered: Vec::new(),
         }
     }
 
@@ -2455,8 +2636,12 @@ mod tests {
         ref_to_atom.extend((0..atoms_len).map(Some));
         let landscape =
             build_synthetic_landscape(wt_seq, &[], &[], &[], &[], Some(p3d), ref_to_atom);
-        let baseline =
-            build_developability_baseline(&landscape, ConstructCompartmentIntent::Cytosolic, None);
+        let baseline = build_developability_baseline(
+            &landscape,
+            ConstructCompartmentIntent::Cytosolic,
+            None,
+            None,
+        );
         let s3d = baseline.surface_3d.as_ref().expect("3d baseline");
         assert!(!s3d.profile.sap_globular_flags[20]);
 
@@ -2524,8 +2709,14 @@ mod tests {
         req_sec.intent = ConstructCompartmentIntent::Secreted;
         req_sec.max_mutations = 2;
         let val_sec = validate_request_pre_landscape(&req_sec).expect("val");
+        let sp_end_sec = detect_optimizer_sp_cleavage_end_with_modalities(
+            &sp_land.wt_residues,
+            req_sec.intent,
+            None,
+            &PvTopoWtSpModalities::default(),
+        );
         let resp_sec =
-            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, None)
+            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, sp_end_sec)
                 .expect("sec opt");
         assert!(
             resp_sec.functional_locks.iter().any(|l| {
@@ -2542,10 +2733,11 @@ mod tests {
             );
         }
 
-        // Override with UserOnly -> SP sites become mutable.
+        // Override with UserOnly -> SP sites become mutable, while mature developability span
+        // still tracks the cleaved secreted polypeptide (`19..=50`).
         req_sec.lock_policy = FunctionalLockPolicy::UserOnly;
         let resp_no_lock =
-            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, None)
+            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, sp_end_sec)
                 .expect("no-lock opt");
         assert!(
             !resp_no_lock
@@ -2751,15 +2943,23 @@ mod tests {
             None,
             vec![None; low_sol_wt.len()],
         );
-        let base_cyto =
-            build_developability_baseline(&low_land, ConstructCompartmentIntent::Cytosolic, None);
+        let base_cyto = build_developability_baseline(
+            &low_land,
+            ConstructCompartmentIntent::Cytosolic,
+            None,
+            None,
+        );
         assert!(
             base_cyto.solubility_wt < PROTEIN_SOL_LOW_THRESHOLD,
             "expected low-solubility WT (< {PROTEIN_SOL_LOW_THRESHOLD}), got {}",
             base_cyto.solubility_wt
         );
-        let base_mem =
-            build_developability_baseline(&low_land, ConstructCompartmentIntent::Membrane, None);
+        let base_mem = build_developability_baseline(
+            &low_land,
+            ConstructCompartmentIntent::Membrane,
+            None,
+            None,
+        );
         let w_cyto = build_developability_warnings(&base_cyto, 7.35, -0.02, Some(2));
         assert!(
             w_cyto
@@ -2780,6 +2980,605 @@ mod tests {
         assert!(
             w_mem.is_empty(),
             "Membrane intent with safe pI and positive solubility delta must not emit exposed hydrophobic warning: {w_mem:?}"
+        );
+    }
+
+    fn build_synthetic_tower_output(
+        l: usize,
+        h_i: Vec<[f32; NUM_AA_CHANNELS]>,
+    ) -> Pvvep07TowerOutput {
+        Pvvep07TowerOutput {
+            seq_len: l,
+            k_neighbors: 0,
+            h_i,
+            j_ij: Vec::new(),
+            hopfield: None,
+            indel_hmm_logits: vec![[0.0; 4]; l],
+            ins_aa_logits: vec![[0.0; NUM_AA_CHANNELS]; l],
+            graph: DualGraphTensors {
+                seq_len: l,
+                k_neighbors: 0,
+                nbr_idx: Vec::new(),
+                edge_mask: Vec::new(),
+                has_3d_edge: Vec::new(),
+                rev_edge_slot: Vec::new(),
+                apc_mi_val: Vec::new(),
+            },
+        }
+    }
+
+    fn build_synthetic_dual_or_single_tower_landscape(
+        seq: &str,
+        include_3d: bool,
+        include_evo: bool,
+        s3d_h_i: Vec<[f32; NUM_AA_CHANNELS]>,
+        evo_h_i: Vec<[f32; NUM_AA_CHANNELS]>,
+    ) -> VepLandscapeResult {
+        let wt_residues: Vec<Residue> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("canonical residue"))
+            .collect();
+        let wt_aa: Vec<u8> = wt_residues.iter().map(|r| r.as_u8()).collect();
+        let l = wt_aa.len();
+        let coords = vec![0.0_f32; l * 12];
+        let cmask = vec![true; l];
+        let evo_has_col = vec![true; l];
+        let s3d_in = PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &cmask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 200,
+        };
+        let evo_in = pvault_core::biophysics::pvvep::Pvvep07EvoMsaInput {
+            shell_profiles_u8: [None; 5],
+            shell_log1p_neff: [0.0; 5],
+            tier_neff: 100.0,
+            tier_scalars: None,
+            has_msa_col: &evo_has_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        };
+        let p_in = Pvvep07ProteinInput {
+            seq_len: l,
+            crop_start: 0,
+            orig_len: l,
+            struct_3d: include_3d.then_some(s3d_in),
+            struct_3d_extra: None,
+            evo_msa: include_evo.then_some(evo_in),
+            regime_override: None,
+        };
+        let fcfg = Pvvep08FusionConfig {
+            ensemble_mode: PvvepEnsembleMode::MeanPottsParameters,
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            indel_phys_mode: Pvvep08IndelPhysMode::C2FixInsBbvolAnmclos,
+            indel_reg_policy: IndelRegisterPolicy::default(),
+            rms_eps: 1.0e-6,
+            rms_min_scale: 1.0e-3,
+            fusion_indel_phys3d_alpha: 1.0,
+            s3d_potts_temp: 1.0,
+            evo_potts_temp: 1.0,
+        };
+        let mut fused = fuse_pvvep08_towers(
+            include_3d.then(|| build_synthetic_tower_output(l, s3d_h_i)),
+            include_evo.then(|| build_synthetic_tower_output(l, evo_h_i)),
+            &wt_aa,
+            &p_in,
+            fcfg,
+        )
+        .expect("fuse_pvvep08_towers");
+        let w = if include_3d && include_evo { 0.5 } else { 1.0 };
+        fused.alpha_3d = vec![if include_3d { w } else { 0.0 }; l];
+        fused.beta_evo = vec![if include_evo { w } else { 0.0 }; l];
+        fused.cached_wt_aa.clear();
+
+        let mut base = build_synthetic_landscape(seq, &[], &[], &[], &[], None, vec![None; l]);
+        base.target_label = "dual_tower_test".to_owned();
+        base.regime = match (include_3d, include_evo) {
+            (true, true) => VepLandscapeRegime::Dual3dEvo,
+            (true, false) => VepLandscapeRegime::Struct3dOnly,
+            (false, true) => VepLandscapeRegime::EvoOnly,
+            (false, false) => unreachable!(),
+        };
+        base.neff = if include_evo { 100.0 } else { 0.0 };
+        base.fused = Box::new(fused);
+        base.struct3d_col_covered = if include_3d {
+            vec![true; l]
+        } else {
+            Vec::new()
+        };
+        base.msa_col_covered = if include_evo {
+            vec![true; l]
+        } else {
+            Vec::new()
+        };
+        base
+    }
+
+    #[test]
+    fn lane_d_q8iwf2_sp_locking_and_vault_msa_pvtopo_plumbing() {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+
+        // Real Q8IWF2 (ERFAD / FOXRED2_HUMAN) 60-aa N-terminus with cleaved SP 1..=26 (A-L-S | V).
+        let q8_seq = "MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE";
+        let q8_res: Vec<Residue> = q8_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+
+        // 1. Verify vault-backed PVTOPO SP context extracts real 22-ch Ekeberg MSA features from
+        //    the target cluster (not 1D single-seq) and stays consistent with `modalities` helper.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID Q8Fam\n#=GF AC PF99002.1\n\
+             Q8IWF2/1-60 {q8_seq}\n\
+             Q8_ORTH1/1-60 MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVIGAGPAGLQVAYFLQRAGRDYAVFD\n\
+             Q8_ORTH2/1-60 MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYSVVGAGPAGLQLAYFLQRAGREYATFA\n//\n"
+        );
+        let vpath = dir.path().join("q8.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        pvault_test_utils::parse_stockholm_stream(std::io::Cursor::new(sto.as_bytes()), |c| {
+            writer.add_cluster(c)
+        })
+        .expect("parse sto");
+        writer.finish(&vpath).expect("finish vault");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&vpath).expect("open")).expect("reader"),
+        );
+        let sid = reader
+            .metadata()
+            .lookup_accession("Q8IWF2/1-60")
+            .expect("lookup Q8IWF2");
+        let cid = reader.index_view().cluster_id_for_seq(sid);
+        let msa_feats = pvault_query::service::extract_pvtopo_msa_features(
+            reader.as_ref(),
+            &q8_res,
+            cid,
+            Some(sid),
+            pvault_query::service::PvTopoPrecomputedHits::Unsearched,
+            None,
+        );
+        assert!(
+            msa_feats.has_any_msa_col(),
+            "3-member vault cluster must populate 22-ch Ekeberg MSA columns for PVTOPO01"
+        );
+        let topo_buf = pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf(
+            1,
+            16,
+            1,
+            &[1],
+            [1.0; 4],
+        )
+        .expect("synthetic pvtopo");
+        let topo_path = dir.path().join("tiny.pvtopo");
+        std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write topo");
+        let topo_model = MappedPvTopoModel::open(&topo_path).expect("open topo");
+        let vault_ctx = VaultPvTopoSpContext {
+            reader: reader.as_ref(),
+            structure_vault: None,
+            tax_view: None,
+            primary_cluster_id: cid,
+            exact_seq_id: Some(sid),
+            universe_mask: None,
+            primary_3d: None,
+        };
+        let via_vault = detect_wt_sp_end_with_pvtopo_in_vault(&topo_model, &q8_res, &vault_ctx);
+        let via_modalities = detect_wt_sp_end_with_pvtopo_modalities(
+            &topo_model,
+            &q8_res,
+            &PvTopoWtSpModalities {
+                msa: Some(&msa_feats),
+                afdb_3d: None,
+                coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+            },
+        );
+        assert_eq!(
+            via_vault, via_modalities,
+            "vault SP detector must match explicit MSA-backed modality call identically"
+        );
+    }
+
+    #[test]
+    fn lane_d_q8iwf2_secreted_auto_locks_full_sp_1_to_26() {
+        // Real Q8IWF2 (ERFAD / FOXRED2_HUMAN) 60-aa N-terminus with cleaved SP 1..=26 (A-L-S | V).
+        let q8_seq = "MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE";
+        // When MSA-backed PVTOPO01 resolves Q8IWF2 SP 1..=26, `optimize_construct(intent=Secreted)`
+        // MUST lock ALL residues 1..=26 with `FunctionalLockReason::SignalPeptide` and NEVER
+        // mutate inside 1..=26 (even when SP sites carry huge synthetic stabilizing rewards!).
+        let mut q8_land =
+            build_synthetic_landscape(q8_seq, &[], &[], &[], &[], None, vec![None; q8_seq.len()]);
+        if let Some(s3d) = q8_land.fused.struct3d.as_mut() {
+            for pos0 in 0..26 {
+                let wt_idx = usize::from(q8_land.wt_aa[pos0]);
+                for (a, slot) in s3d.h_i[pos0].iter_mut().enumerate().take(NUM_AA_CHANNELS) {
+                    if a != wt_idx {
+                        *slot = 80.0;
+                    }
+                }
+            }
+        }
+        let mut req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(q8_seq));
+        req.intent = ConstructCompartmentIntent::Secreted;
+        req.min_mutations = 1;
+        req.max_mutations = 2;
+        req.top_k = 5;
+        let val = validate_request_pre_landscape(&req).expect("validate");
+        let resp = PvvepOptimizeService::optimize_from_landscape(&q8_land, &req, &val, Some(26))
+            .expect("optimize Q8IWF2");
+        for pos1 in 1..=26u16 {
+            assert!(
+                resp.functional_locks.iter().any(|l| {
+                    l.pos_1based == pos1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+                }),
+                "Q8IWF2 SP position {pos1} must be auto-locked as SignalPeptide"
+            );
+        }
+        assert!(!resp.candidates.is_empty());
+        for cand in &resp.candidates {
+            assert!(
+                cand.mutations.iter().all(|m| m.pos_1based > 26),
+                "optimize_construct(intent=Secreted) must never mutate inside Q8IWF2 SP 1..=26: {:?}",
+                cand.mutations
+            );
+        }
+    }
+
+    #[test]
+    fn lane_d_secreted_mature_developability_and_3d_sp_excision_invariance() {
+        // Real Q8IWF2 60-aa N-terminus: hydrophobic SP 1..=26 vs charged mature 27..=60.
+        let q8_seq = "MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE";
+        let q8_res: Vec<Residue> = q8_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let full_comp = AaComposition::from_residues(&q8_res);
+        let mature_comp = AaComposition::from_residues(&q8_res[26..]);
+        assert!(
+            (full_comp.gravy() - mature_comp.gravy()).abs() > 0.2,
+            "fixture SP must materially shift GRAVY between preprotein and mature chain"
+        );
+
+        let land =
+            build_synthetic_landscape(q8_seq, &[], &[], &[], &[], None, vec![None; q8_seq.len()]);
+
+        // 1. Secreted intent with cleaved SP 1..=26 computes developability on mature 27..=60,
+        //    reports developability_span = 27..=60, and preserves 1-based full-length liability coords.
+        let mut req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(q8_seq));
+        req.intent = ConstructCompartmentIntent::Secreted;
+        req.host = Some(ExpressionHost::Mammalian);
+        // Force pos 40 (G->N? Wait: pos 40 in q8_seq is 'P', pos 39 is 'G', pos 41 is 'A' ->
+        // force pos 40 to 'N' and pos 41 to 'G' => introduces Deamidation (NG) at 40..=41!).
+        req.allowed_aas = Some("40=N;41=G");
+        req.min_mutations = 2;
+        req.max_mutations = 2;
+        req.top_k = 1;
+        req.strategy = OptimizeStrategyKind::Beam;
+        let val = validate_request_pre_landscape(&req).expect("val");
+        let resp = PvvepOptimizeService::optimize_from_landscape(&land, &req, &val, Some(26))
+            .expect("opt secreted");
+        assert_eq!(
+            resp.developability_span,
+            ConstructSpan1::from_raw_1based(27, 60)
+        );
+        let dev = resp.candidates[0].developability.as_ref().expect("dev");
+        assert!(
+            (dev.pi_wt - clean_finite_f32(mature_comp.isoelectric_point())).abs() < 1e-4,
+            "pi_wt ({}) must match mature 27..=60 ({})",
+            dev.pi_wt,
+            mature_comp.isoelectric_point()
+        );
+        assert!(
+            (dev.gravy_wt - clean_finite_f32(mature_comp.gravy())).abs() < 1e-4,
+            "gravy_wt ({}) must match mature 27..=60 ({})",
+            dev.gravy_wt,
+            mature_comp.gravy()
+        );
+        assert!(
+            (dev.solubility_wt - clean_finite_f32(mature_comp.protein_sol_scaled_solubility()))
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (dev.net_charge_ph74_wt - clean_finite_f32(mature_comp.net_charge_ph74())).abs() < 1e-4
+        );
+        assert!(
+            dev.introduced_liabilities.iter().any(|l| {
+                l.kind == IntroducedLiabilityKind::Deamidation
+                    && l.pos_1based == 40
+                    && l.span_end_1based == 41
+            }),
+            "mature liability span must stay in full-length 1-based coords [40..=41]: {:?}",
+            dev.introduced_liabilities
+        );
+
+        // 2. Under UserOnly (auto_lock=false), mutating inside the cleaved SP (pos 10 -> C) must
+        //    NOT increment mature FreeCys count or alter mature pI/GRAVY/solubility.
+        let mut req_sp_mut =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(q8_seq));
+        req_sp_mut.intent = ConstructCompartmentIntent::Secreted;
+        req_sp_mut.lock_policy = FunctionalLockPolicy::UserOnly;
+        req_sp_mut.allowed_aas = Some("10=C");
+        req_sp_mut.min_mutations = 1;
+        req_sp_mut.max_mutations = 1;
+        req_sp_mut.top_k = 1;
+        req_sp_mut.strategy = OptimizeStrategyKind::Beam;
+        let val_sp_mut = validate_request_pre_landscape(&req_sp_mut).expect("val");
+        let resp_sp_mut = PvvepOptimizeService::optimize_from_landscape(
+            &land,
+            &req_sp_mut,
+            &val_sp_mut,
+            Some(26),
+        )
+        .expect("opt sp mut");
+        let dev_sp_mut = resp_sp_mut.candidates[0]
+            .developability
+            .as_ref()
+            .expect("dev");
+        assert_eq!(dev_sp_mut.introduced_free_cys_count, 0);
+        assert_eq!(dev_sp_mut.pi_delta, 0.0);
+        assert_eq!(dev_sp_mut.gravy_delta, 0.0);
+        assert_eq!(dev_sp_mut.solubility_delta, 0.0);
+    }
+
+    fn build_q8_p3d_with_sp_offset(
+        q8_res: &[Residue],
+        sp_x_shift: f32,
+    ) -> Arc<PrecomputedCluster3d> {
+        let mut atoms0 = Vec::with_capacity(60);
+        for i in 0..60 {
+            let (x, y, z) = if i < 26 {
+                // Place hydrophobic SP atoms either far away (+120 Å) or packed against atom 30!
+                let t = i as f32;
+                (sp_x_shift + (t % 5.0) * 1.8, (t / 5.0) * 1.8, 30.0 * 1.5)
+            } else {
+                let angle = (i as f32) * (100.0_f32.to_radians());
+                (2.3 * angle.cos(), 2.3 * angle.sin(), (i as f32) * 1.5)
+            };
+            atoms0.push(BackboneResidueAtoms {
+                n: [x - 0.8, y - 0.4, z - 0.5],
+                ca: [x, y, z],
+                c: [x + 0.8, y + 0.4, z + 0.5],
+                o: [x + 1.4, y + 1.0, z + 0.6],
+                cb: [x + 0.3, y - 0.9, z + 0.2],
+            });
+        }
+        let mut state0 = AnchoredTorsionFrame::from_cartesian_with_gaps(q8_res, &atoms0, None, &[])
+            .expect("state0");
+        state0.quality_q = vec![88u8; 60];
+        let resolved_3d = ResolvedSequenceEnsemble3D {
+            source: EnsembleResolutionSource::InlineStructure,
+            structure_source: Some(StructureSource::AfdbSwissProt),
+            license: None,
+            chain_residues: q8_res.to_vec(),
+            ensemble: StoredEnsemble3D {
+                state0,
+                variant_deltas: Vec::new(),
+            },
+            states_3di: None,
+            span: None,
+            full_chain_len: Some(60),
+            termini: SequenceTermini::default(),
+            ref_segments: Vec::new(),
+            seqres_n_lead: 0,
+            seqres_c_tail: 0,
+            mean_plddt: Some(85),
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            primary_accession: Some("AF-Q8IWF2-F1".to_owned()),
+            secondary_accession: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        };
+        Arc::new(PrecomputedCluster3d::new(
+            q8_res.to_vec(),
+            resolved_3d,
+            atoms0,
+        ))
+    }
+
+    #[test]
+    fn lane_d_secreted_mature_3d_sp_excision_invariance() {
+        let q8_seq = "MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE";
+        let q8_res: Vec<Residue> = q8_seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        // Mature 3D surface invariance (`HseSapInput::excised_atom_mask`):
+        // Moving cleaved SP atoms (0..26) next to mature residue 30 must NOT alter mature
+        // `hse_up[26..]` or `sap_scores[26..]` when `mature_start0 = 26`, whereas under
+        // `mature_start0 = 0` (uncleaved) it changes mature atom 30's neighborhood!
+        let ref_to_atom: Vec<Option<usize>> = (0..60).map(Some).collect();
+        let land_far = build_synthetic_landscape(
+            q8_seq,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(build_q8_p3d_with_sp_offset(&q8_res, 120.0)),
+            ref_to_atom.clone(),
+        );
+        let land_near = build_synthetic_landscape(
+            q8_seq,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(build_q8_p3d_with_sp_offset(&q8_res, 3.2)),
+            ref_to_atom,
+        );
+        let s3d_far_mature =
+            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Secreted, 26)
+                .expect("s3d far mature");
+        let s3d_near_mature =
+            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Secreted, 26)
+                .expect("s3d near mature");
+        assert_eq!(
+            s3d_far_mature.profile.hse_up[26..],
+            s3d_near_mature.profile.hse_up[26..],
+            "cleaved SP atoms must be excised from HseSapInput so mature hse_up is invariant"
+        );
+        assert_eq!(
+            s3d_far_mature.profile.sap_scores[26..],
+            s3d_near_mature.profile.sap_scores[26..],
+            "cleaved SP atoms must be excised from HseSapInput so mature SAP is invariant"
+        );
+        // Negative control: without SP excision (mature_start0 = 0), nearby SP atoms DO shift HSE!
+        let s3d_far_full =
+            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Cytosolic, 0)
+                .expect("s3d far full");
+        let s3d_near_full =
+            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Cytosolic, 0)
+                .expect("s3d near full");
+        assert_ne!(
+            s3d_far_full.profile.hse_up[26..],
+            s3d_near_full.profile.hse_up[26..],
+            "control check: un-excised nearby SP atoms must shift hse_up"
+        );
+    }
+
+    #[test]
+    fn lane_d_dual_tower_visibility_objective_and_epistemic_guards() {
+        let seq = "ACDEFGHIKLMNPQRSTVWY";
+        let l = seq.len();
+        let wt_aa: Vec<u8> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa").as_u8())
+            .collect();
+        let mut s3d_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let mut evo_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        for i in 0..l {
+            for a in 0..NUM_AA_CHANNELS {
+                if a != usize::from(wt_aa[i]) {
+                    s3d_h[i][a] = 1.2 + (a as f32) * 0.05;
+                    evo_h[i][a] = 0.4 + (a as f32) * 0.03;
+                }
+            }
+        }
+
+        // 1. Dual3dEvo: both evo_delta_e and struct3d_delta_e populated in calibrated nats;
+        //    total_delta_e is 100% invariant to DevelopabilityCheckMode (zero penalty weights).
+        let dual_land = build_synthetic_dual_or_single_tower_landscape(
+            seq,
+            true,
+            true,
+            s3d_h.clone(),
+            evo_h.clone(),
+        );
+        let mut req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq));
+        req.min_mutations = 1;
+        req.max_mutations = 2;
+        req.top_k = 3;
+        req.strategy = OptimizeStrategyKind::Beam;
+        let val = validate_request_pre_landscape(&req).expect("val");
+        let resp_dev = PvvepOptimizeService::optimize_from_landscape(&dual_land, &req, &val, None)
+            .expect("dual opt");
+        assert_eq!(resp_dev.objective, OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS);
+        assert_eq!(
+            resp_dev.developability_span,
+            ConstructSpan1::from_raw_1based(1, 20)
+        );
+
+        let mut req_no_dev = req;
+        req_no_dev.developability_mode = DevelopabilityCheckMode::Skipped;
+        let resp_no_dev =
+            PvvepOptimizeService::optimize_from_landscape(&dual_land, &req_no_dev, &val, None)
+                .expect("dual opt no dev");
+        assert!(resp_no_dev.developability_span.is_none());
+        assert_eq!(resp_dev.candidates.len(), resp_no_dev.candidates.len());
+        for (c_dev, c_no) in resp_dev
+            .candidates
+            .iter()
+            .zip(resp_no_dev.candidates.iter())
+        {
+            assert_eq!(
+                c_dev.total_delta_e, c_no.total_delta_e,
+                "developability must carry zero weight in total_delta_e"
+            );
+            let evo = c_dev
+                .evo_delta_e
+                .expect("Dual3dEvo must expose evo_delta_e");
+            let s3d = c_dev
+                .struct3d_delta_e
+                .expect("Dual3dEvo must expose struct3d_delta_e");
+            assert!(evo.is_finite() && evo > 0.0);
+            assert!(s3d.is_finite() && s3d > evo);
+        }
+
+        // 2. Single-tower regimes: Struct3dOnly omits evo_delta_e; EvoOnly omits struct3d_delta_e.
+        let s3d_only = build_synthetic_dual_or_single_tower_landscape(
+            seq,
+            true,
+            false,
+            s3d_h.clone(),
+            Vec::new(),
+        );
+        let resp_3d = PvvepOptimizeService::optimize_from_landscape(&s3d_only, &req, &val, None)
+            .expect("3d only");
+        assert!(resp_3d.candidates[0].evo_delta_e.is_none());
+        assert!(resp_3d.candidates[0].struct3d_delta_e.is_some());
+
+        let evo_only = build_synthetic_dual_or_single_tower_landscape(
+            seq,
+            false,
+            true,
+            Vec::new(),
+            evo_h.clone(),
+        );
+        let resp_evo = PvvepOptimizeService::optimize_from_landscape(&evo_only, &req, &val, None)
+            .expect("evo only");
+        assert!(resp_evo.candidates[0].evo_delta_e.is_some());
+        assert!(resp_evo.candidates[0].struct3d_delta_e.is_none());
+    }
+
+    #[test]
+    fn lane_d_tower_scoring_epistemic_guards_template_mismatch_and_cofactor_blind() {
+        let seq = "ACDEFGHIKLMNPQRSTVWY";
+        let l = seq.len();
+        let wt_aa: Vec<u8> = seq
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa").as_u8())
+            .collect();
+        let mut s3d_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let mut evo_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        for i in 0..l {
+            for a in 0..NUM_AA_CHANNELS {
+                if a != usize::from(wt_aa[i]) {
+                    s3d_h[i][a] = 1.2 + (a as f32) * 0.05;
+                    evo_h[i][a] = 0.4 + (a as f32) * 0.03;
+                }
+            }
+        }
+        let mut guarded =
+            build_synthetic_dual_or_single_tower_landscape(seq, true, true, s3d_h, evo_h);
+        guarded.site_template_mismatch[0] = true;
+        guarded.site_cofactor_blind[1] = true;
+        let alt0 = (wt_aa[0] + 1) % 20;
+        let (evo_mm, s3d_mm) = guarded.score_candidate_tower_nats(&[(0, alt0)]);
+        assert!(evo_mm.is_some());
+        assert!(
+            s3d_mm.is_none(),
+            "template_mismatch must abstain struct3d_delta_e"
+        );
+        let alt1 = (wt_aa[1] + 1) % 20;
+        let (evo_cb, s3d_cb) = guarded.score_candidate_tower_nats(&[(1, alt1)]);
+        assert!(evo_cb.is_some());
+        assert_eq!(
+            s3d_cb,
+            Some(0.0),
+            "cofactor_blind must clamp positive struct3d_delta_e to 0.0"
         );
     }
 }

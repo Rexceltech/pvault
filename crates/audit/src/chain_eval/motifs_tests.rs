@@ -916,3 +916,53 @@ fn lane_b_p3_22_c4_zinc_finger_emits_taxonomy_neutral_metal_class_and_p1_4_pf137
         "replicated experimental PDB census absence (0/4) must refute 1D FAD promotion"
     );
 }
+
+#[test]
+fn lane_d_myristoylation_n_gly_suppressed_under_active_sec_spi_preserving_rossmann() {
+    use pvault_query::prosite::{MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory};
+
+    let make_hit = |id: &str, cat: MotifCategory, span: ConstructSpan1| MatchedCatalogMotifDto {
+        handle: format!("@{id}"),
+        id: id.to_owned(),
+        secondary_id: None,
+        name: id.to_owned(),
+        pattern: String::new(),
+        category: cat,
+        category_label: cat.label().to_owned(),
+        source: MotifCatalogSource::Curated,
+        description: String::new(),
+        is_3di: false,
+        high_frequency: false,
+        spans: vec![span],
+    };
+
+    let mut motifs_cyto = vec![
+        make_hit(
+            "myristoylation_n_gly",
+            MotifCategory::Trafficking,
+            ConstructSpan1::from_raw_1based(1, 7).expect("span"),
+        ),
+        make_hit(
+            "rossmann_gxggxg",
+            MotifCategory::CofactorMetal,
+            ConstructSpan1::from_raw_1based(35, 40).expect("span"),
+        ),
+    ];
+    filter_biophysically_impossible_sp_motifs(&mut motifs_cyto, false);
+    assert!(
+        motifs_cyto.iter().any(|m| m.id == "myristoylation_n_gly"),
+        "cytosolic protein without active Sec/SPI must retain @myristoylation_n_gly"
+    );
+    assert!(motifs_cyto.iter().any(|m| m.id == "rossmann_gxggxg"));
+
+    let mut motifs_sp = motifs_cyto.clone();
+    filter_biophysically_impossible_sp_motifs(&mut motifs_sp, true);
+    assert!(
+        !motifs_sp.iter().any(|m| m.id == "myristoylation_n_gly"),
+        "active cleaved Sec/SPI must suppress @myristoylation_n_gly"
+    );
+    assert!(
+        motifs_sp.iter().any(|m| m.id == "rossmann_gxggxg"),
+        "@rossmann_gxggxg must remain untouched when suppressing @myristoylation_n_gly"
+    );
+}
