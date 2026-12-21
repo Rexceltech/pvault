@@ -1536,6 +1536,11 @@ fn read_where_dsl_overview() -> Value {
             "named_3di_motif": "motif_3di = '@3di_rossmann_bab'",
             "query_statement": "FROM <vault|structures> [UNION <v2>] [WHERE ...] [ORDER BY ...] [LIMIT N] [OFFSET M] [PRECISION QUANTIZED|EXACT] [SELECT ...]"
         },
+        "select_columns_by_target": {
+            "vaults": "accession, description, tax_id, len, canonical_span, sequence, biophysics, vault, seq_id, cluster_id, cluster_size, is_centroid, family_id, family, pct_id, cov, has_3d, has_intact_n_term, has_intact_c_term, plus 1D biophysics scalars (gravy, pi, charge, mw, cys, tm_helices, has_signal_peptide, coiled_coils, longest_idr, ...). Filter-only WHERE fields (gene, ec, location, arch, species, clade, pe, reviewed, tier, motif) are not SELECT columns (use SELECT description for GN=...).",
+            "structures": "chain_id, accession, secondary_accession, description, tax_id, len, canonical_span, sequence, biophysics, conformations, plddt, min_plddt, b_factor, max_b_factor, resolution, helix_pct, sheet_pct, coil_pct, source, license, cofactor, hinge_residues, hinge_rmsd, plus 1D biophysics scalars.",
+            "group_by_cluster": "vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d."
+        },
         "tiers": {
             "tier0": {
                 "uri": "pvault://schema/where-dsl/tier0",
@@ -1809,7 +1814,7 @@ fn read_workflows_guide() -> Value {
                 "title": "2. Zero-Shot Construct Fitness Audit, Mutations & Windowed DMS",
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
-                    "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
+                    "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, Neff, and 3D hotspots (use pvault_evaluate_construct(include_epistasis=true) for MI_APC epistatic pairs).",
                     "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP08 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
                     "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (drill down >8KiB via drill_down['dms']).",
                     "Step 5 (Potts Multi-Mutant Design): Call pvault_optimize_construct(target='<uniprot_id_or_seq>', budget='1-3', top_k=8) -> proposes ranked epistatic multi-mutants with auto-locked functional sites and biophysical developability checks."
@@ -1842,7 +1847,7 @@ fn read_scientific_accuracy_guide() -> Value {
         "exactness_tiers": {
             "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, mature GRAVY, Bjellqvist pI/charge; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 filter (0.07% artifact rate).",
             "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb, no SSBOND/PTM; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: exp PDB 100% ID, >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no refolding.",
-            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reconciles SPs via PVTOPO01 v3; WHERE has_signal_peptide scans Sec-6.",
+            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reports curated Swiss-Prot SPs only (use pvault_evaluate_construct for live PVTOPO01 v3 SP/TM); WHERE has_signal_peptide scans Sec-6.",
             "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation."
         },
         "dsl_field_caveats": {
@@ -2415,6 +2420,26 @@ mod tests {
                 && !acc_json.contains("pross_rescue_source"),
             "pvault://guides/scientific-accuracy must not advertise retired PROSS/SERp rescue: {acc_json}"
         );
+        assert!(
+            !acc_json.contains("lookup_accession reconciles sps via pvtopo01"),
+            "pvault://guides/scientific-accuracy must not falsely claim lookup_accession runs PVTOPO01 v3: {acc_json}"
+        );
+        assert!(
+            acc_json.contains("curated swiss-prot sps only"),
+            "pvault://guides/scientific-accuracy must document curated-only lookup SP policy: {acc_json}"
+        );
+        assert!(
+            !wf_json.contains("inspect conserved columns, shannon entropy, and top mi_apc"),
+            "pvault://guides/workflows must not claim pvault_inspect_cluster returns MI_APC pairs: {wf_json}"
+        );
+        assert!(
+            wf_json.contains("include_epistasis=true"),
+            "pvault://guides/workflows must direct MI_APC callers to pvault_evaluate_construct(include_epistasis=true): {wf_json}"
+        );
+        let dsl = read_where_dsl_overview();
+        assert!(dsl["select_columns_by_target"]["vaults"].is_string());
+        assert!(dsl["select_columns_by_target"]["structures"].is_string());
+        assert!(dsl["select_columns_by_target"]["group_by_cluster"].is_string());
     }
 
     #[test]

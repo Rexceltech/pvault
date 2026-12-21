@@ -20,8 +20,7 @@ use bytes::Bytes;
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
-    CanonicalSpan0, CanonicalSpan1, ClusterId, ExperimentalResolution, LengthBucket, P3dChainId,
-    Residue, SeqId, TaxId,
+    CanonicalSpan0, CanonicalSpan1, ClusterId, LengthBucket, P3dChainId, Residue, SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
@@ -1487,6 +1486,32 @@ impl Default for QueryStatementExecOptions {
 }
 
 /// Materialized `.p3d` chain record returned by `FROM structures` [`QueryStatement`] execution.
+/// Rounds a crystallographic/cryo-EM resolution in Ångströms (`f32`) to an exact 2-decimal `f64`
+/// for noise-free JSON serialization (`1.83`, `2.9` instead of `1.8299999`, `2.8999999`).
+#[inline]
+#[must_use]
+pub fn round_resolution_angstroms_2dp(v: f32) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    (f64::from(v) * 100.0).round() / 100.0
+}
+
+#[expect(
+    clippy::ref_option,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde serialize_with requires &Option<T> signature"
+)]
+fn serialize_opt_resolution_2dp<S: serde::Serializer>(
+    val: &Option<f32>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match val {
+        Some(v) if v.is_finite() => serializer.serialize_f64(round_resolution_angstroms_2dp(*v)),
+        _ => serializer.serialize_none(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryStructureChainDto {
     pub chain_id: P3dChainId,
@@ -1511,7 +1536,11 @@ pub struct QueryStructureChainDto {
     pub mean_b_factor: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_b_factor: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_resolution_2dp"
+    )]
     pub resolution_angstroms: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helix_pct: Option<f32>,
@@ -1728,7 +1757,9 @@ pub fn materialize_structure_chain_dto_with_hydration(
         min_plddt: soa.predicted_min_plddt_at(c_idx),
         mean_b_factor: soa.experimental_mean_bfactor_at(c_idx),
         max_b_factor: soa.experimental_max_bfactor_at(c_idx),
-        resolution_angstroms: soa.resolution(c_idx).map(ExperimentalResolution::angstroms),
+        resolution_angstroms: soa
+            .resolution(c_idx)
+            .map(|r| f32::from(r.hundredths()) / 100.0),
         helix_pct: dssp_pct(soa.helix_pct_q(c_idx)),
         sheet_pct: dssp_pct(soa.sheet_pct_q(c_idx)),
         coil_pct: dssp_pct(soa.coil_pct_q(c_idx)),

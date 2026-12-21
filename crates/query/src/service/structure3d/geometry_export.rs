@@ -100,13 +100,6 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 &seq_residues
             };
-        let projected_cluster = self.project_column_entropies_and_cols_for_seq(
-            query.seq_id,
-            &seq_residues,
-            active_residues,
-        );
-        let col_entropies = projected_cluster.as_ref().map(|(h, _)| h.as_slice());
-        let atom_to_centroid_col = projected_cluster.as_ref().map(|(_, c)| c.as_slice());
 
         let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
         let ref_segments = self.resolve_active_chimera_ref_segments(
@@ -134,8 +127,8 @@ impl<S: VaultStorage> VaultService<S> {
             ensemble: &resolved_3d.ensemble,
             precomputed_3di: resolved_3d.states_3di.as_deref(),
             contact_pairs: &query.contact_pairs,
-            col_entropies,
-            atom_to_centroid_col,
+            col_entropies: None,
+            atom_to_centroid_col: None,
             is_experimental,
             termini: resolved_3d.termini,
             signal_peptide_override,
@@ -158,6 +151,15 @@ impl<S: VaultStorage> VaultService<S> {
                 eval_frame,
                 &report.polymer_gap_runs,
             ) {
+                // Lazily project cluster column entropies strictly for Stage-2 triad ranking
+                // (`INV-3D-CONSTELLATION-RANKED-SINGLE-1`) without leaking evolutionary
+                // conservation onto `measure_3d_geometry`'s pure-3D wire output (`INV-E-GEOM-NO-CONSERVATION-3`).
+                let projected_cluster = self.project_column_entropies_and_cols_for_seq(
+                    query.seq_id,
+                    &seq_residues,
+                    active_residues,
+                );
+                let col_entropies = projected_cluster.as_ref().map(|(h, _)| h.as_slice());
                 spec.evaluate_stage2_frame_ranked_in_frame(
                     active_residues,
                     &resolved_3d.ensemble.state0,

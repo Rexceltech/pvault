@@ -802,7 +802,9 @@ fn write_bounded_vaults_json(args: &QueryArgs, rep: &QueryVaultsReportDto) -> an
         "records": records_val,
     });
     if rep.histograms_included {
-        val["length_bucket_histogram"] = serde_json::json!(rep.summary.length_bucket_histogram);
+        val["length_bucket_histogram"] = serde_json::json!(
+            pvault_query::dsl::label_length_bucket_histogram(&rep.summary.length_bucket_histogram)
+        );
         val["top_tax_ids"] = serde_json::json!(rep.summary.top_tax_ids);
         val["top_superkingdoms"] = serde_json::json!(rep.summary.top_superkingdoms);
     }
@@ -845,7 +847,9 @@ fn write_bounded_clusters_json(
         "clusters": clusters_val,
     });
     if rep.histograms_included {
-        val["length_bucket_histogram"] = serde_json::json!(rep.summary.length_bucket_histogram);
+        val["length_bucket_histogram"] = serde_json::json!(
+            pvault_query::dsl::label_length_bucket_histogram(&rep.summary.length_bucket_histogram)
+        );
         val["top_tax_ids"] = serde_json::json!(rep.summary.top_tax_ids);
         val["top_superkingdoms"] = serde_json::json!(rep.summary.top_superkingdoms);
     }
@@ -986,10 +990,11 @@ fn write_streaming_json_prefix(
         serde_json::to_string(hdr.fp.as_str())?,
     );
     if let Some((ref len_h, ref top_t, ref top_s)) = eval.histograms {
+        let labeled_h = pvault_query::dsl::label_length_bucket_histogram_u64(len_h);
         let _ = write!(
             prefix,
             ",\"length_bucket_histogram\":{},\"top_tax_ids\":{},\"top_superkingdoms\":{}",
-            serde_json::to_string(len_h)?,
+            serde_json::to_string(&labeled_h)?,
             serde_json::to_string(top_t)?,
             serde_json::to_string(top_s)?,
         );

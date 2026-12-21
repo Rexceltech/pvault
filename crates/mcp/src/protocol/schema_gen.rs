@@ -213,11 +213,11 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         )?,
         compile_tool_schema::<QueryParams>(
             "pvault_query",
-            "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx.",
+            "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx on sequence vaults (not structures).",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D sequence or 3Di structural homology search; mints @h_xxxx with ranked hits.",
+            "1D sequence or 3Di fold search; mints @h_xxxx on single sequence vaults (omitted when unjoined/federated).",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",

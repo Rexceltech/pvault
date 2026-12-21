@@ -533,21 +533,27 @@ impl<S: VaultStorage> VaultService<S> {
 
         let (spatial_conservation, bound_cofactors, cofactor_contact_positions) =
             self.compute_cluster_spatial_and_cofactors(cluster_id, &profile);
-        let (intact_n_term_count, intact_c_term_count) = match candidate_seqs {
-            None => self.reader.count_intact_termini_in_cluster(cluster_id),
-            Some(bm) => {
-                let mut n_cnt = 0u32;
-                let mut c_cnt = 0u32;
-                for raw_sid in bm.range(meta.seq_id_range()) {
-                    if let Some(sid) = SeqId::new(raw_sid) {
-                        let t = self.reader.seq_termini_at(sid);
-                        n_cnt += u32::from(t.has_intact_n_term());
-                        c_cnt += u32::from(t.has_intact_c_term());
+        let (intact_n_term_count, intact_c_term_count) =
+            if self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice {
+                (None, None)
+            } else {
+                let (n_cnt, c_cnt) = match candidate_seqs {
+                    None => self.reader.count_intact_termini_in_cluster(cluster_id),
+                    Some(bm) => {
+                        let mut n_cnt = 0u32;
+                        let mut c_cnt = 0u32;
+                        for raw_sid in bm.range(meta.seq_id_range()) {
+                            if let Some(sid) = SeqId::new(raw_sid) {
+                                let t = self.reader.seq_termini_at(sid);
+                                n_cnt += u32::from(t.has_intact_n_term());
+                                c_cnt += u32::from(t.has_intact_c_term());
+                            }
+                        }
+                        (n_cnt, c_cnt)
                     }
-                }
-                (n_cnt, c_cnt)
-            }
-        };
+                };
+                (Some(n_cnt), Some(c_cnt))
+            };
 
         Ok(ClusterInspectionDto {
             cluster_id: cluster_id.get(),

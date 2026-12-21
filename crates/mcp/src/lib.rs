@@ -520,18 +520,18 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     /// Resolves a single concrete `(concrete_vault_name, VaultService<S>)`, automatically routing
-    /// to the first registered vault with a `.pdom` domain sidecar when `vault_name` is omitted
-    /// (`None` or `"default"`) and the default vault lacks `.pdom`.
+    /// to the first registered domain-architecture vault (`is_domain_architecture_vault`) when
+    /// `vault_name` is omitted (`None` or `"default"`) and the default vault is not domain-capable.
     pub fn resolve_domain_capable_vault(
         &self,
         vault_name: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>)> {
         let (primary_name, primary_svc) = self.resolve_primary_vault(vault_name)?;
         if Self::is_default_vault_request(vault_name)
-            && primary_svc.reader().domain_sidecar().is_none()
+            && !pvault_query::service::is_domain_architecture_vault(primary_svc.reader())
         {
             for (cand_name, cand_svc) in self.sorted_named_vault_candidates() {
-                if cand_svc.reader().domain_sidecar().is_some() {
+                if pvault_query::service::is_domain_architecture_vault(cand_svc.reader()) {
                     return Ok((cand_name, cand_svc));
                 }
             }

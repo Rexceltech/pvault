@@ -559,9 +559,9 @@ impl QueryStatement {
         let tokens = tokenize(trimmed)?;
         let mut cursor = StmtCursor::new(&tokens);
 
-        let mut select_opt: Option<(QuerySelectSpec, usize)> = None;
+        let mut select_opt: Option<(RawSelectSpec<'_>, usize)> = None;
         if let Some(sel_off) = cursor.consume_kw("SELECT") {
-            select_opt = Some((cursor.parse_select_clause()?, sel_off));
+            select_opt = Some((cursor.parse_raw_select_clause()?, sel_off));
         }
 
         let Some(from_off) = cursor.consume_kw("FROM") else {
@@ -596,10 +596,7 @@ impl QueryStatement {
             None => None,
         };
 
-        let select = clauses
-            .select
-            .map_or(QuerySelectSpec::All, |(spec, _)| spec);
-        validate_select_for_target(&select, &from, clauses.group_by)?;
+        let select = resolve_select_for_target(clauses.select, &from, clauses.group_by)?;
         let projection = lower_select_to_projection(&select);
         Ok(Self {
             from,
@@ -622,6 +619,18 @@ struct RawOrderByItem<'a> {
     offset: usize,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct RawSelectItem<'a> {
+    raw: &'a str,
+    offset: usize,
+}
+
+#[derive(Clone, Debug)]
+enum RawSelectSpec<'a> {
+    All,
+    Columns(Vec<RawSelectItem<'a>>),
+}
+
 #[derive(Default)]
 struct ParsedClauses<'a> {
     where_expr: Option<FilterExpr>,
@@ -630,7 +639,7 @@ struct ParsedClauses<'a> {
     limit: Option<u16>,
     offset: Option<u64>,
     precision: Option<FilterFloatPrecision>,
-    select: Option<(QuerySelectSpec, usize)>,
+    select: Option<(RawSelectSpec<'a>, usize)>,
 }
 
 struct StmtCursor<'a> {
@@ -749,7 +758,7 @@ impl<'a> StmtCursor<'a> {
                 if out.select.is_some() {
                     anyhow::bail!("Duplicate 'SELECT' clause at byte offset {sp_offset}");
                 }
-                out.select = Some((self.parse_select_clause()?, sp_offset));
+                out.select = Some((self.parse_raw_select_clause()?, sp_offset));
             } else {
                 anyhow::bail!(
                     "Unexpected token {:?} at byte offset {sp_offset} in query statement (expected WHERE, GROUP BY, ORDER BY, LIMIT, OFFSET, PRECISION, or SELECT)",
@@ -976,16 +985,16 @@ impl<'a> StmtCursor<'a> {
         })
     }
 
-    fn parse_select_clause(&mut self) -> anyhow::Result<QuerySelectSpec> {
+    fn parse_raw_select_clause(&mut self) -> anyhow::Result<RawSelectSpec<'a>> {
         if let Some(SpannedToken {
             tok: Token::Ident("*"),
             ..
         }) = self.peek()
         {
             self.next();
-            return Ok(QuerySelectSpec::All);
+            return Ok(RawSelectSpec::All);
         }
-        let mut cols = Vec::new();
+        let mut items = Vec::new();
         loop {
             let sp = self
                 .next()
@@ -997,60 +1006,100 @@ impl<'a> StmtCursor<'a> {
                     sp.tok
                 );
             };
-            let Some(col) = SelectColumn::parse_str(raw) else {
-                anyhow::bail!(
-                    "Unknown or non-projectable SELECT column '{raw}' at byte offset {} (expected a record/biophysics/structure column such as 'accession', 'description', 'len', 'gravy', 'plddt', 'vault', 'canonical_span', 'sequence', or 'biophysics')",
-                    sp.offset
-                );
-            };
-            if !cols.contains(&col) {
-                cols.push(col);
-            }
+            items.push(RawSelectItem {
+                raw,
+                offset: sp.offset,
+            });
             if matches!(self.peek().map(|t| &t.tok), Some(Token::Comma)) {
                 self.next();
             } else {
                 break;
             }
         }
-        if cols.is_empty() {
+        if items.is_empty() {
             anyhow::bail!("Empty SELECT column list");
         }
-        Ok(QuerySelectSpec::Columns(cols))
+        Ok(RawSelectSpec::Columns(items))
     }
 }
 
-fn validate_select_for_target(
-    select: &QuerySelectSpec,
+const VALID_SELECT_CLUSTER_COLS: &str = "vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d";
+const VALID_SELECT_VAULT_COLS: &str = "accession, description, tax_id, len, canonical_span, sequence, biophysics, vault, seq_id, cluster_id, cluster_size, is_centroid, family_id, family, pct_id, cov, has_3d, has_intact_n_term, has_intact_c_term, and 1D biophysics scalars (pi, charge, gravy, cys, cys_pct, aromatic_pct, trp_tyr, seq_entropy, mw, aliphatic_index, pro, pro_pct, a280_01pct, fcr, max_hydro_19, tm_helices, has_signal_peptide, coiled_coils, longest_idr)";
+const VALID_SELECT_STRUCTURE_COLS: &str = "chain_id, accession, secondary_accession, description, tax_id, len, canonical_span, sequence, biophysics, conformations, plddt, min_plddt, b_factor, max_b_factor, resolution, helix_pct, sheet_pct, coil_pct, source, license, cofactor, hinge_residues, hinge_rmsd, and 1D biophysics scalars";
+
+#[inline]
+fn filter_only_select_hint(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("gene") {
+        " ('gene' is filter-only in WHERE; use SELECT description to inspect GN=... tags)"
+    } else if raw.eq_ignore_ascii_case("ec")
+        || raw.eq_ignore_ascii_case("location")
+        || raw.eq_ignore_ascii_case("arch")
+        || raw.eq_ignore_ascii_case("species")
+        || raw.eq_ignore_ascii_case("clade")
+        || raw.eq_ignore_ascii_case("pe")
+        || raw.eq_ignore_ascii_case("reviewed")
+        || raw.eq_ignore_ascii_case("tier")
+        || raw.eq_ignore_ascii_case("chain_count")
+        || raw.eq_ignore_ascii_case("motif")
+        || raw.eq_ignore_ascii_case("motif_3di")
+        || raw.eq_ignore_ascii_case("triad")
+    {
+        " (filter-only WHERE field, not stored as a projectable SELECT column)"
+    } else {
+        ""
+    }
+}
+
+fn select_target_label_and_valid_cols(
     target: &QueryFromTarget,
     group_by: Option<QueryGroupBy>,
-) -> anyhow::Result<()> {
-    let QuerySelectSpec::Columns(cols) = select else {
-        return Ok(());
-    };
+) -> (&'static str, &'static str) {
     if matches!(group_by, Some(QueryGroupBy::Cluster)) {
-        for &col in cols {
-            if !col.is_supported_for_clusters() {
-                anyhow::bail!(
-                    "SELECT column '{}' is not available for GROUP BY cluster queries (valid columns: vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d)",
-                    col.as_str()
-                );
-            }
+        ("GROUP BY cluster", VALID_SELECT_CLUSTER_COLS)
+    } else {
+        match target {
+            QueryFromTarget::Structures => ("FROM structures", VALID_SELECT_STRUCTURE_COLS),
+            QueryFromTarget::Vaults(_) => ("FROM <vault>", VALID_SELECT_VAULT_COLS),
         }
-        return Ok(());
     }
-    let target_label = match target {
-        QueryFromTarget::Structures => "FROM structures",
-        QueryFromTarget::Vaults(_) => "FROM <vault>",
+}
+
+fn resolve_select_for_target(
+    raw_select: Option<(RawSelectSpec<'_>, usize)>,
+    target: &QueryFromTarget,
+    group_by: Option<QueryGroupBy>,
+) -> anyhow::Result<QuerySelectSpec> {
+    let Some((RawSelectSpec::Columns(items), _)) = raw_select else {
+        return Ok(QuerySelectSpec::All);
     };
-    for &col in cols {
-        if !col.is_supported_for(target) {
+    let (target_label, valid_cols) = select_target_label_and_valid_cols(target, group_by);
+    let mut cols = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(col) = SelectColumn::parse_str(item.raw) else {
+            let hint = filter_only_select_hint(item.raw);
             anyhow::bail!(
-                "SELECT column '{}' is not available for {target_label} queries",
-                col.as_str()
+                "Unknown or non-projectable SELECT column '{}' at byte offset {} for {target_label} queries{hint}. Valid SELECT columns: {valid_cols}",
+                item.raw,
+                item.offset
+            );
+        };
+        let supported = if matches!(group_by, Some(QueryGroupBy::Cluster)) {
+            col.is_supported_for_clusters()
+        } else {
+            col.is_supported_for(target)
+        };
+        if !supported {
+            anyhow::bail!(
+                "SELECT column '{}' at byte offset {} is not available for {target_label} queries. Valid SELECT columns: {valid_cols}",
+                col.as_str(),
+                item.offset
             );
         }
+        if !cols.contains(&col) {
+            cols.push(col);
+        }
     }
-    Ok(())
+    Ok(QuerySelectSpec::Columns(cols))
 }
 
 #[inline]

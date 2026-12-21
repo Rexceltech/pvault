@@ -8,7 +8,7 @@ pub use federated::{
     CrossVaultDedupSet, federated_exact_fallback_domain_omission, federated_lookup,
     federated_resolve_domain_architecture, federated_search_3di_with_options,
     federated_search_3di_with_resolution_siblings, federated_search_homologs,
-    federated_search_prosite,
+    federated_search_prosite, is_domain_architecture_vault,
 };
 pub use federated_filter::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, encode_cluster_centroid_fasta,

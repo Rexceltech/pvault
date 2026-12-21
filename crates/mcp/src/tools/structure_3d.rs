@@ -3,7 +3,7 @@
 use crate::McpServer;
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams, deserialize_mcp_params};
 use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
-use pvault_query::service::{Geometry3dQuery, ResidueContactQuery};
+use pvault_query::service::{Geometry3dQuery, Measure3dGeometryReportWireDto, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
 
@@ -249,7 +249,7 @@ impl<S: VaultStorage> McpServer<S> {
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
-        let mut dto = match target {
+        let dto = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
                 if resolved.targets.len() > 1 {
                     anyhow::bail!(
@@ -270,13 +270,13 @@ impl<S: VaultStorage> McpServer<S> {
                 )?
             }
         };
-        if let Some(ref mut sc) = dto.spatial_conservation {
-            sc.top_surface_hotspots.truncate(3);
-            sc.truncate_exposed_free_cysteines(2);
-            sc.ambiguous_cryoem_disulfide_pairs.truncate(2);
+        let mut wire = Measure3dGeometryReportWireDto::from_geometry_report(&dto);
+        if let Some(ref mut sg) = wire.surface_geometry {
+            sg.truncate_exposed_free_cysteines(2);
+            sg.ambiguous_cryoem_disulfide_pairs.truncate(2);
         }
 
-        Ok(serde_json::to_value(&dto)?)
+        Ok(serde_json::to_value(&wire)?)
     }
 }
 

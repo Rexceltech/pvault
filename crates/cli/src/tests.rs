@@ -568,6 +568,8 @@ fn test_cli_query_all_limit_conflict_ranked_guard_and_streaming() -> anyhow::Res
     assert_eq!(parsed_all["matched_seq_count"].as_u64(), Some(2));
     assert_eq!(parsed_all["records"].as_array().map(Vec::len), Some(2));
     assert!(parsed_all["length_bucket_histogram"].is_array());
+    assert_eq!(parsed_all["length_bucket_histogram"][0]["label"], "<100");
+    assert_eq!(parsed_all["length_bucket_histogram"][0]["count"], 2);
 
     // 4. GROUP BY cluster --all TSV with SELECT projection
     let grp_tsv = tmp.path().join("clusters_all.tsv");

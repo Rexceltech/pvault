@@ -19,7 +19,7 @@ use pvault_query::dsl::{
     ClusterCountSource, ExplainExecutionMode, FilterBiophysicsMode, FilterClusterSortOrder,
     FilterDescriptionPolicy, FilterExpr, FilterFloatPrecision, FilterHistogramPolicy,
     FilterPageRequest, FilterRecordProjection, FilterSortChain, QueryFromTarget, QuerySelectSpec,
-    QueryStatement, SelectColumn, format_filter_expr,
+    QueryStatement, SelectColumn, format_filter_expr, label_length_bucket_histogram,
 };
 use pvault_query::service::{
     ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, MetadataFilterSpec,
@@ -102,6 +102,7 @@ struct McpQueryCtx<'a> {
     offset: u64,
     inline_limit: u16,
     export_limit: u16,
+    limit_clamped_from: Option<u32>,
     float_precision: FilterFloatPrecision,
     histograms: bool,
     export_spec: Option<&'a McpExportSpec>,
@@ -119,12 +120,19 @@ impl<'a> McpQueryCtx<'a> {
             .limit
             .map_or(MCP_INLINE_DEFAULT_LIMIT, |l| l.min(MCP_INLINE_MAX_LIMIT));
         let export_limit = stmt.limit.map_or(max_exp, |l| l.min(max_exp));
+        let active_cap = if export_spec.is_some() {
+            max_exp
+        } else {
+            MCP_INLINE_MAX_LIMIT
+        };
+        let limit_clamped_from = stmt.limit.filter(|&l| l > active_cap).map(u32::from);
         Self {
             raw_stmt: raw_stmt.trim(),
             stmt,
             offset: stmt.offset.unwrap_or(0),
             inline_limit,
             export_limit,
+            limit_clamped_from,
             float_precision: stmt
                 .float_precision
                 .unwrap_or(FilterFloatPrecision::Quantized),
@@ -393,17 +401,20 @@ impl<S: VaultStorage> McpServer<S> {
             )?;
             let (out_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(json!({
+            let mut out = json!({
                 "kind": "structures",
                 "target": "structures",
                 "query": ctx.raw_stmt,
-                "handle_id": Value::Null,
                 "matched_chain_count": report.matched_chain_count,
                 "exported_rows": report.chains.len(),
                 "format": exp.format.as_str(),
                 "output_path": out_path,
                 "download_url": download_url,
-            }));
+            });
+            if let Some(clamped_from) = ctx.limit_clamped_from {
+                out["limit_clamped_from"] = json!(clamped_from);
+            }
+            return Ok(out);
         }
         Ok(format_mcp_structures_inline_envelope(&report, ctx))
     }
@@ -544,15 +555,16 @@ impl<S: VaultStorage> McpServer<S> {
                 serialize_wide_cluster_records(&single_target, &clusters, exp.format, select_cols)?;
             let (out_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(format_export_envelope(
-                "clusters",
-                concrete_vname,
-                ctx.raw_stmt,
+            return Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
+                kind: "clusters",
+                target: concrete_vname,
+                raw_stmt: ctx.raw_stmt,
                 exported_rows,
                 exp,
-                out_path.as_deref(),
-                download_url.as_deref(),
-            ));
+                out_path: out_path.as_deref(),
+                download_url: download_url.as_deref(),
+                limit_clamped_from: ctx.limit_clamped_from,
+            }));
         }
 
         let export_page = ctx.export_seq_page();
@@ -572,15 +584,16 @@ impl<S: VaultStorage> McpServer<S> {
         )?;
         let (out_path, download_url) =
             self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-        Ok(format_export_envelope(
-            "vaults",
-            concrete_vname,
-            ctx.raw_stmt,
+        Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
+            kind: "vaults",
+            target: concrete_vname,
+            raw_stmt: ctx.raw_stmt,
             exported_rows,
             exp,
-            out_path.as_deref(),
-            download_url.as_deref(),
-        ))
+            out_path: out_path.as_deref(),
+            download_url: download_url.as_deref(),
+            limit_clamped_from: ctx.limit_clamped_from,
+        }))
     }
 
     fn format_single_vault_inline_clusters(
@@ -695,15 +708,16 @@ impl<S: VaultStorage> McpServer<S> {
                 serialize_wide_cluster_records(&group.targets, &clusters, exp.format, select_cols)?;
             let (out_path, download_url) =
                 self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            return Ok(format_export_envelope(
-                "clusters",
-                &group.target_label,
-                ctx.raw_stmt,
+            return Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
+                kind: "clusters",
+                target: &group.target_label,
+                raw_stmt: ctx.raw_stmt,
                 exported_rows,
                 exp,
-                out_path.as_deref(),
-                download_url.as_deref(),
-            ));
+                out_path: out_path.as_deref(),
+                download_url: download_url.as_deref(),
+                limit_clamped_from: ctx.limit_clamped_from,
+            }));
         }
 
         let export_page = ctx.export_seq_page();
@@ -719,15 +733,16 @@ impl<S: VaultStorage> McpServer<S> {
         )?;
         let (out_path, download_url) =
             self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-        Ok(format_export_envelope(
-            "vaults",
-            &group.target_label,
-            ctx.raw_stmt,
+        Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
+            kind: "vaults",
+            target: &group.target_label,
+            raw_stmt: ctx.raw_stmt,
             exported_rows,
             exp,
-            out_path.as_deref(),
-            download_url.as_deref(),
-        ))
+            out_path: out_path.as_deref(),
+            download_url: download_url.as_deref(),
+            limit_clamped_from: ctx.limit_clamped_from,
+        }))
     }
 
     fn resolve_or_mint_bare_handle_entry(
@@ -804,26 +819,33 @@ impl<S: VaultStorage> McpServer<S> {
     }
 }
 
-fn format_export_envelope(
-    kind: &str,
-    target: &str,
-    raw_stmt: &str,
+struct QueryExportEnvelopeMeta<'a> {
+    kind: &'a str,
+    target: &'a str,
+    raw_stmt: &'a str,
     exported_rows: usize,
-    exp: &McpExportSpec,
-    out_path: Option<&str>,
-    download_url: Option<&str>,
-) -> Value {
-    json!({
-        "kind": kind,
-        "target": target,
-        "vault": target,
-        "query": raw_stmt,
+    exp: &'a McpExportSpec,
+    out_path: Option<&'a str>,
+    download_url: Option<&'a str>,
+    limit_clamped_from: Option<u32>,
+}
+
+fn build_export_envelope_json(meta: &QueryExportEnvelopeMeta<'_>) -> Value {
+    let mut out = json!({
+        "kind": meta.kind,
+        "target": meta.target,
+        "vault": meta.target,
+        "query": meta.raw_stmt,
         "handle_id": Value::Null,
-        "exported_rows": exported_rows,
-        "format": exp.format.as_str(),
-        "output_path": out_path,
-        "download_url": download_url,
-    })
+        "exported_rows": meta.exported_rows,
+        "format": meta.exp.format.as_str(),
+        "output_path": meta.out_path,
+        "download_url": meta.download_url,
+    });
+    if let Some(clamped_from) = meta.limit_clamped_from {
+        out["limit_clamped_from"] = json!(clamped_from);
+    }
+    out
 }
 
 fn stamp_query_envelope_meta(out: &mut Value, kind: &str, target: &str, ctx: &McpQueryCtx<'_>) {
@@ -831,6 +853,9 @@ fn stamp_query_envelope_meta(out: &mut Value, kind: &str, target: &str, ctx: &Mc
     out["target"] = json!(target);
     out["query"] = json!(ctx.raw_stmt);
     out["float_precision"] = json!(ctx.float_precision.as_str());
+    if let Some(clamped_from) = ctx.limit_clamped_from {
+        out["limit_clamped_from"] = json!(clamped_from);
+    }
     if let Some(cols) = ctx.stmt.select.column_names() {
         out["selected_columns"] = json!(cols);
     }
@@ -875,7 +900,9 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         "records": projected,
     });
     if ctx.histograms {
-        val["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+        val["length_bucket_histogram"] = json!(label_length_bucket_histogram(
+            &summary.length_bucket_histogram
+        ));
         val["top_tax_ids"] = json!(summary.top_tax_ids);
         val["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
@@ -918,7 +945,9 @@ fn format_clusters_inline_envelope(
         "clusters": clusters_val,
     });
     if ctx.histograms {
-        out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+        out["length_bucket_histogram"] = json!(label_length_bucket_histogram(
+            &summary.length_bucket_histogram
+        ));
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
@@ -961,7 +990,6 @@ fn format_mcp_structures_inline_envelope(
         "kind": "structures",
         "target": "structures",
         "query": ctx.raw_stmt,
-        "handle_id": Value::Null,
         "total_chains": report.total_chains,
         "matched_chain_count": report.matched_chain_count,
         "offset": report.offset,
@@ -972,6 +1000,9 @@ fn format_mcp_structures_inline_envelope(
         "has_more": has_more,
         "chains": chains_val,
     });
+    if let Some(clamped_from) = ctx.limit_clamped_from {
+        out["limit_clamped_from"] = json!(clamped_from);
+    }
     if let Some(cols) = ctx.stmt.select.column_names() {
         out["selected_columns"] = json!(cols);
     }
@@ -1056,7 +1087,9 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
         "records": records_val,
     });
     if ctx.histograms {
-        out["length_bucket_histogram"] = json!(summary.length_bucket_histogram);
+        out["length_bucket_histogram"] = json!(label_length_bucket_histogram(
+            &summary.length_bucket_histogram
+        ));
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }

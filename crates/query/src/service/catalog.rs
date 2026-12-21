@@ -316,14 +316,30 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         crate::service::federated_exact_fallback_domain_omission(&self.targets, acc, records)
     }
 
-    /// Resolves N-to-C 1D domain architecture across all member vaults in this group.
+    /// Resolves N-to-C 1D domain architecture strictly across `is_domain_architecture_vault`
+    /// member vaults in this group (returning empty `bricks` when no domain-capable vault exists).
     pub fn resolve_domain_architecture(
         &self,
         uniprot_stem: &str,
         dedup_mode: FederatedDedupMode,
     ) -> anyhow::Result<crate::reader::ProteinDomainArchitecture> {
         if self.omit_single_vault_tag() {
-            return self.targets[0].1.resolve_domain_architecture(uniprot_stem);
+            let svc = &self.targets[0].1;
+            if !super::is_domain_architecture_vault(svc.reader()) {
+                let base_stem =
+                    pvault_storage::pdom::extract_uniprot_protein_stem(uniprot_stem).to_owned();
+                return Ok(crate::reader::ProteinDomainArchitecture {
+                    uniprot_stem: if base_stem.is_empty() {
+                        uniprot_stem.to_owned()
+                    } else {
+                        base_stem
+                    },
+                    organism: None,
+                    tax_id: None,
+                    bricks: Vec::new(),
+                });
+            }
+            return svc.resolve_domain_architecture(uniprot_stem);
         }
         federated_resolve_domain_architecture(&self.targets, uniprot_stem, dedup_mode)
     }

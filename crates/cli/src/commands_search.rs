@@ -330,7 +330,9 @@ pub(crate) fn cmd_measure_3d(
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let wire =
+            pvault_query::service::Measure3dGeometryReportWireDto::from_geometry_report(&report);
+        println!("{}", serde_json::to_string_pretty(&wire)?);
         return Ok(());
     }
 

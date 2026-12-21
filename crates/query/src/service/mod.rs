@@ -22,9 +22,10 @@ pub use crate::dsl::{
     ConstellationSpec, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
     FieldPredicate, FilterClusterSortOrder, FilterExpr, FilterFloatPrecision,
     FilterHistogramPolicy, FilterPageRequest, FilterSortChain, FilterSortOrder,
-    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
-    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXPORT_ROWS, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
-    NumericPredicate, PredicatePolarity, ResidueAtomAnchor, SelectColumn,
+    FilteredClusterRecordDto, FilteredSeqRecordDto, LabeledLengthBucketDto,
+    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXPORT_ROWS,
+    MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, NumericPredicate, PredicatePolarity, ResidueAtomAnchor,
+    SelectColumn, label_length_bucket_histogram,
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
@@ -45,7 +46,7 @@ pub use discovery::{
     federated_filter_metadata_with_summary, federated_lookup,
     federated_materialize_cluster_page_from_bitmaps, federated_materialize_filtered_cluster_page,
     federated_materialize_filtered_seq_page, federated_materialize_seq_page_from_bitmaps,
-    federated_resolve_domain_architecture, federated_search_homologs,
+    federated_resolve_domain_architecture, federated_search_homologs, is_domain_architecture_vault,
     resolve_aligned_ca_coords_from_p3d, validate_cluster_sort_window,
 };
 #[cfg(test)]
@@ -62,12 +63,12 @@ pub use dto::{
     ConstructDiagnosticCategory, ExactFallbackDomainOmission, FederatedDedupMode, Geometry3dQuery,
     Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
     HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, LinkerClass,
-    LookupEnrichment, MapExcisionOutcome, Measure3dTarget, MetadataFilterSpec,
-    MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway, NDegronStabilityTier,
-    ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
-    SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto,
-    TerminiFlagsDto, VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74,
-    evaluate_n_degron_audit,
+    LookupBiophysicsWire, LookupEnrichment, MapExcisionOutcome, Measure3dGeometryReportWireDto,
+    Measure3dTarget, MetadataFilterSpec, MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway,
+    NDegronStabilityTier, ResidueContactMeasurementDto, ResidueContactQuery,
+    ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D, SurfaceGeometry3dDto,
+    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
+    classify_buffer_zone_ph74, evaluate_n_degron_audit,
 };
 pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
@@ -77,7 +78,7 @@ pub use filter::{
     QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
     StructureChainHydration, execute_structures_query_statement,
     execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
-    select_sorted_p3d_chain_ids,
+    round_resolution_angstroms_2dp, select_sorted_p3d_chain_ids,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,

@@ -160,7 +160,13 @@ impl Serialize for ProjectedStructureChain<'_> {
                 SelectColumn::MinPlddt => map.serialize_entry(key, &ch.min_plddt)?,
                 SelectColumn::BFactor => map.serialize_entry(key, &ch.mean_b_factor)?,
                 SelectColumn::MaxBFactor => map.serialize_entry(key, &ch.max_b_factor)?,
-                SelectColumn::Resolution => map.serialize_entry(key, &ch.resolution_angstroms)?,
+                SelectColumn::Resolution => {
+                    let rounded = ch
+                        .resolution_angstroms
+                        .filter(|v| v.is_finite())
+                        .map(crate::service::round_resolution_angstroms_2dp);
+                    map.serialize_entry(key, &rounded)?;
+                }
                 SelectColumn::HelixPct => map.serialize_entry(key, &ch.helix_pct)?,
                 SelectColumn::SheetPct => map.serialize_entry(key, &ch.sheet_pct)?,
                 SelectColumn::CoilPct => map.serialize_entry(key, &ch.coil_pct)?,

@@ -914,6 +914,81 @@ fn test_query_statement_parser_and_sort_extensions() {
 }
 
 #[test]
+fn test_lane_e_select_target_aware_error_hints() {
+    // 1. FROM <vault> invalid SELECT (gene & plddt) in both postfix and prefix clause order:
+    // MUST NEVER suggest 'plddt' or other .p3d-only columns as valid on FROM <vault>.
+    for q in [
+        "FROM sprot2503 WHERE tax_id = 9606 SELECT accession, gene",
+        "SELECT accession, gene FROM sprot2503 WHERE tax_id = 9606",
+    ] {
+        let err = QueryStatement::parse(q).unwrap_err().to_string();
+        assert!(
+            err.contains("FROM <vault>") && err.contains("SELECT description"),
+            "unexpected gene error for '{q}': {err}"
+        );
+        assert!(
+            !err.contains("plddt"),
+            "FROM <vault> SELECT error must never suggest 'plddt': {err}"
+        );
+    }
+    for q in [
+        "FROM sprot2503 SELECT accession, plddt",
+        "SELECT accession, plddt FROM sprot2503",
+    ] {
+        let err = QueryStatement::parse(q).unwrap_err().to_string();
+        assert!(
+            err.contains("not available for FROM <vault>"),
+            "unexpected plddt error for '{q}': {err}"
+        );
+        let (_, valid_part) = err
+            .split_once("Valid SELECT columns:")
+            .expect("valid columns list");
+        assert!(
+            !valid_part.contains("plddt") && !valid_part.contains("resolution"),
+            "FROM <vault> valid columns must exclude structure-only columns: {valid_part}"
+        );
+    }
+
+    // 2. FROM structures invalid SELECT (gene & cluster_id) in both postfix and prefix order:
+    // MUST suggest structure columns and NEVER suggest vault-only columns like cluster_id/vault.
+    for q in [
+        "FROM structures SELECT accession, gene",
+        "SELECT accession, gene FROM structures",
+        "FROM structures SELECT cluster_id",
+        "SELECT cluster_id FROM structures",
+    ] {
+        let err = QueryStatement::parse(q).unwrap_err().to_string();
+        assert!(
+            err.contains("FROM structures"),
+            "unexpected structures error for '{q}': {err}"
+        );
+        let (_, valid_part) = err
+            .split_once("Valid SELECT columns:")
+            .expect("valid columns list");
+        assert!(
+            valid_part.contains("plddt") && valid_part.contains("resolution"),
+            "FROM structures valid columns must include plddt & resolution: {valid_part}"
+        );
+        assert!(
+            !valid_part.contains("cluster_id") && !valid_part.contains("seq_id"),
+            "FROM structures valid columns must exclude vault-only columns: {valid_part}"
+        );
+    }
+
+    // 3. GROUP BY cluster invalid SELECT lists exact 11 cluster columns.
+    for q in [
+        "FROM sprot2503 GROUP BY cluster SELECT gravy",
+        "SELECT gene FROM sprot2503 GROUP BY cluster",
+    ] {
+        let err = QueryStatement::parse(q).unwrap_err().to_string();
+        assert!(
+            err.contains("GROUP BY cluster") && err.contains("centroid_accession"),
+            "unexpected cluster SELECT error for '{q}': {err}"
+        );
+    }
+}
+
+#[test]
 fn test_wave3_triad_roles_motif_syntax_scientific_and_utf8_no_panic_parser() {
     for valid in [
         "triad = 'C#1-C#2:2.0..15.0'",
