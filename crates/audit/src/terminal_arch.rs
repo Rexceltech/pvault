@@ -13,18 +13,34 @@ use pvault_core::biophysics::{
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1, Residue};
 
+/// Closed 1-byte Signal Peptidase I cleavage competence state for an active N-terminal signal
+/// peptide (`INV-B1`, `size_of::<SpCleavageCompetence>() == 1`,
+/// `size_of::<Option<SpCleavageCompetence>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SpCleavageCompetence {
+    #[default]
+    Cleavable = 1,
+    Blocked = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SpCleavageCompetence>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SpCleavageCompetence>>() == 1);
+
 /// Closed classification of a chain's secretory signal peptide and its ordering relative to
 /// N-terminal engineering tags / built-in fusions (`INV-SEAM-4`,
-/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, `INV-W7-8`).
+/// `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`, `INV-W7-8`, `INV-B1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignalPeptideOrderStatus {
     Absent,
     NativeLeading {
         span: ConstructSpan1,
+        cleavage_competence: SpCleavageCompetence,
     },
     MisorderedBehindTag {
         leading_tag_span: ConstructSpan1,
         sp_span: ConstructSpan1,
+        cleavage_competence: SpCleavageCompetence,
     },
     OrganelleTransitConflict {
         raw_span: ConstructSpan1,
@@ -94,7 +110,10 @@ fn resolve_signal_peptide_order_status(
             blocked_residue,
             cleavage_slot,
         },
-        ResolvedSignalPeptide::Active { cleavage_pos } => {
+        ResolvedSignalPeptide::Active {
+            cleavage_pos,
+            cleavage_competence,
+        } => {
             let raw_sp_span = chain
                 .cleavage_profile
                 .as_ref()
@@ -119,9 +138,13 @@ fn resolve_signal_peptide_order_status(
                 SignalPeptideOrderStatus::MisorderedBehindTag {
                     leading_tag_span,
                     sp_span,
+                    cleavage_competence,
                 }
             } else {
-                SignalPeptideOrderStatus::NativeLeading { span: sp_span }
+                SignalPeptideOrderStatus::NativeLeading {
+                    span: sp_span,
+                    cleavage_competence,
+                }
             }
         }
     }

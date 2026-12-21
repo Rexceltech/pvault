@@ -428,3 +428,114 @@ fn ha6_pvtopo_neural_span_without_hessa_and_beta_omp_exclusivity() {
     assert!(resolve_hybrid_beta_omp(0, 0, false, true));
     assert!(!resolve_hybrid_beta_omp(0, 1, false, true));
 }
+
+#[test]
+fn lane_b_p1_3_von_heijne_sp_cleavage_snapping_and_blocked_controls() {
+    use pvault_core::biophysics::pvtopo::{
+        CrfState, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopoPrediction, PvTopoSortingSignal,
+        TopoProteinClass, TopoSortingKind,
+    };
+
+    let parse = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid aa"))
+            .collect()
+    };
+    let mk_pred = |len: usize, raw_end: u16, p_sp: f32| -> PvTopoPrediction {
+        let mut state_posteriors = vec![[0.0_f32; PVTOPO_NUM_CRF_STATES]; len];
+        let mut state_path = vec![CrfState::Outside; len];
+        let end = usize::from(raw_end).min(len);
+        for i in 0..end {
+            state_posteriors[i][CrfState::SecSpi.index()] = p_sp;
+            state_posteriors[i][CrfState::Outside.index()] = 1.0 - p_sp;
+            state_path[i] = CrfState::SecSpi;
+        }
+        for row in &mut state_posteriors[end..] {
+            row[CrfState::Outside.index()] = 1.0;
+        }
+        PvTopoPrediction {
+            primary_class: TopoProteinClass::SecSpi,
+            sorting_signal: Some(PvTopoSortingSignal {
+                kind: TopoSortingKind::SecSpi,
+                cleavage_end0: raw_end,
+            }),
+            cleavage_end0: Some(raw_end),
+            alpha_tm_spans: Vec::new(),
+            beta_omp_spans: Vec::new(),
+            state_path,
+            state_posteriors,
+            emissions: Vec::new(),
+            regime: ModalityRegime::Seq1dOnly,
+            temperature: 1.0,
+            log_z: 0.0,
+            class_confidence: p_sp,
+        }
+    };
+
+    // 1. Real Q8IWF2 (FOXRED2_HUMAN): raw argmax 29 lands on P29; snaps cleanly to true 26 (A-L-S | V).
+    let q8iwf2 = parse("MGLSAAAPLWGPPGLLLAIALHPALSVPPRRDYCVLGAGPAGLQMAYFLQRAGRDYAVFE");
+    let pred_q8 = mk_pred(q8iwf2.len(), 29, 0.94);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_q8, Some(&q8iwf2)),
+        Some(26),
+        "Q8IWF2 raw 29 (P29) must snap to canonical 1..26 A-L-S"
+    );
+
+    // 2. Real Q9P2K2 (TXNDC16_HUMAN): raw argmax 25 lands on P23 at -3; snaps cleanly to true 27 (V-N-S | L).
+    let q9p2k2 = parse("MFSGFNVFRVGISFVIMCIFYMPTVNSLPELSPQKYFSTLQPGKASLAYFCQADSPRTSV");
+    let pred_q9 = mk_pred(q9p2k2.len(), 25, 0.92);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_q9, Some(&q9p2k2)),
+        Some(27),
+        "Q9P2K2 raw 25 (P23 at -3) must snap to canonical 1..27 V-N-S"
+    );
+
+    // 3. Real Q3USW5 (FXRD2_MOUSE): raw argmax 20 lands on P20; snaps to valid 17 (A-V-C) or 18 (V-C-S).
+    let q3usw5 = parse("MGPSGLLVALALHLAVCSRPHRDYCVLGAGPAGLQMAAFLHRAGRDYEVFERESAPGSFF");
+    let pred_q3 = mk_pred(q3usw5.len(), 20, 0.91);
+    let q3_snapped =
+        validated_sec_spi_cleavage_end_with_residues(&pred_q3, Some(&q3usw5)).expect("snapped");
+    assert!(
+        matches!(q3_snapped, 17 | 18),
+        "Q3USW5 raw 20 (P20) must snap to 17 (A-V-C) or 18 (V-C-S), got {q3_snapped}"
+    );
+    assert!(
+        pvault_core::biophysics::detect_spase_i_cleavage_block_at(&q3usw5, q3_snapped).is_none()
+    );
+
+    // 4. Genuine cleavage-blocked mutant (all Prolines across ±3 window): MUST NOT snap (stays 22).
+    let blocked_pro = parse("MLLLLLLLLLLLLLLLLLPPPPPPPPPKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAK");
+    let pred_blk = mk_pred(blocked_pro.len(), 22, 0.95);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_blk, Some(&blocked_pro)),
+        Some(22),
+        "genuine cleavage-blocked poly-Pro mutant must remain unsnapped at 22"
+    );
+
+    // 5. Hydrophobic h-region L/I + P1'==Pro guard: blocked site surrounded only by L-L-L or A-L-A|P
+    //    must NOT snap onto a biochemically non-cleavable position.
+    let h_region_only = parse("MLLLLLLLLLLLLLLLLLLLPRPRPRPKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAK");
+    let pred_h = mk_pred(h_region_only.len(), 21, 0.95);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_h, Some(&h_region_only)),
+        Some(21),
+        "blocked site next to L-L-L h-region must not snap into hydrophobic L-L-L"
+    );
+
+    // 6. Low posterior (< 0.80): must NOT snap.
+    let pred_low = mk_pred(q8iwf2.len(), 29, 0.72);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_low, Some(&q8iwf2)),
+        Some(29),
+        "sub-0.80 posterior must not snap raw argmax"
+    );
+
+    // 7. Short/truncated state_posteriors guard: must never panic and still snap via von Heijne LR.
+    let mut pred_short = mk_pred(q8iwf2.len(), 29, 0.94);
+    pred_short.state_posteriors.truncate(5);
+    assert_eq!(
+        validated_sec_spi_cleavage_end_with_residues(&pred_short, Some(&q8iwf2)),
+        Some(26),
+        "short state_posteriors must safely fall back without panicking"
+    );
+}

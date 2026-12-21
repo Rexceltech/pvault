@@ -143,6 +143,9 @@ fn format_optimize_table(report: &ConstructOptimizeResponseDto) -> String {
         report.auto_lock_functional,
         report.score_unit
     );
+    if let Some(ref note) = report.lock_coverage_note {
+        let _ = writeln!(out, "Note: {note}");
+    }
     let _ = writeln!(
         out,
         "{:<5} {:<28} {:>3} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} Developability",
@@ -164,6 +167,9 @@ fn format_optimize_table(report: &ConstructOptimizeResponseDto) -> String {
             }
             if let Some(ref sn) = dev.surface_note {
                 parts.push(sn.clone());
+            }
+            if !dev.developability_warnings.is_empty() {
+                parts.push(format!("WARN: {}", dev.developability_warnings.join(" | ")));
             }
             let summary = if parts.is_empty() {
                 "clean".to_owned()

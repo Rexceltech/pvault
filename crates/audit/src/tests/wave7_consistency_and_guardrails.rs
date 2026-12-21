@@ -570,3 +570,76 @@ fn wave7_r1_lipobox_ssot_rejects_hydrophilic_incidental_4mer_and_accepts_lpp() {
         "canonical bacterial Lpp lipoprotein must suppress ODD_CYSTEINE_COUNT_SECRETED",
     );
 }
+
+#[test]
+fn lane_b_p1_3_cytosolic_sp_wording_never_calls_cleavage_blocked_site_cleavable() {
+    use crate::diagnostics::DiagnosticSink;
+    use crate::dto::AuditPolicyContext;
+    use crate::terminal_arch::{
+        SignalPeptideOrderStatus, SpCleavageCompetence, TerminalArchitecture,
+    };
+    use crate::tests::fixtures::cspan;
+    use crate::tests::flatten_check_emissions;
+
+    let seq = parse_res("MFSGFNVFRVGISFVIMCIFYMPTVNSLPELSPQKYFSTLQPGKASLAYFCQADSPRTSV");
+    let mut chain = make_minimal_chain_dto(&seq);
+    chain.has_signal_peptide = true;
+    chain.signal_peptide_cleavage_pos = Some(cpos(25));
+
+    let blocked_arch = TerminalArchitecture {
+        policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
+        blocked_protease_sites: &[],
+        signal_peptide: SignalPeptideOrderStatus::NativeLeading {
+            span: cspan(1, 25),
+            cleavage_competence: SpCleavageCompetence::Blocked,
+        },
+    };
+    let mut sink = DiagnosticSink::new();
+    crate::diagnostics::append_signal_peptide_diagnostics(
+        &chain,
+        &blocked_arch,
+        crate::chain_eval::biology::CompartmentHintFlags::NONE,
+        None,
+        crate::diagnostics::PvTopoLeaderEvidence::Unavailable,
+        &mut sink,
+    );
+    let flat = flatten_check_emissions(&sink.into_emissions(), std::slice::from_ref(&chain));
+    let diag = find_code(&flat, AuditConflictCode::SignalPeptideInCytosolic)
+        .expect("Cytosolic blocked SP must still emit SIGNAL_PEPTIDE_IN_CYTOSOLIC");
+    assert!(
+        !diag.message.contains("Cleavable"),
+        "blocked SP under Cytosolic intent must NEVER be labeled 'Cleavable': {}",
+        diag.message
+    );
+    assert!(
+        diag.message.contains("SPase I cleavage blocked"),
+        "blocked SP wording must note cleavage-blocked status: {}",
+        diag.message
+    );
+
+    // 2. Bifurcated N-terminal fusion (`reconcile_rebased_expressed_sp`) must preserve
+    //    `SpCleavageCompetence::Blocked` when a rebased cargo SP has a blocked (-3, -1) site.
+    let mut fused_blocked_str = "MHHHHHHSSGENLYFQG".to_owned(); // 17-aa tag
+    fused_blocked_str.push_str("MLLLLLLLLLLLLLLLLLPPPPP"); // cargo 1..=23 ends on P (expressed pos 40)
+    fused_blocked_str.push_str("KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAK");
+    let fused_res = parse_res(&fused_blocked_str);
+    let mut bio = pvault_core::BiophysicsSummaryDto::default();
+    let mut resolved = crate::chain_eval::biology::ResolvedSignalPeptide::Absent;
+    let sp_ctx = crate::chain_eval::frames::ExpressedSpContext::default();
+    crate::chain_eval::reconcile_rebased_expressed_sp(
+        &fused_res,
+        Some(&sp_ctx),
+        &[],
+        Some(cpos(40)),
+        &mut bio,
+        &mut resolved,
+    );
+    assert_eq!(
+        resolved,
+        crate::chain_eval::biology::ResolvedSignalPeptide::Active {
+            cleavage_pos: cpos(40),
+            cleavage_competence: SpCleavageCompetence::Blocked,
+        },
+        "rebased blocked cargo SP behind N-terminal fusion must resolve as Blocked"
+    );
+}

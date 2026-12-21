@@ -1822,6 +1822,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             verified_3d_cofactors: &[],
             pdom_sea_spans: &[],
             pdom_znf_spans: &[],
+            pdom_fad_oxidoreductase_spans: &[],
             pdom_cofactors: &[],
             has_cytochrome_c_pdom: false,
             has_kinase_domain_pdom: false,

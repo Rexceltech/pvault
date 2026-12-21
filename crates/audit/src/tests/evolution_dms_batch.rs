@@ -497,9 +497,7 @@ fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
 
     let active = fused_sp_cys_cleavage_posterior(
         24,
-        ResolvedSignalPeptide::Active {
-            cleavage_pos: cpos(20),
-        },
+        ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(20))),
         core_sp(true, 20),
         &hmm_high,
         &fused_high,
@@ -6200,7 +6198,10 @@ fn run_issue_2_2_cytosolic_sp_and_policy_case(
     let term_arch = TerminalArchitecture {
         policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
         blocked_protease_sites: &[],
-        signal_peptide: SignalPeptideOrderStatus::NativeLeading { span: cspan(1, 27) },
+        signal_peptide: SignalPeptideOrderStatus::NativeLeading {
+            span: cspan(1, 27),
+            cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Cleavable,
+        },
     };
     let comp_flags = CompartmentHintFlags::from_hint_strings(&chain.compartment_hints);
     let mut sink = crate::diagnostics::DiagnosticSink::default();

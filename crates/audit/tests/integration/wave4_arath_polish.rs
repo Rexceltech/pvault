@@ -333,7 +333,8 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditRepor
     );
     assert!(
         flz1.cofactors.iter().any(|c| {
-            c.label.contains("GATA")
+            c.label.contains("C4 Zinc Finger")
+                && c.cofactor_class == pvault_core::types::CofactorClass::ProstheticMetalOrRedox
                 && c.provenance == pvault_audit::CofactorProvenance::Geometry3d
                 && !c.verified_3d
         }),

@@ -2067,13 +2067,12 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
         }],
         ..CleavageMatureProfileDto::default()
     });
-    let resolved_sp = ResolvedSignalPeptide::Active {
-        cleavage_pos: cpos(25),
-    };
+    let resolved_sp = ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(25)));
     let secreted = AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted);
     let expected_misordered = SignalPeptideOrderStatus::MisorderedBehindTag {
         leading_tag_span: cspan(1, 7),
         sp_span: cspan(8, 25),
+        cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Cleavable,
     };
 
     let arch = build_arch(&chain, secreted, resolved_sp);
@@ -2101,7 +2100,10 @@ fn misordered_sp_clamps_unclamped_tag_span_to_cleavage_pos() {
     chain.cleavage_profile = None;
     assert_eq!(
         build_arch(&chain, secreted, resolved_sp).signal_peptide,
-        SignalPeptideOrderStatus::NativeLeading { span: cspan(1, 25) }
+        SignalPeptideOrderStatus::NativeLeading {
+            span: cspan(1, 25),
+            cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Cleavable,
+        }
     );
 }
 

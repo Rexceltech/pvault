@@ -866,6 +866,61 @@ pub(crate) fn has_cluster_conserved_cterm_epea<S: VaultStorage>(
     decoded >= 2 && flush_matches >= 2 && flush_matches.saturating_mul(2) >= decoded
 }
 
+/// Shifts one compact `<WT><pos1><MUT>` highlight notation by `+offset0` into full-length
+/// expressed coordinates, returning `None` on malformed input, overflow, or `> expressed_len`
+/// (`INV-B2`).
+fn shift_single_mutation_notation(raw: &str, offset0: u16, expressed_len: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let wt = bytes[0] as char;
+    let mt = bytes[bytes.len() - 1] as char;
+    if !wt.is_ascii_alphabetic() || !mt.is_ascii_alphabetic() {
+        return None;
+    }
+    let pos1: u16 = raw[1..bytes.len() - 1].parse().ok()?;
+    let shifted = pos1.checked_add(offset0)?;
+    if shifted == 0 || usize::from(shifted) > expressed_len {
+        return None;
+    }
+    Some(format!("{wt}{shifted}{mt}"))
+}
+
+/// Rebases `ConstructFitnessSummary.{top_stabilizing, top_compensatory_pairs}` from cargo-frame
+/// coordinates into full-length expressed coordinates on bifurcated N-terminal fusions (`INV-B2`).
+pub(crate) fn rebase_compact_fitness_highlights(
+    top_stabilizing: &mut Vec<pvault_core::epistasis::VepTopStabilizingPickDto>,
+    top_compensatory_pairs: &mut Vec<pvault_core::epistasis::VepTopCompensatoryPairDto>,
+    offset0: u16,
+    expressed_len: usize,
+) {
+    if offset0 == 0 {
+        return;
+    }
+    top_stabilizing.retain_mut(|pick| {
+        let Some(shifted) = shift_single_mutation_notation(&pick.mutation, offset0, expressed_len)
+        else {
+            return false;
+        };
+        pick.mutation = shifted;
+        true
+    });
+    top_compensatory_pairs.retain_mut(|pair| {
+        let Some((left, right)) = pair.pair.split_once(':') else {
+            return false;
+        };
+        let (Some(sl), Some(sr)) = (
+            shift_single_mutation_notation(left, offset0, expressed_len),
+            shift_single_mutation_notation(right, offset0, expressed_len),
+        ) else {
+            return false;
+        };
+        pair.pair = format!("{sl}:{sr}");
+        true
+    });
+}
+
 /// Zero-copy typed view of the full submitted expressed construct (`1..=L_exp`, `INV-W0-1`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ExpressedPolypeptide<'a>(PolypeptideSlice<'a>);
@@ -1325,6 +1380,12 @@ impl CargoToExpressedFrame {
                 for pos in &mut summary.unscored_out_of_domain_positions {
                     *pos = self.shift_pos(*pos);
                 }
+                rebase_compact_fitness_highlights(
+                    &mut summary.top_stabilizing,
+                    &mut summary.top_compensatory_pairs,
+                    self.offset0,
+                    self.expressed_len,
+                );
             }
             super::outcomes::FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain {
                 ref mut unscored_positions,

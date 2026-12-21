@@ -805,3 +805,114 @@ fn wave5a_req6_secreted_nterm_sp_linker_furin_positive_and_negative_gates() {
         "Canonical engineered leader + unaligned post-SP RKKR must fire"
     );
 }
+
+#[test]
+fn lane_b_p3_22_c4_zinc_finger_emits_taxonomy_neutral_metal_class_and_p1_4_pf13738_fad() {
+    use crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary;
+    use crate::structural_model::ExpPdbCoverageAuthority;
+    use pvault_core::types::CofactorClass;
+    use pvault_query::prosite::{MatchedCatalogMotifDto, MotifCatalogSource, MotifCategory};
+
+    let mk_motif = |id: &str, name: &str, s: u16, e: u16| MatchedCatalogMotifDto {
+        id: id.to_owned(),
+        secondary_id: None,
+        handle: format!("@{id}"),
+        name: name.to_owned(),
+        pattern: String::new(),
+        category: MotifCategory::CofactorMetal,
+        category_label: "Cofactor/Metal".to_owned(),
+        source: MotifCatalogSource::Curated,
+        description: String::new(),
+        is_3di: false,
+        high_frequency: false,
+        spans: vec![ConstructSpan1::from_raw_1based(s, e).expect("span")],
+    };
+
+    let dummy_seq: Vec<Residue> = "MDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYAC"
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let zn_pos = [
+        pvault_core::types::ConstructPos1::new(20).expect("pos"),
+        pvault_core::types::ConstructPos1::new(23).expect("pos"),
+        pvault_core::types::ConstructPos1::new(37).expect("pos"),
+        pvault_core::types::ConstructPos1::new(40).expect("pos"),
+    ];
+
+    // 1. P3-22: Bacterial prophage YonO (`O31945`) C4 zinc finger matching `nuclear_receptor_c4`
+    //    must emit taxonomy-neutral `"C4 Zinc Finger (Zn2+)"` with `ProstheticMetalOrRedox` —
+    //    NEVER `"Nuclear Hormone Receptor C4 Finger"` or `SmallMoleculeLigandOrInhibitor`.
+    let nr_c4 = mk_motif(
+        "nuclear_receptor_c4",
+        "Nuclear Hormone Receptor C4 Finger",
+        20,
+        40,
+    );
+    let mut ctx_zn = ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&dummy_seq),
+        metal_coordinated_residues: &zn_pos,
+        ..ContextualMotifContext::default()
+    };
+    let res_zn = partition_chain_motifs(&[nr_c4], &ctx_zn);
+    assert_eq!(res_zn.cofactors.len(), 1);
+    assert_eq!(res_zn.cofactors[0].label, "C4 Zinc Finger (Zn2+)");
+    assert_eq!(
+        res_zn.cofactors[0].cofactor_class,
+        CofactorClass::ProstheticMetalOrRedox
+    );
+    assert!(!res_zn.cofactors[0].label.contains("Nuclear Hormone"));
+
+    // 2. P1-4: `@rossmann_gxggxg` uncorroborated MUST remain suppressed (0% apo FPR).
+    assert!(is_fad_oxidoreductase_pfam_domain_label(
+        "PF13738 (Pyr_redox_3)"
+    ));
+    assert!(!is_fad_oxidoreductase_pfam_domain_label(
+        "PF00069 (Pkinase)"
+    ));
+    let rossmann = mk_motif(
+        "rossmann_gxggxg",
+        "Rossmann NAD(P)/FAD Dinucleotide Loop",
+        30,
+        42,
+    );
+    ctx_zn.metal_coordinated_residues = &[];
+    assert!(
+        partition_chain_motifs(std::slice::from_ref(&rossmann), &ctx_zn)
+            .cofactors
+            .is_empty(),
+        "uncorroborated @rossmann_gxggxg must not emit FAD"
+    );
+
+    // 3. P1-4: `@rossmann_gxggxg` overlapping `PF13738` (`Pyr_redox_3`) emits `"FAD"`.
+    let pf13738_span = [ConstructSpan1::from_raw_1based(20, 110).expect("span")];
+    ctx_zn.pdom_fad_oxidoreductase_spans = &pf13738_span;
+    let res_fad = partition_chain_motifs(std::slice::from_ref(&rossmann), &ctx_zn);
+    assert_eq!(res_fad.cofactors.len(), 1);
+    assert_eq!(res_fad.cofactors[0].label, "FAD");
+    assert_eq!(
+        res_fad.cofactors[0].cofactor_class,
+        CofactorClass::ProstheticMetalOrRedox
+    );
+
+    // 4. Unified experimental PDB refutation (`INV-W14A-PFAM-EXP-REFUTE-3`):
+    //    high-res apo PDB OR replicated census refutation suppresses 1D FAD promotion.
+    ctx_zn.exp_pdb_authority = ExpPdbCoverageAuthority::HighResApoAuthority;
+    assert!(
+        partition_chain_motifs(std::slice::from_ref(&rossmann), &ctx_zn)
+            .cofactors
+            .is_empty(),
+        "full-coverage high-res apo PDB must refute 1D FAD promotion"
+    );
+
+    ctx_zn.exp_pdb_authority = ExpPdbCoverageAuthority::LowResOrUnannotated;
+    ctx_zn.exp_pdb_cofactor_census = ExpPdbCofactorCensusSummary {
+        high_res_non_inhibitor_pdb_count: 4,
+        observed_holo_group_mask: 0,
+    };
+    assert!(
+        partition_chain_motifs(std::slice::from_ref(&rossmann), &ctx_zn)
+            .cofactors
+            .is_empty(),
+        "replicated experimental PDB census absence (0/4) must refute 1D FAD promotion"
+    );
+}

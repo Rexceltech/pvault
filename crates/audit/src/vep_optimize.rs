@@ -7,26 +7,29 @@
 //! `allowed_aas` constraint merging, and hoisted 1D/3D biophysical developability cross-checks.
 
 use crate::chain_eval::motifs::scan_mature_nglyc_sequon_spans;
+use crate::chain_eval::pvtopo::detect_wt_sp_end_with_pvtopo;
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::Domain3dModality;
 use crate::vep_landscape::{
-    FunctionalSiteLockEntryDto, VEP_SCORE_UNIT_CALIBRATED_NATS, VepDriverContext,
-    VepLandscapeDriver, VepLandscapeRegime, VepLandscapeRequest, VepLandscapeResult,
-    VepTargetInput,
+    FunctionalLockReason, FunctionalSiteLockEntryDto, VEP_SCORE_UNIT_CALIBRATED_NATS,
+    VepDriverContext, VepLandscapeDriver, VepLandscapeRegime, VepLandscapeRequest,
+    VepLandscapeResult, VepTargetInput,
 };
 use pvault_3d::hse::{
-    HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX, SurfaceSapProfile, compute_surface_sap_profile,
+    HseSapInput, PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX, SurfaceSapProfile,
+    compute_surface_sap_profile,
 };
 use pvault_core::biophysics::pvvep::{
-    CANONICAL_AA_MASK, MAX_VEP_SEQ_LEN, MutationBudget, NUM_AA_CHANNELS, OptimizeConfig,
-    OptimizeStrategy, OptimizedConstruct, SiteConstraint, optimize_constructs,
+    CANONICAL_AA_MASK, FunctionalLockBits, MAX_VEP_SEQ_LEN, MutationBudget, NUM_AA_CHANNELS,
+    OptimizeConfig, OptimizeStrategy, OptimizedConstruct, SiteConstraint, optimize_constructs,
 };
 use pvault_core::biophysics::{
     AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, ConstructCompartmentIntent, ExpressionHost,
+    PROTEIN_SOL_LOW_THRESHOLD, is_in_ph74_isoelectric_zone, signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{build_tm_helix_mask, clean_zero_f32, project_seq_mask_to_atoms};
-use pvault_core::types::Residue;
-use pvault_query::service::StagedStructureResolver;
+use pvault_core::types::{PolypeptideSlice, Residue, StructureSource};
+use pvault_query::service::{MappedPvTopoModel, StagedStructureResolver};
 use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -260,6 +263,8 @@ pub struct ConstructDevelopabilityDeltaDto {
     pub max_mutated_site_wt_sap_8a: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub developability_warnings: Vec<String>,
 }
 
 /// One ranked multi-mutant candidate returned by [`PvvepOptimizeService::optimize`].
@@ -299,6 +304,8 @@ pub struct ConstructOptimizeResponseDto {
     pub mutable_sites_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functional_locks: Vec<FunctionalSiteLockEntryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_coverage_note: Option<String>,
     pub candidates: Vec<OptimizedConstructCandidateDto>,
 }
 
@@ -550,7 +557,10 @@ enum SiteLockOrigin {
     TemplateMismatch3d = 3,
     FunctionalAutoLock = 4,
     ApoMetalCofactorBlind = 5,
-    UserLockSite = 6,
+    SignalPeptideAutoLock = 6,
+    UnalignedSegmentAutoLock = 7,
+    LowPlddtTailAutoLock = 8,
+    UserLockSite = 9,
 }
 
 impl SiteLockOrigin {
@@ -565,9 +575,48 @@ impl SiteLockOrigin {
                 "auto-locked functional site (catalytic, cofactor/metal, disulfide, or oligomer interface)"
             }
             Self::ApoMetalCofactorBlind => "apo-metal / cofactor-blind ligand site",
+            Self::SignalPeptideAutoLock => "auto-locked secretory signal peptide",
+            Self::UnalignedSegmentAutoLock => "auto-locked unaligned segment (beta_evo == 0)",
+            Self::LowPlddtTailAutoLock => "auto-locked low-pLDDT (< 50) disordered terminal tail",
             Self::UserLockSite => "user lock_sites",
         }
     }
+}
+
+/// Minimum calibrated predicted pLDDT (`70..=100`, excluding `UNANNOTATED_PLDDT_SENTINEL = 255`)
+/// required to confirm a predicted structure has a folded core before locking low-pLDDT tails.
+const FOLDED_CORE_MIN_PLDDT: u8 = 70;
+const MAX_CALIBRATED_PLDDT: u8 = 100;
+const LOW_PLDDT_DISORDERED_CUTOFF: u8 = 50;
+
+/// Minimum mutation budget (`>= 4`) at which the default `min_pairwise_hamming == 1` is raised
+/// to a diversity floor of `2` differing substitutions (`INV-B4`).
+const DIVERSITY_FLOOR_MIN_BUDGET: u16 = 4;
+
+#[inline]
+const fn reason_bit(reason: FunctionalLockReason) -> u16 {
+    1u16 << ((reason as u8) - 1)
+}
+
+fn expand_reason_bits(bits: u16) -> Vec<FunctionalLockReason> {
+    const ALL_REASONS: [FunctionalLockReason; 9] = [
+        FunctionalLockReason::CatalyticActiveSite,
+        FunctionalLockReason::CofactorMetalContact,
+        FunctionalLockReason::IntrachainDisulfide,
+        FunctionalLockReason::OligomerInterface,
+        FunctionalLockReason::SignalPeptide,
+        FunctionalLockReason::UnalignedSegment,
+        FunctionalLockReason::LowPlddtDisorderedTail,
+        FunctionalLockReason::UserLocked,
+        FunctionalLockReason::SafetyLocked,
+    ];
+    let mut out = Vec::new();
+    for r in ALL_REASONS {
+        if (bits & reason_bit(r)) != 0 {
+            out.push(r);
+        }
+    }
+    out
 }
 
 struct AssembledSiteConstraints {
@@ -575,6 +624,13 @@ struct AssembledSiteConstraints {
     mutable_sites_count: usize,
     forced_sites_count: usize,
     total_locked_sites: usize,
+    functional_locks: Vec<FunctionalSiteLockEntryDto>,
+}
+
+struct AutoLockContext<'a> {
+    lock_policy: FunctionalLockPolicy,
+    intent: ConstructCompartmentIntent,
+    topo_model: Option<&'a MappedPvTopoModel>,
 }
 
 fn apply_safety_and_functional_locks(
@@ -582,16 +638,31 @@ fn apply_safety_and_functional_locks(
     lock_policy: FunctionalLockPolicy,
     constraints: &mut [SiteConstraint],
     origins: &mut [SiteLockOrigin],
+    reason_masks: &mut [u16],
 ) {
     for i in 0..landscape.wt_aa.len() {
+        if lock_policy.is_auto_lock() {
+            let bio_mask = landscape
+                .functional_locks
+                .per_residue_mask
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                & FunctionalLockBits::KNOWN_MASK;
+            if bio_mask != 0 {
+                reason_masks[i] |= u16::from(bio_mask);
+            }
+        }
         if usize::from(landscape.wt_aa[i]) >= NUM_AA_CHANNELS {
             constraints[i] = SiteConstraint::Locked;
             origins[i] = SiteLockOrigin::NonCanonicalWt;
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SafetyLocked);
             continue;
         }
         if !landscape.site_can_score.get(i).copied().unwrap_or(false) {
             constraints[i] = SiteConstraint::Locked;
             origins[i] = SiteLockOrigin::Unscoreable;
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SafetyLocked);
             continue;
         }
         let alpha_3d = landscape.fused.alpha_3d.get(i).copied().unwrap_or(0.0);
@@ -605,6 +676,7 @@ fn apply_safety_and_functional_locks(
         {
             constraints[i] = SiteConstraint::Locked;
             origins[i] = SiteLockOrigin::TemplateMismatch3d;
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SafetyLocked);
             continue;
         }
         if lock_policy.is_auto_lock() && matches!(constraints[i], SiteConstraint::Locked) {
@@ -620,16 +692,153 @@ fn apply_safety_and_functional_locks(
         {
             constraints[i] = SiteConstraint::Locked;
             origins[i] = SiteLockOrigin::ApoMetalCofactorBlind;
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SafetyLocked);
+        }
+    }
+}
+
+fn detect_optimizer_sp_cleavage_end(
+    wt_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    topo_model: Option<&MappedPvTopoModel>,
+) -> Option<u16> {
+    if !matches!(
+        intent,
+        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+    ) {
+        return None;
+    }
+    let end1 = if let Some(model) = topo_model {
+        detect_wt_sp_end_with_pvtopo(model, wt_residues)?
+    } else {
+        signal_peptide_cleavage_pos(PolypeptideSlice::full_length(wt_residues))?
+    };
+    (usize::from(end1) < wt_residues.len()).then_some(end1)
+}
+
+fn collect_low_plddt_disordered_tail_mask(landscape: &VepLandscapeResult) -> Option<Vec<bool>> {
+    let p3d = landscape.resolved_p3d.as_deref()?;
+    let PerResidue3dQuality::PredictedPlddt(plddt) = p3d.quality_track() else {
+        return None;
+    };
+    let seq_len = landscape.wt_residues.len();
+    let ref_to_atom = if landscape.ref_to_atom.len() == seq_len {
+        landscape.ref_to_atom.as_slice()
+    } else {
+        return None;
+    };
+    let has_folded_core = ref_to_atom
+        .iter()
+        .flatten()
+        .filter_map(|&atom_idx| plddt.get(atom_idx).copied())
+        .any(|q| (FOLDED_CORE_MIN_PLDDT..=MAX_CALIBRATED_PLDDT).contains(&q));
+    if !has_folded_core {
+        return None;
+    }
+    let classify = |pos0: usize| -> Option<bool> {
+        match ref_to_atom.get(pos0).copied().flatten() {
+            None => None,
+            Some(atom_idx) => {
+                let q = plddt.get(atom_idx).copied()?;
+                if q > MAX_CALIBRATED_PLDDT {
+                    Some(false)
+                } else {
+                    Some(q < LOW_PLDDT_DISORDERED_CUTOFF)
+                }
+            }
+        }
+    };
+
+    let mut tail_mask = vec![false; seq_len];
+    let mut n_last_low_end: Option<usize> = None;
+    for pos in 0..seq_len {
+        match classify(pos) {
+            Some(true) => n_last_low_end = Some(pos + 1),
+            None if n_last_low_end.is_none() => {}
+            None | Some(false) => break,
+        }
+    }
+    if let Some(end) = n_last_low_end {
+        for slot in tail_mask.iter_mut().take(end) {
+            *slot = true;
+        }
+    }
+
+    let mut c_first_low_start: Option<usize> = None;
+    for pos in (0..seq_len).rev() {
+        match classify(pos) {
+            Some(true) => c_first_low_start = Some(pos),
+            None if c_first_low_start.is_none() => {}
+            None | Some(false) => break,
+        }
+    }
+    if let Some(start) = c_first_low_start {
+        for slot in tail_mask.iter_mut().skip(start) {
+            *slot = true;
+        }
+    }
+    (n_last_low_end.is_some() || c_first_low_start.is_some()).then_some(tail_mask)
+}
+
+fn apply_sp_unaligned_and_disordered_auto_locks(
+    landscape: &VepLandscapeResult,
+    auto_ctx: &AutoLockContext<'_>,
+    constraints: &mut [SiteConstraint],
+    origins: &mut [SiteLockOrigin],
+    reason_masks: &mut [u16],
+) {
+    if !auto_ctx.lock_policy.is_auto_lock() {
+        return;
+    }
+    if let Some(sp_end1) = detect_optimizer_sp_cleavage_end(
+        &landscape.wt_residues,
+        auto_ctx.intent,
+        auto_ctx.topo_model,
+    ) {
+        let sp_end = usize::from(sp_end1).min(constraints.len());
+        for i in 0..sp_end {
+            constraints[i] = SiteConstraint::Locked;
+            if origins[i] == SiteLockOrigin::Mutable {
+                origins[i] = SiteLockOrigin::SignalPeptideAutoLock;
+            }
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SignalPeptide);
+        }
+    }
+
+    let has_msa_covered = landscape.fused.beta_evo.iter().any(|&b| b > 0.0);
+    if has_msa_covered {
+        for (i, &b) in landscape.fused.beta_evo.iter().enumerate() {
+            if i < constraints.len() && b == 0.0 {
+                constraints[i] = SiteConstraint::Locked;
+                if origins[i] == SiteLockOrigin::Mutable {
+                    origins[i] = SiteLockOrigin::UnalignedSegmentAutoLock;
+                }
+                reason_masks[i] |= reason_bit(FunctionalLockReason::UnalignedSegment);
+            }
+        }
+    }
+
+    if let Some(tail_mask) = collect_low_plddt_disordered_tail_mask(landscape) {
+        for (i, &is_tail) in tail_mask.iter().enumerate() {
+            if is_tail && i < constraints.len() {
+                constraints[i] = SiteConstraint::Locked;
+                if origins[i] == SiteLockOrigin::Mutable {
+                    origins[i] = SiteLockOrigin::LowPlddtTailAutoLock;
+                }
+                reason_masks[i] |= reason_bit(FunctionalLockReason::LowPlddtDisorderedTail);
+            }
         }
     }
 }
 
 fn apply_user_site_constraints(
     validated: &ValidatedOptimizeRequest,
-    seq_len: usize,
+    wt_aa: &[u8],
     constraints: &mut [SiteConstraint],
     origins: &mut [SiteLockOrigin],
+    reason_masks: &mut [u16],
 ) -> anyhow::Result<()> {
+    let seq_len = wt_aa.len();
     for span in &validated.lock_spans {
         if usize::from(span.end_1) > seq_len {
             anyhow::bail!(
@@ -643,6 +852,7 @@ fn apply_user_site_constraints(
             if origins[idx] == SiteLockOrigin::Mutable {
                 origins[idx] = SiteLockOrigin::UserLockSite;
             }
+            reason_masks[idx] |= reason_bit(FunctionalLockReason::UserLocked);
         }
     }
 
@@ -662,6 +872,13 @@ fn apply_user_site_constraints(
                 );
             }
             constraints[idx] = SiteConstraint::AllowedMask(rule.mask);
+            let wt = wt_aa[idx];
+            if usize::from(wt) < NUM_AA_CHANNELS
+                && ((rule.mask & CANONICAL_AA_MASK) & !(1u32 << wt)) == 0
+            {
+                origins[idx] = SiteLockOrigin::UserLockSite;
+                reason_masks[idx] |= reason_bit(FunctionalLockReason::UserLocked);
+            }
         }
     }
     Ok(())
@@ -691,10 +908,48 @@ fn count_mutable_and_forced_sites(wt_aa: &[u8], constraints: &[SiteConstraint]) 
     (mutable_sites_count, forced_sites_count)
 }
 
+fn assemble_functional_lock_entries(
+    landscape: &VepLandscapeResult,
+    lock_policy: FunctionalLockPolicy,
+    reason_masks: &[u16],
+) -> Vec<FunctionalSiteLockEntryDto> {
+    let mut out = Vec::new();
+    for (i, &rbits) in reason_masks.iter().enumerate() {
+        if rbits == 0 {
+            continue;
+        }
+        let Ok(pos_1based) = u16::try_from(i.saturating_add(1)) else {
+            break;
+        };
+        let wt_aa = landscape
+            .wt_residues
+            .get(i)
+            .map_or_else(|| "X".to_owned(), |r| r.to_char().to_string());
+        let bio_mask = if lock_policy.is_auto_lock() {
+            landscape
+                .functional_locks
+                .per_residue_mask
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                & FunctionalLockBits::KNOWN_MASK
+        } else {
+            0
+        };
+        out.push(FunctionalSiteLockEntryDto {
+            pos_1based,
+            wt_aa,
+            mask: bio_mask,
+            reasons: expand_reason_bits(rbits),
+        });
+    }
+    out
+}
+
 fn build_site_constraints(
     landscape: &VepLandscapeResult,
     validated: &ValidatedOptimizeRequest,
-    lock_policy: FunctionalLockPolicy,
+    auto_ctx: &AutoLockContext<'_>,
 ) -> anyhow::Result<AssembledSiteConstraints> {
     let seq_len = landscape.wt_aa.len();
     if seq_len == 0 || seq_len > MAX_VEP_SEQ_LEN {
@@ -702,7 +957,7 @@ fn build_site_constraints(
             "Target sequence length ({seq_len}) must be in 1..={MAX_VEP_SEQ_LEN} for Potts construct optimization"
         );
     }
-    let mut constraints = if lock_policy.is_auto_lock() {
+    let mut constraints = if auto_ctx.lock_policy.is_auto_lock() {
         landscape
             .functional_locks
             .to_site_constraints(&landscape.wt_aa)
@@ -710,18 +965,80 @@ fn build_site_constraints(
         SiteConstraint::default_for_wt(&landscape.wt_aa)
     };
     let mut origins = vec![SiteLockOrigin::Mutable; seq_len];
+    let mut reason_masks = vec![0u16; seq_len];
 
-    apply_safety_and_functional_locks(landscape, lock_policy, &mut constraints, &mut origins);
-    apply_user_site_constraints(validated, seq_len, &mut constraints, &mut origins)?;
+    apply_safety_and_functional_locks(
+        landscape,
+        auto_ctx.lock_policy,
+        &mut constraints,
+        &mut origins,
+        &mut reason_masks,
+    );
+    apply_sp_unaligned_and_disordered_auto_locks(
+        landscape,
+        auto_ctx,
+        &mut constraints,
+        &mut origins,
+        &mut reason_masks,
+    );
+    apply_user_site_constraints(
+        validated,
+        &landscape.wt_aa,
+        &mut constraints,
+        &mut origins,
+        &mut reason_masks,
+    )?;
     let (mutable_sites_count, forced_sites_count) =
         count_mutable_and_forced_sites(&landscape.wt_aa, &constraints);
     let total_locked_sites = seq_len.saturating_sub(mutable_sites_count);
+    let functional_locks =
+        assemble_functional_lock_entries(landscape, auto_ctx.lock_policy, &reason_masks);
     Ok(AssembledSiteConstraints {
         constraints,
         mutable_sites_count,
         forced_sites_count,
         total_locked_sites,
+        functional_locks,
     })
+}
+
+fn build_lock_coverage_note(
+    landscape: &VepLandscapeResult,
+    lock_policy: FunctionalLockPolicy,
+) -> Option<String> {
+    if !lock_policy.is_auto_lock() {
+        return None;
+    }
+    let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
+    let has_cofactor_lock = landscape
+        .functional_locks
+        .per_residue_mask
+        .iter()
+        .any(|&b| (b & cof_bit) != 0);
+    let Some(p3d) = landscape.resolved_p3d.as_deref() else {
+        return Some(
+            "No 3D structure was available for holo cofactor/active-site locking (evo_only); pass explicit lock_sites for known catalytic or ligand-binding residues."
+                .to_owned(),
+        );
+    };
+    let is_experimental = p3d
+        .resolved_3d
+        .structure_source
+        .is_some_and(StructureSource::is_experimental);
+    if is_experimental && has_cofactor_lock {
+        return None;
+    }
+    if is_experimental {
+        Some(
+            "No experimental 3D holo cofactor/active-site locks were detected on the resolved structure (apo/unliganded template); pass explicit lock_sites for known catalytic or ligand-binding residues."
+                .to_owned(),
+        )
+    } else {
+        Some(
+            "No experimental 3D holo cofactor/active-site locks were available (predicted structure only); pass explicit lock_sites for known catalytic or ligand-binding residues."
+                .to_owned(),
+        )
+    }
 }
 
 // =============================================================================
@@ -739,6 +1056,9 @@ struct LiabilityKey {
 struct WtSurface3dBaseline {
     ref_to_atom: Vec<Option<usize>>,
     profile: SurfaceSapProfile,
+    /// Calibrated per-atom predicted pLDDT (`0..=100`, `255` sentinel), present strictly when
+    /// `p3d.quality_track()` is [`PerResidue3dQuality::PredictedPlddt`] (`INV-B4`).
+    predicted_plddt: Option<Vec<u8>>,
 }
 
 struct DevelopabilityBaseline {
@@ -1032,9 +1352,14 @@ fn build_wt_surface_3d_baseline(
     if profile.hse_up.len() != atoms_len {
         return None;
     }
+    let predicted_plddt = match p3d.quality_track() {
+        PerResidue3dQuality::PredictedPlddt(q) => Some(q.to_vec()),
+        PerResidue3dQuality::ExperimentalHalfBFactor(_) | PerResidue3dQuality::Unannotated => None,
+    };
     Some(WtSurface3dBaseline {
         ref_to_atom,
         profile,
+        predicted_plddt,
     })
 }
 
@@ -1078,10 +1403,11 @@ fn evaluate_candidate_surface_3d(
 ) -> Surface3dMutationSummary {
     let mut exposed = 0u16;
     let mut buried = 0u16;
+    let mut disordered = 0u16;
     let mut unmapped = 0u16;
     let mut exposed_hydrophobic_gain = 0u16;
     let mut max_sap = 0.0_f32;
-    let mut any_mapped = false;
+    let mut any_folded_mapped = false;
 
     for m in &cand.mutations {
         let pos0 = usize::from(m.pos);
@@ -1093,7 +1419,16 @@ fn evaluate_candidate_surface_3d(
             unmapped = unmapped.saturating_add(1);
             continue;
         };
-        any_mapped = true;
+        let is_low_plddt_disordered = surface
+            .predicted_plddt
+            .as_ref()
+            .and_then(|q| q.get(atom_idx).copied())
+            .is_some_and(|q| q < LOW_PLDDT_DISORDERED_CUTOFF);
+        if is_low_plddt_disordered {
+            disordered = disordered.saturating_add(1);
+            continue;
+        }
+        any_folded_mapped = true;
         if let Some(&sap) = surface.profile.sap_scores.get(atom_idx)
             && sap.is_finite()
             && sap > max_sap
@@ -1125,11 +1460,14 @@ fn evaluate_candidate_surface_3d(
 
     let mut note = String::new();
     let total = cand.mutations.len();
-    if any_mapped {
+    if any_folded_mapped {
         let _ = write!(
             note,
             "{exposed} exposed, {buried} buried (max WT SAP-8A={max_sap:.2})"
         );
+        if disordered > 0 {
+            let _ = write!(note, ", {disordered} disordered (pLDDT<50)");
+        }
         if unmapped > 0 {
             let _ = write!(note, ", {unmapped} unmodeled");
         }
@@ -1138,6 +1476,11 @@ fn evaluate_candidate_surface_3d(
                 note,
                 "; +{exposed_hydrophobic_gain} globular exposed hydrophobic gain"
             );
+        }
+    } else if disordered > 0 {
+        let _ = write!(note, "{disordered} disordered (pLDDT<50)");
+        if unmapped > 0 {
+            let _ = write!(note, ", {unmapped} unmodeled");
         }
     } else {
         let _ = write!(note, "0/{total} mutated sites mapped onto 3D backbone");
@@ -1152,12 +1495,56 @@ fn evaluate_candidate_surface_3d(
     }
 }
 
-fn evaluate_candidate_developability(
+fn build_developability_warnings(
     baseline: &DevelopabilityBaseline,
+    pi_mutant: f32,
+    solubility_delta: f32,
+    exposed_hydrophobic_gain_count: Option<u16>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(gain) = exposed_hydrophobic_gain_count
+        && gain > 0
+        && matches!(
+            baseline.intent,
+            ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
+        )
+    {
+        let intent_label = match baseline.intent {
+            ConstructCompartmentIntent::Cytosolic => "cytosolic",
+            ConstructCompartmentIntent::Secreted => "secreted",
+            ConstructCompartmentIntent::Membrane => "membrane",
+        };
+        warnings.push(format!(
+            "+{gain} globular exposed hydrophobic gain under {intent_label} intent (aggregation risk)"
+        ));
+    }
+    if is_in_ph74_isoelectric_zone(pi_mutant) {
+        if is_in_ph74_isoelectric_zone(baseline.pi_wt) {
+            warnings.push(format!(
+                "Mutant pI ({pi_mutant:.2}) remains inside physiological pH 7.4 ± 0.5 isoelectric precipitation zone"
+            ));
+        } else {
+            warnings.push(format!(
+                "Mutant pI ({pi_mutant:.2}) enters physiological pH 7.4 ± 0.5 isoelectric precipitation zone"
+            ));
+        }
+    }
+    if baseline.solubility_wt.is_finite()
+        && baseline.solubility_wt < PROTEIN_SOL_LOW_THRESHOLD
+        && solubility_delta < 0.0
+    {
+        warnings.push(format!(
+            "Negative solubility delta ({solubility_delta:+.3}) on already low-solubility target (WT={:.3} < {:.2})",
+            baseline.solubility_wt, PROTEIN_SOL_LOW_THRESHOLD
+        ));
+    }
+    warnings
+}
+
+fn apply_mutations_to_scratch_and_collect_cys(
     cand: &OptimizedConstruct,
     scratch: &mut [Residue],
-    mut_liabilities_buf: &mut BTreeSet<LiabilityKey>,
-) -> ConstructDevelopabilityDeltaDto {
+) -> (Vec<u16>, Vec<IntroducedMotifLiabilityDto>) {
     let mut introduced_free_cys_positions = Vec::new();
     let mut introduced_liabilities = Vec::new();
     for m in &cand.mutations {
@@ -1178,6 +1565,17 @@ fn evaluate_candidate_developability(
             }
         }
     }
+    (introduced_free_cys_positions, introduced_liabilities)
+}
+
+fn evaluate_candidate_developability(
+    baseline: &DevelopabilityBaseline,
+    cand: &OptimizedConstruct,
+    scratch: &mut [Residue],
+    mut_liabilities_buf: &mut BTreeSet<LiabilityKey>,
+) -> ConstructDevelopabilityDeltaDto {
+    let (introduced_free_cys_positions, mut introduced_liabilities) =
+        apply_mutations_to_scratch_and_collect_cys(cand, scratch);
 
     let mut_comp = AaComposition::from_residues(scratch);
     let pi_mutant = clean_finite_f32(mut_comp.isoelectric_point());
@@ -1233,6 +1631,14 @@ fn evaluate_candidate_developability(
         (false, None, None, None, None, None)
     };
 
+    let solubility_delta = clean_finite_f32(solubility_mutant - baseline.solubility_wt);
+    let developability_warnings = build_developability_warnings(
+        baseline,
+        pi_mutant,
+        solubility_delta,
+        exposed_hydrophobic_gain_count,
+    );
+
     ConstructDevelopabilityDeltaDto {
         pi_wt: baseline.pi_wt,
         pi_mutant,
@@ -1247,7 +1653,7 @@ fn evaluate_candidate_developability(
         gravy_delta: clean_finite_f32(gravy_mutant - baseline.gravy_wt),
         solubility_wt: baseline.solubility_wt,
         solubility_mutant,
-        solubility_delta: clean_finite_f32(solubility_mutant - baseline.solubility_wt),
+        solubility_delta,
         introduced_free_cys_count,
         introduced_free_cys_positions,
         introduced_liabilities,
@@ -1257,6 +1663,7 @@ fn evaluate_candidate_developability(
         exposed_hydrophobic_gain_count,
         max_mutated_site_wt_sap_8a,
         surface_note,
+        developability_warnings,
     }
 }
 
@@ -1289,15 +1696,24 @@ impl PvvepOptimizeService {
                 staged_resolver: req.staged_resolver,
             },
         )?;
-        Self::optimize_from_landscape(&landscape, req, &validated)
+        let topo_model = ctx
+            .service
+            .and_then(pvault_query::service::VaultService::topo_model);
+        Self::optimize_from_landscape(&landscape, req, &validated, topo_model)
     }
 
     fn optimize_from_landscape(
         landscape: &VepLandscapeResult,
         req: &PvvepOptimizeRequest<'_>,
         validated: &ValidatedOptimizeRequest,
+        topo_model: Option<&MappedPvTopoModel>,
     ) -> anyhow::Result<ConstructOptimizeResponseDto> {
-        let assembled = build_site_constraints(landscape, validated, req.lock_policy)?;
+        let auto_ctx = AutoLockContext {
+            lock_policy: req.lock_policy,
+            intent: req.intent,
+            topo_model,
+        };
+        let assembled = build_site_constraints(landscape, validated, &auto_ctx)?;
         let min_m = usize::from(validated.min_mutations.get());
         let max_m = usize::from(validated.max_mutations.get());
         if min_m > assembled.mutable_sites_count {
@@ -1318,19 +1734,17 @@ impl PvvepOptimizeService {
         let eff_max_u16 = validated.max_mutations.get().min(mutable_u16);
         let eff_max = NonZeroU16::new(eff_max_u16)
             .ok_or_else(|| anyhow::anyhow!("Effective max_mutations must be >= 1"))?;
-        let eff_min_hamming = validated.min_pairwise_hamming.min(eff_max_u16);
         let budget = MutationBudget::new(validated.min_mutations, eff_max)
             .map_err(|e| anyhow::anyhow!("Invalid mutation budget: {e}"))?;
 
-        let config = OptimizeConfig {
-            site_constraints: assembled.constraints,
+        let raw_candidates = run_optimize_with_diversity_floor(
+            landscape,
+            &assembled.constraints,
             budget,
-            top_k: validated.top_k,
-            min_pairwise_hamming: eff_min_hamming,
-            strategy: req.strategy.to_core_strategy(req.seed),
-        };
-        let raw_candidates = optimize_constructs(&landscape.fused, &landscape.wt_aa, &config)
-            .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+            validated.top_k,
+            validated.min_pairwise_hamming,
+            req.strategy.to_core_strategy(req.seed),
+        )?;
 
         let wt_seq: String = landscape.wt_residues.iter().map(|r| r.to_char()).collect();
         let baseline = req
@@ -1366,6 +1780,7 @@ impl PvvepOptimizeService {
             });
         }
 
+        let lock_coverage_note = build_lock_coverage_note(landscape, req.lock_policy);
         Ok(ConstructOptimizeResponseDto {
             target_label: landscape.target_label.clone(),
             wt_seq,
@@ -1382,10 +1797,65 @@ impl PvvepOptimizeService {
             auto_lock_functional: req.lock_policy.is_auto_lock(),
             total_locked_sites: assembled.total_locked_sites,
             mutable_sites_count: assembled.mutable_sites_count,
-            functional_locks: landscape.functional_locks.locked_sites.clone(),
+            functional_locks: assembled.functional_locks,
+            lock_coverage_note,
             candidates,
         })
     }
+}
+
+fn run_optimize_with_diversity_floor(
+    landscape: &VepLandscapeResult,
+    site_constraints: &[SiteConstraint],
+    budget: MutationBudget,
+    top_k: NonZeroUsize,
+    requested_min_hamming: u16,
+    strategy: OptimizeStrategy,
+) -> anyhow::Result<Vec<OptimizedConstruct>> {
+    let eff_max = budget.max_mutations.get();
+    let base_hamming = requested_min_hamming.min(eff_max);
+    let preferred_hamming = if eff_max >= DIVERSITY_FLOOR_MIN_BUDGET && requested_min_hamming == 1 {
+        2u16.min(eff_max)
+    } else {
+        base_hamming
+    };
+    let primary_config = OptimizeConfig {
+        site_constraints: site_constraints.to_vec(),
+        budget,
+        top_k,
+        min_pairwise_hamming: preferred_hamming,
+        strategy,
+    };
+    let mut selected = optimize_constructs(&landscape.fused, &landscape.wt_aa, &primary_config)
+        .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+
+    if preferred_hamming > base_hamming && selected.len() < top_k.get() {
+        let fallback_top_k =
+            NonZeroUsize::new(top_k.get().saturating_add(selected.len())).unwrap_or(top_k);
+        let fallback_config = OptimizeConfig {
+            site_constraints: site_constraints.to_vec(),
+            budget,
+            top_k: fallback_top_k,
+            min_pairwise_hamming: base_hamming,
+            strategy,
+        };
+        let fallback = optimize_constructs(&landscape.fused, &landscape.wt_aa, &fallback_config)
+            .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+        for cand in fallback {
+            if selected.len() >= top_k.get() {
+                break;
+            }
+            if !selected.iter().any(|kept| kept.mutations == cand.mutations) {
+                selected.push(cand);
+            }
+        }
+        selected.sort_by(|a, b| {
+            b.total_delta_e
+                .total_cmp(&a.total_delta_e)
+                .then_with(|| a.mutations.cmp(&b.mutations))
+        });
+    }
+    Ok(selected)
 }
 
 fn format_mutations(cand: &OptimizedConstruct) -> Vec<OptimizeMutationDto> {
@@ -1705,8 +2175,9 @@ mod tests {
             req.top_k = 5;
             req.seed = 42;
             let validated = validate_request_pre_landscape(&req).expect("validate");
-            let resp = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &validated)
-                .expect("optimize");
+            let resp =
+                PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &validated, None)
+                    .expect("optimize");
             assert!(!resp.candidates.is_empty());
             assert_eq!(resp.total_locked_sites, 7);
             assert_eq!(resp.mutable_sites_count, 13);
@@ -1735,8 +2206,9 @@ mod tests {
             PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq));
         conflict_req.allowed_aas = Some("1=V,I");
         let val = validate_request_pre_landscape(&conflict_req).expect("syntax valid");
-        let err = PvvepOptimizeService::optimize_from_landscape(&landscape, &conflict_req, &val)
-            .expect_err("allowed_aas on locked site must fail closed");
+        let err =
+            PvvepOptimizeService::optimize_from_landscape(&landscape, &conflict_req, &val, None)
+                .expect_err("allowed_aas on locked site must fail closed");
         assert!(err.to_string().contains("position 1"));
     }
 
@@ -1752,10 +2224,11 @@ mod tests {
         req.min_mutations = 1;
         req.max_mutations = 3; // exceeds mutable_sites_count (2), should clamp to 2!
         let val = validate_request_pre_landscape(&req).expect("validate");
-        let resp = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val)
+        let resp = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
             .expect("clamped max_mutations=2 should succeed");
         assert_eq!(resp.mutable_sites_count, 2);
         assert_eq!(resp.total_locked_sites, 8);
+        assert_eq!(resp.functional_locks.len(), resp.total_locked_sites);
         assert_eq!(resp.max_mutations, 2);
         assert!(resp.candidates.iter().all(|c| c.hamming_from_wt <= 2));
 
@@ -1765,7 +2238,8 @@ mod tests {
         fail_min.max_mutations = 3;
         let val_min = validate_request_pre_landscape(&fail_min).expect("validate");
         assert!(
-            PvvepOptimizeService::optimize_from_landscape(&landscape, &fail_min, &val_min).is_err()
+            PvvepOptimizeService::optimize_from_landscape(&landscape, &fail_min, &val_min, None)
+                .is_err()
         );
 
         // forced_sites_count (3 sites excluding WT) > max_mutations (2) -> fail closed.
@@ -1775,9 +2249,13 @@ mod tests {
         fail_forced.min_mutations = 1;
         fail_forced.max_mutations = 2;
         let val_forced = validate_request_pre_landscape(&fail_forced).expect("validate");
-        let err =
-            PvvepOptimizeService::optimize_from_landscape(&landscape, &fail_forced, &val_forced)
-                .expect_err("forced_sites > max_mutations must fail closed");
+        let err = PvvepOptimizeService::optimize_from_landscape(
+            &landscape,
+            &fail_forced,
+            &val_forced,
+            None,
+        )
+        .expect_err("forced_sites > max_mutations must fail closed");
         assert!(err.to_string().contains("forced-mutation"));
     }
 
@@ -1801,8 +2279,8 @@ mod tests {
         req.intent = ConstructCompartmentIntent::Secreted;
         req.host = Some(ExpressionHost::Mammalian);
         let val = validate_request_pre_landscape(&req).expect("val");
-        let resp_mam =
-            PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val).expect("opt");
+        let resp_mam = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
+            .expect("opt");
         let dev_mam = resp_mam.candidates[0].developability.as_ref().expect("dev");
         assert_eq!(dev_mam.introduced_free_cys_count, 1);
         assert_eq!(dev_mam.introduced_free_cys_positions, vec![8]);
@@ -1828,7 +2306,8 @@ mod tests {
         // 2. Secreted + E. coli -> BOTH N-glyc AND Furin suppressed!
         req.host = Some(ExpressionHost::EColi);
         let resp_ecoli =
-            PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val).expect("opt");
+            PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
+                .expect("opt");
         let dev_ecoli = resp_ecoli.candidates[0]
             .developability
             .as_ref()
@@ -1849,8 +2328,8 @@ mod tests {
         // 3. Cytosolic + Mammalian -> BOTH N-glyc AND Furin suppressed!
         req.intent = ConstructCompartmentIntent::Cytosolic;
         req.host = Some(ExpressionHost::Mammalian);
-        let resp_cyto =
-            PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val).expect("opt");
+        let resp_cyto = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
+            .expect("opt");
         let dev_cyto = resp_cyto.candidates[0]
             .developability
             .as_ref()
@@ -1894,7 +2373,10 @@ mod tests {
         }
     }
 
-    fn build_synthetic_surface_p3d(atoms_len: usize) -> Arc<PrecomputedCluster3d> {
+    fn build_synthetic_surface_p3d_with_core_plddt(
+        atoms_len: usize,
+        core_plddt: u8,
+    ) -> Arc<PrecomputedCluster3d> {
         let mut atoms0 = Vec::with_capacity(atoms_len);
         for i in 0..atoms_len {
             let fi = i as f32;
@@ -1910,7 +2392,7 @@ mod tests {
             });
         }
         let template_res = vec![Residue::A; atoms_len];
-        let mut plddt = vec![92u8; atoms_len];
+        let mut plddt = vec![core_plddt; atoms_len];
         for q in &mut plddt[18..atoms_len] {
             *q = 35; // disordered low-pLDDT tail -> sap_globular_flags[atom] == false
         }
@@ -1943,6 +2425,10 @@ mod tests {
             cofactor_contact_positions: Vec::new(),
         };
         Arc::new(PrecomputedCluster3d::new(template_res, resolved_3d, atoms0))
+    }
+
+    fn build_synthetic_surface_p3d(atoms_len: usize) -> Arc<PrecomputedCluster3d> {
+        build_synthetic_surface_p3d_with_core_plddt(atoms_len, 92)
     }
 
     fn single_mut_candidate(pos0: u16, wt: Residue, mut_aa: Residue) -> OptimizedConstruct {
@@ -2009,5 +2495,291 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn lane_b_gxsxg_uncorroborated_does_not_auto_lock_catalytic_active_site() {
+        // K+ channel cytosolic tail with incidental `GVSGG` (`G-x-S-x-G`) must NOT auto-lock.
+        let seq: Vec<Residue> = "MDEQSTGNEQSTGVSGGKLMNPQSTVWYACDEFGHIKLMN"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+        let locks = crate::vep_landscape::extract_functional_site_locks(&seq, None, None, None);
+        assert!(
+            locks.locked_sites.is_empty(),
+            "uncorroborated 5-mer GVSGG must not auto-lock catalytic_active_site: {:?}",
+            locks.locked_sites
+        );
+    }
+
+    #[test]
+    fn lane_b_optimizer_sp_unaligned_low_plddt_locks_and_orphan_guards() {
+        // 1. Secreted SP auto-lock under AutoLockFunctional (ON for Secreted, OFF for NoAutoLock / Cytosolic).
+        //    Canonical lysozyme SP (1..=18 `MRSLLILVLCFLPLAALG`) + mature core.
+        let sp_seq = "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA";
+        let sp_land =
+            build_synthetic_landscape(sp_seq, &[], &[], &[], &[], None, vec![None; sp_seq.len()]);
+        let mut req_sec =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(sp_seq));
+        req_sec.intent = ConstructCompartmentIntent::Secreted;
+        req_sec.max_mutations = 2;
+        let val_sec = validate_request_pre_landscape(&req_sec).expect("val");
+        let resp_sec =
+            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, None)
+                .expect("sec opt");
+        assert!(
+            resp_sec.functional_locks.iter().any(|l| {
+                l.pos_1based == 1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+            }),
+            "Secreted intent must auto-lock SP prefix under auto_lock_functional"
+        );
+        assert_eq!(resp_sec.functional_locks.len(), resp_sec.total_locked_sites);
+        for cand in &resp_sec.candidates {
+            assert!(
+                cand.mutations.iter().all(|m| m.pos_1based > 18),
+                "Secreted auto-lock must protect SP 1..=18: {:?}",
+                cand.mutations
+            );
+        }
+
+        // Override with UserOnly -> SP sites become mutable.
+        req_sec.lock_policy = FunctionalLockPolicy::UserOnly;
+        let resp_no_lock =
+            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_sec, &val_sec, None)
+                .expect("no-lock opt");
+        assert!(
+            !resp_no_lock
+                .functional_locks
+                .iter()
+                .any(|l| l.reasons.contains(&FunctionalLockReason::SignalPeptide))
+        );
+        assert!(resp_no_lock.lock_coverage_note.is_none());
+
+        // 2. Unaligned tail (`beta_evo == 0.0`) locks ONLY when MSA-covered sites exist elsewhere;
+        //    orphan / `3d_only` (`all beta_evo == 0.0`) must NOT lock 100% of sites.
+        let seq20 = "ACDEFGHIKLMNPQRSTVWY";
+        let mut partial_evo =
+            build_synthetic_landscape(seq20, &[], &[], &[], &[], None, vec![None; 20]);
+        for slot in partial_evo.fused.beta_evo.iter_mut().take(14) {
+            *slot = 1.0;
+        }
+        // Positions 15..=20 have beta_evo == 0.0 -> must lock as UnalignedSegment.
+        let req20 = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq20));
+        let val20 = validate_request_pre_landscape(&req20).expect("val20");
+        let resp_unaligned =
+            PvvepOptimizeService::optimize_from_landscape(&partial_evo, &req20, &val20, None)
+                .expect("unaligned opt");
+        assert_eq!(resp_unaligned.total_locked_sites, 6);
+        assert_eq!(resp_unaligned.functional_locks.len(), 6);
+        assert!(resp_unaligned.functional_locks.iter().all(|l| {
+            l.pos_1based >= 15 && l.reasons.contains(&FunctionalLockReason::UnalignedSegment)
+        }));
+        assert!(resp_unaligned.lock_coverage_note.is_some());
+
+        // Pure 3d_only (`all beta_evo == 0.0`): 0 UnalignedSegment locks!
+        let orphan_land =
+            build_synthetic_landscape(seq20, &[], &[], &[], &[], None, vec![None; 20]);
+        let resp_orphan =
+            PvvepOptimizeService::optimize_from_landscape(&orphan_land, &req20, &val20, None)
+                .expect("orphan opt");
+        assert_eq!(resp_orphan.total_locked_sites, 0);
+        assert!(resp_orphan.functional_locks.is_empty());
+    }
+
+    #[test]
+    fn lane_b_optimizer_low_plddt_tail_sentinel_and_internal_gap_guards() {
+        // 1. Low-pLDDT (< 50) terminal tail locks strictly when calibrated folded core (70..=100)
+        //    exists; UNANNOTATED_PLDDT_SENTINEL (255) must NOT count as folded!
+        let p3d = build_synthetic_surface_p3d(24);
+        let wt24 = "KKKKKKKKKKKKKKKKKKKKKKKK";
+        let ref_to_atom: Vec<Option<usize>> = (0..24).map(Some).collect();
+        let land_plddt =
+            build_synthetic_landscape(wt24, &[], &[], &[], &[], Some(p3d), ref_to_atom.clone());
+        let req24 = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(wt24));
+        let val24 = validate_request_pre_landscape(&req24).expect("val24");
+        let resp_plddt =
+            PvvepOptimizeService::optimize_from_landscape(&land_plddt, &req24, &val24, None)
+                .expect("plddt opt");
+        // Atoms 18..24 have pLDDT=35 in build_synthetic_surface_p3d -> C-terminal tail 19..=24 locked!
+        assert_eq!(resp_plddt.total_locked_sites, 6);
+        assert_eq!(resp_plddt.functional_locks.len(), 6);
+        assert!(resp_plddt.functional_locks.iter().all(|l| {
+            l.pos_1based >= 19
+                && l.reasons
+                    .contains(&FunctionalLockReason::LowPlddtDisorderedTail)
+        }));
+        assert!(
+            resp_plddt
+                .lock_coverage_note
+                .as_deref()
+                .is_some_and(|n| n.contains("predicted structure only"))
+        );
+
+        // Sentinel-255 guard: all 255 + low-pLDDT tail without calibrated 70..=100 core -> 0 tail locks.
+        let p3d_unannot = build_synthetic_surface_p3d_with_core_plddt(24, 255);
+        let land_unannot =
+            build_synthetic_landscape(wt24, &[], &[], &[], &[], Some(p3d_unannot), ref_to_atom);
+        let resp_unannot =
+            PvvepOptimizeService::optimize_from_landscape(&land_unannot, &req24, &val24, None)
+                .expect("unannot opt");
+        assert_eq!(
+            resp_unannot.total_locked_sites, 0,
+            "UNANNOTATED_PLDDT_SENTINEL (255) must not trigger low-pLDDT tail auto-locking"
+        );
+
+        // 4. Internal unmapped gap guard & partial-template mapped-core guard (`INV-B4` R1 fix):
+        //    Layout: [0..2 unmapped overhang][2..5 low-pLDDT atoms 18..21][5..8 internal unmapped gap][8..14 folded atoms 0..6]
+        //    Only overhang (0..2) + low-pLDDT N-tail (2..5) lock; internal unmapped gap (5..8) MUST stay mutable!
+        let p3d_gap = build_synthetic_surface_p3d(24);
+        let wt14 = "KKKKKKKKKKKKKK";
+        let gap_map = vec![
+            None,
+            None,
+            Some(18),
+            Some(19),
+            Some(20),
+            None,
+            None,
+            None,
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+        ];
+        let land_gap = build_synthetic_landscape(wt14, &[], &[], &[], &[], Some(p3d_gap), gap_map);
+        let mask_gap =
+            collect_low_plddt_disordered_tail_mask(&land_gap).expect("N-tail mask present");
+        assert_eq!(
+            mask_gap,
+            vec![
+                true, true, true, true, true, false, false, false, false, false, false, false,
+                false, false
+            ],
+            "only leading overhang + low-pLDDT N-tail may lock; internal unmapped gap must remain mutable"
+        );
+
+        // Partial template where mapped atoms are ONLY low-pLDDT (18..21) and remaining query is
+        // unmapped (folded template atoms 0..18 are NOT mapped onto query) -> must return None (no 100% lockout).
+        let p3d_partial = build_synthetic_surface_p3d(24);
+        let partial_map = vec![
+            Some(18),
+            Some(19),
+            Some(20),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ];
+        let land_partial =
+            build_synthetic_landscape(wt14, &[], &[], &[], &[], Some(p3d_partial), partial_map);
+        assert!(
+            collect_low_plddt_disordered_tail_mask(&land_partial).is_none(),
+            "partial template with no mapped folded core must never lock 100% of construct"
+        );
+    }
+
+    #[test]
+    fn lane_b_optimizer_diversity_floor_warnings_and_user_lock_transparency() {
+        let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+        let landscape =
+            build_synthetic_landscape(seq, &[], &[], &[], &[], None, vec![None; seq.len()]);
+
+        // 1. Diversity floor at max_mutations >= 4 with default min_pairwise_hamming == 1:
+        //    all returned top-K candidates must have pairwise Hamming >= 2 and monotonic total_delta_e.
+        let mut req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq));
+        req.min_mutations = 4;
+        req.max_mutations = 5;
+        req.top_k = 5;
+        req.lock_sites = Some("1-2");
+        req.allowed_aas = Some("3=D"); // WT-only allowed_aas -> must appear in functional_locks as UserLocked!
+        let val = validate_request_pre_landscape(&req).expect("val");
+        let resp = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
+            .expect("opt");
+        assert_eq!(resp.total_locked_sites, 3);
+        assert_eq!(resp.functional_locks.len(), 3);
+        assert!(resp.functional_locks.iter().all(|l| {
+            (1..=3).contains(&l.pos_1based) && l.reasons.contains(&FunctionalLockReason::UserLocked)
+        }));
+        assert_eq!(resp.candidates.len(), 5);
+        for w in resp.candidates.windows(2) {
+            assert!(
+                w[0].total_delta_e >= w[1].total_delta_e,
+                "candidate ranks must be monotonically non-increasing in pure total_delta_e"
+            );
+        }
+        for i in 0..resp.candidates.len() {
+            for j in (i + 1)..resp.candidates.len() {
+                let muts_i: BTreeSet<(u16, &str)> = resp.candidates[i]
+                    .mutations
+                    .iter()
+                    .map(|m| (m.pos_1based, m.mut_aa.as_str()))
+                    .collect();
+                let muts_j: BTreeSet<(u16, &str)> = resp.candidates[j]
+                    .mutations
+                    .iter()
+                    .map(|m| (m.pos_1based, m.mut_aa.as_str()))
+                    .collect();
+                let sym_diff = muts_i.symmetric_difference(&muts_j).count();
+                assert!(
+                    sym_diff >= 2,
+                    "max_mutations >= 4 must enforce pairwise Hamming >= 2: {:?} vs {:?}",
+                    resp.candidates[i].mutation_summary,
+                    resp.candidates[j].mutation_summary
+                );
+            }
+        }
+
+        // 2. Developability warnings: exposed hydrophobic gain warns on Cytosolic/Secreted, NOT Membrane;
+        //    pI in 7.4 ± 0.5 warns; negative solubility_delta on low-solubility WT (< 0.35) warns.
+        let low_sol_wt =
+            "MRRFFWWYYLLIIHHCCNNQQPPTTSSGGAAVMRRFFWWYYLLIIHHCCNNQQPPTTSSGGAAV".repeat(8);
+        let low_land = build_synthetic_landscape(
+            &low_sol_wt,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            vec![None; low_sol_wt.len()],
+        );
+        let base_cyto =
+            build_developability_baseline(&low_land, ConstructCompartmentIntent::Cytosolic, None);
+        assert!(
+            base_cyto.solubility_wt < PROTEIN_SOL_LOW_THRESHOLD,
+            "expected low-solubility WT (< {PROTEIN_SOL_LOW_THRESHOLD}), got {}",
+            base_cyto.solubility_wt
+        );
+        let base_mem =
+            build_developability_baseline(&low_land, ConstructCompartmentIntent::Membrane, None);
+        let w_cyto = build_developability_warnings(&base_cyto, 7.35, -0.02, Some(2));
+        assert!(
+            w_cyto
+                .iter()
+                .any(|w| w.contains("exposed hydrophobic gain"))
+        );
+        assert!(
+            w_cyto
+                .iter()
+                .any(|w| w.contains("isoelectric precipitation zone"))
+        );
+        assert!(
+            w_cyto
+                .iter()
+                .any(|w| w.contains("Negative solubility delta"))
+        );
+        let w_mem = build_developability_warnings(&base_mem, 5.5, 0.01, Some(2));
+        assert!(
+            w_mem.is_empty(),
+            "Membrane intent with safe pI and positive solubility delta must not emit exposed hydrophobic warning: {w_mem:?}"
+        );
     }
 }

@@ -293,6 +293,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) verified_3d_cofactors: &'a [CofactorCode],
     pub(crate) pdom_sea_spans: &'a [ConstructSpan1],
     pub(crate) pdom_znf_spans: &'a [ConstructSpan1],
+    pub(crate) pdom_fad_oxidoreductase_spans: &'a [ConstructSpan1],
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
     pub(crate) has_kinase_domain_pdom: bool,
@@ -426,6 +427,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) raw_membrane_n_term_topology: MembraneNTermTopology,
     pub(super) pdom_sea_spans: &'a [ConstructSpan1],
     pub(super) pdom_znf_spans: &'a [ConstructSpan1],
+    pub(super) pdom_fad_oxidoreductase_spans: &'a [ConstructSpan1],
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
     pub(super) has_kinase_domain_pdom: bool,
@@ -483,6 +485,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         verified_3d_cofactors: &model.verified_3d_cofactors,
         pdom_sea_spans: pdom.pdom_sea_spans,
         pdom_znf_spans: pdom.pdom_znf_spans,
+        pdom_fad_oxidoreductase_spans: pdom.pdom_fad_oxidoreductase_spans,
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
         has_kinase_domain_pdom: pdom.has_kinase_domain_pdom,
@@ -1332,6 +1335,114 @@ fn is_c4_znf_suppressed_by_fe_s_or_lacks_corroboration(
     !has_zn_corroboration
 }
 
+/// Canonical FAD-dependent pyridine-nucleotide / flavin oxidoreductase Pfam families that
+/// corroborate `@rossmann_gxggxg` into a `"FAD"` prosthetic cofactor call (`INV-B3`), including
+/// `PF13738` (`Pyr_redox_3`) and `PF00070` (`Pyr_redox`) which span mixed NAD/FAD superfamilies
+/// outside the strict `p_hat >= 0.75` Pfam-EB table.
+const FAD_OXIDOREDUCTASE_PFAM_FAMILIES: &[(&str, &str)] = &[
+    ("PF00070", "Pyr_redox"),
+    ("PF00667", "FAD_binding_1"),
+    ("PF00890", "FAD_binding_2"),
+    ("PF00941", "FAD_binding_5"),
+    ("PF00970", "FAD_binding_6"),
+    ("PF01266", "DAO"),
+    ("PF01494", "FAD_binding_3"),
+    ("PF01565", "FAD_binding_4"),
+    ("PF02852", "Pyr_redox_dim"),
+    ("PF03441", "FAD_binding_7"),
+    ("PF07992", "Pyr_redox_2"),
+    ("PF13738", "Pyr_redox_3"),
+    ("PF16901", "DAO_C"),
+];
+
+pub(super) fn is_fad_oxidoreductase_pfam_domain_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-')
+        .any(|tok| {
+            let base = tok.split('.').next().unwrap_or(tok);
+            FAD_OXIDOREDUCTASE_PFAM_FAMILIES
+                .iter()
+                .any(|&(acc, short)| {
+                    base.eq_ignore_ascii_case(acc) || base.eq_ignore_ascii_case(short)
+                })
+        })
+}
+
+/// Returns `true` iff `@rossmann_gxggxg` overlaps an authoritative `.pdom` FAD oxidoreductase
+/// Pfam domain AND is not refuted under unified experimental PDB authority
+/// (`INV-W14A-PFAM-EXP-REFUTE-3`, `INV-B3`).
+fn is_rossmann_corroborated_by_fad_pfam(
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
+    ctx: &ContextualMotifContext<'_>,
+) -> bool {
+    use super::holo_propagate::{CanonicalCofactorGroup, canonical_cofactor_chemical_group};
+
+    if m.spans.is_empty() || ctx.pdom_fad_oxidoreductase_spans.is_empty() {
+        return false;
+    }
+    let has_overlapping_fad_domain = ctx
+        .pdom_fad_oxidoreductase_spans
+        .iter()
+        .any(|fad_sp| m.spans.iter().any(|sp| fad_sp.overlaps(*sp)));
+    if !has_overlapping_fad_domain {
+        return false;
+    }
+    let has_verified_flavin = ctx.verified_3d_cofactors.iter().any(|c| {
+        canonical_cofactor_chemical_group(
+            c.as_str(),
+            pvault_core::types::CofactorClass::ProstheticMetalOrRedox,
+        ) == Some(CanonicalCofactorGroup::Flavin)
+    });
+    if has_verified_flavin {
+        return true;
+    }
+    if ctx.exp_pdb_authority.has_high_res_apo_authority() {
+        return false;
+    }
+    if ctx.exp_pdb_authority.has_full_cov_exp_pdb()
+        && ctx
+            .exp_pdb_cofactor_census
+            .refutes_uncorroborated_prosthetic_group(CanonicalCofactorGroup::Flavin)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_heme_c_motif_supported_and_unbridged(
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
+    ctx: &ContextualMotifContext<'_>,
+) -> bool {
+    let has_heme_c_support = ctx.has_cytochrome_c_pdom
+        || ctx
+            .pdom_cofactors
+            .iter()
+            .any(|cf| pvault_core::types::is_pfam_cytochrome_c_family(cf.accession))
+        || ctx
+            .verified_3d_cofactors
+            .iter()
+            .any(CofactorCode::is_porphyrin_heme);
+    if !has_heme_c_support {
+        return false;
+    }
+    if m.spans.is_empty() || ctx.disulfide_bonded_residues.is_empty() {
+        return true;
+    }
+    m.spans.iter().any(|sp| {
+        let c1 = sp.start_1based();
+        let c2 = c1.saturating_add(3);
+        let c1_ss = ConstructPos1::new(c1)
+            .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+        let c2_ss = ConstructPos1::new(c2)
+            .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
+        !c1_ss && !c2_ss
+    })
+}
+
 fn collect_cofactor_catalog_motif(
     m: &pvault_query::prosite::MatchedCatalogMotifDto,
     env: &CatalogMotifCollectEnv<'_>,
@@ -1343,13 +1454,20 @@ fn collect_cofactor_catalog_motif(
     // `his_metal_hx3h`, which relies on 3D ZN holo/apo donor-shell detection or Pfam Zn annotation
     // instead) from automatic `COFACTOR_SUPPLEMENTATION_HINT` emission while keeping them intact
     // in `pvault-core::prosite::CURATED_MOTIFS` for explicit Query DSL searches.
+    // INV-B3: allow `@rossmann_gxggxg` strictly when corroborated by an overlapping FAD-dependent
+    // oxidoreductase Pfam domain (e.g. `PF13738` `Pyr_redox_3`) and unrefuted by experimental PDBs.
+    if m.id == "rossmann_gxggxg" {
+        if !seg_low_complexity_cargo && is_rossmann_corroborated_by_fad_pfam(m, ctx) {
+            upsert_cofactor_annotation_canonical(
+                cofactors,
+                annotation_from_cofactor_hint("FAD", CofactorProvenance::Motif1d),
+            );
+        }
+        return;
+    }
     if matches!(
         m.id.as_str(),
-        "zinc_hook_cxxc"
-            | "radical_sam_cxxxcyyc"
-            | "plp_schiff_base_lys"
-            | "rossmann_gxggxg"
-            | "his_metal_hx3h"
+        "zinc_hook_cxxc" | "radical_sam_cxxxcyyc" | "plp_schiff_base_lys" | "his_metal_hx3h"
     ) || m.handle == "@his_metal_hx3h"
     {
         return;
@@ -1385,16 +1503,9 @@ fn collect_cofactor_catalog_motif(
     } else {
         CofactorProvenance::Motif1d
     };
-    // INV-W4B-SEG-GATE-5: extreme low-complexity/homopolymer cargo (Wootton & Federhen 1993
-    // Shannon entropy < 0.50 bits, e.g. C*80 / His6-TEV-C*80) falls outside the globular-proteome
-    // applicability domain of 1D PROSITE cofactor regexes; abstain from uncorroborated Motif1d
-    // emissions while preserving verified 3D Geometry3d/PdbHolo cofactors.
     if provenance == CofactorProvenance::Motif1d && seg_low_complexity_cargo {
         return;
     }
-    // INV-APO-OXIDIZING-1 (aligned with INV-W4B-SECRETED-SIDEDNESS-3): on signal-peptide-bearing
-    // secretory chains, suppress uncorroborated `Motif1d` multi-knuckle thiolate clusters unless at
-    // least one unrefuted match span lies strictly in a reducing cytosolic compartment.
     if provenance == CofactorProvenance::Motif1d
         && ctx.has_signal_peptide
         && is_multi_knuckle_structural_metal_motif_id(&m.id)
@@ -1402,48 +1513,21 @@ fn collect_cofactor_catalog_motif(
     {
         return;
     }
-    // INV-D2-PROSITE-3D-EXCLUSIVITY-3 & INV-W1B-COFACTOR-MOTIF-7:
-    // (1) `heme_c_cxxch` (`PS00190`, bare 5-aa `CxxCH`) requires corroboration by a Pfam c-type
-    //     cytochrome domain (`PF00034` / `CL0022`) OR a verified 3D holo porphyrin/heme ligand
-    //     (retiring false positives on Cys-rich extracellular domains like `EGFR`), and remains
-    //     mutually exclusive with 3D covalent disulfides on either Cys (`s` or `s+3`).
-    // (2) Refute 1D `Motif1d` PROSITE cofactor emission when a full-coverage experimental PDB
-    //     structure (`is_experimental()`, `>= 70%` mapped) carries zero matching `BioLiP2`
-    //     biological ligand of the same `CofactorClass`.
-    if m.id == "heme_c_cxxch" || m.secondary_id.as_deref() == Some("PS00190") {
-        let has_heme_c_support = ctx.has_cytochrome_c_pdom
-            || ctx
-                .pdom_cofactors
-                .iter()
-                .any(|cf| pvault_core::types::is_pfam_cytochrome_c_family(cf.accession))
-            || ctx
-                .verified_3d_cofactors
-                .iter()
-                .any(CofactorCode::is_porphyrin_heme);
-        if !has_heme_c_support {
-            return;
-        }
-        if !m.spans.is_empty() && !ctx.disulfide_bonded_residues.is_empty() {
-            let any_unbridged = m.spans.iter().any(|sp| {
-                let c1 = sp.start_1based();
-                let c2 = c1.saturating_add(3);
-                let c1_ss = ConstructPos1::new(c1)
-                    .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
-                let c2_ss = ConstructPos1::new(c2)
-                    .is_some_and(|p| ctx.disulfide_bonded_residues.binary_search(&p).is_ok());
-                !c1_ss && !c2_ss
-            });
-            if !any_unbridged {
-                return;
-            }
-        }
+    if (m.id == "heme_c_cxxch" || m.secondary_id.as_deref() == Some("PS00190"))
+        && !is_heme_c_motif_supported_and_unbridged(m, ctx)
+    {
+        return;
     }
-    let ann = annotation_from_cofactor_hint(&m.name, provenance);
-    // INV-KI09-FES-LIGATION-GATE-1: exempt unrefuted canonical Fe-S catalog motifs
-    // (`fe4s4_ferredoxin`, `fe2s2_ferredoxin`, `rieske_2fe2s`, already gated on
-    // `!seg_low_complexity_cargo`, `!is_span_refuted_in_3d`, and cytosolic oxidizing guard)
-    // from the apo-PDB drop so aerobically stripped true Fe-S enzymes still warn without `.pdom`;
-    // for all other Motif1d catalog hits, apply group-exact 3D holo corroboration matching.
+    // INV-B3 (`P3-22`): emit taxonomy-neutral `"C4 Zinc Finger (Zn2+)"` with canonical
+    // `ProstheticMetalOrRedox` metal class for corroborated `gata_zinc_finger` /
+    // `nuclear_receptor_c4` hits — never `"Nuclear Hormone Receptor C4 Finger"` with
+    // `SmallMoleculeLigandOrInhibitor` on bacterial/prophage C4 zinc fingers (e.g. `YonO` `O31945`).
+    let label_hint = if matches!(m.id.as_str(), "gata_zinc_finger" | "nuclear_receptor_c4") {
+        "C4 Zinc Finger (Zn2+)"
+    } else {
+        m.name.as_str()
+    };
+    let ann = annotation_from_cofactor_hint(label_hint, provenance);
     if provenance == CofactorProvenance::Motif1d
         && ctx.exp_pdb_authority.has_high_res_apo_authority()
         && !is_fe_s_ferredoxin_motif_id(m.id.as_str())

@@ -938,7 +938,10 @@ pub(crate) enum ResolvedSignalPeptide {
     #[default]
     Absent,
     /// Localized signal peptide active on the expressed construct.
-    Active { cleavage_pos: ConstructPos1 },
+    Active {
+        cleavage_pos: ConstructPos1,
+        cleavage_competence: crate::terminal_arch::SpCleavageCompetence,
+    },
     /// 1D Sec/SPI HMM predicted an N-terminal cleavage overlapping a non-secretory organelle
     /// transit peptide (`compartment_hints` cites mitochondrion/chloroplast with zero secretory/ER
     /// provenance) under `Secreted` intent; ER Signal Peptidase I cleavage is suppressed and
@@ -971,7 +974,10 @@ impl ResolvedSignalPeptide {
     #[must_use]
     pub(crate) const fn from_cleavage_pos(cleavage_pos: Option<ConstructPos1>) -> Self {
         match cleavage_pos {
-            Some(pos) => Self::Active { cleavage_pos: pos },
+            Some(pos) => Self::Active {
+                cleavage_pos: pos,
+                cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Cleavable,
+            },
             None => Self::Absent,
         }
     }
@@ -986,7 +992,7 @@ impl ResolvedSignalPeptide {
     #[must_use]
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
         match self {
-            Self::Active { cleavage_pos } => Some(cleavage_pos),
+            Self::Active { cleavage_pos, .. } => Some(cleavage_pos),
             Self::Absent
             | Self::OrganelleTransitConflict { .. }
             | Self::HostIncompatibleLeader { .. }

@@ -971,6 +971,7 @@ enum WindowFitnessRefMode<'a> {
 struct WindowMsaVepEvalSpec<'a, S: VaultStorage> {
     hoisted: &'a HoistedClusterEpistasisTable,
     query_residues: &'a [Residue],
+    query_start_offset0: usize,
     construct_aligned_cols: Option<&'a [Option<CentroidCol0>]>,
     ref_mode: WindowFitnessRefMode<'a>,
     p3d_opt: Option<&'a PrecomputedCluster3d>,
@@ -999,6 +1000,7 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
             &crate::chain_eval::pvvep::PvvepSingleConstructInput {
                 model,
                 query_residues: spec.query_residues,
+                query_start_offset0: spec.query_start_offset0,
                 ref_residues,
                 reference_accession: None,
                 p3d_opt: spec.p3d_opt,
@@ -1098,6 +1100,7 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
             &crate::chain_eval::pvvep::PvvepSingleConstructInput {
                 model,
                 query_residues: mature.residues(),
+                query_start_offset0: mature.bounds_0based().0,
                 ref_residues: mature.residues(),
                 reference_accession: ref_acc.clone(),
                 p3d_opt: inp.p3d_opt,
@@ -1288,6 +1291,7 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
         &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: eval_mature,
+            query_start_offset0: mat_s0.saturating_add(eval_lo),
             construct_aligned_cols,
             ref_mode,
             p3d_opt: inp.p3d_opt,
@@ -1392,6 +1396,7 @@ fn resolve_explicit_parent_single_chain_fitness_outcome<S: VaultStorage>(
         &WindowMsaVepEvalSpec {
             hoisted: inp.hoisted,
             query_residues: mature_sub,
+            query_start_offset0: parent_mat_s0,
             construct_aligned_cols,
             ref_mode: WindowFitnessRefMode::Parent(parent_sub),
             p3d_opt: inp.p3d_opt,
@@ -1577,6 +1582,7 @@ fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
         &WindowMsaVepEvalSpec {
             hoisted: args.hoisted,
             query_residues: mature_win_sub,
+            query_start_offset0: mature_dom_map.local_to_construct0(aln.q_lo).unwrap_or(0),
             construct_aligned_cols,
             ref_mode: WindowFitnessRefMode::Parent(parent_mature_win),
             p3d_opt: args.p3d_opt,
@@ -1695,6 +1701,9 @@ fn process_window_mature_fitness_or_coverage<S: VaultStorage>(
             &WindowMsaVepEvalSpec {
                 hoisted: args.hoisted,
                 query_residues: eval_win,
+                query_start_offset0: mature_dom_map
+                    .local_to_construct0(usize::from(m1_exempt.is_exempt()))
+                    .unwrap_or(0),
                 construct_aligned_cols,
                 ref_mode: WindowFitnessRefMode::Centroid,
                 p3d_opt: args.p3d_opt,
