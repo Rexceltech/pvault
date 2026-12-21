@@ -540,9 +540,9 @@ fn resolve_loop_bp_sp_posterior_is_smooth_without_discontinuous_080_020_clamping
         expressed_slice: PolypeptideSlice::full_length(&seq),
         topology_spans: &[],
         rescued_tm_spans: &[],
-        resolved_sp: ResolvedSignalPeptide::Active {
-            cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("20"),
-        },
+        resolved_sp: ResolvedSignalPeptide::from_cleavage_pos(Some(
+            pvault_core::types::ConstructPos1::new(20).expect("20"),
+        )),
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 20,
         lipobox_guard: pvault_core::biophysics::LipoboxGuardMode::EnabledProkaryotic,
@@ -608,9 +608,9 @@ fn resolve_loop_bp_sp_posterior_prefers_pvtopo_over_signalp_hmm() {
         expressed_slice: PolypeptideSlice::full_length(&seq),
         topology_spans: &[],
         rescued_tm_spans: &[],
-        resolved_sp: ResolvedSignalPeptide::Active {
-            cleavage_pos: pvault_core::types::ConstructPos1::new(20).expect("20"),
-        },
+        resolved_sp: ResolvedSignalPeptide::from_cleavage_pos(Some(
+            pvault_core::types::ConstructPos1::new(20).expect("20"),
+        )),
         expressed_sp_override: SignalPeptideOverride::Predicted,
         cargo_sp_end0: 20,
         lipobox_guard: LipoboxGuardMode::DisabledUnknownOrEukaryotic,

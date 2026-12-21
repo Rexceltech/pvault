@@ -305,15 +305,229 @@ impl OrientationPosteriorQ8 {
     }
 }
 
+/// Minimum calibrated N-terminal `PVTOPO01` `Sec/SPI` posterior (`0.80`) required before snapping
+/// a von Heijne `(-3, -1)` cleavage-blocked raw Viterbi argmax to a biochemically competent
+/// neighboring cleavage site within `±3 aa` (`INV-B1`).
+const PVTOPO_SP_SNAP_MIN_POSTERIOR: f32 = 0.80;
+
+/// Half-width (`±3 aa`) searched around a cleavage-blocked `PVTOPO01` raw argmax cleavage site
+/// (`INV-B1`).
+const PVTOPO_SP_SNAP_WINDOW_AA: u16 = 3;
+
+/// Minimum joint von Heijne `(-3, -1)` likelihood-ratio product (`L_{-3} * L_{-1} >= 1.0`)
+/// required for a snapped cleavage site so genuinely blocked leaders never snap into hydrophobic
+/// `h`-region `L/I` runs (`INV-B1`).
+const PVTOPO_SP_SNAP_MIN_VH_PAIR_LR: f64 = 1.0;
+
+/// Canonical Nielsen & Krogh (1998) / von Heijne (1986) Sec/SPI cleavage-site emission likelihood
+/// ratios for positions `(-3, -1, +1)` indexed by `Residue::as_u8()` (`0..20` canonical AAs).
+const VH_EMIT_M3_20: [f64; 20] = [
+    3.595_834, // A
+    3.219_474, // C
+    0.026_777, // D
+    0.038_144, // E
+    0.123_596, // F
+    0.805_094, // G
+    0.146_207, // H
+    1.245_290, // I
+    0.040_350, // K
+    0.423_929, // L
+    0.250_139, // M
+    0.226_644, // N
+    0.065_172, // P
+    0.065_532, // Q
+    0.073_417, // R
+    1.791_659, // S
+    1.693_287, // T
+    4.226_041, // V
+    0.091_624, // W
+    0.141_572, // Y
+];
+
+const VH_EMIT_M1_20: [f64; 20] = [
+    8.303_110, // A
+    3.304_866, // C
+    0.004_000, // D
+    0.004_000, // E
+    0.004_000, // F
+    2.770_022, // G
+    0.004_000, // H
+    0.004_000, // I
+    0.004_000, // K
+    0.004_000, // L
+    0.004_000, // M
+    0.004_000, // N
+    0.004_000, // P
+    0.004_000, // Q
+    0.004_000, // R
+    2.327_606, // S
+    0.576_160, // T
+    0.114_979, // V
+    0.004_000, // W
+    0.004_000, // Y
+];
+
+const VH_EMIT_P1_20: [f64; 20] = [
+    1.778_521, // A
+    0.829_730, // C
+    1.204_731, // D
+    1.138_601, // E
+    0.897_038, // F
+    0.691_150, // G
+    1.164_087, // H
+    0.685_872, // I
+    0.843_857, // K
+    0.744_966, // L
+    1.026_556, // M
+    0.760_962, // N
+    0.005_000, // P
+    3.140_648, // Q
+    0.834_726, // R
+    1.144_503, // S
+    0.944_463, // T
+    0.605_401, // V
+    0.772_207, // W
+    1.033_136, // Y
+];
+
+/// Evaluates whether candidate 1-based cleavage site `cleave_end1` satisfies the canonical
+/// von Heijne (1986) `(-3, -1)` cleavage-competence floor (`detect_spase_i_cleavage_block_at == None`,
+/// `P1' != Pro`, small-neutral `-1` in `{A, G, S, C, T, V}`, and joint `L_{-3} * L_{-1} >= 1.0`),
+/// returning the positive `L_{-3} * L_{-1} * L_{+1}` likelihood-ratio product (`INV-B1`).
+fn von_heijne_competent_cleavage_lr(residues: &[Residue], cleave_end1: u16) -> Option<f64> {
+    let end = usize::from(cleave_end1);
+    if end < pvault_core::biophysics::SIGNALP_HMM_MIN_CLEAVAGE_POS || end >= residues.len() {
+        return None;
+    }
+    if pvault_core::biophysics::detect_spase_i_cleavage_block_at(residues, cleave_end1).is_some() {
+        return None;
+    }
+    let r_m3 = residues[end - 3];
+    let r_m1 = residues[end - 1];
+    let r_p1 = residues[end];
+    if r_p1 == Residue::P {
+        return None;
+    }
+    if !matches!(
+        r_m1,
+        Residue::A | Residue::G | Residue::S | Residue::C | Residue::T | Residue::V
+    ) {
+        return None;
+    }
+    let idx_m3 = usize::from(r_m3.as_u8());
+    let idx_m1 = usize::from(r_m1.as_u8());
+    let idx_p1 = usize::from(r_p1.as_u8());
+    if idx_m3 >= 20 || idx_m1 >= 20 || idx_p1 >= 20 {
+        return None;
+    }
+    let pair_lr = VH_EMIT_M3_20[idx_m3] * VH_EMIT_M1_20[idx_m1];
+    if !pair_lr.is_finite() || pair_lr < PVTOPO_SP_SNAP_MIN_VH_PAIR_LR {
+        return None;
+    }
+    let total_lr = pair_lr * VH_EMIT_P1_20[idx_p1];
+    (total_lr.is_finite() && total_lr > 0.0).then_some(total_lr)
+}
+
+/// Computes the exact prefix-CRF cleavage posterior `P(cleave = c) = P(y_{c-1} = SecSpi) - P(y_c = SecSpi)`
+/// safely via checked `.get(...)` indexing (`0.0` if out-of-bounds or non-finite; `INV-B1`).
+#[inline]
+fn crf_local_cleavage_posterior(
+    state_posteriors: &[[f32; PVTOPO_NUM_CRF_STATES]],
+    cleave_end1: u16,
+) -> f64 {
+    let end = usize::from(cleave_end1);
+    let sec_idx = CrfState::SecSpi.index();
+    let Some(prev_row) = end.checked_sub(1).and_then(|i| state_posteriors.get(i)) else {
+        return 0.0;
+    };
+    let Some(next_row) = state_posteriors.get(end) else {
+        return 0.0;
+    };
+    let p_prev = prev_row[sec_idx];
+    let p_next = next_row[sec_idx];
+    if p_prev.is_finite() && p_next.is_finite() {
+        f64::from((p_prev - p_next).clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+/// Pure sequence-based `±3 aa` von Heijne `(-3, -1)` cleavage snapping for high-confidence
+/// (`p_sec_spi >= 0.80`) `PVTOPO01` `Sec/SPI` predictions whose raw Viterbi argmax lands on a
+/// cleavage-blocked residue (`INV-B1`).
+///
+/// Ranks biochemically competent candidates in `[max(15, raw - 3)..=min(L - 1, raw + 3)]` by
+/// exact Bayesian log-score `ln(p_cleave_crf(c).max(1e-4)) + ln(L_vonHeijne(-3, -1, +1))`,
+/// breaking ties by proximity `|c - raw|` and then smaller `c`. Returns `raw_end` unchanged when
+/// already unblocked, below `0.80` posterior, or no competent site exists in `±3 aa`.
+#[must_use]
+pub(crate) fn snap_sec_spi_cleavage_if_blocked(
+    pred: &PvTopoPrediction,
+    residues: &[Residue],
+    raw_end: u16,
+    p_sec_spi: f32,
+) -> u16 {
+    let min_end =
+        u16::try_from(pvault_core::biophysics::SIGNALP_HMM_MIN_CLEAVAGE_POS).unwrap_or(15);
+    let max_end = u16::try_from(residues.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    if !p_sec_spi.is_finite()
+        || p_sec_spi < PVTOPO_SP_SNAP_MIN_POSTERIOR
+        || raw_end < min_end
+        || usize::from(raw_end) > residues.len()
+        || max_end < min_end
+    {
+        return raw_end;
+    }
+    if pvault_core::biophysics::detect_spase_i_cleavage_block_at(residues, raw_end).is_none() {
+        return raw_end;
+    }
+
+    let lo = raw_end
+        .saturating_sub(PVTOPO_SP_SNAP_WINDOW_AA)
+        .max(min_end);
+    let hi = raw_end
+        .saturating_add(PVTOPO_SP_SNAP_WINDOW_AA)
+        .min(max_end);
+    let mut best: Option<(u16, f64, u16)> = None;
+    for cand in lo..=hi {
+        if cand == raw_end {
+            continue;
+        }
+        let Some(vh_lr) = von_heijne_competent_cleavage_lr(residues, cand) else {
+            continue;
+        };
+        let p_crf = crf_local_cleavage_posterior(&pred.state_posteriors, cand);
+        let score = p_crf.max(1e-4).ln() + vh_lr.ln();
+        if !score.is_finite() {
+            continue;
+        }
+        let dist = cand.abs_diff(raw_end);
+        let is_better = match best {
+            None => true,
+            Some((best_c, best_score, best_dist)) => {
+                (score - best_score) > 1e-12
+                    || ((score - best_score).abs() <= 1e-12
+                        && (dist < best_dist || (dist == best_dist && cand < best_c)))
+            }
+        };
+        if is_better {
+            best = Some((cand, score, dist));
+        }
+    }
+    best.map_or(raw_end, |(c, _, _)| c)
+}
+
 /// Single-authority Stage-1 gate for `PVTOPO01 v3` `Sec/SPI` predictions: accepts
 /// `TopoSortingKind::SecSpi` strictly when the calibrated N-terminal marginal posterior
-/// `p_sec_spi` is finite and `>= SP_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`), preventing
-/// low-confidence Viterbi `SecSpi` artifacts (`p < 0.50`, e.g., tandem GFP) from leaking into
-/// `has_signal_peptide`, `detected_tags`, or `SIGNAL_PEPTIDE_IN_CYTOSOLIC`
-/// (`INV-W11-SP-POSTERIOR-SSOT-2`).
+/// `p_sec_spi` is finite and `>= SP_HARD_CONFLICT_MIN_POSTERIOR` (`0.50`), and applies pure
+/// sequence-based `±3 aa` von Heijne `(-3, -1)` cleavage snapping when `residues` is supplied
+/// (`INV-W11-SP-POSTERIOR-SSOT-2`, `INV-B1`).
 #[inline]
 #[must_use]
-pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<u16> {
+pub(crate) fn validated_sec_spi_cleavage_end_with_residues(
+    pred: &PvTopoPrediction,
+    residues: Option<&[Residue]>,
+) -> Option<u16> {
     let sig = pred
         .sorting_signal
         .filter(|s| s.kind == TopoSortingKind::SecSpi)?;
@@ -321,8 +535,24 @@ pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<
         .state_posteriors
         .first()
         .map_or(0.0, |row| row[CrfState::SecSpi.index()]);
-    (p_sec_spi.is_finite() && p_sec_spi >= SP_HARD_CONFLICT_MIN_POSTERIOR)
-        .then_some(sig.cleavage_end0)
+    if !p_sec_spi.is_finite() || p_sec_spi < SP_HARD_CONFLICT_MIN_POSTERIOR {
+        return None;
+    }
+    let snapped = match residues {
+        Some(res) => snap_sec_spi_cleavage_if_blocked(pred, res, sig.cleavage_end0, p_sec_spi),
+        None => sig.cleavage_end0,
+    };
+    Some(snapped)
+}
+
+/// Backwards-compatible wrapper without sequence snapping (used by synthetic prediction tests
+/// lacking amino-acid sequences). Production callers must pass sequences via
+/// [`validated_sec_spi_cleavage_end_with_residues`].
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) fn validated_sec_spi_cleavage_end(pred: &PvTopoPrediction) -> Option<u16> {
+    validated_sec_spi_cleavage_end_with_residues(pred, None)
 }
 
 /// Extracts the calibrated N-terminal CRF marginal posterior `P(state_0 == sig.kind)` in `[0, 1]`
@@ -391,11 +621,19 @@ pub(crate) struct ExpressedLeaderPvTopoSummary {
 }
 
 impl ExpressedLeaderPvTopoSummary {
-    fn from_prediction(pred: &PvTopoPrediction) -> Self {
-        let sec_spi_cleavage = validated_sec_spi_cleavage_end(pred);
+    fn from_prediction(pred: &PvTopoPrediction, residues: &[Residue]) -> Self {
+        let sec_spi_cleavage = validated_sec_spi_cleavage_end_with_residues(pred, Some(residues));
         let sorting_signal = pred
             .sorting_signal
-            .filter(|s| s.kind != TopoSortingKind::SecSpi || sec_spi_cleavage.is_some());
+            .filter(|s| s.kind != TopoSortingKind::SecSpi || sec_spi_cleavage.is_some())
+            .map(|mut s| {
+                if s.kind == TopoSortingKind::SecSpi
+                    && let Some(end) = sec_spi_cleavage
+                {
+                    s.cleavage_end0 = end;
+                }
+                s
+            });
         let sorting_signal_posterior =
             extract_sorting_signal_posterior(&pred.state_posteriors, sorting_signal);
         let (p_sec_spi, p_tm1, sec_spi_marginals) =
@@ -448,12 +686,43 @@ pub(crate) struct PvTopoSpineCache {
     pub(crate) expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
 }
 
+fn rebase_pvtopo_state_path(
+    cargo_state_path: &[CrfState],
+    offset: usize,
+    eval_len: usize,
+) -> Vec<CrfState> {
+    let bg = |s: CrfState| {
+        if matches!(s, CrfState::Outside | CrfState::OmpOutside) {
+            CrfState::Outside
+        } else {
+            CrfState::Inside
+        }
+    };
+    let prefix_bg = cargo_state_path
+        .first()
+        .copied()
+        .map_or(CrfState::Inside, bg);
+    let suffix_bg = cargo_state_path
+        .last()
+        .copied()
+        .map_or(CrfState::Inside, bg);
+    let mut state_path = vec![suffix_bg; eval_len];
+    for slot in state_path.iter_mut().take(offset.min(eval_len)) {
+        *slot = prefix_bg;
+    }
+    let copy_len = cargo_state_path.len().min(eval_len.saturating_sub(offset));
+    state_path[offset..offset + copy_len].copy_from_slice(&cargo_state_path[..copy_len]);
+    state_path
+}
+
 impl PvTopoSpineCache {
     /// Rebases a raw `cargo_chain` [`PvTopoPrediction`] into `eval_chain` coordinates
-    /// (`0..eval_len`, shifted by `+cargo_offset_in_eval`).
+    /// (`0..eval_len`, shifted by `+cargo_offset_in_eval`), optionally applying pure
+    /// sequence-based `±3 aa` von Heijne `(-3, -1)` cleavage snapping on `cargo_residues` (`INV-B1`).
     #[must_use]
-    pub(crate) fn from_cargo_prediction(
+    pub(crate) fn from_cargo_prediction_with_residues(
         pred: &PvTopoPrediction,
+        cargo_residues: Option<&[Residue]>,
         cargo_offset_in_eval: u16,
         eval_len: usize,
         expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
@@ -461,10 +730,18 @@ impl PvTopoSpineCache {
         let offset = usize::from(cargo_offset_in_eval);
         let eval_len_u16 = u16::try_from(eval_len).unwrap_or(u16::MAX);
 
-        let gated_sec_spi = validated_sec_spi_cleavage_end(pred);
+        let gated_sec_spi = validated_sec_spi_cleavage_end_with_residues(pred, cargo_residues);
         let raw_sorting_signal = pred
             .sorting_signal
-            .filter(|s| s.kind != TopoSortingKind::SecSpi || gated_sec_spi.is_some());
+            .filter(|s| s.kind != TopoSortingKind::SecSpi || gated_sec_spi.is_some())
+            .map(|mut s| {
+                if s.kind == TopoSortingKind::SecSpi
+                    && let Some(end) = gated_sec_spi
+                {
+                    s.cleavage_end0 = end;
+                }
+                s
+            });
         let sorting_signal_posterior =
             extract_sorting_signal_posterior(&pred.state_posteriors, raw_sorting_signal);
         let sorting_signal = raw_sorting_signal.and_then(|sig| {
@@ -490,34 +767,7 @@ impl PvTopoSpineCache {
         let beta_omp_spans =
             rebase_pvtopo_spans(&pred.beta_omp_spans, cargo_offset_in_eval, eval_len_u16);
 
-        let prefix_bg = pred
-            .state_path
-            .first()
-            .copied()
-            .map_or(CrfState::Inside, |s| {
-                if matches!(s, CrfState::Outside | CrfState::OmpOutside) {
-                    CrfState::Outside
-                } else {
-                    CrfState::Inside
-                }
-            });
-        let suffix_bg = pred
-            .state_path
-            .last()
-            .copied()
-            .map_or(CrfState::Inside, |s| {
-                if matches!(s, CrfState::Outside | CrfState::OmpOutside) {
-                    CrfState::Outside
-                } else {
-                    CrfState::Inside
-                }
-            });
-        let mut state_path = vec![suffix_bg; eval_len];
-        for slot in state_path.iter_mut().take(offset.min(eval_len)) {
-            *slot = prefix_bg;
-        }
-        let copy_len = pred.state_path.len().min(eval_len.saturating_sub(offset));
-        state_path[offset..offset + copy_len].copy_from_slice(&pred.state_path[..copy_len]);
+        let state_path = rebase_pvtopo_state_path(&pred.state_path, offset, eval_len);
 
         let orientation_posteriors_q8 = OrientationPosteriorQ8::rebase_from_cargo_posteriors(
             &pred.state_posteriors,
@@ -558,6 +808,24 @@ impl PvTopoSpineCache {
             sec_spi_marginals,
             expressed_leader_pred,
         }
+    }
+
+    /// Convenience constructor for synthetic tests lacking cargo amino-acid residues.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn from_cargo_prediction(
+        pred: &PvTopoPrediction,
+        cargo_offset_in_eval: u16,
+        eval_len: usize,
+        expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
+    ) -> Self {
+        Self::from_cargo_prediction_with_residues(
+            pred,
+            None,
+            cargo_offset_in_eval,
+            eval_len,
+            expressed_leader_pred,
+        )
     }
 
     /// Returns the authoritative [`SignalPeptideOverride::NeuralPredicted`] in `eval_chain` coordinates.
@@ -1176,15 +1444,16 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
                 PvTopoInput::from_residues(spec.expressed_residues).with_coarse_tax(coarse_tax);
             infer_pvtopo(&view, &exp_inp, scratch)
                 .ok()
-                .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p))
+                .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p, spec.expressed_residues))
         } else {
             None
         };
         Some((cargo_pred, expressed_leader_pred))
     })?;
 
-    Some(PvTopoSpineCache::from_cargo_prediction(
+    Some(PvTopoSpineCache::from_cargo_prediction_with_residues(
         &cargo_pred,
+        Some(cargo),
         spec.cargo_offset_in_eval,
         spec.eval_residues.len(),
         expressed_leader_pred,
@@ -1346,7 +1615,7 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo(
     let view = topo_model.view().ok()?;
     let inp = PvTopoInput::from_residues(wt_residues);
     let pred = with_tls_pvtopo_scratch(|scratch| infer_pvtopo(&view, &inp, scratch).ok())?;
-    validated_sec_spi_cleavage_end(&pred)
+    validated_sec_spi_cleavage_end_with_residues(&pred, Some(wt_residues))
 }
 
 /// Output of the interval-scoped `PVTOPO01 v3 + RM-177` 3D membrane-slab hybrid.

@@ -91,6 +91,8 @@ struct McpOptimizePayloadDto {
     mutable_sites_count: usize,
     functional_locks: Vec<FunctionalSiteLockEntryDto>,
     functional_locks_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock_coverage_note: Option<String>,
     total_candidates: usize,
     candidates_truncated: bool,
     candidates: Vec<McpOptimizeCandidateDto>,
@@ -180,6 +182,7 @@ fn build_mcp_optimize_value(
         mutable_sites_count: report.mutable_sites_count,
         functional_locks: report.functional_locks[..lock_preview_len].to_vec(),
         functional_locks_truncated: total_locks > lock_preview_len,
+        lock_coverage_note: report.lock_coverage_note,
         total_candidates,
         candidates_truncated: false,
         candidates: report
@@ -639,6 +642,7 @@ mod tests {
                         exposed_hydrophobic_gain_count: Some(2),
                         max_mutated_site_wt_sap_8a: Some(0.42),
                         surface_note: Some("6 exposed, 4 buried (max WT SAP-8A=0.42)".to_owned()),
+                        developability_warnings: Vec::new(),
                     }),
                 }
             })
@@ -660,6 +664,7 @@ mod tests {
             total_locked_sites: 60,
             mutable_sites_count: 1740,
             functional_locks: locks,
+            lock_coverage_note: None,
             candidates,
         };
         let req_id = json!("req-large-1");

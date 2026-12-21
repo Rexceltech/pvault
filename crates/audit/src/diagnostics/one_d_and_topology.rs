@@ -524,6 +524,7 @@ fn emit_present_sp_diagnostic(
     chain: &ChainViabilityDto,
     leading_tag_span: Option<ConstructSpan1>,
     sp_span: ConstructSpan1,
+    cleavage_competence: crate::terminal_arch::SpCleavageCompetence,
     ctx: &PresentSpRenderCtx<'_>,
     out: &mut DiagnosticSink,
 ) {
@@ -532,12 +533,19 @@ fn emit_present_sp_diagnostic(
     let mismatched_leader = incompatible_canonical_leader(chain, ctx.term_arch.policy);
     match ctx.term_arch.policy.intent {
         ConstructCompartmentIntent::Cytosolic => {
-            let message = match leading_tag_span {
-                None => format!(
+            let message = match (leading_tag_span, cleavage_competence) {
+                (None, crate::terminal_arch::SpCleavageCompetence::Cleavable) => format!(
                     "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                 ),
-                Some(tag_span) => format!(
+                (None, crate::terminal_arch::SpCleavageCompetence::Blocked) => format!(
+                    "N-terminal signal peptide (1..{sp_end_u16}, SPase I cleavage blocked) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
+                ),
+                (Some(tag_span), crate::terminal_arch::SpCleavageCompetence::Cleavable) => format!(
                     "Cleavable secretory signal peptide ({sp_start}..{sp_end_u16}) retained behind N-terminal tag cassette (1..{}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation.",
+                    tag_span.end_1based()
+                ),
+                (Some(tag_span), crate::terminal_arch::SpCleavageCompetence::Blocked) => format!(
+                    "Secretory signal peptide ({sp_start}..{sp_end_u16}, SPase I cleavage blocked) retained behind N-terminal tag cassette (1..{}) under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation.",
                     tag_span.end_1based()
                 ),
             };
@@ -1115,14 +1123,25 @@ pub(crate) fn append_signal_peptide_diagnostics(
         |ev| ev.source,
     );
     match ctx.term_arch.signal_peptide {
-        SignalPeptideOrderStatus::NativeLeading { span } => {
-            emit_present_sp_diagnostic(chain, None, span, &ctx, out);
+        SignalPeptideOrderStatus::NativeLeading {
+            span,
+            cleavage_competence,
+        } => {
+            emit_present_sp_diagnostic(chain, None, span, cleavage_competence, &ctx, out);
         }
         SignalPeptideOrderStatus::MisorderedBehindTag {
             leading_tag_span,
             sp_span,
+            cleavage_competence,
         } => {
-            emit_present_sp_diagnostic(chain, Some(leading_tag_span), sp_span, &ctx, out);
+            emit_present_sp_diagnostic(
+                chain,
+                Some(leading_tag_span),
+                sp_span,
+                cleavage_competence,
+                &ctx,
+                out,
+            );
         }
         SignalPeptideOrderStatus::CleavageBlocked {
             raw_span,

@@ -389,6 +389,7 @@ fn wave9b_a2_ps00107_active_kinase_atp_gating_and_controls() {
         verified_3d_cofactors: &[],
         pdom_sea_spans: &[],
         pdom_znf_spans: &[],
+        pdom_fad_oxidoreductase_spans: &[],
         pdom_cofactors: &[],
         has_cytochrome_c_pdom: false,
         has_kinase_domain_pdom: true,

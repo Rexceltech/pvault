@@ -1002,7 +1002,7 @@ fn detect_organelle_transit_conflict_span(
         }
         return None;
     }
-    let ResolvedSignalPeptide::Active { cleavage_pos } = resolved_sp else {
+    let ResolvedSignalPeptide::Active { cleavage_pos, .. } = resolved_sp else {
         return None;
     };
     let direct_span = topology_spans
@@ -1475,10 +1475,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
     }
 
-    /// Detects von Heijne (1986) `SPase` I `(-3, -1)` cleavage disruption under `Secreted` or
-    /// `Membrane` intent (`INV-W7-8`): prioritizes an unblocked WT parent / `>= 70%`-id vault
-    /// homolog SP anchor (superseding cryptic `SignalP-HMM` MAP shifts such as `P00698 G18R`),
-    /// falling back to de novo predicted cleavage sites when no WT reference SP anchor applies.
+    /// Detects von Heijne (1986) `SPase` I `(-3, -1)` cleavage disruption (`INV-W7-8`, `INV-B1`):
+    /// prioritizes an unblocked WT parent / `>= 70%`-id vault homolog SP anchor (superseding
+    /// cryptic `SignalP-HMM` MAP shifts such as `P00698 G18R`), falling back to de novo predicted
+    /// cleavage sites when no WT reference SP anchor applies. Under `Secreted | Membrane` intent,
+    /// withholds cleavage and emits `SIGNAL_PEPTIDE_CLEAVAGE_BLOCKED`; under `Cytosolic` intent,
+    /// annotates `SpCleavageCompetence::Blocked` so `SIGNAL_PEPTIDE_IN_CYTOSOLIC` never labels a
+    /// cleavage-blocked leader as "Cleavable".
     fn apply_spase_i_cleavage_block_guard(
         self,
         input: &SingleChainAuditInput<'_>,
@@ -1488,10 +1491,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
         clamp_policy: &mut PredictedSpClampPolicy,
     ) {
-        if !matches!(
-            input.query.intent,
-            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-        ) || matches!(
+        if matches!(
             *sp_state.resolved_sp,
             ResolvedSignalPeptide::OrganelleTransitConflict { .. }
                 | ResolvedSignalPeptide::HostIncompatibleLeader { .. }
@@ -1530,7 +1530,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             None
         }
         .or_else(|| {
-            let ResolvedSignalPeptide::Active { cleavage_pos } = *sp_state.resolved_sp else {
+            let ResolvedSignalPeptide::Active { cleavage_pos, .. } = *sp_state.resolved_sp else {
                 return None;
             };
             let sp_end = cleavage_pos.get();
@@ -1546,13 +1546,27 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             })
         });
         if let Some(blocked_sp) = blocked {
-            *sp_state.resolved_sp = blocked_sp;
-            clear_active_sp_cleavage_state(
-                sp_state,
-                topology_spans,
-                signal_peptide_cleavage_pos,
-                clamp_policy,
-            );
+            if matches!(
+                input.query.intent,
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+            ) {
+                *sp_state.resolved_sp = blocked_sp;
+                clear_active_sp_cleavage_state(
+                    sp_state,
+                    topology_spans,
+                    signal_peptide_cleavage_pos,
+                    clamp_policy,
+                );
+            } else if let ResolvedSignalPeptide::Active {
+                cleavage_pos,
+                cleavage_competence: _,
+            } = *sp_state.resolved_sp
+            {
+                *sp_state.resolved_sp = ResolvedSignalPeptide::Active {
+                    cleavage_pos,
+                    cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Blocked,
+                };
+            }
         }
     }
 }
@@ -1604,7 +1618,7 @@ fn evaluate_chain_predicted_sp_clamp(
     if frame.is_shifted() {
         return PredictedSpClampOutcome::Unchanged;
     }
-    let ResolvedSignalPeptide::Active { cleavage_pos } = resolved_sp else {
+    let ResolvedSignalPeptide::Active { cleavage_pos, .. } = resolved_sp else {
         return PredictedSpClampOutcome::Unchanged;
     };
     let pdom_spans: &[LabeledDomainSpan] = match pre_domak_pdom.origin {
@@ -1655,9 +1669,7 @@ fn reconcile_clamped_sp_outcome(
             new_cleavage_pos, ..
         } => {
             bio.has_signal_peptide = true;
-            *resolved_sp = ResolvedSignalPeptide::Active {
-                cleavage_pos: new_cleavage_pos,
-            };
+            *resolved_sp = ResolvedSignalPeptide::from_cleavage_pos(Some(new_cleavage_pos));
         }
         PredictedSpClampOutcome::Unchanged => {
             if !frame.is_shifted() {
@@ -3539,9 +3551,7 @@ fn reconcile_rebased_expressed_sp(
         bio.tm_helices = u8::try_from(rebased_tm).unwrap_or(u8::MAX);
     } else if let Some(shifted_sp) = signal_peptide_cleavage_pos {
         bio.has_signal_peptide = true;
-        *resolved_sp = ResolvedSignalPeptide::Active {
-            cleavage_pos: shifted_sp,
-        };
+        *resolved_sp = ResolvedSignalPeptide::from_cleavage_pos(Some(shifted_sp));
     } else {
         bio.has_signal_peptide = false;
     }
@@ -3555,7 +3565,7 @@ fn sync_rebased_sp_tag_into_cleavage(
     cleavage_profile
         .detected_tags
         .retain(|t| t.kind != pvault_core::biophysics::TerminalTagKind::SignalPeptide);
-    if let ResolvedSignalPeptide::Active { cleavage_pos } = resolved_sp {
+    if let ResolvedSignalPeptide::Active { cleavage_pos, .. } = resolved_sp {
         let sp_span = topology_spans
             .iter()
             .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
@@ -3653,11 +3663,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             annotation_cues: &ig_cues,
         });
         let mut pdom_znf_spans = Vec::new();
+        let mut pdom_fad_oxidoreductase_spans = Vec::new();
         let mut has_kinase_domain_pdom = false;
         for d in &domains_and_linkers.domains {
             if d.source == crate::dto::ConstructDomainSource::PfamPdom {
                 if is_znf_pfam_domain_label(&d.label) {
                     pdom_znf_spans.push(d.span);
+                }
+                if motifs::is_fad_oxidoreductase_pfam_domain_label(&d.label) {
+                    pdom_fad_oxidoreductase_spans.push(d.span);
                 }
                 if motifs::is_kinase_pfam_domain_label(&d.label) {
                     has_kinase_domain_pdom = true;
@@ -3674,6 +3688,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 raw_membrane_n_term_topology,
                 pdom_sea_spans: &domains_and_linkers.pdom_sea_spans,
                 pdom_znf_spans: &pdom_znf_spans,
+                pdom_fad_oxidoreductase_spans: &pdom_fad_oxidoreductase_spans,
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
                 has_kinase_domain_pdom,

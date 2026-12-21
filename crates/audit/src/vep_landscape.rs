@@ -87,8 +87,8 @@ pub const VEP_SCORE_UNIT_CALIBRATED_NATS: &str = "calibrated_nats";
 // Public ADTs & Wire DTOs
 // =============================================================================
 
-/// Closed 1-byte biological reason why a residue is locked against mutation
-/// (`INV-PVVEP05-LANDSCAPE-API-1`, consumed directly by Wave 3 `RM-179`).
+/// Closed 1-byte biological or optimizer reason why a residue is locked against mutation
+/// (`INV-PVVEP05-LANDSCAPE-API-1`, consumed directly by Wave 3 `RM-179`, `INV-B4`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -98,13 +98,19 @@ pub enum FunctionalLockReason {
     CofactorMetalContact = 2,
     IntrachainDisulfide = 3,
     OligomerInterface = 4,
+    SignalPeptide = 5,
+    UnalignedSegment = 6,
+    LowPlddtDisorderedTail = 7,
+    UserLocked = 8,
+    SafetyLocked = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<FunctionalLockReason>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<FunctionalLockReason>>() == 1);
 
 impl FunctionalLockReason {
-    /// Returns the matching [`FunctionalLockBits`] single-bit flag.
+    /// Returns the matching [`FunctionalLockBits`] single-bit flag for core biological locks
+    /// (`bits 0..=3`), or [`FunctionalLockBits::EMPTY`] for optimizer/user/safety locks.
     #[inline]
     #[must_use]
     pub const fn bit(self) -> FunctionalLockBits {
@@ -113,6 +119,11 @@ impl FunctionalLockReason {
             Self::CofactorMetalContact => FunctionalLockBits::COFACTOR_METAL_CONTACT,
             Self::IntrachainDisulfide => FunctionalLockBits::INTRACHAIN_DISULFIDE,
             Self::OligomerInterface => FunctionalLockBits::OLIGOMER_INTERFACE,
+            Self::SignalPeptide
+            | Self::UnalignedSegment
+            | Self::LowPlddtDisorderedTail
+            | Self::UserLocked
+            | Self::SafetyLocked => FunctionalLockBits::EMPTY,
         }
     }
 
@@ -793,6 +804,17 @@ fn stamp_disulfide_locks(
     }
 }
 
+/// Returns `true` iff `motif` is a degenerate bare 4–5 aa non-PROSITE catalytic regex
+/// (`serine_hydrolase_gxsxg` `G-x-S-x-G` or `dexh_box` `D-E-x-H`) that must NOT auto-lock
+/// arbitrary residues as `CatalyticActiveSite` without 3D corroboration (`INV-B3`).
+#[inline]
+fn is_uncorroborated_short_catalytic_regex(
+    motif: &pvault_query::prosite::MatchedCatalogMotifDto,
+) -> bool {
+    matches!(motif.id.as_str(), "serine_hydrolase_gxsxg" | "dexh_box")
+        && motif.secondary_id.is_none()
+}
+
 fn stamp_prosite_catalytic_locks(
     ref_residues: &[Residue],
     disulfide_partner_pos1: &[Option<u16>],
@@ -805,15 +827,20 @@ fn stamp_prosite_catalytic_locks(
     );
     let bit = FunctionalLockBits::CATALYTIC_ACTIVE_SITE.bits();
     let ss_bit = FunctionalLockBits::INTRACHAIN_DISULFIDE.bits();
+    let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
     for motif in &motifs {
         if !is_catalytic_or_prosite_active_site_motif(motif) {
             continue;
         }
+        let needs_3d_corroboration = is_uncorroborated_short_catalytic_regex(motif);
         for &sp in &motif.spans {
             let s1 = sp.start_1based();
             let e1 = sp.end_1based();
             let s0 = usize::from(s1.saturating_sub(1));
             let e0 = usize::from(e1).min(mask.len());
+            if needs_3d_corroboration && !mask[s0..e0].iter().any(|&b| (b & cof_bit) != 0) {
+                continue;
+            }
             for (pos0, slot) in mask.iter_mut().enumerate().take(e0).skip(s0) {
                 let is_structural_disulfide_outside_motif = (*slot & ss_bit) != 0
                     && disulfide_partner_pos1
@@ -1491,12 +1518,59 @@ fn collect_top_compensatory_raw(
     pairs
 }
 
+/// Coordinate mapper translating 0-based landscape reference indices (`0..ref_len`) into
+/// verified 1-based cargo/expressed construct positions (`INV-B2`).
+pub(crate) enum ConstructHighlightFrameMap<'a> {
+    /// Zero-allocation 1:1 contiguous slice mapping (`ref_pos0` -> `query_start_offset0 + ref_pos0 + 1`),
+    /// verified against `query_residues[ref_pos0] == wt_aa`.
+    Contiguous {
+        query_start_offset0: usize,
+        query_residues: &'a [Residue],
+    },
+    /// Explicit per-reference-position 0-based query index map for length-mismatched / indel
+    /// alignments (`ref_pos0` -> `query_start_offset0 + q0 + 1`), verified against `query_residues[q0] == wt_aa`.
+    Mapped {
+        query_start_offset0: usize,
+        ref_to_query0: Vec<Option<usize>>,
+        query_residues: &'a [Residue],
+    },
+}
+
+impl ConstructHighlightFrameMap<'_> {
+    /// Maps `ref_pos0` into a verified 1-based construct coordinate whose residue matches
+    /// `expected_wt_aa`, returning `None` on unmapped, mutated, or out-of-range positions (`INV-B2`).
+    #[must_use]
+    fn map_verified_pos1(&self, ref_pos0: usize, expected_wt_aa: u8) -> Option<u16> {
+        let expected_res = Residue::from_u8(expected_wt_aa)?;
+        let (query_start_offset0, q0, query_residues) = match self {
+            Self::Contiguous {
+                query_start_offset0,
+                query_residues,
+            } => (*query_start_offset0, ref_pos0, *query_residues),
+            Self::Mapped {
+                query_start_offset0,
+                ref_to_query0,
+                query_residues,
+            } => {
+                let q0 = ref_to_query0.get(ref_pos0).copied().flatten()?;
+                (*query_start_offset0, q0, *query_residues)
+            }
+        };
+        if query_residues.get(q0).copied() != Some(expected_res) {
+            return None;
+        }
+        u16::try_from(query_start_offset0.checked_add(q0)?.checked_add(1)?).ok()
+    }
+}
+
 /// Fast compact highlight extractor for `ConstructFitnessSummary` & MCP `pvault_evaluate_construct`
-/// in calibrated **bits** (`INV-VEP-HOTPATH-AUDIT-5`, `INV-VEP-UNITS-HOMOGENEITY-6`).
+/// in calibrated **bits** and verified full-length construct 1-based coordinates
+/// (`INV-VEP-HOTPATH-AUDIT-5`, `INV-VEP-UNITS-HOMOGENEITY-6`, `INV-B2`).
 #[must_use]
 pub(crate) fn extract_compact_fitness_highlights_bits(
     landscape: &PvvepProteinLandscape,
     lock_mask: &[u8],
+    frame_map: &ConstructHighlightFrameMap<'_>,
     max_stabilizing: usize,
     max_pairs: usize,
     edge_scan_limit: usize,
@@ -1504,22 +1578,25 @@ pub(crate) fn extract_compact_fitness_highlights_bits(
     Vec<VepTopStabilizingPickDto>,
     Vec<VepTopCompensatoryPairDto>,
 ) {
-    let stab = collect_top_stabilizing_raw(landscape, lock_mask, max_stabilizing)
+    let fetch_stab = max_stabilizing.saturating_add(4);
+    let stab = collect_top_stabilizing_raw(landscape, lock_mask, fetch_stab)
         .into_iter()
-        .map(|p| {
-            let pos1 = p.pos0.saturating_add(1);
-            VepTopStabilizingPickDto {
+        .filter_map(|p| {
+            let pos1 = frame_map.map_verified_pos1(p.pos0, p.wt_aa)?;
+            Some(VepTopStabilizingPickDto {
                 mutation: format!("{}{}{}", aa_char(p.wt_aa), pos1, aa_char(p.mut_aa)),
                 delta_e_bits: f64_to_clean_f32(p.fused_nats * core::f64::consts::LOG2_E),
-            }
+            })
         })
+        .take(max_stabilizing)
         .collect();
-    let pairs = collect_top_compensatory_raw(landscape, lock_mask, max_pairs, edge_scan_limit)
+    let fetch_pairs = max_pairs.saturating_add(4);
+    let pairs = collect_top_compensatory_raw(landscape, lock_mask, fetch_pairs, edge_scan_limit)
         .into_iter()
-        .map(|p| {
-            let p1 = p.pos_i0.saturating_add(1);
-            let p2 = p.pos_j0.saturating_add(1);
-            VepTopCompensatoryPairDto {
+        .filter_map(|p| {
+            let p1 = frame_map.map_verified_pos1(p.pos_i0, p.wt_i)?;
+            let p2 = frame_map.map_verified_pos1(p.pos_j0, p.wt_j)?;
+            Some(VepTopCompensatoryPairDto {
                 pair: format!(
                     "{}{}{}:{}{}{}",
                     aa_char(p.wt_i),
@@ -1533,8 +1610,9 @@ pub(crate) fn extract_compact_fitness_highlights_bits(
                     p.epistatic_nats * core::f64::consts::LOG2_E,
                 ),
                 total_delta_e_bits: f64_to_clean_f32(p.total_nats * core::f64::consts::LOG2_E),
-            }
+            })
         })
+        .take(max_pairs)
         .collect();
     (stab, pairs)
 }

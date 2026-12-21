@@ -1737,6 +1737,7 @@ fn classify_pairwise_edits(query: &[Residue], reference: &[Residue]) -> Pairwise
 pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
     pub(crate) model: &'a MappedPvvepModel,
     pub(crate) query_residues: &'a [Residue],
+    pub(crate) query_start_offset0: usize,
     pub(crate) ref_residues: &'a [Residue],
     pub(crate) reference_accession: Option<String>,
     pub(crate) p3d_opt: Option<&'a PrecomputedCluster3d>,
@@ -1827,23 +1828,61 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
     score_single_construct_on_landscape(
         &landscape,
         inp.query_residues,
+        inp.query_start_offset0,
         inp.reference_accession.clone(),
         &lock_mask,
     )
 }
 
+fn build_highlight_frame_map<'a>(
+    ref_residues: &[Residue],
+    query_residues: &'a [Residue],
+    query_start_offset0: usize,
+) -> crate::vep_landscape::ConstructHighlightFrameMap<'a> {
+    if query_residues.len() == ref_residues.len() {
+        return crate::vep_landscape::ConstructHighlightFrameMap::Contiguous {
+            query_start_offset0,
+            query_residues,
+        };
+    }
+    let mut ref_to_query0 = vec![None; ref_residues.len()];
+    if let Some((_, proj)) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
+        query_residues,
+        ref_residues,
+        None,
+        query_start_offset0 == 0,
+    ) {
+        for q0 in 0..query_residues.len() {
+            if let Some(p0) = proj.project_raw_0based(q0) {
+                let r0 = p0.as_usize();
+                if r0 < ref_to_query0.len() && ref_to_query0[r0].is_none() {
+                    ref_to_query0[r0] = Some(q0);
+                }
+            }
+        }
+    }
+    crate::vep_landscape::ConstructHighlightFrameMap::Mapped {
+        query_start_offset0,
+        ref_to_query0,
+        query_residues,
+    }
+}
+
 fn score_single_construct_on_landscape(
     landscape: &PvvepProteinLandscape,
     query_residues: &[Residue],
+    query_start_offset0: usize,
     reference_accession: Option<String>,
     lock_mask: &[u8],
 ) -> Option<PvvepSingleScoredResult> {
     let pair_id =
         compute_pairwise_indel_consistent_identity(query_residues, &landscape.ref_residues);
     let pct_id = pair_id.pct_id_rounded_1dp();
+    let frame_map =
+        build_highlight_frame_map(&landscape.ref_residues, query_residues, query_start_offset0);
     let (top_stabilizing, top_compensatory_pairs) =
         crate::vep_landscape::extract_compact_fitness_highlights_bits(
-            landscape, lock_mask, 3, 2, 16,
+            landscape, lock_mask, &frame_map, 3, 2, 16,
         );
     let mut res = match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
         PairwiseEditClassification::ExactWt => {
@@ -2265,6 +2304,7 @@ fn score_3d_only_parent_slice<S: VaultStorage>(
     parent_label: &str,
     parent_sub: &[Residue],
     mature_sub: &[Residue],
+    query_start_offset0: usize,
     cache: &mut ChainVepCache,
 ) -> Option<ConstructFitnessSummary> {
     let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest::unwindowed(
@@ -2288,6 +2328,7 @@ fn score_3d_only_parent_slice<S: VaultStorage>(
     score_single_construct_on_landscape(
         &landscape,
         mature_sub,
+        query_start_offset0,
         Some(parent_label.to_owned()),
         &lock_mask,
     )
@@ -2347,6 +2388,7 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
             &parent.label,
             slice.parent_sub,
             slice.mature_sub,
+            inp.mature_start_offset0.saturating_add(slice.q_lo),
             cache,
         )?
     };

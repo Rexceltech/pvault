@@ -182,7 +182,7 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     let mut query = land_dual.ref_residues.clone();
     query[0] = Residue::A;
     let res_dual =
-        score_single_construct_on_landscape(&land_dual, &query, Some("REF".to_owned()), &[])
+        score_single_construct_on_landscape(&land_dual, &query, 0, Some("REF".to_owned()), &[])
             .expect("dual score");
     assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_bits);
     assert!(
@@ -196,14 +196,15 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     );
 
     let land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
-    let res_3d = score_single_construct_on_landscape(&land_3d, &query, Some("REF".to_owned()), &[])
-        .expect("3d-only score");
+    let res_3d =
+        score_single_construct_on_landscape(&land_3d, &query, 0, Some("REF".to_owned()), &[])
+            .expect("3d-only score");
     assert_eq!(res_3d.summary.evo_delta_e, None);
     assert!(res_3d.summary.struct3d_delta_e.is_some());
 
     let land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
     let res_evo =
-        score_single_construct_on_landscape(&land_evo, &query, Some("REF".to_owned()), &[])
+        score_single_construct_on_landscape(&land_evo, &query, 0, Some("REF".to_owned()), &[])
             .expect("evo-only score");
     assert!(res_evo.summary.evo_delta_e.is_some());
     assert_eq!(res_evo.summary.struct3d_delta_e, None);
@@ -2149,4 +2150,116 @@ fn chain_vep_cache_isolates_monomer_vs_complex_and_shifted_partners() {
         any_diff(&land_c1, &land_c2),
         "shifted partner geometry must produce distinct PVVEP landscape (no cache collision)"
     );
+}
+
+#[test]
+fn lane_b_p1_23_construct_fitness_highlights_use_expressed_coordinates_for_sp_and_fusions() {
+    use pvault_core::epistasis::{VepTopCompensatoryPairDto, VepTopStabilizingPickDto};
+
+    // 1. Cleaved signal peptide (`1..27`) followed by 20-aa mature core (`28..47`):
+    //    `top_stabilizing` and `top_compensatory_pairs` must emit expressed 1-based positions
+    //    (28..=47) whose WT amino acids match `expressed[pos1 - 1]` verbatim.
+    let sp_27 = "MGLSAAAPLWGPPGLLLAIALHPALSV"; // len = 27
+    let mature_20 = "DEFGHIKLMNPQRSTVWYAC"; // len = 20
+    let expressed_str = format!("{sp_27}{mature_20}");
+    let expressed: Vec<Residue> = expressed_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut land = synthetic_v5_landscape(mature_20, true, true);
+    // Add a strong stabilizing coupling edge between mature pos0 = 2 ('F' -> expressed 30) and
+    // mature pos0 = 5 ('I' -> expressed 33) on the evo tower so top_compensatory_pairs populates.
+    if let Some(evo) = land.fused.evo.as_mut() {
+        let l = mature_20.len();
+        evo.k_neighbors = 1;
+        evo.graph.k_neighbors = 1;
+        evo.graph.nbr_idx = vec![0; l];
+        evo.graph.edge_mask = vec![false; l];
+        evo.graph.has_3d_edge = vec![false; l];
+        evo.graph.rev_edge_slot = vec![0; l];
+        evo.graph.apc_mi_val = vec![0.0; l];
+        evo.j_ij = vec![0.0_f32; l * 400];
+        evo.graph.nbr_idx[2] = 5;
+        evo.graph.edge_mask[2] = true;
+        evo.graph.rev_edge_slot[2] = 0;
+        evo.graph.nbr_idx[5] = 2;
+        evo.graph.edge_mask[5] = true;
+        evo.graph.rev_edge_slot[5] = 0;
+        let a_w = usize::from(Residue::W.as_u8());
+        let a_y = usize::from(Residue::Y.as_u8());
+        evo.h_i[2][a_w] = 3.5;
+        evo.h_i[5][a_y] = 2.8;
+        evo.j_ij[2 * 400 + a_w * 20 + a_y] = 2.5;
+        evo.j_ij[5 * 400 + a_y * 20 + a_w] = 2.5;
+    }
+
+    let res = score_single_construct_on_landscape(
+        &land,
+        &expressed[27..],
+        27,
+        Some("SP_REF".to_owned()),
+        &[],
+    )
+    .expect("scored");
+    assert!(
+        !res.summary.top_stabilizing.is_empty(),
+        "expected stabilizing picks in expressed coordinates"
+    );
+    for pick in &res.summary.top_stabilizing {
+        let bytes = pick.mutation.as_bytes();
+        let wt = bytes[0] as char;
+        let pos1: usize = pick.mutation[1..bytes.len() - 1].parse().expect("pos1");
+        assert!(
+            pos1 >= 28 && pos1 <= expressed.len(),
+            "pick {} leaked mature coordinate below SP cleavage offset 27",
+            pick.mutation
+        );
+        assert_eq!(
+            expressed[pos1 - 1].to_char(),
+            wt,
+            "pick {} WT letter must match expressed_seq[{}]",
+            pick.mutation,
+            pos1 - 1
+        );
+    }
+    assert!(
+        !res.summary.top_compensatory_pairs.is_empty(),
+        "expected compensatory pairs in expressed coordinates"
+    );
+    for pair in &res.summary.top_compensatory_pairs {
+        for part in pair.pair.split(':') {
+            let bytes = part.as_bytes();
+            let wt = bytes[0] as char;
+            let pos1: usize = part[1..bytes.len() - 1].parse().expect("pos1");
+            assert!(
+                pos1 >= 28 && pos1 <= expressed.len(),
+                "pair {} leaked mature coordinate",
+                pair.pair
+            );
+            assert_eq!(expressed[pos1 - 1].to_char(), wt);
+        }
+    }
+
+    // 2. Bifurcated N-terminal fusion (`offset0 = 100`, e.g. SUMO/MBP-TEV-Cargo) rebasing via
+    //    `frames::rebase_compact_fitness_highlights`.
+    let mut stab = vec![
+        VepTopStabilizingPickDto {
+            mutation: "F30W".to_owned(),
+            delta_e_bits: 2.1,
+        },
+        VepTopStabilizingPickDto {
+            mutation: "A999G".to_owned(), // overflows expressed_len -> dropped
+            delta_e_bits: 1.0,
+        },
+    ];
+    let mut pairs = vec![VepTopCompensatoryPairDto {
+        pair: "F30W:I33Y".to_owned(),
+        epistatic_delta_e_bits: 1.2,
+        total_delta_e_bits: 3.3,
+    }];
+    crate::chain_eval::frames::rebase_compact_fitness_highlights(&mut stab, &mut pairs, 100, 200);
+    assert_eq!(stab.len(), 1);
+    assert_eq!(stab[0].mutation, "F130W");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].pair, "F130W:I133Y");
 }

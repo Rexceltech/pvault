@@ -139,13 +139,14 @@ fn w4_native_sp_terminal_arch_and_summary_copy() {
     let arch = TerminalArchitecture::from_chain(
         &sp_ch,
         AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
-        ResolvedSignalPeptide::Active {
-            cleavage_pos: cpos(20),
-        },
+        ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(20))),
     );
     assert_eq!(
         arch.signal_peptide,
-        crate::terminal_arch::SignalPeptideOrderStatus::NativeLeading { span: cspan(1, 20) }
+        crate::terminal_arch::SignalPeptideOrderStatus::NativeLeading {
+            span: cspan(1, 20),
+            cleavage_competence: crate::terminal_arch::SpCleavageCompetence::Cleavable,
+        }
     );
 
     // 2. ChainEvaluatedSummary copy & short-circuit zero-DTO readback
@@ -1498,9 +1499,7 @@ fn rw15_cytosolic_omp_reconciles_sp_to_membrane() {
     omp_ch.signal_peptide_cleavage_pos = Some(cpos(21));
     let omp_bio = ChainBiologyClass {
         topology: ChainTopologyClass::OuterMembraneBetaBarrel,
-        signal_peptide: ResolvedSignalPeptide::Active {
-            cleavage_pos: cpos(21),
-        },
+        signal_peptide: ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(21))),
         ..ChainBiologyClass::default()
     };
     let sp_flat = TestDiagFixtureSpec::new(&omp_ch).biology(omp_bio).emit();
@@ -2375,9 +2374,7 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
         untag.as_slice()
     );
     assert_eq!(
-        mat_u.post_sp_residues(ResolvedSignalPeptide::Active {
-            cleavage_pos: cpos(18),
-        }),
+        mat_u.post_sp_residues(ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(18)))),
         &untag[18..]
     );
 
@@ -2894,9 +2891,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
         .intent(ConstructCompartmentIntent::Cytosolic)
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::Active {
-                cleavage_pos: cpos(20),
-            },
+            signal_peptide: ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(20))),
             ..ChainBiologyClass::default()
         });
     sp_spec.bayesian_evidence.nterm_topology =
@@ -2919,9 +2914,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
         .intent(ConstructCompartmentIntent::Cytosolic)
         .biology(ChainBiologyClass {
             topology: ChainTopologyClass::Globular,
-            signal_peptide: ResolvedSignalPeptide::Active {
-                cleavage_pos: cpos(20),
-            },
+            signal_peptide: ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(20))),
             ..ChainBiologyClass::default()
         });
     pv_spec.bayesian_evidence.nterm_topology = Some(pv_ev);
