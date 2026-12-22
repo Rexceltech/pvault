@@ -226,8 +226,19 @@ impl<S: VaultStorage> McpServer<S> {
                     json!(self.registered_vault_groups()),
                 );
             }
+            self.insert_server_build_metadata(obj);
         }
         Ok(val)
+    }
+
+    fn insert_server_build_metadata(&self, obj: &mut serde_json::Map<String, Value>) {
+        obj.insert(
+            "server_version".to_owned(),
+            json!(env!("CARGO_PKG_VERSION")),
+        );
+        if let Some(ref sha) = self.git_sha {
+            obj.insert("git_sha".to_owned(), json!(sha));
+        }
     }
 
     fn build_vault_group_overview_payload(&self, resolved: &ResolvedVaultTargets<S>) -> Value {
@@ -290,6 +301,9 @@ impl<S: VaultStorage> McpServer<S> {
         });
         if !self.registered_vault_groups().is_empty() {
             out["vault_groups"] = json!(self.registered_vault_groups());
+        }
+        if let Some(obj) = out.as_object_mut() {
+            self.insert_server_build_metadata(obj);
         }
         out
     }
@@ -525,6 +539,13 @@ impl<S: VaultStorage> McpServer<S> {
             ),
         };
         stamp_query_envelope_meta(&mut out, "vaults", concrete_vname, ctx);
+        maybe_attach_non_pfam_family_hint(
+            &mut out,
+            concrete_vname,
+            std::iter::once(&svc_owned),
+            entry.seq_bitmap.len(),
+            &ctx.stmt.where_expr,
+        );
         Ok(out)
     }
 
@@ -641,6 +662,13 @@ impl<S: VaultStorage> McpServer<S> {
             ctx,
         );
         stamp_query_envelope_meta(&mut out, "clusters", &entry.vault_name, ctx);
+        maybe_attach_non_pfam_family_hint(
+            &mut out,
+            &entry.vault_name,
+            std::iter::once(svc),
+            report.summary.matched_seq_count,
+            &ctx.stmt.where_expr,
+        );
         Ok(out)
     }
 
@@ -681,12 +709,26 @@ impl<S: VaultStorage> McpServer<S> {
                 ctx,
             );
             stamp_query_envelope_meta(&mut out, "clusters", &group.target_label, ctx);
+            maybe_attach_non_pfam_family_hint(
+                &mut out,
+                &group.target_label,
+                group.targets.iter().map(|(_, s)| s),
+                summary.matched_seq_count,
+                &ctx.stmt.where_expr,
+            );
             return Ok(out);
         }
 
-        let mut out =
+        let (mut out, matched_seq_count) =
             format_federated_inline_vault_records(&group.target_label, &group.targets, ctx)?;
         stamp_query_envelope_meta(&mut out, "vaults", &group.target_label, ctx);
+        maybe_attach_non_pfam_family_hint(
+            &mut out,
+            &group.target_label,
+            group.targets.iter().map(|(_, s)| s),
+            matched_seq_count,
+            &ctx.stmt.where_expr,
+        );
         Ok(out)
     }
 
@@ -1040,7 +1082,7 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
     target_label: &str,
     targets: &[(String, VaultService<S>)],
     ctx: &McpQueryCtx<'_>,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(Value, u64)> {
     let sort_chain: FilterSortChain = ctx.stmt.sequence_sort_chain();
     let sort_order = sort_chain.primary();
     let page = ctx.inline_seq_page();
@@ -1119,7 +1161,46 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
     if has_more {
         out["next_offset"] = json!(next_end);
     }
-    Ok(out)
+    Ok((out, summary.matched_seq_count))
+}
+
+#[inline]
+fn is_non_pfam_vault<S: VaultStorage>(svc: &VaultService<S>) -> bool {
+    let reader = svc.reader();
+    reader.domain_sidecar().is_none() && reader.metadata().family_count() == 0
+}
+
+fn maybe_attach_non_pfam_family_hint<'a, S: VaultStorage + 'a>(
+    out: &mut Value,
+    target_label: &str,
+    target_svcs: impl IntoIterator<Item = &'a VaultService<S>>,
+    matched_seq_count: u64,
+    where_expr: &FilterExpr,
+) {
+    if matched_seq_count != 0 {
+        return;
+    }
+    let mut saw_target = false;
+    for svc in target_svcs {
+        saw_target = true;
+        if !is_non_pfam_vault(svc) {
+            return;
+        }
+    }
+    if !saw_target {
+        return;
+    }
+    let Some(pfam_id) = where_expr.first_positive_pfam_pf5_family_literal() else {
+        return;
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "hint".to_owned(),
+            json!(format!(
+                "Vault '{target_label}' does not index Pfam family accessions (its 'family' field holds cluster centroid accessions); query Pfam families with: FROM pfam_a WHERE family = '{pfam_id}'"
+            )),
+        );
+    }
 }
 
 fn expr_contains_session_handle(expr: &FilterExpr) -> bool {

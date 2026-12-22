@@ -5,7 +5,7 @@ use super::formatting::{
     InlineLookupFormatOptions, Ranked3DiHit, RankedHomologHit, RankedSearchHits,
     format_lookup_record_inline,
 };
-use super::{decode_seq_string, is_pvault_lookup_record};
+use super::{decode_seq_string, is_pfam_family_token, is_pvault_lookup_record};
 use crate::McpServer;
 use crate::protocol::{
     LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportFormat,
@@ -1285,22 +1285,6 @@ fn format_pdb_lookup_hint(pdb_id: &str, chain: Option<&str>) -> String {
             "Query '{pdb_id}' looks like a 4-char PDB ID; pvault_lookup_accession searches sequence vaults. Use pvault_query(query=\"FROM structures WHERE accession ^= '{pdb_upper}'\") to list its 3D chains and mapped UniProt accessions."
         ),
     }
-}
-
-/// Pure-ASCII stack check matching Pfam family accessions (`PF00071`, `pf00071.25`).
-fn is_pfam_family_token(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.len() < 6 || !trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"PF") {
-        return false;
-    }
-    let rest = &trimmed[2..];
-    let (digits, version) = match rest.split_once('.') {
-        Some((d, v)) => (d, Some(v)),
-        None => (rest, None),
-    };
-    digits.len() >= 4
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && version.is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn format_pfam_family_lookup_hint(query: &str, vault_name: &str) -> String {

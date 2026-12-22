@@ -27,6 +27,22 @@ use roaring::RoaringBitmap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+/// Pure-ASCII stack check matching Pfam family accessions (`PF00071`, `pf00071.25`).
+pub(super) fn is_pfam_family_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"PF") {
+        return false;
+    }
+    let rest = &trimmed[2..];
+    let (digits, version) = match rest.split_once('.') {
+        Some((d, v)) => (d, Some(v)),
+        None => (rest, None),
+    };
+    digits.len() >= 4
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && version.is_none_or(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn is_pvault_lookup_record<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     rec: &pvault_query::service::SequenceLookupRecordDto,

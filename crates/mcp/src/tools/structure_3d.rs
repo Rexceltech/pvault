@@ -246,13 +246,13 @@ impl<S: VaultStorage> McpServer<S> {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
         let contact_pairs = parse_mcp_residue_contact_pairs(&params.residue_pairs)?;
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
         let dto = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
+                let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
                 if resolved.targets.len() > 1 {
                     anyhow::bail!(
                         "Vault-local numeric seq_id selector requires a single concrete .pvault target"
@@ -263,7 +263,13 @@ impl<S: VaultStorage> McpServer<S> {
                 query.constellation = parsed_constellation;
                 svc.measure_3d_geometry(&query)?
             }
+            pvault_query::service::Measure3dTarget::ByAccession(ref acc)
+                if pvault_query::service::looks_like_staged_structure_handle(acc) =>
+            {
+                self.measure_staged_3d_geometry(acc, &contact_pairs, parsed_constellation.as_ref())?
+            }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
+                let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
                 measure_3d_geometry_by_accession(
                     &resolved.targets,
                     acc,
@@ -279,6 +285,29 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         Ok(serde_json::to_value(&wire)?)
+    }
+
+    fn measure_staged_3d_geometry(
+        &self,
+        raw_handle: &str,
+        contact_pairs: &[ResidueContactQuery],
+        parsed_constellation: Option<&pvault_query::service::ConstellationSpec>,
+    ) -> anyhow::Result<pvault_query::service::Geometry3dReportDto> {
+        let parsed_ref = pvault_query::service::parse_staged_structure_ref(raw_handle)?;
+        let effective_chain = pvault_query::service::merge_chain_selectors(None, parsed_ref.chain)?;
+        let resolver = self.staged_structure_resolver.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Staged structure handle '{}' cannot be resolved because no StagedStructureResolver is attached in this execution mode",
+                parsed_ref.handle
+            )
+        })?;
+        let bundle = resolver.resolve_staged_structure(parsed_ref.handle)?;
+        let chain = bundle.select_chain(effective_chain)?;
+        pvault_query::service::measure_staged_chain_geometry(
+            chain,
+            contact_pairs,
+            parsed_constellation,
+        )
     }
 }
 

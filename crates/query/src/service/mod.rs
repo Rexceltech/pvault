@@ -129,11 +129,12 @@ pub use pvvep::{
 };
 pub use structure3d::{
     LAZY_CACHE_BYTES_PER_RESIDUE, LoadedLocalStructure, STAGED_SEQUENCE_PREVIEW_LEN,
-    StagedChainEntry, StagedStructureBundle, StagedStructureResolver, Structural3DiQueryOptions,
-    Structural3DiQueryServices, execute_3di_search_with_services,
+    StagedChainEntry, StagedStructureBundle, StagedStructureRef, StagedStructureResolver,
+    Structural3DiQueryOptions, Structural3DiQueryServices, execute_3di_search_with_services,
     execute_3di_search_with_services_and_options, is_vault_domain_slice_token,
-    looks_like_local_structure_path, merge_chain_selectors, order_service_refs_for_accession,
-    order_services_for_accession, read_local_structure_file_bounded,
+    looks_like_local_structure_path, looks_like_staged_structure_handle,
+    measure_staged_chain_geometry, merge_chain_selectors, order_service_refs_for_accession,
+    order_services_for_accession, parse_staged_structure_ref, read_local_structure_file_bounded,
 };
 
 use crate::reader::VaultReader;

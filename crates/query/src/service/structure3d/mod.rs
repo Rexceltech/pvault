@@ -10,6 +10,7 @@ pub mod staged;
 mod tests;
 
 pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
+pub use geometry_export::measure_staged_chain_geometry;
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
@@ -38,6 +39,8 @@ pub use search_3di::{
 };
 pub use staged::{
     LAZY_CACHE_BYTES_PER_RESIDUE, LoadedLocalStructure, STAGED_SEQUENCE_PREVIEW_LEN,
-    StagedChainEntry, StagedStructureBundle, StagedStructureResolver, is_vault_domain_slice_token,
-    looks_like_local_structure_path, merge_chain_selectors, read_local_structure_file_bounded,
+    StagedChainEntry, StagedStructureBundle, StagedStructureRef, StagedStructureResolver,
+    is_vault_domain_slice_token, looks_like_local_structure_path,
+    looks_like_staged_structure_handle, merge_chain_selectors, parse_staged_structure_ref,
+    read_local_structure_file_bounded,
 };
