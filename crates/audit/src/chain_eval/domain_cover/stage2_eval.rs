@@ -1359,10 +1359,6 @@ fn evaluate_and_finalize_non_exact_single_fitness<S: VaultStorage>(
 /// extraction (`INV-PR3-PARENT-EXACT-DIFF-5`, `INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
 const STAGE2_SHORT_OVERHANG_RETENTION_CAP_AA: usize = 30;
 
-/// Maximum N-terminal explicit-parent truncation offset (`<= 100 aa`) that can correspond to a
-/// predicted `PVTOPO01` cleaved sorting leader (`SP` / `mTP` / `cTP` / `Tat` / `SecSPII`).
-const STAGE2_MAX_LEADER_TRUNCATION_AA: usize = 100;
-
 /// Resolves the exact `(q_lo, q_hi, p_lo, p_hi, m1_exempt)` sub-slice bounds for Stage-2
 /// explicit-parent single-chain fitness evaluation, preserving `INV-PR3-PARENT-EXACT-DIFF-5`
 /// (`>= 30 aa` non-leader domain crops), honoring `Cytosolic` vs `Secreted`/`Membrane` predicted
@@ -1374,9 +1370,8 @@ pub(crate) fn resolve_stage2_explicit_parent_slice_bounds(
     intent: pvault_core::biophysics::ConstructCompartmentIntent,
     parent_leader: Option<crate::chain_eval::pvvep::AuditPredictedLeaderSpan>,
 ) -> (usize, usize, usize, usize, InitiatorMet1Exemption) {
-    let excised_leader_end0 = parent_leader
-        .map(crate::chain_eval::pvvep::AuditPredictedLeaderSpan::end0)
-        .filter(|&le| aln.p_lo > 0 && aln.p_lo >= le.saturating_sub(2));
+    let excised_leader_end0 =
+        crate::chain_eval::pvvep::stage2_excised_leader_end0(aln.p_lo, parent_leader);
     let retain_secreted_leader = excised_leader_end0.is_some()
         && intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic;
     let short_n_trunc = excised_leader_end0.is_none()
@@ -1390,7 +1385,16 @@ pub(crate) fn resolve_stage2_explicit_parent_slice_bounds(
         && q_c_overhang < STAGE2_SHORT_OVERHANG_RETENTION_CAP_AA;
 
     let (q_lo, p_lo, eff_m1_exempt) = if retain_secreted_leader {
-        (0, 0, InitiatorMet1Exemption::None)
+        let keep_q0 = aln.q_lo < STAGE2_SHORT_OVERHANG_RETENTION_CAP_AA;
+        (
+            if keep_q0 { 0 } else { aln.q_lo },
+            0,
+            if keep_q0 {
+                InitiatorMet1Exemption::None
+            } else {
+                aln.initiator_m1_exemption
+            },
+        )
     } else if let Some(le) = excised_leader_end0 {
         (aln.q_lo, aln.p_lo.min(le), aln.initiator_m1_exemption)
     } else if short_n_trunc {
@@ -2650,7 +2654,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             .len()
             .saturating_sub(1)
             .saturating_sub(aln.p_hi);
-        let needs_layer2 = (n_trunc > 0 && n_trunc <= STAGE2_MAX_LEADER_TRUNCATION_AA)
+        let needs_layer2 = (n_trunc > 0
+            && n_trunc <= crate::chain_eval::pvvep::STAGE2_MAX_LEADER_TRUNCATION_AA)
             || (c_trunc > 0 && c_trunc < STAGE2_SHORT_OVERHANG_RETENTION_CAP_AA);
         if !needs_layer2 {
             return None;
@@ -3204,10 +3209,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         });
         let cytosolic_exempt_leader_end0 = if input.query.intent
             == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
-            && let Some(leader) = ctx
-                .parent_layer2_ctx
-                .as_ref()
-                .and_then(|c| c.predicted_leader)
             && let Some(parent) = input.explicit_parent
             && let Some(tc) = eff_target_core
             && let Some(aln) = align_query_slice_to_explicit_parent(
@@ -3216,9 +3217,13 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 None,
                 tc.starts_at_origin(),
             )
-            && aln.p_lo >= leader.end0().saturating_sub(2)
-        {
-            leader.end0()
+            && let Some(le) = crate::chain_eval::pvvep::stage2_excised_leader_end0(
+                aln.p_lo,
+                ctx.parent_layer2_ctx
+                    .as_ref()
+                    .and_then(|c| c.predicted_leader),
+            ) {
+            le
         } else {
             0
         };

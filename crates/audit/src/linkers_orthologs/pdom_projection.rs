@@ -2785,10 +2785,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         cluster_hits: &[TransitiveClusterHit],
         spine: &PrecomputedChainSpine,
     ) -> Option<Vec<ConstructSpan1>> {
-        if self.reader().domain_sidecar().is_none()
-            && self.domain_vaults().is_empty()
-            && self.reviewed_reference_vault().is_none()
-        {
+        if self.reader().domain_sidecar().is_none() && self.domain_vaults().is_empty() {
             return None;
         }
         let meta = self.reader().metadata();

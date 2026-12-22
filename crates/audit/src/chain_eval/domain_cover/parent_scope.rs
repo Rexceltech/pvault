@@ -455,6 +455,21 @@ pub(crate) struct AlignedExplicitParentSlice {
     pub(in crate::chain_eval) initiator_m1_exemption: InitiatorMet1Exemption,
 }
 
+#[cfg(test)]
+impl AlignedExplicitParentSlice {
+    pub(crate) const fn for_test(q_lo: usize, q_hi: usize, p_lo: usize, p_hi: usize) -> Self {
+        Self {
+            q_lo,
+            q_hi,
+            p_lo,
+            p_hi,
+            padded_p_lo: p_lo,
+            padded_p_hi: p_hi,
+            initiator_m1_exemption: InitiatorMet1Exemption::None,
+        }
+    }
+}
+
 pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent_with_proj(
     query_slice: &[Residue],
     parent_res: &[Residue],

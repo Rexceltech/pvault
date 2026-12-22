@@ -665,3 +665,107 @@ fn rm187_multidomain_mtp_clade_guard_n_terminal_only() {
         0
     );
 }
+
+#[test]
+fn rm187_cterm_domain_extract_and_nterm_fusion_preserve_glocal_bounds() {
+    use crate::chain_eval::pvvep::resolve_glocal_vep_pre_bounds;
+    use crate::chain_eval::resolve_stage2_explicit_parent_slice_bounds;
+
+    // 260-aa secreted parent: hydrophobic SP 1..24 + aperiodic mature region 25..260.
+    let mut rng = 0x5eed_cafe_u32;
+    let mut parent_res = parse_res("MKALIVLGLVLLSVTVQGLLVAAA");
+    parent_res.extend((0usize..236).map(|_| {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        Residue::from_u8(u8::try_from((rng >> 16) % 20).expect("aa idx")).expect("aa")
+    }));
+    let sp_leader = Some(AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: cpos(24),
+    });
+
+    // (a) C-terminal domain extract (p_lo = 130 > 100) with short 8-aa C-tail trim (< 30 aa).
+    let cterm_extract = parent_res[130..252].to_vec();
+    let aln_cterm = align_query_slice_to_explicit_parent(&cterm_extract, &parent_res, None, true)
+        .expect("cterm extract alignment");
+    assert_eq!((aln_cterm.p_lo, aln_cterm.p_hi), (130, 251));
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Cytosolic,
+    ] {
+        let s2 = resolve_stage2_explicit_parent_slice_bounds(
+            cterm_extract.len(),
+            parent_res.len(),
+            &aln_cterm,
+            intent,
+            sp_leader,
+        );
+        assert_eq!(
+            (s2.2, s2.3),
+            (130, 259),
+            "Stage-2 must keep p_lo=130 on C-term domain extract under {intent:?}"
+        );
+        let pre = resolve_glocal_vep_pre_bounds(
+            cterm_extract.len(),
+            parent_res.len(),
+            &aln_cterm,
+            intent,
+            sp_leader,
+        );
+        assert_eq!(
+            (pre.p_lo_pre, pre.p_hi_pre, pre.retain_secreted_leader),
+            (130, 259, false),
+            "Pvvep3dOnly pre-bounds must keep p_lo=130 on C-term domain extract under {intent:?}"
+        );
+    }
+
+    // (b) N-terminal fusion (60-aa fusion partner + parent[24..]) under Secreted intent:
+    // q_lo >= 30 must remain trimmed to 60 while p_lo resets to 0 to retain the missing SP.
+    let aln_fus = crate::chain_eval::AlignedExplicitParentSlice::for_test(60, 295, 24, 259);
+    let s2_fus = resolve_stage2_explicit_parent_slice_bounds(
+        296,
+        parent_res.len(),
+        &aln_fus,
+        ConstructCompartmentIntent::Secreted,
+        sp_leader,
+    );
+    assert_eq!((s2_fus.0, s2_fus.2), (60, 0));
+    let pre_fus = resolve_glocal_vep_pre_bounds(
+        296,
+        parent_res.len(),
+        &aln_fus,
+        ConstructCompartmentIntent::Secreted,
+        sp_leader,
+    );
+    assert_eq!(
+        (
+            pre_fus.q_lo,
+            pre_fus.p_lo_pre,
+            pre_fus.retain_secreted_leader
+        ),
+        (60, 0, true)
+    );
+}
+
+#[test]
+fn rm187_overhang_mask_scopes_3d_authority_strictly_to_cargo_slice() {
+    use crate::chain_eval::pvvep::{AuditIndelLayer2Context, OverhangMaskBuildInput};
+
+    // Folded 50-aa N-terminal fusion tag (structured_3d = true) + 25-aa 1D-only cargo (false).
+    let mut structured = vec![false; 75];
+    structured[..50].fill(true);
+    let ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: 25,
+        cargo_offset0: 50,
+        structured_3d_mask: &structured,
+        afdb_low_plddt_mask: &[false; 75],
+        pfam_spans_expressed: &[],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: None,
+    });
+    assert!(
+        ctx.confirmed_terminal_overhang.iter().all(|&b| !b),
+        "folded tag 3D atoms must never unlock confirmed_terminal_overhang on a 1D-only cargo"
+    );
+}

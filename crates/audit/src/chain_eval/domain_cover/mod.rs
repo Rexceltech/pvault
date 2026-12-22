@@ -31,18 +31,17 @@ pub(crate) use self::intervals::{
     select_non_overlapping_domain_cover,
 };
 
-pub(crate) use self::parent_scope::InitiatorMet1Exemption;
-pub(super) use self::parent_scope::{
-    AlignedExplicitParentSlice, ParentDomainScopeInput,
-    align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,
-    apply_parent_domain_scope_to_summary, resolve_explicit_parent_fitness_scope,
-};
+pub(crate) use self::parent_scope::{AlignedExplicitParentSlice, InitiatorMet1Exemption};
 #[cfg(test)]
 pub(crate) use self::parent_scope::{
     DomainScopedFitnessGuards, FitnessScopeCandidate, align_query_slice_to_explicit_parent,
     compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
     partition_parent_mutations_by_scored_span, resolve_fitness_scope,
     resolve_mature_scored_span_and_count_with_centroid,
+};
+pub(super) use self::parent_scope::{
+    ParentDomainScopeInput, align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,
+    apply_parent_domain_scope_to_summary, resolve_explicit_parent_fitness_scope,
 };
 
 #[cfg(test)]

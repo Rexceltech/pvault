@@ -590,11 +590,13 @@ fn resolve_multidomain_cytosolic_exempt_leader_end0(
 ) -> usize {
     if window_touches_mature_nterm
         && args.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
-        && let Some(leader) = args.parent_layer2_ctx.and_then(|c| c.predicted_leader)
         && let Some((_, aln)) = explicit_parent_raw_aln
-        && aln.p_lo >= leader.end0().saturating_sub(2)
+        && let Some(le) = crate::chain_eval::pvvep::stage2_excised_leader_end0(
+            aln.p_lo,
+            args.parent_layer2_ctx.and_then(|c| c.predicted_leader),
+        )
     {
-        leader.end0()
+        le
     } else {
         0
     }

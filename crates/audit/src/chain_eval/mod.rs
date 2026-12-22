@@ -46,6 +46,12 @@ pub(crate) use self::domain_cover::fitness_guards::{
 };
 #[cfg(test)]
 pub(crate) use self::domain_cover::{
+    AlignedExplicitParentSlice, align_query_slice_to_explicit_parent,
+    compute_aligned_span_and_unaudited_segments_with_topology,
+    resolve_multidomain_window_parent_slice_bounds, resolve_stage2_explicit_parent_slice_bounds,
+};
+#[cfg(test)]
+pub(crate) use self::domain_cover::{
     AlignedQueryBlock, CachedDomainTableEntry, DomainScopedFitnessGuards, DomainTableCacheRequest,
     FitnessScopeCandidate, HoistedStage4HandoffRole, InitiatorMet1Exemption,
     MultiDomainFitnessInput, SegmentPass2PolicyCtx, aligned_intervals_from_cols,
@@ -62,12 +68,6 @@ pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, collect_pass1_cover_indices_and_uncovered,
     compute_domain_cover_topologies, extract_effective_domain_topology,
     find_uncovered_domain_segments, is_flank_idr_or_sp_tm_overhang,
-};
-#[cfg(test)]
-pub(crate) use self::domain_cover::{
-    align_query_slice_to_explicit_parent,
-    compute_aligned_span_and_unaudited_segments_with_topology,
-    resolve_multidomain_window_parent_slice_bounds, resolve_stage2_explicit_parent_slice_bounds,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
