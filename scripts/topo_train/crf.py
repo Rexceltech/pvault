@@ -44,6 +44,12 @@ from .constants import (
     PresenceFlags,
     TopoProteinClass,
 )
+from .crf_native import (
+    crf_backward_dp_native,
+    crf_forward_dp_native,
+    crf_marginals_dp_native,
+    crf_viterbi_dp_native,
+)
 
 _MASKED_SENTINEL = -1.0e30
 _SUPPORTED_CRF_STATE_COUNTS = (NUM_CRF_STATES, NUM_LATENT_CRF_STATES)
@@ -1256,7 +1262,7 @@ def crf_viterbi_from_potentials(
             trans_exp = trans_f[exp_to_base_dev[:, None], exp_to_base_dev[None, :]].contiguous()
         else:
             emit_exp, start_exp, end_exp, trans_exp = emit_t, start_f, end_f, trans_f
-        best_last, valid_end, backpointers = _viterbi_dp_script(
+        native_vit = crf_viterbi_dp_native(
             emit_exp,
             start_exp,
             end_exp,
@@ -1266,6 +1272,19 @@ def crf_viterbi_from_potentials(
             end_al.to(dev),
             trans_al.to(dev),
         )
+        if native_vit is not None:
+            best_last, valid_end, backpointers = native_vit
+        else:
+            best_last, valid_end, backpointers = _viterbi_dp_script(
+                emit_exp,
+                start_exp,
+                end_exp,
+                trans_exp,
+                lengths,
+                start_al.to(dev),
+                end_al.to(dev),
+                trans_al.to(dev),
+            )
         if not bool(valid_end.all().item()):
             raise ValueError("No legal end state reachable during Viterbi decode")
         bp_cpu = backpointers.cpu().numpy()
@@ -1322,7 +1341,7 @@ def crf_marginals_from_potentials(
             trans_exp = trans_f[exp_to_base_dev[:, None], exp_to_base_dev[None, :]].contiguous()
         else:
             emit_exp, start_exp, end_exp, trans_exp = emit_s, start_f, end_f, trans_f
-        post_exp, log_z, end_any = _crf_marginals_dp_script(
+        native_marg = crf_marginals_dp_native(
             emit_exp,
             start_exp,
             end_exp,
@@ -1332,6 +1351,19 @@ def crf_marginals_from_potentials(
             end_al.to(dev),
             trans_al.to(dev),
         )
+        if native_marg is not None:
+            post_exp, log_z, end_any = native_marg
+        else:
+            post_exp, log_z, end_any = _crf_marginals_dp_script(
+                emit_exp,
+                start_exp,
+                end_exp,
+                trans_exp,
+                lengths,
+                start_al.to(dev),
+                end_al.to(dev),
+                trans_al.to(dev),
+            )
         if not bool(end_any.all().item()):
             raise ValueError("No legal end state reachable during Forward-Backward marginals")
         if d_min == 1:
@@ -1385,7 +1417,7 @@ def crf_class_log_partitions_from_potentials(
             e2b_dev = e2b.to(dev)
             emit_c = emit_s.index_select(2, e2b_dev).contiguous()
             ones_c = torch.ones_like(emit_c, dtype=torch.bool)
-            lz_c, valid_c, _, _ = _crf_forward_dp_script(
+            native_fwd = crf_forward_dp_native(
                 emit_c,
                 start_s.index_select(0, e2b_dev),
                 end_s.index_select(0, e2b_dev),
@@ -1396,6 +1428,20 @@ def crf_class_log_partitions_from_potentials(
                 e_al.to(dev),
                 t_al.to(dev),
             )
+            if native_fwd is not None:
+                lz_c, valid_c, _, _ = native_fwd
+            else:
+                lz_c, valid_c, _, _ = _crf_forward_dp_script(
+                    emit_c,
+                    start_s.index_select(0, e2b_dev),
+                    end_s.index_select(0, e2b_dev),
+                    trans_s[e2b_dev[:, None], e2b_dev[None, :]].contiguous(),
+                    lengths,
+                    ones_c,
+                    s_al.to(dev),
+                    e_al.to(dev),
+                    t_al.to(dev),
+                )
             class_log_z[:, int(cls)] = lz_c
             class_valid[:, int(cls)] = valid_c
         return class_log_z, class_valid
@@ -1451,7 +1497,7 @@ class _CrfLogPartitionFn(torch.autograd.Function):
         end_allowed: Tensor,
         trans_allowed: Tensor,
     ) -> Tensor:
-        log_z, end_any, alpha, alpha_valid = _crf_forward_dp_script(
+        native_fwd = crf_forward_dp_native(
             emit_t,
             start_s,
             end_s,
@@ -1462,6 +1508,20 @@ class _CrfLogPartitionFn(torch.autograd.Function):
             end_allowed,
             trans_allowed,
         )
+        if native_fwd is not None:
+            log_z, end_any, alpha, alpha_valid = native_fwd
+        else:
+            log_z, end_any, alpha, alpha_valid = _crf_forward_dp_script(
+                emit_t,
+                start_s,
+                end_s,
+                trans_s,
+                lengths,
+                allowed_t,
+                start_allowed,
+                end_allowed,
+                trans_allowed,
+            )
         if not bool(end_any.all().item()):
             bad = (~end_any).nonzero(as_tuple=False).flatten().tolist()
             raise ValueError(
@@ -1480,7 +1540,7 @@ class _CrfLogPartitionFn(torch.autograd.Function):
             alpha,
             alpha_valid,
         )
-        return cast(Tensor, log_z)
+        return log_z
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor | None, ...]:
@@ -1497,7 +1557,7 @@ class _CrfLogPartitionFn(torch.autograd.Function):
             alpha,
             alpha_valid,
         ) = ctx.saved_tensors
-        grad_emit_t, grad_start, grad_end, grad_trans = _crf_backward_dp_script(
+        native_bwd = crf_backward_dp_native(
             grad_log_z.to(torch.float32).contiguous(),
             emit_t,
             end_s,
@@ -1510,6 +1570,22 @@ class _CrfLogPartitionFn(torch.autograd.Function):
             alpha,
             alpha_valid,
         )
+        if native_bwd is not None:
+            grad_emit_t, grad_start, grad_end, grad_trans = native_bwd
+        else:
+            grad_emit_t, grad_start, grad_end, grad_trans = _crf_backward_dp_script(
+                grad_log_z.to(torch.float32).contiguous(),
+                emit_t,
+                end_s,
+                trans_s,
+                lengths,
+                allowed_t,
+                end_allowed,
+                trans_allowed,
+                log_z,
+                alpha,
+                alpha_valid,
+            )
         return grad_emit_t, grad_start, grad_end, grad_trans, None, None, None, None, None
 
 

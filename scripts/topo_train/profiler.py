@@ -78,8 +78,8 @@ def atomic_export_profiler_stacks(prof: Any, target_path: Path, metric: str) -> 
         return False
 
 
-def export_profiler_artifacts(prof: Any, out_dir: Path) -> None:
-    """Atomically writes `profile_trace.json.gz`, `profile_summary.txt`, and `profile_flame_cpu.stacks`."""
+def export_profiler_artifacts(prof: Any, out_dir: Path, *, with_stack: bool = False) -> None:
+    """Atomically writes `profile_trace.json.gz`, `profile_summary.txt`, and optional `profile_flame_cpu.stacks`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     pid = os.getpid()
     tmp_json = out_dir / f".tmp_profile_trace.json.{pid}"
@@ -113,14 +113,23 @@ def export_profiler_artifacts(prof: Any, out_dir: Path) -> None:
         out_dir / "profile_summary.txt",
         ("\n\n".join(sections) + "\n").encode("utf-8"),
     )
-    atomic_export_profiler_stacks(prof, out_dir / "profile_flame_cpu.stacks", "self_cpu_time_total")
+    if with_stack:
+        atomic_export_profiler_stacks(prof, out_dir / "profile_flame_cpu.stacks", "self_cpu_time_total")
 
 
 class EpochOneProfiler:
     """Manages a single-window Epoch-1 `torch.profiler.profile` with 0% steady-state overhead once closed."""
 
-    def __init__(self, *, out_dir: Path, profile_steps: int, steps_in_epoch: int) -> None:
+    def __init__(
+        self,
+        *,
+        out_dir: Path,
+        profile_steps: int,
+        steps_in_epoch: int,
+        with_stack: bool = False,
+    ) -> None:
         self._out_dir = out_dir
+        self._with_stack = with_stack
         self._trace_written = False
         self._done = False
         self._prof: Any = None
@@ -132,7 +141,7 @@ class EpochOneProfiler:
             if self._trace_written:
                 return
             self._trace_written = True
-            export_profiler_artifacts(prof, self._out_dir)
+            export_profiler_artifacts(prof, self._out_dir, with_stack=self._with_stack)
             self._done = True
 
         kwargs: dict[str, Any] = {
@@ -143,11 +152,12 @@ class EpochOneProfiler:
             "on_trace_ready": _on_ready,
             "record_shapes": True,
             "profile_memory": False,
-            "with_stack": True,
+            "with_stack": with_stack,
         }
-        exp_cfg_cls = getattr(getattr(torch._C, "_profiler", None), "_ExperimentalConfig", None)
-        if exp_cfg_cls is not None:
-            kwargs["experimental_config"] = exp_cfg_cls(verbose=True)
+        if with_stack:
+            exp_cfg_cls = getattr(getattr(torch._C, "_profiler", None), "_ExperimentalConfig", None)
+            if exp_cfg_cls is not None:
+                kwargs["experimental_config"] = exp_cfg_cls(verbose=True)
         self._prof = torch.profiler.profile(**kwargs)
         self._prof.__enter__()
 
@@ -172,7 +182,7 @@ class EpochOneProfiler:
             prof_ref.__exit__(None, None, None)
             if loop_ok and not self._trace_written:
                 self._trace_written = True
-                export_profiler_artifacts(prof_ref, self._out_dir)
+                export_profiler_artifacts(prof_ref, self._out_dir, with_stack=self._with_stack)
         except Exception as err:
             if loop_ok:
                 raise

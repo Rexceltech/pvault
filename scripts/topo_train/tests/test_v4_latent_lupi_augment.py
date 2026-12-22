@@ -1033,7 +1033,6 @@ class TestModelsLupiMetricsAndEnsembleV4(unittest.TestCase):
             summary_txt = (out_dir / "profile_summary.txt").read_text(encoding="utf-8")
             self.assertIn("topo/collate", summary_txt)
             self.assertIn("topo/crf_loss", summary_txt)
-            self.assertTrue((out_dir / "profile_flame_cpu.stacks").is_file())
 
 
 if __name__ == "__main__":

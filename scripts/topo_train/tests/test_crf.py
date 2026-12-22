@@ -479,5 +479,98 @@ class TestPartialLabelCrf(unittest.TestCase):
             )
 
 
+    def test_native_c_crf_exact_parity_with_torchscript_reference(self) -> None:
+        """Verifies C99+OpenMP sparse CRF matches @torch.jit.script reference (<1e-4) on 23-state D_min=10."""
+        from topo_train.crf import (
+            _crf_backward_dp_script,
+            _crf_forward_dp_script,
+            _crf_marginals_dp_script,
+            _viterbi_dp_script,
+            build_expanded_crf_spec,
+        )
+        from topo_train.crf_native import (
+            crf_backward_dp_native,
+            crf_forward_dp_native,
+            crf_marginals_dp_native,
+            crf_viterbi_dp_native,
+            is_native_crf_available,
+        )
+
+        if not is_native_crf_available():
+            self.skipTest("gcc native CRF unavailable in this environment")
+
+        torch.manual_seed(123)
+        grammar = CrfGrammar.latent23()
+        e2b, s_al, e_al, t_al = build_expanded_crf_spec(grammar, min_tm_duration_aa=10)
+        e_states = int(e2b.shape[0])
+        t_max, batch_size = 64, 5
+        lengths = torch.tensor([64, 48, 35, 22, 60], dtype=torch.int64)
+        emit_t = torch.randn((t_max, batch_size, e_states), dtype=torch.float32) * 0.5
+        start_s = torch.randn((e_states,), dtype=torch.float32) * 0.3
+        end_s = torch.randn((e_states,), dtype=torch.float32) * 0.3
+        trans_s = torch.randn((e_states, e_states), dtype=torch.float32) * 0.3
+        allowed_t = torch.ones((t_max, batch_size, e_states), dtype=torch.bool)
+        # Restrict one sequence to Globular-only states to exercise partial-mask gating.
+        allowed_t[:, 1, 2:] = False
+
+        lz_ref, ea_ref, a_ref, av_ref = _crf_forward_dp_script(
+            emit_t, start_s, end_s, trans_s, lengths, allowed_t, s_al, e_al, t_al
+        )
+        nat_fwd = crf_forward_dp_native(
+            emit_t, start_s, end_s, trans_s, lengths, allowed_t, s_al, e_al, t_al
+        )
+        self.assertIsNotNone(nat_fwd)
+        assert nat_fwd is not None
+        lz_nat, ea_nat, a_nat, av_nat = nat_fwd
+        self.assertTrue(bool(torch.equal(ea_ref, ea_nat)))
+        self.assertLess(float((lz_ref - lz_nat).abs().max().item()), 1.0e-4)
+
+        grad_lz = torch.randn((batch_size,), dtype=torch.float32)
+        ge_ref, gs_ref, gend_ref, gt_ref = _crf_backward_dp_script(
+            grad_lz, emit_t, end_s, trans_s, lengths, allowed_t, e_al, t_al, lz_ref, a_ref, av_ref
+        )
+        nat_bwd = crf_backward_dp_native(
+            grad_lz, emit_t, end_s, trans_s, lengths, allowed_t, e_al, t_al, lz_nat, a_nat, av_nat
+        )
+        self.assertIsNotNone(nat_bwd)
+        assert nat_bwd is not None
+        ge_nat, gs_nat, gend_nat, gt_nat = nat_bwd
+        self.assertLess(float((ge_ref - ge_nat).abs().max().item()), 1.0e-4)
+        self.assertLess(float((gs_ref - gs_nat).abs().max().item()), 1.0e-4)
+        self.assertLess(float((gend_ref - gend_nat).abs().max().item()), 1.0e-4)
+        self.assertLess(float((gt_ref - gt_nat).abs().max().item()), 1.0e-4)
+
+        bl_ref, ve_ref, bp_ref = _viterbi_dp_script(
+            emit_t, start_s, end_s, trans_s, lengths, s_al, e_al, t_al
+        )
+        nat_vit = crf_viterbi_dp_native(
+            emit_t, start_s, end_s, trans_s, lengths, s_al, e_al, t_al
+        )
+        self.assertIsNotNone(nat_vit)
+        assert nat_vit is not None
+        bl_nat, ve_nat, bp_nat = nat_vit
+        self.assertTrue(bool(torch.equal(ve_ref, ve_nat)))
+        self.assertTrue(bool(torch.equal(bl_ref, bl_nat)))
+        for b_idx, seq_len in enumerate(lengths.tolist()):
+            cur_r, cur_n = int(bl_ref[b_idx].item()), int(bl_nat[b_idx].item())
+            for t in range(seq_len - 1, 0, -1):
+                cur_r = int(bp_ref[t, b_idx, cur_r].item())
+                cur_n = int(bp_nat[t, b_idx, cur_n].item())
+                self.assertEqual(cur_r, cur_n)
+
+        p_ref, mlz_ref, mea_ref = _crf_marginals_dp_script(
+            emit_t, start_s, end_s, trans_s, lengths, s_al, e_al, t_al
+        )
+        nat_marg = crf_marginals_dp_native(
+            emit_t, start_s, end_s, trans_s, lengths, s_al, e_al, t_al
+        )
+        self.assertIsNotNone(nat_marg)
+        assert nat_marg is not None
+        p_nat, mlz_nat, mea_nat = nat_marg
+        self.assertTrue(bool(torch.equal(mea_ref, mea_nat)))
+        self.assertLess(float((mlz_ref - mlz_nat).abs().max().item()), 1.0e-4)
+        self.assertLess(float((p_ref - p_nat).abs().max().item()), 1.0e-4)
+
+
 if __name__ == "__main__":
     unittest.main()
