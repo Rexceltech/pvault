@@ -712,7 +712,7 @@ fn apply_memprotmd_headgroup_collar(
         (m & loop_mask) != 0 && (m & sorting_bits) == 0
     };
 
-    for sp in cleaned_spans {
+    for (idx, sp) in cleaned_spans.iter().enumerate() {
         let s0 = usize::from(sp.start_1based - 1);
         let e0 = usize::from(sp.end_1based).min(len);
         if s0 >= e0 {
@@ -722,8 +722,25 @@ fn apply_memprotmd_headgroup_collar(
         if span_tm == 0 {
             continue;
         }
-        // Walk outward N-terminally up to `collar` residues; stop at core/NAG/sorting/unobserved.
-        for step in 1..=collar {
+        // Symmetrically cap inter-TM collar walks so every observed inter-TM loop of length
+        // `gap >= 1` retains at least 1 strict-loop midpoint separator residue, preventing two
+        // consecutive alternating spans from collapsing into a single merged TM segment.
+        let n_cap = if idx > 0 {
+            let prev_e0 = usize::from(cleaned_spans[idx - 1].end_1based).min(len);
+            let gap = s0.saturating_sub(prev_e0);
+            collar.min(gap.saturating_sub(1) / 2)
+        } else {
+            collar
+        };
+        let c_cap = if idx + 1 < cleaned_spans.len() {
+            let next_s0 = usize::from(cleaned_spans[idx + 1].start_1based - 1);
+            let gap = next_s0.saturating_sub(e0);
+            collar.min(gap.saturating_sub(1) / 2)
+        } else {
+            collar
+        };
+        // Walk outward N-terminally up to `n_cap` residues; stop at core/NAG/sorting/unobserved.
+        for step in 1..=n_cap {
             let Some(i) = s0.checked_sub(step) else {
                 break;
             };
@@ -732,8 +749,8 @@ fn apply_memprotmd_headgroup_collar(
             }
             masks[i] |= span_tm;
         }
-        // Walk outward C-terminally up to `collar` residues; stop at core/NAG/sorting/unobserved.
-        for step in 0..collar {
+        // Walk outward C-terminally up to `c_cap` residues; stop at core/NAG/sorting/unobserved.
+        for step in 0..c_cap {
             let i = e0 + step;
             if i >= len || !can_widen(i, masks[i]) {
                 break;

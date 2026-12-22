@@ -3779,6 +3779,100 @@ fn test_gold_memprotmd_beta_and_unoriented_headgroup_collar() {
 }
 
 #[test]
+fn test_gold_memprotmd_headgroup_collar_preserves_short_inter_tm_loop_separators() {
+    use pvault_topo_train::crf_labels::{
+        CrfMaskBuildSpec, SilverSlabNonTmPolicy, Span1Based, build_crf_label_masks,
+        verify_label_mask_satisfiable_with_min_tm_duration,
+    };
+
+    // 1. Unoriented AlphaTM with short 5-aa and 10-aa observed inter-TM loops (including 7-aa
+    // cores matching A0A0A0WEU2) under `MEMPROTMD_ALPHA_COLLAR` (±5 aa) and min_d = 10.
+    let obs_a = vec![true; 120];
+    let alpha_spans = [
+        Span1Based {
+            start_1based: 20,
+            end_1based: 26, // 7-aa core; outer N-collar=5, inner C-collar=2 -> 14 aa (>=10)
+        },
+        Span1Based {
+            start_1based: 32, // 5-aa gap (pos 27..31 -> idx 26..31)
+            end_1based: 38,   // 7-aa core; inner N-collar=2, inner C-collar=4 -> 13 aa (>=10)
+        },
+        Span1Based {
+            start_1based: 49, // 10-aa gap (pos 39..48 -> idx 38..48)
+            end_1based: 61,
+        },
+    ];
+    let alpha = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 120,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Euk,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &alpha_spans,
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: Some(&obs_a),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::MEMPROTMD_ALPHA_COLLAR,
+        protected_loop_positions_1based: &[],
+        min_tm_duration_aa: 10,
+    })
+    .expect("short-loop unoriented GoldMemProtMd AlphaTM must remain D=10 satisfiable");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &alpha.label_masks,
+        10
+    ));
+    let is_strict_alpha_loop =
+        |m: u16| (m & crf_state::ALPHA_TM_MASK) == 0 && (m & crf_state::ALPHA_LOOP_MASK) != 0;
+    // 5-aa gap (idx 26..31): c_cap=2 (idx 26,27), midpoint idx 28 strictly loop, n_cap=2 (idx 29,30).
+    assert_eq!(alpha.label_masks[27], crf_state::ALPHA_WILDCARD_MASK);
+    assert!(is_strict_alpha_loop(alpha.label_masks[28]));
+    assert_eq!(alpha.label_masks[29], crf_state::ALPHA_WILDCARD_MASK);
+    // 10-aa gap (idx 38..48): c_cap=4 (38..42), midpoints idx 42,43 strictly loop, n_cap=4 (44..48).
+    assert!(is_strict_alpha_loop(alpha.label_masks[42]));
+    assert!(is_strict_alpha_loop(alpha.label_masks[43]));
+
+    // 2. Unoriented BetaOMP with short 3-aa and 5-aa observed periplasmic turns under ±3 aa collar.
+    let obs_b = vec![true; 80];
+    let beta_spans = [
+        Span1Based {
+            start_1based: 15,
+            end_1based: 20,
+        },
+        Span1Based {
+            start_1based: 24, // 3-aa turn (idx 20..23): c_cap=1, mid idx 21 strict loop, n_cap=1
+            end_1based: 29,
+        },
+        Span1Based {
+            start_1based: 35, // 5-aa turn (idx 29..34): c_cap=2, mid idx 31 strict loop, n_cap=2
+            end_1based: 40,
+        },
+    ];
+    let beta = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 80,
+        primary_class: TopoProteinClass::BetaOmp,
+        coarse_tax: CoarseTaxonomy::Bac,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &beta_spans,
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: Some(&obs_b),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::MEMPROTMD_BETA_COLLAR,
+        protected_loop_positions_1based: &[],
+        min_tm_duration_aa: 10,
+    })
+    .expect("short-turn unoriented GoldMemProtMd BetaOMP must be satisfiable");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &beta.label_masks,
+        10
+    ));
+    let is_strict_omp_loop =
+        |m: u16| (m & crf_state::BETA_OMP_MASK) == 0 && (m & crf_state::OMP_LOOP_MASK) != 0;
+    assert!(is_strict_omp_loop(beta.label_masks[21]));
+    assert!(is_strict_omp_loop(beta.label_masks[31]));
+}
+
+#[test]
 fn test_hoisted_pass1_profile_long_query_uses_i32_simd_parity() {
     use pvault_topo_train::quarantine_homolog::{
         HoistedPairwiseQuery, LocalHomologIndex, LocalHomologScratch, PairwiseSwDbStats,
