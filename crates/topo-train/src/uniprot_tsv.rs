@@ -2,6 +2,7 @@
 //! coordinate safety, strict `ECO` evidence tiering, lipobox/Tat motif verification, and pure
 //! `ECO:0000269` `Globular` negative filtering (`pvault_topo_train::uniprot_tsv`).
 
+use crate::types::EvidenceAdmissionPolicy;
 use anyhow::{Context, Result, bail};
 use pvault_core::types::Residue;
 use std::collections::HashMap;
@@ -9,19 +10,44 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-/// Evidence tier of a single parsed Swiss-Prot `FT` annotation.
+/// Evidence tier of a single parsed `UniProtKB` `FT` annotation (`INV-TOPO-V4-CLEAN-LABELS-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FtEvidenceTier {
     /// Contains `ECO:0000269` experimental published evidence.
     Gold269 = 0,
-    /// Non-rule curated/similarity/PDB/legacy evidence (zero `ECO:0000255`/`256`/`259`-only).
-    NonRule = 1,
+    /// Contains `ECO:0000305` curator inference from experimental evidence.
+    Curated305 = 1,
+    /// Non-rule similarity, legacy unannotated (`NO_ECO`), or combinatorial (`250`/`303`/`312`/`7744`).
+    SimilarityOrLegacy = 2,
     /// Exclusively automatic rule evidence (`ECO:0000255`, `ECO:0000256`, or `ECO:0000259`).
-    RuleOnly = 2,
+    RuleOnly = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<FtEvidenceTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<FtEvidenceTier>>() == 1);
+
+impl FtEvidenceTier {
+    /// Returns `true` iff this FT evidence tier is directly admitted (without motif/MemProtMD
+    /// rescue) under `policy`.
+    #[inline]
+    #[must_use]
+    pub const fn is_admitted_under(self, policy: EvidenceAdmissionPolicy) -> bool {
+        match policy {
+            EvidenceAdmissionPolicy::StrictV4 => {
+                matches!(self, Self::Gold269 | Self::Curated305)
+            }
+            EvidenceAdmissionPolicy::LegacyV2 => !matches!(self, Self::RuleOnly),
+        }
+    }
+
+    /// Returns `true` iff this tier is strictly experimental `Gold269` or curator-inferred `Curated305`.
+    #[inline]
+    #[must_use]
+    pub const fn is_strict_v4(self) -> bool {
+        matches!(self, Self::Gold269 | Self::Curated305)
+    }
+}
 
 /// Parsed signal-peptide kind from `FT SIGNAL`.
 #[repr(u8)]
@@ -116,13 +142,38 @@ pub struct ParsedLipidCysFt {
     pub evidence: FtEvidenceTier,
 }
 
-/// Normalized Swiss-Prot candidate row parsed from `sprot_sorting_tm.tsv`.
+/// Closed 1-byte `UniProtKB` curation status (`Swiss-Prot` reviewed vs. `TrEMBL` unreviewed).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UniProtEntryStatus {
+    Reviewed = 1,
+    Unreviewed = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<UniProtEntryStatus>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<UniProtEntryStatus>>() == 1);
+
+impl UniProtEntryStatus {
+    /// Returns `true` iff this entry is manually reviewed in Swiss-Prot.
+    #[inline]
+    #[must_use]
+    pub const fn is_reviewed(self) -> bool {
+        matches!(self, Self::Reviewed)
+    }
+}
+
+/// Normalized `UniProtKB` candidate row parsed from `sprot_sorting_tm.tsv` or supplemental TSVs.
 #[derive(Clone, Debug)]
 pub struct SortingTmCandidate {
     pub accession: String,
     pub entry_name: String,
     pub tax_id: u32,
     pub tsv_length: Option<u16>,
+    /// Swiss-Prot reviewed vs. `TrEMBL` unreviewed curation status.
+    pub review_status: UniProtEntryStatus,
+    /// Optional inline amino acid sequence from `Sequence` column (fallback when unmapped in vaults
+    /// AND `SeqHash64`-checked against vault sequences when both exist).
+    pub inline_sequence: Option<String>,
     pub signals: Vec<ParsedSignalFt>,
     pub transits: Vec<ParsedTransitFt>,
     pub transmems: Vec<ParsedTransmemFt>,
@@ -144,6 +195,10 @@ pub struct SolubleCandidate {
     pub entry_name: String,
     pub tax_id: u32,
     pub tsv_length: Option<u16>,
+    pub review_status: UniProtEntryStatus,
+    pub inline_sequence: Option<String>,
+    /// True iff tagged as a hydrophobic-domain (`Walker-A`/`Rossmann`/`Kinase`/`ZnF`/`HTH`) hard negative.
+    pub is_hard_negative_domain: bool,
 }
 
 /// Summary counters produced while streaming Swiss-Prot candidate TSVs.
@@ -203,6 +258,7 @@ fn strip_isoform_suffix(acc: &str) -> &str {
 pub fn classify_ft_evidence(body: &str) -> FtEvidenceTier {
     let mut saw_any = false;
     let mut saw_gold = false;
+    let mut saw_305 = false;
     let mut saw_non_rule = false;
     let bytes = body.as_bytes();
     let mut i = 0usize;
@@ -212,6 +268,8 @@ pub fn classify_ft_evidence(body: &str) -> FtEvidenceTier {
             let code = &bytes[i + 4..i + 11];
             if code == b"0000269" {
                 saw_gold = true;
+            } else if code == b"0000305" {
+                saw_305 = true;
             } else if code != b"0000255" && code != b"0000256" && code != b"0000259" {
                 saw_non_rule = true;
             }
@@ -222,9 +280,11 @@ pub fn classify_ft_evidence(body: &str) -> FtEvidenceTier {
     }
     if saw_gold {
         FtEvidenceTier::Gold269
+    } else if saw_305 {
+        FtEvidenceTier::Curated305
     } else if saw_non_rule || !saw_any {
-        // Legacy reviewed Swiss-Prot annotations lacking `/evidence=` are non-rule curated.
-        FtEvidenceTier::NonRule
+        // Similarity (`ECO:0000250`), combinatorial (`7744`), or legacy unannotated (`NO_ECO`).
+        FtEvidenceTier::SimilarityOrLegacy
     } else {
         FtEvidenceTier::RuleOnly
     }
@@ -594,6 +654,28 @@ fn col_str<'a>(cols: &[&'a str], map: &HashMap<String, usize>, name: &str) -> &'
         .trim()
 }
 
+fn parse_review_status_col(cols: &[&str], map: &HashMap<String, usize>) -> UniProtEntryStatus {
+    let raw = col_str(cols, map, "reviewed");
+    if raw.is_empty() {
+        // Legacy Swiss-Prot-only TSVs omit the `Reviewed` column; when present, gate strictly.
+        return if map.contains_key("reviewed") {
+            UniProtEntryStatus::Unreviewed
+        } else {
+            UniProtEntryStatus::Reviewed
+        };
+    }
+    if raw.eq_ignore_ascii_case("reviewed") || raw.eq_ignore_ascii_case("true") || raw == "1" {
+        UniProtEntryStatus::Reviewed
+    } else {
+        UniProtEntryStatus::Unreviewed
+    }
+}
+
+fn parse_inline_sequence_col(cols: &[&str], map: &HashMap<String, usize>) -> Option<String> {
+    let raw = col_str(cols, map, "sequence");
+    (!raw.is_empty()).then(|| raw.to_owned())
+}
+
 /// Streams `sprot_sorting_tm.tsv` into structured [`SortingTmCandidate`] records.
 pub fn parse_sorting_tm_tsv(
     path: &Path,
@@ -635,6 +717,8 @@ pub fn parse_sorting_tm_tsv(
             .parse::<u32>()
             .unwrap_or(0);
         let tsv_length = col_str(&cols, &col_map, "length").parse::<u16>().ok();
+        let review_status = parse_review_status_col(&cols, &col_map);
+        let inline_sequence = parse_inline_sequence_col(&cols, &col_map);
         let kw_lower = col_str(&cols, &col_map, "keywords").to_ascii_lowercase();
         let cc_lower = col_str(&cols, &col_map, "subcellular location [cc]").to_ascii_lowercase();
         let has_lipoprotein_kw = kw_lower.contains("lipoprotein");
@@ -675,6 +759,8 @@ pub fn parse_sorting_tm_tsv(
             entry_name,
             tax_id,
             tsv_length,
+            review_status,
+            inline_sequence,
             signals,
             transits,
             transmems,
@@ -733,6 +819,10 @@ pub fn parse_soluble_pe1_tsv(
             line.clear();
             continue;
         }
+        let hard_neg_col = col_str(&cols, &col_map, "hard_negative_clan");
+        let is_hard_negative_domain = !hard_neg_col.is_empty()
+            && !hard_neg_col.eq_ignore_ascii_case("none")
+            && !hard_neg_col.eq_ignore_ascii_case("false");
         out.push(SolubleCandidate {
             accession: normalize_accession_stem(entry),
             entry_name: col_str(&cols, &col_map, "entry name").to_owned(),
@@ -740,6 +830,9 @@ pub fn parse_soluble_pe1_tsv(
                 .parse::<u32>()
                 .unwrap_or(0),
             tsv_length: col_str(&cols, &col_map, "length").parse::<u16>().ok(),
+            review_status: parse_review_status_col(&cols, &col_map),
+            inline_sequence: parse_inline_sequence_col(&cols, &col_map),
+            is_hard_negative_domain,
         });
         line.clear();
     }

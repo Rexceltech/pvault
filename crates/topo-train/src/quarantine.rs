@@ -75,6 +75,8 @@ pub struct QuarantineSummary {
     pub dropped_by_sprot_cluster: usize,
     #[serde(default)]
     pub dropped_by_local_homolog_30pct: usize,
+    #[serde(default)]
+    pub dropped_by_exhaustive_sw: usize,
     pub post_build_verification: QuarantineOverlapReceipt,
 }
 
@@ -279,10 +281,24 @@ impl QuarantineIndex {
     }
 
     /// Checks Axis 5 (`>= 30%` local sequence identity over `>= 40 aa` OR `>= 30%` over N-terminal
-    /// `70 aa`) against all indexed quarantined oracle sequences using reusable per-thread scratch.
+    /// `70 aa`) via the fast non-SEG seeded index using reusable per-thread scratch.
     #[must_use]
     pub fn check_local_homolog(&self, seq: &[Residue], scratch: &mut LocalHomologScratch) -> bool {
         self.find_local_homolog_match(seq, scratch).is_some()
+    }
+
+    /// Checks Axis 5 exhaustively via hoisted SIMD Pass-1 SW against EVERY indexed oracle sequence
+    /// (zero seeding, zero SEG-20, 21-letter `aa_u8` alphabet parity; `INV-TOPO-V4-NONSEG-QUARANTINE-3`).
+    #[must_use]
+    pub fn check_local_homolog_exhaustive(
+        &self,
+        seq: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> bool {
+        self.homolog_index
+            .as_ref()
+            .and_then(|idx| idx.find_oracle_match_exhaustive(seq, scratch))
+            .is_some()
     }
 
     /// Returns the first Axis-5 oracle match detail for `seq`, if any.

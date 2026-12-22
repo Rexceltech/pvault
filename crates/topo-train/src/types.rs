@@ -1,6 +1,7 @@
 //! Closed domain ADTs, 13-state graph-disjoint CRF transition constants, and 64-byte-aligned
-//! `PVTSHD01` / `PVTSHD02` binary shard structs (`pvault_topo_train::types`).
+//! `PVTSHD01` / `PVTSHD02` / `PVTSHD03` binary shard structs (`pvault_topo_train::types`).
 
+use pvault_core::types::State3Di;
 use serde::{Deserialize, Serialize};
 
 /// 8-byte magic header identifying a legacy `PVTSHD01` binary topology training shard (6 3D channels).
@@ -13,10 +14,10 @@ pub const PVTSHD_V1_VERSION: u32 = 1;
 /// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`).
 pub const STRUCT_3D_CHANNELS_V1: usize = 6;
 
-/// 8-byte magic header identifying a `PVTSHD02` binary topology training shard (10 3D channels).
+/// 8-byte magic header identifying a legacy `PVTSHD02` binary topology training shard (10 3D channels).
 pub const PVTSHD_V2_MAGIC: [u8; 8] = *b"PVTSHD02";
 
-/// Format version for `PVTSHD02` binary shards.
+/// Format version for legacy `PVTSHD02` binary shards.
 pub const PVTSHD_V2_VERSION: u32 = 2;
 
 /// Number of per-residue 3D structure feature channels in `PVTSHD02`
@@ -24,25 +25,36 @@ pub const PVTSHD_V2_VERSION: u32 = 2;
 ///   slab_z_abs_norm, slab_z_signed_norm, slab_alpha_conf, slab_beta_conf`).
 pub const STRUCT_3D_CHANNELS_V2: usize = 10;
 
-/// Current default magic header (`PVTSHD02`).
-pub const PVTSHD_MAGIC: [u8; 8] = PVTSHD_V2_MAGIC;
+/// 8-byte magic header identifying a `PVTSHD03` (`RM-194` v4) commercial-clean topology training
+/// shard (`6` non-slab 3D channels, `lineage_tax6`, `GoldMemProtMd`, `state_3di_plus1`).
+pub const PVTSHD_V3_MAGIC: [u8; 8] = *b"PVTSHD03";
 
-/// Current default binary shard format version (`2`).
-pub const PVTSHD_VERSION: u32 = PVTSHD_V2_VERSION;
+/// Format version for `PVTSHD03` binary shards.
+pub const PVTSHD_V3_VERSION: u32 = 3;
+
+/// Number of per-residue 3D structure feature channels in `PVTSHD03`
+/// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`; slab `ch 6..9` retired).
+pub const STRUCT_3D_CHANNELS_V3: usize = 6;
+
+/// Current default magic header (`PVTSHD03`).
+pub const PVTSHD_MAGIC: [u8; 8] = PVTSHD_V3_MAGIC;
+
+/// Current default binary shard format version (`3`).
+pub const PVTSHD_VERSION: u32 = PVTSHD_V3_VERSION;
 
 /// Mandatory cache-line section alignment (`64` bytes) for zero-copy `mmap` & `np.frombuffer`.
 pub const PVTSHD_SECTION_ALIGN: usize = 64;
 
-/// Fixed number of 64B-aligned sections inside every `PVTSHD01` / `PVTSHD02` shard.
+/// Fixed number of 64B-aligned sections inside every `PVTSHD01` / `PVTSHD02` / `PVTSHD03` shard.
 pub const PVTSHD_NUM_SECTIONS: usize = 8;
 
 /// Number of per-residue MSA profile channels (`20 AA freqs + gap_frac + norm_entropy`).
 pub const MSA_PROFILE_CHANNELS: usize = 22;
 
-/// Default number of per-residue 3D structure feature channels (`PVTSHD02` = `10`).
-pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V2;
+/// Default number of per-residue 3D structure feature channels (`PVTSHD03` = `6`).
+pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V3;
 
-/// Closed 1-byte discriminator for supported `PVTSHD` binary shard versions (`PVTSHD01` / `PVTSHD02`).
+/// Closed 1-byte discriminator for supported `PVTSHD` binary shard versions (`V1` / `V2` / `V3`).
 #[repr(u8)]
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -50,9 +62,11 @@ pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V2;
 pub enum PvtshdFormatVersion {
     /// Legacy `PVTSHD01` (`version = 1`, `struct3d_channels = 6`).
     V1 = 1,
-    /// Current `PVTSHD02` (`version = 2`, `struct3d_channels = 10`, with 4 `RM-177` slab channels).
-    #[default]
+    /// Legacy `PVTSHD02` (`version = 2`, `struct3d_channels = 10`, with 4 `RM-177` slab channels).
     V2 = 2,
+    /// Current `PVTSHD03` (`version = 3`, `struct3d_channels = 6`, `lineage_tax6`, `state_3di_plus1`).
+    #[default]
+    V3 = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<PvtshdFormatVersion>() == 1);
@@ -66,6 +80,7 @@ impl PvtshdFormatVersion {
         match self {
             Self::V1 => PVTSHD_V1_MAGIC,
             Self::V2 => PVTSHD_V2_MAGIC,
+            Self::V3 => PVTSHD_V3_MAGIC,
         }
     }
 
@@ -76,6 +91,7 @@ impl PvtshdFormatVersion {
         match self {
             Self::V1 => "PVTSHD01",
             Self::V2 => "PVTSHD02",
+            Self::V3 => "PVTSHD03",
         }
     }
 
@@ -86,16 +102,18 @@ impl PvtshdFormatVersion {
         match self {
             Self::V1 => PVTSHD_V1_VERSION,
             Self::V2 => PVTSHD_V2_VERSION,
+            Self::V3 => PVTSHD_V3_VERSION,
         }
     }
 
-    /// Canonical per-residue `struct_3d_f32` channel count (`6` for V1, `10` for V2).
+    /// Canonical per-residue `struct_3d_f32` channel count (`6` for V1/V3, `10` for V2).
     #[inline]
     #[must_use]
     pub const fn struct3d_channels(self) -> usize {
         match self {
             Self::V1 => STRUCT_3D_CHANNELS_V1,
             Self::V2 => STRUCT_3D_CHANNELS_V2,
+            Self::V3 => STRUCT_3D_CHANNELS_V3,
         }
     }
 
@@ -110,6 +128,7 @@ impl PvtshdFormatVersion {
         match (magic, version, struct3d_channels) {
             (PVTSHD_V1_MAGIC, PVTSHD_V1_VERSION, 6) => Some(Self::V1),
             (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION, 10) => Some(Self::V2),
+            (PVTSHD_V3_MAGIC, PVTSHD_V3_VERSION, 6) => Some(Self::V3),
             _ => None,
         }
     }
@@ -226,20 +245,22 @@ impl TopoProteinClass {
     }
 }
 
-/// Closed 1-byte provenance tier for supervision labels (`0..=4`).
+/// Closed 1-byte provenance tier for supervision labels (`0..=5`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LabelSourceTier {
-    /// Strict Swiss-Prot `ECO:0000269` experimental annotation (incl. `PE=1` pure `Globular`).
+    /// Strict Swiss-Prot / `UniProtKB` `ECO:0000269` experimental annotation (incl. `PE=1` pure `Globular`).
     Gold269 = 0,
-    /// Non-rule Swiss-Prot (`305`/`250`/`303`/`312`/`7744` or legacy reviewed; zero rule-only).
+    /// Curated non-rule `UniProtKB` (`ECO:0000305` strictly under `StrictV4`; legacy non-rule under `LegacyV2`).
     SilverNonRule = 1,
-    /// Deterministic `RM-177` 3D membrane-slab supervision over `CC0-1.0` `PDB100` / `CC-BY-4.0` `AFDB`.
+    /// Deterministic `RM-177` 3D membrane-slab supervision (`0` records under `PVTSHD03` / `StrictV4`).
     SilverSlab3d = 2,
-    /// Prokaryotic `Sec/SPII` augmented via exact `+1 Cys` `[LVI][ASTVI][GAS]|C` lipobox verification.
+    /// Reviewed prokaryotic `Sec/SPII` augmented via exact `+1 Cys` `[LVI][ASTVI][GAS]|C` lipobox verification.
     SilverLipoboxMotif = 3,
-    /// Prokaryotic `Tat` augmented via Swiss-Prot `Tat-type signal` + conserved `RR` motif.
+    /// Reviewed prokaryotic `Tat` augmented via Swiss-Prot `Tat-type signal` + conserved `RR` motif.
     SilverTatSprot = 4,
+    /// Commercial-clean `MemProtMD` (`CC-BY-4.0`) Martini MD lipid-bilayer experimental PDB spans.
+    GoldMemProtMd = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<LabelSourceTier>() == 1);
@@ -247,7 +268,7 @@ const _: () = assert!(core::mem::size_of::<Option<LabelSourceTier>>() == 1);
 
 impl LabelSourceTier {
     /// Total number of label provenance tiers.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     /// All tiers in canonical discriminant order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -256,6 +277,7 @@ impl LabelSourceTier {
         Self::SilverSlab3d,
         Self::SilverLipoboxMotif,
         Self::SilverTatSprot,
+        Self::GoldMemProtMd,
     ];
 
     /// Canonical string name for `manifest.json`.
@@ -268,6 +290,7 @@ impl LabelSourceTier {
             Self::SilverSlab3d => "SilverSlab3d",
             Self::SilverLipoboxMotif => "SilverLipoboxMotif",
             Self::SilverTatSprot => "SilverTatSprot",
+            Self::GoldMemProtMd => "GoldMemProtMd",
         }
     }
 
@@ -281,10 +304,148 @@ impl LabelSourceTier {
             2 => Some(Self::SilverSlab3d),
             3 => Some(Self::SilverLipoboxMotif),
             4 => Some(Self::SilverTatSprot),
+            5 => Some(Self::GoldMemProtMd),
             _ => None,
         }
     }
 }
+
+/// Closed 1-byte biological `tax.pvtax` lineage bucket (`0..=5`, `INV-TOPO-V4-LUPI-TAX6-6`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum LineageTax6 {
+    #[default]
+    Unknown = 0,
+    EukNonPlastid = 1,
+    EukPlastid = 2,
+    BacGramNeg = 3,
+    BacGramPos = 4,
+    Arc = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<LineageTax6>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<LineageTax6>>() == 1);
+
+impl LineageTax6 {
+    /// Total number of biological lineage buckets.
+    pub const COUNT: usize = 6;
+
+    /// All 6 lineage buckets in canonical discriminant order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Unknown,
+        Self::EukNonPlastid,
+        Self::EukPlastid,
+        Self::BacGramNeg,
+        Self::BacGramPos,
+        Self::Arc,
+    ];
+
+    /// Canonical string name persisted in `manifest.json`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::EukNonPlastid => "Euk_NonPlastid",
+            Self::EukPlastid => "Euk_Plastid",
+            Self::BacGramNeg => "Bac_GramNeg",
+            Self::BacGramPos => "Bac_GramPos",
+            Self::Arc => "Arc",
+        }
+    }
+
+    /// Decodes a raw discriminant byte into [`Self`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::EukNonPlastid),
+            2 => Some(Self::EukPlastid),
+            3 => Some(Self::BacGramNeg),
+            4 => Some(Self::BacGramPos),
+            5 => Some(Self::Arc),
+            _ => None,
+        }
+    }
+
+    /// Returns the coarse 4-bucket superkingdom corresponding to this 6-bucket lineage.
+    #[inline]
+    #[must_use]
+    pub const fn coarse_taxonomy(self) -> CoarseTaxonomy {
+        match self {
+            Self::Unknown => CoarseTaxonomy::Unknown,
+            Self::EukNonPlastid | Self::EukPlastid => CoarseTaxonomy::Euk,
+            Self::BacGramNeg | Self::BacGramPos => CoarseTaxonomy::Bac,
+            Self::Arc => CoarseTaxonomy::Arc,
+        }
+    }
+}
+
+/// Closed commercial-permissive SPDX allowlist (`INV-DATA-LICENSE-ALLOWLIST-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CommercialSpdxLicense {
+    CcBy40 = 1,
+    Cc010 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<CommercialSpdxLicense>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CommercialSpdxLicense>>() == 1);
+
+impl CommercialSpdxLicense {
+    /// Fail-closed parser admitting strictly commercial-clean `CC-BY-4.0` and `CC0-1.0`.
+    #[inline]
+    #[must_use]
+    pub fn parse_allowlisted(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CC-BY-4.0" => Some(Self::CcBy40),
+            "CC0-1.0" => Some(Self::Cc010),
+            _ => None,
+        }
+    }
+
+    /// Canonical SPDX identifier string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CcBy40 => "CC-BY-4.0",
+            Self::Cc010 => "CC0-1.0",
+        }
+    }
+}
+
+/// Closed policy controlling `UniProtKB` evidence-tier admission (`INV-TOPO-V4-CLEAN-LABELS-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvidenceAdmissionPolicy {
+    /// Strict `RM-194` v4: admits ONLY `ECO:0000269` (`Gold269`) and `ECO:0000305`
+    /// (`SilverNonRule`), plus `GoldMemProtMd` and reviewed `SilverLipoboxMotif`/`SilverTatSprot`.
+    #[default]
+    StrictV4 = 1,
+    /// Legacy v1/v2 admission (permits `SimilarityOrLegacy` `ECO:0000250`/unannotated `SilverNonRule`).
+    LegacyV2 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<EvidenceAdmissionPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<EvidenceAdmissionPolicy>>() == 1);
+
+/// Closed policy controlling `RM-177` 3D membrane-slab (`SilverSlab3d`) label admission.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SilverSlabPolicy {
+    /// Strictly disabled for BOTH `AFDB` and `PDB100` (`SilverSlab3d == 0` under `PVTSHD03`).
+    #[default]
+    Disabled = 1,
+    /// Legacy `V1`/`V2` `RM-177` 3D membrane-slab admission.
+    EnabledLegacy = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<SilverSlabPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SilverSlabPolicy>>() == 1);
 
 /// Closed 1-byte coarse evolutionary superkingdom (`0..=3`), resolved via `tax.pvtax`.
 #[repr(u8)]
@@ -402,9 +563,11 @@ pub mod presence_flags {
     /// Set iff `cleavage_pos > 0` AND exact cleavage originates from `FtEvidenceTier::Gold269`
     /// (`ECO:0000269`) experimental evidence.
     pub const HAS_GOLD269_CLEAVAGE: u16 = 1 << 14;
+    /// Set iff transmembrane spans originate from commercial-clean `MemProtMD` (`CC-BY-4.0`).
+    pub const HAS_MEMPROTMD_LABEL: u16 = 1 << 15;
 
     /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
-    pub const ALL_BITS: [(u8, &str); 15] = [
+    pub const ALL_BITS: [(u8, &str); 16] = [
         (0, "HAS_SEC_SPI"),
         (1, "HAS_SEC_SPII"),
         (2, "HAS_TAT"),
@@ -420,15 +583,73 @@ pub mod presence_flags {
         (12, "HAS_AFDB_SLAB_LABEL"),
         (13, "HAS_INTRAMEM"),
         (14, "HAS_GOLD269_CLEAVAGE"),
+        (15, "HAS_MEMPROTMD_LABEL"),
     ];
 }
 
-/// Per-column availability flag bits stored in Section 5 (`col_flags_u8`).
+/// Per-column availability flag bits & `State3Di-v2` target packing stored in Section 5 (`col_flags_u8`).
 pub mod col_flags {
-    /// Set iff `|E(c)| >= 2` positively weighted rows contribute to column `c` (`INV-TOPO-MSA-PARITY-1`).
+    use super::State3Di;
+
+    /// Bit 0: set iff `|E(c)| >= 2` positively weighted rows contribute to column `c` (`INV-TOPO-MSA-PARITY-1`).
     pub const HAS_MSA_COL: u8 = 1 << 0;
-    /// Set iff full-length AFDB 3D features populate column `c` (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
+    /// Bit 1: set iff full-length AFDB 3D features populate column `c` (`INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
     pub const HAS_3D_COL: u8 = 1 << 1;
+    /// Bit shift for `state_3di_plus1` in `PVTSHD03` (`bits 2..=6`, 5-bit field `0..=20`).
+    pub const STATE_3DI_SHIFT: u8 = 2;
+    /// 5-bit mask for `state_3di_plus1` after shifting right by [`STATE_3DI_SHIFT`].
+    pub const STATE_3DI_VALUE_MASK: u8 = 0x1F;
+    /// Maximum legal `state_3di_plus1` value (`20` = `State3Di::S19`; `0` = absent/unknown).
+    pub const MAX_STATE_3DI_PLUS1: u8 = 20;
+    /// Bit 7: reserved `0` in `PVTSHD03` (fail-closed if set).
+    pub const RESERVED_BIT7_MASK: u8 = 1 << 7;
+
+    /// Packs `(has_msa, has_3d, state_3di)` into one `PVTSHD03` `col_flags_u8` byte.
+    /// Encodes `state_3di_plus1 = 0` whenever `!has_3d` or `state_3di == State3Di::Unknown`,
+    /// and `1..=20` for `State3Di::S0..=S19`.
+    #[inline]
+    #[must_use]
+    pub const fn pack_v3(has_msa: bool, has_3d: bool, state_3di: Option<State3Di>) -> u8 {
+        let mut f = 0u8;
+        if has_msa {
+            f |= HAS_MSA_COL;
+        }
+        if has_3d {
+            f |= HAS_3D_COL;
+            if let Some(s) = state_3di {
+                let raw = s.as_u8();
+                if raw < 20 {
+                    f |= (raw + 1) << STATE_3DI_SHIFT;
+                }
+            }
+        }
+        f
+    }
+
+    /// Extracts `state_3di_plus1` (`0..=31`) from a `col_flags_u8` byte.
+    #[inline]
+    #[must_use]
+    pub const fn unpack_state_3di_plus1(flag: u8) -> u8 {
+        (flag >> STATE_3DI_SHIFT) & STATE_3DI_VALUE_MASK
+    }
+
+    /// Validates a `PVTSHD03` `col_flags_u8` byte fail-closed: bit 7 MUST be `0`,
+    /// `state_3di_plus1` MUST be `<= 20`, and non-zero `state_3di_plus1` requires `HAS_3D_COL`.
+    #[inline]
+    #[must_use]
+    pub const fn is_valid_v3(flag: u8) -> bool {
+        if (flag & RESERVED_BIT7_MASK) != 0 {
+            return false;
+        }
+        let s3di = unpack_state_3di_plus1(flag);
+        if s3di > MAX_STATE_3DI_PLUS1 {
+            return false;
+        }
+        if s3di != 0 && (flag & HAS_3D_COL) == 0 {
+            return false;
+        }
+        true
+    }
 }
 
 /// Canonical 13-state graph-disjoint Linear-Chain CRF state space & transition grammar
@@ -646,8 +867,10 @@ pub struct RawTopoRecord {
     pub slab_source: u8,
     /// Discriminant of [`ClusterSourceKind`].
     pub cluster_source: u8,
-    /// Zeroed reserved padding.
-    pub reserved: [u8; 9],
+    /// Discriminant of [`LineageTax6`] (`0..=5`; offset `55`, formerly `reserved[0]`).
+    pub lineage_tax6: u8,
+    /// Zeroed reserved padding (offsets `56..64`; MUST be all zero in `PVTSHD03`).
+    pub reserved: [u8; 8],
 }
 
 const _: () = assert!(core::mem::size_of::<RawTopoRecord>() == 64);
@@ -670,7 +893,8 @@ const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cv_fold) == 51);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, afdb_mean_plddt) == 52);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_source) == 53);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cluster_source) == 54);
-const _: () = assert!(core::mem::offset_of!(RawTopoRecord, reserved) == 55);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, lineage_tax6) == 55);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, reserved) == 56);
 
 /// Canonical cluster key used for `<30%`-ID cross-validation grouping (`INV-TOPO-CLUSTER-CV-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
