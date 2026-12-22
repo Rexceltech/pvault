@@ -512,7 +512,11 @@ def train_candidate(
             val_fold=cfg.val_fold,
             recompute_transitive_folds=recompute_transitive_folds,
         )
-        train_refs, train_filter_stats = filter_train_refs(raw_train_refs, cfg.train_filter)
+        train_refs, train_filter_stats = filter_train_refs(
+            raw_train_refs,
+            cfg.train_filter,
+            min_sorting_cleavage_for_latent23=cfg.use_latent_cs_crf,
+        )
         in_channels, effective_s3d, *_ = cfg.feature_config.resolve_for_shard_channels(
             corpus.struct3d_channels, format_version=corpus.format_version
         )

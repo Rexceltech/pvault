@@ -224,6 +224,7 @@ class TrainFilterStatsDict(TypedDict):
     kept_train_proteins: int
     dropped_total: int
     dropped_alpha_slab_score: int
+    dropped_short_sorting_fragments: int
     dropped_by_tier: dict[str, int]
     surviving_by_class: dict[str, int]
 
@@ -600,13 +601,25 @@ class ProteinIndexRef:
     lineage_tax6: int = 0
 
 
+_LATENT23_MIN_CLEAVAGE_BY_CLASS: dict[int, int] = {
+    int(TopoProteinClass.SEC_SPI): 4,
+    int(TopoProteinClass.SEC_SPII): 3,
+    int(TopoProteinClass.TAT): 4,
+    int(TopoProteinClass.MTP): 2,
+    int(TopoProteinClass.CTP): 2,
+}
+
+
 def filter_train_refs(
     train_refs: list[ProteinIndexRef],
     cfg: TrainFilterConfig,
+    *,
+    min_sorting_cleavage_for_latent23: bool = False,
 ) -> tuple[list[ProteinIndexRef], TrainFilterStatsDict]:
     """Filters training-split refs only; NEVER invoke on validation Fold-0 refs."""
     excluded_tier_ints = {int(t) for t in cfg.excluded_tiers}
     dropped_alpha_slab_score = 0
+    dropped_short_sorting_fragments = 0
     dropped_by_tier: dict[str, int] = {t.display_name: 0 for t in sorted(cfg.excluded_tiers)}
     kept: list[ProteinIndexRef] = []
 
@@ -622,6 +635,15 @@ def filter_train_refs(
         ):
             dropped_alpha_slab_score += 1
             continue
+        if min_sorting_cleavage_for_latent23:
+            min_len = _LATENT23_MIN_CLEAVAGE_BY_CLASS.get(ref.primary_class, 0)
+            if (
+                min_len > 0
+                and (ref.presence_flags & int(PresenceFlags.HAS_EXACT_CLEAVAGE)) != 0
+                and 0 < ref.cleavage_pos < min_len
+            ):
+                dropped_short_sorting_fragments += 1
+                continue
         kept.append(ref)
 
     if not kept:
@@ -638,6 +660,7 @@ def filter_train_refs(
         "kept_train_proteins": len(kept),
         "dropped_total": len(train_refs) - len(kept),
         "dropped_alpha_slab_score": dropped_alpha_slab_score,
+        "dropped_short_sorting_fragments": dropped_short_sorting_fragments,
         "dropped_by_tier": dropped_by_tier,
         "surviving_by_class": surviving_by_class,
     }
