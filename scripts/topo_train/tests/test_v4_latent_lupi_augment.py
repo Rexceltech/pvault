@@ -924,5 +924,48 @@ class TestModelsLupiMetricsAndEnsembleV4(unittest.TestCase):
             self.assertEqual(g23.num_states, NUM_LATENT_CRF_STATES)
 
 
+    def test_mature_crop_cleaves_sorting_precursor_and_allows_outside_tag(self) -> None:
+        """Verifies paired uncleaved vs. cleaved mature Sec/SPI cropping + OUTSIDE synthetic tagging."""
+        from topo_train.augment import (
+            RawProteinSample,
+            apply_mature_core_crop,
+            apply_synthetic_nterm_tag,
+        )
+        from topo_train.constants import ALL_SORTING_PRESENCE_FLAGS
+
+        seq_len = 120
+        cleave_pos = 22
+        aa = np.full((seq_len,), 3, dtype=np.uint8)  # E (non-Met)
+        aa[0] = 10  # M
+        masks = np.full((seq_len,), 1 << int(CrfState.OUTSIDE), dtype=np.uint16)
+        masks[:cleave_pos] = np.uint16(1 << int(CrfState.SEC_SPI))
+        flags = np.full((seq_len,), int(ColFlags.HAS_MSA_COL | ColFlags.HAS_3D_COL), dtype=np.uint8)
+        msa = np.zeros((seq_len, 22), dtype=np.float32)
+        s3d = np.zeros((seq_len, 6), dtype=np.float32)
+        sample = RawProteinSample(
+            aa_u8=aa,
+            label_mask_u16=masks,
+            col_flags_u8=flags,
+            msa_f32=msa,
+            s3d_f32=s3d,
+            n_eff=30.0,
+            cleavage_pos=cleave_pos,
+            presence_flags=int(PresenceFlags.HAS_SEC_SPI | PresenceFlags.HAS_EXACT_CLEAVAGE),
+            primary_class=int(TopoProteinClass.SEC_SPI),
+        )
+        rng = np.random.default_rng(7)
+        cleaved = apply_mature_core_crop(sample, rng, min_len=40)
+        self.assertEqual(cleaved.primary_class, int(TopoProteinClass.GLOBULAR))
+        self.assertEqual(cleaved.cleavage_pos, 0)
+        self.assertEqual(cleaved.presence_flags & int(ALL_SORTING_PRESENCE_FLAGS), 0)
+        self.assertFalse(bool(np.any((cleaved.label_mask_u16 & np.uint16(ALL_SORTING_MASK)) != 0)))
+        self.assertTrue(bool(np.all(cleaved.label_mask_u16 == (1 << int(CrfState.OUTSIDE)))))
+
+        tagged = apply_synthetic_nterm_tag(cleaved, rng, tag_seq="MGSSHHHHHHENLYFQG")
+        self.assertEqual(int(tagged.aa_u8.size), int(cleaved.aa_u8.size) + 17)
+        self.assertTrue(bool(np.all(tagged.label_mask_u16[:17] == (1 << int(CrfState.OUTSIDE)))))
+        self.assertTrue(bool(np.all(tagged.col_flags_u8[:17] == 0)))
+
+
 if __name__ == "__main__":
     unittest.main()

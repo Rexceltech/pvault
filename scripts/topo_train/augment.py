@@ -147,7 +147,7 @@ V4_TRAIN_AUGMENT_CONFIG = AugmentConfig(
     p_nterm_msa_mask=0.25,
     nterm_msa_min=5,
     nterm_msa_max=30,
-    p_mature_crop=0.15,
+    p_mature_crop=0.20,
     mature_crop_min_len=40,
     p_synthetic_tag=0.15,
     p_benign_mut_jitter=0.20,
@@ -301,6 +301,52 @@ def apply_nterm_msa_prefix_mask(
     return out_msa, out_conf
 
 
+_SORTING_PRIMARY_CLASSES: tuple[int, ...] = (
+    int(TopoProteinClass.SEC_SPI),
+    int(TopoProteinClass.SEC_SPII),
+    int(TopoProteinClass.TAT),
+    int(TopoProteinClass.MTP),
+    int(TopoProteinClass.CTP),
+)
+_MET_AA_U8 = np.uint8(_AA_CHAR_TO_U8["M"])
+
+
+def _prepend_initiator_met(sample: RawProteinSample) -> RawProteinSample:
+    """Prepends a synthetic initiator Met onto a cleaved mature chain preserving legal loop state."""
+    if sample.aa_u8.size == 0 or int(sample.aa_u8[0]) == int(_MET_AA_U8):
+        return sample
+    inside_bit = 1 << int(CrfState.INSIDE)
+    outside_bit = 1 << int(CrfState.OUTSIDE)
+    first_mask = int(sample.label_mask_u16[0])
+    if (first_mask & inside_bit) != 0:
+        met_mask = np.uint16(inside_bit)
+    elif (first_mask & outside_bit) != 0:
+        met_mask = np.uint16(outside_bit)
+    else:
+        return sample
+    return RawProteinSample(
+        aa_u8=np.concatenate([np.array([_MET_AA_U8], dtype=np.uint8), sample.aa_u8]),
+        label_mask_u16=np.concatenate(
+            [np.array([met_mask], dtype=np.uint16), sample.label_mask_u16]
+        ),
+        col_flags_u8=np.concatenate(
+            [np.zeros((1,), dtype=np.uint8), sample.col_flags_u8]
+        ),
+        msa_f32=np.concatenate(
+            [np.zeros((1, sample.msa_f32.shape[1]), dtype=np.float32), sample.msa_f32],
+            axis=0,
+        ),
+        s3d_f32=np.concatenate(
+            [np.zeros((1, sample.s3d_f32.shape[1]), dtype=np.float32), sample.s3d_f32],
+            axis=0,
+        ),
+        n_eff=sample.n_eff,
+        cleavage_pos=0,
+        presence_flags=sample.presence_flags,
+        primary_class=sample.primary_class,
+    )
+
+
 def apply_mature_core_crop(
     sample: RawProteinSample,
     rng: np.random.Generator,
@@ -310,16 +356,24 @@ def apply_mature_core_crop(
 ) -> RawProteinSample:
     """Randomly crops mature core strictly past all sorting-signal residues while keeping TM spans intact.
 
+    Supports both native Globular/AlphaTM chains and cleaved mature chains derived from exact-cleavage
+    Sec/SPI, Sec/SPII, Tat, mTP, and cTP precursors (paired uncleaved vs. cleaved mature training).
     Enforces start >= max(cleavage_pos, last_sorting_bit_idx + 1) so uncertain-cleavage (1..?)
     sorting peptides and Anti-SP-marginalized prefixes are never sliced into and 0 ALL_SORTING_MASK
     bits remain in the cropped fragment.
     """
     seq_len = int(sample.aa_u8.shape[0])
-    if seq_len < max(80, min_len):
+    if seq_len < max(60, min_len):
         return sample
-    if sample.primary_class not in (
-        int(TopoProteinClass.GLOBULAR),
-        int(TopoProteinClass.ALPHA_TM),
+
+    is_sorting_precursor = sample.primary_class in _SORTING_PRIMARY_CLASSES
+    if (
+        not is_sorting_precursor
+        and sample.primary_class
+        not in (
+            int(TopoProteinClass.GLOBULAR),
+            int(TopoProteinClass.ALPHA_TM),
+        )
     ):
         return sample
 
@@ -328,7 +382,52 @@ def apply_mature_core_crop(
     last_sorting_end = int(sorting_positions[-1]) + 1 if sorting_positions.size > 0 else 0
     min_start = max(sample.cleavage_pos, last_sorting_end)
 
-    if sample.primary_class == int(TopoProteinClass.GLOBULAR):
+    new_primary_class = sample.primary_class
+    prepend_met = False
+
+    if is_sorting_precursor:
+        # Cleaved mature chain training requires an exact biological cleavage coordinate.
+        has_exact_cs = (sample.presence_flags & int(PresenceFlags.HAS_EXACT_CLEAVAGE)) != 0
+        if not has_exact_cs or sample.cleavage_pos <= 0 or min_start > seq_len - min_len:
+            return sample
+        tail_masks = masks[min_start:]
+        # Never slice partial beta-barrel OMPs.
+        if bool(np.any((tail_masks & np.uint16(BETA_OMP_MASK)) != 0)):
+            return sample
+        strict_tm_tail = ((tail_masks & np.uint16(ALPHA_TM_MASK)) != 0) & (
+            (tail_masks & np.uint16(ALPHA_LOOP_MASK)) == 0
+        )
+        if bool(np.any(strict_tm_tail)):
+            tm_idx = np.flatnonzero(strict_tm_tail) + min_start
+            first_tm = int(tm_idx[0])
+            last_tm_end = int(tm_idx[-1]) + 1
+            if (last_tm_end - first_tm) < min_tm_duration_aa:
+                return sample
+            max_start = first_tm - 5
+            min_end = last_tm_end + 5
+            if min_start > max_start or min_end > seq_len:
+                return sample
+            start = min_start if bool(rng.random() < 0.70) else int(rng.integers(min_start, max_start + 1))
+            end_lo = max(min_end, start + min_len)
+            if end_lo > seq_len:
+                return sample
+            end = seq_len if bool(rng.random() < 0.70) else int(rng.integers(end_lo, seq_len + 1))
+            new_primary_class = int(TopoProteinClass.ALPHA_TM)
+        else:
+            max_start = seq_len - min_len
+            if bool(rng.random() < 0.70):
+                # Exact cleaved mature N-terminus (optionally with recombinant initiator Met).
+                start = min_start
+                end = seq_len if bool(rng.random() < 0.70) else int(rng.integers(start + min_len, seq_len + 1))
+                prepend_met = bool(rng.random() < 0.35)
+            else:
+                hi_start = min(max_start, min_start + max(1, (seq_len - min_start) // 2))
+                start = int(rng.integers(min_start, hi_start + 1))
+                end = int(rng.integers(start + min_len, seq_len + 1))
+            new_primary_class = int(TopoProteinClass.GLOBULAR)
+    elif sample.primary_class == int(TopoProteinClass.GLOBULAR):
+        if seq_len < max(80, min_len):
+            return sample
         max_start = seq_len - min_len
         if min_start > max_start:
             return sample
@@ -338,6 +437,8 @@ def apply_mature_core_crop(
         min_end = start + min_len
         end = int(rng.integers(min_end, seq_len + 1))
     else:
+        if seq_len < max(80, min_len):
+            return sample
         # AlphaTM: crop strictly within flanking pure-loop regions, keeping all TM spans + 5 aa collar intact.
         strict_tm = ((masks & np.uint16(ALPHA_TM_MASK)) != 0) & (
             (masks & np.uint16(ALPHA_LOOP_MASK)) == 0
@@ -371,7 +472,7 @@ def apply_mature_core_crop(
         | int(PresenceFlags.HAS_EXACT_CLEAVAGE)
         | int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
     )
-    return RawProteinSample(
+    cropped = RawProteinSample(
         aa_u8=sample.aa_u8[start:end].copy(),
         label_mask_u16=cropped_masks,
         col_flags_u8=sample.col_flags_u8[start:end].copy(),
@@ -380,8 +481,11 @@ def apply_mature_core_crop(
         n_eff=sample.n_eff,
         cleavage_pos=0,
         presence_flags=cleared_flags,
-        primary_class=sample.primary_class,
+        primary_class=new_primary_class,
     )
+    if prepend_met:
+        return _prepend_initiator_met(cropped)
+    return cropped
 
 
 def apply_synthetic_nterm_tag(
@@ -390,10 +494,11 @@ def apply_synthetic_nterm_tag(
     *,
     tag_seq: str | None = None,
 ) -> RawProteinSample:
-    """Prepends a synthetic N-terminal purification tag strictly onto mature cytosolic Globular chains.
+    """Prepends a synthetic N-terminal purification tag onto mature Globular chains.
 
-    Guarantees legal INSIDE -> INSIDE CRF transition and sets col_flags_u8 = 0 (HAS_MSA_COL=0,
-    HAS_3D_COL=0, state_3di=0) on the tag prefix so LUPI aux heads never supervise zero-filled tag coords.
+    Guarantees legal INSIDE -> INSIDE (or OUTSIDE -> OUTSIDE for cleaved secreted mature chains)
+    CRF transition and sets col_flags_u8 = 0 (HAS_MSA_COL=0, HAS_3D_COL=0, state_3di=0) on the
+    tag prefix so LUPI aux heads never supervise zero-filled tag coords.
     """
     if sample.primary_class != int(TopoProteinClass.GLOBULAR):
         return sample
@@ -402,7 +507,13 @@ def apply_synthetic_nterm_tag(
     if sample.aa_u8.size == 0:
         return sample
     inside_bit = 1 << int(CrfState.INSIDE)
-    if (int(sample.label_mask_u16[0]) & inside_bit) == 0:
+    outside_bit = 1 << int(CrfState.OUTSIDE)
+    first_mask = int(sample.label_mask_u16[0])
+    if (first_mask & inside_bit) != 0:
+        loop_bit = inside_bit
+    elif (first_mask & outside_bit) != 0:
+        loop_bit = outside_bit
+    else:
         return sample
 
     chosen = tag_seq if tag_seq is not None else SYNTHETIC_NTERM_TAGS[int(rng.integers(0, len(SYNTHETIC_NTERM_TAGS)))]
@@ -411,7 +522,7 @@ def apply_synthetic_nterm_tag(
     if t_len == 0:
         return sample
 
-    tag_masks = np.full((t_len,), inside_bit, dtype=np.uint16)
+    tag_masks = np.full((t_len,), loop_bit, dtype=np.uint16)
     tag_flags = np.zeros((t_len,), dtype=np.uint8)
     tag_msa = np.zeros((t_len, sample.msa_f32.shape[1]), dtype=np.float32)
     tag_s3d = np.zeros((t_len, sample.s3d_f32.shape[1]), dtype=np.float32)

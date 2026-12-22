@@ -373,6 +373,8 @@ fn resolve_verified_sorting(
     resolve_verified_transit(row, coarse_tax, policy)
 }
 
+const MIN_EXACT_SORTING_PREFIX_AA: u16 = 8;
+
 fn resolve_verified_signal(
     row: &SortingTmCandidate,
     sig: &ParsedSignalFt,
@@ -380,6 +382,12 @@ fn resolve_verified_signal(
     coarse_tax: CoarseTaxonomy,
     policy: EvidenceAdmissionPolicy,
 ) -> Option<SortingResolution> {
+    if sig
+        .end_1based
+        .is_some_and(|end| end < MIN_EXACT_SORTING_PREFIX_AA)
+    {
+        return None;
+    }
     if sig.kind == SignalKind::Tat {
         if !coarse_tax.is_prokaryote() {
             return None;
@@ -464,6 +472,12 @@ fn resolve_verified_transit(
     let Some(tr) = row.transits.iter().find(|t| !t.not_cleaved) else {
         return Ok(None);
     };
+    if tr
+        .end_1based
+        .is_some_and(|end| end < MIN_EXACT_SORTING_PREFIX_AA)
+    {
+        return Ok(None);
+    }
     if tr.kind == TransitKind::DualMitoChloro {
         return Err(SkipReason::AmbiguousDualTransit);
     }
