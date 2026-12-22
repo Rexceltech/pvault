@@ -7,6 +7,7 @@ mod ingress_and_dna;
 mod lane_c_unified_cofactor_ligands;
 mod lane_f_audit_vep_coherence;
 mod multimer_and_wire;
+mod phase1_lane_b_spclamp_rm187;
 mod scope_cut_invariants;
 mod surface_cys_cofactors;
 mod tags_cleavage_degron;

@@ -34,9 +34,10 @@ pub(crate) use self::intervals::{
 pub(crate) use self::parent_scope::InitiatorMet1Exemption;
 #[cfg(test)]
 pub(crate) use self::parent_scope::{
-    DomainScopedFitnessGuards, FitnessScopeCandidate, compute_mature_scored_span_and_count,
-    detect_synthetic_initiator_m1_vs_ref, partition_parent_mutations_by_scored_span,
-    resolve_fitness_scope, resolve_mature_scored_span_and_count_with_centroid,
+    DomainScopedFitnessGuards, FitnessScopeCandidate, align_query_slice_to_explicit_parent,
+    compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
+    partition_parent_mutations_by_scored_span, resolve_fitness_scope,
+    resolve_mature_scored_span_and_count_with_centroid,
 };
 pub(super) use self::parent_scope::{
     ParentDomainScopeInput, align_query_slice_to_explicit_parent_with_proj, aligned_coverage_pct,
@@ -56,5 +57,6 @@ pub(crate) use self::stage2_eval::{
     MultiDomainFitnessInput, SegmentPass2PolicyCtx, build_multidomain_fitness_outcome,
     forced_full_gemme_counter_snapshot, initial_gemme_build_policy, initial_potts_solve_policy,
     initial_primary_pool_pass2_policy, pre_reduce_multidomain_cluster_plans,
-    resolve_segment_pool_pass2_policy, with_forced_full_gemme, with_forced_full_gemme_counter,
+    resolve_segment_pool_pass2_policy, resolve_stage2_explicit_parent_slice_bounds,
+    with_forced_full_gemme, with_forced_full_gemme_counter,
 };

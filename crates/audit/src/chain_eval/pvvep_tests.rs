@@ -186,9 +186,16 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     let land_dual = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, true);
     let mut query = land_dual.ref_residues.clone();
     query[0] = Residue::A;
-    let res_dual =
-        score_single_construct_on_landscape(&land_dual, &query, 0, Some("REF".to_owned()), &[])
-            .expect("dual score");
+    let res_dual = score_single_construct_on_landscape(
+        &land_dual,
+        &query,
+        0,
+        Some("REF".to_owned()),
+        &[],
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        None,
+    )
+    .expect("dual score");
     assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_bits);
     assert!(
         (res_dual.summary.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E))
@@ -201,16 +208,30 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     );
 
     let land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
-    let res_3d =
-        score_single_construct_on_landscape(&land_3d, &query, 0, Some("REF".to_owned()), &[])
-            .expect("3d-only score");
+    let res_3d = score_single_construct_on_landscape(
+        &land_3d,
+        &query,
+        0,
+        Some("REF".to_owned()),
+        &[],
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        None,
+    )
+    .expect("3d-only score");
     assert_eq!(res_3d.summary.evo_delta_e, None);
     assert!(res_3d.summary.struct3d_delta_e.is_some());
 
     let land_evo = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", true, false);
-    let res_evo =
-        score_single_construct_on_landscape(&land_evo, &query, 0, Some("REF".to_owned()), &[])
-            .expect("evo-only score");
+    let res_evo = score_single_construct_on_landscape(
+        &land_evo,
+        &query,
+        0,
+        Some("REF".to_owned()),
+        &[],
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        None,
+    )
+    .expect("evo-only score");
     assert!(res_evo.summary.evo_delta_e.is_some());
     assert_eq!(res_evo.summary.struct3d_delta_e, None);
 
@@ -442,6 +463,7 @@ fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedu
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch eval succeeds")
     .expect("stays in ParentAnchored");
@@ -529,6 +551,7 @@ fn batch_leaderboard_classifies_empty_nucleotide_and_unaligned_outliers() {
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch eval succeeds")
     .expect("stays in ParentAnchored");
@@ -890,6 +913,7 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch")
     .expect("ParentAnchored");
@@ -932,6 +956,7 @@ fn batch_leaderboard_honors_explicit_edits_for_cassette_only_and_flank_homologou
         explicit_edits: Some(&materialized.alignments),
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch eval")
     .expect("ParentAnchored");
@@ -1130,7 +1155,8 @@ fn make_238aa_gfp_like_seq() -> String {
 fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bounding_box() {
     use pvault_core::epistasis::materialize_mutation_specs_with_edits;
 
-    let parent = make_238aa_gfp_like_seq();
+    let mut parent = make_238aa_gfp_like_seq();
+    parent.replace_range(65..67, "YG");
     let parent_res = residues_from_ascii(&parent);
     let land = synthetic_v5_landscape(&parent, true, true);
 
@@ -1153,6 +1179,7 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
         explicit_edits: Some(&mat.alignments),
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch mut")
     .expect("ParentAnchored");
@@ -1168,6 +1195,7 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch seq")
     .expect("ParentAnchored");
@@ -1216,11 +1244,33 @@ fn batch_leaderboard_multi_event_decomposes_disconnected_sub_and_del_without_bou
     );
 }
 
+fn build_unmodeled_tail_layer2_ctx(
+    len: usize,
+    unmodeled: core::ops::Range<usize>,
+) -> AuditIndelLayer2Context {
+    let mut structured_3d_mask = vec![true; len];
+    for slot in &mut structured_3d_mask[unmodeled] {
+        *slot = false;
+    }
+    AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: len,
+        cargo_offset0: 0,
+        structured_3d_mask: &structured_3d_mask,
+        afdb_low_plddt_mask: &vec![false; len],
+        pfam_spans_expressed: &[],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: None,
+    })
+}
+
 #[test]
 fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultraconserved_guard() {
     use pvault_core::epistasis::materialize_mutation_specs_with_edits;
 
-    let parent = make_238aa_gfp_like_seq();
+    let mut parent = make_238aa_gfp_like_seq();
+    parent.replace_range(65..67, "YG");
     let parent_res = residues_from_ascii(&parent);
     let mut land = synthetic_v5_landscape(&parent, true, true);
     // Mark C-terminal tail [230..238) (1-based 231..=238) as unmodeled in 3D under PvvepDual3dEvo.
@@ -1243,6 +1293,7 @@ fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultrac
     ];
     let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("materialize");
     let query = ConstructAuditQuery::new(&parent);
+    let layer2_ctx = build_unmodeled_tail_layer2_ctx(parent_res.len(), 230..238);
 
     let (_m1, entries_mut) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
         landscape: &land,
@@ -1254,6 +1305,7 @@ fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultrac
         explicit_edits: Some(&mat.alignments),
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: Some(&hoisted),
+        layer2_ctx: Some(&layer2_ctx),
     })
     .expect("batch mut")
     .expect("ParentAnchored");
@@ -1268,6 +1320,7 @@ fn batch_leaderboard_mutations_vs_construct_seqs_parity_and_terminal_tail_ultrac
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: Some(&hoisted),
+        layer2_ctx: Some(&layer2_ctx),
     })
     .expect("batch seq")
     .expect("ParentAnchored");
@@ -1399,6 +1452,7 @@ fn wave11b_batch_chromophore_indel_abstains_under_3d_only_and_preserves_non_tria
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch eval succeeds")
     .expect("stays ParentAnchored");
@@ -1489,6 +1543,7 @@ fn wave13_r1_mixed_secondary_domain_sub_and_unmodeled_idr_indel_prefers_unmodele
         explicit_edits: None,
         is_explicit_parent_anchor: true,
         hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
     })
     .expect("batch eval")
     .expect("ParentAnchored");
@@ -1886,15 +1941,16 @@ fn pvvep08_landscape_indels_wire_bits_equal_len_parity_and_c1_vs_c2_propagation(
         .analytical_3d
         .as_ref()
         .map(OwnedAnalyticalIndel3d::as_bundle);
-    let expected_del_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
-        fused_c2,
-        &land_c2.wt_aa,
-        (5, 7),
-        b"",
-        bundle
-            .as_ref()
-            .map(|b| (land_c2.ref_residues.as_slice(), b)),
-    );
+    let expected_del_nats =
+        pvault_core::biophysics::pvvep::score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+            fused_c2,
+            &land_c2.wt_aa,
+            (5, 7),
+            b"",
+            bundle
+                .as_ref()
+                .map(|b| (land_c2.ref_residues.as_slice(), b)),
+        );
     let expected_del_bits =
         PvvepProteinLandscape::f64_to_clean_f32(expected_del_nats * core::f64::consts::LOG2_E);
     assert_eq!(del_bits.to_bits(), expected_del_bits.to_bits());
@@ -2207,6 +2263,8 @@ fn lane_b_p1_23_construct_fitness_highlights_use_expressed_coordinates_for_sp_an
         27,
         Some("SP_REF".to_owned()),
         &[],
+        pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+        None,
     )
     .expect("scored");
     assert!(
@@ -2270,4 +2328,652 @@ fn lane_b_p1_23_construct_fitness_highlights_use_expressed_coordinates_for_sp_an
     assert_eq!(stab[0].mutation, "F130W");
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0].pair, "F130W:I133Y");
+}
+
+fn configure_uniform_wt_margins(
+    land: &mut PvvepProteinLandscape,
+    s3d_wt_logit: f32,
+    evo_wt_logit: f32,
+) {
+    let l = land.ref_residues.len();
+    land.fused.alpha_3d.fill(0.5);
+    land.fused.beta_evo.fill(0.5);
+    land.fused.c_3d.fill(0.5);
+    land.fused.m_evo.fill(0.5);
+    for i in 0..l {
+        let wi = usize::from(land.wt_aa[i]);
+        if let Some(s3d) = land.fused.struct3d.as_mut() {
+            s3d.h_i[i] = [0.0; 20];
+            s3d.h_i[i][wi] = s3d_wt_logit;
+            s3d.indel_hmm_logits[i] = [0.0, -2.2, -0.6, -1.6];
+        }
+        if let Some(evo) = land.fused.evo.as_mut() {
+            evo.h_i[i] = [0.0; 20];
+            evo.h_i[i][wi] = evo_wt_logit;
+            evo.indel_hmm_logits[i] = [0.0, -2.2, -0.6, -1.6];
+        }
+        if let Some(cond) = land.fused.struct3d_cond_w.as_mut() {
+            let w = f64::from(land.fused.alpha_3d[i]);
+            cond[i] = [0.0; 20];
+            cond[i][wi] = w * f64::from(s3d_wt_logit);
+        }
+        if let Some(cond) = land.fused.evo_cond_w.as_mut() {
+            let w = f64::from(land.fused.beta_evo[i]);
+            cond[i] = [0.0; 20];
+            cond[i][wi] = w * f64::from(evo_wt_logit);
+        }
+        for a in 0..20 {
+            let s_diff = if a == wi {
+                0.0
+            } else {
+                -f64::from(s3d_wt_logit)
+            };
+            let e_diff = if a == wi {
+                0.0
+            } else {
+                -f64::from(evo_wt_logit)
+            };
+            land.fused.fused_single_de_nats[i][a] = f64::from(land.fused.alpha_3d[i]) * s_diff
+                + f64::from(land.fused.beta_evo[i]) * e_diff;
+        }
+    }
+}
+
+fn make_diverse_protein_ascii(len: usize, seed: u64) -> String {
+    const AA: &[u8] = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut s = String::with_capacity(len);
+    let mut x = seed;
+    for i in 0..len {
+        if i == 0 {
+            s.push('M');
+            continue;
+        }
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let idx = usize::try_from((x >> 33) % 20).unwrap_or(0);
+        s.push(AA[idx] as char);
+    }
+    s
+}
+
+fn set_site_wt_logits(
+    land: &mut PvvepProteinLandscape,
+    idx: usize,
+    s3d_wt_logit: f32,
+    evo_wt_logit: f32,
+) {
+    let wi = usize::from(land.wt_aa[idx]);
+    if let Some(s3d) = land.fused.struct3d.as_mut() {
+        s3d.h_i[idx][wi] = s3d_wt_logit;
+    }
+    if let Some(evo) = land.fused.evo.as_mut() {
+        evo.h_i[idx][wi] = evo_wt_logit;
+    }
+    if let Some(cond) = land.fused.struct3d_cond_w.as_mut() {
+        cond[idx][wi] = f64::from(land.fused.alpha_3d[idx]) * f64::from(s3d_wt_logit);
+    }
+    if let Some(cond) = land.fused.evo_cond_w.as_mut() {
+        cond[idx][wi] = f64::from(land.fused.beta_evo[idx]) * f64::from(evo_wt_logit);
+    }
+    for (a, slot) in land.fused.fused_single_de_nats[idx].iter_mut().enumerate() {
+        let s_diff = if a == wi {
+            0.0
+        } else {
+            -f64::from(s3d_wt_logit)
+        };
+        let e_diff = if a == wi {
+            0.0
+        } else {
+            -f64::from(evo_wt_logit)
+        };
+        *slot = f64::from(land.fused.alpha_3d[idx]) * s_diff
+            + f64::from(land.fused.beta_evo[idx]) * e_diff;
+    }
+}
+
+#[test]
+fn rm187_gfp_p42212_overhang_pdb_and_afdb_ranks_above_chromophore_core() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let mut parent = make_238aa_gfp_like_seq();
+    parent.replace_range(65..67, "YG");
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    configure_uniform_wt_margins(&mut land, 2.0, 2.0);
+    for &idx in &[65usize, 66usize] {
+        set_site_wt_logits(&mut land, idx, 6.5, 6.5);
+    }
+    for i in 230..238 {
+        set_site_wt_logits(&mut land, i, 0.6, 0.8);
+        land.ref_to_atom[i] = None;
+        land.struct3d_col_covered[i] = false;
+    }
+
+    let mut hoisted = make_test_hoisted_table(&parent_res, 66);
+    hoisted.ultraconserved_flags[234] = true;
+    let specs = vec![
+        "DEL238=del238".to_owned(),
+        "DEL231_238=del231-238".to_owned(),
+        "G67A=G67A".to_owned(),
+        "Y66A=Y66A".to_owned(),
+    ];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("mat");
+    let query = ConstructAuditQuery::new(&parent);
+
+    // Test both experimental PDB (unmodeled 231..238) and AFDB low-pLDDT < 70 tail variants.
+    let mut structured_3d = vec![true; parent_res.len()];
+    for slot in &mut structured_3d[230..238] {
+        *slot = false;
+    }
+    let afdb_low_plddt: Vec<bool> = (0..parent_res.len()).map(|i| i >= 230).collect();
+    for (mode, low_plddt_mask) in [
+        ("exp_pdb", vec![false; parent_res.len()]),
+        ("afdb_low_plddt", afdb_low_plddt),
+    ] {
+        let layer2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+            cargo_len: parent_res.len(),
+            cargo_offset0: 0,
+            structured_3d_mask: &structured_3d,
+            afdb_low_plddt_mask: &low_plddt_mask,
+            pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(5, 229).expect("pfam")],
+            tm_spans_expressed: &[],
+            has_beta_omp: false,
+            idr_spans_expressed: &[],
+            predicted_leader: None,
+        });
+        assert!(
+            layer2_ctx.confirmed_terminal_overhang[230..238]
+                .iter()
+                .all(|&b| b),
+            "{mode}: GFP 231..238 must be confirmed_terminal_overhang"
+        );
+        let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+            landscape: &land,
+            query: &query,
+            seqs: &mat.records,
+            expressed_parent_residues: Some(&parent_res),
+            site_track: None,
+            invalid_entry_indices: &[],
+            explicit_edits: Some(&mat.alignments),
+            is_explicit_parent_anchor: true,
+            hoisted_for_ultraconserved: Some(&hoisted),
+            layer2_ctx: Some(&layer2_ctx),
+        })
+        .expect("eval")
+        .expect("ParentAnchored");
+
+        let s_del238 = find_entry(&entries, "DEL238").composite_score.expect("238");
+        let s_del_tail = find_entry(&entries, "DEL231_238")
+            .composite_score
+            .expect("231-238");
+        let s_g67a = find_entry(&entries, "G67A").composite_score.expect("G67A");
+        let s_y66a = find_entry(&entries, "Y66A").composite_score.expect("Y66A");
+        assert!(
+            s_del238 > s_g67a && s_del238 > s_y66a && s_del_tail > s_g67a && s_del_tail > s_y66a,
+            "{mode}: inert GFP tail trims (del238={s_del238}, del231-238={s_del_tail}) must rank cleanly above lethal chromophore core (G67A={s_g67a}, Y66A={s_y66a})"
+        );
+        assert!(s_del_tail <= s_del238 + 1e-5 && s_del238 <= 0.0);
+        assert_eq!(
+            find_entry(&entries, "DEL231_238").ultraconserved_violations,
+            0
+        );
+    }
+}
+
+#[test]
+fn rm187_cftr_p13569_internal_core_deletion_unattenuated() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let mut parent = make_diverse_protein_ascii(160, 0xCF78_1356);
+    parent.replace_range(79..80, "F");
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    configure_uniform_wt_margins(&mut land, 3.0, 3.0);
+
+    let layer2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: parent_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &vec![true; parent_res.len()],
+        afdb_low_plddt_mask: &vec![false; parent_res.len()],
+        pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(10, 150).expect("pfam")],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: None,
+    });
+    let specs = vec!["DEL_F508_LIKE=del80".to_owned()];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("mat");
+    let query = ConstructAuditQuery::new(&parent);
+
+    let (_m0, entries_none) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+        layer2_ctx: None,
+    })
+    .expect("eval none")
+    .expect("ParentAnchored");
+    let (_m1, entries_l2) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land,
+        query: &query,
+        seqs: &mat.records,
+        expressed_parent_residues: Some(&parent_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+        layer2_ctx: Some(&layer2_ctx),
+    })
+    .expect("eval l2")
+    .expect("ParentAnchored");
+
+    let s0 = entries_none[0].composite_score.expect("s0");
+    let s1 = entries_l2[0].composite_score.expect("s1");
+    assert_eq!(
+        s0.to_bits(),
+        s1.to_bits(),
+        "internal CFTR core del must be 0 ULP unattenuated"
+    );
+    assert!(
+        s1 < -1.5
+            && entries_l2[0]
+                .effect_class
+                .is_some_and(MutationalEffectClass::is_deleterious),
+        "internal CFTR core del must remain strongly deleterious, got {s1}"
+    );
+}
+
+#[test]
+fn rm187_tp53_p04637_tad1_del1_30_retains_strong_warning_with_and_without_pfam() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let parent = make_diverse_protein_ascii(180, 0x0007_0531);
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    configure_uniform_wt_margins(&mut land, 0.4, 0.8);
+    // Conserved TAD1 F19/W23/L26-like hydrophobic transactivation motif inside 1..30.
+    for &idx in &[18usize, 22, 25] {
+        let wi = usize::from(land.wt_aa[idx]);
+        if let Some(evo) = land.fused.evo.as_mut() {
+            evo.h_i[idx][wi] = 4.5;
+        }
+        if let Some(cond) = land.fused.evo_cond_w.as_mut() {
+            cond[idx][wi] = f64::from(land.fused.beta_evo[idx]) * 4.5;
+        }
+    }
+    let mut structured_3d = vec![true; parent_res.len()];
+    let mut afdb_low = vec![false; parent_res.len()];
+    for i in 0..30 {
+        structured_3d[i] = false;
+        afdb_low[i] = true;
+        land.ref_to_atom[i] = None;
+        land.struct3d_col_covered[i] = false;
+    }
+
+    let specs = vec!["TAD1_DEL=del1-30".to_owned()];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("mat");
+    let query = ConstructAuditQuery::new(&parent);
+
+    let pf08563 = [ConstructSpan1::from_raw_1based(6, 29).expect("pf08563")];
+    for (label, pfam_spans) in [("with_PF08563", &pf08563[..]), ("without_Pfam", &[][..])] {
+        let layer2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+            cargo_len: parent_res.len(),
+            cargo_offset0: 0,
+            structured_3d_mask: &structured_3d,
+            afdb_low_plddt_mask: &afdb_low,
+            pfam_spans_expressed: pfam_spans,
+            tm_spans_expressed: &[],
+            has_beta_omp: false,
+            idr_spans_expressed: &[],
+            predicted_leader: None,
+        });
+        let (_meta, entries) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+            landscape: &land,
+            query: &query,
+            seqs: &mat.records,
+            expressed_parent_residues: Some(&parent_res),
+            site_track: None,
+            invalid_entry_indices: &[],
+            explicit_edits: Some(&mat.alignments),
+            is_explicit_parent_anchor: true,
+            hoisted_for_ultraconserved: None,
+            layer2_ctx: Some(&layer2_ctx),
+        })
+        .expect("eval")
+        .expect("ParentAnchored");
+        let score = entries[0].composite_score.expect("score");
+        assert!(
+            score < -1.0,
+            "TP53 TAD1 del1-30 ({label}) must retain strong warning (< -1.0 bits), got {score}"
+        );
+    }
+}
+
+fn build_lysozyme_sp_fixture() -> (
+    String,
+    Vec<Residue>,
+    PvvepProteinLandscape,
+    pvault_core::epistasis::PerResidue3dSiteTrack,
+    HoistedClusterEpistasisTable,
+    AuditIndelLayer2Context,
+) {
+    use pvault_core::epistasis::{PerResidue3dSiteTrack, Residue3dSiteEntry, Site1dFlags};
+    let parent = make_diverse_protein_ascii(148, 0x1750_2780);
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    configure_uniform_wt_margins(&mut land, 2.5, 2.5);
+    let mut structured_3d = vec![true; parent_res.len()];
+    let mut entries_track = vec![Residue3dSiteEntry::default(); parent_res.len()];
+    for i in 0..18 {
+        structured_3d[i] = false;
+        land.ref_to_atom[i] = None;
+        land.struct3d_col_covered[i] = false;
+        entries_track[i].flags = Site1dFlags::SP;
+    }
+    let track = PerResidue3dSiteTrack {
+        entries: entries_track,
+    };
+    let mut hoisted = make_test_hoisted_table(&parent_res, 50);
+    hoisted.ultraconserved_flags[5] = true;
+    let leader = AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: ConstructPos1::new(18).expect("18"),
+    };
+    let layer2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: parent_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &structured_3d,
+        afdb_low_plddt_mask: &vec![false; parent_res.len()],
+        pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(19, 148).expect("pf00062")],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: Some(leader),
+    });
+    (parent, parent_res, land, track, hoisted, layer2_ctx)
+}
+
+#[test]
+fn rm187_lysozyme_p00698_cytosolic_sp_excision_vs_secreted_and_mature_penetration() {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let (parent, parent_res, land, track, hoisted, layer2_ctx) = build_lysozyme_sp_fixture();
+    assert!(
+        layer2_ctx.confirmed_terminal_overhang[0..18]
+            .iter()
+            .all(|&b| !b),
+        "predicted SP must be excluded from confirmed_terminal_overhang"
+    );
+
+    let specs = vec![
+        "DEL_SP=del1-18".to_owned(),
+        "DEL_SP_M1=del2-18".to_owned(),
+        "DEL_MATURE=del1-50".to_owned(),
+    ];
+    let mat = materialize_mutation_specs_with_edits(&specs, &parent_res).expect("mat");
+
+    let eval_with_intent = |intent| {
+        let mut q = ConstructAuditQuery::new(&parent);
+        q.intent = intent;
+        evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+            landscape: &land,
+            query: &q,
+            seqs: &mat.records,
+            expressed_parent_residues: Some(&parent_res),
+            site_track: Some(&track),
+            invalid_entry_indices: &[],
+            explicit_edits: Some(&mat.alignments),
+            is_explicit_parent_anchor: true,
+            hoisted_for_ultraconserved: Some(&hoisted),
+            layer2_ctx: Some(&layer2_ctx),
+        })
+        .expect("eval")
+        .expect("ParentAnchored")
+    };
+    let (meta_cyto, entries_cyto) = eval_with_intent(ConstructCompartmentIntent::Cytosolic);
+    for lbl in ["DEL_SP", "DEL_SP_M1"] {
+        let e = find_entry(&entries_cyto, lbl);
+        assert_eq!(e.composite_score, Some(0.0));
+        assert_eq!(e.effect_class, Some(MutationalEffectClass::NearlyNeutral));
+        assert_eq!((e.struct3d_status, e.ultraconserved_violations), (None, 0));
+        assert!(e.unmodeled_3d_sites.is_empty());
+        assert!(e.site.as_deref().is_some_and(|s| s.contains("SP") && s.contains("cytosolic_leader_excision_exempt")));
+        assert!(
+            e.primary_edit
+                .as_deref()
+                .is_some_and(|p| p.contains("leader_excised, +0.00"))
+        );
+    }
+    assert!(
+        meta_cyto
+            .epistemic_note
+            .as_deref()
+            .is_some_and(|n| n.contains("Sec/SPI signal peptide") && n.contains("cytosolic"))
+    );
+
+    let (meta_sec, entries_sec) = eval_with_intent(ConstructCompartmentIntent::Secreted);
+    for lbl in ["DEL_SP", "DEL_SP_M1"] {
+        let e = find_entry(&entries_sec, lbl);
+        assert!(e.composite_score.expect("sec") < -5.0);
+        assert!(
+            !e.site
+                .as_deref()
+                .unwrap_or("")
+                .contains("cytosolic_leader_excision_exempt")
+        );
+    }
+    assert!(
+        !meta_sec
+            .epistemic_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("exempt from trafficking-loss")
+    );
+    let cyto_del50 = find_entry(&entries_cyto, "DEL_MATURE")
+        .composite_score
+        .expect("c50");
+    let sec_del50 = find_entry(&entries_sec, "DEL_MATURE")
+        .composite_score
+        .expect("s50");
+    assert!(cyto_del50 < -5.0 && cyto_del50 > sec_del50);
+}
+
+#[test]
+fn rm187_sod2_tfr1_and_erfad_batch_and_single_construct_parity() {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    // 1. SOD2 (P04179): mTP 1..24 exempt under Cytosolic, penalized under Secreted.
+    let sod2 = make_diverse_protein_ascii(160, 0x50D2_0417);
+    let sod2_res = residues_from_ascii(&sod2);
+    let mut land_sod2 = synthetic_v5_landscape(&sod2, true, true);
+    configure_uniform_wt_margins(&mut land_sod2, 2.2, 2.4);
+    let sod2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: sod2_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &vec![true; sod2_res.len()],
+        afdb_low_plddt_mask: &vec![false; sod2_res.len()],
+        pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(25, 160).expect("pf")],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: Some(AuditPredictedLeaderSpan {
+            kind: AuditPredictedLeaderKind::Mtp,
+            end_1based: ConstructPos1::new(24).expect("24"),
+        }),
+    });
+    let sod2_mat =
+        materialize_mutation_specs_with_edits(&["DEL_MTP=del1-24".to_owned()], &sod2_res)
+            .expect("sod2 mat");
+    let mut q_sod2 = ConstructAuditQuery::new(&sod2);
+    q_sod2.intent = ConstructCompartmentIntent::Cytosolic;
+    let (_, e_sod2_cyto) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land_sod2,
+        query: &q_sod2,
+        seqs: &sod2_mat.records,
+        expressed_parent_residues: Some(&sod2_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&sod2_mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+        layer2_ctx: Some(&sod2_ctx),
+    })
+    .expect("sod2 cyto")
+    .expect("ParentAnchored");
+    assert_eq!(e_sod2_cyto[0].composite_score, Some(0.0));
+    assert_eq!(
+        e_sod2_cyto[0].effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+    assert!(
+        e_sod2_cyto[0]
+            .site
+            .as_deref()
+            .is_some_and(|s| s.contains("mTP") && s.contains("cytosolic_leader_excision_exempt"))
+    );
+    q_sod2.intent = ConstructCompartmentIntent::Secreted;
+    let (_, e_sod2_sec) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land_sod2,
+        query: &q_sod2,
+        seqs: &sod2_mat.records,
+        expressed_parent_residues: Some(&sod2_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&sod2_mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: None,
+        layer2_ctx: Some(&sod2_ctx),
+    })
+    .expect("sod2 sec")
+    .expect("ParentAnchored");
+    assert!(e_sod2_sec[0].composite_score.expect("sec") < -5.0);
+}
+
+#[test]
+fn rm187_tfr1_p02786_partial_pdb_batch_unattenuated_and_ultraconserved() {
+    use pvault_core::epistasis::materialize_mutation_specs_with_edits;
+
+    let tfr1 = make_diverse_protein_ascii(260, 0x7F81_0278);
+    let tfr1_res = residues_from_ascii(&tfr1);
+    let mut land_tfr1 = synthetic_v5_landscape(&tfr1, true, true);
+    configure_uniform_wt_margins(&mut land_tfr1, 2.0, 2.2);
+    let mut tfr1_structured = vec![true; tfr1_res.len()];
+    for i in 0..121 {
+        tfr1_structured[i] = false;
+        land_tfr1.ref_to_atom[i] = None;
+        land_tfr1.struct3d_col_covered[i] = false;
+    }
+    let tfr1_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: tfr1_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &tfr1_structured,
+        afdb_low_plddt_mask: &vec![false; tfr1_res.len()],
+        pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(122, 260).expect("pf")],
+        tm_spans_expressed: &[ConstructSpan1::from_raw_1based(68, 88).expect("tm")],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: None,
+    });
+    assert!(
+        tfr1_ctx.confirmed_terminal_overhang[0..121]
+            .iter()
+            .all(|&b| !b),
+        "TfR1 partial PDB 1..121 (TM 68..88 + >=30aa uncorroborated PDB gap) must NOT be overhang"
+    );
+    let mut tfr1_hoisted = make_test_hoisted_table(&tfr1_res, 75);
+    tfr1_hoisted.ultraconserved_flags[75] = true;
+    let tfr1_mat =
+        materialize_mutation_specs_with_edits(&["DEL_TM_STALK=del1-121".to_owned()], &tfr1_res)
+            .expect("tfr1 mat");
+    let q_tfr1 = ConstructAuditQuery::new(&tfr1);
+    let (_, e_tfr1_l2) = evaluate_pvvep_batch_leaderboard(&PvvepBatchEvalInput {
+        landscape: &land_tfr1,
+        query: &q_tfr1,
+        seqs: &tfr1_mat.records,
+        expressed_parent_residues: Some(&tfr1_res),
+        site_track: None,
+        invalid_entry_indices: &[],
+        explicit_edits: Some(&tfr1_mat.alignments),
+        is_explicit_parent_anchor: true,
+        hoisted_for_ultraconserved: Some(&tfr1_hoisted),
+        layer2_ctx: Some(&tfr1_ctx),
+    })
+    .expect("tfr1")
+    .expect("ParentAnchored");
+    assert!(e_tfr1_l2[0].composite_score.expect("tfr1 score") < -10.0);
+    assert!(e_tfr1_l2[0].ultraconserved_violations >= 1);
+}
+
+#[test]
+fn rm187_erfad_q8iwf2_del1_26_and_del2_26_single_construct_parity() {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    let erfad = make_diverse_protein_ascii(180, 0xE8FA_D812);
+    let erfad_res = residues_from_ascii(&erfad);
+    let mut land_erfad = synthetic_v5_landscape(&erfad, true, true);
+    configure_uniform_wt_margins(&mut land_erfad, 2.2, 2.5);
+    let erfad_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: erfad_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &vec![true; erfad_res.len()],
+        afdb_low_plddt_mask: &vec![false; erfad_res.len()],
+        pfam_spans_expressed: &[ConstructSpan1::from_raw_1based(30, 180).expect("pf")],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: Some(AuditPredictedLeaderSpan {
+            kind: AuditPredictedLeaderKind::SecSpi,
+            end_1based: ConstructPos1::new(26).expect("26"),
+        }),
+    });
+    let erfad_del1_26 = erfad_res[26..].to_vec();
+    let mut erfad_del2_26 = Vec::with_capacity(erfad_res.len() - 25);
+    erfad_del2_26.push(Residue::M);
+    erfad_del2_26.extend_from_slice(&erfad_res[26..]);
+
+    for (label, var_seq) in [("del1-26", &erfad_del1_26), ("del2-26", &erfad_del2_26)] {
+        let single_cyto = score_single_construct_on_landscape(
+            &land_erfad,
+            var_seq,
+            0,
+            Some("Q8IWF2".to_owned()),
+            &[],
+            ConstructCompartmentIntent::Cytosolic,
+            Some(&erfad_ctx),
+        )
+        .expect("single cyto");
+        assert_eq!(
+            single_cyto.summary.delta_e_total, 0.0,
+            "ERFAD {label} single cyto"
+        );
+        assert_eq!(
+            single_cyto.summary.effect_class,
+            Some(MutationalEffectClass::NearlyNeutral)
+        );
+        let single_sec = score_single_construct_on_landscape(
+            &land_erfad,
+            var_seq,
+            0,
+            Some("Q8IWF2".to_owned()),
+            &[],
+            ConstructCompartmentIntent::Secreted,
+            Some(&erfad_ctx),
+        )
+        .expect("single sec");
+        assert!(
+            single_sec.summary.delta_e_total < -5.0,
+            "ERFAD {label} single secreted must retain full penalty, got {}",
+            single_sec.summary.delta_e_total
+        );
+    }
 }

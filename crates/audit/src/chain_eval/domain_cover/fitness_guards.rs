@@ -137,6 +137,10 @@ struct CleavedTerminalContext<'a> {
     /// `Some(query_c_cleaved)` iff this window touches the mature C-terminus; `None` for
     /// internal multi-domain windows.
     c_terminus: Option<&'a [Residue]>,
+    /// Stage-2 cytosolic exempted parent leader end (`0` when absent or non-cytosolic;
+    /// covers all 5 `PVTOPO01` `AuditPredictedLeaderKind` variants per
+    /// `INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+    cytosolic_exempt_leader_end0: usize,
 }
 
 #[inline]
@@ -181,11 +185,15 @@ fn clamp_explicit_parent_viewport_slice<'a>(
         {
             parent_n_bound = parent_n_bound.max(q_n.len());
         }
-        if aln.p_lo > 0
-            && let Some(sp_end0) = predicted_sp_end0(parent_residues)
-        {
-            // Monotonic min avoids any boundary cliff under +1..+2 aa SignalP cleavage jitter.
-            parent_n_bound = parent_n_bound.max(sp_end0.min(aln.p_lo));
+        if aln.p_lo > 0 {
+            if cleaved.cytosolic_exempt_leader_end0 > 0 {
+                parent_n_bound =
+                    parent_n_bound.max(cleaved.cytosolic_exempt_leader_end0.min(aln.p_lo));
+            }
+            if let Some(sp_end0) = predicted_sp_end0(parent_residues) {
+                // Monotonic min avoids any boundary cliff under +1..+2 aa SignalP cleavage jitter.
+                parent_n_bound = parent_n_bound.max(sp_end0.min(aln.p_lo));
+            }
         }
     }
     let slice_p_lo = aln.padded_p_lo.max(parent_n_bound).min(aln.p_lo);
@@ -573,6 +581,7 @@ fn resolve_window_terminal_scope<'a>(
                 .then_some(&chain_residues[..core_s0.min(chain_len)]),
             c_terminus: window_touches_mature_cterm
                 .then_some(&chain_residues[core_e0.min(chain_len)..]),
+            cytosolic_exempt_leader_end0: 0,
         },
     }
 }
@@ -598,6 +607,9 @@ fn compute_centroid_cleaved_exempt_bounds(
                 && slices_match_at_least_80_pct(q_n, &centroid_res[..q_n.len()])
             {
                 exempt = exempt.max(q_n.len().min(fc));
+            }
+            if cleaved.cytosolic_exempt_leader_end0 > 0 {
+                exempt = exempt.max(cleaved.cytosolic_exempt_leader_end0.min(fc));
             }
             if let Some(cent_sp_end0) = predicted_sp_end0(centroid_res) {
                 exempt = exempt.max(cent_sp_end0.min(fc));
@@ -704,22 +716,36 @@ fn detect_window_initiator_m1_exemption(args: &WindowGuardEvalArgs<'_>) -> Initi
     })
 }
 
+/// Cohesive inputs for [`AuditSvc::collect_clustered_single_chain_fitness_guards`].
+pub(super) struct ClusteredSingleChainGuardInput<'a> {
+    pub(super) input: &'a SingleChainAuditInput<'a>,
+    pub(super) target_core: TargetCoreView<'a>,
+    pub(super) centroid_residues: &'a [Residue],
+    pub(super) clade_profile: &'a CladeConservationProfile,
+    pub(super) parent_match: &'a ClusterParentMatch,
+    pub(super) is_exact_vault_member: bool,
+    pub(super) explicit_cluster_selector: bool,
+    pub(super) cytosolic_exempt_leader_end0: usize,
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates internal single-chain conservation guardrails strictly inside the scar-stripped
     /// [`TargetCoreView`], returning internal defects (for fitness capping & tradeoff signaling)
     /// and full-frame `aligned_query_cols`.
     pub(super) fn collect_clustered_single_chain_fitness_guards(
-        input: &SingleChainAuditInput<'_>,
-        target_core: TargetCoreView<'_>,
-        centroid_residues: &[Residue],
-        clade_profile: &CladeConservationProfile,
-        parent_match: &ClusterParentMatch,
-        is_exact_vault_member: bool,
-        explicit_cluster_selector: bool,
+        spec: &ClusteredSingleChainGuardInput<'_>,
     ) -> (
         Vec<InternalConservationDefect>,
         Option<Vec<Option<CentroidCol0>>>,
     ) {
+        let input = spec.input;
+        let target_core = spec.target_core;
+        let centroid_residues = spec.centroid_residues;
+        let clade_profile = spec.clade_profile;
+        let parent_match = spec.parent_match;
+        let is_exact_vault_member = spec.is_exact_vault_member;
+        let explicit_cluster_selector = spec.explicit_cluster_selector;
+        let cytosolic_exempt_leader_end0 = spec.cytosolic_exempt_leader_end0;
         let chain = input.chain;
         let spine = input.spine;
         let pre_resolved_3d = spine.pre_resolved_3d.as_deref();
@@ -728,6 +754,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let cleaved = CleavedTerminalContext {
             n_terminus: Some(&chain.residues[..core_s0.min(chain.residues.len())]),
             c_terminus: Some(&chain.residues[core_e0.min(chain.residues.len())..]),
+            cytosolic_exempt_leader_end0,
         };
         let core_res = target_core.residues();
         let core_map = target_core.to_residue_map();

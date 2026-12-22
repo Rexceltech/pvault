@@ -60,6 +60,129 @@ const MAX_DELINS_CANDS: usize = LOCAL_DELINS_MAX_MIN_LEN + 2 * PVVEP07_MAX_INDEL
 /// Inline stack capacity for surviving compensating substitutions `M_p` before spilling to `Vec`.
 const SUB_STACK_CAP: usize = 64;
 
+/// Inline stack capacity for fused `PoE-F1` OWA harmonic sorting on confirmed terminal overhangs
+/// (`0 B` heap allocation for all overhangs `<= 64 aa`; spills to `Vec` only for `> 64 aa`).
+const OVERHANG_SORT_STACK_CAP: usize = 64;
+
+/// Canonical 0..20 residue index for Methionine (`Residue::M.as_u8()`), used to recognize
+/// recombinant initiator `Met1`-preserving N-terminal trims (`del2-k`, `ds == 1 && wt[0] == M`).
+const MET_AA_U8: u8 = Residue::M.as_u8();
+
+/// Opt-in Construct Audit Layer-2 indel scoring policy (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`,
+/// `INV-AUDIT-OVERHANG-MATH-3`).
+///
+/// Pure context-free `pvvep` (`score-dms`, `ProteinGym`, `ClinVar` `dev_v5`, `PVVL01`) always passes
+/// [`AuditIndelPolicy::NONE`], preserving `0 ULP` bit-identical parity. Inside `pvault-audit`,
+/// callers may supply:
+/// - `overhang_mask`: audit-verified per-residue `confirmed_terminal_overhang` mask (`len == L`,
+///   strictly gated on `no_pfam_domain && no_tm_helix && no_structured_3d && no_sorting_leader`);
+/// - `exempt_n_prefix_end`: cytosolic excised-leader prefix boundary (`0..exempt_n_prefix_end`)
+///   so `LeaderPlusMatureRemainder` deletions (`del1-k` with `k > leader_end0`) score strictly
+///   `[exempt_n_prefix_end..de)` as an open N-terminus with zero phantom ANM `bridge_nats`, zero
+///   phantom `del_open_log_odds`, and zero leftward Durbin register-shift leakage.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditIndelPolicy<'a> {
+    pub overhang_mask: Option<&'a [bool]>,
+    pub exempt_n_prefix_end: usize,
+}
+
+impl AuditIndelPolicy<'_> {
+    /// Context-free default policy (`0 ULP` identical to pure `PVVEP08` `UnifiedMdi`).
+    pub const NONE: Self = Self {
+        overhang_mask: None,
+        exempt_n_prefix_end: 0,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.overhang_mask.is_none() && self.exempt_n_prefix_end == 0
+    }
+}
+
+/// Semi-global open-boundary flags for `score_tower_deletion_span_v8_sqrtw_nats_with_bounds`
+/// (`INV-AUDIT-OVERHANG-MATH-3`): enforces exact N/C Durbin (1998) Ch. 5 open-terminus symmetry
+/// when an interior non-overhang deletion borders a confirmed terminal overhang or excised leader.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct DeletionBoundaryPolicy {
+    /// `true` when `interior.start()` borders an open N-terminal overhang or excised leader:
+    /// suppress phantom `M -> D` `del_open_log_odds()` at `interior.start()` (charge
+    /// `del_extend_log_odds()` instead, matching the unmasked HMM state).
+    open_n_boundary: bool,
+    /// `true` when `interior.end()` borders an open C-terminal overhang extending to `seq_len`:
+    /// suppress phantom `D -> M` `del_close_log_odds()` into the deleted C-terminal overhang.
+    open_c_boundary: bool,
+}
+
+/// Partition of a deletion span `[ds..de)` into an optional N-terminal overhang prefix,
+/// non-overhang interior `[n_end..c_start)`, and optional C-terminal overhang suffix under
+/// [`AuditIndelPolicy`] (`INV-AUDIT-OVERHANG-MATH-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct DeletionOverhangSplit {
+    eff_ds: usize,
+    n_end: usize,
+    c_start: usize,
+    eff_de: usize,
+    bounds: DeletionBoundaryPolicy,
+}
+
+impl DeletionOverhangSplit {
+    fn compute(
+        span: IndelSpan,
+        wt_aa_u8: &[u8],
+        seq_len: usize,
+        overhang_mask: Option<&[bool]>,
+        exempt_n_prefix_end: usize,
+    ) -> Self {
+        let eff_ds = span.start().max(exempt_n_prefix_end).min(seq_len);
+        let eff_de = span.end().min(seq_len);
+        if eff_ds >= eff_de {
+            return Self {
+                eff_ds,
+                n_end: eff_ds,
+                c_start: eff_ds,
+                eff_de: eff_ds,
+                bounds: DeletionBoundaryPolicy::default(),
+            };
+        }
+        let is_exempt_boundary = exempt_n_prefix_end > 0 && eff_ds == exempt_n_prefix_end;
+        let touches_n = is_exempt_boundary
+            || eff_ds == 0
+            || (eff_ds == 1 && wt_aa_u8.first() == Some(&MET_AA_U8));
+        let touches_c = eff_de == seq_len;
+
+        let (n_end, c_start) = if let Some(mask) = overhang_mask {
+            let mut ne = eff_ds;
+            if touches_n {
+                while ne < eff_de && mask[ne] {
+                    ne += 1;
+                }
+            }
+            let mut cs = eff_de;
+            if touches_c {
+                while cs > ne && mask[cs - 1] {
+                    cs -= 1;
+                }
+            }
+            (ne, cs)
+        } else {
+            (eff_ds, eff_de)
+        };
+        let open_n_boundary = is_exempt_boundary || (touches_n && n_end > eff_ds);
+        let open_c_boundary = touches_c && c_start < eff_de;
+        Self {
+            eff_ds,
+            n_end,
+            c_start,
+            eff_de,
+            bounds: DeletionBoundaryPolicy {
+                open_n_boundary,
+                open_c_boundary,
+            },
+        }
+    }
+}
+
 /// Validated 0-based half-open WT deletion span `[start..end)` bounded within `[0..=seq_len]`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IndelSpan {
@@ -587,15 +710,17 @@ fn fill_net_ins_subs(mut_view: MutSeqView<'_>, p: usize, net_ins: usize, out: &m
 // UnifiedMdi 3-Way Simplex Unit-Aligned Indel Scorer (`PVVEP07`)
 // ============================================================================
 
-/// Exact Site 3 `PVVEP08` `sqrt(w_i w_j)` deletion span score in calibrated `T = 1.0` physical nats:
+/// Exact Site 3 `PVVEP08` `sqrt(w_i w_j)` deletion span score in calibrated `T = 1.0` physical nats
+/// with optional semi-global open-boundary transition suppression (`INV-AUDIT-OVERHANG-MATH-3`):
 /// - Keeps `w_i *` on 1-body `indel_hmm` transitions.
 /// - Omits outer `w_i *` on `cond_w[i]` (already weighted in Pass 2).
 /// - Uses `sqrt(w_i w_j)` on `internal_j`.
 /// - Adds net `+0.5 * sum_m gamma_m * (sw_d_m^2 - w_sq_m)` directly to `delta_emit_raw`.
-fn score_tower_deletion_span_v8_sqrtw_nats_f64(
+fn score_tower_deletion_span_v8_sqrtw_nats_with_bounds(
     ctx: UnifiedMdiTowerCtx<'_>,
     cond_w: &[[f64; NUM_AA_CHANNELS]],
     span: IndelSpan,
+    bounds: DeletionBoundaryPolicy,
 ) -> f64 {
     let tower = ctx.tower;
     let seq_len = tower.seq_len;
@@ -613,14 +738,14 @@ fn score_tower_deletion_span_v8_sqrtw_nats_f64(
             continue;
         }
         let simplex = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[i]);
-        let term = if i == ds {
+        let term = if i == ds && !bounds.open_n_boundary {
             simplex.del_open_log_odds()
         } else {
             simplex.del_extend_log_odds()
         };
         delta_trans_nats += w_i * term;
     }
-    if de < seq_len {
+    if de < seq_len && !bounds.open_c_boundary {
         let w_e = f64::from(ctx.site_weights[de]);
         if w_e.is_finite() && w_e > 0.0_f64 {
             let simplex = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[de]);
@@ -903,17 +1028,40 @@ impl UnifiedMdiTowerSlot<'_> {
         self.eval_subs_and_mm_raw_nats(subs) * self.ctx.inv_potts_temp_f64()
     }
 
-    fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+    fn eval_del_and_subs_nats_with_bounds(
+        &self,
+        span: IndelSpan,
+        subs: &[(usize, u8)],
+        bounds: DeletionBoundaryPolicy,
+    ) -> f64 {
         let Some(cond_w) = self.cond_w.as_deref() else {
             return 0.0;
         };
-        let del_nats = score_tower_deletion_span_v8_sqrtw_nats_f64(self.ctx, cond_w, span);
+        let del_nats =
+            score_tower_deletion_span_v8_sqrtw_nats_with_bounds(self.ctx, cond_w, span, bounds);
         if subs.is_empty() {
             return del_nats;
         }
         let md_raw = self.eval_md_coupling_v8_sqrtw_raw_nats(span, subs);
         let subs_raw = self.eval_subs_and_mm_raw_nats(subs);
         del_nats + (subs_raw - md_raw) * self.ctx.inv_potts_temp_f64()
+    }
+
+    #[inline]
+    fn eval_site_del_emit_nats(&self, pos: usize) -> f64 {
+        let Some(cond_w) = self.cond_w.as_deref() else {
+            return 0.0;
+        };
+        let w_i = f64::from(self.ctx.site_weights[pos]);
+        if !w_i.is_finite() || w_i <= 0.0_f64 {
+            return 0.0;
+        }
+        let wt_i = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
+        if usize::from(wt_i) >= NUM_AA_CHANNELS {
+            return 0.0;
+        }
+        -zero_sum_wt_margin_nats_from_f64(&cond_w[pos], usize::from(wt_i))
+            * self.ctx.inv_potts_temp_f64()
     }
 }
 
@@ -971,12 +1119,103 @@ impl UnifiedMdiPhys3dCtx<'_> {
         };
         self.alpha_phys3d * phys3d_nats
     }
+    fn eval_del_cropped_nats(self, span: IndelSpan, bounds: DeletionBoundaryPolicy) -> f64 {
+        let l = self.wt_residues.len();
+        let lo_crop = if bounds.open_n_boundary {
+            span.start().min(l)
+        } else {
+            0
+        };
+        let hi_crop = if bounds.open_c_boundary {
+            span.end().min(l)
+        } else {
+            l
+        };
+        if lo_crop >= hi_crop || span.start() < lo_crop || span.end() > hi_crop {
+            return 0.0;
+        }
+        let cropped_bundle = Indel3dBundle {
+            sites: self.bundle.sites,
+            wt_to_atom: &self.bundle.wt_to_atom[lo_crop..hi_crop],
+        };
+        let rel_span = (span.start() - lo_crop, span.end() - lo_crop);
+        let phys3d_nats = score_pure_3d_indel_phys_nats_with_mode(
+            &self.wt_residues[lo_crop..hi_crop],
+            rel_span,
+            &[],
+            &cropped_bundle,
+            &self.alpha_3d[lo_crop..hi_crop],
+            self.mode,
+        );
+        self.alpha_phys3d * phys3d_nats
+    }
+}
+
+/// Evaluates the fused `PoE-F1` OWA harmonic sublinear overhang penalty
+/// (`-sum_{r=1..m} d_{(r)} / r <= 0`) over `[ov_start..ov_end)` in calibrated physical `T = 1.0`
+/// nats (`INV-AUDIT-OVERHANG-MATH-3`, `INV-V82-POE-FUSION-1`).
+///
+/// Uses an inline `[f64; 64]` stack sorting buffer (`0 B` heap for overhangs `<= 64 aa`) and
+/// spills transparently to `Vec<f64>` for `> 64 aa` up to `MAX_VEP_SEQ_LEN`.
+fn eval_fused_overhang_harmonic_nats(
+    s3d: Option<&UnifiedMdiTowerSlot<'_>>,
+    evo: Option<&UnifiedMdiTowerSlot<'_>>,
+    ov_start: usize,
+    ov_end: usize,
+) -> f64 {
+    let ov_len = ov_end.saturating_sub(ov_start);
+    if ov_len == 0 {
+        return 0.0;
+    }
+    let site_deleterious = |pos: usize| -> f64 {
+        let mut e_fused = 0.0_f64;
+        if let Some(slot) = s3d {
+            e_fused += slot.eval_site_del_emit_nats(pos);
+        }
+        if let Some(slot) = evo {
+            e_fused += slot.eval_site_del_emit_nats(pos);
+        }
+        if e_fused.is_finite() && e_fused < 0.0_f64 {
+            -e_fused
+        } else {
+            0.0_f64
+        }
+    };
+    let harmonic_sum = |vals: &mut [f64]| -> f64 {
+        vals.sort_unstable_by(|a, b| b.total_cmp(a));
+        let mut acc = 0.0_f64;
+        for (idx, &d) in vals.iter().enumerate() {
+            if d > 0.0_f64 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "Overhang index <= MAX_VEP_SEQ_LEN (4096) fits exact in f64"
+                )]
+                let denom = (idx + 1) as f64;
+                acc -= d / denom;
+            }
+        }
+        acc
+    };
+    if ov_len <= OVERHANG_SORT_STACK_CAP {
+        let mut stack_buf = [0.0_f64; OVERHANG_SORT_STACK_CAP];
+        for (k, pos) in (ov_start..ov_end).enumerate() {
+            stack_buf[k] = site_deleterious(pos);
+        }
+        harmonic_sum(&mut stack_buf[..ov_len])
+    } else {
+        let mut heap_buf: Vec<f64> = (ov_start..ov_end).map(site_deleterious).collect();
+        harmonic_sum(&mut heap_buf)
+    }
 }
 
 struct UnifiedMdiTowerViews<'a> {
     s3d: Option<UnifiedMdiTowerSlot<'a>>,
     evo: Option<UnifiedMdiTowerSlot<'a>>,
     phys3d: Option<UnifiedMdiPhys3dCtx<'a>>,
+    wt_aa_u8: &'a [u8],
+    seq_len: usize,
+    overhang_mask: Option<&'a [bool]>,
+    exempt_n_prefix_end: usize,
 }
 
 impl<'a> UnifiedMdiTowerViews<'a> {
@@ -988,6 +1227,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         wt_aa_u8: &'a [u8],
         need_cond: bool,
         phys3d_input: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+        audit_policy: AuditIndelPolicy<'a>,
     ) -> Self {
         let s3d = fused.struct3d.as_ref().map(|tower| {
             let cond_w = need_cond.then(|| {
@@ -1041,7 +1281,19 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 },
             )
         });
-        Self { s3d, evo, phys3d }
+        let overhang_mask = audit_policy
+            .overhang_mask
+            .filter(|m| m.len() == fused.seq_len);
+        let exempt_n_prefix_end = audit_policy.exempt_n_prefix_end.min(fused.seq_len);
+        Self {
+            s3d,
+            evo,
+            phys3d,
+            wt_aa_u8,
+            seq_len: fused.seq_len,
+            overhang_mask,
+            exempt_n_prefix_end,
+        }
     }
 
     #[inline]
@@ -1097,15 +1349,65 @@ impl<'a> UnifiedMdiTowerViews<'a> {
     }
 
     fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        let effective_overhang_mask = if subs.is_empty() {
+            self.overhang_mask
+        } else {
+            None
+        };
+        if effective_overhang_mask.is_none() && self.exempt_n_prefix_end == 0 {
+            let mut sc = 0.0_f64;
+            let default_bounds = DeletionBoundaryPolicy::default();
+            if let Some(slot) = &self.s3d {
+                sc += slot.eval_del_and_subs_nats_with_bounds(span, subs, default_bounds);
+            }
+            if let Some(slot) = &self.evo {
+                sc += slot.eval_del_and_subs_nats_with_bounds(span, subs, default_bounds);
+            }
+            if let Some(p3d) = self.phys3d {
+                sc += p3d.eval_span_nats(span, 0, |_| 20);
+            }
+            return sc;
+        }
+        let split = DeletionOverhangSplit::compute(
+            span,
+            self.wt_aa_u8,
+            self.seq_len,
+            effective_overhang_mask,
+            self.exempt_n_prefix_end,
+        );
         let mut sc = 0.0_f64;
-        if let Some(slot) = &self.s3d {
-            sc += slot.eval_del_and_subs_nats(span, subs);
+        if split.n_end > split.eff_ds {
+            sc += eval_fused_overhang_harmonic_nats(
+                self.s3d.as_ref(),
+                self.evo.as_ref(),
+                split.eff_ds,
+                split.n_end,
+            );
         }
-        if let Some(slot) = &self.evo {
-            sc += slot.eval_del_and_subs_nats(span, subs);
+        if split.c_start < split.eff_de {
+            sc += eval_fused_overhang_harmonic_nats(
+                self.s3d.as_ref(),
+                self.evo.as_ref(),
+                split.c_start,
+                split.eff_de,
+            );
         }
-        if let Some(p3d) = self.phys3d {
-            sc += p3d.eval_span_nats(span, 0, |_| 20);
+        if split.n_end < split.c_start {
+            let interior = IndelSpan {
+                start: split.n_end,
+                end: split.c_start,
+            };
+            if let Some(slot) = &self.s3d {
+                sc += slot.eval_del_and_subs_nats_with_bounds(interior, subs, split.bounds);
+            }
+            if let Some(slot) = &self.evo {
+                sc += slot.eval_del_and_subs_nats_with_bounds(interior, subs, split.bounds);
+            }
+            if let Some(p3d) = self.phys3d {
+                sc += p3d.eval_del_cropped_nats(interior, split.bounds);
+            }
+        } else {
+            sc += self.eval_subs_nats(subs);
         }
         sc
     }
@@ -1172,6 +1474,21 @@ pub(super) trait UnifiedMdiEvalBackend {
     ) -> f64
     where
         F: Fn(usize) -> u8;
+    /// Minimum allowed 0-based deletion start for Durbin Forward register-shift candidates
+    /// (`0` for pure context-free `pvvep`; `exempt_n_prefix_end` for cytosolic leader excision).
+    #[inline]
+    fn min_del_shift_start(&self) -> usize {
+        0
+    }
+
+    /// Evaluates an exact pure confirmed-overhang deletion directly over its sequence-identical
+    /// zero-substitution repeat equivalence class (`INV-AUDIT-OVERHANG-MATH-3`), guaranteeing
+    /// exact `PoE-F1` cancellation, exact inclusion monotonicity, exact permutation invariance,
+    /// and exact repeat-boundary sequence-identity invariance (`...KK`).
+    #[inline]
+    fn try_eval_exact_pure_overhang_del_nats(&self, _span0: IndelSpan) -> Option<f64> {
+        None
+    }
 }
 
 impl UnifiedMdiEvalBackend for UnifiedMdiTowerViews<'_> {
@@ -1202,6 +1519,57 @@ impl UnifiedMdiEvalBackend for UnifiedMdiTowerViews<'_> {
         F: Fn(usize) -> u8,
     {
         Self::eval_ins_and_subs_nats(self, prefix, ins_len, ins_aa_at, subs)
+    }
+
+    #[inline]
+    fn min_del_shift_start(&self) -> usize {
+        self.exempt_n_prefix_end
+    }
+
+    fn try_eval_exact_pure_overhang_del_nats(&self, span0: IndelSpan) -> Option<f64> {
+        let mask = self.overhang_mask?;
+        let del_len = span0.len();
+        if del_len == 0 || span0.end() > self.seq_len {
+            return None;
+        }
+        let mut lo_eq = span0.start();
+        while lo_eq > self.exempt_n_prefix_end
+            && self.wt_aa_u8[lo_eq - 1] == self.wt_aa_u8[lo_eq - 1 + del_len]
+        {
+            lo_eq -= 1;
+        }
+        let mut hi_eq = span0.start();
+        while hi_eq + del_len < self.seq_len
+            && self.wt_aa_u8[hi_eq] == self.wt_aa_u8[hi_eq + del_len]
+        {
+            hi_eq += 1;
+        }
+        let n_touches = lo_eq == 0
+            || (lo_eq == 1 && self.wt_aa_u8.first() == Some(&Residue::M.as_u8()))
+            || (self.exempt_n_prefix_end > 0 && lo_eq == self.exempt_n_prefix_end);
+        let n_score = (n_touches && mask[lo_eq..lo_eq + del_len].iter().all(|&b| b)).then(|| {
+            eval_fused_overhang_harmonic_nats(
+                self.s3d.as_ref(),
+                self.evo.as_ref(),
+                lo_eq,
+                lo_eq + del_len,
+            )
+        });
+        let c_score = (hi_eq + del_len == self.seq_len
+            && mask[hi_eq..self.seq_len].iter().all(|&b| b))
+        .then(|| {
+            eval_fused_overhang_harmonic_nats(
+                self.s3d.as_ref(),
+                self.evo.as_ref(),
+                hi_eq,
+                self.seq_len,
+            )
+        });
+        match (n_score, c_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 }
 
@@ -1240,9 +1608,13 @@ fn score_unified_mdi_deletion_marginalized_nats<B: UnifiedMdiEvalBackend>(
     if !views.has_span_evidence(span0.start(), (span0.end() + 1).min(l)) {
         return 0.0;
     }
+    if let Some(ov_nats) = views.try_eval_exact_pure_overhang_del_nats(span0) {
+        return ov_nats;
+    }
     if window.is_disabled() {
         return views.eval_del_and_subs_nats(span0, &[]);
     }
+    let min_start = views.min_del_shift_start();
     let radius = window.radius_isize();
     let mut cand_nats = [0.0_f64; PVVEP07_MAX_INDEL_REG_HALF_WIN * 2 + 1];
     let mut n_cands = 0usize;
@@ -1251,6 +1623,9 @@ fn score_unified_mdi_deletion_marginalized_nats<B: UnifiedMdiEvalBackend>(
         let Some(shifted) = span0.shifted(delta, l) else {
             continue;
         };
+        if shifted.start() < min_start {
+            continue;
+        }
         if !views.has_span_evidence(shifted.start(), (shifted.end() + 1).min(l)) {
             continue;
         }
@@ -1409,9 +1784,10 @@ fn score_unified_mdi_net_del_delins_nats<B: UnifiedMdiEvalBackend>(
             views.eval_del_and_subs_nats(span, subs.as_slice())
         }
         DelinsPlacementPlan::ModeledSweep { p_lo, p_hi } => {
+            let min_start = views.min_del_shift_start();
             let mut cand_nats = [0.0_f64; MAX_DELINS_CANDS];
             let mut n_cands = 0usize;
-            for p in p_lo..=p_hi {
+            for p in p_lo.max(min_start)..=p_hi {
                 let del_end = p + net_del;
                 if !views.has_span_evidence(p, (del_end + 1).min(l)) {
                     continue;
@@ -1585,6 +1961,31 @@ pub fn score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d<'a>(
     ins_ascii: &[u8],
     phys3d: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
 ) -> f64 {
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        fused,
+        wt_aa_u8,
+        del_span,
+        ins_ascii,
+        phys3d,
+        AuditIndelPolicy::NONE,
+    )
+}
+
+/// Evaluates a `PVVEP08` `UnifiedMdi` edit in homogeneous calibrated `T = 1.0` physical nats with
+/// optional pure-3D structural indel physics and an opt-in [`AuditIndelPolicy`] (`RM-187`,
+/// `INV-AUDIT-INTENT-LEADER-OVERHANG-1`, `INV-AUDIT-OVERHANG-MATH-3`).
+///
+/// Passing [`AuditIndelPolicy::NONE`] executes the exact untouched context-free path (`0 ULP`
+/// identical to [`score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d`]).
+#[must_use]
+pub fn score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy<'a>(
+    fused: &Pvvep08FusedOutput,
+    wt_aa_u8: &[u8],
+    del_span: (usize, usize),
+    ins_ascii: &[u8],
+    phys3d: Option<(&'a [Residue], &'a Indel3dBundle<'a>)>,
+    audit_policy: AuditIndelPolicy<'a>,
+) -> f64 {
     let l = fused.seq_len;
     if l == 0 || wt_aa_u8.len() != l {
         return 0.0;
@@ -1606,9 +2007,19 @@ pub fn score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d<'a>(
         return fused.score_multi_mutant_nats(wt_aa_u8, &subs);
     }
 
+    let exempt_end = audit_policy.exempt_n_prefix_end.min(l);
+    let span = if ins_len == 0 && exempt_end > 0 && span.start() < exempt_end {
+        if span.end() <= exempt_end {
+            return 0.0;
+        }
+        IndelSpan::new_clamped(exempt_end, span.end(), l)
+    } else {
+        span
+    };
+
     let window = RegisterShiftWindow::from_policy_physical_nats(fused.indel_reg_policy);
     let need_cond = !span.is_empty() || (!window.is_disabled() && ins_len > 0);
-    let views = UnifiedMdiTowerViews::build_v8(fused, wt_aa_u8, need_cond, phys3d);
+    let views = UnifiedMdiTowerViews::build_v8(fused, wt_aa_u8, need_cond, phys3d, audit_policy);
     score_unified_mdi_dispatch(&views, wt_aa_u8, span, ins_ascii, window)
 }
 

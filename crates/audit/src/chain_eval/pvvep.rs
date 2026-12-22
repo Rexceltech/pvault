@@ -16,10 +16,10 @@ use pvault_3d::indel_3d::{
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::pvvep::{
-    IndelRegisterPolicy, MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore, Pvvep07ProteinInput,
-    Pvvep07Scratch, Pvvep08FusedOutput, Pvvep08WeightsProof, Pvvep08WeightsView,
-    fuse_pvvep08_towers, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
-    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
+    AuditIndelPolicy, IndelRegisterPolicy, MAX_VEP_SEQ_LEN, Pvvep07DecomposedVariantScore,
+    Pvvep07ProteinInput, Pvvep07Scratch, Pvvep08FusedOutput, Pvvep08WeightsProof,
+    Pvvep08WeightsView, fuse_pvvep08_towers, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -86,6 +86,264 @@ const GLOCAL_OVERHANG_TRIM_LEN: usize = 30;
 /// Minimum aligned overlap (`30 aa`) for restricting a multi-domain parent slice to a single
 /// crystallized 3D domain.
 const MIN_EXPLICIT_PARENT_3D_DOMAIN_COLS: usize = 30;
+
+/// Minimum length (`30 aa`, matching `INV-W11-CLEAVED-PDB-GUARD-4`) at which an unmodeled
+/// terminal segment on a partial experimental PDB requires explicit AFDB low-`pLDDT < 70` or
+/// `LowComplexityIdr` disorder corroboration before qualifying as `confirmed_terminal_overhang`
+/// (`INV-AUDIT-OVERHANG-MASK-2`).
+const UNCORROBORATED_PARTIAL_PDB_OVERHANG_CAP_AA: usize = 30;
+
+/// Closed 1-byte `PVTOPO01` N-terminal cleaved sorting-leader taxonomy driving Construct Audit
+/// Layer-2 intent-aware leader excision and provenance (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AuditPredictedLeaderKind {
+    SecSpi = 1,
+    Mtp = 2,
+    Ctp = 3,
+    Tat = 4,
+    SecSpii = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<AuditPredictedLeaderKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<AuditPredictedLeaderKind>>() == 1);
+
+impl AuditPredictedLeaderKind {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn site_tag(self) -> &'static str {
+        match self {
+            Self::SecSpi => "SP",
+            Self::Mtp => "mTP",
+            Self::Ctp => "cTP",
+            Self::Tat => "Tat",
+            Self::SecSpii => "SecSPII",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn display_label(self) -> &'static str {
+        match self {
+            Self::SecSpi => "Sec/SPI signal peptide",
+            Self::Mtp => "mitochondrial transit peptide (mTP)",
+            Self::Ctp => "chloroplast transit peptide (cTP)",
+            Self::Tat => "Tat export leader",
+            Self::SecSpii => "Sec/SPII lipoprotein leader",
+        }
+    }
+}
+
+/// Validated cargo-frame N-terminal `PVTOPO01` cleaved leader `[1..=end_1based]`
+/// (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AuditPredictedLeaderSpan {
+    pub(crate) kind: AuditPredictedLeaderKind,
+    pub(crate) end_1based: ConstructPos1,
+}
+
+impl AuditPredictedLeaderSpan {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn end0(self) -> usize {
+        self.end_1based.get() as usize
+    }
+}
+
+/// Closed outcome of classifying a deletion edit against a parent's predicted `PVTOPO01` cleaved
+/// leader under `ConstructCompartmentIntent::Cytosolic` (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeaderExcisionOutcome {
+    NotApplicable,
+    PureLeaderExcision {
+        leader: AuditPredictedLeaderSpan,
+    },
+    LeaderPlusMatureRemainder {
+        leader: AuditPredictedLeaderSpan,
+        remainder_del_start: usize,
+        remainder_del_end: usize,
+    },
+}
+
+/// Classifies an N-terminal deletion edit `(del_start..del_end, ins_residues)` in reference cargo
+/// coordinates against a predicted `PVTOPO01` leader strictly under `Cytosolic` intent
+/// (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+///
+/// Recognizes exact `del1-k` (`del_start == 0`), Met1-preserving recombinant strips `del2-k`
+/// (`del_start == 1 && wt_residues[0] == Residue::M`), and non-Met `del1-k + ins M`, within
+/// `±2 aa` cleavage tolerance (`del_end >= leader_end0.saturating_sub(2)`).
+#[must_use]
+pub(crate) fn classify_cytosolic_leader_excision(
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    predicted_leader: Option<AuditPredictedLeaderSpan>,
+    wt_residues: &[Residue],
+    del_start: usize,
+    del_end: usize,
+    ins_residues: &[Residue],
+) -> LeaderExcisionOutcome {
+    if intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+        return LeaderExcisionOutcome::NotApplicable;
+    }
+    let Some(leader) = predicted_leader else {
+        return LeaderExcisionOutcome::NotApplicable;
+    };
+    let leader_end0 = leader.end0().min(wt_residues.len());
+    if leader_end0 < 10 || leader_end0 >= wt_residues.len() {
+        return LeaderExcisionOutcome::NotApplicable;
+    }
+    let is_nterm_del =
+        del_start == 0 || (del_start == 1 && wt_residues.first() == Some(&Residue::M));
+    let is_valid_ins = ins_residues.is_empty() || (del_start == 0 && ins_residues == [Residue::M]);
+    if !is_nterm_del || !is_valid_ins || del_end <= del_start {
+        return LeaderExcisionOutcome::NotApplicable;
+    }
+    let min_excise_end = leader_end0.saturating_sub(2);
+    if del_end < min_excise_end {
+        return LeaderExcisionOutcome::NotApplicable;
+    }
+    if del_end <= leader_end0 {
+        LeaderExcisionOutcome::PureLeaderExcision { leader }
+    } else {
+        LeaderExcisionOutcome::LeaderPlusMatureRemainder {
+            leader,
+            remainder_del_start: leader_end0,
+            remainder_del_end: del_end,
+        }
+    }
+}
+
+/// Cohesive inputs for constructing the audit-verified `confirmed_terminal_overhang` mask in
+/// reference cargo coordinates (`INV-AUDIT-OVERHANG-MASK-2`).
+pub(crate) struct OverhangMaskBuildInput<'a> {
+    pub(crate) cargo_len: usize,
+    pub(crate) cargo_offset0: usize,
+    /// Expressed-frame structured-3D mask (`true` iff covered by an admitted experimental domain
+    /// OR an admitted AFDB domain with `pLDDT >= 70`).
+    pub(crate) structured_3d_mask: &'a [bool],
+    /// Expressed-frame AFDB low-`pLDDT < 70` mask (`true` iff covered by AFDB `pLDDT < 70` and
+    /// NOT covered by an experimental domain).
+    pub(crate) afdb_low_plddt_mask: &'a [bool],
+    /// Mapped Pfam `.pdom` spans in expressed coordinates (`cargo_offset0 == 0` for cargo frame).
+    pub(crate) pfam_spans_expressed: &'a [ConstructSpan1],
+    /// `TransmembraneHelix` spans in expressed coordinates.
+    pub(crate) tm_spans_expressed: &'a [ConstructSpan1],
+    /// `true` iff the chain is an outer-membrane β-barrel (`BetaOmp`); fails closed to all `false`.
+    pub(crate) has_beta_omp: bool,
+    /// `LowComplexityIdr` spans in expressed coordinates (corroborating `>= 30 aa` PDB tails).
+    pub(crate) idr_spans_expressed: &'a [ConstructSpan1],
+    /// Validated N-terminal `PVTOPO01` sorting leader in cargo coordinates (masked `false` so
+    /// leaders are governed exclusively by intent-aware excision).
+    pub(crate) predicted_leader: Option<AuditPredictedLeaderSpan>,
+}
+
+/// Construct Audit Layer-2 indel context carrying the parent's predicted `PVTOPO01` cleaved leader
+/// and audit-verified `confirmed_terminal_overhang` mask (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`,
+/// `INV-AUDIT-OVERHANG-MASK-2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AuditIndelLayer2Context {
+    pub(crate) predicted_leader: Option<AuditPredictedLeaderSpan>,
+    pub(crate) confirmed_terminal_overhang: Vec<bool>,
+}
+
+impl AuditIndelLayer2Context {
+    #[inline]
+    #[must_use]
+    pub(crate) fn overhang_slice_for_len(&self, expected_len: usize) -> Option<&[bool]> {
+        (self.confirmed_terminal_overhang.len() == expected_len
+            && self.confirmed_terminal_overhang.iter().any(|&b| b))
+        .then_some(self.confirmed_terminal_overhang.as_slice())
+    }
+
+    /// Derives the per-residue `confirmed_terminal_overhang` mask in reference cargo coordinates
+    /// strictly gated on `3d_authority && no_pfam_domain && no_tm_helix && no_structured_3d &&
+    /// no_sorting_leader`, applying the conservative `>= 30 aa` uncorroborated partial-PDB guard
+    /// (`INV-AUDIT-OVERHANG-MASK-2`).
+    #[must_use]
+    pub(crate) fn build(inp: &OverhangMaskBuildInput<'_>) -> Self {
+        let len = inp.cargo_len;
+        if len == 0 || inp.has_beta_omp || !inp.structured_3d_mask.iter().any(|&b| b) {
+            return Self {
+                predicted_leader: inp.predicted_leader,
+                confirmed_terminal_overhang: vec![false; len],
+            };
+        }
+        let mut mask = vec![true; len];
+        let mut corroborated_idr = vec![false; len];
+
+        for i in 0..len {
+            let exp0 = inp.cargo_offset0.saturating_add(i);
+            if inp.structured_3d_mask.get(exp0).copied().unwrap_or(false) {
+                mask[i] = false;
+            }
+            if inp.afdb_low_plddt_mask.get(exp0).copied().unwrap_or(false) {
+                corroborated_idr[i] = true;
+            }
+        }
+        let clear_expressed_spans = |spans: &[ConstructSpan1], target: &mut [bool], val: bool| {
+            for &sp in spans {
+                let s0 = usize::from(sp.start_1based().saturating_sub(1));
+                let e0 = usize::from(sp.end_1based());
+                let lo = s0.saturating_sub(inp.cargo_offset0).min(len);
+                let hi = e0.saturating_sub(inp.cargo_offset0).min(len);
+                for slot in &mut target[lo..hi] {
+                    *slot = val;
+                }
+            }
+        };
+        clear_expressed_spans(inp.pfam_spans_expressed, &mut mask, false);
+        clear_expressed_spans(inp.tm_spans_expressed, &mut mask, false);
+        clear_expressed_spans(inp.idr_spans_expressed, &mut corroborated_idr, true);
+
+        if let Some(leader) = inp.predicted_leader {
+            let leader_end0 = leader.end0().min(len);
+            for slot in &mut mask[..leader_end0] {
+                *slot = false;
+            }
+        }
+
+        // Restrict strictly to the contiguous N-terminal prefix `[0..n_run)` and C-terminal
+        // suffix `[c_start..len)` — internal unmodeled loops/stalks (e.g., TfR1 89..121 between
+        // TM 68..88 and PDB 122..760) can never qualify as confirmed terminal overhangs.
+        let mut n_run = 0usize;
+        while n_run < len && mask[n_run] {
+            n_run += 1;
+        }
+        let mut c_start = len;
+        while c_start > n_run && mask[c_start - 1] {
+            c_start -= 1;
+        }
+        for slot in &mut mask[n_run..c_start] {
+            *slot = false;
+        }
+
+        // Conservative partial-PDB guard (`>= 30 aa` unmodeled terminal segment lacking both
+        // AFDB low-pLDDT < 70 and 1D IDR corroboration fails closed to `false` from the first
+        // uncorroborated residue inward so the overhang remains a contiguous terminal prefix/suffix).
+        if n_run >= UNCORROBORATED_PARTIAL_PDB_OVERHANG_CAP_AA {
+            let mut keep_n = 0usize;
+            while keep_n < n_run && corroborated_idr[keep_n] {
+                keep_n += 1;
+            }
+            for slot in &mut mask[keep_n..n_run] {
+                *slot = false;
+            }
+        }
+        if len.saturating_sub(c_start) >= UNCORROBORATED_PARTIAL_PDB_OVERHANG_CAP_AA {
+            let mut keep_c = len;
+            while keep_c > c_start && corroborated_idr[keep_c - 1] {
+                keep_c -= 1;
+            }
+            for slot in &mut mask[c_start..keep_c] {
+                *slot = false;
+            }
+        }
+
+        Self {
+            predicted_leader: inp.predicted_leader,
+            confirmed_terminal_overhang: mask,
+        }
+    }
+}
 
 /// Minimum batch pairwise identity (`90.0%`) for contextual (non-explicit-parent) batches to stay
 /// in `ParentAnchored` mode instead of routing to clade-level `DivergentOrtholog`.
@@ -705,6 +963,7 @@ impl PvvepProteinLandscape {
 
     /// Evaluates an arbitrary in-frame deletion, insertion, truncation, or mixed indel via
     /// `PVVEP08` `UnifiedMdi` in canonical wire bits (`INV-VEP-CALIBRATION-UNITS-1`).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn score_indel_bits(&self, query_residues: &[Residue]) -> Option<f32> {
         self.score_indel_bits_with_span(query_residues, None)
@@ -713,12 +972,31 @@ impl PvvepProteinLandscape {
     /// Evaluates a single contiguous indel edit `(del_start..del_end, ins_residues)` in 0-based
     /// cargo coordinates in canonical wire bits (`INV-VEP-CALIBRATION-UNITS-1`,
     /// `INV-V60-UNIFIED-SCALE-1`, `INV-V60-AUDIT-INDEL-4`).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn score_indel_span_bits(
         &self,
         del_start: usize,
         del_end: usize,
         ins_residues: &[Residue],
+    ) -> Option<f32> {
+        self.score_indel_span_bits_with_policy(
+            del_start,
+            del_end,
+            ins_residues,
+            AuditIndelPolicy::NONE,
+        )
+    }
+
+    /// Evaluates a single contiguous indel edit with an opt-in Layer-2 [`AuditIndelPolicy`] in
+    /// canonical wire bits (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`, `INV-AUDIT-OVERHANG-MATH-3`).
+    #[must_use]
+    pub(crate) fn score_indel_span_bits_with_policy(
+        &self,
+        del_start: usize,
+        del_end: usize,
+        ins_residues: &[Residue],
+        audit_policy: AuditIndelPolicy<'_>,
     ) -> Option<f32> {
         let ds0 = del_start.min(self.wt_ascii.len());
         let de0 = del_end.max(ds0).min(self.wt_ascii.len());
@@ -732,12 +1010,13 @@ impl PvvepProteinLandscape {
             .analytical_3d
             .as_ref()
             .map(OwnedAnalyticalIndel3d::as_bundle);
-        let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
             &self.fused,
             &self.wt_aa,
             (ds0, de0),
             &ins_ascii,
             bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
+            audit_policy,
         );
         if !score_nats.is_finite() {
             return None;
@@ -751,6 +1030,7 @@ impl PvvepProteinLandscape {
     /// Evaluates an indel edit with an optional explicit 0-based `(del_start, del_end, ins_end)`
     /// span in cargo coordinates, preserving exact flank-homologous deletion spans without
     /// prefix/suffix byte re-alignment (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn score_indel_bits_with_span(
         &self,
@@ -774,7 +1054,12 @@ impl PvvepProteinLandscape {
             },
         );
         let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
-        self.score_indel_span_bits(del_start, del_end, ins_slice)
+        self.score_indel_span_bits_with_policy(
+            del_start,
+            del_end,
+            ins_slice,
+            AuditIndelPolicy::NONE,
+        )
     }
 }
 
@@ -1506,6 +1791,9 @@ pub(crate) struct PrimaryChainVepHandoff {
     pub(crate) primary_cluster_id: Option<ClusterId>,
     pub(crate) cargo_residues: Vec<Residue>,
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
+    /// Stage-4 primary-cargo Layer-2 leader & confirmed-overhang context, borrowed into
+    /// `PvvepBatchEvalInput` strictly when `landscape.ref_residues == cargo_residues`.
+    pub(crate) layer2_ctx: Option<AuditIndelLayer2Context>,
 }
 
 #[inline]
@@ -1863,6 +2151,8 @@ pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
     pub(crate) p3d_opt: Option<&'a PrecomputedCluster3d>,
     pub(crate) msa_ctx: &'a PvvepMsaStageCtx<'a, S>,
     pub(crate) preserve_exact_wt_zero_nn: bool,
+    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    pub(crate) layer2_ctx: Option<&'a AuditIndelLayer2Context>,
 }
 
 /// Result of scoring a single construct against a cached [`PvvepProteinLandscape`].
@@ -1951,6 +2241,8 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
         inp.query_start_offset0,
         inp.reference_accession.clone(),
         &lock_mask,
+        inp.intent,
+        inp.layer2_ctx,
     )
 }
 
@@ -1994,6 +2286,8 @@ fn score_single_construct_on_landscape(
     query_start_offset0: usize,
     reference_accession: Option<String>,
     lock_mask: &[u8],
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    layer2_ctx: Option<&AuditIndelLayer2Context>,
 ) -> Option<PvvepSingleScoredResult> {
     let pair_id =
         compute_pairwise_indel_consistent_identity(query_residues, &landscape.ref_residues);
@@ -2018,6 +2312,8 @@ fn score_single_construct_on_landscape(
                 mutated_positions,
                 reference_accession,
                 pct_id,
+                intent,
+                layer2_ctx,
             )?
         }
     };
@@ -2112,8 +2408,47 @@ fn score_indel_single_result(
     mutated_positions: u16,
     reference_accession: Option<String>,
     pct_id: f32,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    layer2_ctx: Option<&AuditIndelLayer2Context>,
 ) -> Option<PvvepSingleScoredResult> {
-    let total_bits = landscape.score_indel_bits(query_residues)?;
+    let overhang_mask =
+        layer2_ctx.and_then(|ctx| ctx.overhang_slice_for_len(landscape.ref_residues.len()));
+    let mut_ascii: Vec<u8> = query_residues.iter().map(|r| r.to_char() as u8).collect();
+    let (ds0, de0, ie0) = find_indel_edit_span_bytes(&landscape.wt_ascii, &mut_ascii);
+    let ins_slice = &query_residues[ds0..ie0.min(query_residues.len())];
+    let predicted_leader = layer2_ctx.and_then(|ctx| ctx.predicted_leader);
+    let total_bits = match classify_cytosolic_leader_excision(
+        intent,
+        predicted_leader,
+        &landscape.ref_residues,
+        ds0,
+        de0,
+        ins_slice,
+    ) {
+        LeaderExcisionOutcome::PureLeaderExcision { .. } => 0.0_f32,
+        LeaderExcisionOutcome::LeaderPlusMatureRemainder {
+            remainder_del_start,
+            remainder_del_end,
+            ..
+        } => landscape.score_indel_span_bits_with_policy(
+            remainder_del_start,
+            remainder_del_end,
+            &[],
+            AuditIndelPolicy {
+                overhang_mask,
+                exempt_n_prefix_end: remainder_del_start,
+            },
+        )?,
+        LeaderExcisionOutcome::NotApplicable => landscape.score_indel_span_bits_with_policy(
+            ds0,
+            de0,
+            ins_slice,
+            AuditIndelPolicy {
+                overhang_mask,
+                exempt_n_prefix_end: 0,
+            },
+        )?,
+    };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: total_bits,
         msa_total_delta_e: landscape.has_evo().then_some(total_bits),
@@ -2153,10 +2488,14 @@ pub(crate) struct Pvvep3dOnlyEvalInput<'a> {
     pub(crate) vep_model: &'a MappedPvvepModel,
     pub(crate) explicit_parent: Option<&'a ResolvedParentChain>,
     pub(crate) preserve_exact_wt_zero_nn: bool,
+    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    pub(crate) parent_layer2_ctx: Option<&'a AuditIndelLayer2Context>,
 }
 
 struct GlocalVepParentSlice<'a> {
     q_lo: usize,
+    p_lo: usize,
+    p_hi: usize,
     mature_sub: &'a [Residue],
     parent_sub: &'a [Residue],
     ref_to_atom: Vec<Option<usize>>,
@@ -2305,6 +2644,8 @@ fn restrict_parent_slice_to_3d_domain<'a>(
     }
     Some(GlocalVepParentSlice {
         q_lo: new_q_lo,
+        p_lo: new_p_lo,
+        p_hi: new_p_hi,
         mature_sub: &mature[new_q_lo..=lq_m],
         parent_sub,
         ref_to_atom: narrowed_ref_to_atom,
@@ -2318,6 +2659,8 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
     p3d: &PrecomputedCluster3d,
     active_3d: &[Residue],
     mature_start_offset0: usize,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    parent_leader: Option<AuditPredictedLeaderSpan>,
 ) -> Option<GlocalVepParentSlice<'a>> {
     let (aln, proj) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
         mature,
@@ -2327,7 +2670,18 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
     )?;
     let initiator_m1_exemption = aln.initiator_m1_exemption;
     let (fq, last_q, fp, last_p) = (aln.q_lo, aln.q_hi, aln.p_lo, aln.p_hi);
-    let q_lo = if initiator_m1_exemption.is_exempt() || fq >= GLOCAL_OVERHANG_TRIM_LEN {
+    let excised_leader_end0 = parent_leader
+        .map(AuditPredictedLeaderSpan::end0)
+        .filter(|&le| fp > 0 && fp >= le.saturating_sub(2));
+    let retain_secreted_leader = excised_leader_end0.is_some()
+        && intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic;
+    let short_n_trunc = excised_leader_end0.is_none()
+        && !initiator_m1_exemption.is_exempt()
+        && fp > 0
+        && fp < GLOCAL_OVERHANG_TRIM_LEN;
+    let q_lo = if retain_secreted_leader || (short_n_trunc && fq < GLOCAL_OVERHANG_TRIM_LEN) {
+        0
+    } else if initiator_m1_exemption.is_exempt() || fq >= GLOCAL_OVERHANG_TRIM_LEN {
         fq
     } else {
         0
@@ -2338,7 +2692,15 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
     } else {
         mature.len() - 1
     };
-    let p_lo_pre = if initiator_m1_exemption.is_exempt() || fp >= GLOCAL_OVERHANG_TRIM_LEN {
+    let p_lo_pre = if retain_secreted_leader {
+        0
+    } else if let Some(le) = excised_leader_end0
+        && intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+    {
+        fp.min(le)
+    } else if short_n_trunc {
+        0
+    } else if initiator_m1_exemption.is_exempt() || fp >= GLOCAL_OVERHANG_TRIM_LEN {
         fp
     } else {
         0
@@ -2390,6 +2752,8 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
     }
     Some(GlocalVepParentSlice {
         q_lo,
+        p_lo,
+        p_hi,
         mature_sub,
         parent_sub,
         ref_to_atom,
@@ -2419,17 +2783,38 @@ fn build_exact_wt_vep_3d_only_summary(
     }
 }
 
+pub(crate) fn slice_layer2_ctx_to_parent_sub(
+    ctx: &AuditIndelLayer2Context,
+    p_lo: usize,
+    p_hi_inclusive: usize,
+) -> AuditIndelLayer2Context {
+    let end_excl = p_hi_inclusive.saturating_add(1);
+    let confirmed_terminal_overhang = ctx
+        .confirmed_terminal_overhang
+        .get(p_lo..end_excl)
+        .map_or_default(<[bool]>::to_vec);
+    let predicted_leader = if p_lo == 0 {
+        ctx.predicted_leader
+            .filter(|l| l.end0() < confirmed_terminal_overhang.len())
+    } else {
+        None
+    };
+    AuditIndelLayer2Context {
+        predicted_leader,
+        confirmed_terminal_overhang,
+    }
+}
+
 fn score_3d_only_parent_slice<S: VaultStorage>(
     inp: &Pvvep3dOnlyEvalInput<'_>,
     parent_label: &str,
-    parent_sub: &[Residue],
-    mature_sub: &[Residue],
+    slice: &GlocalVepParentSlice<'_>,
     query_start_offset0: usize,
     cache: &mut ChainVepCache,
 ) -> Option<ConstructFitnessSummary> {
     let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest::unwindowed(
         inp.vep_model,
-        parent_sub,
+        slice.parent_sub,
         Some(inp.p3d),
         None,
         false,
@@ -2445,12 +2830,17 @@ fn score_3d_only_parent_slice<S: VaultStorage>(
             .as_deref()
             .and_then(|c| c.interface_mask.as_deref()),
     );
+    let sub_layer2 = inp
+        .parent_layer2_ctx
+        .map(|ctx| slice_layer2_ctx_to_parent_sub(ctx, slice.p_lo, slice.p_hi));
     score_single_construct_on_landscape(
         &landscape,
-        mature_sub,
+        slice.mature_sub,
         query_start_offset0,
         Some(parent_label.to_owned()),
         &lock_mask,
+        inp.intent,
+        sub_layer2.as_ref(),
     )
     .map(|r| r.summary)
 }
@@ -2464,12 +2854,15 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     let anchor = ReferenceAnchor::ExplicitParent {
         label: parent.label.clone(),
     };
+    let parent_leader = inp.parent_layer2_ctx.and_then(|ctx| ctx.predicted_leader);
     let Some(slice) = extract_glocal_vep_explicit_parent_slice(
         inp.mature_residues,
         &parent.residues,
         inp.p3d,
         active_3d,
         inp.mature_start_offset0,
+        inp.intent,
+        parent_leader,
     ) else {
         let parent_has_3d = !parent.residues.is_empty()
             && (parent.residues.as_slice() == active_3d
@@ -2506,8 +2899,7 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         score_3d_only_parent_slice::<S>(
             inp,
             &parent.label,
-            slice.parent_sub,
-            slice.mature_sub,
+            &slice,
             inp.mature_start_offset0.saturating_add(slice.q_lo),
             cache,
         )?
@@ -2591,6 +2983,7 @@ pub(crate) struct PvvepBatchEvalInput<'a> {
     pub(crate) explicit_edits: Option<&'a [ExplicitParentEditAlignment]>,
     pub(crate) is_explicit_parent_anchor: bool,
     pub(crate) hoisted_for_ultraconserved: Option<&'a HoistedClusterEpistasisTable>,
+    pub(crate) layer2_ctx: Option<&'a AuditIndelLayer2Context>,
 }
 
 fn find_cargo_offset_in_expressed(expressed_opt: Option<&[Residue]>, cargo: &[Residue]) -> usize {
@@ -3043,10 +3436,70 @@ pub(crate) fn count_ultraconserved_del_span_violations(
     count
 }
 
+fn is_del_pos_in_confirmed_terminal_overhang(
+    ref_residues: &[Residue],
+    overhang_mask: Option<&[bool]>,
+    events: &[ConstructMutationEvent],
+    cargo_offset0: usize,
+    cargo_pos: usize,
+) -> bool {
+    let Some(mask) = overhang_mask else {
+        return false;
+    };
+    let ref_len = ref_residues.len();
+    if mask.len() != ref_len || cargo_pos >= ref_len || !mask[cargo_pos] {
+        return false;
+    }
+    let cargo_end0 = cargo_offset0.saturating_add(ref_len);
+    let wt_starts_met = ref_residues.first() == Some(&Residue::M);
+    events.iter().any(|ev| {
+        let ConstructMutationEvent::DelSpan { start1, end1 } = *ev else {
+            return false;
+        };
+        if start1 == 0 || end1 < start1 {
+            return false;
+        }
+        let s0 = usize::from(start1).saturating_sub(1);
+        let e0 = usize::from(end1).saturating_sub(1);
+        if e0 < cargo_offset0 || s0 >= cargo_end0 {
+            return false;
+        }
+        let s_cargo = s0.saturating_sub(cargo_offset0);
+        let e_cargo_excl = e0
+            .saturating_sub(cargo_offset0)
+            .min(ref_len.saturating_sub(1))
+            .saturating_add(1);
+        if cargo_pos < s_cargo || cargo_pos >= e_cargo_excl {
+            return false;
+        }
+        let touches_n = s_cargo == 0 || (s_cargo == 1 && wt_starts_met);
+        if touches_n {
+            let mut n_end = s_cargo;
+            while n_end < e_cargo_excl && mask[n_end] {
+                n_end += 1;
+            }
+            if cargo_pos < n_end {
+                return true;
+            }
+        }
+        if e_cargo_excl == ref_len {
+            let mut c_start = e_cargo_excl;
+            while c_start > s_cargo && mask[c_start - 1] {
+                c_start -= 1;
+            }
+            if cargo_pos >= c_start {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 fn count_ultraconserved_violations(
     ctx: &BatchEntrySharedCtx<'_>,
     substitutions: &[(usize, u8)],
     events: &[ConstructMutationEvent],
+    exempt_leader_prefix_end0: usize,
 ) -> u16 {
     let Some(table) = ctx.inp.hoisted_for_ultraconserved else {
         return 0;
@@ -3082,36 +3535,22 @@ fn count_ultraconserved_violations(
     }
     let cargo_offset0 = ctx.track_span.cargo_offset0;
     let ref_len = ref_residues.len();
-    let cargo_end0 = cargo_offset0.saturating_add(ref_len);
-    let is_terminal_unmodeled_3d_del_pos = |cargo_pos: usize| -> bool {
-        if landscape.fitness_source != FitnessSource::PvvepDual3dEvo
-            || !landscape.is_site_unmodeled_3d(cargo_pos)
-        {
-            return false;
-        }
-        events.iter().any(|ev| {
-            let ConstructMutationEvent::DelSpan { start1, end1 } = *ev else {
-                return false;
-            };
-            if start1 == 0 || end1 < start1 {
-                return false;
-            }
-            let s0 = usize::from(start1).saturating_sub(1);
-            let e0 = usize::from(end1).saturating_sub(1);
-            if e0 < cargo_offset0 || s0 >= cargo_end0 {
-                return false;
-            }
-            let s_cargo = s0.saturating_sub(cargo_offset0);
-            let e_cargo = e0
-                .saturating_sub(cargo_offset0)
-                .min(ref_len.saturating_sub(1));
-            let touches_terminus = s_cargo == 0 || e_cargo + 1 >= ref_len;
-            touches_terminus && (s_cargo..=e_cargo).contains(&cargo_pos)
-        })
-    };
+    let overhang_mask = ctx
+        .inp
+        .layer2_ctx
+        .and_then(|c| c.overhang_slice_for_len(ref_len));
     let del_count =
         count_ultraconserved_del_span_violations(events, cargo_offset0, ref_len, |cargo_pos| {
-            !is_terminal_unmodeled_3d_del_pos(cargo_pos)
+            let exempt_leader = cargo_pos < exempt_leader_prefix_end0;
+            let exempt_overhang = is_del_pos_in_confirmed_terminal_overhang(
+                ref_residues,
+                overhang_mask,
+                events,
+                cargo_offset0,
+                cargo_pos,
+            );
+            !exempt_leader
+                && !exempt_overhang
                 && ref_to_col
                     .get(cargo_pos)
                     .copied()
@@ -3267,16 +3706,33 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
     sort_and_rank_batch_entries(&mut entries);
     let multi_mutant_mode =
         detect_batch_multi_mutant_mode(&entries, landscape.has_evo() || landscape.has_3d());
+    let mut epistemic_note =
+        BatchLeaderboardMeta::build_epistemic_note(landscape.fitness_source, &entries);
+    let any_cytosolic_leader_excised = entries.iter().any(|e| {
+        e.site
+            .as_deref()
+            .is_some_and(|s| s.contains("cytosolic_leader_excision_exempt"))
+    });
+    if any_cytosolic_leader_excised
+        && let Some(leader) = inp.layer2_ctx.and_then(|c| c.predicted_leader)
+    {
+        let leader_note = format!(
+            "Intent-aware cytosolic leader excision exempted predicted PVTOPO01 {} (1..={}) deletion(s) from trafficking-loss evolutionary penalty; full evolutionary penalty applies under secreted/membrane intent.",
+            leader.kind.display_label(),
+            leader.end_1based.get(),
+        );
+        epistemic_note = Some(match epistemic_note {
+            Some(existing) => format!("{existing} {leader_note}"),
+            None => leader_note,
+        });
+    }
     let meta = BatchLeaderboardMeta {
         ranking_mode: BatchRankingMode::ParentAnchored,
         fitness_source: landscape.fitness_source,
         msa_neff: landscape.has_evo().then_some(landscape.neff),
         vep_model: Some(landscape.vep_model_label.clone()),
         multi_mutant_mode,
-        epistemic_note: BatchLeaderboardMeta::build_epistemic_note(
-            landscape.fitness_source,
-            &entries,
-        ),
+        epistemic_note,
     };
     Ok(Some((meta, entries)))
 }
@@ -3653,7 +4109,7 @@ fn score_batch_substitution_entry(
         ctx.track_span.cargo_offset0,
         muts,
     );
-    let ultra_viol = count_ultraconserved_violations(ctx, muts, &[]);
+    let ultra_viol = count_ultraconserved_violations(ctx, muts, &[], 0);
     let Some(scored) = score_batch_sub_with_chromophore_guard(
         ctx,
         &cand,
@@ -3850,6 +4306,7 @@ fn extend_batch_3d_coverage_with_indel_events(
     site_track: Option<&pvault_core::epistasis::PerResidue3dSiteTrack>,
     cargo_offset0: usize,
     events: &[ConstructMutationEvent],
+    exempt_leader_prefix_end0: usize,
     coverage: &mut Batch3dSiteCoveragePartition,
 ) {
     if !landscape.has_3d() {
@@ -3877,7 +4334,9 @@ fn extend_batch_3d_coverage_with_indel_events(
                 let s0 = usize::from(start1).saturating_sub(1);
                 let e0 = usize::from(end1).saturating_sub(1);
                 for exp0 in s0..=e0 {
-                    if let Some(p) = exp0.checked_sub(cargo_offset0) {
+                    if let Some(p) = exp0.checked_sub(cargo_offset0)
+                        && p >= exempt_leader_prefix_end0
+                    {
                         observe(p);
                     }
                 }
@@ -4009,6 +4468,97 @@ fn unscored_indel_batch_entry(inp: UnscoredIndelEntryInput<'_>) -> ConstructBatc
     })
 }
 
+struct BatchIndelLayer2Resolution {
+    excised_leader: Option<AuditPredictedLeaderSpan>,
+    exempt_leader_prefix_end0: usize,
+    all_gaps_pure_leader_excision: bool,
+}
+
+fn resolve_batch_indel_layer2(
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    predicted_leader: Option<AuditPredictedLeaderSpan>,
+    ref_residues: &[Residue],
+    gap_edits: &[(usize, usize, Vec<Residue>)],
+) -> BatchIndelLayer2Resolution {
+    let mut excised_leader = None;
+    let mut exempt_leader_prefix_end0 = 0usize;
+    let mut all_pure = !gap_edits.is_empty();
+    for (del_start, del_end, ins_residues) in gap_edits {
+        match classify_cytosolic_leader_excision(
+            intent,
+            predicted_leader,
+            ref_residues,
+            *del_start,
+            *del_end,
+            ins_residues,
+        ) {
+            LeaderExcisionOutcome::PureLeaderExcision { leader } => {
+                excised_leader = Some(leader);
+                exempt_leader_prefix_end0 = exempt_leader_prefix_end0.max(*del_end);
+            }
+            LeaderExcisionOutcome::LeaderPlusMatureRemainder {
+                leader,
+                remainder_del_start,
+                ..
+            } => {
+                excised_leader = Some(leader);
+                exempt_leader_prefix_end0 = exempt_leader_prefix_end0.max(remainder_del_start);
+                all_pure = false;
+            }
+            LeaderExcisionOutcome::NotApplicable => {
+                all_pure = false;
+            }
+        }
+    }
+    BatchIndelLayer2Resolution {
+        excised_leader,
+        exempt_leader_prefix_end0,
+        all_gaps_pure_leader_excision: all_pure,
+    }
+}
+
+fn format_site_with_cytosolic_leader_provenance(
+    existing: Option<String>,
+    kind: AuditPredictedLeaderKind,
+) -> String {
+    const EXEMPT_TOKEN: &str = "cytosolic_leader_excision_exempt";
+    let tag = kind.site_tag();
+    let mut out = existing.unwrap_or_default();
+    let has_tag = out
+        .split([',', ';', ' '])
+        .any(|tok| tok.trim().eq_ignore_ascii_case(tag));
+    if !has_tag {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(tag);
+    }
+    if !out.contains(EXEMPT_TOKEN) {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(EXEMPT_TOKEN);
+    }
+    out
+}
+
+fn format_pure_leader_excision_primary_edit(
+    cargo_offset0: usize,
+    gap_edits: &[(usize, usize, Vec<Residue>)],
+) -> Option<String> {
+    let &(del_start, del_end, _) = gap_edits.first()?;
+    if del_end <= del_start {
+        return None;
+    }
+    let s1 = cargo_offset0.saturating_add(del_start + 1);
+    let e1 = cargo_offset0.saturating_add(del_end);
+    if s1 == e1 {
+        Some(format!("del{s1} (leader_excised, +0.00)"))
+    } else {
+        Some(format!("del{s1}-{e1} (leader_excised, +0.00)"))
+    }
+}
+
 struct DecomposedIndelScores {
     sub_scored: Option<LandscapeSubScore>,
     total_bits: f32,
@@ -4020,6 +4570,8 @@ fn score_decomposed_indel_events(
     subs: &[(usize, u8)],
     gap_edits: &[(usize, usize, Vec<Residue>)],
     abstain_sub_3d_chromophore: bool,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    layer2_ctx: Option<&AuditIndelLayer2Context>,
 ) -> Result<DecomposedIndelScores, bool> {
     let sub_scored = if subs.is_empty() {
         None
@@ -4030,12 +4582,48 @@ fn score_decomposed_indel_events(
         }
         Some(s)
     };
+    let overhang_mask =
+        layer2_ctx.and_then(|c| c.overhang_slice_for_len(landscape.ref_residues.len()));
+    let predicted_leader = layer2_ctx.and_then(|c| c.predicted_leader);
     let mut total_bits_f64 = sub_scored.map_or(0.0_f64, |s| f64::from(s.delta_e_total));
     let mut gap_scores: Vec<f32> = Vec::with_capacity(gap_edits.len());
     for (del_start, del_end, ins_residues) in gap_edits {
-        let gap_bits = landscape
-            .score_indel_span_bits(*del_start, *del_end, ins_residues)
-            .ok_or(false)?;
+        let gap_bits = match classify_cytosolic_leader_excision(
+            intent,
+            predicted_leader,
+            &landscape.ref_residues,
+            *del_start,
+            *del_end,
+            ins_residues,
+        ) {
+            LeaderExcisionOutcome::PureLeaderExcision { .. } => 0.0_f32,
+            LeaderExcisionOutcome::LeaderPlusMatureRemainder {
+                remainder_del_start,
+                remainder_del_end,
+                ..
+            } => landscape
+                .score_indel_span_bits_with_policy(
+                    remainder_del_start,
+                    remainder_del_end,
+                    &[],
+                    AuditIndelPolicy {
+                        overhang_mask,
+                        exempt_n_prefix_end: remainder_del_start,
+                    },
+                )
+                .ok_or(false)?,
+            LeaderExcisionOutcome::NotApplicable => landscape
+                .score_indel_span_bits_with_policy(
+                    *del_start,
+                    *del_end,
+                    ins_residues,
+                    AuditIndelPolicy {
+                        overhang_mask,
+                        exempt_n_prefix_end: 0,
+                    },
+                )
+                .ok_or(false)?,
+        };
         total_bits_f64 += f64::from(gap_bits);
         gap_scores.push(gap_bits);
     }
@@ -4106,6 +4694,8 @@ fn score_batch_indel_with_chromophore_guard(
         subs,
         gap_edits,
         all_muts_disrupt_chromophore,
+        ctx.inp.query.intent,
+        ctx.inp.layer2_ctx,
     )
 }
 
@@ -4121,6 +4711,7 @@ struct ScoredIndelFinalizeInput<'a> {
     scored: DecomposedIndelScores,
     site_annotation: pvault_core::epistasis::BatchSiteAnnotation,
     coverage: Batch3dSiteCoveragePartition,
+    layer2_res: BatchIndelLayer2Resolution,
 }
 
 fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> ConstructBatchRankEntry {
@@ -4134,8 +4725,9 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         subs,
         gap_edits,
         scored,
-        site_annotation,
+        mut site_annotation,
         coverage,
+        layer2_res,
     } = inp;
     let cargo_offset0 = track_span.cargo_offset0;
     let (unscored_positions, scored_sub_count) = collect_indel_sub_unscored_and_count(
@@ -4147,6 +4739,12 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
     let scored_edit_count = u16::try_from(scored_sub_count.saturating_add(gap_edits.len()))
         .unwrap_or(u16::MAX)
         .max(1);
+    if let Some(leader) = layer2_res.excised_leader {
+        site_annotation.site = Some(format_site_with_cytosolic_leader_provenance(
+            site_annotation.site,
+            leader.kind,
+        ));
+    }
     let mut guards = site_annotation.guards;
     if landscape.fitness_source == FitnessSource::PvvepDual3dEvo
         && !coverage.unmodeled_3d_sites.is_empty()
@@ -4175,7 +4773,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         Some((site, indiv_score)) => (Some(site), Some(indiv_score)),
         None => (cand.disulfide_break_site, None),
     };
-    scored_batch_rank_entry(ScoredBatchEntrySpec {
+    let mut entry = scored_batch_rank_entry(ScoredBatchEntrySpec {
         construct_idx: cand.construct_idx,
         construct_label: cand.construct_label,
         ranking_mode: BatchRankingMode::ParentAnchored,
@@ -4200,7 +4798,11 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
         has_template_mismatch_abstained: scored
             .sub_scored
             .is_some_and(|s| s.has_template_mismatch_abstained),
-    })
+    });
+    if subs.is_empty() && layer2_res.all_gaps_pure_leader_excision {
+        entry.primary_edit = format_pure_leader_excision_primary_edit(cargo_offset0, gap_edits);
+    }
+    entry
 }
 
 fn score_batch_indel_entry(
@@ -4216,6 +4818,12 @@ fn score_batch_indel_entry(
         &landscape.ref_residues,
         cand.cand_res,
         cand.explicit_cargo_pairs,
+    );
+    let layer2_res = resolve_batch_indel_layer2(
+        ctx.inp.query.intent,
+        ctx.inp.layer2_ctx.and_then(|c| c.predicted_leader),
+        &landscape.ref_residues,
+        &gap_edits,
     );
     let triad_mode = ChromophoreTriadCheckMode::BatchParentTrack {
         parent_cargo_residues: &landscape.ref_residues,
@@ -4236,9 +4844,15 @@ fn score_batch_indel_entry(
         ctx.inp.site_track,
         cargo_offset0,
         cand.events,
+        layer2_res.exempt_leader_prefix_end0,
         &mut coverage,
     );
-    let ultra_viol = count_ultraconserved_violations(ctx, &subs, cand.events);
+    let ultra_viol = count_ultraconserved_violations(
+        ctx,
+        &subs,
+        cand.events,
+        layer2_res.exempt_leader_prefix_end0,
+    );
     let scored = match score_batch_indel_with_chromophore_guard(
         ctx,
         &cand,
@@ -4275,6 +4889,7 @@ fn score_batch_indel_entry(
         scored,
         site_annotation,
         coverage,
+        layer2_res,
     })
 }
 

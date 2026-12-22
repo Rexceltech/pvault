@@ -445,7 +445,7 @@ pub(in crate::chain_eval) fn drop_leading_residue_from_map(
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(in crate::chain_eval) struct AlignedExplicitParentSlice {
+pub(crate) struct AlignedExplicitParentSlice {
     pub(in crate::chain_eval) q_lo: usize,
     pub(in crate::chain_eval) q_hi: usize,
     pub(in crate::chain_eval) p_lo: usize,
@@ -531,7 +531,7 @@ pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent_with_proj(
 }
 
 #[inline]
-pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent(
+pub(crate) fn align_query_slice_to_explicit_parent(
     query_slice: &[Residue],
     parent_res: &[Residue],
     min_query_cov_pct: Option<usize>,

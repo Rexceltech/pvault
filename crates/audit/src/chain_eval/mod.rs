@@ -35,8 +35,6 @@ pub(crate) use self::diagnostics_view::{
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
-pub(crate) use self::domain_cover::compute_aligned_span_and_unaudited_segments_with_topology;
-#[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::TradeoffConservationSignal;
 #[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::{
@@ -62,6 +60,12 @@ pub(crate) use self::domain_cover::{
     CachedDomainEvoEntry, DomainCoverSegment, collect_pass1_cover_indices_and_uncovered,
     compute_domain_cover_topologies, extract_effective_domain_topology,
     find_uncovered_domain_segments, is_flank_idr_or_sp_tm_overhang,
+};
+#[cfg(test)]
+pub(crate) use self::domain_cover::{
+    align_query_slice_to_explicit_parent,
+    compute_aligned_span_and_unaudited_segments_with_topology,
+    resolve_stage2_explicit_parent_slice_bounds,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
@@ -397,6 +401,8 @@ pub(crate) struct SingleChainAuditOutput {
     pub(crate) primary_cluster_id: Option<ClusterId>,
     /// Flat per-residue 3D/1D site track rebased to expressed coordinates (`RM-171`).
     pub(crate) site_track: PerResidue3dSiteTrack,
+    /// Stage-4 primary-cargo Layer-2 leader & confirmed-overhang context (`RM-187`).
+    pub(crate) layer2_ctx: Option<pvvep::AuditIndelLayer2Context>,
 }
 
 /// Optional `PVVEP07` model and per-chain cache handoff for primary-chain batch & DMS evaluation.
@@ -1642,43 +1648,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     }
 }
 
-fn experimental_3d_starts_after_sp(
-    spine: &PrecomputedChainSpine,
-    cleavage_pos: pvault_core::types::ConstructPos1,
-    cargo_len: usize,
-) -> bool {
-    let Some(p3d_ctx) = spine.pre_resolved_3d.as_deref() else {
-        return false;
-    };
-    if !p3d_ctx
-        .resolved_3d
-        .structure_source
-        .is_some_and(pvault_core::types::StructureSource::is_experimental)
-    {
-        return false;
-    }
-    let Some(proj) = spine.core.projection.as_ref() else {
-        return false;
-    };
-    let sp_end0 = usize::from(cleavage_pos.get()).min(cargo_len);
-    for q0 in 0..sp_end0 {
-        if proj.construct_to_atom_usize(q0).is_some() {
-            return false;
-        }
-    }
-    let mut downstream_modeled = 0usize;
-    for q0 in sp_end0..cargo_len {
-        if proj.construct_to_atom_usize(q0).is_some() {
-            downstream_modeled += 1;
-            if downstream_modeled >= 40 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn evaluate_chain_predicted_sp_clamp(
+/// Evaluates predicted signal-peptide boundary clamping against verified 3D disulfide anchors
+/// (`&spine.core.anchors`) and, strictly under legacy 1D HMM fallback (`spine.pvtopo.is_none()`),
+/// homology-projected Pfam `.pdom` spans (`INV-P1-2B-SP-CLAMP-AUTHORITY-1`,
+/// `INV-W1-PVTOPO-TM-AUTHORITY-3`).
+///
+/// When `PVTOPO01 v3` is the active topology authority (`spine.pvtopo.is_some()`), legacy
+/// Pfam-overlap SP clamping/retraction is retired uniformly across AFDB and experimental
+/// structures so short secreted preproproteins whose Pfam HMM starts inside the signal peptide
+/// (e.g., `Q8NG41` `NPB_HUMAN`, SP `1..24`, `PF15180` `6..124`) retain their predicted SP
+/// cleavage with 100% WT≡mutant continuity and zero curated-SP special-casing.
+pub(crate) fn evaluate_chain_predicted_sp_clamp(
     frame: CargoToExpressedFrame,
     resolved_sp: ResolvedSignalPeptide,
     sp_start1: u16,
@@ -1692,36 +1672,22 @@ fn evaluate_chain_predicted_sp_clamp(
     let ResolvedSignalPeptide::Active { cleavage_pos, .. } = resolved_sp else {
         return PredictedSpClampOutcome::Unchanged;
     };
-    let pdom_spans: &[LabeledDomainSpan] = match pre_domak_pdom.origin {
-        PdomSpanOrigin::HomologyProjected => &pre_domak_pdom.spans,
-        PdomSpanOrigin::ReviewedExactReferenceFallback => &[],
+    let pdom_spans: &[LabeledDomainSpan] = if spine.pvtopo.is_some() {
+        &[]
+    } else {
+        match pre_domak_pdom.origin {
+            PdomSpanOrigin::HomologyProjected => &pre_domak_pdom.spans,
+            PdomSpanOrigin::ReviewedExactReferenceFallback => &[],
+        }
     };
     let len_u16 = u16::try_from(cargo_len).unwrap_or(u16::MAX);
-    if experimental_3d_starts_after_sp(spine, cleavage_pos, cargo_len) {
-        let filtered: Vec<LabeledDomainSpan> = pdom_spans
-            .iter()
-            .filter(|dom| {
-                !(dom.span.start_1based() <= sp_start1.saturating_add(14)
-                    && dom.span.start_1based() < cleavage_pos.get())
-            })
-            .cloned()
-            .collect();
-        biology::evaluate_predicted_sp_clamp(
-            sp_start1,
-            cleavage_pos,
-            len_u16,
-            &filtered,
-            &spine.core.anchors,
-        )
-    } else {
-        biology::evaluate_predicted_sp_clamp(
-            sp_start1,
-            cleavage_pos,
-            len_u16,
-            pdom_spans,
-            &spine.core.anchors,
-        )
-    }
+    biology::evaluate_predicted_sp_clamp(
+        sp_start1,
+        cleavage_pos,
+        len_u16,
+        pdom_spans,
+        &spine.core.anchors,
+    )
 }
 
 fn reconcile_clamped_sp_outcome(
@@ -3251,6 +3217,8 @@ fn assemble_stage4_chain_output(
         cleared_cofactor_pocket_mask,
     );
     let topology_spans = std::mem::take(&mut stage3.topology_spans);
+    let primary_layer2_ctx =
+        build_stage4_primary_layer2_context(input, stage1, &stage3, &domains, &topology_spans);
     let interchain_disulfide_coverage = InterchainDisulfideCoverage::resolve(
         input.stoichiometry,
         stage1.bio.cys_count,
@@ -3303,7 +3271,124 @@ fn assemble_stage4_chain_output(
         primary_3d: epi_msa.primary_3d,
         primary_cluster_id,
         site_track,
+        layer2_ctx: primary_layer2_ctx,
     }
+}
+
+/// Computes expressed-frame `(structured_3d_mask, afdb_low_plddt_mask)` directly from finalized
+/// Stage-3 projected 3D domains (`INV-AUDIT-OVERHANG-MASK-2`):
+/// - `structured_3d_mask[exp0] == true` iff ANY admitted experimental domain maps `exp0` OR ANY
+///   admitted AFDB predicted domain maps `exp0` with `pLDDT >= 70`.
+/// - `afdb_low_plddt_mask[exp0] == true` iff ANY admitted AFDB predicted domain maps `exp0` with
+///   `pLDDT < 70` AND no admitted experimental domain covers `exp0`.
+fn compute_stage4_structured_and_afdb_low_plddt_masks(
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    expressed_len: usize,
+) -> (Vec<bool>, Vec<bool>) {
+    const AFDB_STRUCTURED_MIN_PLDDT: u8 = 70;
+    let mut exp_modeled = vec![false; expressed_len];
+    let mut structured = vec![false; expressed_len];
+    let mut afdb_low_plddt = vec![false; expressed_len];
+    for dom in domains {
+        let is_experimental = dom
+            .template
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental);
+        let quality = dom.template.quality_track();
+        for (local0, atom_opt) in dom
+            .projection
+            .construct_to_atom
+            .iter()
+            .take(dom.residue_map.domain_len())
+            .enumerate()
+        {
+            let Some(a_idx) = atom_opt.map(pvault_core::types::Pos0::as_usize) else {
+                continue;
+            };
+            let Some(exp0) = dom.residue_map.local_to_construct0(local0) else {
+                continue;
+            };
+            if exp0 >= expressed_len {
+                continue;
+            }
+            if is_experimental {
+                exp_modeled[exp0] = true;
+                structured[exp0] = true;
+            } else if let Some(plddt) = quality.decoded_predicted_plddt_at(a_idx) {
+                if plddt >= AFDB_STRUCTURED_MIN_PLDDT {
+                    structured[exp0] = true;
+                } else {
+                    afdb_low_plddt[exp0] = true;
+                }
+            } else {
+                structured[exp0] = true;
+            }
+        }
+    }
+    for exp0 in 0..expressed_len {
+        if exp_modeled[exp0] {
+            afdb_low_plddt[exp0] = false;
+        }
+    }
+    (structured, afdb_low_plddt)
+}
+
+/// Assembles the Stage-4 primary-cargo [`pvvep::AuditIndelLayer2Context`] in strictly forward-DAG
+/// order (`INV-W3-FORWARD-DAG-1`, `INV-AUDIT-INTENT-LEADER-OVERHANG-1`, `INV-AUDIT-OVERHANG-MASK-2`).
+fn build_stage4_primary_layer2_context(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage3: &ChainStructureStage3,
+    domains: &[ConstructDomainSpanDto],
+    topology_spans: &[TopologySpanDto],
+) -> Option<pvvep::AuditIndelLayer2Context> {
+    let cargo_len = input.chain.residues.len();
+    if cargo_len == 0 {
+        return None;
+    }
+    let cargo_offset0 = stage1.frame.cargo_offset0();
+    let expressed_len = input.expressed_chain.residues.len();
+    let predicted_leader = input.spine.pvtopo.as_ref().and_then(|pvtopo| {
+        pvtopo.extract_validated_predicted_leader(
+            stage1.signal_peptide_cleavage_pos,
+            stage1.organelle_transit_verdict,
+            cargo_len,
+        )
+    });
+    let (structured_3d_mask, afdb_low_plddt_mask) =
+        compute_stage4_structured_and_afdb_low_plddt_masks(
+            &stage3.structural_model.domains,
+            expressed_len,
+        );
+    let pfam_spans_expressed: Vec<ConstructSpan1> = domains
+        .iter()
+        .filter(|d| d.source == super::dto::ConstructDomainSource::PfamPdom)
+        .map(|d| d.span)
+        .collect();
+    let tm_spans_expressed: Vec<ConstructSpan1> = topology_spans
+        .iter()
+        .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+        .map(|ts| ts.span)
+        .collect();
+    let idr_spans_expressed: Vec<ConstructSpan1> = topology_spans
+        .iter()
+        .filter(|ts| ts.kind == TopologySpanKind::LowComplexityIdr)
+        .map(|ts| ts.span)
+        .collect();
+    Some(pvvep::AuditIndelLayer2Context::build(
+        &pvvep::OverhangMaskBuildInput {
+            cargo_len,
+            cargo_offset0,
+            structured_3d_mask: &structured_3d_mask,
+            afdb_low_plddt_mask: &afdb_low_plddt_mask,
+            pfam_spans_expressed: &pfam_spans_expressed,
+            tm_spans_expressed: &tm_spans_expressed,
+            has_beta_omp: stage1.has_omp_beta_barrel,
+            idr_spans_expressed: &idr_spans_expressed,
+            predicted_leader,
+        },
+    ))
 }
 
 /// Strips `CofactorClass::ReversibleCatalyticSubstrate` annotations from pure canonical antibody
@@ -4447,8 +4532,16 @@ fn evaluate_pvvep_or_fallback_batch<S: VaultStorage>(
         .and_then(|r| vep_ctx.get_or_build_landscape(r));
     let is_explicit_parent_anchor =
         BatchParentAnchorOrigin::from_query(query) == BatchParentAnchorOrigin::ExplicitParent;
-    if let Some(landscape) = batch_landscape.as_ref()
-        && let Some((meta, entries)) =
+    if let Some(landscape) = batch_landscape.as_ref() {
+        // Exact reference-sequence identity guard (`INV-AUDIT-OVERHANG-MASK-2`): borrow
+        // `handoff.layer2_ctx` strictly when `landscape.ref_residues == handoff.cargo_residues`,
+        // preventing cross-sequence frame aliasing when `batch_ref` resolves to a centroid or
+        // distinct explicit parent.
+        let batch_layer2_ctx = (landscape.ref_residues.as_slice()
+            == vep_ctx.handoff.cargo_residues.as_slice())
+        .then_some(vep_ctx.handoff.layer2_ctx.as_ref())
+        .flatten();
+        if let Some((meta, entries)) =
             pvvep::evaluate_pvvep_batch_leaderboard(&pvvep::PvvepBatchEvalInput {
                 landscape,
                 query,
@@ -4459,14 +4552,16 @@ fn evaluate_pvvep_or_fallback_batch<S: VaultStorage>(
                 explicit_edits: residues.explicit_edits,
                 is_explicit_parent_anchor,
                 hoisted_for_ultraconserved: hoisted,
+                layer2_ctx: batch_layer2_ctx,
             })?
-    {
-        return Ok(PvvepBatchStageResult {
-            meta: Some(meta),
-            entries: Some(entries),
-            landscape: batch_landscape,
-            diag_outcomes: Vec::new(),
-        });
+        {
+            return Ok(PvvepBatchStageResult {
+                meta: Some(meta),
+                entries: Some(entries),
+                landscape: batch_landscape,
+                diag_outcomes: Vec::new(),
+            });
+        }
     }
 
     // Fallback strictly to analytical hoisted MSA when PVVEP07 abstained (`> MAX_VEP_SEQ_LEN`)
@@ -5568,6 +5663,7 @@ mod wave2_periodic_and_topology_tests {
                 primary_cluster_id: pvault_core::types::ClusterId::new(0),
                 cargo_residues: giant_cargo.clone(),
                 site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+                layer2_ctx: None,
             };
             let mut vep_ctx = make_stage4_test_ctx(&model, &mut handoff, &reader);
             let query = ConstructAuditQuery {
@@ -5632,6 +5728,7 @@ mod wave2_periodic_and_topology_tests {
             primary_cluster_id: pvault_core::types::ClusterId::new(0),
             cargo_residues: cargo_res.clone(),
             site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+            layer2_ctx: None,
         };
         let mut ctx_giant = make_stage4_test_ctx(&model, &mut handoff_giant, &reader);
         let query = ConstructAuditQuery {
@@ -5673,6 +5770,7 @@ mod wave2_periodic_and_topology_tests {
             primary_cluster_id: pvault_core::types::ClusterId::new(0),
             cargo_residues: cargo_res.clone(),
             site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
+            layer2_ctx: None,
         };
         let mut ctx_diff = make_stage4_test_ctx(&model, &mut handoff_diff, &reader);
         let out_diff = crate::AuditSvc::evaluate_pvvep_batch_and_dms(
