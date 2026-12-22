@@ -279,6 +279,8 @@ fn eval_vep_3d(
             vep_model,
             explicit_parent,
             preserve_exact_wt_zero_nn: true,
+            intent: pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+            parent_layer2_ctx: None,
         },
         cache,
     )
@@ -2064,6 +2066,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
         cargo_residues: expressed_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
+        layer2_ctx: None,
     };
     let mut query = ConstructAuditQuery::new(&expressed_str);
     query.dms_span = Some(cspan(21, 30));
@@ -2190,6 +2193,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
         cargo_residues: core_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
+        layer2_ctx: None,
     };
     let mut b_outcome = AuditSvc(&svc)
         .evaluate_optional_batch_and_dms(
@@ -2346,6 +2350,7 @@ fn rm158_audit_batch_with_3d_indel() {
         cargo_residues: fx.wt_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
+        layer2_ctx: None,
     };
     let geom = AuditSvc(&fx.svc)
         .evaluate_optional_batch_and_dms(

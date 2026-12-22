@@ -2770,6 +2770,60 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
     }
 
+    /// Lazily resolves Pfam `.pdom` domain spans directly in `parent_residues` coordinates for
+    /// Stage-2 explicit-parent short terminal overhang validation and `OrganelleTransitVerdict`
+    /// core-overlap gating (`INV-AUDIT-OVERHANG-MASK-2`, `INV-W12-PVTOPO-TRANSIT-GATE-4`).
+    ///
+    /// Returns `None` strictly when neither a `.pdom` sidecar nor a domain vault is attached
+    /// (causing Stage-2 overhang masking to fail closed to `false` on unverified regions).
+    #[must_use]
+    pub(crate) fn resolve_parent_pdom_spans_for_stage2(
+        self,
+        parent_residues: &[Residue],
+        parent_label: &str,
+        primary_cid: Option<ClusterId>,
+        cluster_hits: &[TransitiveClusterHit],
+        spine: &PrecomputedChainSpine,
+    ) -> Option<Vec<ConstructSpan1>> {
+        if self.reader().domain_sidecar().is_none() && self.domain_vaults().is_empty() {
+            return None;
+        }
+        let meta = self.reader().metadata();
+        let parent_sid = meta.lookup_accession(parent_label).or_else(|| {
+            meta.lookup_accession_stem_fast(parent_label, std::num::NonZeroU32::MIN)
+                .into_iter()
+                .next()
+                .map(|(sid, _)| sid)
+        });
+        let primary_anchors = PrimarySeqAnchors {
+            matched_sid: parent_sid,
+            centroid_sid: parent_sid,
+        };
+        let mut stems: Vec<String> = Vec::new();
+        if let Some(stem) = extract_canonical_uniprot_stem(parent_label) {
+            stems.push(stem.to_owned());
+        }
+        let mut res = self.resolve_pdom_with_sibling_fallback(
+            parent_residues,
+            primary_anchors,
+            &stems,
+            primary_cid,
+            spine,
+            TruncationEvalPolicy::FullConstruct,
+        );
+        if res.spans.is_empty() && !cluster_hits.is_empty() {
+            let sec = self.try_secondary_homolog_centroids_pdom(
+                parent_residues,
+                cluster_hits,
+                spine,
+                TruncationEvalPolicy::FullConstruct,
+                None,
+            );
+            res = PdomBatchRanker::merge_two(res, sec);
+        }
+        Some(res.spans.into_iter().map(|d| d.span).collect())
+    }
+
     fn resolve_multidomain_map_pdom_spans(
         self,
         chain: &ParsedFastaChain,

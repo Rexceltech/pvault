@@ -264,7 +264,7 @@ impl<'a, S: VaultStorage> AuditSvc<'a, S> {
     /// `.p3d` structure vault (`INV-3D-MONOMER-EXOGENOUS-GUARD-1`).
     #[inline]
     #[must_use]
-    fn active_taxonomy_view(self) -> Option<&'a pvault_storage::taxonomy::TaxPvtaxView> {
+    pub(crate) fn active_taxonomy_view(self) -> Option<&'a pvault_storage::taxonomy::TaxPvtaxView> {
         let svc = self.0;
         svc.reader()
             .metadata()
@@ -2810,6 +2810,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             primary_3d,
             primary_cluster_id,
             site_track,
+            layer2_ctx,
         } = self.evaluate_single_chain_audit(&single_input);
         let primary_carry = if rep_idx == 0 {
             Some(Box::new(PrimaryChainEvalCarry {
@@ -2820,6 +2821,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     primary_cluster_id,
                     cargo_residues: rep_valid.cargo_chain.residues.clone(),
                     site_track,
+                    layer2_ctx,
                 },
                 expressed_cofactor_pocket_mask,
             }))
@@ -2831,6 +2833,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 vep_cache,
                 primary_3d,
                 site_track,
+                layer2_ctx,
                 expressed_cofactor_pocket_mask,
             ));
             None

@@ -24,7 +24,7 @@ use pvault_core::biophysics::{
     resolve_signal_peptide_posterior_residues_with_lipobox_guard,
 };
 use pvault_core::types::{
-    ClusterId, ConstructSpan1, PolypeptideSlice, Residue, SeqHash64, SeqId, TaxId,
+    ClusterId, ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue, SeqHash64, SeqId, TaxId,
 };
 use pvault_query::service::colabfold::template_resolver::{
     P1dFallbackSpec, for_each_p1d_hit_with_seq_hash_siblings, search_p1d_homolog_cids,
@@ -866,6 +866,63 @@ impl PvTopoSpineCache {
                 e.sorting_signal
                     .is_some_and(|s| s.kind == TopoSortingKind::SecSpii)
             })
+    }
+
+    /// Extracts the validated N-terminal cleaved sorting leader in `cargo_chain` coordinates
+    /// (`Sec/SPI`, Stage-1-accepted `mTP`/`cTP`, or `p >= 0.50` bacterial `Tat`/`Sec/SPII`) for
+    /// Construct Audit Layer-2 intent-aware leader excision and overhang masking
+    /// (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`, `INV-W12-PVTOPO-TRANSIT-GATE-4`).
+    #[must_use]
+    pub(crate) fn extract_validated_predicted_leader(
+        &self,
+        sp_cleavage_pos: Option<ConstructPos1>,
+        organelle_verdict: OrganelleTransitVerdict,
+        cargo_len: usize,
+    ) -> Option<super::pvvep::AuditPredictedLeaderSpan> {
+        use super::pvvep::{AuditPredictedLeaderKind, AuditPredictedLeaderSpan};
+
+        if let Some(pos) = sp_cleavage_pos
+            && pos.get() >= 10
+            && usize::from(pos.get()) < cargo_len
+        {
+            return Some(AuditPredictedLeaderSpan {
+                kind: AuditPredictedLeaderKind::SecSpi,
+                end_1based: pos,
+            });
+        }
+        if let OrganelleTransitVerdict::Accepted { kind, span } = organelle_verdict
+            && span.start_1based() == 1
+            && span.end_1based() >= 10
+            && usize::from(span.end_1based()) < cargo_len
+            && let Some(end_1based) = ConstructPos1::new(span.end_1based())
+        {
+            let leader_kind = match kind {
+                TopoSortingKind::Ctp => AuditPredictedLeaderKind::Ctp,
+                _ => AuditPredictedLeaderKind::Mtp,
+            };
+            return Some(AuditPredictedLeaderSpan {
+                kind: leader_kind,
+                end_1based,
+            });
+        }
+        if let Some(sig) = self.sorting_signal
+            && matches!(sig.kind, TopoSortingKind::Tat | TopoSortingKind::SecSpii)
+            && self.sorting_signal_posterior.is_finite()
+            && self.sorting_signal_posterior >= SP_HARD_CONFLICT_MIN_POSTERIOR
+            && sig.cleavage_end0 >= 10
+            && usize::from(sig.cleavage_end0) < cargo_len
+            && let Some(end_1based) = ConstructPos1::new(sig.cleavage_end0)
+        {
+            let leader_kind = match sig.kind {
+                TopoSortingKind::SecSpii => AuditPredictedLeaderKind::SecSpii,
+                _ => AuditPredictedLeaderKind::Tat,
+            };
+            return Some(AuditPredictedLeaderSpan {
+                kind: leader_kind,
+                end_1based,
+            });
+        }
+        None
     }
 
     /// Evaluates the Stage-1 structural & taxonomic sanity gate on a predicted `PVTOPO01 v3`
@@ -1714,6 +1771,96 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo_in_vault<S: VaultStorage>(
         coarse_tax,
     };
     detect_wt_sp_end_with_pvtopo_modalities(topo_model, wt_residues, &modalities)
+}
+
+/// Multimodal `PVTOPO01 v3` summary computed directly in `parent.residues` coordinates for
+/// Stage-2 explicit-parent Layer-2 leader excision and overhang masking
+/// (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`, `INV-TOPO-MSA-PARITY-1`, `INV-W12-PVTOPO-TRANSIT-GATE-4`).
+pub(crate) struct ParentPvTopoLayer2Summary {
+    pub(crate) predicted_leader: Option<super::pvvep::AuditPredictedLeaderSpan>,
+    pub(crate) alpha_tm_spans: Vec<ConstructSpan1>,
+    pub(crate) has_beta_omp: bool,
+}
+
+/// Runs multimodal `PVTOPO01 v3` directly on `parent_residues` using the vault's 22-ch Ekeberg
+/// MSA profile, coarse taxonomy, and full-length AFDB 3D features, and applies the canonical
+/// [`OrganelleTransitVerdict`] core-overlap + non-plant taxonomy gate so Stage-2 explicit-parent
+/// leader/TM authority stays in 1:1 parity with Stage-4 batch leader authority.
+#[must_use]
+pub(crate) fn infer_parent_pvtopo_layer2_in_vault<S: VaultStorage>(
+    topo_model: &MappedPvTopoModel,
+    parent_residues: &[Residue],
+    vault_ctx: &VaultPvTopoSpContext<'_, S>,
+    gate_ctx: &OrganelleTransitGateCtx<'_>,
+) -> Option<ParentPvTopoLayer2Summary> {
+    if parent_residues.len() < MIN_PVTOPO_SEQ_LEN
+        || parent_residues.len() > usize::from(u16::MAX)
+        || !has_any_canonical_aa(parent_residues)
+    {
+        return None;
+    }
+    let view = topo_model.view().ok()?;
+    let tax_id = resolve_chain_tax_id(
+        vault_ctx.reader,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+    );
+    let coarse_tax = resolve_pvtopo_coarse_taxonomy(vault_ctx.tax_view, tax_id);
+    let msa_feats = extract_pvtopo_msa_features(
+        vault_ctx.reader,
+        parent_residues,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+        PvTopoPrecomputedHits::Unsearched,
+        vault_ctx.universe_mask,
+    );
+    let afdb_feats = resolve_spine_afdb_3d_features(
+        vault_ctx.structure_vault,
+        vault_ctx.primary_3d,
+        None,
+        vault_ctx.reader,
+        vault_ctx.primary_cluster_id,
+        vault_ctx.exact_seq_id,
+        parent_residues,
+    );
+    let mut inp = PvTopoInput::from_residues(parent_residues).with_coarse_tax(coarse_tax);
+    if msa_feats.has_any_msa_col() {
+        inp = inp.with_msa(PvTopoMsaInput {
+            profile_f32: &msa_feats.profile_f32,
+            has_msa_col: &msa_feats.has_msa_col,
+        });
+    }
+    if let Some(s3d) = afdb_feats.as_ref() {
+        inp = inp.with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d.features_f32,
+            has_3d_col: &s3d.has_3d_col,
+        });
+    }
+    let pred = with_tls_pvtopo_scratch(|scratch| infer_pvtopo(&view, &inp, scratch).ok())?;
+    let cache = PvTopoSpineCache::from_cargo_prediction_with_residues(
+        &pred,
+        Some(parent_residues),
+        0,
+        parent_residues.len(),
+        None,
+    );
+    let sp_pos = cache.cleavage_end0.and_then(ConstructPos1::new);
+    let organelle_verdict = cache.evaluate_organelle_transit_verdict(gate_ctx);
+    let predicted_leader =
+        cache.extract_validated_predicted_leader(sp_pos, organelle_verdict, parent_residues.len());
+    let alpha_tm_spans = cache
+        .alpha_tm_spans
+        .iter()
+        .zip(cache.alpha_tm_span_posteriors.iter())
+        .filter_map(|(&sp, &p)| {
+            (p.is_finite() && p >= TM_HARD_CONFLICT_MIN_POSTERIOR).then_some(sp)
+        })
+        .collect();
+    Some(ParentPvTopoLayer2Summary {
+        predicted_leader,
+        alpha_tm_spans,
+        has_beta_omp: cache.has_beta_omp(),
+    })
 }
 
 /// Extracts strictly full-length commercial AFDB 6-channel 3D features for a standalone

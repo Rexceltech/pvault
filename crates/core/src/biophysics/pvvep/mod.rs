@@ -36,9 +36,10 @@ pub use format_v2::{
     PvvepLayerNormView, PvvepLayerView, PvvepLinearView,
 };
 pub use indel_scoring::{
-    IndelSpan, IndelTransitionSimplex, RegisterShiftWindow, score_pvvep08_indel_edit_nats,
-    score_pvvep08_indel_edit_span_unified_mdi_nats,
+    AuditIndelPolicy, IndelSpan, IndelTransitionSimplex, RegisterShiftWindow,
+    score_pvvep08_indel_edit_nats, score_pvvep08_indel_edit_span_unified_mdi_nats,
     score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
+    score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy,
 };
 pub use kernel_v2::{
     HopfieldGlobalMode, MatchedGaussDcaPair, Pvvep07Scratch, Pvvep07TowerOutput,

@@ -2475,3 +2475,495 @@ fn test_pvvep08_decomposed_with_masks_orphan_and_dual_low_plddt_idr_gating() {
     );
     assert_eq!(pass1_masked.struct3d_total_nats, None);
 }
+
+fn make_rm187_dual_fused_fixture(
+    seq_len: usize,
+    wt_aa: &[u8],
+    h_s3d: Vec<[f32; 20]>,
+    h_evo: Vec<[f32; 20]>,
+    alpha_3d: Vec<f32>,
+    beta_evo: Vec<f32>,
+    alpha_phys3d: f32,
+) -> Pvvep08FusedOutput {
+    use super::features::DualGraphTensors;
+    const K: usize = 2;
+    let make_tower = |h_i: Vec<[f32; 20]>| super::kernel_v2::Pvvep07TowerOutput {
+        seq_len,
+        k_neighbors: K,
+        h_i,
+        j_ij: vec![0.0_f32; seq_len * K * 400],
+        hopfield: None,
+        indel_hmm_logits: vec![[0.0_f32, -2.5, -0.5, -1.8]; seq_len],
+        ins_aa_logits: vec![[0.0_f32; 20]; seq_len],
+        graph: DualGraphTensors {
+            seq_len,
+            k_neighbors: K,
+            nbr_idx: vec![0u32; seq_len * K],
+            edge_mask: vec![false; seq_len * K],
+            has_3d_edge: vec![false; seq_len * K],
+            rev_edge_slot: vec![-1i16; seq_len * K],
+            apc_mi_val: vec![0.0_f32; seq_len * K],
+        },
+    };
+    let coords = make_helical_coords(seq_len);
+    let coord_mask = vec![true; seq_len];
+    let has_msa_col = vec![true; seq_len];
+    let input = Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: &coords,
+            coord_mask: &coord_mask,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 200,
+        }),
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [None; NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [3.5, 2.5, 1.5, 0.0, 0.0],
+            tier_neff: 25.0,
+            tier_scalars: None,
+            has_msa_col: &has_msa_col,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    };
+    let mut fused = fuse_pvvep08_towers(
+        Some(make_tower(h_s3d)),
+        Some(make_tower(h_evo)),
+        wt_aa,
+        &input,
+        Pvvep08FusionConfig {
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
+            s3d_potts_temp: 1.0_f32,
+            evo_potts_temp: 1.0_f32,
+            fusion_indel_phys3d_alpha: alpha_phys3d,
+            ..Pvvep08FusionConfig::default()
+        },
+    )
+    .expect("valid fused fixture");
+    // Override exact per-site weights & pass-2 conditional logits cleanly for analytical assertions.
+    fused.alpha_3d = alpha_3d.clone();
+    fused.beta_evo = beta_evo.clone();
+    fused.c_3d = alpha_3d;
+    fused.m_evo = beta_evo;
+    if let Some(s3d) = fused.struct3d.as_ref() {
+        fused.struct3d_cond_w = Some(
+            (0..seq_len)
+                .map(|i| {
+                    let w = f64::from(fused.alpha_3d[i]);
+                    core::array::from_fn(|a| w * f64::from(s3d.h_i[i][a]))
+                })
+                .collect(),
+        );
+    }
+    if let Some(evo) = fused.evo.as_ref() {
+        fused.evo_cond_w = Some(
+            (0..seq_len)
+                .map(|i| {
+                    let w = f64::from(fused.beta_evo[i]);
+                    core::array::from_fn(|a| w * f64::from(evo.h_i[i][a]))
+                })
+                .collect(),
+        );
+    }
+    fused
+}
+
+fn make_rm187_phys3d_bundle(
+    seq_len: usize,
+    wt_aa: &[u8],
+) -> (
+    Vec<crate::types::Residue>,
+    Vec<crate::epistasis::Indel3dAtomSite>,
+    Vec<Option<usize>>,
+) {
+    use crate::epistasis::{Indel3dAtomSite, IndelSsClass, OptionalUnitQ8, SiteFusionReliability};
+    let wt_res: Vec<crate::types::Residue> = wt_aa
+        .iter()
+        .map(|&a| crate::types::Residue::from_u8(a).unwrap_or(crate::types::Residue::A))
+        .collect();
+    let sites: Vec<Indel3dAtomSite> = (0..seq_len)
+        .map(|i| {
+            let x = (i as f32) * 3.8_f32;
+            let y = ((i as f32) * 0.7_f32).sin() * 2.5_f32;
+            let z = ((i as f32) * 0.5_f32).cos() * 2.5_f32;
+            Indel3dAtomSite {
+                ca_xyz: [x, y, z],
+                chain_seg_id: 0,
+                reliability: SiteFusionReliability::NEUTRAL,
+                ss_class: IndelSsClass::HelixInterior,
+                struct3d_info_unit: OptionalUnitQ8::from_unit_f32(0.75),
+            }
+        })
+        .collect();
+    let wt_to_atom: Vec<Option<usize>> = (0..seq_len).map(Some).collect();
+    (wt_res, sites, wt_to_atom)
+}
+
+#[test]
+fn rm187_audit_policy_none_zero_ulp_identity() {
+    let seq_len = 48usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + 3) % 20).unwrap_or(0))
+        .collect();
+    let mut h_s3d = vec![[0.0_f32; 20]; seq_len];
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_s3d[i][usize::from(wt_aa[i])] = 1.6_f32;
+        h_evo[i][usize::from(wt_aa[i])] = 2.1_f32;
+    }
+    let fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d,
+        h_evo,
+        vec![0.45_f32; seq_len],
+        vec![0.55_f32; seq_len],
+        0.5_f32,
+    );
+    let (wt_res, sites, wt_to_atom) = make_rm187_phys3d_bundle(seq_len, &wt_aa);
+    let bundle = crate::epistasis::Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+    let cases: &[((usize, usize), &[u8])] = &[
+        ((0, 12), b""),
+        ((38, 48), b""),
+        ((16, 22), b""),
+        ((10, 10), b"AGS"),
+        ((20, 24), b"K"),
+    ];
+    for &(span, ins) in cases {
+        let base = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+            &fused,
+            &wt_aa,
+            span,
+            ins,
+            Some((&wt_res, &bundle)),
+        );
+        let policy_none = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+            &fused,
+            &wt_aa,
+            span,
+            ins,
+            Some((&wt_res, &bundle)),
+            AuditIndelPolicy::NONE,
+        );
+        assert_eq!(
+            base.to_bits(),
+            policy_none.to_bits(),
+            "AuditIndelPolicy::NONE must be 0 ULP identical for span {span:?}"
+        );
+    }
+}
+
+#[test]
+fn rm187_fused_poe_overhang_math_and_open_boundaries() {
+    let seq_len = 40usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + 3) % 20).unwrap_or(0))
+        .collect();
+    let mut h_s3d = vec![[0.0_f32; 20]; seq_len];
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    for i in 8..32 {
+        h_s3d[i][usize::from(wt_aa[i])] = 2.0_f32;
+        h_evo[i][usize::from(wt_aa[i])] = 2.5_f32;
+    }
+    for i in 0..4 {
+        h_s3d[i][usize::from(wt_aa[i])] = 2.0_f32;
+        h_evo[i][usize::from(wt_aa[i])] = -2.0_f32;
+    }
+    for i in 32..40 {
+        h_s3d[i][usize::from(wt_aa[i])] = 1.0_f32;
+        h_evo[i][usize::from(wt_aa[i])] = 1.0_f32;
+    }
+    let fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d,
+        h_evo,
+        vec![0.5_f32; seq_len],
+        vec![0.5_f32; seq_len],
+        0.5_f32,
+    );
+    let (wt_res, sites, wt_to_atom) = make_rm187_phys3d_bundle(seq_len, &wt_aa);
+    let bundle = crate::epistasis::Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+    let mask: Vec<bool> = (0..seq_len).map(|i| !(8..32).contains(&i)).collect();
+    let policy = AuditIndelPolicy {
+        overhang_mask: Some(&mask),
+        exempt_n_prefix_end: 0,
+    };
+    let score_masked = |span| {
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+            &fused,
+            &wt_aa,
+            span,
+            b"",
+            Some((&wt_res, &bundle)),
+            policy,
+        )
+    };
+
+    let discordant = score_masked((0, 4));
+    assert!(
+        discordant.abs() < 1e-6,
+        "discordant-sign PoE-F1 overhang must cancel to 0.0 before clipping, got {discordant}"
+    );
+
+    let c_tail = score_masked((32, 40));
+    let h8: f64 = (1..=8).map(|r| 1.0_f64 / f64::from(r)).sum();
+    let expected_c_tail = -0.95_f64 * h8;
+    assert!(
+        (c_tail - expected_c_tail).abs() < 1e-3,
+        "C-tail fused OWA harmonic expected {expected_c_tail}, got {c_tail}"
+    );
+
+    for (ov_only, ov_plus_core) in [((0, 8), (0, 12)), ((32, 40), (28, 40))] {
+        let masked_ov = score_masked(ov_only);
+        let masked_core = score_masked(ov_plus_core);
+        let unmasked_core = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+            &fused,
+            &wt_aa,
+            ov_plus_core,
+            b"",
+            Some((&wt_res, &bundle)),
+        );
+        assert!(
+            masked_core >= unmasked_core - 1e-6,
+            "masked {ov_plus_core:?} ({masked_core}) must not worsen vs unmasked ({unmasked_core})"
+        );
+        assert!(
+            masked_core < masked_ov,
+            "core penetration {ov_plus_core:?} ({masked_core}) must score < overhang {ov_only:?} ({masked_ov})"
+        );
+    }
+}
+
+#[test]
+fn rm187_exempt_n_prefix_open_boundary_and_intent_monotonicity() {
+    let seq_len = 70usize;
+    let leader_end0 = 20usize;
+    let mut wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 3 + 2) % 20).unwrap_or(0))
+        .collect();
+    for slot in &mut wt_aa[(leader_end0 - 4)..(leader_end0 + 4)] {
+        *slot = crate::types::Residue::A.as_u8();
+    }
+    let mut h_s3d = vec![[0.0_f32; 20]; seq_len];
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_s3d[i][usize::from(wt_aa[i])] = 1.8_f32;
+        h_evo[i][usize::from(wt_aa[i])] = 2.2_f32;
+    }
+    let fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d,
+        h_evo,
+        vec![0.5_f32; seq_len],
+        vec![0.5_f32; seq_len],
+        0.5_f32,
+    );
+    let (wt_res, sites, wt_to_atom) = make_rm187_phys3d_bundle(seq_len, &wt_aa);
+    let bundle = crate::epistasis::Indel3dBundle {
+        sites: &sites,
+        wt_to_atom: &wt_to_atom,
+    };
+
+    let secreted_del = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &fused,
+        &wt_aa,
+        (0, 45),
+        b"",
+        Some((&wt_res, &bundle)),
+    );
+    let cytosolic_del = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (leader_end0, 45),
+        b"",
+        Some((&wt_res, &bundle)),
+        AuditIndelPolicy {
+            overhang_mask: None,
+            exempt_n_prefix_end: leader_end0,
+        },
+    );
+    let cytosolic_del_full_span = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (0, 45),
+        b"",
+        Some((&wt_res, &bundle)),
+        AuditIndelPolicy {
+            overhang_mask: None,
+            exempt_n_prefix_end: leader_end0,
+        },
+    );
+    assert_eq!(cytosolic_del.to_bits(), cytosolic_del_full_span.to_bits());
+    assert!(
+        cytosolic_del > secreted_del,
+        "intent monotonicity: cytosolic ({cytosolic_del}) <= secreted ({secreted_del})"
+    );
+    assert!(cytosolic_del < -10.0);
+}
+
+#[test]
+fn rm187_overhang_monotonicity_and_permutation_invariance() {
+    let seq_len = 60usize;
+    let mut wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 11 + 4) % 20).unwrap_or(0))
+        .collect();
+    wt_aa[0] = crate::types::Residue::M.as_u8();
+    let make_motif_fused = |motif: core::ops::Range<usize>| {
+        let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+        for i in 0..seq_len {
+            h_evo[i][usize::from(wt_aa[i])] = if motif.contains(&i) { 3.2_f32 } else { 0.6_f32 };
+        }
+        make_rm187_dual_fused_fixture(
+            seq_len,
+            &wt_aa,
+            vec![[0.0_f32; 20]; seq_len],
+            h_evo,
+            vec![0.0_f32; seq_len],
+            vec![1.0_f32; seq_len],
+            0.0_f32,
+        )
+    };
+    let fused_a = make_motif_fused(18..26);
+    let fused_b = make_motif_fused(0..8);
+    let mask: Vec<bool> = (0..seq_len).map(|i| i < 30).collect();
+    let policy = AuditIndelPolicy {
+        overhang_mask: Some(&mask),
+        exempt_n_prefix_end: 0,
+    };
+
+    let mut prev = 0.0_f64;
+    for end in 1..=30 {
+        let cur = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+            &fused_a,
+            &wt_aa,
+            (0, end),
+            b"",
+            None,
+            policy,
+        );
+        assert!(cur <= prev + 1e-9 && cur <= 0.0);
+        prev = cur;
+    }
+
+    let score_a = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused_a,
+        &wt_aa,
+        (0, 30),
+        b"",
+        None,
+        policy,
+    );
+    let score_b = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused_b,
+        &wt_aa,
+        (0, 30),
+        b"",
+        None,
+        policy,
+    );
+    assert!((score_a - score_b).abs() < 1e-6);
+    assert!(score_a * core::f64::consts::LOG2_E < -5.0);
+}
+
+#[test]
+fn rm187_overhang_met1_preserving_and_repeat_boundary_invariance() {
+    let seq_len = 60usize;
+    let mut wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 11 + 4) % 20).unwrap_or(0))
+        .collect();
+    wt_aa[0] = crate::types::Residue::M.as_u8();
+    wt_aa[seq_len - 2] = crate::types::Residue::K.as_u8();
+    wt_aa[seq_len - 1] = crate::types::Residue::K.as_u8();
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_evo[i][usize::from(wt_aa[i])] = 1.2_f32;
+    }
+    let fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        vec![[0.0_f32; 20]; seq_len],
+        h_evo,
+        vec![0.0_f32; seq_len],
+        vec![1.0_f32; seq_len],
+        0.0_f32,
+    );
+    let mask: Vec<bool> = (0..seq_len).map(|i| !(12..52).contains(&i)).collect();
+    let policy = AuditIndelPolicy {
+        overhang_mask: Some(&mask),
+        exempt_n_prefix_end: 0,
+    };
+
+    let met1_masked = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (1, 8),
+        b"",
+        None,
+        policy,
+    );
+    let met1_unmasked =
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(&fused, &wt_aa, (1, 8), b"", None);
+    assert!(met1_masked > met1_unmasked + 1.0);
+
+    let mut non_m_wt = wt_aa.clone();
+    non_m_wt[0] = crate::types::Residue::A.as_u8();
+    let non_m_masked = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &non_m_wt,
+        (1, 8),
+        b"",
+        None,
+        policy,
+    );
+    let non_m_unmasked = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &fused,
+        &non_m_wt,
+        (1, 8),
+        b"",
+        None,
+    );
+    assert_eq!(non_m_masked.to_bits(), non_m_unmasked.to_bits());
+
+    let del_penult = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (seq_len - 2, seq_len - 1),
+        b"",
+        None,
+        policy,
+    );
+    let del_last = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (seq_len - 1, seq_len),
+        b"",
+        None,
+        policy,
+    );
+    assert!((del_penult - del_last).abs() < 1e-6);
+}

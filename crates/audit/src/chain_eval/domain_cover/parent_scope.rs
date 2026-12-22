@@ -445,14 +445,29 @@ pub(in crate::chain_eval) fn drop_leading_residue_from_map(
 }
 
 #[derive(Copy, Clone, Debug)]
-pub(in crate::chain_eval) struct AlignedExplicitParentSlice {
-    pub(in crate::chain_eval) q_lo: usize,
-    pub(in crate::chain_eval) q_hi: usize,
-    pub(in crate::chain_eval) p_lo: usize,
-    pub(in crate::chain_eval) p_hi: usize,
+pub(crate) struct AlignedExplicitParentSlice {
+    pub(crate) q_lo: usize,
+    pub(crate) q_hi: usize,
+    pub(crate) p_lo: usize,
+    pub(crate) p_hi: usize,
     pub(in crate::chain_eval) padded_p_lo: usize,
     pub(in crate::chain_eval) padded_p_hi: usize,
     pub(in crate::chain_eval) initiator_m1_exemption: InitiatorMet1Exemption,
+}
+
+#[cfg(test)]
+impl AlignedExplicitParentSlice {
+    pub(crate) const fn for_test(q_lo: usize, q_hi: usize, p_lo: usize, p_hi: usize) -> Self {
+        Self {
+            q_lo,
+            q_hi,
+            p_lo,
+            p_hi,
+            padded_p_lo: p_lo,
+            padded_p_hi: p_hi,
+            initiator_m1_exemption: InitiatorMet1Exemption::None,
+        }
+    }
 }
 
 pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent_with_proj(
@@ -531,7 +546,7 @@ pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent_with_proj(
 }
 
 #[inline]
-pub(in crate::chain_eval) fn align_query_slice_to_explicit_parent(
+pub(crate) fn align_query_slice_to_explicit_parent(
     query_slice: &[Residue],
     parent_res: &[Residue],
     min_query_cov_pct: Option<usize>,
