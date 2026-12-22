@@ -7,10 +7,10 @@ import hashlib
 import itertools
 import json
 import math
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -18,18 +18,17 @@ import torch
 from topo_train.constants import (
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
-    ArchKind,
-    CoarseTaxonomy,
-    CrfState,
     FEATURE_DIM,
-    ModalityRegime,
     NUM_CRF_STATES,
     PVTOPO_ALIGN,
     PVTOPO_HEADER_BYTES,
     PVTOPO_VERSION_V1,
     PVTOPO_VERSION_V2,
+    ArchKind,
+    CoarseTaxonomy,
+    CrfState,
+    ModalityRegime,
     TopoProteinClass,
-    TopoSuperstate,
     crc32c,
 )
 from topo_train.crf import CrfGrammar, PartialLabelCrf
@@ -86,7 +85,7 @@ def _bruteforce_marginals(
     log_z = max_sc + math.log(z_shifted)
 
     post = np.zeros((seq_len, num_states), dtype=np.float64)
-    for (path, _), w in zip(path_scores, weights):
+    for (path, _), w in zip(path_scores, weights, strict=True):
         p = w / z_shifted
         for t, s in enumerate(path):
             post[t, s] += p
@@ -361,9 +360,8 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
             def expect_fail(label: str, mutated: bytes | bytearray) -> None:
                 bad_path = Path(tmpdir) / f"bad_{label}.pvtopo"
                 bad_path.write_bytes(mutated)
-                with self.assertRaises(ValueError, msg=f"Corruption '{label}' should fail closed"):
-                    with MmapPvtopoModel(bad_path):
-                        pass
+                with self.assertRaises(ValueError, msg=f"Corruption '{label}' should fail closed"), MmapPvtopoModel(bad_path):
+                    pass
 
             # 1. File < 256 B
             expect_fail("too_short", good_bytes[:100])
@@ -566,11 +564,11 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
     def test_pvtshd02_oof_eval_and_pvtopo01_export_with_aux_head(self) -> None:
         from topo_train.constants import (
             FEATURE_DIM_V2,
-            FeatureConfig,
-            LabelSourceTier,
             PVTSHD_V2_MAGIC,
             PVTSHD_V2_VERSION,
             STRUCT_3D_CHANNELS_V2,
+            FeatureConfig,
+            LabelSourceTier,
             TopoProteinClass,
         )
         from topo_train.ensemble import evaluate_5fold_oof
@@ -652,7 +650,13 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
             p1 = tmp / "v2_fold0.pvtopo"
             p5 = tmp / "v2_5fold.pvtopo"
             golden = tmp / "v2_golden.json"
-            temps = tuple(float(t) for t in oof_59["temperatures_f32"])
+            raw_t = oof_59["temperatures_f32"]
+            temps: tuple[float, float, float, float] = (
+                float(raw_t[0]),
+                float(raw_t[1]),
+                float(raw_t[2]),
+                float(raw_t[3]),
+            )
             export_pvtopo_from_checkpoints([ckpts_59[0]], p1, temperatures_f32=temps)
             export_pvtopo_from_checkpoints(ckpts_59, p5, temperatures_f32=temps)
             parity = generate_golden_parity_fixture(
@@ -770,7 +774,13 @@ class TestStage3ExportAndCalibration(unittest.TestCase):
                 ckpts_d10, shards_dir, threads=1, verify_sha256=True, recompute_transitive_folds=True
             )
             self.assertEqual(oof["min_tm_duration_aa"], 10)
-            temps = tuple(float(t) for t in oof["temperatures_f32"])
+            raw_t2 = oof["temperatures_f32"]
+            temps: tuple[float, float, float, float] = (
+                float(raw_t2[0]),
+                float(raw_t2[1]),
+                float(raw_t2[2]),
+                float(raw_t2[3]),
+            )
 
             # 3. Cross-fold min_tm_duration_aa mismatch fails closed!
             m_d1 = build_model(ArchKind.A1, self.grammar, in_channels=FEATURE_DIM, dropout=0.0, min_tm_duration_aa=1)

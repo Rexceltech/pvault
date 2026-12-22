@@ -5,14 +5,30 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+from typing import TypedDict
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 
 from .models import TopoCrfModel, count_parameters
 
 
-@dataclass(frozen=True)
+class WeightFootprintDict(TypedDict):
+    """Typed JSON representation of WeightFootprint."""
+
+    num_params: int
+    fp32_bytes: int
+    fp32_kib: float
+    fp16_bytes: int
+    fp16_kib: float
+    int8_bytes: int
+    int8_kib: float
+    quantized_weight_params: int
+    fp32_kept_params: int
+    num_scales: int
+
+
+@dataclass(frozen=True, slots=True)
 class WeightFootprint:
     """Serialized weight footprint across fp32, fp16, and per-channel symmetric int8."""
 
@@ -24,7 +40,7 @@ class WeightFootprint:
     fp32_kept_params: int
     num_scales: int
 
-    def to_dict(self) -> dict[str, float | int]:
+    def to_dict(self) -> WeightFootprintDict:
         return {
             "num_params": self.num_params,
             "fp32_bytes": self.fp32_bytes,
@@ -53,7 +69,6 @@ def quantize_tensor_per_channel_sym_int8(weight: Tensor) -> Tensor:
     w = weight.detach().to(torch.float32)
     reduce_dims = tuple(range(1, w.ndim))
     max_abs = w.abs().amax(dim=reduce_dims, keepdim=True)
-    # Zero-range channels use scale=1.0 so 0/1 = 0 with zero NaN.
     scale = torch.where(max_abs > 0.0, max_abs / 127.0, torch.ones_like(max_abs))
     q = torch.clamp(torch.round(w / scale), -127.0, 127.0)
     return (q * scale).to(weight.dtype)

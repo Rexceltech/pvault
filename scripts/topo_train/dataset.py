@@ -1,44 +1,46 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy mmap PVTSHD01 shard loader, integrity verifier, feature builder, and balanced sampler."""
+"""Zero-copy mmap PVTSHD01/02/03 shard loader, integrity verifier, feature builder, and balanced sampler."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
 import hashlib
+import io
 import json
 import math
 import mmap
 import os
-from pathlib import Path
 import struct
-from typing import Any
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from torch import Tensor
 
+from .augment import (
+    AugmentConfig,
+    RawProteinSample,
+    apply_construct_augmentations,
+    apply_msa_augmentations,
+)
 from .biophys_1d import compute_biophys_1d_features
 from .constants import (
     ALL_SORTING_MASK,
     ALL_VALID_CRF_MASK,
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
-    ALPHA_WILDCARD_MASK,
     BETA_OMP_MASK,
-    ClassLossWeights,
-    ClusterSourceKind,
-    CoarseTaxonomy,
-    ColFlags,
-    CrfState,
+    COL_FLAGS_RESERVED_BIT7,
     DEFAULT_CLASS_WEIGHTS,
     DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
-    FeatureConfig,
     IDX_HAS_MSA,
-    LabelSourceTier,
     MSA_PROFILE_CHANNELS,
-    ModalityRegime,
     NUM_CV_FOLDS,
+    NUM_STATE_3DI,
     OMP_LOOP_MASK,
     PVTSHD_HEADER_BYTES,
     PVTSHD_NUM_SECTIONS,
@@ -47,22 +49,71 @@ from .constants import (
     PVTSHD_SECTION_DESC_BYTES,
     PVTSHD_SUPPORTED_FORMATS,
     PVTSHD_V1_VERSION,
-    PresenceFlags,
+    PVTSHD_V3_VERSION,
     RAW_TOPO_RECORD_DTYPE,
     SLICE_3D_SLAB_CONF_V2,
     SLICE_3D_SLAB_V2,
     SLICE_MSA,
+    STATE_3DI_FLAG_MASK,
+    STATE_3DI_FLAG_SHIFT,
+    STATE_3DI_IGNORE_INDEX,
     STRUCT_3D_CHANNELS_V1,
     STRUCT_3D_CHANNELS_V2,
+    UNKNOWN_AA_U8,
+    UNMAPPED_CLUSTER_ID,
+    ClassLossWeights,
+    ClusterSourceKind,
+    CoarseTaxonomy,
+    ColFlags,
+    CrfState,
+    FeatureConfig,
+    LabelSourceTier,
+    LineageTax6,
+    ModalityRegime,
+    PresenceFlags,
     SlabSourceKind,
     TierLossWeights,
     TopoProteinClass,
-    UNKNOWN_AA_U8,
-    UNMAPPED_CLUSTER_ID,
+    coarse_tax_to_lineage_tax6,
     crc32c,
     feature_layout_for_struct3d_channels,
+    neff_to_confidence,
 )
-from .crf import CrfGrammar, validate_min_tm_duration_aa
+from .crf import (
+    CrfGrammar,
+    ensure_mask_satisfiable_for_min_tm_duration,
+    prepare_nll_label_masks,
+    validate_min_tm_duration_aa,
+    verify_mask_satisfiable_with_min_tm_duration,
+)
+
+__all__ = [
+    "ClusterBalancedEpochSampler",
+    "MmapTopoShard",
+    "ModalityDropoutConfig",
+    "PaddedBatch",
+    "ProteinIndexRef",
+    "SamplerConfig",
+    "TopoShardCorpus",
+    "TrainFilterConfig",
+    "TrainFilterConfigDict",
+    "TrainFilterStatsDict",
+    "apply_contiguous_3d_span_mask",
+    "apply_nterm_3d_prefix_mask",
+    "apply_silver_slab_non_tm_mask",
+    "assign_transitive_cv_folds",
+    "build_protein_feature_array",
+    "canonical_cluster_key_from_record",
+    "collate_protein_batch",
+    "compute_length_invariant_pos_features",
+    "crc32c",
+    "ensure_mask_satisfiable_for_min_tm_duration",
+    "extract_state3di_targets",
+    "filter_train_refs",
+    "make_eval_batches",
+    "open_pvtshd_shard",
+    "verify_mask_satisfiable_with_min_tm_duration",
+]
 
 _HEADER_PREFIX_STRUCT = struct.Struct("<8sIIIIQHHI20sI")
 _SECTION_DESC_STRUCT = struct.Struct("<QQII")
@@ -80,7 +131,7 @@ def _require_pos_float(name: str, value: float) -> None:
         raise ValueError(f"{name} must be finite and > 0.0, got {value!r}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ModalityDropoutConfig:
     """Structured training-time modality dropout, contiguous 3D span masking & slab dropout."""
 
@@ -114,7 +165,7 @@ class ModalityDropoutConfig:
             )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SamplerConfig:
     """Cluster-stratified temperature-balanced epoch sampler & token-budgeted batcher."""
 
@@ -136,7 +187,9 @@ class SamplerConfig:
         if self.epoch_samples < 1:
             raise ValueError(f"epoch_samples must be >= 1, got {self.epoch_samples}")
         if not math.isfinite(self.class_temp_alpha) or self.class_temp_alpha < 0.0:
-            raise ValueError(f"class_temp_alpha must be finite and >= 0.0, got {self.class_temp_alpha!r}")
+            raise ValueError(
+                f"class_temp_alpha must be finite and >= 0.0, got {self.class_temp_alpha!r}"
+            )
         _require_pos_float("alpha_tm_curated_cluster_boost", self.alpha_tm_curated_cluster_boost)
         _require_pos_float(
             "euk_oriented_alpha_tm_cluster_boost", self.euk_oriented_alpha_tm_cluster_boost
@@ -153,7 +206,29 @@ class SamplerConfig:
             raise ValueError(f"length_jitter_aa must be >= 0, got {self.length_jitter_aa}")
 
 
-@dataclass(frozen=True)
+DEFAULT_SAMPLER_CONFIG = SamplerConfig()
+DEFAULT_MODALITY_DROPOUT_CONFIG = ModalityDropoutConfig()
+
+
+class TrainFilterConfigDict(TypedDict):
+    """Typed JSON representation of TrainFilterConfig."""
+
+    min_alpha_slab_score: float
+    excluded_tiers: list[str]
+
+
+class TrainFilterStatsDict(TypedDict):
+    """Typed filter statistics returned by filter_train_refs."""
+
+    input_train_proteins: int
+    kept_train_proteins: int
+    dropped_total: int
+    dropped_alpha_slab_score: int
+    dropped_by_tier: dict[str, int]
+    surviving_by_class: dict[str, int]
+
+
+@dataclass(frozen=True, slots=True)
 class TrainFilterConfig:
     """Training-split-only runtime filter preserving identical Fold-0 validation denominators."""
 
@@ -169,29 +244,32 @@ class TrainFilterConfig:
             if not isinstance(tier, LabelSourceTier):
                 raise ValueError(f"excluded_tiers entries must be LabelSourceTier, got {tier!r}")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> TrainFilterConfigDict:
         return {
             "min_alpha_slab_score": self.min_alpha_slab_score,
             "excluded_tiers": sorted(t.display_name for t in self.excluded_tiers),
         }
 
 
+DEFAULT_TRAIN_FILTER_CONFIG = TrainFilterConfig()
+
+
 @dataclass
 class MmapTopoShard:
-    """Zero-copy read-only mmap view over one validated PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shard."""
+    """Zero-copy read-only mmap view over one validated PVTSHD01 (6-ch), PVTSHD02 (10-ch), or PVTSHD03 (6-ch) shard."""
 
     shard_index: int
     path: Path
-    _file: Any
+    _file: io.BufferedReader
     _mmap: mmap.mmap
-    records: np.ndarray
-    accession_offsets: np.ndarray
-    accession_bytes: np.ndarray
-    aa_u8: np.ndarray
-    label_mask_u16: np.ndarray
-    col_flags_u8: np.ndarray
-    msa_profile_f32: np.ndarray
-    struct_3d_f32: np.ndarray
+    records: npt.NDArray[np.void]
+    accession_offsets: npt.NDArray[np.uint32]
+    accession_bytes: npt.NDArray[np.uint8]
+    aa_u8: npt.NDArray[np.uint8]
+    label_mask_u16: npt.NDArray[np.uint16]
+    col_flags_u8: npt.NDArray[np.uint8]
+    msa_profile_f32: npt.NDArray[np.float32]
+    struct_3d_f32: npt.NDArray[np.float32]
     format_version: int = PVTSHD_V1_VERSION
     struct3d_channels: int = STRUCT_3D_CHANNELS_V1
 
@@ -201,33 +279,39 @@ class MmapTopoShard:
         return bytes(self.accession_bytes[s:e]).decode("utf-8")
 
     def close(self) -> None:
-        empty = np.empty(0, dtype=np.uint8)
-        self.records = empty
-        self.accession_offsets = empty
-        self.accession_bytes = empty
-        self.aa_u8 = empty
-        self.label_mask_u16 = empty
-        self.col_flags_u8 = empty
-        self.msa_profile_f32 = empty
-        self.struct_3d_f32 = empty
+        self.records = np.empty(0, dtype=RAW_TOPO_RECORD_DTYPE)
+        self.accession_offsets = np.empty(0, dtype=np.uint32)
+        self.accession_bytes = np.empty(0, dtype=np.uint8)
+        self.aa_u8 = np.empty(0, dtype=np.uint8)
+        self.label_mask_u16 = np.empty(0, dtype=np.uint16)
+        self.col_flags_u8 = np.empty(0, dtype=np.uint8)
+        self.msa_profile_f32 = np.empty((0, MSA_PROFILE_CHANNELS), dtype=np.float32)
+        self.struct_3d_f32 = np.empty((0, self.struct3d_channels), dtype=np.float32)
         if not self._file.closed:
             self._file.close()
         if not self._mmap.closed:
-            try:
+            with contextlib.suppress(BufferError):
                 self._mmap.close()
-            except BufferError:
-                pass
+
+
+def extract_state3di_targets(col_flags_u8: npt.NDArray[np.uint8]) -> npt.NDArray[np.int64]:
+    """Decodes PVTSHD03 col_flags_u8 bits 2..=6 into State3Di-v2 class targets (0..=19 or -100 ignore)."""
+    raw = (col_flags_u8.astype(np.int64, copy=False) >> STATE_3DI_FLAG_SHIFT) & STATE_3DI_FLAG_MASK
+    valid = (raw >= 1) & (raw <= NUM_STATE_3DI)
+    return np.where(valid, raw - 1, np.int64(STATE_3DI_IGNORE_INDEX))
 
 
 def _validate_shard_relational_invariants(
-    records: np.ndarray,
-    accession_offsets: np.ndarray,
-    accession_bytes: np.ndarray,
-    aa_u8: np.ndarray,
-    label_mask_u16: np.ndarray,
-    msa_profile_f32: np.ndarray,
-    struct_3d_f32: np.ndarray,
+    records: npt.NDArray[np.void],
+    accession_offsets: npt.NDArray[np.uint32],
+    accession_bytes: npt.NDArray[np.uint8],
+    aa_u8: npt.NDArray[np.uint8],
+    label_mask_u16: npt.NDArray[np.uint16],
+    col_flags_u8: npt.NDArray[np.uint8],
+    msa_profile_f32: npt.NDArray[np.float32],
+    struct_3d_f32: npt.NDArray[np.float32],
     total_residues: int,
+    format_version: int,
     shard_label: str,
 ) -> None:
     """Fail-closed relational & numerical bounds check matching Rust PvtshdShardView."""
@@ -235,36 +319,38 @@ def _validate_shard_relational_invariants(
         raise ValueError(f"{shard_label}: accession_offsets[0] must be 0")
     if int(accession_offsets[-1]) != int(accession_bytes.size):
         raise ValueError(f"{shard_label}: accession_offsets[-1] != accession_bytes length")
-    if accession_offsets.size > 1 and np.any(accession_offsets[1:] < accession_offsets[:-1]):
+    if accession_offsets.size > 1 and bool(np.any(accession_offsets[1:] < accession_offsets[:-1])):
         raise ValueError(f"{shard_label}: non-monotonic accession_offsets")
 
     if records.size > 0:
         seq_lens = records["seq_len"].astype(np.uint64, copy=False)
-        if np.any(seq_lens == 0):
+        if bool(np.any(seq_lens == 0)):
             raise ValueError(f"{shard_label}: record has seq_len == 0")
         res_offsets = records["res_offset"]
-        if np.any(res_offsets > np.uint64(total_residues)) or np.any(
-            seq_lens > (np.uint64(total_residues) - res_offsets)
+        if bool(np.any(res_offsets > np.uint64(total_residues))) or bool(
+            np.any(seq_lens > (np.uint64(total_residues) - res_offsets))
         ):
             raise ValueError(f"{shard_label}: record res_offset + seq_len exceeds total_residues")
 
         n_eff = records["n_eff"]
-        if not np.all(np.isfinite(n_eff)) or np.any(n_eff < 1.0):
+        if not bool(np.all(np.isfinite(n_eff))) or bool(np.any(n_eff < 1.0)):
             raise ValueError(f"{shard_label}: non-finite or <1.0 n_eff")
-        if not np.all(np.isfinite(records["slab_orientation_score"])):
+        if not bool(np.all(np.isfinite(records["slab_orientation_score"]))):
             raise ValueError(f"{shard_label}: non-finite slab_orientation_score")
 
-        if np.any(records["primary_class"] >= len(TopoProteinClass)):
+        if bool(np.any(records["primary_class"] >= len(TopoProteinClass))):
             raise ValueError(f"{shard_label}: primary_class discriminant out of range")
-        if np.any(records["label_tier"] >= len(LabelSourceTier)):
+        if bool(np.any(records["label_tier"] >= len(LabelSourceTier))):
             raise ValueError(f"{shard_label}: label_tier discriminant out of range")
-        if np.any(records["coarse_tax"] >= len(CoarseTaxonomy)):
+        if bool(np.any(records["coarse_tax"] >= len(CoarseTaxonomy))):
             raise ValueError(f"{shard_label}: coarse_tax discriminant out of range")
-        if np.any(records["cv_fold"] >= NUM_CV_FOLDS):
+        if bool(np.any(records["lineage_tax6"] >= len(LineageTax6))):
+            raise ValueError(f"{shard_label}: lineage_tax6 discriminant out of range")
+        if bool(np.any(records["cv_fold"] >= NUM_CV_FOLDS)):
             raise ValueError(f"{shard_label}: cv_fold discriminant out of range")
-        if np.any(records["slab_source"] >= len(SlabSourceKind)):
+        if bool(np.any(records["slab_source"] >= len(SlabSourceKind))):
             raise ValueError(f"{shard_label}: slab_source discriminant out of range")
-        if np.any(records["cluster_source"] >= len(ClusterSourceKind)):
+        if bool(np.any(records["cluster_source"] >= len(ClusterSourceKind))):
             raise ValueError(f"{shard_label}: cluster_source discriminant out of range")
 
         u30_bad = (records["cluster_source"] == ClusterSourceKind.UNIREF30) & (
@@ -273,23 +359,33 @@ def _validate_shard_relational_invariants(
         sp_bad = (records["cluster_source"] == ClusterSourceKind.SPROT2503) & (
             records["sprot_cluster_id"] == UNMAPPED_CLUSTER_ID
         )
-        if np.any(u30_bad) or np.any(sp_bad):
+        if bool(np.any(u30_bad)) or bool(np.any(sp_bad)):
             raise ValueError(f"{shard_label}: unmapped cluster_id for mapped cluster_source")
 
     if total_residues > 0:
-        if np.any(aa_u8 > UNKNOWN_AA_U8):
+        if bool(np.any(aa_u8 > UNKNOWN_AA_U8)):
             raise ValueError(f"{shard_label}: aa_u8 contains values > {UNKNOWN_AA_U8}")
-        if np.any(label_mask_u16 == 0) or np.any((label_mask_u16 & (~ALL_VALID_CRF_MASK & 0xFFFF)) != 0):
+        if bool(np.any(label_mask_u16 == 0)) or bool(
+            np.any((label_mask_u16 & (~ALL_VALID_CRF_MASK & 0xFFFF)) != 0)
+        ):
             raise ValueError(f"{shard_label}: invalid label_mask_u16 (zero or bits >= 13 set)")
-        if not np.all(np.isfinite(msa_profile_f32)):
+        if format_version == PVTSHD_V3_VERSION:
+            if bool(np.any((col_flags_u8 & COL_FLAGS_RESERVED_BIT7) != 0)):
+                raise ValueError(f"{shard_label}: PVTSHD03 col_flags_u8 bit 7 must be 0")
+            s3di_plus1 = (col_flags_u8 >> STATE_3DI_FLAG_SHIFT) & STATE_3DI_FLAG_MASK
+            if bool(np.any(s3di_plus1 > NUM_STATE_3DI)):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD03 col_flags_u8 state_3di_plus1 > {NUM_STATE_3DI}"
+                )
+        if not bool(np.all(np.isfinite(msa_profile_f32))):
             raise ValueError(f"{shard_label}: non-finite value in msa_profile_f32")
-        if not np.all(np.isfinite(struct_3d_f32)):
+        if not bool(np.all(np.isfinite(struct_3d_f32))):
             raise ValueError(f"{shard_label}: non-finite value in struct_3d_f32")
 
 
 def _parse_mapped_shard(
     path: Path,
-    file_obj: Any,
+    file_obj: io.BufferedReader,
     mm: mmap.mmap,
     file_size: int,
     *,
@@ -317,7 +413,7 @@ def _parse_mapped_shard(
         if expected_s3d_ch is None:
             raise ValueError(
                 f"{path.name}: unsupported (magic={magic!r}, version={version}) "
-                f"(expected PVTSHD01 v1 or PVTSHD02 v2)"
+                "(expected PVTSHD01 v1, PVTSHD02 v2, or PVTSHD03 v3)"
             )
         if msa_ch != MSA_PROFILE_CHANNELS or s3d_ch != expected_s3d_ch:
             raise ValueError(
@@ -354,7 +450,9 @@ def _parse_mapped_shard(
                 raise ValueError(f"{path.name}: section {idx} offset {off} not 64-byte aligned")
             end = off + byte_len
             if end > file_size:
-                raise ValueError(f"{path.name}: section {idx} range {off}..{end} exceeds {file_size}")
+                raise ValueError(
+                    f"{path.name}: section {idx} range {off}..{end} exceeds {file_size}"
+                )
             if verify_section_crc32c:
                 actual_sec_crc = crc32c(view[off:end])
                 if actual_sec_crc != sec_crc:
@@ -368,35 +466,35 @@ def _parse_mapped_shard(
 
     def _slice_array(
         sec_idx: int,
-        dtype: np.dtype[Any] | type[Any],
+        dtype: npt.DTypeLike,
         expected_count: int,
         shape: tuple[int, ...] | None = None,
-    ) -> np.ndarray:
+    ) -> npt.NDArray[Any]:
         off, byte_len, _crc, _es = descs[sec_idx]
-        dt = np.dtype(dtype)
+        dt: np.dtype[Any] = np.dtype(dtype)
         expected_bytes = expected_count * dt.itemsize
         if byte_len != expected_bytes:
             raise ValueError(
                 f"{path.name}: section {sec_idx} byte_len {byte_len} != expected {expected_bytes}"
             )
-        arr = np.frombuffer(mm, dtype=dt, count=expected_count, offset=off)
+        arr: npt.NDArray[Any] = np.frombuffer(mm, dtype=dt, count=expected_count, offset=off)
         if shape is not None:
             arr = arr.reshape(shape)
         if arr.flags.owndata:
             raise AssertionError(f"{path.name}: section {sec_idx} unexpectedly copied data")
         return arr
 
-    records = _slice_array(0, RAW_TOPO_RECORD_DTYPE, num_records)
-    accession_offsets = _slice_array(1, "<u4", num_records + 1)
+    records: npt.NDArray[np.void] = _slice_array(0, RAW_TOPO_RECORD_DTYPE, num_records)
+    accession_offsets: npt.NDArray[np.uint32] = _slice_array(1, "<u4", num_records + 1)
     acc_byte_len = descs[2][1]
-    accession_bytes = _slice_array(2, "u1", acc_byte_len)
-    aa_u8 = _slice_array(3, "u1", total_residues)
-    label_mask_u16 = _slice_array(4, "<u2", total_residues)
-    col_flags_u8 = _slice_array(5, "u1", total_residues)
-    msa_profile_f32 = _slice_array(
+    accession_bytes: npt.NDArray[np.uint8] = _slice_array(2, "u1", acc_byte_len)
+    aa_u8: npt.NDArray[np.uint8] = _slice_array(3, "u1", total_residues)
+    label_mask_u16: npt.NDArray[np.uint16] = _slice_array(4, "<u2", total_residues)
+    col_flags_u8: npt.NDArray[np.uint8] = _slice_array(5, "u1", total_residues)
+    msa_profile_f32: npt.NDArray[np.float32] = _slice_array(
         6, "<f4", total_residues * MSA_PROFILE_CHANNELS, shape=(total_residues, MSA_PROFILE_CHANNELS)
     )
-    struct_3d_f32 = _slice_array(
+    struct_3d_f32: npt.NDArray[np.float32] = _slice_array(
         7, "<f4", total_residues * expected_s3d_ch, shape=(total_residues, expected_s3d_ch)
     )
 
@@ -407,9 +505,11 @@ def _parse_mapped_shard(
             accession_bytes=accession_bytes,
             aa_u8=aa_u8,
             label_mask_u16=label_mask_u16,
+            col_flags_u8=col_flags_u8,
             msa_profile_f32=msa_profile_f32,
             struct_3d_f32=struct_3d_f32,
             total_residues=total_residues,
+            format_version=version,
             shard_label=path.name,
         )
     except Exception:
@@ -450,8 +550,8 @@ def open_pvtshd_shard(
     expected_header_crc32c: int | None = None,
     verify_section_crc32c: bool = False,
 ) -> MmapTopoShard:
-    """Opens and strictly validates a single PVTSHD01 shard via zero-copy mmap + np.frombuffer."""
-    file_obj = open(path, "rb")
+    """Opens and strictly validates a single PVTSHD01/02/03 shard via zero-copy mmap + np.frombuffer."""
+    file_obj = path.open("rb")
     mm: mmap.mmap | None = None
     try:
         file_size = os.fstat(file_obj.fileno()).st_size
@@ -473,16 +573,14 @@ def open_pvtshd_shard(
         if not file_obj.closed:
             file_obj.close()
         if mm is not None and not mm.closed:
-            try:
+            with contextlib.suppress(BufferError):
                 mm.close()
-            except BufferError:
-                pass
         raise
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ProteinIndexRef:
-    """Compact flat reference to one protein inside a loaded PVTSHD01 shard corpus."""
+    """Compact flat reference to one protein inside a loaded PVTSHD01/02/03 shard corpus."""
 
     shard_idx: int
     rec_idx: int
@@ -498,12 +596,14 @@ class ProteinIndexRef:
     u30_cid: int | None = None
     sprot_cid: int | None = None
     slab_orientation_score: float = 0.0
+    n_eff: float = 1.0
+    lineage_tax6: int = 0
 
 
 def filter_train_refs(
     train_refs: list[ProteinIndexRef],
     cfg: TrainFilterConfig,
-) -> tuple[list[ProteinIndexRef], dict[str, Any]]:
+) -> tuple[list[ProteinIndexRef], TrainFilterStatsDict]:
     """Filters training-split refs only; NEVER invoke on validation Fold-0 refs."""
     excluded_tier_ints = {int(t) for t in cfg.excluded_tiers}
     dropped_alpha_slab_score = 0
@@ -533,7 +633,7 @@ def filter_train_refs(
     for ref in kept:
         surviving_by_class[TopoProteinClass(ref.primary_class).display_name] += 1
 
-    stats = {
+    stats: TrainFilterStatsDict = {
         "input_train_proteins": len(train_refs),
         "kept_train_proteins": len(kept),
         "dropped_total": len(train_refs) - len(kept),
@@ -559,11 +659,7 @@ _CV_RARITY_RANK: dict[int, int] = {
 def assign_transitive_cv_folds(
     refs: list[ProteinIndexRef],
 ) -> tuple[list[int], list[tuple[int, int]]]:
-    """Deterministic permutation-invariant 5-fold assignment over transitive (u30, sprot, seq_hash64) closure.
-
-    Matches Rust pvault_topo_train::folds::assign_cluster_stratified_folds exactly.
-    Returns (fold_ids, component_canonical_keys).
-    """
+    """Deterministic permutation-invariant 5-fold assignment over transitive (u30, sprot, seq_hash64) closure."""
     n = len(refs)
     if n == 0:
         return [], []
@@ -610,7 +706,6 @@ def assign_transitive_cv_folds(
     for idx in range(n):
         by_root.setdefault(_find(idx), []).append(idx)
 
-    # Canonical key order matching Rust CanonicalClusterKey Ord: UniRef30 < Sprot2503 < Singleton
     def _rust_ord_key(ck: tuple[int, int]) -> tuple[int, int]:
         src, val = ck
         if src == ClusterSourceKind.UNIREF30:
@@ -658,7 +753,7 @@ def assign_transitive_cv_folds(
     return out_folds, out_keys
 
 
-def canonical_cluster_key_from_record(rec: Any) -> tuple[int, int]:
+def canonical_cluster_key_from_record(rec: np.void) -> tuple[int, int]:
     """Extracts the canonical <30%-ID cluster key matching Rust CanonicalClusterKey."""
     src = int(rec["cluster_source"])
     if src == ClusterSourceKind.UNIREF30:
@@ -668,8 +763,15 @@ def canonical_cluster_key_from_record(rec: Any) -> tuple[int, int]:
     return (ClusterSourceKind.SINGLETON_HASH, int(rec["seq_hash64"]))
 
 
+def _resolve_lineage_tax6(raw_lineage: int, coarse_tax: int, format_version: int) -> int:
+    """Resolves LineageTax6 with deterministic legacy fallback when PVTSHD01/02 byte 55 == 0."""
+    if format_version < PVTSHD_V3_VERSION and raw_lineage == 0:
+        return int(coarse_tax_to_lineage_tax6(CoarseTaxonomy(coarse_tax)))
+    return int(LineageTax6(raw_lineage))
+
+
 class TopoShardCorpus:
-    """Zero-copy mmap corpus spanning manifest.json and all PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shards."""
+    """Zero-copy mmap corpus spanning manifest.json and all PVTSHD01/02/03 shards."""
 
     def __init__(
         self,
@@ -683,7 +785,7 @@ class TopoShardCorpus:
         if not manifest_path.is_file():
             raise FileNotFoundError(f"manifest.json not found in {self.shards_dir}")
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = cast(dict[str, Any], json.loads(manifest_path.read_text(encoding="utf-8")))
         magic_str = str(manifest.get("format_magic", ""))
         fmt_ver = int(manifest.get("format_version", -1))
         expected_s3d_ch = PVTSHD_SUPPORTED_FORMATS.get((magic_str.encode("ascii", errors="replace"), fmt_ver))
@@ -733,6 +835,10 @@ class TopoShardCorpus:
                     rec = recs[r_idx]
                     u30_raw = int(rec["cluster_id"])
                     sp_raw = int(rec["sprot_cluster_id"])
+                    c_tax = int(rec["coarse_tax"])
+                    lin_tax6 = _resolve_lineage_tax6(
+                        int(rec["lineage_tax6"]), c_tax, shard.format_version
+                    )
                     self.refs.append(
                         ProteinIndexRef(
                             shard_idx=s_idx,
@@ -740,7 +846,7 @@ class TopoShardCorpus:
                             seq_len=int(rec["seq_len"]),
                             primary_class=int(rec["primary_class"]),
                             label_tier=int(rec["label_tier"]),
-                            coarse_tax=int(rec["coarse_tax"]),
+                            coarse_tax=c_tax,
                             cv_fold=int(rec["cv_fold"]),
                             presence_flags=int(rec["presence_flags"]),
                             cleavage_pos=int(rec["cleavage_pos"]),
@@ -749,6 +855,8 @@ class TopoShardCorpus:
                             u30_cid=None if u30_raw == UNMAPPED_CLUSTER_ID else u30_raw,
                             sprot_cid=None if sp_raw == UNMAPPED_CLUSTER_ID else sp_raw,
                             slab_orientation_score=float(rec["slab_orientation_score"]),
+                            n_eff=float(rec["n_eff"]),
+                            lineage_tax6=lin_tax6,
                         )
                     )
         except Exception:
@@ -795,8 +903,10 @@ class TopoShardCorpus:
                     u30_cid=r.u30_cid,
                     sprot_cid=r.sprot_cid,
                     slab_orientation_score=r.slab_orientation_score,
+                    n_eff=r.n_eff,
+                    lineage_tax6=r.lineage_tax6,
                 )
-                for r, tf, tk in zip(self.refs, t_folds, t_keys)
+                for r, tf, tk in zip(self.refs, t_folds, t_keys, strict=True)
             ]
         else:
             active_refs = self.refs
@@ -832,7 +942,13 @@ class TopoShardCorpus:
 
     def slice_protein_views(
         self, ref: ProteinIndexRef
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[
+        npt.NDArray[np.uint8],
+        npt.NDArray[np.uint16],
+        npt.NDArray[np.uint8],
+        npt.NDArray[np.float32],
+        npt.NDArray[np.float32],
+    ]:
         """Returns zero-copy views (aa_u8, label_mask_u16, col_flags_u8, msa_f32, s3d_f32)."""
         shard = self.shards[ref.shard_idx]
         rec = shard.records[ref.rec_idx]
@@ -847,7 +963,7 @@ class TopoShardCorpus:
         )
 
 
-def compute_length_invariant_pos_features(seq_len: int) -> np.ndarray:
+def compute_length_invariant_pos_features(seq_len: int) -> npt.NDArray[np.float32]:
     """Computes 5 strictly length-invariant saturating N/C-term features [L, 5] in [0, 1]."""
     pos = np.arange(seq_len, dtype=np.float32)
     out = np.empty((seq_len, 5), dtype=np.float32)
@@ -862,64 +978,110 @@ def compute_length_invariant_pos_features(seq_len: int) -> np.ndarray:
 
 
 def apply_nterm_3d_prefix_mask(
-    s3d_out: np.ndarray,
+    s3d_out: npt.NDArray[np.float32],
     rng: np.random.Generator,
     cfg: ModalityDropoutConfig,
-) -> None:
-    """Zeros a class-independent contiguous N-terminal 3D span 0..U[min, max] in-place."""
+) -> tuple[int, int]:
+    """Zeros a class-independent contiguous N-terminal 3D span 0..U[min, max] in-place; returns (0, width)."""
     seq_len = int(s3d_out.shape[0])
     if seq_len <= 2:
-        return
+        return 0, 0
     hi = min(cfg.nterm_span_max, seq_len - 1)
     lo = min(cfg.nterm_span_min, hi)
     width = int(rng.integers(lo, hi + 1))
     s3d_out[:width, :] = 0.0
+    return 0, width
 
 
 def apply_contiguous_3d_span_mask(
-    s3d_out: np.ndarray,
+    s3d_out: npt.NDArray[np.float32],
     rng: np.random.Generator,
     cfg: ModalityDropoutConfig,
     *,
     include_nterm: bool = True,
-) -> None:
-    """Zeros a class-independent contiguous N-term, C-term, or internal 3D span in-place."""
+) -> tuple[int, int]:
+    """Zeros a class-independent contiguous N-term, C-term, or internal 3D span in-place; returns (start, end)."""
     seq_len = int(s3d_out.shape[0])
     if seq_len <= 2:
-        return
+        return 0, 0
     mode = int(rng.integers(0, 3)) if include_nterm else int(rng.integers(1, 3))
     if mode == 0:
-        apply_nterm_3d_prefix_mask(s3d_out, rng, cfg)
-    elif mode == 1:
+        return apply_nterm_3d_prefix_mask(s3d_out, rng, cfg)
+    if mode == 1:
         hi = min(cfg.nterm_span_max, seq_len - 1)
         lo = min(cfg.nterm_span_min, hi)
         width = int(rng.integers(lo, hi + 1))
         s3d_out[seq_len - width :, :] = 0.0
-    else:
-        hi = min(cfg.internal_span_max, seq_len - 1)
-        lo = min(cfg.internal_span_min, hi)
-        width = int(rng.integers(lo, hi + 1))
-        max_start = seq_len - width
-        start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
-        s3d_out[start : start + width, :] = 0.0
+        return seq_len - width, seq_len
+    hi = min(cfg.internal_span_max, seq_len - 1)
+    lo = min(cfg.internal_span_min, hi)
+    width = int(rng.integers(lo, hi + 1))
+    max_start = seq_len - width
+    start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
+    s3d_out[start : start + width, :] = 0.0
+    return start, start + width
 
 
-def build_protein_feature_array(
+@dataclass(frozen=True, slots=True)
+class BuiltProteinSample:
+    """Feature tensor + post-augmentation metadata + LUPI privileged targets for one protein."""
+
+    features: npt.NDArray[np.float32]
+    label_mask_u16: npt.NDArray[np.uint16]
+    cleavage_pos: int
+    presence_flags: int
+    dssp_targets: npt.NDArray[np.int64]
+    hse_targets: npt.NDArray[np.float32]
+    state3di_targets: npt.NDArray[np.int64]
+    lupi_mask: npt.NDArray[np.bool_]
+
+
+def build_protein_sample_with_targets(
     corpus: TopoShardCorpus,
     ref: ProteinIndexRef,
     *,
     regime: ModalityRegime | None = None,
     dropout_cfg: ModalityDropoutConfig | None = None,
+    augment_cfg: AugmentConfig | None = None,
     rng: np.random.Generator | None = None,
     adversarial_mask_nterm_3d_aa: int = 0,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     mask_slab_channels: bool = False,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Constructs [L, 59|63|77|81] float32 features and [L] uint16 CRF masks."""
-    aa_u8, label_mask_u16, col_flags_u8, msa_f32, s3d_f32 = corpus.slice_protein_views(ref)
-    seq_len = ref.seq_len
+    min_tm_duration_aa: int = 1,
+) -> BuiltProteinSample:
+    """Constructs [L, 59|61|63|77|79|81] float32 features, uint16 masks, and LUPI targets.
+
+    Construct augmentations (mature cropping, synthetic tags, benign point jitter) execute
+    strictly BEFORE pos_enc, biophys_1d, nterm_orient_targets, and LUPI target extraction (INV-B5).
+    """
+    aa_v, mask_v, flags_v, msa_v, s3d_v = corpus.slice_protein_views(ref)
+    raw_sample = RawProteinSample(
+        aa_u8=aa_v,
+        label_mask_u16=mask_v,
+        col_flags_u8=flags_v,
+        msa_f32=msa_v,
+        s3d_f32=s3d_v,
+        n_eff=ref.n_eff,
+        cleavage_pos=ref.cleavage_pos,
+        presence_flags=ref.presence_flags,
+        primary_class=ref.primary_class,
+    )
+    if regime is None and augment_cfg is not None and augment_cfg.any_enabled and rng is not None:
+        raw_sample = apply_construct_augmentations(
+            raw_sample, augment_cfg, rng, min_tm_duration_aa=min_tm_duration_aa
+        )
+
+    aa_u8 = raw_sample.aa_u8
+    label_mask_u16 = raw_sample.label_mask_u16
+    col_flags_u8 = raw_sample.col_flags_u8
+    msa_f32 = raw_sample.msa_f32
+    s3d_f32 = raw_sample.s3d_f32
+    seq_len = int(aa_u8.shape[0])
+
     feat_dim, effective_s3d, slice_3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(corpus.struct3d_channels)
+        feature_cfg.resolve_for_shard_channels(
+            corpus.struct3d_channels, format_version=corpus.format_version
+        )
     )
     has_slab_layout = effective_s3d == STRUCT_3D_CHANNELS_V2
     feats = np.zeros((seq_len, feat_dim), dtype=np.float32)
@@ -951,7 +1113,6 @@ def build_protein_feature_array(
             and dropout_cfg.p_span_mask_3d > 0.0
             and bool(rng.random() < dropout_cfg.p_span_mask_3d)
         )
-        # Strictly gated on resolved effective_s3d == 10 (never aliases SLICE_TAX when effective_s3d == 6).
         drop_slab = (
             has_slab_layout
             and use_3d
@@ -975,37 +1136,76 @@ def build_protein_feature_array(
         drop_slab = False
         mask_silver_slab_conf = False
 
-    # 2. 22-ch MSA + 1-ch has_msa_col
+    # 2. 22-ch MSA + 1-ch continuous N_eff confidence (or binary if use_continuous_neff=False)
     if use_msa:
-        has_msa = ((col_flags_u8 & int(ColFlags.HAS_MSA_COL)) != 0).astype(np.float32)
-        feats[:, SLICE_MSA] = msa_f32 * has_msa[:, None]
-        feats[:, IDX_HAS_MSA] = has_msa
+        if regime is None and augment_cfg is not None and rng is not None:
+            msa_aug, conf_aug = apply_msa_augmentations(
+                aa_u8,
+                msa_f32,
+                col_flags_u8,
+                raw_sample.n_eff,
+                augment_cfg,
+                rng,
+                use_continuous_neff=feature_cfg.use_continuous_neff,
+            )
+            feats[:, SLICE_MSA] = msa_aug
+            feats[:, IDX_HAS_MSA] = conf_aug
+        else:
+            has_msa = ((col_flags_u8 & int(ColFlags.HAS_MSA_COL)) != 0).astype(np.float32)
+            feats[:, SLICE_MSA] = msa_f32 * has_msa[:, None]
+            scale_msa = (
+                np.float32(neff_to_confidence(raw_sample.n_eff))
+                if feature_cfg.use_continuous_neff
+                else np.float32(1.0)
+            )
+            feats[:, IDX_HAS_MSA] = has_msa * scale_msa
 
-    # 3. 6-ch (v1 / slab-disabled) or 10-ch (v2 slab-enabled) 3D (channel 5 is has_3d_col)
+    # 3. 6-ch (v1/v3) or 10-ch (v2 slab-enabled) 3D + LUPI dropped-3D mask tracking (INV-B4)
+    has_3d_bool = (col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0
+    s3d_dropped_at = np.zeros((seq_len,), dtype=np.bool_)
     if use_3d:
-        has_3d = ((col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0).astype(np.float32)
+        has_3d = has_3d_bool.astype(np.float32)
         feats[:, slice_3d] = s3d_f32[:, :effective_s3d] * has_3d[:, None]
         if nterm_mask_3d and dropout_cfg is not None and rng is not None:
-            apply_nterm_3d_prefix_mask(feats[:, slice_3d], rng, dropout_cfg)
+            s_i, e_i = apply_nterm_3d_prefix_mask(feats[:, slice_3d], rng, dropout_cfg)
+            s3d_dropped_at[s_i:e_i] = True
         if span_mask_3d and dropout_cfg is not None and rng is not None:
-            apply_contiguous_3d_span_mask(
+            s_i, e_i = apply_contiguous_3d_span_mask(
                 feats[:, slice_3d],
                 rng,
                 dropout_cfg,
                 include_nterm=(dropout_cfg.p_nterm_mask_3d == 0.0),
             )
+            s3d_dropped_at[s_i:e_i] = True
         if adversarial_mask_nterm_3d_aa > 0:
             k = min(adversarial_mask_nterm_3d_aa, seq_len)
             feats[:k, slice_3d] = 0.0
-        # Anti-circularity slab dropout / diagnostic eval masking strictly when effective_s3d == 10.
+            s3d_dropped_at[:k] = True
         if has_slab_layout:
             if drop_slab or mask_slab_channels:
                 feats[:, SLICE_3D_SLAB_V2] = 0.0
             elif mask_silver_slab_conf:
                 feats[:, SLICE_3D_SLAB_CONF_V2] = 0.0
+    else:
+        s3d_dropped_at[:] = True
 
-    # 4. 4-ch coarse taxonomy one-hot
-    tax_code = int(CoarseTaxonomy.UNKNOWN) if drop_tax else ref.coarse_tax
+    # Privileged LUPI targets (extracted post-augmentation; supervised strictly where has_3d_bool & s3d_dropped_at)
+    lupi_mask = has_3d_bool & s3d_dropped_at
+    dssp_slice = s3d_f32[:, :3]
+    dssp_sum = dssp_slice.sum(axis=1)
+    dssp_targets = np.where(
+        has_3d_bool & (dssp_sum > 0.5),
+        np.argmax(dssp_slice, axis=1).astype(np.int64),
+        np.int64(STATE_3DI_IGNORE_INDEX),
+    )
+    hse_targets = s3d_f32[:, 3].astype(np.float32, copy=True)
+    state3di_targets = extract_state3di_targets(col_flags_u8)
+
+    # 4. 4-ch CoarseTaxonomy OR 6-ch LineageTax6 one-hot
+    if feature_cfg.use_lineage_tax6:
+        tax_code = int(LineageTax6.UNKNOWN) if drop_tax else ref.lineage_tax6
+    else:
+        tax_code = int(CoarseTaxonomy.UNKNOWN) if drop_tax else ref.coarse_tax
     feats[:, slice_tax.start + tax_code] = 1.0
 
     # 5. 5-ch length-invariant N/C-terminal positional encodings
@@ -1014,25 +1214,53 @@ def build_protein_feature_array(
     # 6. Optional 18-ch deterministic pure-Rust-portable 1D biophysical channels at tail
     if slice_biophys is not None:
         feats[:, slice_biophys] = compute_biophys_1d_features(aa_u8)
-    return feats, label_mask_u16
+
+    return BuiltProteinSample(
+        features=feats,
+        label_mask_u16=label_mask_u16,
+        cleavage_pos=raw_sample.cleavage_pos,
+        presence_flags=raw_sample.presence_flags,
+        dssp_targets=dssp_targets,
+        hse_targets=hse_targets,
+        state3di_targets=state3di_targets,
+        lupi_mask=lupi_mask,
+    )
+
+
+def build_protein_feature_array(
+    corpus: TopoShardCorpus,
+    ref: ProteinIndexRef,
+    *,
+    regime: ModalityRegime | None = None,
+    dropout_cfg: ModalityDropoutConfig | None = None,
+    augment_cfg: AugmentConfig | None = None,
+    rng: np.random.Generator | None = None,
+    adversarial_mask_nterm_3d_aa: int = 0,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    mask_slab_channels: bool = False,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.uint16]]:
+    """Constructs [L, 59|61|63|77|79|81] float32 features and [L] uint16 CRF masks."""
+    built = build_protein_sample_with_targets(
+        corpus,
+        ref,
+        regime=regime,
+        dropout_cfg=dropout_cfg,
+        augment_cfg=augment_cfg,
+        rng=rng,
+        adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
+        feature_cfg=feature_cfg,
+        mask_slab_channels=mask_slab_channels,
+    )
+    return built.features, built.label_mask_u16
 
 
 def apply_silver_slab_non_tm_mask(
-    label_mask_u16: np.ndarray,
+    label_mask_u16: npt.NDArray[np.uint16],
     ref: ProteinIndexRef,
     *,
     min_boundary_dist_aa: int = 3,
-) -> np.ndarray:
-    """Applies topology-disjoint partial-label widening on SilverSlab3d non-TM regions (D4 P2-3).
-
-    - Gold269 / SilverNonRule / non-membrane records are returned untouched.
-    - SilverSlab3d AlphaTM: unannotated non-TM residues >= min_boundary_dist_aa away from detected
-      TM boundaries widen to ALPHA_WILDCARD_MASK (preserving sorting bits, never adding BetaOmp).
-    - SilverSlab3d BetaOMP: unannotated non-strand residues inside the barrel domain
-      [first_strand_start .. last_strand_end) >= min_boundary_dist_aa from detected strands widen
-      to OMP_WILDCARD_MASK (preserving soluble outer domains and sorting bits, never adding AlphaTM).
-    - 100% idempotent when applied to already-masked v3 shards.
-    """
+) -> npt.NDArray[np.uint16]:
+    """Applies topology-disjoint partial-label widening on SilverSlab3d non-TM regions."""
     if ref.label_tier != int(LabelSourceTier.SILVER_SLAB_3D):
         return label_mask_u16
     if ref.primary_class == int(TopoProteinClass.ALPHA_TM):
@@ -1079,176 +1307,22 @@ def apply_silver_slab_non_tm_mask(
     return out
 
 
-def verify_mask_satisfiable_with_min_tm_duration(
-    label_mask_u16: np.ndarray,
-    grammar: CrfGrammar,
-    min_tm_duration_aa: int = 1,
-) -> bool:
-    """Verifies that label_mask_u16 admits >= 1 legal start-to-end path under duration D."""
-    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
-    masks = [int(v) for v in np.asarray(label_mask_u16, dtype=np.uint16).tolist()]
-    if not masks:
-        return False
-    first = masks[0]
-    if first == 0 or (first & ~ALL_VALID_CRF_MASK) != 0:
-        return False
-    if d_min == 1:
-        reach = first & grammar.legal_start_mask
-        if reach == 0:
-            return False
-        for m in masks[1:]:
-            if m == 0 or (m & ~ALL_VALID_CRF_MASK) != 0:
-                return False
-            nxt = 0
-            for u, adj in enumerate(grammar.next_state_masks):
-                if (reach >> u) & 1:
-                    nxt |= adj
-            reach = nxt & m
-            if reach == 0:
-                return False
-        return (reach & grammar.legal_end_mask) != 0
-
-    tm9_bit = 1 << int(CrfState.ALPHA_TM_IN_TO_OUT)
-    tm10_bit = 1 << int(CrfState.ALPHA_TM_OUT_TO_IN)
-    alpha_tm_bits = tm9_bit | tm10_bit
-    start_allowed = first & grammar.legal_start_mask
-    reach_non_tm = start_allowed & ~alpha_tm_bits
-    reach_tm9 = 1 if (start_allowed & tm9_bit) else 0
-    reach_tm10 = 1 if (start_allowed & tm10_bit) else 0
-    if reach_non_tm == 0 and reach_tm9 == 0 and reach_tm10 == 0:
-        return False
-
-    full_bit = 1 << (d_min - 1)
-    step_mask = (1 << d_min) - 1
-    next_masks = grammar.next_state_masks
-    for m in masks[1:]:
-        if m == 0 or (m & ~ALL_VALID_CRF_MASK) != 0:
-            return False
-        tm9_c = (reach_tm9 & full_bit) != 0
-        tm10_c = (reach_tm10 & full_bit) != 0
-        eff_prev = reach_non_tm | (tm9_bit if tm9_c else 0) | (tm10_bit if tm10_c else 0)
-        next_from_base = 0
-        next_from_non_tm = 0
-        for u, adj in enumerate(next_masks):
-            b = 1 << u
-            if eff_prev & b:
-                next_from_base |= adj
-            if reach_non_tm & b:
-                next_from_non_tm |= adj
-        next_non_tm = next_from_base & ~alpha_tm_bits & m
-        next_tm9 = ((reach_tm9 << 1) & step_mask) | (full_bit if tm9_c else 0)
-        if next_from_non_tm & tm9_bit:
-            next_tm9 |= 1
-        if (m & tm9_bit) == 0:
-            next_tm9 = 0
-        next_tm10 = ((reach_tm10 << 1) & step_mask) | (full_bit if tm10_c else 0)
-        if next_from_non_tm & tm10_bit:
-            next_tm10 |= 1
-        if (m & tm10_bit) == 0:
-            next_tm10 = 0
-        reach_non_tm, reach_tm9, reach_tm10 = next_non_tm, next_tm9, next_tm10
-        if reach_non_tm == 0 and reach_tm9 == 0 and reach_tm10 == 0:
-            return False
-
-    eff_end = (
-        reach_non_tm
-        | (tm9_bit if (reach_tm9 & full_bit) else 0)
-        | (tm10_bit if (reach_tm10 & full_bit) else 0)
-    )
-    return (eff_end & grammar.legal_end_mask) != 0
-
-
-def ensure_mask_satisfiable_for_min_tm_duration(
-    label_mask_u16: np.ndarray,
-    primary_class: int,
-    grammar: CrfGrammar,
-    min_tm_duration_aa: int = 1,
-) -> np.ndarray:
-    """Deterministic multi-step AlphaTM duration-satisfiability relaxation for training & OOF NLL."""
-    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
-    m = np.asarray(label_mask_u16, dtype=np.uint16)
-    if d_min == 1 or primary_class != int(TopoProteinClass.ALPHA_TM):
-        return m
-    if verify_mask_satisfiable_with_min_tm_duration(m, grammar, d_min):
-        return m
-
-    out = m.copy()
-    seq_len = int(out.shape[0])
-    if seq_len < d_min:
-        # Degenerate < D synthetic sequence: widen AlphaTM positions so NLL never crashes.
-        out[(out & np.uint16(ALPHA_TM_MASK)) != 0] |= np.uint16(ALPHA_WILDCARD_MASK)
-        return out
-
-    def _is_strict_tm(val: int) -> bool:
-        return (val & ALPHA_TM_MASK) != 0 and (val & ALPHA_LOOP_MASK) == 0
-
-    def _is_junction(val: int) -> bool:
-        return (val & ALPHA_TM_MASK) != 0 and (val & ALPHA_LOOP_MASK) != 0
-
-    runs: list[tuple[int, int]] = []
-    i = 0
-    while i < seq_len:
-        if _is_strict_tm(int(out[i])):
-            s = i
-            while i < seq_len and _is_strict_tm(int(out[i])):
-                i += 1
-            runs.append((s, i))
-        else:
-            i += 1
-
-    # Pass 1: asymmetric outward collar expansion for short or junction-adjacent runs.
-    for s, e in runs:
-        run_len = e - s
-        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
-            e < seq_len and _is_junction(int(out[e]))
-        )
-        needed = d_min + 1 if touches_j else d_min
-        if run_len >= needed:
-            continue
-        deficit = needed - run_len
-        left_avail = s
-        right_avail = seq_len - e
-        left_take = min(deficit // 2, left_avail)
-        right_take = min(deficit - left_take, right_avail)
-        if left_take + right_take < deficit:
-            left_take = min(deficit - right_take, left_avail)
-        if left_take > 0:
-            out[s - left_take : s] |= np.uint16(ALPHA_WILDCARD_MASK)
-        if right_take > 0:
-            out[e : e + right_take] |= np.uint16(ALPHA_WILDCARD_MASK)
-
-    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
-        return out
-
-    # Pass 2: widen remaining short/junction runs themselves (topology-disjoint ALPHA_WILDCARD_MASK).
-    for s, e in runs:
-        run_len = e - s
-        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
-            e < seq_len and _is_junction(int(out[e]))
-        )
-        if run_len < d_min or (touches_j and run_len <= d_min + 1):
-            out[s:e] |= np.uint16(ALPHA_WILDCARD_MASK)
-    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
-        return out
-
-    # Pass 3: final safety net on conflicting oriented labels (never adds BetaOmp).
-    out |= np.uint16(ALPHA_WILDCARD_MASK)
-    return out
-
-
 def _extract_nterm_orient_targets(
-    label_mask_u16: np.ndarray,
-    ref: ProteinIndexRef,
-) -> np.ndarray:
+    label_mask_u16: npt.NDArray[np.uint16],
+    primary_class: int,
+    presence_flags: int,
+) -> npt.NDArray[np.int8]:
     """Extracts pre-TM1 strict Inside(0)/Outside(1) targets (-1 ignore) for oriented AlphaTM chains."""
-    seq_len = ref.seq_len
+    seq_len = int(label_mask_u16.shape[0])
     targets = np.full((seq_len,), -1, dtype=np.int8)
-    if ref.primary_class != int(TopoProteinClass.ALPHA_TM):
+    if primary_class != int(TopoProteinClass.ALPHA_TM):
         return targets
-    if (ref.presence_flags & int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)) == 0:
+    if (presence_flags & int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)) == 0:
         return targets
     m = np.asarray(label_mask_u16, dtype=np.uint16)
-    strict_tm = np.flatnonzero(((m & np.uint16(ALPHA_TM_MASK)) != 0) & ((m & np.uint16(ALPHA_LOOP_MASK)) == 0))
+    strict_tm = np.flatnonzero(
+        ((m & np.uint16(ALPHA_TM_MASK)) != 0) & ((m & np.uint16(ALPHA_LOOP_MASK)) == 0)
+    )
     first_tm = int(strict_tm[0]) if strict_tm.size > 0 else seq_len
     if first_tm <= 0:
         return targets
@@ -1260,18 +1334,22 @@ def _extract_nterm_orient_targets(
     return targets
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PaddedBatch:
-    """Contiguous padded batch ready for model forward + fp32 partial-label CRF."""
+    """Contiguous padded batch ready for model forward + fp32 partial-label CRF + LUPI aux heads."""
 
-    features: Tensor  # [B, T_max, 59 | 63 | 77 | 81] float32
-    label_masks: Tensor  # [B, T_max] int32
+    features: Tensor  # [B, T_max, F] float32
+    label_masks: Tensor  # [B, T_max] int32 (13-bit or 23-bit active CRF masks)
     lengths: Tensor  # [B] int64
     tier_weights: Tensor  # [B] float32
     refs: tuple[ProteinIndexRef, ...]
     gold_cleavage_targets: Tensor  # [B] int64 (-1 if not HAS_GOLD269_CLEAVAGE; else cleavage_pos - 1)
     nterm_orient_targets: Tensor  # [B, T_max] int8 (-1 ignore, 0 strict Inside, 1 strict Outside)
     is_euk: Tensor  # [B] bool
+    lupi_dssp_targets: Tensor  # [B, T_max] int64 (-100 ignore, 0..=2)
+    lupi_hse_targets: Tensor  # [B, T_max] float32
+    lupi_3di_targets: Tensor  # [B, T_max] int64 (-100 ignore, 0..=19)
+    lupi_mask: Tensor  # [B, T_max] bool
 
 
 def collate_protein_batch(
@@ -1282,6 +1360,7 @@ def collate_protein_batch(
     class_weights_cfg: ClassLossWeights = DEFAULT_CLASS_WEIGHTS,
     regime: ModalityRegime | None = None,
     dropout_cfg: ModalityDropoutConfig | None = None,
+    augment_cfg: AugmentConfig | None = None,
     rng: np.random.Generator | None = None,
     adversarial_mask_nterm_3d_aa: int = 0,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
@@ -1289,61 +1368,89 @@ def collate_protein_batch(
     mask_silver_slab_non_tm: bool = False,
     min_tm_duration_aa: int = 1,
     euk_tm_orientation_weight: float = 1.0,
+    active_grammar: CrfGrammar | None = None,
 ) -> PaddedBatch:
     """Materializes a padded batch tensor directly from zero-copy shard views."""
     if not refs:
         raise ValueError("Cannot collate an empty batch")
     _require_pos_float("euk_tm_orientation_weight", euk_tm_orientation_weight)
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    grammar = active_grammar if active_grammar is not None else corpus.grammar
+
+    built_items: list[BuiltProteinSample] = [
+        build_protein_sample_with_targets(
+            corpus,
+            ref,
+            regime=regime,
+            dropout_cfg=dropout_cfg,
+            augment_cfg=augment_cfg,
+            rng=rng,
+            adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
+            feature_cfg=feature_cfg,
+            mask_slab_channels=mask_slab_channels,
+            min_tm_duration_aa=d_min,
+        )
+        for ref in refs
+    ]
+
     batch_size = len(refs)
-    t_max = max(r.seq_len for r in refs)
-    feat_dim = feature_cfg.resolve_for_shard_channels(corpus.struct3d_channels)[0]
+    t_max = max(int(item.features.shape[0]) for item in built_items)
+    feat_dim = int(built_items[0].features.shape[1])
+
     feat_buf = np.zeros((batch_size, t_max, feat_dim), dtype=np.float32)
-    mask_buf = np.ones((batch_size, t_max), dtype=np.int32)  # safe dummy pad mask (Inside=1)
+    mask_buf = np.ones((batch_size, t_max), dtype=np.int32)
     lengths_buf = np.empty(batch_size, dtype=np.int64)
     gold_cleave_buf = np.full(batch_size, -1, dtype=np.int64)
     nterm_orient_buf = np.full((batch_size, t_max), -1, dtype=np.int8)
     is_euk_buf = np.zeros((batch_size,), dtype=np.bool_)
+    lupi_dssp_buf = np.full((batch_size, t_max), STATE_3DI_IGNORE_INDEX, dtype=np.int64)
+    lupi_hse_buf = np.zeros((batch_size, t_max), dtype=np.float32)
+    lupi_3di_buf = np.full((batch_size, t_max), STATE_3DI_IGNORE_INDEX, dtype=np.int64)
+    lupi_mask_buf = np.zeros((batch_size, t_max), dtype=np.bool_)
+
     tier_lut = tier_weights_cfg.as_array()
     class_lut = class_weights_cfg.as_array()
     weights_buf = np.empty(batch_size, dtype=np.float32)
 
     gold_flag = int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
     orient_flag = int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)
-    for b, ref in enumerate(refs):
-        feats, lmask = build_protein_feature_array(
-            corpus,
-            ref,
-            regime=regime,
-            dropout_cfg=dropout_cfg,
-            rng=rng,
-            adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
-            feature_cfg=feature_cfg,
-            mask_slab_channels=mask_slab_channels,
+
+    for b, (ref, built) in enumerate(zip(refs, built_items, strict=True)):
+        seq_len = int(built.features.shape[0])
+        lmask13 = built.label_mask_u16
+        nterm_orient_buf[b, :seq_len] = _extract_nterm_orient_targets(
+            lmask13, ref.primary_class, built.presence_flags
         )
-        seq_len = ref.seq_len
-        nterm_orient_buf[b, :seq_len] = _extract_nterm_orient_targets(lmask, ref)
         if mask_silver_slab_non_tm:
-            lmask = apply_silver_slab_non_tm_mask(lmask, ref)
-        if d_min > 1:
-            lmask = ensure_mask_satisfiable_for_min_tm_duration(
-                lmask, ref.primary_class, corpus.grammar, d_min
-            )
-        feat_buf[b, :seq_len, :] = feats
-        mask_buf[b, :seq_len] = lmask.astype(np.int32, copy=False)
+            lmask13 = apply_silver_slab_non_tm_mask(lmask13, ref)
+        active_mask = prepare_nll_label_masks(
+            lmask13,
+            primary_class=ref.primary_class,
+            cleavage_pos=built.cleavage_pos,
+            presence_flags=built.presence_flags,
+            grammar=grammar,
+            min_tm_duration_aa=d_min,
+        )
+        feat_buf[b, :seq_len, :] = built.features
+        mask_buf[b, :seq_len] = active_mask
         lengths_buf[b] = seq_len
+        lupi_dssp_buf[b, :seq_len] = built.dssp_targets
+        lupi_hse_buf[b, :seq_len] = built.hse_targets
+        lupi_3di_buf[b, :seq_len] = built.state3di_targets
+        lupi_mask_buf[b, :seq_len] = built.lupi_mask
+
         row_w = float(tier_lut[ref.label_tier] * class_lut[ref.primary_class])
         is_euk = ref.coarse_tax == int(CoarseTaxonomy.EUK)
         is_euk_buf[b] = is_euk
         if (
             is_euk
             and ref.primary_class == int(TopoProteinClass.ALPHA_TM)
-            and (ref.presence_flags & orient_flag) != 0
+            and (built.presence_flags & orient_flag) != 0
         ):
             row_w *= float(euk_tm_orientation_weight)
         weights_buf[b] = row_w
-        if (ref.presence_flags & gold_flag) != 0 and 1 <= ref.cleavage_pos <= seq_len:
-            gold_cleave_buf[b] = ref.cleavage_pos - 1
+        if (built.presence_flags & gold_flag) != 0 and 1 <= built.cleavage_pos <= seq_len:
+            gold_cleave_buf[b] = built.cleavage_pos - 1
 
     return PaddedBatch(
         features=torch.from_numpy(feat_buf),
@@ -1354,6 +1461,10 @@ def collate_protein_batch(
         gold_cleavage_targets=torch.from_numpy(gold_cleave_buf),
         nterm_orient_targets=torch.from_numpy(nterm_orient_buf),
         is_euk=torch.from_numpy(is_euk_buf),
+        lupi_dssp_targets=torch.from_numpy(lupi_dssp_buf),
+        lupi_hse_targets=torch.from_numpy(lupi_hse_buf),
+        lupi_3di_targets=torch.from_numpy(lupi_3di_buf),
+        lupi_mask=torch.from_numpy(lupi_mask_buf),
     )
 
 
@@ -1363,13 +1474,12 @@ class ClusterBalancedEpochSampler:
     def __init__(
         self,
         train_refs: list[ProteinIndexRef],
-        config: SamplerConfig = SamplerConfig(),
+        config: SamplerConfig = DEFAULT_SAMPLER_CONFIG,
         seed: int = 42,
     ) -> None:
         self.config = config
         self.seed = seed
 
-        # Group members by (primary_class, cluster_key).
         by_class_clusters: dict[int, dict[tuple[int, int], list[ProteinIndexRef]]] = {
             int(c): {} for c in TopoProteinClass
         }
@@ -1377,14 +1487,20 @@ class ClusterBalancedEpochSampler:
             by_class_clusters[ref.primary_class].setdefault(ref.cluster_key, []).append(ref)
 
         self._class_clusters: dict[int, list[list[ProteinIndexRef]]] = {}
-        self._class_cluster_weights: dict[int, np.ndarray] = {}
+        self._class_cluster_weights: dict[int, npt.NDArray[np.float64]] = {}
         self._class_quotas: dict[int, int] = {}
 
         raw_weights: dict[int, float] = {}
+        curated_tiers = (
+            int(LabelSourceTier.GOLD_269),
+            int(LabelSourceTier.GOLD_MEMPROTMD),
+            int(LabelSourceTier.SILVER_NON_RULE),
+        )
+        orient_flag = int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)
+
         for cls_id, cmap in by_class_clusters.items():
             if not cmap:
                 continue
-            # Sort deterministically by cluster_key so sampling is permutation-invariant.
             ordered_keys = sorted(cmap.keys())
             cluster_lists = [cmap[k] for k in ordered_keys]
             self._class_clusters[cls_id] = cluster_lists
@@ -1397,10 +1513,7 @@ class ClusterBalancedEpochSampler:
                 cls_weight *= config.mtp_quota_boost
             raw_weights[cls_id] = cls_weight
 
-            # Within-class cluster weighting: boost curated Gold269/SilverNonRule & eukaryotic oriented AlphaTM.
             c_weights = np.ones(len(cluster_lists), dtype=np.float64)
-            curated_tiers = (int(LabelSourceTier.GOLD_269), int(LabelSourceTier.SILVER_NON_RULE))
-            orient_flag = int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)
             if cls_id == int(TopoProteinClass.ALPHA_TM):
                 for idx, members in enumerate(cluster_lists):
                     w = 1.0
@@ -1433,12 +1546,13 @@ class ClusterBalancedEpochSampler:
         allocated = 0
         cls_ids = sorted(raw_weights.keys())
         for cls_id in cls_ids:
-            q = max(1, int(round(config.epoch_samples * (raw_weights[cls_id] / total_w))))
+            q = max(1, round(config.epoch_samples * (raw_weights[cls_id] / total_w)))
             self._class_quotas[cls_id] = q
             allocated += q
-        # Adjust largest class by rounding remainder so epoch sample count is exact.
         largest_cls = max(cls_ids, key=lambda c: self._class_quotas[c])
-        self._class_quotas[largest_cls] = max(1, self._class_quotas[largest_cls] + (config.epoch_samples - allocated))
+        self._class_quotas[largest_cls] = max(
+            1, self._class_quotas[largest_cls] + (config.epoch_samples - allocated)
+        )
 
     @property
     def class_quotas(self) -> dict[int, int]:
@@ -1458,7 +1572,6 @@ class ClusterBalancedEpochSampler:
             if quota <= n_clusters:
                 chosen_indices = rng.choice(n_clusters, size=quota, replace=False, p=weights)
             else:
-                # Guarantee every cluster in small classes appears before weighted top-up.
                 full_cycles = quota // n_clusters
                 rem = quota % n_clusters
                 parts = [rng.permutation(n_clusters) for _ in range(full_cycles)]
@@ -1471,7 +1584,6 @@ class ClusterBalancedEpochSampler:
                 m_idx = int(rng.integers(0, len(members)))
                 selected.append(members[m_idx])
 
-        # Length-bucketed dynamic batching with jitter to minimize padding waste (< 15%) and cap RAM.
         jitter = rng.integers(
             -self.config.length_jitter_aa,
             self.config.length_jitter_aa + 1,
@@ -1499,7 +1611,6 @@ class ClusterBalancedEpochSampler:
         if curr_batch:
             batches.append(curr_batch)
 
-        # Shuffle batch presentation order so gradients see mixed lengths across each epoch.
         perm = rng.permutation(len(batches))
         return [batches[int(i)] for i in perm]
 

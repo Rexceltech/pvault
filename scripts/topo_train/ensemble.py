@@ -1,43 +1,60 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Pooled 5-fold OOF evaluation, per-fold stability, and exact Gibbs temperature calibration."""
+"""Pooled 5-fold + untouched Folds 1-4 OOF evaluation, per-fold stability, and leakage-free Gibbs temperature calibration."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import math
-from pathlib import Path
 import time
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, TypedDict
 
 import numpy as np
+import numpy.typing as npt
 import torch
 
 from .constants import (
     ALL_VALID_CRF_MASK,
-    ArchKind,
     DEFAULT_FEATURE_CONFIG,
-    FeatureConfig,
-    ModalityRegime,
     NUM_CRF_STATES,
     NUM_CV_FOLDS,
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
     STRUCT_3D_CHANNELS_V2,
     SUPERSTATE_STATE_MASKS,
+    ArchKind,
+    FeatureConfig,
+    FeatureConfigDict,
+    ModalityRegime,
     TopoProteinClass,
     TopoSuperstate,
 )
-from .crf import CrfGrammar
+from .crf import (
+    CrfGrammar,
+    PartialLabelCrf,
+    collapse_marginals_to_canon13,
+    prepare_nll_label_masks,
+)
 from .dataset import (
     ProteinIndexRef,
     TopoShardCorpus,
     collate_protein_batch,
-    ensure_mask_satisfiable_for_min_tm_duration,
     make_eval_batches,
 )
-from .evaluate import _check_monotonicity, infer_feature_config_from_checkpoint, load_checkpoint
-from .metrics import EvaluatedSample, evaluate_predictions, evaluate_stratified
+from .evaluate import (
+    MonotonicityReportDict,
+    _check_monotonicity,
+    infer_feature_config_from_checkpoint,
+    load_checkpoint,
+)
+from .metrics import (
+    EvaluatedSample,
+    StratifiedMetricsDict,
+    evaluate_predictions,
+    evaluate_stratified,
+)
 from .models import TopoCrfModel
 from .train import atomic_write_json, read_peak_rss_mib
 
@@ -45,7 +62,9 @@ _NUM_SUPERSTATES = len(TopoSuperstate)
 _GOLDEN_RATIO = (math.sqrt(5.0) - 1.0) / 2.0
 
 
-def _build_mask_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _build_mask_luts() -> tuple[
+    npt.NDArray[np.int8], npt.NDArray[np.int8], npt.NDArray[np.float32]
+]:
     """Precomputes 8,192-entry exact-state and 9-superstate LUTs + [13, 9] collapse matrix."""
     n_masks = ALL_VALID_CRF_MASK + 1
     exact_lut = np.full((n_masks,), -1, dtype=np.int8)
@@ -70,7 +89,125 @@ def _build_mask_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 _MASK_TO_EXACT_STATE, _MASK_TO_SUPERSTATE, _STATE_TO_SUPERSTATE_MAT = _build_mask_luts()
 
 
-@dataclass(frozen=True)
+class CalibrationMetricSummaryDict(TypedDict):
+    """Typed residue-level calibration statistics."""
+
+    num_classes: int
+    n_residues: int
+    nll: float
+    ece_15bin: float
+    brier: float
+
+
+class CalibrationFitResultDict(TypedDict):
+    """Typed pre/post Gibbs temperature calibration receipt."""
+
+    regime: str
+    temperature: float
+    hit_lower_bound: bool
+    hit_upper_bound: bool
+    crf_nll_pre_t1: float
+    crf_nll_post_cal: float
+    delta_crf_nll: float
+    exact_13state_pre: CalibrationMetricSummaryDict
+    exact_13state_post: CalibrationMetricSummaryDict
+    superstate_9_pre: CalibrationMetricSummaryDict
+    superstate_9_post: CalibrationMetricSummaryDict
+    eval_calls: int
+
+
+class FoldCheckpointMetaDict(TypedDict):
+    """Typed per-fold checkpoint summary."""
+
+    fold: int
+    checkpoint: str
+    best_epoch: int
+    best_val_mean_macro_mcc: float
+    ema_decay: float
+    seed: int
+
+
+class PerFoldAdvGuardDict(TypedDict):
+    """Typed per-fold adversarial guard record."""
+
+    fold: int
+    globular_n: int
+    fpr_unmasked_3d: float
+    fpr_masked_nterm30_3d: float
+    delta_fpr: float
+    pass_le_0_005: bool
+
+
+class PooledAdvGuardDict(TypedDict):
+    """Typed pooled adversarial guard record."""
+
+    globular_n: int
+    fpr_unmasked_3d: float
+    fpr_masked_nterm30_3d: float
+    delta_fpr: float
+    pass_le_0_005: bool
+    per_fold: list[PerFoldAdvGuardDict]
+
+
+class FoldMeanStdDict(TypedDict):
+    """Typed summary of per-fold 4-regime mean MCCs."""
+
+    values: list[float]
+    mean: float
+    std: float
+
+
+CalibrationMode = Literal[
+    "heldout_k5_averaged_ensemble",
+    "oof_single_member_no_heldout_cal_split",
+]
+
+
+class EnsembleOofReportDict(TypedDict):
+    """Typed 5-fold OOF evaluation + calibration report."""
+
+    arch: str
+    in_channels: int
+    feature_config: FeatureConfigDict
+    dilations: list[int] | None
+    use_latent_cs_crf: bool
+    use_multiscale_stem: bool
+    min_tm_duration_aa: int
+    num_folds: int
+    total_proteins: int
+    total_clusters: int
+    fold_protein_counts: list[int]
+    fold_checkpoints: list[FoldCheckpointMetaDict]
+    calibration_mode: CalibrationMode
+    calibration_note: str
+    temperatures_f32: list[float]
+    mean_macro_mcc_all: float
+    mean_macro_mcc_curated: float
+    mean_macro_mcc_gold_and_non_rule: float
+    mean_macro_mcc_untouched_folds_1_to_4_all: float
+    mean_macro_mcc_untouched_folds_1_to_4_curated: float
+    mean_macro_mcc_untouched_folds_1_to_4_gold_and_non_rule: float
+    per_fold_4regime_mean_mcc_all: FoldMeanStdDict
+    per_fold_4regime_mean_mcc_curated: FoldMeanStdDict
+    monotonicity_all: MonotonicityReportDict
+    monotonicity_curated: MonotonicityReportDict
+    monotonicity_gold_and_non_rule: MonotonicityReportDict
+    monotonicity_untouched_folds_1_to_4_all: MonotonicityReportDict
+    monotonicity_untouched_folds_1_to_4_curated: MonotonicityReportDict
+    adversarial_nterm30_3d_guard: dict[str, PooledAdvGuardDict]
+    diagnostic_no_slab_ch: StratifiedMetricsDict | None
+    calibration: dict[str, CalibrationFitResultDict]
+    oof_single_member_calibration: dict[str, CalibrationFitResultDict]
+    untouched_folds_1_to_4_calibration: dict[str, CalibrationFitResultDict]
+    per_fold_variance: dict[str, dict[str, dict[str, float]]]
+    pooled_regimes: dict[str, StratifiedMetricsDict]
+    untouched_folds_1_to_4_regimes: dict[str, StratifiedMetricsDict]
+    per_fold_regimes: dict[str, list[StratifiedMetricsDict]]
+    total_wall_secs: float
+    peak_rss_mib: float
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationMetricSummary:
     """Exact residue-level calibration statistics (NLL, 15-bin ECE, canonical Brier 1950 in [0, 2])."""
 
@@ -80,7 +217,7 @@ class CalibrationMetricSummary:
     ece_15bin: float
     brier: float
 
-    def to_dict(self) -> dict[str, int | float]:
+    def to_dict(self) -> CalibrationMetricSummaryDict:
         return {
             "num_classes": self.num_classes,
             "n_residues": self.n_residues,
@@ -105,7 +242,11 @@ class StreamingCalibrationAccumulator:
         self.bin_conf_sum = np.zeros((num_bins,), dtype=np.float64)
         self.bin_acc_sum = np.zeros((num_bins,), dtype=np.float64)
 
-    def update(self, probs: np.ndarray, targets: np.ndarray) -> None:
+    def update(
+        self,
+        probs: npt.NDArray[np.float32] | npt.NDArray[np.float64],
+        targets: npt.NDArray[np.int64],
+    ) -> None:
         """Accumulates a batch of simplex probabilities [M, C] and integer targets [M]."""
         m = int(targets.size)
         if m == 0:
@@ -118,14 +259,15 @@ class StreamingCalibrationAccumulator:
 
         self.n_residues += m
         self.nll_sum += float(-np.log(np.maximum(true_p, 1.0e-12)).sum(dtype=np.float64))
-        # Canonical Brier (1950): sum_c (p_c - 1[c == y])^2 == sum_c p_c^2 - 2 p_y + 1 in [0, 2].
         brier_vec = (p64 * p64).sum(axis=1) - 2.0 * true_p + 1.0
         self.brier_sum += float(brier_vec.sum(dtype=np.float64))
 
         pred = np.argmax(p64, axis=1)
         conf = p64[rows, pred]
         corr = (pred == targets).astype(np.float64)
-        bin_idx = np.clip(np.ceil(conf * float(self.num_bins)).astype(np.int64) - 1, 0, self.num_bins - 1)
+        bin_idx = np.clip(
+            np.ceil(conf * float(self.num_bins)).astype(np.int64) - 1, 0, self.num_bins - 1
+        )
 
         self.bin_counts += np.bincount(bin_idx, minlength=self.num_bins)
         self.bin_conf_sum += np.bincount(bin_idx, weights=conf, minlength=self.num_bins)
@@ -151,7 +293,7 @@ class StreamingCalibrationAccumulator:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CalibrationFitResult:
     """Complete pre/post Gibbs temperature calibration receipt for one modality regime."""
 
@@ -167,7 +309,7 @@ class CalibrationFitResult:
     superstate_9_post: CalibrationMetricSummary
     eval_calls: int
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> CalibrationFitResultDict:
         return {
             "regime": self.regime,
             "temperature": self.temperature,
@@ -184,33 +326,39 @@ class CalibrationFitResult:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CachedFoldEmissions:
-    """Flat CSR emission & label-mask cache for one held-out fold to bound RAM cleanly."""
+    """Flat CSR emission & label-mask cache supporting both 13-state and 23-state CRFs."""
 
     fold_idx: int
-    emit_slab: np.ndarray  # [total_fold_res, 13] float32
-    label_mask_slab: np.ndarray  # [total_fold_res] uint16 (raw unmodified shard masks for eval metrics)
-    res_offsets: np.ndarray  # [N_fold + 1] int64
-    seq_lens: np.ndarray  # [N_fold] int32
-    eval_batches: list[list[int]]  # local protein indices grouped by length
-    nll_label_mask_slab: np.ndarray | None = None  # [total_fold_res] uint16 (duration-satisfiable for OOF NLL)
+    emit_slab: npt.NDArray[np.float32]  # [total_fold_res, S] float32 (S = 13 or 23)
+    label_mask_slab: npt.NDArray[np.uint16]  # [total_fold_res] uint16 (raw 13-state shard masks)
+    res_offsets: npt.NDArray[np.int64]  # [N_fold + 1] int64
+    seq_lens: npt.NDArray[np.int32]  # [N_fold] int32
+    eval_batches: list[list[int]]
+    nll_label_mask_slab: npt.NDArray[np.int32] | npt.NDArray[np.uint16] | None = None
+
+    @property
+    def num_states(self) -> int:
+        return int(self.emit_slab.shape[1])
 
 
 def _build_local_batches(
-    seq_lens: np.ndarray,
+    seq_lens: npt.NDArray[np.int32],
     *,
     max_tokens_per_batch: int = 16384,
     max_batch_size: int = 32,
 ) -> list[list[int]]:
-    order = np.argsort(seq_lens, kind="stable").tolist()
+    order = [int(i) for i in np.argsort(seq_lens, kind="stable").tolist()]
     batches: list[list[int]] = []
     curr: list[int] = []
     curr_max = 0
     for idx in order:
         slen = int(seq_lens[idx])
         next_max = max(curr_max, slen)
-        if curr and (len(curr) + 1 > max_batch_size or (len(curr) + 1) * next_max > max_tokens_per_batch):
+        if curr and (
+            len(curr) + 1 > max_batch_size or (len(curr) + 1) * next_max > max_tokens_per_batch
+        ):
             batches.append(curr)
             curr = [idx]
             curr_max = slen
@@ -223,16 +371,17 @@ def _build_local_batches(
 
 
 @torch.no_grad()
-def _eval_pooled_oof_crf_nll(
-    fold_models: list[TopoCrfModel],
-    fold_caches: list[CachedFoldEmissions],
+def _eval_pooled_crf_nll_with_crfs(
+    crfs: Sequence[PartialLabelCrf],
+    fold_caches: Sequence[CachedFoldEmissions],
     temperature: float,
 ) -> float:
-    """Exact residue-weighted corpus partial-label CRF MLE (nats/res) dispatching each protein to its held-out fold CRF."""
+    """Exact residue-weighted corpus partial-label CRF MLE (nats/res)."""
     total_nll = 0.0
     total_res = 0
     for cache in fold_caches:
-        crf = fold_models[cache.fold_idx].crf
+        crf = crfs[cache.fold_idx]
+        num_states = cache.num_states
         nll_slab = (
             cache.nll_label_mask_slab
             if cache.nll_label_mask_slab is not None
@@ -242,7 +391,7 @@ def _eval_pooled_oof_crf_nll(
             bsz = len(batch_indices)
             lens = [int(cache.seq_lens[i]) for i in batch_indices]
             t_max = max(lens)
-            emit_buf = np.zeros((bsz, t_max, NUM_CRF_STATES), dtype=np.float32)
+            emit_buf = np.zeros((bsz, t_max, num_states), dtype=np.float32)
             mask_buf = np.ones((bsz, t_max), dtype=np.int32)
             for b, idx in enumerate(batch_indices):
                 s = int(cache.res_offsets[idx])
@@ -264,37 +413,42 @@ def _eval_pooled_oof_crf_nll(
 
 
 @torch.no_grad()
-def evaluate_residue_calibration_on_caches(
-    fold_models: list[TopoCrfModel],
-    fold_caches: list[CachedFoldEmissions],
+def _eval_residue_calibration_with_crfs(
+    crfs: Sequence[PartialLabelCrf],
+    fold_caches: Sequence[CachedFoldEmissions],
     temperature: float,
 ) -> tuple[CalibrationMetricSummary, CalibrationMetricSummary]:
-    """Computes streaming exact-13-state and collapsed-9-superstate NLL, ECE, and Brier (1950)."""
+    """Computes streaming exact-13-state and collapsed-9-superstate NLL, ECE, and Brier (1950).
+
+    When the active CRF uses the 23-state Latent-CS grammar, collapses [B, T, 23] marginal
+    posteriors surjectively via LATENT23_TO_CANON13 onto canonical [B, T, 13] prior to LUT updates.
+    """
     acc_13 = StreamingCalibrationAccumulator(NUM_CRF_STATES)
     acc_9 = StreamingCalibrationAccumulator(_NUM_SUPERSTATES)
 
     for cache in fold_caches:
-        crf = fold_models[cache.fold_idx].crf
+        crf = crfs[cache.fold_idx]
+        num_states = cache.num_states
         for batch_indices in cache.eval_batches:
             bsz = len(batch_indices)
             lens = [int(cache.seq_lens[i]) for i in batch_indices]
             t_max = max(lens)
-            emit_buf = np.zeros((bsz, t_max, NUM_CRF_STATES), dtype=np.float32)
+            emit_buf = np.zeros((bsz, t_max, num_states), dtype=np.float32)
             for b, idx in enumerate(batch_indices):
                 s = int(cache.res_offsets[idx])
                 e = int(cache.res_offsets[idx + 1])
                 emit_buf[b, : e - s, :] = cache.emit_slab[s:e]
 
-            post_t, _ = crf.marginal_posteriors(
+            post_raw, _ = crf.marginal_posteriors(
                 torch.from_numpy(emit_buf),
                 torch.tensor(lens, dtype=torch.int64),
                 temperature=temperature,
             )
-            post_np = post_t.cpu().numpy()
+            post_13 = collapse_marginals_to_canon13(post_raw, crf.grammar)
+            post_np = post_13.cpu().numpy()
 
-            # Flatten valid residues across the batch to run vectorized LUT updates.
-            flat_probs_list: list[np.ndarray] = []
-            flat_masks_list: list[np.ndarray] = []
+            flat_probs_list: list[npt.NDArray[np.float32]] = []
+            flat_masks_list: list[npt.NDArray[np.uint16]] = []
             for b, idx in enumerate(batch_indices):
                 s = int(cache.res_offsets[idx])
                 e = int(cache.res_offsets[idx + 1])
@@ -318,9 +472,9 @@ def evaluate_residue_calibration_on_caches(
     return acc_13.finalize(), acc_9.finalize()
 
 
-def fit_temperature_on_oof_caches(
-    fold_models: list[TopoCrfModel],
-    fold_caches: list[CachedFoldEmissions],
+def _fit_temperature_with_crfs(
+    crfs: Sequence[PartialLabelCrf],
+    fold_caches: Sequence[CachedFoldEmissions],
     *,
     regime_name: str,
     t_min: float = PVTOPO_TEMP_MIN,
@@ -328,7 +482,6 @@ def fit_temperature_on_oof_caches(
     grid_points: int = 15,
     golden_iters: int = 14,
 ) -> CalibrationFitResult:
-    """Fits per-regime Gibbs temperature T in [t_min, t_max] by minimizing exact OOF CRF MLE NLL."""
     if t_min <= 0.0 or t_min >= t_max:
         raise ValueError(f"Invalid temperature bracket [{t_min}, {t_max}]")
     cache_eval: dict[float, float] = {}
@@ -336,11 +489,12 @@ def fit_temperature_on_oof_caches(
     def eval_nll(t_val: float) -> float:
         key = round(float(t_val), 8)
         if key not in cache_eval:
-            cache_eval[key] = _eval_pooled_oof_crf_nll(fold_models, fold_caches, key)
+            cache_eval[key] = _eval_pooled_crf_nll_with_crfs(crfs, fold_caches, key)
         return cache_eval[key]
 
-    # Always include exact endpoints and T=1.0 in the coarse scan.
-    grid = sorted({float(t_min), 1.0, float(t_max)} | set(np.geomspace(t_min, t_max, grid_points).tolist()))
+    grid = sorted(
+        {float(t_min), 1.0, float(t_max)} | set(np.geomspace(t_min, t_max, grid_points).tolist())
+    )
     vals = [eval_nll(t) for t in grid]
     nll_pre = eval_nll(1.0)
 
@@ -348,7 +502,6 @@ def fit_temperature_on_oof_caches(
     a = grid[max(0, best_idx - 1)]
     b = grid[min(len(grid) - 1, best_idx + 1)]
 
-    # Bounded golden-section refinement on [a, b].
     c = b - _GOLDEN_RATIO * (b - a)
     d = a + _GOLDEN_RATIO * (b - a)
     fc = eval_nll(c)
@@ -366,8 +519,8 @@ def fit_temperature_on_oof_caches(
     best_t, best_nll = min(cache_eval.items(), key=lambda kv: kv[1])
     best_t = float(min(max(best_t, t_min), t_max))
 
-    exact_pre, super_pre = evaluate_residue_calibration_on_caches(fold_models, fold_caches, 1.0)
-    exact_post, super_post = evaluate_residue_calibration_on_caches(fold_models, fold_caches, best_t)
+    exact_pre, super_pre = _eval_residue_calibration_with_crfs(crfs, fold_caches, 1.0)
+    exact_post, super_post = _eval_residue_calibration_with_crfs(crfs, fold_caches, best_t)
 
     return CalibrationFitResult(
         regime=regime_name,
@@ -385,6 +538,163 @@ def fit_temperature_on_oof_caches(
 
 
 @torch.no_grad()
+def evaluate_residue_calibration_on_caches(
+    fold_models: Sequence[TopoCrfModel],
+    fold_caches: Sequence[CachedFoldEmissions],
+    temperature: float,
+) -> tuple[CalibrationMetricSummary, CalibrationMetricSummary]:
+    """Computes streaming exact-13-state and collapsed-9-superstate NLL, ECE, and Brier (1950)."""
+    return _eval_residue_calibration_with_crfs(
+        [m.crf for m in fold_models], fold_caches, temperature
+    )
+
+
+def fit_temperature_on_oof_caches(
+    fold_models: Sequence[TopoCrfModel],
+    fold_caches: Sequence[CachedFoldEmissions],
+    *,
+    regime_name: str,
+    t_min: float = PVTOPO_TEMP_MIN,
+    t_max: float = PVTOPO_TEMP_MAX,
+    grid_points: int = 15,
+    golden_iters: int = 14,
+) -> CalibrationFitResult:
+    """Fits per-regime Gibbs temperature T in [t_min, t_max] by minimizing exact OOF CRF MLE NLL."""
+    return _fit_temperature_with_crfs(
+        [m.crf for m in fold_models],
+        fold_caches,
+        regime_name=regime_name,
+        t_min=t_min,
+        t_max=t_max,
+        grid_points=grid_points,
+        golden_iters=golden_iters,
+    )
+
+
+@torch.no_grad()
+def build_averaged_ensemble_crf(fold_models: Sequence[TopoCrfModel]) -> PartialLabelCrf:
+    """Constructs the exact K-member averaged CRF potential module matching production inference."""
+    if not fold_models:
+        raise ValueError("Cannot average CRF potentials across 0 models")
+    ref_crf = fold_models[0].crf
+    for idx, m in enumerate(fold_models[1:], start=1):
+        if m.crf.grammar != ref_crf.grammar:
+            raise ValueError(f"Ensemble member {idx} grammar disagrees with member 0")
+        if m.crf.min_tm_duration_aa != ref_crf.min_tm_duration_aa:
+            raise ValueError(f"Ensemble member {idx} min_tm_duration_aa disagrees with member 0")
+    avg_crf = PartialLabelCrf(ref_crf.grammar, min_tm_duration_aa=ref_crf.min_tm_duration_aa)
+    inv_k = 1.0 / float(len(fold_models))
+    start_sum = torch.zeros_like(ref_crf.start_scores, dtype=torch.float32)
+    end_sum = torch.zeros_like(ref_crf.end_scores, dtype=torch.float32)
+    trans_sum = torch.zeros_like(ref_crf.transitions, dtype=torch.float32)
+    for m in fold_models:
+        start_sum.add_(m.crf.start_scores.detach().to(torch.float32))
+        end_sum.add_(m.crf.end_scores.detach().to(torch.float32))
+        trans_sum.add_(m.crf.transitions.detach().to(torch.float32))
+    avg_crf.start_scores.copy_(start_sum * inv_k)
+    avg_crf.end_scores.copy_(end_sum * inv_k)
+    avg_crf.transitions.copy_(trans_sum * inv_k)
+    return avg_crf
+
+
+@torch.no_grad()
+def fit_ensemble_temperature_on_averaged_logits(
+    fold_models: Sequence[TopoCrfModel],
+    corpus: TopoShardCorpus,
+    cal_refs: list[ProteinIndexRef],
+    *,
+    regime: ModalityRegime,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    t_min: float = PVTOPO_TEMP_MIN,
+    t_max: float = PVTOPO_TEMP_MAX,
+    max_tokens_per_batch: int = 16384,
+) -> CalibrationFitResult:
+    """Fits true K-member ensemble Gibbs temperature T* over averaged ensemble logits & averaged CRF potentials.
+
+    MUST ONLY be invoked on a disjoint held-out calibration split where all K members are 100% unseen (INV-B7).
+    """
+    if not fold_models:
+        raise ValueError("fold_models must be non-empty")
+    if not cal_refs:
+        raise ValueError("cal_refs must be non-empty")
+    for m in fold_models:
+        m.eval()
+
+    avg_crf = build_averaged_ensemble_crf(fold_models)
+    grammar = avg_crf.grammar
+    num_states = grammar.num_states
+    d_min = avg_crf.min_tm_duration_aa
+    inv_k = 1.0 / float(len(fold_models))
+
+    n_prot = len(cal_refs)
+    total_res = sum(r.seq_len for r in cal_refs)
+    emit_slab = np.empty((total_res, num_states), dtype=np.float32)
+    mask_slab = np.empty((total_res,), dtype=np.uint16)
+    nll_mask_slab = np.empty((total_res,), dtype=np.int32)
+    res_offsets = np.empty((n_prot + 1,), dtype=np.int64)
+    seq_lens = np.empty((n_prot,), dtype=np.int32)
+
+    batches = make_eval_batches(cal_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
+    prot_cursor = 0
+    res_cursor = 0
+    res_offsets[0] = 0
+
+    for batch_refs in batches:
+        batch = collate_protein_batch(
+            corpus,
+            batch_refs,
+            regime=regime,
+            feature_cfg=feature_cfg,
+            active_grammar=grammar,
+            min_tm_duration_aa=d_min,
+        )
+        emit_sum: torch.Tensor | None = None
+        for m in fold_models:
+            em = m.emit(batch.features, batch.lengths).to(torch.float32)
+            emit_sum = em if emit_sum is None else (emit_sum + em)
+        assert emit_sum is not None
+        emit_bar_np = (emit_sum * inv_k).cpu().numpy()
+
+        for b, ref in enumerate(batch.refs):
+            slen = ref.seq_len
+            _, lmask, _, _, _ = corpus.slice_protein_views(ref)
+            lmask_copy = lmask.copy()
+            nll_mask = prepare_nll_label_masks(
+                lmask_copy,
+                primary_class=ref.primary_class,
+                cleavage_pos=ref.cleavage_pos,
+                presence_flags=ref.presence_flags,
+                grammar=grammar,
+                min_tm_duration_aa=d_min,
+            )
+            emit_slab[res_cursor : res_cursor + slen, :] = emit_bar_np[b, :slen, :]
+            mask_slab[res_cursor : res_cursor + slen] = lmask_copy
+            nll_mask_slab[res_cursor : res_cursor + slen] = nll_mask
+            res_cursor += slen
+            prot_cursor += 1
+            res_offsets[prot_cursor] = res_cursor
+            seq_lens[prot_cursor - 1] = slen
+
+    assert prot_cursor == n_prot and res_cursor == total_res
+    cache = CachedFoldEmissions(
+        fold_idx=0,
+        emit_slab=emit_slab,
+        label_mask_slab=mask_slab,
+        res_offsets=res_offsets,
+        seq_lens=seq_lens,
+        eval_batches=_build_local_batches(seq_lens, max_tokens_per_batch=max_tokens_per_batch),
+        nll_label_mask_slab=nll_mask_slab,
+    )
+    return _fit_temperature_with_crfs(
+        [avg_crf],
+        [cache],
+        regime_name=regime.value,
+        t_min=t_min,
+        t_max=t_max,
+    )
+
+
+@torch.no_grad()
 def _collect_fold_oof_emissions_and_samples(
     model: TopoCrfModel,
     corpus: TopoShardCorpus,
@@ -397,14 +707,17 @@ def _collect_fold_oof_emissions_and_samples(
     max_tokens_per_batch: int = 16384,
 ) -> tuple[list[EvaluatedSample], CachedFoldEmissions]:
     model.eval()
+    grammar = model.crf.grammar
+    num_states = grammar.num_states
+    d_min = model.min_tm_duration_aa
+
     n_prot = len(val_refs)
     total_res = sum(r.seq_len for r in val_refs)
-    emit_slab = np.empty((total_res, NUM_CRF_STATES), dtype=np.float32)
+    emit_slab = np.empty((total_res, num_states), dtype=np.float32)
     mask_slab = np.empty((total_res,), dtype=np.uint16)
-    nll_mask_slab = np.empty((total_res,), dtype=np.uint16)
+    nll_mask_slab = np.empty((total_res,), dtype=np.int32)
     res_offsets = np.empty((n_prot + 1,), dtype=np.int64)
     seq_lens = np.empty((n_prot,), dtype=np.int32)
-    d_min = model.min_tm_duration_aa
 
     batches = make_eval_batches(val_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
     samples: list[EvaluatedSample] = []
@@ -419,21 +732,24 @@ def _collect_fold_oof_emissions_and_samples(
             regime=regime,
             feature_cfg=feature_cfg,
             mask_slab_channels=mask_slab_channels,
+            active_grammar=grammar,
+            min_tm_duration_aa=d_min,
         )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
-        paths = model.crf.viterbi_decode(emissions, batch.lengths)
+        paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
         emit_np = emissions.cpu().numpy()
 
-        for b, (ref, path) in enumerate(zip(batch.refs, paths)):
+        for b, (ref, path) in enumerate(zip(batch.refs, paths, strict=True)):
             slen = ref.seq_len
-            _, lmask, _, _, _ = corpus.slice_protein_views(ref)
+            aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
             lmask_copy = lmask.copy()
-            nll_mask = (
-                ensure_mask_satisfiable_for_min_tm_duration(
-                    lmask_copy, ref.primary_class, corpus.grammar, d_min
-                )
-                if d_min > 1
-                else lmask_copy
+            nll_mask = prepare_nll_label_masks(
+                lmask_copy,
+                primary_class=ref.primary_class,
+                cleavage_pos=ref.cleavage_pos,
+                presence_flags=ref.presence_flags,
+                grammar=grammar,
+                min_tm_duration_aa=d_min,
             )
             emit_slab[res_cursor : res_cursor + slen, :] = emit_np[b, :slen, :]
             mask_slab[res_cursor : res_cursor + slen] = lmask_copy
@@ -442,7 +758,11 @@ def _collect_fold_oof_emissions_and_samples(
             prot_cursor += 1
             res_offsets[prot_cursor] = res_cursor
             seq_lens[prot_cursor - 1] = slen
-            samples.append(EvaluatedSample(ref=ref, label_masks=lmask_copy, pred_path=path))
+            samples.append(
+                EvaluatedSample(
+                    ref=ref, label_masks=lmask_copy, pred_path=path, aa_u8=aa_u8.copy()
+                )
+            )
 
     assert prot_cursor == n_prot and res_cursor == total_res
     cache = CachedFoldEmissions(
@@ -457,7 +777,9 @@ def _collect_fold_oof_emissions_and_samples(
     return samples, cache
 
 
-def _summarize_per_fold_variance(per_fold_strat: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+def _summarize_per_fold_variance(
+    per_fold_strat: list[StratifiedMetricsDict],
+) -> dict[str, dict[str, float]]:
     def stats(values: list[float]) -> dict[str, float]:
         arr = np.asarray(values, dtype=np.float64)
         return {
@@ -502,24 +824,51 @@ def _decode_adversarial_fold(
             regime=regime,
             feature_cfg=feature_cfg,
             adversarial_mask_nterm_3d_aa=mask_aa,
+            active_grammar=model.crf.grammar,
         )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
-        paths = model.crf.viterbi_decode(emissions, batch.lengths)
-        for ref, path in zip(batch.refs, paths):
-            _, lmask, _, _, _ = corpus.slice_protein_views(ref)
-            samples.append(EvaluatedSample(ref=ref, label_masks=lmask.copy(), pred_path=path))
+        paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
+        for ref, path in zip(batch.refs, paths, strict=True):
+            aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
+            samples.append(
+                EvaluatedSample(
+                    ref=ref, label_masks=lmask.copy(), pred_path=path, aa_u8=aa_u8.copy()
+                )
+            )
     return samples
 
 
+def _assert_disjoint_calibration_corpus(
+    train_corpus: TopoShardCorpus,
+    cal_corpus: TopoShardCorpus,
+) -> None:
+    """Fail-closed anti-leakage guard verifying 0 seq_hash64 and 0 cluster_key overlap with cal split."""
+    train_hashes = {r.seq_hash64 for r in train_corpus.refs}
+    cal_hashes = {r.seq_hash64 for r in cal_corpus.refs}
+    h_ov = train_hashes & cal_hashes
+    if h_ov:
+        raise ValueError(
+            f"Calibration split leakage detected: {len(h_ov)} seq_hash64 overlap with training corpus"
+        )
+    train_clusters = {r.cluster_key for r in train_corpus.refs}
+    cal_clusters = {r.cluster_key for r in cal_corpus.refs}
+    c_ov = train_clusters & cal_clusters
+    if c_ov:
+        raise ValueError(
+            f"Calibration split leakage detected: {len(c_ov)} cluster_key overlap with training corpus"
+        )
+
+
 def evaluate_5fold_oof(
-    fold_checkpoints: list[Path],
+    fold_checkpoints: Sequence[Path],
     shards_dir: Path,
     *,
+    cal_shards_dir: Path | None = None,
     threads: int = 6,
     verify_sha256: bool = True,
     recompute_transitive_folds: bool = True,
-) -> dict[str, Any]:
-    """Runs full pooled 5-fold OOF evaluation + per-regime Gibbs temperature calibration."""
+) -> EnsembleOofReportDict:
+    """Runs pooled 5-fold + untouched Folds 1-4 OOF evaluation & leakage-free Gibbs temperature calibration."""
     if len(fold_checkpoints) != NUM_CV_FOLDS:
         raise ValueError(f"Expected {NUM_CV_FOLDS} fold checkpoints, got {len(fold_checkpoints)}")
 
@@ -527,19 +876,22 @@ def evaluate_5fold_oof(
     torch.set_num_threads(threads)
 
     fold_models: list[TopoCrfModel] = []
-    fold_meta: list[dict[str, Any]] = []
+    fold_meta: list[FoldCheckpointMetaDict] = []
+    ref_arch: ArchKind | None = None
     ref_grammar: CrfGrammar | None = None
     ref_feature_cfg: FeatureConfig | None = None
     ref_in_channels: int | None = None
     ref_dilations: tuple[int, ...] | None = None
     ref_min_tm_duration_aa: int | None = None
+    ref_multiscale_stem: bool | None = None
     seen_folds: set[int] = set()
 
     for expected_fold, ckpt_path in enumerate(fold_checkpoints):
         model, raw = load_checkpoint(Path(ckpt_path))
-        if model.arch is not ArchKind.A1:
-            raise ValueError(f"Fold {expected_fold} checkpoint arch is {model.arch}, expected A1")
-        ckpt_fold = int(raw.get("config", {}).get("val_fold", expected_fold))
+        cfg_raw = raw.get("config", {})
+        ckpt_fold = int(
+            cfg_raw.get("val_fold", expected_fold) if isinstance(cfg_raw, Mapping) else expected_fold
+        )
         if ckpt_fold != expected_fold:
             raise ValueError(
                 f"Checkpoint {ckpt_path} has val_fold={ckpt_fold}, expected fold {expected_fold}"
@@ -549,12 +901,16 @@ def evaluate_5fold_oof(
         seen_folds.add(ckpt_fold)
         ckpt_feature_cfg = infer_feature_config_from_checkpoint(raw)
         if ref_grammar is None:
+            ref_arch = model.arch
             ref_grammar = model.crf.grammar
             ref_feature_cfg = ckpt_feature_cfg
             ref_in_channels = model.in_channels
             ref_dilations = model.dilations
             ref_min_tm_duration_aa = model.min_tm_duration_aa
+            ref_multiscale_stem = model.use_multiscale_stem
         else:
+            if model.arch is not ref_arch:
+                raise ValueError(f"Fold {expected_fold} arch {model.arch} disagrees with fold 0 {ref_arch}")
             if model.crf.grammar != ref_grammar:
                 raise ValueError(f"Fold {expected_fold} grammar disagrees with fold 0")
             if ckpt_feature_cfg != ref_feature_cfg:
@@ -574,6 +930,10 @@ def evaluate_5fold_oof(
                     f"Fold {expected_fold} min_tm_duration_aa {model.min_tm_duration_aa} "
                     f"disagrees with fold 0 {ref_min_tm_duration_aa}"
                 )
+            if model.use_multiscale_stem != ref_multiscale_stem:
+                raise ValueError(
+                    f"Fold {expected_fold} use_multiscale_stem disagrees with fold 0"
+                )
         fold_models.append(model)
         fold_meta.append(
             {
@@ -582,17 +942,22 @@ def evaluate_5fold_oof(
                 "best_epoch": int(raw.get("best_epoch", -1)),
                 "best_val_mean_macro_mcc": float(raw.get("best_val_mean_macro_mcc", 0.0)),
                 "ema_decay": float(raw.get("ema_decay", 0.0)),
-                "seed": int(raw.get("config", {}).get("seed", -1)),
+                "seed": int(cfg_raw.get("seed", -1) if isinstance(cfg_raw, Mapping) else -1),
             }
         )
 
+    assert ref_arch is not None
     assert ref_grammar is not None
     assert ref_feature_cfg is not None
     assert ref_in_channels is not None
+    assert ref_min_tm_duration_aa is not None
+    assert ref_multiscale_stem is not None
+
+    eval_grammar = CrfGrammar.canonical()
 
     with TopoShardCorpus(shards_dir, verify_sha256=verify_sha256) as corpus:
         resolved_dim, effective_s3d, *_ = ref_feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels
+            corpus.struct3d_channels, format_version=corpus.format_version
         )
         if resolved_dim != ref_in_channels:
             raise ValueError(
@@ -620,183 +985,272 @@ def evaluate_5fold_oof(
                 f"OOF fold union covers {len(covered_ids)} proteins != corpus {len(corpus.refs)}"
             )
 
-        pooled_regimes: dict[str, dict[str, Any]] = {}
-        per_fold_by_regime: dict[str, list[dict[str, Any]]] = {}
-        per_fold_variance: dict[str, dict[str, dict[str, float]]] = {}
-        calibration_by_regime: dict[str, dict[str, Any]] = {}
-        temperatures_f32: list[float] = []
+        cal_corpus_ctx: TopoShardCorpus | None = None
+        if cal_shards_dir is not None:
+            cal_corpus_ctx = TopoShardCorpus(cal_shards_dir, verify_sha256=verify_sha256)
+            try:
+                _assert_disjoint_calibration_corpus(corpus, cal_corpus_ctx)
+            except Exception:
+                cal_corpus_ctx.close()
+                raise
 
-        for regime in ModalityRegime:
-            t_reg = time.perf_counter()
-            pooled_samples: list[EvaluatedSample] = []
-            fold_caches: list[CachedFoldEmissions] = []
-            fold_strats: list[dict[str, Any]] = []
+        try:
+            pooled_regimes: dict[str, StratifiedMetricsDict] = {}
+            untouched_regimes: dict[str, StratifiedMetricsDict] = {}
+            per_fold_by_regime: dict[str, list[StratifiedMetricsDict]] = {}
+            per_fold_variance: dict[str, dict[str, dict[str, float]]] = {}
+            oof_single_cal_by_regime: dict[str, CalibrationFitResultDict] = {}
+            untouched_cal_by_regime: dict[str, CalibrationFitResultDict] = {}
+            exported_cal_by_regime: dict[str, CalibrationFitResultDict] = {}
+            temperatures_f32: list[float] = []
 
-            for f in range(NUM_CV_FOLDS):
-                f_samples, f_cache = _collect_fold_oof_emissions_and_samples(
-                    fold_models[f],
-                    corpus,
-                    fold_val_refs[f],
-                    fold_idx=f,
-                    regime=regime,
-                    feature_cfg=ref_feature_cfg,
+            for regime in ModalityRegime:
+                t_reg = time.perf_counter()
+                pooled_samples: list[EvaluatedSample] = []
+                untouched_samples: list[EvaluatedSample] = []
+                fold_caches: list[CachedFoldEmissions] = []
+                fold_strats: list[StratifiedMetricsDict] = []
+
+                for f in range(NUM_CV_FOLDS):
+                    f_samples, f_cache = _collect_fold_oof_emissions_and_samples(
+                        fold_models[f],
+                        corpus,
+                        fold_val_refs[f],
+                        fold_idx=f,
+                        regime=regime,
+                        feature_cfg=ref_feature_cfg,
+                    )
+                    fold_strats.append(evaluate_stratified(f_samples, eval_grammar))
+                    pooled_samples.extend(f_samples)
+                    if f >= 1:
+                        untouched_samples.extend(f_samples)
+                    fold_caches.append(f_cache)
+
+                pooled_regimes[regime.value] = evaluate_stratified(pooled_samples, eval_grammar)
+                untouched_regimes[regime.value] = evaluate_stratified(untouched_samples, eval_grammar)
+                per_fold_by_regime[regime.value] = fold_strats
+                per_fold_variance[regime.value] = _summarize_per_fold_variance(fold_strats)
+
+                # Strictly 100% leakage-free OOF single-member calibration (pooled Folds 0-4 and untouched Folds 1-4).
+                oof_cal_res = fit_temperature_on_oof_caches(
+                    fold_models,
+                    fold_caches,
+                    regime_name=regime.value,
                 )
-                fold_strats.append(evaluate_stratified(f_samples, corpus.grammar))
-                pooled_samples.extend(f_samples)
-                fold_caches.append(f_cache)
+                oof_single_cal_by_regime[regime.value] = oof_cal_res.to_dict()
 
-            pooled_regimes[regime.value] = evaluate_stratified(pooled_samples, corpus.grammar)
-            per_fold_by_regime[regime.value] = fold_strats
-            per_fold_variance[regime.value] = _summarize_per_fold_variance(fold_strats)
-
-            cal_res = fit_temperature_on_oof_caches(
-                fold_models,
-                fold_caches,
-                regime_name=regime.value,
-            )
-            calibration_by_regime[regime.value] = cal_res.to_dict()
-            temperatures_f32.append(cal_res.temperature)
-
-            # Free flat emission slabs before moving to the next regime (bounded RAM).
-            del fold_caches
-            del pooled_samples
-            print(
-                f"[OOF {regime.value:9s}] pooled_mcc={pooled_regimes[regime.value]['all']['macro_mcc']:.4f} "
-                f"curated={pooled_regimes[regime.value]['swissprot_curated']['macro_mcc']:.4f} "
-                f"T*={cal_res.temperature:.4f} crf_nll={cal_res.crf_nll_pre_t1:.4f}->{cal_res.crf_nll_post_cal:.4f} "
-                f"ece13={cal_res.exact_13state_pre.ece_15bin:.4f}->{cal_res.exact_13state_post.ece_15bin:.4f} "
-                f"t={time.perf_counter() - t_reg:.1f}s rss={read_peak_rss_mib():.0f}MiB",
-                flush=True,
-            )
-
-        # Pooled anti-circularity diagnostic when PVTSHD02 slab channels are active
-        diagnostic_no_slab_ch: dict[str, Any] | None = None
-        if effective_s3d == STRUCT_3D_CHANNELS_V2:
-            pooled_no_slab: list[EvaluatedSample] = []
-            for f in range(NUM_CV_FOLDS):
-                ns_samples, _ = _collect_fold_oof_emissions_and_samples(
-                    fold_models[f],
-                    corpus,
-                    fold_val_refs[f],
-                    fold_idx=f,
-                    regime=ModalityRegime.SEQ_1D_MSA_3D,
-                    feature_cfg=ref_feature_cfg,
-                    mask_slab_channels=True,
+                untouched_caches = [c for c in fold_caches if c.fold_idx >= 1]
+                untouched_cal_res = fit_temperature_on_oof_caches(
+                    fold_models,
+                    untouched_caches,
+                    regime_name=regime.value,
                 )
-                pooled_no_slab.extend(ns_samples)
-            diagnostic_no_slab_ch = evaluate_stratified(pooled_no_slab, corpus.grammar)
+                untouched_cal_by_regime[regime.value] = untouched_cal_res.to_dict()
 
-        # Pooled + per-fold adversarial missing-N-term-3D cytosolic FPR guard
-        adv_guard: dict[str, dict[str, Any]] = {}
-        for regime in (ModalityRegime.SEQ_1D_3D, ModalityRegime.SEQ_1D_MSA_3D):
-            unmasked_fpr = float(pooled_regimes[regime.value]["all"]["globular_fpr"])
-            pooled_masked: list[EvaluatedSample] = []
-            per_fold_adv: list[dict[str, float | int | bool]] = []
-            for f in range(NUM_CV_FOLDS):
-                glob_f = [
-                    r for r in fold_val_refs[f] if r.primary_class == int(TopoProteinClass.GLOBULAR)
-                ]
-                m_samples = _decode_adversarial_fold(
-                    fold_models[f],
-                    corpus,
-                    glob_f,
-                    regime=regime,
-                    feature_cfg=ref_feature_cfg,
-                    mask_aa=30,
+                if cal_corpus_ctx is not None:
+                    # True K=5 averaged-logit & averaged-CRF calibration strictly on disjoint held-out split.
+                    ens_cal_res = fit_ensemble_temperature_on_averaged_logits(
+                        fold_models,
+                        cal_corpus_ctx,
+                        cal_corpus_ctx.refs,
+                        regime=regime,
+                        feature_cfg=ref_feature_cfg,
+                    )
+                    exported_cal_by_regime[regime.value] = ens_cal_res.to_dict()
+                    temperatures_f32.append(ens_cal_res.temperature)
+                    shown_cal = ens_cal_res
+                else:
+                    # Forbid 4/5-in-sample leaked averages; export 100% leakage-free OOF temperature.
+                    exported_cal_by_regime[regime.value] = oof_cal_res.to_dict()
+                    temperatures_f32.append(oof_cal_res.temperature)
+                    shown_cal = oof_cal_res
+
+                del fold_caches
+                del pooled_samples
+                del untouched_samples
+                print(
+                    f"[OOF {regime.value:9s}] pooled_mcc={pooled_regimes[regime.value]['all']['macro_mcc']:.4f} "
+                    f"f1_4_mcc={untouched_regimes[regime.value]['all']['macro_mcc']:.4f} "
+                    f"curated={pooled_regimes[regime.value]['swissprot_curated']['macro_mcc']:.4f} "
+                    f"T*={shown_cal.temperature:.4f} crf_nll={shown_cal.crf_nll_pre_t1:.4f}->{shown_cal.crf_nll_post_cal:.4f} "
+                    f"ece13={shown_cal.exact_13state_pre.ece_15bin:.4f}->{shown_cal.exact_13state_post.ece_15bin:.4f} "
+                    f"t={time.perf_counter() - t_reg:.1f}s rss={read_peak_rss_mib():.0f}MiB",
+                    flush=True,
                 )
-                pooled_masked.extend(m_samples)
-                m_metrics = evaluate_predictions(m_samples, corpus.grammar)
-                f_unmasked = float(per_fold_by_regime[regime.value][f]["all"]["globular_fpr"])
-                f_masked = float(m_metrics["globular_fpr"])
-                per_fold_adv.append(
-                    {
-                        "fold": f,
-                        "globular_n": len(glob_f),
-                        "fpr_unmasked_3d": f_unmasked,
-                        "fpr_masked_nterm30_3d": f_masked,
-                        "delta_fpr": f_masked - f_unmasked,
-                        "pass_le_0_005": (f_masked - f_unmasked) <= 0.005,
-                    }
-                )
-            masked_metrics = evaluate_predictions(pooled_masked, corpus.grammar)
-            masked_fpr = float(masked_metrics["globular_fpr"])
-            delta_fpr = masked_fpr - unmasked_fpr
-            adv_guard[regime.value] = {
-                "globular_n": len(pooled_masked),
-                "fpr_unmasked_3d": unmasked_fpr,
-                "fpr_masked_nterm30_3d": masked_fpr,
-                "delta_fpr": delta_fpr,
-                "pass_le_0_005": delta_fpr <= 0.005,
-                "per_fold": per_fold_adv,
-            }
 
-        mean_all = float(np.mean([v["all"]["macro_mcc"] for v in pooled_regimes.values()]))
-        mean_curated = float(
-            np.mean([v["swissprot_curated"]["macro_mcc"] for v in pooled_regimes.values()])
-        )
-        mean_gold_non_rule = float(
-            np.mean([v["gold_and_non_rule"]["macro_mcc"] for v in pooled_regimes.values()])
-        )
+            diagnostic_no_slab_ch: StratifiedMetricsDict | None = None
+            if effective_s3d == STRUCT_3D_CHANNELS_V2:
+                pooled_no_slab: list[EvaluatedSample] = []
+                for f in range(NUM_CV_FOLDS):
+                    ns_samples, _ = _collect_fold_oof_emissions_and_samples(
+                        fold_models[f],
+                        corpus,
+                        fold_val_refs[f],
+                        fold_idx=f,
+                        regime=ModalityRegime.SEQ_1D_MSA_3D,
+                        feature_cfg=ref_feature_cfg,
+                        mask_slab_channels=True,
+                    )
+                    pooled_no_slab.extend(ns_samples)
+                diagnostic_no_slab_ch = evaluate_stratified(pooled_no_slab, eval_grammar)
 
-        # Per-fold 4-regime mean Macro MCC stability across folds 0..4
-        fold_4reg_all = [
-            float(np.mean([per_fold_by_regime[r.value][f]["all"]["macro_mcc"] for r in ModalityRegime]))
-            for f in range(NUM_CV_FOLDS)
-        ]
-        fold_4reg_curated = [
-            float(
-                np.mean(
-                    [
-                        per_fold_by_regime[r.value][f]["swissprot_curated"]["macro_mcc"]
-                        for r in ModalityRegime
+            adv_guard: dict[str, PooledAdvGuardDict] = {}
+            for regime in (ModalityRegime.SEQ_1D_3D, ModalityRegime.SEQ_1D_MSA_3D):
+                unmasked_fpr = float(pooled_regimes[regime.value]["all"]["globular_fpr"])
+                pooled_masked: list[EvaluatedSample] = []
+                per_fold_adv: list[PerFoldAdvGuardDict] = []
+                for f in range(NUM_CV_FOLDS):
+                    glob_f = [
+                        r for r in fold_val_refs[f] if r.primary_class == int(TopoProteinClass.GLOBULAR)
                     ]
+                    m_samples = _decode_adversarial_fold(
+                        fold_models[f],
+                        corpus,
+                        glob_f,
+                        regime=regime,
+                        feature_cfg=ref_feature_cfg,
+                        mask_aa=30,
+                    )
+                    pooled_masked.extend(m_samples)
+                    m_metrics = evaluate_predictions(m_samples, eval_grammar)
+                    f_unmasked = float(per_fold_by_regime[regime.value][f]["all"]["globular_fpr"])
+                    f_masked = float(m_metrics["globular_fpr"])
+                    per_fold_adv.append(
+                        {
+                            "fold": f,
+                            "globular_n": len(glob_f),
+                            "fpr_unmasked_3d": f_unmasked,
+                            "fpr_masked_nterm30_3d": f_masked,
+                            "delta_fpr": f_masked - f_unmasked,
+                            "pass_le_0_005": (f_masked - f_unmasked) <= 0.005,
+                        }
+                    )
+                masked_metrics = evaluate_predictions(pooled_masked, eval_grammar)
+                masked_fpr = float(masked_metrics["globular_fpr"])
+                delta_fpr = masked_fpr - unmasked_fpr
+                adv_guard[regime.value] = {
+                    "globular_n": len(pooled_masked),
+                    "fpr_unmasked_3d": unmasked_fpr,
+                    "fpr_masked_nterm30_3d": masked_fpr,
+                    "delta_fpr": delta_fpr,
+                    "pass_le_0_005": delta_fpr <= 0.005,
+                    "per_fold": per_fold_adv,
+                }
+
+            mean_all = float(np.mean([v["all"]["macro_mcc"] for v in pooled_regimes.values()]))
+            mean_curated = float(
+                np.mean([v["swissprot_curated"]["macro_mcc"] for v in pooled_regimes.values()])
+            )
+            mean_gold_non_rule = float(
+                np.mean([v["gold_and_non_rule"]["macro_mcc"] for v in pooled_regimes.values()])
+            )
+            mean_f1_4_all = float(
+                np.mean([v["all"]["macro_mcc"] for v in untouched_regimes.values()])
+            )
+            mean_f1_4_curated = float(
+                np.mean([v["swissprot_curated"]["macro_mcc"] for v in untouched_regimes.values()])
+            )
+            mean_f1_4_gold_non_rule = float(
+                np.mean([v["gold_and_non_rule"]["macro_mcc"] for v in untouched_regimes.values()])
+            )
+
+            fold_4reg_all = [
+                float(
+                    np.mean([per_fold_by_regime[r.value][f]["all"]["macro_mcc"] for r in ModalityRegime])
+                )
+                for f in range(NUM_CV_FOLDS)
+            ]
+            fold_4reg_curated = [
+                float(
+                    np.mean(
+                        [
+                            per_fold_by_regime[r.value][f]["swissprot_curated"]["macro_mcc"]
+                            for r in ModalityRegime
+                        ]
+                    )
+                )
+                for f in range(NUM_CV_FOLDS)
+            ]
+
+            cal_mode: CalibrationMode = (
+                "heldout_k5_averaged_ensemble"
+                if cal_corpus_ctx is not None
+                else "oof_single_member_no_heldout_cal_split"
+            )
+            cal_note = (
+                f"True K=5 averaged-logit & averaged-CRF Gibbs temperatures fit on disjoint held-out "
+                f"calibration split ({len(cal_corpus_ctx.refs)} proteins, 0 overlap)."
+                if cal_corpus_ctx is not None
+                else (
+                    "No separate disjoint --cal-shards-dir provided; exported temperatures_f32 use "
+                    "100% leakage-free single-member OOF calibration (forbidding 4/5-in-sample leaked "
+                    "CV averages). Pass a disjoint --cal-shards-dir for unseen K=5 averaged-logit fit."
                 )
             )
-            for f in range(NUM_CV_FOLDS)
-        ]
 
-        return {
-            "arch": ArchKind.A1.value,
-            "in_channels": ref_in_channels,
-            "feature_config": ref_feature_cfg.to_dict(),
-            "dilations": list(ref_dilations) if ref_dilations else None,
-            "min_tm_duration_aa": ref_min_tm_duration_aa,
-            "num_folds": NUM_CV_FOLDS,
-            "total_proteins": len(corpus.refs),
-            "total_clusters": len(unique_clusters),
-            "fold_protein_counts": [len(v) for v in fold_val_refs],
-            "fold_checkpoints": fold_meta,
-            "temperatures_f32": temperatures_f32,
-            "mean_macro_mcc_all": mean_all,
-            "mean_macro_mcc_curated": mean_curated,
-            "mean_macro_mcc_gold_and_non_rule": mean_gold_non_rule,
-            "per_fold_4regime_mean_mcc_all": {
-                "values": fold_4reg_all,
-                "mean": float(np.mean(fold_4reg_all)),
-                "std": float(np.std(fold_4reg_all, ddof=0)),
-            },
-            "per_fold_4regime_mean_mcc_curated": {
-                "values": fold_4reg_curated,
-                "mean": float(np.mean(fold_4reg_curated)),
-                "std": float(np.std(fold_4reg_curated, ddof=0)),
-            },
-            "monotonicity_all": _check_monotonicity(pooled_regimes, "all"),
-            "monotonicity_curated": _check_monotonicity(pooled_regimes, "swissprot_curated"),
-            "monotonicity_gold_and_non_rule": _check_monotonicity(pooled_regimes, "gold_and_non_rule"),
-            "adversarial_nterm30_3d_guard": adv_guard,
-            "diagnostic_no_slab_ch": diagnostic_no_slab_ch,
-            "calibration": calibration_by_regime,
-            "per_fold_variance": per_fold_variance,
-            "pooled_regimes": pooled_regimes,
-            "per_fold_regimes": per_fold_by_regime,
-            "total_wall_secs": time.perf_counter() - t0_total,
-            "peak_rss_mib": read_peak_rss_mib(),
-        }
+            return {
+                "arch": ref_arch.value,
+                "in_channels": ref_in_channels,
+                "feature_config": ref_feature_cfg.to_dict(),
+                "dilations": list(ref_dilations) if ref_dilations else None,
+                "use_latent_cs_crf": ref_grammar.is_latent23,
+                "use_multiscale_stem": ref_multiscale_stem,
+                "min_tm_duration_aa": ref_min_tm_duration_aa,
+                "num_folds": NUM_CV_FOLDS,
+                "total_proteins": len(corpus.refs),
+                "total_clusters": len(unique_clusters),
+                "fold_protein_counts": [len(v) for v in fold_val_refs],
+                "fold_checkpoints": fold_meta,
+                "calibration_mode": cal_mode,
+                "calibration_note": cal_note,
+                "temperatures_f32": temperatures_f32,
+                "mean_macro_mcc_all": mean_all,
+                "mean_macro_mcc_curated": mean_curated,
+                "mean_macro_mcc_gold_and_non_rule": mean_gold_non_rule,
+                "mean_macro_mcc_untouched_folds_1_to_4_all": mean_f1_4_all,
+                "mean_macro_mcc_untouched_folds_1_to_4_curated": mean_f1_4_curated,
+                "mean_macro_mcc_untouched_folds_1_to_4_gold_and_non_rule": mean_f1_4_gold_non_rule,
+                "per_fold_4regime_mean_mcc_all": {
+                    "values": fold_4reg_all,
+                    "mean": float(np.mean(fold_4reg_all)),
+                    "std": float(np.std(fold_4reg_all, ddof=0)),
+                },
+                "per_fold_4regime_mean_mcc_curated": {
+                    "values": fold_4reg_curated,
+                    "mean": float(np.mean(fold_4reg_curated)),
+                    "std": float(np.std(fold_4reg_curated, ddof=0)),
+                },
+                "monotonicity_all": _check_monotonicity(pooled_regimes, "all"),
+                "monotonicity_curated": _check_monotonicity(pooled_regimes, "swissprot_curated"),
+                "monotonicity_gold_and_non_rule": _check_monotonicity(
+                    pooled_regimes, "gold_and_non_rule"
+                ),
+                "monotonicity_untouched_folds_1_to_4_all": _check_monotonicity(
+                    untouched_regimes, "all"
+                ),
+                "monotonicity_untouched_folds_1_to_4_curated": _check_monotonicity(
+                    untouched_regimes, "swissprot_curated"
+                ),
+                "adversarial_nterm30_3d_guard": adv_guard,
+                "diagnostic_no_slab_ch": diagnostic_no_slab_ch,
+                "calibration": exported_cal_by_regime,
+                "oof_single_member_calibration": oof_single_cal_by_regime,
+                "untouched_folds_1_to_4_calibration": untouched_cal_by_regime,
+                "per_fold_variance": per_fold_variance,
+                "pooled_regimes": pooled_regimes,
+                "untouched_folds_1_to_4_regimes": untouched_regimes,
+                "per_fold_regimes": per_fold_by_regime,
+                "total_wall_secs": time.perf_counter() - t0_total,
+                "peak_rss_mib": read_peak_rss_mib(),
+            }
+        finally:
+            if cal_corpus_ctx is not None:
+                cal_corpus_ctx.close()
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run pooled 5-fold OOF evaluation and Gibbs temperature calibration."
+        description="Run pooled 5-fold + untouched Folds 1-4 OOF evaluation and Gibbs temperature calibration."
     )
     parser.add_argument(
         "--checkpoints",
@@ -806,6 +1260,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="5 fold checkpoints ordered fold_0 .. fold_4",
     )
     parser.add_argument("--shards-dir", type=Path, required=True)
+    parser.add_argument(
+        "--cal-shards-dir",
+        type=Path,
+        default=None,
+        help="Optional disjoint held-out calibration shard directory for true unseen K=5 averaged-logit calibration",
+    )
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--skip-sha256", action="store_true")
@@ -818,14 +1278,18 @@ def main(argv: list[str] | None = None) -> None:
     report = evaluate_5fold_oof(
         fold_checkpoints=list(args.checkpoints),
         shards_dir=args.shards_dir,
+        cal_shards_dir=args.cal_shards_dir,
         threads=args.threads,
         verify_sha256=not args.skip_sha256,
         recompute_transitive_folds=not args.raw_shard_folds,
     )
     atomic_write_json(args.out_json, report)
     print(
-        f"[5-Fold OOF] N={report['total_proteins']} mean_mcc_all={report['mean_macro_mcc_all']:.4f} "
+        f"[5-Fold OOF] N={report['total_proteins']} "
+        f"mean_mcc_all={report['mean_macro_mcc_all']:.4f} "
+        f"f1_4_mcc_all={report['mean_macro_mcc_untouched_folds_1_to_4_all']:.4f} "
         f"mean_mcc_curated={report['mean_macro_mcc_curated']:.4f} "
+        f"mode={report['calibration_mode']} "
         f"T*={[round(t, 4) for t in report['temperatures_f32']]}",
         flush=True,
     )

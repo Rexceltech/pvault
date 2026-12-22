@@ -245,7 +245,7 @@ def _centered_window_mean(values: np.ndarray, half_window: int) -> np.ndarray:
     idx = np.arange(n, dtype=np.intp)
     lo = np.maximum(idx - half_window, 0)
     hi = np.minimum(idx + half_window + 1, n)
-    return (cs[hi] - cs[lo]) / (hi - lo)
+    return np.asarray((cs[hi] - cs[lo]) / (hi - lo), dtype=np.float64)
 
 
 def _compute_hessa_dg_norm(aa: np.ndarray) -> np.ndarray:

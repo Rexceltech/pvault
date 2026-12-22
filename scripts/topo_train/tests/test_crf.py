@@ -173,7 +173,7 @@ class TestPartialLabelCrf(unittest.TestCase):
 
         loss = crf.weighted_loss(emit, masks, lengths, weights)
         self.assertTrue(bool(torch.isfinite(loss).item()))
-        loss.backward()
+        loss.backward()  # type: ignore[no-untyped-call]
 
         assert emit.grad is not None
         assert crf.transitions.grad is not None
@@ -200,7 +200,7 @@ class TestPartialLabelCrf(unittest.TestCase):
             crf_fd.transitions.uniform_(-0.3, 0.3)
         e_req = emit0.clone().requires_grad_(True)
         loss_an = crf_fd.weighted_loss(e_req, masks0, lens0, w0)
-        loss_an.backward()
+        loss_an.backward()  # type: ignore[no-untyped-call]
         assert e_req.grad is not None and crf_fd.transitions.grad is not None
         assert crf_fd.start_scores.grad is not None and crf_fd.end_scores.grad is not None
 
@@ -277,7 +277,7 @@ class TestPartialLabelCrf(unittest.TestCase):
         for _ in range(80):
             opt.zero_grad()
             loss = crf.weighted_loss(proj(x), masks, lengths, weights)
-            loss.backward()
+            loss.backward()  # type: ignore[no-untyped-call]
             opt.step()
         final_loss = float(crf.weighted_loss(proj(x), masks, lengths, weights).item())
         self.assertLess(final_loss, 0.05)
@@ -321,7 +321,7 @@ class TestPartialLabelCrf(unittest.TestCase):
             ref_best_path = max(legal_paths, key=lambda kv: kv[1])[0]
             ref_post = np.zeros((seq_len, 13), dtype=np.float64)
             ref_cls_w = np.zeros((8,), dtype=np.float64)
-            for (p_list, _), w in zip(legal_paths, weights):
+            for (p_list, _), w in zip(legal_paths, weights, strict=True):
                 prob = w / z_shift
                 for t, st in enumerate(p_list):
                     ref_post[t, st] += prob
@@ -371,7 +371,7 @@ class TestPartialLabelCrf(unittest.TestCase):
 
         e_req = emit0.clone().requires_grad_(True)
         loss = crf_fd.weighted_loss(e_req, masks0, lens0, w0)
-        loss.backward()
+        loss.backward()  # type: ignore[no-untyped-call]
         assert e_req.grad is not None and crf_fd.transitions.grad is not None
         assert crf_fd.start_scores.grad is not None and crf_fd.end_scores.grad is not None
 

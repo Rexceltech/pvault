@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Exact 13-state graph-disjoint partial-label linear-chain CRF in float32.
+"""Exact 13-state & 23-state Latent-CS graph-disjoint partial-label semi-Markov CRF in float32.
 
 Uses @torch.jit.script C++ loops with an analytical Forward-Backward autograd.Function
 (Lafferty 2001; Sutton & McCallum 2012) so long chains (L = 4,000+) build zero O(L)
@@ -9,24 +9,54 @@ and legal-path Viterbi decodings.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import itertools
 import math
-from typing import Any
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, TypedDict, cast
 
+import numpy as np
+import numpy.typing as npt
 import torch
 from torch import Tensor, nn
 
 from .constants import (
+    ALL_SORTING_MASK,
     ALL_VALID_CRF_MASK,
-    CrfState,
+    ALL_VALID_LATENT_CRF_MASK,
+    ALPHA_LOOP_MASK,
+    ALPHA_TM_MASK,
+    ALPHA_WILDCARD_MASK,
+    BETA_OMP_MASK,
+    LATENT23_ALPHA_LOOP_MASK,
+    LATENT23_ALPHA_TM_MASK,
+    LATENT23_ALPHA_WILDCARD_MASK,
+    LATENT23_BETA_OMP_MASK,
+    LATENT23_OMP_LOOP_MASK,
+    LATENT23_TO_CANON13,
+    LATENT_SORTING_FAMILIES,
     NUM_CRF_STATES,
+    NUM_LATENT_CRF_STATES,
+    OMP_LOOP_MASK,
     PVTOPO_MAX_MIN_TM_DURATION_AA,
+    CrfState,
+    LatentCrfState,
+    PresenceFlags,
     TopoProteinClass,
 )
 
 _MASKED_SENTINEL = -1.0e30
-_ALPHA_TM_IN_TO_OUT = int(CrfState.ALPHA_TM_IN_TO_OUT)
-_ALPHA_TM_OUT_TO_IN = int(CrfState.ALPHA_TM_OUT_TO_IN)
+_SUPPORTED_CRF_STATE_COUNTS = (NUM_CRF_STATES, NUM_LATENT_CRF_STATES)
+
+
+class CrfGrammarDict(TypedDict):
+    """Typed JSON representation of CrfGrammar."""
+
+    num_states: int
+    state_names: list[str]
+    legal_start_mask: int
+    legal_end_mask: int
+    next_state_masks: list[int]
 
 
 def validate_min_tm_duration_aa(min_tm_duration_aa: int) -> int:
@@ -39,9 +69,16 @@ def validate_min_tm_duration_aa(min_tm_duration_aa: int) -> int:
     return d_val
 
 
-@dataclass(frozen=True)
+def _bitmask(*states: int) -> int:
+    m = 0
+    for s in states:
+        m |= 1 << int(s)
+    return m
+
+
+@dataclass(frozen=True, slots=True)
 class CrfGrammar:
-    """Immutable 13-state graph-disjoint CRF transition grammar parsed from manifest.json."""
+    """Immutable 13-state or 23-state Latent-CS graph-disjoint CRF transition grammar."""
 
     num_states: int
     state_names: tuple[str, ...]
@@ -50,30 +87,82 @@ class CrfGrammar:
     next_state_masks: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        if self.num_states != NUM_CRF_STATES:
+        if self.num_states not in _SUPPORTED_CRF_STATE_COUNTS:
             raise ValueError(
-                f"CrfGrammar expects {NUM_CRF_STATES} states, got {self.num_states}"
+                f"CrfGrammar expects {NUM_CRF_STATES} or {NUM_LATENT_CRF_STATES} states, "
+                f"got {self.num_states}"
             )
+        all_valid = self.all_valid_mask
         if len(self.state_names) != self.num_states:
             raise ValueError("CrfGrammar state_names length mismatch")
         if len(self.next_state_masks) != self.num_states:
             raise ValueError("CrfGrammar next_state_masks length mismatch")
-        if self.legal_start_mask == 0 or (self.legal_start_mask & ~ALL_VALID_CRF_MASK) != 0:
+        if self.legal_start_mask == 0 or (self.legal_start_mask & ~all_valid) != 0:
             raise ValueError(f"Invalid legal_start_mask: {self.legal_start_mask:#x}")
-        if self.legal_end_mask == 0 or (self.legal_end_mask & ~ALL_VALID_CRF_MASK) != 0:
+        if self.legal_end_mask == 0 or (self.legal_end_mask & ~all_valid) != 0:
             raise ValueError(f"Invalid legal_end_mask: {self.legal_end_mask:#x}")
         for idx, mask in enumerate(self.next_state_masks):
-            if mask == 0 or (mask & ~ALL_VALID_CRF_MASK) != 0:
+            if mask == 0 or (mask & ~all_valid) != 0:
                 raise ValueError(f"Invalid next_state_masks[{idx}]: {mask:#x}")
 
+    @property
+    def is_latent23(self) -> bool:
+        return self.num_states == NUM_LATENT_CRF_STATES
+
+    @property
+    def all_valid_mask(self) -> int:
+        return ALL_VALID_LATENT_CRF_MASK if self.num_states == NUM_LATENT_CRF_STATES else ALL_VALID_CRF_MASK
+
+    @property
+    def alpha_tm_in_to_out_idx(self) -> int:
+        return int(LatentCrfState.ALPHA_TM_IN_TO_OUT) if self.is_latent23 else int(CrfState.ALPHA_TM_IN_TO_OUT)
+
+    @property
+    def alpha_tm_out_to_in_idx(self) -> int:
+        return int(LatentCrfState.ALPHA_TM_OUT_TO_IN) if self.is_latent23 else int(CrfState.ALPHA_TM_OUT_TO_IN)
+
+    @property
+    def beta_omp_in_to_out_idx(self) -> int:
+        return int(LatentCrfState.BETA_OMP_IN_TO_OUT) if self.is_latent23 else int(CrfState.BETA_OMP_IN_TO_OUT)
+
+    @property
+    def beta_omp_out_to_in_idx(self) -> int:
+        return int(LatentCrfState.BETA_OMP_OUT_TO_IN) if self.is_latent23 else int(CrfState.BETA_OMP_OUT_TO_IN)
+
+    @property
+    def alpha_loop_mask(self) -> int:
+        return LATENT23_ALPHA_LOOP_MASK if self.is_latent23 else ALPHA_LOOP_MASK
+
+    @property
+    def alpha_tm_mask(self) -> int:
+        return LATENT23_ALPHA_TM_MASK if self.is_latent23 else ALPHA_TM_MASK
+
+    @property
+    def alpha_wildcard_mask(self) -> int:
+        return LATENT23_ALPHA_WILDCARD_MASK if self.is_latent23 else ALPHA_WILDCARD_MASK
+
+    @property
+    def omp_loop_mask(self) -> int:
+        return LATENT23_OMP_LOOP_MASK if self.is_latent23 else OMP_LOOP_MASK
+
+    @property
+    def beta_omp_mask(self) -> int:
+        return LATENT23_BETA_OMP_MASK if self.is_latent23 else BETA_OMP_MASK
+
     @classmethod
-    def from_manifest_dict(cls, raw: dict[str, Any]) -> CrfGrammar:
+    def from_manifest_dict(cls, raw: Mapping[str, object]) -> CrfGrammar:
+        raw_names = raw["state_names"]
+        raw_masks = raw["next_state_masks"]
+        if not isinstance(raw_names, Sequence) or isinstance(raw_names, (str, bytes)):
+            raise ValueError("CrfGrammar state_names must be a sequence of strings")
+        if not isinstance(raw_masks, Sequence) or isinstance(raw_masks, (str, bytes)):
+            raise ValueError("CrfGrammar next_state_masks must be a sequence of ints")
         return cls(
-            num_states=int(raw["num_states"]),
-            state_names=tuple(str(s) for s in raw["state_names"]),
-            legal_start_mask=int(raw["legal_start_mask"]),
-            legal_end_mask=int(raw["legal_end_mask"]),
-            next_state_masks=tuple(int(m) for m in raw["next_state_masks"]),
+            num_states=int(cast(int, raw["num_states"])),
+            state_names=tuple(str(s) for s in raw_names),
+            legal_start_mask=int(cast(int, raw["legal_start_mask"])),
+            legal_end_mask=int(cast(int, raw["legal_end_mask"])),
+            next_state_masks=tuple(int(cast(int, m)) for m in raw_masks),
         )
 
     @classmethod
@@ -115,7 +204,93 @@ class CrfGrammar:
             ),
         )
 
-    def to_manifest_dict(self) -> dict[str, Any]:
+    @classmethod
+    def latent23(cls) -> CrfGrammar:
+        """Canonical 23-state Latent Region Sub-State CRF grammar (PVTOPO04, INV-TOPO-V4-CLEAVAGE-AUX-4)."""
+        s = LatentCrfState
+        next_masks = (
+            _bitmask(s.INSIDE, s.ALPHA_TM_IN_TO_OUT),  # 0: INSIDE
+            _bitmask(s.OUTSIDE, s.ALPHA_TM_OUT_TO_IN),  # 1: OUTSIDE
+            _bitmask(s.OMP_PERIPLASM, s.BETA_OMP_IN_TO_OUT),  # 2: OMP_PERIPLASM
+            _bitmask(s.OMP_OUTSIDE, s.BETA_OMP_OUT_TO_IN),  # 3: OMP_OUTSIDE
+            _bitmask(s.ALPHA_TM_IN_TO_OUT, s.OUTSIDE),  # 4: ALPHA_TM_IN_TO_OUT
+            _bitmask(s.ALPHA_TM_OUT_TO_IN, s.INSIDE),  # 5: ALPHA_TM_OUT_TO_IN
+            _bitmask(s.BETA_OMP_IN_TO_OUT, s.OMP_OUTSIDE),  # 6: BETA_OMP_IN_TO_OUT
+            _bitmask(s.BETA_OMP_OUT_TO_IN, s.OMP_PERIPLASM),  # 7: BETA_OMP_OUT_TO_IN
+            _bitmask(s.SP_N, s.SP_H),  # 8: SP_N
+            _bitmask(s.SP_H, s.SP_C),  # 9: SP_H
+            _bitmask(s.SP_C, s.SP_CS),  # 10: SP_C
+            _bitmask(s.OUTSIDE, s.OMP_PERIPLASM, s.ALPHA_TM_OUT_TO_IN, s.BETA_OMP_IN_TO_OUT),  # 11: SP_CS (1 aa)
+            _bitmask(s.LIPO_N, s.LIPO_H),  # 12: LIPO_N
+            _bitmask(s.LIPO_H, s.LIPO_CS),  # 13: LIPO_H
+            _bitmask(s.OUTSIDE),  # 14: LIPO_CS (1 aa)
+            _bitmask(s.TAT_N, s.TAT_H),  # 15: TAT_N
+            _bitmask(s.TAT_H, s.TAT_C),  # 16: TAT_H
+            _bitmask(s.TAT_C, s.TAT_CS),  # 17: TAT_C
+            _bitmask(s.OUTSIDE),  # 18: TAT_CS (1 aa)
+            _bitmask(s.MTP_BODY, s.MTP_CS),  # 19: MTP_BODY
+            _bitmask(s.INSIDE, s.OUTSIDE, s.ALPHA_TM_IN_TO_OUT, s.ALPHA_TM_OUT_TO_IN),  # 20: MTP_CS (1 aa)
+            _bitmask(s.CTP_BODY, s.CTP_CS),  # 21: CTP_BODY
+            _bitmask(s.INSIDE, s.OUTSIDE, s.ALPHA_TM_IN_TO_OUT, s.ALPHA_TM_OUT_TO_IN),  # 22: CTP_CS (1 aa)
+        )
+        legal_start = _bitmask(
+            s.INSIDE,
+            s.OUTSIDE,
+            s.OMP_PERIPLASM,
+            s.OMP_OUTSIDE,
+            s.ALPHA_TM_IN_TO_OUT,
+            s.ALPHA_TM_OUT_TO_IN,
+            s.BETA_OMP_IN_TO_OUT,
+            s.BETA_OMP_OUT_TO_IN,
+            s.SP_N,
+            s.LIPO_N,
+            s.TAT_N,
+            s.MTP_BODY,
+            s.CTP_BODY,
+        )
+        legal_end = _bitmask(
+            s.INSIDE,
+            s.OUTSIDE,
+            s.OMP_PERIPLASM,
+            s.OMP_OUTSIDE,
+            s.ALPHA_TM_IN_TO_OUT,
+            s.ALPHA_TM_OUT_TO_IN,
+            s.BETA_OMP_IN_TO_OUT,
+            s.BETA_OMP_OUT_TO_IN,
+        )
+        return cls(
+            num_states=NUM_LATENT_CRF_STATES,
+            state_names=(
+                "Inside",
+                "Outside",
+                "OmpPeriplasm",
+                "OmpOutside",
+                "AlphaTmInToOut",
+                "AlphaTmOutToIn",
+                "BetaOmpInToOut",
+                "BetaOmpOutToIn",
+                "SpN",
+                "SpH",
+                "SpC",
+                "SpCs",
+                "LipoN",
+                "LipoH",
+                "LipoCs",
+                "TatN",
+                "TatH",
+                "TatC",
+                "TatCs",
+                "MtpBody",
+                "MtpCs",
+                "CtpBody",
+                "CtpCs",
+            ),
+            legal_start_mask=legal_start,
+            legal_end_mask=legal_end,
+            next_state_masks=next_masks,
+        )
+
+    def to_manifest_dict(self) -> CrfGrammarDict:
         return {
             "num_states": self.num_states,
             "state_names": list(self.state_names),
@@ -144,11 +319,13 @@ class CrfGrammar:
         return torch.tensor(mat, dtype=torch.bool)
 
     def is_canonical_subgraph(self) -> bool:
-        """Returns True iff this grammar is a graph-disjoint subgraph of CrfGrammar.canonical()."""
-        canon = CrfGrammar.canonical()
+        """Returns True iff this grammar is a graph-disjoint subgraph of canonical() or latent23()."""
+        canon = CrfGrammar.latent23() if self.is_latent23 else CrfGrammar.canonical()
+        if (self.legal_start_mask & ~canon.legal_start_mask) != 0:
+            return False
         if (self.legal_end_mask & ~canon.legal_end_mask) != 0:
             return False
-        for mask, canon_mask in zip(self.next_state_masks, canon.next_state_masks):
+        for mask, canon_mask in zip(self.next_state_masks, canon.next_state_masks, strict=True):
             if (mask & ~canon_mask) != 0:
                 return False
         return True
@@ -161,13 +338,13 @@ class CrfGrammar:
     ) -> bool:
         """Checks whether a decoded state sequence satisfies start, transition, end, and duration grammar."""
         d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
-        seq = path.tolist() if isinstance(path, Tensor) else list(path)
+        seq = [int(x) for x in path.tolist()] if isinstance(path, Tensor) else list(path)
         if not seq:
             return False
         first = seq[0]
         if first < 0 or first >= self.num_states or ((self.legal_start_mask >> first) & 1) == 0:
             return False
-        for prev_s, curr_s in zip(seq[:-1], seq[1:]):
+        for prev_s, curr_s in itertools.pairwise(seq):
             if curr_s < 0 or curr_s >= self.num_states:
                 return False
             if ((self.next_state_masks[prev_s] >> curr_s) & 1) == 0:
@@ -176,11 +353,12 @@ class CrfGrammar:
         if ((self.legal_end_mask >> last) & 1) == 0:
             return False
         if d_min >= 2:
+            tm_states = (self.alpha_tm_in_to_out_idx, self.alpha_tm_out_to_in_idx)
             i = 0
             n = len(seq)
             while i < n:
                 s = seq[i]
-                if s in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+                if s in tm_states:
                     j = i + 1
                     while j < n and seq[j] == s:
                         j += 1
@@ -192,6 +370,347 @@ class CrfGrammar:
         return True
 
 
+def collapse_path_to_canon13(path: Sequence[int], grammar: CrfGrammar) -> list[int]:
+    """Maps a 13-state or 23-state decoded path surjectively onto canonical 13-state CrfState indices."""
+    if not grammar.is_latent23:
+        return [int(s) for s in path]
+    return [LATENT23_TO_CANON13[int(s)] for s in path]
+
+
+def collapse_marginals_to_canon13(post: Tensor, grammar: CrfGrammar) -> Tensor:
+    """Collapses [B, T, S] marginal posteriors onto canonical [B, T, 13] simplex posteriors."""
+    if not grammar.is_latent23:
+        return post
+    idx = torch.tensor(LATENT23_TO_CANON13, dtype=torch.long, device=post.device)
+    out = torch.zeros(
+        (post.shape[0], post.shape[1], NUM_CRF_STATES),
+        dtype=post.dtype,
+        device=post.device,
+    )
+    out.index_add_(2, idx, post)
+    return out
+
+
+_CANON13_NON_SORTING_TO_LATENT23: tuple[tuple[int, int], ...] = (
+    (int(CrfState.INSIDE), int(LatentCrfState.INSIDE)),
+    (int(CrfState.OUTSIDE), int(LatentCrfState.OUTSIDE)),
+    (int(CrfState.OMP_PERIPLASM), int(LatentCrfState.OMP_PERIPLASM)),
+    (int(CrfState.OMP_OUTSIDE), int(LatentCrfState.OMP_OUTSIDE)),
+    (int(CrfState.ALPHA_TM_IN_TO_OUT), int(LatentCrfState.ALPHA_TM_IN_TO_OUT)),
+    (int(CrfState.ALPHA_TM_OUT_TO_IN), int(LatentCrfState.ALPHA_TM_OUT_TO_IN)),
+    (int(CrfState.BETA_OMP_IN_TO_OUT), int(LatentCrfState.BETA_OMP_IN_TO_OUT)),
+    (int(CrfState.BETA_OMP_OUT_TO_IN), int(LatentCrfState.BETA_OMP_OUT_TO_IN)),
+)
+
+
+def expand_13state_mask_to_latent23(
+    label_mask_u16: npt.NDArray[np.uint16],
+    *,
+    cleavage_pos: int,
+    presence_flags: int,
+    primary_class: int = int(TopoProteinClass.GLOBULAR),
+    widen_clamped_membrane_prefix: bool = False,
+) -> npt.NDArray[np.int32]:
+    """Deterministically expands 13-state PVTSHD03 uint16 masks into 23-state Latent-CS int32 masks.
+
+    Implements INV-B3:
+    - Inspects the actual contiguous sorting-bit prefix [0..prefix_len) for each sorting family.
+    - When exact cleavage is active and eff_end = min(cleavage_pos, prefix_len) >= min_chain_len,
+      pins *_CS strictly to cs_idx = eff_end - 1 and allows pre_cs_states on 0 <= t < cs_idx.
+    - When cleavage is unknown or marginalized, allows pre_cs_states | cs_state on 0..prefix_len.
+    - When 0 < prefix_len < min_chain_len (or eff_end < min_chain_len): drops unsatisfiable sorting
+      bits if non-sorting bits already exist; widens ultra-short clamped AlphaTM/BetaOMP prefixes
+      to loop mask when widen_clamped_membrane_prefix=True; otherwise fails closed with ValueError.
+    """
+    m13 = np.asarray(label_mask_u16, dtype=np.uint16)
+    seq_len = int(m13.shape[0])
+    out = np.zeros((seq_len,), dtype=np.int32)
+    if seq_len == 0:
+        return out
+
+    # 1. Copy all 8 non-sorting state bits directly.
+    for c13, l23 in _CANON13_NON_SORTING_TO_LATENT23:
+        has_bit = (m13 & np.uint16(1 << c13)) != 0
+        out[has_bit] |= np.int32(1 << l23)
+
+    has_exact_cleave = (presence_flags & int(PresenceFlags.HAS_EXACT_CLEAVAGE)) != 0
+    non_sort_present = (m13 & np.uint16(~ALL_SORTING_MASK & 0xFFFF)) != 0
+
+    # 2. Expand each sorting family cleanly.
+    for fam in LATENT_SORTING_FAMILIES:
+        fam_bit = np.uint16(1 << int(fam.canon_state))
+        has_fam = (m13 & fam_bit) != 0
+        if not bool(np.any(has_fam)):
+            continue
+
+        # Actual contiguous prefix length starting at t = 0.
+        prefix_len = 0
+        while prefix_len < seq_len and bool(has_fam[prefix_len]):
+            prefix_len += 1
+
+        if prefix_len == 0:
+            # Non-prefix sorting bits cannot be legally entered from t > 0; drop cleanly if non-sorting exists.
+            continue
+
+        is_exact_fam = (
+            has_exact_cleave
+            and ((presence_flags & int(fam.presence_flag)) != 0)
+            and cleavage_pos > 0
+        )
+        eff_end = min(cleavage_pos, prefix_len) if is_exact_fam else prefix_len
+
+        if eff_end < fam.min_chain_len:
+            strict_only_prefix = bool(np.any(~non_sort_present[:prefix_len]))
+            if not strict_only_prefix:
+                # Non-sorting bits already cover 0..prefix_len (marginalized); safely drop unsatisfiable sorting bits.
+                continue
+            if widen_clamped_membrane_prefix and primary_class in (
+                int(TopoProteinClass.ALPHA_TM),
+                int(TopoProteinClass.BETA_OMP),
+            ):
+                loop_fill = (
+                    LATENT23_ALPHA_LOOP_MASK
+                    if primary_class == int(TopoProteinClass.ALPHA_TM)
+                    else LATENT23_OMP_LOOP_MASK
+                )
+                out[:prefix_len] |= np.int32(loop_fill)
+                continue
+            raise ValueError(
+                f"Sorting prefix length {eff_end} (cleavage_pos={cleavage_pos}, prefix_len={prefix_len}) "
+                f"< minimum latent chain length {fam.min_chain_len} for {fam.protein_class.display_name}"
+            )
+
+        if is_exact_fam:
+            cs_idx = eff_end - 1
+            if cs_idx > 0:
+                out[:cs_idx] |= np.int32(fam.pre_cs_mask)
+            out[cs_idx] |= np.int32(fam.cs_mask)
+        else:
+            out[:prefix_len] |= np.int32(fam.all_states_mask)
+
+    if bool(np.any(out == 0)):
+        bad_idx = int(np.flatnonzero(out == 0)[0])
+        raise ValueError(
+            f"13-to-23 latent mask expansion produced empty mask at position {bad_idx} "
+            f"(orig_mask={int(m13[bad_idx]):#x}, cleavage_pos={cleavage_pos})"
+        )
+    return out
+
+
+def verify_mask_satisfiable_with_min_tm_duration(
+    label_mask: npt.NDArray[np.uint16] | npt.NDArray[np.int32] | Sequence[int],
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> bool:
+    """Verifies that a 13-state or 23-state mask admits >= 1 legal start-to-end path under duration D."""
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    masks = [int(v) for v in np.asarray(label_mask, dtype=np.int64).tolist()]
+    if not masks:
+        return False
+    all_valid = grammar.all_valid_mask
+    first = masks[0]
+    if first == 0 or (first & ~all_valid) != 0:
+        return False
+    if d_min == 1:
+        reach = first & grammar.legal_start_mask
+        if reach == 0:
+            return False
+        for m in masks[1:]:
+            if m == 0 or (m & ~all_valid) != 0:
+                return False
+            nxt = 0
+            for u, adj in enumerate(grammar.next_state_masks):
+                if (reach >> u) & 1:
+                    nxt |= adj
+            reach = nxt & m
+            if reach == 0:
+                return False
+        return (reach & grammar.legal_end_mask) != 0
+
+    tm_a_idx = grammar.alpha_tm_in_to_out_idx
+    tm_b_idx = grammar.alpha_tm_out_to_in_idx
+    tm_a_bit = 1 << tm_a_idx
+    tm_b_bit = 1 << tm_b_idx
+    alpha_tm_bits = tm_a_bit | tm_b_bit
+
+    start_allowed = first & grammar.legal_start_mask
+    reach_non_tm = start_allowed & ~alpha_tm_bits
+    reach_tm_a = 1 if (start_allowed & tm_a_bit) else 0
+    reach_tm_b = 1 if (start_allowed & tm_b_bit) else 0
+    if reach_non_tm == 0 and reach_tm_a == 0 and reach_tm_b == 0:
+        return False
+
+    full_bit = 1 << (d_min - 1)
+    step_mask = (1 << d_min) - 1
+    next_masks = grammar.next_state_masks
+    for m in masks[1:]:
+        if m == 0 or (m & ~all_valid) != 0:
+            return False
+        tm_a_c = (reach_tm_a & full_bit) != 0
+        tm_b_c = (reach_tm_b & full_bit) != 0
+        eff_prev = reach_non_tm | (tm_a_bit if tm_a_c else 0) | (tm_b_bit if tm_b_c else 0)
+        next_from_base = 0
+        next_from_non_tm = 0
+        for u, adj in enumerate(next_masks):
+            b = 1 << u
+            if eff_prev & b:
+                next_from_base |= adj
+            if reach_non_tm & b:
+                next_from_non_tm |= adj
+        next_non_tm = next_from_base & ~alpha_tm_bits & m
+        next_tm_a = ((reach_tm_a << 1) & step_mask) | (full_bit if tm_a_c else 0)
+        if next_from_non_tm & tm_a_bit:
+            next_tm_a |= 1
+        if (m & tm_a_bit) == 0:
+            next_tm_a = 0
+        next_tm_b = ((reach_tm_b << 1) & step_mask) | (full_bit if tm_b_c else 0)
+        if next_from_non_tm & tm_b_bit:
+            next_tm_b |= 1
+        if (m & tm_b_bit) == 0:
+            next_tm_b = 0
+        reach_non_tm, reach_tm_a, reach_tm_b = next_non_tm, next_tm_a, next_tm_b
+        if reach_non_tm == 0 and reach_tm_a == 0 and reach_tm_b == 0:
+            return False
+
+    eff_end = (
+        reach_non_tm
+        | (tm_a_bit if (reach_tm_a & full_bit) else 0)
+        | (tm_b_bit if (reach_tm_b & full_bit) else 0)
+    )
+    return (eff_end & grammar.legal_end_mask) != 0
+
+
+def ensure_mask_satisfiable_for_min_tm_duration(
+    label_mask: npt.NDArray[np.uint16] | npt.NDArray[np.int32],
+    primary_class: int,
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> npt.NDArray[np.int32]:
+    """Deterministic multi-step AlphaTM duration-satisfiability relaxation in active 13- or 23-state space."""
+    d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
+    out = np.asarray(label_mask, dtype=np.int32).copy()
+    if d_min == 1 or primary_class != int(TopoProteinClass.ALPHA_TM):
+        return out
+    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
+        return out
+
+    tm_mask = grammar.alpha_tm_mask
+    loop_mask = grammar.alpha_loop_mask
+    wildcard_mask = grammar.alpha_wildcard_mask
+    seq_len = int(out.shape[0])
+    if seq_len < d_min:
+        out[(out & tm_mask) != 0] |= np.int32(wildcard_mask)
+        return out
+
+    def _is_strict_tm(val: int) -> bool:
+        return (val & tm_mask) != 0 and (val & loop_mask) == 0
+
+    def _is_junction(val: int) -> bool:
+        return (val & tm_mask) != 0 and (val & loop_mask) != 0
+
+    runs: list[tuple[int, int]] = []
+    i = 0
+    while i < seq_len:
+        if _is_strict_tm(int(out[i])):
+            s = i
+            while i < seq_len and _is_strict_tm(int(out[i])):
+                i += 1
+            runs.append((s, i))
+        else:
+            i += 1
+
+    # Pass 1: outward collar expansion, preferring right expansion when left boundary is pinned to a sorting CS state.
+    cs_bits = (
+        _bitmask(
+            LatentCrfState.SP_CS,
+            LatentCrfState.LIPO_CS,
+            LatentCrfState.TAT_CS,
+            LatentCrfState.MTP_CS,
+            LatentCrfState.CTP_CS,
+        )
+        if grammar.is_latent23
+        else 0
+    )
+    for s, e in runs:
+        run_len = e - s
+        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
+            e < seq_len and _is_junction(int(out[e]))
+        )
+        needed = d_min + 1 if touches_j else d_min
+        if run_len >= needed:
+            continue
+        deficit = needed - run_len
+        # Do not expand left across a pinned 23-state *_CS boundary (pre_cs cannot transition to AlphaTM).
+        left_blocked = s > 0 and ((int(out[s - 1]) & cs_bits) != 0)
+        left_avail = 0 if left_blocked else s
+        right_avail = seq_len - e
+        left_take = min(deficit // 2, left_avail)
+        right_take = min(deficit - left_take, right_avail)
+        if left_take + right_take < deficit:
+            left_take = min(deficit - right_take, left_avail)
+        if left_take > 0:
+            out[s - left_take : s] |= np.int32(wildcard_mask)
+        if right_take > 0:
+            out[e : e + right_take] |= np.int32(wildcard_mask)
+
+    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
+        return out
+
+    # Pass 2: widen remaining short/junction runs themselves (topology-disjoint wildcard).
+    for s, e in runs:
+        run_len = e - s
+        touches_j = (s > 0 and _is_junction(int(out[s - 1]))) or (
+            e < seq_len and _is_junction(int(out[e]))
+        )
+        if run_len < d_min or (touches_j and run_len <= d_min + 1):
+            out[s:e] |= np.int32(wildcard_mask)
+    if verify_mask_satisfiable_with_min_tm_duration(out, grammar, d_min):
+        return out
+
+    # Pass 3: final safety net on conflicting oriented labels (never adds BetaOmp).
+    out |= np.int32(wildcard_mask)
+    return out
+
+
+def prepare_nll_label_masks(
+    label_mask_u16: npt.NDArray[np.uint16],
+    *,
+    primary_class: int,
+    cleavage_pos: int,
+    presence_flags: int,
+    grammar: CrfGrammar,
+    min_tm_duration_aa: int = 1,
+) -> npt.NDArray[np.int32]:
+    """Single canonical NLL mask-preparation pipeline shared identically by training and OOF evaluation (INV-B3).
+
+    Order of operations:
+    1. If grammar.is_latent23: expand 13-state uint16 -> 23-state int32 with clamped-prefix safety.
+    2. Else: cast 13-state uint16 -> int32.
+    3. If min_tm_duration_aa > 1: run active-space D_min relaxation directly in the active grammar.
+    """
+    if grammar.is_latent23:
+        active = expand_13state_mask_to_latent23(
+            label_mask_u16,
+            cleavage_pos=cleavage_pos,
+            presence_flags=presence_flags,
+            primary_class=primary_class,
+            widen_clamped_membrane_prefix=True,
+        )
+    else:
+        active = np.asarray(label_mask_u16, dtype=np.int32)
+
+    if min_tm_duration_aa > 1:
+        active = ensure_mask_satisfiable_for_min_tm_duration(
+            active, primary_class, grammar, min_tm_duration_aa
+        )
+    if not verify_mask_satisfiable_with_min_tm_duration(active, grammar, min_tm_duration_aa):
+        raise ValueError(
+            f"Prepared CRF mask unsatisfiable under {grammar.num_states}-state grammar "
+            f"(D_min={min_tm_duration_aa}, primary_class={primary_class}, cleavage_pos={cleavage_pos})"
+        )
+    return active
+
+
 def build_expanded_crf_spec(
     grammar: CrfGrammar,
     min_tm_duration_aa: int = 1,
@@ -199,7 +718,7 @@ def build_expanded_crf_spec(
     """Builds expanded-state semi-Markov CRF mapping & boolean masks for D = min_tm_duration_aa.
 
     Returns (exp_to_base [E], start_allowed_exp [E], end_allowed_exp [E], trans_allowed_exp [E, E]).
-    When D == 1, E == 13 and tensors equal the canonical base grammar identically.
+    When D == 1, E == grammar.num_states and tensors equal the base grammar identically.
     """
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     base_start = grammar.start_allowed_bool()
@@ -213,17 +732,19 @@ def build_expanded_crf_spec(
             base_trans,
         )
 
+    tm_a = grammar.alpha_tm_in_to_out_idx
+    tm_b = grammar.alpha_tm_out_to_in_idx
     num_base = grammar.num_states
     num_exp = num_base + 2 * (d_min - 1)
     exp_to_base = list(range(num_base))
-    tm9_steps = [_ALPHA_TM_IN_TO_OUT]
+    tm_a_steps = [tm_a]
     for _ in range(1, d_min):
-        tm9_steps.append(len(exp_to_base))
-        exp_to_base.append(_ALPHA_TM_IN_TO_OUT)
-    tm10_steps = [_ALPHA_TM_OUT_TO_IN]
+        tm_a_steps.append(len(exp_to_base))
+        exp_to_base.append(tm_a)
+    tm_b_steps = [tm_b]
     for _ in range(1, d_min):
-        tm10_steps.append(len(exp_to_base))
-        exp_to_base.append(_ALPHA_TM_OUT_TO_IN)
+        tm_b_steps.append(len(exp_to_base))
+        exp_to_base.append(tm_b)
     assert len(exp_to_base) == num_exp
 
     start_exp = torch.zeros((num_exp,), dtype=torch.bool)
@@ -232,21 +753,19 @@ def build_expanded_crf_spec(
 
     for b in range(num_base):
         start_exp[b] = base_start[b]
-        if b not in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+        if b not in (tm_a, tm_b):
             end_exp[b] = base_end[b]
-    end_exp[tm9_steps[-1]] = base_end[_ALPHA_TM_IN_TO_OUT]
-    end_exp[tm10_steps[-1]] = base_end[_ALPHA_TM_OUT_TO_IN]
+    end_exp[tm_a_steps[-1]] = base_end[tm_a]
+    end_exp[tm_b_steps[-1]] = base_end[tm_b]
 
-    # Non-TM -> Non-TM and Non-TM -> TM[0]
     for u in range(num_base):
-        if u in (_ALPHA_TM_IN_TO_OUT, _ALPHA_TM_OUT_TO_IN):
+        if u in (tm_a, tm_b):
             continue
         for v in range(num_base):
             if bool(base_trans[u, v]):
                 trans_exp[u, v] = True
 
-    # Duration progression, completion self-loop, and completion exit for TM9 & TM10
-    for tm_base, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_steps), (_ALPHA_TM_OUT_TO_IN, tm10_steps)):
+    for tm_base, steps in ((tm_a, tm_a_steps), (tm_b, tm_b_steps)):
         if bool(base_trans[tm_base, tm_base]):
             for k in range(d_min - 1):
                 trans_exp[steps[k], steps[k + 1]] = True
@@ -268,12 +787,14 @@ def _build_class_automaton_spec(
     min_tm_duration_aa: int,
     protein_class: TopoProteinClass,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Constructs exact zero-subtraction forward automaton for one TopoProteinClass."""
+    """Constructs exact zero-subtraction forward automaton for one TopoProteinClass (13- or 23-state)."""
     base_start = grammar.start_allowed_bool()
     base_end = grammar.end_allowed_bool()
     base_trans = grammar.trans_allowed_bool()
 
-    def _subset_spec(states: list[int], allowed_starts: set[int]) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    def _subset_spec(
+        states: list[int], allowed_starts: set[int]
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         k = len(states)
         s_mask = torch.tensor(
             [bool(base_start[b]) and (b in allowed_starts) for b in states],
@@ -289,31 +810,52 @@ def _build_class_automaton_spec(
 
     if protein_class is TopoProteinClass.GLOBULAR:
         return _subset_spec([0, 1, 2, 3], {0, 1, 2, 3})
-    if protein_class is TopoProteinClass.SEC_SPI:
-        return _subset_spec([4, 1, 2], {4})
-    if protein_class is TopoProteinClass.SEC_SPII:
-        return _subset_spec([5, 1], {5})
-    if protein_class is TopoProteinClass.TAT:
-        return _subset_spec([6, 1], {6})
-    if protein_class is TopoProteinClass.MTP:
-        return _subset_spec([7, 0, 1], {7})
-    if protein_class is TopoProteinClass.CTP:
-        return _subset_spec([8, 0, 1], {8})
+
+    if grammar.is_latent23:
+        s = LatentCrfState
+        if protein_class is TopoProteinClass.SEC_SPI:
+            return _subset_spec([int(s.SP_N), int(s.SP_H), int(s.SP_C), int(s.SP_CS), 1, 2], {int(s.SP_N)})
+        if protein_class is TopoProteinClass.SEC_SPII:
+            return _subset_spec([int(s.LIPO_N), int(s.LIPO_H), int(s.LIPO_CS), 1], {int(s.LIPO_N)})
+        if protein_class is TopoProteinClass.TAT:
+            return _subset_spec([int(s.TAT_N), int(s.TAT_H), int(s.TAT_C), int(s.TAT_CS), 1], {int(s.TAT_N)})
+        if protein_class is TopoProteinClass.MTP:
+            return _subset_spec([int(s.MTP_BODY), int(s.MTP_CS), 0, 1], {int(s.MTP_BODY)})
+        if protein_class is TopoProteinClass.CTP:
+            return _subset_spec([int(s.CTP_BODY), int(s.CTP_CS), 0, 1], {int(s.CTP_BODY)})
+        pre_alpha_bases = [0, 1, *range(8, 23)]
+        pre_beta_bases = [2, 3, int(s.SP_N), int(s.SP_H), int(s.SP_C), int(s.SP_CS)]
+    else:
+        if protein_class is TopoProteinClass.SEC_SPI:
+            return _subset_spec([4, 1, 2], {4})
+        if protein_class is TopoProteinClass.SEC_SPII:
+            return _subset_spec([5, 1], {5})
+        if protein_class is TopoProteinClass.TAT:
+            return _subset_spec([6, 1], {6})
+        if protein_class is TopoProteinClass.MTP:
+            return _subset_spec([7, 0, 1], {7})
+        if protein_class is TopoProteinClass.CTP:
+            return _subset_spec([8, 0, 1], {8})
+        pre_alpha_bases = [0, 1, 4, 5, 6, 7, 8]
+        pre_beta_bases = [2, 3, 4]
+
+    tm_a = grammar.alpha_tm_in_to_out_idx
+    tm_b = grammar.alpha_tm_out_to_in_idx
+    beta_a = grammar.beta_omp_in_to_out_idx
+    beta_b = grammar.beta_omp_out_to_in_idx
+
     if protein_class is TopoProteinClass.ALPHA_TM:
-        # 1-bit has_seen_tm product automaton:
-        # pre: [0_pre, 1_pre, 4, 5, 6, 7, 8] -> TM9[0..D-1], TM10[0..D-1] -> post: [0_post, 1_post]
         d_min = min_tm_duration_aa
-        pre_bases = [0, 1, 4, 5, 6, 7, 8]
-        exp_to_base: list[int] = list(pre_bases)
-        pre_idx = {b: i for i, b in enumerate(pre_bases)}
-        tm9_idx: list[int] = []
+        exp_to_base: list[int] = list(pre_alpha_bases)
+        pre_idx = {b: i for i, b in enumerate(pre_alpha_bases)}
+        tm_a_idx: list[int] = []
         for _ in range(d_min):
-            tm9_idx.append(len(exp_to_base))
-            exp_to_base.append(_ALPHA_TM_IN_TO_OUT)
-        tm10_idx: list[int] = []
+            tm_a_idx.append(len(exp_to_base))
+            exp_to_base.append(tm_a)
+        tm_b_idx: list[int] = []
         for _ in range(d_min):
-            tm10_idx.append(len(exp_to_base))
-            exp_to_base.append(_ALPHA_TM_OUT_TO_IN)
+            tm_b_idx.append(len(exp_to_base))
+            exp_to_base.append(tm_b)
         post0 = len(exp_to_base)
         exp_to_base.append(0)
         post1 = len(exp_to_base)
@@ -327,52 +869,49 @@ def _build_class_automaton_spec(
 
         for b, idx in pre_idx.items():
             s_mask[idx] = base_start[b]
-        s_mask[tm9_idx[0]] = base_start[_ALPHA_TM_IN_TO_OUT]
-        s_mask[tm10_idx[0]] = base_start[_ALPHA_TM_OUT_TO_IN]
+        s_mask[tm_a_idx[0]] = base_start[tm_a]
+        s_mask[tm_b_idx[0]] = base_start[tm_b]
 
-        e_mask[tm9_idx[-1]] = base_end[_ALPHA_TM_IN_TO_OUT]
-        e_mask[tm10_idx[-1]] = base_end[_ALPHA_TM_OUT_TO_IN]
+        e_mask[tm_a_idx[-1]] = base_end[tm_a]
+        e_mask[tm_b_idx[-1]] = base_end[tm_b]
         e_mask[post0] = base_end[0]
         e_mask[post1] = base_end[1]
 
-        # Pre -> Pre and Pre -> TM[0]
         for u_b, u_i in pre_idx.items():
             for v_b, v_i in pre_idx.items():
                 if bool(base_trans[u_b, v_b]):
                     t_mask[u_i, v_i] = True
-            if bool(base_trans[u_b, _ALPHA_TM_IN_TO_OUT]):
-                t_mask[u_i, tm9_idx[0]] = True
-            if bool(base_trans[u_b, _ALPHA_TM_OUT_TO_IN]):
-                t_mask[u_i, tm10_idx[0]] = True
+            if bool(base_trans[u_b, tm_a]):
+                t_mask[u_i, tm_a_idx[0]] = True
+            if bool(base_trans[u_b, tm_b]):
+                t_mask[u_i, tm_b_idx[0]] = True
 
-        # TM progression, self-loop, and exit to post loop states
-        for tm_b, steps in ((_ALPHA_TM_IN_TO_OUT, tm9_idx), (_ALPHA_TM_OUT_TO_IN, tm10_idx)):
-            if bool(base_trans[tm_b, tm_b]):
+        for tm_base, steps in ((tm_a, tm_a_idx), (tm_b, tm_b_idx)):
+            if bool(base_trans[tm_base, tm_base]):
                 for k in range(d_min - 1):
                     t_mask[steps[k], steps[k + 1]] = True
                 t_mask[steps[-1], steps[-1]] = True
             for v_b, v_i in post_idx.items():
-                if bool(base_trans[tm_b, v_b]):
+                if bool(base_trans[tm_base, v_b]):
                     t_mask[steps[-1], v_i] = True
 
-        # Post -> Post and Post -> TM[0]
         for u_b, u_i in post_idx.items():
             for v_b, v_i in post_idx.items():
                 if bool(base_trans[u_b, v_b]):
                     t_mask[u_i, v_i] = True
-            if bool(base_trans[u_b, _ALPHA_TM_IN_TO_OUT]):
-                t_mask[u_i, tm9_idx[0]] = True
-            if bool(base_trans[u_b, _ALPHA_TM_OUT_TO_IN]):
-                t_mask[u_i, tm10_idx[0]] = True
+            if bool(base_trans[u_b, tm_a]):
+                t_mask[u_i, tm_a_idx[0]] = True
+            if bool(base_trans[u_b, tm_b]):
+                t_mask[u_i, tm_b_idx[0]] = True
 
         return torch.tensor(exp_to_base, dtype=torch.long), s_mask, e_mask, t_mask
 
-    # TopoProteinClass.BETA_OMP: 1-bit has_seen_beta product automaton:
-    # pre: [2_pre, 3_pre, 4] -> [11, 12] -> post: [2_post, 3_post]
-    exp_to_base = [2, 3, 4, 11, 12, 2, 3]
-    pre_idx = {2: 0, 3: 1, 4: 2}
-    beta_idx = {11: 3, 12: 4}
-    post_idx = {2: 5, 3: 6}
+    # TopoProteinClass.BETA_OMP: 1-bit has_seen_beta product automaton
+    exp_to_base = [*pre_beta_bases, beta_a, beta_b, 2, 3]
+    pre_idx = {b: i for i, b in enumerate(pre_beta_bases)}
+    beta_offset = len(pre_beta_bases)
+    beta_idx = {beta_a: beta_offset, beta_b: beta_offset + 1}
+    post_idx = {2: beta_offset + 2, 3: beta_offset + 3}
     n_st = len(exp_to_base)
     s_mask = torch.zeros((n_st,), dtype=torch.bool)
     e_mask = torch.zeros((n_st,), dtype=torch.bool)
@@ -412,7 +951,7 @@ def _build_class_automaton_spec(
 
 
 def unpack_label_mask_u16(label_masks: Tensor, num_states: int = NUM_CRF_STATES) -> Tensor:
-    """Converts integer bitmasks [B, T] (int32/int64) into boolean state masks [B, T, S]."""
+    """Converts integer bitmasks [B, T] (int32/int64) into boolean state masks [B, T, S] (13 or 23)."""
     bits = torch.arange(num_states, device=label_masks.device, dtype=torch.int32)
     return ((label_masks.to(torch.int32).unsqueeze(-1) >> bits) & 1).ne(0)
 
@@ -525,8 +1064,8 @@ def _crf_backward_dp_script(
             beta_cur = torch.where(is_last, end_b_here, zeros_bs)
             beta_cur_v = is_last & end_v_here
         else:
-            emit_plus_beta = emit_t[t + 1] + beta_next  # [B, S]
-            cand_b = trans_1ss + emit_plus_beta.unsqueeze(1)  # [B, S, S]
+            emit_plus_beta = emit_t[t + 1] + beta_next
+            cand_b = trans_1ss + emit_plus_beta.unsqueeze(1)
             cand_bv = trans_allowed_1ss & beta_next_v.unsqueeze(1) & allowed_t[t].unsqueeze(2)
             from_next_b, from_next_bv = _masked_lse_script(cand_b, cand_bv, 2)
 
@@ -613,11 +1152,7 @@ def _crf_marginals_dp_script(
     end_allowed: Tensor,
     trans_allowed: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Exact fp32 Forward-Backward marginal posteriors P(y_t = s | x) and log Z(x).
-
-    Uses masked per-position log-softmax over (alpha + beta) so every active residue row
-    sums to exact 1.0 even on L >= 4,000 chains while preserving exact log Z(x).
-    """
+    """Exact fp32 Forward-Backward marginal posteriors P(y_t = s | x) and log Z(x)."""
     t_max = emit_t.shape[0]
     batch_size = emit_t.shape[1]
     num_states = emit_t.shape[2]
@@ -665,7 +1200,6 @@ def _crf_marginals_dp_script(
 
         st_v = is_active & alpha_valid[t] & beta_cur_v
         joint_log = alpha[t] + beta_cur
-        # Subtract per-row max directly before exp() to avoid float32 cancellation when |alpha+beta| >> 1.
         sentinel = torch.full_like(joint_log, -1.0e30)
         safe_joint = torch.where(st_v, joint_log, sentinel)
         row_max = safe_joint.max(dim=1, keepdim=True).values
@@ -735,14 +1269,13 @@ def crf_viterbi_from_potentials(
         if not bool(valid_end.all().item()):
             raise ValueError("No legal end state reachable during Viterbi decode")
         bp_cpu = backpointers.cpu().numpy()
-        last_list = best_last.cpu().tolist()
-        lengths_list = lengths.cpu().tolist()
-        base_map = exp_to_base.tolist()
+        last_list = [int(v) for v in best_last.cpu().tolist()]
+        lengths_list = [int(v) for v in lengths.cpu().tolist()]
+        base_map = [int(v) for v in exp_to_base.tolist()]
 
         paths: list[list[int]] = []
-        for b, seq_len_raw in enumerate(lengths_list):
-            seq_len = int(seq_len_raw)
-            curr = int(last_list[b])
+        for b, seq_len in enumerate(lengths_list):
+            curr = last_list[b]
             rev_path = [base_map[curr]]
             for t in range(seq_len - 1, 0, -1):
                 curr = int(bp_cpu[t, b, curr])
@@ -764,7 +1297,7 @@ def crf_marginals_from_potentials(
     temperature: float = 1.0,
     min_tm_duration_aa: int = 1,
 ) -> tuple[Tensor, Tensor]:
-    """Exact fp32 Forward-Backward collapsed base marginals [B, T, 13] and log Z(x) [B] at temperature T."""
+    """Exact fp32 Forward-Backward collapsed base marginals [B, T, S] and log Z(x) [B] at temperature T."""
     t_val = _require_positive_temperature(temperature)
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     inv_t = 1.0 / t_val
@@ -827,7 +1360,7 @@ def crf_class_log_partitions_from_potentials(
     """Computes exact constrained forward log-partitions [B, 8] and validity mask [B, 8]."""
     if not grammar.is_canonical_subgraph():
         raise ValueError(
-            "crf_class_posteriors requires a graph-disjoint subgraph of CrfGrammar.canonical()"
+            "crf_class_posteriors requires a graph-disjoint subgraph of CrfGrammar.canonical() or latent23()"
         )
     t_val = _require_positive_temperature(temperature)
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
@@ -906,7 +1439,7 @@ class _CrfLogPartitionFn(torch.autograd.Function):
     """Exact fp32 Forward-Backward autograd.Function for log Z(x) / log Z_allowed(x, M)."""
 
     @staticmethod
-    def forward(  # type: ignore[override]
+    def forward(
         ctx: Any,
         emit_t: Tensor,
         start_s: Tensor,
@@ -947,10 +1480,11 @@ class _CrfLogPartitionFn(torch.autograd.Function):
             alpha,
             alpha_valid,
         )
-        return log_z
+        return cast(Tensor, log_z)
 
     @staticmethod
-    def backward(ctx: Any, grad_log_z: Tensor) -> tuple[Tensor | None, ...]:  # type: ignore[override]
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor | None, ...]:
+        grad_log_z = grad_outputs[0]
         (
             emit_t,
             end_s,
@@ -980,7 +1514,7 @@ class _CrfLogPartitionFn(torch.autograd.Function):
 
 
 class PartialLabelCrf(nn.Module):
-    """Exact fp32 partial-label linear-chain / duration-tied semi-Markov CRF with hard grammar masking."""
+    """Exact fp32 partial-label linear-chain / duration-tied semi-Markov CRF (13-state or 23-state)."""
 
     start_allowed: Tensor
     end_allowed: Tensor
@@ -1046,7 +1580,7 @@ class PartialLabelCrf(nn.Module):
         emit_exp, start_exp, end_exp, trans_exp, allowed_exp = self._expand_potentials(
             emit_t, allowed_t
         )
-        out: Tensor = _CrfLogPartitionFn.apply(
+        out = _CrfLogPartitionFn.apply(
             emit_exp,
             start_exp,
             end_exp,
@@ -1057,7 +1591,7 @@ class PartialLabelCrf(nn.Module):
             self.end_allowed_exp,
             self.trans_allowed_exp,
         )
-        return out
+        return cast(Tensor, out)
 
     def log_partition(self, emissions: Tensor, lengths: Tensor) -> Tensor:
         """Exact unconstrained log Z(x) in fp32 for emissions [B, T, S]."""
@@ -1109,10 +1643,7 @@ class PartialLabelCrf(nn.Module):
         *,
         temperature: float = 1.0,
     ) -> Tensor:
-        """Exact forward-only partial-label NLL = log Z_T(x) - log Z_{T,allowed}(x, M) in fp32.
-
-        Uniformly scales all CRF potentials (emissions, start, end, transitions) by 1 / T.
-        """
+        """Exact forward-only partial-label NLL = log Z_T(x) - log Z_{T,allowed}(x, M) in fp32."""
         t_val = _require_positive_temperature(temperature)
         inv_t = 1.0 / t_val
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
@@ -1151,7 +1682,7 @@ class PartialLabelCrf(nn.Module):
                     f"Unsatisfiable CRF path/mask detected for batch indices {bad}; "
                     "zero legal start-to-end paths exist"
                 )
-            return log_z_both[:batch_size] - log_z_both[batch_size:]
+            return cast(Tensor, log_z_both[:batch_size] - log_z_both[batch_size:])
 
     @torch.no_grad()
     def marginal_posteriors(
@@ -1161,10 +1692,7 @@ class PartialLabelCrf(nn.Module):
         *,
         temperature: float = 1.0,
     ) -> tuple[Tensor, Tensor]:
-        """Exact fp32 Forward-Backward collapsed marginal posteriors [B, T, 13] and log Z_T(x) [B].
-
-        Scales all CRF potentials uniformly by 1 / temperature so Viterbi argmax is invariant.
-        """
+        """Exact fp32 Forward-Backward collapsed base marginals [B, T, S] and log Z_T(x) [B]."""
         t_val = _require_positive_temperature(temperature)
         inv_t = 1.0 / t_val
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
@@ -1191,14 +1719,14 @@ class PartialLabelCrf(nn.Module):
             if not bool(end_any.all().item()):
                 raise ValueError("No legal end state reachable during Forward-Backward marginals")
             if self.min_tm_duration_aa == 1:
-                return post_exp, log_z
+                return cast(Tensor, post_exp), cast(Tensor, log_z)
             post_base = torch.zeros(
                 (post_exp.shape[0], post_exp.shape[1], self.num_states),
                 dtype=torch.float32,
                 device=emit_t.device,
             )
             post_base.index_add_(2, self.exp_to_base, post_exp)
-            return post_base, log_z
+            return post_base, cast(Tensor, log_z)
 
     @torch.no_grad()
     def class_posteriors(
@@ -1237,7 +1765,7 @@ class PartialLabelCrf(nn.Module):
 
     @torch.no_grad()
     def viterbi_decode(self, emissions: Tensor, lengths: Tensor) -> list[list[int]]:
-        """Exact legal-path Viterbi decoding in fp32; guaranteed zero illegal transitions."""
+        """Exact legal-path Viterbi decoding in fp32 (in grammar's native 13- or 23-state space)."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
             if emit_t.shape[0] == 0:
@@ -1257,14 +1785,13 @@ class PartialLabelCrf(nn.Module):
             if not bool(valid_end.all().item()):
                 raise ValueError("No legal end state reachable during Viterbi decode")
             bp_cpu = backpointers.cpu().numpy()
-            last_list = best_last.cpu().tolist()
-            lengths_list = lengths.cpu().tolist()
-            base_map = self.exp_to_base.cpu().tolist()
+            last_list = [int(v) for v in best_last.cpu().tolist()]
+            lengths_list = [int(v) for v in lengths.cpu().tolist()]
+            base_map = [int(v) for v in self.exp_to_base.cpu().tolist()]
 
             paths: list[list[int]] = []
-            for b in range(len(lengths_list)):
-                seq_len = int(lengths_list[b])
-                curr = int(last_list[b])
+            for b, seq_len in enumerate(lengths_list):
+                curr = last_list[b]
                 rev_path = [base_map[curr]]
                 for t in range(seq_len - 1, 0, -1):
                     curr = int(bp_cpu[t, b, curr])
@@ -1272,3 +1799,11 @@ class PartialLabelCrf(nn.Module):
                 rev_path.reverse()
                 paths.append(rev_path)
             return paths
+
+    @torch.no_grad()
+    def viterbi_decode_canon13(self, emissions: Tensor, lengths: Tensor) -> list[list[int]]:
+        """Decodes optimal legal paths and collapses 23-state latent paths onto canonical 13-state paths."""
+        raw_paths = self.viterbi_decode(emissions, lengths)
+        if not self.grammar.is_latent23:
+            return raw_paths
+        return [collapse_path_to_canon13(p, self.grammar) for p in raw_paths]

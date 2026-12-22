@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Strictly typed on-the-fly shallow-MSA, N-term masking, and construct-aware augmentations (INV-TOPO-V4-SHALLOW-MSA-AUG-5)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TypedDict
+
+import numpy as np
+import numpy.typing as npt
+
+from .constants import (
+    ALL_SORTING_MASK,
+    ALL_SORTING_PRESENCE_FLAGS,
+    ALPHA_LOOP_MASK,
+    ALPHA_TM_MASK,
+    BETA_OMP_MASK,
+    MSA_PROFILE_CHANNELS,
+    OMP_LOOP_MASK,
+    UNKNOWN_AA_U8,
+    ColFlags,
+    CrfState,
+    PresenceFlags,
+    TopoProteinClass,
+    neff_to_confidence,
+)
+
+_AA_CHARS = "ACDEFGHIKLMNPQRSTVWY"
+_AA_CHAR_TO_U8: dict[str, int] = {ch: idx for idx, ch in enumerate(_AA_CHARS)}
+_LOG2_20 = math.log2(20.0)
+
+# Canonical N-terminal purification tag library for mature cytosolic Globular chains.
+SYNTHETIC_NTERM_TAGS: tuple[str, ...] = (
+    "MGSSHHHHHHSSGLVPRGSHM",  # His6-thrombin (pET-15b / pET-28a)
+    "MGSSHHHHHHENLYFQG",  # His6-TEV
+    "MWSHPQFEKGS",  # Strep-tag II
+    "MHHHHHHGS",  # Minimal His6-GS
+)
+HIS6_TEV_TAG_SEQ = "MGSSHHHHHHENLYFQG"
+
+
+def encode_tag_aa_u8(seq: str) -> npt.NDArray[np.uint8]:
+    """Encodes an ASCII amino-acid tag string into canonical 0..=20 uint8 tokens."""
+    out = np.empty((len(seq),), dtype=np.uint8)
+    for i, ch in enumerate(seq):
+        out[i] = _AA_CHAR_TO_U8.get(ch.upper(), UNKNOWN_AA_U8)
+    return out
+
+
+class AugmentConfigDict(TypedDict):
+    """Typed JSON representation of AugmentConfig."""
+
+    p_shallow_msa: float
+    shallow_msa_depths: list[int]
+    p_nterm_msa_mask: float
+    nterm_msa_min: int
+    nterm_msa_max: int
+    p_mature_crop: float
+    mature_crop_min_len: int
+    p_synthetic_tag: float
+    p_benign_mut_jitter: float
+    benign_mut_rate_min: float
+    benign_mut_rate_max: float
+
+
+def _require_prob(name: str, val: float) -> None:
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"{name} must be finite and in [0.0, 1.0], got {val!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class AugmentConfig:
+    """Training-only shallow-MSA & construct-aware augmentation probabilities (0 inference cost)."""
+
+    p_shallow_msa: float = 0.0
+    shallow_msa_depths: tuple[int, ...] = (2, 3, 5)
+    p_nterm_msa_mask: float = 0.0
+    nterm_msa_min: int = 5
+    nterm_msa_max: int = 30
+    p_mature_crop: float = 0.0
+    mature_crop_min_len: int = 40
+    p_synthetic_tag: float = 0.0
+    p_benign_mut_jitter: float = 0.0
+    benign_mut_rate_min: float = 0.01
+    benign_mut_rate_max: float = 0.02
+
+    def __post_init__(self) -> None:
+        _require_prob("p_shallow_msa", self.p_shallow_msa)
+        _require_prob("p_nterm_msa_mask", self.p_nterm_msa_mask)
+        _require_prob("p_mature_crop", self.p_mature_crop)
+        _require_prob("p_synthetic_tag", self.p_synthetic_tag)
+        _require_prob("p_benign_mut_jitter", self.p_benign_mut_jitter)
+        if not self.shallow_msa_depths or any(d < 2 for d in self.shallow_msa_depths):
+            raise ValueError(
+                f"shallow_msa_depths must contain integers >= 2, got {self.shallow_msa_depths!r}"
+            )
+        if self.nterm_msa_min < 1 or self.nterm_msa_min > self.nterm_msa_max:
+            raise ValueError(
+                f"Invalid nterm_msa range [{self.nterm_msa_min}, {self.nterm_msa_max}]"
+            )
+        if self.mature_crop_min_len < 16:
+            raise ValueError(
+                f"mature_crop_min_len must be >= 16, got {self.mature_crop_min_len}"
+            )
+        if (
+            not math.isfinite(self.benign_mut_rate_min)
+            or not math.isfinite(self.benign_mut_rate_max)
+            or self.benign_mut_rate_min < 0.0
+            or self.benign_mut_rate_min > self.benign_mut_rate_max
+            or self.benign_mut_rate_max > 0.25
+        ):
+            raise ValueError(
+                f"Invalid benign_mut_rate range [{self.benign_mut_rate_min}, {self.benign_mut_rate_max}]"
+            )
+
+    @property
+    def any_enabled(self) -> bool:
+        return (
+            self.p_shallow_msa > 0.0
+            or self.p_nterm_msa_mask > 0.0
+            or self.p_mature_crop > 0.0
+            or self.p_synthetic_tag > 0.0
+            or self.p_benign_mut_jitter > 0.0
+        )
+
+    def to_dict(self) -> AugmentConfigDict:
+        return {
+            "p_shallow_msa": self.p_shallow_msa,
+            "shallow_msa_depths": list(self.shallow_msa_depths),
+            "p_nterm_msa_mask": self.p_nterm_msa_mask,
+            "nterm_msa_min": self.nterm_msa_min,
+            "nterm_msa_max": self.nterm_msa_max,
+            "p_mature_crop": self.p_mature_crop,
+            "mature_crop_min_len": self.mature_crop_min_len,
+            "p_synthetic_tag": self.p_synthetic_tag,
+            "p_benign_mut_jitter": self.p_benign_mut_jitter,
+            "benign_mut_rate_min": self.benign_mut_rate_min,
+            "benign_mut_rate_max": self.benign_mut_rate_max,
+        }
+
+
+DEFAULT_AUGMENT_CONFIG = AugmentConfig()
+V4_TRAIN_AUGMENT_CONFIG = AugmentConfig(
+    p_shallow_msa=0.35,
+    shallow_msa_depths=(2, 3, 5),
+    p_nterm_msa_mask=0.25,
+    nterm_msa_min=5,
+    nterm_msa_max=30,
+    p_mature_crop=0.15,
+    mature_crop_min_len=40,
+    p_synthetic_tag=0.15,
+    p_benign_mut_jitter=0.20,
+    benign_mut_rate_min=0.01,
+    benign_mut_rate_max=0.02,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RawProteinSample:
+    """Mutable-safe owned raw per-residue arrays operated on prior to derived feature/target computation."""
+
+    aa_u8: npt.NDArray[np.uint8]
+    label_mask_u16: npt.NDArray[np.uint16]
+    col_flags_u8: npt.NDArray[np.uint8]
+    msa_f32: npt.NDArray[np.float32]
+    s3d_f32: npt.NDArray[np.float32]
+    n_eff: float
+    cleavage_pos: int
+    presence_flags: int
+    primary_class: int
+
+
+def subsample_shallow_msa(
+    aa_u8: npt.NDArray[np.uint8],
+    msa_f32: npt.NDArray[np.float32],
+    has_msa_col: npt.NDArray[np.bool_],
+    n_depth: int,
+    rng: np.random.Generator,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Resamples a shallow MSA of depth N >= 2 using exact conditional multinomial sampling.
+
+    Matches pvault::service::pvtopo::summarize_pvtopo_flat_msa:
+    - Input msa_f32[t, :20] stores conditional non-gap AA probabilities (sum == 1 when non_gap > 0)
+      and msa_f32[t, 20] stores gap_frac g in [0, 1].
+    - Generative 21-outcome distribution for each of (N - 1) synthetic homologs:
+        P(GAP) = g,  P(AA = a) = (1 - g) * max(p_aa[a], 0) / sum_b max(p_aa[b], 0)
+      (falling back to P(GAP) = 1.0 when sum(p_aa) <= 0 or g >= 1.0).
+    - Anchors query residue aa_u8[t] once (aa_u8 < 20 as AA; aa_u8 == 20 unknown X as gap).
+    - Recomputes exact conditional 20-AA freqs, exact gap_frac = c_gap / N, exact normalized
+      Shannon entropy H_2 / log2(20) (with all-gap fallback gap_frac=1.0, norm_entropy=1.0),
+      and exact matching continuous N_eff confidence clamp(log2(1 + N) / 6.0, 0, 1).
+    """
+    if n_depth < 2:
+        raise ValueError(f"shallow MSA n_depth must be >= 2, got {n_depth}")
+    seq_len = int(aa_u8.shape[0])
+    out_msa = np.zeros((seq_len, MSA_PROFILE_CHANNELS), dtype=np.float32)
+    out_conf = np.zeros((seq_len,), dtype=np.float32)
+    if seq_len == 0:
+        return out_msa, out_conf
+
+    depth_conf = np.float32(neff_to_confidence(float(n_depth)))
+    n_homologs = n_depth - 1
+    inv_n = 1.0 / float(n_depth)
+
+    active_indices = np.flatnonzero(has_msa_col)
+    for idx_raw in active_indices:
+        t = int(idx_raw)
+        g = float(msa_f32[t, 20])
+        if not math.isfinite(g):
+            g = 0.0
+        g = min(max(g, 0.0), 1.0)
+
+        p_raw = np.maximum(msa_f32[t, :20].astype(np.float64, copy=False), 0.0)
+        p_raw = np.where(np.isfinite(p_raw), p_raw, 0.0)
+        p_sum = float(p_raw.sum())
+
+        probs_21 = np.zeros((21,), dtype=np.float64)
+        if p_sum > 0.0 and g < 1.0:
+            probs_21[:20] = (1.0 - g) * (p_raw / p_sum)
+            probs_21[20] = g
+        else:
+            probs_21[20] = 1.0
+
+        # Renormalize strictly to 1.0 for NumPy multinomial numerical safety.
+        total_p = float(probs_21.sum())
+        if total_p > 0.0:
+            probs_21 /= total_p
+        else:
+            probs_21[20] = 1.0
+
+        draws = rng.multinomial(n_homologs, probs_21)
+        q_aa = int(aa_u8[t])
+        if 0 <= q_aa < 20:
+            draws[q_aa] += 1
+        else:
+            draws[20] += 1
+
+        gap_count = int(draws[20])
+        non_gap = int(n_depth - gap_count)
+        gap_frac = float(gap_count) * inv_n
+        if non_gap > 0:
+            freqs = draws[:20].astype(np.float64) / float(non_gap)
+            nz = freqs > 0.0
+            ent_bits = -float(np.sum(freqs[nz] * np.log2(freqs[nz])))
+            norm_ent = min(max(ent_bits / _LOG2_20, 0.0), 1.0)
+            out_msa[t, :20] = freqs.astype(np.float32)
+            out_msa[t, 20] = np.float32(gap_frac)
+            out_msa[t, 21] = np.float32(norm_ent)
+        else:
+            # Exact all-gap fallback matching summarize_pvtopo_flat_msa.
+            out_msa[t, :20] = 0.0
+            out_msa[t, 20] = 1.0
+            out_msa[t, 21] = 1.0
+        out_conf[t] = depth_conf
+
+    return out_msa, out_conf
+
+
+def apply_nterm_msa_prefix_mask(
+    aa_u8: npt.NDArray[np.uint8],
+    msa_f32: npt.NDArray[np.float32],
+    msa_conf: npt.NDArray[np.float32],
+    rng: np.random.Generator,
+    *,
+    min_width: int = 5,
+    max_width: int = 30,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Masks or gap-inflates N-terminal MSA columns 0..U[min_width, max_width] in-place copy."""
+    seq_len = int(aa_u8.shape[0])
+    out_msa = msa_f32.copy()
+    out_conf = msa_conf.copy()
+    if seq_len <= min_width:
+        return out_msa, out_conf
+
+    hi = min(max_width, seq_len - 1)
+    lo = min(min_width, hi)
+    width = int(rng.integers(lo, hi + 1))
+
+    if bool(rng.random() < 0.5):
+        # Full N-terminal MSA drop (truncated alignment).
+        out_msa[:width, :] = 0.0
+        out_conf[:width] = 0.0
+    else:
+        # High-gap inflation simulating truncated orthologs (e.g. Q8IWF2 mouse ortholog).
+        high_gap = float(rng.uniform(0.85, 0.95))
+        low_conf = np.float32(neff_to_confidence(1.5))
+        for t in range(width):
+            if float(out_conf[t]) <= 0.0:
+                continue
+            q_aa = int(aa_u8[t])
+            out_msa[t, :20] = 0.0
+            if 0 <= q_aa < 20:
+                out_msa[t, q_aa] = 1.0
+                out_msa[t, 20] = np.float32(high_gap)
+                out_msa[t, 21] = 0.0
+            else:
+                out_msa[t, 20] = 1.0
+                out_msa[t, 21] = 1.0
+            out_conf[t] = min(out_conf[t], low_conf)
+    return out_msa, out_conf
+
+
+def apply_mature_core_crop(
+    sample: RawProteinSample,
+    rng: np.random.Generator,
+    *,
+    min_len: int = 40,
+    min_tm_duration_aa: int = 1,
+) -> RawProteinSample:
+    """Randomly crops mature core strictly past all sorting-signal residues while keeping TM spans intact.
+
+    Enforces start >= max(cleavage_pos, last_sorting_bit_idx + 1) so uncertain-cleavage (1..?)
+    sorting peptides and Anti-SP-marginalized prefixes are never sliced into and 0 ALL_SORTING_MASK
+    bits remain in the cropped fragment.
+    """
+    seq_len = int(sample.aa_u8.shape[0])
+    if seq_len < max(80, min_len):
+        return sample
+    if sample.primary_class not in (
+        int(TopoProteinClass.GLOBULAR),
+        int(TopoProteinClass.ALPHA_TM),
+    ):
+        return sample
+
+    masks = sample.label_mask_u16
+    sorting_positions = np.flatnonzero((masks & np.uint16(ALL_SORTING_MASK)) != 0)
+    last_sorting_end = int(sorting_positions[-1]) + 1 if sorting_positions.size > 0 else 0
+    min_start = max(sample.cleavage_pos, last_sorting_end)
+
+    if sample.primary_class == int(TopoProteinClass.GLOBULAR):
+        max_start = seq_len - min_len
+        if min_start > max_start:
+            return sample
+        # Cap crop start to avoid discarding > 60% of the mature chain.
+        hi_start = min(max_start, min_start + max(1, (seq_len - min_start) // 2))
+        start = int(rng.integers(min_start, hi_start + 1))
+        min_end = start + min_len
+        end = int(rng.integers(min_end, seq_len + 1))
+    else:
+        # AlphaTM: crop strictly within flanking pure-loop regions, keeping all TM spans + 5 aa collar intact.
+        strict_tm = ((masks & np.uint16(ALPHA_TM_MASK)) != 0) & (
+            (masks & np.uint16(ALPHA_LOOP_MASK)) == 0
+        )
+        tm_idx = np.flatnonzero(strict_tm)
+        if tm_idx.size == 0:
+            return sample
+        first_tm = int(tm_idx[0])
+        last_tm_end = int(tm_idx[-1]) + 1
+        # Verify intact TM span length bound before cropping.
+        if (last_tm_end - first_tm) < min_tm_duration_aa:
+            return sample
+        max_start = first_tm - 5
+        min_end = last_tm_end + 5
+        if min_start > max_start or min_end > seq_len or (seq_len - min_start) < min_len:
+            return sample
+        start = int(rng.integers(min_start, max_start + 1))
+        end_lo = max(min_end, start + min_len)
+        if end_lo > seq_len:
+            return sample
+        end = int(rng.integers(end_lo, seq_len + 1))
+
+    if start == 0 and end == seq_len:
+        return sample
+    cropped_masks = masks[start:end].copy()
+    if bool(np.any((cropped_masks & np.uint16(ALL_SORTING_MASK)) != 0)):
+        return sample
+
+    cleared_flags = sample.presence_flags & ~(
+        int(ALL_SORTING_PRESENCE_FLAGS)
+        | int(PresenceFlags.HAS_EXACT_CLEAVAGE)
+        | int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
+    )
+    return RawProteinSample(
+        aa_u8=sample.aa_u8[start:end].copy(),
+        label_mask_u16=cropped_masks,
+        col_flags_u8=sample.col_flags_u8[start:end].copy(),
+        msa_f32=sample.msa_f32[start:end].copy(),
+        s3d_f32=sample.s3d_f32[start:end].copy(),
+        n_eff=sample.n_eff,
+        cleavage_pos=0,
+        presence_flags=cleared_flags,
+        primary_class=sample.primary_class,
+    )
+
+
+def apply_synthetic_nterm_tag(
+    sample: RawProteinSample,
+    rng: np.random.Generator,
+    *,
+    tag_seq: str | None = None,
+) -> RawProteinSample:
+    """Prepends a synthetic N-terminal purification tag strictly onto mature cytosolic Globular chains.
+
+    Guarantees legal INSIDE -> INSIDE CRF transition and sets col_flags_u8 = 0 (HAS_MSA_COL=0,
+    HAS_3D_COL=0, state_3di=0) on the tag prefix so LUPI aux heads never supervise zero-filled tag coords.
+    """
+    if sample.primary_class != int(TopoProteinClass.GLOBULAR):
+        return sample
+    if sample.cleavage_pos > 0 or (sample.presence_flags & int(ALL_SORTING_PRESENCE_FLAGS)) != 0:
+        return sample
+    if sample.aa_u8.size == 0:
+        return sample
+    inside_bit = 1 << int(CrfState.INSIDE)
+    if (int(sample.label_mask_u16[0]) & inside_bit) == 0:
+        return sample
+
+    chosen = tag_seq if tag_seq is not None else SYNTHETIC_NTERM_TAGS[int(rng.integers(0, len(SYNTHETIC_NTERM_TAGS)))]
+    tag_aa = encode_tag_aa_u8(chosen)
+    t_len = int(tag_aa.size)
+    if t_len == 0:
+        return sample
+
+    tag_masks = np.full((t_len,), inside_bit, dtype=np.uint16)
+    tag_flags = np.zeros((t_len,), dtype=np.uint8)
+    tag_msa = np.zeros((t_len, sample.msa_f32.shape[1]), dtype=np.float32)
+    tag_s3d = np.zeros((t_len, sample.s3d_f32.shape[1]), dtype=np.float32)
+
+    return RawProteinSample(
+        aa_u8=np.concatenate([tag_aa, sample.aa_u8]),
+        label_mask_u16=np.concatenate([tag_masks, sample.label_mask_u16]),
+        col_flags_u8=np.concatenate([tag_flags, sample.col_flags_u8]),
+        msa_f32=np.concatenate([tag_msa, sample.msa_f32], axis=0),
+        s3d_f32=np.concatenate([tag_s3d, sample.s3d_f32], axis=0),
+        n_eff=sample.n_eff,
+        cleavage_pos=0,
+        presence_flags=sample.presence_flags,
+        primary_class=sample.primary_class,
+    )
+
+
+def _compute_protected_mutation_mask(sample: RawProteinSample) -> npt.NDArray[np.bool_]:
+    """Marks residues protected from benign point-mutation jitter (cleavage ±5, TM/OMP boundary ±2, sorting prefix)."""
+    seq_len = int(sample.aa_u8.shape[0])
+    protected = np.zeros((seq_len,), dtype=np.bool_)
+    if seq_len == 0:
+        return protected
+
+    # Protect initiator Met at position 0.
+    protected[0] = True
+
+    # Protect cleavage site ±5 aa (and N-terminal 0..5 if any sorting bits exist).
+    masks = sample.label_mask_u16
+    if sample.cleavage_pos > 0:
+        cs0 = sample.cleavage_pos - 1
+        lo = max(0, cs0 - 5)
+        hi = min(seq_len, cs0 + 6)
+        protected[lo:hi] = True
+    if bool(np.any((masks & np.uint16(ALL_SORTING_MASK)) != 0)):
+        protected[: min(seq_len, 5)] = True
+        # Protect putative lipobox (+1 Cys) / Tat (RR) regions inside sorting prefix.
+        sort_idx = np.flatnonzero((masks & np.uint16(ALL_SORTING_MASK)) != 0)
+        if sort_idx.size > 0:
+            s_end = min(seq_len, int(sort_idx[-1]) + 6)
+            if (sample.presence_flags & int(PresenceFlags.HAS_SEC_SPII | PresenceFlags.HAS_TAT)) != 0:
+                protected[:s_end] = True
+
+    # Protect TM and BetaOMP boundary residues (±2 aa around any strict TM/OMP boundary).
+    for tm_mask, loop_mask in ((ALPHA_TM_MASK, ALPHA_LOOP_MASK), (BETA_OMP_MASK, OMP_LOOP_MASK)):
+        strict_tm = ((masks & np.uint16(tm_mask)) != 0) & (
+            (masks & np.uint16(loop_mask)) == 0
+        )
+        if not bool(np.any(strict_tm)):
+            continue
+        padded = np.zeros((seq_len + 2,), dtype=np.bool_)
+        padded[1:-1] = strict_tm
+        boundaries = np.flatnonzero(padded[1:] != padded[:-1])
+        for b_pos in boundaries:
+            bi = int(b_pos)
+            lo = max(0, bi - 2)
+            hi = min(seq_len, bi + 3)
+            protected[lo:hi] = True
+
+    return protected
+
+
+def apply_benign_mutation_jitter(
+    sample: RawProteinSample,
+    rng: np.random.Generator,
+    *,
+    rate_min: float = 0.01,
+    rate_max: float = 0.02,
+) -> RawProteinSample:
+    """Applies 1-2% canonical AA substitution jitter strictly away from cleavage (±5) and TM boundaries (±2)."""
+    seq_len = int(sample.aa_u8.shape[0])
+    if seq_len < 10:
+        return sample
+    protected = _compute_protected_mutation_mask(sample)
+    eligible = np.flatnonzero(~protected)
+    if eligible.size == 0:
+        return sample
+
+    rate = float(rng.uniform(rate_min, rate_max))
+    n_mut = round(rate * float(eligible.size))
+    if n_mut <= 0:
+        return sample
+    n_mut = min(n_mut, int(eligible.size))
+
+    aa_out = sample.aa_u8.copy()
+    chosen_pos = rng.choice(eligible, size=n_mut, replace=False)
+    for pos_raw in chosen_pos:
+        pos = int(pos_raw)
+        orig = int(aa_out[pos])
+        if orig < 20:
+            # Draw uniformly from the 19 alternative canonical AAs.
+            step = int(rng.integers(1, 20))
+            aa_out[pos] = (orig + step) % 20
+        else:
+            aa_out[pos] = int(rng.integers(0, 20))
+
+    return RawProteinSample(
+        aa_u8=aa_out,
+        label_mask_u16=sample.label_mask_u16,
+        col_flags_u8=sample.col_flags_u8,
+        msa_f32=sample.msa_f32,
+        s3d_f32=sample.s3d_f32,
+        n_eff=sample.n_eff,
+        cleavage_pos=sample.cleavage_pos,
+        presence_flags=sample.presence_flags,
+        primary_class=sample.primary_class,
+    )
+
+
+def apply_construct_augmentations(
+    sample: RawProteinSample,
+    cfg: AugmentConfig,
+    rng: np.random.Generator,
+    *,
+    min_tm_duration_aa: int = 1,
+) -> RawProteinSample:
+    """Applies construct-level augmentations strictly BEFORE derived feature/target/mask construction."""
+    cur = sample
+    if cfg.p_mature_crop > 0.0 and bool(rng.random() < cfg.p_mature_crop):
+        cur = apply_mature_core_crop(
+            cur,
+            rng,
+            min_len=cfg.mature_crop_min_len,
+            min_tm_duration_aa=min_tm_duration_aa,
+        )
+    if cfg.p_synthetic_tag > 0.0 and bool(rng.random() < cfg.p_synthetic_tag):
+        cur = apply_synthetic_nterm_tag(cur, rng)
+    if cfg.p_benign_mut_jitter > 0.0 and bool(rng.random() < cfg.p_benign_mut_jitter):
+        cur = apply_benign_mutation_jitter(
+            cur,
+            rng,
+            rate_min=cfg.benign_mut_rate_min,
+            rate_max=cfg.benign_mut_rate_max,
+        )
+    return cur
+
+
+def apply_msa_augmentations(
+    aa_u8: npt.NDArray[np.uint8],
+    msa_f32: npt.NDArray[np.float32],
+    col_flags_u8: npt.NDArray[np.uint8],
+    n_eff: float,
+    cfg: AugmentConfig,
+    rng: np.random.Generator,
+    *,
+    use_continuous_neff: bool = True,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Constructs active MSA features and per-residue N_eff confidence with optional shallow/N-term augmentations."""
+    has_msa_bool = (col_flags_u8 & int(ColFlags.HAS_MSA_COL)) != 0
+    if cfg.p_shallow_msa > 0.0 and bool(np.any(has_msa_bool)) and bool(rng.random() < cfg.p_shallow_msa):
+        depth_idx = int(rng.integers(0, len(cfg.shallow_msa_depths)))
+        n_depth = cfg.shallow_msa_depths[depth_idx]
+        msa_out, conf_out = subsample_shallow_msa(aa_u8, msa_f32, has_msa_bool, n_depth, rng)
+        if not use_continuous_neff:
+            conf_out = (conf_out > 0.0).astype(np.float32)
+    else:
+        has_msa_f = has_msa_bool.astype(np.float32)
+        msa_out = (msa_f32 * has_msa_f[:, None]).astype(np.float32, copy=False)
+        base_conf = np.float32(neff_to_confidence(n_eff)) if use_continuous_neff else np.float32(1.0)
+        conf_out = has_msa_f * base_conf
+
+    if cfg.p_nterm_msa_mask > 0.0 and bool(np.any(has_msa_bool)) and bool(rng.random() < cfg.p_nterm_msa_mask):
+        msa_out, conf_out = apply_nterm_msa_prefix_mask(
+            aa_u8,
+            msa_out,
+            conf_out,
+            rng,
+            min_width=cfg.nterm_msa_min,
+            max_width=cfg.nterm_msa_max,
+        )
+        if not use_continuous_neff:
+            conf_out = (conf_out > 0.0).astype(np.float32)
+
+    return msa_out, conf_out
