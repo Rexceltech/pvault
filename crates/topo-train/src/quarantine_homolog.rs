@@ -1,9 +1,16 @@
-//! Axis-5 Local-Alignment Homology Quarantine Index (`INV-TOPO-ZERO-LEAKAGE-1`).
+//! Axis-5 Non-SEG Leak-Proof Local-Alignment Homology Quarantine & Pairwise CV SW Engine
+//! (`INV-TOPO-ZERO-LEAKAGE-1`, `INV-TOPO-V4-NONSEG-QUARANTINE-3`, `INV-TOPO-V4-PAIRWISE-CV-2`).
 //!
-//! Flat 1D CSR multi-seed inverted index + ungapped BLOSUM62 X-drop pre-gate + hoisted SIMD
-//! Pass-1 local Smith–Waterman (`-11/-1` Gotoh BLOSUM62) verification rejecting any training
-//! candidate sharing `>= 30%` local sequence identity over `>= 40 aa` OR `>= 30%` over the
-//! N-terminal `70 aa` (`SP`/`TM1`) with any quarantined oracle sequence.
+//! Provides:
+//! 1. Flat 1D CSR multi-seed inverted index with unbounded bucket traversal (zero bucket cap,
+//!    zero shortlist cap), non-SEG ungapped BLOSUM62 X-drop pre-gate, and hoisted SIMD Pass-1
+//!    local Smith–Waterman (`BLOSUM62 -11/-1`, `CompositionBiasMode::Disabled`,
+//!    `TargetCompBiasMode::Disabled`, zero multidomain coverage loophole).
+//! 2. Exact exhaustive hoisted SIMD Pass-1 SW verification (`find_oracle_match_exhaustive`)
+//!    over all indexed oracle sequences with 21-letter `aa_u8` alphabet parity, eliminating
+//!    seed-miss and `B/Z/J/U/O -> X` commit-abort traps.
+//! 3. Shared canonical symmetric [`HoistedPairwiseQuery`] used by `folds.rs` for exact pairwise
+//!    `<30%`-ID SW connected-component fold partitioning and cross-fold leakage verification.
 
 use anyhow::{Result, ensure};
 use pvault_core::blosum::BLOSUM62_SCORES;
@@ -12,33 +19,23 @@ use pvault_core::search::align_dp::seq_dp::{
 };
 use pvault_core::search::align_dp::{AlignerScratch, LocalSwPass1Profile, StripedLocalSwPssmI16};
 use pvault_core::search::stats::{
-    CompositionBiasMode, ScoringMode, TargetCompBiasMode, compute_local_composition_bias,
-    min_raw_score_for_e_value_with_num_seqs,
+    CompositionBiasMode, ScoringMode, TargetCompBiasMode, min_raw_score_for_e_value_with_num_seqs,
 };
 use pvault_core::simd::StripedLocalSwProfileI32;
 use pvault_core::types::Residue;
 
 const FULL_MIN_ALN_LEN: u32 = 40;
 const FULL_MIN_PCT_ID: usize = 30;
-/// Minimum shorter-chain coverage (`50%`, matching `MMseqs2` `--cov-mode 1 -c 0.50`) required for a
-/// local alignment to qualify as full-chain homology (alternatively, `matches_1d >= 30% * min(L_q, L_t)`
-/// satisfies `GraphPart` global shorter-chain `>= 30%` identity directly). Prevents a tiny 40-aa
-/// ubiquitous motif/domain inside a 1,000-aa multi-domain protein from dropping unrelated families.
-const FULL_MIN_SHORTER_COV_PCT: usize = 50;
 const NTERM_WINDOW_AA: usize = 70;
 const NTERM_MIN_ALN_LEN: u32 = 15;
 const NTERM_MIN_PCT_ID: usize = 30;
 /// Standard `MMseqs2` / BLASTP / `GraphPart` homology-partitioning E-value ceiling (`E <= 1e-3`).
-/// Scales automatically with the indexed oracle database size (`N_db`) via Karlin–Altschul
-/// statistics so random multi-million-residue compositional collisions cannot drop unrelated
-/// training proteins while preserving full sensitivity to true `>= 30%`-ID homologs.
 const AXIS5_MAX_EVALUE: f64 = 1.0e-3;
 
 const EXACT_4MER_BUCKETS: usize = 20 * 20 * 20 * 20; // 160,000
 const MURPHY10_6MER_BUCKETS: usize = 1_000_000; // 10^6
 const EXACT_3MER_BUCKETS: usize = 20 * 20 * 20; // 8,000
 
-const MAX_SEED_BUCKET_POSTINGS: usize = 4_096;
 const FULL_DIAG_BAND_AA: i32 = 24;
 const FULL_EXACT4_MIN_SEP_AA: u32 = 4;
 const FULL_MURPHY6_MIN_SEP_AA: u32 = 4;
@@ -54,10 +51,6 @@ const UNGAPPED_SCORE_NTERM_MULTI: i32 = 18;
 const SW_PASS1_MIN_SCORE: i32 = 20;
 const SW_GAP_OPEN: i32 = 11;
 const SW_GAP_EXTEND: i32 = 1;
-/// Maximum top-ranked ungapped shortlist targets verified with exact Smith–Waterman per query
-/// after sorting descending by composition-biased ungapped score (empirical true hits rank <= 17).
-const MAX_FULL_SW_VERIFY: usize = 256;
-const MAX_NTERM_SW_VERIFY: usize = 128;
 
 const SHAPE_4_EXACT: [[usize; 4]; 4] = [
     [0, 1, 2, 3], // 1111 (contiguous)
@@ -78,9 +71,33 @@ const SHAPE_3_NTERM: [[usize; 3]; 4] = [
     [0, 3, 6], // 1001001
 ];
 
+/// Returns `true` iff `seq` contains any extended/non-canonical residue (`idx >= 20`, e.g. `B/Z/J/U/O/X`).
+#[inline]
+#[must_use]
+pub fn has_extended_residues(seq: &[Residue]) -> bool {
+    seq.iter().any(|r| r.as_usize() >= 20 && *r != Residue::X)
+}
+
+/// Canonicalizes `seq` into the exact 21-letter `aa_u8` alphabet (`0..20` canonical, `>= 20 -> X`),
+/// guaranteeing byte-exact SW parity with staged `PVTSHD` shards (`INV-TOPO-V4-NONSEG-QUARANTINE-3`).
+pub fn canonicalize_aa21_into(seq: &[Residue], out: &mut Vec<Residue>) {
+    out.clear();
+    out.reserve(seq.len());
+    for &r in seq {
+        out.push(if r.as_usize() < 20 { r } else { Residue::X });
+    }
+}
+
+/// Owned variant of [`canonicalize_aa21_into`].
+#[must_use]
+pub fn canonicalize_aa21(seq: &[Residue]) -> Vec<Residue> {
+    let mut out = Vec::with_capacity(seq.len());
+    canonicalize_aa21_into(seq, &mut out);
+    out
+}
+
 /// Canonical 10-letter reduced amino-acid alphabet (Murphy, Wallqvist & Levy 2000):
 /// `{L,V,I,M}, {C}, {A}, {G}, {S,T}, {P}, {F,Y,W}, {E,D,N,Q}, {K,R}, {H}`.
-/// Keeps `A`, `G`, `P`, `C`, `H` strictly distinct from aliphatic `{L,V,I,M}`.
 #[inline]
 const fn murphy10_code(res: Residue) -> Option<usize> {
     match res {
@@ -205,7 +222,6 @@ fn exact_4mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 4]) -> Option<u
         canonical_aa20(seq[pos + shape[2]])?,
         canonical_aa20(seq[pos + shape[3]])?,
     );
-    // Exclude 1-AA homopolymers (e.g., LLLL, AAAA, GGGG) to prevent poly-Leu SP/TM bucket collapse.
     if a == b && b == c && c == d {
         return None;
     }
@@ -238,7 +254,6 @@ fn murphy10_6mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 6]) -> Optio
         murphy10_code(seq[pos + shape[4]])?,
         murphy10_code(seq[pos + shape[5]])?,
     );
-    // Exclude 1-class reduced-alphabet homopolymers ({L,V,I,M}^6, {E,D,N,Q}^6, etc.).
     if c0 == c1 && c1 == c2 && c2 == c3 && c3 == c4 && c4 == c5 {
         return None;
     }
@@ -268,7 +283,6 @@ fn exact_3mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 3]) -> Option<u
         canonical_aa20(seq[pos + shape[1]])?,
         canonical_aa20(seq[pos + shape[2]])?,
     );
-    // Exclude 1-AA homopolymers (e.g., LLL, AAA) from 3-mer N-term seeding.
     if a == b && b == c {
         return None;
     }
@@ -288,23 +302,20 @@ fn visit_exact_3mers(seq: &[Residue], shape: [usize; 3], emit: &mut dyn FnMut(us
     }
 }
 
-/// Fast $O(\text{window})$ ungapped BLOSUM62 X-drop diagonal extension around `(q_pos, t_pos)`
-/// incorporating query-side `LocalSlidingWindow20` composition bias (`comp_bias`) so low-complexity
-/// and generic hydrophobic TM stretches do not flood the Smith–Waterman shortlist.
+/// Fast $O(\text{window})$ non-SEG ungapped BLOSUM62 X-drop diagonal extension around `(q_pos, t_pos)`
+/// (`INV-TOPO-V4-NONSEG-QUARANTINE-3`: zero `SEG-20` or composition-bias suppression).
 /// Returns `(best_blosum62_score, exact_matches_in_best_segment, best_segment_len)`.
 #[inline]
 fn ungapped_blosum62_xdrop(
     q: &[Residue],
     t: &[Residue],
-    comp_bias: &[i8],
     q_pos: usize,
     t_pos: usize,
 ) -> (i32, u32, u32) {
     if q_pos >= q.len() || t_pos >= t.len() {
         return (0, 0, 0);
     }
-    let seed_s = i32::from(BLOSUM62_SCORES[q[q_pos].as_usize()][t[t_pos].as_usize()])
-        + i32::from(comp_bias.get(q_pos).copied().unwrap_or(0));
+    let seed_s = i32::from(BLOSUM62_SCORES[q[q_pos].as_usize()][t[t_pos].as_usize()]);
     let seed_m = u32::from(q[q_pos] == t[t_pos]);
 
     // Extend right
@@ -317,11 +328,9 @@ fn ungapped_blosum62_xdrop(
     let mut best_r_m = 0u32;
     let mut best_r_len = 0u32;
     for step in 1..=max_r {
-        let qi = q_pos + step;
-        let qa = q[qi];
+        let qa = q[q_pos + step];
         let ta = t[t_pos + step];
-        cur_r += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()])
-            + i32::from(comp_bias.get(qi).copied().unwrap_or(0));
+        cur_r += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
         cur_r_m += u32::from(qa == ta);
         if cur_r > best_r {
             best_r = cur_r;
@@ -340,11 +349,9 @@ fn ungapped_blosum62_xdrop(
     let mut best_l_m = 0u32;
     let mut best_l_len = 0u32;
     for step in 1..=max_l {
-        let qi = q_pos - step;
-        let qa = q[qi];
+        let qa = q[q_pos - step];
         let ta = t[t_pos - step];
-        cur_l += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()])
-            + i32::from(comp_bias.get(qi).copied().unwrap_or(0));
+        cur_l += i32::from(BLOSUM62_SCORES[qa.as_usize()][ta.as_usize()]);
         cur_l_m += u32::from(qa == ta);
         if cur_l > best_l {
             best_l = cur_l;
@@ -380,8 +387,6 @@ struct DiagTracker {
 }
 
 impl DiagTracker {
-    /// Records `(diag, q_pos)` in a fixed 2-slot ring for the active `epoch` and returns `true`
-    /// iff a previous hit on a band-compatible diagonal occurred at `>= min_sep` query separation.
     #[inline]
     fn record_hit(
         &mut self,
@@ -440,7 +445,7 @@ pub struct LocalHomologScratch {
     gen_counter: u32,
     shortlist_full: Vec<(i32, u32)>,
     shortlist_nterm: Vec<(i32, u32)>,
-    comp_bias: Vec<i8>,
+    aa21_buf: Vec<Residue>,
     aligner: AlignerScratch,
     /// Diagnostic counter of seed postings inspected during the most recent query.
     pub last_postings_visited: usize,
@@ -487,12 +492,12 @@ enum HoistedPass1Profile {
 }
 
 impl HoistedPass1Profile {
-    fn build(query: &[Residue], comp_bias: &[i8]) -> Self {
-        if let Some(p16) = StripedLocalSwPssmI16::try_new_uniform_blosum62(query, comp_bias) {
+    fn build_nonseg(query: &[Residue]) -> Self {
+        if let Some(p16) = StripedLocalSwPssmI16::try_new_uniform_blosum62(query, &[]) {
             Self::I16(p16)
         } else if let Some(p32) = StripedLocalSwProfileI32::try_new_uniform_blosum62(
             query,
-            comp_bias,
+            &[],
             SW_GAP_OPEN,
             SW_GAP_EXTEND,
         ) {
@@ -509,14 +514,224 @@ impl HoistedPass1Profile {
             Self::None => None,
         }
     }
+
+    /// Direct stack-only AVX2/NEON/SIMD128 Pass-1 score floor check for `I16` profiles
+    /// (zero wrapper overhead on the `>99.9%` of non-homologous pairs; returns `true` on `i16`
+    /// saturation or `I32`/`None` so exact fallback DP always runs).
+    #[inline]
+    fn passes_score_floor(&self, target: &[Residue], min_score: i32) -> bool {
+        match self {
+            Self::I16(p) => p.score_target(target).is_none_or(|s| s >= min_score),
+            Self::I32(_) | Self::None => true,
+        }
+    }
 }
 
-/// Flat 1D CSR multi-seed inverted index + exact local SW verifier over all quarantined oracle
-/// sequences (`INV-TOPO-ZERO-LEAKAGE-1`).
+#[inline]
+fn build_nonseg_sw_spec(
+    min_score: i32,
+    pass1_profile: Option<LocalSwPass1Profile<'_>>,
+) -> SeqLocalCentroidSpec<'_> {
+    SeqLocalCentroidSpec {
+        opts: SeqAlignmentOptions {
+            min_pct_id: 30,
+            min_score,
+            comp_bias: CompositionBiasMode::Disabled,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+            precomputed_comp_bias: None,
+        },
+        pass1_profile,
+        target_comp_bias: TargetCompBiasMode::Disabled,
+    }
+}
+
+/// Computes the canonical Karlin–Altschul `E <= 1e-3` raw BLOSUM62 `-11/-1` score floor for a
+/// full-chain query of length `query_len` against a database of `(db_residues, num_seqs)`.
+#[inline]
+#[must_use]
+pub fn full_chain_min_sw_score(query_len: usize, db_residues: u64, num_seqs: u64) -> i32 {
+    let q_len_u16 = u16::try_from(query_len).unwrap_or(u16::MAX);
+    SW_PASS1_MIN_SCORE.max(min_raw_score_for_e_value_with_num_seqs(
+        q_len_u16,
+        q_len_u16,
+        db_residues.max(1),
+        num_seqs.max(1),
+        AXIS5_MAX_EVALUE,
+    ))
+}
+
+/// Computes the canonical Karlin–Altschul `E <= 1e-3` raw BLOSUM62 `-11/-1` score floor for an
+/// N-terminal `<= 70 aa` query of length `nterm_len` against `(total_nterm_residues, num_seqs)`.
+#[inline]
+#[must_use]
+pub fn nterm_min_sw_score(nterm_len: usize, total_nterm_residues: u64, num_seqs: u64) -> i32 {
+    let q_len_u16 = u16::try_from(nterm_len).unwrap_or(u16::MAX);
+    SW_PASS1_MIN_SCORE.max(min_raw_score_for_e_value_with_num_seqs(
+        q_len_u16,
+        q_len_u16,
+        total_nterm_residues.max(1),
+        num_seqs.max(1),
+        AXIS5_MAX_EVALUE,
+    ))
+}
+
+/// Evaluates the exact non-SEG full-chain local SW predicate (`aln_len >= 40`, `pct_id >= 30%`,
+/// `score >= min_score`; zero `FULL_MIN_SHORTER_COV_PCT` multidomain loophole).
+#[inline]
+fn eval_full_chain_sw(
+    query: &[Residue],
+    target: &[Residue],
+    spec: SeqLocalCentroidSpec<'_>,
+    aligner: &mut AlignerScratch,
+) -> Option<(i32, u32, u16)> {
+    let hit = align_query_local_sw_centroid(query, target, spec, aligner)?;
+    let aln = hit.alignment?;
+    let aln_len = aln.aln_len.get();
+    let matches = usize::from(aln.matches_1d);
+    if aln_len >= FULL_MIN_ALN_LEN && matches * 100 >= FULL_MIN_PCT_ID * (aln_len as usize) {
+        Some((hit.score, aln_len, aln.matches_1d))
+    } else {
+        None
+    }
+}
+
+/// Evaluates the exact non-SEG N-terminal `70 aa` local SW predicate (`aln_len >= 15`,
+/// `pct_id >= 30%` over both aligned length and shorter N-term prefix, `score >= min_score`).
+#[inline]
+fn eval_nterm_sw(
+    q_n: &[Residue],
+    t_n: &[Residue],
+    spec: SeqLocalCentroidSpec<'_>,
+    aligner: &mut AlignerScratch,
+) -> Option<(i32, u32, u16)> {
+    let min_n = q_n.len().min(t_n.len());
+    if min_n < NTERM_MIN_ALN_LEN as usize {
+        return None;
+    }
+    let hit = align_query_local_sw_centroid(q_n, t_n, spec, aligner)?;
+    let aln = hit.alignment?;
+    let aln_len = aln.aln_len.get();
+    let matches = usize::from(aln.matches_1d);
+    if aln_len >= NTERM_MIN_ALN_LEN
+        && matches * 100 >= NTERM_MIN_PCT_ID * (aln_len as usize)
+        && matches * 100 >= NTERM_MIN_PCT_ID * min_n
+    {
+        Some((hit.score, aln_len, aln.matches_1d))
+    } else {
+        None
+    }
+}
+
+/// Database statistics feeding canonical symmetric Karlin–Altschul `E <= 1e-3` pairwise CV checks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PairwiseSwDbStats {
+    pub total_residues: u64,
+    pub total_nterm_residues: u64,
+    pub num_seqs: u64,
+}
+
+impl PairwiseSwDbStats {
+    /// Computes aggregate database sizes across a slice of sequences.
+    #[must_use]
+    pub fn from_sequences(seqs: &[&[Residue]]) -> Self {
+        let mut total_residues = 0u64;
+        let mut total_nterm_residues = 0u64;
+        for s in seqs {
+            total_residues = total_residues.saturating_add(s.len() as u64);
+            total_nterm_residues =
+                total_nterm_residues.saturating_add(s.len().min(NTERM_WINDOW_AA) as u64);
+        }
+        Self {
+            total_residues: total_residues.max(1),
+            total_nterm_residues: total_nterm_residues.max(1),
+            num_seqs: (seqs.len() as u64).max(1),
+        }
+    }
+}
+
+/// Hoisted non-SEG SIMD Pass-1 query profile for exact symmetric pairwise CV SW comparisons
+/// (`INV-TOPO-V4-PAIRWISE-CV-2`). Built once per canonically ordered shorter query `i` and
+/// evaluated across all targets `j > i` (`L_i <= L_j`).
+pub struct HoistedPairwiseQuery<'a> {
+    query: &'a [Residue],
+    q_n: &'a [Residue],
+    full_min_score: i32,
+    nterm_min_score: i32,
+    full_profile: HoistedPass1Profile,
+    nterm_profile: HoistedPass1Profile,
+}
+
+impl<'a> HoistedPairwiseQuery<'a> {
+    /// Builds hoisted full-chain and N-terminal `70 aa` SIMD Pass-1 profiles for `query`.
+    #[must_use]
+    pub fn new(query: &'a [Residue], stats: PairwiseSwDbStats) -> Self {
+        let q_n = &query[..query.len().min(NTERM_WINDOW_AA)];
+        let full_min_score =
+            full_chain_min_sw_score(query.len(), stats.total_residues, stats.num_seqs);
+        let nterm_min_score =
+            nterm_min_sw_score(q_n.len(), stats.total_nterm_residues, stats.num_seqs);
+        let full_profile = if query.len() >= FULL_MIN_ALN_LEN as usize {
+            HoistedPass1Profile::build_nonseg(query)
+        } else {
+            HoistedPass1Profile::None
+        };
+        let nterm_profile = if q_n.len() >= NTERM_MIN_ALN_LEN as usize {
+            HoistedPass1Profile::build_nonseg(q_n)
+        } else {
+            HoistedPass1Profile::None
+        };
+        Self {
+            query,
+            q_n,
+            full_min_score,
+            nterm_min_score,
+            full_profile,
+            nterm_profile,
+        }
+    }
+
+    /// Returns `true` iff `self.query` and `target` (`target.len() >= self.query.len()`) satisfy
+    /// the exact non-SEG `>= 30%`-ID (`>= 40 aa` full-chain OR N-term `70 aa`, `E <= 1e-3`) match
+    /// predicate.
+    #[must_use]
+    pub fn matches_target(&self, target: &[Residue], aligner: &mut AlignerScratch) -> bool {
+        if self.q_n.len() >= NTERM_MIN_ALN_LEN as usize {
+            let t_n = &target[..target.len().min(NTERM_WINDOW_AA)];
+            if t_n.len() >= NTERM_MIN_ALN_LEN as usize
+                && self
+                    .nterm_profile
+                    .passes_score_floor(t_n, self.nterm_min_score)
+            {
+                let spec = build_nonseg_sw_spec(self.nterm_min_score, self.nterm_profile.as_ref());
+                if eval_nterm_sw(self.q_n, t_n, spec, aligner).is_some() {
+                    return true;
+                }
+            }
+        }
+        if self.query.len() >= FULL_MIN_ALN_LEN as usize
+            && target.len() >= FULL_MIN_ALN_LEN as usize
+            && self
+                .full_profile
+                .passes_score_floor(target, self.full_min_score)
+        {
+            let spec = build_nonseg_sw_spec(self.full_min_score, self.full_profile.as_ref());
+            if eval_full_chain_sw(self.query, target, spec, aligner).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Flat 1D CSR multi-seed inverted index + exact non-SEG local SW verifier over all quarantined
+/// oracle sequences (`INV-TOPO-ZERO-LEAKAGE-1`, `INV-TOPO-V4-NONSEG-QUARANTINE-3`).
 #[derive(Clone, Debug, Default)]
 pub struct LocalHomologIndex {
     seq_offsets: Vec<u32>,
     seq_residues: Vec<Residue>,
+    nterm_offsets: Vec<u32>,
+    nterm_residues: Vec<Residue>,
     total_nterm_residues: u64,
     exact_4mer: [SeedCsrTable; 4],
     murphy10_6mer: [SeedCsrTable; 2],
@@ -588,15 +803,23 @@ impl LocalHomologIndex {
         }
 
         let mut total_nterm_residues = 0u64;
+        let mut nterm_offsets = Vec::with_capacity(num_oracles + 1);
+        nterm_offsets.push(0u32);
+        let mut nterm_residues = Vec::with_capacity(num_oracles.saturating_mul(NTERM_WINDOW_AA));
         for o_idx in 0..num_oracles {
-            let len = (seq_offsets[o_idx + 1] - seq_offsets[o_idx]) as usize;
-            total_nterm_residues =
-                total_nterm_residues.saturating_add(len.min(NTERM_WINDOW_AA) as u64);
+            let s = seq_offsets[o_idx] as usize;
+            let e = seq_offsets[o_idx + 1] as usize;
+            let n_len = (e - s).min(NTERM_WINDOW_AA);
+            nterm_residues.extend_from_slice(&seq_residues[s..(s + n_len)]);
+            nterm_offsets.push(u32::try_from(nterm_residues.len()).unwrap_or(u32::MAX));
+            total_nterm_residues = total_nterm_residues.saturating_add(n_len as u64);
         }
 
         Ok(Self {
             seq_offsets,
             seq_residues,
+            nterm_offsets,
+            nterm_residues,
             total_nterm_residues,
             exact_4mer,
             murphy10_6mer,
@@ -619,41 +842,59 @@ impl LocalHomologIndex {
     }
 
     #[inline]
+    fn oracle_nterm_seq(&self, oracle_idx: usize) -> &[Residue] {
+        let s = self.nterm_offsets[oracle_idx] as usize;
+        let e = self.nterm_offsets[oracle_idx + 1] as usize;
+        &self.nterm_residues[s..e]
+    }
+
+    #[inline]
     fn full_chain_min_sw_score(&self, query_len: usize) -> i32 {
-        let q_len_u16 = u16::try_from(query_len).unwrap_or(u16::MAX);
-        SW_PASS1_MIN_SCORE.max(min_raw_score_for_e_value_with_num_seqs(
-            q_len_u16,
-            q_len_u16,
+        full_chain_min_sw_score(
+            query_len,
             self.seq_residues.len() as u64,
             self.num_oracles() as u64,
-            AXIS5_MAX_EVALUE,
-        ))
+        )
     }
 
     #[inline]
     fn nterm_min_sw_score(&self, nterm_len: usize) -> i32 {
-        let q_len_u16 = u16::try_from(nterm_len).unwrap_or(u16::MAX);
-        SW_PASS1_MIN_SCORE.max(min_raw_score_for_e_value_with_num_seqs(
-            q_len_u16,
-            q_len_u16,
+        nterm_min_sw_score(
+            nterm_len,
             self.total_nterm_residues.max(1),
             self.num_oracles() as u64,
-            AXIS5_MAX_EVALUE,
-        ))
+        )
     }
 
-    /// Returns `true` iff `query` shares a Karlin–Altschul significant (`E <= 1e-3`, with
-    /// query/target `SEG-20` + `LocalSlidingWindow20` composition-bias correction) `>= 30%` local
-    /// sequence identity alignment over `>= 40 aa` OR `>= 30%` over the N-terminal `70 aa` with
-    /// ANY indexed oracle.
+    /// Returns `true` iff `query` matches ANY indexed oracle via the fast non-SEG seeded index
+    /// (with 21-letter `aa_u8` alphabet parity).
     #[must_use]
     pub fn matches_any_oracle(&self, query: &[Residue], scratch: &mut LocalHomologScratch) -> bool {
         self.find_oracle_match(query, scratch).is_some()
     }
 
-    /// Returns the first Axis-5 oracle match for `query`, if any.
+    /// Returns the first non-SEG Axis-5 oracle match for `query` (checking both raw and
+    /// 21-letter `aa_u8`-canonicalized forms when extended residues exist).
     #[must_use]
     pub fn find_oracle_match(
+        &self,
+        query: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> Option<LocalHomologMatch> {
+        if let Some(m) = self.find_oracle_match_single(query, scratch) {
+            return Some(m);
+        }
+        if has_extended_residues(query) {
+            let mut aa21 = std::mem::take(&mut scratch.aa21_buf);
+            canonicalize_aa21_into(query, &mut aa21);
+            let res = self.find_oracle_match_single(&aa21, scratch);
+            scratch.aa21_buf = aa21;
+            return res;
+        }
+        None
+    }
+
+    fn find_oracle_match_single(
         &self,
         query: &[Residue],
         scratch: &mut LocalHomologScratch,
@@ -664,26 +905,110 @@ impl LocalHomologIndex {
         }
         let epoch = scratch.begin_query(num_oracles);
 
-        // 1. Full-chain seed scan (exact spaced 4-mers + Murphy-10 spaced 6-mers).
+        // 1. Full-chain seed scan (unbounded buckets, unbounded shortlist, non-SEG SW).
         if query.len() >= 4 {
             let min_score = self.full_chain_min_sw_score(query.len());
-            compute_local_composition_bias(query, &mut scratch.comp_bias);
             self.collect_full_chain_shortlist(query, epoch, min_score, scratch);
             if let Some(m) = self.verify_full_chain_shortlist(query, min_score, scratch) {
                 return Some(m);
             }
         }
 
-        // 2. N-terminal 70-aa seed scan (exact spaced 3-mers + exact 4-mer hits inside 0..70).
+        // 2. N-terminal 70-aa seed scan.
         let q_n = &query[..query.len().min(NTERM_WINDOW_AA)];
         if q_n.len() < NTERM_MIN_ALN_LEN as usize {
             return None;
         }
         let nterm_min_score = self.nterm_min_sw_score(q_n.len());
         let nterm_epoch = scratch.next_gen();
-        compute_local_composition_bias(q_n, &mut scratch.comp_bias);
         self.collect_nterm_shortlist(q_n, nterm_epoch, nterm_min_score, scratch);
         self.verify_nterm_shortlist(q_n, nterm_min_score, scratch)
+    }
+
+    /// Exact exhaustive hoisted SIMD Pass-1 local Smith–Waterman sweep over ALL indexed oracle
+    /// sequences (zero seeding, zero bucket caps, zero SEG-20, zero coverage loophole, plus
+    /// 21-letter `aa_u8` alphabet parity; `INV-TOPO-V4-NONSEG-QUARANTINE-3`).
+    #[must_use]
+    pub fn find_oracle_match_exhaustive(
+        &self,
+        query: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> Option<LocalHomologMatch> {
+        if let Some(m) = self.find_oracle_match_exhaustive_single(query, scratch) {
+            return Some(m);
+        }
+        if has_extended_residues(query) {
+            let mut aa21 = std::mem::take(&mut scratch.aa21_buf);
+            canonicalize_aa21_into(query, &mut aa21);
+            let res = self.find_oracle_match_exhaustive_single(&aa21, scratch);
+            scratch.aa21_buf = aa21;
+            return res;
+        }
+        None
+    }
+
+    fn find_oracle_match_exhaustive_single(
+        &self,
+        query: &[Residue],
+        scratch: &mut LocalHomologScratch,
+    ) -> Option<LocalHomologMatch> {
+        let num_oracles = self.num_oracles();
+        if num_oracles == 0 || query.len() < NTERM_MIN_ALN_LEN as usize {
+            return None;
+        }
+        // Check L3-resident N-terminal 70-aa slices first (~30x faster per pair).
+        let q_n = &query[..query.len().min(NTERM_WINDOW_AA)];
+        if q_n.len() >= NTERM_MIN_ALN_LEN as usize {
+            let nterm_min = self.nterm_min_sw_score(q_n.len());
+            let hoisted_n = HoistedPass1Profile::build_nonseg(q_n);
+            let spec_n = build_nonseg_sw_spec(nterm_min, hoisted_n.as_ref());
+            for o_idx in 0..num_oracles {
+                let t_n = self.oracle_nterm_seq(o_idx);
+                if t_n.len() < NTERM_MIN_ALN_LEN as usize
+                    || !hoisted_n.passes_score_floor(t_n, nterm_min)
+                {
+                    continue;
+                }
+                if let Some((score, aln_len, matches)) =
+                    eval_nterm_sw(q_n, t_n, spec_n, &mut scratch.aligner)
+                {
+                    return Some(LocalHomologMatch {
+                        oracle_idx: o_idx,
+                        score,
+                        aln_len,
+                        matches,
+                        target_len: t_n.len(),
+                        is_nterm: true,
+                    });
+                }
+            }
+        }
+        if query.len() >= FULL_MIN_ALN_LEN as usize {
+            let min_score = self.full_chain_min_sw_score(query.len());
+            let hoisted = HoistedPass1Profile::build_nonseg(query);
+            let spec = build_nonseg_sw_spec(min_score, hoisted.as_ref());
+            for o_idx in 0..num_oracles {
+                let target = self.oracle_seq(o_idx);
+                if target.len() < FULL_MIN_ALN_LEN as usize
+                    || !hoisted.passes_score_floor(target, min_score)
+                {
+                    continue;
+                }
+                if let Some((score, aln_len, matches)) =
+                    eval_full_chain_sw(query, target, spec, &mut scratch.aligner)
+                {
+                    return Some(LocalHomologMatch {
+                        oracle_idx: o_idx,
+                        score,
+                        aln_len,
+                        matches,
+                        target_len: target.len(),
+                        is_nterm: false,
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn process_bucket(
@@ -695,7 +1020,7 @@ impl LocalHomologIndex {
         policy: &SeedScanPolicy,
         scratch: &mut LocalHomologScratch,
     ) {
-        if bucket.is_empty() || bucket.len() > MAX_SEED_BUCKET_POSTINGS {
+        if bucket.is_empty() {
             return;
         }
         let (Ok(q_pos_i32), Ok(q_pos_u32)) = (i32::try_from(q_pos), u32::try_from(q_pos)) else {
@@ -740,10 +1065,7 @@ impl LocalHomologIndex {
                 continue;
             }
             let (ug_score, ug_matches, ug_len) =
-                ungapped_blosum62_xdrop(query, target, &scratch.comp_bias, q_pos, t_pos);
-            // Any >=30%-ID alignment has at least one ungapped block >=30%-ID; checking >=25%
-            // (`ug_matches * 4 >= ug_len`) preserves boundary tolerance while filtering pure
-            // hydrophobic-composition BLOSUM62 false alarms across unrelated TM helices.
+                ungapped_blosum62_xdrop(query, target, q_pos, t_pos);
             if ug_score >= min_ungapped && ug_matches >= min_matches && ug_matches * 4 >= ug_len {
                 slot.sw_checked_gen = epoch;
                 if let Ok(o_u32) = u32::try_from(o_idx) {
@@ -764,9 +1086,6 @@ impl LocalHomologIndex {
         min_sw_score: i32,
         scratch: &mut LocalHomologScratch,
     ) {
-        // Scale ungapped HSP pre-gate proportionally to the Karlin–Altschul E-value SW score floor
-        // (matching BLASTP S_g on large production oracle corpora while keeping full sensitivity on
-        // small synthetic fixtures).
         let large_db = self.num_oracles() >= 1_000;
         let single_floor = if large_db {
             (min_sw_score * 46 / 100).clamp(UNGAPPED_SCORE_EXACT4_SINGLE, 48)
@@ -811,8 +1130,6 @@ impl LocalHomologIndex {
             single_hit_require_5th_match: false,
             nterm_mode: false,
         };
-        // Position-first scan across all spaced shapes guarantees monotone `q_pos` progression
-        // so cross-shape hits in the same homologous region combine without tail clobbering.
         for q_pos in 0..query.len() {
             for (idx, &shape) in SHAPE_4_EXACT.iter().enumerate() {
                 if let Some(key) = exact_4mer_key_at(query, q_pos, shape) {
@@ -887,7 +1204,6 @@ impl LocalHomologIndex {
             nterm_mode: true,
         };
         let table0 = &self.exact_4mer[0];
-        // Position-first N-terminal scan across all 4 spaced 3-mer shapes + contiguous 4-mer.
         for q_pos in 0..q_n.len() {
             for (idx, &shape) in SHAPE_3_NTERM.iter().enumerate() {
                 if let Some(key) = exact_3mer_key_at(q_n, q_pos, shape) {
@@ -903,19 +1219,17 @@ impl LocalHomologIndex {
             }
             if let Some(key) = exact_4mer_key_at(q_n, q_pos, SHAPE_4_EXACT[0]) {
                 let bucket = table0.bucket(key);
-                if !bucket.is_empty() && bucket.len() <= MAX_SEED_BUCKET_POSTINGS {
-                    for &posting in bucket {
-                        let (_, t_pos) = unpack_posting(posting);
-                        if t_pos < NTERM_WINDOW_AA {
-                            self.process_bucket(
-                                &[posting],
-                                q_n,
-                                q_pos,
-                                epoch,
-                                &single_4mer_policy,
-                                scratch,
-                            );
-                        }
+                for &posting in bucket {
+                    let (_, t_pos) = unpack_posting(posting);
+                    if t_pos < NTERM_WINDOW_AA {
+                        self.process_bucket(
+                            &[posting],
+                            q_n,
+                            q_pos,
+                            epoch,
+                            &single_4mer_policy,
+                            scratch,
+                        );
                     }
                 }
             }
@@ -934,22 +1248,8 @@ impl LocalHomologIndex {
         scratch
             .shortlist_full
             .sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        if scratch.shortlist_full.len() > MAX_FULL_SW_VERIFY {
-            scratch.shortlist_full.truncate(MAX_FULL_SW_VERIFY);
-        }
-        let hoisted = HoistedPass1Profile::build(query, &scratch.comp_bias);
-        let spec = SeqLocalCentroidSpec {
-            opts: SeqAlignmentOptions {
-                min_pct_id: 30,
-                min_score,
-                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                centroid_entropy_bins: None,
-                precomputed_comp_bias: Some(&scratch.comp_bias),
-            },
-            pass1_profile: hoisted.as_ref(),
-            target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
-        };
+        let hoisted = HoistedPass1Profile::build_nonseg(query);
+        let spec = build_nonseg_sw_spec(min_score, hoisted.as_ref());
         let mut idx = 0usize;
         while idx < scratch.shortlist_full.len() {
             let o_idx = scratch.shortlist_full[idx].1 as usize;
@@ -957,27 +1257,17 @@ impl LocalHomologIndex {
             scratch.last_sw_calls += 1;
             scratch.last_full_sw_calls += 1;
             let target = self.oracle_seq(o_idx);
-            if let Some(hit) =
-                align_query_local_sw_centroid(query, target, spec, &mut scratch.aligner)
-                && let Some(aln) = hit.alignment
+            if let Some((score, aln_len, matches)) =
+                eval_full_chain_sw(query, target, spec, &mut scratch.aligner)
             {
-                let aln_len = aln.aln_len.get();
-                let matches = usize::from(aln.matches_1d);
-                let min_chain = query.len().min(target.len());
-                let meets_id = matches * 100 >= FULL_MIN_PCT_ID * (aln_len as usize);
-                let meets_cov_or_global = (aln_len as usize) * 100
-                    >= FULL_MIN_SHORTER_COV_PCT * min_chain
-                    || matches * 100 >= FULL_MIN_PCT_ID * min_chain;
-                if aln_len >= FULL_MIN_ALN_LEN && meets_id && meets_cov_or_global {
-                    return Some(LocalHomologMatch {
-                        oracle_idx: o_idx,
-                        score: hit.score,
-                        aln_len,
-                        matches: aln.matches_1d,
-                        target_len: target.len(),
-                        is_nterm: false,
-                    });
-                }
+                return Some(LocalHomologMatch {
+                    oracle_idx: o_idx,
+                    score,
+                    aln_len,
+                    matches,
+                    target_len: target.len(),
+                    is_nterm: false,
+                });
             }
         }
         None
@@ -995,22 +1285,8 @@ impl LocalHomologIndex {
         scratch
             .shortlist_nterm
             .sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        if scratch.shortlist_nterm.len() > MAX_NTERM_SW_VERIFY {
-            scratch.shortlist_nterm.truncate(MAX_NTERM_SW_VERIFY);
-        }
-        let hoisted = HoistedPass1Profile::build(q_n, &scratch.comp_bias);
-        let spec = SeqLocalCentroidSpec {
-            opts: SeqAlignmentOptions {
-                min_pct_id: 30,
-                min_score,
-                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                centroid_entropy_bins: None,
-                precomputed_comp_bias: Some(&scratch.comp_bias),
-            },
-            pass1_profile: hoisted.as_ref(),
-            target_comp_bias: TargetCompBiasMode::Seg20AndLocalSlidingWindow20,
-        };
+        let hoisted = HoistedPass1Profile::build_nonseg(q_n);
+        let spec = build_nonseg_sw_spec(min_score, hoisted.as_ref());
         let mut idx = 0usize;
         while idx < scratch.shortlist_nterm.len() {
             let o_idx = scratch.shortlist_nterm[idx].1 as usize;
@@ -1019,28 +1295,17 @@ impl LocalHomologIndex {
             scratch.last_nterm_sw_calls += 1;
             let target_full = self.oracle_seq(o_idx);
             let t_n = &target_full[..target_full.len().min(NTERM_WINDOW_AA)];
-            let min_n = q_n.len().min(t_n.len());
-            if min_n < NTERM_MIN_ALN_LEN as usize {
-                continue;
-            }
-            if let Some(hit) = align_query_local_sw_centroid(q_n, t_n, spec, &mut scratch.aligner)
-                && let Some(aln) = hit.alignment
+            if let Some((score, aln_len, matches)) =
+                eval_nterm_sw(q_n, t_n, spec, &mut scratch.aligner)
             {
-                let aln_len = aln.aln_len.get();
-                let matches = usize::from(aln.matches_1d);
-                if aln_len >= NTERM_MIN_ALN_LEN
-                    && matches * 100 >= NTERM_MIN_PCT_ID * (aln_len as usize)
-                    && matches * 100 >= NTERM_MIN_PCT_ID * min_n
-                {
-                    return Some(LocalHomologMatch {
-                        oracle_idx: o_idx,
-                        score: hit.score,
-                        aln_len,
-                        matches: aln.matches_1d,
-                        target_len: t_n.len(),
-                        is_nterm: true,
-                    });
-                }
+                return Some(LocalHomologMatch {
+                    oracle_idx: o_idx,
+                    score,
+                    aln_len,
+                    matches,
+                    target_len: t_n.len(),
+                    is_nterm: true,
+                });
             }
         }
         None

@@ -4,14 +4,15 @@
 
 use crate::bias_audit::BiasAuditReport;
 use crate::features_3d::SlabConfidenceGate;
+use crate::folds::CrossFoldLeakageReceipt;
 use crate::p3d_beta_scan::P3dBetaScanStats;
 use crate::quarantine::{QuarantineIndex, QuarantineOverlapReceipt, QuarantineSummary};
 use crate::quarantine_homolog::LocalHomologScratch;
 use crate::types::{
-    CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA,
+    CoarseTaxonomy, LabelSourceTier, LineageTax6, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA,
     PVTSHD_NUM_SECTIONS, PVTSHD_SECTION_ALIGN, PvtshdFormatVersion, RawTopoRecord,
     RawTopoShardHeader, RawTopoShardSectionDesc, TopoProteinClass, UNMAPPED_CLUSTER_ID,
-    align_up_64, crf_state, presence_flags,
+    align_up_64, col_flags, crf_state, presence_flags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pvault_core::sha256::Sha256Hasher;
@@ -51,14 +52,14 @@ pub struct PvtshdShardBuilder {
 }
 
 impl PvtshdShardBuilder {
-    /// Initializes an empty flat 1D shard builder for `shard_index` using the default `PVTSHD02` format.
+    /// Initializes an empty flat 1D shard builder for `shard_index` using the default `PVTSHD03` format.
     #[must_use]
     pub fn new(shard_index: u32) -> Self {
-        Self::new_with_version(shard_index, PvtshdFormatVersion::V2)
+        Self::new_with_version(shard_index, PvtshdFormatVersion::V3)
     }
 
     /// Initializes an empty flat 1D shard builder for `shard_index` with an explicit format version
-    /// (`PVTSHD01` = 6 3D channels, `PVTSHD02` = 10 3D channels).
+    /// (`PVTSHD01` = 6 3D ch, `PVTSHD02` = 10 3D ch, `PVTSHD03` = 6 3D ch + `lineage_tax6` + `state_3di`).
     #[must_use]
     pub fn new_with_version(shard_index: u32, format: PvtshdFormatVersion) -> Self {
         Self {
@@ -333,15 +334,17 @@ impl<'a> PvtshdShardView<'a> {
         let struct_3d_f32: &'a [f32] =
             cast_exact_slice(slices[7], total_res * s3d_ch, "struct_3d_f32")?;
 
-        validate_shard_relational_invariants(
+        validate_shard_relational_slices(&ShardRelationalSlices {
+            format,
             records,
             accession_offsets,
             accession_bytes,
             label_mask_u16,
+            col_flags_u8,
             msa_profile_f32,
             struct_3d_f32,
             total_res,
-        )?;
+        })?;
 
         Ok(Self {
             format,
@@ -382,7 +385,7 @@ fn validate_shard_header(raw: &[u8]) -> Result<(&RawTopoShardHeader, PvtshdForma
     ) else {
         bail!(
             "Unsupported or mismatched PVTSHD header tuple (magic={:?}, version={}, struct3d_channels={}; \
-             expected (PVTSHD01, 1, 6) or (PVTSHD02, 2, 10))",
+             expected (PVTSHD01, 1, 6), (PVTSHD02, 2, 10), or (PVTSHD03, 3, 6))",
             header.magic,
             header.version,
             header.struct3d_channels
@@ -459,61 +462,104 @@ fn cast_exact_slice<'a, T: bytemuck::Pod>(
         .map_err(|e| anyhow::anyhow!("PVTSHD01 section '{name}' cast failed: {e}"))
 }
 
-fn validate_shard_relational_invariants(
-    records: &[RawTopoRecord],
-    accession_offsets: &[u32],
-    accession_bytes: &[u8],
-    label_mask_u16: &[u16],
-    msa_profile_f32: &[f32],
-    struct_3d_f32: &[f32],
+struct ShardRelationalSlices<'a> {
+    format: PvtshdFormatVersion,
+    records: &'a [RawTopoRecord],
+    accession_offsets: &'a [u32],
+    accession_bytes: &'a [u8],
+    label_mask_u16: &'a [u16],
+    col_flags_u8: &'a [u8],
+    msa_profile_f32: &'a [f32],
+    struct_3d_f32: &'a [f32],
     total_res: usize,
-) -> Result<()> {
+}
+
+fn validate_shard_relational_slices(s: &ShardRelationalSlices<'_>) -> Result<()> {
     ensure!(
-        accession_offsets.first().copied() == Some(0),
-        "PVTSHD01 accession_offsets[0] must be 0"
+        s.accession_offsets.first().copied() == Some(0),
+        "PVTSHD accession_offsets[0] must be 0"
     );
     ensure!(
-        accession_offsets.last().copied().map(|v| v as usize) == Some(accession_bytes.len()),
-        "PVTSHD01 accession_offsets last element != accession_bytes.len()"
+        s.accession_offsets.last().copied().map(|v| v as usize) == Some(s.accession_bytes.len()),
+        "PVTSHD accession_offsets last element != accession_bytes.len()"
     );
-    for (i, win) in accession_offsets.windows(2).enumerate() {
+    for (i, win) in s.accession_offsets.windows(2).enumerate() {
         ensure!(
             win[0] <= win[1],
-            "PVTSHD01 non-monotonic accession_offsets at record {i}"
+            "PVTSHD non-monotonic accession_offsets at record {i}"
         );
-        let slice = &accession_bytes[win[0] as usize..win[1] as usize];
+        let slice = &s.accession_bytes[win[0] as usize..win[1] as usize];
         ensure!(
             std::str::from_utf8(slice).is_ok(),
-            "PVTSHD01 non-UTF8 accession bytes at record {i}"
+            "PVTSHD non-UTF8 accession bytes at record {i}"
         );
     }
-    for (i, rec) in records.iter().enumerate() {
+    for (i, rec) in s.records.iter().enumerate() {
         let start = usize::try_from(rec.res_offset)?;
         let end = start
             .checked_add(usize::from(rec.seq_len))
-            .context("PVTSHD01 record residue end overflow")?;
+            .context("PVTSHD record residue end overflow")?;
         ensure!(
-            end <= total_res,
-            "PVTSHD01 record {i} span {start}..{end} exceeds total_residues {total_res}"
+            end <= s.total_res,
+            "PVTSHD record {i} span {start}..{end} exceeds total_residues {}",
+            s.total_res
         );
         ensure!(
             rec.n_eff.is_finite() && rec.n_eff >= 1.0 && rec.slab_orientation_score.is_finite(),
-            "PVTSHD01 record {i} has non-finite or invalid n_eff/slab_orientation_score"
+            "PVTSHD record {i} has non-finite or invalid n_eff/slab_orientation_score"
         );
+        if s.format == PvtshdFormatVersion::V3 {
+            validate_v3_record_invariants(i, rec)?;
+        }
     }
-    for (pos, &mask) in label_mask_u16.iter().enumerate() {
+    for (pos, &mask) in s.label_mask_u16.iter().enumerate() {
         ensure!(
             mask != 0 && (mask & !crf_state::ALL_VALID_MASK) == 0,
-            "PVTSHD01 invalid CRF label_mask {mask:#06x} at residue {pos}"
+            "PVTSHD invalid CRF label_mask {mask:#06x} at residue {pos}"
         );
     }
+    if s.format == PvtshdFormatVersion::V3 {
+        for (pos, &flag) in s.col_flags_u8.iter().enumerate() {
+            ensure!(
+                col_flags::is_valid_v3(flag),
+                "PVTSHD03 invalid col_flags_u8 {flag:#04x} at residue {pos} \
+                 (bit7 must be 0, state_3di_plus1 <= 20, non-zero state_3di_plus1 requires HAS_3D_COL)"
+            );
+        }
+    }
     ensure!(
-        msa_profile_f32.iter().all(|v| v.is_finite()),
-        "PVTSHD01 msa_profile_f32 contains non-finite value"
+        s.msa_profile_f32.iter().all(|v| v.is_finite()),
+        "PVTSHD msa_profile_f32 contains non-finite value"
     );
     ensure!(
-        struct_3d_f32.iter().all(|v| v.is_finite()),
-        "PVTSHD01 struct_3d_f32 contains non-finite value"
+        s.struct_3d_f32.iter().all(|v| v.is_finite()),
+        "PVTSHD struct_3d_f32 contains non-finite value"
+    );
+    Ok(())
+}
+
+fn validate_v3_record_invariants(idx: usize, rec: &RawTopoRecord) -> Result<()> {
+    ensure!(
+        LabelSourceTier::from_u8(rec.label_tier).is_some(),
+        "PVTSHD03 record {idx} has invalid label_tier discriminant {}",
+        rec.label_tier
+    );
+    let Some(lt) = LineageTax6::from_u8(rec.lineage_tax6) else {
+        bail!(
+            "PVTSHD03 record {idx} has invalid lineage_tax6 discriminant {}",
+            rec.lineage_tax6
+        );
+    };
+    ensure!(
+        (lt.coarse_taxonomy() as u8) == rec.coarse_tax,
+        "PVTSHD03 record {idx} lineage_tax6={:?} inconsistent with coarse_tax={}",
+        lt,
+        rec.coarse_tax
+    );
+    ensure!(
+        rec.reserved == [0u8; 8],
+        "PVTSHD03 record {idx} has non-zero reserved bytes {:?}",
+        rec.reserved
     );
     Ok(())
 }
@@ -576,7 +622,7 @@ pub fn verify_staged_shards_zero_leakage(
                                 Residue::X
                             }
                         }));
-                        if quarantine.check_local_homolog(seq_buf, scratch) {
+                        if quarantine.check_local_homolog_exhaustive(seq_buf, scratch) {
                             local.overlap_local_homolog_30pct = 1;
                         }
                     }
@@ -805,6 +851,24 @@ pub struct SkippedCounters {
     pub skipped_impure_soluble_negative: usize,
     pub skipped_unsatisfiable_mask: usize,
     pub isoform_scoped_features_ignored: usize,
+    #[serde(default)]
+    pub skipped_strict_v4_evidence: usize,
+    #[serde(default)]
+    pub skipped_memprotmd_soluble_conflict: usize,
+    #[serde(default)]
+    pub skipped_memprotmd_invalid_chain: usize,
+}
+
+/// Clean `RM-194` v4 provenance & biological coverage summary persisted in `manifest.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CleanV4ProvenanceSummary {
+    pub silver_slab_3d_count: usize,
+    pub unannotated_or_250_silver_count: usize,
+    pub memprotmd_admitted_count: usize,
+    pub memprotmd_nag_oriented_count: usize,
+    pub hard_negative_globular_count: usize,
+    pub state_3di_covered_residues: u64,
+    pub lineage_tax6_counts: BTreeMap<String, usize>,
 }
 
 /// Modality & biological annotation coverage summary persisted in `manifest.json`.
@@ -889,11 +953,17 @@ pub struct TopoTrainManifest {
     pub classes: Vec<String>,
     pub label_tiers: Vec<String>,
     pub coarse_taxonomy_codes: Vec<String>,
+    #[serde(default)]
+    pub lineage_tax6_codes: Vec<String>,
     pub presence_flag_bits: BTreeMap<String, u8>,
     pub shards: Vec<ShardManifestEntry>,
     pub counts_by_class_tier: BTreeMap<String, BTreeMap<String, ClassTierFoldCounts>>,
     pub coverage: ModalityCoverageSummary,
     pub quarantine: QuarantineSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_fold_verification: Option<CrossFoldLeakageReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_v4_provenance: Option<CleanV4ProvenanceSummary>,
     pub skipped: SkippedCounters,
     pub slab_gate: SlabConfidenceGate,
     pub bias_audit: Option<BiasAuditReport>,
@@ -903,14 +973,14 @@ pub struct TopoTrainManifest {
 }
 
 impl TopoTrainManifest {
-    /// Builds static metadata header fields for the default `PVTSHD02` format before populating
+    /// Builds static metadata header fields for the default `PVTSHD03` format before populating
     /// per-run summaries.
     #[must_use]
     pub fn empty_shell(slab_gate: SlabConfidenceGate) -> Self {
-        Self::empty_shell_for_version(slab_gate, PvtshdFormatVersion::V2)
+        Self::empty_shell_for_version(slab_gate, PvtshdFormatVersion::V3)
     }
 
-    /// Builds static metadata header fields for `format` (`PVTSHD01` or `PVTSHD02`).
+    /// Builds static metadata header fields for `format` (`PVTSHD01`, `PVTSHD02`, or `PVTSHD03`).
     #[must_use]
     pub fn empty_shell_for_version(
         slab_gate: SlabConfidenceGate,
@@ -946,11 +1016,17 @@ impl TopoTrainManifest {
             .iter()
             .map(|t| t.as_str().to_owned())
             .collect(),
+            lineage_tax6_codes: LineageTax6::ALL
+                .iter()
+                .map(|t| t.as_str().to_owned())
+                .collect(),
             presence_flag_bits,
             shards: Vec::new(),
             counts_by_class_tier: BTreeMap::new(),
             coverage: ModalityCoverageSummary::default(),
             quarantine: QuarantineSummary::default(),
+            cross_fold_verification: None,
+            clean_v4_provenance: None,
             skipped: SkippedCounters::default(),
             slab_gate,
             bias_audit: None,

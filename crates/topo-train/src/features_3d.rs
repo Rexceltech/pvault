@@ -19,7 +19,7 @@ use pvault_3d::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use pvault_core::biophysics::signal_peptide_cleavage_pos;
 use pvault_core::types::{
     P3dChainId, PolymerGapRun, PolypeptideSlice, RawRefSeqSegment, RefSegmentTarget, Residue,
-    SecondaryStructure, SeqHash64, StructureSource, canonicalize_polymer_gap_runs,
+    SecondaryStructure, SeqHash64, State3Di, StructureSource, canonicalize_polymer_gap_runs,
     has_gap_run_at_slice, polymer_offset_0based_slice, polymer_sep_slice,
 };
 use pvault_storage::backend::VaultStorage;
@@ -78,7 +78,7 @@ impl Default for SlabConfidenceGate {
     }
 }
 
-/// Full-length AFDB 6-channel 3D input feature block (`PVTSHD01` / `PVTOPO01` v1 compatible,
+/// Full-length AFDB 6-channel 3D input feature block (`PVTSHD01` / `PVTSHD03`,
 /// `INV-TOPO-NO-NTERM-3D-SHORTCUT-1`).
 #[derive(Clone, Debug)]
 pub struct Afdb3dFeatures {
@@ -86,6 +86,9 @@ pub struct Afdb3dFeatures {
     pub struct_3d: Vec<f32>,
     /// Per-residue `has_3d_col` flags (`len == seq_len`).
     pub has_3d_col: Vec<bool>,
+    /// Per-residue `State3Di-v2` structural alphabet from `structures.p3d` (`len == seq_len`;
+    /// `State3Di::Unknown` when `has_3d_col[i] == false` or unmodeled).
+    pub states_3di: Vec<State3Di>,
     /// Mean AFDB pLDDT (`0..=100`).
     pub mean_plddt: u8,
 }
@@ -100,6 +103,9 @@ pub struct Afdb3dFeaturesV2 {
     pub struct_3d: Vec<f32>,
     /// Per-residue `has_3d_col` flags (`len == seq_len`).
     pub has_3d_col: Vec<bool>,
+    /// Per-residue `State3Di-v2` structural alphabet from `structures.p3d` (`len == seq_len`;
+    /// `State3Di::Unknown` when `has_3d_col[i] == false` or unmodeled).
+    pub states_3di: Vec<State3Di>,
     /// Mean AFDB pLDDT (`0..=100`).
     pub mean_plddt: u8,
     /// `RM-177` membrane-slab class evaluated on this full-length AFDB chain.
@@ -109,7 +115,8 @@ pub struct Afdb3dFeaturesV2 {
 }
 
 impl Afdb3dFeaturesV2 {
-    /// Projects the first 6 channels (`ch0..6`) into a legacy `PVTSHD01` [`Afdb3dFeatures`] block.
+    /// Projects the first 6 non-slab channels (`ch0..6`) plus `states_3di` into a `PVTSHD01` /
+    /// `PVTSHD03` [`Afdb3dFeatures`] block.
     #[must_use]
     pub fn to_v1(&self) -> Afdb3dFeatures {
         let len = self.has_3d_col.len();
@@ -120,6 +127,7 @@ impl Afdb3dFeaturesV2 {
         Afdb3dFeatures {
             struct_3d: v1,
             has_3d_col: self.has_3d_col.clone(),
+            states_3di: self.states_3di.clone(),
             mean_plddt: self.mean_plddt,
         }
     }
@@ -719,6 +727,7 @@ pub fn extract_strict_full_length_afdb_features_v2(
 
     let mut struct_3d = vec![0.0f32; len * STRUCT_3D_CHANNELS_V2];
     let mut has_3d_col = vec![false; len];
+    let mut states_3di = vec![State3Di::Unknown; len];
     let mut plddt_sum = 0u64;
     let mut plddt_cnt = 0u64;
 
@@ -760,6 +769,9 @@ pub fn extract_strict_full_length_afdb_features_v2(
             ch9,
         ]);
         has_3d_col[i] = true;
+        if let Some(&s3) = inp.chain.states_3di.get(i) {
+            states_3di[i] = s3;
+        }
     }
 
     let mean_plddt = plddt_sum.checked_div(plddt_cnt).map_or_else(
@@ -774,6 +786,7 @@ pub fn extract_strict_full_length_afdb_features_v2(
     Some(Afdb3dFeaturesV2 {
         struct_3d,
         has_3d_col,
+        states_3di,
         mean_plddt,
         slab_class: slab_params.slab_class,
         positive_inside_sign,

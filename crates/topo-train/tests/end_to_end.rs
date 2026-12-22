@@ -10,11 +10,12 @@ use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::types::{
     CanonicalSpan0, DeltaOp, EntropyBin, ExperimentalResolution, RawRefSeqSegment, Residue,
-    SecondaryStructure, SequenceDelta, StructureSource, TaxId, TopologyMode,
+    SecondaryStructure, SequenceDelta, State3Di, StructureSource, TaxId, TopologyMode,
 };
+use pvault_storage::format::IntegrityPolicy;
 use pvault_storage::p3d::format::P3dChainInput;
 use pvault_storage::p3d::writer::StructureVaultWriter;
-use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
 use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
 use pvault_topo_train::crf_labels::{
     CrfMaskBuildSpec, SilverSlabNonTmPolicy, SortingPrefixSpec, Span1Based, build_crf_label_masks,
@@ -26,23 +27,34 @@ use pvault_topo_train::features_3d::{
     extract_strict_full_length_afdb_features_v2, passes_strict_unannotated_beta_barrel_gate,
 };
 use pvault_topo_train::features_msa::summarize_flat_msa;
-use pvault_topo_train::folds::{FoldCandidateKey, assign_cluster_stratified_folds};
+use pvault_topo_train::folds::{
+    FoldCandidateKey, PairwiseFoldCandidate, assign_cluster_stratified_folds,
+    assign_pairwise_sw_stratified_folds, verify_cross_fold_zero_leakage,
+};
+use pvault_topo_train::memprotmd::{
+    MemProtMdRecord, NagOrientationAnchor, NagOrientationContext, parse_memprotmd_tsv,
+    parse_nag_anchors_tsv, select_best_memprotmd_by_accession, synthesize_nag_oriented_topo_doms,
+    validate_memprotmd_whole_chain,
+};
 use pvault_topo_train::quarantine::{QuarantineHitReason, QuarantineIndex};
 use pvault_topo_train::quarantine_homolog::LocalHomologScratch;
 use pvault_topo_train::shard_io::{
     ExtractedProteinItem, PvtshdShardBuilder, PvtshdShardView, StagedShardSet, TopoTrainManifest,
     verify_staged_shards_zero_leakage,
 };
+use pvault_topo_train::taxonomy::LineageTax6Resolver;
 use pvault_topo_train::types::{
-    CanonicalClusterKey, CoarseTaxonomy, LabelSourceTier, MSA_PROFILE_CHANNELS, MsaExtractMode,
-    N_TERM_INTACT_WINDOW_AA, PVTSHD_V1_MAGIC, PVTSHD_V2_MAGIC, PvtshdFormatVersion, RawTopoRecord,
+    CanonicalClusterKey, CoarseTaxonomy, CommercialSpdxLicense, EvidenceAdmissionPolicy,
+    LabelSourceTier, LineageTax6, MSA_PROFILE_CHANNELS, MsaExtractMode, N_TERM_INTACT_WINDOW_AA,
+    PVTSHD_V1_MAGIC, PVTSHD_V2_MAGIC, PVTSHD_V3_MAGIC, PvtshdFormatVersion, RawTopoRecord,
     RawTopoShardHeader, STRUCT_3D_CHANNELS, STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2,
-    SlabSourceKind, TopoProteinClass, col_flags, crf_state, presence_flags,
+    STRUCT_3D_CHANNELS_V3, SilverSlabPolicy, SlabSourceKind, TopoProteinClass, col_flags,
+    crf_state, presence_flags,
 };
 use pvault_topo_train::uniprot_tsv::{
-    CandidateParseStats, FtEvidenceTier, ParsedIntramemFt, ParsedTopoDomFt, TopoDomSide,
-    has_twin_arginine_motif, is_pure_gold269_soluble_negative, matches_canonical_lipobox,
-    parse_sorting_tm_tsv,
+    CandidateParseStats, FtEvidenceTier, ParsedIntramemFt, ParsedTopoDomFt, ParsedTransitFt,
+    TopoDomSide, TransitKind, TransmemKind, has_twin_arginine_motif,
+    is_pure_gold269_soluble_negative, matches_canonical_lipobox, parse_sorting_tm_tsv,
 };
 use pvault_topo_train::{TopoExtractConfig, TopoExtractPaths, run_topo_extract_pipeline};
 use std::collections::{HashMap, HashSet};
@@ -156,19 +168,19 @@ fn test_crf_adjacent_tm_junctions_and_intramem_masks() {
                 start_1based: 1,
                 end_1based: 14,
                 side: TopoDomSide::Inside,
-                evidence: FtEvidenceTier::NonRule,
+                evidence: FtEvidenceTier::Curated305,
             },
             ParsedTopoDomFt {
                 start_1based: 57,
                 end_1based: 120,
                 side: TopoDomSide::Inside,
-                evidence: FtEvidenceTier::NonRule,
+                evidence: FtEvidenceTier::Curated305,
             },
         ],
         intramems: &[ParsedIntramemFt {
             start_1based: 70,
             end_1based: 85,
-            evidence: FtEvidenceTier::NonRule,
+            evidence: FtEvidenceTier::Curated305,
         }],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
@@ -540,6 +552,7 @@ fn test_pvtshd01_roundtrip_corruption_stale_pruning_and_rollback() {
             afdb_mean_plddt: 255,
             slab_source: SlabSourceKind::None as u8,
             cluster_source: 1,
+            lineage_tax6: LineageTax6::EukNonPlastid as u8,
             ..RawTopoRecord::default()
         },
         aa_u8: vec![0u8; 20],
@@ -1474,7 +1487,7 @@ fn test_has_gold269_cleavage_provenance_bit_and_kw1134_guard() {
 
     let bytes = fs::read(out_dir.join("shard_000.pvtshd")).expect("read shard");
     let view = PvtshdShardView::parse_and_validate(&bytes).expect("validate");
-    assert_eq!(view.format, PvtshdFormatVersion::V2);
+    assert_eq!(view.format, PvtshdFormatVersion::V3);
     for i in 0..view.records.len() {
         let acc = view.accession(i).expect("acc");
         let f = view.records[i].presence_flags;
@@ -1948,6 +1961,9 @@ fn test_p3d_direct_beta_omp_mining_transitive_seqhash_closure_and_max_len_gate()
         out_dir: &out_dir,
     });
     cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+    cfg.shard_format = PvtshdFormatVersion::V2;
+    cfg.evidence_policy = EvidenceAdmissionPolicy::LegacyV2;
+    cfg.silver_slab_policy = SilverSlabPolicy::EnabledLegacy;
     cfg.scan_p3d_beta_omp = true;
     cfg.max_seq_len = 160;
 
@@ -2276,6 +2292,7 @@ fn test_axis5_staged_shard_verifier_fails_closed_on_local_homolog_leak() {
             label_tier: LabelSourceTier::Gold269 as u8,
             coarse_tax: CoarseTaxonomy::Euk as u8,
             afdb_mean_plddt: 255,
+            lineage_tax6: LineageTax6::EukNonPlastid as u8,
             ..RawTopoRecord::default()
         },
         aa_u8: leaked_aa,
@@ -2350,6 +2367,7 @@ fn assert_staged_shard_fails_axis5(q: &QuarantineIndex, accession: &str, leaked_
             label_tier: LabelSourceTier::Gold269 as u8,
             coarse_tax: CoarseTaxonomy::Euk as u8,
             afdb_mean_plddt: 255,
+            lineage_tax6: LineageTax6::EukNonPlastid as u8,
             ..RawTopoRecord::default()
         },
         aa_u8: leaked_aa,
@@ -2818,4 +2836,744 @@ fn test_crf_duration_10_satisfiability_and_relaxation_edge_cases() {
         .is_none(),
         "AlphaTM chain shorter than D=10 must fail closed"
     );
+}
+
+#[test]
+fn test_pvtshd03_layout_col_flags_state3di_lineage_tax6_and_fail_closed_validation() {
+    assert_eq!(core::mem::size_of::<RawTopoRecord>(), 64);
+    assert_eq!(core::mem::offset_of!(RawTopoRecord, lineage_tax6), 55);
+    assert_eq!(core::mem::offset_of!(RawTopoRecord, reserved), 56);
+    assert_eq!(STRUCT_3D_CHANNELS_V3, 6);
+    assert_eq!(
+        PvtshdFormatVersion::from_header_tuple(PVTSHD_V3_MAGIC, 3, 6),
+        Some(PvtshdFormatVersion::V3)
+    );
+    assert_eq!(
+        PvtshdFormatVersion::from_header_tuple(PVTSHD_V3_MAGIC, 3, 10),
+        None
+    );
+
+    // Pack & unpack col_flags_u8 for all 20 State3Di states + Unknown + absent 3D.
+    for (idx, &st) in State3Di::ALL.iter().enumerate() {
+        let packed = col_flags::pack_v3(true, true, Some(st));
+        assert!(col_flags::is_valid_v3(packed));
+        let unpacked = col_flags::unpack_state_3di_plus1(packed);
+        if idx < 20 {
+            assert_eq!(usize::from(unpacked), idx + 1);
+        } else {
+            assert_eq!(unpacked, 0);
+        }
+    }
+    assert_eq!(
+        col_flags::unpack_state_3di_plus1(col_flags::pack_v3(true, false, Some(State3Di::S5))),
+        0
+    );
+    // Bit 7 set -> fail-closed.
+    assert!(!col_flags::is_valid_v3(col_flags::RESERVED_BIT7_MASK));
+    // state_3di_plus1 == 21 -> fail-closed.
+    assert!(!col_flags::is_valid_v3(
+        col_flags::HAS_3D_COL | (21u8 << col_flags::STATE_3DI_SHIFT)
+    ));
+    // Non-zero state_3di_plus1 without HAS_3D_COL -> fail-closed.
+    assert!(!col_flags::is_valid_v3(1u8 << col_flags::STATE_3DI_SHIFT));
+}
+
+#[test]
+fn test_pvtshd03_roundtrip_and_fail_closed_bit7_and_tax6_mismatch() {
+    // Roundtrip a valid PVTSHD03 shard and verify fail-closed corruption detection.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = PvtshdShardBuilder::new_with_version(0, PvtshdFormatVersion::V3);
+    let len = 24usize;
+    let mut flags_vec = vec![col_flags::pack_v3(true, true, Some(State3Di::S19)); len];
+    flags_vec[0] = col_flags::pack_v3(true, true, Some(State3Di::S0));
+    flags_vec[len - 1] = col_flags::pack_v3(false, true, Some(State3Di::Unknown));
+    let item = ExtractedProteinItem {
+        accession: "M00001".to_owned(),
+        record: RawTopoRecord {
+            res_offset: 0,
+            seq_hash64: 0xABCD_1234,
+            cluster_id: 10,
+            sprot_cluster_id: 20,
+            tax_id: 3702,
+            msa_depth: 4,
+            n_eff: 3.5,
+            slab_orientation_score: 0.0,
+            seq_len: u16::try_from(len).expect("len"),
+            cleavage_pos: 0,
+            presence_flags: presence_flags::HAS_ALPHA_TM
+                | presence_flags::HAS_MEMPROTMD_LABEL
+                | presence_flags::HAS_3D_FEATURES,
+            tm_span_count: 1,
+            primary_class: TopoProteinClass::AlphaTm as u8,
+            label_tier: LabelSourceTier::GoldMemProtMd as u8,
+            coarse_tax: CoarseTaxonomy::Euk as u8,
+            cv_fold: 2,
+            afdb_mean_plddt: 91,
+            slab_source: SlabSourceKind::None as u8,
+            cluster_source: 1,
+            lineage_tax6: LineageTax6::EukPlastid as u8,
+            reserved: [0u8; 8],
+        },
+        aa_u8: vec![0u8; len],
+        label_mask_u16: vec![crf_state::INSIDE; len],
+        col_flags_u8: flags_vec,
+        msa_profile_f32: vec![0.0f32; len * MSA_PROFILE_CHANNELS],
+        struct_3d_f32: vec![0.0f32; len * STRUCT_3D_CHANNELS_V3],
+    };
+    builder.push(&item).expect("push v3");
+    let p = dir.path().join("v3.pvtshd");
+    builder
+        .write_staged_file(&p, "shard_000.pvtshd".to_owned())
+        .expect("write v3");
+    let raw = fs::read(&p).expect("read v3");
+    let view = PvtshdShardView::parse_and_validate(&raw).expect("parse v3");
+    assert_eq!(view.format, PvtshdFormatVersion::V3);
+    assert_eq!(
+        view.records[0].label_tier,
+        LabelSourceTier::GoldMemProtMd as u8
+    );
+    assert_eq!(view.records[0].lineage_tax6, LineageTax6::EukPlastid as u8);
+    assert_ne!(
+        view.records[0].presence_flags & presence_flags::HAS_MEMPROTMD_LABEL,
+        0
+    );
+    assert_eq!(col_flags::unpack_state_3di_plus1(view.col_flags_u8[0]), 1);
+    assert_eq!(col_flags::unpack_state_3di_plus1(view.col_flags_u8[1]), 20);
+    assert_eq!(
+        col_flags::unpack_state_3di_plus1(view.col_flags_u8[len - 1]),
+        0
+    );
+
+    // Inject invalid bit-7 in col_flags_u8 and verify parse_and_validate fails closed.
+    let mut bad_item = item.clone();
+    bad_item.col_flags_u8[0] |= col_flags::RESERVED_BIT7_MASK;
+    let mut bad_b = PvtshdShardBuilder::new_with_version(0, PvtshdFormatVersion::V3);
+    bad_b.push(&bad_item).expect("push bad bit7");
+    let p_bad = dir.path().join("v3_bad_bit7.pvtshd");
+    bad_b
+        .write_staged_file(&p_bad, "bad.pvtshd".to_owned())
+        .expect("write bad bit7");
+    assert!(PvtshdShardView::parse_and_validate(&fs::read(&p_bad).expect("read")).is_err());
+
+    // Inject inconsistent coarse_tax vs lineage_tax6 -> fails closed.
+    let mut bad_tax = item;
+    bad_tax.record.lineage_tax6 = LineageTax6::BacGramPos as u8; // coarse_tax is Euk!
+    let mut bad_b2 = PvtshdShardBuilder::new_with_version(0, PvtshdFormatVersion::V3);
+    bad_b2.push(&bad_tax).expect("push bad tax");
+    let p_bad2 = dir.path().join("v3_bad_tax.pvtshd");
+    bad_b2
+        .write_staged_file(&p_bad2, "bad2.pvtshd".to_owned())
+        .expect("write bad tax");
+    assert!(PvtshdShardView::parse_and_validate(&fs::read(&p_bad2).expect("read")).is_err());
+}
+
+#[test]
+fn test_lineage_tax6_biological_taxonomy_all_seven_species_and_unmapped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Build a realistic NCBI taxonomy tree covering all 7 required species & clades:
+    // human (9606), yeast (559292), Arabidopsis (3702), E. coli (83333),
+    // B. subtilis (224308), M. tuberculosis (1773), M. jannaschii (243232).
+    let nodes_dmp = "\
+1\t|\t1\t|\tno rank\t|\n\
+2759\t|\t1\t|\tsuperkingdom\t|\n\
+2\t|\t1\t|\tsuperkingdom\t|\n\
+2157\t|\t1\t|\tsuperkingdom\t|\n\
+33090\t|\t2759\t|\tkingdom\t|\n\
+3702\t|\t33090\t|\tspecies\t|\n\
+9606\t|\t2759\t|\tspecies\t|\n\
+4932\t|\t2759\t|\tspecies\t|\n\
+559292\t|\t4932\t|\tstrain\t|\n\
+1224\t|\t2\t|\tphylum\t|\n\
+562\t|\t1224\t|\tspecies\t|\n\
+83333\t|\t562\t|\tstrain\t|\n\
+1239\t|\t2\t|\tphylum\t|\n\
+1423\t|\t1239\t|\tspecies\t|\n\
+224308\t|\t1423\t|\tstrain\t|\n\
+201174\t|\t2\t|\tphylum\t|\n\
+1773\t|\t201174\t|\tspecies\t|\n\
+243232\t|\t2157\t|\tstrain\t|\n";
+    let names_dmp = "\
+1\t|\troot\t|\t\t|\tscientific name\t|\n\
+2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+2157\t|\tArchaea\t|\t\t|\tscientific name\t|\n\
+33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|\n\
+3702\t|\tArabidopsis thaliana\t|\t\t|\tscientific name\t|\n\
+9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+4932\t|\tSaccharomyces cerevisiae\t|\t\t|\tscientific name\t|\n\
+559292\t|\tSaccharomyces cerevisiae S288C\t|\t\t|\tscientific name\t|\n\
+1224\t|\tPseudomonadota\t|\t\t|\tscientific name\t|\n\
+562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+83333\t|\tEscherichia coli K-12\t|\t\t|\tscientific name\t|\n\
+1239\t|\tBacillota\t|\t\t|\tscientific name\t|\n\
+1423\t|\tBacillus subtilis\t|\t\t|\tscientific name\t|\n\
+224308\t|\tBacillus subtilis subsp. subtilis str. 168\t|\t\t|\tscientific name\t|\n\
+201174\t|\tActinomycetota\t|\t\t|\tscientific name\t|\n\
+1773\t|\tMycobacterium tuberculosis\t|\t\t|\tscientific name\t|\n\
+243232\t|\tMethanocaldococcus jannaschii DSM 2661\t|\t\t|\tscientific name\t|\n";
+    let td = dir.path().join("taxdump_lineage6");
+    fs::create_dir_all(&td).expect("mkdir taxdump");
+    fs::write(td.join("nodes.dmp"), nodes_dmp).expect("nodes.dmp");
+    fs::write(td.join("names.dmp"), names_dmp).expect("names.dmp");
+    let pvtax_path = dir.path().join("lineage6.pvtax");
+    let src = TaxonomyInputSource::detect(&td).expect("detect tax");
+    TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_01").expect("build pvtax");
+    let view = TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::HeaderOnlyFastOpen).expect("open");
+    let resolver = LineageTax6Resolver::from_tax_view(&view);
+
+    assert_eq!(resolver.resolve(&view, 9_606), LineageTax6::EukNonPlastid);
+    assert_eq!(resolver.resolve(&view, 559_292), LineageTax6::EukNonPlastid);
+    assert_eq!(resolver.resolve(&view, 3_702), LineageTax6::EukPlastid);
+    assert_eq!(resolver.resolve(&view, 83_333), LineageTax6::BacGramNeg);
+    assert_eq!(resolver.resolve(&view, 224_308), LineageTax6::BacGramPos);
+    assert_eq!(resolver.resolve(&view, 1_773), LineageTax6::BacGramPos);
+    assert_eq!(resolver.resolve(&view, 243_232), LineageTax6::Arc);
+    assert_eq!(resolver.resolve(&view, 0), LineageTax6::Unknown);
+    assert_eq!(resolver.resolve(&view, 999_999_999), LineageTax6::Unknown);
+}
+
+#[test]
+fn test_nonseg_quarantine_multidomain_bucket_overflow_and_hydrophobic_sp() {
+    // 1. Multidomain loophole closed: 60-aa 65%-ID domain shared between a 700-aa oracle and an
+    //    800-aa candidate (< 10% shorter-chain coverage, well below legacy 50% cutoff) MUST be caught!
+    let shared_domain = deterministic_pseudo_seq(42_001, 60);
+    let mut oracle_long = deterministic_pseudo_seq(42_002, 320);
+    oracle_long.extend_from_slice(&shared_domain);
+    oracle_long.extend(deterministic_pseudo_seq(42_003, 320));
+
+    let mut cand_long = deterministic_pseudo_seq(42_004, 370);
+    cand_long.extend(mutate_with_exact_identity(&shared_domain, 13, 20, 7));
+    cand_long.extend(deterministic_pseudo_seq(42_005, 370));
+
+    let mut q = QuarantineIndex::default();
+    q.add_oracle_sequence(&oracle_long)
+        .expect("add long oracle");
+    q.build_homolog_index().expect("build");
+    let mut scratch = LocalHomologScratch::default();
+    assert!(
+        q.check_local_homolog(&cand_long, &mut scratch),
+        "multidomain 65%-ID 60-aa domain inside 800-aa chain must be quarantined (no 50% cov loophole)"
+    );
+    assert!(
+        q.check_local_homolog_exhaustive(&cand_long, &mut scratch),
+        "exhaustive SIMD SW must also catch multidomain homolog"
+    );
+
+    // 2. Bucket overflow (> 4,096 postings) closed: add 4,200 decoy oracles sharing `ACDE` +
+    //    one true homolog AFTER posting #4,096; must still be caught!
+    let mut q_big = QuarantineIndex::default();
+    for i in 0..4_200u64 {
+        let mut s: Vec<Residue> = b"ACDE"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        s.extend(deterministic_pseudo_seq(50_000 + i, 56));
+        q_big.add_oracle_sequence(&s).expect("add decoy");
+    }
+    let mut target_tail: Vec<Residue> = b"ACDE"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    target_tail.extend(deterministic_pseudo_seq(99_999, 60));
+    q_big.add_oracle_sequence(&target_tail).expect("add tail");
+    q_big.build_homolog_index().expect("build big");
+
+    let mut query_tail = target_tail.clone();
+    // Mutate positions outside the shared 4-mer to 55% ID
+    for i in (4..query_tail.len()).step_by(2) {
+        query_tail[i] = conservative_non_identical_sub(query_tail[i]);
+    }
+    assert!(
+        q_big.check_local_homolog(&query_tail, &mut scratch),
+        "homolog placed past posting #4,096 in a saturated 4-mer bucket must NOT escape"
+    );
+
+    // 3. Hydrophobic low-complexity TM/SP stretch (previously masked by SEG-20) must be caught!
+    let hydro_oracle: Vec<Residue> = "MKKLLVLLVLLVLLVLLVLLVLLVLLVLLVLLVLLVAAGQEDKRSWPYHTNMCIFLVALI"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mut q_hydro = QuarantineIndex::default();
+    q_hydro
+        .add_oracle_sequence(&hydro_oracle)
+        .expect("add hydro");
+    q_hydro.build_homolog_index().expect("build hydro");
+    assert!(
+        q_hydro.check_local_homolog(&hydro_oracle, &mut scratch),
+        "non-SEG quarantine must catch low-entropy hydrophobic SP/TM stretch"
+    );
+}
+
+#[test]
+fn test_pairwise_sw_cv_symmetric_permutation_invariance_and_fail_closed_verifier() {
+    let base = deterministic_pseudo_seq(70_001, 100);
+    // Pair A (len 100) and B (len 160): distinct clusters/hashes, share 45%-ID over 60 aa.
+    let mut seq_b = deterministic_pseudo_seq(70_002, 50);
+    seq_b.extend(mutate_with_exact_identity(&base[20..80], 9, 20, 3));
+    seq_b.extend(deterministic_pseudo_seq(70_003, 50));
+    // Chain C (len 130): shares 45%-ID with B's tail (transitive A ~ B ~ C).
+    let mut seq_c = deterministic_pseudo_seq(70_004, 70);
+    seq_c.extend(mutate_with_exact_identity(&seq_b[100..160], 9, 20, 5));
+    // Unrelated D (len 110).
+    let seq_d = deterministic_pseudo_seq(70_005, 110);
+
+    let mk = |acc: &'static str, seq: &'static [Residue], cid: u32, h: u64| PairwiseFoldCandidate {
+        key: FoldCandidateKey {
+            cluster_key: CanonicalClusterKey::UniRef30(cid),
+            u30_cid: Some(cid),
+            sprot_cid: None,
+            seq_hash64: h,
+            primary_class: TopoProteinClass::AlphaTm,
+            label_tier: LabelSourceTier::GoldMemProtMd,
+        },
+        accession: acc,
+        seq,
+    };
+
+    // Leak slices with Box::leak? No — build directly from borrowed slices!
+    let cands_fwd = [
+        PairwiseFoldCandidate {
+            key: FoldCandidateKey {
+                cluster_key: CanonicalClusterKey::UniRef30(1),
+                u30_cid: Some(1),
+                sprot_cid: None,
+                seq_hash64: 101,
+                primary_class: TopoProteinClass::AlphaTm,
+                label_tier: LabelSourceTier::GoldMemProtMd,
+            },
+            accession: "PA",
+            seq: &base,
+        },
+        PairwiseFoldCandidate {
+            key: FoldCandidateKey {
+                cluster_key: CanonicalClusterKey::UniRef30(2),
+                u30_cid: Some(2),
+                sprot_cid: None,
+                seq_hash64: 102,
+                primary_class: TopoProteinClass::AlphaTm,
+                label_tier: LabelSourceTier::GoldMemProtMd,
+            },
+            accession: "PB",
+            seq: &seq_b,
+        },
+        PairwiseFoldCandidate {
+            key: FoldCandidateKey {
+                cluster_key: CanonicalClusterKey::UniRef30(3),
+                u30_cid: Some(3),
+                sprot_cid: None,
+                seq_hash64: 103,
+                primary_class: TopoProteinClass::AlphaTm,
+                label_tier: LabelSourceTier::GoldMemProtMd,
+            },
+            accession: "PC",
+            seq: &seq_c,
+        },
+        PairwiseFoldCandidate {
+            key: FoldCandidateKey {
+                cluster_key: CanonicalClusterKey::UniRef30(4),
+                u30_cid: Some(4),
+                sprot_cid: None,
+                seq_hash64: 104,
+                primary_class: TopoProteinClass::AlphaTm,
+                label_tier: LabelSourceTier::GoldMemProtMd,
+            },
+            accession: "PD",
+            seq: &seq_d,
+        },
+    ];
+    let _ = mk;
+
+    let (folds_fwd, edges_fwd) = assign_pairwise_sw_stratified_folds(&cands_fwd);
+    assert!(edges_fwd >= 2, "must unite transitive SW edges A~B~C");
+    assert_eq!(folds_fwd[0], folds_fwd[1]);
+    assert_eq!(folds_fwd[1], folds_fwd[2]);
+
+    // Reverse input permutation -> identical fold assignment per accession (permutation invariance)!
+    let cands_rev = [cands_fwd[3], cands_fwd[2], cands_fwd[1], cands_fwd[0]];
+    let (folds_rev, edges_rev) = assign_pairwise_sw_stratified_folds(&cands_rev);
+    assert_eq!(edges_fwd, edges_rev);
+    assert_eq!(folds_fwd[0], folds_rev[3]);
+    assert_eq!(folds_fwd[1], folds_rev[2]);
+    assert_eq!(folds_fwd[2], folds_rev[1]);
+    assert_eq!(folds_fwd[3], folds_rev[0]);
+
+    let receipt = verify_cross_fold_zero_leakage(&cands_fwd, &folds_fwd, edges_fwd, true)
+        .expect("clean cross-fold verification");
+    assert!(receipt.is_zero());
+    assert!(receipt.exhaustive_sw_verified);
+
+    // Forged fold assignment separating PA and PB MUST fail closed!
+    let mut forged = folds_fwd;
+    forged[1] = (forged[0] + 1) % 5;
+    let err = verify_cross_fold_zero_leakage(&cands_fwd, &forged, edges_fwd, true)
+        .expect_err("forged cross-fold SW leak must fail closed");
+    assert!(err.to_string().contains("sw_pairs_30pct="));
+}
+
+#[test]
+fn test_memprotmd_spdx_allowlist_whole_chain_multi_pdb_and_nag_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Fail-closed SPDX allowlist rejection (`CC-BY-NC-4.0` forbidden).
+    let bad_mpm = dir.path().join("bad_mpm.tsv");
+    fs::write(
+        &bad_mpm,
+        "accession\ttax_id\tpdb_id\tchain_id\tresolution\ttm_class\tspans\tspan_directions\tmodeled_intervals\tspdx_license\tsequence\n\
+         P11111\t9606\t1abc\tA\t2.0\talpha\t30..50\t1\t1..100\tCC-BY-NC-4.0\t\n",
+    )
+    .expect("write bad mpm");
+    assert!(
+        parse_memprotmd_tsv(&bad_mpm).is_err(),
+        "non-commercial SPDX license must fail closed"
+    );
+
+    let bad_nag = dir.path().join("bad_nag.tsv");
+    fs::write(
+        &bad_nag,
+        "accession\tpdb_id\tchain_id\tpos_1based\tspdx_license\n\
+         P11111\t1abc\tA\t15\tOPM-ACADEMIC\n",
+    )
+    .expect("write bad nag");
+    assert!(
+        parse_nag_anchors_tsv(&bad_nag).is_err(),
+        "non-allowlisted NAG SPDX license must fail closed"
+    );
+
+    // 2. Whole-chain atomicity: non-alternating directions & out-of-bounds spans rejected.
+    let valid_rec = MemProtMdRecord {
+        accession: "P22222".to_owned(),
+        tax_id: 9606,
+        pdb_id: "2abc".to_owned(),
+        chain_id: "A".to_owned(),
+        resolution_angstrom: 2.1,
+        tm_class: TransmemKind::AlphaHelical,
+        modeled_intervals: vec![Span1Based {
+            start_1based: 1,
+            end_1based: 120,
+        }],
+        spans: vec![
+            Span1Based {
+                start_1based: 30,
+                end_1based: 50,
+            },
+            Span1Based {
+                start_1based: 70,
+                end_1based: 90,
+            },
+        ],
+        span_directions: vec![1, -1],
+        spdx_license: CommercialSpdxLicense::CcBy40,
+        inline_sequence: None,
+    };
+    assert!(validate_memprotmd_whole_chain(&valid_rec, 120).is_some());
+    assert!(validate_memprotmd_whole_chain(&valid_rec, 85).is_none()); // Out-of-bounds span!
+    let mut bad_dir = valid_rec.clone();
+    bad_dir.span_directions = vec![1, 1]; // Non-alternating!
+    assert!(validate_memprotmd_whole_chain(&bad_dir, 120).is_none());
+
+    // Deterministic multi-PDB selection: higher modeled coverage beats better resolution.
+    let mut shorter_hi_res = valid_rec.clone();
+    shorter_hi_res.pdb_id = "1aaa".to_owned();
+    shorter_hi_res.resolution_angstrom = 1.2;
+    shorter_hi_res.modeled_intervals = vec![Span1Based {
+        start_1based: 25,
+        end_1based: 95,
+    }];
+    let best_a =
+        select_best_memprotmd_by_accession(vec![shorter_hi_res.clone(), valid_rec.clone()]);
+    let best_b = select_best_memprotmd_by_accession(vec![valid_rec.clone(), shorter_hi_res]);
+    assert_eq!(best_a["P22222"].pdb_id, "2abc");
+    assert_eq!(best_b["P22222"].pdb_id, "2abc");
+}
+
+#[test]
+fn test_eukaryotic_alphatm_nag_parity_anti_sp_and_organellar_exclusion() {
+    let spans = [
+        Span1Based {
+            start_1based: 30,
+            end_1based: 50,
+        },
+        Span1Based {
+            start_1based: 70,
+            end_1based: 90,
+        },
+    ];
+    let mut seq = vec![Residue::A; 120];
+    // Put canonical N-X-T sequon at 1-based pos 60 (loop 1, between TM1 30..50 and TM2 70..90).
+    seq[59] = Residue::N;
+    seq[60] = Residue::G;
+    seq[61] = Residue::T;
+    let obs = vec![true; 120];
+    let anchor_l1 = [NagOrientationAnchor {
+        accession: "P22222".to_owned(),
+        pdb_id: "2abc".to_owned(),
+        chain_id: "A".to_owned(),
+        pos_1based: 60,
+        spdx_license: CommercialSpdxLicense::Cc010,
+    }];
+
+    // Eukaryotic AlphaTM with unverified rule-only SP: loop 0 MUST be omitted (Anti-SP safe),
+    // while loops 1 and 2 are fully oriented (`Outside` on loop 1, `Inside` on loop 2)!
+    let doms = synthesize_nag_oriented_topo_doms(&NagOrientationContext {
+        seq: &seq,
+        coarse_tax: CoarseTaxonomy::Euk,
+        primary_class: TopoProteinClass::AlphaTm,
+        parsed_transits: &[],
+        verified_sorting: None,
+        has_rule_only_sorting: true,
+        tm_spans: &spans,
+        slab_observed: &obs,
+        earliest_modeled_1based: 1,
+        anchors: &anchor_l1,
+    });
+    assert_eq!(doms.len(), 2);
+    assert_eq!(doms[0].start_1based, 51);
+    assert_eq!(doms[0].end_1based, 69);
+    assert_eq!(doms[0].side, TopoDomSide::Outside);
+    assert_eq!(doms[1].start_1based, 91);
+    assert_eq!(doms[1].end_1based, 120);
+    assert_eq!(doms[1].side, TopoDomSide::Inside);
+
+    // Bacterial BetaOmp MUST NOT receive NAG Outside anchoring (PglB is periplasmic).
+    let doms_bac = synthesize_nag_oriented_topo_doms(&NagOrientationContext {
+        seq: &seq,
+        coarse_tax: CoarseTaxonomy::Bac,
+        primary_class: TopoProteinClass::BetaOmp,
+        parsed_transits: &[],
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &spans,
+        slab_observed: &obs,
+        earliest_modeled_1based: 1,
+        anchors: &anchor_l1,
+    });
+    assert!(doms_bac.is_empty());
+
+    // Eukaryotic AlphaTM with parsed mTP transit peptide MUST be excluded from NAG anchoring.
+    let mtp_ft = [ParsedTransitFt {
+        end_1based: Some(20),
+        kind: TransitKind::Mtp,
+        evidence: FtEvidenceTier::RuleOnly,
+        not_cleaved: false,
+    }];
+    let doms_mtp = synthesize_nag_oriented_topo_doms(&NagOrientationContext {
+        seq: &seq,
+        coarse_tax: CoarseTaxonomy::Euk,
+        primary_class: TopoProteinClass::AlphaTm,
+        parsed_transits: &mtp_ft,
+        verified_sorting: None,
+        has_rule_only_sorting: true,
+        tm_spans: &spans,
+        slab_observed: &obs,
+        earliest_modeled_1based: 1,
+        anchors: &anchor_l1,
+    });
+    assert!(doms_mtp.is_empty());
+
+    // Conflicting NAG anchors on adjacent loops (loop 1 and loop 2) -> empty (fallback unoriented).
+    seq[99] = Residue::N;
+    seq[100] = Residue::A;
+    seq[101] = Residue::S;
+    let conflict_anchors = [
+        anchor_l1[0].clone(),
+        NagOrientationAnchor {
+            accession: "P22222".to_owned(),
+            pdb_id: "2abc".to_owned(),
+            chain_id: "A".to_owned(),
+            pos_1based: 100,
+            spdx_license: CommercialSpdxLicense::Cc010,
+        },
+    ];
+    let doms_conflict = synthesize_nag_oriented_topo_doms(&NagOrientationContext {
+        seq: &seq,
+        coarse_tax: CoarseTaxonomy::Euk,
+        primary_class: TopoProteinClass::AlphaTm,
+        parsed_transits: &[],
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &spans,
+        slab_observed: &obs,
+        earliest_modeled_1based: 1,
+        anchors: &conflict_anchors,
+    });
+    assert!(doms_conflict.is_empty());
+}
+
+struct StrictV4FixturePaths {
+    pvtax: PathBuf,
+    sprot_path: PathBuf,
+    u30_path: PathBuf,
+    p3d_path: PathBuf,
+    sorting_tsv: PathBuf,
+    soluble_tsv: PathBuf,
+    mpm_tsv: PathBuf,
+    nag_tsv: PathBuf,
+}
+
+fn build_strict_v4_fixture(dir: &Path) -> StrictV4FixturePaths {
+    let pvtax = build_synthetic_tax(dir);
+    let seq_eco250 = deterministic_pseudo_seq(91_001, 90);
+    let seq_eco305 = deterministic_pseudo_seq(91_002, 90);
+    let mut seq_tat_sim_rev = deterministic_pseudo_seq(91_003, 90);
+    seq_tat_sim_rev[4] = Residue::R;
+    seq_tat_sim_rev[5] = Residue::R;
+    let mut seq_tat_unrev = deterministic_pseudo_seq(91_004, 90);
+    seq_tat_unrev[4] = Residue::R;
+    seq_tat_unrev[5] = Residue::R;
+    let mut seq_mpm_joined = deterministic_pseudo_seq(91_005, 110);
+    // Sec/SPI (1..20) places loop 0 (21..29) Outside -> TM1 (30..50) Out->In -> loop 1 Inside
+    // -> TM2 (70..90) In->Out -> loop 2 (91..110) Outside (lumenal, where OST adds NAG at pos 100).
+    seq_mpm_joined[99] = Residue::N;
+    seq_mpm_joined[100] = Residue::G;
+    seq_mpm_joined[101] = Residue::T;
+    let seq_mpm_conflict = deterministic_pseudo_seq(91_006, 95);
+    let seq_inline_only = deterministic_pseudo_seq(91_007, 92);
+
+    let (sprot_path, u30_path) = write_synthetic_vaults(
+        dir,
+        &[
+            ("V40001", &seq_eco250),
+            ("V40002", &seq_eco305),
+            ("V40003", &seq_tat_sim_rev),
+            ("V40004", &seq_tat_unrev),
+            ("V40005", &seq_mpm_joined),
+            ("V40006", &seq_mpm_conflict),
+        ],
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 84),
+        &make_seq("MTTTTQQQQEEEERRRRDDDD", 83),
+    );
+    let p3d_path = dir.join("v4.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(make_chain_input(
+        "V40002",
+        StructureSource::AfdbSwissProt,
+        0,
+        seq_eco305.clone(),
+        Some(vec![91u8; seq_eco305.len()]),
+    ))
+    .expect("add afdb");
+    pw.finish(&p3d_path).expect("finish p3d");
+
+    let sorting_tsv = dir.join("v4_sorting.tsv");
+    fs::write(
+        &sorting_tsv,
+        format!(
+            "Entry\tEntry Name\tReviewed\tOrganism (ID)\tSignal peptide\tTransit peptide\tTransmembrane\tTopological domain\tIntramembrane\tLipidation\tSubcellular location [CC]\tKeywords\tPDB\tLength\tSequence\n\
+             V40001\tS1_HUMAN\treviewed\t9606\tSIGNAL 1..18; /evidence=\"ECO:0000250\"\t\t\t\t\t\tSecreted\tSignal\t\t90\t{s1}\n\
+             V40002\tS2_HUMAN\treviewed\t9606\tSIGNAL 1..18; /evidence=\"ECO:0000305\"\t\t\t\t\t\tSecreted\tSignal\t\t90\t{s2}\n\
+             V40003\tT1_ECOLI\treviewed\t562\tSIGNAL 1..20; /note=\"Tat-type signal\"; /evidence=\"ECO:0000250\"\t\t\t\t\t\tPeriplasm\tSignal\t\t90\t{s3}\n\
+             V40004\tT2_ECOLI\tunreviewed\t562\tSIGNAL 1..20; /note=\"Tat-type signal\"; /evidence=\"ECO:0000255\"\t\t\t\t\t\tPeriplasm\tSignal\t\t90\t{s4}\n\
+             V40005\tM1_HUMAN\treviewed\t9606\tSIGNAL 1..20; /evidence=\"ECO:0000269\"\t\tTRANSMEM 30..50; /note=\"Helical\"; /evidence=\"ECO:0000255\"\t\t\t\tMembrane\tTransmembrane\t\t110\t{s5}\n\
+             V40007\tI1_HUMAN\tunreviewed\t9606\tSIGNAL 1..19; /evidence=\"ECO:0000269\"\t\t\t\t\t\tSecreted\tSignal\t\t92\t{s7}\n",
+            s1 = seq_to_string(&seq_eco250),
+            s2 = seq_to_string(&seq_eco305),
+            s3 = seq_to_string(&seq_tat_sim_rev),
+            s4 = seq_to_string(&seq_tat_unrev),
+            s5 = seq_to_string(&seq_mpm_joined),
+            s7 = seq_to_string(&seq_inline_only),
+        ),
+    )
+    .expect("write sorting");
+
+    let soluble_tsv = dir.join("v4_soluble.tsv");
+    fs::write(
+        &soluble_tsv,
+        format!(
+            "Entry\tEntry Name\tReviewed\tOrganism (ID)\tSubcellular location [CC]\tKeywords\tPDB\tLength\tSequence\thard_negative_clan\n\
+             V40006\tC1_HUMAN\treviewed\t9606\tSUBCELLULAR LOCATION: Cytoplasm {{ECO:0000269|PubMed:1}}.\tCytoplasm\t\t95\t{s6}\tWalker-A\n",
+            s6 = seq_to_string(&seq_mpm_conflict),
+        ),
+    )
+    .expect("write soluble");
+
+    let mpm_tsv = dir.join("v4_mpm.tsv");
+    fs::write(
+        &mpm_tsv,
+        format!(
+            "accession\ttax_id\tpdb_id\tchain_id\tresolution\ttm_class\tspans\tspan_directions\tmodeled_intervals\tspdx_license\tsequence\n\
+             V40005\t9606\t5abc\tA\t2.2\talpha\t30..50;70..90\t1;-1\t21..110\tCC-BY-4.0\t{s5}\n\
+             V40006\t9606\t6abc\tA\t2.0\talpha\t25..45\t1\t1..95\tCC-BY-4.0\t{s6}\n",
+            s5 = seq_to_string(&seq_mpm_joined),
+            s6 = seq_to_string(&seq_mpm_conflict),
+        ),
+    )
+    .expect("write mpm");
+
+    let nag_tsv = dir.join("v4_nag.tsv");
+    fs::write(
+        &nag_tsv,
+        "accession\tpdb_id\tchain_id\tpos_1based\tspdx_license\n\
+         V40005\t5abc\tA\t100\tCC0-1.0\n",
+    )
+    .expect("write nag");
+
+    StrictV4FixturePaths {
+        pvtax,
+        sprot_path,
+        u30_path,
+        p3d_path,
+        sorting_tsv,
+        soluble_tsv,
+        mpm_tsv,
+        nag_tsv,
+    }
+}
+
+#[test]
+fn test_strict_v4_evidence_monotone_motifs_reviewed_gate_memprotmd_join_and_zero_slab() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fx = build_strict_v4_fixture(dir.path());
+    let out_dir = dir.path().join("out_v4");
+    let mpm_paths = [fx.mpm_tsv];
+    let nag_paths = [fx.nag_tsv];
+    let mut cfg = TopoExtractConfig::with_defaults(TopoExtractPaths {
+        u30_vault: &fx.u30_path,
+        sprot_vault: &fx.sprot_path,
+        p3d_vault: &fx.p3d_path,
+        tax_pvtax: &fx.pvtax,
+        sorting_tm_tsv: &fx.sorting_tsv,
+        soluble_pe1_tsv: &fx.soluble_tsv,
+        exclude_tsvs: &[],
+        exclude_fastas: &[],
+        out_dir: &out_dir,
+    });
+    cfg.msa_mode = MsaExtractMode::PrimaryCluster;
+    cfg.memprotmd_tsvs = &mpm_paths;
+    cfg.nag_anchors_tsvs = &nag_paths;
+
+    let manifest = run_topo_extract_pipeline(&cfg).expect("run v4 pipeline");
+    assert_eq!(manifest.format_magic, "PVTSHD03");
+    assert_eq!(manifest.struct3d_channels, 6);
+    assert_eq!(manifest.skipped.skipped_memprotmd_soluble_conflict, 1);
+    assert_eq!(manifest.skipped.skipped_strict_v4_evidence, 1);
+
+    let prov = manifest
+        .clean_v4_provenance
+        .as_ref()
+        .expect("clean_v4_provenance");
+    assert_eq!(prov.silver_slab_3d_count, 0);
+    assert_eq!(prov.unannotated_or_250_silver_count, 0);
+    assert_eq!(prov.memprotmd_admitted_count, 1);
+    assert_eq!(prov.memprotmd_nag_oriented_count, 1);
+    assert!(prov.state_3di_covered_residues > 0);
+    assert!(
+        manifest
+            .cross_fold_verification
+            .as_ref()
+            .expect("cross_fold")
+            .is_zero()
+    );
+
+    let raw = fs::read(out_dir.join("shard_000.pvtshd")).expect("read v4 shard");
+    let view = PvtshdShardView::parse_and_validate(&raw).expect("validate v4 shard");
+    let accs: Vec<&str> = (0..view.records.len())
+        .filter_map(|i| view.accession(i))
+        .collect();
+    assert_eq!(accs, vec!["V40002", "V40003", "V40005", "V40007"]);
+    let r5 = view.records[2];
+    assert_eq!(r5.label_tier, LabelSourceTier::GoldMemProtMd as u8);
+    assert_eq!(r5.cleavage_pos, 20);
+    assert_ne!(r5.presence_flags & presence_flags::HAS_MEMPROTMD_LABEL, 0);
+    assert_ne!(r5.presence_flags & presence_flags::HAS_ORIENTED_TOPO_DOM, 0);
+    assert_ne!(r5.presence_flags & presence_flags::HAS_GOLD269_CLEAVAGE, 0);
 }

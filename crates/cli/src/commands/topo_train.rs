@@ -1,6 +1,6 @@
 //! CLI subcommand handler for `pvault extract-topo-train`.
 
-use crate::ExtractTopoTrainArgs;
+use crate::{CliTopoCvMode, ExtractTopoTrainArgs};
 use pvault_topo_train::features_3d::SlabConfidenceGate;
 use pvault_topo_train::shard_io::TopoTrainManifest;
 use pvault_topo_train::{TopoExtractConfig, run_topo_extract_pipeline};
@@ -25,6 +25,9 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
         sorting_tm_tsv: &args.sorting_tm_tsv,
         supplement_sorting_tsvs: &args.supplement_sorting_tsv,
         soluble_pe1_tsv: &args.soluble_pe1_tsv,
+        extra_soluble_tsvs: &args.extra_soluble_tsv,
+        memprotmd_tsvs: &args.memprotmd_tsv,
+        nag_anchors_tsvs: &args.nag_anchors_tsv,
         exclude_tsvs: &args.exclude_tsv,
         exclude_fastas: &args.exclude_fasta,
         out_dir: &args.out_dir,
@@ -40,6 +43,9 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
         },
         scan_p3d_beta_omp: args.scan_p3d_beta_omp,
         shard_format: args.shard_format.into(),
+        evidence_policy: args.evidence_policy.into(),
+        silver_slab_policy: args.silver_slab_policy.into(),
+        pairwise_cv_sw: args.cv_mode == CliTopoCvMode::PairwiseSw,
     };
     let manifest = run_topo_extract_pipeline(&cfg)?;
     if args.json {
@@ -84,7 +90,7 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
         );
     }
     println!(
-        "  Quarantine Verified: acc={} seq_hash={} u30_cluster={} sprot_cluster={} (dropped={})",
+        "  Quarantine Verified: acc={} seq_hash={} u30_cluster={} sprot_cluster={} local_homolog={} (dropped={}, exhaustive_sw={})",
         manifest.quarantine.post_build_verification.overlap_acc,
         manifest.quarantine.post_build_verification.overlap_seq_hash,
         manifest
@@ -95,8 +101,35 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
             .quarantine
             .post_build_verification
             .overlap_sprot_cluster,
-        manifest.skipped.skipped_quarantined
+        manifest
+            .quarantine
+            .post_build_verification
+            .overlap_local_homolog_30pct,
+        manifest.skipped.skipped_quarantined,
+        manifest.quarantine.dropped_by_exhaustive_sw
     );
+    if let Some(ref cf) = manifest.cross_fold_verification {
+        println!(
+            "  Cross-Fold Verified: sw_pairs={} dup_hash={} shared_u30={} shared_sprot={} (sw_edges_added={}, exhaustive={})",
+            cf.cross_fold_pairs_30pct,
+            cf.cross_fold_dup_seq_hash,
+            cf.cross_fold_shared_u30,
+            cf.cross_fold_shared_sprot,
+            cf.pairwise_sw_edges_added,
+            cf.exhaustive_sw_verified
+        );
+    }
+    if let Some(ref prov) = manifest.clean_v4_provenance {
+        println!(
+            "  Clean v4 Provenance: SilverSlab3d={} | Unannot/250={} | MemProtMD={} (NAG-orient={}) | HardNegGlob={} | State3Di-res={}",
+            prov.silver_slab_3d_count,
+            prov.unannotated_or_250_silver_count,
+            prov.memprotmd_admitted_count,
+            prov.memprotmd_nag_oriented_count,
+            prov.hard_negative_globular_count,
+            prov.state_3di_covered_residues
+        );
+    }
     println!(
         "  Telemetry:           {:.2}s ({:.1} proteins/s, {:.2} MiB shards, peak RSS={:.1} MiB, anon RSS={:.1} MiB)",
         manifest.telemetry.elapsed_secs,

@@ -437,7 +437,10 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             assert!(args.bias_audit_report.is_some());
             assert!(args.supplement_sorting_tsv.is_empty());
             assert!(!args.scan_p3d_beta_omp);
-            assert_eq!(args.shard_format, CliTopoShardFormat::V2);
+            assert_eq!(args.shard_format, CliTopoShardFormat::V3);
+            assert_eq!(args.evidence_policy, CliTopoEvidencePolicy::StrictV4);
+            assert_eq!(args.silver_slab_policy, CliTopoSilverSlabPolicy::Disabled);
+            assert_eq!(args.cv_mode, CliTopoCvMode::PairwiseSw);
         }
         other => panic!("expected ExtractTopoTrain subcommand, got {other:?}"),
     }
@@ -498,17 +501,38 @@ fn test_extract_topo_train_v2_additive_flags() {
         "supp2.tsv",
         "--soluble-pe1-tsv",
         "soluble.tsv",
+        "--extra-soluble-tsv",
+        "hard_neg.tsv",
+        "--memprotmd-tsv",
+        "memprotmd.tsv",
+        "--nag-anchors-tsv",
+        "nag.tsv",
         "--out-dir",
         "out_v2",
         "--scan-p3d-beta-omp",
         "--shard-format",
         "v1",
+        "--evidence-policy",
+        "legacy-v2",
+        "--silver-slab-policy",
+        "enabled-legacy",
+        "--cv-mode",
+        "cluster-only",
     ]);
     match topo_v2_parsed.map(|c| c.command) {
         Ok(Commands::ExtractTopoTrain(args)) => {
             assert_eq!(args.supplement_sorting_tsv.len(), 2);
+            assert_eq!(args.extra_soluble_tsv.len(), 1);
+            assert_eq!(args.memprotmd_tsv.len(), 1);
+            assert_eq!(args.nag_anchors_tsv.len(), 1);
             assert!(args.scan_p3d_beta_omp);
             assert_eq!(args.shard_format, CliTopoShardFormat::V1);
+            assert_eq!(args.evidence_policy, CliTopoEvidencePolicy::LegacyV2);
+            assert_eq!(
+                args.silver_slab_policy,
+                CliTopoSilverSlabPolicy::EnabledLegacy
+            );
+            assert_eq!(args.cv_mode, CliTopoCvMode::ClusterOnly);
         }
         other => panic!("expected ExtractTopoTrain v2 flags, got {other:?}"),
     }
