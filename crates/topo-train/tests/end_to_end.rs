@@ -137,6 +137,7 @@ fn test_crf_13state_disjoint_graph_bipartite_adjacent_intramem_and_anti_sp_poiso
         intramems: &[],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 1,
     })
     .expect("immediate SecSpi->AlphaTmOutToIn must be satisfiable");
@@ -184,6 +185,7 @@ fn test_crf_adjacent_tm_junctions_and_intramem_masks() {
         }],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 1,
     })
     .expect("adjacent TM + same-side INTRAMEM must be satisfiable");
@@ -216,6 +218,7 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         intramems: &[],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 1,
     })
     .expect("rule-only-SP BetaOMP must be satisfiable");
@@ -245,6 +248,7 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         intramems: &[],
         slab_observed: Some(&obs_afdb),
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 1,
     })
     .expect("AFDB slab unobserved N-term");
@@ -274,6 +278,7 @@ fn test_crf_anti_sp_poisoning_and_silver_slab_unobserved_masks() {
         intramems: &[],
         slab_observed: Some(&obs_internal),
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 1,
     })
     .expect("internal unobserved span");
@@ -2654,6 +2659,7 @@ fn test_silver_slab_partial_non_tm_masking_and_gold_strictness() {
         intramems: &[],
         slab_observed: Some(&obs),
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 10,
     })
     .expect("SilverSlab3d AlphaTM v3 mask");
@@ -2700,6 +2706,7 @@ fn test_silver_slab_partial_non_tm_masking_and_gold_strictness() {
         intramems: &[],
         slab_observed: Some(&obs),
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 10,
     })
     .expect("SilverSlab3d BetaOMP v3 mask");
@@ -2734,6 +2741,7 @@ fn test_silver_slab_partial_non_tm_masking_and_gold_strictness() {
         intramems: &[],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 10,
     })
     .expect("Gold269 AlphaTM strict mask");
@@ -2756,6 +2764,7 @@ fn test_crf_duration_10_satisfiability_and_relaxation_edge_cases() {
         intramems: &[],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: 10,
     };
 
@@ -3576,4 +3585,254 @@ fn test_strict_v4_evidence_monotone_motifs_reviewed_gate_memprotmd_join_and_zero
     assert_ne!(r5.presence_flags & presence_flags::HAS_MEMPROTMD_LABEL, 0);
     assert_ne!(r5.presence_flags & presence_flags::HAS_ORIENTED_TOPO_DOM, 0);
     assert_ne!(r5.presence_flags & presence_flags::HAS_GOLD269_CLEAVAGE, 0);
+}
+
+#[test]
+fn test_gold_memprotmd_alpha_headgroup_collar_and_nag_protection() {
+    use pvault_topo_train::crf_labels::{
+        CrfMaskBuildSpec, SilverSlabNonTmPolicy, SortingPrefixSpec, Span1Based,
+        build_crf_label_masks, verify_label_mask_satisfiable_with_min_tm_duration,
+    };
+
+    // Oriented AlphaTM (`MEMPROTMD_ALPHA_COLLAR` ±5 aa) with verified Sec/SPI 1..20,
+    // acyl-tail core 30..42 (13 aa, TM_OUT_TO_IN) and 70..82 (13 aa, TM_IN_TO_OUT), plus a
+    // covalent NAG anchor at 1-based pos 85 (within 5 aa of core 2 C-end 82).
+    let obs = vec![true; 110];
+    let alpha = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 110,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Euk,
+        verified_sorting: Some(SortingPrefixSpec {
+            state_bit: crf_state::SEC_SPI,
+            exact_end_1based: Some(20),
+        }),
+        has_rule_only_sorting: false,
+        tm_spans: &[
+            Span1Based {
+                start_1based: 30,
+                end_1based: 42,
+            },
+            Span1Based {
+                start_1based: 70,
+                end_1based: 82,
+            },
+        ],
+        topo_doms: &[
+            ParsedTopoDomFt {
+                start_1based: 21,
+                end_1based: 29,
+                side: TopoDomSide::Outside,
+                evidence: FtEvidenceTier::Gold269,
+            },
+            ParsedTopoDomFt {
+                start_1based: 43,
+                end_1based: 69,
+                side: TopoDomSide::Inside,
+                evidence: FtEvidenceTier::Gold269,
+            },
+            ParsedTopoDomFt {
+                start_1based: 83,
+                end_1based: 110,
+                side: TopoDomSide::Outside,
+                evidence: FtEvidenceTier::Gold269,
+            },
+        ],
+        intramems: &[],
+        slab_observed: Some(&obs),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::MEMPROTMD_ALPHA_COLLAR,
+        protected_loop_positions_1based: &[85],
+        min_tm_duration_aa: 10,
+    })
+    .expect("oriented GoldMemProtMd AlphaTM collar mask");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &alpha.label_masks,
+        10
+    ));
+    assert_eq!(alpha.label_masks[19], crf_state::SEC_SPI);
+    assert_eq!(alpha.label_masks[23], crf_state::OUTSIDE);
+    assert_eq!(
+        alpha.label_masks[24],
+        crf_state::OUTSIDE | crf_state::ALPHA_TM_OUT_TO_IN
+    );
+    assert_eq!(
+        alpha.label_masks[28],
+        crf_state::OUTSIDE | crf_state::ALPHA_TM_OUT_TO_IN
+    );
+    assert_eq!(alpha.label_masks[29], crf_state::ALPHA_TM_OUT_TO_IN);
+    assert_eq!(alpha.label_masks[41], crf_state::ALPHA_TM_OUT_TO_IN);
+    assert_eq!(
+        alpha.label_masks[42],
+        crf_state::INSIDE | crf_state::ALPHA_TM_OUT_TO_IN
+    );
+    assert_eq!(
+        alpha.label_masks[46],
+        crf_state::INSIDE | crf_state::ALPHA_TM_OUT_TO_IN
+    );
+    assert_eq!(alpha.label_masks[47], crf_state::INSIDE);
+    assert_eq!(alpha.label_masks[63], crf_state::INSIDE);
+    // C-collar of span 2 widens pos 83..84, then STOPS at NAG pos 85 (idx 84).
+    assert_eq!(
+        alpha.label_masks[82],
+        crf_state::OUTSIDE | crf_state::ALPHA_TM_IN_TO_OUT
+    );
+    assert_eq!(
+        alpha.label_masks[83],
+        crf_state::OUTSIDE | crf_state::ALPHA_TM_IN_TO_OUT
+    );
+    assert_eq!(alpha.label_masks[84], crf_state::OUTSIDE);
+    assert_eq!(alpha.label_masks[85], crf_state::OUTSIDE);
+}
+
+#[test]
+fn test_gold_memprotmd_beta_and_unoriented_headgroup_collar() {
+    use pvault_topo_train::crf_labels::{
+        CrfMaskBuildSpec, SilverSlabNonTmPolicy, Span1Based, build_crf_label_masks,
+        verify_label_mask_satisfiable_with_min_tm_duration,
+    };
+
+    let obs = vec![true; 80];
+    // 1. Oriented BetaOMP (`MEMPROTMD_BETA_COLLAR` ±3 aa) with 6-aa acyl-tail core strands.
+    let beta = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 80,
+        primary_class: TopoProteinClass::BetaOmp,
+        coarse_tax: CoarseTaxonomy::Bac,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &[
+            Span1Based {
+                start_1based: 20,
+                end_1based: 25,
+            },
+            Span1Based {
+                start_1based: 45,
+                end_1based: 50,
+            },
+        ],
+        topo_doms: &[
+            ParsedTopoDomFt {
+                start_1based: 1,
+                end_1based: 19,
+                side: TopoDomSide::Periplasmic,
+                evidence: FtEvidenceTier::Curated305,
+            },
+            ParsedTopoDomFt {
+                start_1based: 26,
+                end_1based: 44,
+                side: TopoDomSide::Outside,
+                evidence: FtEvidenceTier::Curated305,
+            },
+            ParsedTopoDomFt {
+                start_1based: 51,
+                end_1based: 80,
+                side: TopoDomSide::Periplasmic,
+                evidence: FtEvidenceTier::Curated305,
+            },
+        ],
+        intramems: &[],
+        slab_observed: Some(&obs),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::MEMPROTMD_BETA_COLLAR,
+        protected_loop_positions_1based: &[],
+        min_tm_duration_aa: 10,
+    })
+    .expect("oriented GoldMemProtMd BetaOMP collar mask");
+    assert!(verify_label_mask_satisfiable_with_min_tm_duration(
+        &beta.label_masks,
+        10
+    ));
+    assert_eq!(beta.label_masks[15], crf_state::OMP_PERIPLASM);
+    assert_eq!(
+        beta.label_masks[16],
+        crf_state::OMP_PERIPLASM | crf_state::BETA_OMP_IN_TO_OUT
+    );
+    assert_eq!(beta.label_masks[19], crf_state::BETA_OMP_IN_TO_OUT);
+    assert_eq!(
+        beta.label_masks[25],
+        crf_state::OMP_OUTSIDE | crf_state::BETA_OMP_IN_TO_OUT
+    );
+    assert_eq!(beta.label_masks[28], crf_state::OMP_OUTSIDE);
+
+    // 2. Unoriented AlphaTM (`MEMPROTMD_ALPHA_COLLAR` ±5 aa): collar becomes ALPHA_WILDCARD_MASK
+    // while deep observed loops stay ALPHA_LOOP_MASK and core stays ALPHA_TM_MASK.
+    let unoriented = build_crf_label_masks(&CrfMaskBuildSpec {
+        seq_len: 80,
+        primary_class: TopoProteinClass::AlphaTm,
+        coarse_tax: CoarseTaxonomy::Bac,
+        verified_sorting: None,
+        has_rule_only_sorting: false,
+        tm_spans: &[Span1Based {
+            start_1based: 30,
+            end_1based: 42,
+        }],
+        topo_doms: &[],
+        intramems: &[],
+        slab_observed: Some(&obs),
+        silver_slab_non_tm_policy: SilverSlabNonTmPolicy::MEMPROTMD_ALPHA_COLLAR,
+        protected_loop_positions_1based: &[],
+        min_tm_duration_aa: 10,
+    })
+    .expect("unoriented GoldMemProtMd AlphaTM collar mask");
+    assert_eq!(unoriented.label_masks[23], crf_state::ALPHA_LOOP_MASK);
+    assert_eq!(unoriented.label_masks[24], crf_state::ALPHA_WILDCARD_MASK);
+    assert_eq!(unoriented.label_masks[29], crf_state::ALPHA_TM_MASK);
+    assert_eq!(unoriented.label_masks[42], crf_state::ALPHA_WILDCARD_MASK);
+    assert_eq!(unoriented.label_masks[47], crf_state::ALPHA_LOOP_MASK);
+}
+
+#[test]
+fn test_hoisted_pass1_profile_long_query_uses_i32_simd_parity() {
+    use pvault_topo_train::quarantine_homolog::{
+        HoistedPairwiseQuery, LocalHomologIndex, LocalHomologScratch, PairwiseSwDbStats,
+        PairwiseSwScratch,
+    };
+
+    // Build deterministic 1,200-aa (> 1024 aa) query, homologous target (shared 80-aa domain at
+    // ~75% identity in unrelated flanks), and non-homologous decoy.
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    let mut rand_seq = |len: usize| -> Vec<Residue> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.push(Residue::ALL[(rng >> 33) as usize % 20]);
+        }
+        out
+    };
+    let query = rand_seq(1_200);
+    let mut homolog = rand_seq(1_250);
+    for k in 0..80 {
+        homolog[600 + k] = if k % 4 == 0 {
+            Residue::ALL[(query[400 + k].as_usize() + 1) % 20]
+        } else {
+            query[400 + k]
+        };
+    }
+    let decoy = rand_seq(1_250);
+
+    let seqs: [&[Residue]; 3] = [&query, &homolog, &decoy];
+    let db_stats = PairwiseSwDbStats::from_sequences(&seqs);
+    let hoisted = HoistedPairwiseQuery::new(&query, db_stats);
+    assert!(
+        hoisted.uses_i32_simd_full(),
+        "1,200-aa (>1024 aa) query MUST activate 8-lane StripedLocalSwProfileI32 (negative -11/-1 gaps)"
+    );
+
+    let mut pw_scratch = PairwiseSwScratch::default();
+    assert!(hoisted.matches_target(&homolog, &mut pw_scratch));
+    assert!(!hoisted.matches_target(&decoy, &mut pw_scratch));
+
+    // Exact parity against LocalHomologIndex::find_oracle_match_exhaustive.
+    let mut offsets = vec![0u32];
+    let mut residues = Vec::new();
+    residues.extend_from_slice(&decoy);
+    offsets.push(u32::try_from(residues.len()).expect("u32 len"));
+    residues.extend_from_slice(&homolog);
+    offsets.push(u32::try_from(residues.len()).expect("u32 len"));
+    let idx = LocalHomologIndex::build(offsets, residues).expect("build long-query index");
+    let mut q_scratch = LocalHomologScratch::default();
+    let hit = idx
+        .find_oracle_match_exhaustive(&query, &mut q_scratch)
+        .expect("exhaustive I32 SIMD sweep must detect 1,200-aa homolog");
+    assert_eq!(hit.oracle_idx, 1);
+    assert!(!hit.is_nterm);
 }

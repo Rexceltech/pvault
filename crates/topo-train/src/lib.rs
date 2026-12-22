@@ -463,6 +463,14 @@ fn verify_clean_v4_admission_invariants(
     Ok(())
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Axis5Verdict {
+    Clean = 0,
+    DroppedSeeded = 1,
+    DroppedExhaustiveSw = 2,
+}
+
 fn filter_axis5_and_exhaustive_sw(
     classified: Vec<(AdmittedProtein, Option<BiasAuditSample>)>,
     quarantine: &QuarantineIndex,
@@ -483,37 +491,53 @@ fn filter_axis5_and_exhaustive_sw(
 
     let sw_t0 = Instant::now();
     eprintln!(
-        "[topo-train] Step 5 starting: classified={}, oracles={}",
+        "[topo-train] Steps 4-5 starting: classified={}, oracles={}",
         classified.len(),
         quarantine.oracle_seq_count()
     );
-    let checked: Vec<(AdmittedProtein, Option<BiasAuditSample>, bool)> = classified
+    let checked: Vec<(AdmittedProtein, Option<BiasAuditSample>, Axis5Verdict)> = classified
         .into_par_iter()
         .map_init(LocalHomologScratch::default, |scratch, (prot, sample)| {
-            let is_homolog = quarantine.check_local_homolog_exhaustive(&prot.seq, scratch);
-            (prot, sample, is_homolog)
+            // Step 4: Fast non-SEG seeded index (unbounded buckets, zero coverage loophole).
+            // Step 5: Exact exhaustive hoisted SIMD Pass-1 SW sweep strictly for Step-4 survivors.
+            let verdict = if quarantine.check_local_homolog(&prot.seq, scratch) {
+                Axis5Verdict::DroppedSeeded
+            } else if quarantine.check_local_homolog_exhaustive(&prot.seq, scratch) {
+                Axis5Verdict::DroppedExhaustiveSw
+            } else {
+                Axis5Verdict::Clean
+            };
+            (prot, sample, verdict)
         })
         .collect();
 
     let mut admitted = Vec::with_capacity(checked.len());
     let mut audit_samples = Vec::new();
-    for (prot, sample, is_homolog) in checked {
-        if is_homolog {
-            skipped.skipped_quarantined += 1;
-            q_summary.dropped_by_local_homolog_30pct += 1;
-            q_summary.dropped_by_exhaustive_sw += 1;
-        } else {
-            admitted.push(prot);
-            if let Some(s) = sample {
-                audit_samples.push(s);
+    for (prot, sample, verdict) in checked {
+        match verdict {
+            Axis5Verdict::Clean => {
+                admitted.push(prot);
+                if let Some(s) = sample {
+                    audit_samples.push(s);
+                }
+            }
+            Axis5Verdict::DroppedSeeded => {
+                skipped.skipped_quarantined += 1;
+                q_summary.dropped_by_local_homolog_30pct += 1;
+            }
+            Axis5Verdict::DroppedExhaustiveSw => {
+                skipped.skipped_quarantined += 1;
+                q_summary.dropped_by_local_homolog_30pct += 1;
+                q_summary.dropped_by_exhaustive_sw += 1;
             }
         }
     }
     eprintln!(
-        "[topo-train] Step 5 done ({:.1}s): admitted={}, sw_dropped={}",
+        "[topo-train] Steps 4-5 done ({:.1}s): admitted={}, sw_dropped={} (exhaustive_misses={})",
         sw_t0.elapsed().as_secs_f64(),
         admitted.len(),
-        q_summary.dropped_by_local_homolog_30pct
+        q_summary.dropped_by_local_homolog_30pct,
+        q_summary.dropped_by_exhaustive_sw,
     );
     (admitted, audit_samples)
 }

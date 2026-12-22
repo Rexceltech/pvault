@@ -20,7 +20,7 @@ pub struct SortingPrefixSpec {
     pub exact_end_1based: Option<u16>,
 }
 
-/// Policy controlling non-TM background masking on `SilverSlab3d` records (`D4 P2-3`).
+/// Policy controlling non-TM background masking on membrane records (`D4 P2-3`, `RM-194`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SilverSlabNonTmPolicy {
     /// Keep all observed non-TM positions strictly supervised as loop states
@@ -31,6 +31,15 @@ pub enum SilverSlabNonTmPolicy {
     /// (`ALPHA_WILDCARD_MASK` for `AlphaTM`; `OMP_WILDCARD_MASK` inside the barrel domain
     /// `[first_strand_start .. last_strand_end)` for `BetaOMP`).
     PartialWildcard { min_boundary_dist_aa: u8 },
+    /// `RM-194` `GoldMemProtMd` interfacial headgroup collar policy
+    /// (`INV-TOPO-V4-MEMPROTMD-AND-NAG-1`): `MemProtMD` `postprocess_contacts` spans report
+    /// only the inner ~20 Å lipid acyl-tail core (`median -9 aa` for `AlphaTM`, `-4 aa` for
+    /// `BetaOMP` vs. ~30 Å phosphate-to-phosphate bilayer spans). Keeps core residues strictly
+    /// supervised as `TM` and deep observed loops strictly supervised as `Loop`, while widening
+    /// observed loop residues within `collar_aa` of each core span edge to a topology-disjoint
+    /// partial wildcard (`existing_loop_mask | adjacent_span_tm_mask`), stopping at core spans,
+    /// unobserved gaps, sorting prefixes, or protected covalent `NAG` anchor positions.
+    HeadgroupCollar { collar_aa: u8 },
 }
 
 impl SilverSlabNonTmPolicy {
@@ -38,6 +47,10 @@ impl SilverSlabNonTmPolicy {
     pub const DEFAULT_V3: Self = Self::PartialWildcard {
         min_boundary_dist_aa: 3,
     };
+    /// Default `RM-194` `GoldMemProtMd` headgroup-interface collar for `AlphaTM` (`±5 aa`).
+    pub const MEMPROTMD_ALPHA_COLLAR: Self = Self::HeadgroupCollar { collar_aa: 5 };
+    /// Default `RM-194` `GoldMemProtMd` headgroup-interface collar for `BetaOMP` (`±3 aa`).
+    pub const MEMPROTMD_BETA_COLLAR: Self = Self::HeadgroupCollar { collar_aa: 3 };
 }
 
 /// Input specification for constructing a verified 13-state partial-label CRF mask vector.
@@ -60,8 +73,11 @@ pub struct CrfMaskBuildSpec<'a> {
     /// Per-residue `RM-177` slab observability mask (`Some(slice)` for `SilverSlab3d`, `None` for Swiss-Prot).
     /// Residues with `slab_observed[i] == false` receive partial-label wildcards (`Loop | TM*`).
     pub slab_observed: Option<&'a [bool]>,
-    /// Policy for unannotated observed non-TM regions on `SilverSlab3d` records.
+    /// Policy for unannotated observed non-TM regions on `SilverSlab3d` / `GoldMemProtMd` records.
     pub silver_slab_non_tm_policy: SilverSlabNonTmPolicy,
+    /// Exact 1-based loop anchor positions (e.g., covalent `NAG` glycosylation sites) that MUST
+    /// never be widened into a `HeadgroupCollar` (also terminating outward collar propagation).
+    pub protected_loop_positions_1based: &'a [u16],
     /// Minimum contiguous `AlphaTM` duration enforced by the semi-Markov CRF (`1` = first-order, `10` = v3).
     pub min_tm_duration_aa: u8,
 }
@@ -592,40 +608,137 @@ fn apply_silver_slab_non_tm_wildcard(
     wildcard_mask: u16,
     is_beta: bool,
 ) {
-    if spec.slab_observed.is_none() || cleaned_spans.is_empty() {
+    if cleaned_spans.is_empty() {
         return;
     }
-    let SilverSlabNonTmPolicy::PartialWildcard {
-        min_boundary_dist_aa,
-    } = spec.silver_slab_non_tm_policy
-    else {
-        return;
-    };
+    match spec.silver_slab_non_tm_policy {
+        SilverSlabNonTmPolicy::StrictLoop => {}
+        SilverSlabNonTmPolicy::PartialWildcard {
+            min_boundary_dist_aa,
+        } => {
+            if spec.slab_observed.is_none() {
+                return;
+            }
+            let len = masks.len();
+            let collar = usize::from(min_boundary_dist_aa.saturating_sub(1));
+            let (domain_start, domain_end) = if is_beta {
+                let first_s = usize::from(cleaned_spans[0].start_1based - 1);
+                let last_e =
+                    usize::from(cleaned_spans[cleaned_spans.len() - 1].end_1based).min(len);
+                (first_s, last_e)
+            } else {
+                (0, len)
+            };
+            if domain_start >= domain_end {
+                return;
+            }
+            let mut near_span = vec![false; len];
+            for sp in cleaned_spans {
+                let s0 = usize::from(sp.start_1based - 1);
+                let e0 = usize::from(sp.end_1based).min(len);
+                let lo = s0.saturating_sub(collar);
+                let hi = e0.saturating_add(collar).min(len);
+                for slot in &mut near_span[lo..hi] {
+                    *slot = true;
+                }
+            }
+            for i in domain_start..domain_end {
+                if !near_span[i] && masks[i] == loop_mask {
+                    masks[i] = wildcard_mask;
+                }
+            }
+        }
+        SilverSlabNonTmPolicy::HeadgroupCollar { collar_aa } => {
+            apply_memprotmd_headgroup_collar(
+                masks,
+                cleaned_spans,
+                spec,
+                loop_mask,
+                is_beta,
+                collar_aa,
+            );
+        }
+    }
+}
+
+fn apply_memprotmd_headgroup_collar(
+    masks: &mut [u16],
+    cleaned_spans: &[Span1Based],
+    spec: &CrfMaskBuildSpec<'_>,
+    loop_mask: u16,
+    is_beta: bool,
+    collar_aa: u8,
+) {
+    let collar = usize::from(collar_aa);
     let len = masks.len();
-    let collar = usize::from(min_boundary_dist_aa.saturating_sub(1));
-    let (domain_start, domain_end) = if is_beta {
-        let first_s = usize::from(cleaned_spans[0].start_1based - 1);
-        let last_e = usize::from(cleaned_spans[cleaned_spans.len() - 1].end_1based).min(len);
-        (first_s, last_e)
-    } else {
-        (0, len)
-    };
-    if domain_start >= domain_end {
+    if collar == 0 || len == 0 {
         return;
     }
-    let mut near_span = vec![false; len];
+    let tm_mask = if is_beta {
+        crf_state::BETA_OMP_MASK
+    } else {
+        crf_state::ALPHA_TM_MASK
+    };
+    let sorting_bits =
+        crf_state::SEC_SPI | crf_state::SEC_SPII | crf_state::TAT | crf_state::MTP | crf_state::CTP;
+
+    let mut is_core = vec![false; len];
     for sp in cleaned_spans {
         let s0 = usize::from(sp.start_1based - 1);
         let e0 = usize::from(sp.end_1based).min(len);
-        let lo = s0.saturating_sub(collar);
-        let hi = e0.saturating_add(collar).min(len);
-        for slot in &mut near_span[lo..hi] {
+        for slot in &mut is_core[s0..e0] {
             *slot = true;
         }
     }
-    for i in domain_start..domain_end {
-        if !near_span[i] && masks[i] == loop_mask {
-            masks[i] = wildcard_mask;
+    let mut is_protected_loop = vec![false; len];
+    for &p1 in spec.protected_loop_positions_1based {
+        if p1 >= 1 {
+            let p0 = usize::from(p1 - 1);
+            if p0 < len {
+                is_protected_loop[p0] = true;
+            }
+        }
+    }
+
+    let can_widen = |i: usize, m: u16| -> bool {
+        if is_core[i] || is_protected_loop[i] {
+            return false;
+        }
+        if let Some(obs) = spec.slab_observed
+            && !obs.get(i).copied().unwrap_or(false)
+        {
+            return false;
+        }
+        (m & loop_mask) != 0 && (m & sorting_bits) == 0
+    };
+
+    for sp in cleaned_spans {
+        let s0 = usize::from(sp.start_1based - 1);
+        let e0 = usize::from(sp.end_1based).min(len);
+        if s0 >= e0 {
+            continue;
+        }
+        let span_tm = masks[s0] & tm_mask;
+        if span_tm == 0 {
+            continue;
+        }
+        // Walk outward N-terminally up to `collar` residues; stop at core/NAG/sorting/unobserved.
+        for step in 1..=collar {
+            let Some(i) = s0.checked_sub(step) else {
+                break;
+            };
+            if !can_widen(i, masks[i]) {
+                break;
+            }
+            masks[i] |= span_tm;
+        }
+        // Walk outward C-terminally up to `collar` residues; stop at core/NAG/sorting/unobserved.
+        for step in 0..collar {
+            let i = e0 + step;
+            if i >= len || !can_widen(i, masks[i]) {
+                break;
+            }
+            masks[i] |= span_tm;
         }
     }
 }

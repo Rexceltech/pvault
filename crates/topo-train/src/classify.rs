@@ -602,6 +602,7 @@ fn classify_sorting_tm_candidate(
                 slab_source,
                 origin: AdmitOrigin::RescuedNoFtTmBetaOmp,
                 shard_format: ctx.shard_format,
+                protected_loop_positions_1based: &[],
                 is_memprotmd_nag_oriented: false,
                 is_unannotated_or_250_silver: false,
             },
@@ -849,6 +850,7 @@ fn admit_uniprot_tm_protein(
             slab_source: SlabSourceKind::None,
             origin: AdmitOrigin::SwissProtTsv,
             shard_format: u_ctx.shard_format,
+            protected_loop_positions_1based: &[],
             is_memprotmd_nag_oriented: false,
             is_unannotated_or_250_silver: is_legacy_silver,
         },
@@ -891,6 +893,7 @@ fn admit_memprotmd_protein(
         || (primary_class == TopoProteinClass::BetaOmp && compatible_sorting.is_none());
 
     let mut synthesized_nag = Vec::new();
+    let mut protected_nag_positions: Vec<u16> = Vec::new();
     let mut is_nag_oriented = false;
     let effective_topo_doms: &[ParsedTopoDomFt] = if join.admitted_topo_doms.is_empty() {
         if let Some(anchors) = ctx.nag_anchors_by_acc.get(&cand.accession) {
@@ -907,6 +910,9 @@ fn admit_memprotmd_protein(
                 anchors,
             });
             is_nag_oriented = !synthesized_nag.is_empty();
+            if is_nag_oriented {
+                protected_nag_positions.extend(anchors.iter().map(|a| a.pos_1based));
+            }
         }
         &synthesized_nag
     } else {
@@ -933,6 +939,7 @@ fn admit_memprotmd_protein(
             slab_source: SlabSourceKind::None,
             origin: AdmitOrigin::MemProtMd,
             shard_format: ctx.shard_format,
+            protected_loop_positions_1based: &protected_nag_positions,
             is_memprotmd_nag_oriented: is_nag_oriented,
             is_unannotated_or_250_silver: is_legacy_silver,
         },
@@ -958,6 +965,7 @@ fn admit_pure_sorting_protein(
         intramems: &[],
         slab_observed: None,
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::StrictLoop,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&spec) else {
@@ -1076,6 +1084,7 @@ fn admit_silver_slab_protein(
             slab_source,
             origin: AdmitOrigin::SwissProtTsv,
             shard_format: ctx.shard_format,
+            protected_loop_positions_1based: &[],
             is_memprotmd_nag_oriented: false,
             is_unannotated_or_250_silver: false,
         },
@@ -1114,6 +1123,7 @@ struct MembraneAdmitSpec<'a> {
     slab_source: SlabSourceKind,
     origin: AdmitOrigin,
     shard_format: PvtshdFormatVersion,
+    protected_loop_positions_1based: &'a [u16],
     is_memprotmd_nag_oriented: bool,
     is_unannotated_or_250_silver: bool,
 }
@@ -1177,10 +1187,15 @@ fn finalize_membrane_admitted(
         }
     });
 
-    let silver_slab_non_tm_policy = if admit.label_tier == LabelSourceTier::SilverSlab3d {
-        SilverSlabNonTmPolicy::DEFAULT_V3
-    } else {
-        SilverSlabNonTmPolicy::StrictLoop
+    let silver_slab_non_tm_policy = match (admit.label_tier, admit.primary_class) {
+        (LabelSourceTier::SilverSlab3d, _) => SilverSlabNonTmPolicy::DEFAULT_V3,
+        (LabelSourceTier::GoldMemProtMd, TopoProteinClass::AlphaTm) => {
+            SilverSlabNonTmPolicy::MEMPROTMD_ALPHA_COLLAR
+        }
+        (LabelSourceTier::GoldMemProtMd, TopoProteinClass::BetaOmp) => {
+            SilverSlabNonTmPolicy::MEMPROTMD_BETA_COLLAR
+        }
+        _ => SilverSlabNonTmPolicy::StrictLoop,
     };
     let spec = CrfMaskBuildSpec {
         seq_len: cand.seq.len(),
@@ -1193,6 +1208,7 @@ fn finalize_membrane_admitted(
         intramems: admit.intramems,
         slab_observed: admit.slab_observed,
         silver_slab_non_tm_policy,
+        protected_loop_positions_1based: admit.protected_loop_positions_1based,
         min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&spec) else {

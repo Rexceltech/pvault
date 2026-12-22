@@ -781,6 +781,7 @@ fn evaluate_one_beta_candidate(
         intramems: &[],
         slab_observed: Some(&slab.slab_observed),
         silver_slab_non_tm_policy: SilverSlabNonTmPolicy::DEFAULT_V3,
+        protected_loop_positions_1based: &[],
         min_tm_duration_aa: pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     };
     let Some(mask_res) = build_crf_label_masks(&mask_spec) else {

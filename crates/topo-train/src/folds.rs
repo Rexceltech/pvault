@@ -10,10 +10,11 @@
 //!    N-terminal `70 aa`), oriented canonically by `(seq.len(), seq_hash64, accession)` so
 //!    `L_q = min(L_i, L_j)` and `HoistedPairwiseQuery` is built once per shorter sequence.
 
-use crate::quarantine_homolog::{HoistedPairwiseQuery, PairwiseSwDbStats, canonicalize_aa21};
+use crate::quarantine_homolog::{
+    HoistedPairwiseQuery, PairwiseSwDbStats, PairwiseSwScratch, canonicalize_aa21,
+};
 use crate::types::{CanonicalClusterKey, LabelSourceTier, NUM_CV_FOLDS, TopoProteinClass};
 use anyhow::{Result, bail};
-use pvault_core::search::align_dp::AlignerScratch;
 use pvault_core::types::Residue;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -147,7 +148,7 @@ pub fn assign_pairwise_sw_stratified_folds(
 
     let sw_edges: Vec<(usize, usize)> = (0..order.len())
         .into_par_iter()
-        .map_init(AlignerScratch::default, |aligner, pos_i| {
+        .map_init(PairwiseSwScratch::default, |scratch, pos_i| {
             let idx_i = order[pos_i];
             let root_i = init_roots[idx_i];
             let query = HoistedPairwiseQuery::new(&canon_seqs[idx_i], db_stats);
@@ -156,7 +157,7 @@ pub fn assign_pairwise_sw_stratified_folds(
                 if init_roots[idx_j] == root_i {
                     continue;
                 }
-                if query.matches_target(&canon_seqs[idx_j], aligner) {
+                if query.matches_target(&canon_seqs[idx_j], scratch) {
                     local_edges.push((idx_i, idx_j));
                 }
             }
@@ -245,7 +246,7 @@ pub fn verify_cross_fold_zero_leakage(
 
         receipt.cross_fold_pairs_30pct = (0..order.len())
             .into_par_iter()
-            .map_init(AlignerScratch::default, |aligner, pos_i| {
+            .map_init(PairwiseSwScratch::default, |scratch, pos_i| {
                 let idx_i = order[pos_i];
                 let fold_i = fold_ids[idx_i];
                 let query = HoistedPairwiseQuery::new(&canon_seqs[idx_i], db_stats);
@@ -254,7 +255,7 @@ pub fn verify_cross_fold_zero_leakage(
                     if fold_ids[idx_j] == fold_i {
                         continue;
                     }
-                    if query.matches_target(&canon_seqs[idx_j], aligner) {
+                    if query.matches_target(&canon_seqs[idx_j], scratch) {
                         leaks += 1;
                     }
                 }

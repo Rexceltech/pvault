@@ -21,7 +21,7 @@ use pvault_core::search::align_dp::{AlignerScratch, LocalSwPass1Profile, Striped
 use pvault_core::search::stats::{
     CompositionBiasMode, ScoringMode, TargetCompBiasMode, min_raw_score_for_e_value_with_num_seqs,
 };
-use pvault_core::simd::StripedLocalSwProfileI32;
+use pvault_core::simd::{SimdVecI32, StripedLocalSwProfileI32, score_striped_local_sw_i32_simd};
 use pvault_core::types::Residue;
 
 const FULL_MIN_ALN_LEN: u32 = 40;
@@ -49,8 +49,8 @@ const UNGAPPED_SCORE_MULTI_HIT: i32 = 15;
 const UNGAPPED_SCORE_NTERM_SINGLE: i32 = 18;
 const UNGAPPED_SCORE_NTERM_MULTI: i32 = 18;
 const SW_PASS1_MIN_SCORE: i32 = 20;
-const SW_GAP_OPEN: i32 = 11;
-const SW_GAP_EXTEND: i32 = 1;
+const SW_GAP_OPEN: i32 = -11;
+const SW_GAP_EXTEND: i32 = -1;
 
 const SHAPE_4_EXACT: [[usize; 4]; 4] = [
     [0, 1, 2, 3], // 1111 (contiguous)
@@ -447,6 +447,8 @@ pub struct LocalHomologScratch {
     shortlist_nterm: Vec<(i32, u32)>,
     aa21_buf: Vec<Residue>,
     aligner: AlignerScratch,
+    striped_h_i32: Vec<SimdVecI32>,
+    striped_e_i32: Vec<SimdVecI32>,
     /// Diagnostic counter of seed postings inspected during the most recent query.
     pub last_postings_visited: usize,
     /// Diagnostic counter of exact Smith–Waterman invocations during the most recent query.
@@ -515,16 +517,34 @@ impl HoistedPass1Profile {
         }
     }
 
-    /// Direct stack-only AVX2/NEON/SIMD128 Pass-1 score floor check for `I16` profiles
-    /// (zero wrapper overhead on the `>99.9%` of non-homologous pairs; returns `true` on `i16`
-    /// saturation or `I32`/`None` so exact fallback DP always runs).
+    /// Direct stack-only AVX2/NEON/SIMD128 Pass-1 score floor check for both `I16` (`<= 1024 aa`)
+    /// and `I32` (`1025..=4096 aa`) profiles (zero wrapper overhead on the `>99.9%` of
+    /// non-homologous pairs; returns `true` on `i16` saturation or `None` so exact fallback DP
+    /// always runs).
     #[inline]
-    fn passes_score_floor(&self, target: &[Residue], min_score: i32) -> bool {
+    fn passes_score_floor(
+        &self,
+        target: &[Residue],
+        min_score: i32,
+        h_i32: &mut Vec<SimdVecI32>,
+        e_i32: &mut Vec<SimdVecI32>,
+    ) -> bool {
         match self {
             Self::I16(p) => p.score_target(target).is_none_or(|s| s >= min_score),
-            Self::I32(_) | Self::None => true,
+            Self::I32(p32) => {
+                score_striped_local_sw_i32_simd(p32, target, h_i32, e_i32) >= min_score
+            }
+            Self::None => true,
         }
     }
+}
+
+/// Reusable per-thread scratch buffers for [`HoistedPairwiseQuery::matches_target`].
+#[derive(Clone, Debug, Default)]
+pub struct PairwiseSwScratch {
+    pub aligner: AlignerScratch,
+    striped_h_i32: Vec<SimdVecI32>,
+    striped_e_i32: Vec<SimdVecI32>,
 }
 
 #[inline]
@@ -691,32 +711,45 @@ impl<'a> HoistedPairwiseQuery<'a> {
         }
     }
 
+    /// Returns `true` iff the hoisted full-chain profile uses 8-lane `StripedLocalSwProfileI32`
+    /// (active for `> 1024 aa` queries).
+    #[must_use]
+    pub const fn uses_i32_simd_full(&self) -> bool {
+        matches!(self.full_profile, HoistedPass1Profile::I32(_))
+    }
+
     /// Returns `true` iff `self.query` and `target` (`target.len() >= self.query.len()`) satisfy
     /// the exact non-SEG `>= 30%`-ID (`>= 40 aa` full-chain OR N-term `70 aa`, `E <= 1e-3`) match
     /// predicate.
     #[must_use]
-    pub fn matches_target(&self, target: &[Residue], aligner: &mut AlignerScratch) -> bool {
+    pub fn matches_target(&self, target: &[Residue], scratch: &mut PairwiseSwScratch) -> bool {
         if self.q_n.len() >= NTERM_MIN_ALN_LEN as usize {
             let t_n = &target[..target.len().min(NTERM_WINDOW_AA)];
             if t_n.len() >= NTERM_MIN_ALN_LEN as usize
-                && self
-                    .nterm_profile
-                    .passes_score_floor(t_n, self.nterm_min_score)
+                && self.nterm_profile.passes_score_floor(
+                    t_n,
+                    self.nterm_min_score,
+                    &mut scratch.striped_h_i32,
+                    &mut scratch.striped_e_i32,
+                )
             {
                 let spec = build_nonseg_sw_spec(self.nterm_min_score, self.nterm_profile.as_ref());
-                if eval_nterm_sw(self.q_n, t_n, spec, aligner).is_some() {
+                if eval_nterm_sw(self.q_n, t_n, spec, &mut scratch.aligner).is_some() {
                     return true;
                 }
             }
         }
         if self.query.len() >= FULL_MIN_ALN_LEN as usize
             && target.len() >= FULL_MIN_ALN_LEN as usize
-            && self
-                .full_profile
-                .passes_score_floor(target, self.full_min_score)
+            && self.full_profile.passes_score_floor(
+                target,
+                self.full_min_score,
+                &mut scratch.striped_h_i32,
+                &mut scratch.striped_e_i32,
+            )
         {
             let spec = build_nonseg_sw_spec(self.full_min_score, self.full_profile.as_ref());
-            if eval_full_chain_sw(self.query, target, spec, aligner).is_some() {
+            if eval_full_chain_sw(self.query, target, spec, &mut scratch.aligner).is_some() {
                 return true;
             }
         }
@@ -965,7 +998,12 @@ impl LocalHomologIndex {
             for o_idx in 0..num_oracles {
                 let t_n = self.oracle_nterm_seq(o_idx);
                 if t_n.len() < NTERM_MIN_ALN_LEN as usize
-                    || !hoisted_n.passes_score_floor(t_n, nterm_min)
+                    || !hoisted_n.passes_score_floor(
+                        t_n,
+                        nterm_min,
+                        &mut scratch.striped_h_i32,
+                        &mut scratch.striped_e_i32,
+                    )
                 {
                     continue;
                 }
@@ -990,7 +1028,12 @@ impl LocalHomologIndex {
             for o_idx in 0..num_oracles {
                 let target = self.oracle_seq(o_idx);
                 if target.len() < FULL_MIN_ALN_LEN as usize
-                    || !hoisted.passes_score_floor(target, min_score)
+                    || !hoisted.passes_score_floor(
+                        target,
+                        min_score,
+                        &mut scratch.striped_h_i32,
+                        &mut scratch.striped_e_i32,
+                    )
                 {
                     continue;
                 }
@@ -1257,6 +1300,14 @@ impl LocalHomologIndex {
             scratch.last_sw_calls += 1;
             scratch.last_full_sw_calls += 1;
             let target = self.oracle_seq(o_idx);
+            if !hoisted.passes_score_floor(
+                target,
+                min_score,
+                &mut scratch.striped_h_i32,
+                &mut scratch.striped_e_i32,
+            ) {
+                continue;
+            }
             if let Some((score, aln_len, matches)) =
                 eval_full_chain_sw(query, target, spec, &mut scratch.aligner)
             {
@@ -1293,8 +1344,15 @@ impl LocalHomologIndex {
             idx += 1;
             scratch.last_sw_calls += 1;
             scratch.last_nterm_sw_calls += 1;
-            let target_full = self.oracle_seq(o_idx);
-            let t_n = &target_full[..target_full.len().min(NTERM_WINDOW_AA)];
+            let t_n = self.oracle_nterm_seq(o_idx);
+            if !hoisted.passes_score_floor(
+                t_n,
+                min_score,
+                &mut scratch.striped_h_i32,
+                &mut scratch.striped_e_i32,
+            ) {
+                continue;
+            }
             if let Some((score, aln_len, matches)) =
                 eval_nterm_sw(q_n, t_n, spec, &mut scratch.aligner)
             {
