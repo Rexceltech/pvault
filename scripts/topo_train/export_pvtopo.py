@@ -8,31 +8,26 @@ execute as a standalone pure-NumPy zero-PyTorch reference implementation matchin
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+import contextlib
 import hashlib
 import json
 import math
 import mmap
 import os
-from pathlib import Path
 import struct
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from .constants import (
-    ALL_VALID_CRF_MASK,
     COARSE_TAX_CHANNELS,
-    CoarseTaxonomy,
-    ColFlags,
-    CrfState,
     FEATURE_DIM,
     IDX_HAS_MSA,
-    ModalityRegime,
     NUM_AA_TOKENS,
     NUM_CRF_STATES,
     PVTOPO_ALIGN,
-    PVTOPO_DEFAULT_LN_EPS,
     PVTOPO_HEADER_BYTES,
     PVTOPO_MAGIC,
     PVTOPO_MAX_BLOCKS,
@@ -40,19 +35,21 @@ from .constants import (
     PVTOPO_MAX_MIN_TM_DURATION_AA,
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
-    PVTOPO_VERSION,
     PVTOPO_VERSION_V1,
     PVTOPO_VERSION_V2,
-    PvtopoArchId,
     SLICE_3D,
-    SLICE_AA,
     SLICE_MSA,
     SLICE_POS,
     SLICE_TAX,
     SORTING_STATE_TO_CLASS,
     STRUCT_3D_CHANNELS,
-    TopoProteinClass,
     UNKNOWN_AA_U8,
+    CoarseTaxonomy,
+    ColFlags,
+    CrfState,
+    ModalityRegime,
+    PvtopoArchId,
+    TopoProteinClass,
     crc32c,
 )
 
@@ -333,7 +330,7 @@ class PvtopoHeader:
         return raw_zero_crc[0:60] + struct.pack("<I", hdr_crc) + raw_zero_crc[64:256]
 
     @classmethod
-    def from_bytes(cls, buf: bytes | memoryview) -> PvtopoHeader:
+    def from_bytes(cls, buf: bytes | bytearray | memoryview) -> PvtopoHeader:
         """Fail-closed deserialization and validation of a 256-byte PVTOPO01 header."""
         if len(buf) < PVTOPO_HEADER_BYTES:
             raise ValueError(f"PVTOPO01 buffer too short: {len(buf)} B (< {PVTOPO_HEADER_BYTES} B)")
@@ -621,10 +618,8 @@ class MmapPvtopoModel:
         if not self._file.closed:
             self._file.close()
         if self._mmap is not None and not self._mmap.closed:
-            try:
+            with contextlib.suppress(BufferError):
                 self._mmap.close()
-            except BufferError:
-                pass
         self._mmap = None
 
     def __enter__(self) -> MmapPvtopoModel:
@@ -742,8 +737,8 @@ def build_features_from_raw_numpy(
 
 def _numpy_gelu_exact(x: np.ndarray) -> np.ndarray:
     """Exact Gaussian erf-GELU matching PyTorch F.gelu(..., approximate='none') in fp32."""
-    erf_vals = _VEC_ERF((x * np.float32(_INV_SQRT2)).astype(np.float64)).astype(np.float32)
-    return np.float32(0.5) * x * (np.float32(1.0) + erf_vals)
+    erf_vals = np.asarray(_VEC_ERF((x * np.float32(_INV_SQRT2)).astype(np.float64)), dtype=np.float32)
+    return np.asarray(np.float32(0.5) * x * (np.float32(1.0) + erf_vals), dtype=np.float32)
 
 
 def _numpy_layer_norm(
@@ -757,13 +752,13 @@ def _numpy_layer_norm(
     diff = x - mean
     var = (diff * diff).mean(axis=-1, keepdims=True, dtype=np.float32)
     inv_std = np.float32(1.0) / np.sqrt(var + np.float32(eps))
-    return (diff * inv_std) * weight + bias
+    return np.asarray((diff * inv_std) * weight + bias, dtype=np.float32)
 
 
 def _numpy_matmul_blis(x: np.ndarray, w_packed: np.ndarray, bias: np.ndarray) -> np.ndarray:
     """Channel-last linear projection directly consuming BLIS [N/16, K, 16] view."""
     out = np.tensordot(x, w_packed, axes=([1], [1])).reshape(x.shape[0], -1)
-    return (out + bias).astype(np.float32, copy=False)
+    return np.asarray(out + bias, dtype=np.float32)
 
 
 def _numpy_forward_member(
@@ -802,7 +797,7 @@ def _numpy_forward_member(
     # 2. Dilated depthwise-separable residual blocks (tap-first [K, C], zero transpose)
     k_blk = header.kernel_size
     half_k = (k_blk - 1) // 2
-    for block, dilation in zip(member.blocks, header.active_dilations):
+    for block, dilation in zip(member.blocks, header.active_dilations, strict=True):
         h = np.broadcast_to(block.dwconv_bias, (seq_len, channels)).copy()
         for tap in range(k_blk):
             shift = (tap - half_k) * dilation
@@ -823,7 +818,7 @@ def _numpy_forward_member(
 
     # 3. Output LayerNorm + head [13, 128]
     x = _numpy_layer_norm(x, member.out_ln_weight, member.out_ln_bias, header.layer_norm_eps)
-    return (x @ member.head_weight.T + member.head_bias).astype(np.float32, copy=False)
+    return np.asarray(x @ member.head_weight.T + member.head_bias, dtype=np.float32)
 
 
 def _numpy_masked_lse_axis(scores: np.ndarray, valid: np.ndarray, axis: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1059,10 +1054,10 @@ def _numpy_forward_log_z_only(
 def _numpy_is_canonical_subgraph(header: PvtopoHeader) -> bool:
     if (header.legal_end_mask & ~_CANONICAL_LEGAL_END_MASK) != 0:
         return False
-    for mask, cmask in zip(header.next_state_masks, _CANONICAL_NEXT_STATE_MASKS):
-        if (mask & ~cmask) != 0:
-            return False
-    return True
+    return all(
+        (mask & ~cmask) == 0
+        for mask, cmask in zip(header.next_state_masks, _CANONICAL_NEXT_STATE_MASKS, strict=True)
+    )
 
 
 def _numpy_class_automaton_spec(
@@ -1241,7 +1236,7 @@ def _numpy_crf_class_posteriors(
     shifted = np.where(valids, safe - max_lz, _NEG_INF_F32)
     weights = np.where(valids, np.exp(shifted), np.float32(0.0)).astype(np.float32, copy=False)
     denom = np.maximum(np.sum(weights), np.float32(1.0e-38))
-    return (weights / denom).astype(np.float32, copy=False)
+    return np.asarray(weights / denom, dtype=np.float32)
 
 
 def _predict_primary_class_from_path(path: list[int]) -> TopoProteinClass:
@@ -1382,31 +1377,38 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
 def _extract_packed_a1_member_tensors(model: Any) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Extracts and BLIS/tap-first packs all 59 tensors of an A1 TopoCrfModel."""
     from .constants import ArchKind
-    from .models import DilatedConvBackbone
+    from .models import DilatedConvBackbone, DilatedDepthwiseBlock
 
     if model.arch is not ArchKind.A1 or not isinstance(model.backbone, DilatedConvBackbone):
         raise ValueError(f"PVTOPO01 v1 export supports only A1 DilatedConvBackbone, got {model.arch!r}")
 
     bb = model.backbone
-    if any(blk.se is not None for blk in bb.blocks):
+    if bb.stem_conv is None:
+        raise ValueError("PVTOPO01 v1 export requires single-kernel stem_conv (not multiscale stem)")
+    blocks_typed: list[DilatedDepthwiseBlock] = []
+    for raw_blk in bb.blocks:
+        if not isinstance(raw_blk, DilatedDepthwiseBlock):
+            raise ValueError(f"Unexpected block type: {type(raw_blk).__name__}")
+        blocks_typed.append(raw_blk)
+    if any(blk.se is not None for blk in blocks_typed):
         raise ValueError("PVTOPO01 arch_id=1 (A1) forbids SE gates")
-    if any(getattr(blk, "global_ctx", None) is not None for blk in bb.blocks):
+    if any(blk.global_ctx is not None for blk in blocks_typed):
         raise ValueError("PVTOPO01 arch_id=1 (A1) forbids global context gates")
 
     input_dim = int(bb.stem_conv.in_channels)
     channels = int(bb.stem_conv.out_channels)
     stem_k = int(bb.stem_conv.kernel_size[0])
-    num_blocks = len(bb.blocks)
+    num_blocks = len(blocks_typed)
     if num_blocks < 1 or num_blocks > PVTOPO_MAX_BLOCKS:
         raise ValueError(f"Invalid num_blocks {num_blocks}")
-    kernel_size = int(bb.blocks[0].dwconv.kernel_size[0])
-    expand_channels = int(bb.blocks[0].pw1.out_features)
+    kernel_size = int(blocks_typed[0].dwconv.kernel_size[0])
+    expand_channels = int(blocks_typed[0].pw1.out_features)
     if expand_channels % channels != 0:
         raise ValueError("pw1 out_features must be an integer multiple of channels")
     expand_ratio = expand_channels // channels
-    dilations = tuple(int(blk.dwconv.dilation[0]) for blk in bb.blocks)
+    dilations = tuple(int(blk.dwconv.dilation[0]) for blk in blocks_typed)
     ln_eps = float(bb.stem_ln.eps)
-    for blk in bb.blocks:
+    for blk in blocks_typed:
         if int(blk.dwconv.kernel_size[0]) != kernel_size:
             raise ValueError("All A1 blocks must share identical kernel_size")
         if int(blk.pw1.out_features) != expand_channels:
@@ -2104,7 +2106,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     if args.temperatures is not None:
-        temps = tuple(float(t) for t in args.temperatures)
+        raw_arg_t = [float(t) for t in args.temperatures]
+        temps: tuple[float, float, float, float] = (
+            raw_arg_t[0],
+            raw_arg_t[1],
+            raw_arg_t[2],
+            raw_arg_t[3],
+        )
     elif args.oof_json is not None:
         oof_data = json.loads(args.oof_json.read_text(encoding="utf-8"))
         raw_t = oof_data["temperatures_f32"]

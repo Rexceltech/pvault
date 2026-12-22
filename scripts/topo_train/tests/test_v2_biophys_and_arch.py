@@ -4,46 +4,41 @@
 from __future__ import annotations
 
 import math
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from topo_train.biophys_1d import (
-    BIOPHYS_1D_CHANNEL_NAMES,
     EISENBERG_1984_21,
     HESSA_C0,
     HESSA_COS_100_19,
     HESSA_DG_19_MCAL,
     HESSA_LEN_CORR_19_MCAL,
     HESSA_SIN_100_19,
-    KYTE_DOOLITTLE_21,
     compute_biophys_1d_features,
 )
 from topo_train.constants import (
-    ArchKind,
     BIOPHYS_1D_CHANNELS,
-    CoarseTaxonomy,
-    CrfState,
     FEATURE_DIM_V1,
-    FEATURE_DIM_V1_BIOPHYS,
-    FEATURE_DIM_V2,
     FEATURE_DIM_V2_BIOPHYS,
-    FeatureConfig,
-    LabelSourceTier,
-    ModalityRegime,
     PVTSHD_V2_MAGIC,
     PVTSHD_V2_VERSION,
-    PresenceFlags,
     SLICE_3D,
     SLICE_3D_SLAB_CONF_V2,
     SLICE_3D_SLAB_V2,
-    SLICE_3D_V2,
     SLICE_TAX,
     SLICE_TAX_V2,
     STRUCT_3D_CHANNELS_V2,
+    ArchKind,
+    CoarseTaxonomy,
+    CrfState,
+    FeatureConfig,
+    LabelSourceTier,
+    ModalityRegime,
+    PresenceFlags,
     TopoProteinClass,
 )
 from topo_train.crf import CrfGrammar
@@ -62,9 +57,8 @@ from topo_train.models import (
     compute_gold_cleavage_aux_loss,
     compute_model_flops_and_budget,
 )
-from topo_train.train import TrainConfig, _parse_args, build_train_config_from_args, train_candidate
-
 from topo_train.tests.test_dataset import _write_synthetic_shard_dir
+from topo_train.train import TrainConfig, _parse_args, build_train_config_from_args, train_candidate
 
 _AA_TO_IDX = {ch: idx for idx, ch in enumerate("ACDEFGHIKLMNPQRSTVWYX")}
 
@@ -308,7 +302,7 @@ class TestV2ArchDropoutAndAuxCleavage(unittest.TestCase):
         no_gold = torch.tensor([-1, -1, -1], dtype=torch.int64)
         loss_empty = compute_gold_cleavage_aux_loss(logits, no_gold, lengths, weights)
         self.assertEqual(float(loss_empty.item()), 0.0)
-        loss_empty.backward()
+        loss_empty.backward()  # type: ignore[no-untyped-call]
         assert logits.grad is not None
         self.assertEqual(float(logits.grad.abs().sum().item()), 0.0)
 
@@ -319,7 +313,7 @@ class TestV2ArchDropoutAndAuxCleavage(unittest.TestCase):
         loss_g = compute_gold_cleavage_aux_loss(logits2, gold_only_row0, lengths, weights)
         self.assertGreater(float(loss_g.item()), 0.0)
         self.assertTrue(bool(torch.isfinite(loss_g).item()))
-        loss_g.backward()
+        loss_g.backward()  # type: ignore[no-untyped-call]
         assert logits2.grad is not None
         self.assertGreater(float(logits2.grad[0, :30].abs().sum().item()), 0.0)
         self.assertEqual(float(logits2.grad[0, 30:].abs().sum().item()), 0.0)
@@ -534,6 +528,7 @@ class TestV2ArchDropoutAndAuxCleavage(unittest.TestCase):
                     "--arch",
                     "A1-V2",
                     "--use-biophys-1d",
+                    "--enable-slab-channels",
                     "--p-drop-slab",
                     "0.50",
                     "--silver-slab-mask-slab-conf-prob",

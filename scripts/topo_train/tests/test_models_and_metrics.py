@@ -11,9 +11,9 @@ import torch
 from topo_train.constants import (
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
+    FEATURE_DIM,
     ArchKind,
     CrfState,
-    FEATURE_DIM,
     LabelSourceTier,
     PresenceFlags,
     TopoProteinClass,
@@ -23,7 +23,6 @@ from topo_train.dataset import ProteinIndexRef
 from topo_train.metrics import (
     EvaluatedSample,
     compute_binary_mcc,
-    evaluate_predictions,
     evaluate_stratified,
     match_spans_greedy,
     predict_primary_class,
@@ -70,7 +69,7 @@ class TestModelsQuantizeAndMetrics(unittest.TestCase):
             self.assertEqual(tuple(emissions.shape), (2, 48, 13))
             loss = model.crf.weighted_loss(emissions, masks, lengths, weights)
             self.assertTrue(bool(torch.isfinite(loss).item()))
-            loss.backward()
+            loss.backward()  # type: ignore[no-untyped-call]
             for name, p in model.named_parameters():
                 if p.grad is not None:
                     self.assertTrue(bool(torch.isfinite(p.grad).all().item()), f"{arch}.{name} non-finite grad")

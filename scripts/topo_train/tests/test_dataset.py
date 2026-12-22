@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -17,16 +19,10 @@ from topo_train.constants import (
     ALPHA_TM_MASK,
     ALPHA_WILDCARD_MASK,
     BETA_OMP_MASK,
-    ClusterSourceKind,
-    CoarseTaxonomy,
-    ColFlags,
-    CrfState,
     FEATURE_DIM_V1,
     FEATURE_DIM_V2,
     IDX_HAS_MSA,
-    LabelSourceTier,
     MSA_PROFILE_CHANNELS,
-    ModalityRegime,
     OMP_LOOP_MASK,
     OMP_WILDCARD_MASK,
     PVTSHD_HEADER_BYTES,
@@ -37,15 +33,23 @@ from topo_train.constants import (
     PVTSHD_V2_MAGIC,
     PVTSHD_V2_VERSION,
     PVTSHD_VERSION,
-    PresenceFlags,
     RAW_TOPO_RECORD_DTYPE,
     SLICE_3D,
     SLICE_3D_V2,
     SLICE_MSA,
     STRUCT_3D_CHANNELS,
     STRUCT_3D_CHANNELS_V2,
+    ClusterSourceKind,
+    CoarseTaxonomy,
+    ColFlags,
+    CrfState,
+    FeatureConfig,
+    LabelSourceTier,
+    ModalityRegime,
+    PresenceFlags,
     SlabSourceKind,
     TopoProteinClass,
+    neff_to_confidence,
 )
 from topo_train.crf import CrfGrammar
 from topo_train.dataset import (
@@ -73,7 +77,7 @@ def _align64(n: int) -> int:
 
 def _write_synthetic_shard_dir(
     out_dir: Path,
-    records_spec: list[dict[str, object]],
+    records_spec: Sequence[Mapping[str, Any]],
     *,
     format_magic: bytes = PVTSHD_MAGIC,
     format_version: int = PVTSHD_VERSION,
@@ -82,7 +86,7 @@ def _write_synthetic_shard_dir(
     manifest_version: int | None = None,
     manifest_s3d_ch: int | None = None,
 ) -> tuple[Path, Path]:
-    """Writes a byte-exact PVTSHD01 (6-ch) or PVTSHD02 (10-ch) shard_000.pvtshd and manifest.json."""
+    """Writes a byte-exact PVTSHD01/02/03 shard_000.pvtshd and manifest.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
     num_rec = len(records_spec)
     records = np.zeros(num_rec, dtype=RAW_TOPO_RECORD_DTYPE)
@@ -96,44 +100,57 @@ def _write_synthetic_shard_dir(
 
     res_cursor = 0
     for idx, spec in enumerate(records_spec):
-        seq_len = int(spec["seq_len"])  # type: ignore[arg-type]
+        seq_len = int(spec["seq_len"])
         acc = str(spec["acc"]).encode("utf-8")
         acc_bytes.extend(acc)
         acc_offsets.append(len(acc_bytes))
 
         rec = records[idx]
         rec["res_offset"] = res_cursor
-        rec["seq_hash64"] = int(spec["seq_hash64"])  # type: ignore[arg-type]
-        rec["cluster_id"] = int(spec["cluster_id"])  # type: ignore[arg-type]
+        rec["seq_hash64"] = int(spec["seq_hash64"])
+        rec["cluster_id"] = int(spec["cluster_id"])
         rec["sprot_cluster_id"] = 0xFFFFFFFF
         rec["tax_id"] = 9606
         rec["msa_depth"] = 10
-        rec["n_eff"] = float(spec.get("n_eff", 5.0))  # type: ignore[arg-type]
-        rec["slab_orientation_score"] = float(spec.get("slab_orientation_score", 0.0))  # type: ignore[arg-type]
+        rec["n_eff"] = float(spec.get("n_eff", 5.0))
+        rec["slab_orientation_score"] = float(spec.get("slab_orientation_score", 0.0))
         rec["seq_len"] = seq_len
-        rec["cleavage_pos"] = int(spec.get("cleavage_pos", 0))  # type: ignore[arg-type]
-        rec["presence_flags"] = int(spec.get("presence_flags", 0))  # type: ignore[arg-type]
-        rec["tm_span_count"] = int(spec.get("tm_span_count", 0))  # type: ignore[arg-type]
-        rec["primary_class"] = int(spec["primary_class"])  # type: ignore[arg-type]
-        rec["label_tier"] = int(spec.get("label_tier", LabelSourceTier.GOLD_269))  # type: ignore[arg-type]
-        rec["coarse_tax"] = int(spec.get("coarse_tax", CoarseTaxonomy.EUK))  # type: ignore[arg-type]
-        rec["cv_fold"] = int(spec["cv_fold"])  # type: ignore[arg-type]
+        rec["cleavage_pos"] = int(spec.get("cleavage_pos", 0))
+        rec["presence_flags"] = int(spec.get("presence_flags", 0))
+        rec["tm_span_count"] = int(spec.get("tm_span_count", 0))
+        rec["primary_class"] = int(spec["primary_class"])
+        rec["label_tier"] = int(spec.get("label_tier", LabelSourceTier.GOLD_269))
+        rec["coarse_tax"] = int(spec.get("coarse_tax", CoarseTaxonomy.EUK))
+        rec["cv_fold"] = int(spec["cv_fold"])
         rec["afdb_mean_plddt"] = 90
         rec["slab_source"] = int(SlabSourceKind.NONE)
         rec["cluster_source"] = int(ClusterSourceKind.UNIREF30)
+        rec["lineage_tax6"] = int(spec.get("lineage_tax6", 0))
 
-        aa_parts.append(np.full(seq_len, idx % 20, dtype=np.uint8))
+        aa_custom = spec.get("aa_u8")
+        if aa_custom is not None:
+            aa_parts.append(np.asarray(aa_custom, dtype=np.uint8))
+        else:
+            aa_parts.append(np.full(seq_len, idx % 20, dtype=np.uint8))
         mask_arr = spec.get("label_masks")
         if mask_arr is None:
             mask_parts.append(np.full(seq_len, 1 << int(CrfState.INSIDE), dtype="<u2"))
         else:
             mask_parts.append(np.asarray(mask_arr, dtype="<u2"))
-        flag_parts.append(
-            np.full(seq_len, int(ColFlags.HAS_MSA_COL | ColFlags.HAS_3D_COL), dtype=np.uint8)
-        )
-        msa = np.full((seq_len, MSA_PROFILE_CHANNELS), 0.05, dtype="<f4")
-        msa[:, 20] = 0.1
-        msa[:, 21] = 0.5
+        flags_custom = spec.get("col_flags_u8")
+        if flags_custom is not None:
+            flag_parts.append(np.asarray(flags_custom, dtype=np.uint8))
+        else:
+            flag_parts.append(
+                np.full(seq_len, int(ColFlags.HAS_MSA_COL | ColFlags.HAS_3D_COL), dtype=np.uint8)
+            )
+        msa_custom = spec.get("msa_profile")
+        if msa_custom is not None:
+            msa = np.asarray(msa_custom, dtype="<f4")
+        else:
+            msa = np.full((seq_len, MSA_PROFILE_CHANNELS), 0.05, dtype="<f4")
+            msa[:, 20] = 0.1
+            msa[:, 21] = 0.5
         msa_parts.append(msa)
         s3d_custom = spec.get("struct_3d")
         if s3d_custom is not None:
@@ -201,7 +218,7 @@ def _write_synthetic_shard_dir(
     )
 
     buf = bytearray(hdr_prefix + sec_descs)
-    for (raw_bytes, _), off in zip(payloads, offsets):
+    for (raw_bytes, _), off in zip(payloads, offsets, strict=True):
         if off > len(buf):
             buf.extend(b"\x00" * (off - len(buf)))
         buf.extend(raw_bytes)
@@ -301,7 +318,9 @@ class TestTopoShardDataset(unittest.TestCase):
                 self.assertEqual(float(np.abs(f_1d[:, SLICE_3D]).max()), 0.0)
 
                 f_all, _ = build_protein_feature_array(corpus, val_refs[0], regime=ModalityRegime.SEQ_1D_MSA_3D)
-                self.assertEqual(float(f_all[:, IDX_HAS_MSA].min()), 1.0)
+                self.assertAlmostEqual(
+                    float(f_all[:, IDX_HAS_MSA].min()), neff_to_confidence(val_refs[0].n_eff), places=5
+                )
                 self.assertEqual(float(f_all[:, SLICE_3D][:, 5].min()), 1.0)
 
                 # Adversarial missing-N-term-3D guard zeros 0..30 only
@@ -432,9 +451,19 @@ class TestTopoShardDataset(unittest.TestCase):
                     0,
                 )
 
-                # Verify 63-channel feature construction & 10-channel 3D slab values
-                f_all, _ = build_protein_feature_array(
+                # Default FeatureConfig disables 3D slab channels (59-ch) even on PVTSHD02
+                f_default, _ = build_protein_feature_array(
                     corpus, corpus.refs[0], regime=ModalityRegime.SEQ_1D_MSA_3D
+                )
+                self.assertEqual(f_default.shape, (40, FEATURE_DIM_V1))
+
+                # Opt-in legacy 63-channel feature construction & 10-channel 3D slab values
+                slab_cfg = FeatureConfig(use_slab_channels=True)
+                f_all, _ = build_protein_feature_array(
+                    corpus,
+                    corpus.refs[0],
+                    regime=ModalityRegime.SEQ_1D_MSA_3D,
+                    feature_cfg=slab_cfg,
                 )
                 self.assertEqual(f_all.shape, (40, FEATURE_DIM_V2))
                 self.assertAlmostEqual(float(f_all[0, SLICE_3D_V2][6]), 0.25, places=6)
@@ -444,7 +473,10 @@ class TestTopoShardDataset(unittest.TestCase):
 
                 # Verify 1D-only zeros ALL 10 3D channels including ch6..9
                 f_1d, _ = build_protein_feature_array(
-                    corpus, corpus.refs[0], regime=ModalityRegime.SEQ_1D_ONLY
+                    corpus,
+                    corpus.refs[0],
+                    regime=ModalityRegime.SEQ_1D_ONLY,
+                    feature_cfg=slab_cfg,
                 )
                 self.assertEqual(f_1d.shape, (40, FEATURE_DIM_V2))
                 self.assertEqual(float(np.abs(f_1d[:, SLICE_3D_V2]).max()), 0.0)
@@ -455,12 +487,18 @@ class TestTopoShardDataset(unittest.TestCase):
                     corpus.refs[0],
                     regime=ModalityRegime.SEQ_1D_3D,
                     adversarial_mask_nterm_3d_aa=20,
+                    feature_cfg=slab_cfg,
                 )
                 self.assertEqual(float(np.abs(f_adv[:20, SLICE_3D_V2]).max()), 0.0)
                 self.assertAlmostEqual(float(f_adv[20, SLICE_3D_V2][8]), 0.75, places=6)
                 del _
 
-                batch = collate_protein_batch(corpus, corpus.refs[:2], regime=ModalityRegime.SEQ_1D_MSA_3D)
+                batch = collate_protein_batch(
+                    corpus,
+                    corpus.refs[:2],
+                    regime=ModalityRegime.SEQ_1D_MSA_3D,
+                    feature_cfg=slab_cfg,
+                )
                 self.assertEqual(tuple(batch.features.shape), (2, 50, FEATURE_DIM_V2))
 
     def test_pvtshd_mismatched_version_and_channels_fail_closed(self) -> None:

@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -13,15 +13,15 @@ import torch
 from topo_train.constants import (
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
+    PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    SLICE_3D,
     ArchKind,
     ClassLossWeights,
     CoarseTaxonomy,
     CrfState,
     LabelSourceTier,
     ModalityRegime,
-    PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     PresenceFlags,
-    SLICE_3D,
     TierLossWeights,
     TopoProteinClass,
 )
@@ -40,6 +40,7 @@ from topo_train.dataset import (
 from topo_train.evaluate import load_checkpoint
 from topo_train.metrics import EvaluatedSample, evaluate_stratified
 from topo_train.models import build_model, compute_nterm_orientation_aux_loss
+from topo_train.tests.test_dataset import _write_synthetic_shard_dir
 from topo_train.train import (
     ModelEma,
     TrainConfig,
@@ -47,8 +48,6 @@ from topo_train.train import (
     build_train_config_from_args,
     train_candidate,
 )
-
-from topo_train.tests.test_dataset import _write_synthetic_shard_dir
 
 
 class TestStage2Controls(unittest.TestCase):
@@ -94,9 +93,8 @@ class TestStage2Controls(unittest.TestCase):
         self.assertTrue(torch.allclose(restored, p2, atol=1e-6))
 
         # Exception inside apply_to still restores live weights cleanly
-        with self.assertRaisesRegex(RuntimeError, "simulated eval failure"):
-            with ema.apply_to(model):
-                raise RuntimeError("simulated eval failure")
+        with self.assertRaisesRegex(RuntimeError, "simulated eval failure"), ema.apply_to(model):
+            raise RuntimeError("simulated eval failure")
         restored_after_err = dict(model.named_parameters())[param_name].detach().clone()
         self.assertTrue(torch.allclose(restored_after_err, p2, atol=1e-6))
 
@@ -316,7 +314,7 @@ class TestStage2Controls(unittest.TestCase):
                     "T_BETA_SLAB": 0.20 * 1.40,
                     "T_GLOB": 1.0 * 1.50,
                 }
-                for ref, w_tensor in zip(batch.refs, batch.tier_weights):
+                for ref, w_tensor in zip(batch.refs, batch.tier_weights, strict=True):
                     acc = corpus.shards[ref.shard_idx].accession(ref.rec_idx)
                     self.assertAlmostEqual(float(w_tensor.item()), expected_by_acc[acc], places=5)
 
@@ -600,7 +598,7 @@ class TestStage2Controls(unittest.TestCase):
                     emit, batch.nterm_orient_targets, batch.tier_weights
                 )
                 self.assertGreater(float(aux.item()), 0.0)
-                aux.backward()
+                aux.backward()  # type: ignore[no-untyped-call]
                 assert emit.grad is not None
                 self.assertGreater(float(emit.grad[0, :10, :2].abs().sum().item()), 0.0)
                 self.assertEqual(float(emit.grad[2].abs().sum().item()), 0.0)
@@ -612,7 +610,7 @@ class TestStage2Controls(unittest.TestCase):
                     emit_glob, batch.nterm_orient_targets[2:3], batch.tier_weights[2:3]
                 )
                 self.assertEqual(float(aux_zero.item()), 0.0)
-                aux_zero.backward()
+                aux_zero.backward()  # type: ignore[no-untyped-call]
                 assert emit_glob.grad is not None
                 self.assertEqual(float(emit_glob.grad.abs().sum().item()), 0.0)
 

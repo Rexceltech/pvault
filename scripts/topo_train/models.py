@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Strictly length-invariant neural architectures (A1, A2, B, A2-Large, A1-V2) + 13-state CRF."""
+"""Strictly length-invariant neural architectures (A1, A2, B, A2-Large, A1-V2, ConvBiGRU) + 13/23-state CRF & 0-FLOP LUPI aux heads."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Protocol, TypedDict, assert_never
 
 import torch
-from torch import Tensor, nn
 import torch.nn.functional as F
+from torch import Tensor, nn
 
-from .constants import ArchKind, FEATURE_DIM, NUM_CRF_STATES
+from .constants import FEATURE_DIM, NUM_CRF_STATES, NUM_STATE_3DI, STATE_3DI_IGNORE_INDEX, ArchKind
 from .crf import CrfGrammar, PartialLabelCrf
 
 _NEG_POOL_FILL = -1.0e9
@@ -22,6 +23,50 @@ def make_valid_mask(lengths: Tensor, t_max: int) -> Tensor:
     """Returns boolean valid-residue mask [B, T_max]."""
     steps = torch.arange(t_max, device=lengths.device)
     return steps.unsqueeze(0) < lengths.unsqueeze(1)
+
+
+@dataclass(frozen=True, slots=True)
+class LupiAuxLogits:
+    """Training-only 0-FLOP privileged 3D auxiliary head outputs (stripped before export)."""
+
+    dssp_logits: Tensor  # [B, T, 3]
+    hse_pred: Tensor  # [B, T]
+    state3di_logits: Tensor  # [B, T, 20]
+
+
+class LupiAuxHeads(nn.Module):
+    """Lightweight linear LUPI auxiliary heads predicting DSSP (3-ch), HSE (1-ch), and State3Di-v2 (20-ch)."""
+
+    def __init__(self, in_dim: int) -> None:
+        super().__init__()
+        self.lupi_dssp_head = nn.Linear(in_dim, 3)
+        self.lupi_hse_head = nn.Linear(in_dim, 1)
+        self.lupi_3di_head = nn.Linear(in_dim, NUM_STATE_3DI)
+
+    def forward(self, x: Tensor, mask_f: Tensor) -> LupiAuxLogits:
+        mask_1d = mask_f.squeeze(-1)
+        return LupiAuxLogits(
+            dssp_logits=self.lupi_dssp_head(x) * mask_f,
+            hse_pred=self.lupi_hse_head(x).squeeze(-1) * mask_1d,
+            state3di_logits=self.lupi_3di_head(x) * mask_f,
+        )
+
+
+class BackboneProtocol(Protocol):
+    """Typed structural interface satisfied by all candidate topology backbones."""
+
+    in_channels: int
+    dilations: tuple[int, ...]
+    use_aux_cleavage_head: bool
+    use_multiscale_stem: bool
+    use_lupi_aux_heads: bool
+    num_states: int
+
+    def __call__(self, features: Tensor, lengths: Tensor) -> Tensor: ...
+
+    def forward_with_aux(
+        self, features: Tensor, lengths: Tensor
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None]: ...
 
 
 class LengthInvariantSEGate(nn.Module):
@@ -89,7 +134,7 @@ class MaskedGlobalContextGate(nn.Module):
             ctx = torch.cat([g_mean, g_max], dim=-1)
             gamma_raw, beta = self.fc2(F.gelu(self.ln(self.fc1(ctx)))).chunk(2, dim=-1)
             gate = 2.0 * torch.sigmoid(gamma_raw)
-            out = (h32 * gate.unsqueeze(1) + beta.unsqueeze(1)) * mask_f
+            out: Tensor = (h32 * gate.unsqueeze(1) + beta.unsqueeze(1)) * mask_f
             return out.to(orig_dtype)
 
 
@@ -131,7 +176,7 @@ class DilatedDepthwiseBlock(nn.Module):
         )
 
     def forward(self, x: Tensor, valid_mask: Tensor, mask_f: Tensor) -> Tensor:
-        h = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
+        h: Tensor = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
         h = self.ln(h)
         h = self.pw2(self.drop(F.gelu(self.pw1(h))))
         h = h * mask_f
@@ -139,7 +184,8 @@ class DilatedDepthwiseBlock(nn.Module):
             h = self.se(h, valid_mask)
         if self.global_ctx is not None:
             h = self.global_ctx(h, valid_mask)
-        return (x + h) * mask_f
+        out: Tensor = (x + h) * mask_f
+        return out
 
 
 class DilatedConvBackbone(nn.Module):
@@ -158,7 +204,9 @@ class DilatedConvBackbone(nn.Module):
         se_bottleneck: int = 16,
         global_ctx_blocks: frozenset[int] = frozenset(),
         global_ctx_bottleneck: int = 16,
+        use_multiscale_stem: bool = False,
         use_aux_cleavage_head: bool = False,
+        use_lupi_aux_heads: bool = False,
         num_states: int = NUM_CRF_STATES,
     ) -> None:
         super().__init__()
@@ -168,9 +216,22 @@ class DilatedConvBackbone(nn.Module):
         self.kernel_size = kernel_size
         self.expand = expand
         self.num_states = num_states
+        self.use_multiscale_stem = use_multiscale_stem
         self.use_aux_cleavage_head = use_aux_cleavage_head
+        self.use_lupi_aux_heads = use_lupi_aux_heads
 
-        self.stem_conv = nn.Conv1d(in_channels, channels, kernel_size=5, padding=2)
+        if use_multiscale_stem:
+            half = channels // 2
+            self.stem_conv: nn.Conv1d | None = None
+            self.stem_k3: nn.Conv1d | None = nn.Conv1d(in_channels, half, kernel_size=3, padding=1)
+            self.stem_k9: nn.Conv1d | None = nn.Conv1d(
+                in_channels, channels - half, kernel_size=9, padding=4
+            )
+        else:
+            self.stem_conv = nn.Conv1d(in_channels, channels, kernel_size=5, padding=2)
+            self.stem_k3 = None
+            self.stem_k9 = None
+
         self.stem_ln = nn.LayerNorm(channels)
         self.stem_drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
@@ -191,35 +252,46 @@ class DilatedConvBackbone(nn.Module):
         )
         self.out_ln = nn.LayerNorm(channels)
         self.head = nn.Linear(channels, num_states)
-        # Training-only auxiliary exact cleavage boundary head (0 inference FLOPs in forward()).
         self.aux_cleavage_head = nn.Linear(channels, 1) if use_aux_cleavage_head else None
+        self.lupi_heads = LupiAuxHeads(channels) if use_lupi_aux_heads else None
 
     def forward_features(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor]:
         t_max = features.shape[1]
         valid_mask = make_valid_mask(lengths, t_max)
         mask_f = valid_mask.unsqueeze(-1).to(features.dtype)
 
-        x = features * mask_f
-        x = self.stem_conv(x.transpose(1, 2)).transpose(1, 2)
+        x_in = (features * mask_f).transpose(1, 2)
+        if self.use_multiscale_stem:
+            assert self.stem_k3 is not None and self.stem_k9 is not None
+            x: Tensor = torch.cat([self.stem_k3(x_in), self.stem_k9(x_in)], dim=1).transpose(1, 2)
+        else:
+            assert self.stem_conv is not None
+            x = self.stem_conv(x_in).transpose(1, 2)
         x = self.stem_drop(F.gelu(self.stem_ln(x))) * mask_f
         for block in self.blocks:
             x = block(x, valid_mask, mask_f)
-        x = self.out_ln(x) * mask_f
-        return x, mask_f
+        out_x: Tensor = self.out_ln(x) * mask_f
+        return out_x, mask_f
 
     def forward(self, features: Tensor, lengths: Tensor) -> Tensor:
         x, mask_f = self.forward_features(features, lengths)
-        return self.head(x) * mask_f
+        out: Tensor = self.head(x) * mask_f
+        return out
 
-    def forward_with_aux(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor | None]:
+    def forward_with_aux(
+        self, features: Tensor, lengths: Tensor
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None]:
         x, mask_f = self.forward_features(features, lengths)
-        emissions = self.head(x) * mask_f
-        aux_logits = (
+        emissions: Tensor = self.head(x) * mask_f
+        aux_logits: Tensor | None = (
             self.aux_cleavage_head(x).squeeze(-1) * mask_f.squeeze(-1)
             if self.aux_cleavage_head is not None
             else None
         )
-        return emissions, aux_logits
+        lupi_logits: LupiAuxLogits | None = (
+            self.lupi_heads(x, mask_f) if self.lupi_heads is not None else None
+        )
+        return emissions, aux_logits, lupi_logits
 
 
 class ConvBiGruBackbone(nn.Module):
@@ -232,12 +304,17 @@ class ConvBiGruBackbone(nn.Module):
         stem_channels: int = 128,
         gru_hidden: int = 200,
         dropout: float = 0.1,
+        use_aux_cleavage_head: bool = False,
+        use_lupi_aux_heads: bool = False,
         num_states: int = NUM_CRF_STATES,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.dilations: tuple[int, ...] = ()
-        self.use_aux_cleavage_head = False
+        self.num_states = num_states
+        self.use_multiscale_stem = True
+        self.use_aux_cleavage_head = use_aux_cleavage_head
+        self.use_lupi_aux_heads = use_lupi_aux_heads
         half = stem_channels // 2
         self.stem_k3 = nn.Conv1d(in_channels, half, kernel_size=3, padding=1)
         self.stem_k9 = nn.Conv1d(in_channels, stem_channels - half, kernel_size=9, padding=4)
@@ -250,19 +327,20 @@ class ConvBiGruBackbone(nn.Module):
             batch_first=True,
             bidirectional=True,
         )
-        self.out_ln = nn.LayerNorm(gru_hidden * 2)
+        out_dim = gru_hidden * 2
+        self.out_ln = nn.LayerNorm(out_dim)
         self.out_drop = nn.Dropout(dropout)
-        self.head = nn.Linear(gru_hidden * 2, num_states)
+        self.head = nn.Linear(out_dim, num_states)
+        self.aux_cleavage_head = nn.Linear(out_dim, 1) if use_aux_cleavage_head else None
+        self.lupi_heads = LupiAuxHeads(out_dim) if use_lupi_aux_heads else None
 
-    def forward(self, features: Tensor, lengths: Tensor) -> Tensor:
+    def forward_features(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor]:
         t_max = features.shape[1]
         valid_mask = make_valid_mask(lengths, t_max)
         mask_f = valid_mask.unsqueeze(-1).to(features.dtype)
 
         x_in = (features * mask_f).transpose(1, 2)
-        h3 = self.stem_k3(x_in)
-        h9 = self.stem_k9(x_in)
-        h = torch.cat([h3, h9], dim=1).transpose(1, 2)
+        h = torch.cat([self.stem_k3(x_in), self.stem_k9(x_in)], dim=1).transpose(1, 2)
         h = self.stem_drop(F.gelu(self.stem_ln(h))) * mask_f
 
         packed = nn.utils.rnn.pack_padded_sequence(
@@ -273,10 +351,130 @@ class ConvBiGruBackbone(nn.Module):
             gru_out, batch_first=True, total_length=t_max
         )
         unpacked = self.out_drop(F.gelu(self.out_ln(unpacked))) * mask_f
-        return self.head(unpacked) * mask_f
+        return unpacked, mask_f
 
-    def forward_with_aux(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor | None]:
-        return self.forward(features, lengths), None
+    def forward(self, features: Tensor, lengths: Tensor) -> Tensor:
+        x, mask_f = self.forward_features(features, lengths)
+        out: Tensor = self.head(x) * mask_f
+        return out
+
+    def forward_with_aux(
+        self, features: Tensor, lengths: Tensor
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None]:
+        x, mask_f = self.forward_features(features, lengths)
+        emissions: Tensor = self.head(x) * mask_f
+        aux_logits: Tensor | None = (
+            self.aux_cleavage_head(x).squeeze(-1) * mask_f.squeeze(-1)
+            if self.aux_cleavage_head is not None
+            else None
+        )
+        lupi_logits: LupiAuxLogits | None = (
+            self.lupi_heads(x, mask_f) if self.lupi_heads is not None else None
+        )
+        return emissions, aux_logits, lupi_logits
+
+
+class ConvNeXtBiGruBackbone(nn.Module):
+    """PVTOPO04 Hybrid: parallel k=3+k=9 stem + 4-block dilated ConvNeXt (d=1,2,4,8) + 1-layer thin BiGRU (h=128)."""
+
+    def __init__(
+        self,
+        *,
+        in_channels: int = FEATURE_DIM,
+        channels: int = 128,
+        dilations: tuple[int, ...] = (1, 2, 4, 8),
+        kernel_size: int = 7,
+        expand: int = 2,
+        gru_hidden: int = 128,
+        dropout: float = 0.1,
+        use_aux_cleavage_head: bool = False,
+        use_lupi_aux_heads: bool = False,
+        num_states: int = NUM_CRF_STATES,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.channels = channels
+        self.dilations = tuple(int(d) for d in dilations)
+        self.kernel_size = kernel_size
+        self.expand = expand
+        self.gru_hidden = gru_hidden
+        self.num_states = num_states
+        self.use_multiscale_stem = True
+        self.use_aux_cleavage_head = use_aux_cleavage_head
+        self.use_lupi_aux_heads = use_lupi_aux_heads
+
+        half = channels // 2
+        self.stem_k3 = nn.Conv1d(in_channels, half, kernel_size=3, padding=1)
+        self.stem_k9 = nn.Conv1d(in_channels, channels - half, kernel_size=9, padding=4)
+        self.stem_ln = nn.LayerNorm(channels)
+        self.stem_drop = nn.Dropout(dropout)
+
+        self.blocks = nn.ModuleList(
+            [
+                DilatedDepthwiseBlock(
+                    channels,
+                    kernel_size=kernel_size,
+                    dilation=d,
+                    expand=expand,
+                    dropout=dropout,
+                )
+                for d in self.dilations
+            ]
+        )
+        self.gru = nn.GRU(
+            input_size=channels,
+            hidden_size=gru_hidden,
+            num_layers=1,
+            batch_first=True,
+            bidirectional=True,
+        )
+        out_dim = gru_hidden * 2
+        self.out_ln = nn.LayerNorm(out_dim)
+        self.out_drop = nn.Dropout(dropout)
+        self.head = nn.Linear(out_dim, num_states)
+        self.aux_cleavage_head = nn.Linear(out_dim, 1) if use_aux_cleavage_head else None
+        self.lupi_heads = LupiAuxHeads(out_dim) if use_lupi_aux_heads else None
+
+    def forward_features(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor]:
+        t_max = features.shape[1]
+        valid_mask = make_valid_mask(lengths, t_max)
+        mask_f = valid_mask.unsqueeze(-1).to(features.dtype)
+
+        x_in = (features * mask_f).transpose(1, 2)
+        x: Tensor = torch.cat([self.stem_k3(x_in), self.stem_k9(x_in)], dim=1).transpose(1, 2)
+        x = self.stem_drop(F.gelu(self.stem_ln(x))) * mask_f
+        for block in self.blocks:
+            x = block(x, valid_mask, mask_f)
+
+        packed = nn.utils.rnn.pack_padded_sequence(
+            x, lengths.to("cpu"), batch_first=True, enforce_sorted=False
+        )
+        gru_out, _ = self.gru(packed)
+        unpacked, _ = nn.utils.rnn.pad_packed_sequence(
+            gru_out, batch_first=True, total_length=t_max
+        )
+        unpacked = self.out_drop(F.gelu(self.out_ln(unpacked))) * mask_f
+        return unpacked, mask_f
+
+    def forward(self, features: Tensor, lengths: Tensor) -> Tensor:
+        x, mask_f = self.forward_features(features, lengths)
+        out: Tensor = self.head(x) * mask_f
+        return out
+
+    def forward_with_aux(
+        self, features: Tensor, lengths: Tensor
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None]:
+        x, mask_f = self.forward_features(features, lengths)
+        emissions: Tensor = self.head(x) * mask_f
+        aux_logits: Tensor | None = (
+            self.aux_cleavage_head(x).squeeze(-1) * mask_f.squeeze(-1)
+            if self.aux_cleavage_head is not None
+            else None
+        )
+        lupi_logits: LupiAuxLogits | None = (
+            self.lupi_heads(x, mask_f) if self.lupi_heads is not None else None
+        )
+        return emissions, aux_logits, lupi_logits
 
 
 def compute_gold_cleavage_aux_loss(
@@ -309,18 +507,14 @@ def compute_nterm_orientation_aux_loss(
     nterm_orient_targets: Tensor,
     tier_weights: Tensor,
 ) -> Tensor:
-    """Exact fp32 auxiliary Inside(0)/Outside(1) CE on pre-TM1 oriented AlphaTM N-terminal loops.
-
-    Operates directly on existing emissions[..., 0:2] (0 extra inference params, 0 extra FLOPs).
-    Returns exact 0.0 (with finite 0.0 gradient) when no oriented pre-TM1 residues exist in batch.
-    """
+    """Exact fp32 auxiliary Inside(0)/Outside(1) CE on pre-TM1 oriented AlphaTM N-terminal loops."""
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
         emit32 = emissions.to(torch.float32)
         valid_pos = nterm_orient_targets >= 0
         if not bool(valid_pos.any().item()):
             return emit32.sum() * 0.0
 
-        logits_io = emit32[:, :, :2]  # [B, T, 2]: state 0 = Inside, state 1 = Outside
+        logits_io = emit32[:, :, :2]  # [B, T, 2]: state 0 = Inside, state 1 = Outside (both 13 & 23 state!)
         targets = nterm_orient_targets.to(dtype=torch.long, device=emit32.device)
         safe_targets = targets.clamp_min(0)
         tok_ce = F.cross_entropy(
@@ -336,6 +530,80 @@ def compute_nterm_orientation_aux_loss(
         w_sel = torch.where(has_row, w, torch.zeros_like(w))
         denom = w.sum().clamp_min(1.0e-8)
         return (w_sel * row_mean_ce).sum() / denom
+
+
+def compute_lupi_aux_loss(
+    lupi_logits: LupiAuxLogits,
+    dssp_targets: Tensor,  # [B, T] int64 (-100 ignore, 0..=2)
+    hse_targets: Tensor,  # [B, T] float32
+    state3di_targets: Tensor,  # [B, T] int64 (-100 ignore, 0..=19)
+    lupi_mask: Tensor,  # [B, T] bool (True strictly where has_3d_col==1 AND 3D input was dropped/masked)
+    tier_weights: Tensor,  # [B] float32
+) -> Tensor:
+    """Exact fp32 privileged LUPI aux loss masked strictly on dropped-3D valid-3D residues (INV-B4)."""
+    dev = lupi_logits.dssp_logits.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        dssp32 = lupi_logits.dssp_logits.to(torch.float32)
+        hse32 = lupi_logits.hse_pred.to(torch.float32)
+        s3di32 = lupi_logits.state3di_logits.to(torch.float32)
+        zero_anchor = (dssp32.sum() + hse32.sum() + s3di32.sum()) * 0.0
+
+        mask_b = lupi_mask.to(device=dev, dtype=torch.bool)
+        if not bool(mask_b.any().item()):
+            return zero_anchor
+
+        w = tier_weights.to(device=dev, dtype=torch.float32)
+        w_denom = w.sum().clamp_min(1.0e-8)
+        total_loss = zero_anchor
+        active_terms = 0
+
+        # 1. DSSP 3-class CE
+        dssp_t = dssp_targets.to(device=dev, dtype=torch.long)
+        dssp_valid = mask_b & (dssp_t != STATE_3DI_IGNORE_INDEX) & (dssp_t >= 0) & (dssp_t < 3)
+        if bool(dssp_valid.any().item()):
+            safe_dssp = torch.where(dssp_valid, dssp_t, torch.zeros_like(dssp_t))
+            tok_ce = F.cross_entropy(
+                dssp32.reshape(-1, 3), safe_dssp.reshape(-1), reduction="none"
+            ).reshape_as(dssp_t)
+            vf = dssp_valid.to(torch.float32)
+            row_cnt = vf.sum(dim=1)
+            row_mean = (tok_ce * vf).sum(dim=1) / row_cnt.clamp_min(1.0)
+            w_sel = torch.where(row_cnt > 0.0, w, torch.zeros_like(w))
+            total_loss = total_loss + (w_sel * row_mean).sum() / w_denom
+            active_terms += 1
+
+        # 2. HSE SmoothL1 regression
+        hse_t = hse_targets.to(device=dev, dtype=torch.float32)
+        hse_valid = mask_b & torch.isfinite(hse_t)
+        if bool(hse_valid.any().item()):
+            tok_hse = F.smooth_l1_loss(hse32, torch.where(hse_valid, hse_t, torch.zeros_like(hse_t)), beta=0.1, reduction="none")
+            vf = hse_valid.to(torch.float32)
+            row_cnt = vf.sum(dim=1)
+            row_mean = (tok_hse * vf).sum(dim=1) / row_cnt.clamp_min(1.0)
+            w_sel = torch.where(row_cnt > 0.0, w, torch.zeros_like(w))
+            total_loss = total_loss + (w_sel * row_mean).sum() / w_denom
+            active_terms += 1
+
+        # 3. State3Di-v2 20-class CE
+        s3di_t = state3di_targets.to(device=dev, dtype=torch.long)
+        s3di_valid = (
+            mask_b & (s3di_t != STATE_3DI_IGNORE_INDEX) & (s3di_t >= 0) & (s3di_t < NUM_STATE_3DI)
+        )
+        if bool(s3di_valid.any().item()):
+            safe_3di = torch.where(s3di_valid, s3di_t, torch.zeros_like(s3di_t))
+            tok_ce_3di = F.cross_entropy(
+                s3di32.reshape(-1, NUM_STATE_3DI), safe_3di.reshape(-1), reduction="none"
+            ).reshape_as(s3di_t)
+            vf = s3di_valid.to(torch.float32)
+            row_cnt = vf.sum(dim=1)
+            row_mean = (tok_ce_3di * vf).sum(dim=1) / row_cnt.clamp_min(1.0)
+            w_sel = torch.where(row_cnt > 0.0, w, torch.zeros_like(w))
+            total_loss = total_loss + (w_sel * row_mean).sum() / w_denom
+            active_terms += 1
+
+        if active_terms == 0:
+            return zero_anchor
+        return total_loss / float(active_terms)
 
 
 class TopoCrfModel(nn.Module):
@@ -364,19 +632,42 @@ class TopoCrfModel(nn.Module):
 
     @property
     def dilations(self) -> tuple[int, ...]:
-        return tuple(getattr(self.backbone, "dilations", ()))
+        raw = getattr(self.backbone, "dilations", ())
+        return tuple(int(d) for d in raw)
 
     @property
     def use_aux_cleavage_head(self) -> bool:
         return bool(getattr(self.backbone, "use_aux_cleavage_head", False))
 
+    @property
+    def use_multiscale_stem(self) -> bool:
+        return bool(getattr(self.backbone, "use_multiscale_stem", False))
+
+    @property
+    def use_lupi_aux_heads(self) -> bool:
+        return bool(getattr(self.backbone, "use_lupi_aux_heads", False))
+
+    @property
+    def use_latent_cs_crf(self) -> bool:
+        return self.crf.grammar.is_latent23
+
     def emit(self, features: Tensor, lengths: Tensor) -> Tensor:
-        """Computes per-residue CRF emission logits [B, T, 13] (0 aux-head FLOPs)."""
-        return self.backbone(features, lengths)
+        """Computes per-residue CRF emission logits [B, T, S] (0 aux-head FLOPs)."""
+        out: Tensor = self.backbone(features, lengths)
+        return out
 
     def emit_with_aux(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor | None]:
-        """Computes (emissions [B, T, 13], optional training-only aux cleavage logits [B, T])."""
-        return self.backbone.forward_with_aux(features, lengths)  # type: ignore[operator]
+        """Computes (emissions [B, T, S], optional training-only aux cleavage logits [B, T])."""
+        emissions, aux_logits, _ = self.emit_with_all_aux(features, lengths)
+        return emissions, aux_logits
+
+    def emit_with_all_aux(
+        self, features: Tensor, lengths: Tensor
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None]:
+        """Computes (emissions [B, T, S], optional aux cleavage logits, optional LUPI aux logits)."""
+        if isinstance(self.backbone, (DilatedConvBackbone, ConvBiGruBackbone, ConvNeXtBiGruBackbone)):
+            return self.backbone.forward_with_aux(features, lengths)
+        return self.emit(features, lengths), None, None
 
     def forward(
         self,
@@ -413,14 +704,18 @@ def build_model(
     in_channels: int = FEATURE_DIM,
     dropout: float = 0.1,
     dilations: tuple[int, ...] | None = None,
+    use_multiscale_stem: bool = False,
     use_aux_cleavage_head: bool = False,
+    use_lupi_aux_heads: bool = False,
     min_tm_duration_aa: int = 1,
 ) -> TopoCrfModel:
-    """Instantiates a v1 or v2 candidate architecture with exact target param/FLOP budget."""
+    """Instantiates a candidate architecture with exact target param/FLOP budget."""
     if in_channels < 1:
         raise ValueError(f"in_channels must be >= 1, got {in_channels}")
+    num_states = grammar.num_states
+    backbone: nn.Module
     if arch is ArchKind.A1:
-        backbone: nn.Module = DilatedConvBackbone(
+        backbone = DilatedConvBackbone(
             in_channels=in_channels,
             channels=128,
             dilations=_resolve_dilations((1, 2, 4, 8, 16, 32), dilations),
@@ -428,7 +723,10 @@ def build_model(
             expand=2,
             dropout=dropout,
             se_blocks=frozenset(),
+            use_multiscale_stem=use_multiscale_stem,
             use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
         )
     elif arch is ArchKind.A1_V2:
         resolved_d = _resolve_dilations((1, 2, 4, 8, 16, 32), dilations)
@@ -443,7 +741,10 @@ def build_model(
             se_blocks=frozenset(),
             global_ctx_blocks=ctx_blocks,
             global_ctx_bottleneck=16,
+            use_multiscale_stem=use_multiscale_stem,
             use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
         )
     elif arch is ArchKind.A2:
         backbone = DilatedConvBackbone(
@@ -455,7 +756,10 @@ def build_model(
             dropout=dropout,
             se_blocks=frozenset({1, 3, 5}),
             se_bottleneck=16,
+            use_multiscale_stem=use_multiscale_stem,
             use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
         )
     elif arch is ArchKind.B:
         backbone = ConvBiGruBackbone(
@@ -463,6 +767,9 @@ def build_model(
             stem_channels=128,
             gru_hidden=200,
             dropout=dropout,
+            use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
         )
     elif arch is ArchKind.A2_LARGE:
         backbone = DilatedConvBackbone(
@@ -474,10 +781,26 @@ def build_model(
             dropout=dropout,
             se_blocks=frozenset({1, 3, 5, 6}),
             se_bottleneck=24,
+            use_multiscale_stem=use_multiscale_stem,
             use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
+        )
+    elif arch is ArchKind.CONV_BIGRU:
+        backbone = ConvNeXtBiGruBackbone(
+            in_channels=in_channels,
+            channels=128,
+            dilations=_resolve_dilations((1, 2, 4, 8), dilations),
+            kernel_size=7,
+            expand=2,
+            gru_hidden=128,
+            dropout=dropout,
+            use_aux_cleavage_head=use_aux_cleavage_head,
+            use_lupi_aux_heads=use_lupi_aux_heads,
+            num_states=num_states,
         )
     else:
-        raise ValueError(f"Unsupported architecture: {arch}")
+        assert_never(arch)
     return TopoCrfModel(
         arch=arch,
         backbone=backbone,
@@ -486,21 +809,41 @@ def build_model(
     )
 
 
+def _is_training_only_aux_param(name: str) -> bool:
+    return "aux_cleavage_head" in name or "lupi_heads" in name or "lupi_" in name
+
+
 def count_parameters(model: nn.Module) -> int:
     """Returns exact total trainable parameter count."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 def count_inference_parameters(model: nn.Module) -> int:
-    """Returns exact inference parameter count (excluding training-only aux_cleavage_head)."""
+    """Returns exact inference parameter count (excluding training-only aux cleavage & LUPI heads)."""
     return sum(
         p.numel()
         for name, p in model.named_parameters()
-        if p.requires_grad and "aux_cleavage_head" not in name
+        if p.requires_grad and not _is_training_only_aux_param(name)
     )
 
 
-@dataclass(frozen=True)
+class ModelComputeBudgetDict(TypedDict):
+    """Typed JSON representation of ModelComputeBudget."""
+
+    arch: str
+    in_channels: int
+    seq_len: int
+    inference_params: int
+    total_params: int
+    aux_only_params: int
+    fp32_inference_bytes: int
+    fp32_inference_kib: float
+    mflops_k1: float
+    flops_ratio_vs_v1_a1: float
+    params_ratio_vs_v1_a1: float
+
+
+@dataclass(frozen=True, slots=True)
 class ModelComputeBudget:
     """Exact fp32 inference parameter, byte, and L=seq_len K=1 MFLOPs compute budget."""
 
@@ -515,7 +858,7 @@ class ModelComputeBudget:
     flops_ratio_vs_v1_a1: float
     params_ratio_vs_v1_a1: float
 
-    def to_dict(self) -> dict[str, str | int | float]:
+    def to_dict(self) -> ModelComputeBudgetDict:
         return {
             "arch": self.arch,
             "in_channels": self.in_channels,
@@ -536,7 +879,7 @@ def compute_model_flops_and_budget(
     *,
     seq_len: int = 400,
 ) -> ModelComputeBudget:
-    """Computes exact fp32 inference FLOPs (2 FLOPs/MAC) for L=seq_len, K=1 (0 aux-head FLOPs)."""
+    """Computes exact fp32 inference FLOPs (2 FLOPs/MAC) for L=seq_len, K=1 (0 aux/LUPI FLOPs)."""
     if seq_len < 1:
         raise ValueError(f"seq_len must be >= 1, got {seq_len}")
     total_params = count_parameters(model)
@@ -548,23 +891,23 @@ def compute_model_flops_and_budget(
     if isinstance(bb, DilatedConvBackbone):
         c = bb.channels
         exp_c = c * bb.expand
-        # Stem Conv1d(in_ch, C, k=5)
-        flops += 2.0 * seq_len * bb.in_channels * c * 5
+        if bb.use_multiscale_stem:
+            assert bb.stem_k3 is not None and bb.stem_k9 is not None
+            flops += 2.0 * seq_len * bb.in_channels * bb.stem_k3.out_channels * 3
+            flops += 2.0 * seq_len * bb.in_channels * bb.stem_k9.out_channels * 9
+        else:
+            flops += 2.0 * seq_len * bb.in_channels * c * 5
         for blk in bb.blocks:
-            # Depthwise Conv1d(C, C, k=kernel_size, groups=C)
+            assert isinstance(blk, DilatedDepthwiseBlock)
             flops += 2.0 * seq_len * c * bb.kernel_size
-            # Pointwise FFN: Linear(C, exp_c) + Linear(exp_c, C)
             flops += 2.0 * seq_len * c * exp_c
             flops += 2.0 * seq_len * exp_c * c
             if blk.se is not None:
                 b_se = blk.se.bottleneck
-                # Pooled MLP runs once per chain + broadcast multiply across seq_len
                 flops += 2.0 * (3 * c * b_se + b_se * c) + seq_len * c
             if blk.global_ctx is not None:
                 b_gc = blk.global_ctx.bottleneck
-                # Pooled MLP runs once per chain + broadcast FiLM (mul + add) across seq_len
                 flops += 2.0 * (2 * c * b_gc + b_gc * (2 * c)) + 2.0 * seq_len * c
-        # Output Linear(C, num_states) (aux_cleavage_head adds 0 inference FLOPs)
         flops += 2.0 * seq_len * c * bb.num_states
     elif isinstance(bb, ConvBiGruBackbone):
         half = bb.stem_k3.out_channels
@@ -573,9 +916,22 @@ def compute_model_flops_and_budget(
         h = bb.gru.hidden_size
         flops += 2.0 * seq_len * bb.in_channels * half * 3
         flops += 2.0 * seq_len * bb.in_channels * rest * 9
-        # Bidirectional 1-layer GRU: 2 directions * 3 gates * (input + hidden)
         flops += 2.0 * seq_len * 2 * 3 * (stem_c * h + h * h)
-        flops += 2.0 * seq_len * (2 * h) * NUM_CRF_STATES
+        flops += 2.0 * seq_len * (2 * h) * bb.num_states
+    elif isinstance(bb, ConvNeXtBiGruBackbone):
+        c = bb.channels
+        exp_c = c * bb.expand
+        half = bb.stem_k3.out_channels
+        rest = bb.stem_k9.out_channels
+        h = bb.gru.hidden_size
+        flops += 2.0 * seq_len * bb.in_channels * half * 3
+        flops += 2.0 * seq_len * bb.in_channels * rest * 9
+        for _blk in bb.blocks:
+            flops += 2.0 * seq_len * c * bb.kernel_size
+            flops += 2.0 * seq_len * c * exp_c
+            flops += 2.0 * seq_len * exp_c * c
+        flops += 2.0 * seq_len * 2 * 3 * (c * h + h * h)
+        flops += 2.0 * seq_len * (2 * h) * bb.num_states
     else:
         raise ValueError(f"Unsupported backbone for FLOP accounting: {type(bb).__name__}")
 

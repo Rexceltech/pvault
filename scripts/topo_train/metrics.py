@@ -1,24 +1,26 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Scientific evaluation metrics for 13-state CRF topology models on PVTSHD01 Fold-0 CV."""
+"""Scientific evaluation metrics for 13-state / collapsed 23-state CRF topology models."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import Any
+from dataclasses import dataclass
+from typing import TypedDict
 
 import numpy as np
+import numpy.typing as npt
 
+from .biophys_1d import AA_D, AA_E, AA_F, AA_H, AA_K, AA_P, AA_R, AA_W, AA_Y
 from .constants import (
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
     BETA_OMP_MASK,
-    CrfState,
-    LabelSourceTier,
     OMP_LOOP_MASK,
-    PresenceFlags,
     SORTING_CLASS_TO_STATE_AND_FLAG,
     SORTING_STATE_TO_CLASS,
+    CrfState,
+    LabelSourceTier,
+    PresenceFlags,
     TopoProteinClass,
 )
 from .crf import CrfGrammar
@@ -33,6 +35,97 @@ _ORIENTED_LOOP_MASKS: dict[int, int] = {
     1 << int(CrfState.OMP_PERIPLASM): int(CrfState.OMP_PERIPLASM),
     1 << int(CrfState.OMP_OUTSIDE): int(CrfState.OMP_OUTSIDE),
 }
+
+# Exact SSOT match to pvault_core::biophysics::signalp_hmm::is_spase_i_forbidden_cleavage_residue
+# and SIGNALP_HMM_MIN_CLEAVAGE_POS (von Heijne 1986 (-3, -1) rule).
+MIN_SPASE_I_CLEAVAGE_POS = 15
+_SPASE_I_FORBIDDEN_AA: frozenset[int] = frozenset(
+    {AA_R, AA_K, AA_D, AA_E, AA_W, AA_Y, AA_F, AA_H, AA_P}
+)
+
+
+def is_wt_spase_i_blocked(aa_u8: npt.NDArray[np.uint8], cleavage_pos_1based: int) -> bool:
+    """Returns True iff cleavage_pos_1based is blocked at -1 (P1) or -3 (P3) under von Heijne's SPase-I rule.
+
+    Matches pvault_core::biophysics::detect_spase_i_cleavage_block_at bit-for-bit.
+    """
+    end = int(cleavage_pos_1based)
+    if end < MIN_SPASE_I_CLEAVAGE_POS or end > int(aa_u8.size):
+        return False
+    p1 = int(aa_u8[end - 1])
+    if p1 in _SPASE_I_FORBIDDEN_AA:
+        return True
+    p3 = int(aa_u8[end - 3])
+    return p3 in _SPASE_I_FORBIDDEN_AA
+
+
+class CleavageClassSummaryDict(TypedDict):
+    """Typed cleavage-site evaluation summary for one sorting class."""
+
+    true_pos: int
+    pred_pos: int
+    exact_precision: float
+    exact_recall: float
+    exact_f1: float
+    pm1_precision: float
+    pm1_recall: float
+    pm1_f1: float
+    tol2_precision: float
+    tol2_recall: float
+    tol2_f1: float
+
+
+class SegmentSummaryDict(TypedDict):
+    """Typed TM/OMP segment F1 summary."""
+
+    matched: int
+    pred_spans: int
+    true_spans: int
+    precision: float
+    recall: float
+    f1: float
+
+
+class OrientedTopoDomDict(TypedDict):
+    """Typed oriented TOPO_DOM residue/protein accuracy summary."""
+
+    n_proteins: int
+    n_residues: int
+    residue_accuracy: float
+    protein_mean_accuracy: float
+
+
+class EvaluationMetricsDict(TypedDict):
+    """Typed full scientific evaluation report over a stratum of decoded proteins."""
+
+    n_proteins: int
+    illegal_paths: int
+    chimeric_paths: int
+    zero_tm_non_inside_loop_anomalies: int
+    macro_mcc: float
+    per_class_mcc: dict[str, float]
+    per_class_support: dict[str, int]
+    cleavage: dict[str, CleavageClassSummaryDict]
+    cleavage_gold269: dict[str, CleavageClassSummaryDict]
+    cleavage_site_exact_match: float
+    cleavage_site_pm1_match: float
+    wt_spase_i_false_block_rate: float
+    wt_spase_i_checked: int
+    wt_spase_i_blocked: int
+    segments: dict[str, SegmentSummaryDict]
+    oriented_topo_dom: OrientedTopoDomDict
+    globular_fpr: float
+    globular_total: int
+    globular_fp: int
+
+
+class StratifiedMetricsDict(TypedDict):
+    """Typed stratified evaluation report across All, Curated, Gold+NonRule, and Long-Chain strata."""
+
+    all: EvaluationMetricsDict
+    swissprot_curated: EvaluationMetricsDict
+    gold_and_non_rule: EvaluationMetricsDict
+    long_chain_ge_1500: EvaluationMetricsDict
 
 
 def predict_primary_class(path: list[int]) -> tuple[TopoProteinClass, bool]:
@@ -57,7 +150,7 @@ def predict_primary_class(path: list[int]) -> tuple[TopoProteinClass, bool]:
 
 
 def extract_predicted_cleavage(path: list[int]) -> tuple[CrfState | None, int]:
-    """Extracts N-terminal sorting state and 1-based cleavage end residue from a legal CRF path."""
+    """Extracts N-terminal sorting state and 1-based cleavage end residue from a legal canonical 13-state path."""
     if not path or path[0] not in _SORTING_STATES:
         return None, 0
     sort_state = path[0]
@@ -67,7 +160,7 @@ def extract_predicted_cleavage(path: list[int]) -> tuple[CrfState | None, int]:
     return CrfState(sort_state), end
 
 
-def extract_spans_from_bool(flags: np.ndarray) -> list[tuple[int, int]]:
+def extract_spans_from_bool(flags: npt.NDArray[np.bool_]) -> list[tuple[int, int]]:
     """Extracts 0-based half-open [start, end) contiguous True runs."""
     spans: list[tuple[int, int]] = []
     n = int(flags.size)
@@ -139,52 +232,100 @@ def compute_f1(tp: int, pred_pos: int, true_pos: int) -> tuple[float, float, flo
     return prec, rec, f1
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EvaluatedSample:
-    """Single evaluated Fold-0 protein pairing metadata, label masks, and decoded CRF path."""
+    """Single evaluated protein pairing metadata, label masks, canonical 13-state path, and optional aa_u8."""
 
     ref: ProteinIndexRef
-    label_masks: np.ndarray  # [L] uint16
-    pred_path: list[int]
+    label_masks: npt.NDArray[np.uint16]  # [L] uint16
+    pred_path: list[int]  # canonical 13-state path
+    aa_u8: npt.NDArray[np.uint8] | None = None
+
+
+def _empty_metrics_dict() -> EvaluationMetricsDict:
+    empty_cleave: dict[str, CleavageClassSummaryDict] = {
+        cls.display_name: {
+            "true_pos": 0,
+            "pred_pos": 0,
+            "exact_precision": 0.0,
+            "exact_recall": 0.0,
+            "exact_f1": 0.0,
+            "pm1_precision": 0.0,
+            "pm1_recall": 0.0,
+            "pm1_f1": 0.0,
+            "tol2_precision": 0.0,
+            "tol2_recall": 0.0,
+            "tol2_f1": 0.0,
+        }
+        for cls in SORTING_CLASS_TO_STATE_AND_FLAG
+    }
+    return {
+        "n_proteins": 0,
+        "illegal_paths": 0,
+        "chimeric_paths": 0,
+        "zero_tm_non_inside_loop_anomalies": 0,
+        "macro_mcc": 0.0,
+        "per_class_mcc": {c.display_name: 0.0 for c in TopoProteinClass},
+        "per_class_support": {c.display_name: 0 for c in TopoProteinClass},
+        "cleavage": empty_cleave,
+        "cleavage_gold269": empty_cleave,
+        "cleavage_site_exact_match": 0.0,
+        "cleavage_site_pm1_match": 0.0,
+        "wt_spase_i_false_block_rate": 0.0,
+        "wt_spase_i_checked": 0,
+        "wt_spase_i_blocked": 0,
+        "segments": {
+            "AlphaTM": {"matched": 0, "pred_spans": 0, "true_spans": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0},
+            "BetaOMP": {"matched": 0, "pred_spans": 0, "true_spans": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0},
+        },
+        "oriented_topo_dom": {
+            "n_proteins": 0,
+            "n_residues": 0,
+            "residue_accuracy": 0.0,
+            "protein_mean_accuracy": 0.0,
+        },
+        "globular_fpr": 0.0,
+        "globular_total": 0,
+        "globular_fp": 0,
+    }
 
 
 def evaluate_predictions(
     samples: list[EvaluatedSample],
     grammar: CrfGrammar,
-) -> dict[str, Any]:
-    """Computes full Stage-1 scientific metrics over a list of decoded Fold-0 predictions."""
+) -> EvaluationMetricsDict:
+    """Computes full scientific metrics over decoded canonical 13-state predictions."""
     n = len(samples)
     if n == 0:
-        return {"n_proteins": 0, "macro_mcc": 0.0}
+        return _empty_metrics_dict()
 
+    canon_grammar = CrfGrammar.canonical() if grammar.is_latent23 else grammar
     true_classes = np.empty(n, dtype=np.int32)
     pred_classes = np.empty(n, dtype=np.int32)
     illegal_paths = 0
     chimeric_paths = 0
     zero_tm_loop_anomalies = 0
 
-    # Cleavage-site accumulators per sorting class (All exact-cleavage + Gold269-only subset)
     cleave_stats: dict[TopoProteinClass, dict[str, int]] = {
-        cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_tol2": 0}
+        cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_pm1": 0, "tp_tol2": 0}
         for cls in SORTING_CLASS_TO_STATE_AND_FLAG
     }
     cleave_gold269_stats: dict[TopoProteinClass, dict[str, int]] = {
-        cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_tol2": 0}
+        cls: {"true_pos": 0, "pred_pos": 0, "tp_exact": 0, "tp_pm1": 0, "tp_tol2": 0}
         for cls in SORTING_CLASS_TO_STATE_AND_FLAG
     }
+    wt_spase_i_checked = 0
+    wt_spase_i_blocked = 0
 
-    # Segment F1 accumulators for AlphaTM and BetaOMP
     seg_stats = {
         "AlphaTM": {"tp": 0, "pred": 0, "true": 0},
         "BetaOMP": {"tp": 0, "pred": 0, "true": 0},
     }
 
-    # Oriented TOPO_DOM residue accuracy
     topo_dom_correct = 0
     topo_dom_total = 0
     topo_dom_protein_accs: list[float] = []
 
-    # Pure Globular FPR
     glob_total = 0
     glob_fp = 0
 
@@ -193,7 +334,7 @@ def evaluate_predictions(
         masks = sample.label_masks
         ref = sample.ref
 
-        if not grammar.is_legal_path(path):
+        if not canon_grammar.is_legal_path(path):
             illegal_paths += 1
         has_alpha = any(s in _ALPHA_TM_STATES for s in path)
         has_beta = any(s in _BETA_OMP_STATES for s in path)
@@ -211,15 +352,30 @@ def evaluate_predictions(
             if pred_cls != TopoProteinClass.GLOBULAR:
                 glob_fp += 1
 
-        # Cleavage-site F1 (strictly excluding marginalized N-termini)
         pred_sort_state, pred_cleave = extract_predicted_cleavage(path)
         mask0 = int(masks[0])
         has_exact_cleave = (ref.presence_flags & int(PresenceFlags.HAS_EXACT_CLEAVAGE)) != 0
         has_gold269_cleave = (ref.presence_flags & int(PresenceFlags.HAS_GOLD269_CLEAVAGE)) != 0
 
+        # WT SPase-I false-block check on true Sec/SPI positives predicted as Sec/SPI.
+        is_true_sec_spi = (ref.presence_flags & int(PresenceFlags.HAS_SEC_SPI)) != 0
+        if (
+            is_true_sec_spi
+            and pred_sort_state is CrfState.SEC_SPI
+            and pred_cleave >= MIN_SPASE_I_CLEAVAGE_POS
+            and sample.aa_u8 is not None
+        ):
+            wt_spase_i_checked += 1
+            if is_wt_spase_i_blocked(sample.aa_u8, pred_cleave):
+                wt_spase_i_blocked += 1
+
         for sort_cls, (state_enum, pres_flag) in SORTING_CLASS_TO_STATE_AND_FLAG.items():
             state_bit = 1 << int(state_enum)
-            is_gt_pos = ((ref.presence_flags & int(pres_flag)) != 0) and has_exact_cleave and ref.cleavage_pos > 0
+            is_gt_pos = (
+                ((ref.presence_flags & int(pres_flag)) != 0)
+                and has_exact_cleave
+                and ref.cleavage_pos > 0
+            )
             is_gt_gold269 = is_gt_pos and has_gold269_cleave
             is_known_neg = (mask0 & state_bit) == 0
             if is_gt_pos or is_known_neg:
@@ -229,9 +385,12 @@ def evaluate_predictions(
                 if pred_sort_state is state_enum:
                     st["pred_pos"] += 1
                     if is_gt_pos:
-                        if pred_cleave == ref.cleavage_pos:
+                        diff = abs(pred_cleave - ref.cleavage_pos)
+                        if diff == 0:
                             st["tp_exact"] += 1
-                        if abs(pred_cleave - ref.cleavage_pos) <= 2:
+                        if diff <= 1:
+                            st["tp_pm1"] += 1
+                        if diff <= 2:
                             st["tp_tol2"] += 1
             if is_gt_gold269 or is_known_neg:
                 st_g = cleave_gold269_stats[sort_cls]
@@ -240,12 +399,14 @@ def evaluate_predictions(
                 if pred_sort_state is state_enum:
                     st_g["pred_pos"] += 1
                     if is_gt_gold269:
-                        if pred_cleave == ref.cleavage_pos:
+                        diff = abs(pred_cleave - ref.cleavage_pos)
+                        if diff == 0:
                             st_g["tp_exact"] += 1
-                        if abs(pred_cleave - ref.cleavage_pos) <= 2:
+                        if diff <= 1:
+                            st_g["tp_pm1"] += 1
+                        if diff <= 2:
                             st_g["tp_tol2"] += 1
 
-        # Segment F1 for AlphaTM & BetaOMP (excluding predicted spans strictly inside unobserved wildcards)
         path_arr = np.asarray(path, dtype=np.int32)
         for kind_name, pred_state_set, tm_mask, loop_mask in (
             ("AlphaTM", _ALPHA_TM_STATES, ALPHA_TM_MASK, ALPHA_LOOP_MASK),
@@ -257,7 +418,6 @@ def evaluate_predictions(
 
             true_spans = extract_spans_from_bool(true_tm_bool)
             raw_pred_spans = extract_spans_from_bool(pred_tm_bool)
-            # Filter out predicted spans that lie 100% inside unobserved slab wildcard regions.
             eval_pred_spans = [
                 (ps, pe) for (ps, pe) in raw_pred_spans if not bool(np.all(unobs_wildcard[ps:pe]))
             ]
@@ -266,22 +426,20 @@ def evaluate_predictions(
             seg_stats[kind_name]["pred"] += len(eval_pred_spans)
             seg_stats[kind_name]["true"] += len(true_spans)
 
-        # Oriented TOPO_DOM inside/outside residue accuracy
         if (ref.presence_flags & int(PresenceFlags.HAS_ORIENTED_TOPO_DOM)) != 0:
             prot_corr = 0
             prot_tot = 0
-            for pos_i in range(len(path)):
+            for pos_i, st_val in enumerate(path):
                 expected_state = _ORIENTED_LOOP_MASKS.get(int(masks[pos_i]))
                 if expected_state is not None:
                     prot_tot += 1
-                    if path[pos_i] == expected_state:
+                    if st_val == expected_state:
                         prot_corr += 1
             if prot_tot > 0:
                 topo_dom_correct += prot_corr
                 topo_dom_total += prot_tot
                 topo_dom_protein_accs.append(float(prot_corr) / float(prot_tot))
 
-    # 8-class per-class & Macro MCC
     per_class_mcc: dict[str, float] = {}
     per_class_support: dict[str, int] = {}
     present_mccs: list[float] = []
@@ -301,11 +459,13 @@ def evaluate_predictions(
             present_mccs.append(mcc)
     macro_mcc = float(np.mean(present_mccs)) if present_mccs else 0.0
 
-    # Cleavage summaries (All exact-cleavage + Gold269-only experimental subset)
-    def _summarize_cleave(stats_map: dict[TopoProteinClass, dict[str, int]]) -> dict[str, dict[str, float | int]]:
-        out: dict[str, dict[str, float | int]] = {}
+    def _summarize_cleave(
+        stats_map: dict[TopoProteinClass, dict[str, int]],
+    ) -> dict[str, CleavageClassSummaryDict]:
+        out: dict[str, CleavageClassSummaryDict] = {}
         for sort_cls, st in stats_map.items():
             p_ex, r_ex, f1_ex = compute_f1(st["tp_exact"], st["pred_pos"], st["true_pos"])
+            p_p1, r_p1, f1_p1 = compute_f1(st["tp_pm1"], st["pred_pos"], st["true_pos"])
             p_t2, r_t2, f1_t2 = compute_f1(st["tp_tol2"], st["pred_pos"], st["true_pos"])
             out[sort_cls.display_name] = {
                 "true_pos": st["true_pos"],
@@ -313,6 +473,9 @@ def evaluate_predictions(
                 "exact_precision": p_ex,
                 "exact_recall": r_ex,
                 "exact_f1": f1_ex,
+                "pm1_precision": p_p1,
+                "pm1_recall": r_p1,
+                "pm1_f1": f1_p1,
                 "tol2_precision": p_t2,
                 "tol2_recall": r_t2,
                 "tol2_f1": f1_t2,
@@ -321,9 +484,9 @@ def evaluate_predictions(
 
     cleavage_out = _summarize_cleave(cleave_stats)
     cleavage_gold269_out = _summarize_cleave(cleave_gold269_stats)
+    sec_spi_cleave = cleavage_out[TopoProteinClass.SEC_SPI.display_name]
 
-    # Segment summaries
-    segment_out: dict[str, dict[str, float | int]] = {}
+    segment_out: dict[str, SegmentSummaryDict] = {}
     for kind_name, st in seg_stats.items():
         prec, rec, f1 = compute_f1(st["tp"], st["pred"], st["true"])
         segment_out[kind_name] = {
@@ -338,6 +501,11 @@ def evaluate_predictions(
     topo_dom_res_acc = (float(topo_dom_correct) / float(topo_dom_total)) if topo_dom_total > 0 else 0.0
     topo_dom_prot_acc = float(np.mean(topo_dom_protein_accs)) if topo_dom_protein_accs else 0.0
     globular_fpr = (float(glob_fp) / float(glob_total)) if glob_total > 0 else 0.0
+    wt_spase_i_rate = (
+        float(wt_spase_i_blocked) / float(wt_spase_i_checked)
+        if wt_spase_i_checked > 0
+        else 0.0
+    )
 
     return {
         "n_proteins": n,
@@ -349,6 +517,11 @@ def evaluate_predictions(
         "per_class_support": per_class_support,
         "cleavage": cleavage_out,
         "cleavage_gold269": cleavage_gold269_out,
+        "cleavage_site_exact_match": sec_spi_cleave["exact_recall"],
+        "cleavage_site_pm1_match": sec_spi_cleave["pm1_recall"],
+        "wt_spase_i_false_block_rate": wt_spase_i_rate,
+        "wt_spase_i_checked": wt_spase_i_checked,
+        "wt_spase_i_blocked": wt_spase_i_blocked,
         "segments": segment_out,
         "oriented_topo_dom": {
             "n_proteins": len(topo_dom_protein_accs),
@@ -367,16 +540,19 @@ def evaluate_stratified(
     grammar: CrfGrammar,
     *,
     long_chain_min_len: int = 1500,
-) -> dict[str, Any]:
-    """Evaluates All, Swiss-Prot Curated, Gold269+SilverNonRule, and Long-Chain strata."""
+) -> StratifiedMetricsDict:
+    """Evaluates All, Swiss-Prot Curated, Gold269+GoldMemProtMd+SilverNonRule, and Long-Chain strata."""
     all_metrics = evaluate_predictions(samples, grammar)
     curated_samples = [
         s for s in samples if s.ref.label_tier != int(LabelSourceTier.SILVER_SLAB_3D)
     ]
+    gold_and_non_rule_tiers = (
+        int(LabelSourceTier.GOLD_269),
+        int(LabelSourceTier.GOLD_MEMPROTMD),
+        int(LabelSourceTier.SILVER_NON_RULE),
+    )
     gold_and_non_rule_samples = [
-        s
-        for s in samples
-        if s.ref.label_tier in (int(LabelSourceTier.GOLD_269), int(LabelSourceTier.SILVER_NON_RULE))
+        s for s in samples if s.ref.label_tier in gold_and_non_rule_tiers
     ]
     long_samples = [s for s in samples if s.ref.seq_len >= long_chain_min_len]
     return {
