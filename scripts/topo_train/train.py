@@ -63,6 +63,7 @@ from .models import (
     compute_nterm_orientation_aux_loss,
     count_parameters,
 )
+from .profiler import EpochOneProfiler
 from .quantize import WeightFootprintDict, estimate_weight_footprint
 
 
@@ -263,6 +264,7 @@ class TrainConfig:
     use_latent_cs_crf: bool = False
     use_multiscale_stem: bool = False
     aux_cleavage_weight: float = 0.0
+    profile_steps: int = 0
     lupi_aux_weight: float = 0.0
     min_tm_duration_aa: int = 1
     mask_silver_slab_non_tm: bool = False
@@ -560,216 +562,258 @@ def train_candidate(
         global_step = 0
         ckpt_path = out_dir / "best.pt"
         summary: TrainSummaryDict | None = None
+        epoch1_prof = EpochOneProfiler(
+            out_dir=out_dir,
+            profile_steps=cfg.profile_steps,
+            steps_in_epoch=est_steps_per_epoch,
+        )
+        loop_ok = False
+        try:
+            for epoch in range(cfg.max_epochs):
+                t0_ep = time.perf_counter()
+                model.train()
+                batches = sample_batches_0 if epoch == 0 else sampler.sample_epoch_batches(epoch)
+                batch_rng = np.random.default_rng(cfg.seed + 7919 * (epoch + 1))
 
-        for epoch in range(cfg.max_epochs):
-            t0_ep = time.perf_counter()
-            model.train()
-            batches = sample_batches_0 if epoch == 0 else sampler.sample_epoch_batches(epoch)
-            batch_rng = np.random.default_rng(cfg.seed + 7919 * (epoch + 1))
+                loss_sum = 0.0
+                aux_loss_sum = 0.0
+                lupi_loss_sum = 0.0
+                n_batches = 0
+                total_tokens = 0
+                grad_norm_max = 0.0
 
-            loss_sum = 0.0
-            aux_loss_sum = 0.0
-            lupi_loss_sum = 0.0
-            n_batches = 0
-            total_tokens = 0
-            grad_norm_max = 0.0
+                for batch_refs in batches:
+                    lr = compute_step_lr(global_step, total_steps, warmup_steps, cfg.lr, cfg.lr_min)
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
 
-            for batch_refs in batches:
-                lr = compute_step_lr(global_step, total_steps, warmup_steps, cfg.lr, cfg.lr_min)
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-
-                batch = collate_protein_batch(
-                    corpus,
-                    batch_refs,
-                    tier_weights_cfg=cfg.tier_weights,
-                    class_weights_cfg=cfg.class_weights,
-                    dropout_cfg=cfg.modality_dropout,
-                    augment_cfg=cfg.augment if cfg.augment.any_enabled else None,
-                    rng=batch_rng,
-                    feature_cfg=effective_feature_cfg,
-                    mask_silver_slab_non_tm=cfg.mask_silver_slab_non_tm,
-                    min_tm_duration_aa=cfg.min_tm_duration_aa,
-                    euk_tm_orientation_weight=cfg.euk_tm_orientation_weight,
-                    active_grammar=active_grammar,
-                )
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16):
-                    if use_aux_head or use_lupi_heads:
-                        emissions, aux_logits, lupi_logits = model.emit_with_all_aux(
-                            batch.features, batch.lengths
+                    with (
+                        torch.profiler.record_function("topo/collate")
+                        if epoch1_prof.active
+                        else contextlib.nullcontext()
+                    ):
+                        batch = collate_protein_batch(
+                            corpus,
+                            batch_refs,
+                            tier_weights_cfg=cfg.tier_weights,
+                            class_weights_cfg=cfg.class_weights,
+                            dropout_cfg=cfg.modality_dropout,
+                            augment_cfg=cfg.augment if cfg.augment.any_enabled else None,
+                            rng=batch_rng,
+                            feature_cfg=effective_feature_cfg,
+                            mask_silver_slab_non_tm=cfg.mask_silver_slab_non_tm,
+                            min_tm_duration_aa=cfg.min_tm_duration_aa,
+                            euk_tm_orientation_weight=cfg.euk_tm_orientation_weight,
+                            active_grammar=active_grammar,
                         )
+                    optimizer.zero_grad(set_to_none=True)
+                    with (
+                        torch.profiler.record_function("topo/backbone_emit")
+                        if epoch1_prof.active
+                        else contextlib.nullcontext(),
+                        torch.amp.autocast(
+                            device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16
+                        ),
+                    ):
+                        if use_aux_head or use_lupi_heads:
+                            emissions, aux_logits, lupi_logits = model.emit_with_all_aux(
+                                batch.features, batch.lengths
+                            )
+                        else:
+                            emissions = model.emit(batch.features, batch.lengths)
+                            aux_logits = None
+                            lupi_logits = None
+                    with (
+                        torch.profiler.record_function("topo/crf_loss")
+                        if epoch1_prof.active
+                        else contextlib.nullcontext()
+                    ):
+                        crf_loss = model.crf.weighted_loss(
+                            emissions, batch.label_masks, batch.lengths, batch.tier_weights
+                        )
+                    with (
+                        torch.profiler.record_function("topo/aux_and_lupi")
+                        if epoch1_prof.active
+                        else contextlib.nullcontext()
+                    ):
+                        loss = crf_loss
+                        if use_aux_head and aux_logits is not None:
+                            aux_loss = compute_gold_cleavage_aux_loss(
+                                aux_logits,
+                                batch.gold_cleavage_targets,
+                                batch.lengths,
+                                batch.tier_weights,
+                            )
+                            loss = loss + cfg.aux_cleavage_weight * aux_loss
+                            aux_loss_sum += float(aux_loss.item())
+                        if use_lupi_heads and lupi_logits is not None:
+                            lupi_loss = compute_lupi_aux_loss(
+                                lupi_logits,
+                                batch.lupi_dssp_targets,
+                                batch.lupi_hse_targets,
+                                batch.lupi_3di_targets,
+                                batch.lupi_mask,
+                                batch.tier_weights,
+                            )
+                            loss = loss + cfg.lupi_aux_weight * lupi_loss
+                            lupi_loss_sum += float(lupi_loss.item())
+                        if cfg.nterm_orientation_aux_weight > 0.0:
+                            orient_aux = compute_nterm_orientation_aux_loss(
+                                emissions,
+                                batch.nterm_orient_targets,
+                                batch.tier_weights,
+                            )
+                            loss = loss + cfg.nterm_orientation_aux_weight * orient_aux
+                    if not bool(torch.isfinite(loss).item()):
+                        raise RuntimeError(
+                            f"Non-finite training loss ({loss.item()}) at epoch={epoch} step={global_step}"
+                        )
+                    with (
+                        torch.profiler.record_function("topo/backward_and_optim")
+                        if epoch1_prof.active
+                        else contextlib.nullcontext()
+                    ):
+                        loss.backward()  # type: ignore[no-untyped-call]
+                        grad_norm = float(
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
+                        )
+                        if not math.isfinite(grad_norm):
+                            raise RuntimeError(
+                                f"Non-finite gradient norm ({grad_norm}) at epoch={epoch} step={global_step}"
+                            )
+                        optimizer.step()
+                        if ema is not None:
+                            ema.update(model)
+
+                    if epoch1_prof.active:
+                        epoch1_prof.step()
+
+                    loss_sum += float(loss.item())
+                    n_batches += 1
+                    total_tokens += int(batch.lengths.sum().item())
+                    grad_norm_max = max(grad_norm_max, grad_norm)
+                    global_step += 1
+
+                if epoch == 0 and epoch1_prof.active:
+                    epoch1_prof.finish(loop_ok=True)
+
+                train_secs = time.perf_counter() - t0_ep
+                t0_val = time.perf_counter()
+                eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
+                with eval_ctx:
+                    val_regimes = run_quick_val_regimes(
+                        model,
+                        corpus,
+                        val_batches,
+                        use_bf16=cfg.use_bf16,
+                        feature_cfg=effective_feature_cfg,
+                    )
+                    val_secs = time.perf_counter() - t0_val
+                    mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
+                    peak_rss = read_peak_rss_mib()
+
+                    improved = mean_macro_mcc > best_score + 1.0e-5
+                    if improved:
+                        best_score = mean_macro_mcc
+                        best_epoch = epoch + 1
+                        epochs_no_improve = 0
+                        payload: CheckpointPayload = {
+                            "arch": cfg.arch.value,
+                            "in_channels": in_channels,
+                            "feature_config": effective_feature_cfg.to_dict(),
+                            "dilations": list(model.dilations) if model.dilations else None,
+                            "use_latent_cs_crf": model.use_latent_cs_crf,
+                            "use_multiscale_stem": model.use_multiscale_stem,
+                            "use_aux_cleavage_head": use_aux_head,
+                            "use_lupi_aux_heads": use_lupi_heads,
+                            "min_tm_duration_aa": model.min_tm_duration_aa,
+                            "dropout": cfg.dropout,
+                            "grammar": active_grammar.to_manifest_dict(),
+                            "model_state_dict": model.state_dict(),
+                            "best_epoch": best_epoch,
+                            "best_val_mean_macro_mcc": best_score,
+                            "num_params": count_parameters(model),
+                            "compute_budget": compute_budget.to_dict(),
+                            "ema_decay": cfg.ema_decay,
+                            "ema_steps": ema.num_updates if ema is not None else 0,
+                            "config": cfg.to_dict(),
+                        }
+                        atomic_save_checkpoint(ckpt_path, payload)
                     else:
-                        emissions = model.emit(batch.features, batch.lengths)
-                        aux_logits = None
-                        lupi_logits = None
-                crf_loss = model.crf.weighted_loss(
-                    emissions, batch.label_masks, batch.lengths, batch.tier_weights
-                )
-                loss = crf_loss
-                if use_aux_head and aux_logits is not None:
-                    aux_loss = compute_gold_cleavage_aux_loss(
-                        aux_logits,
-                        batch.gold_cleavage_targets,
-                        batch.lengths,
-                        batch.tier_weights,
-                    )
-                    loss = loss + cfg.aux_cleavage_weight * aux_loss
-                    aux_loss_sum += float(aux_loss.item())
-                if use_lupi_heads and lupi_logits is not None:
-                    lupi_loss = compute_lupi_aux_loss(
-                        lupi_logits,
-                        batch.lupi_dssp_targets,
-                        batch.lupi_hse_targets,
-                        batch.lupi_3di_targets,
-                        batch.lupi_mask,
-                        batch.tier_weights,
-                    )
-                    loss = loss + cfg.lupi_aux_weight * lupi_loss
-                    lupi_loss_sum += float(lupi_loss.item())
-                if cfg.nterm_orientation_aux_weight > 0.0:
-                    orient_aux = compute_nterm_orientation_aux_loss(
-                        emissions,
-                        batch.nterm_orient_targets,
-                        batch.tier_weights,
-                    )
-                    loss = loss + cfg.nterm_orientation_aux_weight * orient_aux
-                if not bool(torch.isfinite(loss).item()):
-                    raise RuntimeError(
-                        f"Non-finite training loss ({loss.item()}) at epoch={epoch} step={global_step}"
-                    )
-                loss.backward()  # type: ignore[no-untyped-call]
-                grad_norm = float(
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
-                )
-                if not math.isfinite(grad_norm):
-                    raise RuntimeError(
-                        f"Non-finite gradient norm ({grad_norm}) at epoch={epoch} step={global_step}"
-                    )
-                optimizer.step()
-                if ema is not None:
-                    ema.update(model)
+                        epochs_no_improve += 1
 
-                loss_sum += float(loss.item())
-                n_batches += 1
-                total_tokens += int(batch.lengths.sum().item())
-                grad_norm_max = max(grad_norm_max, grad_norm)
-                global_step += 1
+                ep_record: EpochRecordDict = {
+                    "epoch": epoch + 1,
+                    "train_loss": loss_sum / max(1, n_batches),
+                    "train_aux_cleave_loss": aux_loss_sum / max(1, n_batches),
+                    "train_lupi_loss": lupi_loss_sum / max(1, n_batches),
+                    "n_batches": n_batches,
+                    "train_tokens": total_tokens,
+                    "lr_end": float(optimizer.param_groups[0]["lr"]),
+                    "grad_norm_max": grad_norm_max,
+                    "train_secs": train_secs,
+                    "val_secs": val_secs,
+                    "val_mean_macro_mcc": mean_macro_mcc,
+                    "val_regimes": val_regimes,
+                    "peak_rss_mib": peak_rss,
+                    "ema_steps": ema.num_updates if ema is not None else 0,
+                }
+                history.append(ep_record)
 
-            train_secs = time.perf_counter() - t0_ep
-            t0_val = time.perf_counter()
-            eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
-            with eval_ctx:
-                val_regimes = run_quick_val_regimes(
-                    model,
-                    corpus,
-                    val_batches,
-                    use_bf16=cfg.use_bf16,
-                    feature_cfg=effective_feature_cfg,
-                )
-                val_secs = time.perf_counter() - t0_val
-                mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
-                peak_rss = read_peak_rss_mib()
-
-                improved = mean_macro_mcc > best_score + 1.0e-5
-                if improved:
-                    best_score = mean_macro_mcc
-                    best_epoch = epoch + 1
-                    epochs_no_improve = 0
-                    payload: CheckpointPayload = {
-                        "arch": cfg.arch.value,
-                        "in_channels": in_channels,
-                        "feature_config": effective_feature_cfg.to_dict(),
-                        "dilations": list(model.dilations) if model.dilations else None,
-                        "use_latent_cs_crf": model.use_latent_cs_crf,
-                        "use_multiscale_stem": model.use_multiscale_stem,
-                        "use_aux_cleavage_head": use_aux_head,
-                        "use_lupi_aux_heads": use_lupi_heads,
-                        "min_tm_duration_aa": model.min_tm_duration_aa,
-                        "dropout": cfg.dropout,
-                        "grammar": active_grammar.to_manifest_dict(),
-                        "model_state_dict": model.state_dict(),
-                        "best_epoch": best_epoch,
-                        "best_val_mean_macro_mcc": best_score,
-                        "num_params": count_parameters(model),
-                        "compute_budget": compute_budget.to_dict(),
-                        "ema_decay": cfg.ema_decay,
-                        "ema_steps": ema.num_updates if ema is not None else 0,
-                        "config": cfg.to_dict(),
-                    }
-                    atomic_save_checkpoint(ckpt_path, payload)
-                else:
-                    epochs_no_improve += 1
-
-            ep_record: EpochRecordDict = {
-                "epoch": epoch + 1,
-                "train_loss": loss_sum / max(1, n_batches),
-                "train_aux_cleave_loss": aux_loss_sum / max(1, n_batches),
-                "train_lupi_loss": lupi_loss_sum / max(1, n_batches),
-                "n_batches": n_batches,
-                "train_tokens": total_tokens,
-                "lr_end": float(optimizer.param_groups[0]["lr"]),
-                "grad_norm_max": grad_norm_max,
-                "train_secs": train_secs,
-                "val_secs": val_secs,
-                "val_mean_macro_mcc": mean_macro_mcc,
-                "val_regimes": val_regimes,
-                "peak_rss_mib": peak_rss,
-                "ema_steps": ema.num_updates if ema is not None else 0,
-            }
-            history.append(ep_record)
-
-            print(
-                f"[{cfg.arch.value}] ep={epoch + 1:02d}/{cfg.max_epochs} "
-                f"loss={ep_record['train_loss']:.4f} "
-                f"val_mean_mcc={mean_macro_mcc:.4f} "
-                f"(1D={val_regimes['1D-only']['macro_mcc']:.4f}, "
-                f"MSA={val_regimes['1D+MSA']['macro_mcc']:.4f}, "
-                f"3D={val_regimes['1D+3D']['macro_mcc']:.4f}, "
-                f"All={val_regimes['1D+MSA+3D']['macro_mcc']:.4f}) "
-                f"t={train_secs:.1f}s+{val_secs:.1f}s rss={peak_rss:.0f}MiB"
-                + (" *BEST*" if improved else ""),
-                flush=True,
-            )
-
-            summary = {
-                "arch": cfg.arch.value,
-                "in_channels": in_channels,
-                "feature_config": effective_feature_cfg.to_dict(),
-                "dilations": list(model.dilations) if model.dilations else None,
-                "use_latent_cs_crf": model.use_latent_cs_crf,
-                "use_multiscale_stem": model.use_multiscale_stem,
-                "use_aux_cleavage_head": use_aux_head,
-                "use_lupi_aux_heads": use_lupi_heads,
-                "min_tm_duration_aa": model.min_tm_duration_aa,
-                "val_fold": cfg.val_fold,
-                "train_proteins": len(train_refs),
-                "raw_train_proteins": len(raw_train_refs),
-                "val_proteins": len(val_refs),
-                "train_filter_stats": train_filter_stats,
-                "ema_decay": cfg.ema_decay,
-                "ema_steps": ema.num_updates if ema is not None else 0,
-                "config": cfg.to_dict(),
-                "footprint": footprint.to_dict(),
-                "compute_budget": compute_budget.to_dict(),
-                "class_quotas": sampler.class_quotas,
-                "best_epoch": best_epoch,
-                "best_val_mean_macro_mcc": best_score,
-                "epochs_completed": epoch + 1,
-                "total_wall_secs": time.perf_counter() - t0_total,
-                "peak_rss_mib": read_peak_rss_mib(),
-                "history": history,
-            }
-            atomic_write_json(out_dir / "train_log.json", summary)
-
-            if (epoch + 1) >= cfg.min_epochs and epochs_no_improve >= cfg.patience:
                 print(
-                    f"[{cfg.arch.value}] Early stopping at epoch {epoch + 1} "
-                    f"(min_epochs={cfg.min_epochs}, best epoch {best_epoch}, "
-                    f"best mean Macro MCC={best_score:.4f})",
+                    f"[{cfg.arch.value}] ep={epoch + 1:02d}/{cfg.max_epochs} "
+                    f"loss={ep_record['train_loss']:.4f} "
+                    f"val_mean_mcc={mean_macro_mcc:.4f} "
+                    f"(1D={val_regimes['1D-only']['macro_mcc']:.4f}, "
+                    f"MSA={val_regimes['1D+MSA']['macro_mcc']:.4f}, "
+                    f"3D={val_regimes['1D+3D']['macro_mcc']:.4f}, "
+                    f"All={val_regimes['1D+MSA+3D']['macro_mcc']:.4f}) "
+                    f"t={train_secs:.1f}s+{val_secs:.1f}s rss={peak_rss:.0f}MiB"
+                    + (" *BEST*" if improved else ""),
                     flush=True,
                 )
-                break
+
+                summary = {
+                    "arch": cfg.arch.value,
+                    "in_channels": in_channels,
+                    "feature_config": effective_feature_cfg.to_dict(),
+                    "dilations": list(model.dilations) if model.dilations else None,
+                    "use_latent_cs_crf": model.use_latent_cs_crf,
+                    "use_multiscale_stem": model.use_multiscale_stem,
+                    "use_aux_cleavage_head": use_aux_head,
+                    "use_lupi_aux_heads": use_lupi_heads,
+                    "min_tm_duration_aa": model.min_tm_duration_aa,
+                    "val_fold": cfg.val_fold,
+                    "train_proteins": len(train_refs),
+                    "raw_train_proteins": len(raw_train_refs),
+                    "val_proteins": len(val_refs),
+                    "train_filter_stats": train_filter_stats,
+                    "ema_decay": cfg.ema_decay,
+                    "ema_steps": ema.num_updates if ema is not None else 0,
+                    "config": cfg.to_dict(),
+                    "footprint": footprint.to_dict(),
+                    "compute_budget": compute_budget.to_dict(),
+                    "class_quotas": sampler.class_quotas,
+                    "best_epoch": best_epoch,
+                    "best_val_mean_macro_mcc": best_score,
+                    "epochs_completed": epoch + 1,
+                    "total_wall_secs": time.perf_counter() - t0_total,
+                    "peak_rss_mib": read_peak_rss_mib(),
+                    "history": history,
+                }
+                atomic_write_json(out_dir / "train_log.json", summary)
+
+                if (epoch + 1) >= cfg.min_epochs and epochs_no_improve >= cfg.patience:
+                    print(
+                        f"[{cfg.arch.value}] Early stopping at epoch {epoch + 1} "
+                        f"(min_epochs={cfg.min_epochs}, best epoch {best_epoch}, "
+                        f"best mean Macro MCC={best_score:.4f})",
+                        flush=True,
+                    )
+                    break
+            loop_ok = True
+        finally:
+            epoch1_prof.finish(loop_ok=loop_ok)
 
         assert summary is not None
         return summary
@@ -868,6 +912,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-bf16", action="store_true")
     parser.add_argument("--skip-sha256", action="store_true")
     parser.add_argument("--raw-shard-folds", action="store_true")
+    parser.add_argument("--profile", action="store_true")
+    parser.add_argument("--profile-steps", type=int, default=0)
     return parser.parse_args(argv)
 
 
@@ -935,6 +981,11 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         use_latent_cs_crf=bool(args.use_latent_cs_crf),
         use_multiscale_stem=bool(args.use_multiscale_stem),
         aux_cleavage_weight=float(args.aux_cleavage_weight),
+        profile_steps=(
+            int(args.profile_steps)
+            if int(args.profile_steps) > 0
+            else (6 if bool(args.profile) else 0)
+        ),
         lupi_aux_weight=float(args.lupi_aux_weight),
         min_tm_duration_aa=int(args.min_tm_duration),
         mask_silver_slab_non_tm=bool(args.mask_silver_slab_non_tm),

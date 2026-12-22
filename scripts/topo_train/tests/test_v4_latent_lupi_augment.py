@@ -966,6 +966,75 @@ class TestModelsLupiMetricsAndEnsembleV4(unittest.TestCase):
         self.assertTrue(bool(np.all(tagged.label_mask_u16[:17] == (1 << int(CrfState.OUTSIDE)))))
         self.assertTrue(bool(np.all(tagged.col_flags_u8[:17] == 0)))
 
+    def test_epoch1_profiler_emits_atomic_trace_summary_and_flame_stacks(self) -> None:
+        """Verifies --profile emits trace.json.gz, summary.txt, and CPU flame stacks cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            shards_dir = tmp_p / "shards"
+            out_dir = tmp_p / "prof_run"
+            seq_len = 60
+            m_sp = [1 << int(CrfState.OUTSIDE)] * seq_len
+            for i in range(18):
+                m_sp[i] = 1 << int(CrfState.SEC_SPI)
+            col_flags = [
+                int(ColFlags.HAS_MSA_COL | ColFlags.HAS_3D_COL) | (5 << 2)
+            ] * seq_len
+            specs = [
+                {
+                    "acc": f"PROF{j:04d}",
+                    "seq_len": seq_len,
+                    "seq_hash64": 88_000 + j,
+                    "cluster_id": 8800 + j,
+                    "primary_class": TopoProteinClass.SEC_SPI if j % 2 == 0 else TopoProteinClass.GLOBULAR,
+                    "label_tier": LabelSourceTier.GOLD_269,
+                    "lineage_tax6": LineageTax6.EUK_NON_PLASTID,
+                    "cleavage_pos": 18 if j % 2 == 0 else 0,
+                    "presence_flags": int(PresenceFlags.HAS_SEC_SPI | PresenceFlags.HAS_EXACT_CLEAVAGE)
+                    if j % 2 == 0
+                    else 0,
+                    "label_masks": m_sp if j % 2 == 0 else None,
+                    "col_flags_u8": col_flags,
+                    "cv_fold": 0 if j < 2 else 1,
+                }
+                for j in range(6)
+            ]
+            _write_synthetic_shard_dir(
+                shards_dir,
+                specs,
+                format_magic=PVTSHD_V3_MAGIC,
+                format_version=PVTSHD_V3_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V3,
+            )
+            cfg = TrainConfig(
+                arch=ArchKind.A1,
+                val_fold=0,
+                max_epochs=1,
+                min_epochs=1,
+                warmup_epochs=0,
+                patience=1,
+                threads=1,
+                use_bf16=False,
+                feature_config=FeatureConfig(
+                    use_slab_channels=False,
+                    use_biophys_1d=True,
+                    use_lineage_tax6=True,
+                ),
+                use_latent_cs_crf=True,
+                use_multiscale_stem=True,
+                lupi_aux_weight=0.15,
+                profile_steps=2,
+                sampler=SamplerConfig(epoch_samples=4),
+                augment=AugmentConfig(),
+            )
+            train_candidate(
+                shards_dir, out_dir, cfg, verify_sha256=True, recompute_transitive_folds=False
+            )
+            self.assertTrue((out_dir / "profile_trace.json.gz").is_file())
+            summary_txt = (out_dir / "profile_summary.txt").read_text(encoding="utf-8")
+            self.assertIn("topo/collate", summary_txt)
+            self.assertIn("topo/crf_loss", summary_txt)
+            self.assertTrue((out_dir / "profile_flame_cpu.stacks").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
