@@ -446,10 +446,10 @@ pub(in crate::chain_eval) fn drop_leading_residue_from_map(
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct AlignedExplicitParentSlice {
-    pub(in crate::chain_eval) q_lo: usize,
-    pub(in crate::chain_eval) q_hi: usize,
-    pub(in crate::chain_eval) p_lo: usize,
-    pub(in crate::chain_eval) p_hi: usize,
+    pub(crate) q_lo: usize,
+    pub(crate) q_hi: usize,
+    pub(crate) p_lo: usize,
+    pub(crate) p_hi: usize,
     pub(in crate::chain_eval) padded_p_lo: usize,
     pub(in crate::chain_eval) padded_p_hi: usize,
     pub(in crate::chain_eval) initiator_m1_exemption: InitiatorMet1Exemption,

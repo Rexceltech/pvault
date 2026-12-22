@@ -335,3 +335,333 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
         "Q8NG41 NPB_HUMAN must emit zero false ODD_CYSTEINE_COUNT_SECRETED observations"
     );
 }
+
+fn synth_test_p3d_for_rm187(
+    seq: &[Residue],
+    acc: &str,
+    wwpdb: bool,
+) -> pvault_query::service::discovery::PrecomputedCluster3d {
+    use super::fixtures::build_synthetic_precomputed_3d;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::{CanonicalSpan0, StructureSource};
+
+    let deg = core::f32::consts::PI / 180.0;
+    let torsions = vec![(-60.0 * deg, -45.0 * deg, core::f32::consts::PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(seq, &torsions);
+    let n = u16::try_from(seq.len()).unwrap_or(u16::MAX);
+    let mut p = build_synthetic_precomputed_3d(seq, atoms, CanonicalSpan0::from_raw(0, n));
+    p.resolved_3d.ensemble.state0.quality_q = vec![92u8; seq.len()];
+    p.resolved_3d.primary_accession = Some(acc.to_owned());
+    p.resolved_3d.secondary_accession = None;
+    p.resolved_3d.states_3di = None;
+    if wwpdb {
+        p.resolved_3d.structure_source = Some(StructureSource::WwPdb);
+        p.resolved_3d.mean_plddt = None;
+        p.resolved_3d.mean_b_factor = Some(18.0);
+        p.resolved_3d.resolution_angstroms = Some(1.8);
+    } else {
+        p.resolved_3d.structure_source = Some(StructureSource::AfdbSwissProt);
+        p.resolved_3d.mean_plddt = Some(92);
+    }
+    p
+}
+
+fn eval_pvvep_3d_only_for_rm187(
+    var: &[Residue],
+    p3d: &pvault_query::service::discovery::PrecomputedCluster3d,
+    model: &pvault_query::service::MappedPvvepModel,
+    parent: &crate::dto::ResolvedParentChain,
+    intent: ConstructCompartmentIntent,
+    ctx: &crate::chain_eval::pvvep::AuditIndelLayer2Context,
+    cache: &mut crate::chain_eval::pvvep::ChainVepCache,
+) -> Option<crate::chain_eval::FitnessEvalOutcome> {
+    use crate::chain_eval::pvvep::{
+        Pvvep3dOnlyEvalInput, try_evaluate_pvvep_3d_only_fitness_outcome,
+    };
+    try_evaluate_pvvep_3d_only_fitness_outcome::<LocalMmapStorage>(
+        &Pvvep3dOnlyEvalInput {
+            mature_residues: var,
+            mature_start_offset0: 0,
+            p3d,
+            vep_model: model,
+            explicit_parent: Some(parent),
+            preserve_exact_wt_zero_nn: true,
+            intent,
+            parent_layer2_ctx: Some(ctx),
+        },
+        cache,
+    )
+}
+
+fn rm187_lysozyme_like_parent_str() -> &'static str {
+    concat!(
+        "MKALIVLGLVLLSVTVQGKVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNT",
+        "RATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKR",
+        "VVSDPQGIRAWVAWRNRCQNRDVRQYVQGCGV",
+    )
+}
+
+#[test]
+fn rm187_pvvep3d_only_unmodeled_sp_pdb_abstains_under_secreted_and_exempts_cytosolic() {
+    use super::fixtures::write_tiny_pvvep07_model;
+    use crate::chain_eval::pvvep::{
+        AuditIndelLayer2Context, ChainVepCache, OverhangMaskBuildInput,
+    };
+    use crate::dto::{ResolvedParentChain, ResolvedParentSource};
+    use pvault_core::epistasis::MutationalEffectClass;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model = write_tiny_pvvep07_model(tmp.path());
+    let parent_res = parse_res(rm187_lysozyme_like_parent_str());
+    let del1_18 = parent_res[18..].to_vec();
+    let mut del2_18 = vec![Residue::M];
+    del2_18.extend_from_slice(&parent_res[18..]);
+
+    let parent_chain = ResolvedParentChain {
+        label: "P00698".to_owned(),
+        source: ResolvedParentSource::RawSequence {
+            label: "P00698".to_owned(),
+        },
+        residues: parent_res.clone(),
+        domain_slice_span: None,
+    };
+    let leader = AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: cpos(18),
+    };
+    // Experimental crystal PDB modeling ONLY mature 19..148 (SP 1..18 unmodeled in 3D).
+    let pdb_unmodeled_sp = synth_test_p3d_for_rm187(&parent_res[18..], "1LZ1_A", true);
+    let mut pdb_structured = vec![true; parent_res.len()];
+    pdb_structured[..18].fill(false);
+    let pdb_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: parent_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &pdb_structured,
+        afdb_low_plddt_mask: &vec![false; parent_res.len()],
+        pfam_spans_expressed: &[cspan(19, 148)],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: Some(leader),
+    });
+
+    let mut cache = ChainVepCache::default();
+    for (label, var) in [("del1-18", &del1_18), ("del2-18", &del2_18)] {
+        let sec_out = eval_pvvep_3d_only_for_rm187(
+            var,
+            &pdb_unmodeled_sp,
+            &model,
+            &parent_chain,
+            ConstructCompartmentIntent::Secreted,
+            &pdb_ctx,
+            &mut cache,
+        );
+        assert!(
+            sec_out.is_none(),
+            "Pvvep3dOnly on unmodeled-SP PDB must honestly abstain under Secreted for {label}, got {sec_out:?}"
+        );
+        let cyto_out = eval_pvvep_3d_only_for_rm187(
+            var,
+            &pdb_unmodeled_sp,
+            &model,
+            &parent_chain,
+            ConstructCompartmentIntent::Cytosolic,
+            &pdb_ctx,
+            &mut cache,
+        )
+        .expect("cytosolic SP excision scored");
+        let sum = cyto_out.scored().expect("cytosolic scored summary");
+        assert_eq!(sum.delta_e_total, 0.0);
+        assert_eq!(sum.effect_class, Some(MutationalEffectClass::NearlyNeutral));
+    }
+}
+
+#[test]
+fn rm187_pvvep3d_only_afdb_modeled_sp_penalizes_under_secreted() {
+    use super::fixtures::write_tiny_pvvep07_model;
+    use crate::chain_eval::pvvep::{
+        AuditIndelLayer2Context, ChainVepCache, OverhangMaskBuildInput,
+    };
+    use crate::dto::{ResolvedParentChain, ResolvedParentSource};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model = write_tiny_pvvep07_model(tmp.path());
+    // Full-length AFDB model covering SP 1..18 (200-aa protein so del1-18 keeps >=90% ID).
+    let long_parent_str = format!(
+        "{}EALQKVSDFLAKYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALL",
+        rm187_lysozyme_like_parent_str()
+    );
+    let long_parent_res = parse_res(&long_parent_str);
+    let long_del1_18 = long_parent_res[18..].to_vec();
+    let long_parent_chain = ResolvedParentChain {
+        label: "AF-P00698".to_owned(),
+        source: ResolvedParentSource::RawSequence {
+            label: "AF-P00698".to_owned(),
+        },
+        residues: long_parent_res.clone(),
+        domain_slice_span: None,
+    };
+    let leader = AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: cpos(18),
+    };
+    let afdb_full = synth_test_p3d_for_rm187(&long_parent_res, "AF-P00698", false);
+    let afdb_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
+        cargo_len: long_parent_res.len(),
+        cargo_offset0: 0,
+        structured_3d_mask: &vec![true; long_parent_res.len()],
+        afdb_low_plddt_mask: &vec![false; long_parent_res.len()],
+        pfam_spans_expressed: &[cspan(19, 200)],
+        tm_spans_expressed: &[],
+        has_beta_omp: false,
+        idr_spans_expressed: &[],
+        predicted_leader: Some(leader),
+    });
+    let mut cache = ChainVepCache::default();
+    let afdb_sec = eval_pvvep_3d_only_for_rm187(
+        &long_del1_18,
+        &afdb_full,
+        &model,
+        &long_parent_chain,
+        ConstructCompartmentIntent::Secreted,
+        &afdb_ctx,
+        &mut cache,
+    )
+    .expect("AFDB modeled SP must score under Secreted");
+    assert!(
+        afdb_sec
+            .scored()
+            .expect("AFDB secreted summary")
+            .delta_e_total
+            < 0.0
+    );
+}
+
+fn rm187_multidomain_two_domain_parent() -> Vec<Residue> {
+    // 220-aa two-domain parent: mTP 1..24, Domain1 (25..120), Domain2 (121..212), C-tail (213..220).
+    parse_res(concat!(
+        "MLSLRQSIRFFKPATRTLCSSRYL",
+        "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACA",
+        "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEGHRFVYVTDV",
+        "QGKLGSGS",
+    ))
+}
+
+#[test]
+fn rm187_multidomain_explicit_parent_slice_bounds() {
+    use crate::chain_eval::resolve_multidomain_window_parent_slice_bounds;
+    use crate::structural_model::DomainResidueMap;
+
+    let parent_res = rm187_multidomain_two_domain_parent();
+    let construct_res = parent_res[24..parent_res.len() - 8].to_vec();
+    let mature_bounds = Some((0usize, construct_res.len()));
+    let dom1_map = DomainResidueMap::contiguous(0, 96);
+    let dom2_map = DomainResidueMap::contiguous(96, construct_res.len());
+    let mid_map = DomainResidueMap::contiguous(40, 140);
+    let mtp = Some(AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::Mtp,
+        end_1based: cpos(24),
+    });
+
+    // 1. N-terminal window (Domain 1): Secreted retains p_lo=0; Cytosolic advances p_lo=24.
+    let dom1_win = dom1_map.extract_residues(&construct_res);
+    let aln1 = align_query_slice_to_explicit_parent(&dom1_win, &parent_res, Some(50), true)
+        .expect("dom1 aln");
+    let sec1 = resolve_multidomain_window_parent_slice_bounds(
+        &dom1_map,
+        mature_bounds,
+        dom1_win.len(),
+        parent_res.len(),
+        &aln1,
+        ConstructCompartmentIntent::Secreted,
+        mtp,
+    );
+    assert_eq!((sec1.0, sec1.2, sec1.3), (0, 0, aln1.p_hi));
+    let cyto1 = resolve_multidomain_window_parent_slice_bounds(
+        &dom1_map,
+        mature_bounds,
+        dom1_win.len(),
+        parent_res.len(),
+        &aln1,
+        ConstructCompartmentIntent::Cytosolic,
+        mtp,
+    );
+    assert_eq!(cyto1.2, 24);
+
+    // 2. C-terminal window (Domain 2): retains short 8-aa C-tail while keeping interior p_lo.
+    let dom2_win = dom2_map.extract_residues(&construct_res);
+    let aln2 = align_query_slice_to_explicit_parent(&dom2_win, &parent_res, Some(50), false)
+        .expect("dom2 aln");
+    let cyto2 = resolve_multidomain_window_parent_slice_bounds(
+        &dom2_map,
+        mature_bounds,
+        dom2_win.len(),
+        parent_res.len(),
+        &aln2,
+        ConstructCompartmentIntent::Cytosolic,
+        mtp,
+    );
+    assert_eq!((cyto2.2, cyto2.3), (aln2.p_lo, parent_res.len() - 1));
+
+    // 3. Interior window touching neither terminus preserves exact (aln.q_lo..=q_hi, aln.p_lo..=p_hi).
+    let mid_win = mid_map.extract_residues(&construct_res);
+    let aln_mid = align_query_slice_to_explicit_parent(&mid_win, &parent_res, Some(50), false)
+        .expect("mid aln");
+    let mid = resolve_multidomain_window_parent_slice_bounds(
+        &mid_map,
+        mature_bounds,
+        mid_win.len(),
+        parent_res.len(),
+        &aln_mid,
+        ConstructCompartmentIntent::Secreted,
+        mtp,
+    );
+    assert_eq!(
+        (mid.0, mid.1, mid.2, mid.3),
+        (aln_mid.q_lo, aln_mid.q_hi, aln_mid.p_lo, aln_mid.p_hi)
+    );
+}
+
+#[test]
+fn rm187_multidomain_mtp_clade_guard_n_terminal_only() {
+    use crate::chain_eval::frames::{ExpressedPolypeptide, TargetCoreView};
+    use crate::chain_eval::multidomain_cleaved_exempt_n_cols_for_test;
+    use crate::structural_model::DomainResidueMap;
+    use pvault_query::colabfold::ParsedFastaChain;
+
+    let parent_res = rm187_multidomain_two_domain_parent();
+    let construct_res = parent_res[24..parent_res.len() - 8].to_vec();
+    let dom1_map = DomainResidueMap::contiguous(0, 96);
+    let dom2_map = DomainResidueMap::contiguous(96, construct_res.len());
+    let parsed = ParsedFastaChain {
+        chain_id: 1,
+        header: "SOD2_MULTI".to_owned(),
+        raw_header: "SOD2_MULTI".to_owned(),
+        residues: construct_res.clone(),
+        termini: pvault_core::types::SequenceTermini::default(),
+    };
+    let tc = TargetCoreView::full_expressed(ExpressedPolypeptide::from_parsed_chain(&parsed))
+        .expect("target core");
+    assert_eq!(
+        multidomain_cleaved_exempt_n_cols_for_test(
+            tc,
+            &dom1_map,
+            &construct_res,
+            &parent_res,
+            24,
+            24
+        ),
+        24
+    );
+    assert_eq!(
+        multidomain_cleaved_exempt_n_cols_for_test(
+            tc,
+            &dom2_map,
+            &construct_res,
+            &parent_res,
+            24,
+            24
+        ),
+        0
+    );
+}

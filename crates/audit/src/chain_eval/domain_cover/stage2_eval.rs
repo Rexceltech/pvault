@@ -1669,6 +1669,58 @@ fn build_multidomain_clade_outcome(
     clade_outcome
 }
 
+/// Resolves explicit-parent sub-slice bounds for a multi-domain cover window, applying
+/// [`resolve_stage2_explicit_parent_slice_bounds`] strictly on whichever mature terminus
+/// (`N` and/or `C`) `mature_dom_map` touches while keeping interior window boundaries untouched
+/// (`INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
+pub(crate) fn resolve_multidomain_window_parent_slice_bounds(
+    mature_dom_map: &DomainResidueMap,
+    mature_bounds: Option<(usize, usize)>,
+    mature_win_len: usize,
+    parent_len: usize,
+    aln: &super::parent_scope::AlignedExplicitParentSlice,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    parent_leader: Option<crate::chain_eval::pvvep::AuditPredictedLeaderSpan>,
+) -> (usize, usize, usize, usize, InitiatorMet1Exemption) {
+    let touches_n =
+        mature_bounds.is_some_and(|(s0, _)| mature_dom_map.local_to_construct0(0) == Some(s0));
+    let touches_c = mature_bounds.is_some_and(|(_, e0)| {
+        mature_dom_map
+            .domain_len()
+            .checked_sub(1)
+            .and_then(|last| mature_dom_map.local_to_construct0(last))
+            .is_some_and(|c| c + 1 == e0)
+    });
+    if !touches_n && !touches_c {
+        return (
+            aln.q_lo,
+            aln.q_hi,
+            aln.p_lo,
+            aln.p_hi,
+            aln.initiator_m1_exemption,
+        );
+    }
+    let (cand_q_lo, cand_q_hi, cand_p_lo, cand_p_hi, cand_m1) =
+        resolve_stage2_explicit_parent_slice_bounds(
+            mature_win_len,
+            parent_len,
+            aln,
+            intent,
+            touches_n.then_some(parent_leader).flatten(),
+        );
+    let (q_lo, p_lo, eff_m1) = if touches_n {
+        (cand_q_lo, cand_p_lo, cand_m1)
+    } else {
+        (aln.q_lo, aln.p_lo, aln.initiator_m1_exemption)
+    };
+    let (q_hi, p_hi) = if touches_c {
+        (cand_q_hi, cand_p_hi)
+    } else {
+        (aln.q_hi, aln.p_hi)
+    };
+    (q_lo, q_hi, p_lo, p_hi, eff_m1)
+}
+
 fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
     state: &mut MultiDomainEvalState,
     args: &MultidomainWindowEvalInput<'_>,
@@ -1690,27 +1742,37 @@ fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
     ) else {
         return;
     };
-    state.parent_m1_exempt |= aln.initiator_m1_exemption.is_exempt();
-    let mature_win_sub = &mature_win[aln.q_lo..=aln.q_hi];
-    let parent_mature_win = &parent.residues[aln.p_lo..=aln.p_hi];
+    let parent_leader = args.parent_layer2_ctx.and_then(|ctx| ctx.predicted_leader);
+    let (q_lo, q_hi, p_lo, p_hi, eff_m1_exempt) = resolve_multidomain_window_parent_slice_bounds(
+        mature_dom_map,
+        args.mature_bounds,
+        mature_win.len(),
+        parent.residues.len(),
+        &aln,
+        args.intent,
+        parent_leader,
+    );
+    state.parent_m1_exempt |= eff_m1_exempt.is_exempt();
+    let mature_win_sub = &mature_win[q_lo..=q_hi];
+    let parent_mature_win = &parent.residues[p_lo..=p_hi];
     let exact_window_cols = (mature_dom_map.domain_len() == args.residue_map.domain_len())
         .then_some(win_cols_opt)
         .flatten();
     let construct_aligned_cols = extract_exact_phase_a_aligned_cols(
         exact_window_cols,
         mature_win.len(),
-        aln.q_lo,
-        aln.q_hi.saturating_add(1),
-        aln.initiator_m1_exemption.is_exempt(),
+        q_lo,
+        q_hi.saturating_add(1),
+        eff_m1_exempt.is_exempt(),
     );
-    let sliced_layer2_ctx = args.parent_layer2_ctx.map(|ctx| {
-        crate::chain_eval::pvvep::slice_layer2_ctx_to_parent_sub(ctx, aln.p_lo, aln.p_hi)
-    });
+    let sliced_layer2_ctx = args
+        .parent_layer2_ctx
+        .map(|ctx| crate::chain_eval::pvvep::slice_layer2_ctx_to_parent_sub(ctx, p_lo, p_hi));
     let win_eval = evaluate_window_msa_and_vep_fitness(
         &WindowMsaVepEvalSpec {
             hoisted: args.hoisted,
             query_residues: mature_win_sub,
-            query_start_offset0: mature_dom_map.local_to_construct0(aln.q_lo).unwrap_or(0),
+            query_start_offset0: mature_dom_map.local_to_construct0(q_lo).unwrap_or(0),
             construct_aligned_cols,
             ref_mode: WindowFitnessRefMode::Parent(parent_mature_win),
             p3d_opt: args.p3d_opt,
@@ -1736,8 +1798,8 @@ fn accumulate_window_explicit_parent_fitness<S: VaultStorage>(
         .parent_denom
         .saturating_add(usize::from(pair_id.alignment_denominator()));
     if let (Some(sub_s1), Some(sub_e1)) = (
-        mature_dom_map.local_to_construct1(aln.q_lo),
-        mature_dom_map.local_to_construct1(aln.q_hi),
+        mature_dom_map.local_to_construct1(q_lo),
+        mature_dom_map.local_to_construct1(q_hi),
     ) {
         let sub_bounds = (
             usize::from(sub_s1.get()).saturating_sub(1),

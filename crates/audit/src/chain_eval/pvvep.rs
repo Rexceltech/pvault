@@ -2653,6 +2653,56 @@ fn restrict_parent_slice_to_3d_domain<'a>(
     })
 }
 
+fn resolve_glocal_vep_pre_bounds(
+    mature_len: usize,
+    parent_len: usize,
+    aln: &super::domain_cover::AlignedExplicitParentSlice,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    parent_leader: Option<AuditPredictedLeaderSpan>,
+) -> (usize, usize, usize, usize, bool) {
+    let (fq, last_q, fp, last_p) = (aln.q_lo, aln.q_hi, aln.p_lo, aln.p_hi);
+    let m1_exempt = aln.initiator_m1_exemption.is_exempt();
+    let excised_leader_end0 = parent_leader
+        .map(AuditPredictedLeaderSpan::end0)
+        .filter(|&le| fp > 0 && fp >= le.saturating_sub(2));
+    let retain_secreted_leader = excised_leader_end0.is_some()
+        && intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic;
+    let short_n_trunc =
+        excised_leader_end0.is_none() && !m1_exempt && fp > 0 && fp < GLOCAL_OVERHANG_TRIM_LEN;
+    let q_lo = if retain_secreted_leader || (short_n_trunc && fq < GLOCAL_OVERHANG_TRIM_LEN) {
+        0
+    } else if m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
+        fq
+    } else {
+        0
+    };
+    let q_hi = if mature_len.saturating_sub(1).saturating_sub(last_q) >= GLOCAL_OVERHANG_TRIM_LEN {
+        last_q
+    } else {
+        mature_len - 1
+    };
+    let p_lo_pre = if retain_secreted_leader {
+        0
+    } else if let Some(le) = excised_leader_end0
+        && intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+    {
+        fp.min(le)
+    } else if short_n_trunc {
+        0
+    } else if m1_exempt || fp >= GLOCAL_OVERHANG_TRIM_LEN {
+        fp
+    } else {
+        0
+    };
+    let p_hi_pre =
+        if parent_len.saturating_sub(1).saturating_sub(last_p) >= GLOCAL_OVERHANG_TRIM_LEN {
+            last_p
+        } else {
+            parent_len - 1
+        };
+    (q_lo, q_hi, p_lo_pre, p_hi_pre, retain_secreted_leader)
+}
+
 fn extract_glocal_vep_explicit_parent_slice<'a>(
     mature: &'a [Residue],
     p_res: &'a [Residue],
@@ -2669,56 +2719,24 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
         mature_start_offset0 == 0,
     )?;
     let initiator_m1_exemption = aln.initiator_m1_exemption;
-    let (fq, last_q, fp, last_p) = (aln.q_lo, aln.q_hi, aln.p_lo, aln.p_hi);
-    let excised_leader_end0 = parent_leader
-        .map(AuditPredictedLeaderSpan::end0)
-        .filter(|&le| fp > 0 && fp >= le.saturating_sub(2));
-    let retain_secreted_leader = excised_leader_end0.is_some()
-        && intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic;
-    let short_n_trunc = excised_leader_end0.is_none()
-        && !initiator_m1_exemption.is_exempt()
-        && fp > 0
-        && fp < GLOCAL_OVERHANG_TRIM_LEN;
-    let q_lo = if retain_secreted_leader || (short_n_trunc && fq < GLOCAL_OVERHANG_TRIM_LEN) {
-        0
-    } else if initiator_m1_exemption.is_exempt() || fq >= GLOCAL_OVERHANG_TRIM_LEN {
-        fq
-    } else {
-        0
-    };
-    let q_hi = if mature.len().saturating_sub(1).saturating_sub(last_q) >= GLOCAL_OVERHANG_TRIM_LEN
-    {
-        last_q
-    } else {
-        mature.len() - 1
-    };
-    let p_lo_pre = if retain_secreted_leader {
-        0
-    } else if let Some(le) = excised_leader_end0
-        && intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
-    {
-        fp.min(le)
-    } else if short_n_trunc {
-        0
-    } else if initiator_m1_exemption.is_exempt() || fp >= GLOCAL_OVERHANG_TRIM_LEN {
-        fp
-    } else {
-        0
-    };
-    let p_hi_pre =
-        if p_res.len().saturating_sub(1).saturating_sub(last_p) >= GLOCAL_OVERHANG_TRIM_LEN {
-            last_p
-        } else {
-            p_res.len() - 1
-        };
+    let (fq, fp, last_p) = (aln.q_lo, aln.p_lo, aln.p_hi);
+    let (q_lo, q_hi, p_lo_pre, p_hi_pre, retain_secreted_leader) =
+        resolve_glocal_vep_pre_bounds(mature.len(), p_res.len(), &aln, intent, parent_leader);
     let pre_ref_to_atom = project_ref_to_p3d_atoms(p3d, &p_res[p_lo_pre..=p_hi_pre]);
     if pre_ref_to_atom.is_empty() {
         return None;
     }
     let mut p_lo = p_lo_pre;
-    while p_lo < fp && pre_ref_to_atom[p_lo - p_lo_pre].is_none() {
-        p_lo += 1;
+    if !retain_secreted_leader {
+        while p_lo < fp && pre_ref_to_atom[p_lo - p_lo_pre].is_none() {
+            p_lo += 1;
+        }
     }
+    let q_lo = if !retain_secreted_leader && p_lo == fp && fq > q_lo {
+        fq
+    } else {
+        q_lo
+    };
     let mut p_hi = p_hi_pre;
     while p_hi > last_p && pre_ref_to_atom[p_hi - p_lo_pre].is_none() {
         p_hi -= 1;
@@ -2745,6 +2763,7 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
             (q_lo, q_hi, p_lo),
             &ref_to_atom,
         )
+        .filter(|s| !retain_secreted_leader || s.p_lo == 0)
         .map(|mut s| {
             s.initiator_m1_exemption = initiator_m1_exemption;
             s
@@ -2882,8 +2901,12 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         }
         return None;
     };
+    let aln_stats = analyze_modeled_3d_parent_alignment(&slice, inp.mature_start_offset0);
     let pair_id = compute_pairwise_indel_consistent_identity(slice.mature_sub, slice.parent_sub);
     let pct_id = pair_id.pct_id_rounded_1dp();
+    if pair_id.total_mutated_positions > 0 && !aln_stats.has_modeled_mutation {
+        return None;
+    }
     if pair_id.aligned_positions == 0 || pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT {
         return Some(FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id: pct_id,
@@ -2905,7 +2928,6 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         )?
     };
 
-    let aln_stats = analyze_modeled_3d_parent_alignment(&slice, inp.mature_start_offset0);
     if summary.mutated_positions > 0 && !aln_stats.has_modeled_mutation {
         return None;
     }

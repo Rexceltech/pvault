@@ -555,6 +555,51 @@ fn accumulate_multidomain_window_outcome(
     merge_window_defects(&mut state.merged_defects, win_defects);
 }
 
+#[cfg(test)]
+pub(crate) fn multidomain_cleaved_exempt_n_cols_for_test(
+    target_core: TargetCoreView<'_>,
+    residue_map: &DomainResidueMap,
+    chain_residues: &[Residue],
+    centroid_res: &[Residue],
+    cytosolic_exempt_leader_end0: usize,
+    first_aligned_c: usize,
+) -> usize {
+    let scope = resolve_window_terminal_scope(
+        target_core,
+        residue_map,
+        chain_residues,
+        cytosolic_exempt_leader_end0,
+    );
+    compute_centroid_cleaved_exempt_bounds(
+        centroid_res,
+        scope.cleaved,
+        Some(first_aligned_c),
+        Some(centroid_res.len().saturating_sub(1)),
+    )
+    .n_exempt_cols
+}
+
+#[inline]
+fn resolve_multidomain_cytosolic_exempt_leader_end0(
+    window_touches_mature_nterm: bool,
+    args: &MultidomainWindowEvalInput<'_>,
+    explicit_parent_raw_aln: Option<(
+        &crate::dto::ResolvedParentChain,
+        &super::parent_scope::AlignedExplicitParentSlice,
+    )>,
+) -> usize {
+    if window_touches_mature_nterm
+        && args.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+        && let Some(leader) = args.parent_layer2_ctx.and_then(|c| c.predicted_leader)
+        && let Some((_, aln)) = explicit_parent_raw_aln
+        && aln.p_lo >= leader.end0().saturating_sub(2)
+    {
+        leader.end0()
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WindowTerminalScope<'a> {
     starts_at_bio_nterm: bool,
@@ -565,6 +610,7 @@ fn resolve_window_terminal_scope<'a>(
     target_core: TargetCoreView<'_>,
     residue_map: &DomainResidueMap,
     chain_residues: &'a [Residue],
+    cytosolic_exempt_leader_end0: usize,
 ) -> WindowTerminalScope<'a> {
     let (core_s0, core_e0) = target_core.bounds_0based();
     let window_touches_mature_nterm = residue_map.local_to_construct0(0) == Some(core_s0);
@@ -581,7 +627,11 @@ fn resolve_window_terminal_scope<'a>(
                 .then_some(&chain_residues[..core_s0.min(chain_len)]),
             c_terminus: window_touches_mature_cterm
                 .then_some(&chain_residues[core_e0.min(chain_len)..]),
-            cytosolic_exempt_leader_end0: 0,
+            cytosolic_exempt_leader_end0: if window_touches_mature_nterm {
+                cytosolic_exempt_leader_end0
+            } else {
+                0
+            },
         },
     }
 }
@@ -830,8 +880,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let win_residues = args.residue_map.extract_residues(&args.chain.residues);
         let win_slice: &[Residue] = &win_residues;
-        let term_scope =
-            resolve_window_terminal_scope(target_core, args.residue_map, &args.chain.residues);
+        let window_touches_mature_nterm = args.residue_map.local_to_construct0(0) == Some(core_s0);
+        let starts_at_bio_nterm = core_s0 == 0 && window_touches_mature_nterm;
+        let explicit_parent_raw_aln = args.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(
+                win_slice,
+                &parent.residues,
+                Some(50),
+                starts_at_bio_nterm,
+            )
+            .map(|aln| (parent, aln))
+        });
+        let cytosolic_exempt_leader_end0 = resolve_multidomain_cytosolic_exempt_leader_end0(
+            window_touches_mature_nterm,
+            args,
+            explicit_parent_raw_aln.as_ref().map(|(p, a)| (*p, a)),
+        );
+        let term_scope = resolve_window_terminal_scope(
+            target_core,
+            args.residue_map,
+            &args.chain.residues,
+            cytosolic_exempt_leader_end0,
+        );
         record_multidomain_clade_stats(state, args.clade_profile);
 
         let parent_match = self.resolve_cluster_parent_match(&ClusterParentMatchSpec {
@@ -852,23 +922,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 None
             }
         };
-        let explicit_parent_aln = args.explicit_parent.and_then(|parent| {
-            align_query_slice_to_explicit_parent(
-                win_slice,
-                &parent.residues,
-                Some(50),
-                term_scope.starts_at_bio_nterm,
+        let explicit_parent_aln = explicit_parent_raw_aln.map(|(parent, aln)| {
+            (
+                clamp_explicit_parent_viewport_slice(&parent.residues, &aln, term_scope.cleaved),
+                aln.initiator_m1_exemption,
             )
-            .map(|aln| {
-                (
-                    clamp_explicit_parent_viewport_slice(
-                        &parent.residues,
-                        &aln,
-                        term_scope.cleaved,
-                    ),
-                    aln.initiator_m1_exemption,
-                )
-            })
         });
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,

@@ -37,6 +37,8 @@ pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::TradeoffConservationSignal;
 #[cfg(test)]
+pub(crate) use self::domain_cover::fitness_guards::multidomain_cleaved_exempt_n_cols_for_test;
+#[cfg(test)]
 pub(crate) use self::domain_cover::fitness_guards::{
     ExplicitFitnessGuard, FitnessAnchoringMode, FitnessViolationSeverityCap,
     InternalConservationDefect, InternalDefectKind, apply_clade_violation_cap_to_fitness_outcome,
@@ -65,7 +67,7 @@ pub(crate) use self::domain_cover::{
 pub(crate) use self::domain_cover::{
     align_query_slice_to_explicit_parent,
     compute_aligned_span_and_unaudited_segments_with_topology,
-    resolve_stage2_explicit_parent_slice_bounds,
+    resolve_multidomain_window_parent_slice_bounds, resolve_stage2_explicit_parent_slice_bounds,
 };
 pub(crate) use self::frames::ExpressedPolypeptide;
 #[cfg(test)]
