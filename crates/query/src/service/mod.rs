@@ -116,7 +116,7 @@ pub use pvtopo::{
     canonical_topo_probe_paths, extract_pvtopo_afdb_3d_features,
     extract_pvtopo_afdb_3d_features_from_chain, extract_pvtopo_msa_features,
     is_pvtopo_eligible_afdb_source, probe_topo_inspect_status, probe_topo_inspect_status_with_env,
-    resolve_pvtopo_coarse_taxonomy, resolve_topo_bundle_for_base_dir,
+    resolve_pvtopo_coarse_taxonomy, resolve_pvtopo_lineage_tax6, resolve_topo_bundle_for_base_dir,
     resolve_topo_bundle_for_base_dirs, resolve_topo_bundle_for_vault_path,
     resolve_topo_bundle_with_env_and_probe_paths, summarize_pvtopo_flat_msa,
 };

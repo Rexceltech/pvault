@@ -124,6 +124,7 @@ pub struct StructAuxInputs<'a> {
     pub coarse_tax: CoarseTaxonomy,
     pub msa_profile_f32: &'a [f32],
     pub has_msa_col: &'a [bool],
+    pub msa_n_eff: f32,
     pub pvtopo_weights: Option<&'a PvTopoWeightsView<'a>>,
 }
 
@@ -895,6 +896,7 @@ fn run_pvtopo_posteriors(
         input = input.with_msa(PvTopoMsaInput {
             profile_f32: msa_profile_f32,
             has_msa_col,
+            n_eff: inputs.msa_n_eff,
         });
     }
 

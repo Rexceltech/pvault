@@ -777,7 +777,7 @@ fn detect_optimizer_sp_cleavage_end<S: VaultStorage>(
             let modalities = PvTopoWtSpModalities {
                 msa: None,
                 afdb_3d: afdb_3d.as_ref(),
-                coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+                lineage_tax6: pvault_core::biophysics::pvtopo::LineageTax6::Unknown,
             };
             detect_wt_sp_end_with_pvtopo_modalities(model, wt_residues, &modalities)?
         }
@@ -3262,14 +3262,9 @@ mod tests {
             msa_feats.has_any_msa_col(),
             "3-member vault cluster must populate 22-ch Ekeberg MSA columns for PVTOPO01"
         );
-        let topo_buf = pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf(
-            1,
-            16,
-            1,
-            &[1],
-            [1.0; 4],
-        )
-        .expect("synthetic pvtopo");
+        let topo_buf =
+            pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf(1, 32, 1, &[1], [1.0; 4])
+                .expect("synthetic pvtopo");
         let topo_path = dir.path().join("tiny.pvtopo");
         std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write topo");
         let topo_model = MappedPvTopoModel::open(&topo_path).expect("open topo");
@@ -3289,7 +3284,7 @@ mod tests {
             &PvTopoWtSpModalities {
                 msa: Some(&msa_feats),
                 afdb_3d: None,
-                coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+                lineage_tax6: pvault_core::biophysics::pvtopo::LineageTax6::Unknown,
             },
         );
         assert_eq!(

@@ -47,8 +47,10 @@ fn synth_pvtopo_sp_cache(seq_len: usize, sp_end: u16) -> PvTopoSpineCache {
         alpha_tm_spans: Vec::new(),
         beta_omp_spans: Vec::new(),
         state_path: vec![CrfState::Outside; seq_len],
+        latent_state_path: Vec::new(),
         state_posteriors,
-        emissions: vec![[0.0_f32; PVTOPO_NUM_CRF_STATES]; seq_len],
+        emissions: Vec::new(),
+        class_posteriors: [0.0_f32; 8],
         regime: ModalityRegime::Seq1dMsa3d,
         temperature: 1.0,
         log_z: 0.0,
@@ -283,7 +285,7 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
         p.join("uniref30_2601.pvault").exists()
             && p.join("structures.p3d").exists()
             && p.join("pfam_a.pdom").exists()
-            && p.join("models/pvtopo01_v3_a1_5fold.pvtopo").exists()
+            && p.join("models/pvtopo04_5fold.pvtopo").exists()
     }) else {
         return;
     };
@@ -302,7 +304,7 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
     );
     let topo = Arc::new(
         pvault_query::service::MappedPvTopoModel::open(
-            &data_dir.join("models/pvtopo01_v3_a1_5fold.pvtopo"),
+            &data_dir.join("models/pvtopo04_5fold.pvtopo"),
         )
         .expect("open pvtopo"),
     );

@@ -1,39 +1,52 @@
-//! Exact `fp32` 13-State Graph-Disjoint & Duration-Tied Semi-Markov Linear-Chain CRF Viterbi,
-//! Calibrated Forward-Backward Marginals & Exact Sequence-Level Class Posteriors
-//! (`pvault_core::biophysics::pvtopo::crf`, `INV-TOPO-RUST-INFERENCE-1`,
-//! `INV-TOPO-V3-CRF-DURATION-AND-EUK-BALANCE-1`).
+//! Exact `fp32` 23-State Latent Region Sub-State & Duration-Tied Semi-Markov Linear-Chain CRF
+//! Viterbi, Calibrated Forward-Backward Marginals (Collapsed to 13 Canonical States), & Exact
+//! Graph-Disjoint 8-Class Sequence Posteriors (`pvault_core::biophysics::pvtopo::crf`,
+//! `INV-TOPO-RUST-INFERENCE-1`, `INV-TOPO-V4-CLEAVAGE-AUX-4`, `INV-TOPO-V4-SEMIMARKOV-DMIN-AND-MTP-7`).
 
 use super::format::PvTopoGrammar;
 use super::types::{
-    CrfState, MembraneCrossingOrientation, PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_NUM_CRF_STATES,
-    PVTOPO_VERSION_V2, PvTopoError, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass,
+    CrfState, LATENT23_TO_CANON13, LatentCrfState, MembraneCrossingOrientation,
+    PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_NUM_CRF_STATES, PVTOPO_NUM_LATENT_CRF_STATES,
+    PVTOPO_VERSION_V4, PvTopoError, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass,
 };
 use crate::simd::blis_gemm::exp_neg_f32;
 
-const S: usize = PVTOPO_NUM_CRF_STATES;
+const S_LATENT: usize = PVTOPO_NUM_LATENT_CRF_STATES;
+const S_CANON: usize = PVTOPO_NUM_CRF_STATES;
 const NUM_CLASSES: usize = 8;
-const ALPHA_IN_TO_OUT: usize = CrfState::AlphaTmInToOut as usize;
-const ALPHA_OUT_TO_IN: usize = CrfState::AlphaTmOutToIn as usize;
+const ALPHA_IN_TO_OUT: usize = LatentCrfState::AlphaTmInToOut as usize;
+const ALPHA_OUT_TO_IN: usize = LatentCrfState::AlphaTmOutToIn as usize;
+const BETA_IN_TO_OUT: usize = LatentCrfState::BetaOmpInToOut as usize;
+const BETA_OUT_TO_IN: usize = LatentCrfState::BetaOmpOutToIn as usize;
 const MAX_D: usize = PVTOPO_MAX_MIN_TM_DURATION_AA as usize;
-/// Maximum expanded semi-Markov state count (`13 + 2 * (32 - 1) = 75`).
-pub(crate) const MAX_EXP_STATES: usize = S + 2 * (MAX_D - 1);
-/// Maximum states in the `AlphaTm` 1-bit `has_seen_tm` product automaton (`75 + 2 = 77`).
-const MAX_CLASS_STATES: usize = MAX_EXP_STATES + 2;
-/// Maximum directed edges in any expanded 13-state or product automaton (`<= 256`).
-const MAX_EDGES: usize = S * S + 2 * MAX_D + 16;
+
+/// Maximum expanded semi-Markov state count (`23 + 2 * (32 - 1) = 85`).
+pub(crate) const MAX_EXP_STATES: usize = S_LATENT + 2 * (MAX_D - 1);
+/// Maximum states across any class-constrained product automaton (`AlphaTm`: `17 + 2 * 32 + 2 = 83 <= 85`).
+const MAX_CLASS_STATES: usize = MAX_EXP_STATES;
+/// Maximum directed edges in any expanded 23-state or product automaton (`23*23 + 2*32 + 64 = 657`).
+const MAX_EDGES: usize = S_LATENT * S_LATENT + 2 * MAX_D + 64;
 
 const NEG_INF_F32: f32 = -1.0e30_f32;
 const EXP_SUM_FLOOR: f32 = 1.0e-38_f32;
+const POSTERIOR_LOG_FLOOR_F32: f32 = 1.0e-30_f32;
+const CANON13_LEGAL_START_MASK: u16 = 8191;
+const CANON13_LEGAL_END_MASK: u16 = 7695;
+const CANON13_NEXT_STATE_MASKS: [u16; S_CANON] = [
+    513, 1026, 2052, 4104, 3094, 34, 66, 1667, 1795, 514, 1025, 2056, 4100,
+];
+const CANON13_ALPHA_IN_TO_OUT: usize = CrfState::AlphaTmInToOut as usize;
+const CANON13_ALPHA_OUT_TO_IN: usize = CrfState::AlphaTmOutToIn as usize;
 
-/// Borrowed 13-state linear-chain CRF potential parameters `(start, end, transitions)`.
+/// Borrowed 23-state linear-chain CRF potential parameters `(start, end, transitions)`.
 #[derive(Copy, Clone, Debug)]
 pub struct CrfPotentials<'a> {
-    pub start: &'a [f32; S],
-    pub end: &'a [f32; S],
-    pub transitions: &'a [[f32; S]; S],
+    pub start: &'a [f32; S_LATENT],
+    pub end: &'a [f32; S_LATENT],
+    pub transitions: &'a [[f32; S_LATENT]; S_LATENT],
 }
 
-/// Cohesive parameter bundle specifying a duration-tied 13-state CRF lattice.
+/// Cohesive parameter bundle specifying a duration-tied 23-state semi-Markov CRF lattice.
 #[derive(Copy, Clone, Debug)]
 pub struct CrfLattice<'a> {
     pub potentials: CrfPotentials<'a>,
@@ -42,7 +55,7 @@ pub struct CrfLattice<'a> {
 }
 
 impl<'a> CrfLattice<'a> {
-    /// Creates a first-order (`min_tm_duration_aa = 1`) 13-state CRF lattice.
+    /// Creates a first-order (`min_tm_duration_aa = 1`) 23-state CRF lattice.
     #[inline]
     #[must_use]
     pub const fn first_order(potentials: CrfPotentials<'a>, grammar: &'a PvTopoGrammar) -> Self {
@@ -160,7 +173,7 @@ fn validate_min_tm_duration(min_tm_duration_aa: usize) -> Result<usize, PvTopoEr
         )]
         let reported = min_tm_duration_aa.min(usize::from(u8::MAX)) as u8;
         return Err(PvTopoError::InvalidMinTmDuration {
-            version: PVTOPO_VERSION_V2,
+            version: PVTOPO_VERSION_V4,
             value: reported,
         });
     }
@@ -171,33 +184,33 @@ fn validate_min_tm_duration(min_tm_duration_aa: usize) -> Result<usize, PvTopoEr
 fn to_state_u8(idx: usize) -> u8 {
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "expanded CRF/product automaton state indices are strictly < MAX_CLASS_STATES (77 < 256)"
+        reason = "expanded CRF/product automaton state indices are strictly < MAX_CLASS_STATES (85 < 256)"
     )]
     {
         idx as u8
     }
 }
 
-/// Builds the exact duration-tied expanded semi-Markov CRF automaton (`E = 13 + 2 * (D - 1)`).
+/// Builds the exact duration-tied expanded semi-Markov CRF automaton (`E = 23 + 2 * (D - 1)`).
 fn build_expanded_crf_automaton(
     grammar: &PvTopoGrammar,
     min_tm_duration_aa: usize,
 ) -> Result<SparseAutomaton, PvTopoError> {
     let d = validate_min_tm_duration(min_tm_duration_aa)?;
-    let num_states = S + 2 * (d - 1);
+    let num_states = S_LATENT + 2 * (d - 1);
     let mut base_of = [0u8; MAX_CLASS_STATES];
     let mut start_allowed = [false; MAX_CLASS_STATES];
     let mut end_allowed = [false; MAX_CLASS_STATES];
 
-    for i in 0..S {
+    for i in 0..S_LATENT {
         base_of[i] = to_state_u8(i);
         start_allowed[i] = grammar.start_allowed(i);
         let is_expanded_tm = d >= 2 && (i == ALPHA_IN_TO_OUT || i == ALPHA_OUT_TO_IN);
         end_allowed[i] = !is_expanded_tm && grammar.end_allowed(i);
     }
 
-    let in_chain_start = S;
-    let out_chain_start = S + (d - 1);
+    let in_chain_start = S_LATENT;
+    let out_chain_start = S_LATENT + (d - 1);
     if d >= 2 {
         for step in 1..d {
             let idx_in = in_chain_start + (step - 1);
@@ -217,11 +230,11 @@ fn build_expanded_crf_automaton(
         n_edges += 1;
     };
 
-    for u in 0..S {
+    for u in 0..S_LATENT {
         if d >= 2 && (u == ALPHA_IN_TO_OUT || u == ALPHA_OUT_TO_IN) {
             continue;
         }
-        for v in 0..S {
+        for v in 0..S_LATENT {
             if grammar.trans_allowed(u, v) {
                 push_edge(u, v);
             }
@@ -241,7 +254,7 @@ fn build_expanded_crf_automaton(
                 }
                 push_edge(tm_end, tm_end);
             }
-            for v in 0..S {
+            for v in 0..S_LATENT {
                 if v != tm_base && grammar.trans_allowed(tm_base, v) {
                     push_edge(tm_end, v);
                 }
@@ -258,13 +271,186 @@ fn build_expanded_crf_automaton(
     ))
 }
 
-/// Exact unscaled 13-state first-order (`D = 1`) Viterbi decoding.
+/// Surjectively collapses a 23-state [`LatentCrfState`] path onto canonical 13-state [`CrfState`].
+#[must_use]
+pub fn collapse_latent_path_to_canon13(path: &[LatentCrfState]) -> Vec<CrfState> {
+    path.iter().map(|&s| s.to_canon13()).collect()
+}
+
+fn build_expanded_canon13_automaton(
+    min_tm_duration_aa: usize,
+) -> Result<SparseAutomaton, PvTopoError> {
+    let d = validate_min_tm_duration(min_tm_duration_aa)?;
+    let num_states = S_CANON + 2 * (d - 1);
+    let mut base_of = [0u8; MAX_CLASS_STATES];
+    let mut start_allowed = [false; MAX_CLASS_STATES];
+    let mut end_allowed = [false; MAX_CLASS_STATES];
+
+    for i in 0..S_CANON {
+        base_of[i] = to_state_u8(i);
+        start_allowed[i] = ((CANON13_LEGAL_START_MASK >> i) & 1) != 0;
+        let is_expanded_tm =
+            d >= 2 && (i == CANON13_ALPHA_IN_TO_OUT || i == CANON13_ALPHA_OUT_TO_IN);
+        end_allowed[i] = !is_expanded_tm && (((CANON13_LEGAL_END_MASK >> i) & 1) != 0);
+    }
+
+    let in_chain_start = S_CANON;
+    let out_chain_start = S_CANON + (d - 1);
+    if d >= 2 {
+        for step in 1..d {
+            let idx_in = in_chain_start + (step - 1);
+            base_of[idx_in] = to_state_u8(CANON13_ALPHA_IN_TO_OUT);
+            end_allowed[idx_in] =
+                (step == d - 1) && (((CANON13_LEGAL_END_MASK >> CANON13_ALPHA_IN_TO_OUT) & 1) != 0);
+
+            let idx_out = out_chain_start + (step - 1);
+            base_of[idx_out] = to_state_u8(CANON13_ALPHA_OUT_TO_IN);
+            end_allowed[idx_out] =
+                (step == d - 1) && (((CANON13_LEGAL_END_MASK >> CANON13_ALPHA_OUT_TO_IN) & 1) != 0);
+        }
+    }
+
+    let mut edges = [(0u8, 0u8); MAX_EDGES];
+    let mut n_edges = 0usize;
+    let mut push_edge = |u: usize, v: usize| {
+        edges[n_edges] = (to_state_u8(u), to_state_u8(v));
+        n_edges += 1;
+    };
+
+    for (u, &mask) in CANON13_NEXT_STATE_MASKS.iter().enumerate() {
+        if d >= 2 && (u == CANON13_ALPHA_IN_TO_OUT || u == CANON13_ALPHA_OUT_TO_IN) {
+            continue;
+        }
+        for v in 0..S_CANON {
+            if ((mask >> v) & 1) != 0 {
+                push_edge(u, v);
+            }
+        }
+    }
+
+    if d >= 2 {
+        for (tm_base, chain_start) in [
+            (CANON13_ALPHA_IN_TO_OUT, in_chain_start),
+            (CANON13_ALPHA_OUT_TO_IN, out_chain_start),
+        ] {
+            let tm_end = chain_start + (d - 2);
+            let mask = CANON13_NEXT_STATE_MASKS[tm_base];
+            if ((mask >> tm_base) & 1) != 0 {
+                push_edge(tm_base, chain_start);
+                for k in 0..(d - 2) {
+                    push_edge(chain_start + k, chain_start + k + 1);
+                }
+                push_edge(tm_end, tm_end);
+            }
+            for v in 0..S_CANON {
+                if v != tm_base && ((mask >> v) & 1) != 0 {
+                    push_edge(tm_end, v);
+                }
+            }
+        }
+    }
+
+    Ok(SparseAutomaton::from_edge_list(
+        num_states,
+        base_of,
+        start_allowed,
+        end_allowed,
+        &edges[..n_edges],
+    ))
+}
+
+/// Gauge-invariant Minimum-Bayes-Risk (`SignalP` 6.0-style) Posterior-Viterbi decoder over the
+/// canonical 13-state semi-Markov `D_min` grammar using `ln(max(p, 1e-30))` scores.
+pub fn crf_posterior_viterbi_canon13(
+    posteriors_13: &[[f32; S_CANON]],
+    min_tm_duration_aa: usize,
+    scratch: &mut CrfScratch,
+) -> Result<Vec<CrfState>, PvTopoError> {
+    let seq_len = posteriors_13.len();
+    if seq_len == 0 {
+        return Err(PvTopoError::EmptySequence);
+    }
+
+    let auto = build_expanded_canon13_automaton(min_tm_duration_aa)?;
+    let n_st = auto.num_states;
+    scratch.backpointers.clear();
+    scratch.backpointers.resize(seq_len * n_st, 0u8);
+
+    let mut valid = [false; MAX_CLASS_STATES];
+    let mut score = [NEG_INF_F32; MAX_CLASS_STATES];
+    for e in 0..n_st {
+        if auto.start_allowed[e] {
+            let b = usize::from(auto.base_of[e]);
+            valid[e] = true;
+            score[e] = posteriors_13[0][b].max(POSTERIOR_LOG_FLOOR_F32).ln();
+        }
+    }
+
+    for (t, post_t) in posteriors_13.iter().enumerate().skip(1) {
+        let mut next_valid = [false; MAX_CLASS_STATES];
+        let mut next_score = [NEG_INF_F32; MAX_CLASS_STATES];
+        let bp_row = &mut scratch.backpointers[t * n_st..(t + 1) * n_st];
+
+        for v in 0..n_st {
+            let bv = usize::from(auto.base_of[v]);
+            let e_v = post_t[bv].max(POSTERIOR_LOG_FLOOR_F32).ln();
+            let mut best = NEG_INF_F32;
+            let mut best_u = 0u8;
+            let mut any = false;
+            let s0 = usize::from(auto.in_offsets[v]);
+            let s1 = usize::from(auto.in_offsets[v + 1]);
+            for &u_u8 in &auto.in_src[s0..s1] {
+                let u = usize::from(u_u8);
+                if valid[u] {
+                    let cand = score[u] + e_v;
+                    if !any || cand > best {
+                        best = cand;
+                        best_u = u_u8;
+                        any = true;
+                    }
+                }
+            }
+            next_valid[v] = any;
+            next_score[v] = best;
+            bp_row[v] = best_u;
+        }
+        valid = next_valid;
+        score = next_score;
+    }
+
+    let mut best_final = NEG_INF_F32;
+    let mut curr_opt: Option<usize> = None;
+    for e in 0..n_st {
+        if valid[e] && auto.end_allowed[e] {
+            let cand = score[e];
+            if curr_opt.is_none() || cand > best_final {
+                best_final = cand;
+                curr_opt = Some(e);
+            }
+        }
+    }
+    let Some(mut curr) = curr_opt else {
+        return Err(PvTopoError::NoLegalCrfPath);
+    };
+
+    let mut path = vec![CrfState::Inside; seq_len];
+    for t in (0..seq_len).rev() {
+        let base = auto.base_of[curr];
+        path[t] = CrfState::from_u8(base).ok_or(PvTopoError::NoLegalCrfPath)?;
+        if t > 0 {
+            curr = usize::from(scratch.backpointers[t * n_st + curr]);
+        }
+    }
+    Ok(path)
+}
+
+/// Exact unscaled 23-state first-order (`D = 1`) Viterbi decoding.
 pub fn crf_viterbi_decode(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     potentials: CrfPotentials<'_>,
     grammar: &PvTopoGrammar,
     scratch: &mut CrfScratch,
-) -> Result<Vec<CrfState>, PvTopoError> {
+) -> Result<Vec<LatentCrfState>, PvTopoError> {
     crf_viterbi_decode_lattice(
         emissions,
         &CrfLattice::first_order(potentials, grammar),
@@ -272,13 +458,13 @@ pub fn crf_viterbi_decode(
     )
 }
 
-/// Exact unscaled duration-tied semi-Markov CRF Viterbi decoding strictly enforcing
+/// Exact unscaled duration-tied 23-state semi-Markov CRF Viterbi decoding strictly enforcing
 /// `(legal_start_mask, legal_end_mask, next_state_masks, min_tm_duration_aa)`.
 pub fn crf_viterbi_decode_lattice(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     lattice: &CrfLattice<'_>,
     scratch: &mut CrfScratch,
-) -> Result<Vec<CrfState>, PvTopoError> {
+) -> Result<Vec<LatentCrfState>, PvTopoError> {
     let seq_len = emissions.len();
     if seq_len == 0 {
         return Err(PvTopoError::EmptySequence);
@@ -359,11 +545,11 @@ pub fn crf_viterbi_decode_lattice(
         return Err(PvTopoError::NoLegalCrfPath);
     }
 
-    let mut path = vec![CrfState::Inside; seq_len];
+    let mut path = vec![LatentCrfState::Inside; seq_len];
     let mut curr = best_end_state;
     for t in (0..seq_len).rev() {
         let base_u8 = auto.base_of[curr];
-        let state = CrfState::from_u8(base_u8).ok_or(PvTopoError::NoLegalCrfPath)?;
+        let state = LatentCrfState::from_u8(base_u8).ok_or(PvTopoError::NoLegalCrfPath)?;
         path[t] = state;
         if t > 0 {
             curr = usize::from(scratch.backpointers[t * n_st + curr]);
@@ -392,9 +578,9 @@ fn lse_slice(vals: &[f32]) -> f32 {
 
 struct ScaledPotentials {
     inv_t: f32,
-    start: [f32; S],
-    end: [f32; S],
-    trans: [[f32; S]; S],
+    start: [f32; S_LATENT],
+    end: [f32; S_LATENT],
+    trans: [[f32; S_LATENT]; S_LATENT],
 }
 
 impl ScaledPotentials {
@@ -409,9 +595,9 @@ impl ScaledPotentials {
             });
         }
         let inv_t = 1.0_f32 / temperature;
-        let mut start = [0.0_f32; S];
-        let mut end = [0.0_f32; S];
-        let mut trans = [[0.0_f32; S]; S];
+        let mut start = [0.0_f32; S_LATENT];
+        let mut end = [0.0_f32; S_LATENT];
+        let mut trans = [[0.0_f32; S_LATENT]; S_LATENT];
         for (u, row) in trans.iter_mut().enumerate() {
             start[u] = potentials.start[u] * inv_t;
             end[u] = potentials.end[u] * inv_t;
@@ -429,7 +615,7 @@ impl ScaledPotentials {
 }
 
 fn crf_forward_pass_expanded(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     scaled: &ScaledPotentials,
     auto: &SparseAutomaton,
     scratch: &mut CrfScratch,
@@ -453,8 +639,8 @@ fn crf_forward_pass_expanded(
     for (t, emit_t) in emissions.iter().enumerate().skip(1) {
         let prev_off = (t - 1) * n_st;
         let cur_off = t * n_st;
-        let mut emit_scaled = [0.0_f32; S];
-        for s in 0..S {
+        let mut emit_scaled = [0.0_f32; S_LATENT];
+        for s in 0..S_LATENT {
             emit_scaled[s] = emit_t[s] * scaled.inv_t;
         }
 
@@ -503,13 +689,15 @@ fn crf_forward_pass_expanded(
     Ok(lse_slice(&cand[..n_end]))
 }
 
-fn collapse_joint_posterior_row(
+/// Collapses expanded 23-state Forward-Backward joint posteriors directly onto the canonical
+/// 13-state [`CrfState`] probability simplex matching `collapse_marginals_to_canon13`.
+fn collapse_joint_posterior_row_to_canon13(
     alpha_row: &[f32],
     alpha_v: &[u8],
     beta_row: &[f32],
     beta_v: &[bool],
     auto: &SparseAutomaton,
-) -> [f32; S] {
+) -> [f32; S_CANON] {
     let n_st = auto.num_states;
     let mut joint = [NEG_INF_F32; MAX_CLASS_STATES];
     let mut st_v = [false; MAX_CLASS_STATES];
@@ -526,7 +714,7 @@ fn collapse_joint_posterior_row(
             any_st = true;
         }
     }
-    let mut out = [0.0_f32; S];
+    let mut out = [0.0_f32; S_CANON];
     if any_st {
         let mut weights = [0.0_f32; MAX_CLASS_STATES];
         let mut w_sum = 0.0_f32;
@@ -540,22 +728,23 @@ fn collapse_joint_posterior_row(
         let inv_sum = 1.0_f32 / w_sum.max(EXP_SUM_FLOOR);
         for e in 0..n_st {
             if st_v[e] {
-                out[usize::from(auto.base_of[e])] += weights[e] * inv_sum;
+                let canon_idx = LATENT23_TO_CANON13[usize::from(auto.base_of[e])].index();
+                out[canon_idx] += weights[e] * inv_sum;
             }
         }
     }
     out
 }
 
-/// Exact temperature-scaled first-order (`D = 1`) 13-state Forward-Backward returning
-/// `(state_posteriors, log_z)`.
+/// Exact temperature-scaled first-order (`D = 1`) 23-state Forward-Backward returning collapsed
+/// canonical `[L * 13]` marginals and `log_z`.
 pub fn crf_forward_backward(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     potentials: CrfPotentials<'_>,
     grammar: &PvTopoGrammar,
     temperature: f32,
     scratch: &mut CrfScratch,
-) -> Result<(Vec<[f32; S]>, f32), PvTopoError> {
+) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
     crf_forward_backward_lattice(
         emissions,
         &CrfLattice::first_order(potentials, grammar),
@@ -564,14 +753,14 @@ pub fn crf_forward_backward(
     )
 }
 
-/// Exact temperature-scaled duration-tied semi-Markov Forward-Backward returning collapsed
-/// `[L * 13]` base-state marginals and `log_z`. Scales ALL potentials uniformly by `1.0 / T`.
+/// Exact temperature-scaled duration-tied 23-state semi-Markov Forward-Backward returning
+/// collapsed canonical `[L * 13]` marginals and `log_z`. Scales ALL potentials uniformly by `1.0 / T`.
 pub fn crf_forward_backward_lattice(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     lattice: &CrfLattice<'_>,
     temperature: f32,
     scratch: &mut CrfScratch,
-) -> Result<(Vec<[f32; S]>, f32), PvTopoError> {
+) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
     let seq_len = emissions.len();
     if seq_len == 0 {
         return Err(PvTopoError::EmptySequence);
@@ -581,7 +770,7 @@ pub fn crf_forward_backward_lattice(
     let n_st = auto.num_states;
     let log_z = crf_forward_pass_expanded(emissions, &scaled, &auto, scratch)?;
 
-    let mut posteriors = vec![[0.0_f32; S]; seq_len];
+    let mut posteriors = vec![[0.0_f32; S_CANON]; seq_len];
     let mut beta_next = [0.0_f32; MAX_CLASS_STATES];
     let mut beta_next_v = [false; MAX_CLASS_STATES];
     let mut cand = [0.0_f32; MAX_CLASS_STATES];
@@ -599,8 +788,8 @@ pub fn crf_forward_backward_lattice(
             }
         } else {
             let emit_next = emissions[t + 1];
-            let mut emit_scaled = [0.0_f32; S];
-            for s in 0..S {
+            let mut emit_scaled = [0.0_f32; S_LATENT];
+            for s in 0..S_LATENT {
                 emit_scaled[s] = emit_next[s] * scaled.inv_t;
             }
             let mut next_term = [0.0_f32; MAX_CLASS_STATES];
@@ -636,7 +825,7 @@ pub fn crf_forward_backward_lattice(
         }
 
         let row_off = t * n_st;
-        posteriors[t] = collapse_joint_posterior_row(
+        posteriors[t] = collapse_joint_posterior_row_to_canon13(
             &scratch.alpha[row_off..row_off + n_st],
             &scratch.alpha_valid[row_off..row_off + n_st],
             &beta_cur[..n_st],
@@ -652,7 +841,7 @@ pub fn crf_forward_backward_lattice(
 
 /// Stack-only forward log-partition over an arbitrary small `SparseAutomaton` (`O(1)` memory).
 fn forward_log_partition_stack(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     scaled: &ScaledPotentials,
     auto: &SparseAutomaton,
 ) -> Option<f32> {
@@ -672,8 +861,8 @@ fn forward_log_partition_stack(
     for emit_t in emissions.iter().skip(1) {
         let mut cur_a = [0.0_f32; MAX_CLASS_STATES];
         let mut cur_v = [false; MAX_CLASS_STATES];
-        let mut emit_scaled = [0.0_f32; S];
-        for s in 0..S {
+        let mut emit_scaled = [0.0_f32; S_LATENT];
+        for s in 0..S_LATENT {
             emit_scaled[s] = emit_t[s] * scaled.inv_t;
         }
 
@@ -724,12 +913,10 @@ fn forward_log_partition_stack(
 }
 
 fn compute_globular_log_z(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     scaled: &ScaledPotentials,
     grammar: &PvTopoGrammar,
 ) -> Option<f32> {
-    // Under any canonical subgraph with TM/OMP states excluded, states {0, 1, 2, 3} have no
-    // cross-edges, so legal Globular paths are strictly the constant paths s^L for s in 0..4.
     let seq_len = emissions.len();
     let mut cand = [0.0_f32; 4];
     let mut n_cand = 0usize;
@@ -756,31 +943,26 @@ fn compute_globular_log_z(
     }
 }
 
-fn build_soluble_sorting_automaton(
+fn build_subset_automaton(
     grammar: &PvTopoGrammar,
-    sort_state: usize,
-    mature_loops: &[usize],
+    states: &[usize],
+    allowed_start_base: usize,
 ) -> SparseAutomaton {
-    // Local state 0 = sort_state; local states 1..=k = mature_loops.
-    let num_states = 1 + mature_loops.len();
+    let num_states = states.len();
     let mut base_of = [0u8; MAX_CLASS_STATES];
     let mut start_allowed = [false; MAX_CLASS_STATES];
     let mut end_allowed = [false; MAX_CLASS_STATES];
-    base_of[0] = to_state_u8(sort_state);
-    start_allowed[0] = grammar.start_allowed(sort_state);
-    end_allowed[0] = grammar.end_allowed(sort_state);
 
-    for (idx, &m_state) in mature_loops.iter().enumerate() {
-        base_of[1 + idx] = to_state_u8(m_state);
-        end_allowed[1 + idx] = grammar.end_allowed(m_state);
+    for (i, &b) in states.iter().enumerate() {
+        base_of[i] = to_state_u8(b);
+        start_allowed[i] = b == allowed_start_base && grammar.start_allowed(b);
+        end_allowed[i] = grammar.end_allowed(b);
     }
 
     let mut edges = [(0u8, 0u8); MAX_EDGES];
     let mut n_edges = 0usize;
-    for (u, &bu_u8) in base_of.iter().enumerate().take(num_states) {
-        let bu = usize::from(bu_u8);
-        for (v, &bv_u8) in base_of.iter().enumerate().take(num_states) {
-            let bv = usize::from(bv_u8);
+    for (u, &bu) in states.iter().enumerate() {
+        for (v, &bv) in states.iter().enumerate() {
             if grammar.trans_allowed(bu, bv) {
                 edges[n_edges] = (to_state_u8(u), to_state_u8(v));
                 n_edges += 1;
@@ -797,120 +979,79 @@ fn build_soluble_sorting_automaton(
 }
 
 fn build_alpha_tm_product_automaton(grammar: &PvTopoGrammar, d: usize) -> SparseAutomaton {
-    // Local state layout:
-    // 0: Inside_pre (0), 1: Outside_pre (1),
-    // 2..7: Sorting {4, 5, 6, 7, 8},
-    // 7: AlphaTmInToOut[0] (9), 8: AlphaTmOutToIn[0] (10),
-    // 9 .. 9+(d-1): AlphaTmInToOut[1..d-1],
-    // 9+(d-1) .. 9+2*(d-1): AlphaTmOutToIn[1..d-1],
-    // post_in = 9 + 2*(d-1): Inside_post (0),
-    // post_out = 10 + 2*(d-1): Outside_post (1).
-    const LOC_IN_PRE: usize = 0;
-    const LOC_OUT_PRE: usize = 1;
-    const LOC_SORT_START: usize = 2;
-    const SORT_BASES: [usize; 5] = [4, 5, 6, 7, 8];
-    const LOC_TM_IN0: usize = 7;
-    const LOC_TM_OUT0: usize = 8;
+    // Exact mirror of crf.py::_build_class_automaton_spec for 23-state AlphaTm:
+    // 0..17: pre_alpha_bases = [0, 1, 8, 9, ..., 22]
+    // 17..17+d: tm_a steps (base = 4)
+    // 17+d..17+2*d: tm_b steps (base = 5)
+    // 17+2*d: post0 (base = 0), 18+2*d: post1 (base = 1)
+    const PRE_BASES: [usize; 17] = [
+        0, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    ];
+    const N_PRE: usize = PRE_BASES.len();
 
-    let in_chain_start = 9usize;
-    let out_chain_start = 9 + (d - 1);
-    let loc_in_post = 9 + 2 * (d - 1);
-    let loc_out_post = loc_in_post + 1;
-    let num_states = loc_out_post + 1;
-
-    let tm_in_end = if d == 1 {
-        LOC_TM_IN0
-    } else {
-        in_chain_start + (d - 2)
-    };
-    let tm_out_end = if d == 1 {
-        LOC_TM_OUT0
-    } else {
-        out_chain_start + (d - 2)
-    };
+    let tm_a_start = N_PRE;
+    let tm_a_end = tm_a_start + d - 1;
+    let tm_b_start = tm_a_start + d;
+    let tm_b_end = tm_b_start + d - 1;
+    let loc_post0 = tm_b_start + d;
+    let loc_post1 = loc_post0 + 1;
+    let num_states = loc_post1 + 1;
 
     let mut base_of = [0u8; MAX_CLASS_STATES];
     let mut start_allowed = [false; MAX_CLASS_STATES];
     let mut end_allowed = [false; MAX_CLASS_STATES];
 
-    base_of[LOC_IN_PRE] = 0;
-    start_allowed[LOC_IN_PRE] = grammar.start_allowed(0);
-    base_of[LOC_OUT_PRE] = 1;
-    start_allowed[LOC_OUT_PRE] = grammar.start_allowed(1);
-
-    for (i, &sb) in SORT_BASES.iter().enumerate() {
-        base_of[LOC_SORT_START + i] = to_state_u8(sb);
-        start_allowed[LOC_SORT_START + i] = grammar.start_allowed(sb);
+    for (i, &b) in PRE_BASES.iter().enumerate() {
+        base_of[i] = to_state_u8(b);
+        start_allowed[i] = grammar.start_allowed(b);
     }
-
-    base_of[LOC_TM_IN0] = to_state_u8(ALPHA_IN_TO_OUT);
-    start_allowed[LOC_TM_IN0] = grammar.start_allowed(ALPHA_IN_TO_OUT);
-    base_of[LOC_TM_OUT0] = to_state_u8(ALPHA_OUT_TO_IN);
-    start_allowed[LOC_TM_OUT0] = grammar.start_allowed(ALPHA_OUT_TO_IN);
-
-    if d >= 2 {
-        for step in 1..d {
-            base_of[in_chain_start + (step - 1)] = to_state_u8(ALPHA_IN_TO_OUT);
-            base_of[out_chain_start + (step - 1)] = to_state_u8(ALPHA_OUT_TO_IN);
-        }
+    for k in 0..d {
+        base_of[tm_a_start + k] = to_state_u8(ALPHA_IN_TO_OUT);
+        base_of[tm_b_start + k] = to_state_u8(ALPHA_OUT_TO_IN);
     }
+    start_allowed[tm_a_start] = grammar.start_allowed(ALPHA_IN_TO_OUT);
+    start_allowed[tm_b_start] = grammar.start_allowed(ALPHA_OUT_TO_IN);
 
-    base_of[loc_in_post] = 0;
-    base_of[loc_out_post] = 1;
+    base_of[loc_post0] = 0;
+    base_of[loc_post1] = 1;
 
-    // Strictly post-TM end states: guarantees >= 1 completed AlphaTM helix of length >= D.
-    end_allowed[loc_in_post] = grammar.end_allowed(0);
-    end_allowed[loc_out_post] = grammar.end_allowed(1);
-    end_allowed[tm_in_end] = grammar.end_allowed(ALPHA_IN_TO_OUT);
-    end_allowed[tm_out_end] = grammar.end_allowed(ALPHA_OUT_TO_IN);
+    end_allowed[tm_a_end] = grammar.end_allowed(ALPHA_IN_TO_OUT);
+    end_allowed[tm_b_end] = grammar.end_allowed(ALPHA_OUT_TO_IN);
+    end_allowed[loc_post0] = grammar.end_allowed(0);
+    end_allowed[loc_post1] = grammar.end_allowed(1);
 
     let mut edges = [(0u8, 0u8); MAX_EDGES];
     let mut n_edges = 0usize;
-    let mut push_if_allowed = |u: usize, v: usize| {
+    let mut push_if = |u: usize, v: usize| {
         if grammar.trans_allowed(usize::from(base_of[u]), usize::from(base_of[v])) {
             edges[n_edges] = (to_state_u8(u), to_state_u8(v));
             n_edges += 1;
         }
     };
 
-    // Sorting -> self, pre-TM loops, or TM entry[0]
-    for i in 0..SORT_BASES.len() {
-        let loc_s = LOC_SORT_START + i;
-        push_if_allowed(loc_s, loc_s);
-        push_if_allowed(loc_s, LOC_IN_PRE);
-        push_if_allowed(loc_s, LOC_OUT_PRE);
-        push_if_allowed(loc_s, LOC_TM_IN0);
-        push_if_allowed(loc_s, LOC_TM_OUT0);
+    for u in 0..N_PRE {
+        for v in 0..N_PRE {
+            push_if(u, v);
+        }
+        push_if(u, tm_a_start);
+        push_if(u, tm_b_start);
     }
 
-    // Pre-TM loops -> pre-TM loops or TM entry[0]
-    push_if_allowed(LOC_IN_PRE, LOC_IN_PRE);
-    push_if_allowed(LOC_IN_PRE, LOC_TM_IN0);
-    push_if_allowed(LOC_OUT_PRE, LOC_OUT_PRE);
-    push_if_allowed(LOC_OUT_PRE, LOC_TM_OUT0);
-
-    // Post-TM loops -> post-TM loops or TM entry[0]
-    push_if_allowed(loc_in_post, loc_in_post);
-    push_if_allowed(loc_in_post, LOC_TM_IN0);
-    push_if_allowed(loc_out_post, loc_out_post);
-    push_if_allowed(loc_out_post, LOC_TM_OUT0);
-
-    // TM duration chains + exits into post-TM loops
-    for (loc0, chain_start, loc_end) in [
-        (LOC_TM_IN0, in_chain_start, tm_in_end),
-        (LOC_TM_OUT0, out_chain_start, tm_out_end),
-    ] {
-        if d == 1 {
-            push_if_allowed(loc0, loc0);
-        } else {
-            push_if_allowed(loc0, chain_start);
-            for k in 0..(d - 2) {
-                push_if_allowed(chain_start + k, chain_start + k + 1);
-            }
-            push_if_allowed(loc_end, loc_end);
+    for (start_loc, end_loc) in [(tm_a_start, tm_a_end), (tm_b_start, tm_b_end)] {
+        for k in 0..(d - 1) {
+            push_if(start_loc + k, start_loc + k + 1);
         }
-        push_if_allowed(loc_end, loc_in_post);
-        push_if_allowed(loc_end, loc_out_post);
+        push_if(end_loc, end_loc);
+        push_if(end_loc, loc_post0);
+        push_if(end_loc, loc_post1);
+    }
+
+    for u in [loc_post0, loc_post1] {
+        for v in [loc_post0, loc_post1] {
+            push_if(u, v);
+        }
+        push_if(u, tm_a_start);
+        push_if(u, tm_b_start);
     }
 
     SparseAutomaton::from_edge_list(
@@ -923,67 +1064,75 @@ fn build_alpha_tm_product_automaton(grammar: &PvTopoGrammar, d: usize) -> Sparse
 }
 
 fn build_beta_omp_product_automaton(grammar: &PvTopoGrammar) -> SparseAutomaton {
-    // 7 states: 0: SecSpi(4), 1: OmpPeri_pre(2), 2: OmpOut_pre(3),
-    // 3: BetaInToOut(11), 4: BetaOutToIn(12), 5: OmpPeri_post(2), 6: OmpOut_post(3).
-    const LOC_SP: usize = 0;
-    const LOC_PERI_PRE: usize = 1;
-    const LOC_OUT_PRE: usize = 2;
-    const LOC_B_IN: usize = 3;
-    const LOC_B_OUT: usize = 4;
-    const LOC_PERI_POST: usize = 5;
-    const LOC_OUT_POST: usize = 6;
-    const NUM: usize = 7;
+    // Exact mirror of crf.py::_build_class_automaton_spec for 23-state BetaOmp:
+    // 0..6: pre_beta_bases = [2, 3, 8, 9, 10, 11]
+    // 6: beta_a (6), 7: beta_b (7)
+    // 8: post_peri (2), 9: post_out (3)
+    const PRE_BASES: [usize; 6] = [2, 3, 8, 9, 10, 11];
+    const N_PRE: usize = PRE_BASES.len();
+    const LOC_B_IN: usize = N_PRE;
+    const LOC_B_OUT: usize = N_PRE + 1;
+    const LOC_POST_PERI: usize = N_PRE + 2;
+    const LOC_POST_OUT: usize = N_PRE + 3;
+    const NUM: usize = N_PRE + 4;
 
     let mut base_of = [0u8; MAX_CLASS_STATES];
     let mut start_allowed = [false; MAX_CLASS_STATES];
     let mut end_allowed = [false; MAX_CLASS_STATES];
 
-    let bases = [4u8, 2, 3, 11, 12, 2, 3];
-    for (i, &b) in bases.iter().enumerate() {
-        base_of[i] = b;
+    for (i, &b) in PRE_BASES.iter().enumerate() {
+        base_of[i] = to_state_u8(b);
+        start_allowed[i] = grammar.start_allowed(b);
     }
-    for i in 0..=LOC_B_OUT {
-        start_allowed[i] = grammar.start_allowed(usize::from(base_of[i]));
-    }
-    for i in [LOC_B_IN, LOC_B_OUT, LOC_PERI_POST, LOC_OUT_POST] {
-        end_allowed[i] = grammar.end_allowed(usize::from(base_of[i]));
-    }
+    base_of[LOC_B_IN] = to_state_u8(BETA_IN_TO_OUT);
+    base_of[LOC_B_OUT] = to_state_u8(BETA_OUT_TO_IN);
+    base_of[LOC_POST_PERI] = 2;
+    base_of[LOC_POST_OUT] = 3;
+
+    start_allowed[LOC_B_IN] = grammar.start_allowed(BETA_IN_TO_OUT);
+    start_allowed[LOC_B_OUT] = grammar.start_allowed(BETA_OUT_TO_IN);
+    end_allowed[LOC_B_IN] = grammar.end_allowed(BETA_IN_TO_OUT);
+    end_allowed[LOC_B_OUT] = grammar.end_allowed(BETA_OUT_TO_IN);
+    end_allowed[LOC_POST_PERI] = grammar.end_allowed(2);
+    end_allowed[LOC_POST_OUT] = grammar.end_allowed(3);
 
     let mut edges = [(0u8, 0u8); MAX_EDGES];
     let mut n_edges = 0usize;
-    let mut push_if_allowed = |u: usize, v: usize| {
+    let mut push_if = |u: usize, v: usize| {
         if grammar.trans_allowed(usize::from(base_of[u]), usize::from(base_of[v])) {
             edges[n_edges] = (to_state_u8(u), to_state_u8(v));
             n_edges += 1;
         }
     };
 
-    push_if_allowed(LOC_SP, LOC_SP);
-    push_if_allowed(LOC_SP, LOC_PERI_PRE);
-    push_if_allowed(LOC_SP, LOC_B_IN);
-    push_if_allowed(LOC_PERI_PRE, LOC_PERI_PRE);
-    push_if_allowed(LOC_PERI_PRE, LOC_B_IN);
-    push_if_allowed(LOC_OUT_PRE, LOC_OUT_PRE);
-    push_if_allowed(LOC_OUT_PRE, LOC_B_OUT);
-    push_if_allowed(LOC_B_IN, LOC_B_IN);
-    push_if_allowed(LOC_B_IN, LOC_OUT_POST);
-    push_if_allowed(LOC_B_OUT, LOC_B_OUT);
-    push_if_allowed(LOC_B_OUT, LOC_PERI_POST);
-    push_if_allowed(LOC_PERI_POST, LOC_PERI_POST);
-    push_if_allowed(LOC_PERI_POST, LOC_B_IN);
-    push_if_allowed(LOC_OUT_POST, LOC_OUT_POST);
-    push_if_allowed(LOC_OUT_POST, LOC_B_OUT);
+    for u in 0..N_PRE {
+        for v in 0..N_PRE {
+            push_if(u, v);
+        }
+        push_if(u, LOC_B_IN);
+        push_if(u, LOC_B_OUT);
+    }
+    for u in [LOC_B_IN, LOC_B_OUT] {
+        for v in [LOC_B_IN, LOC_B_OUT, LOC_POST_PERI, LOC_POST_OUT] {
+            push_if(u, v);
+        }
+    }
+    for u in [LOC_POST_PERI, LOC_POST_OUT] {
+        for v in [LOC_POST_PERI, LOC_POST_OUT, LOC_B_IN, LOC_B_OUT] {
+            push_if(u, v);
+        }
+    }
 
     SparseAutomaton::from_edge_list(NUM, base_of, start_allowed, end_allowed, &edges[..n_edges])
 }
 
 /// Computes exact per-class constrained forward log-partitions `log Z_class[0..8]` (indexed by
-/// `TopoProteinClass` discriminant `0..8`) using zero-heap stack-allocated forward vectors.
+/// [`TopoProteinClass`] discriminant `0..8`) using zero-heap stack-allocated forward vectors.
 ///
 /// Fails closed with [`PvTopoError::InvalidGrammarMask`] if `grammar` is not a graph-disjoint
 /// subgraph of [`PvTopoGrammar::CANONICAL`], guaranteeing `LSE(log Z_c) == log Z_all`.
 pub fn crf_class_log_partitions(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     lattice: &CrfLattice<'_>,
     temperature: f32,
 ) -> Result<([f32; NUM_CLASSES], [bool; NUM_CLASSES]), PvTopoError> {
@@ -1018,7 +1167,7 @@ pub fn crf_class_log_partitions(
         forward_log_partition_stack(
             emissions,
             &scaled,
-            &build_soluble_sorting_automaton(g, 4, &[1, 2]),
+            &build_subset_automaton(g, &[8, 9, 10, 11, 1, 2], 8),
         ),
     );
     store(
@@ -1026,7 +1175,7 @@ pub fn crf_class_log_partitions(
         forward_log_partition_stack(
             emissions,
             &scaled,
-            &build_soluble_sorting_automaton(g, 5, &[1]),
+            &build_subset_automaton(g, &[12, 13, 14, 1], 12),
         ),
     );
     store(
@@ -1034,7 +1183,7 @@ pub fn crf_class_log_partitions(
         forward_log_partition_stack(
             emissions,
             &scaled,
-            &build_soluble_sorting_automaton(g, 6, &[1]),
+            &build_subset_automaton(g, &[15, 16, 17, 18, 1], 15),
         ),
     );
     store(
@@ -1042,7 +1191,7 @@ pub fn crf_class_log_partitions(
         forward_log_partition_stack(
             emissions,
             &scaled,
-            &build_soluble_sorting_automaton(g, 7, &[0, 1]),
+            &build_subset_automaton(g, &[19, 20, 0, 1], 19),
         ),
     );
     store(
@@ -1050,7 +1199,7 @@ pub fn crf_class_log_partitions(
         forward_log_partition_stack(
             emissions,
             &scaled,
-            &build_soluble_sorting_automaton(g, 8, &[0, 1]),
+            &build_subset_automaton(g, &[21, 22, 0, 1], 21),
         ),
     );
     store(
@@ -1072,7 +1221,7 @@ pub fn crf_class_log_partitions(
 /// `P(class | x) = exp(log Z_class(x) - log Z_all(x))` across all 8 [`TopoProteinClass`] variants
 /// (`sum == 1.0`, zero heap allocation, fails closed on non-canonical grammars).
 pub fn crf_class_posteriors(
-    emissions: &[[f32; S]],
+    emissions: &[[f32; S_LATENT]],
     lattice: &CrfLattice<'_>,
     temperature: f32,
 ) -> Result<[f32; NUM_CLASSES], PvTopoError> {
@@ -1107,7 +1256,7 @@ pub fn crf_class_posteriors(
     Ok(probs)
 }
 
-/// Extracts contiguous 1-based closed membrane spans from a decoded CRF state path.
+/// Extracts contiguous 1-based closed membrane spans from a decoded canonical CRF state path.
 fn extract_membrane_spans<F>(path: &[CrfState], extract_orient: F) -> Vec<PvTopoSpan>
 where
     F: Fn(CrfState) -> Option<MembraneCrossingOrientation>,
@@ -1136,7 +1285,7 @@ where
 }
 
 /// Decoded structural topology class, sorting signal, membrane spans, and exact sequence-level
-/// calibrated `class_confidence` extracted from a legal `pvtopo` CRF path (`C4`).
+/// calibrated `class_confidence` extracted from a legal `pvtopo` CRF path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedCrfPathMetadata {
     pub primary_class: TopoProteinClass,
@@ -1148,7 +1297,7 @@ pub struct DecodedCrfPathMetadata {
 
 /// Decodes `primary_class`, optional `sorting_signal` (preserving dual `SP+TM`/`SP+OMP`),
 /// `alpha_tm_spans`, `beta_omp_spans`, and exact sequence-level `class_confidence`
-/// (`class_posteriors[primary_class as usize]`) from a legal CRF path.
+/// (`class_posteriors[primary_class as usize]`) from a legal collapsed 13-state CRF path.
 #[must_use]
 pub fn decode_path_metadata(
     path: &[CrfState],

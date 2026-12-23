@@ -663,7 +663,7 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
 }
 
 fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
     use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     use pvault_query::service::{CANONICAL_TOPO_MODEL_FILENAME, CANONICAL_VEP_MODEL_FILENAME};
 
@@ -674,8 +674,8 @@ fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) 
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep08");
     let topo_path = models_dir.join(CANONICAL_TOPO_MODEL_FILENAME);
     let topo_buf =
-        build_synthetic_a1_pvtopo_buf(1, 16, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo01");
-    std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo01");
+        build_synthetic_pvtopo04_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo04");
+    std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo04");
     (vep_path, topo_path)
 }
 
@@ -741,11 +741,9 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
 
     args.allow_no_vep = true;
     let err_topo = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
-        .expect_err("audit without PVTOPO01 must fail closed")
+        .expect_err("audit without PVTOPO04 must fail closed")
         .to_string();
-    assert!(
-        err_topo.contains("pvtopo01_v3_a1_5fold.pvtopo") && err_topo.contains("--allow-no-topo")
-    );
+    assert!(err_topo.contains("pvtopo04_5fold.pvtopo") && err_topo.contains("--allow-no-topo"));
 
     // 3. Contradictory explicit `--vep-model` + `--allow-no-vep` fails closed.
     let explicit_vep = tmp.path().join("explicit.pvvep");
@@ -838,7 +836,7 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
     ));
     assert!(matches!(
         svc_loaded.topo_status(),
-        TopoRuntimeStatus::Loaded(d) if d.format == "PVTOPO01"
+        TopoRuntimeStatus::Loaded(d) if d.format == "PVTOPO04"
     ));
     let ov = svc_loaded.vault_overview();
     assert!(

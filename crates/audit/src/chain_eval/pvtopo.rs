@@ -12,9 +12,9 @@ use core::cell::RefCell;
 use core::num::NonZeroU16;
 use pvault_3d::MembraneSlabClass;
 use pvault_core::biophysics::pvtopo::{
-    CrfState, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopo3dInput, PvTopoInput, PvTopoMsaInput,
-    PvTopoPrediction, PvTopoScratch, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass,
-    TopoSortingKind, infer_pvtopo,
+    CrfState, LineageTax6, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopo3dInput, PvTopoInput,
+    PvTopoMsaInput, PvTopoPrediction, PvTopoScratch, PvTopoSortingSignal, PvTopoSpan,
+    TopoProteinClass, TopoSortingKind, infer_pvtopo,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, DecisionCostProfile, LipoboxGuardMode, MembraneNTermTopology,
@@ -33,7 +33,7 @@ use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_query::service::{
     MappedPvTopoModel, PvTopoAfdb3dFeatures, PvTopoPrecomputedHits,
     extract_pvtopo_afdb_3d_features, extract_pvtopo_afdb_3d_features_from_chain,
-    extract_pvtopo_msa_features, is_pvtopo_eligible_afdb_source, resolve_pvtopo_coarse_taxonomy,
+    extract_pvtopo_msa_features, is_pvtopo_eligible_afdb_source, resolve_pvtopo_lineage_tax6,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
@@ -1450,9 +1450,9 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
     }
     let view = spec.topo_model.view().ok()?;
 
-    // 1. Coarse superkingdom taxonomy from exact match or primary cluster centroid.
+    // 1. 6-bucket biological lineage taxonomy from exact match or primary cluster centroid.
     let tax_id = resolve_chain_tax_id(spec.reader, spec.primary_cluster_id, spec.exact_seq_id);
-    let coarse_tax = resolve_pvtopo_coarse_taxonomy(spec.tax_view, tax_id);
+    let lineage_tax6 = resolve_pvtopo_lineage_tax6(spec.tax_view, tax_id);
 
     // 2. 22-channel Ekeberg MSA profile (reusing Stage-0 primary hits — zero duplicate search).
     let msa_feats = extract_pvtopo_msa_features(
@@ -1476,11 +1476,12 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
         cargo,
     );
 
-    let mut inp = PvTopoInput::from_residues(cargo).with_coarse_tax(coarse_tax);
+    let mut inp = PvTopoInput::from_residues(cargo).with_lineage_tax6(lineage_tax6);
     if use_msa {
         inp = inp.with_msa(PvTopoMsaInput {
             profile_f32: &msa_feats.profile_f32,
             has_msa_col: &msa_feats.has_msa_col,
+            n_eff: msa_feats.n_eff,
         });
     }
     if let Some(ref s3d) = afdb_feats {
@@ -1499,7 +1500,7 @@ pub(crate) fn build_spine_pvtopo_cache<S: VaultStorage>(
             && has_any_canonical_aa(spec.expressed_residues)
         {
             let exp_inp =
-                PvTopoInput::from_residues(spec.expressed_residues).with_coarse_tax(coarse_tax);
+                PvTopoInput::from_residues(spec.expressed_residues).with_lineage_tax6(lineage_tax6);
             infer_pvtopo(&view, &exp_inp, scratch)
                 .ok()
                 .map(|p| ExpressedLeaderPvTopoSummary::from_prediction(&p, spec.expressed_residues))
@@ -1658,13 +1659,13 @@ fn resolve_spine_afdb_3d_features<S: VaultStorage>(
 }
 
 /// Borrowed optional modalities (`22-ch Ekeberg MSA`, full-length commercial `AFDB 6-ch 3D`,
-/// and coarse superkingdom taxonomy) for `PVTOPO01 v3` WT `Sec/SPI` cleavage detection
+/// and 6-bucket biological lineage taxonomy) for `PVTOPO04` WT `Sec/SPI` cleavage detection
 /// (`INV-OPT-SP-MSA-PARITY-2`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PvTopoWtSpModalities<'a> {
     pub(crate) msa: Option<&'a pvault_query::service::PvTopoMsaFeatures>,
     pub(crate) afdb_3d: Option<&'a PvTopoAfdb3dFeatures>,
-    pub(crate) coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy,
+    pub(crate) lineage_tax6: LineageTax6,
 }
 
 impl Default for PvTopoWtSpModalities<'_> {
@@ -1673,7 +1674,7 @@ impl Default for PvTopoWtSpModalities<'_> {
         Self {
             msa: None,
             afdb_3d: None,
-            coarse_tax: pvault_core::biophysics::pvtopo::CoarseTaxonomy::Unknown,
+            lineage_tax6: LineageTax6::Unknown,
         }
     }
 }
@@ -1707,13 +1708,15 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo_modalities(
         return None;
     }
     let view = topo_model.view().ok()?;
-    let mut inp = PvTopoInput::from_residues(wt_residues).with_coarse_tax(modalities.coarse_tax);
+    let mut inp =
+        PvTopoInput::from_residues(wt_residues).with_lineage_tax6(modalities.lineage_tax6);
     if let Some(msa) = modalities.msa
         && msa.has_any_msa_col()
     {
         inp = inp.with_msa(PvTopoMsaInput {
             profile_f32: &msa.profile_f32,
             has_msa_col: &msa.has_msa_col,
+            n_eff: msa.n_eff,
         });
     }
     if let Some(s3d) = modalities.afdb_3d {
@@ -1747,7 +1750,7 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo_in_vault<S: VaultStorage>(
         vault_ctx.primary_cluster_id,
         vault_ctx.exact_seq_id,
     );
-    let coarse_tax = resolve_pvtopo_coarse_taxonomy(vault_ctx.tax_view, tax_id);
+    let lineage_tax6 = resolve_pvtopo_lineage_tax6(vault_ctx.tax_view, tax_id);
     let msa_feats = extract_pvtopo_msa_features(
         vault_ctx.reader,
         wt_residues,
@@ -1768,7 +1771,7 @@ pub(crate) fn detect_wt_sp_end_with_pvtopo_in_vault<S: VaultStorage>(
     let modalities = PvTopoWtSpModalities {
         msa: msa_feats.has_any_msa_col().then_some(&msa_feats),
         afdb_3d: afdb_feats.as_ref(),
-        coarse_tax,
+        lineage_tax6,
     };
     detect_wt_sp_end_with_pvtopo_modalities(topo_model, wt_residues, &modalities)
 }
@@ -1805,7 +1808,7 @@ pub(crate) fn infer_parent_pvtopo_layer2_in_vault<S: VaultStorage>(
         vault_ctx.primary_cluster_id,
         vault_ctx.exact_seq_id,
     );
-    let coarse_tax = resolve_pvtopo_coarse_taxonomy(vault_ctx.tax_view, tax_id);
+    let lineage_tax6 = resolve_pvtopo_lineage_tax6(vault_ctx.tax_view, tax_id);
     let msa_feats = extract_pvtopo_msa_features(
         vault_ctx.reader,
         parent_residues,
@@ -1823,11 +1826,12 @@ pub(crate) fn infer_parent_pvtopo_layer2_in_vault<S: VaultStorage>(
         vault_ctx.exact_seq_id,
         parent_residues,
     );
-    let mut inp = PvTopoInput::from_residues(parent_residues).with_coarse_tax(coarse_tax);
+    let mut inp = PvTopoInput::from_residues(parent_residues).with_lineage_tax6(lineage_tax6);
     if msa_feats.has_any_msa_col() {
         inp = inp.with_msa(PvTopoMsaInput {
             profile_f32: &msa_feats.profile_f32,
             has_msa_col: &msa_feats.has_msa_col,
+            n_eff: msa_feats.n_eff,
         });
     }
     if let Some(s3d) = afdb_feats.as_ref() {

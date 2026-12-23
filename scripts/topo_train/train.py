@@ -171,6 +171,7 @@ class TrainSummaryDict(TypedDict):
     use_aux_cleavage_head: bool
     use_lupi_aux_heads: bool
     min_tm_duration_aa: int
+    fast_val_until_epoch: int
     val_fold: int
     train_proteins: int
     raw_train_proteins: int
@@ -265,6 +266,7 @@ class TrainConfig:
     use_multiscale_stem: bool = False
     aux_cleavage_weight: float = 0.0
     profile_steps: int = 0
+    fast_val_until_epoch: int = 0
     lupi_aux_weight: float = 0.0
     min_tm_duration_aa: int = 1
     mask_silver_slab_non_tm: bool = False
@@ -287,6 +289,10 @@ class TrainConfig:
             raise ValueError(f"warmup_epochs must be >= 0, got {self.warmup_epochs}")
         if self.patience < 1:
             raise ValueError(f"patience must be >= 1, got {self.patience}")
+        if self.fast_val_until_epoch < 0:
+            raise ValueError(
+                f"fast_val_until_epoch must be >= 0, got {self.fast_val_until_epoch}"
+            )
         if not math.isfinite(self.ema_decay) or self.ema_decay < 0.0 or self.ema_decay >= 1.0:
             raise ValueError(f"ema_decay must be finite and in [0.0, 1.0), got {self.ema_decay!r}")
         if (
@@ -456,12 +462,13 @@ def run_quick_val_regimes(
     *,
     use_bf16: bool,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    regimes: tuple[ModalityRegime, ...] = tuple(ModalityRegime),
 ) -> dict[str, QuickValRegimeDict]:
-    """Evaluates validation batches across all 4 regimes for checkpoint selection."""
+    """Evaluates validation batches across the requested regimes for checkpoint selection."""
     model.eval()
     results: dict[str, QuickValRegimeDict] = {}
     eval_grammar = CrfGrammar.canonical()
-    for regime in ModalityRegime:
+    for regime in regimes:
         samples: list[EvaluatedSample] = []
         for batch_refs in val_batches:
             batch = collate_protein_batch(
@@ -699,6 +706,13 @@ def train_candidate(
 
                 train_secs = time.perf_counter() - t0_ep
                 t0_val = time.perf_counter()
+                fast_val_only = (
+                    (epoch + 1) <= cfg.fast_val_until_epoch
+                    and cfg.fast_val_until_epoch < cfg.max_epochs
+                )
+                active_val_regimes: tuple[ModalityRegime, ...] = (
+                    (ModalityRegime.SEQ_1D_MSA_3D,) if fast_val_only else tuple(ModalityRegime)
+                )
                 eval_ctx = ema.apply_to(model) if ema is not None else contextlib.nullcontext()
                 with eval_ctx:
                     val_regimes = run_quick_val_regimes(
@@ -707,12 +721,13 @@ def train_candidate(
                         val_batches,
                         use_bf16=cfg.use_bf16,
                         feature_cfg=effective_feature_cfg,
+                        regimes=active_val_regimes,
                     )
                     val_secs = time.perf_counter() - t0_val
                     mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
                     peak_rss = read_peak_rss_mib()
 
-                    improved = mean_macro_mcc > best_score + 1.0e-5
+                    improved = (not fast_val_only) and (mean_macro_mcc > best_score + 1.0e-5)
                     if improved:
                         best_score = mean_macro_mcc
                         best_epoch = epoch + 1
@@ -739,7 +754,7 @@ def train_candidate(
                             "config": cfg.to_dict(),
                         }
                         atomic_save_checkpoint(ckpt_path, payload)
-                    else:
+                    elif not fast_val_only:
                         epochs_no_improve += 1
 
                 ep_record: EpochRecordDict = {
@@ -760,14 +775,20 @@ def train_candidate(
                 }
                 history.append(ep_record)
 
+                if fast_val_only:
+                    regime_str = f"fast-val All={val_regimes['1D+MSA+3D']['macro_mcc']:.4f}"
+                else:
+                    regime_str = (
+                        f"val_mean_mcc={mean_macro_mcc:.4f} "
+                        f"(1D={val_regimes['1D-only']['macro_mcc']:.4f}, "
+                        f"MSA={val_regimes['1D+MSA']['macro_mcc']:.4f}, "
+                        f"3D={val_regimes['1D+3D']['macro_mcc']:.4f}, "
+                        f"All={val_regimes['1D+MSA+3D']['macro_mcc']:.4f})"
+                    )
                 print(
                     f"[{cfg.arch.value}] ep={epoch + 1:02d}/{cfg.max_epochs} "
                     f"loss={ep_record['train_loss']:.4f} "
-                    f"val_mean_mcc={mean_macro_mcc:.4f} "
-                    f"(1D={val_regimes['1D-only']['macro_mcc']:.4f}, "
-                    f"MSA={val_regimes['1D+MSA']['macro_mcc']:.4f}, "
-                    f"3D={val_regimes['1D+3D']['macro_mcc']:.4f}, "
-                    f"All={val_regimes['1D+MSA+3D']['macro_mcc']:.4f}) "
+                    f"{regime_str} "
                     f"t={train_secs:.1f}s+{val_secs:.1f}s rss={peak_rss:.0f}MiB"
                     + (" *BEST*" if improved else ""),
                     flush=True,
@@ -783,6 +804,7 @@ def train_candidate(
                     "use_aux_cleavage_head": use_aux_head,
                     "use_lupi_aux_heads": use_lupi_heads,
                     "min_tm_duration_aa": model.min_tm_duration_aa,
+                    "fast_val_until_epoch": cfg.fast_val_until_epoch,
                     "val_fold": cfg.val_fold,
                     "train_proteins": len(train_refs),
                     "raw_train_proteins": len(raw_train_refs),
@@ -914,6 +936,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--raw-shard-folds", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--profile-steps", type=int, default=0)
+    parser.add_argument(
+        "--fast-val-until-epoch",
+        type=int,
+        default=0,
+        help="Evaluate only 1D+MSA+3D during warmup epochs 1..=N (full 4-regime checkpointing starts at N+1)",
+    )
     return parser.parse_args(argv)
 
 
@@ -986,6 +1014,7 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
             if int(args.profile_steps) > 0
             else (6 if bool(args.profile) else 0)
         ),
+        fast_val_until_epoch=int(args.fast_val_until_epoch),
         lupi_aux_weight=float(args.lupi_aux_weight),
         min_tm_duration_aa=int(args.min_tm_duration),
         mask_silver_slab_non_tm=bool(args.mask_silver_slab_non_tm),

@@ -22,8 +22,10 @@ fn make_mock_pred(
         alpha_tm_spans,
         beta_omp_spans,
         state_path,
+        latent_state_path: Vec::new(),
         state_posteriors,
-        emissions: vec![[0.0f32; PVTOPO_NUM_CRF_STATES]; len],
+        emissions: Vec::new(),
+        class_posteriors: [0.0f32; 8],
         regime: ModalityRegime::Seq1dOnly,
         temperature: 1.0,
         log_z: 0.0,
@@ -175,11 +177,11 @@ fn pvtopo_3d_refutation_preserves_exposed_1tm_and_refutes_buried_globular_or_bet
 
 #[test]
 fn pvtopo_tls_scratch_is_deterministic_and_reentrant_safe() {
-    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
 
     let dilations = [1u16, 2, 4, 8, 16, 32];
     let temps = [1.0_f32; 4];
-    let buf = build_synthetic_a1_pvtopo_buf(1, 32, 2, &dilations, temps).expect("synthetic pvtopo");
+    let buf = build_synthetic_pvtopo04_buf(1, 32, 2, &dilations, temps).expect("synthetic pvtopo");
     let view = buf.as_view().expect("view");
     let seq: Vec<Residue> = (0u32..48)
         .map(|i| Residue::from_u8((i % 20) as u8).unwrap_or(Residue::A))
@@ -312,8 +314,10 @@ fn standalone_pvtopo_rm177_hybrid_handles_refutation_unsorted_beta_barrel_and_re
         }],
         beta_omp_spans: Vec::new(),
         state_path: vec![CrfState::Inside; residues.len()],
+        latent_state_path: Vec::new(),
         emissions: Vec::new(),
         state_posteriors: high_post,
+        class_posteriors: [0.0f32; 8],
         regime: ModalityRegime::Seq1dMsa3d,
         temperature: 1.0,
         log_z: 0.0,
@@ -404,8 +408,10 @@ fn ha6_pvtopo_neural_span_without_hessa_and_beta_omp_exclusivity() {
         }],
         beta_omp_spans: Vec::new(),
         state_path: vec![CrfState::Inside; 40],
+        latent_state_path: Vec::new(),
         emissions: Vec::new(),
         state_posteriors: high_post,
+        class_posteriors: [0.0f32; 8],
         regime: ModalityRegime::Seq1dMsa3d,
         temperature: 1.0,
         log_z: 0.0,
@@ -463,8 +469,10 @@ fn lane_b_p1_3_von_heijne_sp_cleavage_snapping_and_blocked_controls() {
             alpha_tm_spans: Vec::new(),
             beta_omp_spans: Vec::new(),
             state_path,
+            latent_state_path: Vec::new(),
             state_posteriors,
             emissions: Vec::new(),
+            class_posteriors: [0.0f32; 8],
             regime: ModalityRegime::Seq1dOnly,
             temperature: 1.0,
             log_z: 0.0,
@@ -562,8 +570,10 @@ fn lane_d_p0_2_sp_snap_posterior_floor_aligned_to_0_50() {
             alpha_tm_spans: Vec::new(),
             beta_omp_spans: Vec::new(),
             state_path,
+            latent_state_path: Vec::new(),
             state_posteriors,
             emissions: Vec::new(),
+            class_posteriors: [0.0f32; 8],
             regime: ModalityRegime::Seq1dOnly,
             temperature: 1.0,
             log_z: 0.0,

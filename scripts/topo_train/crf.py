@@ -1741,7 +1741,7 @@ class PartialLabelCrf(nn.Module):
                 emit_both, allowed_both, inv_t=inv_t
             )
 
-            log_z_both, end_any, _, _ = _crf_forward_dp_script(
+            native_fwd = crf_forward_dp_native(
                 emit_exp,
                 start_exp,
                 end_exp,
@@ -1752,13 +1752,27 @@ class PartialLabelCrf(nn.Module):
                 self.end_allowed_exp,
                 self.trans_allowed_exp,
             )
+            if native_fwd is not None:
+                log_z_both, end_any, _, _ = native_fwd
+            else:
+                log_z_both, end_any, _, _ = _crf_forward_dp_script(
+                    emit_exp,
+                    start_exp,
+                    end_exp,
+                    trans_exp,
+                    lengths_both,
+                    allowed_exp,
+                    self.start_allowed_exp,
+                    self.end_allowed_exp,
+                    self.trans_allowed_exp,
+                )
             if not bool(end_any.all().item()):
                 bad = (~end_any).nonzero(as_tuple=False).flatten().tolist()
                 raise ValueError(
                     f"Unsatisfiable CRF path/mask detected for batch indices {bad}; "
                     "zero legal start-to-end paths exist"
                 )
-            return cast(Tensor, log_z_both[:batch_size] - log_z_both[batch_size:])
+            return log_z_both[:batch_size] - log_z_both[batch_size:]
 
     @torch.no_grad()
     def marginal_posteriors(
@@ -1782,7 +1796,7 @@ class PartialLabelCrf(nn.Module):
             emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(
                 emit_t, ones_t, inv_t=inv_t
             )
-            post_exp, log_z, end_any = _crf_marginals_dp_script(
+            native_marg = crf_marginals_dp_native(
                 emit_exp,
                 start_exp,
                 end_exp,
@@ -1792,17 +1806,30 @@ class PartialLabelCrf(nn.Module):
                 self.end_allowed_exp,
                 self.trans_allowed_exp,
             )
+            if native_marg is not None:
+                post_exp, log_z, end_any = native_marg
+            else:
+                post_exp, log_z, end_any = _crf_marginals_dp_script(
+                    emit_exp,
+                    start_exp,
+                    end_exp,
+                    trans_exp,
+                    lengths,
+                    self.start_allowed_exp,
+                    self.end_allowed_exp,
+                    self.trans_allowed_exp,
+                )
             if not bool(end_any.all().item()):
                 raise ValueError("No legal end state reachable during Forward-Backward marginals")
             if self.min_tm_duration_aa == 1:
-                return cast(Tensor, post_exp), cast(Tensor, log_z)
+                return post_exp, log_z
             post_base = torch.zeros(
                 (post_exp.shape[0], post_exp.shape[1], self.num_states),
                 dtype=torch.float32,
                 device=emit_t.device,
             )
             post_base.index_add_(2, self.exp_to_base, post_exp)
-            return post_base, cast(Tensor, log_z)
+            return post_base, log_z
 
     @torch.no_grad()
     def class_posteriors(

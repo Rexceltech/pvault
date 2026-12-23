@@ -1,14 +1,14 @@
-# `pvault-Topo` (`PVTOPO01`) Model Card
+# `pvault-Topo` (`PVTOPO04`) Model Card
 
-`PVTOPO01` (v3, 5-fold ensemble) is a compact (`8.46 MiB`), pure-CPU **Tri-Modal Transmembrane Topology & Signal Peptide Predictor** integrated natively into `pvault` (`pvault audit`).
+`PVTOPO04` (`A1V2`, 5-fold ensemble) is a compact (`~9.4 MiB`), pure-CPU **Tri-Modal Transmembrane Topology & Signal Peptide Predictor** integrated natively into `pvault` (`pvault audit`) and released under the commercial-permissive **`CC-BY-4.0`** license.
 
-From a single deterministic pass, it predicts per-residue calibrated posteriors, exact class confidences, and constrained **semi-Markov (minimum `10 aa` transmembrane helix duration)** 13-state linear-chain CRF Viterbi topology paths spanning:
+From a single deterministic pass, it predicts per-residue calibrated posteriors, exact graph-disjoint 8-class posteriors, and constrained **semi-Markov (minimum `15 aa` transmembrane helix duration)** 23-state Latent Region Sub-State CRF Viterbi topology paths collapsed to 13 canonical biological states spanning:
 
-- **Secretory & Targeting Peptides:** `Sec/SPI`, prokaryotic `Sec/SPII` (lipoprotein), `Tat`, mitochondrial (`mTP`), and chloroplast (`cTP`) transit peptides with cleavage-site localization.
-- **Transmembrane Topologies:** $\alpha$-helical transmembrane spans (`AlphaTM` with minimum `10 aa` physical span duration and inside/outside cytoplasmic vs. luminal/extracellular orientation) and outer-membrane $\beta$-barrels (`BetaOMP`).
-- **Soluble Globular Proteins:** Calibrated low-FPR discrimination against cytosolic/nuclear non-secretory chains, including hydrophobic Walker-A motifs and N-terminally truncated 3D structures.
+- **Secretory & Targeting Peptides:** `Sec/SPI` (decomposed internally into n-region, hydrophobic h-region, and polar c-region sub-states with explicit cleavage-site localization), prokaryotic `Sec/SPII` (lipoprotein), `Tat`, mitochondrial (`mTP`), and chloroplast (`cTP`) transit peptides.
+- **Transmembrane Topologies:** $\alpha$-helical transmembrane spans (`AlphaTM` with minimum `15 aa` physical span duration and inside/outside cytoplasmic vs. luminal/extracellular orientation) and outer-membrane $\beta$-barrels (`BetaOMP`).
+- **Soluble Globular Proteins:** Calibrated low-FPR discrimination against cytosolic/nuclear non-secretory chains, including hydrophobic Walker-A motifs, non-plant cytosolic chains (eliminating spurious `cTP` calls), and N-terminally truncated 3D structures.
 
-All inference runs in memory-safe pure Rust over zero-copy `mmap`-backed 64-byte-aligned panels (`3.5 ms` 1-fold / `~17 ms` full 5-fold ensemble at `L = 400` on 1 AVX2 CPU core — no GPU or PyTorch runtime required, and WASM `simd128` compatible).
+All inference runs in `#![forbid(unsafe_code)]` pure Rust over zero-copy `mmap`-backed 64-byte-aligned panels — no GPU or PyTorch runtime required, and WASM `simd128` compatible.
 
 ---
 
@@ -16,83 +16,82 @@ All inference runs in memory-safe pure Rust over zero-copy `mmap`-backed 64-byte
 
 | Artifact | Size | Ensemble | Precision | SHA-256 | License |
 | :--- | ---: | :---: | :---: | :--- | :--- |
-| **`pvtopo01_v3_a1_5fold.pvtopo`** | `8,870,016 B` (`8.46 MiB`) | 5-fold | `f32` | `8d0505eef94d75dbca5750166de18a4b6a0a3d4b7583b0ea979db7e69ef50965` | [`CC-BY-NC-4.0`](../LICENSE-MODEL.md) |
+| **`pvtopo04_5fold.pvtopo`** | `9,871,936 B` (`9.41 MiB`) | 5-fold | `f32` | `ebf3388ca248c4ab2d75350327c0710302543dd843a25e6b6aecf56d4c7ad72c` | [`CC-BY-4.0`](../LICENSE-MODEL.md) |
 
-- **Download (Hugging Face, ungated):** <https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo01_v3_a1_5fold.pvtopo>
+- **Download (Hugging Face, ungated):** <https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo04_5fold.pvtopo>
 
 ---
 
-## 2. Architecture & Multimodal Inputs
+## 2. Architecture & Multimodal Inputs (`A1V2`, `PVTOPO04`)
 
-- **Backbone:** 6-block dilated 1D ConvNeXt (`C = 128` channels, dilations `[1, 2, 4, 8, 16, 32]`, `59`-channel tri-modal input stem) feeding a **semi-Markov (`D_min = 10 aa`) 13-state linear-chain CRF** with per-regime Gibbs temperature calibration ($T^* = [1.184, 1.209, 1.140, 1.149]$).
-- **Tri-Modal Inputs (`59` channels)** trained with modality dropout across all four regimes (`1D-only`, `1D+MSA`, `1D+3D`, `1D+MSA+3D`):
-  - **1D Sequence, Position & Taxonomy (`30` channels):** `21`-ch amino-acid one-hot (`20` canonical + unknown), `4`-ch coarse taxonomy superkingdom one-hot, and `5`-ch length-invariant N/C-terminal positional encodings.
-  - **MSA Profile (`23` channels):** `20` Ekeberg-weighted column amino-acid frequencies, gap occupancy, normalized Shannon entropy, and binary MSA-column validity mask.
-  - **3D Geometry (`6` channels):** Local backbone secondary structure (`H/E/C`), normalized `HSE-up` solvent exposure, `pLDDT`, and binary 3D validity mask (trained with adversarial N-terminal 30-aa 3D masking and partial structure masking so truncated crystal structures do not trigger false-positive signal peptides).
-- **Verified Numerical Parity:** Pure-Rust inference matches PyTorch golden references `8 / 8` on exact Viterbi paths (`max |Δ emissions| = 8.64e-7`, `max |Δ log_z| = 1.91e-6`, `max |Δ posteriors| = 3.04e-6`).
+- **Backbone:** Parallel multi-scale stem (`k=3` + `k=9` depth-packed Conv1d, `C = 128` channels, LayerNorm + exact `erf` GELU) feeding a 6-block dilated 1D ConvNeXt (`dilations = [1, 2, 4, 8, 16, 32]`, `kernel_size = 7`, `expand_ratio = 2`) with **Global Mean+Max FiLM Context Gates** (`MaskedGlobalContextGate`, bottleneck `16`) on blocks `{1, 3, 5}` (`global_ctx_block_mask = 0x2A`).
+- **23-State Latent Region Sub-State Semi-Markov CRF:** Enforces biological region grammars (`Sec/SPI` n→h→c, `Sec/SPII` n→h→c, `Tat` n→h→c, `mTP` n→h, `cTP` n→h, `BetaOMP` strand transitions) and exact semi-Markov minimum duration (`D_min = 15 aa`) on `AlphaTmInToOut` / `AlphaTmOutToIn`, with per-regime Gibbs temperature calibration ($T^* = [1.1382,\ 1.1568,\ 1.1289,\ 1.1418]$). Across `K=5` folds, per-member marginals are collapsed onto the 13 canonical biological states and averaged in gauge-invariant probability space (alongside Bayesian model-averaged 8-class partition posteriors), then decoded via canonical 13-state semi-Markov Posterior-Viterbi to eliminate destructive interference across non-identifiable latent sub-state boundaries.
+- **Tri-Modal + Biophysical Inputs (`79` channels)** trained with modality dropout across all four regimes (`1D-only`, `1D+MSA`, `1D+3D`, `1D+MSA+3D`):
+  - **1D Sequence (`21` ch):** `20` canonical amino acids + unknown token.
+  - **MSA Profile (`23` ch):** `20` Ekeberg-weighted column amino-acid frequencies, gap occupancy, normalized Shannon entropy, and continuous alignment depth $\operatorname{clamp}(\log_2(1 + N_{\text{eff}}) / 6.0, 0, 1)$.
+  - **3D Geometry (`6` ch):** Local backbone secondary structure (`H/E/C`), normalized `HSE-up` solvent exposure, `pLDDT`, and binary 3D validity mask (trained with adversarial N-terminal 30-aa 3D masking and partial structure masking so truncated crystal structures do not trigger false-positive signal peptides).
+  - **Lineage Taxonomy (`6` ch):** 6-bucket `LineageTax6` one-hot (`Unknown`, `Euk_NonPlastid`, `Euk_Plastid`, `Bac_GramNeg`, `Bac_GramPos`, `Arc`) resolved deterministically from `tax.pvtax` (giving plastid-awareness to prevent non-plant `cTP` false positives and Gram-negative vs. Gram-positive envelope context).
+  - **Positional Encodings (`5` ch):** Length-invariant N-terminal, C-terminal, and fractional coordinate features.
+  - **1D Biophysics (`18` ch):** Deterministic $O(L)$ Kyte–Doolittle hydrophobicity windows, Wimley–White/Hessa biological membrane insertion energies, von Heijne `(-3, -1)` SPase-I motif scores, amphipathic $\alpha$/$\beta$ hydrophobic moments, positive-inside charge asymmetry, proline/glycine helix-breaker densities, and signal-peptide n/h/c compositional profiles.
+- **Verified Numerical Parity:** Pure-Rust inference matches PyTorch/NumPy golden references across all 4 regimes (`8 / 8` exact 13-state and 23-state Viterbi paths, `max |Δ| < 1e-4` across emissions, `log_z`, 13-state marginals, and 8-class posteriors).
 - **3D Hybrid Integration:** Inside `pvault audit`, neural predictions fuse cleanly with deterministic Wimley–White 3D membrane-slab geometry and confidence-gated (`>= 0.85`) orientation anchoring.
 
 ---
 
-## 3. Training Corpus, Homology Quarantine & Licensing
+## 3. Commercial-Clean Training Corpus, Homology Quarantine & Licensing
 
-- **Commercial-Clean Training Corpus:** `10,411` proteins (`6,155` `< 30%`-identity clusters) built exclusively from commercial-permissive sources (`CC-BY-4.0` non-rule Swiss-Prot plus deterministic 3D membrane-slab labeling over `CC0-1.0` PDB and `CC-BY-4.0` AlphaFold DB; no OPM or PDBTM data).
-- **Strict Homology Quarantine:** Enforces zero exact accession, sequence-hash, UniRef30/Swiss-Prot cluster, and local Smith–Waterman homology overlap ($\ge 30\%$ identity over $\ge 40\text{ aa}$ with $\ge 50\%$ shorter-chain coverage, or $\ge 30\%$ over the N-terminal $70\text{ aa}$ with $\ge 15\text{ aa}$ aligned, at $E \le 10^{-3}$) against both external blind benchmarks (`UniProt` signal peptides and all `16,147` `DeepTMHMM` benchmark proteins).
+- **100% Commercial-Permissive Experimental Training Corpus:** Constructed exclusively from commercial-permissive experimental sources (`CC-BY-4.0` curated Swiss-Prot `ECO:0000269`, `CC-BY-4.0` MemProtMD, `CC0-1.0` PDB, and `CC-BY-4.0` AlphaFold DB non-slab local geometry features). Contains **zero** OPM, **zero** PDBTM, **zero** TopDB, **zero** DeepTMHMM2 training labels, and **zero** synthetic AlphaFold DB membrane-slab pseudo-labels.
+- **Option A Strict Homology Quarantine (`blind20` + 7 Pinned Canaries):**
+  - Enforces deterministic 20% blind holdout (`blind20`) plus 7 pinned biological canaries (`Q9P2K2`, `Q8IWF2`, `Q8NG41`, `WP_280968789.1`, `P04179`, `P07203`, `P0A910`) excluded from training via exact accession, sequence-hash, UniRef30/Swiss-Prot cluster, and local Smith–Waterman homology quarantine ($\ge 30\%$ identity over $\ge 40\text{ aa}$ with $\ge 50\%$ shorter-chain coverage, or $\ge 30\%$ over the N-terminal $70\text{ aa}$ with $\ge 15\text{ aa}$ aligned, at $E \le 10^{-3}$).
 - **AI-Assisted Development Disclosure:** Much of the architectural iteration, quarantine auditing, implementation, and evaluation work was driven by AI-assisted and agentic engineering workflows under human direction; all training and inference code is deterministic and open for inspection in this repository.
 - **Licensing:**
   - `pvault` source code (`crates/`, `scripts/`): **`AGPL-3.0-or-later`** ([`LICENSE`](../LICENSE)).
-  - Official pre-trained `PVTOPO01` weights (`*.pvtopo`): **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](../LICENSE-MODEL.md)). Commercial dual licensing is available via **[support@rexceltech.com](mailto:support@rexceltech.com)**.
+  - Official pre-trained **`PVTOPO04`** weights (`pvtopo04_*.pvtopo`): **`CC-BY-4.0`** (commercial-permissive, attribution required; see [`LICENSE-MODEL.md`](../LICENSE-MODEL.md)).
 
 ---
 
-## 4. Blind Benchmark Performance (`pvtopo01_v3_a1_5fold.pvtopo`)
+## 4. Strict `blind20` External Benchmark Performance (`pvtopo04_5fold.pvtopo`)
 
-### 4.1 Signal Peptide & Transit Peptide Benchmark (`UniProt`, `n = 3,465` + `294` Human `mTP`)
+Evaluated strictly on the `<30%`-ID quarantined deterministic 20% external holdout (`blind20`: `n = 695` deduplicated `UniProtKB/Swiss-Prot ECO:0000269` signal/TM/soluble chains + `708` `mTP`/`cTP` chains, and `n = 3,233` `DeepTMHMM` chains including `46` $\beta$-barrel OMPs).
+
+### 4.1 Signal Peptide & Transit Peptide Benchmark (`UniProt` `blind20` Quarantined Holdout)
 
 | Metric | 1D-Only *(Tax=Unknown)* | `1D+MSA` | **`1D+MSA+3D`** | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **`Sec/SPI` MCC / F1** | `0.9281` / `0.9440` | `0.9655` / `0.9734` | **`0.9771` / `0.9823`** | Precision `0.9836`, Recall `0.9811` |
-| **All Signal Peptide MCC (`SPI+SPII+Tat`)** | `0.9505` | `0.9692` | **`0.9798`** | — |
-| **Cleavage Site Exact ($\pm 0$ aa) / $\pm 2$ aa** | `0.6537` / `0.8111` | `0.7204` / `0.8753` | **`0.7204` / `0.8804`** | `+15.12 pp` $\pm 2$ aa cleavage over 1D HMM |
-| **SP vs. TM1 Confusion FPR (`n = 228`, ↓)** | `0.0746` | `0.0439` | **`0.0395`** (`9/228`) | `0.0000` in 3D hybrid |
-| **`mTP` as SP FPR / `mTP` Recall (`n = 294`)** | `0.0306` / `0.2143` | `0.0170` / `0.4320` | **`0.0170`** (`5/294`) / `0.4592` | Cytosolic Walker-A FPR `0.0056` (`1/177`) |
-| **Missing N-Term-30 3D Guard (`n = 2,400`)** | — | — | **`ΔFPR = +0.0029`** | Resilient to N-terminally truncated PDBs |
-| **Calibration (`ECE₁₀` / Brier, `n = 3,453`)** | `0.0175` / `0.0195` | `0.0096` / `0.0125` | **`0.0062` / `0.0084`** | Measured live on blind `Sec/SPI` posteriors |
+| **`Sec/SPI` MCC / F1** | `0.9836` / `0.9873` | `0.9713` / `0.9778` | **`0.9754` / `0.9809`** | `pvtopo04_blind20_5fold_*` (`n=695`, `0/42` Walker-A FP) |
+| **Cleavage Site Exact ($\pm 0$ aa) / $\pm 2$ aa** | `69.8%` / `86.2%` | **`76.1%` / `86.2%`** | `73.6%` / `84.9%` | `±1 aa`: `73.6%` / `79.9%` / `79.9%` |
+| **WT SPase-I `(-3,-1)` False-Block Rate (↓)** | `6.41%` | `9.80%` | `11.84%` | `7.51%` on full `n=3,465` cohort |
+| **`mTP` MCC / F1 (`ECO:0000269`, clean neg)** | `0.8345` / `0.8440` | **`0.8641` / `0.8704`** | `0.8463` / `0.8571` | `mTP` recall `78.0%` / `79.7%` / `81.4%` (`n=708`) |
+| **Non-Plant `cTP` FPR (↓)** | `0.93%` (`7/754`) | **`0.00%` (`0/754`)** | **`0.00%` (`0/754`)** | `0/3,759` (`0.00%`) across full corpus |
+| **Calibration (`ECE₁₀` / Brier)** | `0.0172` / `0.0090` | `0.0101` / `0.0081` | **`0.0110` / `0.0075`** | Adversarial N-term-30 3D guard `ΔFPR = 0.0000` |
 
-### 4.2 Transmembrane & $\beta$-Barrel Benchmark (`DeepTMHMM`, `n = 16,147`: `1,862` $\alpha$-TM, `221` $\beta$-OMP, `2,604` SP, `11,460` Globular)
+### 4.2 Transmembrane & $\beta$-Barrel Benchmark (`DeepTMHMM` `blind20` Quarantined Holdout)
 
-| Metric | 1D-Only | `1D+MSA` | **`1D+MSA+3D` (Standalone)** | **Neural + 3D Slab Hybrid (`n = 16,147`)** |
+| Metric | 1D-Only | `1D+MSA` | **`1D+MSA+3D` (Standalone)** | **Neural + 3D Slab Hybrid** |
 | :--- | :---: | :---: | :---: | :---: |
-| **$\alpha$-TM MCC / F1** | `0.8830` / `0.8929` | `0.9016` / `0.9119` | **`0.9182` / `0.9265`** | `0.8454` / `0.8531` (`0.8469` on 3D subset) |
-| **$\alpha$-TM Segment Overlap F1** | **`0.8127`** | **`0.8746`** | **`0.9110`** | `0.8849` (`0.8957` on 3D subset) |
-| **$\beta$-Barrel OMP MCC** | `0.6248` (`0.00%` FPR) | **`0.8546`** (`0.00%` FPR) | **`0.8704`** (**`0.00%` FPR**, `0/15,926`) | `0.8548` (`0.8612` 3D, strand F1 `0.8950` / `0.9042`) |
-| **Topology Orientation Acc (Strict / Loop-Cond)** | `0.7433` / `0.8279` | `0.7758` / `0.8652` | **`0.7889` / `0.8815`** | `0.7889` (`0.8004` / `0.8972` on 3D subset) |
-| **Soluble Globular $\alpha$-TM FPR (↓)** | `0.0040` | `0.0064` | **`0.0041`** | **`0.0019`** |
-| **SP vs. TM1 Confusion FPR (↓)** | `0.0081` | `0.0165` | **`0.0050`** | **`0.0000`** (`0/2,604`) |
-| **Calibration (`ECE₁₀` / Brier, `n = 15,926`)** | `0.0170` / `0.0219` | `0.0223` / `0.0194` | **`0.0108` / `0.0122`** | Abstained on discrete 3D hybrid overrides |
-
-*Key v2 → v3 upgrade:* Enforcing semi-Markov `D_min = 10 aa` TM helix duration and strict Smith–Waterman homology quarantine delivered major $\alpha$-TM boundary improvements across every modality (`1D-only` segment F1 `0.5788 → 0.8127`, `1D+MSA` `0.7319 → 0.8746`, `1D+MSA+3D` `0.8442 → 0.9110`), eliminated all $\beta$-OMP false positives (`0 / 15,926`), and drove 3D-hybrid SP vs. TM1 confusion to `0.0000` (`0 / 2,604`).
-
-### 4.3 Pooled 5-Fold Cross-Validation Summary (`N = 10,411` Homology-Quarantined Proteins)
-Pooled 5-fold Macro MCC: `1D-only = 0.8158`, `1D+3D = 0.8620`, `1D+MSA = 0.8713`, `1D+MSA+3D = 0.8706` (`0` illegal CRF transitions, `0` sub-`10 aa` TM fragments).
+| **$\alpha$-TM MCC / F1** | `0.9019` / `0.9134` | `0.9071` / `0.9180` | `0.9028` / `0.9141` | **`0.9138` / `0.9239`** (`0.9188` 3D-matched) |
+| **$\alpha$-TM Segment Overlap F1** | `0.9133` | `0.9275` | `0.9254` | **`0.9399`** (`0.9517` 3D-matched) |
+| **$\beta$-Barrel OMP MCC / FPR** | `0.8719` / `0.06%` | `0.8956` / `0.00%` | **`0.9078` / `0.00%`** | `0.8844` / `0.06%` (`82.6%` recall) |
+| **Topology Orientation Acc (Strict / Loop-Cond)** | `82.1%` / `88.7%` | `82.7%` / `89.3%` | `84.7%` / `91.5%` | **`85.9%` / `92.8%`** (3D-matched) |
+| **Soluble Globular $\alpha$-TM FPR (↓)** | `1.24%` | `1.28%` | `1.56%` | `1.31%` (`0.58%` SP-vs-TM1 FPR) |
 
 ---
 
 ## 5. Usage
 
 ```bash
-# Download official PVTOPO01 v3 weights (CC-BY-NC-4.0) and verify SHA-256
+# Download official PVTOPO04 weights (CC-BY-4.0) and verify SHA-256
 mkdir -p models
-curl -fL -o models/pvtopo01_v3_a1_5fold.pvtopo \
-  https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo01_v3_a1_5fold.pvtopo
-echo "8d0505eef94d75dbca5750166de18a4b6a0a3d4b7583b0ea979db7e69ef50965  models/pvtopo01_v3_a1_5fold.pvtopo" | sha256sum -c -
+curl -fL -o models/pvtopo04_5fold.pvtopo \
+  https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo04_5fold.pvtopo
+echo "ebf3388ca248c4ab2d75350327c0710302543dd843a25e6b6aecf56d4c7ad72c  models/pvtopo04_5fold.pvtopo" | sha256sum -c -
 
-# Run a construct audit with both pvault-VEP and PVTOPO01 v3
+# Run a construct audit with both pvault-VEP and PVTOPO04
 pvault audit \
   --vault sprot2503.pvault \
   --p3d structures.p3d \
   --vep-model models/pvvep08_v82_poe_c2_fold1.pvvep \
-  --topo-model models/pvtopo01_v3_a1_5fold.pvtopo \
+  --topo-model models/pvtopo04_5fold.pvtopo \
   --parent P04637 \
   --mutations R175H
 ```

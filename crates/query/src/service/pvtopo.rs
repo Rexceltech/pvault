@@ -24,9 +24,9 @@ use pvault_core::biophysics::pvtopo::types::{
     PVTOPO_N_TERM_INTACT_WINDOW_AA, is_projected_msa_self_copy,
 };
 use pvault_core::biophysics::pvtopo::{
-    CoarseTaxonomy, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_CRF_STATES,
-    PVTOPO_STRUCT_3D_CHANNELS, PvTopoArchId, PvTopoError, PvTopoWeightsProof, PvTopoWeightsView,
-    validate_pvtopo_bytes,
+    CoarseTaxonomy, LineageTax6, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS,
+    PVTOPO_NUM_LATENT_CRF_STATES, PVTOPO_STRUCT_3D_CHANNELS, PvTopoError, PvTopoWeightsProof,
+    PvTopoWeightsView, validate_pvtopo_bytes,
 };
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::{EValueThreshold, HomologSearchPassMode};
@@ -46,9 +46,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Canonical production `PVTOPO01 v3` (`RM-188`, `D_min = 10` semi-Markov CRF, Axis-5 `<30%`-ID
-/// quarantined) 5-fold ensemble filename (`8.46 MiB`).
-pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo01_v3_a1_5fold.pvtopo";
+/// Canonical production `PVTOPO04` (`RM-194`, `A1-V2`, 79-ch + 23-state Latent-CS semi-Markov
+/// `D_min = 15` CRF, commercial-clean `CC-BY-4.0`) 5-fold ensemble filename.
+pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo04_5fold.pvtopo";
 
 /// Environment variable overriding implicit `.pvtopo` model auto-discovery.
 pub const PVAULT_TOPO_MODEL_ENV: &str = "PVAULT_TOPO_MODEL";
@@ -377,19 +377,16 @@ impl MappedPvTopoModel {
     #[must_use]
     pub fn descriptor(&self) -> TopoModelDescriptor {
         let cfg = self.proof.config();
-        let arch = match cfg.arch_id {
-            PvTopoArchId::A1 => "A1",
-        };
         TopoModelDescriptor {
             filename: self.filename.clone(),
             file_bytes: self.file_bytes,
-            format: "PVTOPO01".to_owned(),
+            format: "PVTOPO04".to_owned(),
             version: cfg.format_version,
-            arch: arch.to_owned(),
+            arch: cfg.arch_id.as_str().to_owned(),
             input_dim: u16::try_from(cfg.input_dim).unwrap_or(u16::MAX),
             channels: u16::try_from(cfg.channels).unwrap_or(u16::MAX),
             num_members: u8::try_from(cfg.num_members).unwrap_or(u8::MAX),
-            num_states: u8::try_from(PVTOPO_NUM_CRF_STATES).unwrap_or(u8::MAX),
+            num_states: u8::try_from(PVTOPO_NUM_LATENT_CRF_STATES).unwrap_or(u8::MAX),
         }
     }
 }
@@ -402,9 +399,9 @@ fn read_env_topo_model() -> Option<PathBuf> {
 
 /// Builds the canonical deduplicated implicit `.pvtopo` probe path list for one or more base
 /// directories (`INV-VEP-TOPO-FAIL-CLOSED-1`):
-/// 1. `<dir>/models/pvtopo01_v3_a1_5fold.pvtopo`
-/// 2. `<dir>/topo-train-runs/v3-stage3/pvtopo01_v3_a1_5fold.pvtopo`
-/// 3. `<dir>/pvtopo01_v3_a1_5fold.pvtopo`
+/// 1. `<dir>/models/pvtopo04_5fold.pvtopo`
+/// 2. `<dir>/topo-train-runs/v4-phase-d-5fold/pvtopo04_5fold.pvtopo`
+/// 3. `<dir>/pvtopo04_5fold.pvtopo`
 #[must_use]
 pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(base_dirs.len() * 3);
@@ -417,7 +414,7 @@ pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(dir.join("models").join(CANONICAL_TOPO_MODEL_FILENAME));
         push_unique(
             dir.join("topo-train-runs")
-                .join("v3-stage3")
+                .join("v4-phase-d-5fold")
                 .join(CANONICAL_TOPO_MODEL_FILENAME),
         );
         push_unique(dir.join(CANONICAL_TOPO_MODEL_FILENAME));
@@ -480,7 +477,7 @@ pub fn resolve_topo_bundle_with_env_and_probe_paths(
         .map(|p| p.display().to_string())
         .collect();
     anyhow::bail!(
-        "Required PVTOPO01 model '{CANONICAL_TOPO_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
+        "Required PVTOPO04 model '{CANONICAL_TOPO_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
          Provide --topo-model <PATH>, set {PVAULT_TOPO_MODEL_ENV}=<PATH>, stage '{CANONICAL_TOPO_MODEL_FILENAME}' into <vault_dir>/models/, \
          or pass --allow-no-topo ({PVAULT_ALLOW_NO_TOPO_ENV}=1) to fall back to 1D topology heuristics.",
         tried.join(", ")
@@ -629,20 +626,109 @@ pub struct PvTopoAfdb3dFeatures {
     pub mean_plddt: u8,
 }
 
-/// Maps an optional NCBI `TaxId` through `tax.pvtax` into `PVTOPO01`'s closed 4-value [`CoarseTaxonomy`].
+/// Primary & secondary eukaryotic plastid-bearing NCBI clade IDs (`EukPlastid`).
+const EUK_PLASTID_CLADE_IDS: [u32; 7] = [
+    33_090, // Viridiplantae
+    2_763,  // Rhodophyta
+    38_254, // Glaucocystophyceae
+    33_634, // Stramenopiles
+    3_027,  // Cryptophyceae
+    2_830,  // Haptophyta
+    2_864,  // Dinophyceae
+];
+
+/// Terrabacteria monoderm / Gram-positive NCBI phylum IDs (`BacGramPos`).
+const BAC_GRAM_POS_CLADE_IDS: [u32; 3] = [
+    1_239,   // Bacillota (Firmicutes)
+    201_174, // Actinomycetota (Actinobacteria)
+    544_448, // Mycoplasmatota (Tenericutes)
+];
+
+const MAX_TAX_PARENT_CLIMB_HOPS: usize = 64;
+
+fn tax_has_ancestor_in(tax_view: &TaxPvtaxView, start_tid: TaxId, targets: &[u32]) -> bool {
+    let Some(node) = tax_view.resolve_tax_id(start_tid) else {
+        return false;
+    };
+    let rank = node.euler.start.get();
+    for &cid in targets {
+        if let Some(tid) = TaxId::new(cid)
+            && let Some(iv) = tax_view.euler_interval(tid)
+            && iv.start.get() <= rank
+            && rank <= iv.end.get()
+        {
+            return true;
+        }
+    }
+    let mut cur = Some(start_tid);
+    for _ in 0..MAX_TAX_PARENT_CLIMB_HOPS {
+        let Some(tid) = cur else {
+            break;
+        };
+        if targets.contains(&tid.get()) {
+            return true;
+        }
+        cur = tax_view.resolve_tax_id(tid).and_then(|n| n.parent_tax_id);
+    }
+    false
+}
+
+/// Maps an optional NCBI `TaxId` through `tax.pvtax` into `PVTOPO04`'s closed 6-bucket biological
+/// lineage [`LineageTax6`] (`INV-TOPO-V4-LUPI-TAX6-6`), matching `pvault-topo-train` 1:1.
+#[must_use]
+pub fn resolve_pvtopo_lineage_tax6(
+    tax_view: Option<&TaxPvtaxView>,
+    tax_id: Option<TaxId>,
+) -> LineageTax6 {
+    let (Some(tv), Some(tid)) = (tax_view, tax_id) else {
+        return LineageTax6::Unknown;
+    };
+    let Some(node) = tv.resolve_tax_id(tid) else {
+        return LineageTax6::Unknown;
+    };
+    let mut coarse = CoarseTaxonomy::from_superkingdom_id(node.superkingdom_tax_id.map(TaxId::get));
+    if coarse == CoarseTaxonomy::Unknown {
+        let mut cur = Some(node.tax_id);
+        for _ in 0..MAX_TAX_PARENT_CLIMB_HOPS {
+            let Some(c_tid) = cur else {
+                break;
+            };
+            let direct = CoarseTaxonomy::from_superkingdom_id(Some(c_tid.get()));
+            if direct != CoarseTaxonomy::Unknown {
+                coarse = direct;
+                break;
+            }
+            cur = tv.resolve_tax_id(c_tid).and_then(|n| n.parent_tax_id);
+        }
+    }
+    match coarse {
+        CoarseTaxonomy::Euk => {
+            if tax_has_ancestor_in(tv, node.tax_id, &EUK_PLASTID_CLADE_IDS) {
+                LineageTax6::EukPlastid
+            } else {
+                LineageTax6::EukNonPlastid
+            }
+        }
+        CoarseTaxonomy::Bac => {
+            if tax_has_ancestor_in(tv, node.tax_id, &BAC_GRAM_POS_CLADE_IDS) {
+                LineageTax6::BacGramPos
+            } else {
+                LineageTax6::BacGramNeg
+            }
+        }
+        CoarseTaxonomy::Arc => LineageTax6::Arc,
+        CoarseTaxonomy::Unknown => LineageTax6::Unknown,
+    }
+}
+
+/// Maps an optional NCBI `TaxId` through `tax.pvtax` into [`CoarseTaxonomy`].
 #[inline]
 #[must_use]
 pub fn resolve_pvtopo_coarse_taxonomy(
     tax_view: Option<&TaxPvtaxView>,
     tax_id: Option<TaxId>,
 ) -> CoarseTaxonomy {
-    let (Some(tv), Some(tid)) = (tax_view, tax_id) else {
-        return CoarseTaxonomy::Unknown;
-    };
-    let Some(node) = tv.resolve_tax_id(tid) else {
-        return CoarseTaxonomy::Unknown;
-    };
-    CoarseTaxonomy::from_superkingdom_id(node.superkingdom_tax_id.map(TaxId::get))
+    resolve_pvtopo_lineage_tax6(tax_view, tax_id).coarse_taxonomy()
 }
 
 struct FlatMsaBuilder {
@@ -1296,13 +1382,13 @@ pub fn extract_pvtopo_afdb_3d_features<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_core::biophysics::pvtopo::build_synthetic_a1_pvtopo_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
 
     fn write_synthetic_pvtopo(path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dirs");
         }
-        let buf = build_synthetic_a1_pvtopo_buf(2, 16, 2, &[1, 2], [1.0; 4])
+        let buf = build_synthetic_pvtopo04_buf(2, 32, 2, &[1, 2], [1.0; 4])
             .expect("build synthetic pvtopo");
         std::fs::write(path, buf.as_bytes()).expect("write synthetic pvtopo");
     }
@@ -1366,9 +1452,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probes = canonical_topo_probe_paths(&[dir.path().to_path_buf()]);
         assert_eq!(probes.len(), 3);
-        assert!(probes[0].ends_with("models/pvtopo01_v3_a1_5fold.pvtopo"));
-        assert!(probes[1].ends_with("topo-train-runs/v3-stage3/pvtopo01_v3_a1_5fold.pvtopo"));
-        assert!(probes[2].ends_with("pvtopo01_v3_a1_5fold.pvtopo"));
+        assert!(probes[0].ends_with("models/pvtopo04_5fold.pvtopo"));
+        assert!(probes[1].ends_with("topo-train-runs/v4-phase-d-5fold/pvtopo04_5fold.pvtopo"));
+        assert!(probes[2].ends_with("pvtopo04_5fold.pvtopo"));
 
         let err = resolve_topo_bundle_with_env_and_probe_paths(
             None,
@@ -1401,10 +1487,10 @@ mod tests {
         assert_eq!(model.source_path(), probes[1].as_path());
         assert!(loaded.status.is_loaded());
         let desc = loaded.status.descriptor().expect("descriptor");
-        assert_eq!(desc.format, "PVTOPO01");
-        assert_eq!(desc.arch, "A1");
+        assert_eq!(desc.format, "PVTOPO04");
+        assert_eq!(desc.arch, "A1V2");
         assert_eq!(desc.num_members, 2);
-        assert_eq!(desc.num_states, 13);
+        assert_eq!(desc.num_states, 23);
 
         write_synthetic_pvtopo(&probes[0]);
         let loaded0 = resolve_topo_bundle_with_env_and_probe_paths(

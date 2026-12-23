@@ -189,11 +189,14 @@ class EnsembleOofReportDict(TypedDict):
     mean_macro_mcc_untouched_folds_1_to_4_gold_and_non_rule: float
     per_fold_4regime_mean_mcc_all: FoldMeanStdDict
     per_fold_4regime_mean_mcc_curated: FoldMeanStdDict
+    per_fold_4regime_mean_mcc_untouched_folds_1_to_4_all: FoldMeanStdDict
+    per_fold_4regime_mean_mcc_untouched_folds_1_to_4_curated: FoldMeanStdDict
     monotonicity_all: MonotonicityReportDict
     monotonicity_curated: MonotonicityReportDict
     monotonicity_gold_and_non_rule: MonotonicityReportDict
     monotonicity_untouched_folds_1_to_4_all: MonotonicityReportDict
     monotonicity_untouched_folds_1_to_4_curated: MonotonicityReportDict
+    monotonicity_untouched_folds_1_to_4_gold_and_non_rule: MonotonicityReportDict
     adversarial_nterm30_3d_guard: dict[str, PooledAdvGuardDict]
     diagnostic_no_slab_ch: StratifiedMetricsDict | None
     calibration: dict[str, CalibrationFitResultDict]
@@ -800,6 +803,15 @@ def _summarize_per_fold_variance(
         "oriented_topo_dom_acc": stats(
             [float(f["all"]["oriented_topo_dom"]["residue_accuracy"]) for f in per_fold_strat]
         ),
+        "cleavage_site_exact_match": stats(
+            [float(f["all"]["cleavage_site_exact_match"]) for f in per_fold_strat]
+        ),
+        "cleavage_site_pm1_match": stats(
+            [float(f["all"]["cleavage_site_pm1_match"]) for f in per_fold_strat]
+        ),
+        "wt_spase_i_false_block_rate": stats(
+            [float(f["all"]["wt_spase_i_false_block_rate"]) for f in per_fold_strat]
+        ),
         "globular_fpr": stats([float(f["all"]["globular_fpr"]) for f in per_fold_strat]),
     }
 
@@ -825,6 +837,7 @@ def _decode_adversarial_fold(
             feature_cfg=feature_cfg,
             adversarial_mask_nterm_3d_aa=mask_aa,
             active_grammar=model.crf.grammar,
+            min_tm_duration_aa=model.min_tm_duration_aa,
         )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
         paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
@@ -990,6 +1003,14 @@ def evaluate_5fold_oof(
             cal_corpus_ctx = TopoShardCorpus(cal_shards_dir, verify_sha256=verify_sha256)
             try:
                 _assert_disjoint_calibration_corpus(corpus, cal_corpus_ctx)
+                cal_dim, *_ = ref_feature_cfg.resolve_for_shard_channels(
+                    cal_corpus_ctx.struct3d_channels, format_version=cal_corpus_ctx.format_version
+                )
+                if cal_dim != ref_in_channels:
+                    raise ValueError(
+                        f"Calibration corpus FeatureConfig dim ({cal_dim}) mismatches checkpoint "
+                        f"in_channels ({ref_in_channels})"
+                    )
             except Exception:
                 cal_corpus_ctx.close()
                 raise
@@ -1172,6 +1193,9 @@ def evaluate_5fold_oof(
                 for f in range(NUM_CV_FOLDS)
             ]
 
+            fold_4reg_f1_4_all = fold_4reg_all[1:]
+            fold_4reg_f1_4_curated = fold_4reg_curated[1:]
+
             cal_mode: CalibrationMode = (
                 "heldout_k5_averaged_ensemble"
                 if cal_corpus_ctx is not None
@@ -1220,6 +1244,16 @@ def evaluate_5fold_oof(
                     "mean": float(np.mean(fold_4reg_curated)),
                     "std": float(np.std(fold_4reg_curated, ddof=0)),
                 },
+                "per_fold_4regime_mean_mcc_untouched_folds_1_to_4_all": {
+                    "values": fold_4reg_f1_4_all,
+                    "mean": float(np.mean(fold_4reg_f1_4_all)),
+                    "std": float(np.std(fold_4reg_f1_4_all, ddof=0)),
+                },
+                "per_fold_4regime_mean_mcc_untouched_folds_1_to_4_curated": {
+                    "values": fold_4reg_f1_4_curated,
+                    "mean": float(np.mean(fold_4reg_f1_4_curated)),
+                    "std": float(np.std(fold_4reg_f1_4_curated, ddof=0)),
+                },
                 "monotonicity_all": _check_monotonicity(pooled_regimes, "all"),
                 "monotonicity_curated": _check_monotonicity(pooled_regimes, "swissprot_curated"),
                 "monotonicity_gold_and_non_rule": _check_monotonicity(
@@ -1230,6 +1264,9 @@ def evaluate_5fold_oof(
                 ),
                 "monotonicity_untouched_folds_1_to_4_curated": _check_monotonicity(
                     untouched_regimes, "swissprot_curated"
+                ),
+                "monotonicity_untouched_folds_1_to_4_gold_and_non_rule": _check_monotonicity(
+                    untouched_regimes, "gold_and_non_rule"
                 ),
                 "adversarial_nterm30_3d_guard": adv_guard,
                 "diagnostic_no_slab_ch": diagnostic_no_slab_ch,

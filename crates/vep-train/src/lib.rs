@@ -526,6 +526,7 @@ fn extract_one_candidate(
             coarse_tax: cand.coarse_tax,
             msa_profile_f32: &msa.pvtopo_msa_profile_f32,
             has_msa_col: &msa.has_msa_col,
+            msa_n_eff: crate::types::f16_bits_to_f32(msa.n_eff_tier_f16[0]).max(1.0),
             pvtopo_weights,
         },
         format,

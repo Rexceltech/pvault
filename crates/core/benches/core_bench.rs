@@ -1390,17 +1390,17 @@ fn bench_pv3dcof2(c: &mut Criterion) {
 
 fn bench_pvtopo_a1(c: &mut Criterion) {
     use pvault_core::biophysics::pvtopo::{
-        CoarseTaxonomy, PVTOPO_MSA_CHANNELS, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput,
-        PvTopoMsaInput, PvTopoScratch, build_synthetic_a1_pvtopo_buf, infer_pvtopo,
+        LineageTax6, PVTOPO_MSA_CHANNELS, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput,
+        PvTopoMsaInput, PvTopoScratch, build_synthetic_pvtopo04_buf, infer_pvtopo,
     };
 
     let mut group = c.benchmark_group("pvtopo_a1");
     let dilations = [1u16, 2, 4, 8, 16, 32];
     let temps = [0.9728_f32, 0.9528, 0.8674, 0.8638];
-    let buf_k1 = build_synthetic_a1_pvtopo_buf(1, 128, 6, &dilations, temps)
-        .expect("build synthetic K=1 PVTOPO01");
-    let buf_k5 = build_synthetic_a1_pvtopo_buf(5, 128, 6, &dilations, temps)
-        .expect("build synthetic K=5 PVTOPO01");
+    let buf_k1 = build_synthetic_pvtopo04_buf(1, 128, 6, &dilations, temps)
+        .expect("build synthetic K=1 PVTOPO04");
+    let buf_k5 = build_synthetic_pvtopo04_buf(5, 128, 6, &dilations, temps)
+        .expect("build synthetic K=5 PVTOPO04");
     let view_k1 = buf_k1.as_view().expect("view K=1");
     let view_k5 = buf_k5.as_view().expect("view K=5");
 
@@ -1413,12 +1413,13 @@ fn bench_pvtopo_a1(c: &mut Criterion) {
         .with_msa(PvTopoMsaInput {
             profile_f32: &msa400,
             has_msa_col: &has_msa400,
+            n_eff: 64.0,
         })
         .with_struct_3d(PvTopo3dInput {
             features_f32: &s3d400,
             has_3d_col: &has_3d400,
         })
-        .with_coarse_tax(CoarseTaxonomy::Euk);
+        .with_lineage_tax6(LineageTax6::EukNonPlastid);
 
     group.throughput(Throughput::Elements(400));
     group.bench_function("pvtopo_a1_400aa_1member", |b| {
@@ -1448,12 +1449,13 @@ fn bench_pvtopo_a1(c: &mut Criterion) {
         .with_msa(PvTopoMsaInput {
             profile_f32: &msa4000,
             has_msa_col: &has_msa4000,
+            n_eff: 64.0,
         })
         .with_struct_3d(PvTopo3dInput {
             features_f32: &s3d4000,
             has_3d_col: &has_3d4000,
         })
-        .with_coarse_tax(CoarseTaxonomy::Euk);
+        .with_lineage_tax6(LineageTax6::EukNonPlastid);
 
     group.throughput(Throughput::Elements(4_000));
     group.bench_function("pvtopo_a1_4000aa_1member", |b| {
