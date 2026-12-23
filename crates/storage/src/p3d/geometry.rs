@@ -233,8 +233,30 @@ fn measure_requested_contact_pairs(
         let ca_rounded = (ca_dist * 1000.0).round() / 1000.0;
         let cb_rounded = (cb_dist * 1000.0).round() / 1000.0;
 
-        let r1_aa = char::from(input.seq_residues[r1_0].to_ascii_upper());
-        let r2_aa = char::from(input.seq_residues[r2_0].to_ascii_upper());
+        let r1_res = input.seq_residues[r1_0];
+        let r2_res = input.seq_residues[r2_0];
+        let r1_aa = char::from(r1_res.to_ascii_upper());
+        let r2_aa = char::from(r2_res.to_ascii_upper());
+        let disulfide_dse = if r1_res == Residue::C && r2_res == Residue::C {
+            pvault_3d::compute_disulfide_strain_energy(
+                pvault_3d::CysFrameResidueRef {
+                    residue: r1_res,
+                    backbone: a1,
+                    frame: state0,
+                    chain_len: seq_len,
+                    idx: r1_0,
+                },
+                pvault_3d::CysFrameResidueRef {
+                    residue: r2_res,
+                    backbone: a2,
+                    frame: state0,
+                    chain_len: seq_len,
+                    idx: r2_0,
+                },
+            )
+        } else {
+            None
+        };
 
         pair_distances.push(ResidueContactMeasurementDto {
             r1: pair.r1,
@@ -248,6 +270,11 @@ fn measure_requested_contact_pairs(
             ca_ca_angstroms: ca_rounded,
             cb_cb_angstroms: cb_rounded,
             contact_8a: cb_dist <= 8.0,
+            partner_chain: None,
+            min_heavy_atom_dist_a: None,
+            self_atom: None,
+            partner_atom: None,
+            disulfide_dse,
         });
     }
     Ok(pair_distances)
@@ -464,6 +491,14 @@ pub fn evaluate_3d_geometry_report_rebased(
         .map(|c| c.as_str().to_owned())
         .collect();
 
+    let unresolved_spans = pvault_3d::derive_unresolved_polymer_spans(
+        input.origin_0based,
+        seq_len,
+        canon_gap_runs.as_ref(),
+        input.ref_segments,
+        input.ref_segment_target,
+    );
+
     Ok(Geometry3dReportDto {
         seq_id: input.seq_id,
         accession: input.accession,
@@ -481,6 +516,13 @@ pub fn evaluate_3d_geometry_report_rebased(
         constellation_matches: Vec::new(),
         constellation_alternatives: Vec::new(),
         polymer_gap_runs: canon_gap_runs.into_owned(),
+        unresolved_spans,
+        partner_accession: None,
+        interface_cutoff_a: None,
+        interchain_contacts: Vec::new(),
+        total_interchain_contacts: None,
+        interchain_contacts_truncated: false,
+        interchain_contacts_artifact_uri: None,
     })
 }
 

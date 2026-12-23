@@ -10,7 +10,7 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     CrossClusterInspectOptions, CrossClusterQueryContext, Geometry3dQuery,
-    Measure3dGeometryReportWireDto, ResidueContactQuery,
+    Measure3dGeometryReportWireDto, PartnerGeometrySpec, ResidueContactQuery,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -364,8 +364,12 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 5: `pvault_measure_3d_geometry`
     /// Uses local anchored `NeRF` segment reconstruction via `VaultService::measure_3d_geometry`
     /// or `measure_3d_by_accession`, returning Kabsch TM-score, superposition-free Cα lDDT,
-    /// residue contact distances, and optional single-structure 3D constellation verification.
-    pub(crate) fn tool_measure_3d_geometry(&self, args: &Value) -> anyhow::Result<Value> {
+    /// residue contact distances, optional single-structure 3D constellation verification, and
+    /// optional inter-chain all-heavy-atom contacts (with `> 64` / `< 16 KiB` `pvault://artifact/r_*` spill).
+    pub(crate) fn tool_measure_3d_geometry(&mut self, args: &Value) -> anyhow::Result<Value> {
+        const MAX_INLINE_MCP_INTERCHAIN_CONTACTS: usize = 64;
+        const INLINE_SPILL_TRIGGER_BYTES: usize = crate::MAX_MCP_RESPONSE_BYTES - 1_536;
+
         let params: Measure3dGeometryParams =
             deserialize_mcp_params("pvault_measure_3d_geometry", args)?;
         let target = params.resolve_target()?;
@@ -379,6 +383,7 @@ impl<S: VaultStorage> McpServer<S> {
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
+        let parsed_partner = PartnerGeometrySpec::parse(params.partner.as_deref(), None)?;
         let dto = match target {
             pvault_query::service::Measure3dTarget::BySeqId(seq_id) => {
                 let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
@@ -390,12 +395,18 @@ impl<S: VaultStorage> McpServer<S> {
                 let svc = self.service_for_vault(params.vault.as_deref())?;
                 let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
                 query.constellation = parsed_constellation;
+                query.partner = parsed_partner;
                 svc.measure_3d_geometry(&query)?
             }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc)
                 if pvault_query::service::looks_like_staged_structure_handle(acc) =>
             {
-                self.measure_staged_3d_geometry(acc, &contact_pairs, parsed_constellation.as_ref())?
+                self.measure_staged_3d_geometry(
+                    acc,
+                    &contact_pairs,
+                    parsed_constellation.as_ref(),
+                    parsed_partner.as_ref(),
+                )?
             }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
                 let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
@@ -404,6 +415,7 @@ impl<S: VaultStorage> McpServer<S> {
                     acc,
                     &contact_pairs,
                     parsed_constellation.as_ref(),
+                    parsed_partner.as_ref(),
                 )?
             }
         };
@@ -411,6 +423,35 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(ref mut sg) = wire.surface_geometry {
             sg.truncate_exposed_free_cysteines(2);
             sg.ambiguous_cryoem_disulfide_pairs.truncate(2);
+        }
+
+        if !wire.interchain_contacts.is_empty() {
+            let total = wire
+                .total_interchain_contacts
+                .unwrap_or(wire.interchain_contacts.len());
+            wire.total_interchain_contacts = Some(total);
+            let exceeds_count = wire.interchain_contacts.len() > MAX_INLINE_MCP_INTERCHAIN_CONTACTS;
+            let exceeds_bytes = !exceeds_count
+                && serde_json::to_vec(&wire).is_ok_and(|b| b.len() >= INLINE_SPILL_TRIGGER_BYTES);
+            if exceeds_count || exceeds_bytes {
+                let full_table_json = serde_json::to_string_pretty(&json!({
+                    "accession": wire.accession,
+                    "partner_accession": wire.partner_accession,
+                    "interface_cutoff_a": wire.interface_cutoff_a,
+                    "total_interchain_contacts": total,
+                    "interchain_contacts": wire.interchain_contacts,
+                }))?;
+                wire.interchain_contacts_artifact_uri = self.register_text_artifact(
+                    "interchain_contacts",
+                    "application/json",
+                    full_table_json,
+                );
+                if exceeds_count {
+                    wire.interchain_contacts
+                        .truncate(MAX_INLINE_MCP_INTERCHAIN_CONTACTS);
+                    wire.interchain_contacts_truncated = true;
+                }
+            }
         }
 
         Ok(serde_json::to_value(&wire)?)
@@ -421,6 +462,7 @@ impl<S: VaultStorage> McpServer<S> {
         raw_handle: &str,
         contact_pairs: &[ResidueContactQuery],
         parsed_constellation: Option<&pvault_query::service::ConstellationSpec>,
+        parsed_partner: Option<&PartnerGeometrySpec>,
     ) -> anyhow::Result<pvault_query::service::Geometry3dReportDto> {
         let parsed_ref = pvault_query::service::parse_staged_structure_ref(raw_handle)?;
         let effective_chain = pvault_query::service::merge_chain_selectors(None, parsed_ref.chain)?;
@@ -432,10 +474,13 @@ impl<S: VaultStorage> McpServer<S> {
         })?;
         let bundle = resolver.resolve_staged_structure(parsed_ref.handle)?;
         let chain = bundle.select_chain(effective_chain)?;
-        pvault_query::service::measure_staged_chain_geometry(
+        pvault_query::service::measure_staged_chain_geometry_with_partner(
+            Some(parsed_ref.handle),
+            &bundle,
             chain,
             contact_pairs,
             parsed_constellation,
+            parsed_partner,
         )
     }
 }
@@ -445,13 +490,15 @@ fn measure_3d_geometry_by_accession<S: VaultStorage>(
     acc: &str,
     contact_pairs: &[ResidueContactQuery],
     parsed_constellation: Option<&pvault_query::service::ConstellationSpec>,
+    parsed_partner: Option<&PartnerGeometrySpec>,
 ) -> anyhow::Result<pvault_query::service::Geometry3dReportDto> {
     let mut last_err = None;
     for cand_svc in pvault_query::service::order_services_for_accession(targets, acc) {
-        match cand_svc.measure_3d_by_accession_with_constellation(
+        match cand_svc.measure_3d_by_accession_with_options(
             acc,
             contact_pairs.to_vec(),
             parsed_constellation.cloned(),
+            parsed_partner.cloned(),
         ) {
             Ok(dto) => return Ok(dto),
             Err(e) => {

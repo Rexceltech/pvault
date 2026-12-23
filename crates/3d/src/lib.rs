@@ -8,6 +8,7 @@ pub mod dssp;
 pub mod export;
 pub mod hse;
 pub mod indel_3d;
+pub mod interchain_contacts;
 pub mod math;
 pub mod membrane_slab;
 pub mod metrics;
@@ -93,6 +94,16 @@ pub use crate::hse::{
 pub use crate::indel_3d::{
     BaseIndel3dAtomGeom, Indel3dProfileInput, build_base_indel_3d_geom, build_indel_3d_atom_sites,
     compute_struct3d_site_info_unit, finalize_indel_3d_atom_sites,
+};
+pub use crate::interchain_contacts::{
+    CysDisulfideAtoms, CysFrameResidueRef, DEFAULT_INTERCHAIN_HEAVY_ATOM_CUTOFF_A,
+    DISULFIDE_DSE_MAX_SG_DIST_A, DISULFIDE_DSE_MIN_SG_DIST_A, DisulfideStrainEnergyDto,
+    HeavyAtomChainView, InterchainHeavyAtomContactDto, InterfaceCutoffA,
+    MAX_INTERCHAIN_HEAVY_ATOM_CUTOFF_A, MAX_TWO_RESIDUE_CA_REACH_A,
+    MIN_INTERCHAIN_HEAVY_ATOM_CUTOFF_A, ResiduePairHeavyAtomMeasurement, UnresolvedPolymerSpanDto,
+    build_canonical_pos1_map, compute_disulfide_strain_energy,
+    compute_disulfide_strain_energy_from_atoms, derive_unresolved_polymer_spans, max_ca_reach_a,
+    measure_residue_pair_heavy_atoms, scan_interchain_heavy_atom_contacts,
 };
 pub use crate::membrane_slab::{
     MEMBRANE_INTERFACE_FLANK_RESIDUES, MEMBRANE_SLAB_INTERFACE_PAD_A, MembraneResidueLabel,

@@ -42,6 +42,8 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "top_tax_ids",
     "sample_members",
     "pair_distances",
+    "interchain_contacts",
+    "unresolved_spans",
     "polymer_gap_runs",
     "candidates",
     "functional_locks",
@@ -348,6 +350,26 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
                     .map_or(0, Vec::len);
                 obj.insert("polymer_gap_run_count".to_owned(), json!(n));
             }
+            if key == "unresolved_spans" && !obj.contains_key("unresolved_span_count") {
+                let n = obj
+                    .get("unresolved_spans")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                obj.insert("unresolved_span_count".to_owned(), json!(n));
+            }
+            if key == "interchain_contacts" {
+                if !obj.contains_key("total_interchain_contacts") {
+                    let n = obj
+                        .get("interchain_contacts")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    obj.insert("total_interchain_contacts".to_owned(), json!(n));
+                }
+                obj.insert(
+                    "interchain_contacts_truncated".to_owned(),
+                    Value::Bool(true),
+                );
+            }
             let arr = obj.get_mut(key).and_then(Value::as_array_mut)?;
             arr.pop();
             Some((key, arr.len()))
@@ -472,6 +494,53 @@ mod tests {
             .expect("retained gap runs array")
             .len();
         assert!(retained > 0 && retained < 520);
+    }
+
+    #[test]
+    fn stage_b2_trims_fragmented_unresolved_spans_and_preserves_artifact_uri() {
+        let gap_runs: Vec<Value> = (1..=450u16)
+            .map(|k| json!({ "atom_idx": k * 2, "missing_residues": 3 }))
+            .collect();
+        let unresolved: Vec<Value> = (1..=450u16)
+            .map(|k| {
+                let s = k * 5;
+                json!({ "start_1based": s, "end_1based": s + 2, "missing_len": 3 })
+            })
+            .collect();
+        let payload = json!({
+            "seq_id": 42,
+            "accession": "1FRAG_A",
+            "seq_len": 900,
+            "partner_accession": "1FRAG_B",
+            "interface_cutoff_a": 4.5,
+            "total_interchain_contacts": 80,
+            "interchain_contacts_truncated": true,
+            "interchain_contacts_artifact_uri": "pvault://artifact/r_0001?offset=0&limit=12000",
+            "polymer_gap_runs": gap_runs,
+            "unresolved_spans": unresolved,
+        });
+        let fitted = fit_tool_call_response(json!(9), payload).expect("compaction succeeds");
+        assert!(
+            fitted.len() < MAX_MCP_RESPONSE_BYTES,
+            "fitted MCP frame {} bytes must be < {MAX_MCP_RESPONSE_BYTES}",
+            fitted.len()
+        );
+        let outer: Value = serde_json::from_str(&fitted).expect("valid JSON-RPC");
+        let inner_text = outer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("Stage B text envelope");
+        let inner: Value = serde_json::from_str(inner_text).expect("valid inner JSON");
+        assert_eq!(inner["polymer_gap_run_count"], json!(450));
+        assert_eq!(inner["unresolved_span_count"], json!(450));
+        assert_eq!(
+            inner["interchain_contacts_artifact_uri"],
+            json!("pvault://artifact/r_0001?offset=0&limit=12000")
+        );
+        assert_eq!(inner["total_interchain_contacts"], json!(80));
+        assert!(
+            inner.get("truncated_reason").is_none(),
+            "must NOT collapse into Stage C"
+        );
     }
 
     #[test]

@@ -330,16 +330,26 @@ pub(crate) fn cmd_measure_3d(
     let parsed_constellation = raw_constellation
         .map(pvault_3d::ConstellationSpec::parse)
         .transpose()?;
+    let parsed_partner = pvault_query::service::PartnerGeometrySpec::parse(
+        args.partner.as_deref(),
+        args.interface_cutoff_a,
+    )?;
     let report = if let Some(raw_id) = args.target.seq_id {
         let seq_id = pvault_core::types::SeqId::new(raw_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
         let mut query = Geometry3dQuery::new(seq_id, pairs);
         query.constellation = parsed_constellation;
+        query.partner = parsed_partner;
         service.measure_3d_geometry(&query)?
     } else if let Some(ref acc) = args.target.accession
         && !acc.trim().is_empty()
     {
-        service.measure_3d_by_accession_with_constellation(acc, pairs, parsed_constellation)?
+        service.measure_3d_by_accession_with_options(
+            acc,
+            pairs,
+            parsed_constellation,
+            parsed_partner,
+        )?
     } else {
         anyhow::bail!(
             "Provide --seq-id or --accession (for vault-wide 3D constellation screening use `pvault query \"FROM ... WHERE triad = '...'\"`)"
@@ -373,19 +383,7 @@ pub(crate) fn cmd_measure_3d(
             cmp.global_lddt
         );
     }
-    for p in &report.pair_distances {
-        println!(
-            "  Pair ({}{}, {}{}): Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={} [anchors={:?}]",
-            p.r1_aa,
-            p.r1,
-            p.r2_aa,
-            p.r2,
-            p.ca_ca_angstroms,
-            p.cb_cb_angstroms,
-            p.contact_8a,
-            p.anchor_blocks_decoded
-        );
-    }
+    print_measure_3d_pairs_and_interchain(&report);
     if let Some(matched) = report.constellation_matched {
         println!(
             "  Constellation Match: matched={matched} primary_edges={} alternatives={}",
@@ -414,6 +412,79 @@ pub(crate) fn cmd_measure_3d(
         }
     }
     Ok(())
+}
+
+fn print_measure_3d_pairs_and_interchain(report: &pvault_query::service::Geometry3dReportDto) {
+    for p in &report.pair_distances {
+        let partner_tag = p
+            .partner_chain
+            .as_deref()
+            .map_or_else(String::new, |ch| format!(" [partner={ch}]"));
+        let heavy_tag = match (
+            p.min_heavy_atom_dist_a,
+            p.self_atom.as_deref(),
+            p.partner_atom.as_deref(),
+        ) {
+            (Some(d), Some(sa), Some(pa)) => format!(", min_heavy={d:.3} A ({sa}-{pa})"),
+            _ => String::new(),
+        };
+        let dse_tag = p.disulfide_dse.map_or_else(String::new, |d| {
+            format!(
+                ", disulfide_dse={:.2} kJ/mol (SG-SG={:.3} A, chi=[{:.1},{:.1},{:.1},{:.1},{:.1}])",
+                d.dse_kj_mol, d.sg_sg_dist_a, d.chi1_i, d.chi2_i, d.chi3, d.chi2_j, d.chi1_j
+            )
+        });
+        println!(
+            "  Pair ({}{}, {}{}){partner_tag}: Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={}{heavy_tag}{dse_tag} [anchors={:?}]",
+            p.r1_aa,
+            p.r1,
+            p.r2_aa,
+            p.r2,
+            p.ca_ca_angstroms,
+            p.cb_cb_angstroms,
+            p.contact_8a,
+            p.anchor_blocks_decoded
+        );
+    }
+    if !report.unresolved_spans.is_empty() {
+        let spans_txt: Vec<String> = report
+            .unresolved_spans
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}..{} ({} aa)",
+                    s.start_1based, s.end_1based, s.missing_len
+                )
+            })
+            .collect();
+        println!("  Unresolved Spans: {}", spans_txt.join(", "));
+    }
+    if let Some(ref partner_acc) = report.partner_accession {
+        let cutoff_a = report.interface_cutoff_a.unwrap_or(4.5);
+        let total = report
+            .total_interchain_contacts
+            .unwrap_or(report.interchain_contacts.len());
+        println!(
+            "  Inter-Chain Heavy-Atom Contacts (partner={partner_acc}, cutoff={cutoff_a:.2} A): total={total}"
+        );
+        for c in &report.interchain_contacts {
+            let cb_txt = c
+                .cb_dist_a
+                .map_or_else(|| "n/a".to_owned(), |d| format!("{d:.3} A"));
+            println!(
+                "    {}{}:{} <-> {}:{}{}:{} min_heavy={:.3} A (Ca={:.3} A, Cb={cb_txt})",
+                c.self_res,
+                c.r_self_1based,
+                c.self_atom,
+                c.partner_chain,
+                c.partner_res,
+                c.r_partner_1based,
+                c.partner_atom,
+                c.min_heavy_atom_dist_a,
+                c.ca_dist_a
+            );
+        }
+    }
 }
 
 pub(crate) fn cmd_colabfold(

@@ -2,10 +2,14 @@
 
 use super::super::VaultService;
 use super::super::dto::{
-    Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, ResidueContactQuery,
+    Geometry3dQuery, Geometry3dReportDto, MAX_CONTACT_PAIRS, PartnerGeometrySpec,
+    PartnerSelectorKind, ResidueContactQuery,
+};
+use super::interchain::{
+    SelfInterchainContext, attach_p3d_interchain_geometry, attach_staged_interchain_geometry,
 };
 use super::resolve::ChimericResolutionPolicy;
-use super::staged::StagedChainEntry;
+use super::staged::{StagedChainEntry, StagedStructureBundle};
 use crate::reader::conservation::VaultConservationExt;
 use pvault_3d::ConstellationEvalFrame;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
@@ -31,6 +35,18 @@ struct GeometryConstellationEvalCtx<'a> {
     ref_segments: &'a [pvault_core::types::RawRefSeqSegment],
     ref_segment_target: RefSegmentTarget<'a>,
     spec: &'a pvault_3d::ConstellationSpec,
+}
+
+#[derive(Copy, Clone)]
+struct QueryGeometryExtCtx<'a> {
+    query: &'a Geometry3dQuery,
+    accession: &'a str,
+    seq_residues: &'a [Residue],
+    active_residues: &'a [Residue],
+    resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+    origin_0based: u16,
+    ref_segments: &'a [pvault_core::types::RawRefSeqSegment],
+    ref_segment_target: RefSegmentTarget<'a>,
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -131,10 +147,15 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             ChimericResolutionPolicy::LinearSingleSegment
         };
+        let is_specific_partner = query
+            .partner
+            .as_ref()
+            .is_some_and(|p| matches!(p.selector_kind(), PartnerSelectorKind::SpecificChain(_)));
+        let self_coverage_pairs = Self::query_self_coverage_pairs(query, is_specific_partner);
         let resolved_3d = self.resolve_sequence_ensemble_3d_with_policy(
             query.seq_id,
             &seq_residues,
-            &query.contact_pairs,
+            &self_coverage_pairs,
             policy,
         )?;
         let accession = self
@@ -142,73 +163,150 @@ impl<S: VaultStorage> VaultService<S> {
             .metadata()
             .get_accession(query.seq_id)
             .unwrap_or_else(|_| format!("seq_{}", query.seq_id.get()));
-
         let active_residues: &[Residue] =
             if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
                 &resolved_3d.chain_residues
             } else {
                 &seq_residues
             };
-
         let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
         let ref_segments = self.resolve_active_chimera_ref_segments(
             &resolved_3d,
             preserve_chimera,
             active_residues.len(),
         );
-        let is_experimental = resolved_3d
-            .structure_source
-            .is_some_and(StructureSource::is_experimental);
-        let signal_peptide_override = self.resolve_signal_peptide_override_for_seq(
-            query.seq_id,
-            origin_0based,
-            ref_segments.is_empty(),
-            seq_residues.len(),
-            active_residues.len(),
-        );
-        let bare_acc = AccessionDomainQuery::parse(&accession).bare_accession;
-        let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(bare_acc);
-        let coordinate_frame = self.resolve_measure_3d_coordinate_frame(
-            &accession,
-            &resolved_3d,
-            ref_segments,
-            explicit_domain.is_some(),
+        let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(
+            AccessionDomainQuery::parse(&accession).bare_accession,
         );
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: query.seq_id.get(),
             accession: accession.clone(),
-            coordinate_frame,
+            coordinate_frame: self.resolve_measure_3d_coordinate_frame(
+                &accession,
+                &resolved_3d,
+                ref_segments,
+                explicit_domain.is_some(),
+            ),
             origin_0based,
             seq_residues: active_residues,
             ensemble: &resolved_3d.ensemble,
             precomputed_3di: resolved_3d.states_3di.as_deref(),
-            contact_pairs: &query.contact_pairs,
+            contact_pairs: if is_specific_partner {
+                &[]
+            } else {
+                &query.contact_pairs
+            },
             col_entropies: None,
             atom_to_centroid_col: None,
-            is_experimental,
+            is_experimental: resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental),
             termini: resolved_3d.termini,
-            signal_peptide_override,
+            signal_peptide_override: self.resolve_signal_peptide_override_for_seq(
+                query.seq_id,
+                origin_0based,
+                ref_segments.is_empty(),
+                seq_residues.len(),
+                active_residues.len(),
+            ),
             bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
             ref_segments,
             ref_segment_target,
         })?;
-        if let Some(ref spec) = query.constellation {
+        self.attach_query_optional_extensions(
+            QueryGeometryExtCtx {
+                query,
+                accession: &accession,
+                seq_residues: &seq_residues,
+                active_residues,
+                resolved_3d: &resolved_3d,
+                origin_0based,
+                ref_segments,
+                ref_segment_target,
+            },
+            &mut report,
+        )?;
+        Ok(report)
+    }
+
+    fn query_self_coverage_pairs(
+        query: &Geometry3dQuery,
+        is_specific_partner: bool,
+    ) -> Vec<ResidueContactQuery> {
+        if is_specific_partner {
+            query
+                .contact_pairs
+                .iter()
+                .map(|p| ResidueContactQuery::new(p.r1, p.r1))
+                .collect()
+        } else {
+            query.contact_pairs.clone()
+        }
+    }
+
+    fn attach_query_optional_extensions(
+        &self,
+        ctx: QueryGeometryExtCtx<'_>,
+        report: &mut Geometry3dReportDto,
+    ) -> anyhow::Result<()> {
+        if let Some(ref spec) = ctx.query.constellation {
             self.evaluate_constellation_on_geometry_report(
                 GeometryConstellationEvalCtx {
-                    seq_id: query.seq_id,
-                    seq_residues: &seq_residues,
-                    active_residues,
-                    state0: &resolved_3d.ensemble.state0,
-                    origin_0based,
-                    ref_segments,
-                    ref_segment_target,
+                    seq_id: ctx.query.seq_id,
+                    seq_residues: ctx.seq_residues,
+                    active_residues: ctx.active_residues,
+                    state0: &ctx.resolved_3d.ensemble.state0,
+                    origin_0based: ctx.origin_0based,
+                    ref_segments: ctx.ref_segments,
+                    ref_segment_target: ctx.ref_segment_target,
                     spec,
                 },
-                &mut report,
+                report,
             )?;
         }
-        Ok(report)
+        if let Some(ref partner_spec) = ctx.query.partner {
+            let self_cid = match ctx.resolved_3d.source {
+                EnsembleResolutionSource::LinkedStructureVault { chain_id } => Some(chain_id),
+                EnsembleResolutionSource::InlineStructure => None,
+            };
+            self.attach_query_partner_geometry(
+                &SelfInterchainContext {
+                    accession: ctx.accession,
+                    p3d_chain_id: self_cid,
+                    residues: ctx.active_residues,
+                    frame: &ctx.resolved_3d.ensemble.state0,
+                    origin_0based: ctx.origin_0based,
+                    ref_segments: ctx.ref_segments,
+                    ref_segment_target: ctx.ref_segment_target,
+                },
+                partner_spec,
+                &ctx.query.contact_pairs,
+                report,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn attach_query_partner_geometry(
+        &self,
+        self_ctx: &SelfInterchainContext<'_>,
+        partner_spec: &PartnerGeometrySpec,
+        contact_pairs: &[ResidueContactQuery],
+        report: &mut Geometry3dReportDto,
+    ) -> anyhow::Result<()> {
+        let join_idx = self.p3d_join_bitmaps();
+        attach_p3d_interchain_geometry(
+            self.structure_vault.as_deref(),
+            self_ctx,
+            partner_spec,
+            contact_pairs,
+            report,
+            |raw| match join_idx {
+                Some(j) => self.canonicalize_loaded_p3d_chain(j, raw),
+                None => raw,
+            },
+        )
     }
 
     fn evaluate_constellation_on_geometry_report(
@@ -313,6 +411,7 @@ impl<S: VaultStorage> VaultService<S> {
         selector: &str,
         contact_pairs: &[ResidueContactQuery],
         constellation: Option<&pvault_3d::ConstellationSpec>,
+        partner: Option<&PartnerGeometrySpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let mut resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
         let ref_segment_target = match P3dChainSelector::parse(selector) {
@@ -328,12 +427,59 @@ impl<S: VaultStorage> VaultService<S> {
             );
         resolved.bound_cofactors = bound_cofactors;
         resolved.cofactor_contact_positions = cofactor_contact_positions;
-        pvault_storage::p3d::StructureVaultReader::<pvault_storage::p3d::LocalP3dMmapStorage>::measure_resolved_chain_geometry(
+
+        let is_specific_partner = partner
+            .is_some_and(|p| matches!(p.selector_kind(), PartnerSelectorKind::SpecificChain(_)));
+        let intrachain_pairs: &[ResidueContactQuery] = if is_specific_partner {
+            &[]
+        } else {
+            contact_pairs
+        };
+        let self_ctx_owned = partner.map(|_| {
+            (
+                resolved.accession.clone(),
+                resolved.chain_id,
+                resolved.residues.clone(),
+                resolved.ensemble.state0.clone(),
+                resolved.span.start().get(),
+                resolved.ref_segments.clone(),
+            )
+        });
+        let mut report = pvault_storage::p3d::StructureVaultReader::<
+            pvault_storage::p3d::LocalP3dMmapStorage,
+        >::measure_resolved_chain_geometry(
             resolved,
             ref_segment_target,
-            contact_pairs,
+            intrachain_pairs,
             constellation,
-        )
+        )?;
+        if let (
+            Some(partner_spec),
+            Some((acc, cid, residues, frame, origin_0based, ref_segments)),
+        ) = (partner, self_ctx_owned)
+        {
+            let join_idx = self.p3d_join_bitmaps();
+            attach_p3d_interchain_geometry(
+                self.structure_vault.as_deref(),
+                &SelfInterchainContext {
+                    accession: &acc,
+                    p3d_chain_id: Some(cid),
+                    residues: &residues,
+                    frame: &frame,
+                    origin_0based,
+                    ref_segments: &ref_segments,
+                    ref_segment_target,
+                },
+                partner_spec,
+                contact_pairs,
+                &mut report,
+                |raw| match join_idx {
+                    Some(j) => self.canonicalize_loaded_p3d_chain(j, raw),
+                    None => raw,
+                },
+            )?;
+        }
+        Ok(report)
     }
 
     /// Evaluates 3D geometry by accession or domain slice (`"Q14118"`, `"DAG1_HUMAN/493-596"`),
@@ -343,7 +489,7 @@ impl<S: VaultStorage> VaultService<S> {
         accession: &str,
         contact_pairs: Vec<ResidueContactQuery>,
     ) -> anyhow::Result<Geometry3dReportDto> {
-        self.measure_3d_by_accession_with_constellation(accession, contact_pairs, None)
+        self.measure_3d_by_accession_with_options(accession, contact_pairs, None, None)
     }
 
     /// Evaluates 3D geometry and an optional [`pvault_3d::ConstellationSpec`] by accession or domain slice
@@ -354,6 +500,18 @@ impl<S: VaultStorage> VaultService<S> {
         contact_pairs: Vec<ResidueContactQuery>,
         constellation: Option<pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
+        self.measure_3d_by_accession_with_options(accession, contact_pairs, constellation, None)
+    }
+
+    /// Evaluates 3D geometry, optional [`pvault_3d::ConstellationSpec`], and optional inter-chain
+    /// [`PartnerGeometrySpec`] by accession or domain slice (`INV-GEOM-INTERCHAIN-HEAVY-ATOM-1`).
+    pub fn measure_3d_by_accession_with_options(
+        &self,
+        accession: &str,
+        contact_pairs: Vec<ResidueContactQuery>,
+        constellation: Option<pvault_3d::ConstellationSpec>,
+        partner: Option<PartnerGeometrySpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
         let trimmed = accession.trim();
         if trimmed.is_empty() {
             return Err(GeometryCoordError::InvalidSelectorSyntax(accession.to_owned()).into());
@@ -361,6 +519,7 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(seq_id) = self.resolve_primary_pvault_seq_before_p3d(trimmed)? {
             let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
             query.constellation = constellation;
+            query.partner = partner;
             return self.measure_3d_geometry(&query);
         }
         if AfdbModelSelector::parse(trimmed).is_some() {
@@ -368,6 +527,7 @@ impl<S: VaultStorage> VaultService<S> {
                 trimmed,
                 &contact_pairs,
                 constellation.as_ref(),
+                partner.as_ref(),
             );
         }
         if self.structure_vault.is_some() {
@@ -375,6 +535,7 @@ impl<S: VaultStorage> VaultService<S> {
                 trimmed,
                 &contact_pairs,
                 constellation.as_ref(),
+                partner.as_ref(),
             ) {
                 Ok(report) => return Ok(report),
                 Err(e) if e.downcast_ref::<GeometryCoordError>().is_some() => return Err(e),
@@ -384,6 +545,7 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, true) {
             let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
             query.constellation = constellation;
+            query.partner = partner;
             return self.measure_3d_geometry(&query);
         }
         anyhow::bail!("No sequence or .p3d chain found matching accession '{trimmed}'")
@@ -446,10 +608,125 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+/// Evaluates 3D geometry, optional constellation, and optional inter-chain heavy-atom partner
+/// geometry directly on a standalone `.p3d` [`pvault_storage::p3d::StructureVaultReader`]
+/// (symmetric raw `.p3d` coordinates on both self and partner; used by REST `fallback_p3d` so no
+/// endpoint silently drops `partner` or `interface_cutoff_a`).
+pub fn measure_p3d_chain_geometry_with_options(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    selector: &str,
+    contact_pairs: &[ResidueContactQuery],
+    constellation: Option<&pvault_3d::ConstellationSpec>,
+    partner: Option<&PartnerGeometrySpec>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    let parsed = P3dChainSelector::parse(selector)
+        .ok_or_else(|| GeometryCoordError::InvalidSelectorSyntax(selector.to_owned()))?;
+    let mut resolved = p3d.resolve_and_load_chain_by_p3d_selector(parsed)?;
+    let ref_segment_target = match parsed {
+        P3dChainSelector::ByChainId(_) => RefSegmentTarget::PrimaryAccession,
+        P3dChainSelector::ByAccession(raw) => {
+            RefSegmentTarget::AccessionOrPrimary(AccessionDomainQuery::parse(raw).bare_accession)
+        }
+    };
+    let (bound_cofactors, cofactor_contact_positions) = super::resolve::filter_biological_cofactors(
+        resolved.bound_cofactors,
+        resolved.cofactor_contact_positions,
+    );
+    resolved.bound_cofactors = bound_cofactors;
+    resolved.cofactor_contact_positions = cofactor_contact_positions;
+
+    let is_specific_partner =
+        partner.is_some_and(|p| matches!(p.selector_kind(), PartnerSelectorKind::SpecificChain(_)));
+    let intrachain_pairs: &[ResidueContactQuery] = if is_specific_partner {
+        &[]
+    } else {
+        contact_pairs
+    };
+    let self_ctx_owned = partner.map(|_| {
+        (
+            resolved.accession.clone(),
+            resolved.chain_id,
+            resolved.residues.clone(),
+            resolved.ensemble.state0.clone(),
+            resolved.span.start().get(),
+            resolved.ref_segments.clone(),
+        )
+    });
+    let mut report = pvault_storage::p3d::StructureVaultReader::<
+        pvault_storage::p3d::LocalP3dMmapStorage,
+    >::measure_resolved_chain_geometry(
+        resolved,
+        ref_segment_target,
+        intrachain_pairs,
+        constellation,
+    )?;
+    if let (Some(partner_spec), Some((acc, cid, residues, frame, origin_0based, ref_segments))) =
+        (partner, self_ctx_owned)
+    {
+        attach_p3d_interchain_geometry(
+            Some(p3d),
+            &SelfInterchainContext {
+                accession: &acc,
+                p3d_chain_id: Some(cid),
+                residues: &residues,
+                frame: &frame,
+                origin_0based,
+                ref_segments: &ref_segments,
+                ref_segment_target,
+            },
+            partner_spec,
+            contact_pairs,
+            &mut report,
+            |raw| raw,
+        )?;
+    }
+    Ok(report)
+}
+
 /// Evaluates 3D geometry, surface geometry, biological cofactor filtering, and an optional
 /// 3D [`pvault_3d::ConstellationSpec`] directly on a tenant-scoped staged structure chain
 /// (`@s_<16-hex>[#<chain>]`, `INV-STAGED-GEOM-ZERO-RECONSTRUCT-4`).
 pub fn measure_staged_chain_geometry(
+    chain: &StagedChainEntry,
+    contact_pairs: &[ResidueContactQuery],
+    constellation: Option<&pvault_3d::ConstellationSpec>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    measure_staged_chain_geometry_inner(chain, contact_pairs, constellation)
+}
+
+/// Evaluates 3D geometry, optional constellation, and optional same-frame inter-chain heavy-atom
+/// contacts on a tenant-scoped staged complex bundle (`@s_<16-hex>[#<chain>]`,
+/// `INV-GEOM-INTERCHAIN-SE3-2`).
+pub fn measure_staged_chain_geometry_with_partner(
+    self_handle: Option<&str>,
+    bundle: &StagedStructureBundle,
+    chain: &StagedChainEntry,
+    contact_pairs: &[ResidueContactQuery],
+    constellation: Option<&pvault_3d::ConstellationSpec>,
+    partner: Option<&PartnerGeometrySpec>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    let is_specific_partner =
+        partner.is_some_and(|p| matches!(p.selector_kind(), PartnerSelectorKind::SpecificChain(_)));
+    let intrachain_pairs: &[ResidueContactQuery] = if is_specific_partner {
+        &[]
+    } else {
+        contact_pairs
+    };
+    let mut report = measure_staged_chain_geometry_inner(chain, intrachain_pairs, constellation)?;
+    if let Some(partner_spec) = partner {
+        attach_staged_interchain_geometry(
+            self_handle,
+            bundle,
+            chain,
+            partner_spec,
+            contact_pairs,
+            &mut report,
+        )?;
+    }
+    Ok(report)
+}
+
+fn measure_staged_chain_geometry_inner(
     chain: &StagedChainEntry,
     contact_pairs: &[ResidueContactQuery],
     constellation: Option<&pvault_3d::ConstellationSpec>,

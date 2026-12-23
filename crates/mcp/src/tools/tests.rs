@@ -38,7 +38,13 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
     ),
     (
         "pvault_measure_3d_geometry",
-        &["vault", "accession", "residue_pairs", "constellation"],
+        &[
+            "vault",
+            "accession",
+            "residue_pairs",
+            "constellation",
+            "partner",
+        ],
     ),
     (
         "pvault_materialize_msa",
@@ -3872,6 +3878,167 @@ fn test_measure_3d_geometry_staged_structure_handles() -> anyhow::Result<()> {
     assert!(
         bad_chain_msg.contains("Chain 'Z' not found") && bad_chain_msg.contains("A, B"),
         "expected available chain listing, got: {bad_chain_msg}"
+    );
+    Ok(())
+}
+
+fn build_dense_two_chain_staged_pdb() -> String {
+    use std::fmt::Write as _;
+
+    let mut dense_pdb = String::new();
+    let mut atom_serial = 1usize;
+    let seq_dense: Vec<pvault_core::types::Residue> = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+        .bytes()
+        .filter_map(pvault_core::types::Residue::from_ascii)
+        .collect();
+    let deg = core::f32::consts::PI / 180.0;
+    let ang_dense = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq_dense.len()];
+    let bb_a = pvault_3d::nerf::synthesize_ideal_backbone(&seq_dense, &ang_dense);
+    for (ch_lbl, dx) in [('A', 0.0_f32), ('B', 3.4_f32)] {
+        for (idx, (r, a)) in seq_dense.iter().zip(&bb_a).enumerate() {
+            let res_num = idx + 1;
+            let res3 = match r {
+                pvault_core::types::Residue::A => "ALA",
+                pvault_core::types::Residue::C => "CYS",
+                pvault_core::types::Residue::D => "ASP",
+                pvault_core::types::Residue::E => "GLU",
+                pvault_core::types::Residue::F => "PHE",
+                pvault_core::types::Residue::G => "GLY",
+                pvault_core::types::Residue::H => "HIS",
+                pvault_core::types::Residue::I => "ILE",
+                pvault_core::types::Residue::K => "LYS",
+                pvault_core::types::Residue::L => "LEU",
+                pvault_core::types::Residue::M => "MET",
+                pvault_core::types::Residue::N => "ASN",
+                pvault_core::types::Residue::P => "PRO",
+                pvault_core::types::Residue::Q => "GLN",
+                pvault_core::types::Residue::R => "ARG",
+                pvault_core::types::Residue::S => "SER",
+                pvault_core::types::Residue::T => "THR",
+                pvault_core::types::Residue::V => "VAL",
+                pvault_core::types::Residue::W => "TRP",
+                _ => "TYR",
+            };
+            for (name, pt, elem) in [
+                (" N  ", a.n, "N"),
+                (" CA ", a.ca, "C"),
+                (" C  ", a.c, "C"),
+                (" O  ", a.o, "O"),
+            ] {
+                let _ = writeln!(
+                    dense_pdb,
+                    "ATOM  {atom_serial:>5} {name} {res3} {ch_lbl}{res_num:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00          {elem:>2}",
+                    pt[0] + dx,
+                    pt[1],
+                    pt[2],
+                );
+                atom_serial += 1;
+            }
+            if *r != pvault_core::types::Residue::G {
+                let _ = writeln!(
+                    dense_pdb,
+                    "ATOM  {atom_serial:>5}  CB  {res3} {ch_lbl}{res_num:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00           C",
+                    a.cb[0] + dx,
+                    a.cb[1],
+                    a.cb[2],
+                );
+                atom_serial += 1;
+            }
+        }
+        dense_pdb.push_str("TER\n");
+    }
+    dense_pdb.push_str("END\n");
+    dense_pdb
+}
+
+#[test]
+fn test_measure_3d_geometry_interchain_staged_spill_under_inv_5_1() -> anyhow::Result<()> {
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let dense_pdb = build_dense_two_chain_staged_pdb();
+    let dense_parsed =
+        pvault_3d::pdb_ingest::parse_inline_structure_chains(&dense_pdb, Some("dense.pdb"))?;
+    let dense_bundle =
+        Arc::new(pvault_query::service::StagedStructureBundle::from_parsed_inline(&dense_parsed));
+    let dense_handle = "@s_1234567890abcdef";
+    let mut mcp_dense = build_cross_tool_contracts_server(&tmp)?.with_staged_structure_resolver(
+        Arc::new(InMemoryStagedResolver {
+            handle: dense_handle.to_owned(),
+            bundle: dense_bundle,
+        }),
+    );
+    let req_spill = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tools/call",
+        "params": {
+            "name": "pvault_measure_3d_geometry",
+            "arguments": {
+                "accession": format!("{dense_handle}#A"),
+                "partner": "B",
+                "residue_pairs": [[1, 1]]
+            }
+        }
+    });
+    let resp_str = mcp_dense
+        .handle_jsonrpc(serde_json::from_value(req_spill)?)
+        .expect("response");
+    assert!(
+        resp_str.len() < crate::MAX_MCP_RESPONSE_BYTES,
+        "MCP frame {} B must stay < {} B (INV-5.1)",
+        resp_str.len(),
+        crate::MAX_MCP_RESPONSE_BYTES
+    );
+    let resp_val: serde_json::Value = serde_json::from_str(&resp_str)?;
+    let inner_str = resp_val["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content text");
+    let inner: serde_json::Value = serde_json::from_str(inner_str)?;
+    let total_c = inner["total_interchain_contacts"]
+        .as_u64()
+        .expect("total_interchain_contacts");
+    assert!(
+        total_c > 64,
+        "dense fixture must exceed 64 contacts, got {total_c}"
+    );
+    assert_eq!(inner["interchain_contacts_truncated"].as_bool(), Some(true));
+    assert!(
+        inner["interchain_contacts"]
+            .as_array()
+            .expect("contacts")
+            .len()
+            <= 64
+    );
+    let art_uri = inner["interchain_contacts_artifact_uri"]
+        .as_str()
+        .expect("pvault://artifact/r_* URI on >64 spill");
+    assert!(art_uri.starts_with("pvault://artifact/r_"));
+
+    // Retrieve spilled lossless artifact via resources/read
+    let read_req = json!({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "resources/read",
+        "params": { "uri": art_uri }
+    });
+    let read_str = mcp_dense
+        .handle_jsonrpc(serde_json::from_value(read_req)?)
+        .expect("read response");
+    assert!(read_str.len() < crate::MAX_MCP_RESPONSE_BYTES);
+    let read_val: serde_json::Value = serde_json::from_str(&read_str)?;
+    let chunk_env: serde_json::Value = serde_json::from_str(
+        read_val["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )?;
+    assert_eq!(chunk_env["kind"].as_str(), Some("interchain_contacts"));
+    assert!(
+        chunk_env["text"]
+            .as_str()
+            .expect("artifact text")
+            .contains("interchain_contacts")
     );
     Ok(())
 }

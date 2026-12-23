@@ -991,6 +991,12 @@ pub(crate) struct Measure3dArgs {
     /// Single-structure 3D geometric constellation / catalytic triad evaluation (e.g. `"S-H:2.5..5.5, H-D:2.5..5.0"`; for vault-wide screening use `pvault query "FROM ... WHERE triad = '...'"`)
     #[arg(long, visible_alias = "triad")]
     pub(crate) constellation: Option<String>,
+    /// Partner chain for inter-chain heavy-atom contact scanning (e.g. `"B"`, `"5GAF_i"`, or `"*"` for all `BioAssembly` 1 partners)
+    #[arg(long)]
+    pub(crate) partner: Option<String>,
+    /// Inter-chain heavy-atom contact cutoff in Angstroms (`0.5..=12.0`, default `4.5`)
+    #[arg(long = "interface-cutoff", visible_alias = "interface-cutoff-a")]
+    pub(crate) interface_cutoff_a: Option<f32>,
     /// Emit structured JSON output
     #[arg(long)]
     pub(crate) json: bool,

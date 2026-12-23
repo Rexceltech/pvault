@@ -211,7 +211,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, surface geometry, and bound cofactor contacts on a 3D structure.",
+      "description": "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, inter-chain heavy-atom contacts, surface geometry, and bound cofactor contacts on a 3D structure.",
       "inputSchema": {
         "properties": {
           "accession": {
@@ -227,6 +227,10 @@
           },
           "constellation": {
             "description": "Pairwise Cβ Å ranges ('@CA' per clause for Cα; '#1/#2' homotypic), e.g. 'H-D:2.5..5.0, C#1-C#2:3..7@CA'.",
+            "type": "string"
+          },
+          "partner": {
+            "description": "Partner chain ('B','5GAF_i','*').",
             "type": "string"
           },
           "residue_pairs": {

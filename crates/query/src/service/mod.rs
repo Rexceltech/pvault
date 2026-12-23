@@ -73,10 +73,11 @@ pub use dto::{
     HomologSortOrder, HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
     LinkerClass, LookupBiophysicsWire, LookupEnrichment, MapExcisionOutcome,
     Measure3dGeometryReportWireDto, Measure3dTarget, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, ResidueContactMeasurementDto,
-    ResidueContactQuery, ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D,
-    SurfaceGeometry3dDto, TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto,
-    VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
+    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PartnerGeometrySpec,
+    PartnerSelectorKind, ResidueContactMeasurementDto, ResidueContactQuery,
+    ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D, SurfaceGeometry3dDto,
+    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
+    classify_buffer_zone_ph74, evaluate_n_degron_audit,
 };
 pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
@@ -142,9 +143,10 @@ pub use structure3d::{
     Structural3DiSearchOutcome, execute_3di_search_outcome_with_services_and_options,
     execute_3di_search_with_services, execute_3di_search_with_services_and_options,
     is_vault_domain_slice_token, looks_like_local_structure_path,
-    looks_like_staged_structure_handle, measure_staged_chain_geometry, merge_chain_selectors,
-    order_service_refs_for_accession, order_services_for_accession, parse_staged_structure_ref,
-    read_local_structure_file_bounded,
+    looks_like_staged_structure_handle, measure_p3d_chain_geometry_with_options,
+    measure_staged_chain_geometry, measure_staged_chain_geometry_with_partner,
+    merge_chain_selectors, order_service_refs_for_accession, order_services_for_accession,
+    parse_staged_structure_ref, read_local_structure_file_bounded,
 };
 
 use crate::reader::VaultReader;

@@ -144,6 +144,8 @@ fn assert_tool_schema_invariants(name: &str, props: &serde_json::Map<String, Val
         );
     }
     if name == "pvault_measure_3d_geometry" {
+        assert!(props.contains_key("partner"));
+        assert!(!props.contains_key("interface_cutoff_a"));
         assert!(!props.contains_key("where"));
         assert!(!props.contains_key("export_pdb"));
         assert!(!props.contains_key("output_pdb_path"));
@@ -225,8 +227,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
     );
     assert_eq!(
-        stdio_param_count, 56,
-        "stdio tools/list must advertise exactly 56 params"
+        stdio_param_count, 57,
+        "stdio tools/list must advertise exactly 57 params"
     );
 
     let mut http_param_count = 0usize;
@@ -242,8 +244,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         );
     }
     assert_eq!(
-        http_param_count, 50,
-        "HTTP tools/list must advertise exactly 50 params"
+        http_param_count, 51,
+        "HTTP tools/list must advertise exactly 51 params"
     );
 }
 
@@ -323,11 +325,23 @@ fn test_evaluate_construct_params_accepts_parent_mutations_and_polymorphic_targe
         (None, Some("PF00069"))
     );
     let geom_int: Measure3dGeometryParams =
-        serde_json::from_value(json!({ "accession": 9 })).expect("int seq_id on measure_3d");
+        serde_json::from_value(json!({ "accession": 9, "partner": "B" }))
+            .expect("int seq_id with partner on measure_3d");
     assert!(matches!(
         geom_int.resolve_target().expect("geom target"),
         pvault_query::service::Measure3dTarget::BySeqId(_)
     ));
+    assert_eq!(geom_int.partner.as_deref(), Some("B"));
+
+    let cutoff_err = deserialize_mcp_params::<Measure3dGeometryParams>(
+        "pvault_measure_3d_geometry",
+        &json!({ "accession": "1JFF_A", "partner": "B", "interface_cutoff_a": 6.0 }),
+    )
+    .expect_err("interface_cutoff_a must fail closed on MCP");
+    assert!(
+        cutoff_err.to_string().contains("4.5 A") && cutoff_err.to_string().contains("measure-3d"),
+        "expected migration hint on interface_cutoff_a, got: {cutoff_err}"
+    );
 
     // Legacy field migration hints
     let legacy_err = deserialize_mcp_params::<EvaluateConstructParams>(

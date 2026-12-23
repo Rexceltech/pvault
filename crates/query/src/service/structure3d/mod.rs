@@ -2,6 +2,7 @@
 
 mod constellation;
 mod geometry_export;
+mod interchain;
 mod resolve;
 mod search_3di;
 pub mod staged;
@@ -10,7 +11,10 @@ pub mod staged;
 mod tests;
 
 pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
-pub use geometry_export::measure_staged_chain_geometry;
+pub use geometry_export::{
+    measure_p3d_chain_geometry_with_options, measure_staged_chain_geometry,
+    measure_staged_chain_geometry_with_partner,
+};
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };

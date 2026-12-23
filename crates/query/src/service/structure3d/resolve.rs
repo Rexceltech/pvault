@@ -2159,7 +2159,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn canonicalize_loaded_p3d_chain(
+    pub(super) fn canonicalize_loaded_p3d_chain(
         &self,
         join_idx: &P3dJoinIndex,
         mut resolved: pvault_storage::p3d::ResolvedP3dChain,
@@ -2493,7 +2493,9 @@ fn quantize_se3_component(v: f32) -> i32 {
 }
 
 #[inline]
-fn canonical_se3_pose_key(op: &pvault_core::types::RawAssemblyOp) -> (u32, [i32; 9], [i32; 3]) {
+pub(super) fn canonical_se3_pose_key(
+    op: &pvault_core::types::RawAssemblyOp,
+) -> (u32, [i32; 9], [i32; 3]) {
     let mut r = [0i32; 9];
     for (dst, &src) in r.iter_mut().zip(&op.rot_3x3) {
         *dst = quantize_se3_component(src);
@@ -2509,7 +2511,7 @@ fn canonical_se3_pose_key(op: &pvault_core::types::RawAssemblyOp) -> (u32, [i32;
 /// Translation-invariant duplicate-pose check matching `Se3Transform::is_near_duplicate`:
 /// `||R_self - R_op||_F < 1e-2 && ||T_self(c_local) - T_op(c_local)||_2 < 0.5 A`.
 #[inline]
-fn is_near_duplicate_self_pose(
+pub(super) fn is_near_duplicate_self_pose(
     self_op: &pvault_core::types::RawAssemblyOp,
     op: &pvault_core::types::RawAssemblyOp,
     self_center_local: [f32; 3],
@@ -2528,7 +2530,7 @@ fn is_near_duplicate_self_pose(
     d2.is_finite() && d2 < 0.25
 }
 
-fn compute_atoms_bounding_sphere(
+pub(super) fn compute_atoms_bounding_sphere(
     atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
 ) -> Option<([f32; 3], f32)> {
     let mut sx = 0.0_f64;
@@ -2585,7 +2587,7 @@ fn compute_atoms_bounding_sphere(
     radius.is_finite().then_some((center, radius))
 }
 
-fn transform_backbone_atoms_by_op(
+pub(super) fn transform_backbone_atoms_by_op(
     atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
     op: &pvault_core::types::RawAssemblyOp,
 ) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
@@ -2607,7 +2609,7 @@ struct CachedPartnerChain {
     radius: f32,
 }
 
-fn dedup_valid_assembly1_ops(
+pub(super) fn dedup_valid_assembly1_ops(
     raw_ops: &[pvault_core::types::RawAssemblyOp],
 ) -> Vec<pvault_core::types::RawAssemblyOp> {
     let mut dedup_ops = Vec::with_capacity(raw_ops.len());
@@ -2843,7 +2845,7 @@ pub struct Pv3dAsm2OligomerContext {
 /// placing partner atoms directly into the target chain's local coordinate frame without altering
 /// target coordinates or virtual-$C_\beta$ chirality (`INV-PVVEP-MULTICHAIN-ASM-1`).
 #[inline]
-fn compose_relative_se3_op(
+pub(super) fn compose_relative_se3_op(
     self_op: &pvault_core::types::RawAssemblyOp,
     partner_op: &pvault_core::types::RawAssemblyOp,
 ) -> pvault_core::types::RawAssemblyOp {

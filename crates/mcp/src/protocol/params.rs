@@ -147,6 +147,9 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         ("pvault_measure_3d_geometry", "export_pdb" | "output_pdb_path" | "state_idx") => Some(
             "retired from MCP (locks state_idx=0); use CLI 'pvault measure-3d' or REST /api/v1/seq/{id}/export.pdb for PDB export",
         ),
+        ("pvault_measure_3d_geometry", "interface_cutoff_a" | "interface_cutoff") => Some(
+            "trimmed from MCP (locks canonical 4.5 A heavy-atom cutoff); use CLI 'pvault measure-3d --interface-cutoff' or REST /api/v1/seq/{id}/geometry for custom cutoffs (0.5..=12.0 A)",
+        ),
         ("pvault_search_homologs", "query_chain" | "chain") => Some(
             "trimmed from MCP; encode chain as '<path>#<chain>' or '@s_<16-hex>#<chain>' in 'query', or use CLI/REST",
         ),
@@ -1030,7 +1033,7 @@ impl EvaluateConstructParams {
     }
 }
 
-/// Typed parameters for `pvault_measure_3d_geometry` (4 parameters across both transports).
+/// Typed parameters for `pvault_measure_3d_geometry` (5 parameters across both transports).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1054,6 +1057,12 @@ pub struct Measure3dGeometryParams {
         )
     )]
     pub constellation: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Partner chain ('B','5GAF_i','*').")
+    )]
+    pub partner: Option<String>,
 }
 
 impl Measure3dGeometryParams {

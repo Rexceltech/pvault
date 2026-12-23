@@ -3285,3 +3285,475 @@ fn build_same_frame_oligomer_context_predicted_plddt_guard_and_fail_safe_sentine
     assert!(sentinel_ctx.interface_mask.is_some());
     assert!(sentinel_ctx.partner_context.is_some());
 }
+
+fn mk_rm196_test_chain(
+    acc: &str,
+    sec: Option<&str>,
+    res: &[Residue],
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    asm_meta_and_eid: Option<(pvault_core::types::RawChainAssemblyMeta, u32)>,
+) -> pvault_storage::p3d::writer::PreparedP3dChain {
+    use pvault_3d::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+    use pvault_storage::p3d::P3dChainInput;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let state0 = AnchoredTorsionFrame::from_cartesian(res, atoms, None).expect("state0");
+    let states_3di = pvault_3d::extract_3di_sequence_with_gaps(atoms, &[]);
+    let mut prep = StructureVaultWriter::prepare_chain_input_with_license(
+        P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: acc.to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: res.to_vec(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(res.len()).expect("len"))
+                .expect("span"),
+            resolution: ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 36,
+            col1_worst_quality_q: 44,
+            states_3di,
+            state0_frame: state0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        None,
+    )
+    .expect("prep");
+    if let Some((meta, eid)) = asm_meta_and_eid {
+        prep.common.assembly_meta = meta;
+        prep.common.assembly_entry_id = eid;
+    }
+    prep
+}
+
+fn build_rm196_multicopy_test_service(
+    tmp: &std::path::Path,
+) -> VaultService<pvault_storage::backend::LocalMmapStorage> {
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+        TopologyMode,
+    };
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let deg = core::f32::consts::PI / 180.0;
+    let seq_a: Vec<Residue> = "MKTAYIAKQRQISFVKSHFS"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let seq_b: Vec<Residue> = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let angles_a = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq_a.len()];
+    let angles_b = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); seq_b.len()];
+    let atoms_a = synthesize_ideal_backbone(&seq_a, &angles_a);
+    let mut atoms_b = synthesize_ideal_backbone(&seq_b, &angles_b);
+    for a in &mut atoms_b {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[0] += 4.2;
+        }
+    }
+    let mut atoms_c_asu = synthesize_ideal_backbone(&seq_a, &angles_a);
+    for a in &mut atoms_c_asu {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[1] += 4.4;
+        }
+    }
+
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let asm_ops = [
+        mk_test_asm1_op(0, id_rot, [0.0, 0.0, 0.0], "A"),
+        mk_test_asm1_op(0, id_rot, [0.0, -4.3, 0.0], "A#2"),
+        mk_test_asm1_op(1, id_rot, [0.0, 0.0, 0.0], "B"),
+        mk_test_asm1_op(1, id_rot, [-8.4, 0.0, 0.0], "B#2"),
+    ];
+    let mut pw = StructureVaultWriter::new();
+    let eid = pw.register_assembly_entry(&asm_ops).expect("eid");
+    let asm_meta = RawChainAssemblyMeta {
+        assembly1_total_chains: 4,
+        assembly1_homomer_copies: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    pw.add_prepared_chain(mk_rm196_test_chain(
+        "9TST_A",
+        Some("P90001"),
+        &seq_a,
+        &atoms_a,
+        Some((asm_meta, eid)),
+    ))
+    .expect("add A");
+    pw.add_prepared_chain(mk_rm196_test_chain(
+        "9TST_B",
+        Some("P90002"),
+        &seq_b,
+        &atoms_b,
+        Some((asm_meta, eid)),
+    ))
+    .expect("add B");
+    pw.add_prepared_chain(mk_rm196_test_chain(
+        "9TST_C",
+        None,
+        &seq_a,
+        &atoms_c_asu,
+        None,
+    ))
+    .expect("add C");
+    pw.add_prepared_chain(mk_rm196_test_chain("8OTH_A", None, &seq_a, &atoms_a, None))
+        .expect("add 8OTH_A");
+
+    let p3d_path = tmp.join("rm196.p3d");
+    pw.finish(&p3d_path).expect("finish p3d");
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open"))
+            .expect("reader"),
+    );
+
+    let sto =
+        "# STOCKHOLM 1.0\n#=GF ID TestFam\n#=GF AC PF99001.1\nP90001 MKTAYIAKQRQISFVKSHFS\n//\n";
+    let v_path = tmp.join("rm196.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&v_path).expect("finish pvault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&v_path).expect("vopen")).expect("vreader"),
+    );
+    VaultService::new(reader).with_structure_vault(p3d)
+}
+
+#[test]
+fn rm196_interchain_bioassembly1_multicopy_asu_fallback_and_cross_chain_pairs() {
+    use crate::service::{PartnerGeometrySpec, ResidueContactQuery};
+    use pvault_storage::p3d::GeometryCoordError;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_rm196_multicopy_test_service(tmp.path());
+
+    // 1. Multi-copy heteromeric + homomeric BioAssembly 1 scan with partner="*"
+    let wild_spec = PartnerGeometrySpec::parse(Some("*"), Some(5.0))
+        .expect("spec")
+        .expect("some");
+    let rep_wild = svc
+        .measure_3d_by_accession_with_options("9TST_A", Vec::new(), None, Some(wild_spec))
+        .expect("wildcard scan");
+    assert_eq!(rep_wild.partner_accession.as_deref(), Some("*"));
+    assert_eq!(rep_wild.interface_cutoff_a, Some(5.0));
+    let mut seen_labels: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut seen_keys: std::collections::BTreeSet<(&str, u16, u16)> =
+        std::collections::BTreeSet::new();
+    for c in &rep_wild.interchain_contacts {
+        seen_labels.insert(&c.partner_chain);
+        assert!(
+            seen_keys.insert((
+                &c.partner_chain,
+                c.r_self_1based.get(),
+                c.r_partner_1based.get()
+            )),
+            "duplicate contact key for {c:?}"
+        );
+    }
+    assert!(seen_labels.contains("B"), "missing B: {seen_labels:?}");
+    assert!(
+        seen_labels.contains("B#sym1"),
+        "missing disambiguated 2nd heteromer copy B#sym1: {seen_labels:?}"
+    );
+    assert!(
+        seen_labels.contains("A#sym1"),
+        "missing homomer mate A#sym1: {seen_labels:?}"
+    );
+
+    // 2. Specific partner "C" (outside BioAssembly 1, same PDB 9TST) uses ASU identity fallback!
+    let asu_spec = PartnerGeometrySpec::parse(Some("C"), Some(5.5))
+        .expect("spec")
+        .expect("some");
+    let rep_asu = svc
+        .measure_3d_by_accession_with_options("9TST_A", Vec::new(), None, Some(asu_spec))
+        .expect("ASU fallback");
+    assert_eq!(rep_asu.partner_accession.as_deref(), Some("9TST_C"));
+    assert!(!rep_asu.interchain_contacts.is_empty());
+
+    // 3. Cross-PDB partner fails closed with IncompatiblePartnerFrame!
+    let cross_pdb = PartnerGeometrySpec::parse(Some("8OTH_A"), None)
+        .expect("spec")
+        .expect("some");
+    let err_cross = svc
+        .measure_3d_by_accession_with_options("9TST_A", Vec::new(), None, Some(cross_pdb))
+        .expect_err("cross-PDB must fail closed");
+    assert!(matches!(
+        err_cross.downcast_ref::<GeometryCoordError>(),
+        Some(GeometryCoordError::IncompatiblePartnerFrame { .. })
+    ));
+
+    // 4. Missing partner fails closed with PartnerChainNotFound!
+    let missing_spec = PartnerGeometrySpec::parse(Some("ZZZ"), None)
+        .expect("spec")
+        .expect("some");
+    let err_missing = svc
+        .measure_3d_by_accession_with_options("9TST_A", Vec::new(), None, Some(missing_spec))
+        .expect_err("missing partner must fail closed");
+    assert!(matches!(
+        err_missing.downcast_ref::<GeometryCoordError>(),
+        Some(GeometryCoordError::PartnerChainNotFound { .. })
+    ));
+
+    // 5. Cross-chain r1-only coverage isolation: SeqId(0) (20-aa P90001) paired with 30-aa B,
+    //    requesting cross-chain pair (5, 28) where r2=28 > self.seq_len=20!
+    let b_spec = PartnerGeometrySpec::parse(Some("B"), Some(5.0))
+        .expect("spec")
+        .expect("some");
+    let pair_cross = vec![ResidueContactQuery::from_1based(5, 28).expect("pair")];
+    let q_cross =
+        Geometry3dQuery::new(SeqId::new(0).expect("sid0"), pair_cross).with_partner(b_spec);
+    let rep_cross = svc
+        .measure_3d_geometry(&q_cross)
+        .expect("r1-only coverage cross-chain pair");
+    assert_eq!(rep_cross.pair_distances.len(), 1);
+    assert_eq!(rep_cross.pair_distances[0].r1.get(), 5);
+    assert_eq!(rep_cross.pair_distances[0].r2.get(), 28);
+    assert_eq!(
+        rep_cross.pair_distances[0].partner_chain.as_deref(),
+        Some("B")
+    );
+    assert!(rep_cross.pair_distances[0].min_heavy_atom_dist_a.is_some());
+}
+
+#[test]
+fn rm196_live_structures_p3d_interchain_accuracy_gaps_and_latency() {
+    use crate::service::PartnerGeometrySpec;
+    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+
+    let env_path = std::env::var_os("PVAULT_TEST_STRUCTURES_P3D").map(std::path::PathBuf::from);
+    let candidates: Vec<std::path::PathBuf> = env_path
+        .into_iter()
+        .chain([
+            std::path::PathBuf::from("/build/data/structures.p3d"),
+            std::path::PathBuf::from("data/structures.p3d"),
+            std::path::PathBuf::from("../data/structures.p3d"),
+            std::path::PathBuf::from("../../data/structures.p3d"),
+            std::path::PathBuf::from("../../../data/structures.p3d"),
+        ])
+        .collect();
+    let Some(p3d_path) = candidates.iter().find(|p| p.is_file()) else {
+        return;
+    };
+    let p3d = StructureVaultReader::open(
+        LocalP3dMmapStorage::open(p3d_path).expect("open live structures.p3d"),
+    )
+    .expect("live structures.p3d reader");
+
+    if p3d.metadata().lookup_accession("1JFF_A").is_some()
+        && p3d.metadata().lookup_accession("1JFF_B").is_some()
+    {
+        let spec = PartnerGeometrySpec::parse(Some("B"), Some(4.5))
+            .expect("spec")
+            .expect("some");
+        let t0 = std::time::Instant::now();
+        let rep =
+            super::measure_p3d_chain_geometry_with_options(&p3d, "1JFF_A", &[], None, Some(&spec))
+                .expect("1JFF_A <-> B");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!rep.interchain_contacts.is_empty());
+        assert!(
+            rep.interchain_contacts
+                .iter()
+                .all(|c| c.min_heavy_atom_dist_a <= 4.5 && c.partner_chain == "B")
+        );
+        let spec_a = PartnerGeometrySpec::parse(Some("A"), Some(4.5))
+            .expect("spec")
+            .expect("some");
+        let rep_rev = super::measure_p3d_chain_geometry_with_options(
+            &p3d,
+            "1JFF_B",
+            &[],
+            None,
+            Some(&spec_a),
+        )
+        .expect("1JFF_B <-> A");
+        assert_eq!(
+            rep.interchain_contacts.len(),
+            rep_rev.interchain_contacts.len(),
+            "1JFF A<->B and B<->A contact counts must match reciprocally"
+        );
+        eprintln!(
+            "[RM-196 live] 1JFF_A<->B: {} contacts in {:.2} ms (closest: {}{}:{} <-> {}:{}{}:{} {:.3} A)",
+            rep.interchain_contacts.len(),
+            elapsed_ms,
+            rep.interchain_contacts[0].self_res,
+            rep.interchain_contacts[0].r_self_1based,
+            rep.interchain_contacts[0].self_atom,
+            rep.interchain_contacts[0].partner_chain,
+            rep.interchain_contacts[0].partner_res,
+            rep.interchain_contacts[0].r_partner_1based,
+            rep.interchain_contacts[0].partner_atom,
+            rep.interchain_contacts[0].min_heavy_atom_dist_a,
+        );
+    }
+
+    if p3d.metadata().lookup_accession("5GAF_Z").is_some()
+        && p3d.metadata().lookup_accession("5GAF_i").is_some()
+    {
+        let spec = PartnerGeometrySpec::parse(Some("i"), Some(4.5))
+            .expect("spec")
+            .expect("some");
+        let rep =
+            super::measure_p3d_chain_geometry_with_options(&p3d, "5GAF_Z", &[], None, Some(&spec))
+                .expect("5GAF_Z <-> i");
+        assert_eq!(rep.partner_accession.as_deref(), Some("5GAF_i"));
+    }
+
+    for gap_acc in ["7NVN_T", "7X0S_R"] {
+        if p3d.metadata().lookup_accession(gap_acc).is_some() {
+            let rep =
+                super::measure_p3d_chain_geometry_with_options(&p3d, gap_acc, &[], None, None)
+                    .expect("gap-chain geometry");
+            assert_eq!(rep.unresolved_spans.len(), rep.polymer_gap_runs.len());
+            for (span, raw) in rep.unresolved_spans.iter().zip(rep.polymer_gap_runs.iter()) {
+                assert_eq!(span.missing_len, raw.missing_residues);
+                assert_eq!(
+                    u32::from(span.end_1based.get()) - u32::from(span.start_1based.get()) + 1,
+                    u32::from(span.missing_len)
+                );
+            }
+        }
+    }
+}
+
+fn build_rm196_tagged_p3djoin_test_service(
+    tmp: &std::path::Path,
+) -> VaultService<pvault_storage::backend::LocalMmapStorage> {
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+        TopologyMode,
+    };
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let deg = core::f32::consts::PI / 180.0;
+    let canon_str = "MKTAYIAKQRQISFVKSHFSRQLE";
+    let tagged_str = format!("GSPE{canon_str}");
+    let tagged_seq: Vec<Residue> = tagged_str.bytes().filter_map(Residue::from_ascii).collect();
+    let angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); tagged_seq.len()];
+    let atoms_a = synthesize_ideal_backbone(&tagged_seq, &angles);
+    let mut atoms_b = synthesize_ideal_backbone(&tagged_seq, &angles);
+    for a in &mut atoms_b {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[0] += 4.1;
+        }
+    }
+
+    let id_rot = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let asm_ops = [
+        mk_test_asm1_op(0, id_rot, [0.0, 0.0, 0.0], "A"),
+        mk_test_asm1_op(1, id_rot, [0.0, 0.0, 0.0], "B"),
+    ];
+    let mut pw = StructureVaultWriter::new();
+    let eid = pw.register_assembly_entry(&asm_ops).expect("eid");
+    let asm_meta = RawChainAssemblyMeta {
+        assembly1_total_chains: 2,
+        assembly1_homomer_copies: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    pw.add_prepared_chain(mk_rm196_test_chain(
+        "9TAG_A",
+        Some("P91111"),
+        &tagged_seq,
+        &atoms_a,
+        Some((asm_meta, eid)),
+    ))
+    .expect("add A");
+    pw.add_prepared_chain(mk_rm196_test_chain(
+        "9TAG_B",
+        Some("P91111"),
+        &tagged_seq,
+        &atoms_b,
+        Some((asm_meta, eid)),
+    ))
+    .expect("add B");
+    let p3d_path = tmp.join("tagged.p3d");
+    pw.finish(&p3d_path).expect("finish p3d");
+
+    let sto =
+        format!("# STOCKHOLM 1.0\n#=GF ID TagFam\n#=GF AC PF99111.1\nP91111 {canon_str}\n//\n");
+    let v_path = tmp.join("tagged.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("sto");
+    vw.finish(&v_path).expect("finish pvault");
+
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&v_path).expect("vo")).expect("vr"));
+    let p3d = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("po")).expect("pr"),
+    );
+    VaultService::new(reader).with_structure_vault(p3d)
+}
+
+#[test]
+fn rm196_symmetric_p3djoin_tag_stripping_preserves_homomer_and_heteromer_reciprocity() {
+    use crate::service::PartnerGeometrySpec;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_rm196_tagged_p3djoin_test_service(tmp.path());
+
+    let spec_b = PartnerGeometrySpec::parse(Some("B"), Some(5.0))
+        .expect("sb")
+        .expect("some");
+    let rep_ab = svc
+        .measure_3d_by_accession_with_options("9TAG_A", Vec::new(), None, Some(spec_b))
+        .expect("A->B");
+    let spec_a = PartnerGeometrySpec::parse(Some("A"), Some(5.0))
+        .expect("sa")
+        .expect("some");
+    let rep_ba = svc
+        .measure_3d_by_accession_with_options("9TAG_B", Vec::new(), None, Some(spec_a))
+        .expect("B->A");
+    assert_eq!(rep_ab.seq_len, 24);
+    assert_eq!(rep_ba.seq_len, 24);
+    assert!(!rep_ab.interchain_contacts.is_empty());
+    let pairs_ab: std::collections::BTreeSet<(u16, u16, u32)> = rep_ab
+        .interchain_contacts
+        .iter()
+        .map(|c| {
+            assert!(c.r_self_1based.get() <= 24 && c.r_partner_1based.get() <= 24);
+            (
+                c.r_self_1based.get(),
+                c.r_partner_1based.get(),
+                c.min_heavy_atom_dist_a.to_bits(),
+            )
+        })
+        .collect();
+    let pairs_ba_swapped: std::collections::BTreeSet<(u16, u16, u32)> = rep_ba
+        .interchain_contacts
+        .iter()
+        .map(|c| {
+            (
+                c.r_partner_1based.get(),
+                c.r_self_1based.get(),
+                c.min_heavy_atom_dist_a.to_bits(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs_ab, pairs_ba_swapped,
+        "Symmetric .p3djoin canonicalization must guarantee exact A<->B contact reciprocity"
+    );
+}

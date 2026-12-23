@@ -118,7 +118,8 @@ impl GeometryCoordinateFrame {
     }
 }
 
-/// Local `NeRF` segment distance measurement for a single `1-based` residue pair (`r1, r2`).
+/// Local `NeRF` segment distance measurement for a single `1-based` residue pair (`r1, r2`),
+/// either intra-chain or cross-chain when `partner` resolves to a single chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResidueContactMeasurementDto {
@@ -132,6 +133,22 @@ pub struct ResidueContactMeasurementDto {
     pub ca_ca_angstroms: f32,
     pub cb_cb_angstroms: f32,
     pub contact_8a: bool,
+    /// Partner chain label when this pair was measured across chains (`partner` resolved to a single chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_chain: Option<String>,
+    /// Minimum pairwise distance across canonical modeled heavy atoms (Å, zero Dunbrack synthesis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_heavy_atom_dist_a: Option<f32>,
+    /// Closest heavy atom name on residue `r1` (IUPAC `cif_name`, e.g., `"NE2"`, `"SG"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_atom: Option<String>,
+    /// Closest heavy atom name on residue `r2` (IUPAC `cif_name`, e.g., `"OD1"`, `"SG"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner_atom: Option<String>,
+    /// Katz & Kossiakoff (1986) 5-dihedral disulfide strain energy when BOTH residues are `Cys`
+    /// with authentically modeled `chi_1` (`SG`) within covalent `[0.50, 3.50] Å` (`INV-GEOM-DISULFIDE-DSE-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disulfide_dse: Option<pvault_3d::DisulfideStrainEnergyDto>,
 }
 
 /// Conformational hinge comparison between State 0 and State 1 ($O(1)$ scalars only).
@@ -180,6 +197,23 @@ pub enum GeometryCoordError {
     InvalidPairBounds { r1_1based: u16, r2_1based: u16 },
     /// Invalid or empty `.p3d` chain selector syntax.
     InvalidSelectorSyntax(String),
+    /// Invalid inter-chain heavy-atom `interface_cutoff_a` (must be finite in `0.5..=12.0 Å`).
+    InvalidInterfaceCutoff(String),
+    /// Requested partner chain does not share a compatible biological-assembly, crystallographic
+    /// ASU, or staged-complex coordinate frame with the query target.
+    IncompatiblePartnerFrame {
+        target: String,
+        partner: String,
+        reason: String,
+    },
+    /// Homomeric self-partner requested without a non-self Biological Assembly 1 symmetry mate.
+    NoPartnerSymmetryMate { target: String, partner: String },
+    /// Requested partner chain could not be found in the target entry or staged complex.
+    PartnerChainNotFound {
+        target: String,
+        partner: String,
+        available_hint: String,
+    },
 }
 
 impl core::fmt::Display for GeometryCoordError {
@@ -214,6 +248,39 @@ impl core::fmt::Display for GeometryCoordError {
             ),
             Self::InvalidSelectorSyntax(sel) => {
                 write!(f, "Invalid or empty .p3d chain selector '{sel}'")
+            }
+            Self::InvalidInterfaceCutoff(raw) => write!(
+                f,
+                "Invalid interface_cutoff_a '{raw}'; expected a finite distance in 0.5..=12.0 A"
+            ),
+            Self::IncompatiblePartnerFrame {
+                target,
+                partner,
+                reason,
+            } => write!(
+                f,
+                "Partner '{partner}' does not share a compatible 3D coordinate frame with '{target}': {reason}"
+            ),
+            Self::NoPartnerSymmetryMate { target, partner } => write!(
+                f,
+                "No non-self Biological Assembly 1 symmetry mate found for homomeric partner '{partner}' of '{target}'"
+            ),
+            Self::PartnerChainNotFound {
+                target,
+                partner,
+                available_hint,
+            } => {
+                if available_hint.is_empty() {
+                    write!(
+                        f,
+                        "Partner chain '{partner}' not found for target structure '{target}'"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Partner chain '{partner}' not found for target structure '{target}' ({available_hint})"
+                    )
+                }
             }
         }
     }
@@ -256,6 +323,28 @@ pub struct Geometry3dReportDto {
     /// omitted when empty) mapping `ModelAtomIdx0` indices onto polymer offsets (`INV-3D-4SURFACE-PARITY-7`).
     #[serde(default)]
     pub polymer_gap_runs: Vec<PolymerGapRun>,
+    /// Compact 1-based canonical unresolved residue intervals (`[start_1based, end_1based]` / `missing_len`)
+    /// derived from `polymer_gap_runs` (omitted when empty).
+    #[serde(default)]
+    pub unresolved_spans: Vec<pvault_3d::UnresolvedPolymerSpanDto>,
+    /// Resolved partner selector (`"*"` or partner accession/chain label) when inter-chain geometry was queried.
+    #[serde(default)]
+    pub partner_accession: Option<String>,
+    /// Heavy-atom contact cutoff (Å, `0.5..=12.0`) used for inter-chain contact scanning.
+    #[serde(default)]
+    pub interface_cutoff_a: Option<f32>,
+    /// Exact modeled heavy-atom inter-chain contacts sorted by `(min_heavy_atom_dist_a, partner_chain, r_self_1based, r_partner_1based)`.
+    #[serde(default)]
+    pub interchain_contacts: Vec<pvault_3d::InterchainHeavyAtomContactDto>,
+    /// Total inter-chain contacts detected prior to inline MCP truncation (`Some(0)` when partner scanned with 0 contacts).
+    #[serde(default)]
+    pub total_interchain_contacts: Option<usize>,
+    /// `true` when `interchain_contacts` was truncated inline to stay within the MCP `< 16,384 B` ceiling (`INV-5.1`).
+    #[serde(default)]
+    pub interchain_contacts_truncated: bool,
+    /// Paged `pvault://artifact/r_*` URI containing the complete lossless inter-chain contact table when spilled on MCP.
+    #[serde(default)]
+    pub interchain_contacts_artifact_uri: Option<String>,
 }
 
 impl Geometry3dReportDto {
@@ -307,6 +396,20 @@ impl Serialize for Geometry3dReportDto {
                 &'a [Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>],
             #[serde(skip_serializing_if = "slice_is_empty")]
             polymer_gap_runs: &'a [PolymerGapRun],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            unresolved_spans: &'a [pvault_3d::UnresolvedPolymerSpanDto],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            partner_accession: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            interface_cutoff_a: Option<f32>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            interchain_contacts: &'a [pvault_3d::InterchainHeavyAtomContactDto],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            total_interchain_contacts: Option<usize>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            interchain_contacts_truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            interchain_contacts_artifact_uri: Option<&'a str>,
         }
 
         const fn slice_is_empty<T>(s: &&[T]) -> bool {
@@ -332,6 +435,13 @@ impl Serialize for Geometry3dReportDto {
             constellation_matches: show_matches.then_some(self.constellation_matches.as_slice()),
             constellation_alternatives: &self.constellation_alternatives,
             polymer_gap_runs: &self.polymer_gap_runs,
+            unresolved_spans: &self.unresolved_spans,
+            partner_accession: self.partner_accession.as_deref(),
+            interface_cutoff_a: self.interface_cutoff_a,
+            interchain_contacts: &self.interchain_contacts,
+            total_interchain_contacts: self.total_interchain_contacts,
+            interchain_contacts_truncated: self.interchain_contacts_truncated,
+            interchain_contacts_artifact_uri: self.interchain_contacts_artifact_uri.as_deref(),
         }
         .serialize(serializer)
     }
@@ -358,6 +468,9 @@ impl schemars::JsonSchema for Geometry3dReportDto {
         let const_match =
             generator.subschema_for::<pvault_3d::ConstellationConstraintMatchDto<Canonical>>();
         let gap_run = generator.subschema_for::<PolymerGapRun>();
+        let unresolved_span = generator.subschema_for::<pvault_3d::UnresolvedPolymerSpanDto>();
+        let interchain_contact =
+            generator.subschema_for::<pvault_3d::InterchainHeavyAtomContactDto>();
         schemars::json_schema!({
             "type": "object",
             "required": [
@@ -388,7 +501,14 @@ impl schemars::JsonSchema for Geometry3dReportDto {
                     "type": "array",
                     "items": { "type": "array", "items": const_match }
                 },
-                "polymer_gap_runs": { "type": "array", "items": gap_run }
+                "polymer_gap_runs": { "type": "array", "items": gap_run },
+                "unresolved_spans": { "type": "array", "items": unresolved_span },
+                "partner_accession": { "type": ["string", "null"] },
+                "interface_cutoff_a": { "type": ["number", "null"] },
+                "interchain_contacts": { "type": "array", "items": interchain_contact },
+                "total_interchain_contacts": { "type": ["integer", "null"], "minimum": 0 },
+                "interchain_contacts_truncated": { "type": "boolean" },
+                "interchain_contacts_artifact_uri": { "type": ["string", "null"] }
             }
         })
     }

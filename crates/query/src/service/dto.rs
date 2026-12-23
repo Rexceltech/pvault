@@ -200,12 +200,66 @@ pub enum Measure3dTarget {
     ByAccession(String),
 }
 
+/// Closed 2-variant partner selector classification for inter-chain heavy-atom geometry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PartnerSelectorKind<'a> {
+    /// Scan all Biological Assembly 1 / same-frame staged complex partners (`"*"`).
+    AllAssemblyPartners,
+    /// Scan a specific named partner chain or accession (e.g., `"5GAF_i"`, `"i"`, `"B"`).
+    SpecificChain(&'a str),
+}
+
+/// Validated inter-chain heavy-atom partner geometry specification (`RM-196`,
+/// `INV-GEOM-INTERCHAIN-HEAVY-ATOM-1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartnerGeometrySpec {
+    pub partner_accession: String,
+    pub interface_cutoff_a: pvault_3d::InterfaceCutoffA,
+}
+
+impl PartnerGeometrySpec {
+    /// Parses optional `partner` and optional `interface_cutoff_a` (`0.5..=12.0 Å`, default `4.5 Å`).
+    ///
+    /// Empty or whitespace-only `partner` yields `Ok(None)` (still validating an explicit cutoff
+    /// if provided so callers receive immediate feedback on invalid cutoffs).
+    pub fn parse(
+        partner: Option<&str>,
+        interface_cutoff_a: Option<f32>,
+    ) -> Result<Option<Self>, pvault_storage::p3d::GeometryCoordError> {
+        let cutoff = match interface_cutoff_a {
+            Some(raw) => pvault_3d::InterfaceCutoffA::try_new(raw).map_err(|bad| {
+                pvault_storage::p3d::GeometryCoordError::InvalidInterfaceCutoff(format!("{bad}"))
+            })?,
+            None => pvault_3d::InterfaceCutoffA::DEFAULT,
+        };
+        let Some(clean) = partner.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            partner_accession: clean.to_owned(),
+            interface_cutoff_a: cutoff,
+        }))
+    }
+
+    /// Classifies this partner selector into wildcard (`"*"`) vs. single specific chain.
+    #[inline]
+    #[must_use]
+    pub fn selector_kind(&self) -> PartnerSelectorKind<'_> {
+        if self.partner_accession == "*" {
+            PartnerSelectorKind::AllAssemblyPartners
+        } else {
+            PartnerSelectorKind::SpecificChain(&self.partner_accession)
+        }
+    }
+}
+
 /// Domain query for `VaultService::measure_3d_geometry`.
 #[derive(Clone, Debug)]
 pub struct Geometry3dQuery {
     pub seq_id: SeqId,
     pub contact_pairs: Vec<ResidueContactQuery>,
     pub constellation: Option<ConstellationSpec>,
+    pub partner: Option<PartnerGeometrySpec>,
 }
 
 impl Geometry3dQuery {
@@ -217,6 +271,7 @@ impl Geometry3dQuery {
             seq_id,
             contact_pairs,
             constellation: None,
+            partner: None,
         }
     }
 
@@ -224,6 +279,13 @@ impl Geometry3dQuery {
     #[must_use]
     pub const fn with_constellation(mut self, spec: ConstellationSpec) -> Self {
         self.constellation = Some(spec);
+        self
+    }
+
+    /// Attaches an optional inter-chain heavy-atom partner specification (`RM-196`).
+    #[must_use]
+    pub fn with_partner(mut self, spec: PartnerGeometrySpec) -> Self {
+        self.partner = Some(spec);
         self
     }
 }
@@ -444,6 +506,20 @@ pub struct Measure3dGeometryReportWireDto {
     pub constellation_alternatives: Vec<Vec<ConstellationConstraintMatchDto<Canonical>>>,
     #[serde(default)]
     pub polymer_gap_runs: Vec<PolymerGapRun>,
+    #[serde(default)]
+    pub unresolved_spans: Vec<pvault_3d::UnresolvedPolymerSpanDto>,
+    #[serde(default)]
+    pub partner_accession: Option<String>,
+    #[serde(default)]
+    pub interface_cutoff_a: Option<f32>,
+    #[serde(default)]
+    pub interchain_contacts: Vec<pvault_3d::InterchainHeavyAtomContactDto>,
+    #[serde(default)]
+    pub total_interchain_contacts: Option<usize>,
+    #[serde(default)]
+    pub interchain_contacts_truncated: bool,
+    #[serde(default)]
+    pub interchain_contacts_artifact_uri: Option<String>,
 }
 
 impl Measure3dGeometryReportWireDto {
@@ -470,6 +546,13 @@ impl Measure3dGeometryReportWireDto {
             constellation_matches: rep.constellation_matches.clone(),
             constellation_alternatives: rep.constellation_alternatives.clone(),
             polymer_gap_runs: rep.polymer_gap_runs.clone(),
+            unresolved_spans: rep.unresolved_spans.clone(),
+            partner_accession: rep.partner_accession.clone(),
+            interface_cutoff_a: rep.interface_cutoff_a,
+            interchain_contacts: rep.interchain_contacts.clone(),
+            total_interchain_contacts: rep.total_interchain_contacts,
+            interchain_contacts_truncated: rep.interchain_contacts_truncated,
+            interchain_contacts_artifact_uri: rep.interchain_contacts_artifact_uri.clone(),
         }
     }
 }
@@ -502,6 +585,20 @@ impl Serialize for Measure3dGeometryReportWireDto {
             constellation_alternatives: &'a [Vec<ConstellationConstraintMatchDto<Canonical>>],
             #[serde(skip_serializing_if = "slice_is_empty")]
             polymer_gap_runs: &'a [PolymerGapRun],
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            unresolved_spans: &'a [pvault_3d::UnresolvedPolymerSpanDto],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            partner_accession: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            interface_cutoff_a: Option<f32>,
+            #[serde(skip_serializing_if = "slice_is_empty")]
+            interchain_contacts: &'a [pvault_3d::InterchainHeavyAtomContactDto],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            total_interchain_contacts: Option<usize>,
+            #[serde(skip_serializing_if = "is_false")]
+            interchain_contacts_truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            interchain_contacts_artifact_uri: Option<&'a str>,
         }
 
         const fn slice_is_empty<T>(s: &&[T]) -> bool {
@@ -527,6 +624,13 @@ impl Serialize for Measure3dGeometryReportWireDto {
             constellation_matches: show_matches.then_some(self.constellation_matches.as_slice()),
             constellation_alternatives: &self.constellation_alternatives,
             polymer_gap_runs: &self.polymer_gap_runs,
+            unresolved_spans: &self.unresolved_spans,
+            partner_accession: self.partner_accession.as_deref(),
+            interface_cutoff_a: self.interface_cutoff_a,
+            interchain_contacts: &self.interchain_contacts,
+            total_interchain_contacts: self.total_interchain_contacts,
+            interchain_contacts_truncated: self.interchain_contacts_truncated,
+            interchain_contacts_artifact_uri: self.interchain_contacts_artifact_uri.as_deref(),
         }
         .serialize(serializer)
     }
@@ -551,6 +655,9 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
         let pos1 = generator.subschema_for::<CanonicalPos1>();
         let const_match = generator.subschema_for::<ConstellationConstraintMatchDto<Canonical>>();
         let gap_run = generator.subschema_for::<PolymerGapRun>();
+        let unresolved_span = generator.subschema_for::<pvault_3d::UnresolvedPolymerSpanDto>();
+        let interchain_contact =
+            generator.subschema_for::<pvault_3d::InterchainHeavyAtomContactDto>();
         schemars::json_schema!({
             "type": "object",
             "required": [
@@ -581,7 +688,14 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
                     "type": "array",
                     "items": { "type": "array", "items": const_match }
                 },
-                "polymer_gap_runs": { "type": "array", "items": gap_run }
+                "polymer_gap_runs": { "type": "array", "items": gap_run },
+                "unresolved_spans": { "type": "array", "items": unresolved_span },
+                "partner_accession": { "type": ["string", "null"] },
+                "interface_cutoff_a": { "type": ["number", "null"] },
+                "interchain_contacts": { "type": "array", "items": interchain_contact },
+                "total_interchain_contacts": { "type": ["integer", "null"], "minimum": 0 },
+                "interchain_contacts_truncated": { "type": "boolean" },
+                "interchain_contacts_artifact_uri": { "type": ["string", "null"] }
             }
         })
     }

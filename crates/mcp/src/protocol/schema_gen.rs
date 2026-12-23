@@ -230,7 +230,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
             "Measure 3D Structure Geometry",
-            "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, surface geometry, and bound cofactor contacts on a 3D structure.",
+            "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, inter-chain heavy-atom contacts, surface geometry, and bound cofactor contacts on a 3D structure.",
         )?,
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
