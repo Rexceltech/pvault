@@ -563,6 +563,23 @@ impl CaBlockAabb {
         let dz = (self.min_z - pz).max(pz - self.max_z).max(0.0);
         dx * dx + dy * dy + dz * dz
     }
+
+    /// Exact squared Euclidean lower-bound distance between two 3D AABBs (`0.0` if overlapping or
+    /// if either block carries non-finite sentinel bounds).
+    #[inline]
+    #[must_use]
+    pub fn min_dist_sq_to_aabb(&self, other: &Self) -> f32 {
+        let dx = (self.min_x - other.max_x)
+            .max(other.min_x - self.max_x)
+            .max(0.0);
+        let dy = (self.min_y - other.max_y)
+            .max(other.min_y - self.max_y)
+            .max(0.0);
+        let dz = (self.min_z - other.max_z)
+            .max(other.min_z - self.max_z)
+            .max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
 }
 
 #[derive(Copy, Clone, Debug)]

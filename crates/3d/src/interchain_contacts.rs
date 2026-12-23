@@ -604,6 +604,59 @@ fn scan_single_partner_contacts(
     }
 }
 
+/// Computes the minimum squared $C_\alpha\text{–}C_\alpha$ distance between `a_atoms` and
+/// `b_atoms`, pruning `CaBlockAabb` pairs whose exact AABB lower bound strictly exceeds
+/// `prune_cap + 1e-3` (initialized from `upper_bound_d2` and tightened dynamically).
+///
+/// Exact for every pair with `d2 <= upper_bound_d2` (including exact ties for deterministic
+/// `SE(3)` pose tie-breaking); returns `f32::INFINITY` when all pairs lie above `upper_bound_d2`.
+#[must_use]
+pub fn min_ca_distance_sq_pruned(
+    a_atoms: &[BackboneResidueAtoms],
+    a_blocks: &[CaBlockAabb],
+    b_atoms: &[BackboneResidueAtoms],
+    upper_bound_d2: f32,
+) -> f32 {
+    if a_atoms.is_empty() || b_atoms.is_empty() {
+        return f32::INFINITY;
+    }
+    let b_blocks = CaBlockAabb::from_points_with(b_atoms, |a| a.ca);
+    let mut local_best = f32::INFINITY;
+    let mut prune_cap = upper_bound_d2;
+    for (bi, blk_a) in a_blocks.iter().enumerate() {
+        let i_start = bi * CA_BLOCK_LEN;
+        let i_end = (i_start + CA_BLOCK_LEN).min(a_atoms.len());
+        for (bj, blk_b) in b_blocks.iter().enumerate() {
+            if prune_cap.is_finite() && blk_a.min_dist_sq_to_aabb(blk_b) > prune_cap + 1e-3 {
+                continue;
+            }
+            let j_start = bj * CA_BLOCK_LEN;
+            let j_end = (j_start + CA_BLOCK_LEN).min(b_atoms.len());
+            for a in &a_atoms[i_start..i_end] {
+                if !is_finite_xyz(a.ca) {
+                    continue;
+                }
+                if prune_cap.is_finite() && blk_b.min_dist_sq_to_point(a.ca) > prune_cap + 1e-3 {
+                    continue;
+                }
+                for b in &b_atoms[j_start..j_end] {
+                    if !is_finite_xyz(b.ca) {
+                        continue;
+                    }
+                    let d2 = dist_sq(a.ca, b.ca);
+                    if d2.is_finite() && d2 < local_best {
+                        local_best = d2;
+                        if d2 < prune_cap {
+                            prune_cap = d2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    local_best
+}
+
 /// Scans exact all-heavy-atom inter-chain contacts between `self_chain` and one or more partner
 /// chains already transformed into `self_chain`'s coordinate frame
 /// (`INV-GEOM-INTERCHAIN-HEAVY-ATOM-1`).
@@ -1158,5 +1211,48 @@ mod tests {
         assert_eq!(spans[1].start_1based.get(), 109);
         assert_eq!(spans[1].end_1based.get(), 111);
         assert_eq!(spans[1].missing_len, 3);
+    }
+
+    #[test]
+    fn min_ca_distance_sq_pruned_matches_brute_force_and_preserves_ties() {
+        let mk_atom = |ca: [f32; 3]| BackboneResidueAtoms {
+            n: [ca[0] - 1.45, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.52, ca[1], ca[2]],
+            o: [ca[0] + 1.52, ca[1] + 1.23, ca[2]],
+            cb: [ca[0], ca[1] - 1.52, ca[2]],
+        };
+        let a_atoms: Vec<BackboneResidueAtoms> = (0_u16..70)
+            .map(|i| mk_atom([0.0, 0.0, f32::from(i) * 3.8]))
+            .collect();
+        let mut b_atoms: Vec<BackboneResidueAtoms> = (0_u16..70)
+            .map(|i| mk_atom([4.0, 0.0, f32::from(i) * 3.8 + 1.5]))
+            .collect();
+        b_atoms[50] = mk_atom([f32::NAN, 0.0, 0.0]);
+        let a_blocks = CaBlockAabb::from_points_with(&a_atoms, |a| a.ca);
+
+        let mut brute = f32::INFINITY;
+        for a in &a_atoms {
+            for b in &b_atoms {
+                if is_finite_xyz(a.ca) && is_finite_xyz(b.ca) {
+                    brute = brute.min(dist_sq(a.ca, b.ca));
+                }
+            }
+        }
+        let exact = min_ca_distance_sq_pruned(&a_atoms, &a_blocks, &b_atoms, f32::INFINITY);
+        assert!((exact - brute).abs() < 1e-5, "exact={exact}, brute={brute}");
+        // Exact tie preservation (upper_bound_d2 == brute)
+        let tied = min_ca_distance_sq_pruned(&a_atoms, &a_blocks, &b_atoms, brute);
+        assert!((tied - brute).abs() < 1e-5, "tied={tied}, brute={brute}");
+        // Tight upper bound below true minimum never under-reports (even with a NaN sentinel block)
+        let pruned_with_nan =
+            min_ca_distance_sq_pruned(&a_atoms, &a_blocks, &b_atoms, brute * 0.25);
+        assert!(pruned_with_nan >= brute - 1e-5);
+        // On clean finite coordinates, a tight upper bound below true minimum prunes all blocks
+        let b_clean: Vec<BackboneResidueAtoms> = (0_u16..70)
+            .map(|i| mk_atom([4.0, 0.0, f32::from(i) * 3.8 + 1.5]))
+            .collect();
+        let pruned_clean = min_ca_distance_sq_pruned(&a_atoms, &a_blocks, &b_clean, brute * 0.25);
+        assert!(pruned_clean.is_infinite());
     }
 }

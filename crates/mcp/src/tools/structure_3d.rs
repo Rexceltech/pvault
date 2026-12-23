@@ -23,6 +23,19 @@ struct SubcladeExportArtifacts {
     exported_bytes: Option<usize>,
 }
 
+/// Conservative upper-bound estimate of the final JSON-RPC 2.0 `TextContentOnly` wire frame size
+/// for a serialized tool payload `raw_json`, accounting for double-encoding `"`/`\`/control-byte
+/// escapes plus the JSON-RPC wrapper and spill-metadata fields (`INV-5.1`,
+/// `INV-GEOM-MCP-BOUNDED-SPILL-5`).
+fn estimated_text_content_frame_bytes(raw_json: &[u8]) -> usize {
+    const JSONRPC_ENVELOPE_AND_SPILL_META_HEADROOM: usize = 320;
+    let escapes = raw_json
+        .iter()
+        .filter(|&&b| b == b'"' || b == b'\\' || b < 0x20)
+        .count();
+    raw_json.len() + escapes + JSONRPC_ENVELOPE_AND_SPILL_META_HEADROOM
+}
+
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 4: `pvault_inspect_cluster`
     /// Uses `VaultService::inspect_cluster_filtered` backed by $O(1)$ per-`DeltaOp::Match` difference-array
@@ -368,7 +381,6 @@ impl<S: VaultStorage> McpServer<S> {
     /// optional inter-chain all-heavy-atom contacts (with `> 64` / `< 16 KiB` `pvault://artifact/r_*` spill).
     pub(crate) fn tool_measure_3d_geometry(&mut self, args: &Value) -> anyhow::Result<Value> {
         const MAX_INLINE_MCP_INTERCHAIN_CONTACTS: usize = 64;
-        const INLINE_SPILL_TRIGGER_BYTES: usize = crate::MAX_MCP_RESPONSE_BYTES - 1_536;
 
         let params: Measure3dGeometryParams =
             deserialize_mcp_params("pvault_measure_3d_geometry", args)?;
@@ -431,9 +443,11 @@ impl<S: VaultStorage> McpServer<S> {
                 .unwrap_or(wire.interchain_contacts.len());
             wire.total_interchain_contacts = Some(total);
             let exceeds_count = wire.interchain_contacts.len() > MAX_INLINE_MCP_INTERCHAIN_CONTACTS;
-            let exceeds_bytes = !exceeds_count
-                && serde_json::to_vec(&wire).is_ok_and(|b| b.len() >= INLINE_SPILL_TRIGGER_BYTES);
-            if exceeds_count || exceeds_bytes {
+            let exceeds_escaped_frame = !exceeds_count
+                && serde_json::to_vec(&wire).is_ok_and(|raw| {
+                    estimated_text_content_frame_bytes(&raw) >= crate::MAX_MCP_RESPONSE_BYTES
+                });
+            if exceeds_count || exceeds_escaped_frame {
                 let full_table_json = serde_json::to_string_pretty(&json!({
                     "accession": wire.accession,
                     "partner_accession": wire.partner_accession,

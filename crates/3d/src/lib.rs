@@ -103,7 +103,8 @@ pub use crate::interchain_contacts::{
     MIN_INTERCHAIN_HEAVY_ATOM_CUTOFF_A, ResiduePairHeavyAtomMeasurement, UnresolvedPolymerSpanDto,
     build_canonical_pos1_map, compute_disulfide_strain_energy,
     compute_disulfide_strain_energy_from_atoms, derive_unresolved_polymer_spans, max_ca_reach_a,
-    measure_residue_pair_heavy_atoms, scan_interchain_heavy_atom_contacts,
+    measure_residue_pair_heavy_atoms, min_ca_distance_sq_pruned,
+    scan_interchain_heavy_atom_contacts,
 };
 pub use crate::membrane_slab::{
     MEMBRANE_INTERFACE_FLANK_RESIDUES, MEMBRANE_SLAB_INTERFACE_PAD_A, MembraneResidueLabel,
@@ -125,6 +126,7 @@ pub use crate::projection::{
     SceneAtomMsaMap, SceneDomainBrick, SceneMsaProjectionSpec, project_3d_scene_to_msa,
 };
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
+pub use crate::state3di::CaBlockAabb;
 pub use crate::state3di::{extract_3di_descriptors_with_gaps, extract_3di_sequence_with_gaps};
 pub use pvault_core::types::apply_se3_transform_coords;
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};

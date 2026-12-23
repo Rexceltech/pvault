@@ -21,8 +21,9 @@ use super::staged::{
 };
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun, dist_sq};
 use pvault_3d::{
-    HeavyAtomChainView, InterfaceCutoffA, build_canonical_pos1_map,
-    measure_residue_pair_heavy_atoms, scan_interchain_heavy_atom_contacts,
+    CaBlockAabb, HeavyAtomChainView, InterfaceCutoffA, MAX_TWO_RESIDUE_CA_REACH_A,
+    build_canonical_pos1_map, measure_residue_pair_heavy_atoms, min_ca_distance_sq_pruned,
+    scan_interchain_heavy_atom_contacts,
 };
 use pvault_core::types::{
     CanonicalPos1, CanonicalPosError, P3dChainId, RawAssemblyOp, RawRefSeqSegment,
@@ -256,38 +257,11 @@ fn format_assembly_partner_hint(
     }
 }
 
-fn min_ca_distance_sq_between(
-    a_atoms: &[BackboneResidueAtoms],
-    b_atoms: &[BackboneResidueAtoms],
-) -> f32 {
-    let mut best = f32::INFINITY;
-    for a in a_atoms {
-        if !(a.ca[0].is_finite() && a.ca[1].is_finite() && a.ca[2].is_finite()) {
-            continue;
-        }
-        for b in b_atoms {
-            if !(b.ca[0].is_finite() && b.ca[1].is_finite() && b.ca[2].is_finite()) {
-                continue;
-            }
-            let d2 = dist_sq(a.ca, b.ca);
-            if d2.is_finite() && d2 < best {
-                best = d2;
-            }
-        }
-    }
-    best
-}
-
-fn build_prepared_partner(
+fn build_prepared_partner_from_atoms(
     loaded: ResolvedP3dChain,
     chain_label: String,
-    rel_op: Option<&RawAssemblyOp>,
-) -> anyhow::Result<PreparedPartnerChain> {
-    let raw_atoms = loaded.ensemble.state0.reconstruct_full(&loaded.residues)?;
-    let atoms = match rel_op {
-        Some(op) if !op.is_exact_identity() => transform_backbone_atoms_by_op(&raw_atoms, op),
-        _ => raw_atoms,
-    };
+    atoms: Vec<BackboneResidueAtoms>,
+) -> PreparedPartnerChain {
     let origin_0based = loaded.span.start().get();
     let canon_gap_runs =
         canonicalize_polymer_gap_runs(&loaded.ensemble.state0.gap_runs, loaded.residues.len())
@@ -299,7 +273,7 @@ fn build_prepared_partner(
         &loaded.ref_segments,
         RefSegmentTarget::PrimaryAccession,
     );
-    Ok(PreparedPartnerChain {
+    PreparedPartnerChain {
         chain_label,
         residues: loaded.residues,
         atoms,
@@ -308,7 +282,7 @@ fn build_prepared_partner(
         canon_gap_runs,
         ref_segments: loaded.ref_segments,
         pos1_map,
-    })
+    }
 }
 
 fn resolve_assembly1_self_op(
@@ -391,21 +365,111 @@ fn assign_symmetry_partner_labels(
     }
 }
 
-fn load_all_assembly1_p3d_partners<F>(
+struct UniqueAssemblyPartner {
+    loaded: ResolvedP3dChain,
+    local_atoms: Vec<BackboneResidueAtoms>,
+    pos1_map: Vec<Option<CanonicalPos1>>,
+    /// Passing symmetry mates: `(label, None)` borrows `local_atoms` zero-copy for exact identity
+    /// ops; `(label, Some(transformed))` holds the transformed atoms for non-identity ops.
+    passing_mates: Vec<(String, Option<Vec<BackboneResidueAtoms>>)>,
+}
+
+#[derive(Copy, Clone)]
+struct AssemblyWildcardScanCtx {
+    self_cid: P3dChainId,
+    self_sphere: Option<([f32; 3], f32)>,
+    cutoff: InterfaceCutoffA,
+}
+
+fn build_unique_assembly_partner(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    ctx: AssemblyWildcardScanCtx,
+    partner_cid: P3dChainId,
+    canon_loaded: ResolvedP3dChain,
+    rel_ops: &[RawAssemblyOp],
+) -> Option<UniqueAssemblyPartner> {
+    let local_atoms = canon_loaded
+        .ensemble
+        .state0
+        .reconstruct_full(&canon_loaded.residues)
+        .ok()?;
+    let partner_sphere = compute_atoms_bounding_sphere(&local_atoms);
+    let base_label = p3d_chain_primary_accession(p3d, partner_cid).map_or_else(
+        || chain_suffix_label(&canon_loaded.accession).to_owned(),
+        |acc| chain_suffix_label(&acc).to_owned(),
+    );
+    let labels = assign_symmetry_partner_labels(&base_label, partner_cid == ctx.self_cid, rel_ops);
+    let max_sep_sq = match (ctx.self_sphere, partner_sphere) {
+        (Some((_, sr)), Some((_, pr))) => {
+            let max_sep = sr + pr + ctx.cutoff.angstroms() + MAX_TWO_RESIDUE_CA_REACH_A + 1e-2;
+            Some(max_sep * max_sep)
+        }
+        _ => None,
+    };
+    let mut passing_mates = Vec::new();
+    for (rel_op, label) in rel_ops.iter().zip(labels) {
+        if let (Some((sc, _)), Some((pc, _)), Some(limit_sq)) =
+            (ctx.self_sphere, partner_sphere, max_sep_sq)
+            && dist_sq(sc, rel_op.transform_point(pc)) > limit_sq
+        {
+            continue;
+        }
+        let transformed = if rel_op.is_exact_identity() {
+            None
+        } else {
+            Some(transform_backbone_atoms_by_op(&local_atoms, rel_op))
+        };
+        passing_mates.push((label, transformed));
+    }
+    if passing_mates.is_empty() {
+        return None;
+    }
+    let origin_0based = canon_loaded.span.start().get();
+    let canon_gap_runs = canonicalize_polymer_gap_runs(
+        &canon_loaded.ensemble.state0.gap_runs,
+        canon_loaded.residues.len(),
+    );
+    let pos1_map = build_canonical_pos1_map(
+        origin_0based,
+        canon_loaded.residues.len(),
+        canon_gap_runs.as_ref(),
+        &canon_loaded.ref_segments,
+        RefSegmentTarget::PrimaryAccession,
+    );
+    Some(UniqueAssemblyPartner {
+        loaded: canon_loaded,
+        local_atoms,
+        pos1_map,
+        passing_mates,
+    })
+}
+
+fn scan_all_assembly1_p3d_partners<F>(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     self_cid: P3dChainId,
-    self_atoms: &[BackboneResidueAtoms],
+    self_view: &HeavyAtomChainView<'_>,
+    cutoff: InterfaceCutoffA,
     canonicalize: &mut F,
-) -> Vec<PreparedPartnerChain>
+) -> Vec<pvault_3d::InterchainHeavyAtomContactDto>
 where
     F: FnMut(ResolvedP3dChain) -> ResolvedP3dChain,
 {
     let Some((dedup_ops, self_idx, self_op)) = resolve_assembly1_self_op(p3d, self_cid) else {
         return Vec::new();
     };
-    let grouped =
-        collect_non_self_rel_ops_by_chain(&dedup_ops, self_idx, &self_op, self_cid, self_atoms);
-    let mut prepared = Vec::new();
+    let grouped = collect_non_self_rel_ops_by_chain(
+        &dedup_ops,
+        self_idx,
+        &self_op,
+        self_cid,
+        self_view.atoms,
+    );
+    let scan_ctx = AssemblyWildcardScanCtx {
+        self_cid,
+        self_sphere: compute_atoms_bounding_sphere(self_view.atoms),
+        cutoff,
+    };
+    let mut cached_partners: Vec<UniqueAssemblyPartner> = Vec::new();
     for (raw_cid, rel_ops) in grouped {
         let Some(partner_cid) = P3dChainId::new(raw_cid) else {
             continue;
@@ -414,39 +478,77 @@ where
             continue;
         };
         let canon_loaded = canonicalize(raw_loaded);
-        let base_label = p3d_chain_primary_accession(p3d, partner_cid).map_or_else(
-            || chain_suffix_label(&canon_loaded.accession).to_owned(),
-            |acc| chain_suffix_label(&acc).to_owned(),
-        );
-        let labels = assign_symmetry_partner_labels(&base_label, partner_cid == self_cid, &rel_ops);
-        for (rel_op, label) in rel_ops.iter().zip(labels) {
-            if let Ok(p) = build_prepared_partner(canon_loaded.clone(), label, Some(rel_op)) {
-                prepared.push(p);
-            }
+        if let Some(up) =
+            build_unique_assembly_partner(p3d, scan_ctx, partner_cid, canon_loaded, &rel_ops)
+        {
+            cached_partners.push(up);
         }
     }
-    prepared
+    let views: Vec<HeavyAtomChainView<'_>> = cached_partners
+        .iter()
+        .flat_map(|up| {
+            up.passing_mates
+                .iter()
+                .map(|(label, opt_atoms)| HeavyAtomChainView {
+                    chain_label: label.as_str(),
+                    residues: &up.loaded.residues,
+                    atoms: opt_atoms.as_deref().unwrap_or(&up.local_atoms),
+                    frame: &up.loaded.ensemble.state0,
+                    pos1_map: &up.pos1_map,
+                })
+        })
+        .collect();
+    scan_interchain_heavy_atom_contacts(self_view, &views, cutoff)
 }
 
 struct BestSymmetryMate {
     min_d2: f32,
     pose_key: (u32, [i32; 9], [i32; 3]),
-    op: RawAssemblyOp,
+    atoms: Vec<BackboneResidueAtoms>,
 }
 
-fn select_closest_assembly1_mate(
+fn select_closest_assembly1_mate_atoms(
     self_atoms: &[BackboneResidueAtoms],
-    local_partner_atoms: &[BackboneResidueAtoms],
+    local_partner_atoms: Vec<BackboneResidueAtoms>,
     rel_ops: &[RawAssemblyOp],
-) -> Option<RawAssemblyOp> {
+) -> Option<Vec<BackboneResidueAtoms>> {
+    if rel_ops.is_empty() {
+        return None;
+    }
+    if rel_ops.len() == 1 {
+        let op = &rel_ops[0];
+        return Some(if op.is_exact_identity() {
+            local_partner_atoms
+        } else {
+            transform_backbone_atoms_by_op(&local_partner_atoms, op)
+        });
+    }
+    let self_blocks = CaBlockAabb::from_points_with(self_atoms, |a| a.ca);
+    let self_sphere = compute_atoms_bounding_sphere(self_atoms);
+    let partner_sphere = compute_atoms_bounding_sphere(&local_partner_atoms);
     let mut chosen: Option<BestSymmetryMate> = None;
     for &rel_op in rel_ops {
+        if let (Some((sc, sr)), Some((pc, pr))) = (self_sphere, partner_sphere)
+            && let Some(best) = &chosen
+            && best.min_d2.is_finite()
+        {
+            let center_d = dist_sq(sc, rel_op.transform_point(pc)).sqrt();
+            let lower_bound = (center_d - sr - pr).max(0.0);
+            if lower_bound * lower_bound > best.min_d2 + 1e-3 {
+                continue;
+            }
+        }
         let candidate_atoms = if rel_op.is_exact_identity() {
-            std::borrow::Cow::Borrowed(local_partner_atoms)
+            std::borrow::Cow::Borrowed(local_partner_atoms.as_slice())
         } else {
-            std::borrow::Cow::Owned(transform_backbone_atoms_by_op(local_partner_atoms, &rel_op))
+            std::borrow::Cow::Owned(transform_backbone_atoms_by_op(
+                &local_partner_atoms,
+                &rel_op,
+            ))
         };
-        let min_d2 = min_ca_distance_sq_between(self_atoms, candidate_atoms.as_ref());
+        let upper_d2 = chosen.as_ref().map_or(f32::INFINITY, |b| b.min_d2);
+        let min_d2 =
+            min_ca_distance_sq_pruned(self_atoms, &self_blocks, candidate_atoms.as_ref(), upper_d2);
         let pose_key = canonical_se3_pose_key(&rel_op);
         let better = match &chosen {
             None => true,
@@ -461,11 +563,11 @@ fn select_closest_assembly1_mate(
             chosen = Some(BestSymmetryMate {
                 min_d2,
                 pose_key,
-                op: rel_op,
+                atoms: candidate_atoms.into_owned(),
             });
         }
     }
-    chosen.map(|c| c.op)
+    chosen.map(|c| c.atoms)
 }
 
 fn load_specific_p3d_partner<F>(
@@ -484,39 +586,44 @@ where
     let is_homomer = partner_cid == self_cid;
     let base_label = chain_suffix_label(&partner_acc).to_owned();
     let canon_loaded = canonicalize(p3d.load_chain(partner_cid)?);
+    let local_atoms = canon_loaded
+        .ensemble
+        .state0
+        .reconstruct_full(&canon_loaded.residues)?;
 
-    let best_rel_op = if let Some((dedup_ops, self_idx, self_op)) =
-        resolve_assembly1_self_op(p3d, self_cid)
-    {
-        let grouped =
-            collect_non_self_rel_ops_by_chain(&dedup_ops, self_idx, &self_op, self_cid, self_atoms);
-        if let Some(rel_ops) = grouped.get(&partner_cid.get()) {
-            let local_atoms = canon_loaded
-                .ensemble
-                .state0
-                .reconstruct_full(&canon_loaded.residues)?;
-            select_closest_assembly1_mate(self_atoms, &local_atoms, rel_ops)
-        } else {
-            None
+    let assembly_rel_ops =
+        resolve_assembly1_self_op(p3d, self_cid).and_then(|(dedup_ops, self_idx, self_op)| {
+            let mut grouped = collect_non_self_rel_ops_by_chain(
+                &dedup_ops, self_idx, &self_op, self_cid, self_atoms,
+            );
+            grouped.remove(&partner_cid.get())
+        });
+
+    let partner_atoms = match assembly_rel_ops {
+        Some(rel_ops) if !rel_ops.is_empty() => {
+            select_closest_assembly1_mate_atoms(self_atoms, local_atoms, &rel_ops).ok_or_else(
+                || GeometryCoordError::NoPartnerSymmetryMate {
+                    target: self_p3d_acc.to_owned(),
+                    partner: partner_req.to_owned(),
+                },
+            )?
         }
-    } else {
-        None
+        _ if is_homomer => {
+            return Err(GeometryCoordError::NoPartnerSymmetryMate {
+                target: self_p3d_acc.to_owned(),
+                partner: partner_req.to_owned(),
+            }
+            .into());
+        }
+        _ => local_atoms,
     };
-
-    if is_homomer && best_rel_op.is_none() {
-        return Err(GeometryCoordError::NoPartnerSymmetryMate {
-            target: self_p3d_acc.to_owned(),
-            partner: partner_req.to_owned(),
-        }
-        .into());
-    }
 
     let partner_label = if is_homomer {
         format!("{base_label}#sym1")
     } else {
         base_label
     };
-    let prepared = build_prepared_partner(canon_loaded, partner_label, best_rel_op.as_ref())?;
+    let prepared = build_prepared_partner_from_atoms(canon_loaded, partner_label, partner_atoms);
     Ok((prepared, partner_acc))
 }
 
@@ -626,18 +733,13 @@ where
 
     match spec.selector_kind() {
         PartnerSelectorKind::AllAssemblyPartners => {
-            let partners = load_all_assembly1_p3d_partners(
+            let contacts = scan_all_assembly1_p3d_partners(
                 p3d,
                 self_cid,
-                &self_atoms,
+                &self_view,
+                spec.interface_cutoff_a,
                 &mut canonicalize_partner,
             );
-            let views: Vec<HeavyAtomChainView<'_>> = partners
-                .iter()
-                .map(PreparedPartnerChain::as_heavy_view)
-                .collect();
-            let contacts =
-                scan_interchain_heavy_atom_contacts(&self_view, &views, spec.interface_cutoff_a);
             stamp_interchain_contacts(report, "*".to_owned(), spec.interface_cutoff_a, contacts);
         }
         PartnerSelectorKind::SpecificChain(partner_req) => {

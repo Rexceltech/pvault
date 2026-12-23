@@ -4043,6 +4043,134 @@ fn test_measure_3d_geometry_interchain_staged_spill_under_inv_5_1() -> anyhow::R
     Ok(())
 }
 
+fn build_exact_contact_count_staged_pdb(n_contacts: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut pdb = String::new();
+    let mut serial = 1usize;
+    for (ch_lbl, dx) in [('A', 0.0_f32), ('B', 3.4_f32)] {
+        for idx in 0..n_contacts {
+            let res_num = idx + 1;
+            let z = f32::from(u16::try_from(idx).expect("idx fits u16")) * 8.0;
+            for (name, pt, elem) in [
+                (" N  ", [dx - 1.2, 0.0, z], "N"),
+                (" CA ", [dx, 0.0, z], "C"),
+                (" C  ", [dx + 1.2, 0.0, z], "C"),
+                (" O  ", [dx + 1.2, 1.2, z], "O"),
+                (" CB ", [dx, -1.5, z], "C"),
+            ] {
+                let _ = writeln!(
+                    pdb,
+                    "ATOM  {serial:>5} {name} ALA {ch_lbl}{res_num:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 20.00          {elem:>2}",
+                    pt[0], pt[1], pt[2],
+                );
+                serial += 1;
+            }
+        }
+        pdb.push_str("TER\n");
+    }
+    pdb.push_str("END\n");
+    pdb
+}
+
+#[test]
+fn test_measure_3d_geometry_sub_64_contact_escaped_frame_emits_artifact_uri() -> anyhow::Result<()>
+{
+    use serde_json::json;
+    use std::sync::Arc;
+
+    // 61 contacts (<= 64 inline cap) + 6 residue_pairs: raw JSON sits around ~14 KiB
+    // (< 14,848 B), but JSON-RPC TextContentOnly quote-escaping pushes the wire frame
+    // past 16,384 B; tool_measure_3d_geometry MUST spill before compaction trims contacts.
+    let tmp = tempfile::tempdir()?;
+    let pdb = build_exact_contact_count_staged_pdb(61);
+    let parsed = pvault_3d::pdb_ingest::parse_inline_structure_chains(&pdb, Some("sub64.pdb"))?;
+    let bundle =
+        Arc::new(pvault_query::service::StagedStructureBundle::from_parsed_inline(&parsed));
+    let handle = "@s_abcdef0123456789";
+    let mut mcp = build_cross_tool_contracts_server(&tmp)?.with_staged_structure_resolver(
+        Arc::new(InMemoryStagedResolver {
+            handle: handle.to_owned(),
+            bundle,
+        }),
+    );
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 93,
+        "method": "tools/call",
+        "params": {
+            "name": "pvault_measure_3d_geometry",
+            "arguments": {
+                "accession": format!("{handle}#A"),
+                "partner": "B",
+                "residue_pairs": [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]
+            }
+        }
+    });
+    let resp_str = mcp.handle_jsonrpc(serde_json::from_value(req)?)?;
+    assert!(
+        resp_str.len() < crate::MAX_MCP_RESPONSE_BYTES,
+        "MCP frame {} B must stay < {} B (INV-5.1)",
+        resp_str.len(),
+        crate::MAX_MCP_RESPONSE_BYTES
+    );
+    let resp_val: serde_json::Value = serde_json::from_str(&resp_str)?;
+    let inner: serde_json::Value = serde_json::from_str(
+        resp_val["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content text"),
+    )?;
+    let total_c = inner["total_interchain_contacts"]
+        .as_u64()
+        .expect("total_interchain_contacts");
+    assert_eq!(total_c, 61, "exact 61-contact sub-cap fixture");
+    assert_eq!(inner["interchain_contacts_truncated"].as_bool(), Some(true));
+    let art_uri = inner["interchain_contacts_artifact_uri"]
+        .as_str()
+        .expect("sub-64 byte-compacted response MUST emit pvaut://artifact/r_* URI");
+    assert!(art_uri.starts_with("pvault://artifact/r_"));
+
+    // Reconstruct the full lossless artifact across paged resources/read chunks.
+    let mut full_art_text = String::new();
+    let (base_uri, _) = art_uri.split_once('?').unwrap_or((art_uri, ""));
+    let mut next_offset: Option<u64> = Some(0);
+    let mut page_id = 94u64;
+    while let Some(off) = next_offset {
+        let read_req = json!({
+            "jsonrpc": "2.0",
+            "id": page_id,
+            "method": "resources/read",
+            "params": { "uri": format!("{base_uri}?offset={off}&limit=12000") }
+        });
+        page_id += 1;
+        let read_str = mcp.handle_jsonrpc(serde_json::from_value(read_req)?)?;
+        assert!(read_str.len() < crate::MAX_MCP_RESPONSE_BYTES);
+        let read_val: serde_json::Value = serde_json::from_str(&read_str)?;
+        let env: serde_json::Value = serde_json::from_str(
+            read_val["result"]["contents"][0]["text"]
+                .as_str()
+                .expect("artifact contents text"),
+        )?;
+        assert_eq!(env["kind"].as_str(), Some("interchain_contacts"));
+        full_art_text.push_str(env["text"].as_str().expect("artifact text"));
+        next_offset = if env["has_more"].as_bool() == Some(true) {
+            env["next_offset"].as_u64()
+        } else {
+            None
+        };
+    }
+    let full_art: serde_json::Value = serde_json::from_str(&full_art_text)?;
+    assert_eq!(full_art["total_interchain_contacts"].as_u64(), Some(61));
+    assert_eq!(
+        full_art["interchain_contacts"]
+            .as_array()
+            .expect("full contacts")
+            .len(),
+        61
+    );
+    Ok(())
+}
+
 fn build_e59_multi_cluster_mcp_fixture() -> anyhow::Result<(
     tempfile::TempDir,
     crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
