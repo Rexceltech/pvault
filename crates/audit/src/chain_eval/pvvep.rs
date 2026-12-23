@@ -2163,7 +2163,10 @@ pub(crate) fn prepare_indel_3d_bundle(
 enum PairwiseEditClassification {
     ExactWt,
     PureSubstitutions(Vec<(usize, u8)>),
-    IndelOrMixed { mutated_positions: u16 },
+    IndelOrMixed {
+        mutated_positions: u16,
+        reference_pct_id: f32,
+    },
 }
 
 fn classify_pairwise_edits(query: &[Residue], reference: &[Residue]) -> PairwiseEditClassification {
@@ -2185,8 +2188,11 @@ fn classify_pairwise_edits(query: &[Residue], reference: &[Residue]) -> Pairwise
         };
     }
     let pair_id = compute_pairwise_indel_consistent_identity(query, reference);
+    let global =
+        super::outcomes::GlobalIndelEditStats::from_pairwise(query.len(), reference.len(), pair_id);
     PairwiseEditClassification::IndelOrMixed {
-        mutated_positions: pair_id.total_mutated_positions.max(1),
+        mutated_positions: global.mutated_positions.max(1),
+        reference_pct_id: global.pct_id_rounded_1dp(),
     }
 }
 
@@ -2332,6 +2338,19 @@ fn build_highlight_frame_map<'a>(
     }
 }
 
+fn pure_substitution_pct_id_1dp(ref_len: usize, num_muts: usize) -> f32 {
+    if ref_len == 0 {
+        return 0.0;
+    }
+    let exact = ref_len.saturating_sub(num_muts);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "protein sequence lengths are <= MAX_SEQ_LEN (32768), well within exact f32 mantissa (2^24)"
+    )]
+    let pct = (exact as f32) * 100.0 / (ref_len as f32);
+    ((pct.clamp(0.0, 100.0)) * 10.0).round() / 10.0
+}
+
 fn score_single_construct_on_landscape(
     landscape: &PvvepProteinLandscape,
     query_residues: &[Residue],
@@ -2341,9 +2360,6 @@ fn score_single_construct_on_landscape(
     intent: pvault_core::biophysics::ConstructCompartmentIntent,
     layer2_ctx: Option<&AuditIndelLayer2Context>,
 ) -> Option<PvvepSingleScoredResult> {
-    let pair_id =
-        compute_pairwise_indel_consistent_identity(query_residues, &landscape.ref_residues);
-    let pct_id = pair_id.pct_id_rounded_1dp();
     let frame_map =
         build_highlight_frame_map(&landscape.ref_residues, query_residues, query_start_offset0);
     let (top_stabilizing, top_compensatory_pairs) =
@@ -2352,22 +2368,24 @@ fn score_single_construct_on_landscape(
         );
     let mut res = match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
         PairwiseEditClassification::ExactWt => {
-            build_exact_wt_single_result(landscape, reference_accession, pct_id)
+            build_exact_wt_single_result(landscape, reference_accession, 100.0)
         }
         PairwiseEditClassification::PureSubstitutions(muts) => {
+            let pct_id = pure_substitution_pct_id_1dp(landscape.ref_residues.len(), muts.len());
             score_pure_substitutions_single_result(landscape, &muts, reference_accession, pct_id)?
         }
-        PairwiseEditClassification::IndelOrMixed { mutated_positions } => {
-            score_indel_single_result(
-                landscape,
-                query_residues,
-                mutated_positions,
-                reference_accession,
-                pct_id,
-                intent,
-                layer2_ctx,
-            )?
-        }
+        PairwiseEditClassification::IndelOrMixed {
+            mutated_positions,
+            reference_pct_id,
+        } => score_indel_single_result(
+            landscape,
+            query_residues,
+            mutated_positions,
+            reference_accession,
+            reference_pct_id,
+            intent,
+            layer2_ctx,
+        )?,
     };
     res.summary.top_stabilizing = top_stabilizing;
     res.summary.top_compensatory_pairs = top_compensatory_pairs;
@@ -2548,6 +2566,15 @@ pub(crate) struct Pvvep3dOnlyEvalInput<'a> {
     pub(crate) preserve_exact_wt_zero_nn: bool,
     pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
     pub(crate) parent_layer2_ctx: Option<&'a AuditIndelLayer2Context>,
+    pub(crate) expressed_leader: super::outcomes::ExpressedLeaderContext<'a>,
+}
+
+/// Cohesive return type for standalone `Pvvep3dOnly` evaluation pairing the resolved
+/// [`FitnessEvalOutcome`] with its construct-vs-parent [`ExplicitParentGlocalCrop`] (invariant
+/// under 3D-template domain narrowing; `RCA-2`).
+pub(crate) struct Pvvep3dOnlyOutcome {
+    pub(crate) outcome: FitnessEvalOutcome,
+    pub(crate) glocal_crop: super::outcomes::ExplicitParentGlocalCrop,
 }
 
 struct GlocalVepParentSlice<'a> {
@@ -2558,6 +2585,7 @@ struct GlocalVepParentSlice<'a> {
     parent_sub: &'a [Residue],
     ref_to_atom: Vec<Option<usize>>,
     initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption,
+    glocal_crop: super::outcomes::ExplicitParentGlocalCrop,
 }
 
 struct Modeled3dParentAlignmentStats {
@@ -2708,7 +2736,20 @@ fn restrict_parent_slice_to_3d_domain<'a>(
         parent_sub,
         ref_to_atom: narrowed_ref_to_atom,
         initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption::None,
+        glocal_crop: super::outcomes::ExplicitParentGlocalCrop::default(),
     })
+}
+
+/// Cohesive input specification for [`resolve_glocal_vep_pre_bounds`] and
+/// `stage2_eval::resolve_stage2_explicit_parent_slice_bounds` (`RCA-1`, `RCA-2`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ExplicitParentSliceBoundsInput<'a> {
+    pub(crate) mature_len: usize,
+    pub(crate) parent_residues: &'a [Residue],
+    pub(crate) aln: &'a super::domain_cover::AlignedExplicitParentSlice,
+    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    pub(crate) parent_leader: Option<AuditPredictedLeaderSpan>,
+    pub(crate) expressed_leader: super::outcomes::ExpressedLeaderContext<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2719,44 +2760,105 @@ pub(crate) struct GlocalVepPreBounds {
     pub(crate) p_hi_pre: usize,
     pub(crate) retain_secreted_leader: bool,
     pub(crate) initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption,
+    pub(crate) glocal_crop: super::outcomes::ExplicitParentGlocalCrop,
 }
 
-pub(crate) fn resolve_glocal_vep_pre_bounds(
-    mature_len: usize,
-    parent_len: usize,
-    aln: &super::domain_cover::AlignedExplicitParentSlice,
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-    parent_leader: Option<AuditPredictedLeaderSpan>,
-) -> GlocalVepPreBounds {
-    let (fq, last_q, fp, last_p) = (aln.q_lo, aln.q_hi, aln.p_lo, aln.p_hi);
-    let m1_exempt = aln.initiator_m1_exemption.is_exempt();
-    let excised_leader_end0 = stage2_excised_leader_end0(fp, parent_leader);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedExplicitParentNTerm {
+    pub(crate) q_lo: usize,
+    pub(crate) p_lo: usize,
+    pub(crate) retain_secreted_leader: bool,
+    pub(crate) initiator_m1_exemption: super::domain_cover::InitiatorMet1Exemption,
+    pub(crate) omitted_n_aa: usize,
+}
+
+struct ExplicitParentNTermLeaderPlan {
+    severe_post_leader_trunc: bool,
+    post_leader_omitted: usize,
+    retain_secreted_leader: bool,
+    leader_exempt_end0: Option<usize>,
+    short_n_trunc: bool,
+}
+
+fn plan_explicit_parent_n_term_leader(
+    inp: &ExplicitParentSliceBoundsInput<'_>,
+) -> ExplicitParentNTermLeaderPlan {
+    use super::outcomes::{ExpressedLeaderRetention, ResolvedExpressedLeader};
+
+    let fp = inp.aln.p_lo;
+    let m1_exempt = inp.aln.initiator_m1_exemption.is_exempt();
+    let excised_leader_end0 = stage2_excised_leader_end0(fp, inp.parent_leader);
+    let resolved_leader = ResolvedExpressedLeader::resolve(
+        inp.expressed_leader,
+        inp.parent_residues,
+        fp,
+        excised_leader_end0,
+    );
+    let leader_boundary_end0 = match resolved_leader.retention {
+        ExpressedLeaderRetention::RetainedNative => {
+            Some(resolved_leader.native_parent_cleaved_end0)
+        }
+        ExpressedLeaderRetention::RetainedCompatibleCanonical
+        | ExpressedLeaderRetention::Absent => excised_leader_end0,
+    };
+    let post_leader_omitted = leader_boundary_end0.map_or(0, |lb| fp.saturating_sub(lb));
+    let severe_post_leader_trunc =
+        leader_boundary_end0.is_some() && post_leader_omitted >= GLOCAL_OVERHANG_TRIM_LEN;
     let retain_secreted_leader = excised_leader_end0.is_some()
-        && intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic;
+        && !severe_post_leader_trunc
+        && inp.intent != pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
+        && !resolved_leader.retention.is_retained();
+    let leader_exempt_end0 = if severe_post_leader_trunc || retain_secreted_leader {
+        None
+    } else {
+        match resolved_leader.retention {
+            ExpressedLeaderRetention::RetainedNative => {
+                Some(resolved_leader.native_parent_cleaved_end0)
+            }
+            ExpressedLeaderRetention::RetainedCompatibleCanonical => excised_leader_end0,
+            ExpressedLeaderRetention::Absent => (inp.intent
+                == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic)
+                .then_some(excised_leader_end0)
+                .flatten(),
+        }
+    };
     let short_n_trunc =
-        excised_leader_end0.is_none() && !m1_exempt && fp > 0 && fp < GLOCAL_OVERHANG_TRIM_LEN;
-    let (q_lo, p_lo_pre, initiator_m1_exemption) = if retain_secreted_leader {
-        let keep_q0 = fq < GLOCAL_OVERHANG_TRIM_LEN;
-        (
-            if keep_q0 { 0 } else { fq },
-            0,
-            if keep_q0 {
-                super::domain_cover::InitiatorMet1Exemption::None
-            } else {
-                aln.initiator_m1_exemption
-            },
-        )
-    } else if let Some(le) = excised_leader_end0 {
-        (
-            if m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
+        leader_boundary_end0.is_none() && !m1_exempt && fp > 0 && fp < GLOCAL_OVERHANG_TRIM_LEN;
+    ExplicitParentNTermLeaderPlan {
+        severe_post_leader_trunc,
+        post_leader_omitted,
+        retain_secreted_leader,
+        leader_exempt_end0,
+        short_n_trunc,
+    }
+}
+
+/// Single-source N-terminal explicit-parent slice-bound resolver shared across Stage-2 MSA/VEP
+/// (`resolve_stage2_explicit_parent_slice_bounds`) and standalone 3D-only VEP
+/// (`resolve_glocal_vep_pre_bounds`) (`RCA-1`, `RCA-2`).
+#[must_use]
+pub(crate) fn resolve_explicit_parent_n_term_bounds(
+    inp: &ExplicitParentSliceBoundsInput<'_>,
+    preserve_untrimmed_q_lo_on_crop: bool,
+) -> ResolvedExplicitParentNTerm {
+    let (fq, fp) = (inp.aln.q_lo, inp.aln.p_lo);
+    let m1_exempt = inp.aln.initiator_m1_exemption.is_exempt();
+    let plan = plan_explicit_parent_n_term_leader(inp);
+
+    let (q_lo, p_lo, initiator_m1_exemption, omitted_n_aa) = if plan.severe_post_leader_trunc {
+        let eff_q_lo =
+            if preserve_untrimmed_q_lo_on_crop || m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
                 fq
             } else {
                 0
-            },
-            fp.min(le),
-            aln.initiator_m1_exemption,
+            };
+        (
+            eff_q_lo,
+            fp,
+            inp.aln.initiator_m1_exemption,
+            plan.post_leader_omitted,
         )
-    } else if short_n_trunc {
+    } else if plan.retain_secreted_leader || plan.short_n_trunc {
         let keep_q0 = fq < GLOCAL_OVERHANG_TRIM_LEN;
         (
             if keep_q0 { 0 } else { fq },
@@ -2764,62 +2866,119 @@ pub(crate) fn resolve_glocal_vep_pre_bounds(
             if keep_q0 {
                 super::domain_cover::InitiatorMet1Exemption::None
             } else {
-                aln.initiator_m1_exemption
+                inp.aln.initiator_m1_exemption
             },
+            0,
+        )
+    } else if let Some(exempt_end) = plan.leader_exempt_end0 {
+        let eff_q_lo = if m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
+            fq
+        } else {
+            0
+        };
+        (
+            eff_q_lo,
+            fp.min(exempt_end),
+            inp.aln.initiator_m1_exemption,
+            0,
         )
     } else {
-        (
-            if m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
+        let eff_q_lo =
+            if preserve_untrimmed_q_lo_on_crop || m1_exempt || fq >= GLOCAL_OVERHANG_TRIM_LEN {
                 fq
             } else {
                 0
-            },
-            if m1_exempt || fp >= GLOCAL_OVERHANG_TRIM_LEN {
+            };
+        let eff_p_lo =
+            if preserve_untrimmed_q_lo_on_crop || m1_exempt || fp >= GLOCAL_OVERHANG_TRIM_LEN {
                 fp
             } else {
                 0
-            },
-            aln.initiator_m1_exemption,
+            };
+        let omitted = if eff_p_lo >= GLOCAL_OVERHANG_TRIM_LEN {
+            eff_p_lo
+        } else {
+            0
+        };
+        (eff_q_lo, eff_p_lo, inp.aln.initiator_m1_exemption, omitted)
+    };
+    ResolvedExplicitParentNTerm {
+        q_lo,
+        p_lo,
+        retain_secreted_leader: plan.retain_secreted_leader,
+        initiator_m1_exemption,
+        omitted_n_aa,
+    }
+}
+
+pub(crate) fn resolve_glocal_vep_pre_bounds(
+    inp: &ExplicitParentSliceBoundsInput<'_>,
+) -> GlocalVepPreBounds {
+    let n_term = resolve_explicit_parent_n_term_bounds(inp, false);
+    let parent_len = inp.parent_residues.len();
+    let last_q = inp.aln.q_hi;
+    let last_p = inp.aln.p_hi;
+    let q_hi =
+        if inp.mature_len.saturating_sub(1).saturating_sub(last_q) >= GLOCAL_OVERHANG_TRIM_LEN {
+            last_q
+        } else {
+            inp.mature_len.saturating_sub(1)
+        };
+    let raw_c_tail_missing = parent_len.saturating_sub(1).saturating_sub(last_p);
+    let retained_c_len = inp
+        .expressed_leader
+        .retained_parent_c_tail_len(inp.parent_residues);
+    let effective_c_tail_missing = raw_c_tail_missing.saturating_sub(retained_c_len);
+    let (p_hi_pre, omitted_c_aa) = if effective_c_tail_missing >= GLOCAL_OVERHANG_TRIM_LEN {
+        (last_p, effective_c_tail_missing)
+    } else if effective_c_tail_missing == 0 && retained_c_len > 0 {
+        (last_p, 0)
+    } else {
+        (
+            parent_len
+                .saturating_sub(1)
+                .saturating_sub(retained_c_len)
+                .max(last_p),
+            0,
         )
     };
-    let q_hi = if mature_len.saturating_sub(1).saturating_sub(last_q) >= GLOCAL_OVERHANG_TRIM_LEN {
-        last_q
-    } else {
-        mature_len - 1
-    };
-    let p_hi_pre =
-        if parent_len.saturating_sub(1).saturating_sub(last_p) >= GLOCAL_OVERHANG_TRIM_LEN {
-            last_p
-        } else {
-            parent_len - 1
-        };
     GlocalVepPreBounds {
-        q_lo,
+        q_lo: n_term.q_lo,
         q_hi,
-        p_lo_pre,
+        p_lo_pre: n_term.p_lo,
         p_hi_pre,
-        retain_secreted_leader,
-        initiator_m1_exemption,
+        retain_secreted_leader: n_term.retain_secreted_leader,
+        initiator_m1_exemption: n_term.initiator_m1_exemption,
+        glocal_crop: super::outcomes::ExplicitParentGlocalCrop::from_counts(
+            n_term.omitted_n_aa,
+            omitted_c_aa,
+        ),
     }
 }
 
 fn extract_glocal_vep_explicit_parent_slice<'a>(
-    mature: &'a [Residue],
+    inp: &Pvvep3dOnlyEvalInput<'a>,
     p_res: &'a [Residue],
-    p3d: &PrecomputedCluster3d,
     active_3d: &[Residue],
-    mature_start_offset0: usize,
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-    parent_leader: Option<AuditPredictedLeaderSpan>,
 ) -> Option<GlocalVepParentSlice<'a>> {
+    let mature = inp.mature_residues;
+    let p3d = inp.p3d;
+    let parent_leader = inp.parent_layer2_ctx.and_then(|ctx| ctx.predicted_leader);
     let (aln, proj) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
         mature,
         p_res,
         None,
-        mature_start_offset0 == 0,
+        inp.mature_start_offset0 == 0,
     )?;
     let (fq, fp, last_p) = (aln.q_lo, aln.p_lo, aln.p_hi);
-    let pre = resolve_glocal_vep_pre_bounds(mature.len(), p_res.len(), &aln, intent, parent_leader);
+    let pre = resolve_glocal_vep_pre_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: mature.len(),
+        parent_residues: p_res,
+        aln: &aln,
+        intent: inp.intent,
+        parent_leader,
+        expressed_leader: inp.expressed_leader,
+    });
     let pre_ref_to_atom = project_ref_to_p3d_atoms(p3d, &p_res[pre.p_lo_pre..=pre.p_hi_pre]);
     if pre_ref_to_atom.is_empty() {
         return None;
@@ -2852,6 +3011,7 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
         || parent_cov_frac < MIN_VEP_3D_ONLY_COVERAGE_FRAC
         || p3d_parent_exact.saturating_mul(2) < mapped_parent_atoms
     {
+        // Propagate `pre.glocal_crop` unchanged (strictly invariant under 3D-template narrowing).
         return restrict_parent_slice_to_3d_domain(
             mature,
             p_res,
@@ -2864,6 +3024,7 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
         .filter(|s| !pre.retain_secreted_leader || s.p_lo == 0)
         .map(|mut s| {
             s.initiator_m1_exemption = pre.initiator_m1_exemption;
+            s.glocal_crop = pre.glocal_crop;
             s
         });
     }
@@ -2875,6 +3036,7 @@ fn extract_glocal_vep_explicit_parent_slice<'a>(
         parent_sub,
         ref_to_atom,
         initiator_m1_exemption: pre.initiator_m1_exemption,
+        glocal_crop: pre.glocal_crop,
     })
 }
 
@@ -2969,20 +3131,13 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     parent: &ResolvedParentChain,
     active_3d: &[Residue],
     cache: &mut ChainVepCache,
-) -> Option<FitnessEvalOutcome> {
+) -> Option<Pvvep3dOnlyOutcome> {
     let anchor = ReferenceAnchor::ExplicitParent {
         label: parent.label.clone(),
     };
-    let parent_leader = inp.parent_layer2_ctx.and_then(|ctx| ctx.predicted_leader);
-    let Some(slice) = extract_glocal_vep_explicit_parent_slice(
-        inp.mature_residues,
-        &parent.residues,
-        inp.p3d,
-        active_3d,
-        inp.mature_start_offset0,
-        inp.intent,
-        parent_leader,
-    ) else {
+    let zero_crop = super::outcomes::ExplicitParentGlocalCrop::default();
+    let Some(slice) = extract_glocal_vep_explicit_parent_slice(inp, &parent.residues, active_3d)
+    else {
         let parent_has_3d = !parent.residues.is_empty()
             && (parent.residues.as_slice() == active_3d
                 || project_ref_to_p3d_atoms(inp.p3d, &parent.residues)
@@ -2993,9 +3148,12 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
                 compute_pairwise_indel_consistent_identity(inp.mature_residues, &parent.residues);
             let pct_id = pair_id.pct_id_rounded_1dp();
             if pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT {
-                return Some(FitnessEvalOutcome::AbstainedLowIdentity {
-                    aligned_pct_id: pct_id,
-                    reference: anchor,
+                return Some(Pvvep3dOnlyOutcome {
+                    outcome: FitnessEvalOutcome::AbstainedLowIdentity {
+                        aligned_pct_id: pct_id,
+                        reference: anchor,
+                    },
+                    glocal_crop: zero_crop,
                 });
             }
         }
@@ -3008,16 +3166,17 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         return None;
     }
     if pair_id.aligned_positions == 0 || pct_id < MIN_VEP_3D_ONLY_IDENTITY_PCT {
-        return Some(FitnessEvalOutcome::AbstainedLowIdentity {
-            aligned_pct_id: pct_id,
-            reference: anchor,
+        return Some(Pvvep3dOnlyOutcome {
+            outcome: FitnessEvalOutcome::AbstainedLowIdentity {
+                aligned_pct_id: pct_id,
+                reference: anchor,
+            },
+            glocal_crop: zero_crop,
         });
     }
-    let is_exact_wt = slice.mature_sub == slice.parent_sub
-        || (pair_id.total_mutated_positions == 0
-            && usize::from(pair_id.aligned_positions) == slice.parent_sub.len());
+    let is_exact_wt = slice.mature_sub == slice.parent_sub;
     let mut summary = if is_exact_wt && inp.preserve_exact_wt_zero_nn {
-        build_exact_wt_vep_3d_only_summary(pct_id, Some(parent.label.clone()))
+        build_exact_wt_vep_3d_only_summary(100.0, Some(parent.label.clone()))
     } else {
         score_3d_only_parent_slice::<S>(
             inp,
@@ -3041,9 +3200,12 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
             parent_scored_cols,
             inp.mature_residues.len(),
         );
-        return Some(FitnessEvalOutcome::AbstainedLowCoverage {
-            aligned_cov_pct,
-            reference: anchor,
+        return Some(Pvvep3dOnlyOutcome {
+            outcome: FitnessEvalOutcome::AbstainedLowCoverage {
+                aligned_cov_pct,
+                reference: anchor,
+            },
+            glocal_crop: zero_crop,
         });
     };
     let scope_inp = super::domain_cover::ParentDomainScopeInput {
@@ -3064,11 +3226,10 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
         summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
     let modeled_aligned_u16 = u16::try_from(parent_scored_cols).unwrap_or(u16::MAX);
-    Some(FitnessEvalOutcome::scored_with_aligned_cols(
-        summary,
-        anchor,
-        modeled_aligned_u16,
-    ))
+    Some(Pvvep3dOnlyOutcome {
+        outcome: FitnessEvalOutcome::scored_with_aligned_cols(summary, anchor, modeled_aligned_u16),
+        glocal_crop: slice.glocal_crop,
+    })
 }
 
 /// Evaluates standalone `Pvvep3dOnly` single-construct fitness strictly when an explicit
@@ -3078,7 +3239,7 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
 pub(crate) fn try_evaluate_pvvep_3d_only_fitness_outcome<S: VaultStorage>(
     inp: &Pvvep3dOnlyEvalInput<'_>,
     cache: &mut ChainVepCache,
-) -> Option<FitnessEvalOutcome> {
+) -> Option<Pvvep3dOnlyOutcome> {
     let parent = inp.explicit_parent?;
     if !inp.vep_model.has_struct3d() {
         return None;
@@ -3955,7 +4116,10 @@ fn classify_batch_candidate_edits(
             })
             .fold(0u16, u16::saturating_add)
             .max(1);
-        return PairwiseEditClassification::IndelOrMixed { mutated_positions };
+        return PairwiseEditClassification::IndelOrMixed {
+            mutated_positions,
+            reference_pct_id: 0.0,
+        };
     }
     classify_pairwise_edits(cand.cand_res, ref_residues)
 }
@@ -4015,9 +4179,9 @@ fn score_single_batch_entry(
         PairwiseEditClassification::PureSubstitutions(muts) => {
             score_batch_substitution_entry(ctx, cand, &muts)
         }
-        PairwiseEditClassification::IndelOrMixed { mutated_positions } => {
-            score_batch_indel_entry(ctx, cand, mutated_positions)
-        }
+        PairwiseEditClassification::IndelOrMixed {
+            mutated_positions, ..
+        } => score_batch_indel_entry(ctx, cand, mutated_positions),
     }
 }
 

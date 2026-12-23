@@ -1572,7 +1572,59 @@ pub(crate) fn append_fitness_outcome_diagnostic(
                 out,
             );
         }
+        FitnessEvalOutcome::AbstainedTruncatedDomain {
+            omitted_n_aa,
+            omitted_c_aa,
+            severed_globular_domain,
+            excised_active_site_count,
+            reference,
+        } => {
+            append_truncated_domain_fitness_skipped(
+                chain,
+                *omitted_n_aa,
+                *omitted_c_aa,
+                *severed_globular_domain,
+                *excised_active_site_count,
+                reference,
+                out,
+            );
+        }
     }
+}
+
+fn append_truncated_domain_fitness_skipped(
+    chain: &ChainViabilityDto,
+    omitted_n_aa: u16,
+    omitted_c_aa: u16,
+    severed_globular_domain: bool,
+    excised_active_site_count: u16,
+    reference: &crate::chain_eval::outcomes::ReferenceAnchor,
+    out: &mut DiagnosticSink,
+) {
+    let ref_label = reference.format_score_reference_label();
+    let crop_desc = match (omitted_n_aa > 0, omitted_c_aa > 0) {
+        (true, true) => format!("{omitted_n_aa} N-terminal and {omitted_c_aa} C-terminal aa"),
+        (true, false) => format!("{omitted_n_aa} N-terminal aa"),
+        (false, true) => format!("{omitted_c_aa} C-terminal aa"),
+        (false, false) => ">= 30 terminal aa".to_owned(),
+    };
+    let cause_desc = match (severed_globular_domain, excised_active_site_count > 0) {
+        (true, true) => format!(
+            "severs a globular domain (TRUNCATED_GLOBULAR_DOMAIN) and excises {excised_active_site_count} metal/catalytic active site(s) (EXCISED_METAL_OR_CATALYTIC_SITE)"
+        ),
+        (true, false) => "severs a globular domain (TRUNCATED_GLOBULAR_DOMAIN)".to_owned(),
+        (false, true) => format!(
+            "excises {excised_active_site_count} metal/catalytic active site(s) (EXCISED_METAL_OR_CATALYTIC_SITE)"
+        ),
+        (false, false) => "disrupts native domain integrity".to_owned(),
+    };
+    out.emit_skipped_chain(
+        chain.chain_id,
+        AuditSkippedCode::EpistasisFitnessSkipped,
+        format!(
+            "Mutational ΔE fitness scoring abstained against {ref_label}: construct omits {crop_desc} relative to the parent and {cause_desc}; glocal ΔE scoring over the surviving stub is withheld to avoid a misleading nearly-neutral score on a severely truncated construct."
+        ),
+    );
 }
 
 #[cfg(test)]

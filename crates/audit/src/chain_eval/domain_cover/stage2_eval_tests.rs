@@ -472,3 +472,67 @@ fn multidomain_fitness_accumulator_sums_pvvep_epistasis_and_taints_on_unattribut
     assert_eq!(acc.summary.delta_e_epi_struct3d, None);
     assert_eq!(acc.summary.delta_e_epi_evo, None);
 }
+
+#[test]
+fn rca1_multidomain_explicit_parent_dual_denominator_terminal_deletion_parity() {
+    use crate::dto::{ResolvedParentChain, ResolvedParentSource};
+    use pvault_core::epistasis::{ConstructFitnessSummary, FitnessSource, MutationalEffectClass};
+
+    // 286-aa parent with 23-aa N-terminal SP deleted -> 263 aligned matches out of 263 aligned-span
+    // columns (100.0% aligned identity passes >= 90% gate), while global terminal-inclusive denominator
+    // is 286 (263 / 286 = 91.958% -> 92.0%, upholding exact + mutated == total_alignment_cols).
+    let parent_res = parse_res(&"ACDEFGHIKLMNPQRSTVWY".repeat(15)[..286]);
+    let parent = ResolvedParentChain {
+        label: "P62593_MULTI".to_owned(),
+        residues: parent_res,
+        source: ResolvedParentSource::RawSequence {
+            label: "P62593_MULTI".to_owned(),
+        },
+        domain_slice_span: None,
+    };
+    let mut acc = MultiDomainFitnessAccumulator::default();
+    acc.push(&ConstructFitnessSummary {
+        mutated_positions: 23,
+        delta_e_indep: -12.5,
+        delta_e_epistatic: 0.0,
+        delta_e_total: -12.5,
+        effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
+        reference_pct_id: 92.0,
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+        ..ConstructFitnessSummary::default()
+    });
+    let outcome = build_multidomain_fitness_outcome(MultiDomainFitnessInput {
+        any_evaluated: true,
+        max_domain_neff: 30.0,
+        aligned_pct_id: 98.0,
+        mature_len: 263,
+        mature_fitness_aligned_cols: 263,
+        scored_span: ConstructSpan1::from_raw_1based(1, 263),
+        unaudited_segments: &[],
+        scope_guards: DomainScopedFitnessGuards::default(),
+        primary_centroid_acc: Some("P62593_MULTI".to_owned()),
+        acc_fitness: acc,
+        fitness_guard: ExplicitFitnessGuard {
+            anchoring: FitnessAnchoringMode::ExplicitParent,
+            has_ultraconserved_deletion: false,
+            violation_cap: FitnessViolationSeverityCap::None,
+        },
+        explicit_parent: Some(&parent),
+        mature_view: None,
+        parent_exact: 263,
+        parent_denom: 263,
+        parent_global_denom: 286,
+        parent_scored_cols: 263,
+        parent_scored_span: ConstructSpan1::from_raw_1based(1, 263),
+        parent_m1_exempt: false,
+    });
+    let summary = outcome
+        .scored()
+        .expect("aligned-span identity 100% must pass >= 90% gate");
+    assert_eq!(summary.mutated_positions, 23);
+    assert!(
+        (summary.reference_pct_id - 92.0).abs() < 0.05,
+        "multi-domain reference_pct_id must use terminal-inclusive parent_global_denom (expected 92.0%, got {})",
+        summary.reference_pct_id
+    );
+}

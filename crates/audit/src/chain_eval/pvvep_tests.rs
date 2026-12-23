@@ -2977,3 +2977,143 @@ fn rm187_erfad_q8iwf2_del1_26_and_del2_26_single_construct_parity() {
         );
     }
 }
+
+#[test]
+fn rca1_terminal_indel_edit_count_and_identity_conservation_law() {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    let mut rng = 0x1357_2468_u32;
+    let wt_res: Vec<Residue> = (0usize..120)
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Residue::from_u8(u8::try_from((rng >> 16) % 20).expect("aa")).expect("aa")
+        })
+        .collect();
+    let wt_str: String = wt_res.iter().map(|r| r.to_char()).collect();
+    let land = synthetic_v5_landscape(&wt_str, true, true);
+    let score = |q: &[Residue], intent: ConstructCompartmentIntent| {
+        score_single_construct_on_landscape(
+            &land,
+            q,
+            0,
+            Some("WT_REF".to_owned()),
+            &[],
+            intent,
+            None,
+        )
+        .expect("scored")
+    };
+
+    // 1. Pure 23-aa N-terminal deletion -> mutated_positions == 23, pct_id = 97/120 = 80.8%.
+    let res_n23 = score(&wt_res[23..], ConstructCompartmentIntent::Secreted);
+    assert_eq!(res_n23.summary.mutated_positions, 23);
+    assert!((res_n23.summary.reference_pct_id - 80.8).abs() < 0.05);
+
+    // 2. Pure 20-aa C-terminal deletion -> mutated_positions == 20, pct_id = 100/120 = 83.3%.
+    let res_c20 = score(&wt_res[..100], ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(res_c20.summary.mutated_positions, 20);
+    assert!((res_c20.summary.reference_pct_id - 83.3).abs() < 0.05);
+
+    // 3. 23-aa N-terminal deletion + 1 interior substitution -> mutated_positions == 24, pct_id = 80.0%.
+    let mut del_n23_sub = wt_res[23..].to_vec();
+    del_n23_sub[30] = if del_n23_sub[30] == Residue::A {
+        Residue::W
+    } else {
+        Residue::A
+    };
+    let res_mixed = score(&del_n23_sub, ConstructCompartmentIntent::Secreted);
+    assert_eq!(res_mixed.summary.mutated_positions, 24);
+    assert!((res_mixed.summary.reference_pct_id - 80.0).abs() < 0.05);
+
+    // 4. Pure 3-aa internal deletion -> mutated_positions == 3, pct_id = 97.5%.
+    let mut del_int3 = wt_res[..50].to_vec();
+    del_int3.extend_from_slice(&wt_res[53..]);
+    let res_int3 = score(&del_int3, ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(res_int3.summary.mutated_positions, 3);
+    assert!((res_int3.summary.reference_pct_id - 97.5).abs() < 0.05);
+
+    // 5. Pure 5-aa C-terminal insertion -> mutated_positions == 5, pct_id = 96.0%.
+    let mut ins_c5 = wt_res.clone();
+    ins_c5.extend_from_slice(&residues_from_ascii("GSGSG"));
+    let res_ins5 = score(&ins_c5, ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(res_ins5.summary.mutated_positions, 5);
+    assert!((res_ins5.summary.reference_pct_id - 96.0).abs() < 0.05);
+
+    // 6. Exact WT -> mutated_positions == 0, reference_pct_id == 100.0, delta_e == 0.0.
+    let res_wt = score(&wt_res, ConstructCompartmentIntent::Secreted);
+    assert_eq!(res_wt.summary.mutated_positions, 0);
+    assert_eq!(res_wt.summary.reference_pct_id, 100.0);
+    assert_eq!(res_wt.summary.delta_e_total, 0.0);
+    assert_eq!(
+        res_wt.summary.effect_class,
+        Some(MutationalEffectClass::NearlyNeutral)
+    );
+}
+
+#[test]
+fn rca2_glocal_vep_pre_bounds_crop_invariance_and_cytosolic_secreted_parity() {
+    use crate::chain_eval::AlignedExplicitParentSlice;
+    use crate::chain_eval::outcomes::ExpressedLeaderContext;
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+
+    let mut rng = 0x2468_ace0_u32;
+    let parent_res: Vec<Residue> = (0usize..260)
+        .map(|_| {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Residue::from_u8(u8::try_from((rng >> 16) % 20).expect("aa")).expect("aa")
+        })
+        .collect();
+    let sp_leader = Some(AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: ConstructPos1::new(23).expect("23"),
+    });
+
+    // 1. CA2[:90]-style 170-aa C-terminal truncation -> severe non-leader crop (omitted_c_aa == 170).
+    let aln_c170 = AlignedExplicitParentSlice::for_test(0, 89, 0, 89);
+    let pre_c170 = resolve_glocal_vep_pre_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 90,
+        parent_residues: &parent_res,
+        aln: &aln_c170,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        parent_leader: None,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    assert_eq!(pre_c170.glocal_crop.omitted_n_aa, 0);
+    assert_eq!(pre_c170.glocal_crop.omitted_c_aa, 170);
+    assert!(pre_c170.glocal_crop.has_severe_non_leader_crop());
+
+    // 2. CA2[:240]-style 20-aa short C-terminal deletion -> retained (omitted_c_aa == 0).
+    let aln_c20 = AlignedExplicitParentSlice::for_test(0, 239, 0, 239);
+    let pre_c20 = resolve_glocal_vep_pre_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 240,
+        parent_residues: &parent_res,
+        aln: &aln_c20,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        parent_leader: None,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    assert_eq!(pre_c20.p_hi_pre, 259);
+    assert!(!pre_c20.glocal_crop.has_severe_non_leader_crop());
+
+    // 3. Monotonic post-leader truncation at p_lo = 80 (in [le+30, 100]) under BOTH Secreted & Cytosolic:
+    //    must glocal-crop with omitted_n_aa == 57 and retain_secreted_leader == false (no 100->101 cliff).
+    let aln_p80 = AlignedExplicitParentSlice::for_test(0, 179, 80, 259);
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Membrane,
+        ConstructCompartmentIntent::Cytosolic,
+    ] {
+        let pre_p80 = resolve_glocal_vep_pre_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: 180,
+            parent_residues: &parent_res,
+            aln: &aln_p80,
+            intent,
+            parent_leader: sp_leader,
+            expressed_leader: ExpressedLeaderContext::default(),
+        });
+        assert_eq!(pre_p80.p_lo_pre, 80, "intent {intent:?}");
+        assert!(!pre_p80.retain_secreted_leader, "intent {intent:?}");
+        assert_eq!(pre_p80.glocal_crop.omitted_n_aa, 57, "intent {intent:?}");
+        assert!(pre_p80.glocal_crop.has_severe_non_leader_crop());
+    }
+}

@@ -281,9 +281,11 @@ fn eval_vep_3d(
             preserve_exact_wt_zero_nn: true,
             intent: pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
             parent_layer2_ctx: None,
+            expressed_leader: crate::chain_eval::outcomes::ExpressedLeaderContext::default(),
         },
         cache,
     )
+    .map(|r| r.outcome)
 }
 
 fn append_tax_cluster(sto: &mut String, fam: &str, rows: &[(&str, &str, u32, &str)]) {
@@ -402,6 +404,7 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         mature_view: None,
         parent_exact: 0,
         parent_denom: 0,
+        parent_global_denom: 0,
         parent_scored_cols: 0,
         parent_scored_span: None,
         parent_m1_exempt: false,
@@ -1463,6 +1466,8 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
             ReferenceAnchor::ExplicitClusterCentroid { centroid_acc: None },
             66,
         ),
+        explicit_parent_glocal_crop: crate::chain_eval::outcomes::ExplicitParentGlocalCrop::default(
+        ),
         domain_evo_cache: Vec::new(),
         parent_fitness_3d: None,
     };
@@ -1625,6 +1630,7 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
             mature_view: None,
             parent_exact: 0,
             parent_denom: 0,
+            parent_global_denom: 0,
             parent_scored_cols: 0,
             parent_scored_span: None,
             parent_m1_exempt: false,
@@ -2965,10 +2971,13 @@ fn build_synthetic_m1_kinase_fixture(dir: &Path) -> SyntheticM1KinaseFixture {
     );
     let parent_res = parse_res(&parent_str);
     let sto = build_deep_plmdca_stockholm("KINASE_FL", "PF99201", &parent_str, &[50, 71, 96], 80);
+    // Crystallize the intact subcloned kinase catalytic domain (`52..=180`, 129 aa) rather than a
+    // single unbroken 180-aa α-helix so `M + parent[51..]` models a clean intact-domain extraction
+    // (`DomainCompleteness::Complete`, zero `TRUNCATED_GLOBULAR_DOMAIN`) under `RCA-2`.
     let p3d_chain = wwpdb_helix_p3d_chain(
-        "KINASE_FL_CENTROID",
+        "KINASE_DOM_3D",
         None,
-        &parent_str,
+        &parent_str[51..],
         Vec::new(),
         Vec::new(),
     );

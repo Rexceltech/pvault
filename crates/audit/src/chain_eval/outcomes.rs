@@ -15,8 +15,8 @@ use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::biophysics::{
     BlockedProteaseSiteDto, CleavageMatureProfileDto, DetectedTerminalTagDto, TerminalTagKind,
 };
-use pvault_core::epistasis::ConstructFitnessSummary;
-use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1};
+use pvault_core::epistasis::{ConstructFitnessSummary, PairwiseIndelIdentity};
+use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
 use pvault_query::reader::CladeConservationProfile;
 
 /// Stack-`Copy` per-chain Bayesian glass-box posterior evidence carrier threaded from
@@ -500,6 +500,293 @@ pub(crate) enum EvoTo3dFallbackReason {
     },
 }
 
+/// Exact `>= 80%` identity predicate over two equal-length non-empty residue slices
+/// (`exact * 5 >= len * 4`), shared as SSOT across expressed-leader retention and terminal-tag
+/// viewport clamping.
+#[inline]
+#[must_use]
+pub(crate) fn slices_match_at_least_80_pct(a: &[Residue], b: &[Residue]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let exact = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+    exact.saturating_mul(5) >= a.len().saturating_mul(4)
+}
+
+/// Closed 1-byte SSOT classification of whether an expressed construct retained an active
+/// Stage-1-cleaved N-terminal sorting leader or host-compatible canonical recombinant expression
+/// leader relative to its explicit parent (`RCA-1`, shared across `fitness_guards`, `stage2_eval`,
+/// and `pvvep`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ExpressedLeaderRetention {
+    /// Expressed construct did not retain a cleaved native parent N-terminal prefix or a
+    /// host-compatible canonical recombinant expression leader (`mat_s0 == 0`, host-incompatible
+    /// canonical leader whose cleavage was withheld, cleavage-blocked native SP, or non-leader
+    /// purification tag).
+    #[default]
+    Absent = 0,
+    /// Stage 1 cleaved an N-terminal prefix (`mat_s0 > 0`) matching the explicit parent's
+    /// N-terminal prefix at `>= 80%` identity.
+    RetainedNative = 1,
+    /// Stage 1 cleaved a host-compatible canonical recombinant expression leader (`pelB`, `OmpA`,
+    /// `IgK`, `MFα`, etc.; `!leader.is_incompatible_with_host(host)`).
+    RetainedCompatibleCanonical = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ExpressedLeaderRetention>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ExpressedLeaderRetention>>() == 1);
+
+impl ExpressedLeaderRetention {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_retained(self) -> bool {
+        matches!(
+            self,
+            Self::RetainedNative | Self::RetainedCompatibleCanonical
+        )
+    }
+}
+
+/// Cohesive Stage-1 N-/C-terminal cleavage & canonical-leader context threaded into explicit-parent
+/// Stage-2 slice-boundary and conservation-guard resolution (`RCA-1`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct ExpressedLeaderContext<'a> {
+    pub(crate) n_cleaved: &'a [Residue],
+    pub(crate) c_cleaved: &'a [Residue],
+    pub(crate) compatible_canonical_leader: bool,
+    pub(crate) bifurcated_expressed_compatible_canonical_leader: bool,
+}
+
+impl ExpressedLeaderContext<'_> {
+    /// Returns the length of `c_cleaved` when it matches the explicit parent's C-terminal suffix
+    /// at `>= 80%` identity (so verbatim cleaved C-tags on a tagged parent are not counted as
+    /// omitted parent C-terminal residues).
+    #[inline]
+    #[must_use]
+    pub(crate) fn retained_parent_c_tail_len(self, parent_residues: &[Residue]) -> usize {
+        let c_len = self.c_cleaved.len();
+        if c_len == 0 || c_len >= parent_residues.len() {
+            return 0;
+        }
+        let suffix_start = parent_residues.len() - c_len;
+        if slices_match_at_least_80_pct(self.c_cleaved, &parent_residues[suffix_start..]) {
+            c_len
+        } else {
+            0
+        }
+    }
+}
+
+/// Resolved Stage-1 N-terminal leader retention state and exact parent-frame cleaved prefix end
+/// (`0` unless `retention == ExpressedLeaderRetention::RetainedNative`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedExpressedLeader {
+    pub(crate) retention: ExpressedLeaderRetention,
+    pub(crate) native_parent_cleaved_end0: usize,
+}
+
+impl ResolvedExpressedLeader {
+    /// Minimum cleaved-prefix length (`6 aa`) for exact full-prefix matches on `6..=9 aa`
+    /// N-terminally tagged parents (`His6`, `FLAG`, `Strep-II`, `HA`) when `excised_leader_end0`
+    /// is absent, rejecting `1..=5 aa` scars.
+    const MIN_EXACT_PREFIX_TAG_LEN: usize = 6;
+    /// Minimum native leader length (`10 aa`) for strict-suffix matching when `excised_leader_end0`
+    /// is absent, rejecting accidental `1..=9 aa` tag-tail/`Met1` coincidences.
+    const MIN_SUFFIX_NATIVE_LEADER_LEN: usize = 10;
+
+    /// Single-source resolver evaluating Native prefix/suffix matching strictly before
+    /// canonical-leader fallback so canonical-leader WT parents (`OmpA`, `HSA`, `pelB`, `MFα`)
+    /// always resolve to [`ExpressedLeaderRetention::RetainedNative`] with exact
+    /// `native_parent_cleaved_end0` even when `excised_leader_end0` is `None`.
+    #[must_use]
+    pub(crate) fn resolve(
+        ctx: ExpressedLeaderContext<'_>,
+        parent_residues: &[Residue],
+        aln_p_lo: usize,
+        excised_leader_end0: Option<usize>,
+    ) -> Self {
+        if let Some(native_end0) = Self::match_native_cleaved_prefix(
+            ctx.n_cleaved,
+            parent_residues,
+            aln_p_lo,
+            excised_leader_end0,
+        ) {
+            return Self {
+                retention: ExpressedLeaderRetention::RetainedNative,
+                native_parent_cleaved_end0: native_end0,
+            };
+        }
+        if ctx.compatible_canonical_leader
+            && (!ctx.n_cleaved.is_empty() || ctx.bifurcated_expressed_compatible_canonical_leader)
+        {
+            return Self {
+                retention: ExpressedLeaderRetention::RetainedCompatibleCanonical,
+                native_parent_cleaved_end0: 0,
+            };
+        }
+        Self::default()
+    }
+
+    fn match_native_cleaved_prefix(
+        n_cleaved: &[Residue],
+        parent: &[Residue],
+        aln_p_lo: usize,
+        excised_leader_end0: Option<usize>,
+    ) -> Option<usize> {
+        let n_len = n_cleaved.len();
+        let p_len = parent.len();
+        if n_len == 0 || p_len == 0 {
+            return None;
+        }
+        let min_suffix_len = excised_leader_end0.map_or(Self::MIN_SUFFIX_NATIVE_LEADER_LEN, |le| {
+            le.saturating_sub(2).max(1)
+        });
+
+        // Priority 1A: Full cleaved-prefix match when `excised_leader_end0` is absent
+        // (`n_len >= 6 && n_len <= aln_p_lo`), preserving `6..=9 aa` tagged parents and
+        // canonical-leader WT parents while rejecting `His6-TEV + Met1-deleted` (`n_len > aln_p_lo`).
+        if excised_leader_end0.is_none()
+            && n_len >= Self::MIN_EXACT_PREFIX_TAG_LEN
+            && n_len <= aln_p_lo
+            && n_len <= p_len
+            && slices_match_at_least_80_pct(n_cleaved, &parent[..n_len])
+        {
+            return Some(n_len);
+        }
+
+        // Priority 1B: Exact `aln_p_lo` prefix-or-suffix match (handles WT SP, `+1..2 aa`
+        // Stage-1 cleavage jitter / repeat-boundary shifts, and `His6-TEV + native SP`).
+        if aln_p_lo >= min_suffix_len && aln_p_lo <= n_len && aln_p_lo <= p_len {
+            let target = &parent[..aln_p_lo];
+            let prefix_ok = n_len <= aln_p_lo.saturating_add(2)
+                && slices_match_at_least_80_pct(&n_cleaved[..aln_p_lo], target);
+            let suffix_ok = slices_match_at_least_80_pct(&n_cleaved[n_len - aln_p_lo..], target);
+            if prefix_ok || suffix_ok {
+                return Some(aln_p_lo);
+            }
+        }
+
+        // Priority 2: `excised_leader_end0 == Some(le)` prefix-or-suffix match (handles WT SP
+        // and `His6-TEV + WT SP` followed by post-SP mature deletions or `-1..-2 aa` jitter).
+        if let Some(le) = excised_leader_end0
+            && n_len >= min_suffix_len
+        {
+            let k = le.min(n_len).min(p_len);
+            if k >= min_suffix_len && aln_p_lo >= k.saturating_sub(2) {
+                let target = &parent[..k];
+                let prefix_ok = n_len <= le.saturating_add(2)
+                    && slices_match_at_least_80_pct(&n_cleaved[..k], target);
+                let suffix_ok = slices_match_at_least_80_pct(&n_cleaved[n_len - k..], target);
+                if prefix_ok || suffix_ok {
+                    return Some(k);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 4-byte stack-`Copy` record of non-leader, non-retained-tag parent residues omitted by Stage-2
+/// construct-vs-parent glocal cropping (internal-only, 0 wire bytes; `RCA-2`).
+///
+/// Strictly invariant under downstream 3D-template domain narrowing (`restrict_parent_slice_to_3d_domain`)
+/// so partial crystal coverage on an untruncated construct never inflates `omitted_*_aa`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExplicitParentGlocalCrop {
+    pub(crate) omitted_n_aa: u16,
+    pub(crate) omitted_c_aa: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<ExplicitParentGlocalCrop>() == 4);
+
+impl ExplicitParentGlocalCrop {
+    /// Minimum non-leader glocal crop length (`30 aa`, matching `STAGE2_SHORT_OVERHANG_RETENTION_CAP_AA`
+    /// and `GLOCAL_OVERHANG_TRIM_LEN`) eligible for post-Stage-3 severed-domain abstention.
+    pub(crate) const MIN_SEVERE_CROP_AA: u16 = 30;
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_counts(omitted_n_aa: usize, omitted_c_aa: usize) -> Self {
+        Self {
+            omitted_n_aa: u16::try_from(omitted_n_aa).unwrap_or(u16::MAX),
+            omitted_c_aa: u16::try_from(omitted_c_aa).unwrap_or(u16::MAX),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_severe_non_leader_crop(self) -> bool {
+        self.omitted_n_aa >= Self::MIN_SEVERE_CROP_AA
+            || self.omitted_c_aa >= Self::MIN_SEVERE_CROP_AA
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn merge(self, other: Self) -> Self {
+        Self {
+            omitted_n_aa: if self.omitted_n_aa >= other.omitted_n_aa {
+                self.omitted_n_aa
+            } else {
+                other.omitted_n_aa
+            },
+            omitted_c_aa: if self.omitted_c_aa >= other.omitted_c_aa {
+                self.omitted_c_aa
+            } else {
+                other.omitted_c_aa
+            },
+        }
+    }
+}
+
+/// Terminal-inclusive global edit statistics derived from a post-crop glocal
+/// [`PairwiseIndelIdentity`] (`RCA-1`, upholding `exact_matches + total_edits == total_alignment_cols`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlobalIndelEditStats {
+    pub(crate) mutated_positions: u16,
+    pub(crate) exact_matches: usize,
+    pub(crate) total_alignment_cols: usize,
+}
+
+impl GlobalIndelEditStats {
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_pairwise(
+        query_len: usize,
+        ref_len: usize,
+        pair_id: PairwiseIndelIdentity,
+    ) -> Self {
+        let aligned = usize::from(pair_id.aligned_positions);
+        let exact = usize::from(pair_id.exact_matches).min(aligned);
+        let subs = aligned.saturating_sub(exact);
+        let total_del = ref_len.saturating_sub(aligned);
+        let total_ins = query_len.saturating_sub(aligned);
+        let total_edits = subs.saturating_add(total_del).saturating_add(total_ins);
+        let total_alignment_cols = aligned.saturating_add(total_del).saturating_add(total_ins);
+        let mutated_positions = u16::try_from(total_edits).unwrap_or(u16::MAX);
+        Self {
+            mutated_positions,
+            exact_matches: exact,
+            total_alignment_cols,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn pct_id_rounded_1dp(self) -> f32 {
+        if self.total_alignment_cols == 0 {
+            0.0
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "protein construct alignment column counts are <= MAX_SEQ_LEN (32768), well within exact f32 mantissa (2^24)"
+            )]
+            let pct = (self.exact_matches as f32) * 100.0 / (self.total_alignment_cols as f32);
+            ((pct.clamp(0.0, 100.0)) * 10.0).round() / 10.0
+        }
+    }
+}
+
 /// Exhaustive outcome of evolutionary or 3D structural mutational `ΔE` fitness evaluation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum FitnessEvalOutcome {
@@ -552,6 +839,17 @@ pub(crate) enum FitnessEvalOutcome {
     /// misleading (`INV-1`, `COH-FITNESS-UNSCORED-ZERO-1`).
     AbstainedParentMutationsOutsideDomain {
         unscored_positions: Vec<ConstructPos1>,
+        reference: ReferenceAnchor,
+    },
+    /// Explicit-parent alignment omitted a `>= 30 aa` non-leader N- or C-terminal segment that
+    /// severed a mapped globular domain (`TRUNCATED_GLOBULAR_DOMAIN`) and/or physically excised a
+    /// metal/catalytic active site (`EXCISED_METAL_OR_CATALYTIC_SITE`); abstains rather than
+    /// returning a misleading glocal-cropped `ΔE = 0.0 / nearly_neutral` (`RCA-2`).
+    AbstainedTruncatedDomain {
+        omitted_n_aa: u16,
+        omitted_c_aa: u16,
+        severed_globular_domain: bool,
+        excised_active_site_count: u16,
         reference: ReferenceAnchor,
     },
     #[default]
@@ -628,6 +926,7 @@ impl FitnessEvalOutcome {
             | Self::AbstainedShallowClade { .. }
             | Self::AbstainedUnanchored
             | Self::AbstainedParentMutationsOutsideDomain { .. }
+            | Self::AbstainedTruncatedDomain { .. }
             | Self::NotApplicable => None,
         }
     }

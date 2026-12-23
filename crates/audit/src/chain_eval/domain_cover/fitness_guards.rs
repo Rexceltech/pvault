@@ -22,7 +22,10 @@ use super::parent_scope::{
 use super::stage2_eval::{MultiDomainEvalState, MultidomainWindowEvalInput};
 use crate::chain_eval::SingleChainAuditInput;
 use crate::chain_eval::frames::TargetCoreView;
-use crate::chain_eval::outcomes::{AnchorAuthority, FitnessEvalOutcome};
+use crate::chain_eval::outcomes::{
+    AnchorAuthority, ExpressedLeaderContext, ExpressedLeaderRetention, FitnessEvalOutcome,
+    ResolvedExpressedLeader, slices_match_at_least_80_pct,
+};
 use crate::structural_model::DomainResidueMap;
 use pvault_core::biophysics::{SignalPeptideOverride, resolve_signal_peptide_residues};
 use pvault_core::epistasis::MutationalEffectClass;
@@ -141,16 +144,11 @@ struct CleavedTerminalContext<'a> {
     /// covers all 5 `PVTOPO01` `AuditPredictedLeaderKind` variants per
     /// `INV-AUDIT-INTENT-LEADER-OVERHANG-1`).
     cytosolic_exempt_leader_end0: usize,
-}
-
-#[inline]
-#[must_use]
-fn slices_match_at_least_80_pct(a: &[Residue], b: &[Residue]) -> bool {
-    if a.is_empty() || a.len() != b.len() {
-        return false;
-    }
-    let exact = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
-    exact.saturating_mul(5) >= a.len().saturating_mul(4)
+    /// Stage-2 explicit-parent predicted sorting-leader end (`Some(le)`) when `aln.p_lo` falls
+    /// within the parent's leader window, used by [`ResolvedExpressedLeader`] SSOT resolution.
+    excised_parent_leader_end0: Option<usize>,
+    /// Stage-1 canonical-leader & cleavage context backing [`ExpressedLeaderRetention`] (`RCA-1`).
+    leader_ctx: ExpressedLeaderContext<'a>,
 }
 
 #[inline]
@@ -170,7 +168,8 @@ fn predicted_sp_end0(residues: &[Residue]) -> Option<usize> {
 
 /// Clamps the padded explicit-parent viewport strictly in the explicit-parent coordinate frame
 /// (`0..parent_residues.len()`) so physically cleaved signal peptides or terminal tags on a WT
-/// construct are never pulled back into the parent viewport as phantom deletions (`INV-5`).
+/// construct are never pulled back into the parent viewport as phantom deletions (`INV-5`,
+/// `RCA-1`).
 #[must_use]
 fn clamp_explicit_parent_viewport_slice<'a>(
     parent_residues: &'a [Residue],
@@ -179,11 +178,27 @@ fn clamp_explicit_parent_viewport_slice<'a>(
 ) -> &'a [Residue] {
     let mut parent_n_bound = 0usize;
     if let Some(q_n) = cleaved.n_terminus {
-        if !q_n.is_empty()
-            && q_n.len() <= parent_residues.len()
-            && slices_match_at_least_80_pct(q_n, &parent_residues[..q_n.len()])
-        {
-            parent_n_bound = parent_n_bound.max(q_n.len());
+        let n_ctx = ExpressedLeaderContext {
+            n_cleaved: q_n,
+            ..cleaved.leader_ctx
+        };
+        let resolved_leader = ResolvedExpressedLeader::resolve(
+            n_ctx,
+            parent_residues,
+            aln.p_lo,
+            cleaved.excised_parent_leader_end0,
+        );
+        match resolved_leader.retention {
+            ExpressedLeaderRetention::RetainedNative => {
+                parent_n_bound =
+                    parent_n_bound.max(resolved_leader.native_parent_cleaved_end0.min(aln.p_lo));
+            }
+            ExpressedLeaderRetention::RetainedCompatibleCanonical => {
+                if let Some(le) = cleaved.excised_parent_leader_end0 {
+                    parent_n_bound = parent_n_bound.max(le.min(aln.p_lo));
+                }
+            }
+            ExpressedLeaderRetention::Absent => {}
         }
         if aln.p_lo > 0 {
             if cleaved.cytosolic_exempt_leader_end0 > 0 {
@@ -569,6 +584,8 @@ pub(crate) fn multidomain_cleaved_exempt_n_cols_for_test(
         residue_map,
         chain_residues,
         cytosolic_exempt_leader_end0,
+        None,
+        ExpressedLeaderContext::default(),
     );
     compute_centroid_cleaved_exempt_bounds(
         centroid_res,
@@ -580,26 +597,29 @@ pub(crate) fn multidomain_cleaved_exempt_n_cols_for_test(
 }
 
 #[inline]
-fn resolve_multidomain_cytosolic_exempt_leader_end0(
+fn resolve_multidomain_excised_parent_leader_end0(
     window_touches_mature_nterm: bool,
     args: &MultidomainWindowEvalInput<'_>,
     explicit_parent_raw_aln: Option<(
         &crate::dto::ResolvedParentChain,
         &super::parent_scope::AlignedExplicitParentSlice,
     )>,
-) -> usize {
-    if window_touches_mature_nterm
-        && args.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic
-        && let Some((_, aln)) = explicit_parent_raw_aln
-        && let Some(le) = crate::chain_eval::pvvep::stage2_excised_leader_end0(
+) -> (usize, Option<usize>) {
+    if !window_touches_mature_nterm {
+        return (0, None);
+    }
+    let excised = explicit_parent_raw_aln.and_then(|(_, aln)| {
+        crate::chain_eval::pvvep::stage2_excised_leader_end0(
             aln.p_lo,
             args.parent_layer2_ctx.and_then(|c| c.predicted_leader),
         )
-    {
-        le
+    });
+    let cyto = if args.intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+        excised.unwrap_or(0)
     } else {
         0
-    }
+    };
+    (cyto, excised)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -613,6 +633,8 @@ fn resolve_window_terminal_scope<'a>(
     residue_map: &DomainResidueMap,
     chain_residues: &'a [Residue],
     cytosolic_exempt_leader_end0: usize,
+    excised_parent_leader_end0: Option<usize>,
+    leader_ctx: ExpressedLeaderContext<'a>,
 ) -> WindowTerminalScope<'a> {
     let (core_s0, core_e0) = target_core.bounds_0based();
     let window_touches_mature_nterm = residue_map.local_to_construct0(0) == Some(core_s0);
@@ -633,6 +655,14 @@ fn resolve_window_terminal_scope<'a>(
                 cytosolic_exempt_leader_end0
             } else {
                 0
+            },
+            excised_parent_leader_end0: window_touches_mature_nterm
+                .then_some(excised_parent_leader_end0)
+                .flatten(),
+            leader_ctx: if window_touches_mature_nterm {
+                leader_ctx
+            } else {
+                ExpressedLeaderContext::default()
             },
         },
     }
@@ -778,6 +808,8 @@ pub(super) struct ClusteredSingleChainGuardInput<'a> {
     pub(super) is_exact_vault_member: bool,
     pub(super) explicit_cluster_selector: bool,
     pub(super) cytosolic_exempt_leader_end0: usize,
+    pub(super) excised_parent_leader_end0: Option<usize>,
+    pub(super) expressed_leader_ctx: ExpressedLeaderContext<'a>,
 }
 
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
@@ -807,6 +839,8 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             n_terminus: Some(&chain.residues[..core_s0.min(chain.residues.len())]),
             c_terminus: Some(&chain.residues[core_e0.min(chain.residues.len())..]),
             cytosolic_exempt_leader_end0,
+            excised_parent_leader_end0: spec.excised_parent_leader_end0,
+            leader_ctx: spec.expressed_leader_ctx,
         };
         let core_res = target_core.residues();
         let core_map = target_core.to_residue_map();
@@ -863,6 +897,49 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         (outcome.defects, aligned_query_cols)
     }
 
+    fn resolve_multidomain_window_parent_and_scope<'a>(
+        target_core: TargetCoreView<'a>,
+        win_slice: &[Residue],
+        args: &MultidomainWindowEvalInput<'a>,
+    ) -> (
+        WindowTerminalScope<'a>,
+        Option<(&'a [Residue], InitiatorMet1Exemption)>,
+    ) {
+        let (core_s0, _) = target_core.bounds_0based();
+        let window_touches_mature_nterm = args.residue_map.local_to_construct0(0) == Some(core_s0);
+        let starts_at_bio_nterm = core_s0 == 0 && window_touches_mature_nterm;
+        let explicit_parent_raw_aln = args.explicit_parent.and_then(|parent| {
+            align_query_slice_to_explicit_parent(
+                win_slice,
+                &parent.residues,
+                Some(50),
+                starts_at_bio_nterm,
+            )
+            .map(|aln| (parent, aln))
+        });
+        let (cytosolic_exempt_leader_end0, excised_parent_leader_end0) =
+            resolve_multidomain_excised_parent_leader_end0(
+                window_touches_mature_nterm,
+                args,
+                explicit_parent_raw_aln.as_ref().map(|(p, a)| (*p, a)),
+            );
+        let term_scope = resolve_window_terminal_scope(
+            target_core,
+            args.residue_map,
+            &args.chain.residues,
+            cytosolic_exempt_leader_end0,
+            excised_parent_leader_end0,
+            args.expressed_leader_ctx,
+        );
+        let explicit_parent_aln = explicit_parent_raw_aln.map(|(parent, aln)| {
+            (
+                clamp_explicit_parent_viewport_slice(&parent.residues, &aln, term_scope.cleaved),
+                aln.initiator_m1_exemption,
+            )
+        });
+        (term_scope, explicit_parent_aln)
+    }
+
     /// Evaluates a multi-domain cover window strictly within the `TargetCoreView`-clamped
     /// `args.residue_map` (`INV-SEAM-TARGET-CORE-5`), returning aligned columns indexed in
     /// `args.residue_map`'s local coordinate frame.
@@ -882,30 +959,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         );
         let win_residues = args.residue_map.extract_residues(&args.chain.residues);
         let win_slice: &[Residue] = &win_residues;
-        let window_touches_mature_nterm = args.residue_map.local_to_construct0(0) == Some(core_s0);
-        let starts_at_bio_nterm = core_s0 == 0 && window_touches_mature_nterm;
-        let explicit_parent_raw_aln = args.explicit_parent.and_then(|parent| {
-            align_query_slice_to_explicit_parent(
-                win_slice,
-                &parent.residues,
-                Some(50),
-                starts_at_bio_nterm,
-            )
-            .map(|aln| (parent, aln))
-        });
-        let cytosolic_exempt_leader_end0 = resolve_multidomain_cytosolic_exempt_leader_end0(
-            window_touches_mature_nterm,
-            args,
-            explicit_parent_raw_aln.as_ref().map(|(p, a)| (*p, a)),
-        );
-        let term_scope = resolve_window_terminal_scope(
-            target_core,
-            args.residue_map,
-            &args.chain.residues,
-            cytosolic_exempt_leader_end0,
-        );
+        let (term_scope, explicit_parent_aln) =
+            Self::resolve_multidomain_window_parent_and_scope(target_core, win_slice, args);
         record_multidomain_clade_stats(state, args.clade_profile);
-
         let parent_match = self.resolve_cluster_parent_match(&ClusterParentMatchSpec {
             cid: args.cluster_id,
             centroid: &args.hoisted.centroid_residues,
@@ -924,12 +980,6 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 None
             }
         };
-        let explicit_parent_aln = explicit_parent_raw_aln.map(|(parent, aln)| {
-            (
-                clamp_explicit_parent_viewport_slice(&parent.residues, &aln, term_scope.cleaved),
-                aln.initiator_m1_exemption,
-            )
-        });
         let projected_contacts = project_vetted_cofactor_contacts_to_centroid_cols(
             win_slice,
             args.residue_map,

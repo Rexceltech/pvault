@@ -4,8 +4,13 @@
 use super::fixtures::{cpos, cspan, parse_res};
 use crate::chain_eval::biology::{PredictedSpClampOutcome, ResolvedSignalPeptide};
 use crate::chain_eval::frames::CargoToExpressedFrame;
+use crate::chain_eval::outcomes::{
+    ExpressedLeaderContext, ExpressedLeaderRetention, ResolvedExpressedLeader,
+};
 use crate::chain_eval::pvtopo::PvTopoSpineCache;
-use crate::chain_eval::pvvep::{AuditPredictedLeaderKind, AuditPredictedLeaderSpan};
+use crate::chain_eval::pvvep::{
+    AuditPredictedLeaderKind, AuditPredictedLeaderSpan, ExplicitParentSliceBoundsInput,
+};
 use crate::chain_eval::{
     PrecomputedChainSpine, align_query_slice_to_explicit_parent, evaluate_chain_predicted_sp_clamp,
     resolve_stage2_explicit_parent_slice_bounds,
@@ -196,26 +201,28 @@ fn rm187_stage2_explicit_parent_slice_and_clade_guard_lockstep_sod2_tfr1_erfad()
     for var_res in [del1_26_res, del2_26_res.as_slice()] {
         let aln =
             align_query_slice_to_explicit_parent(var_res, &parent_res, None, true).expect("align");
-        let (_, _, p_lo_cyto, _, _) = resolve_stage2_explicit_parent_slice_bounds(
-            var_res.len(),
-            parent_res.len(),
-            &aln,
-            ConstructCompartmentIntent::Cytosolic,
-            erfad_leader,
-        );
+        let cyto_b = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: var_res.len(),
+            parent_residues: &parent_res,
+            aln: &aln,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            parent_leader: erfad_leader,
+            expressed_leader: ExpressedLeaderContext::default(),
+        });
         assert_eq!(
-            p_lo_cyto, 26,
+            cyto_b.p_lo, 26,
             "Cytosolic leader excision must advance p_lo to 26"
         );
-        let (q_lo_sec, _, p_lo_sec, _, _) = resolve_stage2_explicit_parent_slice_bounds(
-            var_res.len(),
-            parent_res.len(),
-            &aln,
-            ConstructCompartmentIntent::Secreted,
-            erfad_leader,
-        );
+        let sec_b = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: var_res.len(),
+            parent_residues: &parent_res,
+            aln: &aln,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: erfad_leader,
+            expressed_leader: ExpressedLeaderContext::default(),
+        });
         assert_eq!(
-            (q_lo_sec, p_lo_sec),
+            (sec_b.q_lo, sec_b.p_lo),
             (0, 0),
             "Secreted leader excision must retain (0, 0)"
         );
@@ -229,47 +236,53 @@ fn rm187_stage2_explicit_parent_slice_and_clade_guard_lockstep_sod2_tfr1_erfad()
         kind: AuditPredictedLeaderKind::Mtp,
         end_1based: cpos(24),
     });
-    let (_, _, p_lo_sod2_cyto, _, _) = resolve_stage2_explicit_parent_slice_bounds(
-        sod2_del.len(),
-        parent_res.len(),
-        &sod2_aln,
-        ConstructCompartmentIntent::Cytosolic,
-        sod2_leader,
-    );
-    let (_, _, p_lo_sod2_sec, _, _) = resolve_stage2_explicit_parent_slice_bounds(
-        sod2_del.len(),
-        parent_res.len(),
-        &sod2_aln,
-        ConstructCompartmentIntent::Secreted,
-        sod2_leader,
-    );
-    assert_eq!((p_lo_sod2_cyto, p_lo_sod2_sec), (24, 0));
+    let sod2_cyto = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: sod2_del.len(),
+        parent_residues: &parent_res,
+        aln: &sod2_aln,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        parent_leader: sod2_leader,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    let sod2_sec = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: sod2_del.len(),
+        parent_residues: &parent_res,
+        aln: &sod2_aln,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sod2_leader,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    assert_eq!((sod2_cyto.p_lo, sod2_sec.p_lo), (24, 0));
 
     // 3. TfR1 ectodomain crop (>= 30 aa, no leader): preserves INV-PR3-PARENT-EXACT-DIFF-5 glocal crop.
     let tfr1_ecto = &parent_res[45..];
     let tfr1_aln =
         align_query_slice_to_explicit_parent(tfr1_ecto, &parent_res, None, true).expect("tfr1");
-    let (_, _, p_lo_ecto, _, _) = resolve_stage2_explicit_parent_slice_bounds(
-        tfr1_ecto.len(),
-        parent_res.len(),
-        &tfr1_aln,
-        ConstructCompartmentIntent::Cytosolic,
-        None,
-    );
-    assert_eq!(p_lo_ecto, 45);
+    let ecto_b = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: tfr1_ecto.len(),
+        parent_residues: &parent_res,
+        aln: &tfr1_aln,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        parent_leader: None,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    assert_eq!(ecto_b.p_lo, 45);
+    assert_eq!(ecto_b.glocal_crop.omitted_n_aa, 45);
 
     // 4. Short non-leader C-terminal overhang (< 30 aa, e.g., GFP del231-238): retained on parent_sub.
     let gfp_short_c = &parent_res[..parent_res.len() - 8];
     let gfp_aln =
         align_query_slice_to_explicit_parent(gfp_short_c, &parent_res, None, true).expect("gfp");
-    let (_, _, _, p_hi_c, _) = resolve_stage2_explicit_parent_slice_bounds(
-        gfp_short_c.len(),
-        parent_res.len(),
-        &gfp_aln,
-        ConstructCompartmentIntent::Cytosolic,
-        None,
-    );
-    assert_eq!(p_hi_c, parent_res.len() - 1);
+    let gfp_b = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: gfp_short_c.len(),
+        parent_residues: &parent_res,
+        aln: &gfp_aln,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        parent_leader: None,
+        expressed_leader: ExpressedLeaderContext::default(),
+    });
+    assert_eq!(gfp_b.p_hi, parent_res.len() - 1);
+    assert_eq!(gfp_b.glocal_crop.omitted_c_aa, 0);
 }
 
 #[test]
@@ -390,9 +403,11 @@ fn eval_pvvep_3d_only_for_rm187(
             preserve_exact_wt_zero_nn: true,
             intent,
             parent_layer2_ctx: Some(ctx),
+            expressed_leader: ExpressedLeaderContext::default(),
         },
         cache,
     )
+    .map(|r| r.outcome)
 }
 
 fn rm187_lysozyme_like_parent_str() -> &'static str {
@@ -572,23 +587,29 @@ fn rm187_multidomain_explicit_parent_slice_bounds() {
     let sec1 = resolve_multidomain_window_parent_slice_bounds(
         &dom1_map,
         mature_bounds,
-        dom1_win.len(),
-        parent_res.len(),
-        &aln1,
-        ConstructCompartmentIntent::Secreted,
-        mtp,
+        &ExplicitParentSliceBoundsInput {
+            mature_len: dom1_win.len(),
+            parent_residues: &parent_res,
+            aln: &aln1,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: mtp,
+            expressed_leader: ExpressedLeaderContext::default(),
+        },
     );
-    assert_eq!((sec1.0, sec1.2, sec1.3), (0, 0, aln1.p_hi));
+    assert_eq!((sec1.q_lo, sec1.p_lo, sec1.p_hi), (0, 0, aln1.p_hi));
     let cyto1 = resolve_multidomain_window_parent_slice_bounds(
         &dom1_map,
         mature_bounds,
-        dom1_win.len(),
-        parent_res.len(),
-        &aln1,
-        ConstructCompartmentIntent::Cytosolic,
-        mtp,
+        &ExplicitParentSliceBoundsInput {
+            mature_len: dom1_win.len(),
+            parent_residues: &parent_res,
+            aln: &aln1,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            parent_leader: mtp,
+            expressed_leader: ExpressedLeaderContext::default(),
+        },
     );
-    assert_eq!(cyto1.2, 24);
+    assert_eq!(cyto1.p_lo, 24);
 
     // 2. C-terminal window (Domain 2): retains short 8-aa C-tail while keeping interior p_lo.
     let dom2_win = dom2_map.extract_residues(&construct_res);
@@ -597,13 +618,16 @@ fn rm187_multidomain_explicit_parent_slice_bounds() {
     let cyto2 = resolve_multidomain_window_parent_slice_bounds(
         &dom2_map,
         mature_bounds,
-        dom2_win.len(),
-        parent_res.len(),
-        &aln2,
-        ConstructCompartmentIntent::Cytosolic,
-        mtp,
+        &ExplicitParentSliceBoundsInput {
+            mature_len: dom2_win.len(),
+            parent_residues: &parent_res,
+            aln: &aln2,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            parent_leader: mtp,
+            expressed_leader: ExpressedLeaderContext::default(),
+        },
     );
-    assert_eq!((cyto2.2, cyto2.3), (aln2.p_lo, parent_res.len() - 1));
+    assert_eq!((cyto2.p_lo, cyto2.p_hi), (aln2.p_lo, parent_res.len() - 1));
 
     // 3. Interior window touching neither terminus preserves exact (aln.q_lo..=q_hi, aln.p_lo..=p_hi).
     let mid_win = mid_map.extract_residues(&construct_res);
@@ -612,14 +636,17 @@ fn rm187_multidomain_explicit_parent_slice_bounds() {
     let mid = resolve_multidomain_window_parent_slice_bounds(
         &mid_map,
         mature_bounds,
-        mid_win.len(),
-        parent_res.len(),
-        &aln_mid,
-        ConstructCompartmentIntent::Secreted,
-        mtp,
+        &ExplicitParentSliceBoundsInput {
+            mature_len: mid_win.len(),
+            parent_residues: &parent_res,
+            aln: &aln_mid,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: mtp,
+            expressed_leader: ExpressedLeaderContext::default(),
+        },
     );
     assert_eq!(
-        (mid.0, mid.1, mid.2, mid.3),
+        (mid.q_lo, mid.q_hi, mid.p_lo, mid.p_hi),
         (aln_mid.q_lo, aln_mid.q_hi, aln_mid.p_lo, aln_mid.p_hi)
     );
 }
@@ -694,25 +721,21 @@ fn rm187_cterm_domain_extract_and_nterm_fusion_preserve_glocal_bounds() {
         ConstructCompartmentIntent::Secreted,
         ConstructCompartmentIntent::Cytosolic,
     ] {
-        let s2 = resolve_stage2_explicit_parent_slice_bounds(
-            cterm_extract.len(),
-            parent_res.len(),
-            &aln_cterm,
+        let bounds_inp = ExplicitParentSliceBoundsInput {
+            mature_len: cterm_extract.len(),
+            parent_residues: &parent_res,
+            aln: &aln_cterm,
             intent,
-            sp_leader,
-        );
+            parent_leader: sp_leader,
+            expressed_leader: ExpressedLeaderContext::default(),
+        };
+        let s2 = resolve_stage2_explicit_parent_slice_bounds(&bounds_inp);
         assert_eq!(
-            (s2.2, s2.3),
+            (s2.p_lo, s2.p_hi),
             (130, 259),
             "Stage-2 must keep p_lo=130 on C-term domain extract under {intent:?}"
         );
-        let pre = resolve_glocal_vep_pre_bounds(
-            cterm_extract.len(),
-            parent_res.len(),
-            &aln_cterm,
-            intent,
-            sp_leader,
-        );
+        let pre = resolve_glocal_vep_pre_bounds(&bounds_inp);
         assert_eq!(
             (pre.p_lo_pre, pre.p_hi_pre, pre.retain_secreted_leader),
             (130, 259, false),
@@ -723,21 +746,17 @@ fn rm187_cterm_domain_extract_and_nterm_fusion_preserve_glocal_bounds() {
     // (b) N-terminal fusion (60-aa fusion partner + parent[24..]) under Secreted intent:
     // q_lo >= 30 must remain trimmed to 60 while p_lo resets to 0 to retain the missing SP.
     let aln_fus = crate::chain_eval::AlignedExplicitParentSlice::for_test(60, 295, 24, 259);
-    let s2_fus = resolve_stage2_explicit_parent_slice_bounds(
-        296,
-        parent_res.len(),
-        &aln_fus,
-        ConstructCompartmentIntent::Secreted,
-        sp_leader,
-    );
-    assert_eq!((s2_fus.0, s2_fus.2), (60, 0));
-    let pre_fus = resolve_glocal_vep_pre_bounds(
-        296,
-        parent_res.len(),
-        &aln_fus,
-        ConstructCompartmentIntent::Secreted,
-        sp_leader,
-    );
+    let fus_inp = ExplicitParentSliceBoundsInput {
+        mature_len: 296,
+        parent_residues: &parent_res,
+        aln: &aln_fus,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp_leader,
+        expressed_leader: ExpressedLeaderContext::default(),
+    };
+    let s2_fus = resolve_stage2_explicit_parent_slice_bounds(&fus_inp);
+    assert_eq!((s2_fus.q_lo, s2_fus.p_lo), (60, 0));
+    let pre_fus = resolve_glocal_vep_pre_bounds(&fus_inp);
     assert_eq!(
         (
             pre_fus.q_lo,
@@ -770,4 +789,709 @@ fn rm187_overhang_mask_scopes_3d_authority_strictly_to_cargo_slice() {
         ctx.confirmed_terminal_overhang.iter().all(|&b| !b),
         "folded tag 3D atoms must never unlock confirmed_terminal_overhang on a 1D-only cargo"
     );
+}
+
+fn rca1_synth_secreted_parent() -> Vec<Residue> {
+    let mut rng = 0x7777_beef_u32;
+    let mut parent_res = parse_res("MSIQHFRVALIPFFAAFCLPVFA"); // P62593 native 23-aa SP
+    parent_res.extend((0usize..237).map(|_| {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        Residue::from_u8(u8::try_from((rng >> 16) % 20).expect("aa")).expect("aa")
+    }));
+    parent_res
+}
+
+#[test]
+fn rca1_expressed_leader_retention_wt_matrix() {
+    use crate::chain_eval::pvvep::resolve_glocal_vep_pre_bounds;
+
+    let parent_res = rca1_synth_secreted_parent();
+
+    // Metamorphic WT self-identity across Sec/SPI, Sec/SPII, Tat, mTP, OMP (Membrane), Cytosolic.
+    for (label, leader_len, kind_opt, intent) in [
+        (
+            "Sec/SPI",
+            23usize,
+            Some(AuditPredictedLeaderKind::SecSpi),
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (
+            "Sec/SPII",
+            20,
+            Some(AuditPredictedLeaderKind::SecSpii),
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (
+            "Tat",
+            32,
+            Some(AuditPredictedLeaderKind::Tat),
+            ConstructCompartmentIntent::Secreted,
+        ),
+        (
+            "mTP",
+            24,
+            Some(AuditPredictedLeaderKind::Mtp),
+            ConstructCompartmentIntent::Cytosolic,
+        ),
+        (
+            "OMP",
+            21,
+            Some(AuditPredictedLeaderKind::SecSpi),
+            ConstructCompartmentIntent::Membrane,
+        ),
+        ("Cytosolic", 0, None, ConstructCompartmentIntent::Cytosolic),
+    ] {
+        let mature = &parent_res[leader_len..];
+        let aln = align_query_slice_to_explicit_parent(mature, &parent_res, None, leader_len == 0)
+            .expect("align");
+        assert_eq!(aln.p_lo, leader_len, "{label}");
+        let parent_leader = kind_opt.map(|kind| AuditPredictedLeaderSpan {
+            kind,
+            end_1based: cpos(u16::try_from(leader_len).expect("u16")),
+        });
+        let inp = ExplicitParentSliceBoundsInput {
+            mature_len: mature.len(),
+            parent_residues: &parent_res,
+            aln: &aln,
+            intent,
+            parent_leader,
+            expressed_leader: ExpressedLeaderContext {
+                n_cleaved: &parent_res[..leader_len],
+                ..ExpressedLeaderContext::default()
+            },
+        };
+        let s2 = resolve_stage2_explicit_parent_slice_bounds(&inp);
+        let pre = resolve_glocal_vep_pre_bounds(&inp);
+        assert_eq!(
+            (s2.q_lo, s2.p_lo, s2.glocal_crop.omitted_n_aa),
+            (0, leader_len, 0),
+            "{label}"
+        );
+        assert_eq!(
+            (
+                pre.q_lo,
+                pre.p_lo_pre,
+                pre.retain_secreted_leader,
+                pre.glocal_crop.omitted_n_aa
+            ),
+            (0, leader_len, false, 0),
+            "{label}"
+        );
+        assert_eq!(
+            &mature[s2.q_lo..=s2.q_hi],
+            &parent_res[s2.p_lo..=s2.p_hi],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn rca1_expressed_leader_retention_canonical_leaders() {
+    let parent_res = rca1_synth_secreted_parent();
+
+    // Canonical-leader WT self-audits (OmpA 21, HSA 18, pelB 22, MFα 85) with `parent_leader == None`
+    // MUST resolve Native-first (`RetainedNative`) with `omitted_n_aa == 0`.
+    for (label, leader_len) in [("OmpA", 21usize), ("HSA", 18), ("pelB", 22), ("MFa", 85)] {
+        let mature = &parent_res[leader_len..];
+        let aln =
+            align_query_slice_to_explicit_parent(mature, &parent_res, None, false).expect("aln");
+        let expressed_leader = ExpressedLeaderContext {
+            n_cleaved: &parent_res[..leader_len],
+            compatible_canonical_leader: true,
+            ..ExpressedLeaderContext::default()
+        };
+        let resolved =
+            ResolvedExpressedLeader::resolve(expressed_leader, &parent_res, aln.p_lo, None);
+        assert_eq!(
+            resolved.retention,
+            ExpressedLeaderRetention::RetainedNative,
+            "{label}"
+        );
+        assert_eq!(resolved.native_parent_cleaved_end0, leader_len, "{label}");
+        let s2 = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: mature.len(),
+            parent_residues: &parent_res,
+            aln: &aln,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: None,
+            expressed_leader,
+        });
+        assert_eq!(
+            (s2.q_lo, s2.p_lo, s2.glocal_crop.omitted_n_aa),
+            (0, leader_len, 0),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn rca1_expressed_leader_retention_jitter_tagged_parents_and_controls() {
+    let parent_res = rca1_synth_secreted_parent();
+    let sp23 = Some(AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: cpos(23),
+    });
+
+    // 1. +1 aa Stage-1 SP cleavage jitter (`n_cleaved = parent[..24]`, `parent_leader = 23`).
+    let mature_j24 = &parent_res[24..];
+    let aln_j24 =
+        align_query_slice_to_explicit_parent(mature_j24, &parent_res, None, false).expect("j24");
+    let s2_j24 = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: mature_j24.len(),
+        parent_residues: &parent_res,
+        aln: &aln_j24,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp23,
+        expressed_leader: ExpressedLeaderContext {
+            n_cleaved: &parent_res[..24],
+            ..ExpressedLeaderContext::default()
+        },
+    });
+    assert_eq!(
+        (s2_j24.q_lo, s2_j24.p_lo, s2_j24.glocal_crop.omitted_n_aa),
+        (0, 24, 0)
+    );
+
+    // 2. 6..=9 aa N-terminally tagged parent (`MHHHHHH` + cargo, `excised_leader_end0 == None`):
+    //    exact WT, mature-pos-1 sub, and <30 aa post-tag del preserve continuity; `His6-TEV + Met1-del` -> `Absent`.
+    let mut his_parent = parse_res("MHHHHHH");
+    his_parent.extend_from_slice(&parent_res[23..]);
+    let his_ctx = ExpressedLeaderContext {
+        n_cleaved: &his_parent[..7],
+        ..ExpressedLeaderContext::default()
+    };
+    for (tag, aln_case) in [
+        (
+            "his_wt",
+            crate::chain_eval::AlignedExplicitParentSlice::for_test(0, 236, 7, 243),
+        ),
+        (
+            "his_sub1",
+            crate::chain_eval::AlignedExplicitParentSlice::for_test(1, 236, 8, 243),
+        ),
+        (
+            "his_del25",
+            crate::chain_eval::AlignedExplicitParentSlice::for_test(0, 211, 32, 243),
+        ),
+    ] {
+        let s2 = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: aln_case.q_hi + 1,
+            parent_residues: &his_parent,
+            aln: &aln_case,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            parent_leader: None,
+            expressed_leader: his_ctx,
+        });
+        assert_eq!(
+            (s2.q_lo, s2.p_lo, s2.glocal_crop.omitted_n_aa),
+            (0, 7, 0),
+            "{tag}"
+        );
+    }
+    let his_tev_tag = parse_res("MHHHHHHENLYFQM");
+    let resolved_m1_del = ResolvedExpressedLeader::resolve(
+        ExpressedLeaderContext {
+            n_cleaved: &his_tev_tag,
+            ..ExpressedLeaderContext::default()
+        },
+        &parent_res,
+        1,
+        None,
+    );
+    assert_eq!(resolved_m1_del.retention, ExpressedLeaderRetention::Absent);
+
+    // 3. WT with intact SP + mature pos-1 sub (`aln.q_lo=1, aln.p_lo=24`) & 5-aa mature del (`aln.p_lo=28`).
+    let wt_sp_ctx = ExpressedLeaderContext {
+        n_cleaved: &parent_res[..23],
+        ..ExpressedLeaderContext::default()
+    };
+    let aln_sub1 = crate::chain_eval::AlignedExplicitParentSlice::for_test(1, 236, 24, 259);
+    let s2_sub1 = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 237,
+        parent_residues: &parent_res,
+        aln: &aln_sub1,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp23,
+        expressed_leader: wt_sp_ctx,
+    });
+    assert_eq!((s2_sub1.q_lo, s2_sub1.p_lo), (0, 23));
+    let aln_del5 = crate::chain_eval::AlignedExplicitParentSlice::for_test(0, 231, 28, 259);
+    let s2_del5 = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 232,
+        parent_residues: &parent_res,
+        aln: &aln_del5,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp23,
+        expressed_leader: wt_sp_ctx,
+    });
+    assert_eq!(
+        (s2_del5.q_lo, s2_del5.p_lo, s2_del5.glocal_crop.omitted_n_aa),
+        (0, 23, 0)
+    );
+}
+
+#[test]
+fn rca1_expressed_leader_retention_swaps_and_tag_negative_controls() {
+    let parent_res = rca1_synth_secreted_parent();
+    let sp23 = Some(AuditPredictedLeaderSpan {
+        kind: AuditPredictedLeaderKind::SecSpi,
+        end_1based: cpos(23),
+    });
+    let pelb = parse_res("MKYLLPTAAAGLLLLAAQPAMA");
+    let his_tev_tag = parse_res("MHHHHHHENLYFQM");
+    let aln_wt23 = crate::chain_eval::AlignedExplicitParentSlice::for_test(0, 236, 23, 259);
+    let pelb_ctx = ExpressedLeaderContext {
+        n_cleaved: &pelb,
+        compatible_canonical_leader: true,
+        ..ExpressedLeaderContext::default()
+    };
+
+    // 1. Heterologous leader-swap (`pelB + parent[23..]`) under Secreted -> p_lo == 23.
+    let s2_swap = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 237,
+        parent_residues: &parent_res,
+        aln: &aln_wt23,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp23,
+        expressed_leader: pelb_ctx,
+    });
+    assert_eq!((s2_swap.q_lo, s2_swap.p_lo), (0, 23));
+
+    // 2. Cytosolic-parent 10-aa deletion behind pelB (`parent_leader == None`) -> still penalized (p_lo == 0).
+    let aln_cyto_del10 = crate::chain_eval::AlignedExplicitParentSlice::for_test(0, 249, 10, 259);
+    let s2_cyto = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 250,
+        parent_residues: &parent_res,
+        aln: &aln_cyto_del10,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: None,
+        expressed_leader: pelb_ctx,
+    });
+    assert_eq!(s2_cyto.p_lo, 0);
+
+    // 3. Host-incompatible leader & His6-TEV replacing SP -> RM-187 penalty preserved (p_lo == 0);
+    //    His6-TEV + intact native SP -> RetainedNative (p_lo == 23).
+    let s2_incompat =
+        resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: 237,
+            parent_residues: &parent_res,
+            aln: &aln_wt23,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: sp23,
+            expressed_leader: ExpressedLeaderContext::default(),
+        });
+    assert_eq!(s2_incompat.p_lo, 0);
+    let s2_tag_only =
+        resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+            mature_len: 237,
+            parent_residues: &parent_res,
+            aln: &aln_wt23,
+            intent: ConstructCompartmentIntent::Secreted,
+            parent_leader: sp23,
+            expressed_leader: ExpressedLeaderContext {
+                n_cleaved: &his_tev_tag,
+                ..ExpressedLeaderContext::default()
+            },
+        });
+    assert_eq!(s2_tag_only.p_lo, 0);
+    let mut tag_plus_sp = his_tev_tag;
+    tag_plus_sp.extend_from_slice(&parent_res[..23]);
+    let s2_tag_sp = resolve_stage2_explicit_parent_slice_bounds(&ExplicitParentSliceBoundsInput {
+        mature_len: 237,
+        parent_residues: &parent_res,
+        aln: &aln_wt23,
+        intent: ConstructCompartmentIntent::Secreted,
+        parent_leader: sp23,
+        expressed_leader: ExpressedLeaderContext {
+            n_cleaved: &tag_plus_sp,
+            ..ExpressedLeaderContext::default()
+        },
+    });
+    assert_eq!(s2_tag_sp.p_lo, 23);
+}
+
+fn rca2_make_scored_fixture(
+    mutated_positions: u16,
+    delta_e: f32,
+) -> crate::chain_eval::outcomes::FitnessEvalOutcome {
+    use crate::chain_eval::outcomes::{FitnessEvalOutcome, ReferenceAnchor};
+    use pvault_core::epistasis::{ConstructFitnessSummary, FitnessSource, MutationalEffectClass};
+
+    FitnessEvalOutcome::scored_with_aligned_cols(
+        ConstructFitnessSummary {
+            mutated_positions,
+            delta_e_total: delta_e,
+            effect_class: Some(if mutated_positions == 0 {
+                MutationalEffectClass::NearlyNeutral
+            } else {
+                MutationalEffectClass::EvolutionarilyIntolerant
+            }),
+            reference_accession: Some("P00918".to_owned()),
+            reference_pct_id: if mutated_positions == 0 { 100.0 } else { 98.9 },
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            ..ConstructFitnessSummary::default()
+        },
+        ReferenceAnchor::ExplicitParent {
+            label: "P00918".to_owned(),
+        },
+        90,
+    )
+}
+
+#[test]
+fn rca2_post_stage3_abstention_on_severed_domain_and_ledger_status() {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditScope, EpistemicLedgerContext,
+        finalize_epistemic_ledger,
+    };
+    use crate::chain_eval::outcomes::{
+        DomainCompleteness, ExplicitParentGlocalCrop, FitnessEvalOutcome,
+    };
+    use crate::chain_eval::reconcile_truncated_domain_explicit_parent_fitness;
+    use crate::diagnostics::DiagnosticSink;
+    use crate::diagnostics::surface_and_evolution::append_fitness_outcome_diagnostic;
+    use crate::dto::{ChainViabilityDto, ConstructAuditReportDto, EvidenceCoverageDto};
+    use crate::structural_model::ChainStructuralModel;
+    use crate::{AuditCheckStatus, AuditSkippedCode};
+
+    let severe_c170 = ExplicitParentGlocalCrop::from_counts(0, 170);
+    let model_pdom = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::TruncatedPdom {
+            mapped_aa: 90,
+            family_p10_aa: 230,
+            family_p50_aa: 259,
+            near_exact: true,
+        },
+        ..ChainStructuralModel::default()
+    };
+
+    // (a) Severe >= 30 aa truncation severing Pfam domain -> abstains + NotEvaluated ledger status.
+    let mut out_pdom = rca2_make_scored_fixture(0, 0.0);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_pdom, severe_c170, &mut out_pdom);
+    assert!(matches!(
+        out_pdom,
+        FitnessEvalOutcome::AbstainedTruncatedDomain {
+            omitted_c_aa: 170,
+            severed_globular_domain: true,
+            ..
+        }
+    ));
+    let chain_stub = ChainViabilityDto::new_stub(
+        1,
+        None,
+        "ca2_90".to_owned(),
+        90,
+        EvidenceCoverageDto::default(),
+    );
+    let mut sink = DiagnosticSink::default();
+    append_fitness_outcome_diagnostic(
+        &chain_stub,
+        &out_pdom,
+        crate::VaultDepthClass::DeepHomologOrMetagenomic,
+        crate::chain_eval::AuditSuiteRequest::default(),
+        Some("PVVEP08"),
+        &mut sink,
+    );
+    let (_, _, skipped) = crate::diagnostics::partition_check_emissions(sink.into_emissions());
+    assert!(skipped.iter().any(|s| {
+        s.code == AuditSkippedCode::EpistasisFitnessSkipped
+            && s.reason.contains("TRUNCATED_GLOBULAR_DOMAIN")
+    }));
+    let mut report = ConstructAuditReportDto {
+        chains: vec![chain_stub],
+        skipped,
+        ..ConstructAuditReportDto::default()
+    };
+    finalize_epistemic_ledger(
+        &mut report,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::default(),
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::default(),
+        },
+    );
+    assert_eq!(
+        report.audit_checks.mutational_fitness,
+        AuditCheckStatus::NotEvaluated
+    );
+
+    // (b) Severe >= 30 aa truncation + interior point mutation in surviving stub -> still abstains.
+    let mut out_stub_mut = rca2_make_scored_fixture(1, -3.4);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_pdom, severe_c170, &mut out_stub_mut);
+    assert!(out_stub_mut.scored().is_none());
+
+    // (c) 3D TruncatedTemplateFallback abstains; short < 30 aa deletion (`omitted == 0`) stays Scored.
+    let model_3d = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::TruncatedTemplateFallback {
+            retained_aa: 90,
+            domain_aa: 259,
+        },
+        ..ChainStructuralModel::default()
+    };
+    let mut out_3d = rca2_make_scored_fixture(0, 0.0);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_3d, severe_c170, &mut out_3d);
+    assert!(out_3d.scored().is_none());
+    let mut out_short20 = rca2_make_scored_fixture(20, -6.5);
+    reconcile_truncated_domain_explicit_parent_fitness(
+        &model_pdom,
+        ExplicitParentGlocalCrop::default(),
+        &mut out_short20,
+    );
+    assert!(out_short20.scored().is_some());
+}
+
+#[test]
+fn rca2_post_stage3_active_site_physical_excision_vs_intact_domain_substitutions() {
+    use crate::chain_eval::excised_active_site::{ExcisedActiveSiteEntry, ExcisedActiveSiteKind};
+    use crate::chain_eval::outcomes::{DomainCompleteness, ExplicitParentGlocalCrop};
+    use crate::chain_eval::reconcile_truncated_domain_explicit_parent_fitness;
+    use crate::structural_model::ChainStructuralModel;
+
+    let severe_c170 = ExplicitParentGlocalCrop::from_counts(0, 170);
+
+    // 1. Physical Zn2+ excision on Complete model -> abstains.
+    let model_zn_exc = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::Complete,
+        excised_active_sites: vec![ExcisedActiveSiteEntry {
+            kind: ExcisedActiveSiteKind::HoloMetalSite,
+            template_accession: "2CBA_A".to_owned(),
+            site_label: "ZN".to_owned(),
+            retained_donors: 0,
+            total_donors: 3,
+            spans: Vec::new(),
+        }],
+        ..ChainStructuralModel::default()
+    };
+    let mut out_zn_exc = rca2_make_scored_fixture(0, 0.0);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_zn_exc, severe_c170, &mut out_zn_exc);
+    assert!(out_zn_exc.scored().is_none());
+
+    // 2. Clean >= 30 aa intact-domain extraction (`Complete`, 0 excised sites) -> stays Scored.
+    let model_clean = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::Complete,
+        ..ChainStructuralModel::default()
+    };
+    let mut out_clean = rca2_make_scored_fixture(0, 0.0);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_clean, severe_c170, &mut out_clean);
+    assert!(out_clean.scored().is_some());
+
+    // 3. Clean >= 30 aa intact-domain extraction with IN-PLACE Zn2+ point substitution (`H94A`) -> stays Scored.
+    let model_zn_sub = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::Complete,
+        excised_active_sites: vec![ExcisedActiveSiteEntry {
+            kind: ExcisedActiveSiteKind::HoloMetalSite,
+            template_accession: "2CBA_A".to_owned(),
+            site_label: "ZN".to_owned(),
+            retained_donors: 2,
+            total_donors: 3,
+            spans: vec![cspan(94, 94)],
+        }],
+        ..ChainStructuralModel::default()
+    };
+    let mut out_zn_sub = rca2_make_scored_fixture(1, -4.8);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_zn_sub, severe_c170, &mut out_zn_sub);
+    assert!(out_zn_sub.scored().is_some());
+
+    // 4. Clean >= 30 aa intact-domain extraction with IN-PLACE AlkalineEarthHard (`CA`/`MG`) sidechain
+    //    knockout causing backbone-carbonyl convergence loss (`retained + spans < total`, non-empty `spans`) -> stays Scored!
+    let model_ca_sub = ChainStructuralModel {
+        domain_completeness: DomainCompleteness::Complete,
+        excised_active_sites: vec![ExcisedActiveSiteEntry {
+            kind: ExcisedActiveSiteKind::HoloMetalSite,
+            template_accession: "1CLL_A".to_owned(),
+            site_label: "CA".to_owned(),
+            retained_donors: 2,
+            total_donors: 5,
+            spans: vec![cspan(20, 20)],
+        }],
+        ..ChainStructuralModel::default()
+    };
+    let mut out_ca_sub = rca2_make_scored_fixture(1, -3.1);
+    reconcile_truncated_domain_explicit_parent_fitness(&model_ca_sub, severe_c170, &mut out_ca_sub);
+    assert!(out_ca_sub.scored().is_some());
+}
+
+fn open_live_sprot_audit_service() -> Option<(
+    Arc<VaultReader<LocalMmapStorage>>,
+    VaultService<LocalMmapStorage>,
+)> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("PVAULT_DATA_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    candidates.push(PathBuf::from("/build/data"));
+    candidates.push(PathBuf::from("../../../data"));
+    candidates.push(PathBuf::from("../../../../data"));
+    let data_dir = candidates.into_iter().find(|p| {
+        p.join("sprot2503.pvault").exists()
+            && p.join("structures.p3d").exists()
+            && p.join("pfam_a.pdom").exists()
+            && p.join("models/pvtopo04_5fold.pvtopo").exists()
+            && p.join("models/pvvep08_v82_poe_c2_fold1.pvvep").exists()
+    })?;
+    let reader = Arc::new(
+        VaultReader::open(
+            LocalMmapStorage::open(&data_dir.join("sprot2503.pvault")).expect("sprot"),
+        )
+        .expect("open sprot"),
+    );
+    let p3d = Arc::new(
+        pvault_storage::p3d::StructureVaultReader::open(
+            LocalP3dMmapStorage::open(&data_dir.join("structures.p3d")).expect("p3d"),
+        )
+        .expect("open p3d"),
+    );
+    let topo = Arc::new(
+        pvault_query::service::MappedPvTopoModel::open(
+            &data_dir.join("models/pvtopo04_5fold.pvtopo"),
+        )
+        .expect("open pvtopo"),
+    );
+    let vep = Arc::new(
+        pvault_query::service::MappedPvvepModel::open(
+            &data_dir.join("models/pvvep08_v82_poe_c2_fold1.pvvep"),
+        )
+        .expect("open pvvep"),
+    );
+    let svc = VaultService::new(Arc::clone(&reader))
+        .with_structure_vault(p3d)
+        .with_topo_model(topo)
+        .with_vep_model(vep);
+    Some((reader, svc))
+}
+
+fn fetch_live_sprot_seq(reader: &VaultReader<LocalMmapStorage>, acc: &str) -> Option<String> {
+    use pvault_query::reader::{LookupQuery, VaultLookupExt};
+    let recs = reader
+        .lookup_sequences(LookupQuery::ExactAccession(acc))
+        .ok()?;
+    let res = reader.decode_sequence(recs.first()?.seq_id).ok()?;
+    Some(res.iter().map(|r| r.to_char()).collect())
+}
+
+#[test]
+fn rca1_live_corpus_wt_sec_spi_and_sp_deletion_regression() {
+    use pvault_core::biophysics::ExpressionHost;
+    use pvault_core::epistasis::MutationalEffectClass;
+
+    let Some((reader, svc)) = open_live_sprot_audit_service() else {
+        return;
+    };
+    for (acc, intent, host) in [
+        (
+            "P62593",
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::EColi,
+        ),
+        (
+            "P01308",
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::Mammalian,
+        ),
+        (
+            "P02768",
+            ConstructCompartmentIntent::Secreted,
+            ExpressionHost::Mammalian,
+        ),
+        (
+            "P01730",
+            ConstructCompartmentIntent::Membrane,
+            ExpressionHost::Mammalian,
+        ),
+        (
+            "P0A910",
+            ConstructCompartmentIntent::Membrane,
+            ExpressionHost::EColi,
+        ),
+    ] {
+        let Some(seq) = fetch_live_sprot_seq(&reader, acc) else {
+            continue;
+        };
+        let mut q = ConstructAuditQuery::new(&seq);
+        q.parent = Some(acc);
+        q.intent = intent;
+        q.host = Some(host);
+        let rep = svc.audit_construct(&q).expect("wt audit");
+        let fit = rep.chains[0]
+            .construct_fitness
+            .as_ref()
+            .unwrap_or_else(|| panic!("{acc} WT must have construct_fitness"));
+        assert_eq!(fit.mutated_positions, 0, "{acc} WT mutated_positions");
+        assert_eq!(fit.delta_e_total, 0.0, "{acc} WT delta_e_total");
+        assert_eq!(
+            fit.effect_class,
+            Some(MutationalEffectClass::NearlyNeutral),
+            "{acc}"
+        );
+        assert!(
+            !rep.observations
+                .iter()
+                .any(|o| o.code == AuditObservationCode::EvolutionaryFitnessDestabilizing),
+            "{acc} WT must not emit EVOLUTIONARY_FITNESS_DESTABILIZING"
+        );
+    }
+
+    if let Some(p62593) = fetch_live_sprot_seq(&reader, "P62593") {
+        let mut q = ConstructAuditQuery::new(&p62593[23..]);
+        q.parent = Some("P62593");
+        q.intent = ConstructCompartmentIntent::Secreted;
+        q.host = Some(ExpressionHost::EColi);
+        let rep = svc.audit_construct(&q).expect("p62593 del_sp audit");
+        let fit = rep.chains[0]
+            .construct_fitness
+            .as_ref()
+            .expect("P62593 SP-del fitness");
+        assert_eq!(fit.mutated_positions, 23);
+        assert!(fit.reference_pct_id < 100.0);
+        assert!(fit.delta_e_total < -5.0);
+        assert!(
+            rep.observations
+                .iter()
+                .any(|o| o.code == AuditObservationCode::EvolutionaryFitnessDestabilizing)
+        );
+    }
+}
+
+#[test]
+fn rca2_live_corpus_ca2_truncation_abstains_while_short_del_scores() {
+    use crate::{AuditCheckStatus, AuditConflictCode, AuditSkippedCode};
+
+    let Some((reader, svc)) = open_live_sprot_audit_service() else {
+        return;
+    };
+    let Some(ca2) = fetch_live_sprot_seq(&reader, "P00918") else {
+        return;
+    };
+    let mut q90 = ConstructAuditQuery::new(&ca2[..90]);
+    q90.parent = Some("P00918");
+    let rep90 = svc.audit_construct(&q90).expect("ca2[:90] audit");
+    assert!(
+        rep90
+            .conflicts
+            .iter()
+            .any(|c| c.code == AuditConflictCode::TruncatedGlobularDomain)
+    );
+    assert!(rep90.chains[0].construct_fitness.is_none());
+    assert!(
+        rep90
+            .skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::EpistasisFitnessSkipped)
+    );
+    assert_ne!(
+        rep90.audit_checks.mutational_fitness,
+        AuditCheckStatus::NoModeledFlags
+    );
+
+    let mut q240 = ConstructAuditQuery::new(&ca2[..240]);
+    q240.parent = Some("P00918");
+    let rep240 = svc.audit_construct(&q240).expect("ca2[:240] audit");
+    let fit240 = rep240.chains[0]
+        .construct_fitness
+        .as_ref()
+        .expect("ca2[:240] 20-aa deletion must stay scored");
+    assert_eq!(fit240.mutated_positions, 20);
+    assert!(fit240.delta_e_total < 0.0);
 }

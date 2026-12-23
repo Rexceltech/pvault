@@ -180,6 +180,9 @@ pub(crate) struct ChainBiologyStage1<'a> {
 pub(crate) struct ChainHomologyStage2 {
     pub(crate) anchor: ResolvedClusterAnchor,
     pub(crate) fitness_outcome: FitnessEvalOutcome,
+    /// Non-leader construct-vs-parent glocal crop counts carried from Stage 2 into Stage 4
+    /// post-Stage-3 severed-domain abstention (`RCA-2`; invariant under 3D-template narrowing).
+    pub(crate) explicit_parent_glocal_crop: outcomes::ExplicitParentGlocalCrop,
     pub(crate) domain_evo_cache: Vec<CachedDomainEvoEntry>,
     /// Parent-anchored primary 3D template resolved strictly when `explicit_parent.is_some()` and
     /// `explicit_parent.residues != cargo_chain.residues` (`INV-W11B-PARENT-FITNESS-3D-SSOT-3`).
@@ -2354,6 +2357,7 @@ fn finalize_explicit_parent_mismatch_outcome(
         FitnessEvalOutcome::Scored { .. }
         | FitnessEvalOutcome::ExplicitParentMismatch(_)
         | FitnessEvalOutcome::AbstainedParentMutationsOutsideDomain { .. }
+        | FitnessEvalOutcome::AbstainedTruncatedDomain { .. }
         | FitnessEvalOutcome::AbstainedLowCoverage { .. } => return,
         FitnessEvalOutcome::AbstainedLowIdentity {
             aligned_pct_id,
@@ -3166,6 +3170,103 @@ fn resolve_stage4_epistasis_and_msa_provenance(
     }
 }
 
+/// Metal-class-exact physical-excision predicate distinguishing genuine template-atom truncation
+/// loss from purely in-place active-site point substitutions on an intact extracted domain
+/// (`RCA-2`).
+#[inline]
+fn is_physically_excised_hard_active_site(
+    entry: &excised_active_site::ExcisedActiveSiteEntry,
+) -> bool {
+    use excised_active_site::ExcisedActiveSiteKind;
+    match entry.kind {
+        ExcisedActiveSiteKind::CatalyticMotif => true,
+        ExcisedActiveSiteKind::HoloProstheticCofactor => {
+            usize::from(entry.retained_donors).saturating_add(entry.spans.len())
+                < usize::from(entry.total_donors)
+        }
+        ExcisedActiveSiteKind::HoloMetalSite => {
+            let is_alkaline_earth = CofactorCode::from_ascii_trimmed(&entry.site_label)
+                .and_then(pvault_3d::MetalClass::from_code)
+                == Some(pvault_3d::MetalClass::AlkalineEarthHard);
+            if is_alkaline_earth {
+                entry.spans.is_empty()
+            } else {
+                entry.spans.is_empty()
+                    || usize::from(entry.retained_donors).saturating_add(entry.spans.len())
+                        < usize::from(entry.total_donors)
+            }
+        }
+        ExcisedActiveSiteKind::CatalyticLigandContact => false,
+    }
+}
+
+/// Post-Stage-3 reconciliation converting a `>= 30 aa` non-leader glocally cropped explicit-parent
+/// [`FitnessEvalOutcome::Scored`] into [`FitnessEvalOutcome::AbstainedTruncatedDomain`] whenever
+/// Stage 3 confirmed a severed globular domain (`TRUNCATED_GLOBULAR_DOMAIN`) or physically excised
+/// metal/catalytic active site (`EXCISED_METAL_OR_CATALYTIC_SITE`) (`RCA-2`).
+pub(crate) fn reconcile_truncated_domain_explicit_parent_fitness(
+    structural_model: &ChainStructuralModel,
+    explicit_parent_glocal_crop: outcomes::ExplicitParentGlocalCrop,
+    fitness_outcome: &mut FitnessEvalOutcome,
+) {
+    if !explicit_parent_glocal_crop.has_severe_non_leader_crop() {
+        return;
+    }
+    let FitnessEvalOutcome::Scored {
+        reference: reference @ outcomes::ReferenceAnchor::ExplicitParent { .. },
+        ..
+    } = fitness_outcome
+    else {
+        return;
+    };
+    let severed_globular_domain = structural_model
+        .domain_completeness
+        .is_severe_globular_truncation();
+    let excised_active_site_count = structural_model
+        .excised_active_sites
+        .iter()
+        .filter(|e| is_physically_excised_hard_active_site(e))
+        .count();
+    if !severed_globular_domain && excised_active_site_count == 0 {
+        return;
+    }
+    *fitness_outcome = FitnessEvalOutcome::AbstainedTruncatedDomain {
+        omitted_n_aa: explicit_parent_glocal_crop.omitted_n_aa,
+        omitted_c_aa: explicit_parent_glocal_crop.omitted_c_aa,
+        severed_globular_domain,
+        excised_active_site_count: u16::try_from(excised_active_site_count).unwrap_or(u16::MAX),
+        reference: reference.clone(),
+    };
+}
+
+fn reconcile_stage4_explicit_parent_fitness(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    stage2: &mut ChainHomologyStage2,
+    stage3: &mut ChainStructureStage3,
+    domains_and_linkers: &super::linkers_orthologs::ChainDomainsAndLinkers,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+) {
+    finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
+    reconcile_truncated_domain_explicit_parent_fitness(
+        &stage3.structural_model,
+        stage2.explicit_parent_glocal_crop,
+        &mut stage2.fitness_outcome,
+    );
+    // INV-W11-DISCORDANT-3D-STABILIZING-8 + INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9:
+    // Stamp `Site1dFlags::ACTIVE_SITE` (excluding long-range structural disulfides) strictly
+    // BEFORE Stage-4 single-construct structural-guard reconciliation executes.
+    stamp_stage4_active_site_flags(input, stage1, stage3);
+    reconcile_single_construct_structural_guards(
+        input,
+        stage1,
+        &stage3.structural_model,
+        domains_and_linkers,
+        p3d_reader,
+        stage2,
+    );
+}
+
 fn assemble_stage4_chain_output(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
@@ -3174,18 +3275,13 @@ fn assemble_stage4_chain_output(
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
     mut bundle: Stage4ResolvedBundle,
 ) -> SingleChainAuditOutput {
-    finalize_explicit_parent_mismatch_outcome(input, &mut stage2.fitness_outcome);
-    // INV-W11-DISCORDANT-3D-STABILIZING-8 + INV-W11-PRECURSOR-MW-AND-ACTIVE-SITE-9:
-    // Stamp `Site1dFlags::ACTIVE_SITE` (excluding long-range structural disulfides) strictly
-    // BEFORE Stage-4 single-construct structural-guard reconciliation executes.
-    stamp_stage4_active_site_flags(input, stage1, &mut stage3);
-    reconcile_single_construct_structural_guards(
+    reconcile_stage4_explicit_parent_fitness(
         input,
         stage1,
-        &stage3.structural_model,
+        &mut stage2,
+        &mut stage3,
         &bundle.domains_and_linkers,
         p3d_reader,
-        &mut stage2,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
         (&input.chain.residues, stage1.has_omp_beta_barrel),
