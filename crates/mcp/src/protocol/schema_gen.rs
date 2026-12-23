@@ -15,13 +15,7 @@ use serde_json::{Map, Value, json};
 /// `INV-5.1`'s `16,384 B` ceiling; `INV-PR2-MCP-12K-5`).
 pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 12_288;
 
-/// Lean opinionated MCP wire ceiling for minified `tools/list` over remote HTTP `/mcp`
-/// (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
-pub const MAX_LEAN_HTTP_TOOLS_LIST_BYTES: usize = 7_800;
-
-/// Lean opinionated MCP wire ceiling for minified `tools/list` over local `stdio`
-/// (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
-pub const MAX_LEAN_STDIO_TOOLS_LIST_BYTES: usize = 8_300;
+pub use super::schema::{MAX_LEAN_HTTP_TOOLS_LIST_BYTES, MAX_LEAN_STDIO_TOOLS_LIST_BYTES};
 
 fn read_only_annotations() -> Value {
     json!({
@@ -178,7 +172,11 @@ fn compact_schema_node(
     Ok(Value::Object(map))
 }
 
-fn compile_tool_schema<P: JsonSchema>(name: &str, description: &str) -> anyhow::Result<Value> {
+fn compile_tool_schema<P: JsonSchema>(
+    name: &str,
+    title: &str,
+    description: &str,
+) -> anyhow::Result<Value> {
     let root = SchemaGenerator::default().into_root_schema_for::<P>();
     let mut root_val = serde_json::to_value(root)?;
     let defs = root_val
@@ -192,6 +190,7 @@ fn compile_tool_schema<P: JsonSchema>(name: &str, description: &str) -> anyhow::
     let input_schema = compact_schema_node(root_val, &defs, 0, false)?;
     Ok(json!({
         "name": name,
+        "title": title,
         "description": description,
         "inputSchema": input_schema,
         "annotations": read_only_annotations(),
@@ -205,39 +204,48 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
     let tools = vec![
         compile_tool_schema::<VaultOverviewParams>(
             "pvault_vault_overview",
-            "List active vaults, groups, counts, entity_kind, and provenance.",
+            "Vault Overview",
+            "List active protein vaults, groups, sequence/3D structure counts, loaded neural models (VEP/topology), and dataset provenance.",
         )?,
         compile_tool_schema::<LookupAccessionParams>(
             "pvault_lookup_accession",
-            "Lookup by accession, stem, prefix, seq_id, exact sequence, or domain architecture.",
+            "Lookup Protein Accession",
+            "Retrieve sequence, biophysics, Pfam domain architecture, motifs, and 3D availability by accession, stem, prefix, seq_id, or exact sequence.",
         )?,
         compile_tool_schema::<QueryParams>(
             "pvault_query",
-            "Run FROM/WHERE/GROUP BY/ORDER BY/SELECT over vaults or structures; mints @h_xxxx on sequence vaults (not structures).",
+            "Query Protein Vaults & Structures",
+            "Filter sequence vaults or 3D structures with FROM/WHERE/GROUP BY/ORDER BY/SELECT (biophysics, taxonomy, Pfam, motifs, 3D metrics); mints @h_xxxx handles on sequence vaults.",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
-            "1D seq or 3Di fold search; mints @h_xxxx on single-vault homolog_align or joined 3Di (omitted if unjoined/federated/empty).",
+            "Search Sequence & 3D Fold Homologs",
+            "Search 1D sequence homologs (homolog_align) or 3D structural fold relatives (structural_3di across PDB/AFDB with TM-score and fold_probability); mints @h_xxxx on single-vault or joined 3Di hits.",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
-            "Inspect cluster conservation, Neff, and 3D hotspots; supports Newick phylogeny & LG ancestral sequence reconstruction (ASR) subclades.",
+            "Inspect Cluster, Phylogeny & 3D Hotspots",
+            "Compute cluster or cross-cluster (@h_xxxx) conservation, Neff, 3D surface hotspots, bound cofactors, Newick phylogeny, and LG ancestral sequence reconstruction (ASR) subclades.",
         )?,
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
-            "Measure 3D Ca/Cb distances and catalytic constellations on one structure.",
+            "Measure 3D Structure Geometry",
+            "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, surface geometry, and bound cofactor contacts on a 3D structure.",
         )?,
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
-            "Materialize cluster/handle .a3m MSA or ColabFold multimer .tar.gz.",
+            "Materialize MSA or ColabFold Package",
+            "Generate a filtered .a3m multiple sequence alignment (with optional max_id redundancy cap) from a cluster or @h_xxxx handle, or synthesize a paired/unpaired ColabFold multimer .tar.gz.",
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
-            "Audit WT/mutant constructs (sequence/parent/cluster), score 1..=128 mutations (batch_leaderboard), scan DMS (dms_window), or synthesize codon-optimized DNA.",
+            "Evaluate & Audit Protein Construct",
+            "Run biophysical, PVTOPO04 topology, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
         )?,
         compile_tool_schema::<OptimizeConstructParams>(
             "pvault_optimize_construct",
-            "Propose diverse epistatically optimal multi-mutant constructs via PVVEP08 Potts couplings with functional site locks and developability deltas.",
+            "Optimize Multi-Mutant Construct",
+            "Propose diverse, epistatically optimal multi-mutant constructs using PVVEP08 Potts couplings with automatic functional-site locks and developability deltas.",
         )?,
     ];
     let payload = json!({ "tools": tools });

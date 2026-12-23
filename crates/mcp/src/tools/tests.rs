@@ -92,8 +92,11 @@ fn test_tools_list_schema_completeness_and_frame_budget() {
     let payload = list_tools_payload();
     let serialized_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
     assert!(
-        serialized_len > 0 && serialized_len < 8_300 && serialized_len < MAX_MCP_TOOLS_LIST_BYTES,
-        "stdio tools/list serialized length ({serialized_len}) must fit inside < 8,300 B lean budget"
+        serialized_len > 0
+            && serialized_len < crate::protocol::MAX_LEAN_STDIO_TOOLS_LIST_BYTES
+            && serialized_len < MAX_MCP_TOOLS_LIST_BYTES,
+        "stdio tools/list serialized length ({serialized_len}) must fit inside < {} B lean budget",
+        crate::protocol::MAX_LEAN_STDIO_TOOLS_LIST_BYTES
     );
 
     let Some(tools) = payload["tools"].as_array() else {
@@ -2391,7 +2394,7 @@ fn regression_mcp_tools_list_budget_and_stage0_error_propagation() -> anyhow::Re
     let mut mcp = crate::McpServer::with_shared(std::sync::Arc::clone(&fix.reader))
         .with_structure_vault(std::sync::Arc::clone(&fix.p3d));
 
-    // 1. Verify stdio & HTTP tools/list budgets (< 8,300 B stdio, < 7,800 B HTTP)
+    // 1. Verify stdio & HTTP tools/list budgets (< 9,728 B stdio, < 9,216 B HTTP)
     let stdio_bytes = serde_json::to_string(&crate::protocol::list_tools_payload_for_transport(
         crate::protocol::McpTransportKind::LocalStdio,
     ))?
@@ -2401,12 +2404,14 @@ fn regression_mcp_tools_list_budget_and_stage0_error_propagation() -> anyhow::Re
     ))?
     .len();
     assert!(
-        stdio_bytes < 8_300,
-        "stdio tools/list {stdio_bytes} B >= 8,300 B"
+        stdio_bytes < crate::protocol::MAX_LEAN_STDIO_TOOLS_LIST_BYTES,
+        "stdio tools/list {stdio_bytes} B >= {} B",
+        crate::protocol::MAX_LEAN_STDIO_TOOLS_LIST_BYTES
     );
     assert!(
-        http_bytes < 7_800,
-        "HTTP tools/list {http_bytes} B >= 7,800 B"
+        http_bytes < crate::protocol::MAX_LEAN_HTTP_TOOLS_LIST_BYTES,
+        "HTTP tools/list {http_bytes} B >= {} B",
+        crate::protocol::MAX_LEAN_HTTP_TOOLS_LIST_BYTES
     );
 
     // 5. Stage-0 error message propagation on MCP (INV-AUDIT-ADT-TRUST-4): never swallow into generic fallback

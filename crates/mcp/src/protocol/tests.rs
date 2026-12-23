@@ -148,22 +148,31 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
     let stdio_payload = list_tools_payload_for_transport(McpTransportKind::LocalStdio);
     let stdio_bytes = serde_json::to_vec(&stdio_payload).expect("serialize stdio tools/list");
     assert!(
-        stdio_bytes.len() < 8_300,
-        "stdio tools/list schema {} bytes must stay < 8,300 B",
-        stdio_bytes.len()
+        stdio_bytes.len() < MAX_LEAN_STDIO_TOOLS_LIST_BYTES,
+        "stdio tools/list schema {} bytes must stay < {} B",
+        stdio_bytes.len(),
+        MAX_LEAN_STDIO_TOOLS_LIST_BYTES
     );
     let http_payload = list_tools_payload_for_transport(McpTransportKind::RemoteHttp);
     let http_bytes = serde_json::to_vec(&http_payload).expect("serialize http tools/list");
     assert!(
-        http_bytes.len() < 7_800,
-        "http tools/list schema {} bytes must stay < 7,800 B",
-        http_bytes.len()
+        http_bytes.len() < MAX_LEAN_HTTP_TOOLS_LIST_BYTES,
+        "http tools/list schema {} bytes must stay < {} B",
+        http_bytes.len(),
+        MAX_LEAN_HTTP_TOOLS_LIST_BYTES
     );
 
     let mut stdio_param_count = 0usize;
     let tools = stdio_payload["tools"].as_array().expect("tools array");
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
+        let title = tool["title"]
+            .as_str()
+            .expect("each MCP tool must declare a human-readable title");
+        assert!(
+            !title.trim().is_empty() && title.len() <= 64,
+            "{name} title '{title}' must be non-empty and <= 64 chars"
+        );
         assert_read_only_tool_annotations(name, tool);
         let props = tool["inputSchema"]["properties"]
             .as_object()

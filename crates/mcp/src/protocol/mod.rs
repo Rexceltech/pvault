@@ -9,7 +9,8 @@ mod tests;
 
 pub use self::params::*;
 pub use self::schema::{
-    list_tools_payload, list_tools_payload_for_transport, project_tools_payload_for_transport,
+    MAX_LEAN_HTTP_TOOLS_LIST_BYTES, MAX_LEAN_STDIO_TOOLS_LIST_BYTES, list_tools_payload,
+    list_tools_payload_for_transport, project_tools_payload_for_transport,
 };
 pub use crate::resources::{
     WhereDslTier, list_resource_templates_payload, list_resources_payload, read_resource_payload,
