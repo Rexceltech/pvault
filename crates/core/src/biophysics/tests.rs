@@ -1601,10 +1601,8 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     assert!(!is_sap_hydrophobic_patch_center(Residue::A));
     assert!(!is_sap_hydrophobic_patch_center(Residue::K));
 
-    // 2. IEEE-754 f64 -> f32 17-point titration curves: L == 0 zeros + strict f64 / non-increasing f32 monotonicity
-    let empty_audit = evaluate_isoelectric_buffer_audit(&[]);
-    assert_eq!(empty_audit.charge_curve_ph55_95, Some([0.0; 17]));
-    assert!(!empty_audit.in_precipitation_zone);
+    // 2. IEEE-754 f64 -> f32 17-point titration curves: L == 0 fails closed (`None`) + strict f64 / non-increasing f32 monotonicity
+    assert!(evaluate_isoelectric_buffer_audit(&[]).is_none());
 
     let flz13 = parse_seq(
         "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL\
@@ -1618,7 +1616,7 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
         let ph_b = ph_a + 0.25;
         assert!(flz13_comp.net_charge_at_ph_f64(ph_b) < flz13_comp.net_charge_at_ph_f64(ph_a));
     }
-    let flz13_buf = evaluate_isoelectric_buffer_audit(&flz13);
+    let flz13_buf = evaluate_isoelectric_buffer_audit(&flz13).expect("flz13");
     let flz13_curve = flz13_buf.charge_curve_ph55_95.expect("curve populated");
     for k in 0..16 {
         assert!(flz13_curve[k + 1] <= flz13_curve[k]);
@@ -1629,11 +1627,11 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     //    - Polypeptide with pI in [8.00, 8.50] abstains (`None`) on basic escape (|8.50 - pI| <= 0.50)
     //    - Globular polypeptide with pI in [7.50, 7.90] chooses crash-free EPPS pH 8.5 (not EPPS pH 8.0)
     let pi_78_tiny = parse_seq("MKKKKKEEEECCCCTNGHILNPQSTVWA");
-    let pi_78_tiny_buf = evaluate_isoelectric_buffer_audit(&pi_78_tiny);
+    let pi_78_tiny_buf = evaluate_isoelectric_buffer_audit(&pi_78_tiny).expect("pi_78_tiny");
     assert_eq!(pi_78_tiny_buf.recommended_basic_buffer, Some("EPPS pH 8.5"));
 
     let pi_83_seq = parse_seq("MKKKKKKEEEECCCCTNGHILNPQSTVWA");
-    let pi_83_buf = evaluate_isoelectric_buffer_audit(&pi_83_seq);
+    let pi_83_buf = evaluate_isoelectric_buffer_audit(&pi_83_seq).expect("pi_83");
     assert!(
         (8.00..=8.60).contains(&pi_83_buf.active_pi),
         "expected pI in [8.00, 8.60], got {}",
@@ -1644,7 +1642,7 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     let pi_78_seq = parse_seq(
         "GKKKKKEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHHILNPQSTVWAA",
     );
-    let pi_78_buf = evaluate_isoelectric_buffer_audit(&pi_78_seq);
+    let pi_78_buf = evaluate_isoelectric_buffer_audit(&pi_78_seq).expect("pi_78");
     assert!(
         (7.50..=7.90).contains(&pi_78_buf.active_pi),
         "expected pI in [7.50, 7.90], got {}",
@@ -2281,22 +2279,28 @@ fn test_bjellqvist_masked_cys_analytical_differential_and_cleavage_parity() {
         ConstructCompartmentIntent::Cytosolic,
         sp_none,
     );
-    let buf_audit = evaluate_isoelectric_buffer_audit(&seq);
+    let buf_audit = evaluate_isoelectric_buffer_audit(&seq).expect("reduced seq");
 
     assert_eq!(
-        reduced_prof.mature_pi.to_bits(),
+        reduced_prof.mature_pi.expect("mature pi").to_bits(),
         buf_audit.active_pi.to_bits()
     );
     assert_eq!(
-        reduced_prof.mature_charge_ph74.to_bits(),
+        reduced_prof
+            .mature_charge_ph74
+            .expect("mature z74")
+            .to_bits(),
         buf_audit.net_charge_ph74.to_bits()
     );
     assert_eq!(
-        reduced_prof.expressed_charge_ph74.to_bits(),
+        reduced_prof
+            .expressed_charge_ph74
+            .expect("expressed z74")
+            .to_bits(),
         buf_audit.net_charge_ph74.to_bits()
     );
     assert_eq!(
-        reduced_prof.expressed_pi.to_bits(),
+        reduced_prof.expressed_pi.expect("expressed pi").to_bits(),
         buf_audit.active_pi.to_bits()
     );
 }
@@ -3161,7 +3165,7 @@ fn wave3b_isoelectric_buffer_strict_pi_polarity_guard() {
     // 1. Acidic proteins (TEM-1/HSA-like, pI ~ 5.5-5.9): MOPS pH 6.8 is ABOVE pI (net negative
     //    charge) and must NOT be emitted as `recommended_acidic_buffer`.
     let acidic_seq = parse_seq("MEEDDDAAAVVVLLLIIIEEEEDDDAAAVVVLLLIIIEEEKKKAAAVVVLLLIIIGGGSSS");
-    let acidic = evaluate_isoelectric_buffer_audit(&acidic_seq);
+    let acidic = evaluate_isoelectric_buffer_audit(&acidic_seq).expect("acidic");
     assert!(
         acidic.active_pi < 6.0,
         "expected acidic pI < 6.0, got {}",
@@ -3179,7 +3183,7 @@ fn wave3b_isoelectric_buffer_strict_pi_polarity_guard() {
     // 2. Strongly basic proteins (lysozyme-like, pI > 9.0): EPPS pH 8.5 is BELOW pI (net positive
     //    charge) and must NOT be emitted as `recommended_basic_buffer`.
     let basic_seq = parse_seq("MKKKRRRAAAVVVLLLIIIKKKRRRAAAVVVLLLIIIKKKRRRAAAVVVLLLIIIGGGSSS");
-    let basic = evaluate_isoelectric_buffer_audit(&basic_seq);
+    let basic = evaluate_isoelectric_buffer_audit(&basic_seq).expect("basic");
     assert!(
         basic.active_pi > 9.0,
         "expected basic pI > 9.0, got {}",
@@ -3197,7 +3201,7 @@ fn wave3b_isoelectric_buffer_strict_pi_polarity_guard() {
     // 3. Neutral precipitation-zone protein (pI ~ 7.40): both below-pI (positive charge) and
     //    above-pI (negative charge) escapes are valid and sign-consistent.
     let neutral_seq = parse_seq("MKKKKEEEEHHHHHHHHHHHHHHHHHHHHAAAVVVLLLIIIGGGSSSTTTNNNQQQ");
-    let neutral = evaluate_isoelectric_buffer_audit(&neutral_seq);
+    let neutral = evaluate_isoelectric_buffer_audit(&neutral_seq).expect("neutral");
     assert!(
         (6.95..=7.85).contains(&neutral.active_pi),
         "expected neutral pI near 7.4, got {}",

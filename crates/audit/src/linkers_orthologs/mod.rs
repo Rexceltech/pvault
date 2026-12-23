@@ -15,7 +15,7 @@ pub(crate) use self::pdom_projection::{
     ChainDomainsAndLinkers, DomainEvalChainContext, LabeledDomainSpan, PdomFamilySummary,
     PdomSpanOrigin, PreDomakPdomResult, are_sequences_homologous_blosum62,
     extract_pre_domak_pdom_annotations, is_binuclear_znf_pfam_domain_label,
-    is_ig_c1_set_pfam_family_name, is_znf_pfam_domain_label, resolve_large_n_fusion_tag,
+    is_znf_pfam_domain_label, resolve_large_n_fusion_tag,
 };
 #[cfg(test)]
 pub(crate) use self::pdom_projection::{
@@ -24,6 +24,5 @@ pub(crate) use self::pdom_projection::{
 };
 #[cfg(test)]
 pub(crate) use pvault_core::biophysics::immunoglobulin::has_imgt_v_domain_framework_triad;
-pub(crate) use pvault_core::biophysics::immunoglobulin::is_igg_core_hinge_cys;
 #[cfg(test)]
 pub(crate) use pvault_core::types::extract_canonical_uniprot_stem;

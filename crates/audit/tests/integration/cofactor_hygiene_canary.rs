@@ -993,7 +993,7 @@ fn canary_req4_finding2_lowres_disulfide_p53_conjunction_and_cytosolic_gate() {
 fn canary_req6_m1_isoelectric_buffer_strip_titration_curves_invariance() {
     // 1. Populated crashing construct (`pI = 7.70` inside `[6.90, 7.90]`).
     let crash_res = parse_res(&format!("M{}{}CCC", "K".repeat(5), "D".repeat(4)));
-    let mut crash_dto = evaluate_isoelectric_buffer_audit(&crash_res);
+    let mut crash_dto = evaluate_isoelectric_buffer_audit(&crash_res).expect("crash_res");
     let before_crash = crash_dto.crashes_1d_at_ph74();
     assert!(
         before_crash,
@@ -1008,14 +1008,15 @@ fn canary_req6_m1_isoelectric_buffer_strip_titration_curves_invariance() {
 
     // 2. Populated clear construct (acidic GFP).
     let safe_res = parse_res(CANONICAL_GFP);
-    let mut safe_dto = evaluate_isoelectric_buffer_audit(&safe_res);
+    let mut safe_dto = evaluate_isoelectric_buffer_audit(&safe_res).expect("safe_res");
     let before_safe = safe_dto.crashes_1d_at_ph74();
     assert!(!before_safe, "Expected acidic GFP to be buffer-clear");
     safe_dto.strip_titration_curves();
     assert_eq!(safe_dto.crashes_1d_at_ph74(), before_safe);
 
-    // 3. Empty & default DTOs remain non-crashing before and after strip.
-    let mut empty_dto = evaluate_isoelectric_buffer_audit(&[]);
+    // 3. Empty slice fails closed (`None`); default DTO remains non-crashing before and after strip.
+    assert!(evaluate_isoelectric_buffer_audit(&[]).is_none());
+    let mut empty_dto = IsoelectricBufferAuditDto::default();
     assert!(!empty_dto.crashes_1d_at_ph74());
     empty_dto.strip_titration_curves();
     assert!(!empty_dto.crashes_1d_at_ph74());

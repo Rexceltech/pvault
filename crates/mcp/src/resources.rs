@@ -2473,6 +2473,7 @@ mod tests {
                 "span": { "start": 1, "end": 60 },
                 "window_cols": 60,
                 "evaluated_single_mutants": 1140,
+                "max_entries_per_site": 3,
                 "mutable_columns_count": 60,
                 "locked_columns_count": 0,
                 "top_single_mutants": singles,
@@ -2573,7 +2574,7 @@ mod tests {
                 { "chain_id": 2, "code": "DISULFIDE_IN_CYTOSOLIC", "category": "surface_and_disulfide", "message": "SS on chain 2" }
             ],
             "observations": [
-                { "chain_id": 1, "code": "ODD_CYSTEINE_COUNT_SECRETED", "category": "surface_and_disulfide", "message": "Odd cysteine count on chain 1" }
+                { "chain_id": 1, "code": "NATIVE_CYTOSOLIC_DISULFIDE", "category": "surface_and_disulfide", "message": "Native cytosolic disulfide on chain 1" }
             ],
             "skipped": [
                 { "chain_id": 1, "code": "SURFACE_3D_SKIPPED", "reason": "No 3D on chain 1" },

@@ -367,9 +367,9 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::PdbAlreadySolved
         | O::PdbHomologTemplateAvailable => M::TopologyAndFold,
 
-        O::MultidomainComposite3dProjection
-        | O::NativeCytosolicDisulfide
-        | O::OddCysteineCountSecreted => M::DisulfidesAndSurface3d,
+        O::MultidomainComposite3dProjection | O::NativeCytosolicDisulfide => {
+            M::DisulfidesAndSurface3d
+        }
 
         O::CofactorBufferStabilityHint
         | O::CofactorSubstrateNote
@@ -385,7 +385,6 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::DmsWindowUnaligned
         | O::EvolutionaryFitnessDestabilizing
         | O::ParentHomologyMismatch
-        | O::SequenceLiabilityMotifDetected
         | O::StabilityFunctionTradeoff
         | O::UnauditedUnalignedSegment
         | O::WhereFilterEmpty => M::MutationalFitness,
@@ -736,8 +735,15 @@ fn resolve_skipped_modality_status(
                 St::Partial
             }
         }
-        M::CleavageAndProteases | M::TopologyAndFold | M::BufferAndPi => {
+        M::CleavageAndProteases | M::TopologyAndFold => {
             if has_any_valid_1d {
+                St::Partial
+            } else {
+                St::NotEvaluated
+            }
+        }
+        M::BufferAndPi => {
+            if report.chains.iter().any(|c| c.buffer_audit.is_some()) {
                 St::Partial
             } else {
                 St::NotEvaluated

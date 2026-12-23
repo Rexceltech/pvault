@@ -1504,7 +1504,10 @@ fn pr1_req1_multimer_already_solved_promotes_cocomplex_template_and_interchain_d
     assert_eq!(lc_surf.template_accession.as_deref(), Some("5DK3_L"));
     assert!(
         lc_surf.interchain_disulfide_cysteines_count >= 1
-            && !rep.has_observation_code(AuditObservationCode::OddCysteineCountSecreted)
+            && !rep
+                .observations
+                .iter()
+                .any(|o| o.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED")
     );
     let lc_mass = rep.chains[1].exact_mass.as_ref().expect("lc_exact_mass");
     assert!(
@@ -2172,12 +2175,10 @@ fn wave1b_diags(
     ch: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
     bio: ChainBiologyClass,
-    post_sp_cys: u16,
 ) -> Vec<TestDiagnosticItem> {
     TestDiagFixtureSpec::new(ch)
         .intent(intent)
         .biology(bio)
-        .post_sp_cys(post_sp_cys)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .emit()
@@ -2681,12 +2682,7 @@ fn wave1b_req5_gpx1_cytoplasmic_sp_suppression_and_exogenous_warning() {
     let mut bio_absent = derive_test_biology_class(&ch_gpx);
     bio_absent.signal_peptide = ResolvedSignalPeptide::Absent;
     assert_no_code_str(
-        &wave1b_diags(
-            &ch_gpx,
-            ConstructCompartmentIntent::Cytosolic,
-            bio_absent,
-            ch_gpx.cys_count,
-        ),
+        &wave1b_diags(&ch_gpx, ConstructCompartmentIntent::Cytosolic, bio_absent),
         "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
         "gpx1",
     );
@@ -2700,7 +2696,6 @@ fn wave1b_req5_gpx1_cytoplasmic_sp_suppression_and_exogenous_warning() {
             &ch_gpx,
             ConstructCompartmentIntent::Cytosolic,
             derive_test_biology_class(&ch_gpx),
-            ch_gpx.cys_count,
         ),
         "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
         "exog",
@@ -2743,13 +2738,8 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         &ch_cys,
         ConstructCompartmentIntent::Secreted,
         derive_test_biology_class(&ch_cys),
-        5,
     );
-    assert_has_code(
-        &d_odd,
-        AuditObservationCode::OddCysteineCountSecreted,
-        "odd5",
-    );
+    assert_no_code_str(&d_odd, "ODD_CYSTEINE_COUNT_SECRETED", "odd5_retired");
     assert_no_code_str(&d_odd, "SURFACE_3D_AND_CYS_PASS", "odd5");
 
     ch_cys.surface_audit = Some(ChainSurfaceAuditDto {
@@ -2760,22 +2750,8 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         &ch_cys,
         ConstructCompartmentIntent::Secreted,
         derive_test_biology_class(&ch_cys),
-        3,
     );
     assert_no_code_str(&d_even, "ODD_CYSTEINE_COUNT_SECRETED", "fab_even");
-
-    let d_fodd = wave1b_diags(
-        &ch_cys,
-        ConstructCompartmentIntent::Secreted,
-        derive_test_biology_class(&ch_cys),
-        2,
-    );
-    assert_has_code(
-        &d_fodd,
-        AuditObservationCode::OddCysteineCountSecreted,
-        "fab_odd",
-    );
-    assert_no_code_str(&d_fodd, "SURFACE_3D_AND_CYS_PASS", "fab_odd");
 
     ch_cys.surface_audit = Some(ChainSurfaceAuditDto {
         disulfide_pairs_total_count: 2,
@@ -2791,7 +2767,6 @@ fn wave1b_req5_unmodeled_cys_parity_and_interchain_disulfide_accounting() {
         &ch_cys,
         ConstructCompartmentIntent::Secreted,
         derive_test_biology_class(&ch_cys),
-        6,
     );
     assert_no_code_str(&d_split, "ODD_CYSTEINE_COUNT_SECRETED", "split");
 }
@@ -5474,7 +5449,6 @@ fn d3_1_interchain_disulfide_cytosolic_warning_compartment_and_homomer_mask_unio
         .intent(ConstructCompartmentIntent::Cytosolic)
         .stoichiometry(ComplexStoichiometryKind::Heteromer)
         .biology(derive_test_biology_class(&chain))
-        .post_sp_cys(chain.cys_count)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .emit();

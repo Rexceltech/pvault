@@ -9,9 +9,8 @@ use super::{
 use crate::chain_eval::outcomes::{DisulfideCytosolicActionPolicy, ReferenceAnchor};
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, EvaluatedChainKind, FitnessEvalOutcome, FitnessVerdict,
-    InterchainDisulfideCoverage, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
-    TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
-    requires_interchain_disulfide_verification,
+    InterchainDisulfideCoverage, ShallowCladeReason, SurfaceCysEval, TradeoffStabilitySignal,
+    VaultDepthClass, requires_interchain_disulfide_verification,
 };
 use crate::dto::{
     AuditConflictDto, AuditObservationDto, ChainSurfaceAuditDto, ChainViabilityDto,
@@ -23,53 +22,12 @@ use pvault_core::biophysics::{ConstructCompartmentIntent, EffectiveExpressionHos
 use pvault_core::types::{ConstructPos1, ConstructSpan1, StructureSource};
 use std::fmt::Write as _;
 
-const SP_CYS_UNCERTAINTY_BAND_NOTE_SIGNALP: &str = " [Note: unmodeled N-terminal cysteine lies in the SignalP-HMM cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
-const SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO: &str = " [Note: unmodeled N-terminal cysteine lies in the PVTOPO04 CRF cleavage uncertainty band (0.20 < P_cleaved < 0.50).]";
-
-/// Reconciles an `ODD_CYSTEINE_COUNT_SECRETED` observation with [`SpCleavedCysAdjustment`],
-/// suppressing the observation when the odd Cys lives inside an uncleaved signal peptide that
-/// will be excised upon secretion (`INV-W4B-SP-CYS-ODD-1`, `INV-PVTOPO-NTERM-SSOT`).
-pub(crate) fn apply_sp_cys_adjustment_to_odd_obs(
-    mut obs: AuditObservationDto,
-    adj: &SpCleavedCysAdjustment,
-) -> Option<AuditObservationDto> {
-    match adj {
-        SpCleavedCysAdjustment::None => Some(obs),
-        SpCleavedCysAdjustment::ExcludeOddSpCleaved => None,
-        SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence } => {
-            let source = if evidence.as_ref().is_some_and(|ev| {
-                ev.evidence_terms
-                    .iter()
-                    .any(|t| t.source == pvault_core::biophysics::PVTOPO04_EVIDENCE_SOURCE)
-            }) {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
-            } else {
-                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
-            };
-            let note = match source {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
-                    SP_CYS_UNCERTAINTY_BAND_NOTE_PVTOPO
-                }
-                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
-                    SP_CYS_UNCERTAINTY_BAND_NOTE_SIGNALP
-                }
-            };
-            obs.message.push_str(note);
-            Some(obs.with_opt_calibrated_evidence(evidence.clone()))
-        }
-        SpCleavedCysAdjustment::AttachEvidence(ev) => {
-            Some(obs.with_calibrated_evidence(ev.clone()))
-        }
-    }
-}
-
 struct AuditedSurfaceCysView<'a> {
     structural_disulfide_pairs: &'a [pvault_3d::DisulfideCysPairDto],
     structural_ss: usize,
     catalytic_cxxc_pairs: usize,
     counts: SurfaceCysCounts,
     disulfide_in_cytosolic_actionable: bool,
-    unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
     sidechain_guard: SidechainGuardState,
     excised_disulfide_partners: &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
@@ -101,7 +59,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             structural_disulfide_pairs_count,
             catalytic_cxxc_pairs_count,
             disulfide_in_cytosolic_actionable,
-            unmodeled_secreted_cys_guard,
             interchain_disulfide_coverage,
             sidechain_guard,
             excised_disulfide_partners,
@@ -124,7 +81,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 catalytic_cxxc_pairs: usize::from(*catalytic_cxxc_pairs_count),
                 counts,
                 disulfide_in_cytosolic_actionable: *disulfide_in_cytosolic_actionable,
-                unmodeled_secreted_cys_guard: *unmodeled_secreted_cys_guard,
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
                 sidechain_guard: *sidechain_guard,
                 excised_disulfide_partners,
@@ -137,30 +93,6 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 AuditSkippedCode::Surface3dSkipped,
                 "No linked .p3d 3D structure with sufficient coverage (>= 50% and >= 30 aa, or >= 90% coverage / >= 80% identity / >= 15 aa for experimental PDB templates) resolved for this chain; 3D disulfide and surface audit skipped.",
             );
-            append_1d_cysteine_fallback_diagnostics(slice, out);
-        }
-    }
-}
-
-fn append_1d_cysteine_fallback_diagnostics(slice: &AuditedSlice<'_>, out: &mut DiagnosticSink) {
-    let chain = slice.chain;
-    let intent = slice.policy.intent;
-    let post_sp_cys_count = slice
-        .post_sp_cys_count
-        .saturating_sub(slice.lipobox_cys_status.non_bonded_count_u16());
-    if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
-        let base_obs = AuditObservationDto::for_chain(
-            chain.chain_id,
-            Vec::new(),
-            AuditObservationCode::OddCysteineCountSecreted,
-            format!(
-                "Odd mature cysteine count ({post_sp_cys_count} Cys) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
-            ),
-        );
-        if let Some(adjusted) =
-            apply_sp_cys_adjustment_to_odd_obs(base_obs, slice.sp_cys_adjustment)
-        {
-            out.emit_observation(adjusted);
         }
     }
 }
@@ -329,79 +261,6 @@ fn append_multidomain_composite_projection_obs(
             surf.projected_domains.len()
         ),
     ));
-}
-
-/// Builds the `ODD_CYSTEINE_COUNT_SECRETED` observation (after `SpCleavedCysAdjustment`),
-/// returning `(Some(unmodeled_cys_u16), obs)` for unmodeled parity and `(None, obs)` for
-/// fully-modeled unpaired parity (`INV-W8-9`, `INV-W8-10`).
-pub(crate) fn build_unmodeled_odd_cys_secreted_observation(
-    chain_id: u32,
-    intent: ConstructCompartmentIntent,
-    post_sp_cys_count: u16,
-    surface_cys_eval: &SurfaceCysEval,
-    unmodeled_guard: UnmodeledSecretedCysGuard,
-    sp_cys_adjustment: &SpCleavedCysAdjustment,
-) -> Option<(Option<u16>, AuditObservationDto)> {
-    let parity = surface_cys_eval.evaluate_secreted_odd_cys_parity(intent, post_sp_cys_count)?;
-    let (unmodeled_cys_opt, message) = match parity {
-        crate::chain_eval::outcomes::SecretedOddCysParity::Unmodeled {
-            accounted_3d_cys,
-            unmodeled_cys,
-        } => {
-            let msg = match unmodeled_guard {
-                UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop => format!(
-                    "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled monomeric loop or Ig-constant/hinge region) under Secreted intent; quaternary partner pairing is not resolved on a monomeric template."
-                ),
-                UnmodeledSecretedCysGuard::None => format!(
-                    "Odd unmodeled cysteine parity ({post_sp_cys_count} mature Cys total; {accounted_3d_cys} accounted for in 3D, {unmodeled_cys} in unmodeled region(s)) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
-                ),
-            };
-            (Some(u16::try_from(unmodeled_cys).unwrap_or(u16::MAX)), msg)
-        }
-        crate::chain_eval::outcomes::SecretedOddCysParity::FullyModeledUnpaired {
-            unaccounted_cys,
-            disulfide_pairs_total,
-            free_cys_3d,
-        } => (
-            None,
-            format!(
-                "Odd mature cysteine parity ({unaccounted_cys} mature Cys; {disulfide_pairs_total} disulfide pair(s), {free_cys_3d} unpaired free Cys modeled in 3D) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
-            ),
-        ),
-    };
-    let base_obs = AuditObservationDto::for_chain(
-        chain_id,
-        Vec::new(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        message,
-    );
-    let adjusted = apply_sp_cys_adjustment_to_odd_obs(base_obs, sp_cys_adjustment)?;
-    Some((unmodeled_cys_opt, adjusted))
-}
-
-fn append_unmodeled_odd_cys_secreted_diagnostic(
-    slice: &AuditedSlice<'_>,
-    unmodeled_guard: UnmodeledSecretedCysGuard,
-    out: &mut DiagnosticSink,
-) -> bool {
-    let Some((unmodeled_cys_opt, adjusted)) = build_unmodeled_odd_cys_secreted_observation(
-        slice.chain.chain_id,
-        slice.policy.intent,
-        slice.post_sp_cys_count,
-        slice.surface_cys_eval,
-        unmodeled_guard,
-        slice.sp_cys_adjustment,
-    ) else {
-        return false;
-    };
-    // INV-W8-9 & INV-AUDIT-WRITEONLY-SINK-1: Under multimer Secreted intent, defer single
-    // unmodeled Cys (`unmodeled_cys == 1`) to Stage-4 `diagnostics::multimer` rather than
-    // emitting prematurely and mutating/removing from `DiagnosticSink`.
-    if slice.stoichiometry.is_multimer() && unmodeled_cys_opt == Some(1) {
-        return true;
-    }
-    out.emit_observation(adjusted);
-    true
 }
 
 fn append_multimer_interchain_disulfide_skipped(
@@ -830,17 +689,12 @@ fn append_chain_3d_surface_diagnostics(
     if has_excised_disulfide_partner {
         append_excised_disulfide_partner_conflict(chain, view.excised_disulfide_partners, out);
     }
-    let unmodeled_odd_cys =
-        append_unmodeled_odd_cys_secreted_diagnostic(slice, view.unmodeled_secreted_cys_guard, out);
     append_long_unmodeled_3d_spans_obs(chain, slice.tm_spans, out);
     append_nmr_bound_state_afdb_idp_obs(chain, slice.nmr_afdb_idp_summary, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);
     if view.sidechain_guard.is_guarded() {
         append_low_res_sidechain_surface_skipped(slice, view, out);
-    } else if !(view.disulfide_in_cytosolic_actionable
-        || has_excised_disulfide_partner
-        || unmodeled_odd_cys)
-    {
+    } else if !(view.disulfide_in_cytosolic_actionable || has_excised_disulfide_partner) {
         append_multimer_interchain_disulfide_skipped(
             slice,
             view.counts,

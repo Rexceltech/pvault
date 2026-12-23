@@ -1168,25 +1168,6 @@ impl PvTopoSpineCache {
             DecisionCostProfile::HighFpCostWarningOrCrop,
         )
     }
-
-    /// Exact calibrated CRF posterior probability $P(C \ge \text{pos}_1 \mid X)$ that 1-based
-    /// residue `pos1` lies inside a cleaved `Sec/SPI` signal peptide (`marginal[pos1-1][SecSpi]`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn p_cleaved_before(&self, pos1: u16, use_expressed: bool) -> f32 {
-        let idx = usize::from(pos1.saturating_sub(1));
-        let marginals = if use_expressed && let Some(ref exp) = self.expressed_leader_pred {
-            exp.sec_spi_marginals.as_slice()
-        } else {
-            self.sec_spi_marginals.as_slice()
-        };
-        marginals
-            .get(idx)
-            .copied()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0)
-    }
 }
 
 /// Maps chain [`super::biology::TaxonomicKingdom`] into the closed 1-byte [`LipoboxGuardMode`]
@@ -1245,26 +1226,6 @@ impl ResolvedSpPosteriorSource {
         match self {
             Self::PvTopo { nterm_evidence, .. } => nterm_evidence,
             Self::SignalPHmm(bundle) => NtermTopologyEvidence::from_signalp_hmm(bundle.posterior),
-        }
-    }
-
-    /// Returns the `PVTOPO01` [`NTermSpVsTm1Posterior`] if `PVTOPO01` was active.
-    #[inline]
-    #[must_use]
-    pub(in crate::chain_eval) const fn pvtopo_posterior(&self) -> Option<&NTermSpVsTm1Posterior> {
-        match self {
-            Self::PvTopo { posterior, .. } => Some(posterior),
-            Self::SignalPHmm(_) => None,
-        }
-    }
-
-    /// Returns the `SignalP-HMM` [`SignalPeptidePosteriorBundle`] if fallback ran.
-    #[inline]
-    #[must_use]
-    pub(in crate::chain_eval) const fn hmm_bundle(&self) -> Option<&SignalPeptidePosteriorBundle> {
-        match self {
-            Self::PvTopo { .. } => None,
-            Self::SignalPHmm(bundle) => Some(bundle),
         }
     }
 }

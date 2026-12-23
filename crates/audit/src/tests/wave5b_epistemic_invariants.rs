@@ -30,7 +30,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
     assert_eq!(core::mem::size_of::<Option<Structure3dCoverageTier>>(), 1);
 
     assert_eq!(AuditConflictCode::ALL.len(), 29);
-    assert_eq!(AuditObservationCode::ALL.len(), 46);
+    assert_eq!(AuditObservationCode::ALL.len(), 44);
     assert_eq!(AuditSkippedCode::ALL.len(), 20);
     assert_eq!(core::mem::size_of::<crate::dto::CofactorEvidenceTier>(), 1);
     assert_eq!(
@@ -60,7 +60,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
             code.as_str()
         );
     }
-    assert_eq!(seen.len(), 95);
+    assert_eq!(seen.len(), 93);
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn wave5b_evidence_coverage_boundaries_and_heteromer_rollup() {
         HomologyCoverageTier::Deep
     );
 
-    // DomainCoverageTier boundaries
+    // DomainCoverageTier boundaries (`RCA-10a`: None < Partial < Mapped)
     assert_eq!(
         DomainCoverageTier::from_has_domains(false),
         DomainCoverageTier::None
@@ -100,6 +100,7 @@ fn wave5b_evidence_coverage_boundaries_and_heteromer_rollup() {
         DomainCoverageTier::from_has_domains(true),
         DomainCoverageTier::Mapped
     );
+    assert_domain_coverage_tier_rollup_algebraic_laws();
 
     assert_structure_3d_coverage_boundaries();
 
@@ -130,6 +131,81 @@ fn wave5b_evidence_coverage_boundaries_and_heteromer_rollup() {
     assert_eq!(
         EvidenceCoverageDto::rollup_min([shallow_partial, deep_full]),
         expected
+    );
+}
+
+fn assert_domain_coverage_tier_rollup_algebraic_laws() {
+    assert!(DomainCoverageTier::None < DomainCoverageTier::Partial);
+    assert!(DomainCoverageTier::Partial < DomainCoverageTier::Mapped);
+
+    let all_tiers = [
+        DomainCoverageTier::None,
+        DomainCoverageTier::Partial,
+        DomainCoverageTier::Mapped,
+    ];
+    for &a in &all_tiers {
+        assert_eq!(DomainCoverageTier::rollup(a, a), a, "idempotent {a:?}");
+        let mono = EvidenceCoverageDto {
+            homology: HomologyCoverageTier::Deep,
+            domains: a,
+            structure_3d: Structure3dCoverageTier::Full,
+        };
+        assert_eq!(EvidenceCoverageDto::rollup_min([mono]).domains, a);
+        for &b in &all_tiers {
+            assert_eq!(
+                DomainCoverageTier::rollup(a, b),
+                DomainCoverageTier::rollup(b, a),
+                "commutative ({a:?}, {b:?})"
+            );
+            for &c in &all_tiers {
+                assert_eq!(
+                    DomainCoverageTier::rollup(DomainCoverageTier::rollup(a, b), c),
+                    DomainCoverageTier::rollup(a, DomainCoverageTier::rollup(b, c)),
+                    "associative ({a:?}, {b:?}, {c:?})"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        DomainCoverageTier::rollup(DomainCoverageTier::None, DomainCoverageTier::None),
+        DomainCoverageTier::None
+    );
+    assert_eq!(
+        DomainCoverageTier::rollup(DomainCoverageTier::Mapped, DomainCoverageTier::Mapped),
+        DomainCoverageTier::Mapped
+    );
+    for (a, b) in [
+        (DomainCoverageTier::Mapped, DomainCoverageTier::None),
+        (DomainCoverageTier::None, DomainCoverageTier::Mapped),
+        (DomainCoverageTier::Partial, DomainCoverageTier::None),
+        (DomainCoverageTier::None, DomainCoverageTier::Partial),
+        (DomainCoverageTier::Partial, DomainCoverageTier::Mapped),
+        (DomainCoverageTier::Mapped, DomainCoverageTier::Partial),
+        (DomainCoverageTier::Partial, DomainCoverageTier::Partial),
+    ] {
+        assert_eq!(
+            DomainCoverageTier::rollup(a, b),
+            DomainCoverageTier::Partial,
+            "mixed ({a:?}, {b:?}) -> Partial"
+        );
+    }
+    let insulin_b = EvidenceCoverageDto {
+        homology: HomologyCoverageTier::Deep,
+        domains: DomainCoverageTier::Mapped,
+        structure_3d: Structure3dCoverageTier::Full,
+    };
+    let insulin_a = EvidenceCoverageDto {
+        homology: HomologyCoverageTier::Deep,
+        domains: DomainCoverageTier::None,
+        structure_3d: Structure3dCoverageTier::Full,
+    };
+    assert_eq!(
+        EvidenceCoverageDto::rollup_min([insulin_b, insulin_a]).domains,
+        DomainCoverageTier::Partial
+    );
+    assert_eq!(
+        EvidenceCoverageDto::rollup_min([insulin_a, insulin_b]).domains,
+        DomainCoverageTier::Partial
     );
 }
 
@@ -367,7 +443,24 @@ fn wave5b_ambiguous_x_chain_abstains_mw_da_and_exact_mass() {
     let cp = ch.cleavage_profile.as_ref().expect("cleavage_profile");
     assert!(cp.expressed_mw_da.is_none());
     assert!(cp.mature_mw_da.is_none());
+    assert!(cp.expressed_pi.is_none());
+    assert!(cp.expressed_charge_ph74.is_none());
+    assert!(cp.mature_pi.is_none());
+    assert!(cp.mature_charge_ph74.is_none());
+    assert!(ch.buffer_audit.is_none());
     assert!(ch.exact_mass.is_none());
+    assert!(
+        rep.skipped
+            .iter()
+            .any(|s| s.code == AuditSkippedCode::BufferCheckSkipped),
+        "X-containing chain must emit BUFFER_CHECK_SKIPPED"
+    );
+    assert!(
+        !rep.observations
+            .iter()
+            .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+        "X-containing chain must never emit ISOELECTRIC_CRASH_PH74"
+    );
     let amb = rep
         .observations
         .iter()

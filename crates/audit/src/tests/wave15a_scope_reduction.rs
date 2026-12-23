@@ -96,7 +96,8 @@ fn wave15a_req1_reduced_tier1_physics_parity_across_pdb_afdb_no3d_and_intents() 
 
     let expected_reduced_a280 =
         AaComposition::from_residues(&wt_res).extinction_coeff_280_reduced();
-    let expected_reduced_buf = evaluate_isoelectric_buffer_audit(&wt_res);
+    let expected_reduced_buf =
+        evaluate_isoelectric_buffer_audit(&wt_res).expect("canonical wt buffer_audit");
 
     let run_audit =
         |svc: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,

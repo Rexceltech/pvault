@@ -5,13 +5,13 @@
 //! consensus SSOT).
 
 use super::fixtures::{
-    TestDiagFixtureSpec, TestP3dChainSpec, TestP3dChainSpecExt, TestVaultHandle, assert_no_code,
-    audit_fasta, find_code, make_minimal_chain_dto, synthesize_compact_globular_backbone,
+    TestDiagFixtureSpec, TestP3dChainSpec, TestP3dChainSpecExt, TestVaultHandle, audit_fasta,
+    find_code, make_minimal_chain_dto, synthesize_compact_globular_backbone,
 };
 use super::surface_cys_cofactors::{build_service_with_entries, holo_exp_entry, plain_exp_entry};
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, FitnessEvalOutcome, InterchainDisulfideCoverage,
-    SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
+    SurfaceCysEval, SurfaceCysEvalContext,
 };
 use crate::dto::ChainSurfaceAuditDto;
 use crate::projection::AtomConstructProjection;
@@ -222,7 +222,6 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Secreted,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
-            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: SidechainGuardState::LowResGuarded {
                 scope: LowResGuardScope::AllDomains,
                 abstained_free_cys: 1,
@@ -230,16 +229,10 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             },
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
             ),
         },
-    );
-    assert!(
-        eval.evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, 1)
-            .is_none(),
-        "INV-1B-5 parity must count abstained_low_res_free_cys_count inside accounted_3d_cys"
     );
 
     let mut chain = make_minimal_chain_dto(&seq);
@@ -250,7 +243,6 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
     let diags = TestDiagFixtureSpec::new(&chain)
         .intent(ConstructCompartmentIntent::Secreted)
         .biology(ChainBiologyClass::default())
-        .post_sp_cys(1)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(eval)
@@ -271,11 +263,6 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
                 .contains("inter-chain 3D disulfides"),
         "Merged SURFACE_3D_SKIPPED must report both 4.60 Å and multimer clause: {}",
         skipped_surf[0].message
-    );
-    assert_no_code(
-        &diags,
-        AuditObservationCode::OddCysteineCountSecreted,
-        "ODD_CYSTEINE_COUNT_SECRETED must not falsely fire when modeled Cys is low-res abstained",
     );
     assert!(
         find_code(&diags, AuditObservationCode::LongUnmodeledOrDisordered3d).is_some(),

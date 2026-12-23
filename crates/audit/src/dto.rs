@@ -272,11 +272,14 @@ impl_str_backed_enum_traits!(HomologyCoverageTier);
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DomainCoverageTier {
-    /// Zero mapped domain annotations (`domains.is_empty()`, `"none"`).
+    /// Zero mapped domain annotations across all chains (`domains.is_empty()`, `"none"`).
     #[default]
     None = 1,
+    /// Mixed multimer domain coverage where at least one chain has mapped domains and at least
+    /// one chain has none (`"partial"`, `INV-W2-DOMAIN-ROLLUP-6`).
+    Partial = 2,
     /// At least one Pfam `.pdom` or 3D `DOMAK` domain mapped (`!domains.is_empty()`, `"mapped"`).
-    Mapped = 2,
+    Mapped = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<DomainCoverageTier>() == 1);
@@ -293,11 +296,25 @@ impl DomainCoverageTier {
         }
     }
 
+    /// Commutative, associative, idempotent flat-semilattice rollup across chains
+    /// (`INV-W2-DOMAIN-ROLLUP-6`): all-`Mapped` -> `Mapped`, all-`None` -> `None`, any mixture or
+    /// `Partial` -> `Partial`.
+    #[inline]
+    #[must_use]
+    pub const fn rollup(self, other: Self) -> Self {
+        if self as u8 == other as u8 {
+            self
+        } else {
+            Self::Partial
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Partial => "partial",
             Self::Mapped => "mapped",
         }
     }
@@ -466,8 +483,11 @@ impl EvidenceCoverageDto {
         })
     }
 
-    /// Fail-closed componentwise minimum across all chains in a complex (commutative, associative,
-    /// idempotent; returns `{ none, none, none }` for an empty iterator).
+    /// Fail-closed multi-chain coverage rollup (commutative, associative, idempotent; returns
+    /// `{ none, none, none }` for an empty iterator and exact identity for a monomer):
+    /// componentwise minimum for `homology` and `structure_3d`, and flat-semilattice
+    /// [`DomainCoverageTier::rollup`] for `domains` (`Mapped + None -> Partial`,
+    /// `INV-W2-DOMAIN-ROLLUP-6`).
     #[must_use]
     pub fn rollup_min(iter: impl IntoIterator<Item = Self>) -> Self {
         let mut it = iter.into_iter();
@@ -478,9 +498,7 @@ impl EvidenceCoverageDto {
             if item.homology < acc.homology {
                 acc.homology = item.homology;
             }
-            if item.domains < acc.domains {
-                acc.domains = item.domains;
-            }
+            acc.domains = acc.domains.rollup(item.domains);
             if item.structure_3d < acc.structure_3d {
                 acc.structure_3d = item.structure_3d;
             }

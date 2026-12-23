@@ -17,12 +17,11 @@ use crate::chain_eval::{
     FitnessAnchoringMode, FitnessEvalOutcome, FitnessScopeCandidate, FitnessViolationSeverityCap,
     HoistedStage4HandoffRole, InitiatorMet1Exemption, InternalConservationDefect,
     InternalDefectKind, MultiDomainFitnessAccumulator, MultiDomainFitnessInput, ReferenceAnchor,
-    ResolvedSignalPeptide, SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval,
-    TradeoffConservationSignal, VaultDepthClass, aligned_intervals_from_cols,
-    build_buried_structured_core_centroid_states, build_multidomain_fitness_outcome,
-    compute_mature_scored_span_and_count, detect_synthetic_initiator_m1_vs_ref,
-    fused_sp_cys_cleavage_posterior, has_high_confidence_core_deletion, initial_gemme_build_policy,
-    initial_potts_solve_policy, initial_primary_pool_pass2_policy,
+    SegmentPass2PolicyCtx, ShallowCladeReason, SurfaceCysEval, TradeoffConservationSignal,
+    VaultDepthClass, aligned_intervals_from_cols, build_buried_structured_core_centroid_states,
+    build_multidomain_fitness_outcome, compute_mature_scored_span_and_count,
+    detect_synthetic_initiator_m1_vs_ref, has_high_confidence_core_deletion,
+    initial_gemme_build_policy, initial_potts_solve_policy, initial_primary_pool_pass2_policy,
     is_segment_non_globular_idr_or_sp_overhang, pre_reduce_multidomain_cluster_plans,
     resolve_fitness_scope, resolve_segment_pool_pass2_policy, strip_micro_islands_fixed_point,
     with_forced_full_gemme,
@@ -46,10 +45,9 @@ use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::{DisulfideCysPairDto, PerResidue3dQuality};
 use pvault_core::biophysics::pvvep::MAX_VEP_SEQ_LEN;
 use pvault_core::biophysics::{
-    BayesianDecisionTier, BuiltInFusionTagHit, BuiltInFusionTagKind, CleavageEvalOptions,
-    ConstructCompartmentIntent, ConstructDiagnosticCategory, EvidenceTrail, FusionTagTerminus,
-    NTermSpVsTm1Posterior, ResolvedSignalPeptide as CoreResolvedSp, SignalPeptideHmmPosterior,
-    SignalPeptideProvenance, TopologySpanKind, evaluate_cleavage_and_mature_profile_with_options,
+    BuiltInFusionTagHit, BuiltInFusionTagKind, CleavageEvalOptions, ConstructCompartmentIntent,
+    ConstructDiagnosticCategory, FusionTagTerminus, TopologySpanKind,
+    evaluate_cleavage_and_mature_profile_with_options,
 };
 use pvault_core::epistasis::{
     BatchRankingMode, ColumnEpistasisCoupling, ColumnEpistasisReport, ConstructFitnessSummary,
@@ -443,71 +441,6 @@ fn wave3b_ultraconserved_internal_deletion_promotes_effect_class_in_both_modes()
         MultiDomainFitnessAccumulator::default(),
     ));
     assert_eq!(zero_mature, FitnessEvalOutcome::NotApplicable);
-}
-
-#[test]
-fn fused_sp_cys_posterior_blocks_retracted_proline_and_tm1_refuted_leaders() {
-    let mk_hmm = |p_sp: f32, tail_p: f32| {
-        let mut cdf = [0.0_f32; 65];
-        cdf[20..=23].fill((p_sp - tail_p).clamp(0.0, p_sp));
-        cdf[24..].fill(p_sp);
-        SignalPeptideHmmPosterior {
-            p_sp,
-            p_tm1_anchor: (1.0 - p_sp).max(0.0),
-            map_cleavage_pos: Some(20),
-            cleavage_cdf_prefix: cdf,
-        }
-    };
-    let mk_fused = |p_sp: f32| NTermSpVsTm1Posterior {
-        p_sp,
-        p_tm1_anchor: (1.0 - p_sp).max(0.0),
-        p_cytosolic: 0.0,
-        sp_bg_log_odds: 0.0,
-        tm1_bg_log_odds: 0.0,
-        sp_tier: if p_sp >= 0.50 {
-            BayesianDecisionTier::ConfidentPositive
-        } else {
-            BayesianDecisionTier::ConfidentNegative
-        },
-        tm1_tier: BayesianDecisionTier::ConfidentNegative,
-        map_cleavage_pos: Some(20),
-        sp_evidence_terms: EvidenceTrail::new(),
-        tm1_evidence_terms: EvidenceTrail::new(),
-    };
-    let core_sp = |has: bool, end: u16| CoreResolvedSp {
-        has_signal_peptide: has,
-        cleavage_end: end,
-        provenance: SignalPeptideProvenance::Predicted,
-    };
-    let hmm_high = mk_hmm(0.95, 0.70);
-    let fused_high = mk_fused(0.95);
-    let absent = ResolvedSignalPeptide::Absent;
-    assert_eq!(
-        fused_sp_cys_cleavage_posterior(24, absent, core_sp(false, 0), &hmm_high, &fused_high),
-        0.0
-    );
-    assert_eq!(
-        fused_sp_cys_cleavage_posterior(24, absent, core_sp(true, 20), &hmm_high, &fused_high),
-        0.0
-    );
-
-    let tm1_refuted = fused_sp_cys_cleavage_posterior(
-        24,
-        absent,
-        core_sp(false, 0),
-        &mk_hmm(0.65, 0.65),
-        &mk_fused(0.10),
-    );
-    assert!(tm1_refuted <= 0.11, "expected <= 0.11, got {tm1_refuted}");
-
-    let active = fused_sp_cys_cleavage_posterior(
-        24,
-        ResolvedSignalPeptide::from_cleavage_pos(Some(cpos(20))),
-        core_sp(true, 20),
-        &hmm_high,
-        &fused_high,
-    );
-    assert!((active - 0.70).abs() < 1e-5, "expected ~0.70, got {active}");
 }
 
 fn test_bio_class(topology: ChainTopologyClass) -> ChainBiologyClass {
@@ -4407,7 +4340,6 @@ fn lane1a_4_catalytic_cxxc_exempted_while_mixed_structural_and_overflow_disulfid
     assert!(matches!(
         eval_cxxc,
         SurfaceCysEval::Audited {
-            disulfide_pairs_total_count: 1,
             structural_disulfide_pairs_count: 0,
             disulfide_in_cytosolic_actionable: false,
             ..
@@ -4451,7 +4383,6 @@ fn assert_non_redox_cxxc_and_mixed_disulfide_cases(
     assert!(matches!(
         eval_non_redox_cxxc,
         SurfaceCysEval::Audited {
-            disulfide_pairs_total_count: 1,
             structural_disulfide_pairs_count: 1,
             disulfide_in_cytosolic_actionable: true,
             ..
@@ -4493,7 +4424,6 @@ fn assert_non_redox_cxxc_and_mixed_disulfide_cases(
             &[]
         ),
         SurfaceCysEval::Audited {
-            disulfide_pairs_total_count: 18,
             structural_disulfide_pairs_count: 2,
             disulfide_in_cytosolic_actionable: true,
             ..

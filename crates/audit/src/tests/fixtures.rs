@@ -1,6 +1,4 @@
-use super::super::chain_eval::{
-    AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment, VaultDepthClass,
-};
+use super::super::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, VaultDepthClass};
 use super::super::diagnostics::{AuditedSlice, emit_slice_diagnostics};
 use super::super::*;
 use super::{TestDiagCode, TestDiagnosticItem, flatten_check_emissions};
@@ -107,7 +105,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
     ch.cys_count = bio.cys_count;
     ch.aliphatic_index = Some(bio.aliphatic_index);
     ch.cleavage_profile = Some(cleavage_profile);
-    ch.buffer_audit = Some(buffer_audit);
+    ch.buffer_audit = buffer_audit;
     ch
 }
 
@@ -232,12 +230,10 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             chain_kind: crate::chain_eval::EvaluatedChainKind::FullProtein,
             policy,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+            buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
             suite: AuditSuiteRequest::default(),
             biology,
             one_d_ctx: OneDDiagnosticsContext::default(),
-            post_sp_cys_count: chain.cys_count,
-            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             tm_spans: &[],
             liability_motifs,
             selenocysteine_positions: &[],
@@ -303,16 +299,15 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
                 chain.surface_audit.as_ref(),
             ),
         cofactors: chain.cofactors.clone(),
-        buffer_audit: chain.buffer_audit.unwrap_or_default(),
+        buffer_audit: chain.buffer_audit,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
         covalent_charge_input: None,
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
         topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
-        mature_non_metal_non_lipobox_cys_count: chain.cys_count,
         interchain_disulfide_cys_count: chain
             .surface_audit
             .as_ref()
             .map_or(0, |s| s.interchain_disulfide_cysteines_count),
-        pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
         cofactor_audit_state: crate::diagnostics::multimer::ChainCofactorAuditState::default(),
     }
@@ -1411,7 +1406,7 @@ pub(super) struct TestDiagFixtureSpec<'a> {
     pub(super) suite: AuditSuiteRequest,
     pub(super) biology: Option<crate::chain_eval::ChainBiologyClass>,
     pub(super) one_d_ctx: OneDDiagnosticsContext,
-    pub(super) post_sp_cys_count: Option<u16>,
+    pub(super) buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
     pub(super) tm_spans: Vec<ConstructSpan1>,
     pub(super) liability_motifs: &'a [super::super::chain_eval::StructuredLiabilityMotif],
     pub(super) selenocysteine_positions: &'a [ConstructPos1],
@@ -1435,7 +1430,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             suite: AuditSuiteRequest::default(),
             biology: None,
             one_d_ctx: OneDDiagnosticsContext::default(),
-            post_sp_cys_count: None,
+            buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
             tm_spans: Vec::new(),
             liability_motifs: &[],
             selenocysteine_positions: &[],
@@ -1489,11 +1484,6 @@ impl<'a> TestDiagFixtureSpec<'a> {
         self
     }
 
-    pub(super) fn post_sp_cys(mut self, c: u16) -> Self {
-        self.post_sp_cys_count = Some(c);
-        self
-    }
-
     pub(super) fn clade(mut self, c: crate::chain_eval::CladeEvalOutcome) -> Self {
         self.clade_outcome = Some(c);
         self
@@ -1536,12 +1526,10 @@ impl<'a> TestDiagFixtureSpec<'a> {
             chain_kind: self.chain_kind,
             policy,
             stoichiometry: self.stoichiometry,
-            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+            buffer_ionizable_ambiguous: self.buffer_ionizable_ambiguous,
             suite: self.suite,
             biology,
             one_d_ctx: self.one_d_ctx,
-            post_sp_cys_count: self.post_sp_cys_count.unwrap_or(self.chain.cys_count),
-            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             tm_spans: &self.tm_spans,
             liability_motifs: self.liability_motifs,
             selenocysteine_positions: self.selenocysteine_positions,
@@ -1910,12 +1898,9 @@ impl crate::chain_eval::SurfaceCysEval {
             &crate::chain_eval::SurfaceCysEvalContext {
                 intent,
                 interchain_disulfide_coverage,
-                unmodeled_secreted_cys_guard: crate::chain_eval::UnmodeledSecretedCysGuard::None,
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
                 ambiguous_cryoem_disulfide_cys_count: 0,
-                lipobox_cys_status:
-                    crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
                 redox_scope: &{
                     let resolved =
                         crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofactors, &[], &[]);

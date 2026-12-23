@@ -511,8 +511,6 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         }),
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ReferenceAnchor::ExplicitParent {
@@ -742,4 +740,461 @@ fn wave4b_req5_gotoh_hole_rescue_preserves_sp_strip_monotonicity_and_blocks_45aa
         chim_cnt <= 129,
         "50-aa unaligned internal insert must remain unbridged (got {chim_cnt} > 129)"
     );
+}
+
+#[test]
+fn wave2_rca10b_bzxo_monomers_fail_closed_and_ju_preserve_exact_pi() {
+    use super::fixtures::open_sto_vault;
+    use crate::{AuditCheckStatus, AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
+
+    let sto =
+        "# STOCKHOLM 1.0\n#=GF ID Dummy\n#=GF AC PF99201.1\nA1/1-20 ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let vh = open_sto_vault(sto);
+
+    // Build a pI~7.40 sequence (60 aa, balanced acidic/basic so canonical sequence triggers ISOELECTRIC_CRASH_PH74)
+    let pi74_canonical = "MAAAAAGGGGGDDDDDKKKKKHHHHHAAAAAGGGGGDDDDDKKKKKAAAAAGGGGGAAAA";
+    let base_rep = vh
+        .service
+        .audit_construct(&ConstructAuditQuery::new(pi74_canonical))
+        .expect("canonical pi~7.4 audit");
+    let base_buf = base_rep.chains[0]
+        .buffer_audit
+        .as_ref()
+        .expect("canonical buffer_audit must be Some");
+    assert!(
+        (base_buf.active_pi - 7.4).abs() <= 0.5,
+        "test fixture expected pI near 7.4, got {}",
+        base_buf.active_pi
+    );
+    assert!(
+        base_rep
+            .observations
+            .iter()
+            .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+        "canonical pI~7.4 fixture must trigger ISOELECTRIC_CRASH_PH74"
+    );
+
+    // 1. Every ionizable-ambiguous symbol (`B`, `Z`, `X`, `O`) MUST fail closed:
+    //    `buffer_audit == None`, `cleavage_profile.{expressed,mature}_{pi,charge_ph74} == None`,
+    //    zero `ISOELECTRIC_CRASH_PH74`, `BUFFER_CHECK_SKIPPED` emitted citing symbol,
+    //    and `audit_checks.buffer_and_pi == NotEvaluated`.
+    for amb in ['B', 'Z', 'X', 'O'] {
+        let mut s = pi74_canonical.to_owned();
+        s.replace_range(10..11, &amb.to_string());
+        let rep = vh
+            .service
+            .audit_construct(&ConstructAuditQuery::new(&s))
+            .expect("ambiguous audit");
+        let ch = &rep.chains[0];
+        assert!(
+            ch.buffer_audit.is_none(),
+            "symbol {amb} must abstain buffer_audit"
+        );
+        let cp = ch.cleavage_profile.as_ref().expect("cleavage_profile");
+        assert!(
+            cp.expressed_pi.is_none()
+                && cp.expressed_charge_ph74.is_none()
+                && cp.mature_pi.is_none()
+                && cp.mature_charge_ph74.is_none(),
+            "symbol {amb} must abstain cleavage_profile pI & charge"
+        );
+        assert!(
+            !rep.observations
+                .iter()
+                .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+            "symbol {amb} must never emit ISOELECTRIC_CRASH_PH74"
+        );
+        let skip = rep
+            .skipped
+            .iter()
+            .find(|sk| sk.code == AuditSkippedCode::BufferCheckSkipped)
+            .unwrap_or_else(|| panic!("symbol {amb} must emit BUFFER_CHECK_SKIPPED"));
+        assert!(
+            skip.reason.contains(amb),
+            "BUFFER_CHECK_SKIPPED reason '{}' must cite symbol {amb}",
+            skip.reason
+        );
+        assert_eq!(
+            rep.audit_checks.buffer_and_pi,
+            AuditCheckStatus::NotEvaluated,
+            "symbol {amb} monomer must set audit_checks.buffer_and_pi = NotEvaluated"
+        );
+    }
+
+    // 2. Neutral `J` (Leu/Ile) and explicit-pKa `U` (Sec, pKa=5.20) MUST still compute exact buffer_audit.
+    assert_ju_canonical_exact_pi(&vh, pi74_canonical);
+}
+
+fn assert_ju_canonical_exact_pi(vh: &super::fixtures::TestVaultHandle, pi74_canonical: &str) {
+    use crate::{AuditSkippedCode, ConstructAuditQuery, VaultAuditExt};
+
+    let mut seq_l = pi74_canonical.to_owned();
+    seq_l.replace_range(10..11, "L");
+    let mut seq_j = pi74_canonical.to_owned();
+    seq_j.replace_range(10..11, "J");
+    let rep_l = vh
+        .service
+        .audit_construct(&ConstructAuditQuery::new(&seq_l))
+        .expect("L audit");
+    let rep_j = vh
+        .service
+        .audit_construct(&ConstructAuditQuery::new(&seq_j))
+        .expect("J audit");
+    let buf_l = rep_l.chains[0].buffer_audit.as_ref().expect("L buf");
+    let buf_j = rep_j.chains[0].buffer_audit.as_ref().expect("J buf");
+    assert_eq!(buf_j.active_pi.to_bits(), buf_l.active_pi.to_bits());
+    assert_eq!(
+        buf_j.net_charge_ph74.to_bits(),
+        buf_l.net_charge_ph74.to_bits()
+    );
+    assert!(
+        !rep_j
+            .skipped
+            .iter()
+            .any(|sk| sk.code == AuditSkippedCode::BufferCheckSkipped)
+    );
+
+    let mut seq_u = pi74_canonical.to_owned();
+    seq_u.replace_range(10..11, "U");
+    let rep_u = vh
+        .service
+        .audit_construct(&ConstructAuditQuery::new(&seq_u))
+        .expect("U audit");
+    assert!(rep_u.chains[0].buffer_audit.is_some());
+    assert!(
+        !rep_u
+            .skipped
+            .iter()
+            .any(|sk| sk.code == AuditSkippedCode::BufferCheckSkipped)
+    );
+}
+
+fn make_rca10b_test_chain_pair(
+    cid: u32,
+    seq_str: &str,
+) -> (ChainViabilityDto, crate::ChainEvaluatedSummary) {
+    use super::fixtures::{make_minimal_chain_dto, parse_res, summary_from_test_chain};
+    use pvault_core::biophysics::{
+        CovalentChainChargeInput, IonizableAmbiguousMask, evaluate_isoelectric_buffer_audit,
+        has_ionizable_ambiguous_residue,
+    };
+
+    let res = parse_res(seq_str);
+    let mask = IonizableAmbiguousMask::from_residues(&res);
+    let buf = evaluate_isoelectric_buffer_audit(&res);
+    assert_eq!(buf.is_none(), has_ionizable_ambiguous_residue(&res));
+    let mut dto = make_minimal_chain_dto(&res);
+    dto.chain_id = cid;
+    dto.header = format!("ch{cid}");
+    dto.buffer_audit = buf;
+    let mut sum = summary_from_test_chain(&dto);
+    sum.buffer_audit = buf;
+    sum.buffer_ionizable_ambiguous = mask;
+    sum.covalent_charge_input = CovalentChainChargeInput::from_mature_residues(&res);
+    (dto, sum)
+}
+
+fn make_rca10b_test_partition(
+    seqs: &[&str],
+) -> crate::sibling_assembly::SequenceEquivalencePartition {
+    use super::fixtures::parse_res;
+    use pvault_query::colabfold::ParsedFastaChain;
+
+    let parsed: Vec<ParsedFastaChain> = seqs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ParsedFastaChain {
+            chain_id: u16::try_from(i + 1).expect("cid"),
+            header: format!("ch{}", i + 1),
+            raw_header: format!("ch{}", i + 1),
+            residues: parse_res(s),
+            termini: SequenceTermini::default(),
+        })
+        .collect();
+    crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&parsed)
+}
+
+const RCA10B_PI72_SEQ: &str = "MAAAAAGGGGGDDDDDKKKKKHHHHHAAAAAGGGGGDDDDDKKKKKAAAAAGGGGGAAAA";
+const RCA10B_PI_X_SEQ: &str = "MAAAAAGGGGXDDDDDKKKKKHHHHHAAAAAGGGGGDDDDDKKKKKAAAAAGGGGGAAAA";
+const RCA10B_AG_BASIC_SEQ: &str = "MAAAAAKKKKKKKKKKRRRRRRRRRRAAAAAGGGGGAAAAAKKKKKAAAAAGGGGGAAAA";
+const RCA10B_AG_ACIDIC_SEQ: &str = "MAAAAADDDDDDDDDDEEEEEEEEEEAAAAAGGGGGAAAAADDDDDAAAAAGGGGGAAAA";
+
+#[test]
+fn wave2_rca10b_non_covalent_heterodimer_partial_abstention() {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditScope, EpistemicLedgerContext,
+        finalize_epistemic_ledger,
+    };
+    use crate::chain_eval::ComplexStoichiometryKind;
+    use crate::diagnostics::DiagnosticSink;
+    use crate::diagnostics::multimer::{
+        ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
+    };
+    use crate::dto::ConstructAuditReportDto;
+    use crate::{AuditCheckStatus, AuditSkippedCode};
+
+    let (c1, s1) = make_rca10b_test_chain_pair(1, RCA10B_PI72_SEQ);
+    let (c2, s2) = make_rca10b_test_chain_pair(2, RCA10B_PI_X_SEQ);
+    assert!(
+        c1.buffer_audit
+            .as_ref()
+            .expect("c1 buf")
+            .in_precipitation_zone
+    );
+    assert!(c2.buffer_audit.is_none());
+    let part = make_rca10b_test_partition(&[RCA10B_PI72_SEQ, RCA10B_PI_X_SEQ]);
+    let mut sink = DiagnosticSink::new();
+    sink.emit_skipped_chain(2, AuditSkippedCode::BufferCheckSkipped, "abstained on X");
+    let out = emit_complex_isoelectric_and_buffer_diagnostics(
+        &ComplexBufferEvalInput {
+            chain_summaries: &[s1, s2],
+            valid_indices: &[0, 1],
+            stoichiometry: ComplexStoichiometryKind::Heteromer,
+            cargo_core_classes: &part,
+            expressed_identity_classes: &part,
+            covalent_disulfide_edges: &[],
+            intent: ConstructCompartmentIntent::Cytosolic,
+        },
+        &mut sink,
+    );
+    assert!(out.complex_buffer_audit.is_none());
+    assert!(out.covalent_complex_components.is_empty());
+    let em = sink.into_emissions();
+    assert!(
+        !em.iter()
+            .filter_map(|e| e.as_observation())
+            .any(|o| o.code == AuditObservationCode::ComplexBufferPhMismatch)
+    );
+    let mut rep = ConstructAuditReportDto {
+        chains: vec![c1, c2],
+        skipped: em.iter().filter_map(|e| e.as_skipped().cloned()).collect(),
+        ..ConstructAuditReportDto::default()
+    };
+    finalize_epistemic_ledger(
+        &mut rep,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::MultimerConstructFull,
+            valid_1d_chain_count: 2,
+            any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
+        },
+    );
+    assert_eq!(rep.audit_checks.buffer_and_pi, AuditCheckStatus::Partial);
+}
+
+#[test]
+fn wave2_rca10b_covalent_partial_abstention_3_and_4_chain_parity() {
+    use crate::AuditSkippedCode;
+    use crate::chain_eval::ComplexStoichiometryKind;
+    use crate::diagnostics::DiagnosticSink;
+    use crate::diagnostics::multimer::{
+        ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
+    };
+
+    // Case B: 3-chain mixed complex: Covalent(Chain 1 [pI~7.4], Chain 2 [X]) + Chain 3 [Ag basic].
+    {
+        let (c1, s1) = make_rca10b_test_chain_pair(1, RCA10B_PI72_SEQ);
+        let (c2, s2) = make_rca10b_test_chain_pair(2, RCA10B_PI_X_SEQ);
+        let (c3, s3) = make_rca10b_test_chain_pair(3, RCA10B_AG_BASIC_SEQ);
+        assert!(
+            c1.buffer_audit
+                .as_ref()
+                .expect("c1 buf")
+                .in_precipitation_zone
+        );
+        let mut chains = [c1, c2, c3];
+        let part =
+            make_rca10b_test_partition(&[RCA10B_PI72_SEQ, RCA10B_PI_X_SEQ, RCA10B_AG_BASIC_SEQ]);
+        let mut sink = DiagnosticSink::new();
+        let out = emit_complex_isoelectric_and_buffer_diagnostics(
+            &ComplexBufferEvalInput {
+                chain_summaries: &[s1, s2, s3],
+                valid_indices: &[0, 1, 2],
+                stoichiometry: ComplexStoichiometryKind::Heteromer,
+                cargo_core_classes: &part,
+                expressed_identity_classes: &part,
+                covalent_disulfide_edges: &[(0, 1)],
+                intent: ConstructCompartmentIntent::Secreted,
+            },
+            &mut sink,
+        );
+        assert!(out.complex_buffer_audit.is_none());
+        assert!(out.covalent_complex_components.is_empty());
+        assert!(out.clear_precipitation_flag_rep_indices.contains(&0));
+        for &rep_idx in &out.clear_precipitation_flag_rep_indices {
+            if let Some(buf) = chains[rep_idx].buffer_audit.as_mut() {
+                buf.in_precipitation_zone = false;
+            }
+        }
+        assert!(
+            !chains[0]
+                .buffer_audit
+                .as_ref()
+                .expect("c1 buf")
+                .in_precipitation_zone
+        );
+        let em = sink.into_emissions();
+        assert!(
+            !em.iter()
+                .filter_map(|e| e.as_observation())
+                .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74)
+        );
+        assert!(
+            !em.iter()
+                .filter_map(|e| e.as_observation())
+                .any(|o| o.code == AuditObservationCode::ComplexBufferPhMismatch)
+        );
+        let comp_skip = em
+            .iter()
+            .filter_map(|e| e.as_skipped())
+            .find(|sk| {
+                sk.code == AuditSkippedCode::BufferCheckSkipped && sk.chain_ids == vec![1, 2]
+            })
+            .expect("component-scoped BUFFER_CHECK_SKIPPED with chain_ids=[1,2] must emit");
+        assert!(comp_skip.reason.contains('X'));
+    }
+}
+
+#[test]
+fn wave2_rca10b_covalent_partial_abstention_4_chain_parity() {
+    use crate::AuditSkippedCode;
+    use crate::chain_eval::ComplexStoichiometryKind;
+    use crate::diagnostics::DiagnosticSink;
+    use crate::diagnostics::multimer::{
+        ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
+    };
+
+    // Case C: 4-chain mixed complex: Covalent(Chain 1 [pI~7.4], Chain 2 [X]) + Chain 3 [Ag acidic] + Chain 4 [Ag basic].
+    {
+        let (_c1, s1) = make_rca10b_test_chain_pair(1, RCA10B_PI72_SEQ);
+        let (_c2, s2) = make_rca10b_test_chain_pair(2, RCA10B_PI_X_SEQ);
+        let (_c3, s3) = make_rca10b_test_chain_pair(3, RCA10B_AG_ACIDIC_SEQ);
+        let (_c4, s4) = make_rca10b_test_chain_pair(4, RCA10B_AG_BASIC_SEQ);
+        let part = make_rca10b_test_partition(&[
+            RCA10B_PI72_SEQ,
+            RCA10B_PI_X_SEQ,
+            RCA10B_AG_ACIDIC_SEQ,
+            RCA10B_AG_BASIC_SEQ,
+        ]);
+        let mut sink = DiagnosticSink::new();
+        let out = emit_complex_isoelectric_and_buffer_diagnostics(
+            &ComplexBufferEvalInput {
+                chain_summaries: &[s1, s2, s3, s4],
+                valid_indices: &[0, 1, 2, 3],
+                stoichiometry: ComplexStoichiometryKind::Heteromer,
+                cargo_core_classes: &part,
+                expressed_identity_classes: &part,
+                covalent_disulfide_edges: &[(0, 1)],
+                intent: ConstructCompartmentIntent::Secreted,
+            },
+            &mut sink,
+        );
+        assert!(out.complex_buffer_audit.is_none());
+        assert!(out.covalent_complex_components.is_empty());
+        let em = sink.into_emissions();
+        assert!(
+            !em.iter()
+                .filter_map(|e| e.as_observation())
+                .any(|o| o.code == AuditObservationCode::ComplexBufferPhMismatch)
+        );
+        assert!(em.iter().filter_map(|e| e.as_skipped()).any(|sk| sk.code
+            == AuditSkippedCode::BufferCheckSkipped
+            && sk.chain_ids == vec![1, 2]));
+    }
+}
+
+#[test]
+fn wave2_rca4_and_rca6_and_rca5_contract_invariants() {
+    use super::fixtures::open_sto_vault;
+    use crate::{AuditCheckStatus, ConstructAuditQuery, VaultAuditExt};
+    use pvault_core::epistasis::{DmsWindowTarget, MAX_DMS_SINGLES_PER_SITE_U8, WindowedDmsReport};
+
+    // 1. RCA-4: WT sequence carrying liability motifs (`@integrin_rgd`, `@hydrophobic_patch_6`)
+    //    populates `chains[0].liability_motifs` cleanly, emits ZERO retired liability observations,
+    //    and never flips `audit_checks.mutational_fitness` to `Observation`.
+    let fam = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK\
+               RGDFVAILMVWAAAAAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGA";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LiabFam\n#=GF AC PF99202.1\n");
+    for i in 0..45usize {
+        use std::fmt::Write as _;
+        let mut s = fam.as_bytes().to_vec();
+        if i > 0 {
+            for k in 0..38usize {
+                let idx = (i * 11 + k * 3) % s.len();
+                s[idx] = b"ACDEFGHIKLMNPQRSTVWY"[(i * 7 + k * 5) % 20];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "M{i:02}/1-{} {}",
+            s.len(),
+            String::from_utf8(s).expect("utf8")
+        );
+    }
+    sto.push_str("//\n");
+    let vh = open_sto_vault(&sto);
+
+    let mut q_liab = ConstructAuditQuery::new(fam);
+    q_liab.parent = Some(fam);
+    q_liab.intent = ConstructCompartmentIntent::Secreted;
+    q_liab.host = Some(pvault_core::biophysics::ExpressionHost::Mammalian);
+    let rep = vh
+        .service
+        .audit_construct(&q_liab)
+        .expect("audit WT with liability motifs");
+    assert!(
+        !rep.chains[0].liability_motifs.is_empty(),
+        "chains[0].liability_motifs must remain populated as factual sequence data"
+    );
+    assert!(
+        rep.chains[0]
+            .liability_motifs
+            .iter()
+            .any(|m| m.contains("integrin_rgd")),
+        "expected @integrin_rgd in chains[0].liability_motifs, got {:?}",
+        rep.chains[0].liability_motifs
+    );
+    assert_eq!(
+        rep.audit_checks.mutational_fitness,
+        AuditCheckStatus::NoModeledFlags,
+        "unmutated WT with liability motifs must keep audit_checks.mutational_fitness == NoModeledFlags"
+    );
+
+    // 2. RCA-6: Secreted odd-Cys sequence emits ZERO odd-Cys observations while preserving
+    //    exact `cys_count` and direct conflict rules (`DISULFIDE_IN_CYTOSOLIC`).
+    let mut sec_q = ConstructAuditQuery::new(
+        "MKALIVLGLVLLSVTVQGKVFGRCELAAAMKRHGLDNYRGYSLGNWVAAAKFESNFNTQATNRNTDGSTDYGILQINSRWW",
+    );
+    sec_q.intent = ConstructCompartmentIntent::Secreted;
+    let sec_rep = vh
+        .service
+        .audit_construct(&sec_q)
+        .expect("audit secreted odd cys");
+    assert_eq!(sec_rep.chains[0].cys_count, 1);
+    let sec_wire = serde_json::to_string(&sec_rep).expect("serialize");
+    assert!(!sec_wire.contains("ODD_CYSTEINE_COUNT_SECRETED"));
+    assert!(!sec_wire.contains("SEQUENCE_LIABILITY_MOTIF_DETECTED"));
+    assert!(!sec_wire.contains("top_stabilizing"));
+    assert!(!sec_wire.contains("top_compensatory_pairs"));
+
+    // 3. RCA-5: `WindowedDmsReport::max_entries_per_site` is 3 and serialized on wire.
+    let dms = WindowedDmsReport {
+        target: DmsWindowTarget::Construct { span: cspan(1, 20) },
+        centroid_span: None,
+        window_cols: 20,
+        max_entries_per_site: MAX_DMS_SINGLES_PER_SITE_U8,
+        evaluated_single_mutants: 0,
+        beneficial_single_count: None,
+        mutable_columns_count: 0,
+        locked_columns_count: 0,
+        locked_positions: Vec::new(),
+        unaligned_positions: Vec::new(),
+        fitness_source: None,
+        oxidizing_redox_cys_note: None,
+        top_single_mutants: Vec::new(),
+        all_single_mutants: Vec::new(),
+    };
+    let dms_json = serde_json::to_value(&dms).expect("serialize WindowedDmsReport");
+    assert_eq!(dms_json["max_entries_per_site"], 3);
 }

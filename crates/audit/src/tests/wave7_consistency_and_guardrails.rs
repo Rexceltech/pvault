@@ -6,23 +6,20 @@ use super::fixtures::{
     assert_has_code, assert_no_code, build_service_in_dir, cpos, default_surface_audit, find_code,
     make_minimal_chain_dto, open_sto_vault, parse_res,
 };
-use crate::chain_eval::outcomes::{LipoboxMatureCysStatus, SecretedOddCysParity};
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ContextualMotifContext, FitnessEvalOutcome,
-    InterchainDisulfideCoverage, SurfaceCysEval, SurfaceCysEvalContext, UnmodeledSecretedCysGuard,
-    partition_chain_motifs,
+    InterchainDisulfideCoverage, SurfaceCysEval, SurfaceCysEvalContext, partition_chain_motifs,
 };
 use crate::dto::ChainSurfaceAuditDto;
 use crate::fasta_input::parse_audit_chains_tolerant;
 use crate::sibling_assembly::{
     MIN_QUATERNARY_INTERFACE_RESIDUES, required_quaternary_interface_residues,
 };
-use crate::structural_model::{LowResGuardScope, SidechainGuardState};
+use crate::structural_model::SidechainGuardState;
 use crate::{AuditConflictCode, AuditObservationCode, ConstructAuditQuery, VaultAuditExt};
 use pvault_3d::hse::{DisulfideCysPairDto, ExposedFreeCysDto};
 use pvault_core::biophysics::{ConstructCompartmentIntent, EffectiveExpressionHost};
 use pvault_core::types::{ConstructSpan1, PolypeptideSlice, StructureSource};
-use std::num::NonZeroU16;
 
 #[test]
 fn wave7_inv7_internal_stop_leading_stop_vs_lone_stop_and_post_stop_isolation() {
@@ -205,11 +202,9 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
         &SurfaceCysEvalContext {
             intent: ConstructCompartmentIntent::Cytosolic,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            lipobox_cys_status: LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated,
             ),
@@ -218,7 +213,6 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
     let diags = TestDiagFixtureSpec::new(&chain)
         .intent(ConstructCompartmentIntent::Cytosolic)
         .biology(ChainBiologyClass::default())
-        .post_sp_cys(10)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(eval)
@@ -283,196 +277,6 @@ fn wave7_inv9_metal_cys_suppresses_free_dithiol_and_ecoli_suppresses_eukaryotic_
             .any(|m| m.display.contains("@integrin_rgd")),
         "Mammalian secreted host must retain @integrin_rgd: {:?}",
         part_mamm.liability_motifs
-    );
-}
-
-#[test]
-fn wave7_inv11_secreted_odd_cys_full_3d_lipobox_and_abstention_guards() {
-    let seq = parse_res(&format!(
-        "M{}C{}C{}C{}C{}C{}C{}C{}",
-        "A".repeat(10),
-        "V".repeat(5),
-        "L".repeat(5),
-        "I".repeat(5),
-        "G".repeat(5),
-        "S".repeat(5),
-        "T".repeat(5),
-        "D".repeat(10)
-    ));
-    let surf = ChainSurfaceAuditDto {
-        folded_surface_residues_count: u16::try_from(seq.len()).expect("len"),
-        disulfide_pairs_total_count: 3,
-        buried_free_cysteines_count: 1,
-        template_accession: Some("2VB1_A".to_owned()),
-        template_source: Some(StructureSource::WwPdb),
-        ..default_surface_audit()
-    };
-    let eval_case = |lipobox: LipoboxMatureCysStatus,
-                     cov: InterchainDisulfideCoverage,
-                     guard: SidechainGuardState| {
-        SurfaceCysEval::from_surface_audit_with_context(
-            Some(&surf),
-            &SurfaceCysEvalContext {
-                intent: ConstructCompartmentIntent::Secreted,
-                interchain_disulfide_coverage: cov,
-                unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
-                sidechain_guard: guard,
-                excised_disulfide_partners: &[],
-                ambiguous_cryoem_disulfide_cys_count: 0,
-                lipobox_cys_status: lipobox,
-                redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
-                    crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
-                ),
-            },
-        )
-        .evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, 7)
-    };
-
-    // 1. Full 3D (7 Cys = 3 disulfides + 1 buried free Cys, high-res) -> FullyModeledUnpaired.
-    assert!(matches!(
-        eval_case(
-            LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            InterchainDisulfideCoverage::MonomerNotApplicable,
-            SidechainGuardState::AllTrusted
-        ),
-        Some(SecretedOddCysParity::FullyModeledUnpaired {
-            unaccounted_cys: 7,
-            ..
-        })
-    ));
-    // 2. Disjoint lipobox Cys exclusion (`Lpp P69776` 1 Cys -> even) -> abstains.
-    assert!(
-        eval_case(
-            LipoboxMatureCysStatus::ModeledFreeIn3d,
-            InterchainDisulfideCoverage::MonomerNotApplicable,
-            SidechainGuardState::AllTrusted
-        )
-        .is_none()
-    );
-    // 3. Low-res (> 3.50 A) abstains (`INV-1B-5`).
-    assert!(
-        eval_case(
-            LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            InterchainDisulfideCoverage::MonomerNotApplicable,
-            SidechainGuardState::LowResGuarded {
-                scope: LowResGuardScope::AllDomains,
-                abstained_free_cys: 0,
-                worst_res_x100: NonZeroU16::new(410),
-            }
-        )
-        .is_none()
-    );
-    // 4. Multimer without co-complex template abstains.
-    assert!(
-        eval_case(
-            LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            InterchainDisulfideCoverage::MultimerNoCoComplexTemplate,
-            SidechainGuardState::AllTrusted
-        )
-        .is_none()
-    );
-}
-
-fn eval_lipobox_parity_case(
-    _seq: &[pvault_core::types::Residue],
-    surf: &ChainSurfaceAuditDto,
-    total: u16,
-    status: LipoboxMatureCysStatus,
-    guard: SidechainGuardState,
-) -> Option<SecretedOddCysParity> {
-    SurfaceCysEval::from_surface_audit_with_context(
-        Some(surf),
-        &SurfaceCysEvalContext {
-            intent: ConstructCompartmentIntent::Secreted,
-            interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
-            sidechain_guard: guard,
-            excised_disulfide_partners: &[],
-            ambiguous_cryoem_disulfide_cys_count: 0,
-            lipobox_cys_status: status,
-            redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
-                crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
-            ),
-        },
-    )
-    .evaluate_secreted_odd_cys_parity(ConstructCompartmentIntent::Secreted, total)
-}
-
-#[test]
-fn wave7_r2_lipobox_disjoint_3d_cys_partition_conservation() {
-    let seq = parse_res(&format!(
-        "M{}C{}C{}C{}C",
-        "A".repeat(10),
-        "V".repeat(5),
-        "L".repeat(5),
-        "I".repeat(5)
-    ));
-    let surf_with = |ss: u16, buried: u16, acc: &str, src: StructureSource| ChainSurfaceAuditDto {
-        folded_surface_residues_count: 30,
-        disulfide_pairs_total_count: ss,
-        buried_free_cysteines_count: buried,
-        template_accession: Some(acc.to_owned()),
-        template_source: Some(src),
-        ..default_surface_audit()
-    };
-
-    // Case 1: Modeled free lipobox Cys + 3 unmodeled Cys -> unmodeled_cys = 3 (no double-sub).
-    assert_eq!(
-        eval_lipobox_parity_case(
-            &seq,
-            &surf_with(0, 1, "AF-P99999-F1", StructureSource::AfdbSwissProt),
-            4,
-            LipoboxMatureCysStatus::ModeledFreeIn3d,
-            SidechainGuardState::AllTrusted,
-        ),
-        Some(SecretedOddCysParity::Unmodeled {
-            accounted_3d_cys: 1,
-            unmodeled_cys: 3,
-        })
-    );
-    // Case 2: Modeled free lipobox Cys + 1 unmodeled Cys under low-res sidechain_guard -> Unmodeled(1).
-    assert_eq!(
-        eval_lipobox_parity_case(
-            &seq,
-            &surf_with(0, 0, "1LOW_A", StructureSource::WwPdb),
-            2,
-            LipoboxMatureCysStatus::ModeledFreeIn3d,
-            SidechainGuardState::LowResGuarded {
-                scope: LowResGuardScope::AllDomains,
-                abstained_free_cys: 1,
-                worst_res_x100: NonZeroU16::new(410),
-            },
-        ),
-        Some(SecretedOddCysParity::Unmodeled {
-            accounted_3d_cys: 1,
-            unmodeled_cys: 1,
-        })
-    );
-    // Case 3: Lipobox Cys paired in intra-chain 3D disulfide -> AbsentOrAlreadyBonded -> None.
-    assert_eq!(
-        eval_lipobox_parity_case(
-            &seq,
-            &surf_with(1, 0, "2SSB_A", StructureSource::WwPdb),
-            2,
-            LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
-            SidechainGuardState::AllTrusted,
-        ),
-        None
-    );
-    // Case 4: Full-3D lipoprotein (1 lipobox free + 1 disulfide + 1 non-lipobox free = 4 Cys).
-    assert_eq!(
-        eval_lipobox_parity_case(
-            &seq,
-            &surf_with(1, 2, "2LPP_A", StructureSource::WwPdb),
-            4,
-            LipoboxMatureCysStatus::ModeledFreeIn3d,
-            SidechainGuardState::AllTrusted,
-        ),
-        Some(SecretedOddCysParity::FullyModeledUnpaired {
-            unaccounted_cys: 3,
-            disulfide_pairs_total: 1,
-            free_cys_3d: 1,
-        })
     );
 }
 
@@ -555,19 +359,16 @@ fn wave7_r1_lipobox_ssot_rejects_hydrophilic_incidental_4mer_and_accepts_lpp() {
     let mut fake_q = ConstructAuditQuery::new(fake_lipo_str);
     fake_q.intent = ConstructCompartmentIntent::Secreted;
     let fake_rep = svc.audit_construct(&fake_q).expect("fake lipo audit");
-    assert_has_code(
-        &fake_rep.all_diagnostics(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "hydrophilic construct with incidental VAGC 4-mer must NOT suppress ODD_CYSTEINE_COUNT_SECRETED",
-    );
+    assert_eq!(fake_rep.chains[0].cys_count, 1);
 
     let mut lpp_q = ConstructAuditQuery::new(lpp_str);
     lpp_q.intent = ConstructCompartmentIntent::Secreted;
     let lpp_rep = svc.audit_construct(&lpp_q).expect("lpp audit");
-    assert_no_code(
-        &lpp_rep.all_diagnostics(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "canonical bacterial Lpp lipoprotein must suppress ODD_CYSTEINE_COUNT_SECRETED",
+    assert!(
+        !lpp_rep
+            .observations
+            .iter()
+            .any(|o| o.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED")
     );
 }
 

@@ -410,9 +410,15 @@ pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expressed_mw_da: Option<f32>,
     /// Reduced (all-free-thiol, `0` masked Cys) isoelectric point of the expressed polypeptide.
-    pub expressed_pi: f32,
+    /// Strictly `None` when the expressed sequence is empty or contains ionizable-ambiguous
+    /// residues (`B`, `Z`, `X`, `O`; `INV-W2-BUFFER-FAIL-CLOSED-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expressed_pi: Option<f32>,
     /// Reduced (all-free-thiol, `0` masked Cys) net charge at pH 7.4 of the expressed polypeptide.
-    pub expressed_charge_ph74: f32,
+    /// Strictly `None` when the expressed sequence is empty or contains ionizable-ambiguous
+    /// residues (`B`, `Z`, `X`, `O`; `INV-W2-BUFFER-FAIL-CLOSED-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expressed_charge_ph74: Option<f32>,
     /// Reduced (all-free-thiol, `0` disulfides) molar extinction coefficient at 280 nm (M^-1 cm^-1)
     /// of the expressed polypeptide.
     pub expressed_a280_molar: u32,
@@ -424,11 +430,17 @@ pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mature_mw_da: Option<f32>,
     /// Reduced mature isoelectric point (Bjellqvist pKa, all-free-thiol sequence physics),
-    /// matching `buffer_audit.active_pi` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
-    pub mature_pi: f32,
+    /// matching `buffer_audit.active_pi` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`). Strictly
+    /// `None` when the mature sequence is empty or contains ionizable-ambiguous residues
+    /// (`B`, `Z`, `X`, `O`; `INV-W2-BUFFER-FAIL-CLOSED-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_pi: Option<f32>,
     /// Reduced mature net charge at pH 7.4 (all-free-thiol sequence physics), matching
-    /// `buffer_audit.net_charge_ph74` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
-    pub mature_charge_ph74: f32,
+    /// `buffer_audit.net_charge_ph74` exactly (`INV-W15A-REDUCED-TIER1-PHYSICS-1`). Strictly
+    /// `None` when the mature sequence is empty or contains ionizable-ambiguous residues
+    /// (`B`, `Z`, `X`, `O`; `INV-W2-BUFFER-FAIL-CLOSED-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_charge_ph74: Option<f32>,
     /// Reduced (all-free-thiol) Pace et al. (1995) molar extinction coefficient at 280 nm
     /// (M^-1 cm^-1) for the mature polypeptide (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
     pub mature_a280_molar: u32,
@@ -1211,8 +1223,8 @@ fn resolve_cleavage_and_core_bounds(
 struct SliceBiophysSnapshot {
     len: u16,
     mw_da: Option<f32>,
-    pi: f32,
-    charge_ph74: f32,
+    pi: Option<f32>,
+    charge_ph74: Option<f32>,
     a280_molar: u32,
 }
 
@@ -1224,11 +1236,20 @@ fn evaluate_slice_biophys_snapshot(slice: &[crate::types::Residue]) -> SliceBiop
     let comp = AaComposition::from_residues(slice);
     let mw_da = (comp.non_canonical == 0 && comp.total_len() > 0)
         .then(|| round_2dp(comp.molecular_weight_da_f64() as f32));
+    let ionizable_valid = !slice.is_empty() && !has_ionizable_ambiguous_residue(slice);
+    let (pi, charge_ph74) = if ionizable_valid {
+        (
+            Some(round_2dp(comp.isoelectric_point())),
+            Some(round_2dp(comp.net_charge_at_ph_f64(7.40) as f32)),
+        )
+    } else {
+        (None, None)
+    };
     SliceBiophysSnapshot {
         len: slice.len() as u16,
         mw_da,
-        pi: round_2dp(comp.isoelectric_point()),
-        charge_ph74: round_2dp(comp.net_charge_at_ph_f64(7.40) as f32),
+        pi,
+        charge_ph74,
         a280_molar: comp.extinction_coeff_280_reduced(),
     }
 }

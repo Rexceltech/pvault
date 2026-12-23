@@ -217,6 +217,12 @@ impl DiagnosticSink {
     }
 
     #[inline]
+    pub(in crate::diagnostics) fn emit_skipped_dto(&mut self, skipped: SkippedCheckDto) {
+        self.emissions
+            .push(CheckEmission(CheckEmissionInner::Skipped(skipped)));
+    }
+
+    #[inline]
     pub(in crate::diagnostics) fn emit_skipped_scoped(
         &mut self,
         chain_id: Option<u32>,

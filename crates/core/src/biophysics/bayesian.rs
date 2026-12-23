@@ -1933,62 +1933,6 @@ pub fn project_tm_helix_diagnostic_evidence(
     }
 }
 
-/// Projects an active-band N-terminal SP-Cys cleavage probability (`0.0 < p_cleaved < 0.50`) onto
-/// the flagged `ODD_CYSTEINE_COUNT_SECRETED` event (`P(retained) = 1 - p_cleaved > 0.50`).
-#[must_use]
-pub fn project_sp_cys_retained_diagnostic_evidence(
-    sp_post: &NTermSpVsTm1Posterior,
-    p_cleaved: f32,
-    cys_pos1: u16,
-) -> CalibratedDiagnosticEvidence {
-    let is_pvtopo = sp_post.is_pvtopo04();
-    if !p_cleaved.is_finite()
-        || p_cleaved <= 0.0
-        || p_cleaved >= CHOW_LOW_COST_INFO_POSITIVE_MIN
-        || !sp_post.sp_bg_log_odds.is_finite()
-        || (!is_pvtopo && !sp_post.tm1_bg_log_odds.is_finite())
-    {
-        return CalibratedDiagnosticEvidence::default();
-    }
-    let total_retained_logit = -logit_bernoulli_f64(f64::from(p_cleaved));
-    let (leader_source, leader_detail, sp_vs_non_sp) = if is_pvtopo {
-        (
-            PVTOPO04_EVIDENCE_SOURCE,
-            "Leader non-cleavage odds vs. PVTOPO04 CRF",
-            f64::from(sp_post.sp_bg_log_odds),
-        )
-    } else {
-        let policy = model_calibration_policy(BayesianModelFamily::SpVsTm1);
-        let inv_t = if policy.is_calibratable() {
-            1.0 / policy.temperature
-        } else {
-            1.0
-        };
-        let sp_cal_margin = f64::from(sp_post.sp_bg_log_odds) * inv_t
-            - log_sum_exp2_f64(f64::from(sp_post.tm1_bg_log_odds) * inv_t, 0.0);
-        (
-            "sp_vs_tm1_leader",
-            "Leader non-cleavage odds vs. SignalP-HMM/TM1",
-            sp_cal_margin,
-        )
-    };
-    let leader_term = -sp_vs_non_sp;
-    let cdf_term = total_retained_logit - leader_term;
-    let raw_terms = [
-        (leader_source, leader_term, leader_detail.to_owned()),
-        (
-            "sp_cleavage_cdf",
-            cdf_term,
-            format!("Cys{cys_pos1} retention odds relative to SPase-I cleavage CDF"),
-        ),
-    ];
-    build_calibrated_diagnostic_evidence(
-        BayesianModelFamily::PosteriorGatedSpCys,
-        &raw_terms,
-        false,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,25 +2573,6 @@ mod tests {
         let tm_3d_ev = project_tm_helix_diagnostic_evidence(&tm_3d);
         assert!(tm_3d_ev.posterior_probability.is_none());
         assert!((1..=MAX_DIAGNOSTIC_EVIDENCE_TERMS).contains(&tm_3d_ev.evidence_terms.len()));
-
-        let sp_cys = project_sp_cys_retained_diagnostic_evidence(&sp_post, 0.25, 19);
-        let p_ret = sp_cys.posterior_probability.expect("SP-Cys exposed");
-        assert!(
-            (p_ret - 0.75).abs() <= 1e-3,
-            "Expected P(retained)=0.75, got {p_ret}"
-        );
-        assert_eq!(sp_cys.evidence_terms.len(), 2);
-
-        assert!(
-            project_sp_cys_retained_diagnostic_evidence(&sp_post, 0.0, 19)
-                .posterior_probability
-                .is_none()
-        );
-        assert!(
-            project_sp_cys_retained_diagnostic_evidence(&sp_post, 0.55, 19)
-                .posterior_probability
-                .is_none()
-        );
     }
 
     #[test]
@@ -2851,20 +2776,6 @@ mod tests {
             wire_pv.evidence_terms[0]
                 .detail
                 .contains(PVTOPO04_DISPLAY_LABEL)
-        );
-
-        let sp_cys_pv = project_sp_cys_retained_diagnostic_evidence(&pv_post, 0.25, 19);
-        assert_eq!(sp_cys_pv.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
-        assert!(
-            sp_cys_pv.evidence_terms[0]
-                .detail
-                .contains(PVTOPO04_DISPLAY_LABEL)
-        );
-        let expected_leader = -logit_bernoulli_f64(0.95);
-        assert!(
-            (f64::from(sp_cys_pv.evidence_terms[0].delta_log_odds) - expected_leader).abs() <= 1e-2,
-            "Expected leader_term ≈ {expected_leader:.3}, got {}",
-            sp_cys_pv.evidence_terms[0].delta_log_odds
         );
 
         // 4. NaN fail-closed

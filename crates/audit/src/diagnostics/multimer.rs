@@ -586,10 +586,10 @@ pub(crate) fn emit_complex_membrane_intent_diagnostics(
     }
 }
 
-/// Unified `0..chain_summaries.len()` inputs for deferred multimer isoelectric crash,
-/// complex co-lysis buffer band-exclusion, and Stage-4 odd-Cys deferral resolution
-/// (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-SEAM-5`, `INV-W1-REDOX-SSOT-1`,
-/// `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`).
+/// Unified `0..chain_summaries.len()` inputs for deferred multimer isoelectric crash and
+/// complex co-lysis buffer band-exclusion (`INV-AUDIT-WRITEONLY-SINK-1`, `INV-SEAM-5`,
+/// `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`,
+/// `INV-W2-BUFFER-FAIL-CLOSED-4`).
 pub(crate) struct ComplexBufferEvalInput<'a> {
     pub(crate) chain_summaries: &'a [crate::ChainEvaluatedSummary],
     pub(crate) valid_indices: &'a [usize],
@@ -598,19 +598,34 @@ pub(crate) struct ComplexBufferEvalInput<'a> {
     pub(crate) expressed_identity_classes:
         &'a crate::sibling_assembly::SequenceEquivalencePartition,
     pub(crate) covalent_disulfide_edges: &'a [(usize, usize)],
-    pub(crate) shared_pdb_assemblies: &'a [SharedPdbAssemblyDto],
     pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
 }
 
-/// Single-authority Stage-4 multimer buffer & covalent-component outcome (`INV-W8-9`).
+/// Single-authority Stage-4 multimer buffer & covalent-component outcome (`INV-W8-9`,
+/// `INV-W2-BUFFER-FAIL-CLOSED-4`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ComplexBufferEvalOutcome {
     pub(crate) complex_buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
     pub(crate) covalent_complex_components: Vec<CovalentComplexBufferComponentDto>,
-    /// Canonical `rep_idx` indices belonging to a multi-chain covalent component that is safe at
-    /// pH 7.4 (`!comp_audit.in_precipitation_zone`), so per-chain `in_precipitation_zone` is
-    /// cleared without overwriting per-chain `active_pi` or `net_charge_ph74`.
-    pub(crate) safe_covalent_member_rep_indices: Vec<usize>,
+    /// Canonical `rep_idx` indices belonging to either (a) a safe multi-chain covalent component
+    /// (`!comp_audit.in_precipitation_zone`) or (b) an abstained multi-chain covalent component
+    /// containing an ionizable-ambiguous partner (`B/Z/X/O`), so per-chain `in_precipitation_zone`
+    /// is cleared without overwriting factual monomer `active_pi` or `net_charge_ph74`.
+    pub(crate) clear_precipitation_flag_rep_indices: Vec<usize>,
+}
+
+/// Closed buffer evaluation state of one connected component across `active_classes`
+/// (`INV-W8-9`, `INV-W2-BUFFER-FAIL-CLOSED-4`).
+enum ComponentBufferState {
+    Evaluated {
+        buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
+        is_covalent_multichain: bool,
+    },
+    AbstainedCovalent {
+        ambiguous_chain_ids: Vec<u32>,
+        ambiguous_mask: pvault_core::biophysics::IonizableAmbiguousMask,
+    },
+    SkippedSingle,
 }
 
 /// Internal SSOT representation of one connected component across `active_classes` (`INV-W8-9`).
@@ -618,10 +633,7 @@ struct CovalentComplexComponent {
     member_chain_ids: Vec<u32>,
     rep_chain_id: u32,
     class_indices: Vec<usize>,
-    reduced_copy_weights: Vec<u32>,
-    component_gcd: u32,
-    buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
-    is_covalent_multichain: bool,
+    buffer_state: ComponentBufferState,
 }
 
 struct ActiveExpressedClass {
@@ -668,9 +680,7 @@ fn partition_active_covalent_components(
     let n = spec.chain_summaries.len();
     let mut is_valid_active = vec![false; n];
     for &idx in spec.valid_indices {
-        if let Some(s) = spec.chain_summaries.get(idx)
-            && !s.buffer_audit.is_empty_slice()
-        {
+        if idx < n {
             is_valid_active[idx] = true;
         }
     }
@@ -793,228 +803,84 @@ fn build_covalent_complex_component(
         .first()
         .copied()
         .unwrap_or(active_classes[comp_es[0]].rep_chain_id);
-    let (buffer_audit, is_covalent_multichain) = if comp_es.len() >= 2 {
-        let inputs: Vec<pvault_core::biophysics::CovalentChainChargeInput> = comp_es
-            .iter()
-            .zip(reduced_copy_weights.iter().copied())
-            .filter_map(|(&e, w)| {
-                summaries[active_classes[e].rep_idx]
-                    .covalent_charge_input
-                    .map(|ci| ci.with_copy_weight(w))
-            })
-            .collect();
+    let buffer_state = if comp_es.len() >= 2 {
+        let mut inputs: Vec<pvault_core::biophysics::CovalentChainChargeInput> =
+            Vec::with_capacity(comp_es.len());
+        let mut ambiguous_chain_ids: Vec<u32> = Vec::new();
+        let mut ambiguous_mask = pvault_core::biophysics::IonizableAmbiguousMask::EMPTY;
+        for (&e, w) in comp_es.iter().zip(reduced_copy_weights.iter().copied()) {
+            let s = &summaries[active_classes[e].rep_idx];
+            if let (Some(ci), Some(buf)) = (s.covalent_charge_input, s.buffer_audit)
+                && !buf.is_empty_slice()
+            {
+                inputs.push(ci.with_copy_weight(w));
+            } else {
+                extend_unique_sorted_chain_ids(
+                    &mut ambiguous_chain_ids,
+                    &active_classes[e].member_chain_ids,
+                );
+                ambiguous_mask = ambiguous_mask.union(s.buffer_ionizable_ambiguous);
+            }
+        }
         if inputs.len() == comp_es.len() {
-            (
-                pvault_core::biophysics::evaluate_covalent_complex_buffer_audit(&inputs),
-                true,
-            )
+            ComponentBufferState::Evaluated {
+                buffer_audit: pvault_core::biophysics::evaluate_covalent_complex_buffer_audit(
+                    &inputs,
+                ),
+                is_covalent_multichain: true,
+            }
         } else {
-            let rep_idx = active_classes[comp_es[0]].rep_idx;
-            (summaries[rep_idx].buffer_audit, false)
+            ComponentBufferState::AbstainedCovalent {
+                ambiguous_chain_ids,
+                ambiguous_mask,
+            }
         }
     } else {
         let rep_idx = active_classes[comp_es[0]].rep_idx;
-        (summaries[rep_idx].buffer_audit, false)
+        match summaries[rep_idx].buffer_audit {
+            Some(buf) if !buf.is_empty_slice() => ComponentBufferState::Evaluated {
+                buffer_audit: buf,
+                is_covalent_multichain: false,
+            },
+            _ => ComponentBufferState::SkippedSingle,
+        }
     };
     CovalentComplexComponent {
         member_chain_ids,
         rep_chain_id,
         class_indices: comp_es.to_vec(),
-        reduced_copy_weights,
-        component_gcd,
-        buffer_audit,
-        is_covalent_multichain,
+        buffer_state,
     }
 }
 
-/// Minimum 1D identity (`>= 80%` on BOTH subunit mappings) required for Phase 2 cross-component
-/// `shared_pdb_assemblies` balancing of deferred `unmodeled_cys == 1` odd-Cys observations
-/// (`INV-W8-9`).
-const ODD_CYS_SHARED_ASSEMBLY_MIN_PCT_ID: u8 = 80;
-
-fn assemblies_link_deferred_to_partner_component(
-    shared_pdb_assemblies: &[SharedPdbAssemblyDto],
-    deferred_member_ids: &[u32],
-    partner_non_deferred_ids: &[u32],
-) -> bool {
-    shared_pdb_assemblies.iter().any(|asm| {
-        let has_deferred = asm.subunit_mappings.iter().any(|m| {
-            m.pct_id_1d >= ODD_CYS_SHARED_ASSEMBLY_MIN_PCT_ID
-                && deferred_member_ids.binary_search(&m.query_chain_id).is_ok()
-        });
-        let has_partner = asm.subunit_mappings.iter().any(|m| {
-            m.pct_id_1d >= ODD_CYS_SHARED_ASSEMBLY_MIN_PCT_ID
-                && partner_non_deferred_ids
-                    .binary_search(&m.query_chain_id)
-                    .is_ok()
-        });
-        has_deferred && has_partner
-    })
-}
-
-/// Resolves deferred `unmodeled_cys == 1` multimer `ODD_CYSTEINE_COUNT_SECRETED` observations
-/// using strict two-phase, permutation-invariant, 2-adic `gcd`-reduced parity conservation
-#[derive(Default)]
-struct CompOddCysState {
-    residual_capacity: u8,
-    has_explicit_odd_interchain: bool,
-    partner_non_deferred_ids: Vec<u32>,
-}
-
-fn try_suppress_cross_component_odd_cys(
-    spec: &ComplexBufferEvalInput<'_>,
-    active_classes: &[ActiveExpressedClass],
-    components: &[CovalentComplexComponent],
-    comp_states: &mut [CompOddCysState],
-    e_id: usize,
-    comp_idx: usize,
-) -> bool {
-    let s = &spec.chain_summaries[active_classes[e_id].rep_idx];
-    if s.mature_non_metal_non_lipobox_cys_count.is_multiple_of(2) {
-        return false;
-    }
-    let d_count = active_classes[e_id].valid_count;
-    for (p_comp_idx, p_comp) in components.iter().enumerate() {
-        let p_state = &comp_states[p_comp_idx];
-        if p_comp_idx == comp_idx
-            || p_state.residual_capacity == 0
-            || !p_state.has_explicit_odd_interchain
-        {
-            continue;
-        }
-        let g = gcd_u32(d_count, p_comp.component_gcd);
-        let equal_two_adic_stoich = (d_count / g) % 2 == 1 && (p_comp.component_gcd / g) % 2 == 1;
-        if equal_two_adic_stoich
-            && assemblies_link_deferred_to_partner_component(
-                spec.shared_pdb_assemblies,
-                &active_classes[e_id].member_chain_ids,
-                &p_state.partner_non_deferred_ids,
-            )
-        {
-            comp_states[p_comp_idx].residual_capacity -= 1;
-            return true;
-        }
-    }
-    false
-}
-
-/// (`INV-W8-9`, `INV-AUDIT-WRITEONLY-SINK-1`).
-fn resolve_deferred_multimer_odd_cys_secreted(
-    spec: &ComplexBufferEvalInput<'_>,
-    active_classes: &[ActiveExpressedClass],
-    components: &[CovalentComplexComponent],
+fn emit_abstained_covalent_buffer_skipped(
+    member_chain_ids: &[u32],
+    ambiguous_chain_ids: &[u32],
+    ambiguous_mask: pvault_core::biophysics::IonizableAmbiguousMask,
     raw_sink: &mut DiagnosticSink,
 ) {
-    if spec.intent != pvault_core::biophysics::ConstructCompartmentIntent::Secreted {
-        return;
-    }
-    let summaries = spec.chain_summaries;
-    let mut comp_states: Vec<CompOddCysState> = (0..components.len())
-        .map(|_| CompOddCysState::default())
-        .collect();
-    let mut deferred: Vec<(usize, usize, u32)> = Vec::new();
-    let mut seen_rep_indices: Vec<usize> = Vec::new();
-
-    for (comp_idx, comp) in components.iter().enumerate() {
-        let mut has_non_deferred_odd_interchain = false;
-        let mut non_deferred_reduced_cys_sum = 0usize;
-        for (&e_id, &reduced_w) in comp
-            .class_indices
-            .iter()
-            .zip(comp.reduced_copy_weights.iter())
-        {
-            let rep_idx = active_classes[e_id].rep_idx;
-            seen_rep_indices.push(rep_idx);
-            let s = &summaries[rep_idx];
-            if s.pending_unmodeled_odd_cys_secreted.is_some() {
-                deferred.push((e_id, comp_idx, reduced_w));
-            } else {
-                extend_unique_sorted_chain_ids(
-                    &mut comp_states[comp_idx].partner_non_deferred_ids,
-                    &active_classes[e_id].member_chain_ids,
-                );
-                let inter_weighted = usize::from(s.interchain_disulfide_cys_count)
-                    .saturating_mul(reduced_w as usize);
-                if inter_weighted % 2 == 1 {
-                    has_non_deferred_odd_interchain = true;
-                }
-                non_deferred_reduced_cys_sum = non_deferred_reduced_cys_sum.saturating_add(
-                    usize::from(s.mature_non_metal_non_lipobox_cys_count)
-                        .saturating_mul(reduced_w as usize),
-                );
-            }
-        }
-        comp_states[comp_idx].has_explicit_odd_interchain = has_non_deferred_odd_interchain;
-        // Phase 1 component-local balancing accepts EITHER an explicit verified covalent edge
-        // (`comp.is_covalent_multichain`, e.g., Trastuzumab HC+LC where the HC-LC interchain Cys
-        // sits in an unmodeled CH1/hinge tail) OR explicit per-chain `interchain_disulfide_cys_count`.
-        // Phase 2 cross-component balancing strictly requires `has_explicit_odd_interchain`.
-        if (comp.is_covalent_multichain || has_non_deferred_odd_interchain)
-            && non_deferred_reduced_cys_sum % 2 == 1
-        {
-            comp_states[comp_idx].residual_capacity = 1;
-        }
-    }
-
-    // Sort deferred canonical classes in strict ascending canonical `chain_id` order.
-    deferred.sort_by_key(|&(e_id, _, _)| active_classes[e_id].rep_chain_id);
-    let mut suppressed = vec![false; deferred.len()];
-
-    // Phase 1: Verified covalent component-local balancing (order-invariant priority).
-    for (d_idx, &(e_id, comp_idx, reduced_w)) in deferred.iter().enumerate() {
-        if !components[comp_idx].is_covalent_multichain
-            || comp_states[comp_idx].residual_capacity == 0
-        {
-            continue;
-        }
-        let s = &summaries[active_classes[e_id].rep_idx];
-        let weighted_cys = usize::from(s.mature_non_metal_non_lipobox_cys_count)
-            .saturating_mul(reduced_w as usize);
-        if weighted_cys % 2 == 1 {
-            comp_states[comp_idx].residual_capacity -= 1;
-            suppressed[d_idx] = true;
-        }
-    }
-
-    // Phase 2: Cross-component `>= 80%`-ID `shared_pdb_assemblies` balancing (1-to-1 conservation
-    // and equal 2-adic copy valuation).
-    for (d_idx, &(e_id, comp_idx, _)) in deferred.iter().enumerate() {
-        if !suppressed[d_idx]
-            && try_suppress_cross_component_odd_cys(
-                spec,
-                active_classes,
-                components,
-                &mut comp_states,
-                e_id,
-                comp_idx,
-            )
-        {
-            suppressed[d_idx] = true;
-        }
-    }
-
-    for (d_idx, &(e_id, _, _)) in deferred.iter().enumerate() {
-        if !suppressed[d_idx]
-            && let Some(pending) = summaries[active_classes[e_id].rep_idx]
-                .pending_unmodeled_odd_cys_secreted
-                .as_ref()
-        {
-            raw_sink.emit_observation(pending.observation.clone());
-        }
-    }
-
-    // Fail-safe: emit any deferred observation on a unique canonical summary not present in
-    // `active_classes` (e.g., degenerate empty buffer slice).
-    seen_rep_indices.sort_unstable();
-    seen_rep_indices.dedup();
-    for (idx, raw_s) in summaries.iter().enumerate() {
-        if let crate::EvaluatedChainRef::Unique(s) = raw_s.as_evaluated_ref()
-            && seen_rep_indices.binary_search(&idx).is_err()
-            && let Some(pending) = s.pending_unmodeled_odd_cys_secreted.as_ref()
-        {
-            raw_sink.emit_observation(pending.observation.clone());
-        }
-    }
+    let comp_label = super::format_offending_chain_ids(member_chain_ids);
+    let amb_label = super::format_offending_chain_ids(ambiguous_chain_ids);
+    let sym_clause = if ambiguous_mask.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ionizable-ambiguous residue(s) ({})",
+            ambiguous_mask.format_symbols()
+        )
+    };
+    let partner_clause = if amb_label.is_empty() {
+        String::new()
+    } else {
+        format!(" on {amb_label}")
+    };
+    raw_sink.emit_skipped_dto(crate::dto::SkippedCheckDto::for_chains(
+        member_chain_ids.to_vec(),
+        AuditSkippedCode::BufferCheckSkipped,
+        format!(
+            "Covalent disulfide-linked complex ({comp_label}) contains{sym_clause}{partner_clause} with undefined Bjellqvist pKa; covalent complex theoretical pI and co-lysis buffer solubility checks skipped."
+        ),
+    ));
 }
 
 fn emit_colysis_band_conflict_for_components(
@@ -1073,15 +939,14 @@ fn emit_colysis_band_conflict_for_components(
 }
 
 /// Emits deferred multimer `ISOELECTRIC_CRASH_PH74` (after oxidizing-intent covalent
-/// disulfide-linked connected-component partitioning), complex-level `COMPLEX_BUFFER_PH_MISMATCH`,
-/// and two-phase permutation-invariant Stage-4 odd-Cys deferral resolution (`INV-7`, `INV-SEAM-5`,
-/// `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`, bit-identical to
-/// `web/src/views/multimer/ph_window.ts`).
+/// disulfide-linked connected-component partitioning) and complex-level `COMPLEX_BUFFER_PH_MISMATCH`
+/// (`INV-7`, `INV-SEAM-5`, `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`,
+/// `INV-W2-BUFFER-FAIL-CLOSED-4`, bit-identical to `web/src/views/multimer/ph_window.ts`).
 ///
 /// Returns [`ComplexBufferEvalOutcome`] carrying top-level `complex_buffer_audit`, all disjoint
-/// `covalent_complex_components`, and `safe_covalent_member_rep_indices` so per-chain
-/// `ChainViabilityDto::buffer_audit` retains its own chain pI / charge
-/// while clearing `in_precipitation_zone = false` when governed by a safe covalent complex.
+/// `covalent_complex_components`, and `clear_precipitation_flag_rep_indices` so per-chain
+/// `ChainViabilityDto::buffer_audit` retains its own chain pI / charge while clearing
+/// `in_precipitation_zone = false` when governed by a safe or abstained covalent complex.
 pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     spec: &ComplexBufferEvalInput<'_>,
     raw_sink: &mut DiagnosticSink,
@@ -1093,7 +958,6 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     }
     let (active_classes, raw_components) = partition_active_covalent_components(spec);
     if raw_components.is_empty() {
-        resolve_deferred_multimer_odd_cys_secreted(spec, &active_classes, &[], raw_sink);
         return ComplexBufferEvalOutcome::default();
     }
 
@@ -1110,54 +974,85 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
     let mut outcome = ComplexBufferEvalOutcome::default();
 
     for comp in &components {
-        if comp.is_covalent_multichain {
-            if outcome.complex_buffer_audit.is_none() {
-                outcome.complex_buffer_audit = Some(comp.buffer_audit);
-            }
-            outcome
-                .covalent_complex_components
-                .push(CovalentComplexBufferComponentDto {
-                    member_chain_ids: comp.member_chain_ids.clone(),
-                    buffer_audit: comp.buffer_audit,
-                });
-            if !comp.buffer_audit.in_precipitation_zone {
-                for &e in &comp.class_indices {
-                    outcome
-                        .safe_covalent_member_rep_indices
-                        .push(active_classes[e].rep_idx);
+        match &comp.buffer_state {
+            ComponentBufferState::Evaluated {
+                buffer_audit,
+                is_covalent_multichain: true,
+            } => {
+                if outcome.complex_buffer_audit.is_none() {
+                    outcome.complex_buffer_audit = Some(*buffer_audit);
                 }
-            }
-            if comp.buffer_audit.crashes_1d_at_ph74() {
-                raw_sink.emit_observation(
-                    AuditObservationDto::for_complex(
-                        AuditObservationCode::IsoelectricCrashPh74,
-                        format!(
-                            "Calculated covalent disulfide-linked complex isoelectric point (pI {:.2}, {} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
-                            comp.buffer_audit.active_pi,
-                            comp.class_indices.len(),
-                            comp.buffer_audit.net_charge_ph74,
-                        ),
-                    )
-                    .with_chain_ids(comp.member_chain_ids.clone()),
+                outcome
+                    .covalent_complex_components
+                    .push(CovalentComplexBufferComponentDto {
+                        member_chain_ids: comp.member_chain_ids.clone(),
+                        buffer_audit: *buffer_audit,
+                    });
+                if !buffer_audit.in_precipitation_zone {
+                    for &e in &comp.class_indices {
+                        outcome
+                            .clear_precipitation_flag_rep_indices
+                            .push(active_classes[e].rep_idx);
+                    }
+                }
+                if buffer_audit.crashes_1d_at_ph74() {
+                    raw_sink.emit_observation(
+                        AuditObservationDto::for_complex(
+                            AuditObservationCode::IsoelectricCrashPh74,
+                            format!(
+                                "Calculated covalent disulfide-linked complex isoelectric point (pI {:.2}, {} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+                                buffer_audit.active_pi,
+                                comp.class_indices.len(),
+                                buffer_audit.net_charge_ph74,
+                            ),
+                        )
+                        .with_chain_ids(comp.member_chain_ids.clone()),
+                    );
+                }
+                rep_to_members.insert(comp.rep_chain_id, comp.member_chain_ids.clone());
+                subunits.push(
+                    pvault_core::biophysics::ComplexSubunitPiInput::from_buffer_audit(
+                        comp.rep_chain_id,
+                        *buffer_audit,
+                    ),
                 );
             }
-            rep_to_members.insert(comp.rep_chain_id, comp.member_chain_ids.clone());
-        } else {
-            super::one_d_and_topology::append_isoelectric_crash_diagnostic_for_audit(
-                comp.rep_chain_id,
-                &comp.buffer_audit,
-                raw_sink,
-            );
+            ComponentBufferState::Evaluated {
+                buffer_audit,
+                is_covalent_multichain: false,
+            } => {
+                super::one_d_and_topology::append_isoelectric_crash_diagnostic_for_audit(
+                    comp.rep_chain_id,
+                    buffer_audit,
+                    raw_sink,
+                );
+                subunits.push(
+                    pvault_core::biophysics::ComplexSubunitPiInput::from_buffer_audit(
+                        comp.rep_chain_id,
+                        *buffer_audit,
+                    ),
+                );
+            }
+            ComponentBufferState::AbstainedCovalent {
+                ambiguous_chain_ids,
+                ambiguous_mask,
+            } => {
+                for &e in &comp.class_indices {
+                    outcome
+                        .clear_precipitation_flag_rep_indices
+                        .push(active_classes[e].rep_idx);
+                }
+                emit_abstained_covalent_buffer_skipped(
+                    &comp.member_chain_ids,
+                    ambiguous_chain_ids,
+                    *ambiguous_mask,
+                    raw_sink,
+                );
+            }
+            ComponentBufferState::SkippedSingle => {}
         }
-        subunits.push(
-            pvault_core::biophysics::ComplexSubunitPiInput::from_buffer_audit(
-                comp.rep_chain_id,
-                comp.buffer_audit,
-            ),
-        );
     }
 
     emit_colysis_band_conflict_for_components(&subunits, &rep_to_members, raw_sink);
-    resolve_deferred_multimer_odd_cys_secreted(spec, &active_classes, &components, raw_sink);
     outcome
 }

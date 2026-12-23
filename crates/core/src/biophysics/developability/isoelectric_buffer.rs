@@ -43,6 +43,93 @@ pub const EXTREME_ISOELECTRIC_HALF_WIDTH_X100: i32 = 30;
 /// midpoint) for cytosolic heteromer co-lysis (`INV-W3B-COMPLEX-BUFFER-BANDS-2`).
 pub const MIN_COMPLEX_SAFE_WINDOW_WIDTH_X100: i32 = 20;
 
+/// Returns `true` iff `res` has an undefined Bjellqvist ionization / `pKa` state and must fail
+/// closed in `buffer_audit`, `cleavage_profile.{expressed,mature}_{pi,charge_ph74}`, and
+/// `CovalentChainChargeInput` (`INV-W2-BUFFER-FAIL-CLOSED-4`).
+///
+/// - Fails closed on: `B` (Asp/Asn), `Z` (Glu/Gln), `X` (unknown), and `O` (pyrrolysine).
+/// - Remains valid on: all 20 canonical amino acids, `U` (Selenocysteine, Huber & Criddle 1967
+///   `pKa = 5.20`), and `J` (Leu/Ile, strictly charge-neutral).
+#[inline]
+#[must_use]
+pub const fn is_ionizable_ambiguous_residue(res: Residue) -> bool {
+    matches!(res, Residue::B | Residue::Z | Residue::X | Residue::O)
+}
+
+/// Returns `true` iff `residues` contains any ionizable-ambiguous symbol (`B`, `Z`, `X`, or `O`)
+/// (`INV-W2-BUFFER-FAIL-CLOSED-4`).
+#[inline]
+#[must_use]
+pub fn has_ionizable_ambiguous_residue(residues: &[Residue]) -> bool {
+    residues.iter().copied().any(is_ionizable_ambiguous_residue)
+}
+
+/// Compact 1-byte bitmask recording which ionizable-ambiguous residues (`B`, `Z`, `X`, `O`) occur
+/// in a polypeptide slice (`size_of == 1`, zero heap allocation, permutation-invariant canonical
+/// symbol formatting, `INV-W2-BUFFER-FAIL-CLOSED-4`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IonizableAmbiguousMask(u8);
+
+const _: () = assert!(core::mem::size_of::<IonizableAmbiguousMask>() == 1);
+
+impl IonizableAmbiguousMask {
+    pub const EMPTY: Self = Self(0);
+    const BIT_B: u8 = 1 << 0;
+    const BIT_Z: u8 = 1 << 1;
+    const BIT_X: u8 = 1 << 2;
+    const BIT_O: u8 = 1 << 3;
+
+    /// Single-pass $O(L)$ zero-allocation scan recording all present `{B, Z, X, O}` symbols.
+    #[inline]
+    #[must_use]
+    pub fn from_residues(residues: &[Residue]) -> Self {
+        let mut bits = 0u8;
+        for &r in residues {
+            match r {
+                Residue::B => bits |= Self::BIT_B,
+                Residue::Z => bits |= Self::BIT_Z,
+                Residue::X => bits |= Self::BIT_X,
+                Residue::O => bits |= Self::BIT_O,
+                _ => {}
+            }
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Formats present symbols in canonical permutation-invariant order (`"B, Z, X, O"`).
+    #[must_use]
+    pub fn format_symbols(self) -> String {
+        let mut out = String::new();
+        for (bit, ch) in [
+            (Self::BIT_B, 'B'),
+            (Self::BIT_Z, 'Z'),
+            (Self::BIT_X, 'X'),
+            (Self::BIT_O, 'O'),
+        ] {
+            if self.0 & bit != 0 {
+                if !out.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push(ch);
+            }
+        }
+        out
+    }
+}
+
 /// Closed 1-byte niche classification of physiological `pH 7.40` Bjellqvist isoelectric proximity
 /// (`size_of::<BufferZoneVerdict>() == 1`, `size_of::<Option<BufferZoneVerdict>>() == 1`,
 /// `INV-W3B-BUFFER-SSOT-1`).
@@ -337,26 +424,22 @@ impl IsoelectricBufferAuditDto {
 /// Evaluates canonical pH 7.40 Bjellqvist isoelectric precipitation risk (`|740 - pi_x100| <= 50`),
 /// 17-knot unrounded `f64 -> f32` titration curves (`pH 5.50..=9.50`), and crash-checked
 /// non-chelating Good's alkanesulfonate escape buffers strictly in the reduced (all-free-thiol)
-/// sequence state (`INV-W3B-BUFFER-SSOT-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+/// sequence state (`INV-W3B-BUFFER-SSOT-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`,
+/// `INV-W2-BUFFER-FAIL-CLOSED-4`).
+///
+/// Fails closed (`None`) when `mature_residues` is empty or contains any ionizable-ambiguous
+/// symbol (`B`, `Z`, `X`, or `O`). Canonical 20-AA, `U` (Sec, `pKa = 5.20`), and charge-neutral
+/// `J` (Leu/Ile) sequences evaluate with `0 ULP` parity.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
 )]
-pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
-    if mature_residues.is_empty() {
-        return IsoelectricBufferAuditDto {
-            in_precipitation_zone: false,
-            active_pi: 7.0,
-            net_charge_ph74: 0.0,
-            charge_mes_ph60: 0.0,
-            charge_epps_ph85: 0.0,
-            recommended_acidic_buffer: None,
-            recommended_acidic_charge: None,
-            recommended_basic_buffer: None,
-            recommended_basic_charge: None,
-            charge_curve_ph55_95: Some([0.0; 17]),
-        };
+pub fn evaluate_isoelectric_buffer_audit(
+    mature_residues: &[Residue],
+) -> Option<IsoelectricBufferAuditDto> {
+    if mature_residues.is_empty() || has_ionizable_ambiguous_residue(mature_residues) {
+        return None;
     }
     let comp = AaComposition::from_residues(mature_residues);
     let pi = round_2dp(comp.isoelectric_point());
@@ -382,7 +465,23 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
         *knot = round_2dp(*knot);
     }
     dto.charge_curve_ph55_95 = Some(charge_curve_ph55_95);
-    dto
+    Some(dto)
+}
+
+#[inline]
+const fn empty_buffer_audit_placeholder() -> IsoelectricBufferAuditDto {
+    IsoelectricBufferAuditDto {
+        in_precipitation_zone: false,
+        active_pi: 7.0,
+        net_charge_ph74: 0.0,
+        charge_mes_ph60: 0.0,
+        charge_epps_ph85: 0.0,
+        recommended_acidic_buffer: None,
+        recommended_acidic_charge: None,
+        recommended_basic_buffer: None,
+        recommended_basic_charge: None,
+        charge_curve_ph55_95: Some([0.0; 17]),
+    }
 }
 
 /// Per-chain finalized mature ionizable residue counts and terminal chemistry for exact
@@ -407,10 +506,11 @@ pub struct CovalentChainChargeInput {
 
 impl CovalentChainChargeInput {
     /// Builds a unit-weight (`copy_weight = 1`) reduced charge input from a finalized mature
-    /// polypeptide slice (`None` when `mature_residues` is empty).
+    /// polypeptide slice (`None` when `mature_residues` is empty or contains ionizable-ambiguous
+    /// `B`, `Z`, `X`, or `O`, `INV-W2-BUFFER-FAIL-CLOSED-4`).
     #[must_use]
     pub fn from_mature_residues(mature_residues: &[Residue]) -> Option<Self> {
-        if mature_residues.is_empty() {
+        if mature_residues.is_empty() || has_ionizable_ambiguous_residue(mature_residues) {
             return None;
         }
         let comp = AaComposition::from_residues(mature_residues);
@@ -631,7 +731,7 @@ pub fn evaluate_covalent_complex_buffer_audit(
 ) -> IsoelectricBufferAuditDto {
     let agg = CovalentComplexIonizableCounts::from_chains(chains);
     if !agg.any_chain {
-        return evaluate_isoelectric_buffer_audit(&[]);
+        return empty_buffer_audit_placeholder();
     }
     let pi = round_2dp(agg.isoelectric_point());
     let mut charge_curve_ph55_95 = agg.compute_charge_curve_ph55_95();
@@ -1000,7 +1100,7 @@ mod buffer_zone_verdict_tests {
                 .iter()
                 .filter_map(|&b| Residue::from_ascii(b))
                 .collect();
-            let mut dto = evaluate_isoelectric_buffer_audit(&seq);
+            let mut dto = evaluate_isoelectric_buffer_audit(&seq).expect("canonical seq");
             assert!(!dto.is_empty_slice());
             let before_grid: Vec<bool> = (0..PH_GRID_POINTS)
                 .map(|m| dto.crashes_1d_at_grid(m))
@@ -1014,8 +1114,9 @@ mod buffer_zone_verdict_tests {
             assert_eq!(before_grid, after_grid);
         }
 
-        // 2. Empty slice (active_pi = 7.0) and Default stay empty and non-crashing before & after strip.
-        let mut empty_dto = evaluate_isoelectric_buffer_audit(&[]);
+        // 2. Empty slice fails closed to None; placeholder & Default stay empty and non-crashing before & after strip.
+        assert!(evaluate_isoelectric_buffer_audit(&[]).is_none());
+        let mut empty_dto = empty_buffer_audit_placeholder();
         assert!(empty_dto.is_empty_slice());
         assert!(!empty_dto.crashes_1d_at_ph74());
         assert!(!empty_dto.crashes_1d_at_grid(PH_GRID_IDX_MES_60));
@@ -1050,7 +1151,7 @@ mod buffer_zone_verdict_tests {
             .iter()
             .filter_map(|&b| Residue::from_ascii(b))
             .collect();
-        let reduced = evaluate_isoelectric_buffer_audit(&seq);
+        let reduced = evaluate_isoelectric_buffer_audit(&seq).expect("canonical cys seq");
         assert_eq!(reduced.in_precipitation_zone, reduced.crashes_1d_at_ph74());
         assert!(reduced.active_pi.is_finite());
         assert!(!reduced.is_empty_slice());
@@ -1193,8 +1294,7 @@ mod buffer_zone_verdict_tests {
         );
 
         // 6. < 2 non-empty subunits -> NotApplicable.
-        let empty =
-            ComplexSubunitPiInput::from_buffer_audit(2, evaluate_isoelectric_buffer_audit(&[]));
+        let empty = ComplexSubunitPiInput::from_buffer_audit(2, empty_buffer_audit_placeholder());
         assert_eq!(
             evaluate_complex_colysis_bands(&[sub(1, 7.40), empty]),
             ComplexColysisBandEvaluation::NotApplicable
@@ -1214,7 +1314,7 @@ mod buffer_zone_verdict_tests {
         let ins_a = parse("GIVEQCCTSICSLYQLENYCN");
 
         // 1. Single-chain bit-identity (`0.0 ULP`) with `evaluate_isoelectric_buffer_audit`.
-        let single_b_ref = evaluate_isoelectric_buffer_audit(&ins_b);
+        let single_b_ref = evaluate_isoelectric_buffer_audit(&ins_b).expect("B ref");
         let input_b = CovalentChainChargeInput::from_mature_residues(&ins_b).expect("B");
         let single_b_cov = evaluate_covalent_complex_buffer_audit(&[input_b]);
         assert_eq!(
@@ -1255,7 +1355,7 @@ mod buffer_zone_verdict_tests {
 
         // 3. Selenocysteine `U` (pKa = 5.20, Huber & Criddle 1967) parity + 3-chain 3! permutation invariance.
         let sec_chain = parse("MKKKUUUAAA");
-        let single_u_ref = evaluate_isoelectric_buffer_audit(&sec_chain);
+        let single_u_ref = evaluate_isoelectric_buffer_audit(&sec_chain).expect("U ref");
         let input_u = CovalentChainChargeInput::from_mature_residues(&sec_chain).expect("U");
         let single_u_cov = evaluate_covalent_complex_buffer_audit(&[input_u]);
         assert_eq!(single_u_cov, single_u_ref);
@@ -1278,5 +1378,59 @@ mod buffer_zone_verdict_tests {
             );
             assert_eq!(got, base);
         }
+    }
+
+    #[test]
+    fn rca10b_ionizable_ambiguous_bzxo_fail_closed_and_ju_canonical_exact() {
+        for r in Residue::ALL {
+            let expected = matches!(r, Residue::B | Residue::Z | Residue::X | Residue::O);
+            assert_eq!(is_ionizable_ambiguous_residue(r), expected, "residue {r:?}");
+        }
+
+        // B, Z, X, O fail closed in single-chain and covalent complex buffer audits.
+        for (sym, res) in [
+            ("B", Residue::B),
+            ("Z", Residue::Z),
+            ("X", Residue::X),
+            ("O", Residue::O),
+        ] {
+            let seq = [Residue::M, Residue::A, res, Residue::K, Residue::D];
+            assert!(has_ionizable_ambiguous_residue(&seq));
+            let mask = IonizableAmbiguousMask::from_residues(&seq);
+            assert!(!mask.is_empty());
+            assert_eq!(mask.format_symbols(), sym);
+            assert!(evaluate_isoelectric_buffer_audit(&seq).is_none());
+            assert!(CovalentChainChargeInput::from_mature_residues(&seq).is_none());
+        }
+
+        // Permutation-invariant symbol ordering on combined mask.
+        let mixed = [Residue::O, Residue::X, Residue::Z, Residue::B, Residue::O];
+        assert_eq!(
+            IonizableAmbiguousMask::from_residues(&mixed).format_symbols(),
+            "B, Z, X, O"
+        );
+
+        // J (Leu/Ile) is strictly charge-neutral (0 ULP identical to L/I) and U (Sec) stays valid.
+        let seq_l = [Residue::M, Residue::K, Residue::L, Residue::D, Residue::A];
+        let seq_j = [Residue::M, Residue::K, Residue::J, Residue::D, Residue::A];
+        let seq_u = [Residue::M, Residue::K, Residue::U, Residue::D, Residue::A];
+        assert!(!has_ionizable_ambiguous_residue(&seq_j));
+        assert!(!has_ionizable_ambiguous_residue(&seq_u));
+        assert!(IonizableAmbiguousMask::from_residues(&seq_j).is_empty());
+        assert!(IonizableAmbiguousMask::from_residues(&seq_u).is_empty());
+
+        let buf_l = evaluate_isoelectric_buffer_audit(&seq_l).expect("L");
+        let buf_j = evaluate_isoelectric_buffer_audit(&seq_j).expect("J");
+        let buf_u = evaluate_isoelectric_buffer_audit(&seq_u).expect("U");
+        assert_eq!(buf_j.active_pi.to_bits(), buf_l.active_pi.to_bits());
+        assert_eq!(
+            buf_j.net_charge_ph74.to_bits(),
+            buf_l.net_charge_ph74.to_bits()
+        );
+        assert_eq!(buf_j, buf_l);
+        assert!(CovalentChainChargeInput::from_mature_residues(&seq_j).is_some());
+        assert!(CovalentChainChargeInput::from_mature_residues(&seq_u).is_some());
+        assert!(buf_u.active_pi.is_finite());
+        assert_ne!(buf_u.active_pi.to_bits(), buf_l.active_pi.to_bits());
     }
 }

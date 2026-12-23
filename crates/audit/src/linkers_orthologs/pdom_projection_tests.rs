@@ -529,7 +529,6 @@ fn ig_pfam_multi_delimiter_tokenization_and_negative_controls() {
             "expected C1-set match: {c1_lbl}"
         );
         assert!(is_ig_pfam_family_name(c1_lbl));
-        assert!(crate::chain_eval::is_ig_c1_set_domain_label(c1_lbl));
     }
     for v_lbl in [
         "V-set (Immunoglobulin domain)",

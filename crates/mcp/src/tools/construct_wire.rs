@@ -29,7 +29,7 @@ use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::dna::DnaEditReason;
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchVariantStatus, ConstructFitnessSummary, MutationalEffectClass,
-    VepTopCompensatoryPairDto, VepTopStabilizingPickDto, WindowedDmsReport,
+    WindowedDmsReport,
 };
 use pvault_core::types::ConstructPos1;
 use serde::Serialize;
@@ -74,8 +74,9 @@ pub(crate) struct AuditSummaryCountsDto {
     pub(crate) skipped: usize,
 }
 
-/// Compact decomposed `PVVEP08` fitness & highlight rollup surfaced inside
-/// [`AuditChainSummaryDto`] (`RM-181`, `INV-5.1`; zero new MCP `tools/list` parameters).
+/// Compact decomposed `PVVEP08` factual fitness rollup surfaced inside
+/// [`AuditChainSummaryDto`] (`RM-181`, `INV-5.1`, `INV-W2-FITNESS-AUDIT-ONLY-3`; zero new MCP
+/// `tools/list` parameters).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct CompactChainFitnessSummaryDto {
     /// Additive (independent) fused `ΔE` in calibrated log-odds bits.
@@ -96,12 +97,6 @@ pub(crate) struct CompactChainFitnessSummaryDto {
     /// Decomposed `EvoTower` MSA evolutionary pillar $\Delta E$ in calibrated log-odds bits (`log2`; `None` if Evo absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) evo_delta_e: Option<f32>,
-    /// Bounded top stabilizing single-site mutations (`<= 3`, unlocked sites, calibrated bits).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_stabilizing: Vec<VepTopStabilizingPickDto>,
-    /// Bounded top compensatory pairwise `J_ij` pairs (`<= 2`, unlocked sites, calibrated bits).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) top_compensatory_pairs: Vec<VepTopCompensatoryPairDto>,
 }
 
 impl CompactChainFitnessSummaryDto {
@@ -114,8 +109,6 @@ impl CompactChainFitnessSummaryDto {
             total_delta_e: s.delta_e_total,
             struct3d_delta_e: s.struct3d_delta_e,
             evo_delta_e: s.evo_delta_e,
-            top_stabilizing: s.top_stabilizing.iter().take(3).cloned().collect(),
-            top_compensatory_pairs: s.top_compensatory_pairs.iter().take(2).cloned().collect(),
         }
     }
 }
@@ -707,16 +700,6 @@ fn build_compact_leaderboard_rows(
 }
 
 fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
-    for ch in summary.chains.iter_mut().rev() {
-        if let Some(ref mut vf) = ch.vep_fitness {
-            if vf.top_compensatory_pairs.pop().is_some() {
-                return true;
-            }
-            if vf.top_stabilizing.pop().is_some() {
-                return true;
-            }
-        }
-    }
     for ch in summary.chains.iter_mut().rev() {
         if ch.vep_fitness.take().is_some() {
             return true;
@@ -1817,6 +1800,7 @@ mod tests {
                 u32::try_from(singles.iter().filter(|m| m.composite_score > 0.0).count())
                     .unwrap_or(u32::MAX),
             ),
+            max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
             mutable_columns_count: 20,
             locked_columns_count: 0,
             locked_positions: Vec::new(),
@@ -1933,6 +1917,7 @@ mod tests {
             window_cols: 15,
             evaluated_single_mutants: spectrum.evaluated_single_mutants,
             beneficial_single_count: Some(spectrum.beneficial_single_count),
+            max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
             mutable_columns_count: 12,
             locked_columns_count: 3,
             locked_positions: vec![68, 71, 75],
@@ -2031,7 +2016,8 @@ mod tests {
             pvault_core::types::Residue::K,
             pvault_core::types::Residue::D,
             pvault_core::types::Residue::A,
-        ]);
+        ])
+        .expect("canonical buffer");
         assert!(buf.charge_curve_ph55_95.is_some());
         rep.complex_buffer_audit = Some(buf);
         rep.covalent_complex_components = vec![CovalentComplexBufferComponentDto {
@@ -2141,15 +2127,6 @@ mod tests {
             fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: vec![VepTopStabilizingPickDto {
-                mutation: "S100R".to_owned(),
-                delta_e_bits: 1.42,
-            }],
-            top_compensatory_pairs: vec![VepTopCompensatoryPairDto {
-                pair: "A45V:K112E".to_owned(),
-                epistatic_delta_e_bits: 0.75,
-                total_delta_e_bits: 1.10,
-            }],
         });
         let summary_val = build_executive_summary_under_budget(
             &rep,
@@ -2180,14 +2157,8 @@ mod tests {
         assert_eq!(vf["total_delta_e"], serde_json::json!(-0.8));
         assert_eq!(vf["struct3d_delta_e"], serde_json::json!(-0.6));
         assert_eq!(vf["evo_delta_e"], serde_json::json!(-0.9));
-        assert_eq!(
-            vf["top_stabilizing"][0]["mutation"],
-            serde_json::json!("S100R")
-        );
-        assert_eq!(
-            vf["top_compensatory_pairs"][0]["pair"],
-            serde_json::json!("A45V:K112E")
-        );
+        assert!(vf.get("top_stabilizing").is_none());
+        assert!(vf.get("top_compensatory_pairs").is_none());
     }
 
     #[test]

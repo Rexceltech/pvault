@@ -1180,17 +1180,6 @@ impl SidechainGuardState {
     pub(crate) const fn is_guarded(self) -> bool {
         matches!(self, Self::LowResGuarded { .. })
     }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn abstained_free_cys(self) -> u16 {
-        match self {
-            Self::AllTrusted => 0,
-            Self::LowResGuarded {
-                abstained_free_cys, ..
-            } => abstained_free_cys,
-        }
-    }
 }
 
 /// Compact stack-`Copy` summary of unbound AFDB `pLDDT` disorder when an experimental NMR /
@@ -1592,46 +1581,6 @@ impl ChainStructuralModel {
             }
         }
         None
-    }
-
-    /// Returns `true` iff 0-based construct residue `q0` maps onto a finite template atom that
-    /// passes its domain's [`DisorderOverlayPolicy`] predicted-pLDDT floor (so it entered
-    /// `audit_3d_cysteines` as a modeled cysteine rather than being masked into unmodeled spans;
-    /// `INV-W7-11`).
-    #[must_use]
-    pub(crate) fn is_construct_residue_audited_in_3d(&self, q0: usize) -> bool {
-        let Some((dom, local_q0)) = self.resolve_domain_at_construct0(q0) else {
-            return false;
-        };
-        let Some(atom_pos) = dom
-            .projection
-            .construct_to_atom
-            .get(local_q0)
-            .copied()
-            .flatten()
-        else {
-            return false;
-        };
-        let atom_idx = atom_pos.as_usize();
-        let Some(atom) = dom.template.atoms0.get(atom_idx) else {
-            return false;
-        };
-        if !atom.ca.iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        let min_plddt = match dom.modality.disorder_overlay_policy() {
-            DisorderOverlayPolicy::PredictedSelf { floor } => floor,
-            DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
-        };
-        dom.template
-            .quality_track()
-            .build_predicted_modeled_mask(
-                &dom.template.atoms0,
-                None,
-                dom.template.resolved_3d.ensemble.state0.gap_runs.as_slice(),
-                min_plddt,
-            )
-            .is_none_or(|mask| mask.get(atom_idx).copied().unwrap_or(true))
     }
 
     /// Computes [`ExpPdbCoverageAuthority`] for a single resolved template with `mapped` aligned

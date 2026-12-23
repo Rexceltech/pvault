@@ -149,7 +149,7 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
     );
 
     // 3. A8 #4: Partial 3D coverage upgrades `disulfides_and_surface_3d` to `Partial` + emits
-    //    `TemplateCaveatSkipped` while preserving surface/disulfide observations (`ODD_CYSTEINE_COUNT_SECRETED`).
+    //    `TemplateCaveatSkipped` while preserving surface/disulfide observations (`NATIVE_CYTOSOLIC_DISULFIDE`).
     let p53_res = parse_res(&"A".repeat(200));
     let mut ch_p53 = make_minimal_chain_dto(&p53_res);
     ch_p53.evidence_coverage.structure_3d = Structure3dCoverageTier::Partial;
@@ -164,8 +164,8 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
         .push(crate::AuditObservationDto::for_chain(
             0,
             vec![cspan(120, 120)],
-            AuditObservationCode::OddCysteineCountSecreted,
-            "1 unpaired mature cysteine".to_owned(),
+            AuditObservationCode::NativeCytosolicDisulfide,
+            "Native cytosolic disulfide observation".to_owned(),
         ));
     finalize_epistemic_ledger(
         &mut report,
@@ -194,7 +194,7 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
         report
             .observations
             .iter()
-            .any(|o| o.code == AuditObservationCode::OddCysteineCountSecreted),
+            .any(|o| o.code == AuditObservationCode::NativeCytosolicDisulfide),
         "A8 #4: Partial 3D ledger must preserve surface_and_disulfide observations"
     );
     assert!(

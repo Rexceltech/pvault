@@ -3,6 +3,7 @@
 //! Unit and Property Tests (`INV-W14B-PARENT-3D-ANCHOR-SSOT-1`..`INV-W14B-LEDGER-AND-SURFACE-PARITY-7`).
 
 use super::super::*;
+use super::TestDiagCode;
 use super::fixtures::{
     CANONICAL_CAH2_260, CANONICAL_EGFP, TestDiagFixtureSpec, TestVaultBuilder, assert_coherent,
     assert_has_code, assert_no_code, cspan, default_surface_audit, make_minimal_chain_dto,
@@ -937,7 +938,9 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
         "OmpA membrane no cytosolic conflict",
     );
 
-    // 3. Non-elevated `liability_motifs` emit consolidated `SEQUENCE_LIABILITY_MOTIF_DETECTED`.
+    // 3. RCA-4 (`INV-W2-LIABILITY-DATA-ONLY-2`): Non-elevated `liability_motifs` stay populated
+    //    on `chains[0].liability_motifs` as structured factual data without emitting any
+    //    `SEQUENCE_LIABILITY_MOTIF_DETECTED` observation, keeping WT `mutational_fitness == NoModeledFlags`.
     let mut liab_chain = make_minimal_chain_dto(&parse_res(&seq180));
     liab_chain.liability_motifs = vec![
         "@integrin_rgd (20..22)".to_owned(),
@@ -958,19 +961,20 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
     let mut liab_spec = TestDiagFixtureSpec::new(&liab_chain);
     liab_spec.liability_motifs = &structured_liabs;
     let liab_diags = liab_spec.emit();
-    let liab_obs = liab_diags
-        .iter()
-        .find(|d| d.code == AuditObservationCode::SequenceLiabilityMotifDetected)
-        .expect("non-elevated liability_motifs must emit SEQUENCE_LIABILITY_MOTIF_DETECTED");
     assert!(
-        liab_obs.message.contains("@integrin_rgd")
-            && liab_obs.message.contains("@hydrophobic_patch_6"),
-        "expected consolidated motif IDs in observation, got: {}",
-        liab_obs.message
+        liab_diags.iter().all(|d| !matches!(
+            d.code,
+            TestDiagCode::Observation(code)
+                if crate::audit_ledger::observation_ledger_modality(code)
+                    == crate::audit_ledger::AuditCheckModality::MutationalFitness
+        )),
+        "non-elevated WT liability_motifs must emit zero mutational_fitness observations: {liab_diags:?}"
     );
+    assert_eq!(liab_chain.liability_motifs.len(), 2);
 
-    // 4. `AuditObservationCode::ALL` cardinality locked at 46 (+LIGAND_CONTACT_DISRUPTED) and every code maps into ledger.
-    assert_eq!(AuditObservationCode::ALL.len(), 46);
+    // 4. `AuditObservationCode::ALL` cardinality locked at 44 (Wave 2 retired
+    //    `ODD_CYSTEINE_COUNT_SECRETED` and `SEQUENCE_LIABILITY_MOTIF_DETECTED`).
+    assert_eq!(AuditObservationCode::ALL.len(), 44);
     assert_eq!(
         crate::audit_ledger::observation_ledger_modality(
             AuditObservationCode::InternalWhitespaceStripped
@@ -982,12 +986,6 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
             AuditObservationCode::OuterMembraneBetaBarrelDetected
         ),
         crate::audit_ledger::AuditCheckModality::TopologyAndFold
-    );
-    assert_eq!(
-        crate::audit_ledger::observation_ledger_modality(
-            AuditObservationCode::SequenceLiabilityMotifDetected
-        ),
-        crate::audit_ledger::AuditCheckModality::MutationalFitness
     );
 }
 

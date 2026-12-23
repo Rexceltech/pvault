@@ -2385,10 +2385,6 @@ fn wave0_mature_cargo_view_cleavage_and_post_sp_slicing() {
         &cp_u,
     );
     assert!(empty_v.is_none());
-    assert_eq!(
-        crate::chain_eval::count_post_sp_mature_cysteines(empty_v, ResolvedSignalPeptide::Absent),
-        0
-    );
 }
 
 #[test]
@@ -2469,7 +2465,6 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
     });
     let d_sh = TestDiagFixtureSpec::new(&ch_clean)
         .vault_name(Some("uniref30_2601"))
-        .post_sp_cys(0)
         .clade(shallow)
         .fitness(sh_fit)
         .emit();
@@ -2477,7 +2472,6 @@ fn wave0_shallow_homolog_reconciliation_and_low_coverage_fitness() {
 
     let d_lc = TestDiagFixtureSpec::new(&ch_clean)
         .vault_name(Some("sprot2503"))
-        .post_sp_cys(0)
         .clade(CladeEvalOutcome::Audited {
             cluster_homologs: 40,
             neff: 25.0,
@@ -2526,13 +2520,12 @@ fn wave0_membrane_suppressed_cys_renders_surface_pass() {
     assert!(matches!(
         &surf_mem,
         SurfaceCysEval::Audited {
-            disulfide_pairs_total_count: 2,
+            structural_disulfide_pairs_count: 2,
             ..
         }
     ));
     let d_mem = TestDiagFixtureSpec::new(&ch_mem)
         .intent(ConstructCompartmentIntent::Membrane)
-        .post_sp_cys(8)
         .clade(CladeEvalOutcome::NoCluster)
         .surface_cys(surf_mem)
         .emit();
@@ -5156,7 +5149,8 @@ fn chainsaw_items_6_9_reduced_tier1_physics_and_multi_hit_motifs() {
     //    reduced across all intents (all Cys titratable).
     let lys_mature = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
     let lys_res = parse_res(lys_mature);
-    let buf_reduced = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&lys_res);
+    let buf_reduced =
+        pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&lys_res).expect("lysozyme");
     assert!(
         (buf_reduced.active_pi - 9.38).abs() < 0.20,
         "Reduced human lysozyme pI must match ~9.38, got {}",
@@ -5403,12 +5397,13 @@ fn make_req5_summary(
         oxidizing_3d_disulfides: None,
         cofactors: Vec::new(),
         buffer_audit,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::from_residues(
+            &residues,
+        ),
         covalent_charge_input,
         membrane_zero_tm_policy: crate::chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
         topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
-        mature_non_metal_non_lipobox_cys_count: dto.cys_count,
         interchain_disulfide_cys_count: 0,
-        pending_unmodeled_odd_cys_secreted: None,
         template_caveats: Vec::new(),
         cofactor_audit_state: crate::diagnostics::multimer::ChainCofactorAuditState::default(),
     }
@@ -5451,7 +5446,6 @@ fn eval_req5_covalent_buffer_diags(
             cargo_core_classes: &cargo_part,
             expressed_identity_classes: &exp_part,
             covalent_disulfide_edges: edges,
-            shared_pdb_assemblies: &[],
             intent,
         },
         &mut sink,

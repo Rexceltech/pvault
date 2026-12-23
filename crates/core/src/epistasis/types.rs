@@ -430,30 +430,6 @@ pub enum FitnessScope {
     },
 }
 
-/// Compact stabilizing single-mutation highlight surfaced on [`ConstructFitnessSummary`]
-/// in calibrated log-odds bits (`INV-VEP-UNITS-HOMOGENEITY-6`, `RM-181`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct VepTopStabilizingPickDto {
-    /// Canonical single-mutant notation (e.g. `"S100R"`, 1-based WT coordinates).
-    pub mutation: String,
-    /// Calibrated fused single-mutant `ΔE` in log-odds bits (`> 0.0`, `nats * LOG2_E`).
-    pub delta_e_bits: f32,
-}
-
-/// Compact compensatory pairwise `J_ij` epistatic highlight surfaced on [`ConstructFitnessSummary`]
-/// in calibrated log-odds bits (`INV-VEP-UNITS-HOMOGENEITY-6`, `RM-181`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct VepTopCompensatoryPairDto {
-    /// Canonical double-mutant notation (e.g. `"A45V:K112E"`, 1-based WT coordinates).
-    pub pair: String,
-    /// Calibrated pairwise epistatic synergy (`J_ij` + Hopfield) in log-odds bits (`> 0.0`).
-    pub epistatic_delta_e_bits: f32,
-    /// Calibrated total double-mutant `ΔE` (`additive + epistatic`) in log-odds bits.
-    pub total_delta_e_bits: f32,
-}
-
 /// Cohesive zero-shot epistatic construct fitness summary with explicit parent-reference provenance (`INV-AUDIT-CLADE-VS-PARENT-FITNESS-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -495,12 +471,6 @@ pub struct ConstructFitnessSummary {
     /// (`<= 32` entries; always empty and omitted for `WholeCargo`, `INV-PR4-FITNESS-SCOPE-1`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unscored_out_of_domain_positions: Vec<ConstructPos1>,
-    /// Bounded top stabilizing single-site mutations (`<= 3`, unlocked scorable sites, `delta_e_bits > 0.0`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub top_stabilizing: Vec<VepTopStabilizingPickDto>,
-    /// Bounded top compensatory pairwise `J_ij` epistatic pairs (`<= 2`, unlocked scorable sites, `epistatic_delta_e_bits > 0.0`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub top_compensatory_pairs: Vec<VepTopCompensatoryPairDto>,
 }
 
 impl Default for ConstructFitnessSummary {
@@ -520,8 +490,6 @@ impl Default for ConstructFitnessSummary {
             fitness_source: None,
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         }
     }
 }
@@ -967,6 +935,10 @@ pub struct WindowedDmsReport {
     /// per-site (`<= 3`) and `top_k` inline truncation (`INV-W13-DMS-FULL-DRILLDOWN-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beneficial_single_count: Option<u32>,
+    /// Per-site diversity cap (`MAX_DMS_SINGLES_PER_SITE = 3`) applied to inline
+    /// `top_single_mutants` while preserving original pre-cap `1..=N` global ranks
+    /// (`INV-W1-DMS-GLOBAL-RANK-4`, `INV-W2-DMS-CAP-META-5`).
+    pub max_entries_per_site: u8,
     pub mutable_columns_count: u16,
     pub locked_columns_count: u16,
     /// Sorted ascending `1-based` locked positions in `coordinate_frame` (`locked_positions.len() == locked_columns_count`).

@@ -1192,10 +1192,11 @@ fn wave2a_his6_sumo_ulp1_and_c_term_target_tev_mbp_bifurcate_cleanly() {
     );
     let expected_buf = evaluate_isoelectric_buffer_audit(&parse_res(
         &cterm_expressed[..usize::from(expected_c_cut)],
-    ));
+    ))
+    .expect("canonical cterm");
     assert_eq!(
-        (cp.mature_pi, cterm_ch.buf().active_pi),
-        (expected_buf.active_pi, cp.mature_pi)
+        (cp.mature_pi.expect("mature_pi"), cterm_ch.buf().active_pi),
+        (expected_buf.active_pi, cp.mature_pi.expect("mature_pi"))
     );
 }
 
@@ -1323,7 +1324,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
         cp1.mature_mw_da.expect("mature mw") < 10_000.0
             && cp1.expressed_mw_da.expect("expressed mw") > 45_000.0
     );
-    assert_eq!(ch1.buf().active_pi, cp1.mature_pi);
+    assert_eq!(ch1.buf().active_pi, cp1.mature_pi.expect("cp1 mature_pi"));
 
     // 2. His6(10)-Target(35)-TEV-MBP
     let rep2 = audit_fasta(&svc, &format!("MGSSHHHHHH{cargo_35}ENLYFQG{CANONICAL_MBP}"));
@@ -1347,7 +1348,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     assert_eq!(cp2.mature_span, Some(cspan(1, 51)));
     assert!(
         cp2.mature_mw_da.expect("mature mw") < 10_000.0
-            && (ch2.buf().active_pi - cp2.mature_pi).abs() < 1e-4
+            && (ch2.buf().active_pi - cp2.mature_pi.expect("cp2 mature_pi")).abs() < 1e-4
     );
 
     // 3. His6-3C-Target(35)-TEV-MBP (dual cleavage inside 64-aa window)
@@ -1377,7 +1378,7 @@ fn wave2a_short_cargo_c_term_fusions_recover_cleavage_from_n_cassette_collision(
     assert_eq!(cp3.mature_span, Some(cspan(17, 59)));
     assert!(
         cp3.mature_mw_da.expect("mature mw") < 10_000.0
-            && (ch3.buf().active_pi - cp3.mature_pi).abs() < 1e-4
+            && (ch3.buf().active_pi - cp3.mature_pi.expect("cp3 mature_pi")).abs() < 1e-4
     );
 }
 

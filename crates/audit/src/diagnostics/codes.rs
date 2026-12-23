@@ -254,7 +254,6 @@ define_closed_code_enum! {
             NativeCytosolicDisulfide => ("NATIVE_CYTOSOLIC_DISULFIDE", SurfaceAndDisulfide),
             NeoNtermPyroglutamate => ("NEO_NTERM_PYROGLUTAMATE", CleavageAndTermini),
             NonIupacCharactersStripped => ("NON_IUPAC_CHARACTERS_STRIPPED", InputValidation),
-            OddCysteineCountSecreted => ("ODD_CYSTEINE_COUNT_SECRETED", SurfaceAndDisulfide),
             OrganelleLeaderCleavageWithheld => ("ORGANELLE_LEADER_CLEAVAGE_WITHHELD", TopologyAndIntent),
             OrphanUnverifiedNovelFold => ("ORPHAN_UNVERIFIED_NOVEL_FOLD", StructuralNovelty),
             OuterMembraneBetaBarrelDetected => ("OUTER_MEMBRANE_BETA_BARREL_DETECTED", TopologyAndIntent),
@@ -265,7 +264,6 @@ define_closed_code_enum! {
             PdbAlreadySolved => ("PDB_ALREADY_SOLVED", StructuralNovelty),
             PdbHomologTemplateAvailable => ("PDB_HOMOLOG_TEMPLATE_AVAILABLE", StructuralNovelty),
             ReverseStrandOrfSelected => ("REVERSE_STRAND_ORF_SELECTED", InputValidation),
-            SequenceLiabilityMotifDetected => ("SEQUENCE_LIABILITY_MOTIF_DETECTED", ChemicalLiability),
             StabilityFunctionTradeoff => ("STABILITY_FUNCTION_TRADEOFF", EvolutionaryEpistasis),
             TooShortPeptide => ("TOO_SHORT_PEPTIDE", InputValidation),
             UnauditedUnalignedSegment => ("UNAUDITED_UNALIGNED_SEGMENT", EvolutionaryEpistasis),
@@ -314,7 +312,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 29);
-        assert_eq!(AuditObservationCode::ALL.len(), 46);
+        assert_eq!(AuditObservationCode::ALL.len(), 44);
         assert_eq!(AuditSkippedCode::ALL.len(), 20);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -371,6 +369,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 95);
+        assert_eq!(seen.len(), 93);
     }
 }

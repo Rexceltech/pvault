@@ -16,6 +16,11 @@ use crate::types::{
 
 /// Maximum stabilizing single mutants retained per distinct window site in `top_single_mutants`.
 pub const MAX_DMS_SINGLES_PER_SITE: usize = 3;
+/// Exact `u8` mirror of [`MAX_DMS_SINGLES_PER_SITE`] serialized on [`WindowedDmsReport::max_entries_per_site`]
+/// (`INV-W2-DMS-CAP-META-5`).
+pub const MAX_DMS_SINGLES_PER_SITE_U8: u8 = 3;
+
+const _: () = assert!(MAX_DMS_SINGLES_PER_SITE == MAX_DMS_SINGLES_PER_SITE_U8 as usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DmsSiteKey {
@@ -140,6 +145,7 @@ impl HoistedClusterEpistasisTable {
             window_cols,
             evaluated_single_mutants: spectrum.evaluated_single_mutants,
             beneficial_single_count: Some(spectrum.beneficial_single_count),
+            max_entries_per_site: MAX_DMS_SINGLES_PER_SITE_U8,
             mutable_columns_count: mutable_count,
             locked_columns_count: locked_count,
             locked_positions,

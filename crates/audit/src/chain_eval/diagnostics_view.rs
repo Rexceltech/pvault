@@ -4,11 +4,10 @@
 use super::ChainViabilityBuildParts;
 use super::biology::{ChainBiologyClass, TractHazards};
 use super::frames::{ExpressedPolypeptide, MatureCargoView};
-use super::motifs::{StructuredLiabilityMotif, is_position_lumenal_extracellular};
+use super::motifs::StructuredLiabilityMotif;
 use super::outcomes::{
-    AuditSuiteRequest, MembraneZeroTmPolicy, OneDDiagnosticsContext, PendingMultimerOddCysSecreted,
-    ResolvedDisulfideState, SpCleavedCysAdjustment, SurfaceCysEval, SurfaceCysEvalContext,
-    UnmodeledSecretedCysGuard,
+    AuditSuiteRequest, MembraneZeroTmPolicy, OneDDiagnosticsContext, ResolvedDisulfideState,
+    SurfaceCysEval, SurfaceCysEvalContext,
 };
 use crate::ChainEvaluatedSummary;
 use crate::diagnostics::{
@@ -22,10 +21,10 @@ use crate::structural_model::ChainStructuralModel;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, BuiltInFusionTagHit, CleavageEvalOptions, CleavageMatureProfileDto,
     ConstructCompartmentIntent, DetectedTerminalTagDto, ExtremeCTagPolicy, FusionTagTerminus,
-    IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology, ResolvedCleavageBounds,
-    TagTerminus, TopologySpanDto, TopologySpanKind, evaluate_isoelectric_buffer_audit,
-    evaluate_n_degron_audit, find_longest_poly_gln_tract, materialize_cleavage_profile_from_bounds,
-    resolve_cleavage_bounds_with_options,
+    IonizableAmbiguousMask, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology,
+    ResolvedCleavageBounds, TagTerminus, TopologySpanDto, TopologySpanKind,
+    evaluate_isoelectric_buffer_audit, evaluate_n_degron_audit, find_longest_poly_gln_tract,
+    materialize_cleavage_profile_from_bounds, resolve_cleavage_bounds_with_options,
 };
 use pvault_core::types::{
     ConstructPos1, ConstructSpan0, ConstructSpan1, PolypeptideSlice, Residue,
@@ -253,11 +252,6 @@ fn find_extreme_aromatic_homopolymer_tract(residues: &[Residue]) -> Option<Const
     best.map(ConstructSpan0::to_span1)
 }
 
-#[inline]
-fn count_cysteines_u16(residues: &[Residue]) -> u16 {
-    u16::try_from(residues.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
-}
-
 /// Resolves the post-cleavage mature residue slice strictly when cleavage occurred and produced a
 /// strict subslice of `expressed_residues`.
 fn resolve_cleaved_mature_slice<'a>(
@@ -477,7 +471,7 @@ fn build_initial_chain_viability_dto(
         cofactors: std::mem::take(&mut parts.cofactors),
         cleavage_profile: Some(wire_cleavage),
         exact_mass,
-        buffer_audit: Some(std::mem::take(&mut parts.buffer_audit)),
+        buffer_audit: parts.buffer_audit.take(),
         domains,
         unmodeled_3d_spans,
         nglyc_sequon_spans,
@@ -798,6 +792,7 @@ fn build_chain_evaluated_summary(
         oxidizing_3d_disulfides: parts.disulfide_state.oxidizing_3d_disulfides,
         cofactors: parts.cofactors.clone(),
         buffer_audit: parts.buffer_audit,
+        buffer_ionizable_ambiguous: parts.buffer_ionizable_ambiguous,
         covalent_charge_input,
         membrane_zero_tm_policy,
         topology_predictor_source: if parts.input.spine.pvtopo.is_some() {
@@ -805,297 +800,10 @@ fn build_chain_evaluated_summary(
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         },
-        mature_non_metal_non_lipobox_cys_count: 0,
         interchain_disulfide_cys_count,
-        pending_unmodeled_odd_cys_secreted: None,
         template_caveats,
         cofactor_audit_state,
     }
-}
-
-fn compute_unmodeled_secreted_cys_guard(
-    parts: &ChainViabilityBuildParts<'_>,
-    dto: &ChainViabilityDto,
-    expressed_residues: &[Residue],
-) -> UnmodeledSecretedCysGuard {
-    if parts.input.query.intent != ConstructCompartmentIntent::Secreted {
-        return UnmodeledSecretedCysGuard::None;
-    }
-    let Some(surf) = dto.surface_audit.as_ref() else {
-        return UnmodeledSecretedCysGuard::None;
-    };
-    let model = &parts.stage3.structural_model;
-    let has_shared = parts.input.spine.has_shared_3d_co_complex;
-    let interchain_cov = parts.interchain_disulfide_coverage;
-    let surf_is_exp = model.primary_template.as_ref().map_or_else(
-        || {
-            surf.template_source
-                .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        },
-        |t| {
-            t.resolved_3d
-                .structure_source
-                .is_some_and(pvault_core::types::StructureSource::is_experimental)
-        },
-    );
-    let fallback_monomeric = !has_shared
-        || !surf_is_exp
-        || interchain_cov != super::InterchainDisulfideCoverage::CoComplexEvaluated;
-    let iface_mask = parts.input.spine.quaternary_interface_mask.as_ref();
-    let chain_has_monomeric_template = if model.domains.is_empty() {
-        fallback_monomeric
-    } else {
-        !has_shared
-            || interchain_cov != super::InterchainDisulfideCoverage::CoComplexEvaluated
-            || model.domains.iter().any(|dom| {
-                let is_exp = dom
-                    .template
-                    .resolved_3d
-                    .structure_source
-                    .is_some_and(pvault_core::types::StructureSource::is_experimental);
-                if !is_exp {
-                    return true;
-                }
-                model.is_composite()
-                    && !dom.residue_map.segments().iter().any(|seg| {
-                        (0..seg.len).any(|rel| {
-                            iface_mask
-                                .as_bool_slice()
-                                .get(seg.construct_start0 + rel)
-                                .copied()
-                                .unwrap_or(false)
-                        })
-                    })
-            })
-    };
-    if !chain_has_monomeric_template {
-        return UnmodeledSecretedCysGuard::None;
-    }
-    let sp_end0 = parts
-        .biology
-        .signal_peptide
-        .cleavage_pos()
-        .map_or(0usize, |p| usize::from(p.get()));
-    let has_unmodeled_cys = if model.domains.is_empty() {
-        let has_ig_c1 = dto
-            .domains
-            .iter()
-            .any(|dom| super::is_ig_c1_set_domain_label(&dom.label));
-        has_ig_c1
-            || parts.biology.ig_class.is_canonical_antibody_format()
-            || !surf_is_exp
-            || expressed_residues
-                .iter()
-                .enumerate()
-                .skip(sp_end0)
-                .any(|(q0, &r)| {
-                    r == Residue::C
-                        && ConstructPos1::try_from_usize(q0 + 1).is_some_and(|p| {
-                            crate::linkers_orthologs::is_igg_core_hinge_cys(expressed_residues, p)
-                        })
-                })
-    } else {
-        expressed_residues
-            .iter()
-            .enumerate()
-            .skip(sp_end0)
-            .any(|(q0, &r)| {
-                r == Residue::C
-                    && model
-                        .resolve_domain_at_construct0(q0)
-                        .and_then(|(dom, local_q0)| {
-                            dom.projection
-                                .construct_to_atom
-                                .get(local_q0)
-                                .copied()
-                                .flatten()
-                        })
-                        .is_none()
-            })
-    };
-    if has_unmodeled_cys {
-        UnmodeledSecretedCysGuard::MonomericIgOrUnmodeledLoop
-    } else {
-        UnmodeledSecretedCysGuard::None
-    }
-}
-
-#[inline]
-fn update_best_sp_cys_candidate(slot: &mut Option<(u16, f32)>, pos1: u16, p_cleaved: f32) {
-    let replace = match *slot {
-        None => true,
-        Some((cur_pos, cur_p)) => {
-            p_cleaved.total_cmp(&cur_p).is_gt()
-                || (p_cleaved.total_cmp(&cur_p).is_eq() && pos1 < cur_pos)
-        }
-    };
-    if replace {
-        *slot = Some((pos1, p_cleaved));
-    }
-}
-
-fn compute_sp_cys_cleavage_prob_at(
-    pos1: u16,
-    signal_peptide: super::biology::ResolvedSignalPeptide,
-    pvtopo_opt: Option<&super::pvtopo::PvTopoSpineCache>,
-    pvtopo_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-    use_expressed_pvtopo: bool,
-    sp_bundle: Option<&pvault_core::biophysics::SignalPeptidePosteriorBundle>,
-) -> f32 {
-    if let (Some(pvtopo), Some(post)) = (pvtopo_opt, pvtopo_posterior) {
-        let sp_retracted_or_blocked = !signal_peptide.is_active()
-            && (pvtopo.has_sec_spi()
-                || post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
-        if sp_retracted_or_blocked {
-            0.0_f32
-        } else {
-            pvtopo.p_cleaved_before(pos1, use_expressed_pvtopo)
-        }
-    } else if let Some(bundle) = sp_bundle {
-        super::fused_sp_cys_cleavage_posterior(
-            pos1,
-            signal_peptide,
-            bundle.resolved,
-            &bundle.hmm,
-            &bundle.posterior,
-        )
-    } else {
-        0.0_f32
-    }
-}
-
-fn compute_sp_cleaved_cys_adjustment(
-    parts: &ChainViabilityBuildParts<'_>,
-    dto: &ChainViabilityDto,
-    expressed_poly: ExpressedPolypeptide<'_>,
-    surface_cys_eval: &SurfaceCysEval,
-    post_sp_cys_count: u16,
-    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> SpCleavedCysAdjustment {
-    let intent = parts.input.query.intent;
-    if intent != ConstructCompartmentIntent::Secreted {
-        return SpCleavedCysAdjustment::None;
-    }
-    let would_emit_odd = match surface_cys_eval {
-        SurfaceCysEval::Skipped => {
-            post_sp_cys_count.saturating_sub(lipobox_cys_status.non_bonded_count_u16()) % 2 == 1
-        }
-        SurfaceCysEval::Audited { .. } => surface_cys_eval
-            .evaluate_secreted_odd_cys_parity(intent, post_sp_cys_count)
-            .is_some(),
-    };
-    if !would_emit_odd {
-        return SpCleavedCysAdjustment::None;
-    }
-    let residues = expressed_poly.residues();
-    let active_sp_end1 = parts
-        .biology
-        .signal_peptide
-        .cleavage_pos()
-        .map_or(0u16, pvault_core::types::Pos1::get);
-    let mature_span = dto.cleavage_profile.as_ref().and_then(|cp| cp.mature_span);
-    let eff_start1 = mature_span
-        .map_or(1u16, |sp| sp.start_1based())
-        .max(active_sp_end1.saturating_add(1));
-    let eff_end1 = mature_span.map_or(u16::try_from(residues.len()).unwrap_or(u16::MAX), |sp| {
-        sp.end_1based()
-    });
-    if eff_start1 > eff_end1 {
-        return SpCleavedCysAdjustment::None;
-    }
-    let pvtopo_opt = parts.input.spine.pvtopo.as_ref();
-    let use_expressed_pvtopo = parts.input.expressed_chain.residues != parts.input.chain.residues;
-    let lipobox_guard =
-        super::pvtopo::lipobox_guard_mode_for_kingdom(parts.biology.taxonomic_kingdom);
-    let sp_source = super::pvtopo::resolve_pvtopo_or_hmm_sp_posterior(
-        pvtopo_opt,
-        use_expressed_pvtopo,
-        expressed_poly.as_slice(),
-        pvault_core::biophysics::SignalPeptideOverride::Predicted,
-        lipobox_guard,
-    );
-    let pvtopo_posterior = sp_source.pvtopo_posterior();
-    let sp_bundle = sp_source.hmm_bundle();
-    let tm_spans = super::motifs::sorted_tm_spans_from_topology(&parts.topology_spans);
-    let resolved_3d_mask = parts
-        .stage3
-        .structural_model
-        .resolved_3d_mask
-        .as_bool_slice();
-    let mut high_sp_cys = 0u16;
-    let mut ambig_sp_cys = 0u16;
-    let mut best_ambig: Option<(u16, f32)> = None;
-    let mut best_low_pos: Option<(u16, f32)> = None;
-    for pos1 in eff_start1..=eff_end1 {
-        let idx0 = usize::from(pos1 - 1);
-        if residues.get(idx0).copied() != Some(Residue::C)
-            || resolved_3d_mask.get(idx0).copied().unwrap_or(false)
-            || (!tm_spans.is_empty()
-                && raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
-                && !is_position_lumenal_extracellular(
-                    pos1,
-                    &tm_spans,
-                    raw_membrane_n_term_topology,
-                ))
-        {
-            continue;
-        }
-        let p_cleaved = compute_sp_cys_cleavage_prob_at(
-            pos1,
-            parts.biology.signal_peptide,
-            pvtopo_opt,
-            pvtopo_posterior,
-            use_expressed_pvtopo,
-            sp_bundle,
-        );
-        if p_cleaved >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN {
-            high_sp_cys += 1;
-        } else if p_cleaved > pvault_core::biophysics::CHOW_CONFIDENT_NEGATIVE_MAX {
-            ambig_sp_cys += 1;
-            if pos1 <= 64 {
-                update_best_sp_cys_candidate(&mut best_ambig, pos1, p_cleaved);
-            }
-        } else if p_cleaved > 0.0 && pos1 <= 64 {
-            update_best_sp_cys_candidate(&mut best_low_pos, pos1, p_cleaved);
-        }
-    }
-    let active_sp_posterior = pvtopo_posterior.or_else(|| sp_bundle.map(|b| &b.posterior));
-    finalize_sp_cleaved_cys_adjustment(
-        high_sp_cys,
-        ambig_sp_cys,
-        best_ambig,
-        best_low_pos,
-        active_sp_posterior,
-    )
-}
-
-fn finalize_sp_cleaved_cys_adjustment(
-    high_sp_cys: u16,
-    ambig_sp_cys: u16,
-    best_ambig: Option<(u16, f32)>,
-    best_low_pos: Option<(u16, f32)>,
-    active_sp_posterior: Option<&pvault_core::biophysics::NTermSpVsTm1Posterior>,
-) -> SpCleavedCysAdjustment {
-    if high_sp_cys % 2 == 1 {
-        return SpCleavedCysAdjustment::ExcludeOddSpCleaved;
-    }
-    if high_sp_cys == 0 && ambig_sp_cys % 2 == 1 {
-        let evidence = best_ambig
-            .zip(active_sp_posterior)
-            .map(|((pos1, p), post)| {
-                pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(post, p, pos1)
-            });
-        return SpCleavedCysAdjustment::SoftenedAmbiguousSpBand { evidence };
-    }
-    if let Some(((pos1, p_cleaved), post)) = best_ambig.or(best_low_pos).zip(active_sp_posterior) {
-        return SpCleavedCysAdjustment::AttachEvidence(
-            pvault_core::biophysics::project_sp_cys_retained_diagnostic_evidence(
-                post, p_cleaved, pos1,
-            ),
-        );
-    }
-    SpCleavedCysAdjustment::None
 }
 
 /// Zero-allocation SSOT predicate identifying catalytic / PROSITE active-site motifs shared by
@@ -1186,80 +894,6 @@ fn stamp_active_sites_on_site_track_for_parts(parts: &mut ChainViabilityBuildPar
     );
 }
 
-fn compute_lipobox_mature_cys_status(
-    parts: &ChainViabilityBuildParts<'_>,
-    dto: &ChainViabilityDto,
-    expressed_residues: &[Residue],
-    raw_mature_view: Option<MatureCargoView<'_>>,
-) -> super::outcomes::LipoboxMatureCysStatus {
-    use super::outcomes::LipoboxMatureCysStatus;
-    let lipobox_guard =
-        super::pvtopo::lipobox_guard_mode_for_kingdom(parts.biology.taxonomic_kingdom);
-    let Some(lipo_cys) =
-        pvault_core::biophysics::detect_prokaryotic_lipobox_cys_pos1_residues_with_guard(
-            expressed_residues,
-            lipobox_guard,
-        )
-        .and_then(ConstructPos1::try_from_usize)
-    else {
-        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
-    };
-    let sp_end = parts
-        .biology
-        .signal_peptide
-        .cleavage_pos()
-        .map_or(0, ConstructPos1::get);
-    let in_mature = raw_mature_view.is_none_or(|mv| {
-        let sp = mv.expressed_span();
-        lipo_cys.get() >= sp.start_1based() && lipo_cys.get() <= sp.end_1based()
-    });
-    if !in_mature || lipo_cys.get() <= sp_end {
-        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
-    }
-    let already_metal = dto
-        .surface_audit
-        .as_ref()
-        .is_some_and(|s| s.metal_coordinated_residues.contains(&lipo_cys));
-    let lipo_idx0 = usize::from(lipo_cys.get().saturating_sub(1));
-    let already_interchain = parts
-        .input
-        .spine
-        .interchain_disulfide_mask
-        .as_bool_slice()
-        .get(lipo_idx0)
-        .copied()
-        .unwrap_or(false);
-    let already_disulfide = parts
-        .stage3
-        .structural_model
-        .disulfide_bonded_cys_1based
-        .contains(&lipo_cys)
-        || dto.surface_audit.as_ref().is_some_and(|s| {
-            s.disulfide_pairs
-                .iter()
-                .any(|p| p.res_i_1based == lipo_cys || p.res_j_1based == lipo_cys)
-        });
-    if already_metal || already_interchain || already_disulfide {
-        return LipoboxMatureCysStatus::AbsentOrAlreadyBonded;
-    }
-    let Some(surf) = dto.surface_audit.as_ref() else {
-        return LipoboxMatureCysStatus::UnmodeledIn3d;
-    };
-    let modeled_free = surf
-        .exposed_free_cysteines
-        .iter()
-        .any(|c| c.residue_1based == lipo_cys)
-        || parts
-            .stage3
-            .structural_model
-            .is_construct_residue_audited_in_3d(lipo_idx0);
-    if modeled_free {
-        LipoboxMatureCysStatus::ModeledFreeIn3d
-    } else {
-        LipoboxMatureCysStatus::UnmodeledIn3d
-    }
-}
-
 fn append_chain_secreted_furin_motifs(parts: &mut ChainViabilityBuildParts<'_>) {
     let chain = parts.input.expressed_chain;
     super::motifs::append_secreted_synthetic_linker_furin_motifs(
@@ -1277,37 +911,6 @@ fn append_chain_secreted_furin_motifs(parts: &mut ChainViabilityBuildParts<'_>) 
         },
         &mut parts.liability_motifs,
     );
-}
-
-fn resolve_pending_multimer_odd_cys_secreted(
-    parts: &ChainViabilityBuildParts<'_>,
-    chain_id: u32,
-    raw_post_sp_cys_count: u16,
-    surface_cys_eval: &SurfaceCysEval,
-    unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
-    sp_cys_adjustment: &SpCleavedCysAdjustment,
-) -> Option<PendingMultimerOddCysSecreted> {
-    if !parts.input.stoichiometry.is_multimer()
-        || parts.input.query.intent != ConstructCompartmentIntent::Secreted
-    {
-        return None;
-    }
-    let (Some(1), observation) =
-        crate::diagnostics::surface_and_evolution::build_unmodeled_odd_cys_secreted_observation(
-            chain_id,
-            parts.input.query.intent,
-            raw_post_sp_cys_count,
-            surface_cys_eval,
-            unmodeled_secreted_cys_guard,
-            sp_cys_adjustment,
-        )?
-    else {
-        return None;
-    };
-    Some(PendingMultimerOddCysSecreted {
-        unmodeled_cys_count: 1,
-        observation,
-    })
 }
 
 fn collect_tm_spans_from_topology(topology_spans: &[TopologySpanDto]) -> Vec<ConstructSpan1> {
@@ -1340,7 +943,7 @@ pub(super) fn assemble_and_finalize_chain_viability(
         MatureCargoView::from_cleavage_profile(expressed_poly, &parts.cleavage_profile);
     // Materialize Stage 3->4 `ChainEvaluatedSummary` directly from frozen Stage 1/2/3 producer
     // state BEFORE moving fields into the wire `ChainViabilityDto` (`INV-W4-3`).
-    let mut summary =
+    let summary =
         build_chain_evaluated_summary(&parts, raw_mature_view.map(MatureCargoView::residues));
     let dto = build_initial_chain_viability_dto(
         &mut parts,
@@ -1349,49 +952,9 @@ pub(super) fn assemble_and_finalize_chain_viability(
         raw_membrane_n_term_topology,
     );
     stamp_active_sites_on_site_track_for_parts(&mut parts);
-    let raw_post_sp_cys_count = count_secreted_lumenal_cysteines(
-        raw_mature_view,
-        parts.biology.signal_peptide,
-        &parts.topology_spans,
-        parts.input.query.intent,
-        raw_membrane_n_term_topology,
-    );
-    let lipobox_cys_status =
-        compute_lipobox_mature_cys_status(&parts, &dto, expressed_poly.residues(), raw_mature_view);
-    let unmodeled_secreted_cys_guard =
-        compute_unmodeled_secreted_cys_guard(&parts, &dto, expressed_poly.residues());
-    let surface_cys_eval = build_surface_cys_eval_for_parts(
-        &parts,
-        &dto,
-        lipobox_cys_status,
-        unmodeled_secreted_cys_guard,
-    );
+    let surface_cys_eval = build_surface_cys_eval_for_parts(&parts, &dto);
     let raw_sec = collect_special_residue_positions(expressed_poly.residues(), Residue::U, 0);
     let raw_pyl = collect_special_residue_positions(expressed_poly.residues(), Residue::O, 0);
-    let sp_cys_adjustment = compute_sp_cleaved_cys_adjustment(
-        &parts,
-        &dto,
-        expressed_poly,
-        &surface_cys_eval,
-        raw_post_sp_cys_count,
-        lipobox_cys_status,
-        raw_membrane_n_term_topology,
-    );
-    let metal_cys_count = dto
-        .surface_audit
-        .as_ref()
-        .map_or(0u16, |s| s.metal_coordinated_cysteines_count);
-    summary.mature_non_metal_non_lipobox_cys_count = raw_post_sp_cys_count
-        .saturating_sub(metal_cys_count)
-        .saturating_sub(lipobox_cys_status.non_bonded_count_u16());
-    summary.pending_unmodeled_odd_cys_secreted = resolve_pending_multimer_odd_cys_secreted(
-        &parts,
-        dto.chain_id,
-        raw_post_sp_cys_count,
-        &surface_cys_eval,
-        unmodeled_secreted_cys_guard,
-        &sp_cys_adjustment,
-    );
     let tm_spans = collect_tm_spans_from_topology(&parts.topology_spans);
     let sink = emit_slice_for_parts(
         &parts,
@@ -1399,9 +962,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
             chain: &dto,
             biology: parts.biology,
             mature_view: raw_mature_view,
-            post_sp_cys_count: raw_post_sp_cys_count,
-            lipobox_cys_status,
-            sp_cys_adjustment: &sp_cys_adjustment,
             tm_spans: &tm_spans,
             liability_motifs: &parts.liability_motifs,
             selenocysteine_positions: &raw_sec,
@@ -1424,8 +984,6 @@ pub(super) fn assemble_and_finalize_chain_viability(
 fn build_surface_cys_eval_for_parts(
     parts: &ChainViabilityBuildParts<'_>,
     dto: &ChainViabilityDto,
-    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
-    unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
 ) -> SurfaceCysEval {
     SurfaceCysEval::from_resolved_disulfide_state(
         dto.surface_audit.as_ref(),
@@ -1433,10 +991,8 @@ fn build_surface_cys_eval_for_parts(
         &SurfaceCysEvalContext {
             intent: parts.input.query.intent,
             interchain_disulfide_coverage: parts.interchain_disulfide_coverage,
-            unmodeled_secreted_cys_guard,
             sidechain_guard: parts.stage3.structural_model.evidence.sidechain_guard,
             excised_disulfide_partners: &parts.stage3.structural_model.excised_disulfide_partners,
-            lipobox_cys_status,
             redox_scope: &parts.redox_scope,
             ambiguous_cryoem_disulfide_cys_count: parts
                 .stage3
@@ -1455,7 +1011,8 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     structural_model: &ChainStructuralModel,
 ) -> (
     CleavageMatureProfileDto,
-    IsoelectricBufferAuditDto,
+    Option<IsoelectricBufferAuditDto>,
+    IonizableAmbiguousMask,
     ResolvedDisulfideState,
 ) {
     let disulfide_state =
@@ -1467,8 +1024,7 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
             neo_n_terminus: '-',
             ..CleavageMatureProfileDto::default()
         };
-        let buf = evaluate_isoelectric_buffer_audit(&[]);
-        return (cp, buf, disulfide_state);
+        return (cp, None, IonizableAmbiguousMask::EMPTY, disulfide_state);
     };
     if let Some(hit) = builtin_fusion
         && hit.terminus == FusionTagTerminus::CTerm
@@ -1481,16 +1037,23 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
             hit,
         );
     }
-    // Single-pass strictly reduced Tier-1 physics (`INV-W15A-REDUCED-TIER1-PHYSICS-1`):
-    // `cleavage_profile`, `exact_mass`, and `buffer_audit` reflect reduced sequence physics only.
+    // Single-pass strictly reduced Tier-1 physics (`INV-W15A-REDUCED-TIER1-PHYSICS-1`,
+    // `INV-W2-BUFFER-FAIL-CLOSED-4`): `cleavage_profile`, `exact_mass`, and `buffer_audit` reflect
+    // reduced sequence physics only and fail closed on ionizable-ambiguous `B/Z/X/O`.
     let cleavage_profile = materialize_cleavage_profile_from_bounds(construct_slice, bounds);
     let mature_slice = MatureCargoView::from_cleavage_profile(
         ExpressedPolypeptide::new(construct_slice),
         &cleavage_profile,
     )
     .map_or(&[][..], MatureCargoView::residues);
+    let buffer_ionizable_ambiguous = IonizableAmbiguousMask::from_residues(mature_slice);
     let buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
-    (cleavage_profile, buffer_audit, disulfide_state)
+    (
+        cleavage_profile,
+        buffer_audit,
+        buffer_ionizable_ambiguous,
+        disulfide_state,
+    )
 }
 
 fn collect_special_residue_positions(
@@ -1511,66 +1074,11 @@ fn collect_special_residue_positions(
         .collect()
 }
 
-pub(crate) fn count_post_sp_mature_cysteines(
-    mature_view: Option<MatureCargoView<'_>>,
-    signal_peptide: super::biology::ResolvedSignalPeptide,
-) -> u16 {
-    let Some(view) = mature_view else {
-        return 0;
-    };
-    count_cysteines_u16(view.post_sp_residues(signal_peptide))
-}
-
-fn count_secreted_lumenal_cysteines(
-    mature_view: Option<MatureCargoView<'_>>,
-    signal_peptide: super::biology::ResolvedSignalPeptide,
-    full_topology_spans: &[TopologySpanDto],
-    intent: ConstructCompartmentIntent,
-    raw_membrane_n_term_topology: MembraneNTermTopology,
-) -> u16 {
-    let Some(view) = mature_view else {
-        return 0;
-    };
-    if intent != ConstructCompartmentIntent::Secreted
-        || raw_membrane_n_term_topology == MembraneNTermTopology::Indeterminate
-    {
-        return count_post_sp_mature_cysteines(Some(view), signal_peptide);
-    }
-    let tm_spans = super::motifs::sorted_tm_spans_from_topology(full_topology_spans);
-    if tm_spans.is_empty() {
-        return count_post_sp_mature_cysteines(Some(view), signal_peptide);
-    }
-    let sp_end1 = signal_peptide
-        .cleavage_pos()
-        .map_or(0u16, ConstructPos1::get);
-    let view_start1 = view.expressed_span().start_1based();
-    let count = view
-        .residues()
-        .iter()
-        .enumerate()
-        .filter(|&(rel_idx, &res)| {
-            if res != Residue::C {
-                return false;
-            }
-            let Ok(offset) = u16::try_from(rel_idx) else {
-                return false;
-            };
-            let pos1 = view_start1.saturating_add(offset);
-            pos1 > sp_end1
-                && is_position_lumenal_extracellular(pos1, &tm_spans, raw_membrane_n_term_topology)
-        })
-        .count();
-    u16::try_from(count).unwrap_or(u16::MAX)
-}
-
 #[derive(Copy, Clone)]
 struct SliceEmissionSpec<'a> {
     chain: &'a ChainViabilityDto,
     biology: ChainBiologyClass,
     mature_view: Option<MatureCargoView<'a>>,
-    post_sp_cys_count: u16,
-    lipobox_cys_status: super::outcomes::LipoboxMatureCysStatus,
-    sp_cys_adjustment: &'a SpCleavedCysAdjustment,
     tm_spans: &'a [ConstructSpan1],
     liability_motifs: &'a [StructuredLiabilityMotif],
     selenocysteine_positions: &'a [ConstructPos1],
@@ -1668,15 +1176,13 @@ fn emit_slice_for_parts(
         chain_kind: parts.input.chain_kind,
         policy,
         stoichiometry: parts.input.stoichiometry,
-        sp_cys_adjustment: spec.sp_cys_adjustment,
+        buffer_ionizable_ambiguous: parts.buffer_ionizable_ambiguous,
         suite: AuditSuiteRequest::from_flags(
             query.batch_construct_seqs.is_some(),
             query.dms_span.is_some(),
         ),
         biology: spec.biology,
         one_d_ctx,
-        post_sp_cys_count: spec.post_sp_cys_count,
-        lipobox_cys_status: spec.lipobox_cys_status,
         tm_spans: spec.tm_spans,
         liability_motifs: spec.liability_motifs,
         selenocysteine_positions: spec.selenocysteine_positions,

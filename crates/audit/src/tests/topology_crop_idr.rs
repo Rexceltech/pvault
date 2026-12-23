@@ -443,11 +443,6 @@ fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
         ConstructCompartmentIntent::Secreted,
     );
     assert!(rep_sec.chains[0].has_signal_peptide && rep_sec.chains[0].cys_count == 2);
-    assert_no_code(
-        &rep_sec.all_diagnostics(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "SP Cys excluded",
-    );
 }
 
 #[test]
@@ -468,12 +463,6 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
             rep.chains[0].cys_count
         ),
         (Some(cpos(19)), 2)
-    );
-    let diags = rep.all_diagnostics();
-    assert_no_code(
-        &diags,
-        AuditObservationCode::OddCysteineCountSecreted,
-        "mature even Cys",
     );
     assert_eq!(rep.chains[0].nglyc_sequon_spans, vec![cspan(55, 57)]);
 }
@@ -650,7 +639,6 @@ fn w1b_req1_omp_beta_barrel_cytosolic_warning() {
             topology: ChainTopologyClass::OuterMembraneBetaBarrel,
             ..ChainBiologyClass::default()
         })
-        .post_sp_cys(0)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(SurfaceCysEval::Skipped)
@@ -2203,10 +2191,11 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         &format!(">EGFR_MINI\n{s}\n"),
         ConstructCompartmentIntent::Secreted,
     );
-    assert_no_code(
-        &rep_even.all_diagnostics(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "4 ecto Cys",
+    assert!(
+        !rep_even
+            .observations
+            .iter()
+            .any(|o| o.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED")
     );
 
     let s_odd = mutate_ascii(s, &[(35, b'C')]);
@@ -2215,10 +2204,11 @@ fn wave4b_3_secreted_type1_tm_nglyc_and_cys_parity_exclude_cytoplasmic_tail() {
         &format!(">EGFR_MINI_ODD\n{s_odd}\n"),
         ConstructCompartmentIntent::Secreted,
     );
-    assert_has_code(
-        &rep_odd.all_diagnostics(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "5 ecto Cys",
+    assert!(
+        !rep_odd
+            .observations
+            .iter()
+            .any(|o| o.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED")
     );
 }
 

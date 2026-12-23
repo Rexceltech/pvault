@@ -30,8 +30,7 @@ pub(crate) use sink::{DiagnosticSink, partition_check_emissions};
 use super::chain_eval::{
     AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
     DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, MembraneZeroTmPolicy,
-    OneDDiagnosticsContext, SpCleavedCysAdjustment, StructuredLiabilityMotif, SurfaceCysEval,
-    VaultDepthClass,
+    OneDDiagnosticsContext, StructuredLiabilityMotif, SurfaceCysEval, VaultDepthClass,
 };
 use super::dto::{AuditPolicyContext, ChainViabilityDto};
 use super::terminal_arch::TerminalArchitecture;
@@ -178,12 +177,10 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) chain_kind: EvaluatedChainKind,
     pub(crate) policy: AuditPolicyContext,
     pub(crate) stoichiometry: ComplexStoichiometryKind,
-    pub(crate) sp_cys_adjustment: &'a SpCleavedCysAdjustment,
+    pub(crate) buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) biology: ChainBiologyClass,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
-    pub(crate) post_sp_cys_count: u16,
-    pub(crate) lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus,
     pub(crate) tm_spans: &'a [ConstructSpan1],
     pub(crate) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(crate) selenocysteine_positions: &'a [ConstructPos1],
@@ -246,7 +243,16 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
             "Neural topology & signal-peptide prediction (PVTOPO04) was intentionally disabled via --allow-no-topo (PVAULT_ALLOW_NO_TOPO); topology, sorting signals, and TM spans fell back to 1D SignalP-HMM + Hessa TM + RM-177 3D corroboration.",
         );
     }
-    if !slice.stoichiometry.is_multimer() {
+    if !slice.buffer_ionizable_ambiguous.is_empty() {
+        let symbols = slice.buffer_ionizable_ambiguous.format_symbols();
+        sink.emit_skipped_chain(
+            slice.chain.chain_id,
+            AuditSkippedCode::BufferCheckSkipped,
+            format!(
+                "Mature sequence contains ionizable-ambiguous residue(s) ({symbols}) with undefined Bjellqvist pKa; theoretical pI and buffer solubility checks skipped."
+            ),
+        );
+    } else if !slice.stoichiometry.is_multimer() {
         append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
     }
     append_low_complexity_homopolymer_diagnostic(

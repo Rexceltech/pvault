@@ -309,62 +309,6 @@ fn append_endogenous_protease_liability_diagnostics(
         ));
     }
     append_internal_tag_protease_collision_diagnostics(chain, liability_motifs, out);
-    append_sequence_liability_motif_observation(chain, liability_motifs, out);
-}
-
-/// Consolidates all non-elevated `chains[i].liability_motifs` into a single compact
-/// `SEQUENCE_LIABILITY_MOTIF_DETECTED` observation mapped to `mutational_fitness`
-/// (`INV-W14B-LEDGER-AND-SURFACE-PARITY-7`, `INV-5.1` wire budget).
-fn append_sequence_liability_motif_observation(
-    chain: &ChainViabilityDto,
-    liability_motifs: &[StructuredLiabilityMotif],
-    out: &mut DiagnosticSink,
-) {
-    let cp = chain.cleavage_profile.as_ref();
-    let non_elevated: Vec<&StructuredLiabilityMotif> = liability_motifs
-        .iter()
-        .filter(|m| {
-            if m.is_actionable_endogenous_protease() || m.is_secreted_synthetic_linker_furin() {
-                return false;
-            }
-            if let Some(cp_ref) = cp {
-                if cp_ref.nt_pyroglutamate_risk && m.display.starts_with("@n_term_pyro_gln") {
-                    return false;
-                }
-                if m.colliding_active_tag_protease(
-                    cp_ref.n_protease_site.as_deref(),
-                    cp_ref.c_protease_site.as_deref(),
-                    cp_ref.mature_span,
-                    &cp_ref.detected_tags,
-                )
-                .is_some()
-                {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-    if non_elevated.is_empty() {
-        return;
-    }
-    let preview = format_capped_preview(&non_elevated, 4, |buf, m| {
-        buf.push_str(m.display.as_str());
-    });
-    let spans: Vec<ConstructSpan1> = non_elevated
-        .iter()
-        .filter_map(|m| m.span)
-        .take(crate::dto::MAX_FINDING_SPANS)
-        .collect();
-    out.emit_observation(AuditObservationDto::for_chain(
-        chain.chain_id,
-        spans,
-        AuditObservationCode::SequenceLiabilityMotifDetected,
-        format!(
-            "{} sequence chemical/biophysical liability motif(s) detected: {preview}.",
-            non_elevated.len(),
-        ),
-    ));
 }
 
 fn append_internal_tag_protease_collision_diagnostics(

@@ -428,8 +428,6 @@ fn canary_in_domain_deletion_plus_flank_sub_and_rule35_coherence_bounds() {
             cargo_coverage_pct: 92.5,
         }),
         unscored_out_of_domain_positions: vec![cpos(7)],
-        top_stabilizing: Vec::new(),
-        top_compensatory_pairs: Vec::new(),
     });
     assert!(
         check_report_coherence(&rep).is_empty(),

@@ -35,9 +35,8 @@ use pvault_core::biophysics::pvvep::{
 };
 use pvault_core::biophysics::{ConstructCompartmentIntent, ExpressionHost};
 use pvault_core::epistasis::{
-    FitnessSource, MutationEditOp, MutationSpecError, VepTopCompensatoryPairDto,
-    VepTopStabilizingPickDto, clean_zero_f32, parse_mutation_spec, trim_bom_and_whitespace,
-    validate_mutation_edits_against_wt,
+    FitnessSource, MutationEditOp, MutationSpecError, clean_zero_f32, parse_mutation_spec,
+    trim_bom_and_whitespace, validate_mutation_edits_against_wt,
 };
 use pvault_core::types::{
     ClusterId, CofactorClass, LIGAND_MIN_DIST_UNKNOWN, P3dChainId, Percentage, PolypeptideSlice,
@@ -1643,105 +1642,6 @@ fn collect_top_compensatory_raw(
     });
     pairs.truncate(max_pairs);
     pairs
-}
-
-/// Coordinate mapper translating 0-based landscape reference indices (`0..ref_len`) into
-/// verified 1-based cargo/expressed construct positions (`INV-B2`).
-pub(crate) enum ConstructHighlightFrameMap<'a> {
-    /// Zero-allocation 1:1 contiguous slice mapping (`ref_pos0` -> `query_start_offset0 + ref_pos0 + 1`),
-    /// verified against `query_residues[ref_pos0] == wt_aa`.
-    Contiguous {
-        query_start_offset0: usize,
-        query_residues: &'a [Residue],
-    },
-    /// Explicit per-reference-position 0-based query index map for length-mismatched / indel
-    /// alignments (`ref_pos0` -> `query_start_offset0 + q0 + 1`), verified against `query_residues[q0] == wt_aa`.
-    Mapped {
-        query_start_offset0: usize,
-        ref_to_query0: Vec<Option<usize>>,
-        query_residues: &'a [Residue],
-    },
-}
-
-impl ConstructHighlightFrameMap<'_> {
-    /// Maps `ref_pos0` into a verified 1-based construct coordinate whose residue matches
-    /// `expected_wt_aa`, returning `None` on unmapped, mutated, or out-of-range positions (`INV-B2`).
-    #[must_use]
-    fn map_verified_pos1(&self, ref_pos0: usize, expected_wt_aa: u8) -> Option<u16> {
-        let expected_res = Residue::from_u8(expected_wt_aa)?;
-        let (query_start_offset0, q0, query_residues) = match self {
-            Self::Contiguous {
-                query_start_offset0,
-                query_residues,
-            } => (*query_start_offset0, ref_pos0, *query_residues),
-            Self::Mapped {
-                query_start_offset0,
-                ref_to_query0,
-                query_residues,
-            } => {
-                let q0 = ref_to_query0.get(ref_pos0).copied().flatten()?;
-                (*query_start_offset0, q0, *query_residues)
-            }
-        };
-        if query_residues.get(q0).copied() != Some(expected_res) {
-            return None;
-        }
-        u16::try_from(query_start_offset0.checked_add(q0)?.checked_add(1)?).ok()
-    }
-}
-
-/// Fast compact highlight extractor for `ConstructFitnessSummary` & MCP `pvault_evaluate_construct`
-/// in calibrated **bits** and verified full-length construct 1-based coordinates
-/// (`INV-VEP-HOTPATH-AUDIT-5`, `INV-VEP-UNITS-HOMOGENEITY-6`, `INV-B2`).
-#[must_use]
-pub(crate) fn extract_compact_fitness_highlights_bits(
-    landscape: &PvvepProteinLandscape,
-    lock_mask: &[u8],
-    frame_map: &ConstructHighlightFrameMap<'_>,
-    max_stabilizing: usize,
-    max_pairs: usize,
-    edge_scan_limit: usize,
-) -> (
-    Vec<VepTopStabilizingPickDto>,
-    Vec<VepTopCompensatoryPairDto>,
-) {
-    let fetch_stab = max_stabilizing.saturating_add(4);
-    let stab = collect_top_stabilizing_raw(landscape, lock_mask, fetch_stab)
-        .into_iter()
-        .filter_map(|p| {
-            let pos1 = frame_map.map_verified_pos1(p.pos0, p.wt_aa)?;
-            Some(VepTopStabilizingPickDto {
-                mutation: format!("{}{}{}", aa_char(p.wt_aa), pos1, aa_char(p.mut_aa)),
-                delta_e_bits: f64_to_clean_f32(p.fused_nats * core::f64::consts::LOG2_E),
-            })
-        })
-        .take(max_stabilizing)
-        .collect();
-    let fetch_pairs = max_pairs.saturating_add(4);
-    let pairs = collect_top_compensatory_raw(landscape, lock_mask, fetch_pairs, edge_scan_limit)
-        .into_iter()
-        .filter_map(|p| {
-            let p1 = frame_map.map_verified_pos1(p.pos_i0, p.wt_i)?;
-            let p2 = frame_map.map_verified_pos1(p.pos_j0, p.wt_j)?;
-            Some(VepTopCompensatoryPairDto {
-                pair: format!(
-                    "{}{}{}:{}{}{}",
-                    aa_char(p.wt_i),
-                    p1,
-                    aa_char(p.mut_i),
-                    aa_char(p.wt_j),
-                    p2,
-                    aa_char(p.mut_j),
-                ),
-                epistatic_delta_e_bits: f64_to_clean_f32(
-                    p.epistatic_nats * core::f64::consts::LOG2_E,
-                ),
-                total_delta_e_bits: f64_to_clean_f32(p.total_nats * core::f64::consts::LOG2_E),
-            })
-        })
-        .take(max_pairs)
-        .collect();
-    (stab, pairs)
 }
 
 fn extract_landscape_highlights_nats(

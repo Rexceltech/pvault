@@ -22,8 +22,7 @@ use crate::chain_eval::holo_propagate::is_crystallographic_buffer_sugar;
 use crate::chain_eval::{
     ChainBiologyClass, CladeEvalOutcome, ContextualMotifContext, EvaluatedChainKind,
     FitnessEvalOutcome, IgBiologyClass, InterchainDisulfideCoverage, SurfaceCysEval,
-    SurfaceCysEvalContext, UnmodeledSecretedCysGuard, apply_pure_antibody_substrate_gate,
-    partition_chain_motifs,
+    SurfaceCysEvalContext, apply_pure_antibody_substrate_gate, partition_chain_motifs,
 };
 use crate::linkers_orthologs::{IgClassifyInput, PdomFamilySummary, classify_ig_biology_class};
 use crate::projection::AtomConstructProjection;
@@ -742,7 +741,7 @@ fn wave2_bidirectional_projection_partial_template() {
 #[test]
 fn wave15a_tier1_isoelectric_buffer_audit_is_strictly_reduced() {
     let c4 = parse_res("MKAVCGKCGAHGAYGKGHAYGVAGCGKCGAHGAYGKA");
-    let reduced = evaluate_isoelectric_buffer_audit(&c4);
+    let reduced = evaluate_isoelectric_buffer_audit(&c4).expect("c4 canonical");
     assert!(reduced.active_pi.is_finite());
     let curve = reduced.charge_curve_ph55_95.expect("curve");
     // Monotonically decreasing net charge from pH 5.5 to pH 9.5 with all 4 Cys titratable.
@@ -2749,7 +2748,6 @@ fn run_surface_diag_fixture(
     TestDiagFixtureSpec::new(chain)
         .intent(intent)
         .biology(biology)
-        .post_sp_cys(chain.cys_count)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(surface_cys_eval.clone())
@@ -3068,11 +3066,9 @@ fn eval_cytosolic_surface_cys_diags(
         &SurfaceCysEvalContext {
             intent: Intent::Cytosolic,
             interchain_disulfide_coverage: InterchainDisulfideCoverage::MonomerNotApplicable,
-            unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard::None,
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
-            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::resolve(&[], cofs, &[], seq),
         },
     );
@@ -3449,7 +3445,6 @@ fn w2b_diag_spec(chain: &ChainViabilityDto, intent: Intent) -> TestDiagFixtureSp
         .vault_name(Some("sprot2503"))
         .intent(intent)
         .biology(ChainBiologyClass::default())
-        .post_sp_cys(0)
         .clade(CladeEvalOutcome::NoCluster)
         .fitness(FitnessEvalOutcome::NotApplicable)
         .surface_cys(SurfaceCysEval::Skipped)
@@ -4585,7 +4580,7 @@ fn wave1_resolved_disulfide_state_gt16_overflow_and_compartment_redox_ssot() {
 
 #[test]
 fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits() {
-    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
+    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext};
     use crate::diagnostics::{
         AuditSkippedCode, AuditedSlice, TopoAuditSkipState, VepAuditSkipState,
         emit_slice_diagnostics,
@@ -4636,12 +4631,10 @@ fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits(
         chain_kind: EvaluatedChainKind::FullProtein,
         policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Cytosolic),
         stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-        sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
         suite: AuditSuiteRequest::default(),
         biology: derive_test_biology_class(&chain),
         one_d_ctx: OneDDiagnosticsContext::default(),
-        post_sp_cys_count: chain.cys_count,
-        lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
         tm_spans: &[],
         liability_motifs: &[],
         selenocysteine_positions: &[],
@@ -4679,7 +4672,7 @@ fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits(
 
 #[test]
 fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
-    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext, SpCleavedCysAdjustment};
+    use crate::chain_eval::{AuditSuiteRequest, OneDDiagnosticsContext};
     use crate::diagnostics::{
         AuditedSlice, TopoAuditSkipState, VepAuditSkipState, emit_slice_diagnostics,
     };
@@ -4732,12 +4725,10 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             chain_kind: EvaluatedChainKind::FullProtein,
             policy: AuditPolicyContext::for_intent(Intent::Secreted),
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
-            sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+            buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
             suite: AuditSuiteRequest::default(),
             biology: derive_test_biology_class(&chain),
             one_d_ctx: OneDDiagnosticsContext::default(),
-            post_sp_cys_count: 0,
-            lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
             tm_spans: &[],
             liability_motifs: &[],
             selenocysteine_positions: &[],

@@ -242,8 +242,6 @@ fn make_req2_scored_outcome(
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         }),
         verdict,
         reference,
@@ -791,8 +789,6 @@ fn wave15b_req7_vep_citation_ssot_never_hardcodes_pvvep07() {
             fitness_source: Some(FitnessSource::Pvvep3dOnly),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         }),
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ReferenceAnchor::ExplicitParent {
@@ -841,8 +837,6 @@ fn wave15b_req7_tradeoff_observation_uses_active_vep_label() {
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         }),
         verdict: FitnessVerdict::NeutralOrBeneficial,
         reference: ReferenceAnchor::ExplicitParent {

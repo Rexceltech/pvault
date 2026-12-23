@@ -2125,16 +2125,14 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) compartment_hints: Vec<String>,
     pub(crate) oxidizing_3d_disulfides: Option<u16>,
     pub(crate) cofactors: Vec<dto::CofactorAnnotationDto>,
-    pub(crate) buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
+    pub(crate) buffer_audit: Option<pvault_core::biophysics::IsoelectricBufferAuditDto>,
+    pub(crate) buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
     pub(crate) covalent_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
     pub(crate) membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy,
     /// Authoritative topology predictor source (`Pvtopo01V3` vs `SignalpHmm`) threaded into
     /// deferred multimer `NO_TM_IN_MEMBRANE_INTENT` diagnostics (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
     pub(crate) topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource,
-    pub(crate) mature_non_metal_non_lipobox_cys_count: u16,
     pub(crate) interchain_disulfide_cys_count: u16,
-    pub(crate) pending_unmodeled_odd_cys_secreted:
-        Option<chain_eval::PendingMultimerOddCysSecreted>,
     pub(crate) template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
     pub(crate) cofactor_audit_state: diagnostics::multimer::ChainCofactorAuditState,
 }
@@ -2180,12 +2178,11 @@ impl ChainEvaluatedSummary {
             oxidizing_3d_disulfides: self.oxidizing_3d_disulfides,
             cofactors: self.cofactors.clone(),
             buffer_audit: self.buffer_audit,
+            buffer_ionizable_ambiguous: self.buffer_ionizable_ambiguous,
             covalent_charge_input: self.covalent_charge_input,
             membrane_zero_tm_policy: self.membrane_zero_tm_policy,
             topology_predictor_source: self.topology_predictor_source,
-            mature_non_metal_non_lipobox_cys_count: self.mature_non_metal_non_lipobox_cys_count,
             interchain_disulfide_cys_count: self.interchain_disulfide_cys_count,
-            pending_unmodeled_odd_cys_secreted: None,
             template_caveats: self.template_caveats.clone(),
             cofactor_audit_state: self.cofactor_audit_state,
         }
@@ -2211,13 +2208,12 @@ impl ChainEvaluatedSummary {
             compartment_hints: Vec::new(),
             oxidizing_3d_disulfides: None,
             cofactors: Vec::new(),
-            buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto::default(),
+            buffer_audit: None,
+            buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
             covalent_charge_input: None,
             membrane_zero_tm_policy: chain_eval::MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
             topology_predictor_source: pvault_core::biophysics::NtermEvidenceSource::SignalpHmm,
-            mature_non_metal_non_lipobox_cys_count: 0,
             interchain_disulfide_cys_count: 0,
-            pending_unmodeled_odd_cys_secreted: None,
             template_caveats: Vec::new(),
             cofactor_audit_state: diagnostics::multimer::ChainCofactorAuditState::default(),
         }
@@ -2287,7 +2283,6 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                 cargo_core_classes: ctx.full_partition,
                 expressed_identity_classes: ctx.expressed_partition,
                 covalent_disulfide_edges: ctx.covalent_disulfide_edges,
-                shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
                 intent: policy.intent,
             },
             raw_sink,
@@ -2616,9 +2611,11 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut raw_sink,
         );
-        clear_safe_covalent_member_precipitation_flags(
+        clear_covalent_member_precipitation_flags(
             &mut chains,
-            &complex_eval.buffer_eval.safe_covalent_member_rep_indices,
+            &complex_eval
+                .buffer_eval
+                .clear_precipitation_flag_rep_indices,
         );
 
         let batch_dms = self.finalize_optional_primary_batch_and_dms(
@@ -3360,14 +3357,16 @@ fn collect_report_template_caveats_and_cofactor_authority(
     )
 }
 
-/// INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi` and
-/// `net_charge_ph74`) while clearing `in_precipitation_zone = false` on canonical members of a
-/// safe multi-chain covalent component so individual chains never contradict `complex_buffer_audit`.
-fn clear_safe_covalent_member_precipitation_flags(
+/// INV-W8-9 & INV-W2-BUFFER-FAIL-CLOSED-4: Keep `chains[i].buffer_audit` strictly per-chain
+/// (preserving factual monomer `active_pi` and `net_charge_ph74`) while clearing
+/// `in_precipitation_zone = false` on canonical members of a safe or abstained multi-chain
+/// covalent component so individual chains never contradict `complex_buffer_audit` or covalent
+/// `BUFFER_CHECK_SKIPPED`.
+fn clear_covalent_member_precipitation_flags(
     chains: &mut [ChainViabilityDto],
-    safe_rep_indices: &[usize],
+    rep_indices: &[usize],
 ) {
-    for &rep_idx in safe_rep_indices {
+    for &rep_idx in rep_indices {
         if let Some(ch) = chains.get_mut(rep_idx)
             && ch.identical_to_chain_id.is_none()
             && let Some(ref mut buf) = ch.buffer_audit

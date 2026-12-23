@@ -1652,7 +1652,6 @@ mod tests {
     fn make_wave5a_test_chain() -> pvault_audit::ChainViabilityDto {
         use pvault_core::biophysics::{
             ConstructCompartmentIntent, evaluate_cleavage_and_mature_profile,
-            evaluate_isoelectric_buffer_audit,
         };
         use pvault_core::epistasis::EpistasisCoordinateFrame;
         use pvault_core::types::PolypeptideSlice;
@@ -1676,7 +1675,7 @@ mod tests {
             empty_poly,
             ConstructCompartmentIntent::Cytosolic,
         ));
-        ch.buffer_audit = Some(evaluate_isoelectric_buffer_audit(&[]));
+        ch.buffer_audit = Some(pvault_core::biophysics::IsoelectricBufferAuditDto::default());
         ch.surface_audit = Some(ChainSurfaceAuditDto {
             template_accession: Some("2SRC_A".to_owned()),
             template_source: Some(StructureSource::WwPdb),

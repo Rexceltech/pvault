@@ -346,7 +346,7 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
         !report
             .observations
             .iter()
-            .any(|o| o.code == AuditObservationCode::OddCysteineCountSecreted),
+            .any(|o| o.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Q8NG41 NPB_HUMAN must emit zero false ODD_CYSTEINE_COUNT_SECRETED observations"
     );
 }

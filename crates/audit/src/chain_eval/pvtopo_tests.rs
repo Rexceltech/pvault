@@ -74,8 +74,6 @@ fn pvtopo_spine_cache_rebases_cargo_coordinates_for_short_n_tag() {
     assert_eq!(cache.alpha_tm_spans[0].end_1based(), 60);
     assert_eq!(cache.state_path.len(), 70);
     assert_eq!(cache.state_path[45], CrfState::AlphaTmOutToIn);
-    assert!(cache.p_cleaved_before(15, false) > 0.8);
-    assert!(cache.p_cleaved_before(35, false) < 0.1);
 }
 
 #[test]
@@ -206,7 +204,6 @@ fn pvtopo_tls_scratch_is_deterministic_and_reentrant_safe() {
 fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp_temp() {
     use pvault_core::biophysics::{
         BayesianDecisionTier, NtermEvidenceSource, project_nterm_topology_diagnostic_evidence,
-        project_sp_cys_retained_diagnostic_evidence,
     };
 
     // Type-I membrane protein: Sec/SPI 1..=20 (p=0.95) followed by TM1 35..=55 (p=0.95).
@@ -269,22 +266,10 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
         "PVTOPO04 must bypass SignalP-HMM T=1.0982"
     );
 
-    // Out-of-scope diagnostics_view.rs adapter `sp_vs_tm1_posterior` must also avoid simplex crush
-    // and Type-I logit collapse inside `project_sp_cys_retained_diagnostic_evidence`.
     let compat = cache.sp_vs_tm1_posterior(false);
     assert!(compat.is_pvtopo04());
     assert!((compat.p_sp - 0.95).abs() <= 1e-5);
     assert!((compat.p_tm1_anchor - 0.95).abs() <= 1e-5);
-    let sp_cys = project_sp_cys_retained_diagnostic_evidence(&compat, 0.25, 19);
-    assert_eq!(
-        sp_cys.evidence_terms[0].source,
-        pvault_core::biophysics::PVTOPO04_EVIDENCE_SOURCE
-    );
-    assert!(
-        sp_cys.evidence_terms[0].delta_log_odds < -2.5,
-        "Type-I SP+TM1 must not collapse leader_term to 0.0: got {}",
-        sp_cys.evidence_terms[0].delta_log_odds
-    );
 }
 
 #[test]

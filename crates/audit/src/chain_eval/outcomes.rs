@@ -1421,32 +1421,14 @@ impl InterchainDisulfideCoverage {
     }
 }
 
-/// Closed 1-byte guard for `ODD_CYSTEINE_COUNT_SECRETED` when a secreted chain is evaluated on a
-/// monomeric 3D template whose unmodeled cysteines reside in an Ig-constant/hinge region or
-/// unmodeled terminal/flexible loop (`RW-1`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum UnmodeledSecretedCysGuard {
-    #[default]
-    None = 0,
-    MonomericIgOrUnmodeledLoop = 1,
-}
-
-const _: () = assert!(core::mem::size_of::<UnmodeledSecretedCysGuard>() == 1);
-const _: () = assert!(core::mem::size_of::<Option<UnmodeledSecretedCysGuard>>() == 1);
-
 /// Cohesive borrowed input context for [`SurfaceCysEval::from_resolved_disulfide_state`].
 #[derive(Copy, Clone)]
 pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) intent: ConstructCompartmentIntent,
     pub(crate) interchain_disulfide_coverage: InterchainDisulfideCoverage,
-    pub(crate) unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
     pub(crate) sidechain_guard: crate::structural_model::SidechainGuardState,
     pub(crate) excised_disulfide_partners:
         &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
-    /// Disjoint 3D/1D accounting state of a prokaryotic `Sec/SPII` lipobox `+1` `Cys` inside the
-    /// post-SP mature span (`INV-W7-11`, `INV-1B-5`).
-    pub(crate) lipobox_cys_status: LipoboxMatureCysStatus,
     /// Domain-span-scoped redox-fold policy shared with [`crate::cys_partition::Cysteine3dPartition`]
     /// (`A3`, `INV-W9B-5`).
     pub(crate) redox_scope: &'a RedoxCxxcScope,
@@ -1455,84 +1437,16 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     pub(crate) ambiguous_cryoem_disulfide_cys_count: u16,
 }
 
-/// Closed 1-byte disjoint accounting state for a prokaryotic `Sec/SPII` lipobox `+1` `Cys`
-/// (`INV-W7-11`, `INV-1B-5`), guaranteeing exact cysteine-partition conservation across
-/// 3D-modeled free/abstained, unmodeled, and bonded cysteines without double-subtraction.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum LipoboxMatureCysStatus {
-    /// No prokaryotic `Sec/SPII` lipobox `+1` `Cys` in the post-SP mature span, OR the lipobox
-    /// `Cys` is already bonded in `metal_coordinated_residues`, `interchain_disulfide_mask`, or
-    /// 3D `disulfide_pairs`.
-    #[default]
-    AbsentOrAlreadyBonded = 0,
-    /// Lipobox `+1` `Cys` lies in the post-SP mature span, is not bonded, and is NOT audited in
-    /// 3D (including when `surface_audit.is_none()`).
-    UnmodeledIn3d = 1,
-    /// Lipobox `+1` `Cys` lies in the post-SP mature span, is not bonded, and IS already counted
-    /// inside `accounted_3d_cys` (as exposed/buried/abstained free Cys).
-    ModeledFreeIn3d = 2,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<LipoboxMatureCysStatus>() == 1);
-    assert!(core::mem::size_of::<Option<LipoboxMatureCysStatus>>() == 1);
-};
-
-impl LipoboxMatureCysStatus {
-    #[inline]
-    #[must_use]
-    pub(crate) const fn unmodeled_count(self) -> usize {
-        match self {
-            Self::UnmodeledIn3d => 1,
-            Self::AbsentOrAlreadyBonded | Self::ModeledFreeIn3d => 0,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn modeled_free_count(self) -> usize {
-        match self {
-            Self::ModeledFreeIn3d => 1,
-            Self::AbsentOrAlreadyBonded | Self::UnmodeledIn3d => 0,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn non_bonded_count_u16(self) -> u16 {
-        match self {
-            Self::AbsentOrAlreadyBonded => 0,
-            Self::UnmodeledIn3d | Self::ModeledFreeIn3d => 1,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub(crate) const fn non_bonded_count(self) -> usize {
-        self.non_bonded_count_u16() as usize
-    }
-}
-
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
-/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-W3-5`, `INV-W7-9`, `INV-W7-11`).
+/// `INV-D2-DISULFIDE-METAL-PRECEDENCE-1`, `INV-W3-5`, `INV-W7-9`).
 #[derive(Clone, Debug, Default)]
 pub(crate) enum SurfaceCysEval {
     #[default]
     Skipped,
     Audited {
-        exposed_free_cys_total_count: u16,
-        unmodeled_secreted_cys_guard: UnmodeledSecretedCysGuard,
-        disulfide_pairs_total_count: u16,
         structural_disulfide_pairs_count: u16,
         catalytic_cxxc_pairs_count: u16,
         structural_disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
-        interchain_disulfide_cys_count: u16,
-        metal_coordinated_cys_count: u16,
-        buried_free_cys_count: u16,
-        abstained_free_cys_count: u16,
-        ambiguous_cryoem_disulfide_cys_count: u16,
-        lipobox_cys_status: LipoboxMatureCysStatus,
         sidechain_guard: crate::structural_model::SidechainGuardState,
         disulfide_in_cytosolic_actionable: bool,
         interchain_disulfide_coverage: InterchainDisulfideCoverage,
@@ -1544,7 +1458,7 @@ pub(crate) enum SurfaceCysEval {
 ///
 /// Factual 3D disulfide telemetry state resolved from `surface_audit` for structural and
 /// compartment diagnostics (`DISULFIDE_IN_CYTOSOLIC`, `EXCISED_DISULFIDE_PARTNER`,
-/// `ODD_CYSTEINE_COUNT_SECRETED`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+/// `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 ///
 /// Tier-1 exact physics (`exact_mass`, `mature_a280_molar`, `mature_mw_da`, `buffer_audit`) is
 /// strictly reduced sequence physics and never reads disulfide counts from this struct.
@@ -1630,9 +1544,6 @@ impl SurfaceCysEval {
         let Some(s) = surf else {
             return Self::Skipped;
         };
-        let exposed_free_cys_total_count = s
-            .exposed_free_cysteines_total_count
-            .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
         let (structural_disulfide_pairs_count, structural_disulfide_pairs) =
             disulfide_state.classify_structural_pairs(s, ctx.redox_scope);
         let interchain_disulfide_cys_count = disulfide_state.raw_interchain_disulfide_cys_count;
@@ -1655,22 +1566,11 @@ impl SurfaceCysEval {
         let disulfide_in_cytosolic_actionable = (effective_structural_ss > 0
             || interchain_disulfide_cys_count > 0)
             && ctx.intent == ConstructCompartmentIntent::Cytosolic;
-        let abstained_free_cys = s
-            .abstained_free_cysteines_count
-            .max(ctx.sidechain_guard.abstained_free_cys());
+        let _ = ctx.ambiguous_cryoem_disulfide_cys_count;
         Self::Audited {
-            exposed_free_cys_total_count,
-            unmodeled_secreted_cys_guard: ctx.unmodeled_secreted_cys_guard,
-            disulfide_pairs_total_count: disulfide_state.disulfide_pairs_total_count,
             structural_disulfide_pairs_count: effective_structural_ss,
             catalytic_cxxc_pairs_count,
             structural_disulfide_pairs,
-            interchain_disulfide_cys_count,
-            metal_coordinated_cys_count: s.metal_coordinated_cysteines_count,
-            buried_free_cys_count: s.buried_free_cysteines_count,
-            abstained_free_cys_count: abstained_free_cys,
-            ambiguous_cryoem_disulfide_cys_count: ctx.ambiguous_cryoem_disulfide_cys_count,
-            lipobox_cys_status: ctx.lipobox_cys_status,
             sidechain_guard: ctx.sidechain_guard,
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
@@ -1912,19 +1812,6 @@ impl VaultDepthClass {
     }
 }
 
-/// Closed Stage-3 posterior SP-cleaved N-terminal cysteine calibration adjustment passed into
-/// `diagnostics::surface_and_evolution` (`INV-S2A-3`, `INV-AUDIT-WRITEONLY-SINK-1`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) enum SpCleavedCysAdjustment {
-    #[default]
-    None,
-    ExcludeOddSpCleaved,
-    SoftenedAmbiguousSpBand {
-        evidence: Option<pvault_core::biophysics::CalibratedDiagnosticEvidence>,
-    },
-    AttachEvidence(pvault_core::biophysics::CalibratedDiagnosticEvidence),
-}
-
 /// Cohesive stack-`Copy` 1D biophysical context passed from `chain_eval` into Stage-4 diagnostics
 /// (`INV-W4B-CROP-INTENT-1`, `INV-W4B-SEG-GATE-5`, `INV-AUDIT-STAGE-SSOT-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -2080,113 +1967,6 @@ impl DisulfideCytosolicActionPolicy {
     }
 }
 
-/// Closed 2-variant parity outcome for secreted odd-cysteine detection (`INV-1B-5`, `INV-W7-11`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SecretedOddCysParity {
-    /// One or more mature cysteines lie in unmodeled 3D regions and leave odd unmodeled parity.
-    Unmodeled {
-        accounted_3d_cys: usize,
-        unmodeled_cys: usize,
-    },
-    /// Every mature cysteine is modeled in 3D (`unmodeled_cys == 0`) with trusted high-resolution
-    /// sidechains and no monomeric-Ig / unverified-multimer abstention, yet disjoint unaccounted
-    /// Cys parity (`post_sp - metal - lipobox - interchain`) is odd (e.g., `P00698 C24A` 7 Cys:
-    /// 3 disulfides + 1 buried free thiol).
-    FullyModeledUnpaired {
-        unaccounted_cys: usize,
-        disulfide_pairs_total: usize,
-        free_cys_3d: usize,
-    },
-}
-
-impl SurfaceCysEval {
-    /// Evaluates secreted odd-cysteine parity across both unmodeled-Cys (`unmodeled_cys > 0`) and
-    /// fully-modeled (`unmodeled_cys == 0`) regimes (`INV-1B-5`, `INV-W7-11`).
-    #[must_use]
-    pub(crate) fn evaluate_secreted_odd_cys_parity(
-        &self,
-        intent: ConstructCompartmentIntent,
-        post_sp_cys_count: u16,
-    ) -> Option<SecretedOddCysParity> {
-        if intent != ConstructCompartmentIntent::Secreted {
-            return None;
-        }
-        let Self::Audited {
-            exposed_free_cys_total_count,
-            unmodeled_secreted_cys_guard,
-            disulfide_pairs_total_count,
-            interchain_disulfide_cys_count,
-            metal_coordinated_cys_count,
-            buried_free_cys_count,
-            abstained_free_cys_count,
-            ambiguous_cryoem_disulfide_cys_count,
-            lipobox_cys_status,
-            sidechain_guard,
-            interchain_disulfide_coverage,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let lipo_unmodeled = lipobox_cys_status.unmodeled_count();
-        let lipo_modeled_free = lipobox_cys_status.modeled_free_count();
-        let lipo_non_bonded = lipobox_cys_status.non_bonded_count();
-        let inter_cys = usize::from(*interchain_disulfide_cys_count);
-        let metal_cys = usize::from(*metal_coordinated_cys_count);
-        let bonded_3d_cys = usize::from(*disulfide_pairs_total_count)
-            .saturating_mul(2)
-            .saturating_add(inter_cys)
-            .saturating_add(metal_cys);
-        let free_3d_cys = usize::from(*exposed_free_cys_total_count)
-            .saturating_add(usize::from(*buried_free_cys_count));
-        // INV-W12-DISULFIDE-SSOT-TWILIGHT-3: single disjoint abstained count (already includes
-        // cryo-EM twilight cysteines from `Cysteine3dPartition`); never double-add
-        // `ambiguous_cryoem_disulfide_cys_count`.
-        let abstained_3d_cys =
-            usize::from((*abstained_free_cys_count).max(sidechain_guard.abstained_free_cys()));
-        let accounted_3d_cys = bonded_3d_cys
-            .saturating_add(free_3d_cys)
-            .saturating_add(abstained_3d_cys);
-        let post_sp_total = usize::from(post_sp_cys_count);
-        let unmodeled_cys = post_sp_total
-            .saturating_sub(accounted_3d_cys)
-            .saturating_sub(lipo_unmodeled);
-        let unaccounted_cys = post_sp_total
-            .saturating_sub(metal_cys)
-            .saturating_sub(lipo_non_bonded)
-            .saturating_sub(inter_cys);
-        if unmodeled_cys > 0 {
-            let unpaired_or_unmodeled_cys = post_sp_total
-                .saturating_sub(bonded_3d_cys)
-                .saturating_sub(lipo_non_bonded);
-            return (unmodeled_cys % 2 == 1 && unpaired_or_unmodeled_cys % 2 == 1).then_some(
-                SecretedOddCysParity::Unmodeled {
-                    accounted_3d_cys,
-                    unmodeled_cys,
-                },
-            );
-        }
-        // INV-W7-11: Full-3D (`unmodeled_cys == 0`) odd mature Cys parity under Secreted intent,
-        // respecting `INV-1B-5` low-res abstention, cryo-EM twilight abstention, multimer
-        // co-complex coverage, and monomeric Ig guard (catches `P00698 C24A` while abstaining on
-        // `Lpp P69776`, Fab, and low-res/twilight models).
-        if unaccounted_cys % 2 == 1
-            && !sidechain_guard.is_guarded()
-            && *ambiguous_cryoem_disulfide_cys_count == 0
-            && *interchain_disulfide_coverage
-                != InterchainDisulfideCoverage::MultimerNoCoComplexTemplate
-            && *unmodeled_secreted_cys_guard == UnmodeledSecretedCysGuard::None
-        {
-            return Some(SecretedOddCysParity::FullyModeledUnpaired {
-                unaccounted_cys,
-                disulfide_pairs_total: usize::from(*disulfide_pairs_total_count),
-                free_cys_3d: free_3d_cys.saturating_sub(lipo_modeled_free),
-            });
-        }
-        None
-    }
-}
-
 /// Returns `true` iff inter-chain structural disulfide verification is biochemically applicable
 /// for a cysteine-bearing multimer chain lacking a shared 3D co-complex template
 /// (`INV-W3C-HYGIENE-TOTALITY-3`).
@@ -2317,16 +2097,6 @@ impl MembraneZeroTmPolicy {
         }
         Self::ConflictSwitchToCytosolic
     }
-}
-
-/// Deferred Stage-3 -> Stage-4 multimer odd-unmodeled-cysteine payload (`INV-W8-9`,
-/// `INV-AUDIT-WRITEONLY-SINK-1`): held on [`crate::ChainEvaluatedSummary`] without writing to
-/// [`crate::diagnostics::DiagnosticSink`] until Stage-4 `diagnostics::multimer` resolves
-/// covalent and `>= 80%`-ID shared-assembly inter-chain Cys parity conservation.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PendingMultimerOddCysSecreted {
-    pub(crate) unmodeled_cys_count: u16,
-    pub(crate) observation: crate::dto::AuditObservationDto,
 }
 
 #[cfg(test)]

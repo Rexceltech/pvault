@@ -6,21 +6,14 @@ use crate::chain_eval::holo_propagate::{ObservedHoloLigand, SiblingApoCorroborat
 use crate::chain_eval::motifs::{ContextualMotifContext, partition_chain_motifs};
 use crate::chain_eval::outcomes::ResolvedDisulfideState;
 use crate::chain_eval::spine::templates::{compute_template_rank_key, exact_target_cov_pct};
-use crate::chain_eval::{
-    IgBiologyClass, SpCleavedCysAdjustment, strip_excised_cofactors_for_chain,
-};
+use crate::chain_eval::{IgBiologyClass, strip_excised_cofactors_for_chain};
 use crate::cys_partition::{Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcScope};
 use crate::diagnostics::multimer::{
     ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
     emit_complex_cofactor_diagnostics,
 };
-use crate::diagnostics::{
-    AuditObservationCode, AuditSkippedCode, DiagnosticSink,
-    surface_and_evolution::apply_sp_cys_adjustment_to_odd_obs,
-};
-use crate::dto::{
-    AuditObservationDto, CofactorAnnotationDto, CofactorProvenance, FeSLigationSupport,
-};
+use crate::diagnostics::{AuditObservationCode, AuditSkippedCode, DiagnosticSink};
+use crate::dto::{CofactorAnnotationDto, CofactorProvenance, FeSLigationSupport};
 use crate::partition_check_emissions;
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::{
@@ -33,7 +26,7 @@ use pvault_3d::{DisulfideCysPairDto, MAX_REPORTED_CYS_AUDIT_ENTRIES};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, DecisionCostProfile, EffectiveExpressionHost,
     MembraneNTermTopology, NTermSpVsTm1Posterior, PVTOPO04_DISPLAY_LABEL, PVTOPO04_EVIDENCE_SOURCE,
-    project_sp_cys_retained_diagnostic_evidence,
+    project_sp_vs_tm1_diagnostic_evidence,
 };
 use pvault_core::types::{
     CanonicalSpan0, CofactorClass, CofactorCode, Construct, ConstructPos1, FrameMask, P3dChainId,
@@ -54,7 +47,7 @@ fn wave14a_pvtopo04_evidence_source_ssot_across_core_and_audit() {
     let post =
         NTermSpVsTm1Posterior::from_pvtopo04(0.95, 0.02, Some(20), DecisionCostProfile::default());
     assert!(post.is_pvtopo04());
-    let wire_ev = project_sp_cys_retained_diagnostic_evidence(&post, 0.30, 18);
+    let wire_ev = project_sp_vs_tm1_diagnostic_evidence(&post, false);
     assert!(
         !wire_ev.evidence_terms.is_empty(),
         "PVTOPO04 evidence must emit structured evidence_terms"
@@ -67,32 +60,12 @@ fn wave14a_pvtopo04_evidence_source_ssot_across_core_and_audit() {
         "evidence detail must cite PVTOPO04: {}",
         wire_ev.evidence_terms[0].detail
     );
-
-    // Verify `apply_sp_cys_adjustment_to_odd_obs` recognizes `PVTOPO04_EVIDENCE_SOURCE` cleanly.
-    let obs = AuditObservationDto::for_chain(
-        1,
-        Vec::new(),
-        AuditObservationCode::OddCysteineCountSecreted,
-        "Odd cysteine count (3)".to_owned(),
-    );
-    let adjusted = apply_sp_cys_adjustment_to_odd_obs(
-        obs,
-        &SpCleavedCysAdjustment::SoftenedAmbiguousSpBand {
-            evidence: Some(wire_ev),
-        },
-    )
-    .expect("softened ambiguous SP band emits observation");
     assert!(
-        adjusted
+        wire_ev
             .evidence_terms
             .iter()
             .all(|t| t.source != "pvtopo01_v2" && !t.detail.contains("PVTOPO01 v2")),
-        "SP-cleaved Cys observation must carry zero legacy pvtopo01_v2 / PVTOPO01 v2 strings"
-    );
-    assert!(
-        adjusted.message.contains(PVTOPO04_DISPLAY_LABEL),
-        "SP-cleaved Cys adjustment message must cite PVTOPO04: {}",
-        adjusted.message
+        "PVTOPO04 evidence must carry zero legacy pvtopo01_v2 / PVTOPO01 v2 strings"
     );
 }
 
@@ -772,7 +745,8 @@ proptest! {
         )
         .expect("reduced exact mass");
         prop_assert!(em.expressed.monoisotopic_da > 0.0);
-        let buf = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&seq);
+        let buf = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(&seq)
+            .expect("canonical 20-aa buffer_audit");
         prop_assert!(buf.active_pi.is_finite());
     }
 }

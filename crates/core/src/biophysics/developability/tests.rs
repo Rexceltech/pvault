@@ -61,13 +61,17 @@ fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
     assert!(
         prof_tev.mature_mw_da.expect("mature mw") < prof_tev.expressed_mw_da.expect("expressed mw")
     );
-    assert!((prof_tev.mature_pi - prof_tev.expressed_pi).abs() > 0.05);
+    assert!(
+        (prof_tev.mature_pi.expect("mature pi") - prof_tev.expressed_pi.expect("expressed pi"))
+            .abs()
+            > 0.05
+    );
 }
 
 #[test]
 fn test_isoelectric_buffer_crash_curve_monotonicity() {
     let seq = parse_seq("MGSNGGNHGSNSGKDGSPNGKRED");
-    let buf = evaluate_isoelectric_buffer_audit(&seq);
+    let buf = evaluate_isoelectric_buffer_audit(&seq).expect("canonical seq");
     assert!(buf.charge_mes_ph60 > buf.net_charge_ph74);
     assert!(buf.charge_epps_ph85 < buf.net_charge_ph74);
 }
@@ -461,11 +465,12 @@ fn test_wave5_complex_colysis_ph_window() {
     // opens a deterministic acidic Good's alkanesulfonate shift window.
     let sub_crash74 = ComplexSubunitPiInput::from_buffer_audit(
         1,
-        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKDDDDHHHHHHHGGSSTTAALL")),
+        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKDDDDHHHHHHHGGSSTTAALL"))
+            .expect("canonical"),
     );
     let sub_basic = ComplexSubunitPiInput::from_buffer_audit(
         2,
-        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKRRRRGGSSTTAALLDD")),
+        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKRRRRGGSSTTAALLDD")).expect("canonical"),
     );
     match evaluate_complex_colysis_bands(&[sub_crash74, sub_basic]) {
         ComplexColysisBandEvaluation::ShiftRequiredJointSafeWindow {
@@ -490,7 +495,7 @@ fn test_wave5_complex_colysis_ph_window() {
     // the retired unnormalized |Z| < 1.50 heuristic.
     let sub_neutral_low_z = ComplexSubunitPiInput::from_buffer_audit(
         1,
-        evaluate_isoelectric_buffer_audit(&parse_seq("MGGSSTTAALLGGSSTTAALL")),
+        evaluate_isoelectric_buffer_audit(&parse_seq("MGGSSTTAALLGGSSTTAALL")).expect("canonical"),
     );
     assert_eq!(
         sub_neutral_low_z.buffer_audit.in_precipitation_zone,
@@ -503,13 +508,15 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
     // Case C: Subunit with pI = 7.30 (crashes at pH 7.40) paired with a high-pI basic subunit
     // opens a safe shift window outside [6.80, 7.80] and never contains pH 7.40.
     let mut audit_crash74 =
-        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT"));
+        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT"))
+            .expect("canonical");
     audit_crash74.active_pi = 7.30;
     audit_crash74.refresh_precipitation_and_escape_buffers();
     let sub_crash74 = ComplexSubunitPiInput::from_buffer_audit(1, audit_crash74);
 
     let mut audit_basic =
-        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKKKKKKKKKRRRRRRRRRRDDDDGGSSTT"));
+        evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKKKKKKKKKRRRRRRRRRRDDDDGGSSTT"))
+            .expect("canonical");
     audit_basic.active_pi = 9.05;
     audit_basic.refresh_precipitation_and_escape_buffers();
     let sub_basic = ComplexSubunitPiInput::from_buffer_audit(2, audit_basic);
@@ -534,11 +541,13 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
     // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.40| = 0.45 <= 0.50)
     // opens a safe acidic MES window in 6.00..=6.44 (width 44 >= 20) and never includes [6.45, 8.35].
     let mut audit_695 =
-        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE"));
+        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE"))
+            .expect("canonical");
     audit_695.active_pi = 6.95;
     audit_695.refresh_precipitation_and_escape_buffers();
     let mut audit_785 =
-        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE"));
+        evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE"))
+            .expect("canonical");
     audit_785.active_pi = 7.85;
     audit_785.refresh_precipitation_and_escape_buffers();
     let sub_695 = ComplexSubunitPiInput::from_buffer_audit(1, audit_695);
@@ -561,7 +570,8 @@ fn test_wave5_complex_colysis_ph74_exclusion_and_deadband_pair() {
 fn test_wave5_no_joint_safe_window_excludes_ph74_and_matches_buffer_dto_parity() {
     let base_audit = evaluate_isoelectric_buffer_audit(&parse_seq(
         "MHHHHHHHHHHHHHHHHHHHHHHHHKKKKKKKKDDDDDDDDGGSSTT",
-    ));
+    ))
+    .expect("canonical");
     let dense_subunits: Vec<ComplexSubunitPiInput> = [5.60f32, 6.20, 6.80, 7.40, 8.00, 8.60]
         .into_iter()
         .enumerate()
@@ -994,13 +1004,13 @@ fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overha
 #[test]
 fn test_reduced_isoelectric_buffer_audit_titration_curve_monotonicity() {
     let znf = parse_seq("MKKKRRRCCGGCCGGKKRRAAVVLLDD");
-    let reduced = evaluate_isoelectric_buffer_audit(&znf);
+    let reduced = evaluate_isoelectric_buffer_audit(&znf).expect("canonical");
     let curve = reduced.charge_curve_ph55_95.expect("reduced curve");
     assert!(curve[0] > curve[16], "charge curve must decrease with pH");
     assert!(!reduced.is_empty_slice());
 
     let many_cys = parse_seq(&format!("M{}KKKK", "CG".repeat(20)));
-    let many_audit = evaluate_isoelectric_buffer_audit(&many_cys);
+    let many_audit = evaluate_isoelectric_buffer_audit(&many_cys).expect("canonical");
     assert!(!many_audit.is_empty_slice());
 }
 
@@ -1538,8 +1548,8 @@ fn wave3b_canonical_buffer_ssot_hba_hbb_and_cah2_consistency() {
     let hbb = parse_seq(
         "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH",
     );
-    let hba_buf = evaluate_isoelectric_buffer_audit(&hba);
-    let hbb_buf = evaluate_isoelectric_buffer_audit(&hbb);
+    let hba_buf = evaluate_isoelectric_buffer_audit(&hba).expect("hba");
+    let hbb_buf = evaluate_isoelectric_buffer_audit(&hbb).expect("hbb");
     assert!(!hba_buf.in_precipitation_zone);
     assert!(!hbb_buf.in_precipitation_zone);
     let subunits = [
@@ -1558,7 +1568,7 @@ fn wave3b_canonical_buffer_ssot_hba_hbb_and_cah2_consistency() {
     let cah2 = parse_seq(
         "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRILNNGHAFNVEFDDSQDKAVLKGGPLDGTYRLIQFHFHWGSLDGQGSEHTVDKKKYAAELHLVHWNTKYGDFGKAVQQPDGLAVLGIFLKVGSAKPGLQKVVDVLDSIKTKGKSADFTNFDPRGLLPESLDYWTYPGSLTTPPLLECVTWIVLKEPISVSSEQVLKFRKLNFNGEGEPEELMVDNWRPAQPLKNRQIKASFK",
     );
-    let cah2_buf = evaluate_isoelectric_buffer_audit(&cah2);
+    let cah2_buf = evaluate_isoelectric_buffer_audit(&cah2).expect("cah2");
     assert!(!cah2_buf.in_precipitation_zone);
     assert!(!cah2_buf.crashes_1d_at_ph74());
     assert_eq!(cah2_buf.buffer_zone_verdict(), BufferZoneVerdict::Safe);
@@ -2389,10 +2399,58 @@ fn cleavage_mature_profile_mw_and_a280_are_strictly_reduced_across_intents() {
         assert_eq!(prof.mature_mw_da, Some(reduced_mw));
         assert_eq!(prof.expressed_a280_molar, reduced_a280);
         assert_eq!(prof.mature_a280_molar, reduced_a280);
-        assert_eq!(prof.mature_pi.to_bits(), prof_cyto.mature_pi.to_bits());
         assert_eq!(
-            prof.mature_charge_ph74.to_bits(),
-            prof_cyto.mature_charge_ph74.to_bits()
+            prof.mature_pi.expect("mature pi").to_bits(),
+            prof_cyto.mature_pi.expect("cyto mature pi").to_bits()
+        );
+        assert_eq!(
+            prof.mature_charge_ph74.expect("mature z74").to_bits(),
+            prof_cyto
+                .mature_charge_ph74
+                .expect("cyto mature z74")
+                .to_bits()
+        );
+    }
+
+    // RCA-10b: cleavage_profile pI/charge fail closed on B/Z/X/O, while cleaved tag-only X
+    // abstains on expressed_{pi,charge_ph74} and stays exact on canonical mature_{pi,charge_ph74}.
+    let tag_x_canonical_cargo = parse_seq("MGSSHHHHHHXENLYFQGMQIFVKTLTGKTITLEVEPSDTIENVKAKIQD");
+    let prof_tag_x = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::full_length(&tag_x_canonical_cargo),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(prof_tag_x.expressed_pi.is_none());
+    assert!(prof_tag_x.expressed_charge_ph74.is_none());
+    assert!(prof_tag_x.mature_pi.is_some());
+    assert!(prof_tag_x.mature_charge_ph74.is_some());
+    let mature_span = prof_tag_x.mature_span.expect("cleaved mature span");
+    let mature_res = &tag_x_canonical_cargo
+        [usize::from(mature_span.start_1based() - 1)..usize::from(mature_span.end_1based())];
+    let mature_buf = evaluate_isoelectric_buffer_audit(mature_res).expect("canonical mature");
+    assert_eq!(
+        prof_tag_x.mature_pi.expect("mature pi").to_bits(),
+        mature_buf.active_pi.to_bits()
+    );
+    assert_eq!(
+        prof_tag_x.mature_charge_ph74.expect("mature z74").to_bits(),
+        mature_buf.net_charge_ph74.to_bits()
+    );
+
+    for amb in ['B', 'Z', 'X', 'O'] {
+        let amb_seq = parse_seq(&format!("MQIFVKTLTG{amb}TITLEVEPSDTIENVKAKIQD"));
+        let prof_amb = evaluate_cleavage_and_mature_profile(
+            PolypeptideSlice::full_length(&amb_seq),
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert!(prof_amb.expressed_pi.is_none(), "amb {amb} expressed_pi");
+        assert!(
+            prof_amb.expressed_charge_ph74.is_none(),
+            "amb {amb} expressed_charge_ph74"
+        );
+        assert!(prof_amb.mature_pi.is_none(), "amb {amb} mature_pi");
+        assert!(
+            prof_amb.mature_charge_ph74.is_none(),
+            "amb {amb} mature_charge_ph74"
         );
     }
 

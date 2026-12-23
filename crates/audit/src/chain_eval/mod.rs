@@ -28,10 +28,7 @@ pub(crate) use self::biology::{
 };
 pub(crate) use self::diagnostics_view::is_catalytic_or_prosite_active_site_motif;
 #[cfg(test)]
-pub(crate) use self::diagnostics_view::{
-    count_post_sp_mature_cysteines,
-    stamp_active_site_flags_on_site_track as stamp_active_site_flags_on_site_track_for_test,
-};
+pub(crate) use self::diagnostics_view::stamp_active_site_flags_on_site_track as stamp_active_site_flags_on_site_track_for_test;
 #[cfg(test)]
 pub(super) use self::domain_cover::MultiDomainFitnessAccumulator;
 #[cfg(test)]
@@ -80,10 +77,9 @@ pub(super) use self::motifs::{
 };
 pub(crate) use self::outcomes::{
     AuditSuiteRequest, ChainBayesianEvidence, CladeEvalOutcome, DomainCompleteness,
-    FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, LipoboxMatureCysStatus,
-    MembraneZeroTmPolicy, OneDDiagnosticsContext, PendingMultimerOddCysSecreted,
-    ResolvedClusterAnchor, ShallowCladeReason, SpCleavedCysAdjustment, SurfaceCysEval,
-    SurfaceEvalBounds, TradeoffStabilitySignal, UnmodeledSecretedCysGuard, VaultDepthClass,
+    FitnessEvalOutcome, FitnessVerdict, InterchainDisulfideCoverage, MembraneZeroTmPolicy,
+    OneDDiagnosticsContext, ResolvedClusterAnchor, ShallowCladeReason, SurfaceCysEval,
+    SurfaceEvalBounds, TradeoffStabilitySignal, VaultDepthClass,
     requires_interchain_disulfide_verification,
 };
 #[cfg(test)]
@@ -367,7 +363,8 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactors: Vec<CofactorAnnotationDto>,
     pub(super) cleavage_profile: CleavageMatureProfileDto,
-    pub(super) buffer_audit: IsoelectricBufferAuditDto,
+    pub(super) buffer_audit: Option<IsoelectricBufferAuditDto>,
+    pub(super) buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
     pub(super) disulfide_state: outcomes::ResolvedDisulfideState,
     pub(super) topology_spans: Vec<TopologySpanDto>,
     pub(super) domains: Vec<ConstructDomainSpanDto>,
@@ -726,7 +723,8 @@ struct ChainNeffAndBufferState {
     neff: f32,
     cluster_neff: Option<f32>,
     cleavage_profile: CleavageMatureProfileDto,
-    buffer_audit: IsoelectricBufferAuditDto,
+    buffer_audit: Option<IsoelectricBufferAuditDto>,
+    buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
     disulfide_state: outcomes::ResolvedDisulfideState,
 }
 
@@ -829,7 +827,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         };
         let cluster_neff = self.resolve_chain_single_cluster_neff(input, target_cid, stage2, neff);
         let expressed_slice = input.expressed_chain.as_polypeptide_slice();
-        let (cleavage_profile, buffer_audit, disulfide_state) =
+        let (cleavage_profile, buffer_audit, buffer_ionizable_ambiguous, disulfide_state) =
             evaluate_chain_mature_buffer_and_cleavage(
                 expressed_slice,
                 input.query.intent,
@@ -843,6 +841,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cluster_neff,
             cleavage_profile,
             buffer_audit,
+            buffer_ionizable_ambiguous,
             disulfide_state,
         }
     }
@@ -3333,6 +3332,7 @@ fn assemble_stage4_chain_output(
             cofactors: bundle.motifs.cofactors,
             cleavage_profile: bundle.buf_state.cleavage_profile,
             buffer_audit: bundle.buf_state.buffer_audit,
+            buffer_ionizable_ambiguous: bundle.buf_state.buffer_ionizable_ambiguous,
             disulfide_state: bundle.buf_state.disulfide_state,
             topology_spans,
             domains,
@@ -3756,32 +3756,6 @@ fn build_pre_domak_pdom_from_reviewed_domains(
     }
 }
 
-/// Evaluates the exact conditional Bayesian product-law posterior cleavage probability
-/// $P_{\text{fused}}(C \ge \text{pos}_1 \mid X) = P_{\text{fused}}(\text{SP} \mid X) \cdot
-/// \frac{P_{\text{hmm}}(C \ge \text{pos}_1 \mid X)}{P_{\text{hmm}}(\text{SP} \mid X)}$,
-/// honoring biochemical SPase-I `P1'/P2 == Pro` exclusion, Hessa TM1 competition, and upstream
-/// `.pdom`/3D-disulfide SP retraction (`INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`).
-pub(crate) fn fused_sp_cys_cleavage_posterior(
-    pos1: u16,
-    resolved_sp: ResolvedSignalPeptide,
-    hmm_resolved: pvault_core::biophysics::ResolvedSignalPeptide,
-    hmm: &pvault_core::biophysics::SignalPeptideHmmPosterior,
-    sp_post: &pvault_core::biophysics::NTermSpVsTm1Posterior,
-) -> f32 {
-    let sp_retracted_or_blocked = !resolved_sp.is_active()
-        && (hmm_resolved.has_signal_peptide
-            || sp_post.p_sp >= pvault_core::biophysics::CHOW_LOW_COST_INFO_POSITIVE_MIN);
-    if sp_retracted_or_blocked
-        || !hmm.p_sp.is_finite()
-        || !sp_post.p_sp.is_finite()
-        || hmm.p_sp <= 0.0
-    {
-        return 0.0_f32;
-    }
-    let scale = (sp_post.p_sp / hmm.p_sp).clamp(0.0, 1.0);
-    (hmm.p_cleaved_before(pos1) * scale).clamp(0.0, 1.0)
-}
-
 /// Resolves the probabilistic `SP-vs-TM1` posterior strictly for non-retracted, non-canonical
 /// signal-peptide evaluations in the exact coordinate frame where the active SP originated
 /// (`INV-AUDIT-BAYESIAN-CALIBRATION-1`, `INV-P3B-HONEST-1D-SP-NO-OVERRIDE-2`,
@@ -4099,7 +4073,6 @@ fn resolve_chain_msa_neff_and_source(
 
 /// Canonical Pfam `PF07654` (`C1-set`) domain label matcher re-exported for `coherence.rs` Rule 32
 /// and `diagnostics_view.rs` (`INV-1B-2`, `RW-1`).
-pub(crate) use super::linkers_orthologs::is_ig_c1_set_pfam_family_name as is_ig_c1_set_domain_label;
 use super::linkers_orthologs::is_znf_pfam_domain_label;
 
 /// Applies Stage 4 composite-3D domain fallback (`INV-W4A-9`).
@@ -5296,6 +5269,7 @@ fn empty_unaligned_dms_report(
         window_cols: 0,
         evaluated_single_mutants: 0,
         beneficial_single_count: Some(0),
+        max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
         mutable_columns_count: 0,
         locked_columns_count: 0,
         locked_positions: Vec::new(),

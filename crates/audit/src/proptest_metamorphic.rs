@@ -171,8 +171,10 @@ proptest! {
         prop_assert_eq!(usize::from(cp.mature_len), mature_res.len());
         let mature_mw = cp.mature_mw_da.expect("canonical mature_mw_da");
         prop_assert!((mature_mw - direct_bio.mw_da).abs() < 1e-2);
-        prop_assert!((cp.mature_pi - direct_bio.pi).abs() < 1e-3);
-        prop_assert!((cp.mature_charge_ph74 - direct_bio.net_charge_ph74).abs() < 1e-3);
+        prop_assert!((cp.mature_pi.expect("mature_pi") - direct_bio.pi).abs() < 1e-3);
+        prop_assert!(
+            (cp.mature_charge_ph74.expect("mature_z74") - direct_bio.net_charge_ph74).abs() < 1e-3
+        );
         prop_assert_eq!(
             cp.neo_n_terminus,
             mature_slice.chars().next().expect("non-empty mature")
@@ -186,8 +188,16 @@ proptest! {
             .expect("mature construct audit");
         let cp_mature = rep_mature.chains[0].cleavage_profile.as_ref().expect("cp");
         prop_assert!((mature_mw - cp_mature.mature_mw_da.expect("mature_mw_da")).abs() < 1e-2);
-        prop_assert!((cp.mature_pi - cp_mature.mature_pi).abs() < 1e-3);
-        prop_assert!((cp.mature_charge_ph74 - cp_mature.mature_charge_ph74).abs() < 1e-3);
+        prop_assert!(
+            (cp.mature_pi.expect("mature_pi") - cp_mature.mature_pi.expect("mature_pi2")).abs()
+                < 1e-3
+        );
+        prop_assert!(
+            (cp.mature_charge_ph74.expect("mature_z74")
+                - cp_mature.mature_charge_ph74.expect("mature_z74_2"))
+            .abs()
+                < 1e-3
+        );
         prop_assert_eq!(cp.mature_a280_molar, cp_mature.mature_a280_molar);
     }
 

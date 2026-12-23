@@ -29,8 +29,7 @@ use crate::chain_eval::biology::{CompartmentHintFlags, IgBiologyClass, Taxonomic
 use crate::chain_eval::{
     AuditSuiteRequest, ComplexStoichiometryKind, ContextualMotifContext, DomainCompleteness,
     EvaluatedChainKind, FitnessEvalOutcome, MembraneZeroTmPolicy, OneDDiagnosticsContext,
-    PendingMultimerOddCysSecreted, SpCleavedCysAdjustment, SurfaceCysEval, VaultDepthClass,
-    partition_chain_motifs,
+    SurfaceCysEval, VaultDepthClass, partition_chain_motifs,
 };
 use crate::diagnostics::multimer::{
     ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
@@ -41,9 +40,8 @@ use crate::diagnostics::{
     TopoAuditSkipState, VepAuditSkipState, emit_host_compatibility_skipped, emit_slice_diagnostics,
 };
 use crate::dto::{
-    AuditDetailLevel, AuditObservationDto, AuditPolicyContext, ChainSurfaceAuditDto,
-    ConstructAuditQuery, CovalentComplexBufferComponentDto, DiagnosticActionKind,
-    PdbSubunitMappingDto, SharedPdbAssemblyDto,
+    AuditDetailLevel, AuditPolicyContext, ChainSurfaceAuditDto, ConstructAuditQuery,
+    CovalentComplexBufferComponentDto, DiagnosticActionKind,
 };
 use crate::fasta_input::{RawToExpressedCoordMap, finalize_normalized_report};
 use crate::sibling_assembly::SequenceEquivalencePartition;
@@ -117,12 +115,10 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         chain_kind: EvaluatedChainKind::FullProtein,
         policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
         stoichiometry: ComplexStoichiometryKind::Monomer,
-        sp_cys_adjustment: &SpCleavedCysAdjustment::None,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
         suite: AuditSuiteRequest::default(),
         biology: derive_test_biology_class(&chain),
         one_d_ctx: OneDDiagnosticsContext::default(),
-        post_sp_cys_count: 71, // 35*2 + 1 free = 71 (fully modeled odd!)
-        lipobox_cys_status: crate::chain_eval::LipoboxMatureCysStatus::AbsentOrAlreadyBonded,
         tm_spans: &[],
         liability_motifs: &[],
         selenocysteine_positions: &[],
@@ -160,13 +156,13 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
             .message
     };
 
-    // A1: "mature Cys" wording (never "unaccounted Cys").
-    let odd_msg = msg(TestDiagCode::Observation(
-        AuditObservationCode::OddCysteineCountSecreted,
-    ));
+    // Wave 2 (`RCA-6`): ODD_CYSTEINE_COUNT_SECRETED is retired; direct structural conflicts
+    // (`EXCISED_DISULFIDE_PARTNER`) remain active.
     assert!(
-        odd_msg.contains("71 mature Cys") && !odd_msg.contains("unaccounted Cys"),
-        "{odd_msg}"
+        !flat
+            .iter()
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "ODD_CYSTEINE_COUNT_SECRETED must never be emitted"
     );
 
     // A6: MutatedToNonCys substitution prose.
@@ -517,9 +513,7 @@ fn mk_b5_chain_summary(
     chain_id: u32,
     identical_to: Option<u32>,
     seq: &str,
-    mature_cys: u16,
     interchain_cys: u16,
-    deferred_odd: bool,
 ) -> crate::ChainEvaluatedSummary {
     let residues = parse_res(seq);
     let mut dto = make_minimal_chain_dto(&residues);
@@ -528,20 +522,10 @@ fn mk_b5_chain_summary(
     let buf = evaluate_isoelectric_buffer_audit(&residues);
     let mut s = summary_from_test_chain(&dto);
     s.buffer_audit = buf;
+    s.buffer_ionizable_ambiguous =
+        pvault_core::biophysics::IonizableAmbiguousMask::from_residues(&residues);
     s.covalent_charge_input = CovalentChainChargeInput::from_mature_residues(&residues);
-    s.mature_non_metal_non_lipobox_cys_count = mature_cys;
     s.interchain_disulfide_cys_count = interchain_cys;
-    if deferred_odd {
-        s.pending_unmodeled_odd_cys_secreted = Some(PendingMultimerOddCysSecreted {
-            unmodeled_cys_count: 1,
-            observation: AuditObservationDto::for_chain(
-                chain_id,
-                Vec::new(),
-                AuditObservationCode::OddCysteineCountSecreted,
-                format!("Deferred odd Cys on chain #{chain_id}"),
-            ),
-        });
-    }
     s
 }
 
@@ -560,44 +544,18 @@ fn mk_partition(seqs: &[&str]) -> SequenceEquivalencePartition {
     SequenceEquivalencePartition::from_parsed_chains(&parsed)
 }
 
-fn mk_shared_asm(pdb_id: &str, pairs: &[(u32, u8)]) -> SharedPdbAssemblyDto {
-    SharedPdbAssemblyDto {
-        pdb_id: pdb_id.to_owned(),
-        max_tm_score: Some(0.95),
-        max_pct_id_1d: pairs.iter().map(|p| p.1).max().unwrap_or(0),
-        max_cov_query: 95,
-        resolution_angstroms: Some(2.0),
-        subunit_mappings: pairs
-            .iter()
-            .enumerate()
-            .map(|(i, &(cid, pid))| {
-                let pdb_chain = format!("{}", (b'A' + u8::try_from(i).unwrap_or(0)) as char);
-                PdbSubunitMappingDto {
-                    query_chain_id: cid,
-                    template_accession: format!("{pdb_id}_{pdb_chain}"),
-                    pdb_chain,
-                    pct_id_1d: pid,
-                    cov_query: 95,
-                    cov_target: 95,
-                    tm_score: Some(0.95),
-                }
-            })
-            .collect(),
-    }
-}
-
 #[test]
-fn wave8_a2_covalent_components_and_b5_two_phase_permutation_invariant_parity() {
+fn wave8_a2_covalent_components_and_summary_detail_clearing() {
     const SEQ_HC: &str = "MKKKKKAAAAAVVVVVLLLLLDDDDDEEEEEGGGGGHHHHH";
     const SEQ_LC: &str = "MEEEEEDDDDDAAAAAVVVVVLLLLLKKKKKGGGGGSSSSS";
     const SEQ_AG: &str = "MTTTTTSSSSSNNNNNQQQQQAAAAAVVVVVLLLLLIIIII";
     const SEQ_B2: &str = "MYYYYYWWWWWFFFFFAAAAAVVVVVLLLLLKKKKKRRRRR";
 
     // 1. A2: Two disjoint covalent components `[1, 2]` + `[3, 4]` + Detail Summary clearing.
-    let s1 = mk_b5_chain_summary(1, None, SEQ_HC, 11, 1, false);
-    let s2 = mk_b5_chain_summary(2, None, SEQ_LC, 5, 0, true);
-    let s3 = mk_b5_chain_summary(3, None, SEQ_AG, 3, 1, false);
-    let s4 = mk_b5_chain_summary(4, None, SEQ_B2, 1, 0, true);
+    let s1 = mk_b5_chain_summary(1, None, SEQ_HC, 1);
+    let s2 = mk_b5_chain_summary(2, None, SEQ_LC, 0);
+    let s3 = mk_b5_chain_summary(3, None, SEQ_AG, 1);
+    let s4 = mk_b5_chain_summary(4, None, SEQ_B2, 0);
     let part4 = mk_partition(&[SEQ_HC, SEQ_LC, SEQ_AG, SEQ_B2]);
     let mut sink_2comp = DiagnosticSink::new();
     let out_2comp = emit_complex_isoelectric_and_buffer_diagnostics(
@@ -608,7 +566,6 @@ fn wave8_a2_covalent_components_and_b5_two_phase_permutation_invariant_parity() 
             cargo_core_classes: &part4,
             expressed_identity_classes: &part4,
             covalent_disulfide_edges: &[(0, 1), (2, 3)],
-            shared_pdb_assemblies: &[],
             intent: ConstructCompartmentIntent::Secreted,
         },
         &mut sink_2comp,
@@ -626,14 +583,13 @@ fn wave8_a2_covalent_components_and_b5_two_phase_permutation_invariant_parity() 
         out_2comp.complex_buffer_audit,
         Some(out_2comp.covalent_complex_components[0].buffer_audit)
     );
-    // Both deferred LC (#2) and B2 (#4) are balanced locally in Phase 1 -> 0 odd-Cys emitted.
+    // Zero ODD_CYSTEINE_COUNT_SECRETED (retired in Wave 2 RCA-6).
     let flat_2comp = flatten_check_emissions(&sink_2comp.into_emissions(), &[]);
     assert!(
         !flat_2comp
             .iter()
-            .any(|d| d.code
-                == TestDiagCode::Observation(AuditObservationCode::OddCysteineCountSecreted)),
-        "Both covalent components balanced in Phase 1: {flat_2comp:?}"
+            .any(|d| d.code.as_str() == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "ODD_CYSTEINE_COUNT_SECRETED must never emit: {flat_2comp:?}"
     );
 
     // Detail projection: `!include_curves` strips curves; `Summary` clears both top-level fields.
@@ -656,176 +612,4 @@ fn wave8_a2_covalent_components_and_b5_two_phase_permutation_invariant_parity() 
     assert!(rep.covalent_complex_components.is_empty());
     let comp_check: Vec<CovalentComplexBufferComponentDto> = out_2comp.covalent_complex_components;
     assert_eq!(comp_check.len(), 2);
-}
-
-#[test]
-fn wave8_b5_permutation_invariance_and_2x2_stoichiometry() {
-    const SEQ_HC: &str = "MKKKKKAAAAAVVVVVLLLLLDDDDDEEEEEGGGGGHHHHH";
-    const SEQ_LC: &str = "MEEEEEDDDDDAAAAAVVVVVLLLLLKKKKKGGGGGSSSSS";
-    const SEQ_AG: &str = "MTTTTTSSSSSNNNNNQQQQQAAAAAVVVVVLLLLLIIIII";
-
-    // B5 Permutation Invariance (`>Ag, >HC, >LC` vs `>HC, >LC, >Ag`):
-    // `HC(11, inter=1)` and `LC(5, deferred)` share covalent edge, while `Ag(3, deferred)` only
-    // shares a >=80% PDB assembly with HC. In BOTH chain orderings, Phase 1 MUST balance LC
-    // against HC first so `Ag` ALWAYS emits `ODD_CYSTEINE_COUNT_SECRETED` and `LC` is suppressed!
-    let run_hc_lc_ag = |ag_first: bool| -> Vec<Option<u32>> {
-        let (seqs, sums, edges, asm) = if ag_first {
-            (
-                [SEQ_AG, SEQ_HC, SEQ_LC],
-                vec![
-                    mk_b5_chain_summary(1, None, SEQ_AG, 3, 0, true),
-                    mk_b5_chain_summary(2, None, SEQ_HC, 11, 1, false),
-                    mk_b5_chain_summary(3, None, SEQ_LC, 5, 0, true),
-                ],
-                vec![(1usize, 2usize)],
-                vec![mk_shared_asm("6BI2", &[(1, 95), (2, 99), (3, 99)])],
-            )
-        } else {
-            (
-                [SEQ_HC, SEQ_LC, SEQ_AG],
-                vec![
-                    mk_b5_chain_summary(1, None, SEQ_HC, 11, 1, false),
-                    mk_b5_chain_summary(2, None, SEQ_LC, 5, 0, true),
-                    mk_b5_chain_summary(3, None, SEQ_AG, 3, 0, true),
-                ],
-                vec![(0usize, 1usize)],
-                vec![mk_shared_asm("6BI2", &[(1, 99), (2, 99), (3, 95)])],
-            )
-        };
-        let p = mk_partition(&seqs);
-        let mut sink = DiagnosticSink::new();
-        emit_complex_isoelectric_and_buffer_diagnostics(
-            &ComplexBufferEvalInput {
-                chain_summaries: &sums,
-                valid_indices: &[0, 1, 2],
-                stoichiometry: ComplexStoichiometryKind::Heteromer,
-                cargo_core_classes: &p,
-                expressed_identity_classes: &p,
-                covalent_disulfide_edges: &edges,
-                shared_pdb_assemblies: &asm,
-                intent: ConstructCompartmentIntent::Secreted,
-            },
-            &mut sink,
-        );
-        flatten_check_emissions(&sink.into_emissions(), &[])
-            .into_iter()
-            .filter(|d| {
-                d.code == TestDiagCode::Observation(AuditObservationCode::OddCysteineCountSecreted)
-            })
-            .map(|d| d.chain_id)
-            .collect()
-    };
-    assert_eq!(run_hc_lc_ag(true), vec![Some(1)]);
-    assert_eq!(run_hc_lc_ag(false), vec![Some(3)]);
-
-    // B5 `2:2` stoichiometry (`HC:HC:LC:LC`, gcd=2): Phase 2 `>=80%` assembly suppresses LC!
-    let p_2x2 = mk_partition(&[SEQ_HC, SEQ_HC, SEQ_LC, SEQ_LC]);
-    let sums_2x2 = vec![
-        mk_b5_chain_summary(1, None, SEQ_HC, 11, 1, false),
-        mk_b5_chain_summary(2, Some(1), SEQ_HC, 11, 1, false),
-        mk_b5_chain_summary(3, None, SEQ_LC, 5, 0, true),
-        mk_b5_chain_summary(4, Some(3), SEQ_LC, 5, 0, false),
-    ];
-    let mut sink_2x2 = DiagnosticSink::new();
-    emit_complex_isoelectric_and_buffer_diagnostics(
-        &ComplexBufferEvalInput {
-            chain_summaries: &sums_2x2,
-            valid_indices: &[0, 1, 2, 3],
-            stoichiometry: ComplexStoichiometryKind::Heteromer,
-            cargo_core_classes: &p_2x2,
-            expressed_identity_classes: &p_2x2,
-            covalent_disulfide_edges: &[],
-            shared_pdb_assemblies: &[mk_shared_asm("6BI2", &[(1, 99), (3, 99)])],
-            intent: ConstructCompartmentIntent::Secreted,
-        },
-        &mut sink_2x2,
-    );
-    assert!(
-        !flatten_check_emissions(&sink_2x2.into_emissions(), &[])
-            .iter()
-            .any(|d| d.code
-                == TestDiagCode::Observation(AuditObservationCode::OddCysteineCountSecreted)),
-        "2:2 HC:HC:LC:LC with >=80% shared assembly must suppress LC odd-Cys"
-    );
-}
-
-#[test]
-fn wave8_b5_asymmetric_even_conservation_and_low_id_guards() {
-    const SEQ_HC: &str = "MKKKKKAAAAAVVVVVLLLLLDDDDDEEEEEGGGGGHHHHH";
-    const SEQ_LC: &str = "MEEEEEDDDDDAAAAAVVVVVLLLLLKKKKKGGGGGSSSSS";
-    const SEQ_AG: &str = "MTTTTTSSSSSNNNNNQQQQQAAAAAVVVVVLLLLLIIIII";
-
-    let count_odd = |seqs: &[&str],
-                     sums: &[crate::ChainEvaluatedSummary],
-                     edges: &[(usize, usize)],
-                     asm: &[SharedPdbAssemblyDto]| {
-        let p = mk_partition(seqs);
-        let valid: Vec<usize> = (0..seqs.len()).collect();
-        let mut sink = DiagnosticSink::new();
-        emit_complex_isoelectric_and_buffer_diagnostics(
-            &ComplexBufferEvalInput {
-                chain_summaries: sums,
-                valid_indices: &valid,
-                stoichiometry: ComplexStoichiometryKind::Heteromer,
-                cargo_core_classes: &p,
-                expressed_identity_classes: &p,
-                covalent_disulfide_edges: edges,
-                shared_pdb_assemblies: asm,
-                intent: ConstructCompartmentIntent::Secreted,
-            },
-            &mut sink,
-        );
-        flatten_check_emissions(&sink.into_emissions(), &[])
-            .iter()
-            .filter(|d| {
-                d.code == TestDiagCode::Observation(AuditObservationCode::OddCysteineCountSecreted)
-            })
-            .count()
-    };
-
-    // Asymmetric `1:2` (`HC:LC:LC`) MUST NOT suppress in EITHER Phase 1 or Phase 2!
-    let sums_1x2 = vec![
-        mk_b5_chain_summary(1, None, SEQ_HC, 11, 1, false),
-        mk_b5_chain_summary(2, None, SEQ_LC, 5, 0, true),
-        mk_b5_chain_summary(3, Some(2), SEQ_LC, 5, 0, false),
-    ];
-    let asm_1x2 = [mk_shared_asm("6BI2", &[(1, 99), (2, 99)])];
-    assert_eq!(
-        count_odd(&[SEQ_HC, SEQ_LC, SEQ_LC], &sums_1x2, &[(0, 1)], &asm_1x2),
-        1
-    );
-    assert_eq!(
-        count_odd(&[SEQ_HC, SEQ_LC, SEQ_LC], &sums_1x2, &[], &asm_1x2),
-        1
-    );
-
-    // Even-Cys deferred chain `D(6 Cys)` + `P(5 Cys, inter=1)` MUST emit (does not flip parity).
-    let sums_even = vec![
-        mk_b5_chain_summary(1, None, SEQ_HC, 5, 1, false),
-        mk_b5_chain_summary(2, None, SEQ_LC, 6, 1, true),
-    ];
-    assert_eq!(
-        count_odd(&[SEQ_HC, SEQ_LC], &sums_even, &[(0, 1)], &asm_1x2),
-        1
-    );
-
-    // `A + B + P` 1-to-1 conservation: at most 1 suppressed, the second MUST emit!
-    let sums_abp = vec![
-        mk_b5_chain_summary(1, None, SEQ_HC, 5, 0, true),
-        mk_b5_chain_summary(2, None, SEQ_LC, 5, 0, true),
-        mk_b5_chain_summary(3, None, SEQ_AG, 11, 1, false),
-    ];
-    let asm_abp = [mk_shared_asm("6BI2", &[(1, 99), (2, 99), (3, 99)])];
-    assert_eq!(
-        count_odd(&[SEQ_HC, SEQ_LC, SEQ_AG], &sums_abp, &[], &asm_abp),
-        1
-    );
-
-    // Low-identity (`< 80%`) `shared_pdb_assemblies` MUST NOT suppress!
-    let sums_low = vec![
-        mk_b5_chain_summary(1, None, SEQ_HC, 11, 1, false),
-        mk_b5_chain_summary(2, None, SEQ_LC, 5, 0, true),
-    ];
-    let asm_low = [mk_shared_asm("7PKL", &[(1, 42), (2, 99)])];
-    assert_eq!(count_odd(&[SEQ_HC, SEQ_LC], &sums_low, &[], &asm_low), 1);
 }

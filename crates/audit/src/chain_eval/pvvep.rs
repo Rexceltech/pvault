@@ -2201,7 +2201,6 @@ fn classify_pairwise_edits(query: &[Residue], reference: &[Residue]) -> Pairwise
 pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
     pub(crate) model: &'a MappedPvvepModel,
     pub(crate) query_residues: &'a [Residue],
-    pub(crate) query_start_offset0: usize,
     pub(crate) ref_residues: &'a [Residue],
     pub(crate) reference_accession: Option<String>,
     pub(crate) p3d_opt: Option<&'a PrecomputedCluster3d>,
@@ -2264,8 +2263,6 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 fitness_source: Some(fitness_source),
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
-                top_stabilizing: Vec::new(),
-                top_compensatory_pairs: Vec::new(),
             },
             evo_indep_bits: has_evo.then_some(0.0),
             evo_total_bits: has_evo.then_some(0.0),
@@ -2281,61 +2278,13 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
         true,
         inp.p3d_opt.is_some(),
     ))?;
-    let cached_oligomer = inp
-        .p3d_opt
-        .and_then(|p3d| cache.resolve_or_cache_oligomer_context(p3d));
-    let lock_mask = crate::vep_landscape::extract_functional_lock_mask_fast(
-        &landscape.ref_residues,
-        inp.p3d_opt,
-        cache.p3d_reader.as_deref(),
-        cache.tax_reader.as_deref(),
-        cached_oligomer
-            .as_deref()
-            .and_then(|c| c.interface_mask.as_deref()),
-    );
     score_single_construct_on_landscape(
         &landscape,
         inp.query_residues,
-        inp.query_start_offset0,
         inp.reference_accession.clone(),
-        &lock_mask,
         inp.intent,
         inp.layer2_ctx,
     )
-}
-
-fn build_highlight_frame_map<'a>(
-    ref_residues: &[Residue],
-    query_residues: &'a [Residue],
-    query_start_offset0: usize,
-) -> crate::vep_landscape::ConstructHighlightFrameMap<'a> {
-    if query_residues.len() == ref_residues.len() {
-        return crate::vep_landscape::ConstructHighlightFrameMap::Contiguous {
-            query_start_offset0,
-            query_residues,
-        };
-    }
-    let mut ref_to_query0 = vec![None; ref_residues.len()];
-    if let Some((_, proj)) = super::domain_cover::align_query_slice_to_explicit_parent_with_proj(
-        query_residues,
-        ref_residues,
-        None,
-        query_start_offset0 == 0,
-    ) {
-        for q0 in 0..query_residues.len() {
-            if let Some(p0) = proj.project_raw_0based(q0) {
-                let r0 = p0.as_usize();
-                if r0 < ref_to_query0.len() && ref_to_query0[r0].is_none() {
-                    ref_to_query0[r0] = Some(q0);
-                }
-            }
-        }
-    }
-    crate::vep_landscape::ConstructHighlightFrameMap::Mapped {
-        query_start_offset0,
-        ref_to_query0,
-        query_residues,
-    }
 }
 
 fn pure_substitution_pct_id_1dp(ref_len: usize, num_muts: usize) -> f32 {
@@ -2354,19 +2303,11 @@ fn pure_substitution_pct_id_1dp(ref_len: usize, num_muts: usize) -> f32 {
 fn score_single_construct_on_landscape(
     landscape: &PvvepProteinLandscape,
     query_residues: &[Residue],
-    query_start_offset0: usize,
     reference_accession: Option<String>,
-    lock_mask: &[u8],
     intent: pvault_core::biophysics::ConstructCompartmentIntent,
     layer2_ctx: Option<&AuditIndelLayer2Context>,
 ) -> Option<PvvepSingleScoredResult> {
-    let frame_map =
-        build_highlight_frame_map(&landscape.ref_residues, query_residues, query_start_offset0);
-    let (top_stabilizing, top_compensatory_pairs) =
-        crate::vep_landscape::extract_compact_fitness_highlights_bits(
-            landscape, lock_mask, &frame_map, 3, 2, 16,
-        );
-    let mut res = match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
+    let res = match classify_pairwise_edits(query_residues, &landscape.ref_residues) {
         PairwiseEditClassification::ExactWt => {
             build_exact_wt_single_result(landscape, reference_accession, 100.0)
         }
@@ -2387,8 +2328,6 @@ fn score_single_construct_on_landscape(
             layer2_ctx,
         )?,
     };
-    res.summary.top_stabilizing = top_stabilizing;
-    res.summary.top_compensatory_pairs = top_compensatory_pairs;
     Some(res)
 }
 
@@ -2413,8 +2352,6 @@ fn build_exact_wt_single_result(
             fitness_source: Some(landscape.fitness_source),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         },
         evo_indep_bits: landscape.has_evo().then_some(0.0),
         evo_total_bits: landscape.has_evo().then_some(0.0),
@@ -2467,8 +2404,6 @@ fn score_pure_substitutions_single_result(
             fitness_source: Some(landscape.fitness_source),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         },
         evo_indep_bits: scored.evo_indep_bits,
         evo_total_bits: scored.evo_total_bits,
@@ -2546,8 +2481,6 @@ fn score_indel_single_result(
             fitness_source: Some(landscape.fitness_source),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
-            top_stabilizing: Vec::new(),
-            top_compensatory_pairs: Vec::new(),
         },
         evo_indep_bits: landscape.has_evo().then_some(total_bits),
         evo_total_bits: landscape.has_evo().then_some(total_bits),
@@ -3059,8 +2992,6 @@ fn build_exact_wt_vep_3d_only_summary(
         fitness_source: Some(FitnessSource::Pvvep3dOnly),
         fitness_scope: None,
         unscored_out_of_domain_positions: Vec::new(),
-        top_stabilizing: Vec::new(),
-        top_compensatory_pairs: Vec::new(),
     }
 }
 
@@ -3090,7 +3021,6 @@ fn score_3d_only_parent_slice<S: VaultStorage>(
     inp: &Pvvep3dOnlyEvalInput<'_>,
     parent_label: &str,
     slice: &GlocalVepParentSlice<'_>,
-    query_start_offset0: usize,
     cache: &mut ChainVepCache,
 ) -> Option<ConstructFitnessSummary> {
     let landscape = cache.get_or_build_landscape::<S>(&PvvepLandscapeRequest::unwindowed(
@@ -3101,25 +3031,13 @@ fn score_3d_only_parent_slice<S: VaultStorage>(
         false,
         true,
     ))?;
-    let cached_oligomer = cache.resolve_or_cache_oligomer_context(inp.p3d);
-    let lock_mask = crate::vep_landscape::extract_functional_lock_mask_fast(
-        &landscape.ref_residues,
-        Some(inp.p3d),
-        cache.p3d_reader.as_deref(),
-        cache.tax_reader.as_deref(),
-        cached_oligomer
-            .as_deref()
-            .and_then(|c| c.interface_mask.as_deref()),
-    );
     let sub_layer2 = inp
         .parent_layer2_ctx
         .map(|ctx| slice_layer2_ctx_to_parent_sub(ctx, slice.p_lo, slice.p_hi));
     score_single_construct_on_landscape(
         &landscape,
         slice.mature_sub,
-        query_start_offset0,
         Some(parent_label.to_owned()),
-        &lock_mask,
         inp.intent,
         sub_layer2.as_ref(),
     )
@@ -3178,13 +3096,7 @@ fn evaluate_pvvep_3d_only_with_explicit_parent<S: VaultStorage>(
     let mut summary = if is_exact_wt && inp.preserve_exact_wt_zero_nn {
         build_exact_wt_vep_3d_only_summary(100.0, Some(parent.label.clone()))
     } else {
-        score_3d_only_parent_slice::<S>(
-            inp,
-            &parent.label,
-            &slice,
-            inp.mature_start_offset0.saturating_add(slice.q_lo),
-            cache,
-        )?
+        score_3d_only_parent_slice::<S>(inp, &parent.label, &slice, cache)?
     };
 
     if summary.mutated_positions > 0 && !aln_stats.has_modeled_mutation {
@@ -5372,6 +5284,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
         window_cols: mutable_u16.saturating_add(locked_u16),
         evaluated_single_mutants: spectrum.evaluated_single_mutants,
         beneficial_single_count: Some(spectrum.beneficial_single_count),
+        max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
         mutable_columns_count: mutable_u16,
         locked_columns_count: locked_u16,
         locked_positions,
