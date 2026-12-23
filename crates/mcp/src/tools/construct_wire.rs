@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SUMMARY_HEADER_CHARS: usize = 64;
 const MAX_SUMMARY_LEADERBOARD_LABEL_CHARS: usize = 48;
-const MAX_SUMMARY_INLINE_LEADERBOARD_ROWS: usize = 64;
+const MAX_SUMMARY_INLINE_LEADERBOARD_ROWS: usize = 16;
 const MAX_CHAIN_TOP_ISSUE_CODES: usize = 4;
 const MAX_REPORT_TOP_ISSUE_CODES: usize = 12;
 
@@ -82,6 +82,12 @@ pub(crate) struct CompactChainFitnessSummaryDto {
     pub(crate) additive_delta_e: f32,
     /// Pairwise `J_ij` + Hopfield epistatic `ΔE` in calibrated log-odds bits.
     pub(crate) epistatic_delta_e: f32,
+    /// 3D-contact-local `Struct3dTowerV4` epistatic `ΔE` in calibrated bits (`None` for `< 2` mutations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delta_e_epi_struct3d: Option<f32>,
+    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic `ΔE` in calibrated bits (`None` for `< 2` mutations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delta_e_epi_evo: Option<f32>,
     /// Total fused `ΔE` (`additive + epistatic`) in calibrated log-odds bits.
     pub(crate) total_delta_e: f32,
     /// Decomposed `Struct3dTower` 3D structural pillar $\Delta E$ in calibrated log-odds bits (`log2`; `None` if 3D absent).
@@ -103,6 +109,8 @@ impl CompactChainFitnessSummaryDto {
         Self {
             additive_delta_e: s.delta_e_indep,
             epistatic_delta_e: s.delta_e_epistatic,
+            delta_e_epi_struct3d: s.delta_e_epi_struct3d,
+            delta_e_epi_evo: s.delta_e_epi_evo,
             total_delta_e: s.delta_e_total,
             struct3d_delta_e: s.struct3d_delta_e,
             evo_delta_e: s.evo_delta_e,
@@ -196,6 +204,10 @@ pub(crate) struct CompactBatchRankRowDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) delta_e_epistatic: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delta_e_epi_struct3d: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) delta_e_epi_evo: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) struct3d_delta_e: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) effect_class: Option<MutationalEffectClass>,
@@ -213,6 +225,35 @@ pub(crate) struct CompactBatchRankRowDto {
     pub(crate) struct3d_status: Option<pvault_core::epistasis::BatchStruct3dStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) unmodeled_3d_sites: Vec<ConstructPos1>,
+}
+
+/// Closed 1-byte provenance describing how an overflowed `batch_leaderboard` was truncated on
+/// [`McpAuditExecutiveSummaryResponse`] (`size_of == 1`, `Option == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LeaderboardTruncationMode {
+    /// Both top-ranked (head) and worst-ranked/most pathogenic (tail) rows retained (`len >= 2`, middle elided).
+    HeadAndTail = 1,
+    /// Tight byte-budget trimming left only the top-1 head row (`len == 1`, zero tail rows).
+    HeadOnly = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<LeaderboardTruncationMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<LeaderboardTruncationMode>>() == 1);
+
+impl LeaderboardTruncationMode {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn resolve(retained_len: usize, omitted_count: usize) -> Option<Self> {
+        if omitted_count == 0 || retained_len == 0 {
+            None
+        } else if retained_len >= 2 {
+            Some(Self::HeadAndTail)
+        } else {
+            Some(Self::HeadOnly)
+        }
+    }
 }
 
 /// Compact `<= 6,144 B` Executive Summary emitted when a construct audit exceeds `8,192 B` or
@@ -253,6 +294,8 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) batch_leaderboard: Vec<CompactBatchRankRowDto>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_leaderboard_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) leaderboard_truncation_mode: Option<LeaderboardTruncationMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dms_window: Option<WindowedDmsReport>,
     #[serde(skip_serializing_if = "is_zero_usize")]
@@ -303,7 +346,11 @@ pub(crate) fn apply_default_mcp_inline_trim(
         }
         if !cfg.explicit_include_epistasis {
             ch.epistasis = None;
-            if ch.construct_fitness.is_none() {
+            let is_analytical_msa = ch.construct_fitness.as_ref().is_some_and(|f| {
+                f.fitness_source
+                    == Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback)
+            });
+            if !is_analytical_msa {
                 ch.epistasis_gating_mode = None;
                 ch.epistasis_contact_source = None;
                 ch.epistasis_contact_template = None;
@@ -527,39 +574,64 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
         .collect()
 }
 
+fn project_compact_leaderboard_row(
+    entry: &pvault_core::epistasis::ConstructBatchRankEntry,
+) -> CompactBatchRankRowDto {
+    CompactBatchRankRowDto {
+        rank: entry.rank,
+        construct_label: truncate_header_utf8(
+            &entry.construct_label,
+            MAX_SUMMARY_LEADERBOARD_LABEL_CHARS,
+        ),
+        status: entry.status,
+        composite_score: entry.composite_score,
+        evo_delta_e: entry.evo_delta_e,
+        delta_e_epistatic: entry.delta_e_epistatic,
+        delta_e_epi_struct3d: entry.delta_e_epi_struct3d,
+        delta_e_epi_evo: entry.delta_e_epi_evo,
+        struct3d_delta_e: entry.struct3d_delta_e,
+        effect_class: entry.effect_class,
+        ultraconserved_violations: entry.ultraconserved_violations,
+        unscored_positions: entry.unscored_positions.clone(),
+        primary_edit: entry.primary_edit.clone(),
+        site: entry.site.clone(),
+        breaks_3d_disulfide: entry.breaks_3d_disulfide,
+        struct3d_status: entry.struct3d_status,
+        unmodeled_3d_sites: entry.unmodeled_3d_sites.clone(),
+    }
+}
+
 fn build_compact_leaderboard_rows(
     report: &ConstructAuditReportDto,
-) -> (Vec<CompactBatchRankRowDto>, usize) {
+) -> (
+    Vec<CompactBatchRankRowDto>,
+    usize,
+    Option<LeaderboardTruncationMode>,
+) {
     let Some(entries) = report.batch_leaderboard.as_deref() else {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, None);
     };
-    let take_n = entries.len().min(MAX_SUMMARY_INLINE_LEADERBOARD_ROWS);
-    let omitted = entries.len().saturating_sub(take_n);
-    let rows = entries
-        .iter()
-        .take(take_n)
-        .map(|entry| CompactBatchRankRowDto {
-            rank: entry.rank,
-            construct_label: truncate_header_utf8(
-                &entry.construct_label,
-                MAX_SUMMARY_LEADERBOARD_LABEL_CHARS,
-            ),
-            status: entry.status,
-            composite_score: entry.composite_score,
-            evo_delta_e: entry.evo_delta_e,
-            delta_e_epistatic: entry.delta_e_epistatic,
-            struct3d_delta_e: entry.struct3d_delta_e,
-            effect_class: entry.effect_class,
-            ultraconserved_violations: entry.ultraconserved_violations,
-            unscored_positions: entry.unscored_positions.clone(),
-            primary_edit: entry.primary_edit.clone(),
-            site: entry.site.clone(),
-            breaks_3d_disulfide: entry.breaks_3d_disulfide,
-            struct3d_status: entry.struct3d_status,
-            unmodeled_3d_sites: entry.unmodeled_3d_sites.clone(),
-        })
-        .collect();
-    (rows, omitted)
+    if entries.len() <= MAX_SUMMARY_INLINE_LEADERBOARD_ROWS {
+        let rows = entries
+            .iter()
+            .map(project_compact_leaderboard_row)
+            .collect();
+        return (rows, 0, None);
+    }
+    let head = MAX_SUMMARY_INLINE_LEADERBOARD_ROWS / 2;
+    let tail = MAX_SUMMARY_INLINE_LEADERBOARD_ROWS - head;
+    let omitted = entries
+        .len()
+        .saturating_sub(MAX_SUMMARY_INLINE_LEADERBOARD_ROWS);
+    let mut rows = Vec::with_capacity(MAX_SUMMARY_INLINE_LEADERBOARD_ROWS);
+    rows.extend(entries[..head].iter().map(project_compact_leaderboard_row));
+    rows.extend(
+        entries[entries.len() - tail..]
+            .iter()
+            .map(project_compact_leaderboard_row),
+    );
+    let mode = LeaderboardTruncationMode::resolve(rows.len(), omitted);
+    (rows, omitted, mode)
 }
 
 fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
@@ -586,8 +658,19 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
         summary.dms_window = None;
         return true;
     }
-    if summary.batch_leaderboard.pop().is_some() {
+    if !summary.batch_leaderboard.is_empty() {
+        let len = summary.batch_leaderboard.len();
+        if len > 2 {
+            // Preserve both best (head) and worst/most pathogenic (tail) extremes.
+            summary.batch_leaderboard.remove(len / 2);
+        } else {
+            summary.batch_leaderboard.pop();
+        }
         summary.omitted_leaderboard_count = summary.omitted_leaderboard_count.saturating_add(1);
+        summary.leaderboard_truncation_mode = LeaderboardTruncationMode::resolve(
+            summary.batch_leaderboard.len(),
+            summary.omitted_leaderboard_count,
+        );
         return true;
     }
     if summary.chains.pop().is_some() {
@@ -613,7 +696,8 @@ pub(crate) fn build_executive_summary_under_budget(
     spill: AuditSpillPointers,
     req_id: &Value,
 ) -> anyhow::Result<Value> {
-    let (batch_leaderboard, omitted_leaderboard_count) = build_compact_leaderboard_rows(report);
+    let (batch_leaderboard, omitted_leaderboard_count, leaderboard_truncation_mode) =
+        build_compact_leaderboard_rows(report);
     let drill_down = spill
         .report_handle
         .map_or_else(BTreeMap::new, |h| build_audit_drilldown_map(h, report));
@@ -649,6 +733,7 @@ pub(crate) fn build_executive_summary_under_budget(
         batch_leaderboard_meta: report.batch_leaderboard_meta.clone(),
         batch_leaderboard,
         omitted_leaderboard_count,
+        leaderboard_truncation_mode,
         dms_window: report.dms_window.clone(),
         omitted_dms_count: 0,
         report_handle: spill.report_handle,
@@ -1480,6 +1565,8 @@ mod tests {
                     composite_score: Some(1.25 - (idx as f32) * 0.05),
                     evo_delta_e: Some(0.8),
                     delta_e_epistatic: Some(-0.1),
+                    delta_e_epi_struct3d: None,
+                    delta_e_epi_evo: None,
                     struct3d_delta_e: Some(0.55),
                     ultraconserved_violations: 1,
                     effect_class: Some(MutationalEffectClass::Beneficial),
@@ -1868,9 +1955,9 @@ mod tests {
 
     #[test]
     fn commit2_mcp_inline_trim_clears_dead_epistasis_gating_mode_when_fitness_absent() {
-        use pvault_core::epistasis::{ConstructFitnessSummary, EpistasisGatingMode};
+        use pvault_core::epistasis::{ConstructFitnessSummary, EpistasisGatingMode, FitnessSource};
 
-        let mut rep = make_synthetic_report(2, 16);
+        let mut rep = make_synthetic_report(3, 16);
         // Chain 0: no construct_fitness, epistasis stripped -> epistasis_gating_mode and
         // contact provenance must clear to None in lockstep (`INV-F2-CONTACT3D-PROVENANCE-3`).
         rep.chains[0].construct_fitness = None;
@@ -1878,10 +1965,21 @@ mod tests {
         rep.chains[0].epistasis_contact_source =
             Some(pvault_audit::EpistasisContactSource::ClusterCentroid3d);
         rep.chains[0].epistasis_contact_template = Some("AF-P04637-F1".to_owned());
-        // Chain 1: has construct_fitness -> epistasis_gating_mode & contact provenance preserved.
-        rep.chains[1].construct_fitness = Some(ConstructFitnessSummary::default());
+        // Chain 1: AnalyticalMsaFallback construct_fitness -> epistasis_gating_mode & contact provenance preserved.
+        rep.chains[1].construct_fitness = Some(ConstructFitnessSummary {
+            fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
+            ..ConstructFitnessSummary::default()
+        });
         rep.chains[1].epistasis_gating_mode = Some(EpistasisGatingMode::Contact3dGated);
         rep.chains[1].epistasis_contact_source =
+            Some(pvault_audit::EpistasisContactSource::ConstructTemplate3d);
+        // Chain 2: PVVEP08 construct_fitness without ColumnEpistasisReport -> cleared (`INV-MCP-FID-2`).
+        rep.chains[2].construct_fitness = Some(ConstructFitnessSummary {
+            fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            ..ConstructFitnessSummary::default()
+        });
+        rep.chains[2].epistasis_gating_mode = Some(EpistasisGatingMode::Contact3dGated);
+        rep.chains[2].epistasis_contact_source =
             Some(pvault_audit::EpistasisContactSource::ConstructTemplate3d);
 
         apply_default_mcp_inline_trim(
@@ -1903,6 +2001,8 @@ mod tests {
             rep.chains[1].epistasis_contact_source,
             Some(pvault_audit::EpistasisContactSource::ConstructTemplate3d)
         );
+        assert_eq!(rep.chains[2].epistasis_gating_mode, None);
+        assert_eq!(rep.chains[2].epistasis_contact_source, None);
     }
 
     #[test]
@@ -1912,6 +2012,8 @@ mod tests {
             mutated_positions: 2,
             delta_e_indep: -1.25,
             delta_e_epistatic: 0.45,
+            delta_e_epi_struct3d: Some(0.15),
+            delta_e_epi_evo: Some(0.30),
             delta_e_total: -0.80,
             effect_class: Some(MutationalEffectClass::NearlyNeutral),
             reference_accession: Some("P04637".to_owned()),
@@ -1955,6 +2057,8 @@ mod tests {
         let vf = &summary_val["chains"][0]["vep_fitness"];
         assert_eq!(vf["additive_delta_e"], serde_json::json!(-1.25));
         assert_eq!(vf["epistatic_delta_e"], serde_json::json!(0.45));
+        assert_eq!(vf["delta_e_epi_struct3d"], serde_json::json!(0.15));
+        assert_eq!(vf["delta_e_epi_evo"], serde_json::json!(0.3));
         assert_eq!(vf["total_delta_e"], serde_json::json!(-0.8));
         assert_eq!(vf["struct3d_delta_e"], serde_json::json!(-0.6));
         assert_eq!(vf["evo_delta_e"], serde_json::json!(-0.9));
@@ -1965,6 +2069,128 @@ mod tests {
         assert_eq!(
             vf["top_compensatory_pairs"][0]["pair"],
             serde_json::json!("A45V:K112E")
+        );
+    }
+
+    #[test]
+    fn batch_leaderboard_overflow_preserves_head_and_tail_and_transitions_head_only() {
+        let rep = make_synthetic_batch_report(40);
+        let (rows, omitted, mode) = build_compact_leaderboard_rows(&rep);
+        assert_eq!(rows.len(), MAX_SUMMARY_INLINE_LEADERBOARD_ROWS);
+        assert_eq!(omitted, 24);
+        assert_eq!(mode, Some(LeaderboardTruncationMode::HeadAndTail));
+        // Top 8 head rows (V00..V07) followed by bottom 8 tail rows (V32..V39).
+        assert_eq!(rows[0].construct_label, "V00_S100R");
+        assert_eq!(rows[7].construct_label, "V07_S100R");
+        assert_eq!(rows[8].construct_label, "V32_S100R");
+        assert_eq!(rows[15].construct_label, "V39_S100R");
+
+        // Tight budget middle-out trimming preserves both extremes down to len == 2,
+        // transitions to HeadOnly at len == 1, and clears to None at len == 0.
+        let mut summary = McpAuditExecutiveSummaryResponse {
+            vault: None,
+            cluster_id: None,
+            summary_reason: AuditSummaryReason::PayloadExceededBudget,
+            audit_scope: rep.audit_scope,
+            audit_checks: rep.audit_checks,
+            unchecked_modalities: Vec::new(),
+            template_caveats: Vec::new(),
+            evidence_coverage: rep.evidence_coverage,
+            intent: rep.intent,
+            host: rep.host,
+            novelty_status: rep.novelty_status,
+            chain_count: 1,
+            summary_counts: AuditSummaryCountsDto {
+                conflicts: 0,
+                partial_checks: 0,
+                not_evaluated_checks: 0,
+                observations: 0,
+                skipped: 0,
+            },
+            top_conflict_codes: Vec::new(),
+            top_observation_codes: Vec::new(),
+            top_skipped_codes: Vec::new(),
+            chains: Vec::new(),
+            omitted_chains_count: 0,
+            batch_leaderboard_meta: None,
+            batch_leaderboard: rows,
+            omitted_leaderboard_count: omitted,
+            leaderboard_truncation_mode: mode,
+            dms_window: None,
+            omitted_dms_count: 0,
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: 12_000,
+            drill_down: BTreeMap::new(),
+        };
+        while summary.batch_leaderboard.len() > 2 {
+            assert!(trim_one_executive_summary_entry(&mut summary));
+            assert_eq!(
+                summary.leaderboard_truncation_mode,
+                Some(LeaderboardTruncationMode::HeadAndTail)
+            );
+            assert_eq!(summary.batch_leaderboard[0].construct_label, "V00_S100R");
+            assert_eq!(
+                summary
+                    .batch_leaderboard
+                    .last()
+                    .expect("tail")
+                    .construct_label,
+                "V39_S100R"
+            );
+        }
+        assert!(trim_one_executive_summary_entry(&mut summary));
+        assert_eq!(summary.batch_leaderboard.len(), 1);
+        assert_eq!(summary.batch_leaderboard[0].construct_label, "V00_S100R");
+        assert_eq!(
+            summary.leaderboard_truncation_mode,
+            Some(LeaderboardTruncationMode::HeadOnly)
+        );
+        assert!(trim_one_executive_summary_entry(&mut summary));
+        assert!(summary.batch_leaderboard.is_empty());
+        assert_eq!(summary.leaderboard_truncation_mode, None);
+    }
+
+    #[test]
+    fn metal_coordinated_residues_wire_json_caps_at_32_while_in_memory_remains_untruncated() {
+        use pvault_3d::{MAX_REPORTED_CYS_AUDIT_ENTRIES, SpatialConservationSummaryDto};
+        use pvault_audit::ChainSurfaceAuditDto;
+        use pvault_core::types::{Canonical, CanonicalPos1};
+
+        let mut sc = SpatialConservationSummaryDto::<Canonical>::empty();
+        sc.metal_coordinated_residues = (1u16..=40)
+            .map(|p| CanonicalPos1::new(p).expect("nonzero"))
+            .collect();
+        sc.metal_coordinated_cysteines_count = 40;
+        let sc_val = serde_json::to_value(&sc).expect("serialize SpatialConservationSummaryDto");
+        assert_eq!(sc.metal_coordinated_residues.len(), 40);
+        assert_eq!(
+            sc_val["metal_coordinated_residues"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_REPORTED_CYS_AUDIT_ENTRIES)
+        );
+        assert_eq!(sc_val["metal_coordinated_cysteines_count"], json!(40));
+
+        sc.clear_cysteine_and_surface_details();
+        let sc_cleared = serde_json::to_value(&sc).expect("serialize cleared");
+        assert!(sc_cleared.get("metal_coordinated_residues").is_none());
+
+        let surf = ChainSurfaceAuditDto {
+            metal_coordinated_cysteines_count: 40,
+            metal_coordinated_residues: (1u16..=40)
+                .map(|p| ConstructPos1::new(p).expect("nonzero"))
+                .collect(),
+            ..ChainSurfaceAuditDto::default()
+        };
+        let surf_val = serde_json::to_value(&surf).expect("serialize ChainSurfaceAuditDto");
+        assert_eq!(surf.metal_coordinated_residues.len(), 40);
+        assert_eq!(
+            surf_val["metal_coordinated_residues"]
+                .as_array()
+                .map(Vec::len),
+            Some(MAX_REPORTED_CYS_AUDIT_ENTRIES)
         );
     }
 }

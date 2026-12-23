@@ -1777,6 +1777,8 @@ fn masked_anchor_for_cand(
 pub struct ParentAnchoredAxisScores {
     pub evo_delta_e: Option<f32>,
     pub delta_e_epistatic: Option<f32>,
+    pub delta_e_epi_struct3d: Option<f32>,
+    pub delta_e_epi_evo: Option<f32>,
     pub struct3d_delta_e: Option<f32>,
     pub composite_score: Option<f32>,
 }
@@ -2017,6 +2019,8 @@ pub fn unscored_batch_rank_entry(spec: UnscoredBatchEntrySpec) -> ConstructBatch
         composite_score: None,
         evo_delta_e: None,
         delta_e_epistatic: None,
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
         struct3d_delta_e: None,
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: None,
@@ -2128,6 +2132,8 @@ pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRank
         composite_score: verdict.composite_score,
         evo_delta_e: spec.scores.evo_delta_e,
         delta_e_epistatic: spec.scores.delta_e_epistatic,
+        delta_e_epi_struct3d: spec.scores.delta_e_epi_struct3d,
+        delta_e_epi_evo: spec.scores.delta_e_epi_evo,
         struct3d_delta_e: spec.scores.struct3d_delta_e,
         ultraconserved_violations: spec.ultraconserved_violations,
         effect_class: verdict.effect_class,
@@ -2151,6 +2157,8 @@ fn compute_parent_anchored_axis_scores(
         return ParentAnchoredAxisScores {
             evo_delta_e: Some(0.0),
             delta_e_epistatic: Some(0.0),
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             struct3d_delta_e: None,
             composite_score: Some(0.0),
         };
@@ -2172,6 +2180,8 @@ fn compute_parent_anchored_axis_scores(
     ParentAnchoredAxisScores {
         evo_delta_e,
         delta_e_epistatic,
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
         struct3d_delta_e: None,
         composite_score,
     }
@@ -2504,6 +2514,8 @@ fn build_unanchored_or_divergent_entry(
                 msa_i.is_finite().then_some(msa_i)
             },
             delta_e_epistatic: msa_e.is_finite().then_some(msa_e),
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             struct3d_delta_e: None,
             composite_score: Some(comp),
         },
@@ -2779,6 +2791,8 @@ mod batch_eval_tests {
             scores: ParentAnchoredAxisScores {
                 evo_delta_e: msa,
                 delta_e_epistatic: (!is_3d_only).then_some(0.0),
+                delta_e_epi_struct3d: None,
+                delta_e_epi_evo: None,
                 struct3d_delta_e: struct3d,
                 composite_score: Some(comp),
             },
@@ -2942,87 +2956,61 @@ mod batch_eval_tests {
 
     #[test]
     fn sort_and_rank_assigns_none_to_unscored_and_outlier_entries() {
+        let mk_entry = |rank, idx, label: &str, status, score| ConstructBatchRankEntry {
+            rank,
+            construct_idx: idx,
+            construct_label: label.to_owned(),
+            status,
+            mutated_sites: u16::from(label != "WT" && !label.contains("outlier")),
+            composite_score: score,
+            evo_delta_e: score,
+            delta_e_epistatic: None,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
+            struct3d_delta_e: None,
+            ultraconserved_violations: u16::from(label.contains("lethal")),
+            effect_class: score.map(|s| {
+                if s < -1.0 {
+                    MutationalEffectClass::EvolutionarilyIntolerant
+                } else {
+                    MutationalEffectClass::NearlyNeutral
+                }
+            }),
+            unscored_positions: if label.contains("unscored") {
+                vec![ConstructPos1::new(47).expect("pos")]
+            } else {
+                Vec::new()
+            },
+            primary_edit: label.contains("lethal").then(|| "C176F".to_owned()),
+            site: None,
+            delta_mass_da: (label == "WT").then_some(0.0),
+            breaks_3d_disulfide: false,
+            struct3d_status: None,
+            unmodeled_3d_sites: Vec::new(),
+        };
         let mut entries = vec![
-            ConstructBatchRankEntry {
-                rank: Some(99),
-                construct_idx: 3,
-                construct_label: "P47S_unscored".to_owned(),
-                status: BatchVariantStatus::UnscoredOutsideCoverage,
-                mutated_sites: 1,
-                composite_score: None,
-                evo_delta_e: None,
-                delta_e_epistatic: None,
-                struct3d_delta_e: None,
-                ultraconserved_violations: 0,
-                effect_class: None,
-                unscored_positions: vec![ConstructPos1::new(47).expect("pos")],
-                primary_edit: None,
-                site: None,
-                delta_mass_da: None,
-                breaks_3d_disulfide: false,
-                struct3d_status: None,
-                unmodeled_3d_sites: Vec::new(),
-            },
-            ConstructBatchRankEntry {
-                rank: None,
-                construct_idx: 2,
-                construct_label: "C176F_lethal".to_owned(),
-                status: BatchVariantStatus::Scored,
-                mutated_sites: 1,
-                composite_score: Some(-9.5),
-                evo_delta_e: Some(-9.5),
-                delta_e_epistatic: None,
-                struct3d_delta_e: None,
-                ultraconserved_violations: 1,
-                effect_class: Some(MutationalEffectClass::EvolutionarilyIntolerant),
-                unscored_positions: Vec::new(),
-                primary_edit: Some("C176F".to_owned()),
-                site: None,
-                delta_mass_da: None,
-                breaks_3d_disulfide: false,
-                struct3d_status: None,
-                unmodeled_3d_sites: Vec::new(),
-            },
-            ConstructBatchRankEntry {
-                rank: None,
-                construct_idx: 1,
-                construct_label: "WT".to_owned(),
-                status: BatchVariantStatus::Scored,
-                mutated_sites: 0,
-                composite_score: Some(0.0),
-                evo_delta_e: Some(0.0),
-                delta_e_epistatic: None,
-                struct3d_delta_e: None,
-                ultraconserved_violations: 0,
-                effect_class: Some(MutationalEffectClass::NearlyNeutral),
-                unscored_positions: Vec::new(),
-                primary_edit: None,
-                site: None,
-                delta_mass_da: Some(0.0),
-                breaks_3d_disulfide: false,
-                struct3d_status: None,
-                unmodeled_3d_sites: Vec::new(),
-            },
-            ConstructBatchRankEntry {
-                rank: Some(42),
-                construct_idx: 4,
-                construct_label: "GFP_outlier".to_owned(),
-                status: BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
-                mutated_sites: 0,
-                composite_score: None,
-                evo_delta_e: None,
-                delta_e_epistatic: None,
-                struct3d_delta_e: None,
-                ultraconserved_violations: 0,
-                effect_class: None,
-                unscored_positions: Vec::new(),
-                primary_edit: None,
-                site: None,
-                delta_mass_da: None,
-                breaks_3d_disulfide: false,
-                struct3d_status: None,
-                unmodeled_3d_sites: Vec::new(),
-            },
+            mk_entry(
+                Some(99),
+                3,
+                "P47S_unscored",
+                BatchVariantStatus::UnscoredOutsideCoverage,
+                None,
+            ),
+            mk_entry(
+                None,
+                2,
+                "C176F_lethal",
+                BatchVariantStatus::Scored,
+                Some(-9.5),
+            ),
+            mk_entry(None, 1, "WT", BatchVariantStatus::Scored, Some(0.0)),
+            mk_entry(
+                Some(42),
+                4,
+                "GFP_outlier",
+                BatchVariantStatus::Outlier(BatchOutlierKind::UnalignedOutlier),
+                None,
+            ),
         ];
         sort_and_rank_batch_entries(&mut entries);
         assert_eq!(entries[0].construct_label, "WT");

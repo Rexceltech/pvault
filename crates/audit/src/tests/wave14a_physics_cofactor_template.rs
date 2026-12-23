@@ -31,7 +31,7 @@ use proptest::prelude::*;
 use pvault_3d::{DisulfideCysPairDto, MAX_REPORTED_CYS_AUDIT_ENTRIES};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, DecisionCostProfile, EffectiveExpressionHost,
-    MembraneNTermTopology, NTermSpVsTm1Posterior, PVTOPO01_DISPLAY_LABEL, PVTOPO01_EVIDENCE_SOURCE,
+    MembraneNTermTopology, NTermSpVsTm1Posterior, PVTOPO04_DISPLAY_LABEL, PVTOPO04_EVIDENCE_SOURCE,
     project_sp_cys_retained_diagnostic_evidence,
 };
 use pvault_core::types::{
@@ -46,32 +46,28 @@ fn pos1(v: u16) -> ConstructPos1 {
 }
 
 #[test]
-fn wave14a_pvtopo01_v3_evidence_source_ssot_across_core_and_audit() {
-    assert_eq!(PVTOPO01_EVIDENCE_SOURCE, "pvtopo01_v3");
-    assert_eq!(PVTOPO01_DISPLAY_LABEL, "PVTOPO01 v3");
+fn wave14a_pvtopo04_evidence_source_ssot_across_core_and_audit() {
+    assert_eq!(PVTOPO04_EVIDENCE_SOURCE, "pvtopo04");
+    assert_eq!(PVTOPO04_DISPLAY_LABEL, "PVTOPO04");
 
-    let post = NTermSpVsTm1Posterior::from_pvtopo01_v3(
-        0.95,
-        0.02,
-        Some(20),
-        DecisionCostProfile::default(),
-    );
-    assert!(post.is_pvtopo01_v3());
+    let post =
+        NTermSpVsTm1Posterior::from_pvtopo04(0.95, 0.02, Some(20), DecisionCostProfile::default());
+    assert!(post.is_pvtopo04());
     let wire_ev = project_sp_cys_retained_diagnostic_evidence(&post, 0.30, 18);
     assert!(
         !wire_ev.evidence_terms.is_empty(),
-        "PVTOPO01 v3 evidence must emit structured evidence_terms"
+        "PVTOPO04 evidence must emit structured evidence_terms"
     );
-    assert_eq!(wire_ev.evidence_terms[0].source, PVTOPO01_EVIDENCE_SOURCE);
+    assert_eq!(wire_ev.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
     assert!(
         wire_ev.evidence_terms[0]
             .detail
-            .contains(PVTOPO01_DISPLAY_LABEL),
-        "evidence detail must cite PVTOPO01 v3: {}",
+            .contains(PVTOPO04_DISPLAY_LABEL),
+        "evidence detail must cite PVTOPO04: {}",
         wire_ev.evidence_terms[0].detail
     );
 
-    // Verify `apply_sp_cys_adjustment_to_odd_obs` recognizes `PVTOPO01_EVIDENCE_SOURCE` cleanly.
+    // Verify `apply_sp_cys_adjustment_to_odd_obs` recognizes `PVTOPO04_EVIDENCE_SOURCE` cleanly.
     let obs = AuditObservationDto::for_chain(
         1,
         Vec::new(),
@@ -93,8 +89,8 @@ fn wave14a_pvtopo01_v3_evidence_source_ssot_across_core_and_audit() {
         "SP-cleaved Cys observation must carry zero legacy pvtopo01_v2 / PVTOPO01 v2 strings"
     );
     assert!(
-        adjusted.message.contains(PVTOPO01_DISPLAY_LABEL),
-        "SP-cleaved Cys adjustment message must cite PVTOPO01 v3: {}",
+        adjusted.message.contains(PVTOPO04_DISPLAY_LABEL),
+        "SP-cleaved Cys adjustment message must cite PVTOPO04: {}",
         adjusted.message
     );
 }

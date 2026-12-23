@@ -95,7 +95,8 @@ pub use self::dto::{
     MSA_METAL_CONSERVATION_MIN_FREQ, MSA_METAL_CONSERVATION_MIN_NEFF, MsaMetalLigandConservation,
     PerResidue3dQuality, ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SapComputeMode, SpatialConservationSummaryDto,
-    SpatialConservationTier, compute_experimental_bfactor_z_scores, truncate_cys_audit_lists,
+    SpatialConservationTier, compute_experimental_bfactor_z_scores,
+    serialize_capped_metal_residues, truncate_cys_audit_lists,
 };
 pub use self::excised_disulfide::{
     BrokenDisulfideCause, BrokenNativeDisulfidePartner, ExcisedDisulfidePartnerInput,

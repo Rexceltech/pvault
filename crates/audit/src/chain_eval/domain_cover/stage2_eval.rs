@@ -409,6 +409,7 @@ pub(crate) struct MultiDomainFitnessAccumulator {
     worst_mutated_tier: Option<MutationalEffectClass>,
     msa_indep_acc: Option<f32>,
     msa_total_acc: Option<f32>,
+    epi_tower_tainted: bool,
     stage2_guards: pvault_core::epistasis::EffectClassStructuralGuards,
 }
 
@@ -441,6 +442,27 @@ impl MultiDomainFitnessAccumulator {
         self.summary.delta_e_indep += win_fit.delta_e_indep;
         self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
         self.summary.delta_e_total += win_fit.delta_e_total;
+        // INV-MCP-FID-1: preserve additive per-tower epistasis across pure PVVEP08 windows,
+        // and fail closed to `(None, None)` if any window carries unattributed non-zero epistasis
+        // or a non-finite per-tower component.
+        let win_has_epi_split =
+            win_fit.delta_e_epi_struct3d.is_some() || win_fit.delta_e_epi_evo.is_some();
+        let win_epi_split_finite = win_fit.delta_e_epi_struct3d.is_none_or(f32::is_finite)
+            && win_fit.delta_e_epi_evo.is_none_or(f32::is_finite);
+        if (!win_has_epi_split && win_fit.delta_e_epistatic != 0.0) || !win_epi_split_finite {
+            self.epi_tower_tainted = true;
+            self.summary.delta_e_epi_struct3d = None;
+            self.summary.delta_e_epi_evo = None;
+        } else if !self.epi_tower_tainted && win_has_epi_split {
+            if let Some(s3) = win_fit.delta_e_epi_struct3d {
+                self.summary.delta_e_epi_struct3d =
+                    Some(self.summary.delta_e_epi_struct3d.unwrap_or(0.0) + s3);
+            }
+            if let Some(ev) = win_fit.delta_e_epi_evo {
+                self.summary.delta_e_epi_evo =
+                    Some(self.summary.delta_e_epi_evo.unwrap_or(0.0) + ev);
+            }
+        }
         self.stage2_guards = self.stage2_guards.union(win_guards);
         if let Some(indep_val) = unblended_msa_indep.filter(|v| v.is_finite()) {
             self.msa_indep_acc = Some(self.msa_indep_acc.unwrap_or(0.0) + indep_val);
@@ -1139,6 +1161,8 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
                 mutated_positions: 0,
                 delta_e_indep: 0.0,
                 delta_e_epistatic: 0.0,
+                delta_e_epi_struct3d: None,
+                delta_e_epi_evo: None,
                 delta_e_total: 0.0,
                 effect_class: Some(MutationalEffectClass::NearlyNeutral),
                 reference_accession: ref_acc,

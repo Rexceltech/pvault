@@ -423,3 +423,52 @@ fn exact_phase_a_provenance_blocks_four_terminus_overhang_subslice_false_negativ
     let non_m1_cols: Vec<Option<CentroidCol0>> = (0..6).map(CentroidCol0::try_from_usize).collect();
     assert!(extract_exact_phase_a_aligned_cols(Some(&non_m1_cols), 6, 1, 6, true).is_none());
 }
+
+#[test]
+fn multidomain_fitness_accumulator_sums_pvvep_epistasis_and_taints_on_unattributed_window() {
+    use pvault_core::epistasis::{ConstructFitnessSummary, FitnessSource};
+
+    let mut acc = MultiDomainFitnessAccumulator::default();
+    let w1 = ConstructFitnessSummary {
+        mutated_positions: 2,
+        delta_e_indep: -1.0,
+        delta_e_epistatic: 0.45,
+        delta_e_epi_struct3d: Some(0.15),
+        delta_e_epi_evo: Some(0.30),
+        delta_e_total: -0.55,
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+        ..ConstructFitnessSummary::default()
+    };
+    let w2 = ConstructFitnessSummary {
+        mutated_positions: 2,
+        delta_e_indep: -0.5,
+        delta_e_epistatic: -0.20,
+        delta_e_epi_struct3d: Some(0.05),
+        delta_e_epi_evo: Some(-0.25),
+        delta_e_total: -0.70,
+        fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+        ..ConstructFitnessSummary::default()
+    };
+    acc.push(&w1);
+    acc.push(&w2);
+    let s3 = acc.summary.delta_e_epi_struct3d.expect("s3d epi");
+    let ev = acc.summary.delta_e_epi_evo.expect("evo epi");
+    assert!((s3 - 0.20).abs() < 1e-5);
+    assert!((ev - 0.05).abs() < 1e-5);
+    assert!(((s3 + ev) - acc.summary.delta_e_epistatic).abs() < 1e-5);
+
+    // Heterogeneous analytical window with non-zero unattributed epistasis taints fail-closed to (None, None).
+    let w3_analytical = ConstructFitnessSummary {
+        mutated_positions: 2,
+        delta_e_indep: -0.4,
+        delta_e_epistatic: -0.35,
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
+        delta_e_total: -0.75,
+        fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
+        ..ConstructFitnessSummary::default()
+    };
+    acc.push(&w3_analytical);
+    assert_eq!(acc.summary.delta_e_epi_struct3d, None);
+    assert_eq!(acc.summary.delta_e_epi_evo, None);
+}

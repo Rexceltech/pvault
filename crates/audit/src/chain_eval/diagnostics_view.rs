@@ -339,7 +339,7 @@ impl MatureBioSummary {
 
 fn resolve_chain_epistasis_wire_fields(
     parts: &mut ChainViabilityBuildParts<'_>,
-    has_construct_fitness: bool,
+    construct_fitness: Option<&pvault_core::epistasis::ConstructFitnessSummary>,
 ) -> (
     Option<pvault_core::epistasis::ColumnEpistasisReport>,
     Option<pvault_core::epistasis::EpistasisGatingMode>,
@@ -347,7 +347,13 @@ fn resolve_chain_epistasis_wire_fields(
     Option<String>,
 ) {
     let epistasis = parts.epistasis.take();
-    let epistasis_gating_mode = if has_construct_fitness || epistasis.is_some() {
+    // INV-MCP-FID-2: emit `epistasis_gating_mode` strictly when `ColumnEpistasisReport` is present
+    // or when `construct_fitness` uses `AnalyticalMsaFallback` (never mislabel un-gated PVVEP08
+    // global Hopfield epistasis as `contact3d_gated`).
+    let is_analytical_msa_fitness = construct_fitness.is_some_and(|f| {
+        f.fitness_source == Some(pvault_core::epistasis::FitnessSource::AnalyticalMsaFallback)
+    });
+    let epistasis_gating_mode = if epistasis.is_some() || is_analytical_msa_fitness {
         parts.epistasis_gating_mode
     } else {
         None
@@ -429,7 +435,7 @@ fn build_initial_chain_viability_dto(
     });
     let construct_fitness = parts.stage2.fitness_outcome.scored().cloned();
     let (epistasis, epistasis_gating_mode, epistasis_contact_source, epistasis_contact_template) =
-        resolve_chain_epistasis_wire_fields(parts, construct_fitness.is_some());
+        resolve_chain_epistasis_wire_fields(parts, construct_fitness.as_ref());
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -765,7 +771,7 @@ fn build_chain_evaluated_summary(
         covalent_charge_input,
         membrane_zero_tm_policy,
         topology_predictor_source: if parts.input.spine.pvtopo.is_some() {
-            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         },

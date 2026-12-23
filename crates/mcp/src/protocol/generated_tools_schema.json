@@ -34,7 +34,7 @@
             "type": "integer"
           },
           "mode": {
-            "description": "Mode (default 'exact'; domain_architecture takes protein accession).",
+            "description": "Mode (default 'exact', auto-falls back to stem/seq_hash; domain_architecture takes accession).",
             "enum": [
               "exact",
               "prefix",
@@ -156,7 +156,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Inspect cluster conservation, Neff, and 3D hotspots; optionally slice NJ+LG subclade.",
+      "description": "Inspect cluster conservation, Neff, and 3D hotspots; supports Newick phylogeny & LG ancestral sequence reconstruction (ASR) subclades.",
       "inputSchema": {
         "properties": {
           "node_id": {
@@ -221,7 +221,7 @@
             "description": "Accession or seq_id."
           },
           "constellation": {
-            "description": "Pairwise Cβ Å ranges ('@CA' for Cα), e.g. 'S-H:2.5..5.5, H-D:2.5..5.0'.",
+            "description": "Pairwise Cβ Å ranges ('@CA' per clause for Cα; '#1/#2' homotypic), e.g. 'H-D:2.5..5.0, C#1-C#2:3..7@CA'.",
             "type": "string"
           },
           "residue_pairs": {

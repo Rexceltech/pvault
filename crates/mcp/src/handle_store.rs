@@ -23,16 +23,16 @@ pub const MAX_ACTIVE_HANDLES: usize = 256;
 pub const MAX_TOTAL_HANDLE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default maximum active Construct Audit drill-down handles (`@a_xxxx`) per `stdio` session.
-pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 16;
+pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 64;
 
-/// Default cumulative byte budget for `AuditReportStore` (`4 MiB`) per `stdio` session.
-pub const MAX_TOTAL_AUDIT_HANDLE_BYTES: u64 = 4 * 1024 * 1024;
+/// Default cumulative byte budget for `AuditReportStore` (`16 MiB`) per `stdio` session.
+pub const MAX_TOTAL_AUDIT_HANDLE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Default maximum active paged text artifact handles (`r_xxxx`) per `stdio` session.
-pub const MAX_ACTIVE_ARTIFACT_HANDLES: usize = 16;
+pub const MAX_ACTIVE_ARTIFACT_HANDLES: usize = 64;
 
-/// Default cumulative byte budget for `TextArtifactStore` (`8 MiB`) per `stdio` session.
-pub const MAX_TOTAL_ARTIFACT_HANDLE_BYTES: u64 = 8 * 1024 * 1024;
+/// Default cumulative byte budget for `TextArtifactStore` (`32 MiB`) per `stdio` session.
+pub const MAX_TOTAL_ARTIFACT_HANDLE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Closed 1-byte session policy gating whether `pvault_evaluate_construct` may register and
 /// resolve `@a_*` drill-down handles (`INV-MCP-AUDIT-HANDLE-ISOLATION-5`,
@@ -1188,5 +1188,68 @@ impl ResultSetStore {
         };
         let entry = self.get_for_vault_with_policy(policy, id, reader, target_vault_name)?;
         Ok(Some(entry))
+    }
+}
+
+#[cfg(test)]
+mod stdio_cap_tests {
+    use super::*;
+
+    #[test]
+    fn stdio_handle_store_defaults_retain_64_handles() {
+        assert_eq!(MAX_ACTIVE_AUDIT_HANDLES, 64);
+        assert_eq!(MAX_ACTIVE_ARTIFACT_HANDLES, 64);
+
+        let mut artifacts = TextArtifactStore::new();
+        let first_id = artifacts
+            .insert_with_policy(
+                AuditHandlePolicy::Enabled,
+                "a0",
+                "text/plain",
+                Arc::<str>::from("payload_0"),
+            )
+            .expect("first artifact id");
+        let second_id = artifacts
+            .insert_with_policy(
+                AuditHandlePolicy::Enabled,
+                "a1",
+                "text/plain",
+                Arc::<str>::from("payload_1"),
+            )
+            .expect("second artifact id");
+        for _ in 2..64 {
+            let _ = artifacts.insert_with_policy(
+                AuditHandlePolicy::Enabled,
+                "artifact",
+                "text/plain",
+                Arc::<str>::from("payload"),
+            );
+        }
+        // Reading `first_id` proves 64 handles fit simultaneously and refreshes `first_id`
+        // to MRU so `second_id` becomes the LRU eviction candidate on the 65th insert.
+        assert!(
+            artifacts
+                .get_with_policy(AuditHandlePolicy::Enabled, first_id)
+                .is_some(),
+            "64th handle must not evict the 1st handle in local stdio TextArtifactStore"
+        );
+        let _ = artifacts.insert_with_policy(
+            AuditHandlePolicy::Enabled,
+            "a64",
+            "text/plain",
+            Arc::<str>::from("payload_64"),
+        );
+        assert!(
+            artifacts
+                .get_with_policy(AuditHandlePolicy::Enabled, second_id)
+                .is_none(),
+            "65th handle must evict least-recently-used handle under LRU cap of 64"
+        );
+        assert!(
+            artifacts
+                .get_with_policy(AuditHandlePolicy::Enabled, first_id)
+                .is_some(),
+            "recently accessed handle must survive 65th-handle LRU eviction"
+        );
     }
 }

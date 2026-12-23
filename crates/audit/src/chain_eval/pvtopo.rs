@@ -1142,7 +1142,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NtermTopologyEvidence::from_pvtopo01_v3(
+        NtermTopologyEvidence::from_pvtopo04(
             p_sp_raw,
             p_tm1_raw,
             map_pos,
@@ -1161,7 +1161,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NTermSpVsTm1Posterior::from_pvtopo01_v3(
+        NTermSpVsTm1Posterior::from_pvtopo04(
             p_sp_raw,
             p_tm1_raw,
             map_pos,

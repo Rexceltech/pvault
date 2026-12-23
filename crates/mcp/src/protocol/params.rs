@@ -442,7 +442,7 @@ pub struct LookupAccessionParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "Mode (default 'exact'; domain_architecture takes protein accession)."
+            description = "Mode (default 'exact', auto-falls back to stem/seq_hash; domain_architecture takes accession)."
         )
     )]
     pub mode: McpLookupMode,
@@ -1007,7 +1007,7 @@ pub struct Measure3dGeometryParams {
     #[cfg_attr(
         feature = "schema",
         schemars(
-            description = "Pairwise Cβ Å ranges ('@CA' for Cα), e.g. 'S-H:2.5..5.5, H-D:2.5..5.0'."
+            description = "Pairwise Cβ Å ranges ('@CA' per clause for Cα; '#1/#2' homotypic), e.g. 'H-D:2.5..5.0, C#1-C#2:3..7@CA'."
         )
     )]
     pub constellation: Option<String>,

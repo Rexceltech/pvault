@@ -40,6 +40,20 @@ impl CysAuditListLimit {
     }
 }
 
+/// Serializes a sorted slice of metal-coordinated residue positions capped strictly to
+/// [`MAX_REPORTED_CYS_AUDIT_ENTRIES`] (`32`) on wire DTOs while preserving the complete
+/// untruncated `Vec<Pos1<S>>` in Rust memory for internal scientific consumers (`INV-MCP-FID-4`).
+pub fn serialize_capped_metal_residues<S, Ser>(
+    residues: &[Pos1<S>],
+    serializer: Ser,
+) -> Result<Ser::Ok, Ser::Error>
+where
+    Ser: serde::Serializer,
+{
+    let capped = &residues[..residues.len().min(MAX_REPORTED_CYS_AUDIT_ENTRIES)];
+    capped.serialize(serializer)
+}
+
 /// Shared single-authority wire truncation helper capping `disulfide_pairs` and
 /// `exposed_free_cysteines` to [`MAX_REPORTED_CYS_AUDIT_ENTRIES`] (`32`) while preserving exact
 /// `*_total_count` totals (`INV-W8-10`).
@@ -645,7 +659,11 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_capped_metal_residues"
+    )]
     pub metal_coordinated_residues: Vec<Pos1<S>>,
     /// Unmatched non-metal cysteine pairs on finite `> 2.20 Å` experimental templates falling inside
     /// the monotone cryo-EM disulfide twilight-zone envelope (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`,
@@ -717,6 +735,7 @@ impl<S> SpatialConservationSummaryDto<S> {
         self.exposed_free_cysteines_truncated = false;
         self.buried_free_cysteines_count = 0;
         self.metal_coordinated_cysteines_count = 0;
+        self.metal_coordinated_residues.clear();
         self.ambiguous_cryoem_disulfide_pairs.clear();
         self.ambiguous_cryoem_disulfide_cysteines_count = 0;
         self.protected_interface_residues_count = 0;
@@ -823,5 +842,28 @@ impl<S> SpatialConservationSummaryDto<S> {
     #[must_use]
     pub(super) fn reinterpret_coord_mode<Dst>(self) -> SpatialConservationSummaryDto<Dst> {
         self.filter_map_positions(|pos| Some(Pos1::from_nonzero(pos.as_nonzero())))
+    }
+}
+
+#[cfg(test)]
+mod metal_wire_tests {
+    use super::*;
+    use pvault_core::types::CanonicalPos1;
+
+    #[test]
+    fn clear_cysteine_and_surface_details_clears_metal_coordinated_residues() {
+        let mut dto = SpatialConservationSummaryDto::<pvault_core::types::Canonical>::empty();
+        dto.metal_coordinated_residues = (1u16..=40)
+            .map(|p| CanonicalPos1::new(p).expect("nonzero"))
+            .collect();
+        dto.metal_coordinated_cysteines_count = 40;
+
+        // In-memory vector remains 100% untruncated for internal scientific consumers.
+        assert_eq!(dto.metal_coordinated_residues.len(), 40);
+
+        // clear_cysteine_and_surface_details clears metal_coordinated_residues alongside count (INV-MCP-FID-4).
+        dto.clear_cysteine_and_surface_details();
+        assert!(dto.metal_coordinated_residues.is_empty());
+        assert_eq!(dto.metal_coordinated_cysteines_count, 0);
     }
 }

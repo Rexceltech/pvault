@@ -875,7 +875,7 @@ fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaR
         if let Some(ref opt) = ch.optimization {
             let _ = writeln!(
                 out,
-                "      Optimized DNA ({}, {} bp): CAI={:.3}, GC={:.1}% (50bp {:.1}..{:.1}%), stalls={}, RE={}, cryptic={}, homopol={}, synthesis_ready={}",
+                "      Optimized DNA ({}, {} bp): CAI={:.3}, GC={:.1}% (50bp {:.1}..{:.1}%), stalls={}, RE={}, cryptic={}, homopol={}, synthesis_ready={}{}",
                 opt.host.display_label(),
                 opt.length_bp,
                 opt.after_qc.cai,
@@ -886,7 +886,15 @@ fn append_dna_audit_text(out: &mut String, dna_sec: &pvault_audit::ConstructDnaR
                 opt.after_qc.restriction_hits,
                 opt.after_qc.cryptic_motif_hits,
                 opt.after_qc.homopolymer_runs,
-                opt.after_qc.synthesis_ready
+                opt.after_qc.synthesis_ready,
+                if opt.after_qc.synthesis_ready_blockers.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " [blockers: {}]",
+                        opt.after_qc.synthesis_ready_blockers.join(", ")
+                    )
+                }
             );
         } else if let Some(ref reason) = ch.skipped_reason {
             let _ = writeln!(out, "      DNA skipped: {reason}");
@@ -1816,6 +1824,8 @@ mod tests {
             composite_score: score,
             evo_delta_e: score,
             delta_e_epistatic: None,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             struct3d_delta_e: None,
             ultraconserved_violations: 0,
             effect_class: score

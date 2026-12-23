@@ -86,7 +86,8 @@ pub use crate::hse::{
     mark_interchain_3d_interface_pair, mask_low_plddt_backbone_atoms, max_pairwise_cb_dist_sq,
     min_cross_knuckle_cb_dist_sq, overlay_conserved_surface_patch_onto_reliability,
     partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
-    select_apo_metal_span_3d_atoms, smooth_predicted_plddt_modeled_mask, truncate_cys_audit_lists,
+    select_apo_metal_span_3d_atoms, serialize_capped_metal_residues,
+    smooth_predicted_plddt_modeled_mask, truncate_cys_audit_lists,
     valid_apo_metal_tetrad_cb_variance, verify_soft_ch_first_shell_excludes_carboxylates,
 };
 pub use crate::indel_3d::{

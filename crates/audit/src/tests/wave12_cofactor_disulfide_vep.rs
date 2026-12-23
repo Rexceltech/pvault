@@ -92,6 +92,8 @@ fn stub_batch_entry(
         composite_score: Some(score),
         evo_delta_e: Some(score),
         delta_e_epistatic: Some(0.0),
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
         struct3d_delta_e: None,
         ultraconserved_violations: 0,
         effect_class: Some(effect_class),

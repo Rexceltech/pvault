@@ -548,7 +548,11 @@ pub struct ChainSurfaceAuditDto {
     pub mature_cys_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
-    #[serde(skip)]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "pvault_3d::serialize_capped_metal_residues"
+    )]
     pub metal_coordinated_residues: Vec<ConstructPos1>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,

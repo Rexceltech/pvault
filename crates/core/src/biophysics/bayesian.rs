@@ -73,13 +73,13 @@ pub enum DecisionCostProfile {
 const _: () = assert!(core::mem::size_of::<DecisionCostProfile>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<DecisionCostProfile>>() == 1);
 
-/// Canonical wire `evidence_terms[].source` identifier for `PVTOPO01 v3` neural CRF posteriors
+/// Canonical wire `evidence_terms[].source` identifier for `PVTOPO04` neural CRF posteriors
 /// (`INV-W14A-SAPI-PVTOPO3-2`, `INV-PVTOPO-NTERM-SSOT`).
-pub const PVTOPO01_EVIDENCE_SOURCE: &str = "pvtopo01_v3";
+pub const PVTOPO04_EVIDENCE_SOURCE: &str = "pvtopo04";
 
-/// Canonical human-readable provenance label for `PVTOPO01 v3` neural topology diagnostics
+/// Canonical human-readable provenance label for `PVTOPO04` neural topology diagnostics
 /// (`INV-W14A-SAPI-PVTOPO3-2`).
-pub const PVTOPO01_DISPLAY_LABEL: &str = "PVTOPO01 v3";
+pub const PVTOPO04_DISPLAY_LABEL: &str = "PVTOPO04";
 
 /// Closed 1-byte evidence channel tag for [`EvidenceTerm`] (`Option<Self>` is 1 byte).
 #[repr(u8)]
@@ -101,10 +101,10 @@ pub enum EvidenceTermKind {
     /// Auxiliary AFDB 3D membrane-bundle slab / lipid-belt corroboration outside the primary
     /// experimental template (`A9 #1`, e.g., `CYP3A4 P08684` `1TQN_A` unmodeled `1..27`).
     AfdbMembrane3dSlab = 24,
-    /// Pre-calibrated `PVTOPO01 v3` neural CRF N-terminal marginal log-odds (`INV-PVTOPO-NTERM-SSOT`).
-    Pvtopo01V3Crf = 25,
-    /// Pre-calibrated `PVTOPO01 v3` neural CRF α-TM marginal log-odds (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
-    Pvtopo01V3TmHelix = 26,
+    /// Pre-calibrated `PVTOPO04` neural CRF N-terminal marginal log-odds (`INV-PVTOPO-NTERM-SSOT`).
+    Pvtopo04Crf = 25,
+    /// Pre-calibrated `PVTOPO04` neural CRF α-TM marginal log-odds (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    Pvtopo04TmHelix = 26,
 }
 
 impl EvidenceTermKind {
@@ -445,8 +445,8 @@ pub enum NtermEvidenceSource {
     /// Classical 1D `SignalP-HMM` 3-class softmax model (`T = 1.0`, `OOF_ECE = 0.010389`).
     #[default]
     SignalpHmm = 1,
-    /// Temperature-calibrated `PVTOPO01 v3` neural CRF (`T = 1.0`, independent marginals).
-    Pvtopo01V3 = 2,
+    /// Temperature-calibrated `PVTOPO04` neural CRF (`T = 1.0`, independent marginals).
+    Pvtopo04 = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<NtermEvidenceSource>() == 1);
@@ -508,10 +508,10 @@ impl NtermTopologyEvidence {
         }
     }
 
-    /// Constructs independent, already temperature-calibrated (`T = 1.0`) `PVTOPO01 v3` CRF
+    /// Constructs independent, already temperature-calibrated (`T = 1.0`) `PVTOPO04` CRF
     /// N-terminal evidence without collapsing `(p_sp, p_tm1)` into a 3-class simplex.
     #[must_use]
-    pub fn from_pvtopo01_v3(
+    pub fn from_pvtopo04(
         p_sp_raw: f32,
         p_tm1_raw: f32,
         map_cleavage_pos: Option<u16>,
@@ -520,7 +520,7 @@ impl NtermTopologyEvidence {
         let cal_sp = CalibratedPosterior::from_precalibrated_prob(f64::from(p_sp_raw), false);
         let cal_tm1 = CalibratedPosterior::from_precalibrated_prob(f64::from(p_tm1_raw), false);
         Self {
-            source: NtermEvidenceSource::Pvtopo01V3,
+            source: NtermEvidenceSource::Pvtopo04,
             sp_posterior: cal_sp,
             tm1_posterior: cal_tm1,
             p_sp: cal_sp.probability().map_or(0.0, cast_f64_to_f32_prob),
@@ -561,23 +561,23 @@ pub struct NTermSpVsTm1Posterior {
 }
 
 impl NTermSpVsTm1Posterior {
-    /// Returns `true` iff this posterior carries pre-calibrated `PVTOPO01 v3` CRF independent
+    /// Returns `true` iff this posterior carries pre-calibrated `PVTOPO04` CRF independent
     /// Bernoulli marginals rather than 3-class `SignalP-HMM` BG-referenced log-odds
     /// (`INV-PVTOPO-NTERM-SSOT`).
     #[inline]
     #[must_use]
-    pub fn is_pvtopo01_v3(&self) -> bool {
+    pub fn is_pvtopo04(&self) -> bool {
         self.sp_evidence_terms
             .as_slice()
             .iter()
-            .any(|t| t.kind == EvidenceTermKind::Pvtopo01V3Crf)
+            .any(|t| t.kind == EvidenceTermKind::Pvtopo04Crf)
     }
 
-    /// Constructs a `PVTOPO01 v3`-tagged [`NTermSpVsTm1Posterior`] storing independent Bernoulli
+    /// Constructs a `PVTOPO04`-tagged [`NTermSpVsTm1Posterior`] storing independent Bernoulli
     /// marginal logits (`logit(p_sp)` and `logit(p_tm1)`) without `1.0 - p_sp` simplex collapse
     /// (`INV-PVTOPO-NTERM-SSOT`).
     #[must_use]
-    pub fn from_pvtopo01_v3(
+    pub fn from_pvtopo04(
         p_sp_raw: f32,
         p_tm1_raw: f32,
         map_cleavage_pos: Option<u16>,
@@ -594,18 +594,18 @@ impl NTermSpVsTm1Posterior {
         let mut tm1_trail = EvidenceTrail::new();
         let sp_bg_log_odds = if let Some(ps) = p_sp_f64 {
             let l = logit_bernoulli_f64(ps);
-            sp_trail.push(EvidenceTermKind::Pvtopo01V3Crf, l);
+            sp_trail.push(EvidenceTermKind::Pvtopo04Crf, l);
             cast_f64_to_f32_llr(l)
         } else {
-            sp_trail.push(EvidenceTermKind::Pvtopo01V3Crf, 0.0);
+            sp_trail.push(EvidenceTermKind::Pvtopo04Crf, 0.0);
             f32::NAN
         };
         let tm1_bg_log_odds = if let Some(pt) = p_tm1_f64 {
             let l = logit_bernoulli_f64(pt);
-            tm1_trail.push(EvidenceTermKind::Pvtopo01V3Crf, l);
+            tm1_trail.push(EvidenceTermKind::Pvtopo04Crf, l);
             cast_f64_to_f32_llr(l)
         } else {
-            tm1_trail.push(EvidenceTermKind::Pvtopo01V3Crf, 0.0);
+            tm1_trail.push(EvidenceTermKind::Pvtopo04Crf, 0.0);
             f32::NAN
         };
         Self {
@@ -738,14 +738,14 @@ pub struct TmHelixPosterior {
 }
 
 impl TmHelixPosterior {
-    /// Returns `true` iff this posterior carries `PVTOPO01 v3` CRF α-TM evidence.
+    /// Returns `true` iff this posterior carries `PVTOPO04` CRF α-TM evidence.
     #[inline]
     #[must_use]
-    pub fn is_pvtopo01_v3(&self) -> bool {
+    pub fn is_pvtopo04(&self) -> bool {
         self.evidence_terms
             .as_slice()
             .iter()
-            .any(|t| t.kind == EvidenceTermKind::Pvtopo01V3TmHelix)
+            .any(|t| t.kind == EvidenceTermKind::Pvtopo04TmHelix)
     }
 
     /// Fail-closed abstained sentinel for corrupted / non-finite / uncorroborated inputs.
@@ -763,11 +763,11 @@ impl TmHelixPosterior {
     }
 
     /// Constructs a TM-helix posterior directly from a temperature-calibrated (`T = 1.0`)
-    /// `PVTOPO01 v3` CRF α-TM marginal probability `p_crf` in `[0.0, 1.0]`, optionally combined
+    /// `PVTOPO04` CRF α-TM marginal probability `p_crf` in `[0.0, 1.0]`, optionally combined
     /// with 3D membrane-bundle slab corroboration (`INV-W1-PVTOPO-TM-AUTHORITY-3`,
     /// `INV-W1-BAYES-CALIB-SCOPE-4`).
     #[must_use]
-    pub fn from_pvtopo01_v3(
+    pub fn from_pvtopo04(
         p_crf: f32,
         slab_3d: Tm3dSlabEvidence,
         cost_profile: DecisionCostProfile,
@@ -778,7 +778,7 @@ impl TmHelixPosterior {
         let p_f64 = f64::from(p_crf);
         let l_crf = logit_bernoulli_f64(p_f64);
         let mut trail = EvidenceTrail::new();
-        trail.push(EvidenceTermKind::Pvtopo01V3TmHelix, l_crf);
+        trail.push(EvidenceTermKind::Pvtopo04TmHelix, l_crf);
         let mut log_odds = l_crf;
 
         let slab_corroborated = match slab_3d {
@@ -1771,13 +1771,13 @@ const fn evidence_kind_wire_source_and_detail(
         EvidenceTermKind::BackwardTopologyMessage => {
             ("bp_backward", "Backward loop-sidedness BP message")
         }
-        EvidenceTermKind::Pvtopo01V3Crf => (
-            PVTOPO01_EVIDENCE_SOURCE,
-            "PVTOPO01 v3 calibrated CRF N-terminal marginal",
+        EvidenceTermKind::Pvtopo04Crf => (
+            PVTOPO04_EVIDENCE_SOURCE,
+            "PVTOPO04 calibrated CRF N-terminal marginal",
         ),
-        EvidenceTermKind::Pvtopo01V3TmHelix => (
-            PVTOPO01_EVIDENCE_SOURCE,
-            "PVTOPO01 v3 calibrated CRF α-TM marginal",
+        EvidenceTermKind::Pvtopo04TmHelix => (
+            PVTOPO04_EVIDENCE_SOURCE,
+            "PVTOPO04 calibrated CRF α-TM marginal",
         ),
     }
 }
@@ -1807,17 +1807,17 @@ pub fn project_sp_vs_tm1_diagnostic_evidence(
     flag_sp_absent: bool,
 ) -> CalibratedDiagnosticEvidence {
     let sign = if flag_sp_absent { -1.0 } else { 1.0 };
-    if post.is_pvtopo01_v3() {
+    if post.is_pvtopo04() {
         if !post.sp_bg_log_odds.is_finite() {
             return CalibratedDiagnosticEvidence::default();
         }
         let detail = if flag_sp_absent {
-            format!("{PVTOPO01_DISPLAY_LABEL} calibrated CRF absence of Sec/SPI leader")
+            format!("{PVTOPO04_DISPLAY_LABEL} calibrated CRF absence of Sec/SPI leader")
         } else {
-            format!("{PVTOPO01_DISPLAY_LABEL} calibrated CRF Sec/SPI marginal")
+            format!("{PVTOPO04_DISPLAY_LABEL} calibrated CRF Sec/SPI marginal")
         };
         let terms = [(
-            PVTOPO01_EVIDENCE_SOURCE,
+            PVTOPO04_EVIDENCE_SOURCE,
             sign * f64::from(post.sp_bg_log_odds),
             detail,
         )];
@@ -1865,18 +1865,18 @@ pub fn project_nterm_topology_diagnostic_evidence(
             .map_or_else(CalibratedDiagnosticEvidence::default, |post| {
                 project_sp_vs_tm1_diagnostic_evidence(post, flag_sp_absent)
             }),
-        NtermEvidenceSource::Pvtopo01V3 => {
+        NtermEvidenceSource::Pvtopo04 => {
             let Some(p_sp) = ev.sp_posterior.probability() else {
                 return CalibratedDiagnosticEvidence::default();
             };
             let sign = if flag_sp_absent { -1.0 } else { 1.0 };
             let detail = if flag_sp_absent {
-                format!("{PVTOPO01_DISPLAY_LABEL} calibrated CRF absence of Sec/SPI leader")
+                format!("{PVTOPO04_DISPLAY_LABEL} calibrated CRF absence of Sec/SPI leader")
             } else {
-                format!("{PVTOPO01_DISPLAY_LABEL} calibrated CRF Sec/SPI marginal")
+                format!("{PVTOPO04_DISPLAY_LABEL} calibrated CRF Sec/SPI marginal")
             };
             let terms = [(
-                PVTOPO01_EVIDENCE_SOURCE,
+                PVTOPO04_EVIDENCE_SOURCE,
                 sign * logit_bernoulli_f64(p_sp),
                 detail,
             )];
@@ -1915,7 +1915,7 @@ pub fn project_tm_helix_diagnostic_evidence(
             (src, f64::from(t.log_odds_delta), det.to_owned())
         })
         .collect();
-    if post.is_pvtopo01_v3() {
+    if post.is_pvtopo04() {
         if force_abstain {
             if raw_terms.iter().any(|(_, d, _)| !d.is_finite()) {
                 return CalibratedDiagnosticEvidence::default();
@@ -1941,7 +1941,7 @@ pub fn project_sp_cys_retained_diagnostic_evidence(
     p_cleaved: f32,
     cys_pos1: u16,
 ) -> CalibratedDiagnosticEvidence {
-    let is_pvtopo = sp_post.is_pvtopo01_v3();
+    let is_pvtopo = sp_post.is_pvtopo04();
     if !p_cleaved.is_finite()
         || p_cleaved <= 0.0
         || p_cleaved >= CHOW_LOW_COST_INFO_POSITIVE_MIN
@@ -1953,8 +1953,8 @@ pub fn project_sp_cys_retained_diagnostic_evidence(
     let total_retained_logit = -logit_bernoulli_f64(f64::from(p_cleaved));
     let (leader_source, leader_detail, sp_vs_non_sp) = if is_pvtopo {
         (
-            PVTOPO01_EVIDENCE_SOURCE,
-            "Leader non-cleavage odds vs. PVTOPO01 v3 CRF",
+            PVTOPO04_EVIDENCE_SOURCE,
+            "Leader non-cleavage odds vs. PVTOPO04 CRF",
             f64::from(sp_post.sp_bg_log_odds),
         )
     } else {
@@ -2797,68 +2797,68 @@ mod tests {
     }
 
     #[test]
-    fn pvtopo01_v3_nterm_evidence_preserves_type1_marginals_and_bypasses_signalp_temperature() {
+    fn pvtopo04_nterm_evidence_preserves_type1_marginals_and_bypasses_signalp_temperature() {
         // 1. Type-I SP + TM1 (p_sp = 0.95, p_tm1 = 0.95): zero 1.0 - p_sp simplex crushing!
-        let ev = NtermTopologyEvidence::from_pvtopo01_v3(
+        let ev = NtermTopologyEvidence::from_pvtopo04(
             0.95,
             0.95,
             Some(22),
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
-        assert_eq!(ev.source, NtermEvidenceSource::Pvtopo01V3);
+        assert_eq!(ev.source, NtermEvidenceSource::Pvtopo04);
         assert!((ev.p_sp - 0.95).abs() <= 1e-6);
         assert!((ev.p_tm1 - 0.95).abs() <= 1e-6);
         assert_eq!(ev.sp_tier, BayesianDecisionTier::ConfidentPositive);
         assert_eq!(ev.tm1_tier, BayesianDecisionTier::ConfidentPositive);
 
-        // 2. Pre-calibrated PVTOPO01 v3 (`T = 1.0`): p_sp = 0.80 stays 0.80 and emits PVTOPO01_EVIDENCE_SOURCE.
-        let ev80 = NtermTopologyEvidence::from_pvtopo01_v3(
+        // 2. Pre-calibrated PVTOPO04 (`T = 1.0`): p_sp = 0.80 stays 0.80 and emits PVTOPO04_EVIDENCE_SOURCE.
+        let ev80 = NtermTopologyEvidence::from_pvtopo04(
             0.80,
             0.05,
             Some(20),
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
         let wire80 = project_nterm_topology_diagnostic_evidence(&ev80, false);
-        let p_wire = wire80.posterior_probability.expect("PVTOPO01 v3 exposed");
+        let p_wire = wire80.posterior_probability.expect("PVTOPO04 exposed");
         assert!(
             (p_wire - 0.80).abs() <= 1e-3,
-            "PVTOPO01 v3 must preserve pre-calibrated probability 0.80: got {p_wire}"
+            "PVTOPO04 must preserve pre-calibrated probability 0.80: got {p_wire}"
         );
         assert_eq!(wire80.evidence_terms.len(), 1);
-        assert_eq!(wire80.evidence_terms[0].source, PVTOPO01_EVIDENCE_SOURCE);
-        assert_eq!(wire80.evidence_terms[0].source, "pvtopo01_v3");
+        assert_eq!(wire80.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
+        assert_eq!(wire80.evidence_terms[0].source, "pvtopo04");
         assert!(
             wire80.evidence_terms[0]
                 .detail
-                .contains(PVTOPO01_DISPLAY_LABEL)
+                .contains(PVTOPO04_DISPLAY_LABEL)
         );
 
-        // 3. Pvtopo01V3Crf-tagged NTermSpVsTm1Posterior preserves exact +2.9444 nats on Type-I
+        // 3. Pvtopo04Crf-tagged NTermSpVsTm1Posterior preserves exact +2.9444 nats on Type-I
         //    (0.95, 0.95) across both project_sp_vs_tm1 and project_sp_cys_retained (no 13.76-13.76=0 collapse!).
-        let pv_post = NTermSpVsTm1Posterior::from_pvtopo01_v3(
+        let pv_post = NTermSpVsTm1Posterior::from_pvtopo04(
             0.95,
             0.95,
             Some(22),
             DecisionCostProfile::HighFpCostWarningOrCrop,
         );
-        assert!(pv_post.is_pvtopo01_v3());
+        assert!(pv_post.is_pvtopo04());
         assert!((pv_post.p_sp - 0.95).abs() <= 1e-6);
         assert!((pv_post.p_tm1_anchor - 0.95).abs() <= 1e-6);
         let wire_pv = project_sp_vs_tm1_diagnostic_evidence(&pv_post, false);
         assert!((wire_pv.posterior_probability.expect("pv") - 0.95).abs() <= 1e-3);
-        assert_eq!(wire_pv.evidence_terms[0].source, PVTOPO01_EVIDENCE_SOURCE);
+        assert_eq!(wire_pv.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
         assert!(
             wire_pv.evidence_terms[0]
                 .detail
-                .contains(PVTOPO01_DISPLAY_LABEL)
+                .contains(PVTOPO04_DISPLAY_LABEL)
         );
 
         let sp_cys_pv = project_sp_cys_retained_diagnostic_evidence(&pv_post, 0.25, 19);
-        assert_eq!(sp_cys_pv.evidence_terms[0].source, PVTOPO01_EVIDENCE_SOURCE);
+        assert_eq!(sp_cys_pv.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
         assert!(
             sp_cys_pv.evidence_terms[0]
                 .detail
-                .contains(PVTOPO01_DISPLAY_LABEL)
+                .contains(PVTOPO04_DISPLAY_LABEL)
         );
         let expected_leader = -logit_bernoulli_f64(0.95);
         assert!(
@@ -2868,7 +2868,7 @@ mod tests {
         );
 
         // 4. NaN fail-closed
-        let nan_ev = NtermTopologyEvidence::from_pvtopo01_v3(
+        let nan_ev = NtermTopologyEvidence::from_pvtopo04(
             f32::NAN,
             0.50,
             None,

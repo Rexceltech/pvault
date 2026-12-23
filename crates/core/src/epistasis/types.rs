@@ -465,6 +465,12 @@ pub struct ConstructFitnessSummary {
     pub mutated_positions: u16,
     pub delta_e_indep: f32,
     pub delta_e_epistatic: f32,
+    /// 3D-contact-local `Struct3dTowerV4` pairwise epistatic contribution in calibrated bits (`None` for `< 2` mutations or non-`PVVEP08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_epi_struct3d: Option<f32>,
+    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic contribution in calibrated bits (`None` for `< 2` mutations or non-`PVVEP08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_epi_evo: Option<f32>,
     pub delta_e_total: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_class: Option<MutationalEffectClass>,
@@ -503,6 +509,8 @@ impl Default for ConstructFitnessSummary {
             mutated_positions: 0,
             delta_e_indep: 0.0,
             delta_e_epistatic: 0.0,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             delta_e_total: 0.0,
             effect_class: None,
             reference_accession: None,
@@ -806,6 +814,12 @@ pub struct ConstructBatchRankEntry {
     /// under `AnalyticalMsaFallback` (`None` when non-`Scored` or unmapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_e_epistatic: Option<f32>,
+    /// 3D-contact-local `Struct3dTowerV4` pairwise epistatic contribution in calibrated bits (`None` for `< 2` substitutions or non-`PVVEP08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_epi_struct3d: Option<f32>,
+    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic contribution in calibrated bits (`None` for `< 2` substitutions or non-`PVVEP08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e_epi_evo: Option<f32>,
     /// Unattenuated 3D structural pillar total $\Delta E$ in calibrated bits (`log2`, `None` under `PvvepEvoOnly`/`AnalyticalMsaFallback`, non-`Scored`, non-finite, or unmodeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub struct3d_delta_e: Option<f32>,

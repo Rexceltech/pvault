@@ -127,6 +127,9 @@ pub struct ClusterInspectionDto {
     pub neff_per_sqrt_len: f32,
     #[serde(default)]
     pub foldability_tier: String,
+    /// Accession defining the 1-based coordinate frame of `most_conserved_columns` (cluster centroid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conserved_columns_frame_accession: Option<String>,
     pub most_conserved_columns: Vec<ConservedColumnDto>,
     pub top_tax_ids: Vec<TaxonCountDto>,
     pub consensus_preview: String,
@@ -331,6 +334,14 @@ pub struct SurfaceGeometry3dDto {
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
+    /// Sorted `1-based` canonical residue positions directly coordinated to an active physiological
+    /// metal ion or Fe-S cluster in 3D (capped at `MAX_REPORTED_CYS_AUDIT_ENTRIES`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "pvault_3d::serialize_capped_metal_residues"
+    )]
+    pub metal_coordinated_residues: Vec<CanonicalPos1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_cryoem_disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto<Canonical>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -357,6 +368,12 @@ impl SurfaceGeometry3dDto {
             exposed_free_cysteines_truncated: sc.exposed_free_cysteines_truncated,
             buried_free_cysteines_count: sc.buried_free_cysteines_count,
             metal_coordinated_cysteines_count: sc.metal_coordinated_cysteines_count,
+            metal_coordinated_residues: sc
+                .metal_coordinated_residues
+                .iter()
+                .copied()
+                .take(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES)
+                .collect(),
             ambiguous_cryoem_disulfide_pairs: sc.ambiguous_cryoem_disulfide_pairs.clone(),
             ambiguous_cryoem_disulfide_cysteines_count: sc
                 .ambiguous_cryoem_disulfide_cysteines_count,
@@ -949,5 +966,30 @@ mod sort_wire_tests {
                 "retired alias '{retired}' must be rejected by serde Deserialize"
             );
         }
+    }
+
+    #[test]
+    fn metal_coordinated_residues_surface_geometry_projection_caps_at_32() {
+        use super::{
+            Canonical, CanonicalPos1, SpatialConservationSummaryDto, SurfaceGeometry3dDto,
+        };
+
+        let mut sc = SpatialConservationSummaryDto::<Canonical>::empty();
+        sc.metal_coordinated_residues = (1u16..=40)
+            .map(|p| CanonicalPos1::new(p).expect("nonzero"))
+            .collect();
+        sc.metal_coordinated_cysteines_count = 40;
+        assert_eq!(sc.metal_coordinated_residues.len(), 40);
+
+        let sg = SurfaceGeometry3dDto::from_spatial_summary(&sc);
+        assert_eq!(
+            sg.metal_coordinated_residues.len(),
+            pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES
+        );
+        assert_eq!(sg.metal_coordinated_cysteines_count, 40);
+
+        sc.clear_cysteine_and_surface_details();
+        assert!(sc.metal_coordinated_residues.is_empty());
+        assert_eq!(sc.metal_coordinated_cysteines_count, 0);
     }
 }

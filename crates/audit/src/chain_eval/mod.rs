@@ -2110,7 +2110,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             lipobox_guard,
         );
         let topology_predictor_source = if input.spine.pvtopo.is_some() {
-            pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         };

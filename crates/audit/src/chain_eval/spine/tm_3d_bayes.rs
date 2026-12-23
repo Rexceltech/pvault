@@ -1399,7 +1399,7 @@ pub(in crate::chain_eval) fn evaluate_strongest_pvtopo_tm_helix_posterior<'s>(
     for (i, _) in tm_spans.iter().enumerate() {
         let slab_3d = classify_tm_helix_3d_slab_evidence(i, rescued_tm_spans, cache);
         let post = match alpha_tm_posteriors.get(i).copied().flatten() {
-            Some(p_crf) => TmHelixPosterior::from_pvtopo01_v3(
+            Some(p_crf) => TmHelixPosterior::from_pvtopo04(
                 p_crf,
                 slab_3d,
                 DecisionCostProfile::HighFpCostWarningOrCrop,

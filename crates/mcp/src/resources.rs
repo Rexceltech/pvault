@@ -1575,7 +1575,7 @@ fn read_where_dsl_overview() -> Value {
 /// Shared single-source-of-truth scientific caveat snippets consumed by BOTH
 /// `pvault://schema/where-dsl/tier3a` and `pvault://guides/scientific-accuracy` so headline
 /// oracle metrics and predictor caveats never drift across MCP resources.
-const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs PVTOPO01 v3 (vault-MSA-aware neural CRF topology) uniformly across all vaults.";
+const CAVEAT_SIGNAL_PEPTIDE: &str = "1D Sec/SPI SignalP-HMM (MCC=0.879, 4.4% TM1 FPR, 3.4% mTP FPR; excludes Sec/SPII Lipo & Tat). Query DSL retains ingested Swiss-Prot annotations on sprot2503; Construct Audit runs PVTOPO04 (vault-MSA-aware neural CRF topology) uniformly across all vaults.";
 const CAVEAT_COILED_COILS: &str = "MARCOIL-64 + Paircoil2/Multicoil2 MRF-HMM (blind-718 prec=91.1%, rec=35.8%, MCC=0.377, negative FPR=4.4%). Because true coils are ~2-5% of proteomes, use =0 for globular exclusion, and >=2, ORDER BY coiled_coils_desc, or @3di_coiled_coil_long for discovery.";
 const CAVEAT_LONGEST_IDR: &str = "Pure SEG-20 low-complexity tract length (CAID2 binary F1=0.094) — flags polar/charged repeats, misses ~90% of high-complexity IDRs. Use min_plddt on AFDB structures or pvault_evaluate_construct (AFDB 3D F1=0.809) for full disorder.";
 const CAVEAT_TM_HELICES: &str = "SP-gated Hessa (2007) alpha-TM only (MCC=0.827). Misses outer-membrane beta-barrel OMPs (1.4%).";
@@ -1848,7 +1848,7 @@ fn read_scientific_accuracy_guide() -> Value {
         "exactness_tiers": {
             "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, mature GRAVY, Bjellqvist pI/charge; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 filter (0.07% artifact rate).",
             "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb, no SSBOND/PTM; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: exp PDB 100% ID, >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no refolding.",
-            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reports curated Swiss-Prot SPs only (use pvault_evaluate_construct for live PVTOPO01 v3 SP/TM); WHERE has_signal_peptide scans Sec-6.",
+            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reports curated Swiss-Prot SPs only (use pvault_evaluate_construct for live PVTOPO04 SP/TM); WHERE has_signal_peptide scans Sec-6.",
             "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation."
         },
         "dsl_field_caveats": {
@@ -1862,7 +1862,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal surface w/ facts (0 hints/Cys-shield); apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
             "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a viscosity classifier.",
             "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 (Struct3dTowerV4+EvoTowerV6+C2 UnifiedMdi indels) + PVTOPO01 v3; needs parent/cluster_id (else EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, batch_fitness_only).",
+            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 (Struct3dTowerV4+EvoTowerV6+C2 UnifiedMdi indels) + PVTOPO04; needs parent/cluster_id (else EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, batch_fitness_only).",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "homolog_align": "1D Syncmer+SW anchors exact members to #1; recall drops below ~40% ID twilight zone—use structural_3di for <40% ID remote folds.",
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional (no 'auto'); omitting skips host & emit_dna. Codons & leaders only."
@@ -2217,6 +2217,7 @@ mod tests {
                         direct_repeat_hits: 0,
                         five_prime_hairpin_stem_bp: 3,
                         synthesis_ready: true,
+                        synthesis_ready_blockers: Vec::new(),
                         screened_enzymes: Vec::new(),
                     },
                     edits_total_count: 0,
@@ -2382,7 +2383,7 @@ mod tests {
             "MCC=0.879",
             "4.4% TM1 FPR",
             "3.4% mTP FPR",
-            "Construct Audit runs PVTOPO01 v3 (vault-MSA-aware neural CRF topology)",
+            "Construct Audit runs PVTOPO04 (vault-MSA-aware neural CRF topology)",
             "sprot2503",
             "MARCOIL-64",
             "98.2% prec, 87.5% rec, F1=0.926",
@@ -2395,7 +2396,7 @@ mod tests {
             "Struct3dTowerV4",
             "EvoTowerV6",
             "UnifiedMdi",
-            "PVTOPO01 v3",
+            "PVTOPO04",
         ] {
             assert!(
                 acc_json.contains(required),
@@ -2423,8 +2424,8 @@ mod tests {
             "pvault://guides/scientific-accuracy must not advertise retired PROSS/SERp rescue: {acc_json}"
         );
         assert!(
-            !acc_json.contains("lookup_accession reconciles sps via pvtopo01"),
-            "pvault://guides/scientific-accuracy must not falsely claim lookup_accession runs PVTOPO01 v3: {acc_json}"
+            !acc_json.contains("lookup_accession reconciles sps via pvtopo"),
+            "pvault://guides/scientific-accuracy must not falsely claim lookup_accession runs PVTOPO04: {acc_json}"
         );
         assert!(
             acc_json.contains("curated swiss-prot sps only"),

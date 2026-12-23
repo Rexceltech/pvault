@@ -500,6 +500,8 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             mutated_positions: 1,
             delta_e_indep: 0.4,
             delta_e_epistatic: 0.0,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             delta_e_total: 0.4,
             effect_class: Some(MutationalEffectClass::Beneficial),
             reference_accession: Some("6LU7_A".to_owned()),

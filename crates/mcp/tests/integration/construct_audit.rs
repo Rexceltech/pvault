@@ -29,10 +29,14 @@ fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
     };
     let nonzero_json = serde_json::to_value(&nonzero_dto)?;
     assert_eq!(nonzero_json["metal_coordinated_cysteines_count"], 4);
-    assert!(nonzero_json.get("metal_coordinated_residues").is_none());
+    assert_eq!(
+        nonzero_json["metal_coordinated_residues"],
+        json!([3, 6, 26, 30])
+    );
     assert_eq!(nonzero_json["template_coverage_pct"], 84);
     let pop_roundtrip: ChainSurfaceAuditDto = serde_json::from_value(nonzero_json)?;
     assert_eq!(pop_roundtrip.template_coverage_pct, Some(84));
+    assert_eq!(pop_roundtrip.metal_coordinated_residues.len(), 4);
     Ok(())
 }
 

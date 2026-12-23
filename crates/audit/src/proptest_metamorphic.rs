@@ -1297,15 +1297,15 @@ fn test_w1_pvtopo_polar_tm_no_hessa_regate_and_sp_deleted_consistency() {
     };
 
     // 1) Polar/charged single-pass TM helix (`p_crf = 0.88`, unmodeled 3D):
-    //    `TmHelixPosterior::from_pvtopo01_v3` carries `Pvtopo01V3TmHelix` provenance,
+    //    `TmHelixPosterior::from_pvtopo04` carries `Pvtopo04TmHelix` provenance,
     //    passes admission (`>= 0.50`), projects `posterior_probability == Some(0.88)`
-    //    and `Pvtopo01V3TmHelix` term (zero legacy Hessa re-gating!).
-    let post = TmHelixPosterior::from_pvtopo01_v3(
+    //    and `Pvtopo04TmHelix` term (zero legacy Hessa re-gating!).
+    let post = TmHelixPosterior::from_pvtopo04(
         0.88,
         Tm3dSlabEvidence::Unmodeled,
         DecisionCostProfile::HighFpCostWarningOrCrop,
     );
-    assert!(post.is_pvtopo01_v3());
+    assert!(post.is_pvtopo04());
     assert!(crate::chain_eval::spine::tm_helix_posterior_passes_admission(&post));
     let ev = project_tm_helix_diagnostic_evidence(&post);
     assert!(
@@ -1315,13 +1315,13 @@ fn test_w1_pvtopo_polar_tm_no_hessa_regate_and_sp_deleted_consistency() {
     assert!(
         ev.evidence_terms
             .iter()
-            .any(|t| t.source == pvault_core::biophysics::PVTOPO01_EVIDENCE_SOURCE)
+            .any(|t| t.source == pvault_core::biophysics::PVTOPO04_EVIDENCE_SOURCE)
     );
     assert!(
         post.evidence_terms
             .as_slice()
             .iter()
-            .all(|t| t.kind == EvidenceTermKind::Pvtopo01V3TmHelix)
+            .all(|t| t.kind == EvidenceTermKind::Pvtopo04TmHelix)
     );
 
     // 2) `SECRETED_SIGNAL_PEPTIDE_DELETED` consistency:

@@ -1505,6 +1505,8 @@ impl HoistedClusterEpistasisTable {
             mutated_positions: pair_id.total_mutated_positions,
             delta_e_indep,
             delta_e_epistatic,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             delta_e_total,
             effect_class: (pair_id.alignment_denominator() > 0).then(|| {
                 MutationalEffectClass::from_delta_e_and_struct3d(delta_e_total, None, false)
@@ -1528,6 +1530,8 @@ impl HoistedClusterEpistasisTable {
             mutated_positions: 0,
             delta_e_indep: 0.0,
             delta_e_epistatic: 0.0,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             delta_e_total: 0.0,
             effect_class: Some(MutationalEffectClass::NearlyNeutral),
             reference_accession: None,
@@ -1614,6 +1618,8 @@ impl HoistedClusterEpistasisTable {
             mutated_positions: scan.total_mutated_positions,
             delta_e_indep: scan.delta_e_indep,
             delta_e_epistatic: scan.delta_e_epistatic,
+            delta_e_epi_struct3d: None,
+            delta_e_epi_evo: None,
             delta_e_total,
             effect_class: Some(MutationalEffectClass::from_delta_e_and_struct3d(
                 delta_e_total,

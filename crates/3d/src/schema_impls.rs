@@ -138,6 +138,7 @@ impl<S> JsonSchema for SpatialConservationSummaryDto<S> {
         let hotspot = generator.subschema_for::<HotspotResidueDto>();
         let disulfide = generator.subschema_for::<DisulfideCysPairDto>();
         let exposed = generator.subschema_for::<ExposedFreeCysDto>();
+        let pos1 = generator.subschema_for::<ConstructPos1>();
         json_schema!({
             "type": "object",
             "required": [
@@ -165,6 +166,7 @@ impl<S> JsonSchema for SpatialConservationSummaryDto<S> {
                 "exposed_free_cysteines_truncated": { "type": "boolean" },
                 "buried_free_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "metal_coordinated_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
+                "metal_coordinated_residues": { "type": "array", "items": pos1 },
                 "ambiguous_cryoem_disulfide_pairs": { "type": "array", "items": disulfide },
                 "ambiguous_cryoem_disulfide_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "protected_interface_residues_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },

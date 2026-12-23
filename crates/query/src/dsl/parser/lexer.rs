@@ -108,6 +108,11 @@ pub(super) fn tokenize(input: &str) -> anyhow::Result<Vec<SpannedToken<'_>>> {
             _ if b.is_ascii_alphabetic() || matches!(b, b'_' | b'*' | b'%') => {
                 lex_ident(input, bytes, start, &mut pos)
             }
+            b'~' => {
+                anyhow::bail!(
+                    "Unexpected character '~' at byte offset {start} (use '~=' for substring match, '^=' for prefix match, or CONTAINS / LIKE / \"= '*...*'\")"
+                );
+            }
             _ => {
                 let ch = input[start..].chars().next().unwrap_or('\u{FFFD}');
                 anyhow::bail!("Unexpected character '{ch}' at byte offset {start}");
@@ -497,5 +502,25 @@ mod tests {
                 Token::Number("1e5"),
             ]
         );
+    }
+
+    #[test]
+    fn lexer_bare_tilde_error_hints_substring_operators() {
+        let err = tokenize("description ~ 'kinase'")
+            .expect_err("bare '~' must fail with actionable hint")
+            .to_string();
+        assert!(
+            err.contains("~=") && err.contains("CONTAINS") && err.contains("LIKE"),
+            "bare '~' error must hint substring operators: {err}"
+        );
+        let ok: Vec<Token<'_>> = tokenize("description ~= 'kinase'")
+            .expect("'~=' must remain valid")
+            .into_iter()
+            .map(|t| t.tok)
+            .collect();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[0], Token::Ident("description"));
+        assert_eq!(ok[1], Token::TildeEq);
+        assert!(matches!(ok[2], Token::Quoted(_)));
     }
 }

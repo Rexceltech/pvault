@@ -555,6 +555,9 @@ impl<S: VaultStorage> VaultService<S> {
                 (Some(n_cnt), Some(c_cnt))
             };
 
+        let conserved_columns_frame_accession =
+            (!centroid_accession.is_empty()).then(|| centroid_accession.clone());
+
         Ok(ClusterInspectionDto {
             cluster_id: cluster_id.get(),
             entity_kind: self.reader.entity_kind(),
@@ -572,6 +575,7 @@ impl<S: VaultStorage> VaultService<S> {
             neff: profile.neff,
             neff_per_sqrt_len: profile.neff_per_sqrt_len,
             foldability_tier: profile.foldability_tier.as_str().to_owned(),
+            conserved_columns_frame_accession,
             most_conserved_columns: col_dtos,
             top_tax_ids: taxon_summary.top_tax_ids,
             consensus_preview,

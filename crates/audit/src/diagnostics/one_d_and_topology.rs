@@ -684,16 +684,16 @@ pub(crate) fn format_pvtopo_non_sec_spi_message(
     let end1 = sig.cleavage_end0.max(1);
     match sig.kind {
         TopoSortingKind::SecSpii => format!(
-            "PVTOPO01 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "PVTOPO04 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Tat => format!(
-            "PVTOPO01 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "PVTOPO04 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Mtp => format!(
-            "PVTOPO01 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "PVTOPO04 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Ctp => format!(
-            "PVTOPO01 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "PVTOPO04 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::SecSpi => String::new(),
     }
@@ -767,11 +767,11 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
     let (leader_label, detail) = match signal.kind {
         TopoSortingKind::Ctp => (
             "chloroplast/plastid transit peptide (cTP)",
-            "PVTOPO01 v3 calibrated cTP N-terminal posterior",
+            "PVTOPO04 calibrated cTP N-terminal posterior",
         ),
         _ => (
             "mitochondrial transit peptide (mTP)",
-            "PVTOPO01 v3 calibrated mTP N-terminal posterior",
+            "PVTOPO04 calibrated mTP N-terminal posterior",
         ),
     };
     let p_clamped = posterior.clamp(0.0, 1.0);
@@ -779,7 +779,7 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
     let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
         posterior_probability: Some(p_clamped),
         evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-            source: "pvtopo01_crf".to_owned(),
+            source: "pvtopo04_crf".to_owned(),
             delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
             detail: detail.to_owned(),
         }],
@@ -790,7 +790,7 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
             sp_span,
             AuditConflictCode::OrganelleTransitPeptideInCytosolic,
             format!(
-                "PVTOPO01 predicted an uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and impairing folding or solubility."
+                "PVTOPO04 predicted an uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and impairing folding or solubility."
             ),
         )
         .with_opt_typed_action(strip_action)
@@ -815,11 +815,11 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
     let (leader_label, detail) = match signal.kind {
         TopoSortingKind::SecSpii => (
             "bacterial Sec/SPII lipoprotein export leader",
-            "PVTOPO01 v3 calibrated Sec/SPII N-terminal posterior",
+            "PVTOPO04 calibrated Sec/SPII N-terminal posterior",
         ),
         _ => (
             "bacterial Tat twin-arginine export leader",
-            "PVTOPO01 v3 calibrated Tat N-terminal posterior",
+            "PVTOPO04 calibrated Tat N-terminal posterior",
         ),
     };
     let p_clamped = posterior.clamp(0.0, 1.0);
@@ -827,7 +827,7 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
     let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
         posterior_probability: Some(p_clamped),
         evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-            source: "pvtopo01_crf".to_owned(),
+            source: "pvtopo04_crf".to_owned(),
             delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
             detail: detail.to_owned(),
         }],
@@ -838,7 +838,7 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
             sp_span,
             AuditConflictCode::SignalPeptideInCytosolic,
             format!(
-                "PVTOPO01 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
+                "PVTOPO04 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
             ),
         )
         .with_opt_typed_action(strip_action)
@@ -1031,9 +1031,7 @@ fn emit_sp_organelle_transit_observation(
         );
     }
     let predictor_label = match sp_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
-            "PVTOPO01 v3 Sec/SPI prediction"
-        }
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => "PVTOPO04 Sec/SPI prediction",
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
             "1D Sec/SPI signal-peptide HMM hit"
         }
@@ -1117,7 +1115,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
             ) {
                 pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
             } else {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3
+                pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
             }
         },
         |ev| ev.source,
@@ -1261,8 +1259,8 @@ pub(super) fn build_no_tm_in_membrane_intent_conflict_for_source(
     source: pvault_core::biophysics::NtermEvidenceSource,
 ) -> Option<AuditConflictDto> {
     let method_tag = match source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
-            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
+            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "Hessa ΔG_app",
     };
@@ -1308,8 +1306,8 @@ fn emit_tm_conflict_withheld_skipped(
     // Cytosolic/Secreted intent — emit an explicit `TOPOLOGY_CHECK_SKIPPED` witness so
     // `no_modeled_flags` cannot misreport a withheld TM conflict as green.
     let method_label = match topo_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
-            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
+            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "legacy 1D Hessa + 3D Bayes",
     };
@@ -1332,8 +1330,8 @@ fn cytosolic_tm_method_clause(
     strongest_tm_helix: Option<&pvault_core::biophysics::TmHelixPosterior>,
 ) -> &'static str {
     match topo_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo01V3 => {
-            pvault_core::biophysics::PVTOPO01_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
+            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
             let has_3d_slab = strongest_tm_helix.is_some_and(|h| {

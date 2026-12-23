@@ -174,7 +174,7 @@ proptest! {
             ComplexStoichiometryKind::Monomer,
             &ChainBayesianEvidence {
                 nterm_topology: None,
-                topology_predictor_source: NtermEvidenceSource::Pvtopo01V3,
+                topology_predictor_source: NtermEvidenceSource::Pvtopo04,
                 strongest_tm_helix: Some(post),
             },
             PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
@@ -262,6 +262,8 @@ proptest! {
             scores: ParentAnchoredAxisScores {
                 evo_delta_e: Some(-4.2),
                 delta_e_epistatic: Some(0.0),
+                delta_e_epi_struct3d: None,
+                delta_e_epi_evo: None,
                 struct3d_delta_e: None,
                 composite_score: Some(-4.2),
             },

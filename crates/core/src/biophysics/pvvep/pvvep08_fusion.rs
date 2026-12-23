@@ -16,8 +16,13 @@ use crate::epistasis::Pvvep08IndelPhysMode;
 pub struct Pvvep07DecomposedVariantScore {
     /// Independent additive fused `ΔE` in calibrated wire bit units (`indep_nats * LOG2_E`).
     pub delta_e_indep_bits: f64,
-    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units.
+    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units
+    /// (`delta_e_epi_struct3d_bits + delta_e_epi_evo_bits`).
     pub delta_e_epistatic_bits: f64,
+    /// 3D-contact-local `Struct3dTowerV4` pairwise `J_ij` epistatic contribution in wire bit units.
+    pub delta_e_epi_struct3d_bits: f64,
+    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic contribution in wire bit units.
+    pub delta_e_epi_evo_bits: f64,
     /// Total fused `ΔE` in wire bit units (`delta_e_indep_bits + delta_e_epistatic_bits`).
     pub delta_e_total_bits: f64,
     /// Independent evolutionary pillar `ΔE` in wire bit units (`None` when `EvoTowerV6` absent).
@@ -622,9 +627,9 @@ impl Pvvep08FusedOutput {
         if dedup.is_empty() {
             return 0.0_f64;
         }
-        let (indep_nats, epi_nats) =
+        let (indep_nats, epi_s3d_nats, epi_evo_nats) =
             self.eval_fused_indep_and_epi_nats_with_masks(wt_aa_u8, &dedup, V8TowerMasks::UNMASKED);
-        indep_nats + epi_nats
+        indep_nats + epi_s3d_nats + epi_evo_nats
     }
 
     #[inline]
@@ -699,11 +704,11 @@ impl Pvvep08FusedOutput {
         masks: V8TowerMasks<'_>,
         t3: f64,
         te: f64,
-    ) -> f64 {
+    ) -> (f64, f64) {
         if dedup.len() < 2 {
-            return 0.0_f64;
+            return (0.0_f64, 0.0_f64);
         }
-        let mut epi_nats = 0.0_f64;
+        let mut epi_s3d_nats = 0.0_f64;
         if let Some(s3d) = &self.struct3d {
             let active_3d: Vec<(usize, u8)> = dedup
                 .iter()
@@ -711,11 +716,12 @@ impl Pvvep08FusedOutput {
                 .filter(|&(p, _)| self.is_fused_s3d_active(p, masks))
                 .collect();
             if active_3d.len() >= 2 {
-                epi_nats +=
+                epi_s3d_nats =
                     eval_sqrtw_mm_epistasis_raw_nats_f64(s3d, &self.alpha_3d, wt_aa_u8, &active_3d)
                         / t3;
             }
         }
+        let mut epi_evo_nats = 0.0_f64;
         if let Some(evo) = &self.evo {
             let active_evo: Vec<(usize, u8)> = dedup
                 .iter()
@@ -723,7 +729,7 @@ impl Pvvep08FusedOutput {
                 .filter(|&(p, _)| self.is_fused_evo_active(p, masks))
                 .collect();
             if active_evo.len() >= 2 {
-                epi_nats += eval_sqrtw_mm_epistasis_raw_nats_f64(
+                epi_evo_nats = eval_sqrtw_mm_epistasis_raw_nats_f64(
                     evo,
                     &self.beta_evo,
                     wt_aa_u8,
@@ -731,7 +737,7 @@ impl Pvvep08FusedOutput {
                 ) / te;
             }
         }
-        epi_nats
+        (epi_s3d_nats, epi_evo_nats)
     }
 
     fn eval_fused_indep_and_epi_nats_with_masks(
@@ -739,12 +745,13 @@ impl Pvvep08FusedOutput {
         wt_aa_u8: &[u8],
         dedup: &[(usize, u8)],
         masks: V8TowerMasks<'_>,
-    ) -> (f64, f64) {
+    ) -> (f64, f64, f64) {
         let t3 = sanitize_potts_temp(self.s3d_potts_temp);
         let te = sanitize_potts_temp(self.evo_potts_temp);
         let indep_nats = self.eval_fused_indep_nats_with_masks(wt_aa_u8, dedup, masks, t3, te);
-        let epi_nats = self.eval_fused_epi_nats_with_masks(wt_aa_u8, dedup, masks, t3, te);
-        (indep_nats, epi_nats)
+        let (epi_s3d_nats, epi_evo_nats) =
+            self.eval_fused_epi_nats_with_masks(wt_aa_u8, dedup, masks, t3, te);
+        (indep_nats, epi_s3d_nats, epi_evo_nats)
     }
 
     fn eval_pass1_tower_decomp_nats(
@@ -819,8 +826,9 @@ impl Pvvep08FusedOutput {
             struct3d_active_mask,
             msa_active_mask,
         };
-        let (indep_nats, epi_nats) =
+        let (indep_nats, epi_s3d_nats, epi_evo_nats) =
             self.eval_fused_indep_and_epi_nats_with_masks(wt_aa_u8, &dedup, masks);
+        let epi_nats = epi_s3d_nats + epi_evo_nats;
         let log2_e = core::f64::consts::LOG2_E;
         let same_wt = self.cached_wt_aa.as_slice() == wt_aa_u8;
 
@@ -867,6 +875,8 @@ impl Pvvep08FusedOutput {
         Pvvep07DecomposedVariantScore {
             delta_e_indep_bits: indep_nats * log2_e,
             delta_e_epistatic_bits: epi_nats * log2_e,
+            delta_e_epi_struct3d_bits: epi_s3d_nats * log2_e,
+            delta_e_epi_evo_bits: epi_evo_nats * log2_e,
             delta_e_total_bits: (indep_nats + epi_nats) * log2_e,
             evo_indep_bits,
             evo_total_bits,

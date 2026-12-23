@@ -202,6 +202,10 @@ pub struct DnaQcMetricsDto {
     pub five_prime_hairpin_stem_bp: u8,
     /// `true` iff all standard gene-synthesis & host regulatory constraints are satisfied cleanly.
     pub synthesis_ready: bool,
+    /// Structured blocker codes explaining why `synthesis_ready == false` (oligo QC failures and/or
+    /// biological construct conflicts); omitted when empty (`synthesis_ready == true`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synthesis_ready_blockers: Vec<String>,
     /// Canonical list of restriction enzyme names / ACGT motifs screened for `restriction_hits`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub screened_enzymes: Vec<String>,
@@ -222,6 +226,42 @@ impl DnaQcMetricsDto {
             && self.gc_pct <= 65.0
             && self.min_window_gc_pct >= 25.0
             && self.max_window_gc_pct <= 65.0
+    }
+
+    /// Collects deterministic oligo/synthesis QC blocker labels matching [`Self::is_synthesis_ready`].
+    #[must_use]
+    pub fn collect_oligo_blockers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.restriction_hits > 0 {
+            out.push("restriction_site_present".to_owned());
+        }
+        if self.cryptic_motif_hits > 0 {
+            out.push("cryptic_motif_present".to_owned());
+        }
+        if self.homopolymer_runs > 0 {
+            out.push("homopolymer_run_present".to_owned());
+        }
+        if self.direct_repeat_hits > 0 {
+            out.push("direct_repeat_present".to_owned());
+        }
+        if self.rare_codon_stalls > 0 {
+            out.push("rare_codon_stalls_present".to_owned());
+        }
+        if self.gc_pct < 25.0 || self.gc_pct > 65.0 {
+            out.push("global_gc_out_of_range".to_owned());
+        }
+        if self.min_window_gc_pct < 25.0 || self.max_window_gc_pct > 65.0 {
+            out.push("window_gc_out_of_range".to_owned());
+        }
+        out
+    }
+
+    /// Appends a blocker code cleanly (deduplicated, preserving insertion order).
+    pub fn push_blocker(&mut self, code: impl Into<String>) {
+        let code = code.into();
+        if !self.synthesis_ready_blockers.contains(&code) {
+            self.synthesis_ready_blockers.push(code);
+        }
     }
 }
 
@@ -1041,9 +1081,11 @@ pub fn evaluate_dna_qc(
         direct_repeat_hits,
         five_prime_hairpin_stem_bp,
         synthesis_ready: false,
+        synthesis_ready_blockers: Vec::new(),
         screened_enzymes,
     };
     dto.synthesis_ready = dto.is_synthesis_ready();
+    dto.synthesis_ready_blockers = dto.collect_oligo_blockers();
     dto
 }
 
@@ -2364,6 +2406,42 @@ mod tests {
         assert!(
             five_prime_max_hairpin_stem_bp(broken) < 6,
             "ambiguous 'N' inside stem must break wobble/WC pairing"
+        );
+    }
+
+    #[test]
+    fn dna_qc_synthesis_ready_blockers_bijection_and_dedup() {
+        let dna_fail = "ATG".to_owned() + &"GGGGGG".repeat(10);
+        let mut qc_fail = evaluate_dna_qc(
+            dna_fail.as_bytes(),
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Standard1,
+            &[],
+        );
+        assert!(!qc_fail.synthesis_ready);
+        assert!(!qc_fail.synthesis_ready_blockers.is_empty());
+        assert!(
+            qc_fail
+                .synthesis_ready_blockers
+                .iter()
+                .any(|b| b == "homopolymer_run_present")
+        );
+        let before_len = qc_fail.synthesis_ready_blockers.len();
+        qc_fail.push_blocker("TM_IN_CYTOSOLIC");
+        qc_fail.push_blocker("TM_IN_CYTOSOLIC");
+        assert_eq!(qc_fail.synthesis_ready_blockers.len(), before_len + 1);
+
+        let clean_dna = b"ATGAAGACCGCGTATATCGCGAAACAGCGTAAAATCTCCTTTGTGAAAAGCCATTTCTCT";
+        let clean_qc = evaluate_dna_qc(
+            clean_dna,
+            DnaCodonHost::EColiK12,
+            DnaTranslTable::Bacterial11,
+            &[],
+        );
+        assert_eq!(clean_qc.synthesis_ready, clean_qc.is_synthesis_ready());
+        assert_eq!(
+            clean_qc.synthesis_ready,
+            clean_qc.synthesis_ready_blockers.is_empty()
         );
     }
 }

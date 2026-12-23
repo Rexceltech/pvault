@@ -19,9 +19,10 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     FederatedDedupMode, HomologSortOrder, LookupEnrichment, MetadataFilterSpec,
-    P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiQueryOptions,
-    Structural3DiQueryServices, VaultService, collect_primary_and_domain_seq_ids_for_chain,
-    execute_3di_search_with_services_and_options, federated_lookup,
+    P3dStructuralSearchHitDto, ResolvedVaultTargets, Structural3DiEffectiveMode,
+    Structural3DiQueryOptions, Structural3DiQueryServices, VaultService,
+    collect_primary_and_domain_seq_ids_for_chain,
+    execute_3di_search_outcome_with_services_and_options, federated_lookup,
     federated_resolve_domain_architecture, federated_search_homologs, is_domain_architecture_vault,
     order_service_refs_for_accession,
 };
@@ -37,6 +38,8 @@ struct SearchExecutionOutcome {
     sort_str: &'static str,
     hits: RankedSearchHits,
     resolved_query_accession: Option<String>,
+    effective_mode: Option<Structural3DiEffectiveMode>,
+    fallback_reason: Option<String>,
 }
 
 struct ResolvedHomologQuery {
@@ -314,6 +317,8 @@ fn run_mcp_search_homolog<S: VaultStorage>(
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::HomologClusters(items),
         resolved_query_accession: resolved_query.resolved_accession,
+        effective_mode: None,
+        fallback_reason: None,
     })
 }
 
@@ -351,7 +356,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     }
     let ordered_resolution_refs =
         order_service_refs_for_accession(&raw_resolution_refs, ctx.effective_query);
-    let mut surviving = execute_3di_search_with_services_and_options(
+    let outcome_3di = execute_3di_search_outcome_with_services_and_options(
         p3d,
         Structural3DiQueryServices {
             filter_services: std::slice::from_ref(&ctx.svc),
@@ -362,6 +367,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         ctx.filter,
         ctx.options,
     )?;
+    let mut surviving = outcome_3di.hits;
     sort_order.sort_hits(&mut surviving);
     surviving.truncate(ctx.top_limit.get() as usize);
     let bm = materialize_3di_matched_seqs(ctx.svc, &surviving, ctx.filter);
@@ -384,6 +390,8 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::Structural3DiChains(items),
         resolved_query_accession: None,
+        effective_mode: Some(outcome_3di.effective_mode),
+        fallback_reason: outcome_3di.fallback_reason,
     })
 }
 
@@ -433,6 +441,8 @@ fn run_federated_search_homolog<S: VaultStorage>(
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::HomologClusters(items),
         resolved_query_accession: resolved_query.resolved_accession,
+        effective_mode: None,
+        fallback_reason: None,
     })
 }
 
@@ -447,8 +457,9 @@ fn run_federated_search_3di<S: VaultStorage>(
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = Structural3DiSortOrder::StructuralScoreDesc;
     let params_3di = build_3di_search_params(params, top_limit)?;
-    let mut hits_dto =
-        resolved.search_3di_with_options(effective_query, &params_3di, filter, options)?;
+    let outcome_3di =
+        resolved.search_3di_outcome_with_options(effective_query, &params_3di, filter, options)?;
+    let mut hits_dto = outcome_3di.hits;
     sort_order.sort_hits(&mut hits_dto);
     hits_dto.truncate(top_limit.get() as usize);
     let items: Vec<Ranked3DiHit> = hits_dto
@@ -473,6 +484,8 @@ fn run_federated_search_3di<S: VaultStorage>(
         sort_str: sort_order.as_str(),
         hits: RankedSearchHits::Structural3DiChains(items),
         resolved_query_accession: None,
+        effective_mode: Some(outcome_3di.effective_mode),
+        fallback_reason: outcome_3di.fallback_reason,
     })
 }
 
@@ -518,6 +531,12 @@ impl<S: VaultStorage> McpServer<S> {
             if let Some(acc) = outcome.resolved_query_accession {
                 out["resolved_query_accession"] = json!(acc);
             }
+            if outcome.effective_mode == Some(Structural3DiEffectiveMode::Sequence1dFallback) {
+                out["effective_mode"] = json!(Structural3DiEffectiveMode::Sequence1dFallback);
+                if let Some(reason) = outcome.fallback_reason {
+                    out["fallback_reason"] = json!(reason);
+                }
+            }
             return Ok(out);
         }
         let top_hits = outcome.hits.into_inline_values(mask);
@@ -539,6 +558,12 @@ impl<S: VaultStorage> McpServer<S> {
         }
         if let Some(acc) = outcome.resolved_query_accession {
             out["resolved_query_accession"] = json!(acc);
+        }
+        if outcome.effective_mode == Some(Structural3DiEffectiveMode::Sequence1dFallback) {
+            out["effective_mode"] = json!(Structural3DiEffectiveMode::Sequence1dFallback);
+            if let Some(reason) = outcome.fallback_reason {
+                out["fallback_reason"] = json!(reason);
+            }
         }
         Ok(out)
     }
@@ -945,6 +970,19 @@ impl<S: VaultStorage> McpServer<S> {
                 FederatedDedupMode::DeduplicateByAccessionAndLength,
                 enrichment,
             )?;
+            if records.is_empty() && is_likely_raw_aa_sequence(&params.query) {
+                residues_buf.clear();
+                residues_buf.extend(params.query.trim().bytes().filter_map(Residue::from_ascii));
+                records = federated_lookup(
+                    targets,
+                    LookupQuery::BySequenceHash {
+                        residues: residues_buf.as_slice(),
+                        limit: capped_limit,
+                    },
+                    FederatedDedupMode::DeduplicateByAccessionAndLength,
+                    enrichment,
+                )?;
+            }
         }
         let matched_count = records.len();
         let domain_omission = if matches!(params.mode, McpLookupMode::Exact) {
@@ -1102,6 +1140,17 @@ impl<S: VaultStorage> McpServer<S> {
                 },
                 enrichment,
             )?;
+            if records.is_empty() && is_likely_raw_aa_sequence(&params.query) {
+                residues_buf.clear();
+                residues_buf.extend(params.query.trim().bytes().filter_map(Residue::from_ascii));
+                records = svc.lookup(
+                    LookupQuery::BySequenceHash {
+                        residues: residues_buf.as_slice(),
+                        limit: capped_limit,
+                    },
+                    enrichment,
+                )?;
+            }
         }
         let matched_count = records.len();
         let mut bm = RoaringBitmap::new();
@@ -1244,7 +1293,50 @@ fn attach_lookup_hints(
         && let Some((pdb_id, chain)) = parse_pdb_accession_token(query)
     {
         out["hint"] = json!(format_pdb_lookup_hint(pdb_id, chain));
+    } else if matched_count == 0 && is_likely_raw_aa_sequence(query) {
+        out["hint"] = json!(
+            "No exact sequence hash match; use pvault_search_homologs(query=...) for homology search."
+        );
     }
+}
+
+/// Pure-ASCII stack detector identifying raw amino-acid sequences (`len >= 10`, strictly
+/// canonical AA letters + `U`/`O`/`X`, zero digits/underscores/punctuation/whitespace) for
+/// post-miss `mode="exact"` -> `SeqHash` fallback without false-triggering on accessions,
+/// `UniProt` entry names, PDB IDs, Pfam IDs, or short gene symbols.
+fn is_likely_raw_aa_sequence(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 10 || !trimmed.is_ascii() {
+        return false;
+    }
+    trimmed.bytes().all(|b| {
+        b.is_ascii_alphabetic()
+            && matches!(
+                b.to_ascii_uppercase(),
+                b'A' | b'C'
+                    | b'D'
+                    | b'E'
+                    | b'F'
+                    | b'G'
+                    | b'H'
+                    | b'I'
+                    | b'K'
+                    | b'L'
+                    | b'M'
+                    | b'N'
+                    | b'P'
+                    | b'Q'
+                    | b'R'
+                    | b'S'
+                    | b'T'
+                    | b'V'
+                    | b'W'
+                    | b'Y'
+                    | b'U'
+                    | b'O'
+                    | b'X'
+            )
+    })
 }
 
 /// Pure-ASCII stack detector matching 4-char PDB codes (`6FM1`) or chain-qualified PDB codes
@@ -1362,4 +1454,32 @@ fn format_lookup_matches_payload(
         out["truncated"] = json!(true);
     }
     out
+}
+
+#[cfg(test)]
+mod raw_aa_fallback_tests {
+    use super::is_likely_raw_aa_sequence;
+
+    #[test]
+    fn raw_aa_detector_accepts_protein_sequences_and_rejects_accessions() {
+        assert!(is_likely_raw_aa_sequence("MKTVRQERLKSIVRILERSKEPVSGAQ"));
+        assert!(is_likely_raw_aa_sequence("  acdefghiklmnpqrstvwy  "));
+        for not_seq in [
+            "P04637",
+            "Q9Y6K9",
+            "EGFR_HUMAN",
+            "1QYS_A",
+            "PF00069",
+            "TP53",
+            "AF-P04637-F1",
+            "SHORTSEQ",
+            "MKTVRQERLK123",
+            "MKTVR QERLKSIVRI",
+        ] {
+            assert!(
+                !is_likely_raw_aa_sequence(not_seq),
+                "'{not_seq}' must NOT trigger raw AA SeqHash fallback"
+            );
+        }
+    }
 }

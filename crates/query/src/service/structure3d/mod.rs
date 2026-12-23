@@ -34,8 +34,9 @@ pub use resolve::{
     chain_has_cross_species_assembly1_partner, compute_pv3dasm2_oligomer_interface_mask,
 };
 pub use search_3di::{
-    Structural3DiQueryOptions, Structural3DiQueryServices, execute_3di_search_with_services,
-    execute_3di_search_with_services_and_options,
+    Structural3DiEffectiveMode, Structural3DiQueryOptions, Structural3DiQueryServices,
+    Structural3DiSearchOutcome, execute_3di_search_outcome_with_services_and_options,
+    execute_3di_search_with_services, execute_3di_search_with_services_and_options,
 };
 pub use staged::{
     LAZY_CACHE_BYTES_PER_RESIDUE, LoadedLocalStructure, STAGED_SEQUENCE_PREVIEW_LEN,

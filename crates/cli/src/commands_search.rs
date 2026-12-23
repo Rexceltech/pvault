@@ -30,13 +30,24 @@ impl SearchArgs {
 
 fn write_3di_search_results(
     args: &SearchArgs,
-    hits: &[pvault_storage::p3d::P3dStructuralSearchHitDto],
+    outcome: &pvault_query::service::Structural3DiSearchOutcome,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
     if args.wants_json() {
-        let _ = writeln!(out, "{}", serde_json::to_string_pretty(hits)?);
+        let mut envelope = serde_json::json!({
+            "effective_mode": outcome.effective_mode,
+            "hits": &outcome.hits,
+        });
+        if let Some(ref reason) = outcome.fallback_reason {
+            envelope["fallback_reason"] = serde_json::json!(reason);
+        }
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&envelope)?);
         return Ok(());
     }
+    if let Some(ref reason) = outcome.fallback_reason {
+        eprintln!("Note: [sequence_1d_fallback] {reason}");
+    }
+    let hits = &outcome.hits;
     if matches!(args.format, Some(CliOutputFormat::Tsv)) {
         for h in hits {
             let tm_str = h
@@ -129,7 +140,7 @@ fn run_search_3di(
         args.chain.as_deref(),
         loaded_chain.as_deref(),
     )?;
-    let hits = group.search_3di_with_options(
+    let outcome = group.search_3di_outcome_with_options(
         effective_query,
         &params_3di,
         filter,
@@ -139,7 +150,7 @@ fn run_search_3di(
         },
     )?;
 
-    write_3di_search_results(args, &hits, out)
+    write_3di_search_results(args, &outcome, out)
 }
 
 fn write_homolog_search_results(

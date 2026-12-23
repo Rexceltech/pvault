@@ -414,6 +414,8 @@ fn canary_in_domain_deletion_plus_flank_sub_and_rule35_coherence_bounds() {
         mutated_positions: 2,
         delta_e_indep: 0.0,
         delta_e_epistatic: 0.0,
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
         delta_e_total: 0.0,
         effect_class: Some(MutationalEffectClass::NearlyNeutral),
         reference_accession: Some("HBB_WT".to_owned()),

@@ -221,7 +221,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
-            "Inspect cluster conservation, Neff, and 3D hotspots; optionally slice NJ+LG subclade.",
+            "Inspect cluster conservation, Neff, and 3D hotspots; supports Newick phylogeny & LG ancestral sequence reconstruction (ASR) subclades.",
         )?,
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",

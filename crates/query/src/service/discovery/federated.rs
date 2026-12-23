@@ -684,9 +684,30 @@ pub fn federated_search_3di_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
     filter: &MetadataFilterSpec,
     options: crate::service::Structural3DiQueryOptions<'_>,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    federated_search_3di_outcome_with_options(
+        services,
+        resolution_siblings,
+        query,
+        params,
+        filter,
+        options,
+    )
+    .map(|o| o.hits)
+}
+
+/// Canonical federated 3Di structural homology search returning [`crate::service::Structural3DiSearchOutcome`]
+/// with explicit `effective_mode` / `fallback_reason` provenance (`INV-MCP-FID-3`).
+pub fn federated_search_3di_outcome_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    resolution_siblings: &[VaultService<S>],
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &MetadataFilterSpec,
+    options: crate::service::Structural3DiQueryOptions<'_>,
+) -> anyhow::Result<crate::service::Structural3DiSearchOutcome> {
     params.validate()?;
     if services.is_empty() {
-        return Ok(Vec::new());
+        return Ok(crate::service::Structural3DiSearchOutcome::not_dispatched());
     }
     if services.len() > 1 && filter.expr.has_vault_local_ordinals() {
         anyhow::bail!(
@@ -736,7 +757,7 @@ pub fn federated_search_3di_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
         anyhow::bail!("No orthogonal .p3d structure vault is attached to any target VaultService");
     }
     if groups.len() == 1 {
-        return crate::service::execute_3di_search_with_services_and_options(
+        return crate::service::execute_3di_search_outcome_with_services_and_options(
             groups[0].p3d,
             crate::service::Structural3DiQueryServices {
                 filter_services: &groups[0].filter_services,
@@ -751,12 +772,12 @@ pub fn federated_search_3di_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
 
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(crate::service::Structural3DiSearchOutcome::not_dispatched());
     }
-    let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = groups
+    let results: Vec<anyhow::Result<crate::service::Structural3DiSearchOutcome>> = groups
         .par_iter()
         .map(|g| {
-            crate::service::execute_3di_search_with_services_and_options(
+            crate::service::execute_3di_search_outcome_with_services_and_options(
                 g.p3d,
                 crate::service::Structural3DiQueryServices {
                     filter_services: &g.filter_services,
@@ -770,16 +791,58 @@ pub fn federated_search_3di_with_options<S: VaultStorage, N: AsRef<str> + Sync>(
         })
         .collect();
 
-    let batches: Vec<Vec<P3dStructuralSearchHitDto>> = if results.iter().all(Result::is_err) {
-        if let Some(Err(first_err)) = results.into_iter().next() {
-            return Err(first_err);
-        }
-        Vec::new()
-    } else {
-        results.into_iter().filter_map(Result::ok).collect()
-    };
+    let outcomes: Vec<crate::service::Structural3DiSearchOutcome> =
+        if results.iter().all(Result::is_err) {
+            if let Some(Err(first_err)) = results.into_iter().next() {
+                return Err(first_err);
+            }
+            Vec::new()
+        } else {
+            results.into_iter().filter_map(Result::ok).collect()
+        };
 
-    Ok(merge_and_dedup_federated_3di_hits(batches, params))
+    Ok(merge_federated_3di_outcomes(outcomes, params))
+}
+
+/// Resolves merged federated `effective_mode` / `fallback_reason` strictly over dispatched
+/// groups (`INV-MCP-FID-3`): non-dispatched pre-filter short-circuits never suppress a sibling
+/// group's 1D fallback.
+fn merge_federated_3di_outcomes(
+    outcomes: Vec<crate::service::Structural3DiSearchOutcome>,
+    params: &crate::reader::Structural3DiSearchParams,
+) -> crate::service::Structural3DiSearchOutcome {
+    let any_dispatched_3di = outcomes.iter().any(|o| {
+        o.dispatched
+            && o.effective_mode == crate::service::Structural3DiEffectiveMode::Structural3di
+    });
+    let first_dispatched_fallback_reason = outcomes.iter().find_map(|o| {
+        (o.dispatched
+            && o.effective_mode == crate::service::Structural3DiEffectiveMode::Sequence1dFallback)
+            .then(|| o.fallback_reason.clone())
+            .flatten()
+    });
+    let any_dispatched = outcomes.iter().any(|o| o.dispatched);
+    let (effective_mode, fallback_reason) =
+        if !any_dispatched_3di && let Some(reason) = first_dispatched_fallback_reason {
+            (
+                crate::service::Structural3DiEffectiveMode::Sequence1dFallback,
+                Some(reason),
+            )
+        } else {
+            (
+                crate::service::Structural3DiEffectiveMode::Structural3di,
+                None,
+            )
+        };
+    let batches: Vec<Vec<P3dStructuralSearchHitDto>> =
+        outcomes.into_iter().map(|o| o.hits).collect();
+
+    crate::service::Structural3DiSearchOutcome {
+        hits: merge_and_dedup_federated_3di_hits(batches, params),
+        effective_mode,
+        fallback_reason,
+        dispatched: any_dispatched,
+    }
 }
 
 fn merge_and_dedup_federated_3di_hits(

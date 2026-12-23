@@ -204,8 +204,15 @@ pub(crate) fn emit_dna_synthesis_hazard_diagnostics(
             avoid_enzymes,
             sink,
         );
-        if missing_start || unresolved_hazard {
+        if missing_start {
             opt.after_qc.synthesis_ready = false;
+            opt.after_qc
+                .push_blocker(AuditConflictCode::DnaMissingStartCodon.as_str());
+        }
+        if unresolved_hazard {
+            opt.after_qc.synthesis_ready = false;
+            opt.after_qc
+                .push_blocker(AuditConflictCode::DnaSynthesisHazardUnresolved.as_str());
         }
     }
 }
@@ -262,6 +269,9 @@ pub(crate) fn reconcile_dna_readiness_against_biological_conflicts(
         }
         let oligo_qc_ready = opt.after_qc.synthesis_ready;
         opt.after_qc.synthesis_ready = false;
+        for &code in &bio_codes {
+            opt.after_qc.push_blocker(code);
+        }
         if !is_homomer_copy {
             let qc_note = if oligo_qc_ready {
                 "Oligo synthesis QC passed, but `synthesis_ready` is forced false due to active biological construct conflict(s)"
@@ -283,5 +293,93 @@ pub(crate) fn reconcile_dna_readiness_against_biological_conflicts(
             }
             sink.emit_observation(obs);
         }
+    }
+}
+
+#[cfg(test)]
+mod dna_blocker_tests {
+    use super::*;
+    use crate::ChainDnaReportDto;
+    use crate::dto::{AuditConflictDto, ChainViabilityDto, EvidenceCoverageDto};
+    use pvault_core::dna::{
+        DnaCodonHost, DnaInputMode, DnaOptimizationResultDto, DnaQcMetricsDto, DnaTranslTable,
+    };
+
+    #[test]
+    fn reconcile_dna_readiness_records_deduped_conflict_blockers() {
+        let mut dna_report = ConstructDnaReportDto {
+            input_mode: DnaInputMode::Off,
+            dna_resource_uri: None,
+            chains: vec![ChainDnaReportDto {
+                chain_id: 1,
+                header: "C1".to_owned(),
+                translation: None,
+                optimization: Some(DnaOptimizationResultDto {
+                    host: DnaCodonHost::EColiK12,
+                    transl_table: DnaTranslTable::Bacterial11,
+                    optimized_dna: Some("ATGAAATAA".to_owned()),
+                    length_bp: 9,
+                    includes_stop_codon: true,
+                    dna_spilled: false,
+                    before_qc: None,
+                    after_qc: DnaQcMetricsDto {
+                        cai: 0.9,
+                        gc_pct: 45.0,
+                        min_window_gc_pct: 45.0,
+                        max_window_gc_pct: 45.0,
+                        rare_codon_stalls: 0,
+                        restriction_hits: 0,
+                        cryptic_motif_hits: 0,
+                        homopolymer_runs: 0,
+                        direct_repeat_hits: 0,
+                        five_prime_hairpin_stem_bp: 0,
+                        synthesis_ready: true,
+                        synthesis_ready_blockers: Vec::new(),
+                        screened_enzymes: Vec::new(),
+                    },
+                    edits_total_count: 0,
+                    edits_summary: None,
+                    edits: Vec::new(),
+                    forward_primer: None,
+                    reverse_primer: None,
+                }),
+                skipped_reason: None,
+            }],
+        };
+        let chains = vec![ChainViabilityDto::new_stub(
+            1,
+            None,
+            "C1".to_owned(),
+            2,
+            EvidenceCoverageDto::default(),
+        )];
+        let conflicts = vec![
+            AuditConflictDto::for_chain(
+                1,
+                Vec::new(),
+                AuditConflictCode::TmInCytosolic,
+                "TM in cytosolic".to_owned(),
+            ),
+            AuditConflictDto::for_chain(
+                1,
+                Vec::new(),
+                AuditConflictCode::TmInCytosolic,
+                "duplicate TM conflict".to_owned(),
+            ),
+        ];
+        let mut sink = DiagnosticSink::new();
+        reconcile_dna_readiness_against_biological_conflicts(
+            &mut dna_report,
+            &chains,
+            &conflicts,
+            &mut sink,
+        );
+        let qc = &dna_report.chains[0]
+            .optimization
+            .as_ref()
+            .expect("opt")
+            .after_qc;
+        assert!(!qc.synthesis_ready);
+        assert_eq!(qc.synthesis_ready_blockers, vec!["TM_IN_CYTOSOLIC"]);
     }
 }

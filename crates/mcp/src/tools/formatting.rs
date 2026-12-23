@@ -598,6 +598,9 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
     if let Some(tmq) = h.tm_score_query {
         obj["tm_score_query"] = json!(tmq);
     }
+    if let Some(fc) = h.fold_similarity_class {
+        obj["fold_similarity_class"] = json!(fc);
+    }
     if let Some(p) = h.mean_plddt {
         obj["mean_plddt"] = json!(p);
     }
