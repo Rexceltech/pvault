@@ -986,6 +986,76 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
     }
 }
 
+/// Computes a [`CladeConservationProfile`] (per-column Ekeberg-reweighted Shannon entropy,
+/// occupancy, dominant residues, `neff`, `neff_per_sqrt_len`, and `foldability_tier`) directly
+/// from a flat row-major canonical aligned residue matrix (`n_rows * ref_len`, `0..20` canonical
+/// AA, `>= 20` gap/ambiguous) using the single-source-of-truth conservation routines (`E59` Part 2).
+#[must_use]
+pub fn compute_conservation_profile_from_flat_matrix(
+    cluster_id: ClusterId,
+    reference_residues: Vec<Residue>,
+    flat_msa: &[u8],
+    n_rows: usize,
+    total_seqs: u32,
+) -> CladeConservationProfile {
+    let ref_len = reference_residues.len();
+    if n_rows == 0 || ref_len == 0 || flat_msa.len() != n_rows.saturating_mul(ref_len) {
+        return CladeConservationProfile {
+            cluster_id,
+            matched_seq_count: 0,
+            total_cluster_seqs: total_seqs,
+            neff: 0.0,
+            neff_per_sqrt_len: 0.0,
+            foldability_tier: FoldabilityTier::InsufficientShallow,
+            centroid_residues: reference_residues,
+            columns: Vec::new(),
+        };
+    }
+
+    let mut col_counts = vec![[0u32; Residue::COUNT]; ref_len];
+    for r in 0..n_rows {
+        let row = &flat_msa[r * ref_len..(r + 1) * ref_len];
+        for (c, &b) in row.iter().enumerate() {
+            if let Some(res) = Residue::from_u8(b) {
+                col_counts[c][res.as_usize()] = col_counts[c][res.as_usize()].saturating_add(1);
+            }
+        }
+    }
+    let zero_diff = vec![0i32; ref_len];
+    let n_rows_u32 = u32::try_from(n_rows).unwrap_or(u32::MAX);
+    let (mut columns, _) = finalize_column_stats_from_counts(
+        &reference_residues,
+        &zero_diff,
+        &mut col_counts,
+        n_rows_u32,
+    );
+    let (neff, neff_per_sqrt_len, weighted_cols) = compute_ekeberg_neff_and_weighted_columns(
+        flat_msa,
+        n_rows,
+        ref_len,
+        total_seqs.max(n_rows_u32),
+    );
+    let foldability_tier = FoldabilityTier::from_neff(neff);
+    apply_ekeberg_reweighted_column_stats(
+        &mut columns,
+        &reference_residues,
+        &col_counts,
+        &weighted_cols,
+        neff,
+    );
+
+    CladeConservationProfile {
+        cluster_id,
+        matched_seq_count: n_rows_u32,
+        total_cluster_seqs: total_seqs.max(n_rows_u32),
+        neff,
+        neff_per_sqrt_len,
+        foldability_tier,
+        centroid_residues: reference_residues,
+        columns,
+    }
+}
+
 pub(super) fn finalize_column_stats_from_counts(
     centroid: &[Residue],
     match_diff: &[i32],

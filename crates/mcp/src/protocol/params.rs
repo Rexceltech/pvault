@@ -688,7 +688,7 @@ pub struct InspectClusterParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Cluster ID or family name.")
+        schemars(description = "Cluster ID, family, or @h_xxxx.")
     )]
     pub target: Option<McpTargetId>,
     #[serde(rename = "where", default)]
@@ -1083,7 +1083,7 @@ impl McpMsaMode {
     }
 }
 
-/// Typed parameters for `pvault_materialize_msa` (5 HTTP params; +`output_path` on `stdio`).
+/// Typed parameters for `pvault_materialize_msa` (6 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1105,12 +1105,51 @@ pub struct MaterializeMsaParams {
         schemars(description = "Max sequences (default 128).")
     )]
     pub max_sequences: Option<usize>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Max %ID 50..=100 (default 90; 100=no prune).")
+    )]
+    pub max_id: Option<u8>,
     #[serde(rename = "where", default)]
     #[cfg_attr(feature = "schema", schemars(description = "WHERE filter or @h_xxxx."))]
     pub where_clause: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Export .a3m or .tar.gz."))]
     pub output_path: Option<String>,
+}
+
+impl MaterializeMsaParams {
+    /// Validates `max_id` (`50..=100`, default `90`) and resolves the monotonic
+    /// `(MsaSubsamplingMode, ClonePruneCeiling)` pair (`INV-E59-MAX-ID-MONOTONIC-5`).
+    pub fn resolve_subsampling_and_clone_prune(
+        &self,
+        max_sequences: usize,
+    ) -> anyhow::Result<(
+        pvault_query::reader::MsaSubsamplingMode,
+        pvault_query::colabfold::ClonePruneCeiling,
+    )> {
+        let max_id = self.max_id.unwrap_or(90);
+        if !(50..=100).contains(&max_id) {
+            anyhow::bail!(
+                "Invalid max_id ({max_id}): expected integer in 50..=100 (default 90; use 100 to disable identity pruning and retain close orthologs)"
+            );
+        }
+        let target_depth = std::num::NonZeroU16::new(
+            u16::try_from(max_sequences.clamp(1, usize::from(u16::MAX))).unwrap_or(128),
+        )
+        .unwrap_or(std::num::NonZeroU16::MIN);
+        let subsampling = if max_id == 100 {
+            pvault_query::reader::MsaSubsamplingMode::TopIdentity
+        } else {
+            pvault_query::reader::MsaSubsamplingMode::MaxDiversityHhfilter {
+                max_seq_identity: pvault_core::types::Percentage::clamped(max_id),
+                target_depth,
+            }
+        };
+        let clone_prune = pvault_query::colabfold::ClonePruneCeiling::from_max_id(max_id);
+        Ok((subsampling, clone_prune))
+    }
 }
 
 /// Hard upper bound on `top_k` returned by lean MCP `pvault_optimize_construct`.
@@ -1372,6 +1411,7 @@ mod tests {
                 target: McpTargetId::Text(fasta.to_owned()),
                 mode,
                 max_sequences: None,
+                max_id: None,
                 where_clause: None,
                 output_path: None,
             };

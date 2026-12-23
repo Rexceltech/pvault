@@ -582,10 +582,14 @@ impl<S: VaultStorage> VaultService<S> {
             spatial_conservation,
             bound_cofactors,
             cofactor_contact_positions,
+            alignment_basis: Some(crate::reader::TreeAlignmentBasis::SingleClusterMsa),
+            saturated_pair_fraction: None,
+            cluster_count: None,
+            clusters_evaluated: None,
         })
     }
 
-    fn build_most_conserved_columns(
+    pub(crate) fn build_most_conserved_columns(
         profile: &CladeConservationProfile,
         top_k_cols: usize,
     ) -> Vec<ConservedColumnDto> {

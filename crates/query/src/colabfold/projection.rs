@@ -1,14 +1,16 @@
 //! Multi-Cluster Transitive Member Projection, Overhang Clipping & Diversity Stratification (`pvault_query::colabfold::projection`).
 
 use super::{
-    compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
+    ClonePruneCeiling, compute_stratified_cluster_quotas, select_coverage_aware_range_ids,
+    select_strided_slice_ids,
 };
 #[cfg(test)]
 use crate::reader::ExportedA3mRow;
 use crate::reader::export::ExportedA3mSlab;
 use crate::reader::search::{
     LocalSeedClusterMeta, PssmEnrichmentScope, PssmMemberEnrichConfig, SeedCentroidEntry,
-    VaultSearchExt, build_member_enriched_query_pssm, select_strided_indices_pub, spans1_overlap,
+    VaultSearchExt, build_member_enriched_query_pssm, select_strided_indices_pub,
+    span_has_column_deficit, spans1_overlap,
 };
 use crate::reader::{
     ClusterFacetFilter, MsaHeaderFormat, TransitiveClusterHit, TransitiveQueryContext, VaultReader,
@@ -37,7 +39,7 @@ pub(super) struct ClusterDecodeContext<'a> {
     pub(super) q_res: &'a [Residue],
     pub(super) query_pssm: Option<&'a QueryPssmProfile>,
     pub(super) header_format: MsaHeaderFormat,
-    pub(super) prune_within_cluster_clones: bool,
+    pub(super) clone_prune_ceiling: ClonePruneCeiling,
 }
 
 #[expect(
@@ -467,33 +469,6 @@ const MMSEQS_MSA_DIFF: u32 = 3_000;
 
 /// Returns `true` iff `[s0..e0]` contains a meaningful block (`clamp(span_len / 4, 1, 16)`) of
 /// columns whose current depth sits below `target`, ignoring 1–2 aa terminal fringes.
-#[inline]
-pub(super) fn span_has_column_deficit(
-    col_depth: &[u32],
-    s0: usize,
-    e0: usize,
-    target: u32,
-) -> bool {
-    let q_len = col_depth.len();
-    let s = s0.min(q_len);
-    let e = e0.min(q_len);
-    let span_len = e.saturating_sub(s);
-    if span_len == 0 {
-        return false;
-    }
-    let min_deficit = (span_len / 4).clamp(1, 16);
-    let mut deficit = 0usize;
-    for &d in &col_depth[s..e] {
-        if d < target {
-            deficit += 1;
-            if deficit >= min_deficit {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Computes per-cluster decode quotas using canonical per-column water-filling on multi-domain
 /// queries while reducing bit-identically to [`compute_stratified_cluster_quotas`] when every
 /// matched cluster covers `>= 50%` of the query (`INV-CF-PERCOL-DIFF-BALANCER-1`).
@@ -663,16 +638,20 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         });
     }
 
-    let enable_cluster_clone_prune =
-        dctx.prune_within_cluster_clones && total_selected >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS;
+    let within_cluster_cfg = if total_selected >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS {
+        within_cluster_prune_threshold(dctx.clone_prune_ceiling)
+    } else {
+        None
+    };
     let decoded_with_stats: Vec<(Vec<ProjectedClusterSlab>, WithinClusterPruneStats)> = plans
         .par_iter()
         .map(|plan| {
             let mut slabs = decode_projected_cluster_members(reader, dctx, plan)?;
-            let stats = if enable_cluster_clone_prune {
-                prune_within_cluster_near_duplicates(dctx.q_res.len(), &mut slabs)
-            } else {
-                WithinClusterPruneStats::default()
+            let stats = match within_cluster_cfg {
+                Some(thresh) => {
+                    prune_within_cluster_near_duplicates(dctx.q_res.len(), &mut slabs, thresh)
+                }
+                None => WithinClusterPruneStats::default(),
             };
             Ok((slabs, stats))
         })
@@ -851,6 +830,7 @@ pub(crate) fn filter_and_stratify_projected_rows(
         &bufs,
         max_total,
         WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Default90Within95Bucket,
     );
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(ordered_indices.len());
@@ -870,6 +850,22 @@ pub(crate) fn filter_and_stratify_projected_rows_with_cluster_prune(
     query_ascii: &[u8],
     rows: &[ExportedA3mRow],
     max_total: usize,
+) -> Vec<ExportedA3mRow> {
+    filter_and_stratify_projected_rows_with_ceiling(
+        query_ascii,
+        rows,
+        max_total,
+        ClonePruneCeiling::Default90Within95Bucket,
+    )
+}
+
+#[must_use]
+#[cfg(test)]
+pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
+    query_ascii: &[u8],
+    rows: &[ExportedA3mRow],
+    max_total: usize,
+    clone_prune_ceiling: ClonePruneCeiling,
 ) -> Vec<ExportedA3mRow> {
     if rows.is_empty() || max_total == 0 || query_ascii.is_empty() {
         return Vec::new();
@@ -902,7 +898,11 @@ pub(crate) fn filter_and_stratify_projected_rows_with_cluster_prune(
         });
     }
     let mut slabs = [slab];
-    let prune_stats = prune_within_cluster_near_duplicates(query_ascii.len(), &mut slabs);
+    let prune_stats = if let Some(threshold) = within_cluster_prune_threshold(clone_prune_ceiling) {
+        prune_within_cluster_near_duplicates(query_ascii.len(), &mut slabs, threshold)
+    } else {
+        WithinClusterPruneStats::default()
+    };
     let [mut pruned_slab] = slabs;
     let bufs = [pruned_slab.buf];
     let ordered_indices = select_stratified_and_front_loaded_indices(
@@ -911,6 +911,7 @@ pub(crate) fn filter_and_stratify_projected_rows_with_cluster_prune(
         &bufs,
         max_total,
         prune_stats,
+        clone_prune_ceiling,
     );
     ordered_indices
         .into_iter()
@@ -1235,6 +1236,7 @@ const ALL_BUCKET_CLONE_PRUNE_MIN_ROWS: usize = 1_000;
 fn prune_within_cluster_near_duplicates(
     query_len: usize,
     slabs: &mut [ProjectedClusterSlab],
+    threshold: NearDupThreshold,
 ) -> WithinClusterPruneStats {
     let total_rows: usize = slabs.iter().map(|s| s.rows.len()).sum();
     if query_len == 0 || total_rows < 4 {
@@ -1283,8 +1285,7 @@ fn prune_within_cluster_near_duplicates(
     let all_slots: Vec<usize> = (0..total_rows).collect();
     let cfg = BucketNearDupConfig {
         min_shared_cols: 16.min(query_len).max(1),
-        max_id_num: 9,
-        max_id_den: 10,
+        threshold,
         max_reps: MAX_BUCKET_PRUNE_REPS,
     };
     let kept_slots = prune_bucket_near_duplicates(&all_slots, &norm_slab, cfg).diverse;
@@ -1372,11 +1373,14 @@ fn prune_bucket_clones_coverage_descending(
     buckets: &mut [Vec<usize>; 10],
     pre_clone_prune_passing_count: usize,
     min_shared_cols: usize,
+    clone_prune_ceiling: ClonePruneCeiling,
 ) {
+    let Some(threshold) = bucket_clone_prune_threshold(clone_prune_ceiling) else {
+        return;
+    };
     let cfg = BucketNearDupConfig {
         min_shared_cols,
-        max_id_num: 19,
-        max_id_den: 20,
+        threshold,
         max_reps: MAX_BUCKET_PRUNE_REPS * 2,
     };
     let prune_one = |bucket: &mut Vec<usize>| {
@@ -1407,6 +1411,7 @@ fn select_stratified_and_front_loaded_indices(
     bufs: &[Vec<u8>],
     max_total: usize,
     within_cluster_prune: WithinClusterPruneStats,
+    clone_prune_ceiling: ClonePruneCeiling,
 ) -> Vec<usize> {
     if scored_rows.is_empty() || max_total == 0 || query_len == 0 {
         return Vec::new();
@@ -1469,6 +1474,7 @@ fn select_stratified_and_front_loaded_indices(
             &mut buckets,
             pre_clone_prune_passing_count,
             min_shared_cols,
+            clone_prune_ceiling,
         );
     }
     let total_unique_passing: usize = buckets.iter().map(Vec::len).sum();
@@ -1501,8 +1507,13 @@ fn select_stratified_and_front_loaded_indices(
             }
         }
     } else {
-        selected_indices =
-            select_overcap_pruned_stratified_indices(scored_rows, &slab, &buckets, max_total);
+        selected_indices = select_overcap_pruned_stratified_indices(
+            scored_rows,
+            &slab,
+            &buckets,
+            max_total,
+            clone_prune_ceiling,
+        );
     }
 
     let front_load_order = order_selected_for_front_load(scored_rows, &slab, selected_indices);
@@ -1696,11 +1707,81 @@ fn dedup_fallback_against_seen<'a>(
     out
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NearDupComparison {
+    AtOrAbove = 1,
+    StrictlyAbove = 2,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct NearDupThreshold {
+    max_id_num: usize,
+    max_id_den: usize,
+    cmp: NearDupComparison,
+}
+
+impl NearDupThreshold {
+    const DEFAULT_90_AT_OR_ABOVE: Self = Self {
+        max_id_num: 9,
+        max_id_den: 10,
+        cmp: NearDupComparison::AtOrAbove,
+    };
+
+    const DEFAULT_95_AT_OR_ABOVE: Self = Self {
+        max_id_num: 19,
+        max_id_den: 20,
+        cmp: NearDupComparison::AtOrAbove,
+    };
+
+    #[inline]
+    const fn is_near_dup(self, matches: usize, denom: usize) -> bool {
+        let lhs = matches.saturating_mul(self.max_id_den);
+        let rhs = denom.saturating_mul(self.max_id_num);
+        match self.cmp {
+            NearDupComparison::AtOrAbove => lhs >= rhs,
+            NearDupComparison::StrictlyAbove => lhs > rhs,
+        }
+    }
+}
+
+#[inline]
+const fn within_cluster_prune_threshold(ceiling: ClonePruneCeiling) -> Option<NearDupThreshold> {
+    match ceiling {
+        ClonePruneCeiling::Default90Within95Bucket => {
+            Some(NearDupThreshold::DEFAULT_90_AT_OR_ABOVE)
+        }
+        ClonePruneCeiling::MaxPercent(p) => Some(NearDupThreshold {
+            max_id_num: p.get() as usize,
+            max_id_den: 100,
+            cmp: NearDupComparison::StrictlyAbove,
+        }),
+        ClonePruneCeiling::Disabled => None,
+    }
+}
+
+#[inline]
+const fn bucket_clone_prune_threshold(ceiling: ClonePruneCeiling) -> Option<NearDupThreshold> {
+    match ceiling {
+        ClonePruneCeiling::Default90Within95Bucket => {
+            Some(NearDupThreshold::DEFAULT_95_AT_OR_ABOVE)
+        }
+        ClonePruneCeiling::MaxPercent(p) => {
+            let pct = if p.get() > 95 { p.get() } else { 95 };
+            Some(NearDupThreshold {
+                max_id_num: pct as usize,
+                max_id_den: 100,
+                cmp: NearDupComparison::StrictlyAbove,
+            })
+        }
+        ClonePruneCeiling::Disabled => None,
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct BucketNearDupConfig {
     min_shared_cols: usize,
-    max_id_num: usize,
-    max_id_den: usize,
+    threshold: NearDupThreshold,
     max_reps: usize,
 }
 
@@ -1730,7 +1811,7 @@ fn prune_bucket_near_duplicates(
                 cand_cols,
                 slab.row_cols(rep_idx),
             );
-            if matches.saturating_mul(cfg.max_id_den) >= denom.saturating_mul(cfg.max_id_num) {
+            if cfg.threshold.is_near_dup(matches, denom) {
                 is_near_dup = true;
                 break;
             }
@@ -1752,11 +1833,15 @@ fn select_overcap_pruned_stratified_indices(
     slab: &NormalizedMatchSlab,
     buckets: &[Vec<usize>; 10],
     max_total: usize,
+    clone_prune_ceiling: ClonePruneCeiling,
 ) -> Vec<usize> {
+    let Some(threshold) = within_cluster_prune_threshold(clone_prune_ceiling) else {
+        let caps: [usize; 10] = core::array::from_fn(|b| buckets[b].len());
+        return select_stratified_column_balanced(scored_rows, slab, buckets, &caps, max_total);
+    };
     let cfg = BucketNearDupConfig {
         min_shared_cols: 16.min(slab.query_len).max(1),
-        max_id_num: 9,
-        max_id_den: 10,
+        threshold,
         max_reps: MAX_BUCKET_PRUNE_REPS,
     };
     let pruned: Vec<BucketPrunePartition> = buckets
@@ -1849,6 +1934,7 @@ pub(super) fn filter_and_stratify_scored_projected_slab(
     bufs: &[Vec<u8>],
     max_total: usize,
     within_cluster_prune: WithinClusterPruneStats,
+    clone_prune_ceiling: ClonePruneCeiling,
 ) -> ExportedA3mSlab {
     let ordered_indices = select_stratified_and_front_loaded_indices(
         query_len,
@@ -1856,6 +1942,7 @@ pub(super) fn filter_and_stratify_scored_projected_slab(
         bufs,
         max_total,
         within_cluster_prune,
+        clone_prune_ceiling,
     );
     pack_scored_projected_indices_into_slab(&scored_rows, bufs, &ordered_indices)
 }

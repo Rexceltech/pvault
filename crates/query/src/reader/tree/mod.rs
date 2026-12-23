@@ -99,6 +99,9 @@ pub enum EvolutionaryDistanceMetric {
     /// Uncorrected mismatch fraction ($p = 1 - \text{identity}$) over shared non-gap centroid columns.
     #[serde(rename = "pdist", alias = "uncorrected_p")]
     UncorrectedP = 2,
+    /// Le & Gascuel (2008) + Yang (1994) discrete Γ4 (`alpha = 1.0`) pairwise maximum-likelihood distance.
+    #[serde(rename = "lg_gamma4_ml", alias = "lg", alias = "lg_gamma4")]
+    LgGamma4Ml = 3,
 }
 
 impl EvolutionaryDistanceMetric {
@@ -112,6 +115,15 @@ impl EvolutionaryDistanceMetric {
                     || s.eq_ignore_ascii_case("uncorrected") =>
             {
                 Self::UncorrectedP
+            }
+            Some(s)
+                if s.eq_ignore_ascii_case("lg_gamma4_ml")
+                    || s.eq_ignore_ascii_case("lg_gamma4")
+                    || s.eq_ignore_ascii_case("lg-gamma4-ml")
+                    || s.eq_ignore_ascii_case("lg")
+                    || s.eq_ignore_ascii_case("ml") =>
+            {
+                Self::LgGamma4Ml
             }
             _ => Self::KimuraProtein,
         }
@@ -129,13 +141,44 @@ impl EvolutionaryDistanceMetric {
         match self {
             Self::KimuraProtein => "kimura",
             Self::UncorrectedP => "pdist",
+            Self::LgGamma4Ml => "lg_gamma4_ml",
+        }
+    }
+}
+
+/// Closed alignment basis discriminator for phylogenetic trees & cluster inspections
+/// (`Option<TreeAlignmentBasis>` is 1 byte).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum TreeAlignmentBasis {
+    /// Single-cluster centroid-anchored MSA decoded directly from Section 5 delta streams.
+    #[default]
+    #[serde(rename = "single_cluster_msa")]
+    SingleClusterMsa = 1,
+    /// Multi-cluster (or query-anchored handle) transitive A3M projected onto an originating query frame.
+    #[serde(rename = "query_anchored_cross_cluster_a3m")]
+    QueryAnchoredCrossClusterA3m = 2,
+}
+
+impl TreeAlignmentBasis {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleClusterMsa => "single_cluster_msa",
+            Self::QueryAnchoredCrossClusterA3m => "query_anchored_cross_cluster_a3m",
         }
     }
 }
 
 const _: () = {
+    assert!(core::mem::size_of::<TreeAlgorithm>() == 1);
     assert!(core::mem::size_of::<Option<TreeAlgorithm>>() == 1);
+    assert!(core::mem::size_of::<EvolutionaryDistanceMetric>() == 1);
     assert!(core::mem::size_of::<Option<EvolutionaryDistanceMetric>>() == 1);
+    assert!(core::mem::size_of::<TreeAlignmentBasis>() == 1);
+    assert!(core::mem::size_of::<Option<TreeAlignmentBasis>>() == 1);
 };
 
 /// Niche-optimized leaf cap clamped to `MIN_TREE_LEAVES..=MAX_TREE_LEAVES` (`2..=256`).
@@ -327,10 +370,38 @@ pub struct TreeLeafMeta {
     pub taxon_label: String,
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
+    /// Query-frame `%` sequence identity (`Some` on query-anchored cross-cluster leaves and pinned
+    /// constructs; `None` on centroid-only single-cluster leaves; `P1 #9`).
+    pub query_pct_id: Option<Percentage>,
     pub seq_len: u16,
     pub is_centroid: bool,
     pub is_pinned_construct: bool,
     pub selected_col_residue: Option<Residue>,
+}
+
+/// Flat 1D CSR partition assigning represented database `SeqId`s to initial biological leaf slots
+/// (`0..bio_rep_count`), decoupling tree assembly from single-cluster storage sampling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeafMemberPartition {
+    pub bio_rep_count: usize,
+    pub init_offsets: Vec<u32>,
+    pub init_seq_ids: Vec<u32>,
+}
+
+/// Cohesive domain input for [`build_phylogeny_from_aligned_matrix`], shared by both single-cluster
+/// `VaultReader::compute_cluster_phylogeny` and cross-cluster query-anchored A3M phylogeny.
+#[derive(Clone, Debug)]
+pub struct AlignedMatrixTreeInput {
+    pub cluster_id: ClusterId,
+    pub alignment_basis: TreeAlignmentBasis,
+    pub algorithm: TreeAlgorithm,
+    pub metric: EvolutionaryDistanceMetric,
+    pub min_col_occupancy: ColumnOccupancyThreshold,
+    pub total_active_seqs: u32,
+    pub reference_residues: Vec<Residue>,
+    pub aligned_matrix: Vec<u8>,
+    pub leaf_nodes: Vec<TreeNode>,
+    pub partition: LeafMemberPartition,
 }
 
 /// Closed node role discriminating terminal sequence leaves from internal evolutionary clade splits.
@@ -363,8 +434,10 @@ pub struct TreeNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhylogeneticTree {
     pub cluster_id: ClusterId,
+    pub alignment_basis: TreeAlignmentBasis,
     pub algorithm: TreeAlgorithm,
     pub metric: EvolutionaryDistanceMetric,
+    pub saturated_pair_fraction: Option<f32>,
     pub total_active_seqs: u32,
     pub sampled_leaf_count: u16,
     pub centroid_len: u16,
@@ -409,16 +482,21 @@ pub trait VaultTreeExt<S: VaultStorage> {
 }
 
 impl PhylogeneticTree {
-    fn empty(
-        query: &TreeBuildQuery<'_>,
+    fn empty_for_input(
+        cluster_id: ClusterId,
+        alignment_basis: TreeAlignmentBasis,
+        algorithm: TreeAlgorithm,
+        metric: EvolutionaryDistanceMetric,
         total_active_seqs: u32,
-        centroid_len: u16,
-        centroid_residues: Vec<Residue>,
+        reference_residues: Vec<Residue>,
     ) -> Self {
+        let centroid_len = u16::try_from(reference_residues.len()).unwrap_or(u16::MAX);
         Self {
-            cluster_id: query.cluster_id,
-            algorithm: query.algorithm,
-            metric: query.metric,
+            cluster_id,
+            alignment_basis,
+            algorithm,
+            metric,
+            saturated_pair_fraction: None,
             total_active_seqs,
             sampled_leaf_count: 0,
             centroid_len,
@@ -429,9 +507,101 @@ impl PhylogeneticTree {
             leaf_member_seq_ids: Vec::new(),
             newick: String::new(),
             leaf_projection_slab: Vec::new(),
-            centroid_residues,
+            centroid_residues: reference_residues,
         }
     }
+}
+
+/// Decoupled `BioNJ` / UPGMA + CSR subclade partition solver operating over any flat canonical
+/// aligned residue matrix (`total_leaves * ref_len`) and pre-built leaf metadata (`E59` Part 2).
+///
+/// Consumed by both [`VaultTreeExt::compute_cluster_phylogeny`] (`SingleClusterMsa`) and
+/// cross-cluster query-anchored A3M phylogeny (`QueryAnchoredCrossClusterA3m`).
+pub fn build_phylogeny_from_aligned_matrix(
+    input: AlignedMatrixTreeInput,
+) -> anyhow::Result<PhylogeneticTree> {
+    let AlignedMatrixTreeInput {
+        cluster_id,
+        alignment_basis,
+        algorithm,
+        metric,
+        min_col_occupancy,
+        total_active_seqs,
+        reference_residues,
+        aligned_matrix,
+        mut leaf_nodes,
+        partition,
+    } = input;
+
+    let total_leaves = leaf_nodes.len();
+    let ref_len = reference_residues.len();
+    if total_leaves == 0 || ref_len == 0 {
+        return Ok(PhylogeneticTree::empty_for_input(
+            cluster_id,
+            alignment_basis,
+            algorithm,
+            metric,
+            total_active_seqs,
+            reference_residues,
+        ));
+    }
+    let expected_cells = total_leaves
+        .checked_mul(ref_len)
+        .ok_or_else(|| anyhow::anyhow!("Aligned tree matrix dimensions overflow"))?;
+    anyhow::ensure!(
+        aligned_matrix.len() == expected_cells,
+        "Aligned tree matrix length ({}) does not match leaves ({total_leaves}) * cols ({ref_len})",
+        aligned_matrix.len()
+    );
+    anyhow::ensure!(
+        partition.init_offsets.len() == partition.bio_rep_count.saturating_add(1),
+        "LeafMemberPartition offset length ({}) does not match bio_rep_count + 1 ({})",
+        partition.init_offsets.len(),
+        partition.bio_rep_count.saturating_add(1)
+    );
+
+    let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);
+    let mut dist_out = compute_pairwise_distance_slab(
+        &aligned_matrix,
+        total_leaves,
+        ref_len,
+        max_nodes,
+        metric,
+        min_col_occupancy,
+    );
+
+    let root = assemble_tree_root(
+        algorithm,
+        &mut leaf_nodes,
+        &mut dist_out.slab,
+        total_leaves,
+        max_nodes,
+    )
+    .ok_or_else(|| anyhow::anyhow!("Failed to resolve root TreeNodeId"))?;
+
+    let (postorder_leaves, leaf_member_offsets, leaf_member_seq_ids) =
+        finalize_tree_topology_and_csr(root, &mut leaf_nodes, &partition);
+
+    let newick = format_newick_tree(root, &leaf_nodes);
+
+    Ok(PhylogeneticTree {
+        cluster_id,
+        alignment_basis,
+        algorithm,
+        metric,
+        saturated_pair_fraction: dist_out.saturated_pair_fraction,
+        total_active_seqs,
+        sampled_leaf_count: u16::try_from(total_leaves).unwrap_or(u16::MAX),
+        centroid_len: u16::try_from(ref_len).unwrap_or(u16::MAX),
+        root: Some(root),
+        nodes: leaf_nodes,
+        postorder_leaves,
+        leaf_member_offsets,
+        leaf_member_seq_ids,
+        newick,
+        leaf_projection_slab: aligned_matrix,
+        centroid_residues: reference_residues,
+    })
 }
 
 fn assemble_tree_root(
@@ -492,10 +662,12 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
         let total_leaves = bio_count + usize::from(pinned_clean.is_some());
 
         if total_leaves == 0 || c_len == 0 {
-            return Ok(PhylogeneticTree::empty(
-                query,
+            return Ok(PhylogeneticTree::empty_for_input(
+                query.cluster_id,
+                TreeAlignmentBasis::SingleClusterMsa,
+                query.algorithm,
+                query.metric,
                 total_active_seqs,
-                meta.centroid_len,
                 profile.residues,
             ));
         }
@@ -510,7 +682,7 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
             total_leaves,
         )?;
 
-        let mut nodes = sampling::build_initial_leaf_nodes(
+        let leaf_nodes = sampling::build_initial_leaf_nodes(
             self,
             &sampling::LeafNodeBuildInput {
                 cluster_id: query.cluster_id,
@@ -523,45 +695,23 @@ impl<S: VaultStorage> VaultTreeExt<S> for VaultReader<S> {
             },
         );
 
-        let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);
-        let mut dist_slab = compute_pairwise_distance_slab(
-            &aligned_matrix,
-            total_leaves,
-            c_len,
-            max_nodes,
-            query.metric,
-            query.min_col_occupancy,
-        );
+        let csr_partition = LeafMemberPartition {
+            bio_rep_count: partition.reps.len(),
+            init_offsets: partition.init_offsets,
+            init_seq_ids: partition.init_seq_ids,
+        };
 
-        let root = assemble_tree_root(
-            query.algorithm,
-            &mut nodes,
-            &mut dist_slab,
-            total_leaves,
-            max_nodes,
-        )
-        .ok_or_else(|| anyhow::anyhow!("Failed to resolve root TreeNodeId"))?;
-
-        let (postorder_leaves, leaf_member_offsets, leaf_member_seq_ids) =
-            finalize_tree_topology_and_csr(root, &mut nodes, &partition);
-
-        let newick = format_newick_tree(root, &nodes);
-
-        Ok(PhylogeneticTree {
+        build_phylogeny_from_aligned_matrix(AlignedMatrixTreeInput {
             cluster_id: query.cluster_id,
+            alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
             algorithm: query.algorithm,
             metric: query.metric,
+            min_col_occupancy: query.min_col_occupancy,
             total_active_seqs,
-            sampled_leaf_count: u16::try_from(total_leaves).unwrap_or(u16::MAX),
-            centroid_len: meta.centroid_len,
-            root: Some(root),
-            nodes,
-            postorder_leaves,
-            leaf_member_offsets,
-            leaf_member_seq_ids,
-            newick,
-            leaf_projection_slab: aligned_matrix,
-            centroid_residues: profile.residues,
+            reference_residues: profile.residues,
+            aligned_matrix,
+            leaf_nodes,
+            partition: csr_partition,
         })
     }
 }

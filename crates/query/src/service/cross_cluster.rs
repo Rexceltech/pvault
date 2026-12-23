@@ -1,0 +1,1399 @@
+//! Cross-Cluster Query-Anchored Inspection, LG+Γ4 Phylogeny/ASR, & MSA Materialization
+//! (`pvault_query::service::cross_cluster`, `E59` Part 2, `INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+
+use crate::colabfold::{
+    ClonePruneCeiling, ColabFoldFilterMode, MultiClusterMsaQuery, VaultColabFoldExt,
+};
+use crate::dsl::TaxonCountDto;
+use crate::reader::export::ExportedA3mSlab;
+use crate::reader::search::{HomologSearchParams, TransitiveClusterHit};
+use crate::reader::{
+    AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel, ClusterFacetFilter,
+    ColumnConstraint, ColumnOccupancyThreshold, EvolutionaryDistanceMetric, LeafMemberPartition,
+    MsaHeaderFormat, MsaSubsamplingMode, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis,
+    TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind,
+    build_phylogeny_from_aligned_matrix, compute_conservation_profile_from_flat_matrix,
+};
+use crate::service::{ClusterInspectionDto, VaultService};
+use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
+use pvault_core::search::{
+    AlignerScratch, CompositionBiasMode, ScoringMode, SeqAlignmentOptions,
+    align_query_to_centroid_with_seq_options,
+};
+use pvault_core::types::{
+    CentroidColSpan1, ClusterId, ConstructSpan1, Percentage, Residue, SeqId, TaxId,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::metadata::SeqTaxRankCache;
+use roaring::RoaringBitmap;
+use std::collections::{HashMap, HashSet};
+use std::num::{NonZeroU16, NonZeroU32};
+
+/// Hard memory ceiling (`4 MiB`) for transient query-anchored A3M projection during cross-cluster
+/// `inspect_cluster` / phylogeny construction (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+pub const MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum surviving clusters reconciled & projected during a cross-cluster handle operation
+/// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+pub const MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS: usize = 256;
+
+/// Cohesive request specification for single-cluster [`VaultService::reconstruct_ancestral_node_with_spec`].
+#[derive(Clone, Debug)]
+pub struct AncestralNodeRequest<'a> {
+    pub selector: crate::reader::ClusterSelector<'a>,
+    pub filtered_seqs: Option<&'a RoaringBitmap>,
+    pub node_id: Option<TreeNodeId>,
+    pub algorithm: TreeAlgorithm,
+    pub metric: EvolutionaryDistanceMetric,
+    pub max_leaves: TreeLeafLimit,
+    pub model: AsrSubstitutionModel,
+}
+
+/// Originating-query provenance context for cross-cluster inspection, phylogeny/ASR, and MSA
+/// materialization (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+#[derive(Clone, Debug)]
+pub struct CrossClusterQueryContext<'a> {
+    pub query_residues: &'a [Residue],
+    pub query_label: &'a str,
+    pub matched_clusters: &'a [TransitiveClusterHit],
+    pub candidate_seqs: Option<&'a RoaringBitmap>,
+}
+
+/// Cohesive options for [`VaultService::inspect_cross_cluster_query`].
+#[derive(Clone, Debug)]
+pub struct CrossClusterInspectOptions<'a> {
+    pub top_k_cols: usize,
+    pub algorithm: TreeAlgorithm,
+    pub metric: EvolutionaryDistanceMetric,
+    pub max_leaves: TreeLeafLimit,
+    pub min_col_occupancy: ColumnOccupancyThreshold,
+    pub sdp_constraints: &'a [ColumnConstraint],
+    pub node_id: Option<TreeNodeId>,
+    pub asr_model: Option<AsrSubstitutionModel>,
+    pub slice_subclade: bool,
+}
+
+impl Default for CrossClusterInspectOptions<'_> {
+    fn default() -> Self {
+        Self {
+            top_k_cols: 8,
+            algorithm: TreeAlgorithm::NeighborJoining,
+            metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+            max_leaves: TreeLeafLimit::new_clamped(32),
+            min_col_occupancy: ColumnOccupancyThreshold::default(),
+            sdp_constraints: &[],
+            node_id: None,
+            asr_model: None,
+            slice_subclade: false,
+        }
+    }
+}
+
+/// Cohesive options for [`VaultService::materialize_cross_cluster_msa`].
+#[derive(Clone, Debug)]
+pub struct CrossClusterMsaOptions<'a> {
+    pub max_sequences: NonZeroU32,
+    pub subsampling: MsaSubsamplingMode,
+    pub clone_prune_ceiling: ClonePruneCeiling,
+    pub header_format: MsaHeaderFormat,
+    pub sdp_constraints: &'a [ColumnConstraint],
+}
+
+/// Result of [`VaultService::inspect_cross_cluster_query`].
+#[derive(Clone, Debug)]
+pub struct CrossClusterInspectionOutcome {
+    pub dto: ClusterInspectionDto,
+    pub tree: PhylogeneticTree,
+    pub target_node: TreeNodeId,
+    pub clade_bitmap: Option<RoaringBitmap>,
+    pub asr: Option<AncestralNodeReconstruction>,
+    pub cluster_count: u32,
+    pub clusters_evaluated: u32,
+}
+
+/// Result of [`VaultService::materialize_cross_cluster_msa`].
+#[derive(Clone, Debug)]
+pub struct CrossClusterMsaOutcome {
+    pub slab: ExportedA3mSlab,
+    pub query_len: usize,
+    pub cluster_count: u32,
+    pub clusters_evaluated: u32,
+    pub candidate_seq_count: u32,
+    pub sdp_dropped_count: u32,
+}
+
+struct ReconciledClusters {
+    hits: Vec<TransitiveClusterHit>,
+    cluster_count: u32,
+    clusters_evaluated: u32,
+}
+
+struct DecodedQueryRow {
+    seq_id: SeqId,
+    cluster_id: ClusterId,
+    tax_id: Option<TaxId>,
+    query_pct_id: u8,
+    cov_to_query: u8,
+    pct_id_to_centroid: u8,
+    cov_to_centroid: u8,
+    seq_len: u16,
+    is_centroid: bool,
+    row_offset: usize,
+}
+
+struct ProjectedMemberPool {
+    rows: Vec<DecodedQueryRow>,
+    flat_matrix: Vec<u8>,
+    sdp_dropped_count: u32,
+}
+
+fn constraint_col_0based(c: ColumnConstraint) -> pvault_core::types::CentroidCol0 {
+    match c {
+        ColumnConstraint::ResidueIn { col, .. }
+        | ColumnConstraint::ResidueNotIn { col, .. }
+        | ColumnConstraint::HasInsertionAt { col, .. }
+        | ColumnConstraint::HasDeletionAt { col } => col,
+    }
+}
+
+fn validate_query_frame_sdp_constraints(
+    query_len: usize,
+    constraints: &[ColumnConstraint],
+) -> anyhow::Result<()> {
+    for &c in constraints {
+        let col = constraint_col_0based(c);
+        if col.as_usize() >= query_len {
+            anyhow::bail!(
+                "SDP constraint column {} is out of bounds for query length {query_len} (valid 1-based range: 1..={query_len})",
+                col.to_1based()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Parses a single projected `.a3m` row into canonical query-column bytes (`0..20` AA,
+/// `CENTROID_GAP_BYTE` for gaps/ambiguous residues) and optional per-column lowercase insertion
+/// lengths (`ins_lens[col]` counts lowercase insertions immediately following match column `col`).
+fn parse_a3m_row_to_query_columns(
+    a3m_seq: &[u8],
+    out_row: &mut [u8],
+    mut out_ins_len: Option<&mut [u16]>,
+) {
+    out_row.fill(CENTROID_GAP_BYTE);
+    if let Some(ins) = out_ins_len.as_deref_mut() {
+        ins.fill(0);
+    }
+    let mut col = 0usize;
+    let q_len = out_row.len();
+    for &b in a3m_seq {
+        if b.is_ascii_lowercase() {
+            if let Some(ins) = out_ins_len.as_deref_mut()
+                && col > 0
+                && col <= q_len
+            {
+                let slot = &mut ins[col - 1];
+                *slot = slot.saturating_add(1);
+            }
+            continue;
+        }
+        if col >= q_len {
+            break;
+        }
+        if b != b'-'
+            && b != b'.'
+            && let Some(res) = Residue::from_ascii(b)
+        {
+            let code = res.as_u8();
+            if code < 20 {
+                out_row[col] = code;
+            }
+        }
+        col += 1;
+    }
+}
+
+fn row_passes_query_sdp(
+    row: &[u8],
+    ins_len: &[u16],
+    constraints: &[ColumnConstraint],
+    scratch_opt_res: &mut Vec<Option<Residue>>,
+) -> bool {
+    scratch_opt_res.clear();
+    scratch_opt_res.extend(
+        row.iter()
+            .map(|&b| if b < 20 { Residue::from_u8(b) } else { None }),
+    );
+    constraints.iter().all(|&rule| {
+        crate::reader::search::evaluate_column_constraint(rule, scratch_opt_res, ins_len)
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "pct_id and cov are bounded in 0..=100"
+)]
+fn compute_row_query_identity_and_cov(row: &[u8], query_residues: &[Residue]) -> (u8, u8) {
+    let q_len = query_residues.len();
+    if q_len == 0 {
+        return (0, 0);
+    }
+    let mut aligned = 0usize;
+    let mut matches = 0usize;
+    for (&b, &q_aa) in row.iter().zip(query_residues.iter()) {
+        if b != CENTROID_GAP_BYTE {
+            aligned += 1;
+            if b == q_aa.as_u8() {
+                matches += 1;
+            }
+        }
+    }
+    let pct_id = (matches * 100)
+        .checked_div(aligned)
+        .map_or(0, |v| v.min(100) as u8);
+    let cov = (aligned * 100)
+        .checked_div(q_len)
+        .map_or(0, |v| v.min(100) as u8);
+    (pct_id, cov)
+}
+
+fn build_on_demand_cluster_hit<S: VaultStorage>(
+    svc: &VaultService<S>,
+    query_residues: &[Residue],
+    cluster_id: ClusterId,
+    scratch: &mut AlignerScratch,
+) -> Option<TransitiveClusterHit> {
+    let reader = svc.reader();
+    let meta = reader.cluster_meta(cluster_id)?;
+    let profile = reader.unpack_centroid_profile(cluster_id).ok()?;
+    if profile.residues.is_empty() {
+        return None;
+    }
+    let aln = align_query_to_centroid_with_seq_options(
+        query_residues,
+        &profile.residues,
+        SeqAlignmentOptions {
+            min_pct_id: 0,
+            min_score: i32::MIN,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+            precomputed_comp_bias: None,
+        },
+        scratch,
+    )?;
+    let q_len = query_residues.len();
+    let c_len = profile.residues.len();
+    let q_start = u16::try_from(usize::from(aln.query_to_centroid.start_pos).saturating_add(1))
+        .unwrap_or(1)
+        .clamp(1, u16::try_from(q_len).unwrap_or(u16::MAX).max(1));
+    let q_end = u16::try_from(q_len).unwrap_or(u16::MAX).max(q_start);
+    let c_end = u16::try_from(c_len).unwrap_or(u16::MAX).max(1);
+    let (query_span, centroid_span, aln_len, matches_1d, mismatches_1d, gap_opens, cigar) =
+        if let Some(local) = aln.alignment {
+            (
+                local.query_span,
+                local.target_span,
+                local.aln_len.get(),
+                local.matches_1d,
+                local.mismatches_1d,
+                local.gap_opens,
+                local.cigar,
+            )
+        } else {
+            (
+                ConstructSpan1::from_raw_1based(q_start, q_end)?,
+                CentroidColSpan1::from_raw_1based(1, c_end)?,
+                u32::try_from(q_len).unwrap_or(u32::MAX),
+                0,
+                0,
+                0,
+                String::new(),
+            )
+        };
+    let centroid_seq_id = SeqId::new(meta.first_seq_id)?;
+
+    Some(TransitiveClusterHit {
+        cluster_id,
+        centroid_seq_id,
+        alignment_score: aln.score,
+        bit_score: 0.0,
+        e_value: 1.0,
+        pct_id_to_query: aln.pct_id,
+        pct_id_aligned: aln.pct_id_aligned,
+        core_pct_id: aln.core_pct_id,
+        cov_query: aln.cov_query,
+        cov_target: aln.cov_target,
+        query_span,
+        centroid_span,
+        centroid_len: meta.centroid_len,
+        member_count: meta.member_count,
+        aln_len,
+        matches_1d,
+        mismatches_1d,
+        gap_opens,
+        cigar,
+        query_to_centroid: aln.query_to_centroid,
+    })
+}
+
+fn reconcile_surviving_clusters<S: VaultStorage>(
+    svc: &VaultService<S>,
+    ctx: &CrossClusterQueryContext<'_>,
+) -> anyhow::Result<ReconciledClusters> {
+    let reader = svc.reader();
+    let cached_map: HashMap<u32, &TransitiveClusterHit> = ctx
+        .matched_clusters
+        .iter()
+        .map(|h| (h.cluster_id.get(), h))
+        .collect();
+
+    let Some(cand_bm) = ctx.candidate_seqs else {
+        let mut hits: Vec<TransitiveClusterHit> = ctx
+            .matched_clusters
+            .iter()
+            .take(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS)
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            anyhow::bail!("No matched clusters available for cross-cluster query projection");
+        }
+        let cluster_count = u32::try_from(ctx.matched_clusters.len()).unwrap_or(u32::MAX);
+        let clusters_evaluated = u32::try_from(hits.len()).unwrap_or(u32::MAX);
+        hits.shrink_to_fit();
+        return Ok(ReconciledClusters {
+            hits,
+            cluster_count,
+            clusters_evaluated,
+        });
+    };
+
+    if cand_bm.is_empty() {
+        anyhow::bail!("No surviving sequences match the handle/WHERE filter");
+    }
+
+    let surviving_clusters = reader.clusters_for_bitmap(cand_bm);
+    let cluster_count = u32::try_from(surviving_clusters.len()).unwrap_or(u32::MAX);
+    if cluster_count == 0 {
+        anyhow::bail!("No surviving clusters match the handle/WHERE filter");
+    }
+
+    // Prioritize clusters by descending surviving member count so the bounded top-256 projection
+    // always covers the highest-mass surviving clusters, reconciling any uncovered clusters beyond
+    // the 256-cluster provenance cache on demand (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+    let mut ranked: Vec<(u64, bool, u32)> = Vec::with_capacity(
+        usize::try_from(surviving_clusters.len()).unwrap_or(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS),
+    );
+    for raw_cid in &surviving_clusters {
+        let Some(cid) = ClusterId::new(raw_cid) else {
+            continue;
+        };
+        let surviving_cnt = reader
+            .cluster_meta(cid)
+            .map_or(0, |m| cand_bm.range_cardinality(m.seq_id_range()));
+        if surviving_cnt == 0 {
+            continue;
+        }
+        ranked.push((surviving_cnt, cached_map.contains_key(&raw_cid), raw_cid));
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.truncate(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS);
+
+    let mut hits = Vec::with_capacity(ranked.len());
+    let mut align_scratch = AlignerScratch::default();
+    for (_, _, raw_cid) in ranked {
+        if let Some(hit) = cached_map.get(&raw_cid) {
+            hits.push((*hit).clone());
+        } else if let Some(cid) = ClusterId::new(raw_cid)
+            && let Some(reconciled) =
+                build_on_demand_cluster_hit(svc, ctx.query_residues, cid, &mut align_scratch)
+        {
+            hits.push(reconciled);
+        }
+    }
+    if hits.is_empty() {
+        anyhow::bail!("No surviving clusters could be aligned to the originating query sequence");
+    }
+    let clusters_evaluated = u32::try_from(hits.len()).unwrap_or(u32::MAX);
+    Ok(ReconciledClusters {
+        hits,
+        cluster_count,
+        clusters_evaluated,
+    })
+}
+
+fn project_cross_cluster_a3m_slab<S: VaultStorage>(
+    svc: &VaultService<S>,
+    ctx: &CrossClusterQueryContext<'_>,
+    active_hits: &[TransitiveClusterHit],
+    max_total_rows: NonZeroU32,
+    subsampling: MsaSubsamplingMode,
+    clone_prune_ceiling: ClonePruneCeiling,
+    header_format: MsaHeaderFormat,
+) -> anyhow::Result<ExportedA3mSlab> {
+    let mut msa_q = MultiClusterMsaQuery::new(ctx.query_label, ctx.query_residues);
+    msa_q.max_clusters = NonZeroU16::new(
+        u16::try_from(active_hits.len().clamp(1, usize::from(u16::MAX))).unwrap_or(1),
+    )
+    .unwrap_or(NonZeroU16::MIN);
+    msa_q.max_total_seqs = max_total_rows;
+    msa_q.max_seqs_per_cluster = max_total_rows;
+    msa_q.filter = ClusterFacetFilter {
+        candidate_seqs: ctx.candidate_seqs,
+        ..Default::default()
+    };
+    msa_q.header_format = header_format;
+    msa_q.subsampling = subsampling;
+    msa_q.filter_mode = ColabFoldFilterMode::Filtered;
+    msa_q.clone_prune_ceiling = clone_prune_ceiling;
+
+    let bundle = svc
+        .reader()
+        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
+    if !bundle.member_slab.is_empty() {
+        return Ok(bundle.member_slab);
+    }
+
+    // Fallback for small/fragment narrowed handles where ColabFold's qcov/qsc gate rejected every
+    // surviving member: retry with `NoFilter` (still strictly bounded by `max_total_rows` and
+    // `candidate_seqs`) so valid filtered handle hits are never dropped silently.
+    msa_q.filter_mode = ColabFoldFilterMode::NoFilter;
+    let fallback_bundle = svc
+        .reader()
+        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
+    Ok(crate::reader::subsample_exported_a3m_slab(
+        fallback_bundle.member_slab,
+        subsampling,
+    ))
+}
+
+fn decode_projected_member_pool<S: VaultStorage>(
+    svc: &VaultService<S>,
+    query_residues: &[Residue],
+    slab: &ExportedA3mSlab,
+    sdp_constraints: &[ColumnConstraint],
+    max_bytes: usize,
+) -> ProjectedMemberPool {
+    let q_len = query_residues.len();
+    let reader = svc.reader();
+    let view = reader.index_view();
+    let meta_idx = reader.metadata();
+    let mut tax_cache = SeqTaxRankCache::default();
+    let mut seen_sids: HashSet<u32> = HashSet::with_capacity(slab.len());
+    let mut rows: Vec<DecodedQueryRow> = Vec::with_capacity(slab.len());
+    let mut flat_matrix: Vec<u8> =
+        Vec::with_capacity(slab.len().saturating_mul(q_len).min(max_bytes));
+    let mut scratch_row = vec![CENTROID_GAP_BYTE; q_len];
+    let mut scratch_ins = if sdp_constraints.is_empty() {
+        Vec::new()
+    } else {
+        vec![0u16; q_len]
+    };
+    let mut scratch_opt_res =
+        Vec::with_capacity(if sdp_constraints.is_empty() { 0 } else { q_len });
+    let mut sdp_dropped_count = 0u32;
+    let mut consumed_bytes = 0usize;
+
+    for (span, hdr, seq) in slab.iter_rows() {
+        let Some(sid) = span.seq_id else {
+            continue;
+        };
+        let row_bytes = hdr.len().saturating_add(seq.len()).saturating_add(4);
+        if consumed_bytes.saturating_add(row_bytes) > max_bytes && !rows.is_empty() {
+            break;
+        }
+        consumed_bytes = consumed_bytes.saturating_add(row_bytes);
+
+        if !seen_sids.insert(sid.get()) {
+            continue;
+        }
+        parse_a3m_row_to_query_columns(
+            seq,
+            &mut scratch_row,
+            (!sdp_constraints.is_empty()).then_some(scratch_ins.as_mut_slice()),
+        );
+        if !sdp_constraints.is_empty()
+            && !row_passes_query_sdp(
+                &scratch_row,
+                &scratch_ins,
+                sdp_constraints,
+                &mut scratch_opt_res,
+            )
+        {
+            sdp_dropped_count = sdp_dropped_count.saturating_add(1);
+            continue;
+        }
+        let (query_pct_id, cov_to_query) =
+            compute_row_query_identity_and_cov(&scratch_row, query_residues);
+        let entry = view.seq_entry(sid);
+        let cluster_id = view.cluster_id_for_seq(sid).unwrap_or(ClusterId::ZERO);
+        let is_centroid = view
+            .cluster_meta(cluster_id)
+            .is_some_and(|m| m.first_seq_id == sid.get());
+        let tax_id = meta_idx.seq_tax_id_cached(sid, &mut tax_cache);
+        let row_offset = rows.len();
+        flat_matrix.extend_from_slice(&scratch_row);
+        rows.push(DecodedQueryRow {
+            seq_id: sid,
+            cluster_id,
+            tax_id,
+            query_pct_id,
+            cov_to_query,
+            pct_id_to_centroid: entry.map_or(query_pct_id, |e| e.pct_id_to_centroid),
+            cov_to_centroid: entry.map_or(cov_to_query, |e| e.cov_to_centroid),
+            seq_len: entry.map_or_else(|| u16::try_from(q_len).unwrap_or(u16::MAX), |e| e.seq_len),
+            is_centroid,
+            row_offset,
+        });
+    }
+
+    ProjectedMemberPool {
+        rows,
+        flat_matrix,
+        sdp_dropped_count,
+    }
+}
+
+/// Stratifies biological leaves round-robin across `(cluster_id, tax_id, query_pct_id_bucket)`
+/// strata, returning indices into `pool.rows`.
+fn select_stratified_cross_cluster_reps(
+    rows: &[DecodedQueryRow],
+    max_bio_leaves: usize,
+) -> Vec<usize> {
+    if rows.len() <= max_bio_leaves {
+        return (0..rows.len()).collect();
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let ra = &rows[a];
+        let rb = &rows[b];
+        let key_a = (
+            ra.cluster_id.get(),
+            ra.tax_id.map_or(0, TaxId::get),
+            ra.query_pct_id / 10,
+        );
+        let key_b = (
+            rb.cluster_id.get(),
+            rb.tax_id.map_or(0, TaxId::get),
+            rb.query_pct_id / 10,
+        );
+        key_a
+            .cmp(&key_b)
+            .then_with(|| rb.query_pct_id.cmp(&ra.query_pct_id))
+            .then_with(|| rb.cov_to_query.cmp(&ra.cov_to_query))
+            .then_with(|| ra.seq_id.cmp(&rb.seq_id))
+    });
+
+    let mut strata: Vec<Vec<usize>> = Vec::new();
+    let mut last_key: Option<(u32, u32, u8)> = None;
+    for idx in order {
+        let r = &rows[idx];
+        let key = (
+            r.cluster_id.get(),
+            r.tax_id.map_or(0, TaxId::get),
+            r.query_pct_id / 10,
+        );
+        if last_key != Some(key) {
+            strata.push(Vec::new());
+            last_key = Some(key);
+        }
+        if let Some(bucket) = strata.last_mut() {
+            bucket.push(idx);
+        }
+    }
+
+    let mut chosen = Vec::with_capacity(max_bio_leaves);
+    let mut cursors = vec![0usize; strata.len()];
+    while chosen.len() < max_bio_leaves {
+        let mut progressed = false;
+        for (s_idx, bucket) in strata.iter().enumerate() {
+            if chosen.len() >= max_bio_leaves {
+                break;
+            }
+            let cur = cursors[s_idx];
+            if cur < bucket.len() {
+                chosen.push(bucket[cur]);
+                cursors[s_idx] = cur + 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    chosen
+}
+
+fn find_best_rep_for_member(
+    rep_rows: &[&DecodedQueryRow],
+    cluster_id: u32,
+    tax_id: Option<TaxId>,
+    pct_id_hint: u8,
+) -> Option<usize> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_rank: (u8, u8, u8) = (0, 0, 0);
+    for (idx, rep) in rep_rows.iter().enumerate() {
+        let same_cluster = u8::from(rep.cluster_id.get() == cluster_id);
+        let same_tax = u8::from(tax_id.is_some() && rep.tax_id == tax_id);
+        let prox = 100u8.saturating_sub(rep.query_pct_id.abs_diff(pct_id_hint));
+        let rank = (same_cluster, same_tax, prox);
+        if best_idx.is_none() || rank > best_rank {
+            best_idx = Some(idx);
+            best_rank = rank;
+        }
+    }
+    best_idx
+}
+
+fn build_cross_cluster_leaf_partition<S: VaultStorage>(
+    svc: &VaultService<S>,
+    pool: &ProjectedMemberPool,
+    rep_indices: &[usize],
+    candidate_seqs: Option<&RoaringBitmap>,
+    sdp_active: bool,
+) -> LeafMemberPartition {
+    let k = rep_indices.len();
+    let rep_rows: Vec<&DecodedQueryRow> = rep_indices.iter().map(|&i| &pool.rows[i]).collect();
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); k];
+    let mut assigned: HashSet<u32> = HashSet::with_capacity(pool.rows.len());
+
+    // 1. Seed each representative with its own SeqId.
+    for (leaf_idx, rep) in rep_rows.iter().enumerate() {
+        buckets[leaf_idx].push(rep.seq_id.get());
+        assigned.insert(rep.seq_id.get());
+    }
+
+    // 2. Assign every other SDP-verified decoded member to its closest representative.
+    for row in &pool.rows {
+        if !assigned.insert(row.seq_id.get()) {
+            continue;
+        }
+        if let Some(leaf_idx) = find_best_rep_for_member(
+            &rep_rows,
+            row.cluster_id.get(),
+            row.tax_id,
+            row.query_pct_id,
+        ) {
+            buckets[leaf_idx].push(row.seq_id.get());
+        }
+    }
+
+    // 3. When SDP rules are NOT active, assign remaining non-decoded `candidate_seqs` belonging
+    //    to any represented cluster into that cluster's closest leaf so `clade_bitmap(root)`
+    //    preserves full handle cardinality without leaking unverified sequences under SDP rules.
+    if !sdp_active && let Some(cand_bm) = candidate_seqs {
+        let reader = svc.reader();
+        let meta_idx = reader.metadata();
+        let mut tax_cache = SeqTaxRankCache::default();
+        let represented_clusters: HashSet<u32> =
+            rep_rows.iter().map(|r| r.cluster_id.get()).collect();
+        for raw_cid in represented_clusters {
+            let Some(cid) = ClusterId::new(raw_cid) else {
+                continue;
+            };
+            let Some(meta) = reader.cluster_meta(cid) else {
+                continue;
+            };
+            for raw_sid in cand_bm.range(meta.seq_id_range()) {
+                if !assigned.insert(raw_sid) {
+                    continue;
+                }
+                let sid = SeqId::new(raw_sid);
+                let tax_id = sid.and_then(|s| meta_idx.seq_tax_id_cached(s, &mut tax_cache));
+                let pct_hint = sid
+                    .and_then(|s| reader.seq_entry(s))
+                    .map_or(50, |e| e.pct_id_to_centroid);
+                if let Some(leaf_idx) =
+                    find_best_rep_for_member(&rep_rows, raw_cid, tax_id, pct_hint)
+                {
+                    buckets[leaf_idx].push(raw_sid);
+                }
+            }
+        }
+    }
+
+    let mut init_offsets = Vec::with_capacity(k + 1);
+    let mut init_seq_ids = Vec::with_capacity(assigned.len());
+    init_offsets.push(0);
+    for mut bucket in buckets {
+        bucket.sort_unstable();
+        init_seq_ids.extend_from_slice(&bucket);
+        init_offsets.push(u32::try_from(init_seq_ids.len()).unwrap_or(u32::MAX));
+    }
+
+    LeafMemberPartition {
+        bio_rep_count: k,
+        init_offsets,
+        init_seq_ids,
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "total_leaves <= 256 fits in u16 and q_len <= MAX_COLABFOLD_QUERY_RESIDUES fits in u16"
+)]
+fn build_cross_cluster_leaf_nodes_and_matrix<S: VaultStorage>(
+    svc: &VaultService<S>,
+    query_residues: &[Residue],
+    query_label: &str,
+    pool: &ProjectedMemberPool,
+    rep_indices: &[usize],
+    partition: &LeafMemberPartition,
+) -> (Vec<TreeNode>, Vec<u8>) {
+    let q_len = query_residues.len();
+    let total_leaves = rep_indices.len().saturating_add(1);
+    let max_nodes = (2 * total_leaves).saturating_sub(1).max(1);
+    let mut nodes = Vec::with_capacity(max_nodes);
+    let mut aligned_matrix = vec![CENTROID_GAP_BYTE; total_leaves * q_len];
+    let meta_idx = svc.reader().metadata();
+
+    for (leaf_idx, &row_idx) in rep_indices.iter().enumerate() {
+        let row = &pool.rows[row_idx];
+        let src = &pool.flat_matrix[row.row_offset * q_len..(row.row_offset + 1) * q_len];
+        aligned_matrix[leaf_idx * q_len..(leaf_idx + 1) * q_len].copy_from_slice(src);
+
+        let (accession, description) = meta_idx.get_header(row.seq_id).map_or_else(
+            |_| (format!("seq_{}", row.seq_id.get()), None),
+            |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
+        );
+        let taxon_label = row.tax_id.map_or_else(
+            || "Unclassified".to_owned(),
+            |tid| meta_idx.taxon_display_label(tid),
+        );
+        let rep_count = partition.init_offsets[leaf_idx + 1] - partition.init_offsets[leaf_idx];
+        let node_id = TreeNodeId::new(leaf_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+        nodes.push(TreeNode {
+            node_id,
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: leaf_idx as u16,
+            leaf_span_len: 1,
+            represented_seq_count: rep_count,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: Some(row.seq_id),
+                accession,
+                description,
+                tax_id: row.tax_id,
+                taxon_label,
+                pct_id_to_centroid: Percentage::clamped(row.pct_id_to_centroid),
+                cov_to_centroid: Percentage::clamped(row.cov_to_centroid),
+                query_pct_id: Some(Percentage::clamped(row.query_pct_id)),
+                seq_len: row.seq_len,
+                is_centroid: row.is_centroid,
+                is_pinned_construct: false,
+                selected_col_residue: None,
+            }),
+        });
+    }
+
+    // Anchor originating query as the final pinned leaf (`seq_id = None`, `query_pct_id = 100`).
+    let q_leaf_idx = rep_indices.len();
+    let q_row = &mut aligned_matrix[q_leaf_idx * q_len..(q_leaf_idx + 1) * q_len];
+    for (dst, &aa) in q_row.iter_mut().zip(query_residues.iter()) {
+        let code = aa.as_u8();
+        *dst = if code < 20 { code } else { CENTROID_GAP_BYTE };
+    }
+    let q_node_id = TreeNodeId::new(q_leaf_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+    let label = if query_label.trim().is_empty() {
+        "Query".to_owned()
+    } else {
+        query_label.trim().to_owned()
+    };
+    nodes.push(TreeNode {
+        node_id: q_node_id,
+        parent: None,
+        left_child: None,
+        right_child: None,
+        branch_length: 0.0,
+        distance_from_root: 0.0,
+        leaf_span_start: q_leaf_idx as u16,
+        leaf_span_len: 1,
+        represented_seq_count: 0,
+        kind: TreeNodeKind::Leaf(TreeLeafMeta {
+            seq_id: None,
+            accession: label,
+            description: Some("Originating query anchor sequence".to_owned()),
+            tax_id: None,
+            taxon_label: "Query Anchor".to_owned(),
+            pct_id_to_centroid: Percentage::FULL,
+            cov_to_centroid: Percentage::FULL,
+            query_pct_id: Some(Percentage::FULL),
+            seq_len: q_len.min(usize::from(u16::MAX)) as u16,
+            is_centroid: false,
+            is_pinned_construct: true,
+            selected_col_residue: None,
+        }),
+    });
+
+    (nodes, aligned_matrix)
+}
+
+fn collect_cross_cluster_taxon_summary<S: VaultStorage>(
+    svc: &VaultService<S>,
+    pool: &ProjectedMemberPool,
+    total_represented: u32,
+) -> (u64, usize, Vec<TaxonCountDto>) {
+    let mut tax_counts: HashMap<TaxId, u64> = HashMap::new();
+    let mut sum_query_pct = 0u64;
+    for r in &pool.rows {
+        sum_query_pct += u64::from(r.query_pct_id);
+        if let Some(tid) = r.tax_id {
+            *tax_counts.entry(tid).or_insert(0) += 1;
+        }
+    }
+    let distinct_tax_count = tax_counts.len();
+    let meta_idx = svc.reader().metadata();
+    let mut top_tax_ids: Vec<TaxonCountDto> = tax_counts
+        .into_iter()
+        .map(|(tax_id, count)| TaxonCountDto {
+            tax_id,
+            taxon_label: String::new(),
+            count,
+        })
+        .collect();
+    top_tax_ids.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
+    top_tax_ids.truncate(10);
+    for t in &mut top_tax_ids {
+        t.taxon_label = meta_idx.taxon_display_label(t.tax_id);
+    }
+    let mean_pct_id = if pool.rows.is_empty() {
+        100
+    } else {
+        let _ = total_represented;
+        sum_query_pct / (pool.rows.len() as u64)
+    };
+    (mean_pct_id, distinct_tax_count, top_tax_ids)
+}
+
+fn resolve_cross_cluster_clade_and_asr(
+    tree: &PhylogeneticTree,
+    target_node: TreeNodeId,
+    opts: &CrossClusterInspectOptions<'_>,
+) -> anyhow::Result<(Option<RoaringBitmap>, Option<AncestralNodeReconstruction>)> {
+    if !opts.slice_subclade && opts.asr_model.is_none() {
+        return Ok((None, None));
+    }
+    let Some(bm) = tree.clade_bitmap(target_node) else {
+        anyhow::bail!("Invalid phylogenetic TreeNodeId {}", target_node.get());
+    };
+    if bm.is_empty() {
+        let is_pinned = tree
+            .nodes
+            .get(target_node.as_usize())
+            .is_some_and(|n| matches!(&n.kind, TreeNodeKind::Leaf(m) if m.is_pinned_construct));
+        if is_pinned {
+            anyhow::bail!(
+                "TreeNodeId {} is the synthetic pinned query anchor leaf (0 database members); choose an internal clade node or biological leaf instead",
+                target_node.get()
+            );
+        }
+        anyhow::bail!(
+            "TreeNodeId {} represents 0 database sequences",
+            target_node.get()
+        );
+    }
+    let asr_out = match opts.asr_model {
+        Some(model) => Some(tree.reconstruct_ancestral_node(target_node, model)?),
+        None => None,
+    };
+    Ok((Some(bm), asr_out))
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    /// Inspects a query-anchored cross-cluster (or provenance-backed single-cluster) handle,
+    /// building a bounded `<= 4 MiB` query-projected A3M, `BioNJ`/UPGMA tree (`LgGamma4Ml` default),
+    /// query-frame conservation/Neff profile, and optional LG+Γ4 ASR subclade slice
+    /// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+    pub fn inspect_cross_cluster_query(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterInspectOptions<'_>,
+    ) -> anyhow::Result<CrossClusterInspectionOutcome> {
+        let q_len = ctx.query_residues.len();
+        anyhow::ensure!(q_len > 0, "Originating query sequence cannot be empty");
+        validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
+
+        let reconciled = reconcile_surviving_clusters(self, ctx)?;
+        let bytes_per_row = q_len.saturating_add(96).max(128);
+        let max_rows_by_mem = (MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES / bytes_per_row)
+            .clamp(opts.max_leaves.as_usize(), 2_048);
+        let max_total_u32 = NonZeroU32::new(u32::try_from(max_rows_by_mem).unwrap_or(2_048))
+            .unwrap_or(NonZeroU32::MIN);
+
+        let slab = project_cross_cluster_a3m_slab(
+            self,
+            ctx,
+            &reconciled.hits,
+            max_total_u32,
+            MsaSubsamplingMode::TopIdentity,
+            ClonePruneCeiling::Disabled,
+            MsaHeaderFormat::AccessionOnly,
+        )?;
+        let pool = decode_projected_member_pool(
+            self,
+            ctx.query_residues,
+            &slab,
+            opts.sdp_constraints,
+            MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES,
+        );
+        if pool.rows.is_empty() {
+            if !opts.sdp_constraints.is_empty() {
+                anyhow::bail!(
+                    "Zero surviving sequences passed query-frame SDP rules ({} dropped)",
+                    pool.sdp_dropped_count
+                );
+            }
+            anyhow::bail!("Zero surviving sequences projected onto the originating query frame");
+        }
+
+        let max_bio = opts.max_leaves.as_usize().saturating_sub(1).max(1);
+        let rep_indices = select_stratified_cross_cluster_reps(&pool.rows, max_bio);
+        let partition = build_cross_cluster_leaf_partition(
+            self,
+            &pool,
+            &rep_indices,
+            ctx.candidate_seqs,
+            !opts.sdp_constraints.is_empty(),
+        );
+        let total_represented = u32::try_from(partition.init_seq_ids.len()).unwrap_or(u32::MAX);
+        let (leaf_nodes, aligned_matrix) = build_cross_cluster_leaf_nodes_and_matrix(
+            self,
+            ctx.query_residues,
+            ctx.query_label,
+            &pool,
+            &rep_indices,
+            &partition,
+        );
+        let primary_cid = reconciled
+            .hits
+            .first()
+            .map_or(ClusterId::ZERO, |h| h.cluster_id);
+
+        let tree = build_phylogeny_from_aligned_matrix(AlignedMatrixTreeInput {
+            cluster_id: primary_cid,
+            alignment_basis: TreeAlignmentBasis::QueryAnchoredCrossClusterA3m,
+            algorithm: opts.algorithm,
+            metric: opts.metric,
+            min_col_occupancy: opts.min_col_occupancy,
+            total_active_seqs: total_represented,
+            reference_residues: ctx.query_residues.to_vec(),
+            aligned_matrix,
+            leaf_nodes,
+            partition,
+        })?;
+
+        let target_node = opts.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
+        let (clade_bitmap, asr) = resolve_cross_cluster_clade_and_asr(&tree, target_node, opts)?;
+        let dto = self.build_cross_cluster_inspection_dto(ctx, opts, &reconciled, &pool, &tree);
+
+        Ok(CrossClusterInspectionOutcome {
+            dto,
+            tree,
+            target_node,
+            clade_bitmap,
+            asr,
+            cluster_count: reconciled.cluster_count,
+            clusters_evaluated: reconciled.clusters_evaluated,
+        })
+    }
+
+    fn build_cross_cluster_inspection_dto(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterInspectOptions<'_>,
+        reconciled: &ReconciledClusters,
+        pool: &ProjectedMemberPool,
+        tree: &PhylogeneticTree,
+    ) -> ClusterInspectionDto {
+        let primary_cid = tree.cluster_id;
+        let total_represented = tree.total_active_seqs;
+        let q_len = ctx.query_residues.len();
+        let profile_rows = pool.rows.len().min(1_024);
+        let profile = compute_conservation_profile_from_flat_matrix(
+            primary_cid,
+            ctx.query_residues.to_vec(),
+            &pool.flat_matrix[..profile_rows * q_len],
+            profile_rows,
+            total_represented,
+        );
+        let consensus_preview: String = profile
+            .columns
+            .iter()
+            .take(64)
+            .map(|c| char::from(c.dominant_residue.to_ascii_upper()))
+            .collect();
+        let col_dtos = Self::build_most_conserved_columns(&profile, opts.top_k_cols);
+        let (mean_pct_id, distinct_tax_count, top_tax_ids) =
+            collect_cross_cluster_taxon_summary(self, pool, total_represented);
+        let frame_label = if ctx.query_label.trim().is_empty() {
+            "query".to_owned()
+        } else {
+            ctx.query_label.trim().to_owned()
+        };
+
+        ClusterInspectionDto {
+            cluster_id: primary_cid.get(),
+            entity_kind: self.reader.entity_kind(),
+            family_id: None,
+            family_name: None,
+            centroid_seq_id: reconciled
+                .hits
+                .first()
+                .map_or(0, |h| h.centroid_seq_id.get()),
+            centroid_accession: frame_label.clone(),
+            centroid_description: format!(
+                "Query-anchored cross-cluster cohort ({} surviving clusters)",
+                reconciled.cluster_count
+            ),
+            member_count: total_represented,
+            intact_n_term_count: None,
+            intact_c_term_count: None,
+            centroid_len: u16::try_from(q_len).unwrap_or(u16::MAX),
+            mean_pct_id,
+            distinct_tax_count,
+            neff: profile.neff,
+            neff_per_sqrt_len: profile.neff_per_sqrt_len,
+            foldability_tier: profile.foldability_tier.as_str().to_owned(),
+            conserved_columns_frame_accession: Some(frame_label),
+            most_conserved_columns: col_dtos,
+            top_tax_ids,
+            consensus_preview,
+            spatial_conservation: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+            alignment_basis: Some(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m),
+            saturated_pair_fraction: tree.saturated_pair_fraction,
+            cluster_count: Some(reconciled.cluster_count),
+            clusters_evaluated: (reconciled.clusters_evaluated < reconciled.cluster_count)
+                .then_some(reconciled.clusters_evaluated),
+        }
+    }
+
+    /// Materializes a query-anchored `.a3m` MSA across a provenance-backed handle's surviving
+    /// clusters using the shared `synthesize_query_msa_from_clusters` + `MsaSubsamplingMode` +
+    /// `ClonePruneCeiling` pipeline (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E59-MAX-ID-MONOTONIC-5`).
+    pub fn materialize_cross_cluster_msa(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterMsaOptions<'_>,
+    ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        let q_len = ctx.query_residues.len();
+        anyhow::ensure!(q_len > 0, "Originating query sequence cannot be empty");
+        validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
+
+        let reconciled = reconcile_surviving_clusters(self, ctx)?;
+        let candidate_seq_count = ctx.candidate_seqs.map_or_else(
+            || {
+                reconciled
+                    .hits
+                    .iter()
+                    .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
+            },
+            |bm| u32::try_from(bm.len()).unwrap_or(u32::MAX),
+        );
+
+        let raw_slab = project_cross_cluster_a3m_slab(
+            self,
+            ctx,
+            &reconciled.hits,
+            opts.max_sequences,
+            opts.subsampling,
+            opts.clone_prune_ceiling,
+            opts.header_format,
+        )?;
+
+        let mut sdp_dropped_count = 0u32;
+        let query_ascii: Vec<u8> = ctx
+            .query_residues
+            .iter()
+            .map(|r| r.to_ascii_upper())
+            .collect();
+        let query_header = if ctx.query_label.trim().is_empty() {
+            "query"
+        } else {
+            ctx.query_label.trim()
+        };
+
+        let mut out_chunk = crate::reader::A3mChunkSlab::default();
+        out_chunk.push_row_slices(None, query_header.as_bytes(), &query_ascii)?;
+
+        let mut scratch_row = if opts.sdp_constraints.is_empty() {
+            Vec::new()
+        } else {
+            vec![CENTROID_GAP_BYTE; q_len]
+        };
+        let mut scratch_ins = if opts.sdp_constraints.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u16; q_len]
+        };
+        let mut scratch_opt_res = Vec::with_capacity(if opts.sdp_constraints.is_empty() {
+            0
+        } else {
+            q_len
+        });
+
+        for (span, hdr, seq) in raw_slab.iter_rows() {
+            if !opts.sdp_constraints.is_empty() {
+                parse_a3m_row_to_query_columns(seq, &mut scratch_row, Some(&mut scratch_ins));
+                if !row_passes_query_sdp(
+                    &scratch_row,
+                    &scratch_ins,
+                    opts.sdp_constraints,
+                    &mut scratch_opt_res,
+                ) {
+                    sdp_dropped_count = sdp_dropped_count.saturating_add(1);
+                    continue;
+                }
+            }
+            out_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+        }
+
+        if out_chunk.rows.len() <= 1 && !opts.sdp_constraints.is_empty() {
+            anyhow::bail!(
+                "Zero surviving sequences passed query-frame SDP rules ({sdp_dropped_count} dropped)"
+            );
+        }
+
+        Ok(CrossClusterMsaOutcome {
+            slab: ExportedA3mSlab::from_single_chunk(out_chunk),
+            query_len: q_len,
+            cluster_count: reconciled.cluster_count,
+            clusters_evaluated: reconciled.clusters_evaluated,
+            candidate_seq_count,
+            sdp_dropped_count,
+        })
+    }
+
+    /// Convenience helper for stateless CLI/REST cross-cluster workflows: searches homologous
+    /// clusters using [`HomologSearchParams::msa_parity_default`] scoped to `filter` and returns
+    /// `(residues, matched_hits, candidate_bitmap)`.
+    pub fn resolve_cross_cluster_search_context(
+        &self,
+        query_seq: &str,
+        filter: &crate::service::MetadataFilterSpec,
+    ) -> anyhow::Result<(Vec<Residue>, Vec<TransitiveClusterHit>, RoaringBitmap)> {
+        let residues: Vec<Residue> = query_seq
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
+            .map(|b| {
+                Residue::from_ascii(b)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid amino acid character '{}'", b as char))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(!residues.is_empty(), "Query sequence cannot be empty");
+        let params = HomologSearchParams::msa_parity_default();
+        let limit =
+            NonZeroU32::new(u32::try_from(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS).unwrap_or(256))
+                .unwrap_or(NonZeroU32::MIN);
+        let (res, hits) = self.search_homologs_with_provenance(
+            query_seq,
+            &params,
+            filter,
+            limit,
+            MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS,
+        )?;
+        Ok((residues, hits, res.matched_bitmap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::AsrSubstitutionModel;
+    use crate::service::MetadataFilterSpec;
+    use pvault_core::types::{CentroidCol0, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    const E59_TEST_QUERY: &str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+
+    fn build_cross_cluster_test_service()
+    -> anyhow::Result<(tempfile::TempDir, VaultService<LocalMmapStorage>)> {
+        let tmp = tempfile::tempdir()?;
+        let sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID FamA\n",
+                "#=GF AC PF90001.1\n",
+                "CL0_CENT/1-60 {q0}\n",
+                "CL0_M1/1-60   {q0_close}\n",
+                "CL0_M2/1-60   {q0_sdp_fail}\n",
+                "//\n",
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID FamB\n",
+                "#=GF AC PF90002.1\n",
+                "CL1_CENT/1-60 {q1}\n",
+                "CL1_M1/1-60   {q1_m1}\n",
+                "//\n",
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID FamC\n",
+                "#=GF AC PF90003.1\n",
+                "CL2_CENT/1-60 {q2}\n",
+                "//\n"
+            ),
+            q0 = E59_TEST_QUERY,
+            q0_close = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVR",
+            q0_sdp_fail = "MRTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK",
+            q1 = "MKTAYIAKQRQISFVKSHFSKQLEERLGLIEVQAPILSKVGDGTQDNLSGAEKAVQVKIK",
+            q1_m1 = "MKTAYIAKQRQISFVKSHFSKQLEERLGLIEVQAPILSKVGDGTQDNLSGAEKAVQVKIR",
+            q2 = "MKTAYIAKQRQISFIKSHFSRQLEERLGLIEVQAPILSRVGDGTQENLSGAEKAVQVKVK",
+        );
+        let path = tmp.path().join("cross_cluster.pvault");
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+        w.finish(&path)?;
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+        Ok((tmp, VaultService::new(reader)))
+    }
+
+    #[test]
+    fn test_e59_cross_cluster_inspect_sdp_reconciliation_and_pinned_leaf_guard()
+    -> anyhow::Result<()> {
+        let (_tmp, svc) = build_cross_cluster_test_service()?;
+        let (residues, all_hits, cand_bm) = svc
+            .resolve_cross_cluster_search_context(E59_TEST_QUERY, &MetadataFilterSpec::default())?;
+        assert!(all_hits.len() >= 2);
+        // Deliberately drop cluster 2 from cached provenance to prove on-demand reconciliation.
+        let partial_hits: Vec<TransitiveClusterHit> = all_hits
+            .iter()
+            .filter(|h| h.cluster_id.get() != 2)
+            .cloned()
+            .collect();
+
+        let sdp_k2 = [ColumnConstraint::ResidueIn {
+            col: CentroidCol0::new(1).expect("col1"),
+            allowed_mask: 1u32 << Residue::K.as_u8(),
+        }];
+        let cl0_m2_sid = svc
+            .reader()
+            .metadata()
+            .lookup_accession("CL0_M2/1-60")
+            .expect("CL0_M2/1-60 seq_id");
+        let cl2_cent_sid = svc
+            .reader()
+            .metadata()
+            .lookup_accession("CL2_CENT/1-60")
+            .expect("CL2_CENT/1-60 seq_id");
+
+        let ctx = CrossClusterQueryContext {
+            query_residues: &residues,
+            query_label: "MY_QUERY_ACC",
+            matched_clusters: &partial_hits,
+            candidate_seqs: Some(&cand_bm),
+        };
+        let out = svc.inspect_cross_cluster_query(
+            &ctx,
+            &CrossClusterInspectOptions {
+                algorithm: TreeAlgorithm::NeighborJoining,
+                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                max_leaves: TreeLeafLimit::new_clamped(32),
+                min_col_occupancy: ColumnOccupancyThreshold::default(),
+                top_k_cols: 8,
+                sdp_constraints: &sdp_k2,
+                slice_subclade: true,
+                node_id: None,
+                asr_model: Some(AsrSubstitutionModel::LgEmpirical),
+            },
+        )?;
+        assert_eq!(
+            out.dto.alignment_basis,
+            Some(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m)
+        );
+        assert_eq!(
+            out.dto.conserved_columns_frame_accession.as_deref(),
+            Some("MY_QUERY_ACC")
+        );
+        assert!(out.dto.saturated_pair_fraction.is_some());
+        assert_eq!(out.tree.metric, EvolutionaryDistanceMetric::LgGamma4Ml);
+        let clade_bm = out.clade_bitmap.as_ref().expect("clade bitmap");
+        assert!(!clade_bm.contains(cl0_m2_sid.get()));
+        assert!(clade_bm.contains(cl2_cent_sid.get()));
+        let pinned_leaf_id = out
+            .tree
+            .nodes
+            .iter()
+            .find_map(|n| match &n.kind {
+                TreeNodeKind::Leaf(m) if m.is_pinned_construct => Some(n.node_id),
+                _ => None,
+            })
+            .expect("pinned query leaf");
+        assert!(out.tree.nodes.iter().any(|n| matches!(
+            &n.kind,
+            TreeNodeKind::Leaf(m) if !m.is_pinned_construct && m.query_pct_id.is_some()
+        )));
+
+        let pinned_err = svc
+            .inspect_cross_cluster_query(
+                &ctx,
+                &CrossClusterInspectOptions {
+                    algorithm: TreeAlgorithm::NeighborJoining,
+                    metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                    max_leaves: TreeLeafLimit::new_clamped(32),
+                    min_col_occupancy: ColumnOccupancyThreshold::default(),
+                    top_k_cols: 8,
+                    sdp_constraints: &sdp_k2,
+                    slice_subclade: true,
+                    node_id: Some(pinned_leaf_id),
+                    asr_model: None,
+                },
+            )
+            .expect_err("slicing pinned synthetic query leaf must fail closed");
+        assert!(pinned_err.to_string().contains("pinned query anchor leaf"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_e59_cross_cluster_materialize_msa_max_id_preserves_close_orthologs()
+    -> anyhow::Result<()> {
+        let (_tmp, svc) = build_cross_cluster_test_service()?;
+        let (residues, all_hits, cand_bm) = svc
+            .resolve_cross_cluster_search_context(E59_TEST_QUERY, &MetadataFilterSpec::default())?;
+        let sdp_k2 = [ColumnConstraint::ResidueIn {
+            col: CentroidCol0::new(1).expect("col1"),
+            allowed_mask: 1u32 << Residue::K.as_u8(),
+        }];
+        let ctx = CrossClusterQueryContext {
+            query_residues: &residues,
+            query_label: "MY_QUERY_ACC",
+            matched_clusters: &all_hits,
+            candidate_seqs: Some(&cand_bm),
+        };
+        let msa_100 = svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(64).expect("64"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &sdp_k2,
+            },
+        )?;
+        let msa_90 = svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(64).expect("64"),
+                subsampling: MsaSubsamplingMode::MaxDiversityHhfilter {
+                    max_seq_identity: Percentage::clamped(90),
+                    target_depth: NonZeroU16::new(64).expect("64"),
+                },
+                clone_prune_ceiling: ClonePruneCeiling::Default90Within95Bucket,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &sdp_k2,
+            },
+        )?;
+        assert!(msa_100.slab.len() > msa_90.slab.len());
+        Ok(())
+    }
+}

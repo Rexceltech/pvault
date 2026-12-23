@@ -419,7 +419,92 @@ pub struct HomologSearchParams<'a> {
     pub centroid_len_policy: CentroidLengthPolicy,
 }
 
-impl HomologSearchParams<'_> {
+impl<'a> HomologSearchParams<'a> {
+    /// Canonical MSA-parity homolog search preset unifying 4-surface discovery (CLI, MCP, REST,
+    /// `VaultService`) and `ColabFold` (`INV-E59-SEARCH-SSOT-1`).
+    ///
+    /// Uses `TwoPassForced`, `ExcisedHostContainmentConfig::COLABFOLD_DEFAULT`,
+    /// `CompositionBiasMode::LocalSlidingWindow20`, and `ScoringMode::StandardBlosum62`.
+    #[inline]
+    #[must_use]
+    pub const fn msa_parity_default() -> Self {
+        Self {
+            min_pct_id: 20,
+            min_cov: 0,
+            max_e_value: None,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            pass_mode: HomologSearchPassMode::TwoPassForced,
+            candidate_seqs: None,
+            external_seed_centroids: &[],
+            centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+                ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+            ),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_min_pct_id(mut self, min_pct_id: u8) -> Self {
+        self.min_pct_id = if min_pct_id > 100 { 100 } else { min_pct_id };
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_min_cov(mut self, min_cov: u8) -> Self {
+        self.min_cov = if min_cov > 100 { 100 } else { min_cov };
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_max_e_value(mut self, max_e_value: Option<EValueThreshold>) -> Self {
+        self.max_e_value = max_e_value;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_pass_mode(mut self, pass_mode: HomologSearchPassMode) -> Self {
+        self.pass_mode = pass_mode;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_comp_bias(mut self, comp_bias: CompositionBiasMode) -> Self {
+        self.comp_bias = comp_bias;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_candidate_seqs(mut self, candidate_seqs: Option<&'a RoaringBitmap>) -> Self {
+        self.candidate_seqs = candidate_seqs;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_external_seed_centroids(
+        mut self,
+        external_seed_centroids: &'a [SeedCentroidEntry],
+    ) -> Self {
+        self.external_seed_centroids = external_seed_centroids;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_centroid_len_policy(
+        mut self,
+        centroid_len_policy: CentroidLengthPolicy,
+    ) -> Self {
+        self.centroid_len_policy = centroid_len_policy;
+        self
+    }
+
     /// Returns sanitized initial `(min_centroid_len, max_centroid_len)` bounds for `query_len`.
     #[inline]
     #[must_use]
@@ -436,6 +521,118 @@ impl HomologSearchParams<'_> {
             }
         }
     }
+}
+
+/// Returns `true` iff `[s0..e0)` has at least `clamp(span_len / 4, 1, 16)` columns with depth
+/// strictly below `target`.
+#[inline]
+#[must_use]
+pub(crate) fn span_has_column_deficit(
+    col_depth: &[u32],
+    s0: usize,
+    e0: usize,
+    target: u32,
+) -> bool {
+    let q_len = col_depth.len();
+    let s = s0.min(q_len);
+    let e = e0.min(q_len);
+    let span_len = e.saturating_sub(s);
+    if span_len == 0 {
+        return false;
+    }
+    let min_deficit = (span_len / 4).clamp(1, 16);
+    let mut deficit = 0usize;
+    for &d in &col_depth[s..e] {
+        if d < target {
+            deficit += 1;
+            if deficit >= min_deficit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Generic per-column `--diff` (`MMSEQS_SEARCH_DIFF = 1_000`) coverage-balanced truncation
+/// preserving up to `locked_prefix_len` leading exact-member anchors while seeding column depth
+/// from them (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-E59-SEARCH-SSOT-1`).
+///
+/// Reduces to a zero-work no-op when `items.len() <= max_items`.
+pub fn select_column_balanced_by_span<T, F>(
+    query_len: usize,
+    items: &mut Vec<T>,
+    max_items: usize,
+    locked_prefix_len: usize,
+    span_and_weight: F,
+) where
+    F: Fn(&T) -> (ConstructSpan1, u32),
+{
+    if items.len() <= max_items {
+        return;
+    }
+    if query_len == 0 || max_items == 0 {
+        items.truncate(max_items);
+        return;
+    }
+    let search_diff = dp_refine::MMSEQS_SEARCH_DIFF;
+    let mut col_depth = vec![0u32; query_len];
+    let mut kept = vec![false; items.len()];
+    let mut kept_count = 0usize;
+
+    let locked = locked_prefix_len.min(max_items).min(items.len());
+    for idx in 0..locked {
+        kept[idx] = true;
+        kept_count += 1;
+        let (span, weight) = span_and_weight(&items[idx]);
+        let s0 = usize::from(span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(span.end_1based()).min(query_len);
+        let w = weight.max(1);
+        for slot in &mut col_depth[s0..e0] {
+            *slot = slot.saturating_add(w);
+        }
+    }
+
+    for (idx, item) in items.iter().enumerate().skip(locked) {
+        if kept_count >= max_items {
+            break;
+        }
+        let (span, weight) = span_and_weight(item);
+        let s0 = usize::from(span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(span.end_1based()).min(query_len);
+        if span_has_column_deficit(&col_depth, s0, e0, search_diff) {
+            kept[idx] = true;
+            kept_count += 1;
+            let w = weight.max(1);
+            for slot in &mut col_depth[s0..e0] {
+                *slot = slot.saturating_add(w);
+            }
+        }
+    }
+    for (idx, flag) in kept.iter_mut().enumerate() {
+        if kept_count >= max_items {
+            break;
+        }
+        if !*flag && idx < items.len() {
+            *flag = true;
+            kept_count += 1;
+        }
+    }
+    let mut keep_iter = kept.into_iter();
+    items.retain(|_| keep_iter.next().unwrap_or(false));
+}
+
+/// Retains up to `max_clusters` matched clusters using canonical per-column `--diff`
+/// (`MMSEQS_SEARCH_DIFF = 1_000`) coverage admission so lower-scoring standalone minor-domain
+/// clusters are preserved when a giant superfamily exceeds `max_clusters`
+/// (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-E59-SEARCH-SSOT-1`).
+pub fn select_column_balanced_clusters(
+    query_len: usize,
+    matched_clusters: &mut Vec<TransitiveClusterHit>,
+    max_clusters: usize,
+) {
+    select_column_balanced_by_span(query_len, matched_clusters, max_clusters, 0, |hit| {
+        (hit.query_span, hit.member_count)
+    });
 }
 
 impl Default for HomologSearchParams<'_> {

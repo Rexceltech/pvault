@@ -7,9 +7,9 @@ use super::{
     PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry, TemplateSeedPolicy,
 };
 use crate::colabfold::{
-    COLABFOLD_ENV_DB_UNMOUNTED_WARNING, ChainQuery, ColabFoldA3mWireFormat, ColabFoldChainPlan,
-    ColabFoldEnvDbStatus, ColabFoldEnvMode, ColabFoldFilterMode, ColabFoldSearchMode,
-    ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
+    COLABFOLD_ENV_DB_UNMOUNTED_WARNING, ChainQuery, ClonePruneCeiling, ColabFoldA3mWireFormat,
+    ColabFoldChainPlan, ColabFoldEnvDbStatus, ColabFoldEnvMode, ColabFoldFilterMode,
+    ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
     MAX_COLABFOLD_NOFILTER_MSA_ROWS, MultiClusterMsaQuery, MultimerPairCoverage, PairedMsaQuery,
     PairedMsaSynthesisOptions, ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle,
     TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
@@ -32,6 +32,7 @@ struct PrimaryEnvSynthSpec<'a> {
     primary_clusters: &'a ChainClusterHitCsr,
     unique_seeds: &'a ChainSeedCentroidCsr,
     opts: ColabFoldSynthesisOptions,
+    clone_prune_ceiling: ClonePruneCeiling,
     capped_max_seqs: NonZeroU32,
     per_cluster_cap: NonZeroU32,
 }
@@ -65,12 +66,33 @@ impl<S: VaultStorage> VaultService<S> {
         pairing_strategy: ParalogPairingStrategy,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        self.synthesize_colabfold_with_subsampling_and_clone_prune(
+            fasta_q,
+            mode,
+            max_seqs,
+            pairing_strategy,
+            subsampling,
+            ClonePruneCeiling::default(),
+        )
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`MsaSubsamplingMode`] and
+    /// [`ClonePruneCeiling`] (`INV-E59-MAX-ID-MONOTONIC-5`).
+    pub fn synthesize_colabfold_with_subsampling_and_clone_prune(
+        &self,
+        fasta_q: &str,
+        mode: ColabFoldSearchMode,
+        max_seqs: NonZeroU32,
+        pairing_strategy: ParalogPairingStrategy,
+        subsampling: MsaSubsamplingMode,
+        clone_prune_ceiling: ClonePruneCeiling,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
         let env_mode = if self.env_vaults.is_empty() || mode == ColabFoldSearchMode::PairedOnly {
             ColabFoldEnvMode::PrimaryOnly
         } else {
             ColabFoldEnvMode::IncludeEnvDb
         };
-        self.synthesize_colabfold_with_options(
+        self.synthesize_colabfold_with_options_and_clone_prune(
             fasta_q,
             ColabFoldSynthesisOptions {
                 mode,
@@ -84,6 +106,7 @@ impl<S: VaultStorage> VaultService<S> {
                 pass_mode: HomologSearchPassMode::TwoPassForced,
                 template_seed_policy: TemplateSeedPolicy::AllowProjected3DiSeed,
             },
+            clone_prune_ceiling,
         )
     }
 
@@ -93,8 +116,27 @@ impl<S: VaultStorage> VaultService<S> {
         fasta_q: &str,
         opts: ColabFoldSynthesisOptions,
     ) -> anyhow::Result<ColabFoldArchiveBundle> {
-        self.synthesize_colabfold_with_audit_context(fasta_q, opts)
-            .map(|(bundle, _)| bundle)
+        self.synthesize_colabfold_with_options_and_clone_prune(
+            fasta_q,
+            opts,
+            ClonePruneCeiling::default(),
+        )
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`] and
+    /// [`ClonePruneCeiling`] (`INV-E59-MAX-ID-MONOTONIC-5`).
+    pub fn synthesize_colabfold_with_options_and_clone_prune(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+        clone_prune_ceiling: ClonePruneCeiling,
+    ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        self.synthesize_colabfold_with_audit_context_and_clone_prune(
+            fasta_q,
+            opts,
+            clone_prune_ceiling,
+        )
+        .map(|(bundle, _)| bundle)
     }
 
     /// Synthesizes a `ColabFold` archive bundle together with the intermediate
@@ -102,7 +144,20 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn synthesize_colabfold_with_audit_context(
         &self,
         fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<(ColabFoldArchiveBundle, ColabFoldAuditContext)> {
+        self.synthesize_colabfold_with_audit_context_and_clone_prune(
+            fasta_q,
+            opts,
+            ClonePruneCeiling::default(),
+        )
+    }
+
+    fn synthesize_colabfold_with_audit_context_and_clone_prune(
+        &self,
+        fasta_q: &str,
         mut opts: ColabFoldSynthesisOptions,
+        clone_prune_ceiling: ClonePruneCeiling,
     ) -> anyhow::Result<(ColabFoldArchiveBundle, ColabFoldAuditContext)> {
         let parsed_chains = parse_colabfold_fasta(fasta_q)?;
         let num_chains = parsed_chains.len();
@@ -157,6 +212,7 @@ impl<S: VaultStorage> VaultService<S> {
                 primary_clusters: &primary_clusters,
                 unique_seeds: &unique_seeds,
                 opts,
+                clone_prune_ceiling,
                 capped_max_seqs,
                 per_cluster_cap,
             })?;
@@ -354,6 +410,7 @@ impl<S: VaultStorage> VaultService<S> {
                 q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
                 q_spec.subsampling = spec.opts.subsampling;
                 q_spec.filter_mode = spec.opts.filter_mode;
+                q_spec.clone_prune_ceiling = spec.clone_prune_ceiling;
                 q_spec.pass_mode = spec.opts.pass_mode;
                 let matched = spec.primary_clusters.hits_for_chain(rep_idx).to_vec();
                 let bundle = self
@@ -441,6 +498,7 @@ impl<S: VaultStorage> VaultService<S> {
                 q_spec.max_clusters = DEFAULT_MAX_CLUSTERS;
                 q_spec.subsampling = MsaSubsamplingMode::TopIdentity;
                 q_spec.filter_mode = spec.opts.filter_mode;
+                q_spec.clone_prune_ceiling = spec.clone_prune_ceiling;
                 q_spec.pass_mode = env_pass_mode;
                 q_spec.external_seed_centroids = ext_seeds;
                 let part = env_reader.synthesize_query_msa(&q_spec)?;

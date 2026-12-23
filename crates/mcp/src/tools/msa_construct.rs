@@ -18,13 +18,14 @@ use crate::protocol::{
 use pvault_audit::{ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{CentroidColSpan0, ClusterId, PercentageRange, QueryColSpan0, Residue};
-use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+use pvault_query::colabfold::{ClonePruneCeiling, ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, LookupQuery, MAX_DMS_WINDOW_COLS,
     MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
 };
 use pvault_query::service::{
-    AuditRequestSelector, LookupEnrichment, VaultService, parse_audit_request_selector,
+    AuditRequestSelector, CrossClusterMsaOptions, CrossClusterQueryContext, LookupEnrichment,
+    VaultService, parse_audit_request_selector,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -33,11 +34,6 @@ use std::num::NonZeroU32;
 use std::time::Instant;
 
 const DEFAULT_MCP_MSA_MAX_SEQUENCES: usize = 128;
-
-fn default_mcp_hhfilter_subsampling(max_sequences: usize) -> MsaSubsamplingMode {
-    let target = u16::try_from(max_sequences.clamp(1, usize::from(u16::MAX))).unwrap_or(128);
-    MsaSubsamplingMode::parse_spec("hhfilter", target).unwrap_or(MsaSubsamplingMode::TopIdentity)
-}
 
 struct MsaMaterializeContext<'a, S: VaultStorage> {
     svc: &'a VaultService<S>,
@@ -49,6 +45,18 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
     sdp_constraints: &'a [ColumnConstraint],
     subsampling: MsaSubsamplingMode,
     where_bm: Option<&'a RoaringBitmap>,
+    start: Instant,
+}
+
+struct CrossClusterHandleMsaInput<'a, S: VaultStorage> {
+    svc: &'a VaultService<S>,
+    output_path: Option<&'a str>,
+    effective_seq_bm: &'a RoaringBitmap,
+    prov: &'a crate::handle_store::HandleQueryProvenance,
+    raw_max: usize,
+    subsampling: MsaSubsamplingMode,
+    clone_prune_ceiling: ClonePruneCeiling,
+    sdp_constraints: &'a [ColumnConstraint],
     start: Instant,
 }
 
@@ -76,6 +84,15 @@ struct AuditDeliverySpec<'a> {
     requested_detail: pvault_audit::AuditDetailLevel,
     trim_cfg: McpAuditInlineTrimConfig,
     req_id: &'a Value,
+}
+
+struct ClusterOrHandleMsaSpec<'a> {
+    target: &'a str,
+    col_start: Option<u16>,
+    col_count: Option<u16>,
+    query_residues: &'a [Residue],
+    header_format: McpHeaderFormat,
+    sdp_constraints: &'a [pvault_query::reader::ColumnConstraint],
 }
 
 const MAX_INLINE_A3M_PREVIEW_BYTES: usize = 4_096;
@@ -135,16 +152,18 @@ impl<S: VaultStorage> McpServer<S> {
         let raw_max = params
             .max_sequences
             .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
-        let subsampling = default_mcp_hhfilter_subsampling(raw_max);
+        let (subsampling, clone_prune_ceiling) =
+            params.resolve_subsampling_and_clone_prune(raw_max)?;
         let max_seqs =
             NonZeroU32::new(u32::try_from(raw_max).unwrap_or(128)).unwrap_or(NonZeroU32::MIN);
 
-        let bundle = svc.synthesize_colabfold_with_subsampling(
+        let bundle = svc.synthesize_colabfold_with_subsampling_and_clone_prune(
             fasta_query,
             cf_mode,
             max_seqs,
             pairing,
             subsampling,
+            clone_prune_ceiling,
         )?;
         let tar_gz = bundle.tarball_gz.to_vec();
         let archive_bytes = tar_gz.len();
@@ -183,73 +202,11 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(out)
     }
 
-    fn resolve_materialize_msa_vault(
-        &self,
-        requested_vault: Option<&str>,
-        target_trimmed: &str,
-        where_clause: Option<&str>,
-    ) -> anyhow::Result<(String, VaultService<S>)> {
-        if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target_trimmed) {
-            let hid: crate::handle_store::ResultSetHandleId = target_trimmed.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid result-set handle '{target_trimmed}'; expected '@h_0001' or '@h_<16-hex>'"
-                )
-            })?;
-            let entry = self
-                .handles
-                .get_with_policy(self.audit_handle_policy, hid)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Unknown, expired, or unauthorized result-set handle '{target_trimmed}' in this MCP session; re-run pvault_query, pvault_search_homologs, pvault_lookup_accession, or pvault_inspect_cluster(slice_subclade=true) to obtain a fresh handle"
-                    )
-                })?;
-            let handle_vault = entry.vault_name.clone();
-            if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty()) {
-                let expr = pvault_query::dsl::FilterExpr::parse(w_str)?;
-                if let Some(where_vault) = self.resolve_single_handle_vault_in_expr(&expr)?
-                    && !where_vault.eq_ignore_ascii_case(&handle_vault)
-                {
-                    anyhow::bail!(
-                        "Cross-vault handle mismatch: target handle {hid} belongs to vault '{handle_vault}', while where clause references vault '{where_vault}'"
-                    );
-                }
-            }
-            if Self::is_default_vault_request(requested_vault) {
-                if let Some(resolved) = self.catalog.resolve_single_named_vault(&handle_vault) {
-                    return Ok(resolved);
-                }
-                return self.resolve_primary_vault(None);
-            }
-            let resolved_group = self.resolve_vault_targets(requested_vault)?;
-            if resolved_group.targets.len() > 1 {
-                if let Some((m_name, m_svc)) = resolved_group
-                    .targets
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&handle_vault))
-                {
-                    return Ok((m_name.clone(), m_svc.clone()));
-                }
-                anyhow::bail!(
-                    "Cross-vault handle mismatch: handle {hid} belongs to vault '{handle_vault}', which is not a member of requested vault target '{}'",
-                    resolved_group.target_label
-                );
-            }
-            return resolved_group.into_primary_service_with_env();
-        }
-
-        let family_hint = target_trimmed
-            .trim_start_matches("cluster_")
-            .parse::<u32>()
-            .is_err()
-            .then_some(target_trimmed);
-        self.resolve_smart_primary_vault(requested_vault, family_hint, where_clause)
-    }
-
     /// Tool 6: `pvault_materialize_msa`
-    /// Supports polymorphic `target` across single-cluster/multi-cluster `.a3m` export
+    /// Supports polymorphic `target` across single-cluster/query-anchored `@h_xxxx` `.a3m` export
     /// (`@h_xxxx` handle, `cluster_id`, or family) and `ColabFold`/`AlphaFold2` paired+unpaired
-    /// `.a3m.tar.gz` synthesis (FASTA / `:` chains / AA sequence) with locked opinionated defaults
-    /// (`header_format=accession`, `subsampling=hhfilter`, `pairing_strategy=best`, `max_sequences=128`).
+    /// `.a3m.tar.gz` synthesis (FASTA / `:` chains / AA sequence) with optional `max_id` (`50..=100`,
+    /// default `90`; `100` disables identity pruning).
     pub(crate) fn tool_materialize_msa(&mut self, args: &Value) -> anyhow::Result<Value> {
         let start = Instant::now();
         let params: MaterializeMsaParams = deserialize_mcp_params("pvault_materialize_msa", args)?;
@@ -272,44 +229,174 @@ impl<S: VaultStorage> McpServer<S> {
                 query_residues,
                 header_format,
                 sdp_constraints,
-            } => {
-                let target_trimmed = target.trim();
-                let (concrete_vname, svc) = self.resolve_materialize_msa_vault(
-                    params.vault.as_deref(),
-                    target_trimmed,
-                    params.where_clause.as_deref(),
-                )?;
-                let cluster_id = self.resolve_materialize_msa_single_cluster(
-                    &svc,
-                    Some(concrete_vname.as_str()),
-                    target_trimmed,
-                )?;
-                let raw_max = params
-                    .max_sequences
-                    .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
-                let subsampling = default_mcp_hhfilter_subsampling(raw_max);
-                let where_bm = self.resolve_optional_where_bitmap(
-                    params.where_clause.as_deref(),
-                    &svc,
-                    Some(concrete_vname.as_str()),
-                )?;
-
-                let ctx = MsaMaterializeContext {
-                    svc: &svc,
-                    params: &params,
-                    query_residues: &query_residues,
+            } => self.materialize_cluster_or_handle_msa(
+                &params,
+                &ClusterOrHandleMsaSpec {
+                    target: &target,
                     col_start,
                     col_count,
+                    query_residues: &query_residues,
                     header_format,
                     sdp_constraints: &sdp_constraints,
-                    subsampling,
-                    where_bm: where_bm.as_ref(),
-                    start,
-                };
-
-                self.materialize_single_cluster_msa(&ctx, cluster_id)
-            }
+                },
+                start,
+            ),
         }
+    }
+
+    fn materialize_cluster_or_handle_msa(
+        &mut self,
+        params: &MaterializeMsaParams,
+        spec: &ClusterOrHandleMsaSpec<'_>,
+        start: Instant,
+    ) -> anyhow::Result<Value> {
+        let target_trimmed = spec.target.trim();
+        let raw_max = params
+            .max_sequences
+            .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
+        let (subsampling, clone_prune_ceiling) =
+            params.resolve_subsampling_and_clone_prune(raw_max)?;
+
+        // Closed handle-dispatch precedence (`INV-E59-CROSS-CLUSTER-BOUNDS-4`):
+        if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target_trimmed) {
+            let resolved = self.resolve_handle_target_for_vault(
+                params.vault.as_deref(),
+                target_trimmed,
+                params.where_clause.as_deref(),
+            )?;
+            if let Some(prov) = resolved.query_provenance {
+                return self.materialize_query_anchored_handle_msa(&CrossClusterHandleMsaInput {
+                    svc: &resolved.svc,
+                    output_path: params.output_path.as_deref(),
+                    effective_seq_bm: &resolved.effective_seq_bitmap,
+                    prov: &prov,
+                    raw_max,
+                    subsampling,
+                    clone_prune_ceiling,
+                    sdp_constraints: spec.sdp_constraints,
+                    start,
+                });
+            }
+            if resolved.effective_cluster_bitmap.len() > 1 {
+                return Err(Self::format_multi_cluster_no_provenance_error(
+                    resolved.svc.reader(),
+                    target_trimmed,
+                    "pvault_materialize_msa",
+                    &resolved.effective_seq_bitmap,
+                    &resolved.effective_cluster_bitmap,
+                ));
+            }
+            let cluster_id = resolved
+                .effective_cluster_bitmap
+                .iter()
+                .next()
+                .and_then(ClusterId::new)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Handle {target_trimmed} has no valid cluster_id")
+                })?;
+            let ctx = MsaMaterializeContext {
+                svc: &resolved.svc,
+                params,
+                query_residues: spec.query_residues,
+                col_start: spec.col_start,
+                col_count: spec.col_count,
+                header_format: spec.header_format,
+                sdp_constraints: spec.sdp_constraints,
+                subsampling,
+                where_bm: Some(&resolved.effective_seq_bitmap),
+                start,
+            };
+            return self.materialize_single_cluster_msa(&ctx, cluster_id);
+        }
+
+        let family_hint = target_trimmed
+            .trim_start_matches("cluster_")
+            .parse::<u32>()
+            .is_err()
+            .then_some(target_trimmed);
+        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+            params.vault.as_deref(),
+            family_hint,
+            params.where_clause.as_deref(),
+        )?;
+        let cluster_id = if let Ok(raw_c) =
+            target_trimmed.trim_start_matches("cluster_").parse::<u32>()
+        {
+            let cid = ClusterId::new(raw_c).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
+            svc.reader().resolve_cluster(ClusterSelector::ById(cid))?
+        } else {
+            svc.reader()
+                .resolve_cluster(ClusterSelector::ByFamily(target_trimmed))?
+        };
+        let where_bm = self.resolve_optional_where_bitmap(
+            params.where_clause.as_deref(),
+            &svc,
+            Some(concrete_vname.as_str()),
+        )?;
+
+        let ctx = MsaMaterializeContext {
+            svc: &svc,
+            params,
+            query_residues: spec.query_residues,
+            col_start: spec.col_start,
+            col_count: spec.col_count,
+            header_format: spec.header_format,
+            sdp_constraints: spec.sdp_constraints,
+            subsampling,
+            where_bm: where_bm.as_ref(),
+            start,
+        };
+
+        self.materialize_single_cluster_msa(&ctx, cluster_id)
+    }
+
+    fn materialize_query_anchored_handle_msa(
+        &mut self,
+        input: &CrossClusterHandleMsaInput<'_, S>,
+    ) -> anyhow::Result<Value> {
+        let cached_hits = input.prov.to_transitive_hits();
+        let ctx = CrossClusterQueryContext {
+            query_residues: &input.prov.query_residues,
+            query_label: input.prov.query_label(),
+            matched_clusters: &cached_hits,
+            candidate_seqs: Some(input.effective_seq_bm),
+        };
+        let max_seqs = NonZeroU32::new(u32::try_from(input.raw_max.max(1)).unwrap_or(128))
+            .unwrap_or(NonZeroU32::MIN);
+        let outcome = input.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: max_seqs,
+                subsampling: input.subsampling,
+                clone_prune_ceiling: input.clone_prune_ceiling,
+                header_format: MsaHeaderFormat::Accession,
+                sdp_constraints: input.sdp_constraints,
+            },
+        )?;
+        let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&outcome.slab, None);
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "alignment_basis".to_owned(),
+            json!(pvault_query::reader::TreeAlignmentBasis::QueryAnchoredCrossClusterA3m.as_str()),
+        );
+        payload.insert("cluster_count".to_owned(), json!(outcome.cluster_count));
+        if outcome.clusters_evaluated < outcome.cluster_count {
+            payload.insert(
+                "clusters_evaluated".to_owned(),
+                json!(outcome.clusters_evaluated),
+            );
+        }
+        payload.insert("sequences_written".to_owned(), json!(outcome.slab.len()));
+        payload.insert(
+            "candidate_seq_count".to_owned(),
+            json!(outcome.candidate_seq_count),
+        );
+        payload.insert("query_columns".to_owned(), json!(outcome.query_len));
+        payload.insert(
+            "elapsed_ms".to_owned(),
+            json!(input.start.elapsed().as_secs_f64() * 1000.0),
+        );
+        self.finalize_monomer_a3m_payload(input.output_path, buf, payload)
     }
 
     fn materialize_single_cluster_msa(

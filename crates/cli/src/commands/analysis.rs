@@ -4,12 +4,14 @@ use super::{open_vault_group, open_vault_service};
 use crate::{AsrArgs, CliLookupFormat, LookupArgs, MsaArgs};
 use pvault_core::types::{CentroidCol, QueryCol, Residue, SeqId, Span0};
 use pvault_query::reader::{
-    AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
-    MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
-    VaultExportExt,
+    AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, EvolutionaryDistanceMetric,
+    LookupQuery, MsaExportQuery, MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm,
+    TreeLeafLimit, TreeNodeId, VaultExportExt,
 };
 use pvault_query::service::{
-    FederatedDedupMode, LookupEnrichment, MetadataFilterSpec, SequenceLookupRecordDto, VaultGroup,
+    AncestralNodeRequest, ClonePruneCeiling, CrossClusterInspectOptions, CrossClusterMsaOptions,
+    CrossClusterQueryContext, FederatedDedupMode, LookupEnrichment, MetadataFilterSpec,
+    SequenceLookupRecordDto, VaultGroup,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use std::fs::File;
@@ -215,28 +217,92 @@ pub(crate) fn cmd_asr(
 ) -> anyhow::Result<()> {
     let model = AsrSubstitutionModel::try_parse(&args.model)?;
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let selector = args.target.to_selector()?;
     let algorithm = TreeAlgorithm::parse(Some(&args.algorithm));
     let node_id = args.node.and_then(TreeNodeId::new);
     let max_leaves = TreeLeafLimit::new_clamped(args.max_leaves);
+    let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
 
-    let asr = service
-        .reconstruct_ancestral_node(selector, None, node_id, algorithm, max_leaves, model)?;
+    let (asr, alignment_basis, metric, saturated_pair_fraction) =
+        if let Some(ref query_seq) = args.query {
+            if args.target.cluster_id.is_some() || args.target.family.is_some() {
+                anyhow::bail!("Specify either --query or --cluster-id/--family, not both");
+            }
+            let metric = args
+                .metric
+                .as_deref()
+                .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
+                    EvolutionaryDistanceMetric::parse(Some(m))
+                });
+            let (residues, hits, cand_bm) =
+                service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
+            let ctx = CrossClusterQueryContext {
+                query_residues: &residues,
+                query_label: "query",
+                matched_clusters: &hits,
+                candidate_seqs: Some(&cand_bm),
+            };
+            let opts = CrossClusterInspectOptions {
+                top_k_cols: 8,
+                algorithm,
+                metric,
+                max_leaves,
+                node_id,
+                asr_model: Some(model),
+                slice_subclade: true,
+                ..CrossClusterInspectOptions::default()
+            };
+            let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
+            let asr = outcome
+                .asr
+                .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
+            (
+                asr,
+                outcome.tree.alignment_basis.as_str(),
+                outcome.tree.metric.as_str(),
+                outcome.tree.saturated_pair_fraction,
+            )
+        } else {
+            let selector = args.target.to_selector()?;
+            let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
+            let metric = EvolutionaryDistanceMetric::parse(args.metric.as_deref());
+            let asr = service.reconstruct_ancestral_node_with_spec(&AncestralNodeRequest {
+                selector,
+                filtered_seqs: candidate_bm.as_ref(),
+                node_id,
+                algorithm,
+                metric,
+                max_leaves,
+                model,
+            })?;
+            (
+                asr,
+                pvault_query::reader::TreeAlignmentBasis::SingleClusterMsa.as_str(),
+                metric.as_str(),
+                None,
+            )
+        };
 
     if args.json {
-        let val = serde_json::json!({
+        let mut val = serde_json::json!({
             "node_id": asr.node_id.get(),
             "model": asr.model.as_str(),
+            "metric": metric,
+            "alignment_basis": alignment_basis,
             "mean_posterior_prob": asr.mean_posterior_prob,
             "ambiguous_column_count": asr.ambiguous_column_count,
             "ancestral_fasta_sequence": asr.ancestral_fasta_sequence,
         });
+        if let Some(sat) = saturated_pair_fraction {
+            val["saturated_pair_fraction"] = serde_json::Value::from(sat);
+        }
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!(
-            ">ancestral_node_{} model={} mean_posterior={:.3} ambiguous_cols={}\n{}",
+            ">ancestral_node_{} model={} metric={} basis={} mean_posterior={:.3} ambiguous_cols={}\n{}",
             asr.node_id.get(),
             asr.model.as_str(),
+            metric,
+            alignment_basis,
             asr.mean_posterior_prob,
             asr.ambiguous_column_count,
             asr.ancestral_fasta_sequence
@@ -282,6 +348,57 @@ fn parse_column_span<S>(spec: &str) -> anyhow::Result<Span0<S>> {
     }
 }
 
+fn cmd_msa_cross_cluster(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    args: &MsaArgs,
+    query_seq: &str,
+    where_spec: &MetadataFilterSpec,
+    subsampling: MsaSubsamplingMode,
+    sdp_rules: &[ColumnConstraint],
+) -> anyhow::Result<()> {
+    let (residues, hits, cand_bm) =
+        service.resolve_cross_cluster_search_context(query_seq, where_spec)?;
+    let clone_prune_ceiling = match subsampling {
+        MsaSubsamplingMode::TopIdentity => ClonePruneCeiling::Disabled,
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity, ..
+        } => ClonePruneCeiling::from_max_id(max_seq_identity.get()),
+        MsaSubsamplingMode::SubCladeAfCluster { .. } => ClonePruneCeiling::Default90Within95Bucket,
+    };
+    let max_sequences = args
+        .max_seqs
+        .unwrap_or_else(|| std::num::NonZeroU32::new(512).unwrap_or(std::num::NonZeroU32::MIN));
+    let outcome = service.materialize_cross_cluster_msa(
+        &CrossClusterQueryContext {
+            query_residues: &residues,
+            query_label: "query",
+            matched_clusters: &hits,
+            candidate_seqs: Some(&cand_bm),
+        },
+        &CrossClusterMsaOptions {
+            max_sequences,
+            subsampling,
+            clone_prune_ceiling,
+            header_format: args.headers.into(),
+            sdp_constraints: sdp_rules,
+        },
+    )?;
+    let out_file = File::create(&args.output)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+    writer.write_all(&pvault_query::reader::format_exported_a3m_slab_bytes(
+        &outcome.slab,
+        None,
+    ))?;
+    writer.flush()?;
+    println!(
+        "Wrote {} aligned sequences ({} clusters) to {}",
+        outcome.slab.len(),
+        outcome.cluster_count,
+        args.output.display()
+    );
+    Ok(())
+}
+
 pub(crate) fn cmd_msa(
     args: &MsaArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -289,10 +406,35 @@ pub(crate) fn cmd_msa(
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let reader = service.reader();
 
+    let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
+    let subsampling = args
+        .subsample
+        .as_deref()
+        .map_or(Ok(MsaSubsamplingMode::TopIdentity), |s| {
+            MsaSubsamplingMode::parse_spec(s, 128)
+        })?;
+    let sdp_rules = match args.sdp.as_deref() {
+        Some(sdp_spec) => ColumnConstraint::parse_rule_list(sdp_spec)?,
+        None => Vec::new(),
+    };
+
+    // Cross-cluster query-anchored MSA when `--query` is supplied without `--cluster-id`/`--family`.
+    if args.target.cluster_id.is_none()
+        && args.target.family.is_none()
+        && let Some(ref query_seq) = args.query
+    {
+        return cmd_msa_cross_cluster(
+            &service,
+            args,
+            query_seq,
+            &where_spec,
+            subsampling,
+            &sdp_rules,
+        );
+    }
+
     let selector = args.target.to_selector()?;
     let cluster_id = reader.resolve_cluster(selector)?;
-
-    let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
     let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
     let q_res: Vec<Residue> = args.query.as_deref().map_or_else(Vec::new, |q| {
         q.bytes().filter_map(Residue::from_ascii).collect()
@@ -315,17 +457,7 @@ pub(crate) fn cmd_msa(
             cols,
         }
     };
-    let subsampling = args
-        .subsample
-        .as_deref()
-        .map_or(Ok(MsaSubsamplingMode::TopIdentity), |s| {
-            MsaSubsamplingMode::parse_spec(s, 128)
-        })?;
 
-    let sdp_rules = match args.sdp.as_deref() {
-        Some(sdp_spec) => ColumnConstraint::parse_rule_list(sdp_spec)?,
-        None => Vec::new(),
-    };
     let export_query = MsaExportQuery {
         cluster_id,
         mode,

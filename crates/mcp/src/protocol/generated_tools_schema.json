@@ -184,7 +184,7 @@
                 "type": "string"
               }
             ],
-            "description": "Cluster ID or family name."
+            "description": "Cluster ID, family, or @h_xxxx."
           },
           "vault": {
             "description": "Vault name.",
@@ -250,6 +250,10 @@
       "description": "Materialize cluster/handle .a3m MSA or ColabFold multimer .tar.gz.",
       "inputSchema": {
         "properties": {
+          "max_id": {
+            "description": "Max %ID 50..=100 (default 90; 100=no prune).",
+            "type": "integer"
+          },
           "max_sequences": {
             "description": "Max sequences (default 128).",
             "type": "integer"

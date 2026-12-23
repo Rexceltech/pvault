@@ -139,6 +139,14 @@ pub struct ClusterInspectionDto {
     pub bound_cofactors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactor_contact_positions: Vec<CentroidCol1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment_basis: Option<crate::reader::TreeAlignmentBasis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturated_pair_fraction: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clusters_evaluated: Option<u32>,
 }
 
 /// Summary of additional domain bricks omitted when `LookupQuery::ExactAccession` falls back to

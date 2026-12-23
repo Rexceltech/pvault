@@ -37,9 +37,9 @@ use crate::reader::{
     stage_pooled_sequence_msa_with_env_vaults,
 };
 use crate::service::{
-    HomologClusterHitDto, HomologSearchDto, LookupEnrichment, MetadataFilterSpec,
-    PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap, SequenceLookupRecordDto,
-    VaultService,
+    AncestralNodeRequest, HomologClusterHitDto, HomologSearchDto, LookupEnrichment,
+    MetadataFilterSpec, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,
+    SequenceLookupRecordDto, VaultService,
 };
 use bytes::Bytes;
 use pvault_core::prosite::{MotifTaxonScope, filter_lookup_motifs_for_taxon};
@@ -1267,8 +1267,9 @@ impl<S: VaultStorage> VaultService<S> {
             .dto)
     }
 
-    /// Executes the two-stage `QueryKmerScorer` + 64-bit SWAR affine-gap DP homolog search and returns
-    /// both the [`HomologSearchDto`] and the matched member `RoaringBitmap`.
+    /// Executes the two-stage `QueryKmerScorer` + 64-bit SWAR affine-gap DP homolog search using
+    /// the canonical [`HomologSearchParams::msa_parity_default`] preset (`INV-E59-SEARCH-SSOT-1`)
+    /// and returns both the [`HomologSearchDto`] and the matched member `RoaringBitmap`.
     pub fn search_homologs_with_bitmap(
         &self,
         query_seq: &str,
@@ -1276,14 +1277,7 @@ impl<S: VaultStorage> VaultService<S> {
         filter: &MetadataFilterSpec,
         cluster_limit: NonZeroU32,
     ) -> anyhow::Result<SearchResultWithBitmap<HomologSearchDto>> {
-        let params = HomologSearchParams {
-            min_pct_id: min_pct_id.get(),
-            centroid_len_policy:
-                crate::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
-                    crate::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
-                ),
-            ..HomologSearchParams::default()
-        };
+        let params = HomologSearchParams::msa_parity_default().with_min_pct_id(min_pct_id.get());
         self.search_homologs_with_params(query_seq, &params, filter, cluster_limit)
     }
 
@@ -1300,6 +1294,31 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|(res, _)| res)
     }
 
+    /// Executes homolog search and additionally returns up to `max_provenance_clusters`
+    /// column-balanced [`crate::reader::TransitiveClusterHit`] alignments (with `query_to_centroid`
+    /// deltas) for bounded cross-cluster handle provenance (`INV-E59-HANDLE-PROVENANCE-3`).
+    pub fn search_homologs_with_provenance(
+        &self,
+        query_seq: &str,
+        params: &HomologSearchParams<'_>,
+        filter: &MetadataFilterSpec,
+        cluster_limit: NonZeroU32,
+        max_provenance_clusters: usize,
+    ) -> anyhow::Result<(
+        SearchResultWithBitmap<HomologSearchDto>,
+        Vec<crate::reader::TransitiveClusterHit>,
+    )> {
+        self.search_homologs_core(
+            query_seq,
+            params,
+            filter,
+            cluster_limit,
+            0,
+            max_provenance_clusters,
+        )
+        .map(|(res, _, prov_hits)| (res, prov_hits))
+    }
+
     pub(super) fn search_homologs_with_optional_seeds(
         &self,
         query_seq: &str,
@@ -1310,6 +1329,54 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<(
         SearchResultWithBitmap<HomologSearchDto>,
         Vec<crate::reader::SeedCentroidEntry>,
+    )> {
+        self.search_homologs_core(query_seq, params, filter, cluster_limit, max_seeds, 0)
+            .map(|(res, seeds, _)| (res, seeds))
+    }
+
+    fn build_matched_homolog_bitmap(
+        &self,
+        hits: &[crate::reader::TransitiveClusterHit],
+        active_mask: Option<&roaring::RoaringBitmap>,
+    ) -> (roaring::RoaringBitmap, u64) {
+        let view = self.reader.index_view();
+        let mut unique_clusters = roaring::RoaringBitmap::new();
+        let mut total_homolog_seqs: u64 = 0;
+        let mut ranges: Vec<core::ops::Range<u32>> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if unique_clusters.insert(hit.cluster_id.get()) {
+                total_homolog_seqs = total_homolog_seqs.saturating_add(u64::from(hit.member_count));
+                let r = view.cluster_seq_id_range(hit.cluster_id);
+                if !r.is_empty() {
+                    ranges.push(r);
+                }
+            }
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+
+        let mut run_bm = pvault_storage::MonotonicRunBitmap::new();
+        for r in ranges {
+            run_bm.push_monotonic_range(r);
+        }
+        let mut matched_bitmap = run_bm.into_bitmap();
+        if let Some(mask) = active_mask {
+            matched_bitmap &= mask;
+        }
+        (matched_bitmap, total_homolog_seqs)
+    }
+
+    fn search_homologs_core(
+        &self,
+        query_seq: &str,
+        params: &HomologSearchParams<'_>,
+        filter: &MetadataFilterSpec,
+        cluster_limit: NonZeroU32,
+        max_seeds: usize,
+        max_provenance_clusters: usize,
+    ) -> anyhow::Result<(
+        SearchResultWithBitmap<HomologSearchDto>,
+        Vec<crate::reader::SeedCentroidEntry>,
+        Vec<crate::reader::TransitiveClusterHit>,
     )> {
         let residues: Vec<Residue> = query_seq
             .bytes()
@@ -1354,36 +1421,40 @@ impl<S: VaultStorage> VaultService<S> {
             Vec::new()
         };
 
-        let view = self.reader.index_view();
-        let mut unique_clusters = roaring::RoaringBitmap::new();
-        let mut total_homolog_seqs: u64 = 0;
-        let mut ranges: Vec<core::ops::Range<u32>> = Vec::with_capacity(hits.len());
-        for hit in &hits {
-            if unique_clusters.insert(hit.cluster_id.get()) {
-                total_homolog_seqs = total_homolog_seqs.saturating_add(u64::from(hit.member_count));
-                let r = view.cluster_seq_id_range(hit.cluster_id);
-                if !r.is_empty() {
-                    ranges.push(r);
-                }
-            }
-        }
-        ranges.sort_unstable_by_key(|r| r.start);
-
-        let mut run_bm = pvault_storage::MonotonicRunBitmap::new();
-        for r in ranges {
-            run_bm.push_monotonic_range(r);
-        }
-        let mut matched_bitmap = run_bm.into_bitmap();
-        if let Some(mask) = active_mask {
-            matched_bitmap &= mask;
-        }
+        let (matched_bitmap, total_homolog_seqs) =
+            self.build_matched_homolog_bitmap(&hits, active_mask);
 
         let matched_cluster_count = hits.len();
         let cap = (cluster_limit.get() as usize).min(usize::from(crate::dsl::MAX_EXPORT_ROWS));
+        let locked_exact = usize::from(
+            exact_match
+                .is_some_and(|em| hits.first().is_some_and(|h| h.cluster_id == em.cluster_id)),
+        );
+
+        let provenance_hits = if max_provenance_clusters > 0 {
+            let mut prov = hits.clone();
+            crate::reader::search::select_column_balanced_by_span(
+                residues.len(),
+                &mut prov,
+                max_provenance_clusters,
+                locked_exact,
+                |h| (h.query_span, h.member_count),
+            );
+            prov
+        } else {
+            Vec::new()
+        };
+
+        crate::reader::search::select_column_balanced_by_span(
+            residues.len(),
+            &mut hits,
+            cap,
+            locked_exact,
+            |h| (h.query_span, h.member_count),
+        );
 
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
-            .take(cap)
             .map(|h| {
                 let exact_sid =
                     exact_match.and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
@@ -1405,6 +1476,7 @@ impl<S: VaultStorage> VaultService<S> {
                 matched_bitmap,
             },
             seeds,
+            provenance_hits,
         ))
     }
 
@@ -2431,7 +2503,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Reconstructs the ancestral sequence at `node_id` (defaulting to the root node when `None`)
-    /// for `selector`'s phylogenetic tree.
+    /// for `selector`'s phylogenetic tree using default [`EvolutionaryDistanceMetric::KimuraProtein`].
     pub fn reconstruct_ancestral_node(
         &self,
         selector: ClusterSelector<'_>,
@@ -2441,14 +2513,32 @@ impl<S: VaultStorage> VaultService<S> {
         max_leaves: TreeLeafLimit,
         model: AsrSubstitutionModel,
     ) -> anyhow::Result<AncestralNodeReconstruction> {
-        let cluster_id = self.reader.resolve_cluster(selector)?;
+        self.reconstruct_ancestral_node_with_spec(&AncestralNodeRequest {
+            selector,
+            filtered_seqs,
+            node_id,
+            algorithm,
+            metric: crate::reader::EvolutionaryDistanceMetric::default(),
+            max_leaves,
+            model,
+        })
+    }
+
+    /// Reconstructs the ancestral sequence at `req.node_id` with full [`AncestralNodeRequest`]
+    /// configuration including [`crate::reader::EvolutionaryDistanceMetric`].
+    pub fn reconstruct_ancestral_node_with_spec(
+        &self,
+        req: &AncestralNodeRequest<'_>,
+    ) -> anyhow::Result<AncestralNodeReconstruction> {
+        let cluster_id = self.reader.resolve_cluster(req.selector)?;
         let mut q = TreeBuildQuery::new(cluster_id);
-        q.filtered_seqs = filtered_seqs;
-        q.algorithm = algorithm;
-        q.max_leaves = max_leaves;
+        q.filtered_seqs = req.filtered_seqs;
+        q.algorithm = req.algorithm;
+        q.metric = req.metric;
+        q.max_leaves = req.max_leaves;
         let tree = self.reader.compute_cluster_phylogeny(&q)?;
-        let target = node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
-        tree.reconstruct_ancestral_node(target, model)
+        let target = req.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
+        tree.reconstruct_ancestral_node(target, req.model)
     }
 
     /// Resolves N-to-C 1D multi-domain architecture for a `UniProt` stem or accession,

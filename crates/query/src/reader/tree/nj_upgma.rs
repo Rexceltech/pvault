@@ -1,7 +1,6 @@
 //! Neighbor-Joining (BIONJ), UPGMA & Post-Order CSR Clade Partition Solvers (`pvault_query::reader::tree::nj_upgma`).
 
-use super::sampling::SamplingPartition;
-use super::{MAX_EVOLUTIONARY_DISTANCE, TreeNode, TreeNodeId, TreeNodeKind};
+use super::{LeafMemberPartition, MAX_EVOLUTIONARY_DISTANCE, TreeNode, TreeNodeId, TreeNodeKind};
 use pvault_core::types::{Percentage, TaxId};
 
 /// Permutation-invariant intrinsic taxon key used to orient pairs and break ties deterministically
@@ -665,7 +664,7 @@ pub fn ladderize_and_populate_distances(root: TreeNodeId, nodes: &mut [TreeNode]
 pub(super) fn finalize_tree_topology_and_csr(
     root: TreeNodeId,
     nodes: &mut [TreeNode],
-    partition: &SamplingPartition,
+    partition: &LeafMemberPartition,
 ) -> (Vec<TreeNodeId>, Vec<u32>, Vec<u32>) {
     ladderize_and_populate_distances(root, nodes);
 
@@ -688,7 +687,7 @@ pub(super) fn finalize_tree_topology_and_csr(
         }
     }
 
-    let bio_rep_count = partition.reps.len();
+    let bio_rep_count = partition.bio_rep_count;
     let mut leaf_member_offsets = Vec::with_capacity(postorder_leaves.len() + 1);
     let mut leaf_member_seq_ids = Vec::with_capacity(partition.init_seq_ids.len());
     leaf_member_offsets.push(0);
@@ -928,6 +927,7 @@ mod tests {
                     taxon_label: format!("T{i:02}"),
                     pct_id_to_centroid: Percentage::FULL,
                     cov_to_centroid: Percentage::FULL,
+                    query_pct_id: None,
                     seq_len: 100,
                     is_centroid: false,
                     is_pinned_construct: false,

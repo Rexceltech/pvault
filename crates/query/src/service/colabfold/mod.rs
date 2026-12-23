@@ -21,7 +21,7 @@ use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-pub use crate::colabfold::ParalogPairingStrategy;
+pub use crate::colabfold::{ClonePruneCeiling, ParalogPairingStrategy};
 pub use template_resolver::NeoNTermTrimProbe;
 pub use templates::{
     AuditTmBackfillChain, boost_shared_quaternary_template_hits, extract_bracket_tag,

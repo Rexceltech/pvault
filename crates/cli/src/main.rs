@@ -238,6 +238,7 @@ impl CliSearchTarget {
 pub(crate) enum InspectScope<'a> {
     VaultOverview,
     SingleCluster(ClusterSelector<'a>),
+    CrossClusterQuery(&'a str),
 }
 
 #[repr(u8)]
@@ -608,11 +609,23 @@ pub(crate) struct InspectArgs {
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
     /// Optional cluster ID (`0..total_clusters`)
-    #[arg(short, long, conflicts_with = "family")]
+    #[arg(short, long, conflicts_with_all = ["family", "query"])]
     pub(crate) cluster_id: Option<u32>,
     /// Optional Pfam family accession (`PF00001` or `PF00001.25`)
-    #[arg(short, long, conflicts_with = "cluster_id")]
+    #[arg(short, long, conflicts_with_all = ["cluster_id", "query"])]
     pub(crate) family: Option<String>,
+    /// Optional query sequence for cross-cluster query-anchored inspection & LG+Γ4 phylogeny
+    #[arg(short, long, conflicts_with_all = ["cluster_id", "family"])]
+    pub(crate) query: Option<String>,
+    /// Optional SQL-style 4-tier `WHERE` expression to scope cross-cluster `--query` members
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Pairwise evolutionary distance metric (`kimura`, `pdist`, or `lg_gamma4_ml`; defaults to `lg_gamma4_ml` on `--query`)
+    #[arg(long)]
+    pub(crate) metric: Option<String>,
+    /// Maximum leaves sampled for cross-cluster `--query` phylogeny (`2..=256`, default `64`)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) max_leaves: u16,
     /// Include 1D co-evolutionary epistasis (`MI` & `MI_APC`) top couplings
     #[arg(long)]
     pub(crate) epistasis: bool,
@@ -748,17 +761,22 @@ pub(crate) struct AuditArgs {
 
 impl InspectArgs {
     pub(crate) fn resolve_scope(&self) -> anyhow::Result<InspectScope<'_>> {
-        match (self.cluster_id, self.family.as_deref()) {
-            (Some(raw), None) => {
+        match (
+            self.cluster_id,
+            self.family.as_deref(),
+            self.query.as_deref(),
+        ) {
+            (Some(raw), None, None) => {
                 let cid =
                     ClusterId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
                 Ok(InspectScope::SingleCluster(ClusterSelector::ById(cid)))
             }
-            (None, Some(fam)) => Ok(InspectScope::SingleCluster(ClusterSelector::ByFamily(fam))),
-            (None, None) => Ok(InspectScope::VaultOverview),
-            (Some(_), Some(_)) => {
-                anyhow::bail!("Specify either --cluster-id or --family, not both")
+            (None, Some(fam), None) => {
+                Ok(InspectScope::SingleCluster(ClusterSelector::ByFamily(fam)))
             }
+            (None, None, Some(q)) => Ok(InspectScope::CrossClusterQuery(q)),
+            (None, None, None) => Ok(InspectScope::VaultOverview),
+            _ => anyhow::bail!("Specify at most one of --cluster-id, --family, or --query"),
         }
     }
 }
@@ -815,6 +833,12 @@ pub(crate) struct AsrArgs {
     pub(crate) vault: PathBuf,
     #[command(flatten)]
     pub(crate) target: CliClusterTarget,
+    /// Optional query sequence for cross-cluster query-anchored phylogeny & LG+Γ4 ASR
+    #[arg(short, long)]
+    pub(crate) query: Option<String>,
+    /// Optional SQL-style 4-tier `WHERE` expression to scope members before tree/ASR reconstruction
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
     /// Optional internal or leaf `TreeNodeId` (defaults to the root node)
     #[arg(long)]
     pub(crate) node: Option<u16>,
@@ -824,6 +848,9 @@ pub(crate) struct AsrArgs {
     /// Phylogenetic tree algorithm (`nj` or `upgma`)
     #[arg(long, default_value = "nj")]
     pub(crate) algorithm: String,
+    /// Pairwise evolutionary distance metric (`kimura`, `pdist`, or `lg_gamma4_ml`; defaults to `kimura` for single-cluster and `lg_gamma4_ml` for `--query`)
+    #[arg(long)]
+    pub(crate) metric: Option<String>,
     /// Maximum leaves sampled for phylogeny (`2..=256`)
     #[arg(long, default_value_t = 64)]
     pub(crate) max_leaves: u16,
@@ -870,9 +897,27 @@ pub(crate) struct SearchScoringArgs {
     /// Disable local sliding-window (`W=20`) amino acid compositional bias correction
     #[arg(long)]
     pub(crate) no_comp_bias: bool,
-    /// Enable two-pass profile-guided (PSSM) remote homolog expansion
-    #[arg(long)]
+    /// Homolog search pass mode (`fast`, `adaptive`, `two_pass`, or `three_pass`; defaults to `two_pass`)
+    #[arg(long, value_enum, conflicts_with_all = ["two_pass", "single_pass"])]
+    pub(crate) pass_mode: Option<CliPassMode>,
+    /// Enable two-pass profile-guided (PSSM) remote homolog expansion (default)
+    #[arg(long, conflicts_with_all = ["pass_mode", "single_pass"])]
     pub(crate) two_pass: bool,
+    /// Restrict search to fast Pass-1 Syncmer + BLOSUM62 SW without Pass-2 PSSM expansion
+    #[arg(long, conflicts_with_all = ["pass_mode", "two_pass"])]
+    pub(crate) single_pass: bool,
+}
+
+impl SearchScoringArgs {
+    pub(crate) fn resolve_pass_mode(self) -> HomologSearchPassMode {
+        if let Some(pm) = self.pass_mode {
+            pm.into()
+        } else if self.single_pass {
+            HomologSearchPassMode::SinglePassFast
+        } else {
+            HomologSearchPassMode::TwoPassForced
+        }
+    }
 }
 
 #[derive(Args, Debug)]

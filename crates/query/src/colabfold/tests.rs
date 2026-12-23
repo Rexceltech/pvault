@@ -1560,8 +1560,8 @@ fn test_within_cluster_clonal_collapse_preserves_qsc_gate_and_blocks_fragment_le
 
 #[test]
 fn select_column_balanced_clusters_preserves_minor_domain_past_max_clusters() {
-    use super::select_column_balanced_clusters;
     use crate::reader::TransitiveClusterHit;
+    use crate::reader::search::select_column_balanced_clusters;
     use pvault_core::types::{CentroidColSpan1, ClusterId, ConstructSpan1, SequenceDelta};
 
     let mk_hit = |cid: u32, s1: u16, e1: u16, members: u32, score: i32| {
@@ -1682,5 +1682,127 @@ fn per_column_diff_balances_asymmetric_multidomain_depth_and_top512_frontload() 
     assert!(
         dom_a_top >= 40 && dom_b_top >= 40 && dom_c_top >= 40,
         "front-loaded top-150 window must preserve all 3 domains evenly (got A={dom_a_top}, B={dom_b_top}, C={dom_c_top})"
+    );
+}
+
+#[test]
+fn test_e59_msa_parity_default_and_column_balanced_multidomain_truncation() {
+    use crate::reader::search::{
+        CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchParams,
+        select_column_balanced_by_span,
+    };
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode, ScoringMode};
+    use pvault_core::types::ConstructSpan1;
+
+    let d = HomologSearchParams::msa_parity_default();
+    assert_eq!(d.pass_mode, HomologSearchPassMode::TwoPassForced);
+    assert_eq!(d.comp_bias, CompositionBiasMode::LocalSlidingWindow20);
+    assert_eq!(d.scoring_mode, ScoringMode::StandardBlosum62);
+    assert_eq!(
+        d.centroid_len_policy,
+        CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT
+        )
+    );
+    let custom = d
+        .with_min_pct_id(35)
+        .with_min_cov(60)
+        .with_pass_mode(HomologSearchPassMode::SinglePassFast);
+    assert_eq!(custom.min_pct_id, 35);
+    assert_eq!(custom.min_cov, 60);
+    assert_eq!(custom.pass_mode, HomologSearchPassMode::SinglePassFast);
+
+    // Multi-domain query (200 aa): 1 locked exact anchor at #0, 20 high-abundance Domain A hits
+    // (1..=100), and 4 lower-ranked Domain B hits (101..=200). Truncating to 6 must keep the
+    // locked anchor at index 0 AND retain Domain B hits instead of filling all 6 with Domain A.
+    let mut items: Vec<(&'static str, ConstructSpan1, u32)> = Vec::new();
+    items.push((
+        "EXACT_ANCHOR",
+        ConstructSpan1::from_raw_1based(1, 200).expect("span"),
+        50,
+    ));
+    for _ in 0..20 {
+        items.push((
+            "DOM_A",
+            ConstructSpan1::from_raw_1based(1, 100).expect("span"),
+            1_200,
+        ));
+    }
+    for _ in 0..4 {
+        items.push((
+            "DOM_B",
+            ConstructSpan1::from_raw_1based(101, 200).expect("span"),
+            150,
+        ));
+    }
+    select_column_balanced_by_span(200, &mut items, 6, 1, |it| (it.1, it.2));
+    assert_eq!(items.len(), 6);
+    assert_eq!(items[0].0, "EXACT_ANCHOR");
+    let dom_b_kept = items.iter().filter(|it| it.0 == "DOM_B").count();
+    assert!(
+        dom_b_kept >= 2,
+        "column-balanced truncation must retain minor Domain B hits, got {dom_b_kept}"
+    );
+}
+
+#[test]
+fn test_e59_clone_prune_ceiling_monotonicity() {
+    use super::ClonePruneCeiling;
+    use super::projection::filter_and_stratify_projected_rows_with_ceiling;
+
+    // 100-aa base sequence with close orthologs at 99%, 96%, 92%, 85%, and 70% identity.
+    let base: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWY".repeat(5);
+    let mutate = |n_mut: usize| -> Vec<u8> {
+        let mut s = base.clone();
+        for item in s.iter_mut().take(n_mut) {
+            *item = if *item == b'A' { b'G' } else { b'A' };
+        }
+        s
+    };
+    let rows = vec![
+        ExportedA3mRow {
+            seq_id: SeqId::new(1),
+            header: ">ref_99".to_owned(),
+            a3m_ascii: mutate(1),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(2),
+            header: ">close_96".to_owned(),
+            a3m_ascii: mutate(4),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(3),
+            header: ">mid_92".to_owned(),
+            a3m_ascii: mutate(8),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(4),
+            header: ">div_85".to_owned(),
+            a3m_ascii: mutate(15),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(5),
+            header: ">far_70".to_owned(),
+            a3m_ascii: mutate(30),
+        },
+    ];
+
+    let mut prev_count = 0usize;
+    let mut counts = Vec::new();
+    for max_id in [80u8, 90, 94, 98, 100] {
+        let ceiling = ClonePruneCeiling::from_max_id(max_id);
+        let kept = filter_and_stratify_projected_rows_with_ceiling(&base, &rows, 100, ceiling);
+        assert!(
+            kept.len() >= prev_count,
+            "ClonePruneCeiling monotonicity violated at max_id={max_id}: {} < {prev_count}",
+            kept.len()
+        );
+        prev_count = kept.len();
+        counts.push((max_id, kept.len()));
+    }
+    assert_eq!(counts.last().copied(), Some((100, 5)));
+    assert!(
+        counts[4].1 > counts[1].1,
+        "max_id=100 must preserve close orthologs pruned at max_id=90: {counts:?}"
     );
 }

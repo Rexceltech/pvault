@@ -503,6 +503,7 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vname,
             &spec,
             bare_handle_id,
+            &ctx.stmt.where_expr,
         )?;
 
         if ctx.stmt.is_grouped_by_cluster() {
@@ -801,6 +802,7 @@ impl<S: VaultStorage> McpServer<S> {
         concrete_vname: &str,
         spec: &MetadataFilterSpec,
         bare_handle_id: Option<ResultSetHandleId>,
+        raw_where_expr: &FilterExpr,
     ) -> anyhow::Result<ResolvedQueryHandleState> {
         let concrete_vault_opt = Some(concrete_vname);
         if let Some(existing_hid) = bare_handle_id
@@ -837,10 +839,75 @@ impl<S: VaultStorage> McpServer<S> {
                 Some(umask) => &existing_entry.seq_bitmap & umask,
                 None => existing_entry.seq_bitmap,
             };
-            return Ok(self.mint_or_unmanaged_query_handle_state(svc, concrete_vname, masked_bm));
+            let propagated = existing_entry.query_provenance;
+            return Ok(self.mint_or_unmanaged_query_handle_state(
+                svc,
+                concrete_vname,
+                masked_bm,
+                propagated,
+            ));
         }
         let bitmap = svc.filter_metadata(spec)?;
-        Ok(self.mint_or_unmanaged_query_handle_state(svc, concrete_vname, bitmap))
+        let propagated = self.resolve_propagated_query_provenance(
+            raw_where_expr,
+            svc.reader(),
+            concrete_vault_opt,
+            &bitmap,
+        );
+        Ok(self.mint_or_unmanaged_query_handle_state(svc, concrete_vname, bitmap, propagated))
+    }
+
+    /// Propagates [`crate::handle_store::HandleQueryProvenance`] across `pvault_query` narrowing
+    /// iff: (a) every provenance-bearing handle referenced in `raw_where_expr` shares identical
+    /// `query_residues`, and (b) at least one provenance-bearing handle covers `result_bitmap` via
+    /// non-strict subset (`result_bitmap.is_subset(&h.seq_bitmap)`) (`INV-E59-HANDLE-PROVENANCE-3`).
+    fn resolve_propagated_query_provenance(
+        &self,
+        raw_where_expr: &FilterExpr,
+        reader: &pvault_storage::reader::VaultReader<S>,
+        concrete_vault_opt: Option<&str>,
+        result_bitmap: &roaring::RoaringBitmap,
+    ) -> Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>> {
+        if result_bitmap.is_empty() {
+            return None;
+        }
+        let mut handle_ids = Vec::new();
+        collect_expr_handle_ids(raw_where_expr, &mut handle_ids);
+        if handle_ids.is_empty() {
+            return None;
+        }
+        let mut canonical_prov: Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>> =
+            None;
+        let mut has_covering_handle = false;
+        for hid in handle_ids {
+            let Ok(entry) = self.handles.get_for_vault_with_policy(
+                self.audit_handle_policy,
+                hid,
+                reader,
+                concrete_vault_opt,
+            ) else {
+                continue;
+            };
+            let Some(ref prov) = entry.query_provenance else {
+                continue;
+            };
+            match &canonical_prov {
+                None => canonical_prov = Some(std::sync::Arc::clone(prov)),
+                Some(prev) => {
+                    if prev.query_residues.as_ref() != prov.query_residues.as_ref() {
+                        return None;
+                    }
+                }
+            }
+            if result_bitmap.is_subset(&entry.seq_bitmap) {
+                has_covering_handle = true;
+            }
+        }
+        if has_covering_handle {
+            canonical_prov
+        } else {
+            None
+        }
     }
 
     fn mint_or_unmanaged_query_handle_state(
@@ -848,9 +915,15 @@ impl<S: VaultStorage> McpServer<S> {
         svc: &VaultService<S>,
         concrete_vname: &str,
         seq_bitmap: roaring::RoaringBitmap,
+        query_provenance: Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>>,
     ) -> ResolvedQueryHandleState {
         let matched_len = seq_bitmap.len();
-        match self.store_handle_for_service_outcome(svc, Some(concrete_vname), seq_bitmap.clone()) {
+        match self.store_handle_for_service_outcome_with_provenance(
+            svc,
+            Some(concrete_vname),
+            seq_bitmap.clone(),
+            query_provenance,
+        ) {
             crate::HandleMintOutcome::Minted(entry) => ResolvedQueryHandleState {
                 handle_id: Some(entry.handle_id),
                 handle_omitted_reason: None,
@@ -869,6 +942,32 @@ impl<S: VaultStorage> McpServer<S> {
                 }
             }
         }
+    }
+}
+
+fn collect_expr_handle_ids(expr: &FilterExpr, out: &mut Vec<ResultSetHandleId>) {
+    match expr {
+        FilterExpr::Handle(raw) => {
+            if let Ok(id) = raw.as_str().parse::<ResultSetHandleId>()
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => collect_expr_handle_ids(inner, out),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            for child in children {
+                collect_expr_handle_ids(child, out);
+            }
+        }
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Pred(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Bitmap(_) => {}
     }
 }
 

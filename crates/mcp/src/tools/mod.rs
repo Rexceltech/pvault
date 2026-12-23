@@ -20,12 +20,23 @@ use crate::McpServer;
 use crate::protocol::MAX_INLINE_SEQ_CHARS;
 use pvault_core::types::{ClusterId, SeqId};
 use pvault_query::dsl::FilterExpr;
-use pvault_query::reader::ClusterSelector;
 use pvault_query::service::{MetadataFilterSpec, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
+
+/// Resolved session handle target with vault-scoped, universe-masked, `WHERE`-intersected
+/// sequence/cluster bitmaps and optional originating-query provenance
+/// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+pub(super) struct ResolvedHandleTarget<S: VaultStorage> {
+    pub(super) vault_name: String,
+    pub(super) svc: VaultService<S>,
+    pub(super) effective_seq_bitmap: RoaringBitmap,
+    pub(super) effective_cluster_bitmap: RoaringBitmap,
+    pub(super) query_provenance: Option<Arc<crate::handle_store::HandleQueryProvenance>>,
+}
 
 /// Pure-ASCII stack check matching Pfam family accessions (`PF00071`, `pf00071.25`).
 pub(super) fn is_pfam_family_token(raw: &str) -> bool {
@@ -143,116 +154,157 @@ impl<S: VaultStorage> McpServer<S> {
         svc.resolve_candidate_bitmap(&spec)
     }
 
-    /// Resolves a `pvault_materialize_msa` target (`@h_xxxx` handle, `cluster_id`, or family name)
-    /// into a single concrete [`ClusterId`], failing closed in $O(1)$ memory on multi-cluster
-    /// `@h_xxxx` handles with a bounded top-5 cluster summary (`INV-LANE-A-5`).
-    pub(super) fn resolve_materialize_msa_single_cluster(
+    /// Shared resolved target for a `@h_xxxx` handle across `pvault_inspect_cluster` and
+    /// `pvault_materialize_msa` (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+    pub(super) fn resolve_handle_target_for_vault(
         &self,
-        svc: &VaultService<S>,
-        target_vault_name: Option<&str>,
+        requested_vault: Option<&str>,
+        target_trimmed: &str,
+        where_clause: Option<&str>,
+    ) -> anyhow::Result<ResolvedHandleTarget<S>> {
+        let id: crate::handle_store::ResultSetHandleId = target_trimmed.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid result-set handle '{target_trimmed}'; expected '@h_0001' or '@h_<16-hex>'"
+            )
+        })?;
+        let entry = self
+            .handles
+            .get_with_policy(self.audit_handle_policy, id)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown, expired, or unauthorized result-set handle '{target_trimmed}' in this MCP session; re-run pvault_query, pvault_search_homologs, pvault_lookup_accession, or pvault_inspect_cluster(slice_subclade=true) to obtain a fresh handle"
+                )
+            })?
+            .clone();
+
+        let (concrete_vname, svc) =
+            self.resolve_vault_for_handle_entry(requested_vault, &entry, id, where_clause)?;
+
+        // Enforce strict pointer-level cross-vault handle isolation.
+        let _ = self.handles.get_for_vault_with_policy(
+            self.audit_handle_policy,
+            id,
+            svc.reader(),
+            Some(concrete_vname.as_str()),
+        )?;
+
+        let mut effective_seq_bitmap = entry.seq_bitmap.clone();
+        if let Some(umask) = svc.universe_mask() {
+            effective_seq_bitmap &= umask;
+        }
+        if let Some(where_bm) =
+            self.resolve_optional_where_bitmap(where_clause, &svc, Some(concrete_vname.as_str()))?
+        {
+            effective_seq_bitmap &= &where_bm;
+        }
+        if effective_seq_bitmap.is_empty() {
+            anyhow::bail!(
+                "Handle {target_trimmed} has 0 surviving sequences after applying vault/WHERE filters"
+            );
+        }
+        let effective_cluster_bitmap = svc.reader().clusters_for_bitmap(&effective_seq_bitmap);
+        if effective_cluster_bitmap.is_empty() {
+            anyhow::bail!("Handle {target_trimmed} has no matched clusters");
+        }
+        Ok(ResolvedHandleTarget {
+            vault_name: concrete_vname,
+            svc,
+            effective_seq_bitmap,
+            effective_cluster_bitmap,
+            query_provenance: entry.query_provenance,
+        })
+    }
+
+    fn resolve_vault_for_handle_entry(
+        &self,
+        requested_vault: Option<&str>,
+        entry: &crate::handle_store::ResultSetEntry,
+        id: crate::handle_store::ResultSetHandleId,
+        where_clause: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>)> {
+        let handle_vault = entry.vault_name.as_str();
+        if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty()) {
+            let expr = pvault_query::dsl::FilterExpr::parse(w_str)?;
+            if let Some(where_vault) = self.resolve_single_handle_vault_in_expr(&expr)?
+                && !where_vault.eq_ignore_ascii_case(handle_vault)
+            {
+                anyhow::bail!(
+                    "Cross-vault handle mismatch: target handle {id} belongs to vault '{handle_vault}', while where clause references vault '{where_vault}'"
+                );
+            }
+        }
+        if Self::is_default_vault_request(requested_vault) {
+            if let Some(resolved) = self.catalog.resolve_single_named_vault(handle_vault) {
+                return Ok(resolved);
+            }
+            return self.resolve_primary_vault(None);
+        }
+        let resolved_group = self.resolve_vault_targets(requested_vault)?;
+        if resolved_group.targets.len() > 1 {
+            if let Some((m_name, m_svc)) = resolved_group
+                .targets
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(handle_vault))
+            {
+                return Ok((m_name.clone(), m_svc.clone()));
+            }
+            anyhow::bail!(
+                "Cross-vault handle mismatch: handle {id} belongs to vault '{handle_vault}', which is not a member of requested vault target '{}'",
+                resolved_group.target_label
+            );
+        }
+        resolved_group.into_primary_service_with_env()
+    }
+
+    /// Formats a bounded $O(1)$-memory fail-closed error listing the top-5 matched clusters when a
+    /// non-provenance multi-cluster handle is passed to `pvault_inspect_cluster` or
+    /// `pvault_materialize_msa` (`INV-LANE-A-5`, `INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+    pub(super) fn format_multi_cluster_no_provenance_error(
+        reader: &pvault_storage::reader::VaultReader<S>,
         target: &str,
-    ) -> anyhow::Result<ClusterId> {
+        tool_name: &str,
+        effective_seq_bm: &RoaringBitmap,
+        cluster_bm: &RoaringBitmap,
+    ) -> anyhow::Error {
         const MAX_MULTI_CLUSTER_HINT_SCAN: usize = 4_096;
         const MAX_MULTI_CLUSTER_HINT_TOP_K: usize = 5;
 
-        let reader = svc.reader();
-        if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target) {
-            let id: crate::handle_store::ResultSetHandleId = target.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid result-set handle '{target}'; expected '@h_0001' or '@h_<16-hex>'"
-                )
-            })?;
-            let entry = self
-                .handles
-                .get_for_vault_with_policy(
-                    self.audit_handle_policy,
-                    id,
-                    reader,
-                    target_vault_name,
-                )
-                .map_err(|e| {
-                    if e.to_string().contains("Cross-vault handle mismatch") {
-                        e
-                    } else {
-                        anyhow::anyhow!(
-                            "Unknown, expired, or unauthorized result-set handle '{target}' in this MCP session; re-run pvault_query, pvault_search_homologs, pvault_lookup_accession, or pvault_inspect_cluster(slice_subclade=true) to obtain a fresh handle"
-                        )
-                    }
-                })?;
-            let (effective_seq_bm, cluster_bm) = if let Some(umask) = svc.universe_mask()
-                && !(entry.universe_scope == crate::handle_store::HandleUniverseScope::TierMasked
-                    && target_vault_name
-                        .is_some_and(|tv| entry.vault_name.eq_ignore_ascii_case(tv))
-                    && entry.seq_bitmap.is_subset(umask))
-            {
-                let masked = &entry.seq_bitmap & umask;
-                let cbm = reader.clusters_for_bitmap(&masked);
-                (
-                    std::borrow::Cow::Owned(masked),
-                    std::borrow::Cow::Owned(cbm),
-                )
-            } else {
-                (
-                    std::borrow::Cow::Borrowed(&entry.seq_bitmap),
-                    std::borrow::Cow::Borrowed(&entry.cluster_bitmap),
-                )
-            };
-
-            let total_clusters = cluster_bm.len();
-            if total_clusters == 0 {
-                anyhow::bail!("Handle {target} has no matched clusters");
+        let total_clusters = cluster_bm.len();
+        let mut top_k: Vec<(u64, u32)> = Vec::with_capacity(MAX_MULTI_CLUSTER_HINT_TOP_K + 1);
+        for raw_cid in cluster_bm.iter().take(MAX_MULTI_CLUSTER_HINT_SCAN) {
+            let count = ClusterId::new(raw_cid)
+                .and_then(|cid| reader.cluster_meta(cid))
+                .map_or(0, |meta| {
+                    effective_seq_bm.range_cardinality(meta.seq_id_range())
+                });
+            let qualifies = top_k.len() < MAX_MULTI_CLUSTER_HINT_TOP_K
+                || top_k.last().is_some_and(|&(min_c, max_id)| {
+                    (count, std::cmp::Reverse(raw_cid)) > (min_c, std::cmp::Reverse(max_id))
+                });
+            if qualifies {
+                top_k.push((count, raw_cid));
+                top_k.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                top_k.truncate(MAX_MULTI_CLUSTER_HINT_TOP_K);
             }
-            if total_clusters == 1 {
-                let raw_cid = cluster_bm
-                    .iter()
-                    .next()
-                    .and_then(ClusterId::new)
-                    .ok_or_else(|| anyhow::anyhow!("Handle {target} has no valid cluster_id"))?;
-                return Ok(raw_cid);
-            }
-
-            let mut top_k: Vec<(u64, u32)> = Vec::with_capacity(MAX_MULTI_CLUSTER_HINT_TOP_K + 1);
-            for raw_cid in cluster_bm.iter().take(MAX_MULTI_CLUSTER_HINT_SCAN) {
-                let count = ClusterId::new(raw_cid)
-                    .and_then(|cid| reader.cluster_meta(cid))
-                    .map_or(0, |meta| {
-                        effective_seq_bm.range_cardinality(meta.seq_id_range())
-                    });
-                let qualifies = top_k.len() < MAX_MULTI_CLUSTER_HINT_TOP_K
-                    || top_k.last().is_some_and(|&(min_c, max_id)| {
-                        (count, std::cmp::Reverse(raw_cid)) > (min_c, std::cmp::Reverse(max_id))
-                    });
-                if qualifies {
-                    top_k.push((count, raw_cid));
-                    top_k.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    top_k.truncate(MAX_MULTI_CLUSTER_HINT_TOP_K);
-                }
-            }
-            let preview: Vec<String> = top_k
-                .into_iter()
-                .map(|(count, raw_cid)| {
-                    let fam = ClusterId::new(raw_cid)
-                        .and_then(|cid| reader.family_for_cluster(cid))
-                        .map_or_default(|(_, fname)| format!(" ({fname})"));
-                    format!("{raw_cid}{fam} [{count} seqs]")
-                })
-                .collect();
-            let sampled_note = if total_clusters > MAX_MULTI_CLUSTER_HINT_SCAN as u64 {
-                format!(" (top-5 sampled from first {MAX_MULTI_CLUSTER_HINT_SCAN} clusters)")
-            } else {
-                String::new()
-            };
-            anyhow::bail!(
-                "Handle {target} spans {total_clusters} clusters, but pvault_materialize_msa operates on a single cluster for .a3m export. Top matched clusters{sampled_note}: {}. Pass an explicit single cluster_id or family name as target (optionally with where='{target}' to restrict to handle hits), or pass a raw FASTA sequence for multi-cluster ColabFold MSA synthesis.",
-                preview.join(", ")
-            );
         }
-        if let Ok(raw_c) = target.trim_start_matches("cluster_").parse::<u32>() {
-            let cid = ClusterId::new(raw_c).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
-            reader.resolve_cluster(ClusterSelector::ById(cid))
+        let preview: Vec<String> = top_k
+            .into_iter()
+            .map(|(count, raw_cid)| {
+                let fam = ClusterId::new(raw_cid)
+                    .and_then(|cid| reader.family_for_cluster(cid))
+                    .map_or_default(|(_, fname)| format!(" ({fname})"));
+                format!("{raw_cid}{fam} [{count} seqs]")
+            })
+            .collect();
+        let sampled_note = if total_clusters > MAX_MULTI_CLUSTER_HINT_SCAN as u64 {
+            format!(" (top-5 sampled from first {MAX_MULTI_CLUSTER_HINT_SCAN} clusters)")
         } else {
-            reader.resolve_cluster(ClusterSelector::ByFamily(target))
-        }
+            String::new()
+        };
+        anyhow::anyhow!(
+            "Handle {target} spans {total_clusters} clusters without originating query alignment provenance, so {tool_name} cannot project unrelated clusters into a shared coordinate frame. Top matched clusters{sampled_note}: {}. Pass an explicit single cluster_id or family name as target (optionally with where='{target}'), or start from pvault_search_homologs(mode='homolog_align') to enable cross-cluster query-anchored phylogeny/MSA.",
+            preview.join(", ")
+        )
     }
 
     #[inline]

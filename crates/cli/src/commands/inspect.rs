@@ -541,6 +541,35 @@ pub(crate) fn cmd_inspect(
             }
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
+        InspectScope::CrossClusterQuery(query_seq) => {
+            let where_spec = pvault_query::service::MetadataFilterSpec::parse_where(
+                args.where_clause.as_deref(),
+            )?;
+            let (residues, hits, cand_bm) =
+                service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
+            let metric = args.metric.as_deref().map_or(
+                pvault_query::reader::EvolutionaryDistanceMetric::LgGamma4Ml,
+                |m| pvault_query::reader::EvolutionaryDistanceMetric::parse(Some(m)),
+            );
+            let ctx = pvault_query::service::CrossClusterQueryContext {
+                query_residues: &residues,
+                query_label: "query",
+                matched_clusters: &hits,
+                candidate_seqs: Some(&cand_bm),
+            };
+            let opts = pvault_query::service::CrossClusterInspectOptions {
+                top_k_cols: 8,
+                metric,
+                max_leaves: pvault_query::reader::TreeLeafLimit::new_clamped(args.max_leaves),
+                ..pvault_query::service::CrossClusterInspectOptions::default()
+            };
+            let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
+            let mut val = serde_json::to_value(&outcome.dto)?;
+            val["metric"] = serde_json::Value::from(outcome.tree.metric.as_str());
+            val["sampled_leaf_count"] = serde_json::Value::from(outcome.tree.sampled_leaf_count);
+            val["newick"] = serde_json::Value::from(outcome.tree.newick);
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
         InspectScope::VaultOverview => inspect_vault_overview(args, &service, overrides)?,
     }
     Ok(())

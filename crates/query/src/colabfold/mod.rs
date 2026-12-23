@@ -25,13 +25,13 @@ use crate::reader::export::select_strided_range_ids;
 pub(crate) use crate::reader::export::{
     compute_stratified_cluster_quotas, select_coverage_aware_range_ids, select_strided_slice_ids,
 };
-use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
+use crate::reader::search::{
+    HomologSearchParams, SeedCentroidEntry, VaultSearchExt, select_column_balanced_clusters,
+};
 use crate::reader::{
     ClusterFacetFilter, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit, VaultReader,
 };
-use pvault_core::search::{
-    CompositionBiasMode, HomologSearchPassMode, QueryPssmProfile, ScoringMode,
-};
+use pvault_core::search::{HomologSearchPassMode, QueryPssmProfile};
 use pvault_core::types::{Percentage, Residue, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
@@ -689,6 +689,42 @@ impl ParalogPairingStrategy {
     }
 }
 
+/// Closed internal near-duplicate clone-pruning ceiling decoupled from [`ColabFoldFilterMode`]
+/// so `max_id` (`50..=100`) remains strictly monotonic while keeping `ColabFoldFilterMode::Filtered`
+/// (`decode_budget = 2 * max_total`, `qcov`/`qsc`, 10-bucket stratification, Tier-1 front-loading,
+/// and `pair.a3m` quality guards) intact (`INV-E59-MAX-ID-MONOTONIC-5`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClonePruneCeiling {
+    /// Canonical `ColabFold` defaults: `>= 90%` (`9/10`) within-cluster/overcap + `>= 95%` (`19/20`)
+    /// bucket clone pruning (bit-identical to `ColabFoldSynthesisOptions::default()`).
+    #[default]
+    Default90Within95Bucket,
+    /// Custom strict upper bound (`p in 91..=99`): prunes strictly above `p%` on within-cluster
+    /// and overcap pruners, and strictly above `max(95, p)%` on bucket clone pruning.
+    MaxPercent(Percentage),
+    /// Bypasses all `< 100%` near-duplicate clone pruners so close orthologs survive (`max_id = 100`).
+    Disabled,
+}
+
+impl ClonePruneCeiling {
+    /// Maps a validated `max_id` (`50..=100`) to its monotonic [`ClonePruneCeiling`].
+    #[inline]
+    #[must_use]
+    pub const fn from_max_id(max_id: u8) -> Self {
+        if max_id >= 100 {
+            Self::Disabled
+        } else if max_id > 90 {
+            match Percentage::new(max_id) {
+                Some(p) => Self::MaxPercent(p),
+                None => Self::Disabled,
+            }
+        } else {
+            Self::Default90Within95Bucket
+        }
+    }
+}
+
 /// Declarative specification for multi-cluster transitive MSA synthesis.
 #[derive(Clone, Debug)]
 pub struct MultiClusterMsaQuery<'a> {
@@ -702,6 +738,7 @@ pub struct MultiClusterMsaQuery<'a> {
     pub header_format: MsaHeaderFormat,
     pub subsampling: MsaSubsamplingMode,
     pub filter_mode: ColabFoldFilterMode,
+    pub clone_prune_ceiling: ClonePruneCeiling,
     pub pass_mode: HomologSearchPassMode,
     pub external_seed_centroids: &'a [SeedCentroidEntry],
 }
@@ -721,6 +758,7 @@ impl<'a> MultiClusterMsaQuery<'a> {
             header_format: MsaHeaderFormat::Accession,
             subsampling: MsaSubsamplingMode::default(),
             filter_mode: ColabFoldFilterMode::Filtered,
+            clone_prune_ceiling: ClonePruneCeiling::default(),
             pass_mode: HomologSearchPassMode::TwoPassForced,
             external_seed_centroids: &[],
         }
@@ -1164,56 +1202,6 @@ impl SynthesizedPairedMsa {
     }
 }
 
-/// Retains up to `max_clusters` matched clusters using canonical per-column `--diff`
-/// (`MMSEQS_SEARCH_DIFF = 1_000`) coverage admission so lower-scoring standalone minor-domain
-/// clusters are preserved when a giant superfamily exceeds `max_clusters`
-/// (`INV-CF-PERCOL-DIFF-BALANCER-1`). Reduces to a zero-work no-op when
-/// `matched_clusters.len() <= max_clusters`.
-pub(crate) fn select_column_balanced_clusters(
-    query_len: usize,
-    matched_clusters: &mut Vec<TransitiveClusterHit>,
-    max_clusters: usize,
-) {
-    if matched_clusters.len() <= max_clusters {
-        return;
-    }
-    if query_len == 0 || max_clusters == 0 {
-        matched_clusters.truncate(max_clusters);
-        return;
-    }
-    let search_diff = crate::reader::search::dp_refine::MMSEQS_SEARCH_DIFF;
-    let mut col_depth = vec![0u32; query_len];
-    let mut kept = vec![false; matched_clusters.len()];
-    let mut kept_count = 0usize;
-
-    for (idx, hit) in matched_clusters.iter().enumerate() {
-        if kept_count >= max_clusters {
-            break;
-        }
-        let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
-        let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
-        if projection::span_has_column_deficit(&col_depth, s0, e0, search_diff) {
-            kept[idx] = true;
-            kept_count += 1;
-            let weight = hit.member_count.max(1);
-            for slot in &mut col_depth[s0..e0] {
-                *slot = slot.saturating_add(weight);
-            }
-        }
-    }
-    for (idx, flag) in kept.iter_mut().enumerate() {
-        if kept_count >= max_clusters {
-            break;
-        }
-        if !*flag && idx < matched_clusters.len() {
-            *flag = true;
-            kept_count += 1;
-        }
-    }
-    let mut keep_iter = kept.into_iter();
-    matched_clusters.retain(|_| keep_iter.next().unwrap_or(false));
-}
-
 pub trait VaultColabFoldExt<S: VaultStorage> {
     fn search_chain_homologous_clusters(
         &self,
@@ -1259,33 +1247,12 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             );
         }
         let max_clusters_usize = usize::from(query.max_clusters.get());
-        let host_containment_cfg = match query.pass_mode {
-            HomologSearchPassMode::SinglePassFast => {
-                crate::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT
-            }
-            HomologSearchPassMode::TwoPassAdaptive
-            | HomologSearchPassMode::TwoPassForced
-            | HomologSearchPassMode::ThreePassIterative => {
-                crate::reader::ExcisedHostContainmentConfig::COLABFOLD_DEFAULT
-            }
-        };
-        let mut matched_clusters = self.search_homologous_clusters_with_params(
-            q_res,
-            &HomologSearchParams {
-                min_pct_id: query.min_centroid_pct_id.get(),
-                min_cov: 0,
-                max_e_value: None,
-                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                scoring_mode: ScoringMode::StandardBlosum62,
-                pass_mode: query.pass_mode,
-                candidate_seqs: None,
-                external_seed_centroids: query.external_seed_centroids,
-                centroid_len_policy:
-                    crate::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
-                        host_containment_cfg,
-                    ),
-            },
-        );
+        let search_params = HomologSearchParams::msa_parity_default()
+            .with_min_pct_id(query.min_centroid_pct_id.get())
+            .with_pass_mode(query.pass_mode)
+            .with_external_seed_centroids(query.external_seed_centroids);
+        let mut matched_clusters =
+            self.search_homologous_clusters_with_params(q_res, &search_params);
         select_column_balanced_clusters(q_res.len(), &mut matched_clusters, max_clusters_usize);
         Ok(matched_clusters)
     }
@@ -1333,11 +1300,15 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             &query.filter,
         )
         .map(std::sync::Arc::new);
+        let effective_clone_prune = match query.filter_mode {
+            ColabFoldFilterMode::Filtered => query.clone_prune_ceiling,
+            ColabFoldFilterMode::NoFilter => ClonePruneCeiling::Disabled,
+        };
         let dctx = projection::ClusterDecodeContext {
             q_res,
             query_pssm: query_pssm.as_deref(),
             header_format: query.header_format,
-            prune_within_cluster_clones: query.filter_mode == ColabFoldFilterMode::Filtered,
+            clone_prune_ceiling: effective_clone_prune,
         };
         let decoded = projection::select_and_decode_stratified_members(
             self,
@@ -1356,6 +1327,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                     &decoded.cluster_bufs,
                     max_total,
                     decoded.within_cluster_prune,
+                    effective_clone_prune,
                 );
                 crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
             }

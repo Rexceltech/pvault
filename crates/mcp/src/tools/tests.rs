@@ -47,6 +47,7 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "target",
             "mode",
             "max_sequences",
+            "max_id",
             "where",
             "output_path",
         ],
@@ -3865,5 +3866,140 @@ fn test_measure_3d_geometry_staged_structure_handles() -> anyhow::Result<()> {
         bad_chain_msg.contains("Chain 'Z' not found") && bad_chain_msg.contains("A, B"),
         "expected available chain listing, got: {bad_chain_msg}"
     );
+    Ok(())
+}
+
+fn build_e59_multi_cluster_mcp_fixture() -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    &'static str,
+)> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let q_seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamAlpha\n",
+            "#=GF AC PF91001.1\n",
+            "ALPHA_0/1-60 {q0}\n",
+            "ALPHA_1/1-60 {q0_c1}\n",
+            "ALPHA_2/1-60 {q0_c2}\n",
+            "//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamBeta\n",
+            "#=GF AC PF91002.1\n",
+            "BETA_0/1-60  {q1}\n",
+            "BETA_1/1-60  {q1_c1}\n",
+            "//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID FamUnrelated\n",
+            "#=GF AC PF91003.1\n",
+            "UNREL_0/1-60 {unrel}\n",
+            "//\n"
+        ),
+        q0 = q_seq,
+        q0_c1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVR",
+        q0_c2 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKIR",
+        q1 = "MKTAYIAKQRQISFVKSHFSKQLEERLGLIEVQAPILSKVGDGTQDNLSGAEKAVQVKIK",
+        q1_c1 = "MKTAYIAKQRQISFVKSHFSKQLEERLGLIEVQAPILSKVGDGTQDNLSGAEKAVQVKIR",
+        unrel = "WWWWWWWWWWCCCCCCCCCCPPPPPPPPPPGGGGGGGGGGDDDDDDDDDDHHHHHHHHHH",
+    );
+    let path = tmp.path().join("e59_mcp_e2e.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+    Ok((tmp, crate::McpServer::with_shared(reader), q_seq))
+}
+
+#[test]
+fn test_e59_mcp_end_to_end_multi_cluster_handle_continuity_and_max_id() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp, q_seq) = build_e59_multi_cluster_mcp_fixture()?;
+
+    // 1. Homolog search mints a multi-cluster handle with query provenance.
+    let search_res = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "query": q_seq,
+            "mode": "homolog_align",
+            "min_pct_id": 20,
+            "min_cov": 20,
+            "limit": 10
+        }),
+    )?;
+    let h_search = search_res["handle_id"]
+        .as_str()
+        .expect("handle_id")
+        .to_owned();
+    assert!(search_res["matched_cluster_count"].as_u64().unwrap_or(0) >= 2);
+
+    // 2a. Narrowing/non-eliminating AND query preserves query provenance.
+    let q_and = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {h_search} AND len >= 50 LIMIT 5") }),
+    )?;
+    let h_and = q_and["handle_id"].as_str().expect("h_and").to_owned();
+
+    // 2b. OR query drops query provenance -> inspect_cluster on multi-cluster handle fails closed.
+    let q_or = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {h_search} OR len >= 50 LIMIT 5") }),
+    )?;
+    let h_or = q_or["handle_id"].as_str().expect("h_or").to_owned();
+    let or_err = mcp
+        .call_tool("pvault_inspect_cluster", &json!({ "target": h_or }))
+        .expect_err("multi-cluster OR handle without provenance must fail closed");
+    assert!(or_err.to_string().contains("spans 3 clusters"));
+
+    // 3. Cross-cluster inspect_cluster with slice_subclade=true uses query frame + LgGamma4Ml
+    //    and mints a subclade handle preserving query provenance.
+    let inspect_res = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": h_and, "slice_subclade": true }),
+    )?;
+    assert_eq!(
+        inspect_res["alignment_basis"].as_str(),
+        Some("query_anchored_cross_cluster_a3m")
+    );
+    assert!(inspect_res["saturated_pair_fraction"].is_number());
+    assert!(inspect_res["cluster_count"].as_u64().unwrap_or(0) >= 2);
+    assert!(inspect_res["conserved_columns_frame_accession"].is_string());
+    let h_subclade = inspect_res["handle_id"]
+        .as_str()
+        .expect("subclade handle_id")
+        .to_owned();
+
+    // 4. Materialize MSA on the subclade handle with max_id=100 vs max_id=90 + fail-closed bounds.
+    let msa_100 = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "target": h_subclade, "max_sequences": 32, "max_id": 100 }),
+    )?;
+    let msa_90 = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "target": h_subclade, "max_sequences": 32, "max_id": 90 }),
+    )?;
+    assert!(
+        msa_100["sequences_written"].as_u64().unwrap_or(0)
+            > msa_90["sequences_written"].as_u64().unwrap_or(0)
+    );
+    for bad_max_id in [49u64, 101u64] {
+        assert!(
+            mcp.call_tool(
+                "pvault_materialize_msa",
+                &json!({ "target": h_subclade, "max_id": bad_max_id }),
+            )
+            .is_err()
+        );
+    }
     Ok(())
 }

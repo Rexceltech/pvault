@@ -4,7 +4,11 @@
 //!   `String` keys in the FIFO eviction ring and lookup table.
 //! - Retains at most `MAX_ACTIVE_HANDLES = 256` active handles, evicting the oldest handle in $O(1)$ time.
 
-use pvault_core::types::{ByteBudget, ItemCountCeiling};
+use pvault_core::types::{
+    ByteBudget, CentroidColSpan1, ClusterId, ConstructSpan1, DeltaOp, ItemCountCeiling, Residue,
+    SeqId, SequenceDelta,
+};
+use pvault_query::reader::TransitiveClusterHit;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::config::PvaultResourceConfig;
 use pvault_storage::reader::VaultReader;
@@ -21,6 +25,15 @@ pub const MAX_ACTIVE_HANDLES: usize = 256;
 
 /// Default cumulative byte budget for `ResultSetStore` (`64 MiB`).
 pub const MAX_TOTAL_HANDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum query sequence length retained in [`HandleQueryProvenance`] (`4,096` residues).
+pub const MAX_HANDLE_PROVENANCE_QUERY_LEN: usize = 4_096;
+
+/// Maximum column-balanced clusters cached in [`HandleQueryProvenance`] (`256`).
+pub const MAX_HANDLE_PROVENANCE_CLUSTERS: usize = 256;
+
+/// Hard cumulative byte ceiling per [`HandleQueryProvenance`] (`256 KiB`).
+pub const MAX_HANDLE_PROVENANCE_BYTES: u64 = 256 * 1024;
 
 /// Default maximum active Construct Audit drill-down handles (`@a_xxxx`) per `stdio` session.
 pub const MAX_ACTIVE_AUDIT_HANDLES: usize = 64;
@@ -881,6 +894,187 @@ pub enum HandleUniverseScope {
 
 const _: () = assert!(core::mem::size_of::<Option<HandleUniverseScope>>() == 1);
 
+/// Compact per-cluster query alignment metadata retained on a [`ResultSetEntry`] for
+/// cross-cluster projection (omits redundant heap `cigar: String`; `INV-E59-HANDLE-PROVENANCE-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandleClusterHitSummary {
+    pub cluster_id: ClusterId,
+    pub centroid_seq_id: SeqId,
+    pub alignment_score: i32,
+    pub bit_score: f32,
+    pub e_value: f64,
+    pub pct_id_to_query: u8,
+    pub pct_id_aligned: u8,
+    pub core_pct_id: u8,
+    pub cov_query: u8,
+    pub cov_target: u8,
+    pub query_span: ConstructSpan1,
+    pub centroid_span: CentroidColSpan1,
+    pub centroid_len: u16,
+    pub member_count: u32,
+    pub aln_len: u32,
+    pub matches_1d: u16,
+    pub mismatches_1d: u16,
+    pub gap_opens: u16,
+    pub query_to_centroid: SequenceDelta,
+}
+
+impl HandleClusterHitSummary {
+    #[must_use]
+    pub fn from_transitive_hit(hit: &TransitiveClusterHit) -> Self {
+        Self {
+            cluster_id: hit.cluster_id,
+            centroid_seq_id: hit.centroid_seq_id,
+            alignment_score: hit.alignment_score,
+            bit_score: hit.bit_score,
+            e_value: hit.e_value,
+            pct_id_to_query: hit.pct_id_to_query,
+            pct_id_aligned: hit.pct_id_aligned,
+            core_pct_id: hit.core_pct_id,
+            cov_query: hit.cov_query,
+            cov_target: hit.cov_target,
+            query_span: hit.query_span,
+            centroid_span: hit.centroid_span,
+            centroid_len: hit.centroid_len,
+            member_count: hit.member_count,
+            aln_len: hit.aln_len,
+            matches_1d: hit.matches_1d,
+            mismatches_1d: hit.mismatches_1d,
+            gap_opens: hit.gap_opens,
+            query_to_centroid: hit.query_to_centroid.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn to_transitive_hit(&self) -> TransitiveClusterHit {
+        TransitiveClusterHit {
+            cluster_id: self.cluster_id,
+            centroid_seq_id: self.centroid_seq_id,
+            alignment_score: self.alignment_score,
+            bit_score: self.bit_score,
+            e_value: self.e_value,
+            pct_id_to_query: self.pct_id_to_query,
+            pct_id_aligned: self.pct_id_aligned,
+            core_pct_id: self.core_pct_id,
+            cov_query: self.cov_query,
+            cov_target: self.cov_target,
+            query_span: self.query_span,
+            centroid_span: self.centroid_span,
+            centroid_len: self.centroid_len,
+            member_count: self.member_count,
+            aln_len: self.aln_len,
+            matches_1d: self.matches_1d,
+            mismatches_1d: self.mismatches_1d,
+            gap_opens: self.gap_opens,
+            cigar: String::new(),
+            query_to_centroid: self.query_to_centroid.clone(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        let base = core::mem::size_of::<Self>() as u64;
+        let ops_bytes = self
+            .query_to_centroid
+            .ops
+            .len()
+            .saturating_mul(core::mem::size_of::<DeltaOp>()) as u64;
+        let payload_bytes: u64 = self
+            .query_to_centroid
+            .ops
+            .iter()
+            .map(|op| match op {
+                DeltaOp::Substitute { ranks } => ranks.len() as u64,
+                DeltaOp::Insert { residues } => residues.len() as u64,
+                DeltaOp::Match { .. } | DeltaOp::Delete { .. } => 0,
+            })
+            .sum();
+        base.saturating_add(ops_bytes).saturating_add(payload_bytes)
+    }
+}
+
+/// Bounded originating-query provenance carried across `pvault_search_homologs` ->
+/// `pvault_query` -> `pvault_inspect_cluster` -> `pvault_materialize_msa`
+/// (`INV-E59-HANDLE-PROVENANCE-3`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandleQueryProvenance {
+    pub query_residues: Arc<[Residue]>,
+    pub query_accession: Option<Arc<str>>,
+    pub matched_clusters: Arc<[HandleClusterHitSummary]>,
+}
+
+impl HandleQueryProvenance {
+    /// Constructs a bounded [`HandleQueryProvenance`], returning `None` if `query_residues` is
+    /// empty or exceeds [`MAX_HANDLE_PROVENANCE_QUERY_LEN`], and capping cached cluster alignments
+    /// to [`MAX_HANDLE_PROVENANCE_CLUSTERS`] and [`MAX_HANDLE_PROVENANCE_BYTES`].
+    #[must_use]
+    pub fn try_new(
+        query_residues: Vec<Residue>,
+        query_accession: Option<&str>,
+        hits: &[TransitiveClusterHit],
+    ) -> Option<Self> {
+        if query_residues.is_empty() || query_residues.len() > MAX_HANDLE_PROVENANCE_QUERY_LEN {
+            return None;
+        }
+        let acc_arc = query_accession
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Arc::<str>::from);
+        let mut budget_used = 64u64
+            .saturating_add(query_residues.len() as u64)
+            .saturating_add(acc_arc.as_deref().map_or(0, |s| s.len() as u64));
+        if budget_used > MAX_HANDLE_PROVENANCE_BYTES {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(hits.len().min(MAX_HANDLE_PROVENANCE_CLUSTERS));
+        for hit in hits.iter().take(MAX_HANDLE_PROVENANCE_CLUSTERS) {
+            let summary = HandleClusterHitSummary::from_transitive_hit(hit);
+            let h_bytes = summary.estimated_bytes();
+            if budget_used.saturating_add(h_bytes) > MAX_HANDLE_PROVENANCE_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(h_bytes);
+            kept.push(summary);
+        }
+        Some(Self {
+            query_residues: Arc::from(query_residues),
+            query_accession: acc_arc,
+            matched_clusters: Arc::from(kept),
+        })
+    }
+
+    #[must_use]
+    pub fn to_transitive_hits(&self) -> Vec<TransitiveClusterHit> {
+        self.matched_clusters
+            .iter()
+            .map(HandleClusterHitSummary::to_transitive_hit)
+            .collect()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn query_label(&self) -> &str {
+        self.query_accession.as_deref().unwrap_or("query")
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        let mut bytes = 64u64
+            .saturating_add(self.query_residues.len() as u64)
+            .saturating_add(
+                self.query_accession
+                    .as_deref()
+                    .map_or(0, |s| s.len() as u64),
+            );
+        for hit in self.matched_clusters.iter() {
+            bytes = bytes.saturating_add(hit.estimated_bytes());
+        }
+        bytes
+    }
+}
+
 /// In-memory handle representing a filtered set of sequences and their parent clusters.
 #[derive(Clone, Debug)]
 pub struct ResultSetEntry {
@@ -890,10 +1084,11 @@ pub struct ResultSetEntry {
     pub universe_scope: HandleUniverseScope,
     pub seq_bitmap: RoaringBitmap,
     pub cluster_bitmap: RoaringBitmap,
+    pub query_provenance: Option<Arc<HandleQueryProvenance>>,
 }
 
 impl ResultSetEntry {
-    /// Estimates the in-memory byte footprint of this handle's `RoaringBitmaps` and metadata.
+    /// Estimates the in-memory byte footprint of this handle's `RoaringBitmaps`, provenance, and metadata.
     #[inline]
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
@@ -901,6 +1096,11 @@ impl ResultSetEntry {
             .saturating_add(self.vault_name.len() as u64)
             .saturating_add(self.seq_bitmap.serialized_size() as u64)
             .saturating_add(self.cluster_bitmap.serialized_size() as u64)
+            .saturating_add(
+                self.query_provenance
+                    .as_deref()
+                    .map_or(0, HandleQueryProvenance::estimated_bytes),
+            )
     }
 }
 
@@ -1011,6 +1211,7 @@ impl ResultSetStore {
             universe_scope,
             seq_bitmap,
             cluster_bitmap,
+            query_provenance: None,
         };
         self.insert_entry_evicting(entry.clone());
         entry
@@ -1028,14 +1229,40 @@ impl ResultSetStore {
         universe_scope: HandleUniverseScope,
         seq_bitmap: RoaringBitmap,
     ) -> Option<ResultSetEntry> {
+        self.insert_from_sequences_for_vault_with_policy_and_provenance(
+            policy,
+            vault_name,
+            reader,
+            universe_scope,
+            seq_bitmap,
+            None,
+        )
+    }
+
+    /// Allocates and stores a bounded `ResultSetEntry` with optional originating-query provenance,
+    /// accounting for provenance bytes strictly before minting or FIFO eviction
+    /// (`INV-E59-HANDLE-PROVENANCE-3`).
+    pub fn insert_from_sequences_for_vault_with_policy_and_provenance<S: VaultStorage>(
+        &mut self,
+        policy: AuditHandlePolicy,
+        vault_name: &str,
+        reader: &VaultReader<S>,
+        universe_scope: HandleUniverseScope,
+        seq_bitmap: RoaringBitmap,
+        query_provenance: Option<Arc<HandleQueryProvenance>>,
+    ) -> Option<ResultSetEntry> {
         if !policy.permits_handles() {
             return None;
         }
         let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
+        let prov_bytes = query_provenance
+            .as_deref()
+            .map_or(0, HandleQueryProvenance::estimated_bytes);
         let entry_bytes = 64u64
             .saturating_add(vault_name.len() as u64)
             .saturating_add(seq_bitmap.serialized_size() as u64)
-            .saturating_add(cluster_bitmap.serialized_size() as u64);
+            .saturating_add(cluster_bitmap.serialized_size() as u64)
+            .saturating_add(prov_bytes);
         if entry_bytes > self.max_bytes.as_u64() {
             return None;
         }
@@ -1067,6 +1294,7 @@ impl ResultSetStore {
             universe_scope,
             seq_bitmap,
             cluster_bitmap,
+            query_provenance,
         };
         self.insert_entry_evicting(entry.clone());
         Some(entry)
@@ -1251,5 +1479,52 @@ mod stdio_cap_tests {
                 .is_some(),
             "recently accessed handle must survive 65th-handle LRU eviction"
         );
+    }
+
+    #[test]
+    fn test_e59_handle_query_provenance_bounds_and_byte_accounting() {
+        use pvault_core::types::Residue;
+
+        // 1. Oversized query (> 4,096 aa) and empty query return None
+        assert!(HandleQueryProvenance::try_new(Vec::new(), None, &[]).is_none());
+        let giant = vec![Residue::A; MAX_HANDLE_PROVENANCE_QUERY_LEN + 1];
+        assert!(HandleQueryProvenance::try_new(giant, Some("GIANT"), &[]).is_none());
+
+        // 2. Valid provenance is byte-accounted in ResultSetStore
+        let prov = HandleQueryProvenance::try_new(vec![Residue::A; 128], Some("P12345"), &[])
+            .expect("valid provenance");
+        assert!(prov.estimated_bytes() <= MAX_HANDLE_PROVENANCE_BYTES);
+        let mut store_plain = ResultSetStore::new();
+        let mut store_prov = ResultSetStore::new();
+        let mut bm = RoaringBitmap::new();
+        bm.insert(0);
+        bm.insert(1);
+        let mut cbm = RoaringBitmap::new();
+        cbm.insert(0);
+        let h_id = ResultSetHandleId::Sequential(NonZeroU64::MIN);
+        store_plain.insert_entry_evicting(ResultSetEntry {
+            handle_id: h_id,
+            vault_name: "default".to_owned(),
+            vault_ptr: 0x1234,
+            universe_scope: HandleUniverseScope::Unmasked,
+            seq_bitmap: bm.clone(),
+            cluster_bitmap: cbm.clone(),
+            query_provenance: None,
+        });
+        store_prov.insert_entry_evicting(ResultSetEntry {
+            handle_id: h_id,
+            vault_name: "default".to_owned(),
+            vault_ptr: 0x1234,
+            universe_scope: HandleUniverseScope::Unmasked,
+            seq_bitmap: bm,
+            cluster_bitmap: cbm,
+            query_provenance: Some(Arc::new(prov)),
+        });
+        assert!(
+            store_prov.total_bytes() > store_plain.total_bytes(),
+            "ResultSetStore must account for HandleQueryProvenance heap bytes"
+        );
+        let entry = store_prov.handles.get(&h_id).expect("entry");
+        assert!(entry.query_provenance.is_some());
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod colabfold;
+pub mod cross_cluster;
 pub mod discovery;
 pub mod dto;
 pub mod filter;
@@ -37,7 +38,13 @@ pub use catalog::{
     VaultTargetQuery, parse_audit_request_selector,
 };
 pub use colabfold::{
-    ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions, TemplateSeedPolicy,
+    ClonePruneCeiling, ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions,
+    TemplateSeedPolicy,
+};
+pub use cross_cluster::{
+    AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
+    CrossClusterMsaOptions, CrossClusterMsaOutcome, CrossClusterQueryContext,
+    MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES, MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS,
 };
 pub use discovery::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,

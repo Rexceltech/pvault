@@ -1,11 +1,20 @@
 //! Cluster Inspection, Phylogenetic Subclade Slicing, and 3D Backbone Geometry MCP Tools (`pvault_mcp::tools::structure_3d`).
 
 use crate::McpServer;
+use crate::handle_store::{HandleQueryProvenance, ResultSetHandleId};
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams, deserialize_mcp_params};
-use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
-use pvault_query::service::{Geometry3dQuery, Measure3dGeometryReportWireDto, ResidueContactQuery};
+use pvault_core::types::ClusterId;
+use pvault_query::reader::{
+    ClusterSelector, EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlignmentBasis,
+    TreeBuildQuery, TreeNodeId, TreeNodeKind, VaultTreeExt,
+};
+use pvault_query::service::{
+    CrossClusterInspectOptions, CrossClusterQueryContext, Geometry3dQuery,
+    Measure3dGeometryReportWireDto, ResidueContactQuery,
+};
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 struct SubcladeExportArtifacts {
     artifact_uri: Option<String>,
@@ -17,13 +26,57 @@ struct SubcladeExportArtifacts {
 impl<S: VaultStorage> McpServer<S> {
     /// Tool 4: `pvault_inspect_cluster`
     /// Uses `VaultService::inspect_cluster_filtered` backed by $O(1)$ per-`DeltaOp::Match` difference-array
-    /// column profiles, and optionally slices a phylogenetic subclade (`slice_subclade`, `node_id`,
-    /// `sdp_rules`) using locked opinionated defaults (`algorithm=nj`, `asr_model=lg`, `max_leaves=32`)
-    /// to mint a subclade `@h_xxxx` handle and reconstruct the ancestral sequence.
+    /// column profiles for single clusters, or query-anchored cross-cluster projection (`LgGamma4Ml`
+    /// `BioNJ` + LG+Γ4 ASR) for provenance-backed `@h_xxxx` handles (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
     pub(crate) fn tool_inspect_cluster(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: InspectClusterParams = deserialize_mcp_params("pvault_inspect_cluster", args)?;
         let (cluster_id_opt, family_name_opt) = params.resolve_target()?;
         let phy_opt = params.resolve_phylogeny_spec()?;
+
+        // Closed handle-dispatch precedence (`INV-E59-CROSS-CLUSTER-BOUNDS-4`):
+        if let Some(target_str) = family_name_opt
+            && ResultSetHandleId::looks_like_handle_token(target_str)
+        {
+            let resolved = self.resolve_handle_target_for_vault(
+                params.vault.as_deref(),
+                target_str,
+                params.where_clause.as_deref(),
+            )?;
+            if let Some(prov) = resolved.query_provenance {
+                return self.inspect_query_anchored_handle(
+                    &resolved.svc,
+                    &resolved.vault_name,
+                    &resolved.effective_seq_bitmap,
+                    &prov,
+                    phy_opt.as_ref(),
+                    params.output_path.as_deref(),
+                );
+            }
+            if resolved.effective_cluster_bitmap.len() > 1 {
+                return Err(Self::format_multi_cluster_no_provenance_error(
+                    resolved.svc.reader(),
+                    target_str,
+                    "pvault_inspect_cluster",
+                    &resolved.effective_seq_bitmap,
+                    &resolved.effective_cluster_bitmap,
+                ));
+            }
+            let raw_cid = resolved
+                .effective_cluster_bitmap
+                .iter()
+                .next()
+                .and_then(ClusterId::new)
+                .ok_or_else(|| anyhow::anyhow!("Handle {target_str} has no valid cluster_id"))?;
+            return self.inspect_single_cluster_with_bitmap(
+                &resolved.svc,
+                &resolved.vault_name,
+                raw_cid,
+                Some(resolved.effective_seq_bitmap),
+                phy_opt.as_ref(),
+                params.output_path.as_deref(),
+            );
+        }
+
         let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
             params.vault.as_deref(),
             cluster_id_opt,
@@ -31,31 +84,147 @@ impl<S: VaultStorage> McpServer<S> {
             None,
             params.where_clause.as_deref(),
         )?;
-        let concrete_vault_opt = Some(concrete_vname.as_str());
-        let selector = ClusterSelector::ById(cluster_id);
         let where_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
             &svc,
-            concrete_vault_opt,
+            Some(concrete_vname.as_str()),
         )?;
+        self.inspect_single_cluster_with_bitmap(
+            &svc,
+            &concrete_vname,
+            cluster_id,
+            where_bm,
+            phy_opt.as_ref(),
+            params.output_path.as_deref(),
+        )
+    }
 
+    fn inspect_single_cluster_with_bitmap(
+        &mut self,
+        svc: &pvault_query::service::VaultService<S>,
+        concrete_vname: &str,
+        cluster_id: ClusterId,
+        where_bm: Option<roaring::RoaringBitmap>,
+        phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+        output_path: Option<&str>,
+    ) -> anyhow::Result<Value> {
         if let Some(phy) = phy_opt {
             return self.inspect_cluster_subclade_slice(
-                &svc,
-                &concrete_vname,
+                svc,
+                concrete_vname,
                 cluster_id,
                 where_bm,
-                &phy,
-                params.output_path.as_deref(),
+                phy,
+                output_path,
             );
         }
 
-        let mut dto = svc.inspect_cluster_filtered(selector, 5, where_bm.as_ref())?;
+        let mut dto =
+            svc.inspect_cluster_filtered(ClusterSelector::ById(cluster_id), 5, where_bm.as_ref())?;
         dto.top_tax_ids.truncate(5);
         Self::trim_inspect_spatial_conservation(&mut dto, 3);
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
+        }
+        Ok(val)
+    }
+
+    fn inspect_query_anchored_handle(
+        &mut self,
+        svc: &pvault_query::service::VaultService<S>,
+        concrete_vname: &str,
+        effective_seq_bm: &roaring::RoaringBitmap,
+        prov: &Arc<HandleQueryProvenance>,
+        phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+        output_path: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let cached_hits = prov.to_transitive_hits();
+        let ctx = CrossClusterQueryContext {
+            query_residues: &prov.query_residues,
+            query_label: prov.query_label(),
+            matched_clusters: &cached_hits,
+            candidate_seqs: Some(effective_seq_bm),
+        };
+        let opts = match phy_opt {
+            Some(phy) => CrossClusterInspectOptions {
+                top_k_cols: 3,
+                algorithm: phy.algorithm,
+                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                max_leaves: phy.max_leaves,
+                min_col_occupancy: pvault_query::reader::ColumnOccupancyThreshold::default(),
+                sdp_constraints: &phy.sdp_constraints,
+                node_id: phy.node_id,
+                asr_model: Some(phy.asr_model),
+                slice_subclade: true,
+            },
+            None => CrossClusterInspectOptions {
+                top_k_cols: 5,
+                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                ..CrossClusterInspectOptions::default()
+            },
+        };
+        let mut outcome = svc.inspect_cross_cluster_query(&ctx, &opts)?;
+        let limit_tax = if phy_opt.is_some() { 3 } else { 5 };
+        outcome.dto.top_tax_ids.truncate(limit_tax);
+        if phy_opt.is_some() {
+            outcome.dto.most_conserved_columns.truncate(3);
+        }
+
+        let mut val = serde_json::to_value(&outcome.dto)?;
+        let Some(obj) = val.as_object_mut() else {
+            return Ok(val);
+        };
+        obj.insert("vault".to_owned(), json!(concrete_vname));
+        obj.insert(
+            "alignment_basis".to_owned(),
+            json!(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m.as_str()),
+        );
+        obj.insert("metric".to_owned(), json!(outcome.tree.metric.as_str()));
+        obj.insert(
+            "sampled_leaf_count".to_owned(),
+            json!(outcome.tree.sampled_leaf_count),
+        );
+        if let Some(sat) = outcome.tree.saturated_pair_fraction {
+            obj.insert("saturated_pair_fraction".to_owned(), json!(sat));
+        }
+
+        if let (Some(phy), Some(clade_bm), Some(asr)) = (phy_opt, outcome.clade_bitmap, outcome.asr)
+        {
+            let minted = self.store_handle_for_service_outcome_with_provenance(
+                svc,
+                Some(concrete_vname),
+                clade_bm.clone(),
+                Some(Arc::clone(prov)),
+            );
+            let (handle_id, subclade_seq_count) = match minted {
+                crate::HandleMintOutcome::Minted(e) => (Some(e.handle_id), e.seq_bitmap.len()),
+                crate::HandleMintOutcome::Omitted(_) => (None, clade_bm.len()),
+            };
+            let exported = self.materialize_subclade_export_artifact(
+                concrete_vname,
+                outcome.dto.cluster_id,
+                handle_id,
+                &outcome.tree,
+                &asr,
+                output_path,
+            )?;
+            stamp_subclade_fields(
+                obj,
+                &SubcladeResponseFields {
+                    handle_id,
+                    algorithm: phy.algorithm.as_str(),
+                    metric: outcome.tree.metric.as_str(),
+                    alignment_basis: outcome.tree.alignment_basis.as_str(),
+                    saturated_pair_fraction: outcome.tree.saturated_pair_fraction,
+                    sampled_leaf_count: outcome.tree.sampled_leaf_count,
+                    target_node: outcome.target_node,
+                    subclade_seq_count,
+                    newick: &outcome.tree.newick,
+                    asr: &asr,
+                    exported,
+                },
+            );
         }
         Ok(val)
     }
@@ -90,20 +259,6 @@ impl<S: VaultStorage> McpServer<S> {
             .clade_bitmap(target_node)
             .ok_or_else(|| anyhow::anyhow!("Invalid phylogenetic TreeNodeId"))?;
         let asr = tree.reconstruct_ancestral_node(target_node, phy.asr_model)?;
-        let seq_len = asr.ancestral_fasta_sequence.len();
-        let seq_truncated = seq_len > 160;
-        let seq_preview = if seq_truncated {
-            format!("{}...", &asr.ancestral_fasta_sequence[..160])
-        } else {
-            asr.ancestral_fasta_sequence.clone()
-        };
-        let newick_bytes = tree.newick.len();
-        let newick_truncated = newick_bytes > 240;
-        let newick_preview = if newick_truncated {
-            format!("{}...", &tree.newick[..240])
-        } else {
-            tree.newick.clone()
-        };
         let entry = self.store_handle_for_service(svc, Some(concrete_vname), clade_bm.clone());
         let handle_id = entry.as_ref().map(|e| e.handle_id);
         let subclade_seq_count = entry
@@ -114,7 +269,7 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vname,
             cluster_id.get(),
             handle_id,
-            (&tree.newick, tree.sampled_leaf_count),
+            &tree,
             &asr,
             output_path,
         )?;
@@ -123,47 +278,27 @@ impl<S: VaultStorage> McpServer<S> {
             svc.inspect_cluster_filtered(ClusterSelector::ById(cluster_id), 3, Some(&clade_bm))?;
         dto.top_tax_ids.truncate(3);
         dto.most_conserved_columns.truncate(3);
+        dto.saturated_pair_fraction = tree.saturated_pair_fraction;
         Self::trim_inspect_spatial_conservation(&mut dto, 1);
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
-            if let Some(hid) = handle_id {
-                obj.insert("handle_id".to_owned(), json!(hid));
-            }
-            obj.insert("algorithm".to_owned(), json!(phy.algorithm.as_str()));
-            obj.insert(
-                "sampled_leaf_count".to_owned(),
-                json!(tree.sampled_leaf_count),
+            stamp_subclade_fields(
+                obj,
+                &SubcladeResponseFields {
+                    handle_id,
+                    algorithm: phy.algorithm.as_str(),
+                    metric: tree.metric.as_str(),
+                    alignment_basis: tree.alignment_basis.as_str(),
+                    saturated_pair_fraction: tree.saturated_pair_fraction,
+                    sampled_leaf_count: tree.sampled_leaf_count,
+                    target_node,
+                    subclade_seq_count,
+                    newick: &tree.newick,
+                    asr: &asr,
+                    exported,
+                },
             );
-            obj.insert("node_id".to_owned(), json!(target_node.get()));
-            obj.insert("subclade_seq_count".to_owned(), json!(subclade_seq_count));
-            obj.insert("newick_preview".to_owned(), json!(newick_preview));
-            obj.insert("newick_truncated".to_owned(), json!(newick_truncated));
-            obj.insert("newick_bytes".to_owned(), json!(newick_bytes));
-            obj.insert(
-                "ancestral_reconstruction".to_owned(),
-                json!({
-                    "node_id": asr.node_id.get(),
-                    "model": asr.model.as_str(),
-                    "mean_posterior_prob": asr.mean_posterior_prob,
-                    "ambiguous_column_count": asr.ambiguous_column_count,
-                    "ancestral_sequence_preview": seq_preview,
-                    "ancestral_sequence_truncated": seq_truncated,
-                    "ancestral_sequence_len": seq_len,
-                }),
-            );
-            if let Some(uri) = exported.artifact_uri {
-                obj.insert("artifact_uri".to_owned(), json!(uri));
-            }
-            if let Some(p) = exported.output_path {
-                obj.insert("output_path".to_owned(), json!(p));
-            }
-            if let Some(url) = exported.download_url {
-                obj.insert("download_url".to_owned(), json!(url));
-            }
-            if let Some(n) = exported.exported_bytes {
-                obj.insert("exported_bytes".to_owned(), json!(n));
-            }
         }
         Ok(val)
     }
@@ -172,19 +307,13 @@ impl<S: VaultStorage> McpServer<S> {
         &mut self,
         concrete_vname: &str,
         cluster_id: u32,
-        handle_id: Option<crate::handle_store::ResultSetHandleId>,
-        tree_meta: (&str, u16),
+        handle_id: Option<ResultSetHandleId>,
+        tree: &PhylogeneticTree,
         asr: &pvault_query::reader::AncestralNodeReconstruction,
         output_path: Option<&str>,
     ) -> anyhow::Result<SubcladeExportArtifacts> {
-        let bundle_json_bytes = build_subclade_export_bytes(
-            None,
-            concrete_vname,
-            cluster_id,
-            handle_id,
-            tree_meta,
-            asr,
-        )?;
+        let bundle_json_bytes =
+            build_subclade_export_bytes(None, concrete_vname, cluster_id, handle_id, tree, asr)?;
         let artifact_uri = self.register_text_artifact(
             "subclade_bundle",
             "application/json",
@@ -200,7 +329,7 @@ impl<S: VaultStorage> McpServer<S> {
                     concrete_vname,
                     cluster_id,
                     handle_id,
-                    tree_meta,
+                    tree,
                     asr,
                 )?
             };
@@ -338,14 +467,87 @@ fn measure_3d_geometry_by_accession<S: VaultStorage>(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")))
 }
 
+struct SubcladeResponseFields<'a> {
+    handle_id: Option<ResultSetHandleId>,
+    algorithm: &'a str,
+    metric: &'a str,
+    alignment_basis: &'a str,
+    saturated_pair_fraction: Option<f32>,
+    sampled_leaf_count: u16,
+    target_node: TreeNodeId,
+    subclade_seq_count: u64,
+    newick: &'a str,
+    asr: &'a pvault_query::reader::AncestralNodeReconstruction,
+    exported: SubcladeExportArtifacts,
+}
+
+fn stamp_subclade_fields(obj: &mut serde_json::Map<String, Value>, f: &SubcladeResponseFields<'_>) {
+    let seq_len = f.asr.ancestral_fasta_sequence.len();
+    let seq_truncated = seq_len > 160;
+    let seq_preview = if seq_truncated {
+        format!("{}...", &f.asr.ancestral_fasta_sequence[..160])
+    } else {
+        f.asr.ancestral_fasta_sequence.clone()
+    };
+    let newick_bytes = f.newick.len();
+    let newick_truncated = newick_bytes > 240;
+    let newick_preview = if newick_truncated {
+        format!("{}...", &f.newick[..240])
+    } else {
+        f.newick.to_owned()
+    };
+
+    if let Some(hid) = f.handle_id {
+        obj.insert("handle_id".to_owned(), json!(hid));
+    }
+    obj.insert("algorithm".to_owned(), json!(f.algorithm));
+    obj.insert("metric".to_owned(), json!(f.metric));
+    obj.insert("alignment_basis".to_owned(), json!(f.alignment_basis));
+    if let Some(sat) = f.saturated_pair_fraction {
+        obj.insert("saturated_pair_fraction".to_owned(), json!(sat));
+    }
+    obj.insert("sampled_leaf_count".to_owned(), json!(f.sampled_leaf_count));
+    obj.insert("node_id".to_owned(), json!(f.target_node.get()));
+    obj.insert("subclade_seq_count".to_owned(), json!(f.subclade_seq_count));
+    obj.insert("newick_preview".to_owned(), json!(newick_preview));
+    obj.insert("newick_truncated".to_owned(), json!(newick_truncated));
+    obj.insert("newick_bytes".to_owned(), json!(newick_bytes));
+    obj.insert(
+        "ancestral_reconstruction".to_owned(),
+        json!({
+            "node_id": f.asr.node_id.get(),
+            "model": f.asr.model.as_str(),
+            "mean_posterior_prob": f.asr.mean_posterior_prob,
+            "ambiguous_column_count": f.asr.ambiguous_column_count,
+            "ancestral_sequence_preview": seq_preview,
+            "ancestral_sequence_truncated": seq_truncated,
+            "ancestral_sequence_len": seq_len,
+        }),
+    );
+    if let Some(ref uri) = f.exported.artifact_uri {
+        obj.insert("artifact_uri".to_owned(), json!(uri));
+    }
+    if let Some(ref p) = f.exported.output_path {
+        obj.insert("output_path".to_owned(), json!(p));
+    }
+    if let Some(ref url) = f.exported.download_url {
+        obj.insert("download_url".to_owned(), json!(url));
+    }
+    if let Some(n) = f.exported.exported_bytes {
+        obj.insert("exported_bytes".to_owned(), json!(n));
+    }
+}
+
 fn build_subclade_export_bytes(
     output_path: Option<&str>,
     vault: &str,
     cluster_id: u32,
-    handle_id: Option<crate::handle_store::ResultSetHandleId>,
-    (newick, sampled_leaf_count): (&str, u16),
+    handle_id: Option<ResultSetHandleId>,
+    tree: &PhylogeneticTree,
     asr: &pvault_query::reader::AncestralNodeReconstruction,
 ) -> anyhow::Result<Vec<u8>> {
+    let newick = tree.newick.as_str();
+    let sampled_leaf_count = tree.sampled_leaf_count;
     let lower_ext = output_path
         .and_then(|p| std::path::Path::new(p).extension())
         .and_then(std::ffi::OsStr::to_str)
@@ -368,12 +570,40 @@ fn build_subclade_export_bytes(
                 asr.mean_posterior_prob,
                 asr.ancestral_fasta_sequence
             );
-            let bundle = json!({
+            let leaves: Vec<Value> = tree
+                .nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    TreeNodeKind::Leaf(m) => {
+                        let mut leaf = json!({
+                            "node_id": n.node_id.get(),
+                            "accession": m.accession,
+                            "taxon_label": m.taxon_label,
+                            "pct_id_to_centroid": m.pct_id_to_centroid.get(),
+                            "represented_seq_count": n.represented_seq_count,
+                            "is_pinned_construct": m.is_pinned_construct,
+                        });
+                        if let Some(sid) = m.seq_id {
+                            leaf["seq_id"] = json!(sid.get());
+                        }
+                        if let Some(qpid) = m.query_pct_id {
+                            leaf["query_pct_id"] = json!(qpid.get());
+                        }
+                        Some(leaf)
+                    }
+                    TreeNodeKind::Internal { .. } => None,
+                })
+                .collect();
+            let mut bundle = json!({
                 "vault": vault,
                 "cluster_id": cluster_id,
                 "handle_id": handle_id,
+                "alignment_basis": tree.alignment_basis.as_str(),
+                "algorithm": tree.algorithm.as_str(),
+                "metric": tree.metric.as_str(),
                 "sampled_leaf_count": sampled_leaf_count,
                 "newick": newick,
+                "leaves": leaves,
                 "ancestral_reconstruction": {
                     "node_id": asr.node_id.get(),
                     "model": asr.model.as_str(),
@@ -383,6 +613,9 @@ fn build_subclade_export_bytes(
                     "ancestral_fasta": fasta,
                 }
             });
+            if let Some(sat) = tree.saturated_pair_fraction {
+                bundle["saturated_pair_fraction"] = json!(sat);
+            }
             Ok(serde_json::to_vec_pretty(&bundle)?)
         }
     }

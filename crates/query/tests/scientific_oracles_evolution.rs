@@ -23,8 +23,8 @@ use pvault_query::reader::tree::nj_upgma::{
     assemble_neighbor_joining, assemble_upgma, ladderize_and_populate_distances,
 };
 use pvault_query::reader::tree::{
-    EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeLeafMeta, TreeNode,
-    TreeNodeId, TreeNodeKind,
+    EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis, TreeLeafMeta,
+    TreeNode, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{VaultConservationExt, VaultEpistasisExt, VaultReader};
 use pvault_storage::backend::LocalMmapStorage;
@@ -272,6 +272,7 @@ fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix()
                     is_centroid: false,
                     is_pinned_construct: false,
                     selected_col_residue: None,
+                    query_pct_id: None,
                 }),
             });
         }
@@ -363,6 +364,7 @@ fn test_phy2_upgma_24_permutation_invariance_on_tied_4_taxon_matrix() {
                     is_centroid: false,
                     is_pinned_construct: false,
                     selected_col_residue: None,
+                    query_pct_id: None,
                 }),
             });
         }
@@ -465,6 +467,7 @@ fn make_test_leaf_node(id: u16, parent: u16, bl: f32, dist: f32, name: &str) -> 
             is_centroid: false,
             is_pinned_construct: false,
             selected_col_residue: None,
+            query_pct_id: None,
         }),
     }
 }
@@ -516,6 +519,8 @@ fn test_asr3_asr4_root_fitch_occupancy_tie_breaking() {
         cluster_id: ClusterId::new(0).unwrap(),
         algorithm: TreeAlgorithm::NeighborJoining,
         metric: EvolutionaryDistanceMetric::KimuraProtein,
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        saturated_pair_fraction: Some(0.0),
         total_active_seqs: 3,
         sampled_leaf_count: 3,
         centroid_len: 2,
@@ -666,6 +671,7 @@ fn test_gascuel_1997_bionj_published_additive_reference() {
                 is_centroid: false,
                 is_pinned_construct: false,
                 selected_col_residue: None,
+                query_pct_id: None,
             }),
         });
     }
@@ -718,6 +724,7 @@ fn build_permuted_distance_tree_inputs<const N: usize>(
                 is_centroid: false,
                 is_pinned_construct: false,
                 selected_col_residue: None,
+                query_pct_id: None,
             }),
         });
     }
@@ -818,6 +825,8 @@ fn build_3taxon_asr_test_tree() -> PhylogeneticTree {
         cluster_id: ClusterId::new(0).unwrap(),
         algorithm: TreeAlgorithm::NeighborJoining,
         metric: EvolutionaryDistanceMetric::KimuraProtein,
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        saturated_pair_fraction: Some(0.0),
         total_active_seqs: 3,
         sampled_leaf_count: 3,
         centroid_len: 2,
@@ -968,6 +977,8 @@ fn test_p0_2_felsenstein_pulley_principle_rerooting_and_subdivision_under_gamma4
         cluster_id: ClusterId::new(0).unwrap(),
         algorithm: TreeAlgorithm::NeighborJoining,
         metric: EvolutionaryDistanceMetric::KimuraProtein,
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        saturated_pair_fraction: Some(0.0),
         total_active_seqs: 4,
         sampled_leaf_count: 4,
         centroid_len: 3,
@@ -1080,6 +1091,8 @@ fn test_p0_2_gamma4_site_rate_posteriors_conserved_vs_rapidly_evolving() {
         cluster_id: ClusterId::new(0).unwrap(),
         algorithm: TreeAlgorithm::NeighborJoining,
         metric: EvolutionaryDistanceMetric::KimuraProtein,
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        saturated_pair_fraction: Some(0.0),
         total_active_seqs: 4,
         sampled_leaf_count: 4,
         centroid_len: 2,
@@ -1140,6 +1153,8 @@ fn test_p0_5_ambiguous_non_canonical_leaves_do_not_bias_toward_tyrosine() {
             cluster_id: ClusterId::new(0).unwrap(),
             algorithm: TreeAlgorithm::NeighborJoining,
             metric: EvolutionaryDistanceMetric::KimuraProtein,
+            alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+            saturated_pair_fraction: Some(0.0),
             total_active_seqs: 3,
             sampled_leaf_count: 3,
             centroid_len: 1,

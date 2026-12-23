@@ -104,6 +104,7 @@ fn assert_tool_schema_invariants(name: &str, props: &serde_json::Map<String, Val
         assert!(!props.contains_key("min_pct_id"));
         assert!(!props.contains_key("min_cov"));
         assert!(props.contains_key("target"));
+        assert!(props.contains_key("max_id"));
     }
     if name == "pvault_search_homologs" {
         assert_eq!(
@@ -181,8 +182,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
     );
     assert_eq!(
-        stdio_param_count, 53,
-        "stdio tools/list must advertise exactly 53 params"
+        stdio_param_count, 54,
+        "stdio tools/list must advertise exactly 54 params"
     );
 
     let mut http_param_count = 0usize;
@@ -198,8 +199,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         );
     }
     assert_eq!(
-        http_param_count, 47,
-        "HTTP tools/list must advertise exactly 47 params"
+        http_param_count, 48,
+        "HTTP tools/list must advertise exactly 48 params"
     );
 }
 

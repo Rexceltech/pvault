@@ -637,7 +637,13 @@ fn merge_federated_homolog_dtos(
         &mut deduped[exact_prefix_len..],
         |h| h.query_span,
     );
-    deduped.truncate(cap);
+    crate::reader::search::select_column_balanced_by_span(
+        query_len,
+        &mut deduped,
+        cap,
+        exact_prefix_len,
+        |h| (h.query_span, h.member_count),
+    );
 
     HomologSearchDto {
         query_len,

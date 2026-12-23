@@ -7,12 +7,12 @@ use super::formatting::{
 };
 use super::{decode_seq_string, is_pfam_family_token, is_pvault_lookup_record};
 use crate::McpServer;
+use crate::handle_store::{HandleQueryProvenance, MAX_HANDLE_PROVENANCE_CLUSTERS};
 use crate::protocol::{
     LookupAccessionParams, LookupProjectionMask, MAX_MCP_EXPORT_ROWS, McpExportFormat,
     McpExportSpec, McpLookupMode, SearchHomologsParams, SearchMode, SearchProjectionMask,
     Structural3DiSortOrder, deserialize_mcp_params,
 };
-use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode, ScoringMode};
 use pvault_core::types::{P3dChainId, Residue, SeqId};
 use pvault_query::reader::{
     HomologSearchParams as QueryHomologSearchParams, LookupQuery, Structural3DiSearchParams,
@@ -41,6 +41,7 @@ struct SearchExecutionOutcome {
     resolved_query_accession: Option<String>,
     effective_mode: Option<Structural3DiEffectiveMode>,
     fallback_reason: Option<String>,
+    query_provenance: Option<std::sync::Arc<HandleQueryProvenance>>,
 }
 
 struct ResolvedHomologQuery {
@@ -180,20 +181,9 @@ fn lookup_accession_sequence_in_services<S: VaultStorage>(
 fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSearchParams<'static> {
     let min_pct_id = params.min_pct_id.unwrap_or(20).min(100);
     let min_cov = params.min_cov.min(100);
-    QueryHomologSearchParams {
-        min_pct_id,
-        min_cov,
-        max_e_value: None,
-        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-        scoring_mode: ScoringMode::StandardBlosum62,
-        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-        candidate_seqs: None,
-        external_seed_centroids: &[],
-        centroid_len_policy:
-            pvault_query::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
-                pvault_query::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
-            ),
-    }
+    QueryHomologSearchParams::msa_parity_default()
+        .with_min_pct_id(min_pct_id)
+        .with_min_cov(min_cov)
 }
 
 fn build_3di_search_params(
@@ -295,8 +285,24 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     let resolved_query = resolve_homolog_align_query(&params.query, &[svc], all_siblings)?;
     let sort_order = HomologSortOrder::ScoreDesc;
     let search_params = build_homolog_search_params(params);
-    let mut res =
-        svc.search_homologs_with_params(&resolved_query.seq, &search_params, filter, top_limit)?;
+    let (mut res, provenance_hits) = svc.search_homologs_with_provenance(
+        &resolved_query.seq,
+        &search_params,
+        filter,
+        top_limit,
+        MAX_HANDLE_PROVENANCE_CLUSTERS,
+    )?;
+    let query_residues: Vec<Residue> = resolved_query
+        .seq
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let query_provenance = HandleQueryProvenance::try_new(
+        query_residues,
+        resolved_query.resolved_accession.as_deref(),
+        &provenance_hits,
+    )
+    .map(std::sync::Arc::new);
     sort_order.sort_clusters(&mut res.dto.clusters);
     let items: Vec<RankedHomologHit> = res
         .dto
@@ -320,6 +326,7 @@ fn run_mcp_search_homolog<S: VaultStorage>(
         resolved_query_accession: resolved_query.resolved_accession,
         effective_mode: None,
         fallback_reason: None,
+        query_provenance,
     })
 }
 
@@ -393,6 +400,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         resolved_query_accession: None,
         effective_mode: Some(outcome_3di.effective_mode),
         fallback_reason: outcome_3di.fallback_reason,
+        query_provenance: None,
     })
 }
 
@@ -444,6 +452,7 @@ fn run_federated_search_homolog<S: VaultStorage>(
         resolved_query_accession: resolved_query.resolved_accession,
         effective_mode: None,
         fallback_reason: None,
+        query_provenance: None,
     })
 }
 
@@ -487,6 +496,7 @@ fn run_federated_search_3di<S: VaultStorage>(
         resolved_query_accession: None,
         effective_mode: Some(outcome_3di.effective_mode),
         fallback_reason: outcome_3di.fallback_reason,
+        query_provenance: None,
     })
 }
 
@@ -677,10 +687,11 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let matched_len = outcome.matched_seqs.len();
         let concrete_vault_opt = Some(concrete_vname.as_str());
-        match self.store_handle_for_service_outcome(
+        match self.store_handle_for_service_outcome_with_provenance(
             svc,
             concrete_vault_opt,
             outcome.matched_seqs.clone(),
+            outcome.query_provenance.clone(),
         ) {
             crate::HandleMintOutcome::Minted(e) => {
                 outcome.matched_cluster_count = e.cluster_bitmap.len();

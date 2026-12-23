@@ -6,9 +6,7 @@ use crate::{
     CliColabFoldMode, CliOutputFormat, CliSearchMode, ColabfoldArgs, Measure3dArgs, SearchArgs,
     ServeMcpArgs,
 };
-use pvault_core::search::{
-    CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
-};
+use pvault_core::search::{CompositionBiasMode, EValueThreshold};
 use pvault_core::types::Percentage;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
@@ -267,28 +265,16 @@ fn run_search_sequence(
     min_pct_id: Percentage,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    let search_params = HomologSearchParams {
-        min_pct_id: min_pct_id.get(),
-        min_cov: args.min_cov.min(100),
-        max_e_value: args.max_eval.and_then(EValueThreshold::new),
-        comp_bias: if args.scoring.no_comp_bias {
+    let search_params = HomologSearchParams::msa_parity_default()
+        .with_min_pct_id(min_pct_id.get())
+        .with_min_cov(args.min_cov.min(100))
+        .with_max_e_value(args.max_eval.and_then(EValueThreshold::new))
+        .with_comp_bias(if args.scoring.no_comp_bias {
             CompositionBiasMode::Disabled
         } else {
             CompositionBiasMode::LocalSlidingWindow20
-        },
-        scoring_mode: ScoringMode::StandardBlosum62,
-        pass_mode: if args.scoring.two_pass {
-            HomologSearchPassMode::TwoPassForced
-        } else {
-            HomologSearchPassMode::SinglePassFast
-        },
-        candidate_seqs: None,
-        external_seed_centroids: &[],
-        centroid_len_policy:
-            pvault_query::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
-                pvault_query::reader::ExcisedHostContainmentConfig::DISCOVERY_AND_AUDIT_DEFAULT,
-            ),
-    };
+        })
+        .with_pass_mode(args.scoring.resolve_pass_mode());
     let dto = group.search_homologs(
         query_seq,
         &search_params,
@@ -627,6 +613,8 @@ mod tests {
             max_eval: None,
             scoring: SearchScoringArgs {
                 no_comp_bias: false,
+                pass_mode: None,
+                single_pass: false,
                 two_pass: false,
             },
             where_clause: None,
@@ -731,6 +719,8 @@ mod tests {
             max_eval: None,
             scoring: SearchScoringArgs {
                 no_comp_bias: false,
+                pass_mode: None,
+                single_pass: false,
                 two_pass: false,
             },
             where_clause: None,
@@ -789,5 +779,40 @@ mod tests {
             fb_cols[2]
         );
         assert_eq!(fb_cols[4], "3");
+    }
+
+    #[test]
+    fn test_e59_cli_search_scoring_args_default_two_pass_and_overrides() {
+        use crate::{CliPassMode, SearchScoringArgs};
+        use pvault_core::search::HomologSearchPassMode;
+
+        let default_scoring = SearchScoringArgs {
+            no_comp_bias: false,
+            pass_mode: None,
+            single_pass: false,
+            two_pass: false,
+        };
+        assert_eq!(
+            default_scoring.resolve_pass_mode(),
+            HomologSearchPassMode::TwoPassForced
+        );
+
+        let single_flag = SearchScoringArgs {
+            single_pass: true,
+            ..default_scoring
+        };
+        assert_eq!(
+            single_flag.resolve_pass_mode(),
+            HomologSearchPassMode::SinglePassFast
+        );
+
+        let adaptive_flag = SearchScoringArgs {
+            pass_mode: Some(CliPassMode::Adaptive),
+            ..default_scoring
+        };
+        assert_eq!(
+            adaptive_flag.resolve_pass_mode(),
+            HomologSearchPassMode::TwoPassAdaptive
+        );
     }
 }

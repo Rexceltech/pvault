@@ -19,7 +19,8 @@ pub use conservation::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, DEFAULT_DMS_TOP_K,
     DmsCoordinateFrame, DmsSingleMutantEntry, FoldabilityTier, MAX_CONSTRUCT_BATCH_SIZE,
     MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS, MIN_VIOLATION_NON_GAP_COUNT, MutationalEffectClass,
-    VaultConservationExt, WindowedDmsReport, compute_ekeberg_weights_and_neff,
+    VaultConservationExt, WindowedDmsReport, compute_conservation_profile_from_flat_matrix,
+    compute_ekeberg_weights_and_neff,
 };
 pub use epistasis::{
     DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisGatingMode, HoistedClusterEpistasisTable,
@@ -72,7 +73,7 @@ pub use pvault_storage::reader::{
 pub(crate) use search::SeedCentroidEntry;
 pub use search::{
     CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchParams, TransitiveClusterHit,
-    VaultSearchExt,
+    VaultSearchExt, select_column_balanced_by_span, select_column_balanced_clusters,
 };
 pub use search_3di::{
     DEFAULT_3DI_MAX_E_VALUE, DEFAULT_3DI_RESCUE_MIN_TM, DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE,
@@ -84,9 +85,10 @@ pub use structural_msa_aug::{
     Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput,
 };
 pub use tree::{
-    AncestralNodeReconstruction, AsrSubstitutionModel, ColumnOccupancyThreshold,
-    EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit,
-    TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind, VaultTreeExt,
+    AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel,
+    ColumnOccupancyThreshold, EvolutionaryDistanceMetric, LeafMemberPartition, PhylogeneticTree,
+    TreeAlgorithm, TreeAlignmentBasis, TreeBuildQuery, TreeLeafLimit, TreeLeafMeta, TreeNode,
+    TreeNodeId, TreeNodeKind, VaultTreeExt, build_phylogeny_from_aligned_matrix,
 };
 pub use viewport::{
     Centroid3dCoreState, ConstructViolation, ConstructViolationEvalSpec, VaultViewportExt,

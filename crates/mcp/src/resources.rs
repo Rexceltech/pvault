@@ -1542,6 +1542,7 @@ fn read_where_dsl_overview() -> Value {
             "group_by_cluster": "vault, cluster_id, family_id, family, centroid_seq_id, centroid_accession, centroid_description, centroid_len, member_count, matched_member_count, has_3d."
         },
         "taxonomy_resolution": "pfam_a uses coarse UniProt mnemonic taxonomy (e.g. _9GAMM -> 1236) vs full species-level NCBI taxonomy in uniref30_2601.",
+        "identity_frame": "WHERE pct_id is strictly centroid-relative (distinct from query_pct_id on search hits & cross-cluster trees).",
         "tiers": {
             "tier0": {
                 "uri": "pvault://schema/where-dsl/tier0",
@@ -1625,7 +1626,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
             "label": tier.label(),
             "fields": [
                 { "name": "len", "type": "u32", "unit": "ungapped residues", "example": "len IN 100..450" },
-                { "name": "pct_id", "type": "f32 (0..100)", "unit": "% identity to centroid", "example": "pct_id >= 40.0" },
+                { "name": "pct_id", "type": "f32 (0..100)", "unit": "% identity to cluster centroid (distinct from query_pct_id on search hits & cross-cluster trees)", "example": "pct_id >= 40.0" },
                 { "name": "cov", "type": "f32 (0..100)", "unit": "% centroid coverage", "example": "cov >= 80.0" },
                 { "name": "is_centroid", "type": "bool", "unit": "cluster representative", "example": "is_centroid = true" }
             ]
@@ -1846,26 +1847,27 @@ fn read_workflows_guide() -> Value {
 fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
-            "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, mature GRAVY, Bjellqvist pI/charge; oxidized SS deferred to RM-190), DSSP (Q3=99.3%), BioLiP2 filter (0.07% artifact rate).",
-            "tier2_3d_template": "WT .p3d solvers (disulfides F1=0.898 Cb-Cb, no SSBOND/PTM; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: exp PDB 100% ID, >=80% bidir cov; template_caveats[] flags apo/NMR/missing-partner/>3.5A; no refolding.",
-            "tier3_cpu_prescreen": "ms CPU pre-screens w/ FPR guards. lookup_accession reports curated Swiss-Prot SPs only (use pvault_evaluate_construct for live PVTOPO04 SP/TM); WHERE has_signal_peptide scans Sec-6.",
-            "epistemic_ledger": "audit_scope + audit_checks (8 core + optional quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict > skipped > observation."
+            "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Bjellqvist pI/charge; SS deferred RM-190), DSSP Q3=99.3%, BioLiP2 0.07% artifact.",
+            "tier2_3d_template": "WT .p3d (disulfides F1=0.898 Cb-Cb; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: PDB 100% ID, >=80% cov; template_caveats[] apo/NMR/>3.5A; no refolding.",
+            "tier3_cpu_prescreen": "ms CPU pre-screens. lookup_accession reports curated Swiss-Prot SPs only (use pvault_evaluate_construct for PVTOPO04 SP/TM); WHERE has_signal_peptide scans Sec-6.",
+            "epistemic_ledger": "audit_scope + audit_checks (8 core + quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict>skipped>observation."
         },
         "dsl_field_caveats": {
             "coiled_coils": CAVEAT_COILED_COILS,
             "longest_idr": CAVEAT_LONGEST_IDR,
             "tm_helices": CAVEAT_TM_HELICES,
             "has_signal_peptide": CAVEAT_SIGNAL_PEPTIDE,
-            "precision_mode": "PRECISION QUANTIZED uses 8-bit bins; PRECISION EXACT refines f32 bounds."
+            "precision_mode": "PRECISION QUANTIZED=8-bit bins; EXACT refines f32 bounds."
         },
         "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal surface w/ facts (0 hints/Cys-shield); apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
-            "sap_8a": "Black & Mould surface patch triage (rho=0.316 vs Jain 2017 mAb HIC); not a viscosity classifier.",
-            "domak_3d": "Contiguous single-cut domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall on discontinuous domains.",
-            "evolution_and_indels": "PVVEP08 v8.2 PoE-F1 (Struct3dTowerV4+EvoTowerV6+C2 UnifiedMdi indels) + PVTOPO04; needs parent/cluster_id (else EPISTASIS_FITNESS_SKIPPED); batch_leaderboard (<=128, batch_fitness_only).",
+            "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal facts only; apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
+            "sap_8a": "Black & Mould patch triage (rho=0.316 vs Jain 2017 mAb HIC).",
+            "domak_3d": "Contiguous domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall discontinuous.",
+            "evolution_and_indels": "PVVEP08 v8.2 (Struct3dTowerV4+EvoTowerV6+UnifiedMdi) + PVTOPO04; needs parent/cluster_id; batch_leaderboard<=128.",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
-            "homolog_align": "1D Syncmer+SW anchors exact members to #1; recall drops below ~40% ID twilight zone—use structural_3di for <40% ID remote folds.",
-            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional (no 'auto'); omitting skips host & emit_dna. Codons & leaders only."
+            "homolog_align": "1D Syncmer+SW anchors exact #1; <40% ID use structural_3di.",
+            "cross_cluster_phylo_and_msa": "@h_xxxx query-frame BioNJ+LG+Gamma4 screening (export .a3m for MAFFT/IQ-TREE); WHERE pct_id is centroid-relative vs query_pct_id; max_id=100 retains close orthologs.",
+            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional; omitting skips host & emit_dna."
         },
         "interpretation_rules": {
             "coverage_and_effect": "evidence_coverage; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation. effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",

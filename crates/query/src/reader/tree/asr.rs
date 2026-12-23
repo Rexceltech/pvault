@@ -1393,6 +1393,19 @@ fn unpack_paml_lower_triangle_model(
 static LG_SPECTRAL: LazyLock<ReversibleSpectralModel> =
     LazyLock::new(|| unpack_paml_lower_triangle_model(&LG_EXCHANGEABILITIES_PAML, &LG_FREQS_PAML));
 
+/// Exposes the canonical Le & Gascuel (2008) reversible eigendecomposition
+/// `(eigenvalues, left_by_mode, right_by_mode)` to [`super::distance`] so pairwise LG+Γ4 ML
+/// distance shares a single source of truth with marginal ASR (`INV-E59-LGGAMMA4-ML-2`).
+#[inline]
+pub(super) fn lg_spectral_eigenvalues_and_modes() -> (
+    &'static [f64; 20],
+    &'static [[f64; 20]; 20],
+    &'static [[f64; 20]; 20],
+) {
+    let spec = &*LG_SPECTRAL;
+    (&spec.eigenvalues, &spec.left_by_mode, &spec.right_by_mode)
+}
+
 static WAG_SPECTRAL: LazyLock<ReversibleSpectralModel> = LazyLock::new(|| {
     unpack_paml_lower_triangle_model(&WAG_EXCHANGEABILITIES_PAML, &WAG_FREQS_PAML)
 });
@@ -1515,8 +1528,8 @@ mod tests {
         build_transposed_branch_matrix, model_stationary_probs,
     };
     use crate::reader::tree::{
-        EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeLeafMeta, TreeNode,
-        TreeNodeId, TreeNodeKind,
+        EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis,
+        TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind,
     };
     use pvault_core::blosum::BLOSUM62_SCORES;
     use pvault_core::types::{ClusterId, Percentage, Residue};
@@ -1868,6 +1881,7 @@ mod tests {
                     is_centroid: false,
                     is_pinned_construct: false,
                     selected_col_residue: None,
+                    query_pct_id: None,
                 }),
             });
         }
@@ -1900,6 +1914,8 @@ mod tests {
             cluster_id: ClusterId::new(0).unwrap(),
             algorithm: TreeAlgorithm::NeighborJoining,
             metric: EvolutionaryDistanceMetric::KimuraProtein,
+            alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+            saturated_pair_fraction: Some(0.0),
             total_active_seqs: 14,
             sampled_leaf_count: 14,
             centroid_len: 1,

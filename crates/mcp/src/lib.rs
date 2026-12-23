@@ -833,6 +833,17 @@ impl<S: VaultStorage> McpServer<S> {
         vault_name: Option<&str>,
         seq_bitmap: RoaringBitmap,
     ) -> HandleMintOutcome {
+        self.store_handle_for_service_outcome_with_provenance(svc, vault_name, seq_bitmap, None)
+    }
+
+    /// Allocates and stores a bounded `ResultSetEntry` with optional [`crate::handle_store::HandleQueryProvenance`].
+    pub(crate) fn store_handle_for_service_outcome_with_provenance(
+        &mut self,
+        svc: &VaultService<S>,
+        vault_name: Option<&str>,
+        seq_bitmap: RoaringBitmap,
+        query_provenance: Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>>,
+    ) -> HandleMintOutcome {
         if seq_bitmap.is_empty() {
             return HandleMintOutcome::Omitted(HandleOmittedReason::EmptyResultSet);
         }
@@ -849,13 +860,16 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             crate::handle_store::HandleUniverseScope::Unmasked
         };
-        match self.handles.insert_from_sequences_for_vault_with_policy(
-            self.audit_handle_policy,
-            &vname,
-            svc.reader(),
-            scope,
-            seq_bitmap,
-        ) {
+        match self
+            .handles
+            .insert_from_sequences_for_vault_with_policy_and_provenance(
+                self.audit_handle_policy,
+                &vname,
+                svc.reader(),
+                scope,
+                seq_bitmap,
+                query_provenance,
+            ) {
             Some(entry) => HandleMintOutcome::Minted(entry),
             None => HandleMintOutcome::Omitted(HandleOmittedReason::ExceedsSessionMemoryCap),
         }
